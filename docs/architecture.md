@@ -2,26 +2,30 @@
 
 English | [简体中文](architecture.zh-CN.md)
 
-**What this document is.** The architecture panorama of LingTai, a self-hosted Agent memory hub: data model, scope and access control, retrieval subsystem, Dream offline pipeline, write paths and governance, security posture, and known boundaries. It describes the current implementation as it stands (state as of 2026-11-29); wherever it disagrees with the code, the code prevails.
+**What this document is.** The architecture panorama of LingTai, a self-hosted Agent memory hub: data model, identity and access, write paths, retrieval, Dream distillation, governance, operations, and known boundaries. It describes the current implementation as it stands (state as of 2026-11-29); wherever it disagrees with the code, the code prevails.
 
-The authoritative clauses of the frozen contracts (stats five keys / MCP wire / zero-drift rule) live in [docs/frozen-contracts.md](frozen-contracts.md).
+**The one-sentence claim.** LingTai is one auditable ledger with everything else built as views over it: the store is the single source of truth and `lingtai-serve` the sole writer, and every capability on top — retrieval, offline distillation, client adaptation, human governance — reads and writes through that ledger under four standing rules: single source of truth, dual-backend equivalence, zero-drift degradation, gated writes (§1).
+
+![Five-layer architecture](images/architecture-layers.svg)
 
 **Who it is for.**
 
-- A first-time reader building a mental model: read §1–§3 in order, then jump to the layer of interest (§5 auth, §6 retrieval, §7 dream, §8 governance).
-- A contributor changing behavior: treat §2 (crate topology), §3 (data model), and §8 (write surfaces) as the load-bearing map, and check §12 before assuming something is missing rather than deliberately bounded.
+- A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
+- A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
 - Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (58 REST routes / 8 MCP tools / 19 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
-- Per-item "why" rulings are recorded in the SDD process archives (`.superpowers/sdd/<plan>/progress.md`).
 
-### The five layers at a glance
+---
 
-- **L0 — the ledger (storage).** `lingtai-core` owns the storage abstraction: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, and the Markdown escape hatch. Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
-- **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
-- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
-- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eight-tool surface over stdio or http, the per-machine local gateway (8421), and the Claude Code hooks package (session-start / session-end / precompact).
-- **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge.
+## 1. Architectural Thesis
 
-![Five-layer architecture](images/architecture-layers.svg)
+LingTai is a **self-hosted (intranet-first) Agent memory hub**: an individual shares context/memory/experience across machines and across Agents; a team shares by scope internally. Agents read and write over MCP; humans review and govern via the Web UI (zero JS) and REST; all LLM calls go to **self-deployed** endpoints (vLLM / OpenAI-compatible chat, Embedding, and TEI-shaped Reranker are each configured independently), with zero external SaaS dependencies.
+
+The architecture rests on four principles (established at kickoff, derived from early pain points); everything later in this document is an application of one of them:
+
+1. **Single source of truth** — the database is the ledger and never a cache: every memory lands in the store traceably, the version chain supports rollback, and every action enters the events audit stream. The escape hatch keeps the ledger yours — Markdown export plus a plain single-file SQLite database; at any moment the data does not belong to the system.
+2. **Dual-backend equivalence** — one set of behavioral semantics, test-by-test equivalent on SQLite and PostgreSQL (retrieval, filtering, and migration included).
+3. **Zero-drift degradation** — LLM unconfigured = capability off, never an error: retrieval degrades to pure BM25 in the vectorless state; when the endpoint is unavailable, L0 summarization drops that segment while gen still emits the rest; every new switch defaults to the previous world byte-for-byte.
+4. **Governance gates** — human quality control narrowed to DELETE-class (the auto-approval policy): REST save / MCP `mem_add` always land pending; dream pipeline outputs are auto-approved straight to active (§7.3); the upsert-by-source new-source branch remains the only other write surface landing active directly, gated by require_approval (§5.2).
 
 ### Quick numbers
 
@@ -37,25 +41,19 @@ The authoritative clauses of the frozen contracts (stats five keys / MCP wire / 
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
 
----
+## 2. Overall Shape
 
-## 1. Project Positioning and Design Principles
+Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime modes and ports (§2.3), and the rationale behind the technology choices (§2.4).
 
-LingTai is a **self-hosted (intranet-first) Agent memory hub**: an individual shares context/memory/experience across machines and across Agents; a team shares by scope internally. Agents read and write over MCP; humans review and govern via the Web UI (zero JS) and REST; all LLM calls go to **self-deployed** endpoints (vLLM / OpenAI-compatible chat, Embedding, and TEI-shaped Reranker are each configured independently), with zero external SaaS dependencies.
+### 2.1 The Five Layers at a Glance
 
-Design principles (derived from early pain points, established at kickoff):
+- **L0 — the ledger (storage).** `lingtai-core` owns the storage abstraction: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, and the Markdown escape hatch. Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
+- **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
+- **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
+- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eight-tool surface over stdio or http, the per-machine local gateway (8421), and the Claude Code hooks package (session-start / session-end / precompact).
+- **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge.
 
-1. **Auditable ledger** — every memory lands in the store traceably, the version chain supports rollback, and every action enters the events audit stream.
-2. **Human quality control narrowed to DELETE-class** (the auto-approval policy) — REST save / MCP `mem_add` always land pending; dream pipeline outputs are auto-approved straight to active (see §7); the upsert-by-source new-source branch remains the only other write surface landing active directly (gated by require_approval, see §8).
-3. **Escape hatch** — Markdown export + plain single-file SQLite; at any moment the data does not belong to the system.
-4. **Degradation rule** — LLM unconfigured = capability off, never an error; retrieval degrades to pure BM25 in the vectorless state; when the endpoint is unavailable, L0 summarization drops that segment while gen still emits the rest.
-5. **Dual-backend equivalence** — one set of behavioral semantics, test-by-test equivalent on SQLite and PostgreSQL (retrieval, filtering, and migration included).
-
-## 2. Overall Architecture
-
-This chapter hands out three maps, top to bottom: the crate topology (§2.1), the runtime modes and ports (§2.2), and the rationale behind the technology choices (§2.3).
-
-### 2.1 Workspace Topology
+### 2.2 Workspace Topology
 
 ```
 lingtai/
@@ -130,7 +128,7 @@ lingtai/
 └── config.server.example.toml  # PG team-deployment template
 ```
 
-### 2.2 Runtime Modes and Ports
+### 2.3 Runtime Modes and Ports
 
 | Mode | Command | Storage | Description |
 |---|---|---|---|
@@ -141,7 +139,7 @@ lingtai/
 
 serve defaults to port **8420**; the local gateway to **8421**. watch's `interval_secs` is client-side configuration.
 
-### 2.3 Technology Choices (Why)
+### 2.4 Technology Choices (Why)
 
 - **rusqlite + sqlite-vec 0.1.9**: zero-config standalone; vec0 virtual tables (MATCH/k syntax, no OR REPLACE, cannot ORDER BY distance, zero vectors must be NULL — all of these limitations are already internalized in the implementation).
 - **sqlx + pgvector (pg16, HNSW, `<=>` cosine)**: team scale + SQL push-down filtering (scope/ACL/time all go into WHERE).
@@ -158,9 +156,9 @@ serve defaults to port **8420**; the local gateway to **8421**. watch's `interva
 - The memory_edges table is always the source of truth; graph engines only mirror the query/display surface — retrieval fusion is untouched. See [docs/deployment.md](deployment.md) for details.
 - **tokio fully async**; rusqlite isolated via `on_blocking_pool`.
 
-## 3. Data Model
+## 3. Data Model (What Is Stored)
 
-The data model spans nineteen core tables: §3.1 gives the inventory and the authoritative DDL, §3.2 the migration ledger v1..v22, §3.3 the memory state machine and lifecycle.
+The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v22; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation) lives with the distillation story in §7.8.
 
 ### 3.1 The Nineteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
@@ -187,6 +185,8 @@ Inventory first, DDL after. Vector storage and the PG full-text index are delibe
 | 17 | `entity_aliases` | Entity aliases (level-2 exact resolution of same-judgment) |
 | 18 | `webhooks` | Event-delivery subscriptions (v19) |
 | 19 | `conflicts` | The conflict adjudication queue (v22) |
+
+![Data model ER skeleton](images/data-model.svg)
 
 ```sql
 memories (
@@ -395,26 +395,6 @@ conflicts (                       -- v22: the conflict adjudication queue
 - PG side: `memory_vectors` (v4) + an HNSW index.
 - PG full-text (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (a mid-flight switch to pg_search is self-healed and rebuilt by connect).
 
-**Transcript retention (v20 tombstones).**
-
-- The raw-session layer gains a `purged_at` column (NULL = live; TEXT on SQLite, TIMESTAMPTZ on PG). Retention is **on by default**: `[transcripts] retention_days = 30` (the user ruling and the industry anchor — Claude Code local `cleanupPeriodDays` 30 / cloud 30 / Codex Chronicle >6h / Copilot 90d-tiered; the distilled layer stays long-lived, only the raw layer is short).
-- Expiry is a tombstone, never a delete: `content` blanked + `purged_at` stamped in one statement; the row and all metadata columns stay.
-- Unbroken pointers: the `lt:t:` row-id consumers (`GET /api/transcripts/{id}`, MCP `mem_source`) answer 200 + `status=purged` instead of a broken 404; second-generation content-addressed pointers degrade through the changed→purged path (also unbroken).
-- Two exemptions keep content: **referenced** (an active memory's `sources` names the row id inside an `lt:t:` pointer — non-active references do not exempt) and **not-yet-encoded** (row id beyond the owner's dream watermark `enc:o:<owner>`, or no watermark — never encoded).
-- The scheduler (retention_sched.rs, scheduler-holding roles) batches ≤500 rows per tick oldest-first, warns the pending count before the first round (legacy-library fate visibility; export is the escape hatch), appends a `transcripts.purged` event per productive round, and excludes tombstones from the dream encode candidate set.
-
-**Memory TTL (v21).**
-
-- `memories.expires_at` (NULL = permanent; TEXT on SQLite, TIMESTAMPTZ on PG). Expiry is **read-side dynamic invisibility**, never a state change: rows past `expires_at` drop out of listings and search by default (`include_expired=true` surfaces them; `GET /api/memories/{id}` still returns the row with the field — TTL means invisible-to-retrieval, not gone).
-- Write faces take an optional absolute RFC3339 key (REST save body / MCP `mem_add` additive key; normalized to UTC on store, invalid → 400).
-- No dream cleanup pass, no status mutation (the distilled-layer-stays-long consensus + the soft-invalidation iron rule; raw-layer volume governance already belongs to retention above).
-- Filtering lands as SQL pushdown on the list face and a post-fusion retain on the search face (the row-filter slot — candidate metadata is already loaded there; missing-metadata rows pass through, an availability-side fail-open that keeps the no-TTL-data world byte-identical).
-
-**Governance batch (v22): untrusted isolation + the conflicts table.**
-
-- `transcripts.untrusted` — the external-context marker, set by the capture face's optional payload key (a request parameter, not a config key). The row still lands and reads normally (`lt:t:` provenance unaffected); the dream encode gate excludes it in SQL pushdown (`untrusted = 0`), so untrusted sessions never enter distillation (anti-poisoning: a scraped/pasted external context cannot contaminate the distilled layer).
-- The nineteenth core table `conflicts` — the adjudication-queue substrate; columns and semantics in the DDL above and in §8.1's adjudication flow. Pure additive column + table, zero backfill.
-
 ### 3.2 Migration Ledger v1..v22
 
 | Version | Content |
@@ -438,9 +418,9 @@ conflicts (                       -- v22: the conflict adjudication queue
 | v17 | user_tokens gains the `expires_at` expiry column (TEXT RFC3339, NULL = permanent — a pure additive ALTER, both backends); the auth JOIN adds `(expires_at IS NULL OR expires_at > now)` — an expired token answers 401 the same as an unknown one |
 | v18 | entity_aliases entity-alias table — `UNIQUE(scope, alias)`, alias stored in normalized form, canonical_id foreign-keyed to entities, source writer marker (column semantics in the §3.1 DDL); pure additive, zero backfill — existing query paths unchanged (zero drift; the three-level same-judgment semantics live in §7's entity pass) |
 | v19 | webhooks event-delivery subscription table — url/secret/kinds JSON array (empty = all, `prefix.*` wildcard)/enabled/last_delivered_id delivery cursor (column semantics in the §3.1 DDL); pure additive, zero backfill |
-| v20 | transcripts gains the `purged_at` tombstone column (semantics in the §3.1 retention block) |
-| v21 | memories gains the `expires_at` TTL column + the `idx_memories_ttl` partial index (semantics in the §3.1 TTL block) |
-| v22 | transcripts gains the `untrusted` flag + the conflicts adjudication table (semantics in the §3.1 governance block) |
+| v20 | transcripts gains the `purged_at` tombstone column (semantics in the §7.8 retention block) |
+| v21 | memories gains the `expires_at` TTL column + the `idx_memories_ttl` partial index (semantics in the §7.8 TTL block) |
+| v22 | transcripts gains the `untrusted` flag + the conflicts adjudication table (semantics in the §7.8 untrusted block and §8.2) |
 
 SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations).
 
@@ -458,23 +438,13 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 
 Forward guard: `user_version > SCHEMA_VERSION` refuses to open.
 
-### 3.3 Memory State Machine and Lifecycle
+### 3.3 Memory Lifecycle and State Machine
 
-```
-            ┌───────── human approval (/review or POST status) ─────────┐
-new write ──> pending ─────────────────────────────────────────────────> active <── dream pipeline direct-approve
-              ^  ^                                                                │    (auto-approval: encode/upgrade/
-              │  │                                                                │    profile new entries + audit
-              │  │                                                                │    branch-1 correction)
-              │  │ direct writes matched by require_approval                     ├─ audit branch-4 unverifiable ──> conflict (human fallback)
-              │  └── (gate unmatched = the only other write face                 ├─ decay hard proposal (180d and conf<0.2) ──> conflict
-              │      landing active directly)                                    ├─ merge on equivalence (earlier entry) / audit branches 1-2
-              └──────────────── version-chain rollback reaches any snapshot ─────┘    (contradictory) / upgrade same-round reconciliation
-                                                                                       archives the original (`upgraded to <sem_id>`)
-                                                                                       └─ human archive ──> archived
-```
+![Memory lifecycle and state machine](images/memory-lifecycle.svg)
 
-- **Effectiveness semantics for machine writes**: REST save / MCP `mem_add` always land pending; dream pipeline outputs are auto-approved straight to active; the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama and the require_approval gate in §8).
+The machine in one sentence: new writes land **pending** and reach active only through human approval (the gated upsert-by-source branch aside — §5); dream outputs enter active directly; from active, decay hard proposals (180d unvisited and confidence<0.2) and the audit-unverifiable fallback push entries to **conflict** for human adjudication, merge/upgrade reconciliations archive the superseded original, and human archive is the terminal move — every transition leaves a version-chain snapshot, so any past state is rollback-reachable.
+
+- **Effectiveness semantics for machine writes**: REST save / MCP `mem_add` always land pending; dream pipeline outputs are auto-approved straight to active; the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama in §5, the require_approval gate in §5.2).
 - Every edit (PATCH), status flip (status), and rollback (rollback) appends a memory_versions snapshot; actor records the identity (`human:<user>` / `dream` / `sync:<machine>`).
 - user/feedback types never enter decay (the stability guarantee for profile raw material).
 - **As-of reads**: the additive REST parameter `GET /api/memories/{id}?at=<RFC3339, timezone mandatory>` rebuilds **the row's form at time T** from the chain —
@@ -488,11 +458,77 @@ new write ──> pending ──────────────────
   - LingTai does **not** claim business-time "which facts were true at T" — that needs `valid_at` inside the memory body, a marked directional gap deferred as an independent line;
   - edge-level dual-time columns are likewise deferred (entity_relations carry only created_at — LingTai models change history as row-level snapshot chains, not edge attributes; a shape difference recorded as-is).
 
-## 4. Scope and Access Control
+## 4. Identity and Access (How You Get In: the Gate)
 
-scope is the first dimension of access control: §4.1 defines the namespaces, §4.2 gives the row-level filter predicate, §4.3 the prefix syntax, §4.4 the ACL and management surface.
+Access control has two halves: **who you are** (authentication — five progressive forms, §4.1–§4.5) and **what you can see** (the scope namespaces, the row-level filter predicate, and the ACL/tier management surface — §4.6–§4.8). Four login forms stack progressively; an OAuth authorization layer rides on top and issues a fifth credential channel. Each step up is opt-in — the previous world keeps its behavior byte-for-byte. The figure carries the gate chain from an incoming request through the credential channels down to the tool-layer clamp on `/mcp`:
 
-### 4.1 scope Namespaces
+![Identity and authentication gate chain](images/identity-gate.svg)
+
+### 4.1 The Five Authentication Forms and Credential Channels
+
+| Mode | Identity source | Identity |
+|---|---|---|
+| No auth (default) | no auth key configured | Fully open (intranet trust period; the x-lingtai-actor header is a display name only) |
+| Bootstrap single token | `[server] auth_token = "..."` | Always maps to the super-admin **"default"** (constant-time comparison, never stored) |
+| Multi-user (accounts in the users table) | users table (the super-admin creates accounts via `POST /api/users` / UI `/users`; legacy `[auth]` — note below) | token → `sha256` equality lookup on **user_tokens** (JOIN users with `disabled_at IS NULL`; also `expires_at` null-or-future) → username; `is_admin` = super-admin bypass; disabled rows invalidate immediately (all of that user's tokens at once) |
+| LDAP login | enterprise LDAP/AD (`[auth.ldap]`, dual bind forms: direct-bind `dn_template` or service-account search `user_base`+`user_filter`) | username+password → LDAP bind verification → **JIT account creation** (never super-admin) or an existing same-name account → a token is issued into user_tokens; identity authority rests with the LDAP password — no source distinction |
+| OAuth (authorization layer, not a login mode) | `[auth.oauth]` on top of the above | browser authorize+consent → JWT HS256 as a **fifth credential channel** (§4.5) |
+
+Legacy `[auth]` note: the section was removed — legacy keys such as `tokens`/`admins` are rejected at the TOML parse layer, and an `[auth]` section with neither legal sub-key (`ldap` / `oauth`) present — i.e. an empty section — still fails startup with migration guidance attached.
+
+Channel and credential semantics:
+
+- **Three channels**: `Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` headers; hitting `?token=<t>` once on any browser page exchanges it for an **HttpOnly SameSite=Lax** cookie.
+- Bootstrap comparison is a constant-time XOR fold; the users-table path is a sha256 equality lookup on user_tokens (empty credentials early-return, skipping the probe); the same token hitting both sources logs a **warn at startup, not a crash** (bootstrap wins; 2^256 is theoretically unreachable); an empty-string auth_token fails startup (config errors must not be silent).
+- The username whitelist is `^[a-z0-9][a-z0-9_-]{0,31}$` (no colons — the scope delimiter); the reserved name `default` cannot be created; the bootstrap token whitelist is `[A-Za-z0-9-._~+/=]` (user tokens are server-generated and always hex, naturally compliant).
+- **401 (unauthenticated) / 403 (authenticated, unauthorized)** are strictly distinguished.
+- Credential effective timing: bootstrap requires a config change + restart; user tokens take effect **immediately** on create/issue/revoke/disable/enable (no restart); `reset-token` = revoke **all** of that user's tokens + issue one new (the "reset = nuke" mental model holds under multi-token).
+- **Multi-token semantics**: one row per token in user_tokens, each labeled (login label / `migrated` / `reset` / `created`, clamped at 128 chars) — one person, multiple machines, each machine logs in and holds its own token, none kicks another; single-token revocation is targeted by row id, idempotent 204; a deleted user's rows are cascade-cleaned before the users row (hand-written three-statement order, both backends).
+- **TTL per login**: token TTL is **optional per login** — the `POST /api/auth/login` body key `expires_in_secs` / CLI `lingtai login --ttl-secs` (server-side clamp 60s..365d, default = permanent, zero drift; JIT account creation honors it too) — landing in `user_tokens.expires_at` and enforced at authentication; reset-token keeps issuing a permanent token.
+- **Transport-face hardening**: `[server] cookie_secure = true` appends `Secure` to the login cookie (HTTPS reverse-proxy deployments; key in [docs/configuration.md](configuration.md) §1); startup warns once when no auth is configured on a non-loopback bind (the default `0.0.0.0:8420` qualifies — the intranet-trust positioning made visible, never fires for the authenticated forms); the nginx access-log recipe keeping `?token=` out of logs is in [docs/deployment.md](deployment.md) §5.
+
+### 4.2 The Login Pipeline (implemented once, three faces)
+
+REST `POST /api/auth/login` / Web UI `/login` form / CLI `lingtai login` over REST share one pipeline (the flow is carried by the figure above; the text keeps the semantics and boundaries):
+
+- The auth middleware admits these login endpoints **unauthenticated** while `[auth.ldap]` is configured (one holds no token before logging in); unconfigured, `POST /api/auth/login` answers 404 outright and `POST /login` follows the UI-face fork described below; with auth off entirely, `/login` is not mounted.
+- Error ladder: unconfigured `[auth.ldap]` → 404 (capability not exposed — zero drift); missing body fields 422; username whitelist/reserved-name 400 (checked before the LDAP call); wrong credentials 401; upstream unreachable/timeout 503 (honest upstream errors); disabled account 403 (no auto-reenable).
+- Pass → JIT creation (audited `user.created`) or continue; token 32-byte hex, sha256 into user_tokens, audited `user.ldap_login` + `user.token_issued`.
+- With `[auth.ldap]` configured, GET `/login` renders a username+password form (zero JS; success sets the auth cookie + 302 `/`); unconfigured, the page is the standing notice page, and POST is answered per caller — no credentials → the existing 401, valid credentials → 404 at the handler; the existing `?token=` exchange flow is unchanged (two UI login paths coexist).
+- CLI `lingtai login [--label]` reads the password hidden (or `LINGTAI_PASSWORD`), writes the token to `[client] auth_token`, prints only the last 4 digits.
+- Password handling (LDAP): never into logs, never into argv, never into audit payloads or error bodies (503 carries a generic message); **failed logins emit no audit event** — brute-force auditing belongs to the LDAP server's logs (an honestly recorded boundary); each login opens one fresh LDAP connection, used and dropped (no pool), timeout default 5s.
+
+### 4.3 The User Management Surface
+
+- The nine `/api/users` method endpoints (list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens list/token revoke) + the UI `/users` page, super-admin only.
+- Tokens from create/reset/login are returned or cookie-set once (plaintext never stored/logged/evented).
+- Disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed; PATCH demoting the last super-admin including oneself → 409, same single-statement lock).
+- Nine `user.*` audit event kinds — created/token_reset/disabled/enabled/deleted/role_changed/token_revoked carry the target username (+ role_changed adds is_admin, token_revoked adds the row id); the login pair ldap_login/token_issued carries username + machine label (never a password), and token_issued additionally carries `expires_in_secs` (the clamped effective value) when a login TTL was requested (absent for permanent tokens).
+
+### 4.4 /mcp Direct Connection and Tool-Layer Identity Clamping
+
+The historical super-admin-only direct-connection gate is retired — tool-layer identity propagation (auth_mw injects MemIdentity, extracted to the tools through rmcp extensions) plus the **scope/owner/row-level three-level clamp** holds the line:
+
+- For a non-super-admin, scope is always `personal:<sub>` (an explicitly out-of-bounds scope → tool error invalid_params, the "identity clamp" message — never silently rewritten), mem_capture owner is forced to the session sub, and the by-id direct-fetch tools sit behind a row-level gate sealing cross-library fetches.
+- A normal user's credentials (JWT/static token/cookie) connecting directly are **usable under clamping** — the old super-admin-bypass hole is closed at the tool layer; super-admin direct connection stays free; no-auth stays fully open (zero drift).
+- Normal-user Agents may still go through the local gateway (8421, REST identity holding that user's token — the full form for team/project shared-library reads/writes) or REST.
+- Identity-aware self-check gates: the configured-owner self-check behind `mem_edit`/`mem_deprecate`/`mem_feedback` judges a non-super-admin session by the session identity (proposals/feedback on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
+- Event actor linkage: proposal/feedback/capture events from a non-super direct session carry the session username as actor, aligned with the REST `human:<user>` convention; no-identity/gateway sessions keep the "agent" status quo.
+- Deferred: fine-grained team/project ACLs on the MCP face.
+
+### 4.5 The OAuth Authorization Layer
+
+OAuth is **not a fifth login mode** — it is an authorization layer stacked on top of the existing forms (the browser flow rides on the login session; the issued JWT is a fifth credential channel).
+
+- `[auth.oauth]` present enables the built-in lightweight AS — authorization code + **PKCE S256** (plain rejected) + public-client dynamic registration (persisted in dream_state kv under `oauth:client:{id}` — no new tables) + a zero-JS consent page reusing the /login session (the LDAP form mode is the browser flow's full support face — a bootstrap-token-only mode has no form; that OAuth browser-flow broken link is a known deferred boundary).
+- `POST /oauth/token` issues a **JWT HS256, 60min default** (`token_ttl_secs`; a value below 60 fails startup), its `super` claim following the authorizing identity's level; `Bearer <JWT>` is a **fifth credential channel** injecting AuthContext (is_super from the super claim, full REST ACL). Refresh tokens: the token endpoint's second grant branch (see [docs/deployment.md](deployment.md)).
+- Direct-connection semantics: a normal-user JWT connects directly usable under clamping (see §4.4), a super-admin JWT stays free (the "eliminating the long-term-token distribution face for MCP clients" benefit preserved).
+- Prerequisites: `[server] auth_token` present (auth off + the section present fails startup); the whole section absent = every OAuth face 404 / JWT channel inert (zero drift); `issuer` is derived from the Host header (a reverse proxy must pass Host through).
+- A credential-less /mcp 401 carries a `WWW-Authenticate` resource_metadata discovery anchor. Fine-grained scope clamping stays deferred.
+
+The wire flow in one sentence (carried by the gate-chain figure above): an unauthenticated `GET /mcp` answers 401 with the resource_metadata anchor → `/.well-known/oauth-protected-resource` points at this server's AS → `/.well-known/oauth-authorization-server` publishes the metadata → `POST /oauth/register` (first contact) persists a client_id → the browser `GET /oauth/authorize` round-trip (login + consent) returns a code → `POST /oauth/token` (code+verifier) issues the JWT → `GET /mcp` with `Bearer <JWT>` opens the MCP session.
+
+### 4.6 scope Namespaces
 
 - `personal:<user>`: **private by default** — visible and writable only by the owner (and the super-admin); explicit ACL rows can open it up.
 - `team:<name>`: **authenticated-reader by default** — any authenticated user can read; writing requires writer/admin.
@@ -514,9 +550,9 @@ scope is the first dimension of access control: §4.1 defines the namespaces, §
 - **Third-segment sub-scopes follow the root**: `team:<group>:<project>` carries no independent tier — visibility is adjudicated by the owning two-segment root's tier.
 - **Member subtree inheritance** (team_members): a member row `(team:<name>, user, role)` makes that root's subtree visible to the member — **explicit row > member row > tier**: members and explicit ACL rows on a private root stay visible (intentional grants keep the crack open).
 - **`personal:*` is rejected from tiers** (400 at the write surface) — personal privacy semantics are independent and never enter the tier face.
-- Root names follow the username whitelist `^[a-z0-9][a-z0-9_-]{0,31}$` (no colon = guarantees a two-segment root; `_` is legal — the LIKE pitfall it dodges is laid out in §4.2).
+- Root names follow the username whitelist `^[a-z0-9][a-z0-9_-]{0,31}$` (no colon = guarantees a two-segment root; `_` is legal — the LIKE pitfall it dodges is laid out in §4.7).
 
-### 4.2 Row-Level Filter Predicate (cross-ledger read gating)
+### 4.7 Row-Level Filter Predicate (cross-ledger read gating)
 
 List/search inject at the SQL layer (identical shape on both backends; subtree matching uses **substr byte-exact equality**, not LIKE — `_` is a single-character LIKE wildcard and whitelist-legal (`a_b`), so `LIKE 'team:foo_bar:%'` would over-match the `team:fooXbar` subtree; substr equality is byte-exact and wildcard semantics never apply):
 
@@ -544,11 +580,9 @@ Key points:
 - Isolation is expressed as **invisible (empty set), not 403** (403 lives only on write faces and the management surface).
 - Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion (`ScopeView::is_visible` is the isomorphic decision tree; the SQL/in-memory two expressions × sqlite/pg two backends are locked four-way equivalent by parameterized tests).
 
-### 4.3 scope Prefix Syntax
+**scope prefix syntax.** `?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `mem_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
 
-`?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `mem_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
-
-### 4.4 ACL and the Management Surface
+### 4.8 ACL and the Management Surface
 
 `/api/acl` (GET list / PUT·DELETE `/api/acl/{scope}`) is **super-admin only**. The UI `/acl` page carries the same authority.
 
@@ -584,103 +618,44 @@ Invariant = a mapped project's tier must be **≤** its team's tier (openness pa
 
 Boundaries: an unmapped project sets tiers freely (no ceiling); `personal:*` is rejected (400); explicit ACL rows override tiers; on the promote chain internal → private is the tightening direction and always legal (an inverted state cannot exist from the root).
 
-## 5. Authentication and Identity (progressive, backward compatible)
+## 5. Write Paths and Effectiveness (How You Get In: the Road)
 
-Four login forms stack progressively; an OAuth authorization layer rides on top and issues a fifth credential channel. Each step up is opt-in — the previous world keeps its behavior byte-for-byte.
+Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces always land pending** (REST save, MCP `mem_add` — they reach active only through human approval); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
 
-### 5.1 The Four Login Forms and Credential Channels
+![Write paths and landing states](images/write-paths.svg)
 
-| Mode | Identity source | Identity |
-|---|---|---|
-| No auth (default) | no auth key configured | Fully open (intranet trust period; the x-lingtai-actor header is a display name only) |
-| Bootstrap single token | `[server] auth_token = "..."` | Always maps to the super-admin **"default"** (constant-time comparison, never stored) |
-| Multi-user (accounts in the users table) | users table (the super-admin creates accounts via `POST /api/users` / UI `/users`; legacy `[auth]` — note below) | token → `sha256` equality lookup on **user_tokens** (JOIN users with `disabled_at IS NULL`; also `expires_at` null-or-future) → username; `is_admin` = super-admin bypass; disabled rows invalidate immediately (all of that user's tokens at once) |
-| LDAP login | enterprise LDAP/AD (`[auth.ldap]`, dual bind forms: direct-bind `dn_template` or service-account search `user_base`+`user_filter`) | username+password → LDAP bind verification → **JIT account creation** (never super-admin) or an existing same-name account → a token is issued into user_tokens; identity authority rests with the LDAP password — no source distinction |
+### 5.1 Write-Surface Panorama (who writes, landing in which state)
 
-Legacy `[auth]` note: the section was removed — legacy keys such as `tokens`/`admins` are rejected at the TOML parse layer, and an `[auth]` section with neither legal sub-key (`ldap` / `oauth`) present — i.e. an empty section — still fails startup with migration guidance attached.
+| Entry | Landing |
+|---|---|
+| REST `POST /api/memories` (save) | Always **pending** (the review contract) |
+| MCP `mem_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs) |
+| dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
+| dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
+| The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review |
+| REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
+| The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
+| MCP `mem_edit` / `mem_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
+| `POST /{id}/status` / rollback | Human adjudication actions themselves |
+| UI forms | All of them edit/adjudicate/rollback (no create form) |
+| `POST /api/capture` / MCP `mem_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
 
-Channel and credential semantics:
+### 5.2 The require_approval Write Gate
 
-- **Three channels**: `Authorization: Bearer <t>` / `X-Lingtai-Token: <t>` headers; hitting `?token=<t>` once on any browser page exchanges it for an **HttpOnly SameSite=Lax** cookie.
-- Bootstrap comparison is a constant-time XOR fold; the users-table path is a sha256 equality lookup on user_tokens (empty credentials early-return, skipping the probe); the same token hitting both sources logs a **warn at startup, not a crash** (bootstrap wins; 2^256 is theoretically unreachable); an empty-string auth_token fails startup (config errors must not be silent).
-- The username whitelist is `^[a-z0-9][a-z0-9_-]{0,31}$` (no colons — the scope delimiter); the reserved name `default` cannot be created; the bootstrap token whitelist is `[A-Za-z0-9-._~+/=]` (user tokens are server-generated and always hex, naturally compliant).
-- **401 (unauthenticated) / 403 (authenticated, unauthorized)** are strictly distinguished.
-- Credential effective timing: bootstrap requires a config change + restart; user tokens take effect **immediately** on create/issue/revoke/disable/enable (no restart); `reset-token` = revoke **all** of that user's tokens + issue one new (the "reset = nuke" mental model holds under multi-token).
-- **Multi-token semantics**: one row per token in user_tokens, each labeled (login label / `migrated` / `reset` / `created`, clamped at 128 chars) — one person, multiple machines, each machine logs in and holds its own token, none kicks another; single-token revocation is targeted by row id, idempotent 204; a deleted user's rows are cascade-cleaned before the users row (hand-written three-statement order, both backends).
-- **TTL per login**: token TTL is **optional per login** — the `POST /api/auth/login` body key `expires_in_secs` / CLI `lingtai login --ttl-secs` (server-side clamp 60s..365d, default = permanent, zero drift; JIT account creation honors it too) — landing in `user_tokens.expires_at` and enforced at authentication; reset-token keeps issuing a permanent token.
-- **Transport-face hardening**: `[server] cookie_secure = true` appends `Secure` to the login cookie (HTTPS reverse-proxy deployments; key in [docs/configuration.md](configuration.md) §1); startup warns once when no auth is configured on a non-loopback bind (the default `0.0.0.0:8420` qualifies — the intranet-trust positioning made visible, never fires for the authenticated forms); the nginx access-log recipe keeping `?token=` out of logs is in [docs/deployment.md](deployment.md) §5.
-
-### 5.2 The Login Pipeline (implemented once, three faces)
-
-REST `POST /api/auth/login` / Web UI `/login` form / CLI `lingtai login` over REST share one pipeline:
-
-- The auth middleware admits these login endpoints **unauthenticated** while `[auth.ldap]` is configured (one holds no token before logging in); unconfigured, `POST /api/auth/login` answers 404 outright and `POST /login` follows the UI-face fork described below; with auth off entirely, `/login` is not mounted.
-- Error ladder: unconfigured `[auth.ldap]` → 404 (capability not exposed — zero drift); missing body fields 422; username whitelist/reserved-name 400 (checked before the LDAP call); wrong credentials 401; upstream unreachable/timeout 503 (honest upstream errors); disabled account 403 (no auto-reenable).
-- Pass → JIT creation (audited `user.created`) or continue; token 32-byte hex, sha256 into user_tokens, audited `user.ldap_login` + `user.token_issued`.
-- With `[auth.ldap]` configured, GET `/login` renders a username+password form (zero JS; success sets the auth cookie + 302 `/`); unconfigured, the page is the standing notice page, and POST is answered per caller — no credentials → the existing 401, valid credentials → 404 at the handler; the existing `?token=` exchange flow is unchanged (two UI login paths coexist).
-- CLI `lingtai login [--label]` reads the password hidden (or `LINGTAI_PASSWORD`), writes the token to `[client] auth_token`, prints only the last 4 digits.
-- Password handling (LDAP): never into logs, never into argv, never into audit payloads or error bodies (503 carries a generic message); **failed logins emit no audit event** — brute-force auditing belongs to the LDAP server's logs (an honestly recorded boundary); each login opens one fresh LDAP connection, used and dropped (no pool), timeout default 5s.
-
-### 5.3 The User Management Surface
-
-- The nine `/api/users` method endpoints (list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens list/token revoke) + the UI `/users` page, super-admin only.
-- Tokens from create/reset/login are returned or cookie-set once (plaintext never stored/logged/evented).
-- Disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed; PATCH demoting the last super-admin including oneself → 409, same single-statement lock).
-- Nine `user.*` audit event kinds — created/token_reset/disabled/enabled/deleted/role_changed/token_revoked carry the target username (+ role_changed adds is_admin, token_revoked adds the row id); the login pair ldap_login/token_issued carries username + machine label (never a password), and token_issued additionally carries `expires_in_secs` (the clamped effective value) when a login TTL was requested (absent for permanent tokens).
-
-### 5.4 /mcp Direct Connection and Tool-Layer Identity Clamping
-
-The historical super-admin-only direct-connection gate is retired — tool-layer identity propagation (auth_mw injects MemIdentity, extracted to the tools through rmcp extensions) plus the **scope/owner/row-level three-level clamp** holds the line:
-
-- For a non-super-admin, scope is always `personal:<sub>` (an explicitly out-of-bounds scope → tool error invalid_params, the "identity clamp" message — never silently rewritten), mem_capture owner is forced to the session sub, and the by-id direct-fetch tools sit behind a row-level gate sealing cross-library fetches.
-- A normal user's credentials (JWT/static token/cookie) connecting directly are **usable under clamping** — the old super-admin-bypass hole is closed at the tool layer; super-admin direct connection stays free; no-auth stays fully open (zero drift).
-- Normal-user Agents may still go through the local gateway (8421, REST identity holding that user's token — the full form for team/project shared-library reads/writes) or REST.
-- Identity-aware self-check gates: the configured-owner self-check behind `mem_edit`/`mem_deprecate`/`mem_feedback` judges a non-super-admin session by the session identity (proposals/feedback on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
-- Event actor linkage: proposal/feedback/capture events from a non-super direct session carry the session username as actor, aligned with the REST `human:<user>` convention; no-identity/gateway sessions keep the "agent" status quo.
-- Deferred: fine-grained team/project ACLs on the MCP face.
-
-### 5.5 Per-User Lifecycle: Export and Layered Erasure
-
-`GET /api/users/{u}/export?format=jsonl|md` (super admin or the user themselves — a normal user is forced to `u == requester`, the owner hard gate; trusted states read by predicate) + `POST /api/users/{u}/purge` (super admin only; scope `memories` default / `full`) form the GDPR/offboarding face.
-
-- Erasure is **layered** (the GDPR-mainstream form):
-  - the personal data body is **physically deleted** (the `personal:<u>` subtree: memories + version chain + vectors + touching edges + the personal entity graph; the full tier adds transcripts + handoffs);
-  - **shared assets survive** (project/team scopes stay even when user-authored — promoted content is a team asset);
-  - the events audit stream is **never deleted, only anonymized** — `actor` and the whitelisted `user.*` payload usernames rewrite to `human:purged:<sha256(username)[..8]>` (same person = same stamp, irreversible, distinguishable).
-- This anonymization UPDATE is **the sole UPDATE face on the append-only events table**, recorded as such in §3.1/§8.3 (GDPR Art.30 makes the processing record an obligation — deleting audit would violate it). Surviving shared-scope version-chain actors are anonymized likewise.
-- A `user.purged` **tombstone** event lands in the same transaction (actor = the operating super admin; payload = scope + ten counts + username_purged) — the erasure's own evidence.
-- purge is idempotent (empty-set rerun = all-zero counts + one more tombstone) and **orthogonal to account deletion** (it never touches users/user_tokens rows — "reset" semantics; offboarding end state = purge + the existing `DELETE /api/users/{u}`; runbook in [docs/deployment.md](deployment.md) §6).
-- Known boundary: pointers in surviving rows may dangle after a purge — the tolerance envelope is recorded in §12.
-
-### 5.6 The OAuth Authorization Layer
-
-OAuth is **not a fifth login mode** — it is an authorization layer stacked on top of the existing forms (the browser flow rides on the login session; the issued JWT is a fifth credential channel).
-
-- `[auth.oauth]` present enables the built-in lightweight AS — authorization code + **PKCE S256** (plain rejected) + public-client dynamic registration (persisted in dream_state kv under `oauth:client:{id}` — no new tables) + a zero-JS consent page reusing the /login session (the LDAP form mode is the browser flow's full support face — a bootstrap-token-only mode has no form; that OAuth browser-flow broken link is a known deferred boundary).
-- `POST /oauth/token` issues a **JWT HS256, 60min default** (`token_ttl_secs`; a value below 60 fails startup), its `super` claim following the authorizing identity's level; `Bearer <JWT>` is a **fifth credential channel** injecting AuthContext (is_super from the super claim, full REST ACL). Refresh tokens: the token endpoint's second grant branch (see [docs/deployment.md](deployment.md)).
-- Direct-connection semantics: a normal-user JWT connects directly usable under clamping (see §5.4), a super-admin JWT stays free (the "eliminating the long-term-token distribution face for MCP clients" benefit preserved).
-- Prerequisites: `[server] auth_token` present (auth off + the section present fails startup); the whole section absent = every OAuth face 404 / JWT channel inert (zero drift); `issuer` is derived from the Host header (a reverse proxy must pass Host through).
-- A credential-less /mcp 401 carries a `WWW-Authenticate` resource_metadata discovery anchor. Fine-grained scope clamping stays deferred.
-
-**OAuth seven-step data flow** (condensed; full version in the process-archive design spec):
-
-```
-MCP client                                          lingtai serve
-  (1) GET /mcp no credentials ────────────→ 401 + WWW-Authenticate(resource_metadata)
-  (2) GET /.well-known/oauth-protected-resource → {authorization_servers:[self]}
-  (3) GET /.well-known/oauth-authorization-server → AS metadata
-  (4) POST /oauth/register (first time) ───→ client_id (kv-persisted)
-  (5) browser GET /oauth/authorize?...&code_challenge=S256
-       └→ /login (if not logged in) → consent page → 302 redirect_uri?code&state
-  (6) POST /oauth/token (code+verifier) ───→ JWT access_token (60min, super claim)
-  (7) GET /mcp Authorization: Bearer <JWT> → verify → MCP session
-       (normal-user JWT usable under tool-layer clamping, super-admin JWT free;
-        the JWT rides full REST ACL)
+```toml
+[governance]
+require_approval = ["team:*"]   # scope prefix list; default empty = status-quo direct pass (zero drift)
 ```
 
-## 6. Retrieval Subsystem (hybrid)
+- Prefix semantics match retrieval's trailing star (`team:*` matches `team:eng`); empty-string/pure-star entries **fail startup**.
+- Matched **new writes** (functional landing spots = upsert-by-source new-source / watch push) land **pending** for human review — anti-poisoning: team-scope sync writes are no longer review-exempt.
+- **The super-admin is equally gated** (governance switches do not discriminate by identity); for the always-pending faces the gate is semantically redundant.
+- watch hitting the gate: push lands pending, pull only pulls active → no sync before approval (the expected governance behavior).
+- Bypass matrix (13 entries verified one by one): no bypass and no over-reach — the only `MemoryStatus::Active` creation point in all production code is the gated upsert branch; dream system writes bypass REST and are untouched by user gates, and users have no path to borrow dream as a bypass.
 
-Retrieval is a hybrid pipeline: BM25 and vector two-road recall, RRF fusion, then weighting and optional precision passes. §6.1 walks the pipeline, §6.2 gives the parameter defaults and calibration conclusions, §6.3 the time filtering.
+## 6. Retrieval (How It Is Read)
+
+Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the gen artifacts) are the read faces Agent clients actually consume.
 
 ![Hybrid retrieval pipeline](images/retrieval-pipeline.svg)
 
@@ -724,7 +699,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
               truncate to limit and return
 ```
 
-(There is no third graph-retrieval road: an RRF road over memory edges once measured negative on real corpus and was abolished — the verdict rationale and the readings live in [docs/frozen-contracts.md](frozen-contracts.md) clause 7; `graph_weight`/`edge_weight_floor`/`rrf_add_road`/`graph_rank` do not exist in the current code.)
+(There is no third graph-retrieval road: an RRF road over memory edges once measured negative on real corpus and was abolished — the reading is quoted in §7.6; `graph_weight`/`edge_weight_floor`/`rrf_add_road`/`graph_rank` do not exist in the current code.)
 
 - **BM25 road (single wiring point)**: `StoreBackend` gains `bm25_native() -> bool` and `bm25_search(query_tokens, filter, cap)` —
   - **None = no built-in channel, the facade falls back to local tantivy** (sqlite always false / the PG escape hatch); **Some = backend-owned** (pg_search mode); **Err = error channel**, SQL failures propagate as-is fail-closed, never swallowed into degraded service;
@@ -766,7 +741,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
 
 Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark LOCOMO experiments; the README tuning guide holds the full tables):
 
-- All weights off (0/0) is the eval global optimum, but the frozen accept-m5 §1 assertion requires "default recency weighting in place" → take the optimum inside the freeze-compatible domain, **0.1/0**.
+- All weights off (0/0) is the eval global optimum, but the default recency weighting is part of the frozen default behavior → take the optimum inside the default-compatible domain, **0.1/0**.
 - **w_c is a measured harmful factor** (0.1 alone pushes lexical recall@5 down to ~0.84); k×weight interactions exist (at k=600 + 0.2/0.2, R@5 collapses to ~0.41). Change parameters with same-seed eval A/B (injected via `LINGTAI_EVAL_EXTRA_TOML`).
 - Public-benchmark (LOCOMO) findings: hybrid_recall 30→100 is a negative gain in both arms (the default 30 is empirically backed); rerank_top 20→50 makes zero difference; MMR λ=0.9 shows a reading but the default stays 0 (production defaults stay untouched until readings land).
 
@@ -777,9 +752,40 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark 
 - Sub-µs edge: PG timestamptz encoding truncates to µs while SQLite ns lexicographic order is exact → on the since side the PG binding layer **rounds up to the next µs**; both backends and both roads (knn/BM25) judge identically (the cost is that rows inside the sub-µs sliding window are consistently excluded; noted in the contract documentation).
 - MCP `mem_search` does **not** take time parameters (wire frozen, following the explain REST-only precedent).
 
-## 7. Dream Offline Consolidation Pipeline (ten passes, `lingtai-dream`)
+### 6.4 The L0 Session Summary Layer
 
-dream turns raw sessions into layered memory offline: ten passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches.
+The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of gen output (clearly distinguished from the review layer):
+
+- `GET /api/l0` (an authenticated global gate, reader+; `[gen] l0=false` → 404): returns `{summary, sessions, generated_at, cached}`.
+- Input: **owner-based scoping** — the window filters by the requester's identity (owner = the token's username; no-auth mode is always `"default"`; unrelated to the `[dream] default_user` config — L0 is a ledger view, not a memory-store view), taking the requester's own most recent `l0_sessions=8` sessions — deduped by (owner, machine, session_id), at descending; other people's rows neither enter the window nor occupy slots; zero own rows returns the empty-summary shape.
+- Pipeline: input redact → a Chinese system prompt (constant) → the LLM ≤ `l0_lines=15` lines → the output redacted again + the line count clamped.
+- Cache (the gen_cache table): fingerprint = the FNV-1a hash of the selected N rows' (id,content) + N (re-capturing the same session changes the fingerprint and triggers a recompute; at does not participate — immune to clock perturbation); on a hit it replays directly without touching the LLM.
+- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the gen side drops the segment and does not block.
+- cache_key is server-side constant-derived (`l0:o=<owner>:s=8:l=15`); query-parameter injection is fully ignored; POST is 405.
+
+### 6.5 Generated Artifacts (`lingtai gen`)
+
+CLI gen pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions, cursor-rules for Cursor, skill-md for Claude Code and the agentskills.io-compatible ecosystem, finetune-data for embedding-model training. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`; cursor-rules `./.cursor/rules/`; skill-md `./.claude/skills`; finetune-data `./finetune-data.jsonl`.
+
+- **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
+  - `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD, the same gauge as the hooks session-end project column);
+  - **a `## Active handoff notes addressed to me` section**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility);
+  - each note lists the from-workstation annotation / a four-field note summary / the docs roster / the count of drill-down-able sessions / the note's id.
+- **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort L0/project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
+  - gen converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
+  - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and gen never strip each other's section;
+  - agents-md keeps whole-file overwrite (its slot is a pure generated artifact, the round-trip design).
+- **cursor-rules**: one `.cursor/rules/` file per active memory (no L0/project-share/handoff sections; those requests are not even sent).
+- **skill-md**: each active **procedural** memory becomes one skill directory `<out>/lingtai-<id>/SKILL.md` (semantic does not enter the skill surface — it is "what", not "how"); frontmatter carries exactly the agentskills.io open standard's two required keys `name` (`lingtai-<id>`) / `description` (headline capped at 300 chars, YAML-quote-escaped against injection).
+  - Governance fully reuses the memory flows: active-only (approval = the existing pending→active gate), content revision = the proposal flow, versioning = memory_versions.
+  - Clean-then-build — stale `lingtai-` prefixed directories are recycled before writing, so the tree is always a snapshot of the current active set (rerun gen to re-sync; snapshot, not a subscription); known boundaries and Claude Code wiring forms in [docs/api.md](api.md) §5 and [docs/integrations.md](integrations.md) §4.2.
+- **finetune-data** (the embedding-selection data pipeline): `lingtai gen --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` + retrieval-mined hard negatives); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
+- **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with gen parameters defaulted, the existing behavior is byte-for-byte unchanged (frozen compatibility threshold).
+- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
+
+## 7. Dream Distillation and Evolution (How It Grows)
+
+dream (`lingtai-dream`) turns raw sessions into layered memory offline: ten passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, and untrusted isolation.
 
 ![Dream ten-pass flow](images/dream-passes.svg)
 
@@ -816,7 +822,7 @@ The scheduler-started info log carries the additive `chat_small` field (whether 
 
 ### 7.3 Auto-Approval Policy
 
-The four pipelines' outputs take effect **with zero human touch** (ruling provenance recorded in the SDD ledger):
+The four pipelines' outputs take effect **with zero human touch**:
 
 - encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/review` page's "Auto-approved (dream)" section replays the latest 20);
 - merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
@@ -863,7 +869,7 @@ Tunable parameters and defaults of the ten passes (kill switches in §7.7):
 - scope mapped via `scope_of_owner`: owner=="default" → `personal:<default_user>`, named → `personal:<owner>`.
 - **Producer-side project tagging**: the prompt judges an optional `project` (slug); valid → three-segment sub-scope `personal:<owner>:<project>`, absent/invalid → the base two segments, zero drift; dedup hit surface = base exact ∪ the `base:` subtree.
 - Over-long input truncated by characters at 24k.
-- The candidate gate excludes `untrusted = 1` rows in SQL pushdown (the §3.1 anti-poisoning isolation).
+- The candidate gate excludes `untrusted = 1` rows in SQL pushdown (the §7.8 anti-poisoning isolation).
 - Idempotency: per-owner cursor `enc:o:<owner>` (when this window holds zero rows for the owner, push to the window end — anti-starvation); dedup is **content-addressed** —
   - source = `lt:t:<machine>:<session_id>:<hash16>` (FNV-1a 64), and `enc:o:<owner>:t:<machine>:<session_id>` records the session's most recently encoded hash — re-capturing the same session with the same content (Unchanged) is a whole-entry NOOP with zero LLM calls;
   - a same-hash hit skips + the `memories_by_source` double check;
@@ -919,7 +925,7 @@ Tunable parameters and defaults of the ten passes (kill switches in §7.7):
   - `distinct` / no-chat / failure falls back to creating a new entity (counted and skipped, the watermark not rolled back).
 - Relations merge into entities/entity_relations (**every relation carries source_memory_id provenance** — Mem0 lacks this, a LingTai differentiator; directed triples do not fold direction; scope discipline as everywhere else — invisible across scopes).
 - Asynchronous graph production does not block the add main road (Mem0 extracts synchronously at add time — the dream async form shares the encode/link philosophy); without chat the disambiguation step degrades to pure exact matching (zero drift).
-- `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` (payload carries the additive `aliases_linked`/`disambiguated` counters; the mis-merge observability boundary is recorded in §12).
+- `[dream.entity_graph] enabled` defaults **false** (a cost gate — one LLM call per memory; the default is revisited once readings land); self-skips inside the pass without chat; event `dream.entity` (payload carries the additive `aliases_linked`/`disambiguated` counters; the mis-merge observability boundary is recorded in §10).
 - Idempotency: `ent:o:<owner>` watermark (the first sweep backfills the stock at full — the watermark starts from zero); re-extracting the same memory does not duplicate entities (UNIQUE(scope,name) idempotent merge); the disambiguation veto memo `ea:<owner>:<hash16>` (an unchanged (pending-names × canonical-set) content hash is not resubmitted to the LLM; cost converges: disambiguation runs only on exact-miss names, so a rich alias library reaches a steady state of zero judgment LLM calls).
 
 **promote** (ninth position, same-round finale after entity).
@@ -950,12 +956,12 @@ The dream entity pass fills that gap: it extracts "entity-predicate-entity" trip
 
 On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations), the two-arm QA-judge reading turns the story into data — the control arm (retrieval top-5 body text as context) scored 0.5275, the graph arm (the same hits plus the `graph_hits` triple text in context) 0.5596 — **+3.2pp (relative +6.1%)**, with `graph_hits` covering 211/218 queries (96.3%).
 
-- Read against retrieval's lack of a graph road (§6.1): stuffing the graph **into** ranking (a third RRF road) measured -19.4% MRR, a negative gain; placing the graph **outside** ranking (an independent context block) measures +3.2pp on QA — the graph's value is consumed outside ranking.
+- Read against retrieval's lack of a graph road (§6.1): stuffing the graph **into** ranking (a third RRF road) measured **-19.4% MRR**, a negative gain; placing the graph **outside** ranking (an independent context block) measures +3.2pp on QA — the graph's value is consumed outside ranking.
 - Honesty notes: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.94σ); generation and judging share one model (self-eval bias — the known QA-judge limitation, see [docs/testing.md](testing.md)); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
 
 ### 7.7 Stats and Kill Switches
 
-- The dream segment of `/api/stats` always carries exactly five keys (encode/audit/upgrade/merge/decay — locked by the accept-m7 frozen assertion), each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
+- The dream segment of `/api/stats` always carries exactly five keys (encode/audit/upgrade/merge/decay — frozen), each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
 - `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats five keys).
 - Kill switches:
   - `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
@@ -963,31 +969,58 @@ On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations
   - `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock;
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
-## 8. Write Paths and Governance
+### 7.8 Retention, TTL, and Untrusted Isolation
 
-The write paths answer "who writes, landing in which state" (§8.1); the governance surfaces stack on top: the write gate (§8.2), audit and feedback signals (§8.3).
+The lifecycle boundaries of what enters and leaves the ledger (the column-level substrate is the §3.1 DDL; the migration entries are v20/v21/v22).
 
-### 8.1 Write-Surface Panorama (who writes, landing in which state)
+**Transcript retention (v20 tombstones).**
 
-| Entry | Landing |
-|---|---|
-| REST `POST /api/memories` (save) | Always **pending** (the review contract; locked by accept-m5) |
-| MCP `mem_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs) |
-| dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
-| dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
-| The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review |
-| REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
-| The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
-| MCP `mem_edit` / `mem_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
-| `POST /{id}/status` / rollback | Human adjudication actions themselves |
-| UI forms | All of them edit/adjudicate/rollback (no create form) |
-| `POST /api/capture` / MCP `mem_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
+- The raw-session layer gains a `purged_at` column (NULL = live; TEXT on SQLite, TIMESTAMPTZ on PG). Retention is **on by default**: `[transcripts] retention_days = 30` (the user ruling and the industry anchor — Claude Code local `cleanupPeriodDays` 30 / cloud 30 / Codex Chronicle >6h / Copilot 90d-tiered; the distilled layer stays long-lived, only the raw layer is short).
+- Expiry is a tombstone, never a delete: `content` blanked + `purged_at` stamped in one statement; the row and all metadata columns stay.
+- Unbroken pointers: the `lt:t:` row-id consumers (`GET /api/transcripts/{id}`, MCP `mem_source`) answer 200 + `status=purged` instead of a broken 404; second-generation content-addressed pointers degrade through the changed→purged path (also unbroken).
+- Two exemptions keep content: **referenced** (an active memory's `sources` names the row id inside an `lt:t:` pointer — non-active references do not exempt) and **not-yet-encoded** (row id beyond the owner's dream watermark `enc:o:<owner>`, or no watermark — never encoded).
+- The scheduler (retention_sched.rs, scheduler-holding roles) batches ≤500 rows per tick oldest-first, warns the pending count before the first round (legacy-library fate visibility; export is the escape hatch), appends a `transcripts.purged` event per productive round, and excludes tombstones from the dream encode candidate set.
+
+**Memory TTL (v21).**
+
+- `memories.expires_at` (NULL = permanent; TEXT on SQLite, TIMESTAMPTZ on PG). Expiry is **read-side dynamic invisibility**, never a state change: rows past `expires_at` drop out of listings and search by default (`include_expired=true` surfaces them; `GET /api/memories/{id}` still returns the row with the field — TTL means invisible-to-retrieval, not gone).
+- Write faces take an optional absolute RFC3339 key (REST save body / MCP `mem_add` additive key; normalized to UTC on store, invalid → 400).
+- No dream cleanup pass, no status mutation (the distilled-layer-stays-long consensus + the soft-invalidation iron rule; raw-layer volume governance already belongs to retention above).
+- Filtering lands as SQL pushdown on the list face and a post-fusion retain on the search face (the row-filter slot — candidate metadata is already loaded there; missing-metadata rows pass through, an availability-side fail-open that keeps the no-TTL-data world byte-identical).
+
+**Untrusted isolation (v22).**
+
+- `transcripts.untrusted` — the external-context marker, set by the capture face's optional payload key (a request parameter, not a config key). The row still lands and reads normally (`lt:t:` provenance unaffected); the dream encode gate excludes it in SQL pushdown (`untrusted = 0`), so untrusted sessions never enter distillation (anti-poisoning: a scraped/pasted external context cannot contaminate the distilled layer).
+- The nineteenth core table `conflicts` — the adjudication-queue substrate; columns and semantics in the DDL above and in §8.2's adjudication flow. Pure additive column + table, zero backfill.
+
+## 8. Governance (How It Is Governed)
+
+Governance stacks on the write paths: the append-only events audit with its feedback signals (§8.1), the two human adjudication flows — conflict resolution and the agent proposal gate (§8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3).
+
+![Governance flows: conflict adjudication and the proposal gate](images/governance-flows.svg)
+
+### 8.1 Audit and Feedback Signals
+
+The events table is append-only: dream passes, review actions, ACL changes, gate interceptions, user lifecycle and login events — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`.
+
+- The user face carries the nine `user.*` kinds (enumerated with their payload keys in §4.3; **failed logins emit nothing** — brute-force auditing belongs to the LDAP server, see §4.2); tokens themselves never appear in any payload.
+- The one recorded UPDATE exception: the purge path's anonymization rewrite (§8.3) — idempotent, other kinds' payloads untouched; everywhere else the append-only contract holds untouched.
+- The tenth kind `user.purged` is the purge tombstone (§8.3).
+
+**The feedback signal flow.**
+
+- Retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `mem_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched).
+- The drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation).
+- The consumption side is deliberately deferred to phase two: decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`.
+
+### 8.2 Conflict Adjudication and the Proposal Flow
+
+The figure carries the two flows; the text keeps the semantics and the boundaries.
 
 **The conflict adjudication flow.**
 
-- The dream side's two suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair) and the audit pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands.
-- The queue = `GET /api/conflicts` (owner-gated, with the explicit-other-owner 403 tightening).
-- Human adjudication is the terminal single point `Lingtai::resolve_conflict` (REST `POST /api/conflicts/{id}/resolve`): a four-branch state machine — two-sided confirm keeps one side (Conflict→active restored) and archives the other through the version-chain snapshot (reason-signed, rollback-able); one-sided confirm restores the target; dismiss restores both present sides as a false positive; the row goes resolved/dismissed one-shot (re-adjudication 409).
+- Sources: the dream side's two suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair) and the audit pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands.
+- The queue = `GET /api/conflicts` (owner-gated, with the explicit-other-owner 403 tightening); human adjudication is the terminal single point `Lingtai::resolve_conflict` (REST `POST /api/conflicts/{id}/resolve`), a four-branch state machine: two-sided confirm keeps one side (conflict→active restored) and archives the other through the version-chain snapshot (reason-signed, rollback-able); one-sided confirm restores the target; dismiss restores both present sides as a false positive; the row goes resolved/dismissed one-shot (re-adjudication 409).
 - Memory migration + row terminal state commit in one DAO transaction, the search index syncs per migrated row (conflict/archived immediately invisible to retrieval), and `conflicts.resolved` audits the terminal (warn-not-fail).
 - The version chain is the safety net throughout — every abandon is a snapshot, every restore is a flip, nothing is ever deleted.
 
@@ -997,75 +1030,42 @@ The write paths answer "who writes, landing in which state" (§8.1); the governa
 - At most one open proposal per target (edit/deprecate alike); audit events `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` record the proposal lifecycle without memory bodies.
 - Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring mem_source.
 
-### 8.2 The require_approval Write Gate
+### 8.3 Per-User Lifecycle: Export and Layered Erasure
 
-```toml
-[governance]
-require_approval = ["team:*"]   # scope prefix list; default empty = status-quo direct pass (zero drift)
-```
+`GET /api/users/{u}/export?format=jsonl|md` (super admin or the user themselves — a normal user is forced to `u == requester`, the owner hard gate; trusted states read by predicate) + `POST /api/users/{u}/purge` (super admin only; scope `memories` default / `full`) form the GDPR/offboarding face.
 
-- Prefix semantics match retrieval's trailing star (`team:*` matches `team:eng`); empty-string/pure-star entries **fail startup**.
-- Matched **new writes** (functional landing spots = upsert-by-source new-source / watch push) land **pending** for human review — anti-poisoning: team-scope sync writes are no longer review-exempt.
-- **The super-admin is equally gated** (governance switches do not discriminate by identity); for the always-pending faces the gate is semantically redundant.
-- watch hitting the gate: push lands pending, pull only pulls active → no sync before approval (the expected governance behavior).
-- Bypass matrix (13 entries verified one by one): no bypass and no over-reach — the only `MemoryStatus::Active` creation point in all production code is the gated upsert branch; dream system writes bypass REST and are untouched by user gates, and users have no path to borrow dream as a bypass.
+- Erasure is **layered** (the GDPR-mainstream form):
+  - the personal data body is **physically deleted** (the `personal:<u>` subtree: memories + version chain + vectors + touching edges + the personal entity graph; the full tier adds transcripts + handoffs);
+  - **shared assets survive** (project/team scopes stay even when user-authored — promoted content is a team asset);
+  - the events audit stream is **never deleted, only anonymized** — `actor` and the whitelisted `user.*` payload usernames rewrite to `human:purged:<sha256(username)[..8]>` (same person = same stamp, irreversible, distinguishable).
+- This anonymization UPDATE is **the sole UPDATE face on the append-only events table**, recorded as such in §3.1/§8.1 (GDPR Art.30 makes the processing record an obligation — deleting audit would violate it). Surviving shared-scope version-chain actors are anonymized likewise.
+- A `user.purged` **tombstone** event lands in the same transaction (actor = the operating super admin; payload = scope + ten counts + username_purged) — the erasure's own evidence.
+- purge is idempotent (empty-set rerun = all-zero counts + one more tombstone) and **orthogonal to account deletion** (it never touches users/user_tokens rows — "reset" semantics; offboarding end state = purge + the existing `DELETE /api/users/{u}`; runbook in [docs/deployment.md](deployment.md) §6).
+- Known boundary: pointers in surviving rows may dangle after a purge — the tolerance envelope is recorded in §10.
 
-### 8.3 Audit
+## 9. Running and Operations (How It Runs)
 
-The events table is append-only: dream passes, review actions, ACL changes, gate interceptions, user lifecycle and login events — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`.
+### 9.1 Deployment Forms
 
-- The user face carries the nine `user.*` kinds (enumerated with their payload keys in §5.3; **failed logins emit nothing** — brute-force auditing belongs to the LDAP server, see §5); tokens themselves never appear in any payload.
-- The one recorded UPDATE exception: the purge path's anonymization rewrite (§5.5) — idempotent, other kinds' payloads untouched; everywhere else the append-only contract holds untouched.
-- The tenth kind `user.purged` is the purge tombstone (§5.5).
+Two serve forms plus the per-machine gateway and sync (modes and ports in §2.3; the full matrix with provisioning, runbooks, and the graph-engine axis is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway; `lingtai watch` as the two-machine reconciliation sync.
 
-**The feedback signal flow.**
+![Deployment topologies](images/deployment-topologies.svg)
 
-- Retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `mem_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched).
-- The drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation).
-- The consumption side is deliberately deferred to phase two: decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`.
+### 9.2 Backup
 
-## 9. The L0 Session Summary Layer
+- serve runs a snapshot loop: periodic `Lingtai::snapshot()` into `<data_dir>/backups/`, then pruning beyond `keep` by timestamp-filename order (timestamp lexicographic = chronological); a failed round logs an error and the loop continues.
+- The PG team form backs up via pg_dump; secrets never enter logs or argv (DSNs, pg_dump — see [docs/deployment.md](deployment.md) §5).
+- Restore, disaster recovery, and the automatic startup migrations are documented in [docs/deployment.md](deployment.md) §4.
 
-The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of gen output (clearly distinguished from the review layer):
+### 9.3 Security Posture
 
-- `GET /api/l0` (an authenticated global gate, reader+; `[gen] l0=false` → 404): returns `{summary, sessions, generated_at, cached}`.
-- Input: **owner-based scoping** — the window filters by the requester's identity (owner = the token's username; no-auth mode is always `"default"`; unrelated to the `[dream] default_user` config — L0 is a ledger view, not a memory-store view), taking the requester's own most recent `l0_sessions=8` sessions — deduped by (owner, machine, session_id), at descending; other people's rows neither enter the window nor occupy slots; zero own rows returns the empty-summary shape.
-- Pipeline: input redact → a Chinese system prompt (constant) → the LLM ≤ `l0_lines=15` lines → the output redacted again + the line count clamped.
-- Cache (the gen_cache table): fingerprint = the FNV-1a hash of the selected N rows' (id,content) + N (re-capturing the same session changes the fingerprint and triggers a recompute; at does not participate — immune to clock perturbation); on a hit it replays directly without touching the LLM.
-- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the gen side drops the segment and does not block.
-- cache_key is server-side constant-derived (`l0:o=<owner>:s=8:l=15`); query-parameter injection is fully ignored; POST is 405.
-
-## 10. Generated Artifacts (`lingtai gen`)
-
-CLI gen pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions, cursor-rules for Cursor, skill-md for Claude Code and the agentskills.io-compatible ecosystem, finetune-data for embedding-model training. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`; cursor-rules `./.cursor/rules/`; skill-md `./.claude/skills`; finetune-data `./finetune-data.jsonl`.
-
-- **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
-  - `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD, the same gauge as the hooks session-end project column);
-  - **a `## Active handoff notes addressed to me` section**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility);
-  - each note lists the from-workstation annotation / a four-field note summary / the docs roster / the count of drill-down-able sessions / the note's id.
-- **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort L0/project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
-  - gen converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
-  - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and gen never strip each other's section;
-  - agents-md keeps whole-file overwrite (its slot is a pure generated artifact, the round-trip design).
-- **cursor-rules**: one `.cursor/rules/` file per active memory (no L0/project-share/handoff sections; those requests are not even sent).
-- **skill-md**: each active **procedural** memory becomes one skill directory `<out>/lingtai-<id>/SKILL.md` (semantic does not enter the skill surface — it is "what", not "how"); frontmatter carries exactly the agentskills.io open standard's two required keys `name` (`lingtai-<id>`) / `description` (headline capped at 300 chars, YAML-quote-escaped against injection).
-  - Governance fully reuses the memory flows: active-only (approval = the existing pending→active gate), content revision = the proposal flow, versioning = memory_versions.
-  - Clean-then-build — stale `lingtai-` prefixed directories are recycled before writing, so the tree is always a snapshot of the current active set (rerun gen to re-sync; snapshot, not a subscription); known boundaries and Claude Code wiring forms in [docs/api.md](api.md) §5 and [docs/integrations.md](integrations.md) §4.2.
-- **finetune-data** (the embedding-selection data pipeline): `lingtai gen --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` + retrieval-mined hard negatives); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
-- **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with gen parameters defaulted, the existing behavior is byte-for-byte unchanged (the frozen contract's "compatibility rule" threshold; clauses in [docs/frozen-contracts.md](frozen-contracts.md)).
-- Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
-
-## 11. Security Posture
-
-The security posture has two parts: the redact pattern library (§11.1) and the other hardening (§11.2).
-
-### 11.1 The redact Pattern Library (redact.rs, 16+ patterns)
+**The redact pattern library (redact.rs, 16+ patterns).**
 
 Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignment family (incl. password=), Bearer, JWT (eyJ...), `sk-`, `AIza[0-9A-Za-z_-]{35}`, `AKIA...`, `gh*`/`glpat`, `xox[abprse]` (Slack), **scheme-less credential pairs** `user:pass@host`, **truncated PEM blocks** (BEGIN without END; line-length guard {1,4096}). Hits are replaced with `[REDACTED:<kind>]` and counted.
 
 **Known miss surface (declared in the README)**: generalized assignment keys, low-entropy tokens, split mutations, IPv6 userinfo; the conservative false-positive surface: `mailto:`, Windows paths `C:\Users\foo@bar.com`. The boundaries of static regexes are documented honestly — no false promises.
 
-### 11.2 Other Hardening
+**Other hardening.**
 
 - Secrets never enter logs/argv (pg_dump, DSNs — see [docs/deployment.md](deployment.md)); the LLM api_key enters only the client constructor.
 - Per-user rate limiting: `[server] rate_limit_per_min > 0` mounts a 60s fixed-window counter keyed by **token fingerprint** (first 16 hex of sha256(token); extraction shares the auth three channels, no identity-table resolution; super-admin not exempt) as one middleware layer over `/api/*` + `/mcp`.
@@ -1075,11 +1075,11 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 - UI html_escape covers everything; SQL is parameterized throughout (including the time-filter boundary-normalized strings).
 - transcripts raw text is not redacted; tenant isolation (the owner gate + the handoff-note narrow-release invariant owner==from_user) is its security boundary.
 
-## 12. Known Boundaries and Long-Term Roadmap
+## 10. Known Boundaries and Long-Term Roadmap
 
 **Known boundaries** (each locked by tests or documentation; changes must clear the corresponding threshold):
 
-- **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§11.1); the L0 owner-based scoping and its "unreviewed" positioning (§9).
+- **Retrieval and ranking**: over-fetch truncation semantics (§6.1 — under extreme score ties, in-window items may still be truncated); the sub-µs time sliding window (§6.3); other reranker shapes are not in the pipeline (the tei/cohere dual forms are in); the redact miss surface (§9.3); the L0 owner-based scoping and its "unreviewed" positioning (§6.4).
 - **transcripts tenant isolation**:
   - **default_user name collision** — when configured to a named owner's same-name value, both land in `personal:alice`; audit reverse-derivation always takes default; the profile's single key is later-write-overwrites (the version chain keeps the trail, rollback-able);
   - **the /mcp shared default tenant** — narrowed by tool-layer clamping: a non-super-admin direct-mount session's captures are owner-clamped to the session sub and land in that user's ledger; only super-admin/no-auth direct-mount sessions (carrying no clamping identity) keep landing captures in default, with their rewrite linkage hitting across ledgers at full breadth (the collision surface = the super-admin/no-auth face).
@@ -1123,4 +1123,4 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 
 ---
 
-*Maintenance convention: this document rolls forward as the corresponding architecture surface changes; README is the entry-point quick view and yields to this document on conflict; the per-change revision ledger lives in the specs under `docs/specs/` (process output records).*
+*Maintenance convention: this document rolls forward as the corresponding architecture surface changes; README is the entry-point quick view and yields to this document on conflict.*
