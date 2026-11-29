@@ -9,7 +9,7 @@
 > 3. **「全绿」意味着什么？** —— 全量测试标准（§3）与锁定端到端行为的验收脚本体系（§4）。
 > 4. **真库测试需要什么环境？** —— 测试容器矩阵与陷阱清单（§5）。
 >
-> 配置键参考见 [configuration.md](configuration.md)；验收脚本冻结规约的条款本体见 [frozen-contracts.md](frozen-contracts.md)。
+> 配置键参考见 [configuration.md](configuration.zh-CN.md)；验收脚本冻结规约的条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。
 
 ## 1. 跑一次评测（`lingtai eval`）
 
@@ -129,7 +129,7 @@ QA 面沿既有旗标与注入（`--qa-judge`〔+细化旗标〕+ `LINGTAI_EVAL_
 
 - **judge 口径声明（跨系统数字不可直接比）**：灵台 QA judge 是严格 0/1（报告 `qa_judge.judge_form: "strict_0_1"` 键自证）；Mem0 memory-benchmarks 是数值分 ≥0.5 计对——两口径数字**不可直接比**。
 - **QA 上下文窗**：灵台 top-5 vs Mem0 top-200——扩窗在本仓自有实验中实测为负收益（弱共识挤强命中）；窗宽差异是实测裁定非缺陷。
-- **天花板披露（如实）**：bge-m3 下 r@20 ≈ 0.716 是检索面硬上限——gold 双路 top-100 都进不了（见 architecture.md §12 远期候选「更强嵌入模型」）。公共基准 answer 准确率被此封顶；下文的嵌入选型读数就是对该天花板的直接探查。
+- **天花板披露（如实）**：bge-m3 下 r@20 ≈ 0.716 是检索面硬上限——gold 双路 top-100 都进不了（见 architecture.zh-CN.md §12 远期候选「更强嵌入模型」）。公共基准 answer 准确率被此封顶；下文的嵌入选型读数就是对该天花板的直接探查。
 
 ### 2.3 嵌入模型选型——bge-m3 留任（两轮终局）
 
@@ -221,7 +221,7 @@ v4 devlog 冻结库（1342 记忆、8565 link 边、混合形态带嵌入、219 
 
 ## 4. 验收脚本体系
 
-里程碑验收端到端锁行为；冻结规约条款本体见 [frozen-contracts.md](frozen-contracts.md)。两轮脚本精简后，活跃验收面收口为单脚本 + 公共骨架，其余归档。
+里程碑验收端到端锁行为；冻结规约条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。两轮脚本精简后，活跃验收面收口为单脚本 + 公共骨架，其余归档。
 
 ### 4.1 活跃面
 

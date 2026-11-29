@@ -2,7 +2,7 @@
 
 中文 | [English](deployment.md)
 
-> **本文档是什么**：把 LingTai 作为服务搭建并运维的参考——四种部署形态（单机/团队/集群/远程托管 MCP）、两套存储后端（SQLite 零配置与 PostgreSQL 三件套），以及运维面：备份与灾备、schema 迁移、单写者守卫、图引擎轴、凭证与日志卫生、transcripts 保留、per-user 导出/抹除。**给谁看**：安装并运行服务端的人。成员机接入（watch 同步、Claude Code hooks、`lingtai local` 网关）见 [integrations.md](integrations.md)；配置键全参考见 [configuration.md](configuration.md)；测试容器环境见 [testing.md](testing.md)。
+> **本文档是什么**：把 LingTai 作为服务搭建并运维的参考——四种部署形态（单机/团队/集群/远程托管 MCP）、两套存储后端（SQLite 零配置与 PostgreSQL 三件套），以及运维面：备份与灾备、schema 迁移、单写者守卫、图引擎轴、凭证与日志卫生、transcripts 保留、per-user 导出/抹除。**给谁看**：安装并运行服务端的人。成员机接入（watch 同步、Claude Code hooks、`lingtai local` 网关）见 [integrations.md](integrations.zh-CN.md)；配置键全参考见 [configuration.md](configuration.zh-CN.md)；测试容器环境见 [testing.md](testing.zh-CN.md)。
 
 ## 1. 形态速览
 
@@ -18,7 +18,7 @@ A 与 B 是基础形态（§2、§3）；C 与 D 在其上扩容或外露（§7�
 ## 2. 形态 A——单机（SQLite，零配置）
 
 1. **启动**：`cargo build --release`，然后 `./target/release/lingtai serve`。无配置文件时存储后端缺省 SQLite（缺省 `data_dir`），bind `0.0.0.0:8420`——REST + MCP(http) + Web UI，无需准备任何东西。
-2. **接 agent 客户端**：Claude Code hooks 指本机（接入物见 [integrations.md](integrations.md)）；`lingtai local` 网关（127.0.0.1:8421 的 stdio-MCP 反代）在单机形态下可选。
+2. **接 agent 客户端**：Claude Code hooks 指本机（接入物见 [integrations.md](integrations.zh-CN.md)）；`lingtai local` 网关（127.0.0.1:8421 的 stdio-MCP 反代）在单机形态下可选。
 3. **健康自检**：`lingtai doctor`（§5.6）。
 
 该形态须知的两个行为：
@@ -52,7 +52,7 @@ dsn = "postgresql://user:pass@host:5432/lingtai"
 max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显式逃生舱
 ```
 
-团队完整模板是 `config.server.example.toml`（键位说明见 [configuration.md](configuration.md)）。
+团队完整模板是 `config.server.example.toml`（键位说明见 [configuration.md](configuration.zh-CN.md)）。
 
 ### 3.3 启动——迁移与单写者守卫
 
@@ -74,16 +74,16 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 配置：权威键是 `[storage.graph] graph_backend`（未设时回落 `[storage.postgres] graph_backend`）。`"neo4j"` 与存储正交——sqlite/PG + Neo4j 均合法；sqlite + age 启动拒绝（同库同事务前提）；`[storage.graph.neo4j]` 的 `{uri,user,password}` 三键必填。
 
-**`memory_edges` 表恒为事实源**：图引擎只作查询面镜像，节点元数据实时自 `memories` 表装配，检索融合路径零触碰（换图引擎不改检索行为）。三实现同数据同查询集合一致由真容器用例锁定（容器矩阵见 [testing.md](testing.md)）。
+**`memory_edges` 表恒为事实源**：图引擎只作查询面镜像，节点元数据实时自 `memories` 表装配，检索融合路径零触碰（换图引擎不改检索行为）。三实现同数据同查询集合一致由真容器用例锁定（容器矩阵见 [testing.md](testing.zh-CN.md)）。
 
 ### 3.5 成员机
 
-每名成员配 `~/.lingtai/config.toml`（`server_url` + token）并跑 watch 同步（见 [integrations.md](integrations.md)）；管理员用 Web UI 做 review 与 ACL 管理。
+每名成员配 `~/.lingtai/config.toml`（`server_url` + token）并跑 watch 同步（见 [integrations.md](integrations.zh-CN.md)）；管理员用 Web UI 做 review 与 ACL 管理。
 
 ### 3.6 鉴权——token 账号，或 LDAP 自助
 
-- **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.md) §1a。
-- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.md) §1a；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员），账号流随之倒转——成员**自助接入**：每台机器 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。
+- **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §1a。
+- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §1a；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员），账号流随之倒转——成员**自助接入**：每台机器 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。
 
 ### 3.7 多团队 runbook（按序）
 
@@ -102,7 +102,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ### 4.2 灾备与恢复
 
 - **pg_search 形态灾备**：dump 产物内嵌 bm25 索引 DDL 与扩展项——恢复目标库必须具备 pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'`（否则 restore 建索引处硬失败，正确拦下「恢复到跑不了 BM25 的库」）。paradedb 镜像全新库 restore 可能打 `schema "paradedb" already exists`——已知良性 ignore。
-- 恢复链路由活跃验收脚本 `scripts/accept-m3.sh` 端到端演练（段 B：dump → 全新库 restore → connect → bm25 命中；脚本体系见 [testing.md](testing.md)）。
+- 恢复链路由活跃验收脚本 `scripts/accept-m3.sh` 端到端演练（段 B：dump → 全新库 restore → connect → bm25 命中；脚本体系见 [testing.md](testing.zh-CN.md)）。
 
 ### 4.3 schema 迁移（每次启动自动）
 
@@ -118,7 +118,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 1. **日志不落 query string**：随仓 `environments/cluster/nginx.conf` 显式声明 `log_format`，以 `$uri`（归一化路径）替代 `$request`（完整请求行）——token 参数不进 access log（样例受静态测试锁定）。自管反代照抄同款配方——log_format 中不得出现 `$request`/`$args`。
 2. **凭证不走 URL**：配置 `[auth.ldap]` 后人类走 `/login` 表单或 CLI `lingtai login`（密码在 POST body / 隐藏读，永不进 URL）；`?token=` 留给程序化/书签用法。
-3. **压缩暴露窗口**：短寿命 login token——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`，服务端钳 60 秒..365 天，缺省永久（§3.6；[configuration.md](configuration.md) §1a）。
+3. **压缩暴露窗口**：短寿命 login token——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`，服务端钳 60 秒..365 天，缺省永久（§3.6；[configuration.md](configuration.zh-CN.md) §1a）。
 
 ### 5.2 无鉴权启动警告
 
@@ -126,7 +126,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ### 5.3 cookie Secure 标记
 
-TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`（仅经 HTTPS 发送）。纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。键参考见 [configuration.md](configuration.md) §1。
+TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`（仅经 HTTPS 发送）。纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。键参考见 [configuration.md](configuration.zh-CN.md) §1。
 
 ### 5.4 DSN 安全
 
@@ -190,7 +190,7 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 - **worker 恒 1 副本**：双 worker 会 fail-fast 重启循环（重启风暴）——不是 HA 手段。worker 可用性 = `restart: always` + api 面独立存活（worker 挂掉调度停但 api 副本继续服务读/在线写，dream 产物等 worker 拉起；起停 / doctor / 冒烟三步与滚动升级命令见 `environments/cluster/README.md`）。
 - **PG 连接预算**：N × api `max_pool` + worker `max_pool` + 守卫 1 条 ≤ PG `max_connections`——按副本数在 server.toml 调整。
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
-- **成员接入零变化**：`server_url` 指 nginx 地址，watch / `lingtai local` 网关照旧（见 [integrations.md](integrations.md)）。
+- **成员接入零变化**：`server_url` 指 nginx 地址，watch / `lingtai local` 网关照旧（见 [integrations.md](integrations.zh-CN.md)）。
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 access log 配方（query string 不落日志——见 §5.1）。
 
 ### 7.2 形态 D——远程托管 MCP（OAuth 授权层）
@@ -199,11 +199,11 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 
 - `[server] auth_token`——前提：鉴权须开启（鉴权关闭 + `[auth.oauth]` 在场启动报错）；
 - `[auth.ldap]`——表单登录，浏览器流的完整支持面。bootstrap-token-only 部署无表单，但换发流通路实测可用：浏览器打开授权 URL 时直接附 `&token=<bootstrap>`——`?token=` 换发分支 302 剥 token 回 authorize + Set-Cookie，登录态即成（表单 UX 仍限 LDAP 形态）；
-- `[auth.oauth]`——键表见 [configuration.md](configuration.md) §1b；整段缺席 = 全部 OAuth 面 404 零漂移。
+- `[auth.oauth]`——键表见 [configuration.md](configuration.zh-CN.md) §1b；整段缺席 = 全部 OAuth 面 404 零漂移。
 
-MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.md) §5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。
+MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。
 
-**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.md) §5）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
+**超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §5）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
 
 **refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）——授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL），刷新 rotate-on-use（旧删新发——防重放）并做 client 绑定校验。60 分钟 access token 到期后 MCP client 不再被迫重走浏览器授权流。
 
@@ -232,5 +232,5 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 - 真企业 LDAP/AD 接入：三面真跑通一次登录——REST `POST /api/auth/login`、`/login` 网页表单、CLI `lingtai login`（容器矩阵只覆盖 osixia/openldap；组映射/SCIM/OIDC 为已记档非目标）；
 - 内网 vLLM/Embedding/Reranker 实探（reranker 形状探测定 `format` 取值——tei/cohere 双形态在管，其余形状仍不进管线）；
 - 图引擎部署实探（AGE 扩展安装 + `graph_backend="age"`，或独立 Neo4j 实例 + `[storage.graph] graph_backend="neo4j"`——三实现同查询面）；
-- LOCOMO/LongMemEval 真基线实跑（转换命令链见 [testing.md](testing.md) eval 外部基准节）；
-- 多 Agent 采集实机矩阵（fixture 落地的 adapter 待真机验证——见 [integrations.md](integrations.md)）。
+- LOCOMO/LongMemEval 真基线实跑（转换命令链见 [testing.md](testing.zh-CN.md) eval 外部基准节）；
+- 多 Agent 采集实机矩阵（fixture 落地的 adapter 待真机验证——见 [integrations.md](integrations.zh-CN.md)）。

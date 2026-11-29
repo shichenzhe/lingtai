@@ -4,7 +4,7 @@
 
 > **本文是什么**：lingtai 对外接口的全景参考——REST 路由表（58 route 项 / 70 个 method handler）、MCP 工具集（8 件）、Web UI 路由（29 条）与 CLI 子命令（19 个）。每条路由给出方法、权限门与一句话概要；参数族、边界行为与错误码语义在 §1（REST）按功能族的分节详解以及 §3–§5 展开。
 >
-> **给谁看**：对接 lingtai 服务端的所有人——调 REST 的脚本/服务作者、经 MCP 使用记忆的 Agent 客户端用户、用 Web UI 的运维者、驱动 `lingtai` CLI 的任何人。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.md)；接入手册见 [docs/integrations.md](integrations.md)；MCP wire 的扩展授权口径见 [docs/frozen-contracts.md](frozen-contracts.md)。
+> **给谁看**：对接 lingtai 服务端的所有人——调 REST 的脚本/服务作者、经 MCP 使用记忆的 Agent 客户端用户、用 Web UI 的运维者、驱动 `lingtai` CLI 的任何人。架构背景（五层拓扑、数据模型、写入治理）见 [docs/architecture.md](architecture.zh-CN.md)；接入手册见 [docs/integrations.md](integrations.zh-CN.md)；MCP wire 的扩展授权口径见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)。
 
 **接口契约地位**：权限矩阵与错误码语义是接口契约，逐条在场——401 未认证 / 403 越权 / 404 存在性不泄露 / 409 状态机冲突 / 422 请求体不合法，严格区分，不得凭记忆改写。
 
@@ -315,8 +315,8 @@ HTTP/1.1 409 Conflict
 - 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + counts + `username_purged`——「抹除发生过」的自证）。**幂等**：对空集重跑 = 全计数 0 + 再落一条 tombstone；
 - 权限 = **仅超管**（不可逆高危 + 离职场景本人常失联——无自毁路径；普通用户携坏 body 也 403——门序 403/404 先于 body 面；无鉴权放行 = 信任态）；
 - 错误面：`scope` 键在场但值非串、未知串、坏 JSON、**整 body 非对象**（数组/数字/字符串/整 body `null`）→ **422**（破坏性端点不静默重释 body）；用户不存在 404 前置读同导出规则。响应 200 + counts（与 tombstone payload 同源数值）；
-- tantivy 索引在 DB 提交后清理（按 id 删；pg_search 的 BM25 行内联表行随 DELETE 自动失效）；索引清理失败仅 warn 不回滚（DB 已提交是事实源，索引是可重建缓存——runbook 见 [docs/deployment.md](deployment.md) §6）；
-- purge 与删号正交（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`）。分层抹除语义与指针悬空边界记档在 [docs/architecture.md](architecture.md) §5/§12。
+- tantivy 索引在 DB 提交后清理（按 id 删；pg_search 的 BM25 行内联表行随 DELETE 自动失效）；索引清理失败仅 warn 不回滚（DB 已提交是事实源，索引是可重建缓存——runbook 见 [docs/deployment.md](deployment.zh-CN.md) §6）；
+- purge 与删号正交（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`）。分层抹除语义与指针悬空边界记档在 [docs/architecture.md](architecture.zh-CN.md) §5/§12。
 
 **webhooks**：
 
@@ -324,7 +324,7 @@ HTTP/1.1 409 Conflict
 - `GET` 列全部订阅、secret 脱敏为 `secret_tail` 尾 4 位；
 - `PATCH {url?, kinds?, enabled?}` 部分更新（缺席不动）；`DELETE` 删除——未知 id 404；
 - 审计 `webhook.created/updated/deleted`；payload 永不含 secret；
-- 投递本身是 events 流拉取式（HMAC 签名信封头、at-least-once、指数退避 + 死信禁用——运维细节见 [docs/architecture.md](architecture.md)）。
+- 投递本身是 events 流拉取式（HMAC 签名信封头、at-least-once、指数退避 + 死信禁用——运维细节见 [docs/architecture.md](architecture.zh-CN.md)）。
 
 **回放**（`POST /api/webhooks/{id}/replay`）——body `{after?}` = events 既有 ULID：投递游标回拨到该事件**之后**；缺省/空 = 回拨到最早（全量回放，补订阅前历史与故障窗口漏投）：
 
@@ -399,7 +399,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
 - **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export——防演化成第二记忆库。v1 REST-only（无 MCP 工具、无 UI 页——留后手）。
 
-## 3. MCP 工具（8 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 [docs/frozen-contracts.md](frozen-contracts.md)）
+## 3. MCP 工具（8 个，wire 冻结——additive 键为明示授权扩展面，破例记档见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）
 
 | 工具 | 签名 | 概要 |
 |---|---|---|
@@ -453,7 +453,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 `mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 五前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
 
-**mem_search 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
+**mem_search 包络破例注记**：MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记档的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）——工具名/参数名/hits 条目形状不动，数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
 
 ## 4. Web UI（零 JS，html_escape 全覆盖，29 路由）
 
@@ -499,22 +499,22 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 | `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
 | `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
-| `ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.md) §3）。由 `import` 改名而来——既有脚本/hooks 须跟改（`lingtai import <agent>` 现在落在新他牌记忆导入命令上且拒绝位置参数） |
-| `import` | 他牌记忆/rules 导入（`gen` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.md) §5 |
+| `ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。由 `import` 改名而来——既有脚本/hooks 须跟改（`lingtai import <agent>` 现在落在新他牌记忆导入命令上且拒绝位置参数） |
+| `import` | 他牌记忆/rules 导入（`gen` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
 | `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
 | `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
-| `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.md) §1.1） |
+| `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.zh-CN.md) §1.1） |
 | `login` | LDAP 凭证换发——见下 login 段 |
-| `install <TARGET>` | 五 target 一键接入客户端——见下 install 段；幂等；落点清单见 [docs/integrations.md](integrations.md) §4.6 |
+| `install <TARGET>` | 五 target 一键接入客户端——见下 install 段；幂等；落点清单见 [docs/integrations.md](integrations.zh-CN.md) §4.6 |
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
 
-`--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.md)）。
+`--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.zh-CN.md)）。
 
 **`lingtai export`**——直连数据目录（sqlite 专属——PG 逃生舱 = pg_dump）。`--with-transcripts` 追加 T0 原文。`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，`GET /api/users/{u}/export` 的本地直读对齐面。
 
 **`lingtai gen`**——五 target；`--out` 覆盖各 target 缺省输出路径（agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`）；`--project` / `--machine` / `--agent` 是注入路由键：
 
-- **claude-md** 渲染与 agents-md 逐字节同构、但文件级为 **marker 段合并**语义——gen 只收敛 `CLAUDE.md` 中恰好一个 `<!-- lingtai:memories -->` 段（Claude Code 原生加载），段外用户手写内容原样保留；agents-md 保持整文件覆写。target 语义见 [docs/architecture.md](architecture.md)；
+- **claude-md** 渲染与 agents-md 逐字节同构、但文件级为 **marker 段合并**语义——gen 只收敛 `CLAUDE.md` 中恰好一个 `<!-- lingtai:memories -->` 段（Claude Code 原生加载），段外用户手写内容原样保留；agents-md 保持整文件覆写。target 语义见 [docs/architecture.md](architecture.zh-CN.md)；
 - **finetune-data**——active 记忆 → LLM 生成查询（`--per-memory` 缺省 2）+ 检索取 hard negatives（`--negatives` 缺省 7；`--limit` 限记忆数），FlagEmbedding JSONL；LLM 配置经 `LINGTAI_FINETUNE_CHAT_TOML`（[llm.chat] 段）——训练与验收回环见 [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)；
 - **skill-md**——全形态与边界见下 skill-md 段。
 
@@ -523,7 +523,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - SKILL.md frontmatter 恰规范必填两键——`name` = `lingtai-<id>`（小写 ULID 天然满足 `[a-z0-9-]` 合法域）、`description` = 标题行（title 在场取 title，缺席取 body 首行，空白归一）截 300 字符，过 YAML 引号转义防解析破坏与提示注入；正文沿 gen 条目惯例追加溯源尾注；
 - 缺省 `--out` = `./.claude/skills`（项目级 Claude Code skills 目录；用户级分发 `--out ~/.claude/skills`）；`--scope` 省略跨全部 scope；
 - **先清后建**：写前清理 `lingtai-` 前缀旧目录（孤儿回收——非 lingtai 目录与 `lingtai-*.md` 文件不动），产物恒为当前 active 集快照，重跑 gen 即同步记忆变更/删除；0 条时 ghost 照清、零新建；
-- 已知边界：`--scope` 省略含 personal 记忆落盘项目目录（`.claude/skills` 进 git 即暴露——用户 `--scope` 自限）；拉取上限 LIST_LIMIT=200（命中出 stderr 截断警告）；快照非订阅（记忆更新需重跑 gen）；gen 直投不脱敏（与既有两 target 同口径）。Claude Code 接入用例见 [docs/integrations.md](integrations.md) §4.2。
+- 已知边界：`--scope` 省略含 personal 记忆落盘项目目录（`.claude/skills` 进 git 即暴露——用户 `--scope` 自限）；拉取上限 LIST_LIMIT=200（命中出 stderr 截断警告）；快照非订阅（记忆更新需重跑 gen）；gen 直投不脱敏（与既有两 target 同口径）。Claude Code 接入用例见 [docs/integrations.md](integrations.zh-CN.md) §4.2。
 
 **`lingtai import`** 导入他牌记忆/rules 文件——Cursor `.mdc` 规则、Windsurf 规则、`.clinerules`、`CLAUDE.md` 式自由 markdown，以及灵台自家 `memory_md`/OKF 条目与 gen `AGENTS.md` 产物（往返）。六 flag：
 
@@ -537,7 +537,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - 键每条唯一：`#<n>` 为文件内拆条序号（整文件条 `#0`）；`rel` 相对 `--path` 根、分隔符统一 `/`——幂等以「同根重跑」为前提：body 全同的重跑逐条计 `unchanged`、零请求发出；
 - title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；
 - 元数据注意：body 未变时 upsert 即 no-op——只改已导入条目的 title/tags/scope/type 须先下线旧条目（source 前缀批量下线）再重导；
-- 五格式明细、`##` 拆条语义与 gen/pull 双向闭环见 [docs/integrations.md](integrations.md) §5。
+- 五格式明细、`##` 拆条语义与 gen/pull 双向闭环见 [docs/integrations.md](integrations.zh-CN.md) §5。
 
 **`lingtai login`**——交互读用户名（可见）+ 密码（隐藏读，或 `LINGTAI_PASSWORD` env 走 CI——绝不进 argv）→ `POST /api/auth/login` → 换发 token 落盘 `[client] auth_token`（复用 `config set` 写入路径；配置文件不存在时骨架起步——首登机器无须先 `config init`）：
 

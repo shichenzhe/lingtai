@@ -87,7 +87,7 @@ Integration assets live in `integrations/claude-code/` (three hook scripts + set
 2. **Hooks**: replace `/path/to` in the three hook commands with the actual path of this repository; optional env: `LINGTAI_USER` (index scope) / `LINGTAI_URL` / `LINGTAI_TOKEN` (credentials when serve runs with auth enabled).
 3. **Memory spec**: merge `CLAUDE-memory.md` into the project `CLAUDE.md` (iron rules such as retrieve-before-answer, and semantic memories requiring validation in two independent scenarios).
 
-Or skip the manual steps entirely: `lingtai install claude-code` (also `codex` / `cursor` / `gemini-cli` / `opencode`; symmetric `lingtai uninstall`; what gets written → **docs/integrations.md** §4.6). Other MCP clients: the client panorama and the two generic MCP connection forms (stdio gateway / http endpoint) are in **docs/integrations.md**.
+Or skip the manual steps entirely: `lingtai install claude-code` (also `codex` / `cursor` / `gemini-cli` / `opencode`; symmetric `lingtai uninstall`; what gets written → **docs/integrations.md** §2.2). Other MCP clients: the client panorama and the two generic MCP connection forms (stdio gateway / http endpoint) are in **docs/integrations.md**.
 
 ## Documentation
 

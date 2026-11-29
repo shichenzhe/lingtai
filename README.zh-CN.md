@@ -87,7 +87,7 @@ export LINGTAI_URL=http://127.0.0.1:8420
 2. **Hooks**：把三处 hook 命令中的 `/path/to` 替换为本仓库实际路径；可选 env：`LINGTAI_USER`（索引 scope）/ `LINGTAI_URL` / `LINGTAI_TOKEN`（serve 开鉴权时的凭证）。
 3. **记忆规范**：把 `CLAUDE-memory.md` 并入项目 `CLAUDE.md`（先检索后回答、semantic 需两个独立场景验证等铁则）。
 
-或整段跳过手动步骤：`lingtai install claude-code`（另有 `codex` / `cursor` / `gemini-cli` / `opencode`；对称卸载 `lingtai uninstall`；写入落点见 **docs/integrations.zh-CN.md** §4.6）。其他 MCP 客户端：客户端全景与通用 MCP 两形态接入（stdio 网关 / http 端点）见 **docs/integrations.zh-CN.md**。
+或整段跳过手动步骤：`lingtai install claude-code`（另有 `codex` / `cursor` / `gemini-cli` / `opencode`；对称卸载 `lingtai uninstall`；写入落点见 **docs/integrations.zh-CN.md** §2.2）。其他 MCP 客户端：客户端全景与通用 MCP 两形态接入（stdio 网关 / http 端点）见 **docs/integrations.zh-CN.md**。
 
 ## 文档
 
