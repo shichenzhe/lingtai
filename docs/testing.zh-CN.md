@@ -56,7 +56,7 @@ lingtai 格式零漂移：auto 命中或显式 `lingtai` 都走原 `parse_datase
 - LongMemEval（ICLR 2025）：HF `xiaowu0162/longmemeval-cleaned`（oracle/s/m 三变体，建议 `longmemeval_oracle.json` 起步）。HF 直连不可达时设 `HF_ENDPOINT=https://hf-mirror.com` 走镜像。
 - 许可证**均未核实**（LoCoMo 疑 CC BY-NC、LongMemEval 疑 CC BY 4.0）——使用前自行核查官方仓库/数据卡；本仓不分发不背书。
 
-**转换脚本**：`cargo run -p lingtai-cli --example convert_bench`（LOCOMO/LongMemEval → loader schema）。转换逻辑在 crate 内模块 `src/cli/commands/eval_datasets.rs`，example 是其薄壳，单测随 `cargo test -p lingtai-cli` 常规进门（无 `--examples` 特例）。
+**转换脚本**：`cargo run -p lingtai-cli --example convert_bench`（LOCOMO/LongMemEval → loader schema）。转换逻辑在 crate 内模块 `src/cli/commands/eval_datasets.rs`，example 是其薄壳，单测随 `cargo test -p lingtai-cli` 常规进门（无 `--examples` 特例）。自产语料 devqa（§2.3/§2.4 的评测语料族）由同目录 example `generate_devqa` 生成。
 
 **运行样例**：
 
@@ -92,7 +92,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 
 ### 1.4 参数与注入面
 
-- `--k`——recall@k 列表；`--json`——机读输出；`--seed` / `--adopt`——播种控制。
+- `--k`——recall@k 列表。有效域 **1..=1000**：越界值**滤除**（非钳制——越界 k 丢弃不折边界），全滤空报错；上限 1000 为深召回读数（R@200+）与宽 QA 上下文臂（`--k` 抬检索 limit）而设。`--json`——机读输出；`--seed` / `--adopt`——播种控制。
 - `--embedding-url` / `--embedding-model`——把向量路指向嵌入端点。
 - `LINGTAI_EVAL_EXTRA_TOML`——注入任意配置段；A/B 权重/rrf_k/type_weights 与 QA judge 所需 `[llm.chat]` 段的官方途径。当它自带 `[llm.embedding]` 段时，该段优先于 `--embedding-url`/`--embedding-model` 参数段——直接文本拼接会产生 duplicate-key TOML 解析错。`dims`/`query_prefix` 只能经此通道注入。
 
@@ -218,7 +218,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 3.1 标准与入口
 
-全量标准：**1085 个测试通过 / 41 suites**——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**1806 个测试通过 / 64 suites**（校准于 2026-11-29——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
@@ -236,6 +236,8 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - 行为级断言：wiremock 请求体/计数、库行级检查、版本链行数、逐字节输出比对。
 
 ### 3.3 特性族清单
+
+**代表性摘录，非穷尽**——完整覆盖面以 `test-all` 输出为准；每里程碑新增的测试族记入 SDD 账本（§6）。早期五族（M51–M57 时代）保留原貌：
 
 - **提案族**——PG 真库参数化双后端矩阵同载：
   - propose 校验链：缺目标 / 目标非 active / 提案嵌套提案 / 单开提案互斥 / 成功形态逐字段；
@@ -258,6 +260,12 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
   - store 三方法等价矩阵——同目标重链幂等 no-op / 异目标链 → Invalid / 别名撞任何既有 canonical 名 → Invalid / resolve + list 的 names 过滤与全量两形态；
   - `lingtai-dream` entity pass 三级判同族——别名精确命中复用 canonical id 不新建行；LLM same 落别名且 canonical 名不变 + 事件 additive 计数键 + 判同输入恒脱敏；distinct 否决 → 新建 + `ea:` memo 经水位回拨重扫零 LLM 调用实证；判同失败计数跳过且水位照常推进；
   - `lingtai-core` 查询侧解析族——别名命中解析进种子且 `graph_hits` wire 不变；MIN_MATCH_CHARS 长度门对别名与 canonical 名用同一规则；别名拉取失败 **fail-open**（只丢扩展候选，不丢搜索主路）。
+
+其后里程碑的代表族（概要粒度；断言细节见 SDD 账本）：
+
+- **webhook 族**（M64/M69/M72）——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放。
+- **MCP OAuth 族**（M73/M81）——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放。
+- **记忆 TTL 族**（M85）——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
 
 ## 4. 验收脚本体系
 
@@ -286,6 +294,8 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 **已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——见 frozen-contracts.md 条款 1 脚本精简条。
 
+分发面验证（CI 5-target 构建 + serve 冒烟、`install.sh` 本地模拟测试法）在 [deployment.md](deployment.zh-CN.md)「分发与安装」节。
+
 ## 5. 测试容器矩阵与环境陷阱
 
 ### 5.1 容器矩阵（开发机）
@@ -312,6 +322,8 @@ colima dev profile 上：
 
 - 容器未起时 PG/图用例**静默降级**（skip-warn 只跑 sqlite，测试数不变）——全绿 ≠ 双后端真跑了。跑前 `docker --context colima-dev ps` 确认容器活着。
 - 全量测试跨进程共享 PG 测试库会互 truncate 制造假失败——**全量应排队执行，勿并行**。
+- **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**（AGE 副本须 `CREATE EXTENSION age` + `create_graph`），勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
+- 本机 8420 已有 serve 在跑时，doctor / auth 类 serve e2e 用例假红（401 形态）——跑全量前先停本机 serve。
 - 中断重跑前先清 `lingtai%` 库的 idle 客户端后端（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。
 - PG 单写者守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
 - plain `cargo test --workspace` 不执行 example 单测（只编译）——全量标准必须 `--all-targets`。
