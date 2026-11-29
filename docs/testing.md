@@ -125,6 +125,16 @@ Both stratifications tell one story: multi-hop/temporal (LoCoMo) and multi-sessi
 
 The three-arm readings (pure BM25 / hybrid / hybrid + rerank, same seeds and judge): the vector road adds ~23pp of R@20 recall on both corpora; rerank gains are asymmetric — LoCoMo (multi-hop heavy) MRR +49.5% and QA +10.4pp, LongMemEval (multi-session/temporal heavy) MRR +1.5% and QA +1.9pp. R@20 stays constant under rerank by construction (rerank_top=20 reorders within the window, the candidate set is untouched).
 
+Own-corpus readings (devqa — production session data from this repository, a distribution distinct from the adversarial public benchmarks; 258 queries × 1325-memory corpus, same local models):
+
+| Arm | R@5 / R@20 / MRR | Note |
+|---|---|---|
+| hybrid, sqlite backend | 0.8359 / 0.9416 / 0.7918 | n=257 — one query skipped by a tantivy syntax 400 |
+| hybrid, PG backend (pg_search) | 0.8776 / ~0.942 / 0.8386 | n=258 — pre-tokenized array query immune to the syntax trap, zero skips |
+| hybrid + rerank, PG | 0.9102 / ~0.942 / 0.9057 | rerank gain reproduced on the PG face (MRR +0.067); R@20 flat across arms — the ceiling sits in the recall union |
+
+On the frozen v4 library (219 queries × 1342 memories) the hybrid baseline reads R@5/R@20/MRR 0.9312/0.9702/0.8388 with QA 0.8394 — recall and QA sit markedly higher than the public benchmarks, as expected for real production-distribution data versus adversarial benchmark sets.
+
 The r@20 retrieval ceiling reproduces across three independent corpora:
 
 | Corpus | gold r@20 | Note |
