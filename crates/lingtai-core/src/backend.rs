@@ -1252,7 +1252,7 @@ impl PurgeScope {
 
 /// （M56，spec §2）抹除计数：各 DELETE/UPDATE 的**实际受影响行数**（幂等
 /// 语义：重跑对空集操作全 0）。tombstone payload 的 `counts` 键与此同源
-/// 十键；serve 响应体直接序列化本结构面。
+/// 十一键；serve 响应体直接序列化本结构面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PurgeCounts {
     /// 删的 memories 行数（personal 子树全 status）。
@@ -1310,7 +1310,7 @@ pub const PURGE_PAYLOAD_KINDS: [&str; 9] = [
 ];
 
 /// （M56，spec §2）tombstone 事件 kind：purge 完成（事务提交前）落一条
-/// 自证「抹除发生过」（GDPR 处理记录），payload 携 `{scope, counts 十键,
+/// 自证「抹除发生过」（GDPR 处理记录），payload 携 `{scope, counts 十一键,
 /// username_purged}`、actor = 操作超管（调用方注入）。幂等重跑再落一条。
 pub const EVENT_USER_PURGED: &str = "user.purged";
 
@@ -1658,10 +1658,10 @@ pub trait StoreBackend: Send + Sync {
     ///   不重复计）。
     /// - tombstone：事务末 INSERT 事件 [`EVENT_USER_PURGED`]（actor =
     ///   `operator`——调用方传 `human:<admin>` 形态；payload =
-    ///   `{scope, counts 十键, username_purged}`）。**幂等重跑再落一条**
+    ///   `{scope, counts 十一键, username_purged}`）。**幂等重跑再落一条**
     ///   、全计数 0（对空集操作）。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
-    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
     ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（decay_cursor

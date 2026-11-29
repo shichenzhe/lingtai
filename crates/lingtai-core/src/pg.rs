@@ -3097,10 +3097,10 @@ impl StoreBackend for PgStore {
     ///   `jsonb_typeof = 'object'` 守卫非对象行（数组/标量 `->>` 得
     ///   NULL 不命中，实测无错路径）；改写用 `jsonb_set`（只动
     ///   username 键，其余键原样）。
-    /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十键
+    /// - tombstone 同事务末落（[`EVENT_USER_PURGED`]），payload 十一键
     ///   counts 与返回值同源。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
-    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
     ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 pre-M18
@@ -3274,7 +3274,7 @@ impl StoreBackend for PgStore {
         //    LLM 摘要派生个人内容，缓存未命中下次重算）：`l0:o=<u>:` 前
         //    缀族整清；substr 等值前缀谓词（PERSONAL_PRED 同形，不走
         //    LIKE——owner 含 %/_ 亦按字面，`l0:o=u1:` 不误收 `l0:o=u11:`）；
-        //    行数不计入 PurgeCounts（缓存族，tombstone 十键保持 spec
+        //    行数不计入 PurgeCounts（缓存族，tombstone 十一键保持 spec
         //    冻结形态）
         sqlx::query(
             "DELETE FROM gen_cache
@@ -14075,7 +14075,7 @@ mod dual_tests {
                     "transcripts": 0, "handoffs": 0,
                     "events_anonymized": 3, "surviving_versions_anonymized": 1,
                 })),
-                "[{name}] tombstone counts 十键与实删数一致"
+                "[{name}] tombstone counts 十一键与实删数一致"
             );
             // FK 序验证：purge 后常规读写不炸
             let _tid = b

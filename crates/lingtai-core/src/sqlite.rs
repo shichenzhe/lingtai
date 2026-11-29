@@ -2273,10 +2273,10 @@ impl SqliteStore {
     ///   跳过（events.payload 由 append_event 恒写合法 JSON，守卫为
     ///   防御面）；SQLite AND 链短路求值，json_extract 不会在非法
     ///   JSON 上被调起。
-    /// - tombstone 在同事务末落（[`EVENT_USER_PURGED`]），payload 十键
+    /// - tombstone 在同事务末落（[`EVENT_USER_PURGED`]），payload 十一键
     ///   counts 与返回值同源。
     /// - 缓存/游标族随 owner 清（终审小修 I-1/M-1，**两档均清**、行数不
-    ///   计入 counts——tombstone 十键保持 spec 冻结形态）：gen_cache 的
+    ///   计入 counts——tombstone 十一键保持 spec 冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
     ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族与 pre-M18
@@ -2435,7 +2435,7 @@ impl SqliteStore {
         //    LLM 摘要派生个人内容，缓存未命中下次重算）：`l0:o=<u>:` 前
         //    缀族整清；substr 等值前缀谓词（PERSONAL_PRED 同形，不走
         //    LIKE——owner 含 %/_ 亦按字面，`l0:o=u1:` 不误收 `l0:o=u11:`）；
-        //    行数不计入 PurgeCounts（缓存族，tombstone 十键保持 spec
+        //    行数不计入 PurgeCounts（缓存族，tombstone 十一键保持 spec
         //    冻结形态）
         tx.execute(
             "DELETE FROM gen_cache
