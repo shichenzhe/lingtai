@@ -1,6 +1,7 @@
 # M90 发布管线：tag push v* → 5 target 构建 + 冒烟 → Release（6 资产）。
 # workflow_dispatch = dry-run（构建+冒烟，不上传）——首次发布与矩阵变更前先手动跑。
 # 设计: docs/specs/2026-11-29-lingtai-m90-install-releases-design.md（R-M90-3/4/5/7/8）
+# 注：新仓库首推后 workflow 需真实文件变更才入 Actions 索引（空提交无效，实测 2026-11-29）。
 name: release
 
 on:
