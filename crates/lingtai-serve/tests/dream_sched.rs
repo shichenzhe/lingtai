@@ -121,6 +121,19 @@ fn dream_config_defaults_and_parse() {
     //（不在此钳制，由调度器识别）
     let cfg: ServeConfig = toml::from_str("[dream]\nschedule_secs = 0\n").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 0);
+
+    // M91（R-M91-13 配套）：encode_prompt 覆盖——缺省 None（生产常量
+    // 零漂移）；配置值原样解析（trim/空白回落是 encode_pass 选择点语义）
+    let cfg: ServeConfig = toml::from_str("").unwrap();
+    assert!(cfg.dream.encode_prompt.is_none(), "缺省 None 零漂移");
+    let cfg: ServeConfig =
+        toml::from_str("[dream]\nencode_prompt = \"你是个人事实提炼器。\"\n").unwrap();
+    assert_eq!(
+        cfg.dream.encode_prompt.as_deref(),
+        Some("你是个人事实提炼器。")
+    );
+    // 部分键场景：配 encode_prompt 不影响其他缺省
+    assert_eq!(cfg.dream.schedule_secs, 3600);
 }
 
 #[tokio::test]

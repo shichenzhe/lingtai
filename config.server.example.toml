@@ -152,6 +152,12 @@ keep = 24
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
 #                           # （M5；等价对后入者置 conflict 待人工终审；0 = 关闭）
+# encode_prompt = ""        # M91（R-M91-13 配套）：encode 级 system prompt
+#                           # 覆盖——缺省/空白 = 现行生产 prompt 逐字零漂移。
+#                           # 消融跑数（D/H 臂域适配）专用口径：域适配值只进
+#                           # 跑数 LINGTAI_EVAL_EXTRA_TOML 与报告，生产部署
+#                           # 不建议配置（生产 prompt 即编码 Agent 会话口径
+#                           # 本位）；此处仅注释示例。
 # 晋升级五键（M44——dream 第八位 pass，link 之后同轮：L1 personal→project
 # 晋升 + L2 project→team 泛化；团队部署的共享知识生产面）。缺省全开 =
 # 零漂移由 ACL 资格门保证——无 project ACL 行时全程零动作；无 [llm.chat]

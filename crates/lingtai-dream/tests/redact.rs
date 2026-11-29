@@ -83,9 +83,18 @@ async fn encode_redacts_input_and_output_and_counts() {
     .await;
 
     // 开态：请求体无凭据原文、有标记；产出 body 已脱敏；报告计数 > 0
-    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, true, false)
-        .await
-        .unwrap();
+    let rep = lingtai_dream::encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(rep.memories_created, 1);
     assert!(rep.redacted > 0, "开态必须计到脱敏命中：{rep:?}");
     let body = last_chat_user(&server).await;
@@ -137,10 +146,18 @@ async fn encode_redact_off_passes_through() {
     )
     .await;
 
-    let rep =
-        lingtai_dream::encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, false, false)
-            .await
-            .unwrap();
+    let rep = lingtai_dream::encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(rep.memories_created, 1);
     assert_eq!(rep.redacted, 0, "关态零计数");
     let body = last_chat_user(&server).await;
@@ -346,9 +363,18 @@ async fn encode_redacts_output_title() {
     )
     .await;
 
-    let rep = lingtai_dream::encode_pass(Arc::clone(&lt), &chat, &chat, "default", 20, true, false)
-        .await
-        .unwrap();
+    let rep = lingtai_dream::encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(rep.memories_created, 1);
     assert!(rep.redacted >= 1, "title 命中计入报告：{rep:?}");
     let mems = lt

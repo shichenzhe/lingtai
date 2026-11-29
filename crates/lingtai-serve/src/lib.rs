@@ -415,6 +415,14 @@ pub struct DreamCfg {
     /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
     /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
     pub link: LinkCfg,
+    /// encode 级 system prompt 覆盖（M91，R-M91-13 配套）：**缺省 None =
+    /// 现行生产常量逐字零漂移**（缺省铁则）；配置值（空白串按缺省处理）
+    /// 经调度器透传 [`lingtai_dream::encode_pass`] 的 prompt 选择点。
+    /// 动机是消融跑数 D/H 臂的域适配 prompt（生产 prompt 是编码 Agent
+    /// 会话口径，对 LoCoMo 等日常生活语料结构性输出 `[]`——T8 报告
+    /// 发现一）：**方法学对照件非生产行为变更**，域适配值只进跑数
+    /// EXTRA_TOML 与报告，config.example 仅注释示例（零生效键铁则）。
+    pub encode_prompt: Option<String>,
     /// 实体图谱参数（M46，spec 2026-11-24）：`[dream.entity_graph]` 两键
     /// （[`EntityGraphCfg`]）——link 之后同轮的三元组抽取 pass。
     /// **缺省关**（enabled=false）：实体抽取逐记忆一次 LLM 调用，
@@ -1055,6 +1063,8 @@ impl Default for DreamCfg {
             generalize_confidence_floor: 0.8,
             promote_dedup_sim: 0.6,
             link: LinkCfg::default(),
+            // M91（R-M91-13 配套）：encode prompt 覆盖缺省 None——生产常量零漂移
+            encode_prompt: None,
             // M46（spec 2026-11-24）：实体图谱缺省关（enabled=false，
             // 成本闸门显式开启）+ hops=1
             entity_graph: EntityGraphCfg::default(),

@@ -1196,6 +1196,7 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
         20,
         false,
         false,
+        None,
     )
     .await
     .unwrap();
