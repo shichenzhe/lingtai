@@ -1467,6 +1467,14 @@ pub trait StoreBackend: Send + Sync {
     /// 空（零漂移口径与 [`Self::edges_for`] 一致）。
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>>;
 
+    /// by ids 批量取实体行（M93 T6，M89-F4 跟进——[`crate::Lingtai::
+    /// entity_neighborhood`] 装配消 `entities_for` 全表实体加载）：scope
+    /// 过滤 + id 精取，单查询防 N+1（IN 列表构造同 [`Self::memories_by_ids`]
+    /// 先例）；按 id 升序确定性返回；不在场的 id 静默缺席（他 scope 同
+    /// id 亦缺席——M18 查询过滤口径）；空集不触库返回空（与
+    /// [`Self::memories_by_ids`] / [`Self::entities_for`] 空集口径一致）。
+    async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>>;
+
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链，再用该版本快照
     /// 整体覆盖内容字段（含 status 与 created_at）。版本不存在 → NotFound。
     async fn rollback_memory(

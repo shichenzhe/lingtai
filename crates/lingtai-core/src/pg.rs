@@ -4461,6 +4461,27 @@ impl StoreBackend for PgStore {
         rows.iter().map(PgStore::row_to_entity).collect()
     }
 
+    /// by ids 批量取实体行（M93 T6，M89-F4）：`id = ANY($2)` 文本数组
+    /// （[`PgStore::memories_by_ids`] 同构），按 id 升序确定性返回；不在场
+    /// 的 id 静默缺席（含他 scope 行——M18 过滤下推）；空集不触库。
+    async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, name, scope, type, created_at FROM entities
+             WHERE scope = $1 AND id = ANY($2)
+             ORDER BY id ASC",
+        )
+        .bind(scope)
+        .bind(ids.to_vec())
+        .fetch_all(&self.pool)
+        .await
+        .context("entities_by_ids")?;
+        rows.iter().map(PgStore::row_to_entity).collect()
+    }
+
     /// 关系写入（M46）：单事务内三方 scope 校验（实体两端 + 溯源记忆——
     /// READ COMMITTED 逐语句快照的并发边界与 [`Self::replace_edges`]
     /// 同口径：全库无生产 DELETE 路径 + M20 serve 单写者守卫）→ INSERT
@@ -12085,6 +12106,77 @@ mod dual_tests {
             assert!(
                 format!("{err:#}").contains("scope"),
                 "[{name}] 空 scope 拒绝：{err:#}"
+            );
+        }
+    }
+
+    /// M93 T6（M89-F4 跟进）：`entities_by_ids` 双后端等价——精取命中集与
+    /// `entities_for` 全量读按 id 对齐**逐字段相等**（Entity 整体
+    /// PartialEq 锚 id/name/scope/type_/created_at）；恰返命中者、id 升序
+    /// 确定性；含不存在 id → 只返存在者；空 ids → 空集（不触库）；他
+    /// scope 实体不可见（M18 scope 过滤下推）。
+    #[tokio::test]
+    async fn entities_by_ids_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let e1 = b
+                .upsert_entity("甲", "personal:u1", Some("person"))
+                .await
+                .unwrap();
+            let e2 = b.upsert_entity("乙", "personal:u1", None).await.unwrap();
+            let e3 = b
+                .upsert_entity("丙", "personal:u1", Some("technology"))
+                .await
+                .unwrap();
+            // M18：他 scope 同名是不同行——不可经本 scope by ids 外泄
+            let other = b.upsert_entity("甲", "team:t", None).await.unwrap();
+            assert_ne!(e1, other, "[{name}] 跨 scope 同名不同行");
+
+            // 精取 [e1, e3]：恰 2 条（不含 e2），与全量读逐字段相等
+            let got = b
+                .entities_by_ids("personal:u1", &[e1.as_str(), e3.as_str()])
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 2, "[{name}] 恰 2 条");
+            let mut expect: Vec<Entity> = b.entities_for("personal:u1", None).await.unwrap();
+            expect.retain(|e| e.id == e1 || e.id == e3);
+            expect.sort_by(|a, c| a.id.cmp(&c.id));
+            assert_eq!(
+                got, expect,
+                "[{name}] 字段逐项相等（id/name/scope/type_/created_at）"
+            );
+            // id 集等价 + 升序确定性（IN 返回序不可依赖，双后端同形下推）
+            let mut want = vec![e1.clone(), e3.clone()];
+            want.sort_unstable();
+            assert_eq!(
+                got.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+                want,
+                "[{name}] id 集等价 + 升序"
+            );
+
+            // 含不存在 id → 只返存在者（缺席静默，fail-closed 由调用方处理）
+            let partial = b
+                .entities_by_ids("personal:u1", &[e2.as_str(), "01nope0nope0nope0nope0nope0"])
+                .await
+                .unwrap();
+            assert_eq!(partial.len(), 1, "[{name}] 不存在 id 静默缺席");
+            assert_eq!(partial[0].id, e2);
+            assert_eq!(partial[0].type_.as_deref(), None, "[{name}] NULL type 保形");
+
+            // 空 ids → 空集（不触库）；他 scope id → scope 过滤不外泄（M18）
+            assert!(
+                b.entities_by_ids("personal:u1", &[])
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 空 ids 空集"
+            );
+            assert!(
+                b.entities_by_ids("personal:u1", &[other.as_str()])
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 他 scope 实体不可见（M18）"
             );
         }
     }

@@ -4207,6 +4207,33 @@ impl SqliteStore {
         }
     }
 
+    /// by ids 批量取实体行（M93 T6，M89-F4）：动态 IN 占位
+    /// （[`SqliteStore::memories_by_ids`] 同构），按 id 升序确定性返回；
+    /// 不在场的 id 静默缺席（含他 scope 行——M18 过滤下推）；空集不触库。
+    /// 入参取 `&[String]`（trait 面 `&[&str]` 经桥接转持有——blocking
+    /// pool 闭包 `'static` 界，`memories_by_ids` 桥接同款一次性转换）。
+    pub(crate) fn entities_by_ids(
+        &self,
+        scope: &str,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<Entity>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, name, scope, type, created_at FROM entities
+             WHERE scope = ? AND id IN ({placeholders})
+             ORDER BY id ASC"
+        ))?;
+        // 绑定序：scope + id 集（占位出现序）
+        let bind = std::iter::once(scope).chain(ids.iter().map(String::as_str));
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_entity)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 关系写入：单事务内三方 scope 校验（实体两端 + 溯源记忆——与写入
     /// 同事务，校验失败整体回滚；本连接 Mutex 串行进程内并发，跨进程由
     /// SQLite 库级写锁兜底，[`Self::replace_edges`] 同口径的诚实边界）→
@@ -6125,6 +6152,16 @@ impl StoreBackend for SqliteStore {
         let scope = scope.to_string();
         let names = names.map(<[String]>::to_vec);
         on_blocking_pool(move || store.entities_for(&scope, names.as_deref())).await
+    }
+
+    /// M93 T6（M89-F4）：by ids 批查桥接（实体邻域装配精取）。trait 面
+    /// `&[&str]` 借用集在此转持有（blocking pool 闭包 `'static` 界——
+    /// `memories_by_ids` 桥接 `ids.to_vec()` 同款一次性成本）。
+    async fn entities_by_ids(&self, scope: &str, ids: &[&str]) -> anyhow::Result<Vec<Entity>> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        on_blocking_pool(move || store.entities_by_ids(&scope, &ids)).await
     }
 
     async fn insert_relation(

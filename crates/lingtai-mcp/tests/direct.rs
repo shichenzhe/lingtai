@@ -1694,6 +1694,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Vec<lingtai_core::backend::Entity>> {
         lingtai_core::backend::StoreBackend::entities_for(self.inner.as_ref(), scope, names).await
     }
+    // M93 T6：trait 扩口（编译期强制补齐）——转发即可
+    async fn entities_by_ids(
+        &self,
+        scope: &str,
+        ids: &[&str],
+    ) -> anyhow::Result<Vec<lingtai_core::backend::Entity>> {
+        lingtai_core::backend::StoreBackend::entities_by_ids(self.inner.as_ref(), scope, ids).await
+    }
     async fn insert_relation(
         &self,
         src_id: &str,
