@@ -85,7 +85,7 @@ Claude Code is the deepest-integrated client: it ships the **complete integratio
 
 Agent usage guidelines to merge into the project `CLAUDE.md` (per the file's current content):
 
-- **Session-start retrieval**: go straight to `mem_search` hybrid retrieval across all types (type routing was evaluated and dropped — no per-type rounds; with a reranker configured, hits are reranked automatically, episodic and semantic participating in the same pool).
+- **Session-start retrieval**: go straight to `mem_search` hybrid retrieval across all types — no per-type rounds; with a reranker configured, hits are reranked automatically, episodic and semantic participating in the same pool.
   When process details / provenance are needed, `mem_source` drills down along the pointer — semantic's `lt:e:` entries lead to the episodic originals (drill-down can continue), episodic's `lt:t:` entries lead to the raw transcript text.
 - For questions touching past work / preferences / lessons learned, run `mem_search` before answering. When the user says "remember this / always do it this way from now on", call `mem_add` — pick the type by: episodic = one-off event, procedural = fixed procedure, semantic = verified pattern; never tag semantic without validation across two independent scenarios.
 - When an existing memory looks wrong / outdated, do not pile a contradicting `mem_add` on top of it — propose a correction instead:
