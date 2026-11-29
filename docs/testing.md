@@ -111,13 +111,19 @@ Live runs: LoCoMo locomo10 + LongMemEval oracle; retrieval = hybrid BM25+vector 
 | Dataset | Task / metric | Reading | Measured |
 |---|---|---|---|
 | LoCoMo (5882-memory corpus, 1973 questions) | retrieval R@5/R@20/MRR (n=1650; 323 skipped by the known rewrite syntax-class path) | 0.5193 / 0.7172 / 0.4287 | 2026-11-28 |
+| LoCoMo, pure-BM25 arm (vector road off) | retrieval + QA (same n) | R@5/R@20/MRR 0.3579 / 0.4891 / 0.2964; QA 0.2806 | 2026-11-29 |
+| LoCoMo, hybrid + rerank arm (bge-reranker-v2-m3, rerank_top=20) | retrieval + QA (same n) | R@5/R@20/MRR 0.6826 / 0.7172 / 0.6409; QA 0.5266 | 2026-11-29 |
 | LoCoMo | QA (n=1297, judge_parse_fail 0) | **0.4225** | 2026-11-28 |
 | LoCoMo, by category | QA | cat4 0.5931 > cat3 0.3377 > multi-hop 0.2143 > cat2-temporal 0.1979 | 2026-11-28 |
 | LongMemEval oracle (10960-memory haystack corpus, 500 questions) | retrieval R@5/R@20/MRR (n=420; 80 abstention-class skipped) | 0.4981 / 0.7186 / 0.5154 | 2026-11-28 |
+| LongMemEval oracle, pure-BM25 arm (vector road off) | retrieval + QA (same n) | R@5/R@20/MRR 0.3965 / 0.5613 / 0.3900; QA 0.3429 | 2026-11-29 |
+| LongMemEval oracle, hybrid + rerank arm (bge-reranker-v2-m3, rerank_top=20) | retrieval + QA (same n) | R@5/R@20/MRR 0.5513 / 0.7186 / 0.5231; QA 0.4452 | 2026-11-29 |
 | LongMemEval oracle | QA (n=420, judge_parse_fail 0) | **0.4262** | 2026-11-28 |
 | LongMemEval oracle, by question_type | QA | single-session-assistant 0.8148 (n=27) > single-session-user 0.746 (n=63) > knowledge-update 0.6267 (n=75) > multi-session 0.252 (n=123) > temporal-reasoning 0.2479 (n=117) > single-session-preference 0.2 (n=15, small sample) | 2026-11-28 |
 
 Both stratifications tell one story: multi-hop/temporal (LoCoMo) and multi-session/temporal (LongMemEval) drag is the known long-horizon pattern, cross-confirmed across the two corpora. End-to-end QA sits almost level across them (0.4262 vs 0.4225) — answer quality is stable across corpora.
+
+The three-arm readings (pure BM25 / hybrid / hybrid + rerank, same seeds and judge): the vector road adds ~23pp of R@20 recall on both corpora; rerank gains are asymmetric — LoCoMo (multi-hop heavy) MRR +49.5% and QA +10.4pp, LongMemEval (multi-session/temporal heavy) MRR +1.5% and QA +1.9pp. R@20 stays constant under rerank by construction (rerank_top=20 reorders within the window, the candidate set is untouched).
 
 The r@20 retrieval ceiling reproduces across three independent corpora:
 

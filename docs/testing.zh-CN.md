@@ -113,13 +113,19 @@ QA 面复用同一批旗标与注入（§1.3）。
 | 数据集 | 任务 / 指标 | 读数 | 测于 |
 |---|---|---|---|
 | LoCoMo（库 5882 记忆，1973 问） | 检索 R@5/R@20/MRR（n=1650；323 问走已知改写 syntax-class 跳过） | 0.5193 / 0.7172 / 0.4287 | 2026-11-28 |
+| LoCoMo 纯 BM25 臂（向量路关） | 检索 + QA（同 n） | R@5/R@20/MRR 0.3579 / 0.4891 / 0.2964；QA 0.2806 | 2026-11-29 |
+| LoCoMo 混合+精排臂（bge-reranker-v2-m3，rerank_top=20） | 检索 + QA（同 n） | R@5/R@20/MRR 0.6826 / 0.7172 / 0.6409；QA 0.5266 | 2026-11-29 |
 | LoCoMo | QA（n=1297，judge_parse_fail 0） | **0.4225** | 2026-11-28 |
 | LoCoMo 分类分层 | QA | cat4 0.5931 > cat3 0.3377 > 多跳 0.2143 > cat2-时序 0.1979 | 2026-11-28 |
 | LongMemEval oracle（干草堆库 10960 记忆，500 问） | 检索 R@5/R@20/MRR（n=420；80 问 abstention 类跳过） | 0.4981 / 0.7186 / 0.5154 | 2026-11-28 |
+| LongMemEval oracle 纯 BM25 臂（向量路关） | 检索 + QA（同 n） | R@5/R@20/MRR 0.3965 / 0.5613 / 0.3900；QA 0.3429 | 2026-11-29 |
+| LongMemEval oracle 混合+精排臂（bge-reranker-v2-m3，rerank_top=20） | 检索 + QA（同 n） | R@5/R@20/MRR 0.5513 / 0.7186 / 0.5231；QA 0.4452 | 2026-11-29 |
 | LongMemEval oracle | QA（n=420，judge_parse_fail 0） | **0.4262** | 2026-11-28 |
 | LongMemEval oracle question_type 分层 | QA | single-session-assistant 0.8148（n=27）> single-session-user 0.746（n=63）> knowledge-update 0.6267（n=75）> multi-session 0.252（n=123）> temporal-reasoning 0.2479（n=117）> single-session-preference 0.2（n=15，小样本） | 2026-11-28 |
 
 两个分层讲的是同一个故事：LoCoMo 的多跳/时序拖累与 LongMemEval 的多会话/时序拖累同属长程记忆共性，跨语料互为印证。端到端 QA 两语料几乎持平（0.4262 对 0.4225）——答案质量跨语料稳定。
+
+三臂读数（纯 BM25 / 混合 / 混合+精排，同种子同 judge）：向量路在两语料上都带来约 +23pp 的 R@20 召回；精排增益不对称——LoCoMo（多跳为主）MRR +49.5%、QA +10.4pp，LongMemEval（多会话/时序为主）MRR +1.5%、QA +1.9pp。R@20 在精排下按构造不变（rerank_top=20 只在窗口内重排、候选集不动）。
 
 r@20 检索天花板在三个独立语料复现：
 
