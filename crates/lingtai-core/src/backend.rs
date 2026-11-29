@@ -1551,6 +1551,18 @@ pub trait StoreBackend: Send + Sync {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
 
+    /// （M91 T3，spec 2026-11-29 §1.2）by ids 批量取 transcripts 段行
+    /// （[`crate::Lingtai::transcript_search`] 命中回填的薄查询）：
+    /// 动态 IN 集合成员判定，按 id 升序确定性返回
+    /// （[`Self::memories_by_ids`] 同口径）；不在场的 id 静默缺席
+    /// （调用方按不外浮处理）；空集不触库返回空。
+    ///
+    /// **单行 decode 容错**（控制器裁定）：行转换 Err（含 T1 占位段行
+    /// machine/session_id NULL 形态——[`TranscriptRecord`] 的非 Option
+    /// 读面）只 `warn` + 跳过该行，不炸整个检索；查询级失败原样上抛。
+    async fn get_transcripts_by_ids(&self, ids: &[String])
+    -> anyhow::Result<Vec<TranscriptRecord>>;
+
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话**最新**行——owner 范围唯一索引保证至多一行（重捕获
     /// = DELETE+INSERT 整体替换，存活行即最新）；查无会话 → `None`。

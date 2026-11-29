@@ -785,6 +785,27 @@ pub struct SearchCfg {
     /// 校验明确报错（[`validate_search_mmr_lambda`]）；注入形态
     /// [`SearchCfg::mmr_lambda`]。
     pub mmr_lambda: f64,
+    /// transcripts 段检索通道总开关（M91 T3，spec §1.4 `[search]
+    /// transcript_enabled`）：缺省 **false** = 通道整体关闭
+    /// （`Lingtai::transcript_search` 恒空——REST/MCP 面零新键，既有
+    /// 检索行为零漂移）；true 时段混合通道（BM25+向量 RRF + 会话级
+    /// 两级重排 + token 预算尾裁）就绪，`transcript_hits` 包络面（T4）
+    /// 消费。adjacent_w（邻段扩展）在 T5 加入。
+    pub transcript_enabled: bool,
+    /// 会话级两级重排权重 w（M91，`[search] session_weight`）：段分加
+    /// `w/(60+会话排名)`——会话得分 = 会话内融合分最高的前 5 段之和
+    /// （spec §1.3-1，starwingMem 部署值起步）；缺省 0.5；0 = 关；
+    /// 负/NaN 钳 0（core setter 单点，[`Lingtai::set_session_weight`]）。
+    pub session_weight: f64,
+    /// transcript 通道两路召回窗（M91，`[search] transcript_top_k`）：
+    /// transcript_hits **独立 top_k**（spec §1.2——不与 memory 通道共享
+    /// limit，分层排序下原文证据层自带条数闸门）；缺省 20；0 钳 1
+    /// （[`Lingtai::set_transcript_top_k`]）；窗仍受 core CAP 200 钳制。
+    pub transcript_top_k: usize,
+    /// transcript_hits token 预算（M91，`[search]
+    /// transcript_budget_tokens`）：snippet chars/4 近似逐段累计，超预算
+    /// 从尾部裁段（AML textual-v1 尾裁语义，首段保底）；缺省 16_000。
+    pub transcript_budget_tokens: usize,
 }
 
 impl Default for SearchCfg {
@@ -803,6 +824,12 @@ impl Default for SearchCfg {
             hybrid_recall: 30,
             type_weights: None,
             mmr_lambda: 0.0,
+            // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；其余
+            // 三键 = spec §1.2/§1.3-1 起步值
+            transcript_enabled: false,
+            session_weight: 0.5,
+            transcript_top_k: 20,
+            transcript_budget_tokens: 16_000,
         }
     }
 }
@@ -2043,6 +2070,25 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // 召回窗（M27 W1，[search] hybrid_recall）：缺省 30 = 现状零漂移
     //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
     lt.set_hybrid_recall(cfg.search.hybrid_recall());
+    // transcripts 段检索通道（M91 T3，[search] transcript_enabled /
+    // session_weight / transcript_top_k / transcript_budget_tokens 四键，
+    // adjacent_w 在 T5）：缺省关 = transcript_search 恒空返回（REST/MCP
+    // 面零新键——零漂移铁则）；开启后段混合通道（BM25+向量 RRF + 会话级
+    // 两级重排 + token 预算尾裁）就绪，T4 包络面消费。session_weight
+    // 负/NaN 与 top_k 0 的钳制在 core setter 单点（与 road_weights 的
+    // 「serve 校验 NaN / core 面钳」分工一致，不设专项启动校验）。
+    lt.set_transcript_enabled(cfg.search.transcript_enabled);
+    lt.set_session_weight(cfg.search.session_weight);
+    lt.set_transcript_top_k(cfg.search.transcript_top_k);
+    lt.set_transcript_budget_tokens(cfg.search.transcript_budget_tokens);
+    if cfg.search.transcript_enabled {
+        tracing::info!(
+            top_k = cfg.search.transcript_top_k,
+            budget_tokens = cfg.search.transcript_budget_tokens,
+            session_weight = cfg.search.session_weight,
+            "transcript search channel enabled (M91): hybrid segment search with session-level rerank"
+        );
+    }
     // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25：A/B 判负 MRR -19.4%
     // 且与权重无关；spec §12.17/12.18 废止）——[search] graph_weight /
     // edge_weight_floor 两键随之移除（曾配该两键的部署重启时 TOML 将
@@ -3039,6 +3085,11 @@ mod tests {
                 hybrid_recall: 30,
                 type_weights: None,
                 mmr_lambda: 0.0,
+                // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）
+                transcript_enabled: false,
+                session_weight: 0.5,
+                transcript_top_k: 20,
+                transcript_budget_tokens: 16_000,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );

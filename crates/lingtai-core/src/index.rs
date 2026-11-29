@@ -539,13 +539,7 @@ impl Indexer {
     /// DSL 炸只存在于本地 tantivy 严格解析口（[`Self::search_lenient`]
     /// 承接）。字面量语义由 pg.rs 的 DSL token 回归用例锁定。
     pub fn tokenize_query(&self, q: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for seg in self.jieba.cut(q, true) {
-            if !seg.trim().is_empty() {
-                out.push(seg.to_string());
-            }
-        }
-        out
+        jieba_query_tokens(&self.jieba, q)
     }
 
     fn doc_for(&self, m: &Memory) -> TantivyDocument {
@@ -588,19 +582,28 @@ pub(crate) fn shared_jieba() -> &'static Jieba {
     J.get_or_init(Jieba::new)
 }
 
-/// （M91 T2）段通道查询预分词：`shared_jieba().cut(q, true)` + 空白 token
-/// 过滤——与 [`Indexer::tokenize_query`] 同一函数体逻辑（M16 spec
-/// §12.12-4 的段面同构）：pg_search `|||` 数组由此构造（预分词数组形式
-/// 规避 pg_search jieba 把空格本身作为 token 的污染陷阱）；空串/纯空白
-/// → 空 token 数组（调用方 0 命中短路——与 tantivy 空查询语义对齐）。
-pub(crate) fn tokenize_transcript_query(q: &str) -> Vec<String> {
+/// jieba 查询预分词公共体（`cut(q, true)` + 空白 token 过滤）：memories
+/// 通道（[`Indexer::tokenize_query`]——索引自有 jieba 实例）与段通道
+/// （[`tokenize_transcript_query`]——进程级共享单例）的同一函数体单点
+/// （M91 T3 顺手 DRY：两处 7 行逐字重复消除；分词器实例不同但
+/// jieba-rs 词典静态内嵌且实例不可变，任一实例分词结果恒同——行为
+/// 逐位零漂移）。空串/纯空白 → 空 token 数组（调用方 0 命中短路）。
+fn jieba_query_tokens(jieba: &Jieba, q: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for seg in shared_jieba().cut(q, true) {
+    for seg in jieba.cut(q, true) {
         if !seg.trim().is_empty() {
             out.push(seg.to_string());
         }
     }
     out
+}
+
+/// （M91 T2）段通道查询预分词：pg_search `|||` 数组由此构造（预分词
+/// 数组形式规避 pg_search jieba 把空格本身作为 token 的污染陷阱）；
+/// 空串/纯空白 → 空 token 数组（调用方 0 命中短路——与 tantivy 空查询
+/// 语义对齐）。
+pub(crate) fn tokenize_transcript_query(q: &str) -> Vec<String> {
+    jieba_query_tokens(shared_jieba(), q)
 }
 
 /// transcripts 段全文索引器（M91 T2，BM25 + jieba——[`Indexer`] 的段面

@@ -2116,6 +2116,40 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    /// （M91 T3）by ids 批量取段行：动态 IN 占位
+    /// （[`SqliteStore::memories_by_ids`] 同构），按 id 升序确定性返回；
+    /// 不在场 id 静默缺席；空集不触库。**单行 decode 容错**（控制器
+    /// 裁定）：行转换 Err（含 T1 占位段行 machine/session_id NULL——
+    /// `row_to_transcript` 的非 Option 读面）warn + 跳过该行不炸检索；
+    /// prepare 失败（查询级）原样上抛。
+    pub(crate) fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
+             FROM transcripts WHERE id IN ({placeholders}) ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), row_to_transcript)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for row in rows {
+            match row {
+                Ok(r) => out.push(r),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "transcript row decode failed; skipped (M91 占位/坏行容错)"
+                ),
+            }
+        }
+        Ok(out)
+    }
+
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话最新行（owner 范围唯一索引保证至多一行；见 trait
     /// 方法文档）。
@@ -6147,6 +6181,16 @@ impl StoreBackend for SqliteStore {
         let owner = owner.to_string();
         let range = range.cloned();
         on_blocking_pool(move || store.transcript_knn(&qvec, k, &owner, range.as_ref())).await
+    }
+
+    /// （M91 T3）段行批量回填（阻塞池转发，同 DAO 先例）。
+    async fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        let ids = ids.to_vec();
+        on_blocking_pool(move || store.get_transcripts_by_ids(&ids)).await
     }
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {

@@ -391,6 +391,24 @@ keep = 24
 #                           #   钳制 min(200, max(recall, 3×limit))，无过滤
 #                           #   分支裸槽位（显式配置自主，超大值自担候选面
 #                           #   开销）；负值/非整数 TOML 解析即拒。
+# transcripts 段检索通道（M91，spec 2026-11-29——transcripts 一等检索面；
+# 冻结契约：本文件零生效键，只注释示例）：原始会话段（-wNNN）自成
+# BM25+向量混合通道（R-M91-1：通道内独立融合，不与 memory 通道跨层
+# RRF）；开启后 REST /api/search 与 MCP mem_search 的 transcript_hits
+# 包络面（T4）消费——命中按会话级两级重排（会话得分 = 会话内融合分
+# 最高的前 5 段之和，段加 w/(60+会话排名)）+ token 预算尾裁呈现。
+# transcript_enabled = false      # 总开关：缺省 false = 通道整体关闭
+#                                 #   （transcript_search 恒空——既有检索
+#                                 #   行为零漂移）；true 时段通道就绪。
+# session_weight = 0.5            # 会话级重排权重 w（starwingMem 部署值
+#                                 #   起步，消融定去留）；0 = 关；负/NaN
+#                                 #   钳 0。
+# transcript_top_k = 20           # 通道独立召回窗（transcript_hits 独立
+#                                 #   top_k，不与 memory 通道共享 limit）；
+#                                 #   0 钳 1。
+# transcript_budget_tokens = 16000  # transcript_hits token 预算：snippet
+#                                 #   chars/4 近似逐段累计，超预算从尾部
+#                                 #   裁段（AML textual-v1 尾裁语义）。
 # [search.type_weights]     # type 路由权重（M36，spec §A3）：五 type 显式
 #                           #   键，值 = 正浮点——混合排序段（rerank 前）
 #                           #   逐行乘 type_w：final = fused ×

@@ -178,6 +178,15 @@ keep = 24
 # mmr_lambda = 0.0          # MMR 多样性重排 λ（M44）：缺省 0.0 = opt-in，
 #                           #   0/负/超1/NaN 启动校验拒；读数与全文注释
 #                           #   见 config.example.toml [search] 同键
+# transcripts 段检索通道（M91，spec 2026-11-29；注释示例——团队 PG 部署
+# 同样适用，pg_search/pgvector 承载段索引两路；缺省 false = 通道关闭零
+# 漂移，完整注释见 config.example.toml [search] 同组键）：
+# [search]
+# transcript_enabled = true       # 总开关：开启后 /api/search 与 mem_search
+#                                 #   附 transcript_hits 包络（T4 面）
+# session_weight = 0.5            # 会话级两级重排权重（0 = 关；负/NaN 钳 0）
+# transcript_top_k = 20           # 通道独立召回窗（0 钳 1）
+# transcript_budget_tokens = 16000  # token 预算尾裁（chars/4 近似）
 
 # Webhook 事件外发（M64 + M69 可靠性对）：调度参数——订阅清单在
 # webhooks 表（REST /api/webhooks 动态增删，管理门同 users 族）。投递

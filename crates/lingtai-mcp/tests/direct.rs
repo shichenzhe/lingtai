@@ -1178,6 +1178,13 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Option<lingtai_core::model::TranscriptRecord>> {
         lingtai_core::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
     }
+    // M91 T3：段行批量回填（trait 义务——纯转发，毒针面只覆盖读）
+    async fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
+        lingtai_core::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
+    }
     async fn latest_transcript_for(
         &self,
         owner: &str,

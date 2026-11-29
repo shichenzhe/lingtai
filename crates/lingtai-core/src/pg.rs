@@ -3027,6 +3027,41 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_transcript(&r)).transpose()
     }
 
+    /// （M91 T3）by ids 批量取段行：`= ANY($1)` 集合成员判定（语义同
+    /// 动态 IN，单占位无拼接面），按 id 升序确定性返回；不在场 id 静默
+    /// 缺席；空集不触库。**单行 decode 容错**（控制器裁定）：行转换
+    /// Err（含 T1 占位段行 machine/session_id NULL——`row_to_transcript`
+    /// 的非 Option 读面）warn + 跳过该行不炸检索；查询级失败原样上抛
+    /// （与 sqlite 侧逐语义等价）。
+    async fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
+             FROM transcripts WHERE id = ANY($1) ORDER BY id ASC",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .context("get transcripts by ids")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            match row_to_transcript(r) {
+                Ok(t) => out.push(t),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "transcript row decode failed; skipped (M91 占位/坏行容错)"
+                ),
+            }
+        }
+        Ok(out)
+    }
+
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话最新行（owner 范围唯一索引保证至多一行；见 trait
     /// 方法文档）。
@@ -16557,6 +16592,128 @@ mod dual_tests {
             assert!(r.unwrap().unwrap().is_empty(), "空查询 0 命中");
         } else {
             eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search 段通道断言跳过");
+        }
+    }
+
+    /// M91 T3：get_transcripts_by_ids 双后端等价——在场行命中、缺席 id
+    /// 静默缺席（混合集只回在场行）、空集不触库；**占位段行**（T1 形态：
+    /// machine/session_id NULL）行 decode 单行容错跳过不 Err（控制器
+    /// 裁定：不让一条坏行炸检索）。
+    #[tokio::test]
+    async fn get_transcripts_by_ids_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, store) in h.cases {
+            let t = store
+                .upsert_transcript(&nt_owner("o1", "s-w001", "蓝绿发布的段正文"))
+                .await
+                .unwrap();
+            let got = store
+                .get_transcripts_by_ids(std::slice::from_ref(&t.id))
+                .await
+                .unwrap();
+            assert_eq!(got.len(), 1, "[{name}] 在场行命中");
+            assert_eq!(
+                (got[0].id.as_str(), got[0].session_id.as_str()),
+                (t.id.as_str(), "s-w001")
+            );
+            // 缺席 id 静默缺席（fail-closed 由调用方处理）
+            let mixed = store
+                .get_transcripts_by_ids(&[t.id.clone(), "nope".into()])
+                .await
+                .unwrap();
+            assert_eq!(mixed.len(), 1, "[{name}] 混合集只回在场行");
+            // 空集不触库
+            assert!(
+                store.get_transcripts_by_ids(&[]).await.unwrap().is_empty(),
+                "[{name}] 空集空转"
+            );
+            // 占位段行（knn 可命中但无元数据）：decode 容错跳过不 Err
+            store
+                .transcript_upsert_vec("ph-t3", &[0.1, 0.9])
+                .await
+                .unwrap();
+            let rows = store
+                .get_transcripts_by_ids(&["ph-t3".to_string()])
+                .await
+                .unwrap();
+            assert!(rows.is_empty(), "[{name}] 占位段行应被容错跳过");
+        }
+    }
+
+    /// M91 T3：transcript_search 门面双后端等价——tantivy 面（sqlite /
+    /// PG 逃生舱）缺省关零行为、开启后纯 BM25 路命中 + owner 隔离
+    /// （无 embedder 形态 = 通道内降级铁则的门面面）；pg_search 主路径
+    /// （skip-if-missing）native BM25 路同命中。
+    #[tokio::test]
+    async fn transcript_search_channel_gate_and_hits_across_backends() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::clone(b))
+                .await
+                .unwrap();
+            let rec = lt
+                .store
+                .upsert_transcript(&nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"))
+                .await
+                .unwrap();
+            lt.t_index.add(&rec).unwrap();
+            // 缺省关：零行为（零漂移铁门）
+            assert!(
+                lt.transcript_search("蓝绿发布", "o1", 5)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] 未启用应零行为"
+            );
+            lt.set_transcript_enabled(true);
+            let hits = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+            assert_eq!(hits.len(), 1, "[{name}] 开启后命中");
+            assert_eq!(
+                (hits[0].id.as_str(), hits[0].session_id.as_str()),
+                (rec.id.as_str(), "s-w001")
+            );
+            assert!(
+                hits[0].snippet.contains("蓝绿发布"),
+                "[{name}] snippet 取正文前 200 字"
+            );
+            // owner 隔离
+            assert!(
+                lt.transcript_search("蓝绿发布", "o2", 5)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "[{name}] owner 隔离"
+            );
+        }
+        // pg_search 主路径（skip-if-missing；harness 持锁窗口内 unguarded
+        // 副本，R2 同因）：t_index 为内存占位不参与，native BM25 路承载
+        let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =
+            if h._pg_guard.is_some() {
+                pgsearch_under_guard().await.map(|s| (s, None))
+            } else {
+                pgsearch_only().await.map(|c| (c.store, Some(c._guard)))
+            };
+        if let Some((pgs, _g)) = pgsearch {
+            let dir = tempfile::tempdir().unwrap();
+            let lt = Lingtai::open_with_backend(dir.path(), Arc::new(pgs))
+                .await
+                .unwrap();
+            let rec = lt
+                .store
+                .upsert_transcript(&nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"))
+                .await
+                .unwrap();
+            lt.t_index.add(&rec).unwrap();
+            lt.set_transcript_enabled(true);
+            let hits = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+            assert_eq!(hits.len(), 1, "pg_search 主路径 native BM25 命中");
+            assert_eq!(
+                (hits[0].id.as_str(), hits[0].session_id.as_str()),
+                (rec.id.as_str(), "s-w001")
+            );
+        } else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search 门面断言跳过");
         }
     }
 

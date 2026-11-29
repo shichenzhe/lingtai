@@ -44,7 +44,9 @@ use crate::model::{
     proposal_kind_of,
 };
 use crate::sqlite::SqliteStore;
-use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
+use crate::vector::{
+    Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse, session_boost,
+};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数（M27 W1 起为槽位
 /// [`Lingtai::hybrid_recall`] 的缺省值——`[search] hybrid_recall` 经
@@ -70,6 +72,16 @@ const RERANK_TOP: usize = 20;
 /// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
 /// 降级路候选窗同口径。
 const BM25_WEIGHT_WINDOW_CAP: usize = 200;
+/// transcript 通道两路召回窗缺省（M91 T3，spec §1.2：transcript_hits
+/// **独立 top_k**，不与 memory 通道共享 limit——分层排序下原文证据层
+/// 自带条数闸门；starwingMem 部署值起步）。
+const TRANSCRIPT_TOP_K: usize = 20;
+/// transcript_hits token 预算缺省（M91 T3，spec §1.2——chars/4 近似逐段
+/// 累计，超预算从尾部裁段，对齐 AML textual-v1 尾裁语义）。
+const TRANSCRIPT_BUDGET_TOKENS: usize = 16_000;
+/// 会话级两级重排权重缺省（M91 T3，spec §1.3-1：段加
+/// `w/(60+会话排名)`，starwingMem 部署值 w=0.5 起步——消融定去留）。
+const SESSION_WEIGHT: f64 = 0.5;
 /// M17 关键词改写指令（首行语义，逐字冻结——R-M60-3：只在其后追加
 /// 时间协议段，本段不动）。
 const REWRITE_SYS_PROMPT_BASE: &str = "你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。";
@@ -235,6 +247,24 @@ pub fn graph_hits_anchor(scope: Option<&str>) -> Option<String> {
     }
 }
 
+/// transcript 通道命中（M91 T3，spec §1.2 返回面包络的核心侧形态）：
+/// 检索单位 = ingest 段（`-wNNN`），`session_id` 为段行原生字段全形
+/// （`{会话键}-wNNN`）；`at` = 事件时间（`TranscriptRecord.at`，R-M91-6）；
+/// `snippet` = content 前 200 字符（`TranscriptSummary.excerpt` 同口径）；
+/// `score` = 通道内 RRF 融合分 + 会话级加成（[`vector::session_boost`]）。
+/// REST `/api/search` additive 键 `transcript_hits` 与 MCP mem_search 包络
+/// 的渲染源（T4 消费；serialize 供 wire 投影）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TranscriptHit {
+    pub id: String,
+    pub session_id: String,
+    pub score: f32,
+    pub at: String,
+    pub agent: String,
+    pub project: String,
+    pub snippet: String,
+}
+
 /// 核心门面。
 pub struct Lingtai {
     pub store: Arc<dyn StoreBackend>,
@@ -307,6 +337,25 @@ pub struct Lingtai {
     /// 不走该段（短路零漂移）。serve 启动注入；core setter 钳 [0,1]
     /// 防御直连调用方。
     mmr_lambda: RwLock<f64>,
+    /// transcripts 段检索通道总开关（M91 T3，spec §1.4 `[search]
+    /// transcript_enabled`）：缺省 **false** = [`Lingtai::transcript_search`]
+    /// 恒空返回（REST/MCP 面零新键——既有检索行为零漂移铁则）；serve
+    /// 启动注入。读取时克隆快照，不跨 await 持锁。
+    transcript_enabled: RwLock<bool>,
+    /// 会话级两级重排权重 w（M91 T3，`[search] session_weight`）：段分加
+    /// `w/(60+会话排名)`——会话得分 = 会话内融合分最高的前 5 段之和
+    /// （spec §1.3-1，starwingMem 部署值起步）。缺省
+    /// [`SESSION_WEIGHT`] = 0.5；0 = 关；负/NaN 钳 0（setter 单点）。
+    session_weight: RwLock<f64>,
+    /// transcript 通道两路召回窗（M91 T3，`[search] transcript_top_k`）：
+    /// 缺省 [`TRANSCRIPT_TOP_K`] = 20（spec §1.2——transcript_hits 独立
+    /// top_k，不与 memory 通道共享 limit）；0 钳 1。serve 启动注入。
+    transcript_top_k: RwLock<usize>,
+    /// transcript_hits token 预算（M91 T3，`[search]
+    /// transcript_budget_tokens`）：snippet chars/4 近似逐段累计，超预算
+    /// 从尾部裁段（AML textual-v1 尾裁语义，首段保底）。缺省
+    /// [`TRANSCRIPT_BUDGET_TOKENS`] = 16_000。serve 启动注入。
+    transcript_budget_tokens: RwLock<usize>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
@@ -518,6 +567,13 @@ impl Lingtai {
             rewrite_both: RwLock::new(false),
             hybrid_recall: RwLock::new(HYBRID_RECALL),
             mmr_lambda: RwLock::new(0.0),
+            // M91 T3：transcripts 段检索通道缺省关（enabled=false——
+            // [search] transcript_enabled 缺省一致的零漂移态；其余三键
+            // 缺省 = spec §1.2/§1.3-1 起步值）
+            transcript_enabled: RwLock::new(false),
+            session_weight: RwLock::new(SESSION_WEIGHT),
+            transcript_top_k: RwLock::new(TRANSCRIPT_TOP_K),
+            transcript_budget_tokens: RwLock::new(TRANSCRIPT_BUDGET_TOKENS),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
             // M23：图谱查询面缺省 RelationalGraph（挂本 store——表即图，
             // 零新 SQL 零漂移；age 配置时由 open 链替换）
@@ -1294,6 +1350,39 @@ impl Lingtai {
             0.0
         };
         *self.mmr_lambda.write().unwrap() = l;
+    }
+
+    /// 注入 transcripts 段检索通道总开关（M91 T3，`[search]
+    /// transcript_enabled`；缺省 false = 通道恒空——零漂移铁则）。
+    /// serve 启动注入；REST `/api/search` 与 MCP mem_search 两面（T4
+    /// 包络）同读本槽（配置单点）。
+    pub fn set_transcript_enabled(&self, on: bool) {
+        *self.transcript_enabled.write().unwrap() = on;
+    }
+
+    /// 注入会话级两级重排权重（M91 T3，`[search] session_weight`；缺省
+    /// [`SESSION_WEIGHT`] = 0.5）。负/NaN 钳 0（该因子关——配置错误按
+    /// 关闭处理，`f64::max` 对 NaN 返回另一操作数，与
+    /// [`Lingtai::set_mmr_lambda`] 的 NaN 防御同款分工：core 面信任
+    /// 注入不重复判，serve 面不设专项校验）。
+    pub fn set_session_weight(&self, w: f64) {
+        *self.session_weight.write().unwrap() = w.max(0.0);
+    }
+
+    /// 注入 transcript 通道两路召回窗（M91 T3，`[search]
+    /// transcript_top_k`；缺省 [`TRANSCRIPT_TOP_K`] = 20）。0 钳 1
+    /// （退化配置按最小有效值处理——[`Lingtai::set_hybrid_recall`]
+    /// 同口径）；窗仍受 [`BM25_WEIGHT_WINDOW_CAP`] 钳制（M6-B1 教义）。
+    pub fn set_transcript_top_k(&self, n: usize) {
+        *self.transcript_top_k.write().unwrap() = n.max(1);
+    }
+
+    /// 注入 transcript_hits token 预算（M91 T3，`[search]
+    /// transcript_budget_tokens`；缺省 [`TRANSCRIPT_BUDGET_TOKENS`]
+    /// = 16_000）。不设下限钳制：0 = 极小预算（尾裁后首段保底——
+    /// 与「截断先丢原文块不丢命中」的可用性取向一致）。
+    pub fn set_transcript_budget_tokens(&self, n: usize) {
+        *self.transcript_budget_tokens.write().unwrap() = n;
     }
 
     /// 替换图谱查询面后端（M23，spec §12.19）：serve open 链
@@ -2575,6 +2664,162 @@ impl Lingtai {
         }
     }
 
+    // ---- M91 T3：transcripts 段混合检索通道（spec 2026-11-29 §1.1/§1.2/§1.3-1） ----
+
+    /// transcripts 段混合检索（M91 T3）：[`Self::hybrid_search_inner`] 的
+    /// 段面同构裁剪——**通道内独立融合**（BM25 + 向量两路 RRF，不与
+    /// memory 通道跨层融合，R-M91-1）。管线：守卫
+    /// [`Self::transcript_enabled`]（缺省 false → 恒空 Vec——既有行为
+    /// 零漂移铁门）→ `limit` 钳 ≥1（控制器裁定：门面统一收口 tantivy/
+    /// PG 的 limit=0 分歧，T2 审查 Minor-1）→ [`Self::rewrite_for_bm25`]
+    /// 复用（改写器在场时 BM25 路吃关键词产物、时间档 tuple 下推向量路
+    /// knn；向量路嵌入输入保持原查询——M17 缺省口径；M45 salvage 判据
+    /// 同款：真改写产物对本地 tantivy 严格解析炸时 warn 降级空路不 Err
+    /// ——检索不因改写产物失败而失败，用户原始字面仍严格上抛）→ BM25 路
+    /// （[`StoreBackend::transcript_bm25_native`] 引擎内置优先，`None`
+    /// 回落 [`TranscriptIndexer::search`]）→ 向量路（embedder 缺席 /
+    /// 嵌入失败 warn 短路——通道内纯 BM25 降级，`[llm]` 缺省不配即关的
+    /// 降级铁则；[`StoreBackend::transcript_knn`] 时间档下推）→
+    /// [`rrf_fuse`]（同 `rrf_k`/`road_weights` 槽位——与 memory 通道
+    /// 共用配置单点）→ 段行回填
+    /// （[`StoreBackend::get_transcripts_by_ids`] 单发薄查询；**单行
+    /// decode 容错在后端单点**——占位/坏行 warn 跳过，回填缺席的段
+    /// 不外浮：会话归属与命中载荷都无从谈起）→ [`session_boost`]
+    /// 会话级两级重排（归属 = `session_id` 原生字段剥 `-wNNN` 后缀
+    /// 〔[`session_key_of`]〕，**非指针回溯**；k 固定 [`RRF_K`]=60——
+    /// R-M91 起步值，不与 `[search] rrf_k` 联动，调参递延 spec §6）→
+    /// 组装 [`TranscriptHit`]（snippet = content 前 200 字符，
+    /// `TranscriptSummary.excerpt` 同口径）→ truncate(limit) → token
+    /// 预算尾裁（`transcript_budget_tokens`：snippet chars/4 近似逐段
+    /// 累计，超预算从尾部裁段——AML textual-v1 尾裁语义，首段保底）。
+    ///
+    /// 两路召回窗 = `min(BM25_WEIGHT_WINDOW_CAP, max(transcript_top_k,
+    /// limit))`——`transcript_top_k`（缺省 [`TRANSCRIPT_TOP_K`] = 20）
+    /// 是通道独立召回窗（spec §1.2：transcript_hits 独立 top_k），CAP
+    /// 钳制沿 M6-B1 教义。owner 等值隔离在两路引擎侧收口（索引 owner
+    /// term / knn join 谓词）。时间档只下推向量路（段 tantivy schema 与
+    /// 内置 BM25 面无 `at` 字段可滤——与 memories 面 M13 的候选元数据
+    /// 过滤不同构，段通道召回窗即过滤窗）。
+    pub async fn transcript_search(
+        &self,
+        q: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Result<Vec<TranscriptHit>> {
+        if !*self.transcript_enabled.read().unwrap() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.max(1);
+        let recall = BM25_WEIGHT_WINDOW_CAP.min(self.transcript_top_k.read().unwrap().max(limit));
+        // M60 改写复用（一次调用双产物：关键词喂 BM25 路，时间档下推 knn；
+        // 改写器缺席摊平 (None, None)——下游语义与 M17 同）
+        let (rewritten_kw, time) = match self.rewrite_for_bm25(q).await {
+            Some((kw, t)) => (Some(kw), t),
+            None => (None, None),
+        };
+        let q_bm25 = rewritten_kw.clone().unwrap_or_else(|| q.to_string());
+        // BM25 路：引擎内置（pg_search 段全文索引）优先，None 回落本地
+        // 段 tantivy（sqlite 全链路 / PG 逃生舱）
+        let bm25 = match self
+            .store
+            .transcript_bm25_native(&q_bm25, owner, recall)
+            .await
+        {
+            Some(r) => r?,
+            None => match self.t_index.search(&q_bm25, owner, recall) {
+                Ok(hits) => hits,
+                Err(e) => {
+                    if llm_rewrite_salvage(&rewritten_kw, q) {
+                        tracing::warn!(error = %e,
+                            "transcript bm25 (rewritten query) parse failed; road skipped");
+                        Vec::new()
+                    } else {
+                        return Err(e);
+                    }
+                }
+            },
+        };
+        // 向量路：embedder 缺席 / 嵌入失败 warn 短路（纯 BM25 降级两态
+        // 一致）；knn 维度不符等真错误原样上抛（R-M3-6 fail-closed）。
+        // 快照先取（let 语句末释放读锁——不跨 await 持锁，embedder 同款
+        // 纪律；if let 形态的临时守卫会活到分支体尾）
+        let embedder = self.embedder.read().unwrap().clone();
+        let mut vec_hits: Vec<(String, f32)> = Vec::new();
+        if let Some(embedder) = embedder {
+            match embedder.0.embed_queries(&[q]).await {
+                Ok(v) => {
+                    let qvec = v.into_iter().next().unwrap_or_default();
+                    vec_hits = self
+                        .store
+                        .transcript_knn(&qvec, recall, owner, time.as_ref())
+                        .await?;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e,
+                        "transcript query embedding failed; vector road skipped");
+                }
+            }
+        }
+        // RRF 融合（同 rrf_k / road_weights 槽位——与 memory 通道共用）
+        let bm25_ids: Vec<String> = bm25.into_iter().map(|(id, _)| id).collect();
+        let vec_ids: Vec<String> = vec_hits.into_iter().map(|(id, _)| id).collect();
+        let rrf_k = *self.rrf_k.read().unwrap();
+        let road_w = *self.road_weights.read().unwrap();
+        let mut fused = rrf_fuse(&bm25_ids, &vec_ids, rrf_k, road_w.0, road_w.1);
+        if fused.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 段行回填（单发薄查询；容错 decode 在后端单点——控制器裁定，
+        // 含 T1 占位 NULL 段行的跳过）。回填缺席段不外浮。
+        let ids: Vec<String> = fused.iter().map(|(id, _)| id.clone()).collect();
+        let rows = self.store.get_transcripts_by_ids(&ids).await?;
+        let by_id: HashMap<String, TranscriptRecord> =
+            rows.into_iter().map(|r| (r.id.clone(), r)).collect();
+        fused.retain(|(id, _)| by_id.contains_key(id));
+        if fused.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 会话级两级重排（会话得分/排名语义见 vector::session_boost）
+        let session_weight = *self.session_weight.read().unwrap();
+        let sess_of = |id: &str| -> String {
+            by_id
+                .get(id)
+                .map(|r| session_key_of(&r.session_id))
+                .unwrap_or_default()
+        };
+        session_boost(&mut fused, &sess_of, session_weight as f32, RRF_K);
+        // 组装（融合序）→ 截断 limit → token 预算尾裁（chars/4 近似；
+        // 首段保底：预算过小不至于空手而归——与「截断先丢原文块」的
+        // 可用性取向一致）
+        let mut hits: Vec<TranscriptHit> = fused
+            .into_iter()
+            .filter_map(|(id, score)| {
+                by_id.get(&id).map(|r| TranscriptHit {
+                    session_id: r.session_id.clone(),
+                    at: r.at.clone(),
+                    agent: r.agent.clone(),
+                    project: r.project.clone(),
+                    snippet: r.content.chars().take(200).collect(),
+                    id,
+                    score,
+                })
+            })
+            .collect();
+        hits.truncate(limit);
+        let budget = *self.transcript_budget_tokens.read().unwrap();
+        let mut used = 0usize;
+        let mut keep = hits.len();
+        for (i, h) in hits.iter().enumerate() {
+            used += h.snippet.chars().count().div_ceil(4);
+            if used > budget && i > 0 {
+                keep = i;
+                break;
+            }
+        }
+        hits.truncate(keep);
+        Ok(hits)
+    }
+
     /// 单条加权因子分解（M5-T1 公式 `base * (1 + recency_boost + w_c·conf)`
     /// 的部件形态，M11 起供 explain 与两路加权共用）：
     /// - 记忆不在候选集（索引与底账瞬时不一致的防御路径）→ `(None, 0)`
@@ -2971,6 +3216,21 @@ fn clean_rewrite(raw: &str) -> Option<String> {
 /// 都是**用户键入**查询字面，严格 400 契约（REST 面语义源）不动。
 fn llm_rewrite_salvage(rewritten: &Option<String>, original: &str) -> bool {
     rewritten.as_deref().is_some_and(|r| r != original)
+}
+
+/// 段 session_id（`{会话键}-wNNN`，ingest 切段公共层的窗编号后缀）→
+/// 会话键（M91 T3，会话级两级重排的分组键）：`rsplit_once("-w")` 只剥
+/// **末位**窗编号分量（会话键自身含 `-w` 前缀成分不误剥——取最后一次
+/// 出现）；末位分量非纯数字（如 `x-wiki`）或无 `-w` 分量的原生形态
+/// 原样返回（防御性兜底——非 ingest 段落不参与本通道，形态不符不
+/// 强拆）。与 T5 `transcript_neighbors` 的 `{key}-w{nnn}` 解析同键域。
+fn session_key_of(session_id: &str) -> String {
+    match session_id.rsplit_once("-w") {
+        Some((key, suffix)) if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) => {
+            key.to_string()
+        }
+        _ => session_id.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -4170,7 +4430,7 @@ mod tests {
 
 #[cfg(test)]
 mod hybrid_tests {
-    use super::{BackfillReport, Lingtai};
+    use super::{BackfillReport, Lingtai, session_key_of};
     use crate::backend::VersionRow;
     use crate::index::{HitExplain, MemFilter};
     use crate::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
@@ -4332,6 +4592,96 @@ mod hybrid_tests {
             vec!["lt:t:m1/sess/0002".to_string()],
             "融合路 hit.sources 回指针列表"
         );
+    }
+
+    // ---- M91 T3：transcript_search 通道（开关门 / owner 隔离 / 预算尾裁） ----
+
+    /// M91 T3 测试 helper：落一段 transcripts 行并进段索引（生产写入联动
+    /// 在 T6 `index_transcript` 收口，此处手动等价——行落账 + t_index.add）。
+    async fn ingest_one_segment(
+        lt: &Lingtai,
+        owner: &str,
+        session_id: &str,
+        content: &str,
+    ) -> TranscriptRecord {
+        let rec = lt
+            .store
+            .upsert_transcript(&NewTranscript {
+                owner: owner.into(),
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: session_id.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            })
+            .await
+            .unwrap();
+        lt.t_index.add(&rec).unwrap();
+        rec
+    }
+
+    /// M91 T3 行为门：缺省关 = 恒空（零行为零漂移）；开启后 BM25 路
+    /// （无 embedder 形态——通道内纯 BM25 降级）命中 + owner 隔离 +
+    /// limit=0 入口钳制（控制器裁定：统一收口 tantivy/PG 的 limit=0
+    /// 分歧）。
+    #[tokio::test]
+    async fn transcript_search_off_by_default_and_on_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        ingest_one_segment(&lt, "o1", "s-w001", "部署采用了蓝绿发布策略").await;
+        let off = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        assert!(off.is_empty(), "未启用时应零行为");
+        *lt.transcript_enabled.write().unwrap() = true;
+        let on = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].session_id, "s-w001");
+        assert!(
+            on[0].snippet.contains("蓝绿发布"),
+            "snippet 取正文前 200 字"
+        );
+        // owner 隔离
+        assert!(
+            lt.transcript_search("蓝绿发布", "o2", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // limit=0 入口钳 ≥1：不 panic（命中 0 或 1 均可）
+        let clamped = lt.transcript_search("蓝绿发布", "o1", 0).await.unwrap();
+        assert!(clamped.len() <= 1);
+    }
+
+    /// M91 T3：token 预算尾裁——snippet chars/4 近似逐段累计，超预算从
+    /// 尾部裁段（AML textual-v1 尾裁语义）；首段保底（预算过小不至于
+    /// 空手而归）；缺省 16k 对短段不裁。
+    #[tokio::test]
+    async fn transcript_search_budget_cuts_tail_keeps_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        *lt.transcript_enabled.write().unwrap() = true;
+        ingest_one_segment(&lt, "o1", "a-w001", "蓝绿发布的第一段正文内容甲").await;
+        ingest_one_segment(&lt, "o1", "b-w001", "蓝绿发布的第二段正文内容乙").await;
+        // 缺省预算 16_000：两段都在
+        let both = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        assert_eq!(both.len(), 2, "缺省预算不裁：{both:?}");
+        // 预算 1 token：每段估算 >1 → 尾裁至首段（保底）
+        *lt.transcript_budget_tokens.write().unwrap() = 1;
+        let cut = lt.transcript_search("蓝绿发布", "o1", 5).await.unwrap();
+        assert_eq!(cut.len(), 1, "超预算从尾部裁段（首段保底）：{cut:?}");
+    }
+
+    /// M91 T3：会话键剥离——只剥末位 `-wNNN` 窗编号（rsplit_once 语义，
+    /// 会话键自身含 `-w` 成分不误剥）；末位非数字 / 无后缀形态原样返回
+    /// （防御性兜底）。
+    #[test]
+    fn session_key_strips_trailing_window_suffix_only() {
+        let k = session_key_of;
+        assert_eq!(k("s-w001"), "s");
+        assert_eq!(k("sess-t-w012"), "sess-t");
+        assert_eq!(k("weave-w02-w007"), "weave-w02");
+        assert_eq!(k("x-wiki"), "x-wiki");
+        assert_eq!(k("plain"), "plain");
     }
 
     /// RRF 融合常数 k 注入（M12，`[search] rrf_k` 贯通）：缺省 [`RRF_K`]=60，
@@ -8458,6 +8808,13 @@ mod hybrid_tests {
         }
         async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
             crate::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
+        }
+        // M91 T3 段行批量回填（trait 义务——纯转发，毒针面只覆盖 touch/list）
+        async fn get_transcripts_by_ids(
+            &self,
+            ids: &[String],
+        ) -> anyhow::Result<Vec<TranscriptRecord>> {
+            crate::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
         }
         async fn latest_transcript_for(
             &self,
