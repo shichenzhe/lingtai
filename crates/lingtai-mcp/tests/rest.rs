@@ -1576,7 +1576,7 @@ async fn rest_search_relays_transcript_hits_additive() {
         th[0].snippet
     );
     assert!(th[0].snippet.ends_with("</past_conversation>"));
-    assert!(th[0].adjacent.is_empty(), "T5 占位：邻段键缺席");
+    assert!(th[0].adjacent.is_empty(), "服务端未随附邻段：键缺席中继");
 
     // 键缺席 → None；序列化层无 transcript_hits 键（缺省部署 wire 零漂移）
     let out = b.search("nomatch", None, None).await.unwrap();

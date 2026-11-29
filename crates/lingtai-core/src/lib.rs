@@ -264,8 +264,10 @@ pub struct TranscriptHit {
     pub agent: String,
     pub project: String,
     pub snippet: String,
-    /// 邻段扩展占位（M91 T5 `adjacent_w` 填充 ±w 相邻段；T4 恒空——
-    /// wire 投影 skip 空 Vec，键缺席与 additive 语义一致）。
+    /// 邻段（M91 T5 `adjacent_w`）：同会话 ±w 相邻段按 w 升序随附——
+    /// 不占 top_k 名额、score 恒 0（非检索命中）；超预算先裁（与
+    /// 「截断先丢原文块」同向）。空（`adjacent_w = 0` / 无相邻段 /
+    /// 预算耗尽）→ wire 投影 skip 空 Vec（键缺席，additive 语义）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub adjacent: Vec<TranscriptHit>,
 }
@@ -369,6 +371,13 @@ pub struct Lingtai {
     /// 从尾部裁段（AML textual-v1 尾裁语义，首段保底）。缺省
     /// [`TRANSCRIPT_BUDGET_TOKENS`] = 16_000。serve 启动注入。
     transcript_budget_tokens: RwLock<usize>,
+    /// 邻段扩展窗（M91 T5，`[search] adjacent_w`）：`transcript_search`
+    /// 入选每段随附同会话 `w ± adjacent_w` 相邻段（`TranscriptHit::
+    /// adjacent`，不占 top_k 名额；超预算先裁邻段——与「截断先丢
+    /// 原文块」同向）。缺省 **0 = 不扩**（零漂移铁则——REST/MCP 面
+    /// adjacent 键恒缺席）；serve 启动注入。读取时克隆快照，不跨
+    /// await 持锁。
+    adjacent_w: RwLock<usize>,
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
@@ -587,6 +596,9 @@ impl Lingtai {
             session_weight: RwLock::new(SESSION_WEIGHT),
             transcript_top_k: RwLock::new(TRANSCRIPT_TOP_K),
             transcript_budget_tokens: RwLock::new(TRANSCRIPT_BUDGET_TOKENS),
+            // M91 T5：邻段扩展缺省 0 = 不扩（[search] adjacent_w 缺省一致
+            // 的零漂移态——opt-in 键）
+            adjacent_w: RwLock::new(0),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
             // M23：图谱查询面缺省 RelationalGraph（挂本 store——表即图，
             // 零新 SQL 零漂移；age 配置时由 open 链替换）
@@ -1404,6 +1416,15 @@ impl Lingtai {
     /// 与「截断先丢原文块不丢命中」的可用性取向一致）。
     pub fn set_transcript_budget_tokens(&self, n: usize) {
         *self.transcript_budget_tokens.write().unwrap() = n;
+    }
+
+    /// 注入邻段扩展窗（M91 T5，`[search] adjacent_w`；缺省 0 = 不扩——
+    /// 零漂移铁则）。不设上限钳制：窗宽 = 会话内 ±w 段数，天然受会话
+    /// 长度约束（LIKE 收窄在同 owner+machine+key 行集上，超大配置的
+    /// 实际开销 = 该会话段数）；0 = 关（与 [`Lingtai::set_mmr_lambda`]
+    /// 同款 opt-in 键口径）。
+    pub fn set_adjacent_w(&self, w: usize) {
+        *self.adjacent_w.write().unwrap() = w;
     }
 
     /// 替换图谱查询面后端（M23，spec §12.19）：serve open 链
@@ -2742,7 +2763,12 @@ impl Lingtai {
     /// 组装 [`TranscriptHit`]（snippet = content 前 200 字符，
     /// `TranscriptSummary.excerpt` 同口径）→ truncate(limit) → token
     /// 预算尾裁（`transcript_budget_tokens`：snippet chars/4 近似逐段
-    /// 累计，超预算从尾部裁段——AML textual-v1 尾裁语义，首段保底）。
+    /// 累计，超预算从尾部裁段——AML textual-v1 尾裁语义，首段保底）→
+    /// **邻段填充**（M91 T5：`adjacent_w > 0` 时对入选每段查
+    /// [`StoreBackend::transcript_neighbors`] 填 `adjacent`——同会话
+    /// ±w 相邻段按 w 升序随附，**不占 top_k 名额**；超预算**先裁邻段**
+    /// （主段占用后的余量供邻段按命中序入场，超支即停——与「截断先
+    /// 丢原文块」同向：邻段是随附证据，主段命中优先保）。
     ///
     /// 两路召回窗 = `min(BM25_WEIGHT_WINDOW_CAP, max(transcript_top_k,
     /// limit))`——`transcript_top_k`（缺省 [`TRANSCRIPT_TOP_K`] = 20）
@@ -2859,7 +2885,7 @@ impl Lingtai {
                     agent: r.agent.clone(),
                     project: r.project.clone(),
                     snippet: r.content.chars().take(200).collect(),
-                    // T5 邻段占位（恒空——DTO 投影 skip）
+                    // T5 填充（下方邻段块）
                     adjacent: Vec::new(),
                     id,
                     score,
@@ -2878,6 +2904,49 @@ impl Lingtai {
             }
         }
         hits.truncate(keep);
+        // T5 邻段填充：对入选每段查 ±adjacent_w 相邻段随附（不占 top_k
+        // 名额）；预算余量 = budget - 主段占用（主段已超预算 → 余量 0 →
+        // 邻段全裁——「先裁邻段保主段」），余量内邻段按命中序/w 序入场、
+        // 超支即停（尾部邻段先出局）。邻段 score 恒 0（非检索命中，随附
+        // 上下文不参与排序）；adjacent 不再嵌套（一层随附）。
+        let adjacent_w = *self.adjacent_w.read().unwrap();
+        if adjacent_w > 0 {
+            let budget_left = budget.saturating_sub(used);
+            let mut used_adj = 0usize;
+            'fill: for h in &mut hits {
+                let neighbors = self
+                    .store
+                    .transcript_neighbors(&h.session_id, adjacent_w)
+                    .await?;
+                let mut adj = Vec::with_capacity(neighbors.len());
+                let mut exhausted = false;
+                for r in neighbors {
+                    let snippet: String = r.content.chars().take(200).collect();
+                    let t = snippet.chars().count().div_ceil(4);
+                    if used_adj + t > budget_left {
+                        // 预算耗尽：当前段已入场的部分邻段保留（先裁尾邻段），
+                        // 后续命中段不再扩
+                        exhausted = true;
+                        break;
+                    }
+                    used_adj += t;
+                    adj.push(TranscriptHit {
+                        session_id: r.session_id.clone(),
+                        at: r.at.clone(),
+                        agent: r.agent.clone(),
+                        project: r.project.clone(),
+                        snippet,
+                        score: 0.0,
+                        adjacent: Vec::new(),
+                        id: r.id,
+                    });
+                }
+                h.adjacent = adj;
+                if exhausted {
+                    break 'fill;
+                }
+            }
+        }
         Ok(hits)
     }
 
@@ -4745,6 +4814,123 @@ mod hybrid_tests {
             .await
             .unwrap();
         assert_eq!(cut.len(), 1, "超预算从尾部裁段（首段保底）：{cut:?}");
+    }
+
+    /// M91 T5：邻段扩展——±w 相邻段随附（按 w 升序、不含自身）、跨会话
+    /// 不扩（另一会话键域无相邻段 → adjacent 恒空）；`adjacent_w` 缺省
+    /// 0 = 不扩（零漂移）；邻段不占 top_k 名额（limit=1 仍随附）。
+    #[tokio::test]
+    async fn adjacent_segments_expand_within_same_session_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        ingest_one_segment(&lt, "o1", "s-w001", "讨论了蓝绿发布的前置检查清单").await;
+        ingest_one_segment(&lt, "o1", "s-w002", "执行切换动作并观察流量").await;
+        ingest_one_segment(&lt, "o1", "s-w003", "发布完成后回顾指标").await;
+        *lt.transcript_enabled.write().unwrap() = true;
+        // 缺省 adjacent_w = 0：不扩（adjacent 恒空——零漂移）
+        let off = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(off.len(), 1, "唯一命中 s-w002：{off:?}");
+        assert!(
+            off[0].adjacent.is_empty(),
+            "adjacent_w 缺省 0 = 不扩：{off:?}"
+        );
+        *lt.adjacent_w.write().unwrap() = 1;
+        let hits = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        let h = hits
+            .iter()
+            .find(|h| h.session_id == "s-w002")
+            .expect("s-w002 应命中");
+        let adj: Vec<&str> = h.adjacent.iter().map(|a| a.session_id.as_str()).collect();
+        assert_eq!(adj, &["s-w001", "s-w003"], "±1 邻段按 w 升序：{hits:?}");
+        // 邻段形态：snippet 同口径 + score 恒 0（随附上下文不参与排序）
+        let a1 = h
+            .adjacent
+            .iter()
+            .find(|a| a.session_id == "s-w001")
+            .unwrap();
+        assert!(
+            a1.snippet.contains("前置检查清单"),
+            "邻段 snippet 取正文：{a1:?}"
+        );
+        assert_eq!(a1.score, 0.0, "邻段非检索命中：score 恒 0");
+        // 邻段不占 top_k 名额：limit=1 时主段在场且邻段照常随附
+        let solo = lt
+            .transcript_search("执行切换", "o1", 1, None)
+            .await
+            .unwrap();
+        assert_eq!(solo.len(), 1);
+        assert_eq!(solo[0].session_id, "s-w002");
+        let adj: Vec<&str> = solo[0]
+            .adjacent
+            .iter()
+            .map(|a| a.session_id.as_str())
+            .collect();
+        assert_eq!(adj, &["s-w001", "s-w003"], "邻段随附不占 top_k 名额");
+        // 跨会话不扩（入库后复核）：另一会话 t-w001 命中、adjacent 恒空
+        ingest_one_segment(&lt, "o1", "t-w001", "另一会话也聊了执行切换的细节").await;
+        let hits = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        let t = hits
+            .iter()
+            .find(|h| h.session_id == "t-w001")
+            .expect("t-w001 应命中");
+        assert!(t.adjacent.is_empty(), "跨会话不扩（键域隔离）：{hits:?}");
+    }
+
+    /// M91 T5：预算优先裁邻段——超预算先丢随附邻段保主段命中（与
+    /// 「截断先丢原文块」同向）；预算余量内邻段按命中序/w 序入场，
+    /// 尾部邻段先出局。
+    #[tokio::test]
+    async fn adjacent_segments_trimmed_before_hits_on_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        ingest_one_segment(&lt, "o1", "s-w001", "讨论了蓝绿发布的前置检查清单").await; // 14 chars → 4 tok
+        ingest_one_segment(&lt, "o1", "s-w002", "执行切换动作并观察流量").await; // 11 chars → 3 tok
+        ingest_one_segment(&lt, "o1", "s-w003", "发布完成后回顾指标").await; // 9 chars → 3 tok
+        *lt.transcript_enabled.write().unwrap() = true;
+        *lt.adjacent_w.write().unwrap() = 1;
+        // 预算 3 = 恰够主段 s-w002（3 tok）：主段在场、邻段全裁
+        *lt.transcript_budget_tokens.write().unwrap() = 3;
+        let hits = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "主段命中保住：{hits:?}");
+        assert_eq!(hits[0].session_id, "s-w002");
+        assert!(hits[0].adjacent.is_empty(), "超预算先裁邻段：{hits:?}");
+        // 预算 7 = 主段 3 + 余量 4：s-w001（4 tok）入场、s-w003（3 tok）
+        // 超余量出局（尾部邻段先出局）
+        *lt.transcript_budget_tokens.write().unwrap() = 7;
+        let hits = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        let adj: Vec<&str> = hits[0]
+            .adjacent
+            .iter()
+            .map(|a| a.session_id.as_str())
+            .collect();
+        assert_eq!(adj, &["s-w001"], "余量内邻段按 w 序入场：{hits:?}");
+        // 预算 10：两邻段齐
+        *lt.transcript_budget_tokens.write().unwrap() = 10;
+        let hits = lt
+            .transcript_search("执行切换", "o1", 5, None)
+            .await
+            .unwrap();
+        let adj: Vec<&str> = hits[0]
+            .adjacent
+            .iter()
+            .map(|a| a.session_id.as_str())
+            .collect();
+        assert_eq!(adj, &["s-w001", "s-w003"], "预算内邻段齐全：{hits:?}");
     }
 
     /// M91 T4（控制器裁定：双改写调用收口）：双通道单次 LLM 改写——
@@ -8947,6 +9133,19 @@ mod hybrid_tests {
             ids: &[String],
         ) -> anyhow::Result<Vec<TranscriptRecord>> {
             crate::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
+        }
+        // M91 T5 段邻查（trait 义务——纯转发）
+        async fn transcript_neighbors(
+            &self,
+            seg_session_id: &str,
+            adjacent: usize,
+        ) -> anyhow::Result<Vec<TranscriptRecord>> {
+            crate::backend::StoreBackend::transcript_neighbors(
+                self.inner.as_ref(),
+                seg_session_id,
+                adjacent,
+            )
+            .await
         }
         async fn latest_transcript_for(
             &self,

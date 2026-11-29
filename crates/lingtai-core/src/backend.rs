@@ -771,6 +771,20 @@ pub fn escape_like(s: &str) -> String {
     out
 }
 
+/// （M91 T5）段 session_id `{key}-w{nnn}` 解析（单一事实源，sqlite/pg
+/// 两后端的 [`StoreBackend::transcript_neighbors`] 共用）：`rsplit_once
+/// ("-w")` 只剥**末位**窗编号分量，返回 `(key, w)`；末位分量非纯数字
+/// （如 `x-wiki`）、空分量或无 `-w` 分量的原生形态 → `None`（非 ingest
+/// 段落，不参与邻扩）。与 lib.rs `session_key_of` 同键域（会话级重排的
+/// 分组键）。
+pub(crate) fn parse_segment_session_id(session_id: &str) -> Option<(&str, u64)> {
+    let (key, suffix) = session_id.rsplit_once("-w")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok().map(|w| (key, w))
+}
+
 /// `memory_edges` 行（M21，spec §12.17，R-M21-1）：memory↔memory 的
 /// **无类型加权无向边**——`(src_id, dst_id)` 主键按 canonical 存储序
 /// （字典序小者为 src，[`canonical_edge`]——防 A→B/B→A 双向重复，任意
@@ -1562,6 +1576,34 @@ pub trait StoreBackend: Send + Sync {
     /// 读面）只 `warn` + 跳过该行，不炸整个检索；查询级失败原样上抛。
     async fn get_transcripts_by_ids(&self, ids: &[String])
     -> anyhow::Result<Vec<TranscriptRecord>>;
+
+    /// （M91 T5，spec 2026-11-29 §1.2）段邻查：`seg_session_id` 形如
+    /// `{key}-w{nnn}`（ingest 切段公共层窗编号后缀，解析与 lib.rs
+    /// `session_key_of` 同键域），返回**同 owner+machine+key** 的
+    /// `w ∈ [nnn-adjacent, nnn+adjacent]` 各段（不含自身），按 w 数值
+    /// 升序（`-w9` < `-w10`——字典序不保数值序，排序在解析后数值域）。
+    /// `adjacent = 0` / 形态不符（末位 `-w` 分量非纯数字 / 无分量——
+    /// 非 ingest 段落不参与邻扩）→ 空 Vec 不触库。
+    ///
+    /// 锚定两步：①`session_id` 等值取锚行 `(owner, machine)`——
+    /// `(owner, machine, session_id)` 唯一索引下同 owner 至多一行；
+    /// **跨 owner 同 session_id 碰撞**（生产键域 `<ts>_<uuid>` / root
+    /// 前缀实际唯一，属病态残态）取 `(owner, machine)` 字典序首行
+    /// （确定性——两后端同序，邻段不跨 owner 组混出）；②同 owner+
+    /// machine 前缀收窄（`session_id LIKE '{key}-w%'`——键唯一索引
+    /// `(owner, machine, session_id)` 前缀可用；两后端 LIKE 大小写
+    /// 宽容差异不外溢：key 精确等值与 w 窗在 Rust 侧收口，sqlite
+    /// ASCII 不敏感多收的异键行被 key 精确比较剔除）。tombstone 行
+    /// （`purged_at` 非空——content 已置空无信息量）缺席（读面默认
+    /// 口径，[`Self::list_transcripts`] 一致）；untrusted 行照常
+    /// （M86：隔离的是提炼不是删除，读面照常）。单行 decode 容错
+    /// （warn + 跳过，[`Self::get_transcripts_by_ids`] 控制器裁定
+    /// 同款）。
+    async fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话**最新**行——owner 范围唯一索引保证至多一行（重捕获

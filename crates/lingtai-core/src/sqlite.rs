@@ -2150,6 +2150,70 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// （M91 T5，spec 2026-11-29 §1.2）段邻查：trait
+    /// [`StoreBackend::transcript_neighbors`] 的 SQLite 实现——锚行
+    /// `session_id` 等值取 `(owner, machine)`（跨 owner 碰撞取字典序
+    /// 首行，确定性）→ 同 owner+machine 前缀收窄（LIKE + [`escape_like`]
+    /// 按字面）→ key 精确等值 + w 闭窗在 Rust 侧收口（解析后数值域
+    /// 排序）。tombstone 行缺席；单行 decode 容错 warn 跳过
+    /// （[`SqliteStore::get_transcripts_by_ids`] 裁定同款）。
+    pub(crate) fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let Some((key, w)) = crate::backend::parse_segment_session_id(seg_session_id) else {
+            return Ok(Vec::new());
+        };
+        if adjacent == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let anchor = conn
+            .query_row(
+                "SELECT owner, machine FROM transcripts
+                 WHERE session_id = ?1 AND purged_at IS NULL
+                 ORDER BY owner ASC, machine ASC LIMIT 1",
+                params![seg_session_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((owner, machine)) = anchor else {
+            return Ok(Vec::new());
+        };
+        let pattern = format!("{}-w%", escape_like(key));
+        let mut stmt = conn.prepare(
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
+             FROM transcripts
+             WHERE owner = ?1 AND machine = ?2 AND session_id LIKE ?3 ESCAPE '\\'
+               AND purged_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![owner, machine, pattern], row_to_transcript)?;
+        // w 闭窗 [w-adj, w+adj]（饱和防极端配置溢出）≠ 自身，按 w 数值升序
+        let lo = w.saturating_sub(adjacent as u64);
+        let hi = w.saturating_add(adjacent as u64);
+        let mut picked: Vec<(u64, TranscriptRecord)> = Vec::new();
+        for row in rows {
+            match row {
+                Ok(r) => {
+                    if let Some((k2, w2)) = crate::backend::parse_segment_session_id(&r.session_id)
+                    {
+                        if k2 == key && w2 != w && w2 >= lo && w2 <= hi {
+                            picked.push((w2, r));
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "transcript row decode failed; skipped (M91 邻查容错)"
+                ),
+            }
+        }
+        picked.sort_by_key(|(w2, _)| *w2);
+        Ok(picked.into_iter().map(|(_, r)| r).collect())
+    }
+
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话最新行（owner 范围唯一索引保证至多一行；见 trait
     /// 方法文档）。
@@ -6191,6 +6255,17 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let ids = ids.to_vec();
         on_blocking_pool(move || store.get_transcripts_by_ids(&ids)).await
+    }
+
+    /// （M91 T5）段邻查（阻塞池转发，同 DAO 先例）。
+    async fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        let seg = seg_session_id.to_string();
+        on_blocking_pool(move || store.transcript_neighbors(&seg, adjacent)).await
     }
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {

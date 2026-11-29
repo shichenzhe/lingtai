@@ -122,8 +122,9 @@ pub struct MemSearchResponse {
 /// 渲染产物**（框架标签 `<past_conversation index>` + 自然日期前缀 +
 /// 相对表达标注——[`lingtai_core::timeannot`] 单点，spec §1.3-2「渲染面
 /// 统一走 timeannot」），`at`/`session_id` 等结构化字段保留原值（消费方
-/// 自选）。`adjacent` 为 T5 邻段扩展占位（空 → 键缺席，additive；
-/// `default` 兼容旧服端中继面解码）。
+/// 自选）。`adjacent`（M91 T5 填充）= 同会话 ±w 邻段的同款投影（渲染
+/// `index` 沿所属主段序号——同一证据槽的补充轮次；空 → 键缺席，
+/// additive；`default` 兼容旧服端中继面解码）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct TranscriptHitDto {
     pub id: String,
@@ -143,29 +144,45 @@ pub struct TranscriptHitDto {
 /// snippet = [`lingtai_core::timeannot::render_past_conversation`] 产物
 /// （`index` 取 1 起序号——消费方按序引用）；`now` = 相对表达解析锚
 /// （调用方取请求时刻）。REST `/api/search` 与 MCP direct 两面共用本口
-/// （rest 面中继 serve 已渲染键，不走本口）；`adjacent` T5 填充（core
-/// 占位恒空——如实投影）。
+/// （rest 面中继 serve 已渲染键，不走本口）。M91 T5 起递归投影
+/// `adjacent`（一层：邻段不再嵌套——core 侧已封口；渲染 `index` 沿
+/// 所属主段序号，同槽补充轮次不占新序）。
 pub fn transcript_hit_dtos(
     hits: &[lingtai_core::TranscriptHit],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<TranscriptHitDto> {
     hits.iter()
         .enumerate()
-        .map(|(i, h)| TranscriptHitDto {
-            id: h.id.clone(),
-            session_id: h.session_id.clone(),
-            score: h.score,
-            at: h.at.clone(),
-            agent: h.agent.clone(),
-            project: h.project.clone(),
-            snippet: lingtai_core::timeannot::render_past_conversation(
-                i + 1,
-                &h.at,
-                &h.snippet,
-                now,
-            ),
-            // T5 邻段填充（core 占位恒空——投影如实，键缺席）
-            adjacent: Vec::new(),
+        .map(|(i, h)| {
+            let idx = i + 1;
+            TranscriptHitDto {
+                id: h.id.clone(),
+                session_id: h.session_id.clone(),
+                score: h.score,
+                at: h.at.clone(),
+                agent: h.agent.clone(),
+                project: h.project.clone(),
+                snippet: lingtai_core::timeannot::render_past_conversation(
+                    idx, &h.at, &h.snippet, now,
+                ),
+                adjacent: h
+                    .adjacent
+                    .iter()
+                    .map(|a| TranscriptHitDto {
+                        id: a.id.clone(),
+                        session_id: a.session_id.clone(),
+                        score: a.score,
+                        at: a.at.clone(),
+                        agent: a.agent.clone(),
+                        project: a.project.clone(),
+                        snippet: lingtai_core::timeannot::render_past_conversation(
+                            idx, &a.at, &a.snippet, now,
+                        ),
+                        // 一层随附（core 侧 adjacent 恒空——如实投影）
+                        adjacent: Vec::new(),
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -936,7 +953,7 @@ impl MemServer {
     /// 子树前缀搜索放行——resolve_scope 第 17 臂）。
     #[tool(
         name = "mem_search",
-        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation."
+        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with mem_get/mem_source. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project, adjacent?} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation. adjacent (when the server sets adjacent_w > 0) attaches the surrounding ±w turns of the same session in chronological order (score 0 — context, not hits)."
     )]
     async fn mem_search(
         &self,

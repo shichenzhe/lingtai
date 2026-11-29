@@ -1185,6 +1185,19 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
         lingtai_core::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
     }
+    // M91 T5：段邻查（trait 义务——纯转发）
+    async fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
+        lingtai_core::backend::StoreBackend::transcript_neighbors(
+            self.inner.as_ref(),
+            seg_session_id,
+            adjacent,
+        )
+        .await
+    }
     async fn latest_transcript_for(
         &self,
         owner: &str,
@@ -2805,7 +2818,29 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
         "自然日期前缀取 at 原值：{}",
         th[0].snippet
     );
-    assert!(th[0].adjacent.is_empty(), "T5 占位：邻段键缺席");
+    assert!(th[0].adjacent.is_empty(), "adjacent_w 缺省 0：邻段键缺席");
+
+    // 态二追加（M91 T5）：adjacent_w > 0 时邻段随附——渲染 index 沿主段
+    // 序号（同一证据槽的补充轮次）、score 恒 0、结构化字段原值
+    ingest_segment(&lt, "default", "conv-1-w002", "第二天复盘了灰度过程").await;
+    lt.set_adjacent_w(1);
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("enabled 有命中应出块");
+    let h = th.iter().find(|h| h.session_id == "conv-1-w001").unwrap();
+    assert_eq!(h.adjacent.len(), 1, "±1 邻段随附：{:?}", h.adjacent);
+    let a = &h.adjacent[0];
+    assert_eq!(a.session_id, "conv-1-w002");
+    assert_eq!(a.score, 0.0, "邻段非检索命中：score 恒 0");
+    assert!(
+        a.snippet.starts_with("<past_conversation index=\"1\">["),
+        "邻段渲染 index 沿主段序号：{}",
+        a.snippet
+    );
+    assert!(
+        a.snippet.contains("第二天复盘了灰度过程"),
+        "邻段正文在框架内：{}",
+        a.snippet
+    );
 
     // 态三：enabled 无命中——键缺席
     let out = b.search("不存在的词组", None, None).await.unwrap();

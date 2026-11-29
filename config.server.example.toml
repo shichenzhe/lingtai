@@ -187,6 +187,8 @@ keep = 24
 # session_weight = 0.5            # 会话级两级重排权重（0 = 关；负/NaN 钳 0）
 # transcript_top_k = 20           # 通道独立召回窗（0 钳 1）
 # transcript_budget_tokens = 16000  # token 预算尾裁（chars/4 近似）
+# adjacent_w = 1                 # 邻段扩展窗（M91 T5，缺省 0 = 不扩）：
+#                                 #   入选每段随附同会话 ±w 相邻段
 
 # Webhook 事件外发（M64 + M69 可靠性对）：调度参数——订阅清单在
 # webhooks 表（REST /api/webhooks 动态增删，管理门同 users 族）。投递

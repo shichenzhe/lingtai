@@ -790,8 +790,13 @@ pub struct SearchCfg {
     /// （`Lingtai::transcript_search` 恒空——REST/MCP 面零新键，既有
     /// 检索行为零漂移）；true 时段混合通道（BM25+向量 RRF + 会话级
     /// 两级重排 + token 预算尾裁）就绪，`transcript_hits` 包络面（T4）
-    /// 消费。adjacent_w（邻段扩展）在 T5 加入。
+    /// 消费。
     pub transcript_enabled: bool,
+    /// 邻段扩展窗（M91 T5，`[search] adjacent_w`）：`transcript_hits`
+    /// 入选每段随附同会话 ±w 相邻段（`adjacent` 键——不占 top_k
+    /// 名额；超预算先裁邻段）。缺省 **0 = 不扩**（adjacent 键恒缺席
+    /// ——零漂移铁则，opt-in）。
+    pub adjacent_w: usize,
     /// 会话级两级重排权重 w（M91，`[search] session_weight`）：段分加
     /// `w/(60+会话排名)`——会话得分 = 会话内融合分最高的前 5 段之和
     /// （spec §1.3-1，starwingMem 部署值起步）；缺省 0.5；0 = 关；
@@ -825,11 +830,13 @@ impl Default for SearchCfg {
             type_weights: None,
             mmr_lambda: 0.0,
             // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；其余
-            // 三键 = spec §1.2/§1.3-1 起步值
+            // 三键 = spec §1.2/§1.3-1 起步值。M91 T5：adjacent_w 缺省
+            // 0 = 不扩（opt-in）
             transcript_enabled: false,
             session_weight: 0.5,
             transcript_top_k: 20,
             transcript_budget_tokens: 16_000,
+            adjacent_w: 0,
         }
     }
 }
@@ -2071,8 +2078,8 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
     lt.set_hybrid_recall(cfg.search.hybrid_recall());
     // transcripts 段检索通道（M91 T3，[search] transcript_enabled /
-    // session_weight / transcript_top_k / transcript_budget_tokens 四键，
-    // adjacent_w 在 T5）：缺省关 = transcript_search 恒空返回（REST/MCP
+    // session_weight / transcript_top_k / transcript_budget_tokens 四键 +
+    // T5 adjacent_w）：缺省关 = transcript_search 恒空返回（REST/MCP
     // 面零新键——零漂移铁则）；开启后段混合通道（BM25+向量 RRF + 会话级
     // 两级重排 + token 预算尾裁）就绪，T4 包络面消费。session_weight
     // 负/NaN 与 top_k 0 的钳制在 core setter 单点（与 road_weights 的
@@ -2081,11 +2088,15 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     lt.set_session_weight(cfg.search.session_weight);
     lt.set_transcript_top_k(cfg.search.transcript_top_k);
     lt.set_transcript_budget_tokens(cfg.search.transcript_budget_tokens);
+    // 邻段扩展（M91 T5，[search] adjacent_w）：缺省 0 = 不扩（core setter
+    // 直通——usize 无非法值域）
+    lt.set_adjacent_w(cfg.search.adjacent_w);
     if cfg.search.transcript_enabled {
         tracing::info!(
             top_k = cfg.search.transcript_top_k,
             budget_tokens = cfg.search.transcript_budget_tokens,
             session_weight = cfg.search.session_weight,
+            adjacent_w = cfg.search.adjacent_w,
             "transcript search channel enabled (M91): hybrid segment search with session-level rerank"
         );
     }
@@ -3085,11 +3096,13 @@ mod tests {
                 hybrid_recall: 30,
                 type_weights: None,
                 mmr_lambda: 0.0,
-                // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）
+                // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；
+                // M91 T5：adjacent_w 缺省 0 = 不扩
                 transcript_enabled: false,
                 session_weight: 0.5,
                 transcript_top_k: 20,
                 transcript_budget_tokens: 16_000,
+                adjacent_w: 0,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -3101,6 +3114,11 @@ mod tests {
         assert_eq!(cfg.search.recency_weight, 0.5);
         assert_eq!(cfg.search.confidence_weight, 0.0);
         assert_eq!(cfg.search.recency_tau_days, 30.0);
+        // M91 T5：[search] adjacent_w 缺省 0（不扩）/ 显式覆盖生效
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.adjacent_w, 0, "段缺失 → 缺省 0 = 不扩");
+        let cfg = parse_cfg("[search]\nadjacent_w = 2\n");
+        assert_eq!(cfg.search.adjacent_w, 2);
         // 全键显式 0 = 全关
         let cfg = parse_cfg(
             "[search]\nrecency_weight = 0.0\nconfidence_weight = 0.0\nrecency_tau_days = 0.0\n",

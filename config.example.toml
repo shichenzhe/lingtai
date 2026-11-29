@@ -409,6 +409,10 @@ keep = 24
 # transcript_budget_tokens = 16000  # transcript_hits token 预算：snippet
 #                                 #   chars/4 近似逐段累计，超预算从尾部
 #                                 #   裁段（AML textual-v1 尾裁语义）。
+# adjacent_w = 0                 # 邻段扩展窗（M91 T5）：入选每段随附同
+#                                 #   会话 ±w 相邻段（adjacent 键，不占
+#                                 #   top_k 名额；超预算先裁邻段）；缺省
+#                                 #   0 = 不扩（键恒缺席）。
 # [search.type_weights]     # type 路由权重（M36，spec §A3）：五 type 显式
 #                           #   键，值 = 正浮点——混合排序段（rerank 前）
 #                           #   逐行乘 type_w：final = fused ×
