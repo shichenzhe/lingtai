@@ -100,7 +100,12 @@ use crate::sqlite::{
 /// cosine 索引，超 2000 维不建索引顺序扫描兜底——段 KNN 走 `<=>` +
 /// 迭代扫描）。纯建表零回填（段向量是可重建缓存）；`IF NOT EXISTS`
 /// 幂等（迁移链步与自愈重放共用）。
-pub const SCHEMA_VERSION: i64 = 23;
+/// v24（M91 T2，spec 2026-11-29 §1.2，**PG 专属**——SQLite 链不记 24，
+/// v9 先例：段 BM25 的 sqlite 形态恒走门面 tantivy
+/// [`crate::index::TranscriptIndexer`]，无库内索引面）transcripts 段
+/// pg_search BM25 索引 `idx_transcripts_bm25`（v9 memories 同构落段表，
+/// 见 [`MIGRATE_V24`]）。
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -635,6 +640,33 @@ fn migrate_v23_sqls(dims: usize) -> Vec<String> {
     ]
 }
 
+/// v24（M91 T2，spec 2026-11-29 §1.2，PG 专属）：transcripts 段 pg_search
+/// BM25 索引——段通道数据与全文索引同库（[`MIGRATE_V9`] memories 同构
+/// 落段表）：`(id::pdb.literal)` 为 tiebreaker/`pdb.score(id)` 下推位、
+/// `(content::pdb.jieba)` 全文（pdb.jieba 缺省配置，R-M16-5 同口径——
+/// 与 tantivy 侧 jieba-rs 同源词典）、`owner`/`untrusted`/`session_id`
+/// 过滤列一次配齐（paradedb 每表仅一个索引；守卫列 = 段检索 WHERE 的
+/// 全部谓词列，R-M91-3/7）。写路径零改动：INSERT/UPDATE/DELETE 后索引
+/// 即时可见（M16 容器实证同机制）。`IF NOT EXISTS` 幂等；本任务在
+/// paradedb v0.27.0 容器直证（boolean 列入索引 + `NOT LIKE` 守卫拼法
+/// 均被接受，docs/-p、untrusted、异主三排除命中集符合）。
+const MIGRATE_V24: &str =
+    "CREATE INDEX IF NOT EXISTS idx_transcripts_bm25 ON transcripts USING bm25 (
+  (id::pdb.literal), (content::pdb.jieba),
+  owner, untrusted, session_id
+)";
+
+/// v24 语句集（R-M16-1 同款裁定）：**仅 pg_search 模式执行 DDL；tantivy
+/// 逃生舱跳过 DDL 但 schema_migrations 照记 24**——模式与版本账解耦
+/// （逃生舱中途切换 pg_search 时由 [`migrate`] 的索引自愈兜底补建，
+/// idx_memories_bm25 同款）。
+fn migrate_v24_sqls(bm25: Bm25Backend) -> Vec<String> {
+    match bm25 {
+        Bm25Backend::PgSearch => vec![MIGRATE_V24.to_string()],
+        Bm25Backend::Tantivy => Vec::new(),
+    }
+}
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -700,6 +732,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (21, MIGRATE_V21.iter().map(|s| (*s).to_string()).collect()),
         (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
         (23, migrate_v23_sqls(dims)),
+        (24, migrate_v24_sqls(bm25)),
     ]
 }
 
@@ -2122,6 +2155,28 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .execute(pool)
                 .await
                 .context("self-heal recreate idx_memories_bm25")?;
+        }
+        // M91 T2：段索引自愈（idx_memories_bm25 同款三路径覆盖——逃生舱
+        // 记账后中途切 pg_search、DBA DROP INDEX 后重启、迁移与自愈间
+        // 竞态；缺失会使段内置 BM25 全部炸 SQL 错误，静默缺失不可接受）
+        let t_present: Option<String> = sqlx::query(
+            "SELECT indexname FROM pg_indexes WHERE indexname = 'idx_transcripts_bm25'",
+        )
+        .fetch_optional(pool)
+        .await
+        .context("check idx_transcripts_bm25 presence")?
+        .map(|r| r.try_get::<String, _>(0))
+        .transpose()
+        .context("check idx_transcripts_bm25 presence")?;
+        if t_present.is_none() {
+            tracing::info!(
+                "idx_transcripts_bm25 缺失（段 BM25 通道硬依赖）：自愈重建 \
+                 pg_search 段索引（M91 T2）"
+            );
+            sqlx::query(MIGRATE_V24)
+                .execute(pool)
+                .await
+                .context("self-heal recreate idx_transcripts_bm25")?;
         }
     }
     Ok(())
@@ -5305,6 +5360,78 @@ impl StoreBackend for PgStore {
                 .then_with(|| a.0.cmp(&b.0))
         });
         Ok(out)
+    }
+
+    /// （M91 T2）段引擎内置 BM25（pg_search 模式；tantivy 逃生舱 `None`
+    /// 回落门面 [`crate::index::TranscriptIndexer`]）：`content ||| $1`
+    /// **预分词数组**（OR 语义，[`crate::index::tokenize_transcript_query`]
+    /// 产物——trait 口收原始查询串，token 化在后端侧经共享 jieba 单源
+    /// 完成，规避 pg_search jieba 空格 token 污染，M16 同前提）+
+    /// `pdb.score(id)` 排序下推（`(score DESC, id ASC)` tiebreak 由 Rust
+    /// 侧稳定排序承担，[`PgStore::bm25_search`] 同款）。
+    ///
+    /// **R-M91-3/7 守卫**（与 [`crate::index::TranscriptIndexer::indexable`]
+    /// 同一语义的 SQL 形态）：`untrusted = FALSE`（不可信段不进召回）+
+    /// `session_id NOT LIKE '%-p%'`（docs 键域排除；占位段行 session_id
+    /// NULL → 谓词 NULL 即排除，且 content 为空本就无命中；tombstone 行
+    /// content 已置空同构不命中）。空 token / 零窗 → `Some(空)`（0 命中
+    /// 短路，与 memories 通道同口径）。写路径零改动（v24 索引随
+    /// INSERT 即时可见）。
+    async fn transcript_bm25_native(
+        &self,
+        q: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+        if self.bm25 != Bm25Backend::PgSearch {
+            return None; // tantivy 逃生舱：回落门面本地段索引
+        }
+        let tokens = crate::index::tokenize_transcript_query(q);
+        if tokens.is_empty() || limit == 0 {
+            return Some(Ok(Vec::new()));
+        }
+        let rows = sqlx::query(
+            "SELECT id, pdb.score(id) AS score FROM transcripts
+             WHERE content ||| $1::text[]
+               AND owner = $2
+               AND untrusted = FALSE
+               AND session_id NOT LIKE '%-p%'
+             ORDER BY pdb.score(id) DESC
+             LIMIT $3",
+        )
+        .bind(tokens)
+        .bind(owner.to_string())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("transcript bm25 search (pg_search)");
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let hits = rows
+            .iter()
+            .map(|r| {
+                Ok::<_, anyhow::Error>((
+                    r.try_get::<String, _>(0)
+                        .context("transcript bm25 decode id")?,
+                    r.try_get::<f32, _>(1)
+                        .context("transcript bm25 decode score")?,
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>();
+        let mut hits = match hits {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        // 确定性 tiebreak（score DESC, id ASC）：score-only ORDER BY 走
+        // TopKScanExecState，同分行的库内序不定——稳定排序补齐次序键
+        hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Some(Ok(hits))
     }
 
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id（按 id 升序）。
@@ -16358,6 +16485,81 @@ mod dual_tests {
         }
     }
 
+    /// M91 T2：段内置 BM25 通道——sqlite / PG tantivy 逃生舱恒 `None`
+    /// （回落门面 [`crate::index::TranscriptIndexer`]）；pg_search 主路径
+    /// `Some` 且行为闭合：R-M91-3/7 守卫（untrusted 行、docs 键域 `-p`
+    /// 分量行不命中）+ owner 过滤 + 查询预分词（多词 OR 命中）。
+    #[tokio::test]
+    async fn transcript_bm25_native_equivalent_across_backends() {
+        let h = harness().await;
+        for (name, store) in h.cases {
+            // sqlite 臂走门面 tantivy（本用例只测 PG 内置通道存在性 + 行为）
+            if let Some(r) = store.transcript_bm25_native("部署", "o1", 5).await {
+                let hits = r.unwrap();
+                assert!(hits.iter().all(|(id, _)| !id.is_empty()), "{name}");
+            }
+        }
+        // pg_search 主路径（harness 窗口内 unguarded 副本，见形态注记）
+        if let Some(pgs) = pgsearch_under_guard().await {
+            let good = pgs
+                .upsert_transcript_tristate(&nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"))
+                .await
+                .unwrap();
+            let docs = pgs
+                .upsert_transcript_tristate(&nt_owner(
+                    "o1",
+                    "docs-readme-p001-w001",
+                    "部署文档的备份段落",
+                ))
+                .await
+                .unwrap();
+            let untrusted_rec = pgs
+                .upsert_transcript_tristate(&NewTranscript {
+                    untrusted: true,
+                    ..nt_owner("o1", "s-w002", "不可信的部署笔记")
+                })
+                .await
+                .unwrap();
+            let other = pgs
+                .upsert_transcript_tristate(&nt_owner("o2", "s-w003", "他人机器的部署会话"))
+                .await
+                .unwrap();
+            let _quiet = pgs
+                .upsert_transcript_tristate(&nt_owner("o1", "s-w004", "无关正文不命中"))
+                .await
+                .unwrap();
+            let r = pgs.transcript_bm25_native("部署", "o1", 5).await;
+            let hits = r.expect("pg_search 模式段内置 BM25 返回 Some").unwrap();
+            let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec![good.record.id.as_str()],
+                "守卫三排除 + owner 过滤后恰命中可信本人段"
+            );
+            assert!(
+                !ids.contains(&docs.record.id.as_str()),
+                "R-M91-7 docs 键域排除"
+            );
+            assert!(
+                !ids.contains(&untrusted_rec.record.id.as_str()),
+                "R-M91-3 untrusted 排除"
+            );
+            assert!(
+                !ids.contains(&other.record.id.as_str()),
+                "owner 过滤排除他人段"
+            );
+            // 多词 OR：预分词数组任一词命中（蓝绿 / 发布 各自可检）
+            let r = pgs.transcript_bm25_native("蓝绿 发布", "o1", 5).await;
+            let hits = r.unwrap().unwrap();
+            assert_eq!(hits.len(), 1, "多词 OR 命中同一段");
+            // 空查询 → Some(空)（0 命中短路，与 memories 通道同口径）
+            let r = pgs.transcript_bm25_native("  ", "o1", 5).await;
+            assert!(r.unwrap().unwrap().is_empty(), "空查询 0 命中");
+        } else {
+            eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，pg_search 段通道断言跳过");
+        }
+    }
+
     #[tokio::test]
     async fn vectors_roundtrip_upsert_and_missing_scan() {
         let h = harness().await;
@@ -16738,7 +16940,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91");
+            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -16750,7 +16952,8 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
@@ -17609,7 +17812,8 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
@@ -17677,7 +17881,8 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
@@ -17779,7 +17984,8 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ],
             "自愈不得改写版本账"
         );
@@ -17846,7 +18052,8 @@ mod dual_tests {
         assert_eq!(
             versions,
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ],
             "自愈不得改写版本账"
         );
@@ -17898,8 +18105,8 @@ mod dual_tests {
             .try_get(0)
             .unwrap();
         assert_eq!(
-            max_ver, 23,
-            "版本账推进至链头（v22 增量 + v23 段向量表均套用）"
+            max_ver, SCHEMA_VERSION,
+            "版本账推进至链头（v22 增量 + v23 段向量表 + v24 段 pg_search 索引均套用）"
         );
         // 存量行 FALSE（零回填）+ 门不误排（旧行照常进扫描窗）
         let un = s2.unprocessed_transcripts(None, 10, false).await.unwrap();
@@ -17967,7 +18174,7 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(max_ver, 23, "自愈不动版本账");
+        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账");
         // 行数据不动（存量行 FALSE）+ 门/读面照常
         let un = s2.unprocessed_transcripts(None, 10, false).await.unwrap();
         assert_eq!(un.len(), 1);

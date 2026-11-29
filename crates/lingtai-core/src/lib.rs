@@ -37,7 +37,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, anyhow};
 
 use crate::backend::{NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
-use crate::index::{HitExplain, Indexer, MemFilter, SearchHit};
+use crate::index::{HitExplain, Indexer, MemFilter, SearchHit, TranscriptIndexer};
 use crate::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
     NewEvent, NewMemory, NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord,
@@ -239,6 +239,13 @@ pub fn graph_hits_anchor(scope: Option<&str>) -> Option<String> {
 pub struct Lingtai {
     pub store: Arc<dyn StoreBackend>,
     pub index: Indexer,
+    /// 段全文索引（M91 T2，transcripts 一等检索面的 BM25 通道）：
+    /// sqlite 全链路 / PG tantivy 逃生舱的段检索本体（`data_dir/
+    /// transcripts-index/`，与 memories 的 `index/` 平级独立目录——独立
+    /// tantivy 文件锁）；pg_search 形态为内存空索引占位（段检索走
+    /// [`StoreBackend::transcript_bm25_native`]，[`Indexer`] 同款降级形态）。
+    /// 守卫 [`TranscriptIndexer::indexable`]（R-M91-3/7）在写入面收口。
+    pub t_index: TranscriptIndexer,
     data_dir: PathBuf,
     /// 嵌入器（None = 向量召回关闭）。Lingtai 常被 Arc 共享，运行期由
     /// serve 启动注入 → interior mutability；读取时克隆快照，不跨 await 持锁。
@@ -357,7 +364,11 @@ impl Lingtai {
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let store = SqliteStore::open_with_dims(&data_dir.join("lingtai.db"), dims)?;
         let mems = store.list_memories(None, None, None, None, None, u32::MAX, 0)?;
-        Self::assemble(data_dir, Arc::new(store), mems)
+        // M91 T2：段索引重建的输入列（全量扫表 id ASC——unprocessed 的
+        // 扫描原语带 after_id=None 即全量；purged 行天然排除〔content 已
+        // 置空〕，守卫过滤在 TranscriptIndexer::rebuild 内单点收口）
+        let segs = store.unprocessed_transcripts(None, u32::MAX, true)?;
+        Self::assemble(data_dir, Arc::new(store), mems, segs)
     }
 
     /// 打开（或创建）实例，注入已建好的存储后端（M3-4：serve 工厂按
@@ -374,24 +385,32 @@ impl Lingtai {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         // M16：pg_search 形态不重建 tantivy，免全量拉取（内存元数据只为
-        // 索引重建服务）
-        let mems = if store.bm25_native() {
-            Vec::new()
+        // 索引重建服务）；M91 T2：段列同款（pg_search 模式段检索走引擎
+        // 内置通道，段 tantivy 为内存占位）
+        let (mems, segs) = if store.bm25_native() {
+            (Vec::new(), Vec::new())
         } else {
-            store
-                .list_memories(None, None, None, None, None, u32::MAX, 0)
-                .await?
+            (
+                store
+                    .list_memories(None, None, None, None, None, u32::MAX, 0)
+                    .await?,
+                store.unprocessed_transcripts(None, u32::MAX, true).await?,
+            )
         };
-        Self::assemble(data_dir, store, mems)
+        Self::assemble(data_dir, store, mems, segs)
     }
 
     /// 组装：以库为源重建索引（损坏清缓存重试一次 / 仍败降内存空索引 /
     /// 锁被占直报错），挂 embedder/reranker 空槽。两个开门面路径
-    /// （sqlite 同步 / 后端注入 async）共用。
+    /// （sqlite 同步 / 后端注入 async）共用。M91 T2 起段索引
+    /// （[`TranscriptIndexer`]）同款独立收口（`transcripts-index/` 自有
+    /// 目录与文件锁——段索引损坏的清缓存重试不牵连 memories 索引，
+    /// 两索引的降级互不影响）。
     fn assemble(
         data_dir: &Path,
         store: Arc<dyn StoreBackend>,
         mems: Vec<Memory>,
+        segs: Vec<TranscriptRecord>,
     ) -> Result<Lingtai> {
         let index_dir = data_dir.join("index");
         // M6-B2：清扫上一进程强退可能留下的快照 .tmp 残留（rename 原子性
@@ -440,9 +459,52 @@ impl Lingtai {
                 }
             }
         };
+        // M91 T2：段索引同款收口（memories index 块的段面同构——降级
+        // 语义逐条对齐：pg_search 形态内存占位 / 损坏清缓存重试一次 /
+        // 锁被占直报错 / 仍败降内存空索引）
+        let t_index_dir = data_dir.join("transcripts-index");
+        let t_index = if store.bm25_native() {
+            TranscriptIndexer::create_in_ram()?
+        } else {
+            match Self::open_transcript_index_dir(&t_index_dir, &segs) {
+                Ok(t) => t,
+                Err(first) => {
+                    if is_index_lock_held(&first) {
+                        return Err(anyhow!(
+                            "another lingtai instance appears to be running on data dir {} \
+                             (tantivy transcript index lock at {} is held); stop it before opening \
+                             this data dir again",
+                            data_dir.display(),
+                            t_index_dir.display(),
+                        ));
+                    }
+                    tracing::warn!(error = %first, index_dir = %t_index_dir.display(),
+                        "transcript index open/rebuild failed; index dir is only a cache — wiping it and retrying once");
+                    let _ = std::fs::remove_dir_all(&t_index_dir);
+                    match Self::open_transcript_index_dir(&t_index_dir, &segs) {
+                        Ok(t) => t,
+                        Err(second) => {
+                            if is_index_lock_held(&second) {
+                                return Err(anyhow!(
+                                    "another lingtai instance appears to be running on data dir {} \
+                                     (tantivy transcript index lock at {} is held); stop it before opening \
+                                     this data dir again",
+                                    data_dir.display(),
+                                    t_index_dir.display(),
+                                ));
+                            }
+                            tracing::warn!(error = %second, index_dir = %t_index_dir.display(),
+                                "transcript index still unusable after retry; continuing with in-RAM empty index                              (segment search returns no hits)");
+                            TranscriptIndexer::create_in_ram()?
+                        }
+                    }
+                }
+            }
+        };
         Ok(Lingtai {
             store: store.clone(),
             index,
+            t_index,
             data_dir: data_dir.to_path_buf(),
             embedder: RwLock::new(None),
             reranker: RwLock::new(None),
@@ -2808,6 +2870,18 @@ impl Lingtai {
     fn open_index_dir(dir: &Path, mems: &[Memory]) -> Result<Indexer> {
         let index = Indexer::create(dir)?;
         index.rebuild(mems)?;
+        Ok(index)
+    }
+
+    /// 建段索引目录并按底账全量重建（M91 T2，[`Self::open_index_dir`]
+    /// 的段面同构）；供 `assemble` 段索引两次尝试复用。守卫过滤
+    /// （R-M91-3/7）在 [`TranscriptIndexer::rebuild`] 内单点收口。
+    fn open_transcript_index_dir(
+        dir: &Path,
+        segs: &[TranscriptRecord],
+    ) -> Result<TranscriptIndexer> {
+        let index = TranscriptIndexer::create(dir)?;
+        index.rebuild(segs)?;
         Ok(index)
     }
 }

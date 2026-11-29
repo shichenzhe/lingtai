@@ -1857,6 +1857,28 @@ pub trait StoreBackend: Send + Sync {
         range: Option<&TimeRange>,
     ) -> anyhow::Result<Vec<(String, f32)>>;
 
+    /// （M91 T2，spec 2026-11-29 §1.2）transcripts 段**引擎内置** BM25
+    /// 检索：`q` 为原始查询串（与 [`Self::bm25_search`] 收 token 数组不同
+    /// ——段通道 token 化在后端侧经共享 jieba 单源完成，
+    /// [`crate::index::tokenize_transcript_query`]），`owner` 等值过滤，
+    /// 返回 `(段id, BM25 分)` 按 `(score DESC, id ASC)` 确定性排序。
+    /// 语义同 [`Self::bm25_native`] 分路：`Some(r)` = 本后端承担段 BM25
+    /// 通道（`r` 为 `Ok(hits)` / `Err`——SQL 失败原样上抛不吞错）；
+    /// `None` = 无内置通道，门面回落本地 tantivy
+    /// [`crate::index::TranscriptIndexer::search`]（sqlite 全链路 / PG
+    /// tantivy 逃生舱——默认实现；PG pg_search 模式覆写为段表全文检索）。
+    /// R-M91-3/7 守卫（`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）
+    /// 与 [`crate::index::TranscriptIndexer::indexable`] 同一语义；空查询
+    /// token / 零窗 → `Some(空)`（0 命中，与 memories 通道同口径）。
+    async fn transcript_bm25_native(
+        &self,
+        _q: &str,
+        _owner: &str,
+        _limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+        None
+    }
+
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
 

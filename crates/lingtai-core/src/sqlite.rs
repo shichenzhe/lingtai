@@ -132,6 +132,9 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// 经 [`resolve_vec_dims`] 同源解析）。纯建表零回填（段向量是可重建
 /// 缓存，ingest 索引联动回填兜底）；`IF NOT EXISTS` 幂等（迁移链步与
 /// 自愈重放共用）。
+/// v24（M91 T2）**PG 专属**（pg_search 段 BM25 索引，v9 先例——SQLite
+/// 链不记 24，段 BM25 的 sqlite 形态恒走门面 tantivy
+/// [`crate::index::TranscriptIndexer`]，无库内索引面）。
 pub const SCHEMA_VERSION: i64 = 23;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按

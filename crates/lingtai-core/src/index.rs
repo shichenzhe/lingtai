@@ -17,7 +17,7 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term, doc};
 
-use crate::model::{Memory, MemoryStatus, MemoryType};
+use crate::model::{Memory, MemoryStatus, MemoryType, TranscriptRecord};
 
 /// IndexWriter 内存上限（64MB），控制默认较大的堆占用。
 const WRITER_HEAP_BYTES: usize = 64 * 1024 * 1024;
@@ -571,6 +571,229 @@ impl Indexer {
 /// 供 API 层把非法 `q`（如孤立的 `"`、裸 `AND`）映射为 400 而非 500。
 pub fn is_query_syntax_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<QueryParserError>())
+}
+
+// ---- M91 T2：段 BM25 索引（transcripts 一等检索面，spec 2026-11-29 §1.2） ----
+
+/// （M91 T2）进程级共享 jieba 分词实例：pg_search 段内置 BM25 通道
+/// （[`crate::pg::PgStore::transcript_bm25_native`]）的查询预分词源。
+/// memories 通道（M16）在**门面**预分词（`bm25_channel` 持 [`Indexer`]
+/// 实例，token 数组跨 trait 传递）；M91 段通道的 trait 口收**原始查询串**
+/// （后端自治，门面零 token 化），PG 侧无索引句柄，经本全局单例取分词器
+/// ——jieba-rs 词典静态内嵌且实例初始化后不可变，任一实例的分词结果
+/// 恒同，与 [`Indexer::tokenize_query`] 的「同源同版本分词器」前提等价。
+/// `OnceLock` 惰性初始化，每进程只加载一次词典。
+pub(crate) fn shared_jieba() -> &'static Jieba {
+    static J: std::sync::OnceLock<Jieba> = std::sync::OnceLock::new();
+    J.get_or_init(Jieba::new)
+}
+
+/// （M91 T2）段通道查询预分词：`shared_jieba().cut(q, true)` + 空白 token
+/// 过滤——与 [`Indexer::tokenize_query`] 同一函数体逻辑（M16 spec
+/// §12.12-4 的段面同构）：pg_search `|||` 数组由此构造（预分词数组形式
+/// 规避 pg_search jieba 把空格本身作为 token 的污染陷阱）；空串/纯空白
+/// → 空 token 数组（调用方 0 命中短路——与 tantivy 空查询语义对齐）。
+pub(crate) fn tokenize_transcript_query(q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in shared_jieba().cut(q, true) {
+        if !seg.trim().is_empty() {
+            out.push(seg.to_string());
+        }
+    }
+    out
+}
+
+/// transcripts 段全文索引器（M91 T2，BM25 + jieba——[`Indexer`] 的段面
+/// 同构裁剪）：检索单位是段（`-wNNN`），schema 只取 id/owner/content 三
+/// 字段（段无 type/scope/status 面）；检索带 `owner` term 过滤（行级
+/// 租户隔离在索引内收口，与 PG 侧 `owner = $` 谓词同语义）。
+///
+/// **索引守卫**（R-M91-3/7，语义单点 = [`Self::indexable`]）：`untrusted`
+/// 段与 docs 键域段（`session_id` 含 `-p` 分量，如 PDF 分块 `-pNNN`）
+/// 默认不进索引——隔离的是检索召回不是删除（读面/溯源照常）。写入双口
+/// （[`Self::add`]/[`Self::rebuild`]）同一守卫；PG 侧 WHERE 守卫
+/// （`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）与本纯函数
+/// 共用同一语义（[`crate::pg::PgStore::transcript_bm25_native`]）。
+pub struct TranscriptIndexer {
+    index: Index,
+    /// `IndexWriter::commit` 需要 `&mut self`，而对外接口为 `&self`，故用
+    /// Mutex 包裹（[`Indexer`] 同款）。
+    writer: Mutex<IndexWriter<TantivyDocument>>,
+    id_field: Field,
+    /// owner 精确项（检索过滤面——段索引的行级租户隔离）。
+    owner_field: Field,
+    content_field: Field,
+}
+
+impl TranscriptIndexer {
+    /// 在 `dir`（不存在则创建）建立段索引目录并打开 writer
+    /// （`data_dir/transcripts-index`，与 memories 的 `index/` 平级独立目录
+    /// ——独立 tantivy 文件锁，互不占用）。
+    pub fn create(dir: &Path) -> Result<TranscriptIndexer> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create transcript index dir {:?}", dir))?;
+
+        let index = match Index::create_in_dir(dir, Self::schema()) {
+            Ok(index) => index,
+            Err(tantivy::TantivyError::IndexAlreadyExists) => Index::open_in_dir(dir)?,
+            Err(e) => return Err(e.into()),
+        };
+        Self::from_index(index)
+    }
+
+    /// 空的内存段索引（pg_search 形态占位——门面 `assemble` 的降级模式，
+    /// [`Indexer::create_in_ram`] 同款语义：检索永不报错、无命中）。
+    pub fn create_in_ram() -> Result<TranscriptIndexer> {
+        Self::from_index(Index::create_in_ram(Self::schema()))
+    }
+
+    /// 段索引 schema（照 [`Indexer::schema`] 字段风格）：id/owner 精确项，
+    /// content 全文（jieba + 位置索引，stored——段原文可从索引直读）。
+    fn schema() -> Schema {
+        let jieba_indexing = TextFieldIndexing::default()
+            .set_tokenizer("jieba")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let mut builder = Schema::builder();
+        builder.add_text_field("id", STRING.set_stored());
+        builder.add_text_field("owner", STRING);
+        builder.add_text_field(
+            "content",
+            TEXT.set_indexing_options(jieba_indexing).set_stored(),
+        );
+        builder.build()
+    }
+
+    /// 以既有 tantivy Index 构建：注册 jieba 分词、打开 writer（字段句柄以
+    /// 该索引自带 schema 为准解析——打开旧目录时即磁盘上的 schema）。
+    fn from_index(index: Index) -> Result<TranscriptIndexer> {
+        index
+            .tokenizers()
+            .register("jieba", JiebaTokenizer::default());
+        let opened = index.schema();
+        let writer = index.writer(WRITER_HEAP_BYTES)?;
+        Ok(TranscriptIndexer {
+            id_field: opened.get_field("id")?,
+            owner_field: opened.get_field("owner")?,
+            content_field: opened.get_field("content")?,
+            index,
+            writer: Mutex::new(writer),
+        })
+    }
+
+    /// 索引守卫纯函数（R-M91-3/7，双形态与 PG WHERE 共用同一语义）：
+    /// `untrusted` 段不进索引（R-M91-3——不可信会话不进**检索召回**，
+    /// 隔离面与 encode 门同位但语义独立）；docs 键域段（`session_id` 含
+    /// `-p` 分量——PDF 分块 `-pNNN` 键域，R-M91-7）不进索引（docs 检索
+    /// 走文档摄取自身的记忆化通道，不占会话段召回）。`contains("-p")`
+    /// 与 PG 谓词 `session_id NOT LIKE '%-p%'` 逐字节同义（ASCII 模式，
+    /// 子串语义无 collation 差）。
+    pub fn indexable(t: &TranscriptRecord) -> bool {
+        !t.untrusted && !t.session_id.contains("-p")
+    }
+
+    /// 全量重建：清空索引后逐条写入（守卫过滤——非 [`Self::indexable`]
+    /// 段静默跳过）并 commit；返回**实际入索引**条数（≠ 输入条数）。
+    pub fn rebuild(&self, segs: &[TranscriptRecord]) -> Result<u64> {
+        let mut writer = self.lock_writer()?;
+        writer.delete_all_documents()?;
+        writer.commit()?;
+        let mut n = 0u64;
+        for seg in segs {
+            if !Self::indexable(seg) {
+                continue;
+            }
+            writer.add_document(self.doc_for(seg))?;
+            n += 1;
+        }
+        writer.commit()?;
+        Ok(n)
+    }
+
+    /// 单段写入并 commit。守卫在入口：非 [`Self::indexable`] 段静默跳过
+    /// （`Ok(())` 空转——R-M91-3/7「默认不进索引」的写入面语义，不报错：
+    /// 守卫是召回策略不是调用方错误）。
+    pub fn add(&self, t: &TranscriptRecord) -> Result<()> {
+        if !Self::indexable(t) {
+            return Ok(());
+        }
+        let mut writer = self.lock_writer()?;
+        writer.add_document(self.doc_for(t))?;
+        writer.commit()?;
+        Ok(())
+    }
+
+    /// 按段 id 集批量删除索引文档（purge/untrusted 联动的删文档原语，
+    /// [`Indexer::delete_memory_documents`] 的段面同构）：每 id 一 term
+    /// （`delete_term` on id 字段，STRING 精确项）全部入队后单次 commit。
+    /// **best-effort 语义**（签名无 Result，brief 裁定）：段索引是可重建
+    /// 缓存，删除失败仅 `warn` 不上抛——权威清理在存储层，索引残留由下次
+    /// 全量 rebuild 收敛。空 id 集直接空转（零副作用）。
+    pub fn delete(&self, ids: &[&str]) {
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(mut writer) = self.lock_writer() else {
+            tracing::warn!("transcript index writer mutex poisoned; delete skipped");
+            return;
+        };
+        for id in ids {
+            writer.delete_term(Term::from_field_text(self.id_field, id));
+        }
+        if let Err(e) = writer.commit() {
+            tracing::warn!(error = %e, "transcript index delete commit failed (best-effort)");
+        }
+    }
+
+    /// 段 BM25 检索：`q` 经 jieba 分词后查询 content（严格解析——DSL
+    /// 语法错误原样上抛，[`Indexer::search`] 同口径），与 `owner` 精确
+    /// term 相交，返回前 `limit` 条 `(段id, BM25 分)`（无 snippet——段
+    /// 原文回填在门面 `get_transcripts_by_ids` 收口）。`limit` 钳 ≥1
+    /// （tantivy TopDocs 对 0 断言 panic——[`Indexer::search`] 调用侧
+    /// `limit.max(1)` 同义的内收口）。
+    pub fn search(&self, q: &str, owner: &str, limit: usize) -> Result<Vec<(String, f32)>> {
+        let parser = QueryParser::for_index(&self.index, vec![self.content_field]);
+        let text_query = parser.parse_query(q)?;
+        let owner_query = self.term_query(self.owner_field, owner);
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(text_query)),
+            (Occur::Must, Box::new(owner_query)),
+        ]);
+        let reader = self.index.reader()?;
+        let searcher = reader.searcher();
+        let top = searcher.search(&query, &TopDocs::with_limit(limit.max(1)))?;
+        let mut hits = Vec::with_capacity(top.len());
+        for (score, doc_addr) in top {
+            let doc: TantivyDocument = searcher.doc(doc_addr)?;
+            let id = doc
+                .get_first(self.id_field)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            hits.push((id, score));
+        }
+        Ok(hits)
+    }
+
+    fn term_query(&self, field: Field, value: &str) -> TermQuery {
+        TermQuery::new(
+            Term::from_field_text(field, value),
+            IndexRecordOption::Basic,
+        )
+    }
+
+    fn doc_for(&self, t: &TranscriptRecord) -> TantivyDocument {
+        doc! {
+            self.id_field => t.id.as_str(),
+            self.owner_field => t.owner.as_str(),
+            self.content_field => t.content.as_str(),
+        }
+    }
+
+    fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, IndexWriter<TantivyDocument>>> {
+        self.writer
+            .lock()
+            .map_err(|_| anyhow!("transcript index writer mutex poisoned"))
+    }
 }
 
 /// scope 前缀 → tantivy RegexQuery 的整 term 匹配模式（M11，R-M11-2）：
@@ -1155,5 +1378,80 @@ mod tests {
             "非空 sources 呈现指针列表"
         );
         assert!(v["explain"].is_object(), "explain 在场时呈现分解");
+    }
+
+    // ---- M91 T2：段 BM25 索引 TranscriptIndexer（R-M91-3/7 索引守卫） ----
+
+    #[test]
+    fn transcript_indexer_filters_untrusted_and_docs_segments() {
+        let ix = TranscriptIndexer::create_in_ram().unwrap();
+        let base = |sid: &str, untrusted: bool| TranscriptRecord {
+            id: format!("id-{sid}"),
+            at: "2026-01-01T00:00:00Z".into(),
+            owner: "o".into(),
+            machine: "m".into(),
+            project: "p".into(),
+            session_id: sid.into(),
+            agent: "a".into(),
+            content: "重构了向量检索通道的融合权重".into(),
+            purged_at: None,
+            untrusted,
+        };
+        assert!(TranscriptIndexer::indexable(&base("s-w001", false)));
+        assert!(
+            !TranscriptIndexer::indexable(&base("s-w001", true)),
+            "R-M91-3"
+        );
+        assert!(
+            !TranscriptIndexer::indexable(&base("docs-p001", false)),
+            "R-M91-7"
+        );
+        ix.add(&base("s-w001", false)).unwrap();
+        let hits = ix.search("向量检索", "o", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        let none = ix.search("向量检索", "other", 5).unwrap();
+        assert!(none.is_empty(), "owner 过滤生效");
+    }
+
+    /// rebuild 段面守卫 + delete 按 id 删文档：非 indexable 段不进索引
+    /// （返回写入条数 = 实际入索引数），delete 只摘目标 id 的文档。
+    #[test]
+    fn transcript_indexer_rebuild_guards_and_delete_removes_target() {
+        let base = |id: &str, sid: &str| TranscriptRecord {
+            id: id.into(),
+            at: "2026-01-01T00:00:00Z".into(),
+            owner: "o".into(),
+            machine: "m".into(),
+            project: "p".into(),
+            session_id: sid.into(),
+            agent: "a".into(),
+            content: "段正文包含蓝绿发布关键词".into(),
+            purged_at: None,
+            untrusted: false,
+        };
+        let segs = vec![
+            base("id-a", "s-w001"),
+            // R-M91-3：untrusted 行
+            TranscriptRecord {
+                untrusted: true,
+                ..base("id-b", "s-w002")
+            },
+            // R-M91-7：docs 键域（-p 分量）
+            base("id-c", "docs-readme-p001-w001"),
+        ];
+        let ix = TranscriptIndexer::create_in_ram().unwrap();
+        let n = ix.rebuild(&segs).unwrap();
+        assert_eq!(n, 1, "rebuild 返回实际入索引条数（守卫过滤后）");
+        let hits = ix.search("蓝绿发布", "o", 5).unwrap();
+        assert_eq!(hits.len(), 1, "只有 indexable 段可检索");
+        assert_eq!(hits[0].0, "id-a");
+
+        ix.delete(&["id-a"]);
+        assert!(
+            ix.search("蓝绿发布", "o", 5).unwrap().is_empty(),
+            "delete 后目标段不再命中"
+        );
+        // 空 id 集幂等空转
+        ix.delete(&[]);
     }
 }
