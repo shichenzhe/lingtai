@@ -294,20 +294,31 @@ async fn search_rows(
     Ok(rows)
 }
 
+/// M85-b（M93 T4）：TTL 行 meta 后缀「 · 到期 <RFC3339>」——仅有值时
+/// 追加；永续行返回空串（meta 行逐字节不变，零漂移铁则）。
+fn ttl_suffix(m: &Memory) -> String {
+    match m.expires_at.as_deref() {
+        Some(v) => format!(" · 到期 {}", html_escape(v)),
+        None => String::new(),
+    }
+}
+
 fn render_hits(rows: &[(Memory, SearchHit)]) -> String {
     let mut out = String::from("<ul class=\"hits\">\n");
     for (m, hit) in rows {
         let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
         let date = m.modified_at.split('T').next().unwrap_or("");
+        let ttl = ttl_suffix(m);
         out.push_str(&format!(
             "<li>\n<a class=\"title\" href=\"/memories/{id}\">{title}</a>\n\
-<span class=\"meta\">{type_} · {status} · {date}</span>\n\
+<span class=\"meta\">{type_} · {status} · {date}{ttl}</span>\n\
 <p class=\"snippet\">{snippet}</p>\n</li>\n",
             id = html_escape(&m.id),
             title = html_escape(&title),
             type_ = html_escape(m.type_.as_str()),
             status = html_escape(m.status.as_str()),
             date = html_escape(date),
+            ttl = ttl,
             snippet = snippet_to_html(&hit.snippet),
         ));
     }
@@ -432,6 +443,7 @@ fn render_queue(rows: &[(Memory, Option<String>)], empty_msg: &str, with_reason:
     let mut out = String::from("<ul class=\"hits\">\n");
     for (m, reason) in rows {
         let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
+        let ttl = ttl_suffix(m);
         let reason_line = if with_reason {
             format!(
                 "<span class=\"meta\">矛盾原因：{}</span>\n",
@@ -442,12 +454,13 @@ fn render_queue(rows: &[(Memory, Option<String>)], empty_msg: &str, with_reason:
         };
         out.push_str(&format!(
             "<li>\n<a class=\"title\" href=\"/memories/{id}\">{title}</a>\n\
-<span class=\"meta\">{type_} · {at} · 来源 {n}</span>\n{reason_line}</li>\n",
+<span class=\"meta\">{type_} · {at} · 来源 {n}{ttl}</span>\n{reason_line}</li>\n",
             id = html_escape(&m.id),
             title = html_escape(&title),
             type_ = html_escape(m.type_.as_str()),
             at = html_escape(&m.modified_at),
             n = m.sources.len(),
+            ttl = ttl,
         ));
     }
     out.push_str("</ul>\n");
@@ -992,6 +1005,13 @@ async fn detail_response(
     table.push_str(&row("sources", html_escape(&m.sources.join(", "))));
     table.push_str(&row("created_at", html_escape(&m.created_at)));
     table.push_str(&row("modified_at", html_escape(&m.modified_at)));
+    // M85-b（M93 T4）：TTL 指示——NULL = 永续 → `—`（em dash，沿令牌页
+    // 先例）；TTL 行如实渲染 RFC3339 串（转义纵深防御）
+    let expires = match m.expires_at.as_deref() {
+        Some(s) => html_escape(s),
+        None => "—".to_string(),
+    };
+    table.push_str(&row("expires_at", expires));
     table.push_str("</table>\n");
 
     let conflict_reason = latest_non_edit_reason(&versions);

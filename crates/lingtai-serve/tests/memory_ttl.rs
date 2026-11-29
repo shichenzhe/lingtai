@@ -328,3 +328,96 @@ async fn index_view_hides_expired_rows() {
     assert!(!md.contains(&expired_id), "过期行不出索引面：{md}");
     assert!(md.contains(&forever_id), "永续行在索引面：{md}");
 }
+
+/// M93 T4（M85-b 跟进）：Web UI 三面 TTL 指示——pending 期 `/review`
+/// 队列 meta 行与首页检索 meta 行均追加「 · 到期 <RFC3339>」（仅有值时）；
+/// 详情 fields 表恒有 expires_at 行（NULL = 永续 → `—`，沿令牌页先例）；
+/// 永续行 meta 不追加（零漂移铁则）。
+#[tokio::test]
+async fn ui_shows_expires_at_in_list_queue_and_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state_with(dir.path());
+    let app = build_router(st.clone());
+
+    // 1) REST 落一条带 TTL 的记忆（DirectBackend 恒落 pending——M1 语义）
+    let (s, v) = req(
+        &app,
+        "POST",
+        "/api/memories",
+        Some(
+            r#"{"type":"semantic","body":"带 TTL 展示的临时偏好正文","expires_at":"2030-01-01T00:00:00Z"}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let ttl_id = v["id"].as_str().unwrap().to_string();
+
+    // 2) pending 期审核队列：meta 行追加「 · 到期 <RFC3339>」
+    let (s, page) = req(&app, "GET", "/review", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(page.contains(&ttl_id), "队列页含该条：{page}");
+    assert!(
+        page.contains("到期 2030-01-01"),
+        "队列 meta 行带 TTL：{page}"
+    );
+
+    // 3) UI 批准转 active（同本文件 ui_edit 用例的 form 手法）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/ui/memories/{ttl_id}/status"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("status=active"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // 4) 首页检索（列表面）：meta 行带 TTL
+    let (s, page) = req(&app, "GET", "/?q=临时偏好", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(page.contains(&ttl_id), "检索命中该条：{page}");
+    assert!(
+        page.contains("到期 2030-01-01"),
+        "列表 meta 行带 TTL：{page}"
+    );
+
+    // 5) 详情 fields 表：expires_at 行 + RFC3339 值
+    let (s, page) = req(&app, "GET", &format!("/memories/{ttl_id}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(
+        page.contains("<th>expires_at</th><td>2030-01-01"),
+        "详情表 expires_at 行带值：{page}"
+    );
+
+    // 6) 无 TTL 记忆：详情表恒有 expires_at 行、值 `—`（em dash）；
+    //    检索 meta 零漂移——不追加「到期」
+    let (s, v) = req(
+        &app,
+        "POST",
+        "/api/memories",
+        Some(r#"{"type":"semantic","body":"长期永续的稳定偏好正文"}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let forever_id = v["id"].as_str().unwrap().to_string();
+    let (s, page) = req(&app, "GET", &format!("/memories/{forever_id}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(
+        page.contains("<tr><th>expires_at</th><td>—</td></tr>"),
+        "永续行详情表 expires_at 渲 `—`：{page}"
+    );
+    let (s, page) = req(&app, "GET", "/?q=永续", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(page.contains(&forever_id), "检索命中永续条：{page}");
+    assert!(!page.contains("到期"), "永续行 meta 零漂移不追加：{page}");
+}
