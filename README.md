@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 **What this is**: a self-hosted memory hub service for AI agents (Rust workspace). Long-term memories and raw session transcripts consolidate into one pluggable storage backend as the single source of truth — SQLite by default, zero-config on a single machine; team deployments switch to the PostgreSQL trio (fact tables + pgvector vectors + pg_search BM25). Clients such as Claude Code, Codex, and Cursor read and write through MCP / REST. A session injects only a ≤200-line memory index up front; the agent deep-reads details on demand.
 
-**Who it's for**: anyone who wants their coding agents to remember across sessions — solo on one machine with SQLite, or as a team on PostgreSQL with LDAP login. If you are new here, read this page top to bottom, then follow the documentation map at the bottom into the section that answers your next question.
+**Who it's for**: anyone who wants their coding agents to remember across sessions — solo on one machine with SQLite, or as a team on PostgreSQL with LDAP login. **Project status**: under active development — the external interfaces and configuration surface are held stable by the frozen contracts (see docs/frozen-contracts.md), and behavioral semantics follow the docs/ section. This page is the entry point: skim the features and Quickstart, then follow the documentation map below into the section you need.
 
 ## Features
 
@@ -49,13 +49,15 @@ English | [简体中文](README.zh-CN.md)
 - **Small-model tiering**: `[llm.chat_small]` routes dream's discriminative passes (audit / audit_write / entity / link / merge / promote) to a cheaper OpenAI-compatible endpoint while encode/upgrade/profile stay on the main `[llm.chat]` — unconfigured = everything on the main model
 - **Document image recognition**: `[llm.vision]` points docs ingestion at a multimodal endpoint — inline image refs become description placeholder lines, original-sha256-keyed cache, long-edge-1568 + JPEG q85 preprocessing, fail-open
 - **Embedding fine-tune pipeline**: `lingtai gen --target finetune-data` — LLM-generated queries + retrieval-mined hard negatives into FlagEmbedding-contract JSONL, with a training/validation/swap-back recipe
-- **Public-benchmark eval**: `lingtai eval` runs local retrieval against LoCoMo / LongMemEval datasets (user-supplied, never bundled) for externally comparable numbers and internal regression guarding
+- **Public-benchmark eval**: `lingtai eval` runs local retrieval and QA against LoCoMo / LongMemEval datasets (user-supplied) — externally comparable numbers and internal regression guarding
 
 For details on each feature, follow the documentation map below.
 
 ## Quickstart
 
 ### 1. Install
+
+System requirements: macOS or Linux; Rust 1.85+. The single-machine form depends only on SQLite (bundled, zero external services); the team form needs PostgreSQL with the pgvector and pg_search extensions (versions and the container matrix → the deployment doc).
 
 ```bash
 cargo build --release          # binary at ./target/release/lingtai (Rust 1.85+)
@@ -129,3 +131,7 @@ LoCoMo and LongMemEval (retrieval = hybrid BM25 + vector on local bge-m3-mlx-8bi
 - **Ceiling, disclosed honestly**: under bge-m3, r@20 ≈ 0.716–0.719 — cross-confirmed on three independent corpora (gold items miss the top-100 on both retrieval roads), capping public-benchmark QA accuracy from above.
 - **Embedding selection, final**: two A/B rounds across the Qwen3-Embedding family (0.6B loses 6-7pp on both recall slots; 8B at full strength is a wash) — bge-m3 stays the default; the remaining path to lift the ceiling is a domain-tuned embedder.
 - Full readings — six-category stratifications, every selection arm, the graph-road A/B → **docs/testing.md**.
+
+## License
+
+[MIT](LICENSE)

@@ -6,7 +6,7 @@
 
 **这是什么**：自托管的 Agent 记忆中枢服务（Rust workspace）。长期记忆与会话原始底账（transcripts）沉淀进同一个可插拔存储后端，作为唯一事实源。缺省 SQLite——单机零配置；团队部署切 PostgreSQL 三件套（事实表 + pgvector 向量 + pg_search BM25）。客户端（Claude Code、Codex、Cursor 等）经 MCP / REST 统一检索与写入。会话只预先注入 ≤200 行记忆索引，细节由 Agent 按需深读。
 
-**给谁看**：想让编码 agent 跨会话记住事情的人——单机 SQLite 自用，或团队 PostgreSQL + LDAP 登录。初次关注本项目：把本页从头读到尾，再按底部文档地图进入能回答你下一个问题的板块。
+**给谁看**：想让编码 agent 跨会话记住事情的人——单机 SQLite 自用，或团队 PostgreSQL + LDAP 登录。**项目状态**：活跃开发中——对外接口与配置面受冻结契约约束保持稳定（见 docs/frozen-contracts.zh-CN.md），行为语义以 docs/ 板块为准。本页是全项目入口：先看特性速览与 Quickstart，再按底部文档地图进入对应板块。
 
 ## 特性
 
@@ -49,13 +49,15 @@
 - **小模型分级**：`[llm.chat_small]` 把 dream 判别/抽取类 pass（audit / audit_write / entity / link / merge / promote）路由到更便宜的 OpenAI 兼容端点，encode/upgrade/profile 留主 `[llm.chat]`——不配置 = 全走主模型
 - **文档图片识别**：`[llm.vision]` 给 docs 摄取配多模态端点——内嵌图片引用替换为描述占位行、原图 sha256 键缓存、长边 1568 + JPEG q85 预处理、fail-open
 - **嵌入微调管线**：`lingtai gen --target finetune-data`——LLM 生成查询 + 检索挖 hard negatives 产 FlagEmbedding 契约 JSONL，附训练/验收/切生产配方
-- **公共基准评测**：`lingtai eval` 对 LoCoMo / LongMemEval 数据集（用户自备、永不内置）跑本地检索——对外可比数字 + 对内回归护栏双价值
+- **公共基准评测**：`lingtai eval` 对 LoCoMo / LongMemEval 数据集（用户自备）跑本地检索与 QA 评测——对外可比数字 + 对内回归护栏
 
 各特性详情按下方文档地图进对应板块。
 
 ## Quickstart
 
 ### 1. 装
+
+系统要求：macOS 或 Linux；Rust 1.85+。单机形态仅依赖 SQLite（内置，零外部服务）；团队形态需 PostgreSQL（含 pgvector 与 pg_search 扩展——版本与容器矩阵见部署文档）。
 
 ```bash
 cargo build --release          # 产物 ./target/release/lingtai（Rust 1.85+）
@@ -129,3 +131,7 @@ LoCoMo 与 LongMemEval（检索 = 本地 bge-m3-mlx-8bit 混合 BM25+向量；QA
 - **天花板如实披露**：bge-m3 下 r@20 ≈ 0.716–0.719——三独立语料交叉印证（gold 双路 top-100 都不进），公共基准 QA 准确率被此封顶。
 - **嵌入选型终局**：Qwen3-Embedding 族两轮 A/B（0.6B 双召回位负 6-7pp；8B 满血持平判负）——bge-m3 留任默认；抬升天花板的剩余路径是领域微调。
 - 完整读数（六类分层、选型全臂、图路 A/B）→ **docs/testing.zh-CN.md**。
+
+## 许可
+
+[MIT](LICENSE)
