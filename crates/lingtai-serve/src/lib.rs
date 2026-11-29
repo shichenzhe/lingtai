@@ -2291,8 +2291,9 @@ async fn flag_when(mut rx: tokio::sync::watch::Receiver<bool>) {
 /// 两段等待，无重装丢号窗口。
 ///
 /// Windows 移植（M90 dry-run 首跑发现，R-M90-T5）：无 unix 信号流，
-/// 以 `tokio::signal::ctrl_c`（Ctrl+C / Ctrl+Break）等价两段口径——
-/// 首击置 watch 排空、排空期第二击立即退出；unix 路径字节级零漂移。
+/// 以 `tokio::signal::ctrl_c`（Ctrl+C；Ctrl+Break 未接——保持系统缺省
+/// 强杀，类比 unix 侧不接 SIGQUIT）等价两段口径——首击置 watch 排空、
+/// 排空期第二击立即退出；unix 路径代码生成零漂移。
 async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
     #[cfg(unix)]
     {
@@ -2318,6 +2319,10 @@ async fn shutdown_sequence(shutdown_tx: tokio::sync::watch::Sender<bool>) {
         use tokio::signal::ctrl_c;
         if ctrl_c().await.is_ok() {
             tracing::info!("received Ctrl+C, draining in-flight requests");
+        } else {
+            // 安装失败（Err）实际路径：跳过首击日志直接走二段等价退出——
+            // 补响亮度，控制流不变（审查 Minor-3）。
+            tracing::error!("ctrl_c handler install failed; drain signaling degraded");
         }
         let _ = shutdown_tx.send(true);
         let _ = ctrl_c().await;

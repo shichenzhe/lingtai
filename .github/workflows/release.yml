@@ -37,7 +37,7 @@ jobs:
       - name: smoke（产物真实可跑 + 零配置 serve + doctor）
         run: |
           bin="target/${{ matrix.target }}/release/lingtai"
-          # x86_64 产物在 arm64 runner 经 Rosetta 执行（macos-14 预装）
+          # x86_64 产物在 arm64 runner 经 Rosetta 执行（Rosetta 由上方装置步保证，不假设镜像预装）
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
             arch -x86_64 "$bin" --version | grep -q "^lingtai "
             arch -x86_64 "$bin" serve &
