@@ -1284,6 +1284,19 @@ impl Lingtai {
     /// 时 AgeGraph——openCypher 变长路径）。`hops ∈ 1..=2` 越界明确报错；
     /// `only_scope` fail-closed 过滤（scope 不符节点剔除、其边不外泄）。
     /// 检索融合路径不经此口（M21 图路 edges_for 直调不变，R-M23-6）。
+    ///
+    /// M93 T5（R-M93-2，M85-a 跟进）：TTL 过期记忆从本面隐身——
+    /// [`graph::GraphEdge`] 无 `source_memory_id` 字段，**两端即记忆**
+    /// （DAO 返回面适配：边源集 = 端点集），任一端过期整条边隐身；
+    /// nodes 随保留边重算（本面既有语义 nodes = 可见边端点——TTL 滤后
+    /// 仍守，不留无边孤点）。**滤边不滤 seed 孤点**（查询正确性优先）
+    /// 在本面映射为：过期记忆为查询种子时其全部触达边被剔、响应回到
+    /// 「无边种子」空态 200 而非 404（handler 存在性判定走 get 直取，
+    /// M85「TTL = 检索不可见而非不存在」口径）。判定口径同 graph_hits
+    /// 的 M85 快审 F2（解析失败 fail-open 不滤）。**在门面单点收口**而
+    /// 非 graph.rs 各装配件内插：三个图后端（relational/AGE/Neo4j）+
+    /// UI `/graph` 页行为一致（AgeGraph 不持 StoreBackend，装配件内插
+    /// 会开后端间口径分叉）。
     pub async fn graph_neighborhood(
         &self,
         seed: &[String],
@@ -1291,7 +1304,37 @@ impl Lingtai {
         only_scope: Option<&str>,
     ) -> Result<graph::SubGraph> {
         let backend = self.graph.read().unwrap().clone();
-        backend.graph_neighborhood(seed, hops, only_scope).await
+        let mut sub = backend.graph_neighborhood(seed, hops, only_scope).await?;
+        let mut endpoint_ids: Vec<String> = Vec::with_capacity(sub.edges.len() * 2);
+        for e in &sub.edges {
+            endpoint_ids.push(e.src_id.clone());
+            endpoint_ids.push(e.dst_id.clone());
+        }
+        if endpoint_ids.is_empty() {
+            return Ok(sub); // 无边不触库（edges_for 空集口径一致）
+        }
+        endpoint_ids.sort_unstable();
+        endpoint_ids.dedup();
+        let expired: std::collections::HashSet<String> = self
+            .store
+            .memories_by_ids(&endpoint_ids)
+            .await?
+            .into_iter()
+            .filter(|m| Self::ttl_expired(m.expires_at.as_deref()))
+            .map(|m| m.id)
+            .collect();
+        if expired.is_empty() {
+            return Ok(sub);
+        }
+        sub.edges
+            .retain(|e| !expired.contains(&e.src_id) && !expired.contains(&e.dst_id));
+        let visible: std::collections::HashSet<&str> = sub
+            .edges
+            .iter()
+            .flat_map(|e| [e.src_id.as_str(), e.dst_id.as_str()])
+            .collect();
+        sub.nodes.retain(|n| visible.contains(n.id.as_str()));
+        Ok(sub)
     }
 
     /// 实体图谱查询面参数注入（M47 T3，`[dream.entity_graph]`）：serve
@@ -1494,6 +1537,19 @@ impl Lingtai {
         Ok(hits)
     }
 
+    /// TTL 过期判定（M93 T5，R-M93-2——判定口径复用 graph_hits 的 M85
+    /// 快审 F2）：`expires_at` 非空且时刻 ≤ now 即过期；解析失败
+    /// **fail-open 判活不滤**（库内值经 [`Self::add`] 写入单点恒为
+    /// `normalize_expires_at` 归一的 UTC 定长串，解析失败只可能是绕过
+    /// 写入面的脏数据——查询正确性优先，不因脏值误隐身/炸图查询面）。
+    /// 边界取 ≤（与 graph_hits 及检索面 TTL 门同口径）。
+    fn ttl_expired(expires_at: Option<&str>) -> bool {
+        expires_at.is_some_and(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .is_ok_and(|t| t.with_timezone(&chrono::Utc) <= chrono::Utc::now())
+        })
+    }
+
     /// 实体图谱邻域查询（M89，D3——`GET /api/graph/entities` 的核心面，
     /// spec 2026-11-28-lingtai-m89-entity-graph）：
     ///
@@ -1552,6 +1608,32 @@ impl Lingtai {
         let relations: Vec<_> = relations
             .into_iter()
             .filter(|r| in_snapshot(&r.src_id) && in_snapshot(&r.dst_id))
+            .collect();
+        // **TTL 源隐身**（M93 T5，R-M93-2——M85-a 跟进）：溯源记忆 TTL
+        // 过期（[`Self::ttl_expired`]——graph_hits 的 M85 快审 F2 同口径，
+        // 解析失败 fail-open 不滤）的三元组从实体邻域隐身；底账关系
+        // 保留（dream 面治理全量，expiry 可逆）。**滤边不滤 seed 孤点**
+        // （查询正确性优先）：实体无 TTL，seed 节点恒在场——全部邻边
+        // 被剔时 degree 归 0，而非 404/整块消失。批取口径沿 M23 先例
+        // （memories_by_ids 单查防 N+1；缺席 id 静默跳过 = 不滤，与
+        // graph_hits 的 missing 防御形态一致）。
+        let mut src_ids: Vec<String> = relations
+            .iter()
+            .map(|r| r.source_memory_id.clone())
+            .collect();
+        src_ids.sort_unstable();
+        src_ids.dedup();
+        let expired: std::collections::HashSet<String> = self
+            .store
+            .memories_by_ids(&src_ids)
+            .await?
+            .into_iter()
+            .filter(|m| Self::ttl_expired(m.expires_at.as_deref()))
+            .map(|m| m.id)
+            .collect();
+        let relations: Vec<_> = relations
+            .into_iter()
+            .filter(|r| !expired.contains(&r.source_memory_id))
             .collect();
         // degree 无向计数（每条边两端各 +1）
         let mut degree: HashMap<&str, u32> = HashMap::new();
