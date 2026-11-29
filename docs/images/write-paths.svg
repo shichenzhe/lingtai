@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="590" viewBox="0 0 1000 590" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="590" fill="#FFFFFF"/>
+
+  <!-- Title -->
+  <text x="500" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">Write Paths and Activation Gates</text>
+
+  <!-- Lane 1: user / client writes -->
+  <rect x="40" y="90" width="760" height="120" rx="12" fill="#FFFBF0" stroke="#F9AB00" stroke-width="1.2"/>
+  <g>
+    <rect x="50" y="124" width="104" height="52" rx="8" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.2"/>
+    <text x="102" y="144" font-size="11" font-weight="bold" fill="#202124" text-anchor="middle">User / client</text>
+    <text x="102" y="162" font-size="11" fill="#5F6368" text-anchor="middle">writes</text>
+  </g>
+  <g>
+    <rect x="170" y="118" width="170" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="255" y="143" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">REST save</text>
+    <text x="255" y="163" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">MCP mem_add</text>
+  </g>
+  <line x1="344" y1="150" x2="376" y2="150" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="380" y="112" width="130" height="76" rx="10" fill="#FDD663" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="445" y="142" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">Always pending</text>
+    <text x="445" y="162" font-size="10.5" fill="#5F6368" text-anchor="middle">awaiting review</text>
+  </g>
+  <line x1="514" y1="150" x2="541" y2="150" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="545" y="118" width="100" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="595" y="146" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">Human review</text>
+    <text x="595" y="166" font-size="10.5" fill="#5F6368" text-anchor="middle">approve / reject</text>
+  </g>
+  <line x1="649" y1="150" x2="676" y2="150" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="680" y="118" width="110" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="735" y="146" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">active</text>
+    <text x="735" y="166" font-size="10.5" fill="#5F6368" text-anchor="middle">in effect</text>
+  </g>
+
+  <!-- Lane 2: offline distillation -->
+  <rect x="40" y="225" width="760" height="120" rx="12" fill="#FFFBF0" stroke="#F9AB00" stroke-width="1.2"/>
+  <g>
+    <rect x="50" y="259" width="104" height="52" rx="8" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.2"/>
+    <text x="102" y="279" font-size="11" font-weight="bold" fill="#202124" text-anchor="middle">Offline</text>
+    <text x="102" y="297" font-size="11" fill="#5F6368" text-anchor="middle">distillation</text>
+  </g>
+  <g>
+    <rect x="170" y="247" width="170" height="76" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="255" y="271" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Four dream pipelines</text>
+    <text x="255" y="291" font-size="10" fill="#5F6368" text-anchor="middle">encode · upgrade</text>
+    <text x="255" y="309" font-size="10" fill="#5F6368" text-anchor="middle">merge · promote …</text>
+  </g>
+  <line x1="344" y1="285" x2="376" y2="285" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="380" y="247" width="130" height="76" rx="10" fill="#FDD663" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="445" y="277" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">Auto-approve</text>
+    <text x="445" y="297" font-size="10.5" fill="#5F6368" text-anchor="middle">straight to active</text>
+  </g>
+  <line x1="514" y1="285" x2="546" y2="285" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="550" y="247" width="230" height="76" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="665" y="273" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Rollback via version chain</text>
+    <text x="665" y="293" font-size="10.5" fill="#5F6368" text-anchor="middle">safety net of last resort</text>
+    <text x="665" y="311" font-size="10.5" fill="#5F6368" text-anchor="middle">snapshots kept for every change</text>
+  </g>
+
+  <!-- Lane 3: agent self-edit -->
+  <rect x="40" y="360" width="760" height="120" rx="12" fill="#FFFBF0" stroke="#F9AB00" stroke-width="1.2"/>
+  <g>
+    <rect x="50" y="394" width="104" height="52" rx="8" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.2"/>
+    <text x="102" y="414" font-size="11" font-weight="bold" fill="#202124" text-anchor="middle">agent</text>
+    <text x="102" y="432" font-size="11" fill="#5F6368" text-anchor="middle">self-edit</text>
+  </g>
+  <g>
+    <rect x="170" y="386" width="170" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="255" y="411" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">mem_edit /</text>
+    <text x="255" y="431" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">mem_deprecate</text>
+  </g>
+  <line x1="344" y1="418" x2="376" y2="418" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="380" y="380" width="130" height="76" rx="10" fill="#FDD663" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="445" y="410" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">Always pending</text>
+    <text x="445" y="430" font-size="10.5" fill="#5F6368" text-anchor="middle">proposal (no direct write)</text>
+  </g>
+  <line x1="514" y1="418" x2="541" y2="418" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="545" y="386" width="100" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="595" y="414" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">Human review</text>
+    <text x="595" y="434" font-size="10.5" fill="#5F6368" text-anchor="middle">approve / reject</text>
+  </g>
+  <line x1="649" y1="418" x2="676" y2="418" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <g>
+    <rect x="680" y="386" width="110" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="735" y="411" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">Atomic apply</text>
+    <text x="735" y="431" font-size="10.5" fill="#5F6368" text-anchor="middle">or reject</text>
+  </g>
+
+  <!-- events audit stream (right-hand vertical bar) -->
+  <g>
+    <rect x="830" y="90" width="70" height="390" rx="10" fill="#FDD663" stroke="#F9AB00" stroke-width="1.5"/>
+    <text transform="rotate(90 865 285)" x="865" y="285" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">events audit stream · all paths logged</text>
+  </g>
+  <line x1="794" y1="150" x2="826" y2="150" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="784" y1="285" x2="826" y2="285" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="794" y1="418" x2="826" y2="418" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Bottom note -->
+  <rect x="90" y="510" width="820" height="48" rx="10" fill="#F1F3F4"/>
+  <text x="500" y="540" font-size="12.5" fill="#202124" text-anchor="middle">Write governance: human review is the default gate; auto-approve is offline-only, fully audited and rollbackable</text>
+</svg>
