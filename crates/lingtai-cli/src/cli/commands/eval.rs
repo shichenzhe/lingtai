@@ -563,8 +563,9 @@ pub(crate) struct Dataset {
 /// [`Dataset::turns`] 元素（M91 T7）：一轮的切段 origin。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnSeed {
-    /// 原始事件时间串（RFC3339 / 无时区日期时间 / 日期三态，eval 侧
-    /// [`parse_eval_ts`] 归一解析；缺失 = 合成时序）。
+    /// 原始事件时间串（RFC3339 / 无时区日期时间 / 日期 / LME 斜杠形态
+    /// `YYYY/MM/DD (Mon) HH:MM` 四态，eval 侧 [`parse_eval_ts`] 归一
+    /// 解析；缺失 = 合成时序）。
     pub(crate) at: Option<String>,
     /// 会话键（切段分组 + 段 session_id 前缀）。
     pub(crate) key: String,
@@ -1061,7 +1062,8 @@ struct Subsets {
 
 /// QA-judge 指标块（报告顶层 `qa_judge` 键；旗标关 = [`Option::is_none`]
 /// → 键不出现，缺省报告逐字节零漂移）。`n` = 进 QA 链的查询数（HTTP 400
-/// skip 与缺 answer 的查询不进分母）；`judge_parse_fail` = judge 输出非
+/// skip、缺 answer 与生成空 content〔重试一次后仍空，M91 T8e〕的查询
+/// 不进分母）；`judge_parse_fail` = judge 输出非
 /// 严格 "0"/"1" 的次数（该查询按 0 计，不剔分母）；`judge_model` =
 /// 生成/judge 共用 chat 端点的模型名（读数溯源）。
 #[derive(Debug, serde::Serialize)]
@@ -1073,8 +1075,9 @@ struct QaJudgeMetrics {
     /// 逐查询分数明细（M37，R-M37-3；M38 改 opt-in）：仅
     /// `--qa-judge --qa-per-query` 双开时 Some（收集链恒收集不动——构造
     /// 门按旗标置 Some/None，见 M38 体积面收窄；LOCOMO n≈1297 时 ~8k
-    /// 行 pretty JSON）；长度 = `n`（进 QA 链查询数——HTTP 400 skip 与
-    /// 缺 answer 不进，parse fail 进且 score=0.0）；仅 --qa-judge / qa
+    /// 行 pretty JSON）；长度 = `n`（进 QA 链查询数——HTTP 400 skip、
+    /// 缺 answer 与生成空 content 跳过〔M91 T8e〕不进，parse fail 进且
+    /// score=0.0）；仅 --qa-judge / qa
     /// 关 = None → 键不出现（qa 关时随 qa_judge 键整体缺席，缺省报告
     /// 逐字节零漂移，回到 M37 前形态）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1387,6 +1390,62 @@ fn judge_user(question: &str, gold: &str, candidate: &str) -> String {
         "Question: {question}\nGold answer: {gold}\nCandidate answer: {candidate}\n\
          Is the candidate answer correct? Output 1 or 0:"
     )
+}
+
+/// QA 生成空 content 错误判别（M91 T8e）：lingtai-core 对 thinking 模型
+/// 正文留空的 bail 文案锚（`response has empty content`——core 侧字符串
+/// bail 无类型面，eval 侧按文案判别；生产面零改动）。
+fn is_empty_content_err(e: &anyhow::Error) -> bool {
+    e.to_string().contains("response has empty content")
+}
+
+/// QA 生成空 content 重试提示行（M91 T8e，stderr；纯函数化供测试锁，
+/// adopt_skip_note 同款先例）：单问重试的可见性——静默重试会掩盖端点
+/// 系统性空正文（每问都触发 = 配置问题而非偶发，读数面应能看见）。
+fn qa_gen_retry_note(query: &str) -> String {
+    format!("note: qa-judge gen empty content, retrying once (query {query:?})")
+}
+
+/// QA 生成空 content 跳过计数行（M91 T8e，stderr 汇总；纯函数化供测试
+/// 锁，qa_skip_line 同款先例）：重试一次后仍空正文的查询数——该问不
+/// 进 QA 分母，不静默缩分母。
+fn qa_gen_empty_skip_line(n: usize) -> String {
+    format!("qa-judge: {n} queries skipped (empty content after retry)")
+}
+
+/// QA 生成调用 + 空 content 单问重试（M91 T8e，d-prod 实测：特定 query
+/// 稳定触发 omlx thinking 空正文——fail-fast 一次即崩整评测，两次跑数
+/// 同位置挂）。空 content → 原样重试 1 次（同 prompt 同参数）：重试
+/// 成功照常返回；重试仍空 → `Ok(None)`（该问跳过 QA 链——调用方计数
+/// 汇总、报告 n 减一，检索打分照常，不炸整评测）。非空 content 失败
+///（连接错 / 5xx / decode）原样上抛——配置性/自身缺陷性失败不静默记
+/// 0 分毒化读数，既有硬中断口径不变。
+async fn qa_generate(
+    client: &lingtai_core::llm::ChatClient,
+    ctx: &str,
+    query: &str,
+) -> Result<Option<lingtai_core::llm::ChatCompletion>> {
+    let user = qa_gen_user(ctx, query);
+    let completion = match client
+        .complete_with_usage(QA_SYSTEM_PROMPT, &user, QA_GEN_MAX_TOKENS)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) if is_empty_content_err(&e) => {
+            eprintln!("{}", qa_gen_retry_note(query));
+            match client
+                .complete_with_usage(QA_SYSTEM_PROMPT, &user, QA_GEN_MAX_TOKENS)
+                .await
+            {
+                Ok(c) => c,
+                // 重试仍空 → 该问跳过（调用方计数，不 Err）
+                Err(e2) if is_empty_content_err(&e2) => return Ok(None),
+                Err(e2) => return Err(e2),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(Some(completion))
 }
 
 /// QA-judge 进度行（每 [`QA_PROGRESS_EVERY`] 查询 eprintln；stdout 是
@@ -1822,6 +1881,10 @@ async fn eval_body_sow(
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
     let mut qa_no_answer = 0usize;
+    // M91 T8e：QA 生成空 content 重试后仍空的跳过计数（该问不进 QA
+    // 分母——报告 n 相应减一；stderr 汇总行在循环后；fail-fast 崩整
+    // 评测的跑数阻断修复）
+    let mut qa_gen_empty = 0usize;
     // M58：answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
     // complete 不计量）——qa=None 时零累计不动（零漂移）
     let mut qa_prompt_tokens = 0u64;
@@ -1952,56 +2015,60 @@ async fn eval_body_sow(
                 };
                 // M58 answerer 计量：生成切 complete_with_usage（judge 沿
                 // complete——8-token 判分不进计量口径）；usage 逐题累计进
-                // 报告 qa_judge.token_usage
-                let completion = chat
-                    .client
-                    .complete_with_usage(
-                        QA_SYSTEM_PROMPT,
-                        &qa_gen_user(&ctx, &c.query),
-                        QA_GEN_MAX_TOKENS,
-                    )
+                // 报告 qa_judge.token_usage。M91 T8e：生成经
+                // [`qa_generate`]（空 content 单问重试一次；重试仍空 →
+                // 该问跳过 QA 链——qa_gen_empty 计数、检索打分照常，
+                // 不炸整评测；非空 content 失败仍硬中断）
+                if let Some(completion) = qa_generate(&chat.client, &ctx, &c.query)
                     .await
-                    .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?;
-                qa_prompt_tokens += completion.prompt_tokens;
-                qa_completion_tokens += completion.completion_tokens;
-                let generated = completion.content;
-                let verdict = chat
-                    .client
-                    .complete(
-                        JUDGE_SYSTEM_PROMPT,
-                        &judge_user(&c.query, gold, &generated),
-                        JUDGE_MAX_TOKENS,
-                    )
-                    .await
-                    .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
-                let (s, parsed) = parse_judge(&verdict);
-                qa_sum += s;
-                qa_n += 1;
-                if !parsed {
-                    qa_fail += 1;
-                }
-                // M37 per_query（R-M37-3）：与 by_subset 同点收集——idx =
-                // dataset.queries 下标（400-skip 在上方 continue，下标
-                // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
-                // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
-                // join 自行按 subset 值拆）
-                qa_per_query.push(PerQueryScore {
-                    idx: i,
-                    subset: c.subset.clone(),
-                    score: s,
-                });
-                // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
-                //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
-                // 照常含（分层是切面，不是替代读数）
-                if let Some(buckets) = qa_by_subset.as_mut() {
-                    if c.subset != SUBSET_DEFAULT {
-                        let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
-                        e.0 += s;
-                        e.1 += 1;
+                    .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?
+                {
+                    qa_prompt_tokens += completion.prompt_tokens;
+                    qa_completion_tokens += completion.completion_tokens;
+                    let generated = completion.content;
+                    let verdict = chat
+                        .client
+                        .complete(
+                            JUDGE_SYSTEM_PROMPT,
+                            &judge_user(&c.query, gold, &generated),
+                            JUDGE_MAX_TOKENS,
+                        )
+                        .await
+                        .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+                    let (s, parsed) = parse_judge(&verdict);
+                    qa_sum += s;
+                    qa_n += 1;
+                    if !parsed {
+                        qa_fail += 1;
                     }
-                }
-                if qa_n % QA_PROGRESS_EVERY == 0 {
-                    eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+                    // M37 per_query（R-M37-3）：与 by_subset 同点收集——idx =
+                    // dataset.queries 下标（400-skip 在上方 continue，下标
+                    // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
+                    // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
+                    // join 自行按 subset 值拆）
+                    qa_per_query.push(PerQueryScore {
+                        idx: i,
+                        subset: c.subset.clone(),
+                        score: s,
+                    });
+                    // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
+                    //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
+                    // 照常含（分层是切面，不是替代读数）
+                    if let Some(buckets) = qa_by_subset.as_mut() {
+                        if c.subset != SUBSET_DEFAULT {
+                            let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
+                            e.0 += s;
+                            e.1 += 1;
+                        }
+                    }
+                    if qa_n % QA_PROGRESS_EVERY == 0 {
+                        eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+                    }
+                } else {
+                    // 重试后仍空 content：跳过该问 QA 链（judge 不调用、
+                    // usage 不累计、n/per_query/by_subset 均不含）——循环后
+                    // stderr 计数行；下方检索打分照常执行
+                    qa_gen_empty += 1;
                 }
             } else {
                 qa_no_answer += 1;
@@ -2060,6 +2127,12 @@ async fn eval_body_sow(
     // 按查询跳过——stderr 一行，不静默缩分母
     if qa.is_some() && qa_no_answer > 0 {
         eprintln!("{}", qa_skip_line(qa_no_answer));
+    }
+    // QA 生成空 content 跳过计数（M91 T8e）：重试一次后仍空正文的查询
+    // 数——该问不进 QA 分母（报告 n 减一），不炸整评测；stderr 一行，
+    // 不静默缩分母（qa_gen_empty_skip_line）
+    if qa.is_some() && qa_gen_empty > 0 {
+        eprintln!("{}", qa_gen_empty_skip_line(qa_gen_empty));
     }
     // 无事件日期命中的汇总（M35 Task 1）：--qa-context-date 开时无指针 /
     // 回溯 missing / owner 反解失败的命中计数——不猜日期也不静默（旗标
@@ -2528,15 +2601,75 @@ fn pipeline_ts_base() -> chrono::DateTime<chrono::Utc> {
         .expect("常量日期合法")
 }
 
-/// 轮事件时间归一解析（评测侧专用宽容面，三态）：RFC3339（带 offset）
+/// 星期词判定（[`parse_lme_slash_ts`] 裸星期词段的剥除词表）：chrono
+/// `%a`/`%A` 可解析词表的小写全集——三字缩写 + 全称，大小写不敏感。
+fn is_weekday_word(w: &str) -> bool {
+    const WEEKDAYS: [&str; 14] = [
+        "mon",
+        "monday",
+        "tue",
+        "tuesday",
+        "wed",
+        "wednesday",
+        "thu",
+        "thursday",
+        "fri",
+        "friday",
+        "sat",
+        "saturday",
+        "sun",
+        "sunday",
+    ];
+    WEEKDAYS.contains(&w.to_ascii_lowercase().as_str())
+}
+
+/// LME 会话级 haystack_date 的斜杠形态归一（M91 T8e，d-prod 跑数实测
+/// `2023/04/10 (Mon) 17:50`——原三态解析缺失该形态，pipeline 播种
+/// 切段轮[0] 即确定性崩）：星期段容错剥除（两形态：括号段 ` (Mon) `
+/// 整段剥——内容不校验，缩写/全称/大小写变体皆过；日期与时刻之间的
+/// 裸星期词按 [`is_weekday_word`] 词表剥）后，`YYYY/MM/DD HH:MM` /
+/// `YYYY/MM/DD`（无时刻 → 当日 00:00，date-only 同口径）两态解析；
+/// chrono 数字段宽容单/双位月日时分。剥错/余下不匹配 → None
+/// （fail-closed，确定性不变）。
+fn parse_lme_slash_ts(s: &str) -> Option<chrono::NaiveDateTime> {
+    // 括号星期段剥除（首个 ` (` 到其后首个 `)` 整段；未闭合 → None）
+    let no_paren = match s.find(" (") {
+        Some(open) => {
+            let rest = &s[open + 2..];
+            let close = rest.find(')')?;
+            format!("{} {}", &s[..open], rest[close + 1..].trim_start())
+        }
+        None => s.to_string(),
+    };
+    // 空白规整 + 裸星期词剥除（恰好「日期 星期词 时刻」三段且中段命中
+    // 词表；其余形态原样——垃圾中段落到后续解析失败，不误伤）
+    let tokens: Vec<&str> = no_paren.split_whitespace().collect();
+    let no_weekday = match tokens.as_slice() {
+        [date, wd, time] if is_weekday_word(wd) => format!("{date} {time}"),
+        _ => tokens.join(" "),
+    };
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&no_weekday, "%Y/%m/%d %H:%M") {
+        return Some(dt);
+    }
+    chrono::NaiveDate::parse_from_str(&no_weekday, "%Y/%m/%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+/// 轮事件时间归一解析（评测侧专用宽容面，四态）：RFC3339（带 offset）
 /// 直取；无时区日期时间（LOCOMO 原始轮 timestamp 的实测形态）按 UTC；
-/// date-only（LME 会话级 haystack_dates）当日 00:00Z。皆败 → None
+/// LME 斜杠形态（会话级 haystack_date 的 `2023/04/10 (Mon) 17:50`——
+/// [`parse_lme_slash_ts`] 星期段容错剥除）按 UTC；date-only（LME
+/// haystack_dates 的 `2024-01-02` 形态）当日 00:00Z。皆败 → None
 ///（调用方确定性报错，不静默造值）。
 fn parse_eval_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&chrono::Utc));
     }
     if let Ok(n) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(n.and_utc());
+    }
+    if let Some(n) = parse_lme_slash_ts(s) {
         return Some(n.and_utc());
     }
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
@@ -2554,7 +2687,8 @@ fn pipeline_turn_ts(i: usize, at: Option<&str>) -> Result<(chrono::DateTime<chro
         Some(a) => {
             let ts = parse_eval_ts(a).ok_or_else(|| {
                 anyhow!(
-                    "轮[{i}] 事件时间不可解析：{a:?}（RFC3339 / 无时区日期时间 / 日期三态均不匹配）"
+                    "轮[{i}] 事件时间不可解析：{a:?}（RFC3339 / 无时区日期时间 / LME \
+                     斜杠形态 `YYYY/MM/DD (Mon) HH:MM` / 日期 四态均不匹配）"
                 )
             })?;
             Ok((ts, ts.to_rfc3339()))
@@ -5030,6 +5164,38 @@ mod tests {
             .await;
     }
 
+    /// [`mount_chat_qa`] 的生成序列形态（M91 T8e）：生成调用（每次
+    /// 重试各计一次）按到达序回 `gen_outs`（序列耗尽重复末项）；judge
+    /// 恒回 `judge_out`。空串生成 = thinking 空正文（content 留空 →
+    /// complete_with_usage bail 空 content 错）。
+    async fn mount_chat_qa_gen_seq(server: &MockServer, gen_outs: Vec<String>, judge_out: &str) {
+        let gen_outs = Arc::new(gen_outs);
+        let judge_out = judge_out.to_string();
+        let gen_idx = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &MockRequest| {
+                let v: serde_json::Value = req.body_json().unwrap_or(serde_json::Value::Null);
+                let system = v["messages"][0]["content"].as_str().unwrap_or("");
+                let out = if system == QA_SYSTEM_PROMPT {
+                    let i = gen_idx.fetch_add(1, Ordering::SeqCst);
+                    gen_outs
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| gen_outs.last().cloned().unwrap_or_default())
+                } else if system == JUDGE_SYSTEM_PROMPT {
+                    judge_out.clone()
+                } else {
+                    return ResponseTemplate::new(400).set_body_string("unexpected system prompt");
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": out}}]
+                }))
+            })
+            .mount(server)
+            .await;
+    }
+
     /// 测试用 QA chat 上下文（端点 = mock server；judge_model 进报告断言）。
     fn qa_chat(server: &MockServer) -> QaChat {
         qa_chat_opts(server, false, false, false)
@@ -5195,6 +5361,104 @@ mod tests {
             assert!(
                 (q.score - 0.5).abs() < 1e-9,
                 "1 分 + 0 分（非法按 0）：{q:?}"
+            );
+        });
+    }
+
+    /// 测③b（M91 T8e QA 生成空 content 单问重试/跳过）：mock 生成到达序
+    /// 空→好（问 1 重试成功）、空→空（问 2 重试仍空），judge 恒 "1" →
+    /// 问 1 重试成功进分母（judge 收到重试后的正文）；问 2 两次全空 →
+    /// 跳过（无 Err 不炸整评测、n 减一、无该问 judge 调用、usage 不
+    /// 累计空重试）；每问至多一次重试；两汇总行格式锁；检索打分照常。
+    #[test]
+    fn qa_gen_empty_content_retry_and_skip() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4); // 2 查询
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            // 生成到达序：问 1 空 → 重试好；问 2 空 → 重试仍空（跳过）
+            mount_chat_qa_gen_seq(
+                &server,
+                vec![
+                    String::new(),
+                    "ans".to_string(),
+                    String::new(),
+                    String::new(),
+                ],
+                "1",
+            )
+            .await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap(); // 两次全空不炸整评测（原 fail-fast 崩点）
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 1, "跳过问不进 QA 分母（n 减一）：{q:?}");
+            assert_eq!(q.judge_parse_fail, 0);
+            assert!((q.score - 1.0).abs() < 1e-9, "进分母问照常判分：{q:?}");
+            // 请求形状：gen(空)+gen(ans)+judge | gen(空)+gen(空)——每问
+            // 至多一次重试，跳过问无 judge 调用（无第三次重试）
+            let chats = chat_calls(&server).await;
+            let systems: Vec<String> = chats
+                .iter()
+                .map(|r| {
+                    let v: serde_json::Value = r.body_json().expect("chat body JSON");
+                    v["messages"][0]["content"].as_str().unwrap().to_string()
+                })
+                .collect();
+            assert_eq!(
+                systems,
+                vec![
+                    QA_SYSTEM_PROMPT.to_string(),
+                    QA_SYSTEM_PROMPT.to_string(),
+                    JUDGE_SYSTEM_PROMPT.to_string(),
+                    QA_SYSTEM_PROMPT.to_string(),
+                    QA_SYSTEM_PROMPT.to_string(),
+                ],
+                "重试一次封顶；跳过问无 judge 调用"
+            );
+            // judge 收到的是问 1 重试后的正文（空首答不进判分）
+            let judge_body: serde_json::Value = chats[2].body_json().expect("judge body JSON");
+            assert!(
+                judge_body["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ans"),
+                "judge user 含重试后的生成答案"
+            );
+            // 检索指标不受 QA 链影响（两问都照常打分；hits = echo ids）
+            let r5 = report
+                .subsets
+                .all
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == 5)
+                .unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
+            // 两汇总行格式锁（重试提示 / 跳过计数）
+            assert_eq!(
+                qa_gen_retry_note("唯一正文编号"),
+                "note: qa-judge gen empty content, retrying once (query \"唯一正文编号\")"
+            );
+            assert_eq!(
+                qa_gen_empty_skip_line(2),
+                "qa-judge: 2 queries skipped (empty content after retry)"
             );
         });
     }
@@ -6851,12 +7115,12 @@ mod tests {
         assert!(!hit("k-w002", &[1]));
     }
 
-    /// M91 T7 纯函数面锁：`parse_eval_ts` 三态 + 垃圾串；`turn_session_key`
+    /// M91 T7 纯函数面锁：`parse_eval_ts` 四态 + 垃圾串；`turn_session_key`
     /// 的 convert id 契约/非契约两态；encode 收敛与通道命中两汇总行；
     /// `qa_context_transcripts` 窗口截取；`pipeline_gold_segments` 相交。
     #[test]
     fn pipeline_pure_helpers_locks() {
-        // parse_eval_ts 三态：RFC3339 带 offset / 无时区日期时间 / date-only
+        // parse_eval_ts 四态：RFC3339 带 offset / 无时区日期时间 / date-only
         let with_tz = parse_eval_ts("2026-06-01T08:00:00+08:00").unwrap();
         assert_eq!(with_tz.to_rfc3339(), "2026-06-01T00:00:00+00:00");
         let naive = parse_eval_ts("2024-04-20T00:12:00").unwrap();
@@ -6867,6 +7131,33 @@ mod tests {
         assert_eq!(date_only.to_rfc3339(), "2024-01-02T00:00:00+00:00");
         assert!(parse_eval_ts("not-a-timestamp").is_none());
         assert!(parse_eval_ts("").is_none());
+        // LME 斜杠形态（T8e 第四态，d-prod 跑数实测形态）：括号星期
+        //（缩写/全称/小写——内容不校验）、无星期段、单数字月日、裸星期
+        // 词、无时刻 date-only 同口径、括号未闭合 fail-closed
+        let lme = parse_eval_ts("2023/04/10 (Mon) 17:50").unwrap();
+        assert_eq!(lme.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_full_wd = parse_eval_ts("2023/04/10 (monday) 17:50").unwrap();
+        assert_eq!(lme_full_wd.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_no_wd = parse_eval_ts("2023/04/10 17:50").unwrap();
+        assert_eq!(lme_no_wd.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_1dig = parse_eval_ts("2023/4/2 (Tue) 9:05").unwrap();
+        assert_eq!(lme_1dig.to_rfc3339(), "2023-04-02T09:05:00+00:00");
+        let lme_bare_wd = parse_eval_ts("2023/04/10 monday 17:50").unwrap();
+        assert_eq!(lme_bare_wd.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_date = parse_eval_ts("2023/04/10").unwrap();
+        assert_eq!(lme_date.to_rfc3339(), "2023-04-10T00:00:00+00:00");
+        assert!(
+            parse_eval_ts("2023/04/10 (Mon 17:50").is_none(),
+            "括号未闭合不匹配"
+        );
+        assert!(
+            parse_eval_ts("2023/04/10 foo 17:50").is_none(),
+            "裸星期词位是非星期词不匹配（fail-closed）"
+        );
+        // 播种轮 at 直通：实测形态切段归一 RFC3339（d-prod 崩点的
+        // 端到端最小面——pipeline_turn_ts 不再报「不可解析」）
+        let (_, raw_lme) = pipeline_turn_ts(0, Some("2023/04/10 (Mon) 17:50")).unwrap();
+        assert_eq!(raw_lme, "2023-04-10T17:50:00+00:00");
         // turn_session_key：convert id 契约剥两段后缀；非契约兜底 "eval"
         assert_eq!(turn_session_key("conv-42-s1-t1"), "conv-42");
         assert_eq!(turn_session_key("conv-42-s10-t12"), "conv-42");

@@ -417,8 +417,9 @@ pub fn convert_longmemeval(raw: &str) -> Result<(OutDataset, Stats)> {
                     id: id.clone(),
                     body,
                     // M91 T7：LME 无轮级 timestamp，按可得性取会话级
-                    // haystack_dates（date-only 原串透传，eval 侧归一）；
-                    // null/缺失 → None 不造
+                    // haystack_dates（原串透传，实测 `2024-01-02` 与
+                    // `2023/04/10 (Mon) 17:50` 两形态——eval 侧
+                    // parse_eval_ts 归一）；null/缺失 → None 不造
                     at: if date.is_empty() {
                         None
                     } else {
