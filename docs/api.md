@@ -251,7 +251,7 @@ Gate order and outcomes:
 |---|---|---|---|
 | `/api/graph` | GET | reader (+ row-level fail-closed) | memory-graph neighborhood query |
 | `/api/graph/entities` | GET | reader (+ row-level fail-closed) | entity-graph neighborhood query |
-| `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; payload = metadata only) |
+| `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; memory-change kinds only + id-key payload projection) |
 | `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys) |
 | `/api/l0` | GET | authenticated | L0 session digest (`[gen] l0=false` → 404) |
 
@@ -259,10 +259,10 @@ Gate order and outcomes:
 - `GET /api/graph/entities?seed=<name>&hops=1|2&scope=` — the entity-graph neighborhood: the seed is an entity name, resolved by normalized exact match on the canonical name, then the alias table — a double miss → 404; a hit with no relations answers 200 with a single node, degree=0; hops out of range → 400; TTL invisibility: a triple whose source memory's `expires_at` is past (boundary inclusive, `<=` now) is hidden from the graph query, and with every incident edge hidden the seed still answers 200 as a single node with degree=0 (same shape as a hit with no relations); an unparseable `expires_at` fails open (no filtering); ledger rows are kept, not deleted;
   - nodes carry an in-subgraph **undirected** `degree`; edges stay directed triples with provenance `source_memory_id` (ledger-fact gauge — no status filtering);
   - REST-only — the MCP wire is untouched.
-- `/api/events?after=&limit=` (M95, O-4 ruling) — the event-cursor incremental read: the REST form of the same `list_events_since` primitive the webhook delivery face consumes, and the data source of the MCP subscription listen loop's rest-gateway form:
+- `/api/events?after=&limit=` (M95, O-4 ruling; narrowed by the final review R-M95-F-1) — the event-cursor incremental read: the REST form of the same `list_events_since` primitive the webhook delivery face consumes, and the data source of the MCP subscription listen loop's rest-gateway form. **Only the four memory-change kinds** (`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`) pass the route, with an **id-key payload projection** (only `memory_id` / `target_id` / `memory_ids` survive — no bodies, no user-input echo such as the feedback `query`, no `pipeline`/`reason` metadata, no management-plane config fields):
   - `after` = an events ULID cursor (absent/empty = from the head — same gauge as the core primitive; an opaque cursor, no format validation); `limit` defaults to 100, clamped [1,500] (a non-numeric/negative value is rejected 400 by the Query extractor);
-  - rows are the full event fields `{id, kind, actor, payload, at}` ascending from the cursor — **payload is metadata** (`memory_id`/`pipeline`/`reason`/`run_id` per kind, never a memory body; `Event` carries no serde derive → hand-assembled `json!`, the stats-handler precedent);
-  - `next` = the batch's last id (null on an empty batch) — feed it back as `after` to page forward;
+  - rows are `{id, kind, actor, payload, at}` ascending from the cursor (`Event` carries no serde derive → hand-assembled `json!`, the stats-handler precedent);
+  - `next` = the **raw batch's** last id (null on an empty batch) — kind filtering does not roll the cursor back (the webhook face's gauge: filtered kinds still advance the cursor), so feeding it back as `after` pages forward with no loss and no re-read;
   - the authenticated global gate (the stats posture — the tree's auth_mw 401-retires early, no per-scope judgment).
 - `/api/l0` serves the L0 session digest and answers 404 when `[gen] l0 = false` (capability not exposed).
 

@@ -894,6 +894,143 @@ async fn skills_face_clamps_to_personal_bob() {
     );
 }
 
+/// （M95 终审 F-3，spec §3.5）供给上限钳制：播种 101 条 active procedural
+/// → 供给面恰 100 条；最旧一条（首插行——modified_at 逐行递增，降序钳尾）
+/// 不在场、其余 100 条逐一在场（非空洞断言）。
+#[tokio::test]
+async fn skills_supply_clamps_to_100_newest() {
+    let fx = authed_fixture("default");
+    let mut ids: Vec<String> = Vec::with_capacity(101);
+    for i in 0..101 {
+        ids.push(
+            seed_row(
+                &fx.lt,
+                MemoryType::Procedural,
+                "personal:default",
+                &format!("供给上限钳制播种 {i}：会话收尾先 export 再提交（m95cap 样本）"),
+                None,
+            )
+            .await,
+        );
+    }
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "skills/list 应成功：{msg}");
+    let skills = msg["result"]["skills"].as_array().expect("skills 数组");
+    assert_eq!(
+        skills.len(),
+        100,
+        "供给面恰 100 条（SKILL_SUPPLY_MAX 钳制）：{}",
+        skills.len()
+    );
+    let names: Vec<String> = skills
+        .iter()
+        .filter_map(|s| s["frontmatter"]["name"].as_str().map(str::to_string))
+        .collect();
+    // 最旧（首插）行被钳出
+    assert!(
+        !names.contains(&format!("lingtai-{}", ids[0])),
+        "首插（最旧）行应被钳出供给面：{}",
+        ids[0]
+    );
+    // 其余 100 条逐一在场（非空洞）
+    for id in &ids[1..] {
+        assert!(
+            names.contains(&format!("lingtai-{id}")),
+            "行 {id} 应在供给面（钳制只去最旧）"
+        );
+    }
+}
+
+/// （M95 终审 F-3，spec §3.5）SKILL.md 字节上限：110KB 正文投影超 100KB
+/// → 跳过供给；同库正常行在场（供给面恰 1 条）。
+#[tokio::test]
+async fn skills_supply_skips_oversized_skill_md() {
+    let fx = authed_fixture("default");
+    let normal_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "正常行：会话收尾先 export 再提交（m95size 样本）",
+        None,
+    )
+    .await;
+    // 110KB 正文（> SKILL_MD_MAX_BYTES 100KB——渲染含 frontmatter/footer
+    // 只增不减，超限可辨）
+    let oversized_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        &format!("超限行正文 {}", "x".repeat(110 * 1024)),
+        None,
+    )
+    .await;
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "skills/list 应成功：{msg}");
+    let skills = msg["result"]["skills"].as_array().expect("skills 数组");
+    assert_eq!(
+        skills.len(),
+        1,
+        "供给面恰 1 条（超限行跳过供给）：{skills:?}"
+    );
+    assert_eq!(
+        skills[0]["frontmatter"]["name"],
+        serde_json::json!(format!("lingtai-{normal_id}")),
+        "在场的是正常行"
+    );
+    assert!(
+        !serde_json::to_string(&skills)
+            .unwrap()
+            .contains(oversized_id.as_str()),
+        "超限行不得入供给面：{oversized_id}"
+    );
+}
+
+/// （M95 终审 F-3，spec §3.5）空供给面：仅 episodic 播种（无 procedural）
+/// → skills/list 200 + 空数组（face 空 ≠ 库空——类型过滤实证，非空洞）。
+#[tokio::test]
+async fn skills_supply_empty_face() {
+    let fx = authed_fixture("default");
+    seed_row(
+        &fx.lt,
+        MemoryType::Episodic,
+        "personal:default",
+        "会话语料不进供给面（m95empty 样本）",
+        None,
+    )
+    .await;
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "skills/list 应成功：{msg}");
+    let skills = msg["result"]["skills"].as_array().expect("skills 数组");
+    assert!(
+        skills.is_empty(),
+        "无 procedural 播种 → 供给面空数组：{skills:?}"
+    );
+}
+
 /// resources/read 与 render_skill_md 逐字节同源（gen 落盘 / skill_read 工具
 /// 之外的**第三消费通道**锚——同 MemoryDto 重算逐字节相等）。
 #[tokio::test]
@@ -1469,5 +1606,112 @@ async fn subscription_per_uri_receives_resource_updated_on_invalidated_batch() {
             .unwrap()
             .contains(uri.as_str()),
         "通知应指向订阅 URI（数组中命中本订阅那条）：{notif}"
+    );
+}
+
+/// （M95 终审 F-2）listen 身份链闭合 + 供给面可见性门：bob JWT 订阅
+/// （resourcesListChanged 承诺）→ admin 播种 personal:default 的 approved
+/// 事件（对 bob 不可见——supply_scope 钳 personal:bob）→ 流上无
+/// list_changed 帧；再播种 bob 的 personal:bob approved 事件 → 收到帧。
+/// 锁的是「订阅者的通知面 = 本人供给面」——无身份链时 listen 对全域
+/// 四 kind 事件照发（跨租户可见性泄露面）。
+#[tokio::test]
+async fn listen_supplies_visible_events_only() {
+    let fx = authed_fixture("default");
+    let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
+    let jwt = user_jwt(&fx.app, &bob_token).await;
+    // 不可见臂播种行：personal:default（bob 供给面外——先插先有，事件
+    // 引用真实行 id，锁「行可见性」而非虚构 id）
+    let invisible_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        &format!("{SUB_KW} bob 不可见样本：default 库 procedural"),
+        None,
+    )
+    .await;
+    // ① bob 订阅（resourcesListChanged 承诺——非短路面；ack 先到）
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {jwt}")),
+        "subscriptions/listen",
+        serde_json::json!({ "notifications": { "resourcesListChanged": true } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (body, acc) = read_body_for(
+        resp.into_body(),
+        |s| s.contains("notifications/subscriptions/acknowledged"),
+        ACK_WAIT,
+    )
+    .await;
+    assert!(
+        acc.contains("notifications/subscriptions/acknowledged"),
+        "SSE 体应含 ack 通知：{acc}"
+    );
+    // ② 不可见臂：admin 域 approved 事件（memory_id 指 personal:default 行）
+    //    → bob 供给面（personal:bob）不含该 id → 无 list_changed 帧
+    //    （观察窗 NOTIFY_WAIT 覆盖 ≥3 个 1s 轮询跳）
+    fx.lt
+        .append_event(NewEvent {
+            kind: lingtai_core::APPROVED_EVENT_KIND.into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "memory_id": invisible_id,
+                "pipeline": "encode",
+                "reason": "auto: encode",
+            }),
+        })
+        .await
+        .unwrap();
+    let (mut body, quiet) = read_body_for(
+        body,
+        |s| s.contains("notifications/resources/list_changed"),
+        NOTIFY_WAIT,
+    )
+    .await;
+    assert!(
+        !quiet.contains("notifications/resources/list_changed"),
+        "bob 订阅流不得收到不可见行（personal:default）的 list_changed：{quiet}"
+    );
+    // ③ 可见臂：bob 本人库行 + approved 事件 → face 命中 → 收帧（轮换
+    //    ≤3 轮——尾锚竞态自愈，同既有订阅臂形态；此帧同时证明流未死）
+    let bob_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:bob",
+        &format!("{SUB_KW} bob 可见样本：本人库 procedural"),
+        None,
+    )
+    .await;
+    let mut notified = String::new();
+    for _ in 0..3 {
+        fx.lt
+            .append_event(NewEvent {
+                kind: lingtai_core::APPROVED_EVENT_KIND.into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({
+                    "memory_id": bob_id,
+                    "pipeline": "encode",
+                    "reason": "auto: encode",
+                }),
+            })
+            .await
+            .unwrap();
+        let (b, acc2) = read_body_for(
+            body,
+            |s| s.contains("notifications/resources/list_changed"),
+            NOTIFY_WAIT,
+        )
+        .await;
+        body = b;
+        if acc2.contains("notifications/resources/list_changed") {
+            notified = acc2;
+            break;
+        }
+    }
+    assert!(
+        notified.contains("notifications/resources/list_changed"),
+        "bob 订阅流应收到本人库行（personal:bob）的 list_changed"
     );
 }

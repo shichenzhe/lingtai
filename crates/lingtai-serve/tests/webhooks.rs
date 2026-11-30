@@ -680,3 +680,73 @@ async fn events_cursor_read_after_limit_clamp_and_auth_gate() {
         "next 停在第 500 条（存量未截断完）"
     );
 }
+
+/// （M95 终审 R-M95-F-1）events 路由 kind 白名单 + payload 白名单投影：
+/// 播种一条 `memory.feedback` 事件（payload 携 `query` 检索原文——用户
+/// 输入）+ 一条四 kind 事件 → 路由只见四 kind 行，且 payload 无白名单外
+/// 键（query/pipeline/reason 等不出路由）；`next` = 原始批批末 id（kind
+/// 过滤不回退游标——webhook 投递面同款，游标推进恒覆盖全事件）。
+#[tokio::test]
+async fn events_route_filters_kinds_and_projects_payload_allowlist() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let approved_id = lt
+        .store
+        .append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "memory_id": "m9",
+                "pipeline": "encode",
+                "reason": "auto: encode",
+            }),
+        })
+        .await
+        .unwrap();
+    let feedback_id = lt
+        .store
+        .append_event(&NewEvent {
+            kind: "memory.feedback".into(),
+            actor: "bob".into(),
+            payload: serde_json::json!({
+                "memory_id": "m9",
+                "signal": "adopted",
+                "query": "敏感检索词",
+            }),
+        })
+        .await
+        .unwrap();
+
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    // kind 白名单：feedback 行不出路由，恰四 kind 一条
+    let evs = v["events"].as_array().expect("events 数组");
+    assert_eq!(evs.len(), 1, "feedback 行被 kind 白名单滤出：{v}");
+    assert_eq!(evs[0]["id"], serde_json::json!(approved_id));
+    assert_eq!(evs[0]["kind"], serde_json::json!("memories.approved"));
+    // payload 白名单投影：memory_id 在场；pipeline/reason 白名单外不出路由
+    assert_eq!(
+        evs[0]["payload"]["memory_id"],
+        serde_json::json!("m9"),
+        "白名单键 memory_id 保留"
+    );
+    let payload_str = serde_json::to_string(&evs[0]["payload"]).unwrap();
+    assert!(
+        !payload_str.contains("pipeline") && !payload_str.contains("reason"),
+        "白名单外键（pipeline/reason）不出路由：{payload_str}"
+    );
+    // 全响应面无 query 键、无检索原文（kind 滤 + 投影双保险后仍复锁——
+    // 跨租户泄露面收敛的最终锚）
+    let body_str = serde_json::to_string(&v).unwrap();
+    assert!(
+        !body_str.contains("敏感检索词"),
+        "feedback 的 query 检索原文不出路由：{body_str}"
+    );
+    // 游标推进仍全事件：next = 原始批批末（feedback 行 id），非被滤尾
+    assert_eq!(
+        v["next"],
+        serde_json::json!(feedback_id),
+        "next = 原始批批末 id（kind 过滤不回退游标）：{v}"
+    );
+}

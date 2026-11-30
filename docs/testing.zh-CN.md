@@ -313,11 +313,12 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 3.5 M95 验收记录（skills 供给面）
 
-- **全量**（`test-all`）：`== test-all ALL PASS ==` / `EXIT rc=0`——65 suites / 1907 passed / 0 failed（`--all-targets` workspace + examples），clippy `-D warnings` 与 `fmt --check` 干净；共享三库矩阵真跑（skip-warn 仅既有两条：pg_search 缺失分支不可复现 / rerank URL 未设）。本轮无需 §3.4 的专用库绕道（共享库与本二进制 schema 相符，并行线升库的故事未复现）。
+- **全量**（`test-all`）：`== test-all ALL PASS ==` / `EXIT rc=0`——65 suites / 1912 passed / 0 failed（`--all-targets` workspace + examples），clippy `-D warnings` 与 `fmt --check` 干净；共享三库矩阵真跑（skip-warn 仅既有两条：pg_search 缺失分支不可复现 / rerank URL 未设）。本轮无需 §3.4 的专用库绕道（共享库与本二进制 schema 相符，并行线升库的故事未复现）。
 - **accept-m3**（`LINGTAI_ACCEPT_PG_DSN` 挂 15436）：`ALL PASS` rc=0——工具链门禁（fmt + clippy）先过；段 A sqlite 核心链；段 B PG 核心链（独立库 `lingtai_accept_<pid>`）+ `.dump` 快照非空 + 灾备冒烟（dump → 全新库 restore → connect → bm25 命中核心链 id）；段 C 逐字段等价（3 条 body/confidence/scope/sources/status/tags/title/type 全对 + scope 列表 4 条归一化集合一致 + transcript 通道 2 段命中、两后端 `session_id` 集合一致）。注意：该脚本对 `LINGTAI_ACCEPT_PG_DSN` **无内置缺省**——未设时段 B/C 静默 SKIP 仍报 ALL PASS（R-M3-4 不 FAIL 形态），验收真跑必须显式 export。
 - **真 serve 冒烟**（release 构建，专用 /tmp 数据目录 + 独立端口，bootstrap token 鉴权）：REST save 播种一条 procedural 记忆（落 pending）→ status 面批准入供给面；stateless `skills/list`（M94 wire 闸三头 `accept` + `mcp-protocol-version` + `mcp-method: skills/list`，`_meta` 携协议版本 + clientCapabilities）应答 SSE 体，`result` 恰一个 Skill 条目——URI `skill://lingtai-<id>/SKILL.md`、frontmatter name/description、`resources[0]` 携 sha256 `digest` 与字节数；缓存提示实测恰为 `ttlMs: 0` / `cacheScope: "private"`（即下方 O-3 记档的实测读数）；`resources/read`（`mcp-name` 头携 URI，SEP-2243）应答 SKILL.md 全文 `text/markdown`——frontmatter 两键 + 正文 + 来源 footer，与 gen 落盘逐字节同源；`GET /api/events` 应答 `{events, next}`（新库空批——冒烟锁路由面与形状；带数据臂由 webhook 族测试锁）；`lingtai doctor` rc=0。
 - **O-3 值向分歧记档**：spec §2.2 期望 skills 列表面 `ttlMs` 长 + `cacheScope: "public"`（工具列表静态可缓存）；实测 rmcp 框架自动填最保守值 `ttlMs: 0` / `cacheScope: "private"`（`fill_missing_cache_hints`，handler/server.rs:320；`DiscoverResult::from_server_info` 同式）。协议合规无缺（2026-07-28 只要求键在场）；缓存优化静默降级——显式 `with_ttl_ms` 调优留 M95+ 后续增量（ListSkillsResult 构造器已备 with_ttl_ms）。
 - **Claude Code 实连**（手工步骤，不入自动断言）：`lingtai install` 配置 → 新会话 → skills 面出现 `lingtai:lingtai-<id>` 逐个审批（per-version 锁）→ skills 触发行为。留待下一次真会话人工验证（wire 面本身已由 mcp_stateless 族的 skills/订阅臂锁定）。
+- **终审修复波**（R-M95-F-1/-2/-3，单提交）：`GET /api/events` 限四 kind + payload 白名单投影（终审 R-M95-F-1；跨租户泄露面收敛——feedback `query` 与管道元数据不出路由，`next` 恒原始批批末、游标推进覆盖全事件）；MCP listen 闭合身份链（R-M95-F-2——订阅者供给面可见性门 + accepted 空短路 + 提取面限四 kind，`listen_supplies_visible_events_only` 臂锁定）；spec §3.5 限额钳制用例补齐（R-M95-F-3——三臂：101 播种钳最新 100 / 超限 SKILL.md 跳过 / 空供给面）。
 
 ## 4. 验收脚本体系
 

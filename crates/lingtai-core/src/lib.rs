@@ -122,7 +122,10 @@ fn parse_rewrite_time(line: &str) -> Option<crate::backend::TimeRange> {
 
 /// M14 软失效联动的审计事件 kind（spec §12.10-2）：沿 events 表既有
 /// `<域>.<动作>` 命名风格（dream.encode / dream.audit / … / transcript）。
-const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
+/// M95 终审修复波（R-M95-F-1）转 pub：serve 侧 events 路由 kind 白名单
+/// 与 mcp 侧 listen 提取面须与 core 落库 kind 单源对齐（原私有形态迫使
+/// 两消费方同串字面量手抄，违「勿手抄字符串」口径）。
+pub const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
 /// M30（spec §B1）自动批准生效的审计事件 kind：dream 四管道（encode /
 /// merge / upgrade / profile）产出自动批准（status 直接 active 或软删
 /// 归档）时照落，payload 带 pipeline / reason（`auto:` 前缀）/ memory_id

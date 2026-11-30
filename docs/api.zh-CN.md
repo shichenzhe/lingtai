@@ -251,7 +251,7 @@
 |---|---|---|---|
 | `/api/graph` | GET | reader（+ 行级 fail-closed） | 记忆图谱邻域查询 |
 | `/api/graph/entities` | GET | reader（+ 行级 fail-closed） | 实体图谱邻域查询 |
-| `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；payload 仅元数据） |
+| `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；仅记忆变更四类 kind + payload 白名单投影） |
 | `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结） |
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 
@@ -260,10 +260,10 @@
   - 节点携带**子图内**无向 `degree`；边保持有向三元组并携带溯源 `source_memory_id`（底账语义，不按状态过滤）；
   - 命中但无关系时返回 200 单节点、degree=0；hops 越界 → 400；
   - REST-only——MCP wire 不动。
-- `/api/events?after=&limit=`（M95，O-4 裁定）——事件游标增量读：webhook 投递面消费的同一 `list_events_since` 游标原语的 REST 形态，也是 MCP 订阅 listen 循环 rest 网关形态的数据源：
+- `/api/events?after=&limit=`（M95，O-4 裁定；终审 R-M95-F-1 收窄）——事件游标增量读：webhook 投递面消费的同一 `list_events_since` 游标原语的 REST 形态，也是 MCP 订阅 listen 循环 rest 网关形态的数据源。**仅记忆变更四类 kind**（`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`）出路由，payload 做 **id 键白名单投影**（仅 `memory_id` / `target_id` / `memory_ids` 三键保留——无正文、无 feedback `query` 等用户输入回显、无 `pipeline`/`reason` 管道元数据、无管理面配置字段）：
   - `after` = 事件 ULID 游标（缺省/空 = 从头——core 原语同口径；不透明游标，不校验字形）；`limit` 缺省 100、钳 [1,500]（非数字/负值由 Query 提取器 400 拒收）；
-  - 行 = 事件全字段 `{id, kind, actor, payload, at}` 自游标升序——**payload 为元数据**（按 kind 为 `memory_id`/`pipeline`/`reason`/`run_id`，绝无记忆正文；`Event` 无 serde derive → `json!` 手拼，stats handler 先例）；
-  - `next` = 批末事件 id（空批 null）——回填为 `after` 即向后翻页；
+  - 行 = `{id, kind, actor, payload, at}` 自游标升序（`Event` 无 serde derive → `json!` 手拼，stats handler 先例）；
+  - `next` = **原始批**批末 id（空批 null）——kind 过滤不回退游标（webhook 投递面同款口径：被滤 kind 照推游标），回填为 `after` 即向后翻页，不漏行不重读；
   - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）。
 - `/api/l0` 服务 L0 会话摘要，`[gen] l0 = false` 时返回 404（能力不暴露）。
 
