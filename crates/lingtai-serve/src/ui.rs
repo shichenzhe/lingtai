@@ -175,51 +175,161 @@ pub fn snippet_to_html(s: &str) -> String {
         .replace("&lt;/b&gt;", "</b>")
 }
 
+/// 设计 token 双主题（`prefers-color-scheme` 跟随系统，浅深同精度）：
+/// 三层背景（`--bg` 页面 / `--bg-raised` 卡片·顶栏 / `--bg-inset` 输入·
+/// 代码）+ 前景三级（`--fg` / `--fg-muted` / `--fg-faint`）+ 边框两级 +
+/// accent 靛蓝系与 ok/danger 状态色。深色模式以边框表达层次（阴影关闭）。
 const STYLE: &str = r#"<style>
 :root { color-scheme: light dark; }
-body { font: 15px/1.6 system-ui, "PingFang SC", sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; }
-nav.top { font-size: .85rem; margin-bottom: 1.5rem; }
-nav.top a { margin-inline-end: .75rem; }
+:root {
+  --bg: #f6f7f9; --bg-raised: #ffffff; --bg-inset: #eceef2;
+  --fg: #1c2126; --fg-muted: #5b6470; --fg-faint: #8a92a0;
+  --border: #e2e5ea; --border-strong: #c8cdd6;
+  --accent: #4f46e5; --accent-hover: #4338ca; --accent-fg: #ffffff;
+  --accent-soft: rgba(79, 70, 229, .10);
+  --danger: #b42318; --danger-soft: rgba(180, 35, 24, .08);
+  --ok: #147a3d; --ok-soft: rgba(20, 122, 61, .08);
+  --radius: 8px; --radius-s: 5px;
+  --shadow: 0 1px 2px rgba(16, 20, 26, .05);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101318; --bg-raised: #181d24; --bg-inset: #0b0e12;
+    --fg: #e5e9ef; --fg-muted: #9aa4b2; --fg-faint: #69727f;
+    --border: #272d37; --border-strong: #3b4350;
+    --accent: #8b95f8; --accent-hover: #a1aaf9; --accent-fg: #12141c;
+    --accent-soft: rgba(139, 149, 248, .16);
+    --danger: #f5736a; --danger-soft: rgba(245, 115, 106, .10);
+    --ok: #4cc38a; --ok-soft: rgba(76, 195, 138, .10);
+    --shadow: none;
+  }
+}
+html { background: var(--bg); }
+body { font: 15px/1.65 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: var(--bg); color: var(--fg); }
+a { color: var(--accent); }
+a:hover { color: var(--accent-hover); }
+h1 { font-size: 1.45rem; line-height: 1.3; margin: 0 0 1.1rem; letter-spacing: -.01em; }
+h2 { font-size: 1.13rem; margin: 2.2rem 0 .7rem; }
+h3 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+/* 顶栏：sticky、raised 背景 + 底边框；品牌居左、管理链接靠右分组 */
+.site-header { position: sticky; top: 0; z-index: 20; background: var(--bg-raised); border-block-end: 1px solid var(--border); }
+nav.top { display: flex; align-items: center; flex-wrap: wrap; gap: .15rem; max-width: 76rem; margin: 0 auto; padding: .55rem 1rem; font-size: .875rem; }
+nav.top a { color: var(--fg-muted); text-decoration: none; padding: .35rem .6rem; border-radius: var(--radius-s); white-space: nowrap; }
+nav.top a:hover { color: var(--fg); background: var(--bg-inset); }
+nav.top a.brand { color: var(--fg); font-weight: 700; font-size: 1rem; margin-inline-end: .5rem; }
+nav.top a.brand::before { content: "◆"; color: var(--accent); font-size: .75em; margin-inline-end: .45rem; vertical-align: 1px; }
+nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; padding-inline-start: .75rem; border-inline-start: 1px solid var(--border); }
+/* 当前页高亮（body.page-X 纯 CSS 匹配，零 JS）。属性选择器统一单引号：
+   双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
+body.page-home nav.top a[href='/']:not(.brand),
+body.page-review nav.top a[href='/review'],
+body.page-stats nav.top a[href='/stats'],
+body.page-acl nav.top a[href='/acl'],
+body.page-users nav.top a[href='/users'],
+body.page-tokens nav.top a[href='/users'],
+body.page-project-team nav.top a[href='/project-team'],
+body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
+/* 主区：阅读页适中行宽，数据密集页宽容器（main.wide） */
+main { display: block; max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
+main.wide { max-width: 76rem; }
+/* 表单与控件 */
 form { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; }
-input[name=q] { flex: 1; padding: .45rem .6rem; }
-form.edit { display: grid; gap: .6rem; align-items: start; }
-form.edit label { display: grid; gap: .25rem; }
-form.edit input, form.edit textarea { font: inherit; padding: .45rem .6rem; box-sizing: border-box; width: 100%; max-width: 32rem; }
+input, textarea, select { font: inherit; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding: .45rem .65rem; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+input[name=q], input[name=seed] { flex: 1; padding: .55rem .75rem; }
+form.edit { display: grid; gap: .7rem; align-items: start; max-width: 32rem; }
+form.edit button { justify-self: start; }
+form.edit label { display: grid; gap: .3rem; font-size: .875rem; color: var(--fg-muted); }
+form.edit input, form.edit textarea { width: 100%; box-sizing: border-box; padding: .5rem .65rem; }
 form.inline { display: inline-flex; margin: 0; }
-p.error { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
-p.ok-token { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+/* 按钮三级：默认次级 / primary 主操作 / danger 破坏性 */
+button { font: inherit; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding: .45rem .9rem; cursor: pointer; }
+button:hover { background: var(--bg-inset); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: transparent; }
+button.danger:hover { background: var(--danger-soft); }
+/* 状态横幅：左粗边 + 淡底 */
+p.error { margin: 1rem 0; padding: .6rem .8rem; border-radius: var(--radius-s); border-inline-start: 3px solid var(--danger); background: var(--danger-soft); }
+p.ok-token { margin: 1rem 0; padding: .6rem .8rem; border-radius: var(--radius-s); border-inline-start: 3px solid var(--ok); background: var(--ok-soft); }
 p.ok-token code { word-break: break-all; }
-h2 { margin-top: 2rem; }
-.hits { list-style: none; padding: 0; }
-.hits li { border-block-end: 1px solid color-mix(in srgb, currentColor 15%, transparent); padding: .8rem 0; }
-.hits a.title { font-weight: 600; text-decoration: none; }
-.meta { color: color-mix(in srgb, currentColor 60%, transparent); font-size: .85rem; display: block; }
+/* 检索结果：卡片化 */
+.hits { list-style: none; padding: 0; margin: 1rem 0; display: grid; gap: .6rem; }
+.hits li { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem 1rem; box-shadow: var(--shadow); transition: border-color .15s ease; }
+.hits li:hover { border-color: var(--border-strong); }
+.hits a.title { font-weight: 600; text-decoration: none; color: var(--fg); }
+.hits a.title:hover { color: var(--accent); }
+.meta { color: var(--fg-muted); font-size: .85rem; display: block; }
 .snippet { margin: .3rem 0 0; }
-table.fields { border-collapse: collapse; margin: 1rem 0; }
-table.fields th, table.fields td { border: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding: .3rem .6rem; text-align: left; vertical-align: top; }
-table.fields th { width: 8rem; }
-pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%, transparent); padding: .8rem; }
+/* 表格：去全边框网格，表头底边框 + 行分隔线 + 行 hover；
+   首行 th = 列头（底边框加重），非首行 th = 键值列（定宽弱化） */
+table.fields { border-collapse: collapse; margin: 1rem 0; width: 100%; }
+table.fields th, table.fields td { padding: .45rem .65rem; text-align: left; vertical-align: top; border-block-end: 1px solid var(--border); }
+table.fields tr:first-child th { color: var(--fg-muted); font-weight: 600; border-block-end: 2px solid var(--border-strong); }
+table.fields tr:not(:first-child) th { width: 8rem; color: var(--fg-muted); font-weight: 500; white-space: nowrap; }
+table.fields tr:hover td { background: var(--bg-inset); }
+/* 代码 */
+code { font-family: var(--mono); font-size: .875em; background: var(--bg-inset); border-radius: 4px; padding: .1em .35em; }
+pre.body { white-space: pre-wrap; margin: 1rem 0; background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem .9rem; font-family: var(--mono); font-size: .85rem; line-height: 1.55; }
+pre.body code { background: none; padding: 0; }
+/* SVG 图谱：种子节点 accent 描边 + 悬停高亮（着色本体走 currentColor；
+   属性选择器单引号，避开测试对 data-hop 属性计数的 contains 断言） */
+svg .nodes g[data-hop='0'] rect { stroke: var(--accent); }
+svg .nodes g:hover rect { stroke: var(--accent); }
+/* 小屏退化：容器全宽、管理分组换行去分隔线 */
+@media (max-width: 50rem) {
+  main, main.wide { max-width: none; }
+  nav.top { padding: .5rem .75rem; }
+  nav.top .admin { margin-inline-start: 0; border-inline-start: 0; padding-inline-start: 0; }
+}
 </style>"#;
 
 /// 页面骨架（无管理导航链接的形态：`/login`、403 页等无身份页使用）。
 pub(crate) fn page(title: &str, body: &str) -> String {
-    page_with_admin(title, body, false)
+    page_named(title, "", body, false)
 }
 
-/// 页面骨架（完整形态）：`admin_nav` 时顶部导航附 `/acl` 治理、`/users`
-/// 账号管理、`/project-team` 项目归属与 `/teams` 团队管理链接（取值见
+/// 容器宽档：数据密集页（表格/队列/统计/图谱/管理页）用宽容器
+///（`main.wide`，76rem），阅读页（搜索/详情/登录/错误页）缺省适中
+/// 行宽（52rem）。
+fn wide_page(name: &str) -> bool {
+    matches!(
+        name,
+        "review" | "stats" | "acl" | "users" | "tokens" | "project-team" | "teams" | "graph"
+    )
+}
+
+/// 页面骨架（完整形态）：`name` 生成 `body class="page-{name}"`（导航
+/// 当前页高亮的纯 CSS 锚点，零 JS）并决定容器宽档（见 [`wide_page`]）；
+/// `admin_nav` 时顶部导航附 `/acl` 治理、`/users` 账号管理、
+/// `/project-team` 项目归属与 `/teams` 团队管理链接组（取值见
 /// [`nav_admin_links`]——超管或无鉴权信任态）。
-pub(crate) fn page_with_admin(title: &str, body: &str, admin_nav: bool) -> String {
+pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -> String {
     let admin = if admin_nav {
-        "<a href=\"/acl\">ACL</a><a href=\"/users\">用户</a><a href=\"/project-team\">项目</a><a href=\"/teams\">团队</a>"
+        "<span class=\"admin\"><a href=\"/acl\">ACL</a><a href=\"/users\">用户</a>\
+         <a href=\"/project-team\">项目</a><a href=\"/teams\">团队</a></span>"
     } else {
         ""
+    };
+    let body_class = if name.is_empty() {
+        String::new()
+    } else {
+        format!(" class=\"page-{name}\"")
+    };
+    let main_open = if wide_page(name) {
+        "<main class=\"wide\">"
+    } else {
+        "<main>"
     };
     format!(
         "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>{}</title>{STYLE}\n</head>\n<body>\n\
-<nav class=\"top\"><a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{admin}</nav>\n{}\n</body>\n</html>\n",
+<title>{}</title>{STYLE}\n</head>\n<body{body_class}>\n\
+<header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/\">灵台</a>\
+<a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
+{main_open}\n{}\n</main>\n</body>\n</html>\n",
         html_escape(title),
         body
     )
@@ -255,12 +365,13 @@ async fn home(
         "<h1>灵台 · 记忆</h1>\n\
 <form method=\"get\" action=\"/\">\n\
 <input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"全文检索…\">\n\
-<button type=\"submit\">搜索</button>\n</form>\n{}",
+<button type=\"submit\" class=\"primary\">搜索</button>\n</form>\n{}",
         html_escape(&q),
         results
     );
-    Html(page_with_admin(
+    Html(page_named(
         "灵台 · 记忆",
+        "home",
         &body,
         nav_admin_links(auth.as_deref()),
     ))
@@ -406,8 +517,9 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
         REVIEW_APPROVED_LIMIT,
         render_approved(&approved),
     );
-    Html(page_with_admin(
+    Html(page_named(
         "审核队列 · 灵台",
+        "review",
         &body,
         nav_admin_links(auth.as_deref()),
     ))
@@ -503,8 +615,9 @@ async fn stats(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthConte
         Ok(v) => v,
         Err(e) => return crate::api::error_response(e),
     };
-    Html(page_with_admin(
+    Html(page_named(
         "统计 · 灵台",
+        "stats",
         &render_stats(&view),
         nav_admin_links(auth.as_deref()),
     ))
@@ -814,7 +927,7 @@ fn graph_neighborhood_page(
     );
     (
         StatusCode::OK,
-        Html(page_with_admin("图谱邻域 · 灵台", &body, acl_link)),
+        Html(page_named("图谱邻域 · 灵台", "graph", &body, acl_link)),
     )
         .into_response()
 }
@@ -829,7 +942,7 @@ fn graph_prompt_page(acl_link: bool) -> Response {
         <button type=\"submit\">查看邻域</button>\n</form>\n";
     (
         StatusCode::OK,
-        Html(page_with_admin("图谱邻域 · 灵台", body, acl_link)),
+        Html(page_named("图谱邻域 · 灵台", "graph", body, acl_link)),
     )
         .into_response()
 }
@@ -843,7 +956,7 @@ fn graph_bad_request_page(msg: &str, acl_link: bool) -> Response {
     );
     (
         StatusCode::BAD_REQUEST,
-        Html(page_with_admin("参数错误 · 灵台", &body, acl_link)),
+        Html(page_named("参数错误 · 灵台", "graph", &body, acl_link)),
     )
         .into_response()
 }
@@ -1031,7 +1144,12 @@ async fn detail_response(
     };
     (
         code,
-        Html(page_with_admin(&format!("{title} · 灵台"), &body, acl_link)),
+        Html(page_named(
+            &format!("{title} · 灵台"),
+            "detail",
+            &body,
+            acl_link,
+        )),
     )
         .into_response()
 }
@@ -1040,8 +1158,9 @@ async fn detail_response(
 fn not_found_response(acl_link: bool) -> Response {
     (
         StatusCode::NOT_FOUND,
-        Html(page_with_admin(
+        Html(page_named(
             "未找到 · 灵台",
+            "detail",
             "<h1>未找到该记忆</h1>\n<p><a href=\"/\">← 返回搜索</a></p>",
             acl_link,
         )),
@@ -1060,7 +1179,7 @@ fn edit_form(m: &Memory) -> String {
 <label>正文<textarea name=\"body\" rows=\"6\">{body}</textarea></label>\n\
 <label>标签（逗号分隔）<input type=\"text\" name=\"tags\" value=\"{tags}\"></label>\n\
 <label>置信度（0–1）<input type=\"number\" name=\"confidence\" min=\"0\" max=\"1\" step=\"0.01\" value=\"{conf}\"></label>\n\
-<button type=\"submit\">保存编辑</button>\n</form>\n",
+<button type=\"submit\" class=\"primary\">保存编辑</button>\n</form>\n",
         id = html_escape(&m.id),
         title = html_escape(m.title.as_deref().unwrap_or("")),
         body = html_escape(&m.body),
@@ -1128,7 +1247,7 @@ fn versions_table(id: &str, versions: &[(i64, String, Option<String>, String)]) 
 <td><form class=\"inline\" method=\"post\" action=\"/ui/memories/{id}/rollback\">\n\
 <input type=\"hidden\" name=\"actor\" value=\"{UI_ACTOR}\">\n\
 <input type=\"hidden\" name=\"version_no\" value=\"{no}\">\n\
-<button type=\"submit\">回滚到此版</button>\n</form></td></tr>\n",
+<button type=\"submit\" class=\"danger\">回滚到此版</button>\n</form></td></tr>\n",
             actor = html_escape(actor),
             reason = html_escape(reason.as_deref().unwrap_or("")),
             at = html_escape(at),
@@ -1458,7 +1577,7 @@ async fn acl_page_response(
              <td><form class=\"inline\" method=\"post\" action=\"/ui/acl/delete\">\n\
              <input type=\"hidden\" name=\"scope\" value=\"{scope}\">\n\
              <input type=\"hidden\" name=\"user\" value=\"{user}\">\n\
-             <button type=\"submit\">删除</button>\n</form></td></tr>\n",
+             <button type=\"submit\" class=\"danger\">删除</button>\n</form></td></tr>\n",
             scope = html_escape(&r.scope),
             user = html_escape(&r.user),
             role = html_escape(r.role.as_str()),
@@ -1476,7 +1595,7 @@ async fn acl_page_response(
 <option value=\"writer\">writer（reader + 写入 / 编辑 / embed）</option>\n\
 <option value=\"admin\">admin（writer + 裁决 / 回滚）</option>\n\
 </select></label>\n\
-<button type=\"submit\">保存</button>\n</form>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
 <p class=\"meta\">同 (scope, user) 再次保存即覆盖角色。默认策略（无行时）：\n\
 personal:&lt;user&gt; 仅本人 admin，其余用户无权限；team:* 及其余共享 scope\n\
 已认证 reader；超管恒 admin。显式行覆盖默认。</p>\n";
@@ -1488,8 +1607,9 @@ personal:&lt;user&gt; 仅本人 admin，其余用户无权限；team:* 及其余
     };
     (
         code,
-        Html(page_with_admin(
+        Html(page_named(
             "scope ACL · 灵台",
+            "acl",
             &body,
             nav_admin_links(auth),
         )),
@@ -1613,7 +1733,7 @@ async fn project_team_page_response(
             "<tr><td>{project}</td><td>{team}</td><td>{modified}</td>\n\
              <td><form class=\"inline\" method=\"post\" action=\"/project-team/delete\">\n\
              <input type=\"hidden\" name=\"project\" value=\"{project}\">\n\
-             <button type=\"submit\">删除</button>\n</form></td></tr>\n",
+             <button type=\"submit\" class=\"danger\">删除</button>\n</form></td></tr>\n",
             project = html_escape(&r.project),
             team = html_escape(&r.team),
             modified = html_escape(&r.modified_at),
@@ -1642,7 +1762,7 @@ async fn project_team_page_response(
 <form class=\"edit\" method=\"post\" action=\"/project-team/set\">\n\
 <label>project（slug：非空 / 无冒号 / ≤64 chars）<input type=\"text\" name=\"project\" required></label>\n\
 <label>team（如 team:eng——两段 team:&lt;name&gt;）<input type=\"text\" name=\"team\" required></label>\n\
-<button type=\"submit\">保存</button>\n</form>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
 <p class=\"meta\">同 project 再次保存即覆盖目标团队。该映射是 L2 泛化的\
 目标解析源（项目 slug → 团队 scope）；校验与 REST PUT 同口径。</p>\n";
     let body = format!("{banner}<h1>项目归属（project_team）</h1>\n{table}{viol}{form}");
@@ -1655,8 +1775,9 @@ async fn project_team_page_response(
     };
     (
         code,
-        Html(page_with_admin(
+        Html(page_named(
             "项目归属 · 灵台",
+            "project-team",
             &body,
             nav_admin_links(auth),
         )),
@@ -1908,12 +2029,12 @@ async fn teams_page_response(
 <option value=\"writer\">writer（reader + 写入）</option>\n\
 <option value=\"admin\">admin（writer + 管理）</option>\n\
 </select></label>\n\
-<button type=\"submit\">保存</button>\n</form>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
 <h2>删除成员</h2>\n\
 <form class=\"edit\" method=\"post\" action=\"/ui/teams/delete\">\n\
 <label>team（如 team:eng）<input type=\"text\" name=\"team\" required></label>\n\
 <label>user<input type=\"text\" name=\"user\" required></label>\n\
-<button type=\"submit\">删除</button>\n</form>\n\
+<button type=\"submit\" class=\"danger\">删除</button>\n</form>\n\
 <h2>设共享 scope 档位</h2>\n\
 <form class=\"edit\" method=\"post\" action=\"/ui/teams/meta\">\n\
 <label>scope（两段根：team:&lt;name&gt; / project:&lt;slug&gt;；personal:* 不参与档位）<input type=\"text\" name=\"scope\" required></label>\n\
@@ -1921,7 +2042,7 @@ async fn teams_page_response(
 <option value=\"internal\">internal（已认证可读，缺省档）</option>\n\
 <option value=\"private\">private（仅成员 / 显式行，更收紧）</option>\n\
 </select></label>\n\
-<button type=\"submit\">保存</button>\n</form>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
 <p class=\"meta\">档位即天花板（spec §4）：映射 project 的档位不得超过其映射\
 team——违例 409 拒写（REST 四收口同判）。scope_meta 缺行 = internal 缺省档；\
 成员行决定 team:&lt;name&gt; 子树的默认可见主体（role_for 第三层成员通道）。</p>\n";
@@ -1936,8 +2057,9 @@ team——违例 409 拒写（REST 四收口同判）。scope_meta 缺行 = inte
     };
     (
         code,
-        Html(page_with_admin(
+        Html(page_named(
             "团队管理 · 灵台",
+            "teams",
             &body,
             nav_admin_links(auth),
         )),
@@ -2225,15 +2347,16 @@ async fn users_page_response(
 <label>username（白名单 [a-z0-9][a-z0-9_-]{0,31}；保留名 default 不可用）\n\
 <input type=\"text\" name=\"username\" required></label>\n\
 <label><input type=\"checkbox\" name=\"is_admin\"> 超管（is_admin——旁路一切 scope ACL）</label>\n\
-<button type=\"submit\">创建账号</button>\n</form>\n\
+<button type=\"submit\" class=\"primary\">创建账号</button>\n</form>\n\
 <p class=\"meta\">创建/重置的 token 由服务端生成（64 位 hex），仅在结果页显示一次\n\
 （明文不落库、不进日志与事件）；username 白名单同 REST POST /api/users。</p>\n";
     let body = format!("{banner}{token_banner}<h1>用户账号</h1>\n{table}{form}");
     let code = notice.map(|(c, _)| c).unwrap_or(StatusCode::OK);
     (
         code,
-        Html(page_with_admin(
+        Html(page_named(
             "用户账号 · 灵台",
+            "users",
             &body,
             nav_admin_links(auth),
         )),
@@ -2470,7 +2593,7 @@ async fn user_tokens_page(
     for t in &rows {
         let revoke = format!(
             "<form class=\"inline\" method=\"post\" action=\"/ui/users/{u}/tokens/{id}/revoke\">\n\
-             <button type=\"submit\">吊销</button>\n</form>\n",
+             <button type=\"submit\" class=\"danger\">吊销</button>\n</form>\n",
             u = html_escape(&username),
             id = t.id,
         );
@@ -2493,7 +2616,7 @@ async fn user_tokens_page(
     let reset = format!(
         "<h2>重置全部并换发</h2>\n\
          <form class=\"inline\" method=\"post\" action=\"/ui/users/{u}/reset-token\">\n\
-         <button type=\"submit\">重置全部并换发</button>\n</form>\n\
+         <button type=\"submit\" class=\"danger\">重置全部并换发</button>\n</form>\n\
          <p class=\"meta\">重置 = 该账号现有令牌<strong>全部失效</strong>并换发新 token\n\
          （结果页一次性显示——明文不落库；错过只能再重置）。</p>\n",
         u = html_escape(&username),
@@ -2505,8 +2628,9 @@ async fn user_tokens_page(
     );
     (
         StatusCode::OK,
-        Html(page_with_admin(
+        Html(page_named(
             &format!("令牌 · {username} · 灵台"),
+            "tokens",
             &body,
             nav_admin_links(auth.as_deref()),
         )),
@@ -2693,13 +2817,13 @@ async fn export_page(
             "<h1>数据导出</h1>\n\
              <p>导出为单文件 Markdown（记忆层全状态逐条 + 可选 transcripts 原文，\n\
              逐条 frontmatter 口径与 <code>lingtai export</code> CLI 一致）。</p>\n\
-             <form method=\"get\" action=\"/ui/export/download\">\n\
+             <form class=\"edit\" method=\"get\" action=\"/ui/export/download\">\n\
              <label>scope 前缀过滤（缺省全部，如 <code>personal:alice</code>）\n\
-             <input type=\"text\" name=\"scope\" placeholder=\"personal:alice\"></label><br>\n\
-             <label><input type=\"checkbox\" name=\"with_transcripts\" value=\"1\"> 追加 transcripts 原文（T0）</label><br>\n\
+             <input type=\"text\" name=\"scope\" placeholder=\"personal:alice\"></label>\n\
+             <label><input type=\"checkbox\" name=\"with_transcripts\" value=\"1\"> 追加 transcripts 原文（T0）</label>\n\
              <label>transcripts 截断上限（chars，0 = 不截断）\n\
-             <input type=\"number\" name=\"max_chars\" value=\"{}\" min=\"0\"></label><br>\n\
-             <button type=\"submit\">导出下载</button>\n\
+             <input type=\"number\" name=\"max_chars\" value=\"{}\" min=\"0\"></label>\n\
+             <button type=\"submit\" class=\"primary\">导出下载</button>\n\
              </form>",
             lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS
         ),
