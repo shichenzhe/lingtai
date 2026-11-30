@@ -13,7 +13,7 @@ English | [简体中文](api.zh-CN.md)
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
 | REST | `http://<host>:8420/api/...` | 58 route entries / 70 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, governance, users, webhooks, auth/OAuth |
-| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 8 tools | frozen wire; agent-facing search / read / write / proposals / feedback |
+| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 10 tools | frozen wire; agent-facing search / read / write / proposals / feedback |
 | Web UI | `http://<host>:8420/` | 29 routes | zero-JS browser console: review, stats, admin faces |
 | CLI | `lingtai <subcommand>` | 19 subcommands (+3 `config` subcommands) | operator and client-side entry points |
 
@@ -370,7 +370,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - `/.well-known/oauth-protected-resource` — 200 `{authorization_servers:[<self>]}` — the discovery anchor the `/mcp` `WWW-Authenticate` challenge points at;
 - `/oauth/register` — body `{redirect_uris:[...], client_name?}` → 201 `{client_id, redirect_uris, client_name?}`; persisted in the dream_state kv under `oauth:client:{id}` (no new tables);
 - `/oauth/authorize` — GET runs the validation chain then judges login state: anonymous → 302 `/login?next=` (the LDAP form login is the browser flow's full support face; a bootstrap-token-only deployment has no form — that broken link is a known deferred boundary) → the zero-JS consent page reusing the `/login` session;
-  - POST (form) re-runs every GET validation (CSRF posture = same-origin form + login session); approve → 302 `redirect_uri?code&state`, deny → 302 with `error=access_denied`;
+  - POST (form) re-runs every GET validation (CSRF posture = same-origin form + login session); approve → 302 `redirect_uri?code&iss&state`, deny → 302 with `error=access_denied&iss` (`iss` = the RFC 9207 authorization-response parameter, M94 — derived from the same issuer source as the metadata endpoints);
   - the code is one-time (consumed on use) with a 60s TTL; **PKCE S256 is mandatory** (plain rejected); `redirect_uri` is strictly matched against the pre-registered list (open-redirect defense);
 - `/oauth/token` — form-urlencoded, two grants:
   - **authorization_code + PKCE verifier** → 200 `{access_token, token_type:"Bearer", expires_in, refresh_token}` — the access token is a JWT (HS256) valid 60min by default (`token_ttl_secs`; a value below 60 fails startup), its `super` claim following the authorizing identity's level;
@@ -436,6 +436,16 @@ Tool semantics:
 - `mem_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the mem_capture-style minimal reply.
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
+
+**Protocol generations on `/mcp` (M94, rmcp 3.12)** — the server advertises exactly two protocol generations, `[2026-07-28, 2025-06-18]` (2025-11-25 deliberately not listed). Two ways in, tool semantics identical on both:
+
+- **2026-07-28 — sessionless direct connection**: no `initialize` handshake and no `Mcp-Session-Id`; each request self-declares its generation via `_meta` (`io.modelcontextprotocol/protocolVersion: "2026-07-28"`). Identity/governance semantics are the same as the legacy session (clamping below) — the whole request parts ride into the tool context.
+- **2025-06-18 — legacy session**: the classic `initialize` handshake. A bare POST without the `_meta` signal keeps the pre-M94 behavior (session-missing failure — never a silent stateless branch).
+
+Two protocol-face endpoints, both additive (the ten-tool signatures / parameter shapes / return envelopes are unchanged from pre-M94):
+
+- `server/discover` — capability discovery without a session: answers `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`, framework-composed from the tool handler's `get_info` plus the advertised list; `supportedVersions` is exactly the two generations above.
+- `subscriptions/listen` — establishes a subscription stream; the acked filter is the requested filter intersected with the advertised capabilities — **the empty set today** (the capability face carries tools without `list_changed`; no notification source exists yet, so nothing is promised). The M95 skills-supply line lights real notifications, and this same negotiation then passes the corresponding categories through with no further wire change.
 
 **Tool-layer identity clamping** — under a non-super-admin identity (a serve `/mcp` direct-connection session — static token, cookie, or OAuth JWT alike), scope/owner are server-side clamped:
 

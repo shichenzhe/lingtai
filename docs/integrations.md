@@ -32,6 +32,8 @@ Two forms cover every MCP client — pick whichever matches the client's config 
 
   For MCP clients outside the trusted perimeter, serve can additionally enable its OAuth authorization layer (remotely-hosted-MCP topology in [deployment.md](deployment.md); bootstrap-token-only deployments complete the token exchange by appending `&token=<bootstrap>` to the authorization URL).
 
+**Protocol generations (M94)**: the serve `/mcp` face advertises exactly two protocol generations — `[2026-07-28, 2025-06-18]`. A new-generation client (Claude Code 2.1.331+ and peers) negotiates 2026-07-28 and connects **sessionlessly** — no `initialize` handshake, no session id, each request self-declaring via `_meta`. Existing clients and existing configs are **zero-change compatible**: an `initialize`-based client keeps the legacy session path unchanged. One behavior note for awareness: a client declaring an older version than both advertised generations (e.g. 2025-03-26) now negotiates to **2025-06-18** (the newest advertised generation carrying the legacy handshake) — where pre-M94 it saw its requested version echoed back; the wire difference is visible to such clients but no shipped assertion pins it. Tool semantics are identical on both paths ([api.md](api.md) §3).
+
 In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — watch and the `lingtai local` gateway work unchanged (see the cluster topology in [deployment.md](deployment.md)).
 
 ### 2.2 One-shot setup: `lingtai install` / `lingtai uninstall`

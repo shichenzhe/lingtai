@@ -12,7 +12,7 @@
 
 - 首次接触、要建立系统心智模型的读者：按序读 §1–§3，再跳到关心的问题——§4 身份与访问、§5 写入路径、§6 检索、§7 dream 提炼、§8 治理。
 - 要改动行为的贡献者：把 §2（总体形态）、§3（数据模型）、§5（写入面）当作承重地图；断言「缺东西」之前先查 §10——很多缺口是刻意划定的边界而非遗漏。
-- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（58 REST 路由 / 8 MCP 工具 / 19 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
+- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（58 REST 路由 / 10 MCP 工具 / 19 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
 
 ---
 
@@ -35,7 +35,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | 核心表 | 19 张（migrations v1..v22；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 58 个 route 项（70 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
-| MCP | 8 个工具（wire 冻结） |
+| MCP | 10 个工具（wire 冻结） |
 | CLI | 19 个顶层子命令（`config` 另含 3 个子命令） |
 | Dream 管道 | 十 pass（9 个 pass 函数 + encode 内挂的审计钩子） |
 | 图引擎 | 3 实现（Relational / AGE / Neo4j） |
@@ -50,7 +50,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 - **L0——底账（存储）。** `lingtai-core` 持有存储抽象：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
 - **L1——服务（`lingtai-serve`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
 - **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、decay 衰减、link 连边、entity 实体抽取、promote 晋升共享。采集适配层从 11 家 Agent 格式加一个 docs 通道喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
-- **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 八工具（stdio / http 双传输）、每机本地网关（8421）、Claude Code hooks 三件（session-start / session-end / precompact）。
+- **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。
 - **L4——治理。** 叠在一切之上的人工审核面与护栏：`/review` 队列、写入门禁（require_approval）、TTL 与保留、矛盾裁决队列、ACL/团队/档位管理、append-only events 审计、per-user 导出/抹除。
 
 ### 2.2 Workspace 拓扑
@@ -1040,6 +1040,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
   - 超限答 HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining`（传输层防护，MCP wire 零变化）；缺省 0 = 不挂（零漂移）；无 token 请求不计数透传。
   - 键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §1。
 - L0/dream 的 LLM 输入侧 redact 是底账链路的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 相同处理，非凭据类）。
+- rmcp 3.12 的 streamable-http 入口自带 **Host 头 DNS rebinding 防护**（缺省允许列表仅 loopback，非 loopback Host → 403）；serve 装配面**显式关闭**（`disable_allowed_hosts()`，M94 零漂移裁定——serve 绑 0.0.0.0 且反代/容器网流量 Host 非 loopback，升级前行为与 Host 无关）；需收紧的部署在代码面改 `allowed_hosts`（不设 config 键）。差异与收紧路径记档于 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5.7。
 - UI html_escape 全覆盖；SQL 全程参数化绑定（含时间过滤边界归一串）。
 - transcripts 原文未脱敏，租户隔离（owner 门 + 交接单窄放行不变式 owner==from_user）是其安全边界。
 

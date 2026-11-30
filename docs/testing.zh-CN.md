@@ -218,7 +218,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 3.1 标准与入口
 
-全量标准：**1806 个测试通过 / 64 suites**（校准于 2026-11-29——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**1840 个测试通过 / 65 suites**（校准于 2026-11-30，M94——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
@@ -266,6 +266,14 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **webhook 族**（M64/M69/M72）——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放。
 - **MCP OAuth 族**（M73/M81）——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放。
 - **记忆 TTL 族**（M85）——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
+- **stateless MCP 族**（M94，`tests/mcp_stateless.rs`，4 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实空 filter ack；另有 OAuth `iss` 授权响应断言在 `oauth_flow`/`oauth_as`。
+
+### 3.4 M94 验收记录（rmcp 0.6.4 → 3.12.0）
+
+- **全量**（`test-all`，专用库跑）：`== test-all ALL PASS ==` / `EXIT rc=0`——65 suites / 1840 passed / 0 failed（`--all-targets` workspace + examples），clippy `-D warnings` 与 `fmt --check` 干净。PG/AGE/Neo4j 真跑（dual_tests / graph_tests / pgsearch 族全绿；skip-warn 仅既有的 pg_dump 客户端 / rerank URL 几条）。首跑红在缺省测试库：共享 `lingtai_test`/`lingtai_age` 已被携带更新迁移的并行线升到 schema v24，v22 程序拒绝降级连接（§5.3 陷阱 1）——按记档配方处置：建专用副本库 `lingtai_m94_tantivy` / `lingtai_m94_test` / `lingtai_m94_age`（扩展 vector / +pg_search / +age）+ 三路 DSN env 覆盖；共享库原样不动（归并行线所有）。
+- **accept-m3**：`ALL PASS` rc=0——段 A sqlite 核心链；段 B PG 核心链 + `.dump` 快照非空 + 灾备冒烟（dump → 全新库 restore → connect → bm25 命中核心链 id）；段 C 逐字段等价（3 条 + scope 集合归一）。此前一次跑挂过段 B 灾备冒烟（恢复库 search 未命中）；立即复跑通过，且手工分步复现（dump/restore 产物逐一验看：行数、bm25 索引、扩展俱在；search 命中）无法复现——记为环境瞬态，非代码红。
+- **真 serve 冒烟**（release 构建，缺省 SQLite，无鉴权）：`lingtai doctor` rc=0（REST `/api/index` OK 1ms；MCP `/mcp` initialize OK，serverInfo 含 lingtai）；stateless `tools/list`（`_meta` 携 `2026-07-28` + clientCapabilities）应答 SSE 体含 `result` 且恰十件工具；`server/discover` 应答 `supportedVersions: ["2026-07-28","2025-06-18"]` + capabilities + `_meta` 内 serverInfo。stateless 面的框架必需请求形态（与 wire 测试同款）：`accept: application/json, text/event-stream` + `mcp-protocol-version` + `mcp-method` 三头，`_meta` 内须有 `clientCapabilities`（缺席/畸形 → 400 类错误，诚实拒绝）。
+- **rmcp 迁移要点**（本次升级触碰的 API 面）：`Implementation` 自 3.12 起 `#[non_exhaustive]` → 改走 `Implementation::new(name, version)` 构造（title/description/icons/website_url 恒 None——与 0.6.4 字面量同形）；`get_info` 返回 `ServerConfig`（= `InitializeResult` 别名；`ServerInfo` 已 deprecated——wire 形状不变）；`CallToolRequestParam` → `CallToolRequestParams`（改名 + non_exhaustive，构造器形态）；`StreamableHttpServerConfig` 新增 `allowed_hosts` DNS rebinding 防护（缺省仅 loopback——serve 侧关闭，见 [deployment.zh-CN.md](deployment.zh-CN.md) §5.7）与 SSE priming 事件（tower config 与 `LocalSessionManager.session_config` 两处 `with_sse_retry(None)` 恢复 0.6.4 字节面）；3.12 把参数反序列化失败改投 `is_error` 工具结果——手写 `call_tool` 覆写恢复 JSON-RPC `invalid_params` error 面；补缺 Host 中间件保 oneshot 测试形态可用。
 
 ## 4. 验收脚本体系
 

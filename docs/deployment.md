@@ -166,6 +166,12 @@ Self-hosted memory peers (open-source mem0/Zep) do not ship application-layer co
 
 `lingtai doctor` probes serve health — connectivity/index/auth as three-state rows; black-hole addresses hit a 5s timeout and report FAIL instead of hanging; failures exit non-zero.
 
+### 5.7 Host validation (rmcp 3.x DNS rebinding guard — disabled at serve by default)
+
+Since the M94 rmcp 3.12 upgrade, the streamable-http MCP entry validates the request **Host** header by default (DNS rebinding protection): only `localhost` / `127.0.0.1` / `::1` are accepted, anything else is rejected with 403. LingTai serve **explicitly disables this guard at assembly** (`StreamableHttpServerConfig::disable_allowed_hosts()`) — the zero-drift ruling: serve binds `0.0.0.0` and legitimate traffic arrives through reverse proxies and container/LAN networks whose Host is a non-loopback name, and the pre-upgrade behavior was Host-independent; a default-on guard would have silently broken those deployments.
+
+Deployments that want the tighter posture (serve exposed where every legitimate client hits a loopback or an allow-listed Host) re-enable it in code — `StreamableHttpServerConfig` `allowed_hosts` (a config key is deliberately not exposed; wire-invisible, assembly-face only). Note the interaction with §7.2: the OAuth `issuer` derivation already requires the proxy to pass the real Host through — that passthrough stays mandatory regardless of this guard.
+
 ## 6. export, residue cleanup, and per-user GDPR/offboarding
 
 ### 6.1 export — the Markdown escape hatch
