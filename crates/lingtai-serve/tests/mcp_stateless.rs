@@ -1,0 +1,527 @@
+//! M94-T2 集成测试：stateless（2026-07-28 代际）身份链 wire 回归锚 +
+//! 双代际协议版本广告 + 裸 POST 老代际语义锁。oneshot 驱动真实 router；
+//! sqlite 临时库；身份形态 = bootstrap 超管 + users 表 DB 源 + MCP OAuth
+//! （JWT 臂；harness 整体复制 tests/mcp_identity.rs 的 helper 区——测试
+//! 文件独立惯例，不 import 其它测试文件）。
+//!
+//! 三臂：
+//! 1. stateless 直连（无 initialize、无 Mcp-Session-Id，`_meta` 携
+//!    2026-07-28 代际信号，tower 据此走 stateless 路径、整个
+//!    http::request::Parts 入 request extensions）→ 工具层身份钳制与
+//!    legacy session 同语义（普通用户恒 personal:<sub>）；
+//! 2. server/discover（MUST，框架由 supported_protocol_versions+get_info
+//!    构成）→ supportedVersions 精确双代际 [2026-07-28, 2025-06-18]
+//!    （2025-11-25 不入列——已裁定）；
+//! 3. 无 `_meta` 信号的裸 POST → 不触发 stateless 分支（会话缺失类
+//!    失败，非 200 成功——与 0.6.4 相同的失败形态）。
+
+mod common;
+
+use common::{DataDir, create_user};
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use lingtai_core::Lingtai;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_serve::auth::AuthIdentities;
+use lingtai_serve::ldap::MockVerifier;
+use lingtai_serve::oauth::{OAuthCfg, OAuthState};
+use lingtai_serve::{AppState, LdapCfg, build_router_with_identities};
+use tower::ServiceExt;
+
+/// bootstrap 超管 token（cookie/bearer 呈递即超管 "default"）。
+const ADMIN_TOKEN: &str = "tok-admin";
+/// HS256 测试密钥（32 字节下限——validate_oauth 的最小合法形态）。
+const SIGNING_KEY: &str = "0123456789abcdef0123456789abcdef";
+/// RFC 7636 附录 B 的 verifier 向量（43 字符——合法下限形态）。
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+/// 上 verifier 的 S256 challenge（b64url(sha256(verifier))，恰 43 字符）。
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+/// 注册用回调（MCP 本地回环形态：http + 127.0.0.1 + 任意端口）。
+const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
+/// 播种检索共用关键字（ASCII 词嵌中文正文，jieba 分词——与 mcp_identity
+/// 的 m76idnt 同形态）。
+const SEED_KW: &str = "m94stls";
+
+/// 夹具：router + 数据目录守卫（目录保活随返回值同寿命）。
+struct Fixture {
+    app: axum::Router,
+    _dir: DataDir,
+}
+
+/// 装配（生产形态 AppState + db_backed 身份表开 ldap login 放行位 +
+/// Mock 验证器——复制 tests/mcp_identity.rs 的 build_app，差异一处：
+/// 不带 `backend_owner` 参数化（本文件无 owner 覆盖对照臂））。
+fn build_app(
+    lt: &Arc<Lingtai>,
+    backend_owner: &str,
+    with_oauth: bool,
+) -> (axum::Router, Option<Arc<OAuthState>>) {
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(lt),
+        "personal:default",
+        backend_owner,
+    ));
+    let ids = AuthIdentities::db_backed(Some(ADMIN_TOKEN.into()), Arc::clone(lt)).with_ldap_login();
+    let oauth = with_oauth.then(|| {
+        Arc::new(OAuthState::new(
+            OAuthCfg {
+                signing_key: SIGNING_KEY.into(),
+                token_ttl_secs: 3600,
+            },
+            Arc::new(ids.clone()),
+        ))
+    });
+    let state = AppState {
+        lt: Arc::clone(lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+        },
+        ldap: Some(LdapCfg {
+            url: "ldap://ldap.example.com:389".into(),
+            dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
+            ..LdapCfg::default()
+        }),
+        ldap_verifier: Some(
+            Arc::new(MockVerifier::new()) as Arc<dyn lingtai_serve::ldap::LdapVerifier>
+        ),
+        rate_limiter: None,
+        oauth: oauth.clone(),
+    };
+    (build_router_with_identities(state, Some(ids)), oauth)
+}
+
+/// 已鉴权夹具（oauth 在场——JWT 臂可用；`owner` = DirectBackend 配置
+/// owner，缺省 "default" 与生产缺省部署同值）。
+fn authed_fixture(owner: &str) -> Fixture {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, owner, true);
+    Fixture { app, _dir: dir }
+}
+
+/// 任意 method + 头 + body 的请求（owned 头，免生命周期纠缠）。
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k.as_str(), v.as_str());
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+/// 响应体 JSON。
+async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// 响应体文本（SSE 面断言用）。
+async fn text_body(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).expect("响应体应为 UTF-8")
+}
+
+/// 完整授权链拿普通用户 JWT（register → approve〔cookie = 用户静态
+/// token〕→ token 交换；形态复制 tests/mcp_identity.rs 同名流）。
+async fn user_jwt(app: &axum::Router, user_token: &str) -> String {
+    // register（public client 无认证——R-M73-3）
+    let resp = req(
+        app,
+        "POST",
+        "/oauth/register",
+        &[("content-type".to_string(), "application/json".to_string())],
+        &serde_json::json!({ "client_name": null, "redirect_uris": [REDIRECT_URI] }).to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "注册应 201");
+    let client_id = json_body(resp).await["client_id"]
+        .as_str()
+        .expect("应含 client_id")
+        .to_string();
+
+    // approve（cookie 呈递用户 token——授权者即该用户）→ 302 取 code
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in [
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", REDIRECT_URI),
+        ("response_type", "code"),
+        ("code_challenge", CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("state", "st-m94"),
+        ("decision", "approve"),
+    ] {
+        ser.append_pair(k, v);
+    }
+    let resp = req(
+        app,
+        "POST",
+        "/oauth/authorize",
+        &[
+            (
+                "content-type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+            ("cookie".to_string(), format!("lingtai_auth={user_token}")),
+        ],
+        &ser.finish(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND, "approve 应 302");
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("应有 Location 头")
+        .to_str()
+        .expect("Location 应为 ASCII");
+    let code = form_urlencoded::parse(
+        loc.strip_prefix(&format!("{REDIRECT_URI}?"))
+            .expect("Location 应以 redirect_uri? 开头")
+            .as_bytes(),
+    )
+    .find(|(k, _)| k == "code")
+    .map(|(_, v)| v.into_owned())
+    .expect("应带 code");
+
+    // token 交换（verifier 与 challenge 配对）
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    for (k, v) in [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("code_verifier", VERIFIER),
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", REDIRECT_URI),
+    ] {
+        ser.append_pair(k, v);
+    }
+    let resp = req(
+        app,
+        "POST",
+        "/oauth/token",
+        &[(
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )],
+        &ser.finish(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "token 交换应 200");
+    json_body(resp).await["access_token"]
+        .as_str()
+        .expect("应含 access_token")
+        .to_string()
+}
+
+/// MCP initialize（JSON-RPC over streamable http，形态复制 tests/
+/// mcp_identity.rs 同名流）——返回响应（`mcp-session-id` 头在断言侧自取）。
+async fn mcp_initialize(app: &axum::Router, auth: Option<&str>) -> axum::http::Response<Body> {
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "m94-stateless-test", "version": "0"}
+        }
+    });
+    let mut b = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if let Some(a) = auth {
+        b = b.header(header::AUTHORIZATION, a);
+    }
+    app.clone()
+        .oneshot(b.body(Body::from(init.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+/// MCP 三步会话（initialize → notifications/initialized → tools/call），
+/// 全程带 Authorization 头（auth_mw 逐请求判定——extensions 不跨请求，
+/// 会话只承载协议态；无鉴权臂传 None）。返回 tools/call 的 SSE 响应体
+/// 文本（legacy 对照面——本文件的 stateless 臂经 `stateless_rpc` 直连）。
+async fn mcp_tools_call(
+    app: &axum::Router,
+    auth: Option<&str>,
+    name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    let resp = mcp_initialize(app, auth).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "initialize 应 200（MCP 协议响应）"
+    );
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize 应下发会话 id")
+        .to_str()
+        .expect("会话 id 应为 ASCII")
+        .to_string();
+    let mut headers = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        (
+            "accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+        ("mcp-session-id".to_string(), sid),
+    ];
+    if let Some(a) = auth {
+        headers.push(("authorization".to_string(), a.to_string()));
+    }
+    let mut last = String::new();
+    for body in [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+        .to_string(),
+    ] {
+        let resp = req(app, "POST", "/mcp", &headers, &body).await;
+        assert!(
+            resp.status().is_success(),
+            "MCP 会话步骤失败：{}",
+            resp.status()
+        );
+        last = text_body(resp).await;
+    }
+    last
+}
+
+/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
+/// `result` 或 `error` 键的首个；工具层 `Err(ErrorData)` 在 rmcp 分发层
+/// 折 JSON-RPC error 对象，两形态都收）。
+fn sse_rpc_json(body: &str) -> serde_json::Value {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
+}
+
+/// tools/call 成功结果 → 工具产物 JSON（`structuredContent` 在场取之，
+/// 否则 `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
+fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
+    let result = msg
+        .get("result")
+        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
+    if let Some(sc) = result.get("structuredContent") {
+        return sc.clone();
+    }
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("应有 text content");
+    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
+}
+
+/// stateless 直连请求辅助：无 initialize、无 Mcp-Session-Id，
+/// `_meta` 携 2026-07-28 代际信号（tower 据此走 stateless 路径，
+/// 整个 http::request::Parts 入 request extensions）。
+///
+/// 头面为 rmcp 3.12 对 2026-07-28 代际请求的成对闸（缺任一 → 400）：
+/// - `MCP-Protocol-Version` 与 `_meta.protocolVersion` 必须同值成对；
+/// - 声明版本 >= STANDARD_HEADERS（2026-07-28）还要求 SEP-2243
+///   `Mcp-Method` 路由头（tools/call 另要求 `Mcp-Name` = params.name）。
+async fn stateless_rpc(
+    app: &axum::Router,
+    auth: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> axum::http::Response<Body> {
+    let mut params = params;
+    let meta = params
+        .get("_meta")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    params["_meta"] = {
+        let mut m = meta;
+        m["io.modelcontextprotocol/protocolVersion"] = serde_json::json!("2026-07-28");
+        m["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({ "tools": {} });
+        m
+    };
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+    })
+    .to_string();
+    let mut headers = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        (
+            "accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+        ("mcp-protocol-version".to_string(), "2026-07-28".to_string()),
+        ("mcp-method".to_string(), method.to_string()),
+    ];
+    if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
+        headers.push(("mcp-name".to_string(), name.to_string()));
+    }
+    if let Some(a) = auth {
+        headers.push(("authorization".to_string(), a.to_string()));
+    }
+    req(app, "POST", "/mcp", &headers, &body).await
+}
+
+/// 响应 → JSON-RPC 消息（stateless 简单请求在 json_response=false 缺省下
+/// 走 SSE 体；兼容直接 JSON 体——两种都收，取首个含 result/error 的）。
+async fn rpc_message(resp: axum::http::Response<Body>) -> serde_json::Value {
+    let text = text_body(resp).await;
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        return v;
+    }
+    text.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("result").is_some() || v.get("error").is_some())
+        .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{text}"))
+}
+
+// ---- 1. stateless 身份链贯穿：钳制与 legacy session 同语义 ----
+
+/// stateless 请求身位贯穿：普通用户（bob）JWT 直发 tools/call mem_search，
+/// 钳制语义与 legacy session 一致（IdentityPart 从 stateless Parts 读得，
+/// 恒钳 personal:bob——播种即 bob 本人，非超管 owner 强制）。
+#[tokio::test]
+async fn stateless_identity_flows_and_clamps() {
+    let fx = authed_fixture("default");
+    let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
+    let jwt = user_jwt(&fx.app, &bob_token).await;
+
+    // bob 本人播种（非超管 mem_add，owner 强制 sub=bob → personal:bob）
+    let seed_body = mcp_tools_call(
+        &fx.app,
+        Some(&format!("Bearer {bob_token}")),
+        "mem_add",
+        serde_json::json!({
+            "type": "episodic",
+            "body": format!("{SEED_KW} stateless 钳制播种样本正文")
+        }),
+    )
+    .await;
+    assert!(
+        sse_rpc_json(&seed_body).get("error").is_none(),
+        "bob 播种应成功：{seed_body}"
+    );
+
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {jwt}")),
+        "tools/call",
+        serde_json::json!({ "name": "mem_search", "arguments": { "query": SEED_KW } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(
+        msg.get("error").is_none(),
+        "stateless mem_search 应成功：{msg}"
+    );
+    let hits = tool_payload(&msg)["hits"].as_array().cloned().unwrap();
+    assert!(!hits.is_empty(), "应命中本人播种");
+    for h in &hits {
+        assert_eq!(
+            h["scope"],
+            serde_json::json!("personal:bob"),
+            "stateless 路径 scope 钳制须与 legacy session 同语义（恒 personal:bob）"
+        );
+    }
+}
+
+// ---- 2. server/discover：双代际精确广告 ----
+
+/// server/discover（MUST，框架由 supported_protocol_versions+get_info 构成
+/// ——DiscoverResult::from_server_info）：supportedVersions 精确断言双代际
+/// 列表（顺序即 override 次序；2025-11-25 等其余 KNOWN_VERSIONS 不入列
+/// ——已裁定），resultType 必填。鉴权沿 lingtai 零漂移基线（/mcp 恒要求
+/// 凭证，auth_mw 无 discover 豁免）——超管 token 呈递。
+#[tokio::test]
+async fn discover_advertises_both_generations() {
+    let fx = authed_fixture("default");
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "server/discover",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    let result = msg.get("result").expect("discover 应有 result");
+    let versions = result["supportedVersions"]
+        .as_array()
+        .expect("应有 supportedVersions");
+    let vs: Vec<&str> = versions.iter().filter_map(|v| v.as_str()).collect();
+    assert!(vs.contains(&"2026-07-28"), "应广告新代际：{vs:?}");
+    assert!(vs.contains(&"2025-06-18"), "应广告老代际：{vs:?}");
+    assert_eq!(
+        vs,
+        vec!["2026-07-28", "2025-06-18"],
+        "supportedVersions 精确双代际（2025-11-25 不入列——已裁定）：{vs:?}"
+    );
+    assert_eq!(
+        result["resultType"],
+        serde_json::json!("complete"),
+        "resultType 必填"
+    );
+}
+
+// ---- 3. 老代际零漂移对照：裸 POST 不触发 stateless ----
+
+/// 老代际零漂移对照：无 _meta 信号的普通 POST（无 session）行为与
+/// 0.6.4 一致——不因新代际存在而改变失败形态：不进 stateless 分支、
+/// 不吞出成功应答（会话缺失类错误；initialize 三步流仍走 session，由
+/// 既有 mcp_identity.rs 测试矩阵保证）。
+#[tokio::test]
+async fn plain_post_without_meta_keeps_legacy_semantics() {
+    let fx = authed_fixture("default");
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+    })
+    .to_string();
+    let resp = req(
+        &fx.app,
+        "POST",
+        "/mcp",
+        &[
+            ("content-type".to_string(), "application/json".to_string()),
+            (
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
+        ],
+        &body,
+    )
+    .await;
+    // 无 session 无 initialize 的裸 POST：会话缺失类错误（rmcp 400
+    // Session ID is required），非 200 成功
+    assert!(
+        !resp.status().is_success(),
+        "裸 POST（无 session 无 _meta）不得成功：{}",
+        resp.status()
+    );
+    let text = text_body(resp).await;
+    assert!(
+        !text.contains("\"tools\""),
+        "裸 POST 不得被 stateless 路径吞掉成功应答：{text}"
+    );
+}

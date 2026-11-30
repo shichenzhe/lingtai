@@ -22,8 +22,8 @@ use rmcp::handler::server::common::{AsRequestContext, FromContextPart};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ServerCapabilities,
-    ServerConfig,
+    CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ProtocolVersion,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
@@ -1426,6 +1426,17 @@ impl ServerHandler for MemServer {
         .with_instructions(
             "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).",
         )
+    }
+
+    // M94-T2：双代际协议广告——2026-07-28（新代际：stateless/inline
+    // lifecycle，`_meta` 逐请求信号）+ 2025-06-18（老代际：initialize
+    // 会话）。2025-11-25 不入列（裁定）：RMCP 缺省广告全部
+    // KNOWN_VERSIONS，收窄到双代际后 discover 精确广播、initialize
+    // 协商按 `negotiate_protocol_version` 落老代际最新（2025-06-18），
+    // legacy 会话语义零漂移。discover/negotiate_initialize 均用框架
+    // 缺省——前者由本列表 + get_info 自动构成，后者按客户端版本协商。
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(&[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_06_18])
     }
 }
 
