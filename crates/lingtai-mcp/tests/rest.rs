@@ -1992,7 +1992,7 @@ async fn rest_backend_list_events_since_relays_cursor_read() {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
     };
-    let evs = b
+    let (evs, scan) = b
         .list_events_since(Some("01ANCHORANCHORANCHORANCHORAN"), 200)
         .await
         .unwrap();
@@ -2006,13 +2006,107 @@ async fn rest_backend_list_events_since_relays_cursor_read() {
         serde_json::json!("m1"),
         "payload 元数据透传"
     );
+    // （M95 终审 F-2b）scan 位 = 路由 next 原样透传（本 mock 中 next 与
+    // 行 id 同值——中继不加工）
+    assert_eq!(scan.as_deref(), Some("01EVENT00000000000000000000"));
 
-    let evs = b.list_events_since(None, 1).await.unwrap();
+    let (evs, scan) = b.list_events_since(None, 1).await.unwrap();
     assert!(evs.is_empty(), "None 从头形态空批照回空集");
+    assert!(scan.is_none(), "空批 next=null → scan 位 None");
 
     let err = b.list_events_since(None, 2).await.unwrap_err();
     assert!(
         err.to_string().contains("500"),
         "错误应携带上游状态码: {err}"
+    );
+}
+
+/// （M95 终审 F-2b）scan 位根治锁：路由按 kind 过滤后 rows 是幸存行、
+/// `next` 才是原始扫描位——两页 mock（页 1 = 3 条非四 kind 行 + next =
+/// 页尾 id〔原始扫描位，**不在** rows 内〕；页 2 = 1 条四 kind 行 +
+/// next = 该行 id）→ 断言中继返回行集的同时 scan 位越过页 1 全部行
+/// （tuple 第二分量 = 页 1 尾 id ≠ 页 1 幸存行批尾——旧「取 rows 批末
+/// id」形态在此会钝滞，本测试锁死回归）。
+#[tokio::test]
+async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
+    let server = MockServer::start().await;
+    let row = |id: &str, kind: &str| {
+        serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "actor": "system",
+            "payload": { "memory_id": "m1" },
+            "at": "2026-11-30T08:00:00Z",
+        })
+    };
+    // 页 1：after=A → 3 条 memory.feedback（白名单外，路由本应滤出——
+    // 本 mock 直接扮演路由过滤后的响应形态）+ next = 原始扫描位（批尾
+    // 第 4 条也是 feedback，被滤出不进 rows——scan 位越过 3 条幸存…非
+    // 幸存行）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("after", "01PAGE1ANCHOR0000000000000000"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [
+                row("01FB00000000000000000000000001", "memory.feedback"),
+                row("01FB00000000000000000000000002", "memory.feedback"),
+                row("01FB00000000000000000000000003", "memory.feedback"),
+            ],
+            "next": "01RAWTAIL0000000000000000000001",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 页 2：after=原始扫描位 → 1 条四 kind 行 + next = 该行 id（原始批尾
+    // 即本行——四 kind 行不被滤，scan = 行 id）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("after", "01RAWTAIL0000000000000000000001"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [row("01APPROVED0000000000000000000001", "memories.approved")],
+            "next": "01APPROVED0000000000000000000001",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // 页 1：rows = 3 条 feedback；scan 位 = 原始批尾（≠ rows 批末
+    // 01FB…03——**越过页 1 全部行**，listen 据此下跳从页 2 起读）
+    let (rows, scan) = b
+        .list_events_since(Some("01PAGE1ANCHOR0000000000000000"), 200)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "页 1 幸存行恰 3 条");
+    assert!(
+        rows.iter().all(|e| e.kind == "memory.feedback"),
+        "页 1 行皆白名单外 kind（mock 扮演过滤后响应）"
+    );
+    assert_eq!(
+        scan.as_deref(),
+        Some("01RAWTAIL0000000000000000000001"),
+        "scan 位 = 原始扫描位（越过页 1 全部行）：{scan:?}"
+    );
+    assert_ne!(
+        scan.as_deref(),
+        rows.last().map(|e| e.id.as_str()),
+        "scan 位 ≠ rows 批末（旧形态在此钝滞——根治锁）"
+    );
+    // 页 2：从原始扫描位续读 → 四 kind 行 + scan = 行 id
+    let (rows, scan) = b
+        .list_events_since(Some("01RAWTAIL0000000000000000000001"), 200)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "页 2 恰 1 条");
+    assert_eq!(rows[0].kind, "memories.approved", "页 2 为四 kind 行");
+    assert_eq!(
+        scan.as_deref(),
+        Some("01APPROVED0000000000000000000001"),
+        "页 2 scan 位 = 该行 id（原始批尾即本行）"
     );
 }

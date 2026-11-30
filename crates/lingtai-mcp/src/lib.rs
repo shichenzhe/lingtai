@@ -805,15 +805,20 @@ pub trait MemoryBackend: Send + Sync {
     }
     /// （M95-T3，O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
     /// 增量（ASC 升序，webhook 投递面同一游标原语）；`None` = 从头。
-    /// MCP 订阅 listen 循环（[`MemServer::listen`]）的数据面。缺省法 =
-    /// Err 未实现（沿 M78 `capture_with_owner` 三缺省法先例——仅
-    /// direct/rest 两形态覆写；第三方 backend 形态显式暴露未覆盖，
-    /// listen 侧 Err 退化为「首批推全量历史」幂等无害语义）。
+    /// MCP 订阅 listen 循环（[`MemServer::listen`]）的数据面。返回
+    /// `(rows, scan_cursor)` 二元组（M95 终审 F-2b）：`rows` = 行集，
+    /// `scan_cursor` = **原始扫描位**（后端/路由实际扫到的批末 id——rest
+    /// 形态下路由按 kind 过滤，rows 是过滤后幸存行而 scan 恒原始批尾，
+    /// listen 据此越过白名单外区不钝滞；direct 形态 scan = rows 批尾，
+    /// 与旧行为逐字节同）。缺省法 = Err 未实现（沿 M78
+    /// `capture_with_owner` 三缺省法先例——仅 direct/rest 两形态覆写；
+    /// 第三方 backend 形态显式暴露未覆盖，listen 侧 Err 退化为「首批推
+    /// 全量历史」幂等无害语义）。
     async fn list_events_since(
         &self,
         after: Option<&str>,
         limit: u32,
-    ) -> anyhow::Result<Vec<Event>> {
+    ) -> anyhow::Result<(Vec<Event>, Option<String>)> {
         let _ = (after, limit);
         anyhow::bail!("list_events_since 未实现（backend 形态未覆盖）")
     }
@@ -1866,9 +1871,16 @@ impl ServerHandler for MemServer {
     /// - 无承诺位且无 per-URI 订阅 → 短路只等取消（终审 Minor-2：轮询
     ///   纯空转形态收口）；
     /// - 提取面限四 kind（终审 Minor-4：feedback 等非内容事件的
-    ///   memory_id 不再触发通知——游标推进对全部事件照旧，不漏位）；
+    ///   memory_id 不再触发通知——游标推进按批末 scan 位覆盖全事件，
+    ///   不漏位，见下方 F-2b 块）；
     /// - 每批惰性取订阅者供给面（[`Self::supply_skills`]）作可见性门：
     ///   提取 id ∩ face ≠ ∅ 才产通知（空 face / 全不可见批 = 零帧）。
+    ///
+    /// （M95 终审 F-2b）游标推进 = scan 位优先：[`MemoryBackend::list_
+    /// events_since`] 返回 `(rows, scan)` 二元组——rest 形态 scan = 路由
+    /// **原始扫描位**（rows 经 kind 过滤，scan 越过白名单外区，轮询排水
+    /// 收敛不钝滞）；direct 形态 scan 恒 = rows 批尾（可观察行为不变）。
+    /// scan 缺位回退 rows 批尾，再缺位（空批）cursor 不动。
     ///
     /// 与 brief 草案的出入（记档）：
     /// ① **游标锚定翻页到尾**——草案 `list_events_since(None, 1)` 取
@@ -1911,7 +1923,7 @@ impl ServerHandler for MemServer {
         const ANCHOR_PAGE: u32 = 500;
         let mut cursor: Option<String> = None;
         loop {
-            let evs = match self
+            let (evs, scan) = match self
                 .backend
                 .list_events_since(cursor.as_deref(), ANCHOR_PAGE)
                 .await
@@ -1922,10 +1934,15 @@ impl ServerHandler for MemServer {
                     tracing::warn!(error = %e, "订阅游标锚定读失败：退化为首批全量");
                     break;
                 }
-                Ok(evs) => evs,
+                Ok(pair) => pair,
             };
-            if let Some(last) = evs.last() {
-                cursor = Some(last.id.clone());
+            // （M95 终审 F-2b）锚定取 scan 位——rest 形态 scan = 路由原始
+            // 批尾（过滤批上锚点也落在真扫描位，不锚在幸存行尾）；direct
+            // 形态 scan 恒 = rows 批尾，行为不变。scan 缺位（空原始批）→
+            // 回退 rows 批尾（direct 同值）→ 再缺位（空库）cursor 保持
+            // None = 从头。
+            if let Some(c) = scan.or_else(|| evs.last().map(|e| e.id.clone())) {
+                cursor = Some(c);
             }
             if evs.len() < ANCHOR_PAGE as usize {
                 break;
@@ -1935,12 +1952,12 @@ impl ServerHandler for MemServer {
             tokio::select! {
                 () = context.cancelled() => return Ok(()),
                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
-                    let evs = match self
+                    let (evs, scan) = match self
                         .backend
                         .list_events_since(cursor.as_deref(), 200)
                         .await
                     {
-                        Ok(evs) => evs,
+                        Ok(pair) => pair,
                         Err(e) => {
                             tracing::warn!(error = %e, "订阅游标读失败：本跳跳过");
                             continue;
@@ -1948,16 +1965,12 @@ impl ServerHandler for MemServer {
                     };
                     // 批内提取（M95 终审 F-2）：提取面限四 kind（Minor-4
                     // ——feedback 等非内容事件的 memory_id 不再触发通知）
-                    // ；游标推进对**全部事件**照旧逐事件执行（不漏位——
-                    // kind 过滤不回退游标，webhook 投递面同款）。
+                    // ；游标推进见批末 scan 位赋值（覆盖全事件，不漏位）。
                     let mut extracted: Vec<String> = Vec::new();
                     for ev in &evs {
                         if is_supply_relevant_kind(&ev.kind) {
                             extracted.extend(event_memory_ids(&ev.payload));
                         }
-                        // 游标推进逐事件（批末 = 循环末位 id——webhook_sched
-                        // 同式）。
-                        cursor = Some(ev.id.clone());
                     }
                     // 批内双收集（Minor-5）：list_changed 先于 resource_updated
                     // 发出——新批准+已订阅 URI 场景客户端先见列表变化再见
@@ -2012,6 +2025,18 @@ impl ServerHandler for MemServer {
                             tracing::warn!(error = %e, uri = %uri,
                                 "resource_updated 推送失败：本条跳过");
                         }
+                    }
+                    // （M95 终审 F-2b）游标推进 = scan 位优先：rest 形态
+                    // scan = 路由**原始扫描位**（rows 经 kind 过滤，scan 越
+                    // 过白名单外区——每秒 200 raw 行排水，busy 部署收敛，
+                    // 不再钝滞在幸存行尾）；direct 形态 scan 恒 = rows 批尾
+                    // （可观察行为不变）。scan 缺位回退 rows 批尾；两者皆
+                    // 缺（空原始批）cursor 不动。推进置于通知判定之后——
+                    // face 读失败 continue 路径游标未动、下跳重试（与本跳
+                    // 跳过语义一致）；通知发送失败不影响推进（advisory 面
+                    // 游标照推，原口径不变）。
+                    if let Some(c) = scan.or_else(|| evs.last().map(|e| e.id.clone())) {
+                        cursor = Some(c);
                     }
                 }
             }
