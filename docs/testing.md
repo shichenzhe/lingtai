@@ -87,6 +87,7 @@ Refinement flags (all effective only while `--qa-judge` is on; default off = zer
 - `--qa-bootstrap-context` — pre-seeds QA context with tiered reads: after main retrieval it appends top-3 each of type=user/semantic as two channels, simulating session-startup tiered reading. Retrieval scoring is unaffected.
 - `--qa-per-query` — adds a per_query array to the report (must be given together with `--qa-judge`).
 - `--qa-context-top N` — overrides the QA context-window hit count (default 5; the Mem0-benchmark window form is `--qa-context-top 200`). Note two prerequisites for a true wide-context arm: the search limit is `max(k)` (give `--k` a matching large value, e.g. `--k 5,20,100,200`), and the fusion window caps the candidate pool (`[search] hybrid_recall` ≥ the window via `LINGTAI_EVAL_EXTRA_TOML`). The window-curve readings sit in §2.1.
+- `--qa-transcript-ctx-budget N` (M91, additive) — the QA context's transcript-segment fulltext budget in tokens (chars/4 tail-trim; default 16,000 — the R-M91-17 caliber). The wide-budget arm form (the AML contract's top_k=100+117k segment-form equivalent): `--qa-context-top 40 --qa-transcript-ctx-budget 117000` (measured at half-scale in §2.1's M91 block). Requires `--qa-judge`; retrieval scoring is unaffected. When exceeded (or `--qa-context-top > 50`), the generation-call timeout widens to 300s — 117k-token prefill exceeds the 60s default.
 
 ### 1.4 Parameters and injection surface
 
@@ -163,36 +164,51 @@ A wide context window is a **positive** QA gain — the generator exploits evide
 
 M91 (spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`) makes the raw-session layer a first-class retrieval surface; the ablation measures what the distillation layer is worth on top of it. Caliber of the runs:
 
-- **Pipeline seeding** (`--sow pipeline`): the corpus turn sequence is segmented by the production ingest segmenter and POSTed to `/api/transcripts` with explicit event times; the segment↔turn coverage map is the single gold source. The three arms are **the same CLI face with `LINGTAI_EVAL_EXTRA_TOML` differences only** — T = `[search] transcript_enabled=true` (no `[llm.chat]` → encode never runs), D = channel off + `[llm.chat]` (encode distills; current production behavior), H = both (dual-track).
+- **Pipeline seeding** (`--sow pipeline`): the corpus turn sequence is segmented by the production ingest segmenter and POSTed to `/api/transcripts` with explicit event times; the segment↔turn coverage map is the single gold source. The three arms are **the same CLI face with `LINGTAI_EVAL_EXTRA_TOML` differences only** — T = `[search] transcript_enabled=true` + `[dream] schedule_secs=86400` (encode frozen for the run window; the judge is an eval-client direct call, not routed through serve dream — R-M91-16), D = channel off + `[dream] schedule_secs=5` (encode distills; the arm pair `encode_prompt` = the domain-adapted personal-facts caliber vs the production prompt), H = both (dual-track: distillation runs alongside the raw channel).
 - **Scoring caliber (segment gold)**: a hit counts when a gold turn falls inside the covered turn set of the returned segment. `ranked` = `transcript_hits` segment ids when the channel is on (T/H); for D the distilled `hits` are backtracked through their first `lt:t:` source pointer into the same segment space (R-M91-11) — hits with no pointer / an old-format pointer / a pointer outside the coverage map count as misses (they occupy a rank, never enter gold). The report carries an additive `pipeline` provenance block (`scoring: segments|pointers`, segment count, backtrack counters) so the 13-arm ledger cannot mix tracks.
 - **Metrics**: R@5 / R@20 / MRR (segment gold) + QA strict 0/1 + targeted strata (cat2-temporal / multi-hop on LoCoMo, multi-session / temporal on LongMemEval — the four mechanisms' respective targets).
 - **Mechanism arms** all toggle through `LINGTAI_EVAL_EXTRA_TOML` `[search]` keys (`session_weight`, `adjacent_w`) and the QA-context flags; every arm gets its own independent store copy (`cp -r` for sqlite, own database for PG) with serial scoring.
 - D/H encode cost was gated on a one-conversation small-sample estimate before any full run (R-M91-5; the reading sits in the SDD ledger `2026-11-29-lingtai-m91-transcript-retrieval/task-8-report.md`).
 
-Readings table (skeleton — **runs in progress**, to be filled by the controller's ablation batch):
+Readings (measured 2026-11-29 — 2026-12-01; every arm its own fresh store, serial runs, `purged_at = 0` asserted per arm after the run — see the R-M91-18 note below):
 
-| Arm (LoCoMo) | R@5 | R@20 | MRR | QA | Measured |
+| Arm (LoCoMo, 16k QA window) | R@5 | R@20 | MRR | QA | Measured |
 |---|---|---|---|---|---|
-| T baseline (channel on, mechanisms off) | — | — | — | — | runs in progress |
-| T + framework labels | — | — | — | — | runs in progress |
-| T + date annotation | — | — | — | — | runs in progress |
-| T + session rerank (`session_weight`) | — | — | — | — | runs in progress |
-| T + adjacent segments (`adjacent_w`) | — | — | — | — | runs in progress |
-| T all mechanisms on | — | — | — | — | runs in progress |
-| H baseline (channel + encode) | — | — | — | — | runs in progress |
-| H all mechanisms on | — | — | — | — | runs in progress |
-| D baseline (distill only — current behavior, same-run calibration) | — | — | — | — | runs in progress |
+| T baseline (channel on, mechanisms off) | 0.7799 | 0.9638 | 0.6639 | **0.5605** | 2026-11-29 |
+| T + framework labels + dates (`transcript_render=full`) | 0.7802 | 0.9638 | 0.6639 | 0.5513 | 2026-11-29 |
+| T + session rerank (`session_weight=0.5`) | 0.7813 | 0.9654 | 0.6643 | 0.5567 | 2026-11-29 |
+| T + adjacent segments (`adjacent_w=1`) | 0.7802 | 0.9638 | 0.6647 | 0.5466 | 2026-11-29 |
+| T all mechanisms on | 0.7816 | 0.9654 | 0.6648 | 0.5505 | 2026-11-29 |
+| H baseline (dual-track, mechanisms off) | — | — | — | *see H-all below* | — |
+| H all mechanisms on | 0.7816 | 0.9654 | 0.6648 | **0.5659** | 2026-11-30 |
+| D baseline (distill only, domain-adapted encode) | 0.3764 | 0.8948 | 0.2530 | 0.1897 | 2026-11-30 |
+| D production-prompt control (zero distillation) | 0.0 | 0.0 | 0.0 | 0.1012 | 2026-11-30 |
 
-| Arm (LongMemEval) | R@5 | R@20 | MRR | QA | Measured |
+| Arm (LoCoMo, ×2 budget — `--qa-context-top 10` + `--qa-transcript-ctx-budget 28000`) | R@5 | R@20 | MRR | QA | Measured |
 |---|---|---|---|---|---|
-| T baseline | — | — | — | — | runs in progress |
-| T all mechanisms on | — | — | — | — | runs in progress |
-| H baseline | — | — | — | — | runs in progress |
-| D baseline | — | — | — | — | runs in progress |
+| T baseline, wide window | 0.7802 | 0.9638 | 0.6647 | **0.5983** | 2026-12-01 |
+| T + adjacent segments, wide window | 0.7802 | 0.9638 | 0.6647 | 0.5952 | 2026-12-01 |
+| T + labels/dates, wide window | 0.7802 | 0.9638 | 0.6647 | 0.5944 | 2026-12-01 |
 
-Success criteria (spec §2.3): any mechanism with QA +2pp or a targeted stratum +5pp goes to default-on evaluation; the T-vs-D delta is the distillation-level verdict (what the dream extraction layer is worth in retrieval points — to be written back into architecture.md).
+| Arm (LongMemEval, 16k QA window) | R@5 | R@20 | MRR | QA | Measured |
+|---|---|---|---|---|---|
+| T baseline | 0.5663 | 0.7751 | 0.5242 | 0.3857 | 2026-11-30 |
+| T all mechanisms on | 0.5663 | 0.7751 | 0.5242 | 0.3881 | 2026-11-30 |
+| H baseline (dual-track) | 0.5663 | 0.7751 | 0.5242 | **0.4310** | 2026-12-01 |
+| D baseline (distill only; warmup 162/871 — encode incomplete, conservative reading) | 0.0996 | 0.2063 | 0.0569 | 0.1214 | 2026-11-30 |
 
-Form-difference note: LingTai's segment granularity (30min/20-message concatenation) is coarser than the turn granularity of the AML top-3 readings; LoCoMo single sessions often collapse into one segment, so the adjacent-segment mechanism is expected to show weaker readings than the industry ablations — interpret with the granularity caveat.
+Verdicts (all below the spec §2.3 success line of QA +2pp / targeted stratum +5pp — **all four mechanisms default-off is confirmed optimal**):
+
+- **The channel itself is the whole positive**: T baseline 0.5605 vs the M84 turn-level baseline 0.4225 = **+13.8pp** on LoCoMo (segment fulltext evidence + the 16k budget, R-M91-17). The default configuration (channel on, all mechanisms off — which is exactly what the defaults read) is the best shape.
+- **All four mechanisms are negative at the 16k window** (labels/dates −0.92pp, session rerank −0.38pp, adjacent −1.39pp — the largest; all-on −1.00pp). At the ×2 budget they **stay negative but attenuate proportionally** (−0.39 / −0.31): the negative is a compound of *zero mechanism contribution* (redundant with the segment's built-in session cohesion and 30-minute time span — the compensation these mechanisms offer solves a problem the segmentation step already solved) and *budget-proportional overhead* (structural tokens crowd out evidence at small windows). The wide-window +3.8pp gain belongs entirely to the baseline (more segments' fulltext), not to any mechanism.
+- **Dual-track (H) is a stable positive on both corpora**: LoCoMo h-alloon 0.5659 (narrow-window best) and LongMemEval h-plain 0.4310 (**+4.5pp** over the T baseline — and above the M84 turn-level baseline 0.4262, recovering the segment channel's −4pp deficit on this corpus). Distillation adds a fact-precise context track that complements the diluted-by-fullevidence user/knowledge-update strata (LongMemEval assistant stratum +15pp under the segment channel; user/knowledge-update −9.5/−16pp — the dual-track recovers them). Keep both layers: distillation for token efficiency and governance, raw segments as the evidence surface.
+- **Distill-only (D) pays −37pp** (0.1897 LoCoMo; LongMemEval 0.1214, compounded by the incomplete encode watermark 162/871): distillation is lossy — temporal and single-event detail the queries need is dropped at encode time. The evidence surface must keep the raw layer (this is the same verdict the AML top-3 route with).
+- **The production encode prompt outputs zero on lifestyle corpora** (d-prod 0.1012 ≈ blind-guess baseline; every segment `[]` — the encoder's agent-session caliber does not distill chit-chat): recorded as a behavior reading, not a fix for this milestone.
+- **Window curve (segment channel)**: 5→10 entries with the 28k budget = +3.8pp — the QA context window is a consumption-face positive (same direction as the turn-level curve in §2.1), in contrast to the fusion window which hurts ranking. Both AML top-3-caliber mechanisms and LingTai agree on the raw-layer-first verdict.
+
+**R-M91-18 (found during the ablation, fixed in `46d5a20`)**: the M83 retention-exemption predicate matched `lt:t:<ULID>` — M91's content-addressed pointers `lt:t:<machine>:<session_id>:<hash>` escaped it, so every referenced segment past the 30-day retention was purged mid-run (the first h-alloon reading 0.2992 was this corrupted arm, withdrawn). Second fix: colon-anchored `%:<session_id>:%` matching across the machine layer. Eval-arm tomls carry `[transcripts] retention_days = 0` — benchmark corpora's old timestamps are all past retention, and zero-distillation segments legitimately lose every exemption.
+
+Form-difference note: LingTai's segment granularity (30min/20-message concatenation) is coarser than the turn granularity of the AML top-3 readings; the four mechanisms are the AML top-3's **compensators for small/sparse/bare memory units** — LingTai's segmentation solves those problems at the architecture layer, so the mechanisms have nothing left to compensate (their negative readings are the honest measurement of that redundancy, not a contradiction of the industry results).
 
 ### 2.2 Comparability and ceiling caveats
 
