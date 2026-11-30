@@ -48,7 +48,7 @@ use lingtai_core::Lingtai;
 use lingtai_core::backend::{Event, Role, VersionRow, Visibility};
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_core::index::{MemFilter, SearchHit};
-use lingtai_core::model::{Memory, MemoryStatus, NewMemory};
+use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -70,6 +70,10 @@ type ReviewLists = (Vec<Memory>, Vec<(Memory, Option<String>)>, Vec<Event>);
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(home))
+        // 2026-11-30 起记忆浏览页：scope 三层命名空间视图（personal/
+        // project/team）+ type/status 筛选 + offset 分页（零 JS）——
+        // 数据面与 REST /api/memories 同口径（行级可见谓词 SQL 下推）
+        .route("/memories", get(memories_page))
         .route("/review", get(review))
         .route("/stats", get(stats))
         .route("/acl", get(acl_page))
@@ -152,6 +156,274 @@ fn ui_forbidden(d: &Denial) -> Response {
         .into_response()
 }
 
+/// UI 面 400 页（与 [`ui_forbidden`] 同皮肤）：浏览页参数白名单外 /
+/// 枚举非法时的统一形态。
+fn ui_bad_request(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(page(
+            "参数错误 · 灵台",
+            &format!(
+                "<h1>400 · 参数错误</h1>\n<p class=\"error\">{}</p>\n\
+                 <p><a href=\"/memories\">← 返回记忆列表</a></p>",
+                html_escape(msg)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+// ---- 记忆浏览页 /memories（2026-11-30）：scope 三层视图 + 筛选 + 分页 ----
+
+/// 浏览页每页条数（over-fetch 1 条判定下一页）。
+const BROWSE_LIMIT: u32 = 50;
+
+/// 三层命名空间视图：(ns 参数值, 展示名, scope 前缀段)。空 ns = 全部。
+/// 前缀段复用 M11 尾星语义（store 层 `substr(scope,1,窗宽) = 前缀`
+/// SQL 下推——M62 段列表同口径）。
+const BROWSE_VIEWS: [(&str, &str, Option<&str>); 4] = [
+    ("", "全部", None),
+    ("personal", "个人", Some("personal:*")),
+    ("project", "项目", Some("project:*")),
+    ("team", "团队", Some("team:*")),
+];
+
+/// 浏览页 query：`ns` 视图 + `type`/`status` 枚举筛选 + `offset` 分页。
+#[derive(Deserialize)]
+struct MemBrowseQuery {
+    ns: Option<String>,
+    r#type: Option<String>,
+    status: Option<String>,
+    offset: Option<u32>,
+}
+
+/// 浏览页链接构造：保持视图/筛选参数，翻页换 offset（空参数集省略 `?`）。
+fn browse_href(ns: &str, type_: Option<&str>, status: Option<&str>, offset: u32) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !ns.is_empty() {
+        parts.push(format!("ns={ns}"));
+    }
+    if let Some(t) = type_ {
+        parts.push(format!("type={t}"));
+    }
+    if let Some(s) = status {
+        parts.push(format!("status={s}"));
+    }
+    if offset > 0 {
+        parts.push(format!("offset={offset}"));
+    }
+    if parts.is_empty() {
+        "/memories".to_string()
+    } else {
+        format!("/memories?{}", parts.join("&"))
+    }
+}
+
+/// GET /memories：记忆浏览页（读页）。门与数据面同 REST `/api/memories`
+/// 跨库列表口径：guard 行级可见谓词（普通用户只见可见行，超管/无鉴权
+/// 全可见）SQL 下推；视图只是 scope 前缀筛选（不触发 REST 的 reader 门
+/// ——谓词已保证安全，视图不缩小权限面）。
+async fn memories_page(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<MemBrowseQuery>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    // 视图白名单：ns 非法值 400（页内链接生成，正常流量不触）
+    let ns = p.ns.as_deref().unwrap_or("");
+    let view_sel = match BROWSE_VIEWS.iter().find(|(k, _, _)| *k == ns) {
+        Some(v) => *v,
+        None => {
+            return ui_bad_request(&format!(
+                "未知视图 ns={ns:?}（合法：personal / project / team / 空=全部）"
+            ));
+        }
+    };
+    let type_ = match p.r#type.as_deref() {
+        None | Some("") => None,
+        Some(s) => match MemoryType::from_str(s) {
+            Ok(t) => Some(t),
+            Err(e) => return ui_bad_request(&e.to_string()),
+        },
+    };
+    let status = match p.status.as_deref() {
+        None | Some("") => None,
+        Some(s) => match MemoryStatus::from_str(s) {
+            Ok(s) => Some(s),
+            Err(e) => return ui_bad_request(&e.to_string()),
+        },
+    };
+    let offset = p.offset.unwrap_or(0);
+
+    let guard = match guard_of(&st, auth.clone()).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let view = guard.scope_view();
+    let scope_list: Option<Vec<String>> = view_sel.2.map(|s| vec![s.to_string()]);
+    let type_list = type_.map(|t| vec![t]);
+    let mems = match st
+        .lt
+        .store
+        .list_memories_ranged(
+            type_list.as_deref(),
+            status.as_ref(),
+            scope_list.as_deref(),
+            None,
+            None,
+            view.as_ref(),
+            None,
+            true, // exclude_expired：同 REST /api/memories 缺省（TTL 过期行隐身）
+            BROWSE_LIMIT + 1,
+            offset,
+        )
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let has_next = mems.len() > BROWSE_LIMIT as usize;
+    let rows: &[Memory] = if has_next {
+        &mems[..BROWSE_LIMIT as usize]
+    } else {
+        &mems[..]
+    };
+
+    // 视图胶囊：当前视图 accent 实底，切换链接保持 type/status 筛选
+    // （筛选值取原始 query 串——from_str 已验合法，且免枚举所有权纠缠）
+    let type_val = p.r#type.as_deref().filter(|s| !s.is_empty());
+    let status_val = p.status.as_deref().filter(|s| !s.is_empty());
+    let mut views_html = String::from("<div class=\"views\">");
+    for (k, label, _) in BROWSE_VIEWS {
+        let cur = k == view_sel.0;
+        views_html.push_str(&format!(
+            "<a{} href=\"{}\">{}</a>",
+            if cur { " class=\"cur\"" } else { "" },
+            browse_href(k, type_val, status_val, 0),
+            label
+        ));
+    }
+    views_html.push_str("</div>");
+
+    // 筛选表单：枚举下拉 + 隐藏视图字段（GET 提交保持 ns）
+    let opts = |sel: Option<&str>, all: &str, pairs: &[(&str, &str)]| -> String {
+        let mut out = String::from("<option value=\"\">");
+        out.push_str(all);
+        out.push_str("</option>");
+        for (v, name) in pairs {
+            let selected = if sel == Some(*v) { " selected" } else { "" };
+            out.push_str(&format!("<option value=\"{v}\"{selected}>{name}</option>"));
+        }
+        out
+    };
+    let type_opts = opts(
+        type_val,
+        "全部类型",
+        &[
+            ("episodic", "episodic"),
+            ("semantic", "semantic"),
+            ("procedural", "procedural"),
+            ("feedback", "feedback"),
+            ("user", "user"),
+        ],
+    );
+    let status_opts = opts(
+        status_val,
+        "全部状态",
+        &[
+            ("active", "active"),
+            ("pending", "pending"),
+            ("conflict", "conflict"),
+            ("archived", "archived"),
+        ],
+    );
+    let hidden_ns = if view_sel.0.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<input type=\"hidden\" name=\"ns\" value=\"{}\">",
+            view_sel.0
+        )
+    };
+    let filter_html = format!(
+        "<form class=\"browse-filter\" method=\"get\" action=\"/memories\">{hidden_ns}\n\
+         <label>类型 <select name=\"type\">{type_opts}</select></label>\n\
+         <label>状态 <select name=\"status\">{status_opts}</select></label>\n\
+         <button type=\"submit\" class=\"primary\">筛选</button></form>"
+    );
+
+    // 列表：标题链接详情（title 缺省回落 body 截断），行 hover 走全局样式
+    let list_html = if rows.is_empty() {
+        String::from("<p class=\"meta\">该视图暂无记忆。</p>")
+    } else {
+        let mut t = String::from(
+            "<table class=\"fields\">\n<tr><th>标题</th><th>type</th><th>scope</th>\
+             <th>status</th><th>modified_at</th></tr>\n",
+        );
+        for m in rows {
+            let label = m
+                .title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| truncate_chars(s, 40))
+                .unwrap_or_else(|| truncate_chars(&m.body, 40));
+            let at = m.modified_at.get(..19).unwrap_or(&m.modified_at);
+            t.push_str(&format!(
+                "<tr><td><a href=\"/memories/{}\">{}</a></td><td>{}</td>\
+                 <td><code>{}</code></td><td>{}</td><td>{}</td></tr>\n",
+                urlencode(&m.id),
+                html_escape(&label),
+                m.type_.as_str(),
+                html_escape(&m.scope),
+                m.status.as_str(),
+                html_escape(at),
+            ));
+        }
+        t.push_str("</table>");
+        t
+    };
+
+    // 分页条：over-fetch 1 条判下一页；空窗（offset 越界）给回落提示
+    let mut pager_html = String::from("<div class=\"pager\">");
+    if offset > 0 {
+        pager_html.push_str(&format!(
+            "<a href=\"{}\">← 上一页</a>",
+            browse_href(
+                view_sel.0,
+                type_val,
+                status_val,
+                offset.saturating_sub(BROWSE_LIMIT)
+            )
+        ));
+    }
+    if has_next {
+        pager_html.push_str(&format!(
+            "<a href=\"{}\">下一页 →</a>",
+            browse_href(view_sel.0, type_val, status_val, offset + BROWSE_LIMIT)
+        ));
+    }
+    if rows.is_empty() {
+        if offset > 0 {
+            pager_html.push_str("<span class=\"meta\">已超出末页。</span>");
+        }
+    } else {
+        pager_html.push_str(&format!(
+            "<span class=\"meta\">第 {}–{} 条</span>",
+            offset + 1,
+            offset + rows.len() as u32
+        ));
+    }
+    pager_html.push_str("</div>");
+
+    let body = format!("<h1>记忆</h1>\n{views_html}\n{filter_html}\n{list_html}\n{pager_html}\n");
+    Html(page_named(
+        "记忆 · 灵台",
+        "memories",
+        &body,
+        nav_admin_links(auth.as_deref()),
+    ))
+    .into_response()
+}
+
 /// HTML 转义：`& < > " '` 五个字符，其余原样。
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -223,6 +495,7 @@ nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; p
 /* 当前页高亮（body.page-X 纯 CSS 匹配，零 JS）。属性选择器统一单引号：
    双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
 body.page-home nav.top a[href='/']:not(.brand),
+body.page-memories nav.top a[href='/memories'],
 body.page-review nav.top a[href='/review'],
 body.page-stats nav.top a[href='/stats'],
 body.page-acl nav.top a[href='/acl'],
@@ -230,6 +503,15 @@ body.page-users nav.top a[href='/users'],
 body.page-tokens nav.top a[href='/users'],
 body.page-project-team nav.top a[href='/project-team'],
 body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
+/* 记忆浏览页：三层视图胶囊切换 + 筛选表单 + 分页条 */
+.views { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 1rem; font-size: .875rem; }
+.views a { color: var(--fg-muted); text-decoration: none; padding: .28rem .75rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-raised); }
+.views a:hover { color: var(--fg); background: var(--bg-inset); }
+.views a.cur { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+form.browse-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 0 0 1.25rem; }
+form.browse-filter label { display: inline-flex; align-items: center; gap: .35rem; font-size: .875rem; color: var(--fg-muted); }
+form.browse-filter button { padding: .35rem .75rem; }
+.pager { display: flex; align-items: center; gap: .9rem; margin: 1.25rem 0 0; font-size: .875rem; }
 /* 主区：阅读页适中行宽，数据密集页宽容器（main.wide） */
 main { display: block; max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
 main.wide { max-width: 76rem; }
@@ -297,7 +579,15 @@ pub(crate) fn page(title: &str, body: &str) -> String {
 fn wide_page(name: &str) -> bool {
     matches!(
         name,
-        "review" | "stats" | "acl" | "users" | "tokens" | "project-team" | "teams" | "graph"
+        "review"
+            | "stats"
+            | "acl"
+            | "users"
+            | "tokens"
+            | "project-team"
+            | "teams"
+            | "graph"
+            | "memories"
     )
 }
 
@@ -328,7 +618,7 @@ pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>{STYLE}\n</head>\n<body{body_class}>\n\
 <header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/\">灵台</a>\
-<a href=\"/\">搜索</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
+<a href=\"/\">搜索</a><a href=\"/memories\">记忆</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
 {main_open}\n{}\n</main>\n</body>\n</html>\n",
         html_escape(title),
         body

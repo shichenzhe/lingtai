@@ -543,6 +543,7 @@ nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; p
 /* 当前页高亮（body.page-X 纯 CSS 匹配，零 JS）。属性选择器统一单引号：
    双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
 body.page-home nav.top a[href='/']:not(.brand),
+body.page-memories nav.top a[href='/memories'],
 body.page-review nav.top a[href='/review'],
 body.page-stats nav.top a[href='/stats'],
 body.page-acl nav.top a[href='/acl'],
@@ -550,6 +551,15 @@ body.page-users nav.top a[href='/users'],
 body.page-tokens nav.top a[href='/users'],
 body.page-project-team nav.top a[href='/project-team'],
 body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
+/* 记忆浏览页：三层视图胶囊切换 + 筛选表单 + 分页条 */
+.views { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 1rem; font-size: .875rem; }
+.views a { color: var(--fg-muted); text-decoration: none; padding: .28rem .75rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-raised); }
+.views a:hover { color: var(--fg); background: var(--bg-inset); }
+.views a.cur { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+form.browse-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 0 0 1.25rem; }
+form.browse-filter label { display: inline-flex; align-items: center; gap: .35rem; font-size: .875rem; color: var(--fg-muted); }
+form.browse-filter button { padding: .35rem .75rem; }
+.pager { display: flex; align-items: center; gap: .9rem; margin: 1.25rem 0 0; font-size: .875rem; }
 /* 主区：阅读页适中行宽，数据密集页宽容器（main.wide） */
 main { display: block; max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
 main.wide { max-width: 76rem; }
@@ -607,7 +617,7 @@ svg .nodes g:hover rect { stroke: var(--accent); }
 </style>
 </head>
 <body>
-<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/review">审核队列</a><a href="/stats">统计</a></nav></header>
+<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/memories">记忆</a><a href="/review">审核队列</a><a href="/stats">统计</a></nav></header>
 <main>
 <h1>登录 · 灵台</h1>
 <p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>
