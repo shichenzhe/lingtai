@@ -1438,6 +1438,20 @@ impl ServerHandler for MemServer {
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
         std::borrow::Cow::Borrowed(&[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_06_18])
     }
+
+    // M94-T4：subscriptions/listen filter 协商——只接受能力面实际广告的
+    // 订阅类型（supported_by 交 capabilities 裁剪；框架再对 requested 与
+    // 广告面求交）。当前能力面仅 tools 且无 list_changed → accepted
+    // filter 恒空集（诚实不虚诺，ack 里不承诺任何类别）；M95 技能资源化
+    // 点亮 resources 能力后此处自动放行对应类别，无需再改。listen 用框架
+    // 缺省（等 cancelled——M95 换事件循环；能力面无可映射的协议通知，
+    // 循环体无可发之物，YAGNI）。
+    fn accepted_subscription_filter(
+        &self,
+        requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(requested.supported_by(&self.get_info().capabilities))
+    }
 }
 
 #[cfg(test)]

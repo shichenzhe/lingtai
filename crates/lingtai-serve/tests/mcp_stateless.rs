@@ -384,6 +384,11 @@ async fn stateless_rpc(
 
 /// 响应 → JSON-RPC 消息（stateless 简单请求在 json_response=false 缺省下
 /// 走 SSE 体；兼容直接 JSON 体——两种都收，取首个含 result/error 的）。
+///
+/// R-M94-T2-3 加固：原 `find_map(可解析).filter(含 result/error)` 形态在
+/// notification 前置的 SSE 流上会误 panic——首个 data 行是通知（无
+/// result/error）则整个 Option 为 None。改 `mcp_identity.rs::sse_rpc_json`
+/// 同款形态：`.map(解析).find(含 result/error)` 逐行跳过非响应行。
 async fn rpc_message(resp: axum::http::Response<Body>) -> serde_json::Value {
     let text = text_body(resp).await;
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -391,9 +396,45 @@ async fn rpc_message(resp: axum::http::Response<Body>) -> serde_json::Value {
     }
     text.lines()
         .filter_map(|l| l.strip_prefix("data: "))
-        .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v.get("result").is_some() || v.get("error").is_some())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
         .unwrap_or_else(|| panic!("响应应含 JSON-RPC 消息：{text}"))
+}
+
+/// 读 SSE 流直到谓词命中或帧数耗尽（订阅流长开，不可读到底）。
+///
+/// 帧读逐帧加 10s 超时——谓词永不命中且服务端不发不关时测试不得悬挂
+/// （帧数 32 只限轮次，单帧 await 本身无界）。
+async fn read_stream_until(
+    resp: axum::http::Response<Body>,
+    mut pred: impl FnMut(&str) -> bool,
+) -> String {
+    use http_body_util::BodyExt;
+    let mut body = resp.into_body();
+    let mut acc = String::new();
+    for _ in 0..32 {
+        let frame = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            BodyExt::frame(&mut body),
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(_) => break,
+        };
+        match frame {
+            Some(Ok(frame)) => {
+                if let Ok(chunk) = frame.into_data() {
+                    acc.push_str(&String::from_utf8_lossy(&chunk));
+                    if pred(&acc) {
+                        return acc;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    acc
 }
 
 // ---- 1. stateless 身份链贯穿：钳制与 legacy session 同语义 ----
@@ -523,5 +564,57 @@ async fn plain_post_without_meta_keeps_legacy_semantics() {
     assert!(
         !text.contains("\"tools\""),
         "裸 POST 不得被 stateless 路径吞掉成功应答：{text}"
+    );
+}
+
+// ---- 4. subscriptions/listen：filter 协商 + 生命周期（M94-T4）----
+
+/// subscriptions/listen 端点生命周期：建立 → ack（wire 方法
+/// `notifications/subscriptions/acknowledged`，subscriptionId 在其 _meta，
+/// params 形状 = `{ "notifications": SubscriptionFilter }`——rmcp 3.12
+/// model.rs:2475/2641 实证）→ 客户端断连 → 服务端 listen 优雅退出（默认
+/// 实现等 cancelled）。M94 能力面未广告 list_changed，accepted filter
+/// 为空——诚实不虚诺（toolsListChanged/resourcesListChanged 均不承诺）。
+///
+/// 鉴权与 discover 臂同基线：/mcp 恒要求凭证（auth_mw 无豁免，oauth 在
+/// 场时无凭证 401 挑战）——超管 token 呈递（brief 原稿 auth=None 会撞
+/// 401 挑战，按文件既有形态适配）。
+#[tokio::test]
+async fn subscriptions_listen_establishes_and_acks() {
+    let fx = authed_fixture("default");
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "subscriptions/listen",
+        serde_json::json!({
+            "notifications": {
+                "toolsListChanged": true,
+                "resourcesListChanged": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let acc = read_stream_until(resp, |s| {
+        s.contains("notifications/subscriptions/acknowledged")
+    })
+    .await;
+    assert!(
+        acc.contains("notifications/subscriptions/acknowledged"),
+        "SSE 体应含 ack 通知：{acc}"
+    );
+    // ack 携带 subscriptionId（协议要求，位于通知 _meta）
+    assert!(
+        acc.contains("subscriptionId"),
+        "ack 应带 subscriptionId：{acc}"
+    );
+    // 诚实性锁：能力面未广告 list_changed → accepted filter 两类均不承诺
+    assert!(
+        !acc.contains("\"toolsListChanged\":true"),
+        "accepted filter 不得虚诺 toolsListChanged：{acc}"
+    );
+    assert!(
+        !acc.contains("\"resourcesListChanged\":true"),
+        "accepted filter 不得虚诺 resourcesListChanged：{acc}"
     );
 }
