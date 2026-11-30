@@ -1,8 +1,13 @@
 //! RestBackend 集成测试（TDD Step 1）：wiremock 模拟 lingtai-serve 的 `/api`
 //! 契约，锁定 URL/方法/查询参数与 404→None、5xx→Err 的错误约定。
 
-use lingtai_core::model::ProposalPatch;
-use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryBackend, RestBackend};
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
+use lingtai_mcp::{
+    AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, RestBackend, render_skill_md,
+};
 use wiremock::matchers::{self, body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -170,8 +175,6 @@ async fn rest_backend_capture_and_index() {
 }
 
 // ---- M31（spec §A4-2/A4-3）：mem_source 指针回溯 + mem_get sources_readable ----
-
-use std::sync::Arc;
 
 use lingtai_mcp::MemServer;
 use rmcp::ServiceExt;
@@ -1873,4 +1876,65 @@ async fn rest_backend_list_skills_forwards_without_scope() {
     let got = b.list_skills(None, 50).await.unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].id, "01C");
+}
+
+// ---- M95：rest 形态 skills 同源锚（Skill 构造面与 wire 等价由 smoke_stdio
+// 网关往返补足——本文件是 backend 层测试，无 rmcp wire）----
+
+/// rest 面播种 active procedural（wiremock 中继既有 /api/memories；mock 体
+/// = direct 面真库行的 DTO 序列化——serve `to_dto` 产出同型 `MemoryDto`，
+/// wire 形状一致）→ `backend.list_skills` 返回经 wire 反序列化的 DTO →
+/// `render_skill_md` 产出与 direct 面（同库直取）逐字节一致。三消费通道
+/// （gen 落盘 / skill_read 工具 / M95 skills 面）渲染单源 `render_skill_md`
+/// 在此锚定 rest 形态分支：wire 序列化往返不改变渲染输入。
+#[tokio::test]
+async fn rest_backend_skill_render_matches_direct_face() {
+    // direct 面：真 core 播种 active procedural（id 服务端生成——mock 体由
+    // 该行 DTO 序列化而来，id/modified_at 天然对齐）
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let direct = DirectBackend::with_defaults(lt.clone());
+    lt.add(NewMemory {
+        type_: MemoryType::Procedural,
+        scope: "personal:default".into(),
+        title: Some("发布检查单".into()),
+        body: "发布前跑 lingtai export 校验".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec!["release".into()],
+        sources: vec![],
+        expires_at: None,
+    })
+    .await
+    .unwrap();
+    let direct_dtos = direct.list_skills(None, 200).await.unwrap();
+    assert_eq!(direct_dtos.len(), 1, "direct 面恰一条 active procedural");
+
+    // rest 面：中继既有 /api/memories（过滤语义在服务端，DTO 透传不重判）
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            serde_json::to_value(&direct_dtos[0]).unwrap()
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let rest_dtos = b.list_skills(None, 200).await.unwrap();
+
+    // 同源锚：rest 面 wire 反序列化 DTO 渲染 == direct 面同库行渲染（逐字节）
+    assert_eq!(rest_dtos.len(), 1);
+    assert_eq!(rest_dtos[0], direct_dtos[0], "wire 往返 DTO 零漂移");
+    assert_eq!(
+        render_skill_md(&rest_dtos[0]),
+        render_skill_md(&direct_dtos[0]),
+        "rest 面 skills 渲染与 direct 面逐字节一致"
+    );
 }

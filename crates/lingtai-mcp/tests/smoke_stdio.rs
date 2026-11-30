@@ -3,14 +3,19 @@
 //! M31 起：mem_get 附 sources_readable 键（§A4-3）+ mem_source 五件套在列（§A4-2）。
 //! M51 起：mem_edit / mem_deprecate 提案两件在列。
 //! M52 起：mem_feedback 检索反馈信号在列；M92 起：skill_list/skill_read
-//! 在列（十件套）。
+//! 在列（十件套）。M95 起：skills 供给面 stdio 网关往返（RestBackend 中继
+//! 既有 /api/memories——`lingtai local` 形态）。
 
 use std::sync::Arc;
 
 use lingtai_core::Lingtai;
-use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_mcp::{DirectBackend, MemServer, MemoryDto, RestBackend, render_skill_md};
 use rmcp::ServiceExt;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{
+    CallToolRequestParams, ReadResourceRequestParams, ResourceContents, SkillResources,
+};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // M94-T1：rmcp 3.12 CallToolRequestParams #[non_exhaustive] → 构造器
 // new().with_arguments()，args 助手随之去 Option 壳（断言零改动）
@@ -724,5 +729,106 @@ async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
 
     client.cancel().await?;
     server_handle.await??;
+    Ok(())
+}
+
+// ---- M95：skills 供给面 stdio 网关往返（RestBackend 中继既有 /api/memories）----
+
+/// stdio 网关形态（`lingtai local` 同构）：MemServer 挂 RestBackend（真
+/// HTTP 中继既有 /api/memories——网关零新协议转发面）经 duplex 字节流（与
+/// stdio 同构）真分发：rmcp 3.12 client 侧 `list_skills`（server capability
+/// 广告 skills 才发——`peer_info.capabilities.supports_skills()` 门）+
+/// `resources/read`（stdio 无 HTTP 头面，SEP-2243 不涉）。同源锚：wire 上的
+/// SKILL.md 字节与 wire 面 DTO（mock 体）经单源 `render_skill_md` 渲染逐字节
+/// 一致——direct 形态由 direct.rs 背书、stateless HTTP 形态由
+/// mcp_stateless.rs 背书（三形态等价证据链）。
+#[tokio::test]
+async fn skills_list_and_read_resource_over_stdio_gateway() -> anyhow::Result<()> {
+    let id = "01arz3ndektsv4rrffq69g5fav"; // 小写 ULID——skill_name_to_id 合法域 [a-z0-9]
+    let skill_json = serde_json::json!({
+        "id": id,
+        "type": "procedural",
+        "scope": "personal:default",
+        "title": "发布检查单",
+        "body": "发布前跑 lingtai export 校验",
+        "confidence": 0.8,
+        "status": "active",
+        "tags": [],
+        "sources": [],
+        "modified_at": "2026-11-29T00:00:00Z",
+    });
+    let server = MockServer::start().await;
+    // 两次消费（skills/list 与 resources/read 各拉一次供给面——同 URL 形状）
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("limit", "200"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([skill_json.clone()])),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let backend = Arc::new(RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    });
+    let gateway = MemServer::new(backend, "personal:hjx");
+
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        gateway.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    // 1) skills/list 网关往返：manifest 形态（frontmatter + sha256 digest）
+    let listed = client.list_skills(None).await?;
+    assert_eq!(listed.skills.len(), 1, "网关供给面恰一条：{listed:?}");
+    let s = &listed.skills[0];
+    let uri = format!("skill://lingtai-{id}/SKILL.md");
+    assert_eq!(s.uri, uri, "uri 单源形态 skill://lingtai-<id>/SKILL.md");
+    assert_eq!(
+        s.frontmatter.name,
+        format!("lingtai-{id}"),
+        "frontmatter.name 与 M92 命名同源"
+    );
+    assert_eq!(
+        s.frontmatter.description, "发布检查单",
+        "description = headline（title 优先）"
+    );
+    let SkillResources::Files(files) = &s.resources else {
+        panic!("供给面 manifest 应为 Files 形态：{:?}", s.resources);
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].uri, uri, "manifest 恰列自身 SKILL.md");
+    assert!(
+        files[0].digest.starts_with("sha256:") && files[0].digest.len() == 71,
+        "digest 应为 sha256:<64hex> 形态：{}",
+        files[0].digest
+    );
+
+    // 2) resources/read 网关往返：SKILL.md 字节与单源渲染器逐字节一致
+    let read = client
+        .read_resource(ReadResourceRequestParams::new(s.uri.clone()))
+        .await?;
+    assert_eq!(read.contents.len(), 1, "SKILL.md 单内容块");
+    let (rc_uri, rc_text) = match &read.contents[0] {
+        ResourceContents::TextResourceContents { uri, text, .. } => (uri.clone(), text.clone()),
+        other => panic!("SKILL.md 应为 text 内容块：{other:?}"),
+    };
+    assert_eq!(rc_uri, uri, "contents[0].uri 回显");
+    let dto: MemoryDto = serde_json::from_value(skill_json)?;
+    assert_eq!(
+        rc_text,
+        render_skill_md(&dto),
+        "stdio 网关 SKILL.md 与 render_skill_md 逐字节一致"
+    );
+
+    client.cancel().await?;
+    server_handle.await??;
+    server.verify().await;
     Ok(())
 }

@@ -46,6 +46,8 @@ const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
 /// 播种检索共用关键字（ASCII 词嵌中文正文，jieba 分词——与 mcp_identity
 /// 的 m76idnt 同形态）。
 const SEED_KW: &str = "m94stls";
+/// 超管直通臂播种共用关键字（与 SEED_KW 同形态）。
+const SUPER_KW: &str = "m95supr";
 
 /// 夹具：router + core 直插口（M95 skills 供给面播种用——`lt.add` 绕过
 /// pending 审批流直落 Active 行，M92 direct.rs 测试同款形态）+ 数据目录
@@ -893,5 +895,204 @@ async fn skills_supply_false_hides_capabilities() {
     assert!(
         !caps_json.contains("io.modelcontextprotocol/skills"),
         "skills_supply=false 不得广告 skills 扩展：{caps_json}"
+    );
+}
+
+// ---- 6. 终审必带两臂（R-M94-final）：wire 闸负路径 / stateless 超管直通 ----
+
+/// 终审必带（R-M94-final）：wire 闸负路径——缺 SEP-2243 `Mcp-Method` 头的
+/// POST → 400（3.12 头闸语义锁，防未来闸退化静默放行）。
+///
+/// 与 brief 草案的差异（记档）：body 携**完整 stateless 信号**（
+/// `_meta.protocolVersion` + `clientCapabilities`，沿 `stateless_rpc` 夹具
+/// 形态）。草案裸 body（无 `_meta`）会在更早的 `_meta` 必填闸
+/// （rmcp `validate_request_protocol_version_meta`——头面声明
+/// 2026-07-28 而请求缺 `_meta` → invalid_params/400）被拒——同样 400 但锁
+/// 的是另一道闸；携信号后唯一失败点即 SEP-2243 头闸，断言才真正落在 rmcp
+/// 3.12 `validate_standard_headers` 的 "missing required Mcp-Method header"
+/// （header_mismatch，-32020）上。附错误码断言防「别的闸顶替」假绿。
+#[tokio::test]
+async fn stateless_post_without_mcp_method_header_is_400() {
+    let fx = authed_fixture("default");
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": { "tools": {} }
+            }
+        }
+    })
+    .to_string();
+    let resp = req(
+        &fx.app,
+        "POST",
+        "/mcp",
+        &[
+            ("content-type".to_string(), "application/json".to_string()),
+            (
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
+            ("mcp-protocol-version".to_string(), "2026-07-28".to_string()),
+            ("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}")),
+        ], // 故意不带 mcp-method / mcp-name（tools/list 不要求后者）
+        &body,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let msg = json_body(resp).await;
+    assert_eq!(
+        msg["error"]["code"],
+        serde_json::json!(-32020),
+        "应报 header_mismatch（SEP-2243 Mcp-Method 头闸）：{msg}"
+    );
+    assert!(
+        msg["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Mcp-Method"),
+        "错误文案锚定缺 Mcp-Method 头：{msg}"
+    );
+}
+
+/// 终审必带：stateless 超管直通——super Bearer 的 tools/call mem_search
+/// 全域自由（scope 不钳 personal:*——M76 双径自由路径 None 透传 = 无过滤
+/// 全库），与 legacy 面 `super_token_free`（mcp_identity.rs）同语义。
+#[tokio::test]
+async fn stateless_super_free_scope() {
+    let fx = authed_fixture("default");
+    let default_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        &format!("{SUPER_KW} 超管直通 personal:default 域播种样本正文"),
+        None,
+    )
+    .await;
+    let other_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:other",
+        &format!("{SUPER_KW} 超管直通 personal:other 域播种样本正文"),
+        None,
+    )
+    .await;
+
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "tools/call",
+        serde_json::json!({ "name": "mem_search", "arguments": { "query": SUPER_KW } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "超管 mem_search 应成功：{msg}");
+    let hits = tool_payload(&msg)["hits"].as_array().cloned().unwrap();
+    let hit_ids: Vec<&str> = hits.iter().filter_map(|h| h["id"].as_str()).collect();
+    assert!(
+        hit_ids.contains(&default_id.as_str()) && hit_ids.contains(&other_id.as_str()),
+        "超管命中须跨两域（scope 不钳 personal:*）：{hits:?}"
+    );
+    let scopes: Vec<&str> = hits.iter().filter_map(|h| h["scope"].as_str()).collect();
+    assert!(
+        scopes.contains(&"personal:default") && scopes.contains(&"personal:other"),
+        "两域 scope 都在命中面：{scopes:?}"
+    );
+}
+
+// ---- 7. skills/get 专设 wire（T1 审查 Minor-2 递延项随带落地）----
+
+/// skills/get 三臂：①正常臂——单条 Skill 条目回读（uri 回显 + frontmatter
+/// 与 skills/list 同源 + sha256 digest 形态）；②不在供给面（不在场 id）→
+/// -32602 invalid_params（rmcp get_skill 缺省语义同——不区分不泄漏在场性，
+/// in-band 错误 HTTP 200）；③skills_supply=false → capability 门 -32601
+/// （rmcp dispatch `validate_skills_capability` method_not_found——
+/// 2026-07-28 代际 METHOD_NOT_FOUND 映射 HTTP 404，与 skills/list 同门）。
+#[tokio::test]
+async fn skills_get_returns_entry_off_supply_and_hidden_capability() {
+    let fx = authed_fixture("default");
+    let id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "skills/get 回读样本：会话收尾先 export 再提交（m95get）",
+        None,
+    )
+    .await;
+    let uri = format!("skill://lingtai-{id}/SKILL.md");
+
+    // ① 正常臂：uri 回显 + frontmatter + digest 形态
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/get",
+        serde_json::json!({ "uri": uri }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "skills/get 应成功：{msg}");
+    let skill = &msg["result"]["skill"];
+    assert_eq!(
+        skill["uri"],
+        serde_json::json!(uri),
+        "dispatch 层校验返回 uri == 请求 uri（rmcp 3.12 get_skill 契约）"
+    );
+    assert_eq!(
+        skill["frontmatter"]["name"],
+        serde_json::json!(format!("lingtai-{id}")),
+        "frontmatter.name 与 skills/list 同源"
+    );
+    let digest = skill["resources"][0]["digest"]
+        .as_str()
+        .expect("resources[0].digest 应在场");
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 7 + 64,
+        "digest 应为 sha256:<64hex> 形态：{digest}"
+    );
+
+    // ② 不在供给面（不在场 id）→ -32602 invalid_params（in-band，HTTP 200）
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/get",
+        serde_json::json!({ "uri": "skill://lingtai-zz9x7q/SKILL.md" }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "invalid_params 是 in-band 错误（非 malformed-meta 形态）"
+    );
+    let msg = rpc_message(resp).await;
+    assert_eq!(
+        msg["error"]["code"],
+        serde_json::json!(-32602),
+        "不在供给面 → invalid_params：{msg}"
+    );
+
+    // ③ skills_supply=false → capability 门 -32601 / HTTP 404（2026-07-28
+    //    代际 method_not_found 映射；与 skills_supply_false_hides_capabilities
+    //    的 capability 隐藏面互证——没广告就不得回答）
+    let fxs = authed_fixture_supply("default", false);
+    let resp = stateless_rpc(
+        &fxs.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/get",
+        serde_json::json!({ "uri": uri }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "2026-07-28 代际 method_not_found 映射 404"
+    );
+    let msg = rpc_message(resp).await;
+    assert_eq!(
+        msg["error"]["code"],
+        serde_json::json!(-32601),
+        "capability 未广告 → method_not_found：{msg}"
     );
 }
