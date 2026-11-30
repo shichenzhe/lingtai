@@ -48,7 +48,9 @@ use lingtai_core::Lingtai;
 use lingtai_core::backend::{Event, Role, VersionRow, Visibility};
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_core::index::{MemFilter, SearchHit};
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory, TranscriptRecord};
+use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
+use lingtai_dream::encode::DEFAULT_OWNER;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -92,6 +94,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/teams/delete", post(ui_teams_delete))
         .route("/ui/teams/meta", post(ui_teams_meta))
         .route("/memories/{id}", get(detail))
+        // 2026-11-30 起 transcript 下钻页：从详情页 sources 的 `lt:t:`
+        // 指针进——双语义（指针解析/行 id 直读）与 REST 同口径，owner
+        // 恒取请求者身份（UI 不收 owner 参数）
+        .route("/transcripts/{id}", get(transcript_page))
         // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
         .route("/ui/memories/{id}/edit", post(ui_edit))
@@ -418,6 +424,182 @@ async fn memories_page(
     Html(page_named(
         "记忆 · 灵台",
         "memories",
+        &body,
+        nav_admin_links(auth.as_deref()),
+    ))
+    .into_response()
+}
+
+// ---- transcript 下钻页 /transcripts/{id}（2026-11-30）----
+//
+// 从详情页 sources 的 `lt:t:` 指针下钻会话原文。双语义与 REST
+// `GET /api/transcripts/{id}`（api.rs transcript_view）同口径：指针走
+// [`resolve_pointer`]（哈希门控），其余按行 id 直读。差异只有一处——
+// UI 不收 owner 参数：请求者身份即 owner（租户收口天然满足，指针路径
+// 的 REST 必带 owner 参数形态不复存在）。
+
+/// transcript 页行级守卫（REST 同款）：行 owner == 请求者，或活跃交接单
+/// 会话键命中（M46 窄放行）。不过 → 404 与无行同形（防探测）。
+async fn ui_transcript_granted(st: &Arc<AppState>, me: &str, row: &TranscriptRecord) -> bool {
+    row.owner == me
+        || crate::api::handoff_grants_transcript(st, me, &row.owner, &row.machine, &row.session_id)
+            .await
+}
+
+/// transcript 下钻 404 页：他人行 / 无行同文案同码（防探测语义与 REST
+/// `transcript_not_found` 对齐）。
+fn ui_transcript_not_found(id: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(page(
+            "未找到会话 · 灵台",
+            &format!(
+                "<h1>404 · 会话不存在</h1>\n<p class=\"meta\">指针或行 id \
+                 <code>{}</code> 无可达会话原文。</p>\n<p><a href=\"/\">← 返回搜索</a></p>",
+                html_escape(id)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// transcript 正文/占位渲染：purged → 「已过期清理」占位（M83 R-M83-2，
+/// content 已置空元数据留行保指针链）；missing → 200 页（R-M31-3 分层，
+/// 恒本人语义）；changed → 横幅如实标注「已非编码时原文」（spec A4-2，
+/// 不静默对照）。正文按 [`crate::api::clamp_transcript_max_chars`] 同款
+/// 钳制截断（truncated 时带 meta 标注）。
+fn ui_transcript_body(
+    kind: &str,
+    row: Option<&TranscriptRecord>,
+    pointer_hash: Option<&str>,
+) -> String {
+    let Some(row) = row else {
+        return "<h1>会话原文</h1>\n<p class=\"meta\">指针解析无对应行（可能已重捕获或清理）。</p>\n"
+            .to_string();
+    };
+    let purged = row.purged_at.is_some();
+    let banner = if purged {
+        format!(
+            "<p class=\"error\">此记录已过保留期清理（T0 原文已置空，元数据留行保指针链）；\
+             清理时刻 {}。</p>\n",
+            html_escape(row.purged_at.as_deref().unwrap_or("—"))
+        )
+    } else if kind == "changed" {
+        format!(
+            "<p class=\"error\">已非编码时原文：指针哈希 <code>{}</code> 与当前行内容不一致\
+             （行经重捕获/更新，展示当前行，不静默对照）。</p>\n",
+            html_escape(pointer_hash.unwrap_or("—"))
+        )
+    } else {
+        String::new()
+    };
+    let max = crate::api::clamp_transcript_max_chars(None);
+    let truncated = !purged && row.content.chars().count() > max;
+    let content_html = if purged {
+        String::new()
+    } else {
+        format!(
+            "<h2>原文</h2>\n<pre class=\"body\">{}</pre>\n",
+            html_escape(&truncate_chars(&row.content, max))
+        )
+    };
+    let trunc_meta = if truncated {
+        format!(
+            "<p class=\"meta\">内容超长，已截断至 {} 字符（完整原文经 REST \
+             <code>GET /api/transcripts/…</code> 调 max_chars 获取）。</p>\n",
+            max
+        )
+    } else {
+        String::new()
+    };
+    let status_label = if purged { "purged" } else { kind };
+    format!(
+        "<h1>会话原文</h1>\n{banner}\
+         <table class=\"fields\">\n\
+         <tr><th>id</th><td><code>{}</code></td></tr>\n\
+         <tr><th>status</th><td>{}</td></tr>\n\
+         <tr><th>owner</th><td>{}</td></tr>\n\
+         <tr><th>machine</th><td>{}</td></tr>\n\
+         <tr><th>project</th><td>{}</td></tr>\n\
+         <tr><th>session_id</th><td><code>{}</code></td></tr>\n\
+         <tr><th>agent</th><td>{}</td></tr>\n\
+         <tr><th>at</th><td>{}</td></tr>\n\
+         </table>\n{content_html}{trunc_meta}\
+         <p><a href=\"/\">← 返回搜索</a></p>",
+        html_escape(&row.id),
+        html_escape(status_label),
+        html_escape(&row.owner),
+        html_escape(&row.machine),
+        html_escape(&row.project),
+        html_escape(&row.session_id),
+        html_escape(&row.agent),
+        html_escape(&row.at),
+    )
+}
+
+/// GET /transcripts/{id}：会话原文查看页（零 JS 读页，阅读宽度）。
+/// `lt:t:` 指针路径 + 行 id 直读路径，双语义与 REST 同口径；行级守卫
+/// [`ui_transcript_granted`]。页面名 "transcript"（阅读宽度，无导航
+/// 主链接——下钻页）。
+async fn transcript_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    // 身份链 owner（REST transcript_view 同源：token 用户名；无鉴权 "default"）
+    let me = auth
+        .as_ref()
+        .map(|e| e.0.user.clone())
+        .unwrap_or_else(|| DEFAULT_OWNER.to_string());
+
+    let (kind, row, pointer_hash) = if id.starts_with("lt:t:") {
+        // 指针路径：ptr_owner 恒 = 请求者（UI 不收 owner 参数）
+        match resolve_pointer(&*st.lt.store, &id, &me).await {
+            Ok(PointerResolution::Exact(row)) => {
+                if ui_transcript_granted(&st, &me, &row).await {
+                    ("exact", Some(row), None)
+                } else {
+                    return ui_transcript_not_found(&id);
+                }
+            }
+            Ok(PointerResolution::Changed {
+                current,
+                pointer_hash,
+            }) => {
+                if ui_transcript_granted(&st, &me, &current).await {
+                    ("changed", Some(current), Some(pointer_hash))
+                } else {
+                    return ui_transcript_not_found(&id);
+                }
+            }
+            // 解析无行：端点可达内容缺席——200 missing（R-M31-3，本人语义）
+            Ok(PointerResolution::Missing) => ("missing", None, None),
+            Err(e) => return crate::api::error_response(e),
+        }
+    } else {
+        // 行 id 路径：直读 + 行 owner 门（M46 窄放行同款）
+        match st.lt.store.get_transcript(&id).await {
+            Ok(Some(row)) => {
+                if ui_transcript_granted(&st, &me, &row).await {
+                    ("exact", Some(row), None)
+                } else {
+                    return ui_transcript_not_found(&id);
+                }
+            }
+            Ok(None) => return ui_transcript_not_found(&id),
+            Err(e) => return crate::api::error_response(e),
+        }
+    };
+
+    let body = ui_transcript_body(kind, row.as_ref(), pointer_hash.as_deref());
+    let title = if kind == "missing" {
+        "会话原文（无行）· 灵台"
+    } else {
+        "会话原文 · 灵台"
+    };
+    Html(page_named(
+        title,
+        "transcript",
         &body,
         nav_admin_links(auth.as_deref()),
     ))
@@ -1405,7 +1587,25 @@ async fn detail_response(
     table.push_str(&row("confidence", format!("{}", m.confidence)));
     table.push_str(&row("status", html_escape(m.status.as_str())));
     table.push_str(&row("tags", html_escape(&m.tags.join(", "))));
-    table.push_str(&row("sources", html_escape(&m.sources.join(", "))));
+    // sources 链接化（2026-11-30）：`lt:t:` 指针 → transcript 下钻页
+    // 链接（其余指针族指向记忆原件，保持纯文本）
+    let sources_cell = m
+        .sources
+        .iter()
+        .map(|s| {
+            if s.starts_with("lt:t:") {
+                format!(
+                    "<a href=\"/transcripts/{}\">{}</a>",
+                    urlencode(s),
+                    html_escape(s)
+                )
+            } else {
+                html_escape(s)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    table.push_str(&row("sources", sources_cell));
     table.push_str(&row("created_at", html_escape(&m.created_at)));
     table.push_str(&row("modified_at", html_escape(&m.modified_at)));
     // M85-b（M93 T4）：TTL 指示——NULL = 永续 → `—`（em dash，沿令牌页

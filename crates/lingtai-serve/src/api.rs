@@ -2090,7 +2090,8 @@ async fn list_transcripts(
 const TRANSCRIPT_MAX_CHARS: usize = 24_000;
 
 /// `?max_chars=` 归一：缺省 24000，域 [1, 24000]（0 → 1、越顶 → 24000）。
-fn clamp_transcript_max_chars(raw: Option<usize>) -> usize {
+/// UI transcript 下钻页同款消费（pub(crate)，行为零变化）。
+pub(crate) fn clamp_transcript_max_chars(raw: Option<usize>) -> usize {
     raw.unwrap_or(TRANSCRIPT_MAX_CHARS)
         .clamp(1, TRANSCRIPT_MAX_CHARS)
 }
@@ -2194,8 +2195,9 @@ fn transcript_not_found(id: &str) -> Response {
 /// additive 例外（交接通道的判权原语——行 id 径与指针径同款消费）。
 /// store 查询失败（Err）→ warn + false：**按不放行处理**——安全面开孔
 /// 从窄，故障态宁可拒绝合法请求也不放行越权读（404 与无行同文案，不
-/// 泄漏故障成因）。
-async fn handoff_grants_transcript(
+/// 泄漏故障成因）。2026-11-30 起 UI transcript 下钻页同款消费
+/// （pub(crate) 放开，行为零变化）。
+pub(crate) async fn handoff_grants_transcript(
     st: &Arc<AppState>,
     me: &str,
     row_owner: &str,
