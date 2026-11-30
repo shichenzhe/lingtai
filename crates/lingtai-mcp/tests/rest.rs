@@ -1576,6 +1576,85 @@ async fn rest_search_relays_graph_hits_additive() {
     assert!(out.graph_hits.is_none(), "键缺席 → None（additive 不破旧）");
 }
 
+// ---- M91 T4（spec 2026-11-29 §1.2）：mem_search transcript_hits additive（rest 面中继）----
+
+/// rest 面 = REST `/api/search` 响应的 transcript_hits 键中继（graph_hits
+/// 同款）：服务端出键（渲染后 DTO——snippet 已是 `<past_conversation>`
+/// 框架文本）→ 透传；键缺席（disabled / 无匹配 / 旧版 serve）→ None，
+/// 序列化层无键（brief 原式断言——additive 不破既有 wire）。
+#[tokio::test]
+async fn rest_search_relays_transcript_hits_additive() {
+    let server = MockServer::start().await;
+    // 服务端带 transcript_hits（transcript_enabled + 有命中的 serve 形态；
+    // snippet 为渲染产物——框架标签 + 日期前缀 + 相对标注）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "蓝绿发布"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "hits": [dto_json("01TRANSCRANSCRANSCRANSCRANS0001")],
+            "transcript_hits": [{
+                "id": "01SEGTSEGTSEGTSEGTSEGTSEGTSEGTS1",
+                "session_id": "conv-42-w003",
+                "score": 0.0328,
+                "at": "2023-06-16T05:00:00Z",
+                "agent": "claude-code",
+                "project": "p",
+                "snippet": "<past_conversation index=\"1\">[16 June 2023 (Friday)] we discussed this yesterday [i.e. 15 June 2023]</past_conversation>"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 旧形态：无 transcript_hits 键（disabled / 无匹配 / 旧版 serve）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "nomatch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "hits": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    assert_eq!(out.hits.len(), 1);
+    let th = out.transcript_hits.as_ref().expect("服务端键中继");
+    assert_eq!(th.len(), 1);
+    // 结构化字段原值（DTO 不重渲染——rest 面纯中继）
+    assert_eq!(th[0].session_id, "conv-42-w003");
+    assert_eq!(th[0].at, "2023-06-16T05:00:00Z");
+    assert_eq!(th[0].agent, "claude-code");
+    assert_eq!(th[0].project, "p");
+    // snippet = 渲染产物直通（框架标签形态）
+    assert!(
+        th[0]
+            .snippet
+            .starts_with("<past_conversation index=\"1\">[16 June 2023 (Friday)]"),
+        "渲染产物直通：{}",
+        th[0].snippet
+    );
+    assert!(th[0].snippet.ends_with("</past_conversation>"));
+    assert!(th[0].adjacent.is_empty(), "服务端未随附邻段：键缺席中继");
+
+    // 键缺席 → None；序列化层无 transcript_hits 键（缺省部署 wire 零漂移）
+    let out = b.search("nomatch", None, None).await.unwrap();
+    assert!(out.hits.is_empty());
+    assert!(
+        out.transcript_hits.is_none(),
+        "键缺席 → None（additive 不破旧）"
+    );
+    let json = serde_json::to_value(&out).unwrap();
+    assert!(
+        json.get("transcript_hits").is_none(),
+        "disabled 形态实例序列化无键：{json}"
+    );
+    assert!(json.get("graph_hits").is_none(), "graph_hits 同款缺席");
+}
+
 // ---- M51：propose_edit/propose_deprecate 中继（wiremock 契约锁定） ----
 
 /// RestBackend 提案中继两端点：POST `/api/memories/{t}/edit-proposal` ←

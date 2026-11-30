@@ -25,7 +25,9 @@
 //! 写作 queries，实况优先）；gold 的 memory id 折算语料下标、subset
 //! 缺省 [`super::eval::SUBSET_DEFAULT`]、type_ 沿外部装载既有口径硬编码
 //! "episodic"、title 恒 None（原始轮次无自然标题）——与
-//! parse_dataset_file 的外部装载同构。
+//! parse_dataset_file 的外部装载同构。M91 T7 起 `OutMemory.at` 旁路
+//! 透传进 `Dataset.turns`（`at` + id 结构会话键，`--sow pipeline`
+//! 切段事实源；MemSeed 不动——memory 播种路径零感知）。
 
 mod convert;
 
@@ -34,7 +36,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use super::eval::{CaseSeed, Dataset, MemSeed, SUBSET_DEFAULT, parse_dataset_file};
+use super::eval::{
+    CaseSeed, Dataset, MemSeed, SUBSET_DEFAULT, TurnSeed, parse_dataset_file, turn_session_key,
+};
 use convert::OutDataset;
 
 /// 数据集格式（M58 `--dataset-format` 的取值域；auto 是探测过程不是格式
@@ -151,6 +155,15 @@ fn to_eval_dataset(out: OutDataset) -> Result<Dataset> {
         bail!("转换产物 queries 为空——检查输入是否为对应基准的原始 JSON");
     }
     let OutDataset { memories, queries } = out;
+    // M91 T7：轮级 origin 旁路提取（consumed 前快照——at 透传 + id 结构
+    // 会话键，`--sow pipeline` 切段事实源；memory 播种路径不消费）
+    let turns: Vec<TurnSeed> = memories
+        .iter()
+        .map(|m| TurnSeed {
+            at: m.at.clone(),
+            key: turn_session_key(&m.id),
+        })
+        .collect();
     // id → 语料下标（gold 折算锚；重复 id 会静默偏移映射，先行拒绝）
     let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(memories.len());
     for (i, m) in memories.iter().enumerate() {
@@ -203,7 +216,11 @@ fn to_eval_dataset(out: OutDataset) -> Result<Dataset> {
             tags: m.tags,
         })
         .collect();
-    Ok(Dataset { memories, cases })
+    Ok(Dataset {
+        turns,
+        memories,
+        cases,
+    })
 }
 
 #[cfg(test)]
@@ -365,6 +382,7 @@ mod tests {
                 id: "q_1-s3-t1".to_string(),
                 body: "[2024-01-02] user: I made mushroom risotto tonight.".to_string(),
                 tags: vec!["longmemeval".to_string(), "session-3".to_string()],
+                at: Some("2024-01-02".to_string()),
             }
         );
         // q_1 gold = 轮级 has_answer:true 恰一轮（q_1-s5-t2），非整会话；
@@ -654,6 +672,7 @@ mod tests {
                 id: "m1".to_string(),
                 body: "正文".to_string(),
                 tags: vec![],
+                at: None,
             }
         }
         fn query(gold: Vec<String>) -> OutQuery {
@@ -762,5 +781,54 @@ mod tests {
         std::fs::write(&p3, format!("{{\"samples\":{}}}", LOCOMO_MINI)).unwrap();
         let via_load3 = load_dataset_file(&p3, DatasetFormat::Locomo).unwrap();
         assert_eq!(via_load3, via_load2);
+    }
+
+    /// M91 T7：`OutMemory.at` 透传三态——LOCOMO 轮 `timestamp` 原串
+    ///（无时区形态原样，eval 侧归一）、LME 会话级 `haystack_dates` 按可
+    /// 得性（null → None **不造**）、终映射 `Dataset.turns` 的 at + id
+    /// 结构会话键（`<conv>-s<n>-t<m>` 剥两段后缀）。
+    #[test]
+    fn at_passthrough_locomo_timestamp_lme_dates_and_turn_keys() {
+        // LOCOMO：轮 timestamp 原串透传；缺 timestamp → None
+        let raw = serde_json::to_string(&serde_json::json!([{
+          "sample_id": "conv-ts",
+          "conversation": {
+            "session_1": [
+              {"dia_id": "D1:1", "speaker": "A", "text": "第一轮", "timestamp": "2024-04-20T00:12:00"},
+              {"dia_id": "D1:2", "speaker": "B", "text": "第二轮"}
+            ]
+          },
+          "qa": [{"question": "q", "answer": "a", "evidence": ["D1:1"]}]
+        }]))
+        .unwrap();
+        let (out, _) = convert_locomo(&raw).unwrap();
+        assert_eq!(out.memories[0].at.as_deref(), Some("2024-04-20T00:12:00"));
+        assert_eq!(out.memories[1].at, None, "缺 timestamp → None 不造");
+        // 终映射：turns.at 透传 + 会话键 = conv 前缀（id 剥 -s1-t1 两段）
+        let ds = to_eval_dataset(out).unwrap();
+        assert_eq!(ds.turns[0].at.as_deref(), Some("2024-04-20T00:12:00"));
+        assert_eq!(ds.turns[0].key, "conv-ts");
+        assert_eq!(ds.turns[1].key, "conv-ts");
+
+        // LME：会话级 haystack_dates 按可得性（Some 态已在 LME_MINI 用例
+        // 锁过）；null → None
+        let raw2 = serde_json::to_string(&serde_json::json!([
+          {"question_id": "q_x", "question_type": "multi-session",
+           "question": "q", "answer": "a",
+           "haystack_session_ids": [1, 2],
+           "haystack_dates": ["2024-01-02", null],
+           "haystack_sessions": [
+             [{"role": "user", "content": "证据轮", "has_answer": true}],
+             [{"role": "user", "content": "无日期轮"}]
+           ],
+           "answer_session_ids": []}
+        ]))
+        .unwrap();
+        let (out2, _) = convert_longmemeval(&raw2).unwrap();
+        assert_eq!(out2.memories[0].at.as_deref(), Some("2024-01-02"));
+        assert_eq!(out2.memories[1].at, None, "null 日期 → None 不造");
+        let ds2 = to_eval_dataset(out2).unwrap();
+        assert_eq!(ds2.turns[0].key, "q_x", "LME 会话键 = 实例前缀");
+        assert_eq!(ds2.turns[1].key, "q_x");
     }
 }

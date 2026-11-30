@@ -33,7 +33,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 |---|---|
 | Crate | 6 个（`core` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
 | 核心表 | 19 张（migrations v1..v22；向量存储与 PG 侧 bm25 索引在核心表外） |
-| REST | 58 个 route 项（70 个 method handler） |
+| REST | 58 个 route 项（71 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
 | MCP | 10 个工具（wire 冻结） |
 | CLI | 19 个顶层子命令（`config` 另含 3 个子命令） |
@@ -629,7 +629,7 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 
 ## 6. 检索（怎么读）
 
-读有一个核心管线加两个派生消费面：§6.1 走混合管线，§6.2 给参数缺省与校准结论，§6.3 是时间过滤；§6.4（L0 滚动摘要）与 §6.5（gen 生成物）是 Agent 客户端真正消费的读面。
+读有一个核心管线加两个派生消费面：§6.1 走混合管线，§6.2 给参数缺省与校准结论，§6.3 是时间过滤；§6.4（L0 滚动摘要）与 §6.5（gen 生成物）是 Agent 客户端真正消费的读面；§6.6 讲 transcript 检索通道（M91）——原始会话层自有的混合检索，缺省关。
 
 ![混合检索管线](images/retrieval-pipeline.zh-CN.svg)
 
@@ -707,6 +707,11 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 | `hybrid_recall` | `30` | 两路召回槽位 recall |
 | `query_rewrite` | `false` | LLM 查询改写开关 |
 | `query_rewrite_roads` | `"bm25"` | 改写产物作用的路（bm25 / both） |
+| `transcript_enabled` | `false` | transcript 检索通道总开关（M91——§6.6；关 = 通道、additive `transcript_hits` 块与四机制整体缺席） |
+| `session_weight` | `0.5` | transcript 通道内会话级两级重排权重 w（0 = 关；负/NaN 钳 0） |
+| `transcript_top_k` | `20` | transcript 通道自有召回/返回窗（0 钳 1；受 200 上限钳制） |
+| `transcript_budget_tokens` | `16000` | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁 |
+| `adjacent_w` | `0` | 邻段扩展窗（±w 邻段随附不占 top_k 名额；0 = 关） |
 | `[search.type_weights]` | 无子表 | 类型权重 w_type（无子表 = 全 1 恒等） |
 
 校准结论（synth-zh-100 / seed 42 实测 + LOCOMO 公共基准实验，README 调优指南有全表）：
@@ -752,6 +757,17 @@ CLI gen 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通�
 - **finetune-data**（嵌入选型数据管线）：`lingtai gen --target finetune-data` 从 active 记忆导出 FlagEmbedding 格式训练 JSONL（LLM 生成查询经 `LINGTAI_FINETUNE_CHAT_TOML` + 检索挖掘 hard negatives）；训练本体外部——配方见 [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)。
 - **零漂移硬断言**：无活跃单时 agents-md 输出逐字节不变；gen 参数缺省时既有行为逐字节不变（冻结兼容门槛）。
 - 拉取有 LIST_LIMIT 上限，命中出 stderr 截断警告（不阻塞）。无缓存失效问题：agents-md 实时生成，gen_cache 仅 L0。
+
+### 6.6 transcript 检索通道（M91）
+
+原始会话层升为**一等可检索公民**（Zep episode / Letta conversation 脉络）——与记忆面、实体图谱并列的第三检索面，缺省关（`[search] transcript_enabled = false`，零漂移）：
+
+- **检索单位 = ingest 段**（`-wNNN`，30 分钟/20 条消息窗）。段正文双后端各持混合索引：sqlite（tantivy + sqlite-vec）/ PG（pg_search + pgvector）；写入走 capture 单点（`index_transcript` / `deindex_transcript`——轮换、M83 保留清理、M56 抹除三联动同步；索引是可重建缓存）。`untrusted` 段（R-M91-3）与 docs 键域 `-pNNN`（R-M91-7）默认不进索引。
+- **通道内独立融合**：transcript 通道自身 BM25 + 向量两路 RRF（k=60 缺省）+ 会话级两级重排——会话得分 = 会话内融合分最高的前 `min(5, 段数)` 段之和，每段再加 `session_weight / (60 + 会话排名)`；会话键取 `session_id` 原生字段剥 `-wNNN` 后缀，**非指针回溯**。**不与 memory 通道做跨层 RRF**（§7.6 负读数的一般化：第三路污染排序）。
+- **包络不融合**：`/api/search` 与 `mem_search` 把 `transcript_hits` 作为独立上下文块排在 `hits` 之后——自带 `transcript_top_k`（缺省 20）与 token 预算（`transcript_budget_tokens`，缺省 16k，超预算尾部裁段、首段保底；裁剪先丢邻段）。存储错丢块 fail-open（M47 graph_hits 先例）。
+- **四机制**（AML 消融背书，缺省关/中性）：会话级两级重排（`session_weight`，通道内缺省 0.5）、日期标注（自然日期前缀 + 相对表达标注，确定性规则——`timeannot` 单点）、邻段扩展（`adjacent_w`，±w 邻段随附不占 top_k 名额）、框架标签（`<past_conversation index="k">` 包裹——对消费模型兼有注入防护红利）。消融读数与缺省去留裁定：testing.md §2.1 的 M91 块。
+- **双层按需机制（R-M91-2）**：服务端瀑布（「提炼层命中不足再查原文层」）否决——充分性判定不可靠（starwingMem 同场景 LLM 充分性判定的 72%/64% 假阴性一手证据），且高置信不完整的 silent miss 恰不触发降级。落地形态 = 服务端**并列返回 + 分层排序 + 独立预算**，叠加 agent 侧**指针下钻**（`mem_search` → `mem_source` 走 `lt:t:` 指针族，MemGPT/ReFind 脉络）——两者记为一个互补的双层按需机制。
+- 写面：`POST /api/transcripts`（api.md §1.4）是 additive 的 REST 写入口（eval 管线/自举形态）；owner 由身份解析强制，不可客户端声明。
 
 ## 7. 提炼与演化（怎么长）
 

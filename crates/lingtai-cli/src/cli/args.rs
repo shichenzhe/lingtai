@@ -338,6 +338,16 @@ pub enum Command {
         /// 检索打分（r@k/MRR）不受影响
         #[arg(long)]
         qa_context_top: Option<usize>,
+        /// 播种形态（M91 T7）：memory = 缺省现行（MemSeed 经 REST add 直灌
+        /// 待审记忆，打分走 hits——既有行为零漂移）；pipeline = 管线化播种
+        ///（eval 侧切段 → POST /api/transcripts 段直写，打分走 additive
+        /// transcript_hits 的段 gold——covers[段] ∩ case.gold 非空，QA 上下
+        /// 在 hits 后并入渲染 snippet）。三臂消融（T/D/H）= 本旗标 +
+        /// LINGTAI_EVAL_EXTRA_TOML 差异（[search] transcript_enabled /
+        /// [llm.chat]），无新旗标组；--sow pipeline 下 --adopt 与 seed-map
+        /// 复用面跳过（段播种无 pending 语义）
+        #[arg(long, value_enum, default_value = "memory")]
+        sow: SowMode,
     },
     /// LDAP 登录换发 token 并落盘客户端配置（M50 Task 8：交互读用户名
     ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
@@ -465,6 +475,20 @@ impl From<EvalDatasetFormat> for crate::cli::commands::eval_datasets::DatasetFor
             }
         }
     }
+}
+
+/// eval 的播种形态（M91 T7 `--sow`）：flag 值是对外契约（memory/pipeline），
+/// 消费语义见 eval.rs 模块头 M91 段与 [`crate::cli::commands::eval::pipeline_seed`]。
+#[derive(Debug, clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
+pub enum SowMode {
+    /// 缺省现行：MemSeed 经 REST add 直灌（scope 四槽轮转 + adopt/异质化
+    /// /seed-map 复用面），打分走 memory hits
+    #[value(name = "memory")]
+    Memory,
+    /// 管线化播种：切段 → POST /api/transcripts 段直写，打分走
+    /// transcript_hits 段 gold（covers 相交）
+    #[value(name = "pipeline")]
+    Pipeline,
 }
 
 impl From<LogLevel> for tracing::Level {
@@ -802,6 +826,7 @@ mod tests {
                 qa_bootstrap_context,
                 qa_per_query,
                 qa_context_top,
+                sow,
             } => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -826,6 +851,8 @@ mod tests {
                 assert!(!qa_per_query);
                 // QA 上下文窗口缺省 5（零漂移）
                 assert_eq!(qa_context_top, None);
+                // M91 T7：--sow 缺省 memory（现行播种形态零漂移）
+                assert_eq!(sow, SowMode::Memory);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
@@ -854,6 +881,8 @@ mod tests {
             "--qa-context-date",
             "--qa-bootstrap-context",
             "--qa-per-query",
+            "--sow",
+            "pipeline",
         ])
         .unwrap();
         match cli.command {
@@ -875,6 +904,7 @@ mod tests {
                 qa_bootstrap_context,
                 qa_per_query,
                 qa_context_top,
+                sow,
             } => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
@@ -896,6 +926,8 @@ mod tests {
                 // M38：显式 --qa-per-query 开（双开形态）
                 assert!(qa_per_query);
                 assert_eq!(qa_context_top, None);
+                // M91 T7：显式 --sow pipeline 解析
+                assert_eq!(sow, SowMode::Pipeline);
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }

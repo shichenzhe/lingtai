@@ -205,6 +205,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.audit_on_write` | true | on-write audit 矛盾钩子（encode 每条新记忆的同 scope 横向对账）；false = 钩子整体短路 |
 | `dream.profile` | true | 画像级开关（逐 owner 的 user/feedback 聚合） |
 | `dream.invalidate_on_rewrite` | true | 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
+| `dream.encode_prompt` | — | M91（R-M91-13 配套）：encode 级 system prompt 覆盖。**缺省/空白 = 现行生产 prompt 常量逐字零漂移**；配置值 trim 后在 encode_pass 选择点生效（输出 JSON 数组契约与 parse 层不动）。动机是消融跑数 D/H 臂的域适配 prompt（生产 prompt 为编码 Agent 会话口径，对日常生活语料结构性输出 `[]`）——方法学对照件非生产建议：域适配值只进跑数 `LINGTAI_EVAL_EXTRA_TOML` 与报告；config.example.toml 仅注释示例 |
 | `dream.promote` | true | 晋升级总开关（false = 整体短路；缺省零漂移由 ACL 资格门保证——无 project ACL 行的部署，晋升级全程零动作） |
 | `dream.promote_scan` | 500 | 每轮候选上限（近窗无水位）；0 = 该级关 |
 | `dream.promote_confidence_floor` | 0.7 | L1 晋升低置信人审阈（越界值消费时钳 [0,1]；NaN 启动报错） |
@@ -281,7 +282,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ## 12. 检索参数（[search] / [search.type_weights]）
 
-只影响混合排序——检索无须任何 LLM 即完整可用（`[llm.embedding]` 缺席时纯 BM25）。
+只影响混合排序（M91 起兼管 transcript 检索通道自身机制）——检索无须任何 LLM 即完整可用（`[llm.embedding]` 缺席时纯 BM25）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -297,6 +298,12 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.rerank_top` | 20 | 精排窗口（融合序前 N 条送精排；扩窗抬天花板、文本量线性涨）；0 钳 1 |
 | `search.rerank_context` | `plain` | 精排文本上下文：`plain`（嵌入文本：title + body）/ `meta`（追加 `\n[YYYY-MM-DD] tags: …`——日期是 `lt:t:` 指针回溯的事件时间而非行回写时间；无指针 → 无日期段、不回退行时间）；未知值解析即拒 |
 | `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：0 = 关（缺省）；>0 时对 `min(200, limit×4)` 加权窗做 MMR 选择出 limit 条（跨主题的第二主题不再被同簇挤出）。值域 [0,1]——1 = 纯语义相关序 cos 降序；<0/>1/NaN 启动报错 |
+| `search.transcript_enabled` | false | transcript 检索通道总开关（M91）：false = 通道、`/api/search` 与 `mem_search` 的 additive `transcript_hits` 块、四机制整体缺席（零漂移）；true = 段混合通道就绪（BM25+向量通道内 RRF + 会话级两级重排 + token 预算尾裁）。通道机制：architecture.zh-CN.md §6.6 |
+| `search.session_weight` | 0.5 | transcript 通道内的会话级两级重排权重 w——段分再加 `w/(60 + 会话排名)`（会话得分 = 会话内前 min(5, 段数) 融合分之和）；0 = 关；负/NaN 钳 0 |
+| `search.transcript_top_k` | 20 | transcript 通道自有召回/返回窗——`transcript_hits` 不与 memory 通道共享 `limit`；0 钳 1；窗仍受 200 上限钳制 |
+| `search.transcript_budget_tokens` | 16000 | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁（首段保底；裁剪先丢邻段） |
+| `search.adjacent_w` | 0 | 邻段扩展窗（M91 T5）：入选每段随附同会话 ±w 邻段（`adjacent` 键——不占 top_k 名额）；0 = 关（键恒缺席） |
+| `search.transcript_render` | `full` | transcript snippet 渲染模式（M91 T8c）：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益（R-M91-15）；未知值解析即拒 |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点——≤0/NaN/inf 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
 

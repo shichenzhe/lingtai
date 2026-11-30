@@ -130,7 +130,16 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// 门 `untrusted = 0` 下推排除，读面/溯源照常）+ conflicts 矛盾裁决
 /// 表（A3——本批**只建表不接线**，落表与裁决面归 T3/T4；kind/status
 /// CHECK 枚举兜底 DAO 之外的直写）。纯加列/建表零回填。
-pub const SCHEMA_VERSION: i64 = 22;
+/// v23（M91，spec 2026-11-29 §1.1）transcripts 段向量虚表
+/// `transcript_vec`（sqlite-vec vec0，`transcript_id TEXT PRIMARY KEY,
+/// embedding float[dims] distance_metric=cosine`——mem_vec 同构，dims
+/// 经 [`resolve_vec_dims`] 同源解析）。纯建表零回填（段向量是可重建
+/// 缓存，ingest 索引联动回填兜底）；`IF NOT EXISTS` 幂等（迁移链步与
+/// 自愈重放共用）。
+/// v24（M91 T2）**PG 专属**（pg_search 段 BM25 索引，v9 先例——SQLite
+/// 链不记 24，段 BM25 的 sqlite 形态恒走门面 tantivy
+/// [`crate::index::TranscriptIndexer`]，无库内索引面）。
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -610,6 +619,24 @@ fn migrate_v22(conn: &Connection) -> anyhow::Result<()> {
     }
     conn.execute_batch(MIGRATE_V22_CONFLICTS)
         .context("create conflicts table (v22)")?;
+    Ok(())
+}
+
+/// v23 迁移（M91，spec 2026-11-29 §1.1，与 PG `migrate_v23_sqls` 语义
+/// 等价）：transcripts 段向量虚表 `transcript_vec`（vec0，`transcript_id
+/// TEXT PRIMARY KEY, embedding float[dims] distance_metric=cosine`——
+/// [`migrate_v5`] 建 mem_vec 同构）。dims 经 [`resolve_vec_dims`] 同源
+/// 解析（mem_vec 表内维度事实源优先——重开换 dims 时两向量表维度一致）；
+/// 纯建表零回填（段向量是可重建缓存，ingest 索引联动回填兜底）；虚表
+/// 无列守卫需要——`IF NOT EXISTS` 不存在即建（单语句原子，幂等守卫供
+/// 迁移链步与自愈重放共用，v18/v19 同房式无须事务包裹）。
+fn migrate_v23(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
+    let dims = resolve_vec_dims(conn, open_dims)?;
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS transcript_vec USING vec0(\
+         transcript_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
+    ))
+    .context("create transcript_vec (vec0)")?;
     Ok(())
 }
 
@@ -1167,6 +1194,22 @@ impl SqliteStore {
                  自愈重放 v22 补齐,行数据不动(M86)"
             );
             migrate_v22(&conn).context("self-heal v22 (transcripts.untrusted + conflicts)")?;
+        }
+        if version < 23 {
+            // M91(spec 2026-11-29 §1.1):transcripts 段向量虚表(纯建表
+            // 零回填;幂等守卫在 migrate_v23 内)
+            migrate_v23(&conn, dims).context("migrate to v23 (transcript_vec)")?;
+        } else if !table_exists(&conn, "transcript_vec")? {
+            // M91 自愈(M10-TA4 教义,mem_vec v5 自愈同房式):
+            // user_version=23 已记账但虚表缺失(DROP 后重启——「换模型重建
+            // 向量表」路径同款)→ info + 按当前事实源 dims 补建**空表**
+            //(复用 migrate_v23 的幂等建表)。段向量不恢复(可重建缓存,
+            // ingest 索引联动重扫回填);三法随即可用。
+            tracing::info!(
+                "transcript_vec 表缺失(user_version=23 已记账):\
+                 自愈补建空段向量表,索引联动可全量回填(M91)"
+            );
+            migrate_v23(&conn, dims).context("self-heal recreate transcript_vec (v23)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -2085,6 +2128,94 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
+    /// （M91 T3）by ids 批量取段行：动态 IN 占位
+    /// （[`SqliteStore::memories_by_ids`] 同构），按 id 升序确定性返回；
+    /// 不在场 id 静默缺席；空集不触库。**单行 decode 容错**（控制器
+    /// 裁定）：行转换 Err（含 T1 占位段行 machine/session_id NULL——
+    /// `row_to_transcript` 的非 Option 读面）warn + 跳过该行不炸检索；
+    /// prepare 失败（查询级）原样上抛。
+    pub(crate) fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
+             FROM transcripts WHERE id IN ({placeholders}) ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), row_to_transcript)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for row in rows {
+            match row {
+                Ok(r) => out.push(r),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "transcript row decode failed; skipped (M91 占位/坏行容错)"
+                ),
+            }
+        }
+        Ok(out)
+    }
+
+    /// （M91 T5，spec 2026-11-29 §1.2）段邻查：trait
+    /// [`StoreBackend::transcript_neighbors`] 的 SQLite 实现——owner+
+    /// machine 等值下推（主段身份锚定，fix-1 R-M91-10）+ 前缀收窄
+    /// （LIKE + [`escape_like`] 按字面）→ key 精确等值 + w 闭窗在
+    /// Rust 侧收口（解析后数值域排序）。tombstone 行缺席；单行 decode
+    /// 容错 warn 跳过（[`SqliteStore::get_transcripts_by_ids`] 裁定
+    /// 同款）。
+    pub(crate) fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        owner: &str,
+        machine: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let Some((key, w)) = crate::backend::parse_segment_session_id(seg_session_id) else {
+            return Ok(Vec::new());
+        };
+        if adjacent == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let pattern = format!("{}-w%", escape_like(key));
+        let mut stmt = conn.prepare(
+            "SELECT id, machine, project, session_id, agent, content, at, owner, purged_at, \
+             untrusted
+             FROM transcripts
+             WHERE owner = ?1 AND machine = ?2 AND session_id LIKE ?3 ESCAPE '\\'
+               AND purged_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![owner, machine, pattern], row_to_transcript)?;
+        // w 闭窗 [w-adj, w+adj]（饱和防极端配置溢出）≠ 自身，按 w 数值升序
+        let lo = w.saturating_sub(adjacent as u64);
+        let hi = w.saturating_add(adjacent as u64);
+        let mut picked: Vec<(u64, TranscriptRecord)> = Vec::new();
+        for row in rows {
+            match row {
+                Ok(r) => {
+                    if let Some((k2, w2)) = crate::backend::parse_segment_session_id(&r.session_id)
+                    {
+                        if k2 == key && w2 != w && w2 >= lo && w2 <= hi {
+                            picked.push((w2, r));
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "transcript row decode failed; skipped (M91 邻查容错)"
+                ),
+            }
+        }
+        picked.sort_by_key(|(w2, _)| *w2);
+        Ok(picked.into_iter().map(|(_, r)| r).collect())
+    }
+
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话最新行（owner 范围唯一索引保证至多一行；见 trait
     /// 方法文档）。
@@ -2153,8 +2284,15 @@ impl SqliteStore {
     ///   该 owner 行水位（或无水位 → COALESCE 空串，非空 ULID 恒 `>`
     ///   空串 → 谓词 false）即未提炼不清理；
     /// - **被引用豁免**（R-M83-3）：NOT EXISTS active 记忆 sources 含
-    ///   `lt:t:` 行 id 指针（LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID
-    ///   与内容寻址 16 位 hex 域不同不误收；非 active 引用不豁免）。
+    ///   `lt:t:` 指针，**双形态**（R-M91-18）：①旧行 id 指针
+    ///   （LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID 与内容寻址 16 位
+    ///   hex 域不同不误收）②M91 内容寻址指针
+    ///   `lt:t:<machine>:<session_id>:<hash>`（LIKE 冒号双锚定：
+    ///   `%:<session_id>:%`——session 前有 machine 层不可前缀锚定；
+    ///   双冒号天然防 session 前缀包含误配〔`:conv-w01` 不会命中
+    ///   `:conv-w012:`〕。同 session 多段共享豁免 = 粒度变粗，保守
+    ///   安全侧。session_id 含 `_` 时 LIKE 单字符通配可宽一档误配，
+    ///   同为保守侧，记档接受）。非 active 引用不豁免。
     ///   **双后端形态微差**（终审 Minor-1）：sqlite 整列 LIKE（sources
     ///   为 TEXT）理论上可跨 JSON 相邻元素边界误配（id 恰被切断分布在
     ///   两元素间）——后果 = 多豁免一行不清，**保守安全侧**；PG 侧
@@ -2169,31 +2307,54 @@ impl SqliteStore {
         AND NOT EXISTS (
           SELECT 1 FROM memories m
           WHERE m.status = 'active'
-            AND m.sources LIKE '%\"lt:t:%' || t.id || '%'
+            AND (m.sources LIKE '%\"lt:t:%' || t.id || '%'
+                 OR m.sources LIKE '%:' || t.session_id || ':%')
         )";
 
     /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 的 SQLite
     /// 实现：单语句 UPDATE-IN-SELECT（子查询 ORDER BY at,id + LIMIT batch
-    /// 最老先清防长事务）；受影响行数 = 返回值（幂等重跑恒 0）。
+    /// 最老先清防长事务）；受影响行数 = 返回值（幂等重跑恒 0）。M91 T6
+    /// 起为 [`SqliteStore::purge_expired_transcripts_ids`] 的 len 薄壳
+    /// （`RETURNING id` 单语句原子产出 id 集——行数语义逐字节不变）。
     pub(crate) fn purge_expired_transcripts(
         &self,
         retention_days: u32,
         batch: u32,
         now_rfc3339: &str,
     ) -> anyhow::Result<u64> {
+        let n = self
+            .purge_expired_transcripts_ids(retention_days, batch, now_rfc3339)?
+            .len();
+        u64::try_from(n).context("purge 行数计数溢出")
+    }
+
+    /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`] 的
+    /// SQLite 实现：同候选谓词的单语句 `UPDATE ... RETURNING id`（SQLite
+    /// 3.35+；谓词/序/批次与 u64 形态共用 [`Self::RETENTION_CANDIDATES`]
+    /// 常量——两形态无分叉面），保留清理联动按返回 id 集同步清段向量/
+    /// 段索引文档（[`crate::Lingtai::deindex_transcript`]）。返回顺序不
+    /// 保证（IN 子查询序不外溢），消费方按集语义使用；幂等重跑恒空集。
+    pub(crate) fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
         let cutoff = crate::backend::retention_cutoff(now_rfc3339, retention_days)?;
         let conn = self.inner.conn.lock().unwrap();
-        let n = conn
-            .execute(
-                &format!(
-                    "UPDATE transcripts SET content = '', purged_at = ?2
-                 WHERE id IN ({} ORDER BY t.at ASC, t.id ASC LIMIT ?3)",
-                    Self::RETENTION_CANDIDATES
-                ),
-                params![cutoff, now_rfc3339, batch],
-            )
-            .context("purge expired transcripts (M83)")?;
-        u64::try_from(n).context("purge 行数计数溢出")
+        let mut stmt = conn.prepare(&format!(
+            "UPDATE transcripts SET content = '', purged_at = ?2
+                 WHERE id IN ({} ORDER BY t.at ASC, t.id ASC LIMIT ?3)
+                 RETURNING id",
+            Self::RETENTION_CANDIDATES
+        ))?;
+        let ids = stmt
+            .query_map(params![cutoff, now_rfc3339, batch], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("purge expired transcripts (M91 ids 形态 RETURNING 行回读)")?;
+        Ok(ids)
     }
 
     /// （M83，R-M83-8）首轮存量预警计数：同候选谓词 COUNT（无 LIMIT——
@@ -4039,6 +4200,189 @@ impl SqliteStore {
         Ok(out)
     }
 
+    // ---- M91 T1：transcripts 段向量 DAO（vec0 虚表 transcript_vec） ----
+
+    /// 段向量行 UPSERT（同段 id 整行覆盖，[`SqliteStore::upsert_vector`]
+    /// 同口径）：embedding 长度与库内固定维度不符明确报错（R-M3-6）；
+    /// vec0 不支持 INSERT OR REPLACE → UPDATE 命中 0 行再 INSERT（单连接
+    /// Mutex 串行，无竞态窗口）。
+    ///
+    /// **占位段行**：transcripts 行缺席时先补最小占位行（machine/
+    /// session_id NULL、content 空、at=now、owner 走列缺省 'default'——
+    /// 真实行在场则 `INSERT OR IGNORE` 空转不覆写）。占位是「向量先于
+    /// 段行落库」的直连 DAO 形态兜底（PG 侧 FK 强制同构，双后端等价）；
+    /// 生产索引联动恒先落真实段行，占位分支不触发。占位行随
+    /// [`SqliteStore::transcript_delete_vec`] 清理。
+    pub(crate) fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            embedding.len() == self.inner.dims,
+            "embedding dim {} != store dims {} (R-M3-6: dims fixed at open) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(embedding.len() * 4);
+        for f in embedding {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO transcripts (id, machine, session_id, content, at)
+             VALUES (?1, NULL, NULL, '', ?2)",
+            params![transcript_id, now_rfc3339()],
+        )
+        .context("insert placeholder transcript row")?;
+        let updated = conn
+            .execute(
+                "UPDATE transcript_vec SET embedding = ?2 WHERE transcript_id = ?1",
+                params![transcript_id, blob],
+            )
+            .context("update transcript vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO transcript_vec (transcript_id, embedding) VALUES (?1, ?2)",
+                params![transcript_id, blob],
+            )
+            .context("insert transcript vector row")?;
+        }
+        Ok(())
+    }
+
+    /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位形态的段行
+    /// （machine/session_id NULL——真实段行不动：purge/untrusted 联动只
+    /// 出向量不出底账，占位行的生命周期封闭在 upsert/delete 对内）。
+    /// vec0 逐 id 等值删（mem_vec purge 同款）。
+    pub(crate) fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        {
+            let mut stmt = conn.prepare("DELETE FROM transcript_vec WHERE transcript_id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])
+                    .context("delete transcript vector row")?;
+            }
+        }
+        let mut stmt = conn.prepare(
+            "DELETE FROM transcripts WHERE id = ?1 AND machine IS NULL AND session_id IS NULL",
+        )?;
+        for id in ids {
+            stmt.execute(params![id])
+                .context("delete placeholder transcript row")?;
+        }
+        Ok(())
+    }
+
+    /// transcripts 段 KNN 余弦近邻（M91 T1）：vec0 `WHERE embedding
+    /// MATCH ? AND k = ?` 下推 + `owner`/`at` 闭区间经 join transcripts
+    /// 逐行 `stmt_check` 判定（join 键 `transcripts.id = 段id`，与
+    /// [`SqliteStore::knn_ranged`] 的 over-fetch 扩窗 k→3k→9k 同教义——
+    /// 界外/异主段不占 top-k 槽位）。占位段行（machine/session_id NULL）
+    /// 无 owner/at 元数据 → 跳过两谓词；段行缺席的孤儿向量不命中
+    /// （fail-closed；DAO 面不产生孤儿，仅外力残态可达）。零向量距离
+    /// NULL → score 0.0；返回按 (score desc, id asc) 重排后 truncate(k)。
+    pub(crate) fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(
+            qvec.len() == self.inner.dims,
+            "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
+            qvec.len(),
+            self.inner.dims
+        );
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut blob = Vec::with_capacity(qvec.len() * 4);
+        for f in qvec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        // 过滤判定：段行按 id 命中后——占位（machine/session NULL）直过，
+        // 真实行按 owner 等值 + at 闭区间（界在场才有子句，None = 无谓词；
+        // at 为 TEXT RFC3339 串比较，与 M13 时间区间同口径）。
+        // prepare_cached 按最终 SQL 串缓存（四形态：无界/仅下/仅上/双界）。
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since.clone(), r.until.clone()),
+            None => (None, None),
+        };
+        let mut check_sql = String::from(
+            "SELECT 1 FROM transcripts WHERE id = ?1 \
+             AND ((machine IS NULL AND session_id IS NULL) OR (owner = ?2",
+        );
+        let mut n = 2usize;
+        if since_v.is_some() {
+            n += 1;
+            check_sql.push_str(&format!(" AND at >= ?{n}"));
+        }
+        if until_v.is_some() {
+            n += 1;
+            check_sql.push_str(&format!(" AND at <= ?{n}"));
+        }
+        check_sql.push_str("))");
+        let mut stmt_check = conn
+            .prepare_cached(&check_sql)
+            .context("prepare transcript knn filter check")?;
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut window = k;
+        let cap = 9usize.saturating_mul(k); // R-M4-1：k→3k→9k 上限
+        loop {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT transcript_id, distance FROM transcript_vec \
+                     WHERE embedding MATCH ?1 AND k = ?2",
+                )
+                .context("prepare transcript knn")?;
+            let rows = stmt
+                .query_map(params![blob, window as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+                })
+                .context("run transcript knn")?;
+            let mut raw = 0usize; // 窗口内原始行数（过滤前）
+            out.clear();
+            for row in rows {
+                let (id, dist) = row?;
+                raw += 1;
+                let pass = match (&since_v, &until_v) {
+                    (Some(s), Some(u)) => stmt_check.exists(params![id, owner, s, u]),
+                    (Some(s), None) => stmt_check.exists(params![id, owner, s]),
+                    (None, Some(u)) => stmt_check.exists(params![id, owner, u]),
+                    (None, None) => stmt_check.exists(params![id, owner]),
+                }?;
+                if pass {
+                    let score = match dist {
+                        Some(d) => 1.0 - d,
+                        None => 0.0, // 零向量：余弦无定义 → 0.0 分
+                    };
+                    let score = if score.is_nan() { 0.0 } else { score } as f32;
+                    out.push((id, score));
+                }
+            }
+            drop(stmt);
+            // 合格数已够 / 库内向量取尽 / 到 9k 上限 → 停；否则 3 倍扩窗
+            if out.len() >= k || raw < window || window >= cap {
+                break;
+            }
+            window = window.saturating_mul(3);
+        }
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.truncate(k);
+        Ok(out)
+    }
+
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
     /// M2-4 幂等判重（裁定 R-M2-3）：以完整 source
     /// `lt:t:<machine>:<date>:<transcript id>` 作 prefix 查是否已编码过。
@@ -5519,6 +5863,18 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.purge_expired_transcripts(days, batch, &now)).await
     }
 
+    /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`] 桥接。
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        let (days, batch, now) = (retention_days, batch, now_rfc3339.to_string());
+        on_blocking_pool(move || store.purge_expired_transcripts_ids(days, batch, &now)).await
+    }
+
     /// （M83）trait [`StoreBackend::count_expired_transcripts`] 桥接。
     async fn count_expired_transcripts(
         &self,
@@ -5973,6 +6329,67 @@ impl StoreBackend for SqliteStore {
         let filter = filter.clone();
         let range = range.cloned();
         on_blocking_pool(move || store.knn_ranged(&query_vec, k, &filter, range.as_ref())).await
+    }
+
+    // ---- M91 T1：transcripts 段向量三方法（阻塞池转发，同向量 DAO 先例） ----
+
+    async fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        let store = self.clone();
+        let transcript_id = transcript_id.to_string();
+        let embedding = embedding.to_vec();
+        on_blocking_pool(move || store.transcript_upsert_vec(&transcript_id, &embedding)).await
+    }
+
+    async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+        let store = self.clone();
+        let ids = ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        on_blocking_pool(move || {
+            store.transcript_delete_vec(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+        })
+        .await
+    }
+
+    async fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        let store = self.clone();
+        let qvec = qvec.to_vec();
+        let owner = owner.to_string();
+        let range = range.cloned();
+        on_blocking_pool(move || store.transcript_knn(&qvec, k, &owner, range.as_ref())).await
+    }
+
+    /// （M91 T3）段行批量回填（阻塞池转发，同 DAO 先例）。
+    async fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        let ids = ids.to_vec();
+        on_blocking_pool(move || store.get_transcripts_by_ids(&ids)).await
+    }
+
+    /// （M91 T5）段邻查（阻塞池转发，同 DAO 先例）。
+    async fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        owner: &str,
+        machine: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        let seg = seg_session_id.to_string();
+        let owner = owner.to_string();
+        let machine = machine.to_string();
+        on_blocking_pool(move || store.transcript_neighbors(&seg, &owner, &machine, adjacent)).await
     }
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
@@ -6860,9 +7277,9 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        // 链终值随 SCHEMA_VERSION 滚动（M86 v22 起 = 22——v20 库直升链尾，
+        // 链终值随 SCHEMA_VERSION 滚动（M91 v23 起 = 23——v20 库直升链尾，
         // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
-        assert_eq!(ver, 22, "重开升到链尾（M86 起 v22）");
+        assert_eq!(ver, 23, "重开升到链尾（M91 起 v23）");
         let all = s2
             .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .unwrap();
@@ -7089,7 +7506,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 22, "重开升 v22");
+        assert_eq!(ver, 23, "重开升到链尾（v22 + v23 均套用）");
         // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
         let (flag,): (i64,) = conn
             .query_row("SELECT untrusted FROM transcripts", [], |r| {
@@ -7152,14 +7569,15 @@ mod tests {
                  DROP TABLE conflicts;",
             )
             .unwrap();
-            // user_version 保持 22（已记账残态——自愈面，非迁移面）
+            // user_version 保持链尾（现 v23；已记账残态——自愈面，非
+            // 迁移面）
         }
         let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
         let conn = s2.inner.conn.lock().unwrap();
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 22, "自愈不动版本账");
+        assert_eq!(ver, 23, "自愈不动版本账");
         assert!(
             column_exists(&conn, "transcripts", "untrusted").unwrap(),
             "自愈补回 untrusted 列"
@@ -8509,16 +8927,22 @@ mod tests {
     }
 
     /// （M83，R-M83-2..5/7）清理语义总测：过期行 tombstone 化（content
-    /// 清空、元数据留驻、purged_at 落时刻）；被 active 记忆 `lt:t:` 行
-    /// id 指针引用豁免；dream 水位未追豁免；未到期不动；幂等重跑恒 0；
-    /// list 默认滤 purged / include_purged 可见；unprocessed 排除。
+    /// 清空、元数据留驻、purged_at 落时刻）；被 active 记忆 `lt:t:` 指针
+    /// 引用豁免（**双形态 R-M91-18**：旧行 id 指针 + M91 内容寻址
+    /// session_id 指针——eval h 臂读数污染案的回归锁）；dream 水位未追
+    /// 豁免；未到期不动；幂等重跑恒 0；list 默认滤 purged /
+    /// include_purged 可见；unprocessed 排除。
     #[test]
     fn purge_expired_transcripts_semantics() {
         let s = tmp_store();
-        // 造行序 = ULID 单调序：normal → refd → unenc → recent
+        // 造行序 = ULID 单调序：normal → cc → refd → unenc → recent
         // 造行序 = ULID 时序：2ms 间隔确保时间戳递增（同毫秒内字典序
         // 非确定——水位比较依赖 id 序 = 生成序，PG 版同款 sleep）
         let r_normal = s.upsert_transcript(&nt("s-normal", "正常过期")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_cc = s
+            .upsert_transcript(&nt("s-cc", "新代指针引用豁免"))
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let r_refd = s.upsert_transcript(&nt("s-refd", "被引用豁免")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -8529,19 +8953,24 @@ mod tests {
         let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
         for (r, at) in [
             (&r_normal, old),
+            (&r_cc, old),
             (&r_refd, old),
             (&r_unenc, old),
             (&r_recent, fresh),
         ] {
             set_transcript_at(&s, &r.id, at);
         }
-        // 水位 = r_refd.id：normal/refd 已提炼；unenc/recent 未提炼（豁免）
+        // 水位 = r_refd.id：normal/cc/refd 已提炼；unenc/recent 未提炼（豁免）
         s.set_dream_state("enc:o:default", &r_refd.id).unwrap();
-        // active 记忆引用 r_refd（旧代行 id 指针——LIKE 锚定可判定面；
-        // 新代内容寻址指针清后落 Changed→purged 占位不断链，不豁免）
+        // active 记忆引用 r_refd（旧行 id 指针——LIKE 锚定可判定面）
         let mut m = purge_mem("引用宿主", MemoryStatus::Active, "personal:default");
         m.sources = vec![format!("lt:t:mac1:20261019:{}", r_refd.id)];
         s.add_memory(&m).unwrap();
+        // active 记忆引用 r_cc（M91 内容寻址指针 `lt:t:<session_id>:<hash>`
+        // ——R-M91-18 前该形态豁免失配段被清、指针回溯只剩 purged 占位）
+        let mut m_cc = purge_mem("新代指针宿主", MemoryStatus::Active, "personal:default");
+        m_cc.sources = vec![format!("lt:t:mac1:s-cc:{}", "ab".repeat(8))];
+        s.add_memory(&m_cc).unwrap();
 
         let now = "2026-11-28T12:00:00.000000000Z";
         let n = s.purge_expired_transcripts(30, 100, now).unwrap();
@@ -8552,7 +8981,7 @@ mod tests {
         assert!(purged.purged_at.is_some(), "purged_at 落时刻");
         assert_eq!(purged.machine, "mac1", "元数据留驻");
         assert_eq!(purged.owner, "default");
-        for r in [&r_refd, &r_unenc, &r_recent] {
+        for r in [&r_cc, &r_refd, &r_unenc, &r_recent] {
             let row = s.get_transcript(&r.id).unwrap().unwrap();
             assert!(row.purged_at.is_none(), "{} 不应被清理", r.id);
             assert!(!row.content.is_empty(), "{} 原文应保留", r.id);
@@ -8564,14 +8993,14 @@ mod tests {
         let listed = s
             .list_transcripts(&TranscriptFilter::default(), 10, 0)
             .unwrap();
-        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.len(), 4);
         assert!(listed.iter().all(|t| t.id != r_normal.id));
         let f = TranscriptFilter {
             include_purged: true,
             ..TranscriptFilter::default()
         };
         let listed = s.list_transcripts(&f, 10, 0).unwrap();
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
         assert!(
             listed
                 .iter()
@@ -8627,6 +9056,48 @@ mod tests {
         // dep 被清（非 active 引用不豁免）
         let row = s.get_transcript(&r_dep.id).unwrap().unwrap();
         assert!(row.purged_at.is_some(), "archived（非 active）引用不豁免");
+    }
+
+    /// （M91 T6）[`SqliteStore::purge_expired_transcripts_ids`]：与 u64
+    /// 形态同谓词同批次同豁免——返回实际 tombstone 化的行 id 集（保留
+    /// 清理的索引联动消费面，[`crate::Lingtai::deindex_transcript`]）；
+    /// 行确已清（content 空 + purged_at 落时刻）；幂等重跑空集；u64
+    /// 形态 = len（两形态逐调用等价）。
+    #[test]
+    fn purge_expired_transcripts_ids_form() {
+        let s = tmp_store();
+        // 造行序 = ULID 单调序（2ms 间隔确保 id 序 = 生成序）
+        let r1 = s.upsert_transcript(&nt("s-ids-a", "过期甲")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r2 = s.upsert_transcript(&nt("s-ids-b", "过期乙")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_new = s.upsert_transcript(&nt("s-ids-new", "未到期")).unwrap();
+        let old = "2026-10-19T00:00:00.000000000Z"; // now-40d（< cutoff）
+        let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
+        for (r, at) in [(&r1, old), (&r2, old), (&r_new, fresh)] {
+            set_transcript_at(&s, &r.id, at);
+        }
+        // 水位 = r2.id：r1/r2 已提炼；r_new 未提炼（豁免）
+        s.set_dream_state("enc:o:default", &r2.id).unwrap();
+
+        let now = "2026-11-28T12:00:00.000000000Z";
+        let ids = s.purge_expired_transcripts_ids(30, 100, now).unwrap();
+        assert_eq!(ids.len(), 2, "仅 r1/r2 过期且无豁免：{ids:?}");
+        assert!(ids.contains(&r1.id) && ids.contains(&r2.id), "{ids:?}");
+        assert!(!ids.contains(&r_new.id), "未到期不入 id 集：{ids:?}");
+        // 行确已 tombstone 化（ids 形态与 u64 形态共享同一条 UPDATE）
+        for r in [&r1, &r2] {
+            let row = s.get_transcript(&r.id).unwrap().unwrap();
+            assert_eq!(row.content, "", "{} content 清空", r.id);
+            assert!(row.purged_at.is_some(), "{} purged_at 落时刻", r.id);
+        }
+        // 幂等重跑空集；u64 形态 = len（两形态逐调用等价）
+        assert!(
+            s.purge_expired_transcripts_ids(30, 100, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(s.purge_expired_transcripts(30, 100, now).unwrap(), 0);
     }
 
     /// （M56 Task 2，spec §2/§6）full 档增量：transcripts 恰 owner=u1 清

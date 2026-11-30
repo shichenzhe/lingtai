@@ -18,7 +18,11 @@
 #                             一次 PATCH 编辑）分别打两库 → GET /api/memories/{id}
 #                             响应逐字段 diff 一致（id 与时间戳字段除外——两库各自
 #                             生成 ULID/写入时刻，且 PG 微秒/SQLite 纳秒精度差，
-#                             T3 已记录）；另比对 scope 列表归一化集合
+#                             T3 已记录）；另比对 scope 列表归一化集合；M91 T8
+#                             追加 transcript 通道集合级等价（同输入段序列 POST
+#                             /api/transcripts → /api/search transcript_hits 的
+#                             session_id 集合两后端一致——集合级，勿引入跨后端
+#                             顺序比较，M16 R-M16-3 口径）
 # M16（spec §12.12-7，R-M16-2 修订）：段 B 的 PG 目标环境切 pgsearch 容器
 #       （PG 服务端带 pg_search + pgvector；**2026-11-24 布局修订**：目标为
 #       lingtai-pg17-all @15436——单容器三库矩阵的 pg_search 主路径库
@@ -215,6 +219,24 @@ run_eq_sequence() {
     || { echo "FAIL(C 等价抽检): 条目 3 GET 失败"; exit 1; }
 }
 
+# ---- M91 T8（SDD 计划 2026-11-29-lingtai-m91 Task 8 Files 授权；R-M91-12
+# 拆段第一段）：transcript 通道等价序列（两后端同输入段直写）——两会话
+# 各一段，共享检索锚 m91txeq + 各自独占正文；显式 at（确定性——事件
+# 时间归一由 serve 门面校验）。session_id 避开 "-p" 键域（R-M91-7 docs
+# 段默认不进索引的守卫面）。段索引写入同步 commit（capture 联动单点），
+# POST 返回即可检索。$1=URL
+post_transcript_seq() {
+  local url=$1
+  curl -sf -X POST "$url/api/transcripts" -H 'content-type: application/json' \
+    -d '{"machine":"accept-m3","project":"m91-eq","session_id":"m91-eq-s1-w001","agent":"accept","content":"[U] M91 等价段一：共享锚点 m91txeq，会话一的部署排障记录。","at":"2026-11-20T10:00:00Z"}' \
+    | grep -q '"status":"exact"' \
+    || { echo "FAIL(C 等价抽检): transcript 段一写入失败（${url}）"; exit 1; }
+  curl -sf -X POST "$url/api/transcripts" -H 'content-type: application/json' \
+    -d '{"machine":"accept-m3","project":"m91-eq","session_id":"m91-eq-s2-w001","agent":"accept","content":"[A] M91 等价段二：共享锚点 m91txeq，会话二的环境搭建记录。","at":"2026-11-21T09:30:00Z"}' \
+    | grep -q '"status":"exact"' \
+    || { echo "FAIL(C 等价抽检): transcript 段二写入失败（${url}）"; exit 1; }
+}
+
 # ============ 段 A：sqlite 后端（永远跑）============
 echo "== A) sqlite 后端核心链（backend = \"sqlite\"）=="
 cat > "$WORK/serve-sqlite.toml.in" <<EOF
@@ -224,6 +246,13 @@ bind = "127.0.0.1:__PORT__"
 [storage]
 backend = "sqlite"
 data_dir = "$WORK/data-sqlite"
+
+# M91 T8（Task 8 Files 授权）：两后端同开 transcript 通道——段 C 的
+# transcript_hits 集合级等价断言需要通道就绪（缺省 false = 键恒缺席，
+# 段 C 无从断言）；A/B 段核心链断言均系 memory 面（grep id），additive
+# 键零影响。
+[search]
+transcript_enabled = true
 
 [backup]
 strategy = "snapshot"
@@ -276,6 +305,11 @@ dsn = "$APP_DSN"
 # 真实缺省 pg_search 主路径（connect 自建 pg_search 扩展 + bm25 索引，
 # 启动 extversion ≥ 0.25 代际门）；tantivy 逃生舱路径由 cargo 测试矩阵
 # （LINGTAI_TEST_PG_DSN @15436/lingtai_tantivy 的显式 tantivy 夹具）承载，本脚本不覆盖
+
+# M91 T8（Task 8 Files 授权）：与段 A 对称同开 transcript 通道（段 C
+# 集合级等价断言的通道前提；PG 侧段索引 = pg_search v24 主路径）
+[search]
+transcript_enabled = true
 
 [backup]
 strategy = "snapshot"
@@ -428,6 +462,36 @@ PY
   curl -s "$URL_B/api/memories?scope=personal:accept&limit=100" > "$WORK/eq-b-list.json"
   python3 "$WORK/eqdiff-list.py" "$WORK/eq-a-list.json" "$WORK/eq-b-list.json" \
     || { echo "FAIL(C 等价抽检): scope 列表两后端归一化集合不一致"; exit 1; }
+
+  # ---- M91 T8：transcript 通道集合级等价——同输入段序列两后端各写两段
+  # （共享锚点 m91txeq）→ /api/search 的 transcript_hits **session_id 集合**
+  # 一致 + 非空断言（防空转假绿）。**只比集合不比顺序**（M16 R-M16-3：
+  # pg_search 与 tantivy 分数体系不同，snippet 渲染又含名次序号与请求
+  # 时刻相关的相对标注——逐位可比的只有命中集合）----
+  cat > "$WORK/eqdiff-tr.py" <<'PY'
+import json, sys
+
+def sessions(path):
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    return sorted(h["session_id"] for h in d.get("transcript_hits", []))
+
+a, b = sessions(sys.argv[1]), sessions(sys.argv[2])
+if not a:
+    print("  transcript_hits 为空——通道未命中（配置/索引联动回归？）")
+    sys.exit(1)
+if a != b:
+    print("  sqlite 侧 session_id 集：", a)
+    print("  postgres 侧 session_id 集：", b)
+    sys.exit(1)
+print(f"  transcript 通道：{len(a)} 段命中，两后端 session_id 集合一致")
+PY
+  post_transcript_seq "$URL_A"
+  post_transcript_seq "$URL_B"
+  curl -s "$URL_A/api/search?q=m91txeq" > "$WORK/eq-a-tr.json"
+  curl -s "$URL_B/api/search?q=m91txeq" > "$WORK/eq-b-tr.json"
+  python3 "$WORK/eqdiff-tr.py" "$WORK/eq-a-tr.json" "$WORK/eq-b-tr.json" \
+    || { echo "FAIL(C 等价抽检): transcript 通道两后端 session_id 集合不一致"; exit 1; }
 
   # ---- 收尾：PG 独立库自清（trap 兜底失败路径）----
   echo "== 收尾) 清理 PG 独立库 $PG_DB =="

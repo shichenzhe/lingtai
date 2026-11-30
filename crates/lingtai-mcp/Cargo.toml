@@ -22,7 +22,9 @@ schemars.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
 # M92（R-M92-2）：skill_read 的 TTL 过期行门（读面隐身 R-M85-2 同口径）
-# ——chrono 是 workspace 既有依赖（core 全量在用），非新第三方。
+# M91 T4：TranscriptHitDto 渲染转换的相对时间锚（chrono 为 workspace
+# 依赖树底层既有——core/serve 同栈）。chrono 是 workspace 既有依赖
+# （core 全量在用），非新第三方。
 chrono.workspace = true
 
 [dev-dependencies]

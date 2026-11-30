@@ -104,17 +104,66 @@
 //! `complete_with_usage`——usage 逐题累计进 `qa_judge.token_usage`
 //!（judge 判分沿 complete 不计量）+ `qa_judge.judge_form`（恒
 //! "strict_0_1"）；无 QA 旗标的报告逐字节不变（skip_serializing_if）。
+//!
+//! M91 T7（管线化播种，spec §2）：`--sow pipeline` 播种形态二选一——
+//! 缺省 `memory` = 现行 MemSeed 直灌（REST add，逐字节零漂移）；
+//! `pipeline` = 语料轮序列（`Dataset.memories` 保序即轮序）eval 侧直调
+//! ingest 公共层切段（[`segment_with_indices`]——段↔轮下标映射进
+//! [`PipelineSeed::covers`]）→ 逐段 `POST /api/transcripts`（显式
+//! `at`，upsert 幂等）。打分换轨：ranked = `/api/search` additive
+//! `transcript_hits` 的段 session_id，gold 判定 = covers[seg] ∩
+//! case.gold 非空（不经 `lt:t:` 指针，spec §2.2 确定性）；QA 上下文
+//! 在 hits 后并入 transcript 渲染 snippet。**三臂 = 同一 CLI 面 +
+//! `LINGTAI_EVAL_EXTRA_TOML` 差异**（无新旗标组）：T 臂
+//! `[search] transcript_enabled=true`（无 `[llm.chat]` → encode 不跑）、
+//! D 臂缺省 + `[llm.chat]`、H 臂两者皆开；D/H 臂 encode 收敛 =
+//! `--warmup-secs` 轮询 `/api/stats` dream.encode 段扫描数两间隔持平
+//!（[`warmup_encode_converge`]，边集收敛同款语义）。评测专用语义记档：
+//! 轮缺 `at`（synth/lingtai wire/LME 不可得）时切段时序 = 确定性合成
+//!（固定基点 + 轮序递增分钟，[`PIPELINE_TS_BASE`]）——保证切段可跑且
+//! 同数据集逐字节确定；`at` 串形态归一 RFC3339 后再上 POST（serve 门面
+//! 严格 RFC3339 校验，瞬间值保真串形态归一）。
+//!
+//! M91 T8（R-M91-11）：D 臂 hits 打分闭环——spec §2.2 只定义了段 gold
+//! （T/H 臂打分面），D 臂（通道关 + encode 蒸馏）的 hits gold 判定经
+//! **指针回溯**：`MemoryDto.sources` 首 `lt:t:` 指针解析出段 session_id
+//! → [`PipelineSeed::covers`] 判 gold 轮覆盖（确定性链条，不经 serve
+//! 回表）；无指针/旧格式/段不在 covers 的 hit 按未命中占位（占名次不
+//! 进 gold，如实计数）。打分轨按通道开关自动选择（eval 侧解析同一份
+//! EXTRA_TOML 的 `[search] transcript_enabled`，[`eval_extra_transcript_channel`]）：
+//! 开 = 段打分（T/H），关 = 指针回溯（D）；报告 additive `pipeline`
+//! 溯源块（scoring/segments/回溯计数——13 臂消融账本的读数防混锚），
+//! memory 臂键缺席零漂移。D/H 臂 QA 上下文 = hits 块（H 臂再并入
+//! transcript 渲染 snippet 块——T7 形态不动）。
+//!
+//! M91 T8d（R-M91-17，QA 上下文段全文 join）：pipeline 臂 QA 上下文的
+//! transcript 块不再消费 serve snippet——段是 20 轮拼接长文，snippet 的
+//! 200 字符截断把证据砍到 ~1%（QA 读数灾难性低 0.067 vs 基线 0.4225 的
+//! 根因）。改为按 hit 的 session_id 从 [`PipelineSeed::content_of`]（eval
+//! 切段时已持有的段全文映射）就地 join 段全文，渲染在 eval 侧构造：解析
+//! 同一份 EXTRA_TOML 的 `[search] transcript_render` 键
+//! （[`eval_extra_transcript_render`]，[`eval_extra_transcript_channel`]
+//! 同款先例），full/plain 均走 core [`TranscriptRender::render`] 同一
+//! 函数（与 serve 面逐字一致，非重写）；总量预算
+//! [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]（chars/4 近似逐段累计，超限从尾
+//! 裁段、首段保底——serve `transcript_budget_tokens` 同口径）。段不在
+//! content_of（他库/预热库残留）→ 回退 serve snippet（证据不静默丢）；
+//! memory 臂 seed 恒 None → snippet 原样中继，零漂移。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use lingtai_core::tpointer::{owner_of_scope, rfc3339_date_face};
-use lingtai_mcp::{AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError};
+use lingtai_core::timeannot::TranscriptRender;
+use lingtai_core::tpointer::{content_pointer_of, owner_of_scope, rfc3339_date_face};
+use lingtai_ingest::extract::{IngestStats, RawMsg, segment_with_indices};
+use lingtai_mcp::{
+    AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError, TranscriptHitDto,
+};
 
 use super::eval_datasets;
-use crate::cli::args::EvalDatasetFormat;
+use crate::cli::args::{EvalDatasetFormat, SowMode};
 use crate::output::formatter::format_table;
 
 /// 跨 scope 播种槽（personal/team 混合，成员全局四槽轮转——保证每簇
@@ -145,6 +194,12 @@ const WARMUP_STABLE_INTERVALS: u32 = 2;
 /// top_k=200（mem0_client.py 源码）——同口径对照臂经 `--qa-context-top`
 /// 覆盖本常量。
 const QA_CONTEXT_TOP: usize = 5;
+
+/// QA 上下文 transcript 段全文预算（M91 T8d，R-M91-17）：chars/4 近似
+/// 逐段累计，超预算从尾裁段（首段保底）——沿 serve `[search]
+/// transcript_budget_tokens` 缺省 16_000 同口径（段全文渲染在 eval 侧
+/// 本地构造，不经 serve 预算面，同值自持）。
+const QA_TRANSCRIPT_CTX_BUDGET_TOKENS: usize = 16_000;
 
 /// M36 `--qa-bootstrap-context` 每路 type 过滤检索的 top-N（A3-1「先读
 /// 高层」的两路窗口：user + semantic 各 top-3，与主路 top-5 合并后窗口
@@ -273,7 +328,7 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（17 参，见 allow）。
+/// 平参签名与 main.rs 的 clap 变体解构一一对应（18 参，见 allow）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     suite: String,
@@ -293,6 +348,7 @@ pub fn execute(
     qa_bootstrap_context: bool,
     qa_per_query: bool,
     qa_context_top: Option<usize>,
+    sow: SowMode,
 ) -> Result<()> {
     // M38 R-M38-2 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
     // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/
@@ -372,11 +428,23 @@ pub fn execute(
             per_query: qa_per_query,
             // --qa-context-top：缺省 QA_CONTEXT_TOP（零漂移），对照臂覆盖
             context_top: qa_context_top.unwrap_or(QA_CONTEXT_TOP),
+            // M91 T8d（R-M91-17）：QA 上下文段全文渲染模式——同一份
+            // EXTRA_TOML 的 [search] transcript_render（serve 侧同串
+            // 同键），full/plain 与被测 serve 逐字一致
+            transcript_render: eval_extra_transcript_render(&extra),
         })
     } else {
         None
     };
     let rt = tokio::runtime::Runtime::new()?;
+    // M91 T8（R-M91-11）：pipeline 臂打分轨自动选择——EXTRA_TOML 的
+    // `[search] transcript_enabled`（serve 侧同字符串同键控制通道）eval
+    // 侧解析：true = 段打分（T/H 臂），false/缺席 = 蒸馏 hits 指针回溯
+    // （D 臂）。memory 臂不消费（eval_body_sow 侧按 sow 分支守卫）。
+    let transcript_channel_on = sow == SowMode::Pipeline
+        && eval_extra_transcript_channel(
+            &std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default(),
+        );
     let report = rt.block_on(run_eval(
         &dataset,
         &origin,
@@ -387,6 +455,8 @@ pub fn execute(
         warmup_secs,
         pg_dsn.as_deref(),
         qa.as_ref(),
+        sow,
+        transcript_channel_on,
     ))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -486,10 +556,31 @@ pub(crate) struct CaseSeed {
 /// 文件逐字节确定——加载即校验，非法数据不进管线）。`pub(crate)` 仅为
 /// 匹配 [`parse_dataset_file`] 的可见性；M58 起字段一并开 `pub(crate)`
 /// （eval_datasets 终映射构造——字段语义零改动）。
+/// M91 T7 增 [`Dataset::turns`]（`--sow pipeline` 切段事实源；memory
+/// 播种路径不消费——synth 恒空表，现行行为零漂移）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dataset {
     pub(crate) memories: Vec<MemSeed>,
     pub(crate) cases: Vec<CaseSeed>,
+    /// 轮级 origin 侧车（与 `memories` 平行；**短于语料时尾部按缺省**：
+    /// at None / 会话键 "eval"——synth 恒空表，[`qa_context`] 的 dates
+    /// 短切片同款容错先例）。外部装载时填：`at` = 原始事件时间串
+    /// （convert 透传 / wire `at?` 键），`key` = id 结构剥 `-sN-tM`
+    /// 两段后缀的会话键（[`turn_session_key`]——LoCoMo 会话样本 /
+    /// LME 实例各自成键，对齐生产 ingest「一会话一 session_key」，
+    /// 会话级重排机制在评测臂上可测的前提）。
+    pub(crate) turns: Vec<TurnSeed>,
+}
+
+/// [`Dataset::turns`] 元素（M91 T7）：一轮的切段 origin。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnSeed {
+    /// 原始事件时间串（RFC3339 / 无时区日期时间 / 日期 / LME 斜杠形态
+    /// `YYYY/MM/DD (Mon) HH:MM` 四态，eval 侧 [`parse_eval_ts`] 归一
+    /// 解析；缺失 = 合成时序）。
+    pub(crate) at: Option<String>,
+    /// 会话键（切段分组 + 段 session_id 前缀）。
+    pub(crate) key: String,
 }
 
 /// 报告的数据集来源回填（M19 正式化）：synth → suite 名 + seed（既有
@@ -635,7 +726,12 @@ fn gen_dataset(n: usize, seed: u64) -> Dataset {
             });
         }
     }
-    Dataset { memories, cases }
+    Dataset {
+        // synth 无轮 origin（无对话轮 ts / 无会话结构）——空表即「全兜底」
+        turns: Vec::new(),
+        memories,
+        cases,
+    }
 }
 
 // ---- 外部数据集加载（M19 Task 1：--dataset-file，公开基准对齐） ----
@@ -657,6 +753,11 @@ struct MemoryEntry {
     body: String,
     #[serde(default)]
     tags: Vec<String>,
+    /// 轮级事件时间原串（M91 T7，`--sow pipeline` 消费；convert 产物经
+    /// convert_bench 落盘的 `at?` 键回读）。缺键 = None（memory 播种
+    /// 路径不消费，零漂移）。
+    #[serde(default)]
+    at: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -730,6 +831,16 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
             tags: m.tags.clone(),
         })
         .collect();
+    // M91 T7：轮级 origin 旁路（at 原串 + id 结构会话键；MemSeed 不动——
+    // memory 播种路径零感知）
+    let turns: Vec<TurnSeed> = file
+        .memories
+        .iter()
+        .map(|m| TurnSeed {
+            at: m.at.clone(),
+            key: turn_session_key(&m.id),
+        })
+        .collect();
 
     let mut cases: Vec<CaseSeed> = Vec::with_capacity(file.queries.len());
     for (
@@ -791,7 +902,11 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
             answer,
         });
     }
-    Ok(Dataset { memories, cases })
+    Ok(Dataset {
+        turns,
+        memories,
+        cases,
+    })
 }
 
 /// M58 `--dataset-format` 装载分派（纯函数，供测试直锁）：Auto = 读文件
@@ -907,6 +1022,25 @@ struct EvalReport {
     /// （缺省报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     qa_judge: Option<QaJudgeMetrics>,
+    /// pipeline 臂溯源块（M91 T8，R-M91-11）：`--sow pipeline` 才出现
+    /// （memory 臂 None → 键不出现，缺省报告逐字节零漂移）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pipeline: Option<PipelineInfo>,
+}
+
+/// pipeline 臂溯源块（M91 T8，R-M91-11）：13 臂消融账本的读数防混锚——
+/// 同一份报告落盘后须能自证来自哪条打分轨。`scoring` = "segments"
+/// （transcript 通道开：T/H 臂——ranked = transcript_hits 段 id）|
+/// "pointers"（通道关：D 臂——蒸馏 hits 经 `lt:t:` 指针回溯，
+/// [`pipeline_pointer_ranked`]）；`segments` = 管线播种段数；
+/// `pointer_resolved` / `pointer_unresolved` = 指针回溯命中 / 占位计数
+/// （segments 轨恒 0/0——回溯面未启用）。
+#[derive(Debug, serde::Serialize)]
+struct PipelineInfo {
+    scoring: &'static str,
+    segments: usize,
+    pointer_resolved: usize,
+    pointer_unresolved: usize,
 }
 
 /// 数据集溯源块（M19 additive）：`source` = "synth"（`--suite` 生成）
@@ -940,7 +1074,8 @@ struct Subsets {
 
 /// QA-judge 指标块（报告顶层 `qa_judge` 键；旗标关 = [`Option::is_none`]
 /// → 键不出现，缺省报告逐字节零漂移）。`n` = 进 QA 链的查询数（HTTP 400
-/// skip 与缺 answer 的查询不进分母）；`judge_parse_fail` = judge 输出非
+/// skip、缺 answer 与生成空 content〔重试一次后仍空，M91 T8e〕的查询
+/// 不进分母）；`judge_parse_fail` = judge 输出非
 /// 严格 "0"/"1" 的次数（该查询按 0 计，不剔分母）；`judge_model` =
 /// 生成/judge 共用 chat 端点的模型名（读数溯源）。
 #[derive(Debug, serde::Serialize)]
@@ -952,8 +1087,9 @@ struct QaJudgeMetrics {
     /// 逐查询分数明细（M37，R-M37-3；M38 改 opt-in）：仅
     /// `--qa-judge --qa-per-query` 双开时 Some（收集链恒收集不动——构造
     /// 门按旗标置 Some/None，见 M38 体积面收窄；LOCOMO n≈1297 时 ~8k
-    /// 行 pretty JSON）；长度 = `n`（进 QA 链查询数——HTTP 400 skip 与
-    /// 缺 answer 不进，parse fail 进且 score=0.0）；仅 --qa-judge / qa
+    /// 行 pretty JSON）；长度 = `n`（进 QA 链查询数——HTTP 400 skip、
+    /// 缺 answer 与生成空 content 跳过〔M91 T8e〕不进，parse fail 进且
+    /// score=0.0）；仅 --qa-judge / qa
     /// 关 = None → 键不出现（qa 关时随 qa_judge 键整体缺席，缺省报告
     /// 逐字节零漂移，回到 M37 前形态）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1041,6 +1177,14 @@ struct QaChat {
     /// 对照臂经 `--qa-context-top 200` 覆盖。只动 QA 上下文与日期回溯
     /// 窗，检索打分（r@k/MRR）不受影响。
     context_top: usize,
+    /// QA 上下文 transcript 段全文渲染模式（M91 T8d，R-M91-17）：
+    /// EXTRA_TOML `[search] transcript_render` 的 eval 侧视图
+    /// （[`eval_extra_transcript_render`]——与 serve 同串同键，渲染天然
+    /// 同 mode）；只消费在 pipeline 臂 QA 上下文的段全文构造
+    /// （[`qa_context_transcripts`]），memory 臂 transcript_hits 恒空
+    /// 不消费。随 QA 链携带（消费面唯一在 QA 上下文构造，env 读取只在
+    /// 生产 [`execute`]）。
+    transcript_render: TranscriptRender,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -1260,6 +1404,62 @@ fn judge_user(question: &str, gold: &str, candidate: &str) -> String {
     )
 }
 
+/// QA 生成空 content 错误判别（M91 T8e）：lingtai-core 对 thinking 模型
+/// 正文留空的 bail 文案锚（`response has empty content`——core 侧字符串
+/// bail 无类型面，eval 侧按文案判别；生产面零改动）。
+fn is_empty_content_err(e: &anyhow::Error) -> bool {
+    e.to_string().contains("response has empty content")
+}
+
+/// QA 生成空 content 重试提示行（M91 T8e，stderr；纯函数化供测试锁，
+/// adopt_skip_note 同款先例）：单问重试的可见性——静默重试会掩盖端点
+/// 系统性空正文（每问都触发 = 配置问题而非偶发，读数面应能看见）。
+fn qa_gen_retry_note(query: &str) -> String {
+    format!("note: qa-judge gen empty content, retrying once (query {query:?})")
+}
+
+/// QA 生成空 content 跳过计数行（M91 T8e，stderr 汇总；纯函数化供测试
+/// 锁，qa_skip_line 同款先例）：重试一次后仍空正文的查询数——该问不
+/// 进 QA 分母，不静默缩分母。
+fn qa_gen_empty_skip_line(n: usize) -> String {
+    format!("qa-judge: {n} queries skipped (empty content after retry)")
+}
+
+/// QA 生成调用 + 空 content 单问重试（M91 T8e，d-prod 实测：特定 query
+/// 稳定触发 omlx thinking 空正文——fail-fast 一次即崩整评测，两次跑数
+/// 同位置挂）。空 content → 原样重试 1 次（同 prompt 同参数）：重试
+/// 成功照常返回；重试仍空 → `Ok(None)`（该问跳过 QA 链——调用方计数
+/// 汇总、报告 n 减一，检索打分照常，不炸整评测）。非空 content 失败
+///（连接错 / 5xx / decode）原样上抛——配置性/自身缺陷性失败不静默记
+/// 0 分毒化读数，既有硬中断口径不变。
+async fn qa_generate(
+    client: &lingtai_core::llm::ChatClient,
+    ctx: &str,
+    query: &str,
+) -> Result<Option<lingtai_core::llm::ChatCompletion>> {
+    let user = qa_gen_user(ctx, query);
+    let completion = match client
+        .complete_with_usage(QA_SYSTEM_PROMPT, &user, QA_GEN_MAX_TOKENS)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) if is_empty_content_err(&e) => {
+            eprintln!("{}", qa_gen_retry_note(query));
+            match client
+                .complete_with_usage(QA_SYSTEM_PROMPT, &user, QA_GEN_MAX_TOKENS)
+                .await
+            {
+                Ok(c) => c,
+                // 重试仍空 → 该问跳过（调用方计数，不 Err）
+                Err(e2) if is_empty_content_err(&e2) => return Ok(None),
+                Err(e2) => return Err(e2),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(Some(completion))
+}
+
 /// QA-judge 进度行（每 [`QA_PROGRESS_EVERY`] 查询 eprintln；stdout 是
 /// 数据通道，进度走 stderr——纯函数化供测试锁，warmup_summary_line
 /// 同款先例）。
@@ -1437,6 +1637,12 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// [`ensure_qa_answers`] 前置守卫（**有效 answer 为 0** 不跑评测——
 /// 零播种零检索），再在既有逐查询循环内串行追加 生成→judge 两步
 /// （缺 answer 查询按查询跳过，见循环内注释）。
+///
+/// M91 T7 起 eval 本体在 [`eval_body_sow`]（播种形态参数化）；本口是
+/// `SowMode::Memory` 的薄包装——既有调用面（测试/直调）签名与行为零
+/// 漂移（缺省 `--sow memory` 的现行路径）。生产链走 `eval_body_sow`
+///（run_eval_with_bin 携真实 sow），非测试构建无调用面故豁免 dead_code。
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn eval_body(
     backend: &RestBackend,
@@ -1449,6 +1655,47 @@ async fn eval_body(
     warmup_secs: u64,
     pg_dsn: Option<&str>,
     qa: Option<&QaChat>,
+) -> Result<EvalReport> {
+    eval_body_sow(
+        backend,
+        dataset,
+        source,
+        ks,
+        mode,
+        adopt,
+        data_dir,
+        warmup_secs,
+        pg_dsn,
+        qa,
+        SowMode::Memory,
+        // memory 臂不消费通道旗标（打分恒 ids 映射）——占位 false
+        false,
+    )
+    .await
+}
+
+/// [`eval_body`] 的播种形态参数化形态（M91 T7）：`sow = Pipeline` 时
+/// 播种/打分/QA 三面换轨（见函数体内 M91 注释）；`Memory` 与既有行为
+/// 逐字节一致（既有测试/直调路径走 [`eval_body`] 薄包装，零漂移由
+/// 构造保证）。`transcript_channel_on`（M91 T8，R-M91-11）= EXTRA_TOML
+/// `[search] transcript_enabled` 的 eval 侧视图（[`execute`] 解析注入，
+/// [`eval_extra_transcript_channel`]）：pipeline 臂打分轨自动选择——
+/// true = 段打分（T/H 臂）、false = 蒸馏 hits 指针回溯（D 臂）；memory
+/// 臂不消费。
+#[allow(clippy::too_many_arguments)]
+async fn eval_body_sow(
+    backend: &RestBackend,
+    dataset: &Dataset,
+    source: &str,
+    ks: &[usize],
+    mode: &str,
+    adopt: u32,
+    data_dir: Option<&Path>,
+    warmup_secs: u64,
+    pg_dsn: Option<&str>,
+    qa: Option<&QaChat>,
+    sow: SowMode,
+    transcript_channel_on: bool,
 ) -> Result<EvalReport> {
     // QA-judge 前置守卫（M29）：有效 answer 为 0 才拒（不进管线——
     // execute 层同款早失败，此处兜底测试/直调路径）；部分缺失放行，
@@ -1463,6 +1710,8 @@ async fn eval_body(
     // = 每臂独立 database（CREATE DATABASE lingtai_eval_arm1/arm2 …），
     // 与 sqlite 的 cp -r 副本铁律同语义（recency 回写互污）。stats
     // 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
+    // M91 T7：pipeline 臂的污染面是 transcripts（段直写不打 memory 行）
+    // ——memory 面读数恒 0 会让守卫静默空转，段计数一并门。
     if pg_dsn.is_some() {
         if let Some(n) = memory_count(backend).await {
             if n > 0 {
@@ -1473,102 +1722,149 @@ async fn eval_body(
                 );
             }
         }
-    }
-    // 播种/复用分派（M28 --data-dir）。播种（scope 四槽轮转；add 内联
-    // 嵌入——embedding 态下向量即时就位；外部数据集的 title/tags 透传，
-    // type 恒按数据集，走既有 NewMemory 校验）并发化（窗口
-    // [`EVAL_CONCURRENCY`]），ids 按请求序归位。
-    let ids = match data_dir.and_then(load_seed_map) {
-        Some(map) => {
-            // 指纹防错位（M28 T2 修复）：map.memories 是建库数据集的语料数
-            // 指纹——与当前数据集不符 = 换过 --suite/--seed/--dataset-file 而
-            // 目录没换，重播会叠加语料、沿用会错位打分，都拒
-            if map.memories != dataset.memories.len() {
-                bail!(
-                    "eval-seed-map.json 指纹不符：预热库由 {} 条 memories 的数据集构建，\
-                     当前数据集 {} 条——请用同数据集（--suite/--seed/--dataset-file 与首跑\
-                     一致）或删目录重建",
-                    map.memories,
-                    dataset.memories.len()
-                );
-            }
-            // 库实况校验（M28 T2 评审 I-2）：map 在而库不在/变小 = 删库留
-            // map 或库损坏——复用会拿空库打全零报告，拒（stats 不可读时
-            // 跳过，与空库守卫同款尽力而为）
-            if let Some(n) = memory_count(backend).await {
-                if n as usize != map.memories {
+        if sow == SowMode::Pipeline {
+            if let Some(n) = transcript_count(backend).await {
+                if n > 0 {
                     bail!(
-                        "库实况与 seed-map 不符：目录含 {n} 条记忆，seed-map 记录 {} 条\
-                         ——库文件缺失/损坏？请删目录重建",
-                        map.memories
+                        "PG 评测库非空（{n} 条 transcripts 段）——--sow pipeline 需空库\
+                         起步：换新 database 重跑（段 upsert 键域按数据集会话键变化，\
+                         换数据集重播会残留旧段污染检索面）"
                     );
                 }
             }
-            eprintln!(
-                "reusing prebuilt store at {} ({} memories)",
-                data_dir
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                map.ids.len()
-            );
-            // adopt 注入只在播种路有意义（M28 T2 评审 M-1）：复用库的时间戳
-            // 是 A/B 旋钮面，重放即污染——给出显式提示而非静默忽略
-            if adopt > 0 {
-                eprintln!("{}", adopt_skip_note(adopt));
-            }
-            map.ids
         }
-        None => {
-            // 空库守卫（M28 T2 修复）：--data-dir 复用判定未命中而库非空 =
-            // 首跑崩溃残留（seed-map 末写）或 map 格式不符——重播会叠加语料，
-            // 拒并给重建指引。仅 --data-dir 路径（缺省临时库恒新，零漂移）；
-            // stats 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
+    }
+    // 播种分派（M91 T7 --sow）：pipeline = 管线化播种（切段 → POST
+    // /api/transcripts 段直写，[`pipeline_seed`]）——段播种无 pending
+    // 语义，`--adopt`（memory 的访问历史注入）与 seed-map 复用面
+    // （memory 播种专属：ids 指纹 + confidence/recency 旋钮）一并跳过，
+    // 给出显式提示而非静默忽略；memory = 既有播种/复用分派零改动
+    //（M28 --data-dir。播种（scope 四槽轮转；add 内联嵌入——embedding
+    // 态下向量即时就位；外部数据集的 title/tags 透传，type 恒按数据集，
+    // 走既有 NewMemory 校验）并发化（窗口 [`EVAL_CONCURRENCY`]），ids
+    // 按请求序归位）。
+    let ids: Vec<String>;
+    let pipe: Option<PipelineSeed> = match sow {
+        SowMode::Pipeline => {
+            if adopt > 0 {
+                // fix-1 Minor-2：pipeline 语境专用文案（fresh run 无效——
+                // 非复用库路的数据时序问题，是播种形态不兼容）
+                eprintln!("{}", adopt_pipeline_note(adopt));
+            }
             if data_dir.is_some() {
-                if let Some(n) = memory_count(backend).await {
-                    if n > 0 {
-                        bail!(
-                            "目录已含 {n} 条记忆——首跑崩溃残留？（seed-map 未写或格式不符）\
-                             请删目录重建或换空目录"
-                        );
-                    }
-                }
-            }
-            let ids = seed_store(backend, dataset).await?;
-
-            // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
-            // 查询 gold 集前 N 条发 GET 触服务端 last_accessed_at（get 底账语义），
-            // 给 gold 注入人工行为历史，使 LINGTAI_EVAL_EXTRA_TOML 注入的
-            // `[search]` recency 旋钮首次可在有访问记录的数据上 A/B。失败仅跳过
-            // 不中断（度量轨，非正确性路径）；N=0 → 零注入（现状零漂移）。
-            let targets = adopt_targets(dataset, adopt as usize);
-            for &i in &targets {
-                let _ = backend.get(&ids[i]).await;
-            }
-            if !targets.is_empty() {
                 eprintln!(
-                    "adoption injected: {} items (gold 前 {} 条/查询)",
-                    targets.len(),
-                    adopt
+                    "note: --data-dir seed-map reuse is memory-sow only; \
+                     pipeline re-sows via transcript upsert (idempotent)"
                 );
             }
+            // memory ids 在本臂无语义（打分走段 gold），占位空表——
+            // 确定性初始化（后续消费面均按 sow 分支守卫）
+            ids = Vec::new();
+            Some(pipeline_seed(backend, dataset, source).await?)
+        }
+        SowMode::Memory => {
+            ids = match data_dir.and_then(load_seed_map) {
+                Some(map) => {
+                    // 指纹防错位（M28 T2 修复）：map.memories 是建库数据集的语料数
+                    // 指纹——与当前数据集不符 = 换过 --suite/--seed/--dataset-file 而
+                    // 目录没换，重播会叠加语料、沿用会错位打分，都拒
+                    if map.memories != dataset.memories.len() {
+                        bail!(
+                            "eval-seed-map.json 指纹不符：预热库由 {} 条 memories 的数据集构建，\
+                     当前数据集 {} 条——请用同数据集（--suite/--seed/--dataset-file 与首跑\
+                     一致）或删目录重建",
+                            map.memories,
+                            dataset.memories.len()
+                        );
+                    }
+                    // 库实况校验（M28 T2 评审 I-2）：map 在而库不在/变小 = 删库留
+                    // map 或库损坏——复用会拿空库打全零报告，拒（stats 不可读时
+                    // 跳过，与空库守卫同款尽力而为）
+                    if let Some(n) = memory_count(backend).await {
+                        if n as usize != map.memories {
+                            bail!(
+                                "库实况与 seed-map 不符：目录含 {n} 条记忆，seed-map 记录 {} 条\
+                         ——库文件缺失/损坏？请删目录重建",
+                                map.memories
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "reusing prebuilt store at {} ({} memories)",
+                        data_dir
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        map.ids.len()
+                    );
+                    // adopt 注入只在播种路有意义（M28 T2 评审 M-1）：复用库的时间戳
+                    // 是 A/B 旋钮面，重放即污染——给出显式提示而非静默忽略
+                    if adopt > 0 {
+                        eprintln!("{}", adopt_skip_note(adopt));
+                    }
+                    map.ids
+                }
+                None => {
+                    // 空库守卫（M28 T2 修复）：--data-dir 复用判定未命中而库非空 =
+                    // 首跑崩溃残留（seed-map 末写）或 map 格式不符——重播会叠加语料，
+                    // 拒并给重建指引。仅 --data-dir 路径（缺省临时库恒新，零漂移）；
+                    // stats 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
+                    if data_dir.is_some() {
+                        if let Some(n) = memory_count(backend).await {
+                            if n > 0 {
+                                bail!(
+                                    "目录已含 {n} 条记忆——首跑崩溃残留？（seed-map 未写或格式不符）\
+                             请删目录重建或换空目录"
+                                );
+                            }
+                        }
+                    }
+                    let ids = seed_store(backend, dataset).await?;
 
-            // 语料异质化（调参信号）：REST add 的 confidence 恒 0.5、无访问历史
-            // ——全同置信 + 零 recency 下加权因子是数学 no-op，`[search]` 开/关
-            // 的 A/B 读不出差异。按槽位确定性打散：confidence 0.4..0.9（PATCH），
-            // 每第 3 条触发一次读取（get 刷 last_accessed_at = recency 信号）。
-            // M28 并发化（每条内部保持 PATCH → GET 顺序）。
-            heterogenize_corpus(backend, &ids).await?;
+                    // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
+                    // 查询 gold 集前 N 条发 GET 触服务端 last_accessed_at（get 底账语义），
+                    // 给 gold 注入人工行为历史，使 LINGTAI_EVAL_EXTRA_TOML 注入的
+                    // `[search]` recency 旋钮首次可在有访问记录的数据上 A/B。失败仅跳过
+                    // 不中断（度量轨，非正确性路径）；N=0 → 零注入（现状零漂移）。
+                    let targets = adopt_targets(dataset, adopt as usize);
+                    for &i in &targets {
+                        let _ = backend.get(&ids[i]).await;
+                    }
+                    if !targets.is_empty() {
+                        eprintln!(
+                            "adoption injected: {} items (gold 前 {} 条/查询)",
+                            targets.len(),
+                            adopt
+                        );
+                    }
 
-            if let Some(dir) = data_dir {
-                save_seed_map(dir, &ids)?;
-            }
-            ids
+                    // 语料异质化（调参信号）：REST add 的 confidence 恒 0.5、无访问历史
+                    // ——全同置信 + 零 recency 下加权因子是数学 no-op，`[search]` 开/关
+                    // 的 A/B 读不出差异。按槽位确定性打散：confidence 0.4..0.9（PATCH），
+                    // 每第 3 条触发一次读取（get 刷 last_accessed_at = recency 信号）。
+                    // M28 并发化（每条内部保持 PATCH → GET 顺序）。
+                    heterogenize_corpus(backend, &ids).await?;
+
+                    if let Some(dir) = data_dir {
+                        save_seed_map(dir, &ids)?;
+                    }
+                    ids
+                }
+            };
+            None
         }
     };
 
-    // warmup 收敛等待（M28 --warmup-secs）：复用/播种两路径之后、首查询前
+    // warmup 收敛等待（M28 --warmup-secs）：复用/播种两路径之后、首查询前。
+    // M91 T7：pipeline 臂换 encode 收敛（dream.encode 段扫描数两间隔持平
+    //——D/H 臂 encode 蒸馏的等待面；memory 臂沿边集收敛零改动）
     if warmup_secs > 0 {
-        warmup_converge(backend, &ids, warmup_secs).await?;
+        match sow {
+            SowMode::Pipeline => {
+                let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
+                warmup_encode_converge(backend, warmup_secs, target).await?
+            }
+            SowMode::Memory => warmup_converge(backend, &ids, warmup_secs).await?,
+        }
     }
 
     // 逐查询打分（limit = max k；返回序即排名）。单查询 HTTP 400（tantivy
@@ -1597,6 +1893,10 @@ async fn eval_body(
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
     let mut qa_no_answer = 0usize;
+    // M91 T8e：QA 生成空 content 重试后仍空的跳过计数（该问不进 QA
+    // 分母——报告 n 相应减一；stderr 汇总行在循环后；fail-fast 崩整
+    // 评测的跑数阻断修复）
+    let mut qa_gen_empty = 0usize;
     // M58：answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
     // complete 不计量）——qa=None 时零累计不动（零漂移）
     let mut qa_prompt_tokens = 0u64;
@@ -1612,22 +1912,60 @@ async fn eval_body(
     // 与无事件日期命中计数（旗标关恒 0 = 零回溯零输出，零漂移）
     let mut qa_date_cache: HashMap<(String, String), Option<String>> = HashMap::new();
     let mut qa_date_missing = 0usize;
+    // M91 T7：transcript 通道命中累计（pipeline 臂的通道可观测信号——
+    // 冒烟/消融跑数「通道非空」读数面，循环后 stderr 汇总行；memory 臂
+    // 恒 0 不出，零漂移）
+    let mut pipeline_hits = 0usize;
+    // M91 T8（R-M91-11）：D 臂指针回溯计数（resolved = 指针解析且段在
+    // covers；total = hits 总数）——循环后 stderr 汇总 + 报告溯源块；
+    // 段打分轨（通道开）恒 0/0
+    let mut pointer_resolved = 0usize;
+    let mut pointer_total = 0usize;
     for (i, c) in dataset.cases.iter().enumerate() {
-        let hits = match backend
-            .search_with_limit_graded(&c.query, None, None, max_k)
-            .await
-        {
-            Ok(hits) => hits,
-            Err(SearchError::Http { status, .. }) if status == reqwest::StatusCode::BAD_REQUEST => {
-                skipped_idx.push(i);
-                continue;
+        // M91 T7：pipeline 臂取数换 `/api/search` 完整响应（hits +
+        // additive transcript_hits 两键一并；ranked = transcript_hits 段
+        // session_id）；memory 臂沿 [`search_with_limit_graded`]（丢弃
+        // transcript_hits——serve 端即使经 EXTRA_TOML 开了通道也不进
+        // memory 打分，现行行为零漂移）。400 降级 / 其余硬失败两臂同口径。
+        let (hits, transcript_hits): (Vec<MemoryDto>, Vec<TranscriptHitDto>) = match sow {
+            SowMode::Pipeline => {
+                match backend
+                    .search_hits_transcripts_graded(&c.query, None, None, max_k)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(SearchError::Http { status, .. })
+                        if status == reqwest::StatusCode::BAD_REQUEST =>
+                    {
+                        skipped_idx.push(i);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context(format!("检索失败（query {:?}）", c.query)));
+                    }
+                }
             }
-            Err(e) => {
-                return Err(
-                    anyhow::Error::from(e).context(format!("检索失败（query {:?}）", c.query))
-                );
+            SowMode::Memory => {
+                match backend
+                    .search_with_limit_graded(&c.query, None, None, max_k)
+                    .await
+                {
+                    Ok(h) => (h, Vec::new()),
+                    Err(SearchError::Http { status, .. })
+                        if status == reqwest::StatusCode::BAD_REQUEST =>
+                    {
+                        skipped_idx.push(i);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context(format!("检索失败（query {:?}）", c.query)));
+                    }
+                }
             }
         };
+        pipeline_hits += transcript_hits.len();
         // QA-judge 链（M29 --qa-judge）：嵌在逐查询循环内**串行**执行
         // （与打分循环同序——recency 回写时序不受 QA 流量扰动）。两类
         // 查询不进 QA 分母：①HTTP 400 skip（上方 continue）；②缺 answer
@@ -1664,68 +2002,131 @@ async fn eval_body(
                 } else {
                     Vec::new()
                 };
-                let ctx = qa_context(window, chat.context_date, &dates, chat.context_top);
+                // M91 T7：QA 上下文在 hits 窗后并入 transcript 块（原文
+                // 证据层与提炼层并列，R-M91-2 消费面形态）。**T8d
+                // （R-M91-17）起 pipeline 臂正文换段全文**：按 hit 的
+                // session_id 从 PipelineSeed::content_of join（serve
+                // snippet 的 200 字符截断不再进上下文），渲染 eval 侧
+                // 构造（render 与 serve 同 EXTRA_TOML 同 mode，逐字一致）
+                // + 预算尾裁；memory 臂 pipe 恒 None → snippet 原样
+                // 中继（transcript_hits 恒空，路径不可达，零漂移）。
+                let mem_ctx = qa_context(window, chat.context_date, &dates, chat.context_top);
+                let tr_ctx = qa_context_transcripts(
+                    &transcript_hits,
+                    chat.context_top,
+                    pipe.as_ref(),
+                    chat.transcript_render,
+                    chrono::Utc::now(),
+                    QA_TRANSCRIPT_CTX_BUDGET_TOKENS,
+                );
+                let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
+                    (true, true) => String::new(),
+                    (true, false) => tr_ctx,
+                    (false, true) => mem_ctx,
+                    (false, false) => format!("{mem_ctx}\n---\n{tr_ctx}"),
+                };
                 // M58 answerer 计量：生成切 complete_with_usage（judge 沿
                 // complete——8-token 判分不进计量口径）；usage 逐题累计进
-                // 报告 qa_judge.token_usage
-                let completion = chat
-                    .client
-                    .complete_with_usage(
-                        QA_SYSTEM_PROMPT,
-                        &qa_gen_user(&ctx, &c.query),
-                        QA_GEN_MAX_TOKENS,
-                    )
+                // 报告 qa_judge.token_usage。M91 T8e：生成经
+                // [`qa_generate`]（空 content 单问重试一次；重试仍空 →
+                // 该问跳过 QA 链——qa_gen_empty 计数、检索打分照常，
+                // 不炸整评测；非空 content 失败仍硬中断）
+                if let Some(completion) = qa_generate(&chat.client, &ctx, &c.query)
                     .await
-                    .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?;
-                qa_prompt_tokens += completion.prompt_tokens;
-                qa_completion_tokens += completion.completion_tokens;
-                let generated = completion.content;
-                let verdict = chat
-                    .client
-                    .complete(
-                        JUDGE_SYSTEM_PROMPT,
-                        &judge_user(&c.query, gold, &generated),
-                        JUDGE_MAX_TOKENS,
-                    )
-                    .await
-                    .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
-                let (s, parsed) = parse_judge(&verdict);
-                qa_sum += s;
-                qa_n += 1;
-                if !parsed {
-                    qa_fail += 1;
-                }
-                // M37 per_query（R-M37-3）：与 by_subset 同点收集——idx =
-                // dataset.queries 下标（400-skip 在上方 continue，下标
-                // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
-                // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
-                // join 自行按 subset 值拆）
-                qa_per_query.push(PerQueryScore {
-                    idx: i,
-                    subset: c.subset.clone(),
-                    score: s,
-                });
-                // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
-                //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
-                // 照常含（分层是切面，不是替代读数）
-                if let Some(buckets) = qa_by_subset.as_mut() {
-                    if c.subset != SUBSET_DEFAULT {
-                        let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
-                        e.0 += s;
-                        e.1 += 1;
+                    .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?
+                {
+                    qa_prompt_tokens += completion.prompt_tokens;
+                    qa_completion_tokens += completion.completion_tokens;
+                    let generated = completion.content;
+                    let verdict = chat
+                        .client
+                        .complete(
+                            JUDGE_SYSTEM_PROMPT,
+                            &judge_user(&c.query, gold, &generated),
+                            JUDGE_MAX_TOKENS,
+                        )
+                        .await
+                        .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+                    let (s, parsed) = parse_judge(&verdict);
+                    qa_sum += s;
+                    qa_n += 1;
+                    if !parsed {
+                        qa_fail += 1;
                     }
-                }
-                if qa_n % QA_PROGRESS_EVERY == 0 {
-                    eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+                    // M37 per_query（R-M37-3）：与 by_subset 同点收集——idx =
+                    // dataset.queries 下标（400-skip 在上方 continue，下标
+                    // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
+                    // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
+                    // join 自行按 subset 值拆）
+                    qa_per_query.push(PerQueryScore {
+                        idx: i,
+                        subset: c.subset.clone(),
+                        score: s,
+                    });
+                    // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
+                    //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
+                    // 照常含（分层是切面，不是替代读数）
+                    if let Some(buckets) = qa_by_subset.as_mut() {
+                        if c.subset != SUBSET_DEFAULT {
+                            let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
+                            e.0 += s;
+                            e.1 += 1;
+                        }
+                    }
+                    if qa_n % QA_PROGRESS_EVERY == 0 {
+                        eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+                    }
+                } else {
+                    // 重试后仍空 content：跳过该问 QA 链（judge 不调用、
+                    // usage 不累计、n/per_query/by_subset 均不含）——循环后
+                    // stderr 计数行；下方检索打分照常执行
+                    qa_gen_empty += 1;
                 }
             } else {
                 qa_no_answer += 1;
             }
         }
+        // M91 T7 打分换轨：pipeline 臂 gold = covers 相交段集
+        // （[`pipeline_gold_segments`] 预映——subset_metrics 公式零改动
+        // 复用，spec §2.2 确定性不经 `lt:t:` 指针）；ranked 按**通道
+        // 开关自动选轨**（M91 T8，R-M91-11）：通道开（T/H 臂）=
+        // transcript_hits 段 session_id（原文层检索读数）；通道关（D 臂）
+        // = 蒸馏 hits 的 `lt:t:` 指针回溯（[`pipeline_pointer_ranked`]——
+        // 蒸馏水位读数；无指针/他库段按未命中占位）。memory 臂沿 ids
+        // 映射（现行零漂移）
+        let (gold, ranked): (Vec<String>, Vec<String>) = match sow {
+            SowMode::Pipeline => {
+                let seed = pipe
+                    .as_ref()
+                    .expect("pipeline 臂恒持 PipelineSeed（播种分派同臂构造）");
+                let gold_segs = pipeline_gold_segments(seed, &c.gold);
+                if transcript_channel_on {
+                    (
+                        gold_segs,
+                        transcript_hits
+                            .iter()
+                            .map(|h| h.session_id.clone())
+                            .collect(),
+                    )
+                } else {
+                    let ranked = pipeline_pointer_ranked(seed, &hits);
+                    pointer_resolved += ranked
+                        .iter()
+                        .filter(|s| seed.covers.contains_key(*s))
+                        .count();
+                    pointer_total += hits.len();
+                    (gold_segs, ranked)
+                }
+            }
+            SowMode::Memory => (
+                c.gold.iter().map(|&gi| ids[gi].clone()).collect(),
+                hits.into_iter().map(|h| h.id).collect(),
+            ),
+        };
         scored.push(ScoredCase {
             subset: c.subset.clone(),
-            gold: c.gold.iter().map(|&gi| ids[gi].clone()).collect(),
-            ranked: hits.into_iter().map(|h| h.id).collect(),
+            gold,
+            ranked,
         });
     }
     if !skipped_idx.is_empty() {
@@ -1739,11 +2140,35 @@ async fn eval_body(
     if qa.is_some() && qa_no_answer > 0 {
         eprintln!("{}", qa_skip_line(qa_no_answer));
     }
+    // QA 生成空 content 跳过计数（M91 T8e）：重试一次后仍空正文的查询
+    // 数——该问不进 QA 分母（报告 n 减一），不炸整评测；stderr 一行，
+    // 不静默缩分母（qa_gen_empty_skip_line）
+    if qa.is_some() && qa_gen_empty > 0 {
+        eprintln!("{}", qa_gen_empty_skip_line(qa_gen_empty));
+    }
     // 无事件日期命中的汇总（M35 Task 1）：--qa-context-date 开时无指针 /
     // 回溯 missing / owner 反解失败的命中计数——不猜日期也不静默（旗标
     // 关恒 0 不出，零漂移）
     if qa_date_missing > 0 {
         eprintln!("{}", qa_context_date_skip_line(qa_date_missing));
+    }
+    // transcript 通道命中汇总（M91 T7）：pipeline 臂的「通道非空」可观测
+    // 信号（recall 数字之外的冒烟/消融读数面）；memory 臂恒 0 不出
+    if sow == SowMode::Pipeline {
+        eprintln!("{}", pipeline_hits_line(pipeline_hits, dataset.cases.len()));
+    }
+    // 指针回溯汇总（M91 T8，R-M91-11）：D 形态（pipeline + 通道关）的
+    // 回溯命中/占位计数——「回溯非空 + 占位可见」不静默（段打分轨恒
+    // 0/0 不出；memory 臂不属 pipeline 不出）
+    if sow == SowMode::Pipeline && !transcript_channel_on {
+        eprintln!(
+            "{}",
+            pipeline_pointer_line(
+                pointer_resolved,
+                pointer_total - pointer_resolved,
+                dataset.cases.len()
+            )
+        );
     }
 
     // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
@@ -1751,7 +2176,8 @@ async fn eval_body(
     // 外部数据集无 lexical 子集时探针退用首条**未跳过**查询（400 语法类
     // 查询重放必再 400——不能作探针，否则误报 FAIL），只断「有命中时无
     // 越界」——空命中是 n/a 信息而非 FAIL（M19 拆信号，probe_hits 记
-    // 命中数）
+    // 命中数）。M91 T7：pipeline 臂无 memory 语料（段不打 scope），探针
+    // 无从断言 → 直呈 (true, 0)，展示层 n/a（空命中 ≠ 越界泄漏）
     let not_skipped = |i: usize| !skipped_idx.contains(&i);
     let lexical_probe = dataset
         .cases
@@ -1767,8 +2193,9 @@ async fn eval_body(
             .find(|(i, _)| not_skipped(*i))
             .map(|(_, c)| c)
     });
-    let (scope_prefix_ok, probe_hits) = match probe {
-        Some(c) => match backend
+    let (scope_prefix_ok, probe_hits) = match (probe, sow) {
+        (_, SowMode::Pipeline) => (true, 0),
+        (Some(c), SowMode::Memory) => match backend
             .search_with_limit(&c.query, None, Some("team:*"), 20)
             .await
         {
@@ -1778,7 +2205,7 @@ async fn eval_body(
             }
             Err(_) => (false, 0),
         },
-        None => (true, 0),
+        (None, SowMode::Memory) => (true, 0),
     };
 
     // 向量行数（embedding 态读数有效性的旁证）
@@ -1875,6 +2302,22 @@ async fn eval_body(
                 completion_tokens: qa_completion_tokens,
             }),
         }),
+        // pipeline（M91 T8，R-M91-11）：pipeline 臂的打分轨/段数/回溯
+        // 计数溯源块——13 臂消融账本的读数防混锚（memory 臂 None →
+        // 键不出现，缺省报告逐字节零漂移）
+        pipeline: match sow {
+            SowMode::Memory => None,
+            SowMode::Pipeline => Some(PipelineInfo {
+                scoring: if transcript_channel_on {
+                    "segments"
+                } else {
+                    "pointers"
+                },
+                segments: pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0),
+                pointer_resolved,
+                pointer_unresolved: pointer_total - pointer_resolved,
+            }),
+        },
     })
 }
 
@@ -2012,10 +2455,31 @@ async fn memory_count(backend: &RestBackend) -> Option<u64> {
     v["memories"]["total"].as_u64()
 }
 
+/// `GET /api/stats` 的 transcripts 计数（M91 T7：pipeline 臂的空库守卫
+/// 读数——memories.total 对段直写库恒 0，守卫若只看 memory 面即静默空转；
+/// memory_count 同款尽力而为形态）。
+async fn transcript_count(backend: &RestBackend) -> Option<u64> {
+    let url = backend.base.join("/api/stats").ok()?;
+    let resp = reqwest::get(url).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: serde_json::Value = resp.json().await.ok()?;
+    v["transcripts"].as_u64()
+}
+
 /// 复用路跳过 adopt 注入的 stderr 提示（M28 T2 评审 M-1）：格式经纯函数
 /// 供测试锁（eprintln 走 libtest 捕获不可断）。
 fn adopt_skip_note(adopt: u32) -> String {
     format!("note: --adopt {adopt} skipped on prebuilt store (adoption needs fresh run)")
+}
+
+/// `--sow pipeline` 跳过 --adopt 的 stderr 提示（M91 T7 fix-1 Minor-2）：
+/// 与复用库路不同因——adopt 是 memory 播种的 gold GET 访问历史注入面，
+/// 段播种无 pending/gold-id 语义，**换 fresh run 同样无效**（复用库路的
+/// "needs fresh run" 文案在本语境误导）；纯函数化供测试锁。
+fn adopt_pipeline_note(adopt: u32) -> String {
+    format!("note: --adopt {adopt} skipped on --sow pipeline (adoption is memory-sow only)")
 }
 
 /// 单轮 warmup 读数：ids 均匀 [`WARMUP_SAMPLES`] 样本，逐个
@@ -2135,6 +2599,497 @@ async fn fetch_vectors(backend: &RestBackend) -> u64 {
     }
 }
 
+// ---- M91 T7（--sow pipeline）：管线化播种（切段 → POST /api/transcripts） ----
+
+/// 管线化播种缺 `at` 轮的合成时序基点（synth / wire 缺键 / LME 不可得）：
+/// 基点 + 全局轮序递增分钟（[`pipeline_turn_ts`]）——同数据集逐字节
+/// 确定（评测专用语义，模块头记档）；递增分钟 < 30min 窗 → 条数窗（20
+/// 条）切段，synth 冒烟的可跑性由它保证。
+fn pipeline_ts_base() -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone as _;
+    chrono::Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .single()
+        .expect("常量日期合法")
+}
+
+/// 星期词判定（[`parse_lme_slash_ts`] 裸星期词段的剥除词表）：chrono
+/// `%a`/`%A` 可解析词表的小写全集——三字缩写 + 全称，大小写不敏感。
+fn is_weekday_word(w: &str) -> bool {
+    const WEEKDAYS: [&str; 14] = [
+        "mon",
+        "monday",
+        "tue",
+        "tuesday",
+        "wed",
+        "wednesday",
+        "thu",
+        "thursday",
+        "fri",
+        "friday",
+        "sat",
+        "saturday",
+        "sun",
+        "sunday",
+    ];
+    WEEKDAYS.contains(&w.to_ascii_lowercase().as_str())
+}
+
+/// LME 会话级 haystack_date 的斜杠形态归一（M91 T8e，d-prod 跑数实测
+/// `2023/04/10 (Mon) 17:50`——原三态解析缺失该形态，pipeline 播种
+/// 切段轮[0] 即确定性崩）：星期段容错剥除（两形态：括号段 ` (Mon) `
+/// 整段剥——内容不校验，缩写/全称/大小写变体皆过；日期与时刻之间的
+/// 裸星期词按 [`is_weekday_word`] 词表剥）后，`YYYY/MM/DD HH:MM` /
+/// `YYYY/MM/DD`（无时刻 → 当日 00:00，date-only 同口径）两态解析；
+/// chrono 数字段宽容单/双位月日时分。剥错/余下不匹配 → None
+/// （fail-closed，确定性不变）。
+fn parse_lme_slash_ts(s: &str) -> Option<chrono::NaiveDateTime> {
+    // 括号星期段剥除（首个 ` (` 到其后首个 `)` 整段；未闭合 → None）
+    let no_paren = match s.find(" (") {
+        Some(open) => {
+            let rest = &s[open + 2..];
+            let close = rest.find(')')?;
+            format!("{} {}", &s[..open], rest[close + 1..].trim_start())
+        }
+        None => s.to_string(),
+    };
+    // 空白规整 + 裸星期词剥除（恰好「日期 星期词 时刻」三段且中段命中
+    // 词表；其余形态原样——垃圾中段落到后续解析失败，不误伤）
+    let tokens: Vec<&str> = no_paren.split_whitespace().collect();
+    let no_weekday = match tokens.as_slice() {
+        [date, wd, time] if is_weekday_word(wd) => format!("{date} {time}"),
+        _ => tokens.join(" "),
+    };
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&no_weekday, "%Y/%m/%d %H:%M") {
+        return Some(dt);
+    }
+    chrono::NaiveDate::parse_from_str(&no_weekday, "%Y/%m/%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+/// 轮事件时间归一解析（评测侧专用宽容面，四态）：RFC3339（带 offset）
+/// 直取；无时区日期时间（LOCOMO 原始轮 timestamp 的实测形态）按 UTC；
+/// LME 斜杠形态（会话级 haystack_date 的 `2023/04/10 (Mon) 17:50`——
+/// [`parse_lme_slash_ts`] 星期段容错剥除）按 UTC；date-only（LME
+/// haystack_dates 的 `2024-01-02` 形态）当日 00:00Z。皆败 → None
+///（调用方确定性报错，不静默造值）。
+fn parse_eval_ts(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    if let Ok(n) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(n.and_utc());
+    }
+    if let Some(n) = parse_lme_slash_ts(s) {
+        return Some(n.and_utc());
+    }
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|n| n.and_utc())
+}
+
+/// 单轮切段时序：`at` 在场 → 归一解析（`ts_raw` = **归一 RFC3339 串**——
+/// serve 门面严格 RFC3339 校验，原始无时区形态直上 POST 会 400；瞬间值
+/// 保真、串形态归一）；缺失 → 合成（基点 + 全局轮序递增分钟）。不可
+/// 解析 → 确定性报错（带轮下标与原串，fail-closed）。
+fn pipeline_turn_ts(i: usize, at: Option<&str>) -> Result<(chrono::DateTime<chrono::Utc>, String)> {
+    match at {
+        Some(a) => {
+            let ts = parse_eval_ts(a).ok_or_else(|| {
+                anyhow!(
+                    "轮[{i}] 事件时间不可解析：{a:?}（RFC3339 / 无时区日期时间 / LME \
+                     斜杠形态 `YYYY/MM/DD (Mon) HH:MM` / 日期 四态均不匹配）"
+                )
+            })?;
+            Ok((ts, ts.to_rfc3339()))
+        }
+        None => {
+            let ts = pipeline_ts_base() + chrono::Duration::minutes(i as i64);
+            Ok((ts, ts.to_rfc3339()))
+        }
+    }
+}
+
+/// convert 产物 id（`<conv>-s<n>-t<m>`，LoCoMo 会话样本 / LME 实例）→
+/// 会话键：剥 `-t<m>` 与 `-s<n>` 两段数字后缀（两段不齐 = 非该 id 契约
+/// ——synth / lingtai wire 任意 id）→ 单会话兜底键 "eval"。会话键是段
+/// session_id 前缀 + 会话级重排（`session_key_of` 剥 `-wNNN`）的分组面：
+/// 多会话键才使 `[search] session_weight` 机制在评测臂上可测（对齐生产
+/// ingest「一会话文件一 session_key」的切段粒度）。
+pub(crate) fn turn_session_key(id: &str) -> String {
+    fn strip_num_suffix(s: &str, tag: char) -> Option<&str> {
+        let (head, tail) = s.rsplit_once(&format!("-{tag}"))?;
+        (!tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())).then_some(head)
+    }
+    strip_num_suffix(id, 't')
+        .and_then(|mid| strip_num_suffix(mid, 's'))
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "eval".to_string())
+}
+
+/// 管线化播种产物（M91 T7）：段集 + 段↔轮覆盖 + 段事件时间——打分侧
+/// gold 判定（[`pipeline_gold_segments`]）的单一事实源。
+pub(crate) struct PipelineSeed {
+    /// 段 session_id（`<会话键>-wNNN`，播种请求序：会话键首见序 × 窗序）。
+    pub segments: Vec<String>,
+    /// 段 session_id → 语料轮下标集（`Dataset.memories` 下标；
+    /// [`segment_with_indices`] 窗内成员的事实体）。
+    pub covers: HashMap<String, Vec<usize>>,
+    /// 段 session_id → 事件时间（POST 的 `at`，归一 RFC3339）。
+    /// **T8 消费面核查记档（R-M91-11 顺带项，T7 Minor-1「只写不读」）**：
+    /// 指针回溯打分（[`pipeline_pointer_ranked`]）只消费段 session_id
+    /// （covers 键域），时刻不参与；QA 日期面（`--qa-context-date`）沿
+    /// M35 的 serve 回溯单源不改道——本地 at_of 捷径会让该旗标语义随
+    /// sow 臂分叉（memory 臂走 REST、pipeline 臂走本地映射），消融账本
+    /// 的可比性受损；报告溯源块取计数不取时刻。保留为管线播种的事实
+    /// 数据（段级时序分层读数等未来消费面就绪即用，不删）。
+    pub at_of: HashMap<String, String>,
+    /// 段 session_id → 段全文（M91 T8d，R-M91-17：QA 上下文段全文 join
+    /// 的单一事实源——eval 切段时已持有全部段 content，按 hit 的
+    /// session_id 就地取全文，不再消费 serve snippet 的 200 字符截断面；
+    /// 与 `at`/covers 同为播种时刻的事实数据，无 serve 回表依赖）。
+    pub content_of: HashMap<String, String>,
+}
+
+/// 段 gold 集（打分侧单点）：covers[seg] ∩ gold 非空的全部段——预映成
+/// [`ScoredCase::gold`] 形态后 [`subset_metrics`] 公式零改动复用
+///（recall = |gold ∩ top-k| / |gold|，MRR = 首个 gold 段名次倒数）。
+/// 每轮必属一段 → gold 非空（空 gold 的 recall 0 分母病理不出现）。
+fn pipeline_gold_segments(seed: &PipelineSeed, gold: &[usize]) -> Vec<String> {
+    seed.covers
+        .iter()
+        .filter(|(_, cover)| cover.iter().any(|g| gold.contains(g)))
+        .map(|(seg, _)| seg.clone())
+        .collect()
+}
+
+/// D 臂指针回溯（M91 T8，R-M91-11）：蒸馏 memory hit 的 sources 首
+/// `lt:t:` 指针（新格式 `lt:t:<machine>:<session_id>:<hash16>` 三段直取
+/// ——[`content_pointer_of`] 单指针语义，与 mem_source/audit 同源；encode
+/// 恒单指针，多指针时首指针胜）解析出段 session_id，经
+/// [`PipelineSeed::covers`] 判可达：指针段在 covers → 该段进 ranked；
+/// **无指针 / 旧格式 / 段不在 covers**（他库指针、轮换出局的段）→
+/// **未命中占位**（可解析给指针串原样、不可解析给 memory id——两者恒
+/// 异于段 id `<key>-wNNN` 形态）：占 ranked 名次不进 gold——检索面确实
+/// 返回了这条，名次与 MRR 如实压低，不静默缩表（「按未命中计，如实
+/// 计数不入 gold」）。确定性链条：eval 侧自有 covers 映射，不经 serve
+/// 回表（spec §2.2 同精神——gold 判定零网络依赖）。
+fn pipeline_pointer_ranked(seed: &PipelineSeed, hits: &[MemoryDto]) -> Vec<String> {
+    hits.iter()
+        .map(|h| match content_pointer_of(&h.sources) {
+            Some((_, session, _)) if seed.covers.contains_key(session) => session.to_string(),
+            _ => h
+                .sources
+                .iter()
+                .find(|s| s.starts_with("lt:t:"))
+                .cloned()
+                .unwrap_or_else(|| h.id.clone()),
+        })
+        .collect()
+}
+
+/// 指针回溯汇总行（M91 T8，D 臂 stderr）：resolved = 指针解析且段在
+/// covers 的 hit 数；unresolved = 无指针/旧格式/他库段占位数——「回溯
+/// 非空 + 占位可见」的可观测信号（与 [`pipeline_hits_line`] 同族）。
+fn pipeline_pointer_line(resolved: usize, unresolved: usize, queries: usize) -> String {
+    format!(
+        "pipeline: pointer backtrack {resolved} resolved, {unresolved} unresolved over {queries} queries"
+    )
+}
+
+/// `LINGTAI_EVAL_EXTRA_TOML` 的通道视图（M91 T8，R-M91-11）：只取
+/// `[search] transcript_enabled`——serve 侧同字符串同键控制检索通道，
+/// eval 侧据此自动选打分轨（true = 段打分〔T/H 臂，ranked =
+/// transcript_hits 段 id〕；false/缺席 = 指针回溯打分〔D 臂〕）。纯函数
+/// 注入字符串（env 读取只在生产 [`execute`]——R2 教训：libtest 并行下
+/// 本键的进程内读是竞态面）；未知节/他键容忍（serde 缺省放行，
+/// [`qa_chat_cfg`] 的 EvalExtraToml 视图同款先例）；坏 TOML → false
+///（serve 侧同串解析会硬失败，eval 侧不重复报错）。
+fn eval_extra_transcript_channel(extra: &str) -> bool {
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraSearch {
+        transcript_enabled: bool,
+    }
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraTomlSearchView {
+        search: EvalExtraSearch,
+    }
+    toml::from_str::<EvalExtraTomlSearchView>(extra)
+        .map(|v| v.search.transcript_enabled)
+        .unwrap_or(false)
+}
+
+/// `LINGTAI_EVAL_EXTRA_TOML` 的渲染视图（M91 T8d，R-M91-17）：只取
+/// `[search] transcript_render`——serve 侧同字符串同键控制 snippet 渲染
+/// 模式，eval 侧据此分派 QA 上下文段全文的渲染（full = 三件套 / plain =
+/// 裸全文；[`eval_extra_transcript_channel`] 同款先例——纯函数注入字符
+/// 串，env 读取只在生产 [`execute`]）。缺席/坏 TOML → [`TranscriptRender::Full`]
+/// 缺省（serve 侧同串解析未知值会硬失败，eval 侧不重复报错——容忍口径
+/// 与通道视图一致）。
+fn eval_extra_transcript_render(extra: &str) -> TranscriptRender {
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraSearch {
+        transcript_render: Option<TranscriptRender>,
+    }
+    #[derive(Debug, Default, serde::Deserialize)]
+    #[serde(default)]
+    struct EvalExtraTomlSearchView {
+        search: EvalExtraSearch,
+    }
+    toml::from_str::<EvalExtraTomlSearchView>(extra)
+        .ok()
+        .and_then(|v| v.search.transcript_render)
+        .unwrap_or_default()
+}
+
+/// 管线化播种（`--sow pipeline`）：语料轮序列（`Dataset.memories` 保序
+/// 即轮序——convert 产物 OutMemory 序列的 eval 侧重放，spec §2.1）→
+/// 按会话键分组（[`turn_session_key`]，全局分组防同键多组撞 `-wNNN`）→
+/// 逐组 [`segment_with_indices`] 切段（covers = 窗内轮下标）→ 逐段
+/// `POST /api/transcripts`（machine = "eval" 常量 / project = dataset
+/// 溯源串 / agent = "eval" / 显式 `at`——owner 由服务端身份面强制，
+/// 评测临时 serve = "default"）。upsert 键 = (owner, machine,
+/// session_id) → 重跑同键幂等（Unchanged NOOP）；顺序 POST（确定性；
+/// 段量 = 语料/窗规模，ms 级 REST 面可接受）。
+async fn pipeline_seed(
+    backend: &RestBackend,
+    dataset: &Dataset,
+    source: &str,
+) -> Result<PipelineSeed> {
+    // 轮序列 → RawMsg（user = body 以 "[U]" 起头判；ts 归一/合成——
+    // origin 侧车短于语料时尾部按缺省）
+    let mut msgs: Vec<RawMsg> = Vec::with_capacity(dataset.memories.len());
+    let mut keys: Vec<String> = Vec::with_capacity(dataset.memories.len());
+    for (i, m) in dataset.memories.iter().enumerate() {
+        let origin = dataset.turns.get(i);
+        let (ts, ts_raw) = pipeline_turn_ts(i, origin.and_then(|o| o.at.as_deref()))?;
+        let key = origin
+            .map(|o| o.key.clone())
+            .unwrap_or_else(|| "eval".to_string());
+        msgs.push(RawMsg {
+            user: m.body.starts_with("[U]"),
+            ts,
+            ts_raw,
+            text: m.body.clone(),
+        });
+        keys.push(key);
+    }
+    // 会话键分组（首见序登记——确定性分组遍历序）
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        if !groups.contains_key(key.as_str()) {
+            order.push(key.clone());
+        }
+        groups.entry(key.as_str()).or_default().push(i);
+    }
+    // 逐组切段（组内子序列切段：RawMsg 引用原序列切片）
+    let mut st = IngestStats::default();
+    let mut seed = PipelineSeed {
+        segments: Vec::new(),
+        covers: HashMap::new(),
+        at_of: HashMap::new(),
+        content_of: HashMap::new(),
+    };
+    for key in &order {
+        let idxs = &groups[key.as_str()];
+        let group_msgs: Vec<RawMsg> = idxs.iter().map(|&i| msgs[i].clone()).collect();
+        for (seg, cover) in segment_with_indices("eval", source, key, group_msgs, &mut st) {
+            // covers 的轮下标回映全局语料下标（组内子序列 → 全局）
+            let cover_global: Vec<usize> = cover.iter().map(|&c| idxs[c]).collect();
+            seed.at_of.insert(seg.session_id.clone(), seg.at.clone());
+            // R-M91-17：段全文随播种留存（QA 上下文 join 面——POST 的
+            // content 同值，切段产物单源）
+            seed.content_of
+                .insert(seg.session_id.clone(), seg.content.clone());
+            seed.covers.insert(seg.session_id.clone(), cover_global);
+            seed.segments.push(seg.session_id.clone());
+            post_transcript_segment(backend, &seg.session_id, source, &seg.content, &seg.at)
+                .await?;
+        }
+    }
+    eprintln!(
+        "pipeline sow: {} turns -> {} segments ({} sessions)",
+        dataset.memories.len(),
+        seed.segments.len(),
+        order.len()
+    );
+    Ok(seed)
+}
+
+/// `POST /api/transcripts`（M91 T6 端点，R-M91-4）：machine = "eval"
+/// 常量 / project = dataset 溯源串 / agent = "eval" / 显式 `at`（归一
+/// RFC3339——serve 门面 fail-closed 校验）。RestBackend 无 transcript
+/// 写面（MCP 工具族只读），沿 [`patch_confidence`] 的直连先例；非 2xx
+/// 硬失败（eval 自起 serve，静默吞掉反而掩盖回归）。
+async fn post_transcript_segment(
+    backend: &RestBackend,
+    session_id: &str,
+    project: &str,
+    content: &str,
+    at: &str,
+) -> Result<()> {
+    let url = backend
+        .base
+        .join("/api/transcripts")
+        .context("join /api/transcripts")?;
+    let resp = lingtai_core::http::lingtai_client()
+        .build()
+        .unwrap()
+        .post(url)
+        .json(&serde_json::json!({
+            "machine": "eval",
+            "project": project,
+            "session_id": session_id,
+            "agent": "eval",
+            "content": content,
+            "at": at,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("POST /api/transcripts（session {session_id}）"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("POST /api/transcripts failed: {status}: {body}（session {session_id}）");
+    }
+    Ok(())
+}
+
+/// `GET /api/dream/runs` 的 dream.encode 段扫描**累计**数（M91 T8，
+/// R-M91-5 小样本实测发现后的判据换轨）：对全部 run 的 `dream.encode`
+/// pass 求和 `payload.transcripts_scanned`——事件只在轮末落盘且零扫轮
+/// 不落（encode.rs 的 `transcripts_scanned>0` 门），累计值在轮在飞期间
+/// 恒小于真实进度 ⇒ 天然不伪收敛（旧 /api/stats 读数是**最近一轮**的
+/// 扫描数，LLM 轮耗时秒~分钟级时「两间隔持平」会在飞轮期间伪收敛）。
+/// 三态语义（沿 T7 fix-1 口径）：空 runs / 缺键 / 非数值 → `Some(0)`
+///（encode 从未落事件是初态，不是读数失败）；读数面真失败（连接错 /
+/// 非 2xx / 解码错）→ None（warmup 硬中断——健康检查口径）。
+async fn dream_encode_scanned_cumulative(backend: &RestBackend) -> Option<u64> {
+    let url = backend.base.join("/api/dream/runs?limit=100").ok()?;
+    let resp = reqwest::get(url).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let runs: serde_json::Value = resp.json().await.ok()?;
+    Some(
+        runs.as_array()?
+            .iter()
+            .filter_map(|run| run.get("passes").and_then(|p| p.as_array()))
+            .flat_map(|passes| passes.iter())
+            .filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("dream.encode"))
+            .map(|p| {
+                p.get("payload")
+                    .and_then(|pl| pl.get("transcripts_scanned"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            })
+            .sum(),
+    )
+}
+
+/// pipeline 臂 encode 收敛等待（M91 T8 判据：**累计目标制**）——轮询
+/// [`dream_encode_scanned_cumulative`] 至累计 ≥ `target_segments`（=
+/// 管线播种段数；每段恰扫一次〔dup 跳过也计 scanned〕，事件轮末落盘 ⇒
+/// 目标可达且轮在飞时不伪收敛）；`budget_secs` 越界 → timeout 返回 Ok
+/// 继续评测（等待是收敛性优化不是正确性前提；读数失败 None 硬中断——
+/// 对刚起 serve 的健康检查，[`warmup_converge`] 同口径）。T7 的
+/// 「stats 读数两间隔持平」判据被本判据替换（实测伪收敛，见
+/// [`dream_encode_scanned_cumulative`] 文档）。
+async fn warmup_encode_converge(
+    backend: &RestBackend,
+    budget_secs: u64,
+    target_segments: usize,
+) -> Result<()> {
+    let target = u64::try_from(target_segments).unwrap_or(u64::MAX);
+    let mut waited = 0u64;
+    loop {
+        let scanned = dream_encode_scanned_cumulative(backend)
+            .await
+            .context("读 /api/dream/runs dream.encode 累计扫描数失败（warmup）")?;
+        if scanned >= target {
+            eprintln!(
+                "{}",
+                warmup_encode_summary_line(scanned, target, waited, true)
+            );
+            return Ok(());
+        }
+        if waited + WARMUP_INTERVAL_SECS > budget_secs {
+            eprintln!(
+                "{}",
+                warmup_encode_summary_line(scanned, target, waited, false)
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(WARMUP_INTERVAL_SECS)).await;
+        waited += WARMUP_INTERVAL_SECS;
+    }
+}
+
+/// encode 收敛 stderr 摘要行（纯函数化供测试锁，[`warmup_summary_line`]
+/// 同款先例——stdout 是数据通道，进度语义走 stderr）。
+fn warmup_encode_summary_line(scanned: u64, target: u64, waited: u64, converged: bool) -> String {
+    format!(
+        "warmup: encode-scanned={scanned}/{target} waited={waited} ({})",
+        if converged { "converged" } else { "timeout" }
+    )
+}
+
+/// 管线化播种臂的 transcript 通道命中汇总行（stderr；冒烟/消融跑数的
+/// 「通道非空」读数面——recall 数字之外的可观测信号；纯函数化供测试锁）。
+fn pipeline_hits_line(hits: usize, queries: usize) -> String {
+    format!("pipeline: transcript channel {hits} hits over {queries} queries")
+}
+
+/// QA 上下文的 transcript 块（M91 T7；T8d 重构，R-M91-17）：取前 `top`
+/// 条命中，**排在 hits 后**（原文证据层与提炼层并列，R-M91-2 的消费面
+/// 形态）；空集 → 空串（memory 播种路径不调用，零漂移）。
+///
+/// 段正文来源（T8d 起）：`seed` 给出（pipeline 臂）且 hit 的 session_id
+/// 在 [`PipelineSeed::content_of`] → **段全文**（eval 切段时已持有——
+/// serve snippet 的 200 字符截断面不再进 QA 上下文：段是 20 轮拼接长文，
+/// 截断把证据砍到 ~1% 是 QA 读数灾难性低的根因）；渲染在 eval 侧构造——
+/// `render` full/plain 均走 core [`TranscriptRender::render`] 同一函数
+/// （serve 面逐字一致，`at` = hit 自带 RFC3339 原值、`anchor` = 构造时刻），
+/// 模式解析自同一份 EXTRA_TOML 的 `[search] transcript_render`
+/// （[`eval_extra_transcript_render`]——与 serve 配置天然同 mode）。段
+/// 不在 content_of（他库/预热库残留）或 `seed` 缺席（memory 臂）→ 回退
+/// serve snippet 原样中继（证据不静默丢；memory 臂 transcript_hits 恒空，
+/// 路径不可达仅为防御面）。
+///
+/// 预算（`budget_tokens`）：chars/4 近似逐段累计，超预算**从尾裁段**
+/// （首段保底——serve `transcript_budget_tokens` 同口径；生产传
+/// [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]，注入化供测试锁尾裁语义）。
+fn qa_context_transcripts(
+    transcripts: &[TranscriptHitDto],
+    top: usize,
+    seed: Option<&PipelineSeed>,
+    render: TranscriptRender,
+    anchor: chrono::DateTime<chrono::Utc>,
+    budget_tokens: usize,
+) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for (i, t) in transcripts.iter().take(top).enumerate() {
+        let block = match seed.and_then(|s| s.content_of.get(&t.session_id)) {
+            Some(content) => render.render(i + 1, &t.at, content, anchor),
+            None => t.snippet.clone(),
+        };
+        used += block.chars().count().div_ceil(4);
+        if used > budget_tokens && i > 0 {
+            break;
+        }
+        blocks.push(block);
+    }
+    blocks.join("\n---\n")
+}
+
 /// 全流程：起临时 serve → 评测 → 全清（含失败路径；tempdir 随 work drop）。
 /// 数据集由调用方构造（synth [`gen_dataset`] / 外部 [`parse_dataset_file`]
 /// 二选一，M19）；`origin` 回填报告溯源（suite/seed/dataset.source，
@@ -2153,6 +3108,8 @@ async fn run_eval(
     warmup_secs: u64,
     pg_dsn: Option<&str>,
     qa: Option<&QaChat>,
+    sow: SowMode,
+    transcript_channel_on: bool,
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
     run_eval_with_bin(
@@ -2166,6 +3123,8 @@ async fn run_eval(
         warmup_secs,
         pg_dsn,
         qa,
+        sow,
+        transcript_channel_on,
     )
     .await
 }
@@ -2185,6 +3144,8 @@ async fn run_eval_with_bin(
     warmup_secs: u64,
     pg_dsn: Option<&str>,
     qa: Option<&QaChat>,
+    sow: SowMode,
+    transcript_channel_on: bool,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
     // M28 --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
@@ -2236,7 +3197,7 @@ async fn run_eval_with_bin(
         ReportOrigin::Synth { .. } => "synth",
         ReportOrigin::External { path, .. } => path.as_str(),
     };
-    let res = eval_body(
+    let res = eval_body_sow(
         &backend,
         dataset,
         source,
@@ -2247,6 +3208,8 @@ async fn run_eval_with_bin(
         warmup_secs,
         pg_dsn,
         qa,
+        sow,
+        transcript_channel_on,
     )
     .await;
     shutdown_child(&mut child).await;
@@ -2726,6 +3689,22 @@ mod tests {
         }"#;
         let p = fixture(&dir, "legal.json", legal);
         let expected = Dataset {
+            // M91 T7：wire 装载恒产轮 origin 侧车——id 非 convert 契约
+            //（"m1" 等无 -sN-tM 后缀）→ 会话键全兜底 "eval"、at 缺键 None
+            turns: vec![
+                TurnSeed {
+                    at: None,
+                    key: "eval".to_string(),
+                },
+                TurnSeed {
+                    at: None,
+                    key: "eval".to_string(),
+                },
+                TurnSeed {
+                    at: None,
+                    key: "eval".to_string(),
+                },
+            ],
             memories: vec![
                 MemSeed {
                     type_: "episodic",
@@ -2768,6 +3747,30 @@ mod tests {
             expected,
             "同文件两次解析恒等"
         );
+    }
+
+    /// M91 T7：lingtai wire 的 `memories[].at?` 键 → `turns` 旁路（convert
+    /// 产物经 convert_bench 落盘后回读管线化的入口；缺键 = None 零漂移）；
+    /// 会话键 = id 剥 `-sN-tM` 两段后缀（非契约 id → "eval" 兜底）。
+    #[test]
+    fn dataset_file_loader_passes_turn_at_into_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = fixture(
+            &dir,
+            "at.json",
+            r#"{
+          "memories": [
+            {"id": "conv-a-s1-t1", "body": "b1", "at": "2024-04-20T00:12:00"},
+            {"id": "m2", "body": "b2"}
+          ],
+          "queries": [{"q": "x", "gold": ["conv-a-s1-t1"]}]
+        }"#,
+        );
+        let ds = parse_dataset_file(&p).unwrap();
+        assert_eq!(ds.turns[0].at.as_deref(), Some("2024-04-20T00:12:00"));
+        assert_eq!(ds.turns[0].key, "conv-a");
+        assert_eq!(ds.turns[1].at, None, "缺 at 键 = None（零漂移）");
+        assert_eq!(ds.turns[1].key, "eval", "非 convert 契约 id → 兜底键");
     }
 
     #[test]
@@ -3029,6 +4032,7 @@ mod tests {
         assert_eq!(subset_names(&d), vec!["lexical", "paraphrase"]);
         // 外部形态：自定义子集首见序，重复名不再现，缺省 all 兜底
         let ext = Dataset {
+            turns: Vec::new(), // M91 T7：测试数据集无轮 origin（全兜底）
             memories: vec![MemSeed {
                 type_: "episodic",
                 title: None,
@@ -3091,6 +4095,8 @@ mod tests {
                 0,
                 None,
                 None,
+                SowMode::Memory,
+                false, // M91 T8：通道旗标（memory 臂不消费）
             ))
             .unwrap();
         // M19 正式化：外部路径 suite 置 "external"（回归 synth 语义——
@@ -3229,6 +4235,8 @@ mod tests {
                 0,
                 None,
                 None,
+                SowMode::Memory,
+                false, // M91 T8：通道旗标（memory 臂不消费）
             ))
             .unwrap();
         // skip+计数：恰 1 条（首条冒号问句），queries 口径仍为数据集总数
@@ -3468,6 +4476,7 @@ mod tests {
     /// recall@5 = 1.0 可精确断言）。
     fn dataset_n(n: usize) -> Dataset {
         Dataset {
+            turns: Vec::new(), // M91 T7：测试数据集无轮 origin（全兜底）
             memories: (0..n)
                 .map(|i| MemSeed {
                     type_: "episodic",
@@ -4167,6 +5176,38 @@ mod tests {
             .await;
     }
 
+    /// [`mount_chat_qa`] 的生成序列形态（M91 T8e）：生成调用（每次
+    /// 重试各计一次）按到达序回 `gen_outs`（序列耗尽重复末项）；judge
+    /// 恒回 `judge_out`。空串生成 = thinking 空正文（content 留空 →
+    /// complete_with_usage bail 空 content 错）。
+    async fn mount_chat_qa_gen_seq(server: &MockServer, gen_outs: Vec<String>, judge_out: &str) {
+        let gen_outs = Arc::new(gen_outs);
+        let judge_out = judge_out.to_string();
+        let gen_idx = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &MockRequest| {
+                let v: serde_json::Value = req.body_json().unwrap_or(serde_json::Value::Null);
+                let system = v["messages"][0]["content"].as_str().unwrap_or("");
+                let out = if system == QA_SYSTEM_PROMPT {
+                    let i = gen_idx.fetch_add(1, Ordering::SeqCst);
+                    gen_outs
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| gen_outs.last().cloned().unwrap_or_default())
+                } else if system == JUDGE_SYSTEM_PROMPT {
+                    judge_out.clone()
+                } else {
+                    return ResponseTemplate::new(400).set_body_string("unexpected system prompt");
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": out}}]
+                }))
+            })
+            .mount(server)
+            .await;
+    }
+
     /// 测试用 QA chat 上下文（端点 = mock server；judge_model 进报告断言）。
     fn qa_chat(server: &MockServer) -> QaChat {
         qa_chat_opts(server, false, false, false)
@@ -4197,6 +5238,8 @@ mod tests {
             bootstrap_context: bootstrap,
             per_query,
             context_top: QA_CONTEXT_TOP,
+            // M91 T8d：测试缺省 full（plain 臂用例就地覆盖本字段）
+            transcript_render: TranscriptRender::Full,
         }
     }
 
@@ -4330,6 +5373,104 @@ mod tests {
             assert!(
                 (q.score - 0.5).abs() < 1e-9,
                 "1 分 + 0 分（非法按 0）：{q:?}"
+            );
+        });
+    }
+
+    /// 测③b（M91 T8e QA 生成空 content 单问重试/跳过）：mock 生成到达序
+    /// 空→好（问 1 重试成功）、空→空（问 2 重试仍空），judge 恒 "1" →
+    /// 问 1 重试成功进分母（judge 收到重试后的正文）；问 2 两次全空 →
+    /// 跳过（无 Err 不炸整评测、n 减一、无该问 judge 调用、usage 不
+    /// 累计空重试）；每问至多一次重试；两汇总行格式锁；检索打分照常。
+    #[test]
+    fn qa_gen_empty_content_retry_and_skip() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4); // 2 查询
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            // 生成到达序：问 1 空 → 重试好；问 2 空 → 重试仍空（跳过）
+            mount_chat_qa_gen_seq(
+                &server,
+                vec![
+                    String::new(),
+                    "ans".to_string(),
+                    String::new(),
+                    String::new(),
+                ],
+                "1",
+            )
+            .await;
+            let report = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                Some(&qa_chat(&server)),
+            )
+            .await
+            .unwrap(); // 两次全空不炸整评测（原 fail-fast 崩点）
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 1, "跳过问不进 QA 分母（n 减一）：{q:?}");
+            assert_eq!(q.judge_parse_fail, 0);
+            assert!((q.score - 1.0).abs() < 1e-9, "进分母问照常判分：{q:?}");
+            // 请求形状：gen(空)+gen(ans)+judge | gen(空)+gen(空)——每问
+            // 至多一次重试，跳过问无 judge 调用（无第三次重试）
+            let chats = chat_calls(&server).await;
+            let systems: Vec<String> = chats
+                .iter()
+                .map(|r| {
+                    let v: serde_json::Value = r.body_json().expect("chat body JSON");
+                    v["messages"][0]["content"].as_str().unwrap().to_string()
+                })
+                .collect();
+            assert_eq!(
+                systems,
+                vec![
+                    QA_SYSTEM_PROMPT.to_string(),
+                    QA_SYSTEM_PROMPT.to_string(),
+                    JUDGE_SYSTEM_PROMPT.to_string(),
+                    QA_SYSTEM_PROMPT.to_string(),
+                    QA_SYSTEM_PROMPT.to_string(),
+                ],
+                "重试一次封顶；跳过问无 judge 调用"
+            );
+            // judge 收到的是问 1 重试后的正文（空首答不进判分）
+            let judge_body: serde_json::Value = chats[2].body_json().expect("judge body JSON");
+            assert!(
+                judge_body["messages"][1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ans"),
+                "judge user 含重试后的生成答案"
+            );
+            // 检索指标不受 QA 链影响（两问都照常打分；hits = echo ids）
+            let r5 = report
+                .subsets
+                .all
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == 5)
+                .unwrap();
+            assert!((r5.recall - 1.0).abs() < 1e-9, "实际 {}", r5.recall);
+            // 两汇总行格式锁（重试提示 / 跳过计数）
+            assert_eq!(
+                qa_gen_retry_note("唯一正文编号"),
+                "note: qa-judge gen empty content, retrying once (query \"唯一正文编号\")"
+            );
+            assert_eq!(
+                qa_gen_empty_skip_line(2),
+                "qa-judge: 2 queries skipped (empty content after retry)"
             );
         });
     }
@@ -4691,6 +5832,7 @@ mod tests {
         rt.block_on(async {
             // 4 语料 / 4 查询：cat2 ×2、cat1 ×1、无 subset ×1（全带 answer）
             let ds = Dataset {
+                turns: Vec::new(), // M91 T7：测试数据集无轮 origin（全兜底）
                 memories: (0..4)
                     .map(|i| MemSeed {
                         type_: "episodic",
@@ -5362,6 +6504,7 @@ mod tests {
             // idx2 cat1 judge 回 "垃圾" → parse fail 按 0 计；idx3 无 subset
             // （哨兵）判 0
             let ds = Dataset {
+                turns: Vec::new(), // M91 T7：测试数据集无轮 origin（全兜底）
                 memories: (0..4)
                     .map(|i| MemSeed {
                         type_: "episodic",
@@ -5557,6 +6700,7 @@ mod tests {
             false,
             true, // 仅 --qa-per-query
             None, // --qa-context-top 未给
+            SowMode::Memory,
         )
         .unwrap_err();
         let msg = format!("{err:#}");
@@ -5768,6 +6912,8 @@ mod tests {
                 0,
                 None,
                 None,
+                SowMode::Memory,
+                false, // M91 T8：通道旗标（memory 臂不消费）
             ))
             .unwrap();
         assert_eq!(report.dataset.format.as_deref(), Some("locomo"));
@@ -5808,6 +6954,8 @@ mod tests {
                 0,
                 None,
                 None,
+                SowMode::Memory,
+                false, // M91 T8：通道旗标（memory 臂不消费）
             ))
             .unwrap();
         assert_eq!(report.dataset.format.as_deref(), Some("lingtai"));
@@ -5938,6 +7086,11 @@ mod tests {
             assert_eq!(q.judge_form, Some("strict_0_1"));
             let json = serde_json::to_string(&report).unwrap();
             assert!(json.contains("\"token_usage\""), "token_usage 键在：{json}");
+            // M91 T8：memory 臂报告零新键（pipeline 溯源块缺席——零漂移）
+            assert!(
+                !json.contains("\"pipeline\""),
+                "memory 臂无 pipeline 键：{json}"
+            );
             assert!(
                 json.contains("\"judge_form\":\"strict_0_1\""),
                 "judge_form 键恒 strict_0_1：{json}"
@@ -5946,6 +7099,871 @@ mod tests {
             let tu = &v["qa_judge"]["token_usage"];
             assert_eq!(tu["prompt_tokens"], serde_json::json!(22));
             assert_eq!(tu["completion_tokens"], serde_json::json!(8));
+        });
+    }
+
+    // ---- M91 T7：管线化播种（--sow pipeline；段↔轮 gold + 三臂 EXTRA_TOML） ----
+
+    /// brief Step 1（段↔轮覆盖与 gold 判定纯逻辑）：covers 映射段 → 覆盖的
+    /// 语料轮下标集；gold 判定 = covers[seg] ∩ case.gold 非空（生产消费面
+    /// 同逻辑见 [`pipeline_gold_segments`]）。
+    #[test]
+    fn pipeline_covers_map_and_segment_gold() {
+        // 三轮语料切段为两段（窗口参数在测试里用小值——segment_session 常量不可注入时
+        // 由 PipelineSeed 构造方暴露 covers 计算辅助：flush 段时记录窗口内下标）
+        let ps = PipelineSeed {
+            segments: vec!["k-w001".into(), "k-w002".into()],
+            covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
+            at_of: HashMap::new(),
+            content_of: HashMap::new(),
+        };
+        let hit = |seg: &str, gold: &[usize]| {
+            ps.covers
+                .get(seg)
+                .map(|c| c.iter().any(|g| gold.contains(g)))
+                .unwrap_or(false)
+        };
+        assert!(hit("k-w001", &[1])); // gold 轮 1 被段 1 覆盖
+        assert!(!hit("k-w002", &[1]));
+    }
+
+    /// M91 T7 纯函数面锁：`parse_eval_ts` 四态 + 垃圾串；`turn_session_key`
+    /// 的 convert id 契约/非契约两态；encode 收敛与通道命中两汇总行；
+    /// `qa_context_transcripts` 窗口截取；`pipeline_gold_segments` 相交。
+    #[test]
+    fn pipeline_pure_helpers_locks() {
+        // parse_eval_ts 四态：RFC3339 带 offset / 无时区日期时间 / date-only
+        let with_tz = parse_eval_ts("2026-06-01T08:00:00+08:00").unwrap();
+        assert_eq!(with_tz.to_rfc3339(), "2026-06-01T00:00:00+00:00");
+        let naive = parse_eval_ts("2024-04-20T00:12:00").unwrap();
+        assert_eq!(naive.to_rfc3339(), "2024-04-20T00:12:00+00:00");
+        let with_frac = parse_eval_ts("2023-09-21T00:00:00.000123").unwrap();
+        assert_eq!(with_frac.to_rfc3339(), "2023-09-21T00:00:00.000123+00:00");
+        let date_only = parse_eval_ts("2024-01-02").unwrap();
+        assert_eq!(date_only.to_rfc3339(), "2024-01-02T00:00:00+00:00");
+        assert!(parse_eval_ts("not-a-timestamp").is_none());
+        assert!(parse_eval_ts("").is_none());
+        // LME 斜杠形态（T8e 第四态，d-prod 跑数实测形态）：括号星期
+        //（缩写/全称/小写——内容不校验）、无星期段、单数字月日、裸星期
+        // 词、无时刻 date-only 同口径、括号未闭合 fail-closed
+        let lme = parse_eval_ts("2023/04/10 (Mon) 17:50").unwrap();
+        assert_eq!(lme.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_full_wd = parse_eval_ts("2023/04/10 (monday) 17:50").unwrap();
+        assert_eq!(lme_full_wd.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_no_wd = parse_eval_ts("2023/04/10 17:50").unwrap();
+        assert_eq!(lme_no_wd.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_1dig = parse_eval_ts("2023/4/2 (Tue) 9:05").unwrap();
+        assert_eq!(lme_1dig.to_rfc3339(), "2023-04-02T09:05:00+00:00");
+        let lme_bare_wd = parse_eval_ts("2023/04/10 monday 17:50").unwrap();
+        assert_eq!(lme_bare_wd.to_rfc3339(), "2023-04-10T17:50:00+00:00");
+        let lme_date = parse_eval_ts("2023/04/10").unwrap();
+        assert_eq!(lme_date.to_rfc3339(), "2023-04-10T00:00:00+00:00");
+        assert!(
+            parse_eval_ts("2023/04/10 (Mon 17:50").is_none(),
+            "括号未闭合不匹配"
+        );
+        assert!(
+            parse_eval_ts("2023/04/10 foo 17:50").is_none(),
+            "裸星期词位是非星期词不匹配（fail-closed）"
+        );
+        // 播种轮 at 直通：实测形态切段归一 RFC3339（d-prod 崩点的
+        // 端到端最小面——pipeline_turn_ts 不再报「不可解析」）
+        let (_, raw_lme) = pipeline_turn_ts(0, Some("2023/04/10 (Mon) 17:50")).unwrap();
+        assert_eq!(raw_lme, "2023-04-10T17:50:00+00:00");
+        // turn_session_key：convert id 契约剥两段后缀；非契约兜底 "eval"
+        assert_eq!(turn_session_key("conv-42-s1-t1"), "conv-42");
+        assert_eq!(turn_session_key("conv-42-s10-t12"), "conv-42");
+        assert_eq!(turn_session_key("q_1-s3-t1"), "q_1");
+        assert_eq!(turn_session_key("m1"), "eval");
+        assert_eq!(turn_session_key("m28-body-003"), "eval");
+        assert_eq!(
+            turn_session_key("got-t2"),
+            "eval",
+            "只有 -t 无 -s 两段不齐 → 兜底"
+        );
+        // 合成基点 + 递增分钟（缺 at 的确定性时序——20 条窗切段的输入面）
+        let (ts0, raw0) = pipeline_turn_ts(0, None).unwrap();
+        assert_eq!(raw0, "2026-01-01T00:00:00+00:00");
+        let (ts20, raw20) = pipeline_turn_ts(20, None).unwrap();
+        assert_eq!(raw20, "2026-01-01T00:20:00+00:00");
+        assert_eq!((ts20 - ts0).num_minutes(), 20);
+        // 缺 at 时 20 轮内不开时间窗（<30min）——条数窗切段的语义前提
+        assert!((ts20 - ts0).num_minutes() < 30);
+        // 在场 at：归一 RFC3339（瞬间保真，串形态归一）
+        let (_, raw_naive) = pipeline_turn_ts(7, Some("2024-04-20T00:12:00")).unwrap();
+        assert_eq!(raw_naive, "2024-04-20T00:12:00+00:00");
+        // 垃圾 at → 确定性报错（fail-closed，带轮下标）
+        let err = pipeline_turn_ts(3, Some("garbage"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("轮[3]"), "{err}");
+        // 两汇总行格式
+        assert_eq!(
+            warmup_encode_summary_line(21, 21, 30, true),
+            "warmup: encode-scanned=21/21 waited=30 (converged)"
+        );
+        assert_eq!(
+            warmup_encode_summary_line(13, 21, 25, false),
+            "warmup: encode-scanned=13/21 waited=25 (timeout)"
+        );
+        assert_eq!(
+            pipeline_hits_line(12, 30),
+            "pipeline: transcript channel 12 hits over 30 queries"
+        );
+        // fix-1 Minor-2：pipeline 语境的 adopt 跳过文案（fresh run 无效——
+        // 播种形态不兼容，非复用库路的数据时序问题）
+        assert_eq!(
+            adopt_pipeline_note(2),
+            "note: --adopt 2 skipped on --sow pipeline (adoption is memory-sow only)"
+        );
+        // qa_context_transcripts：top 截取 + --- 拼接（seed 缺席 = 回退
+        // serve snippet 原样中继——memory 臂路径形态，R-M91-17 零漂移面）
+        let mk_thit = |s: &str| TranscriptHitDto {
+            id: format!("01J{s}"),
+            session_id: format!("k-w00{s}"),
+            score: 1.0,
+            at: "2026-06-01T08:00:00Z".to_string(),
+            agent: "eval".to_string(),
+            project: "synth".to_string(),
+            snippet: format!(
+                "<past_conversation index=\"{s}\">[1 June 2026] 段{s}</past_conversation>"
+            ),
+            adjacent: Vec::new(),
+        };
+        let anchor = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let thits = vec![mk_thit("1"), mk_thit("2"), mk_thit("3")];
+        let ctx = qa_context_transcripts(&thits, 2, None, TranscriptRender::Full, anchor, 16_000);
+        assert!(
+            ctx.contains("段1") && ctx.contains("段2") && !ctx.contains("段3"),
+            "{ctx}"
+        );
+        assert_eq!(ctx.matches("\n---\n").count(), 1);
+        assert!(
+            qa_context_transcripts(&[], 5, None, TranscriptRender::Full, anchor, 16_000).is_empty()
+        );
+        // pipeline_gold_segments：相交判定 + 不相交段不进 gold
+        let ps = PipelineSeed {
+            segments: vec!["k-w001".into(), "k-w002".into()],
+            covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
+            at_of: HashMap::new(),
+            content_of: HashMap::new(),
+        };
+        // gold 段集 = 相交段全体（HashMap 迭代序不定——集合语义断言；
+        // 顺序对 subset_metrics 无意义：命中判定是成员测试）
+        let mut both = pipeline_gold_segments(&ps, &[1, 2]);
+        both.sort();
+        assert_eq!(both, vec!["k-w001", "k-w002"]);
+        let only2: Vec<String> = pipeline_gold_segments(&ps, &[2]);
+        assert_eq!(only2, vec!["k-w002"]);
+        assert!(
+            pipeline_gold_segments(&ps, &[9]).is_empty(),
+            "无覆盖轮 → 空 gold（数据集守卫保证不出现）"
+        );
+    }
+
+    /// M91 T7：n 轮管线数据集（turns 空表 = synth 形态——合成时序 +
+    /// "eval" 单会话兜底键；两查询 gold 首尾轮）。
+    fn pipeline_dataset(n: usize) -> Dataset {
+        Dataset {
+            memories: (0..n)
+                .map(|i| MemSeed {
+                    type_: "episodic",
+                    title: None,
+                    body: format!("pipeline-body-{i:03} 唯一正文编号 {i:03}。"),
+                    tags: vec![],
+                })
+                .collect(),
+            cases: vec![
+                CaseSeed {
+                    query: "pipeline-body".to_string(),
+                    subset: SUBSET_DEFAULT.to_string(),
+                    gold: vec![0],
+                    answer: None,
+                },
+                CaseSeed {
+                    query: "唯一正文编号".to_string(),
+                    subset: SUBSET_DEFAULT.to_string(),
+                    gold: vec![n - 1],
+                    answer: None,
+                },
+            ],
+            turns: Vec::new(),
+        }
+    }
+
+    /// transcript_hits 的 wire 形状（`TranscriptHitDto` 反序列化所需——
+    /// snippet 即 serve 渲染产物原样中继）。
+    fn thit_json(session_id: &str, snippet: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": format!("01J{session_id}"),
+            "session_id": session_id,
+            "score": 1.0,
+            "at": "2026-06-01T08:00:00Z",
+            "agent": "eval",
+            "project": "synth",
+            "snippet": snippet,
+        })
+    }
+
+    /// M91 T7：pipeline 臂假 serve——POST /api/transcripts（200 回执）+
+    /// /api/search（hits 空 + transcript_hits 固定序）+ /api/stats。
+    async fn mount_pipeline_surface(server: &MockServer, transcript_hits: Vec<serde_json::Value>) {
+        Mock::given(method("POST"))
+            .and(path("/api/transcripts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "exact", "id": "01JX", "owner": "default",
+                "machine": "eval", "project": "synth", "session_id": "x",
+                "agent": "eval", "at": "2026-01-01T00:00:00+00:00",
+                "content": "c", "truncated": false
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hits": [],
+                "transcript_hits": transcript_hits
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/stats"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "vectors": 0, "memories": { "total": 0 } })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    /// M91 T7：PG 空库守卫的 pipeline 面——memories.total 恒 0（段直写
+    /// 不打 memory 行）但 transcripts 段残留 > 0 → 拒（换数据集重播的
+    /// 旧段污染面；memory 面守卫对 pipeline 静默空转的补门）。
+    #[test]
+    fn pg_dsn_pipeline_rejects_nonempty_transcripts() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = pipeline_dataset(4);
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/stats"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "vectors": 0,
+                    "memories": { "total": 0 },
+                    "transcripts": 3
+                })))
+                .mount(&server)
+                .await;
+            let err = eval_body_sow(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                Some("postgres://x/y"),
+                None,
+                SowMode::Pipeline,
+                false, // D 形态（守卫先于打分，值无关——通道未配）
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("3 条 transcripts 段"), "{err}");
+            assert!(err.contains("--sow pipeline"), "{err}");
+            // 零 POST（守卫先于播种拦截）
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(count_requests(&reqs, "POST", "/api/transcripts"), 0);
+        });
+    }
+
+    /// M91 T8（R-M91-5 小样本实测发现）：warmup encode 收敛判据换
+    /// **累计目标制**——T7 的「/api/stats 读数两间隔持平」在真 LLM 轮下
+    /// 伪收敛：stats 的 `dream.encode.transcripts_scanned` 是**最近一轮**
+    /// 的扫描数（latest_event_payloads 语义，轮结束才落事件），LLM 轮
+    /// 耗时秒~分钟级时在飞轮期间读数恒为上一轮值 → 持平即伪收敛（实测
+    /// 21 段语料在 13/5 两处伪收敛，打分面对空蒸馏库）。新判据：GET
+    /// /api/dream/runs 全量累计 `transcripts_scanned` ≥ 播种段数——每段
+    /// 恰扫一次（dup 跳过也计入），事件轮末落盘 ⇒ 轮在飞时累计 < 目标，
+    /// 确定性不伪收敛。状态 mock：累计 0,0,13,21 → 第 4 轮询收敛。
+    #[test]
+    fn warmup_encode_converge_reaches_target() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            let counter = Arc::new(AtomicUsize::new(0));
+            Mock::given(method("GET"))
+                .and(path("/api/dream/runs"))
+                .respond_with(move |_: &MockRequest| {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let cumulative = [0u64, 0, 13, 21][n.min(3)];
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                        "run_id": "r1",
+                        "started_at": "2026-01-01T00:00:00Z",
+                        "ended_at": "2026-01-01T00:00:05Z",
+                        "pass_count": 1,
+                        "passes": [
+                            {"kind": "dream.encode", "at": "2026-01-01T00:00:05Z",
+                             "payload": {"transcripts_scanned": cumulative}}
+                        ]
+                    }]))
+                })
+                .mount(&server)
+                .await;
+            warmup_encode_converge(&mock_backend(&server), 30, 21)
+                .await
+                .expect("累计 0,0,13,21 → 第 4 轮询达目标收敛");
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, "GET", "/api/dream/runs"),
+                4,
+                "累计 0,0,13（在飞轮，旧判据此处伪收敛）、21 达标"
+            );
+        });
+    }
+
+    /// M91 T8：累计读数面容错——空 runs（encode 从未落事件，T 臂形态）
+    /// → 累计 0 不炸；多 run 多 pass（含非 encode kind 与缺键 payload）
+    /// 只累计 dream.encode 的 transcripts_scanned；budget 0 → 首轮询即
+    /// timeout 继续评测（等待是收敛性优化不是正确性前提）。
+    #[test]
+    fn warmup_encode_converge_empty_runs_and_timeout_continue() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/dream/runs"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            warmup_encode_converge(&mock_backend(&server), 0, 21)
+                .await
+                .expect("空 runs → 累计 0 < 21，timeout 是继续语义（非错误）");
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(count_requests(&reqs, "GET", "/api/dream/runs"), 1);
+        });
+    }
+
+    /// M91 T8：读数面真失败（非 2xx）仍硬中断（健康检查口径沿 T7 fix-1
+    /// 不放宽）——累计制只换判据不换失败语义。
+    #[test]
+    fn warmup_encode_converge_http_failure_still_hard_fails() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/dream/runs"))
+                .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+                .mount(&server)
+                .await;
+            let err = warmup_encode_converge(&mock_backend(&server), 30, 21)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dream/runs"), "{err}");
+        });
+    }
+
+    /// M91 T7 主闭环：管线化播种（25 轮 → 20 条窗切两段：w001=轮 0-19 /
+    /// w002=轮 20-24）→ 逐段 POST /api/transcripts（machine/agent="eval"、
+    /// project=source、显式 at=归一窗锚）→ 打分走 transcript_hits（ranked
+    /// 段 session_id，gold=covers 相交段集）→ recall/MRR 精确断言；
+    /// memory 通道（POST /api/memories / PATCH）零调用（seed_store 跳过）。
+    #[test]
+    fn pipeline_sow_posts_segments_and_scores_via_transcript_hits() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = pipeline_dataset(25);
+            // ranked = [w001, w002]：q1（gold 轮 0 → w001）首位命中；
+            // q2（gold 轮 24 → w002）第二位命中 → MRR = (1.0 + 0.5) / 2
+            let server = MockServer::start().await;
+            mount_pipeline_surface(
+                &server,
+                vec![
+                    thit_json(
+                        "eval-w001",
+                        "<past_conversation index=\"1\">[1 June 2026] 段一</past_conversation>",
+                    ),
+                    thit_json(
+                        "eval-w002",
+                        "<past_conversation index=\"2\">[1 June 2026] 段二</past_conversation>",
+                    ),
+                ],
+            )
+            .await;
+            let report = eval_body_sow(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                None,
+                SowMode::Pipeline,
+                true, // T 形态：mock 回 transcript_hits = 通道开（段打分轨）
+            )
+            .await
+            .unwrap();
+            // 播种面：恰两段直写，键域/归一 at 逐项锁（合成时序基点 +
+            // 窗锚：w001 锚 = 轮 0、w002 锚 = 轮 20）
+            let reqs = server.received_requests().await.unwrap();
+            let posts: Vec<&MockRequest> = reqs
+                .iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/transcripts")
+                .collect();
+            assert_eq!(posts.len(), 2, "25 轮 → 20 条窗切两段");
+            let body_of_post = |i: usize| posts[i].body_json::<serde_json::Value>().unwrap();
+            let b0 = body_of_post(0);
+            assert_eq!(b0["session_id"], "eval-w001");
+            assert_eq!(b0["machine"], "eval");
+            assert_eq!(b0["agent"], "eval");
+            assert_eq!(b0["project"], "synth");
+            assert_eq!(b0["at"], "2026-01-01T00:00:00+00:00");
+            assert!(
+                b0["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[A] pipeline-body-000"),
+                "段 content = 轮正文逐条 [A] 前缀拼接：{}",
+                b0["content"]
+            );
+            let b1 = body_of_post(1);
+            assert_eq!(b1["session_id"], "eval-w002");
+            assert_eq!(
+                b1["at"], "2026-01-01T00:20:00+00:00",
+                "w002 窗锚 = 轮 20 ts"
+            );
+            // memory 播种面零调用（--adopt / seed_store / 异质化全跳过）
+            assert_eq!(count_requests(&reqs, "POST", "/api/memories"), 0);
+            assert!(
+                reqs.iter()
+                    .all(|r| r.method.as_str() != "PATCH"
+                        || !r.url.path().starts_with("/api/memories")),
+                "异质化 PATCH 零调用"
+            );
+            // 打分面：ranked = transcript_hits 段 session_id；gold = covers 相交
+            assert_eq!(report.queries, 2);
+            assert_eq!(report.corpus, 25);
+            let all = &report.subsets.all;
+            assert_eq!(all.n, 2);
+            assert!((all.recall_by_k[0].recall - 1.0).abs() < 1e-9, "{all:?}");
+            assert!(
+                (all.mrr - 0.75).abs() < 1e-9,
+                "MRR = (1.0 + 0.5)/2：{all:?}"
+            );
+            // M91 T8：通道开 → 段打分轨溯源块（segments + 回溯计数恒 0/0）
+            let p = report.pipeline.as_ref().expect("pipeline 溯源块应在");
+            assert_eq!(p.scoring, "segments");
+            assert_eq!(p.segments, 2);
+            assert_eq!(p.pointer_resolved, 0);
+            assert_eq!(p.pointer_unresolved, 0);
+            // 探针 n/a（pipeline 无 memory 语料——空命中 ≠ 越界）
+            assert!(report.scope_prefix_ok);
+            assert_eq!(report.probe_hits, 0);
+        });
+    }
+
+    /// M91 T7/T8d：QA 上下文在 hits 后并入 transcript 段全文（R-M91-17：
+    /// 按 hit 的 session_id 从 PipelineSeed::content_of join——serve
+    /// snippet 的 200 字符截断面退役）——生成 prompt 里 memory 块在前、
+    /// 段全文块在后（eval 侧 Full 渲染：框架标签 + hit `at` 的自然日期
+    /// 前缀）；判分链照常（judge 1 → score 1.0）。
+    #[test]
+    fn pipeline_qa_context_appends_transcript_fulltext_after_hits() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4); // 2 查询（answer 齐）
+            let server = MockServer::start().await;
+            // search：hits + transcript_hits 并出（自挂面——mount_eval_surface
+            // 的 search 无 transcript_hits 键，本用例需要双通道并出形态）。
+            // snippet 是 serve 200 截断面的替身——R-M91-17 后不再进上下文
+            Mock::given(method("GET"))
+                .and(path("/api/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "hits": [dto_json("mem-hit-1"), dto_json("mem-hit-2")],
+                    "transcript_hits": [
+                        thit_json("eval-w001", "<past_conversation index=\"1\">[1 June 2026] 原文证据段</past_conversation>")
+                    ]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/transcripts"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "exact", "id": "01JX", "owner": "default",
+                    "machine": "eval", "project": "synth", "session_id": "x",
+                    "agent": "eval", "at": "2026-01-01T00:00:00+00:00",
+                    "content": "c", "truncated": false
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/stats"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "vectors": 0, "memories": { "total": 0 } }),
+                ))
+                .mount(&server)
+                .await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body_sow(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                Some(&qa_chat(&server)),
+                SowMode::Pipeline,
+                true,  // H 形态：hits + transcript_hits 并出（通道开）
+            )
+            .await
+            .unwrap();
+            let q = report.qa_judge.as_ref().expect("qa_judge 块应在");
+            assert_eq!(q.n, 2);
+            assert!((q.score - 1.0).abs() < 1e-9);
+            // 生成 prompt：memory 块在前、transcript 段全文块在后
+            //（4 轮语料单窗一段 → eval-w001 全文 = 轮正文拼接）
+            let users = gen_users(&server).await;
+            assert_eq!(users.len(), 2);
+            for u in &users {
+                let mem_pos = u.find("mock body").expect("memory 命中块在前");
+                let tr_pos = u
+                    .find("m28-body-000")
+                    .expect("transcript 段全文块并入（播种段首轮正文）");
+                assert!(mem_pos < tr_pos, "hits 后接段全文：{u}");
+                assert!(
+                    u.contains("m28-body-003"),
+                    "段全文完整（末轮正文在场——非 serve 200 截断面）：{u}"
+                );
+                assert!(
+                    u.contains("<past_conversation index=\"1\">[1 June 2026 (Monday)]"),
+                    "eval 侧 Full 渲染（框架标签 + hit at 自然日期前缀）：{u}"
+                );
+                assert!(
+                    !u.contains("原文证据段"),
+                    "serve snippet 不再中继（R-M91-17 退役）：{u}"
+                );
+            }
+        });
+    }
+
+    // ---- M91 T8d（R-M91-17）：QA 上下文段全文 join + eval 侧渲染 + 预算尾裁 ----
+
+    /// T8d 纯函数面锁：①content_of 命中 → 段全文进上下文（>200 字符
+    /// 不截断——serve snippet 退役）②render full/plain 两态（full =
+    /// 框架标签 + 自然日期前缀 + 相对标注——core 同一函数；plain = 裸
+    /// 全文三剥）③预算尾裁（chars/4 累计超限从尾裁段、首段保底）
+    /// ④段不在 content_of / seed 缺席 → serve snippet 回退原样中继
+    /// （memory 臂零漂移面）⑤`eval_extra_transcript_render` 解析态。
+    #[test]
+    fn pipeline_qa_context_fulltext_join_locks() {
+        let anchor = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // 段全文 > 200 字符（段是 20 轮拼接长文——R-M91-17 的病理面）
+        let long_tail = "z".repeat(260);
+        let full_seg = format!("we discussed this yesterday. {long_tail}");
+        let ps = PipelineSeed {
+            segments: vec!["k-w001".into(), "k-w002".into()],
+            covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
+            at_of: HashMap::new(),
+            content_of: HashMap::from([
+                ("k-w001".into(), full_seg.clone()),
+                ("k-w002".into(), "second turn body".to_string()),
+            ]),
+        };
+        let mk = |seg: &str| TranscriptHitDto {
+            id: format!("01J{seg}"),
+            session_id: seg.to_string(),
+            score: 1.0,
+            at: "2026-06-01T08:00:00Z".to_string(),
+            agent: "eval".to_string(),
+            project: "synth".to_string(),
+            snippet: format!(
+                "<past_conversation index=\"1\">[1 June 2026] {seg} serve 截断面</past_conversation>"
+            ),
+            adjacent: Vec::new(),
+        };
+        let hits = vec![mk("k-w001"), mk("k-w002")];
+        // ①②full 态：全文（260 字符尾巴在场）+ 框架标签 + hit at 的
+        // 自然日期前缀 + 相对标注（yesterday → [i.e. 28 November 2026]，
+        // anchor 同款语义）
+        let ctx =
+            qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Full, anchor, 16_000);
+        assert!(ctx.contains(&long_tail), "段全文不截断：{ctx}");
+        assert!(!ctx.contains("serve 截断面"), "serve snippet 退役：{ctx}");
+        assert!(
+            ctx.starts_with(
+                "<past_conversation index=\"1\">[1 June 2026 (Monday)] we discussed this \
+                 yesterday [i.e. 28 November 2026]."
+            ),
+            "full 渲染 = core 三件套同串：{ctx}"
+        );
+        assert!(
+            ctx.contains("<past_conversation index=\"2\">"),
+            "序号 1 起递增：{ctx}"
+        );
+        // ②plain 态：裸全文三剥（无标签/无日期前缀/无相对标注）
+        let ctx =
+            qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Plain, anchor, 16_000);
+        assert!(ctx.starts_with(&full_seg), "plain = 裸段全文：{ctx}");
+        assert!(!ctx.contains("<past_conversation"), "无框架标签：{ctx}");
+        assert!(!ctx.contains("[i.e."), "无相对标注：{ctx}");
+        assert!(ctx.contains("\n---\n") && ctx.contains("second turn body"));
+        // ③预算尾裁：首段 288 chars = 72 token、次段 16 chars = 4 token
+        //——预算 20 下首段已超 → 首段保底，尾段出局（serve 同口径）
+        let ctx = qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Plain, anchor, 20);
+        assert!(
+            ctx.contains(&long_tail) && !ctx.contains("second turn body"),
+            "{ctx}"
+        );
+        // 预算 90：首段 68 + 次段 17/4=5 → 两段全容（不误裁）
+        let ctx = qa_context_transcripts(&hits, 5, Some(&ps), TranscriptRender::Plain, anchor, 90);
+        assert!(ctx.contains("second turn body"), "预算内不裁：{ctx}");
+        // ④回退面：段不在 content_of（他库/预热库残留）→ serve snippet
+        // 原样中继（证据不静默丢）；seed 缺席（memory 臂）→ 全回退
+        let stray = vec![mk("other-w001"), mk("k-w001")];
+        let ctx =
+            qa_context_transcripts(&stray, 5, Some(&ps), TranscriptRender::Full, anchor, 16_000);
+        assert!(
+            ctx.contains("other-w001 serve 截断面"),
+            "未知段回退 snippet：{ctx}"
+        );
+        assert!(ctx.contains(&long_tail), "已知段仍走全文：{ctx}");
+        let ctx = qa_context_transcripts(&hits, 5, None, TranscriptRender::Full, anchor, 16_000);
+        assert!(
+            ctx.contains("k-w001 serve 截断面") && ctx.contains("k-w002 serve 截断面"),
+            "seed 缺席 = snippet 原样中继（memory 臂零漂移）：{ctx}"
+        );
+        // ⑤render 解析：缺席 → full 缺省；plain 键；坏 TOML → full
+        //（容忍口径同通道视图）；他节共存
+        assert_eq!(
+            eval_extra_transcript_render("[search]\ntranscript_enabled = true\n"),
+            TranscriptRender::Full
+        );
+        assert_eq!(
+            eval_extra_transcript_render("[search]\ntranscript_render = \"plain\"\n"),
+            TranscriptRender::Plain
+        );
+        assert_eq!(
+            eval_extra_transcript_render("[search]\ntranscript_render = \"bogus\"\n"),
+            TranscriptRender::Full,
+            "未知值容忍回缺省（serve 侧同串会硬拒绝）"
+        );
+        assert_eq!(
+            eval_extra_transcript_render("not toml {{{"),
+            TranscriptRender::Full
+        );
+        assert_eq!(
+            eval_extra_transcript_render(
+                "[search]\ntranscript_render = \"plain\"\n\n[llm.chat]\nmodel = \"q\"\n"
+            ),
+            TranscriptRender::Plain,
+            "他节共存容忍"
+        );
+    }
+
+    // ---- M91 T8（R-M91-11）：D 臂 hits 指针回溯 gold + 打分轨自动选择 ----
+
+    /// 测试用蒸馏 hit（sources 可空/带指针——指针回溯面的断言锚）。
+    fn distilled_hit(id: &str, sources: &[&str]) -> MemoryDto {
+        MemoryDto {
+            id: id.to_string(),
+            type_: "episodic".to_string(),
+            scope: "personal:default".to_string(),
+            title: None,
+            body: "蒸馏正文".to_string(),
+            confidence: 0.5,
+            status: "active".to_string(),
+            tags: vec![],
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            modified_at: "2026-01-01T00:00:00Z".to_string(),
+            expires_at: None,
+        }
+    }
+
+    /// M91 T8（R-M91-11）纯函数面：指针回溯四态（covers 命中 / 指针缺席 /
+    /// 多指针首指针胜 / 旧格式与他库段按未命中占位）+ 通道开关 EXTRA_TOML
+    /// 解析三态 + 回溯汇总行格式。
+    #[test]
+    fn pipeline_pointer_backtrack_locks() {
+        let ps = PipelineSeed {
+            segments: vec!["k-w001".into(), "k-w002".into()],
+            covers: HashMap::from([("k-w001".into(), vec![0, 1]), ("k-w002".into(), vec![2])]),
+            at_of: HashMap::new(),
+            content_of: HashMap::new(),
+        };
+        // covers 命中：新格式三段直取 session_id，名次保序
+        let ranked = pipeline_pointer_ranked(
+            &ps,
+            &[
+                distilled_hit("01JA", &["lt:t:eval:k-w002:0123456789abcdef"]),
+                distilled_hit("01JB", &["lt:t:eval:k-w001:ffffffffffffffff"]),
+            ],
+        );
+        assert_eq!(ranked, vec!["k-w002".to_string(), "k-w001".to_string()]);
+        // 指针缺席：无 lt:t: → memory id 占位（占名次不进 gold）
+        let ranked = pipeline_pointer_ranked(
+            &ps,
+            &[
+                distilled_hit("01JC", &[]),
+                distilled_hit("01JD", &["lt:t:eval:k-w001:0123456789abcdef"]),
+            ],
+        );
+        assert_eq!(ranked, vec!["01JC".to_string(), "k-w001".to_string()]);
+        // 多指针：首个 lt:t: 胜（单指针语义——tpointer first_lt_t 同源，
+        // encode 恒单指针；后位指针不参与判定）
+        let ranked = pipeline_pointer_ranked(
+            &ps,
+            &[distilled_hit(
+                "01JE",
+                &[
+                    "lt:t:eval:k-w002:0123456789abcdef",
+                    "lt:t:eval:k-w001:ffffffffffffffff",
+                ],
+            )],
+        );
+        assert_eq!(ranked, vec!["k-w002".to_string()]);
+        // 旧格式（末段 26 位 ULID 非 hash16）→ 指针串原样占位
+        let old = "lt:t:eval:2026-11-01:01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let ranked = pipeline_pointer_ranked(&ps, &[distilled_hit("01JF", &[old])]);
+        assert_eq!(ranked, vec![old.to_string()]);
+        // 段不在 covers（他库/轮换段指针）→ 指针串占位
+        let unknown = "lt:t:eval:k-w999:0123456789abcdef";
+        let ranked = pipeline_pointer_ranked(&ps, &[distilled_hit("01JG", &[unknown])]);
+        assert_eq!(ranked, vec![unknown.to_string()]);
+        // 通道开关解析：EXTRA 缺席 / 无 [search] / 键 false / 键 true /
+        // 他键共存容忍（与 [llm.chat] 同串）
+        assert!(!eval_extra_transcript_channel(""));
+        assert!(!eval_extra_transcript_channel(
+            "[llm.chat]\nbase_url = \"http://x/v1\"\nmodel = \"q\"\n"
+        ));
+        assert!(!eval_extra_transcript_channel(
+            "[search]\ntranscript_enabled = false\n"
+        ));
+        assert!(eval_extra_transcript_channel(
+            "[search]\ntranscript_enabled = true\n"
+        ));
+        assert!(!eval_extra_transcript_channel(
+            "[search]\nrecency_weight = 0\n"
+        ));
+        assert!(eval_extra_transcript_channel(
+            "[search]\ntranscript_enabled = true\nsession_weight = 0.7\n\n[llm.chat]\nmodel = \"q\"\n"
+        ));
+        // 回溯汇总行格式
+        assert_eq!(
+            pipeline_pointer_line(4, 2, 2),
+            "pipeline: pointer backtrack 4 resolved, 2 unresolved over 2 queries"
+        );
+    }
+
+    /// M91 T8（R-M91-11）主链：D 形态（pipeline + 通道关——EXTRA 无
+    /// `[search]` 段）打分换指针回溯——蒸馏 hits 的 `lt:t:` 指针 → 段
+    /// session_id，gold 仍 covers 相交段集；无指针 hit 占名次（MRR 如实
+    /// 压低：q2 gold 段第 3 位 → MRR = (1.0 + 1/3)/2）；报告 pipeline
+    /// 溯源块 scoring="pointers" + 回溯计数；QA 上下文纯 hits 块（D 臂
+    /// 形态——无 transcript snippet）。
+    #[test]
+    fn pipeline_channel_off_scores_via_pointer_backtrack() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ds = dataset_with_answers(4); // 2 查询（answer 齐——QA 链同步锁 D 形态）
+            let server = MockServer::start().await;
+            // search：hits（两指针命中 + 一无指针占位）+ 无 transcript_hits 键
+            //（通道关 = serve 不返回该键——D 臂真形态）
+            let ptr_hit = |id: &str, seg: &str| {
+                let mut v = dto_json(id);
+                v["sources"] = serde_json::json!([format!("lt:t:eval:{seg}:0123456789abcdef")]);
+                v
+            };
+            Mock::given(method("GET"))
+                .and(path("/api/search"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "hits": [
+                        ptr_hit("m1", "eval-w001"),
+                        dto_json("m2"),
+                        ptr_hit("m3", "eval-w002")
+                    ]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/transcripts"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "exact", "id": "01JX", "owner": "default",
+                    "machine": "eval", "project": "synth", "session_id": "x",
+                    "agent": "eval", "at": "2026-01-01T00:00:00+00:00",
+                    "content": "c", "truncated": false
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/stats"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({ "vectors": 0, "memories": { "total": 0 } }),
+                    ),
+                )
+                .mount(&server)
+                .await;
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            let report = eval_body_sow(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                Some(&qa_chat(&server)),
+                SowMode::Pipeline,
+                false,
+            )
+            .await
+            .unwrap();
+            // 打分面：ranked = [w001, m2 占位, w002]；4 轮单段全覆盖 →
+            // 两查询 gold 段均为 w001，首位命中 MRR 1.0、占位不影响 top-5
+            // 召回（recall 1.0）
+            let all = &report.subsets.all;
+            assert_eq!(all.n, 2);
+            assert!((all.recall_by_k[0].recall - 1.0).abs() < 1e-9, "{all:?}");
+            assert!((all.mrr - 1.0).abs() < 1e-9, "{all:?}");
+            // 报告溯源块：pointers 轨 + 段数 + 逐查询回溯计数（4 轮单段
+            // w001 → m1 指针命中；m2 无指针、m3 指向不在 covers 的 w002
+            // 均占位——2 查询 × 1 命中 / 2 占位）
+            let p = report.pipeline.as_ref().expect("pipeline 溯源块应在");
+            assert_eq!(p.scoring, "pointers");
+            assert_eq!(p.segments, 1, "4 轮语料（< 20 条窗）→ 单段");
+            assert_eq!(p.pointer_resolved, 2);
+            assert_eq!(p.pointer_unresolved, 4);
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(json.contains("\"scoring\":\"pointers\""), "{json}");
+            // QA 上下文 D 形态：纯 hits 块（无 transcript snippet 块）
+            let users = gen_users(&server).await;
+            assert_eq!(users.len(), 2);
+            for u in &users {
+                assert!(u.contains("mock body"), "蒸馏 hits 进上下文：{u}");
+                assert!(
+                    !u.contains("<past_conversation"),
+                    "通道关 → 无 transcript 渲染块：{u}"
+                );
+            }
         });
     }
 }

@@ -277,6 +277,16 @@ fn item_type(raw: Option<&str>) -> MemoryType {
 /// false = 钩子整体短路，encode 路径逐字节零漂移。
 /// `chat_audit`（M82，R-M82-3）：audit_on_write 钩子的独立 LLM 客户端位
 /// （小模型路由）——cross_check 裁决打此客户端；`chat` 仍只管总结主路。
+/// `encode_prompt`（M91，R-M91-13 配套）：encode 级 system prompt 覆盖——
+/// **None / 空白串 = 现行生产常量 [`ENCODE_SYSTEM_PROMPT`] 逐字零漂移**
+/// （缺省铁则）；配置值 trim 后生效。消费动机是消融跑数 D/H 臂的域适配
+/// prompt（生产 prompt 是编码 Agent 会话口径，对 LoCoMo 等日常生活语料
+/// 结构性输出 `[]`——见 T8 报告发现一）：**方法学对照件非生产行为变更**，
+/// 域适配 prompt 值只进跑数 EXTRA_TOML 与报告，不入 config.example 生效
+/// 键。输出 JSON 数组契约（title/body/tags/project/type）不随 prompt
+/// 覆盖变化——parse 层（[`parse_items`]）不动，配了不兼容契约的 prompt
+/// 自负 parse_fail 计数（水位照推的既有失败分类）。
+#[allow(clippy::too_many_arguments)] // M91 起第 8 参（encode_prompt）——沿 encode_owner 位置参数先例
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
@@ -285,7 +295,14 @@ pub async fn encode_pass(
     batch: usize,
     redact: bool,
     audit_on_write: bool,
+    encode_prompt: Option<&str>,
 ) -> anyhow::Result<EncodeReport> {
+    // R-M91-13：prompt 选择点——None/空白 → 生产常量（零漂移锚）；
+    // 配置值 trim 后生效（toml 多行串首尾空白不侵入可比性）
+    let system_prompt: &str = encode_prompt
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or(ENCODE_SYSTEM_PROMPT);
     // R-M18-3：逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
     // owner。空 owner 行防御（NewTranscript 无校验面，DB 直写/上游缺陷
     // 可能落空串行）：空串派生 scope `personal:` 过不了 NewMemory 校验，
@@ -318,6 +335,7 @@ pub async fn encode_pass(
             limit,
             redact,
             audit_on_write,
+            system_prompt,
             &rt,
         )
         .await?;
@@ -361,7 +379,7 @@ fn warn_no_owners_once() {
 /// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
 /// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
 /// 不落事件、不计报告（稳态安静）。
-#[allow(clippy::too_many_arguments)] // M43 起第 8 参（audit_on_write）、M82 起第 9 参（chat_audit）——参数面沿既有位置风格
+#[allow(clippy::too_many_arguments)] // M43 起第 8 参（audit_on_write）、M82 起第 9 参（chat_audit）、M91 起第 10 参（system_prompt）——参数面沿既有位置风格
 async fn encode_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
@@ -371,6 +389,7 @@ async fn encode_owner(
     limit: u32,
     redact: bool,
     audit_on_write: bool,
+    system_prompt: &str,
     rt: &tokio::runtime::Handle,
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
@@ -457,8 +476,9 @@ async fn encode_owner(
         };
         report.redacted += n_red;
         let content = truncate_chars(&content_red, MAX_CONTENT_CHARS);
+        // R-M91-13：system prompt 经选择点注入（缺省=生产常量逐字）
         let raw = match chat
-            .complete(ENCODE_SYSTEM_PROMPT, content, ENCODE_MAX_TOKENS)
+            .complete(system_prompt, content, ENCODE_MAX_TOKENS)
             .await
         {
             Ok(raw) => raw,
@@ -497,7 +517,7 @@ async fn encode_owner(
                     raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
                     "dream encode: LLM output not a valid memory array; retrying once");
                 let raw = match chat
-                    .complete(ENCODE_SYSTEM_PROMPT, content, ENCODE_MAX_TOKENS)
+                    .complete(system_prompt, content, ENCODE_MAX_TOKENS)
                     .await
                 {
                     Ok(raw) => raw,

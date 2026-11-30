@@ -184,6 +184,7 @@ fn main() -> anyhow::Result<()> {
             qa_bootstrap_context,
             qa_per_query,
             qa_context_top,
+            sow,
         } => cli::commands::eval::execute(
             suite,
             dataset_file,
@@ -202,6 +203,7 @@ fn main() -> anyhow::Result<()> {
             qa_bootstrap_context,
             qa_per_query,
             qa_context_top,
+            sow,
         )?,
         Command::Install { target } => cli::commands::install::execute(target, false)?,
         Command::Uninstall { target } => cli::commands::install::execute(target, true)?,

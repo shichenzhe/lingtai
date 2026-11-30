@@ -152,6 +152,12 @@ keep = 24
 #                           # （M5；0 = 关闭升级级含批准对账）
 # merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
 #                           # （M5；等价对后入者置 conflict 待人工终审；0 = 关闭）
+# encode_prompt = ""        # M91（R-M91-13 配套）：encode 级 system prompt
+#                           # 覆盖——缺省/空白 = 现行生产 prompt 逐字零漂移。
+#                           # 消融跑数（D/H 臂域适配）专用口径：域适配值只进
+#                           # 跑数 LINGTAI_EVAL_EXTRA_TOML 与报告，生产部署
+#                           # 不建议配置（生产 prompt 即编码 Agent 会话口径
+#                           # 本位）；此处仅注释示例。
 # 晋升级五键（M44——dream 第八位 pass，link 之后同轮：L1 personal→project
 # 晋升 + L2 project→team 泛化；团队部署的共享知识生产面）。缺省全开 =
 # 零漂移由 ACL 资格门保证——无 project ACL 行时全程零动作；无 [llm.chat]
@@ -178,6 +184,17 @@ keep = 24
 # mmr_lambda = 0.0          # MMR 多样性重排 λ（M44）：缺省 0.0 = opt-in，
 #                           #   0/负/超1/NaN 启动校验拒；读数与全文注释
 #                           #   见 config.example.toml [search] 同键
+# transcripts 段检索通道（M91，spec 2026-11-29；注释示例——团队 PG 部署
+# 同样适用，pg_search/pgvector 承载段索引两路；缺省 false = 通道关闭零
+# 漂移，完整注释见 config.example.toml [search] 同组键）：
+# [search]
+# transcript_enabled = true       # 总开关：开启后 /api/search 与 mem_search
+#                                 #   附 transcript_hits 包络（T4 面）
+# session_weight = 0.5            # 会话级两级重排权重（0 = 关；负/NaN 钳 0）
+# transcript_top_k = 20           # 通道独立召回窗（0 钳 1）
+# transcript_budget_tokens = 16000  # token 预算尾裁（chars/4 近似）
+# adjacent_w = 1                 # 邻段扩展窗（M91 T5，缺省 0 = 不扩）：
+#                                 #   入选每段随附同会话 ±w 相邻段
 
 # Webhook 事件外发（M64 + M69 可靠性对）：调度参数——订阅清单在
 # webhooks 表（REST /api/webhooks 动态增删，管理门同 users 族）。投递

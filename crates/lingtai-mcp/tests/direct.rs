@@ -1276,6 +1276,30 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Option<lingtai_core::model::TranscriptRecord>> {
         lingtai_core::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
     }
+    // M91 T3：段行批量回填（trait 义务——纯转发，毒针面只覆盖读）
+    async fn get_transcripts_by_ids(
+        &self,
+        ids: &[String],
+    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
+        lingtai_core::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
+    }
+    // M91 T5：段邻查（trait 义务——纯转发）
+    async fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        owner: &str,
+        machine: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
+        lingtai_core::backend::StoreBackend::transcript_neighbors(
+            self.inner.as_ref(),
+            seg_session_id,
+            owner,
+            machine,
+            adjacent,
+        )
+        .await
+    }
     async fn latest_transcript_for(
         &self,
         owner: &str,
@@ -1321,6 +1345,21 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         now_rfc3339: &str,
     ) -> anyhow::Result<u64> {
         lingtai_core::backend::StoreBackend::purge_expired_transcripts(
+            self.inner.as_ref(),
+            retention_days,
+            batch,
+            now_rfc3339,
+        )
+        .await
+    }
+    // M91 T6：trait 扩口（编译期强制补齐）——转发即可
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        lingtai_core::backend::StoreBackend::purge_expired_transcripts_ids(
             self.inner.as_ref(),
             retention_days,
             batch,
@@ -1478,6 +1517,38 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             query_vec,
             k,
             filter,
+            range,
+        )
+        .await
+    }
+    // M91 T1 段向量三法（trait 义务——纯转发，毒针面只覆盖读路径）
+    async fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::transcript_upsert_vec(
+            self.inner.as_ref(),
+            transcript_id,
+            embedding,
+        )
+        .await
+    }
+    async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+        lingtai_core::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
+    }
+    async fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&lingtai_core::backend::TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        lingtai_core::backend::StoreBackend::transcript_knn(
+            self.inner.as_ref(),
+            qvec,
+            k,
+            owner,
             range,
         )
         .await
@@ -3107,4 +3178,210 @@ async fn skill_list_limit_clamp() {
 
     client.cancel().await.unwrap();
     srv.await.unwrap().unwrap();
+}
+
+// ---- M91 T4（spec 2026-11-29 §1.2/§1.3）：mem_search 的 transcript_hits 块（direct 面）----
+
+/// M91 T4 测试 helper：落一段 transcripts 行并进段索引（core T3 测试
+/// helper 同款——行落账 + t_index.add；生产写入联动在 T6 收口）。
+async fn ingest_segment(
+    lt: &Lingtai,
+    owner: &str,
+    session_id: &str,
+    content: &str,
+) -> lingtai_core::model::TranscriptRecord {
+    let rec = lt
+        .store
+        .upsert_transcript(&lingtai_core::model::NewTranscript {
+            owner: owner.into(),
+            machine: "mac1".into(),
+            project: "p".into(),
+            session_id: session_id.into(),
+            agent: "claude-code".into(),
+            content: content.into(),
+            untrusted: false,
+        })
+        .await
+        .unwrap();
+    lt.t_index.add(&rec).unwrap();
+    rec
+}
+
+/// direct 面三态 + 渲染（含 M91 T8c plain 模式）：disabled（缺省）键
+/// 缺席 / enabled 有命中出块（snippet = 渲染产物——`<past_conversation
+/// index>` 框架 + 自然日期前缀 + 相对标注；at/session_id 等结构化字段
+/// 原值）/ 无命中键缺席；plain 态主段与邻段 snippet 裸 content 三剥。
+#[tokio::test]
+async fn direct_search_transcript_hits_envelope_and_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    let rec = ingest_segment(&lt, "default", "conv-1-w001", "昨天聊了蓝绿发布的灰度策略").await;
+
+    // 态一：disabled（缺省）——键缺席
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    assert!(out.hits.is_empty());
+    assert!(
+        out.transcript_hits.is_none(),
+        "disabled 恒空（键缺席语义，零漂移）"
+    );
+
+    // 态二：enabled 有命中——渲染产物 + 结构化字段原值
+    lt.set_transcript_enabled(true);
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("enabled 有命中应出块");
+    assert_eq!(th.len(), 1);
+    assert_eq!(th[0].id, rec.id, "段行 id 原值");
+    assert_eq!(th[0].session_id, "conv-1-w001", "session_id 原值");
+    assert_eq!(th[0].at, rec.at, "at 事件时间原值（非渲染形态）");
+    assert_eq!(th[0].agent, "claude-code");
+    assert_eq!(th[0].project, "p");
+    // 渲染面：框架标签首尾 + 自然日期前缀 + 相对标注发生
+    assert!(
+        th[0]
+            .snippet
+            .starts_with("<past_conversation index=\"1\">["),
+        "框架标签 + 1 起序号 + 日期前缀：{}",
+        th[0].snippet
+    );
+    assert!(th[0].snippet.ends_with("</past_conversation>"));
+    assert!(
+        th[0].snippet.contains("昨天聊了蓝绿发布的灰度策略"),
+        "正文在框架内：{}",
+        th[0].snippet
+    );
+    // at 的自然日期在场（与结构化 at 同日——渲染单点自洽）
+    let nd = lingtai_core::timeannot::natural_date(&rec.at);
+    assert!(
+        th[0].snippet.contains(&format!("[{nd}]")),
+        "自然日期前缀取 at 原值：{}",
+        th[0].snippet
+    );
+    assert!(th[0].adjacent.is_empty(), "adjacent_w 缺省 0：邻段键缺席");
+
+    // 态二追加（M91 T5）：adjacent_w > 0 时邻段随附——渲染 index 沿主段
+    // 序号（同一证据槽的补充轮次）、score 恒 0、结构化字段原值
+    ingest_segment(&lt, "default", "conv-1-w002", "第二天复盘了灰度过程").await;
+    lt.set_adjacent_w(1);
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("enabled 有命中应出块");
+    let h = th.iter().find(|h| h.session_id == "conv-1-w001").unwrap();
+    assert_eq!(h.adjacent.len(), 1, "±1 邻段随附：{:?}", h.adjacent);
+    let a = &h.adjacent[0];
+    assert_eq!(a.session_id, "conv-1-w002");
+    assert_eq!(a.score, 0.0, "邻段非检索命中：score 恒 0");
+    assert!(
+        a.snippet.starts_with("<past_conversation index=\"1\">["),
+        "邻段渲染 index 沿主段序号：{}",
+        a.snippet
+    );
+    assert!(
+        a.snippet.contains("第二天复盘了灰度过程"),
+        "邻段正文在框架内：{}",
+        a.snippet
+    );
+
+    // 态二追加（M91 T8c，R-M91-15）：transcript_render = plain——snippet
+    // 裸 content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段
+    // 同剥，键在场性与邻段随附不受渲染模式影响）
+    lt.set_transcript_render(lingtai_core::timeannot::TranscriptRender::Plain);
+    let out = b.search("蓝绿发布", None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("plain 不改键在场性");
+    let h = th.iter().find(|h| h.session_id == "conv-1-w001").unwrap();
+    assert_eq!(
+        h.snippet, "昨天聊了蓝绿发布的灰度策略",
+        "裸 content 原样：{}",
+        h.snippet
+    );
+    assert!(
+        !h.snippet.contains("<past_conversation"),
+        "剥一：无框架标签"
+    );
+    assert!(!h.snippet.contains("["), "剥二：无日期前缀（无任何括注）");
+    assert!(!h.snippet.contains("[i.e."), "剥三：无相对时间标注");
+    let a = &h.adjacent[0];
+    assert_eq!(
+        a.snippet, "第二天复盘了灰度过程",
+        "邻段同剥（裸 content）：{}",
+        a.snippet
+    );
+
+    // 态三：enabled 无命中——键缺席
+    let out = b.search("不存在的词组", None, None).await.unwrap();
+    assert!(out.transcript_hits.is_none(), "无命中键缺席");
+}
+
+/// direct 面 owner 钳制（search_as）：会话身份 owner 锚定本人段域——
+/// `Some("alice")` 只检 alice 的段（非超管工具层钳制的直连语义）；
+/// 缺省 None 回落配置 trusted-operator。
+#[tokio::test]
+async fn direct_search_as_owner_scopes_transcript_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    lt.set_transcript_enabled(true);
+    ingest_segment(&lt, "alice", "a-w001", "alice 的蓝绿发布笔记").await;
+    ingest_segment(&lt, "default", "d-w001", "default 的蓝绿发布笔记").await;
+
+    // 会话身份 alice：只命中 alice 段
+    let out = b
+        .search_as("蓝绿发布", None, None, Some("alice"))
+        .await
+        .unwrap();
+    let th = out.transcript_hits.as_ref().expect("alice 段应命中");
+    assert_eq!(th.len(), 1);
+    assert_eq!(th[0].session_id, "a-w001");
+
+    // 他人段域（bob）：零命中键缺席（owner 等值隔离）
+    let out = b
+        .search_as("蓝绿发布", None, None, Some("bob"))
+        .await
+        .unwrap();
+    assert!(
+        out.transcript_hits.is_none(),
+        "owner 等值隔离：bob 段域无命中"
+    );
+
+    // 缺省 None：回落配置 trusted-operator（default）
+    let out = b.search_as("蓝绿发布", None, None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("配置 owner 段应命中");
+    assert_eq!(th[0].session_id, "d-w001");
+}
+
+/// M91 T4（控制器裁定「双改写调用收口」）：direct 面双通道单次 LLM 改写
+/// ——改写器在场时同一次 mem_search 里 memories 通道（hybrid）+
+/// transcript 通道只发一次改写调用（wiremock `expect(1)` 锁死），且共享
+/// 产物驱动段命中（段语料只含改写关键词、与原查询零词重叠）。
+#[tokio::test]
+async fn direct_search_single_rewrite_call_shared_by_both_channels() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    lt.set_transcript_enabled(true);
+    ingest_segment(&lt, "default", "s-w001", "会话里详细聊了 keyword甲 的部署").await;
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"content": "keyword甲 keyword乙"}}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    lt.set_query_rewriter(Some(
+        lingtai_core::llm::ChatClient::new(&lingtai_core::llm::ChatCfg {
+            base_url: server.uri(),
+            model: "test-model".into(),
+            api_key: None,
+            enable_thinking: None,
+        })
+        .unwrap(),
+    ));
+
+    let out = b.search("生产环境怎么配参数", None, None).await.unwrap();
+    let th = out.transcript_hits.as_ref().expect("共享产物应驱动段命中");
+    assert_eq!(th.len(), 1, "transcript BM25 吃共享改写产物：{th:?}");
+    // wiremock drop 时校验 expect(1)：任何第二次改写调用都会在此败
 }

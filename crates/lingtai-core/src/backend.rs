@@ -771,6 +771,20 @@ pub fn escape_like(s: &str) -> String {
     out
 }
 
+/// （M91 T5）段 session_id `{key}-w{nnn}` 解析（单一事实源，sqlite/pg
+/// 两后端的 [`StoreBackend::transcript_neighbors`] 共用）：`rsplit_once
+/// ("-w")` 只剥**末位**窗编号分量，返回 `(key, w)`；末位分量非纯数字
+/// （如 `x-wiki`）、空分量或无 `-w` 分量的原生形态 → `None`（非 ingest
+/// 段落，不参与邻扩）。与 lib.rs `session_key_of` 同键域（会话级重排的
+/// 分组键）。
+pub(crate) fn parse_segment_session_id(session_id: &str) -> Option<(&str, u64)> {
+    let (key, suffix) = session_id.rsplit_once("-w")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok().map(|w| (key, w))
+}
+
 /// `memory_edges` 行（M21，spec §12.17，R-M21-1）：memory↔memory 的
 /// **无类型加权无向边**——`(src_id, dst_id)` 主键按 canonical 存储序
 /// （字典序小者为 src，[`canonical_edge`]——防 A→B/B→A 双向重复，任意
@@ -1559,6 +1573,51 @@ pub trait StoreBackend: Send + Sync {
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
 
+    /// （M91 T3，spec 2026-11-29 §1.2）by ids 批量取 transcripts 段行
+    /// （[`crate::Lingtai::transcript_search`] 命中回填的薄查询）：
+    /// 动态 IN 集合成员判定，按 id 升序确定性返回
+    /// （[`Self::memories_by_ids`] 同口径）；不在场的 id 静默缺席
+    /// （调用方按不外浮处理）；空集不触库返回空。
+    ///
+    /// **单行 decode 容错**（控制器裁定）：行转换 Err（含 T1 占位段行
+    /// machine/session_id NULL 形态——[`TranscriptRecord`] 的非 Option
+    /// 读面）只 `warn` + 跳过该行，不炸整个检索；查询级失败原样上抛。
+    async fn get_transcripts_by_ids(&self, ids: &[String])
+    -> anyhow::Result<Vec<TranscriptRecord>>;
+
+    /// （M91 T5，spec 2026-11-29 §1.2）段邻查：`seg_session_id` 形如
+    /// `{key}-w{nnn}`（ingest 切段公共层窗编号后缀，解析与 lib.rs
+    /// `session_key_of` 同键域），返回**与主段同 owner+machine+key** 的
+    /// `w ∈ [nnn-adjacent, nnn+adjacent]` 各段（不含自身），按 w 数值
+    /// 升序（`-w9` < `-w10`——字典序不保数值序，排序在解析后数值域）。
+    /// `adjacent = 0` / 形态不符（末位 `-w` 分量非纯数字 / 无分量——
+    /// 非 ingest 段落不参与邻扩）→ 空 Vec 不触库。
+    ///
+    /// **owner+machine 锚定形参**（fix-1，R-M91-10 控制器裁定）：原
+    /// brief 签名只带 `seg_session_id`，锚定需自 `session_id` 等值反查
+    /// `(owner, machine)`——跨 owner 同 session_id 碰撞时字典序首组的
+    /// **他用户段**会随附进检索方上下文（M76 身份钳制底线的泄漏路径，
+    /// 回归测试 `adjacent_segments_owner_scoped_under_session_id_
+    /// collision` 锁死）。`owner`/`machine` 由调用方从主段
+    /// [`TranscriptRecord`] 透传（[`crate::Lingtai::transcript_search`]
+    /// 组装点持 `by_id` 行集），SQL 侧 `owner = ? AND machine = ?`
+    /// 等值下推（键唯一索引 `(owner, machine, session_id)` 前缀可用）
+    /// ——锚定与返回段都限定主段身份，碰撞组不混出。前缀收窄
+    /// （`session_id LIKE '{key}-w%'`——[`escape_like`] 按字面；两后端
+    /// LIKE 大小写宽容差异不外溢：key 精确等值与 w 窗在 Rust 侧收口）。
+    /// tombstone 行（`purged_at` 非空——content 已置空无信息量）缺席
+    /// （读面默认口径，[`Self::list_transcripts`] 一致）；untrusted 行
+    /// 照常（M86：隔离的是提炼不是删除，读面照常）。单行 decode 容错
+    /// （warn + 跳过，[`Self::get_transcripts_by_ids`] 控制器裁定
+    /// 同款）。
+    async fn transcript_neighbors(
+        &self,
+        seg_session_id: &str,
+        owner: &str,
+        machine: &str,
+        adjacent: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>>;
+
     /// （M14，R-M14-7；M18 起 owner 范围）按 `(owner, machine, session_id)`
     /// 取该 owner 会话**最新**行——owner 范围唯一索引保证至多一行（重捕获
     /// = DELETE+INSERT 整体替换，存活行即最新）；查无会话 → `None`。
@@ -1615,6 +1674,19 @@ pub trait StoreBackend: Send + Sync {
         batch: u32,
         now_rfc3339: &str,
     ) -> anyhow::Result<u64>;
+
+    /// （M91 T6）[`Self::purge_expired_transcripts`] 的 ids 形态：同候选
+    /// 谓词同批次同豁免，返回本轮实际 tombstone 化的行 **id 集**（保留
+    /// 清理的索引联动消费面——段向量行/段索引文档须按 id 同步清理，
+    /// [`crate::Lingtai::deindex_transcript`]；u64 形态 = 本返回的 len，
+    /// 两形态逐调用等价）。单语句 `UPDATE ... RETURNING id` 原子产出
+    /// （两后端同形）；幂等：tombstone 行不再入候选，重跑恒空集。
+    async fn purge_expired_transcripts_ids(
+        &self,
+        retention_days: u32,
+        batch: u32,
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>>;
 
     /// （M83，R-M83-8）首轮存量预警计数：与 [`Self::purge_expired_transcripts`]
     /// 同候选谓词的 COUNT（同豁免口径——预警只报真会被清的量），供 serve
@@ -1846,6 +1918,72 @@ pub trait StoreBackend: Send + Sync {
         filter: &KnnFilter,
         range: Option<&TimeRange>,
     ) -> anyhow::Result<Vec<(String, f32)>>;
+
+    /// （M91 T1，spec 2026-11-29 §1.1）transcripts 段向量行 UPSERT（同
+    /// 段 id 整行覆盖，mem_vec/memory_vectors 同口径）：`transcript_id`
+    /// = ingest 段 id（`-wNNN` 全形），embedding 须与库内固定维度一致
+    /// （R-M3-6，不符明确报错）。
+    ///
+    /// **占位段行**：transcripts 行缺席时补最小占位行（machine/session_id
+    /// NULL、content 空、owner 走列缺省）——PG 侧 FK
+    ///（`REFERENCES transcripts(id)`）强制行在场，SQLite 同构补齐保双
+    /// 后端等价。生产写入路径（索引联动）恒先落真实段行，占位分支只在
+    /// 直连 DAO 面出现；占位行随 [`Self::transcript_delete_vec`] 清理，
+    /// 生命周期封闭在 upsert/delete 对内。
+    async fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()>;
+
+    /// （M91 T1）批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位
+    /// 形态的段行（machine/session_id NULL——真实段行不动，purge/untrusted
+    /// 联动只出向量不出底账）。
+    async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()>;
+
+    /// （M91 T1）transcripts 段 KNN 余弦近邻：`qvec` 对段向量取 top-k，
+    /// 返回 `(段id, cosine_score)` 按 score 降序（同分 id 升序，确定性，
+    /// 与 [`Self::knn_ranged`] 同序口径）；`owner`/`range`（`at` 闭区间，
+    /// R-M91-6：事件时间取 `TranscriptRecord.at` 不另加列）经 join
+    /// transcripts 逐段判定（join 键 `transcripts.id = 段id`）——返回
+    /// **过滤后**的 top-k（界外/异主段不占槽位，PG 迭代扫描下推 /
+    /// SQLite over-fetch 扩窗，双轨与 R-M4-1 同教义）。
+    ///
+    /// **占位段行**（[`Self::transcript_upsert_vec`] 补的 machine/
+    /// session_id NULL 行）无 owner/at 元数据 → 跳过两谓词（任何 owner
+    /// 可检）；真实段行按 owner 等值 + at 闭区间严格判定。段行缺席的
+    /// 孤儿向量（仅 SQLite 外力残态可达，DAO 面不产生）不命中——
+    /// fail-closed。查询维度与库内固定维度不符明确报错（R-M3-6）；
+    /// 零向量（余弦无定义）score 记 0.0（与 [`Self::knn`] 同语义）。
+    async fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>>;
+
+    /// （M91 T2，spec 2026-11-29 §1.2）transcripts 段**引擎内置** BM25
+    /// 检索：`q` 为原始查询串（与 [`Self::bm25_search`] 收 token 数组不同
+    /// ——段通道 token 化在后端侧经共享 jieba 单源完成，
+    /// [`crate::index::tokenize_transcript_query`]），`owner` 等值过滤，
+    /// 返回 `(段id, BM25 分)` 按 `(score DESC, id ASC)` 确定性排序。
+    /// 语义同 [`Self::bm25_native`] 分路：`Some(r)` = 本后端承担段 BM25
+    /// 通道（`r` 为 `Ok(hits)` / `Err`——SQL 失败原样上抛不吞错）；
+    /// `None` = 无内置通道，门面回落本地 tantivy
+    /// [`crate::index::TranscriptIndexer::search`]（sqlite 全链路 / PG
+    /// tantivy 逃生舱——默认实现；PG pg_search 模式覆写为段表全文检索）。
+    /// R-M91-3/7 守卫（`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）
+    /// 与 [`crate::index::TranscriptIndexer::indexable`] 同一语义；空查询
+    /// token / 零窗 → `Some(空)`（0 命中，与 memories 通道同口径）。
+    async fn transcript_bm25_native(
+        &self,
+        _q: &str,
+        _owner: &str,
+        _limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+        None
+    }
 
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;

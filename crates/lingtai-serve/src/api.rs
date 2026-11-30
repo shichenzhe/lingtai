@@ -128,8 +128,13 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // M31（spec §A4-1）：T0 回溯读端点——`:id` 双语义（ULID 行 id 直读
         // / URL 编码 `lt:t:` 指针串，owner 门 M18 身份链口径）；M53 起与
         // 列表端点 `/api/transcripts`（摘要 + 过滤栈）共存（静态段与参数
-        // 段不同路径，axum 路由合法并存）
-        .route("/api/transcripts", get(list_transcripts))
+        // 段不同路径，axum 路由合法并存）；M91 T6（R-M91-4）起同路径挂
+        // POST 段直写（eval 回填/自举形态的专用端点——响应面与 capture
+        // 的 204 不同：200 + 落库行回显）
+        .route(
+            "/api/transcripts",
+            post(add_transcript).get(list_transcripts),
+        )
         .route("/api/transcripts/{id}", get(transcript_view))
         // M46（spec handoffs）：交接单 REST 面——建单（from_user 强制 =
         // 请求者）/ 列表（direction + status 过滤，超管全量；direction
@@ -643,11 +648,16 @@ async fn search(
                 )
             })
     } else {
+        // M91 T4（控制器裁定「双改写调用收口」）：非 explain 路改走
+        // [`Lingtai::hybrid_search_outcome`]——与 hybrid_search /
+        // hybrid_search_visible 同管线同行为（view None/Some 两形态），
+        // 仅多带出改写产物供 transcript 通道双消费（同请求单次 LLM
+        // 改写，见下方 transcript_hits 块）。
         let h = match guard.scope_view() {
-            Some(v) => lt.hybrid_search_visible(&q, &filter, &v, limit).await,
-            None => lt.hybrid_search(&q, &filter, limit).await,
+            Some(v) => lt.hybrid_search_outcome(&q, &filter, Some(&v), limit).await,
+            None => lt.hybrid_search_outcome(&q, &filter, None, limit).await,
         };
-        h.map(|hits| (hits, None, None))
+        h.map(|o| (o.hits, o.rewritten_query, o.rewritten_time))
     };
     let (hits, rewritten_query, rewritten_time) = match searched {
         Ok(v) => v,
@@ -692,9 +702,50 @@ async fn search(
             Err(e) => return error_response(e.into()),
         }
     };
+    // M91 T4（spec 2026-11-29 §1.2）：transcript_hits additive 块——
+    // transcripts 段检索独立上下文块（原文证据层，不融合不重排，
+    // R-M91-2；分层排序在 `hits` 之后——包络键序）。`[search]
+    // transcript_enabled` 门在 [`Lingtai::transcript_search`] 门面内收口
+    // （disabled 恒空 → 键缺席，graph_hits 同款空语义）；owner 取身份链
+    // 用户名（无鉴权 `"default"`——与 transcripts 读面 [`transcript_view`]
+    // 口径一致）；top_k 独立槽（`transcript_top_k`，不与 memory 通道
+    // limit 共享——spec §1.2）；渲染走 timeannot 单点
+    // （[`lingtai_mcp::transcript_hit_dtos`]——MCP/eval 消费面同源；M91
+    // T8c 起按 `transcript_render` 配置槽分派 full/plain）。
+    // 改写产物双消费（控制器裁定「双改写调用收口」）：memories 通道
+    // 带外产物喂 `pre_rewrite`（None = 改写器缺席或 conflict/archived
+    // 早退未调——transcript 通道内自行判定，无重复调用面）。存储错
+    // fail-open 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn
+    // 与 MCP direct 面同文——单点 grep 双面）。
+    let pre_rewrite: Option<lingtai_core::RewriteProduct> = rewritten_query
+        .clone()
+        .map(|kw| (kw, rewritten_time.clone()));
+    let t_owner = guard.user().unwrap_or(DEFAULT_OWNER).to_string();
+    let transcript_dtos: Vec<lingtai_mcp::TranscriptHitDto> = match lt
+        .transcript_search(&q, &t_owner, lt.transcript_top_k(), pre_rewrite.as_ref())
+        .await
+    {
+        Ok(th) => lingtai_mcp::transcript_hit_dtos(&th, chrono::Utc::now(), lt.transcript_render()),
+        Err(e) => {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "transcript_hits block dropped on storage error (M91 fail-open); search continues"
+            );
+            Vec::new()
+        }
+    };
+    let transcript_value = if transcript_dtos.is_empty() {
+        None
+    } else {
+        match serde_json::to_value(&transcript_dtos) {
+            Ok(v) => Some(v),
+            Err(e) => return error_response(e.into()),
+        }
+    };
     if !explain {
         // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节
-        // 同构（Dto 直接序列化，不经 Value 转手）
+        // 同构（Dto 直接序列化，不经 Value 转手）；transcript_hits/
+        // graph_hits 两 additive 键仅非空时在场（M91 T4/M47 T3）
         let res: anyhow::Result<Vec<MemoryDto>> = async {
             let mut dtos = Vec::with_capacity(hits.len());
             for h in &hits {
@@ -710,6 +761,11 @@ async fn search(
                 let mut body = serde_json::json!({ "hits": hits });
                 if let Some(v) = graph_value {
                     body.as_object_mut().unwrap().insert("graph_hits".into(), v);
+                }
+                if let Some(v) = transcript_value {
+                    body.as_object_mut()
+                        .unwrap()
+                        .insert("transcript_hits".into(), v);
                 }
                 (StatusCode::OK, Json(body)).into_response()
             }
@@ -760,9 +816,15 @@ async fn search(
                 );
             }
             // M47 T3：graph_hits 在 explain 分支同附（additive 键在两响应
-            // 分支一致——explain 只是命中条目附分解，不改变块语义）
+            // 分支一致——explain 只是命中条目附分解，不改变块语义）；
+            // M91 T4：transcript_hits 同附（同款两分支一致）
             if let Some(v) = graph_value {
                 body.as_object_mut().unwrap().insert("graph_hits".into(), v);
+            }
+            if let Some(v) = transcript_value {
+                body.as_object_mut()
+                    .unwrap()
+                    .insert("transcript_hits".into(), v);
             }
             (StatusCode::OK, Json(body)).into_response()
         }
@@ -2078,6 +2140,71 @@ async fn list_transcripts(
     let offset = p.offset.unwrap_or(0);
     match st.lt.store.list_transcripts(&filter, limit, offset).await {
         Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M91 T6（R-M91-4）：POST /api/transcripts 段直写端点 ----
+
+/// `POST /api/transcripts` 请求体（M91 T6，R-M91-4）：machine/project/
+/// session_id/agent/content 必填 + 可选 `at`（RFC3339 事件时间——M35 时间
+/// 保真透传，缺键 = 服务端墙钟）。**owner 不可客户端声明**（M18
+/// R-M18-1：恒取呈递 token 解析出的用户名，未鉴权 `"default"`——body
+/// 携带的外来 owner 字段被本结构反序列化天然忽略）。
+#[derive(Deserialize)]
+struct NewTranscriptReq {
+    machine: String,
+    project: String,
+    session_id: String,
+    agent: String,
+    content: String,
+    #[serde(default)]
+    at: Option<String>,
+}
+
+/// `POST /api/transcripts`（M91 T6，R-M91-4）：段直写端点——写入语义
+/// 单点 = [`Lingtai::capture_transcript_timed`]（(owner, machine,
+/// session_id) upsert 轮换 + ReplaceKind 三态 + Rewrite 软失效联动 +
+/// M91 段索引/段向量联动，与 POST /api/capture 的 transcript 分支同径；
+/// 坏 `at` → 400 零写入——门面 fail-closed 拒绝，不静默回落墙钟）。
+/// 与 capture 的差异仅在响应面：200 + [`TranscriptDto`]（落库行回显，
+/// `status = "exact"`——行内容与响应一致；复用 `GET /{id}` 的 wire
+/// 形态）。权限沿 transcripts 写面口径：本人 `personal:<user>` 的
+/// writer（[`system_write_denied`]——capture 同门：owner/admin 缺省可
+/// 写，显式降权行可封禁；普通用户恒写本人行——owner 由身份解析强制，
+/// 「超管或 owner 本人」的读面口径在写面由构造保证）。
+async fn add_transcript(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<NewTranscriptReq>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    if let Some(d) = system_write_denied(&guard) {
+        return d.rest();
+    }
+    let owner = guard.user().unwrap_or("default").to_string();
+    let nt = lingtai_core::model::NewTranscript {
+        owner,
+        machine: req.machine,
+        project: req.project,
+        session_id: req.session_id,
+        agent: req.agent,
+        content: req.content,
+        untrusted: false,
+    };
+    match st.lt.capture_transcript_timed(&nt, req.at.as_deref()).await {
+        Ok(up) => (
+            StatusCode::OK,
+            Json(TranscriptDto::of_row(
+                "exact",
+                &up.record,
+                TRANSCRIPT_MAX_CHARS,
+            )),
+        )
+            .into_response(),
         Err(e) => error_response(e),
     }
 }

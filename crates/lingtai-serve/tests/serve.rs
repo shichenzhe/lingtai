@@ -15,7 +15,7 @@ use lingtai_core::Lingtai;
 use lingtai_core::backend::Role;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::EmbedCfg;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory};
+use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript};
 use lingtai_core::vector::Embedder;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::backup::backup_loop;
@@ -5847,6 +5847,148 @@ async fn search_graph_hits_wire_three_states() {
     let gh = v["graph_hits"].as_array().unwrap();
     assert_eq!(gh.len(), 2, "hops=2 追加一跳（postgresql→pgbouncer）：{v}");
     assert!(gh.iter().any(|h| h["dst_name"] == "pgbouncer"));
+}
+
+// ---- M91 T5（控制器裁定：T4 审查 Minor-1 收口）：/api/search 的 transcript_hits additive 块 ----
+
+/// transcript_hits wire 三态 + plain 渲染（对齐 M47
+/// `search_graph_hits_wire_three_states` 先例）：disabled（缺省）键不
+/// 出现（响应形状零漂移）/ enabled 无匹配不出现 / enabled 有匹配出现
+/// 且形态对（snippet = timeannot 渲染产物；`adjacent_w > 0` 时邻段随附
+/// ——`adjacent` 键在场、不占 top_k 名额、score 恒 0）；explain=1 分支
+/// 同附（additive 键两响应分支一致）。M91 T8c（R-M91-15）第四态：
+/// `transcript_render = plain` 时主段与邻段 snippet 均裸 content 三剥。
+#[tokio::test]
+async fn search_transcript_hits_wire_three_states() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 语料：一会话三段（s-w002 唯一命中查询词，±1 邻段 w001/w003）
+    for (sid, content) in [
+        ("s-w001", "讨论了蓝绿发布的前置检查清单"),
+        ("s-w002", "执行切换动作并观察流量"),
+        ("s-w003", "发布完成后回顾指标"),
+    ] {
+        let rec = lt
+            .store
+            .upsert_transcript(&NewTranscript {
+                owner: "default".into(),
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: sid.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            })
+            .await
+            .unwrap();
+        lt.t_index.add(&rec).unwrap();
+    }
+
+    let backend = Arc::new(DirectBackend::new(
+        Arc::clone(&lt),
+        "personal:hjx",
+        "default",
+    ));
+    let app = build_router(AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_serve::governance::GovernanceGate::default(),
+        l0: lingtai_serve::l0::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        oauth: None,
+    });
+
+    // 态一：disabled（缺省）——语料在场键也不出现（响应形状零漂移）
+    let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("transcript_hits").is_none(), "disabled 键不出现：{v}");
+
+    // 态二：enabled 无匹配——键不出现
+    lt.set_transcript_enabled(true);
+    let resp = get(&app, "/api/search?q=zzz%E4%B8%8D%E5%8C%B9%E9%85%8D").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(
+        v.get("transcript_hits").is_none(),
+        "enabled 无匹配键不出现：{v}"
+    );
+
+    // 态三：enabled 有匹配——键出现；adjacent_w > 0 邻段随附
+    lt.set_adjacent_w(1);
+    let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let th = v["transcript_hits"].as_array().expect("有匹配键出现");
+    assert_eq!(th.len(), 1, "{v}");
+    assert_eq!(th[0]["session_id"], "s-w002");
+    assert_eq!(th[0]["agent"], "claude-code");
+    assert!(
+        th[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .starts_with("<past_conversation index=\"1\">["),
+        "snippet = timeannot 渲染产物：{v}"
+    );
+    let adj = th[0]["adjacent"].as_array().expect("邻段随附在场");
+    let got: Vec<&str> = adj
+        .iter()
+        .map(|a| a["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, vec!["s-w001", "s-w003"], "±1 邻段按 w 升序：{v}");
+    assert_eq!(adj[0]["score"], 0.0, "邻段 score 恒 0：{v}");
+    assert!(
+        adj[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .starts_with("<past_conversation index=\"1\">["),
+        "邻段渲染 index 沿主段序号：{v}"
+    );
+
+    // explain=1 分支同附（additive 键在两响应分支一致）
+    let resp = get(
+        &app,
+        "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2&explain=1",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let th = v["transcript_hits"].as_array().expect("explain 分支同附");
+    assert_eq!(th.len(), 1, "{v}");
+    assert_eq!(
+        th[0]["adjacent"]
+            .as_array()
+            .expect("explain 分支邻段同附")
+            .len(),
+        2,
+        "{v}"
+    );
+
+    // 态四（M91 T8c，R-M91-15）：transcript_render = plain——snippet 裸
+    // content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段同剥，
+    // 键在场性与邻段随附不受渲染模式影响）
+    lt.set_transcript_render(lingtai_core::timeannot::TranscriptRender::Plain);
+    let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let th = v["transcript_hits"].as_array().expect("plain 不改键在场性");
+    assert_eq!(th.len(), 1, "{v}");
+    let snip = th[0]["snippet"].as_str().unwrap();
+    assert_eq!(snip, "执行切换动作并观察流量", "裸 content 原样：{v}");
+    assert!(!snip.contains("<past_conversation"), "剥一：无框架标签");
+    assert!(!snip.contains('['), "剥二：无日期前缀（无任何括注）");
+    assert!(!snip.contains("[i.e."), "剥三：无相对时间标注");
+    let adj = th[0]["adjacent"].as_array().expect("邻段随附不受模式影响");
+    assert_eq!(
+        adj[0]["snippet"].as_str().unwrap(),
+        "讨论了蓝绿发布的前置检查清单",
+        "邻段同剥（裸 content）：{v}"
+    );
 }
 
 /// M47 终审 A-1：graph_hits 存储抖动 **fail-open**——坏库态注入（第二

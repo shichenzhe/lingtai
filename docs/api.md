@@ -12,14 +12,14 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 58 route entries / 70 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, governance, users, webhooks, auth/OAuth |
+| REST | `http://<host>:8420/api/...` | 58 route entries / 71 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, governance, users, webhooks, auth/OAuth |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 10 tools | frozen wire; agent-facing search / read / write / proposals / feedback |
 | Web UI | `http://<host>:8420/` | 29 routes | zero-JS browser console: review, stats, admin faces |
 | CLI | `lingtai <subcommand>` | 19 subcommands (+3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (58 route entries / 70 method handlers)
+## 1. REST (58 route entries / 71 method handlers)
 
-Count provenance (code-verified): `api.rs` 48 route entries / 57 handlers + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
+Count provenance (code-verified): `api.rs` 48 route entries / 58 handlers + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
 
 Conventions that hold across the whole `/api` surface:
 
@@ -120,7 +120,7 @@ Conventions that hold across the whole `/api` surface:
 
 Response shape:
 
-- the `hits` array (entry shape and ordering unchanged) plus an additive top-level `graph_hits` key when the entity graph matches (shape in §1.7 / §3);
+- the `hits` array (entry shape and ordering unchanged) plus an additive top-level `graph_hits` key when the entity graph matches (shape in §1.7 / §3), and an additive `transcript_hits` key when the transcript retrieval channel is on and matches (M91 — shape in §1.4's transcript-search paragraph; absent when `[search] transcript_enabled = false`, the default);
 - a normal user without `scope=` is served by the row-level visibility path (over-fetch 3× → fuse → in-memory predicate → truncate); super admin / no-auth take the plain path.
 
 ### 1.3 feedback signals
@@ -151,6 +151,7 @@ Response shape:
 | Route | Method | Permission | Summary |
 |---|---|---|---|
 | `/api/transcripts` | GET | authenticated (owner hard gate) | session-ledger list / search, bare-array summary projection |
+| `/api/transcripts` | POST | writer on own `personal:<user>` (the `/api/capture` gate — stricter than the read faces) | M91 segment direct-write: upsert one transcript segment with explicit event time (200 + landed-row echo) |
 | `/api/transcripts/{id}` | GET | authenticated (row owner gate + handoff allowance) | T0 raw-transcript traceback by row id or `lt:t:` pointer |
 
 **List** — `GET /api/transcripts?owner=&machine=&session_id=&project=&q=&since=&until=&limit=&offset=&include_purged=` (ten optional parameters):
@@ -161,6 +162,20 @@ Response shape:
 - `q` matching = substring containment with wildcards literal (`%`/`_`/`\` escaped through the core `escape_like` single source; SQLite `LIKE` / PG `ILIKE`, ASCII case-insensitivity naturally aligned).
 - the response is a **bare array** of summary rows `{id, owner, machine, project, session_id, agent, at, excerpt, content_len}` — `excerpt` = the first 200 characters, `content_len` = the character count (both backends count characters, not bytes — Chinese included); **content never leaves the store on this face**, full text drills down through the detail route. Ordering `at DESC, id ASC`.
 - known boundaries: LIKE substring carries no relevance ranking; no content index (each `q` query is a full scan — acceptable at single-machine ledger scale; the FTS upgrade is deferred).
+
+**Segment write** (`POST /api/transcripts`, M91 R-M91-4) — body `{machine, project, session_id, agent, content, at?}` (first five required; `at` = RFC3339 event time, absent = server wall clock):
+
+- write semantics = the **capture single point**: `(owner, machine, session_id)` upsert rotation + the ReplaceKind tristate + Rewrite soft-invalidation of derived memories + the M91 segment index/vector linkage — the same path as `POST /api/capture`'s transcript branch; the difference is only the response face (200 + the landed `TranscriptDto` echo with `status = "exact"`, the `GET /{id}` wire shape, vs capture's 204).
+- a malformed `at` → 400 with zero writes — the facade rejects fail-closed rather than silently falling back to the wall clock (event-time fidelity).
+- **owner is never client-declared** (M18): always the token-resolved username, `"default"` unauthenticated; a foreign `owner` field in the body is ignored by deserialization.
+- **Write gate, explicitly recorded (M91 T6 review Minor-4)**: writer on one's own `personal:<user>` scope via `system_write_denied` — the `/api/capture` gate, **stricter than the read faces** (owner/admin default-writable, explicit demotion rows can block a write; a normal user writes only their own rows by construction, since owner is identity-resolved). The eval pipeline (`--sow pipeline`) and bootstrap forms are the intended callers; day-to-day session capture keeps going through capture/ingest.
+
+**Transcript search face** (M91) — with `[search] transcript_enabled = true` (default **false** — key absent, zero drift), `GET /api/search` gains the additive `transcript_hits` block (see §1.2):
+
+- entries `{id, session_id, at, score, agent, project, snippet, adjacent?}` — the retrieval unit is the ingest segment; `at` is the event time; `snippet` is the rendered product (framework label `<past_conversation index="k">` + natural-date prefix + relative-time annotation — the `timeannot` single source); `adjacent` carries the same-projection ±w neighbor segments when `[search] adjacent_w > 0` (key absent when empty).
+- layered ordering: `transcript_hits` sits after `hits` (and `graph_hits`) as an independent evidence block with its own `transcript_top_k` (default 20) and token budget (tail-trimmed); no cross-layer RRF fusion into the memory ranking.
+- owner scoping follows the identity chain (no-auth `"default"`); storage errors drop the block fail-open (the M47 graph_hits precedent); the MCP `mem_search` envelope carries the same block (§3).
+- full-channel mechanics (in-channel RRF, session rerank, the four mechanisms, the dual-layer on-demand note): architecture.md §6.6.
 
 **Detail** (`GET /api/transcripts/{id}`) — dual semantics: `:id` is either a ULID row id (direct read under the row-owner gate) or a URL-encoded `lt:t:` pointer:
 
@@ -410,7 +425,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 | Tool | Signature | One-liner |
 |---|---|---|
-| `mem_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?}` |
+| `mem_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?, transcript_hits?}` |
 | `mem_get` | `(id)` | read one memory; additive `sources_readable` key |
 | `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | write — always pending review |
 | `mem_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
@@ -425,7 +440,8 @@ Tool semantics:
 
 - `mem_search(query, type?, scope?)` — `scope` supports the trailing-star prefix-value syntax; there are **no time parameters** (the REST face carries `since`/`until`/`not_*`/`include_expired`/`explain`);
   - `graph_hits` is an independent entity-graph context block — the linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory;
-  - the key is absent when the graph is disabled / the scope has no anchor / no entity matches.
+  - the key is absent when the graph is disabled / the scope has no anchor / no entity matches;
+  - `transcript_hits` (M91) is the raw-session evidence block — the same additive `transcript_hits` the REST search face returns (shape and mechanics in §1.4's transcript-search paragraph); absent when the channel is off (default) or nothing matches; storage errors drop the block fail-open (the graph_hits precedent).
 - `mem_get(id)` — carries the additive `sources_readable` key: true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:`).
 - `mem_capture(kind, payload?)` — under a non-super-admin session the owner is forced to the session subject (see the clamping paragraphs below).
 - `mem_source(id)` — aggregated traceback: the `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact / changed (+note) / missing; no hit → null. A purged pointer resolves to `status=purged` with an explanatory note (§1.4).

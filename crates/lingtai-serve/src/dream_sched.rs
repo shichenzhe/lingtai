@@ -131,6 +131,11 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let decay_hard_days = cfg.dream.decay_hard_days;
     let redact = cfg.dream.redact;
     let profile = cfg.dream.profile;
+    // M91（R-M91-13 配套）：encode system prompt 覆盖——None 透传 = 生产
+    // 常量零漂移（选择点在 encode_pass 内）；仅记布尔进启动日志（值本身
+    // 不落日志——跑数臂溯源锚）
+    let encode_prompt = cfg.dream.encode_prompt.clone();
+    let encode_prompt_configured = encode_prompt.is_some();
     let link_top_n = cfg.dream.link.top_n;
     let link_sim_floor = cfg.dream.link.sim_floor;
     // M46（spec 2026-11-24）：实体图谱两键——enabled 缺省关（逐记忆
@@ -201,6 +206,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
             // M82（additive）：判别小模型是否显式配置（在场即六 pass
             // 走 chat_small，缺省 fallback 主模型）
             chat_small = chat_small_configured,
+            // M91（R-M91-13 配套，additive）：encode prompt 覆盖是否配置
+            //（消融 D/H 域适配臂的 serve.log 溯源锚；值不落日志）
+            encode_prompt = encode_prompt_configured,
             "dream scheduler started"
         );
         let mut ticker = tokio::time::interval(Duration::from_secs(schedule_secs));
@@ -232,6 +240,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     ENCODE_BATCH,
                     redact,
                     audit_on_write,
+                    // M91（R-M91-13 配套）：域适配 prompt 覆盖——None =
+                    // 生产常量逐字零漂移（选择点在 encode_pass 内）
+                    encode_prompt.as_deref(),
                 )
                 .await
                 {

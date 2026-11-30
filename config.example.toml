@@ -245,6 +245,19 @@ keep = 24
 #                           # conflict（软失效不删除，可人工回滚；actor=
 #                           # capture）；false = 三态判定仍返回但不联动；
 #                           # 缺省 true。
+# encode_prompt = ""        # M91（R-M91-13 配套）：encode 级 system prompt
+#                           # 覆盖——缺省/空白 = 现行生产 prompt 逐字零漂移；
+#                           # 配置值 trim 后生效（输出 JSON 数组契约不变，
+#                           # parse 层不动）。动机是消融跑数 D/H 臂的域适配
+#                           # prompt（生产 prompt 是编码 Agent 会话口径，对
+#                           # 日常生活语料结构性输出 []——方法学对照件，
+#                           # 非生产行为建议）：域适配值只进跑数
+#                           # LINGTAI_EVAL_EXTRA_TOML 与报告，本文件仅注释
+#                           # 示例（零生效键铁则）。示例形态（个人事实
+#                           # 提炼口径，全文见 SDD task-8b 报告）：
+#                           # encode_prompt = """你是个人事实提炼器。从一段
+#                           # 日常会话流水（JSONL）中提炼值得长期记住的
+#                           # 个人事实……（输出契约同生产 prompt）"""
 # [dream.link]              # M21：链接级（dream 第七位，decay 之后同轮）——
 #                           # 水位后新记忆的 memory↔memory 无向边生产。两阶段：
 #                           # 候选 = 纯规则 knn 近邻（余弦分阈）；确认 =
@@ -391,6 +404,36 @@ keep = 24
 #                           #   钳制 min(200, max(recall, 3×limit))，无过滤
 #                           #   分支裸槽位（显式配置自主，超大值自担候选面
 #                           #   开销）；负值/非整数 TOML 解析即拒。
+# transcripts 段检索通道（M91，spec 2026-11-29——transcripts 一等检索面；
+# 冻结契约：本文件零生效键，只注释示例）：原始会话段（-wNNN）自成
+# BM25+向量混合通道（R-M91-1：通道内独立融合，不与 memory 通道跨层
+# RRF）；开启后 REST /api/search 与 MCP mem_search 的 transcript_hits
+# 包络面（T4）消费——命中按会话级两级重排（会话得分 = 会话内融合分
+# 最高的前 5 段之和，段加 w/(60+会话排名)）+ token 预算尾裁呈现。
+# transcript_enabled = false      # 总开关：缺省 false = 通道整体关闭
+#                                 #   （transcript_search 恒空——既有检索
+#                                 #   行为零漂移）；true 时段通道就绪。
+# session_weight = 0.5            # 会话级重排权重 w（starwingMem 部署值
+#                                 #   起步，消融定去留）；0 = 关；负/NaN
+#                                 #   钳 0。
+# transcript_top_k = 20           # 通道独立召回窗（transcript_hits 独立
+#                                 #   top_k，不与 memory 通道共享 limit）；
+#                                 #   0 钳 1。
+# transcript_budget_tokens = 16000  # transcript_hits token 预算：snippet
+#                                 #   chars/4 近似逐段累计，超预算从尾部
+#                                 #   裁段（AML textual-v1 尾裁语义）。
+# adjacent_w = 0                 # 邻段扩展窗（M91 T5）：入选每段随附同
+#                                 #   会话 ±w 相邻段（adjacent 键，不占
+#                                 #   top_k 名额；超预算先裁邻段）；缺省
+#                                 #   0 = 不扩（键恒缺席）。
+# transcript_render = "full"      # snippet 渲染模式（M91 T8c，R-M91-15）：
+#                                 #   "full"（缺省）= 现行三件套渲染
+#                                 #   （<past_conversation index> 框架 +
+#                                 #   自然日期前缀 + 相对时间标注——零
+#                                 #   漂移）；"plain" = 裸 snippet 三剥
+#                                 #   （无包裹/无前缀/无标注，content 前
+#                                 #   200 字符口径不变——消融跑数分离
+#                                 #   渲染增益）；未知值 TOML 解析即拒。
 # [search.type_weights]     # type 路由权重（M36，spec §A3）：五 type 显式
 #                           #   键，值 = 正浮点——混合排序段（rerank 前）
 #                           #   逐行乘 type_w：final = fused ×

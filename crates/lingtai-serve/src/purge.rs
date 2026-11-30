@@ -16,6 +16,13 @@
 //! 顺序（先 DB 后索引）与 T3 报告移交提示一致：反向（先索引后 DB）在 DB
 //! 事务失败的形态下会留下「索引缺文档但行在场」的检索假阴性——比残留
 //! （可补偿）更糟。
+//!
+//! **M91 T6（R-M91-4，控制器裁定 T1 审查 Important-1 收口）**：Full 档
+//! transcripts 物理删的段索引/段向量联动同点收口——bundle 的 transcripts
+//! 投影同一次查询两用（owner=u 全部行 id）；purge 后逐 id
+//! [`Lingtai::deindex_transcript`]（sqlite 段向量行无 FK 必须显式删；PG
+//! 段向量 FK CASCADE 已自愈、调用为空集 no-op；tantivy 段文档两后端同删）。
+//! Memories 档 transcripts 不动（R-M56-3）——零联动。
 
 use std::sync::Arc;
 
@@ -34,8 +41,13 @@ pub(crate) async fn purge_and_reindex(
 ) -> anyhow::Result<PurgeCounts> {
     // ① purge 前取 personal:<u> 的记忆 id 集（全 status）——purge 后行已
     // 删，事后无从取集；export_user_data 与 purge 判主同式，投影复用。
+    // M91 T6：Full 档的段 id 集同取（transcripts 投影 = owner=u 全部行）。
     let bundle = st.lt.store.export_user_data(username).await?;
     let ids: Vec<String> = bundle.memories.iter().map(|m| m.id.clone()).collect();
+    let seg_ids: Vec<String> = match scope {
+        PurgeScope::Full => bundle.transcripts.iter().map(|t| t.id.clone()).collect(),
+        PurgeScope::Memories => Vec::new(),
+    };
     // ② core purge（单事务：FK 序清理 + 匿名化 + tombstone）
     let counts = st
         .lt
@@ -50,6 +62,18 @@ pub(crate) async fn purge_and_reindex(
                 ids = ids.len(),
                 error = %e,
                 "purge 后 tantivy 索引清理失败（DB 已提交；索引是可重建缓存，残留由重建/幂等重删补偿）"
+            );
+        }
+    }
+    // ④ M91 T6：Full 档段出索引（段向量行 + tantivy 段文档；逐 id 失败仅
+    // warn——与 ③ 同语义，幂等重跑同 id 集重删补偿）
+    for id in &seg_ids {
+        if let Err(e) = st.lt.deindex_transcript(id).await {
+            tracing::warn!(
+                user = username,
+                transcript_id = %id,
+                error = %e,
+                "purge 后段索引清理失败（DB 已提交；索引是可重建缓存，残留由重建/幂等重删补偿）"
             );
         }
     }

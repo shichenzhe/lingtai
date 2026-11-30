@@ -20,6 +20,10 @@
 //! 有清理轮落 `kind="transcripts.purged"`（payload：purged 计数 +
 //! retention_days + batch 上限），单轮一批（批满 500 下轮续清——
 //! `ORDER BY at, id` 最老先清，长事务防线）。
+//!
+//! **M91 T6（R-M91-4）**：每轮清理后按被清 id 集联动出段索引
+//! （[`Lingtai::deindex_transcript`]——段向量行 + tantivy 段文档；
+//! tombstone 化只清 content，索引/向量残留会让已过期段继续命中检索）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,11 +88,26 @@ async fn tick(state: &Arc<AppState>, days: u32, first: bool) -> anyhow::Result<(
             );
         }
     }
-    let purged = state
+    let purged_ids = state
         .lt
         .store
-        .purge_expired_transcripts(days, PURGE_BATCH, &now)
+        .purge_expired_transcripts_ids(days, PURGE_BATCH, &now)
         .await?;
+    // M91 T6（R-M91-4）：保留清理的索引联动——被 tombstone 化的段同步出
+    // 索引（段向量行 + tantivy 段文档，[`Lingtai::deindex_transcript`]；
+    // tombstone 化只清 content，残留会让已过期段继续命中段检索两路）。
+    // 失败仅 warn（底账 tombstone 已提交是事实源；tantivy 残留由下次
+    // open rebuild 收敛，段向量行无自愈面——warn 级可观察，罕见态）。
+    for id in &purged_ids {
+        if let Err(e) = state.lt.deindex_transcript(id).await {
+            tracing::warn!(
+                transcript_id = %id,
+                error = %e,
+                "retention: purged segment deindex failed (rebuildable cache)"
+            );
+        }
+    }
+    let purged = purged_ids.len() as u64;
     if purged > 0 {
         state
             .lt

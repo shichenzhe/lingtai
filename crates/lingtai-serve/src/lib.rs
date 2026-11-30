@@ -38,6 +38,7 @@ use lingtai_core::graph::GraphBackend;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
 use lingtai_core::pg::PgStore;
 use lingtai_core::sqlite::DEFAULT_DIMS;
+use lingtai_core::timeannot::TranscriptRender;
 use lingtai_core::vector::{Embedder, Reranker};
 use lingtai_mcp::{DirectBackend, MemServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -415,6 +416,14 @@ pub struct DreamCfg {
     /// （[`LinkCfg`]）——整段缺省时链接级**照跑缺省参数**（行为可关的
     /// 语义在参数自身：top_n=0 关闭；降级铁则见 LinkCfg 字段注）。
     pub link: LinkCfg,
+    /// encode 级 system prompt 覆盖（M91，R-M91-13 配套）：**缺省 None =
+    /// 现行生产常量逐字零漂移**（缺省铁则）；配置值（空白串按缺省处理）
+    /// 经调度器透传 [`lingtai_dream::encode_pass`] 的 prompt 选择点。
+    /// 动机是消融跑数 D/H 臂的域适配 prompt（生产 prompt 是编码 Agent
+    /// 会话口径，对 LoCoMo 等日常生活语料结构性输出 `[]`——T8 报告
+    /// 发现一）：**方法学对照件非生产行为变更**，域适配值只进跑数
+    /// EXTRA_TOML 与报告，config.example 仅注释示例（零生效键铁则）。
+    pub encode_prompt: Option<String>,
     /// 实体图谱参数（M46，spec 2026-11-24）：`[dream.entity_graph]` 两键
     /// （[`EntityGraphCfg`]）——link 之后同轮的三元组抽取 pass。
     /// **缺省关**（enabled=false）：实体抽取逐记忆一次 LLM 调用，
@@ -785,6 +794,40 @@ pub struct SearchCfg {
     /// 校验明确报错（[`validate_search_mmr_lambda`]）；注入形态
     /// [`SearchCfg::mmr_lambda`]。
     pub mmr_lambda: f64,
+    /// transcripts 段检索通道总开关（M91 T3，spec §1.4 `[search]
+    /// transcript_enabled`）：缺省 **false** = 通道整体关闭
+    /// （`Lingtai::transcript_search` 恒空——REST/MCP 面零新键，既有
+    /// 检索行为零漂移）；true 时段混合通道（BM25+向量 RRF + 会话级
+    /// 两级重排 + token 预算尾裁）就绪，`transcript_hits` 包络面（T4）
+    /// 消费。
+    pub transcript_enabled: bool,
+    /// 邻段扩展窗（M91 T5，`[search] adjacent_w`）：`transcript_hits`
+    /// 入选每段随附同会话 ±w 相邻段（`adjacent` 键——不占 top_k
+    /// 名额；超预算先裁邻段）。缺省 **0 = 不扩**（adjacent 键恒缺席
+    /// ——零漂移铁则，opt-in）。
+    pub adjacent_w: usize,
+    /// 会话级两级重排权重 w（M91，`[search] session_weight`）：段分加
+    /// `w/(60+会话排名)`——会话得分 = 会话内融合分最高的前 5 段之和
+    /// （spec §1.3-1，starwingMem 部署值起步）；缺省 0.5；0 = 关；
+    /// 负/NaN 钳 0（core setter 单点，[`Lingtai::set_session_weight`]）。
+    pub session_weight: f64,
+    /// transcript 通道两路召回窗（M91，`[search] transcript_top_k`）：
+    /// transcript_hits **独立 top_k**（spec §1.2——不与 memory 通道共享
+    /// limit，分层排序下原文证据层自带条数闸门）；缺省 20；0 钳 1
+    /// （[`Lingtai::set_transcript_top_k`]）；窗仍受 core CAP 200 钳制。
+    pub transcript_top_k: usize,
+    /// transcript_hits token 预算（M91，`[search]
+    /// transcript_budget_tokens`）：snippet chars/4 近似逐段累计，超预算
+    /// 从尾部裁段（AML textual-v1 尾裁语义，首段保底）；缺省 16_000。
+    pub transcript_budget_tokens: usize,
+    /// transcript snippet 渲染模式（M91 T8c，`[search]
+    /// transcript_render`，R-M91-15）：缺省 [`TranscriptRender::Full`]
+    /// = "full" = 现行三件套渲染（框架标签 + 自然日期前缀 + 相对标注
+    /// ——零漂移）；"plain" = 裸 snippet 三剥（无包裹/无日期前缀/无
+    /// 相对标注，content 前 200 字符口径不变——消融跑数分离渲染增益）。
+    /// 未知值 TOML 解析即拒（[`TranscriptRender`]，沿 `rerank_context`
+    /// 枚举先例）。
+    pub transcript_render: TranscriptRender,
 }
 
 impl Default for SearchCfg {
@@ -803,6 +846,16 @@ impl Default for SearchCfg {
             hybrid_recall: 30,
             type_weights: None,
             mmr_lambda: 0.0,
+            // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；其余
+            // 三键 = spec §1.2/§1.3-1 起步值。M91 T5：adjacent_w 缺省
+            // 0 = 不扩（opt-in）。M91 T8c：transcript_render 缺省 full =
+            // 现行三件套渲染（零漂移）
+            transcript_enabled: false,
+            session_weight: 0.5,
+            transcript_top_k: 20,
+            transcript_budget_tokens: 16_000,
+            adjacent_w: 0,
+            transcript_render: TranscriptRender::Full,
         }
     }
 }
@@ -1021,6 +1074,8 @@ impl Default for DreamCfg {
             generalize_confidence_floor: 0.8,
             promote_dedup_sim: 0.6,
             link: LinkCfg::default(),
+            // M91（R-M91-13 配套）：encode prompt 覆盖缺省 None——生产常量零漂移
+            encode_prompt: None,
             // M46（spec 2026-11-24）：实体图谱缺省关（enabled=false，
             // 成本闸门显式开启）+ hops=1
             entity_graph: EntityGraphCfg::default(),
@@ -2079,6 +2134,34 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // 召回窗（M27 W1，[search] hybrid_recall）：缺省 30 = 现状零漂移
     //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
     lt.set_hybrid_recall(cfg.search.hybrid_recall());
+    // transcripts 段检索通道（M91 T3，[search] transcript_enabled /
+    // session_weight / transcript_top_k / transcript_budget_tokens 四键 +
+    // T5 adjacent_w）：缺省关 = transcript_search 恒空返回（REST/MCP
+    // 面零新键——零漂移铁则）；开启后段混合通道（BM25+向量 RRF + 会话级
+    // 两级重排 + token 预算尾裁）就绪，T4 包络面消费。session_weight
+    // 负/NaN 与 top_k 0 的钳制在 core setter 单点（与 road_weights 的
+    // 「serve 校验 NaN / core 面钳」分工一致，不设专项启动校验）。
+    lt.set_transcript_enabled(cfg.search.transcript_enabled);
+    lt.set_session_weight(cfg.search.session_weight);
+    lt.set_transcript_top_k(cfg.search.transcript_top_k);
+    lt.set_transcript_budget_tokens(cfg.search.transcript_budget_tokens);
+    // 邻段扩展（M91 T5，[search] adjacent_w）：缺省 0 = 不扩（core setter
+    // 直通——usize 无非法值域）
+    lt.set_adjacent_w(cfg.search.adjacent_w);
+    // 渲染模式（M91 T8c，[search] transcript_render，R-M91-15）：缺省
+    // full = 现行三件套渲染零漂移；plain = 裸 snippet 三剥（消融跑数
+    // 分离渲染增益——枚举无非法值域，setter 直通）
+    lt.set_transcript_render(cfg.search.transcript_render);
+    if cfg.search.transcript_enabled {
+        tracing::info!(
+            top_k = cfg.search.transcript_top_k,
+            budget_tokens = cfg.search.transcript_budget_tokens,
+            session_weight = cfg.search.session_weight,
+            adjacent_w = cfg.search.adjacent_w,
+            render = ?cfg.search.transcript_render,
+            "transcript search channel enabled (M91): hybrid segment search with session-level rerank"
+        );
+    }
     // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25：A/B 判负 MRR -19.4%
     // 且与权重无关；spec §12.17/12.18 废止）——[search] graph_weight /
     // edge_weight_floor 两键随之移除（曾配该两键的部署重启时 TOML 将
@@ -3075,6 +3158,15 @@ mod tests {
                 hybrid_recall: 30,
                 type_weights: None,
                 mmr_lambda: 0.0,
+                // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；
+                // M91 T5：adjacent_w 缺省 0 = 不扩；M91 T8c：
+                // transcript_render 缺省 full（现行渲染零漂移）
+                transcript_enabled: false,
+                session_weight: 0.5,
+                transcript_top_k: 20,
+                transcript_budget_tokens: 16_000,
+                adjacent_w: 0,
+                transcript_render: TranscriptRender::Full,
             },
             "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
         );
@@ -3086,6 +3178,11 @@ mod tests {
         assert_eq!(cfg.search.recency_weight, 0.5);
         assert_eq!(cfg.search.confidence_weight, 0.0);
         assert_eq!(cfg.search.recency_tau_days, 30.0);
+        // M91 T5：[search] adjacent_w 缺省 0（不扩）/ 显式覆盖生效
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.adjacent_w, 0, "段缺失 → 缺省 0 = 不扩");
+        let cfg = parse_cfg("[search]\nadjacent_w = 2\n");
+        assert_eq!(cfg.search.adjacent_w, 2);
         // 全键显式 0 = 全关
         let cfg = parse_cfg(
             "[search]\nrecency_weight = 0.0\nconfidence_weight = 0.0\nrecency_tau_days = 0.0\n",
@@ -3104,6 +3201,29 @@ mod tests {
         let on = parse_cfg("[search]\nrecency_weight = 0.2\nconfidence_weight = 0.2\n");
         assert!(on.search.weights().recency_enabled());
         assert!(on.search.weights().confidence_enabled());
+    }
+
+    /// 渲染模式 `[search] transcript_render`（M91 T8c，R-M91-15）：缺省
+    /// full = 现行三件套渲染零漂移；显式 plain 生效（消融臂经
+    /// `LINGTAI_EVAL_EXTRA_TOML` 注入分离渲染增益）；未知值 TOML 解析
+    /// 即拒（沿 `rerank_context` 枚举先例——配置语义明确，不自动探测）。
+    #[test]
+    fn config_search_transcript_render_default_full_overridable() {
+        assert_eq!(
+            ServeConfig::default().search.transcript_render,
+            TranscriptRender::Full,
+            "缺省 = full（现行渲染零漂移）"
+        );
+        // 段缺失 → 缺省（serde(default)）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.search.transcript_render, TranscriptRender::Full);
+        // 显式覆盖（消融臂通路）
+        let cfg = parse_cfg("[search]\ntranscript_render = \"plain\"\n");
+        assert_eq!(cfg.search.transcript_render, TranscriptRender::Plain);
+        // 未知枚举值：解析即报错（不静默回退）
+        assert!(
+            toml::from_str::<ServeConfig>("[search]\ntranscript_render = \"bogus\"\n").is_err()
+        );
     }
 
     /// RRF 融合常数 `[search] rrf_k`（M12，spec §12.8-1）：缺省 60；显式
