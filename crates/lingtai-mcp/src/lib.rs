@@ -944,14 +944,16 @@ fn skill_uri(id: &str) -> String {
 }
 
 impl MemServer {
-    /// （M95）供给查询：backend.list_skills 全量（active procedural，
-    /// offset=0）→ TTL 二次门（skill_row_expired，与 skill_read 同口径
-    /// ——rest 面中继不保证 exclude_expired）→ `modified_at` 降序
-    /// （String RFC3339 统一 UTC 定长形态下字典序即时间序——core
-    /// now_rfc3339 固定 9 位纳秒，同款注释在 sqlite.rs）→ 超
-    /// [`SKILL_SUPPLY_MAX`] 钳最新（warn）→ `render_skill_md` 产出（与
-    /// gen 落盘/skill_read 逐字节同源）→ 超 [`SKILL_MD_MAX_BYTES`] 跳过
-    /// （warn）。scope 由调用方钳制后传入（None = 无过滤全库）。
+    /// （M95）供给查询：backend.list_skills 最新 200 窗口内全量（active
+    /// procedural，offset=0；实取 limit 200——配合后端 ORDER BY
+    /// modified_at DESC 语义正确）→ TTL 二次门（skill_row_expired，与
+    /// skill_read 同口径——rest 面中继不保证 exclude_expired）→
+    /// `modified_at` 降序（String RFC3339 统一 UTC 定长形态下字典序即
+    /// 时间序——core now_rfc3339 固定 9 位纳秒，同款注释在 sqlite.rs）→
+    /// 超 [`SKILL_SUPPLY_MAX`] 钳最新（warn）→ `render_skill_md` 产出
+    /// （与 gen 落盘/skill_read 逐字节同源）→ 超 [`SKILL_MD_MAX_BYTES`]
+    /// 跳过（warn）。scope 由调用方经 [`Self::supply_scope`] 钳制后传入
+    /// （None = 无过滤全库）。
     async fn supply_skills(&self, scope: Option<&str>) -> anyhow::Result<Vec<(MemoryDto, String)>> {
         let mems = self.backend.list_skills(scope, 200).await?;
         let mut mems: Vec<_> = mems.into_iter().filter(|m| !skill_row_expired(m)).collect();
@@ -976,8 +978,30 @@ impl MemServer {
         Ok(out)
     }
 
+    /// （M95）供给面 scope 钳制**单点**（T1 审查 Important-1 抽取——四
+    /// handler 方法原各持一份逐字重复的双径块，可见性钳制属安全敏感面，
+    /// verbatim 重复未来会静默分叉）：非超管 → [`resolve_scope`] 单点
+    /// （requested=None，缺省回填本人库）；超管/无身份 → `None` 透传
+    /// （无过滤全库——skill_list 工具自由路径同款语义，spec §3.2「可见性
+    /// 语义与 skill_list 工具一致」）。Err = resolve_scope 的显式越界
+    /// invalid_params（不静默改写防语义欺骗）。
+    ///
+    /// skill_list 工具内既有同款块**不拢入**：该面 wire 参数带显式
+    /// requested scope（Option 透传），形态与本面（无 requested）不同源；
+    /// 硬拢会把两语义拧成一处（审查裁定「不动则不扩 diff 面」）。
+    fn supply_scope(&self, identity: &IdentityPart) -> Result<Option<String>, ErrorData> {
+        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Ok(Some(
+                resolve_scope(None, &self.default_scope, identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// （M95）RequestContext 上的身份提取——与既有 `FromContextPart
-    /// for IdentityPart`（:733-743）提取链逐字节同构（RequestContext
+    /// for IdentityPart`（:840-852）提取链逐字节同构（RequestContext
     /// .extensions: Extensions，service.rs:1281 实证），只是入口从
     /// ToolCallContext 换成裸 RequestContext。
     fn identity_from_request(context: &RequestContext<RoleServer>) -> IdentityPart {
@@ -1625,12 +1649,12 @@ impl ServerHandler for MemServer {
 
     // ---- M95：skills 供给面四方法（rmcp ServerHandler SEP-2640 + resources
     // 读承载）。scope 钳制走 M76 双径（skill_list 工具同款语义，spec §3.2
-    // 「可见性语义与 skill_list 工具一致」）：非超管 → resolve_scope 单点
-    // （缺省回填本人库）；超管/无身份 → None 透传（无过滤全库）。brief 草
-    // 案的无条件 resolve_scope(None) 在超管臂会滤到 default_scope（与
-    // skill_list 工具的「超管=无过滤全库」相悖，也与本文件 wire 测试清单
-    // 「admin Bearer 见全域」矛盾）——按 spec/测试清单/M92 先例三源对齐的
-    // 双径形态落（差异已记 task 报告）。
+    // 「可见性语义与 skill_list 工具一致」），单点在 [`Self::supply_scope`]
+    // ——非超管 → resolve_scope（缺省回填本人库）；超管/无身份 → None 透
+    // 传（无过滤全库）。brief 草案的无条件 resolve_scope(None) 在超管臂会
+    // 滤到 default_scope（与 skill_list 工具的「超管=无过滤全库」相悖，也
+    // 与本文件 wire 测试清单「admin Bearer 见全域」矛盾）——按 spec/测试
+    // 清单/M92 先例三源对齐的双径形态落（差异已记 task 报告）。
 
     /// （M95）`skills/list`：active procedural 全量投影（supply_skills 单点
     /// 钳制），每条一个 Skill 条目（frontmatter 与 M92 skill_list 工具
@@ -1642,14 +1666,8 @@ impl ServerHandler for MemServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListSkillsResult, ErrorData> {
         let identity = Self::identity_from_request(&context);
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(None, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            None
-        };
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
         let supply = self
             .supply_skills(scope.as_deref())
             .await
@@ -1679,14 +1697,8 @@ impl ServerHandler for MemServer {
         context: RequestContext<RoleServer>,
     ) -> Result<GetSkillResult, ErrorData> {
         let identity = Self::identity_from_request(&context);
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(None, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            None
-        };
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
         let name = request
             .uri
             .strip_prefix("skill://")
@@ -1721,14 +1733,8 @@ impl ServerHandler for MemServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
         let identity = Self::identity_from_request(&context);
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(None, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            None
-        };
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
         let supply = self
             .supply_skills(scope.as_deref())
             .await
@@ -1754,14 +1760,8 @@ impl ServerHandler for MemServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let identity = Self::identity_from_request(&context);
-        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            Some(
-                resolve_scope(None, &self.default_scope, &identity)
-                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
-            )
-        } else {
-            None
-        };
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
         let name = request
             .uri
             .strip_prefix("skill://")

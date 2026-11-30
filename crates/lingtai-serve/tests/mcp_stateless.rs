@@ -867,7 +867,7 @@ async fn resources_read_returns_render_skill_md_bytes() {
 }
 
 /// skills_supply=false：capabilities 不广告（discover 面无 resources 键、
-/// 无 skills 扩展键——企业自审场景客户端只见工具面）。
+/// 无 skills 扩展键——企业自审场景客户端只见工具面；工具面仍承诺）。
 #[tokio::test]
 async fn skills_supply_false_hides_capabilities() {
     let fx = authed_fixture_supply("default", false);
@@ -883,6 +883,8 @@ async fn skills_supply_false_hides_capabilities() {
     let caps = msg["result"]["capabilities"]
         .as_object()
         .expect("discover result 应有 capabilities");
+    // 正面承诺：false 分支只是关 skills/resources 供给，工具面不动
+    assert!(caps.contains_key("tools"), "工具面恒在场：{caps:?}");
     assert!(
         !caps.contains_key("resources"),
         "skills_supply=false 不得广告 resources：{caps:?}"
