@@ -254,7 +254,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 3.1 标准与入口
 
-全量标准：**1892 个测试通过 / 65 suites**（校准于 2026-11-30，M91 合并后再校准；M94 定 1840——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**1907 个测试通过 / 65 suites**（校准于 2026-12-01，M95；M91 定 1892——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
@@ -299,10 +299,10 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 其后里程碑的代表族（概要粒度；断言细节见 SDD 账本）：
 
-- **webhook 族**（M64/M69/M72）——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放。
+- **webhook 族**（M64/M69/M72）——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放；M95 增补 `GET /api/events` REST 面（游标翻页 + `next`、[1,500] 上限钳制以 505 行播种真锁、已认证门臂）与 lingtai-mcp 对同一游标原语的 rest 中继。
 - **MCP OAuth 族**（M73/M81）——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放。
 - **记忆 TTL 族**（M85）——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
-- **stateless MCP 族**（M94，`tests/mcp_stateless.rs`，4 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实空 filter ack；另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
+- **stateless MCP 族**（M94/M95，`tests/mcp_stateless.rs`，14 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack。M95 扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管钳 `personal:<sub>`、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
 
 ### 3.4 M94 验收记录（rmcp 0.6.4 → 3.12.0）
 
@@ -310,6 +310,14 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **accept-m3**：`ALL PASS` rc=0——段 A sqlite 核心链；段 B PG 核心链 + `.dump` 快照非空 + 灾备冒烟（dump → 全新库 restore → connect → bm25 命中核心链 id）；段 C 逐字段等价（3 条 + scope 集合归一）。此前一次跑挂过段 B 灾备冒烟（恢复库 search 未命中）；立即复跑通过，且手工分步复现（dump/restore 产物逐一验看：行数、bm25 索引、扩展俱在；search 命中）无法复现——记为环境瞬态，非代码红。
 - **真 serve 冒烟**（release 构建，缺省 SQLite，无鉴权）：`lingtai doctor` rc=0（REST `/api/index` OK 1ms；MCP `/mcp` initialize OK，serverInfo 含 lingtai）；stateless `tools/list`（`_meta` 携 `2026-07-28` + clientCapabilities）应答 SSE 体含 `result` 且恰十件工具；`server/discover` 应答 `supportedVersions: ["2026-07-28","2025-06-18"]` + capabilities + `_meta` 内 serverInfo。stateless 面的框架必需请求形态（与 wire 测试同款）：`accept: application/json, text/event-stream` + `mcp-protocol-version` + `mcp-method` 三头，`_meta` 内须有 `clientCapabilities`（缺席/畸形 → 400 类错误，诚实拒绝）。
 - **rmcp 迁移要点**（本次升级触碰的 API 面）：`Implementation` 自 3.12 起 `#[non_exhaustive]` → 改走 `Implementation::new(name, version)` 构造（title/description/icons/website_url 恒 None——与 0.6.4 字面量同形）；`get_info` 返回 `ServerConfig`（= `InitializeResult` 别名；`ServerInfo` 已 deprecated——wire 形状不变）；`CallToolRequestParam` → `CallToolRequestParams`（改名 + non_exhaustive，构造器形态）；`StreamableHttpServerConfig` 新增 `allowed_hosts` DNS rebinding 防护（缺省仅 loopback——serve 侧关闭，见 [deployment.zh-CN.md](deployment.zh-CN.md) §5.7）与 SSE priming 事件（tower config 与 `LocalSessionManager.session_config` 两处 `with_sse_retry(None)` 恢复 0.6.4 字节面）；3.12 把参数反序列化失败改投 `is_error` 工具结果——手写 `call_tool` 覆写恢复 JSON-RPC `invalid_params` error 面；补缺 Host 中间件保 oneshot 测试形态可用。
+
+### 3.5 M95 验收记录（skills 供给面）
+
+- **全量**（`test-all`）：`== test-all ALL PASS ==` / `EXIT rc=0`——65 suites / 1907 passed / 0 failed（`--all-targets` workspace + examples），clippy `-D warnings` 与 `fmt --check` 干净；共享三库矩阵真跑（skip-warn 仅既有两条：pg_search 缺失分支不可复现 / rerank URL 未设）。本轮无需 §3.4 的专用库绕道（共享库与本二进制 schema 相符，并行线升库的故事未复现）。
+- **accept-m3**（`LINGTAI_ACCEPT_PG_DSN` 挂 15436）：`ALL PASS` rc=0——工具链门禁（fmt + clippy）先过；段 A sqlite 核心链；段 B PG 核心链（独立库 `lingtai_accept_<pid>`）+ `.dump` 快照非空 + 灾备冒烟（dump → 全新库 restore → connect → bm25 命中核心链 id）；段 C 逐字段等价（3 条 body/confidence/scope/sources/status/tags/title/type 全对 + scope 列表 4 条归一化集合一致 + transcript 通道 2 段命中、两后端 `session_id` 集合一致）。注意：该脚本对 `LINGTAI_ACCEPT_PG_DSN` **无内置缺省**——未设时段 B/C 静默 SKIP 仍报 ALL PASS（R-M3-4 不 FAIL 形态），验收真跑必须显式 export。
+- **真 serve 冒烟**（release 构建，专用 /tmp 数据目录 + 独立端口，bootstrap token 鉴权）：REST save 播种一条 procedural 记忆（落 pending）→ status 面批准入供给面；stateless `skills/list`（M94 wire 闸三头 `accept` + `mcp-protocol-version` + `mcp-method: skills/list`，`_meta` 携协议版本 + clientCapabilities）应答 SSE 体，`result` 恰一个 Skill 条目——URI `skill://lingtai-<id>/SKILL.md`、frontmatter name/description、`resources[0]` 携 sha256 `digest` 与字节数；缓存提示实测恰为 `ttlMs: 0` / `cacheScope: "private"`（即下方 O-3 记档的实测读数）；`resources/read`（`mcp-name` 头携 URI，SEP-2243）应答 SKILL.md 全文 `text/markdown`——frontmatter 两键 + 正文 + 来源 footer，与 gen 落盘逐字节同源；`GET /api/events` 应答 `{events, next}`（新库空批——冒烟锁路由面与形状；带数据臂由 webhook 族测试锁）；`lingtai doctor` rc=0。
+- **O-3 值向分歧记档**：spec §2.2 期望 skills 列表面 `ttlMs` 长 + `cacheScope: "public"`（工具列表静态可缓存）；实测 rmcp 框架自动填最保守值 `ttlMs: 0` / `cacheScope: "private"`（`fill_missing_cache_hints`，handler/server.rs:320；`DiscoverResult::from_server_info` 同式）。协议合规无缺（2026-07-28 只要求键在场）；缓存优化静默降级——显式 `with_ttl_ms` 调优留 M95+ 后续增量（ListSkillsResult 构造器已备 with_ttl_ms）。
+- **Claude Code 实连**（手工步骤，不入自动断言）：`lingtai install` 配置 → 新会话 → skills 面出现 `lingtai:lingtai-<id>` 逐个审批（per-version 锁）→ skills 触发行为。留待下一次真会话人工验证（wire 面本身已由 mcp_stateless 族的 skills/订阅臂锁定）。
 
 ## 4. 验收脚本体系
 

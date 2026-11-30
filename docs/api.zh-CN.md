@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 58 route 项 / 71 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、治理、users、webhooks、auth/OAuth |
-| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 10 个工具 | wire 冻结；agent 面检索/读取/写入/提案/反馈 |
+| REST | `http://<host>:8420/api/...` | 59 route 项 / 72 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、events、治理、users、webhooks、auth/OAuth |
+| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 10 个工具 + skills 供给面（M95） | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈；另有 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | 29 条路由 | 零 JS 浏览器控制台：审核、统计、管理面 |
 | CLI | `lingtai <子命令>` | 19 个子命令（+`config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（58 route 项 / 71 个 method handler）
+## 1. REST（59 route 项 / 72 个 method handler）
 
-计数说明（与代码实核一致）：`api.rs` 48 项 / 58 handler + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
+计数说明（与代码实核一致）：`api.rs` 49 项 / 59 handler + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
 
 整个 `/api` 面通用的约定：
 
@@ -251,6 +251,7 @@
 |---|---|---|---|
 | `/api/graph` | GET | reader（+ 行级 fail-closed） | 记忆图谱邻域查询 |
 | `/api/graph/entities` | GET | reader（+ 行级 fail-closed） | 实体图谱邻域查询 |
+| `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；payload 仅元数据） |
 | `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结） |
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 
@@ -259,6 +260,11 @@
   - 节点携带**子图内**无向 `degree`；边保持有向三元组并携带溯源 `source_memory_id`（底账语义，不按状态过滤）；
   - 命中但无关系时返回 200 单节点、degree=0；hops 越界 → 400；
   - REST-only——MCP wire 不动。
+- `/api/events?after=&limit=`（M95，O-4 裁定）——事件游标增量读：webhook 投递面消费的同一 `list_events_since` 游标原语的 REST 形态，也是 MCP 订阅 listen 循环 rest 网关形态的数据源：
+  - `after` = 事件 ULID 游标（缺省/空 = 从头——core 原语同口径；不透明游标，不校验字形）；`limit` 缺省 100、钳 [1,500]（非数字/负值由 Query 提取器 400 拒收）；
+  - 行 = 事件全字段 `{id, kind, actor, payload, at}` 自游标升序——**payload 为元数据**（按 kind 为 `memory_id`/`pipeline`/`reason`/`run_id`，绝无记忆正文；`Event` 无 serde derive → `json!` 手拼，stats handler 先例）；
+  - `next` = 批末事件 id（空批 null）——回填为 `after` 即向后翻页；
+  - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）。
 - `/api/l0` 服务 L0 会话摘要，`[gen] l0 = false` 时返回 404（能力不暴露）。
 
 ### 1.8 治理：ACL、project-team、teams、scope-meta
@@ -454,6 +460,18 @@ EXISTS (SELECT 1 FROM handoffs h
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
 
+### 3.1 skills 供给面（M95，SEP-2640）
+
+工具十件套之外，服务端可广告 MCP Skills 扩展：`skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法，由 `[mcp] skills_supply` 把门（缺省 true；`false` = M94 的纯工具形态——capability 广告整体撤下 skills / resources / list_changed / subscribe，零漂移；键见 [configuration.zh-CN.md](configuration.zh-CN.md) §13）。两个协议代际同供此面（legacy 会话路径形态一致）；stdio/http 双传输同样覆盖——`lingtai local` 共用同一 `MemServer`。
+
+- **投影**：全部 active procedural 记忆（排除 TTL 过期——与 `skill_read` 共享 `skill_row_expired` 口径）逐条投影为 skill。URI 形态 `skill://lingtai-<id>/SKILL.md`；frontmatter `name`/`description` 对与 `skill_list` 工具同源。每份 SKILL.md 字节均出自 `render_skill_md` 单源——与 `gen --target skill-md` 落盘及 `skill_read` 逐字节同源（第三消费通道；不存在第二内容路径）。
+- **身份钳制**（`supply_scope` 单点——`skill_list` 语义，spec §3.2）：非超管会话钳至本人 `personal:<sub>`（缺省 scope 回填、显式越界 `invalid_params` 拒绝——绝不静默改写）；超管 / 无鉴权见全库。
+- **限额**（固定常量、非配置键）：供给钳**最新 100** 条（`modified_at` 降序——客户端每 server 上限；钳制触发时日志 warn）；渲染产物超 **100KB** 跳过供给（warn + 跳过，绝不报错）。
+- **方法语义**：`skills/list` 每条记忆一个 Skill 条目（frontmatter + SKILL.md 字节作 `resources[0]`，携 sha256 `digest`）；`skills/get` 应答单条目；`resources/list` 与列表同源、每 skill 一行 Resource（name / headline description / mime `text/markdown` / 字节数）；`resources/read` 应答 SKILL.md 字节（`mimeType: text/markdown`）。
+- **错误面**：`skills/get` / `resources/read` 命中供给面之外的 URI（不在场 / 非本人库——刻意不区分，不泄漏在场性）→ `invalid_params` -32602（rmcp `get_skill` 缺省语义；`skills_supply = false` → method-not-found -32601，capability 门）；URI 形态非法（非 `skill://…/SKILL.md`、name 段含路径分隔符 / `..` / 非 `[a-z0-9]`）→ `invalid_params`。
+- **缓存提示（O-3 记档）**：`skills/list` / `resources/list` 属 `CacheableResult` 面；设计期望长 `ttlMs` + `cacheScope: "public"`（静态工具列表可缓存），实测 rmcp 框架自动填最保守值 `ttlMs: 0` / `cacheScope: "private"`（`fill_missing_cache_hints`，handler/server.rs:320；`DiscoverResult::from_server_info` 同式）。协议合规无缺（2026-07-28 只要求键在场）；缓存优化静默降级——显式 `with_ttl_ms` 调优留 M95+ 后续增量（ListSkillsResult 构造器已备 with_ttl_ms）。
+- **订阅通知**（M95-T3，点亮 M94 的 `subscriptions/listen` 基建）：四类 supply-relevant 事件 kind（`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`）驱动 listen 循环——列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），per-URI 内容变化推 `notifications/resources/updated`（客户端经 `resourceSubscriptions` 对 `skill://lingtai-<id>/SKILL.md` 逐 URI 订阅；事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射为 skill URI）。实现为游标轮询（`list_events_since`，1s 一跳，锚定订阅起点；批内序 = `list_changed` 先于 `updated`）。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 的 at-least-once 有意分径，无重试机件）。
+
 **`/mcp` 的协议代际（M94，rmcp 3.12）**——服务端精确广告两个协议代际：`[2026-07-28, 2025-06-18]`（2025-11-25 已裁定不入列）。两条接入路径，工具语义完全一致：
 
 - **2026-07-28——无会话直连**：无 initialize 握手、无 `Mcp-Session-Id`；每个请求经 `_meta` 自报代际（`io.modelcontextprotocol/protocolVersion: "2026-07-28"`）。身份/治理语义与老代际会话相同（见下钳制段）——整个请求 Parts 载入工具上下文。
@@ -462,7 +480,7 @@ EXISTS (SELECT 1 FROM handoffs h
 两个协议面端点，均 additive（工具十件套签名/参数形状/返回包络相对 M94 前零变化）：
 
 - `server/discover`——免会话能力发现：应答 `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`，由工具处理器 `get_info` + 上述广告列表经框架自动构成；`supportedVersions` 精确等于上述两代际。
-- `subscriptions/listen`——建立订阅流；ack 的 filter = 请求 filter 与能力面广告求交——**当前恒为空集**（能力面仅有 tools 且无 `list_changed`；尚无通知源，诚实不虚诺）。M95 技能供给面点亮真实通知后，同一协商自动放行对应类别，wire 不再改。
+- `subscriptions/listen`——建立订阅流；ack 的 filter = 请求 filter 与能力面广告求交。`[mcp] skills_supply = true` 时能力面广告 resources + list_changed + subscribe，`resourcesListChanged` 与 `resourceSubscriptions` 相应放行（M95 供给面点亮——见 §3.1）；`skills_supply = false`（或 M94 前姿态）时求交结果为空集，不虚诺任何通知。
 
 **工具层身份钳制**——非超管身份（serve `/mcp` 直连会话——静态 token、cookie、OAuth JWT 同等）下，scope/owner 由服务端钳制：
 

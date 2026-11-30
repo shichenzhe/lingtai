@@ -10,7 +10,7 @@ English | [简体中文](integrations.zh-CN.md)
 
 | Surface | Command / mechanism | What it does |
 |---|---|---|
-| MCP access | `lingtai install <target>`, or a manual `mcpServers.lingtai` entry | Agent clients search/write memories over the MCP toolset |
+| MCP access | `lingtai install <target>`, or a manual `mcpServers.lingtai` entry | Agent clients search/write memories over the MCP toolset, plus the skills supply face (M95) |
 | REST API | `http://<host>:8420/api/...` | direct integration for scripts and services ([api.md](api.md)) |
 | Web UI | `http://<host>:8420/` | zero-JS browser console (review, stats, admin faces) |
 | watch sync | `lingtai watch` | two-way sync between the local auto-memory directory and the server |
@@ -108,6 +108,7 @@ Compiles active procedural memories into agentskills.io-compatible `lingtai-<id>
 - **Snapshot semantics**: the tree is a snapshot of the current active set — rerun gen to re-sync after memory changes/deletions.
 - **Exposure note**: with `--scope` omitted the pull spans all scopes — personal memories landing in a project directory are exposed once `.claude/skills` enters git, so self-limit via `--scope` (the project-level form suits `team:`/`project:` scope memories; the user-level form suits personal ones).
 - **Runtime read channel (M92)**: the no-landing mirror face — MCP tools `skill_list` (catalog) and `skill_read` (full text, `content` byte-identical to the written tree — renderer single-sourced in lingtai-mcp); store edits take effect immediately with no gen re-run. Suits multi-machine / distribution-free setups and clients without native local-skill loading. Session-start injection is borne by the hooks: `session-start.sh` appends a skill-catalog block after the memory index (`lingtai index --skills`, capped at 30 lines); agents pick by description and fetch via `skill_read`.
+- **MCP supply channel (M95, SEP-2640)**: the server itself now serves the skills face over MCP — `skills/list` / `resources/list` discover the catalog, `skills/get` / `resources/read` fetch the SKILL.md bytes (byte-identical to the gen tree — the renderer single source; channel semantics in [api.md](api.md) §3.1). Claude Code 2.1.331+ over the 2026-07-28 generation picks this up natively: every skill surfaces as `lingtai:lingtai-<id>` (the `<server>:<skill>` naming form) and is **approved per version** client-side — the per-version lock is the trust boundary (a store-side edit mints a new version and re-prompts; approval state lives in the client, the server adds no opt-in beyond the supply switch). No landing directory, always live, works for every MCP client. Gate: `[mcp] skills_supply` (default true, off = the tools-only posture — [configuration.md](configuration.md) §13).
 
 Full form and boundaries in [api.md](api.md) §5.
 

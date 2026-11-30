@@ -12,14 +12,14 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 58 route entries / 71 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, governance, users, webhooks, auth/OAuth |
-| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 10 tools | frozen wire; agent-facing search / read / write / proposals / feedback |
+| REST | `http://<host>:8420/api/...` | 59 route entries / 72 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, events, governance, users, webhooks, auth/OAuth |
+| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 10 tools + skills supply face (M95) | frozen tool wire: agent-facing search / read / write / proposals / feedback; plus the SEP-2640 skills/resources supply face |
 | Web UI | `http://<host>:8420/` | 29 routes | zero-JS browser console: review, stats, admin faces |
 | CLI | `lingtai <subcommand>` | 19 subcommands (+3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (58 route entries / 71 method handlers)
+## 1. REST (59 route entries / 72 method handlers)
 
-Count provenance (code-verified): `api.rs` 48 route entries / 58 handlers + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
+Count provenance (code-verified): `api.rs` 49 route entries / 59 handlers + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
 
 Conventions that hold across the whole `/api` surface:
 
@@ -251,6 +251,7 @@ Gate order and outcomes:
 |---|---|---|---|
 | `/api/graph` | GET | reader (+ row-level fail-closed) | memory-graph neighborhood query |
 | `/api/graph/entities` | GET | reader (+ row-level fail-closed) | entity-graph neighborhood query |
+| `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; payload = metadata only) |
 | `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys) |
 | `/api/l0` | GET | authenticated | L0 session digest (`[gen] l0=false` → 404) |
 
@@ -258,6 +259,11 @@ Gate order and outcomes:
 - `GET /api/graph/entities?seed=<name>&hops=1|2&scope=` — the entity-graph neighborhood: the seed is an entity name, resolved by normalized exact match on the canonical name, then the alias table — a double miss → 404; a hit with no relations answers 200 with a single node, degree=0; hops out of range → 400; TTL invisibility: a triple whose source memory's `expires_at` is past (boundary inclusive, `<=` now) is hidden from the graph query, and with every incident edge hidden the seed still answers 200 as a single node with degree=0 (same shape as a hit with no relations); an unparseable `expires_at` fails open (no filtering); ledger rows are kept, not deleted;
   - nodes carry an in-subgraph **undirected** `degree`; edges stay directed triples with provenance `source_memory_id` (ledger-fact gauge — no status filtering);
   - REST-only — the MCP wire is untouched.
+- `/api/events?after=&limit=` (M95, O-4 ruling) — the event-cursor incremental read: the REST form of the same `list_events_since` primitive the webhook delivery face consumes, and the data source of the MCP subscription listen loop's rest-gateway form:
+  - `after` = an events ULID cursor (absent/empty = from the head — same gauge as the core primitive; an opaque cursor, no format validation); `limit` defaults to 100, clamped [1,500] (a non-numeric/negative value is rejected 400 by the Query extractor);
+  - rows are the full event fields `{id, kind, actor, payload, at}` ascending from the cursor — **payload is metadata** (`memory_id`/`pipeline`/`reason`/`run_id` per kind, never a memory body; `Event` carries no serde derive → hand-assembled `json!`, the stats-handler precedent);
+  - `next` = the batch's last id (null on an empty batch) — feed it back as `after` to page forward;
+  - the authenticated global gate (the stats posture — the tree's auth_mw 401-retires early, no per-scope judgment).
 - `/api/l0` serves the L0 session digest and answers 404 when `[gen] l0 = false` (capability not exposed).
 
 ### 1.8 governance: ACL, project-team, teams, scope-meta
@@ -453,6 +459,18 @@ Tool semantics:
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
 
+### 3.1 The skills supply face (M95, SEP-2640)
+
+Beyond the ten tools, the server can advertise the MCP Skills extension: the four methods `skills/list` / `skills/get` / `resources/list` / `resources/read`, gated by `[mcp] skills_supply` (default true; `false` = the tools-only M94 posture — the capability advertisement drops skills / resources / list_changed / subscribe wholesale, zero drift; key in [configuration.md](configuration.md) §13). Both protocol generations serve the face (the legacy session path identical); stdio and http dual transports included — `lingtai local` shares the same `MemServer`.
+
+- **Projection**: every active procedural memory (TTL-expired excluded — the `skill_row_expired` gauge shared with `skill_read`) is projected as one skill. The URI form is `skill://lingtai-<id>/SKILL.md`; the frontmatter `name`/`description` pair is the same source as the `skill_list` tool. Every served SKILL.md byte comes from the `render_skill_md` single source — byte-identical to `gen --target skill-md` output and `skill_read` (the third consumption channel; no second content path exists).
+- **Identity clamping** (the `supply_scope` single point — `skill_list` semantics, spec §3.2): a non-super-admin session is clamped to its own `personal:<sub>` (absent scope filled, an explicit out-of-bounds scope rejected `invalid_params` — never silently rewritten); super admin / no-auth see the whole library.
+- **Limits** (fixed constants, not config keys): the supply caps at the **newest 100** skills (`modified_at` descending — the client per-server limit; clamping warns in the logs) and skips a rendered SKILL.md over **100KB** (warn + skip, never an error).
+- **Method semantics**: `skills/list` answers one Skill entry per memory (frontmatter + the SKILL.md bytes as `resources[0]` with a sha256 `digest`); `skills/get` answers a single entry; `resources/list` mirrors the list one Resource row per skill (name / headline description / mime `text/markdown` / byte size); `resources/read` answers the SKILL.md bytes (`mimeType: text/markdown`).
+- **Error faces**: `skills/get` / `resources/read` on a URI outside the supply face (not present / not in the caller's library — deliberately not distinguishable, no existence leak) → `invalid_params` -32602 (the rmcp `get_skill` default semantics; `skills_supply = false` → method-not-found -32601, the capability gate); a malformed URI (non-`skill://…/SKILL.md`, path separators / `..` / non-`[a-z0-9]` in the name segment) → `invalid_params`.
+- **Cache hints (the O-3 record)**: `skills/list` / `resources/list` are `CacheableResult` faces; the design expected long `ttlMs` + `cacheScope: "public"` (static tool lists are cacheable), but the rmcp framework auto-fills the most conservative `ttlMs: 0` / `cacheScope: "private"` (`fill_missing_cache_hints`, handler/server.rs:320; `DiscoverResult::from_server_info` same form). Protocol-compliant with no gap (2026-07-28 requires the keys be present, not their values); the caching optimization silently degrades — explicit `with_ttl_ms` tuning is a post-M95 increment (the `ListSkillsResult` constructor already ships `with_ttl_ms`).
+- **Subscription notifications** (M95-T3, lit on the M94 `subscriptions/listen` base): the four supply-relevant event kinds (`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`) drive the listen loop — `notifications/resources/list_changed` on list-shape changes (batch-deduped, edge-triggered), `notifications/resources/updated` on per-URI content changes (client `resourceSubscriptions` opt-in on `skill://lingtai-<id>/SKILL.md`; the event payload's memory ids — `memory_id` ∪ `target_id` ∪ `memory_ids[]` — map to skill URIs). Implementation = cursor polling (`list_events_since`, 1s tick, anchored to the subscription's start-of-stream; batch order = `list_changed` before `updated`). Advisory semantics — no delivery guarantee; a missed push recovers by re-listing or re-subscribing (the same posture as webhook at-least-once minus the retry machinery).
+
 **Protocol generations on `/mcp` (M94, rmcp 3.12)** — the server advertises exactly two protocol generations, `[2026-07-28, 2025-06-18]` (2025-11-25 deliberately not listed). Two ways in, tool semantics identical on both:
 
 - **2026-07-28 — sessionless direct connection**: no `initialize` handshake and no `Mcp-Session-Id`; each request self-declares its generation via `_meta` (`io.modelcontextprotocol/protocolVersion: "2026-07-28"`). Identity/governance semantics are the same as the legacy session (clamping below) — the whole request parts ride into the tool context.
@@ -461,7 +479,7 @@ Tool semantics:
 Two protocol-face endpoints, both additive (the ten-tool signatures / parameter shapes / return envelopes are unchanged from pre-M94):
 
 - `server/discover` — capability discovery without a session: answers `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`, framework-composed from the tool handler's `get_info` plus the advertised list; `supportedVersions` is exactly the two generations above.
-- `subscriptions/listen` — establishes a subscription stream; the acked filter is the requested filter intersected with the advertised capabilities — **the empty set today** (the capability face carries tools without `list_changed`; no notification source exists yet, so nothing is promised). The M95 skills-supply line lights real notifications, and this same negotiation then passes the corresponding categories through with no further wire change.
+- `subscriptions/listen` — establishes a subscription stream; the acked filter is the requested filter intersected with the advertised capabilities. With `[mcp] skills_supply = true` the capability face advertises resources + list_changed + subscribe, so `resourcesListChanged` and `resourceSubscriptions` pass through (lit by the M95 supply face — §3.1); with `skills_supply = false` (or pre-M95 posture) the requested filter intersects to the empty set and nothing is promised.
 
 **Tool-layer identity clamping** — under a non-super-admin identity (a serve `/mcp` direct-connection session — static token, cookie, or OAuth JWT alike), scope/owner are server-side clamped:
 
