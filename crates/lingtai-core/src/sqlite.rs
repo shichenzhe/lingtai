@@ -2274,9 +2274,11 @@ impl SqliteStore {
     /// - **被引用豁免**（R-M83-3）：NOT EXISTS active 记忆 sources 含
     ///   `lt:t:` 指针，**双形态**（R-M91-18）：①旧行 id 指针
     ///   （LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID 与内容寻址 16 位
-    ///   hex 域不同不误收）②M91 内容寻址指针 `lt:t:<session_id>:<hash>`
-    ///   （LIKE 前缀锚定：`%"lt:t:<session_id>:%`——session_id 与 ULID
-    ///   id 域不同不误收；同 session 多段共享豁免 = 粒度变粗，保守
+    ///   hex 域不同不误收）②M91 内容寻址指针
+    ///   `lt:t:<machine>:<session_id>:<hash>`（LIKE 冒号双锚定：
+    ///   `%:<session_id>:%`——session 前有 machine 层不可前缀锚定；
+    ///   双冒号天然防 session 前缀包含误配〔`:conv-w01` 不会命中
+    ///   `:conv-w012:`〕。同 session 多段共享豁免 = 粒度变粗，保守
     ///   安全侧。session_id 含 `_` 时 LIKE 单字符通配可宽一档误配，
     ///   同为保守侧，记档接受）。非 active 引用不豁免。
     ///   **双后端形态微差**（终审 Minor-1）：sqlite 整列 LIKE（sources
@@ -2294,7 +2296,7 @@ impl SqliteStore {
           SELECT 1 FROM memories m
           WHERE m.status = 'active'
             AND (m.sources LIKE '%\"lt:t:%' || t.id || '%'
-                 OR m.sources LIKE '%\"lt:t:' || t.session_id || ':%')
+                 OR m.sources LIKE '%:' || t.session_id || ':%')
         )";
 
     /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 的 SQLite
@@ -8654,7 +8656,7 @@ mod tests {
         // active 记忆引用 r_cc（M91 内容寻址指针 `lt:t:<session_id>:<hash>`
         // ——R-M91-18 前该形态豁免失配段被清、指针回溯只剩 purged 占位）
         let mut m_cc = purge_mem("新代指针宿主", MemoryStatus::Active, "personal:default");
-        m_cc.sources = vec![format!("lt:t:s-cc:{}", "ab".repeat(8))];
+        m_cc.sources = vec![format!("lt:t:mac1:s-cc:{}", "ab".repeat(8))];
         s.add_memory(&m_cc).unwrap();
 
         let now = "2026-11-28T12:00:00.000000000Z";

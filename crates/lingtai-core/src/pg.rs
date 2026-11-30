@@ -691,7 +691,7 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
          SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val)
          WHERE je.val LIKE 'lt:t:%'
            AND (je.val LIKE '%' || t.id || '%'
-                OR je.val LIKE 'lt:t:' || t.session_id || ':%')
+                OR je.val LIKE '%:' || t.session_id || ':%')
        )
    )";
 
@@ -8859,7 +8859,7 @@ mod dual_tests {
         let mut m_cc = nm("新代指针宿主");
         m_cc.status = MemoryStatus::Active;
         m_cc.scope = "personal:default".into();
-        m_cc.sources = vec![format!("lt:t:s-cc:{}", "ab".repeat(8))];
+        m_cc.sources = vec![format!("lt:t:mac1:s-cc:{}", "ab".repeat(8))];
         b.add_memory(&m_cc).await.unwrap();
 
         let now = "2026-11-28T12:00:00.000000000Z";
