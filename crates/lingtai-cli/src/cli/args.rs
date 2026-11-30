@@ -338,6 +338,13 @@ pub enum Command {
         /// 检索打分（r@k/MRR）不受影响
         #[arg(long)]
         qa_context_top: Option<usize>,
+        /// QA 上下文 transcript 段全文预算 tokens（M91 AML 契约对照臂）：
+        /// 缺省 16_000（R-M91-17 口径——16k token 尾裁），宽预算臂覆盖
+        /// （AML 契约 top_k=100+117k 的段形态等价：--qa-transcript-ctx-budget
+        /// 117000 --qa-context-top 40）；仅 --qa-judge 开时生效，缺省 =
+        /// 既有行为零漂移；只动 QA 上下文窗，检索打分（r@k/MRR）不受影响
+        #[arg(long)]
+        qa_transcript_ctx_budget: Option<usize>,
         /// 播种形态（M91 T7）：memory = 缺省现行（MemSeed 经 REST add 直灌
         /// 待审记忆，打分走 hits——既有行为零漂移）；pipeline = 管线化播种
         ///（eval 侧切段 → POST /api/transcripts 段直写，打分走 additive
@@ -826,6 +833,7 @@ mod tests {
                 qa_bootstrap_context,
                 qa_per_query,
                 qa_context_top,
+                qa_transcript_ctx_budget,
                 sow,
             } => {
                 assert_eq!(suite, "synth-zh-100");
@@ -851,6 +859,8 @@ mod tests {
                 assert!(!qa_per_query);
                 // QA 上下文窗口缺省 5（零漂移）
                 assert_eq!(qa_context_top, None);
+                // QA 上下文段全文预算缺省 16k（零漂移）
+                assert_eq!(qa_transcript_ctx_budget, None);
                 // M91 T7：--sow 缺省 memory（现行播种形态零漂移）
                 assert_eq!(sow, SowMode::Memory);
             }
@@ -904,6 +914,7 @@ mod tests {
                 qa_bootstrap_context,
                 qa_per_query,
                 qa_context_top,
+                qa_transcript_ctx_budget,
                 sow,
             } => {
                 assert_eq!(suite, "synth-zh-10");
@@ -926,6 +937,8 @@ mod tests {
                 // M38：显式 --qa-per-query 开（双开形态）
                 assert!(qa_per_query);
                 assert_eq!(qa_context_top, None);
+                // M91 AML 契约臂：预算缺省 None（16k 缺省在 eval.rs 收口）
+                assert_eq!(qa_transcript_ctx_budget, None);
                 // M91 T7：显式 --sow pipeline 解析
                 assert_eq!(sow, SowMode::Pipeline);
             }
