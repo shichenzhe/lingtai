@@ -942,6 +942,7 @@ async fn login_ttl_full_chain_e2e() {
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: Some(LdapCfg {
             url: "ldap://ldap.example.com:389".into(),
@@ -1082,6 +1083,7 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

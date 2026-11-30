@@ -45,6 +45,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
+                    skills_supply: true,
                 },
                 ldap: None,
                 ldap_verifier: None,

@@ -314,6 +314,7 @@ mod tests {
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
+                skills_supply: true,
             },
             ldap: None,
             ldap_verifier: None,
@@ -455,6 +456,7 @@ mod tests {
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
+                    skills_supply: true,
                 },
                 ldap: None,
                 ldap_verifier: None,

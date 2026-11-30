@@ -38,6 +38,7 @@ fn state_with(dir: &Path, gen_state: GenState) -> AppState {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

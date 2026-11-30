@@ -36,6 +36,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         governance: lingtai_serve::governance::GovernanceGate::default(),
         l0: lingtai_serve::l0::GenState::default(),

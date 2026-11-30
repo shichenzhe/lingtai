@@ -269,6 +269,7 @@ fn replay_app(dir: &std::path::Path) -> (axum::Router, AppState, Arc<Lingtai>) {
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         governance: lingtai_serve::governance::GovernanceGate::default(),
         l0: lingtai_serve::l0::GenState::default(),

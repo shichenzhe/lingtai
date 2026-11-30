@@ -49,6 +49,7 @@ fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(lt))),
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
     };
     build_router(state)
@@ -465,6 +466,7 @@ async fn export_single_token_trusted_full_library() {
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
     };
     let app = lingtai_serve::build_router_with_auth(state, Some("tok-m56-single".into()));

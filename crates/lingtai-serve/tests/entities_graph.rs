@@ -40,6 +40,7 @@ fn entity_state(dir: &Path) -> AppState {
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

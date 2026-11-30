@@ -25,7 +25,8 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
-use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_mcp::{DirectBackend, MemServer, MemoryBackend, render_skill_md};
 use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::ldap::MockVerifier;
 use lingtai_serve::oauth::{OAuthCfg, OAuthState};
@@ -46,19 +47,24 @@ const REDIRECT_URI: &str = "http://127.0.0.1:8931/callback";
 /// 的 m76idnt 同形态）。
 const SEED_KW: &str = "m94stls";
 
-/// 夹具：router + 数据目录守卫（目录保活随返回值同寿命）。
+/// 夹具：router + core 直插口（M95 skills 供给面播种用——`lt.add` 绕过
+/// pending 审批流直落 Active 行，M92 direct.rs 测试同款形态）+ 数据目录
+/// 守卫（目录保活随返回值同寿命）。
 struct Fixture {
     app: axum::Router,
+    lt: Arc<Lingtai>,
     _dir: DataDir,
 }
 
 /// 装配（生产形态 AppState + db_backed 身份表开 ldap login 放行位 +
 /// Mock 验证器——复制 tests/mcp_identity.rs 的 build_app，差异一处：
-/// 不带 `backend_owner` 参数化（本文件无 owner 覆盖对照臂））。
+/// 不带 `backend_owner` 参数化（本文件无 owner 覆盖对照臂）；M95 增
+/// `skills_supply` 参数化（供给开关臂））。
 fn build_app(
     lt: &Arc<Lingtai>,
     backend_owner: &str,
     with_oauth: bool,
+    skills_supply: bool,
 ) -> (axum::Router, Option<Arc<OAuthState>>) {
     let backend = Arc::new(DirectBackend::new(
         Arc::clone(lt),
@@ -82,6 +88,7 @@ fn build_app(
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply,
         },
         ldap: Some(LdapCfg {
             url: "ldap://ldap.example.com:389".into(),
@@ -98,12 +105,20 @@ fn build_app(
 }
 
 /// 已鉴权夹具（oauth 在场——JWT 臂可用；`owner` = DirectBackend 配置
-/// owner，缺省 "default" 与生产缺省部署同值）。
-fn authed_fixture(owner: &str) -> Fixture {
+/// owner，缺省 "default" 与生产缺省部署同值）。M95 增供给开关变体。
+fn authed_fixture_supply(owner: &str, skills_supply: bool) -> Fixture {
     let dir = DataDir::new();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let (app, _) = build_app(&lt, owner, true);
-    Fixture { app, _dir: dir }
+    let (app, _) = build_app(&lt, owner, true, skills_supply);
+    Fixture {
+        app,
+        lt: Arc::clone(&lt),
+        _dir: dir,
+    }
+}
+
+fn authed_fixture(owner: &str) -> Fixture {
+    authed_fixture_supply(owner, true)
 }
 
 /// 任意 method + 头 + body 的请求（owned 头，免生命周期纠缠）。
@@ -373,8 +388,14 @@ async fn stateless_rpc(
         ("mcp-protocol-version".to_string(), "2026-07-28".to_string()),
         ("mcp-method".to_string(), method.to_string()),
     ];
+    // SEP-2243 Mcp-Name：params.name（tools/call、prompts/get）或
+    // params.uri（resources/read 族——M95 resources/read 需带 URI 本身）
+    // 承载请求名（rmcp mcp_headers.rs NAME_FROM_NAME/NAME_FROM_URI 实证；
+    // 缺值方法如 skills/list、skills/get 不要求该头）。
     if let Some(name) = params.get("name").and_then(|n| n.as_str()) {
         headers.push(("mcp-name".to_string(), name.to_string()));
+    } else if let Some(uri) = params.get("uri").and_then(|n| n.as_str()) {
+        headers.push(("mcp-name".to_string(), uri.to_string()));
     }
     if let Some(a) = auth {
         headers.push(("authorization".to_string(), a.to_string()));
@@ -573,8 +594,11 @@ async fn plain_post_without_meta_keeps_legacy_semantics() {
 /// `notifications/subscriptions/acknowledged`，subscriptionId 在其 _meta，
 /// params 形状 = `{ "notifications": SubscriptionFilter }`——rmcp 3.12
 /// model.rs:2475/2641 实证）→ 客户端断连 → 服务端 listen 优雅退出（默认
-/// 实现等 cancelled）。M94 能力面未广告 list_changed，accepted filter
-/// 为空——诚实不虚诺（toolsListChanged/resourcesListChanged 均不承诺）。
+/// 实现等 cancelled）。M94 起诚实不虚诺：accepted filter 由能力面与
+/// supported_by 交集裁定——M95-T1 点亮 resources+resourcesListChanged
+/// capability 后 resourcesListChanged **开始承诺**（lib.rs M94 注释预告
+/// 的「M95 点亮后自动放行」），toolsListChanged 仍不承诺（tools 面未
+/// 广告 list_changed）。
 ///
 /// 鉴权与 discover 臂同基线：/mcp 恒要求凭证（auth_mw 无豁免，oauth 在
 /// 场时无凭证 401 挑战）——超管 token 呈递（brief 原稿 auth=None 会撞
@@ -608,13 +632,264 @@ async fn subscriptions_listen_establishes_and_acks() {
         acc.contains("subscriptionId"),
         "ack 应带 subscriptionId：{acc}"
     );
-    // 诚实性锁：能力面未广告 list_changed → accepted filter 两类均不承诺
+    // 诚实性锁（M95-T1 更新承诺面）：resourcesListChanged 已随能力面点亮
+    // 开始承诺；toolsListChanged 仍不承诺（tools 未广告 list_changed）
     assert!(
         !acc.contains("\"toolsListChanged\":true"),
         "accepted filter 不得虚诺 toolsListChanged：{acc}"
     );
     assert!(
-        !acc.contains("\"resourcesListChanged\":true"),
-        "accepted filter 不得虚诺 resourcesListChanged：{acc}"
+        acc.contains("\"resourcesListChanged\":true"),
+        "M95 点亮 resources 能力后 accepted filter 应承诺 resourcesListChanged：{acc}"
+    );
+}
+
+// ---- 5. M95 skills 供给面（stateless wire）----
+
+/// M95 播种（M92 direct.rs `list_skills_active_procedural_only` 的 mk 形态
+/// 迁移）：core 直插 Active 行——供给面只收 active procedural，wire 播种
+/// 不走 mem_add（恒落 pending 必被面级过滤，须绕过审批流直插；brief 裁定）。
+async fn seed_row(
+    lt: &Arc<Lingtai>,
+    type_: MemoryType,
+    scope: &str,
+    body: &str,
+    expires_at: Option<&str>,
+) -> String {
+    lt.add(NewMemory {
+        type_,
+        scope: scope.into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: expires_at.map(String::from),
+    })
+    .await
+    .unwrap()
+    .id
+}
+
+/// skills/list：active procedural 全量投影（frontmatter name/description
+/// 与 M92 skill_list 工具同源；episodic 与 TTL 过期行排除）。
+#[tokio::test]
+async fn skills_list_projects_active_procedural() {
+    let fx = authed_fixture("default");
+    let proc_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "发布前跑 export 校验流程（m95skill 供给投影样本）",
+        None,
+    )
+    .await;
+    let sem_id = seed_row(
+        &fx.lt,
+        MemoryType::Episodic,
+        "personal:default",
+        "会话语料不得出现在 skill 供给面（m95skill 排除样本）",
+        None,
+    )
+    .await;
+    let expired_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "TTL 过期 procedural 不得入供给面（m95skill 过期样本）",
+        Some("2020-01-01T00:00:00Z"),
+    )
+    .await;
+
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "skills/list 应成功：{msg}");
+    let skills = msg["result"]["skills"]
+        .as_array()
+        .expect("result 应有 skills 数组");
+    assert_eq!(
+        skills.len(),
+        1,
+        "供给面恰 1 条（episodic 与 TTL 过期行排除）：{skills:?}"
+    );
+    let s = &skills[0];
+    assert_eq!(
+        s["uri"],
+        serde_json::json!(format!("skill://lingtai-{proc_id}/SKILL.md")),
+        "uri 形态 skill://lingtai-<id>/SKILL.md"
+    );
+    assert_eq!(
+        s["frontmatter"]["name"],
+        serde_json::json!(format!("lingtai-{proc_id}")),
+        "frontmatter.name 与 M92 命名同源"
+    );
+    let digest = s["resources"][0]["digest"]
+        .as_str()
+        .expect("resources[0].digest 应在场");
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 7 + 64,
+        "digest 应为 sha256:<64hex> 形态：{digest}"
+    );
+    // 排除面：episodic 与过期行的 name 不在供给面
+    let names: Vec<&str> = skills
+        .iter()
+        .filter_map(|s| s["frontmatter"]["name"].as_str())
+        .collect();
+    assert!(!names.contains(&format!("lingtai-{sem_id}").as_str()));
+    assert!(!names.contains(&format!("lingtai-{expired_id}").as_str()));
+}
+
+/// 身份钳制：bob 的 skills/list 只见 personal:bob（与 skill_list 工具同
+/// 语义——resolve_scope 单点）；admin（超管）见全域（双径自由路径 None
+/// 透传 = 无 scope 过滤）。
+#[tokio::test]
+async fn skills_face_clamps_to_personal_bob() {
+    let fx = authed_fixture("default");
+    let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
+    let jwt = user_jwt(&fx.app, &bob_token).await;
+    let admin_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "超管播种的 default 库 procedural（m95clamp 管理员样本）",
+        None,
+    )
+    .await;
+    let bob_id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:bob",
+        "bob 本人库 procedural（m95clamp 普通用户样本）",
+        None,
+    )
+    .await;
+
+    // bob：恰见本人那条
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {jwt}")),
+        "skills/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "bob skills/list 应成功：{msg}");
+    let skills = msg["result"]["skills"].as_array().expect("skills 数组");
+    assert_eq!(
+        skills.len(),
+        1,
+        "bob 供给面恰见本人一条（default 库行被钳制排除）：{skills:?}"
+    );
+    assert_eq!(
+        skills[0]["frontmatter"]["name"],
+        serde_json::json!(format!("lingtai-{bob_id}")),
+        "恰是 bob 那条"
+    );
+
+    // admin：见全域（personal:default 与 personal:bob 两行都在）
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "skills/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    assert!(
+        msg.get("error").is_none(),
+        "admin skills/list 应成功：{msg}"
+    );
+    let skills = msg["result"]["skills"].as_array().expect("skills 数组");
+    let names: Vec<&str> = skills
+        .iter()
+        .filter_map(|s| s["frontmatter"]["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&format!("lingtai-{admin_id}").as_str())
+            && names.contains(&format!("lingtai-{bob_id}").as_str()),
+        "超管供给面见全域（两条都在）：{names:?}"
+    );
+}
+
+/// resources/read 与 render_skill_md 逐字节同源（gen 落盘 / skill_read 工具
+/// 之外的**第三消费通道**锚——同 MemoryDto 重算逐字节相等）。
+#[tokio::test]
+async fn resources_read_returns_render_skill_md_bytes() {
+    let fx = authed_fixture("default");
+    let id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "字节同源锚样本：会话收尾先 export 再提交（m95bytes）",
+        None,
+    )
+    .await;
+    let uri = format!("skill://lingtai-{id}/SKILL.md");
+
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "resources/read",
+        serde_json::json!({ "uri": uri }),
+    )
+    .await;
+    let msg = rpc_message(resp).await;
+    assert!(msg.get("error").is_none(), "resources/read 应成功：{msg}");
+    let contents = msg["result"]["contents"]
+        .as_array()
+        .expect("result 应有 contents 数组");
+    assert_eq!(contents.len(), 1, "SKILL.md 单内容块：{contents:?}");
+    let c = &contents[0];
+    assert_eq!(c["uri"], serde_json::json!(uri));
+    assert_eq!(
+        c["mimeType"],
+        serde_json::json!("text/markdown"),
+        "mime_type 应为 text/markdown"
+    );
+    // 逐字节同源锚：direct backend 重取同 MemoryDto 重算 render_skill_md
+    let backend = DirectBackend::with_defaults(Arc::clone(&fx.lt));
+    let dto = backend.get(&id).await.unwrap().expect("播种行应在库");
+    assert_eq!(
+        c["text"],
+        serde_json::json!(render_skill_md(&dto)),
+        "resources/read 文本与 render_skill_md 逐字节相等（三通道同源）"
+    );
+}
+
+/// skills_supply=false：capabilities 不广告（discover 面无 resources 键、
+/// 无 skills 扩展键——企业自审场景客户端只见工具面）。
+#[tokio::test]
+async fn skills_supply_false_hides_capabilities() {
+    let fx = authed_fixture_supply("default", false);
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "server/discover",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rpc_message(resp).await;
+    let caps = msg["result"]["capabilities"]
+        .as_object()
+        .expect("discover result 应有 capabilities");
+    assert!(
+        !caps.contains_key("resources"),
+        "skills_supply=false 不得广告 resources：{caps:?}"
+    );
+    let caps_json = serde_json::to_string(caps).unwrap();
+    assert!(
+        !caps_json.contains("io.modelcontextprotocol/skills"),
+        "skills_supply=false 不得广告 skills 扩展：{caps_json}"
     );
 }

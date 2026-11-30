@@ -34,6 +34,7 @@ fn test_state(dir: &Path) -> AppState {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -1851,6 +1852,7 @@ fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -2578,6 +2580,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -3417,6 +3420,7 @@ async fn patch_and_status_guard_archived_atomically() {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -5744,6 +5748,7 @@ async fn search_graph_hits_wire_three_states() {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -5896,6 +5901,7 @@ async fn search_transcript_hits_wire_three_states() {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -6046,6 +6052,7 @@ async fn search_graph_hits_storage_error_fails_open() {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -6122,6 +6129,7 @@ fn rate_limited_app(
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

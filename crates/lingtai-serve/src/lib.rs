@@ -72,6 +72,8 @@ pub struct ServeConfig {
     /// transcripts 保留策略（`[transcripts]`，M83 spec 2026-11-28；整段
     /// 可缺省 = 缺省值——**硬默认启用**，R-M83-1 用户裁定）。
     pub transcripts: TranscriptsCfg,
+    /// MCP 面配置（`[mcp]`，M95 spec §3.3；整段可缺省 = 缺省值）。
+    pub mcp: McpCfg,
 }
 
 /// transcripts 保留策略配置（`[transcripts]`，M83，spec 2026-11-28）：
@@ -189,6 +191,22 @@ impl Default for WebhookCfg {
             backoff_base_secs: 10,
             backoff_cap_secs: 3600,
             disable_after_skips: 3,
+        }
+    }
+}
+
+/// MCP 面配置（`[mcp]`，M95 spec §3.3；整段可缺省 = 缺省值）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct McpCfg {
+    /// skills 供给开关：false 关闭 capabilities 广告（企业自审场景）。
+    pub skills_supply: bool,
+}
+
+impl Default for McpCfg {
+    fn default() -> Self {
+        Self {
+            skills_supply: true,
         }
     }
 }
@@ -1142,6 +1160,7 @@ impl Clone for AppState {
             mcp: MemServer {
                 backend: Arc::clone(&self.mcp.backend),
                 default_scope: self.mcp.default_scope.clone(),
+                skills_supply: self.mcp.skills_supply,
             },
             governance: self.governance.clone(),
             l0: self.l0.clone(),
@@ -1211,11 +1230,15 @@ pub fn build_router_with_identities(
     let mcp = {
         let backend = Arc::clone(&st.mcp.backend);
         let default_scope = st.mcp.default_scope.clone();
+        // M95：skills 供给开关随 MemServer 快照（bool Copy——闭包 move st
+        // 前先取值，与 backend/default_scope 两 clone 同法）
+        let skills_supply = st.mcp.skills_supply;
         StreamableHttpService::new(
             move || {
                 Ok(MemServer {
                     backend: Arc::clone(&backend),
                     default_scope: default_scope.clone(),
+                    skills_supply,
                 })
             },
             // M94-T1：rmcp 3.12 起缺省 allowed_hosts=[localhost,127.0.0.1,::1]
@@ -2306,6 +2329,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         mcp: MemServer {
             backend,
             default_scope,
+            skills_supply: cfg.mcp.skills_supply,
         },
         ldap: ldap_cfg,
         ldap_verifier,
@@ -3133,6 +3157,23 @@ mod tests {
 
     // ---- M5-T1：[search] 检索加权配置 ----
 
+    /// （M95，spec §3.3）`[mcp]` 节解析：段缺失 = 缺省 `skills_supply: true`
+    /// （零漂移——既有部署无此节照常供给）；显式 `false` 生效（企业自审
+    /// 场景关 capabilities 广告）。
+    #[test]
+    fn config_mcp_skills_supply_defaults_true_and_overridable() {
+        assert!(ServeConfig::default().mcp.skills_supply, "缺省 true");
+        // 段缺失 → 缺省（serde(default)，与既有段语义一致）
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert!(cfg.mcp.skills_supply, "段缺失 → 缺省 true（零漂移）");
+        // 显式 false 生效
+        let cfg = parse_cfg("[mcp]\nskills_supply = false\n");
+        assert!(!cfg.mcp.skills_supply, "显式 false 生效（企业自审）");
+        // 显式 true 同缺省
+        let cfg = parse_cfg("[mcp]\nskills_supply = true\n");
+        assert!(cfg.mcp.skills_supply);
+    }
+
     /// 缺省 = 校准落定 0.1/0/τ30（M12，spec §12.8-1 矩阵 + 冻结验收的
     /// 联合约束：eval 最优 0/0 与冻结 accept-m5 §1 冲突——该段断言
     /// 「缺省 recency 加权在位」（启动日志 `search weighting enabled` +
@@ -3922,6 +3963,7 @@ model = "vlm"
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
+                    skills_supply: true,
                 },
                 ldap: None,
                 ldap_verifier: None,

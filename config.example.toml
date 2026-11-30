@@ -480,3 +480,11 @@ keep = 24
 # [transcripts]
 # retention_days = 30  # 保留天数；0 = 显式关闭（永续旧行为）
 # interval_secs = 3600 # 清理循环间隔（秒；钳 ≥60）
+
+# MCP 面配置（M95，整段可选——冻结契约：本文件零新增生效键，只注释示例）：
+# skills 供给面（MCP 2026-07-28 SEP-2640 skills 扩展）——active procedural
+# 记忆投影为 skills/resources 面供 Claude Code 等客户端发现加载。
+# [mcp]
+# skills_supply = true   # 缺省 true（全量投影，零漂移）；false = 关闭
+#                        #   skills/resources capability 广告（企业自审
+#                        #   场景的来源管控潮——客户端只见工具面）。

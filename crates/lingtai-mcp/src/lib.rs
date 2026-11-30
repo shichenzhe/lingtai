@@ -22,8 +22,11 @@ use rmcp::handler::server::common::{AsRequestContext, FromContextPart};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ProtocolVersion,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, ErrorData, GetSkillRequestParams, GetSkillResult,
+    Implementation, ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource,
+    SkillResources,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
@@ -925,6 +928,69 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
     Ok(())
 }
 
+// ---- M95（spec 2026-11-30 §3.1-3.2）：skills 供给面——SEP-2640 skills/list
+// + skills/get + resources 读承载 SKILL.md。与 M92 gen 落盘 / skill_read
+// 工具构成**第三消费通道**，渲染单源 [`render_skill_md`] 逐字节同源。 ----
+
+/// （M95）skills 供给面客户端上限（Claude Code 每 server 100 skills）。
+const SKILL_SUPPLY_MAX: usize = 100;
+/// （M95）SKILL.md 单文件字节上限（客户端扫描上限 100KB；超限跳过供给）。
+const SKILL_MD_MAX_BYTES: usize = 100 * 1024;
+
+/// （M95）skill URI（单源——list_skills/get_skill/list_resources/
+/// read_resource 四方法与测试同构）：`skill://lingtai-<id>/SKILL.md`。
+fn skill_uri(id: &str) -> String {
+    format!("skill://lingtai-{id}/SKILL.md")
+}
+
+impl MemServer {
+    /// （M95）供给查询：backend.list_skills 全量（active procedural，
+    /// offset=0）→ TTL 二次门（skill_row_expired，与 skill_read 同口径
+    /// ——rest 面中继不保证 exclude_expired）→ `modified_at` 降序
+    /// （String RFC3339 统一 UTC 定长形态下字典序即时间序——core
+    /// now_rfc3339 固定 9 位纳秒，同款注释在 sqlite.rs）→ 超
+    /// [`SKILL_SUPPLY_MAX`] 钳最新（warn）→ `render_skill_md` 产出（与
+    /// gen 落盘/skill_read 逐字节同源）→ 超 [`SKILL_MD_MAX_BYTES`] 跳过
+    /// （warn）。scope 由调用方钳制后传入（None = 无过滤全库）。
+    async fn supply_skills(&self, scope: Option<&str>) -> anyhow::Result<Vec<(MemoryDto, String)>> {
+        let mems = self.backend.list_skills(scope, 200).await?;
+        let mut mems: Vec<_> = mems.into_iter().filter(|m| !skill_row_expired(m)).collect();
+        mems.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+        if mems.len() > SKILL_SUPPLY_MAX {
+            tracing::warn!(
+                total = mems.len(),
+                cap = SKILL_SUPPLY_MAX,
+                "skills 供给面超上限：钳最新"
+            );
+            mems.truncate(SKILL_SUPPLY_MAX);
+        }
+        let mut out = Vec::with_capacity(mems.len());
+        for m in mems {
+            let md = render_skill_md(&m);
+            if md.len() > SKILL_MD_MAX_BYTES {
+                tracing::warn!(memory_id = %m.id, bytes = md.len(), "SKILL.md 超字节上限：跳过供给");
+                continue;
+            }
+            out.push((m, md));
+        }
+        Ok(out)
+    }
+
+    /// （M95）RequestContext 上的身份提取——与既有 `FromContextPart
+    /// for IdentityPart`（:733-743）提取链逐字节同构（RequestContext
+    /// .extensions: Extensions，service.rs:1281 实证），只是入口从
+    /// ToolCallContext 换成裸 RequestContext。
+    fn identity_from_request(context: &RequestContext<RoleServer>) -> IdentityPart {
+        IdentityPart(
+            context
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|p| p.extensions.get::<MemIdentity>())
+                .cloned(),
+        )
+    }
+}
+
 /// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（M31 起含
 /// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
 /// mem_feedback；M92 起含 skill 投影两件 skill_list/skill_read——R-M92-2
@@ -933,6 +999,9 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
+    /// （M95）skills 供给开关——`true` 广告 skills/resources capability 并
+    /// 供给 skills 面；`false` 关闭（企业自审场景）。缺省 `true`（全量投影）。
+    pub skills_supply: bool,
 }
 
 impl MemServer {
@@ -943,6 +1012,7 @@ impl MemServer {
         Self {
             backend,
             default_scope: default_scope.into(),
+            skills_supply: true,
         }
     }
 
@@ -1523,16 +1593,195 @@ impl ServerHandler for MemServer {
 
     // M94-T1：rmcp 3.12 起 get_info 返回 ServerConfig（=InitializeResult
     // 别名；ServerInfo 已 deprecated）——wire 形状不变（同结构同字段）。
+    // M95：skills_supply=true 时条件广告 skills（SEP-2640 扩展键）+
+    // resources（skills 寄生 resources——rmcp capabilities.rs 文档：须同时
+    // enable_resources 并经 resources/read 承载 SKILL.md）+ list_changed
+    // （supported_by 对 resourcesListChanged 的放行门，T3 订阅点亮依赖）；
+    // false 恒 tools 单面（企业自审零漂移形态 = M94 现状）。
     fn get_info(&self) -> ServerConfig {
         // Implementation 3.12 起 #[non_exhaustive]（外部 crate 禁 struct
         // 字面量）→ 构造走 new(name, version)（title/description/icons/
-        // website_url 恒 None，与 0.6.4 字面量同形零漂移）。
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("lingtai", env!("CARGO_PKG_VERSION")),
-        )
+        // website_url 恒 None，与 0.6.4 字面量同形零漂移）。builder 类型态
+        // 使 if/else 分支泛型不同——两分支各自 build 成 ServerCapabilities
+        // 具体类型再合流。
+        let caps = if self.skills_supply {
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_resources_list_changed()
+                .enable_skills()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerConfig::new(caps).with_server_info(Implementation::new(
+            "lingtai",
+            env!("CARGO_PKG_VERSION"),
+        ))
         .with_instructions(
             "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).",
         )
+    }
+
+    // ---- M95：skills 供给面四方法（rmcp ServerHandler SEP-2640 + resources
+    // 读承载）。scope 钳制走 M76 双径（skill_list 工具同款语义，spec §3.2
+    // 「可见性语义与 skill_list 工具一致」）：非超管 → resolve_scope 单点
+    // （缺省回填本人库）；超管/无身份 → None 透传（无过滤全库）。brief 草
+    // 案的无条件 resolve_scope(None) 在超管臂会滤到 default_scope（与
+    // skill_list 工具的「超管=无过滤全库」相悖，也与本文件 wire 测试清单
+    // 「admin Bearer 见全域」矛盾）——按 spec/测试清单/M92 先例三源对齐的
+    // 双径形态落（差异已记 task 报告）。
+
+    /// （M95）`skills/list`：active procedural 全量投影（supply_skills 单点
+    /// 钳制），每条一个 Skill 条目（frontmatter 与 M92 skill_list 工具
+    /// name+description 同源；resources[0] = SKILL.md 字节 + sha256 digest
+    /// ——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Some(
+                resolve_scope(None, &self.default_scope, &identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            )
+        } else {
+            None
+        };
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let skills = supply
+            .into_iter()
+            .map(|(m, md)| {
+                let uri = skill_uri(&m.id);
+                Skill::new(
+                    uri.clone(),
+                    SkillFrontmatter::new(format!("lingtai-{}", m.id), skill_description(&m)),
+                    SkillResources::Files(vec![SkillResource::from_bytes(uri, md.as_bytes())]),
+                )
+            })
+            .collect();
+        Ok(ListSkillsResult::with_all_items(skills))
+    }
+
+    /// （M95）`skills/get`：单条 skill 条目。uri 形态
+    /// `skill://lingtai-<id>/SKILL.md` → skill_name_to_id 复用（M92 防御
+    /// 反解：空/路径分隔符/../非 [a-z0-9] → invalid_params）；不在供给面
+    /// （不在场 / 非本人库——不区分不泄漏在场性）→ invalid_params（rmcp
+    /// get_skill 缺省即 -32602 语义）。
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Some(
+                resolve_scope(None, &self.default_scope, &identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            )
+        } else {
+            None
+        };
+        let name = request
+            .uri
+            .strip_prefix("skill://")
+            .and_then(|s| s.strip_suffix("/SKILL.md"))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("非 skill URI：{}", request.uri), None)
+            })?;
+        let id = skill_name_to_id(name)?;
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let (m, md) = supply
+            .into_iter()
+            .find(|(m, _)| m.id == id)
+            .ok_or_else(|| ErrorData::invalid_params(format!("skill 不在供给面：{name}"), None))?;
+        let uri = skill_uri(&m.id);
+        Ok(GetSkillResult::new(Skill::new(
+            uri.clone(),
+            SkillFrontmatter::new(name.to_string(), skill_description(&m)),
+            SkillResources::Files(vec![SkillResource::from_bytes(uri, md.as_bytes())]),
+        )))
+    }
+
+    /// （M95）`resources/list`：与 list_skills 同源同钳制（supply_skills 单
+    /// 点）——每 skill 一行 SKILL.md Resource（description = headline 同源；
+    /// rmcp Resource #[non_exhaustive] 禁 struct 字面量 → new+builder，
+    /// brief 草案的列举形态按 3.12 实际定义适配）。
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Some(
+                resolve_scope(None, &self.default_scope, &identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            )
+        } else {
+            None
+        };
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let items = supply
+            .into_iter()
+            .map(|(m, md)| {
+                Resource::new(skill_uri(&m.id), format!("lingtai-{}", m.id))
+                    .with_description(skill_headline(&m))
+                    .with_mime_type("text/markdown")
+                    .with_size(md.len() as u64)
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(items))
+    }
+
+    /// （M95）`resources/read`：SKILL.md 字节直读（mime_type=text/markdown）
+    /// ——与 gen 落盘/skill_read 逐字节同源（render_skill_md 单源）。
+    /// 老代际 peer 的 resultType/cache 剥除由框架承担（M94 已实证）。
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        let scope = if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Some(
+                resolve_scope(None, &self.default_scope, &identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            )
+        } else {
+            None
+        };
+        let name = request
+            .uri
+            .strip_prefix("skill://")
+            .and_then(|s| s.strip_suffix("/SKILL.md"))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("非 skill URI：{}", request.uri), None)
+            })?;
+        let id = skill_name_to_id(name)?;
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let (_, md) = supply
+            .into_iter()
+            .find(|(m, _)| m.id == id)
+            .ok_or_else(|| ErrorData::invalid_params(format!("skill 不在供给面：{name}"), None))?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(md, request.uri).with_mime_type("text/markdown"),
+        ])
+        .into())
     }
 
     // M94-T2：双代际协议广告——2026-07-28（新代际：stateless/inline

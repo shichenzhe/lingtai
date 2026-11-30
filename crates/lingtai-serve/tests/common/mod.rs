@@ -48,6 +48,7 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -114,6 +115,7 @@ pub(crate) fn ldap_verifier_test_app_with(
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: Some(ldap),
         ldap_verifier: Some(verifier),

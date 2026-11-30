@@ -541,6 +541,7 @@ mod tests {
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),
+                    skills_supply: true,
                 },
                 ldap: Some(LdapCfg {
                     url: "ldap://ldap.example.com:389".into(),
