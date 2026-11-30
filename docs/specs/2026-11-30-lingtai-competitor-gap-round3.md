@@ -1,0 +1,75 @@
+# 灵台竞品差距第三轮 backlog（2026-11-30）
+
+**性质**：第二轮（2026-11-28，全收口）与 M93 跟进池清偿之后的增量轮。三路并行调研（记忆平台组增量 / 编码器原生组增量 / 新玩家+盲区维度），窗口重点 2026-11-15~11-30（路 3 盲区维度放宽至 09 起）。全部一手来源（官方 changelog/releases/blog/定价页/arXiv/AML 归档页解析）。
+
+**本轮两条主线判断**：
+1. **竞品自托管/开源面系统性收缩**（Zep 11-04 物理删除社区版代码+MCP server 示例、Honcho 双仓 404〔11-30 实测〕、Letta 开源端停滞、Mem0 开源仓仅安全修复）——灵台「Rust 单二进制+install 五 target+真自托管」的差异化空间被竞品主动让出，**机会面大于差距面**。
+2. **记忆安全/信任分级产品化起势**（A5 域升级证据三处同窗：Basic Memory trusted/locked+宿主验证解锁+受信笔记直通 MCP skills;Zep 治理面收费化;Bilinc 以 verifiable/versioned memory 登顶 DolphinBench 第三方复跑）。
+
+---
+
+## 一、防误报复核剔除（勿重复立项）
+
+- **HA/多副本拓扑（伪差距）**：业界自托管参赛系统清一色单实例 SQLite/单机 PG（AML 全榜一手观察）;托管三家 HA 黑盒无一手数据。灵台 PG 单写者+SQLite 与自托管全同构。
+- **MemoryDojo/MOSAIC**：空模板/查无——不存在，勿入。
+- **RAW-RAG/Cordmem/plain-memory/MemTrace**：工程派生件无独立思想（其引用的 ReFind 论文〔原始日志直搜对抗结构化记忆〕值得记档——灵台原始轮直灌路线外部互证 +1）。
+- 已覆盖确认：Zep bi-temporal（10-29 博客）、Cognee 团队规则/PII、Mem0 Temporal Search、编码器八家窗内「memory」条目全为 RAM/泄漏/修复类工程项。
+- 在飞（M91）不计：transcript 段级检索/会话排序/时间标注/窗口打包/框架标签/蒸馏三臂。
+- 治理债已清（M93）：图邻域 TTL/UI TTL/v21 自愈/夹具等。
+
+## 二、真差距总表
+
+### A 档：能力升级（零件多、快兑现）
+
+| # | 项 | 实质 | 来源/证据 | 复核 |
+|---|---|---|---|---|
+| A1 | **Skills-over-MCP 供给面** | 灵台 skill 产物（gen skill-md/M92 skill_read 工具）升级为**经 MCP skills 面分发**（Claude Code 2.1.332 `server:skill` beta〔11-24〕/ OpenCode MCP skills 逐项批准〔11-29〕/ MCP 官方 Agent Skills 文档页/Zep Agent Skills 收费卡位）。M92 是工具形态，非 skills 供给形态——升级而非补课 | 路 2+路 1 交叉，五处同向 | ✅ 代码库核实形态差异 |
+| A2 | **prospective memory（到期触发记忆）** | `trigger_at` 类记忆+到期事件（经 webhook/调度投递）——记忆层品类**真空**（Mem0/Zep/Supermemory 无 reminder 面;完整形态只在个人 agent 品类 talorys）。灵台基础设施全在：TTL 调度、webhook 投递（M64/M72）、审批面 | 路 3 B4 | ✅ `trigger_at/remind` 零命中 |
+| A3 | **决策记忆生命周期（rejected 标记）** | 被否决方案再次命中时标注/告警（deja-vu `promote --state rejected`，Trendshift 日榜 #1）——deprecate+feedback 信号低改造成;对应 AML textual D 列（Memory Governance）得分项 | 路 3 A2 | ✅ 状态机无 rejected |
+| A4 | **记忆信任分级产品面**（上轮 A5 升级） | untrusted 标记位（M86）之上做显式信任分级（trusted/locked/宿主验证解锁）+ 投毒检测落 conflicts 审阅队列（M86 A3 已建）。业界从基准讨论走向产品面（Basic Memory 11-26/27;E²-Mem 检索面 redaction 互补形态） | 路 1+路 3 | ✅ untrusted 单级在 |
+
+### B 档：评测面（治理能力变现）
+
+| # | 项 | 实质 | 证据 |
+|---|---|---|---|
+| B1 | **StaleBench + HEAMS 双参评** | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
+| B2 | **DolphinBench 第三方复跑**（上轮 B1 升级） | Bilinc 范式（官方 harness+全量评分文件+sha256 封印+verify.py 自发布，443/600@$55.61 超 Mem0 自报）——不经主办方出公信读数;任务完成制+成本 Pareto 与现有口径互补 | 路 1 |
+| B3 | **AML Cycle 3 效度跟踪**（决策情报） | Cycle 2 效度缺陷曝光（Issue #30/31/32：前十名次统计不可区分〔分差 1.27<1 SE〕、H1 与 Overall 相关 −0.75 疑奖励空检索、noisy 条件无效）——**高召回+治理型系统在 H1 结构性吃亏**;Cycle 3 未开放未预告（11-30 实测）。跟踪契约修复再定投入 | 路 1 |
+
+### C 档：检索算法（攻 AML B 列多跳短板）
+
+| # | 项 | 实质 | 证据 |
+|---|---|---|---|
+| C1 | **检索面互补性选择** | 查询重建残差作「尚未覆盖信息」代理做增量选段（PaiMem AML #4，Evidence Recall@100 91.5→97.2）——插在 rerank 之后、窗口打包之前;MMR 之外的残差代理法 | 路 3 A1 |
+| C2 | 同分 newest-first（参考记档） | 被覆盖旧值永不压过新值的廉价排序修复（uuyz AML #6）——灵台 recency_boost 部分覆盖，与 bi-temporal 隐身互补 | 路 3 A1 |
+
+### D 档：叙事/文档（写作成本极低）
+
+| # | 项 | 实质 |
+|---|---|---|
+| D1 | 成本/延迟同口径表 | p50/p95 检索延迟+每千次检索 token/本地算力成本入 docs/testing.md——对照 Supermemory 187ms/$5 per 1M、Mem0 +1ms;**托管三家给不出自托管口径** |
+| D2 | 中文能力显性化 | tantivy+jieba+bge-m3 的 CJK 一等公民处理写成卖点+中文读数——美系三家零声明的空位;中国生态（AML 榜）CJK trigram/bigram 是标配动作 |
+| D3 | 拓扑声明 | 「单写者=一致性边界」架构声明（对照业界 HA 黑盒） |
+
+### E 档：中期工程
+
+| # | 项 | 实质 | 备注 |
+|---|---|---|---|
+| E1 | **MCP 协议代际升级** | 2026-07-28 版：stateless/`server/discover`/MRTR/`subscriptions/listen`/Deprecate Roots·Sampling·Logging;客户端已 newest-first 探测（OpenCode 11-23）。`subscriptions/listen` 与灵台 webhook/事件回放同构——一次升级打通「事件订阅+技能供给」两面 | rmcp 0.6 现状;实施前核上游对 2026-07-28 支持度 |
+| E2 | **Coding 记忆赛道适配** | AML Coding 组 1.8B tokens/300 实例成本届最大赛道，灵台零对标;PDF/回注/sources 管线离「工程经验记忆」只差 benchmark 适配层 | InsightMem 63.33% 可参照 |
+
+## 三、记档不立项（机会面，放大既有优势）
+
+- **开源收缩趋势**：Zep/Honcho/Letta/Mem0 四实证——README/发布叙事的一等素材。
+- **企业定制来源管控潮**（Copilot `strictPluginOnlyCustomization`/Claude Code `managed-mcp.json`）：自托管中立+企业自审的差异化;同时给 C3（Registry 收录）补了「不做就被 marketplace 挡在外」的升级理由。
+- **Cursor Live Apps 深度绑定**（11-05）：中立可迁移最新论据（HF Funes 以「记忆是数据集」抢跑迁移所有权叙事——灵台 export/import 闭环对位）。
+- **Cognee LLM-free 降本路线**（GLiNER+pplx-embed-0.6b CPU 全管线）：dream 提取 pass 降本远期参照。
+- **MCP 事件驱动自动化**（OpenCode Automations/Devin Bots/Copilot Automations）：与 E1 同收割，不单独立项。
+- **bm_man 工具手册页**+统一 refusal 语义：低severity DX 参考。
+- **经验记忆类型**（LMC-5 E 坐标 agent 自述教训）：Dream 蒸馏加一类产物的远期参考——待 A2 prospective 落地后一并考虑类型学扩展。
+
+## 四、领取建议（供裁定）
+
+1. **第一梯队候选**：A1（Skills-over-MCP——生态窗口正开，五处同向证据，skill 通道天然延伸）+ B1（StaleBench/HEAMS——治理面变现最短路径，且 StaleBench 结论免费背书 M91）。
+2. **次优**：A2（prospective——无人区+基础设施全在）或 D1+D2+D3 打包（纯文档一轮收口）。
+3. **依赖前置**：E1 待 rmcp 上游;E2 待 B 系评测管线验证;C1 建议等 M91 三臂读数后再定（排序面改造有交互）。
