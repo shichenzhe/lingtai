@@ -577,6 +577,9 @@ async fn replay_audits_webhook_replayed_event() {
 /// [`StoreBackend::list_events_since`] 同一游标原语的 REST 形态（rest
 /// 网关订阅 listen 的数据源）。锁：ASC 升序 + after 增量 + limit 钳制
 /// + next 批末锚 + payload 元数据透传 + 未鉴权 401 负面。
+///
+/// Minor-3：库播种 505 行（> 钳上限 500）——上限钳只有行数超限才可辨
+/// （3 行库上 len==3 在钳/无钳下同过，断言空洞）。
 #[tokio::test]
 async fn events_cursor_read_after_limit_clamp_and_auth_gate() {
     let dir = DataDir::new();
@@ -587,34 +590,56 @@ async fn events_cursor_read_after_limit_clamp_and_auth_gate() {
         .append_event(&NewEvent {
             kind: "memory.edit_applied".into(),
             actor: "gate".into(),
-            payload: serde_json::json!({ "memory_id": "m1", "reason": "auto:test" }),
+            payload: serde_json::json!({
+                "proposal_id": "01PROPPROPPROPPROPPROPPROP",
+                "target_id": "m1",
+                "actor": "gate",
+            }),
         })
         .await
         .unwrap();
-    let c = append_history(&lt, 2).await;
+    // 再播 503 行 filler（总 505 > 500——上限钳可辨；单调 ULID 保证升序）
+    for i in 0..503u32 {
+        lt.store
+            .append_event(&NewEvent {
+                kind: "memories.approved".into(),
+                actor: "dream".into(),
+                payload: serde_json::json!({ "n": i }),
+            })
+            .await
+            .unwrap();
+    }
+    // 期望序号取自 store 直读（测试自证基准——与端点同原语非同代码）
+    let all = lt.store.list_events_since("", 1000).await.unwrap();
+    assert_eq!(all.len(), 505, "播种总量自检");
+    let tail = all.last().map(|e| e.id.clone()).unwrap();
 
     // 未鉴权 → 401（authed 恒可读的负向面——payload 为元数据非正文，
     // 但事件流本身仍不过未鉴权门）
     let resp = req(&app, "GET", "/api/events", &[], "").await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 缺省（limit 缺省 100 钳内）：全量 3 条 ASC，next = 末位 id
+    // 缺省（limit 缺省 100）：恰前 100 条 ASC，next = 第 100 条 id
     let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
     let evs = v["events"].as_array().expect("events 数组");
-    assert_eq!(evs.len(), 3, "缺省全量：{v}");
+    assert_eq!(evs.len(), 100, "缺省 limit 100：{v}");
     assert_eq!(evs[0]["id"], serde_json::json!(a), "ASC 升序");
     assert_eq!(evs[0]["kind"], serde_json::json!("memories.approved"));
     assert_eq!(evs[0]["actor"], serde_json::json!("dream"));
     assert_eq!(
-        evs[1]["payload"]["memory_id"],
+        evs[1]["payload"]["target_id"],
         serde_json::json!("m1"),
         "payload 元数据透传"
     );
-    assert_eq!(v["next"], serde_json::json!(c), "next = 末位 id");
+    assert_eq!(
+        v["next"],
+        serde_json::json!(all[99].id),
+        "next = 批末（第 100 条）id"
+    );
 
-    // after=<a>&limit=2：增量 2 条（b,c），next = c
+    // after=<a>&limit=2：增量 2 条（b 与其后），next = 批末 id
     let resp = bearer(
         &app,
         BOOTSTRAP,
@@ -628,8 +653,8 @@ async fn events_cursor_read_after_limit_clamp_and_auth_gate() {
     let evs = v["events"].as_array().expect("events 数组");
     assert_eq!(evs.len(), 2, "after 增量恰 2 条：{v}");
     assert_eq!(evs[0]["id"], serde_json::json!(b));
-    assert_eq!(evs[1]["id"], serde_json::json!(c));
-    assert_eq!(v["next"], serde_json::json!(c));
+    assert_eq!(evs[1]["id"], serde_json::json!(all[2].id));
+    assert_eq!(v["next"], serde_json::json!(all[2].id));
 
     // limit=0 钳 [1,500] 下限 → 1：恰 1 条
     let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events?limit=0", "").await;
@@ -641,13 +666,17 @@ async fn events_cursor_read_after_limit_clamp_and_auth_gate() {
         "limit=0 钳 1：{v}"
     );
 
-    // limit=999 → 钳 500：本库仅 3 条全量照回（上限不裁剪存量）
+    // limit=999 → 钳 500：库 505 行实回恰 500 条（真上限钳——行数超限
+    // 才可辨），next = 第 500 条 id（非全量尾）
     let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events?limit=999", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
-    assert_eq!(
-        v["events"].as_array().expect("events 数组").len(),
-        3,
-        "limit=999 钳 500（3 条全量照回）：{v}"
+    let evs = v["events"].as_array().expect("events 数组");
+    assert_eq!(evs.len(), 500, "limit=999 钳 500（库 505 行实回 500）：{v}");
+    assert_eq!(evs[499]["id"], serde_json::json!(all[499].id));
+    assert_ne!(
+        v["next"],
+        serde_json::json!(tail),
+        "next 停在第 500 条（存量未截断完）"
     );
 }

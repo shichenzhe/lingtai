@@ -958,6 +958,34 @@ fn skill_uri(id: &str) -> String {
     format!("skill://lingtai-{id}/SKILL.md")
 }
 
+/// （M95-T3，R-M95-T3-1）事件 payload 的记忆 id 提取面：`memory_id` ∪
+/// `target_id` ∪ `memory_ids[]`（复数数组逐个）——四 supply-relevant kind
+/// 的真实 payload 键域全覆盖（键域以 core 落库点为准，宽容提取：缺键
+/// 跳过、非串值不取）：
+/// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 四管道
+///   自动批准，core lib.rs:810 族 / encode.rs:588）
+/// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
+///   （rewrite 联动软失效批量，core lib.rs:1093——数组形状唯一来源）
+/// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,
+///   target_id, actor}`（M51 提案批准单点 core lib.rs:706/715——target
+///   = 被改/被弃记忆行）
+///
+/// 单事件多 id（invalidated 批量）→ 多个 URI；同 URI 重复由调用方去重
+/// （accepted 集命中判定天然幂等，通知帧量由 Minor-5 批收集控制）。
+fn event_memory_ids(payload: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(id) = payload.get("memory_id").and_then(|v| v.as_str()) {
+        out.push(id.to_string());
+    }
+    if let Some(id) = payload.get("target_id").and_then(|v| v.as_str()) {
+        out.push(id.to_string());
+    }
+    if let Some(ids) = payload.get("memory_ids").and_then(|v| v.as_array()) {
+        out.extend(ids.iter().filter_map(|v| v.as_str()).map(str::to_string));
+    }
+    out
+}
+
 impl MemServer {
     /// （M95）供给查询：backend.list_skills 最新 200 窗口内全量（active
     /// procedural，offset=0；实取 limit 200——配合后端 ORDER BY
@@ -1806,11 +1834,14 @@ impl ServerHandler for MemServer {
 
     /// （M95-T3）subscriptions/listen 事件循环：每 1s `list_events_since`
     /// 游标增量拉取，supply-relevant kind 命中 → `notify_resource_list_
-    /// changed`；accepted filter 含 resourceSubscriptions 时按 payload
-    /// memory_id ↔ skill URI 映射推 `notify_resource_updated`（M94 缺省
-    /// 「等 cancelled」的兑现点替换）。退出 = `context.cancelled()`（
-    /// select! 臂；客户端断连时 tower 层取消 request ct / drop 本
-    /// future——DropGuard 收尾，两路同收敛）。
+    /// changed`；accepted filter 含 resourceSubscriptions 时按事件
+    /// payload 记忆 id（提取面见 [`event_memory_ids`]——R-M95-T3-1 三键
+    /// 域）↔ skill URI 映射推 `notify_resource_updated`（M94 缺省「等
+    /// cancelled」的兑现点替换）。批内通知序 = list_changed 先于
+    /// resource_updated（Minor-5：新批准+已订阅 URI 场景客户端先见列表
+    /// 变化再见内容更新）。退出 = `context.cancelled()`（select! 臂；
+    /// 客户端断连时 tower 层取消 request ct / drop 本 future——
+    /// DropGuard 收尾，两路同收敛）。
     ///
     /// 与 brief 草案的出入（记档）：
     /// ① **游标锚定翻页到尾**——草案 `list_events_since(None, 1)` 取
@@ -1835,8 +1866,13 @@ impl ServerHandler for MemServer {
                 .list_events_since(cursor.as_deref(), ANCHOR_PAGE)
                 .await
             {
+                // 缺省法 Err → cursor 恒 None（全量历史首批；Minor-2：warn
+                // 对齐轮询圈——退化语义非静默）
+                Err(e) => {
+                    tracing::warn!(error = %e, "订阅游标锚定读失败：退化为首批全量");
+                    break;
+                }
                 Ok(evs) => evs,
-                Err(_) => break, // 缺省法 Err → cursor 恒 None（全量历史首批）
             };
             if let Some(last) = evs.last() {
                 cursor = Some(last.id.clone());
@@ -1845,13 +1881,14 @@ impl ServerHandler for MemServer {
                 break;
             }
         }
-        // accepted filter 的 per-URI 订阅集（ack 时刻固定——rmcp establish
-        // 单次协商；sink 侧按同集闸门双保险一致）。clone 出循环外持有。
-        let uri_subscribed: Vec<String> = context
-            .accepted()
-            .resource_subscriptions
-            .clone()
-            .unwrap_or_default();
+        // accepted filter 两个承诺面（ack 时刻固定——rmcp establish 单次
+        // 协商；sink 侧按同集闸门双保险一致）。clone 出循环外持有；
+        // list_changed 承诺位用于 Minor-4 预闸（per-URI-only 订阅者不产
+        // 注定失败的帧与 warn）。
+        let accepted = context.accepted();
+        let uri_subscribed: Vec<String> =
+            accepted.resource_subscriptions.clone().unwrap_or_default();
+        let list_changed_promised = accepted.resources_list_changed == Some(true);
         loop {
             tokio::select! {
                 () = context.cancelled() => return Ok(()),
@@ -1867,7 +1904,11 @@ impl ServerHandler for MemServer {
                             continue;
                         }
                     };
+                    // 批内双收集（Minor-5）：list_changed 先于 resource_updated
+                    // 发出——新批准+已订阅 URI 场景客户端先见列表变化再见
+                    // 内容更新；updated 去重防同批多事件重复帧。
                     let mut list_changed = false;
+                    let mut updated: Vec<String> = Vec::new();
                     for ev in &evs {
                         // supply-relevant kind（M30/M51 事件面四类——三个
                         // core 常量 + core 私有 INVALIDATE_EVENT_KIND 同串
@@ -1881,22 +1922,13 @@ impl ServerHandler for MemServer {
                         ) {
                             list_changed = true;
                         }
-                        // resourceSubscriptions：payload.memory_id ↔
-                        // skill://lingtai-<id>/SKILL.md（skill_uri 单点）
-                        if let Some(mid) = ev.payload.get("memory_id").and_then(|v| v.as_str()) {
-                            let uri = skill_uri(mid);
-                            if uri_subscribed.contains(&uri) {
-                                // 通知发送失败（闸门拒绝/断流）→ log 后继续
-                                // 循环、游标照推——订阅是 advisory 面无投递
-                                // 保证（与 webhook 的重试语义有意分径：断流
-                                // 由 cancelled 臂/断连 drop 收敛，重订阅重置
-                                // 游标，漏推无累积）。
-                                if let Err(e) =
-                                    context.sink().notify_resource_updated(uri).await
-                                {
-                                    tracing::warn!(error = %e, event = %ev.id,
-                                        "resource_updated 推送失败：本条跳过");
-                                }
+                        // resourceSubscriptions：payload 记忆 id（三键域提取
+                        // 面——R-M95-T3-1）↔ skill://lingtai-<id>/SKILL.md
+                        // （skill_uri 单点）
+                        for mid in event_memory_ids(&ev.payload) {
+                            let uri = skill_uri(&mid);
+                            if uri_subscribed.contains(&uri) && !updated.contains(&uri) {
+                                updated.push(uri);
                             }
                         }
                         // 游标推进逐事件（批末 = 循环末位 id——webhook_sched
@@ -1904,9 +1936,21 @@ impl ServerHandler for MemServer {
                         // webhook 投递面同款）。
                         cursor = Some(ev.id.clone());
                     }
-                    if list_changed {
+                    // 通知发送失败（闸门拒绝/断流）→ log 后继续循环、游标
+                    // 照推——订阅是 advisory 面无投递保证（与 webhook 的
+                    // 重试语义有意分径：断流由 cancelled 臂/断连 drop 收
+                    // 敛，重订阅重置游标，漏推无累积）。Minor-4：未承诺
+                    // resourcesListChanged 的订阅（per-URI-only）预闸跳过
+                    // ——sink 必拒（NotificationNotAccepted），省帧省 warn。
+                    if list_changed && list_changed_promised {
                         if let Err(e) = context.sink().notify_resource_list_changed().await {
                             tracing::warn!(error = %e, "resource_list_changed 推送失败：本跳跳过");
+                        }
+                    }
+                    for uri in &updated {
+                        if let Err(e) = context.sink().notify_resource_updated(uri).await {
+                            tracing::warn!(error = %e, uri = %uri,
+                                "resource_updated 推送失败：本条跳过");
                         }
                     }
                 }

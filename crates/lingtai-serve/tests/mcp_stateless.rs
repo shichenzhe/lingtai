@@ -1232,8 +1232,8 @@ async fn subscription_receives_resources_list_changed_on_memory_change() {
     )
     .expect("ack 应携 subscriptionId");
     // ③ 直插 supply-relevant 事件（memories.approved——M95 kind 集
-    //    四类之一；payload memory_id/pipeline 元数据与 dream 管道同形）
-    //    + 等通知（≤3 轮——见上尾锚竞态注）
+    //    四类之一；payload 对齐 core 落库真实形状 {memory_id, pipeline,
+    //    reason}——encode.rs:588）+ 等通知（≤3 轮——见上尾锚竞态注）
     let mid = seed_row(
         &fx.lt,
         MemoryType::Procedural,
@@ -1248,7 +1248,11 @@ async fn subscription_receives_resources_list_changed_on_memory_change() {
             .append_event(NewEvent {
                 kind: lingtai_core::APPROVED_EVENT_KIND.into(),
                 actor: "dream".into(),
-                payload: serde_json::json!({ "memory_id": mid, "pipeline": "encode" }),
+                payload: serde_json::json!({
+                    "memory_id": mid,
+                    "pipeline": "encode",
+                    "reason": "auto: encode",
+                }),
             })
             .await
             .unwrap();
@@ -1333,14 +1337,20 @@ async fn subscription_per_uri_receives_resource_updated() {
     )
     .expect("ack 应携 subscriptionId");
     // 同 id 的 memory.edit_applied 事件 → resource_updated 命中
-    // （≤3 轮尾锚竞态自愈，同上一臂）
+    // （≤3 轮尾锚竞态自愈，同上一臂）。payload 对齐 core 落库真实形状
+    // {proposal_id, target_id, actor}（core lib.rs:706）——R-M95-T3-1：
+    // 提取面吃 target_id，虚构 {memory_id} 会与真实键域相悖
     let mut notified = String::new();
     for _ in 0..3 {
         fx.lt
             .append_event(NewEvent {
                 kind: lingtai_core::EVENT_MEMORY_EDIT_APPLIED.into(),
                 actor: "gate".into(),
-                payload: serde_json::json!({ "memory_id": mid }),
+                payload: serde_json::json!({
+                    "proposal_id": "01PROPPROPPROPPROPPROPPROP",
+                    "target_id": mid,
+                    "actor": "gate",
+                }),
             })
             .await
             .unwrap();
@@ -1358,7 +1368,7 @@ async fn subscription_per_uri_receives_resource_updated() {
     }
     assert!(
         notified.contains("notifications/resources/updated"),
-        "订阅流应收到 resources/updated（memory_id↔skill URI 映射）"
+        "订阅流应收到 resources/updated（target_id↔skill URI 映射）"
     );
     let notif = sse_data_jsons(&notified, "resources/updated")
         .into_iter()
@@ -1374,5 +1384,90 @@ async fn subscription_per_uri_receives_resource_updated() {
     assert_eq!(
         notif_id, ack_id,
         "通知 subscriptionId 须与 ack 一致（确出自本订阅）：ack={ack_id} 通知={notif_id}"
+    );
+}
+
+/// resourceSubscriptions 数组形状（R-M95-T3-1）：`memories.invalidated`
+/// 的真实 payload `{machine, session, memory_ids[], overflow}`（core
+/// lib.rs:1093——rewrite 联动软失效批量，唯一数组键域来源）→
+/// memory_ids[] 逐个映射，订阅 URI 命中 resource_updated。
+#[tokio::test]
+async fn subscription_per_uri_receives_resource_updated_on_invalidated_batch() {
+    let fx = authed_fixture("default");
+    let mid = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        &format!("{SUB_KW} invalidated 批量订阅样本：会话收尾先 export 再提交"),
+        None,
+    )
+    .await;
+    let uri = format!("skill://lingtai-{mid}/SKILL.md");
+    let resp = stateless_rpc(
+        &fx.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "subscriptions/listen",
+        serde_json::json!({ "notifications": { "resourceSubscriptions": [uri] } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (mut body, acc) = read_body_for(
+        resp.into_body(),
+        |s| s.contains("notifications/subscriptions/acknowledged"),
+        ACK_WAIT,
+    )
+    .await;
+    assert!(
+        acc.contains("notifications/subscriptions/acknowledged"),
+        "SSE 体应含 ack 通知：{acc}"
+    );
+    // 无 resourceListChanged 请求——本订阅为 per-URI-only 形态
+    // （Minor-4 预闸的实证面：list_changed 未承诺，本流只出 updated）
+    assert!(
+        !acc.contains("\"resourcesListChanged\":true"),
+        "per-URI-only 订阅的 accepted filter 不得虚诺 resourcesListChanged：{acc}"
+    );
+    // memories.invalidated 批量事件（真实形状，memory_ids 混入他者 id）
+    // → 订阅 URI 的 resource_updated 命中（≤3 轮尾锚竞态自愈）
+    let mut notified = String::new();
+    for _ in 0..3 {
+        fx.lt
+            .append_event(NewEvent {
+                kind: "memories.invalidated".into(),
+                actor: "system".into(),
+                payload: serde_json::json!({
+                    "machine": "mac",
+                    "session": "s-0123456789abcdef",
+                    "memory_ids": ["01OTHEROTHEROTHEROTHEROTHER1", mid],
+                    "overflow": 0,
+                }),
+            })
+            .await
+            .unwrap();
+        let (b, acc2) = read_body_for(
+            body,
+            |s| s.contains("notifications/resources/updated"),
+            NOTIFY_WAIT,
+        )
+        .await;
+        body = b;
+        if acc2.contains("notifications/resources/updated") {
+            notified = acc2;
+            break;
+        }
+    }
+    assert!(
+        notified.contains("notifications/resources/updated"),
+        "订阅流应收到 resources/updated（memory_ids[] 数组形状映射）"
+    );
+    let notif = sse_data_jsons(&notified, "resources/updated")
+        .into_iter()
+        .next()
+        .expect("resource_updated data 行应为合法 JSON");
+    assert!(
+        serde_json::to_string(&notif)
+            .unwrap()
+            .contains(uri.as_str()),
+        "通知应指向订阅 URI（数组中命中本订阅那条）：{notif}"
     );
 }
