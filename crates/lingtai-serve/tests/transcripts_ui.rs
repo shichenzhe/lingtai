@@ -96,6 +96,89 @@ async fn seed_memory(app: &axum::Router, token: &str, body: &str, sources: &[Str
 }
 
 #[tokio::test]
+async fn sources_ui_memory_pointer_drilldown() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 源原件（personal），晋升件 sources 带 lt:promote: 指针（后缀=原件 id）
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &[
+            root_hdr(BOOTSTRAP),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        r#"{"body":"这是晋升前的个人库原件记忆","type":"semantic","scope":"personal:default","visibility":"private"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let src_id: String = serde_json::from_slice::<serde_json::Value>(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let promote_ptr = format!("lt:promote:{src_id}");
+    let resp = req(
+        &app,
+        "POST",
+        "/api/memories",
+        &[
+            root_hdr(BOOTSTRAP),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        &format!(
+            r#"{{"body":"这是晋升后的项目库件：架构决策","type":"semantic","scope":"project:alpha","visibility":"team","sources":["{promote_ptr}"]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let promoted_id: String = serde_json::from_slice::<serde_json::Value>(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // 晋升件详情页：promote 指针渲染为原件直达链接（hover 语义提示）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/memories/{promoted_id}"),
+        &[root_hdr(BOOTSTRAP)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(
+        page.contains(&format!("href=\"/memories/{}\"", src_id)),
+        "promote 指针应链接到原件：{page}"
+    );
+    assert!(page.contains("晋升来源：个人库原件"), "hover 语义提示在场");
+
+    // 原件详情页可达（链路闭环）
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/memories/{src_id}"),
+        &[root_hdr(BOOTSTRAP)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("晋升前的个人库原件记忆"));
+}
+
+#[tokio::test]
 async fn transcripts_ui_pointer_drilldown_exact() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);

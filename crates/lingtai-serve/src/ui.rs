@@ -606,6 +606,41 @@ async fn transcript_page(
     .into_response()
 }
 
+/// 单条 source 指针 → 安全 HTML：`lt:t:` 走 transcript 下钻页；五记忆
+/// 指针族（后缀即记忆 id，前缀集与 MCP `mem_source` 的
+/// `memory_pointer_id` 同口径——M34 簇/M44 晋升泛化/M51 提案目标，
+/// archived 放行、不递归）直达原件详情页，hover 标题给溯源语义；
+/// 其余（`lt:profile:` 等无页指针）保持纯文本。
+fn source_link_html(s: &str) -> String {
+    if s.starts_with("lt:t:") {
+        return format!(
+            "<a href=\"/transcripts/{}\">{}</a>",
+            urlencode(s),
+            html_escape(s)
+        );
+    }
+    let hints: [(&str, &str); 5] = [
+        ("lt:e:", "encode 簇溯源（按 id 回表）"),
+        ("lt:promote:", "晋升来源：个人库原件"),
+        ("lt:generalize:", "泛化来源：项目库原件"),
+        ("lt:edit:", "编辑提案：目标原件"),
+        ("lt:deprecate:", "弃用提案：目标原件"),
+    ];
+    if let Some((prefix, hint)) = hints.iter().find(|(p, _)| s.starts_with(p)) {
+        // 后缀即记忆 id（空 id 残形回落纯文本）
+        let id = &s[prefix.len()..];
+        if !id.is_empty() {
+            return format!(
+                "<a href=\"/memories/{}\" title=\"{}\">{}</a>",
+                urlencode(id),
+                html_escape(hint),
+                html_escape(s)
+            );
+        }
+    }
+    html_escape(s)
+}
+
 /// HTML 转义：`& < > " '` 五个字符，其余原样。
 pub fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -1587,22 +1622,15 @@ async fn detail_response(
     table.push_str(&row("confidence", format!("{}", m.confidence)));
     table.push_str(&row("status", html_escape(m.status.as_str())));
     table.push_str(&row("tags", html_escape(&m.tags.join(", "))));
-    // sources 链接化（2026-11-30）：`lt:t:` 指针 → transcript 下钻页
-    // 链接（其余指针族指向记忆原件，保持纯文本）
+    // sources 链接化（2026-11-30）：全指针族下钻——`lt:t:` → transcript
+    // 查看页；`lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/
+    // `lt:deprecate:` 五记忆指针族 → 原件详情页直达（语义与 MCP
+    // mem_source 的 memory_pointer_id 同前缀集同口径：archived 放行、
+    // 不递归）；其余（lt:profile: 等无页指针）保持纯文本
     let sources_cell = m
         .sources
         .iter()
-        .map(|s| {
-            if s.starts_with("lt:t:") {
-                format!(
-                    "<a href=\"/transcripts/{}\">{}</a>",
-                    urlencode(s),
-                    html_escape(s)
-                )
-            } else {
-                html_escape(s)
-            }
-        })
+        .map(|s| source_link_html(s))
         .collect::<Vec<_>>()
         .join(", ");
     table.push_str(&row("sources", sources_cell));
