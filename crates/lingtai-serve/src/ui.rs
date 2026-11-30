@@ -48,7 +48,9 @@ use lingtai_core::Lingtai;
 use lingtai_core::backend::{Event, Role, VersionRow, Visibility};
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_core::index::{MemFilter, SearchHit};
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory, TranscriptRecord};
+use lingtai_core::model::{
+    HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewMemory, TranscriptRecord,
+};
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::DEFAULT_OWNER;
 use serde::Deserialize;
@@ -98,6 +100,16 @@ pub fn router() -> Router<Arc<AppState>> {
         // 指针进——双语义（指针解析/行 id 直读）与 REST 同口径，owner
         // 恒取请求者身份（UI 不收 owner 参数）
         .route("/transcripts/{id}", get(transcript_page))
+        // 2026-11-30 起交接单 UI 面（M46 REST 八路由的 UI 皮）：列表/
+        // 详情 + 五状态转移（accept/done/cancel/redirect/decline）——
+        // 门与动作语义照搬 REST（handoff_action_ctx 单点复用），303 PRG
+        .route("/handoffs", get(handoffs_page))
+        .route("/handoffs/{id}", get(handoff_page))
+        .route("/ui/handoffs/{id}/accept", post(ui_handoff_accept))
+        .route("/ui/handoffs/{id}/done", post(ui_handoff_done))
+        .route("/ui/handoffs/{id}/cancel", post(ui_handoff_cancel))
+        .route("/ui/handoffs/{id}/redirect", post(ui_handoff_redirect))
+        .route("/ui/handoffs/{id}/decline", post(ui_handoff_decline))
         // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
         .route("/ui/memories/{id}/edit", post(ui_edit))
@@ -606,6 +618,619 @@ async fn transcript_page(
     .into_response()
 }
 
+// ---- 交接单 UI 面 /handoffs（2026-11-30）：M46 REST 八路由的 UI 皮 ----
+//
+// 列表/详情读页 + 五状态转移 POST（303 PRG 回详情）。门与动作语义照搬
+// REST：可见性门在 [`crate::api::handoff_action_ctx`] 单点复用（三方
+// 可见 or 404 与无行同形），角色/状态规则逐条对齐 REST handler 注释。
+
+/// 交接单 UI 403 页（REST `handoff_forbidden` 的 HTML 皮）。
+fn ui_handoff_forbidden(msg: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Html(page(
+            "无权限 · 灵台",
+            &format!(
+                "<h1>403 · 无权限</h1>\n<p class=\"error\">{}</p>\n\
+                 <p><a href=\"/handoffs\">← 返回交接单</a></p>",
+                html_escape(msg)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// 交接单 UI 409 页（状态机冲突，REST `handoff_conflict` 的 HTML 皮）。
+fn ui_handoff_conflict(msg: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Html(page(
+            "状态冲突 · 灵台",
+            &format!(
+                "<h1>409 · 状态冲突</h1>\n<p class=\"error\">{}</p>\n\
+                 <p><a href=\"/handoffs\">← 返回交接单</a></p>",
+                html_escape(msg)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// 交接单 UI 400 页（表单输入非法，如 redirect 目标 username 白名单外）。
+fn ui_handoff_bad_request(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(page(
+            "参数错误 · 灵台",
+            &format!(
+                "<h1>400 · 参数错误</h1>\n<p class=\"error\">{}</p>\n\
+                 <p><a href=\"/handoffs\">← 返回交接单</a></p>",
+                html_escape(msg)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// 单值 status 解析（UI 筛选下拉四态；空/all = 全部）。多值形态走 REST。
+fn parse_ui_handoff_status(s: Option<&str>) -> Result<Option<HandoffStatus>, String> {
+    match s.unwrap_or("").trim() {
+        "" | "all" => Ok(None),
+        "pending" => Ok(Some(HandoffStatus::Pending)),
+        "accepted" => Ok(Some(HandoffStatus::Accepted)),
+        "done" => Ok(Some(HandoffStatus::Done)),
+        "cancelled" => Ok(Some(HandoffStatus::Cancelled)),
+        other => Err(format!(
+            "status {other:?} 非法（pending/accepted/done/cancelled/空）"
+        )),
+    }
+}
+
+/// 交接单列表 query：`status` 单值筛选 + `direction`（in/out/all，仅
+/// 普通用户有方向语义——超管/信任态全量视图）。
+#[derive(Deserialize)]
+struct HandoffBrowseQuery {
+    status: Option<String>,
+    direction: Option<String>,
+}
+
+/// GET /handoffs：交接单列表（wide）。门照搬 REST `handoff_list`：无鉴权
+/// 信任态/超管全量（`list_handoffs_all`），普通用户按本人 in/out 方向
+/// （`list_handoffs`）。
+async fn handoffs_page(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<HandoffBrowseQuery>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    let status_sel = match parse_ui_handoff_status(p.status.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return ui_handoff_bad_request(&e),
+    };
+    let statuses: Vec<HandoffStatus> = status_sel.into_iter().collect();
+    let direction = p
+        .direction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    if !matches!(direction, "in" | "out" | "all") {
+        return ui_handoff_bad_request(&format!("direction {direction:?} 非法（in | out | all）"));
+    }
+    let is_super_or_none = auth.as_deref().is_none_or(|c| c.is_super);
+    let rows = if is_super_or_none {
+        st.lt.store.list_handoffs_all(&statuses).await
+    } else {
+        st.lt
+            .store
+            .list_handoffs(auth.as_deref().unwrap().user.as_str(), direction, &statuses)
+            .await
+    };
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+
+    // 筛选行：status 下拉（GET 表单）+ direction 胶囊（仅普通用户）
+    let status_opts = {
+        let mut out = String::from("<option value=\"\">全部状态</option>");
+        for (v, name) in [
+            ("pending", "pending"),
+            ("accepted", "accepted"),
+            ("done", "done"),
+            ("cancelled", "cancelled"),
+        ] {
+            let selected = if p.status.as_deref() == Some(v) {
+                " selected"
+            } else {
+                ""
+            };
+            out.push_str(&format!("<option value=\"{v}\"{selected}>{name}</option>"));
+        }
+        out
+    };
+    let hidden_dir = if is_super_or_none || direction == "all" {
+        String::new()
+    } else {
+        format!("<input type=\"hidden\" name=\"direction\" value=\"{direction}\">")
+    };
+    let filter_html = format!(
+        "<form class=\"browse-filter\" method=\"get\" action=\"/handoffs\">{hidden_dir}\n\
+         <label>状态 <select name=\"status\">{status_opts}</select></label>\n\
+         <button type=\"submit\" class=\"primary\">筛选</button></form>"
+    );
+    let dir_views = if is_super_or_none {
+        String::new()
+    } else {
+        let mut out = String::from("<div class=\"views\">");
+        for (k, label) in [("all", "全部"), ("in", "收到的"), ("out", "发起的")] {
+            let cur = k == direction;
+            let mut href = format!("/handoffs?direction={k}");
+            if let Some(s) = p.status.as_deref().filter(|s| !s.is_empty()) {
+                href.push_str(&format!("&status={s}"));
+            }
+            out.push_str(&format!(
+                "<a{} href=\"{href}\">{}</a>",
+                if cur { " class=\"cur\"" } else { "" },
+                label
+            ));
+        }
+        out.push_str("</div>");
+        out
+    };
+
+    let list_html = if rows.is_empty() {
+        String::from("<p class=\"meta\">暂无交接单。</p>")
+    } else {
+        let mut t = String::from(
+            "<table class=\"fields\">\n<tr><th>单号</th><th>from</th><th>to</th>\
+             <th>status</th><th>created_at</th><th>closed_at</th></tr>\n",
+        );
+        for h in &rows {
+            t.push_str(&format!(
+                "<tr><td><a href=\"/handoffs/{}\">{}</a></td><td>{}</td><td>{}</td>\
+                 <td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                urlencode(&h.id),
+                html_escape(&truncate_chars(&h.id, 16)),
+                html_escape(&h.from_user),
+                html_escape(&h.to_user),
+                html_escape(h.status.as_str()),
+                html_escape(h.created_at.get(..19).unwrap_or(&h.created_at)),
+                h.closed_at
+                    .as_deref()
+                    .map(|s| html_escape(s.get(..19).unwrap_or(s)))
+                    .unwrap_or_else(|| "—".to_string()),
+            ));
+        }
+        t.push_str("</table>");
+        t
+    };
+
+    let body = format!("<h1>交接单</h1>\n{dir_views}\n{filter_html}\n{list_html}\n");
+    Html(page_named(
+        "交接单 · 灵台",
+        "handoffs",
+        &body,
+        nav_admin_links(auth.as_deref()),
+    ))
+    .into_response()
+}
+
+/// 交接单可见性判定（REST `handoff_detail` 同款）：from/to/超管可读；
+/// 越权与无行同 404（存在性不泄露）。
+fn ui_handoff_readable(me: &str, is_super: bool, h: &HandoffRecord) -> bool {
+    is_super || h.from_user == me || h.to_user == me
+}
+
+/// 交接单 404 页（越权与无行同形，防探测）。
+fn ui_handoff_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(page(
+            "未找到交接单 · 灵台",
+            "<h1>404 · 交接单不存在</h1>\n<p class=\"meta\">该单不存在或不可见。</p>\n\
+             <p><a href=\"/handoffs\">← 返回交接单</a></p>",
+        )),
+    )
+        .into_response()
+}
+
+/// JSON 值区块渲染（note/docs/memory_snapshots/session_refs）：标题 +
+/// pretty JSON pre.body；损坏 JSON（历史脏行）回落原文转义展示。
+fn ui_handoff_json_section(heading: &str, v: &serde_json::Value) -> String {
+    let pretty = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+    format!(
+        "<h2>{heading}</h2>\n<pre class=\"body\">{}</pre>\n",
+        html_escape(&pretty)
+    )
+}
+
+/// 状态转移按钮/表单区（按当前状态 + 角色条件渲染）：
+/// - pending：accept（to）、cancel（from/super）、redirect 表单
+///   （pending=from/super）、decline 表单（to）
+/// - accepted：done（to/from/super）、cancel（from/super）、redirect 表单
+///   （accepted 仅超管）
+/// - 终态：meta 提示
+fn ui_handoff_actions(me: &str, is_super: bool, h: &HandoffRecord) -> String {
+    let act = |label: &str, path: &str, cls: &str| -> String {
+        format!(
+            "<form class=\"inline\" method=\"post\" action=\"/ui/handoffs/{}/{}\">\
+             <button type=\"submit\" class=\"{cls}\">{label}</button></form>",
+            urlencode(&h.id),
+            path
+        )
+    };
+    let mut out = String::from("<h2>操作</h2>\n<p>");
+    match h.status {
+        HandoffStatus::Pending => {
+            if h.to_user == me {
+                out.push_str(&act("接受（accept）", "accept", "primary"));
+            }
+            if h.from_user == me || is_super {
+                out.push_str(&act("撤单（cancel）", "cancel", "danger"));
+            }
+            if h.from_user == me || is_super {
+                out.push_str(&format!(
+                    "<form class=\"inline\" method=\"post\" action=\"/ui/handoffs/{}/redirect\">\
+                     <input type=\"text\" name=\"to_user\" placeholder=\"改派给（username）\" required> \
+                     <button type=\"submit\">改派（redirect）</button></form> ",
+                    urlencode(&h.id)
+                ));
+            }
+            if h.to_user == me {
+                out.push_str(&format!(
+                    "<form class=\"inline\" method=\"post\" action=\"/ui/handoffs/{}/decline\">\
+                     <input type=\"text\" name=\"reason\" placeholder=\"拒收原因（可空）\"> \
+                     <button type=\"submit\" class=\"danger\">拒收（decline）</button></form>",
+                    urlencode(&h.id)
+                ));
+            }
+        }
+        HandoffStatus::Accepted => {
+            out.push_str(&act("完成收权（done）", "done", "primary"));
+            if h.from_user == me || is_super {
+                out.push_str(&act("撤单（cancel）", "cancel", "danger"));
+            }
+            if is_super {
+                out.push_str(&format!(
+                    "<form class=\"inline\" method=\"post\" action=\"/ui/handoffs/{}/redirect\">\
+                     <input type=\"text\" name=\"to_user\" placeholder=\"改派给（username）\" required> \
+                     <button type=\"submit\">改派（redirect）</button></form>",
+                    urlencode(&h.id)
+                ));
+            }
+        }
+        HandoffStatus::Done | HandoffStatus::Cancelled => {
+            out.push_str("<span class=\"meta\">终态，无可用操作。</span>");
+        }
+    }
+    out.push_str("</p>");
+    out
+}
+
+/// GET /handoffs/{id}：交接单详情。可见性同 REST `handoff_detail`
+/// （from/to/超管，越权 404 与无行同形）；全量渲染四 JSON 区块 +
+/// declined 回查横幅 + 条件转移动作区。
+async fn handoff_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    let (me, is_super) = match auth.as_deref() {
+        Some(c) => (c.user.clone(), c.is_super),
+        None => (DEFAULT_OWNER.to_string(), true),
+    };
+    let h = match st.lt.store.get_handoff(&id).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return ui_handoff_not_found(),
+        Err(e) => return crate::api::error_response(e),
+    };
+    if !ui_handoff_readable(&me, is_super, &h) {
+        return ui_handoff_not_found();
+    }
+    let declined = crate::api::handoff_declined(&st, &id)
+        .await
+        .unwrap_or_default();
+    let declined_banner = declined
+        .map(|d| {
+            let reason = d
+                .get("reason")
+                .map(|v| if v.is_null() { "—".to_string() } else { v.to_string() })
+                .unwrap_or_else(|| "—".to_string());
+            let at = d.get("at").and_then(|v| v.as_str()).unwrap_or("—");
+            format!(
+                "<p class=\"error\">该单曾被拒收：reason {} · {}（可经 redirect 改派后重发）。</p>\n",
+                html_escape(&reason),
+                html_escape(at)
+            )
+        })
+        .unwrap_or_default();
+
+    let closed_cell = h
+        .closed_at
+        .as_deref()
+        .map(html_escape)
+        .unwrap_or_else(|| "—".to_string());
+    let body = format!(
+        "<h1>交接单 {}</h1>\n{declined_banner}\
+         <table class=\"fields\">\n\
+         <tr><th>id</th><td><code>{}</code></td></tr>\n\
+         <tr><th>status</th><td>{}</td></tr>\n\
+         <tr><th>from</th><td>{} @ {}（{}）</td></tr>\n\
+         <tr><th>to</th><td>{} @ {}（{}）</td></tr>\n\
+         <tr><th>parent</th><td>{}</td></tr>\n\
+         <tr><th>created_at</th><td>{}</td></tr>\n\
+         <tr><th>accepted_at</th><td>{}</td></tr>\n\
+         <tr><th>closed_at</th><td>{closed_cell}</td></tr>\n\
+         </table>\n{}{}{}{}{}",
+        html_escape(&truncate_chars(&h.id, 16)),
+        html_escape(&h.id),
+        html_escape(h.status.as_str()),
+        html_escape(&h.from_user),
+        html_escape(h.from_machine.as_deref().unwrap_or("—")),
+        html_escape(h.from_agent.as_deref().unwrap_or("—")),
+        html_escape(&h.to_user),
+        html_escape(h.to_machine.as_deref().unwrap_or("—")),
+        html_escape(h.to_agent.as_deref().unwrap_or("—")),
+        h.parent_handoff_id
+            .as_deref()
+            .map(|s| format!("<code>{}</code>", html_escape(s)))
+            .unwrap_or_else(|| "—".to_string()),
+        html_escape(&h.created_at),
+        h.accepted_at
+            .as_deref()
+            .map(html_escape)
+            .unwrap_or_else(|| "—".to_string()),
+        ui_handoff_json_section("note", &h.note),
+        ui_handoff_json_section("docs", &h.docs),
+        ui_handoff_json_section("memory_snapshots", &h.memory_snapshots),
+        ui_handoff_json_section("session_refs", &h.session_refs),
+        ui_handoff_actions(&me, is_super, &h),
+    );
+    Html(page_named(
+        "交接单详情 · 灵台",
+        "handoffs",
+        &body,
+        nav_admin_links(auth.as_deref()),
+    ))
+    .into_response()
+}
+
+/// 转移动作上下文（REST `handoff_action_ctx` 复用：可见性门 + actor）；
+/// Err 已是渲染好的 Response（404 同形 / store 错误）。
+async fn ui_handoff_ctx(
+    st: &Arc<AppState>,
+    auth: &Option<Extension<AuthContext>>,
+    headers: &axum::http::HeaderMap,
+    id: &str,
+) -> Result<(HandoffRecord, String, bool, String), Response> {
+    crate::api::handoff_action_ctx(st, auth, headers, id).await
+}
+
+/// 转移动作 store 错误分类（REST `handoff_action_store_err` 的 HTML 皮）：
+/// NotFound → 404 与无行同形、Invalid（状态机拒）→ 409 冲突页、其余
+/// 通用错误响应。
+fn ui_handoff_store_err(_id: &str, e: anyhow::Error) -> Response {
+    match e.downcast_ref::<lingtai_core::model::CoreError>() {
+        Some(lingtai_core::model::CoreError::NotFound(_)) => ui_handoff_not_found(),
+        Some(lingtai_core::model::CoreError::Invalid(msg)) => ui_handoff_conflict(msg),
+        _ => crate::api::error_response(e),
+    }
+}
+
+/// POST /ui/handoffs/{id}/accept：仅 to_user（REST 同款）；303 回详情。
+async fn ui_handoff_accept(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (rec, me, _is_super, actor) = match ui_handoff_ctx(&st, &auth, &headers, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if rec.to_user != me {
+        return ui_handoff_forbidden(&format!("handoff {id}: accept 仅受赠人（to_user）可操作"));
+    }
+    match st
+        .lt
+        .store
+        .set_handoff_status(&id, HandoffStatus::Accepted, &actor)
+        .await
+    {
+        Ok(updated) => {
+            crate::api::audit_handoff_event(
+                &st,
+                crate::api::HANDOFF_EVENT_ACCEPTED,
+                &actor,
+                crate::api::handoff_event_payload(&updated),
+            )
+            .await;
+            Redirect::to(&format!("/handoffs/{id}")).into_response()
+        }
+        Err(e) => ui_handoff_store_err(&id, e),
+    }
+}
+
+/// POST /ui/handoffs/{id}/done：to|from|超管（ctx 可见性即角色门）；
+/// 仅 accepted（store 状态机拒 → 409）；303 回详情。
+async fn ui_handoff_done(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (rec, _me, _is_super, actor) = match ui_handoff_ctx(&st, &auth, &headers, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let _ = rec;
+    match st
+        .lt
+        .store
+        .set_handoff_status(&id, HandoffStatus::Done, &actor)
+        .await
+    {
+        Ok(updated) => {
+            crate::api::audit_handoff_event(
+                &st,
+                crate::api::HANDOFF_EVENT_DONE,
+                &actor,
+                crate::api::handoff_event_payload(&updated),
+            )
+            .await;
+            Redirect::to(&format!("/handoffs/{id}")).into_response()
+        }
+        Err(e) => ui_handoff_store_err(&id, e),
+    }
+}
+
+/// POST /ui/handoffs/{id}/cancel：发起人或超管；幂等（已 cancelled →
+/// 303 不重复审计）；303 回详情。
+async fn ui_handoff_cancel(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (rec, me, is_super, actor) = match ui_handoff_ctx(&st, &auth, &headers, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !(is_super || rec.from_user == me) {
+        return ui_handoff_forbidden(&format!(
+            "handoff {id}: cancel 仅发起人（from_user）或超管可操作"
+        ));
+    }
+    if rec.status == HandoffStatus::Cancelled {
+        return Redirect::to(&format!("/handoffs/{id}")).into_response();
+    }
+    match st
+        .lt
+        .store
+        .set_handoff_status(&id, HandoffStatus::Cancelled, &actor)
+        .await
+    {
+        Ok(updated) => {
+            crate::api::audit_handoff_event(
+                &st,
+                crate::api::HANDOFF_EVENT_CANCELLED,
+                &actor,
+                crate::api::handoff_event_payload(&updated),
+            )
+            .await;
+            Redirect::to(&format!("/handoffs/{id}")).into_response()
+        }
+        Err(e) => ui_handoff_store_err(&id, e),
+    }
+}
+
+/// POST /ui/handoffs/{id}/redirect 表单形态：to_user 输入 + reason 可空。
+#[derive(Deserialize)]
+struct UiHandoffRedirectForm {
+    to_user: String,
+}
+
+/// POST /ui/handoffs/{id}/redirect：pending = 发起人或超管、accepted =
+/// 仅超管、终态 409 优先于 403（REST 同款次序）；目标 username 白名单
+/// 前置校验；CAS 期望态防并发翻态；303 回详情。
+async fn ui_handoff_redirect(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<UiHandoffRedirectForm>,
+) -> Response {
+    let (rec, me, is_super, actor) = match ui_handoff_ctx(&st, &auth, &headers, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !crate::auth::valid_username(&f.to_user) {
+        return ui_handoff_bad_request(&format!(
+            "redirect 目标 username {:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$",
+            f.to_user
+        ));
+    }
+    let authorized = match rec.status {
+        HandoffStatus::Pending => is_super || rec.from_user == me,
+        HandoffStatus::Accepted => is_super,
+        HandoffStatus::Done | HandoffStatus::Cancelled => false,
+    };
+    if !authorized {
+        return match rec.status {
+            HandoffStatus::Done | HandoffStatus::Cancelled => ui_handoff_conflict(&format!(
+                "handoff {id} 已终态（{}），不可 redirect（仅 pending/accepted）",
+                rec.status.as_str()
+            )),
+            _ => ui_handoff_forbidden(&format!(
+                "handoff {id}: redirect pending 态 = 发起人或超管、accepted 态仅超管"
+            )),
+        };
+    }
+    let old_to = rec.to_user.clone();
+    match st
+        .lt
+        .store
+        .redirect_handoff(&id, &f.to_user, rec.status, &actor)
+        .await
+    {
+        Ok(updated) => {
+            let mut payload = crate::api::handoff_event_payload(&updated);
+            payload["old_to"] = serde_json::json!(old_to);
+            payload["new_to"] = serde_json::json!(updated.to_user);
+            crate::api::audit_handoff_event(
+                &st,
+                crate::api::HANDOFF_EVENT_REDIRECTED,
+                &actor,
+                payload,
+            )
+            .await;
+            Redirect::to(&format!("/handoffs/{id}")).into_response()
+        }
+        Err(e) => ui_handoff_conflict(&format!("handoff {id}: {e}")),
+    }
+}
+
+/// POST /ui/handoffs/{id}/decline 表单形态：reason 可空。
+#[derive(Deserialize)]
+struct UiHandoffDeclineForm {
+    reason: Option<String>,
+}
+
+/// POST /ui/handoffs/{id}/decline：仅 to_user、仅 pending（REST 同款）；
+/// 不改单据状态（events 落 `handoff.declined` 详情回查键）；303 回详情。
+async fn ui_handoff_decline(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<UiHandoffDeclineForm>,
+) -> Response {
+    let (rec, me, _is_super, actor) = match ui_handoff_ctx(&st, &auth, &headers, &id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if rec.to_user != me {
+        return ui_handoff_forbidden(&format!("handoff {id}: decline 仅受赠人（to_user）可操作"));
+    }
+    if rec.status != HandoffStatus::Pending {
+        return ui_handoff_conflict(&format!(
+            "handoff {id} 非 pending（当前 {}），decline 仅配 pending",
+            rec.status.as_str()
+        ));
+    }
+    let mut payload = crate::api::handoff_event_payload(&rec);
+    payload["reason"] = serde_json::json!(f.reason);
+    let e = lingtai_core::model::NewEvent {
+        kind: crate::api::HANDOFF_DECLINED_EVENT.to_string(),
+        actor,
+        payload,
+    };
+    match lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        Ok(_) => Redirect::to(&format!("/handoffs/{id}")).into_response(),
+        Err(err) => crate::api::error_response(err),
+    }
+}
+
 /// 单条 source 指针 → 安全 HTML：`lt:t:` 走 transcript 下钻页；五记忆
 /// 指针族（后缀即记忆 id，前缀集与 MCP `mem_source` 的
 /// `memory_pointer_id` 同口径——M34 簇/M44 晋升泛化/M51 提案目标，
@@ -714,6 +1339,7 @@ nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; p
 body.page-home nav.top a[href='/']:not(.brand),
 body.page-memories nav.top a[href='/memories'],
 body.page-review nav.top a[href='/review'],
+body.page-handoffs nav.top a[href='/handoffs'],
 body.page-stats nav.top a[href='/stats'],
 body.page-acl nav.top a[href='/acl'],
 body.page-users nav.top a[href='/users'],
@@ -805,6 +1431,7 @@ fn wide_page(name: &str) -> bool {
             | "teams"
             | "graph"
             | "memories"
+            | "handoffs"
     )
 }
 
@@ -835,7 +1462,7 @@ pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>{STYLE}\n</head>\n<body{body_class}>\n\
 <header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/\">灵台</a>\
-<a href=\"/\">搜索</a><a href=\"/memories\">记忆</a><a href=\"/review\">审核队列</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
+<a href=\"/\">搜索</a><a href=\"/memories\">记忆</a><a href=\"/review\">审核队列</a><a href=\"/handoffs\">交接单</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
 {main_open}\n{}\n</main>\n</body>\n</html>\n",
         html_escape(title),
         body

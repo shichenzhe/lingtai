@@ -2444,7 +2444,7 @@ fn handoff_not_found(id: &str) -> Response {
 
 /// 详情 `declined` additive 键的事件 kind（M46）：Task 4 状态机端点
 /// 拒收时落库（本 task 只读回查——事件未落 → 响应键 null）。
-const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
+pub(crate) const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
 
 /// `handoff.declined` 回查窗口（[`StoreBackend::list_events_by_kind`]
 /// 限窗，新→旧扫描）：store 无按 payload.id 的窄查询，加一个需动两
@@ -2457,7 +2457,7 @@ const HANDOFF_DECLINED_SCAN: u32 = 200;
 /// （`at DESC, id ASC`），首个 `payload.id == 单 id` 的事件（各单只看
 /// 自己的；kind 不同 / payload.id 不同的事件不入）。payload 缺 reason
 /// 键的历史事件按缺键容忍（reason → null）。
-async fn handoff_declined(
+pub(crate) async fn handoff_declined(
     st: &Arc<AppState>,
     id: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
@@ -2687,10 +2687,10 @@ async fn handoff_detail(
 /// 标识不含快照内容（note/docs/memory_snapshots 不进事件）；declined 的
 /// kind 常量沿用详情回查处的 [`HANDOFF_DECLINED_EVENT`]（同一字面量）。
 const HANDOFF_EVENT_CREATED: &str = "handoff.created";
-const HANDOFF_EVENT_ACCEPTED: &str = "handoff.accepted";
-const HANDOFF_EVENT_DONE: &str = "handoff.done";
-const HANDOFF_EVENT_CANCELLED: &str = "handoff.cancelled";
-const HANDOFF_EVENT_REDIRECTED: &str = "handoff.redirected";
+pub(crate) const HANDOFF_EVENT_ACCEPTED: &str = "handoff.accepted";
+pub(crate) const HANDOFF_EVENT_DONE: &str = "handoff.done";
+pub(crate) const HANDOFF_EVENT_CANCELLED: &str = "handoff.cancelled";
+pub(crate) const HANDOFF_EVENT_REDIRECTED: &str = "handoff.redirected";
 
 /// 409（动作面状态机冲突）：**手动构造**，不走 [`error_response`] 的
 /// `CoreError::Invalid`→400 通用表——动作端点的 Invalid 语义是"与当前
@@ -2730,7 +2730,7 @@ fn handoff_action_store_err(id: &str, e: anyhow::Error) -> Response {
 /// 存在性不泄露）+ actor（R-M9-5 口径：有身份 `human:<user>`，信任态
 /// `x-lingtai-actor` 头 / `human:anonymous`——[`user_mgmt_actor`]）。
 /// 返回（行, me, is_super, actor）或已成形错误响应。
-async fn handoff_action_ctx(
+pub(crate) async fn handoff_action_ctx(
     st: &Arc<AppState>,
     auth: &Option<Extension<AuthContext>>,
     headers: &HeaderMap,
@@ -2755,7 +2755,7 @@ async fn handoff_action_ctx(
 /// handoff.* 审计事件落库（失败仅 warn 不阻断——[`audit_user_event`] 同
 /// 款审计旁路：store 主写已提交，事件可回补；唯一例外 decline——事件是
 /// 其全部写面，见 [`handoff_decline`] 内注）。
-async fn audit_handoff_event(
+pub(crate) async fn audit_handoff_event(
     st: &Arc<AppState>,
     kind: &str,
     actor: &str,
@@ -2773,7 +2773,7 @@ async fn audit_handoff_event(
 
 /// handoff 动作公共 payload 键：标识三件套（id/from_user/to_user）——
 /// redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
-fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
+pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
     serde_json::json!({
         "id": rec.id,
         "from_user": rec.from_user,
