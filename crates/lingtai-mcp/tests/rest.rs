@@ -1938,3 +1938,81 @@ async fn rest_backend_skill_render_matches_direct_face() {
         "rest 面 skills 渲染与 direct 面逐字节一致"
     );
 }
+
+/// （M95-T3）事件游标增量读中继：GET `/api/events`——after 在场带段/
+/// None 不带段两形态 + 行镜像解码回组 `Event` 五字段 + 非 2xx Err 携
+/// 上游状态码（feedback 同口径）。serve 端 `{events, next}` 契约见
+/// lingtai-serve webhooks.rs `events_cursor_read` 臂。
+#[tokio::test]
+async fn rest_backend_list_events_since_relays_cursor_read() {
+    let server = MockServer::start().await;
+    let row = |id: &str, kind: &str| {
+        serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "actor": "dream",
+            "payload": { "memory_id": "m1", "pipeline": "encode" },
+            "at": "2026-11-30T08:00:00Z",
+        })
+    };
+    // after=Some(&"01A…")：带 after 段 + limit=200（listen 循环批窗）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("after", "01ANCHORANCHORANCHORANCHORAN"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [row("01EVENT00000000000000000000", "memories.approved")],
+            "next": "01EVENT00000000000000000000",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // after=None：不带 after 段（从头）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(matchers::query_param_is_missing("after"))
+        .and(query_param("limit", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [],
+            "next": serde_json::Value::Null,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 5xx → Err（透出状态码，不静默——listen 循环按游标读失败跳过）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("limit", "2"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let evs = b
+        .list_events_since(Some("01ANCHORANCHORANCHORANCHORAN"), 200)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "增量恰 1 条");
+    assert_eq!(evs[0].id, "01EVENT00000000000000000000");
+    assert_eq!(evs[0].kind, "memories.approved");
+    assert_eq!(evs[0].actor, "dream");
+    assert_eq!(evs[0].at, "2026-11-30T08:00:00Z");
+    assert_eq!(
+        evs[0].payload["memory_id"],
+        serde_json::json!("m1"),
+        "payload 元数据透传"
+    );
+
+    let evs = b.list_events_since(None, 1).await.unwrap();
+    assert!(evs.is_empty(), "None 从头形态空批照回空集");
+
+    let err = b.list_events_since(None, 2).await.unwrap_err();
+    assert!(
+        err.to_string().contains("500"),
+        "错误应携带上游状态码: {err}"
+    );
+}

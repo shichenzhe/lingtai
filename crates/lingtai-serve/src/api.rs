@@ -122,6 +122,12 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         .route("/api/graph/entities", get(entity_graph_view))
         // M7-T2：只读统计端点（wire 唯一授权扩展，M1 契约不动）
         .route("/api/stats", get(stats))
+        // M95（O-4 裁定）：事件游标增量读——webhook 投递面同一游标原语
+        // （list_events_since）的 REST 形态；MCP 订阅 listen 循环 rest
+        // 网关形态的数据源。payload 为元数据（memory_id/pipeline/reason/
+        // run_id），无记忆正文——authed 恒可读（stats 同款已认证全局门，
+        // 本树 auth_mw 统一早退，不做逐 scope 判定）。
+        .route("/api/events", get(events_list))
         // M13-TB：L0 会话摘要端点（spec §12.9-2；已认证全局门——stats
         // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
         .route("/api/l0", get(crate::l0::view))
@@ -3593,6 +3599,58 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "dream": dream,
                     "events_tail": tail,
                 })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M95（O-4 裁定）：GET /api/events 事件游标增量读 ----
+
+/// 入参：`after` = 事件 ULID 游标（缺省/空 = 从头——core 原语同口径，
+/// 不透明游标不校验字形）；`limit` 缺省 100，钳 [1,500]（u32 形参负数/
+/// 溢出由 Query 提取器 400 拒收）。
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// GET /api/events：事件游标增量读 `{events, next}`——webhook 投递面
+/// `list_events_since` 的 REST 形态（同一游标原语，O-4 裁定），MCP 订阅
+/// listen 循环 rest 网关形态的数据源。行 = id/kind/actor/payload/at 全
+/// 字段（payload 为元数据——memory_id/pipeline/reason/run_id，无记忆
+/// 正文；`Event` 无 serde derive → json! 手拼，stats handler 同款先例）；
+/// `next` = 批末 id（空批 null）。已认证全局门（stats 同款——本树
+/// auth_mw 统一 401 早退，不做逐 scope 判定）。
+async fn events_list(State(st): State<Arc<AppState>>, Query(p): Query<EventsQuery>) -> Response {
+    let after = p.after.unwrap_or_default();
+    let after = after.trim();
+    let limit = p.limit.unwrap_or(100).clamp(1, 500);
+    match st.lt.store.list_events_since(after, limit).await {
+        Ok(evs) => {
+            let events: Vec<serde_json::Value> = evs
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "id": e.id,
+                        "kind": e.kind,
+                        "actor": e.actor,
+                        "payload": e.payload,
+                        "at": e.at,
+                    })
+                })
+                .collect();
+            let next = evs
+                .last()
+                .map(|e| serde_json::json!(e.id))
+                .unwrap_or(serde_json::Value::Null);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "events": events, "next": next })),
             )
                 .into_response()
         }

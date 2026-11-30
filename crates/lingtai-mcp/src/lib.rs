@@ -28,9 +28,10 @@ use rmcp::model::{
     ResourceContents, ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource,
     SkillResources,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
+use lingtai_core::backend::Event;
 use lingtai_core::model::ProposalPatch;
 
 /// 记忆 DTO：`core::Memory` 的纯字符串投影，跨 backend 边界的稳定形状。
@@ -801,6 +802,20 @@ pub trait MemoryBackend: Send + Sync {
         _operator: Option<&str>,
     ) -> anyhow::Result<()> {
         self.feedback(memory_id, signal, query).await
+    }
+    /// （M95-T3，O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
+    /// 增量（ASC 升序，webhook 投递面同一游标原语）；`None` = 从头。
+    /// MCP 订阅 listen 循环（[`MemServer::listen`]）的数据面。缺省法 =
+    /// Err 未实现（沿 M78 `capture_with_owner` 三缺省法先例——仅
+    /// direct/rest 两形态覆写；第三方 backend 形态显式暴露未覆盖，
+    /// listen 侧 Err 退化为「首批推全量历史」幂等无害语义）。
+    async fn list_events_since(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Event>> {
+        let _ = (after, limit);
+        anyhow::bail!("list_events_since 未实现（backend 形态未覆盖）")
     }
 }
 
@@ -1620,8 +1635,10 @@ impl ServerHandler for MemServer {
     // M95：skills_supply=true 时条件广告 skills（SEP-2640 扩展键）+
     // resources（skills 寄生 resources——rmcp capabilities.rs 文档：须同时
     // enable_resources 并经 resources/read 承载 SKILL.md）+ list_changed
-    // （supported_by 对 resourcesListChanged 的放行门，T3 订阅点亮依赖）；
-    // false 恒 tools 单面（企业自审零漂移形态 = M94 现状）。
+    // （supported_by 对 resourcesListChanged 的放行门）+ subscribe（M95-T3：
+    // supported_by 对 resourceSubscriptions 的放行门——model.rs:2387 实证
+    // subscribe 未广告时 per-URI 订阅被整体削掉）；false 恒 tools 单面
+    // （企业自审零漂移形态 = M94 现状）。
     fn get_info(&self) -> ServerConfig {
         // Implementation 3.12 起 #[non_exhaustive]（外部 crate 禁 struct
         // 字面量）→ 构造走 new(name, version)（title/description/icons/
@@ -1633,6 +1650,7 @@ impl ServerHandler for MemServer {
                 .enable_tools()
                 .enable_resources()
                 .enable_resources_list_changed()
+                .enable_resources_subscribe()
                 .enable_skills()
                 .build()
         } else {
@@ -1784,6 +1802,118 @@ impl ServerHandler for MemServer {
         .into())
     }
 
+    // ---- M95-T3：订阅事件循环（O-4 裁定游标轮询——webhook 同构原语）----
+
+    /// （M95-T3）subscriptions/listen 事件循环：每 1s `list_events_since`
+    /// 游标增量拉取，supply-relevant kind 命中 → `notify_resource_list_
+    /// changed`；accepted filter 含 resourceSubscriptions 时按 payload
+    /// memory_id ↔ skill URI 映射推 `notify_resource_updated`（M94 缺省
+    /// 「等 cancelled」的兑现点替换）。退出 = `context.cancelled()`（
+    /// select! 臂；客户端断连时 tower 层取消 request ct / drop 本
+    /// future——DropGuard 收尾，两路同收敛）。
+    ///
+    /// 与 brief 草案的出入（记档）：
+    /// ① **游标锚定翻页到尾**——草案 `list_events_since(None, 1)` 取
+    ///   `evs.last()` 拿到的是**头**（该原语 ASC 从头，limit=1 返回最旧
+    ///   事件），cursor 锚在头而非尾，首批必推全量历史，与其注释「只推
+    ///   订阅后新事件」自相矛盾。改 500/批翻页（与 REST /api/events 上限
+    ///   同窗）到尾（批 < limit 即尾）；backend 未覆写（缺省法 Err）→
+    ///   退化 None（首批推全量历史，幂等无害——草案同语义容忍）。
+    /// ② **list_changed 按批去重**——草案逐事件发：一批 200 命中即 200
+    ///   帧重复通知；list_changed 是边沿触发语义，重发零信息量，批末至
+    ///   多一帧。
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        // 游标锚定：翻页到当前尾 event id（只推订阅后新事件）。空库首
+        // 批即空 → cursor 恒 None = 从头（无历史可漏）；锚定与并发写入
+        // 天然竞态——锚点快照后的新事件由轮询增量补齐（边界件至多迟
+        // 一跳，advisory 语义无损）。
+        const ANCHOR_PAGE: u32 = 500;
+        let mut cursor: Option<String> = None;
+        loop {
+            let evs = match self
+                .backend
+                .list_events_since(cursor.as_deref(), ANCHOR_PAGE)
+                .await
+            {
+                Ok(evs) => evs,
+                Err(_) => break, // 缺省法 Err → cursor 恒 None（全量历史首批）
+            };
+            if let Some(last) = evs.last() {
+                cursor = Some(last.id.clone());
+            }
+            if evs.len() < ANCHOR_PAGE as usize {
+                break;
+            }
+        }
+        // accepted filter 的 per-URI 订阅集（ack 时刻固定——rmcp establish
+        // 单次协商；sink 侧按同集闸门双保险一致）。clone 出循环外持有。
+        let uri_subscribed: Vec<String> = context
+            .accepted()
+            .resource_subscriptions
+            .clone()
+            .unwrap_or_default();
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    let evs = match self
+                        .backend
+                        .list_events_since(cursor.as_deref(), 200)
+                        .await
+                    {
+                        Ok(evs) => evs,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "订阅游标读失败：本跳跳过");
+                            continue;
+                        }
+                    };
+                    let mut list_changed = false;
+                    for ev in &evs {
+                        // supply-relevant kind（M30/M51 事件面四类——三个
+                        // core 常量 + core 私有 INVALIDATE_EVENT_KIND 同串
+                        // 字面量；memories.invalidated 经 rewrite 联动落库）
+                        if matches!(
+                            ev.kind.as_str(),
+                            lingtai_core::APPROVED_EVENT_KIND
+                                | "memories.invalidated"
+                                | lingtai_core::EVENT_MEMORY_EDIT_APPLIED
+                                | lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED
+                        ) {
+                            list_changed = true;
+                        }
+                        // resourceSubscriptions：payload.memory_id ↔
+                        // skill://lingtai-<id>/SKILL.md（skill_uri 单点）
+                        if let Some(mid) = ev.payload.get("memory_id").and_then(|v| v.as_str()) {
+                            let uri = skill_uri(mid);
+                            if uri_subscribed.contains(&uri) {
+                                // 通知发送失败（闸门拒绝/断流）→ log 后继续
+                                // 循环、游标照推——订阅是 advisory 面无投递
+                                // 保证（与 webhook 的重试语义有意分径：断流
+                                // 由 cancelled 臂/断连 drop 收敛，重订阅重置
+                                // 游标，漏推无累积）。
+                                if let Err(e) =
+                                    context.sink().notify_resource_updated(uri).await
+                                {
+                                    tracing::warn!(error = %e, event = %ev.id,
+                                        "resource_updated 推送失败：本条跳过");
+                                }
+                            }
+                        }
+                        // 游标推进逐事件（批末 = 循环末位 id——webhook_sched
+                        // 同式）；kind 过滤不回退游标（非 supply 事件照推，
+                        // webhook 投递面同款）。
+                        cursor = Some(ev.id.clone());
+                    }
+                    if list_changed {
+                        if let Err(e) = context.sink().notify_resource_list_changed().await {
+                            tracing::warn!(error = %e, "resource_list_changed 推送失败：本跳跳过");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // M94-T2：双代际协议广告——2026-07-28（新代际：stateless/inline
     // lifecycle，`_meta` 逐请求信号）+ 2025-06-18（老代际：initialize
     // 会话）。2025-11-25 不入列（裁定）：RMCP 缺省广告全部
@@ -1797,11 +1927,10 @@ impl ServerHandler for MemServer {
 
     // M94-T4：subscriptions/listen filter 协商——只接受能力面实际广告的
     // 订阅类型（supported_by 交 capabilities 裁剪；框架再对 requested 与
-    // 广告面求交）。当前能力面仅 tools 且无 list_changed → accepted
-    // filter 恒空集（诚实不虚诺，ack 里不承诺任何类别）；M95 技能资源化
-    // 点亮 resources 能力后此处自动放行对应类别，无需再改。listen 用框架
-    // 缺省（等 cancelled——M95 换事件循环；能力面无可映射的协议通知，
-    // 循环体无可发之物，YAGNI）。
+    // 广告面求交）。M94 时能力面仅 tools → accepted filter 恒空集；M95
+    // skills 供给点亮 resources/list_changed/subscribe 后对应类别自动放
+    // 行（M94 注释预言的兑现点），本函数语义不变。listen 循环本体见
+    // [`Self::listen`]（M95-T3 游标轮询）。
     fn accepted_subscription_filter(
         &self,
         requested: &rmcp::model::SubscriptionFilter,

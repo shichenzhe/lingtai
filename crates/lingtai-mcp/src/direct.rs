@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use lingtai_core::Lingtai;
+use lingtai_core::backend::Event;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
@@ -517,6 +518,16 @@ impl MemoryBackend for DirectBackend {
         self.ensure_operator_scope(memory_id, &m.scope, operator)?;
         self.lt
             .feedback(memory_id, signal, query, operator.unwrap_or("agent"))
+            .await
+    }
+
+    /// （M95-T3）事件游标增量读：core `list_events_since` 直通（webhook
+    /// 投递面同一原语）——`None` 归一空串（该原语空串 = 从头，trait 文档
+    /// 同口径）。
+    async fn list_events_since(&self, after: Option<&str>, limit: u32) -> Result<Vec<Event>> {
+        self.lt
+            .store
+            .list_events_since(after.unwrap_or(""), limit)
             .await
     }
 

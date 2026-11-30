@@ -572,3 +572,82 @@ async fn replay_audits_webhook_replayed_event() {
     let raw = events[0].payload.to_string();
     assert!(!raw.contains(&secret), "payload 永不含 secret: {raw}");
 }
+
+/// （M95-T3）GET /api/events：事件游标增量读 REST 面——webhook 投递面
+/// [`StoreBackend::list_events_since`] 同一游标原语的 REST 形态（rest
+/// 网关订阅 listen 的数据源）。锁：ASC 升序 + after 增量 + limit 钳制
+/// + next 批末锚 + payload 元数据透传 + 未鉴权 401 负面。
+#[tokio::test]
+async fn events_cursor_read_after_limit_clamp_and_auth_gate() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let a = append_history(&lt, 1).await;
+    let b = lt
+        .store
+        .append_event(&NewEvent {
+            kind: "memory.edit_applied".into(),
+            actor: "gate".into(),
+            payload: serde_json::json!({ "memory_id": "m1", "reason": "auto:test" }),
+        })
+        .await
+        .unwrap();
+    let c = append_history(&lt, 2).await;
+
+    // 未鉴权 → 401（authed 恒可读的负向面——payload 为元数据非正文，
+    // 但事件流本身仍不过未鉴权门）
+    let resp = req(&app, "GET", "/api/events", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 缺省（limit 缺省 100 钳内）：全量 3 条 ASC，next = 末位 id
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let evs = v["events"].as_array().expect("events 数组");
+    assert_eq!(evs.len(), 3, "缺省全量：{v}");
+    assert_eq!(evs[0]["id"], serde_json::json!(a), "ASC 升序");
+    assert_eq!(evs[0]["kind"], serde_json::json!("memories.approved"));
+    assert_eq!(evs[0]["actor"], serde_json::json!("dream"));
+    assert_eq!(
+        evs[1]["payload"]["memory_id"],
+        serde_json::json!("m1"),
+        "payload 元数据透传"
+    );
+    assert_eq!(v["next"], serde_json::json!(c), "next = 末位 id");
+
+    // after=<a>&limit=2：增量 2 条（b,c），next = c
+    let resp = bearer(
+        &app,
+        BOOTSTRAP,
+        "GET",
+        &format!("/api/events?after={a}&limit=2"),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let evs = v["events"].as_array().expect("events 数组");
+    assert_eq!(evs.len(), 2, "after 增量恰 2 条：{v}");
+    assert_eq!(evs[0]["id"], serde_json::json!(b));
+    assert_eq!(evs[1]["id"], serde_json::json!(c));
+    assert_eq!(v["next"], serde_json::json!(c));
+
+    // limit=0 钳 [1,500] 下限 → 1：恰 1 条
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events?limit=0", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["events"].as_array().expect("events 数组").len(),
+        1,
+        "limit=0 钳 1：{v}"
+    );
+
+    // limit=999 → 钳 500：本库仅 3 条全量照回（上限不裁剪存量）
+    let resp = bearer(&app, BOOTSTRAP, "GET", "/api/events?limit=999", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(
+        v["events"].as_array().expect("events 数组").len(),
+        3,
+        "limit=999 钳 500（3 条全量照回）：{v}"
+    );
+}
