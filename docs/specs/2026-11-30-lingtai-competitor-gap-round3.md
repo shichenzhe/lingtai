@@ -23,7 +23,7 @@
 
 | # | 项 | 实质 | 来源/证据 | 复核 |
 |---|---|---|---|---|
-| A1 | **Skills-over-MCP 供给面**〔2026-11-30 回标：E1 先行已成——M94 合并 main（rmcp 3.12+2026-07-28 代际）；本项转 M95 在备（spec §3 设计已批，plan 待写）〕 | 灵台 skill 产物（gen skill-md/M92 skill_read 工具）升级为**经 MCP skills 面分发**（Claude Code 2.1.332 `server:skill` beta〔11-24〕/ OpenCode MCP skills 逐项批准〔11-29〕/ MCP 官方 Agent Skills 文档页/Zep Agent Skills 收费卡位）。M92 是工具形态，非 skills 供给形态——升级而非补课 | 路 2+路 1 交叉，五处同向 | ✅ 代码库核实形态差异 |
+| A1 | **Skills-over-MCP 供给面**〔2026-11-30 回标：E1 先行已成——M94 合并 main（rmcp 3.12+2026-07-28 代际）；**2026-12-01 终局：已收口=M95**（merge ab79fcc，DB 直供+订阅点亮；详见 §六）〕 | 灵台 skill 产物（gen skill-md/M92 skill_read 工具）升级为**经 MCP skills 面分发**（Claude Code 2.1.332 `server:skill` beta〔11-24〕/ OpenCode MCP skills 逐项批准〔11-29〕/ MCP 官方 Agent Skills 文档页/Zep Agent Skills 收费卡位）。M92 是工具形态，非 skills 供给形态——升级而非补课 | 路 2+路 1 交叉，五处同向 | ✅ 代码库核实形态差异 |
 | A2 | **prospective memory（到期触发记忆）** | `trigger_at` 类记忆+到期事件（经 webhook/调度投递）——记忆层品类**真空**（Mem0/Zep/Supermemory 无 reminder 面;完整形态只在个人 agent 品类 talorys）。灵台基础设施全在：TTL 调度、webhook 投递（M64/M72）、审批面 | 路 3 B4 | ✅ `trigger_at/remind` 零命中 |
 | A3 | **决策记忆生命周期（rejected 标记）** | 被否决方案再次命中时标注/告警（deja-vu `promote --state rejected`，Trendshift 日榜 #1）——deprecate+feedback 信号低改造成;对应 AML textual D 列（Memory Governance）得分项 | 路 3 A2 | ✅ 状态机无 rejected |
 | A4 | **记忆信任分级产品面**（上轮 A5 升级） | untrusted 标记位（M86）之上做显式信任分级（trusted/locked/宿主验证解锁）+ 投毒检测落 conflicts 审阅队列（M86 A3 已建）。业界从基准讨论走向产品面（Basic Memory 11-26/27;E²-Mem 检索面 redaction 互补形态） | 路 1+路 3 | ✅ untrusted 单级在 |
@@ -82,3 +82,9 @@
 - **A1 → M95 在备**：spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3 已批（DB 直供/全量投影/skills_supply 开关），plan 待写；终审三必带项（O-3 值向分歧、wire 闸负路径臂、stateless 超管臂）在 M94 里程碑记忆。
 - **M91 → 已合并 main（4f28450）**，B1 解锁可领；M91 三臂消融读数仍在跑（C1 维持等待）。
 - spike 实证补记：A1 与 E1 是**依赖链**而非并列项（Skills extension 硬依赖 2026-07-28 代际）——本轮原清单低估了 E1 的体量（sessionless 身份贯穿/Host 闸/priming 字节面）。
+
+## 六、回标（2026-12-01，M95 收口后）
+
+- **A1 → 已收口=M95**（merge ab79fcc no-ff 双父，树指纹恒等免复跑）：MemServer skills 四方法 DB 直供（supply_scope 身份钳制双径/100 钳+100KB 跳过/M92 三通道同源逐字节锚）+ capability 条件广告（[mcp] skills_supply 缺省 true）+ GET /api/events（限四 kind+payload 白名单——终审 R-M95-F-1 收敛跨租户泄露面）+ subscriptions/listen 游标轮询点亮（身份链闭合+供给面可见性门+scan 游标根治网关钝滞）。终审 With fixes 修复波全清；test-all 65 suites/1913 passed + accept-m3 ALL PASS。
+- 终审三必带项全部兑现：O-3 值向分歧记档（testing.md §3.5，实测 ttlMs:0/private 与记档互证）/ wire 闸负路径臂（-32020 头闸锁）/ stateless 超管直通臂。
+- **第一梯队仅余 B1**（StaleBench/HEAMS 双参评——M91 已解锁待领取）；C1 维持等待三臂读数。
