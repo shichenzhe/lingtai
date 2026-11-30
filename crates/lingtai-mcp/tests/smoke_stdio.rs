@@ -10,10 +10,12 @@ use std::sync::Arc;
 use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
 use rmcp::ServiceExt;
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
-fn args(v: serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
-    Some(v.as_object().unwrap().clone())
+// M94-T1：rmcp 3.12 CallToolRequestParams #[non_exhaustive] → 构造器
+// new().with_arguments()，args 助手随之去 Option 壳（断言零改动）
+fn args(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    v.as_object().unwrap().clone()
 }
 
 #[tokio::test]
@@ -116,15 +118,14 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 
     // mem_add → mem_get → mem_search 往返
     let added = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_add".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_add").with_arguments(args(serde_json::json!({
                 "type": "procedural",
                 "body": "发布前跑 lingtai export 校验",
                 "title": "发布检查单",
                 "tags": ["release"],
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(added.is_error, Some(true));
     let added_v = added.structured_content.expect("mem_add 结构化输出");
@@ -135,10 +136,10 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let id = added_v["id"].as_str().expect("id").to_string();
 
     let got = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args(serde_json::json!({"id": id})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_get")
+                .with_arguments(args(serde_json::json!({"id": id}))),
+        )
         .await?;
     let got_v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(got_v["body"], "发布前跑 lingtai export 校验");
@@ -149,33 +150,32 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     // 带 lt:t: 指针的记忆：mem_get → sources_readable=true + mem_source 回溯
     // （direct 面：scope personal:hjx 反解 owner=hjx，会话无行 → missing+note）
     let traced = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_add".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_add").with_arguments(args(serde_json::json!({
                 "type": "episodic",
                 "body": "带指针的记忆正文",
                 "sources": ["lt:t:mac-smoke:s-1:0123456789abcdef"],
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(traced.is_error, Some(true));
     let traced_v = traced.structured_content.expect("mem_add 结构化输出");
     let traced_id = traced_v["id"].as_str().expect("id").to_string();
 
     let got = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args(serde_json::json!({"id": traced_id})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_get")
+                .with_arguments(args(serde_json::json!({"id": traced_id}))),
+        )
         .await?;
     let got_v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(got_v["sources_readable"], true, "{got_v}");
 
     let src = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_source".into(),
-            arguments: args(serde_json::json!({"id": traced_id})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_source")
+                .with_arguments(args(serde_json::json!({"id": traced_id}))),
+        )
         .await?;
     assert_ne!(src.is_error, Some(true));
     let src_v = src.structured_content.expect("mem_source 结构化输出");
@@ -189,10 +189,10 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 
     // mem_source 未命中记忆 → null（与 mem_get 同契约）
     let src_miss = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_source".into(),
-            arguments: args(serde_json::json!({"id": "no-such-id"})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_source")
+                .with_arguments(args(serde_json::json!({"id": "no-such-id"}))),
+        )
         .await?;
     assert_ne!(src_miss.is_error, Some(true));
     assert!(
@@ -202,10 +202,10 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 
     // mem_get 未命中 → null（值为 null，经 JSON-RPC 往返后 structuredContent 缺席、正文为 "null"）
     let miss = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args(serde_json::json!({"id": "no-such-id"})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_get")
+                .with_arguments(args(serde_json::json!({"id": "no-such-id"}))),
+        )
         .await?;
     assert_ne!(miss.is_error, Some(true));
     assert!(
@@ -215,15 +215,15 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let miss_text = miss
         .content
         .first()
-        .and_then(|c| c.raw.as_text())
+        .and_then(|c| c.as_text())
         .map(|t| t.text.as_str());
     assert_eq!(miss_text, Some("null"));
 
     let found = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_search".into(),
-            arguments: args(serde_json::json!({"query": "export 校验"})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_search")
+                .with_arguments(args(serde_json::json!({"query": "export 校验"}))),
+        )
         .await?;
     let found_v = found.structured_content.expect("mem_search 结构化输出");
     // M47 T3 起 mem_search 包络 {hits, graph_hits?}（hits 条目形状不变）
@@ -242,25 +242,27 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 
     // mem_capture：kind=hook → "ok"；缺字段 transcript → Err 而非 panic；未知工具 → Err
     let cap = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_capture".into(),
-            arguments: args(serde_json::json!({"kind": "hook", "payload": {"tool": "mem_add"}})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_capture").with_arguments(args(
+                serde_json::json!({"kind": "hook", "payload": {"tool": "mem_add"}}),
+            )),
+        )
         .await?;
     assert!(!cap.is_error.unwrap_or(false));
     assert_eq!(
         cap.content
             .first()
-            .and_then(|c| c.raw.as_text())
+            .and_then(|c| c.as_text())
             .map(|t| t.text.as_str()),
         Some("ok")
     );
 
     let bad_transcript = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_capture".into(),
-            arguments: args(serde_json::json!({"kind": "transcript", "payload": {"machine": "m"}})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_capture").with_arguments(args(
+                serde_json::json!({"kind": "transcript", "payload": {"machine": "m"}}),
+            )),
+        )
         .await;
     assert!(
         bad_transcript.is_err(),
@@ -268,10 +270,9 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     );
 
     let bad_type = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_add".into(),
-            arguments: args(serde_json::json!({"type": "bogus", "body": "类型错误的记忆内容"})),
-        })
+        .call_tool(CallToolRequestParams::new("mem_add").with_arguments(args(
+            serde_json::json!({"type": "bogus", "body": "类型错误的记忆内容"}),
+        )))
         .await;
     assert!(
         bad_type.is_err(),
@@ -279,10 +280,9 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     );
 
     let unknown = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_nothing".into(),
-            arguments: args(serde_json::json!({})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_nothing").with_arguments(args(serde_json::json!({}))),
+        )
         .await;
     assert!(unknown.is_err(), "未知工具必须返回错误: {unknown:?}");
 
@@ -329,13 +329,12 @@ async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
 
     // scope="team:eng*"：只回 team:eng 子树（2 条）
     let found = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_search".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_search").with_arguments(args(serde_json::json!({
                 "query": "级联",
                 "scope": "team:eng*"
-            })),
-        })
+            }))),
+        )
         .await?;
     assert!(!found.is_error.unwrap_or(false));
     let v = found.structured_content.expect("mem_search 结构化输出");
@@ -356,20 +355,20 @@ async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
 
     // 无 scope 对照：全部 4 条（透传不吞参数）
     let found = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_search".into(),
-            arguments: args(serde_json::json!({"query": "级联"})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_search")
+                .with_arguments(args(serde_json::json!({"query": "级联"}))),
+        )
         .await?;
     let v = found.structured_content.expect("mem_search 结构化输出");
     assert_eq!(v["hits"].as_array().unwrap().len(), 4);
 
     // 纯星 `*` → 工具错误（invalid_params，不是 panic / 空结果）
     let bad = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_search".into(),
-            arguments: args(serde_json::json!({"query": "级联", "scope": "*"})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_search")
+                .with_arguments(args(serde_json::json!({"query": "级联", "scope": "*"}))),
+        )
         .await;
     assert!(bad.is_err(), "纯星应回工具错误：{bad:?}");
 
@@ -428,10 +427,7 @@ async fn mem_search_graph_hits_wire_three_states() -> anyhow::Result<()> {
         if let Some(s) = scope {
             a["scope"] = serde_json::json!(s);
         }
-        client.call_tool(CallToolRequestParam {
-            name: "mem_search".into(),
-            arguments: args(a),
-        })
+        client.call_tool(CallToolRequestParams::new("mem_search").with_arguments(args(a)))
     };
 
     // 态一：disabled（缺省）——{hits} 两键包络、graph_hits 缺席
@@ -508,14 +504,13 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     // 第二参是 default_scope、第三参才是 owner，MemServer 缺省回填
     // personal:hjx 会被门拒）
     let added = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_add".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_add").with_arguments(args(serde_json::json!({
                 "type": "episodic",
                 "body": "编辑目标原文",
                 "scope": "personal:default",
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(added.is_error, Some(true));
     let target_id = added.structured_content.expect("mem_add 结构化输出")["id"]
@@ -533,13 +528,12 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     // 1) mem_edit 往返：提案行 status=pending、sources[0] 前缀 lt:edit:；
     //    目标行评审期零改动（gated）
     let edited = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_edit".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_edit").with_arguments(args(serde_json::json!({
                 "id": target_id,
                 "body": "新正文至少十个汉字",
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(edited.is_error, Some(true));
     let proposal = edited.structured_content.expect("mem_edit 结构化输出");
@@ -556,20 +550,20 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     );
 
     let got = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args(serde_json::json!({"id": target_id})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_get")
+                .with_arguments(args(serde_json::json!({"id": target_id}))),
+        )
         .await?;
     let got_v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(got_v["body"], "编辑目标原文", "目标行评审期零改动: {got_v}");
 
     // 2) mem_edit 只传 id（全空 patch）→ 工具层 invalid_params
     let empty_patch = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_edit".into(),
-            arguments: args(serde_json::json!({"id": target_id})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_edit")
+                .with_arguments(args(serde_json::json!({"id": target_id}))),
+        )
         .await;
     assert!(
         empty_patch.is_err(),
@@ -578,14 +572,13 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
 
     // 目标二（deprecate 用）：edit 与 deprecate 同锁互斥，另起目标
     let added_b = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_add".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_add").with_arguments(args(serde_json::json!({
                 "type": "episodic",
                 "body": "废弃目标原文",
                 "scope": "personal:default",
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(added_b.is_error, Some(true));
     let target_b = added_b.structured_content.expect("mem_add 结构化输出")["id"]
@@ -603,13 +596,12 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     // 3) mem_deprecate 往返：reason 兼提案 body；提案行 status=pending、
     //    sources[0] 前缀 lt:deprecate:
     let deprecated = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_deprecate".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_deprecate").with_arguments(args(serde_json::json!({
                 "id": target_b,
                 "reason": "过时理由至少一句话吧",
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(deprecated.is_error, Some(true));
     let proposal_b = deprecated
@@ -629,10 +621,10 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
 
     // 4) mem_deprecate 缺 reason → invalid_params（reason 必填）
     let no_reason = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_deprecate".into(),
-            arguments: args(serde_json::json!({"id": target_b})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_deprecate")
+                .with_arguments(args(serde_json::json!({"id": target_b}))),
+        )
         .await;
     assert!(
         no_reason.is_err(),
@@ -670,14 +662,13 @@ async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
     let client = ().serve(client_transport).await?;
 
     let added = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_add".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_add").with_arguments(args(serde_json::json!({
                 "type": "episodic",
                 "body": "反馈目标记忆正文",
                 "scope": "personal:default",
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(added.is_error, Some(true));
     let target_id = added.structured_content.expect("mem_add 结构化输出")["id"]
@@ -687,20 +678,19 @@ async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
 
     // 1) mem_feedback 往返：adopted + query → "ok"（content text）
     let fb = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_feedback".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_feedback").with_arguments(args(serde_json::json!({
                 "memory_id": target_id,
                 "signal": "adopted",
                 "query": "怎么部署 lingtai",
-            })),
-        })
+            }))),
+        )
         .await?;
     assert_ne!(fb.is_error, Some(true));
     assert_eq!(
         fb.content
             .first()
-            .and_then(|c| c.raw.as_text())
+            .and_then(|c| c.as_text())
             .map(|t| t.text.as_str()),
         Some("ok"),
         "mem_feedback 返回 \"ok\"（String 正文形态）"
@@ -708,13 +698,12 @@ async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
 
     // 2) 非法 signal → 工具错误（core 枚举校验 → invalid_params，非 panic）
     let bad_signal = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_feedback".into(),
-            arguments: args(serde_json::json!({
+        .call_tool(
+            CallToolRequestParams::new("mem_feedback").with_arguments(args(serde_json::json!({
                 "memory_id": target_id,
                 "signal": "meh",
-            })),
-        })
+            }))),
+        )
         .await;
     assert!(
         bad_signal.is_err(),
@@ -723,10 +712,10 @@ async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
 
     // 3) 缺 memory_id（serde 必填缺键）→ rmcp 层 invalid_params
     let no_id = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_feedback".into(),
-            arguments: args(serde_json::json!({"signal": "adopted"})),
-        })
+        .call_tool(
+            CallToolRequestParams::new("mem_feedback")
+                .with_arguments(args(serde_json::json!({"signal": "adopted"}))),
+        )
         .await;
     assert!(
         no_id.is_err(),

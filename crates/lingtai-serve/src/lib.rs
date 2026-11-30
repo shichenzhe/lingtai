@@ -1098,6 +1098,25 @@ impl Clone for AppState {
     }
 }
 
+/// M94-T1（spec O-6 零漂移）：rmcp 3.12 起 streamable-http 服务入口
+/// 无条件校验 Host（`validate_dns_rebinding_headers`）——**缺 Host 头
+/// 且 URI 无 authority 的请求直接 400**（0.6.4 无此校验，行为是 Host
+/// 无关）。真 HTTP（hyper 恒合成 Host）不受影响，但 axum `oneshot`
+/// 形态（测试 `req()` 助手）不带 Host——挂本中间件给无 Host 请求补
+/// `Host: 127.0.0.1`，恢复 0.6.4 的接受语义（serve 面已
+/// `disable_allowed_hosts`，补值仅过 rmcp 的解析闸；wire 不可见）。
+async fn mcp_fill_missing_host(
+    mut req: axum::http::Request<axum::body::Body>,
+) -> axum::http::Request<axum::body::Body> {
+    if req.headers().get(axum::http::header::HOST).is_none() && req.uri().authority().is_none() {
+        req.headers_mut().insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static("127.0.0.1"),
+        );
+    }
+    req
+}
+
 /// 组装完整 router：REST + UI + `/mcp`（streamable http）。
 ///
 /// 鉴权关闭便捷入口（现状=M1 行为）：见 [`build_router_with_auth`]。
@@ -1144,8 +1163,22 @@ pub fn build_router_with_identities(
                     default_scope: default_scope.clone(),
                 })
             },
-            Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
+            // M94-T1：rmcp 3.12 起缺省 allowed_hosts=[localhost,127.0.0.1,::1]
+            // （DNS rebinding 防护）——serve 绑 0.0.0.0 且反代经容器网/局域网
+            // 访问，Host 校验会拒非 loopback Host；显式 disable 保零漂移。
+            // sse_retry=None 关掉 3.12 新增的 SSE priming 事件（空 `data: `
+            // + retry 提示；0.6.4 从不发送——SSE 首个 data 行恒 JSON-RPC
+            // 响应，既有 wire 测试逐行解析锁此形状）。会话层 per-request 流
+            // 的 priming 由 LocalSessionManager 自带 SessionConfig.sse_retry
+            // 控制（非 tower config）——一并关。
+            {
+                let mut session_manager = LocalSessionManager::default();
+                session_manager.session_config.sse_retry = None;
+                Arc::new(session_manager)
+            },
+            StreamableHttpServerConfig::default()
+                .disable_allowed_hosts()
+                .with_sse_retry(None),
         )
     };
     // M68：/mcp 同层覆盖（R-M68-4）——独立子 router 挂层再并入（UI 面
@@ -1154,11 +1187,14 @@ pub fn build_router_with_identities(
     let mcp_router = match rate_limiter.clone() {
         Some(rl) => axum::Router::<Arc<AppState>>::new()
             .route_service("/mcp", mcp)
+            .layer(axum::middleware::map_request(mcp_fill_missing_host))
             .layer(axum::middleware::from_fn_with_state(
                 rl,
                 rate_limit::rate_limit_mw,
             )),
-        None => axum::Router::<Arc<AppState>>::new().route_service("/mcp", mcp),
+        None => axum::Router::<Arc<AppState>>::new()
+            .route_service("/mcp", mcp)
+            .layer(axum::middleware::map_request(mcp_fill_missing_host)),
     };
     // M73 Task 2（实现裁定，brief 装配节）：oauth 端点组独立子 router +
     // 自挂 rate_limit_mw（from_fn_with_state(rl, ...) 与 M68 的 /api、

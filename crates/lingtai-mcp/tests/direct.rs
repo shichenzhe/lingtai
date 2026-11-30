@@ -2611,15 +2611,14 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     });
     let client = ().serve(cli_tx).await.unwrap();
     let got = client
-        .call_tool(rmcp::model::CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: Some(
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("mem_get").with_arguments(
                 serde_json::json!({ "id": dto.id })
                     .as_object()
                     .unwrap()
                     .clone(),
             ),
-        })
+        )
         .await
         .unwrap();
     let v = got.structured_content.expect("mem_get 结构化输出");
@@ -2928,10 +2927,10 @@ async fn wire_text(
     // 协议层 Err（invalid_params 等工具 Err 的传播形态——mem_search 钳制
     // 同款）与 is_error 内容两径都归入错误路径
     let got = match client
-        .call_tool(rmcp::model::CallToolRequestParam {
-            name: name.to_string().into(),
-            arguments: Some(args.as_object().unwrap().clone()),
-        })
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new(name.to_string())
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
         .await
     {
         Ok(g) => g,
@@ -2941,7 +2940,7 @@ async fn wire_text(
     let text = got
         .content
         .first()
-        .and_then(|c| c.raw.as_text())
+        .and_then(|c| c.as_text())
         .map(|t| t.text.as_str().to_string())
         .unwrap_or_default();
     (is_err, text)
