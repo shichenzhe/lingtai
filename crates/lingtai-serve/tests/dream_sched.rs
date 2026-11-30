@@ -31,6 +31,7 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

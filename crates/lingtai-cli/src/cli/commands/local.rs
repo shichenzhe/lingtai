@@ -74,6 +74,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
             let server = MemServer {
                 backend,
                 default_scope,
+                skills_supply: true,
             };
             let (stdin, stdout) = rmcp::transport::io::stdio();
             let running = server.serve((stdin, stdout)).await?;
@@ -134,6 +135,7 @@ fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
             Ok(MemServer {
                 backend,
                 default_scope: default_scope.clone(),
+                skills_supply: true,
             })
         },
         // M94-T1（R-M94-T1-2）：rmcp 3.12 起每个 SSE 流首部发空载荷 priming
@@ -190,6 +192,7 @@ mod tests {
             mcp: MemServer {
                 backend: Arc::new(DirectBackend::with_defaults(lt)),
                 default_scope: "personal:default".into(),
+                skills_supply: true,
             },
             ldap: None,
             ldap_verifier: None,
@@ -243,6 +246,7 @@ mod tests {
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
+                skills_supply: true,
             },
             ldap: None,
             ldap_verifier: None,
@@ -559,6 +563,7 @@ mod tests {
             mcp: MemServer {
                 backend,
                 default_scope: "personal:accept".into(),
+                skills_supply: true,
             },
             ldap: None,
             ldap_verifier: None,
@@ -693,6 +698,7 @@ mod tests {
                 mcp: MemServer {
                     backend: Arc::new(DirectBackend::with_defaults(lt)),
                     default_scope: "personal:default".into(),
+                    skills_supply: true,
                 },
                 ldap: None,
                 ldap_verifier: None,

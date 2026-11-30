@@ -10,7 +10,7 @@
 
 | 接入面 | 命令 / 机制 | 作用 |
 |---|---|---|
-| MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆 |
+| MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有 skills 供给面（M95） |
 | REST API | `http://<host>:8420/api/...` | 脚本/服务直连集成（[api.zh-CN.md](api.zh-CN.md)） |
 | Web UI | `http://<host>:8420/` | 零 JS 浏览器控制台（审核/统计/管理面） |
 | watch 同步 | `lingtai watch` | 本地 auto memory 目录与服务端双向同步 |
@@ -97,6 +97,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 gen 即同步。
 - **暴露面提示**：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。
 - **运行时直读通道（M92）**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 gen；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai index --skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
+- **MCP 供给通道（M95，SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 gen 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §13）。
 
 完整形态与边界见 [api.zh-CN.md](api.zh-CN.md) §5。
 

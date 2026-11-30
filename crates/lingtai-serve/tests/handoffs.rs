@@ -448,6 +448,7 @@ async fn handoff_trust_mode_no_auth() {
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

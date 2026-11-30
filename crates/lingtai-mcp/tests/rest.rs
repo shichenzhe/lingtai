@@ -1,8 +1,13 @@
 //! RestBackend 集成测试（TDD Step 1）：wiremock 模拟 lingtai-serve 的 `/api`
 //! 契约，锁定 URL/方法/查询参数与 404→None、5xx→Err 的错误约定。
 
-use lingtai_core::model::ProposalPatch;
-use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryBackend, RestBackend};
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
+use lingtai_mcp::{
+    AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, RestBackend, render_skill_md,
+};
 use wiremock::matchers::{self, body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -170,8 +175,6 @@ async fn rest_backend_capture_and_index() {
 }
 
 // ---- M31（spec §A4-2/A4-3）：mem_source 指针回溯 + mem_get sources_readable ----
-
-use std::sync::Arc;
 
 use lingtai_mcp::MemServer;
 use rmcp::ServiceExt;
@@ -1873,4 +1876,237 @@ async fn rest_backend_list_skills_forwards_without_scope() {
     let got = b.list_skills(None, 50).await.unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].id, "01C");
+}
+
+// ---- M95：rest 形态 skills 同源锚（Skill 构造面与 wire 等价由 smoke_stdio
+// 网关往返补足——本文件是 backend 层测试，无 rmcp wire）----
+
+/// rest 面播种 active procedural（wiremock 中继既有 /api/memories；mock 体
+/// = direct 面真库行的 DTO 序列化——serve `to_dto` 产出同型 `MemoryDto`，
+/// wire 形状一致）→ `backend.list_skills` 返回经 wire 反序列化的 DTO →
+/// `render_skill_md` 产出与 direct 面（同库直取）逐字节一致。三消费通道
+/// （gen 落盘 / skill_read 工具 / M95 skills 面）渲染单源 `render_skill_md`
+/// 在此锚定 rest 形态分支：wire 序列化往返不改变渲染输入。
+#[tokio::test]
+async fn rest_backend_skill_render_matches_direct_face() {
+    // direct 面：真 core 播种 active procedural（id 服务端生成——mock 体由
+    // 该行 DTO 序列化而来，id/modified_at 天然对齐）
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let direct = DirectBackend::with_defaults(lt.clone());
+    lt.add(NewMemory {
+        type_: MemoryType::Procedural,
+        scope: "personal:default".into(),
+        title: Some("发布检查单".into()),
+        body: "发布前跑 lingtai export 校验".into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec!["release".into()],
+        sources: vec![],
+        expires_at: None,
+    })
+    .await
+    .unwrap();
+    let direct_dtos = direct.list_skills(None, 200).await.unwrap();
+    assert_eq!(direct_dtos.len(), 1, "direct 面恰一条 active procedural");
+
+    // rest 面：中继既有 /api/memories（过滤语义在服务端，DTO 透传不重判）
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            serde_json::to_value(&direct_dtos[0]).unwrap()
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let rest_dtos = b.list_skills(None, 200).await.unwrap();
+
+    // 同源锚：rest 面 wire 反序列化 DTO 渲染 == direct 面同库行渲染（逐字节）
+    assert_eq!(rest_dtos.len(), 1);
+    assert_eq!(rest_dtos[0], direct_dtos[0], "wire 往返 DTO 零漂移");
+    assert_eq!(
+        render_skill_md(&rest_dtos[0]),
+        render_skill_md(&direct_dtos[0]),
+        "rest 面 skills 渲染与 direct 面逐字节一致"
+    );
+}
+
+/// （M95-T3）事件游标增量读中继：GET `/api/events`——after 在场带段/
+/// None 不带段两形态 + 行镜像解码回组 `Event` 五字段 + 非 2xx Err 携
+/// 上游状态码（feedback 同口径）。serve 端 `{events, next}` 契约见
+/// lingtai-serve webhooks.rs `events_cursor_read` 臂。
+#[tokio::test]
+async fn rest_backend_list_events_since_relays_cursor_read() {
+    let server = MockServer::start().await;
+    let row = |id: &str, kind: &str| {
+        serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "actor": "dream",
+            "payload": { "memory_id": "m1", "pipeline": "encode" },
+            "at": "2026-11-30T08:00:00Z",
+        })
+    };
+    // after=Some(&"01A…")：带 after 段 + limit=200（listen 循环批窗）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("after", "01ANCHORANCHORANCHORANCHORAN"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [row("01EVENT00000000000000000000", "memories.approved")],
+            "next": "01EVENT00000000000000000000",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // after=None：不带 after 段（从头）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(matchers::query_param_is_missing("after"))
+        .and(query_param("limit", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [],
+            "next": serde_json::Value::Null,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 5xx → Err（透出状态码，不静默——listen 循环按游标读失败跳过）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("limit", "2"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    let (evs, scan) = b
+        .list_events_since(Some("01ANCHORANCHORANCHORANCHORAN"), 200)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "增量恰 1 条");
+    assert_eq!(evs[0].id, "01EVENT00000000000000000000");
+    assert_eq!(evs[0].kind, "memories.approved");
+    assert_eq!(evs[0].actor, "dream");
+    assert_eq!(evs[0].at, "2026-11-30T08:00:00Z");
+    assert_eq!(
+        evs[0].payload["memory_id"],
+        serde_json::json!("m1"),
+        "payload 元数据透传"
+    );
+    // （M95 终审 F-2b）scan 位 = 路由 next 原样透传（本 mock 中 next 与
+    // 行 id 同值——中继不加工）
+    assert_eq!(scan.as_deref(), Some("01EVENT00000000000000000000"));
+
+    let (evs, scan) = b.list_events_since(None, 1).await.unwrap();
+    assert!(evs.is_empty(), "None 从头形态空批照回空集");
+    assert!(scan.is_none(), "空批 next=null → scan 位 None");
+
+    let err = b.list_events_since(None, 2).await.unwrap_err();
+    assert!(
+        err.to_string().contains("500"),
+        "错误应携带上游状态码: {err}"
+    );
+}
+
+/// （M95 终审 F-2b）scan 位根治锁：路由按 kind 过滤后 rows 是幸存行、
+/// `next` 才是原始扫描位——两页 mock（页 1 = 3 条非四 kind 行 + next =
+/// 页尾 id〔原始扫描位，**不在** rows 内〕；页 2 = 1 条四 kind 行 +
+/// next = 该行 id）→ 断言中继返回行集的同时 scan 位越过页 1 全部行
+/// （tuple 第二分量 = 页 1 尾 id ≠ 页 1 幸存行批尾——旧「取 rows 批末
+/// id」形态在此会钝滞，本测试锁死回归）。
+#[tokio::test]
+async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
+    let server = MockServer::start().await;
+    let row = |id: &str, kind: &str| {
+        serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "actor": "system",
+            "payload": { "memory_id": "m1" },
+            "at": "2026-11-30T08:00:00Z",
+        })
+    };
+    // 页 1：after=A → 3 条 memory.feedback（白名单外，路由本应滤出——
+    // 本 mock 直接扮演路由过滤后的响应形态）+ next = 原始扫描位（批尾
+    // 第 4 条也是 feedback，被滤出不进 rows——scan 位越过 3 条幸存…非
+    // 幸存行）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("after", "01PAGE1ANCHOR0000000000000000"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [
+                row("01FB00000000000000000000000001", "memory.feedback"),
+                row("01FB00000000000000000000000002", "memory.feedback"),
+                row("01FB00000000000000000000000003", "memory.feedback"),
+            ],
+            "next": "01RAWTAIL0000000000000000000001",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 页 2：after=原始扫描位 → 1 条四 kind 行 + next = 该行 id（原始批尾
+    // 即本行——四 kind 行不被滤，scan = 行 id）
+    Mock::given(method("GET"))
+        .and(path("/api/events"))
+        .and(query_param("after", "01RAWTAIL0000000000000000000001"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [row("01APPROVED0000000000000000000001", "memories.approved")],
+            "next": "01APPROVED0000000000000000000001",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // 页 1：rows = 3 条 feedback；scan 位 = 原始批尾（≠ rows 批末
+    // 01FB…03——**越过页 1 全部行**，listen 据此下跳从页 2 起读）
+    let (rows, scan) = b
+        .list_events_since(Some("01PAGE1ANCHOR0000000000000000"), 200)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "页 1 幸存行恰 3 条");
+    assert!(
+        rows.iter().all(|e| e.kind == "memory.feedback"),
+        "页 1 行皆白名单外 kind（mock 扮演过滤后响应）"
+    );
+    assert_eq!(
+        scan.as_deref(),
+        Some("01RAWTAIL0000000000000000000001"),
+        "scan 位 = 原始扫描位（越过页 1 全部行）：{scan:?}"
+    );
+    assert_ne!(
+        scan.as_deref(),
+        rows.last().map(|e| e.id.as_str()),
+        "scan 位 ≠ rows 批末（旧形态在此钝滞——根治锁）"
+    );
+    // 页 2：从原始扫描位续读 → 四 kind 行 + scan = 行 id
+    let (rows, scan) = b
+        .list_events_since(Some("01RAWTAIL0000000000000000000001"), 200)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "页 2 恰 1 条");
+    assert_eq!(rows[0].kind, "memories.approved", "页 2 为四 kind 行");
+    assert_eq!(
+        scan.as_deref(),
+        Some("01APPROVED0000000000000000000001"),
+        "页 2 scan 位 = 该行 id（原始批尾即本行）"
+    );
 }

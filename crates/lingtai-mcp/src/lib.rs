@@ -22,12 +22,16 @@ use rmcp::handler::server::common::{AsRequestContext, FromContextPart};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ProtocolVersion,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, ErrorData, GetSkillRequestParams, GetSkillResult,
+    Implementation, ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource,
+    SkillResources,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
+use lingtai_core::backend::Event;
 use lingtai_core::model::ProposalPatch;
 
 /// 记忆 DTO：`core::Memory` 的纯字符串投影，跨 backend 边界的稳定形状。
@@ -799,6 +803,25 @@ pub trait MemoryBackend: Send + Sync {
     ) -> anyhow::Result<()> {
         self.feedback(memory_id, signal, query).await
     }
+    /// （M95-T3，O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
+    /// 增量（ASC 升序，webhook 投递面同一游标原语）；`None` = 从头。
+    /// MCP 订阅 listen 循环（[`MemServer::listen`]）的数据面。返回
+    /// `(rows, scan_cursor)` 二元组（M95 终审 F-2b）：`rows` = 行集，
+    /// `scan_cursor` = **原始扫描位**（后端/路由实际扫到的批末 id——rest
+    /// 形态下路由按 kind 过滤，rows 是过滤后幸存行而 scan 恒原始批尾，
+    /// listen 据此越过白名单外区不钝滞；direct 形态 scan = rows 批尾，
+    /// 与旧行为逐字节同）。缺省法 = Err 未实现（沿 M78
+    /// `capture_with_owner` 三缺省法先例——仅 direct/rest 两形态覆写；
+    /// 第三方 backend 形态显式暴露未覆盖，listen 侧 Err 退化为「首批推
+    /// 全量历史」幂等无害语义）。
+    async fn list_events_since(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<Event>, Option<String>)> {
+        let _ = (after, limit);
+        anyhow::bail!("list_events_since 未实现（backend 形态未覆盖）")
+    }
 }
 
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
@@ -925,6 +948,137 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
     Ok(())
 }
 
+// ---- M95（spec 2026-11-30 §3.1-3.2）：skills 供给面——SEP-2640 skills/list
+// + skills/get + resources 读承载 SKILL.md。与 M92 gen 落盘 / skill_read
+// 工具构成**第三消费通道**，渲染单源 [`render_skill_md`] 逐字节同源。 ----
+
+/// （M95）skills 供给面客户端上限（Claude Code 每 server 100 skills）。
+const SKILL_SUPPLY_MAX: usize = 100;
+/// （M95）SKILL.md 单文件字节上限（客户端扫描上限 100KB；超限跳过供给）。
+const SKILL_MD_MAX_BYTES: usize = 100 * 1024;
+
+/// （M95）skill URI（单源——list_skills/get_skill/list_resources/
+/// read_resource 四方法与测试同构）：`skill://lingtai-<id>/SKILL.md`。
+fn skill_uri(id: &str) -> String {
+    format!("skill://lingtai-{id}/SKILL.md")
+}
+
+/// （M95-T3，R-M95-T3-1）事件 payload 的记忆 id 提取面：`memory_id` ∪
+/// `target_id` ∪ `memory_ids[]`（复数数组逐个）——四 supply-relevant kind
+/// 的真实 payload 键域全覆盖（键域以 core 落库点为准，宽容提取：缺键
+/// 跳过、非串值不取）：
+/// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 六管道
+///   生产者 encode/upgrade/profile/promote/audit/audit_write 自动批准落库）
+/// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
+///   （rewrite 联动软失效批量，core lib.rs:1093——数组形状唯一来源）
+/// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,
+///   target_id, actor}`（M51 提案批准单点 core lib.rs:706/715——target
+///   = 被改/被弃记忆行）
+///
+/// 单事件多 id（invalidated 批量）→ 多个 URI；同 URI 重复由调用方去重
+/// （accepted 集命中判定天然幂等，通知帧量由 Minor-5 批收集控制）。
+fn event_memory_ids(payload: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(id) = payload.get("memory_id").and_then(|v| v.as_str()) {
+        out.push(id.to_string());
+    }
+    if let Some(id) = payload.get("target_id").and_then(|v| v.as_str()) {
+        out.push(id.to_string());
+    }
+    if let Some(ids) = payload.get("memory_ids").and_then(|v| v.as_array()) {
+        out.extend(ids.iter().filter_map(|v| v.as_str()).map(str::to_string));
+    }
+    out
+}
+
+/// （M95 终审 F-2）supply-relevant kind 判定单点：记忆变更四类——dream
+/// 自动批准 / rewrite 联动失效 / M51 两提案 apply。常量单源 core pub
+/// （`INVALIDATE_EVENT_KIND` 自本修复波转 pub——原 core 私有迫使本面
+/// 同串字面量手抄的形态退役）；serve 侧 events 路由 kind 白名单同集
+/// （R-M95-F-1——两消费面 kind 域收敛）。feedback 等非内容事件不入集
+/// （终审 Minor-4）。
+fn is_supply_relevant_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        lingtai_core::APPROVED_EVENT_KIND
+            | lingtai_core::INVALIDATE_EVENT_KIND
+            | lingtai_core::EVENT_MEMORY_EDIT_APPLIED
+            | lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED
+    )
+}
+
+impl MemServer {
+    /// （M95）供给查询：backend.list_skills 最新 200 窗口内全量（active
+    /// procedural，offset=0；实取 limit 200——配合后端 ORDER BY
+    /// modified_at DESC 语义正确）→ TTL 二次门（skill_row_expired，与
+    /// skill_read 同口径——rest 面中继不保证 exclude_expired）→
+    /// `modified_at` 降序（String RFC3339 统一 UTC 定长形态下字典序即
+    /// 时间序——core now_rfc3339 固定 9 位纳秒，同款注释在 sqlite.rs）→
+    /// 超 [`SKILL_SUPPLY_MAX`] 钳最新（warn）→ `render_skill_md` 产出
+    /// （与 gen 落盘/skill_read 逐字节同源）→ 超 [`SKILL_MD_MAX_BYTES`]
+    /// 跳过（warn）。scope 由调用方经 [`Self::supply_scope`] 钳制后传入
+    /// （None = 无过滤全库）。
+    async fn supply_skills(&self, scope: Option<&str>) -> anyhow::Result<Vec<(MemoryDto, String)>> {
+        let mems = self.backend.list_skills(scope, 200).await?;
+        let mut mems: Vec<_> = mems.into_iter().filter(|m| !skill_row_expired(m)).collect();
+        mems.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+        if mems.len() > SKILL_SUPPLY_MAX {
+            tracing::warn!(
+                total = mems.len(),
+                cap = SKILL_SUPPLY_MAX,
+                "skills 供给面超上限：钳最新"
+            );
+            mems.truncate(SKILL_SUPPLY_MAX);
+        }
+        let mut out = Vec::with_capacity(mems.len());
+        for m in mems {
+            let md = render_skill_md(&m);
+            if md.len() > SKILL_MD_MAX_BYTES {
+                tracing::warn!(memory_id = %m.id, bytes = md.len(), "SKILL.md 超字节上限：跳过供给");
+                continue;
+            }
+            out.push((m, md));
+        }
+        Ok(out)
+    }
+
+    /// （M95）供给面 scope 钳制**单点**（T1 审查 Important-1 抽取——四
+    /// handler 方法原各持一份逐字重复的双径块，可见性钳制属安全敏感面，
+    /// verbatim 重复未来会静默分叉）：非超管 → [`resolve_scope`] 单点
+    /// （requested=None，缺省回填本人库）；超管/无身份 → `None` 透传
+    /// （无过滤全库——skill_list 工具自由路径同款语义，spec §3.2「可见性
+    /// 语义与 skill_list 工具一致」）。Err = resolve_scope 的显式越界
+    /// invalid_params（不静默改写防语义欺骗）。
+    ///
+    /// skill_list 工具内既有同款块**不拢入**：该面 wire 参数带显式
+    /// requested scope（Option 透传），形态与本面（无 requested）不同源；
+    /// 硬拢会把两语义拧成一处（审查裁定「不动则不扩 diff 面」）。
+    fn supply_scope(&self, identity: &IdentityPart) -> Result<Option<String>, ErrorData> {
+        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
+            Ok(Some(
+                resolve_scope(None, &self.default_scope, identity)
+                    .map_err(|msg| ErrorData::invalid_params(msg, None))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// （M95）RequestContext 上的身份提取——与既有 `FromContextPart
+    /// for IdentityPart`（:840-852）提取链逐字节同构（RequestContext
+    /// .extensions: Extensions，service.rs:1281 实证），只是入口从
+    /// ToolCallContext 换成裸 RequestContext。
+    fn identity_from_request(context: &RequestContext<RoleServer>) -> IdentityPart {
+        IdentityPart(
+            context
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|p| p.extensions.get::<MemIdentity>())
+                .cloned(),
+        )
+    }
+}
+
 /// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（M31 起含
 /// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
 /// mem_feedback；M92 起含 skill 投影两件 skill_list/skill_read——R-M92-2
@@ -933,6 +1087,9 @@ fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<()
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
+    /// （M95）skills 供给开关——`true` 广告 skills/resources capability 并
+    /// 供给 skills 面；`false` 关闭（企业自审场景）。缺省 `true`（全量投影）。
+    pub skills_supply: bool,
 }
 
 impl MemServer {
@@ -943,6 +1100,7 @@ impl MemServer {
         Self {
             backend,
             default_scope: default_scope.into(),
+            skills_supply: true,
         }
     }
 
@@ -1523,16 +1681,366 @@ impl ServerHandler for MemServer {
 
     // M94-T1：rmcp 3.12 起 get_info 返回 ServerConfig（=InitializeResult
     // 别名；ServerInfo 已 deprecated）——wire 形状不变（同结构同字段）。
+    // M95：skills_supply=true 时条件广告 skills（SEP-2640 扩展键）+
+    // resources（skills 寄生 resources——rmcp capabilities.rs 文档：须同时
+    // enable_resources 并经 resources/read 承载 SKILL.md）+ list_changed
+    // （supported_by 对 resourcesListChanged 的放行门）+ subscribe（M95-T3：
+    // supported_by 对 resourceSubscriptions 的放行门——model.rs:2387 实证
+    // subscribe 未广告时 per-URI 订阅被整体削掉）；false 恒 tools 单面
+    // （企业自审零漂移形态 = M94 现状）。
     fn get_info(&self) -> ServerConfig {
         // Implementation 3.12 起 #[non_exhaustive]（外部 crate 禁 struct
         // 字面量）→ 构造走 new(name, version)（title/description/icons/
-        // website_url 恒 None，与 0.6.4 字面量同形零漂移）。
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("lingtai", env!("CARGO_PKG_VERSION")),
-        )
+        // website_url 恒 None，与 0.6.4 字面量同形零漂移）。builder 类型态
+        // 使 if/else 分支泛型不同——两分支各自 build 成 ServerCapabilities
+        // 具体类型再合流。
+        let caps = if self.skills_supply {
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_resources_list_changed()
+                .enable_resources_subscribe()
+                .enable_skills()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerConfig::new(caps).with_server_info(Implementation::new(
+            "lingtai",
+            env!("CARGO_PKG_VERSION"),
+        ))
         .with_instructions(
             "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).",
         )
+    }
+
+    // ---- M95：skills 供给面四方法（rmcp ServerHandler SEP-2640 + resources
+    // 读承载）。scope 钳制走 M76 双径（skill_list 工具同款语义，spec §3.2
+    // 「可见性语义与 skill_list 工具一致」），单点在 [`Self::supply_scope`]
+    // ——非超管 → resolve_scope（缺省回填本人库）；超管/无身份 → None 透
+    // 传（无过滤全库）。brief 草案的无条件 resolve_scope(None) 在超管臂会
+    // 滤到 default_scope（与 skill_list 工具的「超管=无过滤全库」相悖，也
+    // 与本文件 wire 测试清单「admin Bearer 见全域」矛盾）——按 spec/测试
+    // 清单/M92 先例三源对齐的双径形态落（差异已记 task 报告）。
+
+    /// （M95）`skills/list`：active procedural 全量投影（supply_skills 单点
+    /// 钳制），每条一个 Skill 条目（frontmatter 与 M92 skill_list 工具
+    /// name+description 同源；resources[0] = SKILL.md 字节 + sha256 digest
+    /// ——rmcp dispatch 层 validate_skills 逐条校验，from_bytes 天然满足）。
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let skills = supply
+            .into_iter()
+            .map(|(m, md)| {
+                let uri = skill_uri(&m.id);
+                Skill::new(
+                    uri.clone(),
+                    SkillFrontmatter::new(format!("lingtai-{}", m.id), skill_description(&m)),
+                    SkillResources::Files(vec![SkillResource::from_bytes(uri, md.as_bytes())]),
+                )
+            })
+            .collect();
+        Ok(ListSkillsResult::with_all_items(skills))
+    }
+
+    /// （M95）`skills/get`：单条 skill 条目。uri 形态
+    /// `skill://lingtai-<id>/SKILL.md` → skill_name_to_id 复用（M92 防御
+    /// 反解：空/路径分隔符/../非 [a-z0-9] → invalid_params）；不在供给面
+    /// （不在场 / 非本人库——不区分不泄漏在场性）→ invalid_params（rmcp
+    /// get_skill 缺省即 -32602 语义）。
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
+        let name = request
+            .uri
+            .strip_prefix("skill://")
+            .and_then(|s| s.strip_suffix("/SKILL.md"))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("非 skill URI：{}", request.uri), None)
+            })?;
+        let id = skill_name_to_id(name)?;
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let (m, md) = supply
+            .into_iter()
+            .find(|(m, _)| m.id == id)
+            .ok_or_else(|| ErrorData::invalid_params(format!("skill 不在供给面：{name}"), None))?;
+        let uri = skill_uri(&m.id);
+        Ok(GetSkillResult::new(Skill::new(
+            uri.clone(),
+            SkillFrontmatter::new(name.to_string(), skill_description(&m)),
+            SkillResources::Files(vec![SkillResource::from_bytes(uri, md.as_bytes())]),
+        )))
+    }
+
+    /// （M95）`resources/list`：与 list_skills 同源同钳制（supply_skills 单
+    /// 点）——每 skill 一行 SKILL.md Resource（description = headline 同源；
+    /// rmcp Resource #[non_exhaustive] 禁 struct 字面量 → new+builder，
+    /// brief 草案的列举形态按 3.12 实际定义适配）。
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let items = supply
+            .into_iter()
+            .map(|(m, md)| {
+                Resource::new(skill_uri(&m.id), format!("lingtai-{}", m.id))
+                    .with_description(skill_headline(&m))
+                    .with_mime_type("text/markdown")
+                    .with_size(md.len() as u64)
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(items))
+    }
+
+    /// （M95）`resources/read`：SKILL.md 字节直读（mime_type=text/markdown）
+    /// ——与 gen 落盘/skill_read 逐字节同源（render_skill_md 单源）。
+    /// 老代际 peer 的 resultType/cache 剥除由框架承担（M94 已实证）。
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let identity = Self::identity_from_request(&context);
+        // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
+        let scope = self.supply_scope(&identity)?;
+        let name = request
+            .uri
+            .strip_prefix("skill://")
+            .and_then(|s| s.strip_suffix("/SKILL.md"))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(format!("非 skill URI：{}", request.uri), None)
+            })?;
+        let id = skill_name_to_id(name)?;
+        let supply = self
+            .supply_skills(scope.as_deref())
+            .await
+            .map_err(err_data)?;
+        let (_, md) = supply
+            .into_iter()
+            .find(|(m, _)| m.id == id)
+            .ok_or_else(|| ErrorData::invalid_params(format!("skill 不在供给面：{name}"), None))?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(md, request.uri).with_mime_type("text/markdown"),
+        ])
+        .into())
+    }
+
+    // ---- M95-T3：订阅事件循环（O-4 裁定游标轮询——webhook 同构原语）----
+
+    /// （M95-T3）subscriptions/listen 事件循环：每 1s `list_events_since`
+    /// 游标增量拉取，supply-relevant kind 命中**且过供给面可见性门**（见
+    /// 下方 F-2 块）→ `notify_resource_list_changed`；accepted filter 含
+    /// resourceSubscriptions 时按事件 payload 记忆 id（提取面见
+    /// [`event_memory_ids`]——R-M95-T3-1 三键域）↔ skill URI 映射推
+    /// `notify_resource_updated`（M94 缺省「等 cancelled」的兑现点替换）。
+    /// 批内通知序 = list_changed 先于 resource_updated（Minor-5：新批准+
+    /// 已订阅 URI 场景客户端先见列表变化再见内容更新）。退出 =
+    /// `context.cancelled()`（select! 臂；客户端断连时 tower 层取消
+    /// request ct / drop 本 future——DropGuard 收尾，两路同收敛）。
+    ///
+    /// （M95 终审 F-2）身份链闭合 + 供给面可见性门：
+    /// - 起手读请求身位走 [`Self::supply_scope`] 钳制单点（与 skills/list
+    ///   四方法同口径——原实现不读身份，任何 authed 客户端都收全域四
+    ///   kind 通知，跨租户可见性泄露面）；
+    /// - 无承诺位且无 per-URI 订阅 → 短路只等取消（终审 Minor-2：轮询
+    ///   纯空转形态收口）；
+    /// - 提取面限四 kind（终审 Minor-4：feedback 等非内容事件的
+    ///   memory_id 不再触发通知——游标推进按批末 scan 位覆盖全事件，
+    ///   不漏位，见下方 F-2b 块）；
+    /// - 每批惰性取订阅者供给面（[`Self::supply_skills`]）作可见性门：
+    ///   提取 id ∩ face ≠ ∅ 才产通知（空 face / 全不可见批 = 零帧）。
+    ///
+    /// （M95 终审 F-2b）游标推进 = scan 位优先：[`MemoryBackend::list_
+    /// events_since`] 返回 `(rows, scan)` 二元组——rest 形态 scan = 路由
+    /// **原始扫描位**（rows 经 kind 过滤，scan 越过白名单外区，轮询排水
+    /// 收敛不钝滞）；direct 形态 scan 恒 = rows 批尾（可观察行为不变）。
+    /// scan 缺位回退 rows 批尾，再缺位（空批）cursor 不动。
+    ///
+    /// 与 brief 草案的出入（记档）：
+    /// ① **游标锚定翻页到尾**——草案 `list_events_since(None, 1)` 取
+    ///   `evs.last()` 拿到的是**头**（该原语 ASC 从头，limit=1 返回最旧
+    ///   事件），cursor 锚在头而非尾，首批必推全量历史，与其注释「只推
+    ///   订阅后新事件」自相矛盾。改 500/批翻页（与 REST /api/events 上限
+    ///   同窗）到尾（批 < limit 即尾）；backend 未覆写（缺省法 Err）→
+    ///   退化 None（首批推全量历史，幂等无害——草案同语义容忍）。
+    /// ② **list_changed 按批去重**——草案逐事件发：一批 200 命中即 200
+    ///   帧重复通知；list_changed 是边沿触发语义，重发零信息量，批末至
+    ///   多一帧。
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        // （M95 终审 F-2）身份链闭合：listen 原先不读请求身位——订阅者
+        // 的可见性面悬空。supply_scope 钳制单点（非超管恒钳本人库/超管
+        // 与无身份 None 透传，与 skills/list 四方法同口径）；requested
+        // 恒 None，Err 形态不可达，直 ? 透传（返回值本就是 ErrorData，
+        // 无需再包一层 invalid_params）。
+        let identity = Self::identity_from_request(context.request_context());
+        let scope = self.supply_scope(&identity)?;
+        // accepted filter 两个承诺面（ack 时刻固定——rmcp establish 单次
+        // 协商；sink 侧按同集闸门双保险一致）。clone 出循环外持有；
+        // list_changed 承诺位用于 Minor-4 预闸（per-URI-only 订阅者不产
+        // 注定失败的帧与 warn）。
+        let list_changed_promised = context.accepted().resources_list_changed == Some(true);
+        let uri_subscribed: Vec<String> = context
+            .accepted()
+            .resource_subscriptions
+            .clone()
+            .unwrap_or_default();
+        if !list_changed_promised && uri_subscribed.is_empty() {
+            // （M95 终审 Minor-2）无承诺位且无 per-URI 订阅：listen 无任
+            // 何可发通知面——轮询纯空转，只等取消即收口。
+            context.cancelled().await;
+            return Ok(());
+        }
+        // 游标锚定：翻页到当前尾 event id（只推订阅后新事件）。空库首
+        // 批即空 → cursor 恒 None = 从头（无历史可漏）；锚定与并发写入
+        // 天然竞态——锚点快照后的新事件由轮询增量补齐（边界件至多迟
+        // 一跳，advisory 语义无损）。
+        const ANCHOR_PAGE: u32 = 500;
+        let mut cursor: Option<String> = None;
+        loop {
+            let (evs, scan) = match self
+                .backend
+                .list_events_since(cursor.as_deref(), ANCHOR_PAGE)
+                .await
+            {
+                // 缺省法 Err → cursor 恒 None（全量历史首批；Minor-2：warn
+                // 对齐轮询圈——退化语义非静默）
+                Err(e) => {
+                    tracing::warn!(error = %e, "订阅游标锚定读失败：退化为首批全量");
+                    break;
+                }
+                Ok(pair) => pair,
+            };
+            // （M95 终审 F-2b）锚定取 scan 位——rest 形态 scan = 路由原始
+            // 批尾（过滤批上锚点也落在真扫描位，不锚在幸存行尾）；direct
+            // 形态 scan 恒 = rows 批尾，行为不变。scan 缺位（空原始批）→
+            // 回退 rows 批尾（direct 同值）→ 再缺位（空库）cursor 保持
+            // None = 从头。
+            if let Some(c) = scan.or_else(|| evs.last().map(|e| e.id.clone())) {
+                cursor = Some(c);
+            }
+            if evs.len() < ANCHOR_PAGE as usize {
+                break;
+            }
+        }
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    let (evs, scan) = match self
+                        .backend
+                        .list_events_since(cursor.as_deref(), 200)
+                        .await
+                    {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "订阅游标读失败：本跳跳过");
+                            continue;
+                        }
+                    };
+                    // 批内提取（M95 终审 F-2）：提取面限四 kind（Minor-4
+                    // ——feedback 等非内容事件的 memory_id 不再触发通知）
+                    // ；游标推进见批末 scan 位赋值（覆盖全事件，不漏位）。
+                    let mut extracted: Vec<String> = Vec::new();
+                    for ev in &evs {
+                        if is_supply_relevant_kind(&ev.kind) {
+                            extracted.extend(event_memory_ids(&ev.payload));
+                        }
+                    }
+                    // 批内双收集（Minor-5）：list_changed 先于 resource_updated
+                    // 发出——新批准+已订阅 URI 场景客户端先见列表变化再见
+                    // 内容更新；updated 去重防同批多事件重复帧。
+                    //
+                    // （M95 终审 F-2）可见性门：每批惰性取订阅者供给面
+                    // （extracted 非空才 fetch——无四 kind 提取的批零 fetch
+                    // 零开销；提取出 id 而全数落空键的批与零帧同效，跳过
+                    // fetch 无观察差）。提取 id ∩ face ≠ ∅ 才产通知——空
+                    // face 或全不可见批 = 零帧（list_changed 与 updated 同
+                    // 门）；URI 只能来自 list_skills ≤100 面，face 外 id
+                    // 不推自洽（>200 窗口外同理）。Err 降级 warn + 本跳
+                    // 跳过（游标未动，下跳重试——与游标读失败同退化语义）。
+                    let mut list_changed = false;
+                    let mut updated: Vec<String> = Vec::new();
+                    if !extracted.is_empty() {
+                        let face: std::collections::HashSet<String> =
+                            match self.supply_skills(scope.as_deref()).await {
+                                Ok(supply) => supply.into_iter().map(|(m, _)| m.id).collect(),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "订阅批供给面读失败：本跳跳过");
+                                    continue;
+                                }
+                            };
+                        for mid in &extracted {
+                            if !face.contains(mid) {
+                                continue;
+                            }
+                            list_changed = true;
+                            // resourceSubscriptions：payload 记忆 id（三键域
+                            // 提取面——R-M95-T3-1）↔ skill://lingtai-<id>/
+                            // SKILL.md（skill_uri 单点）
+                            let uri = skill_uri(mid);
+                            if uri_subscribed.contains(&uri) && !updated.contains(&uri) {
+                                updated.push(uri);
+                            }
+                        }
+                    }
+                    // 通知发送失败（闸门拒绝/断流）→ log 后继续循环、游标
+                    // 照推——订阅是 advisory 面无投递保证（与 webhook 的
+                    // 重试语义有意分径：断流由 cancelled 臂/断连 drop 收
+                    // 敛，重订阅重置游标，漏推无累积）。Minor-4：未承诺
+                    // resourcesListChanged 的订阅（per-URI-only）预闸跳过
+                    // ——sink 必拒（NotificationNotAccepted），省帧省 warn。
+                    if list_changed && list_changed_promised {
+                        if let Err(e) = context.sink().notify_resource_list_changed().await {
+                            tracing::warn!(error = %e, "resource_list_changed 推送失败：本跳跳过");
+                        }
+                    }
+                    for uri in &updated {
+                        if let Err(e) = context.sink().notify_resource_updated(uri).await {
+                            tracing::warn!(error = %e, uri = %uri,
+                                "resource_updated 推送失败：本条跳过");
+                        }
+                    }
+                    // （M95 终审 F-2b）游标推进 = scan 位优先：rest 形态
+                    // scan = 路由**原始扫描位**（rows 经 kind 过滤，scan 越
+                    // 过白名单外区——每秒 200 raw 行排水，busy 部署收敛，
+                    // 不再钝滞在幸存行尾）；direct 形态 scan 恒 = rows 批尾
+                    // （可观察行为不变）。scan 缺位回退 rows 批尾；两者皆
+                    // 缺（空原始批）cursor 不动。推进置于通知判定之后——
+                    // face 读失败 continue 路径游标未动、下跳重试（与本跳
+                    // 跳过语义一致）；通知发送失败不影响推进（advisory 面
+                    // 游标照推，原口径不变）。
+                    if let Some(c) = scan.or_else(|| evs.last().map(|e| e.id.clone())) {
+                        cursor = Some(c);
+                    }
+                }
+            }
+        }
     }
 
     // M94-T2：双代际协议广告——2026-07-28（新代际：stateless/inline
@@ -1548,11 +2056,10 @@ impl ServerHandler for MemServer {
 
     // M94-T4：subscriptions/listen filter 协商——只接受能力面实际广告的
     // 订阅类型（supported_by 交 capabilities 裁剪；框架再对 requested 与
-    // 广告面求交）。当前能力面仅 tools 且无 list_changed → accepted
-    // filter 恒空集（诚实不虚诺，ack 里不承诺任何类别）；M95 技能资源化
-    // 点亮 resources 能力后此处自动放行对应类别，无需再改。listen 用框架
-    // 缺省（等 cancelled——M95 换事件循环；能力面无可映射的协议通知，
-    // 循环体无可发之物，YAGNI）。
+    // 广告面求交）。M94 时能力面仅 tools → accepted filter 恒空集；M95
+    // skills 供给点亮 resources/list_changed/subscribe 后对应类别自动放
+    // 行（M94 注释预言的兑现点），本函数语义不变。listen 循环本体见
+    // [`Self::listen`]（M95-T3 游标轮询）。
     fn accepted_subscription_filter(
         &self,
         requested: &rmcp::model::SubscriptionFilter,

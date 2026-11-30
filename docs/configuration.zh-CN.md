@@ -9,7 +9,7 @@
 
 写给部署或运行 lingtai 服务端的运维者，以及任何把 CLI 指向一个服务端的用户。
 
-阅读顺序：[配置面速览](#配置面速览)是一张全节地图；§1–§13 是逐节参考（键/缺省/语义）；§14 汇总降级铁则、刻意不设的键与已移除键。
+阅读顺序：[配置面速览](#配置面速览)是一张全节地图；§1–§14 是逐节参考（键/缺省/语义）；§15 汇总降级铁则、刻意不设的键与已移除键。
 
 ## 约定
 
@@ -23,7 +23,7 @@
   sed 's|8420|9420|; s|\./data|/srv/lingtai/data|' config.example.toml > config.toml
   ```
 
-- **降级铁则**：可选能力未配置时静默降级，绝不报错（全表见 §14）。
+- **降级铁则**：可选能力未配置时静默降级，绝不报错（全表见 §15）。
 - 部署形态与运维背景见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；架构背景见 [docs/architecture.zh-CN.md](architecture.zh-CN.md)。
 
 ## 配置面速览
@@ -42,6 +42,7 @@
 | `[webhook]` | 事件外发节奏与护栏 | 调度器恒起、走缺省 |
 | `[transcripts]` | 原始会话保留 | **缺省启用，30 天** |
 | `[search]` / `[search.type_weights]` | 检索排序参数 | 校准缺省，无须 LLM |
+| `[mcp]` | MCP skills 供给面（SEP-2640） | 开（`skills_supply = true`） |
 | `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关、watch/pull | 内置默认 |
 
 > 可直接抄用的推荐搭配在 `docs/recipes/`：**llm-tiered-config.md**（M82/M90 分级姿态——主模型管生成、小模型管判别/抽取、VLM 管 docs 图片）与 **finetune-bge-m3.md**（嵌入微调数据配方，GAP-9 延续）。
@@ -168,7 +169,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ## 5. LLM 能力（[llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision]）
 
-`[llm.*]` 全部可选——未配置 = 该能力关闭，不报错（见 §14）。端点全部 OpenAI 兼容（`base_url` 是含 `/v1` 前缀的兼容根）。
+`[llm.*]` 全部可选——未配置 = 该能力关闭，不报错（见 §15）。端点全部 OpenAI 兼容（`base_url` 是含 `/v1` 前缀的兼容根）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -188,7 +189,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 - 识别面：仅 markdown **内嵌相对路径**引用——`http(s)://` 与绝对路径原样跳过；PDF 文件只落抽取文本（内嵌图片不抽出）。
 - 预处理规则（常量硬编码、不可配）：长边 >1568 等比缩小 + JPEG q85 重编码；小图字节级透传；GIF 取首帧。
 - 思考模型须配 `enable_thinking = false`——否则正文留在 `reasoning_content`、该次调用按失败计（fail-open 保留原行）。
-- 缓存：以**原图** sha256 为键落 `<data_dir>/imgcache/`——客户端面见 §13。
+- 缓存：以**原图** sha256 为键落 `<data_dir>/imgcache/`——客户端面见 §14。
 
 ## 6. dream 离线固化（[dream] / [dream.link] / [dream.entity_graph]）
 
@@ -307,7 +308,22 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点——≤0/NaN/inf 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
 
-## 13. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
+## 13. MCP 面（[mcp]）
+
+单键（M95，spec §3.3）。整段可选——缺席即缺省姿态（零漂移）。
+
+| 节.键 | 缺省 | 说明 |
+|---|---|---|
+| `mcp.skills_supply` | true | MCP skills 供给面（SEP-2640）：全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe——客户端只见工具面的 M94 形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变 |
+
+姿态注记：
+
+- 供给面复用 M92 渲染器单源（`render_skill_md`）——每份 SKILL.md 与 `gen --target skill-md` 落盘及 `skill_read` 工具逐字节同源，无第二内容路径。
+- 限额是固定常量、非配置键：供给钳**最新 100** 条（客户端每 server 上限；`modified_at` 降序），渲染产物超 **100KB** 跳过供给——两者触发时均在日志 warn。
+- 身份钳制与工具面同款：非超管会话只见本人 `personal:<sub>` 的 skill（缺省 scope 回填、显式越界拒绝）；超管 / 无鉴权见全库（`skill_list` 语义）。
+- `config.example.toml` 只以注释形态携带此键（冻结的零生效键契约）。
+
+## 14. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
 
 客户端配置优先级：`LINGTAI_URL` / `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` > 内置默认（空白 env 视同未设）。`lingtai config init` 建骨架、`config set` 逐键改写；文件以 0600 权限落盘。
 
@@ -326,7 +342,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST——地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
 
-## 14. 缺省、降级与已移除键
+## 15. 缺省、降级与已移除键
 
 **降级铁则——未配置绝不等于坏：**
 
@@ -345,6 +361,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `ingest.agents = []` | 不起采集调度 |
 | `[webhook]` 段缺席 | 调度器仍按缺省跑（订阅在表侧） |
 | `[transcripts]` 段缺席 | **缺省生效——保留开（30 天）**；`retention_days = 0` 才是显式关闭 |
+| `[mcp]` 段缺席 | skills 供给面**开**（缺省 true——SEP-2640 capability 照广告）；`skills_supply = false` 才是显式关闭 |
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），watch 守护进程这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 

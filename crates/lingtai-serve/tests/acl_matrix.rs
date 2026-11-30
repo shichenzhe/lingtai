@@ -61,6 +61,7 @@ async fn seeded_state(dir: &Path) -> AppState {
         mcp: MemServer {
             backend,
             default_scope: "team:x".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -930,6 +931,7 @@ async fn matrix_m48_private_tightening_and_row_override() {
         mcp: MemServer {
             backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
             default_scope: "personal:default".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,
@@ -1332,6 +1334,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         mcp: MemServer {
             backend,
             default_scope: "personal:hjx".into(),
+            skills_supply: true,
         },
         ldap: None,
         ldap_verifier: None,

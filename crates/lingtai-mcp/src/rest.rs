@@ -34,6 +34,8 @@ use crate::{
     SourceEntry, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
+use lingtai_core::backend::Event;
+
 /// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
     pub base: reqwest::Url,
@@ -56,6 +58,43 @@ struct SearchResponse {
     graph_hits: Vec<GraphHitDto>,
     #[serde(default)]
     transcript_hits: Vec<TranscriptHitDto>,
+}
+
+/// （M95-T3）`GET /api/events` 的响应形状（serve 端 `{events, next}`）：
+/// 行结构本地镜像 core `Event`（该类型无 serde derive——沿本文件
+/// `SearchResponse`/`TranscriptView` 本地镜像先例解码后回组，不给 core
+/// 类型扩 derive 面；字段漂移由 serve 端 wire 契约锁）。M95 终审
+/// F-2b 起 `next` **本面消费**：路由按 kind 过滤后 rows 是幸存行，
+/// `next` 才是原始扫描位（scan cursor）——listen 游标据其越过白名单外
+/// 区（旧「取批末事件 id」形态在过滤批上会钝滞，裁定根治）。
+#[derive(serde::Deserialize)]
+struct EventsResponse {
+    events: Vec<EventRow>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+/// `events` 行镜像（id/kind/actor/payload/at 五键——serve 端 json! 手拼
+/// 同序）。
+#[derive(serde::Deserialize)]
+struct EventRow {
+    id: String,
+    kind: String,
+    actor: String,
+    payload: serde_json::Value,
+    at: String,
+}
+
+impl From<EventRow> for Event {
+    fn from(r: EventRow) -> Self {
+        Event {
+            id: r.id,
+            kind: r.kind,
+            actor: r.actor,
+            payload: r.payload,
+            at: r.at,
+        }
+    }
 }
 
 /// `/api/transcripts/{id}`（T2 端点）的响应形状：wire 以 T2 实现为准
@@ -718,6 +757,45 @@ impl MemoryBackend for RestBackend {
             bail!("POST /api/feedback failed: {status}: {body}");
         }
         Ok(())
+    }
+
+    /// （M95-T3）事件游标增量读中继：GET `/api/events?after=…&limit=…`
+    /// （webhook 投递面同原语的 REST 形态——本面即订阅 listen 的数据源）。
+    /// `after` None = 不带段（serve 端缺省从头）；limit 直传（serve 端
+    /// 钳 [1,500]——本面 200 批窗远在其内）。行镜像解码回组 `Event`
+    /// （[`EventsResponse`]）。M95 终审 F-2b：返回 `(幸存行, scan 位)`
+    /// ——scan 位 = 路由 `next`（**原始扫描位**：路由按 kind 过滤后 rows
+    /// 是幸存行、next 恒原始批尾，listen 游标据其越过白名单外区；缺键
+    /// /null 回退 None，listen 侧 or_else 批尾兜底）。非 2xx → Err 携
+    /// 上游状态码与响应体（沿 feedback 同口径）。
+    async fn list_events_since(
+        &self,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Event>, Option<String>)> {
+        let mut url = self.base.join("/api/events").context("join /api/events")?;
+        if let Some(a) = after {
+            url.query_pairs_mut().append_pair("after", a);
+        }
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/events")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("GET /api/events failed: {status}: {body}");
+        }
+        let decoded = resp
+            .json::<EventsResponse>()
+            .await
+            .context("decode /api/events response")?;
+        let scan = decoded.next;
+        Ok((decoded.events.into_iter().map(Event::from).collect(), scan))
     }
 
     async fn capture(&self, ev: CaptureEvent) -> Result<()> {
