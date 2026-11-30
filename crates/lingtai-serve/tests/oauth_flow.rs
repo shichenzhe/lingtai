@@ -223,6 +223,9 @@ async fn approve_code(
         .to_str()
         .expect("Location 应为 ASCII")
         .to_string();
+    // RFC 9207（SEP-2468）：授权响应必带 iss，值与 metadata 端点
+    // issuer 同源（issuer_from_headers）
+    assert!(loc.contains("iss="), "approve 授权响应应含 iss 参数：{loc}");
     let query = loc
         .strip_prefix(&format!("{REDIRECT_URI}?"))
         .unwrap_or_else(|| panic!("Location 应以 redirect_uri? 开头：{loc}"));
@@ -525,6 +528,67 @@ async fn full_flow_super() {
         claims["jti"].as_str().unwrap().len(),
         26,
         "jti 是 26 字符 ULID"
+    );
+}
+
+// ---- 1b. authorize 重定向 iss（RFC 9207 / SEP-2468，M94-T3） ----
+
+/// POST deny → 302 `error=access_denied&iss=`（deny 响应同样必带 iss；
+/// 值从请求 Host 头推导——与 metadata 端点 issuer 同源）。表单形态复制
+/// [`approve_code`] 既有 deny 变体（approve 表单 decision=deny），host 头
+/// 形态复制 [`token_exchange_raw`] 既有用例。
+#[tokio::test]
+async fn deny_authorization_response_carries_iss() {
+    let fxt = oauth_fixture();
+    let client_id = register_client(&fxt.app, None, &[REDIRECT_URI]).await;
+    let resp = req(
+        &fxt.app,
+        "POST",
+        "/oauth/authorize",
+        &[
+            (
+                "content-type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+            ("cookie".to_string(), format!("lingtai_auth={ADMIN_TOKEN}")),
+            ("host".to_string(), "lingtai.test:8420".to_string()),
+        ],
+        &qs(&[
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", REDIRECT_URI),
+            ("response_type", "code"),
+            ("code_challenge", CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("state", "st-t3"),
+            ("decision", "deny"),
+        ]),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FOUND, "deny 应 302");
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("应有 Location 头")
+        .to_str()
+        .expect("Location 应为 ASCII")
+        .to_string();
+    assert!(
+        loc.contains("error=access_denied"),
+        "deny 应带 error：{loc}"
+    );
+    assert!(loc.contains("state=st-t3"), "state 透传：{loc}");
+    // RFC 9207：deny 授权响应同样必带 iss
+    assert!(loc.contains("iss="), "deny 授权响应应含 iss 参数：{loc}");
+    let query = loc
+        .strip_prefix(&format!("{REDIRECT_URI}?"))
+        .unwrap_or_else(|| panic!("Location 应以 redirect_uri? 开头：{loc}"));
+    let iss = form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "iss")
+        .map(|(_, v)| v.into_owned())
+        .expect("应带 iss");
+    assert_eq!(
+        iss, "http://lingtai.test:8420",
+        "iss 与 metadata 端点 issuer 同源（Host 推导）"
     );
 }
 

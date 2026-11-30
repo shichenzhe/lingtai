@@ -700,10 +700,11 @@ fn redirect_with_params(uri: &str, pairs: &[(&str, &str)], state: Option<&str>) 
 
 /// `POST /oauth/authorize`（form-urlencoded）：**重跑 GET 全部校验**
 /// （参数来自表单域，防篡改）+ 判登录态 → decision=deny → 302
-/// `{redirect_uri}?error=access_denied&state=`；decision=approve →
+/// `{redirect_uri}?error=access_denied&iss=&state=`；decision=approve →
 /// code = ULID 入 [`OAuthState::codes`]（exp=now+60，一次性拿即删归
-/// Task 3 token 端点）→ 302 `{redirect_uri}?code&state=`；decision
-/// 缺失/未知 → 400（fail-closed：非用户动作不落到任何授权语义）。
+/// Task 3 token 端点）→ 302 `{redirect_uri}?code&iss=&state=`（iss =
+/// RFC 9207 授权响应必带参数，M94-T3；两分支同源 issuer_from_headers）；
+/// decision 缺失/未知 → 400（fail-closed：非用户动作不落到任何授权语义）。
 pub(crate) async fn authorize_post(
     State(st): State<Arc<crate::AppState>>,
     headers: HeaderMap,
@@ -725,11 +726,16 @@ pub(crate) async fn authorize_post(
         return crate::auth::found_redirect(&format!("/login?{}", form_pair("next", &target)));
     };
     match p.decision.as_deref() {
-        Some("deny") => crate::auth::found_redirect(&redirect_with_params(
-            &p.redirect_uri,
-            &[("error", "access_denied")],
-            p.state.as_deref(),
-        )),
+        Some("deny") => {
+            // RFC 9207（SEP-2468）：deny 重定向同样必带 iss（与 metadata
+            // 端点 issuer 同源——Host 头推导）
+            let issuer = issuer_from_headers(&headers);
+            crate::auth::found_redirect(&redirect_with_params(
+                &p.redirect_uri,
+                &[("error", "access_denied"), ("iss", &issuer)],
+                p.state.as_deref(),
+            ))
+        }
         Some("approve") => {
             let code = ulid::Ulid::new().to_string().to_lowercase();
             let pending = PendingCode {
@@ -760,9 +766,12 @@ pub(crate) async fn authorize_post(
                 .expect("OAuthState.codes 锁中毒（进程内不应发生）");
             codes.retain(|_, pc| pc.exp > now);
             codes.insert(code.clone(), pending);
+            // RFC 9207（SEP-2468）：授权响应必带 iss（与 metadata 端点
+            // issuer 同源——Host 头推导）
+            let issuer = issuer_from_headers(&headers);
             crate::auth::found_redirect(&redirect_with_params(
                 &p.redirect_uri,
-                &[("code", &code)],
+                &[("code", &code), ("iss", &issuer)],
                 p.state.as_deref(),
             ))
         }
