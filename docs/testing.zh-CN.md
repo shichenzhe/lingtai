@@ -254,7 +254,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 3.1 标准与入口
 
-全量标准：**1840 个测试通过 / 65 suites**（校准于 2026-11-30，M94——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**1892 个测试通过 / 65 suites**（校准于 2026-11-30，M91 合并后再校准；M94 定 1840——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 

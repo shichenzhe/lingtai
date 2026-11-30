@@ -252,7 +252,7 @@ Statistical honesty: n=218, a positive point estimate is not strong significance
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **1840 tests pass / 65 suites** (calibrated 2026-11-30, M94 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **1892 tests pass / 65 suites** (calibrated 2026-11-30, M91-merge recalibration; M94 set 1840 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 

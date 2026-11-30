@@ -23,7 +23,7 @@
 
 | # | 项 | 实质 | 来源/证据 | 复核 |
 |---|---|---|---|---|
-| A1 | **Skills-over-MCP 供给面** | 灵台 skill 产物（gen skill-md/M92 skill_read 工具）升级为**经 MCP skills 面分发**（Claude Code 2.1.332 `server:skill` beta〔11-24〕/ OpenCode MCP skills 逐项批准〔11-29〕/ MCP 官方 Agent Skills 文档页/Zep Agent Skills 收费卡位）。M92 是工具形态，非 skills 供给形态——升级而非补课 | 路 2+路 1 交叉，五处同向 | ✅ 代码库核实形态差异 |
+| A1 | **Skills-over-MCP 供给面**〔2026-11-30 回标：E1 先行已成——M94 合并 main（rmcp 3.12+2026-07-28 代际）；本项转 M95 在备（spec §3 设计已批，plan 待写）〕 | 灵台 skill 产物（gen skill-md/M92 skill_read 工具）升级为**经 MCP skills 面分发**（Claude Code 2.1.332 `server:skill` beta〔11-24〕/ OpenCode MCP skills 逐项批准〔11-29〕/ MCP 官方 Agent Skills 文档页/Zep Agent Skills 收费卡位）。M92 是工具形态，非 skills 供给形态——升级而非补课 | 路 2+路 1 交叉，五处同向 | ✅ 代码库核实形态差异 |
 | A2 | **prospective memory（到期触发记忆）** | `trigger_at` 类记忆+到期事件（经 webhook/调度投递）——记忆层品类**真空**（Mem0/Zep/Supermemory 无 reminder 面;完整形态只在个人 agent 品类 talorys）。灵台基础设施全在：TTL 调度、webhook 投递（M64/M72）、审批面 | 路 3 B4 | ✅ `trigger_at/remind` 零命中 |
 | A3 | **决策记忆生命周期（rejected 标记）** | 被否决方案再次命中时标注/告警（deja-vu `promote --state rejected`，Trendshift 日榜 #1）——deprecate+feedback 信号低改造成;对应 AML textual D 列（Memory Governance）得分项 | 路 3 A2 | ✅ 状态机无 rejected |
 | A4 | **记忆信任分级产品面**（上轮 A5 升级） | untrusted 标记位（M86）之上做显式信任分级（trusted/locked/宿主验证解锁）+ 投毒检测落 conflicts 审阅队列（M86 A3 已建）。业界从基准讨论走向产品面（Basic Memory 11-26/27;E²-Mem 检索面 redaction 互补形态） | 路 1+路 3 | ✅ untrusted 单级在 |
@@ -32,7 +32,7 @@
 
 | # | 项 | 实质 | 证据 |
 |---|---|---|---|
-| B1 | **StaleBench + HEAMS 双参评** | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
+| B1 | **StaleBench + HEAMS 双参评**〔2026-11-30 回标：解锁——M91 已合并 main（4f28450），评测基建不再撞车；待领取〕 | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
 | B2 | **DolphinBench 第三方复跑**（上轮 B1 升级） | Bilinc 范式（官方 harness+全量评分文件+sha256 封印+verify.py 自发布，443/600@$55.61 超 Mem0 自报）——不经主办方出公信读数;任务完成制+成本 Pareto 与现有口径互补 | 路 1 |
 | B3 | **AML Cycle 3 效度跟踪**（决策情报） | Cycle 2 效度缺陷曝光（Issue #30/31/32：前十名次统计不可区分〔分差 1.27<1 SE〕、H1 与 Overall 相关 −0.75 疑奖励空检索、noisy 条件无效）——**高召回+治理型系统在 H1 结构性吃亏**;Cycle 3 未开放未预告（11-30 实测）。跟踪契约修复再定投入 | 路 1 |
 
@@ -55,7 +55,7 @@
 
 | # | 项 | 实质 | 备注 |
 |---|---|---|---|
-| E1 | **MCP 协议代际升级** | 2026-07-28 版：stateless/`server/discover`/MRTR/`subscriptions/listen`/Deprecate Roots·Sampling·Logging;客户端已 newest-first 探测（OpenCode 11-23）。`subscriptions/listen` 与灵台 webhook/事件回放同构——一次升级打通「事件订阅+技能供给」两面 | rmcp 0.6 现状;实施前核上游对 2026-07-28 支持度 |
+| E1 | **MCP 协议代际升级**〔2026-11-30 回标：**已收口=M94**（rmcp 0.6.4→3.12.0 + sessionless/discover/subscriptions 端点/OAuth iss；事件订阅分发循环 defer M95）〕 | 2026-07-28 版：stateless/`server/discover`/MRTR/`subscriptions/listen`/Deprecate Roots·Sampling·Logging;客户端已 newest-first 探测（OpenCode 11-23）。`subscriptions/listen` 与灵台 webhook/事件回放同构——一次升级打通「事件订阅+技能供给」两面 | rmcp 0.6 现状;实施前核上游对 2026-07-28 支持度 |
 | E2 | **Coding 记忆赛道适配** | AML Coding 组 1.8B tokens/300 实例成本届最大赛道，灵台零对标;PDF/回注/sources 管线离「工程经验记忆」只差 benchmark 适配层 | InsightMem 63.33% 可参照 |
 
 ## 三、记档不立项（机会面，放大既有优势）
@@ -73,3 +73,12 @@
 1. **第一梯队候选**：A1（Skills-over-MCP——生态窗口正开，五处同向证据，skill 通道天然延伸）+ B1（StaleBench/HEAMS——治理面变现最短路径，且 StaleBench 结论免费背书 M91）。
 2. **次优**：A2（prospective——无人区+基础设施全在）或 D1+D2+D3 打包（纯文档一轮收口）。
 3. **依赖前置**：E1 待 rmcp 上游;E2 待 B 系评测管线验证;C1 建议等 M91 三臂读数后再定（排序面改造有交互）。
+
+---
+
+## 五、回标（2026-11-30，M94/M91 收口后）
+
+- **E1 → 已收口=M94**（merge e325361：rmcp 0.6.4→3.12.0 + 2026-07-28 全量收口；subscriptions/listen 端点立起、事件循环 defer M95）。
+- **A1 → M95 在备**：spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3 已批（DB 直供/全量投影/skills_supply 开关），plan 待写；终审三必带项（O-3 值向分歧、wire 闸负路径臂、stateless 超管臂）在 M94 里程碑记忆。
+- **M91 → 已合并 main（4f28450）**，B1 解锁可领；M91 三臂消融读数仍在跑（C1 维持等待）。
+- spike 实证补记：A1 与 E1 是**依赖链**而非并列项（Skills extension 硬依赖 2026-07-28 代际）——本轮原清单低估了 E1 的体量（sessionless 身份贯穿/Host 闸/priming 字节面）。
