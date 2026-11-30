@@ -266,7 +266,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **webhook 族**（M64/M69/M72）——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放。
 - **MCP OAuth 族**（M73/M81）——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放。
 - **记忆 TTL 族**（M85）——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
-- **stateless MCP 族**（M94，`tests/mcp_stateless.rs`，4 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实空 filter ack；另有 OAuth `iss` 授权响应断言在 `oauth_flow`/`oauth_as`。
+- **stateless MCP 族**（M94，`tests/mcp_stateless.rs`，4 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实空 filter ack；另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
 
 ### 3.4 M94 验收记录（rmcp 0.6.4 → 3.12.0）
 

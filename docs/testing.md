@@ -270,7 +270,7 @@ Representative families from later milestones (summary granularity; assertion de
 - **Webhook family** (M64/M69/M72) — outbound-delivery reliability matrix: HMAC signing, pull cursor, exponential backoff, dead-letter disablement, event replay.
 - **MCP-OAuth family** (M73/M81) — the built-in AS authorization-code + PKCE chain, refresh-token rotate-on-use replay protection.
 - **Memory-TTL family** (M85) — `expires_at` read-side dynamic invisibility (list/search filtered by default, visible via `include_expired`, direct get).
-- **Stateless-MCP family** (M94, `tests/mcp_stateless.rs`, 4 cases) — the 2026-07-28 sessionless identity chain with tool-layer clamping; `server/discover` dual-generation advertisement; bare POST without `_meta` keeping legacy session semantics; `subscriptions/listen` establish + honest empty-filter ack; plus the OAuth `iss` authorization-response assertions in `oauth_flow`/`oauth_as`.
+- **Stateless-MCP family** (M94, `tests/mcp_stateless.rs`, 4 cases) — the 2026-07-28 sessionless identity chain with tool-layer clamping; `server/discover` dual-generation advertisement; bare POST without `_meta` keeping legacy session semantics; `subscriptions/listen` establish + honest empty-filter ack; plus the OAuth `iss` authorization-response assertions in `oauth_flow`.
 
 ### 3.4 The M94 acceptance record (rmcp 0.6.4 → 3.12.0)
 
