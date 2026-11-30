@@ -501,32 +501,114 @@ const GOLDEN_LOGIN_PAGE: &str = r##"<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>登录 · 灵台</title><style>
 :root { color-scheme: light dark; }
-body { font: 15px/1.6 system-ui, "PingFang SC", sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; }
-nav.top { font-size: .85rem; margin-bottom: 1.5rem; }
-nav.top a { margin-inline-end: .75rem; }
+:root {
+  --bg: #f6f7f9; --bg-raised: #ffffff; --bg-inset: #eceef2;
+  --fg: #1c2126; --fg-muted: #5b6470; --fg-faint: #8a92a0;
+  --border: #e2e5ea; --border-strong: #c8cdd6;
+  --accent: #4f46e5; --accent-hover: #4338ca; --accent-fg: #ffffff;
+  --accent-soft: rgba(79, 70, 229, .10);
+  --danger: #b42318; --danger-soft: rgba(180, 35, 24, .08);
+  --ok: #147a3d; --ok-soft: rgba(20, 122, 61, .08);
+  --radius: 8px; --radius-s: 5px;
+  --shadow: 0 1px 2px rgba(16, 20, 26, .05);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101318; --bg-raised: #181d24; --bg-inset: #0b0e12;
+    --fg: #e5e9ef; --fg-muted: #9aa4b2; --fg-faint: #69727f;
+    --border: #272d37; --border-strong: #3b4350;
+    --accent: #8b95f8; --accent-hover: #a1aaf9; --accent-fg: #12141c;
+    --accent-soft: rgba(139, 149, 248, .16);
+    --danger: #f5736a; --danger-soft: rgba(245, 115, 106, .10);
+    --ok: #4cc38a; --ok-soft: rgba(76, 195, 138, .10);
+    --shadow: none;
+  }
+}
+html { background: var(--bg); }
+body { font: 15px/1.65 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: var(--bg); color: var(--fg); }
+a { color: var(--accent); }
+a:hover { color: var(--accent-hover); }
+h1 { font-size: 1.45rem; line-height: 1.3; margin: 0 0 1.1rem; letter-spacing: -.01em; }
+h2 { font-size: 1.13rem; margin: 2.2rem 0 .7rem; }
+h3 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+/* 顶栏：sticky、raised 背景 + 底边框；品牌居左、管理链接靠右分组 */
+.site-header { position: sticky; top: 0; z-index: 20; background: var(--bg-raised); border-block-end: 1px solid var(--border); }
+nav.top { display: flex; align-items: center; flex-wrap: wrap; gap: .15rem; max-width: 76rem; margin: 0 auto; padding: .55rem 1rem; font-size: .875rem; }
+nav.top a { color: var(--fg-muted); text-decoration: none; padding: .35rem .6rem; border-radius: var(--radius-s); white-space: nowrap; }
+nav.top a:hover { color: var(--fg); background: var(--bg-inset); }
+nav.top a.brand { color: var(--fg); font-weight: 700; font-size: 1rem; margin-inline-end: .5rem; }
+nav.top a.brand::before { content: "◆"; color: var(--accent); font-size: .75em; margin-inline-end: .45rem; vertical-align: 1px; }
+nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; padding-inline-start: .75rem; border-inline-start: 1px solid var(--border); }
+/* 当前页高亮（body.page-X 纯 CSS 匹配，零 JS）。属性选择器统一单引号：
+   双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
+body.page-home nav.top a[href='/']:not(.brand),
+body.page-review nav.top a[href='/review'],
+body.page-stats nav.top a[href='/stats'],
+body.page-acl nav.top a[href='/acl'],
+body.page-users nav.top a[href='/users'],
+body.page-tokens nav.top a[href='/users'],
+body.page-project-team nav.top a[href='/project-team'],
+body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
+/* 主区：阅读页适中行宽，数据密集页宽容器（main.wide） */
+main { display: block; max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
+main.wide { max-width: 76rem; }
+/* 表单与控件 */
 form { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; }
-input[name=q] { flex: 1; padding: .45rem .6rem; }
-form.edit { display: grid; gap: .6rem; align-items: start; }
-form.edit label { display: grid; gap: .25rem; }
-form.edit input, form.edit textarea { font: inherit; padding: .45rem .6rem; box-sizing: border-box; width: 100%; max-width: 32rem; }
+input, textarea, select { font: inherit; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding: .45rem .65rem; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+input[name=q], input[name=seed] { flex: 1; padding: .55rem .75rem; }
+form.edit { display: grid; gap: .7rem; align-items: start; max-width: 32rem; }
+form.edit button { justify-self: start; }
+form.edit label { display: grid; gap: .3rem; font-size: .875rem; color: var(--fg-muted); }
+form.edit input, form.edit textarea { width: 100%; box-sizing: border-box; padding: .5rem .65rem; }
 form.inline { display: inline-flex; margin: 0; }
-p.error { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
-p.ok-token { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); padding: .6rem .8rem; }
+/* 按钮三级：默认次级 / primary 主操作 / danger 破坏性 */
+button { font: inherit; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding: .45rem .9rem; cursor: pointer; }
+button:hover { background: var(--bg-inset); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: transparent; }
+button.danger:hover { background: var(--danger-soft); }
+/* 状态横幅：左粗边 + 淡底 */
+p.error { margin: 1rem 0; padding: .6rem .8rem; border-radius: var(--radius-s); border-inline-start: 3px solid var(--danger); background: var(--danger-soft); }
+p.ok-token { margin: 1rem 0; padding: .6rem .8rem; border-radius: var(--radius-s); border-inline-start: 3px solid var(--ok); background: var(--ok-soft); }
 p.ok-token code { word-break: break-all; }
-h2 { margin-top: 2rem; }
-.hits { list-style: none; padding: 0; }
-.hits li { border-block-end: 1px solid color-mix(in srgb, currentColor 15%, transparent); padding: .8rem 0; }
-.hits a.title { font-weight: 600; text-decoration: none; }
-.meta { color: color-mix(in srgb, currentColor 60%, transparent); font-size: .85rem; display: block; }
+/* 检索结果：卡片化 */
+.hits { list-style: none; padding: 0; margin: 1rem 0; display: grid; gap: .6rem; }
+.hits li { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem 1rem; box-shadow: var(--shadow); transition: border-color .15s ease; }
+.hits li:hover { border-color: var(--border-strong); }
+.hits a.title { font-weight: 600; text-decoration: none; color: var(--fg); }
+.hits a.title:hover { color: var(--accent); }
+.meta { color: var(--fg-muted); font-size: .85rem; display: block; }
 .snippet { margin: .3rem 0 0; }
-table.fields { border-collapse: collapse; margin: 1rem 0; }
-table.fields th, table.fields td { border: 1px solid color-mix(in srgb, currentColor 25%, transparent); padding: .3rem .6rem; text-align: left; vertical-align: top; }
-table.fields th { width: 8rem; }
-pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%, transparent); padding: .8rem; }
+/* 表格：去全边框网格，表头底边框 + 行分隔线 + 行 hover；
+   首行 th = 列头（底边框加重），非首行 th = 键值列（定宽弱化） */
+table.fields { border-collapse: collapse; margin: 1rem 0; width: 100%; }
+table.fields th, table.fields td { padding: .45rem .65rem; text-align: left; vertical-align: top; border-block-end: 1px solid var(--border); }
+table.fields tr:first-child th { color: var(--fg-muted); font-weight: 600; border-block-end: 2px solid var(--border-strong); }
+table.fields tr:not(:first-child) th { width: 8rem; color: var(--fg-muted); font-weight: 500; white-space: nowrap; }
+table.fields tr:hover td { background: var(--bg-inset); }
+/* 代码 */
+code { font-family: var(--mono); font-size: .875em; background: var(--bg-inset); border-radius: 4px; padding: .1em .35em; }
+pre.body { white-space: pre-wrap; margin: 1rem 0; background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem .9rem; font-family: var(--mono); font-size: .85rem; line-height: 1.55; }
+pre.body code { background: none; padding: 0; }
+/* SVG 图谱：种子节点 accent 描边 + 悬停高亮（着色本体走 currentColor；
+   属性选择器单引号，避开测试对 data-hop 属性计数的 contains 断言） */
+svg .nodes g[data-hop='0'] rect { stroke: var(--accent); }
+svg .nodes g:hover rect { stroke: var(--accent); }
+/* 小屏退化：容器全宽、管理分组换行去分隔线 */
+@media (max-width: 50rem) {
+  main, main.wide { max-width: none; }
+  nav.top { padding: .5rem .75rem; }
+  nav.top .admin { margin-inline-start: 0; border-inline-start: 0; padding-inline-start: 0; }
+}
 </style>
 </head>
 <body>
-<nav class="top"><a href="/">搜索</a><a href="/review">审核队列</a><a href="/stats">统计</a></nav>
+<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/review">审核队列</a><a href="/stats">统计</a></nav></header>
+<main>
 <h1>登录 · 灵台</h1>
 <p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>
 <h2>浏览器（Web UI）</h2>
@@ -538,6 +620,7 @@ pre.body { white-space: pre-wrap; background: color-mix(in srgb, currentColor 6%
 <li><code>X-Lingtai-Token: &lt;token&gt;</code></li>
 </ul>
 
+</main>
 </body>
 </html>
 "##;
