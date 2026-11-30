@@ -13,7 +13,7 @@
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
 | REST | `http://<host>:8420/api/...` | 58 route 项 / 70 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、治理、users、webhooks、auth/OAuth |
-| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 8 个工具 | wire 冻结；agent 面检索/读取/写入/提案/反馈 |
+| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 10 个工具 | wire 冻结；agent 面检索/读取/写入/提案/反馈 |
 | Web UI | `http://<host>:8420/` | 29 条路由 | 零 JS 浏览器控制台：审核、统计、管理面 |
 | CLI | `lingtai <子命令>` | 19 个子命令（+`config` 3 子命令） | 运维与客户端侧入口 |
 
@@ -371,7 +371,7 @@ HTTP/1.1 409 Conflict
 - `/.well-known/oauth-protected-resource`——200 `{authorization_servers:[<自指>]}`——是 `/mcp` `WWW-Authenticate` 挑战头指向的发现锚；
 - `/oauth/register`——body `{redirect_uris:[...], client_name?}` → 201 `{client_id, redirect_uris, client_name?}`；持久化在 dream_state kv 的 `oauth:client:{id}`（无新表）；
 - `/oauth/authorize`——GET 跑校验链后判登录态：匿名 302 `/login?next=`（LDAP 表单登录是浏览器流的完整支持面；bootstrap-token-only 部署无表单，该断链是已知的递延边界）→ 复用 /login 会话的零 JS 同意页；
-  - POST（表单）重跑 GET 的全部校验（CSRF 姿态 = 同源表单 + 登录会话）；同意 → 302 `redirect_uri?code&state`、拒绝 → 302 带 `error=access_denied`；
+  - POST（表单）重跑 GET 的全部校验（CSRF 姿态 = 同源表单 + 登录会话）；同意 → 302 `redirect_uri?code&iss&state`、拒绝 → 302 带 `error=access_denied&iss`（`iss` = RFC 9207 授权响应必带参数，M94——与 metadata 端点同源 issuer）；
   - code 一次性（用后即删）+ 60s TTL；**PKCE S256 强制**（plain 拒绝）；`redirect_uri` 与预注册清单严格匹配（防开放重定向）；
 - `/oauth/token`——form-urlencoded、双 grant：
   - **授权码 + PKCE verifier** 交换 → 200 `{access_token, token_type:"Bearer", expires_in, refresh_token}`——access token 是 JWT（HS256），缺省有效期 60 分钟（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别；
@@ -437,6 +437,16 @@ EXISTS (SELECT 1 FROM handoffs h
 - `mem_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——mem_capture 同款极简回执。
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
+
+**`/mcp` 的协议代际（M94，rmcp 3.12）**——服务端精确广告两个协议代际：`[2026-07-28, 2025-06-18]`（2025-11-25 已裁定不入列）。两条接入路径，工具语义完全一致：
+
+- **2026-07-28——无会话直连**：无 initialize 握手、无 `Mcp-Session-Id`；每个请求经 `_meta` 自报代际（`io.modelcontextprotocol/protocolVersion: "2026-07-28"`）。身份/治理语义与老代际会话相同（见下钳制段）——整个请求 Parts 载入工具上下文。
+- **2025-06-18——legacy 会话**：经典 initialize 握手。不带 `_meta` 信号的裸 POST 保持 M94 前行为（会话缺失类失败——绝不静默改走 stateless 分支）。
+
+两个协议面端点，均 additive（工具十件套签名/参数形状/返回包络相对 M94 前零变化）：
+
+- `server/discover`——免会话能力发现：应答 `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`，由工具处理器 `get_info` + 上述广告列表经框架自动构成；`supportedVersions` 精确等于上述两代际。
+- `subscriptions/listen`——建立订阅流；ack 的 filter = 请求 filter 与能力面广告求交——**当前恒为空集**（能力面仅有 tools 且无 `list_changed`；尚无通知源，诚实不虚诺）。M95 技能供给面点亮真实通知后，同一协商自动放行对应类别，wire 不再改。
 
 **工具层身份钳制**——非超管身份（serve `/mcp` 直连会话——静态 token、cookie、OAuth JWT 同等）下，scope/owner 由服务端钳制：
 

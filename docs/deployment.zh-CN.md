@@ -166,6 +166,12 @@ TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cook
 
 `lingtai doctor` 探测 serve 健康——连通/索引/鉴权三态行；黑洞地址 5s 超时判 FAIL 不挂起；失败退出码非零。
 
+### 5.7 Host 校验（rmcp 3.x DNS rebinding 防护——serve 缺省关闭）
+
+M94 升级 rmcp 3.12 起，streamable-http MCP 入口缺省校验请求 **Host** 头（DNS rebinding 防护）：仅放行 `localhost` / `127.0.0.1` / `::1`，其余 Host 一律 403 拒绝。灵台 serve 在装配面**显式关闭该防护**（`StreamableHttpServerConfig::disable_allowed_hosts()`）——零漂移裁定：serve 绑 `0.0.0.0`，合法流量经反向代理与容器网/局域网到达、Host 是非 loopback 名，升级前行为与 Host 无关；防护缺省开启会静默打断这些部署。
+
+需要更紧姿态的部署（serve 暴露面上每个合法客户端都命中 loopback 或可枚举 Host 名）可在代码面重新启用——`StreamableHttpServerConfig` 的 `allowed_hosts`（刻意不设 config 键；wire 不可见，仅装配面）。注意与 §7.2 的交互：OAuth `issuer` 推导本就要求代理透传真实 Host——无论本防护开关与否，透传要求不变。
+
 ## 6. export、残留清理与 per-user GDPR/离职
 
 ### 6.1 export——Markdown 逃生舱

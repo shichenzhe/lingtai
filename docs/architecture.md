@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (58 REST routes / 8 MCP tools / 19 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (58 REST routes / 10 MCP tools / 19 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -35,7 +35,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 | Core tables | 19 (migrations v1..v22; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 58 route entries (70 method handlers) |
 | Web UI | 29 routes (zero JS) |
-| MCP | 8 tools (wire frozen) |
+| MCP | 10 tools (wire frozen) |
 | CLI | 19 top-level subcommands (`config` carries 3 subcommands of its own) |
 | Dream pipeline | ten passes (9 pass functions + the audit hook built into encode) |
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
@@ -50,7 +50,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 - **L0 — the ledger (storage).** `lingtai-core` owns the storage abstraction: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, and the Markdown escape hatch. Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
 - **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
-- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eight-tool surface over stdio or http, the per-machine local gateway (8421), and the Claude Code hooks package (session-start / session-end / precompact).
+- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP ten-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact).
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge.
 
 ### 2.2 Workspace Topology
@@ -1075,6 +1075,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
   - Over-quota answers HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining` (transport-level guard, MCP wire unchanged); default 0 = not mounted (zero drift); token-less requests pass through uncounted.
   - Key in [docs/configuration.md](configuration.md) §1.
 - The LLM-input-side redact of L0/dream is the sole defense line of the ledger chain (L0 metadata machine/session_id/agent is not filtered — the same gauge as dream, non-credential class).
+- rmcp 3.12's streamable-http entry ships a **Host-header DNS rebinding guard** (default allow-list = loopback only, non-loopback Host → 403); serve assembly **disables it** (`disable_allowed_hosts()`, the M94 zero-drift ruling — serve binds 0.0.0.0 behind reverse proxies/container networks, and pre-upgrade behavior was Host-independent); a deployment wanting the tighter posture re-enables `allowed_hosts` in code (no config key). The difference and the tightening path are recorded in [docs/deployment.md](deployment.md) §5.7.
 - UI html_escape covers everything; SQL is parameterized throughout (including the time-filter boundary-normalized strings).
 - transcripts raw text is not redacted; tenant isolation (the owner gate + the handoff-note narrow-release invariant owner==from_user) is its security boundary.
 

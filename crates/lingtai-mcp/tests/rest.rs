@@ -175,7 +175,7 @@ use std::sync::Arc;
 
 use lingtai_mcp::MemServer;
 use rmcp::ServiceExt;
-use rmcp::model::CallToolRequestParam;
+use rmcp::model::CallToolRequestParams;
 
 /// dto_json 的变体：覆写 scope 与 sources（mem_source 的回溯入参面）。
 fn mem_json(id: &str, scope: &str, sources: &[&str]) -> serde_json::Value {
@@ -632,22 +632,18 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
     });
     let client = ().serve(client_transport).await?;
 
-    let args = |id: &str| Some(serde_json::json!({"id": id}).as_object().unwrap().clone());
+    // M94-T1：rmcp 3.12 CallToolRequestParams #[non_exhaustive] → 构造器
+    // new().with_arguments()，args 闭包随之去 Option 壳（断言零改动）
+    let args = |id: &str| serde_json::json!({"id": id}).as_object().unwrap().clone();
     let got = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args("m-ptr"),
-        })
+        .call_tool(CallToolRequestParams::new("mem_get").with_arguments(args("m-ptr")))
         .await?;
     let v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(v["sources_readable"], true, "lt:t: 指针在场 → true: {v}");
     assert_eq!(v["type"], "episodic", "additive 键与原 DTO 键共存");
 
     let got = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args("m-lte"),
-        })
+        .call_tool(CallToolRequestParams::new("mem_get").with_arguments(args("m-lte")))
         .await?;
     let v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(
@@ -656,10 +652,7 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
     );
 
     let got = client
-        .call_tool(CallToolRequestParam {
-            name: "mem_get".into(),
-            arguments: args("m-plain"),
-        })
+        .call_tool(CallToolRequestParams::new("mem_get").with_arguments(args("m-plain")))
         .await?;
     let v = got.structured_content.expect("mem_get 结构化输出");
     assert_eq!(v["sources_readable"], false, "非指针 source → false: {v}");

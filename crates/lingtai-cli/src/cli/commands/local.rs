@@ -136,8 +136,17 @@ fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
                 default_scope: default_scope.clone(),
             })
         },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        // M94-T1（R-M94-T1-2）：rmcp 3.12 起每个 SSE 流首部发空载荷 priming
+        // 事件（`data: ` + `id: 0` + retry 提示；0.6.4 从不发送）——与 serve
+        // 面字节零漂移一致化，tower config 与 LocalSessionManager 自带的
+        // SessionConfig **两处都要** sse_retry=None（per-request 流的 priming
+        // 由 session 层独立 config 控制）。
+        {
+            let mut session_manager = LocalSessionManager::default();
+            session_manager.session_config.sse_retry = None;
+            Arc::new(session_manager)
+        },
+        StreamableHttpServerConfig::default().with_sse_retry(None),
     );
     Router::new().route_service("/mcp", mcp)
 }

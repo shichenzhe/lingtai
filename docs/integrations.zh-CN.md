@@ -32,6 +32,8 @@
 
   可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态；bootstrap-token-only 部署在授权 URL 追加 `&token=<bootstrap>` 即可完成换发）。
 
+**协议代际（M94）**：serve 的 `/mcp` 面精确广告两个协议代际——`[2026-07-28, 2025-06-18]`。新代际客户端（Claude Code 2.1.331+ 等）协商 2026-07-28 走**无会话直连**——无 initialize 握手、无会话 id，逐请求经 `_meta` 自报代际。旧版客户端与既有配置**零改动兼容**：基于 initialize 的客户端保持 legacy 会话路径不变。一条知悉说明：声明比两个广告代际都老的版本（如 2025-03-26）的客户端，协商落点现为 **2025-06-18**（广告列表里带 legacy 握手的最新代际）——M94 前它看到的是原版本回显；wire 差异对此类客户端可见，但无任何测试断言钉住该值。两条路径工具语义一致（[api.zh-CN.md](api.zh-CN.md) §3）。
+
 集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——watch 与 `lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
 
 ### 2.2 一键接入：`lingtai install` / `lingtai uninstall`

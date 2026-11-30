@@ -21,7 +21,11 @@ pub use rest::{RestBackend, SearchError, auth_headers};
 use rmcp::handler::server::common::{AsRequestContext, FromContextPart};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ProtocolVersion,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
 use lingtai_core::model::ProposalPatch;
@@ -1376,21 +1380,77 @@ impl MemServer {
 
 #[tool_handler(router = Self::tool_router())]
 impl ServerHandler for MemServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: Default::default(),
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            server_info: Implementation {
-                name: "lingtai".into(),
-                title: None,
-                version: env!("CARGO_PKG_VERSION").into(),
-                icons: None,
-                website_url: None,
-            },
-            instructions: Some(
-                "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).".into(),
-            ),
+    // M94-T1（spec O-6 零漂移）：rmcp 3.12 起 `ToolRouter::call` 把「参数
+    // 反序列化失败」（INVALID_PARAMS + "failed to deserialize parameters:"
+    // 前缀）改投为 `is_error` 工具结果（SEP 工具错误面）；0.6.4 行为是
+    // JSON-RPC invalid_params error（wire 测试锁该面：缺 reason/缺
+    // memory_id 必须 is_err）。手写 call_tool 覆写恢复旧面——tool_handler
+    // 宏仅在 call_tool 缺席时生成（has_method 判定），手写即接管，路由
+    // 主体仍委托同一 tool_router，仅前缀命中的 is_error 结果转回 Err。
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let tcc = ToolCallContext::new(self, request, context);
+        match Self::tool_router().call(tcc).await {
+            Ok(CallToolResponse::Complete(result))
+                if result.is_error == Some(true)
+                    && result
+                        .content
+                        .first()
+                        .and_then(|c| c.as_text())
+                        .is_some_and(|t| {
+                            t.text.starts_with("failed to deserialize parameters:")
+                        }) =>
+            {
+                let msg = result.content[0]
+                    .as_text()
+                    .map(|t| t.text.clone())
+                    .unwrap_or_default();
+                Err(ErrorData::invalid_params(msg, None))
+            }
+            other => other,
         }
+    }
+
+    // M94-T1：rmcp 3.12 起 get_info 返回 ServerConfig（=InitializeResult
+    // 别名；ServerInfo 已 deprecated）——wire 形状不变（同结构同字段）。
+    fn get_info(&self) -> ServerConfig {
+        // Implementation 3.12 起 #[non_exhaustive]（外部 crate 禁 struct
+        // 字面量）→ 构造走 new(name, version)（title/description/icons/
+        // website_url 恒 None，与 0.6.4 字面量同形零漂移）。
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("lingtai", env!("CARGO_PKG_VERSION")),
+        )
+        .with_instructions(
+            "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).",
+        )
+    }
+
+    // M94-T2：双代际协议广告——2026-07-28（新代际：stateless/inline
+    // lifecycle，`_meta` 逐请求信号）+ 2025-06-18（老代际：initialize
+    // 会话）。2025-11-25 不入列（裁定）：RMCP 缺省广告全部
+    // KNOWN_VERSIONS，收窄到双代际后 discover 精确广播、initialize
+    // 协商按 `negotiate_protocol_version` 落老代际最新（2025-06-18），
+    // legacy 会话语义零漂移。discover/negotiate_initialize 均用框架
+    // 缺省——前者由本列表 + get_info 自动构成，后者按客户端版本协商。
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(&[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_06_18])
+    }
+
+    // M94-T4：subscriptions/listen filter 协商——只接受能力面实际广告的
+    // 订阅类型（supported_by 交 capabilities 裁剪；框架再对 requested 与
+    // 广告面求交）。当前能力面仅 tools 且无 list_changed → accepted
+    // filter 恒空集（诚实不虚诺，ack 里不承诺任何类别）；M95 技能资源化
+    // 点亮 resources 能力后此处自动放行对应类别，无需再改。listen 用框架
+    // 缺省（等 cancelled——M95 换事件循环；能力面无可映射的协议通知，
+    // 循环体无可发之物，YAGNI）。
+    fn accepted_subscription_filter(
+        &self,
+        requested: &rmcp::model::SubscriptionFilter,
+    ) -> Option<rmcp::model::SubscriptionFilter> {
+        Some(requested.supported_by(&self.get_info().capabilities))
     }
 }
 
@@ -1735,26 +1795,21 @@ mod m76_identity_tests {
 
     #[tool_handler(router = Self::probe_router())]
     impl ServerHandler for ProbeServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo {
-                protocol_version: Default::default(),
-                capabilities: ServerCapabilities::builder().enable_tools().build(),
-                server_info: Implementation {
-                    name: "lingtai-identity-probe".into(),
-                    title: None,
-                    version: env!("CARGO_PKG_VERSION").into(),
-                    icons: None,
-                    website_url: None,
-                },
-                instructions: None,
-            }
+        // M94-T1：rmcp 3.12 get_info 返回 ServerConfig（主实现同款改法）；
+        // Implementation #[non_exhaustive] → new() 构造（同形零漂移）。
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(Implementation::new(
+                    "lingtai-identity-probe",
+                    env!("CARGO_PKG_VERSION"),
+                ))
         }
     }
 
     #[tokio::test]
     async fn identity_part_absent_is_none() -> anyhow::Result<()> {
         use rmcp::ServiceExt;
-        use rmcp::model::CallToolRequestParam;
+        use rmcp::model::CallToolRequestParams;
 
         let (server_transport, client_transport) = tokio::io::duplex(4096);
         let server_handle = tokio::spawn(async move {
@@ -1764,16 +1819,13 @@ mod m76_identity_tests {
         let client = ().serve(client_transport).await?;
 
         let got = client
-            .call_tool(CallToolRequestParam {
-                name: "probe".into(),
-                arguments: None,
-            })
+            .call_tool(CallToolRequestParams::new("probe"))
             .await?;
         assert_ne!(got.is_error, Some(true));
         let text = got
             .content
             .first()
-            .and_then(|c| c.raw.as_text())
+            .and_then(|c| c.as_text())
             .map(|t| t.text.as_str())
             .unwrap();
         assert_eq!(text, "absent", "无 HTTP 面 → 提取恒 Ok(None)=自由");

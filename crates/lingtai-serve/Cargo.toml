@@ -39,6 +39,9 @@ ulid.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# M94-T4：订阅端点测试读 SSE 前几帧（响应流长开，不可 to_bytes 到底）
+# ——axum 生态标准伴随（axum 传递依赖已在树内）
+http-body-util = "0.1"
 tempfile.workspace = true
 toml = "0.8"
 sqlx.workspace = true
