@@ -2272,8 +2272,13 @@ impl SqliteStore {
     ///   该 owner 行水位（或无水位 → COALESCE 空串，非空 ULID 恒 `>`
     ///   空串 → 谓词 false）即未提炼不清理；
     /// - **被引用豁免**（R-M83-3）：NOT EXISTS active 记忆 sources 含
-    ///   `lt:t:` 行 id 指针（LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID
-    ///   与内容寻址 16 位 hex 域不同不误收；非 active 引用不豁免）。
+    ///   `lt:t:` 指针，**双形态**（R-M91-18）：①旧行 id 指针
+    ///   （LIKE 锚定：`%"lt:t:%<id>%`——26 位 ULID 与内容寻址 16 位
+    ///   hex 域不同不误收）②M91 内容寻址指针 `lt:t:<session_id>:<hash>`
+    ///   （LIKE 前缀锚定：`%"lt:t:<session_id>:%`——session_id 与 ULID
+    ///   id 域不同不误收；同 session 多段共享豁免 = 粒度变粗，保守
+    ///   安全侧。session_id 含 `_` 时 LIKE 单字符通配可宽一档误配，
+    ///   同为保守侧，记档接受）。非 active 引用不豁免。
     ///   **双后端形态微差**（终审 Minor-1）：sqlite 整列 LIKE（sources
     ///   为 TEXT）理论上可跨 JSON 相邻元素边界误配（id 恰被切断分布在
     ///   两元素间）——后果 = 多豁免一行不清，**保守安全侧**；PG 侧
@@ -2288,7 +2293,8 @@ impl SqliteStore {
         AND NOT EXISTS (
           SELECT 1 FROM memories m
           WHERE m.status = 'active'
-            AND m.sources LIKE '%\"lt:t:%' || t.id || '%'
+            AND (m.sources LIKE '%\"lt:t:%' || t.id || '%'
+                 OR m.sources LIKE '%\"lt:t:' || t.session_id || ':%')
         )";
 
     /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 的 SQLite
@@ -8606,16 +8612,22 @@ mod tests {
     }
 
     /// （M83，R-M83-2..5/7）清理语义总测：过期行 tombstone 化（content
-    /// 清空、元数据留驻、purged_at 落时刻）；被 active 记忆 `lt:t:` 行
-    /// id 指针引用豁免；dream 水位未追豁免；未到期不动；幂等重跑恒 0；
-    /// list 默认滤 purged / include_purged 可见；unprocessed 排除。
+    /// 清空、元数据留驻、purged_at 落时刻）；被 active 记忆 `lt:t:` 指针
+    /// 引用豁免（**双形态 R-M91-18**：旧行 id 指针 + M91 内容寻址
+    /// session_id 指针——eval h 臂读数污染案的回归锁）；dream 水位未追
+    /// 豁免；未到期不动；幂等重跑恒 0；list 默认滤 purged /
+    /// include_purged 可见；unprocessed 排除。
     #[test]
     fn purge_expired_transcripts_semantics() {
         let s = tmp_store();
-        // 造行序 = ULID 单调序：normal → refd → unenc → recent
+        // 造行序 = ULID 单调序：normal → cc → refd → unenc → recent
         // 造行序 = ULID 时序：2ms 间隔确保时间戳递增（同毫秒内字典序
         // 非确定——水位比较依赖 id 序 = 生成序，PG 版同款 sleep）
         let r_normal = s.upsert_transcript(&nt("s-normal", "正常过期")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let r_cc = s
+            .upsert_transcript(&nt("s-cc", "新代指针引用豁免"))
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let r_refd = s.upsert_transcript(&nt("s-refd", "被引用豁免")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -8626,19 +8638,24 @@ mod tests {
         let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
         for (r, at) in [
             (&r_normal, old),
+            (&r_cc, old),
             (&r_refd, old),
             (&r_unenc, old),
             (&r_recent, fresh),
         ] {
             set_transcript_at(&s, &r.id, at);
         }
-        // 水位 = r_refd.id：normal/refd 已提炼；unenc/recent 未提炼（豁免）
+        // 水位 = r_refd.id：normal/cc/refd 已提炼；unenc/recent 未提炼（豁免）
         s.set_dream_state("enc:o:default", &r_refd.id).unwrap();
-        // active 记忆引用 r_refd（旧代行 id 指针——LIKE 锚定可判定面；
-        // 新代内容寻址指针清后落 Changed→purged 占位不断链，不豁免）
+        // active 记忆引用 r_refd（旧行 id 指针——LIKE 锚定可判定面）
         let mut m = purge_mem("引用宿主", MemoryStatus::Active, "personal:default");
         m.sources = vec![format!("lt:t:mac1:20261019:{}", r_refd.id)];
         s.add_memory(&m).unwrap();
+        // active 记忆引用 r_cc（M91 内容寻址指针 `lt:t:<session_id>:<hash>`
+        // ——R-M91-18 前该形态豁免失配段被清、指针回溯只剩 purged 占位）
+        let mut m_cc = purge_mem("新代指针宿主", MemoryStatus::Active, "personal:default");
+        m_cc.sources = vec![format!("lt:t:s-cc:{}", "ab".repeat(8))];
+        s.add_memory(&m_cc).unwrap();
 
         let now = "2026-11-28T12:00:00.000000000Z";
         let n = s.purge_expired_transcripts(30, 100, now).unwrap();
@@ -8649,7 +8666,7 @@ mod tests {
         assert!(purged.purged_at.is_some(), "purged_at 落时刻");
         assert_eq!(purged.machine, "mac1", "元数据留驻");
         assert_eq!(purged.owner, "default");
-        for r in [&r_refd, &r_unenc, &r_recent] {
+        for r in [&r_cc, &r_refd, &r_unenc, &r_recent] {
             let row = s.get_transcript(&r.id).unwrap().unwrap();
             assert!(row.purged_at.is_none(), "{} 不应被清理", r.id);
             assert!(!row.content.is_empty(), "{} 原文应保留", r.id);
@@ -8661,14 +8678,14 @@ mod tests {
         let listed = s
             .list_transcripts(&TranscriptFilter::default(), 10, 0)
             .unwrap();
-        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.len(), 4);
         assert!(listed.iter().all(|t| t.id != r_normal.id));
         let f = TranscriptFilter {
             include_purged: true,
             ..TranscriptFilter::default()
         };
         let listed = s.list_transcripts(&f, 10, 0).unwrap();
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
         assert!(
             listed
                 .iter()

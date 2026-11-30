@@ -672,10 +672,13 @@ fn migrate_v24_sqls(bm25: Bm25Backend) -> Vec<String> {
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
 /// 收口；$1 = cutoff）。两档豁免内嵌：dream 水位 `enc:o:<owner>`
 /// （COALESCE 空串 = 无水位全豁免）；active 记忆 sources 的 `lt:t:`
-/// 行 id 指针——sources 是 JSONB，LIKE 直打列上无 `jsonb ~~ text`
-/// 操作符，须经 `jsonb_array_elements_text` 元素级匹配（M51 先例；
-/// 元素级精确 vs sqlite 整列 LIKE 的形态微差见 sqlite 侧注——终审
-/// Minor-1，语义同为「宁多留勿误清」）。
+/// 指针**双形态**（R-M91-18）：旧行 id 指针 + M91 内容寻址指针
+/// `lt:t:<session_id>:<hash>`（前缀精确锚定 `lt:t:<session_id>:`，
+/// 同 session 多段共享豁免——保守安全侧）——sources 是 JSONB，
+/// LIKE 直打列上无 `jsonb ~~ text` 操作符，须经
+/// `jsonb_array_elements_text` 元素级匹配（M51 先例；元素级精确 vs
+/// sqlite 整列 LIKE 的形态微差见 sqlite 侧注——终审 Minor-1，语义
+/// 同为「宁多留勿误清」）。
 const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
    AND t.id <= COALESCE(
      (SELECT s.value FROM dream_state s
@@ -686,7 +689,9 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
      WHERE m.status = 'active'
        AND EXISTS (
          SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val)
-         WHERE je.val LIKE 'lt:t:%' AND je.val LIKE '%' || t.id || '%'
+         WHERE je.val LIKE 'lt:t:%'
+           AND (je.val LIKE '%' || t.id || '%'
+                OR je.val LIKE 'lt:t:' || t.session_id || ':%')
        )
    )";
 
@@ -8807,7 +8812,8 @@ mod dual_tests {
     /// （M83，spec 2026-11-28；与 sqlite.rs
     /// `purge_expired_transcripts_semantics` 逐断言等价——PG 独用宿主：
     /// at 直改需 sqlx〔harness 的 dyn trait 面〕无同步 conn 口）：
-    /// 过期 tombstone 化 + active 引用豁免 + 水位豁免 + 未到期不动 +
+    /// 过期 tombstone 化 + active 引用豁免（**双形态 R-M91-18**：旧
+    /// 行 id 指针 + 内容寻址 session_id 指针）+ 水位豁免 + 未到期不动 +
     /// 幂等 + list 过滤/unprocessed 排除 + count 同口径。
     #[tokio::test]
     async fn purge_expired_transcripts_semantics_pg() {
@@ -8817,7 +8823,7 @@ mod dual_tests {
         };
         let b = &c.store;
         let mut ids = Vec::new();
-        for (i, sess) in ["s-normal", "s-refd", "s-unenc", "s-recent"]
+        for (i, sess) in ["s-normal", "s-cc", "s-refd", "s-unenc", "s-recent"]
             .iter()
             .enumerate()
         {
@@ -8833,7 +8839,7 @@ mod dual_tests {
         let old = "2026-10-19T00:00:00Z";
         let fresh = "2026-11-25T00:00:00Z";
         for (i, id) in ids.iter().enumerate() {
-            let at = if i == 3 { fresh } else { old };
+            let at = if i == 4 { fresh } else { old };
             sqlx::query("UPDATE transcripts SET at = $1::timestamptz WHERE id = $2")
                 .bind(at)
                 .bind(id)
@@ -8841,14 +8847,20 @@ mod dual_tests {
                 .await
                 .unwrap();
         }
-        // 水位 = 第二条（normal/refd 已提炼；unenc/recent 未）
-        b.set_dream_state("enc:o:default", &ids[1]).await.unwrap();
-        // active 记忆引用第二条（旧代行 id 指针）
+        // 水位 = 第三条 ids[2]（normal/cc/refd 已提炼；unenc/recent 未）
+        b.set_dream_state("enc:o:default", &ids[2]).await.unwrap();
+        // active 记忆引用第三条（旧行 id 指针）
         let mut m = nm("引用宿主");
         m.status = MemoryStatus::Active;
         m.scope = "personal:default".into();
-        m.sources = vec![format!("lt:t:mac1:20261019:{}", ids[1])];
+        m.sources = vec![format!("lt:t:mac1:20261019:{}", ids[2])];
         b.add_memory(&m).await.unwrap();
+        // active 记忆引用第二条（M91 内容寻址指针，R-M91-18 双形态豁免）
+        let mut m_cc = nm("新代指针宿主");
+        m_cc.status = MemoryStatus::Active;
+        m_cc.scope = "personal:default".into();
+        m_cc.sources = vec![format!("lt:t:s-cc:{}", "ab".repeat(8))];
+        b.add_memory(&m_cc).await.unwrap();
 
         let now = "2026-11-28T12:00:00.000000000Z";
         assert_eq!(
@@ -8873,14 +8885,14 @@ mod dual_tests {
             .list_transcripts(&TranscriptFilter::default(), 10, 0)
             .await
             .unwrap();
-        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.len(), 4);
         assert!(listed.iter().all(|t| t.id != ids[0]));
         let f = TranscriptFilter {
             include_purged: true,
             ..TranscriptFilter::default()
         };
         let listed = b.list_transcripts(&f, 10, 0).await.unwrap();
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
         // unprocessed 排除 purged
         let un = b.unprocessed_transcripts(None, 100, false).await.unwrap();
         assert!(un.iter().all(|t| t.id != ids[0]));
