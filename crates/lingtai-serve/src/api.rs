@@ -1915,10 +1915,14 @@ struct DueQuery {
 /// 客户端单源（skill 目录同范式：本路由出 JSON 行）。
 ///
 /// 门沿 [`list_memories`]（M9-T3/M10-TA 同源）：scope 在场按段基判
-/// reader；无 scope 跨库 = 已认证门 + 行级可见谓词（内存后滤——due 行
-/// 稀疏，逐行 [`ScopeView::is_visible`] 成本可忽略；`LIMIT` 截断在行
-/// 过滤前的病态边缘记档于 [`DUE_CATALOG_LIMIT`] 注）。now 服务端墙钟
-/// （stats handler / due_sched tick 同形态）。
+/// reader（M11：前缀只扩候选集，门口径不放松）；**行级可见谓词 view
+/// 在场即无条件叠加**（内存后滤——与 `/api/memories` 的 SQL 视图谓词、
+/// `/api/search` 的检索管线两层正交的既有形态对齐：scope 过滤与行级
+/// 视图独立执行，ACL 精确行授根不放宽子树可见性；due 行稀疏，逐行
+/// [`ScopeView::is_visible`] 成本可忽略）。`LIMIT` 截断在行过滤前
+/// （不可见行填满上限时可见行可能被截——病态堆积边缘，记档于
+/// [`DUE_CATALOG_LIMIT`] 注）。now 服务端墙钟（stats handler /
+/// due_sched tick 同形态）。
 async fn due_list(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1970,13 +1974,16 @@ async fn due_list(
         .await;
     match res {
         Ok(rows) => {
-            // 无 scope 跨库：行级可见谓词（内存后滤——见函数注）
-            let rows = match (&view, scope_sel.is_none()) {
-                (Some(v), true) => rows
+            // 行级可见谓词（内存后滤）：view 在场即**无条件**叠加——与
+            // /api/memories、/api/search 两先例同语义（T7 fix1 F-1：scope
+            // 过滤与行级视图两层正交，前缀段只扩候选集，ACL 精确行授根
+            // 不放宽子树可见性；超管/无鉴权 view None 全可见零漂移）
+            let rows = match &view {
+                Some(v) => rows
                     .into_iter()
                     .filter(|m| v.is_visible(&m.scope))
                     .collect::<Vec<_>>(),
-                _ => rows,
+                None => rows,
             };
             (
                 StatusCode::OK,

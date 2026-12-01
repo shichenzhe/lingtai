@@ -2868,9 +2868,11 @@ impl StoreBackend for PgStore {
         limit: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let now = crate::backend::parse_due_now(now)?;
-        // 饱和钳：chrono Duration 上界 ~9.2e15 秒，i64::MAX 秒会 panic
-        //（1e15 秒 ≈ 3.17 千万年——任何合法窗口语义下不可达）
-        let window = i64::try_from(window_secs).unwrap_or(1_000_000_000_000_000);
+        // 饱和钳（T7 fix1 F-2）：PG TIMESTAMPTZ 下界 4713 BC 是最紧域
+        //（窗口 >~2.1e11 秒 cutoff 越 encode 域 → Err）；chrono
+        // Duration::seconds >9.22e15 panic 居后——钳 1e11（共用常量单源）
+        let window = i64::try_from(window_secs).unwrap_or(crate::backend::MAX_DUE_WINDOW_SECS);
+        let window = window.min(crate::backend::MAX_DUE_WINDOW_SECS);
         let cutoff = now - chrono::Duration::seconds(window);
         let sel = match scope {
             Some(s) => Some(crate::backend::ScopeSel::parse(s)?),
@@ -8763,6 +8765,36 @@ mod dual_tests {
                 ],
                 "[{name}] 全库升序全量（ack 出局键贯穿）"
             );
+        }
+    }
+
+    /// M96（T7 fix1，F-2）窗口饱和钳：退化输入不 panic/不 Err——三重
+    /// 险面（chrono `Duration::seconds` 在 >9.22e15 直接 panic / `DateTime`
+    /// 减法安全域 ≈8.3e12 秒 / **PG TIMESTAMPTZ 下界 4713 BC（最紧，
+    /// 窗口 >~2.1e11 秒 encode Err）**）由 [`crate::backend::
+    /// MAX_DUE_WINDOW_SECS`] 钳 1e11 消除；钳后 cutoff 深过去 = 全量
+    /// 窗口语义（命中观察）。双后端参数化（u64::MAX = try_from 失败臂；
+    /// 9.3e15 = try_from 成功但超 Duration 域臂——审查实证的 panic 路径
+    /// 各锁一臂；PG 臂由本测试实跑暴露 encode 域并驱动钳值收窄）。
+    #[tokio::test]
+    async fn fired_due_window_saturated_no_panic() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            let now = "2026-12-02T00:00:00Z";
+            let mut m = nm("饱和窗口钳测行");
+            m.trigger_at = Some("2020-01-01T00:00:00Z".into());
+            m.status = MemoryStatus::Active;
+            let m = b.add_memory(&m).await.unwrap();
+            b.fire_due_triggers(std::slice::from_ref(&m.id), "2026-12-01T00:00:00Z")
+                .await
+                .unwrap();
+            for window in [u64::MAX, 9_300_000_000_000_000u64] {
+                let got = b
+                    .list_fired_triggers(now, window, Some("personal:hjx"), 100)
+                    .await
+                    .unwrap_or_else(|e| panic!("[{name}] window={window} 不应失败: {e}"));
+                assert_eq!(got.len(), 1, "[{name}] 钳后全量窗口命中（window={window}）");
+            }
         }
     }
 

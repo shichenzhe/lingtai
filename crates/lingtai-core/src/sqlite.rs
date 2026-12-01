@@ -3037,8 +3037,8 @@ impl SqliteStore {
     /// = ?p` 字符窗等值，与 [`SqliteStore::list_memories_ranged`] 同口径；
     /// 纯星经 [`crate::backend::ScopeSel::parse`] 拒绝）。窗口下界由
     /// [`crate::backend::parse_due_now`] 归一 now 减 window_secs（饱和钳
-    /// chrono Duration 域——退化输入不 panic）；TEXT 字典序 = 时间序
-    /// （写入面归一已由 R-M96-T1a 收口）。
+    /// [`crate::backend::MAX_DUE_WINDOW_SECS`]——退化输入不 panic）；TEXT
+    /// 字典序 = 时间序（写入面归一已由 R-M96-T1a 收口）。
     pub(crate) fn list_fired_triggers(
         &self,
         now: &str,
@@ -3047,9 +3047,11 @@ impl SqliteStore {
         limit: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         let now = crate::backend::parse_due_now(now)?;
-        // 饱和钳：chrono Duration 上界 ~9.2e15 秒，i64::MAX 秒会 panic
-        // （1e15 秒 ≈ 3.17 千万年——任何合法窗口语义下不可达）
-        let window = i64::try_from(window_secs).unwrap_or(1_000_000_000_000_000);
+        // 饱和钳（T7 fix1 F-2）：chrono Duration::seconds 在 >9.22e15
+        // panic、PG TIMESTAMPTZ 下界 4713 BC 更紧（>~2.1e11 encode Err）
+        // ——钳 1e11（共用常量单源）
+        let window = i64::try_from(window_secs).unwrap_or(crate::backend::MAX_DUE_WINDOW_SECS);
+        let window = window.min(crate::backend::MAX_DUE_WINDOW_SECS);
         let cutoff = (now - chrono::Duration::seconds(window))
             .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let sel = match scope {

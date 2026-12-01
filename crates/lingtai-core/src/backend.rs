@@ -39,7 +39,20 @@ pub(crate) const PROSPECTIVE_ACTOR: &str = "prospective";
 /// 200 与 serve 扫描批（due_sched `MEMORY_DUE_BATCH`）同量级；升序 +
 /// LIMIT = 超限保最老（最逾期优先呈现）。病态堆积（数百条未 ack）属
 /// 治理面（stats prospective 段排障），不扩目录面。
+/// **serve `/api/due` 的 LIMIT-截断边缘**（T7 fix1 记档）：行级可见视图
+/// 是 SQL LIMIT **之后**的内存后滤——不可见行填满上限时可见行可能被截
+/// （病态：堆积 × 越权视角叠加；due 行稀疏前提下不可达）。根治须视图
+/// 谓词下推 SQL（`list_memories_ranged` 同构），非本期要求。
 pub const DUE_CATALOG_LIMIT: u32 = 200;
+
+/// （M96 T7 fix1，F-2）到期窗口秒数的饱和上界：三重险面中最紧的是
+/// **PG TIMESTAMPTZ 下界 4713 BC**（cutoff 绑 `DateTime<Utc>`，窗口
+/// 超约 2.1e11 秒越界 → encode Err）；chrono `Duration::seconds` 在
+/// 超过 9.22e15 直接 panic、`DateTime` 减法安全域约 8.3e12 秒居后。钳
+/// 1e11 秒（约 3170 年，cutoff 约公元前 1145 年——任何合法窗口语义下
+/// 不可达），「退化输入不 panic/不 Err」不变量由两后端实现共用本常量
+/// 保障。
+pub const MAX_DUE_WINDOW_SECS: i64 = 100_000_000_000;
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
 pub type VersionRow = (i64, String, Option<String>, String);
