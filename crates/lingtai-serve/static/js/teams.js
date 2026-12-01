@@ -112,8 +112,7 @@ function renderSidebar() {
       justify-content-between align-items-center ${t === state.team ? "active" : ""}"
       data-team="${esc(t)}">
       <span class="text-truncate">${esc(t)}</span>
-      <span class="badge ${t === state.team ? "text-bg-light" : "text-bg-secondary"}">
-        ${memberCount(t)}</span>
+      ${COUNT(memberCount(t))}
     </button>`).join("") ||
     `<div class="p-3 text-body-secondary small">暂无团队——在右侧表单新增成员/归属即创建。</div>`;
   for (const b of $("teams-list").querySelectorAll("[data-team]")) {
@@ -122,10 +121,10 @@ function renderSidebar() {
 }
 
 function renderTabs() {
-  $("cnt-members").textContent = state.team ? memberCount(state.team) : 0;
-  $("cnt-projects").textContent = state.team
+  $("cnt-members").innerHTML = state.team ? COUNT(memberCount(state.team)) : COUNT(0);
+  $("cnt-projects").innerHTML = COUNT(state.team
     ? state.mappings.filter((m) => m.team === state.team).length
-    : state.mappings.length;
+    : state.mappings.length);
   for (const b of document.querySelectorAll("#tabs [data-tab]")) {
     b.classList.toggle("active", b.dataset.tab === state.tab);
   }
@@ -149,7 +148,7 @@ function renderMembers() {
         <tbody>${members.map((m) => `
           <tr>
             <td class="fw-medium">${esc(m.user)}</td>
-            <td>${esc(roleLabel(m.role))}</td>
+            <td>${roleBadge(m.role)}</td>
             <td class="text-end">
               <button class="btn btn-sm btn-outline-danger" data-del="${esc(m.user)}">移除</button>
             </td>
@@ -160,7 +159,7 @@ function renderMembers() {
 <div class="card">
   <div class="card-header d-flex justify-content-between align-items-center">
     <span>成员名册 <code class="ms-1">${esc(t)}</code></span>
-    <span class="badge text-bg-secondary">${members.length} 人</span>
+    ${COUNT(members.length + " 人")}
   </div>
   <div class="card-body p-0">${table}</div>
 </div>
@@ -227,9 +226,16 @@ function roleLabel(r) {
   return { reader: "读（reader）", writer: "写（writer）", admin: "管理（admin）" }[r] ?? r;
 }
 
-function visLabel(v) {
-  return { internal: "内部（internal）", private: "私有（private）" }[v] ?? v;
+function roleBadge(r) {
+  return `<span class="badge-soft role-${esc(r)}">${esc(roleLabel(r))}</span>`;
 }
+
+function visBadge(v) {
+  const label = { internal: "内部（internal）", private: "私有（private）" }[v] ?? v;
+  return `<span class="badge-soft vis-${esc(v)}">${esc(label)}</span>`;
+}
+
+const COUNT = (n) => `<span class="badge-soft count">${n}</span>`;
 
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
@@ -257,14 +263,14 @@ function renderProjects() {
       <thead><tr><th>范围</th><th>可见性</th></tr></thead>
       <tbody>${metas.map((m) => `
         <tr><td><code>${esc(m.scope)}</code></td>
-        <td>${esc(visLabel(m.visibility))}</td></tr>`).join("")}
+        <td>${visBadge(m.visibility)}</td></tr>`).join("")}
       </tbody></table></div>`
     : EMPTY("🛡", "暂无档位行——共享 scope 根均走 internal 缺省档");
   $("panel").innerHTML = `
 <div class="card">
   <div class="card-header d-flex justify-content-between align-items-center">
     <span>项目归属 <code class="ms-1">${esc(t ?? "全部")}</code></span>
-    <span class="badge text-bg-secondary">${rows.length} 项</span>
+    ${COUNT(rows.length + " 项")}
   </div>
   <div class="card-body p-0">${mapTable}</div>
 </div>
