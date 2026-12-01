@@ -454,24 +454,11 @@ pub(crate) fn page(title: &str, body: &str) -> String {
     page_named(title, "", body, false)
 }
 
-/// 容器宽档：数据密集页（表格/队列/统计/图谱/管理页）用宽容器
-///（`main.wide`，76rem），阅读页（搜索/详情/登录/错误页）缺省适中
-/// 行宽（52rem）。
+/// 容器宽档：数据密集页用宽容器（`main.wide`，76rem），阅读页（登录
+/// 提示/导出表单/错误页）缺省适中行宽（52rem）。2026-12-01 静态前端
+/// 转型后 Rust 保留页仅图谱系（`graph`——邻域/实体清单同族共名）。
 fn wide_page(name: &str) -> bool {
-    matches!(
-        name,
-        "review"
-            | "stats"
-            | "acl"
-            | "users"
-            | "tokens"
-            | "project-team"
-            | "teams"
-            | "graph"
-            | "memories"
-            | "handoffs"
-            | "transcripts"
-    )
+    name == "graph"
 }
 
 /// 页面骨架（完整形态）：`name` 生成 `body class="page-{name}"`（导航

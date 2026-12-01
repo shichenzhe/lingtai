@@ -637,11 +637,12 @@ pub(crate) async fn auth_mw(
         return next.run(req).await;
     }
 
-    // 静态资源与静态前端试点壳公开（2026-12-01 免编译迭代）：GET
-    // `/static/*`（css/js/html）与 `/app/*`（试点页壳）无数据面——数据
-    // 全经 REST 走下方既有鉴权；公开的必要理由：`/login` 页自身引用
-    // `/static/app.css`（未登录渲染需要样式，302 会让 CSS 请求拿到登录
-    // 页 HTML）。防穿越由 handler 收口（路径段白名单）。
+    // 静态资源与静态前端公开（2026-12-01 免编译迭代，十入口全量铺开）：
+    // GET `/static/*`（css/js/html）与 `/app/*`（静态页壳）无数据面——数据
+    // 全经 REST 走下方既有鉴权；公开的必要理由：静态登录页 `/app/login`
+    // 自身引用 `/static/css/app.css`（未登录渲染需要样式，302 会让 CSS
+    // 请求拿到登录页 HTML）；未配置 LDAP 形态的 Rust 登录提示页引用
+    // `/static/app.css` 同理。防穿越由 handler 收口（路径段白名单）。
     if method == Method::GET && (path.starts_with("/static/") || path.starts_with("/app/")) {
         return next.run(req).await;
     }

@@ -73,27 +73,8 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn body_string(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-/// UI cookie 通道头（bootstrap 超管）。
-fn ui_root() -> Vec<(String, String)> {
-    vec![("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}"))]
-}
-
-/// UI 表单 POST 头（cookie + form content-type）。
-fn ui_root_form() -> Vec<(String, String)> {
-    vec![
-        ("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}")),
-        (
-            "content-type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
-        ),
-    ]
-}
+// （UI 通道 helper body_string/ui_root/ui_root_form 随 Rust 版 users 页
+//   退役移除——2026-12-01 静态前端转型收口）
 // ---- 六端点全链 + token 明文永不落库 ----
 
 /// 建号 → 三通道可用；list 无 token_hash；reset 旧 token 401 新 token

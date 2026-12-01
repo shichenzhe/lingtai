@@ -1794,64 +1794,8 @@ async fn list_memories_endpoint_offset_pages_deterministically() {
 }
 
 // ---- M2-7：UI 审核队列 / 编辑 / 状态 / 版本回滚（零 JS 纯 form，PRG） ----
-
-/// 建AppState 并保留 `Arc<Lingtai>`（测试内直查门面，验证索引同步）。
-fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
-    let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend::new(
-        lt.clone(),
-        "personal:hjx",
-        "default",
-        None,
-    ));
-    let app = build_router(AppState {
-        lt: lt.clone(),
-        governance: lingtai_serve::governance::GovernanceGate::default(),
-        l0: lingtai_serve::l0::GenState::default(),
-        mcp: MemServer {
-            backend,
-            default_scope: "personal:hjx".into(),
-            skills_supply: true,
-        },
-        ldap: None,
-        ldap_verifier: None,
-        rate_limiter: None,
-        oauth: None,
-    });
-    (lt, app)
-}
-
-fn ui_mem(title: &str, body: &str, status: MemoryStatus) -> NewMemory {
-    NewMemory {
-        type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
-        title: Some(title.into()),
-        body: body.into(),
-        confidence: 0.8,
-        status,
-        tags: vec!["t".into()],
-        sources: vec!["src-a".into(), "src-b".into()],
-        expires_at: None,
-    }
-}
-
-async fn post_form(app: &axum::Router, uri: &str, body: &str) -> axum::http::Response<Body> {
-    app.clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(uri)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap()
-}
-
-async fn page_string(resp: axum::http::Response<Body>) -> String {
-    body_string(resp.into_body()).await
-}
+// （UI 断言面四件 helper ui_state/ui_mem/post_form/page_string 随 Rust 版
+//   审核队列页退役移除——2026-12-01 静态前端转型收口）
 
 #[tokio::test]
 async fn status_endpoint_default_reason_is_meaningful() {

@@ -44,7 +44,7 @@ use common::{DataDir, authed_test_app, create_user};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{StatusCode, header};
+use axum::http::StatusCode;
 use lingtai_core::backend::{Role, StoreBackend, Visibility};
 use tower::ServiceExt;
 
@@ -878,47 +878,5 @@ async fn project_team_put_new_mapping_ceiling_409() {
 // （team_members）+ 档位表 + 三 form / POST set 303 回跳且成员落地（含审计
 // added/changed 二分）/ POST meta 违例态 409 页含违例明细（不落库）/
 // ui_project_team_set 倒挂映射 409 且行未落（R-M48-4 UI 绕过面闭合）。
-
-/// 响应体字符串（acl.rs `body_string` 同款——UI 断言面用）。
-async fn body_string(resp: axum::http::Response<Body>) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
-}
-
-/// cookie GET（UI 页面读取——cookie 是 UI 专属凭证，acl.rs UI 用例同款）。
-async fn cookie_get(app: &axum::Router, token: &str, uri: &str) -> axum::http::Response<Body> {
-    req(
-        app,
-        "GET",
-        uri,
-        &[("cookie".to_string(), format!("lingtai_auth={token}"))],
-        "",
-    )
-    .await
-}
-
-/// cookie + form POST（UI 表单写路径，`application/x-www-form-urlencoded`
-/// ——axum Form 提取器要求；acl.rs UI 用例同款）。
-async fn form_post(
-    app: &axum::Router,
-    token: &str,
-    uri: &str,
-    body: &str,
-) -> axum::http::Response<Body> {
-    req(
-        app,
-        "POST",
-        uri,
-        &[
-            ("cookie".to_string(), format!("lingtai_auth={token}")),
-            (
-                "content-type".to_string(),
-                "application/x-www-form-urlencoded".to_string(),
-            ),
-        ],
-        body,
-    )
-    .await
-}
+// （UI 断言面三件 helper body_string/cookie_get/form_post 随 Rust 版
+//   teams 页退役移除——2026-12-01 静态前端转型收口）
