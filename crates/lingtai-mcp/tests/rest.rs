@@ -2226,3 +2226,65 @@ async fn rest_backend_add_trigger_at_key_and_ack_relay() {
 
     server.verify().await;
 }
+
+/// M96 T7：list_due 中继——GET `/api/due?scope=&window_secs=`（query 精确
+/// 匹配；scope None = 不带段，`query_param_is_missing` 锁「无 scope 段」）+
+/// 响应 DTO 解码（trigger_at 读键——render_due_catalog 消费面）。
+#[tokio::test]
+async fn rest_backend_list_due_relay() {
+    let server = MockServer::start().await;
+    // Some(scope) + 24h 缺省窗口：段与值都入 query
+    Mock::given(method("GET"))
+        .and(path("/api/due"))
+        .and(query_param("scope", "personal:default"))
+        .and(query_param("window_secs", "86400"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": "01DUERELAY01DUERELAY01DU",
+                "type": "semantic",
+                "scope": "personal:default",
+                "title": null,
+                "body": "十二月五号和小王复盘项目",
+                "confidence": 0.6,
+                "status": "active",
+                "tags": [],
+                "sources": [],
+                "modified_at": "2026-12-02T00:00:00Z",
+                "trigger_at": "2026-12-05T00:00:00.000000000Z",
+                "fired_at": "2026-12-02T00:00:00.000000000Z"
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // None scope + 自定义窗口：window_secs=3600 且无 scope 段（自由路径）
+    Mock::given(method("GET"))
+        .and(path("/api/due"))
+        .and(query_param("window_secs", "3600"))
+        .and(matchers::query_param_is_missing("scope"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // Some(scope)：DTO 解码（trigger_at/fired_at 读键往返呈现）
+    let got = b.list_due(Some("personal:default"), 86_400).await.unwrap();
+    assert_eq!(got.len(), 1, "解码一行");
+    assert_eq!(got[0].id, "01DUERELAY01DUERELAY01DU");
+    assert_eq!(
+        got[0].trigger_at.as_deref(),
+        Some("2026-12-05T00:00:00.000000000Z"),
+        "trigger_at 读键经 wire 往返（render 消费）"
+    );
+    assert!(got[0].fired_at.is_some(), "fired_at 读键在场");
+
+    // None scope：自由路径（无 scope 段）→ 空目录
+    let got = b.list_due(None, 3_600).await.unwrap();
+    assert!(got.is_empty(), "空目录直通");
+
+    server.verify().await;
+}

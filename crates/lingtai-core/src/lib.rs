@@ -9681,6 +9681,24 @@ mod hybrid_tests {
         async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
             crate::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
         }
+        // M96 T7 到期目录原语（trait 义务——纯转发，毒针面只覆盖
+        // touch/list）
+        async fn list_fired_triggers(
+            &self,
+            now: &str,
+            window_secs: u64,
+            scope: Option<&str>,
+            limit: u32,
+        ) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::list_fired_triggers(
+                self.inner.as_ref(),
+                now,
+                window_secs,
+                scope,
+                limit,
+            )
+            .await
+        }
         async fn rollback_memory(
             &self,
             id: &str,

@@ -116,6 +116,11 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         .route("/api/memories/{id}/rollback/{version_no}", post(rollback))
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
+        // M96（T7，spec §六）：到期目录——已触发未 ack 行列表（CLI
+        // `index --due` 经 RestBackend 中继的数据源，hooks 第三段注入）。
+        // additive 路由：门沿 GET /api/memories（scope 段基 reader /
+        // 无 scope 行级视图），渲染在 mcp render_due_catalog 客户端单源。
+        .route("/api/due", get(due_list))
         .route("/api/admin/embed-backfill", post(embed_backfill))
         // M23（spec §12.19，R-M23-3）：图谱邻域查询面（additive——既有路由
         // 与 MCP wire 零触碰；UI 的 /graph SVG 页见 ui.rs）
@@ -1886,6 +1891,99 @@ async fn index_view(
             md,
         )
             .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M96（T7，spec §六）：GET /api/due 到期目录（消费闭环的注入数据面）----
+
+/// GET /api/due 入参：`scope`（可选——M11 尾星语法与 `/api/memories` 同
+/// 口径）；`window_secs`（可选，缺省 86400 = 24h——spec §六缺省窗口，
+/// CLI `--due-window-secs` 缺省同值）。
+#[derive(Deserialize)]
+struct DueQuery {
+    scope: Option<String>,
+    window_secs: Option<u64>,
+}
+
+/// GET /api/due（M96 T7，spec §六）：到期目录——已触发未 ack 行
+/// （[`StoreBackend::list_fired_triggers`]：`fired_at IS NOT NULL AND
+/// fired_at > now-window AND trigger_at IS NOT NULL`——ack 双置 NULL 天然
+/// 出局）的 `MemoryDto` 列表，fired_at 升序（最老先呈现）。消费面 =
+/// CLI `lingtai index --due`（hooks session-start 第三段注入）经
+/// RestBackend 中继本路由——目录行渲染在 mcp `render_due_catalog`
+/// 客户端单源（skill 目录同范式：本路由出 JSON 行）。
+///
+/// 门沿 [`list_memories`]（M9-T3/M10-TA 同源）：scope 在场按段基判
+/// reader；无 scope 跨库 = 已认证门 + 行级可见谓词（内存后滤——due 行
+/// 稀疏，逐行 [`ScopeView::is_visible`] 成本可忽略；`LIMIT` 截断在行
+/// 过滤前的病态边缘记档于 [`DUE_CATALOG_LIMIT`] 注）。now 服务端墙钟
+/// （stats handler / due_sched tick 同形态）。
+async fn due_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<DueQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // 空串守卫（R-FU-2 严格式——scope 单参口径同 list_memories：过滤参数
+    // 只有省略一种免过滤形态）
+    if p.scope.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "parameter `scope` must not be empty; omit it to disable the filter"
+            })),
+        )
+            .into_response();
+    }
+    let scope_sel = match p.scope.as_deref().map(ScopeSel::parse) {
+        Some(Ok(sel)) => Some(sel),
+        Some(Err(e)) => return error_response(anyhow::Error::new(e)),
+        None => None,
+    };
+    let scope_bases: Vec<String> = scope_sel
+        .as_ref()
+        .map(|sel| match sel {
+            ScopeSel::Exact(s) => s.clone(),
+            ScopeSel::Prefix(pfx) => pfx.clone(),
+        })
+        .into_iter()
+        .collect();
+    if let Some(d) = require_scope_reader(&guard, &scope_bases) {
+        return d.rest();
+    }
+    let window = p.window_secs.unwrap_or(86_400);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let view = guard.scope_view();
+    let lt = Arc::clone(&st.lt);
+    let res = lt
+        .store
+        .list_fired_triggers(
+            &now,
+            window,
+            p.scope.as_deref(),
+            lingtai_core::backend::DUE_CATALOG_LIMIT,
+        )
+        .await;
+    match res {
+        Ok(rows) => {
+            // 无 scope 跨库：行级可见谓词（内存后滤——见函数注）
+            let rows = match (&view, scope_sel.is_none()) {
+                (Some(v), true) => rows
+                    .into_iter()
+                    .filter(|m| v.is_visible(&m.scope))
+                    .collect::<Vec<_>>(),
+                _ => rows,
+            };
+            (
+                StatusCode::OK,
+                Json(rows.iter().map(to_dto).collect::<Vec<_>>()),
+            )
+                .into_response()
+        }
         Err(e) => error_response(e),
     }
 }

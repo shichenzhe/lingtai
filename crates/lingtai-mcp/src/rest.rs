@@ -659,6 +659,35 @@ impl MemoryBackend for RestBackend {
         serde_json::from_str(&dtos).context("decode /api/memories response (list_skills)")
     }
 
+    /// （M96 T7）到期目录中继：GET `/api/due?scope=&window_secs=`（serve
+    /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省 86400 在
+    /// 两端同值——本面恒传显式值，serve 端缺省仅为裸 REST 调用者保留）。
+    /// 响应 `Vec<MemoryDto>` 与 `/api/memories` 同 schema（含
+    /// trigger_at/fired_at 读键——`render_due_catalog` 消费 trigger_at）。
+    /// scope 仅 Some 时入 query（None = 自由路径全库，不带段——
+    /// `list_skills` 同款形态）。
+    async fn list_due(&self, scope: Option<&str>, window_secs: u64) -> Result<Vec<MemoryDto>> {
+        let mut url = self.base.join("/api/due").context("join /api/due")?;
+        url.query_pairs_mut()
+            .append_pair("window_secs", &window_secs.to_string());
+        if let Some(s) = scope {
+            url.query_pairs_mut().append_pair("scope", s);
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/due（list_due）")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/due failed: {status}: {body}");
+        }
+        let dtos = resp.text().await.context("read /api/due body")?;
+        serde_json::from_str(&dtos).context("decode /api/due response (list_due)")
+    }
+
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
         let url = self
             .base

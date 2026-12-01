@@ -385,6 +385,26 @@ impl MemoryBackend for DirectBackend {
         Ok(mems.iter().map(to_dto).collect())
     }
 
+    /// （M96 T7，spec §六）到期目录：core [`StoreBackend::
+    /// list_fired_triggers`] 直取（窗口/ack/排序谓词在存储层单点；now
+    /// 服务端墙钟——due_sched tick 同形态；批上限 [`DUE_CATALOG_LIMIT`]
+    /// 单源）。scope 段语法透传（None = 全库——可见性执法在 serve
+    /// reader 门，本面无 HTTP 层守卫的直连形态同 list_skills 现状）。
+    async fn list_due(&self, scope: Option<&str>, window_secs: u64) -> Result<Vec<MemoryDto>> {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let mems = self
+            .lt
+            .store
+            .list_fired_triggers(
+                &now,
+                window_secs,
+                scope,
+                lingtai_core::backend::DUE_CATALOG_LIMIT,
+            )
+            .await?;
+        Ok(mems.iter().map(to_dto).collect())
+    }
+
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
         // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一

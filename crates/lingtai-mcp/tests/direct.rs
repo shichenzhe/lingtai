@@ -1276,6 +1276,23 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
         lingtai_core::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
     }
+    // M96 T7 到期目录原语（trait 义务——纯转发，毒针面只覆盖读）
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
+        lingtai_core::backend::StoreBackend::list_fired_triggers(
+            self.inner.as_ref(),
+            now,
+            window_secs,
+            scope,
+            limit,
+        )
+        .await
+    }
     async fn memories_by_ids(
         &self,
         ids: &[String],
@@ -3666,4 +3683,124 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
 
     client.cancel().await.unwrap();
     srv.await.unwrap().unwrap();
+}
+
+// ---- M96 T7（spec §六）：list_due 到期目录面（窗口/ack/scope 语义）----
+
+/// M96 契约（brief Step 1 ③）：`fired_at IS NOT NULL AND fired_at >
+/// now-window AND trigger_at IS NOT NULL`——超窗出局 / ack 后出局 /
+/// 挂账未触发行出局 / 无 trigger 普通行出局 / scope 段过滤（None = 全库
+/// 自由路径）/ fired_at 升序（最老先呈现——待办队列语义，扫描侧「最老
+/// 先触发」同构）；DTO 携归一 trigger_at 读键（render_due_catalog 消费面）。
+/// 种子相对墙钟偏移（30 分钟级边距——list_due 的 now 服务端墙钟取，
+/// T7 直连形态同 due_sched tick）。
+#[tokio::test]
+async fn list_due_window_scope_ack_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let ts = |offset_mins: i64| {
+        (chrono::Utc::now() + chrono::Duration::minutes(offset_mins))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    };
+    // 种子：挂账 active 行（trigger_at 过去时刻——fire 的前置；fire 的
+    // fired_at = 入参时刻，种子面控制各行的窗口位置）
+    let mk = |scope: &str, body: &str| NewMemory {
+        type_: Ty::Semantic,
+        scope: scope.into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.6,
+        status: St::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: Some("2020-01-01T00:00:00Z".into()),
+        fired_at: None,
+    };
+    let w1 = lt
+        .add(mk("personal:default", "两小时前触发的到期事项正文"))
+        .await
+        .unwrap();
+    let w2 = lt
+        .add(mk("personal:default", "半小时前触发的到期事项正文"))
+        .await
+        .unwrap();
+    let old = lt
+        .add(mk("personal:default", "二十五小时前触发的到期事项正文"))
+        .await
+        .unwrap();
+    let acked = lt
+        .add(mk("personal:default", "已消费确认的到期事项正文"))
+        .await
+        .unwrap();
+    let other = lt
+        .add(mk("personal:other", "他人库窗口内的到期事项正文"))
+        .await
+        .unwrap();
+    let _unfired = lt
+        .add(mk("personal:default", "挂账未触发的到期事项正文"))
+        .await
+        .unwrap();
+    // 普通行对照（无 trigger——零漂移面）
+    let mut plain = mk("personal:default", "无触发键的普通记忆正文");
+    plain.trigger_at = None;
+    lt.add(plain).await.unwrap();
+    // fire：fired_at 取相对偏移（窗口谓词的观测锚）
+    for (id, at) in [
+        (&w1.id, ts(-120)),
+        (&w2.id, ts(-30)),
+        (&old.id, ts(-1500)),
+        (&acked.id, ts(-30)),
+        (&other.id, ts(-20)),
+    ] {
+        lt.store
+            .fire_due_triggers(std::slice::from_ref(id), &at)
+            .await
+            .unwrap();
+    }
+    // acked 消费确认（trigger_at/fired_at 双置 NULL——出局键）
+    lt.store
+        .ack_trigger(&acked.id, "t7-due-lister")
+        .await
+        .unwrap();
+
+    // 24h 缺省窗口 + 本人库：恰 w1/w2（升序——最老先呈现）
+    let got = b.list_due(Some("personal:default"), 86_400).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![w1.id.clone(), w2.id.clone()],
+        "窗口内未 ack 的本人库行，fired_at 升序"
+    );
+    // DTO 读键：归一 trigger_at（render_due_catalog 消费）+ 落账 fired_at
+    assert_eq!(
+        got[0].trigger_at.as_deref(),
+        Some("2020-01-01T00:00:00.000000000Z"),
+        "trigger_at 读键归一呈现"
+    );
+    assert!(got[0].fired_at.is_some(), "fired_at 读键在场");
+
+    // 窗口收窄（1h）：w1（2h 前触发）出局
+    let got = b.list_due(Some("personal:default"), 3_600).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![w2.id.clone()],
+        "超窗行出局（fired_at > now-window）"
+    );
+
+    // 窗口放大（48h）：old 行入列（升序首位——最老先呈现）
+    let got = b.list_due(Some("personal:default"), 172_800).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![old.id.clone(), w1.id.clone(), w2.id.clone()],
+        "窗口内全量升序"
+    );
+
+    // 无 scope（自由路径全库）：他人库行入列（ack/超窗/未触发仍出局）
+    let got = b.list_due(None, 86_400).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![w1.id.clone(), w2.id.clone(), other.id.clone()],
+        "None = 全库（升序：w1→w2→other）"
+    );
 }

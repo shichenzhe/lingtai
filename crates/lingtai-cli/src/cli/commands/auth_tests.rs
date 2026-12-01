@@ -95,7 +95,15 @@ fn all_client_commands_pass_with_token_config() {
         Some(&with_tok),
     )
     .unwrap();
-    index::execute(Some("personal:e2e".into()), 10, false, Some(&with_tok)).unwrap();
+    index::execute(
+        Some("personal:e2e".into()),
+        10,
+        false,
+        false,
+        86_400,
+        Some(&with_tok),
+    )
+    .unwrap();
 
     // get：经同链 backend 取一条命中 id（save 已入库）
     let be = memories::backend(Some(&with_tok)).unwrap();
@@ -153,8 +161,11 @@ fn all_client_commands_rejected_401_without_token() {
     let e = memories::get::execute("01ANYTHING".into(), Some(&no_tok)).unwrap_err();
     assert!(e.to_string().contains("401"), "get: {e}");
 
-    let e = index::execute(None, 10, false, Some(&no_tok)).unwrap_err();
+    // M96 T7：due 分支同链鉴权（缺省窗口 24h——401 面与窗口值无关）
+    let e = index::execute(None, 10, false, false, 86_400, Some(&no_tok)).unwrap_err();
     assert!(e.to_string().contains("401"), "index: {e}");
+    let e = index::execute(None, 10, false, true, 86_400, Some(&no_tok)).unwrap_err();
+    assert!(e.to_string().contains("401"), "index --due: {e}");
 
     let e = r#gen::execute(
         GenTarget::AgentsMd,

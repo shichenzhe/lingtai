@@ -3030,6 +3030,65 @@ impl SqliteStore {
         ))
     }
 
+    /// （M96 T7，spec §六）到期目录批（消费面——trait 契约见
+    /// [`StoreBackend::list_fired_triggers`]）：已触发未 ack × 窗口内，
+    /// `ORDER BY fired_at ASC, id ASC`（最老先呈现）。scope 段语法
+    /// （M11 尾星前缀——精确段 `scope = ?` / 前缀段 `substr(scope, 1, ?n)
+    /// = ?p` 字符窗等值，与 [`SqliteStore::list_memories_ranged`] 同口径；
+    /// 纯星经 [`crate::backend::ScopeSel::parse`] 拒绝）。窗口下界由
+    /// [`crate::backend::parse_due_now`] 归一 now 减 window_secs（饱和钳
+    /// chrono Duration 域——退化输入不 panic）；TEXT 字典序 = 时间序
+    /// （写入面归一已由 R-M96-T1a 收口）。
+    pub(crate) fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let now = crate::backend::parse_due_now(now)?;
+        // 饱和钳：chrono Duration 上界 ~9.2e15 秒，i64::MAX 秒会 panic
+        // （1e15 秒 ≈ 3.17 千万年——任何合法窗口语义下不可达）
+        let window = i64::try_from(window_secs).unwrap_or(1_000_000_000_000_000);
+        let cutoff = (now - chrono::Duration::seconds(window))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let sel = match scope {
+            Some(s) => Some(crate::backend::ScopeSel::parse(s)?),
+            None => None,
+        };
+        let conn = self.inner.conn.lock().unwrap();
+        let mut sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE fired_at IS NOT NULL AND trigger_at IS NOT NULL AND fired_at > ?1"
+        );
+        // 绑定引用须活在 query 之前——前缀窗宽提前声明（延迟初始化：
+        // 仅前缀臂赋值并借用，不随 match 臂结束）
+        let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&cutoff];
+        let prefix_window: i64;
+        match &sel {
+            Some(crate::backend::ScopeSel::Exact(e)) => {
+                sql.push_str(" AND scope = ?2");
+                binds.push(e);
+            }
+            Some(crate::backend::ScopeSel::Prefix(pfx)) => {
+                sql.push_str(" AND substr(scope, 1, ?2) = ?3");
+                prefix_window = crate::backend::ScopeSel::prefix_window_chars(pfx);
+                binds.push(&prefix_window);
+                binds.push(pfx);
+            }
+            None => {}
+        }
+        let limit = i64::from(limit);
+        sql.push_str(&format!(
+            " ORDER BY fired_at ASC, id ASC LIMIT ?{}",
+            binds.len() + 1
+        ));
+        binds.push(&limit);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(binds.as_slice(), row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
     pub(crate) fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -5990,6 +6049,24 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let now = now.to_string();
         on_blocking_pool(move || store.prospective_stats(&now)).await
+    }
+
+    /// （M96 T7）到期目录批（trait 契约见
+    /// [`StoreBackend::list_fired_triggers`]）。
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let now = now.to_string();
+        let scope = scope.map(str::to_string);
+        on_blocking_pool(move || {
+            store.list_fired_triggers(&now, window_secs, scope.as_deref(), limit)
+        })
+        .await
     }
 
     async fn rollback_memory(

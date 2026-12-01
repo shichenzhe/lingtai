@@ -161,6 +161,37 @@ pub fn render_skill_catalog(mems: &[MemoryDto]) -> String {
         .join("\n")
 }
 
+/// （M96 T7，spec §六）到期目录行渲染（hooks 会话注入用）：每条已触发
+/// 未 ack 的提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`——
+/// **body 首行**（spec §六原文：与 skill 目录的 title 优先不同，提醒目录
+/// 直取正文首行）；多行 body 截首行、行内连续空白归一单空格
+/// （[`skill_headline`] 同款注入防御口径）。空集 → 空串（hook 契约
+/// 零噪音——`[ -n "$due_list" ]` 门恒关）。末行不带换行（沿 index
+/// 视图原文契约，注入方自行定界）。`trigger_at` 由 [`MemoryBackend::
+/// list_due`] 的谓词保证在场（防御形态：缺席渲空串不炸）。
+pub fn render_due_catalog(mems: &[MemoryDto]) -> String {
+    mems.iter()
+        .map(|m| {
+            // split_whitespace 天然跳过首尾空白（clippy trim_split_whitespace）
+            let head = m
+                .body
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "lingtai-{}：{}（due {}）",
+                m.id,
+                head,
+                m.trigger_at.as_deref().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits 块 ----
 
 /// graph_hits 单条（M47 T3，spec §2.3）：实体锚定子图线性化的有向
@@ -751,6 +782,27 @@ pub trait MemoryBackend: Send + Sync {
     /// 列表同口径），rest 面中继既有 `GET /api/memories?type=procedural
     /// &status=active`（零新 REST 面）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> anyhow::Result<Vec<MemoryDto>>;
+    /// （M96 T7，spec §六）到期目录面：已触发未 ack 的提醒行列表——
+    /// `fired_at IS NOT NULL AND fired_at > now - window_secs AND
+    /// trigger_at IS NOT NULL`（ack 双置 NULL 天然出局；缺省窗口语义由
+    /// 调用方承担——CLI `--due-window-secs` 缺省 86400）。**消费面 =
+    /// CLI `lingtai index --due`**（hooks session-start 第三段注入的
+    /// 数据源，[`render_due_catalog`] 单源渲染）——index --skills 的
+    /// `list_skills` 同范式（scope 段语法透传存储层，None = 无过滤全库
+    /// ；可见性执法在 serve reader 门/行级视图——MCP 无 due 工具面
+    /// 〔spec §六：mem_ack 之外不加工具〕，本面无身份钳制接线）。
+    /// direct 形态走 core `list_fired_triggers`（now 服务端墙钟，排序
+    /// fired_at ASC 最老先呈现）；rest 形态中继 `GET /api/due`。缺省法
+    /// Err 未实现（M95 `list_events_since`/M96 `ack` 三缺省法先例——仅
+    /// direct/rest 两形态覆写，第三方 backend 形态显式暴露未覆盖）。
+    async fn list_due(
+        &self,
+        scope: Option<&str>,
+        window_secs: u64,
+    ) -> anyhow::Result<Vec<MemoryDto>> {
+        let _ = (scope, window_secs);
+        anyhow::bail!("list_due 未实现（backend 形态未覆盖）")
+    }
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
     /// （M76 D 分面，R-M76-5）身份感知 capture：`owner` 为工具层身份
@@ -3623,6 +3675,70 @@ mod m92_skill_catalog_tests {
     #[test]
     fn skill_catalog_empty_is_empty_string() {
         assert_eq!(render_skill_catalog(&[]), "");
+    }
+}
+
+/// M96 T7：到期目录行渲染（hooks 会话注入的目录面——body 首行 + due
+/// 时间戳，每条一行；与 [`render_skill_catalog`] 同文件同风格的消费面
+/// 渲染单源）。
+#[cfg(test)]
+mod m96_due_catalog_tests {
+    use super::*;
+
+    fn due_dto(id: &str, body: &str, trigger_at: &str) -> MemoryDto {
+        MemoryDto {
+            id: id.into(),
+            type_: "semantic".into(),
+            scope: "personal:default".into(),
+            title: Some("标题不进到期目录".into()),
+            body: body.into(),
+            confidence: 0.6,
+            status: "active".into(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-12-01T00:00:00Z".into(),
+            expires_at: None,
+            trigger_at: Some(trigger_at.into()),
+            fired_at: Some("2026-12-02T00:00:00Z".into()),
+        }
+    }
+
+    /// ①渲染格式（brief Step 1）：每条一行
+    /// `lingtai-<id>：<body 首行>（due <trigger_at>）`——body 首行（spec
+    /// §六原文，与 skill 目录的 title 优先不同）、多行 body 截首行、
+    /// 行序保持输入序；末行不带换行（index 视图原文契约同款）。
+    #[test]
+    fn due_catalog_lines_are_body_head_with_due_stamp() {
+        let cat = render_due_catalog(&[
+            due_dto(
+                "01a",
+                "十二月五号和小王复盘项目\n第二行不进目录",
+                "2026-12-05T00:00:00.000000000Z",
+            ),
+            due_dto("01b", "归还图书馆的书", "2026-12-01T00:00:00.000000000Z"),
+        ]);
+        let lines: Vec<&str> = cat.lines().collect();
+        assert_eq!(lines.len(), 2, "每条提醒一行：{cat:?}");
+        assert_eq!(
+            lines[0], "lingtai-01a：十二月五号和小王复盘项目（due 2026-12-05T00:00:00.000000000Z）",
+            "行形态 = name：body 首行（due trigger_at）：{lines:?}"
+        );
+        assert_eq!(
+            lines[1], "lingtai-01b：归还图书馆的书（due 2026-12-01T00:00:00.000000000Z）",
+            "行序保持输入序"
+        );
+        assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
+        // 多行 body 截首行：第二行不得泄入
+        assert!(!cat.contains("第二行"), "多行 body 截首行：{cat:?}");
+        // title 不进到期目录（spec §六：body 首行——与 skill 目录 title
+        // 优先的口径差异）
+        assert!(!cat.contains("标题不进到期目录"), "title 不参与：{cat:?}");
+    }
+
+    /// ②空 Vec → 空串（hook 契约零噪音——`[ -n "$due_list" ]` 门恒关）。
+    #[test]
+    fn due_catalog_empty_is_empty_string() {
+        assert_eq!(render_due_catalog(&[]), "");
     }
 }
 

@@ -34,6 +34,13 @@ pub const MEMORY_ACK_EVENT_KIND: &str = "memory.ack";
 /// 用户名或 `"agent"`），「谁 ack 的」审计可辨。
 pub(crate) const PROSPECTIVE_ACTOR: &str = "prospective";
 
+/// （M96 T7，spec §六）到期目录批上限（消费面——mcp `list_due` / serve
+/// `GET /api/due` 两调用方共用单源）：due 行天然稀疏（提醒的消费节奏），
+/// 200 与 serve 扫描批（due_sched `MEMORY_DUE_BATCH`）同量级；升序 +
+/// LIMIT = 超限保最老（最逾期优先呈现）。病态堆积（数百条未 ack）属
+/// 治理面（stats prospective 段排障），不扩目录面。
+pub const DUE_CATALOG_LIMIT: u32 = 200;
+
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
 pub type VersionRow = (i64, String, Option<String>, String);
 
@@ -1565,6 +1572,28 @@ pub trait StoreBackend: Send + Sync {
     /// = 24h 窗口内已触发未 ack（`fired_at > now - 24h AND trigger_at IS
     /// NOT NULL`——已 ack 行天然排除）。单语句两标量子查询，两后端同形。
     async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)>;
+
+    /// （M96 T7，spec §六）到期目录批（**消费面**——与 [`Self::
+    /// list_due_triggers`] 的扫描面相对）：已触发未 ack 的行——
+    /// `fired_at IS NOT NULL AND trigger_at IS NOT NULL`（ack 双置 NULL
+    /// 天然出局）× 窗口内（`fired_at > now - window_secs`，调用方承担
+    /// 缺省语义——mcp `list_due`/CLI `--due-window-secs` 缺省 86400）。
+    /// `ORDER BY fired_at ASC, id ASC`（最老先呈现——待办队列语义，
+    /// 扫描侧「最老先触发」同构；ULID 作并列次序键），至多 `limit` 条
+    /// （调用方恒传 [`DUE_CATALOG_LIMIT`]）。**无状态门**（spec §六谓词
+    /// 原文——fired 行由扫描侧 active 门产出，fire 后行状态变更是治理
+    /// 面非本谓词面）。`scope` 段语法（M11 尾星前缀，与
+    /// [`Self::list_memories_ranged`] 同口径）由本谓词下推 SQL；None =
+    /// 无过滤全库（可见性执法在调用面：serve reader 门/行级视图）。
+    /// `now` 为 RFC3339（[`parse_due_now`] 归一：sqlite TEXT 字典序 /
+    /// PG TIMESTAMPTZ 原生比较）。
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>>;
 
     /// by ids 批量取记忆行（M23，图谱查询面用——[`crate::graph`] 的节点
     /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默

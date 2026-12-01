@@ -862,3 +862,122 @@ async fn ui_detail_shows_prospective_fields() {
         "普通记忆两行渲 —：{page}"
     );
 }
+
+/// ⑧（T7，spec §六）：GET /api/due——到期目录路由（CLI `index --due` 经
+/// RestBackend 中继的数据源）。数据语义：窗口谓词（超窗出局）/ ack 出局
+/// / scope 段过滤 / 无鉴权态自由路径全库 / `window_secs` 覆盖 / 空串
+/// scope 400（R-FU-2 严格式）/ 升序（fired_at ASC——最老先呈现）。
+/// 无鉴权态（state_with）锁数据面；scope reader 门沿 list_memories 同源
+/// 实现由该端点测试族承担。
+#[tokio::test]
+async fn rest_due_list_route_semantics() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+    // 种子 + fire（fired_at = 入参时刻——窗口观测锚，相对墙钟 30 分钟级
+    // 边距；handler 的 now 服务端墙钟取，stats handler 同形态）
+    let w1 = seed_trigger_row(
+        &lt,
+        "personal:hjx",
+        "两小时前触发的路由用到期行正文",
+        "2020-01-01T00:00:00Z",
+    )
+    .await;
+    let w2 = seed_trigger_row(
+        &lt,
+        "personal:hjx",
+        "半小时前触发的路由用到期行正文",
+        "2020-01-01T00:00:00Z",
+    )
+    .await;
+    let old = seed_trigger_row(
+        &lt,
+        "personal:hjx",
+        "二十五小时前触发的路由用到期行正文",
+        "2020-01-01T00:00:00Z",
+    )
+    .await;
+    let acked = seed_trigger_row(
+        &lt,
+        "personal:hjx",
+        "已消费确认的路由用到期行正文",
+        "2020-01-01T00:00:00Z",
+    )
+    .await;
+    let other = seed_trigger_row(
+        &lt,
+        "personal:other",
+        "他人库窗口内的路由用到期行正文",
+        "2020-01-01T00:00:00Z",
+    )
+    .await;
+    let ts = |m: i64| {
+        (chrono::Utc::now() + chrono::Duration::minutes(m))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    };
+    for (id, at) in [
+        (&w1.id, ts(-120)),
+        (&w2.id, ts(-30)),
+        (&old.id, ts(-1500)),
+        (&acked.id, ts(-30)),
+        (&other.id, ts(-20)),
+    ] {
+        lt.store
+            .fire_due_triggers(std::slice::from_ref(id), &at)
+            .await
+            .unwrap();
+    }
+    lt.store
+        .ack_trigger(&acked.id, "t7-route-acker")
+        .await
+        .unwrap();
+    let ids = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // scope 过滤 + 24h 缺省窗口：恰 w1/w2（升序——最老先呈现）
+    let (s, v) = req(&app, "GET", "/api/due?scope=personal%3Ahjx", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        ids(&v),
+        vec![w1.id.clone(), w2.id.clone()],
+        "窗口内本人库行升序：{v}"
+    );
+    // DTO 读键在场（trigger_at 归一 + fired_at 落账——render 消费面）
+    assert_eq!(
+        v[0]["trigger_at"],
+        serde_json::json!("2020-01-01T00:00:00.000000000Z"),
+        "trigger_at 读键归一呈现：{v}"
+    );
+    assert!(
+        v[0]["fired_at"].as_str().is_some(),
+        "fired_at 读键在场：{v}"
+    );
+
+    // window_secs 覆盖（1h）：w1（2h 前触发）出局
+    let (s, v) = req(
+        &app,
+        "GET",
+        "/api/due?scope=personal%3Ahjx&window_secs=3600",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), vec![w2.id.clone()], "窗口收窄后超窗行出局：{v}");
+
+    // 无 scope（无鉴权态自由路径全库）：他人库行入列（ack/超窗仍出局）
+    let (s, v) = req(&app, "GET", "/api/due", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        ids(&v),
+        vec![w1.id.clone(), w2.id.clone(), other.id.clone()],
+        "无 scope = 全库（升序）：{v}"
+    );
+
+    // 空串 scope → 400（R-FU-2 严格式——过滤参数只有省略一种免过滤形态）
+    let (s, v) = req(&app, "GET", "/api/due?scope=", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "空串 scope 400：{v}");
+}

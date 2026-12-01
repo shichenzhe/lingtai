@@ -2855,6 +2855,69 @@ impl StoreBackend for PgStore {
         ))
     }
 
+    /// （M96 T7，spec §六）到期目录批（消费面）：trait 契约见 sqlite 侧
+    /// 同名注记（TIMESTAMPTZ 原生时刻比较——cutoff 绑 `DateTime<Utc>`；
+    /// scope 段精确等值 / 前缀段 `substr(scope, 1, $w::int) = $p::text`
+    /// 字符窗等值，与 [`PgStore::list_memories_inner`] 的段语法同口径；
+    /// 绑定序 = 占位编号序——cutoff → scope 段 → limit）。
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let now = crate::backend::parse_due_now(now)?;
+        // 饱和钳：chrono Duration 上界 ~9.2e15 秒，i64::MAX 秒会 panic
+        //（1e15 秒 ≈ 3.17 千万年——任何合法窗口语义下不可达）
+        let window = i64::try_from(window_secs).unwrap_or(1_000_000_000_000_000);
+        let cutoff = now - chrono::Duration::seconds(window);
+        let sel = match scope {
+            Some(s) => Some(crate::backend::ScopeSel::parse(s)?),
+            None => None,
+        };
+        let mut sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE fired_at IS NOT NULL AND trigger_at IS NOT NULL AND fired_at > $1::timestamptz"
+        );
+        // scope 段子句（占位编号随段形态递增；绑定值按编号序收集）
+        let mut n = 1usize;
+        let mut scope_exact: Option<String> = None;
+        let mut scope_prefix: Option<(i64, String)> = None;
+        match &sel {
+            Some(crate::backend::ScopeSel::Exact(e)) => {
+                n += 1;
+                sql.push_str(&format!(" AND scope = ${n}::text"));
+                scope_exact = Some(e.clone());
+            }
+            Some(crate::backend::ScopeSel::Prefix(pfx)) => {
+                let w = n + 1;
+                n += 2;
+                sql.push_str(&format!(" AND substr(scope, 1, ${w}::int) = ${n}::text"));
+                scope_prefix = Some((
+                    crate::backend::ScopeSel::prefix_window_chars(pfx),
+                    pfx.clone(),
+                ));
+            }
+            None => {}
+        }
+        n += 1;
+        sql.push_str(&format!(" ORDER BY fired_at ASC, id ASC LIMIT ${n}"));
+        let mut q = sqlx::query(&sql).bind(cutoff);
+        if let Some(e) = scope_exact {
+            q = q.bind(e);
+        }
+        if let Some((w, pfx)) = scope_prefix {
+            q = q.bind(w).bind(pfx);
+        }
+        let rows = q
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .context("list fired triggers")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
     /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，
     /// 最后用快照整体覆盖（含 status 与 created_at，时间戳解析回写）。
     async fn rollback_memory(
@@ -8579,6 +8642,127 @@ mod dual_tests {
             let (pending, fired) = b.prospective_stats(now).await.unwrap();
             assert_eq!(pending, 1, "[{name}] 挂账未触发计数（pending 行也计）");
             assert_eq!(fired, 1, "[{name}] 24h 窗口已触发未 ack 计数");
+        }
+    }
+
+    /// M96（T7，spec §六）到期目录原语（消费面）：窗口谓词（超窗出局）/
+    /// ack 出局 / 挂账未触发行出局 / scope 段过滤（精确 + 尾星前缀）/
+    /// fired_at 升序（最老先呈现——待办队列语义，扫描侧「最老先触发」
+    /// 同构）/ limit 截断。双后端参数化（固定时钟——谓词边界不依赖墙钟，
+    /// T2 roundtrip 同款形态）。
+    #[tokio::test]
+    async fn fired_due_listing_dual() {
+        let h = harness().await;
+        for (name, b) in &h.cases {
+            // 固定时钟（2026-12-02T00:00:00Z）：fire 时刻相对它取偏移
+            let now = "2026-12-02T00:00:00Z";
+            let mk = |scope: &str, body: &str| {
+                let mut m = nm(body);
+                m.scope = scope.into();
+                m.trigger_at = Some("2020-01-01T00:00:00Z".into());
+                m.status = MemoryStatus::Active;
+                m
+            };
+            let w1 = b
+                .add_memory(&mk("personal:hjx", "两小时前触发的原语测行"))
+                .await
+                .unwrap();
+            let w2 = b
+                .add_memory(&mk("personal:hjx", "半小时前触发的原语测行"))
+                .await
+                .unwrap();
+            let old = b
+                .add_memory(&mk("personal:hjx", "超窗的原语测行"))
+                .await
+                .unwrap();
+            let acked = b
+                .add_memory(&mk("personal:hjx", "已确认的原语测行"))
+                .await
+                .unwrap();
+            // 三段子 scope（尾星前缀段的命中面——personal:hjx* 应命中）
+            let sub = b
+                .add_memory(&mk("personal:hjx:proj", "三段子 scope 的原语测行"))
+                .await
+                .unwrap();
+            let star_out = b
+                .add_memory(&mk("personal:other", "前缀段外的原语测行"))
+                .await
+                .unwrap();
+            // 挂账未触发对照（不 fire——fired_at IS NULL 出局键）
+            let _unfired = b
+                .add_memory(&mk("personal:hjx", "挂账未触发的原语测行"))
+                .await
+                .unwrap();
+            for (id, at) in [
+                (&w1.id, "2026-12-01T22:00:00Z"),
+                (&w2.id, "2026-12-01T23:30:00Z"),
+                (&old.id, "2026-11-30T23:00:00Z"),
+                (&acked.id, "2026-12-01T23:00:00Z"),
+                (&sub.id, "2026-12-01T21:00:00Z"),
+                (&star_out.id, "2026-12-01T22:30:00Z"),
+            ] {
+                b.fire_due_triggers(std::slice::from_ref(id), at)
+                    .await
+                    .unwrap();
+            }
+            b.ack_trigger(&acked.id, "t7-dual-acker").await.unwrap();
+
+            // ① 24h 窗口 + 精确段：恰 w1/w2 升序（unfired/acked/超窗出局）
+            let got = b
+                .list_fired_triggers(now, 86_400, Some("personal:hjx"), 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                vec![w1.id.clone(), w2.id.clone()],
+                "[{name}] 窗口内精确段行升序（ack/超窗/未触发出局）"
+            );
+
+            // ② 窗口收窄（90 分钟）：w1（2h 前触发）出局
+            let got = b
+                .list_fired_triggers(now, 5_400, Some("personal:hjx"), 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                vec![w2.id.clone()],
+                "[{name}] 超窗出局（fired_at > now-window）"
+            );
+
+            // ③ 尾星前缀段：三段子 scope 行入列（personal:hjx* 子树命中；
+            //    前缀段外的 personal:other 不入）
+            let got = b
+                .list_fired_triggers(now, 86_400, Some("personal:hjx*"), 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                vec![sub.id.clone(), w1.id.clone(), w2.id.clone()],
+                "[{name}] 前缀段子树命中升序"
+            );
+
+            // ④ 无 scope 全库 + 48h 窗口：old 入列（升序首位）+ limit 截断
+            let got = b.list_fired_triggers(now, 172_800, None, 3).await.unwrap();
+            assert_eq!(
+                got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                vec![old.id.clone(), sub.id.clone(), w1.id.clone()],
+                "[{name}] 全库升序取前三（limit 截断保最老）"
+            );
+            let got = b
+                .list_fired_triggers(now, 172_800, None, 100)
+                .await
+                .unwrap();
+            assert_eq!(
+                got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                vec![
+                    old.id.clone(),
+                    sub.id.clone(),
+                    w1.id.clone(),
+                    star_out.id.clone(),
+                    w2.id.clone(),
+                ],
+                "[{name}] 全库升序全量（ack 出局键贯穿）"
+            );
         }
     }
 
