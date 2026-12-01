@@ -34,9 +34,17 @@
 - **NL 提取（encode 管道，主动性内生）**：encode pass 的 prompt 增加一类产物——会话中
   表达的**将来要做的事/约定/计划**（「周五记得和小王复盘」）输出记忆行 + `trigger_at`
   绝对时间。时间锚：prompt 注入「今天是 YYYY-MM-DD 周X」（写入时一次性锚定，不涉检索
-  语义——比 M60 查询侧解析简）；**fail-open**：相对时间判不出绝对值时不挂 trigger，
-  只存记忆正文（宁可漏提醒不可错日期）。encode 管道直 active——产物自动进扫描面
-  （dream 四管道的既有信任级）。
+  语义——比 M60 查询侧解析简）；增补段对锚的指引措辞按**位置中立**口径为「依据
+  『今天是』锚换算」（T6 审查裁定①记档：实际拼接形态是末位锚——基础段+\n+增补段+
+  锚末行，锚是 system prompt 末行、紧邻 user 位；task-6 brief 增补段原文「依据上面的
+  『今天是』锚」与末位锚字面不符，为 brief 内部不一致，实现常量
+  `ENCODE_PROSPECTIVE_ADDENDUM` 按裁定逐字不回改）；**fail-open**：相对时间判不出
+  绝对值时不挂 trigger，只存记忆正文（宁可漏提醒不可错日期）。encode 管道直
+  active——产物自动进扫描面（dream 四管道的既有信任级）。
+  已知边界（T6 审查 F-2 记档）：今日锚取 UTC（全系统时间纪律——trigger_at 恒 UTC Z
+  存储，无 per-user 时区）；UTC+8 用户本地 00:00–08:00 时段的 encode 轮锚到前一日，
+  「明天」类约定经锚换算可能偏移一天——产物是格式合法但偏移的 RFC3339，fail-open
+  （只拦不可解析形态）拦不住。
 - 治理门：REST 落 pending——**pending 行不触发**（扫描条件含 status=active）；审批通过即入
   扫描面。dream 四管道直 active 的行同理。
 - export/import：`trigger_at`/`fired_at` 进导出闭环（沿 M85 TTL 口径——导出含、导入还原）。

@@ -12,14 +12,14 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 59 route entries / 72 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, events, governance, users, webhooks, auth/OAuth |
-| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 10 tools + skills supply face (M95) | frozen tool wire: agent-facing search / read / write / proposals / feedback; plus the SEP-2640 skills/resources supply face |
+| REST | `http://<host>:8420/api/...` | 61 route entries / 74 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, events, governance, users, webhooks, auth/OAuth, prospective due/ack |
+| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face (M95) | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
 | Web UI | `http://<host>:8420/` | 29 routes | zero-JS browser console: review, stats, admin faces |
 | CLI | `lingtai <subcommand>` | 19 subcommands (+3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (59 route entries / 72 method handlers)
+## 1. REST (61 route entries / 74 method handlers)
 
-Count provenance (code-verified): `api.rs` 49 route entries / 59 handlers + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
+Count provenance (code-verified): `api.rs` 51 route entries / 61 handlers (M96 adds the ack + due routes) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
 
 Conventions that hold across the whole `/api` surface:
 
@@ -39,12 +39,14 @@ Conventions that hold across the whole `/api` surface:
 | `/api/memories/{id}` | GET | reader on row scope | read one memory; optional `?at=` as-of historical read |
 | `/api/memories/{id}` | PATCH | writer+ | edit — version-chain snapshot first |
 | `/api/memories/{id}/status` | POST | admin+ | review adjudication; also the approval face for proposals |
+| `/api/memories/{id}/ack` | POST | admin on row scope (status-face gate) | due-reminder consumption ack — clears `trigger_at`/`fired_at`, row kept; idempotent `200 {acked:n}` |
 | `/api/memories/{id}/versions` | GET | reader | version-chain listing |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | roll the row back to snapshot N |
 | `/api/memories/{id}/edit-proposal` | POST | writer on target scope | gated edit proposal — target untouched until approved |
 | `/api/memories/{id}/deprecate-proposal` | POST | writer on target scope | gated deprecation proposal |
 | `/api/capture` | POST | writer+ | archive a session transcript / event under the requester's owner |
 | `/api/index` | GET | reader | scope index view (MEMORY.md-style outline) |
+| `/api/due` | GET | reader per `scope=` + row-level view | due catalog — fired-not-yet-acked rows (24h window default) for the hooks session-start injection |
 | `/api/admin/embed-backfill` | POST | super admin | vector backfill — idempotent |
 
 **List** (`GET /api/memories`) parameters — `type` / `status` / `scope` / `limit` / `offset` / `since` / `until` / `include_expired`:
@@ -55,24 +57,39 @@ Conventions that hold across the whole `/api` surface:
 - `include_expired` (default false): TTL-expired rows are hidden from listings by default; `true` surfaces them for governance.
 - Gate: with `scope=` the reader role is judged on the star-stripped base; without it, an authenticated listing under the row-level visibility predicate for normal users (super admin / no-auth see everything).
 
-**Save** (`POST /api/memories`, 201 + memory DTO) — body `{type?, title?, body, scope?, tags?, confidence?, expires_at?}`:
+**Save** (`POST /api/memories`, 201 + memory DTO) — body `{type?, title?, body, scope?, tags?, confidence?, expires_at?, trigger_at?}`:
 
 - The row **always lands pending** (human review is the write-governance policy; the dream pipelines are the only direct-active writers).
 - `scope` absent → the requester's own `personal:<user>` in multi-user mode, the server default otherwise.
 - `expires_at` (optional): absolute RFC3339, normalized to UTC on store — invalid → 400, absent = permanent; the DTO carries `expires_at` skip-None (permanent rows grow no null key).
 - TTL semantics = invisible-to-retrieval, not gone: expired rows leave list and search by default, `include_expired=true` surfaces them, and `GET /api/memories/{id}` still returns the row with the field.
+- `trigger_at` (optional, M96 prospective memory): absolute RFC3339 due-trigger moment, normalized to UTC at the same single point as `expires_at` — invalid → 400; **no must-be-future check** (a past time is legal = fires on the next scan); absent = an ordinary memory. The row still lands **pending** — pending rows do not fire; approval (→ active) enters the scan surface. The DTO carries `trigger_at` / `fired_at` skip-None (ordinary rows grow no null keys; after ack both keys are absent again). Mirror of TTL: `expires_at` to-point = vanishing, `trigger_at` to-point = surfacing (a `memory.due` event + the session-start due catalog).
+- **PATCH edit face**: passing `trigger_at` re-arms the trigger — `fired_at` is force-reset to null (a new trigger cycle); omitting the key keeps both fields as-is. The **upsert update branch** takes the same three-state semantics as its other keys: passed → normalized set, absent → keeps old, empty string → treated as absent (a bare `""` must never land — lexicographically it would compare as permanently due).
 
 **Upsert-by-source** (`POST /api/memories/upsert-by-source`) — the watch/import machine-source write face, keyed by the `source` string:
 
 - identical body → `unchanged` (zero side effects);
 - server copy newer than the pushed `mtime` → `skipped_stale` (server version kept, response reports it);
-- otherwise update — empty title keeps the old value, tags are whole-replaced, `expires_at` passed → normalized set, absent → keeps old;
+- otherwise update — empty title keeps the old value, tags are whole-replaced, `expires_at` passed → normalized set, absent → keeps old; `trigger_at` (M96) the same three-state form (passed → normalized set / absent or empty string → keeps old);
 - new sources fall under the `[governance] require_approval` gate — matching writes land pending, non-matching land active.
 
 **Status adjudication** (`POST /api/memories/{id}/status`) — body `{status, reason?}` (`reason` defaults to `"status change via REST"`; empty strings never enter the version chain). Simplified state machine: only `archived → anything` is rejected (revival goes through rollback — 422); every other transition is legal:
 
 - pending→active = approval; →archived = rejection; active→conflict = flagging; conflict→active = resolution;
 - the archived guard is a single-transaction conditional update — a get→act race cannot revive an archived row.
+
+**Due-reminder ack** (`POST /api/memories/{id}/ack`, M96) — the consumption face of prospective memory; no request body (the fire's `fired_at` bookkeeping belongs exclusively to the store's scan loop — no wire input):
+
+- semantics = store `ack_trigger` in one transaction: `trigger_at`/`fired_at` both set NULL, the row itself kept as an ordinary searchable memory (stops reminding, never deleted), `modified_at` refreshed, and a `memory.ack` event lands (payload `{memory_id}` — pairable with `memory.due` for the due→ack observation loop; actor = the caller identity, the set_status-style `human:<user>` with the `x-lingtai-actor` fallback — the fire side's actor is the constant `"prospective"`, a deliberate two-track split: fire is a system behavior, ack is a human/agent confirmation);
+- **idempotent**: an ack on a row with no trigger (repeat ack / late ack) is a no-op answering `200 {acked: 0}`, never an error; the response is `{acked: n}` with n = rows cleared;
+- gate = admin on the row's scope (the status-face gate); the prefetch goes through the quiet read (does not touch `last_accessed_at`); **an unknown id answers an explicit 404** here (the store primitive is silently-0 on unknown ids — the route's prefetch closes that; idempotence holds only for repeats on an existing row).
+
+**Due catalog** (`GET /api/due?scope=&window_secs=`, M96) — the fired-not-yet-acked listing that feeds the CLI/hooks session-start injection:
+
+- predicate = `fired_at IS NOT NULL AND fired_at > now − window AND trigger_at IS NOT NULL` (the ack's double-null naturally drops rows out), ordered `fired_at ASC` (oldest first — a todo-queue reading); response = a bare `MemoryDto` array (same schema as the list face);
+- `window_secs` default 86400 (24h), saturating-clamped at 1e11 (chrono domain safety); `scope` takes the M11 trailing-star syntax (empty/whitespace → 400, the R-FU-2 strict form);
+- gate follows `GET /api/memories`: with `scope=` the reader role is judged per star-stripped segment base; the **row-level visibility view stacks unconditionally whenever present** (the ACL exact-row grant never widens subtree visibility via a prefix query — same orthogonal-layer form as the list/search faces); `now` is the server wall clock;
+- catalog cap = 200 rows oldest-first (the `DUE_CATALOG_LIMIT` single source shared with the MCP face); the LIMIT truncates before the row filter (a pathological pile of invisible rows can starve visible ones — recorded boundary); the per-row rendering (`lingtai-<id>：<body first line>（due <trigger_at>）`) is single-sourced in the MCP crate's `render_due_catalog`, consumed by `lingtai index --due`.
 
 **Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`).
 
@@ -251,15 +268,15 @@ Gate order and outcomes:
 |---|---|---|---|
 | `/api/graph` | GET | reader (+ row-level fail-closed) | memory-graph neighborhood query |
 | `/api/graph/entities` | GET | reader (+ row-level fail-closed) | entity-graph neighborhood query |
-| `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; memory-change kinds only + id-key payload projection) |
-| `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys); additive `auto_review` segment: user-face auto-approval quality (`auto_approved` / `conflict_opened_after` / `feedback_rejected` over the most recent 2000 events per kind — reason prefix `auto:confidence` only, dream pipeline approvals not mixed in); additive `feedback` segment: feedback-quarantine loop (`quarantined` — conflicts.opened with the `trigger:"feedback"` marker, deduped by memory; `resolved_confirm` / `resolved_dismiss` — their adjudication outcomes, dismiss share ≈ mis-quarantine rate; `rejected_queries` — distinct queries carrying rejected signals, the zero-wire query-level observability) |
+| `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; memory-change + due/ack kinds only + id-key payload projection) |
+| `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys); additive `auto_review` segment: user-face auto-approval quality (`auto_approved` / `conflict_opened_after` / `feedback_rejected` over the most recent 2000 events per kind — reason prefix `auto:confidence` only, dream pipeline approvals not mixed in); additive `feedback` segment: feedback-quarantine loop (`quarantined` — conflicts.opened with the `trigger:"feedback"` marker, deduped by memory; `resolved_confirm` / `resolved_dismiss` — their adjudication outcomes, dismiss share ≈ mis-quarantine rate; `rejected_queries` — distinct queries carrying rejected signals, the zero-wire query-level observability); additive `prospective` segment (M96): `pending` (armed not yet fired: `trigger_at` set, `fired_at` null) + `fired_24h` (fired not yet acked within 24h) — the "configured but nothing happens" triage: `pending` stuck = never entered the scan surface (still pending review), `fired_24h` counting up = fired but unconsumed |
 | `/api/l0` | GET | authenticated | L0 session digest (`[gen] l0=false` → 404) |
 
 - `GET /api/graph?seed=&hops=1|2&scope=` — the memory-graph neighborhood: ACL same as the index view **plus** a row-level fail-closed predicate (two gates); a dangling seed → 404; hops out of range or non-numeric → 400. TTL invisibility: an edge whose either endpoint memory's `expires_at` is past (boundary inclusive, `<=` now) is hidden from the graph query — an expired endpoint appears neither as a node nor as an edge end, and an all-expired neighborhood answers 200 empty rather than 404 (seed existence is checked by direct get — TTL means retrieval-invisible, not nonexistent); an unparseable `expires_at` fails open (no filtering); ledger rows are kept, not deleted. REST-only, additive.
 - `GET /api/graph/entities?seed=<name>&hops=1|2&scope=` — the entity-graph neighborhood: the seed is an entity name, resolved by normalized exact match on the canonical name, then the alias table — a double miss → 404; a hit with no relations answers 200 with a single node, degree=0; hops out of range → 400; TTL invisibility: a triple whose source memory's `expires_at` is past (boundary inclusive, `<=` now) is hidden from the graph query, and with every incident edge hidden the seed still answers 200 as a single node with degree=0 (same shape as a hit with no relations); an unparseable `expires_at` fails open (no filtering); ledger rows are kept, not deleted;
   - nodes carry an in-subgraph **undirected** `degree`; edges stay directed triples with provenance `source_memory_id` (ledger-fact gauge — no status filtering);
   - REST-only — the MCP wire is untouched.
-- `/api/events?after=&limit=` (M95, O-4 ruling; narrowed by the final review R-M95-F-1) — the event-cursor incremental read: the REST form of the same `list_events_since` primitive the webhook delivery face consumes, and the data source of the MCP subscription listen loop's rest-gateway form. **Only the four memory-change kinds** (`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`) pass the route, with an **id-key payload projection** (only `memory_id` / `target_id` / `memory_ids` survive — no bodies, no user-input echo such as the feedback `query`, no `pipeline`/`reason` metadata, no management-plane config fields):
+- `/api/events?after=&limit=` (M95, O-4 ruling; narrowed by the final review R-M95-F-1; kinds widened by M96) — the event-cursor incremental read: the REST form of the same `list_events_since` primitive the webhook delivery face consumes, and the data source of the MCP subscription listen loop's rest-gateway form. **Only the six whitelist kinds** (`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied` + M96's `memory.due` / `memory.ack` — the due-trigger and consumption-ack pair sharing the same stream) pass the route, with an **id-key payload projection** (only `memory_id` / `target_id` / `memory_ids` / `trigger_at` survive — the due moment is informative to subscribers; no bodies, no user-input echo such as the feedback `query`, no `pipeline`/`reason` metadata, no management-plane config fields):
   - `after` = an events ULID cursor (absent/empty = from the head — same gauge as the core primitive; an opaque cursor, no format validation); `limit` defaults to 100, clamped [1,500] (a non-numeric/negative value is rejected 400 by the Query extractor);
   - rows are `{id, kind, actor, payload, at}` ascending from the cursor (`Event` carries no serde derive → hand-assembled `json!`, the stats-handler precedent);
   - `next` = the **raw batch's** last id (null on an empty batch) — kind filtering does not roll the cursor back (the webhook face's gauge: filtered kinds still advance the cursor), so feeding it back as `after` pages forward with no loss and no re-read;
@@ -427,13 +444,13 @@ EXISTS (SELECT 1 FROM handoffs h
 - **Scenario coverage**: cross-user relay (unicast authorization + complete revoke access); same person across machines / same machine across agents (no cross-person authorization, owner==me always allowed — the feature converges to **starting-point snapshot + targeted injection**, with machine/agent as the injection routing keys); cross-database/cross-server not applicable (entities live inside one database).
 - **Shadow-ledger defense**: handoffs have no version chain, no retrieval surface, and never enter dream/retrieval/export — preventing evolution into a second memory store. v1 is REST-only (no MCP tools, no UI pages — options kept in reserve).
 
-## 3. MCP tools (10, wire frozen — new tools and additive keys are the explicitly authorized extension surface; recorded exceptions in [docs/frozen-contracts.md](frozen-contracts.md))
+## 3. MCP tools (11, wire frozen — new tools and additive keys are the explicitly authorized extension surface; recorded exceptions in [docs/frozen-contracts.md](frozen-contracts.md))
 
 | Tool | Signature | One-liner |
 |---|---|---|
 | `mem_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?, transcript_hits?}` |
 | `mem_get` | `(id)` | read one memory; additive `sources_readable` key |
-| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt) |
+| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt); `trigger_at` additive key (M96) = the prospective due trigger (normalized UTC on store, invalid → `invalid_params`; a past time is legal = immediate trigger; the row still lands pending — approval enters the scan surface) |
 | `mem_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
 | `mem_source` | `(id)` | aggregated traceback: T0 raw transcript + memory pointer family |
 | `mem_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved) |
@@ -441,6 +458,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `mem_feedback` | `(memory_id, signal, query?)` | retrieval-feedback signal |
 | `skill_list` | `(limit?, scope?)` | skill catalog projected from active procedural memories |
 | `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `gen --target skill-md` output |
+| `mem_ack` | `(id)` | due-reminder consumption ack (M96) — clears the trigger, keeps the row; idempotent `{acked: n}` |
 
 Tool semantics:
 
@@ -456,12 +474,13 @@ Tool semantics:
 - `skill_list(limit?, scope?)` — the M92 in-store skill channel's catalog face: active procedural memories projected as skills (the same content source `lingtai gen --target skill-md` writes — edits take effect immediately, no re-run). Returns the envelope `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`; name+description are the agentskills.io routing pair. `limit` defaults to 50, clamped to [1,200] (the gen LIST_LIMIT contract); the scope clamp follows mem_search (non-super-admin forced to own personal scope).
 - `skill_read(name)` — the same channel's read face: accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id; returns `{name, description, content}` with `content` byte-identical to the gen-written SKILL.md (renderer single-sourced in lingtai-mcp). null when the id is not an active procedural memory (pending/archived/conflict, TTL-expired, or unknown — not distinguishable, no existence leak); a cross-owner row under a non-super-admin session → `invalid_params`.
 - `mem_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the mem_capture-style minimal reply.
+- `mem_ack(id)` (M96) — the due-reminder consumption ack, the eleventh tool (the M92 skill pair precedent for adding tools): the same store primitive as `POST /api/memories/{id}/ack` — `trigger_at`/`fired_at` both nulled, the row kept as an ordinary searchable memory, a `memory.ack` event landed (actor = the session identity — a non-super-admin session records its username, no-identity records `"agent"`; the fire side's actor stays the constant `"prospective"`). Input `{id}` = the memory id from mem_search / due listings; response `{acked: n}` with n=0 idempotent on re-ack. Gate: row-level identity clamp + operator gate (the mem_edit/mem_deprecate family — a non-super-admin's own-library rows work, another's library → `invalid_params`); unknown id → `invalid_params` (the mem_deprecate gauge — idempotence holds only for existing rows). The direct face goes through the core facade; the rest face relays the REST route (the serve side judges by token, the feedback-relay division of labor).
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
 
 ### 3.1 The skills supply face (M95, SEP-2640)
 
-Beyond the ten tools, the server can advertise the MCP Skills extension: the four methods `skills/list` / `skills/get` / `resources/list` / `resources/read`, gated by `[mcp] skills_supply` (default true; `false` = the tools-only M94 posture — the capability advertisement drops skills / resources / list_changed / subscribe wholesale, zero drift; key in [configuration.md](configuration.md) §13). Both protocol generations serve the face (the legacy session path identical); stdio and http dual transports included — `lingtai local` shares the same `MemServer`.
+Beyond the eleven tools, the server can advertise the MCP Skills extension: the four methods `skills/list` / `skills/get` / `resources/list` / `resources/read`, gated by `[mcp] skills_supply` (default true; `false` = the tools-only M94 posture — the capability advertisement drops skills / resources / list_changed / subscribe wholesale, zero drift; key in [configuration.md](configuration.md) §14). Both protocol generations serve the face (the legacy session path identical); stdio and http dual transports included — `lingtai local` shares the same `MemServer`.
 
 - **Projection**: every active procedural memory (TTL-expired excluded — the `skill_row_expired` gauge shared with `skill_read`) is projected as one skill. The URI form is `skill://lingtai-<id>/SKILL.md`; the frontmatter `name`/`description` pair is the same source as the `skill_list` tool. Every served SKILL.md byte comes from the `render_skill_md` single source — byte-identical to `gen --target skill-md` output and `skill_read` (the third consumption channel; no second content path exists).
 - **Identity clamping** (the `supply_scope` single point — `skill_list` semantics, spec §3.2): a non-super-admin session is clamped to its own `personal:<sub>` (absent scope filled, an explicit out-of-bounds scope rejected `invalid_params` — never silently rewritten); super admin / no-auth see the whole library.
@@ -476,7 +495,7 @@ Beyond the ten tools, the server can advertise the MCP Skills extension: the fou
 - **2026-07-28 — sessionless direct connection**: no `initialize` handshake and no `Mcp-Session-Id`; each request self-declares its generation via `_meta` (`io.modelcontextprotocol/protocolVersion: "2026-07-28"`). Identity/governance semantics are the same as the legacy session (clamping below) — the whole request parts ride into the tool context.
 - **2025-06-18 — legacy session**: the classic `initialize` handshake. A bare POST without the `_meta` signal keeps the pre-M94 behavior (session-missing failure — never a silent stateless branch).
 
-Two protocol-face endpoints, both additive (the ten-tool signatures / parameter shapes / return envelopes are unchanged from pre-M94):
+Two protocol-face endpoints, both additive (the eleven-tool signatures / parameter shapes / return envelopes are unchanged from pre-M94):
 
 - `server/discover` — capability discovery without a session: answers `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`, framework-composed from the tool handler's `get_info` plus the advertised list; `supportedVersions` is exactly the two generations above.
 - `subscriptions/listen` — establishes a subscription stream; the acked filter is the requested filter intersected with the advertised capabilities. With `[mcp] skills_supply = true` the capability face advertises resources + list_changed + subscribe, so `resourcesListChanged` and `resourceSubscriptions` pass through (lit by the M95 supply face — §3.1); with `skills_supply = false` (or pre-M95 posture) the requested filter intersects to the empty set and nothing is promised.
@@ -485,7 +504,7 @@ Two protocol-face endpoints, both additive (the ten-tool signatures / parameter 
 
 - `mem_search` / `mem_add` go through the `resolve_scope` single point: an absent scope is filled with `personal:<sub>`; an explicitly out-of-bounds scope → tool error `invalid_params` with the "identity clamp" message — never silently rewritten; a trailing-star `personal:<sub>*` is query-face syntax only, the storage face rejects literal stars;
 - `mem_capture` owner is forced to the session subject (overriding the configured owner; a foreign owner field in the payload stays naturally ignored);
-- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` / `skill_read` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
+- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` / `skill_read` / `mem_ack` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
 - team/project shared scopes are rejected wholesale for non-super-admins — shared-library reads/writes go through the REST face (the reader/writer gates); the MCP-face team ACL is deferred;
 - super admin / no-auth sessions stay free — zero drift — and the **tool wire (names/parameter shapes) is unchanged**.
 
@@ -546,7 +565,7 @@ Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|
 | `save <TEXT>` | writes a memory (always pending review; `--type` / `--title` / `--scope` / `--tags`; on success prints the ULID on the last line) |
 | `search <QUERY>` | retrieval (`--type` / `--scope` / `--limit` default 20 / `--csv` / `--json`; default table output includes the id column) |
 | `get <ID>` | reads one memory by ULID, prints JSON; a miss exits with code 1 |
-| `index` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200); M92 adds `--skills` — the skill catalog face, one `lingtai-<id>：description` line per active procedural memory (hooks session-start injection source) |
+| `index` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200); M92 adds `--skills` — the skill catalog face, one `lingtai-<id>：description` line per active procedural memory (hooks session-start injection source); M96 adds `--due` — the due-catalog face, one `lingtai-<id>：<body first line>（due <trigger_at>）` line per fired-not-acked reminder (`--due-window-secs` default 86400; raw output, empty result prints nothing — the hook's zero-noise contract) |
 | `export` | Markdown escape hatch: direct data-directory export, bypassing REST (sqlite only — the PG escape hatch is pg_dump; `--with-transcripts`, `--owner <u>` — see the export paragraph below) |
 | `gen` | generated artifacts: `--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` required; `--out` overrides the per-target default path; `--project` / `--machine` / `--agent` injection routing — details in the gen paragraph below |
 | `config` | client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted) |

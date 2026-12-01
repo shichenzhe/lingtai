@@ -359,7 +359,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **反馈族**：
   - core 门面——枚举校验 / 缺目标 NotFound / 事件行形态：kind、payload 键含缺省 null 的 `query`、actor；
   - serve 路由族——采集门与错误码矩阵、reader 门 403、无鉴权 actor 回落 `x-lingtai-actor`、summary 聚合正确性：计票 / 净负排序 / 时间窗 / scope 前缀 / limit 截断 / 可见性过滤；
-  - MCP wire——tools/list 第八件在列（现锁十件，M92）、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定；
+  - MCP wire——tools/list 第八件在列（总数现锁十一件，M96 mem_ack）、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定；
   - 事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
 - **transcripts 检索族**：
   - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数语义含中文；空集。

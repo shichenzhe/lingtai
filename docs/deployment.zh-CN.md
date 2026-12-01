@@ -198,7 +198,7 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 
 「无状态 api 副本 × N + 单例 worker」范式（业界同构：GitLab web+Sidekiq / Mastodon / Django+Celery），落在形态 B 的 PG 三件套之上——共享 PG 恒为唯一事实源，后台调度任务统一由唯一 worker 承载。角色键 `[server] role`（`all` / `api` / `worker`，缺省 `all`；`LINGTAI_ROLE` env 按容器覆盖 toml——env > toml，同镜像同配置的唯一分叉点；未知值启动明确报错）：
 
-| role | HTTP 面（REST/MCP/UI/auth） | 守卫（advisory lock） | 后台调度器（dream / ingest / webhook 投递 / transcripts 保留 / backup） |
+| role | HTTP 面（REST/MCP/UI/auth） | 守卫（advisory lock） | 后台调度器（dream / ingest / webhook 投递 / transcripts 保留 / 到期触发扫描 / backup） |
 |---|---|---|---|
 | `all`（缺省） | ✅ | ✅ 拿不到 fail-fast | ✅ |
 | `api` | ✅ | ❌ 不取锁不占守卫连接 | ❌ 不 spawn |
