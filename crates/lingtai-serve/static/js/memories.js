@@ -10,8 +10,7 @@ const filters = { scope: "", type: "", status: "", include_expired: false };
 const app = init({
   active: "/app/memories", area: "工作台", crumb: "记忆",
   title: "记忆库",
-  sub: "全部本人可见记忆（跨库行级可见性由服务端裁定）；点击行进详情（编辑 / 版本链 / 回滚）。",
-});
+  });
 const { guard } = app;
 
 const TYPE_TAG = {

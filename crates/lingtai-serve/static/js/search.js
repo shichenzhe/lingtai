@@ -7,8 +7,7 @@ const state = { q: "", hits: [], graphHits: [], searched: false, loading: false 
 const app = init({
   active: "/app/search", area: "工作台", crumb: "搜索",
   title: "搜索",
-  sub: "全文 + 向量混合检索（BM25 / RRF 融合 / 条件 rerank）；未配置嵌入时等价纯 BM25。",
-});
+  });
 const { guard } = app;
 
 const TYPE_TAG = {

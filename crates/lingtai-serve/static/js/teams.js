@@ -9,8 +9,7 @@ const state = { team: null, tab: "members", agg: [], mappings: [], metas: [], us
 const app = init({
   active: "/app/teams", area: "管理", crumb: "团队·项目",
   title: "团队·项目",
-  sub: "团队身份是涌现的：成员 / 档位 / 归属任一行即存在，无独立建团实体。",
-});
+  });
 
 const { guard } = app;
 
@@ -174,7 +173,6 @@ function renderMembers() {
   </form>
   <div class="lt-card-body p0">${table}</div>
 </div>
-<p class="text-body-3" style="margin:10px 2px 0">成员行决定 team 子树的默认可见主体（role_for 第三层成员通道）。</p>
 </div>`;
   const mrst = $("btn-m-reset");
   if (mrst) mrst.onclick = () => { state.mFilter.q = ""; state.mFilter.role = ""; renderMembers(); };
@@ -266,7 +264,6 @@ function renderProjects() {
     <span class="extra"><button class="lt-btn sm" id="btn-add-meta">✚ 设置档位</button></span></div>
   <div class="lt-card-body p0">${metaTable}</div>
 </div>
-<p class="text-body-3" style="margin:10px 2px 0">映射是 L2 泛化的目标解析源；project 档位不得超过映射 team（违例 409 拒写）。</p>
 </div>`;
   const prst = $("btn-p-reset");
   if (prst) prst.onclick = () => { state.pFilter.q = ""; renderProjects(); };

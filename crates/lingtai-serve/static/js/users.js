@@ -9,8 +9,7 @@ const filters = { q: "", role: "", status: "" };
 const app = init({
   active: "/app/users", area: "管理", crumb: "用户",
   title: "用户",
-  sub: "账号 / 多令牌 / 超管角色与软禁用；点击行进详情（令牌族 / 导出 / 抹除）。",
-});
+  });
 const { guard } = app;
 
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");

@@ -9,8 +9,7 @@ const filters = { q: "", kind: "", status: "" };
 const app = init({
   active: "/app/webhooks", area: "管理", crumb: "Webhooks",
   title: "Webhooks",
-  sub: "事件外发订阅（HMAC-SHA256 签名）；拉取游标投递，回放可回拨补历史。",
-});
+  });
 const { guard } = app;
 
 const KIND_FAMILIES = [
@@ -96,7 +95,7 @@ function render() {
   </form>
   <div class="lt-card-body p0">${table}</div>
 </div>
-<p class="text-body-3" style="margin:10px 2px 0">HMAC-SHA256 签名密钥仅在创建响应一次性显示（管理面此后只见尾 4 位）。</p>`;
+`;
 
   const rst = $("btn-reset");
   if (rst) rst.onclick = () => { filters.q = ""; filters.kind = ""; filters.status = ""; render(); };

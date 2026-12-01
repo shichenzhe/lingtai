@@ -91,7 +91,7 @@ export function showSecret(title, secret) {
     dlg.innerHTML = `
       <div class="lt-modal-head"><span class="icon">🔑</span><span data-title></span></div>
       <div class="lt-modal-body">
-        <p class="text-body-3" style="margin:0 0 10px">明文仅此一次可见（服务端只存 hash 或此后只回尾 4 位）；请立即复制保存：</p>
+        <p class="text-body-3" style="margin:0 0 10px">明文仅此一次可见，请立即复制保存：</p>
         <div style="display:flex;gap:8px;align-items:center">
           <code data-secret style="flex:1; word-break:break-all; padding:8px 10px;
             background:var(--ant-bg-spotlight); border-radius:6px"></code>

@@ -16,8 +16,6 @@
     <div class="lt-card-body" style="padding:32px 36px">
       <div class="brand"><svg viewBox="0 0 24 24" class="logo"><path d="M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z"/></svg>灵台</div>
       <h1>登录</h1>
-      <p class="sub">本服务已开启 Token 鉴权并配置了 LDAP 登录。验证通过将换取登录
-        cookie（HttpOnly）并跳回原页面。</p>
       <div class="lt-alert" id="err" style="display:none">
         <span>⚠</span><span id="err-text"></span>
       </div>
@@ -31,8 +29,6 @@
         <input type="hidden" name="next" id="next" value="">
         <button class="lt-btn primary" type="submit" style="height:38px">登 录</button>
       </form>
-      <p class="text-body-3" style="margin:16px 0 0">程序化访问（REST / MCP）不走表单：
-        请求头携带 Bearer / X-Lingtai-Token，或经 <code>/api/auth/login</code> 换发。</p>
     </div>
   </div>
 </main>

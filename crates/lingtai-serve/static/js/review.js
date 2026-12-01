@@ -11,8 +11,7 @@ const state = { loading: false, pending: [], conflicts: [], queue: [] };
 const app = init({
   active: "/app/review", area: "工作台", crumb: "审核",
   title: "审核队列",
-  sub: "REST/MCP 写入恒落待审；矛盾行两路（写入即疑 + 审计不可证）经人工裁决收口。",
-});
+  });
 const { guard } = app;
 
 const TYPE_TAG = {
@@ -124,14 +123,7 @@ function render() {
 ${memCard("待审核（pending）", state.pending, "暂无待审核记忆")}
 ${memCard("矛盾待裁决（conflict 记忆）", state.conflicts, "暂无矛盾记忆")}
 ${queueCard(state.queue)}
-<div class="lt-card">
-  <div class="lt-card-head"><span>自动批准（dream）观测</span></div>
-  <div class="lt-card-body">
-    <p class="text-body-3" style="margin:0">四管道（encode / upgrade / profile / audit）产出自动批准生效，无需人工动作——
-    该观测段数据面为 memories.approved 事件，暂无 REST 通道；误批条目可经记忆详情版本链回滚。
-    REST 事件端点补齐后本段接入。</p>
-  </div>
-</div>`;
+`;
 
   for (const td of document.querySelectorAll("td.rowlink")) {
     td.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(td.dataset.x)}`; };

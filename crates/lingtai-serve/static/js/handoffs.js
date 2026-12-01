@@ -9,8 +9,7 @@ const filters = { direction: "all", status: new Set(["pending", "accepted"]) };
 const app = init({
   active: "/app/handoffs", area: "工作台", crumb: "交接单",
   title: "交接单",
-  sub: "跨用户/跨机工作位移交台账；点击行进详情执行流转（接手 / 改派 / 婉拒 / 撤单 / 完成）。",
-});
+  });
 const { guard } = app;
 
 const STATUS_TAG = {

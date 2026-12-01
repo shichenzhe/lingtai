@@ -10,8 +10,7 @@ const filters = { scope: "", user: "", role: "" };
 const app = init({
   active: "/app/acl", area: "管理", crumb: "ACL 治理",
   title: "scope ACL",
-  sub: "范围级授权行——显式行覆盖默认策略；同 (scope, user) 再保存即改角色。",
-});
+  });
 const { guard } = app;
 
 const ROLE_TAG = {
@@ -97,8 +96,7 @@ function render() {
     : `<div class="lt-empty">当前筛选下无授权行</div>`}
   </div>
 </div>
-<p class="text-body-3" style="margin:10px 2px 0">默认策略（无行时）：personal:&lt;user&gt; 仅本人 admin，其余用户无权限；
-team:* 及其余共享 scope 已认证 reader；超管恒 admin。显式行覆盖默认。范围下拉 = 团队 / 项目 / 用户实体并集——全新 scope 须先建实体。</p>`;
+`;
 
   const rst = $("btn-reset");
   if (rst) rst.onclick = () => { filters.scope = ""; filters.user = ""; filters.role = ""; render(); };

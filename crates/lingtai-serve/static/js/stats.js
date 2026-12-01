@@ -7,8 +7,7 @@ const state = { loading: false, data: null };
 const app = init({
   active: "/app/stats", area: "工作台", crumb: "统计",
   title: "统计",
-  sub: "库内计数与运行面回放；dream 段取各管道最近一次事件（事实源 = events 表）。",
-});
+  });
 const { guard } = app;
 
 const TYPE_NAME = { episodic: "情景", semantic: "语义", procedural: "程序性", feedback: "反馈", user: "画像" };

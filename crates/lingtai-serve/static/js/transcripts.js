@@ -10,8 +10,7 @@ const filters = { q: "", machine: "", session_id: "", project: "", owner: "" };
 const app = init({
   active: "/app/transcripts", area: "工作台", crumb: "会话",
   title: "会话底账",
-  sub: "transcripts 原文台账（T0 层）；点击行进详情看全文。普通用户仅本人会话（owner 由身份裁定）。",
-});
+  });
 const { guard } = app;
 
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
