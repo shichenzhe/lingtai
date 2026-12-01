@@ -106,6 +106,8 @@ async fn active_episodic_in_scope(
             transcript.machine, date, transcript.id
         )],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -346,6 +348,8 @@ async fn legacy_pending_proposal_keeps_delayed_reconciliation_path() {
             tags: vec![],
             sources: vec![format!("lt:e:{}", m3.id)],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -532,6 +536,8 @@ async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
             tags: vec![],
             sources: vec![format!("lt:e:{}", m1.id), format!("lt:e:{}", m2.id)],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -545,6 +551,8 @@ async fn reconciliation_archives_originals_after_approval_and_is_idempotent() {
         tags: vec![],
         sources: vec![format!("lt:e:{}", m3.id)],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -670,6 +678,8 @@ async fn no_pointer_episodic_not_eligible() {
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -781,6 +791,8 @@ async fn scan_zero_returns_all_zero_report_without_side_effects() {
         tags: vec![],
         sources: vec![format!("lt:e:{}", m1.id), format!("lt:e:{}", m2.id)],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -1018,6 +1030,8 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1032,6 +1046,8 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1049,6 +1065,8 @@ async fn reconciliation_skips_non_episodic_pointer_targets() {
                 format!("lt:e:{}", mispointed.id),
             ],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1152,6 +1170,8 @@ async fn upgrade_cross_scene_resolves_new_format_sources_by_session_segment() {
                     content_hash16(&format!("会话内容{i}"))
                 )],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -1185,6 +1205,8 @@ async fn upgrade_cross_scene_resolves_new_format_sources_by_session_segment() {
                     content_hash16(&format!("同场景语料{i}"))
                 )],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -1229,6 +1251,8 @@ async fn two_segment_residual_pointers_skip_gracefully_in_cross_scene() {
                 tags: vec![],
                 sources: vec![format!("lt:t:{seg}:{}", "ab".repeat(8))],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -1380,6 +1404,8 @@ async fn legacy_pending_cross_scope_proposal_is_not_cleaned() {
             tags: vec![],
             sources: vec![format!("lt:e:{}", a.id), format!("lt:e:{}", b.id)],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

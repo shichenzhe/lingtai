@@ -25,6 +25,7 @@ async fn direct_backend_crud() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -100,6 +101,8 @@ fn dto_serde_roundtrip() {
         sources: vec!["chat:42".into()],
         modified_at: "2026-11-15T08:00:00Z".into(),
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let v = serde_json::to_value(&dto).unwrap();
     assert_eq!(v["type"], "semantic");
@@ -186,6 +189,7 @@ async fn direct_add_embeds_after_add() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -215,6 +219,8 @@ async fn direct_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -228,6 +234,8 @@ async fn direct_search_uses_hybrid_vector_recall() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -306,6 +314,8 @@ async fn session_memory(
         tags: vec![],
         sources: vec![format!("lt:t:{machine}:{session_id}:{}", "ab".repeat(8))],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -451,6 +461,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
         tags: vec![],
         sources,
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     })
     .await
@@ -764,6 +775,8 @@ async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -779,6 +792,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
         tags: vec![],
         sources,
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     })
     .await
@@ -937,6 +951,8 @@ async fn direct_mem_source_mixed_kinds_return_both_entries() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-m:s-m:{}", content_hash16(content))],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1240,6 +1256,42 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
         lingtai_core::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
+    }
+    // M96 prospective 四原语（trait 义务——纯转发，毒针面只覆盖
+    // transcript/memory 读）
+    async fn list_due_triggers(
+        &self,
+        now: &str,
+        batch: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
+        lingtai_core::backend::StoreBackend::list_due_triggers(self.inner.as_ref(), now, batch)
+            .await
+    }
+    async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
+    }
+    async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id, actor).await
+    }
+    async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
+        lingtai_core::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
+    }
+    // M96 T7 到期目录原语（trait 义务——纯转发，毒针面只覆盖读）
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
+        lingtai_core::backend::StoreBackend::list_fired_triggers(
+            self.inner.as_ref(),
+            now,
+            window_secs,
+            scope,
+            limit,
+        )
+        .await
     }
     async fn memories_by_ids(
         &self,
@@ -2184,6 +2236,7 @@ async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -
         tags: vec![],
         sources,
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     })
     .await
@@ -2432,6 +2485,7 @@ async fn direct_search_graph_hits_three_states() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -2536,6 +2590,7 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -2633,6 +2688,8 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let other = lt
         .add(mk_target("personal:other", "异主记忆正文。"))
@@ -2776,6 +2833,8 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let mine = lt.add(mk_target("personal:op")).await.unwrap();
@@ -2834,6 +2893,8 @@ async fn direct_feedback_owner_gate_and_event() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let team = lt.add(mk_target("team:eng")).await.unwrap();
@@ -2912,6 +2973,8 @@ async fn list_skills_active_procedural_only() {
             tags: vec![],
             sources: vec![],
             expires_at: expires_at.map(String::from),
+            trigger_at: None,
+            fired_at: None,
         };
     let proc_a = lt
         .add(mk(
@@ -2988,6 +3051,8 @@ async fn list_skills_limit_and_scope_filter() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     for (scope, body) in [
         ("personal:default", "本人流程甲的完整正文一二三"),
@@ -3065,6 +3130,8 @@ async fn skill_list_and_read_wire_projection() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3079,6 +3146,8 @@ async fn skill_list_and_read_wire_projection() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3170,6 +3239,8 @@ async fn skill_list_limit_clamp() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3409,4 +3480,343 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
     let th = out.transcript_hits.as_ref().expect("共享产物应驱动段命中");
     assert_eq!(th.len(), 1, "transcript BM25 吃共享改写产物：{th:?}");
     // wiremock drop 时校验 expect(1)：任何第二次改写调用都会在此败
+}
+
+// ---- M96 T5（spec §三/§六）：mem_add trigger_at + mem_ack 十一件套 ----
+
+/// 服务端当前时刻（RFC3339 Z 纳秒定长——fire 入参/归一断言共用形态）。
+fn m96_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// 底账直造挂账 active 行（种子不经被测工具面——被测对象是 wire 行为；
+/// Lingtai::add 归一收口，入参可用裸 Z 形态）。
+async fn m96_seed_due(lt: &Lingtai, scope: &str, body: &str) -> lingtai_core::model::Memory {
+    lt.add(NewMemory {
+        type_: Ty::Semantic,
+        scope: scope.into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.6,
+        status: St::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: Some("2020-01-01T00:00:00Z".into()),
+        fired_at: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// ① mem_add 带 trigger_at：+08:00 偏移入参归一落库（UTC Z 纳秒定长串
+/// ——due 谓词字典序比较前提）+ 响应 wire 呈现 trigger_at 读键（fired_at
+/// 不进写面 wire）；缺省零漂移（无键、行两字段 None）；非法形态工具错
+/// （文案含键名与 RFC3339 指引——fail-fast 不静默落普通记忆）。
+#[tokio::test]
+async fn m96_mem_add_trigger_at_wire_normalized_and_zero_drift() {
+    use rmcp::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+
+    // 带 trigger_at（偏移时区形态）：wire 呈现归一读键，fired_at 缺席
+    let (is_err, text) = wire_text(
+        &client,
+        "mem_add",
+        serde_json::json!({
+            "type": "semantic",
+            "body": "十二月五号和小王复盘项目的到期约定正文",
+            "trigger_at": "2030-06-01T08:00:00+08:00",
+        }),
+    )
+    .await;
+    assert!(!is_err, "合法 trigger_at 不应报错: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["trigger_at"], "2030-06-01T00:00:00.000000000Z",
+        "响应 wire 呈现归一形态（R-M96-T4a 读键）: {v}"
+    );
+    assert!(
+        v.get("fired_at").is_none(),
+        "写面 wire 不暴露 fired_at: {v}"
+    );
+    let id = v["id"].as_str().unwrap().to_string();
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        row.trigger_at.as_deref(),
+        Some("2030-06-01T00:00:00.000000000Z"),
+        "落库归一（Lingtai::add 单点，偏移入参统一 UTC Z）"
+    );
+    assert!(row.fired_at.is_none(), "写入面 fired_at 恒 None");
+
+    // 缺省零漂移：wire 无 trigger_at/fired_at 键、行两字段 None
+    let (is_err, text) = wire_text(
+        &client,
+        "mem_add",
+        serde_json::json!({"type": "episodic", "body": "不带触发键的普通记忆正文"}),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(v.get("trigger_at").is_none(), "缺省无键零漂移: {v}");
+    assert!(v.get("fired_at").is_none(), "缺省无键零漂移: {v}");
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert!(
+        row.trigger_at.is_none() && row.fired_at.is_none(),
+        "行两字段 None"
+    );
+
+    // 非法形态 → 工具错（invalid_params，文案含键名与格式指引）
+    let (is_err, text) = wire_text(
+        &client,
+        "mem_add",
+        serde_json::json!({
+            "type": "semantic",
+            "body": "格式错误的到期约定正文样本",
+            "trigger_at": "not-a-date",
+        }),
+    )
+    .await;
+    assert!(is_err, "非法 trigger_at 须报错而非静默落普通记忆: {text}");
+    assert!(
+        text.contains("trigger_at") && text.contains("RFC3339"),
+        "文案含键名与格式指引: {text}"
+    );
+
+    client.cancel().await.unwrap();
+    srv.await.unwrap().unwrap();
+}
+
+/// ②④ mem_ack 归零/幂等/未知 id 口径 + DTO 两读键呈现：挂账已 fire 行
+/// mem_get wire 呈现 trigger_at/fired_at 两键；mem_ack → {acked:1} 双字段
+/// 归零（行保留可检索、mem_get 两键同时缺席）；重复 ack / 无 trigger 行 →
+/// {acked:0} 幂等 no-op；未知 id → 工具错（mem_deprecate 既有口径——
+/// not found invalid_params，非静默 0：幂等只对「行在场」成立）。
+#[tokio::test]
+async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
+    use rmcp::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    // 种子：挂账 active 行 + fire（fired_at 落账——读键呈现的观察前提）
+    let m = m96_seed_due(&lt, "personal:default", "wire 面消费确认断言用的到期正文").await;
+    lt.store
+        .fire_due_triggers(std::slice::from_ref(&m.id), &m96_now())
+        .await
+        .unwrap();
+
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+
+    // ④ mem_get：两读键呈现（归一 trigger_at + 落账 fired_at）
+    let (is_err, text) = wire_text(&client, "mem_get", serde_json::json!({"id": m.id})).await;
+    assert!(!is_err, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["trigger_at"], "2020-01-01T00:00:00.000000000Z",
+        "trigger_at 读键呈现归一形态: {v}"
+    );
+    assert!(
+        v["fired_at"].as_str().is_some(),
+        "fire 后 fired_at 读键在场: {v}"
+    );
+
+    // ② mem_ack → {acked:1} + 双字段归零（行保留可检索）
+    let (is_err, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": m.id})).await;
+    assert!(!is_err, "mem_ack 不应报错: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["acked"], 1, "归零一行: {v}");
+    let row = lt.get(&m.id).await.unwrap().unwrap();
+    assert!(
+        row.trigger_at.is_none() && row.fired_at.is_none(),
+        "ack 后两字段归零（行普通记忆化）"
+    );
+    assert_eq!(row.body, "wire 面消费确认断言用的到期正文", "行本体保留");
+    // memory.ack 事件恰一条（无身份 wire 面 → actor 缺省 "agent"）
+    let acks = lt
+        .store
+        .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .await
+        .unwrap();
+    assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
+    assert_eq!(acks[0].payload["memory_id"], serde_json::json!(m.id));
+    assert_eq!(acks[0].actor, "agent", "无身份 wire 面 actor 缺省 agent");
+
+    // 幂等：重复 ack → {acked:0}（不再落事件）
+    let (_, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": m.id})).await;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["acked"], 0, "重复 ack 幂等 0: {v}");
+    let acks = lt
+        .store
+        .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .await
+        .unwrap();
+    assert_eq!(acks.len(), 1, "no-op 不再落 memory.ack 事件");
+
+    // 归零后 mem_get：两键同时缺席（普通记忆化读面）
+    let (_, text) = wire_text(&client, "mem_get", serde_json::json!({"id": m.id})).await;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        v.get("trigger_at").is_none() && v.get("fired_at").is_none(),
+        "归零后两读键同时缺席: {v}"
+    );
+
+    // 无 trigger 行（行在场）→ {acked:0}（幂等 no-op 对行在场成立）
+    let (is_err, text) = wire_text(
+        &client,
+        "mem_add",
+        serde_json::json!({"type": "episodic", "body": "普通记忆无触发键的正文"}),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+    let plain_id = serde_json::from_str::<serde_json::Value>(&text).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": plain_id})).await;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["acked"], 0, "无 trigger 行 no-op 0: {v}");
+
+    // 未知 id → 工具错（mem_deprecate 同款 not found 口径，不静默 0）
+    let (is_err, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": "01NOPE"})).await;
+    assert!(is_err, "未知 id 须报错（幂等只对行在场成立）: {text}");
+    assert!(text.contains("not found"), "口径对齐 mem_deprecate: {text}");
+
+    client.cancel().await.unwrap();
+    srv.await.unwrap().unwrap();
+}
+
+// ---- M96 T7（spec §六）：list_due 到期目录面（窗口/ack/scope 语义）----
+
+/// M96 契约（brief Step 1 ③）：`fired_at IS NOT NULL AND fired_at >
+/// now-window AND trigger_at IS NOT NULL`——超窗出局 / ack 后出局 /
+/// 挂账未触发行出局 / 无 trigger 普通行出局 / scope 段过滤（None = 全库
+/// 自由路径）/ fired_at 升序（最老先呈现——待办队列语义，扫描侧「最老
+/// 先触发」同构）；DTO 携归一 trigger_at 读键（render_due_catalog 消费面）。
+/// 种子相对墙钟偏移（30 分钟级边距——list_due 的 now 服务端墙钟取，
+/// T7 直连形态同 due_sched tick）。
+#[tokio::test]
+async fn list_due_window_scope_ack_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let ts = |offset_mins: i64| {
+        (chrono::Utc::now() + chrono::Duration::minutes(offset_mins))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    };
+    // 种子：挂账 active 行（trigger_at 过去时刻——fire 的前置；fire 的
+    // fired_at = 入参时刻，种子面控制各行的窗口位置）
+    let mk = |scope: &str, body: &str| NewMemory {
+        type_: Ty::Semantic,
+        scope: scope.into(),
+        title: None,
+        body: body.into(),
+        confidence: 0.6,
+        status: St::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: Some("2020-01-01T00:00:00Z".into()),
+        fired_at: None,
+    };
+    let w1 = lt
+        .add(mk("personal:default", "两小时前触发的到期事项正文"))
+        .await
+        .unwrap();
+    let w2 = lt
+        .add(mk("personal:default", "半小时前触发的到期事项正文"))
+        .await
+        .unwrap();
+    let old = lt
+        .add(mk("personal:default", "二十五小时前触发的到期事项正文"))
+        .await
+        .unwrap();
+    let acked = lt
+        .add(mk("personal:default", "已消费确认的到期事项正文"))
+        .await
+        .unwrap();
+    let other = lt
+        .add(mk("personal:other", "他人库窗口内的到期事项正文"))
+        .await
+        .unwrap();
+    let _unfired = lt
+        .add(mk("personal:default", "挂账未触发的到期事项正文"))
+        .await
+        .unwrap();
+    // 普通行对照（无 trigger——零漂移面）
+    let mut plain = mk("personal:default", "无触发键的普通记忆正文");
+    plain.trigger_at = None;
+    lt.add(plain).await.unwrap();
+    // fire：fired_at 取相对偏移（窗口谓词的观测锚）
+    for (id, at) in [
+        (&w1.id, ts(-120)),
+        (&w2.id, ts(-30)),
+        (&old.id, ts(-1500)),
+        (&acked.id, ts(-30)),
+        (&other.id, ts(-20)),
+    ] {
+        lt.store
+            .fire_due_triggers(std::slice::from_ref(id), &at)
+            .await
+            .unwrap();
+    }
+    // acked 消费确认（trigger_at/fired_at 双置 NULL——出局键）
+    lt.store
+        .ack_trigger(&acked.id, "t7-due-lister")
+        .await
+        .unwrap();
+
+    // 24h 缺省窗口 + 本人库：恰 w1/w2（升序——最老先呈现）
+    let got = b.list_due(Some("personal:default"), 86_400).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![w1.id.clone(), w2.id.clone()],
+        "窗口内未 ack 的本人库行，fired_at 升序"
+    );
+    // DTO 读键：归一 trigger_at（render_due_catalog 消费）+ 落账 fired_at
+    assert_eq!(
+        got[0].trigger_at.as_deref(),
+        Some("2020-01-01T00:00:00.000000000Z"),
+        "trigger_at 读键归一呈现"
+    );
+    assert!(got[0].fired_at.is_some(), "fired_at 读键在场");
+
+    // 窗口收窄（1h）：w1（2h 前触发）出局
+    let got = b.list_due(Some("personal:default"), 3_600).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![w2.id.clone()],
+        "超窗行出局（fired_at > now-window）"
+    );
+
+    // 窗口放大（48h）：old 行入列（升序首位——最老先呈现）
+    let got = b.list_due(Some("personal:default"), 172_800).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![old.id.clone(), w1.id.clone(), w2.id.clone()],
+        "窗口内全量升序"
+    );
+
+    // 无 scope（自由路径全库）：他人库行入列（ack/超窗/未触发仍出局）
+    let got = b.list_due(None, 86_400).await.unwrap();
+    assert_eq!(
+        got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        vec![w1.id.clone(), w2.id.clone(), other.id.clone()],
+        "None = 全库（升序：w1→w2→other）"
+    );
 }

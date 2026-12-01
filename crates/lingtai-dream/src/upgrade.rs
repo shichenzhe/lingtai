@@ -592,6 +592,8 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
         tags: p.tags,
         sources: cluster.iter().map(|m| format!("lt:e:{}", m.id)).collect(),
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     m.validate()
         .context("LLM upgrade proposal failed validation")?;
@@ -705,6 +707,8 @@ mod tests {
             modified_at: "2026-11-15T00:00:00.000000000Z".into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

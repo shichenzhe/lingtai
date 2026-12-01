@@ -16,4 +16,12 @@ if [ -n "$skill_catalog" ]; then
   echo "$skill_catalog"
   echo "读全文调用 MCP 工具 skill_read（name 用上行 lingtai-<id>）；列完整目录用 skill_list。"
 fi
+# M96：到期提醒注入（有才输出——hook 契约零噪音）
+due_list="$(lingtai index --due --scope "personal:${LINGTAI_USER:-default}" 2>/dev/null || true)"
+if [ -n "$due_list" ]; then
+  echo ""
+  echo "【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）："
+  echo "$due_list"
+  echo "详情用 mem_get；处理完成后调用 mem_ack 摘除提醒。"
+fi
 exit 0

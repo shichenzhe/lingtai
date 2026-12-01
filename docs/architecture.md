@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (58 REST routes / 10 MCP tools / 19 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (61 REST routes / 11 MCP tools / 19 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -32,10 +32,10 @@ The architecture rests on four principles (established at kickoff, derived from 
 | Face | Count |
 |---|---|
 | Crates | 6 (`core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
-| Core tables | 19 (migrations v1..v22; vector storage and the PG-side bm25 index sit outside the core tables) |
-| REST | 59 route entries (72 method handlers) |
+| Core tables | 19 (migrations v1..v24, PG chain v1..v25 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
+| REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
-| MCP | 10 tools (wire frozen) + skills supply face (SEP-2640, M95) |
+| MCP | 11 tools (wire frozen) + skills supply face (SEP-2640, M95) |
 | CLI | 19 top-level subcommands (`config` carries 3 subcommands of its own) |
 | Dream pipeline | eleven passes (10 pass functions + the audit hook built into encode) |
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
@@ -48,9 +48,9 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 ### 2.1 The Five Layers at a Glance
 
 - **L0 — the ledger (storage).** `lingtai-core` owns the storage abstraction: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, and the Markdown escape hatch. Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
-- **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
+- **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery / prospective due scan). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
 - **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
-- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP ten-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). M95 adds the MCP **skills supply face** alongside the tool surface — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
+- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eleven-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). M95 adds the MCP **skills supply face** alongside the tool surface — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge.
 
 ### 2.2 Workspace Topology
@@ -61,7 +61,7 @@ lingtai/
 │   ├── lingtai-core     # storage abstraction + domain kernel (no axum dependency face)
 │   │   ├── backend.rs   #   StoreBackend async trait (23+ methods) + TimeRange/ScopeSel/Role
 │   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool; PRAGMA user_version migration
-│   │   │                #   ledger (v1..v22)
+│   │   │                #   ledger (v1..v24)
 │   │   ├── pg.rs        #   sqlx (no macros); schema_migrations ledger; pgvector HNSW
 │   │   │                #   + pg_search BM25 (pdb.jieba / pre-tokenized array queries /
 │   │   │                #   TopK push-down + Rust tiebreak; tantivy escape hatch forked
@@ -101,13 +101,15 @@ lingtai/
 │   │                    #   lk:o: ent:o: pv: gv: lt:e: lt:profile: lt:promote:
 │   │                    #   lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
-│   │                    #   the ten tools mem_search/mem_get/mem_add/mem_capture/
+│   │                    #   the eleven tools mem_search/mem_get/mem_add/mem_capture/
 │   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
 │   │                    #   (mem_edit/mem_deprecate go through the gated proposal form;
 │   │                    #   mem_feedback carries retrieval feedback signals)
 │   │                    #   + skill_list/skill_read (M92: in-store skill channel — active
 │   │                    #   procedural memories projected as SKILL.md, byte-identical to
 │   │                    #   gen skill-md output, renderer single-sourced here)
+│   │                    #   + mem_ack (M96: prospective due-reminder consumption ack —
+│   │                    #   clears trigger_at/fired_at, keeps the row, idempotent)
 │   │                    #   + skills supply face (M95: SEP-2640 skills/list / skills/get /
 │   │                    #   resources list+read serving SKILL.md from the DB —
 │   │                    #   [mcp] skills_supply gates; resource subscription notifications)
@@ -117,7 +119,9 @@ lingtai/
 │   │                    #   scheduling + dream_sched (eleven passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
-│   │                    #   description, cache under <data_dir>/imgcache) + governance
+│   │                    #   description, cache under <data_dir>/imgcache) + due_sched
+│   │                    #   (M96: prospective due-trigger scan, [prospective] scan_secs)
+│   │                    #   + governance
 │   │                    #   + l0; cluster roles: role=api stateless replicas xN + the
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
@@ -164,7 +168,7 @@ serve defaults to port **8420**; the local gateway to **8421**. watch's `interva
 
 ## 3. Data Model (What Is Stored)
 
-The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v22; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation) lives with the distillation story in §7.8.
+The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v24; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation, prospective triggers) lives with the distillation story in §7.8.
 
 ### 3.1 The Nineteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
@@ -172,7 +176,7 @@ Inventory first, DDL after. Vector storage and the PG full-text index are delibe
 
 | # | Table | Role |
 |---|---|---|
-| 1 | `memories` | The memory ledger itself (type/scope/status/confidence/sources + TTL column) |
+| 1 | `memories` | The memory ledger itself (type/scope/status/confidence/sources + TTL column + prospective-trigger columns) |
 | 2 | `memory_versions` | The version chain — full snapshots on every edit/status flip/rollback |
 | 3 | `transcripts` | Raw Agent sessions (dream encode's raw material; tenant `owner` column) |
 | 4 | `events` | The append-only audit stream |
@@ -207,7 +211,9 @@ memories (
   created_at TEXT NOT NULL,       -- RFC3339 nanosecond fixed-width Z (lexicographic = chronological)
   modified_at TEXT NOT NULL,      -- refreshed by review/edit/set_status alike
   last_accessed_at TEXT,          -- refreshed on retrieval hits via touch_accessed (recency input)
-  expires_at TEXT                 -- v21 TTL column (NULL = permanent; TIMESTAMPTZ on PG)
+  expires_at TEXT,                -- v21 TTL column (NULL = permanent; TIMESTAMPTZ on PG)
+  trigger_at TEXT,                -- v24 prospective due trigger (NULL = ordinary memory; TIMESTAMPTZ on PG)
+  fired_at TEXT                   -- v24 one-shot trigger ledger (NULL = not yet fired; the dedup key)
 );
 memory_versions (                 -- version chain (edit/review/rollback all leave snapshots)
   id INTEGER PRIMARY KEY, memory_id REFERENCES memories(id),
@@ -401,7 +407,7 @@ conflicts (                       -- v22: the conflict adjudication queue
 - PG side: `memory_vectors` (v4) + an HNSW index.
 - PG full-text (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (a mid-flight switch to pg_search is self-healed and rebuilt by connect).
 
-### 3.2 Migration Ledger v1..v22
+### 3.2 Migration Ledger v1..v24 (PG chain v1..v25 — the PG-specific v9/v24 land only on that side; numbering realigns at v10)
 
 | Version | Content |
 |---|---|
@@ -427,6 +433,8 @@ conflicts (                       -- v22: the conflict adjudication queue
 | v20 | transcripts gains the `purged_at` tombstone column (semantics in the §7.8 retention block) |
 | v21 | memories gains the `expires_at` TTL column + the `idx_memories_ttl` partial index (semantics in the §7.8 TTL block) |
 | v22 | transcripts gains the `untrusted` flag + the conflicts adjudication table (semantics in the §7.8 untrusted block and §8.2) |
+| v23 | transcripts segment-vector virtual table `transcript_vec` (sqlite-vec vec0, cosine — the M91 transcript retrieval channel's sqlite vector road; rebuildable cache, `IF NOT EXISTS` idempotent). **PG-side counterpart lands as its v24** — a pg_search segment BM25 index the SQLite chain does not record (the v9 precedent for independent backend numbering; the sqlite segment-BM25 form always goes through the facade tantivy TranscriptIndexer) |
+| v24 | memories gains `trigger_at` + `fired_at` (M96 prospective memory — the due-trigger moment and its one-shot ledger column, the mirror of v21's TTL: to-point surfacing vs to-point vanishing) + the `idx_memories_due` partial index (`WHERE trigger_at IS NOT NULL AND fired_at IS NULL` — only armed-not-yet-fired rows, the `idx_memories_ttl` partial-index precedent). **PG lands the same shape as its v25** (independent backend numbering, M83/M91 precedent) |
 
 SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations).
 
@@ -814,7 +822,7 @@ The procedural-memory skill distribution gains a third consumption channel: **DB
 
 ## 7. Dream Distillation and Evolution (How It Grows)
 
-dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, and untrusted isolation.
+dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, untrusted isolation, and prospective triggers.
 
 ![Dream eleven-pass flow](images/dream-passes.svg)
 
@@ -907,6 +915,7 @@ Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
   - source = `lt:t:<machine>:<session_id>:<hash16>` (FNV-1a 64), and `enc:o:<owner>:t:<machine>:<session_id>` records the session's most recently encoded hash — re-capturing the same session with the same content (Unchanged) is a whole-entry NOOP with zero LLM calls;
   - a same-hash hit skips + the `memories_by_source` double check;
   - the hash watermark advances only when encoding succeeds (including empty output).
+- **M96 prospective addendum**: the system prompt always appends the prospective addendum (`ENCODE_PROSPECTIVE_ADDENDUM`, an independent constant — the base prompt stays byte-identical) plus a dynamic today-anchor line `今天是 YYYY-MM-DD（周X）。` at the **final position** (the anchor is the prompt's last line, adjacent to the user turn; a stable prefix + a daily-varying last line is cache-friendly) — future commitments/plans/appointments voiced in the session surface as memory rows carrying `trigger_at` (RFC3339, normalized; the products land direct-active and enter the scan surface). **fail-open**: a relative time that cannot be reliably converted drops the field but keeps the row, counting `trigger_dropped` (report/event/log, never silent — better a missed reminder than a wrong date). Known boundary (UTC discipline): the anchor is stamped in **UTC** (the system-wide time rule — `trigger_at` stores UTC Z, no per-user timezone exists); for UTC+8 users, encode rounds in the local 00:00–08:00 window anchor to the previous calendar day, so a "tomorrow"-type commitment can land a day off — the product is a legal-but-shifted RFC3339 that fail-open (which only catches unparseable shapes) cannot intercept.
 
 **audit_write (on-write audit hook, inside encode).**
 
@@ -996,15 +1005,16 @@ On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations
 
 - The dream segment of `/api/stats` always carries exactly five keys (encode/audit/upgrade/merge/decay — frozen), each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
 - `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats five keys).
+- M96 adds the additive top-level `prospective` segment `{pending, fired_24h}` (semantics in §7.8) — outside the frozen dream segment, the auto_review/feedback additive-segment precedent.
 - Kill switches:
   - `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
   - `[dream.link] top_n = 0` disables the link stage; `promote = false` or `promote_scan = 0` disables the promote stage;
   - `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock;
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
-### 7.8 Retention, TTL, and Untrusted Isolation
+### 7.8 Retention, TTL, Untrusted Isolation, and Prospective Triggers
 
-The lifecycle boundaries of what enters and leaves the ledger (the column-level substrate is the §3.1 DDL; the migration entries are v20/v21/v22).
+The lifecycle boundaries of what enters and leaves the ledger (the column-level substrate is the §3.1 DDL; the migration entries are v20/v21/v22/v24).
 
 **Transcript retention (v20 tombstones).**
 
@@ -1025,6 +1035,17 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 - `transcripts.untrusted` — the external-context marker, set by the capture face's optional payload key (a request parameter, not a config key). The row still lands and reads normally (`lt:t:` provenance unaffected); the dream encode gate excludes it in SQL pushdown (`untrusted = 0`), so untrusted sessions never enter distillation (anti-poisoning: a scraped/pasted external context cannot contaminate the distilled layer).
 - The nineteenth core table `conflicts` — the adjudication-queue substrate; columns and semantics in the DDL above and in §8.2's adjudication flow. Pure additive column + table, zero backfill.
+
+**Prospective memory (v24).**
+
+`memories.trigger_at` (the due moment) + `fired_at` (the one-shot trigger ledger and dedup key) + the `idx_memories_due` partial index (only armed-not-yet-fired rows — the v21 has_ttl precedent). The **mirror of TTL**: `expires_at` to-point = vanishing (negative lifecycle), `trigger_at` to-point = surfacing (positive reminder) — the two halves of the time dimension.
+
+- **Write faces** (all normalized to UTC at the same single point as `expires_at`; invalid → 400/`invalid_params`; a past time is legal = fires on the next scan — a feature, not an error): the REST save body key, the MCP `mem_add` additive key, the PATCH edit face (passing a value re-arms — `fired_at` resets to null, a new trigger cycle), the upsert update branch (three-state: passed → set, absent → keep, empty string → treated as absent). Rows still land **pending** — pending rows do not fire; approval enters the scan surface. Export/import carries both fields (the M85 TTL gauge).
+- **The scheduler** (`due_sched.rs`, scheduler-holding roles; `[prospective] scan_secs` default 60, 0 = off — the section absent means the default takes effect, the dream-scheduler default-on precedent) scans `trigger_at <= now AND fired_at IS NULL AND status='active'` (the partial index) in ≤200-row batches oldest-first. **fire = one transaction** (`fired_at = now` + the `memory.due` event, actor = the constant `"prospective"`, payload `{memory_id, body, trigger_at, scope}` — the full payload rides the webhook/listen consumption faces); one-shot by the `fired_at` dedup key (repeat scans never refire); the first tick is immediate (backfill: rows that came due during downtime fire on startup). **The row itself is untouched** — never deleted, never demoted, retrieval-unaffected.
+- **Consumption**: three faces share the event/listing stream — webhooks (pull-cursor delivery, full payload), `GET /api/events` (kind-whitelisted, id-key projection), and the hooks session-start due injection (`lingtai index --due` over `GET /api/due`, 24h window — fired-not-yet-acked rows, oldest first). The encode NL extraction (§7.4's addendum) is the fourth, supply-side face: future commitments voiced in sessions grow `trigger_at` organically.
+- **ack** (the consumption confirmation): `POST /api/memories/{id}/ack` / MCP `mem_ack` null both fields in one transaction — "this is handled": the row stays an ordinary searchable memory, naturally leaving every due listing (the predicate requires the fields present), and a `memory.ack` event lands (payload `{memory_id}`, actor = the acking identity — the due→ack pair is queryable as an observation loop). **Idempotent**: an ack on a trigger-less row is a no-op `200 {acked: 0}`. No third column — ack = both fields null is the whole state.
+- **stats**: the additive top-level `prospective` segment `{pending, fired_24h}` (§7.7; the dream five keys untouched) — the "configured but nothing happens" triage.
+- **Deferred**: cron recurrence (one-shot first; periodic items are the calendar's domain) and due-row retrieval weighting/top-pinning (the ranking-face "add signal" family carries a six-straight-negative record — retrieval stays untouched).
 
 ## 8. Governance (How It Is Governed)
 

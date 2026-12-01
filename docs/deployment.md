@@ -198,7 +198,7 @@ The per-user face is `GET /api/users/{u}/export` (super admin or the user themse
 
 The "stateless api replicas × N + singleton worker" paradigm (industry-isomorphic: GitLab web+Sidekiq / Mastodon / Django+Celery) on top of Topology B's PG trio — the shared PG stays the single source of truth and background scheduling converges into the one worker. The role key is `[server] role` (`all` / `api` / `worker`, default `all`; the `LINGTAI_ROLE` env overrides the toml per container — env > toml, the only divergence point of one shared image and config; an unknown value fails startup explicitly):
 
-| role | HTTP face (REST/MCP/UI/auth) | guard (advisory lock) | background schedulers (dream / ingest / webhook delivery / transcripts retention / backup) |
+| role | HTTP face (REST/MCP/UI/auth) | guard (advisory lock) | background schedulers (dream / ingest / webhook delivery / transcripts retention / prospective due scan / backup) |
 |---|---|---|---|
 | `all` (default) | yes | yes — fail-fast when the lock is unavailable | yes |
 | `api` | yes | no — no lock taken, no guard connection | not spawned |

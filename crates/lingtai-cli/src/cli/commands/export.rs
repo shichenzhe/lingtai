@@ -131,6 +131,8 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -193,6 +195,8 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -248,6 +252,8 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             };
             let u1 = lt
                 .add(nm("personal:u1", "u1 的个人记忆正文内容"))

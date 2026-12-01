@@ -8,7 +8,7 @@ use std::time::Duration;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient};
 use lingtai_core::model::{MemoryStatus, MemoryType, NewTranscript};
-use lingtai_dream::encode::ENCODE_SYSTEM_PROMPT;
+use lingtai_dream::encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT};
 use lingtai_dream::{EncodeReport, encode_pass};
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -137,6 +137,7 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             skipped_llm_error: 0,
             skipped_dup: 0,
             redacted: 0,
+            trigger_dropped: 0,
             on_write_checked: 0,
             on_write_superseded: 0,
             on_write_flagged: 0,
@@ -186,14 +187,18 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             .any(|(_, kind, actor, _)| kind == "dream.encode" && actor == "dream")
     );
 
-    // 请求形状：system=ENCODE_SYSTEM_PROMPT（逐字），user=content 原文
+    // 请求形状：system = 基础常量逐字在前（M96 T6 起恒追加增补段 + 今日锚
+    // ——完整形状由 encode_system_prompt_carries_addendum_and_today_anchor
+    // 专测锁定），user = content 原文
     let reqs = server.received_requests().await.expect("captured requests");
     assert_eq!(reqs.len(), 1);
     let body: serde_json::Value = reqs[0].body_json().expect("json body");
     assert_eq!(body["messages"][0]["role"], "system");
-    assert_eq!(
-        body["messages"][0]["content"].as_str(),
-        Some(ENCODE_SYSTEM_PROMPT)
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(ENCODE_SYSTEM_PROMPT)),
+        "基础常量逐字在前（本体不动）"
     );
     assert!(
         ENCODE_SYSTEM_PROMPT.contains("记忆编码器"),
@@ -223,11 +228,12 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
 }
 
 /// M91（R-M91-13 配套）：encode_prompt 覆盖生效面——配置值（trim 后）
-/// 逐字到达 LLM 的 system 位；**空白串按缺省处理**（回落生产常量
-/// [`ENCODE_SYSTEM_PROMPT`]，缺省铁则的防呆边）。缺省 None 的逐字节
-/// 零漂移由 `encode_creates_episodic_memories_and_advances_watermark`
-/// 的请求形状断言承载（system == ENCODE_SYSTEM_PROMPT 逐字），此处只
-/// 锁覆盖两态。user 位（transcript content）不随 prompt 覆盖变化。
+/// 逐字到达 LLM 的 system 位**基础段**；**空白串按缺省处理**（回落生产
+/// 常量 [`ENCODE_SYSTEM_PROMPT`]，缺省铁则的防呆边）。M96（T6）起覆盖的
+/// 只是基础段——增补段与今日锚恒追加（锚/增补不随覆盖消失）。缺省 None
+/// 的基础段零漂移由 `encode_creates_episodic_memories_and_advances_
+/// watermark` 的请求形状断言承载。user 位（transcript content）不随
+/// prompt 覆盖变化。
 #[tokio::test]
 async fn encode_custom_system_prompt_reaches_llm() {
     let dir = tempfile::tempdir().unwrap();
@@ -256,10 +262,15 @@ async fn encode_custom_system_prompt_reaches_llm() {
     let reqs = server.received_requests().await.expect("captured requests");
     assert_eq!(reqs.len(), 1);
     let body: serde_json::Value = reqs[0].body_json().expect("json body");
-    assert_eq!(
-        body["messages"][0]["content"].as_str(),
-        Some(custom),
-        "配置的 encode_prompt 逐字到达 system 位（含 trim）"
+    // M96 T6：覆盖的只是基础段——增补段与今日锚恒追加
+    let sys = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys.starts_with(custom),
+        "配置的 encode_prompt 逐字到达 system 位基础段（含 trim）：{sys}"
+    );
+    assert!(
+        sys.contains(ENCODE_PROSPECTIVE_ADDENDUM) && sys.contains("今天是 "),
+        "覆盖时增补段与今日锚恒在（不随覆盖消失）：{sys}"
     );
     assert_eq!(
         body["messages"][1]["content"].as_str(),
@@ -267,7 +278,7 @@ async fn encode_custom_system_prompt_reaches_llm() {
         "user 位不受 prompt 覆盖影响"
     );
 
-    // 空白串（trim 后空）→ 回落生产常量：选择点防呆边
+    // 空白串（trim 后空）→ 回落生产常量：选择点防呆边（锚恒在）
     std::thread::sleep(Duration::from_millis(2)); // 确保 ULID 时间戳递增（新行 id）
     upsert(&lt, "s-p2", r#"[{"role":"user","content":"第二条内容"}]"#).await;
     let (_s2, chat2) = chat_returning("[]").await;
@@ -286,10 +297,10 @@ async fn encode_custom_system_prompt_reaches_llm() {
     let reqs2 = _s2.received_requests().await.expect("captured requests");
     assert_eq!(reqs2.len(), 1);
     let body2: serde_json::Value = reqs2[0].body_json().expect("json body");
-    assert_eq!(
-        body2["messages"][0]["content"].as_str(),
-        Some(ENCODE_SYSTEM_PROMPT),
-        "空白串按缺省处理——回落生产常量（零漂移防呆边）"
+    let sys2 = body2["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys2.starts_with(ENCODE_SYSTEM_PROMPT) && sys2.contains("今天是 "),
+        "空白串按缺省处理——回落生产常量 + 锚恒在（零漂移防呆边）"
     );
 }
 
@@ -437,6 +448,7 @@ async fn encode_is_idempotent_by_transcript_source() {
             skipped_llm_error: 0,
             skipped_dup: 1,
             redacted: 0,
+            trigger_dropped: 0,
             on_write_checked: 0,
             on_write_superseded: 0,
             on_write_flagged: 0,
@@ -2374,6 +2386,8 @@ async fn preset_old(lt: &Lingtai, body: &str) -> lingtai_core::model::Memory {
         tags: vec![],
         sources: vec!["lt:t:mac-1:s-old:0123456789abcdef".into()],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -2676,26 +2690,31 @@ async fn encode_routes_audit_hook_to_chat_audit_client() {
         "对账裁决经 audit 客户端成功送达（Decided consistent）"
     );
 
-    // 主端点恰一次：总结请求（主 model 名 + ENCODE_SYSTEM_PROMPT）
+    // 主端点恰一次：总结请求（主 model 名 + encode 总结形态——基础常量
+    // 逐字在前 + M96 T6 今日锚）
     let main_reqs = main.received_requests().await.expect("captured");
     assert_eq!(main_reqs.len(), 1, "encode 总结主路打主端点");
     let main_body: serde_json::Value = main_reqs[0].body_json().expect("json body");
     assert_eq!(main_body["model"], json!("m82-main-model"));
-    assert_eq!(
-        main_body["messages"][0]["content"].as_str(),
-        Some(ENCODE_SYSTEM_PROMPT),
-        "主端点收到的是 encode 总结请求（system 逐字）"
+    let main_sys = main_body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        main_sys.starts_with(ENCODE_SYSTEM_PROMPT),
+        "主端点收到的是 encode 总结请求（基础常量逐字在前）"
     );
+    assert!(main_sys.contains("今天是 "), "encode 主路带今日锚");
 
-    // 审计端点恰一次：裁决请求（audit model 名；非 encode 总结形态）
+    // 审计端点恰一次：裁决请求（audit model 名；非 encode 总结形态——
+    // 裁决 prompt 无今日锚，互不串的区分键）
     let audit_reqs = audit.received_requests().await.expect("captured");
     assert_eq!(audit_reqs.len(), 1, "对账钩子打 audit 端点");
     let audit_body: serde_json::Value = audit_reqs[0].body_json().expect("json body");
     assert_eq!(audit_body["model"], json!("m82-audit-model"));
-    assert_ne!(
-        audit_body["messages"][0]["content"].as_str(),
-        Some(ENCODE_SYSTEM_PROMPT),
-        "audit 端点收到的是裁决请求而非 encode 总结（互不串）"
+    assert!(
+        !audit_body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("今天是 "),
+        "audit 端点收到的是裁决请求而非 encode 总结（互不串——裁决无锚）"
     );
 
     // consistent 无动作：旧条不动
@@ -2915,4 +2934,223 @@ async fn encode_events_carry_run_context() {
     );
     assert_eq!(appr_with_run[0]["run_id"], json!(run_id));
     assert_eq!(appr_with_run[0]["pipeline"], json!("encode"));
+}
+
+// ---- M96（T6，prospective memory）：encode NL 提取（trigger_at + 今日锚）----
+
+/// ④（M96 T6）实际发送的 system prompt：基础常量逐字在前 + 增补段在位 +
+/// 今日锚为**末行**（`\n今天是 YYYY-MM-DD（周X）。`——日期为运行日，精确
+/// 日期/周几映射由 today_anchor 单测锁，此处锁形状与位置）。
+#[tokio::test]
+async fn encode_system_prompt_carries_addendum_and_today_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(
+        &lt,
+        "s-anchor",
+        r#"[{"role":"user","content":"定下来用 pnpm"}]"#,
+    )
+    .await;
+
+    let (server, chat) = chat_returning("[]").await;
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.transcripts_scanned, 1);
+
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = reqs[0].body_json().expect("json body");
+    assert_eq!(body["messages"][0]["role"], "system");
+    let sys = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys.starts_with(ENCODE_SYSTEM_PROMPT),
+        "基础常量逐字在前（本体不动）：{sys}"
+    );
+    assert!(
+        sys.contains(ENCODE_PROSPECTIVE_ADDENDUM),
+        "prospective 增补段在位：{sys}"
+    );
+    // 今日锚末行形状：日期段可解析为 YYYY-MM-DD、周几段 ∈ 一二三四五六日
+    let anchor = sys.lines().last().unwrap();
+    assert!(
+        anchor.starts_with("今天是 "),
+        "锚行为 system prompt 末行：{sys}"
+    );
+    let rest = anchor.trim_start_matches("今天是 ");
+    let (date, wd) = rest.split_once("（周").expect("锚行含（周X）段");
+    let wd = wd.trim_end_matches("）。");
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .unwrap_or_else(|e| panic!("锚行日期应为 YYYY-MM-DD：{date}（{e}）"));
+    assert!(
+        ["一", "二", "三", "四", "五", "六", "日"].contains(&wd),
+        "周几为中文单字：{anchor}"
+    );
+}
+
+/// ①（M96 T6）合法 trigger_at 落库归一：wiremock 回带 RFC3339 trigger_at
+/// 的条目 → 落库行 trigger_at 为**归一形态**（UTC Z 纳秒定长串——parse
+/// 透传 + 消费面 [`normalize_or_drop_trigger_at`] 归一 + Lingtai::add 幂等
+/// 二次归一，不绕归一单点）、fired_at None（未触发）、trigger_dropped 0。
+#[tokio::test]
+async fn encode_prospective_trigger_at_lands_normalized() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(
+        &lt,
+        "s-trig",
+        r#"[{"role":"user","content":"周五记得和小王复盘"}]"#,
+    )
+    .await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"复盘约定","body":"周五和小王复盘灵台进度。","tags":["安排"],"type":"episodic","trigger_at":"2026-12-05T00:00:00Z"}]"#,
+    )
+    .await;
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.memories_created, 1);
+    assert_eq!(rep.trigger_dropped, 0);
+
+    let mems = lt
+        .store
+        .list_memories(None, None, None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert!(
+        mems[0].body.contains("复盘"),
+        "encode 产物直 active 自动进扫描面（既有信任级）"
+    );
+    assert_eq!(
+        mems[0].trigger_at.as_deref(),
+        Some("2026-12-05T00:00:00.000000000Z"),
+        "落库行为归一形态（UTC Z 纳秒定长串）"
+    );
+    assert_eq!(mems[0].fired_at, None, "未触发（fired_at None）");
+    assert_eq!(watermark(&lt).await.as_deref(), Some(t.id.as_str()));
+}
+
+/// ②（M96 T6）fail-open：trigger_at 非 RFC3339（"周五"）→ **字段丢弃、
+/// 行保留**（宁可漏提醒不可错日期）+ trigger_dropped 计数不静默（报告 +
+/// dream.encode 事件 payload additive 键）；fired_at 零漂移、水位照推。
+#[tokio::test]
+async fn encode_invalid_trigger_at_fail_open_drops_field_keeps_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(
+        &lt,
+        "s-bad",
+        r#"[{"role":"user","content":"周五记得和小王复盘"}]"#,
+    )
+    .await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"复盘约定","body":"周五和小王复盘灵台进度。","tags":["安排"],"type":"episodic","trigger_at":"周五"}]"#,
+    )
+    .await;
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.memories_created, 1, "行保留（fail-open 不丢条）");
+    assert_eq!(rep.trigger_dropped, 1, "计数不静默");
+
+    let mems = lt
+        .store
+        .list_memories(None, None, None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert!(mems[0].body.contains("复盘"), "记忆本体保留");
+    assert_eq!(mems[0].trigger_at, None, "非法字段丢弃（普通记忆化）");
+    assert_eq!(mems[0].fired_at, None);
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(t.id.as_str()),
+        "水位照推"
+    );
+
+    // dream.encode 事件 payload 带 trigger_dropped（additive 键，不静默）
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    let payload: serde_json::Value = conn
+        .query_row(
+            "SELECT payload FROM events WHERE kind = 'dream.encode' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(payload["trigger_dropped"], json!(1));
+    assert_eq!(payload["memories_created"], json!(1), "既有键不动");
+}
+
+/// ③（M96 T6）零漂移：item 无 trigger_at 字段 → 行 trigger_at None、
+/// trigger_dropped 0（pre-M96 行为一致——fail-open 面不误伤普通条目）。
+#[tokio::test]
+async fn encode_absent_trigger_at_zero_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    upsert(
+        &lt,
+        "s-plain",
+        r#"[{"role":"user","content":"定下来用 pnpm"}]"#,
+    )
+    .await;
+
+    let (_s, chat) = chat_returning(
+        r#"[{"title":"选型","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.memories_created, 1);
+    assert_eq!(rep.trigger_dropped, 0);
+
+    let mems = lt
+        .store
+        .list_memories(None, None, None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0].trigger_at, None, "无字段零漂移（普通记忆）");
+    assert_eq!(mems[0].fired_at, None);
 }

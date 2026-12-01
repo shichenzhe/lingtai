@@ -46,6 +46,8 @@ async fn add_active(lt: &Lingtai, type_: MemoryType, body: &str, confidence: f64
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -472,6 +474,8 @@ async fn non_active_statuses_do_not_participate() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let pending = lt.add(pending_nm).await.unwrap();
     let conflict = add_active(&lt, MemoryType::Episodic, "冲突超龄正文", 0.05).await;

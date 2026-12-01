@@ -92,7 +92,7 @@ pub mod upgrade;
 pub use audit::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 pub use decay::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
-pub use encode::{ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
+pub use encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use entity::{ENTITY_SYSTEM_PROMPT, EntityReport, entity_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
 pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};

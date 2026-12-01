@@ -357,7 +357,7 @@ Logs tee to `target/test-all.log`; the tail line `== test-all EXIT rc=N ==` is t
 - **Feedback family**:
   - core facade — enum validation / missing-target NotFound / event-row shape: kind, payload keys incl. the null `query`, actor;
   - serve router family — collection gate/error matrix, reader-gate 403, no-auth actor falling back to `x-lingtai-actor`, and summary aggregation correctness: tallying, net-negative ordering, time window, scope prefix, limit truncation, visibility filtering;
-  - MCP wire — tools/list carries the eighth tool, the direct-face owner gate's three states with event readback, the rest relay locked by wiremock;
+  - MCP wire — tools/list carries the eighth tool (the total is now locked at eleven, M96's mem_ack), the direct-face owner gate's three states with event readback, the rest relay locked by wiremock;
   - the event write itself rides the existing dual-backend `append_event` path — no new SQL face.
 - **Transcript-search family**:
   - store layer, dual-backend equivalence matrix — sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + the PG-parameterized same-assertion pair:

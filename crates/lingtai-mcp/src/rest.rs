@@ -659,6 +659,35 @@ impl MemoryBackend for RestBackend {
         serde_json::from_str(&dtos).context("decode /api/memories response (list_skills)")
     }
 
+    /// （M96 T7）到期目录中继：GET `/api/due?scope=&window_secs=`（serve
+    /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省 86400 在
+    /// 两端同值——本面恒传显式值，serve 端缺省仅为裸 REST 调用者保留）。
+    /// 响应 `Vec<MemoryDto>` 与 `/api/memories` 同 schema（含
+    /// trigger_at/fired_at 读键——`render_due_catalog` 消费 trigger_at）。
+    /// scope 仅 Some 时入 query（None = 自由路径全库，不带段——
+    /// `list_skills` 同款形态）。
+    async fn list_due(&self, scope: Option<&str>, window_secs: u64) -> Result<Vec<MemoryDto>> {
+        let mut url = self.base.join("/api/due").context("join /api/due")?;
+        url.query_pairs_mut()
+            .append_pair("window_secs", &window_secs.to_string());
+        if let Some(s) = scope {
+            url.query_pairs_mut().append_pair("scope", s);
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/due（list_due）")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/due failed: {status}: {body}");
+        }
+        let dtos = resp.text().await.context("read /api/due body")?;
+        serde_json::from_str(&dtos).context("decode /api/due response (list_due)")
+    }
+
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
         let url = self
             .base
@@ -757,6 +786,40 @@ impl MemoryBackend for RestBackend {
             bail!("POST /api/feedback failed: {status}: {body}");
         }
         Ok(())
+    }
+
+    /// （M96 T5）ack 中继：POST `/api/memories/{id}/ack`（无请求体——
+    /// fire 的 `fired_at` 落账由存储层扫描循环独占）。200 体 `{acked: n}`
+    /// 逐值回传（幂等 0 直通——两形态同 schema）；非 2xx → Err 消息
+    /// 携带上游状态码与响应体（沿 [`Self::propose_deprecate`] 既有口径
+    /// ——未知 id 的 404 原样透传，不静默吞为 0）。`operator` 忽略：
+    /// serve 端按呈递 token 解析身份（治理门与事件 actor 都在服务端——
+    /// [`Self::feedback`] 中继同款分工）。
+    async fn ack(&self, id: &str, _operator: Option<&str>) -> Result<u64> {
+        let path = format!("/api/memories/{}/ack", encode_path_segment(id));
+        let url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        let resp = self
+            .http()
+            .post(url)
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("POST {path} failed: {status}: {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct AckResponse {
+            acked: u64,
+        }
+        resp.json::<AckResponse>()
+            .await
+            .with_context(|| format!("decode {path} response"))
+            .map(|v| v.acked)
     }
 
     /// （M95-T3）事件游标增量读中继：GET `/api/events?after=…&limit=…`

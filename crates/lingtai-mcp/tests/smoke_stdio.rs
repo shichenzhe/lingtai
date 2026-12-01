@@ -1,9 +1,10 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 10 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
+//! list_tools 11 个固定工具名 + mem_add → mem_search 往返 + 错误路径不 panic。
 //! M31 起：mem_get 附 sources_readable 键（§A4-3）+ mem_source 五件套在列（§A4-2）。
 //! M51 起：mem_edit / mem_deprecate 提案两件在列。
 //! M52 起：mem_feedback 检索反馈信号在列；M92 起：skill_list/skill_read
-//! 在列（十件套）。M95 起：skills 供给面 stdio 网关往返（RestBackend 中继
+//! 在列；M96 起：mem_ack 到期提醒消费确认在列（十一件套）。M95 起：
+//! skills 供给面 stdio 网关往返（RestBackend 中继
 //! 既有 /api/memories——`lingtai local` 形态）。
 
 use std::sync::Arc;
@@ -40,14 +41,16 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     // 工具名固定（跨任务契约；M31 第五件 mem_source——spec §A4-2；
     // M51 第六/七件 mem_edit/mem_deprecate 提案面；M52 第八件 mem_feedback
     // 检索反馈信号；M92 第九/十件 skill_list/skill_read 库内直读 skill
-    // 投影面——R-M92-2 授权扩展面记档 frozen-contracts 第 3 条）
+    // 投影面——R-M92-2 授权扩展面记档 frozen-contracts 第 3 条；M96
+    // 第十一件 mem_ack 到期提醒消费确认）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 10, "十件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 11, "十一件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
+            "mem_ack",
             "mem_add",
             "mem_capture",
             "mem_deprecate",
@@ -119,6 +122,21 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         source_s["properties"].as_object().unwrap().len(),
         1,
         "mem_source 只有 id 一个参数: {source_s}"
+    );
+    // M96：mem_ack 入参契约 {id} + mem_add 的 trigger_at additive 键
+    let ack_s = schema_of("mem_ack");
+    assert!(
+        ack_s["properties"].get("id").is_some(),
+        "mem_ack 参数名必须含 id: {ack_s}"
+    );
+    assert_eq!(
+        ack_s["properties"].as_object().unwrap().len(),
+        1,
+        "mem_ack 只有 id 一个参数: {ack_s}"
+    );
+    assert!(
+        add_s["properties"].get("trigger_at").is_some(),
+        "mem_add 参数须含 trigger_at（additive 键）: {add_s}"
     );
 
     // mem_add → mem_get → mem_search 往返

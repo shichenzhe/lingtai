@@ -66,7 +66,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。
+- **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 M92 skill 目录段）之后追加 **M96 到期提醒段**——有到期事项才输出（`lingtai index --due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `mem_get` 取全文、处理完调 `mem_ack` 摘除。
 - **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
 - **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。Claude Code PreCompact 契约：不支持 `additionalContext`，`{` 开头输出会被 JSON 解析且无回退——故恒明文；官方每 hook 注入上限 **10000 字符**（超限保留前 10k + 追加官方截断标记）。脚本自截断 120 行 / 9500 字符（留官方计法余量）。lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 
@@ -81,6 +81,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 - **会话启动检索**：直接 `mem_search` 全类型混合检索，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与。需要过程细节/出处时用 `mem_source` 顺指针下钻：semantic 的 `lt:e:` 条目通向情景原件（可再下钻），episodic 的 `lt:t:` 条目通向 transcript 原文。
 - 涉及既往工作/偏好/教训的问题，先 `mem_search` 检索再回答。用户说「记住这条 / 以后都这样」时调 `mem_add`——type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic。
+- 用户交代**将来要做的事**（约定/计划/待办——「周五和小王复盘」）时，调 `mem_add` 携带可选 `trigger_at` 键保存（RFC3339 绝对时间；服务端归一）。到期提醒随后出现在会话启动注入的【LingTai 到期提醒】段；详情用 `mem_get` 取全文，处理完调 `mem_ack(id)` 摘除提醒（记忆行本体保留——幂等，重复 ack 安全）。
 - 发现既有记忆有误/过时，不要在其上堆积相矛盾的 `mem_add`——改为提案修正：
   - `mem_edit(id, ...)`：body/title/tags/confidence 至少一项；未传字段继承目标现值。
   - `mem_deprecate(id, reason)`：reason 必填。
@@ -97,7 +98,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 gen 即同步。
 - **暴露面提示**：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。
 - **运行时直读通道（M92）**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 gen；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai index --skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
-- **MCP 供给通道（M95，SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 gen 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §13）。
+- **MCP 供给通道（M95，SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 gen 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §14）。
 
 完整形态与边界见 [api.zh-CN.md](api.zh-CN.md) §5。
 

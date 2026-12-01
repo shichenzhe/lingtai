@@ -131,6 +131,8 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();

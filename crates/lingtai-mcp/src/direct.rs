@@ -128,6 +128,10 @@ fn to_dto(m: &Memory) -> MemoryDto {
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
         expires_at: m.expires_at.clone(),
+        // M96（T5，R-M96-T4a）：prospective 两读键投影（skip None——
+        // 普通记忆 wire 形状零漂移；挂账行「何时到期」读回呈现）
+        trigger_at: m.trigger_at.clone(),
+        fired_at: m.fired_at.clone(),
     }
 }
 
@@ -381,10 +385,32 @@ impl MemoryBackend for DirectBackend {
         Ok(mems.iter().map(to_dto).collect())
     }
 
+    /// （M96 T7，spec §六）到期目录：core [`StoreBackend::
+    /// list_fired_triggers`] 直取（窗口/ack/排序谓词在存储层单点；now
+    /// 服务端墙钟——due_sched tick 同形态；批上限 [`DUE_CATALOG_LIMIT`]
+    /// 单源）。scope 段语法透传（None = 全库——可见性执法在 serve
+    /// reader 门，本面无 HTTP 层守卫的直连形态同 list_skills 现状）。
+    async fn list_due(&self, scope: Option<&str>, window_secs: u64) -> Result<Vec<MemoryDto>> {
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let mems = self
+            .lt
+            .store
+            .list_fired_triggers(
+                &now,
+                window_secs,
+                scope,
+                lingtai_core::backend::DUE_CATALOG_LIMIT,
+            )
+            .await?;
+        Ok(mems.iter().map(to_dto).collect())
+    }
+
     async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
         // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一
         // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
+        // M96（T4，R-M96-T1a）：trigger_at 同款——归一在 Lingtai::add
+        // 单点，本面透传原始键（非法形态 Invalid → REST 400/MCP 工具错）。
         let new = NewMemory {
             type_: MemoryType::from_str(&req.type_)?,
             scope: req.scope.unwrap_or_else(|| self.default_scope.clone()),
@@ -394,7 +420,10 @@ impl MemoryBackend for DirectBackend {
             status: MemoryStatus::Pending,
             tags: req.tags,
             sources: req.sources,
+            trigger_at: req.trigger_at,
             expires_at: req.expires_at,
+            // 写入面恒 None（wire 不暴露——fire 由存储层扫描循环独占落账）
+            fired_at: None,
         };
         // 用户写入面自动审（governance auto_approve）：policy 注入时走
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending
@@ -527,6 +556,26 @@ impl MemoryBackend for DirectBackend {
         self.ensure_operator_scope(memory_id, &m.scope, operator)?;
         self.lt
             .feedback(memory_id, signal, query, operator.unwrap_or("agent"))
+            .await
+    }
+
+    /// （M96 T5，spec §六）ack 消费确认：门序同提案/反馈族（取目标 →
+    /// not found → owner 门 [`Self::ensure_operator_scope`]）→ store
+    /// [`StoreBackend::ack_trigger`] 单事务（双字段归零 + `memory.ack`
+    /// 事件，actor = `operator.unwrap_or("agent")`——M80 联动同款，
+    /// R-M96-T4b「谁 ack 的」审计可辨；fire 的 actor 恒 "prospective"
+    /// 系统常量，两口径分流）。**未知 id → Invalid not found**
+    /// （mem_deprecate 既有口径——ack_trigger 对未知 id 静默 0，区分由
+    /// 本预取收口；幂等 no-op 只对行在场成立）。预取走
+    /// `get_memory_quiet`（无副作用读——REST ack 路由同款：ack 是消费
+    /// 确认非检索，不触 last_accessed_at 加权不变量）。
+    async fn ack(&self, id: &str, operator: Option<&str>) -> Result<u64> {
+        let target = self.lt.store.get_memory_quiet(id).await?;
+        let target = target.ok_or_else(|| CoreError::Invalid(format!("memory {id} not found")))?;
+        self.ensure_operator_scope(id, &target.scope, operator)?;
+        self.lt
+            .store
+            .ack_trigger(id, operator.unwrap_or("agent"))
             .await
     }
 

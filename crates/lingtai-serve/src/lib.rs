@@ -15,6 +15,7 @@ pub mod api;
 pub mod auth;
 pub mod backup;
 pub mod dream_sched;
+pub mod due_sched;
 pub mod feedback;
 pub mod governance;
 pub mod ingest_sched;
@@ -74,6 +75,10 @@ pub struct ServeConfig {
     pub transcripts: TranscriptsCfg,
     /// MCP 面配置（`[mcp]`，M95 spec §3.3；整段可缺省 = 缺省值）。
     pub mcp: McpCfg,
+    /// prospective memory 到期触发扫描（`[prospective]`，M96 spec
+    /// 2026-12-01；整段可缺省 = 缺省 60 开——无到期行零事件零日志，
+    /// 事实零漂移）。
+    pub prospective: ProspectiveCfg,
 }
 
 /// transcripts 保留策略配置（`[transcripts]`，M83，spec 2026-11-28）：
@@ -100,6 +105,28 @@ impl Default for TranscriptsCfg {
             retention_days: 30,
             interval_secs: 3600,
         }
+    }
+}
+
+/// prospective memory 到期触发扫描配置（`[prospective]`，M96，spec
+/// 2026-12-01）：周期扫描 `trigger_at` 到期的 active 记忆行并 fire
+/// `memory.due` 事件（core [`StoreBackend::fire_due_triggers`] 单事务
+/// 落事件——webhook/listen/REST events 消费面，spec §五）。
+///
+/// **缺省 60 开**（「写入即生效」产品直觉——dream 调度器缺省开先例）：
+/// 无到期行零查询零事件零日志 = 事实零漂移；`scan_secs = 0` = 显式
+/// 关闭（不进循环，同 dream `schedule_secs=0` 语义）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct ProspectiveCfg {
+    /// 扫描间隔（秒）；钳 ≥30（due 是分钟级提醒需求，比 retention
+    /// 清理面的 ≥60 更细一档）。
+    pub scan_secs: u64,
+}
+
+impl Default for ProspectiveCfg {
+    fn default() -> Self {
+        Self { scan_secs: 60 }
     }
 }
 
@@ -2381,6 +2408,9 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         // M83：transcripts 保留清理调度器同块（retention_days=0 在
         // spawn 内自短路；硬默认 30 天生效，R-M83-1）
         retention_sched::spawn_retention_scheduler(state.clone(), &cfg.transcripts);
+        // M96：prospective 到期触发扫描调度器同块（scan_secs=0 在
+        // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
+        due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);
         // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
         // clone）——spawn 必须在 state 移入 build_router 之前，故从原
         // listener bind 之后上移至此。
@@ -2548,6 +2578,25 @@ mod tests {
             (c.transcripts.retention_days, c.transcripts.interval_secs),
             (90, 120)
         );
+    }
+
+    // ---- M96：[prospective] 到期触发扫描配置面 ----
+
+    /// M96 T3：[prospective] scan_secs 缺省 60 开（无行零事件=事实零漂移，
+    /// 「写入即生效」产品直觉——dream 调度器缺省开先例）；0=显式关闭。
+    #[test]
+    fn config_prospective_scan_secs_default_and_override() {
+        assert_eq!(
+            ServeConfig::default().prospective.scan_secs,
+            60,
+            "缺省 60 开"
+        );
+        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+        assert_eq!(cfg.prospective.scan_secs, 60, "段缺失 → 缺省");
+        let cfg = parse_cfg("[prospective]\nscan_secs = 0\n");
+        assert_eq!(cfg.prospective.scan_secs, 0, "0 = 关");
+        let cfg = parse_cfg("[prospective]\nscan_secs = 300\n");
+        assert_eq!(cfg.prospective.scan_secs, 300);
     }
 
     // ---- 配置面：backend 三态 + [storage.postgres] + [llm.embedding] dims ----
@@ -4050,6 +4099,8 @@ model = "vlm"
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();

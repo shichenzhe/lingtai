@@ -2,10 +2,11 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-serve 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把十个固定工具（`mem_search`/`mem_get`/`mem_add`/
-//!   `mem_capture`/`mem_source`——M31 起第五件，spec §A4-2；`mem_edit`/
-//!   `mem_deprecate`——M51 起提案两件；`mem_feedback`——M52 起检索反馈
-//!   信号）暴露为 MCP 工具；
+//! - [`MemServer`] 用 rmcp 把十一个固定工具（`mem_search`/`mem_get`/
+//!   `mem_add`/`mem_capture`/`mem_source`——M31 起第五件，spec §A4-2；
+//!   `mem_edit`/`mem_deprecate`——M51 起提案两件；`mem_feedback`——M52
+//!   起检索反馈信号；`mem_ack`——M96 起到期提醒消费确认，第十一件）
+//!   暴露为 MCP 工具；
 //!   工具名与参数名是跨任务契约，禁止变更。
 //! - 工具错误一律返回 `Err`（JSON-RPC error），不允许 panic；输入反序列化失败由
 //!   rmcp 层转 `invalid_params`。
@@ -55,6 +56,18 @@ pub struct MemoryDto {
     /// 行从检索/列表缺省隐身，get 单条带字段直取。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub expires_at: Option<String>,
+    /// M96（T5，R-M96-T4a）：到期触发时刻（RFC3339 UTC 归一串）——
+    /// **仅挂账行序列化该键**（skip None：既有 wire 形状零漂移，普通
+    /// 记忆不带 `trigger_at: null`）。与 `expires_at` 成对呈现「何时
+    /// 到期」；ack 归零后两键同时缺席（行普通记忆化）。写面请求键同位
+    /// （[`AddMemoryRequest::trigger_at`]），本键是读回投影。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub trigger_at: Option<String>,
+    /// M96（T5，R-M96-T4a）：触发记账时刻（fire 落账——一次性去重键
+    /// 的读面呈现）：已触发未 ack 行携带；写入面恒 None（wire 不暴露
+    /// ——fire 由存储层扫描循环独占落账，[`AddMemoryRequest`] 无此键）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub fired_at: Option<String>,
 }
 
 // ---- M92：skill 投影渲染（自 lingtai-cli gen.rs 迁入——gen 落盘与
@@ -144,6 +157,37 @@ fn skill_row_expired(m: &MemoryDto) -> bool {
 pub fn render_skill_catalog(mems: &[MemoryDto]) -> String {
     mems.iter()
         .map(|m| format!("lingtai-{}：{}", m.id, skill_description(m)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// （M96 T7，spec §六）到期目录行渲染（hooks 会话注入用）：每条已触发
+/// 未 ack 的提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`——
+/// **body 首行**（spec §六原文：与 skill 目录的 title 优先不同，提醒目录
+/// 直取正文首行）；多行 body 截首行、行内连续空白归一单空格
+/// （[`skill_headline`] 同款注入防御口径）。空集 → 空串（hook 契约
+/// 零噪音——`[ -n "$due_list" ]` 门恒关）。末行不带换行（沿 index
+/// 视图原文契约，注入方自行定界）。`trigger_at` 由 [`MemoryBackend::
+/// list_due`] 的谓词保证在场（防御形态：缺席渲空串不炸）。
+pub fn render_due_catalog(mems: &[MemoryDto]) -> String {
+    mems.iter()
+        .map(|m| {
+            // split_whitespace 天然跳过首尾空白（clippy trim_split_whitespace）
+            let head = m
+                .body
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "lingtai-{}：{}（due {}）",
+                m.id,
+                head,
+                m.trigger_at.as_deref().unwrap_or("")
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -307,6 +351,15 @@ pub struct AddMemoryRequest {
     /// 零漂移）。DirectBackend 注入 policy 时作为阈值判定输入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    /// M96（T4，spec §三，R-M96-T1a）：可选到期触发时刻（RFC3339）——
+    /// additive 键（不传 = 普通记忆，既有行为零漂移）。落库前归一
+    /// （`Lingtai::add` 单点，非法形态 400/Invalid fail-fast 不静默落
+    /// 普通记忆）；**不校验必须未来**——过去时间合法 = 立即触发。
+    /// **skip None**：请求 wire 不带 null 键（confidence 同款——rest
+    /// 网关精确 mock 匹配零漂移）。fired_at 不进 wire（fire 由存储层
+    /// 扫描循环独占落账）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_at: Option<String>,
     /// M85（R-M85-3，A1 记忆级 TTL）：可选绝对过期时刻（RFC3339）——
     /// additive 键（不传 = 既有行为零漂移 = 永续）。落库前归一（非法
     /// 形态 400/Invalid）。**skip None**：请求 wire 不带 null 键——与
@@ -729,6 +782,27 @@ pub trait MemoryBackend: Send + Sync {
     /// 列表同口径），rest 面中继既有 `GET /api/memories?type=procedural
     /// &status=active`（零新 REST 面）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> anyhow::Result<Vec<MemoryDto>>;
+    /// （M96 T7，spec §六）到期目录面：已触发未 ack 的提醒行列表——
+    /// `fired_at IS NOT NULL AND fired_at > now - window_secs AND
+    /// trigger_at IS NOT NULL`（ack 双置 NULL 天然出局；缺省窗口语义由
+    /// 调用方承担——CLI `--due-window-secs` 缺省 86400）。**消费面 =
+    /// CLI `lingtai index --due`**（hooks session-start 第三段注入的
+    /// 数据源，[`render_due_catalog`] 单源渲染）——index --skills 的
+    /// `list_skills` 同范式（scope 段语法透传存储层，None = 无过滤全库
+    /// ；可见性执法在 serve reader 门/行级视图——MCP 无 due 工具面
+    /// 〔spec §六：mem_ack 之外不加工具〕，本面无身份钳制接线）。
+    /// direct 形态走 core `list_fired_triggers`（now 服务端墙钟，排序
+    /// fired_at ASC 最老先呈现）；rest 形态中继 `GET /api/due`。缺省法
+    /// Err 未实现（M95 `list_events_since`/M96 `ack` 三缺省法先例——仅
+    /// direct/rest 两形态覆写，第三方 backend 形态显式暴露未覆盖）。
+    async fn list_due(
+        &self,
+        scope: Option<&str>,
+        window_secs: u64,
+    ) -> anyhow::Result<Vec<MemoryDto>> {
+        let _ = (scope, window_secs);
+        anyhow::bail!("list_due 未实现（backend 形态未覆盖）")
+    }
     async fn add(&self, req: AddMemoryRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: CaptureEvent) -> anyhow::Result<()>;
     /// （M76 D 分面，R-M76-5）身份感知 capture：`owner` 为工具层身份
@@ -826,6 +900,24 @@ pub trait MemoryBackend: Send + Sync {
     ) -> anyhow::Result<(Vec<Event>, Option<String>)> {
         let _ = (after, limit);
         anyhow::bail!("list_events_since 未实现（backend 形态未覆盖）")
+    }
+    /// （M96 T5，spec §六）到期提醒消费确认：`trigger_at`/`fired_at` 双置
+    /// NULL（行保留——普通记忆化，可检索，不再提醒）+ `memory.ack` 事件
+    /// （payload `{memory_id}`；**actor = `operator.unwrap_or("agent")`**
+    /// ——R-M96-T4b：ack 是人机消费确认，事件 actor 记调用者身份，「谁
+    /// ack 的」审计可辨；fire 的 actor 恒 `"prospective"` 系统常量，两
+    /// 口径分流）。幂等：无 trigger 行（行在场）no-op 返回 0；**未知 id →
+    /// Invalid not found**（对齐 [`Self::propose_deprecate`] 既有口径——
+    /// 幂等 no-op 只对「行在场」成立，未知 id 是调用方错误）。`operator`
+    /// 语义沿 M78 R-M78-2：`Some(会话身份)` = owner 门按会话身份判 +
+    /// 事件 actor 记会话用户名；`None` = 配置 owner 现状 + actor
+    /// `"agent"`。rest 形态忽略 operator（serve 端按呈递 token 解析身份
+    /// ——治理与 actor 都在服务端，[`Self::feedback`] 中继同款分工）。
+    /// 缺省法 Err 未实现（M95 `list_events_since` 三缺省法先例——仅
+    /// direct/rest 两形态覆写，第三方 backend 形态显式暴露未覆盖）。
+    async fn ack(&self, id: &str, operator: Option<&str>) -> anyhow::Result<u64> {
+        let _ = (id, operator);
+        anyhow::bail!("ack 未实现（backend 形态未覆盖）")
     }
 }
 
@@ -1084,11 +1176,11 @@ impl MemServer {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十个固定工具（M31 起含
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十一个固定工具（M31 起含
 /// mem_source；M51 起含提案两件 mem_edit/mem_deprecate；M52 起含
 /// mem_feedback；M92 起含 skill 投影两件 skill_list/skill_read——R-M92-2
-/// 授权扩展面）。默认 scope 由 `default_scope` 字段承担（mem_add 未传
-/// scope 时在此回填）。
+/// 授权扩展面；M96 起含 mem_ack 到期提醒消费确认——第十一件）。默认
+/// scope 由 `default_scope` 字段承担（mem_add 未传 scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
@@ -1174,6 +1266,14 @@ struct MemAddParams {
     /// 形态 invalid_params）。
     #[serde(default)]
     expires_at: Option<String>,
+    /// M96（T5，spec §三）：可选到期触发时刻（RFC3339）——additive 键
+    /// （不传 = 普通记忆，既有行为零漂移）；落库前归一（`Lingtai::add`
+    /// 单点，非法形态 invalid_params——fail-fast 不静默落普通记忆）。
+    /// 过去时间合法 = 立即触发（不校验必须未来）。direct 形态经
+    /// [`AddMemoryRequest::trigger_at`] 进 `Lingtai::add` 归一；rest 形态
+    /// 纯透传键（serve 端归一）。
+    #[serde(default)]
+    trigger_at: Option<String>,
 }
 
 /// mem_edit 入参（M51）：PATCH 式四字段全 Option，至少一项（工具层校验
@@ -1205,6 +1305,13 @@ struct MemFeedbackParams {
     signal: String,
     #[serde(default)]
     query: Option<String>,
+}
+
+/// mem_ack 入参（M96 T5，spec §六）：`{id: string}`——记忆 id
+/// （mem_search / due 面来源）。
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct MemAckParams {
+    id: String,
 }
 
 /// （M92）skill_list 入参：limit 缺省 50（工具面钳 [1,200]）；scope
@@ -1250,11 +1357,19 @@ struct SkillReadResponse {
     content: String,
 }
 
+/// mem_capture 入参。
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemCaptureParams {
     kind: String,
     #[serde(default)]
     payload: Option<serde_json::Value>,
+}
+
+/// mem_ack 响应（M96 T5，spec §六）：`{acked: n}`——归零行数；
+/// `n = 0` = 幂等重放（无 trigger 行 / 重复 ack）。
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+struct MemAckResponse {
+    acked: u64,
 }
 
 #[tool_router(router = tool_router)]
@@ -1428,6 +1543,10 @@ impl MemServer {
             tags: p.tags.unwrap_or_default(),
             sources: p.sources.unwrap_or_default(),
             confidence: p.confidence,
+            // M96 T5：trigger_at 透传（direct 形态经 Lingtai::add 归一单点
+            //——非法形态 Invalid → invalid_params fail-fast；rest 形态
+            // serve 端归一，本面纯透传键）。
+            trigger_at: p.trigger_at,
             expires_at: p.expires_at,
         };
         self.backend.add(req).await.map(Json).map_err(err_data)
@@ -1621,6 +1740,39 @@ impl MemServer {
         })))
     }
 
+    /// （M96 T5，spec §六）到期提醒消费确认：ack 归零（`trigger_at`/
+    /// `fired_at` 双置 NULL，行保留普通记忆化可检索）+ `memory.ack` 事件
+    /// （actor 记会话身份——M80 联动同款，R-M96-T4b「谁 ack 的」审计
+    /// 可辨）。M76（A 分面）目标行钳制同 mem_edit/mem_deprecate（非超管
+    /// 他人库 → invalid_params「身份钳制」）；M78 operator 门身份感知
+    /// 同款（非超管本人库可用）。未知 id → invalid_params（mem_deprecate
+    /// 既有口径——幂等 no-op 只对行在场成立）；重复 ack → `{acked: 0}`。
+    #[tool(
+        name = "mem_ack",
+        description = "Acknowledge a due reminder — clears its trigger so it stops appearing in due lists and events. The memory row itself is kept (searchable, ordinary). Input id is the memory id from mem_search / due listings. Returns {acked: n}; n=0 when the row has no pending trigger (idempotent re-ack)."
+    )]
+    async fn mem_ack(
+        &self,
+        params: Parameters<MemAckParams>,
+        identity: IdentityPart,
+    ) -> Result<Json<MemAckResponse>, ErrorData> {
+        let p = params.0;
+        // M76（A 分面）：目标行身份钳制（同 mem_edit/mem_deprecate——
+        // 行不在场直过，not-found 语义由 backend 既有契约承担：Invalid
+        // not found → invalid_params，身份面不重复不泄漏在场性）。
+        self.ensure_identity_row(&identity, &p.id).await?;
+        // M78/M80 同款接线：非超管 → 会话用户名（owner 门按会话身份判
+        // + 事件 actor 记会话用户名——「谁 ack 的」审计可辨）；超管/None
+        // → None（配置 owner 现状 + actor 缺省 "agent"）。
+        let operator = identity
+            .0
+            .as_ref()
+            .filter(|m| !m.is_super)
+            .map(|m| m.user.as_str());
+        let acked = self.backend.ack(&p.id, operator).await.map_err(err_data)?;
+        Ok(Json(MemAckResponse { acked }))
+    }
+
     /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
     /// M76（D 分面，R-M76-5）起非超管身份下 transcript owner 强制 `sub`
     /// （配置/客户端声明值被覆盖；审计记原值递延 R-M76-7）。
@@ -1720,7 +1872,7 @@ impl ServerHandler for MemServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, and report feedback on memory hits (adopted/rejected).",
+            "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, report feedback on memory hits (adopted/rejected), and acknowledge due reminders (mem_ack clears the trigger, keeps the memory).",
         )
     }
 
@@ -2248,6 +2400,8 @@ mod tests {
             sources: srcs(&["lt:t:mac:s:0123456789abcdef"]),
             modified_at: "2026-11-22T08:00:00Z".into(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let v = serde_json::to_value(MemGetResponse {
             sources_readable: true,
@@ -2514,6 +2668,8 @@ mod m76_direct_clamp_tests {
             tags: vec![],
             sources,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -2529,6 +2685,7 @@ mod m76_direct_clamp_tests {
             sources: None,
             confidence: None,
             expires_at: None,
+            trigger_at: None,
         })
     }
 
@@ -3024,6 +3181,8 @@ mod m78_operator_gate_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -3296,6 +3455,8 @@ mod m92_skill_clamp_tests {
             tags: vec![],
             sources: vec![],
             expires_at: expires_at.map(String::from),
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -3432,6 +3593,7 @@ mod m92_skill_clamp_tests {
             sources: vec![],
             confidence: Some(0.9),
             expires_at: None,
+            trigger_at: None,
         };
         let m = backend.add(req).await.unwrap();
         assert_eq!(m.status, "active", "注入策略后过阈值自动批");
@@ -3455,6 +3617,7 @@ mod m92_skill_clamp_tests {
             sources: vec![],
             confidence: Some(0.99),
             expires_at: None,
+            trigger_at: None,
         };
         let m2 = backend2.add(req2).await.unwrap();
         assert_eq!(m2.status, "pending", "无策略零漂移");
@@ -3486,6 +3649,8 @@ mod m92_skill_catalog_tests {
             sources: vec![],
             modified_at: "2026-11-29T00:00:00Z".into(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -3510,5 +3675,245 @@ mod m92_skill_catalog_tests {
     #[test]
     fn skill_catalog_empty_is_empty_string() {
         assert_eq!(render_skill_catalog(&[]), "");
+    }
+}
+
+/// M96 T7：到期目录行渲染（hooks 会话注入的目录面——body 首行 + due
+/// 时间戳，每条一行；与 [`render_skill_catalog`] 同文件同风格的消费面
+/// 渲染单源）。
+#[cfg(test)]
+mod m96_due_catalog_tests {
+    use super::*;
+
+    fn due_dto(id: &str, body: &str, trigger_at: &str) -> MemoryDto {
+        MemoryDto {
+            id: id.into(),
+            type_: "semantic".into(),
+            scope: "personal:default".into(),
+            title: Some("标题不进到期目录".into()),
+            body: body.into(),
+            confidence: 0.6,
+            status: "active".into(),
+            tags: vec![],
+            sources: vec![],
+            modified_at: "2026-12-01T00:00:00Z".into(),
+            expires_at: None,
+            trigger_at: Some(trigger_at.into()),
+            fired_at: Some("2026-12-02T00:00:00Z".into()),
+        }
+    }
+
+    /// ①渲染格式（brief Step 1）：每条一行
+    /// `lingtai-<id>：<body 首行>（due <trigger_at>）`——body 首行（spec
+    /// §六原文，与 skill 目录的 title 优先不同）、多行 body 截首行、
+    /// 行序保持输入序；末行不带换行（index 视图原文契约同款）。
+    #[test]
+    fn due_catalog_lines_are_body_head_with_due_stamp() {
+        let cat = render_due_catalog(&[
+            due_dto(
+                "01a",
+                "十二月五号和小王复盘项目\n第二行不进目录",
+                "2026-12-05T00:00:00.000000000Z",
+            ),
+            due_dto("01b", "归还图书馆的书", "2026-12-01T00:00:00.000000000Z"),
+        ]);
+        let lines: Vec<&str> = cat.lines().collect();
+        assert_eq!(lines.len(), 2, "每条提醒一行：{cat:?}");
+        assert_eq!(
+            lines[0], "lingtai-01a：十二月五号和小王复盘项目（due 2026-12-05T00:00:00.000000000Z）",
+            "行形态 = name：body 首行（due trigger_at）：{lines:?}"
+        );
+        assert_eq!(
+            lines[1], "lingtai-01b：归还图书馆的书（due 2026-12-01T00:00:00.000000000Z）",
+            "行序保持输入序"
+        );
+        assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
+        // 多行 body 截首行：第二行不得泄入
+        assert!(!cat.contains("第二行"), "多行 body 截首行：{cat:?}");
+        // title 不进到期目录（spec §六：body 首行——与 skill 目录 title
+        // 优先的口径差异）
+        assert!(!cat.contains("标题不进到期目录"), "title 不参与：{cat:?}");
+    }
+
+    /// ②空 Vec → 空串（hook 契约零噪音——`[ -n "$due_list" ]` 门恒关）。
+    #[test]
+    fn due_catalog_empty_is_empty_string() {
+        assert_eq!(render_due_catalog(&[]), "");
+    }
+}
+
+/// M96 T5：mem_ack 身份钳制 + 事件 actor 联动（M76 A 分面行级门 +
+/// M78 operator 门 / M80 actor 联动在第十一件工具上的接线锁——直调
+/// 工具方法消费面，形态同 [`m76_direct_clamp_tests`]：wire 真分发无
+/// HTTP 塔层恒无身份，在场臂经 IdentityPart 手工构造）。
+#[cfg(test)]
+mod m96_mem_ack_tests {
+    use super::*;
+    use crate::direct::DirectBackend;
+    use lingtai_core::Lingtai;
+    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use rmcp::model::ErrorCode;
+    use std::sync::Arc;
+
+    fn id(user: &str, is_super: bool) -> IdentityPart {
+        IdentityPart(Some(MemIdentity {
+            user: user.into(),
+            is_super,
+        }))
+    }
+
+    /// 装配（缺省形态——配置 owner="default"，serve 未配 `[dream]
+    /// default_user` 的部署恒等形态；m76/m78 同款）。
+    async fn server() -> (MemServer, Arc<Lingtai>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt.clone())),
+            "personal:default",
+        );
+        (srv, lt, dir)
+    }
+
+    /// 底账直造挂账 active 行 + fire（fired_at 落账——消费确认的观察
+    /// 前提；种子不经被测工具面）。
+    async fn seed_due_fired(lt: &Lingtai, scope: &str, body: &str) -> Memory {
+        let m = lt
+            .add(NewMemory {
+                type_: MemoryType::Semantic,
+                scope: scope.into(),
+                title: None,
+                body: body.into(),
+                confidence: 0.6,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+                expires_at: None,
+                trigger_at: Some("2020-01-01T00:00:00Z".into()),
+                fired_at: None,
+            })
+            .await
+            .unwrap();
+        lt.store
+            .fire_due_triggers(
+                std::slice::from_ref(&m.id),
+                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            )
+            .await
+            .unwrap();
+        m
+    }
+
+    fn ack_params(id: &str) -> Parameters<MemAckParams> {
+        Parameters(MemAckParams { id: id.into() })
+    }
+
+    /// 越界拒绝断言共用（m76 同款形态）：invalid_params + 「身份钳制」文案。
+    fn assert_clamped<T>(res: Result<T, ErrorData>, ctx: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{ctx} 须被身份钳制拒绝"));
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "{ctx} 须 invalid_params"
+        );
+        assert!(
+            err.message.contains("身份钳制"),
+            "{ctx} 文案：{}",
+            err.message
+        );
+    }
+
+    /// ⑤ owner 钳制 + ack 事件 actor 联动（R-M96-T4b 核心）：非超管 bob
+    /// 本人库 ack → 归零 + memory.ack 事件 actor=bob（「谁 ack 的」审计
+    /// 可辨——不再是恒系统常量）；他人库 → invalid_params 身份钳制（行
+    /// 不动 fail-closed）；fire 事件 actor 恒 "prospective"（系统行为
+    /// ——与 ack 的人机确认口径分流，不随联动漂移）。
+    #[tokio::test]
+    async fn mem_ack_clamps_owner_and_links_actor() {
+        let (srv, lt, _dir) = server().await;
+        let alice_row = seed_due_fired(&lt, "personal:alice", "alice 的到期事项正文。").await;
+        let bob_row = seed_due_fired(&lt, "personal:bob", "bob 的到期事项正文。").await;
+        let bob = id("bob", false);
+
+        // 他人库 → 拒（行不动——fail-closed）
+        assert_clamped(
+            srv.mem_ack(ack_params(&alice_row.id), bob.clone()).await,
+            "mem_ack 他人目标",
+        );
+        let row = lt.get(&alice_row.id).await.unwrap().unwrap();
+        assert!(
+            row.trigger_at.is_some() && row.fired_at.is_some(),
+            "被拒面不得动行"
+        );
+
+        // 本人库 → 归零 + 事件 actor=会话用户名（M80 联动同款）
+        let resp = srv.mem_ack(ack_params(&bob_row.id), bob).await.unwrap().0;
+        assert_eq!(resp.acked, 1, "本人库归零一行");
+        let row = lt.get(&bob_row.id).await.unwrap().unwrap();
+        assert!(row.trigger_at.is_none() && row.fired_at.is_none());
+        let acks = lt
+            .store
+            .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+            .await
+            .unwrap();
+        assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
+        assert_eq!(
+            acks[0].actor, "bob",
+            "ack 事件 actor = 会话用户名（谁 ack 的可辨，R-M96-T4b）"
+        );
+        // fire 事件 actor 恒系统常量（两条种子行各 fire 一次）
+        let dues = lt
+            .store
+            .list_events_by_kind(lingtai_core::backend::MEMORY_DUE_EVENT_KIND, 10)
+            .await
+            .unwrap();
+        assert_eq!(dues.len(), 2);
+        assert!(
+            dues.iter().all(|e| e.actor == "prospective"),
+            "fire actor 恒 prospective（系统行为，不随 ack 联动漂移）"
+        );
+    }
+
+    /// 现状锚（M78 operator 门语义同款）：无身份/超管走配置 owner
+    /// （"default"）域判——配置域内可用（actor "agent" 缺省）；域外拒
+    /// "outside operator scope"（超管只免身份钳制面，配置门原样）。
+    #[tokio::test]
+    async fn mem_ack_none_and_super_config_owner_domain() {
+        let (srv, lt, _dir) = server().await;
+        let mine = seed_due_fired(&lt, "personal:default", "配置域内的到期事项正文。").await;
+        let other = seed_due_fired(&lt, "personal:bob", "配置域外的到期事项正文。").await;
+
+        // 无身份：配置域内可用（现状零漂移锚——actor 缺省 "agent"）
+        let resp = srv
+            .mem_ack(ack_params(&mine.id), IdentityPart(None))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(resp.acked, 1, "无身份配置域内可用");
+        let acks = lt
+            .store
+            .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+            .await
+            .unwrap();
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].actor, "agent", "无身份缺省 agent");
+
+        // 超管：身份面自由（不经行级钳制），配置 owner 门语义同 None——
+        // 域外行拒（配置门原样 "outside operator scope"）
+        let err = srv
+            .mem_ack(ack_params(&other.id), id("root", true))
+            .await
+            .err()
+            .expect("超管域外目标须被配置 owner 门拒");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("outside operator scope"),
+            "配置门原样: {}",
+            err.message
+        );
+        // 被拒面行不动
+        let row = lt.get(&other.id).await.unwrap().unwrap();
+        assert!(row.trigger_at.is_some(), "域外行不动");
     }
 }

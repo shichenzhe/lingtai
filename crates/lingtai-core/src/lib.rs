@@ -659,6 +659,12 @@ impl Lingtai {
     /// [`normalize_expires_at`]（RFC3339 → UTC Z 纳秒定长串，非法 Invalid
     /// fail-fast 不静默落永续），双后端落库串同形（字典序比较与
     /// `e > now` retain 的口径前提；PG 侧绑定为自产物解析必成）。
+    /// M96（T4，R-M96-T1a）：trigger_at 归一同单点（[`normalize_trigger_at`]
+    /// ——expires_at F4 同款）——REST/MCP 写入口（direct/rest/dream/import）
+    /// 进 store 前恒归一，sqlite due 谓词 `trigger_at <= now` 的 TEXT 字典序
+    /// 同秒偏斜消除 + 双后端入参形态统一；非法 Invalid fail-fast 不静默落
+    /// 普通记忆。fired_at 纯透传（存储层 fire 独占落账 / 导入还原本家导出
+    /// 值已归一往返保形）。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
         let m = match m.expires_at {
             None => m,
@@ -666,6 +672,16 @@ impl Lingtai {
                 let normalized = crate::backend::normalize_expires_at(&raw)?;
                 NewMemory {
                     expires_at: Some(normalized),
+                    ..m
+                }
+            }
+        };
+        let m = match m.trigger_at {
+            None => m,
+            Some(raw) => {
+                let normalized = crate::backend::normalize_trigger_at(&raw)?;
+                NewMemory {
+                    trigger_at: Some(normalized),
                     ..m
                 }
             }
@@ -3742,6 +3758,8 @@ mod tests {
             tags: vec!["fe".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -4412,6 +4430,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4449,6 +4469,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4944,6 +4966,8 @@ mod hybrid_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -5707,6 +5731,8 @@ mod hybrid_tests {
             modified_at: "2026-11-21T08:00:00Z".into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         for m in [mem(Some("构建约定")), mem(None)] {
             assert_eq!(
@@ -5739,6 +5765,8 @@ mod hybrid_tests {
             modified_at: created_at.into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert_eq!(
             Lingtai::rerank_text(
@@ -9639,6 +9667,38 @@ mod hybrid_tests {
         async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
             crate::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
         }
+        // M96 prospective 四原语（trait 义务——纯转发，毒针面只覆盖
+        // touch/list）
+        async fn list_due_triggers(&self, now: &str, batch: u32) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::list_due_triggers(self.inner.as_ref(), now, batch).await
+        }
+        async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
+        }
+        async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id, actor).await
+        }
+        async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
+            crate::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
+        }
+        // M96 T7 到期目录原语（trait 义务——纯转发，毒针面只覆盖
+        // touch/list）
+        async fn list_fired_triggers(
+            &self,
+            now: &str,
+            window_secs: u64,
+            scope: Option<&str>,
+            limit: u32,
+        ) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::list_fired_triggers(
+                self.inner.as_ref(),
+                now,
+                window_secs,
+                scope,
+                limit,
+            )
+            .await
+        }
         async fn rollback_memory(
             &self,
             id: &str,
@@ -10716,6 +10776,8 @@ mod graph_hits_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

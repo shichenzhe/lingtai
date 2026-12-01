@@ -38,6 +38,8 @@ fn nm(body: &str) -> NewMemory {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     }
 }
 

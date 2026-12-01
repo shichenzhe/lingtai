@@ -1131,6 +1131,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -1632,6 +1634,8 @@ mod tests {
             sources: vec![],
             modified_at: "2026-11-15T00:00:00Z".into(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -2962,6 +2966,8 @@ mod tests {
             sources: vec![],
             modified_at: "2026-11-26T00:00:00Z".into(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

@@ -707,6 +707,8 @@ mod tests {
             tags: vec![AUTO_TAG.into()],
             sources: vec![source_of(rel)],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -1036,6 +1038,8 @@ mod tests {
             tags: vec![AUTO_TAG.into()],
             sources: vec![source_of("memories/hidden.md")],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1305,6 +1309,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         for i in 0..LIST_LIMIT {
             filler.body = format!("同 scope 填充条目 #{i}（无 lt:file 来源，不参与同步）");
@@ -1356,6 +1362,8 @@ mod tests {
             sources: vec![],
             modified_at: "2026-01-01T00:00:00Z".into(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -1460,6 +1468,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

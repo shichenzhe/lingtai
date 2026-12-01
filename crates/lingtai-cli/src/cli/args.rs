@@ -94,6 +94,16 @@ pub enum Command {
         /// skill_list 工具同源）。缺省 false = 记忆索引视图（零漂移）。
         #[arg(long, default_value_t = false)]
         skills: bool,
+        /// M96：到期目录面——已触发未 ack 的提醒行
+        /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
+        /// 会话注入用；空结果零输出——hook 契约零噪音）。缺省 false =
+        /// 记忆索引视图（零漂移）；与 --skills 同给时 skills 优先。
+        #[arg(long, default_value_t = false)]
+        due: bool,
+        /// M96：到期窗口秒数（仅 --due 生效；缺省 86400 = 24h——窗口外
+        /// 已触发行出局）
+        #[arg(long, default_value_t = 86_400)]
+        due_window_secs: u64,
     },
     /// 直连数据目录导出 Markdown（不走 REST）
     Export {
@@ -649,6 +659,48 @@ mod tests {
         let cli = Cli::try_parse_from(["lingtai", "index"]).unwrap();
         match cli.command {
             Command::Index { skills, .. } => assert!(!skills, "缺省不带 --skills = false"),
+            other => panic!("应解析为 Index，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn index_due_flags_parse() {
+        // M96：index --due + --due-window-secs（flag/值是对外契约——hooks
+        // session-start 第三段消费）——构造 argv → parse → 断言
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "index",
+            "--due",
+            "--due-window-secs",
+            "3600",
+            "--scope",
+            "personal:hjx",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Index {
+                due,
+                due_window_secs,
+                scope,
+                ..
+            } => {
+                assert!(due, "--due 须解析为 true");
+                assert_eq!(due_window_secs, 3600, "--due-window-secs 须解析为值");
+                assert_eq!(scope.as_deref(), Some("personal:hjx"));
+            }
+            other => panic!("应解析为 Index，实际 {other:?}"),
+        }
+        // 缺省零漂移：due=false / 窗口 86400（24h——spec §六缺省窗口）
+        let cli = Cli::try_parse_from(["lingtai", "index"]).unwrap();
+        match cli.command {
+            Command::Index {
+                due,
+                due_window_secs,
+                ..
+            } => {
+                assert!(!due, "缺省不带 --due = false");
+                assert_eq!(due_window_secs, 86_400, "缺省窗口 24h");
+            }
             other => panic!("应解析为 Index，实际 {other:?}"),
         }
     }

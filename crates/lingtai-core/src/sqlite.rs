@@ -39,12 +39,14 @@ use crate::model::{
     ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 
-/// 建表 DDL（spec §5.1 原文）。注意：`idx_memories_ttl` 部分索引**不在**
-/// 本 DDL——R-M93-7（M93 T7b）把它挪进 [`migrate_v21`]：本 DDL 在 open 的
-/// 版本链/自愈判定之前无条件执行，部分索引的 `WHERE expires_at IS NOT
-/// NULL` 在列缺席时报 no such column，会把真·v20 旧库升级与 DBA DROP
-/// COLUMN 残态自愈都拦死在迁移链之前（T7 发现的 M85 真缺陷）。新建库由
-/// 迁移链 v21 步建索引（`user_version=0` 全链跑，列已由本 DDL 先建）。
+/// 建表 DDL（spec §5.1 原文）。注意：`idx_memories_ttl` / `idx_memories_due`
+/// 两个部分索引**不在**本 DDL——R-M93-7（M93 T7b）把前者挪进 [`migrate_v21`]：
+/// 本 DDL 在 open 的版本链/自愈判定之前无条件执行，部分索引的
+/// `WHERE expires_at IS NOT NULL` 在列缺席时报 no such column，会把真·v20
+/// 旧库升级与 DBA DROP COLUMN 残态自愈都拦死在迁移链之前（T7 发现的 M85
+/// 真缺陷）；M96（v25）的 `idx_memories_due` WHERE 同涉两新列，同理挪进
+/// [`migrate_v25`]。新建库由迁移链对应版本步建索引（`user_version=0`
+/// 全链跑，列已由本 DDL 先建）。
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS memories (
   id          TEXT PRIMARY KEY,
@@ -59,7 +61,9 @@ CREATE TABLE IF NOT EXISTS memories (
   created_at  TEXT NOT NULL,
   modified_at TEXT NOT NULL,
   last_accessed_at TEXT,
-  expires_at TEXT
+  expires_at TEXT,
+  trigger_at TEXT,
+  fired_at TEXT
 );
 CREATE TABLE IF NOT EXISTS memory_versions (
   id INTEGER PRIMARY KEY,
@@ -88,10 +92,12 @@ CREATE TABLE IF NOT EXISTS events (
 ";
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；M85 v21 起
-/// `expires_at` 列尾——所有 memories SELECT 统一经 [`MEMORY_COLS`] 单点
-/// 附带，与 transcripts 的 owner/purged_at 列尾惯例同族）。
+/// `expires_at` 列尾、M96 v25 起 `trigger_at`/`fired_at` 再列尾——所有
+/// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带，与 transcripts 的
+/// owner/purged_at 列尾惯例同族）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
-                           created_at, modified_at, last_accessed_at, expires_at";
+                           created_at, modified_at, last_accessed_at, expires_at, \
+                           trigger_at, fired_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。v9 为 M16 的 PG 专属
 /// pg_search 索引（SQLite 跳号、`user_version` 不经过 9）；v10（M18，
@@ -136,17 +142,21 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// 经 [`resolve_vec_dims`] 同源解析）。纯建表零回填（段向量是可重建
 /// 缓存，ingest 索引联动回填兜底）；`IF NOT EXISTS` 幂等（迁移链步与
 /// 自愈重放共用）。
-/// v24（M91 T2）PG 专属（pg_search 段 BM25 索引，v9 先例——SQLite
-/// 链的段 BM25 恒走门面 tantivy [`crate::index::TranscriptIndexer`]，
-/// 无库内索引面；**双后端独立计数**——M83 先例，两链版本号各自演化，
-/// PG 的 24 与 SQLite 的 24 不是同一件事）。
+/// v24（M91 T2）**PG 专属**（pg_search 段 BM25 索引，v9 先例——SQLite
+/// 链不记 24，段 BM25 的 sqlite 形态恒走门面 tantivy
+/// [`crate::index::TranscriptIndexer`]，无库内索引面）。
 /// v24（Web UI 用户档案面，2026-12-01）users 加 `display_name TEXT` /
 /// `email TEXT`（NULL = 未填）。[`MIGRATE_V8`] 建表虽已含两列（新库
 /// 直达），但 v16 重建 users 表（token_hash 搬迁去 user_tokens——SQLite
 /// 不能 DROP UNIQUE 列被迫整表重建）的 `users_v16` 形态**不含**两列，
 /// 全链迁移后列被吞——本步在链尾兜回（v20 的 column_exists 守卫同款，
 /// 幂等：列在场即空转）。纯加列零回填。
-pub const SCHEMA_VERSION: i64 = 24;
+/// v25（M96，spec 2026-12-01 §二，prospective memory）memories 加
+/// `trigger_at TEXT` + `fired_at TEXT` 两列（到期触发——与 expires_at
+/// TTL 镜像语义）+ 部分索引 `idx_memories_due`，与 PG `migrate_v26`
+/// 语义等价（**双后端独立版本号**：M96 让号——sqlite v24/pg v25 已被
+/// Web UI 用户档案面占用〔2026-12-02 合并时序〕，故本侧 25、PG 侧 26）。
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -666,6 +676,31 @@ fn migrate_v24(conn: &Connection) -> anyhow::Result<()> {
         conn.execute("ALTER TABLE users ADD COLUMN email TEXT", [])
             .context("add users.email (v24)")?;
     }
+    Ok(())
+}
+
+/// v25 迁移（M96，spec 2026-12-01 §二，与 PG `migrate_v26` 语义等价）：
+/// memories 加 `trigger_at TEXT`（RFC3339 到期触发——与 expires_at
+/// 镜像：到点浮现 vs 到点消失）+ `fired_at TEXT`（触发记账，一次性
+/// 去重键）+ 部分索引 `idx_memories_due`（沿 v21 has_ttl 部分索引门
+/// 先例——只索引挂账未触发行）。幂等（column_exists/IF NOT EXISTS
+/// 守卫）、纯加列零回填、零行触变（零漂移）。与 v20/v21 同房式无须
+/// 事务包裹（ADD COLUMN 单语句原子；索引步恒在列步之后——列在场才
+/// CREATE，新建库 v0 全链跑时列已由 DDL 先建、ADD COLUMN 守卫空转）。
+fn migrate_v25(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "memories", "trigger_at")? {
+        conn.execute("ALTER TABLE memories ADD COLUMN trigger_at TEXT", [])
+            .context("add memories.trigger_at (v25)")?;
+    }
+    if !column_exists(conn, "memories", "fired_at")? {
+        conn.execute("ALTER TABLE memories ADD COLUMN fired_at TEXT", [])
+            .context("add memories.fired_at (v25)")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memories_due ON memories(trigger_at) \
+         WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
+    )
+    .context("create idx_memories_due (v25)")?;
     Ok(())
 }
 
@@ -1256,6 +1291,24 @@ impl SqliteStore {
             );
             migrate_v24(&conn).context("self-heal add users.profile columns (v24)")?;
         }
+        if version < 25 {
+            // M96（spec 2026-12-01 §二）：memories prospective 两列（纯加列
+            // 零回填；幂等守卫在 migrate_v25 内）
+            migrate_v25(&conn).context("migrate to v25 (memories.trigger_at/fired_at)")?;
+        } else if !column_exists(&conn, "memories", "trigger_at")?
+            || !column_exists(&conn, "memories", "fired_at")?
+        {
+            // M96 自愈（M10-TA4 教义，v21 TTL 列同房式）：user_version=25
+            // 已记账但任一列缺失（DROP COLUMN 残态）→ info + 重放 v25
+            //（幂等守卫；列在部分索引 WHERE 里，须先 DROP INDEX 再 DROP
+            // COLUMN 才会到达本残态——v21 自愈同注意面）。纯结构自愈，
+            // 行数据不动。
+            tracing::info!(
+                "memories.trigger_at/fired_at 列缺失(user_version=25 已记账):\
+                 自愈补列,行数据不动(M96)"
+            );
+            migrate_v25(&conn).context("self-heal v25 (memories.trigger_at/fired_at)")?;
+        }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
         seed_monotonic_event_ulid_db(
@@ -1353,8 +1406,9 @@ impl SqliteStore {
         snapshot_old_version(&tx, id, actor, reason, &now)?;
         let n = tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
-             status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10 \
-             WHERE id = ?11 AND NOT (status = 'archived' AND ?6 != 'archived')",
+             status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10, \
+             trigger_at = ?11, fired_at = ?12 \
+             WHERE id = ?13 AND NOT (status = 'archived' AND ?6 != 'archived')",
             params![
                 m.type_.as_str(),
                 m.scope,
@@ -1366,6 +1420,8 @@ impl SqliteStore {
                 serde_json::to_string(&m.sources)?,
                 now,
                 m.expires_at,
+                m.trigger_at,
+                m.fired_at,
                 id
             ],
         )?;
@@ -1911,6 +1967,8 @@ impl SqliteStore {
             tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
             sources: vec![edit_ptr],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -1968,6 +2026,8 @@ impl SqliteStore {
             tags: vec![],
             sources: vec![dep_ptr],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -2856,6 +2916,223 @@ impl SqliteStore {
             row_to_memory,
         )
         .map_err(Into::into)
+    }
+
+    // ---- M96（spec 2026-12-01）：prospective memory 四原语（与 PG 逐语义
+    //      等价，dual_tests 参数化锁定）----
+
+    /// （M96 T2，spec §四）到期候选批：挂账未触发（trigger_at 非空且
+    /// fired_at 空）× active（治理门：pending 行待审不触发）× 到点
+    /// （`trigger_at <= now`——now 经 [`crate::backend::parse_due_now`]
+    /// 归一 Z 纳秒定长串，TEXT 字典序即时间序；写入面归一已由 T4 收口
+    /// 〔R-M96-T1a〕——[`crate::Lingtai::add`] 单点 + serve PATCH/upsert
+    /// 编辑面两口，库内串恒为归一定长形态，同秒边界偏斜面仅余绕过门面
+    /// 的残态）。`ORDER BY
+    /// trigger_at, id`（最老先触发）取前 `batch` 条；谓词走 v25 部分索引
+    /// `idx_memories_due`。
+    pub(crate) fn list_due_triggers(&self, now: &str, batch: u32) -> anyhow::Result<Vec<Memory>> {
+        let now =
+            crate::backend::parse_due_now(now)?.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE trigger_at IS NOT NULL AND fired_at IS NULL AND status = 'active'
+               AND trigger_at <= ?1
+             ORDER BY trigger_at ASC, id ASC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![now, batch], row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// （M96 T2，spec §四/§五）fire 单事务：逐 id 条件置 `fired_at = now`
+    /// （挂账未触发才命中——一次性去重键；未知 id/已触发/无 trigger 静默
+    /// 跳过不计）+ 同事务 INSERT events（`memory.due`，actor =
+    /// `"prospective"`，payload `{memory_id, body, trigger_at, scope}`——
+    /// webhook/listen 消费面要 body 呈现）。返回 fire 的行数。
+    /// **不进版本链**（裁定与 [`SqliteStore::set_status`] 关键差异：
+    /// fire 不改内容字段不改 status——trigger 生命周期不是内容状态机，
+    /// 版本链只锁内容/状态变更；快照面触发位不随 rollback 还原，与 TTL
+    /// 位随回滚归永续同口径）；不刷 modified_at（fire 不是编辑）。事件
+    /// `at` 取真实落档时刻（append_event 同口径，非调用方业务 now——
+    /// 回补扫描场景业务 now 在过去，落档时刻保事件流时序真实）。
+    ///
+    /// **R-M64-8 窗口天然免疫（R-M96-T2b 核实记档）**：ULID 生成、
+    /// events INSERT、事务 commit 全在 `inner.conn` 单连接 Mutex 的
+    /// 同一临界域内（[`SqliteStore::append_event`] 同锁）——单连接即
+    /// 单事务流，无「大 id 已提交、小 id 在飞」的并发提交窗口，无需
+    /// PG 侧 [`crate::pg::PgStore`] 那样的显式事件写序锁。
+    pub(crate) fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now =
+            crate::backend::parse_due_now(now)?.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut fired = 0usize;
+        for id in ids {
+            // 条件 UPDATE + RETURNING 一步产出 payload 字段（行不存在 /
+            // 已触发 / 无 trigger → 零行 → 静默跳过）
+            let row = tx
+                .prepare(
+                    "UPDATE memories SET fired_at = ?2
+                     WHERE id = ?1 AND trigger_at IS NOT NULL AND fired_at IS NULL
+                     RETURNING body, trigger_at, scope",
+                )?
+                .query_row(params![id, now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?;
+            let Some((body, trigger_at, scope)) = row else {
+                continue;
+            };
+            // payload 的 trigger_at 归一（与 PG 读面 ts_str 归一同形——
+            // 双后端 payload 字符串等价；未归一存量解析失败保原样，
+            // payload 是呈现面不炸）
+            let trigger_at = trigger_at.map(|t| {
+                crate::backend::parse_due_now(&t)
+                    .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+                    .unwrap_or(t)
+            });
+            tx.execute(
+                "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    monotonic_event_ulid(),
+                    crate::backend::MEMORY_DUE_EVENT_KIND,
+                    crate::backend::PROSPECTIVE_ACTOR,
+                    serde_json::json!({
+                        "memory_id": id,
+                        "body": body,
+                        "trigger_at": trigger_at,
+                        "scope": scope,
+                    })
+                    .to_string(),
+                    now_rfc3339()
+                ],
+            )?;
+            fired += 1;
+        }
+        tx.commit()?;
+        u64::try_from(fired).context("fire 行数计数溢出")
+    }
+
+    /// （M96 T2，spec §六）ack 消费确认：`trigger_at`/`fired_at` 双置
+    /// NULL（行保留——普通记忆化，可检索，不再提醒）、刷新 modified_at，
+    /// 同事务 INSERT events（`memory.ack`，payload `{memory_id}`——
+    /// due→ack 成对可查；**actor = 入参**——R-M96-T4b 消费确认记调用者
+    /// 身份，fire 的 actor 恒 `PROSPECTIVE_ACTOR` 系统常量分流）。幂等：
+    /// 无 trigger 行 no-op 返回 0（重复 ack/迟到 ack 都安全）。同 fire
+    /// 不进版本链（见 [`SqliteStore::fire_due_triggers`] 裁定注记）。
+    pub(crate) fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE memories SET trigger_at = NULL, fired_at = NULL, modified_at = ?2
+             WHERE id = ?1 AND trigger_at IS NOT NULL",
+            params![id, now_rfc3339()],
+        )?;
+        if n > 0 {
+            tx.execute(
+                "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    monotonic_event_ulid(),
+                    crate::backend::MEMORY_ACK_EVENT_KIND,
+                    actor,
+                    serde_json::json!({ "memory_id": id }).to_string(),
+                    now_rfc3339()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        u64::try_from(n).context("ack 行数计数溢出")
+    }
+
+    /// （M96 T2，spec §七）stats 两键单语句：pending（挂账未触发，无
+    /// 状态门——pending 行也计数，「配了没反应」排障面）+ fired_24h
+    /// （24h 窗口内已触发未 ack——`trigger_at IS NOT NULL` 天然排除
+    /// acked 行）。cutoff 由 now 归一减 24h（Z 纳秒定长，字典序直比）。
+    pub(crate) fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
+        let now = crate::backend::parse_due_now(now)?;
+        let cutoff =
+            (now - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let conn = self.inner.conn.lock().unwrap();
+        let (pending, fired): (i64, i64) = conn.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM memories WHERE trigger_at IS NOT NULL AND fired_at IS NULL),
+               (SELECT COUNT(*) FROM memories WHERE fired_at IS NOT NULL AND fired_at > ?1
+                  AND trigger_at IS NOT NULL)",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            u64::try_from(pending).context("pending 计数溢出")?,
+            u64::try_from(fired).context("fired_24h 计数溢出")?,
+        ))
+    }
+
+    /// （M96 T7，spec §六）到期目录批（消费面——trait 契约见
+    /// [`StoreBackend::list_fired_triggers`]）：已触发未 ack × 窗口内，
+    /// `ORDER BY fired_at ASC, id ASC`（最老先呈现）。scope 段语法
+    /// （M11 尾星前缀——精确段 `scope = ?` / 前缀段 `substr(scope, 1, ?n)
+    /// = ?p` 字符窗等值，与 [`SqliteStore::list_memories_ranged`] 同口径；
+    /// 纯星经 [`crate::backend::ScopeSel::parse`] 拒绝）。窗口下界由
+    /// [`crate::backend::parse_due_now`] 归一 now 减 window_secs（饱和钳
+    /// [`crate::backend::MAX_DUE_WINDOW_SECS`]——退化输入不 panic）；TEXT
+    /// 字典序 = 时间序（写入面归一已由 R-M96-T1a 收口）。
+    pub(crate) fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let now = crate::backend::parse_due_now(now)?;
+        // 饱和钳（T7 fix1 F-2）：chrono Duration::seconds 在 >9.22e15
+        // panic、PG TIMESTAMPTZ 下界 4713 BC 更紧（>~2.1e11 encode Err）
+        // ——钳 1e11（共用常量单源）
+        let window = i64::try_from(window_secs).unwrap_or(crate::backend::MAX_DUE_WINDOW_SECS);
+        let window = window.min(crate::backend::MAX_DUE_WINDOW_SECS);
+        let cutoff = (now - chrono::Duration::seconds(window))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let sel = match scope {
+            Some(s) => Some(crate::backend::ScopeSel::parse(s)?),
+            None => None,
+        };
+        let conn = self.inner.conn.lock().unwrap();
+        let mut sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE fired_at IS NOT NULL AND trigger_at IS NOT NULL AND fired_at > ?1"
+        );
+        // 绑定引用须活在 query 之前——前缀窗宽提前声明（延迟初始化：
+        // 仅前缀臂赋值并借用，不随 match 臂结束）
+        let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&cutoff];
+        let prefix_window: i64;
+        match &sel {
+            Some(crate::backend::ScopeSel::Exact(e)) => {
+                sql.push_str(" AND scope = ?2");
+                binds.push(e);
+            }
+            Some(crate::backend::ScopeSel::Prefix(pfx)) => {
+                sql.push_str(" AND substr(scope, 1, ?2) = ?3");
+                prefix_window = crate::backend::ScopeSel::prefix_window_chars(pfx);
+                binds.push(&prefix_window);
+                binds.push(pfx);
+            }
+            None => {}
+        }
+        let limit = i64::from(limit);
+        sql.push_str(&format!(
+            " ORDER BY fired_at ASC, id ASC LIMIT ?{}",
+            binds.len() + 1
+        ));
+        binds.push(&limit);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(binds.as_slice(), row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// 读取 dream 水位/状态键（v3 `dream_state` 表）。
@@ -5809,6 +6086,59 @@ impl StoreBackend for SqliteStore {
         .await
     }
 
+    // ---- M96 T2：prospective 四原语 trait 面（blocking 池桥接） ----
+
+    /// （M96 T2）到期候选批（trait 契约见
+    /// [`StoreBackend::list_due_triggers`]）。
+    async fn list_due_triggers(&self, now: &str, batch: u32) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let now = now.to_string();
+        on_blocking_pool(move || store.list_due_triggers(&now, batch)).await
+    }
+
+    /// （M96 T2）fire 单事务（trait 契约见
+    /// [`StoreBackend::fire_due_triggers`]）。
+    async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let ids = ids.to_vec();
+        let now = now.to_string();
+        on_blocking_pool(move || store.fire_due_triggers(&ids, &now)).await
+    }
+
+    /// （M96 T2）ack 消费确认（trait 契约见 [`StoreBackend::ack_trigger`]）。
+    async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let id = id.to_string();
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.ack_trigger(&id, &actor)).await
+    }
+
+    /// （M96 T2）stats 两键（trait 契约见
+    /// [`StoreBackend::prospective_stats`]）。
+    async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
+        let store = self.clone();
+        let now = now.to_string();
+        on_blocking_pool(move || store.prospective_stats(&now)).await
+    }
+
+    /// （M96 T7）到期目录批（trait 契约见
+    /// [`StoreBackend::list_fired_triggers`]）。
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let now = now.to_string();
+        let scope = scope.map(str::to_string);
+        on_blocking_pool(move || {
+            store.list_fired_triggers(&now, window_secs, scope.as_deref(), limit)
+        })
+        .await
+    }
+
     async fn rollback_memory(
         &self,
         id: &str,
@@ -6855,8 +7185,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
     let now = now_rfc3339();
     conn.execute(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-         sources, created_at, modified_at, last_accessed_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
+         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14)",
         params![
             id,
             m.type_.as_str(),
@@ -6870,6 +7200,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
             now,
             now,
             m.expires_at,
+            m.trigger_at,
+            m.fired_at,
         ],
     )?;
     Ok(Memory {
@@ -6886,6 +7218,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
         modified_at: now,
         last_accessed_at: None,
         expires_at: m.expires_at.clone(),
+        trigger_at: m.trigger_at.clone(),
+        fired_at: m.fired_at.clone(),
     })
 }
 
@@ -7133,6 +7467,11 @@ pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         expires_at: None,
+        // M96：快照 JSON 沿 M85 形态只携 12 键（expires_at 同款不随快照
+        // 走）——trigger/fired 是「活」状态非版本化内容，rollback 不还原
+        // （触发周期随回滚归零，与 TTL 位随回滚归永续同口径）。
+        trigger_at: None,
+        fired_at: None,
     })
 }
 
@@ -7158,6 +7497,8 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         modified_at: r.get(10)?,
         last_accessed_at: r.get(11)?,
         expires_at: r.get(12)?,
+        trigger_at: r.get(13)?,
+        fired_at: r.get(14)?,
     })
 }
 
@@ -7269,6 +7610,8 @@ mod tests {
             tags: vec!["proj".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -7368,9 +7711,9 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        // 链终值随 SCHEMA_VERSION 滚动（M91 v23 起 = 23——v20 库直升链尾，
+        // 链终值随 SCHEMA_VERSION 滚动（M96 v25 起 = 25——v20 库直升链尾，
         // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
-        assert_eq!(ver, 24, "重开升到链尾（M91 起 v23；2026-12-01 起 v24）");
+        assert_eq!(ver, 25, "重开升到链尾（Web UI 起 v24；M96 起 v25）");
         let all = s2
             .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .unwrap();
@@ -7569,6 +7912,38 @@ mod tests {
         drop(s);
         let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
         assert_eq!(idx_count(&s2), 1, "满版本库重开索引仍在场（零漂移）");
+    }
+
+    /// v24 迁移（M96，spec §二）：memories 加 trigger_at/fired_at 两列
+    /// （prospective 到期触发——与 expires_at TTL 镜像语义：到点浮现 vs
+    /// 到点消失）+ 部分索引 idx_memories_due（只索引挂账未触发行）。
+    /// 旧行两字段 NULL（零回填零漂移）；幂等守卫。
+    #[test]
+    fn migrate_v24_adds_prospective_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        // 先落一行「旧形态」记忆——列在场性 + 旧行零回填同验
+        store.add_memory(&nm("v24 迁移断言前的旧行")).unwrap();
+        let conn = store.inner.conn.lock().unwrap();
+        // 两列在场且旧行 NULL
+        let (t, f): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT trigger_at, fired_at FROM memories LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((t, f), (None, None), "旧行两字段 NULL（零回填）");
+        // 部分索引在场（trigger_at 非空且未触发行才进索引）
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' \
+                 AND name='idx_memories_due'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "部分索引 idx_memories_due 必须在场");
     }
 
     /// M86（A6/A3）：v21 形态旧库升 v22 迁移路径——transcripts.untrusted
@@ -11790,6 +12165,8 @@ mod tests {
             modified_at: "2026-03-02T00:00:00.000000002Z".into(),
             last_accessed_at: Some("2026-03-03T00:00:00.000000003Z".into()),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let got = parse_snapshot_full(&memory_snapshot_json(&m).unwrap()).unwrap();
         assert_eq!(got, m, "12 键全行往返");
@@ -11841,6 +12218,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .unwrap();
         s.add_memory(&nm("episodic one")).unwrap();
@@ -13399,6 +13778,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .unwrap()
     }
@@ -13419,6 +13800,8 @@ mod tests {
                 tags: vec!["a".into()],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .unwrap();
         let p = st
@@ -13463,6 +13846,8 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .unwrap();
         assert!(
@@ -13574,6 +13959,8 @@ mod tests {
                 tags: vec!["old".into()],
                 sources: vec!["lt:file:x.md".into()],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .unwrap();
         let p = st

@@ -16,6 +16,44 @@ use crate::model::{
     TranscriptRecord,
 };
 
+/// （M96，spec §五）到期触发事件的 kind：fire 落账（fire_due_triggers
+/// 事务内 INSERT），webhook 拉取游标 / M95 listen 订阅 / hooks 第三段的
+/// 共同消费信号。沿 events 表既有 `<域>.<动作>` 命名风格
+/// （dream.encode / memories.invalidated / …）。**core 单源**：serve 的
+/// events 路由 kind 白名单（T4）与 stats/调度面复用本常量，不手抄
+/// 字面量（M95 R-M95-F-1「勿手抄字符串」口径，INVALIDATE_EVENT_KIND
+/// 同先例——彼处常量在 lib.rs，本族随 StoreBackend 契约面收口于此）。
+pub const MEMORY_DUE_EVENT_KIND: &str = "memory.due";
+/// （M96，spec §六）消费确认事件的 kind：ack 归零事务内落档，与
+/// [`MEMORY_DUE_EVENT_KIND`] 成对可查（due→ack 观测闭环）。
+pub const MEMORY_ACK_EVENT_KIND: &str = "memory.ack";
+/// （M96）fire 事件的 actor 身份：到期触发是 prospective 子系统的
+/// 机器行为（沿 `"retention"` / `"capture"` 机身份惯例——非人工编辑）。
+/// ack 事件**不走本常量**（R-M96-T4b）：消费确认是人机行为，actor 记
+/// 调用者身份（`ack_trigger` 入参——REST `human:<user>` / MCP 会话
+/// 用户名或 `"agent"`），「谁 ack 的」审计可辨。
+pub(crate) const PROSPECTIVE_ACTOR: &str = "prospective";
+
+/// （M96 T7，spec §六）到期目录批上限（消费面——mcp `list_due` / serve
+/// `GET /api/due` 两调用方共用单源）：due 行天然稀疏（提醒的消费节奏），
+/// 200 与 serve 扫描批（due_sched `MEMORY_DUE_BATCH`）同量级；升序 +
+/// LIMIT = 超限保最老（最逾期优先呈现）。病态堆积（数百条未 ack）属
+/// 治理面（stats prospective 段排障），不扩目录面。
+/// **serve `/api/due` 的 LIMIT-截断边缘**（T7 fix1 记档）：行级可见视图
+/// 是 SQL LIMIT **之后**的内存后滤——不可见行填满上限时可见行可能被截
+/// （病态：堆积 × 越权视角叠加；due 行稀疏前提下不可达）。根治须视图
+/// 谓词下推 SQL（`list_memories_ranged` 同构），非本期要求。
+pub const DUE_CATALOG_LIMIT: u32 = 200;
+
+/// （M96 T7 fix1，F-2）到期窗口秒数的饱和上界：三重险面中最紧的是
+/// **PG TIMESTAMPTZ 下界 4713 BC**（cutoff 绑 `DateTime<Utc>`，窗口
+/// 超约 2.1e11 秒越界 → encode Err）；chrono `Duration::seconds` 在
+/// 超过 9.22e15 直接 panic、`DateTime` 减法安全域约 8.3e12 秒居后。钳
+/// 1e11 秒（约 3170 年，cutoff 约公元前 1145 年——任何合法窗口语义下
+/// 不可达），「退化输入不 panic/不 Err」不变量由两后端实现共用本常量
+/// 保障。
+pub const MAX_DUE_WINDOW_SECS: i64 = 100_000_000_000;
+
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
 pub type VersionRow = (i64, String, Option<String>, String);
 
@@ -514,6 +552,35 @@ pub fn normalize_expires_at(raw: &str) -> anyhow::Result<String> {
         .map_err(|e| CoreError::Invalid(format!("expires_at must be RFC3339: {e}")))?;
     Ok(t.with_timezone(&chrono::Utc)
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
+/// （M96 T4，R-M96-T1a，spec §三）写入面 trigger_at 归一：RFC3339 解析
+/// → UTC Z 纳秒定长串（[`normalize_expires_at`] 同族同形——sqlite TEXT
+/// 字典序即时间序，due 谓词 `trigger_at <= now` 直比不偏斜；消除
+/// `...:00Z` vs `...:00.000000001Z` 同秒形态偏斜 + 双后端入参形态统一
+/// ——PG TIMESTAMPTZ 原生比较本免疫，统一是行为等价的前提）。非法形态
+/// `Invalid`（REST 400 / MCP 工具错——fail-fast 不静默落普通记忆）。
+/// **不校验必须未来**——过去时间合法 = 立即触发，是特性不是错误
+/// （spec §三）。调用面三口单点：[`crate::Lingtai::add`]（add 键——
+/// direct/rest/dream/import 统一覆盖）+ serve PATCH / upsert 编辑面
+/// （update 路径 store 不再归一）。
+pub fn normalize_trigger_at(raw: &str) -> anyhow::Result<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|e| CoreError::Invalid(format!("trigger_at must be RFC3339: {e}")))?;
+    Ok(t.with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
+/// （M96 T2，spec §四/§七）due 面时刻入参解析：RFC3339 → `DateTime<Utc>`
+/// （两后端共用单点，防口径漂移——[`retention_cutoff`] /
+/// [`normalize_expires_at`] 同族）。调用方是 serve 扫描循环与 stats 面
+/// （传服务端 now）；非法形态 `Invalid` fail-fast（调度循环 warn 下轮
+/// 重试，不静默错窗）。sqlite 侧再归一 Z 纳秒定长串做 TEXT 字典序比较；
+/// PG 侧原生 TIMESTAMPTZ 绑定。
+pub(crate) fn parse_due_now(raw: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .map_err(|e| CoreError::Invalid(format!("now must be RFC3339: {e}")).into())
 }
 
 /// 归一串 → `DateTime<Utc>`（PG 绑定用；自产物解析必成，expect 防未来
@@ -1481,6 +1548,72 @@ pub trait StoreBackend: Send + Sync {
     /// TTL 世界回到零额外加载，行为零漂移）。EXISTS 谓词走 v21 部分索引
     /// `idx_memories_ttl`（O(1)；两后端同形谓词）。
     async fn has_ttl_memories(&self) -> anyhow::Result<bool>;
+
+    // ---- M96（spec 2026-12-01）：prospective memory 四原语（双后端等价） ----
+
+    /// 到期候选批（M96 T2，spec §四）：`trigger_at <= now AND fired_at IS
+    /// NULL AND status = 'active'`（治理门：REST 写入落 pending 待人审，
+    /// 审过翻 active 才进扫描面），`ORDER BY trigger_at, id`（最老先触发
+    /// ——ULID 作并列次序键），至多 `batch` 条（防长事务，T3 调度面
+    /// MEMORY_DUE_BATCH 配对）。`now` 为 RFC3339（[`parse_due_now`] 归一：
+    /// sqlite TEXT 字典序 / PG TIMESTAMPTZ 原生比较）。谓词走 v24/v25
+    /// 部分索引 `idx_memories_due`。
+    async fn list_due_triggers(&self, now: &str, batch: u32) -> anyhow::Result<Vec<Memory>>;
+
+    /// fire 单事务（M96 T2，spec §四/§五）：逐 id 条件置 `fired_at = now`
+    /// （`trigger_at IS NOT NULL AND fired_at IS NULL` 才命中——一次性
+    /// 去重键；未知 id 静默跳过不计）+ 同事务 INSERT events（kind =
+    /// [`MEMORY_DUE_EVENT_KIND`]，actor = `"prospective"`，payload
+    /// `{memory_id, body, trigger_at, scope}`——webhook/listen 消费面要
+    /// body 呈现）。返回 fire 的行数；行本体不动（不删除、不降级、检索
+    /// 面照常）。**不进版本链**（与 [`Self::set_status`] 的关键差异：
+    /// fire 不改内容字段不改 status——trigger 生命周期不是内容状态机，
+    /// 版本链只锁内容/状态变更；快照面触发位不随 rollback 还原，与 TTL
+    /// 位同口径）；不刷 modified_at（fire 不是编辑）。
+    async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64>;
+
+    /// ack（M96 T2，spec §六）消费确认：`trigger_at`/`fired_at` 双置
+    /// NULL（行保留——普通记忆化，可检索，不再提醒；`index --due` 的
+    /// 查询条件天然排除）、刷新 modified_at（生命周期终结是可观察变更），
+    /// 同事务 INSERT events（kind = [`MEMORY_ACK_EVENT_KIND`]，payload
+    /// `{memory_id}`——due→ack 成对可查）。**事件 actor = `actor` 入参**
+    /// （R-M96-T4b：ack 是人机消费确认——REST `human:<user>` / MCP 会话
+    /// 用户名或 `"agent"`；fire 的 actor 恒 [`PROSPECTIVE_ACTOR`] 系统
+    /// 常量，两口径分流）。幂等：无 trigger 行 no-op 返回 0（重复 ack/
+    /// 迟到 ack 都安全，不报错；**未知 id 同样静默 0**——行在场的区分
+    /// 由调用面预取收口，REST 路由 404 / MCP backend Invalid not found）。
+    /// 同 fire 不进版本链。
+    async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64>;
+
+    /// stats prospective 两键（M96 T2，spec §七）：`(pending, fired_24h)`
+    /// ——pending = 挂账未触发（`trigger_at IS NOT NULL AND fired_at IS
+    /// NULL`，**无状态门**：pending 行也计——「配了没反应」排障面，
+    /// 与 [`Self::list_due_triggers`] 的 active 门语义不同）；fired_24h
+    /// = 24h 窗口内已触发未 ack（`fired_at > now - 24h AND trigger_at IS
+    /// NOT NULL`——已 ack 行天然排除）。单语句两标量子查询，两后端同形。
+    async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)>;
+
+    /// （M96 T7，spec §六）到期目录批（**消费面**——与 [`Self::
+    /// list_due_triggers`] 的扫描面相对）：已触发未 ack 的行——
+    /// `fired_at IS NOT NULL AND trigger_at IS NOT NULL`（ack 双置 NULL
+    /// 天然出局）× 窗口内（`fired_at > now - window_secs`，调用方承担
+    /// 缺省语义——mcp `list_due`/CLI `--due-window-secs` 缺省 86400）。
+    /// `ORDER BY fired_at ASC, id ASC`（最老先呈现——待办队列语义，
+    /// 扫描侧「最老先触发」同构；ULID 作并列次序键），至多 `limit` 条
+    /// （调用方恒传 [`DUE_CATALOG_LIMIT`]）。**无状态门**（spec §六谓词
+    /// 原文——fired 行由扫描侧 active 门产出，fire 后行状态变更是治理
+    /// 面非本谓词面）。`scope` 段语法（M11 尾星前缀，与
+    /// [`Self::list_memories_ranged`] 同口径）由本谓词下推 SQL；None =
+    /// 无过滤全库（可见性执法在调用面：serve reader 门/行级视图）。
+    /// `now` 为 RFC3339（[`parse_due_now`] 归一：sqlite TEXT 字典序 /
+    /// PG TIMESTAMPTZ 原生比较）。
+    async fn list_fired_triggers(
+        &self,
+        now: &str,
+        window_secs: u64,
+        scope: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>>;
 
     /// by ids 批量取记忆行（M23，图谱查询面用——[`crate::graph`] 的节点
     /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默

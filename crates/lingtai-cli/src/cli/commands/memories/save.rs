@@ -25,6 +25,7 @@ pub fn execute(
         tags,
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     }))?;
     // 末行只打印 ULID

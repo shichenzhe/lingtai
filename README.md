@@ -15,6 +15,7 @@ English | [简体中文](README.zh-CN.md)
 - **Tiered memories**: an offline pipeline distills raw sessions into structured memories — eleven passes, rollback-able, fully audited
 - **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
 - **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
+- **Prospective memory**: commitments may carry a due trigger — a background scan fires reminders that surface in the session-start injection (TTL's mirror: due-point surfacing vs expiry-point vanishing)
 - **As-of reads**: any memory can be read as it was at any point in time
 - **Transcripts retention**: raw records auto-expire after 30 days by default (tunable, disable-able); distilled memories persist
 
@@ -124,7 +125,7 @@ Authority order: the docs/ section (code prevails) > this README; `docs/specs/` 
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 59 routes / MCP 10 tools + skills supply face / Web UI 29 routes / CLI 19 subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 61 routes / MCP 11 tools + skills supply face / Web UI 29 routes / CLI 19 subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
 | docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
 | docs/integrations.md | Client access + 13-adapter ingestion matrix + third-party import + Claude Code deep integration + watch / pull |

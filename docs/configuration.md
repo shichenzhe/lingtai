@@ -9,7 +9,7 @@ This document is the authoritative reference for every configuration **section /
 
 It is written for operators deploying or running a lingtai server and for anyone pointing the CLI at one.
 
-Reading order: the [surface overview](#configuration-surface-at-a-glance) is a one-table map of every section; §1–§14 are the per-section references (keys, defaults, semantics); §15 collects the degradation rules, deliberately-absent keys, and removals.
+Reading order: the [surface overview](#configuration-surface-at-a-glance) is a one-table map of every section; §1–§15 are the per-section references (keys, defaults, semantics); §16 collects the degradation rules, deliberately-absent keys, and removals.
 
 ## Conventions
 
@@ -22,7 +22,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
   sed 's|8420|9420|; s|\./data|/srv/lingtai/data|' config.example.toml > config.toml
   ```
 
-- **Degradation rule**: optional capabilities degrade quietly when unconfigured — never an error (the full list is in §15).
+- **Degradation rule**: optional capabilities degrade quietly when unconfigured — never an error (the full list is in §16).
 - Deployment forms and operations background: [docs/deployment.md](deployment.md); architecture background: [docs/architecture.md](architecture.md).
 
 ## Configuration surface at a glance
@@ -40,6 +40,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[ingest]` / `[ingest.roots]` | incremental session/document ingestion | empty agents = no scheduler |
 | `[webhook]` | event-delivery pacing and guardrails | scheduler always runs on defaults |
 | `[transcripts]` | raw-transcript retention | **on by default, 30 days** |
+| `[prospective]` | prospective-memory due-trigger scan | **on by default, 60s** |
 | `[search]` / `[search.type_weights]` | retrieval ranking parameters | tuned defaults, no LLM required |
 | `[mcp]` | MCP skills supply face (SEP-2640) | on (`skills_supply = true`) |
 | `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, watch/pull | built-in defaults |
@@ -166,7 +167,7 @@ token_ttl_secs = 3600                   # optional (this is the default)
 
 ## 5. LLM capabilities ([llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision])
 
-Every `[llm.*]` section is optional — unconfigured = that capability off, never an error (see §15). All endpoints are OpenAI-compatible (`base_url` is the compatible root including the `/v1` prefix).
+Every `[llm.*]` section is optional — unconfigured = that capability off, never an error (see §16). All endpoints are OpenAI-compatible (`base_url` is the compatible root including the `/v1` prefix).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -186,7 +187,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 - Scope: markdown **inline relative-path** references only — `http(s)://` and absolute paths are skipped as-is; PDF files land as extracted text only (embedded images are not extracted).
 - Preprocessing (constants, not configurable): proportional downscale when the long edge >1568 + JPEG q85 re-encode; small images pass through byte-identical; GIF takes the first frame.
 - Thinking models need `enable_thinking = false` — otherwise the reply text stays in `reasoning_content` and the call counts as failed (fail-open keeps the original line).
-- Cache: keyed by the **original** image's sha256 under `<data_dir>/imgcache/` — the client-side face is in §14.
+- Cache: keyed by the **original** image's sha256 under `<data_dir>/imgcache/` — the client-side face is in §15.
 
 ## 6. dream offline consolidation ([dream] / [dream.link] / [dream.entity_graph])
 
@@ -283,7 +284,20 @@ Raw-session retention policy — **on by default** (30 days; industry anchor: Cl
 | `transcripts.retention_days` | 30 | Days of `at` age past which a row is purged (both exemptions applied); **0 = off** (keep-forever behavior) |
 | `transcripts.interval_secs` | 3600 | Cleanup loop interval (clamped ≥60) |
 
-## 12. Retrieval parameters ([search] / [search.type_weights])
+## 12. Prospective due-trigger scan ([prospective])
+
+Prospective memory (M96) — memories carrying a `trigger_at` surface when due: an independent scan loop fires a `memory.due` event per due row (consumed by webhooks / the events route / the hooks session-start due injection; the full write/consume/ack semantics are in [architecture.md](architecture.md) §7.8 and [api.md](api.md) §1.1). **On by default** — the section absent means `scan_secs = 60` takes effect (the write-takes-effect product intuition, the dream-scheduler default-on precedent: storing a trigger needs no extra config); with zero due rows the loop writes no events and logs nothing (factual zero drift).
+
+| Section.key | Default | Description |
+|---|---|---|
+| `prospective.scan_secs` | 60 | due-trigger scan interval (clamped ≥30 — minute-level reminder granularity; the fire itself is idempotent-deduped, but an empty scan is still store load); **0 = off** (the loop is not spawned, one startup info line) |
+
+Posture notes:
+
+- The scan candidate predicate is single-sourced in core: **active rows only** (pending rows do not fire — approval enters the scan surface), `trigger_at <= now AND fired_at IS NULL`, batched ≤200 per tick oldest-first; fire is one transaction (`fired_at` + the event).
+- `config.example.toml` carries this key commented only (the frozen zero-effective-keys contract).
+
+## 13. Retrieval parameters ([search] / [search.type_weights])
 
 These shape hybrid ranking (and, since M91, the transcript retrieval channel's own mechanics) — retrieval works fully without any LLM (pure BM25 when `[llm.embedding]` is absent).
 
@@ -310,7 +324,7 @@ These shape hybrid ranking (and, since M91, the transcript retrieval channel's o
 | `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys (`episodic`/`semantic`/`procedural`/`feedback`/`user`; unknown type names fail TOML parse), the hybrid ranking segment multiplies each row by its w_type; unset slots = 1 (identity); values must be positive finite floats — ≤0/NaN/inf fail TOML parse (0 is not a legal "off" here; the off state is simply not giving the key) |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). Deployments that still set these keys get a TOML unknown-key error on restart — delete the two lines. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
 
-## 13. MCP face ([mcp])
+## 14. MCP face ([mcp])
 
 One key (M95, spec §3.3). The whole section is optional — absent = the default posture (zero drift).
 
@@ -325,7 +339,7 @@ Posture notes:
 - Identity clamping matches the tool face: a non-super-admin session sees only its own `personal:<sub>` skills (absent scope filled, an explicit out-of-bounds scope rejected); super admin / no-auth see the whole library (the `skill_list` semantics).
 - `config.example.toml` carries this key commented only (the frozen zero-effective-keys contract).
 
-## 14. Client (~/.lingtai/config.toml, [client] + [llm.vision])
+## 15. Client (~/.lingtai/config.toml, [client] + [llm.vision])
 
 Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables > `~/.lingtai/config.toml` > built-in defaults (blank env values count as unset). `lingtai config init` creates the skeleton, `config set` rewrites key by key; the file is written with 0600 permissions.
 
@@ -344,7 +358,7 @@ Client-vision editing notes: **`lingtai config set` has no channel for this key 
 
 Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` gateway / REST — addresses are always loopback or LAN) always connect directly, bypassing the system proxy (a system proxy such as Clash hijacking loopback traffic only adds start-up stalls and link breakage). User-configured external LLM/embedding/reranker endpoints (`[llm.*]`) keep the system proxy (a corporate network may depend on it for outbound access).
 
-## 15. Defaults, degradation, and removed keys
+## 16. Defaults, degradation, and removed keys
 
 **Degradation iron rules — unconfigured never means broken:**
 
@@ -363,11 +377,12 @@ Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` g
 | `ingest.agents = []` | no ingestion scheduler |
 | `[webhook]` absent | scheduler still runs on defaults (subscriptions are table-side) |
 | `[transcripts]` absent | **defaults apply — retention is ON (30 days)**; `retention_days = 0` is the explicit off |
+| `[prospective]` absent | **defaults apply — the due-trigger scan is ON (60s)**; `scan_secs = 0` is the explicit off |
 | `[mcp]` absent | skills supply face **on** (default true — the SEP-2640 capabilities are advertised); `skills_supply = false` is the explicit off |
 
 **Deliberately absent keys** (design notes, not oversights): there is **no global token-TTL default** — expiry is per login (`expires_in_secs` / `--ttl-secs`) so long-lived credentials like the watch daemon's stay permanent unless explicitly issued otherwise; vision preprocessing constants (1568/q85) and the imgcache directories are fixed, not configurable.
 
-**Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§12). All of them fail fast — TOML unknown-key or startup error, never silent acceptance.
+**Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13). All of them fail fast — TOML unknown-key or startup error, never silent acceptance.
 
 ---
 

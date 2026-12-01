@@ -70,6 +70,7 @@ async fn rest_backend_search_and_add() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -1498,6 +1499,7 @@ async fn rest_backend_injects_bearer_and_x_lingtai_token_headers() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -1906,6 +1908,8 @@ async fn rest_backend_skill_render_matches_direct_face() {
         tags: vec!["release".into()],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -2111,4 +2115,176 @@ async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
         Some("01APPROVED0000000000000000000001"),
         "页 2 scan 位 = 该行 id（原始批尾即本行）"
     );
+}
+
+// ---- M96 T5：mem_add trigger_at 键透传 + mem_ack 中继（wiremock 契约锁定）----
+
+/// ③ 两形态同 schema（rest 面）：add 请求体精确匹配携带 trigger_at 键
+///（skip-None——缺省请求不带键，既有 wire 零漂移；归一在 serve 端，本面
+/// 纯透传原始串）；响应 DTO 携归一 trigger_at 读键（与 direct 面同
+/// schema——R-M96-T4a）。ack 中继 POST `/api/memories/{id}/ack` → 200
+/// `{acked:n}` 逐值回传；404 → Err 携上游状态码与响应体（mem_deprecate
+/// 同口径——未知 id 不静默吞为 0）。
+#[tokio::test]
+async fn rest_backend_add_trigger_at_key_and_ack_relay() {
+    let server = MockServer::start().await;
+    // add：请求体精确匹配（confidence/expires_at skip-None 不在场；
+    // trigger_at 原始串透传——归一在 serve 端）
+    Mock::given(method("POST"))
+        .and(path("/api/memories"))
+        .and(body_json(serde_json::json!({
+            "type": "semantic",
+            "body": "rest 面透传到期键的约定正文",
+            "title": null, "scope": null, "tags": [], "sources": [],
+            "trigger_at": "2030-06-01T08:00:00+08:00"
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "01TRIGGERKEY01TRIGGERKEY01",
+            "type": "semantic",
+            "scope": "personal:default",
+            "title": null,
+            "body": "rest 面透传到期键的约定正文",
+            "confidence": 0.5,
+            "status": "pending",
+            "tags": [],
+            "sources": [],
+            "modified_at": "2026-12-02T00:00:00Z",
+            "trigger_at": "2030-06-01T00:00:00.000000000Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // ack：200 {acked:1}（幂等面 0 值同 schema——两形态 acked 数值直通）
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01TRIGGERKEY01TRIGGERKEY01/ack"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"acked": 1})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 幂等重放：200 {acked:0}
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01IDEMPOTENT01IDEMPOTENT0/ack"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"acked": 0})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 未知 id：404 → Err 携上游状态码与响应体（不静默吞）
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01NOPE/ack"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "memory 01NOPE not found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // add：trigger_at 键透传 → 响应 DTO 携归一读键（两形态同 schema）
+    let dto = b
+        .add(AddMemoryRequest {
+            type_: "semantic".into(),
+            body: "rest 面透传到期键的约定正文".into(),
+            title: None,
+            scope: None,
+            tags: vec![],
+            sources: vec![],
+            confidence: None,
+            trigger_at: Some("2030-06-01T08:00:00+08:00".into()),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dto.trigger_at.as_deref(),
+        Some("2030-06-01T00:00:00.000000000Z"),
+        "读键经 wire 往返呈现（与 direct 面同 schema）"
+    );
+    assert!(dto.fired_at.is_none(), "写面响应不携带 fired_at");
+
+    // ack 中继：acked 逐值回传（1 与幂等 0 两态）
+    assert_eq!(b.ack(&dto.id, None).await.unwrap(), 1, "归零一行");
+    assert_eq!(
+        b.ack("01IDEMPOTENT01IDEMPOTENT0", None).await.unwrap(),
+        0,
+        "幂等重放 0 直通"
+    );
+
+    // 未知 id → Err 携 404 与响应体（mem_deprecate 同口径）
+    let err = b.ack("01NOPE", None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("404"),
+        "错误应携带上游状态码: {err}"
+    );
+    assert!(
+        err.to_string().contains("not found"),
+        "错误应携带上游响应体: {err}"
+    );
+
+    server.verify().await;
+}
+
+/// M96 T7：list_due 中继——GET `/api/due?scope=&window_secs=`（query 精确
+/// 匹配；scope None = 不带段，`query_param_is_missing` 锁「无 scope 段」）+
+/// 响应 DTO 解码（trigger_at 读键——render_due_catalog 消费面）。
+#[tokio::test]
+async fn rest_backend_list_due_relay() {
+    let server = MockServer::start().await;
+    // Some(scope) + 24h 缺省窗口：段与值都入 query
+    Mock::given(method("GET"))
+        .and(path("/api/due"))
+        .and(query_param("scope", "personal:default"))
+        .and(query_param("window_secs", "86400"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": "01DUERELAY01DUERELAY01DU",
+                "type": "semantic",
+                "scope": "personal:default",
+                "title": null,
+                "body": "十二月五号和小王复盘项目",
+                "confidence": 0.6,
+                "status": "active",
+                "tags": [],
+                "sources": [],
+                "modified_at": "2026-12-02T00:00:00Z",
+                "trigger_at": "2026-12-05T00:00:00.000000000Z",
+                "fired_at": "2026-12-02T00:00:00.000000000Z"
+            }])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // None scope + 自定义窗口：window_secs=3600 且无 scope 段（自由路径）
+    Mock::given(method("GET"))
+        .and(path("/api/due"))
+        .and(query_param("window_secs", "3600"))
+        .and(matchers::query_param_is_missing("scope"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+    };
+    // Some(scope)：DTO 解码（trigger_at/fired_at 读键往返呈现）
+    let got = b.list_due(Some("personal:default"), 86_400).await.unwrap();
+    assert_eq!(got.len(), 1, "解码一行");
+    assert_eq!(got[0].id, "01DUERELAY01DUERELAY01DU");
+    assert_eq!(
+        got[0].trigger_at.as_deref(),
+        Some("2026-12-05T00:00:00.000000000Z"),
+        "trigger_at 读键经 wire 往返（render 消费）"
+    );
+    assert!(got[0].fired_at.is_some(), "fired_at 读键在场");
+
+    // None scope：自由路径（无 scope 段）→ 空目录
+    let got = b.list_due(None, 3_600).await.unwrap();
+    assert!(got.is_empty(), "空目录直通");
+
+    server.verify().await;
 }

@@ -69,7 +69,16 @@ fn main() -> anyhow::Result<()> {
             scope,
             max_lines,
             skills,
-        } => cli::commands::index::execute(scope, max_lines, skills, cli.config.as_deref())?,
+            due,
+            due_window_secs,
+        } => cli::commands::index::execute(
+            scope,
+            max_lines,
+            skills,
+            due,
+            due_window_secs,
+            cli.config.as_deref(),
+        )?,
         Command::Export {
             out,
             data_dir,

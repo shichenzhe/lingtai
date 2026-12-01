@@ -190,6 +190,8 @@ async fn audit_redacts_memory_and_transcript_input() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let mem = lt.add(m).await.unwrap();
     let t = NewTranscript {
@@ -215,6 +217,8 @@ async fn audit_redacts_memory_and_transcript_input() {
         tags: vec![],
         sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     lt.update(&mem.id, &updated, "test", "wire sources")
         .await
@@ -266,6 +270,8 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
             tags: vec![],
             sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store
@@ -326,6 +332,8 @@ async fn merge_redacts_pair_input() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store
@@ -422,6 +430,8 @@ async fn upgrade_redacts_proposal_title() {
             tags: vec![],
             sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store
@@ -484,6 +494,8 @@ async fn audit_redacts_correction_in_new_entry_body() {
         tags: vec![],
         sources: vec![format!("lt:t:mac1:2026-11-18:{}", tr.id)],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let mem = lt.add(m).await.unwrap();
     let (_server, chat) = chat_returning(
@@ -532,6 +544,8 @@ async fn merge_redacts_near_miss_reason_in_event() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let mem = lt.add(m).await.unwrap();
         lt.store

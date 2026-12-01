@@ -83,6 +83,8 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1195,6 +1197,8 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
             tags: vec![],
             sources: vec!["lt:file:steal.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1321,6 +1325,8 @@ async fn actor_header_still_effective_in_no_auth_mode() {
             tags: vec![],
             sources: vec!["lt:file:noauth.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1627,6 +1633,8 @@ async fn seed_visibility(state: &AppState) -> Vec<(String, String)> {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -1766,6 +1774,8 @@ async fn m10_cross_library_list_row_filtered() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -1900,6 +1910,8 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -2029,6 +2041,8 @@ async fn m13_time_filter_ands_with_row_level_acl() {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -2127,4 +2141,146 @@ fn urlencode_rfc3339(s: &str) -> String {
         }
     }
     out
+}
+
+// ---- M96（T7 fix1，F-1 回归）：/api/due 行级可见视图与 scope 过滤两层正交 ----
+
+/// F-1 泄露窗口锁定：bob 对基 scope `personal:alice` 仅有 **ACL 精确行**
+/// （无成员关系——成员通道覆盖子树不触发）+ **前缀段查询**
+/// `?scope=personal:alice*`——reader 门按星剥离后基 scope 判放行，但
+/// 子树行（`personal:alice:proj`）不可见（`is_visible` 的 ACL 通道是
+/// 精确行匹配，不随前缀扩子树）→ `/api/due` 的行级视图须**无条件叠加**
+/// 滤除子树行（读数对齐 `/api/memories` 同查询的 SQL 视图谓词）；子树
+/// 行 body 全文不得回显。合法路径零影响：alice 本人（owner）前缀查询
+/// 全子树可见。
+#[tokio::test]
+async fn m96_due_prefix_scope_row_view_filters_subtree_rows() {
+    let dir = DataDir::new();
+    let state = seeded_state(dir.path()).await;
+    // 语料：挂账 active 行 fire 成 due 态（trigger_at 过去 + 相对墙钟的
+    // fired_at——fired_at 升序确定：基 scope 行先触发）
+    let ts = |m: i64| {
+        (chrono::Utc::now() + chrono::Duration::minutes(m))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+    };
+    let mk_due = |scope: &str, body: &str| NewMemory {
+        type_: MemoryType::Semantic,
+        scope: scope.into(),
+        title: Some("到期目录行级视图条目".into()),
+        body: body.into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: Some("2020-01-01T00:00:00Z".into()),
+        fired_at: None,
+    };
+    let base = state
+        .lt
+        .add(mk_due(
+            "personal:alice",
+            "基 scope 行正文（bob 经 ACL 精确行可见）",
+        ))
+        .await
+        .unwrap();
+    let sub = state
+        .lt
+        .add(mk_due(
+            "personal:alice:proj",
+            "子树行正文（ACL 精确行不授子树——不得回显）",
+        ))
+        .await
+        .unwrap();
+    for (id, at) in [(&base.id, ts(-120)), (&sub.id, ts(-30))] {
+        state
+            .lt
+            .store
+            .fire_due_triggers(std::slice::from_ref(id), &at)
+            .await
+            .unwrap();
+    }
+    // bob 的 ACL 精确行：只授根 personal:alice（基 scope reader 门放行；
+    // 子树 personal:alice:proj 无行）
+    state
+        .lt
+        .store
+        .set_acl("personal:alice", "bob", Role::Reader)
+        .await
+        .unwrap();
+    let (app, ids) = multi_router(state).await;
+
+    // bob 前缀查询：门过（基 scope 有行）+ 行级视图滤子树——恰基 scope 行
+    let resp = req(
+        &app,
+        "GET",
+        "/api/due?scope=personal%3Aalice%2A",
+        &auth(&ids.bob),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "前缀门按基 scope 放行");
+    let text = body_string(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let got: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        got,
+        vec![base.id.clone()],
+        "恰基 scope 行（升序首行）：{got:?}"
+    );
+    assert!(
+        !text.contains("子树行正文"),
+        "子树行 body 全文不得回显（F-1 泄露面）：{text}"
+    );
+
+    // 读数对齐 /api/memories 同查询（SQL 视图谓词的既有读数——两层正交）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?scope=personal%3Aalice%2A&limit=100",
+        &auth(&ids.bob),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let got_mem: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        got_mem,
+        vec![base.id.clone()],
+        "/api/due 与 /api/memories 同查询读数对齐"
+    );
+
+    // alice 本人前缀（owner 子树全可见——合法路径零影响）：升序两行
+    let resp = req(
+        &app,
+        "GET",
+        "/api/due?scope=personal%3Aalice%2A",
+        &auth(&ids.alice),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let got: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        got,
+        vec![base.id.clone(), sub.id.clone()],
+        "owner 前缀全子树可见（fired_at 升序）：{got:?}"
+    );
 }

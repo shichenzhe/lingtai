@@ -54,6 +54,7 @@ async fn save_then_search_hits_via_real_serve() {
         tags: vec!["e2e".into()],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     };
     let req_v = serde_json::to_value(&request).unwrap();

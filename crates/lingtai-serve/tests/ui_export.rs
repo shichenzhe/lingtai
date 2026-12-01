@@ -65,6 +65,8 @@ fn nm(body: &str, scope: &str) -> lingtai_core::model::NewMemory {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     }
 }
 

@@ -1230,6 +1230,50 @@ mod tests {
         assert!(lines.len() >= 4, "至少四条动作行: {lines:?}");
     }
 
+    /// M96 T7：session-start 第三段（due 注入）内容锁定 + bash 语法冒烟。
+    /// 内容四要素：`index --due` 调用 / 零噪音门（`[ -n "$due_list" ]` 有
+    /// 才输出——空目录不出段）/ 标题行 / mem_ack 引导语。bash -n 纯语法
+    /// 解析无执行副作用；bash 缺席的环境（如 Windows）跳过语法段（内容
+    /// 断言仍生效——上下文裁定「没有 hooks 脚本测试先例就 cargo 测试里
+    /// std::process::Command 调 bash -n」）。
+    #[test]
+    fn session_start_hook_carries_due_block_and_passes_bash_syntax() {
+        assert!(
+            HOOK_SESSION_START.contains("lingtai index --due"),
+            "第三段 due 调用须在场"
+        );
+        assert!(
+            HOOK_SESSION_START.contains("【LingTai 到期提醒】"),
+            "第三段标题行须在场"
+        );
+        assert!(
+            HOOK_SESSION_START.contains("mem_ack"),
+            "mem_ack 引导语须在场"
+        );
+        assert!(
+            HOOK_SESSION_START.contains("[ -n \"$due_list\" ]"),
+            "零噪音门（有才输出）须在场"
+        );
+        // bash -n 语法冒烟：内嵌源落临时文件解析（不执行）
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("session-start.sh");
+        fs::write(&p, HOOK_SESSION_START).unwrap();
+        match std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&p)
+            .output()
+        {
+            Ok(o) => assert!(
+                o.status.success(),
+                "bash -n 须过: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(_) => {
+                // bash 缺席（非 unix 环境）：跳过语法段（内容断言已生效）
+            }
+        }
+    }
+
     #[test]
     fn claude_code_install_merges_into_existing_user_config() {
         let (_d, home) = td();
