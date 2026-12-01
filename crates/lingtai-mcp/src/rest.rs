@@ -759,6 +759,40 @@ impl MemoryBackend for RestBackend {
         Ok(())
     }
 
+    /// （M96 T5）ack 中继：POST `/api/memories/{id}/ack`（无请求体——
+    /// fire 的 `fired_at` 落账由存储层扫描循环独占）。200 体 `{acked: n}`
+    /// 逐值回传（幂等 0 直通——两形态同 schema）；非 2xx → Err 消息
+    /// 携带上游状态码与响应体（沿 [`Self::propose_deprecate`] 既有口径
+    /// ——未知 id 的 404 原样透传，不静默吞为 0）。`operator` 忽略：
+    /// serve 端按呈递 token 解析身份（治理门与事件 actor 都在服务端——
+    /// [`Self::feedback`] 中继同款分工）。
+    async fn ack(&self, id: &str, _operator: Option<&str>) -> Result<u64> {
+        let path = format!("/api/memories/{}/ack", encode_path_segment(id));
+        let url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        let resp = self
+            .http()
+            .post(url)
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("POST {path} failed: {status}: {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct AckResponse {
+            acked: u64,
+        }
+        resp.json::<AckResponse>()
+            .await
+            .with_context(|| format!("decode {path} response"))
+            .map(|v| v.acked)
+    }
+
     /// （M95-T3）事件游标增量读中继：GET `/api/events?after=…&limit=…`
     /// （webhook 投递面同原语的 REST 形态——本面即订阅 listen 的数据源）。
     /// `after` None = 不带段（serve 端缺省从头）；limit 直传（serve 端

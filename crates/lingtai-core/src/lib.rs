@@ -9675,8 +9675,8 @@ mod hybrid_tests {
         async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
             crate::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
         }
-        async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
-            crate::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id).await
+        async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id, actor).await
         }
         async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
             crate::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await

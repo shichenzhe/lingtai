@@ -27,8 +27,11 @@ pub const MEMORY_DUE_EVENT_KIND: &str = "memory.due";
 /// （M96，spec §六）消费确认事件的 kind：ack 归零事务内落档，与
 /// [`MEMORY_DUE_EVENT_KIND`] 成对可查（due→ack 观测闭环）。
 pub const MEMORY_ACK_EVENT_KIND: &str = "memory.ack";
-/// （M96）fire/ack 事件的 actor 身份：到期触发是 prospective 子系统的
+/// （M96）fire 事件的 actor 身份：到期触发是 prospective 子系统的
 /// 机器行为（沿 `"retention"` / `"capture"` 机身份惯例——非人工编辑）。
+/// ack 事件**不走本常量**（R-M96-T4b）：消费确认是人机行为，actor 记
+/// 调用者身份（`ack_trigger` 入参——REST `human:<user>` / MCP 会话
+/// 用户名或 `"agent"`），「谁 ack 的」审计可辨。
 pub(crate) const PROSPECTIVE_ACTOR: &str = "prospective";
 
 /// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
@@ -1546,9 +1549,14 @@ pub trait StoreBackend: Send + Sync {
     /// NULL（行保留——普通记忆化，可检索，不再提醒；`index --due` 的
     /// 查询条件天然排除）、刷新 modified_at（生命周期终结是可观察变更），
     /// 同事务 INSERT events（kind = [`MEMORY_ACK_EVENT_KIND`]，payload
-    /// `{memory_id}`——due→ack 成对可查）。幂等：无 trigger 行 no-op
-    /// 返回 0（重复 ack/迟到 ack 都安全，不报错）。同 fire 不进版本链。
-    async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64>;
+    /// `{memory_id}`——due→ack 成对可查）。**事件 actor = `actor` 入参**
+    /// （R-M96-T4b：ack 是人机消费确认——REST `human:<user>` / MCP 会话
+    /// 用户名或 `"agent"`；fire 的 actor 恒 [`PROSPECTIVE_ACTOR`] 系统
+    /// 常量，两口径分流）。幂等：无 trigger 行 no-op 返回 0（重复 ack/
+    /// 迟到 ack 都安全，不报错；**未知 id 同样静默 0**——行在场的区分
+    /// 由调用面预取收口，REST 路由 404 / MCP backend Invalid not found）。
+    /// 同 fire 不进版本链。
+    async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64>;
 
     /// stats prospective 两键（M96 T2，spec §七）：`(pending, fired_24h)`
     /// ——pending = 挂账未触发（`trigger_at IS NOT NULL AND fired_at IS

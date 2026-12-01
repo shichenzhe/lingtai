@@ -1260,15 +1260,21 @@ async fn set_status(
 /// 的差异：ack_trigger 对未知 id 静默 0，404 须由路由预取收口——幂等
 /// no-op 只对「行在场的重复 ack」成立，未知 id 是调用方错误）。无请求
 /// 体（fire 的 `fired_at` 落账由存储层扫描循环独占，wire 无输入面）。
+/// **事件 actor = 调用者身份**（R-M96-T4b，T5 接线）：set_status 同源
+/// 取法——有身份 `human:<user>`（token 解析，头不可伪造）；无鉴权态回落
+/// `x-lingtai-actor` 头/匿名显示名。fire 的 actor 恒 `"prospective"`
+/// 系统常量（系统行为），ack 是人机消费确认——两口径分流。
 async fn ack_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
     };
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     let lt = Arc::clone(&st.lt);
     // 预取三分支（fail-closed 同 set_status，但不走 prefetch_denied——
     // 其 Ok(None) 对「缺 id」与「在场已授权」同形，ack 须区分：缺 id 显式
@@ -1288,7 +1294,7 @@ async fn ack_memory(
         }
         Err(e) => return error_response(e),
     }
-    match lt.store.ack_trigger(&id).await {
+    match lt.store.ack_trigger(&id, &actor).await {
         Ok(n) => (StatusCode::OK, Json(serde_json::json!({ "acked": n }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -5693,6 +5699,10 @@ fn to_dto(m: &Memory) -> MemoryDto {
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
         expires_at: m.expires_at.clone(),
+        // M96（T5，R-M96-T4a）：prospective 两读键投影（skip None——
+        // 普通记忆 wire 形状零漂移；挂账行「何时到期」读回呈现）
+        trigger_at: m.trigger_at.clone(),
+        fired_at: m.fired_at.clone(),
     }
 }
 

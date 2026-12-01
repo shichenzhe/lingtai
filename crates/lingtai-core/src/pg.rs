@@ -2792,11 +2792,12 @@ impl StoreBackend for PgStore {
     }
 
     /// （M96 T2，spec §六）ack 消费确认：trait 契约见 sqlite 侧同名注记
-    /// （条件 UPDATE 行计数判命中；modified_at 刷新；不进版本链）。
-    /// 事件写序锁同 fire（R-M96-T2b：「生成 → 提交」整窗入
+    /// （条件 UPDATE 行计数判命中；modified_at 刷新；不进版本链；事件
+    /// actor = 入参——R-M96-T4b 消费确认记调用者身份）。事件写序锁同
+    /// fire（R-M96-T2b：「生成 → 提交」整窗入
     /// [`Self::event_write_lock`] 域——ack 也是事务内 INSERT events
     /// 的路径，漏投窗口同形）。
-    async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
+    async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
         // R-M96-T2b：锁取在 begin 前、commit 后随 guard 释放（同 fire）
         let _wl = self.event_write_lock.lock().await;
         let mut tx = self
@@ -2820,7 +2821,7 @@ impl StoreBackend for PgStore {
             )
             .bind(monotonic_event_ulid())
             .bind(crate::backend::MEMORY_ACK_EVENT_KIND)
-            .bind(crate::backend::PROSPECTIVE_ACTOR)
+            .bind(actor)
             .bind(Json(serde_json::json!({ "memory_id": id })))
             .bind(Utc::now())
             .execute(&mut *tx)
@@ -8523,8 +8524,11 @@ mod dual_tests {
                     .any(|(_, kind, ..)| kind == crate::backend::MEMORY_DUE_EVENT_KIND),
                 "[{name}] memory.due 事件落档"
             );
-            // ⑤ ack：两字段归零 + memory.ack 事件 + 幂等 no-op
-            let n = b.ack_trigger(&m_active.id).await.unwrap();
+            // ⑤ ack：两字段归零 + memory.ack 事件 + 幂等 no-op。
+            // R-M96-T4b：事件 actor = 传入调用者（ack 是人机消费确认——
+            // REST human:<user> / MCP 会话用户名或 "agent"）；fire 的
+            // actor 恒 "prospective" 系统常量（系统行为，两口径分流）
+            let n = b.ack_trigger(&m_active.id, "t2-acker").await.unwrap();
             assert_eq!(n, 1, "[{name}] ack 归零一行");
             let acked = b.get_memory_quiet(&m_active.id).await.unwrap().unwrap();
             assert!(
@@ -8532,12 +8536,12 @@ mod dual_tests {
                 "[{name}] ack 双置 NULL（行保留普通记忆化）"
             );
             assert_eq!(
-                b.ack_trigger(&m_active.id).await.unwrap(),
+                b.ack_trigger(&m_active.id, "t2-acker").await.unwrap(),
                 0,
                 "[{name}] 重复 ack no-op"
             );
             assert_eq!(
-                b.ack_trigger(&m_plain.id).await.unwrap(),
+                b.ack_trigger(&m_plain.id, "t2-acker").await.unwrap(),
                 0,
                 "[{name}] 无 trigger 行 ack no-op"
             );
@@ -8546,6 +8550,22 @@ mod dual_tests {
                 evs.iter()
                     .any(|(_, kind, ..)| kind == crate::backend::MEMORY_ACK_EVENT_KIND),
                 "[{name}] memory.ack 事件落档（due→ack 成对可查）"
+            );
+            let ack_ev = evs
+                .iter()
+                .find(|(_, kind, ..)| kind == crate::backend::MEMORY_ACK_EVENT_KIND)
+                .unwrap();
+            assert_eq!(
+                ack_ev.2, "t2-acker",
+                "[{name}] ack 事件 actor=调用者（R-M96-T4b）"
+            );
+            let due_ev = evs
+                .iter()
+                .find(|(_, kind, ..)| kind == crate::backend::MEMORY_DUE_EVENT_KIND)
+                .unwrap();
+            assert_eq!(
+                due_ev.2, "prospective",
+                "[{name}] fire 事件 actor 恒系统常量（不随 ack 联动漂移）"
             );
             // ⑥ stats：pending=1（m_pending 治理门内挂账）+ fired_24h（重挂
             // 一条 fire 验证；已 ack 的 m_active 被 trigger_at IS NULL 天然排除）

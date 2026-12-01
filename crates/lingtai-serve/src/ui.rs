@@ -1125,6 +1125,20 @@ async fn detail_response(
         None => "—".to_string(),
     };
     table.push_str(&row("expires_at", expires));
+    // M96 T5（R-M96-T4a，M93 T4 同款先例）：prospective 两读键——挂账行
+    // 呈现「何时到期」（trigger_at 归一串）与触发记账（fired_at）；普通
+    // 记忆 / ack 归零后两行渲 `—`（行普通记忆化）。渲染源是 core Memory
+    // 非 MemoryDto（UI 不经 wire），两行即读键呈现的消费面兑现。
+    let trigger = match m.trigger_at.as_deref() {
+        Some(s) => html_escape(s),
+        None => "—".to_string(),
+    };
+    table.push_str(&row("trigger_at", trigger));
+    let fired = match m.fired_at.as_deref() {
+        Some(s) => html_escape(s),
+        None => "—".to_string(),
+    };
+    table.push_str(&row("fired_at", fired));
     table.push_str("</table>\n");
 
     let conflict_reason = latest_non_edit_reason(&versions);

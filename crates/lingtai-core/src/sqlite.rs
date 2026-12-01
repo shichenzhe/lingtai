@@ -2979,10 +2979,11 @@ impl SqliteStore {
     /// （M96 T2，spec §六）ack 消费确认：`trigger_at`/`fired_at` 双置
     /// NULL（行保留——普通记忆化，可检索，不再提醒）、刷新 modified_at，
     /// 同事务 INSERT events（`memory.ack`，payload `{memory_id}`——
-    /// due→ack 成对可查）。幂等：无 trigger 行 no-op 返回 0（重复 ack/
-    /// 迟到 ack 都安全）。同 fire 不进版本链（见
-    /// [`SqliteStore::fire_due_triggers`] 裁定注记）。
-    pub(crate) fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
+    /// due→ack 成对可查；**actor = 入参**——R-M96-T4b 消费确认记调用者
+    /// 身份，fire 的 actor 恒 `PROSPECTIVE_ACTOR` 系统常量分流）。幂等：
+    /// 无 trigger 行 no-op 返回 0（重复 ack/迟到 ack 都安全）。同 fire
+    /// 不进版本链（见 [`SqliteStore::fire_due_triggers`] 裁定注记）。
+    pub(crate) fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
         let mut conn = self.inner.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let n = tx.execute(
@@ -2996,7 +2997,7 @@ impl SqliteStore {
                 params![
                     monotonic_event_ulid(),
                     crate::backend::MEMORY_ACK_EVENT_KIND,
-                    crate::backend::PROSPECTIVE_ACTOR,
+                    actor,
                     serde_json::json!({ "memory_id": id }).to_string(),
                     now_rfc3339()
                 ],
@@ -5976,10 +5977,11 @@ impl StoreBackend for SqliteStore {
     }
 
     /// （M96 T2）ack 消费确认（trait 契约见 [`StoreBackend::ack_trigger`]）。
-    async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
+    async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
         let store = self.clone();
         let id = id.to_string();
-        on_blocking_pool(move || store.ack_trigger(&id)).await
+        let actor = actor.to_string();
+        on_blocking_pool(move || store.ack_trigger(&id, &actor)).await
     }
 
     /// （M96 T2）stats 两键（trait 契约见

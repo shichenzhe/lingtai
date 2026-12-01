@@ -338,6 +338,12 @@ async fn rest_ack_owner_gate_reset_idempotent_and_404() {
         .unwrap();
     assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
     assert_eq!(acks[0].payload["memory_id"], serde_json::json!(m.id));
+    // R-M96-T4b：REST ack 事件 actor = 调用者身份（set_status 同源——
+    // guard.actor() 有身份 human:<user>；「谁 ack 的」审计可辨）
+    assert_eq!(
+        acks[0].actor, "human:alice",
+        "REST ack 事件 actor=调用者（human:<user> 形态）"
+    );
 
     // 幂等：重复 ack → 200 {acked:0}（不报错、不再落事件）
     let resp = app
@@ -463,7 +469,7 @@ async fn rest_stats_prospective_segment_and_dream_five_keys() {
     );
 
     // ack 后：该行两键均回落（pending/fired_24h 都不再计）
-    lt.store.ack_trigger(&f.id).await.unwrap();
+    lt.store.ack_trigger(&f.id, "t2-stats-acker").await.unwrap();
     let (s, v) = req(&app, "GET", "/api/stats", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["prospective"]["pending"], 2, "ack 不动挂账行计数");
@@ -526,7 +532,10 @@ async fn rest_events_whitelists_due_ack_and_projects_payload() {
     );
 
     // ack 后：memory.ack 事件入白名单可见，payload 恰 memory_id 一键
-    lt.store.ack_trigger(&m.id).await.unwrap();
+    lt.store
+        .ack_trigger(&m.id, "t2-events-acker")
+        .await
+        .unwrap();
     let (s, v) = req(&app, "GET", "/api/events?limit=100", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let ack_ev = v["events"]
@@ -775,4 +784,81 @@ async fn patch_trigger_at_resets_fired_at_and_preserves_when_absent() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "PATCH 非法 trigger_at 400：{v}");
+}
+
+/// ⑦（R-M96-T4a 消费面兑现，T5）：UI 详情 fields 表 prospective 两行
+/// ——挂账已 fire 行如实渲染归一 trigger_at（「何时到期」）+ 落账
+/// fired_at；ack 归零后 / 普通记忆两行渲 `—`（M93 T4 expires_at 展示
+/// 先例同款；渲染源是 core Memory 非 MemoryDto——两行即读键呈现的 UI
+/// 消费面兑现）。
+#[tokio::test]
+async fn ui_detail_shows_prospective_fields() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+
+    // 种子：挂账 + fire（fired_at 落账——读键呈现的观察前提）
+    let m = seed_trigger_row(
+        &lt,
+        "personal:hjx",
+        "UI 详情呈现断言用的到期正文",
+        "2020-01-01T00:00:00Z",
+    )
+    .await;
+    lt.store
+        .fire_due_triggers(std::slice::from_ref(&m.id), &now_rfc3339())
+        .await
+        .unwrap();
+
+    // 挂账已 fire：两行如实渲染（归一 trigger_at + 落账 fired_at）
+    let (s, page) = req(&app, "GET", &format!("/memories/{}", m.id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(
+        page.contains("<tr><th>trigger_at</th><td>2020-01-01T00:00:00.000000000Z</td></tr>"),
+        "详情表 trigger_at 行带归一值：{page}"
+    );
+    assert!(
+        page.contains("<tr><th>fired_at</th><td>2"),
+        "详情表 fired_at 行带落账值：{page}"
+    );
+
+    // ack 归零后：两行渲 `—`（行普通记忆化——不再提醒）
+    lt.store.ack_trigger(&m.id, "t2-ui-acker").await.unwrap();
+    let (s, page) = req(&app, "GET", &format!("/memories/{}", m.id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(
+        page.contains("<tr><th>trigger_at</th><td>—</td></tr>"),
+        "归零后 trigger_at 渲 —：{page}"
+    );
+    assert!(
+        page.contains("<tr><th>fired_at</th><td>—</td></tr>"),
+        "归零后 fired_at 渲 —：{page}"
+    );
+
+    // 普通记忆对照：两行恒 `—`（零漂移对照——无触发键的行不呈现值）
+    let plain = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "UI 对照用的普通记忆正文".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        })
+        .await
+        .unwrap();
+    let (s, page) = req(&app, "GET", &format!("/memories/{}", plain.id), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let page = page.as_str().unwrap();
+    assert!(
+        page.contains("<tr><th>trigger_at</th><td>—</td></tr>")
+            && page.contains("<tr><th>fired_at</th><td>—</td></tr>"),
+        "普通记忆两行渲 —：{page}"
+    );
 }
