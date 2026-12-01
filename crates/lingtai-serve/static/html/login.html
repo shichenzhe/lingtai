@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh" data-bs-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 灵台</title>
+<link rel="stylesheet" href="/static/css/app.css">
+<script>
+  document.documentElement.dataset.bsTheme =
+    matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+</script>
+</head>
+<body class="lt-login-body">
+<main class="lt-login">
+  <div class="lt-card">
+    <div class="lt-card-body" style="padding:32px 36px">
+      <div class="brand"><svg viewBox="0 0 24 24" class="logo"><path d="M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z"/></svg>灵台</div>
+      <h1>登录</h1>
+      <div class="lt-alert" id="err" style="display:none">
+        <span>⚠</span><span id="err-text"></span>
+      </div>
+      <form method="post" action="/login" class="lt-form" style="grid-template-columns:1fr">
+        <div class="lt-field"><label>用户名</label>
+          <input class="lt-input" type="text" name="username" required
+            autocomplete="username" autofocus placeholder="username"></div>
+        <div class="lt-field"><label>密码</label>
+          <input class="lt-input" type="password" name="password" required
+            autocomplete="current-password" placeholder="••••••••"></div>
+        <input type="hidden" name="next" id="next" value="">
+        <button class="lt-btn primary" type="submit" style="height:38px">登 录</button>
+      </form>
+    </div>
+  </div>
+</main>
+<script type="module" src="/static/js/login.js"></script>
+</body>
+</html>

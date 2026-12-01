@@ -106,10 +106,11 @@ async fn auth_off_state_current_behavior_untouched() {
     let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
-    // 全端点无凭证直通（现状=鉴权关，中间件未挂）
+    // 全端点无凭证直通（现状=鉴权关，中间件未挂）；首页 2026-12-01 起
+    // 302 到静态前端 /app/search（十入口铺开，ui.rs 首页重定向）
     assert_eq!(
         req(&app, "GET", "/", &[], "").await.status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
     assert_eq!(
         req(&app, "GET", "/api/index?max_lines=1", &[], "")
@@ -172,8 +173,10 @@ async fn auth_on_unauthenticated_rejected() {
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // UI GET 无凭证 → 302 /login，且引导响应不下发 cookie
-    for uri in ["/", "/review", "/stats"] {
+    // UI GET 无凭证 → 302 /login，且引导响应不下发 cookie（2026-12-01
+    // 旧 Rust 版页面退役，样本取保留的 Rust 页；/app/* 静态面公开
+    // 放行不参与本断言）
+    for uri in ["/", "/ui/export", "/graph"] {
         let resp = req(&app, "GET", uri, &[], "").await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{uri}");
         assert_eq!(
@@ -189,14 +192,14 @@ async fn auth_on_unauthenticated_rejected() {
         );
     }
 
-    // UI POST 无凭证 → 401
+    // POST 无凭证 → 401（REST 面——/ui/* 表单面已随旧页面退役）
     assert_eq!(
         req(
             &app,
             "POST",
-            "/ui/memories/01TEST/edit",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            "body=x"
+            "/api/memories",
+            &[("content-type", "application/json")],
+            r#"{"body":"x","type":"episodic"}"#
         )
         .await
         .status(),
@@ -256,7 +259,8 @@ async fn auth_on_three_channels_pass() {
         StatusCode::OK
     );
 
-    // cookie（UI 通道）：独立/混在其他 cookie 中都命中
+    // cookie（UI 通道）：独立/混在其他 cookie 中都命中（首页 302 =
+    // 已过鉴权门、落静态前端入口重定向）
     assert_eq!(
         req(
             &app,
@@ -267,7 +271,7 @@ async fn auth_on_three_channels_pass() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
     assert_eq!(
         req(
@@ -279,7 +283,7 @@ async fn auth_on_three_channels_pass() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
 
     // /mcp 经 Bearer 过中间件：initialize 200 + 会话 id（协议面不因鉴权受损）
@@ -302,23 +306,19 @@ async fn auth_on_three_channels_pass() {
         "带 Bearer 的 MCP initialize 应正常建会话"
     );
 
-    // UI POST 带 cookie → 不再 401（active→conflict 合法翻转，303 PRG）
+    // POST 带 cookie → 不再 401（REST 面等价锁——/ui/* 表单面已退役）
     let resp = req(
         &app,
-        "POST",
-        &format!("/ui/memories/{id}/status"),
+        "PATCH",
+        &format!("/api/memories/{id}"),
         &[
             ("cookie", &format!("lingtai_auth={TOKEN}")),
-            ("content-type", "application/x-www-form-urlencoded"),
+            ("content-type", "application/json"),
         ],
-        "status=conflict&actor=human:ui",
+        r#"{"status":"conflict"}"#,
     )
     .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::SEE_OTHER,
-        "cookie 通道 UI POST 应通过"
-    );
+    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道 POST 应通过");
 }
 
 // ---- ③ ?token= 换 cookie 流（Set-Cookie 属性 + 回跳） ----
@@ -353,7 +353,7 @@ async fn auth_on_token_query_exchange() {
         "Set-Cookie 应含 HttpOnly/SameSite=Lax/Path=/ 全属性"
     );
 
-    // 换得的 cookie 能过鉴权（首页 200）
+    // 换得的 cookie 能过鉴权（首页 303 = 过门后落静态前端入口）
     assert_eq!(
         req(
             &app,
@@ -364,7 +364,7 @@ async fn auth_on_token_query_exchange() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
 
     // 其他查询参数保留、token 剥离（token 在首）
@@ -383,13 +383,18 @@ async fn auth_on_token_query_exchange() {
         Some("/?q=%E7%81%B5")
     );
 
-    // token-only 查询串：回跳无尾随 ?
-    let resp = req(&app, "GET", &format!("/review?token={TOKEN}"), &[], "").await;
+    // token-only 查询串：换发 302 回原 URL 无尾随 ?（样本取保留的导出页）
+    let resp = req(&app, "GET", &format!("/ui/export?token={TOKEN}"), &[], "").await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/review")
+        Some("/ui/export")
+    );
+    assert!(
+        resp.headers().get(header::SET_COOKIE).is_some(),
+        "换发 cookie"
     );
 
     // /login 带有效 token → cookie + 回首页（已登录不再停在提示页）
@@ -403,14 +408,14 @@ async fn auth_on_token_query_exchange() {
     );
     assert!(resp.headers().get(header::SET_COOKIE).is_some());
 
-    // POST 不走 ?token= 换 cookie（表单/JSON body 不会被 302 重放）→ 401
+    // POST 不走 ?token= 换 cookie（JSON body 不会被 302 重放）→ 401
     assert_eq!(
         req(
             &app,
             "POST",
-            &format!("/ui/memories/{id}/status?token={TOKEN}"),
+            &format!("/api/memories/{id}/rollback/1?token={TOKEN}"),
             &[("content-type", "application/x-www-form-urlencoded")],
-            "status=conflict"
+            ""
         )
         .await
         .status(),

@@ -135,8 +135,8 @@ async fn multi_token_each_identity_passes_three_channels() {
             )
             .await
             .status(),
-            StatusCode::OK,
-            "cookie {tok} 应通过"
+            StatusCode::SEE_OTHER,
+            "cookie {tok} 应通过（首页 303 = 过门落静态前端入口）"
         );
     }
 
@@ -219,7 +219,7 @@ async fn multi_token_query_exchange_sets_matched_token_cookie() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
 
     // 错 token 换 cookie：302 /login 且不下发（与 M8 同）
@@ -246,7 +246,7 @@ async fn no_identities_is_auth_off_current_behavior() {
 
     assert_eq!(
         req(&app, "GET", "/", &[], "").await.status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
     assert_eq!(
         req(&app, "GET", "/api/index?max_lines=1", &[], "")

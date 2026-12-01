@@ -276,11 +276,13 @@ const MIGRATE_V7: &str = "CREATE TABLE IF NOT EXISTS gen_cache (
 /// 唯一索引（认证等值查表；明文 token 永不落库，R-M15-1）；时间列 TEXT
 /// RFC3339（行形状跨后端一致）。`IF NOT EXISTS` 幂等。
 const MIGRATE_V8: &str = "CREATE TABLE IF NOT EXISTS users (
-      username    TEXT PRIMARY KEY,
-      token_hash  TEXT NOT NULL UNIQUE,
-      is_admin    BOOLEAN NOT NULL,
-      created_at  TEXT NOT NULL,
-      disabled_at TEXT
+      username     TEXT PRIMARY KEY,
+      token_hash   TEXT NOT NULL UNIQUE,
+      is_admin     BOOLEAN NOT NULL,
+      display_name TEXT,
+      email        TEXT,
+      created_at   TEXT NOT NULL,
+      disabled_at  TEXT
     )";
 
 /// v9（M16，spec §12.12-3，PG 专属）：pg_search BM25 索引——memories
@@ -448,6 +450,7 @@ const MIGRATE_V15: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS scope_meta (
       scope       TEXT PRIMARY KEY,
       visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+      note        TEXT,
       created_at  TEXT NOT NULL,
       modified_at TEXT NOT NULL
     )",
@@ -666,7 +669,6 @@ fn migrate_v24_sqls(bm25: Bm25Backend) -> Vec<String> {
         Bm25Backend::Tantivy => Vec::new(),
     }
 }
-
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -2100,6 +2102,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .await
                 .context("commit self-heal v22 (transcripts.untrusted + conflicts)")?;
         }
+        // v23 自愈：scope_meta.note 列缺失（DBA DROP COLUMN 残态）→ 重放
     }
     // M91 自愈（M10-TA4 教义，v18/v19 同房式）：`schema_migrations` 已记
     // v23 但 `transcript_vectors` 缺失（DROP 后重启）→ info + 单事务重放
@@ -2218,8 +2221,10 @@ impl PgStore {
         Ok(UserRecord {
             username: r.try_get(0).context("decode user username")?,
             is_admin: r.try_get(1).context("decode user is_admin")?,
-            created_at: r.try_get(2).context("decode user created_at")?,
-            disabled_at: r.try_get(3).context("decode user disabled_at")?,
+            display_name: r.try_get(2).context("decode user display_name")?,
+            email: r.try_get(3).context("decode user email")?,
+            created_at: r.try_get(4).context("decode user created_at")?,
+            disabled_at: r.try_get(5).context("decode user disabled_at")?,
         })
     }
 
@@ -4099,7 +4104,7 @@ impl StoreBackend for PgStore {
     /// `COLLATE "C"` 显式字节序（`list_team_members` 同先例）。
     async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         let rows = sqlx::query(
-            "SELECT scope, visibility, created_at, modified_at FROM scope_meta \
+            "SELECT scope, visibility, note, created_at, modified_at FROM scope_meta \
              ORDER BY scope COLLATE \"C\" ASC",
         )
         .fetch_all(&self.pool)
@@ -4109,14 +4114,16 @@ impl StoreBackend for PgStore {
         for r in &rows {
             let scope: String = r.try_get(0).context("decode scope_meta scope")?;
             let visibility: String = r.try_get(1).context("decode scope_meta visibility")?;
-            let created_at: String = r.try_get(2).context("decode scope_meta created_at")?;
-            let modified_at: String = r.try_get(3).context("decode scope_meta modified_at")?;
+            let note: Option<String> = r.try_get(2).context("decode scope_meta note")?;
+            let created_at: String = r.try_get(3).context("decode scope_meta created_at")?;
+            let modified_at: String = r.try_get(4).context("decode scope_meta modified_at")?;
             // CHECK 约束保证取值合法；此处失败即库被绕过直写——明确报错
             let visibility = Visibility::parse(&visibility)
                 .map_err(|e| anyhow::anyhow!("scope_meta 行 ({scope}) 档位非法：{e}"))?;
             out.push(ScopeMetaRow {
                 scope,
                 visibility,
+                note,
                 created_at,
                 modified_at,
             });
@@ -4127,17 +4134,24 @@ impl StoreBackend for PgStore {
     /// 档位行 UPSERT（M48）：同 `scope` 覆盖 visibility；`created_at`
     /// 首插定、`modified_at` 每写刷新（`upsert_team_member` 同先例）。
     /// 天花板校验不在 DAO（serve 写入面收口，spec §4 三收口点）。
-    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()> {
+    async fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: Visibility,
+        note: Option<&str>,
+    ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         sqlx::query(
-            "INSERT INTO scope_meta (scope, visibility, created_at, modified_at)
-             VALUES ($1, $2, $3, $3)
+            "INSERT INTO scope_meta (scope, visibility, note, created_at, modified_at)
+             VALUES ($1, $2, $3, $4, $4)
              ON CONFLICT (scope) DO UPDATE SET
                visibility = excluded.visibility,
+               note = excluded.note,
                modified_at = excluded.modified_at",
         )
         .bind(scope)
         .bind(visibility.as_str())
+        .bind(note)
         .bind(&now)
         .execute(&self.pool)
         .await
@@ -4175,7 +4189,7 @@ impl StoreBackend for PgStore {
         token_hash: &str,
     ) -> anyhow::Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT u.username, u.is_admin, u.created_at, u.disabled_at
+            "SELECT u.username, u.is_admin, u.display_name, u.email, u.created_at, u.disabled_at
                FROM user_tokens t JOIN users u ON u.username = t.username
               WHERE t.token_hash = $1 AND u.disabled_at IS NULL
                 AND (t.expires_at IS NULL OR t.expires_at > $2)",
@@ -4191,7 +4205,7 @@ impl StoreBackend for PgStore {
     /// 单个用户精确读（管理面前置查询）。
     async fn get_user(&self, username: &str) -> anyhow::Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT username, is_admin, created_at, disabled_at FROM users WHERE username = $1",
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users WHERE username = $1",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -4204,7 +4218,7 @@ impl StoreBackend for PgStore {
     /// SQLite BINARY 序跨后端同形）。
     async fn list_users(&self) -> anyhow::Result<Vec<UserRecord>> {
         let rows = sqlx::query(
-            "SELECT username, is_admin, created_at, disabled_at FROM users \
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users \
              ORDER BY username COLLATE \"C\" ASC",
         )
         .fetch_all(&self.pool)
@@ -4397,6 +4411,29 @@ impl StoreBackend for PgStore {
         .execute(&self.pool)
         .await
         .context("set user admin guarded by last-admin lock")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// 用户档案更新（v24）：逐字段独立（None = 不改；Some("") = 清空——
+    /// COALESCE 形态）；行不存在 → Ok(false)（set_user_admin 同款）。
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE users SET
+               display_name = COALESCE($2, display_name),
+               email = COALESCE($3, email)
+             WHERE username = $1",
+        )
+        .bind(username)
+        .bind(display_name)
+        .bind(email)
+        .execute(&self.pool)
+        .await
+        .context("update user profile")?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -11364,10 +11401,10 @@ mod dual_tests {
             b.upsert_team_member("team:alpha", "alice", Role::Admin)
                 .await
                 .unwrap(); // UPSERT：同 (team,user) 覆盖 role
-            b.upsert_scope_meta("project:beta", Visibility::Internal)
+            b.upsert_scope_meta("project:beta", Visibility::Internal, None)
                 .await
                 .unwrap();
-            b.upsert_scope_meta("team:alpha", Visibility::Private)
+            b.upsert_scope_meta("team:alpha", Visibility::Private, None)
                 .await
                 .unwrap();
 
@@ -11552,7 +11589,7 @@ mod dual_tests {
             b.upsert_team_member("team:eng", "bob", Role::Reader)
                 .await
                 .unwrap();
-            b.upsert_scope_meta("project:x", Visibility::Private)
+            b.upsert_scope_meta("project:x", Visibility::Private, None)
                 .await
                 .unwrap();
             b.set_acl("project:x", "carol", Role::Reader).await.unwrap();
@@ -11662,7 +11699,7 @@ mod dual_tests {
             b.upsert_team_member("team:foo_bar", "bob", Role::Reader)
                 .await
                 .unwrap();
-            b.upsert_scope_meta("team:fooXbar", Visibility::Private)
+            b.upsert_scope_meta("team:fooXbar", Visibility::Private, None)
                 .await
                 .unwrap();
 
@@ -14157,7 +14194,7 @@ mod dual_tests {
         s2.upsert_team_member("team:heal", "alice", Role::Admin)
             .await
             .unwrap();
-        s2.upsert_scope_meta("team:heal", Visibility::Internal)
+        s2.upsert_scope_meta("team:heal", Visibility::Internal, None)
             .await
             .unwrap();
         let members = s2.list_team_members().await.unwrap();

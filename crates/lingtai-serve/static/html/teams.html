@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh" data-bs-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>团队·项目 · 灵台</title>
+<link rel="stylesheet" href="/static/css/app.css">
+<script>
+  // 双主题跟随系统（首屏前同步避免闪烁；用户偏好由 common.js 应用）
+  document.documentElement.dataset.bsTheme =
+    matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+</script>
+</head>
+<body>
+<!-- Layout（Sider/Header/面包屑/页头）由 common.js init() 注入 -->
+<script type="module" src="/static/js/teams.js"></script>
+</body>
+</html>

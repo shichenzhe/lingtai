@@ -215,11 +215,13 @@ CREATE TABLE IF NOT EXISTS gen_cache (
 /// 按需重建，README 迁移 runbook）。`IF NOT EXISTS` 幂等。
 const MIGRATE_V8: &str = "
 CREATE TABLE IF NOT EXISTS users (
-  username    TEXT PRIMARY KEY,
-  token_hash  TEXT NOT NULL UNIQUE,
-  is_admin    BOOLEAN NOT NULL,
-  created_at  TEXT NOT NULL,
-  disabled_at TEXT
+  username     TEXT PRIMARY KEY,
+  token_hash   TEXT NOT NULL UNIQUE,
+  is_admin     BOOLEAN NOT NULL,
+  display_name TEXT,
+  email        TEXT,
+  created_at   TEXT NOT NULL,
+  disabled_at  TEXT
 );
 ";
 
@@ -408,6 +410,7 @@ CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(\"user\");
 CREATE TABLE IF NOT EXISTS scope_meta (
   scope       TEXT PRIMARY KEY,
   visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+  note        TEXT,
   created_at  TEXT NOT NULL,
   modified_at TEXT NOT NULL
 );
@@ -3126,7 +3129,7 @@ impl SqliteStore {
     pub(crate) fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT scope, visibility, created_at, modified_at FROM scope_meta \
+            "SELECT scope, visibility, note, created_at, modified_at FROM scope_meta \
              ORDER BY scope ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -3134,27 +3137,30 @@ impl SqliteStore {
             Ok(ScopeMetaRow {
                 scope: r.get(0)?,
                 visibility: Visibility::parse(&visibility).map_err(|e| from_sql_conv(1, e))?,
-                created_at: r.get(2)?,
-                modified_at: r.get(3)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+                modified_at: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 档位行 UPSERT。
+    /// 档位行 UPSERT（visibility + note 全行覆盖）。
     pub(crate) fn upsert_scope_meta(
         &self,
         scope: &str,
         visibility: Visibility,
+        note: Option<&str>,
     ) -> anyhow::Result<()> {
         let conn = self.inner.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO scope_meta (scope, visibility, created_at, modified_at)
-             VALUES (?1, ?2, ?3, ?3)
+            "INSERT INTO scope_meta (scope, visibility, note, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(scope) DO UPDATE SET
                visibility = excluded.visibility,
+               note = excluded.note,
                modified_at = excluded.modified_at",
-            params![scope, visibility.as_str(), now_rfc3339()],
+            params![scope, visibility.as_str(), note, now_rfc3339()],
         )?;
         Ok(())
     }
@@ -3174,8 +3180,10 @@ impl SqliteStore {
         Ok(UserRecord {
             username: r.get(0)?,
             is_admin: r.get(1)?,
-            created_at: r.get(2)?,
-            disabled_at: r.get(3)?,
+            display_name: r.get(2)?,
+            email: r.get(3)?,
+            created_at: r.get(4)?,
+            disabled_at: r.get(5)?,
         })
     }
 
@@ -3206,7 +3214,7 @@ impl SqliteStore {
     ) -> anyhow::Result<Option<UserRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT u.username, u.is_admin, u.created_at, u.disabled_at
+            "SELECT u.username, u.is_admin, u.display_name, u.email, u.created_at, u.disabled_at
                FROM user_tokens t JOIN users u ON u.username = t.username
               WHERE t.token_hash = ?1 AND u.disabled_at IS NULL
                 AND (t.expires_at IS NULL OR t.expires_at > ?2)",
@@ -3222,7 +3230,7 @@ impl SqliteStore {
     pub(crate) fn get_user(&self, username: &str) -> anyhow::Result<Option<UserRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT username, is_admin, created_at, disabled_at FROM users WHERE username = ?1",
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users WHERE username = ?1",
         )?;
         let mut rows = stmt.query_map(params![username], Self::row_to_user)?;
         match rows.next() {
@@ -3235,10 +3243,29 @@ impl SqliteStore {
     pub(crate) fn list_users(&self) -> anyhow::Result<Vec<UserRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT username, is_admin, created_at, disabled_at FROM users ORDER BY username ASC",
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users ORDER BY username ASC",
         )?;
         let rows = stmt.query_map([], Self::row_to_user)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 用户档案更新（v24）：逐字段独立（None = 不改；Some("") = 清空）；
+    /// 返回是否有行（行不存在 Ok(false)，set_user_admin 同款）。
+    pub(crate) fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE users SET
+               display_name = COALESCE(?2, display_name),
+               email = COALESCE(?3, email)
+             WHERE username = ?1",
+            params![username, display_name, email],
+        )?;
+        Ok(n > 0)
     }
 
     /// 建用户 + 首枚令牌（v16 起 token 面在 user_tokens；username 主键 /
@@ -6074,10 +6101,16 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_scope_meta()).await
     }
 
-    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()> {
+    async fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: Visibility,
+        note: Option<&str>,
+    ) -> anyhow::Result<()> {
         let store = self.clone();
         let scope = scope.to_string();
-        on_blocking_pool(move || store.upsert_scope_meta(&scope, visibility)).await
+        let note = note.map(str::to_string);
+        on_blocking_pool(move || store.upsert_scope_meta(&scope, visibility, note.as_deref())).await
     }
 
     async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
@@ -6172,6 +6205,22 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let username = username.to_string();
         on_blocking_pool(move || store.set_user_admin(&username, is_admin)).await
+    }
+
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let username = username.to_string();
+        let display_name = display_name.map(str::to_string);
+        let email = email.map(str::to_string);
+        on_blocking_pool(move || {
+            store.update_user_profile(&username, display_name.as_deref(), email.as_deref())
+        })
+        .await
     }
 
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
@@ -9635,10 +9684,10 @@ mod tests {
         assert_ne!(rows[1].created_at, rows[1].modified_at); // 首插定 vs 每写刷新
         lt.delete_team_member("team:eng", "ghost").await.unwrap(); // 幂等空转
         // 档位 UPSERT 覆盖 + 删除（回缺省）
-        lt.upsert_scope_meta("team:eng", Visibility::Private)
+        lt.upsert_scope_meta("team:eng", Visibility::Private, None)
             .await
             .unwrap();
-        lt.upsert_scope_meta("team:eng", Visibility::Internal)
+        lt.upsert_scope_meta("team:eng", Visibility::Internal, None)
             .await
             .unwrap();
         assert_eq!(
@@ -9648,7 +9697,7 @@ mod tests {
         lt.delete_scope_meta("team:eng").await.unwrap();
         assert!(lt.list_scope_meta().await.unwrap().is_empty());
         // 自愈：DROP 后重开补建空表
-        lt.upsert_scope_meta("project:x", Visibility::Private)
+        lt.upsert_scope_meta("project:x", Visibility::Private, None)
             .await
             .unwrap();
         drop(lt);

@@ -493,8 +493,9 @@ async fn authorize_redirects_to_login_when_anonymous() {
 
 // ---- 7. login next 往返 ----
 
-/// GET /login?next=… → 表单含 hidden next；POST /login 合法凭证 + next →
-/// 302 该 next 值（非 `/`）。
+/// GET /login?next=… → 303 `/app/login?next=…`（透传白名单值）；静态页
+/// 含 hidden next 域；POST /login 合法凭证 + next → 302 该 next 值（非
+/// `/`）。
 #[tokio::test]
 async fn login_next_roundtrip() {
     let fxt = oauth_fixture();
@@ -511,13 +512,22 @@ async fn login_next_roundtrip() {
         ])
     );
 
-    // GET 表单页：hidden next 域在场
+    // GET /login：303 分流落静态页，next 白名单值编码透传
     let resp = get(
         &fxt.app,
         &format!("/login?{}", qs(&[("next", next.as_str())])),
         &[],
     )
     .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "GET /login 303 静态页"
+    );
+    let loc = location(&resp);
+    assert!(loc.starts_with("/app/login?next="), "next 透传：{loc}");
+    // 静态页 hidden next 域在场（值由页面 JS 从查询串回填）
+    let resp = get(&fxt.app, "/app/login", &[]).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp).await;
     assert!(body.contains("name=\"next\""), "表单应含 hidden next 域");

@@ -9978,9 +9978,15 @@ mod hybrid_tests {
             &self,
             scope: &str,
             visibility: crate::backend::Visibility,
+            note: Option<&str>,
         ) -> anyhow::Result<()> {
-            crate::backend::StoreBackend::upsert_scope_meta(self.inner.as_ref(), scope, visibility)
-                .await
+            crate::backend::StoreBackend::upsert_scope_meta(
+                self.inner.as_ref(),
+                scope,
+                visibility,
+                note,
+            )
+            .await
         }
         async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await
@@ -10060,6 +10066,20 @@ mod hybrid_tests {
         async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool> {
             crate::backend::StoreBackend::set_user_admin(self.inner.as_ref(), username, is_admin)
                 .await
+        }
+        async fn update_user_profile(
+            &self,
+            username: &str,
+            display_name: Option<&str>,
+            email: Option<&str>,
+        ) -> anyhow::Result<bool> {
+            crate::backend::StoreBackend::update_user_profile(
+                self.inner.as_ref(),
+                username,
+                display_name,
+                email,
+            )
+            .await
         }
         async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
             crate::backend::StoreBackend::set_user_disabled(self.inner.as_ref(), username, disabled)

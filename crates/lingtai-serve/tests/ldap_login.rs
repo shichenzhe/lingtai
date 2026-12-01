@@ -89,6 +89,49 @@ fn form_headers() -> Vec<(String, String)> {
     )]
 }
 
+/// Location 头提取（303 改道断言用）。
+fn location_of(resp: &axum::http::Response<Body>) -> String {
+    resp.headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 百分号解码（auth.rs `urlencode` 逆运算——测试侧自持副本；非法序列
+/// 容错直通原字节）。
+fn pct_decode(s: &str) -> String {
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Location `/app/login?err=<编码文案>` 的 err 值解码（静态化改道后
+/// 拒绝文案的唯一载体）。
+fn err_of_location(loc: &str) -> String {
+    loc.split("err=").nth(1).map(pct_decode).unwrap_or_default()
+}
+
 /// 装配配置态 app（直绑形态配置 + 默认放行 Mock；测试侧共享 Arc 可
 /// script/recorded）。
 fn configured_app(dir: &Path) -> (axum::Router, Arc<lingtai_core::Lingtai>, Arc<MockVerifier>) {
@@ -499,115 +542,11 @@ const GOLDEN_LOGIN_PAGE: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>登录 · 灵台</title><style>
-:root { color-scheme: light dark; }
-:root {
-  --bg: #f6f7f9; --bg-raised: #ffffff; --bg-inset: #eceef2;
-  --fg: #1c2126; --fg-muted: #5b6470; --fg-faint: #8a92a0;
-  --border: #e2e5ea; --border-strong: #c8cdd6;
-  --accent: #4f46e5; --accent-hover: #4338ca; --accent-fg: #ffffff;
-  --accent-soft: rgba(79, 70, 229, .10);
-  --danger: #b42318; --danger-soft: rgba(180, 35, 24, .08);
-  --ok: #147a3d; --ok-soft: rgba(20, 122, 61, .08);
-  --radius: 8px; --radius-s: 5px;
-  --shadow: 0 1px 2px rgba(16, 20, 26, .05);
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #101318; --bg-raised: #181d24; --bg-inset: #0b0e12;
-    --fg: #e5e9ef; --fg-muted: #9aa4b2; --fg-faint: #69727f;
-    --border: #272d37; --border-strong: #3b4350;
-    --accent: #8b95f8; --accent-hover: #a1aaf9; --accent-fg: #12141c;
-    --accent-soft: rgba(139, 149, 248, .16);
-    --danger: #f5736a; --danger-soft: rgba(245, 115, 106, .10);
-    --ok: #4cc38a; --ok-soft: rgba(76, 195, 138, .10);
-    --shadow: none;
-  }
-}
-html { background: var(--bg); }
-body { font: 15px/1.65 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: var(--bg); color: var(--fg); }
-a { color: var(--accent); }
-a:hover { color: var(--accent-hover); }
-h1 { font-size: 1.45rem; line-height: 1.3; margin: 0 0 1.1rem; letter-spacing: -.01em; }
-h2 { font-size: 1.13rem; margin: 2.2rem 0 .7rem; }
-h3 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
-/* 顶栏：sticky、raised 背景 + 底边框；品牌居左、管理链接靠右分组 */
-.site-header { position: sticky; top: 0; z-index: 20; background: var(--bg-raised); border-block-end: 1px solid var(--border); }
-nav.top { display: flex; align-items: center; flex-wrap: wrap; gap: .15rem; max-width: 76rem; margin: 0 auto; padding: .55rem 1rem; font-size: .875rem; }
-nav.top a { color: var(--fg-muted); text-decoration: none; padding: .35rem .6rem; border-radius: var(--radius-s); white-space: nowrap; }
-nav.top a:hover { color: var(--fg); background: var(--bg-inset); }
-nav.top a.brand { color: var(--fg); font-weight: 700; font-size: 1rem; margin-inline-end: .5rem; }
-nav.top a.brand::before { content: "◆"; color: var(--accent); font-size: .75em; margin-inline-end: .45rem; vertical-align: 1px; }
-nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; padding-inline-start: .75rem; border-inline-start: 1px solid var(--border); }
-/* 当前页高亮（body.page-X 纯 CSS 匹配，零 JS）。属性选择器统一单引号：
-   双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
-body.page-home nav.top a[href='/']:not(.brand),
-body.page-review nav.top a[href='/review'],
-body.page-stats nav.top a[href='/stats'],
-body.page-acl nav.top a[href='/acl'],
-body.page-users nav.top a[href='/users'],
-body.page-tokens nav.top a[href='/users'],
-body.page-project-team nav.top a[href='/project-team'],
-body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
-/* 主区：阅读页适中行宽，数据密集页宽容器（main.wide） */
-main { display: block; max-width: 52rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
-main.wide { max-width: 76rem; }
-/* 表单与控件 */
-form { display: flex; gap: .5rem; margin: 1rem 0 1.5rem; }
-input, textarea, select { font: inherit; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding: .45rem .65rem; }
-input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
-input[name=q], input[name=seed] { flex: 1; padding: .55rem .75rem; }
-form.edit { display: grid; gap: .7rem; align-items: start; max-width: 32rem; }
-form.edit button { justify-self: start; }
-form.edit label { display: grid; gap: .3rem; font-size: .875rem; color: var(--fg-muted); }
-form.edit input, form.edit textarea { width: 100%; box-sizing: border-box; padding: .5rem .65rem; }
-form.inline { display: inline-flex; margin: 0; }
-/* 按钮三级：默认次级 / primary 主操作 / danger 破坏性 */
-button { font: inherit; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding: .45rem .9rem; cursor: pointer; }
-button:hover { background: var(--bg-inset); }
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
-button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-button.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: transparent; }
-button.danger:hover { background: var(--danger-soft); }
-/* 状态横幅：左粗边 + 淡底 */
-p.error { margin: 1rem 0; padding: .6rem .8rem; border-radius: var(--radius-s); border-inline-start: 3px solid var(--danger); background: var(--danger-soft); }
-p.ok-token { margin: 1rem 0; padding: .6rem .8rem; border-radius: var(--radius-s); border-inline-start: 3px solid var(--ok); background: var(--ok-soft); }
-p.ok-token code { word-break: break-all; }
-/* 检索结果：卡片化 */
-.hits { list-style: none; padding: 0; margin: 1rem 0; display: grid; gap: .6rem; }
-.hits li { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem 1rem; box-shadow: var(--shadow); transition: border-color .15s ease; }
-.hits li:hover { border-color: var(--border-strong); }
-.hits a.title { font-weight: 600; text-decoration: none; color: var(--fg); }
-.hits a.title:hover { color: var(--accent); }
-.meta { color: var(--fg-muted); font-size: .85rem; display: block; }
-.snippet { margin: .3rem 0 0; }
-/* 表格：去全边框网格，表头底边框 + 行分隔线 + 行 hover；
-   首行 th = 列头（底边框加重），非首行 th = 键值列（定宽弱化） */
-table.fields { border-collapse: collapse; margin: 1rem 0; width: 100%; }
-table.fields th, table.fields td { padding: .45rem .65rem; text-align: left; vertical-align: top; border-block-end: 1px solid var(--border); }
-table.fields tr:first-child th { color: var(--fg-muted); font-weight: 600; border-block-end: 2px solid var(--border-strong); }
-table.fields tr:not(:first-child) th { width: 8rem; color: var(--fg-muted); font-weight: 500; white-space: nowrap; }
-table.fields tr:hover td { background: var(--bg-inset); }
-/* 代码 */
-code { font-family: var(--mono); font-size: .875em; background: var(--bg-inset); border-radius: 4px; padding: .1em .35em; }
-pre.body { white-space: pre-wrap; margin: 1rem 0; background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius); padding: .8rem .9rem; font-family: var(--mono); font-size: .85rem; line-height: 1.55; }
-pre.body code { background: none; padding: 0; }
-/* SVG 图谱：种子节点 accent 描边 + 悬停高亮（着色本体走 currentColor；
-   属性选择器单引号，避开测试对 data-hop 属性计数的 contains 断言） */
-svg .nodes g[data-hop='0'] rect { stroke: var(--accent); }
-svg .nodes g:hover rect { stroke: var(--accent); }
-/* 小屏退化：容器全宽、管理分组换行去分隔线 */
-@media (max-width: 50rem) {
-  main, main.wide { max-width: none; }
-  nav.top { padding: .5rem .75rem; }
-  nav.top .admin { margin-inline-start: 0; border-inline-start: 0; padding-inline-start: 0; }
-}
-</style>
+<title>登录 · 灵台</title>
+<link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/review">审核队列</a><a href="/stats">统计</a></nav></header>
+<header class="site-header"><nav class="top"><a class="brand" href="/app/search">灵台</a><a href="/app/search">搜索</a><a href="/app/memories">记忆</a><a href="/app/transcripts">会话</a><a href="/app/review">审核队列</a><a href="/app/handoffs">交接单</a><a href="/app/stats">统计</a></nav></header>
 <main>
 <h1>登录 · 灵台</h1>
 <p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>
@@ -627,9 +566,10 @@ svg .nodes g:hover rect { stroke: var(--accent); }
 
 /// ldap 配置态：GET /login 渲染表单（零 JS 纯 form）；POST 正确凭证 →
 /// 302 `/` + Set-Cookie（HttpOnly/SameSite=Lax/Path=/；label="web" 入
-/// 令牌行与审计）；cookie 即刻过认证；错凭证 → 401 页含错误消息且
-/// **不含所呈密码**（不回填）；未配置态带有效凭证 POST → 404（与
-/// /api/auth/login 同口径）。
+/// 令牌行与审计）；cookie 即刻过认证；GET /login 已配置态 303 分流落
+/// 静态页；错凭证 → 303 `/app/login?err=` 文案流（**不含所呈密码**，
+/// 不回填）；未配置态带有效凭证 POST → 404（与 /api/auth/login 同
+/// 口径）。
 #[tokio::test]
 async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     let dir = DataDir::new();
@@ -638,8 +578,23 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     let (app, lt, mock) = configured_app(dir.path());
     let _made = create_user_token(&app, BOOTSTRAP, "zoe").await;
 
-    // GET：表单在位（method/action/两输入位/密码型输入；无脚本）
+    // GET：已配置态 303 分流落静态登录页（2026-12-01 静态化；无 next
+    // 直落 /app/login 裸路径）
     let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "GET /login 303 静态页"
+    );
+    assert_eq!(
+        location_of(&resp),
+        "/app/login",
+        "Location 裸路径（无 next）"
+    );
+
+    // 静态页表单在位（method/action/两输入位/密码型输入；提交零 JS——
+    // 原生 form POST /login，页面 JS 只做 err/next 渲染层）
+    let resp = req(&app, "GET", "/app/login", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let html = body_string(resp).await;
     assert!(html.contains("<form"), "表单在位：{html:.200}");
@@ -649,7 +604,6 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "username/password 输入位在位"
     );
     assert!(html.contains("type=\"password\""), "密码位遮蔽");
-    assert!(!html.contains("<script"), "零 JS 铁则");
 
     // POST 正确凭证：302 / + Set-Cookie；cookie 通道即刻可用
     let resp = req(
@@ -687,7 +641,11 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道即刻过认证");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "cookie 通道即刻过认证（首页 303 = 落静态前端入口）"
+    );
 
     // label="web"：令牌行第二枚 + token_issued 审计 payload
     let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "zoe")
@@ -704,7 +662,8 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     .unwrap();
     assert_eq!(events.last().unwrap().payload["label"], "web");
 
-    // 错凭证：401 页含错误消息、不含所呈密码、表单重渲染在位
+    // 错凭证：303 err 流——拒绝文案经 Location 查询参数承载（横幅由
+    // 静态页 JS 渲染）；Location 不含所呈密码（不回填）
     mock.script(Err(LdapError::InvalidCredentials));
     let resp = req(
         &app,
@@ -714,15 +673,15 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "username=zoe&password=pw-wrong-9",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "凭据错 401");
-    let html = body_string(resp).await;
-    assert!(html.contains("登录失败"), "错误横幅在位：{html:.200}");
-    assert!(!html.contains("pw-wrong-9"), "所呈密码不得出现在页面");
-    assert!(
-        html.contains("name=\"password\"") && html.contains("action=\"/login\""),
-        "失败重渲染表单在位（不回填）"
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "凭据错 303 落静态页");
+    let loc = location_of(&resp);
+    assert!(loc.starts_with("/app/login?err="), "err 流：{loc}");
+    assert_eq!(
+        err_of_location(&loc),
+        "用户名或密码错误",
+        "拒绝文案编码在位"
     );
-    assert!(!html.contains("value=\"pw-wrong-9\""), "不回填密码");
+    assert!(!loc.contains("pw-wrong-9"), "所呈密码不得出现在 Location");
 
     // 未配置态：带有效凭证 POST /login → 404（中间件放行 bootstrap 凭证
     // → handler NotConfigured → 404，与 /api/auth/login 同口径）
@@ -806,7 +765,11 @@ async fn login_form_flow_cookie_secure_appends_secure_flag() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道即刻过认证");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "cookie 通道即刻过认证（首页 303 = 落静态前端入口）"
+    );
 }
 
 // ---- M54 Task 2：TTL 接线（`expires_in_secs` additive，R-M54-2）----
@@ -1097,10 +1060,11 @@ async fn assert_expiry_delta(
 }
 
 /// 终审 Minor-2 / T7-⑤：UI 表单失败三分支直测（REST 面已锁，此处补
-/// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）→
-/// 400、**Unreachable**（Mock 编程上游不可达）→ 503、**Disabled**
-/// （Mock 放行 + 预置禁用用户）→ 403。三臂各自带对应中文错误横幅，
-/// 页面一律**不含所呈密码**（不回填）；失败重渲染表单在位。
+/// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）/
+/// **Unreachable**（Mock 编程上游不可达）/**Disabled**（Mock 放行 +
+/// 预置禁用用户）。2026-12-01 静态化改道：三臂一律 303 `/app/login?err=
+/// <编码文案>`（拒绝语义由文案承载，状态码不外显）；Location 一律
+/// **不含所呈密码**（不回填）、上游细节只进日志不进文案。
 #[tokio::test]
 async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
     let dir = DataDir::new();
@@ -1117,8 +1081,8 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "预置禁用");
 
-    // 臂一 BadRequest：坏 username（大写不过白名单）→ 400 + 白名单横幅；
-    // 白名单先于 verify——不触 LDAP 外呼
+    // 臂一 BadRequest：坏 username（大写不过白名单）→ 303 err 流（文案
+    // 含「非法」）；白名单先于 verify——不触 LDAP 外呼
     let resp = req(
         &app,
         "POST",
@@ -1127,17 +1091,15 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
         "username=Alice&password=pw-arm1-hush",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "坏 username 400");
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("登录失败：") && html.contains("非法"),
-        "白名单错误横幅在位：{html:.200}"
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "坏 username 303 err 流"
     );
-    assert!(!html.contains("pw-arm1-hush"), "所呈密码不得出现在页面");
-    assert!(
-        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
-        "失败重渲染表单在位（不回填）"
-    );
+    let loc = location_of(&resp);
+    assert!(loc.starts_with("/app/login?err="), "err 流：{loc}");
+    assert!(err_of_location(&loc).contains("非法"), "白名单文案编码在位");
+    assert!(!loc.contains("pw-arm1-hush"), "所呈密码不得出现在 Location");
     assert!(
         mock.recorded().is_empty(),
         "白名单先于 verify：不触 LDAP：{:?}",
@@ -1157,16 +1119,16 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
         "username=guard&password=pw-arm2-hush",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "上游错 503");
-    let html = body_string(resp).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "上游错 303 err 流");
+    let loc = location_of(&resp);
     assert!(
-        html.contains("登录暂不可用（上游不可达）"),
-        "503 通用横幅在位：{html:.200}"
+        err_of_location(&loc).contains("登录暂不可用"),
+        "通用文案编码在位：{loc}"
     );
-    assert!(!html.contains("pw-arm2-hush"), "所呈密码不得出现在页面");
+    assert!(!loc.contains("pw-arm2-hush"), "所呈密码不得出现在 Location");
     assert!(
-        !html.contains("secret-arm2") && !html.contains("connection refused"),
-        "上游细节不外泄：{html:.200}"
+        !loc.contains("secret-arm2") && !loc.contains("connection%20refused"),
+        "上游细节不外泄：{loc}"
     );
 
     // 臂三 Disabled：Mock 放行（脚本耗尽恒 Ok）+ 用户已禁用 → 403 +
@@ -1179,15 +1141,12 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
         "username=guard&password=pw-arm3-hush",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "禁用拒登 403");
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("账号已被禁用，请联系管理员"),
-        "禁用横幅在位：{html:.200}"
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "禁用拒登 303 err 流");
+    let loc = location_of(&resp);
+    assert_eq!(
+        err_of_location(&loc),
+        "账号已被禁用，请联系管理员",
+        "禁用文案编码在位"
     );
-    assert!(!html.contains("pw-arm3-hush"), "所呈密码不得出现在页面");
-    assert!(
-        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
-        "失败重渲染表单在位（不回填）"
-    );
+    assert!(!loc.contains("pw-arm3-hush"), "所呈密码不得出现在 Location");
 }

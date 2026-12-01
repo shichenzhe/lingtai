@@ -97,10 +97,13 @@ pub struct TeamMemberRow {
 
 /// scope_meta 行(M48,spec §1):共享 scope 根档位——库开放度。
 /// `scope` 为两段根 `team:<name>` / `project:<slug>`(personal:* 拒绝)。
+/// `note`(v23):备注——项目/团队 scope 的人读说明(管理面维护,治理
+/// 语义不参与;NULL = 无备注)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeMetaRow {
     pub scope: String,
     pub visibility: Visibility,
+    pub note: Option<String>,
     pub created_at: String,
     pub modified_at: String,
 }
@@ -619,6 +622,10 @@ pub struct UserRecord {
     pub username: String,
     /// 全局超管（旁路一切 scope ACL；与 scope_acl 的范围授权两层正交）。
     pub is_admin: bool,
+    /// 姓名（v24，管理面人读档案；None = 未设——认证/授权语义不参与）。
+    pub display_name: Option<String>,
+    /// 邮箱（v24，管理面人读档案；None = 未设——通知外发等消费面递延）。
+    pub email: Option<String>,
     /// RFC3339 创建时间。
     pub created_at: String,
     /// RFC3339 软禁用时间（None = 启用中；禁用即认证失效）。
@@ -2169,9 +2176,15 @@ pub trait StoreBackend: Send + Sync {
     /// scope_meta 全量(M48):档位快照 + 管理面清单共用;scope 升序。
     async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>>;
 
-    /// 档位行 UPSERT(M48):同 scope 覆盖 visibility。天花板校验在 serve
-    /// 写入面收口(spec §4 三收口点),DAO 不判。
-    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()>;
+    /// 档位行 UPSERT(M48):同 scope 覆盖 visibility + note(v23 全行覆盖
+    /// ——serve 面保留语义由 handler 读旧行补值实现)。天花板校验在
+    /// serve 写入面收口(spec §4 三收口点),DAO 不判。
+    async fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: Visibility,
+        note: Option<&str>,
+    ) -> anyhow::Result<()>;
 
     /// 删档位行 = 回缺省 internal;行不存在 → Ok 空转(幂等)。
     async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()>;
@@ -2312,6 +2325,18 @@ pub trait StoreBackend: Send + Sync {
     /// 返回是否生效（false = 锁死拒绝或行不存在，调用方以前置
     /// [`StoreBackend::get_user`] 区分 404 与 409）。
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool>;
+
+    /// 用户档案更新（v24）：`display_name` / `email` 逐字段独立——
+    /// `None` = 不改；`Some("")` = 清空；`Some(v)` = 设值。行不存在 →
+    /// `Ok(false)`（[`Self::set_user_admin`] 同款 bool；REST 404 由调用
+    /// 方前置 get_user 收口）。档案是人读元数据：认证/授权/审计语义均
+    /// 不参与。
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool>;
 
     /// 软禁用/启用（`disabled=true` 落当前时间戳；false 置 NULL）；用户
     /// 不存在 → `CoreError::NotFound`。**最后超管锁死保护**：disable 走

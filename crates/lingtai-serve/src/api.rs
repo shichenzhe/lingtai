@@ -2223,7 +2223,8 @@ async fn add_transcript(
 const TRANSCRIPT_MAX_CHARS: usize = 24_000;
 
 /// `?max_chars=` 归一：缺省 24000，域 [1, 24000]（0 → 1、越顶 → 24000）。
-fn clamp_transcript_max_chars(raw: Option<usize>) -> usize {
+/// UI transcript 下钻页同款消费（pub(crate)，行为零变化）。
+pub(crate) fn clamp_transcript_max_chars(raw: Option<usize>) -> usize {
     raw.unwrap_or(TRANSCRIPT_MAX_CHARS)
         .clamp(1, TRANSCRIPT_MAX_CHARS)
 }
@@ -2327,8 +2328,9 @@ fn transcript_not_found(id: &str) -> Response {
 /// additive 例外（交接通道的判权原语——行 id 径与指针径同款消费）。
 /// store 查询失败（Err）→ warn + false：**按不放行处理**——安全面开孔
 /// 从窄，故障态宁可拒绝合法请求也不放行越权读（404 与无行同文案，不
-/// 泄漏故障成因）。
-async fn handoff_grants_transcript(
+/// 泄漏故障成因）。2026-11-30 起 UI transcript 下钻页同款消费
+/// （pub(crate) 放开，行为零变化）。
+pub(crate) async fn handoff_grants_transcript(
     st: &Arc<AppState>,
     me: &str,
     row_owner: &str,
@@ -2575,7 +2577,7 @@ fn handoff_not_found(id: &str) -> Response {
 
 /// 详情 `declined` additive 键的事件 kind（M46）：Task 4 状态机端点
 /// 拒收时落库（本 task 只读回查——事件未落 → 响应键 null）。
-const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
+pub(crate) const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
 
 /// `handoff.declined` 回查窗口（[`StoreBackend::list_events_by_kind`]
 /// 限窗，新→旧扫描）：store 无按 payload.id 的窄查询，加一个需动两
@@ -2588,7 +2590,7 @@ const HANDOFF_DECLINED_SCAN: u32 = 200;
 /// （`at DESC, id ASC`），首个 `payload.id == 单 id` 的事件（各单只看
 /// 自己的；kind 不同 / payload.id 不同的事件不入）。payload 缺 reason
 /// 键的历史事件按缺键容忍（reason → null）。
-async fn handoff_declined(
+pub(crate) async fn handoff_declined(
     st: &Arc<AppState>,
     id: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
@@ -2818,10 +2820,10 @@ async fn handoff_detail(
 /// 标识不含快照内容（note/docs/memory_snapshots 不进事件）；declined 的
 /// kind 常量沿用详情回查处的 [`HANDOFF_DECLINED_EVENT`]（同一字面量）。
 const HANDOFF_EVENT_CREATED: &str = "handoff.created";
-const HANDOFF_EVENT_ACCEPTED: &str = "handoff.accepted";
-const HANDOFF_EVENT_DONE: &str = "handoff.done";
-const HANDOFF_EVENT_CANCELLED: &str = "handoff.cancelled";
-const HANDOFF_EVENT_REDIRECTED: &str = "handoff.redirected";
+pub(crate) const HANDOFF_EVENT_ACCEPTED: &str = "handoff.accepted";
+pub(crate) const HANDOFF_EVENT_DONE: &str = "handoff.done";
+pub(crate) const HANDOFF_EVENT_CANCELLED: &str = "handoff.cancelled";
+pub(crate) const HANDOFF_EVENT_REDIRECTED: &str = "handoff.redirected";
 
 /// 409（动作面状态机冲突）：**手动构造**，不走 [`error_response`] 的
 /// `CoreError::Invalid`→400 通用表——动作端点的 Invalid 语义是"与当前
@@ -2861,7 +2863,7 @@ fn handoff_action_store_err(id: &str, e: anyhow::Error) -> Response {
 /// 存在性不泄露）+ actor（R-M9-5 口径：有身份 `human:<user>`，信任态
 /// `x-lingtai-actor` 头 / `human:anonymous`——[`user_mgmt_actor`]）。
 /// 返回（行, me, is_super, actor）或已成形错误响应。
-async fn handoff_action_ctx(
+pub(crate) async fn handoff_action_ctx(
     st: &Arc<AppState>,
     auth: &Option<Extension<AuthContext>>,
     headers: &HeaderMap,
@@ -2886,7 +2888,7 @@ async fn handoff_action_ctx(
 /// handoff.* 审计事件落库（失败仅 warn 不阻断——[`audit_user_event`] 同
 /// 款审计旁路：store 主写已提交，事件可回补；唯一例外 decline——事件是
 /// 其全部写面，见 [`handoff_decline`] 内注）。
-async fn audit_handoff_event(
+pub(crate) async fn audit_handoff_event(
     st: &Arc<AppState>,
     kind: &str,
     actor: &str,
@@ -2904,7 +2906,7 @@ async fn audit_handoff_event(
 
 /// handoff 动作公共 payload 键：标识三件套（id/from_user/to_user）——
 /// redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
-fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
+pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
     serde_json::json!({
         "id": rec.id,
         "from_user": rec.from_user,
@@ -4544,6 +4546,8 @@ fn ceiling_too_open(violations: &[(String, String)]) -> Response {
 struct ScopeMetaDto {
     scope: String,
     visibility: &'static str,
+    /// v23（2026-12-01）：scope 备注（项目/团队人读说明；NULL = 无）。
+    note: Option<String>,
 }
 
 /// GET /api/scope-meta：全量档位行（scope 升序，DAO 同序直传——
@@ -4562,6 +4566,7 @@ async fn scope_meta_list(
                 .map(|r| ScopeMetaDto {
                     scope: r.scope.clone(),
                     visibility: r.visibility.as_str(),
+                    note: r.note.clone(),
                 })
                 .collect();
             (StatusCode::OK, Json(dtos)).into_response()
@@ -4577,6 +4582,9 @@ async fn scope_meta_list(
 #[derive(Deserialize)]
 struct PutScopeMetaRequest {
     visibility: String,
+    /// v23：备注——缺省（键不在）= 保留旧值；显式传串（含空串）= 覆盖。
+    #[serde(default)]
+    note: Option<String>,
 }
 
 async fn scope_meta_put(
@@ -4612,7 +4620,25 @@ async fn scope_meta_put(
         Ok(_) => {}
         Err(e) => return error_response(e),
     }
-    match st.lt.store.upsert_scope_meta(&s, v).await {
+    // v23 note 保留语义：键不在（None）→ 沿用旧行备注（旧 UI / 旧脚本
+    // 只调档不丢备注）；显式 Some（含空串）→ 覆盖。旧值读 list 全量过
+    // 滤（档位表行数 = 治理域规模，量级可忽略）。
+    let note_owned = match &req.note {
+        Some(n) => Some(n.clone()),
+        None => st
+            .lt
+            .store
+            .list_scope_meta()
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| r.scope == s).and_then(|r| r.note)),
+    };
+    match st
+        .lt
+        .store
+        .upsert_scope_meta(&s, v, note_owned.as_deref())
+        .await
+    {
         Ok(()) => {
             // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
             let actor = user_mgmt_actor(&auth, &headers);
@@ -4626,7 +4652,11 @@ async fn scope_meta_put(
             .await;
             (
                 StatusCode::OK,
-                Json(serde_json::json!({ "scope": s, "visibility": v.as_str() })),
+                Json(serde_json::json!({
+                    "scope": s,
+                    "visibility": v.as_str(),
+                    "note": note_owned,
+                })),
             )
                 .into_response()
         }
@@ -4708,6 +4738,9 @@ pub(crate) const USER_EVENT_DELETED: &str = "user.deleted";
 /// M50 Task 5（spec §3）：角色变更审计——payload 含 username + is_admin
 /// （目标账号 + 变更后角色；仍无 token 面）。
 pub(crate) const USER_EVENT_ROLE_CHANGED: &str = "user.role_changed";
+/// v24（2026-12-01）：用户档案变更审计——payload 含 username +
+/// display_name/email（请求镜像；None = 未改字段，Some = 终值语义同 PATCH）。
+pub(crate) const USER_EVENT_PROFILE_UPDATED: &str = "user.profile_updated";
 /// M50 Task 6（spec §3）：令牌吊销审计——payload 含 username + id
 /// （定向吊销键；token 明文/hash 永不进事件）。
 pub(crate) const USER_EVENT_TOKEN_REVOKED: &str = "user.token_revoked";
@@ -4718,6 +4751,9 @@ pub(crate) const USER_EVENT_TOKEN_REVOKED: &str = "user.token_revoked";
 pub(crate) struct UserDto {
     username: String,
     is_admin: bool,
+    /// v24（2026-12-01）：姓名 / 邮箱（人读档案；None = 未设）。
+    display_name: Option<String>,
+    email: Option<String>,
     created_at: String,
     disabled_at: Option<String>,
 }
@@ -4727,6 +4763,8 @@ impl UserDto {
         Self {
             username: u.username.clone(),
             is_admin: u.is_admin,
+            display_name: u.display_name.clone(),
+            email: u.email.clone(),
             created_at: u.created_at.clone(),
             disabled_at: u.disabled_at.clone(),
         }
@@ -4745,6 +4783,10 @@ pub(crate) struct UserTokenDto {
 pub(crate) struct UserRoleDto {
     username: String,
     is_admin: bool,
+    /// v24：PATCH 响应回显档案终态（读回源行——多字段 PATCH 后各字段
+    /// 现值由服务端权威，不回显请求镜像）。
+    display_name: Option<String>,
+    email: Option<String>,
 }
 
 /// 令牌 wire 形态（M50，spec §3）：`{id, label, created_at}`——源
@@ -4889,6 +4931,11 @@ struct CreateUserRequest {
     username: String,
     #[serde(default)]
     is_admin: bool,
+    /// v24：建号可携档案（缺省未设；建号后编辑面可改）。
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 async fn users_create(
@@ -4936,6 +4983,17 @@ async fn users_create(
         .await
     {
         return error_response(e);
+    }
+    // v24：建号可携档案（可选步——失败仅响应该错，账号已建可编辑补档）
+    if req.display_name.is_some() || req.email.is_some() {
+        if let Err(e) = st
+            .lt
+            .store
+            .update_user_profile(&username, req.display_name.as_deref(), req.email.as_deref())
+            .await
+        {
+            return error_response(e);
+        }
     }
     let actor = user_mgmt_actor(&auth, &headers);
     audit_user_event(&st, USER_EVENT_CREATED, &actor, &username).await;
@@ -5066,8 +5124,16 @@ async fn users_delete(
 /// is_admin）；200 回 `{username, is_admin}`。UI 表单
 /// `/ui/users/{username}/set-admin` 同口径消费（Task 7）。
 #[derive(Deserialize)]
-struct SetAdminRequest {
+/// PATCH /api/users/{u} 请求（v24 扩展，**is_admin 必填语义零漂移**——
+/// 缺键 422 既有契约不动）；`display_name` / `email` 为 additive 可选：
+/// `None` = 不改、`Some("")` = 清空、`Some(v)` = 设值（v23 note 同款
+/// 语义）。UI 编辑面恒带 is_admin 现值。
+struct PatchUserRequest {
     is_admin: bool,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 async fn users_set_admin(
@@ -5075,7 +5141,7 @@ async fn users_set_admin(
     auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-    Json(req): Json<SetAdminRequest>,
+    Json(req): Json<PatchUserRequest>,
 ) -> Response {
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
@@ -5085,26 +5151,65 @@ async fn users_set_admin(
     if let Err(resp) = get_target_user(&st, &username).await {
         return resp;
     }
-    let applied = match st.lt.store.set_user_admin(&username, req.is_admin).await {
-        Ok(b) => b,
-        Err(e) => return error_response(e),
-    };
-    if !applied {
-        return last_admin_locked_response(&username);
+    // 角色步（必填语义零漂移；末超管锁死判定不变）
+    {
+        let applied = match st.lt.store.set_user_admin(&username, req.is_admin).await {
+            Ok(b) => b,
+            Err(e) => return error_response(e),
+        };
+        if !applied {
+            return last_admin_locked_response(&username);
+        }
+        let actor = user_mgmt_actor(&auth, &headers);
+        audit_user_event_payload(
+            &st,
+            USER_EVENT_ROLE_CHANGED,
+            &actor,
+            serde_json::json!({ "username": username, "is_admin": req.is_admin }),
+        )
+        .await;
     }
-    let actor = user_mgmt_actor(&auth, &headers);
-    audit_user_event_payload(
-        &st,
-        USER_EVENT_ROLE_CHANGED,
-        &actor,
-        serde_json::json!({ "username": username, "is_admin": req.is_admin }),
-    )
-    .await;
+    // 档案步（v24：display_name/email 逐字段独立——None 不改 / Some 覆盖）
+    if req.display_name.is_some() || req.email.is_some() {
+        if let Err(e) = st
+            .lt
+            .store
+            .update_user_profile(&username, req.display_name.as_deref(), req.email.as_deref())
+            .await
+        {
+            return error_response(e);
+        }
+        let actor = user_mgmt_actor(&auth, &headers);
+        audit_user_event_payload(
+            &st,
+            USER_EVENT_PROFILE_UPDATED,
+            &actor,
+            serde_json::json!({
+                "username": username,
+                "display_name": req.display_name,
+                "email": req.email,
+            }),
+        )
+        .await;
+    }
+    // 读回终态（多字段 PATCH 后档案现值由服务端权威）
+    let row = match st.lt.store.get_user(&username).await {
+        Ok(Some(r)) => r,
+        _ => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": format!("user {username:?} 并发删除") })),
+            )
+                .into_response();
+        }
+    };
     (
         StatusCode::OK,
         Json(UserRoleDto {
             username,
-            is_admin: req.is_admin,
+            is_admin: row.is_admin,
+            display_name: row.display_name,
+            email: row.email,
         }),
     )
         .into_response()
