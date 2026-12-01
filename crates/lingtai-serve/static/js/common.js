@@ -111,6 +111,72 @@ export function showSecret(title, secret) {
   dlg.showModal();
 }
 
+/* ---------- 通用表单模态：fields 声明式渲染，onSubmit(values, h) ---------- */
+/* h = { close(), setBusy(bool), setError(msg|null) }；type: text|select|textarea|checkbox */
+export function modalForm({ title, icon = "✎", fields = [], okText = "保 存", onSubmit }) {
+  let dlg = $("lt-modal-form");
+  if (dlg) dlg.remove(); // 前一个实例按新参重建（字段每次不同）
+  dlg = document.createElement("dialog");
+  dlg.id = "lt-modal-form";
+  dlg.className = "lt-modal";
+  const fieldHtml = fields.map((f) => {
+    const req = f.required ? '<span class="req"></span>' : "";
+    const span = f.span === 2 ? " grow-2" : "";
+    if (f.type === "checkbox") {
+      return `<div class="lt-field${span}"><label>&nbsp;</label>
+        <label style="display:flex;gap:6px;align-items:center;padding-top:6px">
+          <input type="checkbox" name="${esc(f.name)}"${f.value ? " checked" : ""}> ${esc(f.label)}</label></div>`;
+    }
+    let ctl;
+    if (f.type === "select") {
+      ctl = `<select class="lt-select" name="${esc(f.name)}">${(f.options ?? [])
+        .map(([v, l]) => `<option value="${esc(v)}"${f.value === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+    } else if (f.type === "textarea") {
+      ctl = `<textarea class="lt-input" name="${esc(f.name)}" rows="${f.rows ?? 3}"
+        placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}>${esc(f.value ?? "")}</textarea>`;
+    } else {
+      ctl = `<input class="lt-input" name="${esc(f.name)}" value="${esc(f.value ?? "")}"
+        placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}>`;
+    }
+    return `<div class="lt-field${span}"><label>${esc(f.label)}${req}</label>${ctl}</div>`;
+  }).join("");
+  dlg.innerHTML = `
+    <div class="lt-modal-head"><span class="icon">${icon}</span><span>${esc(title)}</span></div>
+    <form id="modal-form" class="lt-modal-body"><div class="lt-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      ${fieldHtml}
+    </div><div class="lt-alert" data-err style="display:none;margin-top:12px">
+      <span>⚠</span><span data-text></span></div></form>
+    <div class="lt-modal-foot">
+      <button class="lt-btn" id="modal-cancel">取 消</button>
+      <button class="lt-btn primary" id="modal-ok" type="submit" form="modal-form">${esc(okText)}</button>
+    </div>`;
+  document.body.appendChild(dlg);
+  const okBtn = $("modal-ok");
+  const errBox = dlg.querySelector("[data-err]");
+  $("modal-cancel").onclick = () => dlg.close();
+  $("modal-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const values = {};
+    for (const f of fields) {
+      const el = ev.target.elements[f.name];
+      values[f.name] = f.type === "checkbox" ? el.checked : el.value;
+    }
+    okBtn.disabled = true;
+    okBtn.innerHTML = `<span class="spin"></span>提交中`;
+    errBox.style.display = "none";
+    try {
+      await onSubmit(values, {
+        close: () => dlg.close(),
+        setError: (msg) => { errBox.querySelector("[data-text]").textContent = msg; errBox.style.display = "flex"; },
+      });
+    } catch (e) { /* onSubmit 自管错误展示 */ }
+    okBtn.disabled = false;
+    okBtn.textContent = okText;
+  };
+  dlg.showModal();
+  return dlg;
+}
+
 export function alertHost() {
   const el = $("lt-alert");
   el.style.display = "flex";
@@ -163,12 +229,11 @@ export function init(opts = {}) {
   main.className = "lt-main";
   main.innerHTML = `
     <header class="lt-header">
-      <span class="lt-title">${esc(area)}</span>
+      <nav class="lt-crumb"><span>${esc(area)}</span><span class="sep">/</span><b>${esc(opts.crumb ?? "")}</b></nav>
       <span class="spacer"></span>
       <button class="lt-btn sm" id="btn-theme" title="切换主题（跟随系统/浅色/深色）"></button>
     </header>
     <div class="lt-content">
-      <nav class="lt-crumb"><span>${esc(area)}</span><span class="sep">/</span><b>${esc(opts.crumb ?? "")}</b></nav>
       <div class="lt-pagehead">
         <div><h1>${esc(opts.title ?? "")}</h1>${opts.sub ? `<p class="sub">${esc(opts.sub)}</p>` : ""}</div>
         <div class="actions" id="page-actions"></div>

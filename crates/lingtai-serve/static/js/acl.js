@@ -1,9 +1,11 @@
-// scope ACL 治理（AntD 风格静态前端）：范围授权行管理
+// scope ACL 治理（AntD 风格静态前端）：工具栏搜索 + 授权表 + 模态新增/更新
 // 数据面：GET /api/acl；PUT /api/acl/{scope} {user, role}；DELETE /api/acl/{scope}?user=
-// 管理门（仅超管；无鉴权信任态放行）——403 由服务端裁定横幅提示。
-import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
+// 下拉源：users（personal:* / 用户名）、teams（team:*）、project-team（project:*）、
+//        scope-meta 与既有 ACL 行并集——全新 scope 请先建实体（团队/项目/用户）。
+import { $, api, esc, init, message, confirmAction, busy, modalForm } from "./common.js";
 
-const state = { rows: [], loading: false };
+const state = { rows: [], users: [], teams: [], projects: [], loading: false };
+const filters = { scope: "", user: "", role: "" };
 
 const app = init({
   active: "/app/acl", area: "管理", crumb: "ACL 治理",
@@ -17,135 +19,153 @@ const ROLE_TAG = {
   writer: `<span class="lt-tag green">写 writer</span>`,
   admin: `<span class="lt-tag purple">治 admin</span>`,
 };
-const ROLE_LABEL = { reader: "读（检索 / gen / index）", writer: "写（读 + 写入 / 编辑 / embed）", admin: "治（写 + 裁决 / 回滚 / ACL）" };
+const ROLE_OPTIONS = [
+  ["reader", "读 reader（检索 / gen / index）"],
+  ["writer", "写 writer（读 + 写入 / 编辑 / embed）"],
+  ["admin", "治 admin（写 + 裁决 / 回滚 / ACL）"],
+];
 
 async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    state.rows = await api("/api/acl");
+    const [rows, users, teams, projects] = await Promise.all([
+      api("/api/acl"),
+      api("/api/users").catch(() => []),       // 普通用户 403 → 下拉退空（可手输）
+      api("/api/teams").catch(() => []),
+      api("/api/project-team").catch(() => []),
+    ]);
+    state.rows = rows;
+    state.users = users.map((u) => u.username);
+    state.teams = (teams ?? []).map((t) => t.scope ?? t.team).filter(Boolean);
+    state.projects = (projects ?? []).map((p) => `project:${p.project}`);
     state.loading = false;
     render();
   });
   if (state.loading) state.loading = false;
 }
 
+/* scope 候选全集：实体域并集（新 scope 须先建实体） */
+function scopeOptions(withBlank = true) {
+  const set = new Set([
+    ...state.teams,
+    ...state.projects,
+    ...state.users.map((u) => `personal:${u}`),
+    ...state.rows.map((r) => r.scope),
+  ]);
+  const opts = [...set].sort().map((s) => [s, s]);
+  return withBlank ? [["", "全部范围"], ...opts] : opts;
+}
+
 function render() {
-  const formCard = `
-<div class="lt-card" style="margin-bottom:16px">
-  <div class="lt-card-head"><span>新增 / 更新授权</span></div>
-  <div class="lt-card-body" style="padding:14px 20px">
-    <form id="acl-form" class="lt-form" style="grid-template-columns: 1.2fr 1fr 1.4fr auto">
-      <div class="lt-field"><label>范围 scope <span class="req">*</span></label>
-        <input class="lt-input" name="scope" required placeholder="team:eng / personal:alice"></div>
-      <div class="lt-field"><label>用户 <span class="req">*</span></label>
-        <input class="lt-input" name="user" required placeholder="username"></div>
-      <div class="lt-field"><label>角色</label>
-        <select class="lt-select" name="role">
-          <option value="reader">读 reader（检索 / gen / index）</option>
-          <option value="writer">写 writer（读 + 写入 / 编辑 / embed）</option>
-          <option value="admin">治 admin（写 + 裁决 / 回滚）</option>
-        </select></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">保 存</button></div>
-    </form>
-    <p class="lt-hint">默认策略（无行时）：personal:&lt;user&gt; 仅本人 admin，其余用户无权限；
-    team:* 及其余共享 scope 已认证 reader；超管恒 admin。显式行覆盖默认。</p>
-  </div>
-</div>`;
-
-  const table = state.rows.length
-    ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>范围 scope</th><th>用户</th><th>当前角色</th><th>调整为</th>
-        <th style="text-align:right">操作</th></tr></thead>
-      <tbody>${state.rows.map((r) => `
-        <tr>
-          <td><code>${esc(r.scope)}</code></td>
-          <td class="strong">${esc(r.user)}</td>
-          <td>${ROLE_TAG[r.role] ?? esc(r.role)}</td>
-          <td>
-            <select class="lt-select sm" data-role data-scope="${esc(r.scope)}" data-user="${esc(r.user)}">
-              ${Object.entries(ROLE_LABEL).map(([v, label]) =>
-                `<option value="${v}"${r.role === v ? " selected" : ""}>${label}</option>`).join("")}
-            </select></td>
-          <td style="white-space:nowrap; text-align:right">
-            <button class="lt-btn sm primary" data-save data-scope="${esc(r.scope)}" data-user="${esc(r.user)}">保存角色</button>
-            <button class="lt-btn sm danger-ghost" data-del data-scope="${esc(r.scope)}" data-user="${esc(r.user)}">删除</button>
-          </td>
-        </tr>`).join("")}
-      </tbody></table></div>`
-    : `<div class="lt-empty">暂无 ACL 行——全部 scope 走默认策略</div>`;
-
   $("page-body").innerHTML = state.loading
     ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:85%"></div>
       </div><span class="lt-spin"></span></div>`
-    : `${formCard}
-<div class="lt-card"><div class="lt-card-head"><span>现有授权</span>
-  <span class="extra lt-tag default no-dot">${state.rows.length} 行</span></div>
-  <div class="lt-card-body p0">${table}</div></div>`;
+    : `
+<div class="lt-card">
+  <div class="lt-card-head"><span>授权行</span>
+    <span class="extra"><button class="lt-btn sm primary" id="btn-new">✚ 新增 / 更新授权</button></span></div>
+  <form id="toolbar" class="lt-toolbar">
+    <div class="lt-field"><label>范围</label>
+      <select class="lt-select" name="scope">${scopeOptions().map(([v, l]) =>
+        `<option value="${esc(v)}"${filters.scope === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
+    <div class="lt-field"><label>用户</label>
+      <select class="lt-select" name="user"><option value="">全部用户</option>${
+        state.users.map((u) => `<option value="${esc(u)}"${filters.user === u ? " selected" : ""}>${esc(u)}</option>`).join("")}</select></div>
+    <div class="lt-field"><label>角色</label>
+      <select class="lt-select" name="role"><option value="">全部角色</option>${
+        ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${filters.role === v ? " selected" : ""}>${esc(l.split("（")[0])}</option>`).join("")}</select></div>
+    <button class="lt-btn primary" type="submit">搜 索</button>
+  </form>
+  <div class="lt-card-body p0">${filtered().length
+    ? `<div class="lt-tablewrap"><table class="lt-table">
+      <thead><tr><th>范围 scope</th><th>用户</th><th>角色</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>${filtered().map((r) => `
+        <tr>
+          <td><code>${esc(r.scope)}</code></td>
+          <td class="strong">${esc(r.user)}</td>
+          <td>${ROLE_TAG[r.role] ?? esc(r.role)}</td>
+          <td style="white-space:nowrap; text-align:right">
+            <button class="lt-btn sm" data-edit data-scope="${esc(r.scope)}" data-user="${esc(r.user)}" data-role="${esc(r.role)}">编辑</button>
+            <button class="lt-btn sm danger-ghost" data-del data-scope="${esc(r.scope)}" data-user="${esc(r.user)}">删除</button>
+          </td>
+        </tr>`).join("")}
+      </tbody></table></div>`
+    : `<div class="lt-empty">当前筛选下无授权行</div>`}
+  </div>
+</div>
+<p class="text-body-3" style="margin:10px 2px 0">默认策略（无行时）：personal:&lt;user&gt; 仅本人 admin，其余用户无权限；
+team:* 及其余共享 scope 已认证 reader；超管恒 admin。显式行覆盖默认。范围下拉 = 团队 / 项目 / 用户实体并集——全新 scope 须先建实体。</p>`;
 
-  const form = $("acl-form");
-  if (form) form.onsubmit = async (ev) => {
+  const tb = $("toolbar");
+  if (tb) tb.onsubmit = (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);
-    const scope = String(f.get("scope") ?? "").trim();
-    const user = String(f.get("user") ?? "").trim();
-    const role = String(f.get("role") ?? "");
-    const restore = busy(ev.target.querySelector("button[type=submit]"));
-    await guard(async () => {
-      await api(`/api/acl/${encodeURIComponent(scope)}`, {
-        method: "PUT", body: JSON.stringify({ user, role }),
-      });
-      message("授权已保存");
-      form.reset();
-      await reload();
-    });
-    restore();
+    filters.scope = f.get("scope") ?? "";
+    filters.user = f.get("user") ?? "";
+    filters.role = f.get("role") ?? "";
+    render();
   };
+  const nb = $("btn-new");
+  if (nb) nb.onclick = () => openForm(null);
+  for (const b of document.querySelectorAll("[data-edit]")) {
+    b.onclick = () => {
+      const r = state.rows.find((x) => x.scope === b.dataset.scope && x.user === b.dataset.user);
+      openForm(r);
+    };
+  }
+  for (const b of document.querySelectorAll("[data-del]")) {
+    b.onclick = async () => {
+      if (!(await confirmAction({
+        title: "删除授权行",
+        body: `移除 ${b.dataset.scope} × ${b.dataset.user} 的显式授权？该用户回到默认策略。`,
+        danger: true, okText: "删 除",
+      }))) return;
+      const restore = busy(b);
+      await guard(async () => {
+        await api(`/api/acl/${encodeURIComponent(b.dataset.scope)}?user=${encodeURIComponent(b.dataset.user)}`, {
+          method: "DELETE",
+        });
+        message("授权行已删除");
+        await reload();
+      });
+      restore();
+    };
+  }
 }
 
-/* ---------- 行操作（委托） ---------- */
+function filtered() {
+  return state.rows.filter((r) =>
+    (!filters.scope || r.scope === filters.scope) &&
+    (!filters.user || r.user === filters.user) &&
+    (!filters.role || r.role === filters.role));
+}
 
-$("page-body").addEventListener("click", async (ev) => {
-  const save = ev.target.closest("[data-save]");
-  if (save) {
-    ev.stopPropagation();
-    const sel = document.querySelector(
-      `select[data-role][data-scope="${CSS.escape(save.dataset.scope)}"][data-user="${CSS.escape(save.dataset.user)}"]`);
-    if (!sel) return;
-    const restore = busy(save);
-    await guard(async () => {
-      await api(`/api/acl/${encodeURIComponent(save.dataset.scope)}`, {
-        method: "PUT", body: JSON.stringify({ user: save.dataset.user, role: sel.value }),
-      });
-      message("角色已更新");
-      await reload();
-    });
-    restore();
-    return;
-  }
-  const del = ev.target.closest("[data-del]");
-  if (del) {
-    ev.stopPropagation();
-    if (!(await confirmAction({
-      title: "删除授权行",
-      body: `移除 ${del.dataset.scope} × ${del.dataset.user} 的显式授权？该用户回到默认策略。`,
-      danger: true, okText: "删 除",
-    }))) return;
-    const restore = busy(del);
-    await guard(async () => {
-      await api(`/api/acl/${encodeURIComponent(del.dataset.scope)}?user=${encodeURIComponent(del.dataset.user)}`, {
-        method: "DELETE",
-      });
-      message("授权行已删除");
-      await reload();
-    });
-    restore();
-  }
-});
-
-app.actions.innerHTML = `<button class="lt-btn" id="btn-refresh">↻ 刷新</button>`;
-$("btn-refresh").onclick = () => reload();
+function openForm(row) {
+  const scopes = scopeOptions(false);
+  modalForm({
+    title: row ? `编辑授权：${row.scope} × ${row.user}` : "新增 / 更新授权",
+    icon: "🛡", okText: "保 存",
+    fields: [
+      { name: "scope", label: "范围 scope", type: "select", required: true, value: row?.scope,
+        options: scopes },
+      { name: "user", label: "用户", type: state.users.length ? "select" : "text", required: true,
+        value: row?.user, options: state.users.map((u) => [u, u]), placeholder: "username" },
+      { name: "role", label: "角色", type: "select", value: row?.role ?? "reader", options: ROLE_OPTIONS, span: 2 },
+    ],
+    onSubmit: async (v, h) => {
+      try {
+        await api(`/api/acl/${encodeURIComponent(v.scope)}`, {
+          method: "PUT", body: JSON.stringify({ user: v.user, role: v.role }),
+        });
+        message("授权已保存");
+        h.close();
+        await reload();
+      } catch (e) { h.setError(e.message); }
+    },
+  });
+}
 
 reload();

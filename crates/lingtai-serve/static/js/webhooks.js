@@ -1,10 +1,10 @@
-// Webhooks 订阅管理（AntD 风格静态前端）：建订 / 启停 / 回放 / 删除
+// Webhooks 订阅管理（AntD 风格静态前端）：工具栏搜索 + 模态建订 + 启停/回放/删除
 // 数据面：GET+POST /api/webhooks；PATCH+DELETE /api/webhooks/{id}；
 //        POST /api/webhooks/{id}/replay {after?}（M72 游标回拨重投）
-// secret 建订响应一次可见（R-M64-4）；管理门（超管/信任态）由服务端裁定。
-import { $, api, esc, init, message, confirmAction, busy, showSecret } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, showSecret } from "./common.js";
 
 const state = { rows: [], loading: false };
+const filters = { q: "", kind: "", status: "" };
 
 const app = init({
   active: "/app/webhooks", area: "管理", crumb: "Webhooks",
@@ -35,34 +35,20 @@ async function reload() {
   if (state.loading) state.loading = false;
 }
 
-function render() {
-  const createCard = `
-<div class="lt-card" style="margin-bottom:16px">
-  <div class="lt-card-head"><span>新建订阅</span></div>
-  <div class="lt-card-body" style="padding:14px 20px">
-    <form id="hook-form" class="lt-form" style="grid-template-columns: 1.6fr auto">
-      <div class="lt-field"><label>接收端点（http/https） <span class="req">*</span></label>
-        <input class="lt-input" name="url" required placeholder="https://example.invalid/hook"></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">创建订阅</button></div>
-      <div class="lt-field grow-2"><label>事件过滤（族通配，可多选；不选 = 全部事件）</label>
-        <div style="display:flex;gap:14px;flex-wrap:wrap;padding-top:6px">
-          ${KIND_FAMILIES.map(([v, name]) => `<label style="display:flex;gap:4px;align-items:center;white-space:nowrap">
-            <input type="checkbox" name="kinds" value="${v}"> ${name} <code class="text-body-3">${v}</code></label>`).join("")}
-        </div></div>
-      <div class="lt-field"><label>精确 kind 补充（逗号分隔）</label>
-        <input class="lt-input" name="extra" placeholder="memories.approved"></div>
-      <div class="lt-field"><label>签名密钥</label>
-        <input class="lt-input" name="secret" placeholder="留空 = 服务端生成（≥16 字符可自备）"></div>
-    </form>
-    <p class="lt-hint">HMAC-SHA256 签名密钥仅在创建响应一次性显示（管理面此后只见尾 4 位）。</p>
-  </div>
-</div>`;
+function filtered() {
+  return state.rows.filter((w) =>
+    (!filters.q || w.url.includes(filters.q.trim())) &&
+    (!filters.kind || (w.kinds ?? []).includes(filters.kind)) &&
+    (!filters.status || (filters.status === "enabled" ? w.enabled : !w.enabled)));
+}
 
-  const table = state.rows.length
+function render() {
+  const rows = filtered();
+  const table = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>接收端点</th><th>事件过滤</th><th>状态</th><th>密钥尾</th>
         <th>投递游标</th><th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
-      <tbody>${state.rows.map((w) => `
+      <tbody>${rows.map((w) => `
         <tr>
           <td class="strong" style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${esc(w.url)}">${esc(w.url)}</td>
           <td>${w.kinds?.length
@@ -76,44 +62,95 @@ function render() {
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(w.created_at))}</td>
           <td style="white-space:nowrap; text-align:right">
             <button class="lt-btn sm" data-op="toggle" data-id="${esc(w.id)}" data-on="${w.enabled ? 1 : 0}">${w.enabled ? "停用" : "启用"}</button>
+            <button class="lt-btn sm" data-op="edit" data-id="${esc(w.id)}">编辑</button>
             <button class="lt-btn sm" data-op="replay" data-id="${esc(w.id)}">回放</button>
             <button class="lt-btn sm danger-ghost" data-op="delete" data-id="${esc(w.id)}">删除</button>
           </td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : `<div class="lt-empty">暂无订阅</div>`;
+    : `<div class="lt-empty">当前筛选下无订阅</div>`;
 
   $("page-body").innerHTML = state.loading
     ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
         <div class="skeleton" style="width:60%"></div>
         <div class="skeleton" style="width:85%"></div>
       </div><span class="lt-spin"></span></div>`
-    : `${createCard}
-<div class="lt-card"><div class="lt-card-head"><span>订阅清单</span>
-  <span class="extra lt-tag default no-dot">${state.rows.length} 条</span></div>
-  <div class="lt-card-body p0">${table}</div></div>`;
+    : `
+<div class="lt-card">
+  <div class="lt-card-head"><span>订阅清单</span>
+    <span class="extra lt-tag default no-dot">${state.rows.length} 条</span></div>
+  <form id="toolbar" class="lt-toolbar">
+    <div class="lt-field grow"><label>接收端点</label>
+      <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="URL 子串…"></div>
+    <div class="lt-field"><label>事件族</label>
+      <select class="lt-select" name="kind"><option value="">全部</option>${
+        KIND_FAMILIES.map(([v, l]) => `<option value="${v}"${filters.kind === v ? " selected" : ""}>${l}（${v}）</option>`).join("")}</select></div>
+    <div class="lt-field"><label>状态</label>
+      <select class="lt-select" name="status">
+        <option value="">全部</option>
+        <option value="enabled"${filters.status === "enabled" ? " selected" : ""}>启用</option>
+        <option value="disabled"${filters.status === "disabled" ? " selected" : ""}>停用</option>
+      </select></div>
+    <button class="lt-btn primary" type="submit">搜 索</button>
+  </form>
+  <div class="lt-card-body p0">${table}</div>
+</div>
+<p class="text-body-3" style="margin:10px 2px 0">HMAC-SHA256 签名密钥仅在创建响应一次性显示（管理面此后只见尾 4 位）。</p>`;
 
-  const form = $("hook-form");
-  if (form) form.onsubmit = async (ev) => {
+  const tb = $("toolbar");
+  if (tb) tb.onsubmit = (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);
-    const kinds = [...new Set([
-      ...f.getAll("kinds").map(String),
-      ...String(f.get("extra") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
-    ])];
-    const secretRaw = String(f.get("secret") ?? "").trim();
-    const restore = busy(ev.target.querySelector("button[type=submit]"));
-    await guard(async () => {
-      const r = await api("/api/webhooks", {
-        method: "POST",
-        body: JSON.stringify({ url: String(f.get("url") ?? "").trim(), kinds, secret: secretRaw || undefined }),
-      });
-      form.reset();
-      showSecret(`订阅 ${r.url.slice(0, 40)} 的签名密钥`, r.secret);
-      await reload();
-    });
-    restore();
+    filters.q = String(f.get("q") ?? "");
+    filters.kind = f.get("kind") ?? "";
+    filters.status = f.get("status") ?? "";
+    render();
   };
+}
+
+/* ---------- 建订 / 编辑模态 ---------- */
+
+function openForm(w) {
+  modalForm({
+    title: w ? `编辑订阅（${w.url.slice(0, 36)}…）` : "新建订阅", icon: w ? "✎" : "✚",
+    okText: w ? "保 存" : "创建订阅",
+    fields: [
+      { name: "url", label: "接收端点（http/https）", required: true, value: w?.url, span: 2,
+        placeholder: "https://example.invalid/hook" },
+      ...KIND_FAMILIES.map(([v, l]) => ({
+        name: `k_${v.replace(/[.*]/g, "_")}`, label: `${l}（${v}）`, type: "checkbox",
+        value: w ? (w.kinds ?? []).includes(v) : false,
+      })),
+      { name: "extra", label: "精确 kind 补充（逗号分隔）", value: w
+        ? (w.kinds ?? []).filter((k) => !k.endsWith(".*")).join(",") : "", span: 2,
+        placeholder: "memories.approved" },
+      ...(w ? [] : [{ name: "secret", label: "签名密钥（可空 = 服务端生成）", span: 2,
+        placeholder: "留空自动生成（自备须 ≥16 字符）" }]),
+    ],
+    onSubmit: async (v, h) => {
+      const kinds = [...new Set([
+        ...KIND_FAMILIES.filter(([fam]) => v[`k_${fam.replace(/[.*]/g, "_")}`]).map(([fam]) => fam),
+        ...String(v.extra ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+      ])];
+      try {
+        if (w) {
+          await api(`/api/webhooks/${encodeURIComponent(w.id)}`, {
+            method: "PATCH", body: JSON.stringify({ url: v.url.trim(), kinds }),
+          });
+          message("订阅已保存");
+        } else {
+          const secretRaw = String(v.secret ?? "").trim();
+          const r = await api("/api/webhooks", {
+            method: "POST",
+            body: JSON.stringify({ url: v.url.trim(), kinds, secret: secretRaw || undefined }),
+          });
+          showSecret(`订阅 ${r.url.slice(0, 40)} 的签名密钥`, r.secret);
+        }
+        h.close();
+        await reload();
+      } catch (e) { h.setError(e.message); }
+    },
+  });
 }
 
 /* ---------- 行操作 ---------- */
@@ -133,10 +170,13 @@ $("page-body").addEventListener("click", async (ev) => {
       await reload();
     });
     restore();
+  } else if (op === "edit") {
+    const w = state.rows.find((x) => x.id === id);
+    if (w) openForm(w);
   } else if (op === "replay") {
     if (!(await confirmAction({
       title: "回放确认",
-      body: "游标回拨到最早并重投全部历史事件（重复投递由接收端幂等处理）？缺省 after = 全量回放。",
+      body: "游标回拨到最早并重投全部历史事件（重复投递由接收端幂等处理）？",
       okText: "回 放",
     }))) return;
     const restore = busy(b);
@@ -160,7 +200,7 @@ $("page-body").addEventListener("click", async (ev) => {
   }
 });
 
-app.actions.innerHTML = `<button class="lt-btn" id="btn-refresh">↻ 刷新</button>`;
-$("btn-refresh").onclick = () => reload();
+app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ 新建订阅</button>`;
+$("btn-new").onclick = () => openForm(null);
 
 reload();

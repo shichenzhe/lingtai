@@ -43,7 +43,7 @@ function render() {
     <form id="search-form" style="display:flex;gap:10px">
       <input class="lt-input" id="q" name="q" value="${esc(state.q)}" placeholder="关键词 / 语义描述…"
         autocomplete="off" style="flex:1; height:38px; font-size:15px">
-      <button class="lt-btn primary" type="submit" style="height:38px; padding:0 22px">检 索</button>
+      <button class="lt-btn primary" type="submit" style="height:38px; padding:0 22px">搜 索</button>
     </form>
   </div>
 </div>`;

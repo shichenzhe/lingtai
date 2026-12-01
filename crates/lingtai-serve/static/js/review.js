@@ -1,13 +1,12 @@
-// 审核队列（AntD 风格静态前端）：待审/矛盾两段记忆 + 人工裁决队列（M86 A3）
-// 数据面：GET /api/memories?status=pending|conflict&limit=100
-//        GET /api/memories/{id}/versions（矛盾 reason：最近非编辑）
-//        POST /api/memories/{id}/status {status: active|archived, reason?}
-//        GET /api/conflicts?status=all&limit=50 + POST /api/conflicts/{id}/resolve
-// 「自动批准（dream）观测段」无 REST 数据面（事件仅 store 内部消费），暂占位。
+// 审核队列（AntD 风格静态前端）：待审/矛盾两段 + 人工裁决队列（M86 A3）
+// 记忆行点击进独立详情页（/app/memories/detail——版本链/编辑/回滚在彼处）；
+// 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
+// 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
+//        POST /api/memories/{id}/status（批准/归档快操作）
 import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
 
 const LIMIT = 100;
-const state = { loading: false, pending: [], conflicts: [], queue: [], expanded: new Set() };
+const state = { loading: false, pending: [], conflicts: [], queue: [] };
 
 const app = init({
   active: "/app/review", area: "工作台", crumb: "审核",
@@ -49,37 +48,27 @@ function memCard(title, rows, extraNote) {
   <div class="lt-card-head"><span>${title}</span><span class="extra lt-tag default no-dot">${rows.length} 条</span></div>
   <div class="lt-card-body p0">${rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th style="width:30px"></th><th>标题 / 摘要</th><th>类型</th><th>范围</th>
-        <th>来源</th><th>时间</th><th>操作</th></tr></thead>
-      <tbody>${rows.map(memRow).join("")}</tbody></table></div>`
+      <thead><tr><th>标题 / 摘要</th><th>类型</th><th>范围</th>
+        <th>来源</th><th>时间</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>${rows.map((m) => {
+        const t = m.title?.trim() || (m.body ?? "").slice(0, 46) || "（无题）";
+        return `
+        <tr>
+          <td class="strong rowlink" data-x="${esc(m.id)}" style="cursor:pointer;max-width:360px;
+            overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="点击进详情">${esc(t)}</td>
+          <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
+          <td><code>${esc(m.scope)}</code></td>
+          <td class="text-body-3">${(m.sources ?? []).length}</td>
+          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(m.modified_at))}</td>
+          <td style="white-space:nowrap; text-align:right">
+            <button class="lt-btn sm primary" data-status="active" data-id="${esc(m.id)}">批准</button>
+            <button class="lt-btn sm" data-status="archived" data-id="${esc(m.id)}">禁用</button>
+          </td>
+        </tr>`;
+      }).join("")}</tbody></table></div>`
     : `<div class="lt-empty">${extraNote ?? "暂无"}</div>`}
   </div>
 </div>`;
-}
-
-function memRow(m) {
-  const open = state.expanded.has(m.id);
-  const title = m.title?.trim() || (m.body ?? "").slice(0, 46) || "（无题）";
-  return `
-  <tr class="expandable" data-x="${esc(m.id)}" data-kind="mem">
-    <td><span class="caret ${open ? "open" : ""}">›</span></td>
-    <td class="strong" style="max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(title)}</td>
-    <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
-    <td><code>${esc(m.scope)}</code></td>
-    <td class="text-body-3">${(m.sources ?? []).length}</td>
-    <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(m.modified_at))}</td>
-    <td style="white-space:nowrap">
-      <button class="lt-btn sm primary" data-status="active" data-id="${esc(m.id)}">批准</button>
-      <button class="lt-btn sm" data-status="archived" data-id="${esc(m.id)}">归档</button>
-    </td>
-  </tr>
-  ${open ? `<tr><td></td><td colspan="6" class="detail-cell">
-    <div class="mem-detail">
-      <div class="kv"><span class="k">行号</span><span class="v"><code>${esc(m.id)}</code></span></div>
-      <div class="kv"><span class="k">正文</span><pre class="lt-pre">${esc(m.body)}</pre></div>
-      <div class="kv"><span class="k">版本链</span><span class="v" id="ver-${esc(m.id)}"><span class="text-body-3">（展开即拉取）</span></span></div>
-    </div>
-  </td></tr>` : ""}`;
 }
 
 const KIND_TAG = {
@@ -139,30 +128,13 @@ ${queueCard(state.queue)}
   <div class="lt-card-head"><span>自动批准（dream）观测</span></div>
   <div class="lt-card-body">
     <p class="text-body-3" style="margin:0">四管道（encode / upgrade / profile / audit）产出自动批准生效，无需人工动作——
-    该观测段数据面为 memories.approved 事件，暂无 REST 通道；误批条目可经记忆详情版本历史回滚。
+    该观测段数据面为 memories.approved 事件，暂无 REST 通道；误批条目可经记忆详情版本链回滚。
     REST 事件端点补齐后本段接入。</p>
   </div>
 </div>`;
 
-  for (const tr of document.querySelectorAll("tr.expandable")) {
-    tr.onclick = async (ev) => {
-      if (ev.target.closest("[data-status],[data-res]")) return; // 操作按钮不触发展开
-      const id = tr.dataset.x;
-      state.expanded.has(id) ? state.expanded.delete(id) : state.expanded.add(id);
-      render();
-      if (state.expanded.has(id)) {
-        try {
-          const vers = await api(`/api/memories/${encodeURIComponent(id)}/versions`);
-          const host = $(`ver-${id}`);
-          if (!host) return;
-          host.innerHTML = vers.length
-            ? `<ul class="lt-list">${vers.map((v) =>
-                `<li><code>v${v.version_no}</code> ${esc(fmtAt(v.at))} · ${esc(v.actor)}${
-                  v.reason ? ` — ${esc(v.reason)}` : ""}</li>`).join("")}</ul>`
-            : `<span class="text-body-3">（无版本记录）</span>`;
-        } catch (e) { app.banner(e.message); }
-      }
-    };
+  for (const td of document.querySelectorAll("td.rowlink")) {
+    td.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(td.dataset.x)}`; };
   }
 }
 
@@ -170,15 +142,15 @@ ${queueCard(state.queue)}
 
 async function setStatus(id, status) {
   const conf = {
-    active: { title: "批准确认", body: `记忆 ${id.slice(0, 12)}… 批准生效（pending → active）？`, okText: "批 准" },
-    archived: { title: "归档确认", body: `记忆 ${id.slice(0, 12)}… 归档下架？归档行不再参与检索。`, danger: true, okText: "归 档" },
+    active: { title: "批准确认", body: `记忆 ${id.slice(0, 12)}… 批准生效（待审 → 启用）？`, okText: "批 准" },
+    archived: { title: "禁用确认", body: `记忆 ${id.slice(0, 12)}… 禁用下架？禁用后不再参与检索，可在详情页再启用。`, danger: true, okText: "禁 用" },
   }[status];
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
     await api(`/api/memories/${encodeURIComponent(id)}/status`, {
       method: "POST", body: JSON.stringify({ status }),
     });
-    message(status === "active" ? "已批准生效" : "已归档");
+    message(status === "active" ? "已批准生效" : "已禁用");
     await reload();
   });
 }
@@ -187,10 +159,10 @@ async function resolve(cid, action, keep, btn) {
   const conf = {
     confirm: {
       title: "矛盾成立确认",
-      body: `保留${keep === "left" ? "左" : "右"}侧恢复 active、另一侧归档。此裁决单事务生效并落审计事件。`,
+      body: `保留${keep === "left" ? "左" : "右"}侧恢复启用、另一侧禁用。此裁决单事务生效并落审计事件。`,
       danger: true, okText: `留${keep === "left" ? "左" : "右"}`,
     },
-    dismiss: { title: "误报驳回确认", body: "Conflict 记忆恢复 active，矛盾记录转 dismissed。", okText: "驳 回" },
+    dismiss: { title: "误报驳回确认", body: "Conflict 记忆恢复启用，矛盾记录转已驳回。", okText: "驳 回" },
   }[action];
   if (!(await confirmAction(conf))) return;
   const restore = busy(btn);
@@ -214,8 +186,5 @@ $("page-body").addEventListener("click", (ev) => {
     resolve(rb.dataset.cid, rb.dataset.res, rb.dataset.keep, rb);
   }
 });
-
-app.actions.innerHTML = `<button class="lt-btn" id="btn-refresh">↻ 刷新</button>`;
-$("btn-refresh").onclick = () => reload();
 
 reload();

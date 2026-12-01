@@ -117,7 +117,4 @@ function dreamSummary(pass, p) {
   return parts.length ? parts.join(" · ") : JSON.stringify(p).slice(0, 120);
 }
 
-app.actions.innerHTML = `<button class="lt-btn" id="btn-refresh">↻ 刷新</button>`;
-$("btn-refresh").onclick = () => reload();
-
 reload();

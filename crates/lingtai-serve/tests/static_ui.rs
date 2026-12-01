@@ -44,7 +44,10 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/common.js", "text/javascript; charset=utf-8"),
         ("/static/js/teams.js", "text/javascript; charset=utf-8"),
         ("/static/js/memories.js", "text/javascript; charset=utf-8"),
-        ("/static/js/transcripts.js", "text/javascript; charset=utf-8"),
+        (
+            "/static/js/transcripts.js",
+            "text/javascript; charset=utf-8",
+        ),
         ("/static/js/handoffs.js", "text/javascript; charset=utf-8"),
         ("/static/js/review.js", "text/javascript; charset=utf-8"),
         ("/static/js/users.js", "text/javascript; charset=utf-8"),
@@ -52,6 +55,9 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/webhooks.js", "text/javascript; charset=utf-8"),
         ("/static/js/stats.js", "text/javascript; charset=utf-8"),
         ("/static/js/search.js", "text/javascript; charset=utf-8"),
+        ("/static/js/memory-detail.js", "text/javascript; charset=utf-8"),
+        ("/static/js/transcript-detail.js", "text/javascript; charset=utf-8"),
+        ("/static/js/handoff-detail.js", "text/javascript; charset=utf-8"),
         ("/static/html/teams.html", "text/html; charset=utf-8"),
         ("/app/teams", "text/html; charset=utf-8"),
         ("/app/memories", "text/html; charset=utf-8"),
@@ -63,6 +69,9 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/app/webhooks", "text/html; charset=utf-8"),
         ("/app/stats", "text/html; charset=utf-8"),
         ("/app/search", "text/html; charset=utf-8"),
+        ("/app/memories/detail", "text/html; charset=utf-8"),
+        ("/app/transcripts/detail", "text/html; charset=utf-8"),
+        ("/app/handoffs/detail", "text/html; charset=utf-8"),
     ] {
         let resp = app
             .clone()
