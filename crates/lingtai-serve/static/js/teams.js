@@ -351,20 +351,33 @@ function openMember(m) {
 }
 
 function openProject(r) {
+  // 备注回填：project:<slug> 的 scope_meta 行（无行 = 空）；档位沿旧值
+  // （无行 = internal 缺省）——备注与归属一步完成，档位卡仍可单独细调
+  const pScope = r ? `project:${r.project}` : null;
+  const metaRow = pScope ? state.metas.find((m) => m.scope === pScope) : null;
   modalForm({
-    title: r ? `编辑归属：${r.project}` : "新建项目归属", icon: r ? "✎" : "✚", okText: "保 存",
+    title: r ? `编辑项目：${r.project}` : "新建项目", icon: r ? "✎" : "✚", okText: "保 存",
     fields: [
       { name: "project", label: "项目（slug）", required: true, value: r?.project, placeholder: "alpha" },
       { name: "team", label: "目标团队", required: true, value: r?.team ?? state.team ?? "",
         type: "select", options: [...teamSet()].sort().map((s) => [s, s]) },
+      { name: "note", label: "备注（项目说明；清空即删）", type: "textarea",
+        value: metaRow?.note ?? "", rows: 3, span: 2, placeholder: "项目定位 / 负责人 / 备注…" },
     ],
     onSubmit: async (v, h) => {
+      const slug = v.project.trim();
+      const scope = `project:${slug}`;
+      // 档位沿旧值（无行 = internal 缺省）；note 显式传（含空串 = 清空）
+      const vis = state.metas.find((m) => m.scope === scope)?.visibility ?? "internal";
       try {
-        await api(`/api/project-team/${encodeURIComponent(v.project.trim())}`, {
+        await api(`/api/project-team/${encodeURIComponent(slug)}`, {
           method: "PUT", body: JSON.stringify({ team: v.team }),
         });
+        await api(`/api/scope-meta/${encodeURIComponent(scope)}`, {
+          method: "PUT", body: JSON.stringify({ visibility: vis, note: v.note }),
+        });
         state.team = v.team;
-        message(`项目 ${v.project} 已映射到 ${v.team}`);
+        message(`项目 ${slug} 已保存（归属 ${v.team}${v.note.trim() ? " + 备注" : ""}）`);
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }
