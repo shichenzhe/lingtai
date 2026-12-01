@@ -290,6 +290,15 @@ tr.rowlink { cursor: pointer; }
 tr.rowlink:hover > td { background: var(--ant-bg-spotlight); }
 .lt-hit.rowclick { cursor: pointer; border-radius: 6px; margin: 0 -8px; padding: 12px 12px; }
 .lt-hit.rowclick:hover { background: var(--ant-bg-spotlight); }
+/* 登录页（独立布局：居中卡，无侧栏） */
+.lt-login-body { background: var(--ant-bg-layout); margin: 0; min-height: 100vh; }
+.lt-login { max-width: 400px; margin: 0 auto; padding: 12vh 16px 0; }
+.lt-login h1 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+.lt-login .brand { display: flex; align-items: center; gap: 8px; font-size: 18px;
+  font-weight: 700; color: var(--ant-primary); margin-bottom: 18px; }
+.lt-login .logo { width: 22px; height: 22px; fill: var(--ant-primary); }
+.lt-login .sub { color: var(--ant-text-3); font-size: 13px; margin: 0 0 18px; line-height: 1.6; }
+.lt-login .lt-alert { margin-bottom: 16px; }
 
 /* ---------- Tabs（AntD 下条式） ---------- */
 .lt-tabs { display: flex; gap: 32px; border-bottom: 1px solid var(--ant-split); margin-bottom: 16px; }

@@ -65,7 +65,7 @@ use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use lingtai_core::Lingtai;
 use serde::Deserialize;
 
@@ -325,12 +325,34 @@ pub(crate) async fn login_page(
         Err(_) => None,
     };
     let next = raw_next.as_deref().and_then(sanitize_next);
-    let body = if st.ldap_verifier.is_some() {
-        login_form_body(None, next)
-    } else {
-        LOGIN_BODY.to_string()
-    };
-    Html(crate::ui::page(LOGIN_TITLE, &body)).into_response()
+    // 2026-12-01 静态前端转型：已配置 LDAP → 303 静态登录页
+    // /app/login（表单 POST 回 /login 原管道；next 白名单值透传，静态页
+    // hidden 域回传）。未配置 → LOGIN_BODY 提示页逐字节零漂移（M8
+    // golden 契约不动——程序化访问指引形态与登录表单是两个世界）。
+    if st.ldap_verifier.is_some() {
+        let mut loc = "/app/login".to_string();
+        if let Some(n) = next {
+            loc.push_str("?next=");
+            loc.push_str(&urlencode(n));
+        }
+        return Redirect::to(&loc).into_response();
+    }
+    Html(crate::ui::page(LOGIN_TITLE, LOGIN_BODY)).into_response()
+}
+
+/// Location 查询值百分号编码（ui.rs `urlencode` 同形：非保留字符直通、
+/// 其余 `%XX` 大写——auth.rs 自持副本避免跨模块 pub 化）。
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// `GET /login` 查询参数（M73 Task 2）：仅 `next`（可选）。
@@ -338,43 +360,6 @@ pub(crate) async fn login_page(
 pub(crate) struct LoginPageQuery {
     #[serde(default)]
     next: Option<String>,
-}
-
-/// ldap 表单态正文（M50 Task 7）：表单 POST 回 `/login`；`err` = 失败
-/// 横幅文案（动态文本经 [`crate::ui::html_escape`]）。失败重渲染**不回填**
-/// ——密码绝不回显（凭证卫生），username 一并不回填（减少回显面）。
-/// M73 Task 2 起 `next` = Some 时表单加 hidden 域（值经 html_escape）；
-/// None 时表单零 next 域（既有字节形态不变——零漂移）。
-fn login_form_body(err: Option<&str>, next: Option<&str>) -> String {
-    let banner = match err {
-        Some(msg) => format!(
-            "<p class=\"error\">登录失败：{}</p>\n",
-            crate::ui::html_escape(msg)
-        ),
-        None => String::new(),
-    };
-    let next_field = match next {
-        Some(n) => format!(
-            "<input type=\"hidden\" name=\"next\" value=\"{}\">\n",
-            crate::ui::html_escape(n)
-        ),
-        None => String::new(),
-    };
-    format!(
-        "{banner}\
-         <h1>登录 · 灵台</h1>\n\
-         <p>本服务已开启 Token 鉴权并配置了 LDAP 登录。请输入账号密码；\
-         验证通过将换取登录 cookie（HttpOnly）并跳回首页。</p>\n\
-         <form class=\"edit\" method=\"post\" action=\"/login\">\n\
-         <label>username\n\
-         <input type=\"text\" name=\"username\" required autocomplete=\"username\"></label>\n\
-         <label>password\n\
-         <input type=\"password\" name=\"password\" required autocomplete=\"current-password\"></label>\n\
-         {next_field}\
-         <button type=\"submit\">登录</button>\n</form>\n\
-         <p class=\"meta\">程序化访问（REST / MCP）不走表单：请求头携带 Bearer / \
-         X-Lingtai-Token，或经 <code>/api/auth/login</code> 换发。</p>\n"
-    )
 }
 
 /// 登录后回跳地址白名单（M73 Task 2，防开放重定向）：非空 && 以 `/`
@@ -461,17 +446,12 @@ pub(crate) async fn login_submit(
     }
 }
 
-/// 登录失败重渲染：表单页 + 错误横幅（状态码随拒绝原因；不回填凭证；
-/// next 不回显——失败重试沿无 next 现状）。
-fn login_denied_page(code: StatusCode, msg: &str) -> Response {
-    (
-        code,
-        Html(crate::ui::page(
-            LOGIN_TITLE,
-            &login_form_body(Some(msg), None),
-        )),
-    )
-        .into_response()
+/// 登录失败引导（2026-12-01 静态化改道）：303 → `/app/login?err=<编码
+/// 文案>`（静态页渲染横幅；不回填凭证、next 不回显——失败重试沿无
+/// next 现状）。拒绝原因语义由文案承载（状态码不再外显——浏览器跟随
+/// 303 后页面同形）。
+fn login_denied_page(_code: StatusCode, msg: &str) -> Response {
+    Redirect::to(&format!("/app/login?err={}", urlencode(msg))).into_response()
 }
 
 /// 登录成功：Set-Cookie + 302（M73 Task 2 起 `next` 过白名单回跳该值，

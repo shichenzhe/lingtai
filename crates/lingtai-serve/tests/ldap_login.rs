@@ -89,6 +89,49 @@ fn form_headers() -> Vec<(String, String)> {
     )]
 }
 
+/// Location 头提取（303 改道断言用）。
+fn location_of(resp: &axum::http::Response<Body>) -> String {
+    resp.headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// 百分号解码（auth.rs `urlencode` 逆运算——测试侧自持副本；非法序列
+/// 容错直通原字节）。
+fn pct_decode(s: &str) -> String {
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Location `/app/login?err=<编码文案>` 的 err 值解码（静态化改道后
+/// 拒绝文案的唯一载体）。
+fn err_of_location(loc: &str) -> String {
+    loc.split("err=").nth(1).map(pct_decode).unwrap_or_default()
+}
+
 /// 装配配置态 app（直绑形态配置 + 默认放行 Mock；测试侧共享 Arc 可
 /// script/recorded）。
 fn configured_app(dir: &Path) -> (axum::Router, Arc<lingtai_core::Lingtai>, Arc<MockVerifier>) {
@@ -523,9 +566,10 @@ const GOLDEN_LOGIN_PAGE: &str = r##"<!doctype html>
 
 /// ldap 配置态：GET /login 渲染表单（零 JS 纯 form）；POST 正确凭证 →
 /// 302 `/` + Set-Cookie（HttpOnly/SameSite=Lax/Path=/；label="web" 入
-/// 令牌行与审计）；cookie 即刻过认证；错凭证 → 401 页含错误消息且
-/// **不含所呈密码**（不回填）；未配置态带有效凭证 POST → 404（与
-/// /api/auth/login 同口径）。
+/// 令牌行与审计）；cookie 即刻过认证；GET /login 已配置态 303 分流落
+/// 静态页；错凭证 → 303 `/app/login?err=` 文案流（**不含所呈密码**，
+/// 不回填）；未配置态带有效凭证 POST → 404（与 /api/auth/login 同
+/// 口径）。
 #[tokio::test]
 async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     let dir = DataDir::new();
@@ -534,8 +578,23 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     let (app, lt, mock) = configured_app(dir.path());
     let _made = create_user_token(&app, BOOTSTRAP, "zoe").await;
 
-    // GET：表单在位（method/action/两输入位/密码型输入；无脚本）
+    // GET：已配置态 303 分流落静态登录页（2026-12-01 静态化；无 next
+    // 直落 /app/login 裸路径）
     let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "GET /login 303 静态页"
+    );
+    assert_eq!(
+        location_of(&resp),
+        "/app/login",
+        "Location 裸路径（无 next）"
+    );
+
+    // 静态页表单在位（method/action/两输入位/密码型输入；提交零 JS——
+    // 原生 form POST /login，页面 JS 只做 err/next 渲染层）
+    let resp = req(&app, "GET", "/app/login", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let html = body_string(resp).await;
     assert!(html.contains("<form"), "表单在位：{html:.200}");
@@ -545,7 +604,6 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "username/password 输入位在位"
     );
     assert!(html.contains("type=\"password\""), "密码位遮蔽");
-    assert!(!html.contains("<script"), "零 JS 铁则");
 
     // POST 正确凭证：302 / + Set-Cookie；cookie 通道即刻可用
     let resp = req(
@@ -604,7 +662,8 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     .unwrap();
     assert_eq!(events.last().unwrap().payload["label"], "web");
 
-    // 错凭证：401 页含错误消息、不含所呈密码、表单重渲染在位
+    // 错凭证：303 err 流——拒绝文案经 Location 查询参数承载（横幅由
+    // 静态页 JS 渲染）；Location 不含所呈密码（不回填）
     mock.script(Err(LdapError::InvalidCredentials));
     let resp = req(
         &app,
@@ -614,15 +673,15 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "username=zoe&password=pw-wrong-9",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "凭据错 401");
-    let html = body_string(resp).await;
-    assert!(html.contains("登录失败"), "错误横幅在位：{html:.200}");
-    assert!(!html.contains("pw-wrong-9"), "所呈密码不得出现在页面");
-    assert!(
-        html.contains("name=\"password\"") && html.contains("action=\"/login\""),
-        "失败重渲染表单在位（不回填）"
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "凭据错 303 落静态页");
+    let loc = location_of(&resp);
+    assert!(loc.starts_with("/app/login?err="), "err 流：{loc}");
+    assert_eq!(
+        err_of_location(&loc),
+        "用户名或密码错误",
+        "拒绝文案编码在位"
     );
-    assert!(!html.contains("value=\"pw-wrong-9\""), "不回填密码");
+    assert!(!loc.contains("pw-wrong-9"), "所呈密码不得出现在 Location");
 
     // 未配置态：带有效凭证 POST /login → 404（中间件放行 bootstrap 凭证
     // → handler NotConfigured → 404，与 /api/auth/login 同口径）
@@ -1001,10 +1060,11 @@ async fn assert_expiry_delta(
 }
 
 /// 终审 Minor-2 / T7-⑤：UI 表单失败三分支直测（REST 面已锁，此处补
-/// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）→
-/// 400、**Unreachable**（Mock 编程上游不可达）→ 503、**Disabled**
-/// （Mock 放行 + 预置禁用用户）→ 403。三臂各自带对应中文错误横幅，
-/// 页面一律**不含所呈密码**（不回填）；失败重渲染表单在位。
+/// UI 壳映射）——**BadRequest**（坏 username，白名单先于 LDAP 外呼）/
+/// **Unreachable**（Mock 编程上游不可达）/**Disabled**（Mock 放行 +
+/// 预置禁用用户）。2026-12-01 静态化改道：三臂一律 303 `/app/login?err=
+/// <编码文案>`（拒绝语义由文案承载，状态码不外显）；Location 一律
+/// **不含所呈密码**（不回填）、上游细节只进日志不进文案。
 #[tokio::test]
 async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
     let dir = DataDir::new();
@@ -1021,8 +1081,8 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "预置禁用");
 
-    // 臂一 BadRequest：坏 username（大写不过白名单）→ 400 + 白名单横幅；
-    // 白名单先于 verify——不触 LDAP 外呼
+    // 臂一 BadRequest：坏 username（大写不过白名单）→ 303 err 流（文案
+    // 含「非法」）；白名单先于 verify——不触 LDAP 外呼
     let resp = req(
         &app,
         "POST",
@@ -1031,17 +1091,15 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
         "username=Alice&password=pw-arm1-hush",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "坏 username 400");
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("登录失败：") && html.contains("非法"),
-        "白名单错误横幅在位：{html:.200}"
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "坏 username 303 err 流"
     );
-    assert!(!html.contains("pw-arm1-hush"), "所呈密码不得出现在页面");
-    assert!(
-        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
-        "失败重渲染表单在位（不回填）"
-    );
+    let loc = location_of(&resp);
+    assert!(loc.starts_with("/app/login?err="), "err 流：{loc}");
+    assert!(err_of_location(&loc).contains("非法"), "白名单文案编码在位");
+    assert!(!loc.contains("pw-arm1-hush"), "所呈密码不得出现在 Location");
     assert!(
         mock.recorded().is_empty(),
         "白名单先于 verify：不触 LDAP：{:?}",
@@ -1061,16 +1119,16 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
         "username=guard&password=pw-arm2-hush",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "上游错 503");
-    let html = body_string(resp).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "上游错 303 err 流");
+    let loc = location_of(&resp);
     assert!(
-        html.contains("登录暂不可用（上游不可达）"),
-        "503 通用横幅在位：{html:.200}"
+        err_of_location(&loc).contains("登录暂不可用"),
+        "通用文案编码在位：{loc}"
     );
-    assert!(!html.contains("pw-arm2-hush"), "所呈密码不得出现在页面");
+    assert!(!loc.contains("pw-arm2-hush"), "所呈密码不得出现在 Location");
     assert!(
-        !html.contains("secret-arm2") && !html.contains("connection refused"),
-        "上游细节不外泄：{html:.200}"
+        !loc.contains("secret-arm2") && !loc.contains("connection%20refused"),
+        "上游细节不外泄：{loc}"
     );
 
     // 臂三 Disabled：Mock 放行（脚本耗尽恒 Ok）+ 用户已禁用 → 403 +
@@ -1083,15 +1141,12 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
         "username=guard&password=pw-arm3-hush",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "禁用拒登 403");
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("账号已被禁用，请联系管理员"),
-        "禁用横幅在位：{html:.200}"
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "禁用拒登 303 err 流");
+    let loc = location_of(&resp);
+    assert_eq!(
+        err_of_location(&loc),
+        "账号已被禁用，请联系管理员",
+        "禁用文案编码在位"
     );
-    assert!(!html.contains("pw-arm3-hush"), "所呈密码不得出现在页面");
-    assert!(
-        html.contains("action=\"/login\"") && html.contains("type=\"password\""),
-        "失败重渲染表单在位（不回填）"
-    );
+    assert!(!loc.contains("pw-arm3-hush"), "所呈密码不得出现在 Location");
 }
