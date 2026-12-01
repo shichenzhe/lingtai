@@ -1,7 +1,7 @@
 // 用户详情页（独立路由 /app/users/detail?username=）：账号信息 + 令牌族 + 操作 + 危险区
 // 数据面：GET /api/users + /api/users/{u}/tokens；POST reset-token|disable|enable；
 //        PATCH+DELETE /api/users/{u}；DELETE tokens/{id}；GET export；POST purge
-import { $, api, esc, init, message, confirmAction, busy, showSecret } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
 
 const username = new URLSearchParams(location.search).get("username") ?? "";
 const state = { u: null, tokens: [], loading: true };
@@ -57,8 +57,8 @@ function render() {
       <div class="kv"><span class="k">创建时间</span><span class="v">${esc(fmtAt(u.created_at))}</span></div>
       <div class="kv"><span class="k">令牌</span><span class="v">${state.tokens.length} 枚（hash 不出门，列表仅标签面）</span></div>
       <div class="actions-row">
-        <button class="lt-btn primary sm" id="btn-reset">重置令牌</button>
-        <button class="lt-btn sm" id="btn-admin">${u.is_admin ? "撤超管" : "设超管"}</button>
+        <button class="lt-btn primary sm" id="btn-edit">✎ 编辑</button>
+        <button class="lt-btn sm" id="btn-reset">重置令牌</button>
         <button class="lt-btn sm ${disabled ? "" : "danger-ghost"}" id="btn-disable">${disabled ? "启用" : "禁用"}</button>
         <a class="lt-btn sm link" href="/api/users/${enc}/export?format=md" target="_blank">导出 MD</a>
         <a class="lt-btn sm link" href="/api/users/${enc}/export?format=jsonl" target="_blank">JSONL</a>
@@ -90,6 +90,25 @@ function render() {
 </div>`;
 
   $("btn-back").onclick = () => { location.href = "/app/users"; };
+  $("btn-edit").onclick = () => {
+    modalForm({
+      title: `编辑用户：${u.username}`, icon: "✎", okText: "保 存",
+      fields: [
+        { name: "username_ro", label: "用户名（主键，不可改）", value: u.username, span: 2 },
+        { name: "is_admin", label: "全局超管（旁路 scope ACL）", type: "checkbox", value: u.is_admin, span: 2 },
+      ],
+      onSubmit: async (v, h) => {
+        try {
+          await api(`/api/users/${encodeURIComponent(u.username)}`, {
+            method: "PATCH", body: JSON.stringify({ is_admin: v.is_admin }),
+          });
+          message(v.is_admin ? "已设为超管" : "已撤销超管");
+          h.close();
+          await reload();
+        } catch (e) { h.setError(e.message); }
+      },
+    });
+  };
   $("btn-reset").onclick = async (ev) => {
     if (!(await confirmAction({
       title: "重置令牌确认",
@@ -100,16 +119,6 @@ function render() {
     await guard(async () => {
       const r = await api(`/api/users/${enc}/reset-token`, { method: "POST" });
       showSecret(`用户 ${r.username} 的新令牌`, r.token);
-      await reload();
-    });
-    restore();
-  };
-  $("btn-admin").onclick = async (ev) => {
-    const target = !u.is_admin;
-    const restore = busy(ev.target);
-    await guard(async () => {
-      await api(`/api/users/${enc}`, { method: "PATCH", body: JSON.stringify({ is_admin: target }) });
-      message(target ? "已设为超管" : "已撤销超管");
       await reload();
     });
     restore();
