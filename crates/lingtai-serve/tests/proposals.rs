@@ -112,17 +112,7 @@ async fn propose_edit(app: &axum::Router, target: &str, body: &str) -> axum::htt
     .await
 }
 
-/// UI 表单 POST 头（bootstrap cookie + form content-type；tests/users.rs
-/// `ui_root_form` 同款）。
-fn ui_form_headers() -> Vec<(String, String)> {
-    vec![
-        ("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}")),
-        (
-            "content-type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
-        ),
-    ]
-}
+// （ui_form_headers 随 /ui form 路由退役移除——见下方断言 8 移除注记）
 
 // ---- 断言 1/2/3：edit 提案 happy path + 校验矩阵 + 单开互斥 ----
 
@@ -492,56 +482,9 @@ async fn propose_edit_with_token(
     .await
 }
 
-// ---- 断言 8：UI 批准同径——同一门面 apply 分支（303 PRG → 目标行生效） ----
-
-#[tokio::test]
-async fn ui_approval_same_facade_branch() {
-    let dir = DataDir::new();
-    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let t = make_target(&app, "UI 批准前目标记忆的原始内容，长度足够通过校验").await;
-    let new_body = "UI 批准后目标记忆应携带的提案内容";
-
-    let resp = propose_edit(&app, &t, new_body).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let pid = json_body(resp).await["id"].as_str().unwrap().to_string();
-
-    // POST /ui/memories/{p}/status 表单 status=active（PRG → 303）
-    let resp = req(
-        &app,
-        "POST",
-        &format!("/ui/memories/{pid}/status"),
-        &ui_form_headers(),
-        "status=active",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "UI 批准 PRG 303");
-
-    // 目标行生效（同门面 apply 分支——UI 传入 reason "ui: 批准" 被
-    // apply 分支覆盖为常量）
-    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{t}"), "").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = json_body(resp).await;
-    assert_eq!(v["status"], "active");
-    assert_eq!(v["body"], new_body, "UI 批准后目标 body = 提案内容");
-
-    // 提案行归档 + 版本链 reason = 门面常量（非 "ui: 批准"）
-    let resp = bearer(&app, BOOTSTRAP, "GET", &format!("/api/memories/{pid}"), "").await;
-    assert_eq!(json_body(resp).await["status"], "archived");
-    let resp = bearer(
-        &app,
-        BOOTSTRAP,
-        "GET",
-        &format!("/api/memories/{t}/versions"),
-        "",
-    )
-    .await;
-    let versions = json_body(resp).await;
-    assert_eq!(versions.as_array().unwrap().len(), 2, "夹具批准 + apply");
-    assert_eq!(
-        versions[1]["reason"], "edit proposal apply",
-        "apply 分支透传常量 reason（UI 的 'ui: 批准' 不落目标版本链）"
-    );
-}
+// （断言 8「UI 批准同径」与 helper ui_form_headers 随 /ui/memories
+//   form 路由退役移除——2026-12-01 Rust 版 UI 摘线；REST 批准同门面
+//   语义由 edit_proposal_approval_rest_applies_to_target 覆盖）
 
 // ---- actor 回落：无鉴权态 x-lingtai-actor 头（R-M51-7 rest 面=传输身份） ----
 
