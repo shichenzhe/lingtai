@@ -32,7 +32,7 @@
 
 | # | 项 | 实质 | 证据 |
 |---|---|---|---|
-| B1 | **StaleBench + HEAMS 双参评**〔2026-11-30 回标：解锁——M91 已合并 main；**2026-12-01 第一波已跑：StaleBench 首读数入档 testing.md §2.1（八配置对照，主战场 anchor_free 灵台+time c@1 0.712 与官方 time-rerank 0.737 同档）；HEAMS 待第二波〕 | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
+| B1 | **StaleBench + HEAMS 双参评**〔2026-11-30 回标：解锁——M91 已合并 main；**2026-12-01 第一波已跑：StaleBench 首读数入档 testing.md §2.1（八配置对照，主战场 anchor_free 灵台+time c@1 0.712 与官方 time-rerank 0.737 同档）；**2026-12-01 第二波 supersession 臂已跑：contam@5 全六配置收敛 8-23pp（全生态唯一），full_corpus c@1 反升 +30.2pp**——HEAMS 评估后押后（框架影响力未证实+确认已强面边际低，见 §七）〕 | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
 | B2 | **DolphinBench 第三方复跑**（上轮 B1 升级） | Bilinc 范式（官方 harness+全量评分文件+sha256 封印+verify.py 自发布，443/600@$55.61 超 Mem0 自报）——不经主办方出公信读数;任务完成制+成本 Pareto 与现有口径互补 | 路 1 |
 | B3 | **AML Cycle 3 效度跟踪**（决策情报） | Cycle 2 效度缺陷曝光（Issue #30/31/32：前十名次统计不可区分〔分差 1.27<1 SE〕、H1 与 Overall 相关 −0.75 疑奖励空检索、noisy 条件无效）——**高召回+治理型系统在 H1 结构性吃亏**;Cycle 3 未开放未预告（11-30 实测）。跟踪契约修复再定投入 | 路 1 |
 
@@ -93,3 +93,8 @@
 
 - **B1-StaleBench → 第一波已跑**（store-all 口径，数据不入仓库）：八配置 × 两臂（灵台裸 BM25 对拍臂 / BM25+time 重排臂）vs 官方 cosine/time-rerank，全部经冻结评测器同源打分。头条：主战场 anchor_free 灵台+time c@1 0.712（官方 cosine 0.111 / 官方 time-rerank 0.737）——论文「廉价修复」在灵台纯 BM25 检索序上同构成立；最难配置 full_corpus_anchor_free 0.581 vs 0.590 近平。诚实弱点如实入档：top-2 候选质量差（BM25 miss 10-15% vs cosine 1-4%）+ 撇号 QueryParser 400 skip（0.85-1.07%）+ contam@5 是 supersession 问题非排序问题（两侧同确认）。全表与定性见 docs/testing.md §2.1。
 - **后续增量**：supersession 臂（LLM 同 fact 判同、协议内合法）+ HEAMS 用户主权面（STALE/Erasability/Retention/Transparency/Contextual Integrity）= B1 第二波待领取。
+
+### §七补记（2026-12-01，supersession 臂收口后）
+
+- **B1-supersession 臂 → 已跑**（同日）：写入流内 LLM 同 slot 判定（仅更早年份候选）+ 状态面软失效 + 检索面状态隔离。六单值配置 contam@5 收敛 8-23pp（官方基线全配置纹丝不动）；full_corpus c@1 **+30.2pp**（0.491→0.793，旧版本让出 BM25 排位）。判同 R≈0.33/真分布假阳 ~10% 如实入档（判定器增强=纯余量）。scale 双配置不跑（set-valued 语义不适用）。全表与定性见 docs/testing.md §2.1。
+- **HEAMS → 押后**（用户裁定 2026-12-01）：框架影响力未证实（10 stars、无第三方复跑生态）+用户主权是灵台已证强面（评测大概率确认已知）+STALE 与 StaleBench 主题重叠——边际收益不抵 2-3 天投入。触发重领条件：HEAMS 出现第三方复跑生态或社区引用。

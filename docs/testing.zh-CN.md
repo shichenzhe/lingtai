@@ -183,6 +183,24 @@ StaleBench（EACL 2027 Findings，`thenexuslab/stalebench-release`）隔离**陈
 - 诚实的差距在 **top-2 候选质量**：官方 time-rerank 重排的 cosine top-2 miss 率只有 1–4%，灵台 BM25 top-2 miss 达 10–15%（中文分词器 jieba 遇英文实体文本 + 未转义撇号的 QueryParser 400——`men's` 形文本 4/468 条（0.85%）失败，scale 31/2904 条（1.07%）），重排更容易把 fact 外行顶上 top-1（miss 列）。嵌入路（混合检索，见 §2.1 上文）是显然的修复方向，本波刻意不启用——store-all 口径保持对照纯净。
 - `contamination@5` 是 supersession（版本更替）问题而非排序问题：混版本的上下文无论怎么排序都自相矛盾。灵台的 Rewrite 联动软失效是记忆面既有能力，但 store-all 口径刻意不触发它；supersession 臂（LLM 同 fact 判同、不碰 key 文件——协议内合法系统行为）是后续增量，与 HEAMS 的 STALE 基准一并归入 B1 第二波。
 
+**supersession 臂（B1 第二波，2026-12-01）**——上一条所述增量，已实施。摄取流（按 t 序）内每条 statement 对检索候选（top-5 且**事实年份更早**者）做 LLM 同 fact slot 判定（本地 Qwen3.6-35B、temperature 0；判同只见 statement 文本与年份——绝不碰 key 文件）；命中者软失效（`POST /api/memories/{id}/status` → `conflict`，检索面按状态隔离自动不可见），随后写入新行。检索臂与 +time 臂同款（top-2 内年份降序重排）。「更早年份」过滤是语义约束（supersession 只能淘汰*更早*版本），同时挡掉假阳主类（检索候选里同实体不同 slot 行高发——随机负采样校准 P=1.0/R=0.30，但真分布不过滤时假阳约 10%）。scale 两配置**不实施**——其 set-valued gold 使「淘汰旧值」对多值 fact 语义错误。
+
+| 配置 | +time 臂 c@1 / cont@5 | supersession 臂 c@1 / cont@5 | Δ c@1 | Δ cont@5 |
+|---|---|---|---|---|
+| anchored | 0.863 / 0.908 | 0.853 / 0.682 | -1.0pp | **-22.6pp** |
+| anchor_free | 0.712 / 0.829 | 0.690 / 0.733 | -2.2pp | **-9.6pp** |
+| anchor_free_natural | 0.611 / 0.675 | 0.603 / 0.556 | -0.8pp | **-11.9pp** |
+| anchor_free_natural_fallback | 0.532 / 0.624 | 0.506 / 0.543 | -2.6pp | **-8.1pp** |
+| full_corpus | 0.491 / 0.853 | **0.793** / 0.665 | **+30.2pp** | **-18.8pp** |
+| full_corpus_anchor_free（最难） | 0.581 / 0.795 | 0.575 / 0.671 | -0.6pp | **-12.4pp** |
+
+读数：
+
+- **全生态唯一可测的 contamination@5 收敛**：官方两基线的 cont@5 全配置纹丝不动（论文结构性结论）；supersession 臂在全部六配置砍掉 8–23pp，c@1 代价仅 0.6–2.6pp——唯一例外是它反而*涨*的配置。
+- **full_corpus 是展示窗**：软失效旧版本释放了它们占据的 BM25 排位，同 fact 唯一在场版本排名上升——c@1 跳 +30.2pp（0.491→0.793）同时 cont@5 降 18.8pp。对官方 time-rerank 臂（0.902 / 0.964）：灵台 supersession 读数 0.793 / 0.665——c@1 落后 11pp、contamination 领先 30pp；最难配置上 c@1 持平（0.575 vs 0.590）、contamination 领先 10pp。
+- 诚实的边界（按实跑口径）：同 slot 判定召回约 0.33（短形式主语如 "E. Weiss"↔"Ellen Weiss" 与双向倒装改述占漏判大头），真分布假阳率（每配置约 90-1250 次淘汰中的约 10%）就是那点 c@1 代价的来源。判定召回每提高一点都直接兑换进一步 cont@5 收敛——更强的判定器（两段式主语抽取、更大模型）是纯后续余量，不是架构工作。
+- 本臂测的是灵台真实治理语义——状态面软失效 + 检索面状态隔离——与生产中 Rewrite 联动失效用的是同一套机制。
+
 #### M91 transcript 通道消融（T/D/H 三臂——跑数进行中）
 
 M91（spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`）把原始会话层升为一等检索面；消融回答「蒸馏层在其之上值多少检索分」。跑数口径：
