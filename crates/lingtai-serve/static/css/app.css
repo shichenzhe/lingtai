@@ -107,7 +107,7 @@ code {
   color: var(--ant-text-4); font-size: 12px; padding: 12px 8px 4px;
 }
 .lt-menu a {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 10px;
   color: var(--ant-sider-text); font-size: 14px;
   padding: 8px 12px; margin: 2px 0; border-radius: var(--ant-radius);
   transition: color .2s, background .2s;
@@ -117,6 +117,12 @@ code {
   color: var(--ant-sider-text-active);
   background: var(--ant-primary);
   font-weight: 500;
+}
+/* 菜单图标（内联 SVG stroke） */
+.lt-menu a svg.mi {
+  width: 15px; height: 15px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round; opacity: .9;
 }
 .lt-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .lt-header {
@@ -128,8 +134,14 @@ code {
 }
 .lt-header .crumb { color: var(--ant-text-3); font-size: 13px; }
 .lt-header .crumb b { color: var(--ant-text); font-weight: 500; }
+.lt-header .lt-title { font-size: 15px; font-weight: 600; }
 .lt-header .spacer { margin-left: auto; }
 .lt-content { padding: 24px; max-width: 1080px; width: 100%; margin: 0 auto; }
+
+/* 面包屑（Content 顶部，AntD 范式） */
+.lt-crumb { font-size: 13px; color: var(--ant-text-3); margin-bottom: 12px; }
+.lt-crumb .sep { margin: 0 6px; opacity: .6; }
+.lt-crumb b { color: var(--ant-text-2); font-weight: 500; }
 
 /* ---------- 页头（AntD PageHeader 范式） ---------- */
 .lt-pagehead { margin-bottom: 16px; display: flex; align-items: flex-start; gap: 12px; }
@@ -219,6 +231,11 @@ table.lt-table { width: 100%; border-collapse: collapse; font-size: 14px; }
   border: 2px solid currentColor; border-top-color: transparent;
   animation: antspin .8s linear infinite;
 }
+/* link 形态（AntD type=link）：无边框无底，表格行内操作 */
+.lt-btn.link { border: none; background: none; height: auto; padding: 0 4px; }
+.lt-btn.link:hover { background: transparent; }
+.lt-btn.link.danger { color: var(--ant-error); }
+.lt-btn.link.danger:hover { color: #ff7875; background: var(--ant-error-bg); border-radius: 4px; }
 @keyframes antspin { to { transform: rotate(360deg); } }
 
 /* ---------- 表单（AntD 垂直标签 + 红星必填） ---------- */
@@ -325,19 +342,29 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
 [data-bs-theme="dark"] .lt-alert { border-color: #5b2526; }
 .lt-alert .x { margin-left: auto; cursor: pointer; background: none; border: none; color: inherit; font-size: 15px; padding: 0; }
 
-/* ---------- 空态 / 骨架 ---------- */
+/* ---------- 空态 / 骨架 / 加载遮罩 ---------- */
 .lt-empty {
   padding: 40px 16px; text-align: center; color: var(--ant-text-3); font-size: 13.5px;
 }
-.lt-empty .icon {
-  display: block; width: 56px; height: 40px; margin: 0 auto 10px;
-  border-radius: 50%/38%;
-  background: var(--ant-bg-spotlight); border: 1px solid var(--ant-split);
-  position: relative;
+.lt-empty svg {
+  display: block; width: 64px; height: 46px; margin: 0 auto 10px;
+  fill: none; stroke: var(--ant-split); stroke-width: 1.5;
 }
-.lt-empty .icon::after {
-  content: ""; position: absolute; inset: 12px 18px;
-  border-radius: 50%/38%; border: 1px solid var(--ant-split);
+.lt-empty svg ellipse, .lt-empty svg path { stroke: var(--ant-border); opacity: .7; }
+.lt-spinmask {
+  position: relative; min-height: 88px;
+}
+.lt-spinmask::after {
+  content: ""; position: absolute; inset: 0;
+  background: color-mix(in srgb, var(--ant-bg-container) 65%, transparent);
+  border-radius: inherit;
+}
+.lt-spinmask .lt-spin {
+  position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%);
+  width: 26px; height: 26px; border-radius: 50%;
+  border: 2.5px solid var(--ant-primary-bg-hover);
+  border-top-color: var(--ant-primary);
+  animation: antspin .8s linear infinite;
 }
 .skeleton {
   height: 14px; border-radius: 4px; margin: 12px 0;

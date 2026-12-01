@@ -96,6 +96,12 @@ function memberCount(t) {
 function render() {
   renderSidebar();
   renderTabs();
+  const panel = $("panel");
+  panel.innerHTML = `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+    <div class="skeleton" style="width:55%"></div>
+    <div class="skeleton" style="width:88%"></div>
+    <div class="skeleton" style="width:70%"></div>
+  </div><span class="lt-spin"></span></div>`;
   state.tab === "members" ? renderMembers() : renderProjects();
 }
 
@@ -123,7 +129,9 @@ function renderTabs() {
   }
 }
 
-const EMPTY = (text) => `<div class="lt-empty"><span class="icon"></span>${esc(text)}</div>`;
+const EMPTY = (text) => `<div class="lt-empty">
+<svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
+<path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${esc(text)}</div>`;
 
 const ROLE_TAG = {
   reader: `<span class="lt-tag default">读 reader</span>`,
@@ -151,7 +159,7 @@ function renderMembers() {
           <tr>
             <td class="strong">${esc(m.user)}</td>
             <td>${roleTag(m.role)}</td>
-            <td class="right"><button class="lt-btn sm danger-ghost" data-del="${esc(m.user)}">移除</button></td>
+            <td class="right"><button class="lt-btn link danger" data-del="${esc(m.user)}">移除</button></td>
           </tr>`).join("")}
         </tbody></table></div>`
       : EMPTY("暂无成员行——该 team 子树无成员默认授权");
@@ -244,7 +252,7 @@ function renderProjects() {
           <td class="strong">${esc(r.project)}</td>
           <td><code>${esc(r.team)}</code></td>
           <td>${esc(fmtAt(r.modified_at))}</td>
-          <td class="right"><button class="lt-btn sm danger-ghost" data-unmap="${esc(r.project)}">解除</button></td>
+          <td class="right"><button class="lt-btn link danger" data-unmap="${esc(r.project)}">解除</button></td>
         </tr>`).join("")}
       </tbody></table></div>`
     : EMPTY("暂无归属行——该项目尚未映射团队 scope");
@@ -366,6 +374,23 @@ for (const b of document.querySelectorAll(".lt-tabs [data-tab]")) {
 }
 $("btn-refresh").onclick = () => reload();
 $("alert-close").onclick = () => clearAlert();
+
+// 主题三态：auto → light → dark → auto（localStorage 记忆）
+const THEME_KEY = "lt-theme";
+const prefMq = matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(mode) {
+  const dark = mode === "dark" || (mode === "auto" && prefMq.matches);
+  document.documentElement.dataset.bsTheme = dark ? "dark" : "light";
+  $("btn-theme").textContent = mode === "auto" ? "◑ 跟随系统" : mode === "light" ? "☀ 浅色" : "🌙 深色";
+}
+let themeMode = localStorage.getItem(THEME_KEY) ?? "auto";
+applyTheme(themeMode);
+prefMq.addEventListener("change", () => { if (themeMode === "auto") applyTheme("auto"); });
+$("btn-theme").onclick = () => {
+  themeMode = themeMode === "auto" ? "light" : themeMode === "light" ? "dark" : "auto";
+  localStorage.setItem(THEME_KEY, themeMode);
+  applyTheme(themeMode);
+};
 // 小屏响应式：内容栅格退化单列
 const mq = matchMedia("(max-width: 900px)");
 const grid = document.querySelector(".row-area");
