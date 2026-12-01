@@ -25,6 +25,7 @@ async fn direct_backend_crud() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -186,6 +187,7 @@ async fn direct_add_embeds_after_add() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -457,6 +459,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
         tags: vec![],
         sources,
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     })
     .await
@@ -787,6 +790,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
         tags: vec![],
         sources,
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     })
     .await
@@ -2197,6 +2201,7 @@ async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -
         tags: vec![],
         sources,
         expires_at: None,
+        trigger_at: None,
         confidence: None,
     })
     .await
@@ -2445,6 +2450,7 @@ async fn direct_search_graph_hits_three_states() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await
@@ -2549,6 +2555,7 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await

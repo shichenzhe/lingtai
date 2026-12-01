@@ -307,6 +307,15 @@ pub struct AddMemoryRequest {
     /// 零漂移）。DirectBackend 注入 policy 时作为阈值判定输入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    /// M96（T4，spec §三，R-M96-T1a）：可选到期触发时刻（RFC3339）——
+    /// additive 键（不传 = 普通记忆，既有行为零漂移）。落库前归一
+    /// （`Lingtai::add` 单点，非法形态 400/Invalid fail-fast 不静默落
+    /// 普通记忆）；**不校验必须未来**——过去时间合法 = 立即触发。
+    /// **skip None**：请求 wire 不带 null 键（confidence 同款——rest
+    /// 网关精确 mock 匹配零漂移）。fired_at 不进 wire（fire 由存储层
+    /// 扫描循环独占落账）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_at: Option<String>,
     /// M85（R-M85-3，A1 记忆级 TTL）：可选绝对过期时刻（RFC3339）——
     /// additive 键（不传 = 既有行为零漂移 = 永续）。落库前归一（非法
     /// 形态 400/Invalid）。**skip None**：请求 wire 不带 null 键——与
@@ -1428,6 +1437,9 @@ impl MemServer {
             tags: p.tags.unwrap_or_default(),
             sources: p.sources.unwrap_or_default(),
             confidence: p.confidence,
+            // M96 T4：AddMemoryRequest 键先落（serve REST 复用），MCP 工具
+            // 参数（MemAddParams.trigger_at）归 T5 接线——本面恒 None 零漂移。
+            trigger_at: None,
             expires_at: p.expires_at,
         };
         self.backend.add(req).await.map(Json).map_err(err_data)
@@ -3438,6 +3450,7 @@ mod m92_skill_clamp_tests {
             sources: vec![],
             confidence: Some(0.9),
             expires_at: None,
+            trigger_at: None,
         };
         let m = backend.add(req).await.unwrap();
         assert_eq!(m.status, "active", "注入策略后过阈值自动批");
@@ -3461,6 +3474,7 @@ mod m92_skill_clamp_tests {
             sources: vec![],
             confidence: Some(0.99),
             expires_at: None,
+            trigger_at: None,
         };
         let m2 = backend2.add(req2).await.unwrap();
         assert_eq!(m2.status, "pending", "无策略零漂移");

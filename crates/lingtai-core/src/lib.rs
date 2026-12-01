@@ -659,6 +659,12 @@ impl Lingtai {
     /// [`normalize_expires_at`]（RFC3339 → UTC Z 纳秒定长串，非法 Invalid
     /// fail-fast 不静默落永续），双后端落库串同形（字典序比较与
     /// `e > now` retain 的口径前提；PG 侧绑定为自产物解析必成）。
+    /// M96（T4，R-M96-T1a）：trigger_at 归一同单点（[`normalize_trigger_at`]
+    /// ——expires_at F4 同款）——REST/MCP 写入口（direct/rest/dream/import）
+    /// 进 store 前恒归一，sqlite due 谓词 `trigger_at <= now` 的 TEXT 字典序
+    /// 同秒偏斜消除 + 双后端入参形态统一；非法 Invalid fail-fast 不静默落
+    /// 普通记忆。fired_at 纯透传（存储层 fire 独占落账 / 导入还原本家导出
+    /// 值已归一往返保形）。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
         let m = match m.expires_at {
             None => m,
@@ -666,6 +672,16 @@ impl Lingtai {
                 let normalized = crate::backend::normalize_expires_at(&raw)?;
                 NewMemory {
                     expires_at: Some(normalized),
+                    ..m
+                }
+            }
+        };
+        let m = match m.trigger_at {
+            None => m,
+            Some(raw) => {
+                let normalized = crate::backend::normalize_trigger_at(&raw)?;
+                NewMemory {
+                    trigger_at: Some(normalized),
                     ..m
                 }
             }

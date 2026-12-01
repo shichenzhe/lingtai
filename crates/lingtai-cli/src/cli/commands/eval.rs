@@ -2384,6 +2384,7 @@ async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Result<Vec<Stri
                 tags: m.tags.clone(),
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
                 confidence: None,
             };
             let idx = spawned;

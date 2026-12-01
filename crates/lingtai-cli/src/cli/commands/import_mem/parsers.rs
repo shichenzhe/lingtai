@@ -323,8 +323,8 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         .or_else(|| first_h1(body))
         .unwrap_or_else(|| stem_of(path));
     // frontmatter 时间键读回（M85 expires / M96 两键同族）：非空即透传
-    //（M96 归一单点在 T4 写入面收口 R-M96-T1a；本家导出值已归一，
-    // 往返保形）
+    //（归一在写入面单点收口 R-M96-T1a〔T4：Lingtai::add / serve
+    // upsert〕；本家导出值已归一，往返保形）
     let ts_field = |key: &str| {
         fm_str(&fm, key)
             .map(str::trim)

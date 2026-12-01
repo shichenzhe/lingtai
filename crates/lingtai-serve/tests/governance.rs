@@ -245,6 +245,7 @@ async fn rest_save_and_mcp_add_land_pending_under_gate() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
             confidence: None,
         })
         .await

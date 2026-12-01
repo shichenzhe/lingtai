@@ -528,6 +528,23 @@ pub fn normalize_expires_at(raw: &str) -> anyhow::Result<String> {
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
+/// （M96 T4，R-M96-T1a，spec §三）写入面 trigger_at 归一：RFC3339 解析
+/// → UTC Z 纳秒定长串（[`normalize_expires_at`] 同族同形——sqlite TEXT
+/// 字典序即时间序，due 谓词 `trigger_at <= now` 直比不偏斜；消除
+/// `...:00Z` vs `...:00.000000001Z` 同秒形态偏斜 + 双后端入参形态统一
+/// ——PG TIMESTAMPTZ 原生比较本免疫，统一是行为等价的前提）。非法形态
+/// `Invalid`（REST 400 / MCP 工具错——fail-fast 不静默落普通记忆）。
+/// **不校验必须未来**——过去时间合法 = 立即触发，是特性不是错误
+/// （spec §三）。调用面三口单点：[`crate::Lingtai::add`]（add 键——
+/// direct/rest/dream/import 统一覆盖）+ serve PATCH / upsert 编辑面
+/// （update 路径 store 不再归一）。
+pub fn normalize_trigger_at(raw: &str) -> anyhow::Result<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|e| CoreError::Invalid(format!("trigger_at must be RFC3339: {e}")))?;
+    Ok(t.with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
 /// （M96 T2，spec §四/§七）due 面时刻入参解析：RFC3339 → `DateTime<Utc>`
 /// （两后端共用单点，防口径漂移——[`retention_cutoff`] /
 /// [`normalize_expires_at`] 同族）。调用方是 serve 扫描循环与 stats 面

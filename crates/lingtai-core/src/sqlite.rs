@@ -2880,9 +2880,10 @@ impl SqliteStore {
     /// （M96 T2，spec §四）到期候选批：挂账未触发（trigger_at 非空且
     /// fired_at 空）× active（治理门：pending 行待审不触发）× 到点
     /// （`trigger_at <= now`——now 经 [`crate::backend::parse_due_now`]
-    /// 归一 Z 纳秒定长串，TEXT 字典序即时间序；**库存量 trigger_at 的
-    /// 写入面归一由 T4 收口**〔R-M96-T1a〕，未归一存量在同秒边界有
-    /// 字典序偏斜——与 expires_at 门面归一前的形态同族）。`ORDER BY
+    /// 归一 Z 纳秒定长串，TEXT 字典序即时间序；写入面归一已由 T4 收口
+    /// 〔R-M96-T1a〕——[`crate::Lingtai::add`] 单点 + serve PATCH/upsert
+    /// 编辑面两口，库内串恒为归一定长形态，同秒边界偏斜面仅余绕过门面
+    /// 的残态）。`ORDER BY
     /// trigger_at, id`（最老先触发）取前 `batch` 条；谓词走 v24 部分索引
     /// `idx_memories_due`。
     pub(crate) fn list_due_triggers(&self, now: &str, batch: u32) -> anyhow::Result<Vec<Memory>> {

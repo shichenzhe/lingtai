@@ -385,6 +385,8 @@ impl MemoryBackend for DirectBackend {
         // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一
         // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
+        // M96（T4，R-M96-T1a）：trigger_at 同款——归一在 Lingtai::add
+        // 单点，本面透传原始键（非法形态 Invalid → REST 400/MCP 工具错）。
         let new = NewMemory {
             type_: MemoryType::from_str(&req.type_)?,
             scope: req.scope.unwrap_or_else(|| self.default_scope.clone()),
@@ -394,8 +396,9 @@ impl MemoryBackend for DirectBackend {
             status: MemoryStatus::Pending,
             tags: req.tags,
             sources: req.sources,
+            trigger_at: req.trigger_at,
             expires_at: req.expires_at,
-            trigger_at: None,
+            // 写入面恒 None（wire 不暴露——fire 由存储层扫描循环独占落账）
             fired_at: None,
         };
         // 用户写入面自动审（governance auto_approve）：policy 注入时走

@@ -102,6 +102,9 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         .route("/api/memories/upsert-by-source", post(upsert_by_source))
         .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
         .route("/api/memories/{id}/status", post(set_status))
+        // M96（spec §六，T4）：消费确认面——到期提醒处理完毕的摘除动作
+        //（两字段归零、行保留普通记忆化）；owner/超管门沿 status 面。
+        .route("/api/memories/{id}/ack", post(ack_memory))
         // M51（spec §5）：Agent 自编辑提案 REST 面——提案行落库（pending 待
         // 审，批准/驳回走既有 /status 面），写门 = Writer-on-目标scope
         .route("/api/memories/{id}/edit-proposal", post(edit_proposal))
@@ -996,6 +999,14 @@ struct PatchMemoryRequest {
     /// 等效或治理面，记档跟进池）。非法形态 400（与 save 面同口径）。
     #[serde(default)]
     expires_at: Option<String>,
+    /// M96（T4，spec §三）：可选 `trigger_at`——编辑面改挂到期触发
+    ///（传合法 RFC3339 = 归一设值 + `fired_at` **强制重置 None**——新
+    /// 触发周期，spec §三编辑面条款；不传 = 两键保旧——fired 状态跨
+    /// 无关编辑存活）。非法形态 400（与 save 面同口径，R-M96-T1a 归一
+    /// 单点）；显式清空同 expires_at 不做双态（清触发走 ack——归零语义
+    /// 的正门）。
+    #[serde(default)]
+    trigger_at: Option<String>,
 }
 
 async fn patch_memory(
@@ -1036,6 +1047,16 @@ async fn patch_memory(
             Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
             None => old.expires_at.clone(),
         };
+        // M96（T4，R-M96-T1a+spec §三）：trigger_at 传入即归一（fail-fast
+        // 400）+ fired_at 强制重置 None（新触发周期）；不传两键保旧——
+        // 归一单点收口（update 路径 store 不再归一，expires_at 同款）。
+        let (trigger_at, fired_at) = match &req.trigger_at {
+            Some(raw) => (
+                Some(lingtai_core::backend::normalize_trigger_at(raw)?),
+                None,
+            ),
+            None => (old.trigger_at.clone(), old.fired_at.clone()),
+        };
         let merged = NewMemory {
             type_: type_.unwrap_or_else(|| old.type_.clone()),
             scope: old.scope.clone(),
@@ -1046,11 +1067,8 @@ async fn patch_memory(
             tags: req.tags.clone().unwrap_or_else(|| old.tags.clone()),
             sources: old.sources.clone(),
             expires_at,
-            // M96（T1 编译面收口）：PATCH 请求键 T4 落地前恒保旧值
-            //（expires_at F1「不传保留旧值」同款——防编辑面静默清空
-            // 已挂账触发；改 trigger_at / fired_at 重置语义归 T4 接线）
-            trigger_at: old.trigger_at.clone(),
-            fired_at: old.fired_at.clone(),
+            trigger_at,
+            fired_at,
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -1226,6 +1244,52 @@ async fn set_status(
     let res = lt.set_status(&id, target, &actor, &reason).await;
     match res {
         Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/ack（M96，spec §六，T4）：到期提醒消费确认
+/// ——store `ack_trigger` 单事务（`trigger_at`/`fired_at` 双置 NULL、行
+/// 保留普通记忆化可检索、刷新 modified_at + `memory.ack` 事件，payload
+/// `{memory_id}`——与 `memory.due` 成对可查）。响应 `200 {acked: n}`：
+/// **幂等**——无 trigger 行（重复 ack / 迟到 ack）no-op 返回 0 也 200，
+/// 不报错。门沿 set_status 形态（spec §六「与 status 面同门」）：裁决 =
+/// admin 按条目 scope 判（personal 库即 owner/超管——默认策略同门），预
+/// 取走 `get_memory_quiet`（无副作用读——不触 last_accessed_at 检索加权
+/// 不变量）；**缺 id 在此显式 404**（与 set_status 透传 store NotFound
+/// 的差异：ack_trigger 对未知 id 静默 0，404 须由路由预取收口——幂等
+/// no-op 只对「行在场的重复 ack」成立，未知 id 是调用方错误）。无请求
+/// 体（fire 的 `fired_at` 落账由存储层扫描循环独占，wire 无输入面）。
+async fn ack_memory(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let lt = Arc::clone(&st.lt);
+    // 预取三分支（fail-closed 同 set_status，但不走 prefetch_denied——
+    // 其 Ok(None) 对「缺 id」与「在场已授权」同形，ack 须区分：缺 id 显式
+    // 404〔ack_trigger 对未知 id 静默 0，见函数文档〕，已授权放行进 ack）。
+    match lt.store.get_memory_quiet(&id).await {
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+            )
+                .into_response();
+        }
+        Ok(Some(m)) => {
+            if let Some(d) = guard.denied(&m.scope, Role::Admin) {
+                return d.rest();
+            }
+        }
+        Err(e) => return error_response(e),
+    }
+    match lt.store.ack_trigger(&id).await {
+        Ok(n) => (StatusCode::OK, Json(serde_json::json!({ "acked": n }))).into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -1514,8 +1578,9 @@ struct UpsertBySourceRequest {
     expires_at: Option<String>,
     /// M96（T2，spec §三）：可选到期触发——import（本家 mirror 格式）
     /// 逃生舱读回透传（additive 键：watch 客户端不传 = 既有行为零漂移，
-    /// 语义同 expires_at——传入即设、不传保旧值）。trigger_at 的归一
-    /// 单点由 T4 写入面收口（R-M96-T1a）；本家导出值已归一往返保形。
+    /// 语义同 expires_at——传入即设、不传保旧值）。归一已由 T4 收口
+    /// （R-M96-T1a：update 分支归本 handler、create 分支归 Lingtai::add
+    /// 单点）；本家导出值已归一往返保形。
     #[serde(default)]
     trigger_at: Option<String>,
     /// M96（T2）：可选触发记账——仅本家导出还原面使用（fired 状态一并
@@ -1641,15 +1706,18 @@ async fn upsert_by_source(
                         Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
                         None => old.expires_at.clone(),
                     },
-                    // M96（T2）：import 逃生舱读回——传入即设、不传保旧
-                    //（expires_at 同款；watch push 不携两键 → 恒保旧值零
-                    // 漂移。空串视同缺席——防裸 "" 落库后字典序恒 due 的
-                    // 伪触发；归一单点 T4 收口 R-M96-T1a）
-                    trigger_at: req
-                        .trigger_at
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| old.trigger_at.clone()),
+                    // M96（T2 接线/T4 归一 R-M96-T1a）：import 逃生舱读回
+                    //——传入即归一设值、不传保旧（expires_at 同款；watch
+                    // push 不携两键 → 恒保旧值零漂移。空串视同缺席——防
+                    // 裸 "" 落库后字典序恒 due 的伪触发）。fired_at 不联动
+                    // 重置：本家导出成对携带（fire 仅在 trigger_at 非空时置
+                    // fired_at），重置会破坏 fired 状态还原——「改 trigger_at
+                    // 重置 fired_at」是 PATCH/mem_edit 内容编辑面口径
+                    //（spec §三），非导入还原面（T2 审查顾虑②裁定）。
+                    trigger_at: match req.trigger_at.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(raw) => Some(lingtai_core::backend::normalize_trigger_at(raw)?),
+                        None => old.trigger_at.clone(),
+                    },
                     fired_at: req
                         .fired_at
                         .clone()
@@ -1690,9 +1758,11 @@ async fn upsert_by_source(
                         tags: req.tags.clone(),
                         sources: vec![req.source.clone()],
                         expires_at: req.expires_at.clone(),
-                        // M96（T2）：import 逃生舱读回透传（空串视同缺席
-                        //——防裸 "" 落库后字典序恒 due 的伪触发；fired
-                        // 状态一并还原，导出侧成对导出）
+                        // M96（T2 接线/T4 归一）：import 逃生舱读回透传
+                        //（空串视同缺席——防裸 "" 落库后字典序恒 due 的
+                        // 伪触发；fired 状态一并还原，导出侧成对导出）。
+                        // 归一在 Lingtai::add 单点（R-M96-T1a——update
+                        // 分支归本 handler，create 分支归门面，两口同形）
                         trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
                         fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
                     })
@@ -3749,11 +3819,17 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
         let v = stats_view(&st.lt).await?;
         let auto_review = auto_review_segment(&st.lt).await?;
         let feedback = feedback_segment(&st.lt).await?;
-        anyhow::Ok((v, auto_review, feedback))
+        // M96（T4，spec §七）：prospective 两键——pending（挂账未触发，
+        // 无状态门——「配了没反应」排障面）+ fired_24h（24h 窗口内已
+        // 触发未 ack）。now 服务端取（due_sched tick 同款形态）；dream
+        // 五键不动（accept-m7 冻结断言）。
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let (pending, fired_24h) = st.lt.store.prospective_stats(&now).await?;
+        anyhow::Ok((v, auto_review, feedback, pending, fired_24h))
     }
     .await;
     match combined {
-        Ok((v, auto_review, feedback)) => {
+        Ok((v, auto_review, feedback, pending, fired_24h)) => {
             let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
                 serde_json::Value::Object(serde_json::Map::from_iter(
                     pairs.iter().map(|(k, n)| (k.clone(), serde_json::json!(n))),
@@ -3788,6 +3864,13 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "events_tail": tail,
                     "auto_review": auto_review,
                     "feedback": feedback,
+                    // M96（T4，spec §七）：additive 顶层段——排障定位
+                    // 「配了没反应」：pending 不动 = 没进扫描面（pending
+                    // 待审），fired_24h 有数 = fire 了没消费。
+                    "prospective": {
+                        "pending": pending,
+                        "fired_24h": fired_24h,
+                    },
                 })),
             )
                 .into_response()
@@ -3798,24 +3881,29 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
 
 // ---- M95（O-4 裁定）：GET /api/events 事件游标增量读 ----
 
-/// （M95 终审 F-1，R-M95-F-1）events 路由 kind 白名单：仅记忆变更四类
-/// （dream 自动批准 / rewrite 联动失效 / M51 两提案 apply）——与 MCP
-/// listen 提取面的 supply-relevant 集收敛（常量单源 core，勿手抄字符串；
-/// `INVALIDATE_EVENT_KIND` 自本修复起转 pub）。其余 kind（feedback /
+/// （M95 终审 F-1，R-M95-F-1）events 路由 kind 白名单：记忆变更四类
+/// （dream 自动批准 / rewrite 联动失效 / M51 两提案 apply）+ M96 due/ack
+/// 两类（到期触发与消费确认——spec §五：hooks/listen/webhook 三消费面
+/// 共用的事件流；常量单源 core，勿手抄字符串）。其余 kind（feedback /
 /// 提案 proposed / webhook 审计 / conflicts.opened 等）不出路由——
 /// authed 恒可读的路由面只放记忆变更行。
-const EVENTS_ROUTE_KINDS: [&str; 4] = [
+const EVENTS_ROUTE_KINDS: [&str; 6] = [
     lingtai_core::APPROVED_EVENT_KIND,
     lingtai_core::INVALIDATE_EVENT_KIND,
     lingtai_core::EVENT_MEMORY_EDIT_APPLIED,
     lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED,
+    // M96（T4，spec §五）：due→ack 成对入白名单（消费确认闭环的事件面）
+    lingtai_core::backend::MEMORY_DUE_EVENT_KIND,
+    lingtai_core::backend::MEMORY_ACK_EVENT_KIND,
 ];
 
-/// （M95 终审 F-1）payload 投影白名单键：仅三 id 键——四类 kind 真实
-/// payload 键域中纯 id 键（提取面 `event_memory_ids` 同键域）；query/
-/// signal/reason/pipeline/proposal_id 等一律不回显（检索原文等用户输入
-/// 与管道元数据不出 authed 恒可读的路由面——跨租户泄露面收敛）。
-const EVENTS_PAYLOAD_ALLOW_KEYS: [&str; 3] = ["memory_id", "target_id", "memory_ids"];
+/// （M95 终审 F-1）payload 投影白名单键：id 三键 + M96 `trigger_at`
+/// （due 事件的呈现键——到期时刻对订阅方有信息量；**body 永不出**——
+/// events 路由是 skills 订阅面，正文经 MCP `mem_get` 按需取，沿 M95
+/// 跨租户泄露教训）。query/signal/reason/pipeline/proposal_id/scope 等
+/// 一律不回显（检索原文等用户输入与管理面配置字段不出 authed 恒可读
+/// 的路由面——跨租户泄露面收敛）。
+const EVENTS_PAYLOAD_ALLOW_KEYS: [&str; 4] = ["memory_id", "target_id", "memory_ids", "trigger_at"];
 
 /// payload 白名单投影：在 serde_json Value 上重建 object，仅保留白名单键
 /// （缺键跳过；非 object payload → 空 object；envelope {id, kind, actor,
@@ -3845,14 +3933,14 @@ struct EventsQuery {
 
 /// GET /api/events：事件游标增量读 `{events, next}`——webhook 投递面
 /// `list_events_since` 的 REST 形态（同一游标原语，O-4 裁定），MCP 订阅
-/// listen 循环 rest 网关形态的数据源。（M95 终审 F-1）行限记忆变更四类
-/// kind（[`EVENTS_ROUTE_KINDS`]），payload 投影为 id 键白名单
-/// （[`EVENTS_PAYLOAD_ALLOW_KEYS`]——memory_id/target_id/memory_ids），
-/// 无正文/无用户输入回显/无管理面配置字段；`Event` 无 serde derive →
-/// `json!` 手拼，stats handler 同款先例。`next` = **原始批**批末 id
-/// （kind 过滤不回退游标——webhook 投递面同款语义：被滤 kind 照推游标，
-/// 下批不重读、不漏行）。空原始批 next = null。已认证全局门（stats 同款
-/// ——本树 auth_mw 统一 401 早退，不做逐 scope 判定）。
+/// listen 循环 rest 网关形态的数据源。（M95 终审 F-1）行限记忆变更类
+/// kind（[`EVENTS_ROUTE_KINDS`]——M95 四类 + M96 due/ack 两类），payload
+/// 投影为白名单键（[`EVENTS_PAYLOAD_ALLOW_KEYS`]——id 三键 + M96
+/// trigger_at），无正文/无用户输入回显/无管理面配置字段；`Event` 无
+/// serde derive → `json!` 手拼，stats handler 同款先例。`next` = **原始
+/// 批**批末 id（kind 过滤不回退游标——webhook 投递面同款语义：被滤
+/// kind 照推游标，下批不重读、不漏行）。空原始批 next = null。已认证
+/// 全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）。
 async fn events_list(State(st): State<Arc<AppState>>, Query(p): Query<EventsQuery>) -> Response {
     let after = p.after.unwrap_or_default();
     let after = after.trim();

@@ -569,9 +569,12 @@ mod tests {
         let root = lt.export_md(out.path()).await.unwrap();
         let path_of = |id: &str| root.join("personal/hjx/memories").join(format!("{id}.md"));
         let f = std::fs::read_to_string(path_of(&m.id)).unwrap();
+        // R-M96-T1a（T4）：写入面归一收口后落库串恒为 UTC Z 纳秒定长
+        // 形态（Lingtai::add 单点）——导出面读回归一串（T2 时的裸入参
+        // 形态断言随归一落地滚动）
         assert!(
-            f.contains("trigger_at: 2026-12-05T00:00:00Z"),
-            "挂账行导出含 trigger_at：\n{f}"
+            f.contains("trigger_at: 2026-12-05T00:00:00.000000000Z"),
+            "挂账行导出含 trigger_at（归一形态）：\n{f}"
         );
         assert!(!f.contains("fired_at"), "未触发无 fired_at 键");
         // 普通行零漂移：两键俱缺（既有导出形态不变）
@@ -596,8 +599,8 @@ mod tests {
             "fire 后导出含 fired_at（归一形态）：\n{f2}"
         );
         assert!(
-            f2.contains("trigger_at: 2026-12-05T00:00:00Z"),
-            "fire 后 trigger_at 保留（未 ack）"
+            f2.contains("trigger_at: 2026-12-05T00:00:00.000000000Z"),
+            "fire 后 trigger_at 保留（未 ack；归一形态）"
         );
     }
 

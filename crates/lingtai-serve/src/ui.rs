@@ -1387,9 +1387,10 @@ async fn ui_edit(
                 .collect(),
             sources: old.sources.clone(),
             // 终审 I-1：UI 表单无 TTL 字段——恒保旧值（防静默清空变永续）；
-            // M96（T1 编译面收口）：trigger/fired 同款恒保旧值（UI 表单无
-            // prospective 字段——编辑不得静默清掉已挂账触发；T4 接线时沿
-            // PATCH 的 match 形态扩展）
+            // M96（T4 后现状）：UI 表单无 prospective 字段——trigger/fired
+            // 同款恒保旧值（编辑不得静默清掉已挂账触发；trigger_at 的编辑
+            // 正门是 REST PATCH——传值即归一设值 + fired_at 重置，UI 面扩展
+            // 未入 M96 任务面）
             expires_at: old.expires_at.clone(),
             trigger_at: old.trigger_at.clone(),
             fired_at: old.fired_at.clone(),
