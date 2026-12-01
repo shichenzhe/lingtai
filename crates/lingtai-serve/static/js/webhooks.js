@@ -120,10 +120,9 @@ function openForm(w) {
     fields: [
       { name: "url", label: "接收端点（http/https）", required: true, value: w?.url, span: 2,
         placeholder: "https://example.invalid/hook" },
-      ...KIND_FAMILIES.map(([v, l]) => ({
-        name: `k_${v.replace(/[.*]/g, "_")}`, label: `${l}（${v}）`, type: "checkbox",
-        value: w ? (w.kinds ?? []).includes(v) : false,
-      })),
+      { name: "kinds", label: "事件过滤（族通配，可多选；不选 = 全部事件）", type: "checks",
+        options: KIND_FAMILIES.map(([v, l]) => [v, `${l}（${v}）`]),
+        value: w ? (w.kinds ?? []).filter((k) => k.endsWith(".*")) : [], span: 2 },
       { name: "extra", label: "精确 kind 补充（逗号分隔）", value: w
         ? (w.kinds ?? []).filter((k) => !k.endsWith(".*")).join(",") : "", span: 2,
         placeholder: "memories.approved" },
@@ -132,7 +131,7 @@ function openForm(w) {
     ],
     onSubmit: async (v, h) => {
       const kinds = [...new Set([
-        ...KIND_FAMILIES.filter(([fam]) => v[`k_${fam.replace(/[.*]/g, "_")}`]).map(([fam]) => fam),
+        ...(v.kinds ?? []),
         ...String(v.extra ?? "").split(",").map((s) => s.trim()).filter(Boolean),
       ])];
       try {

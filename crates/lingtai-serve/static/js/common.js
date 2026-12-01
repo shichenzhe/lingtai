@@ -128,7 +128,15 @@ export function modalForm({ title, icon = "✎", fields = [], okText = "保 存"
           <input type="checkbox" name="${esc(f.name)}"${f.value ? " checked" : ""}> ${esc(f.label)}</label></div>`;
     }
     let ctl;
-    if (f.type === "select") {
+    if (f.type === "checks") {
+      // 多选组：一个 field 内 flex wrap 复选（值 = 勾选项数组）——避免
+      // 逐复选各占一行把模态撑高
+      const sel = new Set(f.value ?? []);
+      ctl = `<div data-checks="${esc(f.name)}" style="display:flex;gap:12px;flex-wrap:wrap;padding-top:6px">
+        ${(f.options ?? []).map(([v, l]) => `<label style="display:flex;gap:4px;align-items:center;white-space:nowrap">
+          <input type="checkbox" data-v="${esc(v)}"${sel.has(v) ? " checked" : ""}> ${esc(l)}</label>`).join("")}
+      </div>`;
+    } else if (f.type === "select") {
       ctl = `<select class="lt-select" name="${esc(f.name)}">${(f.options ?? [])
         .map(([v, l]) => `<option value="${esc(v)}"${f.value === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
     } else if (f.type === "textarea") {
@@ -158,8 +166,13 @@ export function modalForm({ title, icon = "✎", fields = [], okText = "保 存"
     ev.preventDefault();
     const values = {};
     for (const f of fields) {
-      const el = ev.target.elements[f.name];
-      values[f.name] = f.type === "checkbox" ? el.checked : el.value;
+      if (f.type === "checks") {
+        values[f.name] = [...dlg.querySelectorAll(`[data-checks="${f.name}"] input:checked`)]
+          .map((c) => c.dataset.v);
+      } else {
+        const el = ev.target.elements[f.name];
+        values[f.name] = f.type === "checkbox" ? el.checked : el.value;
+      }
     }
     okBtn.disabled = true;
     okBtn.innerHTML = `<span class="spin"></span>提交中`;

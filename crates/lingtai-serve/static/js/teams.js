@@ -63,7 +63,8 @@ function render() {
     <div class="lt-card-body" style="padding:8px">
       <div class="lt-teamlist">${
         teams.map((t) => `
-        <button type="button" class="${t === state.team ? "active" : ""}" data-team="${esc(t)}">
+        <button type="button" class="${t === state.team ? "active" : ""}" data-team="${esc(t)}"
+          title="${esc(state.metas.find((m) => m.scope === t)?.note ?? "")}">
           <span class="tname">${esc(t)}</span>
           <span class="lt-tag default no-dot">${memberCount(t)}</span>
         </button>`).join("") ||
@@ -148,6 +149,7 @@ function renderMembers() {
         </tr>`).join("")}
       </tbody></table></div>`
     : EMPTY(state.mFilter.q || state.mFilter.role ? "当前筛选下无成员" : "暂无成员行——该 team 子树无成员默认授权");
+  const tMeta = state.metas.find((m) => m.scope === t);
   panel.innerHTML = `
 <div class="fade-in">
 <div class="lt-card">
@@ -155,6 +157,11 @@ function renderMembers() {
     <span class="extra"><code>${esc(t)}</code>
       <span class="lt-tag default no-dot">${state.members.length} 人</span>
       <button class="lt-btn sm primary" id="btn-add-member">✚ 新增 / 更新成员</button></span>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--ant-split)">
+    <span class="text-body-3" style="flex:none">团队备注：</span>
+    <span style="flex:1;color:${tMeta?.note ? "var(--ant-text)" : "var(--ant-text-4)"}">${esc(tMeta?.note || "未设置")}</span>
+    <button class="lt-btn sm" id="btn-team-note">${tMeta?.note ? "编辑备注" : "设置备注"}</button>
   </div>
   <form id="m-toolbar" class="lt-toolbar">
     <div class="lt-field grow"><label>用户</label>
@@ -171,6 +178,9 @@ function renderMembers() {
 </div>`;
   const mrst = $("btn-m-reset");
   if (mrst) mrst.onclick = () => { state.mFilter.q = ""; state.mFilter.role = ""; renderMembers(); };
+  const tn = $("btn-team-note");
+  if (tn) tn.onclick = () => openMeta(state.metas.find((m) => m.scope === t)
+    ?? { scope: t, visibility: "internal" });
   const mtb = $("m-toolbar");
   if (mtb) mtb.onsubmit = (ev) => {
     ev.preventDefault();
@@ -308,15 +318,23 @@ function openNewTeam() {
       { name: "user", label: "首名成员（username）", required: true, span: 2,
         type: state.users.length ? "select" : "text", options: state.users.map((u) => [u, u]),
         placeholder: "团队身份由成员/档位/归属任一行涌现" },
-      { name: "role", label: "成员角色", type: "select", value: "reader", options: ROLE_OPTIONS, span: 2 },
+      { name: "role", label: "成员角色", type: "select", value: "reader", options: ROLE_OPTIONS },
+      { name: "note", label: "团队备注（可选；后续可编辑）", type: "textarea",
+        value: "", rows: 2, span: 2, placeholder: "团队定位 / 负责人 / 备注…" },
     ],
     onSubmit: async (v, h) => {
+      const team = v.team.trim();
       try {
-        await api(`/api/teams/${encodeURIComponent(v.team.trim())}/members/${encodeURIComponent(v.user)}`, {
+        await api(`/api/teams/${encodeURIComponent(team)}/members/${encodeURIComponent(v.user)}`, {
           method: "PUT", body: JSON.stringify({ role: v.role }),
         });
-        state.team = v.team.trim();
-        message(`团队 ${v.team} 已创建（首成员 ${v.user}）`);
+        if (v.note.trim()) {
+          await api(`/api/scope-meta/${encodeURIComponent(team)}`, {
+            method: "PUT", body: JSON.stringify({ visibility: "internal", note: v.note.trim() }),
+          });
+        }
+        state.team = team;
+        message(`团队 ${team} 已创建（首成员 ${v.user}${v.note.trim() ? " + 备注" : ""}）`);
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }
