@@ -110,6 +110,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/handoffs/{id}/cancel", post(ui_handoff_cancel))
         .route("/ui/handoffs/{id}/redirect", post(ui_handoff_redirect))
         .route("/ui/handoffs/{id}/decline", post(ui_handoff_decline))
+        // 2026-12-01 起交接单后续两块管理闭环：webhooks 订阅管理页
+        // （M64 五路由 UI 皮，secret 一次性显示沿 token 先例）+ 矛盾
+        // 人工裁决队列（M86 A3 resolve 的 UI 面，review 页第四段）
+        .route("/webhooks", get(webhooks_page))
+        .route("/ui/webhooks", post(ui_webhook_create))
+        .route("/ui/webhooks/{id}/toggle", post(ui_webhook_toggle))
+        .route("/ui/webhooks/{id}/delete", post(ui_webhook_delete))
+        .route("/ui/webhooks/{id}/replay", post(ui_webhook_replay))
+        .route("/ui/conflicts/{id}/resolve", post(ui_conflict_resolve))
         // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
         .route("/ui/memories/{id}/edit", post(ui_edit))
@@ -1231,6 +1240,354 @@ async fn ui_handoff_decline(
     }
 }
 
+// ---- Webhooks 管理页 /webhooks（2026-12-01）：M64 五路由的 UI 皮 ----
+//
+// 门沿 users 族（user_management_denied 超管门，webhooks.rs 同款）；
+// secret 管理面脱敏（尾 4 位）与创建一次性全量显示（R-M64-4 沿
+// UserTokenDto 先例——结果页不走 303）。
+
+/// GET /webhooks：订阅列表 + 建表单（+ 创建结果页形态：`created`
+/// Some 时页首一次性显示 secret 全量）。
+async fn webhooks_page(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let rows = match st.lt.store.list_webhooks().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    // 创建结果（一次性 secret 显示）由 ui_webhook_create 渲染——列表页
+    // 本体不承载
+    render_webhooks_page(&rows, None, auth.as_deref()).await
+}
+
+/// 建/改后的重渲染形态：`banner` = 一次性 secret 提示（ok-token 横幅）。
+async fn render_webhooks_page(
+    rows: &[lingtai_core::backend::WebhookRecord],
+    banner: Option<String>,
+    auth: Option<&AuthContext>,
+) -> Response {
+    let secret_tail = |s: &str| -> String {
+        let n = s.chars().count();
+        s.chars().skip(n.saturating_sub(4)).collect()
+    };
+    let list_html = if rows.is_empty() {
+        String::from("<p class=\"meta\">暂无订阅。</p>")
+    } else {
+        let mut t = String::from(
+            "<table class=\"fields\">\n<tr><th>url</th><th>kinds</th><th>enabled</th>\
+             <th>secret</th><th>cursor</th><th>created_at</th><th>操作</th></tr>\n",
+        );
+        for w in rows {
+            let toggle_label = if w.enabled { "停用" } else { "启用" };
+            t.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td>\
+                 <td>…{}</td><td><code>{}</code></td><td>{}</td>\
+                 <td><form class=\"inline\" method=\"post\" action=\"/ui/webhooks/{}/toggle\">\
+                 <button type=\"submit\">{}</button></form> \
+                 <form class=\"inline\" method=\"post\" action=\"/ui/webhooks/{}/replay\">\
+                 <input type=\"text\" name=\"after\" placeholder=\"after(可空=全量)\" style=\"width:10rem\"> \
+                 <button type=\"submit\">回放</button></form> \
+                 <form class=\"inline\" method=\"post\" action=\"/ui/webhooks/{}/delete\">\
+                 <button type=\"submit\" class=\"danger\">删除</button></form></td></tr>\n",
+                html_escape(&w.url),
+                html_escape(&w.kinds.join(", ")),
+                if w.enabled { "✓" } else { "✗" },
+                html_escape(&secret_tail(&w.secret)),
+                html_escape(&w.last_delivered_id),
+                html_escape(w.created_at.get(..19).unwrap_or(&w.created_at)),
+                urlencode(&w.id),
+                toggle_label,
+                urlencode(&w.id),
+                urlencode(&w.id),
+            ));
+        }
+        t.push_str("</table>");
+        t
+    };
+    let create_form = "<h2>新建订阅</h2>\n\
+         <form class=\"edit\" method=\"post\" action=\"/ui/webhooks\">\n\
+         <label>接收端点（http/https）\n\
+         <input type=\"text\" name=\"url\" placeholder=\"https://example.invalid/hook\" required></label>\n\
+         <label>kinds 过滤（逗号分隔，空 = 全部；支持 prefix.* 通配）\n\
+         <input type=\"text\" name=\"kinds\" placeholder=\"memories.approved,dream.*\"></label>\n\
+         <label>secret（可空 = 服务端生成 32 字节 CSPRNG hex；显式给须 ≥16 字符）\n\
+         <input type=\"text\" name=\"secret\" placeholder=\"留空自动生成\"></label>\n\
+         <button type=\"submit\" class=\"primary\">创建订阅</button>\n\
+         </form>\n\
+         <p class=\"meta\">HMAC-SHA256 签名密钥仅在创建响应一次性显示（管理面此后只见尾 4 位）。</p>";
+    let banner_html = banner
+        .map(|b| format!("<p class=\"ok-token\">{b}</p>\n"))
+        .unwrap_or_default();
+    let body = format!("<h1>Webhooks 订阅</h1>\n{banner_html}{list_html}\n{create_form}");
+    Html(page_named(
+        "Webhooks · 灵台",
+        "webhooks",
+        &body,
+        nav_admin_links(auth),
+    ))
+    .into_response()
+}
+
+/// 建/删/改/replay 后的列表页快速重取（门已过，错误即通用响应）。
+async fn webhooks_rows(st: &Arc<AppState>) -> Vec<lingtai_core::backend::WebhookRecord> {
+    st.lt.store.list_webhooks().await.unwrap_or_default()
+}
+
+/// POST /ui/webhooks：创建订阅（url 校验 + secret 规则照搬 REST create；
+/// secret 全量一次性在结果页显示——不走 303，R-M64-4）。
+async fn ui_webhook_create(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Form(f): Form<UiWebhookCreateForm>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let url = match validate_webhook_url(&f.url) {
+        Ok(u) => u,
+        Err(msg) => return ui_handoff_bad_request(&msg),
+    };
+    let kinds: Vec<String> = f
+        .kinds
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let secret = match f.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if s.chars().count() < 16 {
+                return ui_handoff_bad_request(
+                    "secret 显式给定须 ≥16 字符（HMAC 安全下限；留空由服务端生成）",
+                );
+            }
+            s.to_string()
+        }
+        None => crate::auth::generate_user_token(),
+    };
+    let w = match st.lt.store.create_webhook(&url, &secret, &kinds).await {
+        Ok(w) => w,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
+    audit_webhook_ui(
+        &st,
+        "webhook.created",
+        &actor,
+        serde_json::json!({ "id": w.id, "url": w.url, "kinds": w.kinds }),
+    )
+    .await;
+    let rows = webhooks_rows(&st).await;
+    let banner = format!(
+        "订阅已创建。secret（<b>仅此一次显示，请立即保存</b>）：<code>{}</code>",
+        html_escape(&secret)
+    );
+    // 创建结果页一次性形态（沿 users token 先例：不走 303，secret 仅此
+    // 一屏可见）
+    render_webhooks_page(&rows, Some(banner), auth.as_deref()).await
+}
+
+/// 建订阅表单形态：url + kinds（逗号分隔）+ secret（可空=服务端生成）。
+#[derive(Deserialize)]
+struct UiWebhookCreateForm {
+    url: String,
+    #[serde(default)]
+    kinds: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+/// POST /ui/webhooks/{id}/toggle：enabled 翻转（PATCH update 的 UI 形态）；
+/// 303 回列表。
+async fn ui_webhook_toggle(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let current = st
+        .lt
+        .store
+        .list_webhooks()
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|w| w.id == id));
+    let Some(w) = current else {
+        return ui_handoff_not_found();
+    };
+    match st
+        .lt
+        .store
+        .update_webhook(&id, None, None, Some(!w.enabled))
+        .await
+    {
+        Ok(Some(updated)) => {
+            let actor = crate::api::user_mgmt_actor(&auth, &headers);
+            audit_webhook_ui(
+                &st,
+                "webhook.updated",
+                &actor,
+                serde_json::json!({ "id": updated.id, "enabled": updated.enabled }),
+            )
+            .await;
+            Redirect::to("/webhooks").into_response()
+        }
+        Ok(None) => ui_handoff_not_found(),
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+/// POST /ui/webhooks/{id}/delete：删订阅（游标/attempts kv 残留无害——
+/// 订阅已删即永不触达）；303 回列表。
+async fn ui_webhook_delete(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    match st.lt.store.delete_webhook(&id).await {
+        Ok(true) => {
+            let actor = crate::api::user_mgmt_actor(&auth, &headers);
+            audit_webhook_ui(
+                &st,
+                "webhook.deleted",
+                &actor,
+                serde_json::json!({ "id": id }),
+            )
+            .await;
+            Redirect::to("/webhooks").into_response()
+        }
+        Ok(false) => ui_handoff_not_found(),
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+/// POST /ui/webhooks/{id}/replay 表单形态：after 可空（空 = 回拨最早，
+/// 全量回放——M72 R-M72-1）。
+#[derive(Deserialize)]
+struct UiWebhookReplayForm {
+    after: Option<String>,
+}
+
+/// POST /ui/webhooks/{id}/replay：游标回拨（set_webhook_cursor 为准，
+/// 并发删除下静默 no-op）；303 回列表。
+async fn ui_webhook_replay(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<UiWebhookReplayForm>,
+) -> Response {
+    if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let after = f.after.as_deref().map(str::trim).unwrap_or("");
+    match st.lt.store.set_webhook_cursor(&id, after).await {
+        Ok(()) => {
+            let actor = crate::api::user_mgmt_actor(&auth, &headers);
+            audit_webhook_ui(
+                &st,
+                "webhook.replayed",
+                &actor,
+                serde_json::json!({ "id": id, "after": after }),
+            )
+            .await;
+            Redirect::to("/webhooks").into_response()
+        }
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
+/// webhook url 校验（webhooks.rs `validate_url` 同款规则：http/https
+/// scheme + 非空 host + 长度上限）。
+fn validate_webhook_url(url: &str) -> Result<String, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("url 不能为空".to_string());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("url {url:?} 非法：须以 http:// 或 https:// 开头"));
+    }
+    if url.chars().count() > 2048 {
+        return Err("url 超长（上限 2048 字符）".to_string());
+    }
+    Ok(url)
+}
+
+async fn audit_webhook_ui(st: &Arc<AppState>, kind: &str, actor: &str, payload: serde_json::Value) {
+    crate::api::audit_user_event_payload(st, kind, actor, payload).await;
+}
+
+/// 矛盾裁决表单形态：action（confirm/dismiss）+ confirm 时的 keep 侧
+///（left/right）。
+#[derive(Deserialize)]
+struct UiConflictResolveForm {
+    action: String,
+    #[serde(default)]
+    keep: Option<String>,
+}
+
+/// POST /ui/conflicts/{id}/resolve：人工裁决（M86 A3）。owner 门照搬
+/// REST（普通用户仅本人库记录，越权 404 同形）；动作经
+/// [`Lingtai::resolve_conflict`] 高层门面单事务（abandon/restore/reason
+/// 细节在门面内）；303 回审核队列。
+async fn ui_conflict_resolve(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<UiConflictResolveForm>,
+) -> Response {
+    let guard = match guard_of(&st, auth.clone()).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let row = match st.lt.store.get_conflict(&id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return ui_handoff_not_found(),
+        Err(e) => return crate::api::error_response(e),
+    };
+    if let Some(view) = guard.scope_view() {
+        if row.owner != view.user {
+            return ui_handoff_not_found();
+        }
+    }
+    let action = match f.action.as_str() {
+        "confirm" => lingtai_core::model::ConflictAction::Confirm,
+        "dismiss" => lingtai_core::model::ConflictAction::Dismiss,
+        other => {
+            return ui_handoff_bad_request(&format!("action {other:?} 非法（confirm/dismiss）"));
+        }
+    };
+    // keep 侧：confirm 必带（left/right），dismiss 无需
+    let keep = match (f.action.as_str(), f.keep.as_deref()) {
+        ("dismiss", _) => None,
+        (_, Some("left")) => Some(lingtai_core::model::ConflictSide::Left),
+        (_, Some("right")) => Some(lingtai_core::model::ConflictSide::Right),
+        (_, other) => {
+            return ui_handoff_bad_request(&format!("confirm 需 keep=left|right，got {other:?}"));
+        }
+    };
+    let actor = crate::api::user_mgmt_actor(&auth, &headers);
+    match st.lt.resolve_conflict(&id, action, keep, &actor).await {
+        Ok(_rec) => Redirect::to("/review").into_response(),
+        Err(e) => crate::api::error_response(e),
+    }
+}
+
 /// 单条 source 指针 → 安全 HTML：`lt:t:` 走 transcript 下钻页；五记忆
 /// 指针族（后缀即记忆 id，前缀集与 MCP `mem_source` 的
 /// `memory_pointer_id` 同口径——M34 簇/M44 晋升泛化/M51 提案目标，
@@ -1443,7 +1800,7 @@ fn wide_page(name: &str) -> bool {
 pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -> String {
     let admin = if admin_nav {
         "<span class=\"admin\"><a href=\"/acl\">ACL</a><a href=\"/users\">用户</a>\
-         <a href=\"/project-team\">项目</a><a href=\"/teams\">团队</a></span>"
+         <a href=\"/project-team\">项目</a><a href=\"/teams\">团队</a><a href=\"/webhooks\">Webhooks</a></span>"
     } else {
         ""
     };
@@ -1639,17 +1996,87 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
     };
     let pending_rows: Vec<(Memory, Option<String>)> =
         pending.into_iter().map(|m| (m, None)).collect();
+    // M86 A3 人工裁决队列（2026-12-01 起 UI 面）：open 态 ConflictRecord
+    // 行（与 REST /api/conflicts 同门同口径——普通用户 owner=本人，超管/
+    // 无鉴权全量；含近期已裁决记录供回溯，open 在前）
+    let owner_filter = view.map(|v| v.user.as_str());
+    let queue = st.lt.store.list_conflicts(owner_filter, &[], 50).await;
+    let queue = match queue {
+        Ok(q) => q,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let queue_html = if queue.is_empty() {
+        "<p class=\"meta\">暂无人工裁决记录。</p>".to_string()
+    } else {
+        let mut t = String::from(
+            "<table class=\"fields\">\n<tr><th>kind</th><th>left</th><th>right</th>\
+             <th>status</th><th>evidence</th><th>裁决（open 态）</th></tr>\n",
+        );
+        for c in &queue {
+            let link = |id: &str| -> String {
+                format!(
+                    "<a href=\"/memories/{}\">{}</a>",
+                    urlencode(id),
+                    html_escape(&truncate_chars(id, 12))
+                )
+            };
+            let actions = if c.status == lingtai_core::model::ConflictStatus::Open {
+                format!(
+                    "<form class=\"inline\" method=\"post\" action=\"/ui/conflicts/{}/resolve\">\
+                     <input type=\"hidden\" name=\"action\" value=\"confirm\">\
+                     <input type=\"hidden\" name=\"keep\" value=\"left\">\
+                     <button type=\"submit\" class=\"danger\">确认·留左</button></form> \
+                     <form class=\"inline\" method=\"post\" action=\"/ui/conflicts/{}/resolve\">\
+                     <input type=\"hidden\" name=\"action\" value=\"confirm\">\
+                     <input type=\"hidden\" name=\"keep\" value=\"right\">\
+                     <button type=\"submit\" class=\"danger\">确认·留右</button></form> \
+                     <form class=\"inline\" method=\"post\" action=\"/ui/conflicts/{}/resolve\">\
+                     <input type=\"hidden\" name=\"action\" value=\"dismiss\">\
+                     <button type=\"submit\">误报驳回</button></form>",
+                    urlencode(&c.id),
+                    urlencode(&c.id),
+                    urlencode(&c.id)
+                )
+            } else {
+                c.resolution
+                    .as_deref()
+                    .map(html_escape)
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            t.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                html_escape(&format!("{:?}", c.kind)),
+                link(&c.left_id),
+                c.right_id
+                    .as_deref()
+                    .map(link)
+                    .unwrap_or_else(|| "—".to_string()),
+                html_escape(c.status.as_str()),
+                c.evidence
+                    .as_deref()
+                    .map(|s| html_escape(&truncate_chars(s, 40)))
+                    .unwrap_or_else(|| "—".to_string()),
+                actions,
+            ));
+        }
+        t.push_str("</table>");
+        t
+    };
     let body = format!(
         "<h1>审核队列</h1>\n\
 <h2>待审核（pending）</h2>\n{}\n\
 <h2>矛盾待裁决（conflict）</h2>\n{}\n\
 <h2>自动批准（dream）</h2>\n\
 <p class=\"meta\">M30 起四管道（encode/upgrade/profile/audit）产出自动批准生效，无需人工动作——\
-本段为最近 {} 条审计回放（memories.approved 事件）；误批条目经详情页版本历史回滚。</p>\n{}",
+本段为最近 {} 条审计回放（memories.approved 事件）；误批条目经详情页版本历史回滚。</p>\n{}\n\
+<h2>人工裁决队列（conflicts）</h2>\n\
+<p class=\"meta\">M86 A3：confirm = 矛盾成立（保留侧恢复 active、弃侧归档）；dismiss = 误报\
+（Conflict 记忆恢复 active）。裁决经 Lingtai 门面单事务。</p>\n{}",
         render_queue(&pending_rows, "暂无待审核记忆。", false),
         render_queue(&conflicts, "暂无矛盾记忆。", true),
         REVIEW_APPROVED_LIMIT,
         render_approved(&approved),
+        queue_html,
     );
     Html(page_named(
         "审核队列 · 灵台",
