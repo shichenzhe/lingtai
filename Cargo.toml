@@ -2,6 +2,14 @@
 resolver = "2"
 members = ["crates/lingtai-core", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli", "crates/lingtai-dream", "crates/lingtai-ingest"]
 
+# [profile.dev]（2026-12-02 编译性能治理）：59 个集成测试二进制 + 94GB
+# incremental 缓存的体积根源是完整变量级调试信息（core rlib 77MB、
+# deps/ 8.8 万条目）。debug = "line-tables-only" 保留行号与 backtrace、
+# 砍掉变量级信息——链接时间与缓存体积大幅下降。profile.test 继承
+# dev，无需单列；release 不动。
+[profile.dev]
+debug = "line-tables-only"
+
 [workspace.package]
 edition = "2024"
 rust-version = "1.85"

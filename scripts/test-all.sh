@@ -26,13 +26,18 @@
 #   LINGTAI_TEST_PG_DSN        缺省 @15436/lingtai_tantivy（tantivy 逃生舱路径）
 #   LINGTAI_TEST_PGSEARCH_DSN  缺省 @15436/lingtai_test（pg_search 主路径）
 #   LINGTAI_TEST_AGE_DSN       缺省 @15436/lingtai_age（AGE 图引擎）
-#   LINGTAI_TEST_NEO4J_URI     缺省 neo4j @17687（Bolt）
+#   LINGTAI_TEST_NEO4J_URI     缺省**不再注入**（R-PERF-1，2026-12-02 用户裁定
+#                              「Neo4j 暂不需要，保留适配代码即可」）——未设置时
+#                              Neo4j 用例 skip-warn 立即跳过（graph.rs neo4j_env
+#                              守卫）；要跑真库矩阵时显式注入
+#                              `LINGTAI_TEST_NEO4J_URI=neo4j://…` 即可，适配代码零改动。
 #   LINGTAI_TEST_LDAP_URL      缺省 openldap @1389（M50 LDAP 真库矩阵）
 # 注意：
 #   1. 容器未起时对应 PG/图/LDAP 用例**静默降级**（skip-warn 只跑 sqlite，
 #      测试数不变）——全段过 ≠ 双后端真跑了；跑前确认容器活着
-#      （docker --context colima-dev ps——PG 面 = lingtai-pg17-all @15436 +
-#      neo4j @17687 两容器；LDAP 面 = lingtai-openldap-test @1389，**非常驻**
+#      （docker --context colima-dev ps——PG 面 = lingtai-pg17-all @15436
+#      一容器（Neo4j @17687 已随 R-PERF-1 退出常驻矩阵，显式注入 URI 才跑）；
+#      LDAP 面 = lingtai-openldap-test @1389，**非常驻**
 #      ——测试矩阵惯例跑前起跑完 down，起停见 environments/ldap/README.md；
 #      实例级引导〔lingtai_ro 角色 / lingtai_noext /
 #      lingtai_test_restore 库 / lingtai_age 建 age 扩展与图〕容器重建后
@@ -74,11 +79,13 @@ trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 : "${LINGTAI_TEST_PG_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_tantivy}"
 : "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test}"
 : "${LINGTAI_TEST_AGE_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_age}"
-: "${LINGTAI_TEST_NEO4J_URI:=neo4j://neo4j:lingtai-neo4j@127.0.0.1:17687}"
+# R-PERF-1（2026-12-02）：LINGTAI_TEST_NEO4J_URI 缺省注入移除——用户裁定
+# 「Neo4j 暂不需要，保留适配代码即可」。外部已 export 时环境继承自然生效
+# （要跑真库矩阵：LINGTAI_TEST_NEO4J_URI=neo4j://neo4j:…@127.0.0.1:17687）。
 : "${LINGTAI_TEST_LDAP_URL:=ldap://127.0.0.1:1389}"
-export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_NEO4J_URI LINGTAI_TEST_LDAP_URL
+export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_LDAP_URL
 
-echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / NEO4J 17687 / LDAP 1389（非常驻，未起即静默降级）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
+echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / LDAP 1389（非常驻，未起即静默降级）；NEO4J 按 R-PERF-1 缺省不注入（显式设 URI 才跑）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output
 
 echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"

@@ -33,7 +33,7 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 
 ### 测试环境与陷阱
 
-- **PG/图引擎真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵（2026-11-24 起）**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/pg17-all/`。
+- **PG/图引擎真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵（2026-11-24 起）**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器，**R-PERF-1 2026-12-02 起缺省不注入**——用户裁定「Neo4j 暂不需要，保留适配代码」，未设置即 skip-warn 跳过，要跑真库显式注入 URI）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/pg17-all/`。
 - **容器未起时用例静默降级**（skip-warn 只跑 sqlite，测试数不变）——全绿 ≠ 双后端真跑了。跑前用 `docker --context colima-dev ps` 确认容器活着。
 - **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另 M20 守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
 - **plain `cargo test --workspace` 不执行 example 单测**（只编译；M19 教训）——全量口径必须 `--all-targets`。

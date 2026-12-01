@@ -786,7 +786,6 @@ async fn patch_trigger_at_resets_fired_at_and_preserves_when_absent() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "PATCH 非法 trigger_at 400：{v}");
 }
 
-
 /// ⑧（T7，spec §六）：GET /api/due——到期目录路由（CLI `index --due` 经
 /// RestBackend 中继的数据源）。数据语义：窗口谓词（超窗出局）/ ack 出局
 /// / scope 段过滤 / 无鉴权态自由路径全库 / `window_secs` 覆盖 / 空串

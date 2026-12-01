@@ -708,7 +708,6 @@ const MIGRATE_V26: &[&str] = &[
      WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
 ];
 
-
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款

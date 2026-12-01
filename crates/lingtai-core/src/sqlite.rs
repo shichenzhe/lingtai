@@ -7972,7 +7972,10 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 24, "重开升到链尾（v22 + v23 + v24 均套用）");
+        assert_eq!(
+            ver, SCHEMA_VERSION,
+            "重开升到链尾（v22 起逐版套用至当前链尾）"
+        );
         // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
         let (flag,): (i64,) = conn
             .query_row("SELECT untrusted FROM transcripts", [], |r| {
@@ -8035,15 +8038,14 @@ mod tests {
                  DROP TABLE conflicts;",
             )
             .unwrap();
-            // user_version 保持链尾（现 v23；已记账残态——自愈面，非
-            // 迁移面）
+            // user_version 保持链尾（已记账残态——自愈面，非迁移面）
         }
         let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
         let conn = s2.inner.conn.lock().unwrap();
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 24, "自愈不动版本账");
+        assert_eq!(ver, SCHEMA_VERSION, "自愈不动版本账");
         assert!(
             column_exists(&conn, "transcripts", "untrusted").unwrap(),
             "自愈补回 untrusted 列"
