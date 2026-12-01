@@ -83,7 +83,7 @@ pub fn router() -> Router<Arc<AppState>> {
         // 样式/静态资源（2026-12-01：外置 static/，磁盘直读优先免编译
         // 迭代——见 ui_static_asset 文档）+ 静态前端试点入口
         .route("/static/{*path}", get(ui_static_asset))
-        .route("/app/teams", get(app_teams_page))
+        .route("/app/{*path}", get(app_page))
         .route("/acl", get(acl_page))
         .route("/users", get(users_page))
         // M50 Task 7（spec §3）：令牌管理子页（超管门；label/created_at
@@ -2144,22 +2144,42 @@ async fn ui_static_asset(Path(path): Path<String>) -> Response {
     ([("cache-control", "no-cache"), ("content-type", ct)], body).into_response()
 }
 
-/// GET /app/teams：静态前端试点页入口（磁盘直读 static/html/teams.html，
+/// GET /app/{*path}：静态前端页面入口（磁盘直读 static/html/<path>，
 /// 免编译迭代；缺文件 404——试点期不内嵌）。数据面全走既有 REST
 /// （cookie/Bearer/X-Lingtai-Token 三通道等价，same-origin fetch 自动
 /// 携带 cookie——已登录无缝，401 由前端跳 /login）。
-async fn app_teams_page() -> Response {
-    match std::fs::read(format!("{STATIC_ROOT}/html/teams.html"))
-        .or_else(|_| std::fs::read("static/html/teams.html"))
-    {
-        Ok(b) => (
-            [("cache-control", "no-cache")],
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            b,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "not found".to_string()).into_response(),
+async fn app_page(Path(path): Path<String>) -> Response {
+    // 防穿越与合法页名（白名单段——与 ui_static_asset 同口径）
+    for seg in path.split('/') {
+        if seg.is_empty()
+            || seg == ".."
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return (StatusCode::NOT_FOUND, "not found".to_string()).into_response();
+        }
     }
+    // 无扩展名路径自动补 .html（/app/teams → html/teams.html——入口
+    // 用干净 URL；带 .html 的显式形态同样放行）
+    let candidates = if path.ends_with(".html") {
+        vec![path]
+    } else {
+        vec![format!("{path}.html"), path]
+    };
+    for p in &candidates {
+        if let Ok(b) = std::fs::read(format!("{STATIC_ROOT}/html/{p}"))
+            .or_else(|_| std::fs::read(format!("static/html/{p}")))
+        {
+            return (
+                [("cache-control", "no-cache")],
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                b,
+            )
+                .into_response();
+        }
+    }
+    (StatusCode::NOT_FOUND, "not found".to_string()).into_response()
 }
 
 /// 页面骨架（无管理导航链接的形态：`/login`、403 页等无身份页使用）。

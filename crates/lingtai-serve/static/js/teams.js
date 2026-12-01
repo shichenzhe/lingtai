@@ -1,73 +1,17 @@
-// 团队·项目 · AntD 风格原生实现（免编译）
-// 交互范式：Modal.confirm（原生 <dialog>）、message 顶部居中、
-// 表格工具栏（标题左/计数右）、行内操作按钮、提交忙碌态。
-import { api, esc } from "./api.js";
+// 团队·项目（AntD 风格，公共层 init 注入 Layout）
+import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
 
-const $ = (id) => document.getElementById(id);
 const state = { team: null, tab: "members", agg: [], mappings: [], metas: [] };
+const app = init({
+  active: "/app/teams", area: "管理", crumb: "团队·项目",
+  title: "团队·项目",
+  sub: "团队身份是涌现的：成员 / 档位 / 归属任一行即存在，无独立建团实体。",
+});
 
-/* ---------- AntD 形态 UI 原语 ---------- */
-
-function showAlert(msg) {
-  $("alert-text").textContent = msg;
-  $("alert").style.display = "flex";
-}
-function clearAlert() { $("alert").style.display = "none"; }
-
-/** message.success / error：顶部居中，3s 自动消散。 */
-function message(msg, ok = true) {
-  const el = document.createElement("div");
-  el.className = `item ${ok ? "ok" : "err"}`;
-  el.innerHTML = `<span class="dot"></span><span>${esc(msg)}</span>`;
-  $("message").appendChild(el);
-  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 2400);
-  setTimeout(() => el.remove(), 2800);
-}
-
-/** Modal.confirm：AntD 形态（图标 + 标题 + 正文 + 取消/确定）。 */
-function confirmAction({ title, body, danger = false, okText = "确 定" }) {
-  return new Promise((resolve) => {
-    $("confirm-title").textContent = title;
-    $("confirm-body").textContent = body;
-    $("confirm-icon").className = `icon${danger ? " danger" : ""}`;
-    $("confirm-icon").textContent = "!";
-    $("confirm-ok").textContent = okText;
-    $("confirm-ok").className = `lt-btn ${danger ? "danger" : "primary"}`;
-    const dlg = $("confirm-modal");
-    const done = (v) => {
-      dlg.removeEventListener("close", onClose);
-      resolve(v);
-    };
-    const onClose = () => done(dlg.returnValue === "ok");
-    $("confirm-ok").onclick = () => { dlg.returnValue = "ok"; dlg.close(); };
-    $("confirm-cancel").onclick = () => { dlg.returnValue = ""; dlg.close(); };
-    dlg.addEventListener("close", onClose);
-    dlg.showModal();
-  });
-}
-
-/** 提交忙碌态（AntD Button loading）：返回恢复函数。 */
-function busy(btn) {
-  const prev = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = `<span class="spin"></span>执行中`;
-  return () => { btn.disabled = false; btn.innerHTML = prev; };
-}
-
-async function guard(fn) {
-  try {
-    clearAlert();
-    await fn();
-  } catch (e) {
-    showAlert(e.message);
-  }
-}
-
-/* ---------- 数据面 ---------- */
+const { guard } = app;
 
 async function reload() {
-  try {
-    clearAlert();
+  await guard(async () => {
     [state.agg, state.mappings, state.metas] = await Promise.all([
       api("/api/teams"),
       api("/api/project-team"),
@@ -76,9 +20,7 @@ async function reload() {
     const teams = teamSet();
     if (!state.team || !teams.has(state.team)) state.team = [...teams][0] ?? null;
     render();
-  } catch (e) {
-    showAlert(e.message);
-  }
+  });
 }
 
 function teamSet() {
@@ -91,42 +33,57 @@ function memberCount(t) {
   return state.agg.find((x) => (x.scope ?? x.team) === t)?.members ?? 0;
 }
 
-/* ---------- 渲染 ---------- */
+const spinCard = () => `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+  <div class="skeleton" style="width:55%"></div>
+  <div class="skeleton" style="width:88%"></div>
+  <div class="skeleton" style="width:70%"></div>
+</div><span class="lt-spin"></span></div>`;
 
 function render() {
-  renderSidebar();
-  renderTabs();
-  const panel = $("panel");
-  panel.innerHTML = `<div class="lt-card lt-spinmask"><div class="lt-card-body">
-    <div class="skeleton" style="width:55%"></div>
-    <div class="skeleton" style="width:88%"></div>
-    <div class="skeleton" style="width:70%"></div>
-  </div><span class="lt-spin"></span></div>`;
-  state.tab === "members" ? renderMembers() : renderProjects();
-}
-
-function renderSidebar() {
   const teams = [...teamSet()].sort();
-  $("team-count").textContent = teams.length;
-  $("teams-list").innerHTML = teams.map((t) => `
-    <button type="button" class="${t === state.team ? "active" : ""}" data-team="${esc(t)}">
-      <span class="tname">${esc(t)}</span>
-      <span class="lt-tag default no-dot">${memberCount(t)}</span>
-    </button>`).join("") ||
-    `<div class="lt-hint" style="padding:4px 8px">暂无团队——在右侧表单新增成员/归属即创建。</div>`;
-  for (const b of $("teams-list").querySelectorAll("[data-team]")) {
+  $("page-body").innerHTML = `
+<div style="display:grid; grid-template-columns:216px 1fr; gap:16px; align-items:start" class="team-grid">
+  <div class="lt-card" style="margin-bottom:0">
+    <div class="lt-card-head" style="font-size:14px">团队
+      <span class="extra"><span class="lt-tag default no-dot">${teams.length}</span></span>
+    </div>
+    <div class="lt-card-body" style="padding:8px">
+      <div class="lt-teamlist">${
+        teams.map((t) => `
+        <button type="button" class="${t === state.team ? "active" : ""}" data-team="${esc(t)}">
+          <span class="tname">${esc(t)}</span>
+          <span class="lt-tag default no-dot">${memberCount(t)}</span>
+        </button>`).join("") ||
+        `<div class="lt-hint" style="padding:4px 8px">暂无团队——在右侧表单新增成员/归属即创建。</div>`
+      }</div>
+    </div>
+  </div>
+  <div>
+    <div class="lt-tabs">
+      <button data-tab="members" class="${state.tab === "members" ? "active" : ""}">团队成员
+        <span class="lt-tag default no-dot">${state.team ? memberCount(state.team) : 0}</span></button>
+      <button data-tab="projects" class="${state.tab === "projects" ? "active" : ""}">项目
+        <span class="lt-tag default no-dot">${state.team
+          ? state.mappings.filter((m) => m.team === state.team).length
+          : state.mappings.length}</span></button>
+    </div>
+    <div id="panel">${spinCard()}</div>
+  </div>
+</div>`;
+  for (const b of document.querySelectorAll("[data-team]")) {
     b.onclick = () => { state.team = b.dataset.team; render(); };
   }
-}
-
-function renderTabs() {
-  $("cnt-members").textContent = state.team ? memberCount(state.team) : 0;
-  $("cnt-projects").textContent = state.team
-    ? state.mappings.filter((m) => m.team === state.team).length
-    : state.mappings.length;
   for (const b of document.querySelectorAll(".lt-tabs [data-tab]")) {
-    b.classList.toggle("active", b.dataset.tab === state.tab);
+    b.onclick = () => { state.tab = b.dataset.tab; render(); };
   }
+  const mq = matchMedia("(max-width: 900px)");
+  const sync = () => {
+    document.querySelector(".team-grid").style.gridTemplateColumns =
+      mq.matches ? "1fr" : "216px 1fr";
+  };
+  mq.addEventListener("change", sync);
+  sync();
+  state.tab === "members" ? renderMembers() : renderProjects();
 }
 
 const EMPTY = (text) => `<div class="lt-empty">
@@ -167,10 +124,8 @@ function renderMembers() {
 <div class="fade-in">
 <div class="lt-card">
   <div class="lt-card-head">成员名册
-    <span class="extra">
-      <code>${esc(t)}</code>
-      <span class="lt-tag default no-dot">${members.length} 人</span>
-    </span>
+    <span class="extra"><code>${esc(t)}</code>
+      <span class="lt-tag default no-dot">${members.length} 人</span></span>
   </div>
   <div class="lt-card-body p0">${table}</div>
 </div>
@@ -178,23 +133,17 @@ function renderMembers() {
   <div class="lt-card-head">新增 / 更新成员</div>
   <div class="lt-card-body">
     <form id="member-form" class="lt-form">
-      <div class="lt-field">
-        <label>团队<span class="req"></span></label>
-        <input class="lt-input" name="team" list="dl-teams" value="${esc(t)}" required placeholder="team:eng">
-      </div>
-      <div class="lt-field">
-        <label>用户<span class="req"></span></label>
+      <div class="lt-field"><label>团队<span class="req"></span></label>
+        <input class="lt-input" name="team" list="dl-teams" value="${esc(t)}" required placeholder="team:eng"></div>
+      <div class="lt-field"><label>用户<span class="req"></span></label>
         <input class="lt-input" name="user" required placeholder="username"
-          pattern="[a-z0-9][a-z0-9_-]{0,31}">
-      </div>
-      <div class="lt-field">
-        <label>角色</label>
+          pattern="[a-z0-9][a-z0-9_-]{0,31}"></div>
+      <div class="lt-field"><label>角色</label>
         <select class="lt-select" name="role">
           <option value="reader">读 reader</option>
           <option value="writer">写 writer</option>
           <option value="admin">管理 admin</option>
-        </select>
-      </div>
+        </select></div>
       <div class="lt-field"><button class="lt-btn primary" type="submit">保 存</button></div>
     </form>
     <p class="lt-hint">成员行决定 team 子树的默认可见主体（role_for 第三层成员通道）。</p>
@@ -204,13 +153,11 @@ function renderMembers() {
 </div>`;
     for (const b of panel.querySelectorAll("[data-del]")) {
       b.onclick = async () => {
-        const ok = await confirmAction({
+        if (!(await confirmAction({
           title: "移除成员",
           body: `确定移除 ${t} 的成员 ${b.dataset.del} 吗？该操作幂等（缺行同成功）。`,
-          danger: true,
-          okText: "移 除",
-        });
-        if (!ok) return;
+          danger: true, okText: "移 除",
+        }))) return;
         await guard(async () => {
           await api(`/api/teams/${encodeURIComponent(t)}/members/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" });
           message(`已移除成员 ${b.dataset.del}`);
@@ -234,7 +181,7 @@ function renderMembers() {
         } finally { un(); }
       });
     };
-  }).catch((e) => showAlert(e.message));
+  }).catch((e) => app.banner(e.message));
 }
 
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
@@ -267,10 +214,8 @@ function renderProjects() {
 <div class="fade-in">
 <div class="lt-card">
   <div class="lt-card-head">项目归属
-    <span class="extra">
-      <code>${esc(t ?? "全部")}</code>
-      <span class="lt-tag default no-dot">${rows.length} 项</span>
-    </span>
+    <span class="extra"><code>${esc(t ?? "全部")}</code>
+      <span class="lt-tag default no-dot">${rows.length} 项</span></span>
   </div>
   <div class="lt-card-body p0">${mapTable}</div>
 </div>
@@ -278,14 +223,10 @@ function renderProjects() {
   <div class="lt-card-head">新增 / 更新归属</div>
   <div class="lt-card-body">
     <form id="map-form" class="lt-form">
-      <div class="lt-field">
-        <label>项目（slug）<span class="req"></span></label>
-        <input class="lt-input" name="project" required placeholder="alpha">
-      </div>
-      <div class="lt-field">
-        <label>目标团队<span class="req"></span></label>
-        <input class="lt-input" name="team" list="dl-teams2" value="${esc(t ?? "")}" required placeholder="team:eng">
-      </div>
+      <div class="lt-field"><label>项目（slug）<span class="req"></span></label>
+        <input class="lt-input" name="project" required placeholder="alpha"></div>
+      <div class="lt-field"><label>目标团队<span class="req"></span></label>
+        <input class="lt-input" name="team" list="dl-teams2" value="${esc(t ?? "")}" required placeholder="team:eng"></div>
       <div class="lt-field"><button class="lt-btn primary" type="submit">保 存</button></div>
     </form>
     <p class="lt-hint">映射是 L2 泛化的目标解析源；project 档位不得超过映射 team（违例 409 拒写）。</p>
@@ -296,17 +237,13 @@ function renderProjects() {
   <div class="lt-card-body p0">${metaTable}</div>
   <div class="lt-card-body">
     <form id="meta-form" class="lt-form">
-      <div class="lt-field grow-2">
-        <label>范围（两段根）<span class="req"></span></label>
-        <input class="lt-input" name="scope" list="dl-scopes" required placeholder="team:eng / project:alpha">
-      </div>
-      <div class="lt-field">
-        <label>可见性</label>
+      <div class="lt-field grow-2"><label>范围（两段根）<span class="req"></span></label>
+        <input class="lt-input" name="scope" list="dl-scopes" required placeholder="team:eng / project:alpha"></div>
+      <div class="lt-field"><label>可见性</label>
         <select class="lt-select" name="visibility">
           <option value="internal">内部 internal（缺省档）</option>
           <option value="private">私有 private（更收紧）</option>
-        </select>
-      </div>
+        </select></div>
       <div class="lt-field"><button class="lt-btn primary" type="submit">保 存</button></div>
     </form>
   </div>
@@ -320,13 +257,11 @@ function renderProjects() {
 </div>`;
   for (const b of $("panel").querySelectorAll("[data-unmap]")) {
     b.onclick = async () => {
-      const ok = await confirmAction({
+      if (!(await confirmAction({
         title: "解除项目归属",
         body: `确定解除项目 ${b.dataset.unmap} 的团队映射吗？`,
-        danger: true,
-        okText: "解 除",
-      });
-      if (!ok) return;
+        danger: true, okText: "解 除",
+      }))) return;
       await guard(async () => {
         await api(`/api/project-team/${encodeURIComponent(b.dataset.unmap)}`, { method: "DELETE" });
         message(`已解除 ${b.dataset.unmap} 的归属`);
@@ -341,8 +276,7 @@ function renderProjects() {
       const un = busy(ev.target.querySelector("button[type=submit]"));
       try {
         await api(`/api/project-team/${encodeURIComponent(f.get("project"))}`, {
-          method: "PUT",
-          body: JSON.stringify({ team: f.get("team") }),
+          method: "PUT", body: JSON.stringify({ team: f.get("team") }),
         });
         state.team = f.get("team");
         message(`项目 ${f.get("project")} 已映射到 ${f.get("team")}`);
@@ -357,8 +291,7 @@ function renderProjects() {
       const un = busy(ev.target.querySelector("button[type=submit]"));
       try {
         await api(`/api/scope-meta/${encodeURIComponent(f.get("scope"))}`, {
-          method: "PUT",
-          body: JSON.stringify({ visibility: f.get("visibility") }),
+          method: "PUT", body: JSON.stringify({ visibility: f.get("visibility") }),
         });
         message(`档位已保存：${f.get("scope")}`);
         await reload();
@@ -367,35 +300,11 @@ function renderProjects() {
   };
 }
 
-/* ---------- 事件绑定 ---------- */
-
-for (const b of document.querySelectorAll(".lt-tabs [data-tab]")) {
-  b.onclick = () => { state.tab = b.dataset.tab; render(); };
-}
-$("btn-refresh").onclick = () => reload();
-$("alert-close").onclick = () => clearAlert();
-
-// 主题三态：auto → light → dark → auto（localStorage 记忆）
-const THEME_KEY = "lt-theme";
-const prefMq = matchMedia("(prefers-color-scheme: dark)");
-function applyTheme(mode) {
-  const dark = mode === "dark" || (mode === "auto" && prefMq.matches);
-  document.documentElement.dataset.bsTheme = dark ? "dark" : "light";
-  $("btn-theme").textContent = mode === "auto" ? "◑ 跟随系统" : mode === "light" ? "☀ 浅色" : "🌙 深色";
-}
-let themeMode = localStorage.getItem(THEME_KEY) ?? "auto";
-applyTheme(themeMode);
-prefMq.addEventListener("change", () => { if (themeMode === "auto") applyTheme("auto"); });
-$("btn-theme").onclick = () => {
-  themeMode = themeMode === "auto" ? "light" : themeMode === "light" ? "dark" : "auto";
-  localStorage.setItem(THEME_KEY, themeMode);
-  applyTheme(themeMode);
-};
-// 小屏响应式：内容栅格退化单列
-const mq = matchMedia("(max-width: 900px)");
-const grid = document.querySelector(".row-area");
-const syncGrid = () => { grid.style.gridTemplateColumns = mq.matches ? "1fr" : "216px 1fr"; };
-mq.addEventListener("change", syncGrid);
-syncGrid();
+// 页头动作：刷新
+const refreshBtn = document.createElement("button");
+refreshBtn.className = "lt-btn";
+refreshBtn.textContent = "⟳ 刷新";
+refreshBtn.onclick = () => reload();
+app.actions.appendChild(refreshBtn);
 
 reload();

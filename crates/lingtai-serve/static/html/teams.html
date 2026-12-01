@@ -6,93 +6,13 @@
 <title>团队·项目 · 灵台</title>
 <link rel="stylesheet" href="/static/css/app.css">
 <script>
-  // 双主题跟随系统（首屏前同步避免闪烁）
+  // 双主题跟随系统（首屏前同步避免闪烁；用户偏好由 common.js 应用）
   document.documentElement.dataset.bsTheme =
     matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 </script>
 </head>
 <body>
-<div class="lt-layout">
-  <aside class="lt-sider">
-    <div class="lt-brand">灵台</div>
-    <nav class="lt-menu">
-      <div class="lt-menu-group">工作台</div>
-      <a href="/"><svg viewBox="0 0 24 24" class="mi"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>搜索</a>
-      <a href="/memories"><svg viewBox="0 0 24 24" class="mi"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/><path d="M4 11.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>记忆</a>
-      <a href="/transcripts"><svg viewBox="0 0 24 24" class="mi"><path d="M21 12a8 8 0 0 1-8 8H4l2.5-2.5A8 8 0 1 1 21 12z"/></svg>会话</a>
-      <a href="/review"><svg viewBox="0 0 24 24" class="mi"><path d="M4 6h16M4 12l2 2 3-4M4 19h16M13 15l2 2 3-4"/></svg>审核队列</a>
-      <a href="/handoffs"><svg viewBox="0 0 24 24" class="mi"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/><path d="M9 13h7M9 17h5"/></svg>交接单</a>
-      <a href="/stats"><svg viewBox="0 0 24 24" class="mi"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></svg>统计</a>
-      <div class="lt-menu-group">管理</div>
-      <a href="/acl"><svg viewBox="0 0 24 24" class="mi"><path d="M12 3l8 3v6c0 4.4-3.4 7.6-8 9-4.6-1.4-8-4.6-8-9V6z"/></svg>ACL 治理</a>
-      <a href="/users"><svg viewBox="0 0 24 24" class="mi"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>用户</a>
-      <a href="/app/teams" class="active"><svg viewBox="0 0 24 24" class="mi"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.4 2.9-5 6.5-5s6.5 1.6 6.5 5"/><circle cx="17" cy="9" r="2.5"/><path d="M15.5 15.2c2.9.3 6 1.5 6 4.8"/></svg>团队·项目</a>
-      <a href="/webhooks"><svg viewBox="0 0 24 24" class="mi"><path d="M18 16.98h-5.99c-1.66 0-3.01-1.34-3.01-3s1.34-3 3-3h.01"/><path d="M19 8l-4-4v3h-4v2h4v3z" transform="translate(0 1)"/></svg>Webhooks</a>
-    </nav>
-  </aside>
-  <div class="lt-main">
-    <header class="lt-header">
-      <span class="lt-title">管理</span>
-      <span class="spacer"></span>
-      <button class="lt-btn sm" id="btn-theme" title="切换主题（跟随系统/浅色/深色）">◑ 主题</button>
-    </header>
-    <div class="lt-content">
-      <nav class="lt-crumb"><span>管理</span><span class="sep">/</span><b>团队·项目</b></nav>
-      <div class="lt-pagehead">
-        <div>
-          <h1>团队·项目</h1>
-          <p class="sub">团队身份是涌现的：成员 / 档位 / 归属任一行即存在，无独立建团实体。</p>
-        </div>
-        <div class="actions">
-          <button class="lt-btn" id="btn-refresh">⟳ 刷新</button>
-        </div>
-      </div>
-
-      <div class="lt-alert" id="alert" style="display:none">
-        <span>⚠</span><span id="alert-text"></span>
-        <button class="x" id="alert-close" aria-label="关闭">✕</button>
-      </div>
-
-      <div class="row-area" style="display:grid; grid-template-columns: 216px 1fr; gap:16px; align-items:start">
-        <div class="lt-card" style="margin-bottom:0">
-          <div class="lt-card-head" style="font-size:14px">团队
-            <span class="extra"><span class="lt-tag default no-dot" id="team-count">0</span></span>
-          </div>
-          <div class="lt-card-body" style="padding:8px">
-            <div class="lt-teamlist" id="teams-list"></div>
-          </div>
-        </div>
-        <div>
-          <div class="lt-tabs">
-            <button data-tab="members" class="active">团队成员 <span class="lt-tag default no-dot" id="cnt-members">0</span></button>
-            <button data-tab="projects">项目 <span class="lt-tag default no-dot" id="cnt-projects">0</span></button>
-          </div>
-          <div id="panel">
-            <div class="lt-card"><div class="lt-card-body">
-              <div class="skeleton" style="width:55%"></div>
-              <div class="skeleton" style="width:88%"></div>
-              <div class="skeleton" style="width:70%"></div>
-            </div></div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- Modal.confirm（原生 dialog，AntD 形态） -->
-<dialog class="lt-modal" id="confirm-modal">
-  <div class="lt-modal-head"><span class="icon" id="confirm-icon">!</span><span id="confirm-title">确认操作</span></div>
-  <div class="lt-modal-body" id="confirm-body"></div>
-  <div class="lt-modal-foot">
-    <button class="lt-btn" id="confirm-cancel">取 消</button>
-    <button class="lt-btn primary" id="confirm-ok">确 定</button>
-  </div>
-</dialog>
-
-<!-- message 全局提示（顶部居中） -->
-<div class="lt-message" id="message"></div>
-
+<!-- Layout（Sider/Header/面包屑/页头）由 common.js init() 注入 -->
 <script type="module" src="/static/js/teams.js"></script>
 </body>
 </html>

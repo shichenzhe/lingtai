@@ -373,6 +373,26 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
 }
 @keyframes shimmer { to { background-position: -200% 0; } }
 
+/* ---------- 表格可展开行（AntD expandable） ---------- */
+tr.expandable { cursor: pointer; }
+tr.expandable:hover .caret { color: var(--ant-primary); }
+.caret { display: inline-block; transition: transform .15s; color: var(--ant-text-3); font-size: 15px; }
+.caret.open { transform: rotate(90deg); }
+.detail-cell { background: var(--ant-bg-spotlight); }
+.mem-detail .kv { display: flex; gap: 12px; padding: 4px 0; font-size: 13px; }
+.mem-detail .kv .k { flex: none; width: 64px; color: var(--ant-text-3); }
+.mem-detail .kv .v { min-width: 0; }
+pre.lt-pre {
+  margin: 2px 0; padding: 10px 12px; white-space: pre-wrap; word-break: break-word;
+  background: var(--ant-bg-container); border: 1px solid var(--ant-split);
+  border-radius: var(--ant-radius); font-size: 13px; line-height: 1.6;
+  font-family: inherit; max-height: 320px; overflow-y: auto;
+}
+.text-body-3 { color: var(--ant-text-3); }
+
+/* ---------- 分页器（AntD 简易形态） ---------- */
+.lt-pager { display: flex; align-items: center; gap: 8px; margin-top: 12px; justify-content: flex-end; }
+
 /* ---------- 响应式：小屏 Sider 折叠为顶栏 ---------- */
 @media (max-width: 768px) {
   .lt-layout { flex-direction: column; }
