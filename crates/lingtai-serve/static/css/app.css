@@ -256,6 +256,13 @@ table.lt-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .lt-input:hover, .lt-select:hover { border-color: var(--ant-primary-hover); }
 .lt-input:focus, .lt-select:focus { outline: none; border-color: var(--ant-primary); box-shadow: var(--ant-focus-ring); }
 .lt-hint { color: var(--ant-text-3); font-size: 12.5px; margin: 8px 0 0; }
+textarea.lt-input { height: auto; min-height: 54px; padding: 7px 11px; resize: vertical; line-height: 1.5; }
+.lt-input.sm { height: 26px; font-size: 13px; width: auto; padding: 0 8px; }
+/* 展开行内联操作组（改派/婉拒输入 + 按钮）与动作行 */
+.inline-act { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; }
+.actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--ant-split); }
+ul.lt-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 
 /* ---------- Tabs（AntD 下条式） ---------- */
 .lt-tabs { display: flex; gap: 32px; border-bottom: 1px solid var(--ant-split); margin-bottom: 16px; }
