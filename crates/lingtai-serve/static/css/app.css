@@ -1,0 +1,76 @@
+/* 灵台静态前端 · Bootstrap 之上的应用层主题
+ * —— 靛蓝主色对齐既有品牌 token（--accent #4f46e5），双主题经
+ *    data-bs-theme 跟随系统；布局微调（密度、侧栏、表格、页头）。 */
+
+:root, [data-bs-theme="light"] {
+  --lt-accent: #4f46e5;
+  --lt-accent-hover: #4338ca;
+  --lt-accent-soft: rgba(79, 70, 229, .10);
+}
+[data-bs-theme="dark"] {
+  --lt-accent: #818cf8;
+  --lt-accent-hover: #a5b4fc;
+  --lt-accent-soft: rgba(129, 140, 248, .16);
+}
+
+/* 主色贯通：按钮 / 链接 / 焦点环 / 激活态（Bootstrap 5.3 编译期变量
+   需按组件覆盖，这里收口成一屏） */
+.btn-primary {
+  --bs-btn-bg: var(--lt-accent);
+  --bs-btn-hover-bg: var(--lt-accent-hover);
+  --bs-btn-active-bg: var(--lt-accent-hover);
+  --bs-btn-disabled-bg: var(--lt-accent);
+  --bs-btn-border-color: var(--lt-accent);
+  --bs-btn-hover-border-color: var(--lt-accent-hover);
+  --bs-btn-active-border-color: var(--lt-accent-hover);
+  --bs-btn-focus-shadow-rgb: 79, 70, 229;
+}
+a { color: var(--lt-accent); }
+a:hover { color: var(--lt-accent-hover); }
+.form-control:focus, .form-select:focus {
+  border-color: var(--lt-accent);
+  box-shadow: 0 0 0 .2rem var(--lt-accent-soft);
+}
+.nav-tabs .nav-link.active { color: var(--lt-accent); }
+.list-group-item.active {
+  --bs-list-group-active-bg: var(--lt-accent);
+  --bs-list-group-active-border-color: var(--lt-accent);
+}
+.text-primary { color: var(--lt-accent) !important; }
+
+/* 品牌：菱形标 */
+.navbar-brand::before {
+  content: "◆";
+  color: var(--lt-accent);
+  font-size: .75em;
+  margin-inline-end: .45rem;
+  vertical-align: 1px;
+}
+
+/* 密度与留白：管理台紧凑但不挤 */
+body { font-size: .925rem; }
+.card + .card { margin-top: 1rem; }
+.card-header { font-weight: 600; font-size: .875rem; }
+.table { --bs-table-hover-bg: var(--lt-accent-soft); }
+.table th { white-space: nowrap; font-size: .8rem; color: var(--bs-secondary-color); }
+code { font-size: .85em; }
+
+/* 页头 */
+.page-head { display: flex; align-items: flex-start; gap: 1rem; margin-bottom: 1.25rem; }
+.page-head h1 { font-size: 1.35rem; font-weight: 700; margin: 0; }
+.page-head .sub { color: var(--bs-secondary-color); font-size: .85rem; margin: .2rem 0 0; }
+.page-head .actions { margin-left: auto; display: flex; gap: .5rem; }
+
+/* 空态 */
+.empty {
+  padding: 2rem 1rem;
+  text-align: center;
+  color: var(--bs-secondary-color);
+}
+.empty .icon { font-size: 1.6rem; opacity: .5; display: block; margin-bottom: .4rem; }
+
+/* 加载骨架 */
+.skeleton { height: .9rem; border-radius: .4rem; background:
+  linear-gradient(90deg, var(--bs-secondary-bg) 25%, var(--bs-tertiary-bg) 50%, var(--bs-secondary-bg) 75%);
+  background-size: 200% 100%; animation: shimmer 1.2s infinite; margin: .6rem 0; }
+@keyframes shimmer { to { background-position: -200% 0; } }

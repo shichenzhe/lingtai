@@ -1,34 +1,116 @@
 <!doctype html>
-<html lang="zh">
+<html lang="zh" data-bs-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>团队·项目（静态前端试点） · 灵台</title>
-<link rel="stylesheet" href="/static/app.css">
-<style>
-/* 试点页专属补充样式（页级小面） */
-#err { display: none; }
-</style>
+<title>团队·项目 · 灵台</title>
+<link rel="stylesheet" href="/static/vendor/bootstrap/bootstrap.min.css">
+<link rel="stylesheet" href="/static/css/app.css">
+<script>
+  // 双主题跟随系统（Bootstrap 5.3 data-bs-theme；首屏前同步避免闪烁）
+  document.documentElement.dataset.bsTheme =
+    matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+</script>
 </head>
-<body class="page-teams">
-<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a>
-<a href="/">搜索</a><a href="/memories">记忆</a><a href="/transcripts">会话</a><a href="/review">审核队列</a><a href="/handoffs">交接单</a><a href="/stats">统计</a><span class="admin"><a href="/acl">ACL</a><a href="/users">用户</a><a href="/teams">团队·项目（旧版）</a><a href="/webhooks">Webhooks</a></span></nav></header>
-<main class="wide">
-<h1>团队·项目管理 <span class="meta" style="display:inline">（静态前端试点）</span></h1>
-<p class="meta">左侧选择团队；右侧 Tab 切换成员与项目维护。团队身份是涌现的（成员/档位/归属任一行即存在）。</p>
-<p class="error" id="err"></p>
-<p class="meta" id="loading">加载中…</p>
-<div class="team-layout">
-  <aside class="team-side"><h2>团队</h2><nav id="teams-list"></nav></aside>
-  <section>
-    <nav class="tabbar">
-      <a id="tab-members" class="cur" href="#">团队成员</a>
-      <a id="tab-projects" href="#">项目</a>
-    </nav>
-    <div id="panel"></div>
-  </section>
-</div>
+<body>
+<nav class="navbar navbar-expand-md bg-body-tertiary border-bottom sticky-top">
+  <div class="container-fluid" style="max-width: 76rem">
+    <a class="navbar-brand fw-bold" href="/">灵台</a>
+    <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#topnav"
+      aria-controls="topnav" aria-expanded="false" aria-label="切换导航">
+      <span class="navbar-toggler-icon"></span>
+    </button>
+    <div class="collapse navbar-collapse" id="topnav">
+      <ul class="navbar-nav">
+        <li class="nav-item"><a class="nav-link" href="/">搜索</a></li>
+        <li class="nav-item"><a class="nav-link" href="/memories">记忆</a></li>
+        <li class="nav-item"><a class="nav-link" href="/transcripts">会话</a></li>
+        <li class="nav-item"><a class="nav-link" href="/review">审核队列</a></li>
+        <li class="nav-item"><a class="nav-link" href="/handoffs">交接单</a></li>
+        <li class="nav-item"><a class="nav-link" href="/stats">统计</a></li>
+      </ul>
+      <ul class="navbar-nav ms-auto">
+        <li class="nav-item"><a class="nav-link" href="/acl">ACL</a></li>
+        <li class="nav-item"><a class="nav-link" href="/users">用户</a></li>
+        <li class="nav-item"><a class="nav-link active" href="/app/teams" aria-current="page">团队·项目</a></li>
+        <li class="nav-item"><a class="nav-link" href="/webhooks">Webhooks</a></li>
+      </ul>
+    </div>
+  </div>
+</nav>
+
+<main class="container-fluid py-4" style="max-width: 76rem">
+  <div class="page-head">
+    <div>
+      <h1>团队·项目管理</h1>
+      <p class="sub">团队身份是涌现的（成员 / 档位 / 归属任一行即存在，无独立建团实体）。</p>
+    </div>
+    <div class="actions">
+      <button class="btn btn-outline-secondary btn-sm" id="btn-refresh" title="重新拉取">
+        <span class="me-1">⟳</span>刷新
+      </button>
+    </div>
+  </div>
+
+  <div class="alert alert-danger d-none d-flex align-items-center gap-2" id="alert" role="alert">
+    <span id="alert-text"></span>
+    <button type="button" class="btn-close ms-auto" id="alert-close" aria-label="关闭"></button>
+  </div>
+
+  <div class="row g-4">
+    <div class="col-md-3 col-lg-2">
+      <div class="card sticky-md-top" style="top: 5.25rem">
+        <div class="card-header d-flex justify-content-between align-items-center">
+          团队<span class="badge text-bg-secondary" id="team-count">0</span>
+        </div>
+        <div class="list-group list-group-flush" id="teams-list"></div>
+      </div>
+    </div>
+    <div class="col-md-9 col-lg-10">
+      <ul class="nav nav-tabs mb-3" id="tabs" role="tablist">
+        <li class="nav-item" role="presentation">
+          <button class="nav-link active" data-tab="members" type="button" role="tab">
+            团队成员 <span class="badge text-bg-secondary" id="cnt-members">0</span>
+          </button>
+        </li>
+        <li class="nav-item" role="presentation">
+          <button class="nav-link" data-tab="projects" type="button" role="tab">
+            项目 <span class="badge text-bg-secondary" id="cnt-projects">0</span>
+          </button>
+        </li>
+      </ul>
+      <div id="panel">
+        <div class="card"><div class="card-body">
+          <div class="skeleton" style="width: 60%"></div>
+          <div class="skeleton" style="width: 90%"></div>
+          <div class="skeleton" style="width: 75%"></div>
+        </div></div>
+      </div>
+    </div>
+  </div>
 </main>
+
+<!-- 危险操作确认模态 -->
+<div class="modal fade" id="confirm-modal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h1 class="modal-title fs-6" id="confirm-title">确认操作</h1>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="取消"></button>
+      </div>
+      <div class="modal-body text-body-secondary" id="confirm-body"></div>
+      <div class="modal-footer py-2">
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+        <button type="button" class="btn btn-sm btn-danger" id="confirm-ok">确认执行</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 操作反馈 Toast -->
+<div class="toast-container position-fixed bottom-0 end-0 p-3" id="toasts"></div>
+
+<script src="/static/vendor/bootstrap/bootstrap.bundle.min.js"></script>
 <script type="module" src="/static/js/teams.js"></script>
 </body>
 </html>
