@@ -544,6 +544,7 @@ nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; p
    双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
 body.page-home nav.top a[href='/']:not(.brand),
 body.page-memories nav.top a[href='/memories'],
+body.page-transcripts nav.top a[href='/transcripts'],
 body.page-review nav.top a[href='/review'],
 body.page-handoffs nav.top a[href='/handoffs'],
 body.page-stats nav.top a[href='/stats'],
@@ -618,7 +619,7 @@ svg .nodes g:hover rect { stroke: var(--accent); }
 </style>
 </head>
 <body>
-<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/memories">记忆</a><a href="/review">审核队列</a><a href="/handoffs">交接单</a><a href="/stats">统计</a></nav></header>
+<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/memories">记忆</a><a href="/transcripts">会话</a><a href="/review">审核队列</a><a href="/handoffs">交接单</a><a href="/stats">统计</a></nav></header>
 <main>
 <h1>登录 · 灵台</h1>
 <p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>

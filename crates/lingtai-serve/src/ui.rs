@@ -119,6 +119,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/ui/webhooks/{id}/delete", post(ui_webhook_delete))
         .route("/ui/webhooks/{id}/replay", post(ui_webhook_replay))
         .route("/ui/conflicts/{id}/resolve", post(ui_conflict_resolve))
+        // 2026-12-01 第二批：transcripts 会话底账列表/检索页（M53 面）
+        // + 实体清单/邻域页（M89 面，清单行直达实体邻域 SVG/表）
+        .route("/transcripts", get(transcripts_page))
+        .route("/graph/entities", get(entities_page))
         // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
         .route("/ui/memories/{id}/edit", post(ui_edit))
@@ -1588,6 +1592,384 @@ async fn ui_conflict_resolve(
     }
 }
 
+// ---- 会话底账列表 /transcripts（2026-12-01，UI 补全第二批）：M53
+// 检索面（REST `GET /api/transcripts`）的 UI 皮。 ----
+
+/// 每页条数（over-fetch 1 判下一页，memories_page 同法）。
+const TRANSCRIPTS_PAGE_LIMIT: u32 = 50;
+
+/// 列表 query：检索词 + machine/session_id/project 过滤 + offset 分页；
+/// owner 仅超管/信任态可用（普通用户被 REST 同款硬门强制本人，入参
+/// 无意义故不出表单）。
+#[derive(Deserialize)]
+struct TranscriptsBrowseQuery {
+    q: Option<String>,
+    owner: Option<String>,
+    machine: Option<String>,
+    session_id: Option<String>,
+    project: Option<String>,
+    offset: Option<u32>,
+}
+
+/// `GET /transcripts`：会话底账列表/检索页（wide）。门照搬 REST
+/// `list_transcripts`：普通用户（scope_view Some）强制 owner=本人；
+/// 超管/信任态全量且 owner 参数可用。行链接复用 `/transcripts/{id}`
+/// 查看页；`include_purged: false`（tombstone 行不入管理列表——治理
+/// 巡检面在 REST）。
+async fn transcripts_page(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<TranscriptsBrowseQuery>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    let acl_link = nav_admin_links(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let owner_filter = match guard.scope_view() {
+        Some(view) => Some(view.user.clone()),
+        None => p.owner.clone(),
+    };
+    let filter = lingtai_core::backend::TranscriptFilter {
+        owner: owner_filter,
+        machine: p.machine.clone(),
+        session_id: p.session_id.clone(),
+        project: p.project.clone(),
+        query: p.q.clone(),
+        range: None,
+        include_purged: false,
+    };
+    let offset = p.offset.unwrap_or(0);
+    let mut rows = match st
+        .lt
+        .store
+        .list_transcripts(&filter, TRANSCRIPTS_PAGE_LIMIT + 1, offset)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let has_next = rows.len() > TRANSCRIPTS_PAGE_LIMIT as usize;
+    rows.truncate(TRANSCRIPTS_PAGE_LIMIT as usize);
+
+    let is_all_scope = guard.scope_view().is_none();
+    let mut fields = String::new();
+    if is_all_scope {
+        fields.push_str(&format!(
+            "<label>owner <input type=\"text\" name=\"owner\" value=\"{}\" placeholder=\"全部用户\"></label>\n",
+            html_escape(p.owner.as_deref().unwrap_or(""))
+        ));
+    }
+    for (name, label, val, ph) in [
+        ("q", "检索", p.q.as_deref(), "全文子串…"),
+        ("machine", "machine", p.machine.as_deref(), ""),
+        ("session_id", "session", p.session_id.as_deref(), ""),
+        ("project", "project", p.project.as_deref(), ""),
+    ] {
+        fields.push_str(&format!(
+            "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\" placeholder=\"{ph}\"></label>\n",
+            html_escape(val.unwrap_or(""))
+        ));
+    }
+    let filter_html = format!(
+        "<form class=\"browse-filter\" method=\"get\" action=\"/transcripts\">\n\
+         {fields}<button type=\"submit\" class=\"primary\">检索</button></form>"
+    );
+
+    let list_html = if rows.is_empty() {
+        String::from("<p class=\"meta\">无会话记录。</p>")
+    } else {
+        let mut t = String::from(
+            "<table class=\"fields\">\n<tr><th>at</th><th>owner</th><th>machine</th>\
+             <th>session</th><th>agent</th><th>摘要</th></tr>\n",
+        );
+        for r in &rows {
+            let mark = if r.untrusted { " ⚠外部" } else { "" };
+            t.push_str(&format!(
+                "<tr><td style=\"white-space:nowrap\"><a href=\"/transcripts/{}\">{}</a></td>\
+                 <td>{}</td><td>{}</td>\
+                 <td><code style=\"white-space:nowrap\">{}</code></td><td style=\"white-space:nowrap\">{}</td>\
+                 <td>{}{}</td></tr>\n",
+                urlencode(&r.id),
+                html_escape(&truncate_chars(&r.at, 19)),
+                html_escape(&r.owner),
+                html_escape(&truncate_chars(&r.machine, 24)),
+                html_escape(&truncate_chars(&r.session_id, 16)),
+                html_escape(&r.agent),
+                html_escape(&truncate_chars(r.excerpt.trim(), 60)),
+                mark,
+            ));
+        }
+        t.push_str("</table>");
+        t
+    };
+
+    // 分页链接（保持全部筛选参数；qs 闭包借用 p，先于 move 使用）
+    let base = {
+        let mut parts: Vec<String> = Vec::new();
+        for (k, v) in [
+            ("q", p.q.as_deref()),
+            ("owner", p.owner.as_deref()),
+            ("machine", p.machine.as_deref()),
+            ("session_id", p.session_id.as_deref()),
+            ("project", p.project.as_deref()),
+        ] {
+            if let Some(v) = v.filter(|s| !s.is_empty()) {
+                parts.push(format!("{k}={}", urlencode(v)));
+            }
+        }
+        if parts.is_empty() {
+            "/transcripts".to_string()
+        } else {
+            format!("/transcripts?{}", parts.join("&"))
+        }
+    };
+    let qs = |off: u32| -> String {
+        if off > 0 {
+            format!("{base}&offset={off}")
+        } else {
+            base.clone()
+        }
+    };
+    let mut pager_html = String::from("<div class=\"pager\">");
+    if offset > 0 {
+        pager_html.push_str(&format!(
+            "<a href=\"{}\">← 上一页</a>",
+            html_escape(&qs(offset.saturating_sub(TRANSCRIPTS_PAGE_LIMIT)))
+        ));
+    }
+    if has_next {
+        pager_html.push_str(&format!(
+            "<a href=\"{}\">下一页 →</a>",
+            html_escape(&qs(offset + TRANSCRIPTS_PAGE_LIMIT))
+        ));
+    }
+    if !rows.is_empty() {
+        pager_html.push_str(&format!(
+            "<span class=\"meta\">第 {}–{} 条</span>",
+            offset + 1,
+            offset + rows.len() as u32
+        ));
+    }
+    pager_html.push_str("</div>");
+
+    let body = format!("<h1>会话底账</h1>\n{filter_html}\n{list_html}\n{pager_html}\n");
+    Html(page_named(
+        "会话底账 · 灵台",
+        "transcripts",
+        &body,
+        acl_link,
+    ))
+    .into_response()
+}
+
+// ---- 实体清单/邻域页 /graph/entities（2026-12-01，UI 补全第二批）：
+// M89 实体图谱 REST 面（`GET /api/graph/entities` + entities_for 清单）
+// 的 UI 皮。 ----
+
+/// 实体页 query：无 seed = scope 维度清单；seed 在场 = 邻域视图（hops
+/// 经 [`crate::api::resolve_graph_hops`]，缺省 1）。
+#[derive(Deserialize)]
+struct EntitiesBrowseQuery {
+    scope: Option<String>,
+    seed: Option<String>,
+    hops: Option<u32>,
+}
+
+/// `GET /graph/entities`：实体清单 + 邻域双视图（零 JS）。scope 归一与
+/// Reader 门照搬 REST `entity_graph_view`（`personal_default` 兜底 +
+/// `denied` 403）；邻域经 [`Lingtai::entity_neighborhood`]（双 miss →
+/// 404 页，R-M89-3）；实体数据的 scope 过滤由 `entities_for`/关系查询
+/// 天然收口（M18），不做 personal 前缀门（显式查询面语义）。
+async fn entities_page(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<EntitiesBrowseQuery>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    let acl_link = nav_admin_links(auth.as_deref());
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let scope = p
+        .scope
+        .clone()
+        .or_else(|| guard.personal_default())
+        .unwrap_or_else(|| "personal:default".into());
+    if let Some(d) = guard.denied(&scope, Role::Reader) {
+        return ui_forbidden(&d);
+    }
+
+    // 邻域视图：seed 在场（空串视同缺省 → 清单）
+    let Some(seed) = p.seed.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return entities_list_page(&st, &guard, &scope, acl_link).await;
+    };
+    let hops = match crate::api::resolve_graph_hops(p.hops) {
+        Ok(h) => h,
+        Err(msg) => return graph_bad_request_page(&msg, acl_link),
+    };
+    let sub = match st.lt.entity_neighborhood(seed, &scope, hops).await {
+        // 双 miss（canonical + 别名）→ 404 页（判定源在 core，R-M89-3）
+        Ok(Some(sub)) => sub,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Html(page_named(
+                    "未找到 · 灵台",
+                    "graph",
+                    &format!(
+                        "<h1>未找到该实体</h1>\n<p>scope <code>{}</code> 下无实体 \
+                         <code>{}</code>（canonical 与别名均未命中）。</p>\n\
+                         <p><a href=\"/graph/entities?scope={}\">← 返回清单</a></p>",
+                        html_escape(&scope),
+                        html_escape(seed),
+                        urlencode(&scope)
+                    ),
+                    acl_link,
+                )),
+            )
+                .into_response();
+        }
+        Err(e) => return crate::api::error_response(e),
+    };
+    let seed_url = format!(
+        "/graph/entities?scope={}&seed={}",
+        urlencode(&scope),
+        urlencode(seed)
+    );
+    let mut nodes_t = String::from(
+        "<table class=\"fields\">\n<tr><th>实体</th><th>type</th><th>度数</th></tr>\n",
+    );
+    for n in &sub.nodes {
+        let is_seed = n.name == seed;
+        nodes_t.push_str(&format!(
+            "<tr><td>{}<a href=\"{seed_url}&hops={hops}\">{}</a>{}</td><td>{}</td><td>{}</td></tr>\n",
+            if is_seed { "<strong>" } else { "" },
+            html_escape(&n.name),
+            if is_seed { "</strong>" } else { "" },
+            n.type_.as_deref().map(html_escape).unwrap_or_else(|| "—".to_string()),
+            n.degree,
+        ));
+    }
+    nodes_t.push_str("</table>");
+    let mut edges_t = String::from(
+        "<table class=\"fields\">\n<tr><th>src</th><th>predicate</th><th>dst</th>\
+         <th>溯源记忆</th></tr>\n",
+    );
+    for e in &sub.edges {
+        // 节点表恒含子图全实体（「nodes 恒含 seed」不变量的超集），按
+        // id 取名兜底 id 原文
+        let name_of = |id: &str| -> String {
+            sub.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| id.to_string())
+        };
+        let src_mem = format!(
+            "<a href=\"/memories/{}\">{}</a>",
+            urlencode(&e.source_memory_id),
+            html_escape(&truncate_chars(&e.source_memory_id, 12))
+        );
+        edges_t.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{src_mem}</td></tr>\n",
+            html_escape(&name_of(&e.src_id)),
+            html_escape(&e.predicate),
+            html_escape(&name_of(&e.dst_id)),
+        ));
+    }
+    edges_t.push_str("</table>");
+    let other = if hops == 1 { 2 } else { 1 };
+    let body = format!(
+        "<h1>实体邻域</h1>\n\
+         <p class=\"meta\">seed <code>{}</code> · scope <code>{}</code> · \
+         <a href=\"{seed_url}&hops={other}\">{other} 跳</a> · \
+         <a href=\"/graph/entities?scope={}\">← 返回清单</a></p>\n\
+         <h2>节点（{hops} 跳）</h2>\n{nodes_t}\n\
+         <h2>关系（有向三元组，不折叠）</h2>\n{edges_t}\n",
+        html_escape(seed),
+        html_escape(&scope),
+        urlencode(&scope),
+    );
+    Html(page_named("实体邻域 · 灵台", "graph", &body, acl_link)).into_response()
+}
+
+/// 实体清单正文（scope 维度全清单 + scope 快捷胶囊 + 自由输入切换）。
+/// `guard` 仅用于普通用户的 scope 快捷胶囊裁剪（scope_view 之外的
+/// project/team 胶囊对不可见者无意义——点击即 403，干脆不展示）。
+async fn entities_list_page(
+    st: &Arc<AppState>,
+    guard: &ScopeGuard,
+    scope: &str,
+    acl_link: bool,
+) -> Response {
+    let entities = match st.lt.store.entities_for(scope, None).await {
+        Ok(e) => e,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let list_html = if entities.is_empty() {
+        String::from("<p class=\"meta\">该 scope 暂无实体（dream entity pass 抽取产出）。</p>")
+    } else {
+        let mut t = String::from(
+            "<table class=\"fields\">\n<tr><th>实体名</th><th>type</th><th>created_at</th></tr>\n",
+        );
+        for e in &entities {
+            let seed_url = format!(
+                "/graph/entities?scope={}&seed={}",
+                urlencode(scope),
+                urlencode(&e.name)
+            );
+            t.push_str(&format!(
+                "<tr><td><a href=\"{seed_url}\">{}</a></td><td>{}</td><td>{}</td></tr>\n",
+                html_escape(&e.name),
+                e.type_
+                    .as_deref()
+                    .map(html_escape)
+                    .unwrap_or_else(|| "—".to_string()),
+                html_escape(&e.created_at.format("%Y-%m-%d %H:%M:%S").to_string()),
+            ));
+        }
+        t.push_str("</table>");
+        t
+    };
+    // scope 快捷胶囊：本人 personal 恒在；project/team 按可见性裁剪
+    let mut scope_views = String::from("<div class=\"views\">");
+    let mut capsules: Vec<String> = vec![
+        guard
+            .personal_default()
+            .unwrap_or_else(|| "personal:default".into()),
+    ];
+    for s in ["project:alpha", "team:eng"] {
+        if guard.denied(s, Role::Reader).is_none() {
+            capsules.push(s.to_string());
+        }
+    }
+    for s in &capsules {
+        let cur = s == scope;
+        scope_views.push_str(&format!(
+            "<a{} href=\"/graph/entities?scope={}\">{}</a>",
+            if cur { " class=\"cur\"" } else { "" },
+            urlencode(s),
+            html_escape(s)
+        ));
+    }
+    scope_views.push_str("</div>");
+    let scope_form = format!(
+        "<form class=\"browse-filter\" method=\"get\" action=\"/graph/entities\">\n\
+         <label>scope <input type=\"text\" name=\"scope\" value=\"{}\" placeholder=\"personal:default\"></label>\n\
+         <button type=\"submit\" class=\"primary\">切换</button></form>",
+        html_escape(scope)
+    );
+    let body = format!(
+        "<h1>实体清单</h1>\n{scope_views}\n{scope_form}\n\
+         <p class=\"meta\">scope <code>{}</code> · {} 个实体（dream entity pass 抽取；\
+         点击实体查看邻域与有向关系）。</p>\n{list_html}\n",
+        html_escape(scope),
+        entities.len()
+    );
+    Html(page_named("实体清单 · 灵台", "graph", &body, acl_link)).into_response()
+}
+
 /// 单条 source 指针 → 安全 HTML：`lt:t:` 走 transcript 下钻页；五记忆
 /// 指针族（后缀即记忆 id，前缀集与 MCP `mem_source` 的
 /// `memory_pointer_id` 同口径——M34 簇/M44 晋升泛化/M51 提案目标，
@@ -1695,6 +2077,7 @@ nav.top .admin { margin-inline-start: auto; display: inline-flex; gap: .15rem; p
    双引号形态会与测试的导航泄漏 contains 断言撞子串（本注释亦避开该形态） */
 body.page-home nav.top a[href='/']:not(.brand),
 body.page-memories nav.top a[href='/memories'],
+body.page-transcripts nav.top a[href='/transcripts'],
 body.page-review nav.top a[href='/review'],
 body.page-handoffs nav.top a[href='/handoffs'],
 body.page-stats nav.top a[href='/stats'],
@@ -1789,6 +2172,7 @@ fn wide_page(name: &str) -> bool {
             | "graph"
             | "memories"
             | "handoffs"
+            | "transcripts"
     )
 }
 
@@ -1819,7 +2203,7 @@ pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>{STYLE}\n</head>\n<body{body_class}>\n\
 <header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/\">灵台</a>\
-<a href=\"/\">搜索</a><a href=\"/memories\">记忆</a><a href=\"/review\">审核队列</a><a href=\"/handoffs\">交接单</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
+<a href=\"/\">搜索</a><a href=\"/memories\">记忆</a><a href=\"/transcripts\">会话</a><a href=\"/review\">审核队列</a><a href=\"/handoffs\">交接单</a><a href=\"/stats\">统计</a>{admin}</nav></header>\n\
 {main_open}\n{}\n</main>\n</body>\n</html>\n",
         html_escape(title),
         body
@@ -2500,7 +2884,10 @@ fn graph_prompt_page(acl_link: bool) -> Response {
         2 跳外环；边深浅映射权重；点击节点即以该节点为新种子展开。</p>\n\
         <form method=\"get\" action=\"/graph\">\n\
         <input type=\"search\" name=\"seed\" placeholder=\"记忆 id（如 01J…）\">\n\
-        <button type=\"submit\">查看邻域</button>\n</form>\n";
+        <button type=\"submit\">查看邻域</button>\n</form>\n\
+        <h2>实体图谱</h2>\n\
+        <p class=\"meta\">M89：实体清单与实体邻域（subject → predicate → object \
+        有向三元组）另有独立面——<a href=\"/graph/entities\">实体清单 →</a></p>\n";
     (
         StatusCode::OK,
         Html(page_named("图谱邻域 · 灵台", "graph", body, acl_link)),

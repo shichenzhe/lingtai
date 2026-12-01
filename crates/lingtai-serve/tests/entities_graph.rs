@@ -124,6 +124,13 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
 // ---- ①正常邻域 + degree 无向计数 + 空态单节点 ----
 
 #[tokio::test]
@@ -537,4 +544,86 @@ async fn neighborhood_hides_edges_from_expired_memories() {
         preds.contains(&"mentions"),
         "脏 TTL 解析失败 fail-open 不滤（实体面）：{v}"
     );
+}
+
+// ---- ⑧实体图谱 UI 页 /graph/entities（2026-12-01 UI 补全第二批）----
+//
+// 清单视图（scope 归一 + 实体行 seed 链接）/ 邻域视图（节点表 seed
+// 加粗 + 有向关系表 + 溯源记忆下钻链接）/ 双 miss 404 页 / hops 越界
+// 400 页 / scope Reader 门 403（UI 皮）/ 普通用户 personal_default
+// 归一空态。
+
+#[tokio::test]
+async fn entities_ui_list_neighborhood_and_guards() {
+    let dir = DataDir::new();
+    let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+    let alice = create_user(&app, BOOTSTRAP, "t9-ui-alice").await;
+
+    // 播种：bootstrap 域（personal:default）两实体 + 一条有向关系
+    let m = add_mem(&lt, "personal:default", "溯源记忆行").await;
+    let e1 = upsert_entity(&lt, "lingtai", "personal:default").await;
+    let e2 = upsert_entity(&lt, "postgres", "personal:default").await;
+    lt.store
+        .insert_relation(&e1, &e2, "stores", &m, "personal:default")
+        .await
+        .unwrap();
+
+    // 清单视图（超管缺省 scope 归一 → personal:default）：两实体行 +
+    // seed 链接（urlencode 冒号）
+    let resp = get_bearer(&app, "/graph/entities", BOOTSTRAP).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("实体清单"), "页题：{page}");
+    assert!(
+        page.contains("href=\"/graph/entities?scope=personal%3Adefault&seed=lingtai\""),
+        "seed 链接：{page}"
+    );
+    assert!(page.contains("postgres"));
+
+    // 邻域视图：节点表（seed 加粗）+ 关系表（predicate code + 溯源记忆
+    // 下钻链接）
+    let resp = get_bearer(
+        &app,
+        "/graph/entities?scope=personal%3Adefault&seed=lingtai",
+        BOOTSTRAP,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("实体邻域"), "页题：{page}");
+    assert!(
+        page.contains(
+            "<strong><a href=\"/graph/entities?scope=personal%3Adefault&seed=lingtai&hops=1\">lingtai</a></strong>"
+        ),
+        "seed 加粗链接（缺省 1 跳）：{page}"
+    );
+    assert!(page.contains("postgres"));
+    assert!(page.contains("<code>stores</code>"), "predicate 在场");
+    assert!(
+        page.contains(&format!("href=\"/memories/{m}\"")),
+        "溯源记忆下钻链接：{page}"
+    );
+
+    // 双 miss seed → 404 页（实体专属文案）
+    let resp = get_bearer(&app, "/graph/entities?seed=nosuch-entity-xyz", BOOTSTRAP).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(body_string(resp).await.contains("未找到该实体"));
+
+    // hops 越界 → 400 页（resolve_graph_hops 复用，REST 同款域）
+    let resp = get_bearer(&app, "/graph/entities?seed=lingtai&hops=3", BOOTSTRAP).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // alice 访问 bootstrap 域 scope → 403 UI 页（Reader 门）
+    let resp = get_bearer(&app, "/graph/entities?scope=personal%3Adefault", &alice).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // alice 不带 scope：归一本人 personal:t9-ui-alice → 清单空态
+    let resp = get_bearer(&app, "/graph/entities", &alice).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(
+        page.contains("personal:t9-ui-alice"),
+        "归一本人 scope：{page}"
+    );
+    assert!(page.contains("暂无实体"), "空态文案：{page}");
 }

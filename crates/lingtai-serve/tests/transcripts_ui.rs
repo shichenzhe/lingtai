@@ -1,9 +1,12 @@
-//! /transcripts 下钻页集成测试（2026-11-30，oneshot 驱动真实 router；
-//! tempdir data_dir；身份源 = bootstrap 超管 + users 表）。
+//! /transcripts 下钻页 + 会话底账列表页集成测试（2026-11-30/12-01，
+//! oneshot 驱动真实 router；tempdir data_dir；身份源 = bootstrap 超管 +
+//! users 表）。
 //!
 //! 覆盖面：详情页 sources 的 `lt:t:` 指针链接化；查看页双语义（指针
 //! 解析哈希门控 / 行 id 直读）；owner 恒请求者（UI 不收 owner 参数——
-//! 租户收口）；missing 200 占位（R-M31-3）；他人行 404 防探测同形。
+//! 租户收口）；missing 200 占位（R-M31-3）；他人行 404 防探测同形；
+//! 列表页（12-01）：行渲染与下钻链接 / owner 硬门（普通用户仅本人）/
+//! q 检索过滤 / 超管 owner 参数过滤 / owner 表单字段仅超管渲染。
 
 mod common;
 
@@ -314,4 +317,97 @@ async fn transcripts_ui_row_id_guard_and_missing_404() {
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert!(body_string(resp).await.contains("会话不存在"));
+}
+
+/// 列表页 /transcripts（2026-12-01 UI 补全第二批）：行渲染 + 下钻链接 +
+/// owner 硬门 + q 检索 + 超管 owner 参数 + 表单字段裁剪。
+#[tokio::test]
+async fn transcripts_ui_browse_list_filters_and_pager() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let tok_alice = create_user(&app, BOOTSTRAP, "alice").await;
+
+    // default 两条（一条含检索关键词），alice 一条
+    let (row_a, _) = seed_transcript(
+        &lt,
+        "default",
+        "dev",
+        "sess-list-1",
+        "检索关键词甲：性能优化讨论",
+    )
+    .await;
+    let (row_b, _) = seed_transcript(
+        &lt,
+        "default",
+        "dev",
+        "sess-list-2",
+        "另一段会话：数据库迁移",
+    )
+    .await;
+    let (row_c, _) = seed_transcript(&lt, "alice", "mac", "sess-list-3", "alice 的会话原文").await;
+
+    // 超管：全量三行 + 行下钻链接（at DESC，行集恒同）
+    let resp = req(&app, "GET", "/transcripts", &[root_hdr(BOOTSTRAP)], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("会话底账"), "页题：{page}");
+    for rid in [&row_a, &row_b, &row_c] {
+        assert!(
+            page.contains(&format!("href=\"/transcripts/{rid}\"")),
+            "行下钻链接：{rid}"
+        );
+    }
+    assert!(page.contains("alice 的会话原文"));
+
+    // alice：仅本人行（owner 硬门——default 两行不外泄）
+    let resp = req(&app, "GET", "/transcripts", &[root_hdr(&tok_alice)], "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(
+        page.contains(&format!("href=\"/transcripts/{row_c}\"")),
+        "本人行在场"
+    );
+    assert!(!page.contains("性能优化讨论"), "default 行不得泄漏");
+
+    // q 检索过滤（超管）：只含关键词行
+    let resp = req(
+        &app,
+        "GET",
+        "/transcripts?q=%E6%80%A7%E8%83%BD%E4%BC%98%E5%8C%96",
+        &[root_hdr(BOOTSTRAP)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(
+        page.contains(&format!("href=\"/transcripts/{row_a}\"")),
+        "命中行在场"
+    );
+    assert!(!page.contains("数据库迁移"), "未命中行不渲染");
+
+    // 超管 owner 参数过滤（REST 同款入参）
+    let resp = req(
+        &app,
+        "GET",
+        "/transcripts?owner=alice",
+        &[root_hdr(BOOTSTRAP)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("alice 的会话原文"));
+    assert!(!page.contains("性能优化讨论"));
+
+    // owner 表单字段仅超管/信任态渲染（普通用户被硬门强制本人，输入
+    // 无意义故不出现）
+    let resp = req(&app, "GET", "/transcripts", &[root_hdr(&tok_alice)], "").await;
+    let page = body_string(resp).await;
+    assert!(!page.contains("name=\"owner\""), "普通用户无 owner 输入框");
+    let resp = req(&app, "GET", "/transcripts", &[root_hdr(BOOTSTRAP)], "").await;
+    assert!(
+        body_string(resp).await.contains("name=\"owner\""),
+        "超管有 owner 输入框"
+    );
 }
