@@ -80,9 +80,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/memories", get(memories_page))
         .route("/review", get(review))
         .route("/stats", get(stats))
-        // 样式静态资源（2026-12-01：外置 static/app.css，磁盘直读优先
-        // 免编译迭代——见 ui_static_css 文档）
-        .route("/static/app.css", get(ui_static_css))
+        // 样式/静态资源（2026-12-01：外置 static/，磁盘直读优先免编译
+        // 迭代——见 ui_static_asset 文档）+ 静态前端试点入口
+        .route("/static/{*path}", get(ui_static_asset))
+        .route("/app/teams", get(app_teams_page))
         .route("/acl", get(acl_page))
         .route("/users", get(users_page))
         // M50 Task 7（spec §3）：令牌管理子页（超管门；label/created_at
@@ -2097,27 +2098,68 @@ pub fn snippet_to_html(s: &str) -> String {
 /// accent 靛蓝系与 ok/danger 状态色。深色模式以边框表达层次（阴影关闭）。
 /// app.css 的编译期内嵌兜底副本（安装形态单二进制离开源码树时的最后
 /// 退路；dev/源码树形态优先磁盘直读——改样式零编译零重启，见
-/// [`ui_static_css`]）。样式本体已外置 `static/app.css`（2026-12-01
+/// [`ui_static_asset`]）。样式本体已外置 `static/app.css`（2026-12-01
 /// 第三批收尾：UI 迭代解绑 Rust 编译）。
 const STYLE_EMBEDDED: &str = include_str!("../static/app.css");
 
-/// GET /static/app.css：**磁盘直读优先**（编译期烤进的源码树绝对路径
-/// → CWD 相对 `static/app.css`），缺文件回退 [`STYLE_EMBEDDED`]。
-/// dev 形态改 `crates/lingtai-serve/static/app.css` 保存即生效（浏览器
-/// 强刷），不经 cargo；`no-cache` 保迭代正确性。9KB 级读盘对管理面
-/// 每请求数百微秒，不做缓存换零重启迭代。
-async fn ui_static_css() -> Response {
-    let css = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/static/app.css"))
-        .or_else(|_| std::fs::read_to_string("static/app.css"))
-        .unwrap_or_else(|_| STYLE_EMBEDDED.to_string());
-    (
-        [
-            ("cache-control", "no-cache"),
-            ("content-type", "text/css; charset=utf-8"),
-        ],
-        css,
-    )
-        .into_response()
+/// 静态资源根（编译期烤进的源码树绝对路径；磁盘直读的 dev 优先形态）。
+const STATIC_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
+
+/// GET /static/{*path}：静态资源泛型服务（css/js/html，试点静态前端
+/// [`static/html`] 的基建）。**磁盘直读优先**（源码树绝对路径 → CWD
+/// 相对），`app.css` 缺文件回退 [`STYLE_EMBEDDED`]（安装形态单二进制
+/// 兜底——仅样式有内嵌副本，试点期其余资源 404）。防穿越（M82 同款
+/// 姿势）：拒绝 `..` 分量与空段，段字符白名单外的直接 404；content-type
+/// 按扩展名映射。dev 改任意静态文件保存即生效（浏览器强刷），零编译
+/// 零重启；`no-cache` 保迭代正确性。
+async fn ui_static_asset(Path(path): Path<String>) -> Response {
+    // 防穿越：逐段白名单（字母数字与 . _ -），拒绝 `..` 与空段
+    for seg in path.split('/') {
+        if seg.is_empty()
+            || seg == ".."
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return (StatusCode::NOT_FOUND, "not found".to_string()).into_response();
+        }
+    }
+    let disk = std::fs::read(format!("{STATIC_ROOT}/{path}"))
+        .or_else(|_| std::fs::read(format!("static/{path}")));
+    let body: Vec<u8> = match disk {
+        Ok(b) => b,
+        Err(_) if path == "app.css" => STYLE_EMBEDDED.as_bytes().to_vec(),
+        Err(_) => {
+            return (StatusCode::NOT_FOUND, "not found".to_string()).into_response();
+        }
+    };
+    let ct = match path.rsplit('.').next() {
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("html") => "text/html; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    };
+    ([("cache-control", "no-cache"), ("content-type", ct)], body).into_response()
+}
+
+/// GET /app/teams：静态前端试点页入口（磁盘直读 static/html/teams.html，
+/// 免编译迭代；缺文件 404——试点期不内嵌）。数据面全走既有 REST
+/// （cookie/Bearer/X-Lingtai-Token 三通道等价，same-origin fetch 自动
+/// 携带 cookie——已登录无缝，401 由前端跳 /login）。
+async fn app_teams_page() -> Response {
+    match std::fs::read(format!("{STATIC_ROOT}/html/teams.html"))
+        .or_else(|_| std::fs::read("static/html/teams.html"))
+    {
+        Ok(b) => (
+            [("cache-control", "no-cache")],
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            b,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "not found".to_string()).into_response(),
+    }
 }
 
 /// 页面骨架（无管理导航链接的形态：`/login`、403 页等无身份页使用）。

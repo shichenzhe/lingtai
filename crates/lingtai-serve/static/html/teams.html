@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>团队·项目（静态前端试点） · 灵台</title>
+<link rel="stylesheet" href="/static/app.css">
+<style>
+/* 试点页专属补充样式（页级小面） */
+#err { display: none; }
+</style>
+</head>
+<body class="page-teams">
+<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a>
+<a href="/">搜索</a><a href="/memories">记忆</a><a href="/transcripts">会话</a><a href="/review">审核队列</a><a href="/handoffs">交接单</a><a href="/stats">统计</a><span class="admin"><a href="/acl">ACL</a><a href="/users">用户</a><a href="/teams">团队·项目（旧版）</a><a href="/webhooks">Webhooks</a></span></nav></header>
+<main class="wide">
+<h1>团队·项目管理 <span class="meta" style="display:inline">（静态前端试点）</span></h1>
+<p class="meta">左侧选择团队；右侧 Tab 切换成员与项目维护。团队身份是涌现的（成员/档位/归属任一行即存在）。</p>
+<p class="error" id="err"></p>
+<p class="meta" id="loading">加载中…</p>
+<div class="team-layout">
+  <aside class="team-side"><h2>团队</h2><nav id="teams-list"></nav></aside>
+  <section>
+    <nav class="tabbar">
+      <a id="tab-members" class="cur" href="#">团队成员</a>
+      <a id="tab-projects" href="#">项目</a>
+    </nav>
+    <div id="panel"></div>
+  </section>
+</div>
+</main>
+<script type="module" src="/static/js/teams.js"></script>
+</body>
+</html>
