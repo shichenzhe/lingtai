@@ -82,6 +82,7 @@ pub mod audit_write;
 pub mod decay;
 pub mod encode;
 pub mod entity;
+pub mod feedback;
 pub mod link;
 pub mod merge;
 pub mod profile;

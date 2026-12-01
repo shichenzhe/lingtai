@@ -3632,15 +3632,93 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
 /// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
 /// M9-T3：跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
 /// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
+/// 反馈隔离回流段扫描窗（与 [`AUTO_REVIEW_SCAN`] 同口径独立常量）。
+const FEEDBACK_SCAN: u32 = 2000;
+
+/// 反馈隔离回流段（`/api/stats` additive `feedback` 段，反馈隔离级的
+/// 精度回流面）：扫描窗内——
+/// - `quarantined`：`conflicts.opened` 带 `trigger:"feedback"` additive
+///   键的 left memory_id **去重数**（audit 面同名 kind 不带键，不混入）；
+/// - `resolved_confirm` / `resolved_dismiss`：上述行的
+///   `conflicts.resolved` 按 `conflict_id` 关联的裁决去向（confirm =
+///   维持移除 / dismiss = 恢复）——dismiss 占比即隔离误伤率的代理
+///   观测（校准 rejected_floor/actors_floor 的依据）；
+/// - `rejected_queries`：`memory.feedback` rejected 信号的 distinct
+///   query 数（query 级问题的零 wire 观测面——query 维度问题在此
+///   聚合可见）。
+async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
+    use std::collections::{HashMap, HashSet};
+    let mut fb_conflicts: HashMap<String, ()> = HashMap::new();
+    let mut quarantined_ids: HashSet<String> = HashSet::new();
+    for ev in lt
+        .store
+        .list_events_by_kind(lingtai_core::CONFLICT_OPENED_EVENT_KIND, FEEDBACK_SCAN)
+        .await?
+    {
+        if ev.payload.get("trigger").and_then(|v| v.as_str()) != Some("feedback") {
+            continue;
+        }
+        if let Some(cid) = ev.payload.get("conflict_id").and_then(|v| v.as_str()) {
+            fb_conflicts.insert(cid.to_string(), ());
+        }
+        if let Some(l) = ev.payload.get("left").and_then(|v| v.as_str()) {
+            quarantined_ids.insert(l.to_string());
+        }
+    }
+    let (mut confirm, mut dismiss) = (0u64, 0u64);
+    for ev in lt
+        .store
+        .list_events_by_kind(lingtai_core::CONFLICT_RESOLVED_EVENT_KIND, FEEDBACK_SCAN)
+        .await?
+    {
+        let Some(cid) = ev.payload.get("conflict_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !fb_conflicts.contains_key(cid) {
+            continue;
+        }
+        match ev.payload.get("action").and_then(|v| v.as_str()) {
+            Some("confirm") => confirm += 1,
+            Some("dismiss") => dismiss += 1,
+            _ => {}
+        }
+    }
+    let mut queries: HashSet<String> = HashSet::new();
+    for ev in lt
+        .store
+        .list_events_by_kind(lingtai_core::EVENT_MEMORY_FEEDBACK, FEEDBACK_SCAN)
+        .await?
+    {
+        if ev.payload.get("signal").and_then(|v| v.as_str()) != Some("rejected") {
+            continue;
+        }
+        if let Some(q) = ev
+            .payload
+            .get("query")
+            .and_then(|v| v.as_str())
+            .filter(|q| !q.is_empty())
+        {
+            queries.insert(q.to_string());
+        }
+    }
+    Ok(serde_json::json!({
+        "quarantined": quarantined_ids.len(),
+        "resolved_confirm": confirm,
+        "resolved_dismiss": dismiss,
+        "rejected_queries": queries.len(),
+    }))
+}
+
 async fn stats(State(st): State<Arc<AppState>>) -> Response {
     let combined = async {
         let v = stats_view(&st.lt).await?;
         let auto_review = auto_review_segment(&st.lt).await?;
-        anyhow::Ok((v, auto_review))
+        let feedback = feedback_segment(&st.lt).await?;
+        anyhow::Ok((v, auto_review, feedback))
     }
     .await;
     match combined {
-        Ok((v, auto_review)) => {
+        Ok((v, auto_review, feedback)) => {
             let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
                 serde_json::Value::Object(serde_json::Map::from_iter(
                     pairs.iter().map(|(k, n)| (k.clone(), serde_json::json!(n))),
@@ -3674,6 +3752,7 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "dream": dream,
                     "events_tail": tail,
                     "auto_review": auto_review,
+                    "feedback": feedback,
                 })),
             )
                 .into_response()

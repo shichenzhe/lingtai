@@ -202,6 +202,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
 | `dream.decay_soft_days` | 90 | 未访问超此天数 → confidence ×0.9（地板 0.1；user/feedback 永不衰减）；0 = 软级关 |
 | `dream.decay_hard_days` | 180 | 超此天数**且** conf<0.2 → conflict 提议人工裁决（永不自动归档）；两参全 0 = 整级关（衰减级纯规则——无 `[llm.chat]` 也照常运行） |
+| `dream.feedback.rejected_floor` | 0 = 关 | 反馈隔离级（第 11 pass）：窗口内同一记忆的 `memory.feedback` rejected 信号按 **distinct actors** 去重达此阈 → Active 行置 conflict 入 M86 人审队列（检索即隐；resolve dismiss 即恢复；游标滞回防拉锯）。0 = 整级关（缺省零漂移——M52 负反馈维持纯观测现状） |
+| `dream.feedback.actors_floor` | 2 | 同判据的 distinct actor 下限（防围剿：单 actor 再多 rejected 也不隔离） |
+| `dream.feedback.window_days` | 7 | 信号新鲜度窗——窗外 rejected 不计（陈年信号不能翻案） |
 | `dream.redact` | true | LLM 管道双重过滤（输入侧 + 产出 body）；false = 直通 |
 | `dream.audit_on_write` | true | on-write audit 矛盾钩子（encode 每条新记忆的同 scope 横向对账）；false = 钩子整体短路 |
 | `dream.profile` | true | 画像级开关（逐 owner 的 user/feedback 聚合） |

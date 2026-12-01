@@ -37,7 +37,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | Web UI | 29 条路由（零 JS） |
 | MCP | 10 个工具（wire 冻结）+ skills 供给面（SEP-2640，M95） |
 | CLI | 19 个顶层子命令（`config` 另含 3 个子命令） |
-| Dream 管道 | 十 pass（9 个 pass 函数 + encode 内挂的审计钩子） |
+| Dream 管道 | 十一 pass（10 个 pass 函数 + encode 内挂的审计钩子） |
 | 图引擎 | 3 实现（Relational / AGE / Neo4j） |
 | 采集 | 11 家已实现 + 2 家注册 stub（已知 agent 名 13 个） |
 
@@ -88,8 +88,8 @@ lingtai/
 │   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）+ vision.rs
 │   │                    #   （docs 内嵌图片 VLM 描述：占位行替换、原图 sha256
 │   │                    #   缓存/1568 缩放 + JPEG q85/全链 fail-open）
-│   ├── lingtai-dream    # L2 离线提炼十 pass：encode（内挂 audit_write on-write
-│   │                    #   钩子）/audit/upgrade/merge/profile/decay/link/entity/
+│   ├── lingtai-dream    # L2 离线提炼十一 pass：encode（内挂 audit_write on-write
+│   │                    #   钩子）/audit/upgrade/merge/profile/decay/feedback/link/entity/
 │   │                    #   promote（enc:o: ug: nm: mj: pf:o: lk:o: ent:o: pv:
 │   │                    #   gv: lt:e: lt:profile: lt:promote: lt:generalize:
 │   │                    #   指针与水位键）
@@ -103,7 +103,7 @@ lingtai/
 │   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity/
 │   │                    #   resolve_scope/行级门）
 │   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
-│   │                    #   备份调度 + dream_sched（十 pass；判别/生成双客户端
+│   │                    #   备份调度 + dream_sched（十一 pass；判别/生成双客户端
 │   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；
 │   │                    #   [llm.vision] → docs 图片描述，缓存 <data_dir>/imgcache）
 │   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
@@ -783,11 +783,11 @@ procedural 记忆的 skill 分发获得第三消费通道：**经 MCP Skills 扩
 
 dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十条 pass 顺序执行，产出全部自动批准，安全网是可回滚的版本链与可回放的 events 审计。§7.1 讲调度与轮身份，§7.2 讲 LLM 路由，§7.3 讲批准政策，§7.4 逐条讲 pass，§7.5–§7.7 是实体图谱价值、实证读数与 stats/关停开关；§7.8 收生命周期边界——transcripts 保留、记忆 TTL 与不可信隔离。
 
-![dream 十级 pass 流程](images/dream-passes.zh-CN.svg)
+![dream 十一级 pass 流程](images/dream-passes.zh-CN.svg)
 
 ### 7.1 调度与轮身份
 
-- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → link → entity → promote（9 个 pass 函数 + **audit_write**：encode 内挂 on-write 钩子，非独立 pass 位）。
+- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote（10 个 pass 函数 + **audit_write**：encode 内挂 on-write 钩子，非独立 pass 位）。
 - 无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link 无 chat 时降级为规则边继续运行（需 embedder）。
 - **redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false = 直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（先脱敏后截断 120/480 chars）。
 - **轮身份（`run_id`）**：scheduler 轮首生成小写 ULID 并 set 为门面 run 上下文——
@@ -820,7 +820,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十条 pa
 
 - encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/review` 页「自动批准（dream）」段回放最近 20 条）；
 - merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁；
-- 人工质控收窄至 DELETE 类（decay 硬提议）与 unverifiable 兜底；`/review` 队列 = decay 硬提议 + unverifiable + 存量未裁行；
+- 人工质控收窄至 DELETE 类（decay 硬提议）、unverifiable 兜底与反馈隔离行（feedback pass 的 trigger=feedback 矛盾行）；`/review` 队列 = decay 硬提议 + unverifiable + 反馈隔离 + 存量未裁行；
 - confidence 降为遥测字段；REST save / MCP mem_add 恒 pending 不动。
 
 ### 7.4 pass 目录
@@ -835,11 +835,12 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十条 pa
 | merge | 等价对归并 | `nm:`/`mj:` memo + generation 水位 |
 | profile | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 |
 | decay | confidence 软衰减 + 硬提议 | `decay_cursor` |
+| feedback | 检索负反馈隔离：窗口内 distinct-actor 的 rejected 达阈 → 置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复） | `feedback_cursor` + 状态过滤（conflict 行退出 Active 集） |
 | link | memory↔memory 连边 | `lk:o:` 水位 + 无向量屏障 |
 | entity | 三元组抽取 + 三级判同 | `ent:o:` 水位 + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memo + 三路防重 |
 
-十 pass 的可调参数与缺省值（关停开关见 §7.7）：
+十一 pass 的可调参数与缺省值（关停开关见 §7.7）：
 
 | 参数 | 缺省 | 作用 |
 |---|---|---|
@@ -855,6 +856,9 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十条 pa
 | `[dream] promote_confidence_floor` | `0.7` | L1 晋升置信下限 |
 | `[dream] generalize_confidence_floor` | `0.8` | L2 泛化置信下限（比 L1 严） |
 | `[dream] promote_dedup_sim` | `0.6` | 目标库去重相似度阈值 |
+| `[dream.feedback] rejected_floor` | `0`（关） | 反馈隔离主开关：窗口内 distinct-actor rejected 计数阈 |
+| `[dream.feedback] actors_floor` | `2` | 防围剿 distinct-actor 下限 |
+| `[dream.feedback] window_days` | `7` | 信号新鲜度窗（天） |
 | `[dream.entity_graph] enabled` | `false` | 实体图谱 pass 总开关 |
 
 **encode**——入口 pass。

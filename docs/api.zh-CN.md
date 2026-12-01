@@ -252,7 +252,7 @@
 | `/api/graph` | GET | reader（+ 行级 fail-closed） | 记忆图谱邻域查询 |
 | `/api/graph/entities` | GET | reader（+ 行级 fail-closed） | 实体图谱邻域查询 |
 | `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；仅记忆变更四类 kind + payload 白名单投影） |
-| `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结）；additive `auto_review` 段：用户面自动批质量三键（`auto_approved` / `conflict_opened_after` / `feedback_rejected`，每 kind 最近 2000 条事件扫描窗——只计 reason `auto:confidence` 前缀，dream 管道批准不混入） |
+| `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结）；additive `auto_review` 段：用户面自动批质量三键（`auto_approved` / `conflict_opened_after` / `feedback_rejected`，每 kind 最近 2000 条事件扫描窗——只计 reason `auto:confidence` 前缀，dream 管道批准不混入）；additive `feedback` 段：反馈隔离回流四键（`quarantined`——带 `trigger:"feedback"` 标记的 conflicts.opened 按记忆去重；`resolved_confirm`/`resolved_dismiss`——裁决去向，dismiss 占比≈误隔离率；`rejected_queries`——带 rejected 信号的 distinct query 数，query 级零 wire 观测面） |
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 
 - `GET /api/graph?seed=&hops=1|2&scope=`——记忆图谱邻域：ACL 同索引视图**再加**行级 fail-closed 谓词（两道门）；seed 悬空 → 404；hops 越界或非数字 → 400。TTL 隐身：边所连端点记忆的 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——任一端过期该边不返回、过期端点不成节点，全部邻边过期时答 200 空态而非 404（seed 存在性走 get 直取，TTL = 检索不可见而非不存在）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。REST-only、additive。

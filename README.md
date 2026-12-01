@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 ### Memory core
 
-- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — ten passes, rollback-able, fully audited
+- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — eleven passes, rollback-able, fully audited
 - **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
 - **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
 - **As-of reads**: any memory can be read as it was at any point in time

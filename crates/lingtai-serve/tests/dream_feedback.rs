@@ -1,0 +1,223 @@
+//! 反馈隔离级（dream feedback pass）集成测试：真 store + 事件流 +
+//! conflicts 入队 + 游标滞回。纯函数判据见 lingtai-dream/src/feedback.rs。
+
+use std::sync::Arc;
+
+use lingtai_core::Lingtai;
+use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_dream::feedback::{FEEDBACK_CURSOR_KEY, FeedbackCfg, feedback_pass};
+
+fn cfg(floor: u32, actors: u32, window: u64) -> FeedbackCfg {
+    FeedbackCfg {
+        rejected_floor: floor,
+        actors_floor: actors,
+        window_days: window,
+        default_user: "default".into(),
+    }
+}
+
+async fn active_mem(lt: &Lingtai, body: &str, status: MemoryStatus) -> String {
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: body.into(),
+            confidence: 0.9,
+            status,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    m.id
+}
+
+async fn rejected(lt: &Lingtai, id: &str, actor: &str) {
+    lt.feedback(id, "rejected", Some("查询上下文样本"), actor)
+        .await
+        .unwrap();
+}
+
+/// 主臂：双 actor 达阈 → 置 conflict + conflicts 行 + opened 事件带
+/// trigger=feedback + dream.feedback 报告 + 游标推进。
+#[tokio::test]
+async fn feedback_pass_quarantines_on_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let id = active_mem(
+        &lt,
+        "双 actor 负反馈达阈待隔离的记忆正文样本",
+        MemoryStatus::Active,
+    )
+    .await;
+    rejected(&lt, &id, "human:alice").await;
+    rejected(&lt, &id, "human:bob").await;
+
+    let report = feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    assert_eq!(report.quarantined, 1, "达阈恰隔离一条");
+    assert_eq!(report.scanned, 2, "两条 rejected 计入扫描");
+
+    // 行已置 conflict（检索即隐）
+    let m = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(m.status, MemoryStatus::Conflict);
+
+    // conflicts 入队：kind 复用 audit_unverifiable、owner 从 scope 反解
+    let rows = lt
+        .store
+        .list_conflicts(
+            Some("hjx"),
+            &[lingtai_core::model::ConflictStatus::Open],
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "人审队列恰一行");
+    assert_eq!(rows[0].left_id, id);
+    assert_eq!(rows[0].right_id, None, "单侧形态");
+    assert_eq!(
+        rows[0].kind,
+        lingtai_core::model::ConflictKind::AuditUnverifiable
+    );
+    assert!(
+        rows[0]
+            .evidence
+            .as_deref()
+            .unwrap()
+            .contains("2 distinct actors")
+    );
+
+    // conflicts.opened 事件带 trigger=feedback（来源判别 additive 键）
+    let opened = lt
+        .store
+        .list_events_by_kind("conflicts.opened", 10)
+        .await
+        .unwrap();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].payload["trigger"], "feedback");
+    assert_eq!(opened[0].payload["left"], id);
+
+    // 报告事件（有动作才落）
+    let rpt = lt
+        .store
+        .list_events_by_kind("dream.feedback", 10)
+        .await
+        .unwrap();
+    assert_eq!(rpt.len(), 1);
+    assert_eq!(rpt[0].payload["quarantined"], 1);
+
+    // 游标已推进（非空）
+    let cursor = lt.store.get_dream_state(FEEDBACK_CURSOR_KEY).await.unwrap();
+    assert!(cursor.is_some() && !cursor.unwrap().is_empty());
+}
+
+/// 整级关臂：floor=0 → 无隔离无事件无游标（缺省零漂移）。
+#[tokio::test]
+async fn feedback_pass_disabled_zero_floor_zero_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let id = active_mem(
+        &lt,
+        "整级关闭零漂移对照的记忆正文样本",
+        MemoryStatus::Active,
+    )
+    .await;
+    rejected(&lt, &id, "human:alice").await;
+    rejected(&lt, &id, "human:bob").await;
+
+    let report = feedback_pass(Arc::clone(&lt), &cfg(0, 2, 7)).await.unwrap();
+    assert_eq!(report.quarantined, 0);
+    assert_eq!(report.scanned, 0, "关级不消费事件");
+    let m = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(m.status, MemoryStatus::Active, "行不动");
+    let cursor = lt.store.get_dream_state(FEEDBACK_CURSOR_KEY).await.unwrap();
+    assert!(cursor.is_none(), "游标不动");
+    let rows = lt
+        .store
+        .list_conflicts(None, &[lingtai_core::model::ConflictStatus::Open], 10)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+}
+
+/// 反围剿臂：单 actor 多条 rejected 不隔离。
+#[tokio::test]
+async fn feedback_pass_single_actor_insufficient() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let id = active_mem(&lt, "单 actor 围剿防御的记忆正文样本", MemoryStatus::Active).await;
+    rejected(&lt, &id, "human:solo").await;
+    rejected(&lt, &id, "human:solo").await;
+    rejected(&lt, &id, "human:solo").await;
+
+    let report = feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    assert_eq!(report.quarantined, 0, "去重后 1 actor < 2 阈");
+    assert_eq!(report.scanned, 3, "信号照计扫描（聚合去重）");
+    let m = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(m.status, MemoryStatus::Active);
+}
+
+/// 非 Active 不动臂：pending 行本就待审，不隔离。
+#[tokio::test]
+async fn feedback_pass_skips_pending_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let id = active_mem(&lt, "待审行不参与隔离的记忆正文样本", MemoryStatus::Pending).await;
+    rejected(&lt, &id, "human:alice").await;
+    rejected(&lt, &id, "human:bob").await;
+
+    let report = feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    assert_eq!(report.quarantined, 0, "pending 行不动（状态过滤幂等）");
+    let m = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(m.status, MemoryStatus::Pending);
+}
+
+/// 滞回臂：第一轮隔离 → 人工 resolve 恢复（set_status 翻回 active）→
+/// 第二轮无新信号不重复隔离（旧信号已被游标消费）。
+#[tokio::test]
+async fn feedback_pass_cursor_hysteresis_no_requarantine() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let id = active_mem(&lt, "滞回防拉锯验证的记忆正文样本", MemoryStatus::Active).await;
+    rejected(&lt, &id, "human:alice").await;
+    rejected(&lt, &id, "human:bob").await;
+    feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+
+    // 人工裁决 dismiss 语义：conflict 行 + 记忆翻回 active
+    lt.set_status(
+        &id,
+        MemoryStatus::Active,
+        "human:hjx",
+        "人工恢复（dismiss）",
+    )
+    .await
+    .unwrap();
+
+    let report2 = feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    assert_eq!(report2.quarantined, 0, "无新信号不重复隔离");
+    assert_eq!(report2.scanned, 0, "游标已消费旧信号");
+    let m = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(m.status, MemoryStatus::Active, "恢复态保持");
+}
+
+/// adopted 信号不计臂：正反馈不参与隔离判据。
+#[tokio::test]
+async fn feedback_pass_adopted_signals_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+    let id = active_mem(
+        &lt,
+        "正反馈不参与隔离判据的记忆正文样本",
+        MemoryStatus::Active,
+    )
+    .await;
+    lt.feedback(&id, "adopted", Some("q"), "human:alice")
+        .await
+        .unwrap();
+    rejected(&lt, &id, "human:bob").await;
+
+    let report = feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    assert_eq!(report.quarantined, 0, "adopted 不计");
+    assert_eq!(report.scanned, 1, "仅 rejected 计扫描");
+}
