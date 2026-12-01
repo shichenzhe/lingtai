@@ -81,6 +81,36 @@ export function busy(btn) {
   return () => { btn.disabled = false; btn.innerHTML = prev; };
 }
 
+/* 密钥一次可见模态（用户 token / webhook secret 共用）：明文仅此一次展示 */
+export function showSecret(title, secret) {
+  let dlg = $("lt-secret");
+  if (!dlg) {
+    dlg = document.createElement("dialog");
+    dlg.id = "lt-secret";
+    dlg.className = "lt-modal";
+    dlg.innerHTML = `
+      <div class="lt-modal-head"><span class="icon">🔑</span><span data-title></span></div>
+      <div class="lt-modal-body">
+        <p class="text-body-3" style="margin:0 0 10px">明文仅此一次可见（服务端只存 hash 或此后只回尾 4 位）；请立即复制保存：</p>
+        <div style="display:flex;gap:8px;align-items:center">
+          <code data-secret style="flex:1; word-break:break-all; padding:8px 10px;
+            background:var(--ant-bg-spotlight); border-radius:6px"></code>
+          <button class="lt-btn sm" id="secret-copy">复制</button>
+        </div>
+      </div>
+      <div class="lt-modal-foot"><button class="lt-btn primary" id="secret-close">我已保存</button></div>`;
+    document.body.appendChild(dlg);
+    $("secret-copy").onclick = async () => {
+      try { await navigator.clipboard.writeText(dlg.querySelector("[data-secret]").textContent); message("已复制到剪贴板"); }
+      catch { message("复制失败，请手动选择复制", false); }
+    };
+    $("secret-close").onclick = () => dlg.close();
+  }
+  dlg.querySelector("[data-title]").textContent = title;
+  dlg.querySelector("[data-secret]").textContent = secret;
+  dlg.showModal();
+}
+
 export function alertHost() {
   const el = $("lt-alert");
   el.style.display = "flex";
@@ -101,7 +131,7 @@ const MENU = [
   ["/app/acl", "shield", "ACL 治理"],
   ["/app/users", "user", "用户"],
   ["/app/teams", "team", "团队·项目"],
-  ["/webhooks", "hook", "Webhooks"],
+  ["/app/webhooks", "hook", "Webhooks"],
 ];
 
 const ICONS = {

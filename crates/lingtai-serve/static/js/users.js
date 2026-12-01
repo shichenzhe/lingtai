@@ -3,7 +3,7 @@
 //        PATCH+DELETE /api/users/{u}；GET {u}/tokens + DELETE tokens/{id}；
 //        GET {u}/export?format=jsonl|md；POST {u}/purge
 // 用户族管理门（仅超管；无鉴权信任态放行同源）——403 由服务端裁定横幅提示。
-import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, showSecret } from "./common.js";
 
 const state = { rows: [], loading: false, expanded: new Set(), tokens: new Map() };
 
@@ -96,7 +96,7 @@ function render() {
         method: "POST", body: JSON.stringify({ username, is_admin }),
       });
       form.reset();
-      showToken(`用户 ${r.username} 已创建`, r.token);
+      showSecret(`用户 ${r.username} 已创建`, r.token);
       await reload();
     });
     restore();
@@ -147,37 +147,6 @@ function userDetail(u) {
 </div>`;
 }
 
-/* ---------- 令牌一次可见模态 ---------- */
-
-function showToken(title, token) {
-  let dlg = $("lt-token");
-  if (!dlg) {
-    dlg = document.createElement("dialog");
-    dlg.id = "lt-token";
-    dlg.className = "lt-modal";
-    dlg.innerHTML = `
-      <div class="lt-modal-head"><span class="icon">🔑</span><span data-title></span></div>
-      <div class="lt-modal-body">
-        <p class="text-body-3" style="margin:0 0 10px">令牌明文仅此一次可见（服务端只存 hash）；请立即复制保存：</p>
-        <div style="display:flex;gap:8px;align-items:center">
-          <code data-token style="flex:1; word-break:break-all; padding:8px 10px;
-            background:var(--ant-bg-spotlight); border-radius:6px"></code>
-          <button class="lt-btn sm" id="token-copy">复制</button>
-        </div>
-      </div>
-      <div class="lt-modal-foot"><button class="lt-btn primary" id="token-close">我已保存</button></div>`;
-    document.body.appendChild(dlg);
-    $("token-copy").onclick = async () => {
-      try { await navigator.clipboard.writeText(dlg.querySelector("[data-token]").textContent); message("已复制到剪贴板"); }
-      catch { message("复制失败，请手动选择复制", false); }
-    };
-    $("token-close").onclick = () => dlg.close();
-  }
-  dlg.querySelector("[data-title]").textContent = title;
-  dlg.querySelector("[data-token]").textContent = token;
-  dlg.showModal();
-}
-
 /* ---------- 操作 ---------- */
 
 async function runOp(op, username, btn) {
@@ -192,7 +161,7 @@ async function runOp(op, username, btn) {
     const restore = busy(btn);
     await guard(async () => {
       const r = await api(`/api/users/${enc}/reset-token`, { method: "POST" });
-      showToken(`用户 ${r.username} 的新令牌`, r.token);
+      showSecret(`用户 ${r.username} 的新令牌`, r.token);
       state.tokens.delete(username);
       await reload();
     });
