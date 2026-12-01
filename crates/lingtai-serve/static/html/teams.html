@@ -4,113 +4,94 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>团队·项目 · 灵台</title>
-<link rel="stylesheet" href="/static/vendor/bootstrap/bootstrap.min.css">
 <link rel="stylesheet" href="/static/css/app.css">
 <script>
-  // 双主题跟随系统（Bootstrap 5.3 data-bs-theme；首屏前同步避免闪烁）
+  // 双主题跟随系统（首屏前同步避免闪烁）
   document.documentElement.dataset.bsTheme =
     matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 </script>
 </head>
 <body>
-<nav class="navbar navbar-expand-md bg-body-tertiary border-bottom sticky-top">
-  <div class="container-fluid" style="max-width: 76rem">
-    <a class="navbar-brand fw-bold" href="/">灵台</a>
-    <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#topnav"
-      aria-controls="topnav" aria-expanded="false" aria-label="切换导航">
-      <span class="navbar-toggler-icon"></span>
-    </button>
-    <div class="collapse navbar-collapse" id="topnav">
-      <ul class="navbar-nav">
-        <li class="nav-item"><a class="nav-link" href="/">搜索</a></li>
-        <li class="nav-item"><a class="nav-link" href="/memories">记忆</a></li>
-        <li class="nav-item"><a class="nav-link" href="/transcripts">会话</a></li>
-        <li class="nav-item"><a class="nav-link" href="/review">审核队列</a></li>
-        <li class="nav-item"><a class="nav-link" href="/handoffs">交接单</a></li>
-        <li class="nav-item"><a class="nav-link" href="/stats">统计</a></li>
-      </ul>
-      <ul class="navbar-nav ms-auto">
-        <li class="nav-item"><a class="nav-link" href="/acl">ACL</a></li>
-        <li class="nav-item"><a class="nav-link" href="/users">用户</a></li>
-        <li class="nav-item"><a class="nav-link active" href="/app/teams" aria-current="page">团队·项目</a></li>
-        <li class="nav-item"><a class="nav-link" href="/webhooks">Webhooks</a></li>
-      </ul>
-    </div>
-  </div>
-</nav>
-
-<main class="container-fluid py-4" style="max-width: 76rem">
-  <div class="page-head">
-    <div>
-      <h1>团队·项目管理</h1>
-      <p class="sub">团队身份是涌现的（成员 / 档位 / 归属任一行即存在，无独立建团实体）。</p>
-    </div>
-    <div class="actions">
-      <button class="btn btn-outline-secondary btn-sm" id="btn-refresh" title="重新拉取">
-        <span class="me-1">⟳</span>刷新
-      </button>
-    </div>
-  </div>
-
-  <div class="alert alert-danger d-none d-flex align-items-center gap-2" id="alert" role="alert">
-    <span id="alert-text"></span>
-    <button type="button" class="btn-close ms-auto" id="alert-close" aria-label="关闭"></button>
-  </div>
-
-  <div class="row g-4">
-    <div class="col-md-3 col-lg-2">
-      <div class="card sticky-md-top" style="top: 5.25rem">
-        <div class="card-header d-flex justify-content-between align-items-center">
-          团队<span class="badge-soft count" id="team-count">0</span>
+<div class="lt-layout">
+  <aside class="lt-sider">
+    <div class="lt-brand">灵台</div>
+    <nav class="lt-menu">
+      <div class="lt-menu-group">工作台</div>
+      <a href="/">搜索</a>
+      <a href="/memories">记忆</a>
+      <a href="/transcripts">会话</a>
+      <a href="/review">审核队列</a>
+      <a href="/handoffs">交接单</a>
+      <a href="/stats">统计</a>
+      <div class="lt-menu-group">管理</div>
+      <a href="/acl">ACL 治理</a>
+      <a href="/users">用户</a>
+      <a href="/app/teams" class="active">团队·项目</a>
+      <a href="/webhooks">Webhooks</a>
+    </nav>
+  </aside>
+  <div class="lt-main">
+    <header class="lt-header">
+      <span class="crumb">管理 <span style="opacity:.5">/</span> <b>团队·项目</b></span>
+      <span class="spacer"></span>
+      <span class="crumb" id="clock"></span>
+    </header>
+    <div class="lt-content">
+      <div class="lt-pagehead">
+        <div>
+          <h1>团队·项目</h1>
+          <p class="sub">团队身份是涌现的：成员 / 档位 / 归属任一行即存在，无独立建团实体。</p>
         </div>
-        <div class="list-group list-group-flush" id="teams-list"></div>
+        <div class="actions">
+          <button class="lt-btn" id="btn-refresh">⟳ 刷新</button>
+        </div>
       </div>
-    </div>
-    <div class="col-md-9 col-lg-10">
-      <ul class="nav nav-tabs mb-3" id="tabs" role="tablist">
-        <li class="nav-item" role="presentation">
-          <button class="nav-link active" data-tab="members" type="button" role="tab">
-            团队成员 <span class="badge text-bg-secondary" id="cnt-members">0</span>
-          </button>
-        </li>
-        <li class="nav-item" role="presentation">
-          <button class="nav-link" data-tab="projects" type="button" role="tab">
-            项目 <span class="badge text-bg-secondary" id="cnt-projects">0</span>
-          </button>
-        </li>
-      </ul>
-      <div id="panel">
-        <div class="card"><div class="card-body">
-          <div class="skeleton" style="width: 60%"></div>
-          <div class="skeleton" style="width: 90%"></div>
-          <div class="skeleton" style="width: 75%"></div>
-        </div></div>
-      </div>
-    </div>
-  </div>
-</main>
 
-<!-- 危险操作确认模态 -->
-<div class="modal fade" id="confirm-modal" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog modal-dialog-centered modal-sm">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h1 class="modal-title fs-6" id="confirm-title">确认操作</h1>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="取消"></button>
+      <div class="lt-alert" id="alert" style="display:none">
+        <span>⚠</span><span id="alert-text"></span>
+        <button class="x" id="alert-close" aria-label="关闭">✕</button>
       </div>
-      <div class="modal-body text-body-secondary" id="confirm-body"></div>
-      <div class="modal-footer py-2">
-        <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">取消</button>
-        <button type="button" class="btn btn-sm btn-danger" id="confirm-ok">确认执行</button>
+
+      <div class="row-area" style="display:grid; grid-template-columns: 216px 1fr; gap:16px; align-items:start">
+        <div class="lt-card" style="margin-bottom:0">
+          <div class="lt-card-head" style="font-size:14px">团队
+            <span class="extra"><span class="lt-tag default no-dot" id="team-count">0</span></span>
+          </div>
+          <div class="lt-card-body" style="padding:8px">
+            <div class="lt-teamlist" id="teams-list"></div>
+          </div>
+        </div>
+        <div>
+          <div class="lt-tabs">
+            <button data-tab="members" class="active">团队成员 <span class="lt-tag default no-dot" id="cnt-members">0</span></button>
+            <button data-tab="projects">项目 <span class="lt-tag default no-dot" id="cnt-projects">0</span></button>
+          </div>
+          <div id="panel">
+            <div class="lt-card"><div class="lt-card-body">
+              <div class="skeleton" style="width:55%"></div>
+              <div class="skeleton" style="width:88%"></div>
+              <div class="skeleton" style="width:70%"></div>
+            </div></div>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 </div>
 
-<!-- 操作反馈 Toast -->
-<div class="toast-container position-fixed bottom-0 end-0 p-3" id="toasts"></div>
+<!-- Modal.confirm（原生 dialog，AntD 形态） -->
+<dialog class="lt-modal" id="confirm-modal">
+  <div class="lt-modal-head"><span class="icon" id="confirm-icon">!</span><span id="confirm-title">确认操作</span></div>
+  <div class="lt-modal-body" id="confirm-body"></div>
+  <div class="lt-modal-foot">
+    <button class="lt-btn" id="confirm-cancel">取 消</button>
+    <button class="lt-btn primary" id="confirm-ok">确 定</button>
+  </div>
+</dialog>
 
-<script src="/static/vendor/bootstrap/bootstrap.bundle.min.js"></script>
+<!-- message 全局提示（顶部居中） -->
+<div class="lt-message" id="message"></div>
+
 <script type="module" src="/static/js/teams.js"></script>
 </body>
 </html>
