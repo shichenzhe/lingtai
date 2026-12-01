@@ -136,10 +136,17 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// 经 [`resolve_vec_dims`] 同源解析）。纯建表零回填（段向量是可重建
 /// 缓存，ingest 索引联动回填兜底）；`IF NOT EXISTS` 幂等（迁移链步与
 /// 自愈重放共用）。
-/// v24（M91 T2）**PG 专属**（pg_search 段 BM25 索引，v9 先例——SQLite
-/// 链不记 24，段 BM25 的 sqlite 形态恒走门面 tantivy
-/// [`crate::index::TranscriptIndexer`]，无库内索引面）。
-pub const SCHEMA_VERSION: i64 = 23;
+/// v24（M91 T2）PG 专属（pg_search 段 BM25 索引，v9 先例——SQLite
+/// 链的段 BM25 恒走门面 tantivy [`crate::index::TranscriptIndexer`]，
+/// 无库内索引面；**双后端独立计数**——M83 先例，两链版本号各自演化，
+/// PG 的 24 与 SQLite 的 24 不是同一件事）。
+/// v24（Web UI 用户档案面，2026-12-01）users 加 `display_name TEXT` /
+/// `email TEXT`（NULL = 未填）。[`MIGRATE_V8`] 建表虽已含两列（新库
+/// 直达），但 v16 重建 users 表（token_hash 搬迁去 user_tokens——SQLite
+/// 不能 DROP UNIQUE 列被迫整表重建）的 `users_v16` 形态**不含**两列，
+/// 全链迁移后列被吞——本步在链尾兜回（v20 的 column_exists 守卫同款，
+/// 幂等：列在场即空转）。纯加列零回填。
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -212,7 +219,10 @@ CREATE TABLE IF NOT EXISTS gen_cache (
 /// （R-M15-1）；`disabled_at` 软禁用（NULL = 启用中）。时间列 TEXT
 /// RFC3339（与 PG 同形——行形状跨后端一致，gen_cache 先例）。表缺失
 /// 自愈重建**空表**（M10-TA4 教义：表是结构，行是数据——账号由管理员
-/// 按需重建，README 迁移 runbook）。`IF NOT EXISTS` 幂等。
+/// 按需重建，README 迁移 runbook）。`IF NOT EXISTS` 幂等。两列
+/// `display_name`/`email`（2026-12-01 用户档案面）新库由此直达；v16
+/// 整表重建不含两列（吞列），由 [`migrate_v24`] 链尾兜回——老库升级
+/// 与全链迁移后的最终形态一致。
 const MIGRATE_V8: &str = "
 CREATE TABLE IF NOT EXISTS users (
   username     TEXT PRIMARY KEY,
@@ -640,6 +650,22 @@ fn migrate_v23(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
          transcript_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
     ))
     .context("create transcript_vec (vec0)")?;
+    Ok(())
+}
+
+/// v24 迁移（Web UI 用户档案面，2026-12-01）：users 加 `display_name` /
+/// `email` 两列——v16 整表重建吞列的链尾兜回（见 [`SCHEMA_VERSION`] 注）。
+/// `column_exists` 守卫幂等（v20 同款）：新库（v8 建表已含两列）与
+/// 已迁移库空转。纯加列零回填，无事务包裹必要（v18/v19/v20 加列同房式）。
+fn migrate_v24(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "users", "display_name")? {
+        conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT", [])
+            .context("add users.display_name (v24)")?;
+    }
+    if !column_exists(conn, "users", "email")? {
+        conn.execute("ALTER TABLE users ADD COLUMN email TEXT", [])
+            .context("add users.email (v24)")?;
+    }
     Ok(())
 }
 
@@ -1213,6 +1239,22 @@ impl SqliteStore {
                  自愈补建空段向量表,索引联动可全量回填(M91)"
             );
             migrate_v23(&conn, dims).context("self-heal recreate transcript_vec (v23)")?;
+        }
+        if version < 24 {
+            // Web UI 用户档案面（2026-12-01）：users 两列（v16 重建吞列
+            // 兜回；纯加列零回填，幂等守卫在 migrate_v24 内）
+            migrate_v24(&conn).context("migrate to v24 (users.display_name/email)")?;
+        } else if !column_exists(&conn, "users", "display_name")?
+            || !column_exists(&conn, "users", "email")?
+        {
+            // 自愈（M10-TA4 教义，v20 tombstone 列自愈同房式）：
+            // user_version=24 已记账但列缺失（DROP COLUMN 残态）→ info +
+            // 补列（migrate_v24 幂等）。
+            tracing::info!(
+                "users 档案列缺失（user_version=24 已记账）：\
+                 自愈补列，行数据不动（2026-12-01 用户档案面）"
+            );
+            migrate_v24(&conn).context("self-heal add users.profile columns (v24)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）

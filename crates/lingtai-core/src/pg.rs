@@ -100,12 +100,17 @@ use crate::sqlite::{
 /// cosine 索引，超 2000 维不建索引顺序扫描兜底——段 KNN 走 `<=>` +
 /// 迭代扫描）。纯建表零回填（段向量是可重建缓存）；`IF NOT EXISTS`
 /// 幂等（迁移链步与自愈重放共用）。
-/// v24（M91 T2，spec 2026-11-29 §1.2，**PG 专属**——SQLite 链不记 24，
-/// v9 先例：段 BM25 的 sqlite 形态恒走门面 tantivy
+/// v24（M91 T2，spec 2026-11-29 §1.2，**PG 专属**——SQLite 链的 24 是
+/// 用户档案列（双后端独立计数，M83 先例——两链版本号各自演化，同号
+/// 不同义），v9 先例：段 BM25 的 sqlite 形态恒走门面 tantivy
 /// [`crate::index::TranscriptIndexer`]，无库内索引面）transcripts 段
 /// pg_search BM25 索引 `idx_transcripts_bm25`（v9 memories 同构落段表，
 /// 见 [`MIGRATE_V24`]）。
-pub const SCHEMA_VERSION: i64 = 24;
+/// v25（Web UI 用户档案面，2026-12-01）users 加 `display_name TEXT` /
+/// `email TEXT`（NULL = 未填；`ADD COLUMN IF NOT EXISTS` 天然幂等——
+/// v17 user_tokens.expires_at 同款）。老库（≤24）经此步补列；新库
+/// v8 建表已含（本步空转）。纯加列零回填。
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -740,6 +745,16 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
         (23, migrate_v23_sqls(dims)),
         (24, migrate_v24_sqls(bm25)),
+        // Web UI 用户档案面（2026-12-01）：users 两列。ADD COLUMN IF NOT
+        // EXISTS 天然幂等（v17 同款——迁移链步与自愈重放同语句）；
+        // 与 bm25 模式无关（恒执行）。
+        (
+            25,
+            vec![
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT".to_string(),
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT".to_string(),
+            ],
+        ),
     ]
 }
 
