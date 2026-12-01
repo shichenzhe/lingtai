@@ -249,6 +249,26 @@ Verdicts (all below the spec §2.3 success line of QA +2pp / targeted stratum +5
 
 Form-difference note: LingTai's segment granularity (30min/20-message concatenation) is coarser than the turn granularity of the AML top-3 readings; the four mechanisms are the AML top-3's **compensators for small/sparse/bare memory units** — LingTai's segmentation solves those problems at the architecture layer, so the mechanisms have nothing left to compensate (their negative readings are the honest measurement of that redundancy, not a contradiction of the industry results).
 
+#### C1 retrieval complementarity selection — MMR arm negative, item closed (2026-12-01)
+
+Round-3 backlog item C1 proposed "query-conditioned complementarity selection" on the retrieval face (PaiMem, AML Cycle 2 #4: query-reconstruction residual as an uncovered-information proxy for incremental passage selection; their local Evidence Recall@100 91.51→97.24 vs an InvMem baseline on a single-track retrieval system). The agreed two-step protocol ran the cheap lower bound first: LingTai's own M44 MMR (`[search] mmr_lambda`, inserted exactly at the target slot — after rerank, before truncation) had never been read on a real corpus's QA consumption face (M44's λ sweep was synthetic-corpus retrieval-layer only). Four arms, LoCoMo, T-baseline caliber (M91 t-plain: channel on, mechanisms off, 16k QA window), `LINGTAI_EVAL_EXTRA_TOML` arms, every arm its own fresh store:
+
+| Arm (LoCoMo, 16k QA window) | R@5 | R@20 | MRR | QA | multi-hop (n=238) |
+|---|---|---|---|---|---|
+| base (λ=0, MMR off) | 0.7802 | 0.9638 | 0.6647 | **0.5636** | **0.3782** |
+| mmr λ=0.7 | 0.7802 | 0.9638 | 0.6647 | 0.5567 (−0.69pp) | 0.3739 (−0.43pp) |
+| mmr λ=0.5 | 0.7802 | 0.9638 | 0.6647 | 0.5621 (−0.15pp) | 0.3655 (−1.27pp) |
+| mmr λ=0.3 | 0.7802 | 0.9638 | 0.6647 | 0.5605 (−0.31pp) | 0.3655 (−1.27pp) |
+
+(The base arm re-validates the M91 T baseline within batch noise: 0.5636 vs 0.5605, +0.3pp.)
+
+Verdicts:
+
+- **MMR is negative on every λ and monotonically worse on the multi-hop stratum** (−0.43 → −1.27 → −1.27pp, saturating once λ ≤ 0.5): default-off is optimal. The C1 hypothesis — diversity at the selection face helps multi-hop — is falsified on this corpus: multi-hop evidence segments cluster around one query topic (mutually similar in embedding space), so the diversity penalty pushes the actual evidence apart and admits diverse-but-irrelevant segments instead.
+- **Reading-structure note**: under the pipeline arm the R@k/MRR metrics score the transcript channel (R-M91-11 track switch), which MMR does not touch — the four arms' identical retrieval-layer rows are that semantics, not MMR failing to activate. The QA face (main-road top-5 into the context window) is the only MMR-sensitive surface here, and it moved on every arm.
+- **Structural dilution applies to any selection-face method**: the QA context is dominated by transcript segments (~17 per query) with the main road contributing top-5; ordering changes on the main-road selection face are diluted by the dual-track shape. PaiMem's +5.73pp was measured as Evidence Recall@100 on a single-track system — LingTai's r@20 0.9638 (segment gold) is already near coverage saturation, and its actual shortfall is the narrow-window consumption face (M91: wide window +3.8pp), not retrieval-layer coverage.
+- **Second step not taken (protocol followed)**: the agreed branch rule was "MMR negative → the residual form (MemPursuit NNLS query-reconstruction selection) is recorded as not-worth-implementing, item closed". MemPursuit is confirmed to be a pure-numerics NNLS method (zero LLM calls — implementation cost would have been modest), sharing MMR's slot and signal source; the falsified premise (diversity at this slot helps) and the dual-track dilution both carry over. This joins the ranking-signal family record: fusion-window widening negative ×2, graph third road negative, M91 four mechanisms negative, starwingMem's rerank-coverage discard (+1.6 retrieval, flat end-to-end) as an external cross-confirmation.
+
 ### 2.2 Comparability and ceiling caveats
 
 - **Judge-methodology declaration (cross-system numbers are not directly comparable)**: LingTai's QA judge is strictly 0/1 (self-evidenced by the report's `qa_judge.judge_form: "strict_0_1"` key); Mem0's memory-benchmarks count a numeric score ≥0.5 as correct — the two methodologies' numbers **must not be compared directly**.
