@@ -66,7 +66,7 @@ function render() {
 <div class="lt-card"><div class="lt-card-head"><span>命中 ${state.hits.length} 条</span></div>
   <div class="lt-card-body" style="display:flex;flex-direction:column;gap:2px">
     ${state.hits.map((m) => `
-    <div class="lt-hit fade-in">
+    <div class="lt-hit rowclick" data-x="${esc(m.id)}" title="点击进详情">
       <div class="hit-head">
         <span class="title">${esc(m.title?.trim() || (m.body ?? "").replace(/\s+/g, " ").slice(0, 40) || "（无题）")}</span>
         ${TYPE_TAG[m.type] ?? esc(m.type)}
@@ -94,6 +94,9 @@ function render() {
     run();
   };
   if ($("q") && !state.searched) $("q").focus();
+  for (const hit of document.querySelectorAll(".lt-hit.rowclick")) {
+    hit.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(hit.dataset.x)}`; };
+  }
 }
 
 const snippet = (body) => {

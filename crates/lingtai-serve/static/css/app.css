@@ -288,6 +288,8 @@ ul.lt-list { margin: 0; padding-left: 18px; display: flex; flex-direction: colum
 /* 行可点（详情页路由跳转）：hover 行底色 + 手型 */
 tr.rowlink { cursor: pointer; }
 tr.rowlink:hover > td { background: var(--ant-bg-spotlight); }
+.lt-hit.rowclick { cursor: pointer; border-radius: 6px; margin: 0 -8px; padding: 12px 12px; }
+.lt-hit.rowclick:hover { background: var(--ant-bg-spotlight); }
 
 /* ---------- Tabs（AntD 下条式） ---------- */
 .lt-tabs { display: flex; gap: 32px; border-bottom: 1px solid var(--ant-split); margin-bottom: 16px; }
