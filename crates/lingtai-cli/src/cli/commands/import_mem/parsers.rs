@@ -76,6 +76,13 @@ pub struct ParsedEntry {
     /// M85（快审 F3）：TTL 过期时刻（**仅本家 mirror 格式**读 frontmatter
     /// `expires:`——export 逃生舱语义闭环；他牌格式无此概念恒 None=永续）。
     pub expires_at: Option<String>,
+    /// M96（T2，spec §三）：到期触发时刻（**仅本家 mirror 格式**读
+    /// frontmatter `trigger_at:`——与 expires_at 同族的逃生舱闭环键；
+    /// 他牌格式无此概念恒 None=普通记忆）。
+    pub trigger_at: Option<String>,
+    /// M96（T2）：触发记账（仅本家 mirror 读 `fired_at:`——导入还原
+    /// 已触发状态，导入后不重复触发；他牌恒 None）。
+    pub fired_at: Option<String>,
 }
 
 // ---- 嗅探 + 分派（spec §1） ----
@@ -315,12 +322,21 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         .map(str::to_string)
         .or_else(|| first_h1(body))
         .unwrap_or_else(|| stem_of(path));
-    // M85（快审 F3）：本家导出的 `expires:` 读回（TTL 逃生舱闭环）——
-    // 非空即透传（归一在 Lingtai::add 单点；坏串 fail-fast Invalid）。
-    let expires_at = fm_str(&fm, "expires")
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(str::to_string);
+    // frontmatter 时间键读回（M85 expires / M96 两键同族）：非空即透传
+    //（M96 归一单点在 T4 写入面收口 R-M96-T1a；本家导出值已归一，
+    // 往返保形）
+    let ts_field = |key: &str| {
+        fm_str(&fm, key)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+    };
+    // M85（快审 F3）：本家导出的 `expires:` 读回（TTL 逃生舱闭环）
+    let expires_at = ts_field("expires");
+    // M96（T2）：`trigger_at:`/`fired_at:` 读回（prospective 逃生舱
+    // 闭环——fired 状态一并还原）
+    let trigger_at = ts_field("trigger_at");
+    let fired_at = ts_field("fired_at");
     Ok(vec![ParsedEntry {
         title,
         body: body.trim().to_string(),
@@ -329,6 +345,8 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         tags,
         extra_sources,
         expires_at,
+        trigger_at,
+        fired_at,
     }])
 }
 
@@ -361,6 +379,8 @@ fn parse_cursor_rules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         tags,
         extra_sources: Vec::new(),
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     }])
 }
 
@@ -386,6 +406,8 @@ fn parse_windsurf(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         tags,
         extra_sources: Vec::new(),
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     }])
 }
 
@@ -409,6 +431,8 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             tags: shared_tags,
             extra_sources: Vec::new(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }]);
     }
     Ok(sections
@@ -421,6 +445,8 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             tags: shared_tags.clone(),
             extra_sources: Vec::new(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .collect())
 }
@@ -461,6 +487,8 @@ fn parse_agents_md(_path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
                 tags: Vec::new(),
                 extra_sources,
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             });
         }
     }
@@ -708,6 +736,30 @@ created: 2026-11-27T00:00:00Z\nmodified: 2026-11-27T01:00:00Z\n---\n\n\
         assert!(parse_mirror(Path::new("x.md"), no_type).is_err());
         let bad_type = "---\ntype: blog\n---\n\n正文\n";
         assert!(parse_mirror(Path::new("x.md"), bad_type).is_err());
+    }
+
+    /// M96（T2，spec §三）：mirror 读回 prospective 两键（export 逃生舱
+    /// 闭环——`trigger_at:`/`fired_at:` 与 `expires:` 同族，仅本家格式
+    /// 有此概念；fired 状态一并还原，导入后不重复触发）。
+    #[test]
+    fn mirror_reads_prospective_fields() {
+        let md = "---\ntype: semantic\nscope: personal:hjx\n\
+                   trigger_at: 2026-12-05T00:00:00.000000000Z\n\
+                   fired_at: 2026-12-05T00:01:00.000000000Z\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), md).unwrap();
+        assert_eq!(
+            es[0].trigger_at.as_deref(),
+            Some("2026-12-05T00:00:00.000000000Z")
+        );
+        assert_eq!(
+            es[0].fired_at.as_deref(),
+            Some("2026-12-05T00:01:00.000000000Z")
+        );
+        // 缺席 → None（他牌格式/旧版导出零漂移）
+        let legacy = "---\ntype: episodic\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), legacy).unwrap();
+        assert_eq!(es[0].trigger_at, None);
+        assert_eq!(es[0].fired_at, None);
     }
 
     // ---- cursor-rules ----

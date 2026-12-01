@@ -9651,6 +9651,20 @@ mod hybrid_tests {
         async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
             crate::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
         }
+        // M96 prospective 四原语（trait 义务——纯转发，毒针面只覆盖
+        // touch/list）
+        async fn list_due_triggers(&self, now: &str, batch: u32) -> anyhow::Result<Vec<Memory>> {
+            crate::backend::StoreBackend::list_due_triggers(self.inner.as_ref(), now, batch).await
+        }
+        async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
+        }
+        async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
+            crate::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id).await
+        }
+        async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
+            crate::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
+        }
         async fn rollback_memory(
             &self,
             id: &str,

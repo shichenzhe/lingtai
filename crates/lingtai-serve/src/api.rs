@@ -1512,6 +1512,17 @@ struct UpsertBySourceRequest {
     /// PATCH：传入即设（归一在 Lingtai 层单点）、不传保旧值。
     #[serde(default)]
     expires_at: Option<String>,
+    /// M96（T2，spec §三）：可选到期触发——import（本家 mirror 格式）
+    /// 逃生舱读回透传（additive 键：watch 客户端不传 = 既有行为零漂移，
+    /// 语义同 expires_at——传入即设、不传保旧值）。trigger_at 的归一
+    /// 单点由 T4 写入面收口（R-M96-T1a）；本家导出值已归一往返保形。
+    #[serde(default)]
+    trigger_at: Option<String>,
+    /// M96（T2）：可选触发记账——仅本家导出还原面使用（fired 状态一并
+    /// 还原，导入后不重复触发；fire 常规写入由存储层扫描独占，wire 不
+    /// 暴露）。空串视同缺席（防裸 "" 落库后字典序恒 due 的伪触发）。
+    #[serde(default)]
+    fired_at: Option<String>,
 }
 
 /// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
@@ -1630,10 +1641,20 @@ async fn upsert_by_source(
                         Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
                         None => old.expires_at.clone(),
                     },
-                    // M96（T1 编译面收口）：watch push 请求键 T4 后续接线，
-                    // update 分支恒保旧值（编辑面不清空已挂账触发）
-                    trigger_at: old.trigger_at.clone(),
-                    fired_at: old.fired_at.clone(),
+                    // M96（T2）：import 逃生舱读回——传入即设、不传保旧
+                    //（expires_at 同款；watch push 不携两键 → 恒保旧值零
+                    // 漂移。空串视同缺席——防裸 "" 落库后字典序恒 due 的
+                    // 伪触发；归一单点 T4 收口 R-M96-T1a）
+                    trigger_at: req
+                        .trigger_at
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| old.trigger_at.clone()),
+                    fired_at: req
+                        .fired_at
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| old.fired_at.clone()),
                 };
                 let updated = lt
                     .update(
@@ -1669,8 +1690,11 @@ async fn upsert_by_source(
                         tags: req.tags.clone(),
                         sources: vec![req.source.clone()],
                         expires_at: req.expires_at.clone(),
-                        trigger_at: None,
-                        fired_at: None,
+                        // M96（T2）：import 逃生舱读回透传（空串视同缺席
+                        //——防裸 "" 落库后字典序恒 due 的伪触发；fired
+                        // 状态一并还原，导出侧成对导出）
+                        trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
+                        fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))

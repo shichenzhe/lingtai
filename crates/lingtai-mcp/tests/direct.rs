@@ -1251,6 +1251,25 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
         lingtai_core::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
     }
+    // M96 prospective 四原语（trait 义务——纯转发，毒针面只覆盖
+    // transcript/memory 读）
+    async fn list_due_triggers(
+        &self,
+        now: &str,
+        batch: u32,
+    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
+        lingtai_core::backend::StoreBackend::list_due_triggers(self.inner.as_ref(), now, batch)
+            .await
+    }
+    async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
+    }
+    async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
+        lingtai_core::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id).await
+    }
+    async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
+        lingtai_core::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
+    }
     async fn memories_by_ids(
         &self,
         ids: &[String],

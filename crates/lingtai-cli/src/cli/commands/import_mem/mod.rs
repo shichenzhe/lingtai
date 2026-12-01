@@ -280,6 +280,11 @@ pub(crate) async fn run_with(
                     // M85（快审 F3）：本家 mirror 的 TTL 读回透传（None →
                     // null 与缺席等价——端点保旧值/永续，watch 客户端零漂移）
                     "expires_at": e.expires_at,
+                    // M96（T2）：本家 mirror 的 prospective 两键读回透传
+                    //（None → null 与缺席等价——端点保旧值/普通记忆，
+                    // watch 客户端零漂移；fired 状态一并还原）
+                    "trigger_at": e.trigger_at,
+                    "fired_at": e.fired_at,
                 }))
                 .send()
                 .await

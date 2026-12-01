@@ -210,6 +210,9 @@ fn scope_dir(scope: &str) -> Option<String> {
 /// M85（快审 F3，R-M85-8 逃生舱语义闭环）：带 TTL 的行附 `expires`
 /// 键（无 TTL 不出键——既有导出形态零漂移）；`lingtai import` 的
 /// 本家 mirror 格式读回该键还原 TTL（他牌格式无此键恒永续）。
+/// M96（T2，spec §三）：prospective 两键同族追加——`trigger_at`/
+/// `fired_at`（无 trigger 不出键——零漂移）；fired 状态一并导出，
+/// 导入还原后不重复触发（逃生舱闭环语义）。
 pub fn memory_md(m: &Memory) -> String {
     let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
     let sources = serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".to_string());
@@ -218,6 +221,17 @@ pub fn memory_md(m: &Memory) -> String {
         .expires_at
         .as_deref()
         .map(|e| format!("expires: {e}\n"))
+        .unwrap_or_default();
+    // M96：trigger 生命周期两键续在 expires 后（同生命周期键族）
+    let trigger_line = m
+        .trigger_at
+        .as_deref()
+        .map(|t| format!("trigger_at: {t}\n"))
+        .unwrap_or_default();
+    let fired_line = m
+        .fired_at
+        .as_deref()
+        .map(|f| format!("fired_at: {f}\n"))
         .unwrap_or_default();
     format!(
         "---\n\
@@ -229,7 +243,7 @@ pub fn memory_md(m: &Memory) -> String {
          sources: {}\n\
          created: {}\n\
          modified: {}\n\
-         {}\
+         {}{}{}\
          ---\n\n{}\n",
         m.type_.as_str(),
         m.scope,
@@ -240,6 +254,8 @@ pub fn memory_md(m: &Memory) -> String {
         m.created_at,
         m.modified_at,
         expires_line,
+        trigger_line,
+        fired_line,
         m.body
     )
 }
@@ -532,6 +548,57 @@ mod tests {
         walk(root, root, &mut v);
         v.sort();
         v
+    }
+
+    /// M96（T2，spec §三）：prospective 两键进导出——挂账行含 trigger_at、
+    /// fire 后含 fired_at、普通行两键俱缺（零漂移）。fired_at 状态一并
+    /// 导出（导入还原后不重复触发——逃生舱闭环语义）。
+    #[tokio::test]
+    async fn export_includes_prospective_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let mut due = nm("到期提醒：周五和小王复盘");
+        due.trigger_at = Some("2026-12-05T00:00:00Z".into());
+        let m = lt.add(due).await.unwrap();
+        let plain = lt
+            .add(nm("普通记忆无触发面的正文样例足够长"))
+            .await
+            .unwrap();
+
+        let out = tempfile::tempdir().unwrap();
+        let root = lt.export_md(out.path()).await.unwrap();
+        let path_of = |id: &str| root.join("personal/hjx/memories").join(format!("{id}.md"));
+        let f = std::fs::read_to_string(path_of(&m.id)).unwrap();
+        assert!(
+            f.contains("trigger_at: 2026-12-05T00:00:00Z"),
+            "挂账行导出含 trigger_at：\n{f}"
+        );
+        assert!(!f.contains("fired_at"), "未触发无 fired_at 键");
+        // 普通行零漂移：两键俱缺（既有导出形态不变）
+        let pf = std::fs::read_to_string(path_of(&plain.id)).unwrap();
+        assert!(
+            !pf.contains("trigger_at") && !pf.contains("fired_at"),
+            "普通记忆两键俱缺：\n{pf}"
+        );
+
+        // fire 后重导：fired_at 键在场、trigger_at 保留（未 ack）
+        crate::backend::StoreBackend::fire_due_triggers(
+            &*lt.store,
+            std::slice::from_ref(&m.id),
+            "2026-12-05T00:01:00Z",
+        )
+        .await
+        .unwrap();
+        lt.export_md(out.path()).await.unwrap();
+        let f2 = std::fs::read_to_string(path_of(&m.id)).unwrap();
+        assert!(
+            f2.contains("fired_at: 2026-12-05T00:01:00.000000000Z"),
+            "fire 后导出含 fired_at（归一形态）：\n{f2}"
+        );
+        assert!(
+            f2.contains("trigger_at: 2026-12-05T00:00:00Z"),
+            "fire 后 trigger_at 保留（未 ack）"
+        );
     }
 
     #[tokio::test]
