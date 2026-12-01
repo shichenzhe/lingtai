@@ -98,7 +98,7 @@ const MENU = [
   ["/app/handoffs", "doc", "交接单"],
   ["/stats", "chart", "统计"],
   ["group", "管理"],
-  ["/acl", "shield", "ACL 治理"],
+  ["/app/acl", "shield", "ACL 治理"],
   ["/app/users", "user", "用户"],
   ["/app/teams", "team", "团队·项目"],
   ["/webhooks", "hook", "Webhooks"],
