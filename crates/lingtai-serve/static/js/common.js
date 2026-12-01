@@ -99,7 +99,7 @@ const MENU = [
   ["/stats", "chart", "统计"],
   ["group", "管理"],
   ["/acl", "shield", "ACL 治理"],
-  ["/users", "user", "用户"],
+  ["/app/users", "user", "用户"],
   ["/app/teams", "team", "团队·项目"],
   ["/webhooks", "hook", "Webhooks"],
 ];
