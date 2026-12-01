@@ -125,37 +125,26 @@ async fn ui_export_download_gate() {
     let resp = req(&app, "GET", "/ui/export/download", &[], "").await;
     assert_ne!(resp.status(), StatusCode::OK, "无认证不得下载");
 
-    // 建普通账号 → 从一次性横幅挖 64 位 hex token（users.rs 同款）→ cookie → 403
+    // 建普通账号（REST——/ui/users/create 已随 Rust 版 UI 退役）→
+    // 响应 JSON 直取 token → cookie → 403
     let resp = req(
         &app,
         "POST",
-        "/ui/users/create",
+        "/api/users",
         &[
-            ("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}")),
-            (
-                "content-type".to_string(),
-                "application/x-www-form-urlencoded".into(),
-            ),
+            ("authorization".to_string(), format!("Bearer {BOOTSTRAP}")),
+            ("content-type".to_string(), "application/json".into()),
         ],
-        "username=bob",
+        r#"{"username":"bob","is_admin":false}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_string(resp).await;
-    let mut run = String::new();
-    let mut tok = String::new();
-    'outer: for c in html.chars().chain([' ']) {
-        if c.is_ascii_hexdigit() {
-            run.push(c);
-            if run.len() == 64 {
-                tok = run.clone();
-                break 'outer;
-            }
-        } else {
-            run.clear();
-        }
-    }
-    assert_eq!(tok.len(), 64, "页面未找到 64 位 hex token：{html:.200}");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let tok = body_string(resp).await;
+    let tok = serde_json::from_str::<serde_json::Value>(&tok).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(tok.len(), 64, "REST 建号应回 64 位 hex token：{tok}");
     let resp = req(
         &app,
         "GET",
