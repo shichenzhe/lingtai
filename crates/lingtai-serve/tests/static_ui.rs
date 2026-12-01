@@ -46,11 +46,13 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/memories.js", "text/javascript; charset=utf-8"),
         ("/static/js/transcripts.js", "text/javascript; charset=utf-8"),
         ("/static/js/handoffs.js", "text/javascript; charset=utf-8"),
+        ("/static/js/review.js", "text/javascript; charset=utf-8"),
         ("/static/html/teams.html", "text/html; charset=utf-8"),
         ("/app/teams", "text/html; charset=utf-8"),
         ("/app/memories", "text/html; charset=utf-8"),
         ("/app/transcripts", "text/html; charset=utf-8"),
         ("/app/handoffs", "text/html; charset=utf-8"),
+        ("/app/review", "text/html; charset=utf-8"),
     ] {
         let resp = app
             .clone()

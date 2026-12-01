@@ -94,7 +94,7 @@ const MENU = [
   ["/", "search", "搜索"],
   ["/app/memories", "db", "记忆"],
   ["/app/transcripts", "chat", "会话"],
-  ["/review", "review", "审核队列"],
+  ["/app/review", "review", "审核队列"],
   ["/app/handoffs", "doc", "交接单"],
   ["/stats", "chart", "统计"],
   ["group", "管理"],
