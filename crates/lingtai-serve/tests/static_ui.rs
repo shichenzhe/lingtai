@@ -50,6 +50,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/users.js", "text/javascript; charset=utf-8"),
         ("/static/js/acl.js", "text/javascript; charset=utf-8"),
         ("/static/js/webhooks.js", "text/javascript; charset=utf-8"),
+        ("/static/js/stats.js", "text/javascript; charset=utf-8"),
         ("/static/html/teams.html", "text/html; charset=utf-8"),
         ("/app/teams", "text/html; charset=utf-8"),
         ("/app/memories", "text/html; charset=utf-8"),
@@ -59,6 +60,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/app/users", "text/html; charset=utf-8"),
         ("/app/acl", "text/html; charset=utf-8"),
         ("/app/webhooks", "text/html; charset=utf-8"),
+        ("/app/stats", "text/html; charset=utf-8"),
     ] {
         let resp = app
             .clone()

@@ -263,6 +263,12 @@ textarea.lt-input { height: auto; min-height: 54px; padding: 7px 11px; resize: v
 .actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
   margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--ant-split); }
 ul.lt-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+/* 指标卡（AntD Statistic 风）：大数值 + 弱标签 */
+.lt-stat .lt-card-body { padding: 18px 20px 14px; }
+.lt-stat .label { font-size: 13px; color: var(--ant-text-3); margin-bottom: 6px; }
+.lt-stat .value { font-size: 30px; font-weight: 600; line-height: 1.15;
+  color: var(--ant-text); font-variant-numeric: tabular-nums; }
+.lt-stat .sub { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
 
 /* ---------- Tabs（AntD 下条式） ---------- */
 .lt-tabs { display: flex; gap: 32px; border-bottom: 1px solid var(--ant-split); margin-bottom: 16px; }

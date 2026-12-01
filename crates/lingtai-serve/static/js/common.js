@@ -126,7 +126,7 @@ const MENU = [
   ["/app/transcripts", "chat", "会话"],
   ["/app/review", "review", "审核队列"],
   ["/app/handoffs", "doc", "交接单"],
-  ["/stats", "chart", "统计"],
+  ["/app/stats", "chart", "统计"],
   ["group", "管理"],
   ["/app/acl", "shield", "ACL 治理"],
   ["/app/users", "user", "用户"],
