@@ -47,6 +47,14 @@
 //! 横向对账钩子（[`crate::audit_write::cross_check`]，DreamCfg
 //! `audit_on_write` 缺省开——R-M43-3 有意行为变更；false 时整体短路
 //! 零漂移，钩子失败计数跳过不阻断主路）。
+//!
+//! M96（T6，prospective memory——主动性内生）起 system prompt 恒拼接
+//! 增补段 [`ENCODE_PROSPECTIVE_ADDENDUM`] 与动态今日锚（[`today_anchor`]
+//! ——「今天是 {date}（周X）。」，LLM 据此把「周五」类相对表述换算成
+//! RFC3339 绝对时间；encode_prompt 覆盖时锚/增补恒在）；item 的
+//! `trigger_at` 字段原样透传，消费面经 [`normalize_or_drop_trigger_at`]
+//! fail-open（非法字段丢弃、**行保留**、`trigger_dropped` 计数不静默
+//! ——宁可漏提醒不可错日期）。
 
 use std::sync::Arc;
 
@@ -57,6 +65,7 @@ use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, Transcr
 use lingtai_core::redact::redact_text;
 
 use lingtai_core::APPROVED_EVENT_KIND;
+use lingtai_core::backend::normalize_trigger_at;
 
 /// 编码级 system prompt（逐字常量，brief M2-4 指定；M32 spec §A1-2 增补
 /// 可选 `project` 字段指引——增补段之后勿改动措辞；M35 T2 评审第二刀
@@ -71,6 +80,45 @@ pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器�
 若能从 transcript 判断当前项目名，输出 project 字段：短标识符（slug 形态，无空格无冒号，如 lingtai、mcp-gateway）；判断不出则省略该字段，不要虚构。project 是数组元素内的字段，不要输出顶层包裹对象（如 {\"project\": \"...\", \"data\": [...]}）。
 type 字段取值指引：用户表达的偏好或稳定工作方式 → \"user\"；用户或流程给出的明确反馈结论 → \"feedback\"；其余（事件/决策/坑/约束）→ \"episodic\"；拿不准一律输出 \"episodic\"。
 没有值得记的内容时输出 []。";
+
+/// M96（T6，prospective memory）encode 增补段（brief 步骤 3 全文逐字）：
+/// 将来要做的事（约定/计划/待办）也值得记——会话中有明确将来的事时输出
+/// 该条并附 `trigger_at`（RFC3339 UTC 绝对时间，依据今日锚换算）；换算
+/// 不可靠时省略字段（只存记忆不挂提醒——**宁可漏提醒不可错日期**）。
+/// 独立常量（沿 M32/M35/M39 增补先例）：[`ENCODE_SYSTEM_PROMPT`] 本体
+/// 一字不动（「增补段之后勿改动措辞」冻结契约保持）——拼接见
+/// [`prospective_system_prompt`]（覆盖 encode_prompt 时本段与今日锚恒在）。
+pub const ENCODE_PROSPECTIVE_ADDENDUM: &str = r#"将来要做的事（约定/计划/待办）也是值得记的记忆：若会话中有明确将来的事
+（如"周五记得和小王复盘"），输出该条并附 trigger_at 字段：RFC3339 UTC
+绝对时间（依据上面的"今天是"锚换算）；相对时间无法可靠换算成绝对时间时
+省略 trigger_at 字段（只存记忆，不挂提醒——宁可漏提醒不可错日期）。"#;
+
+/// M96（T6）：今日锚行——`\n今天是 {YYYY-MM-DD}（周X）。`（X ∈ 中文周几
+/// 「一二三四五六日」，周日 = 日）。日期/周几取入参 `now`（调用点传
+/// [`chrono::Utc::now`]，encode 轮首单值——轮内一致）；LLM 依据该锚把
+/// 「周五」类相对表述换算成 RFC3339 绝对时间（[`ENCODE_PROSPECTIVE_ADDENDUM`]
+/// 指引）。
+fn today_anchor(now: chrono::DateTime<chrono::Utc>) -> String {
+    use chrono::Datelike as _;
+    let w = match now.weekday() {
+        chrono::Weekday::Mon => "一",
+        chrono::Weekday::Tue => "二",
+        chrono::Weekday::Wed => "三",
+        chrono::Weekday::Thu => "四",
+        chrono::Weekday::Fri => "五",
+        chrono::Weekday::Sat => "六",
+        chrono::Weekday::Sun => "日",
+    };
+    format!("\n今天是 {}（周{w}）。", now.format("%Y-%m-%d"))
+}
+
+/// M96（T6）：完整 encode system prompt = 基础段 + `\n` +
+/// [`ENCODE_PROSPECTIVE_ADDENDUM`] + [`today_anchor`]（末位）。基础段 =
+/// 生产常量 [`ENCODE_SYSTEM_PROMPT`] 或 encode_prompt 覆盖值（M91
+/// R-M91-13 选择点，trim 后）——**覆盖的只是基础段，锚/增补恒在**。
+fn prospective_system_prompt(base: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    format!("{base}\n{ENCODE_PROSPECTIVE_ADDENDUM}{}", today_anchor(now))
+}
 
 /// pre-M18 的全局编码水位键（**遗留**，R-M18-4 迁移源）：M18 起活跃键为
 /// [`owner_watermark_key`] 的 `enc:o:<owner>`；本键仅在 default owner 新键
@@ -192,6 +240,10 @@ pub struct EncodeReport {
     /// 时恒 0（直通）。M43 起并入 on-write 横向对账的输入/产出侧命中
     /// （[`crate::audit_write::cross_check`] 经 `redacted` 出参累计）。
     pub redacted: usize,
+    /// M96（T6，prospective memory）：item trigger_at 解析失败 fail-open
+    /// 丢弃数（字段丢弃、**行保留**——宁可漏提醒不可错日期；不静默计数
+    /// ——报告/dream.encode 事件 payload/调度日志三面可见）。
+    pub trigger_dropped: usize,
     /// M43 on-write 横向对账计数（additive；`audit_on_write=false` 时恒 0
     /// ——钩子整体短路零漂移）：裁决落定数（含 consistent/coexist/
     /// unverifiable/supersede/new_suspect——「对账过」口径与 audit 的
@@ -230,6 +282,13 @@ struct RawItem {
     /// null 容忍为缺省。
     #[serde(default, rename = "type")]
     type_: Option<String>,
+    /// M96（T6，prospective memory）：LLM 自报的将来事项触发时刻（RFC3339
+    /// 绝对串）。**原样透传**——「解析后校验」分层（brief 步骤 3）：归一
+    /// 与 fail-open 在 encode_owner 消费面的 [`normalize_or_drop_trigger_at`]
+    /// （非法字段丢弃、行保留 + trigger_dropped 计数）。Option 形同
+    /// project/type：显式 null 容忍为缺省。
+    #[serde(default)]
+    trigger_at: Option<String>,
 }
 
 /// M32（spec §A1-2）子 scope 项目段合法性：trim 后非空、不含 `:`
@@ -261,6 +320,32 @@ fn item_type(raw: Option<&str>) -> MemoryType {
     }
 }
 
+/// （M96 T6，brief 步骤 3「解析后校验」）NewMemory.trigger_at 的 encode
+/// 消费面钩子：经**归一单点** [`normalize_trigger_at`]（REST/MCP/dream
+/// 写入面同一单点——不绕）——
+/// - `Some(raw)` 合法（RFC3339，含偏移形态）→ 原位替换为 UTC Z 纳秒
+///   定长串（[`Lingtai::add`] 的二次归一对自产物幂等），返回 false；
+/// - `Some(raw)` 非法 → **置 None（字段丢弃）**并 warn（不静默），返回
+///   true（调用方计 `trigger_dropped`——行保留，宁可漏提醒不可错日期）；
+/// - `None` → 不动，返回 false（零漂移）。
+fn normalize_or_drop_trigger_at(m: &mut NewMemory) -> bool {
+    match m.trigger_at.take() {
+        None => false,
+        Some(raw) => match normalize_trigger_at(&raw) {
+            Ok(normalized) => {
+                m.trigger_at = Some(normalized);
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, raw = %raw,
+                    "dream encode: item trigger_at is not RFC3339; dropping field \
+                     (fail-open; memory row kept)");
+                true
+            }
+        },
+    }
+}
+
 /// 单轮编码（M18 起逐 owner，R-M18-3）：owners 集 = transcripts DISTINCT
 /// owner（确定性排序）→ 逐 owner 扫一批 → 过滤本人行 → LLM 提炼 →
 /// 幂等判重入库 → 推进本人水位。返回**聚合报告**（各 owner 计数之和，
@@ -283,9 +368,12 @@ fn item_type(raw: Option<&str>) -> MemoryType {
 /// prompt（生产 prompt 是编码 Agent 会话口径，对 LoCoMo 等日常生活语料
 /// 结构性输出 `[]`——见 T8 报告发现一）：**方法学对照件非生产行为变更**，
 /// 域适配 prompt 值只进跑数 EXTRA_TOML 与报告，不入 config.example 生效
-/// 键。输出 JSON 数组契约（title/body/tags/project/type）不随 prompt
-/// 覆盖变化——parse 层（[`parse_items`]）不动，配了不兼容契约的 prompt
-/// 自负 parse_fail 计数（水位照推的既有失败分类）。
+/// 键。输出 JSON 数组契约（title/body/tags/project/type/trigger_at）不随
+/// prompt 覆盖变化——parse 层（[`parse_items`]）不动，配了不兼容契约的
+/// prompt 自负 parse_fail 计数（水位照推的既有失败分类）。
+/// M96（T6）：选定基础段后恒拼接 [`ENCODE_PROSPECTIVE_ADDENDUM`] + 今日
+/// 锚（[`prospective_system_prompt`]）——覆盖 encode_prompt 时锚/增补
+/// 同样在场（覆盖的只是基础段）。
 #[allow(clippy::too_many_arguments)] // M91 起第 8 参（encode_prompt）——沿 encode_owner 位置参数先例
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
@@ -298,11 +386,16 @@ pub async fn encode_pass(
     encode_prompt: Option<&str>,
 ) -> anyhow::Result<EncodeReport> {
     // R-M91-13：prompt 选择点——None/空白 → 生产常量（零漂移锚）；
-    // 配置值 trim 后生效（toml 多行串首尾空白不侵入可比性）
-    let system_prompt: &str = encode_prompt
+    // 配置值 trim 后生效（toml 多行串首尾空白不侵入可比性）。
+    // M96（T6）：选定基础段后恒拼接 prospective 增补段 + 动态今日锚
+    // （[`prospective_system_prompt`]）——覆盖 encode_prompt 时锚/增补
+    // 同样在场（覆盖的只是基础段；LLM 把「周五」类相对表述换算成
+    // RFC3339 绝对时间需要「今天是」参照）。锚取轮首单值（轮内一致）。
+    let base_prompt: &str = encode_prompt
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .unwrap_or(ENCODE_SYSTEM_PROMPT);
+    let system_prompt = prospective_system_prompt(base_prompt, chrono::Utc::now());
     // R-M18-3：逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
     // owner。空 owner 行防御（NewTranscript 无校验面，DB 直写/上游缺陷
     // 可能落空串行）：空串派生 scope `personal:` 过不了 NewMemory 校验，
@@ -335,7 +428,7 @@ pub async fn encode_pass(
             limit,
             redact,
             audit_on_write,
-            system_prompt,
+            &system_prompt,
             &rt,
         )
         .await?;
@@ -346,6 +439,7 @@ pub async fn encode_pass(
         total.skipped_llm_error += rep.skipped_llm_error;
         total.skipped_dup += rep.skipped_dup;
         total.redacted += rep.redacted;
+        total.trigger_dropped += rep.trigger_dropped;
         total.on_write_checked += rep.on_write_checked;
         total.on_write_superseded += rep.on_write_superseded;
         total.on_write_flagged += rep.on_write_flagged;
@@ -564,6 +658,13 @@ async fn encode_owner(
         {
             let created = items.len();
             for mut m in items {
+                // M96（T6，prospective memory）trigger_at fail-open：LLM 附带
+                // 的触发时刻经归一单点校验——非法（非 RFC3339）字段丢弃、
+                // **行保留**（宁可漏提醒不可错日期），计数不静默；合法值
+                // 归一为 UTC Z 纳秒定长串（Lingtai::add 的二次归一幂等）。
+                if normalize_or_drop_trigger_at(&mut m) {
+                    report.trigger_dropped += 1;
+                }
                 // 产出侧脱敏（M11 双重过滤第二道网）：LLM 回显/补全的
                 // 凭据（截断边界半截 token 等）入库前再过一遍——
                 // title 与 body 两道（B 批①：标题同样可能回显凭据）
@@ -669,6 +770,8 @@ async fn encode_owner(
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_dup": report.skipped_dup,
             "redacted": report.redacted,
+            // M96 T6：trigger_at fail-open 丢弃计数（additive）
+            "trigger_dropped": report.trigger_dropped,
             // M43 on-write 横向对账计数（additive；关态恒 0）
             "on_write_checked": report.on_write_checked,
             "on_write_superseded": report.on_write_superseded,
@@ -739,6 +842,11 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// 的 transcript 行为与 pre-M44 逐字节一致（缺省铁则）。系统 prompt
 /// （[`ENCODE_SYSTEM_PROMPT`]）冻结不动：目录名不进 prompt，parse 层
 /// 消费（不改 LLM 契约）。
+///
+/// M96（T6，prospective memory）：元素 `trigger_at`（RFC3339 绝对串，
+/// [`ENCODE_PROSPECTIVE_ADDENDUM`] 指引）原样透传进 NewMemory——
+/// 「解析后校验」分层（brief 步骤 3）：归一与 fail-open（非法字段丢弃、
+/// 行保留、计数）在 encode_owner 消费面（[`normalize_or_drop_trigger_at`]）。
 fn parse_items(
     raw: &str,
     scope: &str,
@@ -806,7 +914,9 @@ fn parse_items(
             tags: it.tags,
             sources: vec![source.to_string()],
             expires_at: None,
-            trigger_at: None,
+            // M96（T6）：wire 值原样透传——「解析后校验」分层（归一与
+            // fail-open 在 encode_owner 消费面，见 [`normalize_or_drop_trigger_at`]）
+            trigger_at: it.trigger_at,
             fired_at: None,
         };
         m.validate()
@@ -891,6 +1001,85 @@ mod tests {
             assert!(ENCODE_SYSTEM_PROMPT.contains(v), "type 指引应含 {v} 字面");
         }
         assert!(ENCODE_SYSTEM_PROMPT.contains("拿不准"), "保守缺省句在位");
+    }
+
+    // ---- M96（T6，prospective memory）：增补段 + 今日锚 ----
+
+    /// （M96 T6）增补段常量逐字在位（brief 全文，关键措辞抽样锁定）；
+    /// 基础常量 [`ENCODE_SYSTEM_PROMPT`] 本体零漂移——trigger_at 指引与
+    /// 今日锚都不进基础常量（「增补段之后勿改动措辞」冻结契约保持，
+    /// 增补走独立常量 [`ENCODE_PROSPECTIVE_ADDENDUM`]，锚动态拼接）。
+    #[test]
+    fn system_prompt_prospective_addendum_locked() {
+        assert!(ENCODE_PROSPECTIVE_ADDENDUM.starts_with("将来要做的事"));
+        for phrase in [
+            "trigger_at 字段",
+            "RFC3339 UTC",
+            "省略 trigger_at 字段",
+            "宁可漏提醒不可错日期",
+        ] {
+            assert!(
+                ENCODE_PROSPECTIVE_ADDENDUM.contains(phrase),
+                "增补段应含「{phrase}」"
+            );
+        }
+        assert!(
+            !ENCODE_SYSTEM_PROMPT.contains("trigger_at"),
+            "基础常量本体零漂移：trigger_at 指引只在增补段"
+        );
+        assert!(
+            !ENCODE_SYSTEM_PROMPT.contains("今天是"),
+            "今日锚不进常量（调用点动态拼接）"
+        );
+    }
+
+    /// （M96 T6）今日锚行形状：`\n今天是 {YYYY-MM-DD}（周X）。`——周几
+    /// 中文「一二三四五六日」（周日 = 日）。固定日期锁映射（含周日/周一
+    /// 边界；运行日动态值的形状由集成测试锁）。
+    #[test]
+    fn today_anchor_formats_date_and_cn_weekday() {
+        use chrono::TimeZone as _;
+        let wed = chrono::Utc.with_ymd_and_hms(2026, 12, 2, 3, 0, 0).unwrap();
+        assert_eq!(today_anchor(wed), "\n今天是 2026-12-02（周三）。");
+        let sat = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 3, 0, 0).unwrap();
+        assert_eq!(today_anchor(sat), "\n今天是 2026-12-05（周六）。");
+        let sun = chrono::Utc.with_ymd_and_hms(2026, 12, 6, 3, 0, 0).unwrap();
+        assert_eq!(
+            today_anchor(sun),
+            "\n今天是 2026-12-06（周日）。",
+            "周日 = 日（映射边界）"
+        );
+        let mon = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 3, 0, 0).unwrap();
+        assert_eq!(
+            today_anchor(mon),
+            "\n今天是 2026-12-07（周一）。",
+            "周一 = 一（映射边界）"
+        );
+    }
+
+    /// （M96 T6）完整拼接形态：基础段（生产常量 / encode_prompt 覆盖值
+    /// ——M91 R-M91-13 选择点产物）+ `\n` + 增补段 + 今日锚（末位）。
+    /// **覆盖的只是基础段，锚/增补恒在**。
+    #[test]
+    fn prospective_system_prompt_appends_addendum_and_anchor() {
+        use chrono::TimeZone as _;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 2, 3, 0, 0).unwrap();
+        assert_eq!(
+            prospective_system_prompt(ENCODE_SYSTEM_PROMPT, now),
+            format!(
+                "{ENCODE_SYSTEM_PROMPT}\n{ENCODE_PROSPECTIVE_ADDENDUM}\
+                 \n今天是 2026-12-02（周三）。"
+            )
+        );
+        // 覆盖基础段：锚/增补同样追加（不随覆盖消失）
+        let custom = "你是个人事实提炼器（域适配口径）。输出仅一个 JSON 数组。";
+        let sys = prospective_system_prompt(custom, now);
+        assert!(sys.starts_with(custom), "覆盖值逐字为前缀（基础段）");
+        assert!(sys.contains(ENCODE_PROSPECTIVE_ADDENDUM), "增补段恒在");
+        assert!(
+            sys.ends_with("今天是 2026-12-02（周三）。"),
+            "锚恒在（末位）"
+        );
     }
 
     #[test]
@@ -1264,6 +1453,91 @@ mod tests {
             parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None).unwrap()[0].scope,
             "personal:alice" // 既有测试 3 参改 4 参后 None 恒 base——零漂移锚
         );
+    }
+
+    // ---- M96（T6，prospective memory）：trigger_at wire 字段 + fail-open ----
+
+    /// （M96 T6）wire `trigger_at` 字段接收：Option 形——缺失/显式 null
+    /// 容忍为缺省（沿 M32 project null 先例，null 不拖垮整批反序列化）；
+    /// 值**原样透传**（「解析后校验」分层，brief 步骤 3：归一/fail-open
+    /// 在 encode_owner 消费面的 [`normalize_or_drop_trigger_at`]）。
+    #[test]
+    fn parse_items_accepts_trigger_at_wire_field() {
+        let scope = "personal:hjx";
+        let source = "lt:t:mac-1:s-1:01jd";
+        let items = parse_items(
+            r#"[{"body":"周五记得和小王复盘。","trigger_at":"2026-12-05T00:00:00Z"}]"#,
+            scope,
+            source,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            items[0].trigger_at.as_deref(),
+            Some("2026-12-05T00:00:00Z"),
+            "wire 值原样透传（归一在消费面）"
+        );
+        let items = parse_items(
+            r#"[{"body":"周五记得和小王复盘。","trigger_at":null}]"#,
+            scope,
+            source,
+            None,
+        )
+        .unwrap();
+        assert_eq!(items[0].trigger_at, None, "显式 null 容忍为缺省");
+        let items = parse_items(r#"[{"body":"普通记忆。"}]"#, scope, source, None).unwrap();
+        assert_eq!(items[0].trigger_at, None, "缺失零漂移");
+    }
+
+    /// （M96 T6）消费面归一/fail-open 钩子：合法 RFC3339（含偏移形态）→
+    /// 归一单点产物原位替换（UTC Z 纳秒定长串）；非法（"周五"）→ 置
+    /// None 回 true（trigger_dropped 计数方——行保留由调用方保证）；缺省
+    /// → 不动回 false。
+    #[test]
+    fn normalize_or_drop_trigger_at_normalizes_or_fails_open() {
+        let item = || NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".to_string(),
+            title: Some("复盘".to_string()),
+            body: "周五记得和小王复盘。".to_string(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec!["lt:t:mac-1:s-1:01jd".to_string()],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        };
+        // 合法 Z 形态 → 纳秒定长串
+        let mut m = item();
+        m.trigger_at = Some("2026-12-05T00:00:00Z".to_string());
+        assert!(!normalize_or_drop_trigger_at(&mut m));
+        assert_eq!(
+            m.trigger_at.as_deref(),
+            Some("2026-12-05T00:00:00.000000000Z"),
+            "经归一单点（normalize_trigger_at）"
+        );
+        // 合法偏移形态 → UTC 归一
+        let mut m = item();
+        m.trigger_at = Some("2026-12-04T09:30:00+08:00".to_string());
+        assert!(!normalize_or_drop_trigger_at(&mut m));
+        assert_eq!(
+            m.trigger_at.as_deref(),
+            Some("2026-12-04T01:30:00.000000000Z"),
+            "偏移形态转 UTC Z 纳秒定长串"
+        );
+        // 非法（非 RFC3339）→ 字段丢弃回 true
+        let mut m = item();
+        m.trigger_at = Some("周五".to_string());
+        assert!(
+            normalize_or_drop_trigger_at(&mut m),
+            "非法 → true（trigger_dropped 计数方）"
+        );
+        assert_eq!(m.trigger_at, None, "fail-open：字段丢弃（置 None）");
+        // 缺省 → 不动回 false（零漂移）
+        let mut m = item();
+        assert!(!normalize_or_drop_trigger_at(&mut m));
+        assert_eq!(m.trigger_at, None);
     }
 
     /// （M32，R-M32-2）owner_of_scope_str 三段兼容：`personal:<owner>:<project>`
