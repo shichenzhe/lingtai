@@ -32,7 +32,7 @@
 
 | # | 项 | 实质 | 证据 |
 |---|---|---|---|
-| B1 | **StaleBench + HEAMS 双参评**〔2026-11-30 回标：解锁——M91 已合并 main（4f28450），评测基建不再撞车；待领取〕 | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
+| B1 | **StaleBench + HEAMS 双参评**〔2026-11-30 回标：解锁——M91 已合并 main；**2026-12-01 第一波已跑：StaleBench 首读数入档 testing.md §2.1（八配置对照，主战场 anchor_free 灵台+time c@1 0.712 与官方 time-rerank 0.737 同档）；HEAMS 待第二波〕 | StaleBench 真可用（892 条真实更新事实+frozen evaluator+EACL 2027;结论「无日期时相似度检索 53-59% 返回陈旧版」**正面背书灵台 bi-temporal+M91 时间标注路线**）;HEAMS（Mila，Apache-2.0）五维含**用户主权**（编辑/删除/保留/召回）——恰是灵台审批/抹除/TTL 强项，托管三家无人参评 | 路 3 B5 |
 | B2 | **DolphinBench 第三方复跑**（上轮 B1 升级） | Bilinc 范式（官方 harness+全量评分文件+sha256 封印+verify.py 自发布，443/600@$55.61 超 Mem0 自报）——不经主办方出公信读数;任务完成制+成本 Pareto 与现有口径互补 | 路 1 |
 | B3 | **AML Cycle 3 效度跟踪**（决策情报） | Cycle 2 效度缺陷曝光（Issue #30/31/32：前十名次统计不可区分〔分差 1.27<1 SE〕、H1 与 Overall 相关 −0.75 疑奖励空检索、noisy 条件无效）——**高召回+治理型系统在 H1 结构性吃亏**;Cycle 3 未开放未预告（11-30 实测）。跟踪契约修复再定投入 | 路 1 |
 
@@ -88,3 +88,8 @@
 - **A1 → 已收口=M95**（merge ab79fcc no-ff 双父，树指纹恒等免复跑）：MemServer skills 四方法 DB 直供（supply_scope 身份钳制双径/100 钳+100KB 跳过/M92 三通道同源逐字节锚）+ capability 条件广告（[mcp] skills_supply 缺省 true）+ GET /api/events（限四 kind+payload 白名单——终审 R-M95-F-1 收敛跨租户泄露面）+ subscriptions/listen 游标轮询点亮（身份链闭合+供给面可见性门+scan 游标根治网关钝滞）。终审 With fixes 修复波全清；test-all 65 suites/1913 passed + accept-m3 ALL PASS。
 - 终审三必带项全部兑现：O-3 值向分歧记档（testing.md §3.5，实测 ttlMs:0/private 与记档互证）/ wire 闸负路径臂（-32020 头闸锁）/ stateless 超管直通臂。
 - **第一梯队仅余 B1**（StaleBench/HEAMS 双参评——M91 已解锁待领取）；C1 维持等待三臂读数。
+
+## 七、回标（2026-12-01，B1 第一波收口后）
+
+- **B1-StaleBench → 第一波已跑**（store-all 口径，数据不入仓库）：八配置 × 两臂（灵台裸 BM25 对拍臂 / BM25+time 重排臂）vs 官方 cosine/time-rerank，全部经冻结评测器同源打分。头条：主战场 anchor_free 灵台+time c@1 0.712（官方 cosine 0.111 / 官方 time-rerank 0.737）——论文「廉价修复」在灵台纯 BM25 检索序上同构成立；最难配置 full_corpus_anchor_free 0.581 vs 0.590 近平。诚实弱点如实入档：top-2 候选质量差（BM25 miss 10-15% vs cosine 1-4%）+ 撇号 QueryParser 400 skip（0.85-1.07%）+ contam@5 是 supersession 问题非排序问题（两侧同确认）。全表与定性见 docs/testing.md §2.1。
+- **后续增量**：supersession 臂（LLM 同 fact 判同、协议内合法）+ HEAMS 用户主权面（STALE/Erasability/Retention/Transparency/Contextual Integrity）= B1 第二波待领取。

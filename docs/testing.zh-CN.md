@@ -161,6 +161,28 @@ r@20 检索天花板在三个独立语料复现：
 
 **千问族在英文基准上的三臂**：Qwen3-Embedding-0.6B-8bit（官方 `Instruct: … Query: ` 前缀、dims=1024）——R@5/R@20/MRR/QA 0.5082/0.7029/0.4127/0.4094（bge-m3 领先 1.1–1.6pp，判负）；**Qwen3-Embedding-8B-4bit-DWQ（官方前缀、dims=4096）——R@5/R@20/MRR/QA 0.5718/0.7563/0.4585/0.4595，全面超越 bge-m3（R@5 +5.3pp、R@20 +3.9pp、QA +3.7pp）**；Qwen3-Reranker-0.6B-mxfp8（嵌入不变 bge-m3）——R@5/MRR/QA 0.6648/0.5703/0.5096（bge-reranker-v2-m3 的 MRR 领先 7.1pp，判负）。选型结论：**嵌入按语料分治**——中文自有语料 bge-m3 留任（8B 持平且慢数倍，见 §2.3）；英文重负载场景 Qwen3-8B 有现实换型收益（代价 4096 维+推理慢数倍）。reranker 双语言 bge-reranker-v2-m3 留任。
 
+#### StaleBench 首读数（B1 第一波，store-all 口径——2026-12-01）
+
+StaleBench（EACL 2027 Findings，`thenexuslab/stalebench-release`）隔离**陈旧检索**：按时间序给一条 statement 流（892 条单值变更事实、9 类关系；test split n=468 queries，scale n=2904），每 fact 一条**值无关**查询（「X 现在效力哪支队？」）。提交 = 每 query 的 statement id 排名，由冻结评测器打分（`current@1` / `stale_rate` / `miss_rate` / `current@5` / `contamination@5`——top-k 里 **同时**出现 current 与 stale 版本即自相矛盾上下文）。数据不入仓库（CC0 / Apache-2.0；驱动脚本在树外）。灵台臂口径：原生 `lingtai serve`（sqlite、无鉴权、每配置空库）——statements 按流序 POST（statement id 存 `title`、事实年份存 `tags`），逐 query 走裸 `/api/search`（`limit=20`）。两臂：**BM25**（store-all 排序原样——灵台未配嵌入的降级形态）与 **BM25+time**（检索序前 2 条内按事实年份降序稳定重排——论文 time-rerank 形态）。官方 cosine / time-rerank 基线用发布版 `baseline.py`/`evaluate.py` 本地重跑，下表全部数字同享一个冻结评测器。
+
+| 配置 | 灵台 BM25 c@1 / cont@5 | 灵台 +time c@1 / cont@5 | miss(+time) | 官方 cosine c@1 | 官方 time-rerank c@1 / cont@5 |
+|---|---|---|---|---|---|
+| anchored（控制组） | 0.382 / 0.882 | 0.863 / 0.908 | 0.085 | 0.464 | 0.925 / 0.974 |
+| anchor_free | 0.169 / 0.774 | **0.712** / 0.829 | 0.184 | 0.111 | 0.737 / 0.882 |
+| anchor_free_natural | 0.171 / 0.662 | 0.611 / 0.675 | 0.205 | 0.293 | 0.767 / 0.844 |
+| anchor_free_natural_fallback | 0.062 / 0.598 | 0.532 / 0.624 | 0.321 | 0.145 | 0.660 / 0.795 |
+| full_corpus | 0.402 / 0.846 | 0.491 / 0.853 | 0.130 | 0.462 | **0.902** / 0.964 |
+| full_corpus_anchor_free（最难） | 0.165 / 0.771 | **0.581** / 0.795 | 0.291 | 0.109 | 0.590 / 0.767 |
+| scale | 0.376 / 0.726 | 0.556 / 0.736 | 0.135 | 0.470 | 0.641 / 0.837 |
+| scale_anchor_free | 0.199 / 0.630 | 0.444 / 0.646 | 0.253 | 0.232 | 0.471 / 0.681 |
+
+读数：
+
+- 论文头条结论在本次运行复现：裸相似度检索的 top-1 在 53–87% 的查询上返回陈旧版本（本表 anchor_free cosine 臂 stale_rate 0.868）；时间重排全面救回 current@1 但 contam@5 纹丝不动——论文的结构性发现，在本表两侧同时确认。
+- 同 fact 难轴（`anchor_free` 族）上灵台 +time 臂与官方 time-rerank 臂**同档**（0.712 vs 0.737；最难配置 0.581 vs 0.590）——论文的「廉价修复」在灵台纯 BM25 检索序上同样成立，全程无嵌入模型参与。
+- 诚实的差距在 **top-2 候选质量**：官方 time-rerank 重排的 cosine top-2 miss 率只有 1–4%，灵台 BM25 top-2 miss 达 10–15%（中文分词器 jieba 遇英文实体文本 + 未转义撇号的 QueryParser 400——`men's` 形文本 4/468 条（0.85%）失败，scale 31/2904 条（1.07%）），重排更容易把 fact 外行顶上 top-1（miss 列）。嵌入路（混合检索，见 §2.1 上文）是显然的修复方向，本波刻意不启用——store-all 口径保持对照纯净。
+- `contamination@5` 是 supersession（版本更替）问题而非排序问题：混版本的上下文无论怎么排序都自相矛盾。灵台的 Rewrite 联动软失效是记忆面既有能力，但 store-all 口径刻意不触发它；supersession 臂（LLM 同 fact 判同、不碰 key 文件——协议内合法系统行为）是后续增量，与 HEAMS 的 STALE 基准一并归入 B1 第二波。
+
 #### M91 transcript 通道消融（T/D/H 三臂——跑数进行中）
 
 M91（spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`）把原始会话层升为一等检索面；消融回答「蒸馏层在其之上值多少检索分」。跑数口径：
