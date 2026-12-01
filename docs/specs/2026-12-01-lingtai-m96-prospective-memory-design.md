@@ -1,7 +1,8 @@
 # M96：prospective memory（到期触发记忆）设计 spec
 
 > 2026-12-01。round3 backlog A2。用户裁定：消费面=事件面+hooks 同期；形态=方案 A
-> （trigger_at 列 + 独立扫描循环 + 事件落档 + hooks 第三段注入）。
+> （trigger_at 列 + 独立扫描循环 + 事件落档 + hooks 第三段注入）；
+> NL 提取/stats/消费确认面入本期（2026-12-01 二次裁定），仅 cron 递延。
 > 冲突时以本文为准的实现裁决记 SDD 账本。
 
 ## 一、背景与动机
@@ -30,6 +31,12 @@
 - REST `POST /api/memories`：additive 可选键 `trigger_at`（RFC3339 校验，格式错 400；
   **不校验「必须未来」**——过去时间合法 = 立即触发，是特性不是错误）。
 - MCP `mem_add`：additive 可选键 `trigger_at`（MCP wire 稳定契约允许 additive 键）。
+- **NL 提取（encode 管道，主动性内生）**：encode pass 的 prompt 增加一类产物——会话中
+  表达的**将来要做的事/约定/计划**（「周五记得和小王复盘」）输出记忆行 + `trigger_at`
+  绝对时间。时间锚：prompt 注入「今天是 YYYY-MM-DD 周X」（写入时一次性锚定，不涉检索
+  语义——比 M60 查询侧解析简）；**fail-open**：相对时间判不出绝对值时不挂 trigger，
+  只存记忆正文（宁可漏提醒不可错日期）。encode 管道直 active——产物自动进扫描面
+  （dream 四管道的既有信任级）。
 - 治理门：REST 落 pending——**pending 行不触发**（扫描条件含 status=active）；审批通过即入
   扫描面。dream 四管道直 active 的行同理。
 - export/import：`trigger_at`/`fired_at` 进导出闭环（沿 M85 TTL 口径——导出含、导入还原）。
@@ -59,30 +66,41 @@
 ## 六、消费面
 
 - CLI：`lingtai index --due [--due-window-secs N]`（直连 backend，沿 `--skills` 范式）——
-  `list_due`：`fired_at IS NOT NULL AND fired_at > now - window`（缺省窗口 24h），
-  渲染目录原文：`lingtai-<id>：<body 首行>（due <trigger_at>）`；空结果零输出。
+  `list_due`：`fired_at IS NOT NULL AND fired_at > now - window AND trigger_at IS NOT NULL`
+  （缺省窗口 24h；**已 ack 的行自动出局**——见下），渲染目录原文：
+  `lingtai-<id>：<body 首行>（due <trigger_at>）`；空结果零输出。
 - hooks：`session-start.sh` 在 skill 目录段后追加第三段（有 due 才输出）：
   `【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）：` + 目录 +
-  `处理时可用 mem_get 取全文；完成后该条自动随窗口过期。`
-- MCP：不加新工具（行本体经 `mem_search` 可检索；通知走事件流）。
-- 消费确认面：**递延**——窗口自然过期即「消费」，不做已读标记（YAGNI）。
+  `处理时可用 mem_get 取全文；完成后调用 mem_ack 摘除提醒。`
+- **消费确认面（ack）**：REST `POST /api/memories/{id}/ack` + MCP `mem_ack`
+  （十件套→十一件套）。语义：置 `trigger_at = NULL AND fired_at = NULL`——「这件事
+  处理完了」，行本体保留（普通记忆化，可检索，不再提醒）。不加第三列：ack 即两字段
+  归零，`index --due` 的查询条件天然排除。events 落 `memory.ack`（kind additive，
+  payload `{memory_id}`——观测闭环：due→ack 成对可查）。**幂等**：对无 trigger 的行
+  ack 是 no-op 200（不报错——重复 ack/迟到 ack 都安全）。
+- MCP：通知走事件流；`mem_ack` 之外不加工具。
+- ack 的鉴权/ACL：与 status 面（`POST /{id}/status`）同门——owner/超管（非 owner 403）。
 
-## 七、明确递延（本期不做）
+## 七、stats 观测面
 
-- NL 提取：dream encode 自动从会话识别「周五要做 X」挂 trigger——写入端是 Agent 本身
-  （调 mem_add 自己填结构化键，CLAUDE-memory.md 规范引导）。
-- cron 重复提醒（一次性先行）。
-- `/api/stats` prospective 段（事件流即观测面；有需要再加）。
+- `/api/stats` 顶层加 `prospective` 段（两键，不触碰 dream 五键冻结）：
+  `pending`（挂账未触发：`trigger_at IS NOT NULL AND fired_at IS NULL`）+
+  `fired_24h`（24h 窗口内已触发未 ack）。排障定位：「配了没反应」第一眼区分
+  没进扫描面（pending 不动）还是 fire 了没消费（fired_24h 有数）。
+
+## 八、明确递延（本期不做）
+
+- cron 重复提醒（一次性先行；周期性事项是日历的领域）。
 - due 行检索面加权/置顶（检索面零改动——排序面「加信号」六连负的家族战绩）。
 
-## 八、冻结契约触碰面
+## 九、冻结契约触碰面
 
-- MCP wire：additive 可选键（契约允许）。
-- `/api/stats` dream 段五键：不触碰。
+- MCP wire：additive 可选键 + 新工具 `mem_ack`（M92 加 skill_list/skill_read 先例）。
+- `/api/stats`：dream 段五键不触碰；顶层新段 `prospective`（additive）。
 - `config.example.toml`：只注释。
 - 零漂移：不写 trigger_at 的既有行为逐字节不变；缺省扫描循环无行零事件。
 
-## 九、验收口径（TDD）
+## 十、验收口径（TDD）
 
 1. 迁移等价：sqlite/pg v22→v23（列存在/索引在场/旧行两字段 NULL）。
 2. 写入：格式错 400；缺省 None；MCP additive wire。
@@ -92,4 +110,9 @@
 6. export/import 闭环（含 fired_at 状态）。
 7. `index --due` 渲染 + 窗口过滤 + 空零输出。
 8. hooks 脚本冒烟（有/无 due 两形态）。
-9. events 路由白名单投影（memory.due 进、body 不出）。
+9. events 路由白名单投影（memory.due/memory.ack 进、body 不出）。
+10. NL 提取：encode prompt 带 prospective 类与时间锚；相对时间 fail-open（判不出
+    绝对值不挂 trigger）；encode 产物直 active 进扫描面。
+11. ack：两字段归零语义；`index --due` 出局；幂等 no-op；owner 门（非 owner 403）；
+    `memory.ack` 事件落档；MCP `mem_ack` wire（direct+rest 两形态）。
+12. stats：`prospective` 两键计数正确；dream 五键不动。
