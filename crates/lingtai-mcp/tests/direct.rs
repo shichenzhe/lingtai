@@ -215,6 +215,8 @@ async fn direct_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -228,6 +230,8 @@ async fn direct_search_uses_hybrid_vector_recall() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -306,6 +310,8 @@ async fn session_memory(
         tags: vec![],
         sources: vec![format!("lt:t:{machine}:{session_id}:{}", "ab".repeat(8))],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -764,6 +770,8 @@ async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -937,6 +945,8 @@ async fn direct_mem_source_mixed_kinds_return_both_entries() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-m:s-m:{}", content_hash16(content))],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -2617,6 +2627,8 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let other = lt
         .add(mk_target("personal:other", "异主记忆正文。"))
@@ -2760,6 +2772,8 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let mine = lt.add(mk_target("personal:op")).await.unwrap();
@@ -2818,6 +2832,8 @@ async fn direct_feedback_owner_gate_and_event() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let other = lt.add(mk_target("personal:other")).await.unwrap();
     let team = lt.add(mk_target("team:eng")).await.unwrap();
@@ -2896,6 +2912,8 @@ async fn list_skills_active_procedural_only() {
             tags: vec![],
             sources: vec![],
             expires_at: expires_at.map(String::from),
+            trigger_at: None,
+            fired_at: None,
         };
     let proc_a = lt
         .add(mk(
@@ -2972,6 +2990,8 @@ async fn list_skills_limit_and_scope_filter() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     for (scope, body) in [
         ("personal:default", "本人流程甲的完整正文一二三"),
@@ -3049,6 +3069,8 @@ async fn skill_list_and_read_wire_projection() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3063,6 +3085,8 @@ async fn skill_list_and_read_wire_projection() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3154,6 +3178,8 @@ async fn skill_list_limit_clamp() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

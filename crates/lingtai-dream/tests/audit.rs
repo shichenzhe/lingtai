@@ -94,6 +94,8 @@ async fn active_memory(
         tags: vec![],
         sources: vec![sources],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -281,6 +283,8 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
             t.id
         )],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let m = lt.add(old.clone()).await.unwrap();
     old.sources = m.sources.clone(); // 落库侧指针形态以实际为准
@@ -589,6 +593,8 @@ async fn missing_transcript_counts_skipped_no_transcript() {
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -834,6 +840,8 @@ async fn new_format_memory(
         tags: vec![],
         sources: vec![format!("lt:t:{machine}:{session_id}:{hash16}")],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -993,6 +1001,8 @@ async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
             tags: vec![],
             sources: vec!["lt:t:onlyseg:0123456789abcdef".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1057,6 +1067,8 @@ async fn new_format_memory_in_scope(
         tags: vec![],
         sources: vec![format!("lt:t:{machine}:{session_id}:{hash16}")],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()

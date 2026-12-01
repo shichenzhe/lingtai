@@ -130,6 +130,8 @@ async fn active_memory(
         tags: vec![],
         sources: vec!["lt:t:mac-1:s-x:0123456789abcdef".into()],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -729,6 +731,8 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();

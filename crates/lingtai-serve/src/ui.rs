@@ -1386,8 +1386,13 @@ async fn ui_edit(
                 .map(str::to_string)
                 .collect(),
             sources: old.sources.clone(),
-            // 终审 I-1：UI 表单无 TTL 字段——恒保旧值（防静默清空变永续）
+            // 终审 I-1：UI 表单无 TTL 字段——恒保旧值（防静默清空变永续）；
+            // M96（T1 编译面收口）：trigger/fired 同款恒保旧值（UI 表单无
+            // prospective 字段——编辑不得静默清掉已挂账触发；T4 接线时沿
+            // PATCH 的 match 形态扩展）
             expires_at: old.expires_at.clone(),
+            trigger_at: old.trigger_at.clone(),
+            fired_at: old.fired_at.clone(),
         };
         match lt
             .update(&job_id, &next, &actor, lingtai_core::reasons::EDIT_VIA_UI)

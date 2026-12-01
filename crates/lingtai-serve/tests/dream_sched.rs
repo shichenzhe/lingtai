@@ -238,6 +238,8 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:2026-11-15:{t_id}")],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -369,6 +371,8 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
                 tags: vec![],
                 sources: vec![format!("lt:t:mac-1:2026-11-16:{ti}")],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -387,6 +391,8 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:2026-11-16:{}", t_ids[0])],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -537,6 +543,8 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
                 tags: vec![],
                 sources: vec!["lt:file:notes/x.md".into()],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -642,6 +650,8 @@ async fn dream_scheduler_runs_decay_without_chat() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -722,6 +732,8 @@ async fn dream_scheduler_runs_profile_after_merge() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -818,6 +830,8 @@ async fn dream_scheduler_profile_off_skips() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -901,6 +915,8 @@ async fn dream_scheduler_zero_secs_is_off() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

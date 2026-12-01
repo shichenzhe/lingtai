@@ -116,6 +116,8 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             tags: vec!["m56".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

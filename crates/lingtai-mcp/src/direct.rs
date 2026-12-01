@@ -395,6 +395,8 @@ impl MemoryBackend for DirectBackend {
             tags: req.tags,
             sources: req.sources,
             expires_at: req.expires_at,
+            trigger_at: None,
+            fired_at: None,
         };
         // 用户写入面自动审（governance auto_approve）：policy 注入时走
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending

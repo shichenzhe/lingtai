@@ -105,7 +105,15 @@ use crate::sqlite::{
 /// [`crate::index::TranscriptIndexer`]，无库内索引面）transcripts 段
 /// pg_search BM25 索引 `idx_transcripts_bm25`（v9 memories 同构落段表，
 /// 见 [`MIGRATE_V24`]）。
-pub const SCHEMA_VERSION: i64 = 24;
+/// v25（M96，spec 2026-12-01 §二，与 SQLite `migrate_v24` 语义等价）
+/// memories 加 `trigger_at TIMESTAMPTZ` + `fired_at TIMESTAMPTZ` 两列
+/// （prospective 到期触发——与 expires_at TTL 镜像语义：到点浮现 vs
+/// 到点消失；fired_at = 触发记账，一次性去重键）+ 部分索引
+/// `idx_memories_due`（`WHERE trigger_at IS NOT NULL AND fired_at IS
+/// NULL`——只索引挂账未触发行，v21 idx_memories_ttl 同款）。
+/// **双后端独立版本号**（M83/M91 先例）：本侧 24 已被段 BM25 索引占用，
+/// 故 M96 落 25（sqlite 侧 24）。
+pub const SCHEMA_VERSION: i64 = 25;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -157,9 +165,12 @@ impl Bm25Backend {
     }
 }
 
-/// memories 表查询列（与 [`row_to_memory`] 的列名对应）。
+/// memories 表查询列（与 [`row_to_memory`] 的列名对应；M96 v25 起
+/// `trigger_at`/`fired_at` 列尾——所有 memories SELECT 统一经
+/// [`MEMORY_COLS`] 单点附带）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
-                           created_at, modified_at, last_accessed_at, expires_at";
+                           created_at, modified_at, last_accessed_at, expires_at, \
+                           trigger_at, fired_at";
 
 /// v1 基础表（spec §5.1 的 PG 形态）：tags/sources 用 JSONB、ULID TEXT 主键、
 /// 时间列 timestamptz；memory_versions.id 为内部 BIGSERIAL（不参与语义）。
@@ -178,10 +189,16 @@ const MIGRATE_V1: &[&str] = &[
       created_at  TIMESTAMPTZ NOT NULL,
       modified_at TIMESTAMPTZ NOT NULL,
       last_accessed_at TIMESTAMPTZ,
-      expires_at TIMESTAMPTZ
+      expires_at TIMESTAMPTZ,
+      trigger_at TIMESTAMPTZ,
+      fired_at TIMESTAMPTZ
     )",
     "CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories (id) \
      WHERE expires_at IS NOT NULL",
+    // M96（v25，与 MIGRATE_V25 同语句）：新建库在 v1 即持全形（v25 步
+    // 幂等空转）；index 只索引挂账未触发行（到期触发扫描面）
+    "CREATE INDEX IF NOT EXISTS idx_memories_due ON memories (trigger_at) \
+     WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
     "CREATE TABLE IF NOT EXISTS memory_versions (
       id BIGSERIAL PRIMARY KEY,
       memory_id TEXT NOT NULL REFERENCES memories(id),
@@ -667,6 +684,21 @@ fn migrate_v24_sqls(bm25: Bm25Backend) -> Vec<String> {
     }
 }
 
+/// v25（M96，spec 2026-12-01 §二，与 SQLite `migrate_v24` 语义等价）：
+/// memories 加 `trigger_at TIMESTAMPTZ`（RFC3339 到期触发——与 expires_at
+/// 镜像：到点浮现 vs 到点消失）+ `fired_at TIMESTAMPTZ`（触发记账，一次性
+/// 去重键）+ 部分索引 `idx_memories_due`（沿 v21 idx_memories_ttl 部分索引
+/// 门先例——只索引挂账未触发行；到期触发扫描面 O(1) 门）。幂等
+/// （`ADD COLUMN IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`）、纯加列
+/// 零回填、零行触变（零漂移）；列步由版本账守卫，自愈列探针重放见
+/// [`migrate`]。
+const MIGRATE_V25: &[&str] = &[
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS trigger_at TIMESTAMPTZ",
+    "ALTER TABLE memories ADD COLUMN IF NOT EXISTS fired_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS idx_memories_due ON memories (trigger_at) \
+     WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
+];
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -738,6 +770,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
         (23, migrate_v23_sqls(dims)),
         (24, migrate_v24_sqls(bm25)),
+        (25, MIGRATE_V25.iter().map(|s| (*s).to_string()).collect()),
     ]
 }
 
@@ -2100,6 +2133,39 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .await
                 .context("commit self-heal v22 (transcripts.untrusted + conflicts)")?;
         }
+        // M96 自愈：v25 已记账但 trigger_at/fired_at 任一列缺失（DBA DROP
+        // COLUMN 残态；列在 idx_memories_due 的键位与 WHERE 里，PG 的 DROP
+        // COLUMN 会连带回收该索引）→ 重放 MIGRATE_V25 补列补部分索引
+        //（语句本身幂等，探针只驱动日志）。纯结构自愈，行数据不动（与
+        // v21 TTL 列自愈同族：触发位随列去、补列恒 NULL = 回普通记忆）。
+        let has_trigger: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('memories') AND attname = 'trigger_at')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check memories.trigger_at presence")?;
+        let has_fired: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('memories') AND attname = 'fired_at')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check memories.fired_at presence")?;
+        if !has_trigger || !has_fired {
+            tracing::info!(
+                "memories.trigger_at/fired_at 列缺失（schema_migrations 已记 v25）：\
+                 自愈补列补 idx_memories_due，行数据不动（M96）"
+            );
+            for stmt in MIGRATE_V25 {
+                sqlx::query(stmt)
+                    .execute(pool)
+                    .await
+                    .context("self-heal memories prospective columns/index (v25)")?;
+            }
+        }
     }
     // M91 自愈（M10-TA4 教义，v18/v19 同房式）：`schema_migrations` 已记
     // v23 但 `transcript_vectors` 缺失（DROP 后重启）→ info + 单事务重放
@@ -2279,8 +2345,8 @@ impl StoreBackend for PgStore {
         let now = Utc::now();
         let row = sqlx::query(&format!(
             "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-             sources, created_at, modified_at, last_accessed_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12)
+             sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14)
              RETURNING {MEMORY_COLS}"
         ))
         .bind(new_ulid())
@@ -2299,6 +2365,20 @@ impl StoreBackend for PgStore {
             // 必成）——防御性 ok() 仅在绕过门面的残态下落 NULL（永续），
             // 不静默换形态；与 sqlite 落库串同形（双后端铁则）。
             m.expires_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
+        // M96（v25）：trigger_at/fired_at 同款防御性绑定（写入面 wire
+        // 恒经门面归一/校验；绕过残态落 NULL = 普通记忆，不静默换形态）
+        .bind(
+            m.trigger_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
+        .bind(
+            m.fired_at
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
@@ -2409,8 +2489,8 @@ impl StoreBackend for PgStore {
         let row = sqlx::query(&format!(
             "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
              confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9, \
-             expires_at = $10 \
-             WHERE id = $11 AND NOT (status = 'archived' AND $6::text != 'archived') \
+             expires_at = $10, trigger_at = $11, fired_at = $12 \
+             WHERE id = $13 AND NOT (status = 'archived' AND $6::text != 'archived') \
              RETURNING {MEMORY_COLS}"
         ))
         .bind(m.type_.as_str())
@@ -2426,6 +2506,20 @@ impl StoreBackend for PgStore {
         // 归一——自产物解析必成，防御性 ok() 同 insert 口径）。
         .bind(
             m.expires_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
+        // M96（v25）：trigger_at/fired_at 随 edit 面携带（编辑面改
+        // trigger_at / ack 归零的存储层落点；防御性绑定同款口径）
+        .bind(
+            m.trigger_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
+        .bind(
+            m.fired_at
                 .as_deref()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
@@ -2725,6 +2819,8 @@ impl StoreBackend for PgStore {
             tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
             sources: vec![edit_ptr],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -2791,6 +2887,8 @@ impl StoreBackend for PgStore {
             tags: vec![],
             sources: vec![dep_ptr],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -7174,6 +7272,14 @@ fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
             .try_get::<Option<DateTime<Utc>>, _>("expires_at")
             .context("decode memories.expires_at")?
             .map(|dt| ts_str(&dt)),
+        trigger_at: r
+            .try_get::<Option<DateTime<Utc>>, _>("trigger_at")
+            .context("decode memories.trigger_at")?
+            .map(|dt| ts_str(&dt)),
+        fired_at: r
+            .try_get::<Option<DateTime<Utc>>, _>("fired_at")
+            .context("decode memories.fired_at")?
+            .map(|dt| ts_str(&dt)),
     })
 }
 
@@ -8139,6 +8245,8 @@ mod dual_tests {
             tags: vec!["proj".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -10224,6 +10332,8 @@ mod dual_tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -10447,6 +10557,8 @@ mod dual_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -10469,6 +10581,8 @@ mod dual_tests {
                     tags: vec!["a".into()],
                     sources: vec![],
                     expires_at: None,
+                    trigger_at: None,
+                    fired_at: None,
                 })
                 .await
                 .unwrap();
@@ -10522,6 +10636,8 @@ mod dual_tests {
                     tags: vec![],
                     sources: vec![],
                     expires_at: None,
+                    trigger_at: None,
+                    fired_at: None,
                 })
                 .await
                 .unwrap();
@@ -10712,6 +10828,8 @@ mod dual_tests {
                     tags: vec!["old".into()],
                     sources: vec!["lt:file:x.md".into()],
                     expires_at: None,
+                    trigger_at: None,
+                    fired_at: None,
                 })
                 .await
                 .unwrap();
@@ -17777,7 +17895,7 @@ mod dual_tests {
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24）");
+            .expect("空库 connect 应建全链 v1..v20（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -17790,7 +17908,7 @@ mod dual_tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                24, 25
             ],
             "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
              tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
@@ -18650,7 +18768,7 @@ mod dual_tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                24, 25
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
@@ -18719,7 +18837,7 @@ mod dual_tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                24, 25
             ],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
@@ -18822,7 +18940,7 @@ mod dual_tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                24, 25
             ],
             "自愈不得改写版本账"
         );
@@ -18890,7 +19008,7 @@ mod dual_tests {
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24
+                24, 25
             ],
             "自愈不得改写版本账"
         );
@@ -19126,6 +19244,161 @@ mod dual_tests {
         );
         assert!(ids.contains(&fr.id.as_str()), "新 TTL 行照常可见");
         assert!(!ids.contains(&g.id.as_str()), "新过期行 exclude 面隐身");
+        drop(s2);
+    }
+
+    /// M96（v25）：v24 库升级到 v25 迁移路径（PG 臂，`pg_untrusted_
+    /// conflicts_v21_upgrade` 同口径，与 sqlite `migrate_v24_adds_
+    /// prospective_columns` 逐语义等价）——拆除 v25 增量（DROP INDEX +
+    /// DROP COLUMN ×2 + 删版本账 25 行）还原 M91 时代形态 → 重连走迁移
+    /// 链：两列出现、idx_memories_due 在场、版本账推进、存量行两字段
+    /// NULL（零回填零漂移）、升级后能写挂账记忆并读回。
+    #[tokio::test]
+    async fn pg_prospective_v25_upgrade() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M96 v25 升级 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let old_id = {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            let old = s.add_memory(&nm("v24 时代的普通记忆")).await.unwrap();
+            // 还原 v24 形态：拆 v25 增量 + 删版本账 25 行（列在部分索引
+            // 键位与 WHERE 里，拆序先 DROP INDEX 再 DROP COLUMN）
+            sqlx::query("DROP INDEX idx_memories_due")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE memories DROP COLUMN trigger_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE memories DROP COLUMN fired_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM schema_migrations WHERE version = 25")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            old.id
+        };
+        // 重连：current=24 < 25 → 迁移链套用 v25（ALTER ×2 + CREATE INDEX）
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("v24 形态库重连应走 v25 迁移链而非报错");
+        let max_ver: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(max_ver, SCHEMA_VERSION, "版本账推进至链头");
+        // 两列在场（pg_attribute 探针，与生产 migrate 同款）
+        for col in ["trigger_at", "fired_at"] {
+            let has: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+                 WHERE attrelid = to_regclass('memories') AND attname = '{col}')"
+            ))
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap();
+            assert!(has, "v25 迁移补 memories.{col} 列");
+        }
+        // 部分索引在场
+        let idx: Option<String> = sqlx::query("SELECT to_regclass('idx_memories_due')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(idx.is_some(), "v25 迁移建 idx_memories_due 部分索引");
+        // 存量行两字段 NULL（零回填零漂移）
+        let got = s2.get_memory(&old_id).await.unwrap().unwrap();
+        assert_eq!(got.trigger_at, None, "旧行 trigger_at NULL（零回填）");
+        assert_eq!(got.fired_at, None, "旧行 fired_at NULL（零回填）");
+        // 升级后能写挂账记忆并读回（TIMESTAMPTZ 绑定 → RETURNING 归一串）
+        let mut due = nm("v25 升级后写入的挂账记忆");
+        due.trigger_at = Some("2026-12-05T00:00:00Z".to_string());
+        let d = s2.add_memory(&due).await.unwrap();
+        assert_eq!(
+            d.trigger_at.as_deref(),
+            Some("2026-12-05T00:00:00.000000000Z"),
+            "升级后 trigger_at 写入读回归一串（与 sqlite 同形）"
+        );
+        assert_eq!(d.fired_at, None, "写入面 fired_at 恒 None");
+        drop(s2);
+    }
+
+    /// M96：v25 结构自愈（PG 臂，`pg_memories_ttl_self_heal` 同房式）——
+    /// 版本账已记 25 但 trigger_at/fired_at 列与 idx_memories_due 被 DROP
+    /// （DBA 残态）→ 重连探针重放 MIGRATE_V25 补列补索引；版本账不动、
+    /// 行数据不动（触发位随列去、补列恒 NULL = 回普通记忆）。
+    #[tokio::test]
+    async fn pg_prospective_v25_self_heal() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M96 v25 自愈 PG 用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let old_id = {
+            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+                .await
+                .unwrap();
+            s.truncate_for_test().await.expect("truncate PG 测试表");
+            let old = s.add_memory(&nm("自愈前的普通记忆")).await.unwrap();
+            // 拆 v25 增量但**不动版本账**（已记账残态——自愈面）
+            sqlx::query("DROP INDEX idx_memories_due")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE memories DROP COLUMN trigger_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE memories DROP COLUMN fired_at")
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            old.id
+        };
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .expect("v25 残态库重连应走探针自愈而非报错");
+        // 自愈补列补索引；版本账不动（max 不推进、无重复记账行）
+        for col in ["trigger_at", "fired_at"] {
+            let has: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+                 WHERE attrelid = to_regclass('memories') AND attname = '{col}')"
+            ))
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap();
+            assert!(has, "自愈补回 memories.{col} 列");
+        }
+        let idx: Option<String> = sqlx::query("SELECT to_regclass('idx_memories_due')::text")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert!(idx.is_some(), "自愈补回 idx_memories_due 部分索引");
+        let ver_row =
+            sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+                .fetch_one(&s2.pool)
+                .await
+                .unwrap();
+        let max_ver: i64 = ver_row.try_get(0).unwrap();
+        let rows: i64 = ver_row.try_get(1).unwrap();
+        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
+        assert_eq!(rows, SCHEMA_VERSION, "自愈不重复记账（行数 = 版本数）");
+        // 行数据不动（触发位随列去、补列恒 NULL）
+        let got = s2.get_memory(&old_id).await.unwrap().unwrap();
+        assert_eq!(got.trigger_at, None, "触发位随列去、补列恒 NULL");
+        assert_eq!(got.fired_at, None);
         drop(s2);
     }
 
@@ -19633,6 +19906,8 @@ mod dual_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

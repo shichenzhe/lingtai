@@ -657,6 +657,8 @@ mod tests {
             modified_at: created_at.into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

@@ -740,6 +740,8 @@ async fn seed_row(
         tags: vec![],
         sources: vec![],
         expires_at: expires_at.map(String::from),
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()

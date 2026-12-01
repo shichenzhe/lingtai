@@ -289,6 +289,8 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:s-rw:{}", "ab".repeat(8))],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -461,6 +463,8 @@ async fn capture_isolated_by_user_token() {
         tags: vec![],
         sources: vec![format!("lt:t:mac-iso:s-iso:{tail}")],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let ma = lt
         .add(mem_of("alice", "alice 旧分支记忆", &"a".repeat(16)))
@@ -485,6 +489,8 @@ async fn capture_isolated_by_user_token() {
             tags: vec![],
             sources: vec![format!("lt:t:mac-iso:s-iso:{}", "c".repeat(16))],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1592,6 +1598,8 @@ async fn get_memory_asof_reader_gate() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1883,6 +1891,8 @@ fn ui_mem(title: &str, body: &str, status: MemoryStatus) -> NewMemory {
         tags: vec!["t".into()],
         sources: vec!["src-a".into(), "src-b".into()],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     }
 }
 
@@ -2814,6 +2824,8 @@ async fn ui_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -2828,6 +2840,8 @@ async fn ui_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -2940,6 +2954,8 @@ async fn rest_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -2954,6 +2970,8 @@ async fn rest_search_uses_hybrid_vector_recall() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3012,6 +3030,8 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -3056,6 +3076,8 @@ async fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::mo
         tags: vec!["auto-memory".into()],
         sources: vec![source.into()],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()
@@ -3479,6 +3501,8 @@ async fn patch_and_status_guard_archived_atomically() {
         tags: old.tags.clone(),
         sources: old.sources.clone(),
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let versions_before = lt.versions_of(&id).await.unwrap().len();
     let err = lt
@@ -3579,6 +3603,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     let a = lt
         .add(mem(
@@ -3890,6 +3916,8 @@ async fn stats_ui_page_renders_and_escapes() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -3959,6 +3987,8 @@ async fn stats_dream_section_stays_five_keys_with_link_events() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -4012,6 +4042,8 @@ async fn seed_m11_corpus(lt: &Arc<Lingtai>) {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4075,6 +4107,8 @@ async fn seed_m62_types(lt: &Arc<Lingtai>) {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4163,6 +4197,8 @@ async fn seed_m62_scopes(lt: &Arc<Lingtai>) {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4512,6 +4548,8 @@ async fn seed_m62_acl(lt: &Arc<Lingtai>) {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4715,6 +4753,8 @@ async fn lt_seed_a2_sources_row(lt: &Arc<Lingtai>) {
         tags: vec![],
         sources: vec!["lt:t:m1/sess/0003".into()],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -4746,6 +4786,8 @@ async fn seed_time_rows(lt: &Arc<Lingtai>) -> Vec<(char, String)> {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -5014,6 +5056,8 @@ async fn api_search_explain_rewritten_query_top_level_and_default_shape() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -5076,6 +5120,8 @@ async fn api_search_query_rewrite_default_off_no_rewritten_key() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -5107,6 +5153,8 @@ async fn api_search_query_rewrite_without_chat_degrades_to_200() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -5141,6 +5189,8 @@ async fn api_search_explain_rewritten_time_top_level_and_skip_none() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap();
@@ -5875,6 +5925,8 @@ async fn search_graph_hits_wire_three_states() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -5985,6 +6037,8 @@ async fn search_graph_hits_wire_three_states() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -6180,6 +6234,8 @@ async fn search_graph_hits_storage_error_fails_open() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

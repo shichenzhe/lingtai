@@ -2514,6 +2514,8 @@ mod m76_direct_clamp_tests {
             tags: vec![],
             sources,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -3024,6 +3026,8 @@ mod m78_operator_gate_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -3296,6 +3300,8 @@ mod m92_skill_clamp_tests {
             tags: vec![],
             sources: vec![],
             expires_at: expires_at.map(String::from),
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()

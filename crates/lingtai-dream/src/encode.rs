@@ -806,6 +806,8 @@ fn parse_items(
             tags: it.tags,
             sources: vec![source.to_string()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         m.validate()
             .with_context(|| format!("LLM memory item #{i} failed validation"))?;

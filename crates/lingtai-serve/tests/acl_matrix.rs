@@ -83,6 +83,8 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1197,6 +1199,8 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
             tags: vec![],
             sources: vec!["lt:file:steal.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1323,6 +1327,8 @@ async fn actor_header_still_effective_in_no_auth_mode() {
             tags: vec![],
             sources: vec!["lt:file:noauth.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -1629,6 +1635,8 @@ async fn seed_visibility(state: &AppState) -> Vec<(String, String)> {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -1768,6 +1776,8 @@ async fn m10_cross_library_list_row_filtered() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap()
@@ -1875,6 +1885,8 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();
@@ -2004,6 +2016,8 @@ async fn m13_time_filter_ands_with_row_level_acl() {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .await
             .unwrap();

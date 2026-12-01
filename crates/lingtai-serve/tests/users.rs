@@ -763,6 +763,8 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         },
     )
     .await

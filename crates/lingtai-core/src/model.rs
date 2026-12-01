@@ -92,6 +92,14 @@ pub struct Memory {
     /// 与列表隐身（`include_expired=true` 可见、get 单条带字段直取）——
     /// 数据不动、可逆；dream 不清理（R-M85-7）。
     pub expires_at: Option<String>,
+    /// M96（spec §二，prospective memory）：到期触发时刻（RFC3339 UTC，
+    /// NULL = 普通记忆——零漂移）。与 `expires_at` 镜像语义：TTL 到点
+    /// = 消失（负向生命周期），本字段到点 = 浮现（正向提醒）。
+    pub trigger_at: Option<String>,
+    /// M96（spec §二）：触发记账时刻（RFC3339 UTC，NULL = 未触发）——
+    /// **一次性语义的去重键**：fire 落账后不再进扫描面；ack 双置 NULL
+    /// 归零（行普通记忆化，保留可检索）。
+    pub fired_at: Option<String>,
 }
 
 /// 待写入的记忆（id 与时间戳由存储层补充）。
@@ -108,6 +116,15 @@ pub struct NewMemory {
     /// M85（R-M85-3）：写入面可选 TTL（REST save body / MCP mem_add
     /// additive 键，绝对 RFC3339 串，存储层归一落库）；缺省 None = 永续。
     pub expires_at: Option<String>,
+    /// M96（spec §三，写入面 additive 可选键）：到期触发时刻（RFC3339
+    /// 绝对串；缺省 None = 普通记忆，wire 不出现该键时行为与旧版逐字节
+    /// 一致）。**不校验「必须未来」**——过去时间合法 = 立即触发，是特性
+    /// 不是错误。编辑面改 `trigger_at` 后 `fired_at` 重置 None（新触发
+    /// 周期）。
+    pub trigger_at: Option<String>,
+    /// M96：触发记账（一次性去重键）。写入面恒 None（wire 不暴露——
+    /// fire 由存储层扫描循环独占落账）；读面/导出面携带。
+    pub fired_at: Option<String>,
 }
 
 impl Default for NewMemory {
@@ -122,6 +139,8 @@ impl Default for NewMemory {
             tags: Vec::new(),
             sources: Vec::new(),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 }
@@ -616,6 +635,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_))));
     }
@@ -632,6 +653,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> / team:<t> / project:<p>，非空
     }
@@ -650,6 +673,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(base("project:lingtai").validate().is_ok());
         assert!(
@@ -672,6 +697,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(m.validate().is_err()); // 仅接受 0.0..=1.0
     }
@@ -714,6 +741,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(m.validate().is_ok());
     }
@@ -730,6 +759,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(matches!(short.validate(), Err(CoreError::Invalid(_))));
 
@@ -743,6 +774,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert!(ten.validate().is_ok());
     }

@@ -30,6 +30,8 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
             tags: vec![],
             sources: vec!["lt:file:notes/x.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -585,6 +587,8 @@ async fn pending_memory_not_scanned_until_active() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -633,6 +637,8 @@ async fn pending_memory_not_scanned_until_active() {
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     lt.update(&p.id, &activated, "human", "test approve")
         .await

@@ -28,6 +28,8 @@ async fn active_mem(lt: &Lingtai, body: &str, status: MemoryStatus) -> String {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

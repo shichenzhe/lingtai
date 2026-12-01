@@ -3742,6 +3742,8 @@ mod tests {
             tags: vec!["fe".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -4412,6 +4414,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4449,6 +4453,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -4944,6 +4950,8 @@ mod hybrid_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -5707,6 +5715,8 @@ mod hybrid_tests {
             modified_at: "2026-11-21T08:00:00Z".into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         for m in [mem(Some("构建约定")), mem(None)] {
             assert_eq!(
@@ -5739,6 +5749,8 @@ mod hybrid_tests {
             modified_at: created_at.into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         assert_eq!(
             Lingtai::rerank_text(
@@ -10696,6 +10708,8 @@ mod graph_hits_tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

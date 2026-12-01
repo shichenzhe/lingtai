@@ -1046,6 +1046,11 @@ async fn patch_memory(
             tags: req.tags.clone().unwrap_or_else(|| old.tags.clone()),
             sources: old.sources.clone(),
             expires_at,
+            // M96（T1 编译面收口）：PATCH 请求键 T4 落地前恒保旧值
+            //（expires_at F1「不传保留旧值」同款——防编辑面静默清空
+            // 已挂账触发；改 trigger_at / fired_at 重置语义归 T4 接线）
+            trigger_at: old.trigger_at.clone(),
+            fired_at: old.fired_at.clone(),
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -1625,6 +1630,10 @@ async fn upsert_by_source(
                         Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
                         None => old.expires_at.clone(),
                     },
+                    // M96（T1 编译面收口）：watch push 请求键 T4 后续接线，
+                    // update 分支恒保旧值（编辑面不清空已挂账触发）
+                    trigger_at: old.trigger_at.clone(),
+                    fired_at: old.fired_at.clone(),
                 };
                 let updated = lt
                     .update(
@@ -1660,6 +1669,8 @@ async fn upsert_by_source(
                         tags: req.tags.clone(),
                         sources: vec![req.source.clone()],
                         expires_at: req.expires_at.clone(),
+                        trigger_at: None,
+                        fired_at: None,
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))
@@ -5629,6 +5640,8 @@ mod tests {
             modified_at: "2026-01-01T00:00:00Z".into(),
             last_accessed_at: None,
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

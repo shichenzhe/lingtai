@@ -187,6 +187,8 @@ async fn upsert_update_branch_not_gated() {
             tags: vec![],
             sources: vec!["lt:file:notes/c.md".into()],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();
@@ -310,6 +312,8 @@ async fn patch_not_gated() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .await
         .unwrap();

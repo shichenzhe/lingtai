@@ -505,6 +505,8 @@ mod tests {
             tags: vec!["fe".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

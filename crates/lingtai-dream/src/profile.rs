@@ -423,6 +423,8 @@ async fn profile_owner(
         tags: distilled.tags,
         sources: vec![source.clone()],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     };
     new.validate()
         .context("LLM profile proposal failed validation")?;

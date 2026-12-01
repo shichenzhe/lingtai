@@ -288,6 +288,8 @@ mod tests {
             modified_at: created_at.into(),
             last_accessed_at: last_accessed_at.map(Into::into),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 

@@ -70,6 +70,8 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str, status: MemoryStatus) -
         tags: vec![],
         sources: vec![],
         expires_at: None,
+        trigger_at: None,
+        fired_at: None,
     })
     .await
     .unwrap()

@@ -39,12 +39,14 @@ use crate::model::{
     ProposalKind, ProposalPatch, TranscriptRecord, is_proposal_memory, proposal_kind_of,
 };
 
-/// 建表 DDL（spec §5.1 原文）。注意：`idx_memories_ttl` 部分索引**不在**
-/// 本 DDL——R-M93-7（M93 T7b）把它挪进 [`migrate_v21`]：本 DDL 在 open 的
-/// 版本链/自愈判定之前无条件执行，部分索引的 `WHERE expires_at IS NOT
-/// NULL` 在列缺席时报 no such column，会把真·v20 旧库升级与 DBA DROP
-/// COLUMN 残态自愈都拦死在迁移链之前（T7 发现的 M85 真缺陷）。新建库由
-/// 迁移链 v21 步建索引（`user_version=0` 全链跑，列已由本 DDL 先建）。
+/// 建表 DDL（spec §5.1 原文）。注意：`idx_memories_ttl` / `idx_memories_due`
+/// 两个部分索引**不在**本 DDL——R-M93-7（M93 T7b）把前者挪进 [`migrate_v21`]：
+/// 本 DDL 在 open 的版本链/自愈判定之前无条件执行，部分索引的
+/// `WHERE expires_at IS NOT NULL` 在列缺席时报 no such column，会把真·v20
+/// 旧库升级与 DBA DROP COLUMN 残态自愈都拦死在迁移链之前（T7 发现的 M85
+/// 真缺陷）；M96（v24）的 `idx_memories_due` WHERE 同涉两新列，同理挪进
+/// [`migrate_v24`]。新建库由迁移链对应版本步建索引（`user_version=0`
+/// 全链跑，列已由本 DDL 先建）。
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS memories (
   id          TEXT PRIMARY KEY,
@@ -59,7 +61,9 @@ CREATE TABLE IF NOT EXISTS memories (
   created_at  TEXT NOT NULL,
   modified_at TEXT NOT NULL,
   last_accessed_at TEXT,
-  expires_at TEXT
+  expires_at TEXT,
+  trigger_at TEXT,
+  fired_at TEXT
 );
 CREATE TABLE IF NOT EXISTS memory_versions (
   id INTEGER PRIMARY KEY,
@@ -88,10 +92,12 @@ CREATE TABLE IF NOT EXISTS events (
 ";
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；M85 v21 起
-/// `expires_at` 列尾——所有 memories SELECT 统一经 [`MEMORY_COLS`] 单点
-/// 附带，与 transcripts 的 owner/purged_at 列尾惯例同族）。
+/// `expires_at` 列尾、M96 v24 起 `trigger_at`/`fired_at` 再列尾——所有
+/// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带，与 transcripts 的
+/// owner/purged_at 列尾惯例同族）。
 const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
-                           created_at, modified_at, last_accessed_at, expires_at";
+                           created_at, modified_at, last_accessed_at, expires_at, \
+                           trigger_at, fired_at";
 
 /// 当前 schema 版本（`PRAGMA user_version`）。v9 为 M16 的 PG 专属
 /// pg_search 索引（SQLite 跳号、`user_version` 不经过 9）；v10（M18，
@@ -139,7 +145,12 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// v24（M91 T2）**PG 专属**（pg_search 段 BM25 索引，v9 先例——SQLite
 /// 链不记 24，段 BM25 的 sqlite 形态恒走门面 tantivy
 /// [`crate::index::TranscriptIndexer`]，无库内索引面）。
-pub const SCHEMA_VERSION: i64 = 23;
+/// v24（M96，spec 2026-12-01 §二，prospective memory）memories 加
+/// `trigger_at TEXT` + `fired_at TEXT` 两列（到期触发——与 expires_at
+/// TTL 镜像语义）+ 部分索引 `idx_memories_due`，与 PG `migrate_v25`
+/// 语义等价（**双后端独立版本号**：PG 侧 24 已被 M91 T2 段 BM25 索引
+/// 占用，M83/M91 先例——sqlite v24 ≠ pg v24）。
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -637,6 +648,31 @@ fn migrate_v23(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
          transcript_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
     ))
     .context("create transcript_vec (vec0)")?;
+    Ok(())
+}
+
+/// v24 迁移（M96，spec 2026-12-01 §二，与 PG `migrate_v25` 语义等价）：
+/// memories 加 `trigger_at TEXT`（RFC3339 到期触发——与 expires_at
+/// 镜像：到点浮现 vs 到点消失）+ `fired_at TEXT`（触发记账，一次性
+/// 去重键）+ 部分索引 `idx_memories_due`（沿 v21 has_ttl 部分索引门
+/// 先例——只索引挂账未触发行）。幂等（column_exists/IF NOT EXISTS
+/// 守卫）、纯加列零回填、零行触变（零漂移）。与 v20/v21 同房式无须
+/// 事务包裹（ADD COLUMN 单语句原子；索引步恒在列步之后——列在场才
+/// CREATE，新建库 v0 全链跑时列已由 DDL 先建、ADD COLUMN 守卫空转）。
+fn migrate_v24(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "memories", "trigger_at")? {
+        conn.execute("ALTER TABLE memories ADD COLUMN trigger_at TEXT", [])
+            .context("add memories.trigger_at (v24)")?;
+    }
+    if !column_exists(conn, "memories", "fired_at")? {
+        conn.execute("ALTER TABLE memories ADD COLUMN fired_at TEXT", [])
+            .context("add memories.fired_at (v24)")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memories_due ON memories(trigger_at) \
+         WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
+    )
+    .context("create idx_memories_due (v24)")?;
     Ok(())
 }
 
@@ -1211,6 +1247,24 @@ impl SqliteStore {
             );
             migrate_v23(&conn, dims).context("self-heal recreate transcript_vec (v23)")?;
         }
+        if version < 24 {
+            // M96(spec 2026-12-01 §二):memories prospective 两列(纯加列
+            // 零回填;幂等守卫在 migrate_v24 内)
+            migrate_v24(&conn).context("migrate to v24 (memories.trigger_at/fired_at)")?;
+        } else if !column_exists(&conn, "memories", "trigger_at")?
+            || !column_exists(&conn, "memories", "fired_at")?
+        {
+            // M96 自愈(M10-TA4 教义,v21 TTL 列同房式):user_version=24
+            // 已记账但任一列缺失(DROP COLUMN 残态)→ info + 重放 v24
+            //(幂等守卫;列在部分索引 WHERE 里,须先 DROP INDEX 再 DROP
+            // COLUMN 才会到达本残态——v21 自愈同注意面)。纯结构自愈,
+            // 行数据不动。
+            tracing::info!(
+                "memories.trigger_at/fired_at 列缺失(user_version=24 已记账):\
+                 自愈补列,行数据不动(M96)"
+            );
+            migrate_v24(&conn).context("self-heal v24 (memories.trigger_at/fired_at)")?;
+        }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
         seed_monotonic_event_ulid_db(
@@ -1308,8 +1362,9 @@ impl SqliteStore {
         snapshot_old_version(&tx, id, actor, reason, &now)?;
         let n = tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
-             status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10 \
-             WHERE id = ?11 AND NOT (status = 'archived' AND ?6 != 'archived')",
+             status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10, \
+             trigger_at = ?11, fired_at = ?12 \
+             WHERE id = ?13 AND NOT (status = 'archived' AND ?6 != 'archived')",
             params![
                 m.type_.as_str(),
                 m.scope,
@@ -1321,6 +1376,8 @@ impl SqliteStore {
                 serde_json::to_string(&m.sources)?,
                 now,
                 m.expires_at,
+                m.trigger_at,
+                m.fired_at,
                 id
             ],
         )?;
@@ -1866,6 +1923,8 @@ impl SqliteStore {
             tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
             sources: vec![edit_ptr],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -1923,6 +1982,8 @@ impl SqliteStore {
             tags: vec![],
             sources: vec![dep_ptr],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         proposal.validate()?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -6764,8 +6825,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
     let now = now_rfc3339();
     conn.execute(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-         sources, created_at, modified_at, last_accessed_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)",
+         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14)",
         params![
             id,
             m.type_.as_str(),
@@ -6779,6 +6840,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
             now,
             now,
             m.expires_at,
+            m.trigger_at,
+            m.fired_at,
         ],
     )?;
     Ok(Memory {
@@ -6795,6 +6858,8 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
         modified_at: now,
         last_accessed_at: None,
         expires_at: m.expires_at.clone(),
+        trigger_at: m.trigger_at.clone(),
+        fired_at: m.fired_at.clone(),
     })
 }
 
@@ -7042,6 +7107,11 @@ pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         expires_at: None,
+        // M96：快照 JSON 沿 M85 形态只携 12 键（expires_at 同款不随快照
+        // 走）——trigger/fired 是「活」状态非版本化内容，rollback 不还原
+        // （触发周期随回滚归零，与 TTL 位随回滚归永续同口径）。
+        trigger_at: None,
+        fired_at: None,
     })
 }
 
@@ -7067,6 +7137,8 @@ fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         modified_at: r.get(10)?,
         last_accessed_at: r.get(11)?,
         expires_at: r.get(12)?,
+        trigger_at: r.get(13)?,
+        fired_at: r.get(14)?,
     })
 }
 
@@ -7178,6 +7250,8 @@ mod tests {
             tags: vec!["proj".into()],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         }
     }
 
@@ -7277,9 +7351,9 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        // 链终值随 SCHEMA_VERSION 滚动（M91 v23 起 = 23——v20 库直升链尾，
+        // 链终值随 SCHEMA_VERSION 滚动（M96 v24 起 = 24——v20 库直升链尾，
         // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
-        assert_eq!(ver, 23, "重开升到链尾（M91 起 v23）");
+        assert_eq!(ver, 24, "重开升到链尾（M96 起 v24）");
         let all = s2
             .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .unwrap();
@@ -7480,6 +7554,38 @@ mod tests {
         assert_eq!(idx_count(&s2), 1, "满版本库重开索引仍在场（零漂移）");
     }
 
+    /// v24 迁移（M96，spec §二）：memories 加 trigger_at/fired_at 两列
+    /// （prospective 到期触发——与 expires_at TTL 镜像语义：到点浮现 vs
+    /// 到点消失）+ 部分索引 idx_memories_due（只索引挂账未触发行）。
+    /// 旧行两字段 NULL（零回填零漂移）；幂等守卫。
+    #[test]
+    fn migrate_v24_adds_prospective_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+        // 先落一行「旧形态」记忆——列在场性 + 旧行零回填同验
+        store.add_memory(&nm("v24 迁移断言前的旧行")).unwrap();
+        let conn = store.inner.conn.lock().unwrap();
+        // 两列在场且旧行 NULL
+        let (t, f): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT trigger_at, fired_at FROM memories LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((t, f), (None, None), "旧行两字段 NULL（零回填）");
+        // 部分索引在场（trigger_at 非空且未触发行才进索引）
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' \
+                 AND name='idx_memories_due'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "部分索引 idx_memories_due 必须在场");
+    }
+
     /// M86（A6/A3）：v21 形态旧库升 v22 迁移路径——transcripts.untrusted
     /// 列与 conflicts 表出现、版本推进 22、存量行 untrusted=0（零回填
     /// 零漂移）、conflicts 的 kind/status CHECK 枚举兜库级。
@@ -7506,7 +7612,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 23, "重开升到链尾（v22 + v23 均套用）");
+        assert_eq!(ver, 24, "重开升到链尾（v22 + v23 + v24 均套用）");
         // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
         let (flag,): (i64,) = conn
             .query_row("SELECT untrusted FROM transcripts", [], |r| {
@@ -7577,7 +7683,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 23, "自愈不动版本账");
+        assert_eq!(ver, 24, "自愈不动版本账");
         assert!(
             column_exists(&conn, "transcripts", "untrusted").unwrap(),
             "自愈补回 untrusted 列"
@@ -11699,6 +11805,8 @@ mod tests {
             modified_at: "2026-03-02T00:00:00.000000002Z".into(),
             last_accessed_at: Some("2026-03-03T00:00:00.000000003Z".into()),
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         };
         let got = parse_snapshot_full(&memory_snapshot_json(&m).unwrap()).unwrap();
         assert_eq!(got, m, "12 键全行往返");
@@ -11750,6 +11858,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .unwrap();
         s.add_memory(&nm("episodic one")).unwrap();
@@ -13308,6 +13418,8 @@ mod tests {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            trigger_at: None,
+            fired_at: None,
         })
         .unwrap()
     }
@@ -13328,6 +13440,8 @@ mod tests {
                 tags: vec!["a".into()],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .unwrap();
         let p = st
@@ -13372,6 +13486,8 @@ mod tests {
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .unwrap();
         assert!(
@@ -13483,6 +13599,8 @@ mod tests {
                 tags: vec!["old".into()],
                 sources: vec!["lt:file:x.md".into()],
                 expires_at: None,
+                trigger_at: None,
+                fired_at: None,
             })
             .unwrap();
         let p = st
