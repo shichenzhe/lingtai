@@ -269,6 +269,12 @@ ul.lt-list { margin: 0; padding-left: 18px; display: flex; flex-direction: colum
 .lt-stat .value { font-size: 30px; font-weight: 600; line-height: 1.15;
   color: var(--ant-text); font-variant-numeric: tabular-nums; }
 .lt-stat .sub { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
+/* 搜索命中行 */
+.lt-hit { padding: 12px 4px; border-bottom: 1px solid var(--ant-split); }
+.lt-hit:last-child { border-bottom: none; }
+.lt-hit .hit-head { display: flex; align-items: center; gap: 8px; }
+.lt-hit .hit-head .title { font-weight: 500; }
+.lt-hit .hit-body { margin-top: 6px; color: var(--ant-text-2); font-size: 13.5px; line-height: 1.6; }
 
 /* ---------- Tabs（AntD 下条式） ---------- */
 .lt-tabs { display: flex; gap: 32px; border-bottom: 1px solid var(--ant-split); margin-bottom: 16px; }

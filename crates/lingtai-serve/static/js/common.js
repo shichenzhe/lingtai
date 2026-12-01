@@ -121,7 +121,7 @@ export function alertHost() {
 
 const MENU = [
   ["group", "工作台"],
-  ["/", "search", "搜索"],
+  ["/app/search", "search", "搜索"],
   ["/app/memories", "db", "记忆"],
   ["/app/transcripts", "chat", "会话"],
   ["/app/review", "review", "审核队列"],
