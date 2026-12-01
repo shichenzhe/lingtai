@@ -7370,7 +7370,7 @@ mod tests {
             .unwrap();
         // 链终值随 SCHEMA_VERSION 滚动（M91 v23 起 = 23——v20 库直升链尾，
         // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
-        assert_eq!(ver, 23, "重开升到链尾（M91 起 v23）");
+        assert_eq!(ver, 24, "重开升到链尾（M91 起 v23；2026-12-01 起 v24）");
         let all = s2
             .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
             .unwrap();
@@ -7597,7 +7597,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 23, "重开升到链尾（v22 + v23 均套用）");
+        assert_eq!(ver, 24, "重开升到链尾（v22 + v23 + v24 均套用）");
         // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
         let (flag,): (i64,) = conn
             .query_row("SELECT untrusted FROM transcripts", [], |r| {
@@ -7668,7 +7668,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 23, "自愈不动版本账");
+        assert_eq!(ver, 24, "自愈不动版本账");
         assert!(
             column_exists(&conn, "transcripts", "untrusted").unwrap(),
             "自愈补回 untrusted 列"
