@@ -304,3 +304,44 @@ async fn conflicts_ui_resolve_flow() {
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+/// kinds 混合归一（2026-12-01 第三批）：复选框族（重复 kinds 参数）+
+/// 精确文本框（逗号分隔）两源 → 去重保序落库。
+#[tokio::test]
+async fn webhooks_ui_kinds_checkbox_and_text_merge() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // 两复选（dream.* / user.*）+ 文本（memories.approved,dream.* 重复）→
+    // dream.* 只留一份，保序：复选在前文本在后
+    let resp = req(
+        &app,
+        "POST",
+        "/ui/webhooks",
+        &[hdr(BOOTSTRAP), form_hdr()],
+        "url=https%3A%2F%2Fmerge.invalid%2Fhook&kinds=dream.*&kinds=user.*&kinds=memories.approved%2Cdream.*&secret=",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows = lt.store.list_webhooks().await.unwrap();
+    assert_eq!(rows.len(), 1, "恰一条订阅");
+    assert_eq!(
+        rows[0].kinds,
+        vec![
+            "dream.*".to_string(),
+            "user.*".to_string(),
+            "memories.approved".to_string()
+        ],
+        "混合归一去重保序：{:?}",
+        rows[0].kinds
+    );
+
+    // 建订阅表单渲染面：族复选框组在场（中文主位标签）
+    let resp = req(&app, "GET", "/webhooks", &[hdr(BOOTSTRAP)], "").await;
+    let page = body_string(resp).await;
+    assert!(
+        page.contains("type=\"checkbox\" name=\"kinds\" value=\"dream.*\""),
+        "族复选框在场：{page}"
+    );
+    assert!(page.contains("提炼管道（dream.*）"), "中文主位标签");
+}

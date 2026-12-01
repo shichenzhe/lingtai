@@ -551,13 +551,23 @@ body.page-stats nav.top a[href='/stats'],
 body.page-acl nav.top a[href='/acl'],
 body.page-users nav.top a[href='/users'],
 body.page-tokens nav.top a[href='/users'],
-body.page-project-team nav.top a[href='/project-team'],
 body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
 /* 记忆浏览页：三层视图胶囊切换 + 筛选表单 + 分页条 */
 .views { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 1rem; font-size: .875rem; }
 .views a { color: var(--fg-muted); text-decoration: none; padding: .28rem .75rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-raised); }
 .views a:hover { color: var(--fg); background: var(--bg-inset); }
 .views a.cur { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+/* 团队·项目合并页：左栏团队清单（raised 卡片 + 纵列链接）+ 右面板 Tab 条 */
+.team-layout { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+.team-side { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); padding: .45rem; box-shadow: var(--shadow); }
+.team-side h2 { margin: .3rem .5rem .5rem; font-size: .8rem; color: var(--fg-muted); text-transform: none; letter-spacing: .05em; }
+.team-side a { display: block; padding: .35rem .6rem; border-radius: var(--radius-s); color: var(--fg-muted); text-decoration: none; font-size: .9rem; overflow-wrap: anywhere; }
+.team-side a:hover { color: var(--fg); background: var(--bg-inset); }
+.team-side a.cur { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.tabbar { display: flex; gap: .25rem; border-block-end: 1px solid var(--border); margin: 0 0 1.1rem; }
+.tabbar a { padding: .45rem 1rem; color: var(--fg-muted); text-decoration: none; border-block-end: 2px solid transparent; font-size: .925rem; }
+.tabbar a:hover { color: var(--fg); }
+.tabbar a.cur { color: var(--accent); border-block-end-color: var(--accent); font-weight: 600; }
 form.browse-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 0 0 1.25rem; }
 form.browse-filter label { display: inline-flex; align-items: center; gap: .35rem; font-size: .875rem; color: var(--fg-muted); }
 form.browse-filter button { padding: .35rem .75rem; }
@@ -615,6 +625,7 @@ svg .nodes g:hover rect { stroke: var(--accent); }
   main, main.wide { max-width: none; }
   nav.top { padding: .5rem .75rem; }
   nav.top .admin { margin-inline-start: 0; border-inline-start: 0; padding-inline-start: 0; }
+  .team-layout { grid-template-columns: minmax(0, 1fr); }
 }
 </style>
 </head>

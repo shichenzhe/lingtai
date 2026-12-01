@@ -963,8 +963,9 @@ async fn teams_ui_non_super_forbidden_all_four_routes() {
     assert_eq!(v.as_array().unwrap().len(), 0, "403 不落行");
 }
 
-/// 断言面 2：超管 GET /teams → 200 含成员表（team_members）+ 档位表 +
-/// 三 form（三 action 与字段名在位）。
+/// 断言面 2：超管 GET /teams（合并页）→ 成员 Tab：成员表 + set 表单 +
+/// 行内移除；项目 Tab（?tab=projects&team=…）：档位表 + meta 表单 +
+/// 归属映射表单 + 行内删除。
 #[tokio::test]
 async fn teams_ui_super_page_tables_and_three_forms() {
     let dir = DataDir::new();
@@ -978,15 +979,21 @@ async fn teams_ui_super_page_tables_and_three_forms() {
         .await
         .unwrap();
 
+    // 成员 Tab（缺省）：侧栏团队清单 + 成员表 + 添加表单 + 行内移除
     let resp = cookie_get(&app, BOOTSTRAP, "/teams").await;
     assert_eq!(resp.status(), StatusCode::OK, "超管 GET /teams 应 200");
     let html = body_string(resp).await;
-    // 成员表：段标题 + 表头 + 行回显（DAO 行已 trim 形态原样呈现）
+    // 侧栏：team:eng 在列（三源之一的档位行涌现）
+    assert!(
+        html.contains("class=\"team-side\"") && html.contains(">team:eng</a>"),
+        "左栏团队清单在位：{html}"
+    );
+    // 成员表：段标题 + 表头 + 行回显
     assert!(html.contains("team_members"), "成员表段在位：{html}");
     assert!(
-        html.contains("<th>team</th>")
-            && html.contains("<th>user</th>")
-            && html.contains("<th>role</th>"),
+        html.contains("<th>团队</th>")
+            && html.contains("<th>用户</th>")
+            && html.contains("<th>角色</th>"),
         "成员表三列骨架：{html}"
     );
     assert!(
@@ -995,30 +1002,44 @@ async fn teams_ui_super_page_tables_and_three_forms() {
             && html.contains("writer"),
         "成员行回显：{html}"
     );
-    // 档位表：表头 + 行回显
-    assert!(
-        html.contains("<th>scope</th>") && html.contains("<th>visibility</th>"),
-        "档位表骨架：{html}"
-    );
-    assert!(html.contains("private"), "档位行回显");
-    // 三 form：action + 字段名
+    // 添加成员表单 + 用户名 datalist（值域明确降难）
     assert!(
         html.contains("action=\"/ui/teams/set\""),
         "set 成员表单在位"
     );
     assert!(
-        html.contains("action=\"/ui/teams/delete\""),
-        "delete 成员表单在位"
-    );
-    assert!(html.contains("action=\"/ui/teams/meta\""), "设档位表单在位");
-    assert!(
         html.contains("name=\"team\"")
             && html.contains("name=\"user\"")
             && html.contains("name=\"role\"")
-            && html.contains("name=\"scope\"")
-            && html.contains("name=\"visibility\""),
-        "三 form 字段在位：{html}"
+            && html.contains("list=\"dl-users\"")
+            && html.contains("list=\"dl-teams\""),
+        "成员表单字段与 datalist 在位：{html}"
     );
+    // 行内移除（成员行的删除走行内表单，不再是独立表单）
+    assert!(
+        html.contains("action=\"/ui/teams/delete\""),
+        "行内移除表单在位"
+    );
+
+    // 项目 Tab：档位表 + meta 表单 + 归属映射表单
+    let resp = cookie_get(&app, BOOTSTRAP, "/teams?tab=projects&team=team%3Aeng").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("<th>范围</th>") && html.contains("<th>可见性</th>"),
+        "档位表骨架：{html}"
+    );
+    assert!(html.contains("private"), "档位行回显");
+    assert!(
+        html.contains("action=\"/ui/teams/meta\""),
+        "设档位表单在位（项目 Tab）"
+    );
+    assert!(
+        html.contains("action=\"/project-team/set\""),
+        "归属映射表单在位（项目 Tab）"
+    );
+    assert!(html.contains("name=\"scope\"") && html.contains("name=\"visibility\""));
+    assert!(html.contains("project_team"), "归属段标题在位：{html}");
 }
 
 /// 断言面 3：POST /ui/teams/set → 303 回跳 /teams 且成员落地；再 set 改角色
@@ -1030,7 +1051,7 @@ async fn teams_ui_set_member_prg_persist_audit_and_delete() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
-    // set：303 PRG 回 /teams
+    // set：303 PRG 回合并页成员 Tab（携带目标团队）
     let resp = form_post(
         &app,
         BOOTSTRAP,
@@ -1043,7 +1064,7 @@ async fn teams_ui_set_member_prg_persist_audit_and_delete() {
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/teams")
+        Some("/teams?team=team%3Aeng&tab=members")
     );
 
     // 成员落地（REST 面回读）
@@ -1120,7 +1141,7 @@ async fn teams_ui_set_member_prg_persist_audit_and_delete() {
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/teams")
+        Some("/teams?team=team%3Aeng&tab=members")
     );
     let resp = bearer(&app, BOOTSTRAP, "GET", "/api/teams/team:eng/members", "").await;
     let v = json_body(resp).await;
@@ -1192,13 +1213,13 @@ async fn teams_ui_meta_ceiling_409_render_no_write_then_legal_303() {
     assert_eq!(
         resp.status(),
         StatusCode::SEE_OTHER,
-        "合法设档 PRG：303 回 /teams"
+        "合法设档 PRG：303 回项目 Tab"
     );
     assert_eq!(
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/teams")
+        Some("/teams?tab=projects")
     );
     let resp = bearer(&app, BOOTSTRAP, "GET", "/api/scope-meta", "").await;
     let v = json_body(resp).await;
@@ -1290,7 +1311,7 @@ async fn ui_project_team_set_ceiling_bypass_closed() {
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/project-team")
+        Some("/teams?tab=projects&team=team%3Aeng")
     );
     let resp = bearer(&app, BOOTSTRAP, "GET", "/api/project-team", "").await;
     let v = json_body(resp).await;

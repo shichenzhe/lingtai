@@ -350,21 +350,21 @@ async fn memories_page(
         type_val,
         "全部类型",
         &[
-            ("episodic", "episodic"),
-            ("semantic", "semantic"),
-            ("procedural", "procedural"),
-            ("feedback", "feedback"),
-            ("user", "user"),
+            ("episodic", "情景（episodic）"),
+            ("semantic", "语义（semantic）"),
+            ("procedural", "程序性（procedural）"),
+            ("feedback", "反馈（feedback）"),
+            ("user", "用户画像（user）"),
         ],
     );
     let status_opts = opts(
         status_val,
         "全部状态",
         &[
-            ("active", "active"),
-            ("pending", "pending"),
-            ("conflict", "conflict"),
-            ("archived", "archived"),
+            ("active", "在场（active）"),
+            ("pending", "待审（pending）"),
+            ("conflict", "矛盾（conflict）"),
+            ("archived", "归档（archived）"),
         ],
     );
     let hidden_ns = if view_sel.0.is_empty() {
@@ -387,8 +387,8 @@ async fn memories_page(
         String::from("<p class=\"meta\">该视图暂无记忆。</p>")
     } else {
         let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>标题</th><th>type</th><th>scope</th>\
-             <th>status</th><th>modified_at</th></tr>\n",
+            "<table class=\"fields\">\n<tr><th>标题</th><th>类型</th><th>范围</th>\
+             <th>状态</th><th>修改时间</th></tr>\n",
         );
         for m in rows {
             let label = m
@@ -541,14 +541,14 @@ fn ui_transcript_body(
     format!(
         "<h1>会话原文</h1>\n{banner}\
          <table class=\"fields\">\n\
-         <tr><th>id</th><td><code>{}</code></td></tr>\n\
-         <tr><th>status</th><td>{}</td></tr>\n\
-         <tr><th>owner</th><td>{}</td></tr>\n\
-         <tr><th>machine</th><td>{}</td></tr>\n\
-         <tr><th>project</th><td>{}</td></tr>\n\
-         <tr><th>session_id</th><td><code>{}</code></td></tr>\n\
-         <tr><th>agent</th><td>{}</td></tr>\n\
-         <tr><th>at</th><td>{}</td></tr>\n\
+         <tr><th>行号</th><td><code>{}</code></td></tr>\n\
+         <tr><th>状态</th><td>{}</td></tr>\n\
+         <tr><th>所有者</th><td>{}</td></tr>\n\
+         <tr><th>机器</th><td>{}</td></tr>\n\
+         <tr><th>项目</th><td>{}</td></tr>\n\
+         <tr><th>会话</th><td><code>{}</code></td></tr>\n\
+         <tr><th>代理</th><td>{}</td></tr>\n\
+         <tr><th>时间</th><td>{}</td></tr>\n\
          </table>\n{content_html}{trunc_meta}\
          <p><a href=\"/\">← 返回搜索</a></p>",
         html_escape(&row.id),
@@ -747,10 +747,10 @@ async fn handoffs_page(
     let status_opts = {
         let mut out = String::from("<option value=\"\">全部状态</option>");
         for (v, name) in [
-            ("pending", "pending"),
-            ("accepted", "accepted"),
-            ("done", "done"),
-            ("cancelled", "cancelled"),
+            ("pending", "待接（pending）"),
+            ("accepted", "已接（accepted）"),
+            ("done", "完成（done）"),
+            ("cancelled", "已撤（cancelled）"),
         ] {
             let selected = if p.status.as_deref() == Some(v) {
                 " selected"
@@ -795,8 +795,8 @@ async fn handoffs_page(
         String::from("<p class=\"meta\">暂无交接单。</p>")
     } else {
         let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>单号</th><th>from</th><th>to</th>\
-             <th>status</th><th>created_at</th><th>closed_at</th></tr>\n",
+            "<table class=\"fields\">\n<tr><th>单号</th><th>发起人</th><th>受赠人</th>\
+             <th>状态</th><th>创建时间</th><th>关闭时间</th></tr>\n",
         );
         for h in &rows {
             t.push_str(&format!(
@@ -884,7 +884,7 @@ fn ui_handoff_actions(me: &str, is_super: bool, h: &HandoffRecord) -> String {
             if h.from_user == me || is_super {
                 out.push_str(&format!(
                     "<form class=\"inline\" method=\"post\" action=\"/ui/handoffs/{}/redirect\">\
-                     <input type=\"text\" name=\"to_user\" placeholder=\"改派给（username）\" required> \
+                     <input type=\"text\" name=\"to_user\" list=\"dl-users\" placeholder=\"改派给（username）\" required> \
                      <button type=\"submit\">改派（redirect）</button></form> ",
                     urlencode(&h.id)
                 ));
@@ -906,7 +906,7 @@ fn ui_handoff_actions(me: &str, is_super: bool, h: &HandoffRecord) -> String {
             if is_super {
                 out.push_str(&format!(
                     "<form class=\"inline\" method=\"post\" action=\"/ui/handoffs/{}/redirect\">\
-                     <input type=\"text\" name=\"to_user\" placeholder=\"改派给（username）\" required> \
+                     <input type=\"text\" name=\"to_user\" list=\"dl-users\" placeholder=\"改派给（username）\" required> \
                      <button type=\"submit\">改派（redirect）</button></form>",
                     urlencode(&h.id)
                 ));
@@ -963,17 +963,29 @@ async fn handoff_page(
         .as_deref()
         .map(html_escape)
         .unwrap_or_else(|| "—".to_string());
+    // 改派受赠人 datalist（users 表清单——值域明确的自由输入降难）
+    let users_dl = match st.lt.store.list_users().await {
+        Ok(users) => format!(
+            "<datalist id=\"dl-users\">{}</datalist>",
+            users
+                .iter()
+                .map(|u| format!("<option value=\"{}\">", html_escape(&u.username)))
+                .collect::<String>()
+        ),
+        // 只读降级面：读不到用户清单不拦详情页（datalist 是纯增强）
+        Err(_) => String::new(),
+    };
     let body = format!(
         "<h1>交接单 {}</h1>\n{declined_banner}\
          <table class=\"fields\">\n\
-         <tr><th>id</th><td><code>{}</code></td></tr>\n\
-         <tr><th>status</th><td>{}</td></tr>\n\
-         <tr><th>from</th><td>{} @ {}（{}）</td></tr>\n\
-         <tr><th>to</th><td>{} @ {}（{}）</td></tr>\n\
-         <tr><th>parent</th><td>{}</td></tr>\n\
-         <tr><th>created_at</th><td>{}</td></tr>\n\
-         <tr><th>accepted_at</th><td>{}</td></tr>\n\
-         <tr><th>closed_at</th><td>{closed_cell}</td></tr>\n\
+         <tr><th>单号</th><td><code>{}</code></td></tr>\n\
+         <tr><th>状态</th><td>{}</td></tr>\n\
+         <tr><th>发起人</th><td>{} @ {}（{}）</td></tr>\n\
+         <tr><th>受赠人</th><td>{} @ {}（{}）</td></tr>\n\
+         <tr><th>父单</th><td>{}</td></tr>\n\
+         <tr><th>创建时间</th><td>{}</td></tr>\n\
+         <tr><th>接受时间</th><td>{}</td></tr>\n\
+         <tr><th>关闭时间</th><td>{closed_cell}</td></tr>\n\
          </table>\n{}{}{}{}{}",
         html_escape(&truncate_chars(&h.id, 16)),
         html_escape(&h.id),
@@ -999,6 +1011,7 @@ async fn handoff_page(
         ui_handoff_json_section("session_refs", &h.session_refs),
         ui_handoff_actions(&me, is_super, &h),
     );
+    let body = format!("{body}{users_dl}");
     Html(page_named(
         "交接单详情 · 灵台",
         "handoffs",
@@ -1282,8 +1295,8 @@ async fn render_webhooks_page(
         String::from("<p class=\"meta\">暂无订阅。</p>")
     } else {
         let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>url</th><th>kinds</th><th>enabled</th>\
-             <th>secret</th><th>cursor</th><th>created_at</th><th>操作</th></tr>\n",
+            "<table class=\"fields\">\n<tr><th>接收端点</th><th>事件过滤</th><th>启用</th>\
+             <th>签名密钥</th><th>投递游标</th><th>创建时间</th><th>操作</th></tr>\n",
         );
         for w in rows {
             let toggle_label = if w.enabled { "停用" } else { "启用" };
@@ -1316,9 +1329,26 @@ async fn render_webhooks_page(
          <form class=\"edit\" method=\"post\" action=\"/ui/webhooks\">\n\
          <label>接收端点（http/https）\n\
          <input type=\"text\" name=\"url\" placeholder=\"https://example.invalid/hook\" required></label>\n\
-         <label>kinds 过滤（逗号分隔，空 = 全部；支持 prefix.* 通配）\n\
-         <input type=\"text\" name=\"kinds\" placeholder=\"memories.approved,dream.*\"></label>\n\
-         <label>secret（可空 = 服务端生成 32 字节 CSPRNG hex；显式给须 ≥16 字符）\n\
+         <fieldset style=\"border:0;padding:0;margin:0\">\n\
+         <legend style=\"font-size:.875rem;color:var(--fg-muted)\">事件过滤（族通配，可多选；不选 = 全部事件）</legend>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"memories.*\">记忆入库/失效（memories.*）</label>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"memory.*\">编辑/弃用/反馈（memory.*）</label>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"dream.*\">提炼管道（dream.*）</label>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"handoff.*\">交接单（handoff.*）</label>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"conflicts.*\">矛盾审计（conflicts.*）</label>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"user.*\">账号治理（user.*）</label>\n\
+         <label style=\"display:inline-flex;align-items:center;gap:.3rem;margin:.15rem .9rem .15rem 0;font-size:.875rem\">\n\
+         <input type=\"checkbox\" name=\"kinds\" value=\"team.*\">团队/归属/档位（team.*）</label>\n\
+         </fieldset>\n\
+         <label>精确 kind 补充（可空，逗号分隔——族复选之外的细粒度如 memories.approved）\n\
+         <input type=\"text\" name=\"kinds\" placeholder=\"memories.approved\"></label>\n\
+         <label>签名密钥（可空 = 服务端生成 32 字节 CSPRNG hex；显式给须 ≥16 字符）\n\
          <input type=\"text\" name=\"secret\" placeholder=\"留空自动生成\"></label>\n\
          <button type=\"submit\" class=\"primary\">创建订阅</button>\n\
          </form>\n\
@@ -1342,30 +1372,52 @@ async fn webhooks_rows(st: &Arc<AppState>) -> Vec<lingtai_core::backend::Webhook
 }
 
 /// POST /ui/webhooks：创建订阅（url 校验 + secret 规则照搬 REST create；
-/// secret 全量一次性在结果页显示——不走 303，R-M64-4）。
+/// secret 全量一次性在结果页显示——不走 303，R-M64-4）。表单经
+/// [`axum::extract::RawForm`] 手工解析：kinds 是**复选框族（重复键）+
+/// 精确文本框（逗号分隔）**两源混合——`serde_urlencoded` 不支持重复键
+/// 聚合 Vec，RawForm + `form_urlencoded` 逐对解析天然支持。
 async fn ui_webhook_create(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     headers: axum::http::HeaderMap,
-    Form(f): Form<UiWebhookCreateForm>,
+    raw: axum::extract::RawForm,
 ) -> Response {
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
-    let url = match validate_webhook_url(&f.url) {
+    let pairs: Vec<(String, String)> = form_urlencoded::parse(&raw.0)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let first = |name: &str| -> Option<String> {
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let url = first("url").unwrap_or_default();
+    let url = match validate_webhook_url(&url) {
         Ok(u) => u,
         Err(msg) => return ui_handoff_bad_request(&msg),
     };
-    let kinds: Vec<String> = f
-        .kinds
-        .as_deref()
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    let secret = match f.secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // kinds 混合归一：复选框族（重复 kinds 键）+ 精确文本框（逗号分隔）
+    // 拼接后统一拆分去空，再按值去重保序（复选在前、文本在后）
+    let kinds: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        pairs
+            .iter()
+            .filter(|(k, _)| k == "kinds")
+            .flat_map(|(_, v)| v.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| seen.insert((*s).to_string()))
+            .map(String::from)
+            .collect()
+    };
+    let secret = first("secret").and_then(|s| {
+        let t = s.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    });
+    let secret = match secret.as_deref() {
         Some(s) => {
             if s.chars().count() < 16 {
                 return ui_handoff_bad_request(
@@ -1396,16 +1448,6 @@ async fn ui_webhook_create(
     // 创建结果页一次性形态（沿 users token 先例：不走 303，secret 仅此
     // 一屏可见）
     render_webhooks_page(&rows, Some(banner), auth.as_deref()).await
-}
-
-/// 建订阅表单形态：url + kinds（逗号分隔）+ secret（可空=服务端生成）。
-#[derive(Deserialize)]
-struct UiWebhookCreateForm {
-    url: String,
-    #[serde(default)]
-    kinds: Option<String>,
-    #[serde(default)]
-    secret: Option<String>,
 }
 
 /// POST /ui/webhooks/{id}/toggle：enabled 翻转（PATCH update 的 UI 形态）；
@@ -1652,19 +1694,37 @@ async fn transcripts_page(
     let has_next = rows.len() > TRANSCRIPTS_PAGE_LIMIT as usize;
     rows.truncate(TRANSCRIPTS_PAGE_LIMIT as usize);
 
+    // 检索表单（owner 下拉仅超管/信任态显示——普通用户被硬门强制本人，
+    // 无输入意义；值域 = users 表清单，bounded）
     let is_all_scope = guard.scope_view().is_none();
     let mut fields = String::new();
     if is_all_scope {
+        let users = match st.lt.store.list_users().await {
+            Ok(u) => u,
+            Err(e) => return crate::api::error_response(e),
+        };
+        let mut owner_opts = String::from("<option value=\"\">全部用户</option>");
+        for u in &users {
+            let selected = if p.owner.as_deref() == Some(u.username.as_str()) {
+                " selected"
+            } else {
+                ""
+            };
+            owner_opts.push_str(&format!(
+                "<option value=\"{}\"{selected}>{}</option>",
+                html_escape(&u.username),
+                html_escape(&u.username)
+            ));
+        }
         fields.push_str(&format!(
-            "<label>owner <input type=\"text\" name=\"owner\" value=\"{}\" placeholder=\"全部用户\"></label>\n",
-            html_escape(p.owner.as_deref().unwrap_or(""))
+            "<label>所有者 <select name=\"owner\">{owner_opts}</select></label>\n"
         ));
     }
     for (name, label, val, ph) in [
         ("q", "检索", p.q.as_deref(), "全文子串…"),
-        ("machine", "machine", p.machine.as_deref(), ""),
-        ("session_id", "session", p.session_id.as_deref(), ""),
-        ("project", "project", p.project.as_deref(), ""),
+        ("machine", "机器", p.machine.as_deref(), ""),
+        ("session_id", "会话", p.session_id.as_deref(), ""),
+        ("project", "项目", p.project.as_deref(), ""),
     ] {
         fields.push_str(&format!(
             "<label>{label} <input type=\"text\" name=\"{name}\" value=\"{}\" placeholder=\"{ph}\"></label>\n",
@@ -1680,8 +1740,8 @@ async fn transcripts_page(
         String::from("<p class=\"meta\">无会话记录。</p>")
     } else {
         let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>at</th><th>owner</th><th>machine</th>\
-             <th>session</th><th>agent</th><th>摘要</th></tr>\n",
+            "<table class=\"fields\">\n<tr><th>时间</th><th>所有者</th><th>机器</th>\
+             <th>会话</th><th>代理</th><th>摘要</th></tr>\n",
         );
         for r in &rows {
             let mark = if r.untrusted { " ⚠外部" } else { "" };
@@ -1818,7 +1878,7 @@ async fn entities_page(
                     "未找到 · 灵台",
                     "graph",
                     &format!(
-                        "<h1>未找到该实体</h1>\n<p>scope <code>{}</code> 下无实体 \
+                        "<h1>未找到该实体</h1>\n<p>范围 <code>{}</code> 下无实体 \
                          <code>{}</code>（canonical 与别名均未命中）。</p>\n\
                          <p><a href=\"/graph/entities?scope={}\">← 返回清单</a></p>",
                         html_escape(&scope),
@@ -1838,7 +1898,7 @@ async fn entities_page(
         urlencode(seed)
     );
     let mut nodes_t = String::from(
-        "<table class=\"fields\">\n<tr><th>实体</th><th>type</th><th>度数</th></tr>\n",
+        "<table class=\"fields\">\n<tr><th>实体</th><th>类型</th><th>度数</th></tr>\n",
     );
     for n in &sub.nodes {
         let is_seed = n.name == seed;
@@ -1853,7 +1913,7 @@ async fn entities_page(
     }
     nodes_t.push_str("</table>");
     let mut edges_t = String::from(
-        "<table class=\"fields\">\n<tr><th>src</th><th>predicate</th><th>dst</th>\
+        "<table class=\"fields\">\n<tr><th>源实体</th><th>关系谓词</th><th>目标实体</th>\
          <th>溯源记忆</th></tr>\n",
     );
     for e in &sub.edges {
@@ -1882,7 +1942,7 @@ async fn entities_page(
     let other = if hops == 1 { 2 } else { 1 };
     let body = format!(
         "<h1>实体邻域</h1>\n\
-         <p class=\"meta\">seed <code>{}</code> · scope <code>{}</code> · \
+         <p class=\"meta\">种子 <code>{}</code> · 范围 <code>{}</code> · \
          <a href=\"{seed_url}&hops={other}\">{other} 跳</a> · \
          <a href=\"/graph/entities?scope={}\">← 返回清单</a></p>\n\
          <h2>节点（{hops} 跳）</h2>\n{nodes_t}\n\
@@ -1911,7 +1971,7 @@ async fn entities_list_page(
         String::from("<p class=\"meta\">该 scope 暂无实体（dream entity pass 抽取产出）。</p>")
     } else {
         let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>实体名</th><th>type</th><th>created_at</th></tr>\n",
+            "<table class=\"fields\">\n<tr><th>实体名</th><th>类型</th><th>创建时间</th></tr>\n",
         );
         for e in &entities {
             let seed_url = format!(
@@ -1956,13 +2016,13 @@ async fn entities_list_page(
     scope_views.push_str("</div>");
     let scope_form = format!(
         "<form class=\"browse-filter\" method=\"get\" action=\"/graph/entities\">\n\
-         <label>scope <input type=\"text\" name=\"scope\" value=\"{}\" placeholder=\"personal:default\"></label>\n\
+         <label>范围 <input type=\"text\" name=\"scope\" value=\"{}\" placeholder=\"personal:default\"></label>\n\
          <button type=\"submit\" class=\"primary\">切换</button></form>",
         html_escape(scope)
     );
     let body = format!(
         "<h1>实体清单</h1>\n{scope_views}\n{scope_form}\n\
-         <p class=\"meta\">scope <code>{}</code> · {} 个实体（dream entity pass 抽取；\
+         <p class=\"meta\">范围 <code>{}</code> · {} 个实体（dream entity pass 抽取；\
          点击实体查看邻域与有向关系）。</p>\n{list_html}\n",
         html_escape(scope),
         entities.len()
@@ -2084,13 +2144,23 @@ body.page-stats nav.top a[href='/stats'],
 body.page-acl nav.top a[href='/acl'],
 body.page-users nav.top a[href='/users'],
 body.page-tokens nav.top a[href='/users'],
-body.page-project-team nav.top a[href='/project-team'],
 body.page-teams nav.top a[href='/teams'] { color: var(--fg); background: var(--accent-soft); font-weight: 600; }
 /* 记忆浏览页：三层视图胶囊切换 + 筛选表单 + 分页条 */
 .views { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 1rem; font-size: .875rem; }
 .views a { color: var(--fg-muted); text-decoration: none; padding: .28rem .75rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-raised); }
 .views a:hover { color: var(--fg); background: var(--bg-inset); }
 .views a.cur { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); font-weight: 600; }
+/* 团队·项目合并页：左栏团队清单（raised 卡片 + 纵列链接）+ 右面板 Tab 条 */
+.team-layout { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+.team-side { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); padding: .45rem; box-shadow: var(--shadow); }
+.team-side h2 { margin: .3rem .5rem .5rem; font-size: .8rem; color: var(--fg-muted); text-transform: none; letter-spacing: .05em; }
+.team-side a { display: block; padding: .35rem .6rem; border-radius: var(--radius-s); color: var(--fg-muted); text-decoration: none; font-size: .9rem; overflow-wrap: anywhere; }
+.team-side a:hover { color: var(--fg); background: var(--bg-inset); }
+.team-side a.cur { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.tabbar { display: flex; gap: .25rem; border-block-end: 1px solid var(--border); margin: 0 0 1.1rem; }
+.tabbar a { padding: .45rem 1rem; color: var(--fg-muted); text-decoration: none; border-block-end: 2px solid transparent; font-size: .925rem; }
+.tabbar a:hover { color: var(--fg); }
+.tabbar a.cur { color: var(--accent); border-block-end-color: var(--accent); font-weight: 600; }
 form.browse-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 0 0 1.25rem; }
 form.browse-filter label { display: inline-flex; align-items: center; gap: .35rem; font-size: .875rem; color: var(--fg-muted); }
 form.browse-filter button { padding: .35rem .75rem; }
@@ -2148,6 +2218,7 @@ svg .nodes g:hover rect { stroke: var(--accent); }
   main, main.wide { max-width: none; }
   nav.top { padding: .5rem .75rem; }
   nav.top .admin { margin-inline-start: 0; border-inline-start: 0; padding-inline-start: 0; }
+  .team-layout { grid-template-columns: minmax(0, 1fr); }
 }
 </style>"#;
 
@@ -2179,12 +2250,12 @@ fn wide_page(name: &str) -> bool {
 /// 页面骨架（完整形态）：`name` 生成 `body class="page-{name}"`（导航
 /// 当前页高亮的纯 CSS 锚点，零 JS）并决定容器宽档（见 [`wide_page`]）；
 /// `admin_nav` 时顶部导航附 `/acl` 治理、`/users` 账号管理、
-/// `/project-team` 项目归属与 `/teams` 团队管理链接组（取值见
-/// [`nav_admin_links`]——超管或无鉴权信任态）。
+/// `/teams` 团队·项目合并管理（成员/归属/档位一页三源）与
+/// `/webhooks` 链接组（取值见 [`nav_admin_links`]——超管或无鉴权信任态）。
 pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -> String {
     let admin = if admin_nav {
         "<span class=\"admin\"><a href=\"/acl\">ACL</a><a href=\"/users\">用户</a>\
-         <a href=\"/project-team\">项目</a><a href=\"/teams\">团队</a><a href=\"/webhooks\">Webhooks</a></span>"
+         <a href=\"/teams\">团队·项目</a><a href=\"/webhooks\">Webhooks</a></span>"
     } else {
         ""
     };
@@ -2393,8 +2464,8 @@ async fn review(State(st): State<Arc<AppState>>, auth: Option<Extension<AuthCont
         "<p class=\"meta\">暂无人工裁决记录。</p>".to_string()
     } else {
         let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>kind</th><th>left</th><th>right</th>\
-             <th>status</th><th>evidence</th><th>裁决（open 态）</th></tr>\n",
+            "<table class=\"fields\">\n<tr><th>类型</th><th>左侧</th><th>右侧</th>\
+             <th>状态</th><th>证据</th><th>裁决（open 态）</th></tr>\n",
         );
         for c in &queue {
             let link = |id: &str| -> String {
@@ -2862,7 +2933,7 @@ fn graph_neighborhood_page(
     let body = format!(
         "<h1>图谱邻域</h1>\n\
          <p class=\"meta\">种子：<a href=\"/memories/{id}\">{title}</a> · \
-         scope <code>{scope}</code> · <a href=\"{l1}\">{hops} 跳</a> / \
+         范围 <code>{scope}</code> · <a href=\"{l1}\">{hops} 跳</a> / \
          <a href=\"{l2}\">{other} 跳</a></p>\n{empty_note}{svg}",
         id = html_escape(&m.id),
         title = html_escape(&title),
@@ -3632,19 +3703,17 @@ async fn ui_acl_delete(
     }
 }
 
-// ---- M44 Task 6：/project-team 项目归属页（超管可视；零 JS；303 PRG） ----
+// ---- M44 Task 6（2026-12-01 第三批收编）：/project-team 路由退役为
+// /teams 合并页的项目 Tab 入口（303——写路径 set/delete 保留原路由，
+// PRG 回合并页；见 [`teams_page`] 文档块）。 ----
 
-/// GET /project-team：project_team 列表 + set 表单 + 行删除。权限门同
-/// REST `/api/project-team`（`acl_management_denied`——仅超管；无鉴权
-/// 信任态放行），非超管 403 页（导航不给出入口，直达者同样拦下）。
-async fn project_team_page(
-    State(st): State<Arc<AppState>>,
-    auth: Option<Extension<AuthContext>>,
-) -> Response {
+/// GET /project-team：303 → `/teams?tab=projects`（项目归属并入团队·项目
+/// 合并页；非超管仍 403 同皮——不借重定向泄漏可达性）。
+async fn project_team_page(auth: Option<Extension<AuthContext>>) -> Response {
     if crate::auth::acl_management_denied(auth.as_deref()).is_some() {
         return project_team_forbidden_response();
     }
-    project_team_page_response(&st, auth.as_deref(), None, &[]).await
+    Redirect::to("/teams?tab=projects").into_response()
 }
 
 /// 403 页（UI 面的项目归属管理拒绝；与 REST 的 JSON 403 同判不同皮）。
@@ -3654,91 +3723,6 @@ fn project_team_forbidden_response() -> Response {
         Html(page(
             "无权限 · 灵台",
             "<h1>403 · 需要项目归属管理权限</h1>\n             <p>project_team 归属管理仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
-        )),
-    )
-        .into_response()
-}
-
-/// /project-team 页渲染（GET 与 POST 校验失败/天花板违例共用，
-/// [`acl_page_response`] 同形态）：现有归属表（project/team/modified_at，
-/// 逐行删除表单）+ 新增/更新表单（project/team）。violations 非空 =
-/// 天花板 409 形态（违例明细表 行=project/team，M48 R-M48-4 UI 收口——
-/// 不落库重渲染）。所有动态文本经 [`html_escape`]。
-async fn project_team_page_response(
-    st: &Arc<AppState>,
-    auth: Option<&AuthContext>,
-    error: Option<&str>,
-    violations: &[(String, String)],
-) -> Response {
-    let rows = match st.lt.store.list_project_team().await {
-        Ok(r) => r,
-        Err(e) => return crate::api::error_response(e),
-    };
-    let banner = match error {
-        Some(msg) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
-        None => String::new(),
-    };
-    let mut table = String::from(
-        "<h2>现有归属</h2>\n<table class=\"fields\">\n\
-         <tr><th>project</th><th>team</th><th>modified_at</th><th>操作</th></tr>\n",
-    );
-    if rows.is_empty() {
-        table = String::from(
-            "<h2>现有归属</h2>\n<p class=\"meta\">暂无归属行——所有项目尚未映射团队 scope。</p>\n",
-        );
-    }
-    for r in &rows {
-        table.push_str(&format!(
-            "<tr><td>{project}</td><td>{team}</td><td>{modified}</td>\n\
-             <td><form class=\"inline\" method=\"post\" action=\"/project-team/delete\">\n\
-             <input type=\"hidden\" name=\"project\" value=\"{project}\">\n\
-             <button type=\"submit\" class=\"danger\">删除</button>\n</form></td></tr>\n",
-            project = html_escape(&r.project),
-            team = html_escape(&r.team),
-            modified = html_escape(&r.modified_at),
-        ));
-    }
-    if !rows.is_empty() {
-        table.push_str("</table>\n");
-    }
-    // 天花板违例明细（409 形态：行 = project/team，DAO 裸 slug × 两段全形）
-    let mut viol = String::new();
-    if !violations.is_empty() {
-        viol.push_str(
-            "<h2>天花板违例明细（project 档位不得超过映射 team，本次未落库）</h2>\n\
-             <table class=\"fields\">\n<tr><th>project</th><th>team</th></tr>\n",
-        );
-        for (p, t) in violations {
-            viol.push_str(&format!(
-                "<tr><td>{p}</td><td>{t}</td></tr>\n",
-                p = html_escape(p),
-                t = html_escape(t),
-            ));
-        }
-        viol.push_str("</table>\n");
-    }
-    let form = "<h2>新增 / 更新归属</h2>\n\
-<form class=\"edit\" method=\"post\" action=\"/project-team/set\">\n\
-<label>project（slug：非空 / 无冒号 / ≤64 chars）<input type=\"text\" name=\"project\" required></label>\n\
-<label>team（如 team:eng——两段 team:&lt;name&gt;）<input type=\"text\" name=\"team\" required></label>\n\
-<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
-<p class=\"meta\">同 project 再次保存即覆盖目标团队。该映射是 L2 泛化的\
-目标解析源（项目 slug → 团队 scope）；校验与 REST PUT 同口径。</p>\n";
-    let body = format!("{banner}<h1>项目归属（project_team）</h1>\n{table}{viol}{form}");
-    let code = if !violations.is_empty() {
-        StatusCode::CONFLICT
-    } else if error.is_some() {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::OK
-    };
-    (
-        code,
-        Html(page_named(
-            "项目归属 · 灵台",
-            "project-team",
-            &body,
-            nav_admin_links(auth),
         )),
     )
         .into_response()
@@ -3807,7 +3791,15 @@ async fn ui_project_team_set(
                 violations.push((project.clone(), team.clone()));
             }
             if !violations.is_empty() {
-                return project_team_page_response(&st, auth.as_deref(), None, &violations).await;
+                return teams_page_response(
+                    &st,
+                    auth.as_deref(),
+                    Some(&team),
+                    TeamTab::Projects,
+                    None,
+                    &violations,
+                )
+                .await;
             }
             match st.lt.store.set_project_team(&project, &team).await {
                 Ok(()) => {
@@ -3820,12 +3812,25 @@ async fn ui_project_team_set(
                         Some(&team),
                     )
                     .await;
-                    Redirect::to("/project-team").into_response()
+                    Redirect::to(&format!("/teams?tab=projects&team={}", urlencode(&team)))
+                        .into_response()
                 }
                 Err(e) => crate::api::error_response(e),
             }
         }
-        Err(msg) => project_team_page_response(&st, auth.as_deref(), Some(&msg), &[]).await,
+        Err(msg) => {
+            let team_sel = f.team.trim();
+            let team_sel = (!team_sel.is_empty()).then_some(team_sel);
+            teams_page_response(
+                &st,
+                auth.as_deref(),
+                team_sel,
+                TeamTab::Projects,
+                Some(&msg),
+                &[],
+            )
+            .await
+        }
     }
 }
 
@@ -3847,8 +3852,15 @@ async fn ui_project_team_delete(
     }
     let project = f.project.trim().to_string();
     if project.is_empty() {
-        return project_team_page_response(&st, auth.as_deref(), Some("project 不能为空"), &[])
-            .await;
+        return teams_page_response(
+            &st,
+            auth.as_deref(),
+            None,
+            TeamTab::Projects,
+            Some("project 不能为空"),
+            &[],
+        )
+        .await;
     }
     match st.lt.store.delete_project_team(&project).await {
         Ok(()) => {
@@ -3861,27 +3873,74 @@ async fn ui_project_team_delete(
                 None,
             )
             .await;
-            Redirect::to("/project-team").into_response()
+            Redirect::to("/teams?tab=projects").into_response()
         }
         Err(e) => crate::api::error_response(e),
     }
 }
 
-// ---- M48 Task 8：/teams 团队管理页（超管可视；零 JS；303 PRG） ----
+// ---- M48 Task 8 + 2026-12-01 第三批收编：/teams 团队·项目合并页
+//（超管可视；零 JS；303 PRG）。左栏团队清单 + 右面板 Tab（成员|项目）；
+// /project-team 页退役为其项目 Tab 入口（写路径 set/delete 保留原路由）。 ----
 
-/// GET /teams：团队成员名册（team_members）+ 共享 scope 档位（scope_meta）
-/// 加三表单（set 成员 / delete 成员 / 设档位）。权限门同 REST `/api/teams*`
-///（`team_management_denied`——仅超管；无鉴权信任态放行），非超管 403 页
-///（导航不给出入口，直达者同样拦下）。页面是管理面，只判超管、不取
-/// [`ScopeGuard::scope_view`]（无 scope 级可见性语义可判）。
+/// 右面板 Tab（查询参数驱动、零 JS）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TeamTab {
+    Members,
+    Projects,
+}
+
+fn tab_name(t: TeamTab) -> &'static str {
+    match t {
+        TeamTab::Members => "members",
+        TeamTab::Projects => "projects",
+    }
+}
+
+/// 合并页 query：`?team=<scope>` 选中团队 + `?tab=members|projects`。
+#[derive(Deserialize)]
+struct TeamsPageQuery {
+    team: Option<String>,
+    tab: Option<String>,
+}
+
+/// GET /teams：团队·项目合并管理页。左栏 = 已知团队清单（成员行 ∪
+/// team:* 档位行 ∪ project_team 映射三源去重升序——团队身份在灵台是
+/// 涌现的：任一行即团队存在，无独立建团实体）；右面板 = 两 Tab：
+/// 「团队成员」（选中团队的成员表、行内移除、添加表单，用户名
+/// datalist）与「项目」（映射该团队的归属行、行内删除、新增/更新映射、
+/// 该团队及其项目的 scope_meta 档位表、设档位表单）。`?team=` 未知值
+/// 合法 = 新团队引导视图（表单预填、行段空态 meta）。权限门同 REST
+/// `/api/teams*`（`team_management_denied`——仅超管；无鉴权信任态放行），
+/// 非超管 403 页（导航不给出入口，直达者同样拦下）。页面是管理面，只判
+/// 超管、不取 [`ScopeGuard::scope_view`]（无 scope 级可见性语义可判）。
 async fn teams_page(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
+    Query(p): Query<TeamsPageQuery>,
 ) -> Response {
     if crate::auth::team_management_denied(auth.as_deref()).is_some() {
         return teams_forbidden_response();
     }
-    teams_page_response(&st, auth.as_deref(), None, &[]).await
+    let tab = match p.tab.as_deref() {
+        None | Some("members") => TeamTab::Members,
+        Some("projects") => TeamTab::Projects,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(page(
+                    "参数错误 · 灵台",
+                    &format!(
+                        "<h1>400 · 参数错误</h1>\n<p class=\"error\">tab {other:?} 非法（members/projects）</p>\n\
+                         <p><a href=\"/teams\">← 返回团队·项目管理</a></p>"
+                    ),
+                )),
+            )
+                .into_response();
+        }
+    };
+    let team_sel = p.team.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    teams_page_response(&st, auth.as_deref(), team_sel, tab, None, &[]).await
 }
 
 /// 403 页（UI 面的团队管理拒绝；与 REST 的 JSON 403 同判不同皮——
@@ -3898,18 +3957,19 @@ fn teams_forbidden_response() -> Response {
         .into_response()
 }
 
-/// /teams 页渲染（GET 与 POST 校验失败/天花板违例共用，[`acl_page_response`]
-/// 同形态）：成员表（team/user/role）+ 档位表（scope/visibility）+ 三表单
-///（[`TeamMemberForm`]/[`TeamMemberDeleteForm`]/[`ScopeMetaForm`] 对应）。
-/// violations 非空 = 天花板 409 形态（违例明细表 行=project/team——REST
-/// `ceiling_too_open` 的 violations 同源，UI 皮）。所有动态文本经
-/// [`html_escape`]。
+/// /teams 合并页渲染（GET 与 POST 校验失败/天花板违例共用）。`team_sel`
+/// = 选中团队（None = 清单缺省/空态）；violations 非空 = 天花板 409 形态
+/// （违例明细表 行=project/team，M48 R-M48-4 UI 收口——不落库重渲染，
+/// 渲染在项目 Tab）。所有动态文本经 [`html_escape`]。
 async fn teams_page_response(
     st: &Arc<AppState>,
     auth: Option<&AuthContext>,
+    team_sel: Option<&str>,
+    tab: TeamTab,
     error: Option<&str>,
     violations: &[(String, String)],
 ) -> Response {
+    // 三源并读（清单 + 两个 Tab 的全部数据面）
     let members = match st.lt.store.list_team_members().await {
         Ok(r) => r,
         Err(e) => return crate::api::error_response(e),
@@ -3918,95 +3978,110 @@ async fn teams_page_response(
         Ok(r) => r,
         Err(e) => return crate::api::error_response(e),
     };
+    let mappings = match st.lt.store.list_project_team().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+    let users = match st.lt.store.list_users().await {
+        Ok(r) => r,
+        Err(e) => return crate::api::error_response(e),
+    };
+
+    // 左栏团队清单：三源去重升序（成员 team / team:* 档位 / 映射 team）
+    let mut teams: Vec<String> = members
+        .iter()
+        .map(|m| m.team.clone())
+        .chain(
+            metas
+                .iter()
+                .filter(|m| m.scope.starts_with("team:"))
+                .map(|m| m.scope.clone()),
+        )
+        .chain(mappings.iter().map(|r| r.team.clone()))
+        .collect();
+    teams.sort();
+    teams.dedup();
+    let sel: Option<String> = match team_sel {
+        Some(t) => Some(t.to_string()),
+        None => teams.first().cloned(),
+    };
+    let sel_ref = sel.as_deref();
+
+    // 侧栏（选中团队 carried 进每个链接）
+    let mut side = String::from("<aside class=\"team-side\"><h2>团队</h2>");
+    if teams.is_empty() {
+        side.push_str(
+            "<p class=\"meta\" style=\"padding:.35rem .6rem\">暂无团队——在右侧表单新增成员/归属即创建。</p>",
+        );
+    }
+    for t in &teams {
+        side.push_str(&format!(
+            "<a{} href=\"/teams?team={}&tab={}\">{}</a>",
+            if sel_ref == Some(t) {
+                " class=\"cur\""
+            } else {
+                ""
+            },
+            urlencode(t),
+            tab_name(tab),
+            html_escape(t),
+        ));
+    }
+    side.push_str("</aside>");
+
+    // Tab 条（零 JS 查询参数切换；tab 取值白名单已在 handler 收口）
+    let tab_link = |t: TeamTab| -> String {
+        match sel_ref {
+            Some(s) => format!("/teams?team={}&tab={}", urlencode(s), tab_name(t)),
+            None => format!("/teams?tab={}", tab_name(t)),
+        }
+    };
+    let tabbar = format!(
+        "<nav class=\"tabbar\"><a{} href=\"{}\">团队成员</a><a{} href=\"{}\">项目</a></nav>",
+        if tab == TeamTab::Members {
+            " class=\"cur\""
+        } else {
+            ""
+        },
+        html_escape(&tab_link(TeamTab::Members)),
+        if tab == TeamTab::Projects {
+            " class=\"cur\""
+        } else {
+            ""
+        },
+        html_escape(&tab_link(TeamTab::Projects)),
+    );
+
     let banner = match error {
         Some(msg) => format!("<p class=\"error\">操作失败：{}</p>\n", html_escape(msg)),
         None => String::new(),
     };
-    // 成员表（DAO (team, user) 升序直传——REST GET /api/teams/{team}/members 同序）
-    let mut member_table = String::from(
-        "<h2>成员名册（team_members）</h2>\n<table class=\"fields\">\n\
-         <tr><th>team</th><th>user</th><th>role</th></tr>\n",
+
+    // datalist 两枚（用户名 / 团队清单——值域明确的自由输入降难）
+    let datalists = format!(
+        "<datalist id=\"dl-users\">{}</datalist>\n\
+         <datalist id=\"dl-teams\">{}</datalist>",
+        users
+            .iter()
+            .map(|u| format!("<option value=\"{}\">", html_escape(&u.username)))
+            .collect::<String>(),
+        teams
+            .iter()
+            .map(|t| format!("<option value=\"{}\">", html_escape(t)))
+            .collect::<String>(),
     );
-    if members.is_empty() {
-        member_table = String::from(
-            "<h2>成员名册（team_members）</h2>\n<p class=\"meta\">暂无成员行——team:&lt;name&gt; 子树无成员默认授权。</p>\n",
-        );
-    }
-    for m in &members {
-        member_table.push_str(&format!(
-            "<tr><td>{team}</td><td>{user}</td><td>{role}</td></tr>\n",
-            team = html_escape(&m.team),
-            user = html_escape(&m.user),
-            role = html_escape(m.role.as_str()),
-        ));
-    }
-    if !members.is_empty() {
-        member_table.push_str("</table>\n");
-    }
-    // 档位表（scope 升序直传；缺行 = internal 缺省档，不占行）
-    let mut meta_table = String::from(
-        "<h2>共享 scope 档位（scope_meta）</h2>\n<table class=\"fields\">\n\
-         <tr><th>scope</th><th>visibility</th></tr>\n",
+
+    let panel = match tab {
+        TeamTab::Members => members_panel(&members, sel_ref),
+        TeamTab::Projects => projects_panel(&mappings, &metas, sel_ref, violations),
+    };
+
+    let body = format!(
+        "{banner}<h1>团队·项目管理</h1>\n\
+         <p class=\"meta\">左侧选择团队；右侧 Tab 切换成员与项目维护。\
+         团队身份是涌现的（成员/档位/归属任一行即存在，无独立建团实体）。</p>\n\
+         <div class=\"team-layout\">{side}<section>{tabbar}{panel}</section></div>\n{datalists}"
     );
-    if metas.is_empty() {
-        meta_table = String::from(
-            "<h2>共享 scope 档位（scope_meta）</h2>\n<p class=\"meta\">暂无档位行——共享 scope 根均走 internal 缺省档。</p>\n",
-        );
-    }
-    for m in &metas {
-        meta_table.push_str(&format!(
-            "<tr><td>{scope}</td><td>{vis}</td></tr>\n",
-            scope = html_escape(&m.scope),
-            vis = html_escape(m.visibility.as_str()),
-        ));
-    }
-    if !metas.is_empty() {
-        meta_table.push_str("</table>\n");
-    }
-    // 天花板违例明细（409 形态：行 = project/team，DAO 裸 slug × 两段全形）
-    let mut viol = String::new();
-    if !violations.is_empty() {
-        viol.push_str(
-            "<h2>天花板违例明细（project 档位不得超过映射 team，本次未落库）</h2>\n\
-             <table class=\"fields\">\n<tr><th>project</th><th>team</th></tr>\n",
-        );
-        for (p, t) in violations {
-            viol.push_str(&format!(
-                "<tr><td>{p}</td><td>{t}</td></tr>\n",
-                p = html_escape(p),
-                t = html_escape(t),
-            ));
-        }
-        viol.push_str("</table>\n");
-    }
-    let forms = "<h2>新增 / 更新成员</h2>\n\
-<form class=\"edit\" method=\"post\" action=\"/ui/teams/set\">\n\
-<label>team（如 team:eng——两段 team:&lt;name&gt;，name 走白名单）<input type=\"text\" name=\"team\" required></label>\n\
-<label>user（白名单 [a-z0-9][a-z0-9_-]{0,31}）<input type=\"text\" name=\"user\" required></label>\n\
-<label>role<select name=\"role\">\n\
-<option value=\"reader\">reader（读 / 检索）</option>\n\
-<option value=\"writer\">writer（reader + 写入）</option>\n\
-<option value=\"admin\">admin（writer + 管理）</option>\n\
-</select></label>\n\
-<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
-<h2>删除成员</h2>\n\
-<form class=\"edit\" method=\"post\" action=\"/ui/teams/delete\">\n\
-<label>team（如 team:eng）<input type=\"text\" name=\"team\" required></label>\n\
-<label>user<input type=\"text\" name=\"user\" required></label>\n\
-<button type=\"submit\" class=\"danger\">删除</button>\n</form>\n\
-<h2>设共享 scope 档位</h2>\n\
-<form class=\"edit\" method=\"post\" action=\"/ui/teams/meta\">\n\
-<label>scope（两段根：team:&lt;name&gt; / project:&lt;slug&gt;；personal:* 不参与档位）<input type=\"text\" name=\"scope\" required></label>\n\
-<label>visibility<select name=\"visibility\">\n\
-<option value=\"internal\">internal（已认证可读，缺省档）</option>\n\
-<option value=\"private\">private（仅成员 / 显式行，更收紧）</option>\n\
-</select></label>\n\
-<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
-<p class=\"meta\">档位即天花板（spec §4）：映射 project 的档位不得超过其映射\
-team——违例 409 拒写（REST 四收口同判）。scope_meta 缺行 = internal 缺省档；\
-成员行决定 team:&lt;name&gt; 子树的默认可见主体（role_for 第三层成员通道）。</p>\n";
-    let body =
-        format!("{banner}<h1>团队管理（teams）</h1>\n{member_table}{meta_table}{viol}{forms}");
     let code = if !violations.is_empty() {
         StatusCode::CONFLICT
     } else if error.is_some() {
@@ -4017,13 +4092,200 @@ team——违例 409 拒写（REST 四收口同判）。scope_meta 缺行 = inte
     (
         code,
         Html(page_named(
-            "团队管理 · 灵台",
+            "团队·项目管理 · 灵台",
             "teams",
             &body,
             nav_admin_links(auth),
         )),
     )
         .into_response()
+}
+
+/// 成员 Tab 面板：选中团队的成员表（行内移除表单）+ 添加成员表单
+///（团队预填选中值 + 用户名 datalist + 角色下拉中文主位）。
+fn members_panel(members: &[lingtai_core::backend::TeamMemberRow], sel: Option<&str>) -> String {
+    let mut seg = match sel {
+        Some(t) => format!(
+            "<h2>成员名册（team_members）· <code>{}</code></h2>\n",
+            html_escape(t)
+        ),
+        None => String::from("<h2>成员名册（team_members）</h2>\n"),
+    };
+    let rows: Vec<_> = members
+        .iter()
+        .filter(|m| sel.is_none_or(|s| m.team == s))
+        .collect();
+    if rows.is_empty() {
+        seg.push_str("<p class=\"meta\">暂无成员行——team:&lt;name&gt; 子树无成员默认授权。</p>\n");
+    } else {
+        seg.push_str("<table class=\"fields\">\n<tr><th>团队</th><th>用户</th><th>角色</th><th>操作</th></tr>\n");
+        for m in &rows {
+            seg.push_str(&format!(
+                "<tr><td>{team}</td><td>{user}</td><td>{role}</td>\n\
+                 <td><form class=\"inline\" method=\"post\" action=\"/ui/teams/delete\">\n\
+                 <input type=\"hidden\" name=\"team\" value=\"{team}\">\n\
+                 <input type=\"hidden\" name=\"user\" value=\"{user}\">\n\
+                 <button type=\"submit\" class=\"danger\">移除</button>\n</form></td></tr>\n",
+                team = html_escape(&m.team),
+                user = html_escape(&m.user),
+                role = html_escape(m.role.as_str()),
+            ));
+        }
+        seg.push_str("</table>\n");
+    }
+    seg.push_str(&format!(
+        "<h2>新增 / 更新成员</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/teams/set\">\n\
+<label>团队（如 team:eng——两段 team:&lt;name&gt;，name 走白名单）<input type=\"text\" name=\"team\" list=\"dl-teams\" value=\"{}\" required></label>\n\
+<label>用户（白名单 [a-z0-9][a-z0-9_-]{{0,31}}）<input type=\"text\" name=\"user\" list=\"dl-users\" required></label>\n\
+<label>角色<select name=\"role\">\n\
+<option value=\"reader\">读（reader）</option>\n\
+<option value=\"writer\">写（writer，含读）</option>\n\
+<option value=\"admin\">管理（admin，含写）</option>\n\
+</select></label>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
+<p class=\"meta\">成员行决定 team:&lt;name&gt; 子树的默认可见主体（role_for 第三层成员通道）。</p>\n",
+        html_escape(sel.unwrap_or(""))
+    ));
+    seg
+}
+
+/// 项目 Tab 面板：选中团队的归属行（行内删除）+ 新增/更新映射 +
+/// 档位表（该团队及其映射项目；无选中 = 全量）+ 设档位表单 +
+/// 天花板违例明细（409 形态）。violations 渲染无视选中（违例是全局
+/// 校验面，明细行自带 project/team 两列）。
+fn projects_panel(
+    mappings: &[lingtai_core::backend::ProjectTeamRow],
+    metas: &[lingtai_core::backend::ScopeMetaRow],
+    sel: Option<&str>,
+    violations: &[(String, String)],
+) -> String {
+    let mut seg = match sel {
+        Some(t) => format!(
+            "<h2>项目归属（project_team）· <code>{}</code></h2>\n",
+            html_escape(t)
+        ),
+        None => String::from("<h2>项目归属（project_team）</h2>\n"),
+    };
+    let rows: Vec<_> = mappings
+        .iter()
+        .filter(|r| sel.is_none_or(|s| r.team == s))
+        .collect();
+    if rows.is_empty() {
+        seg.push_str(
+            "<p class=\"meta\">暂无归属行——该项目尚未映射团队 scope（全局无映射时所有项目走 internal 缺省）。</p>\n",
+        );
+    } else {
+        seg.push_str("<table class=\"fields\">\n<tr><th>项目</th><th>团队</th><th>修改时间</th><th>操作</th></tr>\n");
+        for r in &rows {
+            seg.push_str(&format!(
+                "<tr><td>{project}</td><td>{team}</td><td>{modified}</td>\n\
+                 <td><form class=\"inline\" method=\"post\" action=\"/project-team/delete\">\n\
+                 <input type=\"hidden\" name=\"project\" value=\"{project}\">\n\
+                 <button type=\"submit\" class=\"danger\">删除</button>\n</form></td></tr>\n",
+                project = html_escape(&r.project),
+                team = html_escape(&r.team),
+                modified = html_escape(&r.modified_at),
+            ));
+        }
+        seg.push_str("</table>\n");
+    }
+    // 天花板违例明细（409 形态：行 = project/team，DAO 裸 slug × 两段全形）
+    if !violations.is_empty() {
+        seg.push_str(
+            "<h2>天花板违例明细（project 档位不得超过映射 team，本次未落库）</h2>\n\
+             <table class=\"fields\">\n<tr><th>项目</th><th>团队</th></tr>\n",
+        );
+        for (p, t) in violations {
+            seg.push_str(&format!(
+                "<tr><td>{p}</td><td>{t}</td></tr>\n",
+                p = html_escape(p),
+                t = html_escape(t),
+            ));
+        }
+        seg.push_str("</table>\n");
+    }
+    seg.push_str(&format!(
+        "<h2>新增 / 更新归属</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/project-team/set\">\n\
+<label>项目（slug：非空 / 无冒号 / ≤64 chars）<input type=\"text\" name=\"project\" required></label>\n\
+<label>目标团队（如 team:eng——两段 team:&lt;name&gt;）<input type=\"text\" name=\"team\" list=\"dl-teams\" value=\"{}\" required></label>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n\
+<p class=\"meta\">同 project 再次保存即覆盖目标团队。该映射是 L2 泛化的\
+目标解析源（项目 slug → 团队 scope）；校验与 REST PUT 同口径。</p>\n",
+        html_escape(sel.unwrap_or(""))
+    ));
+    // 档位段：有选中 = 该团队 + 其映射项目（project:{slug} 全形）；无选中 = 全量
+    let relevant: Vec<String> = match sel {
+        Some(t) => std::iter::once(t.to_string())
+            .chain(
+                mappings
+                    .iter()
+                    .filter(|r| r.team == t)
+                    .map(|r| format!("project:{}", r.project)),
+            )
+            .collect(),
+        None => metas.iter().map(|m| m.scope.clone()).collect(),
+    };
+    let meta_rows: Vec<_> = metas
+        .iter()
+        .filter(|m| relevant.iter().any(|s| s == &m.scope))
+        .collect();
+    seg.push_str("<h2>共享 scope 档位（scope_meta）</h2>\n");
+    if meta_rows.is_empty() {
+        seg.push_str("<p class=\"meta\">暂无档位行——共享 scope 根均走 internal 缺省档。</p>\n");
+    } else {
+        seg.push_str("<table class=\"fields\">\n<tr><th>范围</th><th>可见性</th></tr>\n");
+        for m in &meta_rows {
+            seg.push_str(&format!(
+                "<tr><td>{scope}</td><td>{vis}</td></tr>\n",
+                scope = html_escape(&m.scope),
+                vis = html_escape(m.visibility.as_str()),
+            ));
+        }
+        seg.push_str("</table>\n");
+    }
+    // 设档位 datalist：选中团队 + 其映射项目 + 全部 team:*/project:* 档位行
+    let scope_opts: Vec<String> = match sel {
+        Some(t) => std::iter::once(t.to_string())
+            .chain(
+                mappings
+                    .iter()
+                    .filter(|r| r.team == t)
+                    .map(|r| format!("project:{}", r.project)),
+            )
+            .chain(
+                metas
+                    .iter()
+                    .filter(|m| m.scope.starts_with("team:") || m.scope.starts_with("project:"))
+                    .map(|m| m.scope.clone()),
+            )
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut scope_dl = scope_opts;
+    scope_dl.sort();
+    scope_dl.dedup();
+    seg.push_str("<h2>设共享 scope 档位</h2>\n\
+<form class=\"edit\" method=\"post\" action=\"/ui/teams/meta\">\n\
+<label>范围（两段根：team:&lt;name&gt; / project:&lt;slug&gt;；personal:* 不参与档位）<input type=\"text\" name=\"scope\" list=\"dl-scopes\" required></label>\n\
+<label>可见性<select name=\"visibility\">\n\
+<option value=\"internal\">内部（internal，已认证可读，缺省档）</option>\n\
+<option value=\"private\">私有（private，仅成员 / 显式行，更收紧）</option>\n\
+</select></label>\n\
+<button type=\"submit\" class=\"primary\">保存</button>\n</form>\n");
+    if !scope_dl.is_empty() {
+        seg.push_str("<datalist id=\"dl-scopes\">");
+        for s in &scope_dl {
+            seg.push_str(&format!("<option value=\"{}\">", html_escape(s)));
+        }
+        seg.push_str("</datalist>\n");
+    }
+    seg.push_str(
+        "<p class=\"meta\">档位即天花板（spec §4）：映射 project 的档位不得超过其映射\
+team——违例 409 拒写（REST 四收口同判）。scope_meta 缺行 = internal 缺省档。</p>\n",
+    );
+    seg
 }
 
 #[derive(Deserialize)]
@@ -4053,7 +4315,19 @@ async fn ui_teams_set(
     }
     let (team, user, role) = match crate::api::team_member_validate(&f.team, &f.user, &f.role) {
         Ok(v) => v,
-        Err(msg) => return teams_page_response(&st, auth.as_deref(), Some(&msg), &[]).await,
+        Err(msg) => {
+            let team_sel = f.team.trim();
+            let team_sel = (!team_sel.is_empty()).then_some(team_sel);
+            return teams_page_response(
+                &st,
+                auth.as_deref(),
+                team_sel,
+                TeamTab::Members,
+                Some(&msg),
+                &[],
+            )
+            .await;
+        }
     };
     // 写前查一次：既有行 → 角色变更，否则新增（审计事件二分判定，REST 同款）
     let existed = matches!(
@@ -4071,7 +4345,7 @@ async fn ui_teams_set(
                 crate::api::TEAM_EVENT_MEMBER_ADDED
             };
             crate::api::audit_team_event(&st, kind, &actor, &team, &user, Some(role_str)).await;
-            Redirect::to("/teams").into_response()
+            Redirect::to(&format!("/teams?team={}&tab=members", urlencode(&team))).into_response()
         }
         Err(e) => crate::api::error_response(e),
     }
@@ -4099,8 +4373,17 @@ async fn ui_teams_delete(
     }
     let (team, user) = (f.team.trim().to_string(), f.user.trim().to_string());
     if team.is_empty() || user.is_empty() {
-        return teams_page_response(&st, auth.as_deref(), Some("team 与 user 均不能为空"), &[])
-            .await;
+        let team_sel = f.team.trim();
+        let team_sel = (!team_sel.is_empty()).then_some(team_sel);
+        return teams_page_response(
+            &st,
+            auth.as_deref(),
+            team_sel,
+            TeamTab::Members,
+            Some("team 与 user 均不能为空"),
+            &[],
+        )
+        .await;
     }
     match st.lt.store.delete_team_member(&team, &user).await {
         Ok(()) => {
@@ -4114,7 +4397,7 @@ async fn ui_teams_delete(
                 None,
             )
             .await;
-            Redirect::to("/teams").into_response()
+            Redirect::to(&format!("/teams?team={}&tab=members", urlencode(&team))).into_response()
         }
         Err(e) => crate::api::error_response(e),
     }
@@ -4146,7 +4429,17 @@ async fn ui_teams_meta(
     }
     let (s, v) = match crate::api::scope_meta_validate(&f.scope, &f.visibility) {
         Ok(v) => v,
-        Err(msg) => return teams_page_response(&st, auth.as_deref(), Some(&msg), &[]).await,
+        Err(msg) => {
+            return teams_page_response(
+                &st,
+                auth.as_deref(),
+                None,
+                TeamTab::Projects,
+                Some(&msg),
+                &[],
+            )
+            .await;
+        }
     };
     // 天花板（R-M48-4，spec §4 收口点 1/2）：本侧以目标档、映射对侧以库内
     // 现值（缺行 = internal 缺省）参与判定——project 调档查所属 team，
@@ -4158,8 +4451,9 @@ async fn ui_teams_meta(
     };
     match violations {
         Ok(vs) if !vs.is_empty() => {
-            // 409：/teams 页 + 违例明细表重渲染，不落库（UI 皮）
-            return teams_page_response(&st, auth.as_deref(), None, &vs).await;
+            // 409：合并页项目 Tab + 违例明细表重渲染，不落库（UI 皮）
+            return teams_page_response(&st, auth.as_deref(), None, TeamTab::Projects, None, &vs)
+                .await;
         }
         Ok(_) => {}
         Err(e) => return crate::api::error_response(e),
@@ -4176,7 +4470,13 @@ async fn ui_teams_meta(
                 v.as_str(),
             )
             .await;
-            Redirect::to("/teams").into_response()
+            // PRG 回项目 Tab；team: 形态携带目标团队，其余回 Tab 缺省
+            let target = if s.starts_with("team:") {
+                format!("/teams?team={}&tab=projects", urlencode(&s))
+            } else {
+                "/teams?tab=projects".to_string()
+            };
+            Redirect::to(&target).into_response()
         }
         Err(e) => crate::api::error_response(e),
     }

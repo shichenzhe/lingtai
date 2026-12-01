@@ -700,12 +700,12 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
         "application/x-www-form-urlencoded".to_string(),
     );
 
-    // 空表页：set 表单 + 空表 meta 在位（表头/删除表单逐行渲染——
-    // 空表无行即无，出现断言移至首行落库后）
+    // 空表页（合并页项目 Tab）：set 表单 + 空表 meta 在位（表头/删除表单
+    // 逐行渲染——空表无行即无，出现断言移至首行落库后）
     let resp = req(
         &app,
         "GET",
-        "/project-team",
+        "/teams?tab=projects",
         std::slice::from_ref(&root_cookie),
         "",
     )
@@ -719,6 +719,23 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
     assert!(html.contains("name=\"project\"") && html.contains("name=\"team\""));
     assert!(html.contains("暂无归属行"), "空表 meta 在位");
 
+    // 旧入口 /project-team → 303 合并页项目 Tab（保留 403 门在前）
+    let resp = req(
+        &app,
+        "GET",
+        "/project-team",
+        std::slice::from_ref(&root_cookie),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/teams?tab=projects")
+    );
+
     // XSS 正例：project 是自由文本（合法 slug 落行）→ 页面只见转义形
     let resp = req(
         &app,
@@ -728,17 +745,17 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
         "project=%3Cscript%3Ealert%281%29%3C%2Fscript%3E&team=team%3Aeng",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "PRG：303 回本页");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "PRG：303 回合并页");
     assert_eq!(
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/project-team")
+        Some("/teams?tab=projects&team=team%3Aeng")
     );
     let resp = req(
         &app,
         "GET",
-        "/project-team",
+        "/teams?tab=projects&team=team%3Aeng",
         std::slice::from_ref(&root_cookie),
         "",
     )
@@ -752,9 +769,9 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
     assert!(html.contains("&lt;script&gt;"), "project 应以转义形呈现");
     assert!(html.contains("team:eng"), "行回显 team");
     assert!(
-        html.contains("<th>project</th>")
-            && html.contains("<th>team</th>")
-            && html.contains("<th>modified_at</th>"),
+        html.contains("<th>项目</th>")
+            && html.contains("<th>团队</th>")
+            && html.contains("<th>修改时间</th>"),
         "表格三列骨架在位"
     );
     assert!(
@@ -776,7 +793,7 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
     assert!(html.contains("操作失败"), "校验失败以横幅呈现");
     assert!(!html.contains("<td>alpha</td>"), "非法 team 不落行");
 
-    // 正常 set：303 后行出现在页面
+    // 正常 set：303 后行出现在页面（选中目标团队的项目 Tab）
     let resp = req(
         &app,
         "POST",
@@ -789,7 +806,7 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
     let resp = req(
         &app,
         "GET",
-        "/project-team",
+        "/teams?tab=projects&team=team%3Aplatform",
         std::slice::from_ref(&root_cookie),
         "",
     )
@@ -800,7 +817,7 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
         "set 后行回显"
     );
 
-    // 删除（303 PRG）→ 行消失
+    // 删除（303 PRG）→ 行消失（目标团队视图）
     let resp = req(
         &app,
         "POST",
@@ -813,7 +830,7 @@ async fn ui_project_team_page_super_prg_and_xss_escape() {
     let resp = req(
         &app,
         "GET",
-        "/project-team",
+        "/teams?tab=projects&team=team%3Aplatform",
         std::slice::from_ref(&root_cookie),
         "",
     )
@@ -884,12 +901,12 @@ async fn ui_project_team_gate_and_nav_visibility() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(
-        !body_string(resp).await.contains("href=\"/project-team\""),
-        "非超管导航不得出现 /project-team 链接"
+        !body_string(resp).await.contains("href=\"/teams\""),
+        "非超管导航不得出现 /teams 链接"
     );
 
-    // 超管：导航带 /project-team 链接（首页与本页同屏）
-    for path in ["/", "/project-team"] {
+    // 超管：导航带 /teams 链接（合并页入口；首页与本页同屏）
+    for path in ["/", "/teams"] {
         let resp = req(
             &app,
             "GET",
@@ -900,8 +917,8 @@ async fn ui_project_team_gate_and_nav_visibility() {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            body_string(resp).await.contains("href=\"/project-team\""),
-            "超管 {path} 导航应含 /project-team 链接"
+            body_string(resp).await.contains("href=\"/teams\""),
+            "超管 {path} 导航应含 /teams 链接"
         );
     }
 
@@ -910,7 +927,7 @@ async fn ui_project_team_gate_and_nav_visibility() {
     let app = build_router_with_identities(test_state(dir.path()), None);
     let resp = req::<&str, &str>(&app, "GET", "/", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert!(body_string(resp).await.contains("href=\"/project-team\""));
+    assert!(body_string(resp).await.contains("href=\"/teams\""));
 }
 
 /// UI 写路径审计：POST set/delete 与 REST 同款事件（kind/payload/actor
