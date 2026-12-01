@@ -348,6 +348,7 @@ pub fn execute(
     qa_bootstrap_context: bool,
     qa_per_query: bool,
     qa_context_top: Option<usize>,
+    qa_transcript_ctx_budget: Option<usize>,
     sow: SowMode,
 ) -> Result<()> {
     // M38 R-M38-2 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
@@ -359,6 +360,10 @@ pub fn execute(
     // --qa-context-top 同族依赖声明：单独给（无 --qa-judge）早失败
     if qa_context_top.is_some() && !qa_judge {
         bail!("--qa-context-top 需要 --qa-judge（只动 QA 生成上下文窗口）");
+    }
+    // --qa-transcript-ctx-budget 同族依赖声明（M91 AML 契约对照臂）
+    if qa_transcript_ctx_budget.is_some() && !qa_judge {
+        bail!("--qa-transcript-ctx-budget 需要 --qa-judge（只动 QA 生成上下文预算）");
     }
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
@@ -405,9 +410,12 @@ pub fn execute(
         let cfg = qa_chat_cfg(&extra)?;
         // 宽上下文臂的超时放宽：200 条证据块的生成时长可远超缺省 60s
         // （lme haystack 单条更长，实测 60s 截断）；--qa-context-top > 50
-        // 时挂 300s，缺省 5 不受影响（零漂移）
+        // 时挂 300s，缺省 5 不受影响（零漂移）；宽预算臂（
+        // --qa-transcript-ctx-budget 超缺省）同理放宽——117k 级预填
+        // 实测可超缺省 60s
         let ctx_top = qa_context_top.unwrap_or(QA_CONTEXT_TOP);
-        let client = if ctx_top > 50 {
+        let ctx_budget = qa_transcript_ctx_budget.unwrap_or(QA_TRANSCRIPT_CTX_BUDGET_TOKENS);
+        let client = if ctx_top > 50 || ctx_budget > QA_TRANSCRIPT_CTX_BUDGET_TOKENS {
             lingtai_core::llm::ChatClient::new(&cfg)
                 .and_then(|c| c.with_timeout_secs(300))
                 .context("构造 QA-judge chat 客户端（宽上下文 300s 超时）失败")?
@@ -428,6 +436,10 @@ pub fn execute(
             per_query: qa_per_query,
             // --qa-context-top：缺省 QA_CONTEXT_TOP（零漂移），对照臂覆盖
             context_top: qa_context_top.unwrap_or(QA_CONTEXT_TOP),
+            // --qa-transcript-ctx-budget：缺省 16k（零漂移），宽预算
+            // 对照臂（AML 契约）覆盖
+            transcript_ctx_budget: qa_transcript_ctx_budget
+                .unwrap_or(QA_TRANSCRIPT_CTX_BUDGET_TOKENS),
             // M91 T8d（R-M91-17）：QA 上下文段全文渲染模式——同一份
             // EXTRA_TOML 的 [search] transcript_render（serve 侧同串
             // 同键），full/plain 与被测 serve 逐字一致
@@ -1034,13 +1046,17 @@ struct EvalReport {
 /// "pointers"（通道关：D 臂——蒸馏 hits 经 `lt:t:` 指针回溯，
 /// [`pipeline_pointer_ranked`]）；`segments` = 管线播种段数；
 /// `pointer_resolved` / `pointer_unresolved` = 指针回溯命中 / 占位计数
-/// （segments 轨恒 0/0——回溯面未启用）。
+/// （segments 轨恒 0/0——回溯面未启用）；`transcript_ctx_budget`
+/// （`--qa-transcript-ctx-budget` 宽预算对照臂的读数防混——非缺省
+/// 预算才出键，缺省 =16_000 臂键缺席零漂移）。
 #[derive(Debug, serde::Serialize)]
 struct PipelineInfo {
     scoring: &'static str,
     segments: usize,
     pointer_resolved: usize,
     pointer_unresolved: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_ctx_budget: Option<usize>,
 }
 
 /// 数据集溯源块（M19 additive）：`source` = "synth"（`--suite` 生成）
@@ -1185,6 +1201,13 @@ struct QaChat {
     /// 不消费。随 QA 链携带（消费面唯一在 QA 上下文构造，env 读取只在
     /// 生产 [`execute`]）。
     transcript_render: TranscriptRender,
+    /// `--qa-transcript-ctx-budget`（M91 AML 契约对照臂）：QA 上下文
+    /// transcript 段全文预算 tokens（chars/4 近似累计尾裁）。缺省
+    /// [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]（=16_000，R-M91-17 口径）
+    /// ——零漂移；宽预算对照臂覆盖（AML 契约 top_k=100+117k 的段
+    /// 形态等价——40 段全文 ≈ 112k tokens）。只动 QA 上下文窗，
+    /// 检索打分（r@k/MRR）不受影响。
+    transcript_ctx_budget: usize,
 }
 
 /// `LINGTAI_EVAL_EXTRA_TOML` 字符串 → QA 链 chat 配置（控制者裁定：
@@ -2017,7 +2040,7 @@ async fn eval_body_sow(
                     pipe.as_ref(),
                     chat.transcript_render,
                     chrono::Utc::now(),
-                    QA_TRANSCRIPT_CTX_BUDGET_TOKENS,
+                    chat.transcript_ctx_budget,
                 );
                 let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
                     (true, true) => String::new(),
@@ -2316,6 +2339,11 @@ async fn eval_body_sow(
                 segments: pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0),
                 pointer_resolved,
                 pointer_unresolved: pointer_total - pointer_resolved,
+                // M91 AML 契约对照臂：宽预算才出键（缺省 16_000 臂键
+                // 缺席——报告形态零漂移）
+                transcript_ctx_budget: qa
+                    .map(|q| q.transcript_ctx_budget)
+                    .filter(|b| *b != QA_TRANSCRIPT_CTX_BUDGET_TOKENS),
             }),
         },
     })
@@ -5241,6 +5269,8 @@ mod tests {
             context_top: QA_CONTEXT_TOP,
             // M91 T8d：测试缺省 full（plain 臂用例就地覆盖本字段）
             transcript_render: TranscriptRender::Full,
+            // M91 AML 契约臂：测试缺省 16k（宽预算用例就地覆盖本字段）
+            transcript_ctx_budget: QA_TRANSCRIPT_CTX_BUDGET_TOKENS,
         }
     }
 
@@ -6701,6 +6731,7 @@ mod tests {
             false,
             true, // 仅 --qa-per-query
             None, // --qa-context-top 未给
+            None, // --qa-transcript-ctx-budget 未给
             SowMode::Memory,
         )
         .unwrap_err();
@@ -7244,6 +7275,17 @@ mod tests {
         assert!(
             qa_context_transcripts(&[], 5, None, TranscriptRender::Full, anchor, 16_000).is_empty()
         );
+        // M91 AML 契约臂（--qa-transcript-ctx-budget）：预算行为锁——
+        // 三段各 ~17 token（chars/4 div_ceil，mk_thit 字面量），预算 20 →
+        // 首段后尾裁（matches=0）、预算 40 → 两段（matches=1）、1 段保底
+        // （预算再小首段不丢）；宽预算值本身走 CLI 透传（qa_chat_opts
+        // 构造面缺省 16k 零漂移 + args 断言 None）
+        let one = qa_context_transcripts(&thits, 3, None, TranscriptRender::Full, anchor, 20);
+        assert_eq!(one.matches("\n---\n").count(), 0, "{one}");
+        assert!(!one.is_empty(), "首段保底——超预算也保首段");
+        let two = qa_context_transcripts(&thits, 3, None, TranscriptRender::Full, anchor, 40);
+        assert_eq!(two.matches("\n---\n").count(), 1, "{two}");
+        assert!(!two.contains("段3"), "预算 40 恰两段：{two}");
         // pipeline_gold_segments：相交判定 + 不相交段不进 gold
         let ps = PipelineSeed {
             segments: vec!["k-w001".into(), "k-w002".into()],
@@ -7569,6 +7611,8 @@ mod tests {
             assert_eq!(p.segments, 2);
             assert_eq!(p.pointer_resolved, 0);
             assert_eq!(p.pointer_unresolved, 0);
+            // M91 AML 契约臂：缺省预算（16k）→ 键缺席（报告形态零漂移）
+            assert_eq!(p.transcript_ctx_budget, None);
             // 探针 n/a（pipeline 无 memory 语料——空命中 ≠ 越界）
             assert!(report.scope_prefix_ok);
             assert_eq!(report.probe_hits, 0);
