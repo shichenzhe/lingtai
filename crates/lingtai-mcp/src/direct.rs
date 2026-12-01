@@ -57,20 +57,26 @@ pub struct DirectBackend {
     /// 语义与 rest 面 token 解析对齐，跨租户对称性恢复）。**actor 位不动**
     /// （恒 `"agent"`，owner 与 actor 正交——R-M18-1）。
     owner: String,
+    /// 用户写入面自动审策略（governance auto_approve，serve 从
+    /// `[governance]` 配置注入；None = 关——恒 pending 零漂移）。
+    auto_review: Option<lingtai_core::AutoReviewPolicy>,
 }
 
 impl DirectBackend {
     /// 全参构造（生产接线形态——serve `run()` 的 /mcp 直连落点，
-    /// `dream_default_scope`/`dream_owner` 同键同源注入）。
+    /// `dream_default_scope`/`dream_owner` 同键同源注入；`auto_review`
+    /// 从 `[governance]` auto_approve 配置构建，None = 关零漂移）。
     pub fn new(
         lt: Arc<Lingtai>,
         default_scope: impl Into<String>,
         owner: impl Into<String>,
+        auto_review: Option<lingtai_core::AutoReviewPolicy>,
     ) -> Self {
         Self {
             lt,
             default_scope: default_scope.into(),
             owner: owner.into(),
+            auto_review,
         }
     }
 
@@ -78,7 +84,7 @@ impl DirectBackend {
     /// ——未配 `[dream] default_user` 的部署恒等形态（与 serve 缺省接线
     /// 同值零漂移）；测试缺省点用（M42：字面量手填收口）。
     pub fn with_defaults(lt: Arc<Lingtai>) -> Self {
-        Self::new(lt, "personal:default", "default")
+        Self::new(lt, "personal:default", "default", None)
     }
 
     /// owner 自查门（R-M51-7，镜像 mem_source T2 门）：personal:* 目标
@@ -384,13 +390,16 @@ impl MemoryBackend for DirectBackend {
             scope: req.scope.unwrap_or_else(|| self.default_scope.clone()),
             title: req.title,
             body: req.body,
-            confidence: 0.5,
+            confidence: req.confidence.unwrap_or(0.5),
             status: MemoryStatus::Pending,
             tags: req.tags,
             sources: req.sources,
             expires_at: req.expires_at,
         };
-        let m = self.lt.add(new).await?;
+        // 用户写入面自动审（governance auto_approve）：policy 注入时走
+        // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending
+        // +added 介入事件）；None = add 直通零漂移。
+        let m = self.lt.add_reviewed(new, self.auto_review.as_ref()).await?;
         // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP mem_add
         // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
         // （缺向量行由 `lingtai embed` backfill 补齐）。

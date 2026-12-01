@@ -29,6 +29,27 @@ pub struct GovernanceCfg {
     /// 一致：`team:*` 命中 `team:eng`；无尾星条目按精确等值）。缺省空 =
     /// 现状直通（所有写入保持各自路径的既有落点，零漂移）。
     pub require_approval: Vec<String>,
+    /// 用户写入面自动审：置信度阈值（缺省缺省 = **关**，恒 pending 零
+    /// 漂移）。Some(x) 时 DirectBackend 注入 [`AutoReviewPolicy`]——
+    /// REST save / MCP mem_add 落 pending 后 confidence ≥ x 自动批
+    /// Active（procedural 恒豁免；版本链快照可回滚 + memories.approved
+    /// 审计 reason=`auto:confidence≥x`）。
+    pub auto_approve_min_confidence: Option<f64>,
+    /// 矛盾预检 BM25 floor（配套旋钮，仅随 min_confidence 联动生效）：
+    /// 同 scope top-1 分数 ≥ x → 留人审；None = 预检关。BM25 分数未归一，
+    /// 经验校准靠 stats 自动批质量三键回流。
+    pub auto_approve_conflict_floor: Option<f64>,
+}
+
+/// 自动审策略构建（serve 接线单点）：`auto_approve_min_confidence` 是
+/// 主开关——None（含 floor-only 形态）恒 None（关）；Some(min) 带 floor
+/// 透传。
+pub fn auto_review_policy(cfg: &GovernanceCfg) -> Option<lingtai_core::AutoReviewPolicy> {
+    cfg.auto_approve_min_confidence
+        .map(|min| lingtai_core::AutoReviewPolicy {
+            min_confidence: min,
+            conflict_floor: cfg.auto_approve_conflict_floor,
+        })
 }
 
 /// 编译后的门禁：解析好的 scope 选择器集。
@@ -153,10 +174,51 @@ mod tests {
         for bad in ["", "   ", "*"] {
             let cfg = GovernanceCfg {
                 require_approval: vec![bad.to_string()],
+                ..Default::default()
             };
             let msg = format!("{:#}", GovernanceGate::build(&cfg).unwrap_err());
             assert!(msg.contains("[governance]"), "{bad:?}: {msg}");
             assert!(msg.contains("require_approval"), "{bad:?}: {msg}");
         }
+    }
+
+    // ---- 用户写入面自动审（governance auto_approve）配置面 ----
+
+    /// 两键解析（与运行时同路径 ServeConfig；缺省 None = 关零漂移）。
+    #[test]
+    fn governance_auto_approve_keys_parse() {
+        assert_eq!(
+            parse_cfg("[governance]\n").auto_approve_min_confidence,
+            None
+        );
+        let cfg = parse_cfg(
+            "[governance]\nauto_approve_min_confidence = 0.8\nauto_approve_conflict_floor = 1.5\n",
+        );
+        assert_eq!(cfg.auto_approve_min_confidence, Some(0.8));
+        assert_eq!(cfg.auto_approve_conflict_floor, Some(1.5));
+    }
+
+    /// 策略构建：min 是主开关（None → None；floor-only 不开门）；
+    /// Some(min) 带 floor 透传。
+    #[test]
+    fn auto_review_policy_builds_only_with_min_confidence() {
+        assert_eq!(auto_review_policy(&GovernanceCfg::default()), None);
+        let floor_only = GovernanceCfg {
+            auto_approve_conflict_floor: Some(1.5),
+            ..Default::default()
+        };
+        assert_eq!(auto_review_policy(&floor_only), None, "floor-only 不开门");
+        let both = GovernanceCfg {
+            auto_approve_min_confidence: Some(0.8),
+            auto_approve_conflict_floor: Some(1.5),
+            ..Default::default()
+        };
+        assert_eq!(
+            auto_review_policy(&both),
+            Some(lingtai_core::AutoReviewPolicy {
+                min_confidence: 0.8,
+                conflict_floor: Some(1.5),
+            })
+        );
     }
 }

@@ -302,6 +302,11 @@ pub struct AddMemoryRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
+    /// 用户写入面自动审（governance auto_approve）：可选置信度——
+    /// additive 键（R-M85-3 expires_at 同款先例；不传 = 0.5 既有行为
+    /// 零漂移）。DirectBackend 注入 policy 时作为阈值判定输入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
     /// M85（R-M85-3，A1 记忆级 TTL）：可选绝对过期时刻（RFC3339）——
     /// additive 键（不传 = 既有行为零漂移 = 永续）。落库前归一（非法
     /// 形态 400/Invalid）。**skip None**：请求 wire 不带 null 键——与
@@ -1160,6 +1165,10 @@ struct MemAddParams {
     tags: Option<Vec<String>>,
     #[serde(default)]
     sources: Option<Vec<String>>,
+    /// 用户写入面自动审：可选置信度（additive 键，不传 = 0.5 既有行为
+    /// 零漂移）——DirectBackend 注入 policy 时作阈值判定输入。
+    #[serde(default)]
+    confidence: Option<f64>,
     /// M85（R-M85-3，A1 记忆级 TTL）：可选绝对过期时刻（RFC3339）——
     /// additive 键（不传 = 永续，既有行为零漂移）；落库前归一（非法
     /// 形态 invalid_params）。
@@ -1418,6 +1427,7 @@ impl MemServer {
             scope: Some(scope),
             tags: p.tags.unwrap_or_default(),
             sources: p.sources.unwrap_or_default(),
+            confidence: p.confidence,
             expires_at: p.expires_at,
         };
         self.backend.add(req).await.map(Json).map_err(err_data)
@@ -2517,6 +2527,7 @@ mod m76_direct_clamp_tests {
             scope: scope.map(Into::into),
             tags: None,
             sources: None,
+            confidence: None,
             expires_at: None,
         })
     }
@@ -2627,7 +2638,12 @@ mod m76_direct_clamp_tests {
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         // 配置 owner=alice（M41 trusted-operator）——非超管会话身份覆盖之
         let srv = MemServer::new(
-            Arc::new(DirectBackend::new(lt.clone(), "personal:default", "alice")),
+            Arc::new(DirectBackend::new(
+                lt.clone(),
+                "personal:default",
+                "alice",
+                None,
+            )),
             "personal:default",
         );
         let tr = |sid: &str| {
@@ -2862,7 +2878,12 @@ mod m76_direct_clamp_tests {
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         // 配置 owner=bob（对齐会话身份——本人目标行的正臂走通两道门）
         let srv = MemServer::new(
-            Arc::new(DirectBackend::new(lt.clone(), "personal:default", "bob")),
+            Arc::new(DirectBackend::new(
+                lt.clone(),
+                "personal:default",
+                "bob",
+                None,
+            )),
             "personal:default",
         );
         let alice_mem = seed(&lt, "personal:alice", "alice 目标行。", vec![]).await;
@@ -3382,6 +3403,67 @@ mod m92_skill_clamp_tests {
             .unwrap()
             .0;
         assert!(got.is_none(), "过期行不是可用 skill → null");
+    }
+
+    // ---- 用户写入面自动审：DirectBackend 接线（governance auto_approve）----
+
+    /// DirectBackend 注入 policy 后 add 走自动审：过阈值（additive
+    /// confidence 键）→ Active + memories.approved（actor=auto）；对照臂
+    /// with_defaults（无策略）→ 恒 pending 零漂移（confidence 0.99 也不批）。
+    #[tokio::test]
+    async fn direct_backend_add_applies_auto_review_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+        let backend = DirectBackend::new(
+            lt.clone(),
+            "personal:hjx",
+            "hjx",
+            Some(lingtai_core::AutoReviewPolicy {
+                min_confidence: 0.4,
+                conflict_floor: None,
+            }),
+        );
+        let req = AddMemoryRequest {
+            type_: "semantic".into(),
+            body: "直连面自动批过阈值的记忆正文样本".into(),
+            title: None,
+            scope: None,
+            tags: vec![],
+            sources: vec![],
+            confidence: Some(0.9),
+            expires_at: None,
+        };
+        let m = backend.add(req).await.unwrap();
+        assert_eq!(m.status, "active", "注入策略后过阈值自动批");
+        let evs = lt
+            .store
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert_eq!(evs.len(), 1, "approved 审计恰一条");
+        assert_eq!(evs[0].actor, "auto");
+
+        // 对照臂：with_defaults（无策略）→ 恒 pending 零漂移
+        let lt2 = Arc::new(Lingtai::open_with_dims(&dir.path().join("b"), 2).unwrap());
+        let backend2 = DirectBackend::with_defaults(lt2.clone());
+        let req2 = AddMemoryRequest {
+            type_: "semantic".into(),
+            body: "无策略构造恒留待审的对照正文样本".into(),
+            title: None,
+            scope: None,
+            tags: vec![],
+            sources: vec![],
+            confidence: Some(0.99),
+            expires_at: None,
+        };
+        let m2 = backend2.add(req2).await.unwrap();
+        assert_eq!(m2.status, "pending", "无策略零漂移");
+        let added = lt2
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1, "无策略落 added 介入信号");
     }
 }
 

@@ -53,7 +53,7 @@ async fn seeded_state(dir: &Path) -> AppState {
         .set_acl("team:x", "carol", Role::Admin)
         .await
         .unwrap();
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "team:x", "default"));
+    let backend = Arc::new(DirectBackend::new(lt.clone(), "team:x", "default", None));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -1326,7 +1326,12 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         })
         .await
         .unwrap();
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     let app = build_router(AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),

@@ -224,6 +224,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值 |
+| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP mem_add 落 pending 的行若 `confidence >= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（经 M92 投影 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
+| `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-1（排除自命中、仅 active 行），分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流 |
 
 ## 8. 生成物（[gen]）
 

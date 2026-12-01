@@ -32,9 +32,15 @@ use tower::ServiceExt;
 /// 指定门禁的测试态（`patterns = &[]` 即缺省空门 = 现状）。
 fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     let cfg = GovernanceCfg {
         require_approval: patterns.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
     };
     AppState {
         lt,
@@ -237,6 +243,7 @@ async fn rest_save_and_mcp_add_land_pending_under_gate() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();

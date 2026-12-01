@@ -3558,14 +3558,89 @@ pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
     })
 }
 
+/// 自动批质量三键扫描窗（每 kind 最近 N 条事件——聚合口径，非全表）。
+const AUTO_REVIEW_SCAN: u32 = 2000;
+
+/// 自动批质量三键（governance auto_approve 观测面，`/api/stats` additive
+/// 段 `auto_review`）：扫描窗内——
+/// - `auto_approved`：`memories.approved` 且 payload.reason 以
+///   **`auto:confidence`** 前缀（用户面自动审签名；dream 管道的
+///   `auto: encode` 等同前缀族不混入）的 memory_id 去重数；
+/// - `conflict_opened_after`：其中被 `conflicts.opened` 指涉（payload
+///   left/right 命中）的 opened 事件数；
+/// - `feedback_rejected`：其中被 `memory.feedback` signal=rejected 指涉
+///   的事件数。
+///
+/// 后两者即精度回流信号（阈值/floor 校准依据；口径是「已被证据推翻」
+/// 而非「一定正确」——无后续信号 ≠ 无问题）。事件读失败照 stats 既有
+/// 口径透传 500（聚合面不做静默降级）。
+async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
+    use std::collections::HashSet;
+    let mut ids = HashSet::new();
+    for ev in lt
+        .store
+        .list_events_by_kind(lingtai_core::APPROVED_EVENT_KIND, AUTO_REVIEW_SCAN)
+        .await?
+    {
+        let pid = ev.payload.get("memory_id").and_then(|v| v.as_str());
+        let reason = ev.payload.get("reason").and_then(|v| v.as_str());
+        if let (Some(id), Some(r)) = (pid, reason) {
+            if r.starts_with("auto:confidence") {
+                ids.insert(id.to_string());
+            }
+        }
+    }
+    let mut conflict = 0u64;
+    for ev in lt
+        .store
+        .list_events_by_kind(lingtai_core::CONFLICT_OPENED_EVENT_KIND, AUTO_REVIEW_SCAN)
+        .await?
+    {
+        let hit = ["left", "right"].iter().any(|k| {
+            ev.payload
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| ids.contains(s))
+                .unwrap_or(false)
+        });
+        conflict += hit as u64;
+    }
+    let mut rejected = 0u64;
+    for ev in lt
+        .store
+        .list_events_by_kind(lingtai_core::EVENT_MEMORY_FEEDBACK, AUTO_REVIEW_SCAN)
+        .await?
+    {
+        let hit = ev
+            .payload
+            .get("memory_id")
+            .and_then(|v| v.as_str())
+            .map(|s| ids.contains(s))
+            .unwrap_or(false)
+            && ev.payload.get("signal").and_then(|v| v.as_str()) == Some("rejected");
+        rejected += hit as u64;
+    }
+    Ok(serde_json::json!({
+        "auto_approved": ids.len(),
+        "conflict_opened_after": conflict,
+        "feedback_rejected": rejected,
+    }))
+}
+
 /// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
 /// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
 /// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
 /// M9-T3：跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
 /// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
 async fn stats(State(st): State<Arc<AppState>>) -> Response {
-    match stats_view(&st.lt).await {
-        Ok(v) => {
+    let combined = async {
+        let v = stats_view(&st.lt).await?;
+        let auto_review = auto_review_segment(&st.lt).await?;
+        anyhow::Ok((v, auto_review))
+    }
+    .await;
+    match combined {
+        Ok((v, auto_review)) => {
             let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
                 serde_json::Value::Object(serde_json::Map::from_iter(
                     pairs.iter().map(|(k, n)| (k.clone(), serde_json::json!(n))),
@@ -3598,6 +3673,7 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "vectors": v.counts.vectors,
                     "dream": dream,
                     "events_tail": tail,
+                    "auto_review": auto_review,
                 })),
             )
                 .into_response()

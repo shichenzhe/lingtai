@@ -34,7 +34,7 @@ Conventions that hold across the whole `/api` surface:
 |---|---|---|---|
 | `/api/search` | GET | reader+ | hybrid retrieval: BM25 + vector recall + RRF fusion + conditional rerank (§1.2) |
 | `/api/memories` | GET | authenticated (reader per `scope=`) | list memories with the filter stack and paging |
-| `/api/memories` | POST | writer+ | save a memory — always lands **pending** review (201) |
+| `/api/memories` | POST | writer+ | save a memory — lands **pending** review (201); with `[governance] auto_approve_min_confidence` set and `confidence >= x` (additive body key, default 0.5), the row auto-approves to active in the same call (procedural always exempt) |
 | `/api/memories/upsert-by-source` | POST | writer+ | idempotent machine-source write with mtime arbitration |
 | `/api/memories/{id}` | GET | reader on row scope | read one memory; optional `?at=` as-of historical read |
 | `/api/memories/{id}` | PATCH | writer+ | edit — version-chain snapshot first |
@@ -252,7 +252,7 @@ Gate order and outcomes:
 | `/api/graph` | GET | reader (+ row-level fail-closed) | memory-graph neighborhood query |
 | `/api/graph/entities` | GET | reader (+ row-level fail-closed) | entity-graph neighborhood query |
 | `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; memory-change kinds only + id-key payload projection) |
-| `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys) |
+| `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys); additive `auto_review` segment: user-face auto-approval quality (`auto_approved` / `conflict_opened_after` / `feedback_rejected` over the most recent 2000 events per kind — reason prefix `auto:confidence` only, dream pipeline approvals not mixed in) |
 | `/api/l0` | GET | authenticated | L0 session digest (`[gen] l0=false` → 404) |
 
 - `GET /api/graph?seed=&hops=1|2&scope=` — the memory-graph neighborhood: ACL same as the index view **plus** a row-level fail-closed predicate (two gates); a dangling seed → 404; hops out of range or non-numeric → 400. TTL invisibility: an edge whose either endpoint memory's `expires_at` is past (boundary inclusive, `<=` now) is hidden from the graph query — an expired endpoint appears neither as a node nor as an edge end, and an all-expired neighborhood answers 200 empty rather than 404 (seed existence is checked by direct get — TTL means retrieval-invisible, not nonexistent); an unparseable `expires_at` fails open (no filtering); ledger rows are kept, not deleted. REST-only, additive.
@@ -433,7 +433,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `mem_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?, transcript_hits?}` |
 | `mem_get` | `(id)` | read one memory; additive `sources_readable` key |
-| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | write — always pending review |
+| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt) |
 | `mem_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
 | `mem_source` | `(id)` | aggregated traceback: T0 raw transcript + memory pointer family |
 | `mem_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved) |

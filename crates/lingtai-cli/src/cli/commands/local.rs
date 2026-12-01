@@ -555,6 +555,7 @@ mod tests {
             Arc::clone(&lt),
             "personal:accept",
             "accept",
+            None,
         ));
         let app = build_router(AppState {
             lt: Arc::clone(&lt),

@@ -91,6 +91,7 @@ mod tests {
             Arc::clone(&lt),
             "personal:hjx",
             "default",
+            None,
         ));
         let app = build_router(AppState {
             lt,

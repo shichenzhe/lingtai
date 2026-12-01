@@ -27,7 +27,7 @@ fn args(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
 async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default", None));
     let server = MemServer::new(backend, "personal:hjx");
 
     let (server_transport, client_transport) = tokio::io::duplex(4096);
@@ -306,7 +306,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 async fn mem_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default", None));
     let server = MemServer::new(backend, "personal:hjx");
 
     // 跨 scope 语料（共享锚点「级联」；经 mem_add 的请求形状直落）
@@ -396,6 +396,7 @@ async fn mem_search_graph_hits_wire_three_states() -> anyhow::Result<()> {
         Arc::clone(&lt),
         "personal:hjx",
         "default",
+        None,
     ));
     let server = MemServer::new(backend, "personal:hjx");
 
@@ -492,6 +493,7 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
         Arc::clone(&lt),
         "personal:hjx",
         "default",
+        None,
     ));
     let server = MemServer::new(backend, "personal:hjx");
 
@@ -505,7 +507,7 @@ async fn mem_edit_mem_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     // 目标一（edit 用）：mem_add wire 形态（沿既有测试）→ pending → 置 active。
     // scope 显式 personal:default——与 DirectBackend 构造 owner 段对齐
     // （R-M51-7 owner 自查门：personal:* 目标 owner 段须等于配置 owner；
-    // 沿文件的 `DirectBackend::new(lt, "personal:hjx", "default")` 形态里
+    // 沿文件的 `DirectBackend::new(lt, "personal:hjx", "default", None)` 形态里
     // 第二参是 default_scope、第三参才是 owner，MemServer 缺省回填
     // personal:hjx 会被门拒）
     let added = client
@@ -656,6 +658,7 @@ async fn mem_feedback_wire_roundtrip() -> anyhow::Result<()> {
         Arc::clone(&lt),
         "personal:hjx",
         "default",
+        None,
     ));
     let server = MemServer::new(backend, "personal:hjx");
 

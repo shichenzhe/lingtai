@@ -34,7 +34,7 @@
 |---|---|---|---|
 | `/api/search` | GET | reader+ | 混合检索：BM25 + 向量召回 + RRF 融合 + 条件 rerank（§1.2） |
 | `/api/memories` | GET | 已认证（带 `scope=` 逐 scope 判 reader） | 带过滤栈与分页的记忆列表 |
-| `/api/memories` | POST | writer+ | 写入记忆——始终落 **pending** 待审（201） |
+| `/api/memories` | POST | writer+ | 写入记忆——落 **pending** 待审（201）；配 `[governance] auto_approve_min_confidence` 且 `confidence >= x`（body additive 键，缺省 0.5）时同调用内自动批 active（procedural 恒豁免） |
 | `/api/memories/upsert-by-source` | POST | writer+ | 机器 source 幂等写入，mtime 仲裁 |
 | `/api/memories/{id}` | GET | 行 scope 的 reader | 读单条；可选 `?at=` as-of 历史读 |
 | `/api/memories/{id}` | PATCH | writer+ | 编辑——先入版本链快照 |
@@ -252,7 +252,7 @@
 | `/api/graph` | GET | reader（+ 行级 fail-closed） | 记忆图谱邻域查询 |
 | `/api/graph/entities` | GET | reader（+ 行级 fail-closed） | 实体图谱邻域查询 |
 | `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；仅记忆变更四类 kind + payload 白名单投影） |
-| `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结） |
+| `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结）；additive `auto_review` 段：用户面自动批质量三键（`auto_approved` / `conflict_opened_after` / `feedback_rejected`，每 kind 最近 2000 条事件扫描窗——只计 reason `auto:confidence` 前缀，dream 管道批准不混入） |
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
 
 - `GET /api/graph?seed=&hops=1|2&scope=`——记忆图谱邻域：ACL 同索引视图**再加**行级 fail-closed 谓词（两道门）；seed 悬空 → 404；hops 越界或非数字 → 400。TTL 隐身：边所连端点记忆的 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——任一端过期该边不返回、过期端点不成节点，全部邻边过期时答 200 空态而非 404（seed 存在性走 get 直取，TTL = 检索不可见而非不存在）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。REST-only、additive。
@@ -434,7 +434,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `mem_search` | `(query, type?, scope?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?}` |
 | `mem_get` | `(id)` | 读单条；additive `sources_readable` 键 |
-| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | 写入——始终 pending 待审 |
+| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?)` | 写入——落 pending；高于 `[governance] auto_approve_min_confidence` 阈值自动批（`confidence` additive 键，缺省 0.5；procedural 豁免） |
 | `mem_capture` | `(kind, payload?)` | 会话流水归档（core 门面单点） |
 | `mem_source` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
 | `mem_edit` | `(id, body?, title?, tags?, confidence?)` | 门禁编辑提案（批准前目标不动） |

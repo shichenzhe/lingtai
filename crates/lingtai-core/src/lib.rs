@@ -133,6 +133,12 @@ pub const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
 /// events 表既有 `<域>.<动作>` 命名风格（dream.encode /
 /// memories.invalidated / …）。
 pub const APPROVED_EVENT_KIND: &str = "memories.approved";
+/// 用户写入面自动审（governance auto_approve）的介入信号事件 kind：
+/// 仅在**审后仍 pending**的行落（无策略/低于阈值/procedural 豁免/矛盾
+/// 预检命中）——added 是「等人审」信号非入库流水，自动批不落（payload
+/// 带 memory_id/scope；actor = personal scope owner 段，非 personal
+/// 回落 "system" 机身份）。webhook 订阅方收到即确定需要人介入。
+pub const ADDED_EVENT_KIND: &str = "memories.added";
 // ---- M51 提案审计事件 kind（core 单点收口；serve/dream 不另行定义）----
 pub const EVENT_MEMORY_EDIT_PROPOSED: &str = "memory.edit_proposed";
 pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
@@ -426,6 +432,21 @@ pub struct Lingtai {
     run_context: Arc<RwLock<Option<String>>>,
 }
 
+/// 用户写入面自动审策略（governance auto_approve，缺省缺省 = 关——
+/// M12 `[governance] require_approval` 同款 opt-in 模式，缺省零漂移）。
+/// 由 serve 从 `[governance]` 配置构建，经 [`DirectBackend`](crate 不知情
+/// ——见 serve 接线) 注入 [`Lingtai::add_reviewed`]；dream/promote/capture
+/// 各有自身路由语义，不消费本策略。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoReviewPolicy {
+    /// 置信度阈值：confidence ≥ 该值才可能自动批（procedural 恒豁免）。
+    pub min_confidence: f64,
+    /// 矛盾预检 BM25 floor：Some(x) 时同 scope top-1（排除自命中）分数
+    /// ≥ x → 留人审；None = 预检关。BM25 分数未归一，经验校准靠 stats
+    /// 自动批质量三键回流。
+    pub conflict_floor: Option<f64>,
+}
+
 impl Lingtai {
     /// 打开（或创建）实例：建数据目录 → 开底账（缺省 sqlite——后端注入
     /// 走 [`Lingtai::open_with_backend`]，M3-4：serve 按 `[storage] backend`
@@ -658,6 +679,99 @@ impl Lingtai {
                 "index add failed; index dir is a cache and will be rebuilt on next open");
         }
         Ok(mem)
+    }
+
+    /// 用户写入面自动审（governance auto_approve，M30 审核队列的置信阈值
+    /// 通道）：落库走 [`Self::add`] 单点（expires_at 归一 + 索引同步复用），
+    /// 仅对**落 pending 的行**判定——dream 四管道出生即 active 的行零涉入
+    ///（零漂移）。判定序：
+    /// 1. 无 policy → 留 pending 落 `memories.added` 介入事件（等人审信号）；
+    /// 2. **procedural 豁免**：经 M92 SKILL.md 投影直达 agent 执行面，事故
+    ///    半径最大——恒留人审不自动批；
+    /// 3. confidence < min_confidence → 留 pending 落 added；
+    /// 4. 矛盾预检（conflict_floor Some 时）：同 scope BM25 top-1（排除
+    ///    自命中——[`Self::add`] 已索引本行）分数 ≥ floor → 留 pending 落
+    ///    added（与库高重叠区域交人工裁决，防高置信投毒绕过矛盾面）；
+    ///    BM25 分数未归一，floor 由运营者配置校准（stats 自动批质量三键
+    ///    供回流调参）；嵌入未配置不影响本预检（BM25 恒在场）。
+    /// 5. 通过 → [`Self::set_status`] 翻 Active（actor=auto，reason=
+    ///    `auto:confidence≥X` 沿 dream auto: 前缀惯例；版本链快照留痕
+    ///    可回滚——安全网不破）+ `memories.approved` 审计（payload 带阈值
+    ///    与 confidence，决策可复演；不落 added）。
+    pub async fn add_reviewed(
+        &self,
+        m: NewMemory,
+        policy: Option<&AutoReviewPolicy>,
+    ) -> Result<Memory> {
+        let mem = self.add(m).await?;
+        if mem.status != MemoryStatus::Pending {
+            return Ok(mem);
+        }
+        let Some(p) = policy else {
+            self.audit_memory_added(&mem).await;
+            return Ok(mem);
+        };
+        if mem.type_ == crate::model::MemoryType::Procedural {
+            self.audit_memory_added(&mem).await;
+            return Ok(mem);
+        }
+        if mem.confidence >= p.min_confidence {
+            // 矛盾预检（M12 同款 opt-in 旋钮的判据二）：同 scope active 库
+            // BM25 top-5 对照——自命中排除（body 原文查询必中自身）+
+            // status=Active 双保险；分数 ≥ floor → 高重叠区留人审。检索
+            // 失败 fail-open 放行（质量信号非权限面，索引故障不阻断写入；
+            // 与「索引是可重建缓存」哲学同源）。
+            if let Some(floor) = p.conflict_floor {
+                let f = crate::index::MemFilter {
+                    scope: Some(vec![mem.scope.clone()]),
+                    status: Some(MemoryStatus::Active),
+                    ..Default::default()
+                };
+                if let Ok(hits) = self.bm25_search(&mem.body, &f, 5).await {
+                    if hits
+                        .iter()
+                        .any(|h| h.id != mem.id && (h.score as f64) >= floor)
+                    {
+                        self.audit_memory_added(&mem).await;
+                        return Ok(mem);
+                    }
+                }
+            }
+            let reason = format!("auto:confidence>={}", p.min_confidence);
+            let active = self
+                .set_status(&mem.id, MemoryStatus::Active, "auto", &reason)
+                .await?;
+            self.audit_event(
+                APPROVED_EVENT_KIND,
+                "auto",
+                serde_json::json!({
+                    "memory_id": mem.id,
+                    "reason": reason,
+                    "confidence": mem.confidence,
+                }),
+            )
+            .await;
+            return Ok(active);
+        }
+        self.audit_memory_added(&mem).await;
+        Ok(mem)
+    }
+
+    /// `memories.added` 介入事件（审后仍 pending 的行）：actor = personal
+    /// scope 的 owner 段（[`tpointer::owner_of_scope`]），非 personal
+    /// （team/project）回落 "system" 机身份——沿
+    /// [`INVALIDATE_ACTOR`] 的机身份惯例；失败仅 warn（审计非门闩）。
+    async fn audit_memory_added(&self, mem: &Memory) {
+        let actor = crate::tpointer::owner_of_scope(&mem.scope).unwrap_or("system");
+        self.audit_event(
+            ADDED_EVENT_KIND,
+            actor,
+            serde_json::json!({
+                "memory_id": mem.id,
+                "scope": mem.scope,
+            }),
+        )
+        .await;
     }
 
     /// 编辑记忆：store 整体更新（旧行快照入版本链）成功后同步索引。
@@ -4805,7 +4919,7 @@ mod tests {
 
 #[cfg(test)]
 mod hybrid_tests {
-    use super::{BackfillReport, Lingtai, session_key_of};
+    use super::{AutoReviewPolicy, BackfillReport, Lingtai, session_key_of};
     use crate::backend::VersionRow;
     use crate::index::{HitExplain, MemFilter};
     use crate::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
@@ -10354,6 +10468,213 @@ mod hybrid_tests {
         async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
             anyhow::bail!("touch boom (injected failure)")
         }
+    }
+
+    // ---- 用户写入面自动审（governance auto_approve）：add_reviewed 门面 ----
+
+    /// 过阈值臂：pending 落库后 confidence ≥ min_confidence → 自动翻转
+    /// Active（actor=auto，reason=auto:confidence≥X，版本链留痕可回滚）
+    /// + memories.approved 审计事件（auto: 前缀沿 dream 惯例）；不落
+    /// memories.added（已无需人审，added 是介入信号非入库流水）。
+    #[tokio::test]
+    async fn add_reviewed_auto_approves_above_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let policy = AutoReviewPolicy {
+            min_confidence: 0.8,
+            conflict_floor: None,
+        };
+        let mut nm = sem(None, "自动审过阈值的高置信记忆正文样本", "personal:hjx");
+        nm.confidence = 0.9;
+        nm.status = MemoryStatus::Pending;
+        let m = lt.add_reviewed(nm, Some(&policy)).await.unwrap();
+        assert_eq!(m.status, MemoryStatus::Active, "过阈值自动批");
+        let vs = lt.versions_of(&m.id).await.unwrap();
+        assert_eq!(vs.len(), 1, "自动批落一条版本快照（可回滚安全网）");
+        assert_eq!(vs[0].1, "auto", "版本 actor=auto");
+        let evs = lt
+            .store
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert_eq!(evs.len(), 1, "approved 审计恰一条");
+        assert_eq!(evs[0].actor, "auto");
+        assert_eq!(evs[0].payload["reason"], "auto:confidence>=0.8");
+        assert_eq!(evs[0].payload["memory_id"], m.id);
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert!(added.is_empty(), "自动批不落 added（介入信号非流水）");
+    }
+
+    /// 不过阈值臂：confidence < min_confidence → 留 pending（等人审）+
+    /// memories.added 事件——actor 从 personal scope 提取 owner 段
+    /// （[`tpointer::owner_of_scope`]），payload 带 memory_id/scope。
+    #[tokio::test]
+    async fn add_reviewed_below_threshold_stays_pending_with_added_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let policy = AutoReviewPolicy {
+            min_confidence: 0.8,
+            conflict_floor: None,
+        };
+        let mut nm = sem(None, "不过阈值留人审的记忆正文样本", "personal:hjx");
+        nm.confidence = 0.5;
+        nm.status = MemoryStatus::Pending;
+        let m = lt.add_reviewed(nm, Some(&policy)).await.unwrap();
+        assert_eq!(m.status, MemoryStatus::Pending, "不过阈值留 pending");
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1, "added 介入事件恰一条");
+        assert_eq!(added[0].actor, "hjx", "actor=scope owner 段");
+        assert_eq!(added[0].payload["memory_id"], m.id);
+        assert_eq!(added[0].payload["scope"], "personal:hjx");
+        let approved = lt
+            .store
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert!(approved.is_empty(), "未过阈值不落 approved");
+    }
+
+    /// 无策略臂：policy None（配置关/CLI 直连形态）→ 恒 pending（M30
+    /// 现状零漂移）+ added 介入事件（等人审信号不缺位）。
+    #[tokio::test]
+    async fn add_reviewed_without_policy_emits_added_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut nm = sem(None, "无策略恒留待审的记忆正文样本", "personal:hjx");
+        nm.confidence = 0.99;
+        nm.status = MemoryStatus::Pending;
+        let m = lt.add_reviewed(nm, None).await.unwrap();
+        assert_eq!(m.status, MemoryStatus::Pending, "无策略零漂移留 pending");
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].actor, "hjx");
+    }
+
+    /// team scope 臂：非 personal scope 无 owner 段 → added actor 回落
+    /// "system"（机身份，沿 INVALIDATE_ACTOR 惯例）。
+    #[tokio::test]
+    async fn add_reviewed_added_event_team_scope_falls_back_to_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut nm = sem(None, "team scope 无 owner 段的记忆正文样本", "team:eng");
+        nm.confidence = 0.5;
+        nm.status = MemoryStatus::Pending;
+        lt.add_reviewed(nm, None).await.unwrap();
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].actor, "system", "非 personal 回落机身份");
+        assert_eq!(added[0].payload["scope"], "team:eng");
+    }
+
+    /// procedural 豁免臂：procedural 类经 M92 SKILL.md 投影直达 agent
+    /// 执行面（事故半径最大）——置信再高也恒留人审，不参与自动批。
+    #[tokio::test]
+    async fn add_reviewed_procedural_type_exempt_from_auto_approve() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let policy = AutoReviewPolicy {
+            min_confidence: 0.8,
+            conflict_floor: None,
+        };
+        let mut nm = sem(None, "技能类记忆豁免自动审的正文样本", "personal:hjx");
+        nm.type_ = MemoryType::Procedural;
+        nm.confidence = 0.99;
+        nm.status = MemoryStatus::Pending;
+        let m = lt.add_reviewed(nm, Some(&policy)).await.unwrap();
+        assert_eq!(m.status, MemoryStatus::Pending, "procedural 恒留人审");
+        let approved = lt
+            .store
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert!(approved.is_empty(), "procedural 不自动批");
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1, "豁免仍落 added 介入信号");
+    }
+
+    /// 矛盾预检 blocked 臂：同 scope 已有高相似 active 行（双胞胎正文）
+    /// → BM25 top-1 分数 ≥ conflict_floor → 留人审（高重叠区交人工裁决，
+    /// 防高置信投毒绕过矛盾面）。
+    #[tokio::test]
+    async fn add_reviewed_conflict_precheck_blocks_on_similar_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let twin = sem(
+            None,
+            "分布式锁必须使用红锁算法才能保证强一致性语义",
+            "personal:hjx",
+        );
+        lt.add(twin).await.unwrap();
+        let policy = AutoReviewPolicy {
+            min_confidence: 0.8,
+            conflict_floor: Some(1.0),
+        };
+        let mut nm = sem(
+            None,
+            "分布式锁必须使用红锁算法才能保证强一致性语义",
+            "personal:hjx",
+        );
+        nm.confidence = 0.9;
+        nm.status = MemoryStatus::Pending;
+        lt.add_reviewed(nm, Some(&policy)).await.unwrap();
+        let approved = lt
+            .store
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert!(approved.is_empty(), "预检命中不自动批");
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1, "预检命中落 added 留人审");
+    }
+
+    /// 矛盾预检 pass 臂：无相似 active 语料 → 预检不拦，照常自动批。
+    /// 同时锁自命中排除——新行经 add 已入索引，若不自排/不滤 active，
+    /// 自身 top-1 分数必超 floor，自动批永不触发。
+    #[tokio::test]
+    async fn add_reviewed_conflict_precheck_passes_when_no_similar_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let old = sem(None, "每周三下午固定参加团队站会同步进度", "personal:hjx");
+        lt.add(old).await.unwrap();
+        let policy = AutoReviewPolicy {
+            min_confidence: 0.8,
+            conflict_floor: Some(1.0),
+        };
+        let mut nm = sem(None, "量子退火处理器在低温环境运行纠错电路", "personal:hjx");
+        nm.confidence = 0.9;
+        nm.status = MemoryStatus::Pending;
+        let m = lt.add_reviewed(nm, Some(&policy)).await.unwrap();
+        assert_eq!(m.status, MemoryStatus::Active, "无相似语料预检放行自动批");
+        let added = lt
+            .store
+            .list_events_by_kind("memories.added", 10)
+            .await
+            .unwrap();
+        assert!(added.is_empty());
     }
 }
 
