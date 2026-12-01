@@ -181,6 +181,24 @@ Readings:
 - The honest gap is **top-2 candidate quality**: official time-rerank reorders a cosine top-2 whose miss rate is 1–4%, while Lingtai's BM25 top-2 miss runs 10–15% (English entity text under the Chinese tokenizer, plus the unescaped-apostrophe QueryParser 400 — 4/468 queries (0.85%) fail on `men's`-style text, 31/2904 (1.07%) on scale), so the re-rank more often promotes an off-fact row into top-1 (the miss column). The embedding road (hybrid retrieval, §2.1 above) is the obvious repair and was deliberately not armed here — store-all caliber keeps the comparison pure.
 - `contamination@5` is a supersession problem, not a ranking-order problem: a mixed-version context argues with itself regardless of order. Lingtai's Rewrite-driven soft-invalidation is a memory-face capability the store-all caliber deliberately does not exercise; a supersession arm (LLM same-fact detection, no key-file access — protocol-legal system behavior) is the follow-up increment, together with HEAMS' STALE benchmark (B1 wave 2).
 
+**Supersession arm (B1 wave 2, 2026-12-01)** — the increment above, armed. During ingestion (stream order) each statement's top-5 retrieval candidates with an **earlier fact year** are LLM-judged for same-fact-slot identity (local Qwen3.6-35B, temperature 0; judge sees statement text and years only — never the key file); hits are soft-invalidated (`POST /api/memories/{id}/status` → `conflict`, invisible to the retrieval face by status), then the new row lands. Retrieval + the same top-2 time reorder as the +time arm. The earlier-year filter is a semantic constraint (supersession can only retire *earlier* versions), and it blocks the dominant false-positive class (same-entity-different-slot rows surface heavily in retrieval candidates — calibration on random negatives showed P=1.0/R=0.30 but the live distribution runs ~10% false-positive without it). Scale configs are **not armed** — their set-valued gold makes "retire the older value" semantically wrong for multi-valued facts.
+
+| Config | +time arm c@1 / cont@5 | supersession arm c@1 / cont@5 | Δ c@1 | Δ cont@5 |
+|---|---|---|---|---|
+| anchored | 0.863 / 0.908 | 0.853 / 0.682 | -1.0pp | **-22.6pp** |
+| anchor_free | 0.712 / 0.829 | 0.690 / 0.733 | -2.2pp | **-9.6pp** |
+| anchor_free_natural | 0.611 / 0.675 | 0.603 / 0.556 | -0.8pp | **-11.9pp** |
+| anchor_free_natural_fallback | 0.532 / 0.624 | 0.506 / 0.543 | -2.6pp | **-8.1pp** |
+| full_corpus | 0.491 / 0.853 | **0.793** / 0.665 | **+30.2pp** | **-18.8pp** |
+| full_corpus_anchor_free (hardest) | 0.581 / 0.795 | 0.575 / 0.671 | -0.6pp | **-12.4pp** |
+
+Readings:
+
+- **The only measurable contamination@5 convergence in the ecosystem**: both official baselines leave cont@5 untouched everywhere (the paper's structural finding); the supersession arm cuts it by 8–23pp across all six configs at a c@1 cost of only 0.6–2.6pp — except where it *gains*.
+- **full_corpus is the showcase**: soft-invalidating older versions frees their BM25 rank slots, so the sole surviving version climbs — c@1 jumps +30.2pp (0.491→0.793) while cont@5 drops 18.8pp. Against the official time-rerank arm there (0.902 / 0.964), Lingtai's supersession reads 0.793 / 0.665 — 11pp behind on c@1, 30pp ahead on contamination; on the hardest config it is level on c@1 (0.575 vs 0.590) and 10pp ahead on contamination.
+- Honest limits, as run: the same-slot judge recall is ~0.33 (short-form subjects like "E. Weiss"↔"Ellen Weiss" and inverted double-direction paraphrases dominate the misses), and the live false-positive rate (~10% of ~90-1250 retirements per config) is what the small c@1 costs are made of. Every point of judge recall converts directly into further cont@5 convergence — a stronger judge (two-stage subject extraction, larger model) is pure follow-up headroom, not architecture work.
+- The arm exercises Lingtai's real governance semantics — status-face soft-invalidation and retrieval-face status isolation — the same mechanisms Rewrite-driven invalidation uses in production.
+
 #### M91 transcript-channel ablation (T/D/H three arms — runs in progress)
 
 M91 (spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`) makes the raw-session layer a first-class retrieval surface; the ablation measures what the distillation layer is worth on top of it. Caliber of the runs:
