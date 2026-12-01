@@ -546,7 +546,7 @@ const GOLDEN_LOGIN_PAGE: &str = r##"<!doctype html>
 <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<header class="site-header"><nav class="top"><a class="brand" href="/">灵台</a><a href="/">搜索</a><a href="/memories">记忆</a><a href="/transcripts">会话</a><a href="/review">审核队列</a><a href="/handoffs">交接单</a><a href="/stats">统计</a></nav></header>
+<header class="site-header"><nav class="top"><a class="brand" href="/app/search">灵台</a><a href="/app/search">搜索</a><a href="/app/memories">记忆</a><a href="/app/transcripts">会话</a><a href="/app/review">审核队列</a><a href="/app/handoffs">交接单</a><a href="/app/stats">统计</a></nav></header>
 <main>
 <h1>登录 · 灵台</h1>
 <p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>

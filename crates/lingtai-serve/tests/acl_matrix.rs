@@ -154,6 +154,13 @@ fn auth(tok: &str) -> Vec<(&'static str, String)> {
 }
 
 /// UI cookie 通道 + 表单 content-type。
+fn cookie_json(tok: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("cookie", format!("lingtai_auth={tok}")),
+        ("content-type", "application/json".to_string()),
+    ]
+}
+
 fn cookie_form(tok: &str) -> Vec<(&'static str, String)> {
     vec![
         ("cookie", format!("lingtai_auth={tok}")),
@@ -204,12 +211,9 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
         ("GET", "/api/index?scope=team:x".into()),
         ("GET", format!("/api/memories/{team_id}")),
         ("GET", format!("/api/memories/{team_id}/versions")),
-        ("GET", format!("/memories/{team_id}")),
         ("GET", "/api/stats".into()),
         ("GET", "/api/memories".into()), // 无 scope 列表：reader 全局门
         ("GET", "/api/search?q=anchor".into()), // 无 scope 检索：同上
-        ("GET", "/review".into()),       // UI 读页
-        ("GET", "/stats".into()),
     ];
     for (method, uri) in &reads {
         let resp = req(&app, method, uri, &auth(&ids.alice), "").await;
@@ -278,17 +282,16 @@ async fn matrix_reader_reads_pass_writes_forbidden() {
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // UI 编辑表单 → writer 403（HTML 面）
+    // PATCH 改写 → writer 403（cookie 通道；UI 表单面已退役）
     let resp = req(
         &app,
-        "POST",
-        &format!("/ui/memories/{team_id}/edit"),
-        &cookie_form(&ids.alice),
-        "title=越权&body=x&tags=&confidence=",
+        "PATCH",
+        &format!("/api/memories/{team_id}"),
+        &cookie_json(&ids.alice),
+        r#"{"title":"越权"}"#,
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(body_string(resp).await.contains("403"));
 
     // reader 的 scope 外默认（personal:alice 本人 admin）：capture/embed
     // 系统级写以 personal:<user> 判 → owner 默认 admin 即通（裁定见 README）
@@ -399,16 +402,17 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // UI 编辑（cookie 通道）→ 303 PRG + actor=human:bob（表单字段被忽略）
+    // REST PATCH（cookie 通道）→ 200 + actor=human:bob（JSON 无 actor
+    // 键，身份取会话——与旧 UI 表单同语义）
     let resp = req(
         &app,
-        "POST",
-        &format!("/ui/memories/{team_id}/edit"),
-        &cookie_form(&ids.bob),
-        "title=writer+UI+编辑&body=writer+通过+UI+表单编辑的新正文&tags=&confidence=&actor=human:ui",
+        "PATCH",
+        &format!("/api/memories/{team_id}"),
+        &cookie_json(&ids.bob),
+        r#"{"title":"writer+cookie+编辑","body":"writer 通过 cookie 通道编辑的新正文"}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(last_actor(&app, &ids.bob, &team_id).await, "human:bob");
 
     // 裁决面 403
@@ -430,16 +434,6 @@ async fn matrix_writer_writes_pass_adjudication_forbidden() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let resp = req(
-        &app,
-        "POST",
-        &format!("/ui/memories/{team_id}/status"),
-        &cookie_form(&ids.bob),
-        "status=archived&actor=human:ui",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-
     // ACL 管理面非超管 403（T2 已落，矩阵复检一格）
     let resp = req(&app, "GET", "/api/acl", &auth(&ids.bob), "").await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -1110,12 +1104,16 @@ async fn personal_scope_private_and_team_default_reader() {
     let resp = req(
         &app,
         "GET",
-        &format!("/memories/{alice_id}"),
+        &format!("/api/memories/{alice_id}"),
         &auth(&ids.bob),
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "UI 详情页同样 403");
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "他人 personal 单读 403"
+    );
 
     // 本人 alice（reader@team:x 行不影响 personal:alice 默认 owner admin）→ 通
     assert_eq!(
@@ -1764,13 +1762,22 @@ async fn m10_cross_library_list_row_filtered() {
         .await
         .unwrap()
         .id;
-    let resp = req(&app, "GET", "/review", &cookie_form(&ids.bob), "").await;
+    // 待审队列可见性（REST 列表口径——旧 /review 队列页已退役）：
+    // 本人 pending 在列、他人 pending 不可见
+    let resp = req(
+        &app,
+        "GET",
+        "/api/memories?status=pending",
+        &cookie_form(&ids.bob),
+        "",
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let page = body_string(resp).await;
-    assert!(page.contains(&bob_own), "/review 应含 bob 本人 pending");
+    assert!(page.contains(&bob_own), "列表应含 bob 本人 pending");
     assert!(
         !page.contains(&carol_id),
-        "/review 不得泄露 carol 的 pending 条目"
+        "列表不得泄露 carol 的 pending 条目"
     );
 }
 

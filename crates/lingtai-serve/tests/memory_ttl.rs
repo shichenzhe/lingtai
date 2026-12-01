@@ -259,22 +259,16 @@ async fn ui_edit_preserves_ttl_set_via_rest() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let id = v["id"].as_str().unwrap().to_string();
 
-    // 2) Web UI 编辑面提交（改 body——表单无 TTL 字段）
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/ui/memories/{id}/edit"))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "title=改后标题&body=带 TTL 的临时偏好正文（改错别字后）",
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    // 2) 编辑提交（REST PATCH 改 body——不带 expires_at 键；旧 UI 表单
+    //    同语义已随 Rust 版页面退役）
+    let (s2, v2) = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{id}"),
+        Some(r#"{"title":"改后标题","body":"带 TTL 的临时偏好正文（改错别字后）"}"#.into()),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{v2}");
 
     // 3) TTL 保留：编辑改的是正文，expires_at 不被静默清空
     let (s, v) = req(&app, "GET", &format!("/api/memories/{id}"), None).await;
@@ -334,7 +328,7 @@ async fn index_view_hides_expired_rows() {
 /// 详情 fields 表恒有 expires_at 行（NULL = 永续 → `—`，沿令牌页先例）；
 /// 永续行 meta 不追加（零漂移铁则）。
 #[tokio::test]
-async fn ui_shows_expires_at_in_list_queue_and_detail() {
+async fn expires_at_visible_in_list_search_and_detail() {
     let dir = tempfile::tempdir().unwrap();
     let st = state_with(dir.path());
     let app = build_router(st.clone());
@@ -353,30 +347,25 @@ async fn ui_shows_expires_at_in_list_queue_and_detail() {
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let ttl_id = v["id"].as_str().unwrap().to_string();
 
-    // 2) pending 期审核队列：meta 行追加「 · 到期 <RFC3339>」
-    let (s, page) = req(&app, "GET", "/review", None).await;
-    assert_eq!(s, StatusCode::OK);
-    let page = page.as_str().unwrap();
-    assert!(page.contains(&ttl_id), "队列页含该条：{page}");
-    assert!(
-        page.contains("到期 2030-01-01"),
-        "队列 meta 行带 TTL：{page}"
+    // 2) pending 期：REST 单读带 expires_at 原值（旧 /review 队列页 meta
+    //    行展示已随 Rust 版页面退役）
+    let (s, v0) = req(&app, "GET", &format!("/api/memories/{ttl_id}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v0}");
+    assert_eq!(
+        v0["status"].as_str().unwrap(),
+        "pending",
+        "新写恒落待审：{v0}"
     );
 
-    // 3) UI 批准转 active（同本文件 ui_edit 用例的 form 手法）
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/ui/memories/{ttl_id}/status"))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("status=active"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    // 3) 批准转 active（REST PATCH）
+    let (s3, v3) = req(
+        &app,
+        "PATCH",
+        &format!("/api/memories/{ttl_id}"),
+        Some(r#"{"status":"active"}"#.into()),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{v3}");
 
     // 4) 检索（列表面，静态前端 /app/search 同门面）：命中 hit 带 TTL
     let (s, v) = req(
@@ -400,13 +389,16 @@ async fn ui_shows_expires_at_in_list_queue_and_detail() {
         "hit 带 TTL（expires_at）：{v}"
     );
 
-    // 5) 详情 fields 表：expires_at 行 + RFC3339 值
-    let (s, page) = req(&app, "GET", &format!("/memories/{ttl_id}"), None).await;
+    // 5) 详情（REST 单读——旧 /memories/{id} 详情页已退役）：expires_at
+    //    原值在场
+    let (s, v5) = req(&app, "GET", &format!("/api/memories/{ttl_id}"), None).await;
     assert_eq!(s, StatusCode::OK);
-    let page = page.as_str().unwrap();
     assert!(
-        page.contains("<th>expires_at</th><td>2030-01-01"),
-        "详情表 expires_at 行带值：{page}"
+        v5["expires_at"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("2030-01-01"),
+        "详情 expires_at 带值：{v5}"
     );
 
     // 6) 无 TTL 记忆：详情表恒有 expires_at 行、值 `—`（em dash）；
@@ -420,14 +412,13 @@ async fn ui_shows_expires_at_in_list_queue_and_detail() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let forever_id = v["id"].as_str().unwrap().to_string();
-    let (s, page) = req(&app, "GET", &format!("/memories/{forever_id}"), None).await;
+    let (s, v6) = req(&app, "GET", &format!("/api/memories/{forever_id}"), None).await;
     assert_eq!(s, StatusCode::OK);
-    let page = page.as_str().unwrap();
     assert!(
-        page.contains("<tr><th>expires_at</th><td>—</td></tr>"),
-        "永续行详情表 expires_at 渲 `—`：{page}"
+        v6["expires_at"].is_null(),
+        "永续行 expires_at 恒 null：{v6}"
     );
-    // 首页 303 → 静态前端（同前）；永续零漂移改 REST hit 面断言
+    // 永续零漂移改 REST hit 面断言
     let (s, v) = req(&app, "GET", "/api/search?q=%E6%B0%B8%E7%BB%AD", None).await;
     assert_eq!(s, StatusCode::OK);
     let hits = v["hits"].as_array().cloned().unwrap_or_default();
