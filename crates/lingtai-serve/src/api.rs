@@ -4360,6 +4360,9 @@ pub(crate) const USER_EVENT_DELETED: &str = "user.deleted";
 /// M50 Task 5（spec §3）：角色变更审计——payload 含 username + is_admin
 /// （目标账号 + 变更后角色；仍无 token 面）。
 pub(crate) const USER_EVENT_ROLE_CHANGED: &str = "user.role_changed";
+/// v24（2026-12-01）：用户档案变更审计——payload 含 username +
+/// display_name/email（请求镜像；None = 未改字段，Some = 终值语义同 PATCH）。
+pub(crate) const USER_EVENT_PROFILE_UPDATED: &str = "user.profile_updated";
 /// M50 Task 6（spec §3）：令牌吊销审计——payload 含 username + id
 /// （定向吊销键；token 明文/hash 永不进事件）。
 pub(crate) const USER_EVENT_TOKEN_REVOKED: &str = "user.token_revoked";
@@ -4370,6 +4373,9 @@ pub(crate) const USER_EVENT_TOKEN_REVOKED: &str = "user.token_revoked";
 pub(crate) struct UserDto {
     username: String,
     is_admin: bool,
+    /// v24（2026-12-01）：姓名 / 邮箱（人读档案；None = 未设）。
+    display_name: Option<String>,
+    email: Option<String>,
     created_at: String,
     disabled_at: Option<String>,
 }
@@ -4379,6 +4385,8 @@ impl UserDto {
         Self {
             username: u.username.clone(),
             is_admin: u.is_admin,
+            display_name: u.display_name.clone(),
+            email: u.email.clone(),
             created_at: u.created_at.clone(),
             disabled_at: u.disabled_at.clone(),
         }
@@ -4397,6 +4405,10 @@ pub(crate) struct UserTokenDto {
 pub(crate) struct UserRoleDto {
     username: String,
     is_admin: bool,
+    /// v24：PATCH 响应回显档案终态（读回源行——多字段 PATCH 后各字段
+    /// 现值由服务端权威，不回显请求镜像）。
+    display_name: Option<String>,
+    email: Option<String>,
 }
 
 /// 令牌 wire 形态（M50，spec §3）：`{id, label, created_at}`——源
@@ -4541,6 +4553,11 @@ struct CreateUserRequest {
     username: String,
     #[serde(default)]
     is_admin: bool,
+    /// v24：建号可携档案（缺省未设；建号后编辑面可改）。
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 async fn users_create(
@@ -4588,6 +4605,17 @@ async fn users_create(
         .await
     {
         return error_response(e);
+    }
+    // v24：建号可携档案（可选步——失败仅响应该错，账号已建可编辑补档）
+    if req.display_name.is_some() || req.email.is_some() {
+        if let Err(e) = st
+            .lt
+            .store
+            .update_user_profile(&username, req.display_name.as_deref(), req.email.as_deref())
+            .await
+        {
+            return error_response(e);
+        }
     }
     let actor = user_mgmt_actor(&auth, &headers);
     audit_user_event(&st, USER_EVENT_CREATED, &actor, &username).await;
@@ -4718,8 +4746,16 @@ async fn users_delete(
 /// is_admin）；200 回 `{username, is_admin}`。UI 表单
 /// `/ui/users/{username}/set-admin` 同口径消费（Task 7）。
 #[derive(Deserialize)]
-struct SetAdminRequest {
+/// PATCH /api/users/{u} 请求（v24 扩展，**is_admin 必填语义零漂移**——
+/// 缺键 422 既有契约不动）；`display_name` / `email` 为 additive 可选：
+/// `None` = 不改、`Some("")` = 清空、`Some(v)` = 设值（v23 note 同款
+/// 语义）。UI 编辑面恒带 is_admin 现值。
+struct PatchUserRequest {
     is_admin: bool,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 async fn users_set_admin(
@@ -4727,7 +4763,7 @@ async fn users_set_admin(
     auth: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Path(username): Path<String>,
-    Json(req): Json<SetAdminRequest>,
+    Json(req): Json<PatchUserRequest>,
 ) -> Response {
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
@@ -4737,26 +4773,65 @@ async fn users_set_admin(
     if let Err(resp) = get_target_user(&st, &username).await {
         return resp;
     }
-    let applied = match st.lt.store.set_user_admin(&username, req.is_admin).await {
-        Ok(b) => b,
-        Err(e) => return error_response(e),
-    };
-    if !applied {
-        return last_admin_locked_response(&username);
+    // 角色步（必填语义零漂移；末超管锁死判定不变）
+    {
+        let applied = match st.lt.store.set_user_admin(&username, req.is_admin).await {
+            Ok(b) => b,
+            Err(e) => return error_response(e),
+        };
+        if !applied {
+            return last_admin_locked_response(&username);
+        }
+        let actor = user_mgmt_actor(&auth, &headers);
+        audit_user_event_payload(
+            &st,
+            USER_EVENT_ROLE_CHANGED,
+            &actor,
+            serde_json::json!({ "username": username, "is_admin": req.is_admin }),
+        )
+        .await;
     }
-    let actor = user_mgmt_actor(&auth, &headers);
-    audit_user_event_payload(
-        &st,
-        USER_EVENT_ROLE_CHANGED,
-        &actor,
-        serde_json::json!({ "username": username, "is_admin": req.is_admin }),
-    )
-    .await;
+    // 档案步（v24：display_name/email 逐字段独立——None 不改 / Some 覆盖）
+    if req.display_name.is_some() || req.email.is_some() {
+        if let Err(e) = st
+            .lt
+            .store
+            .update_user_profile(&username, req.display_name.as_deref(), req.email.as_deref())
+            .await
+        {
+            return error_response(e);
+        }
+        let actor = user_mgmt_actor(&auth, &headers);
+        audit_user_event_payload(
+            &st,
+            USER_EVENT_PROFILE_UPDATED,
+            &actor,
+            serde_json::json!({
+                "username": username,
+                "display_name": req.display_name,
+                "email": req.email,
+            }),
+        )
+        .await;
+    }
+    // 读回终态（多字段 PATCH 后档案现值由服务端权威）
+    let row = match st.lt.store.get_user(&username).await {
+        Ok(Some(r)) => r,
+        _ => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": format!("user {username:?} 并发删除") })),
+            )
+                .into_response();
+        }
+    };
     (
         StatusCode::OK,
         Json(UserRoleDto {
             username,
-            is_admin: req.is_admin,
+            is_admin: row.is_admin,
+            display_name: row.display_name,
+            email: row.email,
         }),
     )
         .into_response()

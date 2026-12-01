@@ -622,6 +622,10 @@ pub struct UserRecord {
     pub username: String,
     /// 全局超管（旁路一切 scope ACL；与 scope_acl 的范围授权两层正交）。
     pub is_admin: bool,
+    /// 姓名（v24，管理面人读档案；None = 未设——认证/授权语义不参与）。
+    pub display_name: Option<String>,
+    /// 邮箱（v24，管理面人读档案；None = 未设——通知外发等消费面递延）。
+    pub email: Option<String>,
     /// RFC3339 创建时间。
     pub created_at: String,
     /// RFC3339 软禁用时间（None = 启用中；禁用即认证失效）。
@@ -2183,6 +2187,18 @@ pub trait StoreBackend: Send + Sync {
     /// 返回是否生效（false = 锁死拒绝或行不存在，调用方以前置
     /// [`StoreBackend::get_user`] 区分 404 与 409）。
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool>;
+
+    /// 用户档案更新（v24）：`display_name` / `email` 逐字段独立——
+    /// `None` = 不改；`Some("")` = 清空；`Some(v)` = 设值。行不存在 →
+    /// `Ok(false)`（[`Self::set_user_admin`] 同款 bool；REST 404 由调用
+    /// 方前置 get_user 收口）。档案是人读元数据：认证/授权/审计语义均
+    /// 不参与。
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool>;
 
     /// 软禁用/启用（`disabled=true` 落当前时间戳；false 置 NULL）；用户
     /// 不存在 → `CoreError::NotFound`。**最后超管锁死保护**：disable 走

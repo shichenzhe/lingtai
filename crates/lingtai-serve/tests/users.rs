@@ -320,10 +320,12 @@ async fn users_lifecycle_and_plaintext_never_stored() {
         serde_json::json!([{
             "username": "alice",
             "is_admin": false,
+            "display_name": null,
+            "email": null,
             "created_at": v[0]["created_at"].as_str().unwrap(),
             "disabled_at": null,
         }]),
-        "列表：username/is_admin/created_at/disabled_at，无 token_hash 字段"
+        "列表：username/is_admin/display_name/email/created_at/disabled_at，无 token_hash 字段（v24 档案键 additive）"
     );
 
     // 用户 token 三通道解析（DB 身份源，R-M15 认证路径）
@@ -812,8 +814,8 @@ async fn users_patch_is_admin_promote_demote_missing_and_last_admin_lock() {
     assert_eq!(resp.status(), StatusCode::OK, "提升应 200");
     assert_eq!(
         json_body(resp).await,
-        serde_json::json!({ "username": "alice", "is_admin": true }),
-        "响应回显 {{username, is_admin}}"
+        serde_json::json!({ "username": "alice", "is_admin": true, "display_name": null, "email": null }),
+        "响应回显 {{username, is_admin, display_name, email}}（v24 档案键 additive）"
     );
 
     // 管理面读路径同源反映
@@ -838,7 +840,7 @@ async fn users_patch_is_admin_promote_demote_missing_and_last_admin_lock() {
     assert_eq!(resp.status(), StatusCode::OK, "降级应 200");
     assert_eq!(
         json_body(resp).await,
-        serde_json::json!({ "username": "alice", "is_admin": false })
+        serde_json::json!({ "username": "alice", "is_admin": false, "display_name": null, "email": null })
     );
 
     // 缺用户：404

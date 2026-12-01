@@ -1731,6 +1731,20 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         lingtai_core::backend::StoreBackend::set_user_admin(self.inner.as_ref(), username, is_admin)
             .await
     }
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        lingtai_core::backend::StoreBackend::update_user_profile(
+            self.inner.as_ref(),
+            username,
+            display_name,
+            email,
+        )
+        .await
+    }
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::set_user_disabled(
             self.inner.as_ref(),

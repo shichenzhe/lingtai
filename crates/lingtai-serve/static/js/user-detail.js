@@ -52,6 +52,8 @@ function render() {
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">用户名</span><span class="v"><b>${esc(u.username)}</b></span></div>
+      <div class="kv"><span class="k">姓名</span><span class="v">${esc(u.display_name || "—")}</span></div>
+      <div class="kv"><span class="k">邮箱</span><span class="v">${esc(u.email || "—")}</span></div>
       <div class="kv"><span class="k">角色</span><span class="v">${u.is_admin ? "全局超管（旁路 scope ACL）" : "普通用户"}</span></div>
       <div class="kv"><span class="k">状态</span><span class="v">${disabled ? `禁用（${esc(fmtAt(u.disabled_at))}）` : "启用中"}</span></div>
       <div class="kv"><span class="k">创建时间</span><span class="v">${esc(fmtAt(u.created_at))}</span></div>
@@ -94,15 +96,20 @@ function render() {
     modalForm({
       title: `编辑用户：${u.username}`, icon: "✎", okText: "保 存",
       fields: [
-        { name: "username_ro", label: "用户名（主键，不可改）", value: u.username, span: 2 },
+        { name: "display_name", label: "姓名", value: u.display_name ?? "", placeholder: "人读档案（可选）" },
+        { name: "email", label: "邮箱", value: u.email ?? "", placeholder: "name@example.com（可选）" },
         { name: "is_admin", label: "全局超管（旁路 scope ACL）", type: "checkbox", value: u.is_admin, span: 2 },
       ],
       onSubmit: async (v, h) => {
+        // is_admin 必填（wire 契约）恒带现值；档案字段仅在变化时携带
+        const body = { is_admin: v.is_admin };
+        if (v.display_name.trim() !== (u.display_name ?? "")) body.display_name = v.display_name.trim();
+        if (v.email.trim() !== (u.email ?? "")) body.email = v.email.trim();
         try {
           await api(`/api/users/${encodeURIComponent(u.username)}`, {
-            method: "PATCH", body: JSON.stringify({ is_admin: v.is_admin }),
+            method: "PATCH", body: JSON.stringify(body),
           });
-          message(v.is_admin ? "已设为超管" : "已撤销超管");
+          message("用户已保存");
           h.close();
           await reload();
         } catch (e) { h.setError(e.message); }

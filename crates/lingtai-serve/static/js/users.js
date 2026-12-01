@@ -42,11 +42,12 @@ function render() {
   const rows = filtered();
   const table = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>用户名</th><th>角色</th><th>状态</th>
+      <thead><tr><th>用户名</th><th>姓名</th><th>角色</th><th>状态</th>
         <th>创建时间</th></tr></thead>
       <tbody>${rows.map((u) => `
         <tr class="rowlink" data-x="${esc(u.username)}" title="点击进详情">
           <td class="strong">${esc(u.username)}</td>
+          <td>${esc(u.display_name || "—")}</td>
           <td>${u.is_admin
             ? `<span class="lt-tag purple">超管</span>`
             : `<span class="lt-tag default">普通</span>`}</td>
@@ -111,14 +112,21 @@ function openCreate() {
   modalForm({
     title: "新建用户", icon: "✚", okText: "建 号",
     fields: [
-      { name: "username", label: "用户名", required: true, span: 2,
+      { name: "username", label: "用户名", required: true,
         placeholder: "小写字母/数字开头，可含 - _，至多 32 字符" },
+      { name: "display_name", label: "姓名（可选）", placeholder: "人读档案" },
+      { name: "email", label: "邮箱（可选）", placeholder: "name@example.com" },
       { name: "is_admin", label: "全局超管（旁路 scope ACL）", type: "checkbox", span: 2 },
     ],
     onSubmit: async (v, h) => {
       try {
         const r = await api("/api/users", {
-          method: "POST", body: JSON.stringify({ username: v.username.trim(), is_admin: v.is_admin }),
+          method: "POST",
+          body: JSON.stringify({
+            username: v.username.trim(), is_admin: v.is_admin,
+            display_name: v.display_name.trim() || null,
+            email: v.email.trim() || null,
+          }),
         });
         h.close();
         showSecret(`用户 ${r.username} 已创建`, r.token);

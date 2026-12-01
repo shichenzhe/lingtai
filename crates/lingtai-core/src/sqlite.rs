@@ -206,11 +206,13 @@ CREATE TABLE IF NOT EXISTS gen_cache (
 /// 按需重建，README 迁移 runbook）。`IF NOT EXISTS` 幂等。
 const MIGRATE_V8: &str = "
 CREATE TABLE IF NOT EXISTS users (
-  username    TEXT PRIMARY KEY,
-  token_hash  TEXT NOT NULL UNIQUE,
-  is_admin    BOOLEAN NOT NULL,
-  created_at  TEXT NOT NULL,
-  disabled_at TEXT
+  username     TEXT PRIMARY KEY,
+  token_hash   TEXT NOT NULL UNIQUE,
+  is_admin     BOOLEAN NOT NULL,
+  display_name TEXT,
+  email        TEXT,
+  created_at   TEXT NOT NULL,
+  disabled_at  TEXT
 );
 ";
 
@@ -622,6 +624,22 @@ fn migrate_v23(conn: &Connection) -> anyhow::Result<()> {
     if !column_exists(conn, "scope_meta", "note")? {
         conn.execute("ALTER TABLE scope_meta ADD COLUMN note TEXT", [])
             .context("add scope_meta.note (v23)")?;
+    }
+    Ok(())
+}
+
+/// v24 迁移（2026-12-01，用户档案）：users 加 `display_name TEXT` +
+/// `email TEXT`（人读档案，认证/授权不参与；NULL = 未设）。与 v20-v23
+/// 同房式：幂等（column_exists 守卫）、纯加列不触行、零回填；单语句
+/// 原子。与 PG `MIGRATE_V24` 等价。
+fn migrate_v24(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "users", "display_name")? {
+        conn.execute("ALTER TABLE users ADD COLUMN display_name TEXT", [])
+            .context("add users.display_name (v24)")?;
+    }
+    if !column_exists(conn, "users", "email")? {
+        conn.execute("ALTER TABLE users ADD COLUMN email TEXT", [])
+            .context("add users.email (v24)")?;
     }
     Ok(())
 }
@@ -1193,6 +1211,19 @@ impl SqliteStore {
                  自愈补列,行数据不动"
             );
             migrate_v23(&conn).context("self-heal add scope_meta.note (v23)")?;
+        }
+        if version < 24 {
+            // 2026-12-01(用户档案):users 加 display_name/email 两列(纯加列
+            // 零回填;幂等守卫在 migrate_v24 内)
+            migrate_v24(&conn).context("migrate to v24 (users profile)")?;
+        } else if !column_exists(&conn, "users", "display_name")?
+            || !column_exists(&conn, "users", "email")?
+        {
+            tracing::info!(
+                "users.display_name/email 列缺失(user_version=24 已记账):\
+                 自愈补列,行数据不动"
+            );
+            migrate_v24(&conn).context("self-heal add users profile (v24)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -3042,8 +3073,10 @@ impl SqliteStore {
         Ok(UserRecord {
             username: r.get(0)?,
             is_admin: r.get(1)?,
-            created_at: r.get(2)?,
-            disabled_at: r.get(3)?,
+            display_name: r.get(2)?,
+            email: r.get(3)?,
+            created_at: r.get(4)?,
+            disabled_at: r.get(5)?,
         })
     }
 
@@ -3074,7 +3107,7 @@ impl SqliteStore {
     ) -> anyhow::Result<Option<UserRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT u.username, u.is_admin, u.created_at, u.disabled_at
+            "SELECT u.username, u.is_admin, u.display_name, u.email, u.created_at, u.disabled_at
                FROM user_tokens t JOIN users u ON u.username = t.username
               WHERE t.token_hash = ?1 AND u.disabled_at IS NULL
                 AND (t.expires_at IS NULL OR t.expires_at > ?2)",
@@ -3090,7 +3123,7 @@ impl SqliteStore {
     pub(crate) fn get_user(&self, username: &str) -> anyhow::Result<Option<UserRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT username, is_admin, created_at, disabled_at FROM users WHERE username = ?1",
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users WHERE username = ?1",
         )?;
         let mut rows = stmt.query_map(params![username], Self::row_to_user)?;
         match rows.next() {
@@ -3103,10 +3136,29 @@ impl SqliteStore {
     pub(crate) fn list_users(&self) -> anyhow::Result<Vec<UserRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT username, is_admin, created_at, disabled_at FROM users ORDER BY username ASC",
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users ORDER BY username ASC",
         )?;
         let rows = stmt.query_map([], Self::row_to_user)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 用户档案更新（v24）：逐字段独立（None = 不改；Some("") = 清空）；
+    /// 返回是否有行（行不存在 Ok(false)，set_user_admin 同款）。
+    pub(crate) fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE users SET
+               display_name = COALESCE(?2, display_name),
+               email = COALESCE(?3, email)
+             WHERE username = ?1",
+            params![username, display_name, email],
+        )?;
+        Ok(n > 0)
     }
 
     /// 建用户 + 首枚令牌（v16 起 token 面在 user_tokens；username 主键 /
@@ -5851,6 +5903,22 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let username = username.to_string();
         on_blocking_pool(move || store.set_user_admin(&username, is_admin)).await
+    }
+
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let username = username.to_string();
+        let display_name = display_name.map(str::to_string);
+        let email = email.map(str::to_string);
+        on_blocking_pool(move || {
+            store.update_user_profile(&username, display_name.as_deref(), email.as_deref())
+        })
+        .await
     }
 
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {

@@ -94,7 +94,7 @@ use crate::sqlite::{
 /// 上下文标记——encode 门 `NOT untrusted` 下推排除，读面照常）+
 /// conflicts 矛盾裁决表（A3——本批只建表不接线，落表与裁决面归
 /// T3/T4；时间列 TIMESTAMPTZ，与 SQLite 同号同义）。
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -265,11 +265,13 @@ const MIGRATE_V7: &str = "CREATE TABLE IF NOT EXISTS gen_cache (
 /// 唯一索引（认证等值查表；明文 token 永不落库，R-M15-1）；时间列 TEXT
 /// RFC3339（行形状跨后端一致）。`IF NOT EXISTS` 幂等。
 const MIGRATE_V8: &str = "CREATE TABLE IF NOT EXISTS users (
-      username    TEXT PRIMARY KEY,
-      token_hash  TEXT NOT NULL UNIQUE,
-      is_admin    BOOLEAN NOT NULL,
-      created_at  TEXT NOT NULL,
-      disabled_at TEXT
+      username     TEXT PRIMARY KEY,
+      token_hash   TEXT NOT NULL UNIQUE,
+      is_admin     BOOLEAN NOT NULL,
+      display_name TEXT,
+      email        TEXT,
+      created_at   TEXT NOT NULL,
+      disabled_at  TEXT
     )";
 
 /// v9（M16，spec §12.12-3，PG 专属）：pg_search BM25 索引——memories
@@ -609,6 +611,15 @@ const MIGRATE_V22: &[&str] = &[
 /// 版本账守卫；自愈列探针重放见 [`migrate`]）。
 const MIGRATE_V23: &[&str] = &["ALTER TABLE scope_meta ADD COLUMN IF NOT EXISTS note TEXT"];
 
+/// v24（2026-12-01，用户档案，与 SQLite `migrate_v24` 语义等价）：users
+/// 加 `display_name TEXT` + `email TEXT`（人读档案，认证/授权不参与；
+/// NULL = 未设）。纯加列零回填、幂等（`IF NOT EXISTS` 列步由版本账守卫，
+/// 自愈列探针重放见 [`migrate`]）。
+const MIGRATE_V24: &[&str] = &[
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT",
+];
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -674,6 +685,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (21, MIGRATE_V21.iter().map(|s| (*s).to_string()).collect()),
         (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
         (23, MIGRATE_V23.iter().map(|s| (*s).to_string()).collect()),
+        (24, MIGRATE_V24.iter().map(|s| (*s).to_string()).collect()),
     ]
 }
 
@@ -2057,6 +2069,35 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                     .context("self-heal scope_meta.note (v23)")?;
             }
         }
+        // v24 自愈：users.display_name/email 列缺失（DBA DROP COLUMN 残态）
+        // → 重放 v24（语句幂等）。纯结构自愈，行数据不动。
+        let has_profile: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('users') AND attname = 'display_name')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check users.display_name presence")?;
+        let has_email: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('users') AND attname = 'email')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check users.email presence")?;
+        if !has_profile || !has_email {
+            tracing::info!(
+                "users.display_name/email 列缺失（schema_migrations 已记 v24）：自愈补列，行数据不动"
+            );
+            for stmt in MIGRATE_V24 {
+                sqlx::query(stmt)
+                    .execute(pool)
+                    .await
+                    .context("self-heal users profile (v24)")?;
+            }
+        }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
     // 统一收口——见上方 migrate_v16_stmts 注释，不在此重复。）
@@ -2120,8 +2161,10 @@ impl PgStore {
         Ok(UserRecord {
             username: r.try_get(0).context("decode user username")?,
             is_admin: r.try_get(1).context("decode user is_admin")?,
-            created_at: r.try_get(2).context("decode user created_at")?,
-            disabled_at: r.try_get(3).context("decode user disabled_at")?,
+            display_name: r.try_get(2).context("decode user display_name")?,
+            email: r.try_get(3).context("decode user email")?,
+            created_at: r.try_get(4).context("decode user created_at")?,
+            disabled_at: r.try_get(5).context("decode user disabled_at")?,
         })
     }
 
@@ -3969,7 +4012,7 @@ impl StoreBackend for PgStore {
         token_hash: &str,
     ) -> anyhow::Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT u.username, u.is_admin, u.created_at, u.disabled_at
+            "SELECT u.username, u.is_admin, u.display_name, u.email, u.created_at, u.disabled_at
                FROM user_tokens t JOIN users u ON u.username = t.username
               WHERE t.token_hash = $1 AND u.disabled_at IS NULL
                 AND (t.expires_at IS NULL OR t.expires_at > $2)",
@@ -3985,7 +4028,7 @@ impl StoreBackend for PgStore {
     /// 单个用户精确读（管理面前置查询）。
     async fn get_user(&self, username: &str) -> anyhow::Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT username, is_admin, created_at, disabled_at FROM users WHERE username = $1",
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users WHERE username = $1",
         )
         .bind(username)
         .fetch_optional(&self.pool)
@@ -3998,7 +4041,7 @@ impl StoreBackend for PgStore {
     /// SQLite BINARY 序跨后端同形）。
     async fn list_users(&self) -> anyhow::Result<Vec<UserRecord>> {
         let rows = sqlx::query(
-            "SELECT username, is_admin, created_at, disabled_at FROM users \
+            "SELECT username, is_admin, display_name, email, created_at, disabled_at FROM users \
              ORDER BY username COLLATE \"C\" ASC",
         )
         .fetch_all(&self.pool)
@@ -4191,6 +4234,29 @@ impl StoreBackend for PgStore {
         .execute(&self.pool)
         .await
         .context("set user admin guarded by last-admin lock")?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// 用户档案更新（v24）：逐字段独立（None = 不改；Some("") = 清空——
+    /// COALESCE 形态）；行不存在 → Ok(false)（set_user_admin 同款）。
+    async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let res = sqlx::query(
+            "UPDATE users SET
+               display_name = COALESCE($2, display_name),
+               email = COALESCE($3, email)
+             WHERE username = $1",
+        )
+        .bind(username)
+        .bind(display_name)
+        .bind(email)
+        .execute(&self.pool)
+        .await
+        .context("update user profile")?;
         Ok(res.rows_affected() > 0)
     }
 
