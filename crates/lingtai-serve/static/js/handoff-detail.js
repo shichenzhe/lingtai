@@ -59,7 +59,8 @@ function render() {
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>交接单 <code>${esc(d.id.slice(0, 16))}</code></span>
-    <span class="extra">${STATUS_TAG[d.status] ?? esc(d.status)}</span></div>
+    <span class="extra">${STATUS_TAG[d.status] ?? esc(d.status)}
+      <button class="lt-btn sm" id="btn-back">← 返回列表</button></span></div>
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">单号</span><span class="v"><code>${esc(d.id)}</code>${
@@ -76,7 +77,6 @@ function render() {
       <div class="kv"><span class="k">记忆快照</span><span class="v">${jv(d.memory_snapshots ?? [])}</span></div>
       <div class="actions-row">
         ${actionsHtml(d)}
-        <button class="lt-btn sm" id="btn-back">← 返回列表</button>
       </div>
     </div>
   </div>

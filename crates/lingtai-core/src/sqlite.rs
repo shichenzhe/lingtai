@@ -399,6 +399,7 @@ CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(\"user\");
 CREATE TABLE IF NOT EXISTS scope_meta (
   scope       TEXT PRIMARY KEY,
   visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+  note        TEXT,
   created_at  TEXT NOT NULL,
   modified_at TEXT NOT NULL
 );
@@ -610,6 +611,18 @@ fn migrate_v22(conn: &Connection) -> anyhow::Result<()> {
     }
     conn.execute_batch(MIGRATE_V22_CONFLICTS)
         .context("create conflicts table (v22)")?;
+    Ok(())
+}
+
+/// v23 迁移（2026-12-01，Web UI 项目备注）：scope_meta 加 `note TEXT`
+/// （NULL = 无备注；scope 人读说明——项目/团队备注，管理面维护，治理
+/// 语义不参与）。与 v20/v21 同房式：幂等（column_exists 守卫）、纯加列
+/// 不触行、零回填；单语句原子无须事务包裹。与 PG `MIGRATE_V23` 等价。
+fn migrate_v23(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "scope_meta", "note")? {
+        conn.execute("ALTER TABLE scope_meta ADD COLUMN note TEXT", [])
+            .context("add scope_meta.note (v23)")?;
+    }
     Ok(())
 }
 
@@ -1167,6 +1180,19 @@ impl SqliteStore {
                  自愈重放 v22 补齐,行数据不动(M86)"
             );
             migrate_v22(&conn).context("self-heal v22 (transcripts.untrusted + conflicts)")?;
+        }
+        if version < 23 {
+            // 2026-12-01（Web UI 项目备注）：scope_meta 加 note 列(纯加列
+            // 零回填;幂等守卫在 migrate_v23 内)
+            migrate_v23(&conn).context("migrate to v23 (scope_meta.note)")?;
+        } else if !column_exists(&conn, "scope_meta", "note")? {
+            // v23 自愈(M10-TA4 教义):user_version=23 已记账但列缺失
+            //(DROP COLUMN 残态)→ info + 补列(migrate_v23 幂等)。
+            tracing::info!(
+                "scope_meta.note 列缺失(user_version=23 已记账):\
+                 自愈补列,行数据不动"
+            );
+            migrate_v23(&conn).context("self-heal add scope_meta.note (v23)")?;
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -2965,7 +2991,7 @@ impl SqliteStore {
     pub(crate) fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT scope, visibility, created_at, modified_at FROM scope_meta \
+            "SELECT scope, visibility, note, created_at, modified_at FROM scope_meta \
              ORDER BY scope ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2973,27 +2999,30 @@ impl SqliteStore {
             Ok(ScopeMetaRow {
                 scope: r.get(0)?,
                 visibility: Visibility::parse(&visibility).map_err(|e| from_sql_conv(1, e))?,
-                created_at: r.get(2)?,
-                modified_at: r.get(3)?,
+                note: r.get(2)?,
+                created_at: r.get(3)?,
+                modified_at: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 档位行 UPSERT。
+    /// 档位行 UPSERT（visibility + note 全行覆盖）。
     pub(crate) fn upsert_scope_meta(
         &self,
         scope: &str,
         visibility: Visibility,
+        note: Option<&str>,
     ) -> anyhow::Result<()> {
         let conn = self.inner.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO scope_meta (scope, visibility, created_at, modified_at)
-             VALUES (?1, ?2, ?3, ?3)
+            "INSERT INTO scope_meta (scope, visibility, note, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
              ON CONFLICT(scope) DO UPDATE SET
                visibility = excluded.visibility,
+               note = excluded.note,
                modified_at = excluded.modified_at",
-            params![scope, visibility.as_str(), now_rfc3339()],
+            params![scope, visibility.as_str(), note, now_rfc3339()],
         )?;
         Ok(())
     }
@@ -5718,10 +5747,16 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_scope_meta()).await
     }
 
-    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()> {
+    async fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: Visibility,
+        note: Option<&str>,
+    ) -> anyhow::Result<()> {
         let store = self.clone();
         let scope = scope.to_string();
-        on_blocking_pool(move || store.upsert_scope_meta(&scope, visibility)).await
+        let note = note.map(str::to_string);
+        on_blocking_pool(move || store.upsert_scope_meta(&scope, visibility, note.as_deref())).await
     }
 
     async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
@@ -9164,10 +9199,10 @@ mod tests {
         assert_ne!(rows[1].created_at, rows[1].modified_at); // 首插定 vs 每写刷新
         lt.delete_team_member("team:eng", "ghost").await.unwrap(); // 幂等空转
         // 档位 UPSERT 覆盖 + 删除（回缺省）
-        lt.upsert_scope_meta("team:eng", Visibility::Private)
+        lt.upsert_scope_meta("team:eng", Visibility::Private, None)
             .await
             .unwrap();
-        lt.upsert_scope_meta("team:eng", Visibility::Internal)
+        lt.upsert_scope_meta("team:eng", Visibility::Internal, None)
             .await
             .unwrap();
         assert_eq!(
@@ -9177,7 +9212,7 @@ mod tests {
         lt.delete_scope_meta("team:eng").await.unwrap();
         assert!(lt.list_scope_meta().await.unwrap().is_empty());
         // 自愈：DROP 后重开补建空表
-        lt.upsert_scope_meta("project:x", Visibility::Private)
+        lt.upsert_scope_meta("project:x", Visibility::Private, None)
             .await
             .unwrap();
         drop(lt);

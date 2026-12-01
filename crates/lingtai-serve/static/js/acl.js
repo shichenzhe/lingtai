@@ -78,6 +78,7 @@ function render() {
       <select class="lt-select" name="role"><option value="">全部角色</option>${
         ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${filters.role === v ? " selected" : ""}>${esc(l.split("（")[0])}</option>`).join("")}</select></div>
     <button class="lt-btn primary" type="submit">搜 索</button>
+    <button class="lt-btn" type="button" id="btn-reset">重 置</button>
   </form>
   <div class="lt-card-body p0">${filtered().length
     ? `<div class="lt-tablewrap"><table class="lt-table">
@@ -99,6 +100,8 @@ function render() {
 <p class="text-body-3" style="margin:10px 2px 0">默认策略（无行时）：personal:&lt;user&gt; 仅本人 admin，其余用户无权限；
 team:* 及其余共享 scope 已认证 reader；超管恒 admin。显式行覆盖默认。范围下拉 = 团队 / 项目 / 用户实体并集——全新 scope 须先建实体。</p>`;
 
+  const rst = $("btn-reset");
+  if (rst) rst.onclick = () => { filters.scope = ""; filters.user = ""; filters.role = ""; render(); };
   const tb = $("toolbar");
   if (tb) tb.onsubmit = (ev) => {
     ev.preventDefault();

@@ -329,10 +329,10 @@ async fn teams_list_aggregate_union_distinct_and_internal_default() {
     StoreBackend::upsert_team_member(&*lt.store, "team:beta", "carol", Role::Admin)
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "team:beta", Visibility::Private)
+    StoreBackend::upsert_scope_meta(&*lt.store, "team:beta", Visibility::Private, None)
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:demo", Visibility::Internal)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:demo", Visibility::Internal, None)
         .await
         .unwrap();
 
@@ -435,7 +435,7 @@ async fn scope_meta_project_ceiling_409_and_tighten_ok() {
     StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None)
         .await
         .unwrap();
 
@@ -510,7 +510,7 @@ async fn scope_meta_team_ceiling_409_and_project_team_put_pass() {
     StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None)
         .await
         .unwrap();
     let resp = bearer(
@@ -696,7 +696,7 @@ async fn scope_meta_delete_ceiling_project_side_and_team_side_free() {
     StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None)
         .await
         .unwrap();
     let resp = bearer(
@@ -975,7 +975,7 @@ async fn teams_ui_super_page_tables_and_three_forms() {
     StoreBackend::upsert_team_member(&*lt.store, "team:eng", "carol", Role::Writer)
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "team:eng", Visibility::Private)
+    StoreBackend::upsert_scope_meta(&*lt.store, "team:eng", Visibility::Private, None)
         .await
         .unwrap();
 

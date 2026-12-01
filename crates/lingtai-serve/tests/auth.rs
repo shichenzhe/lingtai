@@ -100,10 +100,11 @@ async fn auth_off_state_current_behavior_untouched() {
     let dir = DataDir::new();
     let app = build_router(test_state(dir.path()));
 
-    // 全端点无凭证直通（现状=鉴权关，中间件未挂）
+    // 全端点无凭证直通（现状=鉴权关，中间件未挂）；首页 2026-12-01 起
+    // 302 到静态前端 /app/search（十入口铺开，ui.rs 首页重定向）
     assert_eq!(
         req(&app, "GET", "/", &[], "").await.status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
     assert_eq!(
         req(&app, "GET", "/api/index?max_lines=1", &[], "")
@@ -250,7 +251,8 @@ async fn auth_on_three_channels_pass() {
         StatusCode::OK
     );
 
-    // cookie（UI 通道）：独立/混在其他 cookie 中都命中
+    // cookie（UI 通道）：独立/混在其他 cookie 中都命中（首页 302 =
+    // 已过鉴权门、落静态前端入口重定向）
     assert_eq!(
         req(
             &app,
@@ -261,7 +263,7 @@ async fn auth_on_three_channels_pass() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
     assert_eq!(
         req(
@@ -273,7 +275,7 @@ async fn auth_on_three_channels_pass() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
 
     // /mcp 经 Bearer 过中间件：initialize 200 + 会话 id（协议面不因鉴权受损）
@@ -347,7 +349,7 @@ async fn auth_on_token_query_exchange() {
         "Set-Cookie 应含 HttpOnly/SameSite=Lax/Path=/ 全属性"
     );
 
-    // 换得的 cookie 能过鉴权（首页 200）
+    // 换得的 cookie 能过鉴权（首页 303 = 过门后落静态前端入口）
     assert_eq!(
         req(
             &app,
@@ -358,7 +360,7 @@ async fn auth_on_token_query_exchange() {
         )
         .await
         .status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
 
     // 其他查询参数保留、token 剥离（token 在首）

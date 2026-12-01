@@ -55,9 +55,18 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/webhooks.js", "text/javascript; charset=utf-8"),
         ("/static/js/stats.js", "text/javascript; charset=utf-8"),
         ("/static/js/search.js", "text/javascript; charset=utf-8"),
-        ("/static/js/memory-detail.js", "text/javascript; charset=utf-8"),
-        ("/static/js/transcript-detail.js", "text/javascript; charset=utf-8"),
-        ("/static/js/handoff-detail.js", "text/javascript; charset=utf-8"),
+        (
+            "/static/js/memory-detail.js",
+            "text/javascript; charset=utf-8",
+        ),
+        (
+            "/static/js/transcript-detail.js",
+            "text/javascript; charset=utf-8",
+        ),
+        (
+            "/static/js/handoff-detail.js",
+            "text/javascript; charset=utf-8",
+        ),
         ("/static/html/teams.html", "text/html; charset=utf-8"),
         ("/app/teams", "text/html; charset=utf-8"),
         ("/app/memories", "text/html; charset=utf-8"),

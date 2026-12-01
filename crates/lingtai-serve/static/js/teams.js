@@ -163,11 +163,14 @@ function renderMembers() {
       <select class="lt-select" name="role"><option value="">全部</option>${
         ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${state.mFilter.role === v ? " selected" : ""}>${l}</option>`).join("")}</select></div>
     <button class="lt-btn primary" type="submit">搜 索</button>
+    <button class="lt-btn" type="button" id="btn-m-reset">重 置</button>
   </form>
   <div class="lt-card-body p0">${table}</div>
 </div>
 <p class="text-body-3" style="margin:10px 2px 0">成员行决定 team 子树的默认可见主体（role_for 第三层成员通道）。</p>
 </div>`;
+  const mrst = $("btn-m-reset");
+  if (mrst) mrst.onclick = () => { state.mFilter.q = ""; state.mFilter.role = ""; renderMembers(); };
   const mtb = $("m-toolbar");
   if (mtb) mtb.onsubmit = (ev) => {
     ev.preventDefault();
@@ -206,13 +209,16 @@ function renderProjects() {
     !state.pFilter.q || r.project.includes(state.pFilter.q.trim()));
   const metaScopes = t ? [t, ...rows0.map((r) => `project:${r.project}`)] : state.metas.map((m) => m.scope);
   const metas = state.metas.filter((m) => metaScopes.includes(m.scope));
+  const noteOf = (scope) => state.metas.find((m) => m.scope === scope)?.note ?? "";
   const mapTable = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>项目</th><th>团队</th><th>修改时间</th><th class="right">操作</th></tr></thead>
+      <thead><tr><th>项目</th><th>团队</th><th>备注</th><th>修改时间</th><th class="right">操作</th></tr></thead>
       <tbody>${rows.map((r) => `
         <tr>
           <td class="strong">${esc(r.project)}</td>
           <td><code>${esc(r.team)}</code></td>
+          <td style="max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap"
+            title="${esc(noteOf(`project:${r.project}`))}">${esc(noteOf(`project:${r.project}`) || "—")}</td>
           <td>${esc(fmtAt(r.modified_at))}</td>
           <td class="right"><button class="lt-btn link" data-editp="${esc(r.project)}">编辑</button>
             <button class="lt-btn link danger" data-unmap="${esc(r.project)}">解除</button></td>
@@ -221,10 +227,12 @@ function renderProjects() {
     : EMPTY(state.pFilter.q ? "当前筛选下无项目" : "暂无归属行——该项目尚未映射团队 scope");
   const metaTable = metas.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>范围</th><th>可见性</th><th class="right">操作</th></tr></thead>
+      <thead><tr><th>范围</th><th>可见性</th><th>备注</th><th class="right">操作</th></tr></thead>
       <tbody>${metas.map((m) => `
         <tr><td><code>${esc(m.scope)}</code></td><td>${visTag(m.visibility)}</td>
-          <td class="right"><button class="lt-btn link" data-editm="${esc(m.scope)}" data-vis="${esc(m.visibility)}">调整档位</button></td></tr>`).join("")}
+          <td style="max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap"
+            title="${esc(m.note ?? "")}">${esc(m.note ?? "") || "—"}</td>
+          <td class="right"><button class="lt-btn link" data-editm="${esc(m.scope)}" data-vis="${esc(m.visibility)}">编辑</button></td></tr>`).join("")}
       </tbody></table></div>`
     : EMPTY("暂无档位行——共享 scope 根均走 internal 缺省档");
   $("panel").innerHTML = `
@@ -239,6 +247,7 @@ function renderProjects() {
     <div class="lt-field grow"><label>项目</label>
       <input class="lt-input" name="q" value="${esc(state.pFilter.q)}" placeholder="项目 slug 子串…"></div>
     <button class="lt-btn primary" type="submit">搜 索</button>
+    <button class="lt-btn" type="button" id="btn-p-reset">重 置</button>
   </form>
   <div class="lt-card-body p0">${mapTable}</div>
 </div>
@@ -249,6 +258,8 @@ function renderProjects() {
 </div>
 <p class="text-body-3" style="margin:10px 2px 0">映射是 L2 泛化的目标解析源；project 档位不得超过映射 team（违例 409 拒写）。</p>
 </div>`;
+  const prst = $("btn-p-reset");
+  if (prst) prst.onclick = () => { state.pFilter.q = ""; renderProjects(); };
   const ptb = $("p-toolbar");
   if (ptb) ptb.onsubmit = (ev) => {
     ev.preventDefault();
@@ -265,7 +276,10 @@ function renderProjects() {
     };
   }
   for (const b of $("panel").querySelectorAll("[data-editm]")) {
-    b.onclick = () => openMeta({ scope: b.dataset.editm, visibility: b.dataset.vis });
+    b.onclick = () => openMeta(
+      state.metas.find((m) => m.scope === b.dataset.editm)
+        ?? { scope: b.dataset.editm, visibility: b.dataset.vis },
+    );
   }
   for (const b of $("panel").querySelectorAll("[data-unmap]")) {
     b.onclick = async () => {
@@ -365,17 +379,21 @@ function openMeta(m) {
     ...(m ? [m.scope] : []),
   ])].sort();
   modalForm({
-    title: m ? `调整档位：${m.scope}` : "设置共享 scope 档位", icon: "🎚", okText: "保 存",
+    title: m ? `编辑档位与备注：${m.scope}` : "设置共享 scope 档位", icon: "🎚", okText: "保 存",
     fields: [
       { name: "scope", label: "范围（两段根）", required: true, value: m?.scope,
         type: "select", options: scopes.map((s) => [s, s]) },
       { name: "visibility", label: "可见性", type: "select", value: m?.visibility ?? "internal",
         options: [["internal", "内部 internal（缺省档）"], ["private", "私有 private（更收紧）"]] },
+      { name: "note", label: "备注（项目/团队说明；清空即删）", type: "textarea",
+        value: m?.note ?? "", rows: 3, span: 2, placeholder: "项目定位 / 负责人 / 备注…" },
     ],
     onSubmit: async (v, h) => {
       try {
         await api(`/api/scope-meta/${encodeURIComponent(v.scope)}`, {
-          method: "PUT", body: JSON.stringify({ visibility: v.visibility }),
+          method: "PUT",
+          // note 显式传（含空串）= 覆盖/清空；服务端缺键才保留旧值
+          body: JSON.stringify({ visibility: v.visibility, note: v.note }),
         });
         message(`档位已保存：${v.scope}`);
         h.close();

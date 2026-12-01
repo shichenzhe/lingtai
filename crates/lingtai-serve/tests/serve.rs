@@ -616,19 +616,15 @@ async fn ui_pages_render_and_escape() {
         serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
     let id = dto["id"].as_str().unwrap().to_string();
 
-    // 首页：GET / 带 <form method="get" action="/">
+    // 首页（2026-12-01 起 302 → 静态前端 /app/search；旧搜索表单页退役）
     let resp = get(&app, "/").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let page = body_string(resp.into_body()).await;
-    assert!(page.contains("<form method=\"get\" action=\"/\">"));
-
-    // 搜索页（q=演示）：snippet 的 <b> 保留、其余标签一律转义
-    let resp = get(&app, "/?q=%E6%BC%94%E7%A4%BA").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let page = body_string(resp.into_body()).await;
-    assert!(page.contains("<b>演示</b>"), "snippet 高亮 <b> 应保留");
-    assert!(!page.contains("<script>"), "未转义 script 不得出现");
-    assert!(!page.contains("<img src=x"), "未转义 title 标签不得出现");
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/app/search")
+    );
 
     // 详情页：body/title 均以转义形式出现
     let resp = get(&app, &format!("/memories/{id}")).await;
@@ -2831,19 +2827,22 @@ async fn ui_search_uses_hybrid_vector_recall() {
         "前置失败：查询与 A 存在 BM25 词重叠，语料需换词"
     );
 
-    // 搜索页 q=连接经常耗尽（URL 编码）：命中列表应含 A（向量路召回）
+    // REST 搜索 q=连接经常耗尽（URL 编码，与静态前端 /app/search 同一
+    // hybrid 门面）：命中应含 A（向量路召回）
     let resp = get(
         &app,
-        "/?q=%E8%BF%9E%E6%8E%A5%E7%BB%8F%E5%B8%B8%E8%80%97%E5%B0%BD",
+        "/api/search?q=%E8%BF%9E%E6%8E%A5%E7%BB%8F%E5%B8%B8%E8%80%97%E5%B0%BD",
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let page = body_string(resp.into_body()).await;
+    let body = body_string(resp.into_body()).await;
+    let dto: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let hits = dto["hits"].as_array().unwrap();
     assert!(
-        page.contains("数据库连接池要用 pgbouncer"),
-        "UI 搜索页应经向量路召回 A（hybrid 接线）：{page}"
+        hits.iter()
+            .any(|h| h["body"].as_str() == Some("数据库连接池要用 pgbouncer")),
+        "REST 搜索应经向量路召回 A（hybrid 接线，静态前端同门面）：{body}"
     );
-    assert!(page.contains(&format!("href=\"/memories/{}\"", a.id)));
 }
 
 // ---- M4-B3：/api/* 只读响应头 x-lingtai-storage（R-M4-2，doctor 后端探测） ----
@@ -2883,9 +2882,10 @@ async fn api_routes_carry_storage_header() {
         "错误响应同样携带后端头"
     );
 
-    // UI 页与 MCP 挂载不带头（探测面只标 /api/*）
+    // UI 页与 MCP 挂载不带头（探测面只标 /api/*）；首页现为 303 →
+    // 静态前端入口，重定向响应同样不带头
     let resp = get(&app, "/").await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(
         resp.headers().get("x-lingtai-storage").is_none(),
         "UI 页不加头"

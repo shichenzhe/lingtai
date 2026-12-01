@@ -8750,9 +8750,15 @@ mod hybrid_tests {
             &self,
             scope: &str,
             visibility: crate::backend::Visibility,
+            note: Option<&str>,
         ) -> anyhow::Result<()> {
-            crate::backend::StoreBackend::upsert_scope_meta(self.inner.as_ref(), scope, visibility)
-                .await
+            crate::backend::StoreBackend::upsert_scope_meta(
+                self.inner.as_ref(),
+                scope,
+                visibility,
+                note,
+            )
+            .await
         }
         async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
             crate::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await

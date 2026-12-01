@@ -4168,6 +4168,8 @@ fn ceiling_too_open(violations: &[(String, String)]) -> Response {
 struct ScopeMetaDto {
     scope: String,
     visibility: &'static str,
+    /// v23（2026-12-01）：scope 备注（项目/团队人读说明；NULL = 无）。
+    note: Option<String>,
 }
 
 /// GET /api/scope-meta：全量档位行（scope 升序，DAO 同序直传——
@@ -4186,6 +4188,7 @@ async fn scope_meta_list(
                 .map(|r| ScopeMetaDto {
                     scope: r.scope.clone(),
                     visibility: r.visibility.as_str(),
+                    note: r.note.clone(),
                 })
                 .collect();
             (StatusCode::OK, Json(dtos)).into_response()
@@ -4201,6 +4204,9 @@ async fn scope_meta_list(
 #[derive(Deserialize)]
 struct PutScopeMetaRequest {
     visibility: String,
+    /// v23：备注——缺省（键不在）= 保留旧值；显式传串（含空串）= 覆盖。
+    #[serde(default)]
+    note: Option<String>,
 }
 
 async fn scope_meta_put(
@@ -4236,7 +4242,25 @@ async fn scope_meta_put(
         Ok(_) => {}
         Err(e) => return error_response(e),
     }
-    match st.lt.store.upsert_scope_meta(&s, v).await {
+    // v23 note 保留语义：键不在（None）→ 沿用旧行备注（旧 UI / 旧脚本
+    // 只调档不丢备注）；显式 Some（含空串）→ 覆盖。旧值读 list 全量过
+    // 滤（档位表行数 = 治理域规模，量级可忽略）。
+    let note_owned = match &req.note {
+        Some(n) => Some(n.clone()),
+        None => st
+            .lt
+            .store
+            .list_scope_meta()
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| r.scope == s).and_then(|r| r.note)),
+    };
+    match st
+        .lt
+        .store
+        .upsert_scope_meta(&s, v, note_owned.as_deref())
+        .await
+    {
         Ok(()) => {
             // 主写已提交：事件是审计旁路（失败仅 warn，同 audit_user_event）
             let actor = user_mgmt_actor(&auth, &headers);
@@ -4250,7 +4274,11 @@ async fn scope_meta_put(
             .await;
             (
                 StatusCode::OK,
-                Json(serde_json::json!({ "scope": s, "visibility": v.as_str() })),
+                Json(serde_json::json!({
+                    "scope": s,
+                    "visibility": v.as_str(),
+                    "note": note_owned,
+                })),
             )
                 .into_response()
         }

@@ -396,10 +396,12 @@ async fn ui_acl_gate_and_nav_visibility() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // 载体页用 /memories（首页 2026-12-01 起 303 → 静态前端，nav 渲染
+    // 载体改旧版子页——nav_admin_links 可见性门语义不变）
     let resp = req(
         &app,
         "GET",
-        "/",
+        "/memories",
         &[("cookie", format!("lingtai_auth={tok_alice}").as_str())],
         "",
     )
@@ -410,8 +412,8 @@ async fn ui_acl_gate_and_nav_visibility() {
         "非超管导航不得出现 /acl 链接"
     );
 
-    // 超管：导航带 /acl 链接（首页与 /acl 页同屏）
-    for path in ["/", "/acl"] {
+    // 超管：导航带 /acl 链接（载体页与 /acl 页同屏）
+    for path in ["/memories", "/acl"] {
         let resp = req(
             &app,
             "GET",
@@ -430,7 +432,7 @@ async fn ui_acl_gate_and_nav_visibility() {
     // 无鉴权模式：导航可见（信任态同既有口径）
     let dir = DataDir::new();
     let app = build_router_with_identities(test_state(dir.path()), None);
-    let resp = req::<&str, &str>(&app, "GET", "/", &[], "").await;
+    let resp = req::<&str, &str>(&app, "GET", "/memories", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("href=\"/acl\""));
 }
@@ -894,7 +896,7 @@ async fn ui_project_team_gate_and_nav_visibility() {
     let resp = req(
         &app,
         "GET",
-        "/",
+        "/memories",
         &[("cookie", format!("lingtai_auth={tok_alice}").as_str())],
         "",
     )
@@ -906,7 +908,7 @@ async fn ui_project_team_gate_and_nav_visibility() {
     );
 
     // 超管：导航带 /teams 链接（合并页入口；首页与本页同屏）
-    for path in ["/", "/teams"] {
+    for path in ["/memories", "/teams"] {
         let resp = req(
             &app,
             "GET",
@@ -925,7 +927,7 @@ async fn ui_project_team_gate_and_nav_visibility() {
     // 无鉴权模式：导航可见（信任态同既有口径）
     let dir = DataDir::new();
     let app = build_router_with_identities(test_state(dir.path()), None);
-    let resp = req::<&str, &str>(&app, "GET", "/", &[], "").await;
+    let resp = req::<&str, &str>(&app, "GET", "/memories", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("href=\"/teams\""));
 }

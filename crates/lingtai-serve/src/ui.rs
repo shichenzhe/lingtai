@@ -47,7 +47,6 @@ use axum::routing::{get, post};
 use lingtai_core::Lingtai;
 use lingtai_core::backend::{Event, Role, VersionRow, Visibility};
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
-use lingtai_core::index::{MemFilter, SearchHit};
 use lingtai_core::model::{
     HandoffRecord, HandoffStatus, Memory, MemoryStatus, MemoryType, NewMemory, TranscriptRecord,
 };
@@ -73,7 +72,10 @@ type ReviewLists = (Vec<Memory>, Vec<(Memory, Option<String>)>, Vec<Event>);
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/", get(home))
+        // 2026-12-01 静态前端全量铺开后：首页切到 /app/search（十入口
+        // 就位，见 static/js/common.js 菜单）；旧 Rust 版页面并行保留
+        // （/memories 等直达路由与 /ui/* 表单面不动——退役须测试面收口）
+        .route("/", get(|| async { Redirect::to("/app/search") }))
         // 2026-11-30 起记忆浏览页：scope 三层命名空间视图（personal/
         // project/team）+ type/status 筛选 + offset 分页（零 JS）——
         // 数据面与 REST /api/memories 同口径（行级可见谓词 SQL 下推）
@@ -2241,76 +2243,6 @@ pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -
     )
 }
 
-#[derive(Deserialize)]
-struct HomeQuery {
-    q: Option<String>,
-}
-
-async fn home(
-    State(st): State<Arc<AppState>>,
-    Query(p): Query<HomeQuery>,
-    auth: Option<Extension<AuthContext>>,
-) -> Response {
-    let q = p.q.unwrap_or_default();
-    let results = if q.trim().is_empty() {
-        String::new()
-    } else {
-        // M10-TA2：UI 跨库检索与 REST /api/search 同口径——普通用户走
-        // 行级可见版（融合后内存谓词）；超管/无鉴权走原路径（零漂移）
-        let guard = match guard_of(&st, auth.clone()).await {
-            Ok(g) => g,
-            Err(resp) => return resp,
-        };
-        match search_rows(&st, &q, guard.scope_view().as_ref()).await {
-            Ok(rows) if rows.is_empty() => "<p class=\"meta\">无命中。</p>".to_string(),
-            Ok(rows) => render_hits(&rows),
-            Err(e) => return crate::api::error_response(e),
-        }
-    };
-    let body = format!(
-        "<h1>灵台 · 记忆</h1>\n\
-<form method=\"get\" action=\"/\">\n\
-<input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"全文检索…\">\n\
-<button type=\"submit\" class=\"primary\">搜索</button>\n</form>\n{}",
-        html_escape(&q),
-        results
-    );
-    Html(page_named(
-        "灵台 · 记忆",
-        "home",
-        &body,
-        nav_admin_links(auth.as_deref()),
-    ))
-    .into_response()
-}
-
-/// 检索 + 逐 id 回填完整记忆（同 DirectBackend 回填模式），返回 (记忆, snippet)。
-/// M4-B1 起走 `hybrid_search`（与 REST /api/search、MCP mem_search 同一
-/// 检索面）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder 时门面
-/// 内部等价纯 BM25（M1 行为），零 JS 与页面形态不变。M10-TA2 起 `view`
-/// 在场时走 `hybrid_search_visible`（跨库行级可见谓词，与 REST 同口径）。
-async fn search_rows(
-    st: &AppState,
-    q: &str,
-    view: Option<&lingtai_core::backend::ScopeView>,
-) -> anyhow::Result<Vec<(Memory, SearchHit)>> {
-    let hits = match view {
-        Some(v) => {
-            st.lt
-                .hybrid_search_visible(q, &MemFilter::default(), v, 20)
-                .await?
-        }
-        None => st.lt.hybrid_search(q, &MemFilter::default(), 20).await?,
-    };
-    let mut rows = Vec::with_capacity(hits.len());
-    for h in &hits {
-        if let Some(m) = st.lt.get(&h.id).await? {
-            rows.push((m, h.clone()));
-        }
-    }
-    Ok(rows)
-}
-
 /// M85-b（M93 T4）：TTL 行 meta 后缀「 · 到期 <RFC3339>」——仅有值时
 /// 追加；永续行返回空串（meta 行逐字节不变，零漂移铁则）。
 fn ttl_suffix(m: &Memory) -> String {
@@ -2320,36 +2252,13 @@ fn ttl_suffix(m: &Memory) -> String {
     }
 }
 
-fn render_hits(rows: &[(Memory, SearchHit)]) -> String {
-    let mut out = String::from("<ul class=\"hits\">\n");
-    for (m, hit) in rows {
-        let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
-        let date = m.modified_at.split('T').next().unwrap_or("");
-        let ttl = ttl_suffix(m);
-        out.push_str(&format!(
-            "<li>\n<a class=\"title\" href=\"/memories/{id}\">{title}</a>\n\
-<span class=\"meta\">{type_} · {status} · {date}{ttl}</span>\n\
-<p class=\"snippet\">{snippet}</p>\n</li>\n",
-            id = html_escape(&m.id),
-            title = html_escape(&title),
-            type_ = html_escape(m.type_.as_str()),
-            status = html_escape(m.status.as_str()),
-            date = html_escape(date),
-            ttl = ttl,
-            snippet = snippet_to_html(&hit.snippet),
-        ));
-    }
-    out.push_str("</ul>\n");
-    out
-}
+// ---- M2-7：审核队列 ----
 
 /// 无标题时取正文首行做展示摘要（按字符截断，避免 panic）。
 fn excerpt(body: &str) -> String {
     let first_line = body.lines().next().unwrap_or("").trim();
     first_line.chars().take(60).collect()
 }
-
-// ---- M2-7：审核队列 ----
 
 /// 版本链 reason 是否为内容编辑类快照（不携带状态语义）：判定与前缀集
 /// 收口在 core（`lingtai_core::reasons`，M4-C2）——UI 编辑（`EDIT_VIA_UI`）、
@@ -4418,7 +4327,7 @@ async fn ui_teams_meta(
         Ok(_) => {}
         Err(e) => return crate::api::error_response(e),
     }
-    match st.lt.store.upsert_scope_meta(&s, v).await {
+    match st.lt.store.upsert_scope_meta(&s, v, None).await {
         Ok(()) => {
             // 主写已提交：事件是审计旁路（失败仅 warn，同 REST 端点）
             let actor = users_actor(auth.as_deref());

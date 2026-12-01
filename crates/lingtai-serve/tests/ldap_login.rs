@@ -583,7 +583,11 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道即刻过认证");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "cookie 通道即刻过认证（首页 303 = 落静态前端入口）"
+    );
 
     // label="web"：令牌行第二枚 + token_issued 审计 payload
     let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "zoe")
@@ -702,7 +706,11 @@ async fn login_form_flow_cookie_secure_appends_secure_flag() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK, "cookie 通道即刻过认证");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "cookie 通道即刻过认证（首页 303 = 落静态前端入口）"
+    );
 }
 
 // ---- M54 Task 2：TTL 接线（`expires_in_secs` additive，R-M54-2）----

@@ -1629,11 +1629,13 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         scope: &str,
         visibility: lingtai_core::backend::Visibility,
+        note: Option<&str>,
     ) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::upsert_scope_meta(
             self.inner.as_ref(),
             scope,
             visibility,
+            note,
         )
         .await
     }

@@ -92,11 +92,14 @@ function render() {
         <option value="disabled"${filters.status === "disabled" ? " selected" : ""}>停用</option>
       </select></div>
     <button class="lt-btn primary" type="submit">搜 索</button>
+    <button class="lt-btn" type="button" id="btn-reset">重 置</button>
   </form>
   <div class="lt-card-body p0">${table}</div>
 </div>
 <p class="text-body-3" style="margin:10px 2px 0">HMAC-SHA256 签名密钥仅在创建响应一次性显示（管理面此后只见尾 4 位）。</p>`;
 
+  const rst = $("btn-reset");
+  if (rst) rst.onclick = () => { filters.q = ""; filters.kind = ""; filters.status = ""; render(); };
   const tb = $("toolbar");
   if (tb) tb.onsubmit = (ev) => {
     ev.preventDefault();

@@ -336,8 +336,8 @@ async fn users_lifecycle_and_plaintext_never_stored() {
             req(&app, "GET", "/", &[(k.to_string(), val.clone())], "")
                 .await
                 .status(),
-            StatusCode::OK,
-            "用户 token 经 {k} 通道应通过（身份源=users 表）"
+            StatusCode::SEE_OTHER,
+            "用户 token 经 {k} 通道应通过（首页 303 = 过门落静态前端入口）"
         );
     }
     // ?token= 换 cookie：换得的是呈递的那枚（用户自己的）

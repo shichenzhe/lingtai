@@ -48,7 +48,8 @@ function render() {
         <input class="lt-input" name="project" value="${esc(filters.project)}" placeholder="lingtai"></div>
       <div class="lt-field"><label>所有者（超管）</label>
         <input class="lt-input" name="owner" value="${esc(filters.owner)}" placeholder="留空 = 本人/全部"></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button></div>
+      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button>
+        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">重 置</button></div>
     </form>
   </div>
 </div>`;
@@ -91,6 +92,12 @@ function render() {
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>
 ${pager}`;
 
+  const rst = $("btn-reset");
+  if (rst) rst.onclick = () => {
+    for (const k of Object.keys(filters)) filters[k] = "";
+    state.offset = 0;
+    reload();
+  };
   const form = $("filter-form");
   if (form) form.onsubmit = (ev) => {
     ev.preventDefault();

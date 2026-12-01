@@ -39,7 +39,8 @@ function render() {
 <div class="lt-card">
   <div class="lt-card-head"><span>${esc((d.excerpt ?? content).trim().slice(0, 48) || "（空）")}</span>
     <span class="extra">${d.untrusted ? `<span class="lt-tag gold">外部</span>` : ""}
-      ${d.purged_at ? `<span class="lt-tag red">已清理</span>` : ""}</span></div>
+      ${d.purged_at ? `<span class="lt-tag red">已清理</span>` : ""}
+      <button class="lt-btn sm" id="btn-back">← 返回列表</button></span></div>
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">行号</span><span class="v"><code>${esc(d.id ?? id)}</code></span></div>
@@ -50,9 +51,6 @@ function render() {
       <div class="kv"><span class="k">时间</span><span class="v">${esc(fmtAt(d.at))}${d.purged_at ? ` · 清理于 ${esc(fmtAt(d.purged_at))}` : ""}</span></div>
       <div class="kv"><span class="k">元信息</span><span class="v">${d.content_len ?? content.length} 字符${d.untrusted ? " · 外部导入（untrusted）" : ""}</span></div>
       <div class="kv"><span class="k">全文</span><pre class="lt-pre">${esc(content)}</pre></div>
-      <div class="actions-row">
-        <button class="lt-btn sm" id="btn-back">← 返回列表</button>
-      </div>
     </div>
   </div>
 </div>`;

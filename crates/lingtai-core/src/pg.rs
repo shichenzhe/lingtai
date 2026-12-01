@@ -94,7 +94,7 @@ use crate::sqlite::{
 /// 上下文标记——encode 门 `NOT untrusted` 下推排除，读面照常）+
 /// conflicts 矛盾裁决表（A3——本批只建表不接线，落表与裁决面归
 /// T3/T4；时间列 TIMESTAMPTZ，与 SQLite 同号同义）。
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -603,6 +603,12 @@ const MIGRATE_V22: &[&str] = &[
     )",
 ];
 
+/// v23（2026-12-01，Web UI 项目备注，与 SQLite `migrate_v23` 语义等价）：
+/// scope_meta 加 `note TEXT`（NULL = 无备注；scope 人读说明——项目/
+/// 团队备注，管理面维护，治理语义不参与）。纯加列零回填、幂等（列步由
+/// 版本账守卫；自愈列探针重放见 [`migrate`]）。
+const MIGRATE_V23: &[&str] = &["ALTER TABLE scope_meta ADD COLUMN IF NOT EXISTS note TEXT"];
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -667,6 +673,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
         (20, vec![MIGRATE_V20_COLUMN.to_string()]),
         (21, MIGRATE_V21.iter().map(|s| (*s).to_string()).collect()),
         (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
+        (23, MIGRATE_V23.iter().map(|s| (*s).to_string()).collect()),
     ]
 }
 
@@ -2028,6 +2035,27 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit()
                 .await
                 .context("commit self-heal v22 (transcripts.untrusted + conflicts)")?;
+        }
+        // v23 自愈：scope_meta.note 列缺失（DBA DROP COLUMN 残态）→ 重放
+        // v23（单语句幂等）。纯结构自愈，行数据不动（v20/v21 列自愈同族）。
+        let has_note: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('scope_meta') AND attname = 'note')",
+        )
+        .fetch_one(pool)
+        .await
+        .context("check scope_meta.note presence")?;
+        if !has_note {
+            tracing::info!(
+                "scope_meta.note 列缺失（schema_migrations 已记 v23）：自愈补列，行数据不动"
+            );
+            for stmt in MIGRATE_V23 {
+                sqlx::query(stmt)
+                    .execute(pool)
+                    .await
+                    .context("self-heal scope_meta.note (v23)")?;
+            }
         }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
@@ -3856,7 +3884,7 @@ impl StoreBackend for PgStore {
     /// `COLLATE "C"` 显式字节序（`list_team_members` 同先例）。
     async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         let rows = sqlx::query(
-            "SELECT scope, visibility, created_at, modified_at FROM scope_meta \
+            "SELECT scope, visibility, note, created_at, modified_at FROM scope_meta \
              ORDER BY scope COLLATE \"C\" ASC",
         )
         .fetch_all(&self.pool)
@@ -3866,14 +3894,16 @@ impl StoreBackend for PgStore {
         for r in &rows {
             let scope: String = r.try_get(0).context("decode scope_meta scope")?;
             let visibility: String = r.try_get(1).context("decode scope_meta visibility")?;
-            let created_at: String = r.try_get(2).context("decode scope_meta created_at")?;
-            let modified_at: String = r.try_get(3).context("decode scope_meta modified_at")?;
+            let note: Option<String> = r.try_get(2).context("decode scope_meta note")?;
+            let created_at: String = r.try_get(3).context("decode scope_meta created_at")?;
+            let modified_at: String = r.try_get(4).context("decode scope_meta modified_at")?;
             // CHECK 约束保证取值合法；此处失败即库被绕过直写——明确报错
             let visibility = Visibility::parse(&visibility)
                 .map_err(|e| anyhow::anyhow!("scope_meta 行 ({scope}) 档位非法：{e}"))?;
             out.push(ScopeMetaRow {
                 scope,
                 visibility,
+                note,
                 created_at,
                 modified_at,
             });
@@ -3884,17 +3914,24 @@ impl StoreBackend for PgStore {
     /// 档位行 UPSERT（M48）：同 `scope` 覆盖 visibility；`created_at`
     /// 首插定、`modified_at` 每写刷新（`upsert_team_member` 同先例）。
     /// 天花板校验不在 DAO（serve 写入面收口，spec §4 三收口点）。
-    async fn upsert_scope_meta(&self, scope: &str, visibility: Visibility) -> anyhow::Result<()> {
+    async fn upsert_scope_meta(
+        &self,
+        scope: &str,
+        visibility: Visibility,
+        note: Option<&str>,
+    ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         sqlx::query(
-            "INSERT INTO scope_meta (scope, visibility, created_at, modified_at)
-             VALUES ($1, $2, $3, $3)
+            "INSERT INTO scope_meta (scope, visibility, note, created_at, modified_at)
+             VALUES ($1, $2, $3, $4, $4)
              ON CONFLICT (scope) DO UPDATE SET
                visibility = excluded.visibility,
+               note = excluded.note,
                modified_at = excluded.modified_at",
         )
         .bind(scope)
         .bind(visibility.as_str())
+        .bind(note)
         .bind(&now)
         .execute(&self.pool)
         .await
@@ -10752,10 +10789,10 @@ mod dual_tests {
             b.upsert_team_member("team:alpha", "alice", Role::Admin)
                 .await
                 .unwrap(); // UPSERT：同 (team,user) 覆盖 role
-            b.upsert_scope_meta("project:beta", Visibility::Internal)
+            b.upsert_scope_meta("project:beta", Visibility::Internal, None)
                 .await
                 .unwrap();
-            b.upsert_scope_meta("team:alpha", Visibility::Private)
+            b.upsert_scope_meta("team:alpha", Visibility::Private, None)
                 .await
                 .unwrap();
 
@@ -10940,7 +10977,7 @@ mod dual_tests {
             b.upsert_team_member("team:eng", "bob", Role::Reader)
                 .await
                 .unwrap();
-            b.upsert_scope_meta("project:x", Visibility::Private)
+            b.upsert_scope_meta("project:x", Visibility::Private, None)
                 .await
                 .unwrap();
             b.set_acl("project:x", "carol", Role::Reader).await.unwrap();
@@ -11050,7 +11087,7 @@ mod dual_tests {
             b.upsert_team_member("team:foo_bar", "bob", Role::Reader)
                 .await
                 .unwrap();
-            b.upsert_scope_meta("team:fooXbar", Visibility::Private)
+            b.upsert_scope_meta("team:fooXbar", Visibility::Private, None)
                 .await
                 .unwrap();
 
@@ -13545,7 +13582,7 @@ mod dual_tests {
         s2.upsert_team_member("team:heal", "alice", Role::Admin)
             .await
             .unwrap();
-        s2.upsert_scope_meta("team:heal", Visibility::Internal)
+        s2.upsert_scope_meta("team:heal", Visibility::Internal, None)
             .await
             .unwrap();
         let members = s2.list_team_members().await.unwrap();

@@ -51,7 +51,8 @@ function render() {
             .map(([v, name]) => `<label style="display:flex;gap:4px;align-items:center;white-space:nowrap">
               <input type="checkbox" name="status" value="${v}"${filters.status.has(v) ? " checked" : ""}> ${name}</label>`).join("")}
         </div></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button></div>
+      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button>
+        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">重 置</button></div>
     </form>
   </div>
 </div>`;
@@ -83,6 +84,12 @@ function render() {
     : `${filterBar}
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>`;
 
+  const rst = $("btn-reset");
+  if (rst) rst.onclick = () => {
+    filters.direction = "all";
+    filters.status = new Set(["pending", "accepted"]);
+    reload();
+  };
   const form = $("filter-form");
   if (form) form.onsubmit = (ev) => {
     ev.preventDefault();

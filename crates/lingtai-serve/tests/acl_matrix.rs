@@ -535,7 +535,7 @@ async fn matrix_m48_member_subtree_inheritance() {
         .await
         .unwrap();
     lt.store
-        .upsert_scope_meta("team:eng", Visibility::Private)
+        .upsert_scope_meta("team:eng", Visibility::Private, None)
         .await
         .unwrap();
     let root_id = seed_mem(
@@ -738,7 +738,7 @@ async fn matrix_m48_private_tightening_and_row_override() {
 
     // 造数：档位行 + 显式行（行 > 档位——开缝）
     lt.store
-        .upsert_scope_meta("project:x", Visibility::Private)
+        .upsert_scope_meta("project:x", Visibility::Private, None)
         .await
         .unwrap();
     lt.store
@@ -1822,14 +1822,32 @@ async fn m10_cross_library_search_row_filtered() {
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
     assert_eq!(v["hits"].as_array().unwrap().len(), 6, "超管全可见");
 
-    // UI `/` 搜索（cookie 通道）同口径：页面回显可见标题，不泄露 carol
-    let resp = req(&app, "GET", "/?q=甲锚", &cookie_form(&ids.bob), "").await;
+    // 搜索（cookie 通道，静态前端 /app/search 同门面）同口径：bob 只见
+    // 本人可见命中，不泄露 carol（行级谓词 SQL 下推）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=甲锚",
+        &cookie_form(&ids.bob),
+        "",
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let page = body_string(resp).await;
-    assert!(page.contains("甲锚跨库过滤条目"), "UI 搜索应回显可见命中");
-    for id in id_of("personal:carol") {
-        assert!(!page.contains(&id), "UI 搜索不得泄露 carol 条目链接");
-    }
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    let bodies: Vec<&str> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["body"].as_str())
+        .collect();
+    assert!(
+        bodies.iter().all(|b| b.contains("甲锚跨库过滤正文")) && !bodies.is_empty(),
+        "搜索应回显 bob 可见命中（body 命中面）：{bodies:?}"
+    );
+    assert!(
+        !bodies.iter().any(|b| b.contains("carol")),
+        "搜索不得泄露 carol 条目：{bodies:?}"
+    );
 }
 
 // ---- M11（R-M11-2）：scope 尾星前缀——REST reader 门的专属面 ----

@@ -58,7 +58,8 @@ function render() {
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(m.title?.trim() || "（无题）")}</span>
-    <span class="extra">${TYPE_TAG[m.type] ?? esc(m.type)} ${STATUS_TAG[m.status] ?? esc(m.status)}</span></div>
+    <span class="extra">${TYPE_TAG[m.type] ?? esc(m.type)} ${STATUS_TAG[m.status] ?? esc(m.status)}
+      <button class="lt-btn sm" id="btn-back">← 返回列表</button></span></div>
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">行号</span><span class="v"><code>${esc(m.id)}</code></span></div>
@@ -74,7 +75,6 @@ function render() {
         ${m.status === "pending" ? `<button class="lt-btn primary sm" id="btn-approve">批准启用</button>` : ""}
         ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">禁用</button>` : ""}
         ${m.status === "archived" ? `<button class="lt-btn primary sm" id="btn-enable">启用</button>` : ""}
-        <button class="lt-btn sm" id="btn-back">← 返回列表</button>
       </div>
     </div>
   </div>

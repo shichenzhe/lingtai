@@ -378,14 +378,26 @@ async fn ui_shows_expires_at_in_list_queue_and_detail() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
-    // 4) 首页检索（列表面）：meta 行带 TTL
-    let (s, page) = req(&app, "GET", "/?q=临时偏好", None).await;
+    // 4) 检索（列表面，静态前端 /app/search 同门面）：命中 hit 带 TTL
+    let (s, v) = req(
+        &app,
+        "GET",
+        "/api/search?q=%E4%B8%B4%E6%97%B6%E5%81%8F%E5%A5%BD",
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let page = page.as_str().unwrap();
-    assert!(page.contains(&ttl_id), "检索命中该条：{page}");
+    let hits = v["hits"].as_array().cloned().unwrap_or_default();
+    let hit = hits
+        .iter()
+        .find(|h| h["id"].as_str() == Some(ttl_id.as_str()))
+        .unwrap_or_else(|| panic!("检索命中该条：{v}"));
     assert!(
-        page.contains("到期 2030-01-01"),
-        "列表 meta 行带 TTL：{page}"
+        hit["expires_at"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("2030-01-01"),
+        "hit 带 TTL（expires_at）：{v}"
     );
 
     // 5) 详情 fields 表：expires_at 行 + RFC3339 值
@@ -415,9 +427,16 @@ async fn ui_shows_expires_at_in_list_queue_and_detail() {
         page.contains("<tr><th>expires_at</th><td>—</td></tr>"),
         "永续行详情表 expires_at 渲 `—`：{page}"
     );
-    let (s, page) = req(&app, "GET", "/?q=永续", None).await;
+    // 首页 303 → 静态前端（同前）；永续零漂移改 REST hit 面断言
+    let (s, v) = req(&app, "GET", "/api/search?q=%E6%B0%B8%E7%BB%AD", None).await;
     assert_eq!(s, StatusCode::OK);
-    let page = page.as_str().unwrap();
-    assert!(page.contains(&forever_id), "检索命中永续条：{page}");
-    assert!(!page.contains("到期"), "永续行 meta 零漂移不追加：{page}");
+    let hits = v["hits"].as_array().cloned().unwrap_or_default();
+    let hit = hits
+        .iter()
+        .find(|h| h["id"].as_str() == Some(forever_id.as_str()))
+        .unwrap_or_else(|| panic!("检索命中永续条：{v}"));
+    assert!(
+        hit["expires_at"].is_null(),
+        "永续行 hit 不带 expires_at（零漂移不追加）：{v}"
+    );
 }

@@ -79,7 +79,8 @@ function render() {
           <option value="">否（缺省）</option>
           <option value="1"${filters.include_expired ? " selected" : ""}>是（治理巡检）</option>
         </select></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button></div>
+      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button>
+        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">重 置</button></div>
     </form>
   </div>
 </div>`;
@@ -119,6 +120,12 @@ function render() {
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>
 ${pager}`;
 
+  const rst = $("btn-reset");
+  if (rst) rst.onclick = () => {
+    filters.scope = ""; filters.type = ""; filters.status = ""; filters.include_expired = false;
+    state.offset = 0;
+    reload();
+  };
   const form = $("filter-form");
   if (form) form.onsubmit = (ev) => {
     ev.preventDefault();
