@@ -1,14 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="490" viewBox="0 0 980 490" font-family="Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1136" height="490" viewBox="0 0 1136 490" font-family="Helvetica, Arial, sans-serif">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#5F6368"/>
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="980" height="490" fill="#FFFFFF"/>
+  <rect x="0" y="0" width="1136" height="490" fill="#FFFFFF"/>
 
   <!-- Title -->
-  <text x="490" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream offline distillation: ten passes</text>
+  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream offline distillation: eleven passes</text>
 
   <!-- Entry: transcripts -->
   <g>
@@ -58,24 +58,34 @@
   </g>
 
   <!-- Snake turn: merge → profile -->
-  <path d="M 783 164 V 192 H 873 V 214" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 783 164 V 192 H 1029 V 214" fill="none" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- profile -->
   <g>
+    <rect x="963" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="1029" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">profile</text>
+    <text x="1029" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→profile</text>
+    <text x="1029" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">distill user profile</text>
+  </g>
+
+  <line x1="961" y1="262" x2="943" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- decay -->
+  <g>
     <rect x="807" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="873" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">profile</text>
-    <text x="873" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→profile</text>
-    <text x="873" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">distill user profile</text>
+    <text x="873" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">decay</text>
+    <text x="873" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→weights</text>
+    <text x="873" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">heat decays over time</text>
   </g>
 
   <line x1="805" y1="262" x2="787" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
-  <!-- decay -->
+  <!-- feedback -->
   <g>
     <rect x="651" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="717" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">decay</text>
-    <text x="717" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→weights</text>
-    <text x="717" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">heat decays over time</text>
+    <text x="717" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">feedback</text>
+    <text x="717" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">signals→quarantine</text>
+    <text x="717" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">rejected memories gated</text>
   </g>
 
   <line x1="649" y1="262" x2="631" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
@@ -118,9 +128,9 @@
   </g>
 
   <!-- Bottom note -->
-  <rect x="150" y="350" width="680" height="42" rx="9" fill="#F1F3F4"/>
-  <text x="490" y="376" font-size="12.5" fill="#202124" text-anchor="middle">LLM output lands via auto-approval; safety net = version-chain rollback + events audit</text>
+  <rect x="228" y="350" width="680" height="42" rx="9" fill="#F1F3F4"/>
+  <text x="568" y="376" font-size="12.5" fill="#202124" text-anchor="middle">LLM output lands via auto-approval; safety net = version-chain rollback + events audit</text>
 
-  <rect x="150" y="404" width="680" height="42" rx="9" fill="#F1F3F4"/>
-  <text x="490" y="430" font-size="12.5" fill="#202124" text-anchor="middle">judgment passes can route to a small model via [llm.chat_small]</text>
+  <rect x="228" y="404" width="680" height="42" rx="9" fill="#F1F3F4"/>
+  <text x="568" y="430" font-size="12.5" fill="#202124" text-anchor="middle">judgment passes can route to a small model via [llm.chat_small]</text>
 </svg>

@@ -199,6 +199,9 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `dream.merge_scan` | 1000 | Recent-active memory window scanned per round; 0 = merge pass off |
 | `dream.decay_soft_days` | 90 | Beyond this unaccessed age → confidence ×0.9 (floor 0.1; user/feedback types never decay); 0 = soft tier off |
 | `dream.decay_hard_days` | 180 | Beyond this age **and** conf<0.2 → conflict proposal for human ruling (never auto-archive); both params 0 = the whole decay tier off (decay is pure rules — runs even without `[llm.chat]`) |
+| `dream.feedback.rejected_floor` | 0 = off | Feedback-quarantine tier (11th pass): when the count of rejected `memory.feedback` signals per memory — deduplicated to distinct actors within `window_days` — reaches this floor, the active row is set to conflict and lands in the M86 human adjudication queue (retrieval-hidden; resolve dismiss restores; cursor hysteresis prevents tug-of-war). 0 = whole tier off (the zero-drift default — M52 feedback stays observation-only) |
+| `dream.feedback.actors_floor` | 2 | Distinct-actor floor for the same judgement (anti-brigading: one actor alone can never quarantine, however many rejections) |
+| `dream.feedback.window_days` | 7 | Signal freshness window — rejected signals older than this don't count (stale signals can't reopen a case) |
 | `dream.redact` | true | LLM-pipeline double filtering (input side + produced body); false = pass-through |
 | `dream.audit_on_write` | true | On-write audit contradiction hook (per-new-memory same-scope adjudication inside encode); false = hook fully short-circuited |
 | `dream.profile` | true | Profile-tier switch (per-owner user/feedback aggregation) |

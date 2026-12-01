@@ -3721,6 +3721,72 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         })
         .await
         .unwrap();
+    // 反馈隔离回流语料（additive feedback 段）：一条 trigger=feedback 的
+    // opened（left=01FB）+ 一条无 trigger 的 opened（audit 面，不计）+
+    // 一条 resolved（confirm 01FB）+ rejected 带 query（两条同 query 去重
+    // 一条 + 一条 null query 不计）
+    lt.store
+        .append_event(&NewEvent {
+            kind: "conflicts.opened".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "conflict_id": "cf01", "left": "01FB", "right": null,
+                "kind": "audit_unverifiable", "trigger": "feedback"
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "conflicts.opened".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "conflict_id": "cf02", "left": "01AUDIT", "right": null,
+                "kind": "audit_unverifiable"
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "conflicts.resolved".into(),
+            actor: "human:hjx".into(),
+            payload: serde_json::json!({
+                "conflict_id": "cf01", "action": "confirm", "keep": null
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memory.feedback".into(),
+            actor: "human:alice".into(),
+            payload: serde_json::json!({
+                "memory_id": "01FB", "signal": "rejected", "query": "部署流程怎么走"
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memory.feedback".into(),
+            actor: "human:bob".into(),
+            payload: serde_json::json!({
+                "memory_id": "01FB", "signal": "rejected", "query": "部署流程怎么走"
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memory.feedback".into(),
+            actor: "human:carol".into(),
+            payload: serde_json::json!({
+                "memory_id": "01OTHER", "signal": "rejected", "query": null
+            }),
+        })
+        .await
+        .unwrap();
 
     // events_tail 截断语料：25 条探针事件（晚于全部 dream 事件）
     for i in 0..25 {
@@ -3789,6 +3855,19 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
             "auto_approved": 2,
             "conflict_opened_after": 1,
             "feedback_rejected": 1,
+        })
+    );
+    // feedback 段（additive）：反馈隔离回流四键——quarantined 只计
+    // trigger=feedback 的 opened（audit 面不计）；resolved_confirm/dismiss
+    // 按 conflict_id 关联；rejected_queries 为 rejected 信号的 distinct
+    // query 数（null 不计，同 query 去重）
+    assert_eq!(
+        v["feedback"],
+        serde_json::json!({
+            "quarantined": 1,
+            "resolved_confirm": 1,
+            "resolved_dismiss": 0,
+            "rejected_queries": 1,
         })
     );
 }

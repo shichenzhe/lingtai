@@ -232,6 +232,15 @@ keep = 24
 # decay_hard_days = 180     # 衰减级硬提议阈值（天，M7）：unaccessed 超此天数且
 #                           # confidence <0.2 → conflict 提议人工裁决（永不自动
 #                           # 归档；两参全 0 = 整级关闭）
+#
+# [dream.feedback] 反馈隔离级（第 11 pass，段可选——冻结契约：本文件零
+# 新增生效键，只注释示例）：消费端检索负反馈（memory.feedback rejected）
+# 达阈 → Active 行置 conflict 入 M86 人审队列（检索即隐、resolve dismiss
+# 即恢复、distinct actor 去重防围剿、游标滞回防拉锯）。缺省
+# rejected_floor=0 整级关——M52 负反馈维持纯观测现状（零漂移）。
+# rejected_floor = 2        # 窗口内 rejected 的 distinct actors 达阈计数（0=整级关）
+# actors_floor = 2          # distinct actor 下限（防围剿：单 actor 不隔离）
+# window_days = 7           # 信号新鲜度窗（天，窗外不计）
 # redact = true             # M11：LLM 管道敏感信息双重过滤（输入侧 +
 #                           # 产出 body；命中计报告 redacted；false = 直通；
 #                           # 缺省 true——安全默认）

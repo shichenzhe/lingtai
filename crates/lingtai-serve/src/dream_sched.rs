@@ -129,6 +129,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let merge_scan = cfg.dream.merge_scan;
     let decay_soft_days = cfg.dream.decay_soft_days;
     let decay_hard_days = cfg.dream.decay_hard_days;
+    // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——decay
+    // 同款纪律）
+    let feedback_cfg = cfg.dream.feedback.clone();
     let redact = cfg.dream.redact;
     let profile = cfg.dream.profile;
     // M91（R-M91-13 配套）：encode system prompt 覆盖——None 透传 = 生产
@@ -379,6 +382,30 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     error = %e,
                     "dream decay pass failed; cursor unchanged; retry same batch next tick"
                 ),
+            }
+            // 反馈隔离级（第 11 pass）：decay 后同轮（纯规则无 LLM——与
+            // decay 同类；rejected_floor=0 缺省关时 feedback_pass 直接全零
+            // 返回，零成本）。消费端负反馈达阈 → conflict 隔离入 M86
+            // 人审队列（详见 lingtai_dream::feedback 模块注）。
+            {
+                let fb = lingtai_dream::feedback::FeedbackCfg {
+                    rejected_floor: feedback_cfg.rejected_floor,
+                    actors_floor: feedback_cfg.actors_floor,
+                    window_days: feedback_cfg.window_days,
+                    default_user: default_user.clone(),
+                };
+                match lingtai_dream::feedback::feedback_pass(Arc::clone(&lt), &fb).await {
+                    Ok(rep) if rep.quarantined > 0 => tracing::info!(
+                        scanned = rep.scanned,
+                        quarantined = rep.quarantined,
+                        "dream feedback pass done"
+                    ),
+                    Ok(_) => {} // 无达阈信号 / 整级关：安静
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "dream feedback pass failed; cursor unchanged; retry same batch next tick"
+                    ),
+                }
             }
             // 链接级（M21 第七位）：decay 之后收尾（产边消费的是已编码稳定
             // 记忆集，不与 encode 竞争同轮新行；spec §12.17）。无 chat 也照跑

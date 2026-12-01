@@ -37,7 +37,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 | Web UI | 29 routes (zero JS) |
 | MCP | 10 tools (wire frozen) + skills supply face (SEP-2640, M95) |
 | CLI | 19 top-level subcommands (`config` carries 3 subcommands of its own) |
-| Dream pipeline | ten passes (9 pass functions + the audit hook built into encode) |
+| Dream pipeline | eleven passes (10 pass functions + the audit hook built into encode) |
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
 
@@ -95,9 +95,9 @@ lingtai/
 │   │                    #   description of docs inline images: placeholder-line swap,
 │   │                    #   sha256-keyed original-image cache / 1568 downscale + JPEG
 │   │                    #   q85 / fail-open throughout)
-│   ├── lingtai-dream    # L2 offline distillation, ten passes: encode (with the built-in
+│   ├── lingtai-dream    # L2 offline distillation, eleven passes: encode (with the built-in
 │   │                    #   audit_write on-write hook) / audit / upgrade / merge / profile /
-│   │                    #   decay / link / entity / promote (enc:o: ug: nm: mj: pf:o:
+│   │                    #   decay / feedback / link / entity / promote (enc:o: ug: nm: mj: pf:o:
 │   │                    #   lk:o: ent:o: pv: gv: lt:e: lt:profile: lt:promote:
 │   │                    #   lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
@@ -114,7 +114,7 @@ lingtai/
 │   │                    #   + tool-layer identity clamping (MemIdentity / resolve_scope /
 │   │                    #   row-level gate)
 │   ├── lingtai-serve    # axum: REST + /mcp streamable-http + zero-JS UI + auth + backup
-│   │                    #   scheduling + dream_sched (ten passes; discriminative/
+│   │                    #   scheduling + dream_sched (eleven passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
 │   │                    #   description, cache under <data_dir>/imgcache) + governance
@@ -814,13 +814,13 @@ The procedural-memory skill distribution gains a third consumption channel: **DB
 
 ## 7. Dream Distillation and Evolution (How It Grows)
 
-dream (`lingtai-dream`) turns raw sessions into layered memory offline: ten passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, and untrusted isolation.
+dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven passes run in order, every output auto-approved, with the rollback-able version chain and the replayable events audit as the safety net. §7.1 covers scheduling, §7.2 LLM routing, §7.3 the approval policy, §7.4 the pass-by-pass catalog, §7.5–§7.7 the entity-graph story, the empirical readings, and stats/kill switches; §7.8 closes with the lifecycle boundaries — transcript retention, memory TTL, and untrusted isolation.
 
-![Dream ten-pass flow](images/dream-passes.svg)
+![Dream eleven-pass flow](images/dream-passes.svg)
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → link → entity → promote (9 pass functions + **audit_write**: an on-write hook built into encode, not an independent pass slot).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **audit_write**: an on-write hook built into encode, not an independent pass slot).
 - Without `[llm.chat]`, LLM-level stages auto-skip (one startup warn, not a flood); decay is pure rules and runs as usual; link without chat degrades to rule edges and still runs (needs an embedder).
 - **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redact first, then truncate at 120/480 chars).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
@@ -855,7 +855,7 @@ The four pipelines' outputs take effect **with zero human touch**:
 
 - encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/review` page's "Auto-approved (dream)" section replays the latest 20);
 - merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
-- human quality control narrows to DELETE-class (decay hard proposals) and the unverifiable fallback; the `/review` queue = decay hard proposals + unverifiable + legacy unadjudicated rows;
+- human quality control narrows to DELETE-class (decay hard proposals), the unverifiable fallback, and feedback-quarantined rows (the feedback pass's trigger=feedback conflicts); the `/review` queue = decay hard proposals + unverifiable + feedback quarantines + legacy unadjudicated rows;
 - confidence becomes a telemetry field; REST save / MCP mem_add stay always-pending, unchanged.
 
 ### 7.4 The Pass Catalog
@@ -870,11 +870,12 @@ Summary first; per-pass detail after. All watermarks/memos live in the dream_sta
 | merge | equivalent-pair merge | `nm:`/`mj:` memos + generation watermark |
 | profile | per-owner (∪ team) portrait summarization | `pf:o:` watermark |
 | decay | confidence soft decay + hard proposals | `decay_cursor` |
+| feedback | retrieval-rejection quarantine: distinct-actor rejected signals within the window reach the floor → set conflict, land in the human adjudication queue (retrieval-hidden; resolve dismiss restores) | `feedback_cursor` + status filter (conflict rows leave the Active set) |
 | link | memory↔memory edge production | `lk:o:` watermark + no-vector barrier |
 | entity | triple extraction + three-level same-judgment | `ent:o:` watermark + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memos + triple dedup |
 
-Tunable parameters and defaults of the ten passes (kill switches in §7.7):
+Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
 
 | Parameter | Default | Role |
 |---|---|---|
@@ -884,6 +885,9 @@ Tunable parameters and defaults of the ten passes (kill switches in §7.7):
 | `[dream] audit_sample` | `20` | audit's per-round sample size |
 | `[dream] decay_soft_days` | `90` | unvisited-days threshold for soft decay |
 | `[dream] decay_hard_days` | `180` | unvisited-days threshold for hard proposals |
+| `[dream.feedback] rejected_floor` | `0` (off) | feedback-quarantine master switch: distinct-actor rejected count floor within the window |
+| `[dream.feedback] actors_floor` | `2` | anti-brigading distinct-actor floor |
+| `[dream.feedback] window_days` | `7` | signal freshness window |
 | `[dream.link] top_n` | `8` | knn rule-candidate neighbor count |
 | `[dream.link] sim_floor` | `0.35` | rule-edge cosine floor |
 | `[dream] promote_scan` | `500` | promotion scan window |
