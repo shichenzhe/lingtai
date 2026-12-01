@@ -2910,6 +2910,12 @@ impl SqliteStore {
     /// 位随回滚归永续同口径）；不刷 modified_at（fire 不是编辑）。事件
     /// `at` 取真实落档时刻（append_event 同口径，非调用方业务 now——
     /// 回补扫描场景业务 now 在过去，落档时刻保事件流时序真实）。
+    ///
+    /// **R-M64-8 窗口天然免疫（R-M96-T2b 核实记档）**：ULID 生成、
+    /// events INSERT、事务 commit 全在 `inner.conn` 单连接 Mutex 的
+    /// 同一临界域内（[`SqliteStore::append_event`] 同锁）——单连接即
+    /// 单事务流，无「大 id 已提交、小 id 在飞」的并发提交窗口，无需
+    /// PG 侧 [`crate::pg::PgStore`] 那样的显式事件写序锁。
     pub(crate) fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
         if ids.is_empty() {
             return Ok(0);

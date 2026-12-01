@@ -2721,15 +2721,28 @@ impl StoreBackend for PgStore {
     /// （M96 T2，spec §四/§五）fire 单事务：trait 契约见 sqlite 侧同名
     /// 注记（条件 UPDATE `RETURNING body, trigger_at, scope` 一步产出
     /// payload 字段——RETURNING 的 trigger_at 经 ts_str 归一，与 sqlite
-    /// 侧 payload 归一化同形）。事务内 INSERT events 不取
-    /// `event_write_lock`（`purge_user_data` 同款先例：monotonic ulid
-    /// 静态计数器自保证进程内严格递增，锁只序化「生成→提交」窗口；
-    /// serve 单写者〔M20 守卫〕下 due 调度器是唯一 fire 调用方）。
+    /// 侧 payload 归一化同形）。
+    ///
+    /// **R-M96-T2b（事件写序锁域）**：事务内 INSERT events 取
+    /// [`Self::event_write_lock`] 罩「ULID 生成 → 事务提交」整窗
+    /// （[`Self::append_event`] 同锁域）——池上并发 `append_event`
+    /// 先提交可把拉取游标推过本事务未提交的 memory.due ULID → 永久
+    /// 漏投（R-M64-8「ULID 生成须在序列化域内」机制语义：静态计数器
+    /// 只保进程内**生成序**，不保跨连接的**提交序**——事务形态锁须
+    /// 延伸到 commit 才闭合）。锁在 begin 前取、commit 后随作用域
+    /// 释放；fire 持锁期间 append_event 只等本锁，无反向依赖，无死
+    /// 序面。sqlite 侧单连接 Mutex 天然免疫（生成/INSERT/commit 同
+    /// 串行域，见 sqlite 侧同名注记）。〔`purge_user_data` 的
+    /// tombstone INSERT 仍是锁外同形窗口——M56 遗留，管理面低频
+    /// 操作本期未收口，跟进池记档。〕
     async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
         if ids.is_empty() {
             return Ok(0);
         }
         let now = crate::backend::parse_due_now(now)?;
+        // R-M96-T2b：锁域须罩「生成 → 提交」整窗（事务中途生成 ULID，
+        // 提交在循环后——锁取在 begin 前、commit 后随 guard 释放）
+        let _wl = self.event_write_lock.lock().await;
         let mut tx = self
             .pool
             .begin()
@@ -2780,7 +2793,12 @@ impl StoreBackend for PgStore {
 
     /// （M96 T2，spec §六）ack 消费确认：trait 契约见 sqlite 侧同名注记
     /// （条件 UPDATE 行计数判命中；modified_at 刷新；不进版本链）。
+    /// 事件写序锁同 fire（R-M96-T2b：「生成 → 提交」整窗入
+    /// [`Self::event_write_lock`] 域——ack 也是事务内 INSERT events
+    /// 的路径，漏投窗口同形）。
     async fn ack_trigger(&self, id: &str) -> anyhow::Result<u64> {
+        // R-M96-T2b：锁取在 begin 前、commit 后随 guard 释放（同 fire）
+        let _wl = self.event_write_lock.lock().await;
         let mut tx = self
             .pool
             .begin()
