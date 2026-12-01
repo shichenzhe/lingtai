@@ -771,7 +771,7 @@ mod tests {
         let data = DataDir::new();
         let memdir = DataDir::new();
         let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let backend = Arc::new(DirectBackend::new(Arc::clone(&lt), SCOPE, "default"));
+        let backend = Arc::new(DirectBackend::new(Arc::clone(&lt), SCOPE, "default", None));
         let app = build_router_with_auth(
             AppState {
                 lt,

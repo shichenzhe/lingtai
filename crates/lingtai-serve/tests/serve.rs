@@ -26,7 +26,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn test_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -1844,7 +1849,12 @@ async fn list_memories_endpoint_offset_pages_deterministically() {
 /// 建AppState 并保留 `Arc<Lingtai>`（测试内直查门面，验证索引同步）。
 fn ui_state(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     let app = build_router(AppState {
         lt: lt.clone(),
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -2572,7 +2582,12 @@ fn embedder_for(base: &str) -> Embedder {
 fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>, axum::Router) {
     let lt = Arc::new(Lingtai::open_with_dims(dir, 2).unwrap());
     lt.set_embedder(embedder);
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     let app = build_router(AppState {
         lt: lt.clone(),
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -3412,7 +3427,12 @@ async fn patch_and_status_guard_archived_atomically() {
     let dir = DataDir::new();
     // 需要 lt 与 app 同源（竞态复现要在门面层用过期合并值直写）
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     let app = build_router(AppState {
         lt: lt.clone(),
         governance: lingtai_serve::governance::GovernanceGate::default(),
@@ -3655,6 +3675,53 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         .await
         .unwrap();
 
+    // 自动批质量三键语料（additive auto_review 段）：reason 前缀
+    // `auto:confidence` 才计入（dream 管道的 `auto: encode` 等不混入）；
+    // 01AUTO 被矛盾打开 + 被负反馈，01AUTO2 无任何后续信号（早于 probes
+    // ——不抢 events_tail 头部）
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "auto".into(),
+            payload: serde_json::json!({
+                "memory_id": "01AUTO",
+                "reason": "auto:confidence>=0.8",
+                "confidence": 0.9,
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "auto".into(),
+            payload: serde_json::json!({
+                "memory_id": "01AUTO2",
+                "reason": "auto:confidence>=0.8",
+                "confidence": 0.85,
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "conflicts.opened".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "conflict_id": "c1", "left": "01AUTO", "right": null, "kind": "new_suspect"
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memory.feedback".into(),
+            actor: "human:hjx".into(),
+            payload: serde_json::json!({"memory_id": "01AUTO", "signal": "rejected"}),
+        })
+        .await
+        .unwrap();
+
     // events_tail 截断语料：25 条探针事件（晚于全部 dream 事件）
     for i in 0..25 {
         lt.store
@@ -3713,6 +3780,17 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
             "events_tail 每项只 kind/actor/at 三键"
         );
     }
+    // auto_review 三键（additive 段）：扫描窗内用户面自动批 2（reason
+    // auto:confidence 前缀；dream 的 auto: encode 不混入）；01AUTO 被矛盾
+    // 打开 + 被负反馈，01AUTO2 无后续信号
+    assert_eq!(
+        v["auto_review"],
+        serde_json::json!({
+            "auto_approved": 2,
+            "conflict_opened_after": 1,
+            "feedback_rejected": 1,
+        })
+    );
 }
 
 /// UI /stats 零 JS 统计页：导航链接、计数与 dream 报告可见、所有动态文本
@@ -5740,6 +5818,7 @@ async fn search_graph_hits_wire_three_states() {
         Arc::clone(&lt),
         "personal:hjx",
         "default",
+        None,
     ));
     let app = build_router(AppState {
         lt: Arc::clone(&lt),
@@ -5893,6 +5972,7 @@ async fn search_transcript_hits_wire_three_states() {
         Arc::clone(&lt),
         "personal:hjx",
         "default",
+        None,
     ));
     let app = build_router(AppState {
         lt: Arc::clone(&lt),
@@ -6044,6 +6124,7 @@ async fn search_graph_hits_storage_error_fails_open() {
         Arc::clone(&lt),
         "personal:hjx",
         "default",
+        None,
     ));
     let app = build_router(AppState {
         lt: Arc::clone(&lt),

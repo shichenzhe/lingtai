@@ -2258,11 +2258,13 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
     // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
     // 零漂移（M18 起该面恒 "default"）。M42 起构造走
-    // DirectBackend::new 三参显式（终审 F-3 构造收口，语义零漂移）。
+    // DirectBackend::new 显式全参（终审 F-3 构造收口）；auto_review 从
+    // [governance] auto_approve 配置构建（缺省 None = 关零漂移）。
     let backend = Arc::new(DirectBackend::new(
         Arc::clone(&lt),
         default_scope.clone(),
         dream_owner(&cfg),
+        crate::governance::auto_review_policy(&cfg.governance),
     ));
     // M50 Task 3：[auth.ldap] 验证器装配——配置已过 validate_ldap 六条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里

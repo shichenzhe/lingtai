@@ -70,6 +70,7 @@ async fn rest_backend_search_and_add() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();
@@ -1497,6 +1498,7 @@ async fn rest_backend_injects_bearer_and_x_lingtai_token_headers() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();

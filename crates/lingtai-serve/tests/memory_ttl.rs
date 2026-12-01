@@ -17,7 +17,12 @@ use tower::ServiceExt;
 
 fn state_with(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend::new(lt.clone(), "personal:hjx", "default"));
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
     AppState {
         lt,
         governance: lingtai_serve::governance::GovernanceGate::default(),

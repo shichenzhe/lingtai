@@ -315,6 +315,15 @@ keep = 24
 # 小节。
 # [governance]
 # require_approval = ["team:*"]
+#
+# 用户写入面自动审（缺省关 = 恒 pending 零漂移）：auto_approve_min_confidence
+# 是主开关——REST save / MCP mem_add 落 pending 后 confidence ≥ 阈值自动批
+# active（版本链可回滚 + memories.approved 审计 reason=auto:confidence≥x）；
+# procedural 类恒豁免（SKILL.md 投影直达执行面）。auto_approve_conflict_floor
+# 为可选矛盾预检（同 scope BM25 top-1 ≥ floor → 留人审；分数未归一，校准走
+# /api/stats auto_review 质量三键回流）。
+# auto_approve_min_confidence = 0.8
+# auto_approve_conflict_floor = 1.5
 
 # 生成物配置（M13，整段可选——冻结契约：本文件零新增生效键，只注释示例；
 # L0 会话摘要层，完整说明见 README「lingtai gen」节）。GET /api/l0 对

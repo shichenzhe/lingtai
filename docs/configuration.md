@@ -221,6 +221,8 @@ Link-tier degradation: no `[llm.chat]` → candidates degrade to rule edges (wei
 | Section.key | Default | Description |
 |---|---|---|
 | `governance.require_approval` | `[]` = pass-through | Scope gate list — writes landing on a matching scope require approval. Matching is prefix-style: a trailing-star entry (`team:*`) matches all its children (`team:eng`); an entry without a star matches exactly |
+| `governance.auto_approve_min_confidence` | unset = off | Confidence threshold for user-face auto-review. When set, REST save / MCP mem_add rows that land pending are auto-approved to active if `confidence >= x` (actor `auto`, audit event `memories.approved` with reason `auto:confidence>=x`, version-chain snapshot for rollback). Procedural memories are always exempt (they project to SKILL.md and reach agent execution). Unset = current behavior, always pending. |
+| `governance.auto_approve_conflict_floor` | unset = off | Conflict pre-check floor (takes effect only together with `auto_approve_min_confidence`): before auto-approval, the top BM25 hit within the same scope (self-hit excluded, active rows only) with score `>= x` keeps the row pending for human review. BM25 scores are not normalized — calibrate `x` via the `/api/stats` `auto_review` quality metrics. |
 
 ## 8. Generated artifacts ([gen])
 

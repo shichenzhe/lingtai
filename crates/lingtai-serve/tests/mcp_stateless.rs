@@ -78,6 +78,7 @@ fn build_app(
         Arc::clone(lt),
         "personal:default",
         backend_owner,
+        None,
     ));
     let ids = AuthIdentities::db_backed(Some(ADMIN_TOKEN.into()), Arc::clone(lt)).with_ldap_login();
     let oauth = with_oauth.then(|| {

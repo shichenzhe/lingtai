@@ -15,7 +15,7 @@ use rmcp::ServiceExt;
 async fn direct_backend_crud() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt, "personal:hjx", "default");
+    let b = DirectBackend::new(lt, "personal:hjx", "default", None);
     let m = b
         .add(AddMemoryRequest {
             type_: "procedural".into(),
@@ -25,6 +25,7 @@ async fn direct_backend_crud() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();
@@ -39,7 +40,7 @@ async fn direct_backend_crud() {
 async fn capture_transcript_vs_event() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default");
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
 
     // kind="transcript" + 合法 payload → transcripts 表 +1（直查底账库验证），events 表不变
     let (t0, e0) = (
@@ -175,7 +176,7 @@ async fn direct_add_embeds_after_add() {
         .await;
     lt.set_embedder(Some(embedder_for(&server.uri())));
 
-    let b = DirectBackend::new(lt, "personal:hjx", "default");
+    let b = DirectBackend::new(lt, "personal:hjx", "default", None);
     let dto = b
         .add(AddMemoryRequest {
             type_: "episodic".into(),
@@ -185,6 +186,7 @@ async fn direct_add_embeds_after_add() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();
@@ -268,7 +270,7 @@ async fn direct_search_uses_hybrid_vector_recall() {
         .await;
     lt.set_embedder(Some(embedder_for(&server.uri())));
 
-    let b = DirectBackend::new(lt, "personal:hjx", "default");
+    let b = DirectBackend::new(lt, "personal:hjx", "default", None);
     let found = b.search("连接经常耗尽", None, None).await.unwrap().hits;
     assert!(
         found.iter().any(|x| x.id == a.id),
@@ -315,7 +317,7 @@ async fn session_memory(
 async fn capture_rewrite_soft_invalidates_session_memories() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default");
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
     let m = session_memory(&lt, "mac-9", "s-9").await;
 
     // 首次归档（无旧行）：不联动
@@ -393,7 +395,7 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     lt.set_invalidate_on_rewrite(false);
-    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default");
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
     let m = session_memory(&lt, "mac-9", "s-off").await;
 
     b.capture(transcript_event("mac-9", "s-off", "分支甲流水"))
@@ -449,6 +451,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
         tags: vec![],
         sources,
         expires_at: None,
+        confidence: None,
     })
     .await
     .unwrap()
@@ -776,6 +779,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
         tags: vec![],
         sources,
         expires_at: None,
+        confidence: None,
     })
     .await
     .unwrap()
@@ -2164,6 +2168,7 @@ async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -
         tags: vec![],
         sources,
         expires_at: None,
+        confidence: None,
     })
     .await
     .unwrap()
@@ -2346,7 +2351,7 @@ async fn capture_event_owner_parameter_scopes_transcript() {
 async fn direct_capture_owner_field_scopes_transcript() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:alice", "alice");
+    let b = DirectBackend::new(lt.clone(), "personal:alice", "alice", None);
 
     // transcript：owner 位 = 构造身份（部署配置声明的操作者，非会话传播）
     b.capture(transcript_event(
@@ -2399,7 +2404,7 @@ async fn direct_search_graph_hits_three_states() {
 
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
 
     // 语料：active 记忆 + lingtai→依赖→postgresql（溯源）
     let m = b
@@ -2411,6 +2416,7 @@ async fn direct_search_graph_hits_three_states() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();
@@ -2502,7 +2508,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuf {
 async fn direct_search_graph_hits_storage_error_fails_open() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
 
     // 语料：记忆 + lingtai→依赖→postgresql（溯源）
     let m = b
@@ -2514,6 +2520,7 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
             tags: vec![],
             sources: vec![],
             expires_at: None,
+            confidence: None,
         })
         .await
         .unwrap();
@@ -2596,7 +2603,8 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     // owner=op 的操作者身份（trusted-operator 门基准；经 Arc<dyn> 统一走
     // trait 面——与 mem_get 工具面共用同一后端实例）
-    let b: Arc<dyn MemoryBackend> = Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op"));
+    let b: Arc<dyn MemoryBackend> =
+        Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op", None));
 
     // 三条 active 目标行（底账直造——提案校验链要求目标 Active）
     let mk_target = |scope: &str, body: &str| NewMemory {
@@ -2741,7 +2749,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
 async fn direct_propose_deprecate_owner_gate_and_apply() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:op", "op");
+    let b = DirectBackend::new(lt.clone(), "personal:op", "op", None);
     let mk_target = |scope: &str| NewMemory {
         type_: MemoryType::Episodic,
         scope: scope.to_string(),
@@ -2797,7 +2805,8 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
 async fn direct_feedback_owner_gate_and_event() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b: Arc<dyn MemoryBackend> = Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op"));
+    let b: Arc<dyn MemoryBackend> =
+        Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op", None));
 
     let mk_target = |scope: &str| NewMemory {
         type_: MemoryType::Episodic,
@@ -3215,7 +3224,7 @@ async fn ingest_segment(
 async fn direct_search_transcript_hits_envelope_and_rendering() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
     let rec = ingest_segment(&lt, "default", "conv-1-w001", "昨天聊了蓝绿发布的灰度策略").await;
 
     // 态一：disabled（缺省）——键缺席
@@ -3318,7 +3327,7 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
 async fn direct_search_as_owner_scopes_transcript_channel() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
     lt.set_transcript_enabled(true);
     ingest_segment(&lt, "alice", "a-w001", "alice 的蓝绿发布笔记").await;
     ingest_segment(&lt, "default", "d-w001", "default 的蓝绿发布笔记").await;
@@ -3359,7 +3368,7 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
 
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default");
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
     lt.set_transcript_enabled(true);
     ingest_segment(&lt, "default", "s-w001", "会话里详细聊了 keyword甲 的部署").await;
     let server = wiremock::MockServer::start().await;
