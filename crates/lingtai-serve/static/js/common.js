@@ -78,7 +78,7 @@ export function confirmAction({ title, body, danger = false, okText = t("common.
 export function busy(btn) {
   const prev = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spin"></span>执行中`;
+  btn.innerHTML = `<span class="spin"></span>${t("common.busy")}`;
   return () => { btn.disabled = false; btn.innerHTML = prev; };
 }
 
@@ -92,18 +92,18 @@ export function showSecret(title, secret) {
     dlg.innerHTML = `
       <div class="lt-modal-head"><span class="icon">🔑</span><span data-title></span></div>
       <div class="lt-modal-body">
-        <p class="text-body-3" style="margin:0 0 10px">明文仅此一次可见，请立即复制保存：</p>
+        <p class="text-body-3" style="margin:0 0 10px">${t("common.secret.once")}</p>
         <div style="display:flex;gap:8px;align-items:center">
           <code data-secret style="flex:1; word-break:break-all; padding:8px 10px;
             background:var(--ant-bg-spotlight); border-radius:6px"></code>
-          <button class="lt-btn sm" id="secret-copy">复制</button>
+          <button class="lt-btn sm" id="secret-copy">${t("common.secret.copy")}</button>
         </div>
       </div>
-      <div class="lt-modal-foot"><button class="lt-btn primary" id="secret-close">我已保存</button></div>`;
+      <div class="lt-modal-foot"><button class="lt-btn primary" id="secret-close">${t("common.secret.saved")}</button></div>`;
     document.body.appendChild(dlg);
     $("secret-copy").onclick = async () => {
-      try { await navigator.clipboard.writeText(dlg.querySelector("[data-secret]").textContent); message("已复制到剪贴板"); }
-      catch { message("复制失败，请手动选择复制", false); }
+      try { await navigator.clipboard.writeText(dlg.querySelector("[data-secret]").textContent); message(t("common.copied")); }
+      catch { message(t("common.copy.fail"), false); }
     };
     $("secret-close").onclick = () => dlg.close();
   }
@@ -176,7 +176,7 @@ export function modalForm({ title, icon = "✎", fields = [], okText = t("common
       }
     }
     okBtn.disabled = true;
-    okBtn.innerHTML = `<span class="spin"></span>提交中`;
+    okBtn.innerHTML = `<span class="spin"></span>${t("common.submitting")}`;
     errBox.style.display = "none";
     try {
       await onSubmit(values, {
@@ -245,7 +245,7 @@ export function init(opts = {}) {
     <header class="lt-header">
       <nav class="lt-crumb"><span>${esc(area)}</span><span class="sep">/</span><b>${esc(opts.crumb ?? "")}</b></nav>
       <span class="spacer"></span>
-      <button class="lt-btn sm" id="btn-theme" title="切换主题（跟随系统/浅色/深色）"></button>
+      <button class="lt-btn sm" id="btn-theme" title="${t("common.theme.title")}"></button>
       <button class="lt-btn sm" id="btn-lang" title="${t("common.lang.title")}">${t("common.lang.toggle")}</button>
     </header>
     <div class="lt-content">
@@ -255,7 +255,7 @@ export function init(opts = {}) {
       </div>
       <div class="lt-alert" id="lt-alert" style="display:none">
         <span>⚠</span><span data-text></span>
-        <button class="x" id="lt-alert-close" aria-label="关闭">✕</button>
+        <button class="x" id="lt-alert-close" aria-label="${t("common.close")}">✕</button>
       </div>
       <div id="page-body"></div>
     </div>`;
