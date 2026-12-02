@@ -8,27 +8,24 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-rusqlite.workspace = true
-sqlite-vec.workspace = true
 tantivy.workspace = true
 jieba-rs.workspace = true
-ulid.workspace = true
 chrono.workspace = true
-thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+# graph.rs 的 AGE 实现面（pg pool 上的 cypher 查询）
 sqlx.workspace = true
 neo4rs.workspace = true
-# M56（spec §2，R-M56-5）：匿名化标识 purged_actor——sha256(username) 前
-# 8 hex。workspace 既有依赖（serve M15 token_hash 同源），零新增外部代码。
-sha2.workspace = true
 lingtai-types.workspace = true
+lingtai-store.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
 wiremock = "0.6"
+# lib.rs 集成用例直读 sqlite 库文件（只读校验快照产物）
+rusqlite.workspace = true

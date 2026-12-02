@@ -23,7 +23,7 @@ pub mod index;
 pub mod llm;
 pub mod model;
 pub mod pg;
-pub mod reasons;
+pub use lingtai_types::reasons;
 pub mod redact;
 pub mod sqlite;
 pub mod timeannot;
@@ -2775,7 +2775,7 @@ impl Lingtai {
                 Some(h) => h.snippet.clone(),
                 None => by_id
                     .get(id.as_str())
-                    .map(|m| excerpt_plain(&m.body))
+                    .map(|m| crate::backend::excerpt_plain(&m.body))
                     .unwrap_or_default(),
             };
             let explanation = explain.then(|| HitExplain {
@@ -3484,31 +3484,6 @@ impl Lingtai {
         index.rebuild(segs)?;
         Ok(index)
     }
-}
-
-/// 纯文本摘要（无 BM25 高亮时的 snippet 兜底）：正文前 100 字，超长加省略号。
-/// M16 起两处消费：向量路命中兜底（融合组装）与 pg_search 通道命中兜底
-///（`pg.rs` 的 [`crate::backend::StoreBackend::bm25_search`]——pg_search 无
-/// tantivy 式高亮，正文前 100 字纯文本同源）。
-pub(crate) fn excerpt_plain(body: &str) -> String {
-    let trimmed = body.trim();
-    let mut s: String = trimmed.chars().take(100).collect();
-    if trimmed.chars().count() > 100 {
-        s.push('…');
-    }
-    s
-}
-
-/// 快照临时名（M6-B2 原子写，R-M6-2）：正式名 + `.tmp`。两步落盘（写
-/// 临时名 → rename 到正式名）的中间产物——强退/断电至多留下 .tmp 残留
-/// （下一轮快照覆盖 + 启动清扫 [`sweep_snapshot_tmp`] 回收），正式名
-/// 要么完整要么不存在，恢复侧与备份 prune 只认正式名
-/// （`lingtai-*.{db,dump}`）。两后端（sqlite `VACUUM INTO` / pg
-/// `pg_dump -Fc`）同法。
-pub(crate) fn snapshot_tmp_path(dst: &Path) -> PathBuf {
-    let mut s = dst.as_os_str().to_os_string();
-    s.push(".tmp");
-    PathBuf::from(s)
 }
 
 /// 启动清扫 backups 目录的快照 `.tmp` 残留（M6-B2）。目录缺失/清扫

@@ -49,6 +49,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
 
 use crate::backend::{Edge, NewEdge, StoreBackend, canonical_edge};
 
@@ -318,12 +320,12 @@ pub struct AgeGraph {
 }
 
 impl AgeGraph {
-    /// 连接 + 探测 + 挂载（open 链 AGE 分支入口，细节见 [`crate::pg::age_attach`]）：
+    /// 连接 + 探测 + 挂载（open 链 AGE 分支入口，细节见 [`age_attach`]）：
     /// 扩展预检缺席**明确报错**（R-M23-5，文案含 CREATE EXTENSION 指引）；
     /// 专用池 after_connect 挂 AGE 会话前置；图 `'lingtai'` 缺席自动
     /// `create_graph`（幂等 check-then-create）。
     pub async fn attach(dsn: &str) -> Result<Self> {
-        crate::pg::age_attach(dsn).await
+        age_attach(dsn).await
     }
 
     /// 由已就绪池构造（pg.rs 辅助函数内部用）。
@@ -350,7 +352,7 @@ impl GraphBackend for AgeGraph {
         if seed.is_empty() {
             return Ok(SubGraph::default());
         }
-        crate::pg::age_neighborhood(&self.pool, seed, hops)
+        age_neighborhood(&self.pool, seed, hops)
             .await
             .map(|mut sub| {
                 apply_only_scope(&mut sub, only_scope);
@@ -359,11 +361,11 @@ impl GraphBackend for AgeGraph {
     }
 
     async fn sync_edges(&self, batch: &[Edge]) -> Result<()> {
-        crate::pg::age_sync_edges(&self.pool, batch).await
+        age_sync_edges(&self.pool, batch).await
     }
 
     async fn rebuild_graph(&self) -> Result<u64> {
-        crate::pg::age_rebuild(&self.pool).await
+        age_rebuild(&self.pool).await
     }
 }
 
@@ -383,7 +385,598 @@ impl crate::pg::EdgeSyncHook for AgeGraph {
         src_id: &str,
         edges: &[crate::backend::NewEdge],
     ) -> Result<()> {
-        crate::pg::age_sync_replace_edges(conn, src_id, edges).await
+        age_sync_replace_edges(conn, src_id, edges).await
+    }
+}
+
+// ---- Apache AGE 图谱查询面：AgeGraph 的 SQL 实现（连接/探测/转义/
+// cypher 语句构造；GraphBackend 语义层在前） ----
+
+pub(crate) const AGE_GRAPH_NAME: &str = "lingtai";
+
+/// AGE 图查询专用池上限（小：查询短平快，rebuild 串行；与 store 池独立
+/// 计量——M20 守卫连接不在此池）。
+const AGE_POOL_MAX: u32 = 2;
+
+/// openCypher 字符串字面量转义（M23，拼接通道的注入防线）：AGE 词法器
+/// （ag_scanner.l 实测源）支持 `\" \' \/ \\ \b \f \n \r \t \uXXXX`——本
+/// 转义器输出恰为其子集；NUL（\u0000 词法器拒绝）明确报错。openCypher
+/// 文本无参数绑定通道（cypher `$$` 字面串不吃 SQL 参数；AGE v1.5 第三参
+/// 须裸 Param 节点且 agtype 二进制编码 sqlx 不可产——T2 探针实测），故
+/// 全部字符串值经本转义后拼接。
+pub(crate) fn cypher_escape(s: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            // Critical-1（T2 评审）：`$` 必须转义——外层 SQL 以无标签
+            // `$$...$$` 美元引用包 cypher 体，值里的裸 `$`（尤其 `$$`）
+            // 会提前闭合引用、余文成为外层 SQL 记号（数据驱动的语句
+            // 注入面：reason/title/scope 均为自由文本可达）。
+            // `\uXXXX` 词法器还原（探针实证），SQL 文本不再出现裸 `$`。
+            '$' => out.push_str("\\u0024"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            // Minor-5：NUL 真报错——AGE 词法器拒绝 `\u0000`（「Unicode
+            // code point value 0000 is not allowed」，词法器源实证；
+            // 此前文档称报错而实际输出 `\u0000`，自相矛盾，修正为真报错）
+            '\0' => anyhow::bail!(
+                "字符串含 NUL（U+0000）——openCypher 字面量不可表示（AGE 词法器拒绝 \\u0000），拒绝拼入 cypher"
+            ),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+/// 种子 id 集 → cypher `IN [...]` 字面列表（M23）：**校验后拼接**——id
+/// 域为 ULID/字母数字（`[A-Za-z0-9_-]`，长 ≤128），任一不符明确报错
+/// （fail-closed：外部输入进 cypher 文本的唯一通道，白名单校验使引号/
+/// 反斜杠/美元引用在构造上不可达——比转义更强的注入防线）。
+/// 种子 id 白名单判定（M23，R-M23-9）：id 域 ULID/字母数字口径
+/// （`[A-Za-z0-9_-]`，长 ≤128）。白名单外的 seed 串**视同无匹配**（返回
+/// 空集不报错——与 relational 等价：ULID 域外 id 在表内恒无行，edges_for
+/// 绑定后自然空集；「无匹配即空集」是两实现统一的种子语义，seed 记忆
+/// 存在性 404 由 T3 handler 判定，与图后端解耦）。白名单本身仍是注入
+/// 防线：引号/反斜杠/`$` 在构造上不可达，拼接无需转义。
+fn is_cypher_seed_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 白名单内 seed 集 → cypher `IN [...]` 字面列表（调用方先行过滤白名单
+/// 外项——见 [`age_neighborhood`] 的 R-M23-9 空集语义）。
+fn cypher_seed_id_list(ids: &[&str]) -> String {
+    ids.iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 顶点元数据（表侧行 → cypher 顶点 `SET` 子句体）：title 缺席置 null
+///（清掉可能残留的旧值——SET 无条件覆写，重复写刷新元数据）；行缺席
+///（悬空端点——写路径校验不可达的防御面）返回 None（不刷元数据，裸
+/// 顶点拓扑在场，查询面经 `n.scope IS NOT NULL` 过滤不外泄）。
+fn cypher_vertex_set_body(var: &str, meta: &VertexMeta) -> anyhow::Result<String> {
+    let (title, scope, type_, status) = meta;
+    let title = match title {
+        Some(t) => format!("'{}'", cypher_escape(t)?),
+        None => "null".to_string(),
+    };
+    Ok(format!(
+        "{var}.title = {title}, {var}.scope = '{}', {var}.type = '{}', {var}.status = '{}'",
+        cypher_escape(scope)?,
+        cypher_escape(type_)?,
+        cypher_escape(status)?,
+    ))
+}
+
+/// **AGE rc0 语义防御（探针实测，两阶段顶点写）**：`MERGE ... SET` 的
+/// SET 在「同语句内部分顶点为新建」形态下被**静默丢弃**（fresh+fresh
+/// 恒落、exists+fresh 丢 fresh 侧——rc0 解析器缺陷），`ON CREATE SET` /
+/// `ON MATCH SET` 则整体语法错误。可靠形态 = ① 裸 MERGE 确保在场 →
+/// ② `MATCH (n:Memory {id}) SET ...`（MATCH 到的顶点 SET 恒落）。
+/// 本函数发①：两端点（+可选边）裸 MERGE。
+fn cypher_bare_merge(a: &str, b: &str, with_edge: bool) -> anyhow::Result<String> {
+    let edge = if with_edge {
+        " MERGE (a)-[r:RELATES]->(b)"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ \
+         MERGE (a:Memory {{id: '{}'}}) MERGE (b:Memory {{id: '{}'}}){edge} \
+         $$) AS (v agtype)",
+        cypher_escape(a)?,
+        cypher_escape(b)?,
+    ))
+}
+
+/// 两阶段顶点写的②：单顶点元数据刷新（meta None = 悬空端点防御跳过）。
+fn cypher_set_vertex(id: &str, meta: Option<&VertexMeta>) -> anyhow::Result<Option<String>> {
+    match meta {
+        Some(m) => Ok(Some(format!(
+            "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ \
+             MATCH (n:Memory {{id: '{}'}}) SET {} \
+             $$) AS (v agtype)",
+            cypher_escape(id)?,
+            cypher_vertex_set_body("n", m)?,
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// AgeGraph 开链（M23，open 链 `graph_backend = "age"` 分支入口）：
+/// ① 扩展预检（裸连接探 `pg_extension`）——缺席**明确报错**（R-M23-5：
+/// 不静默回落 relational），文案含 CREATE EXTENSION 指引；
+/// ② 专用池（after_connect 挂 `LOAD 'age'` + `search_path` 首位
+/// ag_catalog——T1 探针：缺 LOAD → unhandled cypher(cstring)；缺
+/// search_path → AGE 内部操作符解析失败；专用池隔离，store 会话名称
+/// 解析零污染）；
+/// ③ 图 `'lingtai'` 在场性（幂等 check-then-create；M20 单写者守卫下
+/// 无并发竞态）。
+pub(crate) async fn age_attach(dsn: &str) -> anyhow::Result<AgeGraph> {
+    // ① 扩展预检：裸连接（不带 AGE 会话前置——扩展缺席时 LOAD 先炸，
+    // 探针须在池建立前给出面向部署的明确文案）
+    let mut probe = <sqlx::PgConnection as sqlx::Connection>::connect(dsn)
+        .await
+        .with_context(|| format!("connect AGE probe at {}", crate::pg::redact_dsn(dsn)))?;
+    let present = sqlx::query("SELECT 1 FROM pg_extension WHERE extname = 'age'")
+        .fetch_optional(&mut probe)
+        .await
+        .context("probe pg_extension for age")?;
+    drop(probe);
+    anyhow::ensure!(
+        present.is_some(),
+        "graph_backend = \"age\" 但库 {} 无 AGE 扩展（R-M23-5：不静默回落 relational）。\
+         请由 DBA 预建：CREATE EXTENSION age;（Apache AGE，PG16 线——镜像 lingtai-age:pg16 \
+         编译版或 apache/age 官方镜像；非超级用户会话另需 session_preload_libraries='age' \
+         免逐会话 LOAD）；图 'lingtai' 将在就位后自动创建。\
+         或改 [storage.postgres] graph_backend = \"relational\"（既有递归 CTE 行为，零功能损失）",
+        crate::pg::redact_dsn(dsn)
+    );
+    // ② 专用池：每连接 AGE 会话前置
+    let pool = PgPoolOptions::new()
+        .max_connections(AGE_POOL_MAX)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("LOAD 'age'")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| {
+                        sqlx::Error::InvalidArgument(format!(
+                            "AGE 会话前置 LOAD 'age' 失败：{e}（非超级用户会话可能无 LOAD 权限——\
+                             DBA 可设 session_preload_libraries = 'age' 免逐会话 LOAD）"
+                        ))
+                    })?;
+                sqlx::query("SET search_path = ag_catalog, \"$user\", public")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(dsn)
+        .await
+        .with_context(|| format!("connect AGE graph pool at {}", crate::pg::redact_dsn(dsn)))?;
+    // ③ 图在场性（幂等）
+    let graphs: Vec<String> = sqlx::query("SELECT name FROM ag_catalog.ag_graph")
+        .fetch_all(&pool)
+        .await
+        .context("list AGE graphs")?
+        .iter()
+        .map(|r| r.try_get::<String, _>(0).context("decode graph name"))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if !graphs.iter().any(|g| g == AGE_GRAPH_NAME) {
+        sqlx::query(&format!(
+            "SELECT ag_catalog.create_graph('{AGE_GRAPH_NAME}')"
+        ))
+        .execute(&pool)
+        .await
+        .with_context(|| format!("create AGE graph '{AGE_GRAPH_NAME}'"))?;
+    }
+    Ok(AgeGraph::from_pool(pool))
+}
+
+/// 表侧顶点元数据批查（id → (title, scope, type, status)；不在场缺席）。
+/// AGE 池/事务连接的 search_path 均含 public——业务表非限定名可解析。
+async fn fetch_vertex_meta(
+    exec: &mut sqlx::PgConnection,
+    ids: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, VertexMeta>> {
+    let mut map = std::collections::HashMap::with_capacity(ids.len());
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let rows =
+        sqlx::query("SELECT id, title, scope, type, status FROM memories WHERE id = ANY($1)")
+            .bind(ids.to_vec())
+            .fetch_all(exec)
+            .await
+            .context("fetch vertex meta (memories by ids)")?;
+    for r in &rows {
+        map.insert(
+            r.try_get::<String, _>(0).context("decode meta id")?,
+            (
+                r.try_get::<Option<String>, _>(1)
+                    .context("decode meta title")?,
+                r.try_get::<String, _>(2).context("decode meta scope")?,
+                r.try_get::<String, _>(3).context("decode meta type")?,
+                r.try_get::<String, _>(4).context("decode meta status")?,
+            ),
+        );
+    }
+    Ok(map)
+}
+
+/// AGE 邻域查询（M23，AgeGraph::graph_neighborhood 的 SQL 面；AGE 池上
+/// 执行——会话前置已由 after_connect 挂载）。边集 = 无向变长路径
+/// `*1..{hops}` UNWIND 展开去重（与 edges_for 递归 CTE 双端展开语义
+/// 等价——等价性由双库用例锁定）；节点集 = 边端点的图内顶点（scope
+/// 属性在场过滤——悬空裸顶点不外泄，与 relational 侧元数据缺席剔除
+/// 同口径）；装配经 [`assemble_subgraph`]（canonical 归一
+/// + 确定性排序，两实现同构）。
+pub(crate) async fn age_neighborhood(
+    pool: &PgPool,
+    seed: &[String],
+    hops: u32,
+) -> anyhow::Result<SubGraph> {
+    // R-M23-9 种子语义：白名单外 seed 串视同无匹配（不报错——与 relational
+    // 等价：ULID 域外 id 表内恒无行；seed 存在性 404 由 T3 handler 判定）。
+    // 全部 seed 落白名单外 → 空集不触库（与空种子口径一致）。
+    let valid_seeds: Vec<&str> = seed
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| is_cypher_seed_id(s))
+        .collect();
+    if valid_seeds.is_empty() {
+        return Ok(SubGraph::default());
+    }
+    let seed_list = cypher_seed_id_list(&valid_seeds);
+    // 边集（拓扑）：变长路径 + UNWIND 展开（DISTINCT 在 Rust 侧收口——
+    // agtype 的 DISTINCT 文本渲染形态不稳定（多列 DISTINCT 下 JSON 带引
+    // 号），探针实测，不用）
+    let sql_edges = format!(
+        "SELECT s::text, d::text, agtype_to_float8(w), r::text \
+         FROM cypher('{AGE_GRAPH_NAME}', $$ \
+           MATCH (a:Memory)-[rels:RELATES*1..{hops}]-(b:Memory) WHERE a.id IN [{seed_list}] \
+           UNWIND rels AS e \
+           RETURN startNode(e).id AS s, endNode(e).id AS d, e.weight AS w, e.reason AS r \
+         $$) AS (s agtype, d agtype, w agtype, r agtype)"
+    );
+    let rows = sqlx::query(&sql_edges)
+        .fetch_all(pool)
+        .await
+        .context("AGE neighborhood edges (cypher)")?;
+    let mut raw: Vec<(String, String, f64, String)> = Vec::with_capacity(rows.len());
+    let mut endpoint_ids: Vec<String> = Vec::with_capacity(rows.len() * 2);
+    for r in &rows {
+        let s: String = r.try_get(0).context("decode AGE edge src")?;
+        let d: String = r.try_get(1).context("decode AGE edge dst")?;
+        let w: f64 = r.try_get(2).context("decode AGE edge weight")?;
+        let reason: Option<String> = r.try_get(3).context("decode AGE edge reason")?;
+        raw.push((s.clone(), d.clone(), w, reason.unwrap_or_default()));
+        endpoint_ids.push(s);
+        endpoint_ids.push(d);
+    }
+    if raw.is_empty() {
+        return Ok(SubGraph::default());
+    }
+    // Important-2（T2 评审裁定）：节点元数据**自表装配**——AGE 只供拓扑
+    // （边端点 id 集），title/scope/type/status 实时读 memories 表
+    // （update_memory/set_status 改表即刻反映，无「陈旧至重启」窗口；
+    // only_scope 按现行 scope 判定）。图内顶点属性降为拓扑锚（sync/
+    // rebuild 仍写无妨，读不依赖）。表缺席的端点（悬空防御面）自然缺席
+    // ——assemble_subgraph 的 fail-closed 剔除与 relational 同口径。
+    endpoint_ids.sort();
+    endpoint_ids.dedup();
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquire conn for AGE neighborhood meta (M23)")?;
+    let meta_rows = fetch_vertex_meta(&mut conn, &endpoint_ids).await?;
+    let meta: std::collections::HashMap<String, GraphNode> = meta_rows
+        .into_iter()
+        .map(|(id, (title, scope, type_, status))| {
+            (
+                id.clone(),
+                GraphNode {
+                    id,
+                    title,
+                    scope,
+                    type_,
+                    status,
+                },
+            )
+        })
+        .collect();
+    Ok(assemble_subgraph(raw, &meta))
+}
+
+/// AGE 增量边同步（M23，AgeGraph::sync_edges 的 SQL 面；独立事务，幂等
+/// MERGE upsert——canonical 方向定向，与全量 rebuild/写路径同步同构）。
+pub(crate) async fn age_sync_edges(pool: &PgPool, batch: &[Edge]) -> anyhow::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut endpoints: Vec<String> = Vec::with_capacity(batch.len() * 2);
+    for e in batch {
+        endpoints.push(e.src_id.clone());
+        endpoints.push(e.dst_id.clone());
+    }
+    endpoints.sort();
+    endpoints.dedup();
+    let mut tx = pool.begin().await.context("begin tx for AGE sync_edges")?;
+    let meta = fetch_vertex_meta(&mut tx, &endpoints).await?;
+    for e in batch {
+        let (a, b) = canonical_edge(&e.src_id, &e.dst_id);
+        // 两阶段写（rc0 语义防御，见 [`cypher_bare_merge`]）：裸 MERGE
+        // 端点+边 → 逐顶点 MATCH SET 元数据 → MATCH 边 SET 属性
+        let mut stmts = vec![cypher_bare_merge(&a, &b, true)?];
+        if let Some(sql) = cypher_set_vertex(&a, meta.get(&a))? {
+            stmts.push(sql);
+        }
+        if let Some(sql) = cypher_set_vertex(&b, meta.get(&b))? {
+            stmts.push(sql);
+        }
+        for sql in stmts {
+            sqlx::query(&sql)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("AGE sync_edges vertex phase ({a} → {b})"))?;
+        }
+        let set = format!(
+            "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ \
+             MATCH (a:Memory {{id: '{}'}})-[r:RELATES]->(b:Memory {{id: '{}'}}) \
+             SET r.weight = {:?}, r.reason = '{}' \
+             $$) AS (v agtype)",
+            cypher_escape(&a)?,
+            cypher_escape(&b)?,
+            e.weight,
+            cypher_escape(&e.reason)?,
+        );
+        sqlx::query(&set)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("AGE SET edge props ({} → {})", a, b))?;
+    }
+    tx.commit().await.context("commit AGE sync_edges")?;
+    Ok(())
+}
+
+/// AGE 全量重建（M23，AgeGraph::rebuild_graph 的 SQL 面；单事务：清图 →
+/// 表全量重灌 → 返回表内边数）。端点元数据缺席的边跳过（INNER JOIN，
+/// fail-closed——与邻域装配的缺席剔除同口径）。
+pub(crate) async fn age_rebuild(pool: &PgPool) -> anyhow::Result<u64> {
+    let mut tx = pool.begin().await.context("begin tx for AGE rebuild")?;
+    sqlx::query(&format!(
+        "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ MATCH (n) DETACH DELETE n $$) AS (v agtype)"
+    ))
+    .execute(&mut *tx)
+    .await
+    .context("AGE rebuild: DETACH DELETE all")?;
+    let rows = sqlx::query(
+        "SELECT e.src_id, e.dst_id, e.weight, e.reason, \
+                ma.title, ma.scope, ma.type, ma.status, \
+                mb.title, mb.scope, mb.type, mb.status \
+         FROM memory_edges e \
+         JOIN memories ma ON ma.id = e.src_id \
+         JOIN memories mb ON mb.id = e.dst_id \
+         ORDER BY e.src_id, e.dst_id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .context("AGE rebuild: read memory_edges + endpoint meta")?;
+    let n = rows.len();
+    for r in &rows {
+        let src: String = r.try_get(0).context("decode rebuild src")?;
+        let dst: String = r.try_get(1).context("decode rebuild dst")?;
+        let weight: f64 = r.try_get(2).context("decode rebuild weight")?;
+        let reason: String = r.try_get(3).context("decode rebuild reason")?;
+        let meta_a = (
+            r.try_get::<Option<String>, _>(4)
+                .context("decode rebuild title a")?,
+            r.try_get::<String, _>(5)
+                .context("decode rebuild scope a")?,
+            r.try_get::<String, _>(6).context("decode rebuild type a")?,
+            r.try_get::<String, _>(7)
+                .context("decode rebuild status a")?,
+        );
+        let meta_b = (
+            r.try_get::<Option<String>, _>(8)
+                .context("decode rebuild title b")?,
+            r.try_get::<String, _>(9)
+                .context("decode rebuild scope b")?,
+            r.try_get::<String, _>(10)
+                .context("decode rebuild type b")?,
+            r.try_get::<String, _>(11)
+                .context("decode rebuild status b")?,
+        );
+        // 两阶段写（rc0 语义防御，见 [`cypher_bare_merge`]）：裸 MERGE
+        // 端点 → 逐顶点 MATCH SET → MATCH 端点 CREATE 内联属性边（先清图
+        // 边恒新建，内联属性是探针实证的可靠落属性形态）
+        let mut stmts = vec![cypher_bare_merge(&src, &dst, false)?];
+        if let Some(sql) = cypher_set_vertex(&src, Some(&meta_a))? {
+            stmts.push(sql);
+        }
+        if let Some(sql) = cypher_set_vertex(&dst, Some(&meta_b))? {
+            stmts.push(sql);
+        }
+        for sql in stmts {
+            sqlx::query(&sql)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("AGE rebuild vertex phase ({src} → {dst})"))?;
+        }
+        let sql = format!(
+            "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ \
+             MATCH (a:Memory {{id: '{}'}}) MATCH (b:Memory {{id: '{}'}}) \
+             CREATE (a)-[:RELATES {{weight: {weight:?}, reason: '{}'}}]->(b) \
+             $$) AS (v agtype)",
+            cypher_escape(&src)?,
+            cypher_escape(&dst)?,
+            cypher_escape(&reason)?,
+        );
+        sqlx::query(&sql)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("AGE rebuild edge ({src} → {dst})"))?;
+    }
+    tx.commit().await.context("commit AGE rebuild")?;
+    Ok(n as u64)
+}
+
+/// replace_edges 同事务图同步（M23，R-M23-2——AgeGraph 的 EdgeSyncHook
+/// 实现在 store 事务连接上的 SQL 面）：AGE 会话前置 → 删种子触达边
+/// （无向匹配，canonical 序下 src 可落在任一侧——与表侧 DELETE 同域）
+/// → MERGE 端点顶点（元数据自表侧，同事务已写可见）+ CREATE 新边集
+/// （canonical 方向）。失败 → replace_edges 整体回滚。会话残留口径
+/// （Minor-7）：`SET LOCAL` 事务级、提交/回滚即还原（store 会话名称
+/// 解析零残留）；`LOAD 'age'` 是**会话级残留**——AGE 库驻留该连接至
+/// 归还/断开（首次后幂等空转；仅库装载，不改 store SQL 的名称解析）。
+pub(crate) async fn age_sync_replace_edges(
+    conn: &mut sqlx::PgConnection,
+    src_id: &str,
+    edges: &[NewEdge],
+) -> anyhow::Result<()> {
+    sqlx::query("LOAD 'age'")
+        .execute(&mut *conn)
+        .await
+        .context("LOAD 'age'（AGE 图同步前置）")?;
+    sqlx::query("SET LOCAL search_path = ag_catalog, \"$user\", public")
+        .execute(&mut *conn)
+        .await
+        .context("SET LOCAL search_path（AGE 图同步前置）")?;
+    let mut endpoints: Vec<String> = Vec::with_capacity(edges.len() + 1);
+    endpoints.push(src_id.to_string());
+    endpoints.extend(edges.iter().map(|e| e.dst_id.clone()));
+    endpoints.sort();
+    endpoints.dedup();
+    let meta = fetch_vertex_meta(conn, &endpoints).await?;
+    // 删种子触达边（空批 = 纯删形态——与 replace_edges 语义对齐）
+    let del = format!(
+        "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ \
+         MATCH (a:Memory {{id: '{}'}})-[r:RELATES]-(b) DELETE r \
+         $$) AS (v agtype)",
+        cypher_escape(src_id)?
+    );
+    sqlx::query(&del)
+        .execute(&mut *conn)
+        .await
+        .with_context(|| format!("AGE delete touching edges of {src_id}"))?;
+    for e in edges {
+        let (a, b) = canonical_edge(src_id, &e.dst_id);
+        // 两阶段写（rc0 语义防御，见 [`cypher_bare_merge`]）：裸 MERGE
+        // 端点 → 逐顶点 MATCH SET → CREATE 内联属性边（删触达在前 → 新
+        // 边恒新建，内联属性是探针实证的可靠落属性形态）
+        let mut stmts = vec![cypher_bare_merge(&a, &b, false)?];
+        if let Some(sql) = cypher_set_vertex(&a, meta.get(&a))? {
+            stmts.push(sql);
+        }
+        if let Some(sql) = cypher_set_vertex(&b, meta.get(&b))? {
+            stmts.push(sql);
+        }
+        for sql in stmts {
+            sqlx::query(&sql)
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("AGE sync vertex phase ({a} → {b})"))?;
+        }
+        let sql = format!(
+            "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ \
+             MATCH (a:Memory {{id: '{}'}}) MATCH (b:Memory {{id: '{}'}}) \
+             CREATE (a)-[:RELATES {{weight: {:?}, reason: '{}'}}]->(b) \
+             $$) AS (v agtype)",
+            cypher_escape(&a)?,
+            cypher_escape(&b)?,
+            e.weight,
+            cypher_escape(&e.reason)?,
+        );
+        sqlx::query(&sql)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("AGE sync edge ({a} → {b}) in replace_edges tx"))?;
+    }
+    Ok(())
+}
+
+/// 清空 AGE 图（测试夹具用；rebuild 自带清空——本口独立暴露供夹具）。
+#[cfg(test)]
+pub(crate) async fn age_wipe_graph(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::query(&format!(
+        "SELECT * FROM cypher('{AGE_GRAPH_NAME}', $$ MATCH (n) DETACH DELETE n $$) AS (v agtype)"
+    ))
+    .execute(pool)
+    .await
+    .context("AGE wipe graph (test fixture)")?;
+    Ok(())
+}
+
+/// M23 拼接通道纯函数单测（T2 评审 Critical-1 补测）：转义器对美元引用
+/// /引号/反斜杠/控制字符/多字节码点的形态，与种子白名单域。
+#[cfg(test)]
+mod age_escape_tests {
+    use super::*;
+
+    #[test]
+    fn cypher_escape_neutralizes_dollar_quote_breakout() {
+        // $$：美元引用逃逸防线——转义后 SQL 文本不再出现裸 $
+        let e = cypher_escape("a$$b$c").unwrap();
+        assert!(!e.contains('$'), "裸 $ 不得透出：{e:?}");
+        assert_eq!(e, "a\\u0024\\u0024b\\u0024c");
+        // 混合攻击面：$$ + 引号 + 反斜杠同串
+        let e = cypher_escape("x$$'; --\\").unwrap();
+        assert!(!e.contains('$'), "{e:?}");
+        assert_eq!(e, "x\\u0024\\u0024\\'; --\\\\");
+    }
+
+    #[test]
+    fn cypher_escape_quotes_backslash_and_breakout_punct() {
+        // 引号/双引号/反斜杠转义；外层 SQL 记号字符（-;}){} 与空白原样
+        // （cypher 单引号串内无特殊义，转义器无须处理）
+        assert_eq!(cypher_escape("'-;}\"\\").unwrap(), "\\'-;}\\\"\\\\");
+        // 命名控制字符
+        assert_eq!(
+            cypher_escape("\n\r\t\u{8}\u{c}").unwrap(),
+            "\\n\\r\\t\\b\\f"
+        );
+        // 未命名控制字符与 DEL：\uXXXX 四位十六进制
+        assert_eq!(cypher_escape("\u{1}\u{7f}").unwrap(), "\\u0001\\u007f");
+    }
+
+    #[test]
+    fn cypher_escape_multibyte_passthrough_and_nul_rejects() {
+        // >128 码点原样透传（UTF-8 直达——PG 文本与 cypher 串皆原生）
+        assert_eq!(cypher_escape("中文 Café").unwrap(), "中文 Café");
+        // NUL：真报错（Minor-5——AGE 词法器拒绝 \u0000，不可表示）
+        let err = cypher_escape("a\0b").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("NUL"), "文案点名 NUL：{msg}");
+    }
+
+    #[test]
+    fn cypher_seed_whitelist_domain() {
+        // 白名单内：ULID 形 + 字母数字/_/-
+        assert!(is_cypher_seed_id("01JD8WQ7YTR4SE6AVR72B79TR"));
+        assert!(is_cypher_seed_id("abc_XYZ-001"));
+        // 白名单外：$$（美元引用）、引号、反斜杠、空白、空串、超长
+        assert!(!is_cypher_seed_id("a$$b"));
+        assert!(!is_cypher_seed_id("a'b"));
+        assert!(!is_cypher_seed_id("a\\b"));
+        assert!(!is_cypher_seed_id("a b"));
+        assert!(!is_cypher_seed_id(""));
+        assert!(!is_cypher_seed_id(&"x".repeat(129)));
+        // 列表拼接：白名单内项直拼（构造上无引号/反斜杠/$ 可达）
+        assert_eq!(cypher_seed_id_list(&["a1", "b2"]), "'a1','b2'");
     }
 }
 
@@ -856,9 +1449,7 @@ mod graph_tests {
             .await
             .expect("truncate AGE 容器测试表");
         let age = AgeGraph::attach(&dsn).await.expect("AGE 扩展/图就位");
-        crate::pg::age_wipe_graph(age.pool())
-            .await
-            .expect("清空 AGE 图");
+        age_wipe_graph(age.pool()).await.expect("清空 AGE 图");
         Some(AgeHarness { pg, age, _guard: g })
     }
 

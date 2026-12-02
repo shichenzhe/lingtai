@@ -2132,6 +2132,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "jieba-rs",
+ "lingtai-store",
  "lingtai-types",
  "neo4rs",
  "regex",
@@ -2139,15 +2140,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "sqlite-vec",
  "sqlx",
  "tantivy",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
- "ulid",
  "wiremock",
 ]
 
@@ -2247,6 +2244,27 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "wiremock",
+]
+
+[[package]]
+name = "lingtai-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "jieba-rs",
+ "lingtai-types",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlite-vec",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]
