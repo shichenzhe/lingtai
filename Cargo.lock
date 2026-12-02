@@ -2228,6 +2228,14 @@ dependencies = [
 [[package]]
 name = "lingtai-memory"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "lingtai-store",
+ "lingtai-types",
+ "serde_json",
+ "tracing",
+]
 
 [[package]]
 name = "lingtai-serve"

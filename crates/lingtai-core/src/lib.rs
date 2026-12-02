@@ -26,6 +26,9 @@ pub mod pg;
 // 事件常量单源在 lingtai-memory::events；shim 保 `lingtai_core::<常量>`
 // 旧路径可达（值与历史逐字节不变，命名统一 EVENT_* 前缀）。
 pub use lingtai_memory::events::*;
+// AutoReviewPolicy（add_reviewed 策略面）已迁 lingtai-memory；shim 保
+// `lingtai_core::AutoReviewPolicy` 路径。
+pub use lingtai_memory::AutoReviewPolicy;
 pub use lingtai_types::reasons;
 pub mod redact;
 pub mod sqlite;
@@ -40,14 +43,15 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
+use lingtai_memory::{MemoryService, WriteHooks};
+
 use crate::backend::{
     Entity, NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow,
 };
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit, TranscriptIndexer};
 use crate::model::{
-    ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError, Memory, MemoryStatus,
-    NewEvent, NewMemory, NewTranscript, ProposalKind, ProposalPatch, TranscriptRecord,
-    proposal_kind_of,
+    ConflictAction, ConflictRecord, ConflictSide, Memory, MemoryStatus, NewEvent, NewMemory,
+    NewTranscript, ProposalPatch, TranscriptRecord,
 };
 use crate::sqlite::SqliteStore;
 use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
@@ -369,19 +373,26 @@ pub struct Lingtai {
     run_context: Arc<RwLock<Option<String>>>,
 }
 
-/// 用户写入面自动审策略（governance auto_approve，缺省缺省 = 关——
-/// M12 `[governance] require_approval` 同款 opt-in 模式，缺省零漂移）。
-/// 由 serve 从 `[governance]` 配置构建，经 [`DirectBackend`](crate 不知情
-/// ——见 serve 接线) 注入 [`Lingtai::add_reviewed`]；dream/promote/capture
-/// 各有自身路由语义，不消费本策略。
-#[derive(Debug, Clone, PartialEq)]
-pub struct AutoReviewPolicy {
-    /// 置信度阈值：confidence ≥ 该值才可能自动批（procedural 恒豁免）。
-    pub min_confidence: f64,
-    /// 矛盾预检 BM25 floor：Some(x) 时同 scope top-1（排除自命中）分数
-    /// ≥ x → 留人审；None = 预检关。BM25 分数未归一，经验校准靠 stats
-    /// 自动批质量三键回流。
-    pub conflict_floor: Option<f64>,
+/// 记忆写路径的跨域检索副作用：转发门面自有部件（MemoryService 经本
+/// 端口回调；检索域独立后由 SearchEngine 接棒实现）。
+#[async_trait::async_trait]
+impl WriteHooks for Lingtai {
+    fn index_add(&self, mem: &Memory) -> Result<()> {
+        self.index.add(mem)
+    }
+
+    /// 门面私有 sync_index（含 bm25_native 门控与失败告警）。
+    fn sync_index(&self, mem: &Memory) {
+        self.sync_index(mem)
+    }
+
+    async fn embed_memory(&self, id: &str) -> anyhow::Result<()> {
+        self.embed_memory(id).await
+    }
+
+    async fn bm25_search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
+        self.bm25_search(q, f, limit).await
+    }
 }
 
 impl Lingtai {
@@ -586,147 +597,35 @@ impl Lingtai {
         })
     }
 
-    /// 新增记忆：先落底账（事实源），再进索引；索引失败仅记 warn，不阻断写入。
-    /// M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy 写入
-    /// 跳过（`bm25_native` 门控——PG 侧索引随 INSERT 即时可见，写路径零改动）。
-    /// M85（R-M85-3，快审 F4 修复）：expires_at 归一**下沉本单点**——任何
-    /// 调用方（direct/rest 面、dream、未来 import 路径）进 store 前恒经
-    /// [`normalize_expires_at`]（RFC3339 → UTC Z 纳秒定长串，非法 Invalid
-    /// fail-fast 不静默落永续），双后端落库串同形（字典序比较与
-    /// `e > now` retain 的口径前提；PG 侧绑定为自产物解析必成）。
-    /// M96（T4，R-M96-T1a）：trigger_at 归一同单点（[`normalize_trigger_at`]
-    /// ——expires_at F4 同款）——REST/MCP 写入口（direct/rest/dream/import）
-    /// 进 store 前恒归一，sqlite due 谓词 `trigger_at <= now` 的 TEXT 字典序
-    /// 同秒偏斜消除 + 双后端入参形态统一；非法 Invalid fail-fast 不静默落
-    /// 普通记忆。fired_at 纯透传（存储层 fire 独占落账 / 导入还原本家导出
-    /// 值已归一往返保形）。
-    pub async fn add(&self, m: NewMemory) -> Result<Memory> {
-        let m = match m.expires_at {
-            None => m,
-            Some(raw) => {
-                let normalized = crate::backend::normalize_expires_at(&raw)?;
-                NewMemory {
-                    expires_at: Some(normalized),
-                    ..m
-                }
-            }
-        };
-        let m = match m.trigger_at {
-            None => m,
-            Some(raw) => {
-                let normalized = crate::backend::normalize_trigger_at(&raw)?;
-                NewMemory {
-                    trigger_at: Some(normalized),
-                    ..m
-                }
-            }
-        };
-        let mem = self.store.add_memory(&m).await?;
-        if self.store.bm25_native() {
-            return Ok(mem);
-        }
-        if let Err(e) = self.index.add(&mem) {
-            tracing::warn!(memory_id = %mem.id, error = %e,
-                "index add failed; index dir is a cache and will be rebuilt on next open");
-        }
-        Ok(mem)
+    /// 记忆域服务句柄：按调用构造（借用本门面为 WriteHooks 实现，
+    /// store/run_context/软失效开关共享门面槽位——零 Arc 回指环）。
+    fn mem_svc(&self) -> MemoryService<'_> {
+        MemoryService::new(
+            lingtai_store::Store::from_arc(self.store.clone()),
+            self,
+            &self.run_context,
+            &self.invalidate_on_rewrite,
+        )
     }
 
-    /// 用户写入面自动审（governance auto_approve，M30 审核队列的置信阈值
-    /// 通道）：落库走 [`Self::add`] 单点（expires_at 归一 + 索引同步复用），
-    /// 仅对**落 pending 的行**判定——dream 四管道出生即 active 的行零涉入
-    ///（零漂移）。判定序：
-    /// 1. 无 policy → 留 pending 落 `memories.added` 介入事件（等人审信号）；
-    /// 2. **procedural 豁免**：经 M92 SKILL.md 投影直达 agent 执行面，事故
-    ///    半径最大——恒留人审不自动批；
-    /// 3. confidence < min_confidence → 留 pending 落 added；
-    /// 4. 矛盾预检（conflict_floor Some 时）：同 scope BM25 top-1（排除
-    ///    自命中——[`Self::add`] 已索引本行）分数 ≥ floor → 留 pending 落
-    ///    added（与库高重叠区域交人工裁决，防高置信投毒绕过矛盾面）；
-    ///    BM25 分数未归一，floor 由运营者配置校准（stats 自动批质量三键
-    ///    供回流调参）；嵌入未配置不影响本预检（BM25 恒在场）。
-    /// 5. 通过 → [`Self::set_status`] 翻 Active（actor=auto，reason=
-    ///    `auto:confidence≥X` 沿 dream auto: 前缀惯例；版本链快照留痕
-    ///    可回滚——安全网不破）+ `memories.approved` 审计（payload 带阈值
-    ///    与 confidence，决策可复演；不落 added）。
+    /// 新增记忆（领域实现：lingtai-memory `MemoryService::add`——归一
+    /// 单点 + 底账先落 + 索引失败仅 warn）。
+    pub async fn add(&self, m: NewMemory) -> Result<Memory> {
+        self.mem_svc().add(m).await
+    }
+
+    /// 用户写入面自动审（领域实现：lingtai-memory `MemoryService::
+    /// add_reviewed`——pending 判定序与矛盾预检）。
     pub async fn add_reviewed(
         &self,
         m: NewMemory,
         policy: Option<&AutoReviewPolicy>,
     ) -> Result<Memory> {
-        let mem = self.add(m).await?;
-        if mem.status != MemoryStatus::Pending {
-            return Ok(mem);
-        }
-        let Some(p) = policy else {
-            self.audit_memory_added(&mem).await;
-            return Ok(mem);
-        };
-        if mem.type_ == crate::model::MemoryType::Procedural {
-            self.audit_memory_added(&mem).await;
-            return Ok(mem);
-        }
-        if mem.confidence >= p.min_confidence {
-            // 矛盾预检（M12 同款 opt-in 旋钮的判据二）：同 scope active 库
-            // BM25 top-5 对照——自命中排除（body 原文查询必中自身）+
-            // status=Active 双保险；分数 ≥ floor → 高重叠区留人审。检索
-            // 失败 fail-open 放行（质量信号非权限面，索引故障不阻断写入；
-            // 与「索引是可重建缓存」哲学同源）。
-            if let Some(floor) = p.conflict_floor {
-                let f = crate::index::MemFilter {
-                    scope: Some(vec![mem.scope.clone()]),
-                    status: Some(MemoryStatus::Active),
-                    ..Default::default()
-                };
-                if let Ok(hits) = self.bm25_search(&mem.body, &f, 5).await {
-                    if hits
-                        .iter()
-                        .any(|h| h.id != mem.id && (h.score as f64) >= floor)
-                    {
-                        self.audit_memory_added(&mem).await;
-                        return Ok(mem);
-                    }
-                }
-            }
-            let reason = format!("auto:confidence>={}", p.min_confidence);
-            let active = self
-                .set_status(&mem.id, MemoryStatus::Active, "auto", &reason)
-                .await?;
-            self.audit_event(
-                EVENT_MEMORIES_APPROVED,
-                "auto",
-                serde_json::json!({
-                    "memory_id": mem.id,
-                    "reason": reason,
-                    "confidence": mem.confidence,
-                }),
-            )
-            .await;
-            return Ok(active);
-        }
-        self.audit_memory_added(&mem).await;
-        Ok(mem)
+        self.mem_svc().add_reviewed(m, policy).await
     }
 
-    /// `memories.added` 介入事件（审后仍 pending 的行）：actor = personal
-    /// scope 的 owner 段（[`tpointer::owner_of_scope`]），非 personal
-    /// （team/project）回落 "system" 机身份——沿
-    /// [`INVALIDATE_ACTOR`] 的机身份惯例；失败仅 warn（审计非门闩）。
-    async fn audit_memory_added(&self, mem: &Memory) {
-        let actor = crate::tpointer::owner_of_scope(&mem.scope).unwrap_or("system");
-        self.audit_event(
-            EVENT_MEMORIES_ADDED,
-            actor,
-            serde_json::json!({
-                "memory_id": mem.id,
-                "scope": mem.scope,
-            }),
-        )
-        .await;
-    }
-
-    /// 编辑记忆：store 整体更新（旧行快照入版本链）成功后同步索引。
-    /// 索引失败仅记 warn 不回滚（R-M2-4：索引是可重建缓存，下次 open 全量重建）。
+    /// 编辑记忆：store 整体更新（旧行快照入版本链）成功后同步索引；
+    /// 索引失败仅 warn 不回滚（索引是可重建缓存）。
     pub async fn update(
         &self,
         id: &str,
@@ -734,15 +633,13 @@ impl Lingtai {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        let mem = self.store.update_memory(id, m, actor, reason).await?;
-        self.sync_index(&mem);
-        Ok(mem)
+        self.mem_svc().update(id, m, actor, reason).await
     }
 
-    /// 翻转状态（错误记忆永不删除，只翻转）：store 落定后同步索引，
-    /// conflict/archived 即时对检索不可见（R-M2-4）。
-    /// M51 R-M51-3：提案批准流单点——pending 提案行 × target=Active
-    /// 三条件齐才走 apply 分支（返回目标行）；其余转换走既有路径零漂移。
+    /// 翻转状态（永不删除只翻转）：store 落定后同步索引（conflict/archived
+    /// 即时对检索不可见）；pending 提案行 × target=Active 走单事务 apply
+    /// 分支。转移矩阵文档化单点 = `lingtai_types::model::MemoryStatus::
+    /// transition_allowed`（无运行时守卫——守卫在 store 落库侧）。
     pub async fn set_status(
         &self,
         id: &str,
@@ -750,65 +647,17 @@ impl Lingtai {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        // （M51 R-M51-3）提案批准流单点：pending 提案行 × target=Active →
-        // 单事务 apply（返回目标行）；其余转换走既有路径零漂移。
-        if status == MemoryStatus::Active {
-            if let Some(p) = self.store.get_memory_quiet(id).await? {
-                if p.status == MemoryStatus::Pending {
-                    if let Some((kind, _)) = proposal_kind_of(&p.sources) {
-                        let apply_reason = match kind {
-                            ProposalKind::Edit => reasons::EDIT_PROPOSAL_APPLY,
-                            ProposalKind::Deprecate => reasons::DEPRECATE_PROPOSAL_APPLY,
-                        };
-                        let mem = self
-                            .store
-                            .apply_memory_proposal(id, actor, apply_reason)
-                            .await?;
-                        if kind == ProposalKind::Edit {
-                            // R-M2-7 对称落点：内容变更重嵌，失败仅 warn
-                            if let Err(e) = self.embed_memory(&mem.id).await {
-                                tracing::warn!(memory_id = %mem.id, error = %e,
-                                    "re-embed after proposal apply failed; vector stale until next backfill");
-                            }
-                            self.audit_event(
-                                EVENT_MEMORY_EDIT_APPLIED,
-                                actor,
-                                serde_json::json!({
-                                    "proposal_id": id, "target_id": mem.id, "actor": actor,
-                                }),
-                            )
-                            .await;
-                        } else {
-                            self.audit_event(
-                                EVENT_MEMORY_DEPRECATE_APPLIED,
-                                actor,
-                                serde_json::json!({
-                                    "proposal_id": id, "target_id": mem.id, "actor": actor,
-                                }),
-                            )
-                            .await;
-                        }
-                        self.sync_index(&mem);
-                        return Ok(mem);
-                    }
-                }
-            }
-        }
-        let mem = self.store.set_status(id, status, actor, reason).await?;
-        self.sync_index(&mem);
-        Ok(mem)
+        self.mem_svc().set_status(id, status, actor, reason).await
     }
 
     /// 回滚到指定版本：store 用快照整体覆盖（当前行先再快照，版本链 +1）
     /// 成功后同步索引，检索命中即时还原为快照内容。
     pub async fn rollback(&self, id: &str, version_no: i64, actor: &str) -> Result<Memory> {
-        let mem = self.store.rollback_memory(id, version_no, actor).await?;
-        self.sync_index(&mem);
-        Ok(mem)
+        self.mem_svc().rollback(id, version_no, actor).await
     }
 
-    /// （M51）edit 提案：store 落提案行 + 审计事件（失败仅 warn 不炸响应
-    /// ——提案已持久，如实返回；spec §3）。
+    /// edit 提案：store 落提案行 + 审计事件（审计失败仅 warn 不炸响应
+    /// ——提案已持久，如实返回）。
     pub async fn propose_edit(
         &self,
         target_id: &str,
@@ -816,43 +665,25 @@ impl Lingtai {
         actor: &str,
         reason: &str,
     ) -> Result<Memory> {
-        let proposal = self.store.propose_memory_edit(target_id, patch).await?;
-        self.audit_event(
-            EVENT_MEMORY_EDIT_PROPOSED,
-            actor,
-            serde_json::json!({
-                "proposal_id": proposal.id, "target_id": target_id, "actor": actor, "reason": reason,
-            }),
-        )
-        .await;
-        Ok(proposal)
+        self.mem_svc()
+            .propose_edit(target_id, patch, actor, reason)
+            .await
     }
 
-    /// （M51）deprecate 提案：reason 兼作提案 body 与审计 payload。
+    /// deprecate 提案：reason 兼作提案 body 与审计 payload。
     pub async fn propose_deprecate(
         &self,
         target_id: &str,
         reason: &str,
         actor: &str,
     ) -> Result<Memory> {
-        let proposal = self
-            .store
-            .propose_memory_deprecation(target_id, reason)
-            .await?;
-        self.audit_event(
-            EVENT_MEMORY_DEPRECATE_PROPOSED,
-            actor,
-            serde_json::json!({
-                "proposal_id": proposal.id, "target_id": target_id, "actor": actor, "reason": reason,
-            }),
-        )
-        .await;
-        Ok(proposal)
+        self.mem_svc()
+            .propose_deprecate(target_id, reason, actor)
+            .await
     }
 
-    /// （M52 spec §4）检索反馈信号：枚举校验 → 目标在场兜底 → events
-    /// 落库（additive，kind=memory.feedback）。采集失败如实 Err——反馈是
-    /// 本操作主目的（与 M51 审计 warn-not-fail 口径不同）。
+    /// 检索反馈信号：signal 枚举校验 → 目标在场兜底 → events 落库
+    /// （kind=memory.feedback）；失败如实 Err（反馈是本操作主目的）。
     pub async fn feedback(
         &self,
         memory_id: &str,
@@ -860,90 +691,40 @@ impl Lingtai {
         query: Option<&str>,
         actor: &str,
     ) -> Result<()> {
-        if signal != "adopted" && signal != "rejected" {
-            return Err(CoreError::Invalid(format!(
-                "signal must be \"adopted\" or \"rejected\", got {signal:?}"
-            ))
-            .into());
-        }
-        if self.store.get_memory_quiet(memory_id).await?.is_none() {
-            return Err(CoreError::NotFound(format!("memory {memory_id}")).into());
-        }
-        let payload = serde_json::json!({
-            "memory_id": memory_id,
-            "signal": signal,
-            "query": query,
-        });
-        self.store
-            .append_event(&NewEvent {
-                kind: EVENT_MEMORY_FEEDBACK.to_string(),
-                actor: actor.to_string(),
-                payload,
-            })
-            .await?;
-        Ok(())
+        self.mem_svc()
+            .feedback(memory_id, signal, query, actor)
+            .await
     }
 
-    /// （M86 A4）设置 dream run 上下文（scheduler 轮首调用）：此后经
-    /// [`Self::append_event`] 门面写入的事件 payload 自动附 `run_id`
-    /// additive 键（payload 已含显式 `run_id` 时不覆盖——or_insert 语义）。
+    /// 设置 dream run 上下文（scheduler 轮首）：此后经 [`Self::append_event`]
+    /// 写入的事件 payload 自动附 `run_id` additive 键（已含显式键不覆盖）。
     pub fn set_dream_run_context(&self, run_id: &str) {
-        *self.run_context.write().unwrap() = Some(run_id.to_string());
+        self.mem_svc().set_dream_run_context(run_id)
     }
 
-    /// （M86 A4）清除 dream run 上下文（scheduler 轮尾调用）：清除后
-    /// 门面事件回到无 `run_id` 键（与 CLI 直跑路径 / 历史事件同态——
-    /// tick 间隙的调度器外事件不归属任何 run）。
+    /// 清除 dream run 上下文（scheduler 轮尾）：事件回到无 `run_id` 键
+    /// （调度器外事件不归属任何 run）。
     pub fn clear_dream_run_context(&self) {
-        *self.run_context.write().unwrap() = None;
+        self.mem_svc().clear_dream_run_context()
     }
 
-    /// （M86 A4）run 上下文读数快照（观测/测试面；克隆不持锁）。
+    /// run 上下文读数快照（观测/测试面；克隆不持锁）。
     pub fn dream_run_context(&self) -> Option<String> {
-        self.run_context.read().unwrap().clone()
+        self.mem_svc().dream_run_context()
     }
 
-    /// （M86 A4，spec 2026-11-28）事件门面：
-    /// [`StoreBackend::append_event`] 的 `run_id` 注入单点。dream 十
-    /// pass 事件（含 pass 内的 conflicts.opened / memories.approved 等
-    /// 追加事件）经本方法写入——[`Self::dream_run_context`] 在位时自动
-    /// 向 payload 注 `run_id` additive 键；None（缺省 / 已 clear）或
-    /// payload 已含显式键 → 原样透传（零漂移）。**门面外直写 store 的
-    /// 既有路径**（login / ingest / retention / webhook / mem_feedback
-    /// 等用户触发面）不经本方法——不带 run 键，与历史行为逐字节一致。
-    /// 非对象 payload 直通不注入（dream 事件 payload 恒为对象，现无
-    /// 此形态调用方——防御口径记 T5 报告）。
+    /// 事件门面（`run_id` 注入单点）：run 上下文在位时向对象 payload 注
+    /// `run_id` additive 键（已含显式键不覆盖）；非对象 payload 直通。
+    /// 用户触发面（login/ingest/retention/webhook/mem_feedback）不经本方法。
     pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
-        let mut ev = ev;
-        if let Some(run_id) = self.dream_run_context() {
-            if let Some(obj) = ev.payload.as_object_mut() {
-                obj.entry("run_id").or_insert(serde_json::json!(run_id));
-            }
-        }
-        self.store.append_event(&ev).await
+        self.mem_svc().append_event(ev).await
     }
 
-    /// （M86 A3，T4）矛盾裁决门面：人工裁决终态**单点**（REST
-    /// `POST /api/conflicts/{id}/resolve` 的后端；未来 CLI/UI 同走此口）。
-    /// 四分支状态机（`action` × 矛盾对形态）：
-    /// - **双侧 confirm**（`right_id` 在场，必带 `keep`）：keep=left 弃
-    ///   right / keep=right 弃 left——被弃侧走既有 archived 链（旧行快照
-    ///   入版本链，reason = `conflict resolved by <actor>: keep <kept_id>`
-    ///   ——可回滚），kept 侧 Conflict 态恢复 active（本就 active 幂等
-    ///   跳过，DAO 判定）；
-    /// - **单侧 confirm**（right NULL）：裁决对象即 left（T3 审查背书的
-    ///   `right.unwrap_or(left)` 统一式）——恢复 active，无弃置；
-    /// - **dismiss**：误报——在场两侧 Conflict 态恢复 active，行 →
-    ///   dismissed。
-    ///
-    /// keep 形态对合（`Invalid` → 400）：双侧 confirm 缺 keep / 单侧
-    /// confirm 带 keep / dismiss 带 keep 均拒——**keep 在场 ⟺ confirm ∧
-    /// 双侧**（静默忽略会掩盖调用方把单侧当双侧的建模错误，T4 设计
-    /// 裁定）。行与记忆态由 DAO 单事务落定（已裁决再裁 / 目标记忆态
-    /// 不符 → `IllegalTransition`，serve 409 两形态）；成功后逐行同步
-    /// 检索索引（archived/conflict 即时对检索不可见，R-M2-4）+ 落
-    /// [`EVENT_CONFLICT_RESOLVED`] 审计事件（warn-not-fail）。
-    /// 返回终态行（serve 原样透出）。
+    /// 矛盾裁决人工终态单点：双侧 confirm（必带 keep——弃置侧走 archived
+    /// 链、kept 侧恢复 active）/ 单侧 confirm（裁决对象即 left）/ dismiss
+    /// （两侧恢复）三分支；keep 形态对合不合 → Invalid（keep 在场 ⟺
+    /// confirm ∧ 双侧），DAO 单事务落定（不符 → IllegalTransition）；落定
+    /// 后逐行同步索引 + conflicts.resolved 审计（warn-not-fail）。
     pub async fn resolve_conflict(
         &self,
         id: &str,
@@ -951,119 +732,14 @@ impl Lingtai {
         keep: Option<ConflictSide>,
         actor: &str,
     ) -> Result<ConflictRecord> {
-        let row = self
-            .store
-            .get_conflict(id)
-            .await?
-            .ok_or_else(|| CoreError::NotFound(format!("conflict {id}")))?;
-        // keep 形态对合（Invalid → 400）
-        match action {
-            ConflictAction::Confirm => match (row.right_id.is_some(), keep) {
-                (true, None) => {
-                    return Err(CoreError::Invalid(
-                        "双侧矛盾对 confirm 必带 keep（left|right）".to_string(),
-                    )
-                    .into());
-                }
-                (false, Some(_)) => {
-                    return Err(CoreError::Invalid(
-                        "单侧矛盾对（right 缺席）confirm 不收 keep——裁决对象即 left，\
-                         confirm = 恢复 active"
-                            .to_string(),
-                    )
-                    .into());
-                }
-                _ => {}
-            },
-            ConflictAction::Dismiss => {
-                if keep.is_some() {
-                    return Err(CoreError::Invalid(
-                        "dismiss 不收 keep（keep 仅 confirm 消费）".to_string(),
-                    )
-                    .into());
-                }
-            }
-        }
-        // 迁移决定（DAO 单事务执行；restore 的 active 侧由 DAO 幂等跳过）
-        let to = match action {
-            ConflictAction::Confirm => ConflictStatus::Resolved,
-            ConflictAction::Dismiss => ConflictStatus::Dismissed,
-        };
-        let (abandon, restore): (Vec<String>, Vec<String>) = match (action, keep) {
-            (ConflictAction::Confirm, Some(ConflictSide::Left)) => (
-                vec![row.right_id.clone().expect("双侧形态已由前置对合担保")],
-                vec![row.left_id.clone()],
-            ),
-            (ConflictAction::Confirm, Some(ConflictSide::Right)) => (
-                vec![row.left_id.clone()],
-                vec![row.right_id.clone().expect("双侧形态已由前置对合担保")],
-            ),
-            // 单侧 confirm：裁决对象即 left（right.unwrap_or(left) 统一式）
-            (ConflictAction::Confirm, None) => (Vec::new(), vec![row.left_id.clone()]),
-            // dismiss：双侧在场则两侧都送恢复（active 侧 DAO 幂等跳过）
-            (ConflictAction::Dismiss, _) => {
-                let mut restore = vec![row.left_id.clone()];
-                if let Some(r) = row.right_id.clone() {
-                    restore.push(r);
-                }
-                (Vec::new(), restore)
-            }
-        };
-        let kept = match keep {
-            Some(ConflictSide::Left) => row.left_id.clone(),
-            Some(ConflictSide::Right) => row.right_id.clone().expect("双侧形态已由前置对合担保"),
-            // 单侧 confirm 的 kept = 裁决对象（统一式）
-            None => row.right_id.clone().unwrap_or_else(|| row.left_id.clone()),
-        };
-        let (resolution, reason) = match action {
-            ConflictAction::Confirm => (
-                format!("keep {kept}"),
-                format!("conflict resolved by {actor}: keep {kept}"),
-            ),
-            ConflictAction::Dismiss => (
-                "dismiss false positive".to_string(),
-                format!("conflict dismissed by {actor}: false positive"),
-            ),
-        };
-        let outcome = self
-            .store
-            .resolve_conflict(id, to, &resolution, actor, &abandon, &restore, &reason)
-            .await?;
-        for m in &outcome.migrated {
-            self.sync_index(m);
-        }
-        self.audit_event(
-            EVENT_CONFLICT_RESOLVED,
-            actor,
-            serde_json::json!({
-                "conflict_id": id,
-                "action": action.as_str(),
-                "keep": keep.map(|s| s.as_str()),
-                "actor": actor,
-            }),
-        )
-        .await;
-        Ok(outcome.conflict)
-    }
-
-    /// 审计事件写（失败仅 warn——提案/apply 已持久，审计是安全网非门闩；
-    /// 失败可 grep 计数）。async 形态（M51 裁定）：门面方法本就 async，
-    /// `futures::executor::block_on` 在 tokio 线程上有 panic 面——两调用点
-    /// 直接 `.await`。
-    async fn audit_event(&self, kind: &str, actor: &str, payload: serde_json::Value) {
-        let ev = NewEvent {
-            kind: kind.to_string(),
-            actor: actor.to_string(),
-            payload,
-        };
-        if let Err(e) = self.store.append_event(&ev).await {
-            tracing::warn!(kind = %kind, error = %e, "proposal audit event write failed");
-        }
+        self.mem_svc()
+            .resolve_conflict(id, action, keep, actor)
+            .await
     }
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序。
     pub async fn versions_of(&self, id: &str) -> Result<Vec<VersionRow>> {
-        self.store.list_versions(id).await
+        self.mem_svc().versions_of(id).await
     }
 
     /// M14（spec §12.10-2，R-M14-2/R-M14-3）：会话回退的软失效联动——
@@ -1169,13 +845,10 @@ impl Lingtai {
         Ok(invalidated.len())
     }
 
-    /// M14（spec §12.10-4）：注入 Rewrite 软失效联动开关。serve 启动按
-    /// `[dream] invalidate_on_rewrite` 配置调用（缺省 true 与本字段缺省
-    /// 一致——零注入时行为即缺省开）；消费点 [`Self::capture_transcript`]
-    /// （开关随门面实例走，MCP DirectBackend 无 serve 配置也同语义）。
+    /// 注入 Rewrite 软失效联动开关（缺省 true）；消费点
+    /// [`Self::capture_transcript`]（开关随门面实例走，无 serve 配置同语义）。
     pub fn set_invalidate_on_rewrite(&self, on: bool) {
-        self.invalidate_on_rewrite
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+        self.mem_svc().set_invalidate_on_rewrite(on)
     }
 
     /// M14（spec §12.10-1/2，Task B 接线）：**capture 写入面的 transcript
@@ -1343,7 +1016,7 @@ impl Lingtai {
 
     /// 按 id 读取记忆（命中时顺带刷新 last_accessed_at）。
     pub async fn get(&self, id: &str) -> Result<Option<Memory>> {
-        self.store.get_memory(id).await
+        self.mem_svc().get(id).await
     }
 
     /// BM25 检索。入口把 limit 钳制为 ≥1（Indexer::search 在 limit=0 时会 panic）。
