@@ -153,7 +153,7 @@ pub const DEFAULT_DIMS: usize = 1024;
 
 /// v2 迁移（清偿 M1 裁定债 FR-2）：transcripts 按 (machine, session_id) 去重
 /// （重复组保留 id 最大 = 最新一行）并建唯一索引，之后由
-/// [`SqliteStore::upsert_transcript`] 保证同会话只留最新全量。可重复执行
+/// [`SqliteStore::upsert_transcript_tristate`] 保证同会话只留最新全量。可重复执行
 /// （DELETE 空转 + `IF NOT EXISTS`），迁移中途崩溃后重跑无副作用。
 const MIGRATE_V2: &str = "
 BEGIN;
@@ -1445,36 +1445,7 @@ impl SqliteStore {
         )
     }
 
-    /// 行级可见列表（M10-TA1）：语义同 [`SqliteStore::list_memories`] 加
-    /// [`ScopeView`] 可见性谓词下推进 WHERE（分页窗口在过滤后行集上取）。
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn list_memories_visible(
-        &self,
-        type_: Option<&[MemoryType]>,
-        status: Option<&MemoryStatus>,
-        scope: Option<&[String]>,
-        not_type: Option<&[MemoryType]>,
-        not_scope: Option<&[String]>,
-        view: &ScopeView,
-        limit: u32,
-        offset: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_ranged(
-            type_,
-            status,
-            scope,
-            not_type,
-            not_scope,
-            Some(view),
-            None,
-            false,
-            limit,
-            offset,
-        )
-    }
-
-    /// 列表实现（全入口共用：`list_memories` / `list_memories_visible` /
-    /// trait `list_memories_ranged`）。
+    /// 列表实现（全入口共用：`list_memories` / trait `list_memories_ranged`）。
     ///
     /// 可见性谓词（view = Some 时）拼进 WHERE（M48 四通道，spec §2.2，
     /// 与内存版 [`ScopeView::is_visible`] 同语义）——可见性参数（编号 u=
@@ -2089,24 +2060,12 @@ impl SqliteStore {
         Ok(final_target)
     }
 
-    /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
-    /// 键含 owner）：同 owner 同会话多次上传全量只留最新一行，且每次生成
-    /// 新 ULID（不用 `INSERT OR REPLACE`——保持新 id 语义，T4 按 sources
-    /// 中 transcript id 幂等判重，见裁定 R-M2-3）。capture 服务端去重的
-    /// 写入点（防旧版 Stop hook / PreCompact 期间的重复上传）。
-    ///
-    /// M14（spec §12.10-1）起为 [`SqliteStore::upsert_transcript_tristate`]
-    /// 弃置 `replaced` 的薄壳（既有调用面零漂移；at 恒墙钟——时间保真
-    /// 走 tristate 本体的 `at` 参数，M35）。
-    pub fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        Ok(self.upsert_transcript_tristate(t, None)?.record)
-    }
-
     /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
     /// (owner, machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录
     /// 与 [`ReplaceKind::classify`] 纯字节判定（无旧行——首次上传——
-    /// `replaced = None`）。写路径与既有 [`SqliteStore::upsert_transcript`]
-    /// 逐字一致（先删后插、每次新 ULID）。
+    /// `replaced = None`）。写路径为传统先删后插（保持新 id 语义，T4 按
+    /// sources 中 transcript id 幂等判重，见裁定 R-M2-3；先删后插、每次新
+    /// ULID）。
     pub(crate) fn upsert_transcript_tristate(
         &self,
         t: &NewTranscript,
@@ -2335,7 +2294,7 @@ impl SqliteStore {
     }
 
     /// （M83，spec 2026-11-28 R-M83-2..5）保留期候选谓词（两档豁免内嵌，
-    /// [`SqliteStore::purge_expired_transcripts`] 与
+    /// [`SqliteStore::purge_expired_transcripts_ids`] 与
     /// [`SqliteStore::count_expired_transcripts`] 共用单点）：
     /// - `purged_at IS NULL`：tombstone 行不再入候选（幂等）；
     /// - `at < ?cutoff`：保留期外（cutoff 归一 Z 纳秒串字典序直比）；
@@ -2371,29 +2330,12 @@ impl SqliteStore {
                  OR m.sources LIKE '%:' || t.session_id || ':%')
         )";
 
-    /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 的 SQLite
-    /// 实现：单语句 UPDATE-IN-SELECT（子查询 ORDER BY at,id + LIMIT batch
-    /// 最老先清防长事务）；受影响行数 = 返回值（幂等重跑恒 0）。M91 T6
-    /// 起为 [`SqliteStore::purge_expired_transcripts_ids`] 的 len 薄壳
-    /// （`RETURNING id` 单语句原子产出 id 集——行数语义逐字节不变）。
-    pub(crate) fn purge_expired_transcripts(
-        &self,
-        retention_days: u32,
-        batch: u32,
-        now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
-        let n = self
-            .purge_expired_transcripts_ids(retention_days, batch, now_rfc3339)?
-            .len();
-        u64::try_from(n).context("purge 行数计数溢出")
-    }
-
     /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`] 的
-    /// SQLite 实现：同候选谓词的单语句 `UPDATE ... RETURNING id`（SQLite
-    /// 3.35+；谓词/序/批次与 u64 形态共用 [`Self::RETENTION_CANDIDATES`]
-    /// 常量——两形态无分叉面），保留清理联动按返回 id 集同步清段向量/
-    /// 段索引文档（[`crate::Lingtai::deindex_transcript`]）。返回顺序不
-    /// 保证（IN 子查询序不外溢），消费方按集语义使用；幂等重跑恒空集。
+    /// SQLite 实现：单语句 `UPDATE ... RETURNING id`（SQLite 3.35+；谓词/
+    /// 序/批次见 [`Self::RETENTION_CANDIDATES`] 常量），保留清理联动按返回
+    /// id 集同步清段向量/段索引文档（[`crate::Lingtai::deindex_transcript`]）。
+    /// 返回顺序不保证（IN 子查询序不外溢），消费方按集语义使用；幂等重跑
+    /// 恒空集。
     pub(crate) fn purge_expired_transcripts_ids(
         &self,
         retention_days: u32,
@@ -2521,7 +2463,8 @@ impl SqliteStore {
             AND substr(scope, length(?1) + 1, 1) = ':'))";
 
     /// （M56 Task 2，spec §2）per-user 分层抹除（trait 文档同语义）：
-    /// 同锁单事务（[`SqliteStore::delete_user_cascade`] 先例）依 FK 序
+    /// 同锁单事务（[`SqliteStore::delete_user_cascade_guard_last_admin`]
+    /// 先例）依 FK 序
     /// 物理删 personal 子树（memory_versions → mem_vec → memory_edges →
     /// memories → 图谱两表）+ `Full` 档 transcripts/handoffs + events/
     /// 幸存版本链匿名化 + tombstone。要点：
@@ -2589,7 +2532,7 @@ impl SqliteStore {
                 .execute("DELETE FROM mem_vec WHERE memory_id = ?1", params![id])
                 .context("purge: delete vectors (mem_vec)")?;
         }
-        // ③ 边：触达个人记忆集即删（delete_edges_touching 的集形式——
+        // ③ 边：触达个人记忆集即删（触达单点删除的集形式——
         //    src/dst 任一端命中；两集内互连边只删一次）
         let edges = tx
             .execute(
@@ -3636,18 +3579,6 @@ impl SqliteStore {
         u64::try_from(n).context("token revoke count overflow")
     }
 
-    /// 吊销用户全部令牌：返回删除行数（无令牌 → 0）。
-    pub(crate) fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
-        let conn = self.inner.conn.lock().unwrap();
-        let n = conn
-            .execute(
-                "DELETE FROM user_tokens WHERE username = ?1",
-                params![username],
-            )
-            .context("revoke all user tokens")?;
-        u64::try_from(n).context("tokens revoke count overflow")
-    }
-
     /// 重置 token（M50，R-M50-I2 替代 v15 单列 set_user_token_hash）：吊销
     /// 全部旧令牌 + 同锁签发一枚 label="reset" 新令牌（「重置 = 核弹」
     /// 心智在多 token 下保持）；单事务（新令牌 INSERT 撞 UNIQUE 时旧令牌
@@ -3714,37 +3645,6 @@ impl SqliteStore {
             ts,
         )?;
         ensure_user_exists(n, username)
-    }
-
-    /// 物理删用户行 + 级联清理 user_tokens / scope_acl 同名行（同锁原子；
-    /// 令牌行先行——FK 顺序保证）；返回 users 行删除数（0 = 不存在 →
-    /// 调用方转 NotFound）。
-    pub(crate) fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
-        let conn = self.inner.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM user_tokens WHERE username = ?1",
-            params![username],
-        )
-        .context("cascade delete user_tokens rows for user")?;
-        conn.execute(
-            "DELETE FROM scope_acl WHERE \"user\" = ?1",
-            params![username],
-        )
-        .context("cascade delete scope_acl rows for user")?;
-        let n = conn
-            .execute("DELETE FROM users WHERE username = ?1", params![username])
-            .context("delete user")?;
-        u64::try_from(n).context("users delete count overflow")
-    }
-
-    /// `is_admin` 行数（最后超管锁死保护判定；bootstrap default 是配置身份
-    /// 不入 users 表，不占此名额）。
-    pub(crate) fn count_admin_users(&self) -> anyhow::Result<u64> {
-        let conn = self.inner.conn.lock().unwrap();
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE is_admin", [], |r| {
-            r.get(0)
-        })?;
-        u64::try_from(n).context("admin count overflow")
     }
 
     /// 锁死保护单语句化（R-M15-4 审查裁定）：条件 UPDATE（判定与写入同
@@ -4774,16 +4674,6 @@ impl SqliteStore {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    /// 删触达 `id` 的全部边（级联清理口，R-M21-5），返回删除行数。
-    pub(crate) fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
-        let conn = self.inner.conn.lock().unwrap();
-        let n = conn.execute(
-            "DELETE FROM memory_edges WHERE src_id = ?1 OR dst_id = ?1",
-            params![id],
-        )?;
-        u64::try_from(n).context("edges deleted count overflow")
     }
 
     // ---- M46（spec 2026-11-24）：实体图谱 DAO（trait 面 docs 见
@@ -5903,39 +5793,6 @@ impl StoreBackend for SqliteStore {
         .await
     }
 
-    async fn list_memories_visible(
-        &self,
-        type_: Option<&[MemoryType]>,
-        status: Option<&MemoryStatus>,
-        scope: Option<&[String]>,
-        not_type: Option<&[MemoryType]>,
-        not_scope: Option<&[String]>,
-        view: &ScopeView,
-        limit: u32,
-        offset: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        let store = self.clone();
-        let type_ = type_.map(|t| t.to_vec());
-        let status = status.cloned();
-        let scope = scope.map(|s| s.to_vec());
-        let not_type = not_type.map(|t| t.to_vec());
-        let not_scope = not_scope.map(|s| s.to_vec());
-        let view = view.clone();
-        on_blocking_pool(move || {
-            store.list_memories_visible(
-                type_.as_deref(),
-                status.as_ref(),
-                scope.as_deref(),
-                not_type.as_deref(),
-                not_scope.as_deref(),
-                &view,
-                limit,
-                offset,
-            )
-        })
-        .await
-    }
-
     /// 时间区间列表（M13，trait 面）：既有过滤栈与 created_at 闭区间的
     /// AND 组合下推进 WHERE（同步实现 [`SqliteStore::list_memories_ranged`]
     /// 的语义契约）；view/range 为 None 时对应谓词不参与；exclude_expired
@@ -6104,19 +5961,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.apply_memory_proposal(&proposal_id, &actor, &reason)).await
     }
 
-    async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        let store = self.clone();
-        let t = t.clone();
-        on_blocking_pool(move || store.upsert_transcript(&t)).await
-    }
-
-    async fn upsert_transcript_tristate(
-        &self,
-        t: &NewTranscript,
-    ) -> anyhow::Result<TranscriptUpsert> {
-        self.upsert_transcript_tristate_timed(t, None).await
-    }
-
     async fn upsert_transcript_tristate_timed(
         &self,
         t: &NewTranscript,
@@ -6166,18 +6010,6 @@ impl StoreBackend for SqliteStore {
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         on_blocking_pool(move || store.transcript_owners()).await
-    }
-
-    /// （M83）trait [`StoreBackend::purge_expired_transcripts`] 桥接。
-    async fn purge_expired_transcripts(
-        &self,
-        retention_days: u32,
-        batch: u32,
-        now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
-        let store = self.clone();
-        let (days, batch, now) = (retention_days, batch, now_rfc3339.to_string());
-        on_blocking_pool(move || store.purge_expired_transcripts(days, batch, &now)).await
     }
 
     /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`] 桥接。
@@ -6478,12 +6310,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.revoke_token(&username, id)).await
     }
 
-    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
-        let store = self.clone();
-        let username = username.to_string();
-        on_blocking_pool(move || store.revoke_all_tokens(&username)).await
-    }
-
     async fn reset_user_token(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
         let store = self.clone();
         let username = username.to_string();
@@ -6517,17 +6343,6 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let username = username.to_string();
         on_blocking_pool(move || store.set_user_disabled(&username, disabled)).await
-    }
-
-    async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
-        let store = self.clone();
-        let username = username.to_string();
-        on_blocking_pool(move || store.delete_user_cascade(&username)).await
-    }
-
-    async fn count_admin_users(&self) -> anyhow::Result<u64> {
-        let store = self.clone();
-        on_blocking_pool(move || store.count_admin_users()).await
     }
 
     async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
@@ -6953,12 +6768,6 @@ impl StoreBackend for SqliteStore {
         let src_id = src_id.to_string();
         let edges = edges.to_vec();
         on_blocking_pool(move || store.replace_edges(&src_id, &edges)).await
-    }
-
-    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
-        let store = self.clone();
-        let id = id.to_string();
-        on_blocking_pool(move || store.delete_edges_touching(&id)).await
     }
 
     // ---- M46（spec 2026-11-24）：实体图谱四法桥接 ----
@@ -7762,7 +7571,8 @@ mod tests {
         let path = dir.path().join("lingtai.db");
         {
             let s = SqliteStore::open_with_dims(&path, 2).unwrap();
-            s.upsert_transcript(&nt("s-heal", "自愈前的会话")).unwrap();
+            s.upsert_transcript_tristate(&nt("s-heal", "自愈前的会话"), None)
+                .unwrap();
             let conn = s.inner.conn.lock().unwrap();
             conn.execute_batch(
                 "ALTER TABLE transcripts DROP COLUMN untrusted;
@@ -7802,8 +7612,8 @@ mod tests {
         let mut ext = nt("s-ext", "粘贴的外部网文长文");
         ext.untrusted = true;
         let ok = nt("s-ok", "正常会话");
-        let t_ext = s.upsert_transcript(&ext).unwrap();
-        let t_ok = s.upsert_transcript(&ok).unwrap();
+        let t_ext = s.upsert_transcript_tristate(&ext, None).unwrap().record;
+        let t_ok = s.upsert_transcript_tristate(&ok, None).unwrap().record;
         // encode 门：untrusted 行不进扫描窗
         let un = s.unprocessed_transcripts(None, 10, false).unwrap();
         assert_eq!(
@@ -7892,16 +7702,20 @@ mod tests {
     fn transcript_upsert_and_get() {
         let s = tmp_store();
         let t = s
-            .upsert_transcript(&NewTranscript {
-                owner: "default".into(),
-                machine: "mac1".into(),
-                project: "p".into(),
-                session_id: "s1".into(),
-                agent: "claude-code".into(),
-                content: "[{\"role\":\"user\"}]".into(),
-                untrusted: false,
-            })
-            .unwrap();
+            .upsert_transcript_tristate(
+                &NewTranscript {
+                    owner: "default".into(),
+                    machine: "mac1".into(),
+                    project: "p".into(),
+                    session_id: "s1".into(),
+                    agent: "claude-code".into(),
+                    content: "[{\"role\":\"user\"}]".into(),
+                    untrusted: false,
+                },
+                None,
+            )
+            .unwrap()
+            .record;
         assert_eq!(t.id.len(), 26);
         let got = s.get_transcript(&t.id).unwrap().unwrap();
         assert_eq!(got.content, "[{\"role\":\"user\"}]");
@@ -7939,8 +7753,14 @@ mod tests {
     #[test]
     fn upsert_same_session_keeps_single_latest_row() {
         let s = tmp_store();
-        let t1 = s.upsert_transcript(&nt("s1", "第一次全量")).unwrap();
-        let t2 = s.upsert_transcript(&nt("s1", "第二次全量")).unwrap();
+        let t1 = s
+            .upsert_transcript_tristate(&nt("s1", "第一次全量"), None)
+            .unwrap()
+            .record;
+        let t2 = s
+            .upsert_transcript_tristate(&nt("s1", "第二次全量"), None)
+            .unwrap()
+            .record;
         assert_eq!(t1.id.len(), 26);
         assert_eq!(t2.id.len(), 26);
         assert_ne!(t1.id, t2.id, "重传应生成新 ULID");
@@ -7953,8 +7773,8 @@ mod tests {
     #[test]
     fn upsert_different_sessions_coexist() {
         let s = tmp_store();
-        s.upsert_transcript(&nt("s1", "a")).unwrap();
-        s.upsert_transcript(&nt("s2", "b")).unwrap();
+        s.upsert_transcript_tristate(&nt("s1", "a"), None).unwrap();
+        s.upsert_transcript_tristate(&nt("s2", "b"), None).unwrap();
         assert_eq!(transcript_count(&s), 2, "不同 session 各留一行");
     }
 
@@ -7966,11 +7786,13 @@ mod tests {
     fn transcript_upsert_key_includes_owner() {
         let s = tmp_store();
         let a1 = s
-            .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量"))
-            .unwrap();
+            .upsert_transcript_tristate(&nt_owner("alice", "s-own", "alice 全量"), None)
+            .unwrap()
+            .record;
         let b1 = s
-            .upsert_transcript(&nt_owner("bob", "s-own", "bob 全量"))
-            .unwrap();
+            .upsert_transcript_tristate(&nt_owner("bob", "s-own", "bob 全量"), None)
+            .unwrap()
+            .record;
         assert_eq!(
             transcript_count(&s),
             2,
@@ -7981,8 +7803,9 @@ mod tests {
 
         // 同 owner 重传 → 单行新 id；他人行不受波及
         let a2 = s
-            .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量 v2"))
-            .unwrap();
+            .upsert_transcript_tristate(&nt_owner("alice", "s-own", "alice 全量 v2"), None)
+            .unwrap()
+            .record;
         assert_eq!(transcript_count(&s), 2, "同 owner 重传只替换本人行");
         assert_ne!(a1.id, a2.id, "重传应生成新 ULID");
         assert!(
@@ -8003,7 +7826,8 @@ mod tests {
         let f = tempfile::NamedTempFile::new().unwrap();
         {
             let s = SqliteStore::open(f.path()).unwrap();
-            s.upsert_transcript(&nt("s-heal", "自愈前的存量")).unwrap();
+            s.upsert_transcript_tristate(&nt("s-heal", "自愈前的存量"), None)
+                .unwrap();
             let c = s.inner.conn.lock().unwrap();
             c.execute_batch(
                 "DROP INDEX idx_transcripts_owner_machine_session;
@@ -8047,57 +7871,7 @@ mod tests {
     // ---- M21（spec §12.17）：memory_edges（DAO 行为双后端等价由 pg.rs
     // dual_tests 参数化锁定；此处覆盖 sqlite 专属面：级联零残留 + 自愈） ----
 
-    /// ⑦ 物理清理记忆后 edges 触联零残留：记忆行物理 DELETE（DAO 无删除
-    /// 口——经 SQL，R-M21-5 级联挂点语义）后 `delete_edges_touching` 清
-    /// 尽触达边，返回行数精确、无残留（_edges_count 直查锚定）。链构造
-    /// 用累积邻域形态（replace_edges 触达端全换——后写节点带回边，链
-    /// 逐节生长且 B 恒为中间节点，与 id 相对序无关）。
-    #[test]
-    fn edges_cascade_zero_residue_after_physical_delete() {
-        let s = tmp_store();
-        let a = s.add_memory(&nm("级联锚甲")).unwrap();
-        let b = s.add_memory(&nm("级联锚乙")).unwrap();
-        let c = s.add_memory(&nm("级联锚丙")).unwrap();
-        let d = s.add_memory(&nm("级联锚丁")).unwrap();
-        s.replace_edges(&b.id, &[new_edge(&a.id, 0.6), new_edge(&c.id, 0.5)])
-            .unwrap();
-        s.replace_edges(&c.id, &[new_edge(&b.id, 0.5), new_edge(&d.id, 0.4)])
-            .unwrap();
-        assert_eq!(
-            _edges_count(&s),
-            3,
-            "前置：链 a-b-c-d 三条边（B 居中触达两条）"
-        );
-        // 物理清理 B（版本链先行清 FK，pg.rs bm25 可见性用例同款形态）
-        {
-            let conn = s.inner.conn.lock().unwrap();
-            conn.execute(
-                "DELETE FROM memory_versions WHERE memory_id = ?1",
-                params![b.id],
-            )
-            .unwrap();
-            conn.execute("DELETE FROM memories WHERE id = ?1", params![b.id])
-                .unwrap();
-        }
-        // 级联清理口：B 触达 (a,b) 与 (b,c) 两条
-        let n = s.delete_edges_touching(&b.id).unwrap();
-        assert_eq!(n, 2, "触达 B 的边恰两条被清");
-        assert_eq!(_edges_count(&s), 1, "仅存 (c,d) 边");
-        let remain = s
-            .edges_for(&[a.id.clone(), c.id.clone(), d.id.clone()], 2)
-            .unwrap();
-        assert_eq!(remain.len(), 1, "零残留：只剩不触 B 的边");
-        let (cs, cd) = canonical_edge(&c.id, &d.id);
-        assert_eq!(
-            (remain[0].src_id.as_str(), remain[0].dst_id.as_str()),
-            (cs.as_str(), cd.as_str()),
-            "幸存边为 (c,d)"
-        );
-        // 幂等：重复清理 0 行
-        assert_eq!(s.delete_edges_touching(&b.id).unwrap(), 0);
-    }
-
-    /// ⑧ 迁移自愈：`user_version=11` 已记账但 memory_edges 被 DROP →
+    /// ⑦ 迁移自愈：`user_version=11` 已记账但 memory_edges 被 DROP →
     /// 重开补建（表 + idx_edges_dst 同批）；版本不重拨；补建后 DAO 可写
     /// （空表重建，既有边不恢复——教义同 scope_acl/gen_cache 先例）。
     #[test]
@@ -8217,9 +7991,9 @@ mod tests {
     #[test]
     fn latest_transcript_for_owner_scoped() {
         let s = tmp_store();
-        s.upsert_transcript(&nt_owner("alice", "s-os", "alice 最新"))
+        s.upsert_transcript_tristate(&nt_owner("alice", "s-os", "alice 最新"), None)
             .unwrap();
-        s.upsert_transcript(&nt_owner("bob", "s-os", "bob 最新"))
+        s.upsert_transcript_tristate(&nt_owner("bob", "s-os", "bob 最新"), None)
             .unwrap();
         let a = s
             .latest_transcript_for("alice", "mac1", "s-os")
@@ -8333,7 +8107,10 @@ mod tests {
             "空库查无会话 → None"
         );
 
-        let first = s.upsert_transcript(&nt("s1", "第一次全量")).unwrap();
+        let first = s
+            .upsert_transcript_tristate(&nt("s1", "第一次全量"), None)
+            .unwrap()
+            .record;
         let got = s
             .latest_transcript_for("default", "mac1", "s1")
             .unwrap()
@@ -8343,7 +8120,10 @@ mod tests {
         assert_eq!(got.session_id, "s1");
 
         // 重捕获（整体替换）→ 返回的就是最新行（旧 id 已删）
-        let second = s.upsert_transcript(&nt("s1", "第二次全量")).unwrap();
+        let second = s
+            .upsert_transcript_tristate(&nt("s1", "第二次全量"), None)
+            .unwrap()
+            .record;
         let got = s
             .latest_transcript_for("default", "mac1", "s1")
             .unwrap()
@@ -8352,15 +8132,18 @@ mod tests {
         assert_eq!(got.content, "第二次全量");
 
         // 同 session 不同 machine：联合键互不干扰
-        s.upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac2".into(),
-            project: "p".into(),
-            session_id: "s1".into(),
-            agent: "claude-code".into(),
-            content: "另一机器同会话".into(),
-            untrusted: false,
-        })
+        s.upsert_transcript_tristate(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac2".into(),
+                project: "p".into(),
+                session_id: "s1".into(),
+                agent: "claude-code".into(),
+                content: "另一机器同会话".into(),
+                untrusted: false,
+            },
+            None,
+        )
         .unwrap();
         assert_eq!(
             s.latest_transcript_for("default", "mac1", "s1")
@@ -8689,9 +8472,9 @@ mod tests {
         s.add_memory(&mem("项目共享", MemoryStatus::Active, "project:lingtai"))
             .unwrap();
         // transcripts：u1/u2 各一（owner 已区分 upsert 键，session 再显式区分）
-        s.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话内容"))
+        s.upsert_transcript_tristate(&nt_owner("u1", "s-u1", "u1 会话内容"), None)
             .unwrap();
-        s.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话内容"))
+        s.upsert_transcript_tristate(&nt_owner("u2", "s-u2", "u2 会话内容"), None)
             .unwrap();
 
         let bundle = s.export_user_data("u1").unwrap();
@@ -8845,9 +8628,9 @@ mod tests {
         s.insert_relation(&e3, &e4, "汇报", &t1.id, "team:t")
             .unwrap();
         // transcripts：u1/u2 各一（memories 档不动——R-M56-3）
-        s.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话"))
+        s.upsert_transcript_tristate(&nt_owner("u1", "s-u1", "u1 会话"), None)
             .unwrap();
-        s.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
+        s.upsert_transcript_tristate(&nt_owner("u2", "s-u2", "u2 会话"), None)
             .unwrap();
         // events：user.created（actor=u1，actor+payload 双改）/ user.created
         // （actor=admin 但 payload.username=u1——payload 键判主的改写面）/
@@ -9092,17 +8875,30 @@ mod tests {
         // 造行序 = ULID 单调序：normal → cc → refd → unenc → recent
         // 造行序 = ULID 时序：2ms 间隔确保时间戳递增（同毫秒内字典序
         // 非确定——水位比较依赖 id 序 = 生成序，PG 版同款 sleep）
-        let r_normal = s.upsert_transcript(&nt("s-normal", "正常过期")).unwrap();
+        let r_normal = s
+            .upsert_transcript_tristate(&nt("s-normal", "正常过期"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
         let r_cc = s
-            .upsert_transcript(&nt("s-cc", "新代指针引用豁免"))
-            .unwrap();
+            .upsert_transcript_tristate(&nt("s-cc", "新代指针引用豁免"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let r_refd = s.upsert_transcript(&nt("s-refd", "被引用豁免")).unwrap();
+        let r_refd = s
+            .upsert_transcript_tristate(&nt("s-refd", "被引用豁免"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let r_unenc = s.upsert_transcript(&nt("s-unenc", "未提炼豁免")).unwrap();
+        let r_unenc = s
+            .upsert_transcript_tristate(&nt("s-unenc", "未提炼豁免"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let r_recent = s.upsert_transcript(&nt("s-recent", "未到期")).unwrap();
+        let r_recent = s
+            .upsert_transcript_tristate(&nt("s-recent", "未到期"), None)
+            .unwrap()
+            .record;
         let old = "2026-10-19T00:00:00.000000000Z"; // now-40d（< cutoff）
         let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
         for (r, at) in [
@@ -9127,7 +8923,7 @@ mod tests {
         s.add_memory(&m_cc).unwrap();
 
         let now = "2026-11-28T12:00:00.000000000Z";
-        let n = s.purge_expired_transcripts(30, 100, now).unwrap();
+        let n = s.purge_expired_transcripts_ids(30, 100, now).unwrap().len();
         assert_eq!(n, 1, "仅 normal 过期且无豁免");
 
         let purged = s.get_transcript(&r_normal.id).unwrap().unwrap();
@@ -9141,7 +8937,10 @@ mod tests {
             assert!(!row.content.is_empty(), "{} 原文应保留", r.id);
         }
         // 幂等：tombstone 行不再入候选
-        assert_eq!(s.purge_expired_transcripts(30, 100, now).unwrap(), 0);
+        assert_eq!(
+            s.purge_expired_transcripts_ids(30, 100, now).unwrap().len(),
+            0
+        );
 
         // list 默认滤 purged；include_purged 可见（摘要带 purged_at）
         let listed = s
@@ -9181,12 +8980,19 @@ mod tests {
         let s = tmp_store();
         // owner=bob 无水位：过期也不清（未提炼——水位豁免的 owner 维度）
         let r_bob = s
-            .upsert_transcript(&nt_owner("bob", "s-bob", "他人未提炼"))
-            .unwrap();
+            .upsert_transcript_tristate(&nt_owner("bob", "s-bob", "他人未提炼"), None)
+            .unwrap()
+            .record;
         // default 的过期行：被 archived（非 active）记忆引用（不豁免）
-        let r_dep = s.upsert_transcript(&nt("s-dep", "非 active 引用")).unwrap();
+        let r_dep = s
+            .upsert_transcript_tristate(&nt("s-dep", "非 active 引用"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let r_bare = s.upsert_transcript(&nt("s-bare", "无引用")).unwrap();
+        let r_bare = s
+            .upsert_transcript_tristate(&nt("s-bare", "无引用"), None)
+            .unwrap()
+            .record;
         let old = "2026-10-19T00:00:00.000000000Z";
         for r in [&r_bob, &r_dep, &r_bare] {
             set_transcript_at(&s, &r.id, old);
@@ -9201,9 +9007,18 @@ mod tests {
         // 预警口径：bob 豁免不计；dep/bare 各计 1
         assert_eq!(s.count_expired_transcripts(30, now).unwrap(), 2);
         // batch=1 分轮：两轮各清 1，第三轮 0（收敛）
-        assert_eq!(s.purge_expired_transcripts(30, 1, now).unwrap(), 1);
-        assert_eq!(s.purge_expired_transcripts(30, 1, now).unwrap(), 1);
-        assert_eq!(s.purge_expired_transcripts(30, 1, now).unwrap(), 0);
+        assert_eq!(
+            s.purge_expired_transcripts_ids(30, 1, now).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            s.purge_expired_transcripts_ids(30, 1, now).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            s.purge_expired_transcripts_ids(30, 1, now).unwrap().len(),
+            0
+        );
         // bob 行未动（无水位全豁免）
         let row = s.get_transcript(&r_bob.id).unwrap().unwrap();
         assert!(row.purged_at.is_none() && !row.content.is_empty());
@@ -9212,20 +9027,28 @@ mod tests {
         assert!(row.purged_at.is_some(), "archived（非 active）引用不豁免");
     }
 
-    /// （M91 T6）[`SqliteStore::purge_expired_transcripts_ids`]：与 u64
-    /// 形态同谓词同批次同豁免——返回实际 tombstone 化的行 id 集（保留
-    /// 清理的索引联动消费面，[`crate::Lingtai::deindex_transcript`]）；
-    /// 行确已清（content 空 + purged_at 落时刻）；幂等重跑空集；u64
-    /// 形态 = len（两形态逐调用等价）。
+    /// （M91 T6）[`SqliteStore::purge_expired_transcripts_ids`]：返回实际
+    /// tombstone 化的行 id 集（保留清理的索引联动消费面，
+    /// [`crate::Lingtai::deindex_transcript`]）；行确已清（content 空 +
+    /// purged_at 落时刻）；幂等重跑空集。
     #[test]
     fn purge_expired_transcripts_ids_form() {
         let s = tmp_store();
         // 造行序 = ULID 单调序（2ms 间隔确保 id 序 = 生成序）
-        let r1 = s.upsert_transcript(&nt("s-ids-a", "过期甲")).unwrap();
+        let r1 = s
+            .upsert_transcript_tristate(&nt("s-ids-a", "过期甲"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let r2 = s.upsert_transcript(&nt("s-ids-b", "过期乙")).unwrap();
+        let r2 = s
+            .upsert_transcript_tristate(&nt("s-ids-b", "过期乙"), None)
+            .unwrap()
+            .record;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let r_new = s.upsert_transcript(&nt("s-ids-new", "未到期")).unwrap();
+        let r_new = s
+            .upsert_transcript_tristate(&nt("s-ids-new", "未到期"), None)
+            .unwrap()
+            .record;
         let old = "2026-10-19T00:00:00.000000000Z"; // now-40d（< cutoff）
         let fresh = "2026-11-25T00:00:00.000000000Z"; // now-3d（> cutoff）
         for (r, at) in [(&r1, old), (&r2, old), (&r_new, fresh)] {
@@ -9239,19 +9062,22 @@ mod tests {
         assert_eq!(ids.len(), 2, "仅 r1/r2 过期且无豁免：{ids:?}");
         assert!(ids.contains(&r1.id) && ids.contains(&r2.id), "{ids:?}");
         assert!(!ids.contains(&r_new.id), "未到期不入 id 集：{ids:?}");
-        // 行确已 tombstone 化（ids 形态与 u64 形态共享同一条 UPDATE）
+        // 行确已 tombstone 化
         for r in [&r1, &r2] {
             let row = s.get_transcript(&r.id).unwrap().unwrap();
             assert_eq!(row.content, "", "{} content 清空", r.id);
             assert!(row.purged_at.is_some(), "{} purged_at 落时刻", r.id);
         }
-        // 幂等重跑空集；u64 形态 = len（两形态逐调用等价）
+        // 幂等重跑空集
         assert!(
             s.purge_expired_transcripts_ids(30, 100, now)
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(s.purge_expired_transcripts(30, 100, now).unwrap(), 0);
+        assert_eq!(
+            s.purge_expired_transcripts_ids(30, 100, now).unwrap().len(),
+            0
+        );
     }
 
     /// （M56 Task 2，spec §2/§6）full 档增量：transcripts 恰 owner=u1 清
@@ -9271,9 +9097,9 @@ mod tests {
             .add_memory(&purge_mem("团队宿主", MemoryStatus::Active, "team:t"))
             .unwrap();
         purge_version(&s, &t1.id, "team:t", "human:u1");
-        s.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话"))
+        s.upsert_transcript_tristate(&nt_owner("u1", "s-u1", "u1 会话"), None)
             .unwrap();
-        s.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
+        s.upsert_transcript_tristate(&nt_owner("u2", "s-u2", "u2 会话"), None)
             .unwrap();
         let a1 = s.create_handoff(&purge_handoff("u1", "u2")).unwrap();
         s.create_handoff(&purge_handoff("u2", "u1")).unwrap();
@@ -9604,8 +9430,8 @@ mod tests {
     /// M15：users 迁移 v8 + DAO 全链——open 建表；create/get/list（username
     /// 升序）；find_by_token_hash 的 **disabled_at IS NULL 过滤**（禁用即
     /// 凭证失效）；reset 换 hash 后旧 hash 未命中；disable/enable 往返；
-    /// delete 级联清 scope_acl 同名行且 memories 不动；admin 计数；缺用户
-    /// 的 UPDATE/DELETE → NotFound。跨后端等价断言见 pg.rs 参数化用例。
+    /// delete 级联清 scope_acl 同名行且 memories 不动；缺用户的
+    /// UPDATE/DELETE → NotFound。跨后端等价断言见 pg.rs 参数化用例。
     #[test]
     fn users_migration_v8_and_dao_cycle() {
         let s = tmp_store();
@@ -9630,7 +9456,6 @@ mod tests {
         // 建号：普通 + 超管
         s.create_user("alice", "hash-alice", false, None).unwrap();
         s.create_user("root", "hash-root", true, None).unwrap();
-        assert_eq!(s.count_admin_users().unwrap(), 1, "仅 root 是超管");
 
         // find_by_token_hash：命中 / 未命中
         let alice = s.find_user_by_token_hash("hash-alice").unwrap().unwrap();
@@ -9684,7 +9509,10 @@ mod tests {
                 "缺用户应 NotFound：{err:#}"
             );
         }
-        assert_eq!(s.delete_user_cascade("ghost").unwrap(), 0, "缺行删除 0 行");
+        assert!(
+            !s.delete_user_cascade_guard_last_admin("ghost").unwrap(),
+            "缺行删除 false"
+        );
 
         // 级联清理：scope_acl 同名 user 行随删，memories 软数据不动
         s.set_acl("team:eng", "alice", crate::backend::Role::Writer)
@@ -9692,7 +9520,7 @@ mod tests {
         s.set_acl("team:ops", "bob", crate::backend::Role::Reader)
             .unwrap();
         let m = s.add_memory(&nm("级联清理锚点")).unwrap();
-        assert_eq!(s.delete_user_cascade("alice").unwrap(), 1);
+        assert!(s.delete_user_cascade_guard_last_admin("alice").unwrap());
         let rest = s.list_acl().unwrap();
         assert!(
             !rest.iter().any(|r| r.user == "alice"),
@@ -9883,8 +9711,8 @@ mod tests {
     }
 
     /// M50：reset = 核弹——建号 + 追加两枚后 reset → 旧令牌全失效、新
-    /// hash 命中；list 只剩 1 条 label="reset"；revoke_all 行数与幂等；
-    /// 缺用户 reset NotFound；token_hash UNIQUE 库级兜底。
+    /// hash 命中；list 只剩 1 条 label="reset"；缺用户 reset NotFound；
+    /// token_hash UNIQUE 库级兜底。
     #[test]
     fn user_tokens_reset_and_revoke_all() {
         let s = tmp_store();
@@ -9912,18 +9740,6 @@ mod tests {
         assert_eq!(toks.len(), 1, "reset 后单行");
         assert_eq!(toks[0].label, "reset");
 
-        // revoke_all：行数返回 + 清空 + 幂等
-        s.issue_token("alice", "hash-3", "c", None).unwrap();
-        s.issue_token("alice", "hash-4", "d", None).unwrap();
-        assert_eq!(
-            s.revoke_all_tokens("alice").unwrap(),
-            3,
-            "reset 行 + 两枚追加"
-        );
-        assert!(s.list_tokens("alice").unwrap().is_empty());
-        assert!(s.find_user_by_token_hash("hash-new").unwrap().is_none());
-        assert_eq!(s.revoke_all_tokens("alice").unwrap(), 0, "幂等空转");
-
         // 缺用户 reset → NotFound（REST 404）
         assert!(matches!(
             s.reset_user_token("ghost", "h")
@@ -9941,9 +9757,9 @@ mod tests {
     }
 
     /// M50：set_user_admin 升降级（单语句条件判定）+ disable 全 token 齐
-    /// 失效 + delete_user_cascade 级联清令牌行。唯一超管降 false →
-    /// Ok(false) 锁死；二号超管在账后降级放行；升级恒放行（认证查询即见
-    /// is_admin）；缺行 false（404 归调用方前置 get_user）。
+    /// 失效 + delete_user_cascade_guard_last_admin 级联清令牌行。唯一超管
+    /// 降 false → Ok(false) 锁死；二号超管在账后降级放行；升级恒放行
+    /// （认证查询即见 is_admin）；缺行 false（404 归调用方前置 get_user）。
     #[test]
     fn user_tokens_admin_disable_and_delete_cascade() {
         let s = tmp_store();
@@ -9985,7 +9801,6 @@ mod tests {
                 .unwrap()
                 .is_admin
         );
-        assert_eq!(s.count_admin_users().unwrap(), 2);
         assert!(
             !s.set_user_admin("ghost", true).unwrap(),
             "缺行 0 行（false）"
@@ -10006,8 +9821,8 @@ mod tests {
             "令牌行保留（失效在认证面）"
         );
 
-        // delete_user_cascade：user_tokens 行随删
-        assert_eq!(s.delete_user_cascade("alice").unwrap(), 1);
+        // delete_user_cascade_guard_last_admin：user_tokens 行随删
+        assert!(s.delete_user_cascade_guard_last_admin("alice").unwrap());
         assert!(s.list_tokens("alice").unwrap().is_empty(), "级联清理令牌行");
         assert!(s.get_user("alice").unwrap().is_none());
     }
@@ -10396,8 +10211,9 @@ mod tests {
         let mut ids = Vec::new();
         for i in 0..3 {
             ids.push(
-                s.upsert_transcript(&nt(&format!("s{i}"), "内容"))
+                s.upsert_transcript_tristate(&nt(&format!("s{i}"), "内容"), None)
                     .unwrap()
+                    .record
                     .id,
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -10412,8 +10228,9 @@ mod tests {
         // M18 Task 4：owner 过滤——bob 的窗口只有 bob 的会话（default 的
         // 行不占窗口名额），default 的窗口不含 bob 的行
         let bob = s
-            .upsert_transcript(&nt_owner("bob", "s-bob", "bob 的内容"))
-            .unwrap();
+            .upsert_transcript_tristate(&nt_owner("bob", "s-bob", "bob 的内容"), None)
+            .unwrap()
+            .record;
         let bob_win = s.recent_session_transcripts("bob", 10).unwrap();
         assert_eq!(
             bob_win.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
@@ -10442,8 +10259,9 @@ mod tests {
         let mut ids = Vec::new();
         for i in 0..3 {
             ids.push(
-                s.upsert_transcript(&nt(&format!("s{i}"), "内容"))
+                s.upsert_transcript_tristate(&nt(&format!("s{i}"), "内容"), None)
                     .unwrap()
+                    .record
                     .id,
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -10936,7 +10754,11 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, SQLITE_SCHEMA_VERSION - 1, "拒开后不得改写 user_version");
+            assert_eq!(
+                ver,
+                SQLITE_SCHEMA_VERSION - 1,
+                "拒开后不得改写 user_version"
+            );
         }
     }
 
@@ -10976,7 +10798,11 @@ mod tests {
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(version, SQLITE_SCHEMA_VERSION + 1, "拒开后不得改写 user_version");
+        assert_eq!(
+            version,
+            SQLITE_SCHEMA_VERSION + 1,
+            "拒开后不得改写 user_version"
+        );
     }
 
     #[test]
@@ -11537,7 +11363,7 @@ mod tests {
     /// 前缀 → 可见（非私有），`personal:alice` 小写态照旧收口（他人无行
     /// 不可见、本人可见）。与 pg.rs pg_only 版 + 内存版三面同判。
     #[test]
-    fn list_memories_visible_mixed_case_scope_is_not_personal() {
+    fn list_memories_ranged_view_mixed_case_scope_is_not_personal() {
         let s = tmp_store();
         let mut lower = nm("大小写两态锚点：小写正门写入");
         lower.scope = "personal:alice".into();
@@ -11556,7 +11382,18 @@ mod tests {
 
         let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let vis = s
-            .list_memories_visible(None, None, None, None, None, &view, 10, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&view),
+                None,
+                false,
+                10,
+                0,
+            )
             .unwrap();
         let got: Vec<&str> = vis.iter().map(|m| m.scope.as_str()).collect();
         assert!(
@@ -11582,7 +11419,18 @@ mod tests {
         // 对照：小写态本人可见（alice 视角，无 ACL 行）
         let alice = ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
         let a_vis = s
-            .list_memories_visible(None, None, None, None, None, &alice, 10, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&alice),
+                None,
+                false,
+                10,
+                0,
+            )
             .unwrap();
         assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
     }
@@ -11755,13 +11603,15 @@ mod tests {
         // personal，行级谓词逐行照判 → 只见 personal:bob
         let view = ScopeView::new("bob", vec![], Vec::new(), Vec::new());
         let got = s
-            .list_memories_visible(
+            .list_memories_ranged(
                 None,
                 None,
                 Some(&["personal:*".to_string()][..]),
                 None,
                 None,
-                &view,
+                Some(&view),
+                None,
+                false,
                 100,
                 0,
             )
@@ -11771,13 +11621,15 @@ mod tests {
 
         // bob 视角 `team:eng*`：非 personal 全可见（行级不收口）
         let got = s
-            .list_memories_visible(
+            .list_memories_ranged(
                 None,
                 None,
                 Some(&["team:eng*".to_string()][..]),
                 None,
                 None,
-                &view,
+                Some(&view),
+                None,
+                false,
                 100,
                 0,
             )
@@ -12245,9 +12097,10 @@ mod tests {
         let backend: std::sync::Arc<dyn StoreBackend> =
             Arc::new(SqliteStore::open(&dir.path().join("lingtai.db")).unwrap());
         let t = backend
-            .upsert_transcript(&nt("s1", "trait 转录全量"))
+            .upsert_transcript_tristate_timed(&nt("s1", "trait 转录全量"), None)
             .await
-            .unwrap();
+            .unwrap()
+            .record;
         assert_eq!(t.id.len(), 26);
         assert_eq!(
             backend

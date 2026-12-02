@@ -144,18 +144,21 @@ mod tests {
             let store =
                 lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(
-                &store,
-                &lingtai_core::model::NewTranscript {
-                    owner: "default".into(),
-                    machine: "m1".into(),
-                    project: "demo".into(),
-                    session_id: "s1".into(),
-                    agent: "claude".into(),
-                    content: "CLI 集成路径的原文".into(),
-                    untrusted: false,
-                },
-            ))
+            rt.block_on(
+                lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+                    &store,
+                    &lingtai_core::model::NewTranscript {
+                        owner: "default".into(),
+                        machine: "m1".into(),
+                        project: "demo".into(),
+                        session_id: "s1".into(),
+                        agent: "claude".into(),
+                        content: "CLI 集成路径的原文".into(),
+                        untrusted: false,
+                    },
+                    None,
+                ),
+            )
             .unwrap();
         }
 
@@ -205,19 +208,23 @@ mod tests {
             let store =
                 lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(lingtai_core::backend::StoreBackend::upsert_transcript(
-                &store,
-                &lingtai_core::model::NewTranscript {
-                    owner: "default".into(),
-                    machine: "m1".into(),
-                    project: "demo".into(),
-                    session_id: "s1".into(),
-                    agent: "claude".into(),
-                    content: "CLI 集成路径的原文".into(),
-                    untrusted: false,
-                },
-            ))
+            rt.block_on(
+                lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+                    &store,
+                    &lingtai_core::model::NewTranscript {
+                        owner: "default".into(),
+                        machine: "m1".into(),
+                        project: "demo".into(),
+                        session_id: "s1".into(),
+                        agent: "claude".into(),
+                        content: "CLI 集成路径的原文".into(),
+                        untrusted: false,
+                    },
+                    None,
+                ),
+            )
             .unwrap()
+            .record
             .id
         };
 
@@ -276,7 +283,7 @@ mod tests {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
                 for (owner, session) in [("u1", "s1"), ("u2", "s2")] {
-                    lingtai_core::backend::StoreBackend::upsert_transcript(
+                    lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
                         &store,
                         &lingtai_core::model::NewTranscript {
                             owner: owner.into(),
@@ -287,6 +294,7 @@ mod tests {
                             content: format!("{owner} 的会话原文"),
                             untrusted: false,
                         },
+                        None,
                     )
                     .await
                     .unwrap();

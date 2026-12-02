@@ -58,17 +58,21 @@ fn dead_chat() -> ChatClient {
 
 async fn upsert_transcript(lt: &Lingtai, content: &str) -> lingtai_core::model::TranscriptRecord {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: "s-1".into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: "s-1".into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
 }
 
 /// 一条 active episodic 记忆，sources 指向给定 transcript（`lt:t:<machine>:<date>:<id>`）。
@@ -807,17 +811,21 @@ async fn upsert_session_transcript(
     content: &str,
 ) -> TranscriptRecord {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: session_id.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: session_id.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
 }
 
 /// 一条 active episodic，sources 为新格式内容寻址指针
@@ -1034,17 +1042,21 @@ async fn upsert_owner_session(
     content: &str,
 ) -> TranscriptRecord {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: owner.into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: session_id.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: owner.into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: session_id.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
 }
 
 /// 新格式内容寻址指针 + 指定 scope 的 active episodic（owner 反解的判定输入）。

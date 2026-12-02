@@ -956,7 +956,7 @@ impl ScopeGuard {
     /// ——复用同一份，与 [`ScopeGuard::denied`] 判定同源同快照，不重复拉
     /// 表）；**超管 → None**（谓词=全可见，与 [`role_for`] 的超管旁路同
     /// 口径）；**无鉴权态 → None**（现状零漂移）。消费方：跨库列表的
-    /// SQL 谓词版（`list_memories_visible`）与跨库检索的融合后内存谓词版
+    /// SQL 谓词版（`list_memories_ranged` 传 view）与跨库检索的融合后内存谓词版
     /// （`hybrid_search_visible`）与图/UI 面的内存谓词
     /// （`apply_graph_row_visibility`）——语义一致。
     pub fn scope_view(&self) -> Option<lingtai_core::backend::ScopeView> {

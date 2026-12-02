@@ -81,15 +81,18 @@ async fn seed_at(
 /// 墙钟 at 的批量播种（limit 钳制的行数断言用——at 值不参与断言）。
 async fn seed_bulk(lt: &Lingtai, session: &str) {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "m-bulk".into(),
-            project: "p-bulk".into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: "bulk row".into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "m-bulk".into(),
+                project: "p-bulk".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: "bulk row".into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap();
 }

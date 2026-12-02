@@ -199,8 +199,8 @@ pub fn two_seg_root(scope: &str) -> String {
 /// ④ **档位收紧**（M48）：两段根 ∈ private 根集合 → 不可见；
 /// ⑤ 其余可见（internal 兜底 = 现状）。
 /// 两个消费面同一语义：
-/// - **SQL 版**（[`StoreBackend::list_memories_visible`]，列表端点）：
-///   同语义谓词下推进 WHERE（ACL 判定走库内子查询；成员/档位通道走库内
+/// - **SQL 版**（[`StoreBackend::list_memories_ranged`] 传 `view`，列表
+///   端点）：同语义谓词下推进 WHERE（ACL 判定走库内子查询；成员/档位通道走库内
 ///   team_members/scope_meta 子查询；private 收紧为 NOT EXISTS 反连接，
 ///   外层列限定 `memories.scope`——子查询内裸 `scope` 会被 m.scope 遮蔽），
 ///   分页窗口在过滤后的行集上取（分页精确）；
@@ -559,9 +559,8 @@ impl ReplaceKind {
     }
 }
 
-/// [`StoreBackend::upsert_transcript_tristate`] 的返回（M14，
-/// spec §12.10-1）：新落库记录（与 [`StoreBackend::upsert_transcript`]
-/// 同语义产物）+ 被替换旧记录与三态判定——同 (owner, machine, session_id)
+/// [`StoreBackend::upsert_transcript_tristate_timed`] 的返回（M14，
+/// spec §12.10-1）：新落库记录 + 被替换旧记录与三态判定——同 (owner, machine, session_id)
 /// 无旧行（首次上传）时 `replaced = None`。捕获路径持 `Rewrite` 判定
 /// 调 [`crate::Lingtai::invalidate_transcript_memories`] 执行软失效联动。
 #[derive(Debug, Clone, PartialEq)]
@@ -1271,32 +1270,6 @@ pub trait StoreBackend: Send + Sync {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
 
-    /// 行级可见列表（M10-TA1，R-M10-1；M48 四通道下推）：语义同
-    /// [`Self::list_memories`] 加可见性谓词（见 [`ScopeView`] 四通道判定树
-    /// ——① `scope = personal:<me>` 精确/冒号子树 ∪ ② 显式 ACL 行 ∪
-    /// ③ team_members 成员根子树 ∪ ④ 非 personal 且不在 scope_meta
-    /// private 根子树内）下推进 SQL WHERE，**LIMIT/OFFSET 分页窗口在谓词
-    /// 过滤后的行集上取**（分页精确——R-M10-1 列表过滤在 SQL 谓词的裁定
-    /// 落点）。子树匹配用 substr 字节序等值（根前缀等值 + 后随分隔符
-    /// `:` 单字符；R-M48 审查裁定 fix-1——根白名单 `_` 合法，LIKE 单字符
-    /// 通配会过匹配异团队根 fail-open，substr 等值下通配符语义整体不适用；
-    /// `%` 与冒号被白名单禁除，写入面收口见 [`TeamMemberRow`]）。调用方
-    /// 对超管/无鉴权走 [`Self::list_memories`]（全可见，不构造视图）。
-    /// M86 A7：`not_type`/`not_scope` NOT 排除同 [`Self::list_memories`]
-    /// 下推（语义见彼处注记）。
-    #[allow(clippy::too_many_arguments)]
-    async fn list_memories_visible(
-        &self,
-        type_: Option<&[MemoryType]>,
-        status: Option<&MemoryStatus>,
-        scope: Option<&[String]>,
-        not_type: Option<&[MemoryType]>,
-        not_scope: Option<&[String]>,
-        view: &ScopeView,
-        limit: u32,
-        offset: u32,
-    ) -> anyhow::Result<Vec<Memory>>;
-
     /// 时间区间列表（M13，spec §12.9-1，R-M13-1）：既有过滤栈（type/
     /// status/scope 前缀/view 行级 ACL）与 `created_at` **闭区间**
     /// （[`TimeRange`]，归一 UTC 定宽形态）的 AND 组合——时间谓词同下推
@@ -1461,42 +1434,21 @@ pub trait StoreBackend: Send + Sync {
         reason: &str,
     ) -> anyhow::Result<Memory>;
 
-    /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
-    /// 键含 owner——owner 随 [`NewTranscript`] 携带，未鉴权 / 单 token 部署
-    /// 恒 `"default"`，既有 (machine, session_id) 语义零漂移）：同 owner 同
-    /// 会话多次上传全量只留最新一行，且每次生成新 ULID。
-    async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord>;
-
-    /// （M14，spec §12.10-1）三态形态的 [`Self::upsert_transcript`]：写路径
-    /// 与返回的新记录逐字同语义，额外返回被替换旧记录与替换判定
+    /// （M14，spec §12.10-1；M35 时间保真）transcript upsert 三态唯一形
+    /// 态：写路径按 `(owner, machine, session_id)` 先删后插（同一事务，
+    /// M18 起 upsert 键含 owner——owner 随 [`NewTranscript`] 携带，未鉴权 /
+    /// 单 token 部署恒 `"default"`）：同 owner 同会话多次上传全量只留
+    /// 最新一行，且每次生成新 ULID；返回新记录 + 被替换旧记录与替换判定
     /// （[`ReplaceKind::classify`]，纯字节）——捕获路径据此在 Rewrite 时
     /// 执行软失效联动（[`crate::Lingtai::invalidate_transcript_memories`]）。
-    /// 既有 [`Self::upsert_transcript`] 是本方法弃置 `replaced` 的薄壳
-    /// （签名冻结，既有调用面零漂移）。
-    async fn upsert_transcript_tristate(
-        &self,
-        t: &NewTranscript,
-    ) -> anyhow::Result<TranscriptUpsert>;
-
-    /// （M35，devpipeline Task 2）时间保真形态的
-    /// [`Self::upsert_transcript_tristate`]：`at = Some(RFC3339)` 时以
-    /// 事件时间落库（自举回填路径——transcripts.at 是 `lt:t:` 指针日期面
-    /// 与 T1 起检索时间上下文的事实源，回填用墙钟会污染整条时间线），
-    /// `None` 时与既有方法逐字节一致（服务端墙钟——既有调用面零漂移）。
-    /// 默认实现只在 `None` 时转发既有方法（真实后端 sqlite/pg 均覆写；
-    /// 测试 mock 转发面继承本缺省不受影响）。
+    /// `at = Some(RFC3339)` 时以事件时间落库（自举回填路径——
+    /// transcripts.at 是 `lt:t:` 指针日期面与 T1 起检索时间上下文的事实
+    /// 源，回填用墙钟会污染整条时间线），`None` 时服务端墙钟。
     async fn upsert_transcript_tristate_timed(
         &self,
         t: &NewTranscript,
         at: Option<&str>,
-    ) -> anyhow::Result<TranscriptUpsert> {
-        match at {
-            None => self.upsert_transcript_tristate(t).await,
-            Some(_) => Err(anyhow::anyhow!(
-                "this backend does not support explicit transcript at"
-            )),
-        }
-    }
+    ) -> anyhow::Result<TranscriptUpsert>;
 
     /// 按 id 读取转录记录。
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>>;
@@ -1585,30 +1537,21 @@ pub trait StoreBackend: Send + Sync {
     /// 方单次 warn 后空转）。
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>>;
 
-    /// （M83，spec 2026-11-28 R-M83-2..5）保留期过期清理（tombstone 化，
-    /// 非物理删）：单事务批量把过期行 `content` 置空 + `purged_at` 落清理
-    /// 时刻，行与元数据留驻（`lt:t:` 行 id 指针消费面回「已过期」占位而
-    /// 非断链 404）。两档豁免内嵌候选谓词：
+    /// （M83，spec 2026-11-28 R-M83-2..5；M91 T6 ids 形态）保留期过期清理
+    /// （tombstone 化，非物理删）：单事务批量把过期行 `content` 置空 +
+    /// `purged_at` 落清理时刻，行与元数据留驻（`lt:t:` 行 id 指针消费面
+    /// 回「已过期」占位而非断链 404），返回本轮实际 tombstone 化的行
+    /// **id 集**（保留清理的索引联动消费面——段向量行/段索引文档须按
+    /// id 同步清理，[`crate::Lingtai::deindex_transcript`]）。两档豁免
+    /// 内嵌候选谓词：
     /// - **被引用豁免**（R-M83-3）：存在 `status='active'` 且 `sources` 含
     ///   指向该行的 `lt:t:` 行 id 指针 → 跳过（非 active 引用不豁免）；
     /// - **dream 水位豁免**（R-M83-4）：行 id > 该 owner 行水位
     ///   `enc:o:<owner>`（或无水位）→ 未提炼，跳过。
-    /// 候选序 `at ASC, id ASC`（最老先清）至多 `batch` 条/轮；返回受影响
-    /// 行数（幂等：tombstone 行不再入候选，重跑恒 0）。`retention_days`
-    /// 由调用方钳正（serve 配置面缺省 30，R-M83-1 硬默认）。
-    async fn purge_expired_transcripts(
-        &self,
-        retention_days: u32,
-        batch: u32,
-        now_rfc3339: &str,
-    ) -> anyhow::Result<u64>;
-
-    /// （M91 T6）[`Self::purge_expired_transcripts`] 的 ids 形态：同候选
-    /// 谓词同批次同豁免，返回本轮实际 tombstone 化的行 **id 集**（保留
-    /// 清理的索引联动消费面——段向量行/段索引文档须按 id 同步清理，
-    /// [`crate::Lingtai::deindex_transcript`]；u64 形态 = 本返回的 len，
-    /// 两形态逐调用等价）。单语句 `UPDATE ... RETURNING id` 原子产出
-    /// （两后端同形）；幂等：tombstone 行不再入候选，重跑恒空集。
+    /// 候选序 `at ASC, id ASC`（最老先清）至多 `batch` 条/轮；单语句
+    /// `UPDATE ... RETURNING id` 原子产出（两后端同形）；幂等：tombstone
+    /// 行不再入候选，重跑恒空集。`retention_days` 由调用方钳正（serve
+    /// 配置面缺省 30，R-M83-1 硬默认）。
     async fn purge_expired_transcripts_ids(
         &self,
         retention_days: u32,
@@ -1616,9 +1559,10 @@ pub trait StoreBackend: Send + Sync {
         now_rfc3339: &str,
     ) -> anyhow::Result<Vec<String>>;
 
-    /// （M83，R-M83-8）首轮存量预警计数：与 [`Self::purge_expired_transcripts`]
-    /// 同候选谓词的 COUNT（同豁免口径——预警只报真会被清的量），供 serve
-    /// 启动日志打「将清 N 条存量」。
+    /// （M83，R-M83-8）首轮存量预警计数：与
+    /// [`Self::purge_expired_transcripts_ids`] 同候选谓词的 COUNT（同豁免
+    /// 口径——预警只报真会被清的量），供 serve 启动日志打「将清 N 条
+    /// 存量」。
     async fn count_expired_transcripts(
         &self,
         retention_days: u32,
@@ -1627,7 +1571,7 @@ pub trait StoreBackend: Send + Sync {
 
     /// （M93 T10，R-M93-5）按 `(owner, machine, session_id)` 精确 tombstone：
     /// 命中行 `content` 置空 + `purged_at` 落 `now_rfc3339`，行与元数据留驻
-    /// ——**tombstone 语义与 [`Self::purge_expired_transcripts`] 同源复用**
+    /// ——**tombstone 语义与 [`Self::purge_expired_transcripts_ids`] 同源复用**
     /// （M83 零件：content 清空、`lt:t:` 指针消费面回占位、include_purged
     /// 治理面可见）。差异面（实现裁定，SDD T10 设计分叉）：目标是调用方
     /// 显式给出的会话键非保留期候选，故 **M83 两档豁免（被引用/未提炼）
@@ -1658,7 +1602,7 @@ pub trait StoreBackend: Send + Sync {
     /// （M56，spec §2）per-user 分层抹除（GDPR 删除权的数据面底座）：
     /// 物理删个人数据本体 + events 匿名化 + tombstone 自证（R-M56-1），
     /// **单事务原子**（PG 单事务 / SQLite 同锁单事务，
-    /// [`Self::delete_user_cascade`] 先例）。**不动 users/user_tokens 行**
+    /// [`Self::delete_user_cascade_guard_last_admin`] 先例）。**不动 users/user_tokens 行**
     /// （R-M56-8：purge 与删号正交，「重置」语义——离职终态 = purge +
     /// 既有 DELETE）。
     ///
@@ -1668,7 +1612,7 @@ pub trait StoreBackend: Send + Sync {
     ///   `personal:u11`）。
     /// - 清理序守 FK（memory_versions/向量先于 memories——NO ACTION 外键
     ///   下先删 memories 会被拒）；边按端点触达清（`src IN 集 OR dst IN
-    ///   集`——[`Self::delete_edges_touching`] 语义的集形式，单事务内
+    ///   集`——`delete_edges_touching` 语义的集形式，单事务内
     ///   一条语句）；图谱 entities/entity_relations 同判主清（共享 scope
     ///   不动，R-M56-5 正面锁）。
     /// - `Full` 档增量：transcripts `owner = u` + handoffs `from_user = u
@@ -2215,10 +2159,6 @@ pub trait StoreBackend: Send + Sync {
     /// 初值非空的常态订阅不会走到；空库新建即空串起步）。
     async fn list_events_since(&self, after_id: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
-    /// 吊销用户全部令牌（M50）：返回删除行数（无令牌/用户不存在 → 0，
-    /// 空集语义；reset_user_token 内部复用）。
-    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64>;
-
     /// 重置 token（M50，R-M50-I2：替代 v15 的单列 set_user_token_hash——
     /// trait 面已移除）：吊销全部旧令牌 + **同锁/同事务**签发一枚
     /// label=`"reset"` 的新令牌（「重置 = 核弹」心智在多 token 下保持）；
@@ -2249,16 +2189,6 @@ pub trait StoreBackend: Send + Sync {
     /// [`StoreBackend::disable_user_guard_last_admin`]（单语句条件判定，
     /// R-M15-4）；本方法保留给 enable（恢复路径恒放行）与测试往返。
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()>;
-
-    /// 物理删用户行 + **级联清理** `user_tokens` 与 `scope_acl` 同名行
-    /// （v16 起令牌行先行清理——FK 顺序保证；同事务/同锁原子完成）；
-    /// memories/events 软数据不动（R-M15-5）。返回 users 行删除
-    /// 数（0 = 用户不存在 → `CoreError::NotFound`）。
-    async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64>;
-
-    /// `is_admin = TRUE` 的 users 行数（最后超管锁死保护的判定查询，
-    /// R-M15-4；bootstrap "default" 是配置身份不入 users 表，不占此名额）。
-    async fn count_admin_users(&self) -> anyhow::Result<u64>;
 
     /// **锁死保护单语句化**（R-M15-4 审查裁定）：单条条件 UPDATE——
     /// `UPDATE users SET disabled_at = <now> WHERE username = $1 AND
@@ -2305,12 +2235,6 @@ pub trait StoreBackend: Send + Sync {
     /// **scope 一致**（[`ensure_edge_scopes`]，R-M21-5 租户口径——
     /// 错误文案含两端 scope）。空 `edges` = 清空触达边（全换的空集形态）。
     async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()>;
-
-    /// 删触达 `id` 的全部边（M21，R-M21-5 级联面）：记忆**物理清理**
-    /// 路径的联动清理口（`src_id = id OR dst_id = id`），返回删除行数；
-    /// 幂等（0 = 无触达边）。逻辑状态流转（conflict/archived）**不走
-    /// 本口**——边是底账事实，状态是视图维度（R-M21-5）。
-    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64>;
 
     // ---- M46（spec 2026-11-24 实体图谱）：entities / entity_relations DAO
     //（v14 两表；三法形态沿 memory_edges 先例——查询/写入/邻接遍历） ----
@@ -2816,7 +2740,7 @@ mod tests {
 
     /// 判定矩阵：等值 = Unchanged（同串也是前缀，等值优先）；恰含前缀 =
     /// Growth；差一字节/收缩/中插/分叉 = Rewrite。双后端行为等价由
-    /// upsert_transcript_tristate 参数化测试锁定（sqlite.rs / pg.rs）。
+    /// upsert_transcript_tristate_timed 参数化测试锁定（sqlite.rs / pg.rs）。
     #[test]
     fn replace_kind_classify_byte_exact() {
         // 逐字节相同 → Unchanged

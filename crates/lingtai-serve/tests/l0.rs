@@ -82,15 +82,18 @@ async fn upsert(lt: &Lingtai, machine: &str, session: &str, content: &str) {
 /// 认证 capture 落行的同形底账）。
 async fn upsert_owner(lt: &Lingtai, owner: &str, machine: &str, session: &str, content: &str) {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: owner.into(),
-            machine: machine.into(),
-            project: "lingtai".into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: owner.into(),
+                machine: machine.into(),
+                project: "lingtai".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap();
     // at 由存储层生成：间隔 3ms 保证 at 降序的确定性（纳秒/微秒精度下

@@ -1,5 +1,5 @@
 //! transcripts 保留调度器（M83，spec 2026-11-28）：原始会话层自动过期
-//! ——周期驱动 core 的 [`StoreBackend::purge_expired_transcripts`]
+//! ——周期驱动 core 的 [`StoreBackend::purge_expired_transcripts_ids`]
 //! （tombstone 化：content 置空 + `purged_at` 落时刻，行与元数据留驻
 //! ——`lt:t:` 行 id 指针消费面回「已过期」占位而非断链 404，R-M83-2）。
 //!

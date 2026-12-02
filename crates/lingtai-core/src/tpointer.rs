@@ -192,13 +192,14 @@ mod tests {
     }
 
     /// resolve_pointer 复合测试共用的临时库 + 单行 transcript 落库
-    /// （TempDir 随元组返回——store 打开的库文件需活过测试体；SqliteStore
-    /// 具体类型上的落库是阻塞固有方法，M3-1 的 async trait 桥接在门面层）。
+    /// （TempDir 随元组返回——store 打开的库文件需活过测试体；落库经
+    /// trait 三态形态（timed）走 async 桥接）。
     async fn store_with_row(content: &str) -> (SqliteStore, TranscriptRecord, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
-        let row = store
-            .upsert_transcript(&NewTranscript {
+        let row = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
+            &store,
+            &NewTranscript {
                 owner: "default".into(),
                 machine: "mac-1".into(),
                 project: "p".into(),
@@ -206,8 +207,12 @@ mod tests {
                 agent: "claude-code".into(),
                 content: content.into(),
                 untrusted: false,
-            })
-            .unwrap();
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
         (store, row, dir)
     }
 
@@ -229,8 +234,9 @@ mod tests {
     async fn resolve_pointer_changed_when_hash_mismatches() {
         let (store, _v1, _dir) = store_with_row("v1 原文").await;
         // 重捕获（同 owner 同会话 upsert 整体替换）→ 最新行 v2
-        let v2 = store
-            .upsert_transcript(&NewTranscript {
+        let v2 = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
+            &store,
+            &NewTranscript {
                 owner: "default".into(),
                 machine: "mac-1".into(),
                 project: "p".into(),
@@ -238,8 +244,12 @@ mod tests {
                 agent: "claude-code".into(),
                 content: "v2 重写后的更长原文".into(),
                 untrusted: false,
-            })
-            .unwrap();
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
         let stale_hash = content_hash16("v1 原文");
         let pointer = format!("lt:t:mac-1:s-1:{stale_hash}");
         assert_eq!(

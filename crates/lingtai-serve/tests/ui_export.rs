@@ -81,7 +81,7 @@ async fn seed_memories(lt: &lingtai_core::Lingtai) {
 
 async fn seed_transcript(lt: &lingtai_core::Lingtai) {
     use lingtai_core::backend::StoreBackend;
-    StoreBackend::upsert_transcript(
+    StoreBackend::upsert_transcript_tristate_timed(
         lt.store.as_ref(),
         &lingtai_core::model::NewTranscript {
             owner: "alice".into(),
@@ -92,6 +92,7 @@ async fn seed_transcript(lt: &lingtai_core::Lingtai) {
             content: "字".repeat(120),
             untrusted: false,
         },
+        None,
     )
     .await
     .unwrap();

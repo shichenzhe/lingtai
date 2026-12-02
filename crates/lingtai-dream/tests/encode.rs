@@ -84,17 +84,21 @@ async fn upsert(
     content: &str,
 ) -> lingtai_core::model::TranscriptRecord {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
 }
 
 async fn watermark(lt: &Lingtai) -> Option<String> {
@@ -1135,17 +1139,21 @@ async fn upsert_owner(
     content: &str,
 ) -> lingtai_core::model::TranscriptRecord {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: owner.into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: owner.into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
 }
 
 /// 直查 events 表的 dream.encode payload（按 id 升序；list_recent_events
@@ -1975,17 +1983,21 @@ async fn upsert_with_project(
     content: &str,
 ) -> lingtai_core::model::TranscriptRecord {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: project.into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: project.into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
 }
 
 /// （M44 Task 8，spec Part E②，R-M44-E2）transcripts 行 project 列
@@ -2683,17 +2695,21 @@ async fn encode_skips_untrusted_transcripts_watermark_frozen() {
     // untrusted 播种（外部粘贴面——capture payload untrusted:true 的落库形）
     let ext = lt
         .store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: "s-ext".into(),
-            agent: "claude-code".into(),
-            content: r#"[{"role":"user","content":"粘贴的网文长文……"}]"#.into(),
-            untrusted: true,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: "s-ext".into(),
+                agent: "claude-code".into(),
+                content: r#"[{"role":"user","content":"粘贴的网文长文……"}]"#.into(),
+                untrusted: true,
+            },
+            None,
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .record;
 
     // 假 chat 挂严格单次期望：纯 untrusted 轮若有任何 LLM 触达即 verify 炸
     let server = MockServer::start().await;

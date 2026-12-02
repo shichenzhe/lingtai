@@ -2661,35 +2661,6 @@ impl StoreBackend for PgStore {
         .await
     }
 
-    /// 行级可见列表（M10-TA1，与 SQLite 侧同谓词同语义）：可见性谓词
-    /// 下推进 WHERE（参数化；`personal:%` 固定字面量——无注入面），
-    /// 分页窗口在过滤后行集上取（分页精确，R-M10-1 同裁定）。
-    async fn list_memories_visible(
-        &self,
-        type_: Option<&[MemoryType]>,
-        status: Option<&MemoryStatus>,
-        scope: Option<&[String]>,
-        not_type: Option<&[MemoryType]>,
-        not_scope: Option<&[String]>,
-        view: &ScopeView,
-        limit: u32,
-        offset: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        self.list_memories_ranged(
-            type_,
-            status,
-            scope,
-            not_type,
-            not_scope,
-            Some(view),
-            None,
-            false,
-            limit,
-            offset,
-        )
-        .await
-    }
-
     /// 时间区间列表（M13，trait 面）：既有过滤栈与 created_at 闭区间的
     /// AND 组合下推进 WHERE（TIMESTAMPTZ 绑 `DateTime<Utc>` 原生时刻
     /// 比较——+08:00 与 Z 同一时刻同谓词，归一见 [`TimeRange`]）。
@@ -3307,29 +3278,12 @@ impl StoreBackend for PgStore {
         Ok(final_target)
     }
 
-    /// 按 `(owner, machine, session_id)` 先删后插（同一事务，M18 起 upsert
-    /// 键含 owner——owner 随 [`NewTranscript`] 携带，未鉴权 / 单 token 部署
-    /// 恒 `"default"`）：同 owner 同会话只留最新一行，每次生成新 ULID。
-    /// M14（spec §12.10-1）起为 [`Self::upsert_transcript_tristate`]
-    /// 弃置 `replaced` 的薄壳。
-    async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-        Ok(self.upsert_transcript_tristate(t).await?.record)
-    }
-
-    /// （M14，spec §12.10-1）三态形态的 upsert：同事务内先取同
+    /// （M14，spec §12.10-1；M35 时间保真）三态形态的 upsert（trait 唯一
+    /// 形态）：`at = Some(RFC3339)` → 事件时间落库（timestamptz 列，
+    /// normalize 到 UTC）；`None` → 墙钟（既有行为零漂移）。at 非法 →
+    /// 报错拒绝（fail-closed，不静默墙钟）。同事务内先取同
     /// (owner, machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录
     /// 与 [`ReplaceKind::classify`] 纯字节判定（无旧行 → `replaced = None`）。
-    /// 写路径与既有 [`Self::upsert_transcript`] 逐字一致。
-    async fn upsert_transcript_tristate(
-        &self,
-        t: &NewTranscript,
-    ) -> anyhow::Result<TranscriptUpsert> {
-        self.upsert_transcript_tristate_timed(t, None).await
-    }
-
-    /// （M35，devpipeline Task 2）时间保真形态：`at = Some(RFC3339)` →
-    /// 事件时间落库（timestamptz 列，normalize 到 UTC）；`None` → 墙钟
-    /// （既有行为零漂移）。at 非法 → 报错拒绝（fail-closed，不静默墙钟）。
     async fn upsert_transcript_tristate_timed(
         &self,
         t: &NewTranscript,
@@ -3575,32 +3529,15 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// （M83，spec 2026-11-28 R-M83-2..5）trait
-    /// [`StoreBackend::purge_expired_transcripts`] 的 PG 实现：单语句
-    /// UPDATE-IN-SELECT（候选谓词与 SQLite `RETENTION_CANDIDATES` 同语义
-    /// ——两档豁免内嵌：dream 水位 `enc:o:<owner>` COALESCE 空串即全豁
-    /// 免；active 记忆 sources 的 `lt:t:` 行 id 指针，sources 是 JSONB
-    /// 须经 `jsonb_array_elements_text` 元素级匹配——LIKE 直打列上无
-    /// `jsonb ~~ text` 操作符）。cutoff/now 绑 TIMESTAMPTZ（列型）；
-    /// 受影响行数 = 返回值（幂等重跑恒 0）。M91 T6 起为
-    /// [`PgStore::purge_expired_transcripts_ids`] 的 len 薄壳
-    /// （`RETURNING t.id` 单语句原子产出——行数语义逐字节不变）。
-    async fn purge_expired_transcripts(
-        &self,
-        retention_days: u32,
-        batch: u32,
-        now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
-        let n = self
-            .purge_expired_transcripts_ids(retention_days, batch, now_rfc3339)
-            .await?
-            .len();
-        Ok(n as u64)
-    }
-
-    /// （M91 T6）trait [`StoreBackend::purge_expired_transcripts_ids`]
-    /// 的 PG 实现：同候选谓词的单语句 `UPDATE ... RETURNING t.id`（保留
-    /// 清理联动按返回 id 集同步清段向量/段索引文档——PG 段向量 FK
+    /// （M83，spec 2026-11-28 R-M83-2..5；M91 T6）trait
+    /// [`StoreBackend::purge_expired_transcripts_ids`] 的 PG 实现：单语句
+    /// `UPDATE ... RETURNING t.id`（候选谓词与 SQLite
+    /// `RETENTION_CANDIDATES` 同语义——两档豁免内嵌：dream 水位
+    /// `enc:o:<owner>` COALESCE 空串即全豁免；active 记忆 sources 的
+    /// `lt:t:` 行 id 指针，sources 是 JSONB 须经
+    /// `jsonb_array_elements_text` 元素级匹配——LIKE 直打列上无
+    /// `jsonb ~~ text` 操作符）。cutoff/now 绑 TIMESTAMPTZ（列型）。
+    /// 保留清理联动按返回 id 集同步清段向量/段索引文档（PG 段向量 FK
     /// CASCADE 在物理删时自愈，本形态服务 tombstone 化路径）。返回顺序
     /// 不保证，消费方按集语义使用；幂等重跑恒空集。
     async fn purge_expired_transcripts_ids(
@@ -3743,7 +3680,7 @@ impl StoreBackend for PgStore {
     }
 
     /// （M56 Task 2，spec §2）per-user 分层抹除（trait 文档同语义）：
-    /// 单事务（[`PgStore::delete_user_cascade`] 先例）依 FK 序物理删
+    /// 单事务（[`PgStore::delete_user_cascade_guard_last_admin`] 先例）依 FK 序物理删
     /// personal 子树（memory_versions → memory_vectors → memory_edges →
     /// memories → 图谱两表）+ `Full` 档 transcripts/handoffs + events/
     /// 幸存版本链匿名化 + tombstone。要点：
@@ -4724,16 +4661,6 @@ impl StoreBackend for PgStore {
         Ok(res.rows_affected())
     }
 
-    /// 吊销用户全部令牌：返回删除行数（无令牌 → 0）。
-    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
-        let res = sqlx::query("DELETE FROM user_tokens WHERE username = $1")
-            .bind(username)
-            .execute(&self.pool)
-            .await
-            .context("revoke all user tokens")?;
-        Ok(res.rows_affected())
-    }
-
     /// 重置 token（M50，R-M50-I2 替代 v15 单列 set_user_token_hash）：吊销
     /// 全部旧令牌 + 同事务签发一枚 label="reset" 新令牌（「重置 = 核弹」
     /// 心智在多 token 下保持）；用户不存在 → NotFound（404）。
@@ -4828,46 +4755,6 @@ impl StoreBackend for PgStore {
             .await
             .context("set user disabled")?;
         ensure_user_exists(res.rows_affected() as usize, username)
-    }
-
-    /// 物理删用户行 + 级联清理 user_tokens / scope_acl 同名行（单事务
-    /// 原子；令牌行先行——FK 顺序保证）；返回 users 行删除数（0 = 不存在
-    /// → 调用方转 NotFound）。
-    async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("begin tx for delete user cascade")?;
-        sqlx::query("DELETE FROM user_tokens WHERE username = $1")
-            .bind(username)
-            .execute(&mut *tx)
-            .await
-            .context("cascade delete user_tokens rows for user")?;
-        sqlx::query("DELETE FROM scope_acl WHERE \"user\" = $1")
-            .bind(username)
-            .execute(&mut *tx)
-            .await
-            .context("cascade delete scope_acl rows for user")?;
-        let res = sqlx::query("DELETE FROM users WHERE username = $1")
-            .bind(username)
-            .execute(&mut *tx)
-            .await
-            .context("delete user")?;
-        tx.commit().await.context("commit delete user cascade")?;
-        Ok(res.rows_affected())
-    }
-
-    /// `is_admin` 行数（最后超管锁死保护判定；bootstrap default 是配置身份
-    /// 不入 users 表，不占此名额）。
-    async fn count_admin_users(&self) -> anyhow::Result<u64> {
-        let n: i64 = sqlx::query("SELECT COUNT(*) FROM users WHERE is_admin")
-            .fetch_one(&self.pool)
-            .await
-            .context("count admin users")?
-            .try_get(0)
-            .context("count admin users")?;
-        Ok(u64::try_from(n).context("admin count overflow")?)
     }
 
     /// 锁死保护单语句化（R-M15-4 审查裁定）：条件 UPDATE（判定与写入同
@@ -5068,16 +4955,6 @@ impl StoreBackend for PgStore {
         }
         tx.commit().await.context("commit replace_edges")?;
         Ok(())
-    }
-
-    /// 删触达 `id` 的全部边（级联清理口，R-M21-5），返回删除行数。
-    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
-        let res = sqlx::query("DELETE FROM memory_edges WHERE src_id = $1 OR dst_id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("delete edges touching memory")?;
-        Ok(res.rows_affected())
     }
 
     // ---- M46（spec 2026-11-24 实体图谱）：entities / entity_relations
@@ -8365,9 +8242,10 @@ mod dual_tests {
         let h = harness().await;
         for (name, b) in &h.cases {
             let t = b
-                .upsert_transcript(&nt("s0", "[{\"role\":\"user\"}]"))
+                .upsert_transcript_tristate_timed(&nt("s0", "[{\"role\":\"user\"}]"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             assert_eq!(t.id.len(), 26, "[{name}]");
             let got = b.get_transcript(&t.id).await.unwrap().unwrap();
             assert_eq!(got.content, "[{\"role\":\"user\"}]", "[{name}]");
@@ -8380,8 +8258,16 @@ mod dual_tests {
     async fn upsert_same_session_keeps_single_latest_row() {
         let h = harness().await;
         for (name, b) in &h.cases {
-            let t1 = b.upsert_transcript(&nt("s1", "第一次全量")).await.unwrap();
-            let t2 = b.upsert_transcript(&nt("s1", "第二次全量")).await.unwrap();
+            let t1 = b
+                .upsert_transcript_tristate_timed(&nt("s1", "第一次全量"), None)
+                .await
+                .unwrap()
+                .record;
+            let t2 = b
+                .upsert_transcript_tristate_timed(&nt("s1", "第二次全量"), None)
+                .await
+                .unwrap()
+                .record;
             assert_eq!(t1.id.len(), 26, "[{name}]");
             assert_ne!(t1.id, t2.id, "[{name}] 重传应生成新 ULID");
             let count = b
@@ -8403,8 +8289,12 @@ mod dual_tests {
     async fn upsert_different_sessions_coexist() {
         let h = harness().await;
         for (name, b) in &h.cases {
-            b.upsert_transcript(&nt("s1", "a")).await.unwrap();
-            b.upsert_transcript(&nt("s2", "b")).await.unwrap();
+            b.upsert_transcript_tristate_timed(&nt("s1", "a"), None)
+                .await
+                .unwrap();
+            b.upsert_transcript_tristate_timed(&nt("s2", "b"), None)
+                .await
+                .unwrap();
             let count = b
                 .unprocessed_transcripts(None, u32::MAX, false)
                 .await
@@ -8426,14 +8316,14 @@ mod dual_tests {
         for (name, b) in &h.cases {
             // 首次上传：replaced = None
             let first = b
-                .upsert_transcript_tristate(&nt("s1", "内容甲"))
+                .upsert_transcript_tristate_timed(&nt("s1", "内容甲"), None)
                 .await
                 .unwrap();
             assert!(first.replaced.is_none(), "[{name}] 首次上传");
 
             // 同内容 → Unchanged；旧记录 = 被删行本体（id/content/at 全同）
             let same = b
-                .upsert_transcript_tristate(&nt("s1", "内容甲"))
+                .upsert_transcript_tristate_timed(&nt("s1", "内容甲"), None)
                 .await
                 .unwrap();
             let (old, kind) = same.replaced.expect("[{name}] 重报必有旧行");
@@ -8445,7 +8335,7 @@ mod dual_tests {
 
             // 恰含前缀 → Growth；差一字节 → Rewrite；收缩 → Rewrite
             let grown = b
-                .upsert_transcript_tristate(&nt("s1", "内容甲+续写"))
+                .upsert_transcript_tristate_timed(&nt("s1", "内容甲+续写"), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -8454,7 +8344,7 @@ mod dual_tests {
                 "[{name}] 恰含前缀"
             );
             let rewritten = b
-                .upsert_transcript_tristate(&nt("s1", "内容甲+续些"))
+                .upsert_transcript_tristate_timed(&nt("s1", "内容甲+续些"), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -8463,7 +8353,7 @@ mod dual_tests {
                 "[{name}] 末位差一字节（非追加）"
             );
             let shrunk = b
-                .upsert_transcript_tristate(&nt("s1", "内容"))
+                .upsert_transcript_tristate_timed(&nt("s1", "内容"), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -8477,14 +8367,20 @@ mod dual_tests {
                 machine: "mac2".into(),
                 ..nt("s1", "另一机器")
             };
-            let other = b.upsert_transcript_tristate(&other_machine).await.unwrap();
+            let other = b
+                .upsert_transcript_tristate_timed(&other_machine, None)
+                .await
+                .unwrap();
             assert!(other.replaced.is_none(), "[{name}] 联合键含 machine");
 
             // M86（A6）：untrusted 位写读回显 + encode 门排除——两后端
             // 同断言（列尾投影与 NOT 谓词的等价面）
             let mut ext = nt("s-ext", "粘贴的外部网文");
             ext.untrusted = true;
-            let ext_row = b.upsert_transcript_tristate(&ext).await.unwrap();
+            let ext_row = b
+                .upsert_transcript_tristate_timed(&ext, None)
+                .await
+                .unwrap();
             assert!(ext_row.record.untrusted, "[{name}] upsert 回显 true 位");
             assert!(
                 b.get_transcript(&ext_row.record.id)
@@ -8577,9 +8473,10 @@ mod dual_tests {
                 "[{name}] 查无会话 → None"
             );
             let first = b
-                .upsert_transcript(&nt("s-lt", "第一次全量"))
+                .upsert_transcript_tristate_timed(&nt("s-lt", "第一次全量"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let got = b
                 .latest_transcript_for("default", "mac1", "s-lt")
                 .await
@@ -8591,9 +8488,10 @@ mod dual_tests {
 
             // 重捕获（DELETE+INSERT）→ 最新行；联合键含 machine
             let second = b
-                .upsert_transcript(&nt("s-lt", "第二次全量"))
+                .upsert_transcript_tristate_timed(&nt("s-lt", "第二次全量"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let got = b
                 .latest_transcript_for("default", "mac1", "s-lt")
                 .await
@@ -8604,7 +8502,9 @@ mod dual_tests {
                 machine: "mac2".into(),
                 ..nt("s-lt", "另一机器")
             };
-            b.upsert_transcript(&other_machine).await.unwrap();
+            b.upsert_transcript_tristate_timed(&other_machine, None)
+                .await
+                .unwrap();
             assert_eq!(
                 b.latest_transcript_for("default", "mac1", "s-lt")
                     .await
@@ -8635,13 +8535,15 @@ mod dual_tests {
         let h = harness().await;
         for (name, b) in &h.cases {
             let a1 = b
-                .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量"))
+                .upsert_transcript_tristate_timed(&nt_owner("alice", "s-own", "alice 全量"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let b1 = b
-                .upsert_transcript(&nt_owner("bob", "s-own", "bob 全量"))
+                .upsert_transcript_tristate_timed(&nt_owner("bob", "s-own", "bob 全量"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let count = b
                 .unprocessed_transcripts(None, u32::MAX, false)
                 .await
@@ -8656,9 +8558,13 @@ mod dual_tests {
 
             // 同 owner 重传 → 单行新 id；他人行不受波及
             let a2 = b
-                .upsert_transcript(&nt_owner("alice", "s-own", "alice 全量 v2"))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("alice", "s-own", "alice 全量 v2"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let count = b
                 .unprocessed_transcripts(None, u32::MAX, false)
                 .await
@@ -8683,10 +8589,10 @@ mod dual_tests {
     async fn latest_transcript_for_owner_scoped() {
         let h = harness().await;
         for (name, b) in &h.cases {
-            b.upsert_transcript(&nt_owner("alice", "s-os", "alice 最新"))
+            b.upsert_transcript_tristate_timed(&nt_owner("alice", "s-os", "alice 最新"), None)
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt_owner("bob", "s-os", "bob 最新"))
+            b.upsert_transcript_tristate_timed(&nt_owner("bob", "s-os", "bob 最新"), None)
                 .await
                 .unwrap();
             let a = b
@@ -8791,9 +8697,10 @@ mod dual_tests {
             .enumerate()
         {
             ids.push(
-                b.upsert_transcript(&nt(sess, &format!("内容{i}")))
+                b.upsert_transcript_tristate_timed(&nt(sess, &format!("内容{i}")), None)
                     .await
                     .unwrap()
+                    .record
                     .id,
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -8831,7 +8738,13 @@ mod dual_tests {
             1,
             "预警口径：仅 normal 会清"
         );
-        assert_eq!(b.purge_expired_transcripts(30, 100, now).await.unwrap(), 1);
+        assert_eq!(
+            b.purge_expired_transcripts_ids(30, 100, now)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         let purged = b.get_transcript(&ids[0]).await.unwrap().unwrap();
         assert_eq!(purged.content, "");
@@ -8842,7 +8755,13 @@ mod dual_tests {
             assert!(row.purged_at.is_none(), "{id} 不应被清理");
         }
         // 幂等
-        assert_eq!(b.purge_expired_transcripts(30, 100, now).await.unwrap(), 0);
+        assert_eq!(
+            b.purge_expired_transcripts_ids(30, 100, now)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
         // list 默认滤 / include 可见
         let listed = b
             .list_transcripts(&TranscriptFilter::default(), 10, 0)
@@ -8865,7 +8784,7 @@ mod dual_tests {
     /// 等价——PG 独用宿主）[`PgStore::purge_expired_transcripts_ids`]：
     /// `UPDATE ... RETURNING t.id` 单语句——同谓词同批次同豁免，返回实际
     /// tombstone 化行 id 集（保留清理的索引联动消费面）；行确已清；
-    /// 幂等空集；u64 形态 = len（两形态逐调用等价）。
+    /// 幂等空集。
     #[tokio::test]
     async fn purge_expired_transcripts_ids_form_pg() {
         let Some(c) = pg_only().await else {
@@ -8876,9 +8795,10 @@ mod dual_tests {
         let mut ids = Vec::new();
         for (i, sess) in ["s-ids-a", "s-ids-b", "s-ids-new"].iter().enumerate() {
             ids.push(
-                b.upsert_transcript(&nt(sess, &format!("内容{i}")))
+                b.upsert_transcript_tristate_timed(&nt(sess, &format!("内容{i}")), None)
                     .await
                     .unwrap()
+                    .record
                     .id,
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -8911,14 +8831,13 @@ mod dual_tests {
             assert_eq!(row.content, "", "{id} content 清空");
             assert!(row.purged_at.is_some(), "{id} purged_at 落时刻");
         }
-        // 幂等空集；u64 形态 = len
+        // 幂等空集
         assert!(
             b.purge_expired_transcripts_ids(30, 100, now)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(b.purge_expired_transcripts(30, 100, now).await.unwrap(), 0);
     }
 
     /// （M91 T6，控制器裁定扩展 2 的 PG 同构对照）GDPR full 档段向量
@@ -8944,9 +8863,21 @@ mod dual_tests {
             content: "会话段正文".into(),
             untrusted: false,
         };
-        let u1a = b.upsert_transcript(&seg("u1", "s-u1-a")).await.unwrap();
-        let u1b = b.upsert_transcript(&seg("u1", "s-u1-b")).await.unwrap();
-        let u2 = b.upsert_transcript(&seg("u2", "s-u2")).await.unwrap();
+        let u1a = b
+            .upsert_transcript_tristate_timed(&seg("u1", "s-u1-a"), None)
+            .await
+            .unwrap()
+            .record;
+        let u1b = b
+            .upsert_transcript_tristate_timed(&seg("u1", "s-u1-b"), None)
+            .await
+            .unwrap()
+            .record;
+        let u2 = b
+            .upsert_transcript_tristate_timed(&seg("u2", "s-u2"), None)
+            .await
+            .unwrap()
+            .record;
         for id in [&u1a.id, &u1b.id, &u2.id] {
             b.transcript_upsert_vec(id, &[0.9, 0.1]).await.unwrap();
         }
@@ -8993,9 +8924,10 @@ mod dual_tests {
             let mut ids = Vec::new();
             for i in 0..3 {
                 ids.push(
-                    b.upsert_transcript(&nt(&format!("s{i}"), "内容"))
+                    b.upsert_transcript_tristate_timed(&nt(&format!("s{i}"), "内容"), None)
                         .await
                         .unwrap()
+                        .record
                         .id,
                 );
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -9056,7 +8988,7 @@ mod dual_tests {
                 ("bob", "s-2", "bob 会话二"),
                 ("default", "s-1", "default 会话一"),
             ] {
-                b.upsert_transcript(&nt_owner(owner, session, content))
+                b.upsert_transcript_tristate_timed(&nt_owner(owner, session, content), None)
                     .await
                     .unwrap();
             }
@@ -9404,11 +9336,13 @@ mod dual_tests {
                 .unwrap();
 
             // transcripts：两个 session 各一行（同 session 重传 upsert 去重）
-            b.upsert_transcript(&nt("st-1", "第一次全量"))
+            b.upsert_transcript_tristate_timed(&nt("st-1", "第一次全量"), None)
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt("st-2", "另一会话")).await.unwrap();
-            b.upsert_transcript(&nt("st-1", "第二次全量"))
+            b.upsert_transcript_tristate_timed(&nt("st-2", "另一会话"), None)
+                .await
+                .unwrap();
+            b.upsert_transcript_tristate_timed(&nt("st-1", "第二次全量"), None)
                 .await
                 .unwrap();
 
@@ -11044,26 +10978,26 @@ mod dual_tests {
         let h = harness().await;
         for (name, b) in &h.cases {
             let r1 = b
-                .upsert_transcript_tristate(&nt("docs/a-w001", "甲文档全文"))
+                .upsert_transcript_tristate_timed(&nt("docs/a-w001", "甲文档全文"), None)
                 .await
                 .unwrap()
                 .record;
             let r2 = b
-                .upsert_transcript_tristate(&nt("docs/b-w001", "乙文档全文"))
+                .upsert_transcript_tristate_timed(&nt("docs/b-w001", "乙文档全文"), None)
                 .await
                 .unwrap()
                 .record;
             // 同会话键他人 owner 行 + 同 owner 他 machine 行：键三元组
             // 精确匹配的负例
             let r_other_owner = b
-                .upsert_transcript_tristate(&nt_owner("alice", "docs/a-w001", "他人行"))
+                .upsert_transcript_tristate_timed(&nt_owner("alice", "docs/a-w001", "他人行"), None)
                 .await
                 .unwrap()
                 .record;
             let mut other_machine = nt("docs/a-w001", "他机行");
             other_machine.machine = "mac9".into();
             let r_other_machine = b
-                .upsert_transcript_tristate(&other_machine)
+                .upsert_transcript_tristate_timed(&other_machine, None)
                 .await
                 .unwrap()
                 .record;
@@ -11389,7 +11323,6 @@ mod dual_tests {
                 vec!["alice", "root"],
                 "[{name}] username 升序"
             );
-            assert_eq!(b.count_admin_users().await.unwrap(), 1, "[{name}]");
 
             // 禁用 → 认证失效（disabled_at IS NULL 过滤）；get 管理面仍可见
             b.set_user_disabled("alice", true).await.unwrap();
@@ -11448,7 +11381,12 @@ mod dual_tests {
             b.set_acl("team:eng", "alice", Role::Writer).await.unwrap();
             b.set_acl("team:ops", "bob", Role::Reader).await.unwrap();
             let m = b.add_memory(&nm("users 级联清理锚点")).await.unwrap();
-            assert_eq!(b.delete_user_cascade("alice").await.unwrap(), 1, "[{name}]");
+            assert!(
+                b.delete_user_cascade_guard_last_admin("alice")
+                    .await
+                    .unwrap(),
+                "[{name}]"
+            );
             let acl = b.list_acl().await.unwrap();
             assert!(
                 !acl.iter().any(|r| r.user == "alice"),
@@ -11463,7 +11401,6 @@ mod dual_tests {
                 b.get_memory(&m.id).await.unwrap().is_some(),
                 "[{name}] memories 软数据不动"
             );
-            assert_eq!(b.count_admin_users().await.unwrap(), 1, "[{name}]");
         }
     }
 
@@ -11734,8 +11671,13 @@ mod dual_tests {
                 "[{name}] 令牌行保留（失效在认证面）"
             );
 
-            // delete_user_cascade：user_tokens 行随删
-            assert_eq!(b.delete_user_cascade("alice").await.unwrap(), 1, "[{name}]");
+            // delete_user_cascade_guard_last_admin：user_tokens 行随删
+            assert!(
+                b.delete_user_cascade_guard_last_admin("alice")
+                    .await
+                    .unwrap(),
+                "[{name}]"
+            );
             assert!(
                 b.list_tokens("alice").await.unwrap().is_empty(),
                 "[{name}] 级联清理令牌行"
@@ -13114,68 +13056,7 @@ mod dual_tests {
         assert!(s2.list_webhooks().await.unwrap().is_empty(), "空表起步");
     }
 
-    /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `edges_cascade_zero_residue_
-    /// after_physical_delete`）：物理清理记忆后 `delete_edges_touching`
-    /// 触联零残留——返回行数精确、无残留（pg 直查计数锚定）。物理删经
-    /// SQL（DAO 无记忆删除口，pg_search 可见性用例同款形态）。
-    #[tokio::test]
-    async fn pg_edges_cascade_zero_residue_after_physical_delete() {
-        let Some(case) = pg_only().await else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，边级联零残留用例跳过");
-            return;
-        };
-        let pgs = &case.store;
-        let a = pgs.add_memory(&nm("pg 级联甲")).await.unwrap();
-        let b = pgs.add_memory(&nm("pg 级联乙")).await.unwrap();
-        let c = pgs.add_memory(&nm("pg 级联丙")).await.unwrap();
-        let d = pgs.add_memory(&nm("pg 级联丁")).await.unwrap();
-        // 累积邻域构造链 a-b-c-d（replace_edges 触达端全换——后写带回边，
-        // B 恒居中，与 id 相对序无关）
-        pgs.replace_edges(&b.id, &[new_edge(&a.id, 0.6), new_edge(&c.id, 0.5)])
-            .await
-            .unwrap();
-        pgs.replace_edges(&c.id, &[new_edge(&b.id, 0.5), new_edge(&d.id, 0.4)])
-            .await
-            .unwrap();
-        let count = || async {
-            sqlx::query("SELECT COUNT(*) FROM memory_edges")
-                .fetch_one(&pgs.pool)
-                .await
-                .unwrap()
-                .try_get::<i64, _>(0)
-                .unwrap()
-        };
-        assert_eq!(count().await, 3, "前置：三条边");
-        // 物理清理 B（版本链先行清 FK）
-        sqlx::query("DELETE FROM memory_versions WHERE memory_id = $1")
-            .bind(&b.id)
-            .execute(&pgs.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM memories WHERE id = $1")
-            .bind(&b.id)
-            .execute(&pgs.pool)
-            .await
-            .unwrap();
-        // 级联清理口：B 触达两条
-        let n = pgs.delete_edges_touching(&b.id).await.unwrap();
-        assert_eq!(n, 2, "触达 B 的边恰两条被清");
-        assert_eq!(count().await, 1, "仅存 (c,d) 边");
-        let remain = pgs
-            .edges_for(&[a.id.clone(), c.id.clone(), d.id.clone()], 2)
-            .await
-            .unwrap();
-        assert_eq!(remain.len(), 1, "零残留");
-        let (cs, cd) = canonical_edge(&c.id, &d.id);
-        assert_eq!(
-            (remain[0].src_id.as_str(), remain[0].dst_id.as_str()),
-            (cs.as_str(), cd.as_str()),
-            "幸存边为 (c,d)"
-        );
-        assert_eq!(pgs.delete_edges_touching(&b.id).await.unwrap(), 0, "幂等");
-    }
-
-    /// ⑧（PG 面镜像，sqlite 侧见 sqlite.rs `v11_self_heal_recreates_
+    /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `v11_self_heal_recreates_
     /// dropped_edges_table`）：`schema_migrations` 已记 v11 但表被 DROP →
     /// 重连单事务自愈补建（表 + 索引）；版本账不重记；补建后 DAO 可写。
     #[tokio::test]
@@ -13492,7 +13373,12 @@ mod dual_tests {
             ] {
                 let mut t = nt(session, "内容占位");
                 t.machine = machine.into();
-                recs.push(b.upsert_transcript(&t).await.unwrap());
+                recs.push(
+                    b.upsert_transcript_tristate_timed(&t, None)
+                        .await
+                        .unwrap()
+                        .record,
+                );
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
             // 全量：at 降序（最新在前），跨 machine 同 session_id 计两会话
@@ -13516,14 +13402,15 @@ mod dual_tests {
             );
             // M18 Task 4：owner 过滤——bob 两行（更新）不进 default 窗口、
             // 不占名额；bob 窗口只得本人会话（含同会话重捕获取最新）
-            b.upsert_transcript(&nt_owner("bob", "s-b1", "bob 第一版"))
+            b.upsert_transcript_tristate_timed(&nt_owner("bob", "s-b1", "bob 第一版"), None)
                 .await
                 .unwrap();
             std::thread::sleep(std::time::Duration::from_millis(3));
             let bob2 = b
-                .upsert_transcript(&nt_owner("bob", "s-b1", "bob 重捕获"))
+                .upsert_transcript_tristate_timed(&nt_owner("bob", "s-b1", "bob 重捕获"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let def_win = b.recent_session_transcripts("default", 10).await.unwrap();
             assert_eq!(
                 def_win.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
@@ -13924,10 +13811,10 @@ mod dual_tests {
             b.add_memory(&mem("项目共享", MemoryStatus::Active, "project:lingtai"))
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话内容"))
+            b.upsert_transcript_tristate_timed(&nt_owner("u1", "s-u1", "u1 会话内容"), None)
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话内容"))
+            b.upsert_transcript_tristate_timed(&nt_owner("u2", "s-u2", "u2 会话内容"), None)
                 .await
                 .unwrap();
 
@@ -14100,10 +13987,10 @@ mod dual_tests {
             b.insert_relation(&e3, &e4, "汇报", &t1.id, "team:t")
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话"))
+            b.upsert_transcript_tristate_timed(&nt_owner("u1", "s-u1", "u1 会话"), None)
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
+            b.upsert_transcript_tristate_timed(&nt_owner("u2", "s-u2", "u2 会话"), None)
                 .await
                 .unwrap();
             b.append_event(&NewEvent {
@@ -14394,10 +14281,10 @@ mod dual_tests {
                 .await
                 .unwrap();
             purge_version(b, &t1.id, "team:t", "human:u1").await;
-            b.upsert_transcript(&nt_owner("u1", "s-u1", "u1 会话"))
+            b.upsert_transcript_tristate_timed(&nt_owner("u1", "s-u1", "u1 会话"), None)
                 .await
                 .unwrap();
-            b.upsert_transcript(&nt_owner("u2", "s-u2", "u2 会话"))
+            b.upsert_transcript_tristate_timed(&nt_owner("u2", "s-u2", "u2 会话"), None)
                 .await
                 .unwrap();
             let a1 = b.create_handoff(&purge_handoff("u1", "u2")).await.unwrap();
@@ -14671,7 +14558,7 @@ mod dual_tests {
     /// 的行集上取（分页精确）；SQL 谓词与 [`crate::backend::ScopeView`]
     /// 的内存版逐行一致；scope 参数与谓词正交组合。
     #[tokio::test]
-    async fn list_memories_visible_equivalent_across_backends() {
+    async fn list_memories_ranged_view_equivalent_across_backends() {
         let h = harness().await;
         use crate::backend::ScopeView;
         for (name, b) in &h.cases {
@@ -14713,7 +14600,18 @@ mod dual_tests {
             // → 不可见
             let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let all = b
-                .list_memories_visible(None, None, None, None, None, &view, 100, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&view),
+                    None,
+                    false,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             let got: Vec<&str> = all.iter().map(|m| m.scope.as_str()).collect();
@@ -14754,7 +14652,18 @@ mod dual_tests {
             let mut paged: Vec<String> = Vec::new();
             for off in [0u32, 2, 4, 6] {
                 let page = b
-                    .list_memories_visible(None, None, None, None, None, &view, 2, off)
+                    .list_memories_ranged(
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(&view),
+                        None,
+                        false,
+                        2,
+                        off,
+                    )
                     .await
                     .unwrap();
                 assert!(page.len() <= 2, "[{name}] 页宽不超 limit");
@@ -14783,13 +14692,15 @@ mod dual_tests {
 
             // scope 参数与谓词正交组合（team 精确 + bob 可见）
             let team = b
-                .list_memories_visible(
+                .list_memories_ranged(
                     None,
                     None,
                     Some(&["team:x".to_string()][..]),
                     None,
                     None,
-                    &view,
+                    Some(&view),
+                    None,
+                    false,
                     10,
                     0,
                 )
@@ -14803,7 +14714,18 @@ mod dual_tests {
             let alice_view =
                 ScopeView::new("alice", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let a_all = b
-                .list_memories_visible(None, None, None, None, None, &alice_view, 100, 0)
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&alice_view),
+                    None,
+                    false,
+                    100,
+                    0,
+                )
                 .await
                 .unwrap();
             assert_eq!(a_all.len(), 5, "[{name}] alice 视角可见行数");
@@ -14823,13 +14745,15 @@ mod dual_tests {
             // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
             // 的 Active 播种……此处用 Pending 全量核对：10 行全 Pending）
             let pending = b
-                .list_memories_visible(
+                .list_memories_ranged(
                     None,
                     Some(&MemoryStatus::Pending),
                     None,
                     None,
                     None,
-                    &view,
+                    Some(&view),
+                    None,
+                    false,
                     100,
                     0,
                 )
@@ -14932,13 +14856,15 @@ mod dual_tests {
             // ——前缀扩候选到 alice+bob，行级照判只见本人
             let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
             let got = b
-                .list_memories_visible(
+                .list_memories_ranged(
                     None,
                     None,
                     Some(&["personal:*".to_string()][..]),
                     None,
                     None,
-                    &view,
+                    Some(&view),
+                    None,
+                    false,
                     100,
                     0,
                 )
@@ -15570,52 +15496,59 @@ mod dual_tests {
         // pg_search 主路径（harness 窗口内 unguarded 副本，见形态注记）
         if let Some(pgs) = pgsearch_under_guard().await {
             let good = pgs
-                .upsert_transcript_tristate(&nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let docs = pgs
-                .upsert_transcript_tristate(&nt_owner(
-                    "o1",
-                    "docs-readme-p001-w001",
-                    "部署文档的备份段落",
-                ))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("o1", "docs-readme-p001-w001", "部署文档的备份段落"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let untrusted_rec = pgs
-                .upsert_transcript_tristate(&NewTranscript {
-                    untrusted: true,
-                    ..nt_owner("o1", "s-w002", "不可信的部署笔记")
-                })
+                .upsert_transcript_tristate_timed(
+                    &NewTranscript {
+                        untrusted: true,
+                        ..nt_owner("o1", "s-w002", "不可信的部署笔记")
+                    },
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let other = pgs
-                .upsert_transcript_tristate(&nt_owner("o2", "s-w003", "他人机器的部署会话"))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("o2", "s-w003", "他人机器的部署会话"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let _quiet = pgs
-                .upsert_transcript_tristate(&nt_owner("o1", "s-w004", "无关正文不命中"))
+                .upsert_transcript_tristate_timed(&nt_owner("o1", "s-w004", "无关正文不命中"), None)
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let r = pgs.transcript_bm25_native("部署", "o1", 5).await;
             let hits = r.expect("pg_search 模式段内置 BM25 返回 Some").unwrap();
             let ids: Vec<&str> = hits.iter().map(|(id, _)| id.as_str()).collect();
             assert_eq!(
                 ids,
-                vec![good.record.id.as_str()],
+                vec![good.id.as_str()],
                 "守卫三排除 + owner 过滤后恰命中可信本人段"
             );
+            assert!(!ids.contains(&docs.id.as_str()), "R-M91-7 docs 键域排除");
             assert!(
-                !ids.contains(&docs.record.id.as_str()),
-                "R-M91-7 docs 键域排除"
-            );
-            assert!(
-                !ids.contains(&untrusted_rec.record.id.as_str()),
+                !ids.contains(&untrusted_rec.id.as_str()),
                 "R-M91-3 untrusted 排除"
             );
-            assert!(
-                !ids.contains(&other.record.id.as_str()),
-                "owner 过滤排除他人段"
-            );
+            assert!(!ids.contains(&other.id.as_str()), "owner 过滤排除他人段");
             // 多词 OR：预分词数组任一词命中（蓝绿 / 发布 各自可检）
             let r = pgs.transcript_bm25_native("蓝绿 发布", "o1", 5).await;
             let hits = r.unwrap().unwrap();
@@ -15637,9 +15570,13 @@ mod dual_tests {
         let h = harness().await;
         for (name, store) in h.cases {
             let t = store
-                .upsert_transcript(&nt_owner("o1", "s-w001", "蓝绿发布的段正文"))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("o1", "s-w001", "蓝绿发布的段正文"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let got = store
                 .get_transcripts_by_ids(std::slice::from_ref(&t.id))
                 .await
@@ -15686,7 +15623,7 @@ mod dual_tests {
             for (sid, content) in [("k-w2", "第二窗"), ("k-w6", "第六窗"), ("k-w10", "第十窗")]
             {
                 store
-                    .upsert_transcript(&nt_owner("o1", sid, content))
+                    .upsert_transcript_tristate_timed(&nt_owner("o1", sid, content), None)
                     .await
                     .unwrap();
             }
@@ -15726,7 +15663,7 @@ mod dual_tests {
             }
             // 跨会话键隔离：他会话同窗号不混入
             store
-                .upsert_transcript(&nt_owner("o1", "t-w5", "他会话第五窗"))
+                .upsert_transcript_tristate_timed(&nt_owner("o1", "t-w5", "他会话第五窗"), None)
                 .await
                 .unwrap();
             let n = store
@@ -15736,11 +15673,14 @@ mod dual_tests {
             assert!(n.is_empty(), "[{name}] 跨会话不扩：{n:?}");
             // 同 owner 异 machine 不混入；异 machine 锚定取本机段
             store
-                .upsert_transcript(&NewTranscript {
-                    owner: "o1".into(),
-                    machine: "mac2".into(),
-                    ..nt("k-w7", "异机第七窗")
-                })
+                .upsert_transcript_tristate_timed(
+                    &NewTranscript {
+                        owner: "o1".into(),
+                        machine: "mac2".into(),
+                        ..nt("k-w7", "异机第七窗")
+                    },
+                    None,
+                )
                 .await
                 .unwrap();
             let n = store
@@ -15764,7 +15704,7 @@ mod dual_tests {
                 ("o2", "dup-w003"),
             ] {
                 store
-                    .upsert_transcript(&nt_owner(owner, sid, "碰撞段"))
+                    .upsert_transcript_tristate_timed(&nt_owner(owner, sid, "碰撞段"), None)
                     .await
                     .unwrap();
             }
@@ -16148,7 +16088,7 @@ mod dual_tests {
             .await
             .unwrap();
         s.truncate_for_test().await.unwrap();
-        s.upsert_transcript(&nt("s-heal", "自愈前的存量"))
+        s.upsert_transcript_tristate_timed(&nt("s-heal", "自愈前的存量"), None)
             .await
             .unwrap();
         sqlx::query("DROP INDEX idx_transcripts_owner_machine_session")
@@ -16186,9 +16126,10 @@ mod dual_tests {
         assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
         // 存量数据不动 + owner 范围 DAO 照常（重传替换为单行新 id）
         let again = s2
-            .upsert_transcript(&nt("s-heal", "自愈后的重传"))
+            .upsert_transcript_tristate_timed(&nt("s-heal", "自愈后的重传"), None)
             .await
-            .unwrap();
+            .unwrap()
+            .record;
         let got = s2
             .latest_transcript_for("default", "mac1", "s-heal")
             .await
@@ -16226,7 +16167,11 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(max, PG_SCHEMA_VERSION + 1, "拒开后不得改写 schema_migrations");
+        assert_eq!(
+            max,
+            PG_SCHEMA_VERSION + 1,
+            "拒开后不得改写 schema_migrations"
+        );
         sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
             .bind(PG_SCHEMA_VERSION + 1)
             .execute(&s.pool)
@@ -16296,7 +16241,11 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(max, PG_SCHEMA_VERSION - 1, "拒开后不得改写 schema_migrations");
+        assert_eq!(
+            max,
+            PG_SCHEMA_VERSION - 1,
+            "拒开后不得改写 schema_migrations"
+        );
         sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
             .bind(PG_SCHEMA_VERSION - 1)
             .execute(&pool)
@@ -16744,7 +16693,7 @@ mod dual_tests {
     /// （非私有）；`personal:alice` 小写态照旧收口（本人/显式行外不可见）。
     /// 与 sqlite.rs 白盒版 + 内存版 `ScopeView` 三面同判。
     #[tokio::test]
-    async fn pg_list_memories_visible_mixed_case_scope_is_not_personal() {
+    async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
         let Some(case) = pg_only().await else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，混合大小写用例跳过");
             return;
@@ -16764,7 +16713,18 @@ mod dual_tests {
 
         let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
         let vis = s
-            .list_memories_visible(None, None, None, None, None, &view, 10, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&view),
+                None,
+                false,
+                10,
+                0,
+            )
             .await
             .unwrap();
         let got: Vec<&str> = vis.iter().map(|m| m.scope.as_str()).collect();
@@ -16792,7 +16752,18 @@ mod dual_tests {
         // 对照：小写态本人可见（alice 视角，无 ACL 行）
         let alice = crate::backend::ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
         let a_vis = s
-            .list_memories_visible(None, None, None, None, None, &alice, 10, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&alice),
+                None,
+                false,
+                10,
+                0,
+            )
             .await
             .unwrap();
         assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
@@ -17179,7 +17150,7 @@ mod dual_tests {
                 .await
                 .unwrap();
             s.truncate_for_test().await.expect("truncate PG 测试表");
-            s.upsert_transcript(&nt("s-heal", "自愈前的会话"))
+            s.upsert_transcript_tristate_timed(&nt("s-heal", "自愈前的会话"), None)
                 .await
                 .unwrap();
             // 拆 v22 增量但**不动版本账**（已记账残态——自愈面）

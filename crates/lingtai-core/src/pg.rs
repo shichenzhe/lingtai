@@ -221,7 +221,7 @@ mod facade_tests {
 
             // 被替换旧记录
             let first = b
-                .upsert_transcript_tristate(&nt("s-1", "旧分支内容"))
+                .upsert_transcript_tristate_timed(&nt("s-1", "旧分支内容"), None)
                 .await
                 .unwrap();
             let old = first.record.clone();
@@ -321,7 +321,7 @@ mod facade_tests {
                 .await
                 .unwrap();
             let first = b
-                .upsert_transcript_tristate(&nt("s-1", "旧分支内容"))
+                .upsert_transcript_tristate_timed(&nt("s-1", "旧分支内容"), None)
                 .await
                 .unwrap();
             let old = first.record.clone();
@@ -1466,9 +1466,13 @@ mod facade_tests {
                 .unwrap();
             let rec = lt
                 .store
-                .upsert_transcript(&nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             lt.t_index.add(&rec).unwrap();
             // 缺省关：零行为（零漂移铁门）
             assert!(
@@ -1516,9 +1520,13 @@ mod facade_tests {
                 .unwrap();
             let rec = lt
                 .store
-                .upsert_transcript(&nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"))
+                .upsert_transcript_tristate_timed(
+                    &nt_owner("o1", "s-w001", "部署采用了蓝绿发布策略"),
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             lt.t_index.add(&rec).unwrap();
             lt.set_transcript_enabled(true);
             let hits = lt

@@ -5056,17 +5056,21 @@ async fn search_transcript_hits_wire_three_states() {
     ] {
         let rec = lt
             .store
-            .upsert_transcript(&NewTranscript {
-                owner: "default".into(),
-                machine: "mac1".into(),
-                project: "p".into(),
-                session_id: sid.into(),
-                agent: "claude-code".into(),
-                content: content.into(),
-                untrusted: false,
-            })
+            .upsert_transcript_tristate_timed(
+                &NewTranscript {
+                    owner: "default".into(),
+                    machine: "mac1".into(),
+                    project: "p".into(),
+                    session_id: sid.into(),
+                    agent: "claude-code".into(),
+                    content: content.into(),
+                    untrusted: false,
+                },
+                None,
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .record;
         lt.t_index.add(&rec).unwrap();
     }
 

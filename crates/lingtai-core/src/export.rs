@@ -275,7 +275,7 @@ mod tests {
             ("s-trusted", false, "可信会话"),
             ("s-untrusted", true, "不可信会话"),
         ] {
-            crate::backend::StoreBackend::upsert_transcript(
+            crate::backend::StoreBackend::upsert_transcript_tristate_timed(
                 &store,
                 &crate::model::NewTranscript {
                     owner: "default".into(),
@@ -286,6 +286,7 @@ mod tests {
                     content: content.into(),
                     untrusted,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -310,7 +311,7 @@ mod tests {
     async fn export_all_never_writes_transcripts_dir() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
-        crate::backend::StoreBackend::upsert_transcript(
+        crate::backend::StoreBackend::upsert_transcript_tristate_timed(
             &store,
             &crate::model::NewTranscript {
                 owner: "default".into(),
@@ -321,6 +322,7 @@ mod tests {
                 content: "原始对话".into(),
                 untrusted: false,
             },
+            None,
         )
         .await
         .unwrap();
@@ -351,18 +353,22 @@ mod tests {
     async fn export_transcripts_produces_owner_tree() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
-        let a = crate::backend::StoreBackend::upsert_transcript(
+        let a = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
             &store,
             &nt("alice", "s1", "alice 的会话原文"),
+            None,
         )
         .await
-        .unwrap();
-        let b = crate::backend::StoreBackend::upsert_transcript(
+        .unwrap()
+        .record;
+        let b = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
             &store,
             &nt("bob", "s2", "bob 的会话原文"),
+            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .record;
 
         let out = tempfile::tempdir().unwrap();
         let n = export_transcripts_at(&store, out.path(), 24_000).await;
@@ -403,9 +409,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
         let long = "字".repeat(300);
-        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long))
-            .await
-            .unwrap();
+        let a = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
+            &store,
+            &nt("alice", "s1", &long),
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
 
         let out = tempfile::tempdir().unwrap();
         export_transcripts_at(&store, out.path(), 100).await;
@@ -429,9 +440,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
         let long = "x".repeat(30_000);
-        let a = crate::backend::StoreBackend::upsert_transcript(&store, &nt("alice", "s1", &long))
-            .await
-            .unwrap();
+        let a = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
+            &store,
+            &nt("alice", "s1", &long),
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
 
         let out = tempfile::tempdir().unwrap();
         export_transcripts_at(&store, out.path(), 0).await;
@@ -453,15 +469,21 @@ mod tests {
     async fn export_transcripts_owner_path_guard() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
-        crate::backend::StoreBackend::upsert_transcript(&store, &nt("a/b", "s1", "危险 owner"))
-            .await
-            .unwrap();
-        let ok = crate::backend::StoreBackend::upsert_transcript(
+        crate::backend::StoreBackend::upsert_transcript_tristate_timed(
             &store,
-            &nt("alice", "s2", "正常 owner"),
+            &nt("a/b", "s1", "危险 owner"),
+            None,
         )
         .await
         .unwrap();
+        let ok = crate::backend::StoreBackend::upsert_transcript_tristate_timed(
+            &store,
+            &nt("alice", "s2", "正常 owner"),
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
 
         let out = tempfile::tempdir().unwrap();
         let n = export_transcripts_at(&store, out.path(), 24_000).await;

@@ -1439,7 +1439,7 @@ async fn list_memories(
         }
     }
     // M9-T3：带 scope= 按该 scope 精确判 reader；无 scope 跨库列表 =
-    // 已认证门 + 行级可见谓词（M10-TA1，见下方 list_memories_visible 分流）。
+    // 已认证门 + 行级可见谓词（M10-TA1，见下方 list_memories_ranged 传 view 分流）。
     // M11（R-M11-2）：scope 可带尾星前缀——纯星 400；reader 门按星剥离
     // 后的基 scope 判（前缀只扩候选，行级谓词照逐行判，两层正交）。
     let scope_sel = match p.scope.as_deref().map(ScopeSel::parse) {

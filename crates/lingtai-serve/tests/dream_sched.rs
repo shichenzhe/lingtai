@@ -42,17 +42,21 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
 
 async fn upsert_transcript(lt: &Lingtai) -> String {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: "lingtai".into(),
-            session_id: "s-1".into(),
-            agent: "claude-code".into(),
-            content: "会话流水演示".into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: "s-1".into(),
+                agent: "claude-code".into(),
+                content: "会话流水演示".into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap()
+        .record
         .id
 }
 
@@ -336,17 +340,21 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
     for (session, content) in [("s-1", "会话一"), ("s-2", "会话二")] {
         t_ids.push(
             lt.store
-                .upsert_transcript(&NewTranscript {
-                    owner: "default".into(),
-                    machine: "mac-1".into(),
-                    project: "lingtai".into(),
-                    session_id: session.into(),
-                    agent: "claude-code".into(),
-                    content: content.into(),
-                    untrusted: false,
-                })
+                .upsert_transcript_tristate_timed(
+                    &NewTranscript {
+                        owner: "default".into(),
+                        machine: "mac-1".into(),
+                        project: "lingtai".into(),
+                        session_id: session.into(),
+                        agent: "claude-code".into(),
+                        content: content.into(),
+                        untrusted: false,
+                    },
+                    None,
+                )
                 .await
                 .unwrap()
+                .record
                 .id,
         );
     }

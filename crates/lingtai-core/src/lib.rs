@@ -1127,7 +1127,7 @@ impl Lingtai {
     /// 零命中不落事件）。返回本次实际失效条数。
     ///
     /// **不含 Rewrite 判定与开关**：三态由
-    /// [`crate::backend::StoreBackend::upsert_transcript_tristate`] 返回，
+    /// [`crate::backend::StoreBackend::upsert_transcript_tristate_timed`] 返回，
     /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture /
     /// MCP mem_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
     ///
@@ -1222,7 +1222,7 @@ impl Lingtai {
     }
 
     /// M14（spec §12.10-1/2，Task B 接线）：**capture 写入面的 transcript
-    /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate`]）
+    /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate_timed`]）
     /// 加 Rewrite 软失效联动（开关开时
     /// [`Self::invalidate_transcript_memories`]）。REST `/api/capture` 与
     /// MCP `mem_capture`（DirectBackend 直连）同经此方法，两面行为一致
@@ -4929,17 +4929,21 @@ mod hybrid_tests {
     ) -> TranscriptRecord {
         let rec = lt
             .store
-            .upsert_transcript(&NewTranscript {
-                owner: owner.into(),
-                machine: "mac1".into(),
-                project: "p".into(),
-                session_id: session_id.into(),
-                agent: "claude-code".into(),
-                content: content.into(),
-                untrusted: false,
-            })
+            .upsert_transcript_tristate_timed(
+                &NewTranscript {
+                    owner: owner.into(),
+                    machine: "mac1".into(),
+                    project: "p".into(),
+                    session_id: session_id.into(),
+                    agent: "claude-code".into(),
+                    content: content.into(),
+                    untrusted: false,
+                },
+                None,
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .record;
         lt.t_index.add(&rec).unwrap();
         rec
     }
@@ -5609,17 +5613,21 @@ mod hybrid_tests {
             // M35：语料带 lt:t: 指针 + transcript 行在库（回溯可达）
             let row = lt
                 .store
-                .upsert_transcript(&NewTranscript {
-                    owner: "hjx".into(),
-                    machine: "mac-1".into(),
-                    project: "p".into(),
-                    session_id: format!("s-{i}"),
-                    agent: "claude-code".into(),
-                    content: format!("会话原文 {i}"),
-                    untrusted: false,
-                })
+                .upsert_transcript_tristate_timed(
+                    &NewTranscript {
+                        owner: "hjx".into(),
+                        machine: "mac-1".into(),
+                        project: "p".into(),
+                        session_id: format!("s-{i}"),
+                        agent: "claude-code".into(),
+                        content: format!("会话原文 {i}"),
+                        untrusted: false,
+                    },
+                    None,
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .record;
             let pointer = format!(
                 "lt:t:mac-1:s-{i}:{}",
                 crate::tpointer::content_hash16(&row.content)
@@ -5792,17 +5800,21 @@ mod hybrid_tests {
         let (lt, mem, server, _dir) = rerank_scaffold(vec![pointer], "personal:hjx").await;
         let row = lt
             .store
-            .upsert_transcript(&NewTranscript {
-                owner: "hjx".into(),
-                machine: "mac-1".into(),
-                project: "p".into(),
-                session_id: "s-1".into(),
-                agent: "claude-code".into(),
-                content: content.into(),
-                untrusted: false,
-            })
+            .upsert_transcript_tristate_timed(
+                &NewTranscript {
+                    owner: "hjx".into(),
+                    machine: "mac-1".into(),
+                    project: "p".into(),
+                    session_id: "s-1".into(),
+                    agent: "claude-code".into(),
+                    content: content.into(),
+                    untrusted: false,
+                },
+                None,
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .record;
         let at_face = crate::tpointer::rfc3339_date_face(&row.at)
             .unwrap()
             .to_string();
@@ -9013,33 +9025,6 @@ mod hybrid_tests {
             )
             .await
         }
-        async fn list_memories_visible(
-            &self,
-            type_: Option<&[MemoryType]>,
-            status: Option<&MemoryStatus>,
-            scope: Option<&[String]>,
-            not_type: Option<&[MemoryType]>,
-            not_scope: Option<&[String]>,
-            view: &crate::backend::ScopeView,
-            limit: u32,
-            offset: u32,
-        ) -> anyhow::Result<Vec<Memory>> {
-            if self.fail_list.load(std::sync::atomic::Ordering::Relaxed) {
-                anyhow::bail!("list_memories injected failure (reweight metadata path)");
-            }
-            crate::backend::StoreBackend::list_memories_visible(
-                self.inner.as_ref(),
-                type_,
-                status,
-                scope,
-                not_type,
-                not_scope,
-                view,
-                limit,
-                offset,
-            )
-            .await
-        }
         // M13：trait 扩口（编译期强制补齐）——转发即可，时间语义由内层
         // sqlite 后端承担（本 mock 只注入 touch/list 两类失败）
         async fn list_memories_ranged(
@@ -9161,16 +9146,19 @@ mod hybrid_tests {
             )
             .await
         }
-        async fn upsert_transcript(&self, t: &NewTranscript) -> anyhow::Result<TranscriptRecord> {
-            crate::backend::StoreBackend::upsert_transcript(self.inner.as_ref(), t).await
-        }
         // M14：trait 扩口（编译期强制补齐）——转发即可，三态判定与目标
         // 查询由内层后端承担（本 mock 只注入 touch/list 两类失败）
-        async fn upsert_transcript_tristate(
+        async fn upsert_transcript_tristate_timed(
             &self,
             t: &NewTranscript,
+            at: Option<&str>,
         ) -> anyhow::Result<crate::backend::TranscriptUpsert> {
-            crate::backend::StoreBackend::upsert_transcript_tristate(self.inner.as_ref(), t).await
+            crate::backend::StoreBackend::upsert_transcript_tristate_timed(
+                self.inner.as_ref(),
+                t,
+                at,
+            )
+            .await
         }
         async fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>> {
             crate::backend::StoreBackend::memories_by_source_prefix(self.inner.as_ref(), prefix)
@@ -9233,20 +9221,6 @@ mod hybrid_tests {
         }
         async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
             crate::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
-        }
-        async fn purge_expired_transcripts(
-            &self,
-            retention_days: u32,
-            batch: u32,
-            now_rfc3339: &str,
-        ) -> anyhow::Result<u64> {
-            crate::backend::StoreBackend::purge_expired_transcripts(
-                self.inner.as_ref(),
-                retention_days,
-                batch,
-                now_rfc3339,
-            )
-            .await
         }
         // M91 T6：trait 扩口（编译期强制补齐）——转发即可（毒针面只覆盖
         // touch/list）
@@ -9532,9 +9506,6 @@ mod hybrid_tests {
         async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64> {
             crate::backend::StoreBackend::revoke_token(self.inner.as_ref(), username, id).await
         }
-        async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
-            crate::backend::StoreBackend::revoke_all_tokens(self.inner.as_ref(), username).await
-        }
         async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool> {
             crate::backend::StoreBackend::set_user_admin(self.inner.as_ref(), username, is_admin)
                 .await
@@ -9556,12 +9527,6 @@ mod hybrid_tests {
         async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
             crate::backend::StoreBackend::set_user_disabled(self.inner.as_ref(), username, disabled)
                 .await
-        }
-        async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
-            crate::backend::StoreBackend::delete_user_cascade(self.inner.as_ref(), username).await
-        }
-        async fn count_admin_users(&self) -> anyhow::Result<u64> {
-            crate::backend::StoreBackend::count_admin_users(self.inner.as_ref()).await
         }
         async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
             crate::backend::StoreBackend::disable_user_guard_last_admin(
@@ -9674,9 +9639,6 @@ mod hybrid_tests {
             edges: &[crate::backend::NewEdge],
         ) -> anyhow::Result<()> {
             crate::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges).await
-        }
-        async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
-            crate::backend::StoreBackend::delete_edges_touching(self.inner.as_ref(), id).await
         }
         // M46：trait 扩口（编译期强制补齐）——转发即可，实体图谱语义由
         // 内层 sqlite 后端承担

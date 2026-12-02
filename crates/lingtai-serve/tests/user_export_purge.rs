@@ -128,17 +128,21 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
 async fn seed_transcript(lt: &Lingtai, owner: &str, session_id: &str, content: &str) -> String {
     let t = lt
         .store
-        .upsert_transcript(&NewTranscript {
-            owner: owner.into(),
-            machine: "m56-box".into(),
-            project: "lingtai".into(),
-            session_id: session_id.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: owner.into(),
+                machine: "m56-box".into(),
+                project: "lingtai".into(),
+                session_id: session_id.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .record;
     t.id
 }
 

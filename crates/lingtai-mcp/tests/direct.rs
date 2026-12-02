@@ -700,7 +700,7 @@ fn set_transcript_at(data_dir: &Path, id: &str, at: &str) {
 }
 
 /// M83（R-M83-6）tombstone 占位：mem_capture 落 transcript（at 设远过去，
-/// 手法照 M83 core 用例）→ `purge_expired_transcripts` 触发清理 →
+/// 手法照 M83 core 用例）→ `purge_expired_transcripts_ids` 触发清理 →
 /// mem_source 两代指针双分支（旧格式行 id 回表 Exact 分支 + 新格式哈希
 /// 不等 Changed 分支——清后内容空、哈希必不等）均回 status=purged 占位：
 /// note 含「已过保留期」与清理时刻、无原文内容（指针链不断——与
@@ -731,9 +731,10 @@ async fn mem_source_direct_returns_purged_placeholder() {
     let now = "2026-11-28T12:00:00.000000000Z";
     let n = lt
         .store
-        .purge_expired_transcripts(30, 100, now)
+        .purge_expired_transcripts_ids(30, 100, now)
         .await
-        .unwrap();
+        .unwrap()
+        .len();
     assert_eq!(n, 1, "恰清目标行（供体未到期）——purge 真触发");
     // 行级证据：tombstone 在场（content 清空 + purged_at 落清理时刻）
     let purged_row = lt.store.get_transcript(&row.id).await.unwrap().unwrap();
@@ -1196,30 +1197,6 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn list_memories_visible(
-        &self,
-        type_: Option<&[lingtai_core::model::MemoryType]>,
-        status: Option<&lingtai_core::model::MemoryStatus>,
-        scope: Option<&[String]>,
-        not_type: Option<&[lingtai_core::model::MemoryType]>,
-        not_scope: Option<&[String]>,
-        view: &lingtai_core::backend::ScopeView,
-        limit: u32,
-        offset: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::list_memories_visible(
-            self.inner.as_ref(),
-            type_,
-            status,
-            scope,
-            not_type,
-            not_scope,
-            view,
-            limit,
-            offset,
-        )
-        .await
-    }
     async fn list_memories_ranged(
         &self,
         type_: Option<&[lingtai_core::model::MemoryType]>,
@@ -1313,18 +1290,17 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn upsert_transcript(
+    async fn upsert_transcript_tristate_timed(
         &self,
         t: &lingtai_core::model::NewTranscript,
-    ) -> anyhow::Result<lingtai_core::model::TranscriptRecord> {
-        lingtai_core::backend::StoreBackend::upsert_transcript(self.inner.as_ref(), t).await
-    }
-    async fn upsert_transcript_tristate(
-        &self,
-        t: &lingtai_core::model::NewTranscript,
+        at: Option<&str>,
     ) -> anyhow::Result<lingtai_core::backend::TranscriptUpsert> {
-        lingtai_core::backend::StoreBackend::upsert_transcript_tristate(self.inner.as_ref(), t)
-            .await
+        lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+            self.inner.as_ref(),
+            t,
+            at,
+        )
+        .await
     }
     async fn get_transcript(
         &self,
@@ -1393,20 +1369,6 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
         lingtai_core::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
-    }
-    async fn purge_expired_transcripts(
-        &self,
-        retention_days: u32,
-        batch: u32,
-        now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::purge_expired_transcripts(
-            self.inner.as_ref(),
-            retention_days,
-            batch,
-            now_rfc3339,
-        )
-        .await
     }
     // M91 T6：trait 扩口（编译期强制补齐）——转发即可
     async fn purge_expired_transcripts_ids(
@@ -1847,9 +1809,6 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64> {
         lingtai_core::backend::StoreBackend::revoke_token(self.inner.as_ref(), username, id).await
     }
-    async fn revoke_all_tokens(&self, username: &str) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::revoke_all_tokens(self.inner.as_ref(), username).await
-    }
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool> {
         lingtai_core::backend::StoreBackend::set_user_admin(self.inner.as_ref(), username, is_admin)
             .await
@@ -1875,13 +1834,6 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
             disabled,
         )
         .await
-    }
-    async fn delete_user_cascade(&self, username: &str) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::delete_user_cascade(self.inner.as_ref(), username)
-            .await
-    }
-    async fn count_admin_users(&self) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::count_admin_users(self.inner.as_ref()).await
     }
     async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
         lingtai_core::backend::StoreBackend::disable_user_guard_last_admin(
@@ -1910,9 +1862,6 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         edges: &[lingtai_core::backend::NewEdge],
     ) -> anyhow::Result<()> {
         lingtai_core::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges).await
-    }
-    async fn delete_edges_touching(&self, id: &str) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::delete_edges_touching(self.inner.as_ref(), id).await
     }
     // M46：trait 扩口（编译期强制补齐）——转发即可
     async fn upsert_entity(
@@ -3284,17 +3233,21 @@ async fn ingest_segment(
 ) -> lingtai_core::model::TranscriptRecord {
     let rec = lt
         .store
-        .upsert_transcript(&lingtai_core::model::NewTranscript {
-            owner: owner.into(),
-            machine: "mac1".into(),
-            project: "p".into(),
-            session_id: session_id.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &lingtai_core::model::NewTranscript {
+                owner: owner.into(),
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: session_id.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .record;
     lt.t_index.add(&rec).unwrap();
     rec
 }

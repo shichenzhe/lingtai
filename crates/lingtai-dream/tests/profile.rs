@@ -588,15 +588,18 @@ async fn profile_dual_owner_each_distills_own_library() {
             .unwrap();
     }
     lt.store
-        .upsert_transcript(&lingtai_core::model::NewTranscript {
-            owner: "default".into(),
-            machine: "mac-1".into(),
-            project: "p".into(),
-            session_id: "s-d".into(),
-            agent: "claude-code".into(),
-            content: "default 的会话。".into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &lingtai_core::model::NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "p".into(),
+                session_id: "s-d".into(),
+                agent: "claude-code".into(),
+                content: "default 的会话。".into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap();
     // bob 库素材（无 transcripts——memories 持有者路径独立成 owner）

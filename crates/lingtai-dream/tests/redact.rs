@@ -48,15 +48,18 @@ async fn last_chat_user(server: &MockServer) -> String {
 
 async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) {
     lt.store
-        .upsert_transcript(&NewTranscript {
-            owner: "default".into(),
-            machine: "mac1".into(),
-            project: "p".into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
         .unwrap();
 }
@@ -205,7 +208,12 @@ async fn audit_redacts_memory_and_transcript_input() {
         ),
         untrusted: false,
     };
-    let tr = lt.store.upsert_transcript(&t).await.unwrap();
+    let tr = lt
+        .store
+        .upsert_transcript_tristate_timed(&t, None)
+        .await
+        .unwrap()
+        .record;
     // sources 换成 transcript 指针
     let updated = lingtai_core::model::NewMemory {
         type_: MemoryType::Episodic,
@@ -259,7 +267,12 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
             content: "内容".into(),
             untrusted: false,
         };
-        let tr = lt.store.upsert_transcript(&t).await.unwrap();
+        let tr = lt
+            .store
+            .upsert_transcript_tristate_timed(&t, None)
+            .await
+            .unwrap()
+            .record;
         let m = lingtai_core::model::NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
@@ -419,7 +432,12 @@ async fn upgrade_redacts_proposal_title() {
             content: "内容".into(),
             untrusted: false,
         };
-        let tr = lt.store.upsert_transcript(&t).await.unwrap();
+        let tr = lt
+            .store
+            .upsert_transcript_tristate_timed(&t, None)
+            .await
+            .unwrap()
+            .record;
         let m = lingtai_core::model::NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
@@ -483,7 +501,12 @@ async fn audit_redacts_correction_in_new_entry_body() {
         content: "流水内容：部署完成，配置无误。".into(),
         untrusted: false,
     };
-    let tr = lt.store.upsert_transcript(&t).await.unwrap();
+    let tr = lt
+        .store
+        .upsert_transcript_tristate_timed(&t, None)
+        .await
+        .unwrap()
+        .record;
     let m = lingtai_core::model::NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),

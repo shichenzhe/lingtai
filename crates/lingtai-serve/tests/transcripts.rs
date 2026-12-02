@@ -64,17 +64,21 @@ async fn upsert_owner(
 ) -> TranscriptRecord {
     let row = lt
         .store
-        .upsert_transcript(&NewTranscript {
-            owner: owner.into(),
-            machine: machine.into(),
-            project: "lingtai".into(),
-            session_id: session.into(),
-            agent: "claude-code".into(),
-            content: content.into(),
-            untrusted: false,
-        })
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: owner.into(),
+                machine: machine.into(),
+                project: "lingtai".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .record;
     std::thread::sleep(Duration::from_millis(3));
     row
 }
