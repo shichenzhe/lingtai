@@ -75,12 +75,32 @@ cargo fmt --all -- --check \
 cargo clippy --workspace --all-targets -- -D warnings \
   || { echo "FAIL(0 工具链门禁): clippy 存在告警（清零后重试）"; exit 1; }
 
-# 骨架函数（free_port/wait_http）上收 scripts/lib.sh（R-SCRPT-1 库化
-# 去重，2026-11-25：本地实现删除，行为面等价）。本脚本 wait_http 沿用
-# 原 100 次（20s）口径——PG 段含建库迁移余量；经 WAIT_HTTP_TRIES 设定，
-# 调用点零改动。超时文案由次数推导（「20s」）——非断言面。
-source scripts/lib.sh
-WAIT_HTTP_TRIES=100
+# 随机空闲端口（20 次 × 25000-44999 随机探测；连接被拒 rc=7 即空闲）
+free_port() {
+  local p rc
+  for _ in $(seq 20); do
+    p=$((RANDOM % 20000 + 25000))
+    set +e
+    curl -s -o /dev/null --connect-timeout 1 --max-time 2 "http://127.0.0.1:$p/"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 7 ]; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+# 轮询 URL 至就绪（$1=URL $2=日志文件；超时打印尾部）。缺省 100 次×0.2s
+# （PG 段含建库迁移余量）。
+wait_http() {
+  local i t=${WAIT_HTTP_TRIES:-100}
+  for i in $(seq "$t"); do
+    curl -s -o /dev/null --connect-timeout 1 "$1" && return 0
+    sleep 0.2
+  done
+  echo "（$1 $((t / 5))s 内未就绪；日志尾部：）" >&2
+  tail -5 "$2" >&2 2>/dev/null || true
+  return 1
+}
 
 cargo build -q -p lingtai-cli
 
