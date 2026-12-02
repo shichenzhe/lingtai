@@ -47,7 +47,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 
 ### 2.1 The Five Layers at a Glance
 
-- **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store` (batch 2; `lingtai-core` keeps path shims): the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
+- **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store` (batch 2; `lingtai-core` keeps path shims): the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. Since batch 3 the two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its nine methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms; row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery / prospective due scan). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
 - **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
 - **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eleven-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). M95 adds the MCP **skills supply face** alongside the tool surface — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
@@ -70,13 +70,20 @@ lingtai/
 │   │                    #   narrow repository views (views.rs; consumers go
 │   │                    #   through the views, never the whole Store)
 │   │   ├── backend.rs   #   StoreBackend async trait (23+ methods) + TimeRange/ScopeSel/Role
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool; PRAGMA user_version migration
-│   │   │                #   ledger (v1..v25)
+│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool; PRAGMA user_version
+│   │   │                #   two-phase migration (batch 3 fold: v0 = DDL + full
+│   │   │                #   init sequence / current-version structural self-heal /
+│   │   │                #   intermediates refused — PG-aligned)
 │   │   ├── pg.rs        #   sqlx (no macros); schema_migrations ledger; pgvector HNSW
 │   │   │                #   + pg_search BM25 (pdb.jieba / pre-tokenized array queries /
 │   │   │                #   TopK push-down + Rust tiebreak; tantivy escape hatch forked
 │   │   │                #   in the same file)
 │   │   │                #   + session advisory lock single-writer guard + periodic probe
+│   │   ├── query_ir.rs  #   dialect IR (batch 3): Dialect (Sqlite/Pg) + MemQuery +
+│   │   │                #   build_memories_where — the list_memories WHERE clause is
+│   │   │                #   built once here, both backends consume it
+│   │   ├── purge_ir.rs  #   purge cascade IR (batch 3): one FK-ordered shared table
+│   │   │                #   list + per-table DELETE text; both backends loop it
 │   │   └── tpointer_store.rs  # display-semantics pointer resolver (couples
 │   │   │                #   StoreBackend; the pure parsing primitives live in
 │   │   │                #   lingtai-types::pointer)
@@ -155,7 +162,12 @@ lingtai/
 > (batch 1) — the model/query/pointer primitives moved there, with lingtai-core keeping
 > path-compatible re-export shims. `lingtai-store` has landed (batch 2: backend/sqlite/pg
 > moved in + the `Store` facade with 13 narrow repository views + the trait contract shed
-> 8 orphan methods with zero production callers). The tree above is the transitional
+> 8 orphan methods with zero production callers), and its second wave landed in batch 3 —
+> the dialect IR (`query_ir.rs`: single-sourced WHERE construction), the `v_scope_visible`
+> four-channel visibility view (the inline predicate template exits Rust; view ≡ template,
+> equivalence-locked by dual_tests), the shared purge cascade list (`purge_ir.rs`), the
+> SQLite migration fold to the two-phase shape (PG-aligned), and CoreError::Db(String)
+> driver decoupling (lingtai-types carries no DB driver). The tree above is the transitional
 > shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
@@ -312,6 +324,11 @@ users (                           -- v8: user accounts (token storage moved to u
   username TEXT PRIMARY KEY,      -- whitelist ^[a-z0-9][a-z0-9_-]{0,31}$ (API write face enforced)
   is_admin BOOLEAN NOT NULL,      -- global super-admin (bypasses every scope ACL; PATCH
                                   --   /api/users/{u} can flip - the last super-admin is locked)
+  display_name TEXT,              -- v24 Web UI user-profile column (NULL = unfilled); the v8
+                                  --   CREATE already carries both - fresh databases reach the
+                                  --   final shape directly, the v16 rebuild swallowed them and
+                                  --   v24 claws them back (migration ledger §3.2)
+  email TEXT,                     -- v24 same face (NULL = unfilled)
   created_at TEXT NOT NULL,
   disabled_at TEXT                -- soft disable (non-null = authentication fails; the row
                                   --   stays and can be re-enabled - disabling invalidates
@@ -474,7 +491,7 @@ conflicts (                       -- v22: the conflict adjudication queue
 
 SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations).
 
-**Migration-chain truncation (2026-12-02, pre-release ruling)** — the project has never shipped a release, so there are no external legacy libraries to keep compatible. The PG side's 27-step historical chain (v2-v26) is abolished: a fresh database goes through a **single-step full baseline** (all tables in final shape → column normalization via idempotent `ADD COLUMN IF NOT EXISTS` → all indexes, recorded as one `SCHEMA_VERSION` ledger row); the SQLite side keeps its DDL + idempotent initialization sequence (its per-step idempotency is locked by the test suite), semantically closed the same way. Self-heal segments no longer touch the version ledger (structure repair is an ops surface, decoupled from migration history). A database at any intermediate version is refused by the minimum-version gate below rather than upgraded.
+**Migration-chain truncation (2026-12-02, pre-release ruling)** — the project has never shipped a release, so there are no external legacy libraries to keep compatible. The PG side's 27-step historical chain (v2-v26) is abolished: a fresh database goes through a **single-step full baseline** (all tables in final shape → column normalization via idempotent `ADD COLUMN IF NOT EXISTS` → all indexes, recorded as one `SCHEMA_VERSION` ledger row). The SQLite side is folded to the **same two-phase shape** (batch 3): after two refusal guards only two states remain reachable — `user_version = 0` (fresh) runs the shared DDL full shape plus the idempotent initialization sequence in one pass (the historical per-step `version < N` gates are dead doors on that path and were deleted in the fold; each step's semantics live on in its `MIGRATE_vN` doc comment), and `user_version = SQLITE_SCHEMA_VERSION` (current) takes structural self-heal. Self-heal segments no longer touch the version ledger (structure repair is an ops surface, decoupled from migration history). A database at any intermediate version is refused by the minimum-version gate below rather than upgraded.
 
 **Self-healing doctrine** — at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered):
 
@@ -487,6 +504,7 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 - v17→v18: a library upgrades in place imperceptibly; a probe-missing v18 entity_aliases table self-heals by replaying the CREATE (single idempotent statement, both backends — the alias mappings themselves are not recovered: the entity watermark is already past, so rows re-accumulate only from newly extracted memories).
 - v9 pg_search mode: a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed).
 - v10: the column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state).
+- v_scope_visible (batch 3): a probe-missing visibility view on either engine is (re)created idempotently at connect — no version-ledger bump (the view is structure, not migration history; the four-channel semantics and the equivalence lock live in §4.7).
 
 Version guards are two-directional: `user_version > SCHEMA_VERSION` (a newer library) refuses to open, and `0 < user_version < SCHEMA_VERSION` (a historical intermediate library) is likewise refused after the 2026-12-02 truncation — neither direction ever silently rewrites the ledger.
 
@@ -610,7 +628,7 @@ The wire flow in one sentence (carried by the gate-chain figure above): an unaut
 
 ### 4.7 Row-Level Filter Predicate (cross-ledger read gating)
 
-List/search inject at the SQL layer (identical shape on both backends; subtree matching uses **substr byte-exact equality**, not LIKE — `_` is a single-character LIKE wildcard and whitelist-legal (`a_b`), so `LIKE 'team:foo_bar:%'` would over-match the `team:fooXbar` subtree; substr equality is byte-exact and wildcard semantics never apply):
+List paths inject visibility at the SQL layer through the **`v_scope_visible` database view** (batch 3; created and self-healed on both engines, identical channel semantics). The view enumerates the full set of `(owner, scope)` pairs "viewer `owner` may see a row in `scope`"; the query-side clause is `scope IN (SELECT scope FROM v_scope_visible v WHERE v.owner = :u OR v.owner IS NULL)` — a single bind parameter `u` (the old second parameter `p = personal:<me>` is derived inside the view by channel (1)'s colon truncation; the NULL-sentinel rows are the tier channel's owner-independent visibility). Neither engine parameterizes views, which is why the owner parameter stays on the query side. The inline SQL below is the **semantic reference** — the frozen template the `v_scope_visible_view_matches_inline_template` dual_tests lock proves equivalent to the view on the same library and data (view ≡ template, drift-proof). Subtree matching uses **substr byte-exact equality**, not LIKE — `_` is a single-character LIKE wildcard and whitelist-legal (`a_b`), so `LIKE 'team:foo_bar:%'` would over-match the `team:fooXbar` subtree; substr equality is byte-exact and wildcard semantics never apply:
 
 ```sql
 (scope = :personal_me                                            -- (1) personal exact/subtree (third segment follows the owner)
@@ -632,9 +650,9 @@ List/search inject at the SQL layer (identical shape on both backends; subtree m
 Key points:
 
 - The super-admin skips; no-auth mode skips (= status quo, everything visible).
-- The four-channel decision tree follows the SQL comments' order: personal first-segment → explicit ACL row (**row > tier**) → member root ∪ colon-subtree → non-personal fallback (private-root set invisible, internal = the status quo).
+- The four-channel decision tree follows the SQL comments' order: personal first-segment → explicit ACL row (**row > tier**) → member root ∪ colon-subtree → non-personal fallback (private-root set invisible, internal = the status quo). The view materializes the same four channels as rows (the tier channel as NULL-sentinel owner rows); list WHERE construction itself is single-sourced in the dialect IR (`build_memories_where`, §2.1 L0).
 - Isolation is expressed as **invisible (empty set), not 403** (403 lives only on write faces and the management surface).
-- Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion (`ScopeView::is_visible` is the isomorphic decision tree; the SQL/in-memory two expressions × sqlite/pg two backends are locked four-way equivalent by parameterized tests).
+- Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion (`ScopeView::is_visible` is the isomorphic decision tree; the view/in-memory two expressions × sqlite/pg two backends are locked four-way equivalent by parameterized tests).
 
 **scope prefix syntax.** `?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `mem_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
 
@@ -1124,7 +1142,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 `GET /api/users/{u}/export?format=jsonl|md` (super admin or the user themselves — a normal user is forced to `u == requester`, the owner hard gate; trusted states read by predicate) + `POST /api/users/{u}/purge` (super admin only; scope `memories` default / `full`) form the GDPR/offboarding face.
 
 - Erasure is **layered** (the GDPR-mainstream form):
-  - the personal data body is **physically deleted** (the `personal:<u>` subtree: memories + version chain + vectors + touching edges + the personal entity graph; the full tier adds transcripts + handoffs);
+  - the personal data body is **physically deleted** (the `personal:<u>` subtree: memories + version chain + vectors + touching edges + the personal entity graph; the full tier adds transcripts + handoffs; the explicit cascade table order is single-sourced in `purge_ir.rs` — one FK-dependency-ordered list both backends loop, dialect placeholder differences resolved through the same `Dialect` as §2.1);
   - **shared assets survive** (project/team scopes stay even when user-authored — promoted content is a team asset);
   - the events audit stream is **never deleted, only anonymized** — `actor` and the whitelisted `user.*` payload usernames rewrite to `human:purged:<sha256(username)[..8]>` (same person = same stamp, irreversible, distinguishable).
 - This anonymization UPDATE is **the sole UPDATE face on the append-only events table**, recorded as such in §3.1/§8.1 (GDPR Art.30 makes the processing record an obligation — deleting audit would violate it). Surviving shared-scope version-chain actors are anonymized likewise.

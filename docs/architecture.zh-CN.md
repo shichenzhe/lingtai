@@ -47,7 +47,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 ### 2.1 五层鸟瞰
 
-- **L0——底账（存储）。** 存储抽象现居 `lingtai-store`（批 2；`lingtai-core` 留路径 shim）：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
+- **L0——底账（存储）。** 存储抽象现居 `lingtai-store`（批 2；`lingtai-core` 留路径 shim）：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。批 3 起两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以九个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
 - **L1——服务（`lingtai-serve`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
 - **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、decay 衰减、link 连边、entity 实体抽取、promote 晋升共享。采集适配层从 11 家 Agent 格式加一个 docs 通道喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
 - **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十一件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。M95 在工具面之外增补 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，§6.7），资源订阅通知经 `subscriptions/listen` 点亮。
@@ -70,11 +70,17 @@ lingtai/
 │   │                    #   传递整 Store）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role
 │   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version
-│   │   │                #   迁移账（v1..v25）
+│   │   │                #   两段式迁移（批 3 折叠：v0 = DDL 全形 + 幂等初始化
+│   │   │                #   全序列 / 现役版本结构自愈 / 中间态拒绝——与 PG 对齐）
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（pdb.jieba / 预分词数组查询 /
 │   │   │                #   TopK 下推 + Rust tiebreak；tantivy 逃生舱同文件分叉）
 │   │   │                #   + session advisory lock 单写者守卫 + 周期探活
+│   │   ├── query_ir.rs  #   方言 IR（批 3）：Dialect（Sqlite/Pg）+ MemQuery +
+│   │   │                #   build_memories_where——list_memories 的 WHERE 子句
+│   │   │                #   在此单份构造，两后端共用
+│   │   ├── purge_ir.rs  #   purge 级联 IR（批 3）：FK 依赖序共享表清单 + 逐表
+│   │   │                #   DELETE 文本；两后端循环同一清单
 │   │   └── tpointer_store.rs  # 展示语义指针 resolver（复合 StoreBackend；
 │   │   │                #   纯解析原语在 lingtai-types::pointer）
 │   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面已迁出
@@ -136,7 +142,11 @@ lingtai/
 > **迁移中（crate 重构，2026-12-02 起）**：`lingtai-types` 已落地（批 1）——
 > model/query/pointer 原语迁入该 crate，lingtai-core 保留路径兼容 re-export shim。
 > `lingtai-store` 已落地（批 2：backend/sqlite/pg 迁入 + `Store` 门面 13 窄视图 +
-> 契约清退 8 个零生产调用的孤儿方法）。上图为过渡态拓扑，随批次落地滚动更新。
+> 契约清退 8 个零生产调用的孤儿方法），其第二波随批 3 落地——方言 IR
+> （`query_ir.rs`：WHERE 构造单源）、`v_scope_visible` 四通道可见性视图（内联
+> 谓词模板退出 Rust；视图 ≡ 模板，dual_tests 等价锁）、purge 级联共享清单
+> （`purge_ir.rs`）、SQLite 迁移折叠两段式（与 PG 对齐）、CoreError::Db(String)
+> 驱动解耦（lingtai-types 不带 DB 驱动）。上图为过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 
@@ -286,6 +296,10 @@ users (                           -- v8：用户账号（v16 起 token 存储外
   username TEXT PRIMARY KEY,      -- 白名单 ^[a-z0-9][a-z0-9_-]{0,31}$（API 写入面统一校验）
   is_admin BOOLEAN NOT NULL,      -- 全局超管（旁路一切 scope ACL；PATCH
                                   --   /api/users/{u} 可改——最后超管锁死）
+  display_name TEXT,              -- v24 Web UI 用户档案列（NULL = 未填）；v8 建表已含
+                                  --   两列——新库直达终态，v16 重建吞列后由 v24
+                                  --   链尾兜回（迁移账 §3.2）
+  email TEXT,                     -- v24 同面（NULL = 未填）
   created_at TEXT NOT NULL,
   disabled_at TEXT                -- 软禁用（非空即认证失效；行保留可再启用——
                                   --   禁用用户全部 token 一并失效）
@@ -450,8 +464,9 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - v17→v18：库升级无感推进；v18 entity_aliases 表探针缺失即重放 CREATE 自愈（单条幂等语句，双后端——别名映射本身不恢复：实体水位已过，行只能靠后续新抽取重新积累）。
 - v9 pg_search 形态：`idx_memories_bm25` 缺失即校验重建（BM25 通道硬依赖；tantivy 逃生舱不探测）。
 - v10：owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防「半愈」态）。
+- v_scope_visible（批 3）：任一引擎探针见视图缺失即在 connect 幂等（重）建——不拨版本账（视图是结构，非迁移历史；四通道语义与等价锁见 §4.7）。
 
-**迁移链截断（2026-12-02，未发版裁定）**——项目从未发过版本，不存在需要兼容的外部存量库。PG 侧 27 步历史链（v2-v26）废除：新库走**单步全量基线**（全部表终态建表 → 幂等 `ADD COLUMN IF NOT EXISTS` 列归一 → 全部索引，记账为单行 `SCHEMA_VERSION`）；SQLite 侧保留 DDL 全形 + 幂等初始化序列（逐步幂等性由测试面锁定），语义同样封闭为两态。自愈段不再触碰版本账（结构修复属运维面，与迁移历史解耦）。任何中间版本库由下方最低版本门拒绝，不再升级。
+**迁移链截断（2026-12-02，未发版裁定）**——项目从未发过版本，不存在需要兼容的外部存量库。PG 侧 27 步历史链（v2-v26）废除：新库走**单步全量基线**（全部表终态建表 → 幂等 `ADD COLUMN IF NOT EXISTS` 列归一 → 全部索引，记账为单行 `SCHEMA_VERSION`）。SQLite 侧折叠为**同款两段式**（批 3）：两道拒绝门之后仅剩两态可达——`user_version = 0`（新库）一次跑 DDL 全形 + 幂等初始化全序列（历史上逐步的 `version < N` 门对新库是死门，折叠中删除；各步语义存于对应 `MIGRATE_vN` 文档注），`user_version = SQLITE_SCHEMA_VERSION`（现役）走结构自愈。自愈段不再触碰版本账（结构修复属运维面，与迁移历史解耦）。任何中间版本库由下方最低版本门拒绝，不再升级。
 
 版本守卫双向：`user_version > SCHEMA_VERSION`（更新库）拒绝打开；`0 < user_version < SCHEMA_VERSION`（历史中间态库）自 2026-12-02 截断起同样拒绝——两个方向都绝不静默改写版本账。
 
@@ -575,7 +590,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 
 ### 4.7 行级过滤谓词（跨库读取的统一门禁）
 
-列表/检索在 SQL 层注入下列谓词，两后端同款形态。子树匹配走 **substr 字节序等值**而非 LIKE：`_` 是 LIKE 的单字符通配符，又在白名单中合法（如 `a_b`），`LIKE 'team:foo_bar:%'` 会过匹配 `team:fooXbar` 子树；substr 等值逐字节比较，通配符语义不适用：
+列表路径的可见性在 SQL 层经 **`v_scope_visible` 数据库视图**注入（批 3；两引擎建视图并自愈，通道语义同款）。视图枚举「视角用户 `owner` 可见 `scope` 行」对的全集；查询侧子句 = `scope IN (SELECT scope FROM v_scope_visible v WHERE v.owner = :u OR v.owner IS NULL)`——单绑定参数 `u`（旧第二参数 p=`personal:<me>` 由视图通道①的冒号截断导出；NULL 哨兵行 = 档位通道的 owner 无关可见）。两引擎的视图都不可参数化——owner 参数因此留在查询侧。下方内联 SQL 是**语义参照**——`v_scope_visible_view_matches_inline_template` dual_tests 等价锁在同库同数据上证明视图 ≡ 模板（防漂移）。子树匹配走 **substr 字节序等值**而非 LIKE：`_` 是 LIKE 的单字符通配符，又在白名单中合法（如 `a_b`），`LIKE 'team:foo_bar:%'` 会过匹配 `team:fooXbar` 子树；substr 等值逐字节比较，通配符语义不适用：
 
 ```sql
 (scope = :personal_me                                            -- ① personal 精确/子树（三段归首段）
@@ -597,9 +612,9 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 要点：
 
 - 超管跳过；无鉴权模式跳过（= 现状全可见）。
-- 四通道判定树按 SQL 注释序：personal 首段 → 显式 ACL 行（**行 > 档位**）→ 成员根 ∪ 冒号子树 → 非 personal 兜底（private 根集合不可见，internal = 现状）。
+- 四通道判定树按 SQL 注释序：personal 首段 → 显式 ACL 行（**行 > 档位**）→ 成员根 ∪ 冒号子树 → 非 personal 兜底（private 根集合不可见，internal = 现状）。视图把同样四通道物化为行（档位通道为 NULL 哨兵 owner 行）；list 的 WHERE 构造本身单源在方言 IR（`build_memories_where`，§2.1 L0）。
 - 隔离表达为**不可见（空集）而非 403**（403 只在写 face 与管理面）。
-- hybrid 检索两路（BM25/knn）over-fetch 后在融合前用同语义内存谓词过滤（`ScopeView::is_visible` 与 SQL 版同构判定；SQL/内存两表达 × sqlite/pg 两后端参数化测试锁定四路等价）。
+- hybrid 检索两路（BM25/knn）over-fetch 后在融合前用同语义内存谓词过滤（`ScopeView::is_visible` 与 SQL 版同构判定；视图/内存两表达 × sqlite/pg 两后端参数化测试锁定四路等价）。
 
 **scope 前缀语法。** `?scope=team:eng*` 尾星 = 前缀递归（命中 `team:eng`、`team:engops`...）；无尾星 = 精确等值。空星/纯星 → 400。REST 列表/检索、MCP `mem_search` 的 scope 参数同语法（值内语法，不动 wire）。
 
@@ -1084,7 +1099,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 `GET /api/users/{u}/export?format=jsonl|md`（超管或本人——普通用户强制 `u == 请求者`，owner 硬门同款；信任态按谓词直取）+ `POST /api/users/{u}/purge`（仅超管；scope `memories` 缺省 / `full`）构成 GDPR/离职清理面。
 
 - 抹除是**分层**的（GDPR 通行形态）：
-  - 个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs）；
+  - 个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs；显式级联表序单源在 `purge_ir.rs`——FK 依赖序一份清单两后端循环，方言占位差异经与 §2.1 同一 `Dialect` 消解）；
   - **共享资产不删**（project/team scope 保持——即使源自该用户，晋升后是团队资产）；
   - events 审计流**恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）。
 - 该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**，§3.1/§8.1 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。
