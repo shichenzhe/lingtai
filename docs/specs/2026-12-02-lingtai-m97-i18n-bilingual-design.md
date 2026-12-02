@@ -26,8 +26,8 @@
 1. **Web UI**（JS / HTML 壳 / ui.rs 服务端渲染 / login）与 **CLI 输出**支持中英双语。
 2. 协商机制：Web UI = `lt-lang` cookie → Header 手动切换按钮 → `Accept-Language` 自动检测 → 缺省 zh；CLI = `--lang` 全局 flag → `LT_LANG` env → 缺省 en。
 3. **两面缺省值均等于现状语言**——缺省路径零漂移，现有全部测试（test-all 全绿）与验收脚本不改照绿。
-4. 键集一致性守卫：每张字典 zh/en 两表键集合相等，防漏译/漂移。
-5. 零新依赖：不引入 rust-i18n/fluent/i18next，手写 `t()`。
+4. 键集一致性守卫：每张字典 zh/en 两表键集合相等（或每键双语言字段齐全），防漏译/漂移。
+5. 依赖策略：**JS 侧零新依赖**（手写字典 + `t()`）；**Rust 侧引入 rust-i18n 4**（用户裁定 2026-12-02：字典外置 YAML、`t!` 宏与 fallback 链、编译期嵌入，利于后续维护与多语言扩展）。
 
 ### 非目标（边界）
 
@@ -82,10 +82,19 @@ export function initI18n() { ... }                       // 设 document.documen
   - login.html 静态表单文案按 GET 请求语言渲染（login 壳从纯静态文件改为按语言渲染的模板输出）；POST `/login` 错误回显（auth.rs）同样走 t()。
 - 其余 HTML 壳是空壳（JS 渲染主体），`<html lang>` 与 `<title>` 均由服务端静态 handler 按请求语言替换（Task 面见 §4.3 首条）；zh 缺省路径字节级不变。
 
+### 4.4 Rust 侧字典（rust-i18n）
+
+- rust-i18n 4（2026-12-02 用户裁定引入），`_version: 2` 单文件双语对照格式，按 crate 分域（文案零重叠）：
+  - `lingtai-serve/locales/ui.yml`：ui.rs 渲染段 + login 三面 + 壳页 title；serve 代码里 `i18n!("locales", fallback = "zh")` 初始化，调用形态 `t!("key", locale = lang.as_str())`（**显式 locale 传参**——per-request 语言，不用全局 `set_locale`，避免并发请求互踩）。
+  - `lingtai-cli/locales/cli.yml`：19 子命令输出；入口解析后 `rust_i18n::set_locale(lang.as_str())`（CLI 是进程级单语言，全局态匹配），调用点直接 `t!("key")`。
+- `Lang`/解析器仍在 `lingtai-core` `i18n` 模块——rust-i18n 不做语言协商（cookie/Accept-Language q 值仍自持）。
+- **插值语法差异（易混点）**：rust-i18n 占位符 `%{name}`；JS 侧自研 `t()` 为 `{name}`。并存，各自注明。
+- locale 名统一 `"zh"` / `"en"`（rust-i18n 自带 `zh-CN` → `zh` 区域回退，我们直接用短名不依赖该行为）。
+
 ## 5. CLI 面设计
 
 - 全局 `--lang <zh|en>` flag（clap 定义，所有子命令可用）优先于 `LT_LANG` 环境变量；两者均缺省 → en（= 现状英文输出，零漂移）。
-- `lingtai-cli` 自持输出字典：`en` 表 = 现状文案，`zh` 表新译；19 个子命令的用户可见输出（成功/进度/错误提示）键化过 t()。
+- `lingtai-cli` 自持输出字典（`locales/cli.yml`，见 §4.4）：`en` 表 = 现状文案，`zh` 表新译；19 个子命令的用户可见输出（成功/进度/错误提示）键化过 `t!`。
 - 调试/诊断输出（`RUST_LOG` 日志）不翻——保持英文日志惯例。
 
 ## 6. 测试策略
@@ -94,7 +103,7 @@ export function initI18n() { ... }                       // 设 document.documen
 2. **切换测试新增**：
    - UI：请求带 `lt-lang=en` cookie → 断言英文渲染片段；`Accept-Language: en` 无 cookie 同理；zh 缺省回归已有断言。
    - CLI：`--lang zh` / `LT_LANG=zh` → 断言中文输出；缺省英文回归。
-3. **键集一致性守卫**：Rust 侧测试断言每张字典 zh/en 两表键集合相等；JS 字典沿用「Rust 测试读 `i18n.js` 文本解析键集」的静态前端既有断言惯例。
+3. **键集一致性守卫**：JS 字典两表键集合相等；Rust 侧 `_version: 2` 单文件格式守卫为「每键必有 en/zh 双语言字段齐全」（serde_yaml dev 依赖解析断言）。
 4. golden/contains 断言按缺省 zh 跑不动；英文侧新增样本断言（注意 ui.rs STYLE contains 撞子串教训，断言串避开属性选择器形态污染）。
 
 ## 7. 风险与工作量

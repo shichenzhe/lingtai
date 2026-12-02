@@ -4,7 +4,7 @@
 
 **Goal:** Web UI（17 个 JS + 14 个 HTML 壳 + ui.rs/auth.rs 服务端渲染）与 CLI 输出支持中英双语，缺省语言等于现状（UI=zh、CLI=en）零漂移。
 
-**Architecture:** `lingtai-core` 新 `i18n` 模块提供 `Lang` 归一解析（cookie/Accept-Language q 值）；JS 侧手写 `static/js/i18n.js` 字典 + `t()`（符号键，miss 回落 zh）；serve 侧新 `i18n` 模块持 UI 渲染字典，壳页/登录页在静态 handler 读文件后按语言替换；CLI `--lang`/`LT_LANG` 自持字典。零新依赖。
+**Architecture:** `lingtai-core` 新 `i18n` 模块提供 `Lang` 归一解析（cookie/Accept-Language q 值，rust-i18n 不管协商）；Rust 侧字典走 rust-i18n 4（serve/cli 各自 `locales/*.yml` 双语对照、编译期嵌入，serve 显式 locale 传参、CLI 全局 set_locale）；JS 侧手写 `static/js/i18n.js` 字典 + `t()`（符号键，miss 回落 zh）；壳页/登录页在静态 handler 读文件后按语言替换。
 
 **Tech Stack:** Rust（axum HeaderMap 手动解析、clap 全局 flag）、原生 ES module JS、既有 `static_ui.rs` 文本断言测试惯例。
 
@@ -15,7 +15,7 @@
 - 缺省零漂移：UI 无 cookie/头 → zh（= 现状）；CLI 无 --lang/LT_LANG → en（= 现状）。全部既有测试与验收脚本不改照绿。
 - 一切线上形态小写 `"zh" | "en"`；未知值静默回落缺省不报错。
 - 每张字典 zh/en 两表键集合必须相等（键集守卫测试锁定）。
-- 零新依赖（不引入 rust-i18n/i18next/cookie 提取 crate——cookie 从 `HeaderMap` 手动读）。
+- 依赖策略（2026-12-02 用户裁定）：JS 侧零新依赖；Rust 侧引入 **rust-i18n 4**（serve/cli 各 `rust-i18n = "4"`，字典 `locales/*.yml` `_version: 2` 双语对照、编译期嵌入）。仍不引入 cookie 提取 crate——cookie 从 `HeaderMap` 手动读。rust-i18n 占位符是 `%{name}`（与 JS 侧 `{name}` 不同，勿混）。
 - MCP 与 REST API 错误消息**不动**（spec §2 非目标）；数据面内容不翻。
 - XSS 面不放宽：字典文本是可信常量；`t()` 的 vars 插值一律过 `esc()`（JS）。
 - JS/Rust 源码注释保持中文（仓库语言惯例），键化只针对字符串字面量。
@@ -38,7 +38,7 @@
   - `pub fn parse_pref(s: &str, fallback: Lang) -> Lang`
   - `pub fn negotiate(accept: &str, fallback: Lang) -> Lang`
   - `pub fn resolve_web_lang(cookie_val: Option<&str>, accept: Option<&str>) -> Lang`（缺省 Zh）
-  - `pub fn fill(tpl: &str, vars: &[(&str, &str)]) -> String`
+  - （插值不在此层——Rust 侧由 rust-i18n `t!` 的 `%{name}` 承担，JS 侧由 i18n.js `t()` 的 `{name}` 承担）
 
 - [ ] **Step 1: 写失败测试**（i18n.rs 底部 `#[cfg(test)] mod tests`）
 
@@ -71,12 +71,6 @@ mod tests {
         assert_eq!(resolve_web_lang(None, Some("en;q=0.9,zh")), Lang::En);
         assert_eq!(resolve_web_lang(None, None), Lang::Zh); // 缺省 zh
         assert_eq!(resolve_web_lang(Some("bogus"), None), Lang::Zh); // 未知 cookie 回落
-    }
-
-    #[test]
-    fn fill_vars() {
-        assert_eq!(fill("a {x} b", &[("x", "1")]), "a 1 b");
-        assert_eq!(fill("no vars", &[]), "no vars");
     }
 }
 ```
@@ -170,15 +164,6 @@ pub fn resolve_web_lang(cookie_val: Option<&str>, accept: Option<&str>) -> Lang 
     }
     Lang::Zh
 }
-
-/// `{name}` 占位符插值；未提供的占位符原样保留。
-pub fn fill(tpl: &str, vars: &[(&str, &str)]) -> String {
-    let mut out = tpl.to_string();
-    for (k, v) in vars {
-        out = out.replace(&format!("{{{k}}}"), v);
-    }
-    out
-}
 ```
 
 （注：`negotiate` 中 `parse_pref(tag, fallback)` 的 lang 变量在非 zh*/en* 条目跳过后使用，实现时按编译器警告收敛为直接 `Lang::from_prefix` 逻辑即可——保持「只认 zh*/en*、取最高 q」语义，测试为锚。）
@@ -186,7 +171,7 @@ pub fn fill(tpl: &str, vars: &[(&str, &str)]) -> String {
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-core i18n --lib`
-Expected: PASS（4 tests）
+Expected: PASS（3 tests）
 
 - [ ] **Step 5: Commit**
 
@@ -411,12 +396,12 @@ git add crates/lingtai-serve/static/js/ && git commit -m "feat(ui): M97 页面 J
 ### Task 4: 壳页服务端 lang/title 替换 + ui.rs 渲染键化
 
 **Files:**
-- Create: `crates/lingtai-serve/src/i18n.rs`（serve 侧 UI 字典 + `ui_t`）
-- Modify: `crates/lingtai-serve/src/ui.rs:418`（`app_page` 加 HeaderMap 与语言替换）、`ui.rs` 内嵌中文渲染段（L184/187/251/277/331/718/733/752 等）、`crates/lingtai-serve/src/lib.rs`（`pub mod i18n;` 声明区）
+- Create: `crates/lingtai-serve/locales/ui.yml`（rust-i18n 字典，`_version: 2` 双语对照）
+- Modify: `crates/lingtai-serve/Cargo.toml`（`rust-i18n = "4"` + `[dev-dependencies] serde_yaml`）、`crates/lingtai-serve/src/i18n.rs`（薄封装：i18n! 初始化 + `ui_t` + `header_lang`）、`crates/lingtai-serve/src/ui.rs:418`（`app_page` 加 HeaderMap 与语言替换）、`ui.rs` 内嵌中文渲染段（L184/187/251/277/331/718/733/752 等）、`crates/lingtai-serve/src/lib.rs`（`pub mod i18n;` 声明区）
 
 **Interfaces:**
-- Consumes: Task 1 `resolve_web_lang`/`Lang`/`fill`
-- Produces: `pub(crate) fn ui_t(lang: Lang, key: &str) -> &'static str`（miss 回落 zh 表再回落键本身——便于缺条目不 panic）；`pub(crate) fn header_lang(headers: &HeaderMap) -> Lang`（从 `cookie` + `accept-language` 两头解析，Task 5 复用）
+- Consumes: Task 1 `resolve_web_lang`/`Lang`
+- Produces: `pub(crate) fn ui_t(lang: Lang, key: &str) -> String`（内部 `t!` + fallback，miss 回落 zh 再回落键本身——不 panic）；带插值用 `ui_tf(lang, key, vars: &[(&str, &str)]) -> String`（`%{name}` 占位，vars 手动 replace——rust-i18n `t!` 的具名参数需编译期字面量，动态 vars 场景用此封装）；`pub(crate) fn header_lang(headers: &HeaderMap) -> Lang`（Task 5 复用）
 
 - [ ] **Step 1: 写失败测试**（serve `--lib` 或 ui 相关集成测试文件；app_page 是私有路由，经 `serve()` 测试句柄走 HTTP 断言——沿用 static_ui.rs / entities_graph.rs 既有测试基建）
 
@@ -445,39 +430,50 @@ fn app_page_accept_language_detect() {
 Run: `cargo test -p lingtai-serve --test static_ui app_page_lang`
 Expected: FAIL（lang 恒 zh）
 
-- [ ] **Step 3: 实现 serve/src/i18n.rs**
+- [ ] **Step 3: 实现——Cargo.toml、locales/ui.yml、serve/src/i18n.rs**
+
+Cargo.toml 依赖：`rust-i18n = "4"`；dev-dependencies 加 `serde_yaml = "0.9"`（仅键集守卫测试用）。
+
+`crates/lingtai-serve/locales/ui.yml`（`_version: 2`，每键 en/zh 并列；zh = 现状原文逐字）：
+
+```yaml
+_version: 2
+shell.title.memories:
+  zh: 记忆库 · 灵台
+  en: Memories · LingTai
+shell.title.login:
+  zh: 登录 · 灵台
+  en: Sign in · LingTai
+# …壳页 title 14 条 + ui.rs 渲染段全部条目（执行时逐条枚举）
+# 带插值的条目用 %{name} 占位，如：
+# graph.entity.empty:
+#   zh: 该 scope 暂无实体（dream entity pass 抽取产出）。
+#   en: No entities in this scope yet (produced by the dream entity pass).
+```
+
+`crates/lingtai-serve/src/i18n.rs`（薄封装——调用面只认 `ui_t`/`ui_tf`/`header_lang` 三个名字）：
 
 ```rust
-//! serve 侧 UI 文案字典（M97）：ui.rs 服务端渲染段 + 壳页 title 替换。
-//! 缺条目回落 zh 表再回落键本身（不 panic）；键集守卫测试在本文件底部。
+//! serve 侧 UI 文案（M97）：rust-i18n 承字典（locales/ui.yml 编译期嵌入），
+//! 本模块只做语言协商 + 薄封装。per-request 语言 → 恒显式 locale 传参，
+//! 不用全局 set_locale（并发请求互踩）。
 use lingtai_core::i18n::Lang;
-use std::collections::HashMap;
-use std::sync::LazyLock;
 
-macro_rules! dict {
-    ($name:ident, { $(($k:literal, $v:literal)),* $(,)? }) => {
-        static $name: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
-            HashMap::from([($k, $v),*])
-        });
-    };
+rust_i18n::i18n!("locales", fallback = "zh");
+
+/// UI 文案查译：miss → zh 回落 → 键本身（不 panic）。
+pub(crate) fn ui_t(lang: Lang, key: &str) -> String {
+    rust_i18n::t!(key, locale = lang.as_str()).to_string()
 }
 
-dict!(UI_ZH, {
-    ("shell.title.memories", "记忆库 · 灵台"),
-    ("shell.title.login", "登录 · 灵台"),
-    // …壳页 title 14 条 + ui.rs 渲染段全部条目（执行时逐条枚举，zh=原文）
-});
-dict!(UI_EN, {
-    ("shell.title.memories", "Memories · LingTai"),
-    ("shell.title.login", "Sign in · LingTai"),
-    // …与 UI_ZH 键一一对应
-});
-
-pub(crate) fn ui_t(lang: Lang, key: &str) -> &'static str {
-    match lang {
-        Lang::En => UI_EN.get(key).copied().or_else(|| UI_ZH.get(key).copied()).unwrap_or(key),
-        Lang::Zh => UI_ZH.get(key).copied().unwrap_or(key),
+/// 带动态插值的查译：%{name} 占位、vars 手动替换。
+/// （rust-i18n t! 具名参数需编译期字面量，动态 vars 在此收口。）
+pub(crate) fn ui_tf(lang: Lang, key: &str, vars: &[(&str, &str)]) -> String {
+    let mut s = ui_t(lang, key);
+    for (k, v) in vars {
+        s = s.replace(&format!("%{{{k}}}"), v);
     }
+    s
 }
 
 /// 从请求头解析 Web 语言（cookie lt-lang → accept-language → zh）。
@@ -496,13 +492,24 @@ pub(crate) fn header_lang(headers: &axum::http::HeaderMap) -> Lang {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 键集守卫：ui.yml 每键必有 zh/en 双字段（_version: 2 结构性防漏译）。
     #[test]
-    fn ui_dict_keys_parity() {
-        let mut zh: Vec<_> = UI_ZH.keys().collect();
-        let mut en: Vec<_> = UI_EN.keys().collect();
-        zh.sort(); en.sort();
-        assert_eq!(zh, en, "serve UI 字典 zh/en 键集不一致");
-        assert!(!zh.is_empty());
+    fn ui_yml_keys_both_langs() {
+        let src = std::fs::read_to_string("locales/ui.yml").expect("locales/ui.yml readable");
+        let v: serde_yaml::Value = serde_yaml::from_str(&src).unwrap();
+        let map = v.as_mapping().expect("顶层 mapping");
+        let mut count = 0;
+        for (k, val) in map {
+            let key = k.as_str().unwrap_or_default();
+            if key == "_version" {
+                continue;
+            }
+            let m = val.as_mapping().unwrap_or_else(|| panic!("{key} 值非 mapping"));
+            assert!(m.contains_key("zh"), "{key} 缺 zh");
+            assert!(m.contains_key("en"), "{key} 缺 en");
+            count += 1;
+        }
+        assert!(count >= 14, "壳 title 14 条至少在列，实际 {count}");
     }
     #[test]
     fn ui_t_fallback() {
@@ -511,7 +518,7 @@ mod tests {
 }
 ```
 
-（title 替换映射：壳页 `<title>` 原文 → 键。实现 `fn shell_title_key(zh_title: &str) -> Option<&'static str>` 小表，14 条。）
+（注意：`i18n!("locales", …)` 的路径相对 crate 根；`t!` 未命中键返回键本身——正是我们要的回落语义。title 替换映射：壳页 `<title>` 原文 → 键，实现 `fn shell_title_key(zh_title: &str) -> Option<&'static str>` 小表，14 条。）
 
 - [ ] **Step 4: 改 `app_page`**（ui.rs:418）
 
@@ -523,7 +530,7 @@ let mut body = String::from_utf8_lossy(&b).to_string();
 if lang != Lang::Zh {
     body = body.replace("<html lang=\"zh\">", &format!("<html lang=\"{}\">", lang.as_str()));
     if let Some(k) = shell_title_key(&body) {
-        body = replace_title(&body, crate::i18n::ui_t(lang, k));
+        body = replace_title(&body, &crate::i18n::ui_t(lang, k));
     }
 }
 // 返回 body.into_bytes()，响应头不变（content-type/no-cache 保持）
@@ -533,7 +540,7 @@ if lang != Lang::Zh {
 
 - [ ] **Step 5: ui.rs 内嵌渲染段键化**
 
-逐段把中文字符串换 `crate::i18n::ui_t(lang, "…")`（handler 先 `let lang = crate::i18n::header_lang(&headers)`——涉及 L184「未找到 · 灵台」、L187、L251、L277、L331、L718、L733、L752 等拼 HTML 处；带 `format!` 插值的换 `fill(ui_t(lang, k), &[("scope", &scope)])`）。zh 表条目 = 原文逐字。
+逐段把中文字符串换 `crate::i18n::ui_t(lang, "…")` / `ui_tf(lang, "…", &[("scope", &scope)])`（handler 先 `let lang = crate::i18n::header_lang(&headers)`——涉及 L184「未找到 · 灵台」、L187、L251、L277、L331、L718、L733、L752 等拼 HTML 处；插值占位符用 `%{name}` 写进 ui.yml）。zh 表条目 = 原文逐字。
 
 - [ ] **Step 6: 跑全部相关测试**
 
@@ -543,8 +550,8 @@ Expected: PASS（zh 缺省路径既有断言零回归；en 新断言绿）
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/lingtai-serve/src/i18n.rs crates/lingtai-serve/src/ui.rs crates/lingtai-serve/src/lib.rs crates/lingtai-serve/tests/
-git commit -m "feat(ui): M97 壳页服务端 lang/title 替换 + ui.rs 渲染段键化（serve 字典+键集守卫）"
+git add crates/lingtai-serve/
+git commit -m "feat(ui): M97 壳页服务端 lang/title 替换 + ui.rs 渲染段键化（rust-i18n 字典+每键双字段守卫）"
 ```
 
 ---
@@ -576,7 +583,7 @@ fn login_page_lang_swap() {
 
 - [ ] **Step 3: 实现**
 
-1. login.html 的静态中文（「灵台」「登录」「用户名」「密码」「登 录」）改服务端替换：app_page 的 html 替换逻辑对 `login` 页扩展一个「标记替换」表——html 源里这些文案写作 `<title>登录 · 灵台</title>`、`<h1>登录</h1>`、`<label>用户名</label>` 等原文，服务端读出后按 `LOGIN_SWAP_EN: &[(&str, &str)]`（原文→英文）逐对 replace（zh 路径零替换零漂移；键同时入 serve 字典两表供守卫，swap 表 en 值从 UI_EN 取）。
+1. login.html 的静态中文（「灵台」「登录」「用户名」「密码」「登 录」）改服务端替换：app_page 的 html 替换逻辑对 `login` 页扩展一个「标记替换」表——html 源里这些文案写作 `<title>登录 · 灵台</title>`、`<h1>登录</h1>`、`<label>用户名</label>` 等原文，服务端读出后按 `LOGIN_SWAP_EN: &[(&str, &str)]`（原文→英文）逐对 replace（zh 路径零替换零漂移；键同时入 `locales/ui.yml` 供每键双字段守卫，swap 表 en 值与 yml en 字段一致）。
 2. auth.rs 三处错误文案 + 提示页 title：所在 handler 提取 `HeaderMap`（或已有则复用），换 `ui_t(header_lang(&headers), "login.err.credentials")` 形态；zh 表 = 原文。
 
 - [ ] **Step 4: 测试 + 目验**（en cookie 全流程：登出 → en 登录页 → 错密码 → en 错误文案）
@@ -593,15 +600,15 @@ git commit -m "feat(ui): M97 登录三面双语——静态表单服务端替换
 
 ---
 
-### Task 6: CLI `--lang`/`LT_LANG` + 字典 + 输出键化
+### Task 6: CLI `--lang`/`LT_LANG` + rust-i18n 字典 + 输出键化
 
 **Files:**
-- Create: `crates/lingtai-cli/src/i18n.rs`
-- Modify: `crates/lingtai-cli/src/cli/args.rs`（全局 flag）、`crates/lingtai-cli/src/main.rs`（resolve 接线）、`crates/lingtai-cli/src/cli/commands/*.rs`（63 处 println/eprintln + formatter.rs）、`crates/lingtai-cli/src/cli/mod.rs`（`pub mod i18n;`）
+- Create: `crates/lingtai-cli/locales/cli.yml`、`crates/lingtai-cli/src/cli/i18n.rs`
+- Modify: `crates/lingtai-cli/Cargo.toml`（`rust-i18n = "4"` + dev `serde_yaml`）、`crates/lingtai-cli/src/cli/args.rs`（全局 flag）、`crates/lingtai-cli/src/main.rs`（resolve 接线）、`crates/lingtai-cli/src/cli/commands/*.rs`（63 处 println/eprintln + formatter.rs）、`crates/lingtai-cli/src/cli/mod.rs`（`pub mod i18n;`）
 
 **Interfaces:**
 - Consumes: Task 1 `Lang`/`parse_pref`
-- Produces: `pub fn cli_lang() -> Lang`（--lang → LT_LANG → En；进程级 OnceLock）、`pub fn ct(key: &str, vars: &[(&str, &str)]) -> String`
+- Produces: `pub fn init_lang(flag: Option<String>) -> Lang`（--lang → LT_LANG → En；内部 `rust_i18n::set_locale`）、`pub fn cli_lang() -> Lang`、`pub fn ct(key: &str) -> String`、`pub fn ctf(key: &str, vars: &[(&str, &str)]) -> String`（`%{name}` 动态插值）
 
 - [ ] **Step 1: 写失败测试**（cli 侧单测放 i18n.rs 底部；命令级断言沿 `cli/commands/auth_tests.rs` 既有形态）
 
@@ -617,25 +624,41 @@ fn cli_lang_env_and_default() {
 }
 ```
 
-- [ ] **Step 2: 确认失败** → Run: `cargo test -p lingtai-cli i18n --lib`，Expected: FAIL
+- [ ] **Step 2: 确认失败** → Run: `cargo test -p lingtai-cli i18n`，Expected: FAIL（模块不存在）
 
 - [ ] **Step 3: 实现**
 
+Cargo.toml：`rust-i18n = "4"`；dev-dependencies `serde_yaml = "0.9"`。
+
+`crates/lingtai-cli/locales/cli.yml`（`_version: 2`；en = 现状文案逐字，zh 新译）：
+
+```yaml
+_version: 2
+mem.saved:
+  en: saved
+  zh: 已保存
+# …执行时按 63 处输出逐条枚举（含 formatter）
+```
+
+`crates/lingtai-cli/src/cli/i18n.rs`：
+
 ```rust
 //! CLI 输出双语（M97）：--lang flag → LT_LANG env → 缺省 en（现状零漂移）。
-//! RUST_LOG 日志不翻（保持英文日志惯例）；键集守卫在底部测试。
-use lingtai_core::i18n::{fill, Lang};
-use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
+//! CLI 是进程级单语言 → rust_i18n::set_locale 全局态匹配此面。
+//! RUST_LOG 日志不翻（保持英文日志惯例）；每键双字段守卫在底部。
+use lingtai_core::i18n::Lang;
 
-static LANG: OnceLock<Lang> = OnceLock::new();
+rust_i18n::i18n!("locales", fallback = "en");
 
-/// main 入口解析一次（--lang 优先于 LT_LANG；clap 解析后调用）。
+static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+
+/// main 入口解析一次（--lang 优先于 LT_LANG；clap 解析后、分发子命令前调用）。
 pub fn init_lang(flag: Option<String>) -> Lang {
     let l = flag
         .and_then(|f| Lang::from_norm(&f))
         .or_else(|| std::env::var("LT_LANG").ok().and_then(|v| Lang::from_norm(&v)))
         .unwrap_or(Lang::En);
+    rust_i18n::set_locale(l.as_str());
     let _ = LANG.set(l);
     l
 }
@@ -644,17 +667,41 @@ pub fn cli_lang() -> Lang {
     *LANG.get().or_insert(Lang::En)
 }
 
-pub fn ct(key: &str, vars: &[(&str, &str)]) -> String {
-    let l = cli_lang();
-    let table = if l == Lang::En { &*CLI_EN } else { &*CLI_ZH };
-    let tpl = table.get(key).or_else(|| CLI_ZH.get(key)).copied().unwrap_or(key);
-    fill(tpl, vars)
+pub fn ct(key: &str) -> String {
+    rust_i18n::t!(key).to_string()
 }
 
-// CLI_ZH / CLI_EN 两表（LazyLock<HashMap>，形态同 serve 侧 dict! 宏思路；
-// en 表 = 现状英文文案逐字，zh 表新译——执行时按命令逐条枚举）
-static CLI_ZH: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| HashMap::from([]));
-static CLI_EN: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| HashMap::from([]));
+/// 动态插值：%{name} 占位、vars 手动替换（t! 具名参数需编译期字面量）。
+pub fn ctf(key: &str, vars: &[(&str, &str)]) -> String {
+    let mut s = ct(key);
+    for (k, v) in vars {
+        s = s.replace(&format!("%{{{k}}}"), v);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    /// 键集守卫：cli.yml 每键必有 zh/en 双字段。
+    #[test]
+    fn cli_yml_keys_both_langs() {
+        let src = std::fs::read_to_string("locales/cli.yml").expect("locales/cli.yml readable");
+        let v: serde_yaml::Value = serde_yaml::from_str(&src).unwrap();
+        let map = v.as_mapping().expect("顶层 mapping");
+        let mut count = 0;
+        for (k, val) in map {
+            let key = k.as_str().unwrap_or_default();
+            if key == "_version" {
+                continue;
+            }
+            let m = val.as_mapping().unwrap_or_else(|| panic!("{key} 值非 mapping"));
+            assert!(m.contains_key("zh"), "{key} 缺 zh");
+            assert!(m.contains_key("en"), "{key} 缺 en");
+            count += 1;
+        }
+        assert!(count > 0, "cli 字典非空");
+    }
+}
 ```
 
 args.rs：`Cli` struct 加
@@ -665,16 +712,11 @@ args.rs：`Cli` struct 加
 pub lang: Option<String>,
 ```
 
-main.rs：clap 解析后 `lingtai_cli::cli::i18n::init_lang(cli.lang);`（在分发子命令前）。命令输出：`println!("saved")` → `println!("{}", ct("mem.saved"))` 等 63 处逐一映射（en 表=原文，zh 新译；`{name}` 类插值换 ct vars）。
+main.rs：clap 解析后 `lingtai_cli::cli::i18n::init_lang(cli.lang);`（在分发子命令前）。命令输出：`println!("saved")` → `println!("{}", ct("mem.saved"))` 等 63 处逐一映射（en=原文，zh 新译；`format!` 插值换 `ctf("…", &[("name", &name)])`，yml 占位符 `%{name}`）。
 
-- [ ] **Step 4: 键集守卫测试 + 命令级断言**
+- [ ] **Step 4: 命令级断言**
 
-```rust
-#[test]
-fn cli_dict_keys_parity() { /* 同 serve 侧：两表键集排序相等，非空 */ }
-```
-
-命令级：沿 auth_tests.rs 形态加 `LT_LANG=zh` 跑一条命令断中文输出、缺省断英文（各抽 1-2 条代表命令，如 `doctor` 的连接提示、`memories save` 的确认行）。
+沿 auth_tests.rs 形态加 `LT_LANG=zh` 跑一条命令断中文输出、缺省断英文（各抽 1-2 条代表命令，如 `doctor` 的连接提示、`memories save` 的确认行）。
 
 Run: `cargo test -p lingtai-cli`
 Expected: PASS
@@ -689,7 +731,8 @@ Expected: zh 输出中文、缺省输出与改造前逐字节一致（对照改�
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/lingtai-cli/ && git commit -m "feat(cli): M97 --lang/LT_LANG 双语输出——cli 字典+63 处输出键化+键集守卫"
+git add crates/lingtai-cli/
+git commit -m "feat(cli): M97 --lang/LT_LANG 双语输出——rust-i18n 字典+63 处输出键化+每键双字段守卫"
 ```
 
 ---
@@ -698,7 +741,7 @@ git add crates/lingtai-cli/ && git commit -m "feat(cli): M97 --lang/LT_LANG 双�
 
 **Files:**
 - Modify: `docs/configuration.md` + `docs/configuration.zh-CN.md`（`--lang`/`LT_LANG`/`lt-lang` cookie 三条）
-- Modify: `docs/architecture.md` + `docs/architecture.zh-CN.md`（Web UI 与 CLI 两面语言协商小节，表=spec §3.2）
+- Modify: `docs/architecture.md` + `docs/architecture.zh-CN.md`（Web UI 与 CLI 两面语言协商小节，表=spec §3.2；注明 Rust 侧 rust-i18n 选型与 serve 显式 locale/CLI set_locale 的形态差异）
 - Modify: `CLAUDE.md`（serve 行「Web UI（零 JS）」→「Web UI（静态前端，M97 起中英双语）」）
 
 - [ ] **Step 1: 逐文件滚动**（中文文档全量、英文板块对应段落；数字/键名与代码一致性核对——`--lang`、`LT_LANG`、`lt-lang` 三处拼写逐字校）
