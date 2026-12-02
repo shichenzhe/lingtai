@@ -19,7 +19,7 @@ use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, NewTran
 use lingtai_core::vector::Embedder;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_serve::backup::backup_loop;
-use lingtai_serve::{AppState, DreamCfg, LlmCfg, SearchCfg, ServeConfig, build_router, run};
+use lingtai_serve::{AppState, DreamCfg, ServeConfig, build_router, run};
 use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -3796,10 +3796,6 @@ async fn api_search_explain_param_shape_and_identity() {
         let e = h["explain"].as_object().expect("explain=1 每条附分解");
         assert!(e.get("vec_rank").is_none(), "无 embedder → vec_rank 缺失");
         assert!(e["bm25_rank"].as_u64().is_some());
-        assert!(
-            e.get("pre_mmr_rank").is_none(),
-            "MMR 未执行 → pre_mmr_rank 键不出现（M45 wire additive 零漂移）"
-        );
         assert!(e.get("recency_boost").is_none(), "权重关 → 缺失");
         assert_eq!(e["confidence_w"].as_f64().unwrap_or(-1.0), 0.0);
         let rrf = e["rrf"].as_f64().unwrap();
@@ -4449,7 +4445,7 @@ async fn spawn_run_serve(default_user: Option<&str>) -> (String, DataDir) {
 }
 
 /// [`spawn_run_serve`] 的全量 cfg 形态（M45 T3）：调用方自带
-/// `ServeConfig`（`[search] mmr_lambda`、`[llm.embedding]` 等按需注入——
+/// `ServeConfig`（`[llm.embedding]` 等按需注入——
 /// run() 配置接线锚需要真配置面起服）；`server.bind` 与
 /// `storage.data_dir` 由本 helper 覆写（随机端口 + 传入目录），就绪
 /// 探测与快败语义与 [`spawn_run_serve`] 同源。
@@ -4875,175 +4871,6 @@ async fn archived_visibility_reachability_split_serve_face() {
         "mem_get 应取回 archived 原件（R-M34-2）：{body}"
     );
     assert!(body.contains("archived"), "mem_get 状态如实：{body}");
-}
-
-// ---- M45（Task 3，M44 终审 I1）：run() MMR 接线行为级锚 ----
-//
-// M44 终审 I1 补漏：run() 内 `lt.set_mmr_lambda(cfg.search.mmr_lambda())`
-// 接线行此前无行为级防线（M41 F-2 / M42-① 同款缺口第三例——core setter
-// 单测与 serve 配置面单测各自为绿，删接线行无任何测试红）。本组用真
-// `run(cfg)` 起服（spawn_run_serve_cfg 形态）：配置 `[search]
-// mmr_lambda = 0.9` + 动态假 embeddings（语料 ingest 与查询共享同一家
-// 假服务——静态模板无法按输入文本分簇）→ REST 构造双簇语料 →
-// /api/search 断言第二簇条目入 top-5（纯相关序不会如此）。删 run() 的
-// set_mmr_lambda 接线行（λ 退缺省 0）→ 本测必红。
-
-/// 双簇探测查询（纯中文——与 ASCII 语料零字符重叠，BM25 路空，融合序
-/// = 纯向量路序，几何即断言可读）。
-const M45_MMR_QUERY: &str = "正交双题探测问句";
-
-/// 双簇几何（λ=0.9 均衡点，M44 读数形态同族重设）：查询 q=[1,0]；A 簇
-/// 5 条张角 +18°..+20°（步 +0.5°，对 q cosine 0.9511→0.9397 依序递减，
-/// 簇内 cosine ≥ cos 2°≈0.9994）；B 簇 2 条在 q **另一侧** −21°/−21.5°
-/// （对 q cosine 0.9336/0.9304，与 A 簇夹角 39°..41.5°）。纯相关序
-/// （λ=0）A1..A5 霸占 top-5（B 簇 rel 全面低于 A5）；λ=0.9 第二步
-/// 0.9·(rel(A2)−rel(B1)) ≈ 0.013 < 0.1·(sim(A2,A1)−sim(B1,A1)) ≈ 0.022
-/// → B1 第二条入窗，随后 A2..A4 按相关度补位。
-fn m45_cluster_vec(text: &str) -> Option<[f32; 2]> {
-    if text == M45_MMR_QUERY {
-        return Some([1.0, 0.0]);
-    }
-    // A 簇正张角步进、B 簇负张角步进——两簇 rel 均随 ingest 序递减
-    // （向量路 rank = ingest 序，断言可读）
-    let (base_deg, step, idx) = if let Some(rest) = text.strip_prefix("clusterA payload ") {
-        (18.0f32, 0.5f32, rest)
-    } else if let Some(rest) = text.strip_prefix("clusterB payload ") {
-        (-21.0f32, -0.5f32, rest)
-    } else {
-        return None;
-    };
-    let idx: f32 = idx.parse().ok()?;
-    let a = (base_deg + step * idx).to_radians();
-    Some([a.cos(), a.sin()])
-}
-
-/// 动态假 embeddings（wiremock `Respond`）：按请求 `input` 文本逐条应答
-/// [`m45_cluster_vec`]——语料 ingest（embed_memory，文本 = body 原文）与
-/// 查询嵌入（embed_query）共享同一家假服务。未知文本 500 fail-loud
-/// （ingest 嵌入失败 warn 降级 → 检索空 → 断言红得可见因）。
-struct M45ClusterEmbed;
-impl wiremock::Respond for M45ClusterEmbed {
-    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("embeddings 请求应为 JSON");
-        let inputs = parsed["input"].as_array().expect("input 应为数组");
-        let mut data = Vec::with_capacity(inputs.len());
-        for (i, t) in inputs.iter().enumerate() {
-            match t.as_str().and_then(m45_cluster_vec) {
-                Some(v) => data.push(serde_json::json!({"index": i, "embedding": v})),
-                None => {
-                    return wiremock::ResponseTemplate::new(500)
-                        .set_body_string(format!("未知嵌入文本：{t:?}"));
-                }
-            }
-        }
-        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data }))
-    }
-}
-
-/// 经 REST 落一条 semantic 记忆（无 title → 嵌入文本 = body 原文；
-/// DirectBackend add 内联 embed → 假服务分簇向量落库），返回 id。
-async fn m45_post_serve_memory(client: &reqwest::Client, base: &str, body: &str) -> String {
-    let resp = client
-        .post(format!("{base}/api/memories"))
-        .json(&serde_json::json!({"type": "semantic", "body": body}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "ingest 应 201：{body}");
-    let v: serde_json::Value = resp.json().await.unwrap();
-    v["id"].as_str().expect("201 应带 id").to_string()
-}
-
-/// 锚形态（M44 终审 I1）：`[search] mmr_lambda = 0.9` 部署 → 真 `run()`
-/// 组装的 /api/search 对双簇语料呈现多样性序——B 簇代表第二条入窗
-/// （纯相关序 A1..A5 霸占 top-5，B 簇整体在窗外）；explain=1 同锚
-/// M45 观测面：`pre_mmr_rank` = MMR 前加权序排名（B1 呈现位 2 / pre 6
-/// = 异簇上位的位移证据）。删 run() 的 set_mmr_lambda 接线行（λ 退 0）
-/// → 序断言必红。
-#[tokio::test]
-async fn run_wiring_search_mmr_lambda_orders_diversity() {
-    let embed = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/embeddings"))
-        .respond_with(M45ClusterEmbed)
-        .mount(&embed)
-        .await;
-    let cfg = ServeConfig {
-        llm: LlmCfg {
-            embedding: Some(EmbedCfg {
-                base_url: embed.uri(),
-                model: "test-embed".into(),
-                api_key: None,
-                dims: Some(2),
-                query_prefix: None,
-            }),
-            ..Default::default()
-        },
-        search: SearchCfg {
-            mmr_lambda: 0.9,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (base, _dir) = spawn_run_serve_cfg(cfg, DataDir::new()).await;
-
-    // 双簇语料（A 5 条 + B 2 条，ingest 序即簇内 rel 序）
-    let client = reqwest::Client::new();
-    let mut a_ids = Vec::new();
-    for i in 0..5u32 {
-        a_ids.push(m45_post_serve_memory(&client, &base, &format!("clusterA payload {i}")).await);
-    }
-    let mut b_ids = Vec::new();
-    for i in 0..2u32 {
-        b_ids.push(m45_post_serve_memory(&client, &base, &format!("clusterB payload {i}")).await);
-    }
-
-    // 单次检索（explain=1 同管线附分解——只打一次：touch 回写会改二次
-    // 检索的 recency 加权，徒增断言面）
-    let resp = client
-        .get(format!("{base}/api/search"))
-        .query(&[("q", M45_MMR_QUERY), ("limit", "5"), ("explain", "1")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    let hits = body["hits"].as_array().expect("hits 数组");
-    assert_eq!(hits.len(), 5, "limit=5：{body}");
-
-    // 锚一（接线行）：第二簇条目入 top-5——B1 呈现位 2（λ=0 时纯相关序
-    // A1..A5 霸占，B 簇整体在 top-5 外——删 set_mmr_lambda 行此断言必红）
-    assert_eq!(
-        hits[1]["id"].as_str(),
-        Some(b_ids[0].as_str()),
-        "MMR 使异簇 B1 第二条入窗（run() set_mmr_lambda 接线）：{body}"
-    );
-    // 全序确定性锁定：A1（纯相关 argmax 原位）→ B1 → A2 → A3 → A4
-    let got: Vec<&str> = hits.iter().map(|h| h["id"].as_str().unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![
-            a_ids[0].as_str(),
-            b_ids[0].as_str(),
-            a_ids[1].as_str(),
-            a_ids[2].as_str(),
-            a_ids[3].as_str(),
-        ],
-        "λ=0.9 双簇全序（M44 读数形态同族）：{body}"
-    );
-
-    // 锚二（M45 观测面）：pre_mmr_rank = MMR 前加权序排名（1 起）——
-    // B1 pre 6 / 呈现位 2；A1 pre 1（首条纯相关 argmax 无位移）
-    let pre: Vec<u64> = hits
-        .iter()
-        .map(|h| {
-            h["explain"]["pre_mmr_rank"]
-                .as_u64()
-                .expect("MMR 选择段执行 → pre_mmr_rank 在场")
-        })
-        .collect();
-    assert_eq!(pre, vec![1, 6, 2, 3, 4], "位移观测（pre → 呈现位）：{body}");
 }
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：/api/search 的 graph_hits additive 块 ----

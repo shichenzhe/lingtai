@@ -73,7 +73,6 @@ lingtai/
 │   │   │                #   explain / 行级过滤谓词 + 实体图谱查询面（graph_hits）
 │   │   ├── vector.rs    #   rrf_fuse/rrf_add_road/cosine/recency_boost 纯函数
 │   │   │                #   + RerankFormat（tei/cohere）归一
-│   │   ├── mmr.rs       #   MMR 多样性重排（λ 可配，缺省 0 = 关）
 │   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 索引（sqlite 全链路 / PG 逃生舱；
 │   │   │                #   兼任 pg_search 查询侧预分词器 tokenize_query）
@@ -672,11 +671,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
                 (输入序号, score)；精排文本缺省 title+\n\n+body（"meta" 时追加
                 \n[创建日期] tags: …）
                           ↓
-              （可选）MMR 多样性重排：[search] mmr_lambda > 0 时对精排/加权窗
-                （min(200, limit×4)）做 MMR 选择出 limit 条——score = λ·cos(q,d)
-                − (1−λ)·max cos(d,已选)，两项同余弦域；缺省 0.0 = 关
-                          ↓
-              截断 limit 返回
+                            截断 limit 返回
 ```
 
 （不设第三路图检索：基于记忆边的 RRF 图路曾实测判负后废除——读数引于 §7.6；`graph_weight`/`edge_weight_floor`/`rrf_add_road` 与 `graph_rank` 均不存在于现行代码。）
@@ -711,14 +706,12 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 | `rrf_k` | `60` | RRF 融合常数 k |
 | `bm25_road_weight` | `1.0` | BM25 路权重 |
 | `vec_road_weight` | `1.0` | 向量路权重 |
-| `mmr_lambda` | `0.0` | MMR 多样性重排 λ（0 = 关） |
 | `rerank_context` | `"plain"` | 精排文本形态（plain / meta） |
 | `rerank_top` | `20` | 送精排的条数 |
 | `hybrid_recall` | `30` | 两路召回槽位 recall |
 | `query_rewrite` | `false` | LLM 查询改写开关 |
 | `query_rewrite_roads` | `"bm25"` | 改写产物作用的路（bm25 / both） |
 | `transcript_enabled` | `false` | transcript 检索通道总开关（M91——§6.6；关 = 通道、additive `transcript_hits` 块与四机制整体缺席） |
-| `session_weight` | `0.5` | transcript 通道内会话级两级重排权重 w（0 = 关；负/NaN 钳 0） |
 | `transcript_top_k` | `20` | transcript 通道自有召回/返回窗（0 钳 1；受 200 上限钳制） |
 | `transcript_budget_tokens` | `16000` | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁 |
 | `adjacent_w` | `0` | 邻段扩展窗（±w 邻段随附不占 top_k 名额；0 = 关） |
@@ -728,7 +721,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 - 权重全关（0/0）是 eval 全局最优，但缺省 recency 加权属冻结缺省行为 → 取缺省兼容域内最优 **0.1/0**。
 - **w_c 是实测有害因子**（0.1 即压词法 recall@5 至 ~0.84）；k×权重存在交互（k=600 + 0.2/0.2 时 R@5 塌到 ~0.41）。改参数用 eval 同 seed A/B（`LINGTAI_EVAL_EXTRA_TOML` 注入）。
-- LOCOMO 公共基准实证：hybrid_recall 30→100 双臂负收益（缺省 30 获实证背书）；rerank_top 20→50 零差异；MMR λ=0.9 有读数但缺省仍 0（读数出来前不动生产缺省）。
+- LOCOMO 公共基准实证：hybrid_recall 30→100 双臂负收益（缺省 30 获实证背书）；rerank_top 20→50 零差异；MMR 选择段经 C1 真实语料消融全 λ 判负移除（2026-12-02，testing.zh-CN.md §C1）。
 
 ### 6.3 时间过滤
 
@@ -773,9 +766,9 @@ CLI gen 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通�
 原始会话层升为**一等可检索公民**（Zep episode / Letta conversation 脉络）——与记忆面、实体图谱并列的第三检索面，缺省关（`[search] transcript_enabled = false`，零漂移）：
 
 - **检索单位 = ingest 段**（`-wNNN`，30 分钟/20 条消息窗）。段正文双后端各持混合索引：sqlite（tantivy + sqlite-vec）/ PG（pg_search + pgvector）；写入走 capture 单点（`index_transcript` / `deindex_transcript`——轮换、M83 保留清理、M56 抹除三联动同步；索引是可重建缓存）。`untrusted` 段（R-M91-3）与 docs 键域 `-pNNN`（R-M91-7）默认不进索引。
-- **通道内独立融合**：transcript 通道自身 BM25 + 向量两路 RRF（k=60 缺省）+ 会话级两级重排——会话得分 = 会话内融合分最高的前 `min(5, 段数)` 段之和，每段再加 `session_weight / (60 + 会话排名)`；会话键取 `session_id` 原生字段剥 `-wNNN` 后缀，**非指针回溯**。**不与 memory 通道做跨层 RRF**（§7.6 负读数的一般化：第三路污染排序）。
+- **通道内独立融合**：transcript 通道自身 BM25 + 向量两路 RRF（k=60 缺省）；会话键取 `session_id` 原生字段剥 `-wNNN` 后缀，**非指针回溯**。**不与 memory 通道做跨层 RRF**（§7.6 负读数的一般化：第三路污染排序）。
 - **包络不融合**：`/api/search` 与 `mem_search` 把 `transcript_hits` 作为独立上下文块排在 `hits` 之后——自带 `transcript_top_k`（缺省 20）与 token 预算（`transcript_budget_tokens`，缺省 16k，超预算尾部裁段、首段保底；裁剪先丢邻段）。存储错丢块 fail-open（M47 graph_hits 先例）。
-- **四机制**（AML 消融背书，缺省关/中性）：会话级两级重排（`session_weight`，通道内缺省 0.5）、日期标注（自然日期前缀 + 相对表达标注，确定性规则——`timeannot` 单点）、邻段扩展（`adjacent_w`，±w 邻段随附不占 top_k 名额）、框架标签（`<past_conversation index="k">` 包裹——对消费模型兼有注入防护红利）。消融读数与缺省去留裁定：testing.md §2.1 的 M91 块。
+- **三机制**（AML 消融背书，缺省关/中性）：日期标注（自然日期前缀 + 相对表达标注，确定性规则——`timeannot` 单点）、邻段扩展（`adjacent_w`，±w 邻段随附不占 top_k 名额）、框架标签（`<past_conversation index="k">` 包裹——对消费模型兼有注入防护红利）。消融读数与缺省去留裁定：testing.zh-CN.md §2.1 的 M91 块。第四个 M91 机制——会话级两级重排（`session_weight`）——消融 −0.38pp 判负且业界七产品零采纳，2026-12-02 移除。
 - **双层按需机制（R-M91-2）**：服务端瀑布（「提炼层命中不足再查原文层」）否决——充分性判定不可靠（starwingMem 同场景 LLM 充分性判定的 72%/64% 假阴性一手证据），且高置信不完整的 silent miss 恰不触发降级。落地形态 = 服务端**并列返回 + 分层排序 + 独立预算**，叠加 agent 侧**指针下钻**（`mem_search` → `mem_source` 走 `lt:t:` 指针族，MemGPT/ReFind 脉络）——两者记为一个互补的双层按需机制。
 - 写面：`POST /api/transcripts`（api.md §1.4）是 additive 的 REST 写入口（eval 管线/自举形态）；owner 由身份解析强制，不可客户端声明。
 

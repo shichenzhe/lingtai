@@ -858,16 +858,6 @@ pub struct SearchCfg {
     /// （[`TypeWeightsCfg`] / [`PositiveF64`]）；注入形态
     /// [`SearchCfg::type_weights`]。
     pub type_weights: Option<TypeWeightsCfg>,
-    /// MMR 多样性选择 λ（M44 T1，spec §12.40，`[search] mmr_lambda`）：
-    /// 缺省 0 = 关闭（检索路径逐字节零漂移——M12 教训：读数出来前不动
-    /// 生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）；> 0 时
-    /// hybrid 管线在截断前对加权窗 `min(200, limit×4)` 做 MMR 选择出
-    /// limit 条（cross-topic 第二主题不再被同簇挤出 top-N）。λ = 相关度
-    /// vs 多样性权衡（两项均 cosine 同域——spec 公式，1 = 纯语义相关序
-    /// cos 降序；T2 读数驱动返工口径）。值域 [0,1]：<0 / >1 / NaN 启动
-    /// 校验明确报错（[`validate_search_mmr_lambda`]）；注入形态
-    /// [`SearchCfg::mmr_lambda`]。
-    pub mmr_lambda: f64,
     /// transcripts 段检索通道总开关（M91 T3，spec §1.4 `[search]
     /// transcript_enabled`）：缺省 **false** = 通道整体关闭
     /// （`Lingtai::transcript_search` 恒空——REST/MCP 面零新键，既有
@@ -880,11 +870,6 @@ pub struct SearchCfg {
     /// 名额；超预算先裁邻段）。缺省 **0 = 不扩**（adjacent 键恒缺席
     /// ——零漂移铁则，opt-in）。
     pub adjacent_w: usize,
-    /// 会话级两级重排权重 w（M91，`[search] session_weight`）：段分加
-    /// `w/(60+会话排名)`——会话得分 = 会话内融合分最高的前 5 段之和
-    /// （spec §1.3-1，starwingMem 部署值起步）；缺省 0.5；0 = 关；
-    /// 负/NaN 钳 0（core setter 单点，[`Lingtai::set_session_weight`]）。
-    pub session_weight: f64,
     /// transcript 通道两路召回窗（M91，`[search] transcript_top_k`）：
     /// transcript_hits **独立 top_k**（spec §1.2——不与 memory 通道共享
     /// limit，分层排序下原文证据层自带条数闸门）；缺省 20；0 钳 1
@@ -919,13 +904,11 @@ impl Default for SearchCfg {
             query_rewrite_roads: RewriteRoads::Bm25,
             hybrid_recall: 30,
             type_weights: None,
-            mmr_lambda: 0.0,
             // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；其余
-            // 三键 = spec §1.2/§1.3-1 起步值。M91 T5：adjacent_w 缺省
+            // 两键 = spec §1.2 起步值。M91 T5：adjacent_w 缺省
             // 0 = 不扩（opt-in）。M91 T8c：transcript_render 缺省 full =
             // 现行三件套渲染（零漂移）
             transcript_enabled: false,
-            session_weight: 0.5,
             transcript_top_k: 20,
             transcript_budget_tokens: 16_000,
             adjacent_w: 0,
@@ -999,34 +982,6 @@ impl SearchCfg {
             user: t.user.map_or(1.0, |p| p.0),
         }
     }
-
-    /// MMR 多样性选择 λ 注入形态（M44 T1；钳 [0,1]——与 core
-    /// [`Lingtai::set_mmr_lambda`] 同口径；NaN → 0，`f64::clamp` 对
-    /// NaN 传播 NaN 的防御面）。
-    pub fn mmr_lambda(&self) -> f64 {
-        if self.mmr_lambda.is_finite() {
-            self.mmr_lambda.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-}
-
-/// MMR 多样性选择 λ 校验（M44 T1，spec §12.40；`run()` 启动消费）：值域
-/// [0,1]——0 = 关闭（缺省零漂移）、(0,1) = 相关度 vs 多样性权衡（两项均
-/// cosine 同域——spec 公式）、1 = 纯语义相关序 cos 降序；<0 / >1 / NaN
-/// 属配置错误，启动明确报错（[`effective_auth_token`] 校验先例
-/// ——文案含键名与值域指引自助修复）。
-fn validate_search_mmr_lambda(cfg: &ServeConfig) -> anyhow::Result<()> {
-    let l = cfg.search.mmr_lambda;
-    anyhow::ensure!(
-        // RangeInclusive::contains 对 NaN 天然不命中（PartialOrd）——ensure 照常触发
-        (0.0..=1.0).contains(&l),
-        "[search] mmr_lambda = {l} 非法：值域 [0,1]\
-         （0 = 关闭缺省；λ = 相关度 vs 多样性权衡（两项均 cosine），\
-         1 = 纯语义相关序）；负值/超一/NaN 属配置错误，请修正后重启"
-    );
-    Ok(())
 }
 
 /// RRF 两路权重校验（M27 W2，`[search] bm25/vec_road_weight`；`run()`
@@ -2217,14 +2172,13 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
     lt.set_hybrid_recall(cfg.search.hybrid_recall());
     // transcripts 段检索通道（M91 T3，[search] transcript_enabled /
-    // session_weight / transcript_top_k / transcript_budget_tokens 四键 +
-    // T5 adjacent_w）：缺省关 = transcript_search 恒空返回（REST/MCP
-    // 面零新键——零漂移铁则）；开启后段混合通道（BM25+向量 RRF + 会话级
-    // 两级重排 + token 预算尾裁）就绪，T4 包络面消费。session_weight
-    // 负/NaN 与 top_k 0 的钳制在 core setter 单点（与 road_weights 的
-    // 「serve 校验 NaN / core 面钳」分工一致，不设专项启动校验）。
+    // transcript_top_k / transcript_budget_tokens 三键 + T5 adjacent_w）：
+    // 缺省关 = transcript_search 恒空返回（REST/MCP
+    // 面零新键——零漂移铁则）；开启后段混合通道（BM25+向量 RRF +
+    // token 预算尾裁）就绪，T4 包络面消费。top_k 0 的钳制在 core
+    // setter 单点（与 road_weights 的「serve 校验 NaN / core 面钳」
+    // 分工一致，不设专项启动校验）。
     lt.set_transcript_enabled(cfg.search.transcript_enabled);
-    lt.set_session_weight(cfg.search.session_weight);
     lt.set_transcript_top_k(cfg.search.transcript_top_k);
     lt.set_transcript_budget_tokens(cfg.search.transcript_budget_tokens);
     // 邻段扩展（M91 T5，[search] adjacent_w）：缺省 0 = 不扩（core setter
@@ -2238,10 +2192,9 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
         tracing::info!(
             top_k = cfg.search.transcript_top_k,
             budget_tokens = cfg.search.transcript_budget_tokens,
-            session_weight = cfg.search.session_weight,
             adjacent_w = cfg.search.adjacent_w,
             render = ?cfg.search.transcript_render,
-            "transcript search channel enabled (M91): hybrid segment search with session-level rerank"
+            "transcript search channel enabled (M91): hybrid segment search"
         );
     }
     // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25：A/B 判负 MRR -19.4%
@@ -2251,18 +2204,6 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // RRF 两路权重（M27 W2）：NaN 属配置错误，启动明确报错（负值不拦——
     // 钳 0 = 该路零贡献，语义明确）
     validate_search_road_weights(&cfg)?;
-    // MMR 多样性选择（M44 T1，[search] mmr_lambda）：缺省 0 = 关闭
-    //（检索路径逐字节零漂移）；> 0 时 hybrid 管线在截断前对加权窗做
-    // MMR 选择（cross-topic 第二主题不再被同簇挤出 top-N）；<0 / >1 /
-    // NaN 启动校验明确报错（配置错误不得静默铁则）
-    validate_search_mmr_lambda(&cfg)?;
-    lt.set_mmr_lambda(cfg.search.mmr_lambda());
-    if cfg.search.mmr_lambda() > 0.0 {
-        tracing::info!(
-            mmr_lambda = cfg.search.mmr_lambda(),
-            "search MMR diversity enabled (M44): weighted window re-selected by maximal marginal relevance before truncation"
-        );
-    }
     // 实体图谱查询面（M47 T3，spec 2026-11-24）：`[dream.entity_graph]`
     // 的消费侧注入（enabled 门 + hops——与产图侧 T2 同键同源，钳后
     // 形态经 [`DreamCfg::entity_graph_hops`]）。REST `/api/search` 与
@@ -3281,12 +3222,10 @@ mod tests {
                 query_rewrite_roads: RewriteRoads::Bm25,
                 hybrid_recall: 30,
                 type_weights: None,
-                mmr_lambda: 0.0,
                 // M91 T3：transcripts 段检索通道缺省关（零漂移铁则）；
                 // M91 T5：adjacent_w 缺省 0 = 不扩；M91 T8c：
                 // transcript_render 缺省 full（现行渲染零漂移）
                 transcript_enabled: false,
-                session_weight: 0.5,
                 transcript_top_k: 20,
                 transcript_budget_tokens: 16_000,
                 adjacent_w: 0,
@@ -3417,53 +3356,6 @@ mod tests {
             format!("{err:#}").contains("vec_road_weight"),
             "vec 键 NaN 同报错"
         );
-    }
-
-    /// MMR 多样性选择 λ `[search] mmr_lambda`（M44 T1，spec §12.40）：
-    /// 缺省 0 = 关闭（检索路径逐字节零漂移）；显式覆盖生效（eval A/B 经
-    /// `LINGTAI_EVAL_EXTRA_TOML` 注入）；注入形态钳 [0,1]（与 core
-    /// [`Lingtai::set_mmr_lambda`] 同口径）；<0 / >1 / NaN 属配置错误，
-    /// 启动校验明确报错（[`validate_search_mmr_lambda`]，`run()` 消费
-    /// ——文案含键名与值域指引自助修复）。
-    #[test]
-    fn config_search_mmr_lambda_default_off_overridable_and_validated() {
-        assert_eq!(
-            ServeConfig::default().search.mmr_lambda,
-            0.0,
-            "缺省 0 = MMR 关闭（零漂移铁则）"
-        );
-        // 段缺失 → 缺省（serde(default)）
-        let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
-        assert_eq!(cfg.search.mmr_lambda(), 0.0);
-        assert!(validate_search_mmr_lambda(&cfg).is_ok());
-        // 显式覆盖（纸上验证 λ=0.7 有效零回退）
-        let cfg = parse_cfg("[search]\nmmr_lambda = 0.7\n");
-        assert_eq!(cfg.search.mmr_lambda(), 0.7);
-        assert!(validate_search_mmr_lambda(&cfg).is_ok());
-        // 边界值合法：1 = 纯语义相关序（cos 降序）
-        let cfg = parse_cfg("[search]\nmmr_lambda = 1.0\n");
-        assert_eq!(cfg.search.mmr_lambda(), 1.0);
-        assert!(validate_search_mmr_lambda(&cfg).is_ok());
-        // 注入形态钳 [0,1]（配置错误按关闭/饱和处理——防御直连面）
-        let cfg = parse_cfg("[search]\nmmr_lambda = -0.1\n");
-        assert_eq!(cfg.search.mmr_lambda(), 0.0);
-        let cfg = parse_cfg("[search]\nmmr_lambda = 1.5\n");
-        assert_eq!(cfg.search.mmr_lambda(), 1.0);
-        // <0 / >1：启动校验明确报错（文案含键名与值域，指引自助修复）
-        let cfg = parse_cfg("[search]\nmmr_lambda = -0.1\n");
-        let err = validate_search_mmr_lambda(&cfg).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("mmr_lambda"), "{msg}");
-        assert!(msg.contains("[0,1]"), "{msg}");
-        let cfg = parse_cfg("[search]\nmmr_lambda = 1.5\n");
-        let err = validate_search_mmr_lambda(&cfg).unwrap_err();
-        assert!(format!("{err:#}").contains("mmr_lambda"), "超一同报错");
-        // NaN：TOML nan 字面量可解析为 f64 NaN → 同为启动校验拦截面
-        let cfg = parse_cfg("[search]\nmmr_lambda = nan\n");
-        assert!(cfg.search.mmr_lambda.is_nan());
-        assert_eq!(cfg.search.mmr_lambda(), 0.0, "NaN 注入形态钳 0");
-        let err = validate_search_mmr_lambda(&cfg).unwrap_err();
-        assert!(format!("{err:#}").contains("mmr_lambda"), "NaN 同报错");
     }
 
     /// M27 校准三键 `[search] rerank_context` / `query_rewrite_roads` /

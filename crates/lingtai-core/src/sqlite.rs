@@ -4262,43 +4262,6 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// 按 id 批量取向量行 `(id, vec)`（M45 T1）：动态 IN 占位
-    /// （[`SqliteStore::memories_by_ids`] 同构），**按输入序**返回（重复
-    /// id 首现去重——输出面确定性，不依赖 IN 返回序）；不在场的 id 与
-    /// 长度非 4 倍数的坏行静默缺席（与 [`SqliteStore::get_all_vectors`]
-    /// 同解码路径，向量体逐位一致）；空集不触库。
-    pub(crate) fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut seen = std::collections::HashSet::new();
-        let uniq: Vec<&String> = ids.iter().filter(|id| seen.insert(id.as_str())).collect();
-        let placeholders = vec!["?"; uniq.len()].join(",");
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT memory_id, embedding FROM mem_vec WHERE memory_id IN ({placeholders})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(uniq.iter().copied()), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
-        let mut by_id = std::collections::HashMap::with_capacity(uniq.len());
-        for row in rows {
-            let (id, blob) = row?;
-            if blob.is_empty() || blob.len() % 4 != 0 {
-                continue; // 坏行：跳过，不阻断
-            }
-            let vec: Vec<f32> = blob
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            by_id.insert(id, vec);
-        }
-        Ok(uniq
-            .into_iter()
-            .filter_map(|id| by_id.get(id.as_str()).map(|v| (id.clone(), v.clone())))
-            .collect())
-    }
-
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     pub(crate) fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -6682,12 +6645,6 @@ impl StoreBackend for SqliteStore {
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
         let store = self.clone();
         on_blocking_pool(move || store.get_all_vectors()).await
-    }
-
-    async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
-        let store = self.clone();
-        let ids = ids.to_vec();
-        on_blocking_pool(move || store.vectors_for(&ids)).await
     }
 
     async fn knn(

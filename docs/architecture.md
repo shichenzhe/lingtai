@@ -76,7 +76,6 @@ lingtai/
 │   │   │                #   face (graph_hits)
 │   │   ├── vector.rs    #   rrf_fuse/rrf_add_road/cosine/recency_boost pure functions
 │   │   │                #   + RerankFormat (tei/cohere) normalization
-│   │   ├── mmr.rs       #   MMR diversity rerank (lambda configurable, default 0 = off)
 │   │   ├── redact.rs    #   16+ sensitive-pattern regex library, redact_text -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 index (sqlite full pipeline / PG escape hatch;
 │   │   │                #   doubles as the pg_search query-side pre-tokenizer
@@ -707,11 +706,6 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
                 desc; the reranked text defaults to title+\n\n+body ("meta" appends
                 \n[created date] tags: ...)
                           ↓
-              (optional) MMR diversity rerank: with [search] mmr_lambda > 0, an MMR
-                selection over the reranked/weighted window (min(200, limit×4)) picks
-                limit entries - score = λ·cos(q,d) − (1−λ)·max cos(d, selected),
-                both terms in the cosine domain; default 0.0 = off
-                          ↓
               truncate to limit and return
 ```
 
@@ -747,14 +741,12 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
 | `rrf_k` | `60` | RRF fusion constant k |
 | `bm25_road_weight` | `1.0` | BM25 road weight |
 | `vec_road_weight` | `1.0` | vector road weight |
-| `mmr_lambda` | `0.0` | MMR diversity rerank λ (0 = off) |
 | `rerank_context` | `"plain"` | rerank text form (plain / meta) |
 | `rerank_top` | `20` | entries sent to the reranker |
 | `hybrid_recall` | `30` | the two roads' recall slots |
 | `query_rewrite` | `false` | LLM query-rewrite switch |
 | `query_rewrite_roads` | `"bm25"` | roads the rewrite feeds (bm25 / both) |
 | `transcript_enabled` | `false` | transcript retrieval channel master switch (M91 — §6.6; off = the channel, its additive `transcript_hits` block, and all four mechanisms are absent) |
-| `session_weight` | `0.5` | session-level two-stage rerank weight w within the transcript channel (0 = off; negatives/NaN clamp to 0) |
 | `transcript_top_k` | `20` | the transcript channel's own recall/return window (0 clamps to 1; capped at 200) |
 | `transcript_budget_tokens` | `16000` | `transcript_hits` token budget — snippet chars/4 per segment, tail-trimmed when exceeded |
 | `adjacent_w` | `0` | adjacent-segment expansion window (±w neighbors ride along, not occupying top-k slots; 0 = off) |
@@ -764,7 +756,7 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark 
 
 - All weights off (0/0) is the eval global optimum, but the default recency weighting is part of the frozen default behavior → take the optimum inside the default-compatible domain, **0.1/0**.
 - **w_c is a measured harmful factor** (0.1 alone pushes lexical recall@5 down to ~0.84); k×weight interactions exist (at k=600 + 0.2/0.2, R@5 collapses to ~0.41). Change parameters with same-seed eval A/B (injected via `LINGTAI_EVAL_EXTRA_TOML`).
-- Public-benchmark (LOCOMO) findings: hybrid_recall 30→100 is a negative gain in both arms (the default 30 is empirically backed); rerank_top 20→50 makes zero difference; MMR λ=0.9 shows a reading but the default stays 0 (production defaults stay untouched until readings land).
+- Public-benchmark (LOCOMO) findings: hybrid_recall 30→100 is a negative gain in both arms (the default 30 is empirically backed); rerank_top 20→50 makes zero difference; the MMR selection stage was repealed after the real-corpus C1 ablation came back negative on every λ (2026-12-02, testing.md §C1).
 
 ### 6.3 Time Filtering
 
@@ -809,9 +801,9 @@ CLI gen pulls and generates over REST — one sedimentation, multi-client distri
 The raw-session layer as a **first-class retrieval citizen** (Zep episode / Letta conversation lineage) — a third searchable surface alongside memories and the entity graph, off by default (`[search] transcript_enabled = false`, zero drift):
 
 - **Retrieval unit = the ingest segment** (`-wNNN`, 30min/20-message windows). Segment content carries a hybrid index on both backends: tantivy + sqlite-vec (sqlite) / pg_search + pgvector (PG); writes ride the capture single point (`index_transcript` / `deindex_transcript` — rotation, M83 purge, and M56 erasure all stay in sync; the index is a rebuildable cache). `untrusted` segments (R-M91-3) and the docs key domain `-pNNN` (R-M91-7) stay out of the index by default.
-- **In-channel fusion only**: the transcript channel runs its own BM25 + vector RRF (k=60 default) and a session-level two-stage rerank — session score = the sum of its top `min(5, segments)` fused scores, each segment adding `session_weight / (60 + session_rank)`; the session key is the native `session_id` minus the `-wNNN` suffix, never pointer backtracking. **No cross-layer RRF with the memory channel** (§7.6's negative reading generalizes: a third road pollutes ranking).
+- **In-channel fusion only**: the transcript channel runs its own BM25 + vector RRF (k=60 default). **No cross-layer RRF with the memory channel** (§7.6's negative reading generalizes: a third road pollutes ranking).
 - **Envelope, not fusion**: `/api/search` and `mem_search` return `transcript_hits` as an independent context block after `hits` — own `transcript_top_k` (default 20) and own token budget (`transcript_budget_tokens`, default 16k, tail-trimmed with the first segment guaranteed; adjacent segments go first when trimming). Storage errors drop the block fail-open (the M47 graph_hits precedent).
-- **Four mechanisms** (AML ablation-inspired, default off/neutral): session-level two-stage rerank (`session_weight`, default 0.5 within the channel), date annotation (natural-date prefix + relative-time annotation, deterministic rules — `timeannot` single source), adjacent-segment expansion (`adjacent_w`, ±w neighbors ride along without occupying top-k slots), framework labels (`<past_conversation index="k">` wrapping — also an injection-defense dividend for consumer models). Ablation readings and the default-on verdicts: testing.md §2.1's M91 block.
+- **Three mechanisms** (AML ablation-inspired, default off/neutral): date annotation (natural-date prefix + relative-time annotation, deterministic rules — `timeannot` single source), adjacent-segment expansion (`adjacent_w`, ±w neighbors ride along without occupying top-k slots), framework labels (`<past_conversation index="k">` wrapping — also an injection-defense dividend for consumer models). Ablation readings and the default-on verdicts: testing.md §2.1's M91 block. The fourth M91 mechanism — session-level two-stage rerank (`session_weight`) — was removed 2026-12-02 after the ablation read negative (−0.38pp) and the seven-product industry survey found zero adoption.
 - **The dual-layer on-demand mechanism (R-M91-2)**: the server-side waterfall ("query the raw layer only when distilled hits seem insufficient") was rejected — the sufficiency judgment is unreliable (starwingMem's same-scenario LLM sufficiency check measured 72%/64% false negatives) and the high-confidence-but-incomplete silent miss is exactly the target scenario. What ships instead is **parallel return + layered ordering + independent budgets** on the server, with **agent-side pointer drill-down** (`mem_search` → `mem_source` over the `lt:t:` family, the MemGPT/ReFind lineage) as the complementary second layer — the two recorded as one dual-layer on-demand mechanism.
 - Write face: `POST /api/transcripts` (api.md §1.4) is the additive REST write entry (eval pipeline and bootstrap forms); owner is identity-resolved, never client-declared.
 

@@ -181,16 +181,12 @@ keep = 24
 #                        # 双重闸：本键 true 且 [llm.chat] 在场才生效，缺任一
 #                        # 即关不报错；开启后向量路仍用原查询，改写失败回落
 #                        # 原查询；explain=1 顶层附 rewritten_query
-# mmr_lambda = 0.0          # MMR 多样性重排 λ（M44）：缺省 0.0 = opt-in，
-#                           #   0/负/超1/NaN 启动校验拒；读数与全文注释
-#                           #   见 config.example.toml [search] 同键
 # transcripts 段检索通道（M91，spec 2026-11-29；注释示例——团队 PG 部署
 # 同样适用，pg_search/pgvector 承载段索引两路；缺省 false = 通道关闭零
 # 漂移，完整注释见 config.example.toml [search] 同组键）：
 # [search]
 # transcript_enabled = true       # 总开关：开启后 /api/search 与 mem_search
 #                                 #   附 transcript_hits 包络（T4 面）
-# session_weight = 0.5            # 会话级两级重排权重（0 = 关；负/NaN 钳 0）
 # transcript_top_k = 20           # 通道独立召回窗（0 钳 1）
 # transcript_budget_tokens = 16000  # token 预算尾裁（chars/4 近似）
 # adjacent_w = 1                 # 邻段扩展窗（M91 T5，缺省 0 = 不扩）：

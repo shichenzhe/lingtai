@@ -2745,9 +2745,8 @@ fn pipeline_turn_ts(i: usize, at: Option<&str>) -> Result<(chrono::DateTime<chro
 /// convert 产物 id（`<conv>-s<n>-t<m>`，LoCoMo 会话样本 / LME 实例）→
 /// 会话键：剥 `-t<m>` 与 `-s<n>` 两段数字后缀（两段不齐 = 非该 id 契约
 /// ——synth / lingtai wire 任意 id）→ 单会话兜底键 "eval"。会话键是段
-/// session_id 前缀 + 会话级重排（`session_key_of` 剥 `-wNNN`）的分组面：
-/// 多会话键才使 `[search] session_weight` 机制在评测臂上可测（对齐生产
-/// ingest「一会话文件一 session_key」的切段粒度）。
+/// session_id 前缀的会话分组面（剥 `-wNNN` 后缀；对齐
+/// 生产 ingest「一会话文件一 session_key」的切段粒度）。
 pub(crate) fn turn_session_key(id: &str) -> String {
     fn strip_num_suffix(s: &str, tag: char) -> Option<&str> {
         let (head, tail) = s.rsplit_once(&format!("-{tag}"))?;
@@ -7912,7 +7911,7 @@ mod tests {
             "[search]\nrecency_weight = 0\n"
         ));
         assert!(eval_extra_transcript_channel(
-            "[search]\ntranscript_enabled = true\nsession_weight = 0.7\n\n[llm.chat]\nmodel = \"q\"\n"
+            "[search]\ntranscript_enabled = true\ntranscript_top_k = 30\n\n[llm.chat]\nmodel = \"q\"\n"
         ));
         // 回溯汇总行格式
         assert_eq!(

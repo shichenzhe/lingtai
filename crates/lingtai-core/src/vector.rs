@@ -202,72 +202,6 @@ pub fn rrf_fuse(a: &[String], b: &[String], k: u32, w_a: f32, w_b: f32) -> Vec<(
     out
 }
 
-// ---- M91 T3：会话级两级重排（spec 2026-11-29 §1.3-1） ----
-
-/// 会话得分的每会话取段上限（M91 spec §1.3-1，starwingMem 部署值起步）：
-/// 会话得分 = 会话内融合分最高的 `min(本值, 段数)` 段之和——长会话的
-/// 深尾段不计分（多数共识封顶，防超长会话刷分）。
-const SESSION_TOP_SEGMENTS: usize = 5;
-
-/// 会话级两级重排（M91 T3，spec §1.3-1，纯函数）：`fused` 为 RRF 融合后
-/// 的 `(段id, 融合分)` 列表，`session_of` 给出段 → 会话键归属（调用方
-/// 闭包剥离 `session_id` 原生字段的 `-wNNN` 段后缀——**非指针回溯**，
-/// spec §1.3-1）。两级语义：
-/// 1. 会话得分 = 会话内融合分最高的 [`SESSION_TOP_SEGMENTS`] 段之和；
-/// 2. 会话按得分降序排名（**分并列同名次**——竞争排名 1,1,3），每段
-///    加成 `w/(k+会话排名)`（R-M91 参数起步 w=0.5 / k=60，消融定去留；
-///    `w=0` = 关——加成恒 0）。
-///
-/// 就地加成后按加成分**稳定**降序重排（平手保持进入序——同会话/同排名
-/// 段间相对序不因重排漂移）。空输入 / 单会话多段均退化为纯加成重排。
-pub fn session_boost(
-    fused: &mut [(String, f32)],
-    session_of: &dyn Fn(&str) -> String,
-    w: f32,
-    k: u32,
-) {
-    // 分组：会话键按首次出现序登记（确定性——并列时的次序键）
-    let mut sessions: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, Vec<f32>> = std::collections::HashMap::new();
-    for (id, score) in fused.iter() {
-        let s = session_of(id);
-        if !groups.contains_key(&s) {
-            sessions.push(s.clone());
-        }
-        groups.entry(s).or_default().push(*score);
-    }
-    // 会话得分：组内降序取前 SESSION_TOP_SEGMENTS 段之和
-    let mut scored: Vec<(String, f32)> = sessions
-        .into_iter()
-        .map(|s| {
-            let mut segs = groups.remove(&s).unwrap_or_default();
-            segs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            let sum: f32 = segs.iter().take(SESSION_TOP_SEGMENTS).sum();
-            (s, sum)
-        })
-        .collect();
-    // 会话排名：得分降序稳定排（同分相邻——精确相等即并列），竞争排名
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut rank_of: std::collections::HashMap<String, u32> =
-        std::collections::HashMap::with_capacity(scored.len());
-    let mut prev: Option<(f32, u32)> = None;
-    for (i, (s, score)) in scored.iter().enumerate() {
-        let rank = match prev {
-            // 并列同名次：与前一会同分 → 沿用其名次（1,1,3 的 1,1）
-            Some((p_score, p_rank)) if p_score == *score => p_rank,
-            _ => (i + 1) as u32,
-        };
-        rank_of.insert(s.clone(), rank);
-        prev = Some((*score, rank));
-    }
-    // 逐段加成（会话归属第二次求值——纯闭包无副作用）+ 稳定降序重排
-    for (id, score) in fused.iter_mut() {
-        let rank = rank_of.get(&session_of(id)).copied().unwrap_or(1);
-        *score += w / (k as f32 + rank as f32);
-    }
-    fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-}
-
 // ---- M5-T1：检索 recency/confidence 加权 ----
 
 /// 检索加权配置（M5-T1，`[search]` 三键的核心侧形态；serve 启动注入，
@@ -554,65 +488,6 @@ mod tests {
         assert_eq!(fused[0].1, 1.0f32 / 61.0f32 + 1.0f32 / 62.0f32);
         assert_eq!(fused[1].1, 1.0f32 / 61.0f32);
         assert_eq!(fused[2].1, 1.0f32 / 62.0f32);
-    }
-
-    // ---- M91 T3 纯函数：session_boost（会话级两级重排） ----
-
-    #[test]
-    fn session_boost_hand_computed() {
-        // 两会话各两段：sA 融合分 {0.10, 0.02}，sB {0.09, 0.08}
-        let mut fused = vec![
-            ("a1".into(), 0.10f32),
-            ("b1".into(), 0.09),
-            ("b2".into(), 0.08),
-            ("a2".into(), 0.02),
-        ];
-        let sess = |id: &str| id.chars().next().unwrap().to_string();
-        session_boost(&mut fused, &sess, 0.5, 60);
-        // sA 得分 0.12 > sB 0.17？否——sA=0.10+0.02=0.12, sB=0.09+0.08=0.17 → sB 排名 1
-        // b1: 0.09 + 0.5/61, b2: 0.08 + 0.5/61, a1: 0.10 + 0.5/62, a2: 0.02 + 0.5/62
-        let by = |id: &str| fused.iter().find(|(i, _)| i == id).unwrap().1;
-        assert!(by("b1") > by("b2") && by("a1") > by("a2"));
-        assert!((by("b1") - (0.09 + 0.5 / 61.0)).abs() < 1e-6);
-        assert!((by("a1") - (0.10 + 0.5 / 62.0)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn session_boost_caps_at_five_and_ties_share_rank() {
-        // 会话得分 = 组内降序前 5 段之和（第 6/7 段不计）：
-        //   s7 七段各 0.02 → 0.10（封顶 5 段）
-        //   s1 单段 0.09   → 0.09 → s7 排名 1、s1 排名 2
-        let mut fused: Vec<(String, f32)> = (1..=7)
-            .map(|i| (format!("x{i}"), 0.02f32))
-            .chain(std::iter::once(("y1".to_string(), 0.09)))
-            .collect();
-        let sess = |id: &str| id.chars().next().unwrap().to_string();
-        session_boost(&mut fused, &sess, 1.0, 60);
-        let by = |id: &str| fused.iter().find(|(i, _)| i == id).unwrap().1;
-        // s7 全段加 1/(60+1)；y1 加 1/(60+2)
-        approx(by("x7"), 0.02 + 1.0 / 61.0);
-        approx(by("y1"), 0.09 + 1.0 / 62.0);
-
-        // 并列同名次（竞争排名 1,1,3）：p/q 会话得分并列第一，r 第三
-        // ——p/q 同加 w/61，r 加 w/63（无第 2 名）
-        let mut fused = vec![
-            ("p1".to_string(), 0.10),
-            ("q1".to_string(), 0.05),
-            ("q2".to_string(), 0.05),
-            ("r1".to_string(), 0.09),
-        ];
-        let sess = |id: &str| id.chars().next().unwrap().to_string();
-        session_boost(&mut fused, &sess, 1.0, 60);
-        let by = |id: &str| fused.iter().find(|(i, _)| i == id).unwrap().1;
-        approx(by("p1"), 0.10 + 1.0 / 61.0); // p = 0.10 与 q = 0.05+0.05 并列
-        approx(by("q1"), 0.05 + 1.0 / 61.0);
-        approx(by("r1"), 0.09 + 1.0 / 63.0);
-
-        // w=0 = 关：分数与序逐位不变（加成恒 0）
-        let mut fused = vec![("p1".to_string(), 0.10), ("q1".to_string(), 0.05)];
-        let before: Vec<(String, f32)> = fused.clone();
-        session_boost(&mut fused, &sess, 0.0, 60);
-        assert_eq!(fused, before, "w=0 零漂移");
     }
 
     // ---- M5-T1 纯函数：recency_boost / weighted_score ----

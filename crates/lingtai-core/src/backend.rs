@@ -849,8 +849,8 @@ pub fn escape_like(s: &str) -> String {
 /// 两后端的 [`StoreBackend::transcript_neighbors`] 共用）：`rsplit_once
 /// ("-w")` 只剥**末位**窗编号分量，返回 `(key, w)`；末位分量非纯数字
 /// （如 `x-wiki`）、空分量或无 `-w` 分量的原生形态 → `None`（非 ingest
-/// 段落，不参与邻扩）。与 lib.rs `session_key_of` 同键域（会话级重排的
-/// 分组键）。
+/// 段落，不参与邻扩）。键域与 ingest 切段公共层的 `{会话键}-wNNN`
+/// 命名契约同源。
 pub(crate) fn parse_segment_session_id(session_id: &str) -> Option<(&str, u64)> {
     let (key, suffix) = session_id.rsplit_once("-w")?;
     if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -1726,8 +1726,8 @@ pub trait StoreBackend: Send + Sync {
     -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// （M91 T5，spec 2026-11-29 §1.2）段邻查：`seg_session_id` 形如
-    /// `{key}-w{nnn}`（ingest 切段公共层窗编号后缀，解析与 lib.rs
-    /// `session_key_of` 同键域），返回**与主段同 owner+machine+key** 的
+    /// `{key}-w{nnn}`（ingest 切段公共层窗编号后缀，解析走
+    /// [`parse_segment_session_id`]），返回**与主段同 owner+machine+key** 的
     /// `w ∈ [nnn-adjacent, nnn+adjacent]` 各段（不含自身），按 w 数值
     /// 升序（`-w9` < `-w10`——字典序不保数值序，排序在解析后数值域）。
     /// `adjacent = 0` / 形态不符（末位 `-w` 分量非纯数字 / 无分量——
@@ -2010,23 +2010,8 @@ pub trait StoreBackend: Send + Sync {
     /// 生产检索走 [`Self::knn`] 引擎下推、backfill 扫描走
     /// [`Self::memories_without_vector`]；本方法的现存调用方是 dream
     /// 升级级聚类批量取窗口成员向量（M5-T2）与跨后端一致性断言的
-    /// 直读检查（M45 起检索面 MMR 段改走 [`Self::vectors_for`] 批口——
-    /// 窗内候选读面，全表读退役）。
+    /// 直读检查。
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>>;
-
-    /// 按 id 批量取向量行 `(id, vec)`（M45 T1，R-M45-2）：**按输入序**
-    /// 返回有向量行的条目；无向量行/坏行的 id 静默缺席（与 MMR 段
-    /// 「无向量候选压尾」防御口径衔接——缺席即落选补尾，不阻断检索）；
-    /// 重复 id 按首现去重；空 ids 不触库。向量体与
-    /// [`Self::get_all_vectors`] 同 id 条目同一存储行、同一解码路径，
-    /// 逐位一致（等价换读的零漂移前提）。消费点：MMR 选择段窗内候选
-    /// 向量批取（M44 §12.40 递延——每查询 O(库向量量) 全表读治成
-    /// O(窗内候选数)）。规模上限：sqlite 轨动态 IN 占位受
-    /// SQLITE_MAX_VARIABLE_NUMBER（编译缺省 999）钳制——超限集整批
-    /// 返回 Err（明确失败，不静默截断）；现消费点窗上限 =
-    /// BM25_WEIGHT_WINDOW_CAP（200）远低于界无暴露，未来直接调用方传
-    /// 大集需自行分批。PG 轨 `= ANY($1)` 数组无此界。
-    async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>>;
 
     /// KNN 余弦近邻（M3-3，R-M4-1 扩 filter）：`query_vec` 对库内向量取
     /// top-k，返回 `(memory_id, cosine_score)` 按 score 降序（同分 id 升序，

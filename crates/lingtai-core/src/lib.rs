@@ -20,7 +20,6 @@ pub mod graph;
 pub mod http;
 pub mod index;
 pub mod llm;
-pub mod mmr;
 pub mod model;
 pub mod pg;
 pub mod reasons;
@@ -47,9 +46,7 @@ use crate::model::{
     proposal_kind_of,
 };
 use crate::sqlite::SqliteStore;
-use crate::vector::{
-    Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse, session_boost,
-};
+use crate::vector::{Embedder, Reranker, SearchWeights, TypeWeights, recency_boost, rrf_fuse};
 
 /// hybrid 检索：BM25 与向量两路各自的召回条数（M27 W1 起为槽位
 /// [`Lingtai::hybrid_recall`] 的缺省值——`[search] hybrid_recall` 经
@@ -82,9 +79,6 @@ const TRANSCRIPT_TOP_K: usize = 20;
 /// transcript_hits token 预算缺省（M91 T3，spec §1.2——chars/4 近似逐段
 /// 累计，超预算从尾部裁段，对齐 AML textual-v1 尾裁语义）。
 const TRANSCRIPT_BUDGET_TOKENS: usize = 16_000;
-/// 会话级两级重排权重缺省（M91 T3，spec §1.3-1：段加
-/// `w/(60+会话排名)`，starwingMem 部署值 w=0.5 起步——消融定去留）。
-const SESSION_WEIGHT: f64 = 0.5;
 /// M17 关键词改写指令（首行语义，逐字冻结——R-M60-3：只在其后追加
 /// 时间协议段，本段不动）。
 const REWRITE_SYS_PROMPT_BASE: &str = "你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。";
@@ -263,7 +257,7 @@ pub fn graph_hits_anchor(scope: Option<&str>) -> Option<String> {
 /// 检索单位 = ingest 段（`-wNNN`），`session_id` 为段行原生字段全形
 /// （`{会话键}-wNNN`）；`at` = 事件时间（`TranscriptRecord.at`，R-M91-6）；
 /// `snippet` = content 前 200 字符（`TranscriptSummary.excerpt` 同口径）；
-/// `score` = 通道内 RRF 融合分 + 会话级加成（[`vector::session_boost`]）。
+/// `score` = 通道内 RRF 融合分。
 /// REST `/api/search` additive 键 `transcript_hits` 与 MCP mem_search 包络
 /// 的渲染源（T4 消费；serialize 供 wire 投影）。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -353,26 +347,11 @@ pub struct Lingtai {
     /// 双臂负收益，作为提升杠杆证伪——收编为可配键）；serve 启动注入，
     /// eval 借此扩窗扫参。0 钳 1。
     hybrid_recall: RwLock<usize>,
-    /// MMR 多样性选择 λ（M44 T1，spec §12.40，`[search] mmr_lambda`）：
-    /// 缺省 0 = 整段短路（检索路径逐字节不变——零漂移铁门）；大于 0 时
-    /// hybrid 管线尾段（rerank 后、截断前）对加权窗
-    /// （min(BM25_WEIGHT_WINDOW_CAP, limit×4)）做 MMR 选择出 limit 条
-    /// （[`mmr::select`]——相关度与多样性均取 cosine（spec 公式两项
-    /// 同域，λ 与纸上标定同语义——T2 读数驱动返工）；cross-topic
-    /// 第二主题不再被同簇挤出 top-N）。无 embedder 的纯 BM25 降级路
-    /// 不走该段（短路零漂移）。serve 启动注入；core setter 钳 [0,1]
-    /// 防御直连调用方。
-    mmr_lambda: RwLock<f64>,
     /// transcripts 段检索通道总开关（M91 T3，spec §1.4 `[search]
     /// transcript_enabled`）：缺省 **false** = [`Lingtai::transcript_search`]
     /// 恒空返回（REST/MCP 面零新键——既有检索行为零漂移铁则）；serve
     /// 启动注入。读取时克隆快照，不跨 await 持锁。
     transcript_enabled: RwLock<bool>,
-    /// 会话级两级重排权重 w（M91 T3，`[search] session_weight`）：段分加
-    /// `w/(60+会话排名)`——会话得分 = 会话内融合分最高的前 5 段之和
-    /// （spec §1.3-1，starwingMem 部署值起步）。缺省
-    /// [`SESSION_WEIGHT`] = 0.5；0 = 关；负/NaN 钳 0（setter 单点）。
-    session_weight: RwLock<f64>,
     /// transcript 通道两路召回窗（M91 T3，`[search] transcript_top_k`）：
     /// 缺省 [`TRANSCRIPT_TOP_K`] = 20（spec §1.2——transcript_hits 独立
     /// top_k，不与 memory 通道共享 limit）；0 钳 1。serve 启动注入。
@@ -621,12 +600,10 @@ impl Lingtai {
             rerank_meta: RwLock::new(false),
             rewrite_both: RwLock::new(false),
             hybrid_recall: RwLock::new(HYBRID_RECALL),
-            mmr_lambda: RwLock::new(0.0),
             // M91 T3：transcripts 段检索通道缺省关（enabled=false——
             // [search] transcript_enabled 缺省一致的零漂移态；其余三键
             // 缺省 = spec §1.2/§1.3-1 起步值）
             transcript_enabled: RwLock::new(false),
-            session_weight: RwLock::new(SESSION_WEIGHT),
             transcript_top_k: RwLock::new(TRANSCRIPT_TOP_K),
             transcript_budget_tokens: RwLock::new(TRANSCRIPT_BUDGET_TOKENS),
             // M91 T5：邻段扩展缺省 0 = 不扩（[search] adjacent_w 缺省一致
@@ -1577,37 +1554,12 @@ impl Lingtai {
         *self.hybrid_recall.write().unwrap() = n.max(1);
     }
 
-    /// 注入 MMR 多样性选择 λ（M44 T1，`[search] mmr_lambda`；缺省 0 =
-    /// 整段短路，检索路径逐字节零漂移）。钳 [0,1]：λ 语义 = 相关度 vs
-    /// 多样性权衡（两项均 cosine 同域——1 = 纯语义相关序 cos 降序，
-    /// T2 返工口径），界外属配置错误按关闭/饱和处理；
-    /// NaN → 0（`f64::clamp` 对 NaN 传播 NaN，防御直连调用方——serve
-    /// 配置校验面对 <0 / >1 / NaN 先行明确报错，与
-    /// [`Lingtai::set_hybrid_recall`] 同款分工）。
-    pub fn set_mmr_lambda(&self, lambda: f64) {
-        let l = if lambda.is_finite() {
-            lambda.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        *self.mmr_lambda.write().unwrap() = l;
-    }
-
     /// 注入 transcripts 段检索通道总开关（M91 T3，`[search]
     /// transcript_enabled`；缺省 false = 通道恒空——零漂移铁则）。
     /// serve 启动注入；REST `/api/search` 与 MCP mem_search 两面（T4
     /// 包络）同读本槽（配置单点）。
     pub fn set_transcript_enabled(&self, on: bool) {
         *self.transcript_enabled.write().unwrap() = on;
-    }
-
-    /// 注入会话级两级重排权重（M91 T3，`[search] session_weight`；缺省
-    /// [`SESSION_WEIGHT`] = 0.5）。负/NaN 钳 0（该因子关——配置错误按
-    /// 关闭处理，`f64::max` 对 NaN 返回另一操作数，与
-    /// [`Lingtai::set_mmr_lambda`] 的 NaN 防御同款分工：core 面信任
-    /// 注入不重复判，serve 面不设专项校验）。
-    pub fn set_session_weight(&self, w: f64) {
-        *self.session_weight.write().unwrap() = w.max(0.0);
     }
 
     /// 注入 transcript 通道两路召回窗（M91 T3，`[search]
@@ -1637,8 +1589,7 @@ impl Lingtai {
     /// 注入邻段扩展窗（M91 T5，`[search] adjacent_w`；缺省 0 = 不扩——
     /// 零漂移铁则）。不设上限钳制：窗宽 = 会话内 ±w 段数，天然受会话
     /// 长度约束（LIKE 收窄在同 owner+machine+key 行集上，超大配置的
-    /// 实际开销 = 该会话段数）；0 = 关（与 [`Lingtai::set_mmr_lambda`]
-    /// 同款 opt-in 键口径）。
+    /// 实际开销 = 该会话段数）；0 = 关（opt-in 键口径）。
     pub fn set_adjacent_w(&self, w: usize) {
         *self.adjacent_w.write().unwrap() = w;
     }
@@ -2805,95 +2756,13 @@ impl Lingtai {
                 }
             }
         }
-        // ---- M44 T1（spec §12.40）：MMR 多样性选择段（rerank 后、截断前）----
-        // 门：mmr_lambda > 0（缺省 0 整段短路——零向量读取零重排，检索
-        // 路径逐字节不变，零漂移铁门）且加权序长于 limit（否则无选择面，
-        // select 对池 ≤ k 保输入序）。本段位于 embedder 在场分支的管线
-        // 尾段——embedder 缺席/嵌入失败的纯 BM25 降级路根本不走这里
-        //（无 embedder 形态 MMR 短路零漂移）。**分工（T2 读数驱动返工）：
-        // 候选窗截取用融合序**（窗 = 加权 top min(BM25_WEIGHT_WINDOW_CAP,
-        // limit×4) 条——4× 余量：limit 内全同簇时窗外异簇仍可入选；上限
-        // 沿 M6-B1 钳制教义），**窗内 MMR 打分两项均 cosine**（rel =
-        // cos(qvec, cand)，div = 候选两两 cos——spec 公式同域，λ 与纸上
-        // 标定同语义；融合分不进 MMR 打分，cands 元组携带仅为窗截取后
-        // 的接口保真）。候选向量：knn 路只回 (id, score) 不回向量，走
-        // vectors_for(窗内候选 ids) 批取（M45 T1 治 O(库向量量) 全表读
-        // 为 O(窗内候选数)——批口与全量读同 id 向量逐位一致，等价换读
-        // 零漂移）；缺向量 id 静默缺席（R-M45-2，与「无向量候选压尾」
-        // 防御同口径）。
-        // 读取失败仅 warn 保持加权序（rerank 失败同款铁则——多样性是序
-        // 增益件非正确性路径）。无向量行/维度漂移的候选不参与选择，落选
-        // 者一律按原加权序补尾：MMR 只重排呈现序不丢候选，截断语义仍由
-        // limit 承担
-        let mmr_lambda = *self.mmr_lambda.read().unwrap();
-        // M45 T3：MMR 前加权序排名快照（explain 用，无请求零成本）——
-        // 选择段实际执行（cands.len() > limit 且向量批读成功）时填充；
-        // 呈现序被 MMR 重排后，HitExplain::pre_mmr_rank 与最终呈现位
-        // 对照即位移观测
-        let mut mmr_pre_rank: HashMap<String, u32> = HashMap::new();
-        if mmr_lambda > 0.0 && order.len() > limit {
-            let window = BM25_WEIGHT_WINDOW_CAP.min(limit.saturating_mul(4));
-            let window_ids: Vec<String> = order.iter().take(window).cloned().collect();
-            match self.store.vectors_for(&window_ids).await {
-                Ok(pairs) => {
-                    let vec_by_id: HashMap<String, Vec<f32>> = pairs
-                        .into_iter()
-                        .filter(|(_, v)| v.len() == qvec.len())
-                        .collect();
-                    let cands: Vec<(String, f32, Vec<f32>)> = order
-                        .iter()
-                        .take(window)
-                        .filter_map(|id| {
-                            vec_by_id.get(id).map(|v| {
-                                (
-                                    id.clone(),
-                                    score_by_id.get(id).copied().unwrap_or(0.0),
-                                    v.clone(),
-                                )
-                            })
-                        })
-                        .collect();
-                    if cands.len() > limit {
-                        // 快照取选择段执行前（= MMR 重排前）的加权序排名
-                        if explain {
-                            mmr_pre_rank = order
-                                .iter()
-                                .enumerate()
-                                .map(|(i, id)| (id.clone(), (i + 1) as u32))
-                                .collect();
-                        }
-                        let sel = mmr::select(&cands, &qvec, limit, mmr_lambda as f32);
-                        let mut seen = std::collections::HashSet::with_capacity(sel.len());
-                        let mut reordered: Vec<String> = sel
-                            .into_iter()
-                            .map(|i| {
-                                seen.insert(cands[i].0.as_str());
-                                cands[i].0.clone()
-                            })
-                            .collect();
-                        // 落选/无向量/窗外候选按原加权序补尾
-                        reordered.extend(
-                            order
-                                .iter()
-                                .filter(|id| !seen.contains(id.as_str()))
-                                .cloned(),
-                        );
-                        order = reordered;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "MMR vector fetch failed; keeping weighted order");
-                }
-            }
-        }
         order.truncate(limit);
 
         // 组装 SearchHit：score 取（加权后的）融合分；snippet 优先 BM25 高亮，
         // 纯向量命中的条目取正文前 100 字作纯文本摘要；explain 请求时附
         // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
         // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——M40
-        // 起 type 项入分解，未开/identity 时键不出现零漂移；M45 起
-        // pre_mmr_rank 述 MMR 序位移，选择段执行时在场，不进恒等式）；
+        // 起 type 项入分解，未开/identity 时键不出现零漂移）；
         // M86 A2 起 sources 自候选元数据回带（by_id 已在场零额外查询，
         // 候选缺项的瞬时漂移防御路径回空）
         let bm25_by_id: HashMap<&str, &SearchHit> =
@@ -2915,7 +2784,6 @@ impl Lingtai {
                 recency_boost: explain_parts.get(id).and_then(|(b, _, _)| *b),
                 confidence_w: explain_parts.get(id).map(|(_, cw, _)| *cw).unwrap_or(0.0),
                 type_w: explain_parts.get(id).and_then(|(_, _, tw)| *tw),
-                pre_mmr_rank: mmr_pre_rank.get(id.as_str()).copied(),
                 final_score: score,
             });
             hits.push(SearchHit {
@@ -3073,7 +2941,7 @@ impl Lingtai {
     /// 批取底账行回带溯源指针（消费方免二次 `mem_source`）。融合路不走
     /// 本口——组装点候选元数据已在场（by_id，零额外查询）。批取失败仅
     /// warn 留空：sources 是可用性增益件非正确性路径（命中集本身不受
-    /// 影响，与 rerank/MMR 失败保序同款铁则）。
+    /// 影响，与 rerank 失败保序同款铁则）。
     async fn backfill_hit_sources(&self, hits: &mut [SearchHit]) {
         if hits.is_empty() {
             return;
@@ -3120,10 +2988,7 @@ impl Lingtai {
     /// 共用配置单点）→ 段行回填
     /// （[`StoreBackend::get_transcripts_by_ids`] 单发薄查询；**单行
     /// decode 容错在后端单点**——占位/坏行 warn 跳过，回填缺席的段
-    /// 不外浮：会话归属与命中载荷都无从谈起）→ [`session_boost`]
-    /// 会话级两级重排（归属 = `session_id` 原生字段剥 `-wNNN` 后缀
-    /// 〔[`session_key_of`]〕，**非指针回溯**；k 固定 [`RRF_K`]=60——
-    /// R-M91 起步值，不与 `[search] rrf_k` 联动，调参递延 spec §6）→
+    /// 不外浮：会话归属与命中载荷都无从谈起）→
     /// 组装 [`TranscriptHit`]（snippet = content 前 200 字符，
     /// `TranscriptSummary.excerpt` 同口径）→ truncate(limit) → token
     /// 预算尾裁（`transcript_budget_tokens`：snippet chars/4 近似逐段
@@ -3228,15 +3093,6 @@ impl Lingtai {
         if fused.is_empty() {
             return Ok(Vec::new());
         }
-        // 会话级两级重排（会话得分/排名语义见 vector::session_boost）
-        let session_weight = *self.session_weight.read().unwrap();
-        let sess_of = |id: &str| -> String {
-            by_id
-                .get(id)
-                .map(|r| session_key_of(&r.session_id))
-                .unwrap_or_default()
-        };
-        session_boost(&mut fused, &sess_of, session_weight as f32, RRF_K);
         // 组装（融合序）→ 截断 limit → token 预算尾裁（chars/4 近似；
         // 首段保底：预算过小不至于空手而归——与「截断先丢原文块」的
         // 可用性取向一致）
@@ -3397,9 +3253,6 @@ impl Lingtai {
                 recency_boost: b,
                 confidence_w: cw,
                 type_w,
-                // M45 T3：降级路 MMR 结构性缺席（无 embedder 即无 MMR 段）
-                // ——恒 None 键不出现（与 hybrid 路字段同构收口）
-                pre_mmr_rank: None,
                 final_score: h.score,
             });
         };
@@ -3717,21 +3570,6 @@ fn clean_rewrite(raw: &str) -> Option<String> {
 /// 都是**用户键入**查询字面，严格 400 契约（REST 面语义源）不动。
 fn llm_rewrite_salvage(rewritten: &Option<String>, original: &str) -> bool {
     rewritten.as_deref().is_some_and(|r| r != original)
-}
-
-/// 段 session_id（`{会话键}-wNNN`，ingest 切段公共层的窗编号后缀）→
-/// 会话键（M91 T3，会话级两级重排的分组键）：`rsplit_once("-w")` 只剥
-/// **末位**窗编号分量（会话键自身含 `-w` 前缀成分不误剥——取最后一次
-/// 出现）；末位分量非纯数字（如 `x-wiki`）或无 `-w` 分量的原生形态
-/// 原样返回（防御性兜底——非 ingest 段落不参与本通道，形态不符不
-/// 强拆）。与 T5 `transcript_neighbors` 的 `{key}-w{nnn}` 解析同键域。
-fn session_key_of(session_id: &str) -> String {
-    match session_id.rsplit_once("-w") {
-        Some((key, suffix)) if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) => {
-            key.to_string()
-        }
-        _ => session_id.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -4937,7 +4775,7 @@ mod tests {
 
 #[cfg(test)]
 mod hybrid_tests {
-    use super::{AutoReviewPolicy, BackfillReport, Lingtai, session_key_of};
+    use super::{AutoReviewPolicy, Lingtai};
     use crate::backend::VersionRow;
     use crate::index::{HitExplain, MemFilter};
     use crate::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
@@ -5423,19 +5261,6 @@ mod hybrid_tests {
         assert_eq!(hits.len(), 1, "共享产物应驱动段命中：{hits:?}");
         assert_eq!(hits[0].session_id, "s-w001");
         // wiremock drop 时校验 expect(1)：任何第二次改写调用都会在此败
-    }
-
-    /// M91 T3：会话键剥离——只剥末位 `-wNNN` 窗编号（rsplit_once 语义，
-    /// 会话键自身含 `-w` 成分不误剥）；末位非数字 / 无后缀形态原样返回
-    /// （防御性兜底）。
-    #[test]
-    fn session_key_strips_trailing_window_suffix_only() {
-        let k = session_key_of;
-        assert_eq!(k("s-w001"), "s");
-        assert_eq!(k("sess-t-w012"), "sess-t");
-        assert_eq!(k("weave-w02-w007"), "weave-w02");
-        assert_eq!(k("x-wiki"), "x-wiki");
-        assert_eq!(k("plain"), "plain");
     }
 
     // ---- M91 T6（R-M91-4）：写路径索引联动——轮换旧行清理（控制器
@@ -6212,9 +6037,7 @@ mod hybrid_tests {
                 inner: std::sync::Arc::new(inner),
                 fail_list: std::sync::atomic::AtomicBool::new(false),
                 knn_ks: Default::default(),
-                vectors_for_ids: Default::default(),
                 fail_aliases: std::sync::atomic::AtomicBool::new(false),
-                get_all_vectors_calls: Default::default(),
             });
             let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
                 .await
@@ -6307,975 +6130,6 @@ mod hybrid_tests {
                 "槽位 41：窗 max(40, 41) = 41 入窗，confidence 加权上位浮现"
             );
         }
-    }
-
-    // ---- M44 T1：MMR 多样性选择段（管线三态：开/关/降级）----
-
-    /// 双主题语料（M44 读数实证的 cross-topic 形态，T2 返工后按 spec
-    /// 公式（两项均 cosine）重设几何）：查询 q=[1,0]；A 簇五条在 q 一侧
-    /// 张角 20°–22°（互相 cosine≥0.999，对 q cosine 0.940→0.927 依
-    /// 插入序递减）；B 簇两条互相重合、在 q **另一侧**张角 35°（对 q
-    /// cosine 0.819，与 A 簇夹角 55°–57° → cosine 0.55–0.57）。纯相关
-    /// 序（cos 或融合序同序——查询与全部正文零字符重叠，BM25 路空，
-    /// 融合序 = 纯向量路 rank 序）A1..A5 全部高于 B → 无 MMR 时 B 簇
-    /// 整体被同簇挤出 top-5；λ=0.7 下 0.7·Δrel(0.083) < 0.3·Δsim(0.43)
-    /// → B1 第二条入窗（spec 公式的均衡点，T1 语料在旧 rel 形态下
-    /// 构造、新公式下 B 的 rel 差不可越——故重设）。
-    const MMR_QUERY: &str = "正交双题探测问句";
-    const MMR_A_BODY: &str = "甲簇同向近邻载荷样例";
-    const MMR_B_BODY: &str = "乙簇同向近邻载荷样例";
-
-    async fn seed_two_topic_corpus(lt: &Lingtai) -> (Vec<String>, Vec<String>) {
-        // 依插入序对查询 [1, 0] 的 cosine 递减（张角 20°→22°，单位向量
-        // 近似——向量路 rank = 插入序，融合序 = a_ids 原序，断言可读）
-        let a_vecs: [[f32; 2]; 5] = [
-            [0.93969, 0.34202], // 20.0°
-            [0.93667, 0.35021], // 20.5°
-            [0.93358, 0.35837], // 21.0°
-            [0.93042, 0.36650], // 21.5°
-            [0.92718, 0.37461], // 22.0°
-        ];
-        let mut a_ids = Vec::with_capacity(a_vecs.len());
-        for v in a_vecs {
-            let m = lt.add(sem(None, MMR_A_BODY, "personal:hjx")).await.unwrap();
-            lt.store.upsert_vector(&m.id, 2, &v).await.unwrap();
-            a_ids.push(m.id);
-        }
-        let mut b_ids = Vec::with_capacity(2);
-        for _ in 0..2 {
-            let m = lt.add(sem(None, MMR_B_BODY, "personal:hjx")).await.unwrap();
-            // 张角 −35°（q 另一侧）：与 A 簇夹角 55°–57°，远簇
-            lt.store
-                .upsert_vector(&m.id, 2, &[0.81915, -0.57358])
-                .await
-                .unwrap();
-            b_ids.push(m.id);
-        }
-        (a_ids, b_ids)
-    }
-
-    /// 假 embeddings：只应答 MMR 双主题查询（[1, 0]——A/B 簇张角平分线）。
-    async fn mmr_query_embedding_server() -> MockServer {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .and(body_json(json!({
-                "model": "test-embed-model",
-                "input": [MMR_QUERY],
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data": [{"index": 0, "embedding": [1.0, 0.0]}]
-            })))
-            .mount(&server)
-            .await;
-        server
-    }
-
-    /// ② 零漂移锁：`mmr_lambda = 0`（缺省/显式）输出与关态逐字节同序；
-    /// 开过 λ>0 再退回 0，输出仍逐字节回到关态（λ 可完全退场，不留痕）。
-    #[tokio::test]
-    async fn mmr_lambda_zero_off_state_is_byte_identical() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let (a_ids, _b_ids) = seed_two_topic_corpus(&lt).await;
-        let server = mmr_query_embedding_server().await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        // 显式 λ=0（= 缺省关态）：纯相关度序，A 簇霸占 top-5
-        lt.set_mmr_lambda(0.0);
-        let off = lt
-            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        assert_eq!(
-            off.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
-            a_ids,
-            "λ=0 关态 = 纯相关度序（同簇霸占 top-5）"
-        );
-        // 开一轮 λ>0 再退回 0：逐字节回到关态（零漂移锁）
-        lt.set_mmr_lambda(0.7);
-        let _on = lt
-            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        lt.set_mmr_lambda(0.0);
-        let off2 = lt
-            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        assert_eq!(
-            format!("{off:?}"),
-            format!("{off2:?}"),
-            "λ 退场后逐字节同序"
-        );
-    }
-
-    /// ③ λ>0 双主题场景：MMR 选择段使第二主题代表入 top-5——首条仍纯
-    /// 相关度 argmax（A1），第二条换异簇 B1（近重复 A2 被多样性惩罚
-    /// 压后），随后同簇按相关度补位；全序确定性锁定。
-    #[tokio::test]
-    async fn mmr_lambda_positive_admits_second_topic() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let (a_ids, b_ids) = seed_two_topic_corpus(&lt).await;
-        let server = mmr_query_embedding_server().await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        // 前置（读数实证回放）：λ=0 第二主题被同簇挤出 top-5
-        let off = lt
-            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        assert!(
-            !off.iter().any(|h| b_ids.contains(&h.id)),
-            "λ=0：B 簇整体在 top-5 外"
-        );
-
-        // λ=0.7：B1 入 top-5（位 2），序确定性锁定
-        lt.set_mmr_lambda(0.7);
-        let on = lt
-            .hybrid_search(MMR_QUERY, &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        assert_eq!(
-            on.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
-            vec![
-                a_ids[0].clone(),
-                b_ids[0].clone(),
-                a_ids[1].clone(),
-                a_ids[2].clone(),
-                a_ids[3].clone(),
-            ],
-            "A1（argmax 相关度）→ B1（异簇入窗）→ A2 → A3 → A4"
-        );
-    }
-
-    /// ④ 无 embedder 纯 BM25 形态：λ>0 与 λ=0 输出逐字节同序（MMR 段
-    /// 只在 embedder 在场的管线尾段，降级路根本不走）；向量行在场与否
-    /// 无关（短路门是 embedder 在场性，不是「无向量」）。
-    #[tokio::test]
-    async fn mmr_no_embedder_form_short_circuits_zero_drift() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let m1 = lt
-            .add(sem(None, "连接池上限调优语句甲", "personal:hjx"))
-            .await
-            .unwrap();
-        let m2 = lt
-            .add(sem(None, "连接池上限调优语句乙", "personal:hjx"))
-            .await
-            .unwrap();
-        lt.store
-            .upsert_vector(&m1.id, 2, &[0.99, 0.05])
-            .await
-            .unwrap();
-        lt.store
-            .upsert_vector(&m2.id, 2, &[0.7, 0.7])
-            .await
-            .unwrap();
-
-        lt.set_mmr_lambda(0.7);
-        let on = lt
-            .hybrid_search("连接池 调优", &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        lt.set_mmr_lambda(0.0);
-        let off = lt
-            .hybrid_search("连接池 调优", &MemFilter::default(), 5)
-            .await
-            .unwrap();
-        assert!(!on.is_empty(), "语料可检索（防空集空比较）");
-        assert_eq!(
-            format!("{on:?}"),
-            format!("{off:?}"),
-            "纯 BM25 降级路 MMR 短路零漂移"
-        );
-    }
-
-    /// ⑤ M45 T1 效率锚：MMR 段向量读面 = **窗内候选数**（vectors_for
-    /// 批口），get_all_vectors 全表读退役（TouchFail 双记录面实证——
-    /// 每查询 O(库向量量) 治成 O(窗内候选数)）。窗 = min(CAP, limit×4)，
-    /// 12 条候选 + limit=2 → 窗 8；截断语义仍由 limit 承担。
-    #[tokio::test]
-    async fn mmr_vector_read_surface_is_window_not_full_table() {
-        let dir = tempfile::tempdir().unwrap();
-        let inner =
-            crate::sqlite::SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
-        let inject = std::sync::Arc::new(TouchFail {
-            inner: std::sync::Arc::new(inner),
-            fail_list: std::sync::atomic::AtomicBool::new(false),
-            knn_ks: Default::default(),
-            vectors_for_ids: Default::default(),
-            fail_aliases: std::sync::atomic::AtomicBool::new(false),
-            get_all_vectors_calls: Default::default(),
-        });
-        let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
-            .await
-            .unwrap();
-        // 12 条同题语料（BM25 与向量双路召回 → 融合序 12 条 > limit=2，
-        // MMR 门开）；向量对查询 [1,0] 逐条微张角（窗内打分面非退化）
-        for i in 0..12 {
-            let m = lt
-                .add(sem(
-                    None,
-                    &format!("连接池调优载荷样例第{i:02}号"),
-                    "personal:hjx",
-                ))
-                .await
-                .unwrap();
-            let a = (20.0f32 + i as f32 * 0.5).to_radians();
-            lt.store
-                .upsert_vector(&m.id, 2, &[a.cos(), a.sin()])
-                .await
-                .unwrap();
-        }
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0]}]})),
-            )
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        lt.set_mmr_lambda(0.7);
-        let hits = lt
-            .hybrid_search("连接池 调优", &MemFilter::default(), 2)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 2, "limit 截断语义不变");
-        // 全表读退役：MMR 段不再触 get_all_vectors
-        assert_eq!(
-            inject
-                .get_all_vectors_calls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "get_all_vectors 全表读退役（M45）"
-        );
-        // 读面 = 窗内候选数：单次批取，ids 恰为 min(CAP, limit×4) = 8 条
-        let calls = inject.vectors_for_ids.lock().unwrap().clone();
-        assert_eq!(calls.len(), 1, "单次批取");
-        let window = crate::BM25_WEIGHT_WINDOW_CAP.min(2_usize.saturating_mul(4));
-        assert_eq!(
-            calls[0].len(),
-            window,
-            "读面 = 窗内候选数 min(CAP, limit×4) = 8，而非 12 条全量"
-        );
-        let mut uniq = std::collections::HashSet::new();
-        assert!(
-            calls[0].iter().all(|id| uniq.insert(id.as_str())),
-            "窗 ids 无重复"
-        );
-    }
-
-    /// ⑥ M45 T3：MMR 观测进 explain——选择段实际执行时每命中附
-    /// `pre_mmr_rank`（MMR 前加权序排名，1 起；rerank 后、选择段前快照），
-    /// 与最终呈现位（hits 数组序）对照即 MMR 位移。③ 同语料同几何
-    /// （λ=0.7）：全序 [A1,B1,A2,A3,A4] × pre [1,6,2,3,4]——B1 呈现位
-    /// 2 / pre 6 = 异簇上位的位移证据；A1 首条纯相关 argmax 原位。
-    #[tokio::test]
-    async fn mmr_explain_pre_mmr_rank_observes_displacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let (a_ids, b_ids) = seed_two_topic_corpus(&lt).await;
-        let server = mmr_query_embedding_server().await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        lt.set_mmr_lambda(0.7);
-        let out = lt
-            .hybrid_search_explain(MMR_QUERY, &MemFilter::default(), None, 5)
-            .await
-            .unwrap();
-        assert_eq!(
-            out.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
-            vec![
-                a_ids[0].clone(),
-                b_ids[0].clone(),
-                a_ids[1].clone(),
-                a_ids[2].clone(),
-                a_ids[3].clone(),
-            ],
-            "③ 同款全序（A1→B1→A2→A3→A4）"
-        );
-        let pre: Vec<Option<u32>> = out
-            .hits
-            .iter()
-            .map(|h| h.explain.as_ref().and_then(|e| e.pre_mmr_rank))
-            .collect();
-        assert_eq!(
-            pre,
-            vec![Some(1), Some(6), Some(2), Some(3), Some(4)],
-            "pre_mmr_rank = MMR 前加权序排名（B1 pre 6 → 呈现位 2 的位移）"
-        );
-    }
-
-    /// ⑦ M45 T3 零漂移锁：`pre_mmr_rank` 仅在选择段实际执行时在场——
-    /// λ=0（缺省关）、λ>0 但无选择面（加权序 ≤ limit，选择段短路）、无
-    /// embedder 纯 BM25 降级路（MMR 结构性缺席，attach 同构 None）三态
-    /// 全 None（wire 键不出现——type_w 同款 additive 形态）。
-    #[tokio::test]
-    async fn mmr_explain_pre_mmr_rank_absent_off_noop_and_degraded() {
-        // λ=0：字段缺席（选择段门不开）
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-            let _ = seed_two_topic_corpus(&lt).await;
-            let server = mmr_query_embedding_server().await;
-            lt.set_embedder(Some(embedder_for(&server.uri())));
-            lt.set_mmr_lambda(0.0);
-            let out = lt
-                .hybrid_search_explain(MMR_QUERY, &MemFilter::default(), None, 5)
-                .await
-                .unwrap();
-            assert!(!out.hits.is_empty(), "语料可检索（防空集空比较）");
-            assert!(
-                out.hits
-                    .iter()
-                    .all(|h| h.explain.as_ref().unwrap().pre_mmr_rank.is_none()),
-                "λ=0 → pre_mmr_rank 缺席（键不出现）"
-            );
-        }
-        // λ>0 无选择面（limit ≥ 加权序长）：选择段短路，字段缺席
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-            let _ = seed_two_topic_corpus(&lt).await;
-            let server = mmr_query_embedding_server().await;
-            lt.set_embedder(Some(embedder_for(&server.uri())));
-            lt.set_mmr_lambda(0.7);
-            let out = lt
-                .hybrid_search_explain(MMR_QUERY, &MemFilter::default(), None, 10)
-                .await
-                .unwrap();
-            assert_eq!(out.hits.len(), 7, "7 条全回（limit 10 截断前）");
-            assert!(
-                out.hits
-                    .iter()
-                    .all(|h| h.explain.as_ref().unwrap().pre_mmr_rank.is_none()),
-                "无选择面（加权序 ≤ limit）→ pre_mmr_rank 缺席"
-            );
-        }
-        // 无 embedder 降级路：MMR 段不在该管线上，attach 恒 None（同构）
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let lt = Lingtai::open(dir.path()).unwrap();
-            lt.add(sem(
-                Some("包管理"),
-                "统一使用 pnpm 安装依赖，禁止混用 npm",
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-            lt.set_mmr_lambda(0.7);
-            let out = lt
-                .hybrid_search_explain("pnpm 依赖", &MemFilter::default(), None, 5)
-                .await
-                .unwrap();
-            assert!(!out.hits.is_empty(), "语料可检索（防空集空比较）");
-            assert!(
-                out.hits
-                    .iter()
-                    .all(|h| h.explain.as_ref().unwrap().pre_mmr_rank.is_none()),
-                "纯 BM25 降级路 → pre_mmr_rank 缺席（MMR 结构性缺席）"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn embedder_none_hybrid_equals_bm25() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
-        let a = lt
-            .add(sem(
-                Some("包管理"),
-                "统一使用 pnpm 安装依赖，禁止混用 npm",
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-        let b = lt
-            .add(sem(
-                Some("包管理乙"),
-                "统一使用 pnpm 执行脚本，禁止混用 yarn",
-                "team:eng",
-            ))
-            .await
-            .unwrap();
-        let _ = b;
-
-        let sync = lt.search("pnpm 依赖", &MemFilter::default(), 10).unwrap();
-        assert!(sync.iter().any(|h| h.id == a.id));
-        let hybrid = lt
-            .hybrid_search("pnpm 依赖", &MemFilter::default(), 10)
-            .await
-            .unwrap();
-        assert_eq!(
-            sync.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
-            hybrid.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
-            "embedder None → hybrid 等价纯 BM25"
-        );
-    }
-
-    #[tokio::test]
-    async fn query_embed_failure_degrades_to_pure_bm25() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let a = lt
-            .add(sem(
-                None,
-                "统一使用 pgbouncer 缓解连接耗尽的问题",
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-        lt.store.upsert_vector(&a.id, 2, &[0.9, 0.1]).await.unwrap();
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        let hits = lt
-            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
-            .await
-            .unwrap();
-        assert!(
-            hits.iter().any(|h| h.id == a.id),
-            "查询嵌入失败 → warn 降级为纯 BM25，命中不丢：{hits:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn vector_path_respects_mem_filter() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let (a_id, _b_id) = seed_semantic_neighbors(&lt).await;
-        let server = query_embedding_server().await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        // scope 过滤：A 在 personal:hjx，filter scope=team:eng → 向量路不得浮现 A
-        let f = MemFilter {
-            scope: Some(vec!["team:eng".into()]),
-            ..MemFilter::default()
-        };
-        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
-        assert!(
-            !hits.iter().any(|h| h.id == a_id),
-            "向量路须遵守 scope 过滤"
-        );
-
-        // type 过滤：A 是 semantic，filter type=episodic → 不浮现
-        let f = MemFilter {
-            type_: Some(vec![MemoryType::Episodic]),
-            ..MemFilter::default()
-        };
-        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
-        assert!(!hits.iter().any(|h| h.id == a_id), "向量路须遵守 type 过滤");
-
-        // conflict 状态：A 置 conflict 后对任何查询不可见（向量路同样遵守）
-        lt.set_status(&a_id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
-            .await
-            .unwrap();
-        let hits = lt
-            .hybrid_search(QUERY, &MemFilter::default(), 10)
-            .await
-            .unwrap();
-        assert!(
-            !hits.iter().any(|h| h.id == a_id),
-            "conflict 不得经向量路浮现"
-        );
-    }
-
-    /// R-M4-1（hybrid 层验收，sqlite 后端）：被过滤项占满向量路 top-30
-    /// 窗口时，窗口外的合格项仍须经向量路召回。35 条 scope=team:eng 的
-    /// 近邻填充项 + 1 条 scope=personal:hjx 的远邻合格项（查询向量贴近
-    /// 填充、远离合格）；MemFilter scope=personal:hjx 下 BM25 路零命中
-    /// （填充项被 scope 过滤、合格项与查询零词重叠）→ 命中只能来自
-    /// 向量路的 pre-filter 召回（knn 过滤后取 top-30，而非过滤前）。
-    #[tokio::test]
-    async fn hybrid_vector_path_recalls_beyond_filtered_top30() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let server = query_embedding_server().await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-        for i in 0..35 {
-            let m = lt
-                .add(sem(
-                    None,
-                    &format!("前端构建填充正文编号 {i:02}，内容互不相同"),
-                    "team:eng",
-                ))
-                .await
-                .unwrap();
-            lt.store
-                .upsert_vector(&m.id, 2, &[0.9, 0.2 + i as f32 * 0.001])
-                .await
-                .unwrap();
-        }
-        let qualified = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
-        lt.store
-            .upsert_vector(&qualified.id, 2, &[0.1, 0.99])
-            .await
-            .unwrap();
-
-        let f = MemFilter {
-            scope: Some(vec!["personal:hjx".into()]),
-            ..MemFilter::default()
-        };
-        // 前置：BM25 路（scope 过滤后）对查询零命中——命中只能来自向量路
-        assert!(
-            lt.search(QUERY, &f, 10).unwrap().is_empty(),
-            "前置失败：BM25 路应零命中（语料需换词）"
-        );
-        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
-        assert!(
-            hits.iter().any(|h| h.id == qualified.id),
-            "过滤项占满 top-30 窗口时窗口外合格项必须召回（R-M4-1）：{hits:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn rerank_top_window_configurable() {
-        // [search] rerank_top（M26+）：缺省 20 = 现状；扩窗后送精排的
-        // 条数随窗口走（mock 请求 texts 长度断言），窗外条目仍融合序
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        for i in 0..22 {
-            let m = lt
-                .add(sem(None, &format!("窗口语料条目 {i} 各异"), "personal:hjx"))
-                .await
-                .unwrap();
-            lt.store
-                .upsert_vector(&m.id, 2, &[0.9 - (i % 5) as f32 * 0.1, 0.1])
-                .await
-                .unwrap();
-        }
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
-            )
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-        // 缺省窗 20：mock 按实际到达条数回序（score 全 0 = 融合序保持，
-        // 请求体长度即断言面——wiremock body_partial_json 不便数组长，
-        // 改用回调式响应按请求回填 + 长度断言走期望计数）
-        let hit20 = Mock::given(method("POST"))
-            .and(path("/rerank"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"index": 0, "score": 0.0}
-            ])))
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
-        lt.set_reranker(Some(
-            Reranker::new(&RerankerCfg {
-                base_url: server.uri(),
-                ..Default::default()
-            })
-            .unwrap(),
-        ));
-        let _ = lt
-            .hybrid_search("窗口", &MemFilter::default(), 22)
-            .await
-            .unwrap();
-        drop(hit20);
-        // mock 请求体里 texts 数量：经 server 收到的请求核对
-        let reqs: Vec<_> = server.received_requests().await.unwrap();
-        let rr: Vec<&wiremock::Request> = reqs
-            .iter()
-            .filter(|r| r.url.path().ends_with("/rerank"))
-            .collect();
-        assert_eq!(rr.len(), 1);
-        let texts = rr[0].body_json::<serde_json::Value>().unwrap()["texts"]
-            .as_array()
-            .unwrap()
-            .len();
-        assert_eq!(texts, 20, "缺省精排窗 = 20");
-        // 扩窗 22：再跑一次，请求 texts = 22
-        Mock::given(method("POST"))
-            .and(path("/rerank"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"index": 0, "score": 0.0}
-            ])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        lt.set_rerank_top(22);
-        let _ = lt
-            .hybrid_search("窗口", &MemFilter::default(), 22)
-            .await
-            .unwrap();
-        let reqs2: Vec<_> = server.received_requests().await.unwrap();
-        let rr2: Vec<&wiremock::Request> = reqs2
-            .iter()
-            .filter(|r| r.url.path().ends_with("/rerank"))
-            .collect();
-        assert_eq!(rr2.len(), 2);
-        let texts2 = rr2[1].body_json::<serde_json::Value>().unwrap()["texts"]
-            .as_array()
-            .unwrap()
-            .len();
-        assert_eq!(texts2, 22, "扩窗后精排窗随 rerank_top");
-    }
-
-    #[tokio::test]
-    async fn rerank_rewrites_fused_order_and_failure_keeps_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        // 3 条 BM25 均命中「rerank」的记忆 + 各自向量（两路均有候选）
-        let mut mems: Vec<Memory> = Vec::with_capacity(3);
-        for i in 0..3 {
-            mems.push(
-                lt.add(sem(
-                    Some(&format!("排序标题{i}")),
-                    &format!("rerank 关键词正文编号 {i}，内容各不相同"),
-                    "personal:hjx",
-                ))
-                .await
-                .unwrap(),
-            );
-        }
-        for (i, m) in mems.iter().enumerate() {
-            lt.store
-                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
-                .await
-                .unwrap();
-        }
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
-            )
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        // 先取无 reranker 的融合序（顺序的期望基准）
-        let order0: Vec<String> = lt
-            .hybrid_search("rerank", &MemFilter::default(), 10)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
-        assert_eq!(order0.len(), 3);
-
-        // rerank mock：请求体 = {query, texts=[order0 的 title\n\nbody 顺序]}，反序返回
-        let mut texts0: Vec<String> = Vec::with_capacity(order0.len());
-        for id in &order0 {
-            let m = lt.get(id).await.unwrap().unwrap();
-            texts0.push(match &m.title {
-                Some(t) => format!("{t}\n\n{}", m.body),
-                None => m.body,
-            });
-        }
-        Mock::given(method("POST"))
-            .and(path("/rerank"))
-            .and(body_json(json!({"query": "rerank", "texts": texts0})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"index": 2, "score": 0.9},
-                {"index": 1, "score": 0.5},
-                {"index": 0, "score": 0.1},
-            ])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        lt.set_reranker(Some(
-            Reranker::new(&RerankerCfg {
-                base_url: server.uri(),
-                ..Default::default()
-            })
-            .unwrap(),
-        ));
-
-        let hits = lt
-            .hybrid_search("rerank", &MemFilter::default(), 10)
-            .await
-            .unwrap();
-        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![order0[2].as_str(), order0[1].as_str(), order0[0].as_str()],
-            "reranker 应把融合序改写为精排序"
-        );
-
-        // rerank 500 → warn，融合序保持
-        let server2 = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/rerank"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("rerank boom"))
-            .mount(&server2)
-            .await;
-        lt.set_reranker(Some(
-            Reranker::new(&RerankerCfg {
-                base_url: server2.uri(),
-                ..Default::default()
-            })
-            .unwrap(),
-        ));
-        let hits = lt
-            .hybrid_search("rerank", &MemFilter::default(), 10)
-            .await
-            .unwrap();
-        assert_eq!(
-            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
-            order0,
-            "rerank 失败 → 融合序保持"
-        );
-    }
-
-    #[tokio::test]
-    async fn embed_memory_upserts_text_shape_and_degrades() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 3).unwrap();
-        let m = lt
-            .add(sem(
-                Some("嵌入标题"),
-                "嵌入正文内容至少十个字符",
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-
-        // embedder None → Ok 空转，无向量行
-        lt.embed_memory(&m.id).await.unwrap();
-        assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
-
-        // 正常：请求体 = title + "\n\n" + body；向量行按返回维度落库
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .and(body_json(json!({
-                "model": "test-embed-model",
-                "input": ["嵌入标题\n\n嵌入正文内容至少十个字符"],
-            })))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-        lt.embed_memory(&m.id).await.unwrap();
-        let all = lt.store.get_all_vectors().await.unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].0, m.id);
-        assert_eq!(all[0].1, 3);
-        assert_eq!(all[0].2, vec![0.1, 0.2, 0.3]);
-        server.verify().await;
-
-        // LLM 失败 → Err（调用方 warn，不阻断主路径）
-        let server500 = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
-            .mount(&server500)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server500.uri())));
-        assert!(lt.embed_memory(&m.id).await.is_err());
-
-        // 不存在的 id → Err
-        assert!(lt.embed_memory("01NOPE").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn backfill_embeds_missing_in_batches_and_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        for i in 0..3 {
-            lt.add(sem(
-                Some(&format!("回填标题{i}")),
-                &format!("回填正文内容编号 {i}，各不相同"),
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-        }
-
-        // 无 embedder → 0/0 空转（能力关闭不报错）
-        let rep = lt.backfill_embeddings(32).await.unwrap();
-        assert_eq!(
-            rep,
-            BackfillReport {
-                embedded: 0,
-                errors: 0
-            }
-        );
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]})),
-            )
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        let rep = lt.backfill_embeddings(2).await.unwrap(); // batch=2 → 分两批
-        assert_eq!(rep.embedded, 3);
-        assert_eq!(rep.errors, 0);
-        assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
-
-        // 幂等：再跑 → embedded=0
-        let rep2 = lt.backfill_embeddings(32).await.unwrap();
-        assert_eq!(rep2.embedded, 0);
-        assert_eq!(rep2.errors, 0);
-    }
-
-    #[tokio::test]
-    async fn rerank_duplicate_indices_deduped_no_repeated_hits() {
-        // T9-M1：rerank 服务端畸形返回重复 index（如 [(0,0.9),(0,0.5),(1,0.3)]）
-        // → reordered 收同一 id 两次，补尾循环只补缺失不去重 → 结果重复 +
-        // truncate 后净丢尾部候选。修复后：同一 index 只收一次，候选全保留。
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
-        let mut mems: Vec<Memory> = Vec::with_capacity(3);
-        for i in 0..3 {
-            mems.push(
-                lt.add(sem(
-                    Some(&format!("去重标题{i}")),
-                    &format!("rerank 关键词去重正文编号 {i}，内容互不相同"),
-                    "personal:hjx",
-                ))
-                .await
-                .unwrap(),
-            );
-        }
-        for (i, m) in mems.iter().enumerate() {
-            lt.store
-                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
-                .await
-                .unwrap();
-        }
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
-            )
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        let order0: Vec<String> = lt
-            .hybrid_search("rerank", &MemFilter::default(), 10)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
-        assert_eq!(order0.len(), 3);
-
-        // rerank mock：畸形返回重复 index 0 两次
-        Mock::given(method("POST"))
-            .and(path("/rerank"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"index": 0, "score": 0.9},
-                {"index": 0, "score": 0.5},
-                {"index": 1, "score": 0.3},
-            ])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        lt.set_reranker(Some(
-            Reranker::new(&RerankerCfg {
-                base_url: server.uri(),
-                ..Default::default()
-            })
-            .unwrap(),
-        ));
-
-        let hits = lt
-            .hybrid_search("rerank", &MemFilter::default(), 10)
-            .await
-            .unwrap();
-        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-        let mut uniq = ids.clone();
-        uniq.sort_unstable();
-        uniq.dedup();
-        assert_eq!(uniq.len(), ids.len(), "结果不得出现重复 id：{ids:?}");
-        assert_eq!(ids.len(), 3, "3 条候选全部保留（不净丢尾部）：{ids:?}");
-        server.verify().await;
-    }
-
-    #[tokio::test]
-    async fn query_embed_failure_degrade_keeps_full_limit_beyond_recall() {
-        // T9-M2：查询嵌入失败降级为纯 BM25 时须与 embedder-None 路径一致，
-        // 尊重全量 limit——不得复用按 HYBRID_RECALL=30 截断的 bm25 结果。
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
-        // 40 条均命中「降级」的记忆：BM25 命中数 > 30（HYBRID_RECALL）
-        for i in 0..40 {
-            lt.add(sem(
-                Some(&format!("降级标题{i:02}")),
-                &format!("降级正文包含回填关键词，编号 {i:02} 各不相同"),
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-        }
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        let hits = lt
-            .hybrid_search("降级", &MemFilter::default(), 50)
-            .await
-            .unwrap();
-        assert_eq!(
-            hits.len(),
-            40,
-            "嵌入失败降级路径须尊重全量 limit（不得封顶 30）"
-        );
-    }
-
-    #[tokio::test]
-    async fn backfill_counts_errors_without_looping() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Lingtai::open(dir.path()).unwrap();
-        for i in 0..3 {
-            lt.add(sem(
-                Some(&format!("失败回填标题{i}")),
-                &format!("失败回填正文编号 {i}，各不相同"),
-                "personal:hjx",
-            ))
-            .await
-            .unwrap();
-        }
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/embeddings"))
-            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
-            .mount(&server)
-            .await;
-        lt.set_embedder(Some(embedder_for(&server.uri())));
-
-        // 失败行保持缺失：本调用内不重复拾取（否则死循环），计数后终止
-        let rep = lt.backfill_embeddings(2).await.unwrap();
-        assert_eq!(rep.embedded, 0);
-        assert_eq!(rep.errors, 3);
-        assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
     }
 
     // ---- M5-T1：检索 recency/confidence 加权 + 命中回写 ----
@@ -7895,9 +6749,7 @@ mod hybrid_tests {
             inner: std::sync::Arc::new(inner),
             fail_list: AtomicBool::new(false),
             knn_ks: Default::default(),
-            vectors_for_ids: Default::default(),
             fail_aliases: std::sync::atomic::AtomicBool::new(false),
-            get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await
@@ -8097,9 +6949,7 @@ mod hybrid_tests {
             inner: std::sync::Arc::new(inner),
             fail_list: AtomicBool::new(false),
             knn_ks: Default::default(),
-            vectors_for_ids: Default::default(),
             fail_aliases: std::sync::atomic::AtomicBool::new(false),
-            get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await
@@ -8205,9 +7055,7 @@ mod hybrid_tests {
                 inner: std::sync::Arc::new(inner),
                 fail_list: std::sync::atomic::AtomicBool::new(false),
                 knn_ks: Default::default(),
-                vectors_for_ids: Default::default(),
                 fail_aliases: std::sync::atomic::AtomicBool::new(false),
-                get_all_vectors_calls: Default::default(),
             }),
         )
         .await
@@ -9467,9 +8315,8 @@ mod hybrid_tests {
     /// 对照组）；list_entity_aliases 受 `fail_aliases` 开关控制（M57 Part A
     /// search_graph_hits 别名拉取 fail-open 测试，闭合语义同 fail_list）。
     /// knn_ranged 逐调用记录 k（M27 W1 召回窗测试的观察面——
-    /// 融合路 knn 下推的 k 即两路 over-fetch 窗宽）；vectors_for 逐调用
-    /// 记录批取 id 集、get_all_vectors 逐调用计数（M45 T1 MMR 段读面
-    /// 实证——批口窗读 vs 全表读退役）。其余全量转发 sqlite 后端。
+    /// 融合路 knn 下推的 k 即两路 over-fetch 窗宽）。其余全量转发
+    /// sqlite 后端。
     /// M57 起 `pub(super)`（结构体与字段）：graph_hits_tests 借用本夹具
     /// 做别名拉取失败注入（跨测试模块共享的失败注入专用件）。
     pub(super) struct TouchFail {
@@ -9477,8 +8324,6 @@ mod hybrid_tests {
         pub(super) fail_list: std::sync::atomic::AtomicBool,
         pub(super) fail_aliases: std::sync::atomic::AtomicBool,
         pub(super) knn_ks: std::sync::Mutex<Vec<usize>>,
-        pub(super) vectors_for_ids: std::sync::Mutex<Vec<Vec<String>>>,
-        pub(super) get_all_vectors_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -10369,15 +9214,7 @@ mod hybrid_tests {
                 .await
         }
         async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
-            self.get_all_vectors_calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
-        }
-        // M45 T1：trait 扩口（编译期强制补齐）——转发 + 批取 id 集记录
-        //（MMR 段读面观察面）
-        async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
-            self.vectors_for_ids.lock().unwrap().push(ids.to_vec());
-            crate::backend::StoreBackend::vectors_for(self.inner.as_ref(), ids).await
         }
         async fn knn(
             &self,
@@ -11253,8 +10090,6 @@ mod graph_hits_tests {
             fail_list: std::sync::atomic::AtomicBool::new(false),
             fail_aliases: std::sync::atomic::AtomicBool::new(false),
             knn_ks: Default::default(),
-            vectors_for_ids: Default::default(),
-            get_all_vectors_calls: Default::default(),
         });
         let lt = Lingtai::open_with_backend(dir.path(), inject.clone())
             .await

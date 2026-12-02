@@ -5532,44 +5532,6 @@ impl StoreBackend for PgStore {
         Ok(out)
     }
 
-    /// 按 id 批量取向量行 `(id, vec)`（M45 T1）：`= ANY($1)` 文本数组
-    /// （[`PgStore::memories_by_ids`] 同构），**按输入序**返回（重复 id
-    /// 首现去重——输出面确定性，不依赖 ANY 返回序）；不在场的 id 与坏行
-    /// （文本解析失败或长度与 dim 不符，与 [`PgStore::get_all_vectors`]
-    /// 同坏行口径）静默缺席；空集不触库。
-    async fn vectors_for(&self, ids: &[String]) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query(
-            "SELECT memory_id, dim, embedding::text FROM memory_vectors
-             WHERE memory_id = ANY($1)",
-        )
-        .bind(ids.to_vec())
-        .fetch_all(&self.pool)
-        .await
-        .context("vectors_for")?;
-        let mut by_id = std::collections::HashMap::with_capacity(rows.len());
-        for r in &rows {
-            let id: String = r.try_get(0).context("decode memory_id")?;
-            let dim: i64 = r.try_get(1).context("decode dim")?;
-            let text: String = r.try_get(2).context("decode embedding text")?;
-            let Some(vec) = parse_vec_text(&text) else {
-                continue; // 坏行：跳过，不阻断
-            };
-            if vec.len() != dim as usize {
-                continue;
-            }
-            by_id.insert(id, vec);
-        }
-        let mut seen = std::collections::HashSet::new();
-        Ok(ids
-            .iter()
-            .filter(|id| seen.insert(id.as_str()))
-            .filter_map(|id| by_id.get(id).map(|v| (id.clone(), v.clone())))
-            .collect())
-    }
-
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         let rows = sqlx::query(
@@ -17816,90 +17778,6 @@ mod dual_tests {
                 b.memories_without_vector(0).await.unwrap().is_empty(),
                 "[{name}]"
             );
-        }
-    }
-
-    /// M45 T1：`vectors_for` 批口语义（双后端同断言集）——按输入序返回
-    /// 有向量行；无向量 id 静默缺席（R-M45-2，与 MMR 段「无向量候选
-    /// 压尾」防御口径衔接）；空集不触库；重复 id 首现去重；与
-    /// [`StoreBackend::get_all_vectors`] 同 id 向量**逐位一致**（等价
-    /// 换读锁——MMR 段批口换全量读的零漂移前提）。
-    #[tokio::test]
-    async fn vectors_for_batch_input_order_and_equivalence() {
-        let h = harness().await;
-        for (name, b) in &h.cases {
-            let m1 = b.add_memory(&nm("批口甲簇载荷正文")).await.unwrap();
-            let m2 = b.add_memory(&nm("批口乙簇载荷正文")).await.unwrap();
-            let m3 = b.add_memory(&nm("批口无向量正文")).await.unwrap();
-            b.upsert_vector(&m1.id, 2, &[0.93969, 0.34202])
-                .await
-                .unwrap();
-            b.upsert_vector(&m2.id, 2, &[0.81915, -0.57358])
-                .await
-                .unwrap();
-
-            // 输入序返回 + 无向量 id（m3）静默缺席
-            let got = b
-                .vectors_for(&[m3.id.clone(), m1.id.clone(), m2.id.clone()])
-                .await
-                .unwrap();
-            assert_eq!(
-                got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-                vec![m1.id.as_str(), m2.id.as_str()],
-                "[{name}] 按输入序返回，无向量 id 静默缺席"
-            );
-            assert_eq!(got[0].1, vec![0.93969f32, 0.34202], "[{name}]");
-            assert_eq!(got[1].1, vec![0.81915f32, -0.57358], "[{name}]");
-
-            // 全缺 → 空；空集 → 空（不触库）
-            assert!(
-                b.vectors_for(std::slice::from_ref(&m3.id))
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "[{name}] 无向量 id 单查应空"
-            );
-            assert!(
-                b.vectors_for(&[]).await.unwrap().is_empty(),
-                "[{name}] 空集应空"
-            );
-
-            // 重复 id 按首现去重（确定性输出面）
-            let dup = b
-                .vectors_for(&[m1.id.clone(), m1.id.clone()])
-                .await
-                .unwrap();
-            assert_eq!(dup.len(), 1, "[{name}] 重复 id 首现去重");
-
-            // 交错重复 [A,B,A]：首现位次语义——A 首位、B 次位，第三 A
-            // 去重不重复返回（双后端同断言）
-            let il = b
-                .vectors_for(&[m1.id.clone(), m2.id.clone(), m1.id.clone()])
-                .await
-                .unwrap();
-            assert_eq!(
-                il.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-                vec![m1.id.as_str(), m2.id.as_str()],
-                "[{name}] 交错重复按首现位次去重（第三 A 不重复返回）"
-            );
-
-            // 与 get_all_vectors 同 id 向量逐位一致（to_bits 逐字节锁）
-            let all = b.get_all_vectors().await.unwrap();
-            let all_by_id: std::collections::HashMap<&str, &[f32]> = all
-                .iter()
-                .map(|(id, _, v)| (id.as_str(), v.as_slice()))
-                .collect();
-            assert_eq!(all.len(), 2, "[{name}] 夹具自检：全量读恰两行");
-            for (id, v) in &got {
-                let full = all_by_id
-                    .get(id.as_str())
-                    .unwrap_or_else(|| panic!("[{name}] {id} 应在全量读中"));
-                assert_eq!(
-                    v.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
-                    full.iter().map(|f| f.to_bits()).collect::<Vec<_>>(),
-                    "[{name}] 批口与全量读同 id 向量逐位一致（零漂移前提）"
-                );
-            }
         }
     }
 

@@ -210,7 +210,7 @@ M91（spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`）把原始�
 - **管线化播种**（`--sow pipeline`）：语料轮序列经生产切段器切段、带显式事件时间逐段 `POST /api/transcripts`；段↔轮覆盖映射是 gold 唯一事实源。三臂 = **同一 CLI 面 + `LINGTAI_EVAL_EXTRA_TOML` 差异**——T = `[search] transcript_enabled=true` + `[dream] schedule_secs=86400`（跑数窗内 encode 冻结；judge 是 eval 客户端直连不经 serve dream——R-M91-16）、D = 通道关 + `schedule_secs=5`（encode 蒸馏；`encode_prompt` 域适配/生产 prompt 两臂对照）、H = 两者皆开（双轨）。
 - **打分口径（段 gold）**：返回段覆盖的轮集命中 gold 轮才算命中。通道开（T/H）`ranked` = `transcript_hits` 段 id；D 臂蒸馏 `hits` 经 sources 首 `lt:t:` 指针回溯进同一段空间（R-M91-11）——无指针/旧格式/指针不在覆盖图的 hit 按未命中计（占名次不进 gold，如实计数）。报告带 additive `pipeline` 溯源块（`scoring: segments|pointers`、段数、回溯计数）——13 臂账本的读数防混锚。
 - **指标**：R@5 / R@20 / MRR（段 gold）+ QA strict 0/1 + 对症分层（LoCoMo cat2-时序/多跳，LongMemEval multi-session/时序——四机制各自的靶子）。
-- **机制臂**全经 `LINGTAI_EVAL_EXTRA_TOML` 的 `[search]` 键（`session_weight`、`adjacent_w`）与 QA 上下文旗标开合；每臂独立库副本（sqlite `cp -r` / PG 独立 database），打分串行。
+- **机制臂**全经 `LINGTAI_EVAL_EXTRA_TOML` 的 `[search]` 键（`adjacent_w`，及已移除的 `session_weight`）与 QA 上下文旗标开合；每臂独立库副本（sqlite `cp -r` / PG 独立 database），打分串行。
 - D/H 臂 encode 成本先过单会话小样本预估（R-M91-5；读数落 SDD 账本 `2026-11-29-lingtai-m91-transcript-retrieval/task-8-report.md`）再放全量。
 
 读数（测于 2026-11-29 — 2026-12-01；每臂独立新库串行，跑后逐臂断言 `purged_at=0`——R-M91-18 注记见下）：
@@ -241,7 +241,7 @@ M91（spec `2026-11-29-lingtai-m91-transcript-retrieval-design.md`）把原始�
 
 裁定（全部低于 spec §2.3 成功线 QA +2pp / 对症分层 +5pp——**四机制关即最优坐实**）：
 
-- **通道本体是全部正收益**：T 基线 0.5605 vs M84 轮级基线 0.4225 = **+13.8pp**（段全文证据 + 16k 预算，R-M91-17）。「通道开、机制全关」即最优位形。缺省口径注记（2026-12-02 修正此处早前的错述）：代码缺省离该位形差一次 opt-in——`transcript_enabled` 缺省 `false`（通道关、机制不可达，行为上等效机制全关），但开通道的用户继承的 `session_weight = 0.5` 与 `transcript_render = full`（四机制中唯一缺省关的是 adjacent_w）恰是两个判负臂（−0.38pp / −0.92pp）；要落在 T 基线位形须显式配 `session_weight = 0` + `transcript_render = plain`。
+- **通道本体是全部正收益**：T 基线 0.5605 vs M84 轮级基线 0.4225 = **+13.8pp**（段全文证据 + 16k 预算，R-M91-17）。「通道开、机制全关」即最优位形。缺省口径注记（2026-12-02）：`transcript_enabled` 缺省 `false`（通道关——行为上等效机制全关）；开通道的用户继承 `transcript_render = full`，是两个判负臂之一（−0.92pp）。另一判负臂——会话重排（`session_weight = 0.5`，−0.38pp）——**已连同 MMR 选择段一并移除（2026-12-02，真实语料判负 + 业界零采纳同判）**，落到 T 基线位形剩余的差距只有 `transcript_render = plain` 一项。
 - **四机制在 16k 窗全负**（标签/日期 −0.92pp、会话重排 −0.38pp、邻段 −1.39pp 最大；全开 −1.00pp）；×2 预算下**仍负但按比例衰减**（−0.39 / −0.31）——负收益 = *机制零贡献*（与段内建的会话内聚和 30 分钟时间跨度冗余——机制补偿的问题灵台切段已在架构层解决）与*预算比例性开销*（小窗里结构性 token 挤证据）的复合。宽窗 +3.8pp 全归基线（更多段全文），与机制无关。
 - **双轨（H）两语料稳定正**：LoCoMo h-alloon 0.5659（窄窗最高）、LME h-plain 0.4310（**+4.5pp** 超 T 基线、且超 M84 轮级基线 0.4262——段通道在该语料的 −4pp 缺口被双轨翻转回来）。蒸馏提供「事实提纲」轨与段全文证据的稀释面互补（LME assistant 层段通道 +15pp、user/knowledge-update −9.5/−16pp 被双轨补回）。双层保留：蒸馏走 token 效率与治理、原文段走证据面。
 - **仅蒸馏（D）付 −37pp**（LoCoMo 0.1897；LME 0.1214，叠加 encode 水位未收 162/871）——蒸馏有损：查询所需的时序细节与单次事件细节在 encode 时已丢。证据面必须保原文层（与 AML 前三路线同判）。
