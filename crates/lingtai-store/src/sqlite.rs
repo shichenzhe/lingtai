@@ -1,5 +1,6 @@
 //! SQLite 底账 DAO（[`StoreBackend`] 的内置缺省实现）：open 即迁移
-//! （`PRAGMA user_version` 逐版推进）；同步 DAO 原样保留，对外数据面经
+//! （两段式：新库 `user_version=0` 全序列初始化，现役库结构自愈，见
+//! [`SqliteStore::open_with_dims`]）；同步 DAO 原样保留，对外数据面经
 //! [`StoreBackend`] async trait 暴露（[`on_blocking_pool`] 桥阻塞调用）。
 
 use std::path::Path;
@@ -30,12 +31,12 @@ use lingtai_types::model::{
 
 /// 建表 DDL（spec §5.1 原文）。注意：`idx_memories_ttl` / `idx_memories_due`
 /// 两个部分索引**不在**本 DDL——R-M93-7（M93 T7b）把前者挪进 [`migrate_v21`]：
-/// 本 DDL 在 open 的版本链/自愈判定之前无条件执行，部分索引的
-/// `WHERE expires_at IS NOT NULL` 在列缺席时报 no such column，会把真·v20
-/// 旧库升级与 DBA DROP COLUMN 残态自愈都拦死在迁移链之前（T7 发现的 M85
+/// 本 DDL 在 open 的两段判定之前无条件执行，部分索引的
+/// `WHERE expires_at IS NOT NULL` 在列缺席时报 no such column，会把
+/// DBA DROP COLUMN 残态自愈拦死在自愈段之前（T7 发现的 M85
 /// 真缺陷）；M96（v25）的 `idx_memories_due` WHERE 同涉两新列，同理挪进
-/// [`migrate_v25`]。新建库由迁移链对应版本步建索引（`user_version=0`
-/// 全链跑，列已由本 DDL 先建）。
+/// [`migrate_v25`]。新建库由初始化序列对应步建索引（`user_version=0`
+/// 全序列跑，列已由本 DDL 先建）。
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS memories (
   id          TEXT PRIMARY KEY,
@@ -103,8 +104,8 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// 留在查询侧（[`crate::query_ir::build_memories_where`] 的可见性子句）；
 /// 与 PG 版语义逐通道等价（首段截断递推形态不同：本侧 `instr` /
 /// PG `position`，均为首个冒号定位）。视图引用四表（memories /
-/// scope_acl / team_members / scope_meta）在迁移链 v15 后齐——执行点在
-/// 链后（见 [`SqliteStore::open_with_dims`]）。防语义漂移的锁 =
+/// scope_acl / team_members / scope_meta）在初始化序列 v15 步后齐——
+/// 执行点在序列后（见 [`SqliteStore::open_with_dims`]）。防语义漂移的锁 =
 /// pg.rs dual_tests 的 `v_scope_visible_view_matches_inline_template`
 /// （视图 vs 冻结旧模板同库同数据结果集一致）。
 const VIEW_SCOPE_VISIBLE: &str = "
@@ -481,7 +482,7 @@ CREATE TABLE IF NOT EXISTS user_tokens (
 CREATE INDEX IF NOT EXISTS idx_user_tokens_username ON user_tokens(username);
 ";
 
-/// v16 迁移步（`version < 16` 链式判定推进；自愈重放共用）：建表 + 索引
+/// v16 迁移步（新库初始化序列步；自愈重放共用）：建表 + 索引
 /// （[`MIGRATE_V16_DDL`]）+ **数据搬运**——users.token_hash 单列搬为
 /// user_tokens 首行（label='migrated'，created_at 沿用 users 行值）+ users
 /// 去列。去列走**重建表**（brief 的 `DROP COLUMN` 备选在 SQLite 不可行：
@@ -852,20 +853,12 @@ where
 }
 
 impl SqliteStore {
-    /// 打开（或创建）底账库：启用 WAL 与外键，建表（IF NOT EXISTS）后按
-    /// `user_version` 逐版本迁移（v2：transcripts 会话级去重 + 唯一索引；
-    /// v3：dream_state 键值水位表；v4：memory_vectors 向量缓存表；v5：
-    /// 向量迁 sqlite-vec vec0 虚拟表；v6：scope_acl 权限表；v7：gen_cache
-    /// 生成物缓存表；v8：users 用户账号表；v10：transcripts owner 列 +
-    /// 唯一索引换代为 (owner, machine, session_id)——v9 为 PG 专属
-    /// pg_search，SQLite 跳号；v11：memory_edges 边表（M21 无向边）；
-    /// v12：project_team 归属表（M44 项目→团队映射）；v13：handoffs
-    /// 交接单表（M46 跨用户会话交接通道）；v14：实体图谱两表 entities +
-    /// entity_relations（M46 实体-关系图）；v15：team_members + scope_meta
-    /// 两表（M48 成员实体与档位）；v16：user_tokens 多 token 表 + users
-    /// 去 token_hash 列（M50 token 面外移，旧 token 迁移无感）；v17：
-    /// user_tokens.expires_at 到期列（M54 SEC-1 token TTL，NULL = 永久）），
-    /// 最后把版本推进到
+    /// 打开（或创建）底账库：启用 WAL 与外键后按 `PRAGMA user_version`
+    /// 两段式迁移（2026-12-03 折叠，与 PG「单基线 + 自愈」形态对齐）：
+    /// `version==0` 的新库跑 DDL 全形 + 幂等初始化全序列（步序 = 历史版本
+    /// 链序，见 [`open_with_dims`] 内联注）；`version==SQLITE_SCHEMA_VERSION`
+    /// 的现役库走结构自愈（缺表补表/缺列补列/缺索引补索引）；两道拒绝门
+    /// 之间的历史中间态库 bail。开库时最后把版本盖章到
     /// [`SQLITE_SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         Self::open_with_dims(path, DEFAULT_DIMS)
@@ -914,142 +907,35 @@ impl SqliteStore {
                  迁移后再升级"
             );
         }
+        // 两段式（2026-12-03 迁移折叠，与 PG「单基线 + 自愈」形态对齐）：
+        // 两道拒绝门之后仅剩两态可达——version==0（新库）与
+        // version==SQLITE_SCHEMA_VERSION（现役库）。基线 DDL 两态共享
+        // （IF NOT EXISTS 幂等，恒在段判定之前执行——部分索引不进 DDL 的
+        // 原因见 [`DDL`] 注）。
         conn.execute_batch(DDL).context("run migrations")?;
-        if version < 2 {
+        if version == 0 {
+            // 新库：幂等初始化全序列（原版本链各 `version < N` 门对新库恒真，
+            // 折叠 = 死门删除；步骤语句与执行序不变，各步语义见对应
+            // migrate_vN/MIGRATE_VN 文档注。v9 为 PG 专属跳号，v8 后直达 v10）
             conn.execute_batch(MIGRATE_V2)
                 .context("migrate to v2 (transcripts session dedup + unique index)")?;
-        }
-        if version < 3 {
             conn.execute_batch(MIGRATE_V3)
                 .context("migrate to v3 (dream_state kv)")?;
-        }
-        if version < 5 {
             migrate_v5(&conn, dims).context("migrate to v5 (sqlite-vec vec0 mem_vec)")?;
-        } else if !table_exists(&conn, "mem_vec")? {
-            // M4-A1 向量表自愈（M3 终审 Minor-1）：`user_version=5` 已记账但
-            // mem_vec 缺失（README「换模型重建向量表」路径 DROP 表后重启）
-            // → info 日志 + 按当前 open dims 补建**空表**（复用 migrate_v5 的
-            // 幂等建表），随后的 `lingtai embed` 回填直接走通。只补表缺失：
-            // sqlite-vec 扩展缺失仍在上文注册/探针处明确报错（R-M3-3 不变）。
-            tracing::info!(
-                dims,
-                "mem_vec 表缺失（user_version=5 已记账）：自愈补建空向量表，\
-                 lingtai embed 可全量回填（M4-A1）"
-            );
-            migrate_v5(&conn, dims).context("self-heal recreate mem_vec (vec0)")?;
-        }
-        if version < 6 {
             conn.execute_batch(MIGRATE_V6)
                 .context("migrate to v6 (scope_acl)")?;
-        } else if !table_exists(&conn, "scope_acl")? {
-            // M10-TA4：scope_acl 自愈（照抄 M4-A1 向量表自愈先例）：
-            // `user_version=6` 已记账但表缺失（DROP 后重启——权限表被误删
-            // 或手工清理）→ info 日志 + 补建**空表**（MIGRATE_V6 幂等 DDL）。
-            // 数据丢失不恢复（空表重建——教义同向量表：表是结构，行是数据）；
-            // ACL DAO 随即可用，行按需重配。
-            tracing::info!(
-                "scope_acl 表缺失（user_version=6 已记账）：自愈补建空 ACL 表，\
-                 既有授权行不恢复、按需重配（M10-TA4）"
-            );
-            conn.execute_batch(MIGRATE_V6)
-                .context("self-heal recreate scope_acl")?;
-        }
-        if version < 7 {
             conn.execute_batch(MIGRATE_V7)
                 .context("migrate to v7 (gen_cache)")?;
-        } else if !table_exists(&conn, "gen_cache")? {
-            // M13-TB：gen_cache 自愈（M10-TA4 教义）：`user_version=7` 已记账
-            // 但表缺失（DROP 后重启）→ info 日志 + 补建**空表**。行是缓存
-            // 数据、丢失不恢复——下一请求指纹未命中即重算补齐（缓存语义，
-            // 比 scope_acl 更轻：重算即自愈，无任何按需重配）。
-            tracing::info!(
-                "gen_cache 表缺失（user_version=7 已记账）：自愈补建空缓存表，\
-                 既有缓存行不恢复（纯缓存——下一请求重算补齐，M13-TB）"
-            );
-            conn.execute_batch(MIGRATE_V7)
-                .context("self-heal recreate gen_cache")?;
-        }
-        if version < 8 {
             conn.execute_batch(MIGRATE_V8)
                 .context("migrate to v8 (users)")?;
-        } else if !table_exists(&conn, "users")? {
-            // M15：users 自愈（M10-TA4 教义）：`user_version=8` 已记账但表
-            // 缺失（DROP 后重启）→ info 日志 + 补建**空表**。账号行不恢复
-            // （身份数据自证不能——空表后由 bootstrap 超管经 POST /api/users
-            // 重建，README 迁移 runbook）；认证 DAO 随即可用。
-            tracing::info!(
-                "users 表缺失（user_version=8 已记账）：自愈补建空账号表，\
-                 既有账号不恢复、经 bootstrap 超管按需重建（M15）"
-            );
-            conn.execute_batch(MIGRATE_V8)
-                .context("self-heal recreate users")?;
-        }
-        if version < 10 {
-            // M18（spec §12.14）：transcripts owner 列 + 唯一索引换代
-            // （v9 为 PG 专属 pg_search，SQLite 链 v8 直升 v10）
             migrate_v10(&conn).context("migrate to v10 (transcripts owner)")?;
-        } else if !column_exists(&conn, "transcripts", "owner")? || v10_indexes_missing(&conn)? {
-            // M18：transcripts v10 结构自愈（M10-TA4 教义）：`user_version=10`
-            // 已记账但 owner 列缺失（SQLite 3.35+ DROP COLUMN，索引连带删）
-            // **或** v10 索引单缺失（DBA DROP INDEX 后重启——owner 范围唯一
-            // 索引是 upsert 键扩展的库级不变量硬依赖；触发面与 PG 同口径，
-            // T1 评审 Important-1/Minor-2）→ info 日志 + 重放 v10（列守卫 +
-            // IF NOT EXISTS 幂等，单事务见 [`migrate_v10`]）。
-            tracing::info!(
-                "transcripts owner 列或 v10 索引缺失（user_version=10 已记账）：\
-                 自愈重放 v10 补齐（M18）"
-            );
-            migrate_v10(&conn).context("self-heal recreate transcripts.owner")?;
-        }
-        if version < 11 {
-            // M21（spec §12.17）：memory_edges 边表（无向边 canonical 序）
             conn.execute_batch(MIGRATE_V11)
                 .context("migrate to v11 (memory_edges)")?;
-        } else if !table_exists(&conn, "memory_edges")? {
-            // M21：memory_edges 自愈（M10-TA4 教义）：`user_version=11` 已
-            // 记账但表缺失（DROP 后重启——边表被误删或手工清理）→ info
-            // 日志 + 补建**空表**（MIGRATE_V11 幂等 DDL，表 + 索引同批）。
-            // 边数据不恢复：link pass 幂等全换可重扫重建（表是结构，边是
-            // 可再生产物）；edges DAO 随即可用。
-            // 单事务包裹（T1 评审 Minor-1，[`migrate_v10`] 同房式）：
-            // execute_batch 是逐句 autocommit——建表后建索引前中断会让
-            // 下次 open 的表探针见在场即跳过自愈，idx_edges_dst 永搁。
-            tracing::info!(
-                "memory_edges 表缺失（user_version=11 已记账）：自愈补建空边表，\
-                 既有边不恢复、link pass 重扫可重建（M21）"
-            );
-            conn.execute_batch("BEGIN")?;
-            let heal = || -> anyhow::Result<()> {
-                conn.execute_batch(MIGRATE_V11)
-                    .context("self-heal recreate memory_edges (v11)")
-            };
-            match heal() {
-                Ok(()) => conn
-                    .execute_batch("COMMIT")
-                    .context("commit self-heal recreate memory_edges (v11)")?,
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(e);
-                }
-            }
-        }
-        if version < 12 {
-            // M44（spec Part C）：project_team 归属表（项目 slug → 团队 scope）
             conn.execute_batch(MIGRATE_V12)
                 .context("migrate to v12 (project_team)")?;
-        } else if !table_exists(&conn, "project_team")? {
-            // M44 自愈（M10-TA4 教义）：表缺失 → info + 补建空表；映射行按需重配
-            tracing::info!(
-                "project_team 表缺失（user_version=12 已记账）：自愈补建空归属表，\
-                 既有映射不恢复、按需重配（M44）"
-            );
-            conn.execute_batch(MIGRATE_V12)
-                .context("self-heal recreate project_team")?;
-        }
-        if version < 13 {
-            // M46：handoffs 交接单表（跨用户会话交接通道）。单事务包裹
-            // （建表 + 两索引同事务——execute_batch 逐句 autocommit，中断
-            // 会让索引搁浅，[`migrate_v10`] 同房式）
+            // v13/v14：建表 + 索引须同事务——execute_batch 逐句 autocommit，
+            // 中断会让下次 open 的表探针见在场即跳过自愈、索引永搁
+            // （T1 评审 Minor-1，[`migrate_v10`] 同房式）
             conn.execute_batch("BEGIN")?;
             let mig = || -> anyhow::Result<()> {
                 conn.execute_batch(MIGRATE_V13)
@@ -1064,39 +950,6 @@ impl SqliteStore {
                     return Err(e);
                 }
             }
-        } else if !table_exists(&conn, "handoffs")? {
-            // M46：handoffs 自愈（M10-TA4 教义）：`user_version=13` 已记账
-            // 但表缺失（DROP 后重启——交接单表被误删或手工清理）→ info
-            // 日志 + 补建**空表**（MIGRATE_V13 幂等 DDL，表 + 两索引同
-            // 事务）。交接单不恢复：活跃单丢失即放行失效——受赠人侧重新
-            // 发起交接即可（表是结构，单是可再生产物）；handoffs DAO 随
-            // 即可用。单事务包裹（v11 自愈同房式，T1 评审 Minor-1：建表
-            // 后建索引前中断会让下次 open 的表探针见在场即跳过自愈，
-            // idx_handoffs_* 永搁）。
-            tracing::info!(
-                "handoffs 表缺失（user_version=13 已记账）：自愈补建空交接单表，\
-                 既有交接单不恢复、按需重发（M46）"
-            );
-            conn.execute_batch("BEGIN")?;
-            let heal = || -> anyhow::Result<()> {
-                conn.execute_batch(MIGRATE_V13)
-                    .context("self-heal recreate handoffs (v13)")
-            };
-            match heal() {
-                Ok(()) => conn
-                    .execute_batch("COMMIT")
-                    .context("commit self-heal recreate handoffs (v13)")?,
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(e);
-                }
-            }
-        }
-        if version < 14 {
-            // M46（spec 2026-11-24）：实体图谱两表（entities +
-            // entity_relations）。单事务包裹（建表 + 索引同事务——
-            // execute_batch 逐句 autocommit，中断会让索引搁浅，
-            // [`migrate_v10`] 同房式）
             conn.execute_batch("BEGIN")?;
             let mig = || -> anyhow::Result<()> {
                 conn.execute_batch(MIGRATE_V14)
@@ -1111,208 +964,232 @@ impl SqliteStore {
                     return Err(e);
                 }
             }
-        } else if !table_exists(&conn, "entities")? || !table_exists(&conn, "entity_relations")? {
-            // M46 自愈（M10-TA4 教义）：`user_version=14` 已记账但任一实体
-            // 表缺失（DROP 后重启——误删或手工清理）→ info 日志 + **单事务**
-            // 重放 v14（两表 + 索引同批提交——v11 memory_edges 同房式：分句
-            // autocommit 中断会让表探针见在场即跳过、姊妹表/索引永不补建）。
-            // 实体/关系数据不恢复：抽取产物可再生——entity pass 重扫重建
-            //（表是结构，三元组是可再生产物）。
-            tracing::info!(
-                "entities/entity_relations 表缺失（user_version=14 已记账）：\
-                 自愈补建空表，既有实体/关系不恢复、entity pass 重扫可重建（M46）"
-            );
-            conn.execute_batch("BEGIN")?;
-            let heal = || -> anyhow::Result<()> {
-                conn.execute_batch(MIGRATE_V14)
-                    .context("self-heal recreate entity graph tables (v14)")
-            };
-            match heal() {
-                Ok(()) => conn
-                    .execute_batch("COMMIT")
-                    .context("commit self-heal recreate entity graph tables (v14)")?,
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(e);
-                }
-            }
-        }
-        if version < 15 {
-            // M48(spec §1):team_members + scope_meta 两表
             conn.execute_batch(MIGRATE_V15)
                 .context("migrate to v15 (team_members + scope_meta)")?;
-        } else if !table_exists(&conn, "team_members")? || !table_exists(&conn, "scope_meta")? {
-            // M48 自愈(M10-TA4 教义):表缺失 → info + 补建空表;成员行
-            // 丢失重授、档位行丢失回缺省 internal(向开放方向回退,语义
-            // 安全,与 v8 空表重建 bootstrap 账号同族)
-            tracing::info!(
-                "team_members/scope_meta 表缺失(user_version=15 已记账):\
-                 自愈补建空表(M48)"
-            );
-            conn.execute_batch(MIGRATE_V15)
-                .context("self-heal recreate v15 tables")?;
-        }
-        if version < 16 {
-            // M50(spec §2):user_tokens 多 token 表——users.token_hash 搬为
-            // 首行(label='migrated')后去列(重建表,DROP COLUMN 拒 UNIQUE 列)
             migrate_v16(&conn).context("migrate to v16 (user_tokens multi-token)")?;
-        } else if !table_exists(&conn, "user_tokens")?
-            || column_exists(&conn, "users", "token_hash")?
-        {
-            // M50 自愈(M10-TA4 教义):user_version=16 已记账但形态残缺——
-            // user_tokens 表被 DROP,或 users 仍带 token_hash 列(v8 自愈
-            // 重放 MIGRATE_V8 建出的 v8 形态;两探针都在 v8 自愈之后跑,
-            // 组合序贯收敛)→ info + 重放 migrate_v16(内部 column_exists
-            // 守卫:列在场走全量搬运,缺席只补建空表);令牌行不恢复(凭证
-            // 数据自证不能——受影响用户重发 token 即恢复,与 v8 空表重建
-            // 同族)
-            tracing::info!(
-                "user_tokens 表缺失或 users 带 token_hash 列(user_version=16 已记账):\
-                 自愈重放 v16 收敛形态,既有令牌不恢复、重发即恢复(M50)"
-            );
-            migrate_v16(&conn).context("self-heal converge v16 shape")?;
-        }
-        if version < 17 {
-            // M54(spec §1 SEC-1):user_tokens.expires_at TTL 列(NULL = 永久)
             migrate_v17(&conn).context("migrate to v17 (user_tokens.expires_at)")?;
-        } else if !column_exists(&conn, "user_tokens", "expires_at")? {
-            // M54 自愈(M10-TA4 教义):user_version=17 已记账但列缺失
-            // (SQLite 3.35+ DROP COLUMN 残态 / v16 自愈重放建出的无列表形
-            // ——两探针序贯收敛)→ info + 重放 v17 补列;纯加列不触行
-            //(与 v16 表自愈的「令牌行不恢复」不同面:本自愈只补结构)
-            tracing::info!(
-                "user_tokens.expires_at 列缺失(user_version=17 已记账):\
-                 自愈补列,行数据不动(M54)"
-            );
-            migrate_v17(&conn).context("self-heal add user_tokens.expires_at (v17)")?;
-        }
-        if version < 18 {
-            // M57(spec 2026-11-27 R-M57-3):实体别名表(纯增量零回填;单语句
-            // 原子,v15 同房式无须事务包裹)
             conn.execute_batch(MIGRATE_V18)
                 .context("migrate to v18 (entity_aliases)")?;
-        } else if !table_exists(&conn, "entity_aliases")? {
-            // M57 自愈(M10-TA4 教义):user_version=18 已记账但表缺失(DROP 后
-            // 重启——误删或手工清理)→ info + 补建**空表**(MIGRATE_V18 幂等
-            // DDL)。别名数据不恢复:dream.entity 消歧步可再生(表是结构,映射
-            // 是可再生产物);三法随即可用。
-            tracing::info!(
-                "entity_aliases 表缺失(user_version=18 已记账):\
-                 自愈补建空别名表,既有别名不恢复、消歧步重扫可重建(M57)"
-            );
-            conn.execute_batch(MIGRATE_V18)
-                .context("self-heal recreate entity_aliases (v18)")?;
-        }
-        if version < 19 {
-            // M64(spec 2026-11-27):webhooks 事件外发订阅表(纯增量零回填;
-            // 单语句原子,v18 同房式无须事务包裹)
             conn.execute_batch(MIGRATE_V19)
                 .context("migrate to v19 (webhooks)")?;
-        } else if !table_exists(&conn, "webhooks")? {
-            // M64 自愈(M10-TA4 教义):user_version=19 已记账但表缺失(DROP 后
-            // 重启)→ info + 补建空表(MIGRATE_V19 幂等 DDL)。订阅数据不恢复
-            //(接收方配置在用户侧,重新 POST 创建即恢复——与 v18 别名自愈
-            // 的「可再生」同族:表是结构,订阅行是用户侧配置)。
-            tracing::info!(
-                "webhooks 表缺失(user_version=19 已记账):\
-                 自愈补建空订阅表,既有订阅不恢复、重新创建即恢复(M64)"
-            );
-            conn.execute_batch(MIGRATE_V19)
-                .context("self-heal recreate webhooks (v19)")?;
-        }
-        if version < 20 {
-            // M83(spec 2026-11-28 R-M83-2):transcripts tombstone 列(纯加列
-            // 零回填;幂等守卫在 migrate_v20 内)
             migrate_v20(&conn).context("migrate to v20 (transcripts.purged_at)")?;
-        } else if !column_exists(&conn, "transcripts", "purged_at")? {
-            // M83 自愈(M10-TA4 教义):user_version=20 已记账但列缺失
-            //(SQLite 3.35+ DROP COLUMN 残态)→ info + 补列(migrate_v20
-            // 幂等)。纯结构自愈,行数据不动(与 v17 的 TTL 列自愈同族)。
-            tracing::info!(
-                "transcripts.purged_at 列缺失(user_version=20 已记账):\
-                 自愈补列,行数据不动(M83)"
-            );
-            migrate_v20(&conn).context("self-heal add transcripts.purged_at (v20)")?;
-        }
-        if version < 21 {
-            // M85(spec 2026-11-28 R-M85-1):memories TTL 列(纯加列零回填;
-            // 幂等守卫在 migrate_v21 内)
             migrate_v21(&conn).context("migrate to v21 (memories.expires_at)")?;
-        } else if !column_exists(&conn, "memories", "expires_at")? {
-            // M85 自愈(M10-TA4 教义):user_version=21 已记账但列缺失
-            //(DROP COLUMN 残态)→ info + 补列(migrate_v21 幂等)。
-            tracing::info!(
-                "memories.expires_at 列缺失(user_version=21 已记账):\
-                 自愈补列,行数据不动(M85)"
-            );
-            migrate_v21(&conn).context("self-heal add memories.expires_at (v21)")?;
-        }
-        if version < 22 {
-            // M86(spec 2026-11-28 A6/A3):transcripts untrusted 列 +
-            // conflicts 表(纯加列/建表零回填;幂等守卫在 migrate_v22 内)
             migrate_v22(&conn).context("migrate to v22 (transcripts.untrusted + conflicts)")?;
-        } else if !column_exists(&conn, "transcripts", "untrusted")?
-            || !table_exists(&conn, "conflicts")?
-        {
-            // M86 自愈(M10-TA4 教义):user_version=22 已记账但列或表缺失
-            //(DROP COLUMN/DROP TABLE 残态)→ info + 重放 v22(幂等守卫)。
-            // 纯结构自愈,行数据不动(与 v17 TTL 列/v20 tombstone 列自愈
-            // 同族;conflicts 行是 T3 落表后的可再生审计面)。
-            tracing::info!(
-                "transcripts.untrusted 列或 conflicts 表缺失(user_version=22 已记账):\
-                 自愈重放 v22 补齐,行数据不动(M86)"
-            );
-            migrate_v22(&conn).context("self-heal v22 (transcripts.untrusted + conflicts)")?;
-        }
-        if version < 23 {
-            // M91(spec 2026-11-29 §1.1):transcripts 段向量虚表(纯建表
-            // 零回填;幂等守卫在 migrate_v23 内)
             migrate_v23(&conn, dims).context("migrate to v23 (transcript_vec)")?;
-        } else if !table_exists(&conn, "transcript_vec")? {
-            // M91 自愈(M10-TA4 教义,mem_vec v5 自愈同房式):
-            // user_version=23 已记账但虚表缺失(DROP 后重启——「换模型重建
-            // 向量表」路径同款)→ info + 按当前事实源 dims 补建**空表**
-            //(复用 migrate_v23 的幂等建表)。段向量不恢复(可重建缓存,
-            // ingest 索引联动重扫回填);三法随即可用。
-            tracing::info!(
-                "transcript_vec 表缺失(user_version=23 已记账):\
-                 自愈补建空段向量表,索引联动可全量回填(M91)"
-            );
-            migrate_v23(&conn, dims).context("self-heal recreate transcript_vec (v23)")?;
-        }
-        if version < 24 {
-            // Web UI 用户档案面（2026-12-01）：users 两列（v16 重建吞列
-            // 兜回；纯加列零回填，幂等守卫在 migrate_v24 内）
             migrate_v24(&conn).context("migrate to v24 (users.display_name/email)")?;
-        } else if !column_exists(&conn, "users", "display_name")?
-            || !column_exists(&conn, "users", "email")?
-        {
-            // 自愈（M10-TA4 教义，v20 tombstone 列自愈同房式）：
-            // user_version=24 已记账但列缺失（DROP COLUMN 残态）→ info +
-            // 补列（migrate_v24 幂等）。
-            tracing::info!(
-                "users 档案列缺失（user_version=24 已记账）：\
-                 自愈补列，行数据不动（2026-12-01 用户档案面）"
-            );
-            migrate_v24(&conn).context("self-heal add users.profile columns (v24)")?;
-        }
-        if version < 25 {
-            // M96（spec 2026-12-01 §二）：memories prospective 两列（纯加列
-            // 零回填；幂等守卫在 migrate_v25 内）
             migrate_v25(&conn).context("migrate to v25 (memories.trigger_at/fired_at)")?;
-        } else if !column_exists(&conn, "memories", "trigger_at")?
-            || !column_exists(&conn, "memories", "fired_at")?
-        {
-            // M96 自愈（M10-TA4 教义，v21 TTL 列同房式）：user_version=25
-            // 已记账但任一列缺失（DROP COLUMN 残态）→ info + 重放 v25
-            //（幂等守卫；列在部分索引 WHERE 里，须先 DROP INDEX 再 DROP
-            // COLUMN 才会到达本残态——v21 自愈同注意面）。纯结构自愈，
-            // 行数据不动。
-            tracing::info!(
-                "memories.trigger_at/fired_at 列缺失(user_version=25 已记账):\
-                 自愈补列,行数据不动(M96)"
-            );
-            migrate_v25(&conn).context("self-heal v25 (memories.trigger_at/fired_at)")?;
+        } else {
+            // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
+            // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
+            // 序——前段补建的表是后段探针/语句的依赖，如 v8 补建 users 后
+            // v16/v17/v24 的列探针才可判）；行数据不恢复（表是结构，行是
+            // 数据——各面「不恢复后如何再生」的深语义统一在
+            // docs/architecture.md §3.2 自愈教义）。日志文案里的
+            // 「user_version=N 已记账」指引入该结构的版本号（现役态已越过 N）。
+            if !table_exists(&conn, "mem_vec")? {
+                tracing::info!(
+                    dims,
+                    "mem_vec 表缺失（user_version=5 已记账）：自愈补建空向量表，\
+                     lingtai embed 可全量回填（M4-A1）"
+                );
+                migrate_v5(&conn, dims).context("self-heal recreate mem_vec (vec0)")?;
+            }
+            if !table_exists(&conn, "scope_acl")? {
+                tracing::info!(
+                    "scope_acl 表缺失（user_version=6 已记账）：自愈补建空 ACL 表，\
+                     既有授权行不恢复、按需重配（M10-TA4）"
+                );
+                conn.execute_batch(MIGRATE_V6)
+                    .context("self-heal recreate scope_acl")?;
+            }
+            if !table_exists(&conn, "gen_cache")? {
+                tracing::info!(
+                    "gen_cache 表缺失（user_version=7 已记账）：自愈补建空缓存表，\
+                     既有缓存行不恢复（纯缓存——下一请求重算补齐，M13-TB）"
+                );
+                conn.execute_batch(MIGRATE_V7)
+                    .context("self-heal recreate gen_cache")?;
+            }
+            if !table_exists(&conn, "users")? {
+                tracing::info!(
+                    "users 表缺失（user_version=8 已记账）：自愈补建空账号表，\
+                     既有账号不恢复、经 bootstrap 超管按需重建（M15）"
+                );
+                conn.execute_batch(MIGRATE_V8)
+                    .context("self-heal recreate users")?;
+            }
+            // v10 触发面含索引单缺失（列在场、索引被 DBA DROP——owner 范围
+            // 唯一索引是 upsert 键扩展的库级不变量硬依赖，与 PG 同口径，
+            // T1 评审 Important-1/Minor-2）
+            if !column_exists(&conn, "transcripts", "owner")? || v10_indexes_missing(&conn)? {
+                tracing::info!(
+                    "transcripts owner 列或 v10 索引缺失（user_version=10 已记账）：\
+                     自愈重放 v10 补齐（M18）"
+                );
+                migrate_v10(&conn).context("self-heal recreate transcripts.owner")?;
+            }
+            // v11/v13/v14 自愈收进单事务：分句 autocommit 中断会让下次 open
+            // 的表探针见在场即跳过、姊妹表/索引永不补建
+            if !table_exists(&conn, "memory_edges")? {
+                tracing::info!(
+                    "memory_edges 表缺失（user_version=11 已记账）：自愈补建空边表，\
+                     既有边不恢复、link pass 重扫可重建（M21）"
+                );
+                conn.execute_batch("BEGIN")?;
+                let heal = || -> anyhow::Result<()> {
+                    conn.execute_batch(MIGRATE_V11)
+                        .context("self-heal recreate memory_edges (v11)")
+                };
+                match heal() {
+                    Ok(()) => conn
+                        .execute_batch("COMMIT")
+                        .context("commit self-heal recreate memory_edges (v11)")?,
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e);
+                    }
+                }
+            }
+            if !table_exists(&conn, "project_team")? {
+                tracing::info!(
+                    "project_team 表缺失（user_version=12 已记账）：自愈补建空归属表，\
+                     既有映射不恢复、按需重配（M44）"
+                );
+                conn.execute_batch(MIGRATE_V12)
+                    .context("self-heal recreate project_team")?;
+            }
+            if !table_exists(&conn, "handoffs")? {
+                tracing::info!(
+                    "handoffs 表缺失（user_version=13 已记账）：自愈补建空交接单表，\
+                     既有交接单不恢复、按需重发（M46）"
+                );
+                conn.execute_batch("BEGIN")?;
+                let heal = || -> anyhow::Result<()> {
+                    conn.execute_batch(MIGRATE_V13)
+                        .context("self-heal recreate handoffs (v13)")
+                };
+                match heal() {
+                    Ok(()) => conn
+                        .execute_batch("COMMIT")
+                        .context("commit self-heal recreate handoffs (v13)")?,
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e);
+                    }
+                }
+            }
+            if !table_exists(&conn, "entities")? || !table_exists(&conn, "entity_relations")? {
+                tracing::info!(
+                    "entities/entity_relations 表缺失（user_version=14 已记账）：\
+                     自愈补建空表，既有实体/关系不恢复、entity pass 重扫可重建（M46）"
+                );
+                conn.execute_batch("BEGIN")?;
+                let heal = || -> anyhow::Result<()> {
+                    conn.execute_batch(MIGRATE_V14)
+                        .context("self-heal recreate entity graph tables (v14)")
+                };
+                match heal() {
+                    Ok(()) => conn
+                        .execute_batch("COMMIT")
+                        .context("commit self-heal recreate entity graph tables (v14)")?,
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e);
+                    }
+                }
+            }
+            if !table_exists(&conn, "team_members")? || !table_exists(&conn, "scope_meta")? {
+                tracing::info!(
+                    "team_members/scope_meta 表缺失(user_version=15 已记账):\
+                     自愈补建空表(M48)"
+                );
+                conn.execute_batch(MIGRATE_V15)
+                    .context("self-heal recreate v15 tables")?;
+            }
+            // v16 触发面二合一：user_tokens 表缺失，或 users 仍带 token_hash
+            // 列（v8 自愈重放建出的 v8 形态；重放 migrate_v16 内部
+            // column_exists 守卫裁剪——列在场走全量搬运，缺席只补建空表）
+            if !table_exists(&conn, "user_tokens")? || column_exists(&conn, "users", "token_hash")?
+            {
+                tracing::info!(
+                    "user_tokens 表缺失或 users 带 token_hash 列(user_version=16 已记账):\
+                     自愈重放 v16 收敛形态,既有令牌不恢复、重发即恢复(M50)"
+                );
+                migrate_v16(&conn).context("self-heal converge v16 shape")?;
+            }
+            if !column_exists(&conn, "user_tokens", "expires_at")? {
+                tracing::info!(
+                    "user_tokens.expires_at 列缺失(user_version=17 已记账):\
+                     自愈补列,行数据不动(M54)"
+                );
+                migrate_v17(&conn).context("self-heal add user_tokens.expires_at (v17)")?;
+            }
+            if !table_exists(&conn, "entity_aliases")? {
+                tracing::info!(
+                    "entity_aliases 表缺失(user_version=18 已记账):\
+                     自愈补建空别名表,既有别名不恢复、消歧步重扫可重建(M57)"
+                );
+                conn.execute_batch(MIGRATE_V18)
+                    .context("self-heal recreate entity_aliases (v18)")?;
+            }
+            if !table_exists(&conn, "webhooks")? {
+                tracing::info!(
+                    "webhooks 表缺失(user_version=19 已记账):\
+                     自愈补建空订阅表,既有订阅不恢复、重新创建即恢复(M64)"
+                );
+                conn.execute_batch(MIGRATE_V19)
+                    .context("self-heal recreate webhooks (v19)")?;
+            }
+            if !column_exists(&conn, "transcripts", "purged_at")? {
+                tracing::info!(
+                    "transcripts.purged_at 列缺失(user_version=20 已记账):\
+                     自愈补列,行数据不动(M83)"
+                );
+                migrate_v20(&conn).context("self-heal add transcripts.purged_at (v20)")?;
+            }
+            if !column_exists(&conn, "memories", "expires_at")? {
+                tracing::info!(
+                    "memories.expires_at 列缺失(user_version=21 已记账):\
+                     自愈补列,行数据不动(M85)"
+                );
+                migrate_v21(&conn).context("self-heal add memories.expires_at (v21)")?;
+            }
+            if !column_exists(&conn, "transcripts", "untrusted")?
+                || !table_exists(&conn, "conflicts")?
+            {
+                tracing::info!(
+                    "transcripts.untrusted 列或 conflicts 表缺失(user_version=22 已记账):\
+                     自愈重放 v22 补齐,行数据不动(M86)"
+                );
+                migrate_v22(&conn).context("self-heal v22 (transcripts.untrusted + conflicts)")?;
+            }
+            if !table_exists(&conn, "transcript_vec")? {
+                tracing::info!(
+                    "transcript_vec 表缺失(user_version=23 已记账):\
+                     自愈补建空段向量表,索引联动可全量回填(M91)"
+                );
+                migrate_v23(&conn, dims).context("self-heal recreate transcript_vec (v23)")?;
+            }
+            if !column_exists(&conn, "users", "display_name")?
+                || !column_exists(&conn, "users", "email")?
+            {
+                tracing::info!(
+                    "users 档案列缺失（user_version=24 已记账）：\
+                     自愈补列，行数据不动（2026-12-01 用户档案面）"
+                );
+                migrate_v24(&conn).context("self-heal add users.profile columns (v24)")?;
+            }
+            // v25/v21 列在部分索引 WHERE 里，须先 DROP INDEX 再 DROP COLUMN
+            // 才会到达本残态
+            if !column_exists(&conn, "memories", "trigger_at")?
+                || !column_exists(&conn, "memories", "fired_at")?
+            {
+                tracing::info!(
+                    "memories.trigger_at/fired_at 列缺失(user_version=25 已记账):\
+                     自愈补列,行数据不动(M96)"
+                );
+                migrate_v25(&conn).context("self-heal v25 (memories.trigger_at/fired_at)")?;
+            }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨
         // 重启期间新 id 不低于存量，游标不悬空漏投）
@@ -1327,9 +1204,8 @@ impl SqliteStore {
         // 批 3（restructure）：v_scope_visible 四通道可见性视图（生产谓词
         // 单源，见 [`VIEW_SCOPE_VISIBLE`]）。**不占版本号**（v25 形态内纯
         // 增量结构——视图不携数据，`IF NOT EXISTS` 幂等补建即自愈，旧库
-        // 现役态重开即得）；新库（version=0 全链跑完，四依赖表齐）与
-        // 现役库（=v25）同走本句。Task 5 迁移折叠时随全序列归并单点
-        //（协调记档——此处为最小正确放置）。
+        // 现役态重开即得）；执行点在两段共享尾（新库全序列跑完、四依赖表
+        // 齐；现役库 =v25 自愈后）——两路都走本句，单一放置点。
         conn.execute_batch(VIEW_SCOPE_VISIBLE)
             .context("create v_scope_visible view")?;
         let dims = resolve_vec_dims(&conn, dims)?;
@@ -10749,6 +10625,67 @@ mod tests {
         );
     }
 
+    /// 迁移折叠（两段式）现役路冒烟：v25 已记账但**全部结构缺席**的极端
+    /// 残态库（空文件手盖章 25——等价于全表被 DROP 后的旧形态库）→ open
+    /// 走自愈分支（结构探针序贯收敛：DDL 基线 → mem_vec → … → v16/v17/
+    /// v24 列链）应重建出可用 v25 形态且功能照常。dream_state 与 v2 会话
+    /// 去重索引是**新库初始化序列专属步**（无自愈探针，折叠前后同语义）
+    /// ——本极端态不补，不作断言面。
+    #[test]
+    fn open_v25_stamped_empty_db_heals_to_working_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lingtai.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION)
+                .unwrap();
+        }
+        let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+        {
+            let conn = s.inner.conn.lock().unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不重拨版本账");
+            // 自愈序贯收敛的代表性形态锚：探针序 = 原版本序（v8 建 users
+            // → v16 重建去 token_hash → v17 加 expires_at → v24 兜回档案列）
+            for probe in [
+                "SELECT owner FROM transcripts LIMIT 0",
+                "SELECT expires_at FROM user_tokens LIMIT 0",
+                "SELECT display_name, email FROM users LIMIT 0",
+                "SELECT trigger_at, fired_at FROM memories LIMIT 0",
+            ] {
+                conn.execute_batch(probe)
+                    .expect("自愈后列应齐（探针序未破坏序贯收敛）");
+            }
+            let tables: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN \
+                     ('memories','transcripts','events','mem_vec','transcript_vec',\
+                      'scope_acl','gen_cache','users','user_tokens','memory_edges',\
+                      'project_team','handoffs','entities','entity_relations',\
+                      'entity_aliases','team_members','scope_meta','webhooks','conflicts')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, 19, "自愈应补齐全部结构表");
+            let view: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master \
+                     WHERE type='view' AND name='v_scope_visible'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(view, 1, "两段共享尾应建 v_scope_visible");
+        }
+        // 功能面：自愈后读写照常
+        let m = s.add_memory(&nm("盖章空库自愈后的新记忆")).unwrap();
+        let got = s.get_memory(&m.id).unwrap().unwrap();
+        assert_eq!(got.body, "盖章空库自愈后的新记忆");
+    }
+
     #[test]
     fn open_sets_pragmas_and_user_version() {
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -11417,9 +11354,9 @@ mod tests {
     }
 
     /// 批 3（restructure）：v_scope_visible 视图落库与自愈——新库 open 即
-    /// 建（`IF NOT EXISTS` 进 open 尾段，不占版本号）；现役库（v25 已记账）
-    /// 重开幂等；DROP VIEW 残态重开补建；**user_version 恒 25 不动**（纯
-    /// 增量结构不升版本——Task 5 折叠前的最小正确放置）。
+    /// 建（`IF NOT EXISTS` 进 open 两段共享尾，不占版本号）；现役库（v25
+    /// 已记账）重开幂等；DROP VIEW 残态重开补建；**user_version 恒 25
+    /// 不动**（纯增量结构不升版本——迁移折叠后仍是两段共享尾单点）。
     #[test]
     fn v_scope_visible_created_and_self_heals_without_version_bump() {
         let dir = tempfile::tempdir().unwrap();
