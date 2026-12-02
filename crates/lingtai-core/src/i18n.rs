@@ -38,9 +38,9 @@ pub fn parse_pref(s: &str, fallback: Lang) -> Lang {
     }
 }
 
-/// Accept-Language q 值协商：只认 zh*/en* 条目，取权重最高者；解析不出 →
-/// fallback。权重规则：显式 `q=` 生效；裸条目（无 `q=` 或值非法）记最低
-/// 权重 0.0——显式 q= 条目恒优先于裸条目，权重相同时先出现者胜。
+/// Accept-Language q 值协商（RFC 7231）：只认 zh*/en* 条目，取权重最高者；
+/// 解析不出 → fallback。无 `q=` 属性的裸条目记最高权重 1.0，`q=` 值非法
+/// 亦回落 1.0；权重相同时先出现者胜（M97-R2 裁定）。
 pub fn negotiate(accept: &str, fallback: Lang) -> Lang {
     let mut best: Option<(f32, Lang)> = None;
     for part in accept.split(',') {
@@ -53,11 +53,11 @@ pub fn negotiate(accept: &str, fallback: Lang) -> Lang {
         } else {
             continue; // 只认 zh*/en* 条目（* 与其他语言不参与）
         };
-        let mut q = 0.0f32; // 裸条目最低权重：显式 q= 恒优先（锚例 "en;q=0.9,zh" → En）
+        let mut q = 1.0f32; // RFC 7231：无 q 属性的裸条目即 1.0（M97-R2）
         for attr in seg {
             let attr = attr.trim();
             if let Some(v) = attr.strip_prefix("q=") {
-                q = v.trim().parse().unwrap_or(0.0);
+                q = v.trim().parse().unwrap_or(1.0);
             }
         }
         if best.is_none_or(|(bq, _)| q > bq) {
@@ -100,12 +100,14 @@ mod tests {
         assert_eq!(negotiate("en;q=0.9,zh;q=0.8", Lang::En), Lang::En);
         assert_eq!(negotiate("zh", Lang::En), Lang::Zh);
         assert_eq!(negotiate("", Lang::En), Lang::En);
+        assert_eq!(negotiate("en;q=0.9,zh", Lang::En), Lang::Zh); // 裸条目 1.0 胜显式 0.9（M97-R2）
+        assert_eq!(negotiate("zh, en;q=0.5", Lang::En), Lang::Zh); // 裸条目高于显式 0.5
     }
 
     #[test]
     fn web_chain() {
         assert_eq!(resolve_web_lang(Some("en"), Some("zh")), Lang::En); // cookie 优先
-        assert_eq!(resolve_web_lang(None, Some("en;q=0.9,zh")), Lang::En);
+        assert_eq!(resolve_web_lang(None, Some("en;q=0.9,zh")), Lang::Zh); // 裸条目 1.0 胜显式 q（M97-R2 笔误修正）
         assert_eq!(resolve_web_lang(None, None), Lang::Zh); // 缺省 zh
         assert_eq!(resolve_web_lang(Some("bogus"), None), Lang::Zh); // 未知 cookie 回落
     }
