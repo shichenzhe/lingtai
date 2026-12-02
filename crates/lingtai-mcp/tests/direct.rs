@@ -3248,7 +3248,7 @@ async fn ingest_segment(
         .await
         .unwrap()
         .record;
-    lt.t_index.add(&rec).unwrap();
+    lt.search.transcript_index.add(&rec).unwrap();
     rec
 }
 
@@ -3272,7 +3272,10 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     );
 
     // 态二：enabled 有命中——渲染产物 + 结构化字段原值
-    lt.set_transcript_enabled(true);
+    lt.apply_search_tuning(lingtai_core::SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
     let out = b.search("蓝绿发布", None, None).await.unwrap();
     let th = out.transcript_hits.as_ref().expect("enabled 有命中应出块");
     assert_eq!(th.len(), 1);
@@ -3307,7 +3310,10 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     // 态二追加（M91 T5）：adjacent_w > 0 时邻段随附——渲染 index 沿主段
     // 序号（同一证据槽的补充轮次）、score 恒 0、结构化字段原值
     ingest_segment(&lt, "default", "conv-1-w002", "第二天复盘了灰度过程").await;
-    lt.set_adjacent_w(1);
+    lt.apply_search_tuning(lingtai_core::SearchTuning {
+        adjacent_w: 1,
+        ..lt.search_tuning()
+    });
     let out = b.search("蓝绿发布", None, None).await.unwrap();
     let th = out.transcript_hits.as_ref().expect("enabled 有命中应出块");
     let h = th.iter().find(|h| h.session_id == "conv-1-w001").unwrap();
@@ -3329,7 +3335,10 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     // 态二追加（M91 T8c，R-M91-15）：transcript_render = plain——snippet
     // 裸 content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段
     // 同剥，键在场性与邻段随附不受渲染模式影响）
-    lt.set_transcript_render(lingtai_core::timeannot::TranscriptRender::Plain);
+    lt.apply_search_tuning(lingtai_core::SearchTuning {
+        transcript_render: lingtai_core::timeannot::TranscriptRender::Plain,
+        ..lt.search_tuning()
+    });
     let out = b.search("蓝绿发布", None, None).await.unwrap();
     let th = out.transcript_hits.as_ref().expect("plain 不改键在场性");
     let h = th.iter().find(|h| h.session_id == "conv-1-w001").unwrap();
@@ -3364,7 +3373,10 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
-    lt.set_transcript_enabled(true);
+    lt.apply_search_tuning(lingtai_core::SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
     ingest_segment(&lt, "alice", "a-w001", "alice 的蓝绿发布笔记").await;
     ingest_segment(&lt, "default", "d-w001", "default 的蓝绿发布笔记").await;
 
@@ -3405,7 +3417,10 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
-    lt.set_transcript_enabled(true);
+    lt.apply_search_tuning(lingtai_core::SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
     ingest_segment(&lt, "default", "s-w001", "会话里详细聊了 keyword甲 的部署").await;
     let server = wiremock::MockServer::start().await;
     Mock::given(method("POST"))

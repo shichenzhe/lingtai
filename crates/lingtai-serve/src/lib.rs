@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lingtai_core::Lingtai;
+use lingtai_core::SearchTuning;
 use lingtai_core::graph::GraphBackend;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
 use lingtai_core::pg::PgStore;
@@ -834,7 +835,7 @@ pub struct SearchCfg {
     pub query_rewrite: bool,
     /// reranker 精排窗口（`[search] rerank_top`）：融合序前 N 条送精排。
     /// 缺省 20 = M2-9 现状逐字节零漂移；0 钳 1（core
-    /// [`Lingtai::set_rerank_top`]）。LOCOMO 实证 r@20 与窗口同界即窗外
+    /// [`SearchTuning::normalized`]）。LOCOMO 实证 r@20 与窗口同界即窗外
     /// 天花板——扩窗可再收（代价：精排调用文本量线性增长）。
     pub rerank_top: usize,
     /// rerank 精排文本上下文（M27 W6，`[search] rerank_context`）：缺省
@@ -880,7 +881,7 @@ pub struct SearchCfg {
     /// transcript 通道两路召回窗（M91，`[search] transcript_top_k`）：
     /// transcript_hits **独立 top_k**（spec §1.2——不与 memory 通道共享
     /// limit，分层排序下原文证据层自带条数闸门）；缺省 20；0 钳 1
-    /// （[`Lingtai::set_transcript_top_k`]）；窗仍受 core CAP 200 钳制。
+    /// （[`SearchTuning::normalized`]）；窗仍受 core CAP 200 钳制。
     pub transcript_top_k: usize,
     /// transcript_hits token 预算（M91，`[search]
     /// transcript_budget_tokens`）：snippet chars/4 近似逐段累计，超预算
@@ -956,20 +957,20 @@ impl SearchCfg {
     }
 
     /// 精排文本上下文注入形态（M27 W6；true = core
-    /// [`Lingtai::set_rerank_meta`] 的 meta 分派——追加事件日期〔transcript
+    /// [`SearchTuning::rerank_meta`] 的 meta 分派——追加事件日期〔transcript
     /// `at` 回溯，M35 口径〕与 tags）。
     pub fn rerank_meta(&self) -> bool {
         matches!(self.rerank_context, RerankContext::Meta)
     }
 
     /// 改写双路注入形态（M27 W3；true = core
-    /// [`Lingtai::set_rewrite_both`] 的 both 分派——向量路同吃改写产物）。
+    /// [`SearchTuning::rewrite_both`] 的 both 分派——向量路同吃改写产物）。
     pub fn rewrite_both(&self) -> bool {
         matches!(self.query_rewrite_roads, RewriteRoads::Both)
     }
 
     /// 召回窗注入形态（M27 W1；0 钳 1——与 core
-    /// [`Lingtai::set_hybrid_recall`] 同口径）。
+    /// [`SearchTuning::normalized`] 同口径）。
     pub fn hybrid_recall(&self) -> usize {
         self.hybrid_recall.max(1)
     }
@@ -2139,18 +2140,33 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
             Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
         }
     }
-    // 检索加权（M5-T1）：无条件注入（M12 校准落定缺省 0.1/0/τ30，
-    // spec §12.8-1——[search] 显式给键即改；全 0 时能力日志一行说明）
-    let weights = cfg.search.weights();
-    lt.set_search_weights(weights);
-    // type 路由权重（M36，spec §A3，[search.type_weights]）：缺省 None =
-    // identity 全 1（检索行为逐字节零漂移——M12 教训：读数出来前不动
-    // 生产缺省，评测臂经 LINGTAI_EVAL_EXTRA_TOML 显式开）。权重作用于
-    // 混合排序段（rerank 前——精排窗按加权序取，精排语义相关性不被
-    // type 扭曲）；explain 因子分解含 type 项（M40 起 `HitExplain.type_w`
-    // 两路同做——hybrid/降级路 attach 与分数乘同源，identity 时键不出现）
+    // 检索调参一次赋值（原 13 个 set_* 的收敛）：字段值逐项对照原 setter
+    // 实参——加权（M5-T1，M12 校准缺省 0.1/0/τ30）/ type 路由（M36，
+    // 缺省 identity 全 1 零漂移）/ RRF 常数 k（M12，缺省 60）/ RRF 两路
+    // 权重（M27 W2，缺省等权 (1.0, 1.0)——负值钳 0、NaN 由
+    // validate_search_road_weights 启动拦截）/ 精排窗（缺省 20）/ 精排
+    // 文本上下文（M27 W6，缺省 plain）/ 改写双路（M27 W3，缺省 bm25）/
+    // 召回窗（M27 W1，缺省 30——A 组实证扩窗双臂负收益）/ transcripts
+    // 段通道四键 + 邻段窗（M91 T3/T5/T8c，缺省关/20/16_000/0/full——
+    // 零漂移铁则）。钳制在 core [`SearchTuning::normalized`] 单点。
     let type_weights = cfg.search.type_weights();
-    lt.set_type_weights(type_weights);
+    let weights = cfg.search.weights();
+    let tuning = SearchTuning {
+        search_weights: cfg.search.weights(),
+        type_weights,
+        rrf_k: cfg.search.rrf_k(),
+        road_weights: cfg.search.road_weights(),
+        rerank_top: cfg.search.rerank_top(),
+        rerank_meta: cfg.search.rerank_meta(),
+        rewrite_both: cfg.search.rewrite_both(),
+        hybrid_recall: cfg.search.hybrid_recall(),
+        transcript_enabled: cfg.search.transcript_enabled,
+        transcript_top_k: cfg.search.transcript_top_k,
+        transcript_budget_tokens: cfg.search.transcript_budget_tokens,
+        adjacent_w: cfg.search.adjacent_w,
+        transcript_render: cfg.search.transcript_render,
+    };
+    lt.apply_search_tuning(tuning);
     if !type_weights.is_identity() {
         tracing::info!(
             episodic = type_weights.episodic,
@@ -2161,40 +2177,6 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
             "search type routing enabled (M36): fused scores scaled per memory type before rerank"
         );
     }
-    // RRF 融合常数（M12，[search] rrf_k）：缺省 60，注入覆盖（eval 扫参通路）
-    lt.set_rrf_k(cfg.search.rrf_k());
-    // RRF 两路权重（M27 W2，[search] bm25/vec_road_weight）：缺省
-    // (1.0, 1.0) = 等权 RRF 现状零漂移；负值钳 0 = 该路零贡献（条目
-    // 仍入池分恒 0）；NaN 启动校验拦截（eval A/B 扫参校准通路）
-    lt.set_road_weights(cfg.search.bm25_road_weight, cfg.search.vec_road_weight);
-    lt.set_rerank_top(cfg.search.rerank_top());
-    // 精排文本上下文（M27 W6，[search] rerank_context）：缺省 plain =
-    // 精排文本恒等嵌入文本（现状零漂移）；meta 追加事件日期与 tags
-    // （M35 起日期 = lt:t: 指针回溯 transcript at；eval A/B 校准通路）
-    lt.set_rerank_meta(cfg.search.rerank_meta());
-    // 改写双路（M27 W3，[search] query_rewrite_roads）：缺省 bm25 =
-    // 向量路吃原查询（M17 现状零漂移）；both 时向量路同吃改写产物
-    lt.set_rewrite_both(cfg.search.rewrite_both());
-    // 召回窗（M27 W1，[search] hybrid_recall）：缺省 30 = 现状零漂移
-    //（A 组实证扩窗双臂负收益，收编为可配键）；0 钳 1
-    lt.set_hybrid_recall(cfg.search.hybrid_recall());
-    // transcripts 段检索通道（M91 T3，[search] transcript_enabled /
-    // transcript_top_k / transcript_budget_tokens 三键 + T5 adjacent_w）：
-    // 缺省关 = transcript_search 恒空返回（REST/MCP
-    // 面零新键——零漂移铁则）；开启后段混合通道（BM25+向量 RRF +
-    // token 预算尾裁）就绪，T4 包络面消费。top_k 0 的钳制在 core
-    // setter 单点（与 road_weights 的「serve 校验 NaN / core 面钳」
-    // 分工一致，不设专项启动校验）。
-    lt.set_transcript_enabled(cfg.search.transcript_enabled);
-    lt.set_transcript_top_k(cfg.search.transcript_top_k);
-    lt.set_transcript_budget_tokens(cfg.search.transcript_budget_tokens);
-    // 邻段扩展（M91 T5，[search] adjacent_w）：缺省 0 = 不扩（core setter
-    // 直通——usize 无非法值域）
-    lt.set_adjacent_w(cfg.search.adjacent_w);
-    // 渲染模式（M91 T8c，[search] transcript_render，R-M91-15）：缺省
-    // full = 现行三件套渲染零漂移；plain = 裸 snippet 三剥（消融跑数
-    // 分离渲染增益——枚举无非法值域，setter 直通）
-    lt.set_transcript_render(cfg.search.transcript_render);
     if cfg.search.transcript_enabled {
         tracing::info!(
             top_k = cfg.search.transcript_top_k,
@@ -3371,7 +3353,7 @@ mod tests {
     /// 覆盖生效（eval A/B 经 `LINGTAI_EVAL_EXTRA_TOML` 注入）；未知枚举
     /// 值与负值/非整数 usize 由 TOML→serde 解析直接拒绝（沿 `rrf_k`
     /// 负值/非整数先例——配置错误明确报错不静默）；`hybrid_recall`
-    /// 0 钳 1（与 core [`Lingtai::set_hybrid_recall`] 同口径）。
+    /// 0 钳 1（与 core [`SearchTuning::normalized`] 同口径）。
     #[test]
     fn config_search_m27_calibration_keys_defaults_overridable() {
         // 缺省 = plain/bm25/30（零漂移铁则）

@@ -13,6 +13,9 @@ jieba-rs.workspace = true
 lingtai-types.workspace = true
 lingtai-store.workspace = true
 lingtai-llm.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

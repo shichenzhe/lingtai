@@ -18,6 +18,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use lingtai_core::Lingtai;
+use lingtai_core::SearchTuning;
 use lingtai_core::model::{
     HandoffRecord, HandoffStatus, NewHandoff, NewTranscript, TranscriptRecord,
 };
@@ -1071,7 +1072,10 @@ async fn post_transcripts_upserts_and_feeds_transcript_channel() {
     let first_id = first["id"].as_str().unwrap().to_string();
 
     // 通道开后 transcript_hits 命中（写入路径的段索引联动）
-    lt.set_transcript_enabled(true);
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
     let (status, body) = get(
         &app,
         "/api/search?q=%E8%93%9D%E7%BB%BF%E5%8F%91%E5%B8%83",

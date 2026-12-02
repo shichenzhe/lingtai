@@ -2244,13 +2244,16 @@ name = "lingtai-search"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "jieba-rs",
  "lingtai-llm",
  "lingtai-store",
  "lingtai-types",
+ "serde",
  "serde_json",
  "tantivy",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 

@@ -12,6 +12,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use lingtai_core::Lingtai;
+use lingtai_core::SearchTuning;
 use lingtai_core::backend::Role;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::EmbedCfg;
@@ -5071,7 +5072,7 @@ async fn search_transcript_hits_wire_three_states() {
             .await
             .unwrap()
             .record;
-        lt.t_index.add(&rec).unwrap();
+        lt.search.transcript_index.add(&rec).unwrap();
     }
 
     let backend = Arc::new(DirectBackend::new(
@@ -5102,7 +5103,10 @@ async fn search_transcript_hits_wire_three_states() {
     assert!(v.get("transcript_hits").is_none(), "disabled 键不出现：{v}");
 
     // 态二：enabled 无匹配——键不出现
-    lt.set_transcript_enabled(true);
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
     let resp = get(&app, "/api/search?q=zzz%E4%B8%8D%E5%8C%B9%E9%85%8D").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
@@ -5112,7 +5116,10 @@ async fn search_transcript_hits_wire_three_states() {
     );
 
     // 态三：enabled 有匹配——键出现；adjacent_w > 0 邻段随附
-    lt.set_adjacent_w(1);
+    lt.apply_search_tuning(SearchTuning {
+        adjacent_w: 1,
+        ..lt.search_tuning()
+    });
     let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
@@ -5164,7 +5171,10 @@ async fn search_transcript_hits_wire_three_states() {
     // 态四（M91 T8c，R-M91-15）：transcript_render = plain——snippet 裸
     // content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段同剥，
     // 键在场性与邻段随附不受渲染模式影响）
-    lt.set_transcript_render(lingtai_core::timeannot::TranscriptRender::Plain);
+    lt.apply_search_tuning(SearchTuning {
+        transcript_render: lingtai_core::timeannot::TranscriptRender::Plain,
+        ..lt.search_tuning()
+    });
     let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;

@@ -1184,8 +1184,22 @@ async fn purge_full_cleans_transcript_vectors_and_segment_index() {
         assert_eq!(s, StatusCode::OK, "段直写应 200：{body}");
     }
     // 前置锚定：段索引/段向量行已入场（owner 域内检索命中 + 底账 3 行）
-    assert_eq!(lt.t_index.search("蓝绿", "u1", 5).unwrap().len(), 1);
-    assert_eq!(lt.t_index.search("蓝绿", "u2", 5).unwrap().len(), 1);
+    assert_eq!(
+        lt.search
+            .transcript_index
+            .search("蓝绿", "u1", 5)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        lt.search
+            .transcript_index
+            .search("蓝绿", "u2", 5)
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(transcript_vec_total(dir.path()), 3);
 
     // 超管 full 抹除
@@ -1221,11 +1235,19 @@ async fn purge_full_cleans_transcript_vectors_and_segment_index() {
         "u1 段向量行全清、u2 留驻"
     );
     assert!(
-        lt.t_index.search("蓝绿", "u1", 5).unwrap().is_empty(),
+        lt.search
+            .transcript_index
+            .search("蓝绿", "u1", 5)
+            .unwrap()
+            .is_empty(),
         "u1 tantivy 段文档全清"
     );
     assert_eq!(
-        lt.t_index.search("蓝绿", "u2", 5).unwrap().len(),
+        lt.search
+            .transcript_index
+            .search("蓝绿", "u2", 5)
+            .unwrap()
+            .len(),
         1,
         "u2 段文档留驻（无过度删除）"
     );

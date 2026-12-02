@@ -56,7 +56,7 @@ pub(crate) async fn purge_and_reindex(
         .await?;
     // ③ tantivy 文档清理（空 id 集 no-op；pg_search 形态随表行删自动失效）
     if !st.lt.store.bm25_native() {
-        if let Err(e) = st.lt.index.delete_memory_documents(&ids) {
+        if let Err(e) = st.lt.search.index.delete_memory_documents(&ids) {
             tracing::warn!(
                 user = username,
                 ids = ids.len(),

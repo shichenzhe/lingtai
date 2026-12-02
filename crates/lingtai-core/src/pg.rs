@@ -7,6 +7,7 @@ pub use lingtai_store::pg::*;
 mod facade_tests {
     use super::*;
     use crate::Lingtai;
+    use crate::SearchTuning;
     use crate::backend::*;
     use crate::model::*;
     use crate::sqlite::SqliteStore;
@@ -1473,7 +1474,7 @@ mod facade_tests {
                 .await
                 .unwrap()
                 .record;
-            lt.t_index.add(&rec).unwrap();
+            lt.search.transcript_index.add(&rec).unwrap();
             // 缺省关：零行为（零漂移铁门）
             assert!(
                 lt.transcript_search("蓝绿发布", "o1", 5, None)
@@ -1482,7 +1483,10 @@ mod facade_tests {
                     .is_empty(),
                 "[{name}] 未启用应零行为"
             );
-            lt.set_transcript_enabled(true);
+            lt.apply_search_tuning(SearchTuning {
+                transcript_enabled: true,
+                ..lt.search_tuning()
+            });
             let hits = lt
                 .transcript_search("蓝绿发布", "o1", 5, None)
                 .await
@@ -1527,8 +1531,11 @@ mod facade_tests {
                 .await
                 .unwrap()
                 .record;
-            lt.t_index.add(&rec).unwrap();
-            lt.set_transcript_enabled(true);
+            lt.search.transcript_index.add(&rec).unwrap();
+            lt.apply_search_tuning(SearchTuning {
+                transcript_enabled: true,
+                ..lt.search_tuning()
+            });
             let hits = lt
                 .transcript_search("蓝绿发布", "o1", 5, None)
                 .await

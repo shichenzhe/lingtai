@@ -16,6 +16,9 @@ use crate::backend::{
     TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
 };
 
+/// Clone = 共享同一后端 Arc 的廉价句柄（检索域 fire-and-forget 任务
+/// 需要 'static 句柄；内芯 Arc 语义不变）。
+#[derive(Clone)]
 pub struct Store {
     inner: Arc<dyn StoreBackend>,
 }
@@ -23,6 +26,12 @@ pub struct Store {
 impl Store {
     pub fn from_arc(inner: Arc<dyn StoreBackend>) -> Self {
         Self { inner }
+    }
+
+    /// 底层契约引用（指针族解析等泛型 `S: StoreBackend` 消费面的
+    /// 逃生通道；视图面方法仍是首选）。
+    pub fn as_backend(&self) -> &dyn StoreBackend {
+        self.inner.as_ref()
     }
 
     /// 实现名（sqlite/pg），诊断面。
