@@ -3,6 +3,6 @@ pub mod backend;
 pub mod pg;
 pub mod sqlite;
 // pub mod tpointer_store; // Task 15 建
-// pub mod views; // Task 14 建
+pub mod views;
 
-// pub use views::Store;
+pub use views::Store;

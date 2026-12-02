@@ -1612,8 +1612,7 @@ pub trait StoreBackend: Send + Sync {
     ///   `personal:u11`）。
     /// - 清理序守 FK（memory_versions/向量先于 memories——NO ACTION 外键
     ///   下先删 memories 会被拒）；边按端点触达清（`src IN 集 OR dst IN
-    ///   集`——`delete_edges_touching` 语义的集形式，单事务内
-    ///   一条语句）；图谱 entities/entity_relations 同判主清（共享 scope
+    ///   集` 的集形式，单事务内一条语句）；图谱 entities/entity_relations 同判主清（共享 scope
     ///   不动，R-M56-5 正面锁）。
     /// - `Full` 档增量：transcripts `owner = u` + handoffs `from_user = u
     ///   OR to_user = u`（from 是个人署名、to 是个人收件，双向归属全清）。
