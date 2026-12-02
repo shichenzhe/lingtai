@@ -630,3 +630,86 @@ async fn entities_ui_list_neighborhood_and_guards() {
     );
     assert!(page.contains("暂无实体"), "空态文案：{page}");
 }
+
+// ---- ⑨M97 Task 4：实体页 en 渲染（Rust 保留页服务端键化路径）----
+//
+// cookie lt-lang=en → 清单/邻域/404 三视图英文文案 + `<html lang="en">`
+// （zh 断言已由 ⑧ 锁定——本用例锁 en 分支的端到端接线）。
+
+#[tokio::test]
+async fn entities_ui_en_rendering() {
+    let dir = DataDir::new();
+    let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+    let m = add_mem(&lt, "personal:default", "溯源记忆行").await;
+    let e1 = upsert_entity(&lt, "lingtai", "personal:default").await;
+    let e2 = upsert_entity(&lt, "postgres", "personal:default").await;
+    lt.store
+        .insert_relation(&e1, &e2, "stores", &m, "personal:default")
+        .await
+        .unwrap();
+
+    // 清单视图：页题/表头/计数行 en
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/graph/entities")
+                .header("cookie", "lt-lang=en")
+                .header("authorization", format!("Bearer {BOOTSTRAP}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("<html lang=\"en\">"), "lang 属性：{page}");
+    assert!(page.contains("Entities · LingTai"), "页题 en：{page}");
+    assert!(page.contains("<th>Entity name</th>"), "表头 en：{page}");
+    assert!(
+        page.contains("2 entities (from the dream entity pass"),
+        "计数行 en：{page}"
+    );
+
+    // 邻域视图：表头 + 溯源记忆列 en
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/graph/entities?scope=personal%3Adefault&seed=lingtai")
+                .header("cookie", "lt-lang=en")
+                .header("authorization", format!("Bearer {BOOTSTRAP}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = body_string(resp).await;
+    assert!(
+        page.contains("Entity neighborhood · LingTai"),
+        "邻域页题 en：{page}"
+    );
+    assert!(
+        page.contains("<th>Source entity</th>"),
+        "关系表头 en：{page}"
+    );
+    assert!(page.contains("Nodes (1 hops)"), "节点 h2 en：{page}");
+
+    // 双 miss 404：实体专属文案 en
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/graph/entities?seed=nosuch-entity-xyz")
+                .header("cookie", "lt-lang=en")
+                .header("authorization", format!("Bearer {BOOTSTRAP}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let page = body_string(resp).await;
+    assert!(page.contains("Entity not found"), "404 h1 en：{page}");
+    assert!(page.contains("Not found · LingTai"), "404 页题 en：{page}");
+}

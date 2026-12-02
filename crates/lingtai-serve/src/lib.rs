@@ -18,6 +18,7 @@ pub mod dream_sched;
 pub mod due_sched;
 pub mod feedback;
 pub mod governance;
+pub mod i18n;
 pub mod ingest_sched;
 pub mod l0;
 pub mod ldap;
@@ -29,6 +30,12 @@ pub mod retention_sched;
 pub mod ui;
 pub mod webhook_sched;
 pub mod webhooks;
+
+// M97：rust-i18n `t!` 宏展开引用 crate 根的 `_rust_i18n_t!`/`
+// _rust_i18n_try_translate`，而两者由 `i18n!` 生成于调用点（crate::i18n）
+// ——根部再导出闭环。
+pub(crate) use i18n::_rust_i18n_t;
+pub(crate) use i18n::_rust_i18n_try_translate;
 
 use std::path::PathBuf;
 use std::sync::Arc;

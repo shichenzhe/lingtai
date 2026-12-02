@@ -36,6 +36,9 @@ ldap3.workspace = true
 reqwest.workspace = true
 # M64：投递 ULID（X-Lingtai-Delivery 对账去重键；进程内单调）
 ulid.workspace = true
+# M97：serve 侧 UI 双语字典（locales/ui.yml 编译期嵌入；薄封装见
+# src/i18n.rs——per-request 显式 locale 传参，不用全局 set_locale）
+rust-i18n = "4"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -47,6 +50,8 @@ toml = "0.8"
 sqlx.workspace = true
 tracing-subscriber.workspace = true
 wiremock = "0.6"
+# M97：ui.yml 键集守卫测试（每键 zh/en 双字段——结构性防漏译）
+serde_yaml = "0.9"
 # M42 Task 1：run() 接线行为级锚——真起服（tokio::spawn run + 轮询
 # /api/index）后 /mcp 三步会话打 mem_capture/mem_add 的 HTTP 客户端
 # （local.rs 同款流；仅测试消费）

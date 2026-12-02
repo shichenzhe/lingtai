@@ -14,6 +14,14 @@ use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-static-ui-bootstrap";
 
+/// oneshot 响应体读全（entities_graph.rs 同款形态）。
+async fn body_string(resp: axum::http::Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
 #[tokio::test]
 async fn static_assets_routes_content_type_and_traversal_guard() {
     let dir = DataDir::new();
@@ -112,6 +120,99 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
     }
+}
+
+// ---- M97 Task 4：壳页服务端 lang/title 替换（cookie lt-lang 精确优先 →
+// Accept-Language q 协商 → 缺省 zh；zh 路径字节级零漂移） ----
+
+#[tokio::test]
+async fn app_page_lang_cookie_swap() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // cookie lt-lang=en：lang 属性与 <title> 服务端替换
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app/memories")
+                .header("cookie", "lt-lang=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("<html lang=\"en\""),
+        "lang 属性应随 cookie 切 en：{body}"
+    );
+    assert!(
+        body.contains("Memories · LingTai"),
+        "title 应服务端替换为英文：{body}"
+    );
+    assert!(!body.contains("记忆库 · 灵台"), "zh title 不应残留：{body}");
+
+    // 无 cookie 缺省 zh：零漂移（lang=zh + 原 title 原样）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app/memories")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = body_string(resp).await;
+    assert!(body.contains("<html lang=\"zh\""), "缺省应保持 zh：{body}");
+    assert!(
+        body.contains("记忆库 · 灵台"),
+        "缺省 zh 的 title 应原样：{body}"
+    );
+}
+
+#[tokio::test]
+async fn app_page_accept_language_detect() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // Accept-Language en-US,en;q=0.9 → q 协商检出 en
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app/memories")
+                .header("accept-language", "en-US,en;q=0.9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        body_string(resp).await.contains("<html lang=\"en\""),
+        "Accept-Language en 应检出 en"
+    );
+
+    // cookie 精确优先于 Accept-Language（lt-lang=zh 压过 en 头）
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app/memories")
+                .header("accept-language", "en-US,en;q=0.9")
+                .header("cookie", "lt-lang=zh")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        body_string(resp).await.contains("<html lang=\"zh\""),
+        "cookie 应精确优先于 Accept-Language"
+    );
 }
 
 #[test]

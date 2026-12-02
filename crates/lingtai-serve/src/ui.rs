@@ -46,6 +46,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use lingtai_core::backend::Role;
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
+use lingtai_core::i18n::Lang;
 use lingtai_core::model::Memory;
 use serde::Deserialize;
 
@@ -110,19 +111,25 @@ async fn guard_of(
 }
 
 /// UI 面 403 页（与 REST 的 JSON 403 同判不同皮）：越权事实回显
-/// scope 与所需角色，所有动态文本经 [`html_escape`]。
-fn ui_forbidden(d: &Denial) -> Response {
+/// scope 与所需角色，所有动态文本经 [`html_escape`]。文案键化（M97），
+/// zh 表条目 = 原文逐字——zh 渲染零漂移。
+fn ui_forbidden(d: &Denial, lang: Lang) -> Response {
     let needed = d.needed.as_str();
     (
         StatusCode::FORBIDDEN,
         Html(page(
-            "无权限 · 灵台",
+            &crate::i18n::ui_t(lang, "err.forbidden.title"),
             &format!(
-                "<h1>403 · 需要 {needed} 权限</h1>\n\
-                 <p>scope <code>{}</code> 的该操作需要 <code>{needed}</code> 及以上角色\
-                 （当前身份不足；角色由 scope ACL 或默认策略决定）。</p>\n\
-                 <p><a href=\"/\">← 返回搜索</a></p>",
-                html_escape(&d.scope)
+                "<h1>{}</h1>\n\
+                 <p>{}</p>\n\
+                 <p><a href=\"/\">{}</a></p>",
+                crate::i18n::ui_tf(lang, "err.forbidden.h1", &[("role", needed)],),
+                crate::i18n::ui_tf(
+                    lang,
+                    "err.forbidden.p",
+                    &[("role", needed), ("scope", &html_escape(&d.scope))],
+                ),
+                crate::i18n::ui_t(lang, "nav.back_search"),
             ),
         )),
     )
@@ -151,7 +158,9 @@ async fn entities_page(
     State(st): State<Arc<AppState>>,
     Query(p): Query<EntitiesBrowseQuery>,
     auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let lang = crate::i18n::header_lang(&headers);
     let acl_link = nav_admin_links(auth.as_deref());
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
@@ -163,16 +172,16 @@ async fn entities_page(
         .or_else(|| guard.personal_default())
         .unwrap_or_else(|| "personal:default".into());
     if let Some(d) = guard.denied(&scope, Role::Reader) {
-        return ui_forbidden(&d);
+        return ui_forbidden(&d, lang);
     }
 
     // 邻域视图：seed 在场（空串视同缺省 → 清单）
     let Some(seed) = p.seed.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return entities_list_page(&st, &guard, &scope, acl_link).await;
+        return entities_list_page(&st, &guard, &scope, acl_link, lang).await;
     };
     let hops = match crate::api::resolve_graph_hops(p.hops) {
         Ok(h) => h,
-        Err(msg) => return graph_bad_request_page(&msg, acl_link),
+        Err(msg) => return graph_bad_request_page(&msg, acl_link, lang),
     };
     let sub = match st.lt.entity_neighborhood(seed, &scope, hops).await {
         // 双 miss（canonical + 别名）→ 404 页（判定源在 core，R-M89-3）
@@ -181,15 +190,23 @@ async fn entities_page(
             return (
                 StatusCode::NOT_FOUND,
                 Html(page_named(
-                    "未找到 · 灵台",
+                    lang,
+                    &crate::i18n::ui_t(lang, "err.notfound.title"),
                     "graph",
                     &format!(
-                        "<h1>未找到该实体</h1>\n<p>范围 <code>{}</code> 下无实体 \
-                         <code>{}</code>（canonical 与别名均未命中）。</p>\n\
-                         <p><a href=\"/graph/entities?scope={}\">← 返回清单</a></p>",
-                        html_escape(&scope),
-                        html_escape(seed),
-                        urlencode(&scope)
+                        "<h1>{}</h1>\n<p>{}</p>\n\
+                         <p><a href=\"/graph/entities?scope={}\">{}</a></p>",
+                        crate::i18n::ui_t(lang, "graph.entity.notfound.h1"),
+                        crate::i18n::ui_tf(
+                            lang,
+                            "graph.entity.notfound.p",
+                            &[
+                                ("scope", &html_escape(&scope)),
+                                ("seed", &html_escape(seed)),
+                            ]
+                        ),
+                        urlencode(&scope),
+                        crate::i18n::ui_t(lang, "graph.entity.back_list"),
                     ),
                     acl_link,
                 )),
@@ -203,8 +220,11 @@ async fn entities_page(
         urlencode(&scope),
         urlencode(seed)
     );
-    let mut nodes_t = String::from(
-        "<table class=\"fields\">\n<tr><th>实体</th><th>类型</th><th>度数</th></tr>\n",
+    let mut nodes_t = format!(
+        "<table class=\"fields\">\n<tr><th>{}</th><th>{}</th><th>{}</th></tr>\n",
+        crate::i18n::ui_t(lang, "graph.entity.th.entity"),
+        crate::i18n::ui_t(lang, "graph.entity.th.type"),
+        crate::i18n::ui_t(lang, "graph.entity.th.degree"),
     );
     for n in &sub.nodes {
         let is_seed = n.name == seed;
@@ -218,9 +238,13 @@ async fn entities_page(
         ));
     }
     nodes_t.push_str("</table>");
-    let mut edges_t = String::from(
-        "<table class=\"fields\">\n<tr><th>源实体</th><th>关系谓词</th><th>目标实体</th>\
-         <th>溯源记忆</th></tr>\n",
+    let mut edges_t = format!(
+        "<table class=\"fields\">\n<tr><th>{}</th><th>{}</th><th>{}</th>\
+         <th>{}</th></tr>\n",
+        crate::i18n::ui_t(lang, "graph.entity.th.src"),
+        crate::i18n::ui_t(lang, "graph.entity.th.predicate"),
+        crate::i18n::ui_t(lang, "graph.entity.th.dst"),
+        crate::i18n::ui_t(lang, "graph.entity.th.srcmem"),
     );
     for e in &sub.edges {
         // 节点表恒含子图全实体（「nodes 恒含 seed」不变量的超集），按
@@ -247,17 +271,40 @@ async fn entities_page(
     edges_t.push_str("</table>");
     let other = if hops == 1 { 2 } else { 1 };
     let body = format!(
-        "<h1>实体邻域</h1>\n\
-         <p class=\"meta\">种子 <code>{}</code> · 范围 <code>{}</code> · \
-         <a href=\"{seed_url}&hops={other}\">{other} 跳</a> · \
-         <a href=\"/graph/entities?scope={}\">← 返回清单</a></p>\n\
-         <h2>节点（{hops} 跳）</h2>\n{nodes_t}\n\
-         <h2>关系（有向三元组，不折叠）</h2>\n{edges_t}\n",
-        html_escape(seed),
-        html_escape(&scope),
-        urlencode(&scope),
+        "<h1>{}</h1>\n\
+         <p class=\"meta\">{}</p>\n\
+         <h2>{}</h2>\n{nodes_t}\n\
+         <h2>{}</h2>\n{edges_t}\n",
+        crate::i18n::ui_t(lang, "graph.entity.nbr.h1"),
+        crate::i18n::ui_tf(
+            lang,
+            "graph.entity.nbr.meta",
+            &[
+                ("seed", &html_escape(seed)),
+                ("scope", &html_escape(&scope)),
+                ("other_href", &format!("{seed_url}&hops={other}")),
+                ("other", &other.to_string()),
+                (
+                    "list_href",
+                    &format!("/graph/entities?scope={}", urlencode(&scope)),
+                ),
+            ]
+        ),
+        crate::i18n::ui_tf(
+            lang,
+            "graph.entity.nbr.nodes_h2",
+            &[("hops", &hops.to_string())]
+        ),
+        crate::i18n::ui_t(lang, "graph.entity.nbr.edges_h2"),
     );
-    Html(page_named("实体邻域 · 灵台", "graph", &body, acl_link)).into_response()
+    Html(page_named(
+        lang,
+        &crate::i18n::ui_t(lang, "graph.entity.nbr.title"),
+        "graph",
+        &body,
+        acl_link,
+    ))
+    .into_response()
 }
 
 /// 实体清单正文（scope 维度全清单 + scope 快捷胶囊 + 自由输入切换）。
@@ -268,16 +315,23 @@ async fn entities_list_page(
     guard: &ScopeGuard,
     scope: &str,
     acl_link: bool,
+    lang: Lang,
 ) -> Response {
     let entities = match st.lt.store.entities_for(scope, None).await {
         Ok(e) => e,
         Err(e) => return crate::api::error_response(e),
     };
     let list_html = if entities.is_empty() {
-        String::from("<p class=\"meta\">该 scope 暂无实体（dream entity pass 抽取产出）。</p>")
+        format!(
+            "<p class=\"meta\">{}</p>",
+            crate::i18n::ui_t(lang, "graph.entity.empty")
+        )
     } else {
-        let mut t = String::from(
-            "<table class=\"fields\">\n<tr><th>实体名</th><th>类型</th><th>创建时间</th></tr>\n",
+        let mut t = format!(
+            "<table class=\"fields\">\n<tr><th>{}</th><th>{}</th><th>{}</th></tr>\n",
+            crate::i18n::ui_t(lang, "graph.entity.th.name"),
+            crate::i18n::ui_t(lang, "graph.entity.th.type"),
+            crate::i18n::ui_t(lang, "graph.entity.th.created"),
         );
         for e in &entities {
             let seed_url = format!(
@@ -322,18 +376,33 @@ async fn entities_list_page(
     scope_views.push_str("</div>");
     let scope_form = format!(
         "<form class=\"browse-filter\" method=\"get\" action=\"/graph/entities\">\n\
-         <label>范围 <input type=\"text\" name=\"scope\" value=\"{}\" placeholder=\"personal:default\"></label>\n\
-         <button type=\"submit\" class=\"primary\">切换</button></form>",
-        html_escape(scope)
+         <label>{} <input type=\"text\" name=\"scope\" value=\"{}\" placeholder=\"personal:default\"></label>\n\
+         <button type=\"submit\" class=\"primary\">{}</button></form>",
+        crate::i18n::ui_t(lang, "graph.entity.scope_label"),
+        html_escape(scope),
+        crate::i18n::ui_t(lang, "graph.entity.switch"),
     );
     let body = format!(
-        "<h1>实体清单</h1>\n{scope_views}\n{scope_form}\n\
-         <p class=\"meta\">范围 <code>{}</code> · {} 个实体（dream entity pass 抽取；\
-         点击实体查看邻域与有向关系）。</p>\n{list_html}\n",
-        html_escape(scope),
-        entities.len()
+        "<h1>{}</h1>\n{scope_views}\n{scope_form}\n\
+         <p class=\"meta\">{}</p>\n{list_html}\n",
+        crate::i18n::ui_t(lang, "graph.entity.list.h1"),
+        crate::i18n::ui_tf(
+            lang,
+            "graph.entity.list.meta",
+            &[
+                ("scope", &html_escape(scope)),
+                ("count", &entities.len().to_string())
+            ]
+        ),
     );
-    Html(page_named("实体清单 · 灵台", "graph", &body, acl_link)).into_response()
+    Html(page_named(
+        lang,
+        &crate::i18n::ui_t(lang, "graph.entity.list.title"),
+        "graph",
+        &body,
+        acl_link,
+    ))
+    .into_response()
 }
 
 /// HTML 转义：`& < > " '` 五个字符，其余原样。
@@ -415,7 +484,10 @@ async fn ui_static_asset(Path(path): Path<String>) -> Response {
 /// 免编译迭代；缺文件 404——试点期不内嵌）。数据面全走既有 REST
 /// （cookie/Bearer/X-Lingtai-Token 三通道等价，same-origin fetch 自动
 /// 携带 cookie——已登录无缝，401 由前端跳 /login）。
-async fn app_page(Path(path): Path<String>) -> Response {
+/// M97 起 html 壳页做服务端语言替换（lang != zh 时）：`<html lang>`
+/// 属性 + `<title>` 换译（磁盘文件不动，按 zh 原文小表匹配）；zh 路径
+/// **字节级不变**，非 html 扩展名直通。
+async fn app_page(Path(path): Path<String>, headers: axum::http::HeaderMap) -> Response {
     // 防穿越与合法页名（白名单段——与 ui_static_asset 同口径）
     for seg in path.split('/') {
         if seg.is_empty()
@@ -438,10 +510,16 @@ async fn app_page(Path(path): Path<String>) -> Response {
         if let Ok(b) = std::fs::read(format!("{STATIC_ROOT}/html/{p}"))
             .or_else(|_| std::fs::read(format!("static/html/{p}")))
         {
+            let lang = crate::i18n::header_lang(&headers);
+            let body = if lang != Lang::Zh && p.ends_with(".html") {
+                localize_shell(&b, lang)
+            } else {
+                b
+            };
             return (
                 [("cache-control", "no-cache")],
                 [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                b,
+                body,
             )
                 .into_response();
         }
@@ -449,9 +527,67 @@ async fn app_page(Path(path): Path<String>) -> Response {
     (StatusCode::NOT_FOUND, "not found".to_string()).into_response()
 }
 
+/// 壳页服务端语言替换（M97，仅 en 等 zh 之外语言调用）：`<html lang="zh"`
+/// 前缀换语（保留标签其余属性，如 data-bs-theme）+ `<title>` 内文按 zh
+/// 原文小表换译。内容文案不走这里（i18n.js 客户端字典的分工面）。
+fn localize_shell(b: &[u8], lang: Lang) -> Vec<u8> {
+    let mut body = String::from_utf8_lossy(b).to_string();
+    body = body.replace(
+        "<html lang=\"zh\"",
+        &format!("<html lang=\"{}\"", lang.as_str()),
+    );
+    if let Some(k) = title_text(&body).and_then(shell_title_key) {
+        body = replace_title(&body, &crate::i18n::ui_t(lang, k));
+    }
+    body.into_bytes()
+}
+
+/// 壳页 `<title>` zh 原文 → 字典键（15 条：11 入口页 + 4 detail 页；
+/// grep static/html 实际清单枚举——新增壳页须同步补行）。
+fn shell_title_key(zh_title: &str) -> Option<&'static str> {
+    Some(match zh_title {
+        "搜索 · 灵台" => "shell.title.search",
+        "记忆库 · 灵台" => "shell.title.memories",
+        "会话底账 · 灵台" => "shell.title.transcripts",
+        "交接单 · 灵台" => "shell.title.handoffs",
+        "审核队列 · 灵台" => "shell.title.review",
+        "统计 · 灵台" => "shell.title.stats",
+        "用户 · 灵台" => "shell.title.users",
+        "scope ACL · 灵台" => "shell.title.acl",
+        "团队·项目 · 灵台" => "shell.title.teams",
+        "Webhooks · 灵台" => "shell.title.webhooks",
+        "登录 · 灵台" => "shell.title.login",
+        "记忆详情 · 灵台" => "shell.title.memories_detail",
+        "会话详情 · 灵台" => "shell.title.transcripts_detail",
+        "交接单详情 · 灵台" => "shell.title.handoffs_detail",
+        "用户详情 · 灵台" => "shell.title.users_detail",
+        _ => return None,
+    })
+}
+
+/// 提取首个 `<title>…</title>` 内文（壳页换译定位；缺失返回 None）。
+fn title_text(body: &str) -> Option<&str> {
+    let start = body.find("<title>")? + "<title>".len();
+    let end = body[start..].find("</title>").map(|i| start + i)?;
+    Some(&body[start..end])
+}
+
+/// 整段替换 `<title>…</title>` 内文（定位失败原样返回——防御面）。
+fn replace_title(body: &str, new_title: &str) -> String {
+    if let (Some(start), Some(end)) = (body.find("<title>"), body.find("</title>")) {
+        let inner_start = start + "<title>".len();
+        if inner_start <= end {
+            return format!("{}{}{}", &body[..inner_start], new_title, &body[end..]);
+        }
+    }
+    body.to_string()
+}
+
 /// 页面骨架（无管理导航链接的形态：`/login`、403 页等无身份页使用）。
+/// zh 固定形态（auth.rs 登录提示页 / oauth 授权页等 crate 外调用点——
+/// M97 键化范围是 ui.rs 渲染段，此两处 golden 零漂移契约优先）。
 pub(crate) fn page(title: &str, body: &str) -> String {
-    page_named(title, "", body, false)
+    page_named(Lang::Zh, title, "", body, false)
 }
 
 /// 容器宽档：数据密集页用宽容器（`main.wide`，76rem），阅读页（登录
@@ -466,12 +602,22 @@ fn wide_page(name: &str) -> bool {
 /// `admin_nav` 时顶部导航附 `/acl` 治理、`/users` 账号管理、
 /// `/teams` 团队·项目合并管理（成员/归属/档位一页三源）与
 /// `/webhooks` 链接组（取值见 [`nav_admin_links`]——超管或无鉴权信任态）。
-pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -> String {
+pub(crate) fn page_named(
+    lang: Lang,
+    title: &str,
+    name: &str,
+    body: &str,
+    admin_nav: bool,
+) -> String {
     let admin = if admin_nav {
-        "<span class=\"admin\"><a href=\"/app/acl\">ACL</a><a href=\"/app/users\">用户</a>\
-         <a href=\"/app/teams\">团队·项目</a><a href=\"/app/webhooks\">Webhooks</a></span>"
+        format!(
+            "<span class=\"admin\"><a href=\"/app/acl\">ACL</a><a href=\"/app/users\">{}</a>\
+             <a href=\"/app/teams\">{}</a><a href=\"/app/webhooks\">Webhooks</a></span>",
+            crate::i18n::ui_t(lang, "nav.users"),
+            crate::i18n::ui_t(lang, "nav.teams_projects"),
+        )
     } else {
-        ""
+        String::new()
     };
     let body_class = if name.is_empty() {
         String::new()
@@ -484,13 +630,21 @@ pub(crate) fn page_named(title: &str, name: &str, body: &str, admin_nav: bool) -
         "<main>"
     };
     format!(
-        "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <title>{}</title>\n<link rel=\"stylesheet\" href=\"/static/app.css\">\n</head>\n<body{body_class}>\n\
-<header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/app/search\">灵台</a>\
-<a href=\"/app/search\">搜索</a><a href=\"/app/memories\">记忆</a><a href=\"/app/transcripts\">会话</a><a href=\"/app/review\">审核队列</a><a href=\"/app/handoffs\">交接单</a><a href=\"/app/stats\">统计</a>{admin}</nav></header>\n\
+<header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/app/search\">{}</a>\
+<a href=\"/app/search\">{}</a><a href=\"/app/memories\">{}</a><a href=\"/app/transcripts\">{}</a><a href=\"/app/review\">{}</a><a href=\"/app/handoffs\">{}</a><a href=\"/app/stats\">{}</a>{admin}</nav></header>\n\
 {main_open}\n{}\n</main>\n</body>\n</html>\n",
+        lang.as_str(),
         html_escape(title),
+        crate::i18n::ui_t(lang, "nav.brand"),
+        crate::i18n::ui_t(lang, "nav.search"),
+        crate::i18n::ui_t(lang, "nav.memories"),
+        crate::i18n::ui_t(lang, "nav.transcripts"),
+        crate::i18n::ui_t(lang, "nav.review"),
+        crate::i18n::ui_t(lang, "nav.handoffs"),
+        crate::i18n::ui_t(lang, "nav.stats"),
         body
     )
 }
@@ -650,27 +804,29 @@ async fn graph_page(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Query(p): Query<GraphPageQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let lang = crate::i18n::header_lang(&headers);
     let acl_link = nav_admin_links(auth.as_deref());
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
         Err(resp) => return resp,
     };
     let Some(seed) = p.seed.filter(|s| !s.is_empty()) else {
-        return graph_prompt_page(acl_link);
+        return graph_prompt_page(acl_link, lang);
     };
     let hops = match crate::api::resolve_graph_hops(p.hops) {
         Ok(h) => h,
-        Err(msg) => return graph_bad_request_page(&msg, acl_link),
+        Err(msg) => return graph_bad_request_page(&msg, acl_link, lang),
     };
     // 种子存在性（R-M23-9）+ 种子本体 reader 门（本页渲染种子内容）
     let m = match st.lt.get(&seed).await {
         Ok(Some(m)) => m,
-        Ok(None) => return not_found_response(acl_link),
+        Ok(None) => return not_found_response(acl_link, lang),
         Err(e) => return crate::api::error_response(e),
     };
     if let Some(d) = guard.denied(&m.scope, Role::Reader) {
-        return ui_forbidden(&d);
+        return ui_forbidden(&d, lang);
     }
     // scope 归一 + Reader 门（index_view / /api/graph 同款）
     let scope_param = p.scope.clone();
@@ -679,7 +835,7 @@ async fn graph_page(
         .or_else(|| guard.personal_default())
         .unwrap_or_else(|| "personal:default".into());
     if let Some(d) = guard.denied(&scope, Role::Reader) {
-        return ui_forbidden(&d);
+        return ui_forbidden(&d, lang);
     }
     match st
         .lt
@@ -690,7 +846,15 @@ async fn graph_page(
             if let Some(view) = guard.scope_view() {
                 crate::api::apply_graph_row_visibility(&mut sub, &view);
             }
-            graph_neighborhood_page(&m, &sub, hops, &scope, scope_param.as_deref(), acl_link)
+            graph_neighborhood_page(
+                &m,
+                &sub,
+                hops,
+                &scope,
+                scope_param.as_deref(),
+                acl_link,
+                lang,
+            )
         }
         Err(e) => crate::api::error_response(e),
     }
@@ -704,6 +868,7 @@ fn graph_neighborhood_page(
     scope: &str,
     scope_param: Option<&str>,
     acl_link: bool,
+    lang: Lang,
 ) -> Response {
     let seed_node = GraphNode {
         id: m.id.clone(),
@@ -712,12 +877,15 @@ fn graph_neighborhood_page(
         type_: m.type_.as_str().to_string(),
         status: m.status.as_str().to_string(),
     };
-    let svg = graph_svg(&seed_node, sub, hops, scope_param);
+    let svg = graph_svg(&seed_node, sub, hops, scope_param, lang);
     let title = m.title.clone().unwrap_or_else(|| excerpt(&m.body));
     let empty_note = if sub.edges.is_empty() {
-        "<p class=\"meta\">该记忆在此 scope 下暂无关联边。</p>\n"
+        format!(
+            "<p class=\"meta\">{}</p>\n",
+            crate::i18n::ui_t(lang, "graph.nbr.empty")
+        )
     } else {
-        ""
+        String::new()
     };
     // 跳数切换（零 JS 链接）
     let other = if hops == 1 { 2 } else { 1 };
@@ -729,51 +897,84 @@ fn graph_neighborhood_page(
         url
     };
     let body = format!(
-        "<h1>图谱邻域</h1>\n\
-         <p class=\"meta\">种子：<a href=\"/memories/{id}\">{title}</a> · \
-         范围 <code>{scope}</code> · <a href=\"{l1}\">{hops} 跳</a> / \
-         <a href=\"{l2}\">{other} 跳</a></p>\n{empty_note}{svg}",
-        id = html_escape(&m.id),
-        title = html_escape(&title),
-        scope = html_escape(scope),
-        l1 = html_escape(&link(hops)),
-        l2 = html_escape(&link(other)),
+        "<h1>{}</h1>\n\
+         <p class=\"meta\">{}</p>\n{empty_note}{svg}",
+        crate::i18n::ui_t(lang, "graph.nbr.h1"),
+        crate::i18n::ui_tf(
+            lang,
+            "graph.nbr.meta",
+            &[
+                ("mem_href", &html_escape(&m.id)),
+                ("title", &html_escape(&title)),
+                ("scope", &html_escape(scope)),
+                ("l1", &html_escape(&link(hops))),
+                ("l2", &html_escape(&link(other))),
+                ("hops", &hops.to_string()),
+                ("other", &other.to_string()),
+            ]
+        ),
     );
     (
         StatusCode::OK,
-        Html(page_named("图谱邻域 · 灵台", "graph", &body, acl_link)),
+        Html(page_named(
+            lang,
+            &crate::i18n::ui_t(lang, "graph.nbr.title"),
+            "graph",
+            &body,
+            acl_link,
+        )),
     )
         .into_response()
 }
 
 /// 缺 seed 引导页（200）：说明 + 零 JS GET 表单（action=/graph）。
-fn graph_prompt_page(acl_link: bool) -> Response {
-    let body = "<h1>图谱邻域</h1>\n\
-        <p class=\"meta\">指定种子记忆 id 查看邻域图：种子居中，1 跳邻居内环、\
-        2 跳外环；边深浅映射权重；点击节点即以该节点为新种子展开。</p>\n\
+fn graph_prompt_page(acl_link: bool, lang: Lang) -> Response {
+    let body = format!(
+        "<h1>{}</h1>\n\
+        <p class=\"meta\">{}</p>\n\
         <form method=\"get\" action=\"/graph\">\n\
-        <input type=\"search\" name=\"seed\" placeholder=\"记忆 id（如 01J…）\">\n\
-        <button type=\"submit\">查看邻域</button>\n</form>\n\
-        <h2>实体图谱</h2>\n\
-        <p class=\"meta\">M89：实体清单与实体邻域（subject → predicate → object \
-        有向三元组）另有独立面——<a href=\"/graph/entities\">实体清单 →</a></p>\n";
+        <input type=\"search\" name=\"seed\" placeholder=\"{}\">\n\
+        <button type=\"submit\">{}</button>\n</form>\n\
+        <h2>{}</h2>\n\
+        <p class=\"meta\">{}</p>\n",
+        crate::i18n::ui_t(lang, "graph.nbr.h1"),
+        crate::i18n::ui_t(lang, "graph.prompt.p"),
+        crate::i18n::ui_t(lang, "graph.prompt.placeholder"),
+        crate::i18n::ui_t(lang, "graph.prompt.submit"),
+        crate::i18n::ui_t(lang, "graph.prompt.entities_h2"),
+        crate::i18n::ui_t(lang, "graph.prompt.entities_p"),
+    );
     (
         StatusCode::OK,
-        Html(page_named("图谱邻域 · 灵台", "graph", body, acl_link)),
+        Html(page_named(
+            lang,
+            &crate::i18n::ui_t(lang, "graph.nbr.title"),
+            "graph",
+            &body,
+            acl_link,
+        )),
     )
         .into_response()
 }
 
 /// /graph 参数错误页（400 HTML，文案经 [`html_escape`]）。
-fn graph_bad_request_page(msg: &str, acl_link: bool) -> Response {
+fn graph_bad_request_page(msg: &str, acl_link: bool, lang: Lang) -> Response {
     let body = format!(
-        "<h1>400 · 参数错误</h1>\n<p class=\"error\">{}</p>\n\
-         <p><a href=\"/\">← 返回搜索</a></p>\n",
-        html_escape(msg)
+        "<h1>{}</h1>\n<p class=\"error\">{}</p>\n\
+         <p><a href=\"/\">{}</a></p>\n",
+        crate::i18n::ui_t(lang, "err.badrequest.h1"),
+        html_escape(msg),
+        crate::i18n::ui_t(lang, "nav.back_search"),
     );
     (
         StatusCode::BAD_REQUEST,
-        Html(page_named("参数错误 · 灵台", "graph", &body, acl_link)),
+        Html(page_named(
+            lang,
+            &crate::i18n::ui_t(lang, "err.badrequest.title"),
+            "graph",
+            &body,
+            acl_link,
+        )),
     )
         .into_response()
 }
@@ -783,7 +984,13 @@ fn graph_bad_request_page(msg: &str, acl_link: bool) -> Response {
 /// href 新种子链接；`data-hop` 层级标记兼作确定性测试锚）。所有用户
 /// 文本（标题/scope/reason/状态）经 [`svg_escape`]。着色走
 /// `currentColor` + 不透明度——随页面明暗主题自适应。
-fn graph_svg(seed: &GraphNode, sub: &SubGraph, hops: u32, scope_param: Option<&str>) -> String {
+fn graph_svg(
+    seed: &GraphNode,
+    sub: &SubGraph,
+    hops: u32,
+    scope_param: Option<&str>,
+    lang: Lang,
+) -> String {
     let hop_map = graph_hops(&seed.id, &sub.edges);
     let ring_ids: Vec<String> = sub
         .nodes
@@ -800,9 +1007,10 @@ fn graph_svg(seed: &GraphNode, sub: &SubGraph, hops: u32, scope_param: Option<&s
         .collect();
     let center = |id: &str| pos_of.get(id).copied().unwrap_or((0.0, 0.0));
 
-    let mut out = String::from(
+    let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-340 -300 680 600\" \
-         role=\"img\" aria-label=\"记忆邻域图\" style=\"max-width:100%;height:auto\">\n",
+         role=\"img\" aria-label=\"{}\" style=\"max-width:100%;height:auto\">\n",
+        crate::i18n::ui_t(lang, "graph.svg.aria")
     );
     for r in [GRAPH_RING_R1, GRAPH_RING_R2] {
         out.push_str(&format!(
@@ -871,13 +1079,18 @@ fn svg_node(
 }
 
 /// 通用 404 详情页（原 M1 记忆详情 404，现服务导出等保留页）。
-fn not_found_response(acl_link: bool) -> Response {
+fn not_found_response(acl_link: bool, lang: Lang) -> Response {
     (
         StatusCode::NOT_FOUND,
         Html(page_named(
-            "未找到 · 灵台",
+            lang,
+            &crate::i18n::ui_t(lang, "err.notfound.title"),
             "detail",
-            "<h1>未找到该记忆</h1>\n<p><a href=\"/\">← 返回搜索</a></p>",
+            &format!(
+                "<h1>{}</h1>\n<p><a href=\"/\">{}</a></p>",
+                crate::i18n::ui_t(lang, "err.notfound.mem_h1"),
+                crate::i18n::ui_t(lang, "nav.back_search"),
+            ),
             acl_link,
         )),
     )
@@ -903,12 +1116,17 @@ fn export_denied(auth: Option<&AuthContext>) -> bool {
     crate::auth::user_management_denied(auth).is_some()
 }
 
-fn export_forbidden_response() -> Response {
+fn export_forbidden_response(lang: Lang) -> Response {
     (
         StatusCode::FORBIDDEN,
         Html(page(
-            "无权限 · 灵台",
-            "<h1>403 · 需要管理员权限</h1>\n             <p>数据导出仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。自助导出可用 <code>lingtai export</code> CLI。</p>\n             <p><a href=\"/\">← 返回搜索</a></p>",
+            &crate::i18n::ui_t(lang, "err.forbidden.title"),
+            &format!(
+                "<h1>{}</h1>\n             <p>{}</p>\n             <p><a href=\"/\">{}</a></p>",
+                crate::i18n::ui_t(lang, "err.export.denied_h1"),
+                crate::i18n::ui_t(lang, "err.export.denied_p"),
+                crate::i18n::ui_t(lang, "nav.back_search"),
+            ),
         )),
     )
         .into_response()
@@ -918,25 +1136,32 @@ fn export_forbidden_response() -> Response {
 async fn export_page(
     State(_st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let lang = crate::i18n::header_lang(&headers);
     if export_denied(auth.as_deref()) {
-        return export_forbidden_response();
+        return export_forbidden_response(lang);
     }
     Html(page(
-        "数据导出 · 灵台",
+        &crate::i18n::ui_t(lang, "export.title"),
         &format!(
-            "<h1>数据导出</h1>\n\
-             <p>导出为单文件 Markdown（记忆层全状态逐条 + 可选 transcripts 原文，\n\
-             逐条 frontmatter 口径与 <code>lingtai export</code> CLI 一致）。</p>\n\
+            "<h1>{}</h1>\n\
+             <p>{}</p>\n\
              <form class=\"edit\" method=\"get\" action=\"/ui/export/download\">\n\
-             <label>scope 前缀过滤（缺省全部，如 <code>personal:alice</code>）\n\
+             <label>{}\n\
              <input type=\"text\" name=\"scope\" placeholder=\"personal:alice\"></label>\n\
-             <label><input type=\"checkbox\" name=\"with_transcripts\" value=\"1\"> 追加 transcripts 原文（T0）</label>\n\
-             <label>transcripts 截断上限（chars，0 = 不截断）\n\
+             <label><input type=\"checkbox\" name=\"with_transcripts\" value=\"1\"> {}</label>\n\
+             <label>{}\n\
              <input type=\"number\" name=\"max_chars\" value=\"{}\" min=\"0\"></label>\n\
-             <button type=\"submit\" class=\"primary\">导出下载</button>\n\
+             <button type=\"submit\" class=\"primary\">{}</button>\n\
              </form>",
-            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS
+            crate::i18n::ui_t(lang, "export.h1"),
+            crate::i18n::ui_t(lang, "export.intro"),
+            crate::i18n::ui_t(lang, "export.scope_label"),
+            crate::i18n::ui_t(lang, "export.t0_label"),
+            crate::i18n::ui_t(lang, "export.max_label"),
+            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            crate::i18n::ui_t(lang, "export.submit"),
         ),
     ))
     .into_response()
@@ -948,9 +1173,11 @@ async fn export_download(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<ExportQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let lang = crate::i18n::header_lang(&headers);
     if export_denied(auth.as_deref()) {
-        return export_forbidden_response();
+        return export_forbidden_response(lang);
     }
     let scope = q.scope.as_deref().filter(|s| !s.trim().is_empty());
     let with_t0 = q
