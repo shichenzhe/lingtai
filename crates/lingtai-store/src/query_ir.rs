@@ -146,9 +146,10 @@ pub(crate) fn parse_scope_sels(segs: &[String]) -> anyhow::Result<Vec<ScopeSel>>
 
 /// WHERE 片段构造（子句序冻结 = 迁移前两后端现状）：type IN → not_type
 /// NOT IN → status → scope 段 OR（substr 前缀）→ TTL → not_scope 否定外裹
-/// → 四通道可见性（内联模板原样；Task 3 后改视图引用）→ created_at 区间。
-/// 返回完整 where 子句（含前导 ` WHERE `；全空返回空串）与绑定参数（不含
-/// limit/offset；绑定序 = 占位编号序，可见性/时间参数按编号多处复用）。
+/// → 四通道可见性（批 3 起视图引用 `v_scope_visible`——模板退出 Rust）→
+/// created_at 区间。返回完整 where 子句（含前导 ` WHERE `；全空返回空串）
+/// 与绑定参数（不含 limit/offset；绑定序 = 占位编号序，可见性/时间参数按
+/// 编号多处复用）。
 pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<BoundArg>) {
     let mut n = 0usize;
     macro_rules! ph {
@@ -209,30 +210,22 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
     if let Some(segs) = q.not_scopes.filter(|s| !s.is_empty()) {
         parts.push(format!("NOT ({})", seg_frags(segs, d, &mut n, &mut binds)));
     }
-    // —— 可见性谓词（四通道；模板与迁移前逐字同构，{p}/{u} 为方言
-    //    text_cast 包裹后的占位符——子树匹配用 substr 字节序等值而非
-    //    LIKE，根白名单 `_` 通配误匹配面的安全前提）——
+    // —— 可见性谓词（M48 四通道，批 3 起视图化）：模板退出 Rust，子句 =
+    //    `v_scope_visible(owner, scope)` 的 owner 定向投影（① personal
+    //    子树全冒号截断 ② ACL 行 ③ 成员行 = owner 显式对；④ 档位通道
+    //    owner 无关 = NULL 哨兵行）。两引擎视图均不可参数化——owner 单参
+    //    留在查询侧 join（视图 DDL 见 sqlite.rs / pg.rs 各一份，语义
+    //    对照表存档 .superpowers/sdd/2026-12-03-restructure-b3/）。
+    //    单绑定参数 u（旧模板双参 u/p 的 p = 'personal:'||u 由视图内
+    //    通道①自行截断导出）。
     let mut tail = String::new();
     if let Some(v) = q.view {
         let u = d.text_cast(&ph!());
-        let p = d.text_cast(&ph!());
         tail.push_str(&format!(
-            " AND (scope = {p} \
-               OR (substr(scope, 1, length({p})) = {p} \
-                   AND substr(scope, length({p}) + 1, 1) = ':') \
-               OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = {u}) \
-               OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = {u} \
-                          AND (scope = t.team \
-                               OR (substr(scope, 1, length(t.team)) = t.team \
-                                   AND substr(scope, length(t.team) + 1, 1) = ':'))) \
-               OR (substr(scope, 1, 9) <> 'personal:' \
-                   AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-                                   AND (memories.scope = m.scope \
-                                        OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
-                                            AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))"
+            " AND scope IN (SELECT scope FROM v_scope_visible v \
+               WHERE v.owner = {u} OR v.owner IS NULL)"
         ));
         binds.push(BoundArg::Text(v.user.clone()));
-        binds.push(BoundArg::Text(format!("personal:{}", v.user)));
     }
     // —— created_at 闭区间（界在场才有子句；µs ceil 语义单源 TimeRange）——
     if let Some(r) = q.range {
@@ -311,8 +304,8 @@ mod tests {
             .collect()
     }
 
-    /// 全栈过滤（每一子句族在场）：编号序 = 子句序；可见性 u 先 p 后，
-    /// 模板正文 p 先现（绑定序与正文出现序不同步是现状本身）。
+    /// 全栈过滤（每一子句族在场）：编号序 = 子句序；可见性视图子句单参
+    /// u（批 3 视图化：旧模板双参 u/p 收敛为单参，p 由视图通道①导出）。
     #[test]
     fn where_snapshot_full_stack() {
         let view = ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
@@ -337,30 +330,24 @@ mod tests {
             range: Some(&range),
             exclude_expired: true,
         };
-        let vis_tail = " AND (scope = {p} OR (substr(scope, 1, length({p})) = {p} \
-AND substr(scope, length({p}) + 1, 1) = ':') OR scope IN (SELECT scope FROM scope_acl \
-WHERE \"user\" = {u}) OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = {u} \
-AND (scope = t.team OR (substr(scope, 1, length(t.team)) = t.team \
-AND substr(scope, length(t.team) + 1, 1) = ':'))) OR (substr(scope, 1, 9) <> 'personal:' \
-AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-AND (memories.scope = m.scope OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
-AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))";
+        let vis_tail = " AND scope IN (SELECT scope FROM v_scope_visible v \
+WHERE v.owner = {u} OR v.owner IS NULL)";
         let (frag, binds) = build_memories_where(&q, &SqliteDialect);
-        let vis = vis_tail.replace("{p}", "?12").replace("{u}", "?11");
+        let vis = vis_tail.replace("{u}", "?11");
         assert_eq!(
             frag,
             format!(
                 " WHERE type IN (?1, ?2) AND type NOT IN (?3) AND status = ?4 \
 AND (scope = ?5 OR substr(scope, 1, ?6) = ?7) \
 AND (expires_at IS NULL OR expires_at > ?8) \
-AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?13 AND created_at <= ?14"
+AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?12 AND created_at <= ?13"
             )
         );
         assert_eq!(
             kinds(&binds),
             [
                 "text", "text", "text", "text", "text", "int", "text", "text", "int", "text",
-                "text", "text", "text", "text"
+                "text", "text", "text"
             ]
         );
         assert_eq!(
@@ -381,16 +368,13 @@ AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?13 AND created_at <
                 BoundArg::Int(8),
                 BoundArg::Text("personal".into()),
                 BoundArg::Text("alice".into()),
-                BoundArg::Text("personal:alice".into()),
                 BoundArg::Text("2026-01-01T00:00:00.000000000Z".into()),
                 BoundArg::Text("2026-02-01T00:00:00.000000000Z".into()),
             ]
         );
 
         let (frag, binds) = build_memories_where(&q, &PgDialect);
-        let vis = vis_tail
-            .replace("{p}", "$12::text")
-            .replace("{u}", "$11::text");
+        let vis = vis_tail.replace("{u}", "$11::text");
         assert_eq!(
             frag,
             format!(
@@ -398,19 +382,19 @@ AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?13 AND created_at <
 AND status = $4::text AND (scope = $5::text OR substr(scope, 1, $6::int) = $7::text) \
 AND (expires_at IS NULL OR expires_at > $8::timestamptz) \
 AND NOT (substr(scope, 1, $9::int) = $10::text){vis} \
-AND created_at >= $13::timestamptz AND created_at <= $14::timestamptz"
+AND created_at >= $12::timestamptz AND created_at <= $13::timestamptz"
             )
         );
         assert_eq!(
             kinds(&binds),
             [
                 "text", "text", "text", "text", "text", "int", "text", "dt", "int", "text", "text",
-                "text", "dt", "dt"
+                "dt", "dt"
             ]
         );
         // PG 时间绑定：µs 对齐界值取整幂等（.000000000Z → 同时刻）
         assert_eq!(
-            binds[12],
+            binds[11],
             BoundArg::DateTime(
                 chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
                     .unwrap()
@@ -418,7 +402,7 @@ AND created_at >= $13::timestamptz AND created_at <= $14::timestamptz"
             )
         );
         assert_eq!(
-            binds[13],
+            binds[12],
             BoundArg::DateTime(
                 chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
                     .unwrap()
@@ -464,7 +448,7 @@ AND created_at >= $13::timestamptz AND created_at <= $14::timestamptz"
     }
 
     /// 承接锚差异点：过滤栈空而可见性/时间谓词在场（`WHERE 1=1` /
-    /// `WHERE true`），可见性 u 先编号、正文 p 先现。
+    /// `WHERE true`），可见性视图子句单参 u。
     #[test]
     fn where_snapshot_anchor_view_and_range_only() {
         let view = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
@@ -482,39 +466,30 @@ AND created_at >= $13::timestamptz AND created_at <= $14::timestamptz"
             range: Some(&range),
             exclude_expired: false,
         };
-        let vis_tail = " AND (scope = {p} OR (substr(scope, 1, length({p})) = {p} \
-AND substr(scope, length({p}) + 1, 1) = ':') OR scope IN (SELECT scope FROM scope_acl \
-WHERE \"user\" = {u}) OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = {u} \
-AND (scope = t.team OR (substr(scope, 1, length(t.team)) = t.team \
-AND substr(scope, length(t.team) + 1, 1) = ':'))) OR (substr(scope, 1, 9) <> 'personal:' \
-AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private' \
-AND (memories.scope = m.scope OR (substr(memories.scope, 1, length(m.scope)) = m.scope \
-AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))";
+        let vis_tail = " AND scope IN (SELECT scope FROM v_scope_visible v \
+WHERE v.owner = {u} OR v.owner IS NULL)";
         let (frag, binds) = build_memories_where(&q, &SqliteDialect);
-        let vis = vis_tail.replace("{p}", "?2").replace("{u}", "?1");
+        let vis = vis_tail.replace("{u}", "?1");
         assert_eq!(
             frag,
-            format!(" WHERE 1=1{vis} AND created_at >= ?3 AND created_at <= ?4")
+            format!(" WHERE 1=1{vis} AND created_at >= ?2 AND created_at <= ?3")
         );
         assert_eq!(
             binds,
             vec![
                 BoundArg::Text("bob".into()),
-                BoundArg::Text("personal:bob".into()),
                 BoundArg::Text("2026-06-01T00:00:00.000000000Z".into()),
                 BoundArg::Text("2026-06-02T12:30:00.000000000Z".into()),
             ]
         );
         let (frag, binds) = build_memories_where(&q, &PgDialect);
-        let vis = vis_tail
-            .replace("{p}", "$2::text")
-            .replace("{u}", "$1::text");
+        let vis = vis_tail.replace("{u}", "$1::text");
         assert_eq!(
             frag,
             format!(
-                " WHERE true{vis} AND created_at >= $3::timestamptz AND created_at <= $4::timestamptz"
+                " WHERE true{vis} AND created_at >= $2::timestamptz AND created_at <= $3::timestamptz"
             )
         );
-        assert_eq!(kinds(&binds), ["text", "text", "dt", "dt"]);
+        assert_eq!(kinds(&binds), ["text", "dt", "dt"]);
     }
 }

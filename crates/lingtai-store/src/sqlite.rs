@@ -87,6 +87,54 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
                            created_at, modified_at, last_accessed_at, expires_at, \
                            trigger_at, fired_at";
 
+/// 四通道可见性视图（批 3 视图化）：`v_scope_visible(owner, scope)` =
+/// 「视角用户 owner 可见 scope 行」对的全集，行集按四通道枚举——
+/// ① personal 本人：scope 去 `personal:` 前缀后的**全部冒号截断段**逐个
+/// 作为 owner 枚举（递归按首个 `:` 截尾——`scope = p` 精确臂的 u = 尾
+/// 段全形、子树臂的 u = 各截断层，与旧模板 `scope = {p} OR
+/// substr(scope,…) = {p} AND …':'` 双臂逐点等价；substr 字节序等值不走
+/// LIKE，`_` 通配误匹配面的安全前提不变）；② project ACL：scope_acl
+/// 行直映 `(user, scope)` 对（精确命中，行 > 档位）；③ team 成员：
+/// team_members × scope 列表按根等值/`:` 后继子树连接；④ 档位通道：
+/// 非 `personal:` 前缀且未被 scope_meta private 覆盖的 scope——**owner
+/// 无关** → owner 置 NULL 哨兵（查询侧 `v.owner = ?u OR v.owner IS NULL`
+/// 即「对任意视角用户成立」）。视图不参数化（两引擎同限），owner 单参
+/// 留在查询侧（[`crate::query_ir::build_memories_where`] 的可见性子句）；
+/// 与 PG 版语义逐通道等价（首段截断递推形态不同：本侧 `instr` /
+/// PG `position`，均为首个冒号定位）。视图引用四表（memories /
+/// scope_acl / team_members / scope_meta）在迁移链 v15 后齐——执行点在
+/// 链后（见 [`SqliteStore::open_with_dims`]）。防语义漂移的锁 =
+/// pg.rs dual_tests 的 `v_scope_visible_view_matches_inline_template`
+/// （视图 vs 冻结旧模板同库同数据结果集一致）。
+const VIEW_SCOPE_VISIBLE: &str = "
+CREATE VIEW IF NOT EXISTS v_scope_visible AS
+WITH RECURSIVE scope_list(scope) AS (
+  SELECT DISTINCT scope FROM memories
+), personal_owner(scope, owner) AS (
+  SELECT scope, substr(scope, 10)
+    FROM scope_list WHERE substr(scope, 1, 9) = 'personal:'
+  UNION ALL
+  SELECT p.scope, substr(p.owner, 1, instr(p.owner, ':') - 1)
+    FROM personal_owner p WHERE instr(p.owner, ':') > 0
+)
+SELECT owner, scope FROM personal_owner
+UNION
+SELECT \"user\", scope FROM scope_acl
+UNION
+SELECT t.\"user\", s.scope
+  FROM team_members t JOIN scope_list s
+    ON (s.scope = t.team
+        OR (substr(s.scope, 1, length(t.team)) = t.team
+            AND substr(s.scope, length(t.team) + 1, 1) = ':'))
+UNION
+SELECT NULL, s.scope FROM scope_list s
+ WHERE substr(s.scope, 1, 9) <> 'personal:'
+   AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private'
+                     AND (s.scope = m.scope
+                          OR (substr(s.scope, 1, length(m.scope)) = m.scope
+                              AND substr(s.scope, length(m.scope) + 1, 1) = ':')))
+";
+
 /// 当前 schema 版本（`PRAGMA user_version`）。v9 为 M16 的 PG 专属
 /// pg_search 索引（SQLite 跳号、`user_version` 不经过 9）；v10（M18，
 /// spec §12.14）transcripts owner 列——两后端版本号自此重新对齐为 10；
@@ -1275,6 +1323,14 @@ impl SqliteStore {
             .flatten()
             .as_deref(),
         );
+        // 批 3（restructure）：v_scope_visible 四通道可见性视图（生产谓词
+        // 单源，见 [`VIEW_SCOPE_VISIBLE`]）。**不占版本号**（v25 形态内纯
+        // 增量结构——视图不携数据，`IF NOT EXISTS` 幂等补建即自愈，旧库
+        // 现役态重开即得）；新库（version=0 全链跑完，四依赖表齐）与
+        // 现役库（=v25）同走本句。Task 5 迁移折叠时随全序列归并单点
+        //（协调记档——此处为最小正确放置）。
+        conn.execute_batch(VIEW_SCOPE_VISIBLE)
+            .context("create v_scope_visible view")?;
         let dims = resolve_vec_dims(&conn, dims)?;
         conn.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION)
             .context("set user_version")?;
@@ -1449,15 +1505,18 @@ impl SqliteStore {
     /// 列表实现（全入口共用：`list_memories` / trait `list_memories_ranged`）。
     ///
     /// 可见性谓词（view = Some 时）拼进 WHERE（M48 四通道，spec §2.2，
-    /// 与内存版 [`ScopeView::is_visible`] 同语义）——可见性参数（编号 u=
-    /// username、p= `personal:<username>`；本人库判主：精确命中两段，或
-    /// `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
-    /// spec §A1-2）。四通道：① 本人 personal 精确/子树；② 显式 ACL 行
-    /// 精确命中（行 > 档位，R-M9-6）；③ 成员通道（team_members 子查询，
-    /// scope 落在本人任一成员根子树）；④ 档位收紧（scope_meta private
-    /// 反连接——`substr(scope, 1, 9) <> 'personal:'` 收紧 personal 豁免，
-    /// 本人/显式行通道先判不受档位影响）；⑤ 其余可见（internal 兜底 =
-    /// 现状）。
+    /// 与内存版 [`ScopeView::is_visible`] 同语义）——批 3 起模板视图化：
+    /// 子句 = `scope IN (SELECT scope FROM v_scope_visible v WHERE
+    /// v.owner = ?u OR v.owner IS NULL)`（单参 u=username；旧双参的
+    /// p=`personal:<username>` 由视图通道①截断导出；NULL 哨兵 = 档位
+    /// 通道的 owner 无关行）。视图 DDL 单源 [`VIEW_SCOPE_VISIBLE`]
+    /// （本人库判主：精确命中两段，或 `personal:<me>:` 冒号后继 = M32
+    /// 三段项目子 scope 归首段 owner，spec §A1-2）。四通道：① 本人
+    /// personal 精确/子树；② 显式 ACL 行精确命中（行 > 档位，R-M9-6）；
+    /// ③ 成员通道（team_members 子查询，scope 落在本人任一成员根子树）；
+    /// ④ 档位收紧（scope_meta private 反连接——`substr(scope, 1, 9)
+    /// <> 'personal:'` 收紧 personal 豁免，本人/显式行通道先判不受档位
+    /// 影响）；⑤ 其余可见（internal 兜底 = 现状）。
     ///
     /// 子树匹配安全前提（M48；R-M48 审查裁定 fix-1）：③④ 的子树匹配用
     /// substr 字节序等值（根前缀等值 + 后随分隔符 `:` 单字符，与 personal
@@ -1471,8 +1530,9 @@ impl SqliteStore {
     /// 仍用 substr 等值比较（M10-B，A 递延必修）：SQLite 的 LIKE 对 ASCII
     /// 大小写不敏感，`NOT LIKE 'personal:%'` 会把 `Personal:alice` 等混合
     /// 大小写 scope 误判为私有过度收口；substr 等值在两后端同为逐字节
-    /// 精确比较，双后端语料测试锁定。全程参数化（谓词零新绑定参数——
-    /// 两条 EXISTS 子查询全走可见性两参数），无注入面（preflight A1）。
+    /// 精确比较，双后端语料测试锁定（批 3 起同款匹配收进视图，本函数
+    /// 零模板正文）。全程参数化（可见性子句单参 u，视图子查询零 Rust
+    /// 拼接），无注入面（preflight A1）。
     ///
     /// M11（R-M11-2）：scope 段可携带尾星前缀语法（`team:eng*`）——前缀
     /// 段走 `substr(scope, 1, ?n) = ?m`（?n = 前缀字符窗宽、?m = 前缀；
@@ -11319,6 +11379,60 @@ mod tests {
         drop(s2);
         let s3 = SqliteStore::open_with_dims(&db, 2).unwrap();
         assert_eq!(s3.list_acl().unwrap().len(), 1, "重开幂等（行保留）");
+    }
+
+    /// 批 3（restructure）：v_scope_visible 视图落库与自愈——新库 open 即
+    /// 建（`IF NOT EXISTS` 进 open 尾段，不占版本号）；现役库（v25 已记账）
+    /// 重开幂等；DROP VIEW 残态重开补建；**user_version 恒 25 不动**（纯
+    /// 增量结构不升版本——Task 5 折叠前的最小正确放置）。
+    #[test]
+    fn v_scope_visible_created_and_self_heals_without_version_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lingtai.db");
+        let view_present = |c: &Connection| -> bool {
+            c.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'view' AND name = 'v_scope_visible'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+        // 新库：open 即建 + 版本号不因视图占号
+        {
+            let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+            let conn = s.inner.conn.lock().unwrap();
+            assert!(view_present(&conn), "新库 open 应建 v_scope_visible");
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "视图不占版本号（v25 不动）");
+        }
+        // 现役库重开幂等；DROP VIEW 残态重开补建（视图不携数据，重建零损失）
+        let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
+        {
+            let conn = s2.inner.conn.lock().unwrap();
+            assert!(view_present(&conn), "重开幂等（视图在场）");
+            drop(conn);
+        }
+        drop(s2);
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("DROP VIEW v_scope_visible").unwrap();
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：DROP VIEW 不动版本账");
+        }
+        let s3 = SqliteStore::open_with_dims(&db, 2).unwrap();
+        {
+            let conn = s3.inner.conn.lock().unwrap();
+            assert!(view_present(&conn), "DROP 后重开应补建视图（自愈）");
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不升版本号");
+        }
     }
 
     /// M4-C（B 批递延）R-M4-1 sqlite 轨 9k 终止分支：k=1 时扩窗序列为

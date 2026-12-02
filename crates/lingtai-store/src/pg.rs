@@ -709,6 +709,48 @@ const MIGRATE_V26: &[&str] = &[
      WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
 ];
 
+/// 四通道可见性视图（批 3 视图化，与 SQLite 版 [`crate::sqlite`] 的
+/// `VIEW_SCOPE_VISIBLE` 逐通道语义等价）：`v_scope_visible(owner, scope)`
+/// = 「视角用户 owner 可见 scope 行」对的全集——① personal 本人：scope
+/// 去 `personal:` 前缀后的**全部冒号截断段**递归枚举为 owner（递推按首个
+/// `:` 截尾——与旧模板 `scope = {p} OR (substr… = {p} AND … ':')` 双臂
+/// 逐点等价；PG 首冒号定位用 `position`，SQLite 用 `instr`，方言差异不
+/// 进查询侧）；② project ACL：scope_acl 行直映；③ team 成员：根等值/
+/// `:` 后继子树连接；④ 档位通道：非 personal 前缀且未被 scope_meta
+/// private 覆盖——owner 无关 → NULL 哨兵（查询侧 `v.owner = $u OR
+/// v.owner IS NULL`）。视图不参数化，owner 单参留在查询侧
+/// （[`crate::query_ir::build_memories_where`]）。`CREATE OR REPLACE` 幂等
+/// （基线步与自愈段共用同一常量）。防语义漂移的锁 = dual_tests 的
+/// `v_scope_visible_view_matches_inline_template`。
+const VIEW_SCOPE_VISIBLE: &str = "
+CREATE OR REPLACE VIEW v_scope_visible AS
+WITH RECURSIVE scope_list(scope) AS (
+  SELECT DISTINCT scope FROM memories
+), personal_owner(scope, owner) AS (
+  SELECT scope, substr(scope, 10)
+    FROM scope_list WHERE substr(scope, 1, 9) = 'personal:'
+  UNION ALL
+  SELECT p.scope, substr(p.owner, 1, position(':' in p.owner) - 1)
+    FROM personal_owner p WHERE position(':' in p.owner) > 0
+)
+SELECT owner, scope FROM personal_owner
+UNION
+SELECT \"user\", scope FROM scope_acl
+UNION
+SELECT t.\"user\", s.scope
+  FROM team_members t JOIN scope_list s
+    ON (s.scope = t.team
+        OR (substr(s.scope, 1, length(t.team)) = t.team
+            AND substr(s.scope, length(t.team) + 1, 1) = ':'))
+UNION
+SELECT NULL, s.scope FROM scope_list s
+ WHERE substr(s.scope, 1, 9) <> 'personal:'
+   AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private'
+                     AND (s.scope = m.scope
+                          OR (substr(s.scope, 1, length(m.scope)) = m.scope
+                              AND substr(s.scope, length(m.scope) + 1, 1) = ':')))
+";
+
 /// （M83，R-M83-3/4，M83 快审修复单点化）transcripts 保留候选谓词的
 /// 共享 WHERE 段——purge 与 count 两语句**单点共用**（防「首轮预警计数
 /// 与实际清理」语义漂移，对齐 SQLite `RETENTION_CANDIDATES` 的同款
@@ -825,6 +867,10 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
      WHERE trigger_at IS NOT NULL AND fired_at IS NULL"
             .to_string(),
     );
+    // —— 视图段（依赖表全在场后）——批 3：四通道可见性视图（生产谓词
+    // 单源，[`VIEW_SCOPE_VISIBLE`]；自愈段同常量，`CREATE OR REPLACE`
+    // 幂等重放零漂移）
+    baseline.push(VIEW_SCOPE_VISIBLE.to_string());
     vec![(PG_SCHEMA_VERSION, baseline)]
 }
 
@@ -1222,20 +1268,23 @@ impl PgStore {
     }
 
     /// 列表实现（trait 两入口共用）：可见性谓词（Some 时）拼进 WHERE
-    /// （M48 四通道，spec §2.2，与 SQLite 版同式同语义）——可见性参数 u=
-    /// username、p= `personal:<username>`（本人库判主：精确命中两段，
-    /// 或 `personal:<me>:` 冒号后继 = M32 三段项目子 scope 归首段 owner，
-    /// spec §A1-2）。四通道：① 本人 personal 精确/子树；② 显式 ACL 行
-    /// 精确命中（行 > 档位，R-M9-6）；③ 成员通道（team_members 子查询，
-    /// scope 落在本人任一成员根子树）；④ 档位收紧（scope_meta private
-    /// 反连接——`substr(scope, 1, 9) <> 'personal:'` 收紧 personal 豁免，
-    /// 本人/显式行通道先判不受档位影响）；⑤ 其余可见（internal 兜底 =
-    /// 现状）。personal 前缀匹配用 `substr(scope, 1, 9) <> 'personal:'`
-    /// 等值比较（M10-B，与 SQLite 版同式）：统一 substr 等值使两后端谓词
-    /// 文本逐字对齐（逐字节精确比较——与内存版 `strip_prefix` 同口径，
-    /// 双后端语料测试锁定）；全程参数化（谓词零新绑定参数——两条 EXISTS
-    /// 子查询全走可见性两参数），无注入面（preflight A1）；分页窗口在
-    /// 过滤后的行集上取（分页精确，R-M10-1）。
+    /// （M48 四通道，spec §2.2，与 SQLite 版同式同语义）——批 3 起模板
+    /// 视图化：子句 = `scope IN (SELECT scope FROM v_scope_visible v WHERE
+    /// v.owner = $u::text OR v.owner IS NULL)`（单参 u=username；旧双参的
+    /// p=`personal:<username>` 由视图通道①截断导出；NULL 哨兵 = 档位通道
+    /// 的 owner 无关行；视图 DDL 单源 [`VIEW_SCOPE_VISIBLE`]）。本人库判主：
+    /// 精确命中两段，或 `personal:<me>:` 冒号后继 = M32 三段项目子 scope
+    /// 归首段 owner，spec §A1-2）。四通道：① 本人 personal 精确/子树；
+    /// ② 显式 ACL 行精确命中（行 > 档位，R-M9-6）；③ 成员通道
+    /// （team_members 子查询，scope 落在本人任一成员根子树）；④ 档位收紧
+    /// （scope_meta private 反连接——`substr(scope, 1, 9) <> 'personal:'`
+    /// 收紧 personal 豁免，本人/显式行通道先判不受档位影响）；⑤ 其余可见
+    /// （internal 兜底 = 现状）。personal 前缀匹配用 `substr(scope, 1, 9)
+    /// <> 'personal:'` 等值比较（M10-B，与 SQLite 版同式）：统一 substr
+    /// 等值使两后端谓词口径逐字对齐（逐字节精确比较——与内存版
+    /// `strip_prefix` 同口径，双后端语料测试锁定）；全程参数化（可见性
+    /// 子句单参 u，视图子查询零 Rust 拼接），无注入面（preflight A1）；
+    /// 分页窗口在过滤后的行集上取（分页精确，R-M10-1）。
     ///
     /// 子树匹配安全前提（M48；R-M48 审查裁定 fix-1）：③④ 的子树匹配用
     /// substr 字节序等值（根前缀等值 + 后随分隔符 `:` 单字符，与 personal
@@ -2045,6 +2094,29 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit()
                 .await
                 .context("commit self-heal recreate transcript_vectors (v23)")?;
+        }
+    }
+    // 批 3（restructure）：v_scope_visible 可见性视图自愈（M10-TA4 教义，
+    // 视图形态）：视图缺失（DROP VIEW 后重连）→ `CREATE OR REPLACE VIEW`
+    // 补建（视图不携数据，重建零损失——比空表自愈更轻）。依赖四表以
+    // `current >= 15` 门（team_members/scope_meta = 最年轻依赖，v15）。
+    // 现役库（基线已记账）与新库（基线套用即含）都由本段兜底 DROP 残态。
+    if current >= 15 {
+        let present: Option<String> = sqlx::query("SELECT to_regclass('v_scope_visible')::text")
+            .fetch_one(pool)
+            .await
+            .context("check v_scope_visible presence")?
+            .try_get(0)
+            .context("check v_scope_visible presence")?;
+        if present.is_none() {
+            tracing::info!(
+                "v_scope_visible 视图缺失（schema_migrations 已记基线）：\
+                 自愈补建可见性视图（批 3 视图化）"
+            );
+            sqlx::query(VIEW_SCOPE_VISIBLE)
+                .execute(pool)
+                .await
+                .context("self-heal recreate v_scope_visible")?;
         }
     }
     // （M50 user_tokens 的表缺失 / users v15 形态自愈在链后 v16 专段
@@ -13079,11 +13151,13 @@ mod dual_tests {
             .await
             .unwrap();
         s.truncate_for_test().await.unwrap();
-        sqlx::query("DROP TABLE team_members")
+        // CASCADE：v_scope_visible 视图（批 3）依赖本表——DBA DROP 须连带
+        // 视图，重连由表自愈 + 视图自愈双段收敛
+        sqlx::query("DROP TABLE team_members CASCADE")
             .execute(&s.pool)
             .await
             .unwrap();
-        sqlx::query("DROP TABLE scope_meta")
+        sqlx::query("DROP TABLE scope_meta CASCADE")
             .execute(&s.pool)
             .await
             .unwrap();
@@ -13091,7 +13165,7 @@ mod dual_tests {
         let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
             .unwrap();
-        for obj in ["team_members", "scope_meta"] {
+        for obj in ["team_members", "scope_meta", "v_scope_visible"] {
             // to_regclass 是标量函数——`SELECT COUNT(*) FROM to_regclass(...)`
             // 恒产一行（缺表时为 NULL 值行）恒真不可证伪（审查 Important-1）；
             // 存在性判定取 `to_regclass($1) IS NOT NULL` 的 bool 值
@@ -14552,6 +14626,275 @@ mod dual_tests {
         }
     }
 
+    // ---- 批 3（restructure）：v_scope_visible 视图 vs 冻结内联模板等价锁 ----
+
+    /// 冻结旧模板（批 3 视图化前的生产谓词，逐字转录 query_ir 批 2 落地
+    /// 形态——视图语义漂移的唯一权威对照；生产面已无此文本）。参数：
+    /// ?1/$1 = u（username）、?2/$2 = p（`personal:<username>` 全形）。
+    /// 判定 = ① scope 精确/子树两臂 ② ACL 行 ③ 成员子树 ④ 非 personal
+    /// 前缀且未被 private 档位覆盖。
+    const INLINE_TEMPLATE_SQLITE: &str = "SELECT id FROM memories WHERE (
+        scope = ?2
+        OR (substr(scope, 1, length(?2)) = ?2
+            AND substr(scope, length(?2) + 1, 1) = ':')
+        OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?1)
+        OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = ?1
+              AND (scope = t.team
+                   OR (substr(scope, 1, length(t.team)) = t.team
+                       AND substr(scope, length(t.team) + 1, 1) = ':')))
+        OR (substr(scope, 1, 9) <> 'personal:'
+            AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private'
+                  AND (memories.scope = m.scope
+                       OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                           AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))
+        ORDER BY id";
+
+    /// PG 形态同款（占位符/类型消解差异；正文逐字同构）。
+    const INLINE_TEMPLATE_PG: &str = "SELECT id FROM memories WHERE (
+        scope = $2::text
+        OR (substr(scope, 1, length($2::text)) = $2::text
+            AND substr(scope, length($2::text) + 1, 1) = ':')
+        OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $1::text)
+        OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = $1::text
+              AND (scope = t.team
+                   OR (substr(scope, 1, length(t.team)) = t.team
+                       AND substr(scope, length(t.team) + 1, 1) = ':')))
+        OR (substr(scope, 1, 9) <> 'personal:'
+            AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private'
+                  AND (memories.scope = m.scope
+                       OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                           AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))
+        ORDER BY id";
+
+    /// 视图等价锁（批 3 防漂移）：同一库同一数据，(a) 走 `v_scope_visible`
+    /// 视图的查询与 (b) 冻结旧内联模板（[`INLINE_TEMPLATE_SQLITE`] /
+    /// [`INLINE_TEMPLATE_PG`]）对**每个视角用户**结果集逐 id 一致——视图
+    /// 语义 = 模板语义。语料覆盖四通道全臂 + 边界（`NewMemory::validate`
+    /// 收口内的最大集）：personal 精确/子树/前缀同名 owner（bob2）/三层
+    /// 子树；ACL 精确行不继承子树（personal:alice:proj）；成员子树与兄弟
+    /// 根（team:eng vs team:eng2）；private 档位覆盖子树（team:priv /
+    /// team:priv:sub）且 ACL 行 > 档位（R-M9-6：bob 持 team:priv 行仍见
+    /// 精确行、不见子树）。视角含零配置用户（ghost——仅④通道）。
+    /// 混合大小写前缀臂由 sqlite `list_memories_ranged_view_mixed_case_
+    /// scope_is_not_personal` 锁（模板与视图同款表达式，双侧同变）。
+    #[tokio::test]
+    async fn v_scope_visible_view_matches_inline_template() {
+        use crate::backend::{Role, Visibility};
+        const SCOPES: [&str; 13] = [
+            "personal:bob",
+            "personal:bob:proj",
+            "personal:bob:proj:deep",
+            "personal:alice",
+            "personal:alice:proj",
+            "personal:bob2",
+            "team:eng",
+            "team:eng:sub",
+            "team:eng2",
+            "team:priv",
+            "team:priv:sub",
+            "team:priv2",
+            "project:x",
+        ];
+        const OWNERS: [&str; 4] = ["bob", "alice", "carol", "ghost"];
+
+        // —— sqlite 臂：种子经 DAO 落库，重开裸连接双查对拍 ——
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("lingtai.db");
+            {
+                let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+                for (i, sc) in SCOPES.iter().enumerate() {
+                    let mut m = nm(&format!("视图等价正文编号{i:02}：四通道对拍锚点"));
+                    m.scope = (*sc).to_string();
+                    s.add_memory(&m).unwrap();
+                }
+                // 通道②：ACL 精确行（personal:alice 给 bob——子树不继承；
+                // team:priv/project:x 给 bob——行 > 档位）
+                s.set_acl("personal:alice", "bob", Role::Reader).unwrap();
+                s.set_acl("team:priv", "bob", Role::Writer).unwrap();
+                s.set_acl("project:x", "bob", Role::Reader).unwrap();
+                // 通道③：alice 是 team:eng 成员（子树含 team:eng:sub）
+                s.upsert_team_member("team:eng", "alice", Role::Writer)
+                    .unwrap();
+                // 通道④收紧：team:priv / project:x 落 private 档位
+                s.upsert_scope_meta("team:priv", Visibility::Private, None)
+                    .unwrap();
+                s.upsert_scope_meta("project:x", Visibility::Private, None)
+                    .unwrap();
+            }
+            let raw = rusqlite::Connection::open(&db).unwrap();
+            for owner in OWNERS {
+                let personal = format!("personal:{owner}");
+                let via_view: Vec<String> = raw
+                    .prepare(
+                        "SELECT id FROM memories
+                          WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                           WHERE v.owner = ?1 OR v.owner IS NULL)
+                          ORDER BY id",
+                    )
+                    .unwrap()
+                    .query_map(rusqlite::params![owner], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let via_tmpl: Vec<String> = raw
+                    .prepare(INLINE_TEMPLATE_SQLITE)
+                    .unwrap()
+                    .query_map(rusqlite::params![owner, personal], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(
+                    via_view, via_tmpl,
+                    "sqlite：视图与冻结模板对视角 {owner} 结果集须逐 id 一致"
+                );
+                assert!(
+                    !via_view.is_empty(),
+                    "sqlite：视角 {owner} 不应零可见（④通道兜底）"
+                );
+            }
+            // 定向抽查（防对拍空转）：bob 持 team:priv ACL 行——精确行可见、
+            // 子树行被档位拦；alice 无该行——两行皆不可见
+            let scopes_of = |ids: &[String]| -> Vec<String> {
+                ids.iter()
+                    .map(|id| {
+                        raw.query_row(
+                            "SELECT scope FROM memories WHERE id = ?1",
+                            rusqlite::params![id],
+                            |r| r.get(0),
+                        )
+                        .unwrap()
+                    })
+                    .collect()
+            };
+            let bob_ids: Vec<String> = raw
+                .prepare(
+                    "SELECT id FROM memories
+                      WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                       WHERE v.owner = ?1 OR v.owner IS NULL)
+                      ORDER BY id",
+                )
+                .unwrap()
+                .query_map(rusqlite::params!["bob"], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let bob_scopes = scopes_of(&bob_ids);
+            assert!(
+                bob_scopes.contains(&"team:priv".to_string()),
+                "行 > 档位（R-M9-6）"
+            );
+            assert!(
+                !bob_scopes.contains(&"team:priv:sub".to_string()),
+                "ACL 行不继承子树且档位覆盖子树"
+            );
+            assert!(
+                bob_scopes.contains(&"personal:alice".to_string()),
+                "通道②：显式 ACL 行"
+            );
+            assert!(
+                !bob_scopes.contains(&"personal:alice:proj".to_string()),
+                "通道②不继承子树（R-M32-9）"
+            );
+            let alice_ids: Vec<String> = raw
+                .prepare(
+                    "SELECT id FROM memories
+                      WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                       WHERE v.owner = ?1 OR v.owner IS NULL)
+                      ORDER BY id",
+                )
+                .unwrap()
+                .query_map(rusqlite::params!["alice"], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let alice_scopes = scopes_of(&alice_ids);
+            assert!(
+                !alice_scopes.contains(&"team:priv".to_string()),
+                "无行无成员：private 档位拦精确行"
+            );
+            assert!(
+                !alice_scopes.contains(&"team:priv:sub".to_string()),
+                "private 档位覆盖子树"
+            );
+            assert!(
+                alice_scopes.contains(&"team:priv2".to_string()),
+                "private 根的兄弟根不吃子树匹配（前缀等值 + ':' 后继定界）"
+            );
+            assert!(
+                alice_scopes.contains(&"team:eng:sub".to_string()),
+                "通道③：成员根子树"
+            );
+            assert!(
+                !alice_scopes.contains(&"personal:bob2".to_string()),
+                "前缀同名 owner 冒号定界"
+            );
+        }
+
+        // —— PG 臂：同种子同对拍（LINGTAI_TEST_PG_DSN 缺省 skip-warn）——
+        if let Some(case) = pg_only().await {
+            use crate::backend::StoreBackend;
+            for (i, sc) in SCOPES.iter().enumerate() {
+                let mut m = nm(&format!("视图等价正文编号{i:02}：四通道对拍锚点"));
+                m.scope = (*sc).to_string();
+                StoreBackend::add_memory(&case.store, &m).await.unwrap();
+            }
+            StoreBackend::set_acl(&case.store, "personal:alice", "bob", Role::Reader)
+                .await
+                .unwrap();
+            StoreBackend::set_acl(&case.store, "team:priv", "bob", Role::Writer)
+                .await
+                .unwrap();
+            StoreBackend::set_acl(&case.store, "project:x", "bob", Role::Reader)
+                .await
+                .unwrap();
+            StoreBackend::upsert_team_member(&case.store, "team:eng", "alice", Role::Writer)
+                .await
+                .unwrap();
+            StoreBackend::upsert_scope_meta(&case.store, "team:priv", Visibility::Private, None)
+                .await
+                .unwrap();
+            StoreBackend::upsert_scope_meta(&case.store, "project:x", Visibility::Private, None)
+                .await
+                .unwrap();
+            for owner in OWNERS {
+                let personal = format!("personal:{owner}");
+                let via_view: Vec<String> = sqlx::query(
+                    "SELECT id FROM memories
+                                  WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                                   WHERE v.owner = $1::text OR v.owner IS NULL)
+                                  ORDER BY id",
+                )
+                .bind(owner)
+                .fetch_all(&case.store.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<String, _>(0).unwrap())
+                .collect();
+                let via_tmpl: Vec<String> = sqlx::query(INLINE_TEMPLATE_PG)
+                    .bind(owner)
+                    .bind(personal)
+                    .fetch_all(&case.store.pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.try_get::<String, _>(0).unwrap())
+                    .collect();
+                assert_eq!(
+                    via_view, via_tmpl,
+                    "pg：视图与冻结模板对视角 {owner} 结果集须逐 id 一致"
+                );
+                assert!(
+                    !via_view.is_empty(),
+                    "pg：视角 {owner} 不应零可见（④通道兜底）"
+                );
+            }
+        } else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，视图等价锁仅跑 sqlite 臂");
+        }
+    }
+
     // ---- M11（R-M11-2）：scope 尾星前缀——列表/可见列表/knn 三面双后端等价 ----
 
     /// 前缀语料：team:eng 父+两子+兄弟 + personal:alice/bob + 向量（近邻
@@ -15737,7 +16080,8 @@ mod dual_tests {
             vec![PG_SCHEMA_VERSION],
             "单步基线记账（一行 = 当前 PG_SCHEMA_VERSION；历史版本链已废除）"
         );
-        // 基线全形抽查：核心表在场
+        // 基线全形抽查：核心表在场 + 可见性视图（批 3——to_regclass 对
+        // view 同样命中）
         for t in [
             "memories",
             "transcripts",
@@ -15759,6 +16103,7 @@ mod dual_tests {
             "webhooks",
             "conflicts",
             "transcript_vectors",
+            "v_scope_visible",
         ] {
             let present: Option<String> = sqlx::query("SELECT to_regclass($1)::text")
                 .bind(t)
@@ -16730,8 +17075,10 @@ mod dual_tests {
             recorded, PG_SCHEMA_VERSION,
             "前置：版本账已记 v{PG_SCHEMA_VERSION}"
         );
-        // DROP 表（版本账不动——「表缺失但版本已记账」即自愈判定条件）
-        sqlx::query("DROP TABLE scope_acl")
+        // DROP 表（版本账不动——「表缺失但版本已记账」即自愈判定条件；
+        // CASCADE：v_scope_visible 视图（批 3）依赖本表，连带去后由
+        // 视图自愈段重连补建）
+        sqlx::query("DROP TABLE scope_acl CASCADE")
             .execute(&s.pool)
             .await
             .unwrap();
@@ -16766,6 +17113,59 @@ mod dual_tests {
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
              列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）"
         );
+    }
+
+    /// 批 3（restructure）：v_scope_visible 视图自愈——PG 臂（与 sqlite
+    /// `v_scope_visible_created_and_self_heals_without_version_bump` 同
+    /// 口径）：基线建视图（在场断言）→ DROP VIEW 残态 → 重连
+    /// `CREATE OR REPLACE VIEW` 补建（视图不携数据，重建零损失）；
+    /// 版本账不动。
+    #[tokio::test]
+    async fn pg_self_heals_dropped_v_scope_visible() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v_scope_visible 自愈用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        async fn view_present(pool: &sqlx::PgPool) -> bool {
+            sqlx::query("SELECT to_regclass('v_scope_visible')::text")
+                .fetch_one(pool)
+                .await
+                .unwrap()
+                .try_get::<Option<String>, _>(0)
+                .unwrap()
+                .is_some()
+        }
+        assert!(
+            view_present(&s.pool).await,
+            "前置：基线应建 v_scope_visible"
+        );
+        sqlx::query("DROP VIEW v_scope_visible")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        // 重连：视图缺失但基线已记账 → CREATE OR REPLACE 补建
+        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        assert!(
+            view_present(&s2.pool).await,
+            "DROP VIEW 后重连应补建视图（自愈）"
+        );
+        let versions: Vec<i64> =
+            sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&s2.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<i64, _>(0).unwrap())
+                .collect();
+        assert_eq!(versions, vec![PG_SCHEMA_VERSION], "自愈不动版本账");
     }
 
     /// M15+M50：users 自愈——PG 臂（审查 Important-1 覆盖用例，与 sqlite
