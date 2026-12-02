@@ -3,12 +3,13 @@
 //        PUT/DELETE /api/teams/{team}/members/{user}；PUT/DELETE /api/project-team/{project}；
 //        PUT /api/scope-meta/{scope}（档位）
 import { $, api, esc, init, message, confirmAction, busy, modalForm } from "./common.js";
+import { t } from "./i18n.js";
 
 const state = { team: null, tab: "members", agg: [], mappings: [], metas: [], users: [], members: [],
   mFilter: { q: "", role: "" }, pFilter: { q: "" } };
 const app = init({
-  active: "/app/teams", area: "管理", crumb: "团队·项目",
-  title: "团队·项目",
+  active: "/app/teams", area: t("nav.group.admin"), crumb: t("nav.teams"),
+  title: t("nav.teams"),
   });
 
 const { guard } = app;
@@ -37,12 +38,12 @@ async function loadMembers() {
 
 function teamSet() {
   return new Set([
-    ...state.agg.map((t) => t.scope ?? t.team),
+    ...state.agg.map((tm) => tm.scope ?? tm.team),
     ...state.mappings.map((m) => m.team),
   ].filter(Boolean));
 }
-function memberCount(t) {
-  return state.agg.find((x) => (x.scope ?? x.team) === t)?.members ?? 0;
+function memberCount(tm) {
+  return state.agg.find((x) => (x.scope ?? x.team) === tm)?.members ?? 0;
 }
 
 const spinCard = () => `<div class="lt-card lt-spinmask"><div class="lt-card-body">
@@ -56,26 +57,26 @@ function render() {
   $("page-body").innerHTML = `
 <div style="display:grid; grid-template-columns:216px 1fr; gap:16px; align-items:start" class="team-grid">
   <div class="lt-card" style="margin-bottom:0">
-    <div class="lt-card-head" style="font-size:14px">团队
-      <span class="extra"><button class="lt-btn sm primary" id="btn-new-team" title="建首行成员即成团">✚ 新建</button></span>
+    <div class="lt-card-head" style="font-size:14px">${t("team.head")}
+      <span class="extra"><button class="lt-btn sm primary" id="btn-new-team" title="${t("team.btn.new.tip")}">✚ ${t("team.btn.new")}</button></span>
     </div>
     <div class="lt-card-body" style="padding:8px">
       <div class="lt-teamlist">${
-        teams.map((t) => `
-        <button type="button" class="${t === state.team ? "active" : ""}" data-team="${esc(t)}"
-          title="${esc(state.metas.find((m) => m.scope === t)?.note ?? "")}">
-          <span class="tname">${esc(t)}</span>
-          <span class="lt-tag default no-dot">${memberCount(t)}</span>
+        teams.map((tm) => `
+        <button type="button" class="${tm === state.team ? "active" : ""}" data-team="${esc(tm)}"
+          title="${esc(state.metas.find((m) => m.scope === tm)?.note ?? "")}">
+          <span class="tname">${esc(tm)}</span>
+          <span class="lt-tag default no-dot">${memberCount(tm)}</span>
         </button>`).join("") ||
-        `<div class="lt-hint" style="padding:4px 8px">暂无团队——点右上「新建」录入首行成员即创建。</div>`
+        `<div class="lt-hint" style="padding:4px 8px">${t("team.empty.side")}</div>`
       }</div>
     </div>
   </div>
   <div>
     <div class="lt-tabs">
-      <button data-tab="members" class="${state.tab === "members" ? "active" : ""}">团队成员
+      <button data-tab="members" class="${state.tab === "members" ? "active" : ""}">${t("team.tab.members")}
         <span class="lt-tag default no-dot">${state.team ? memberCount(state.team) : 0}</span></button>
-      <button data-tab="projects" class="${state.tab === "projects" ? "active" : ""}">项目
+      <button data-tab="projects" class="${state.tab === "projects" ? "active" : ""}">${t("team.tab.projects")}
         <span class="lt-tag default no-dot">${state.team
           ? state.mappings.filter((m) => m.team === state.team).length
           : state.mappings.length}</span></button>
@@ -109,27 +110,27 @@ const EMPTY = (text) => `<div class="lt-empty">
 <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${esc(text)}</div>`;
 
 const ROLE_OPTIONS = [
-  ["reader", "读 reader"],
-  ["writer", "写 writer"],
-  ["admin", "管理 admin"],
+  ["reader", t("team.role.reader")],
+  ["writer", t("team.role.writer")],
+  ["admin", t("team.role.admin")],
 ];
 const ROLE_TAG = {
-  reader: `<span class="lt-tag default">读 reader</span>`,
-  writer: `<span class="lt-tag blue">写 writer</span>`,
-  admin: `<span class="lt-tag gold">管理 admin</span>`,
+  reader: `<span class="lt-tag default">${t("team.role.reader")}</span>`,
+  writer: `<span class="lt-tag blue">${t("team.role.writer")}</span>`,
+  admin: `<span class="lt-tag gold">${t("team.role.admin")}</span>`,
 };
 const roleTag = (r) => ROLE_TAG[r] ?? `<span class="lt-tag default">${esc(r)}</span>`;
 const visTag = (v) => v === "private"
-  ? `<span class="lt-tag red">私有 private</span>`
-  : `<span class="lt-tag default">内部 internal</span>`;
+  ? `<span class="lt-tag red">${t("team.vis.private")}</span>`
+  : `<span class="lt-tag default">${t("team.vis.internal")}</span>`;
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 function renderMembers() {
-  const t = state.team;
+  const team = state.team;
   const panel = $("panel");
-  if (!t) {
+  if (!team) {
     panel.innerHTML = `<div class="lt-card"><div class="lt-card-body">${
-      EMPTY("暂无团队——点左侧「新建」录入首行成员即创建")}</div></div>`;
+      EMPTY(t("team.empty.panel"))}</div></div>`;
     return;
   }
   const rows = state.members.filter((m) =>
@@ -137,39 +138,39 @@ function renderMembers() {
     (!state.mFilter.role || m.role === state.mFilter.role));
   const table = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>用户</th><th>角色</th><th class="right">操作</th></tr></thead>
+      <thead><tr><th>${t("team.mh.user")}</th><th>${t("team.mh.role")}</th><th class="right">${t("team.mh.op")}</th></tr></thead>
       <tbody>${rows.map((m) => `
         <tr>
           <td class="strong">${esc(m.user)}</td>
           <td>${roleTag(m.role)}</td>
           <td class="right">
-            <button class="lt-btn link" data-edit="${esc(m.user)}" data-role="${esc(m.role)}">编辑</button>
-            <button class="lt-btn link danger" data-del="${esc(m.user)}">移除</button></td>
+            <button class="lt-btn link" data-edit="${esc(m.user)}" data-role="${esc(m.role)}">${t("team.btn.edit")}</button>
+            <button class="lt-btn link danger" data-del="${esc(m.user)}">${t("team.btn.remove")}</button></td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : EMPTY(state.mFilter.q || state.mFilter.role ? "当前筛选下无成员" : "暂无成员行——该 team 子树无成员默认授权");
-  const tMeta = state.metas.find((m) => m.scope === t);
+    : EMPTY(state.mFilter.q || state.mFilter.role ? t("team.members.empty.filtered") : t("team.members.empty"));
+  const tMeta = state.metas.find((m) => m.scope === team);
   panel.innerHTML = `
 <div class="fade-in">
 <div class="lt-card">
-  <div class="lt-card-head">成员名册
-    <span class="extra"><code>${esc(t)}</code>
-      <span class="lt-tag default no-dot">${state.members.length} 人</span>
-      <button class="lt-btn sm primary" id="btn-add-member">✚ 新增 / 更新成员</button></span>
+  <div class="lt-card-head">${t("team.members.title")}
+    <span class="extra"><code>${esc(team)}</code>
+      <span class="lt-tag default no-dot">${t("team.members.count", { n: esc(state.members.length) })}</span>
+      <button class="lt-btn sm primary" id="btn-add-member">✚ ${t("team.member.new")}</button></span>
   </div>
   <div style="display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--ant-split)">
-    <span class="text-body-3" style="flex:none">团队备注：</span>
-    <span style="flex:1;color:${tMeta?.note ? "var(--ant-text)" : "var(--ant-text-4)"}">${esc(tMeta?.note || "未设置")}</span>
-    <button class="lt-btn sm" id="btn-team-note">${tMeta?.note ? "编辑备注" : "设置备注"}</button>
+    <span class="text-body-3" style="flex:none">${t("team.note.label")}</span>
+    <span style="flex:1;color:${tMeta?.note ? "var(--ant-text)" : "var(--ant-text-4)"}">${esc(tMeta?.note || t("team.note.unset"))}</span>
+    <button class="lt-btn sm" id="btn-team-note">${tMeta?.note ? t("team.note.edit") : t("team.note.set")}</button>
   </div>
   <form id="m-toolbar" class="lt-toolbar">
-    <div class="lt-field grow"><label>用户</label>
-      <input class="lt-input" name="q" value="${esc(state.mFilter.q)}" placeholder="用户名子串…"></div>
-    <div class="lt-field"><label>角色</label>
-      <select class="lt-select" name="role"><option value="">全部</option>${
+    <div class="lt-field grow"><label>${t("team.mf.user")}</label>
+      <input class="lt-input" name="q" value="${esc(state.mFilter.q)}" placeholder="${t("team.ph.user")}"></div>
+    <div class="lt-field"><label>${t("team.mf.role")}</label>
+      <select class="lt-select" name="role"><option value="">${t("team.opt.all")}</option>${
         ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${state.mFilter.role === v ? " selected" : ""}>${l}</option>`).join("")}</select></div>
-    <button class="lt-btn primary" type="submit">搜 索</button>
-    <button class="lt-btn" type="button" id="btn-m-reset">重 置</button>
+    <button class="lt-btn primary" type="submit">${t("team.search")}</button>
+    <button class="lt-btn" type="button" id="btn-m-reset">${t("team.reset")}</button>
   </form>
   <div class="lt-card-body p0">${table}</div>
 </div>
@@ -177,8 +178,8 @@ function renderMembers() {
   const mrst = $("btn-m-reset");
   if (mrst) mrst.onclick = () => { state.mFilter.q = ""; state.mFilter.role = ""; renderMembers(); };
   const tn = $("btn-team-note");
-  if (tn) tn.onclick = () => openMeta(state.metas.find((m) => m.scope === t)
-    ?? { scope: t, visibility: "internal" });
+  if (tn) tn.onclick = () => openMeta(state.metas.find((m) => m.scope === team)
+    ?? { scope: team, visibility: "internal" });
   const mtb = $("m-toolbar");
   if (mtb) mtb.onsubmit = (ev) => {
     ev.preventDefault();
@@ -197,13 +198,13 @@ function renderMembers() {
   for (const b of panel.querySelectorAll("[data-del]")) {
     b.onclick = async () => {
       if (!(await confirmAction({
-        title: "移除成员",
-        body: `确定移除 ${t} 的成员 ${b.dataset.del} 吗？该操作幂等（缺行同成功）。`,
-        danger: true, okText: "移 除",
+        title: t("team.member.del.title"),
+        body: t("team.member.del.body", { team: esc(team), user: esc(b.dataset.del) }),
+        danger: true, okText: t("team.member.del.ok"),
       }))) return;
       await guard(async () => {
-        await api(`/api/teams/${encodeURIComponent(t)}/members/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" });
-        message(`已移除成员 ${b.dataset.del}`);
+        await api(`/api/teams/${encodeURIComponent(team)}/members/${encodeURIComponent(b.dataset.del)}`, { method: "DELETE" });
+        message(t("team.member.del.done", { user: esc(b.dataset.del) }));
         await reload();
       });
     };
@@ -211,57 +212,57 @@ function renderMembers() {
 }
 
 function renderProjects() {
-  const t = state.team;
-  const rows0 = t ? state.mappings.filter((m) => m.team === t) : state.mappings;
+  const team = state.team;
+  const rows0 = team ? state.mappings.filter((m) => m.team === team) : state.mappings;
   const rows = rows0.filter((r) =>
     !state.pFilter.q || r.project.includes(state.pFilter.q.trim()));
-  const metaScopes = t ? [t, ...rows0.map((r) => `project:${r.project}`)] : state.metas.map((m) => m.scope);
+  const metaScopes = team ? [team, ...rows0.map((r) => `project:${r.project}`)] : state.metas.map((m) => m.scope);
   const metas = state.metas.filter((m) => metaScopes.includes(m.scope));
   const noteOf = (scope) => state.metas.find((m) => m.scope === scope)?.note ?? "";
   const mapTable = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>项目</th><th>团队</th><th>备注</th><th>修改时间</th><th class="right">操作</th></tr></thead>
+      <thead><tr><th>${t("team.pth.project")}</th><th>${t("team.pth.team")}</th><th>${t("team.pth.note")}</th><th>${t("team.pth.modified")}</th><th class="right">${t("team.pth.op")}</th></tr></thead>
       <tbody>${rows.map((r) => `
         <tr>
           <td class="strong">${esc(r.project)}</td>
           <td><code>${esc(r.team)}</code></td>
           <td style="max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap"
-            title="${esc(noteOf(`project:${r.project}`))}">${esc(noteOf(`project:${r.project}`) || "—")}</td>
+            title="${esc(noteOf(`project:${r.project}`))}">${esc(noteOf(`project:${r.project}`)) || "—"}</td>
           <td>${esc(fmtAt(r.modified_at))}</td>
-          <td class="right"><button class="lt-btn link" data-editp="${esc(r.project)}">编辑</button>
-            <button class="lt-btn link danger" data-unmap="${esc(r.project)}">解除</button></td>
+          <td class="right"><button class="lt-btn link" data-editp="${esc(r.project)}">${t("team.btn.edit")}</button>
+            <button class="lt-btn link danger" data-unmap="${esc(r.project)}">${t("team.btn.unmap")}</button></td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : EMPTY(state.pFilter.q ? "当前筛选下无项目" : "暂无归属行——该项目尚未映射团队 scope");
+    : EMPTY(state.pFilter.q ? t("team.projects.empty.filtered") : t("team.projects.empty"));
   const metaTable = metas.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>范围</th><th>可见性</th><th>备注</th><th class="right">操作</th></tr></thead>
+      <thead><tr><th>${t("team.mth.scope")}</th><th>${t("team.mth.vis")}</th><th>${t("team.mth.note")}</th><th class="right">${t("team.mth.op")}</th></tr></thead>
       <tbody>${metas.map((m) => `
         <tr><td><code>${esc(m.scope)}</code></td><td>${visTag(m.visibility)}</td>
           <td style="max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap"
             title="${esc(m.note ?? "")}">${esc(m.note ?? "") || "—"}</td>
-          <td class="right"><button class="lt-btn link" data-editm="${esc(m.scope)}" data-vis="${esc(m.visibility)}">编辑</button></td></tr>`).join("")}
+          <td class="right"><button class="lt-btn link" data-editm="${esc(m.scope)}" data-vis="${esc(m.visibility)}">${t("team.btn.edit")}</button></td></tr>`).join("")}
       </tbody></table></div>`
-    : EMPTY("暂无档位行——共享 scope 根均走 internal 缺省档");
+    : EMPTY(t("team.meta.empty"));
   $("panel").innerHTML = `
 <div class="fade-in">
 <div class="lt-card">
-  <div class="lt-card-head">项目归属
-    <span class="extra"><code>${esc(t ?? "全部")}</code>
-      <span class="lt-tag default no-dot">${rows0.length} 项</span>
-      <button class="lt-btn sm primary" id="btn-add-project">✚ 新建项目归属</button></span>
+  <div class="lt-card-head">${t("team.projects.title")}
+    <span class="extra"><code>${esc(team ?? t("team.all"))}</code>
+      <span class="lt-tag default no-dot">${t("team.projects.count", { n: esc(rows0.length) })}</span>
+      <button class="lt-btn sm primary" id="btn-add-project">✚ ${t("team.project.new")}</button></span>
   </div>
   <form id="p-toolbar" class="lt-toolbar">
-    <div class="lt-field grow"><label>项目</label>
-      <input class="lt-input" name="q" value="${esc(state.pFilter.q)}" placeholder="项目 slug 子串…"></div>
-    <button class="lt-btn primary" type="submit">搜 索</button>
-    <button class="lt-btn" type="button" id="btn-p-reset">重 置</button>
+    <div class="lt-field grow"><label>${t("team.pf.project")}</label>
+      <input class="lt-input" name="q" value="${esc(state.pFilter.q)}" placeholder="${t("team.ph.project")}"></div>
+    <button class="lt-btn primary" type="submit">${t("team.search")}</button>
+    <button class="lt-btn" type="button" id="btn-p-reset">${t("team.reset")}</button>
   </form>
   <div class="lt-card-body p0">${mapTable}</div>
 </div>
 <div class="lt-card">
-  <div class="lt-card-head">共享 scope 档位
-    <span class="extra"><button class="lt-btn sm" id="btn-add-meta">✚ 设置档位</button></span></div>
+  <div class="lt-card-head">${t("team.meta.title")}
+    <span class="extra"><button class="lt-btn sm" id="btn-add-meta">✚ ${t("team.meta.btn")}</button></span></div>
   <div class="lt-card-body p0">${metaTable}</div>
 </div>
 </div>`;
@@ -291,13 +292,13 @@ function renderProjects() {
   for (const b of $("panel").querySelectorAll("[data-unmap]")) {
     b.onclick = async () => {
       if (!(await confirmAction({
-        title: "解除项目归属",
-        body: `确定解除项目 ${b.dataset.unmap} 的团队映射吗？`,
-        danger: true, okText: "解 除",
+        title: t("team.unmap.title"),
+        body: t("team.unmap.body", { project: esc(b.dataset.unmap) }),
+        danger: true, okText: t("team.unmap.ok"),
       }))) return;
       await guard(async () => {
         await api(`/api/project-team/${encodeURIComponent(b.dataset.unmap)}`, { method: "DELETE" });
-        message(`已解除 ${b.dataset.unmap} 的归属`);
+        message(t("team.unmap.done", { project: esc(b.dataset.unmap) }));
         await reload();
       });
     };
@@ -308,16 +309,16 @@ function renderProjects() {
 
 function openNewTeam() {
   modalForm({
-    title: "新建团队", icon: "✚", okText: "创 建",
+    title: t("team.new.title"), icon: "✚", okText: t("team.new.ok"),
     fields: [
-      { name: "team", label: "团队 scope（team: 前缀）", required: true, value: "team:", span: 2,
+      { name: "team", label: t("team.new.f.scope"), required: true, value: "team:", span: 2,
         placeholder: "team:eng" },
-      { name: "user", label: "首名成员（username）", required: true, span: 2,
+      { name: "user", label: t("team.new.f.user"), required: true, span: 2,
         type: state.users.length ? "select" : "text", options: state.users.map((u) => [u, u]),
-        placeholder: "团队身份由成员/档位/归属任一行涌现" },
-      { name: "role", label: "成员角色", type: "select", value: "reader", options: ROLE_OPTIONS },
-      { name: "note", label: "团队备注（可选；后续可编辑）", type: "textarea",
-        value: "", rows: 2, span: 2, placeholder: "团队定位 / 负责人 / 备注…" },
+        placeholder: t("team.new.ph.identity") },
+      { name: "role", label: t("team.new.f.role"), type: "select", value: "reader", options: ROLE_OPTIONS },
+      { name: "note", label: t("team.new.f.note"), type: "textarea",
+        value: "", rows: 2, span: 2, placeholder: t("team.ph.note") },
     ],
     onSubmit: async (v, h) => {
       const team = v.team.trim();
@@ -331,7 +332,9 @@ function openNewTeam() {
           });
         }
         state.team = team;
-        message(`团队 ${team} 已创建（首成员 ${v.user}${v.note.trim() ? " + 备注" : ""}）`);
+        message(v.note.trim()
+          ? t("team.new.done.note", { team: esc(team), user: esc(v.user) })
+          : t("team.new.done", { team: esc(team), user: esc(v.user) }));
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }
@@ -340,15 +343,16 @@ function openNewTeam() {
 }
 
 function openMember(m) {
-  const t = state.team;
+  const team = state.team;
   modalForm({
-    title: m ? `编辑成员：${m.user}` : `新增 / 更新成员（${t}）`, icon: m ? "✎" : "✚", okText: "保 存",
+    title: m ? t("team.member.edit.title", { user: esc(m.user) }) : t("team.member.new.title", { team: esc(team) }),
+    icon: m ? "✎" : "✚", okText: t("common.save"),
     fields: [
-      { name: "team", label: "团队", required: true, value: m ? t : t, span: 2 },
-      { name: "user", label: "用户", required: true, value: m?.user,
+      { name: "team", label: t("team.member.f.team"), required: true, value: m ? team : team, span: 2 },
+      { name: "user", label: t("team.mf.user"), required: true, value: m?.user,
         type: !m && state.users.length ? "select" : "text",
         options: state.users.map((u) => [u, u]), placeholder: "username" },
-      { name: "role", label: "角色", type: "select", value: m?.role ?? "reader", options: ROLE_OPTIONS },
+      { name: "role", label: t("team.mf.role"), type: "select", value: m?.role ?? "reader", options: ROLE_OPTIONS },
     ],
     onSubmit: async (v, h) => {
       try {
@@ -357,7 +361,7 @@ function openMember(m) {
           { method: "PUT", body: JSON.stringify({ role: v.role }) },
         );
         state.team = v.team;
-        message(`成员 ${v.user} 已保存`);
+        message(t("team.member.done", { user: esc(v.user) }));
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }
@@ -371,13 +375,14 @@ function openProject(r) {
   const pScope = r ? `project:${r.project}` : null;
   const metaRow = pScope ? state.metas.find((m) => m.scope === pScope) : null;
   modalForm({
-    title: r ? `编辑项目：${r.project}` : "新建项目", icon: r ? "✎" : "✚", okText: "保 存",
+    title: r ? t("team.project.edit.title", { project: esc(r.project) }) : t("team.project.new.title"),
+    icon: r ? "✎" : "✚", okText: t("common.save"),
     fields: [
-      { name: "project", label: "项目（slug）", required: true, value: r?.project, placeholder: "alpha" },
-      { name: "team", label: "目标团队", required: true, value: r?.team ?? state.team ?? "",
+      { name: "project", label: t("team.project.f.slug"), required: true, value: r?.project, placeholder: "alpha" },
+      { name: "team", label: t("team.project.f.team"), required: true, value: r?.team ?? state.team ?? "",
         type: "select", options: [...teamSet()].sort().map((s) => [s, s]) },
-      { name: "note", label: "备注（项目说明；清空即删）", type: "textarea",
-        value: metaRow?.note ?? "", rows: 3, span: 2, placeholder: "项目定位 / 负责人 / 备注…" },
+      { name: "note", label: t("team.project.f.note"), type: "textarea",
+        value: metaRow?.note ?? "", rows: 3, span: 2, placeholder: t("team.ph.pnote") },
     ],
     onSubmit: async (v, h) => {
       const slug = v.project.trim();
@@ -392,7 +397,9 @@ function openProject(r) {
           method: "PUT", body: JSON.stringify({ visibility: vis, note: v.note }),
         });
         state.team = v.team;
-        message(`项目 ${slug} 已保存（归属 ${v.team}${v.note.trim() ? " + 备注" : ""}）`);
+        message(v.note.trim()
+          ? t("team.project.done.note", { slug: esc(slug), team: esc(v.team) })
+          : t("team.project.done", { slug: esc(slug), team: esc(v.team) }));
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }
@@ -407,14 +414,15 @@ function openMeta(m) {
     ...(m ? [m.scope] : []),
   ])].sort();
   modalForm({
-    title: m ? `编辑档位与备注：${m.scope}` : "设置共享 scope 档位", icon: "🎚", okText: "保 存",
+    title: m ? t("team.meta.edit.title", { scope: esc(m.scope) }) : t("team.meta.new.title"),
+    icon: "🎚", okText: t("common.save"),
     fields: [
-      { name: "scope", label: "范围（两段根）", required: true, value: m?.scope,
+      { name: "scope", label: t("team.meta.f.scope"), required: true, value: m?.scope,
         type: "select", options: scopes.map((s) => [s, s]) },
-      { name: "visibility", label: "可见性", type: "select", value: m?.visibility ?? "internal",
-        options: [["internal", "内部 internal（缺省档）"], ["private", "私有 private（更收紧）"]] },
-      { name: "note", label: "备注（项目/团队说明；清空即删）", type: "textarea",
-        value: m?.note ?? "", rows: 3, span: 2, placeholder: "项目定位 / 负责人 / 备注…" },
+      { name: "visibility", label: t("team.meta.f.vis"), type: "select", value: m?.visibility ?? "internal",
+        options: [["internal", t("team.meta.opt.internal")], ["private", t("team.meta.opt.private")]] },
+      { name: "note", label: t("team.meta.f.note"), type: "textarea",
+        value: m?.note ?? "", rows: 3, span: 2, placeholder: t("team.ph.pnote") },
     ],
     onSubmit: async (v, h) => {
       try {
@@ -423,7 +431,7 @@ function openMeta(m) {
           // note 显式传（含空串）= 覆盖/清空；服务端缺键才保留旧值
           body: JSON.stringify({ visibility: v.visibility, note: v.note }),
         });
-        message(`档位已保存：${v.scope}`);
+        message(t("team.meta.done", { scope: esc(v.scope) }));
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }

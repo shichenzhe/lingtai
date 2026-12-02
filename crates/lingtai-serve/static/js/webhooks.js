@@ -2,24 +2,25 @@
 // 数据面：GET+POST /api/webhooks；PATCH+DELETE /api/webhooks/{id}；
 //        POST /api/webhooks/{id}/replay {after?}（M72 游标回拨重投）
 import { $, api, esc, init, message, confirmAction, busy, modalForm, showSecret } from "./common.js";
+import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false };
 const filters = { q: "", kind: "", status: "" };
 
 const app = init({
-  active: "/app/webhooks", area: "管理", crumb: "Webhooks",
-  title: "Webhooks",
+  active: "/app/webhooks", area: t("nav.group.admin"), crumb: t("nav.webhooks"),
+  title: t("nav.webhooks"),
   });
 const { guard } = app;
 
 const KIND_FAMILIES = [
-  ["memories.*", "记忆入库/失效"],
-  ["memory.*", "编辑/弃用/反馈"],
-  ["dream.*", "提炼管道"],
-  ["handoff.*", "交接单"],
-  ["conflicts.*", "矛盾审计"],
-  ["user.*", "账号治理"],
-  ["team.*", "团队/归属/档位"],
+  ["memories.*", t("wh.fam.memories")],
+  ["memory.*", t("wh.fam.memory")],
+  ["dream.*", t("wh.fam.dream")],
+  ["handoff.*", t("wh.fam.handoff")],
+  ["conflicts.*", t("wh.fam.conflicts")],
+  ["user.*", t("wh.fam.user")],
+  ["team.*", t("wh.fam.team")],
 ];
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
@@ -45,29 +46,29 @@ function render() {
   const rows = filtered();
   const table = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>接收端点</th><th>事件过滤</th><th>状态</th><th>密钥尾</th>
-        <th>投递游标</th><th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
+      <thead><tr><th>${t("wh.h.url")}</th><th>${t("wh.h.kinds")}</th><th>${t("wh.h.status")}</th><th>${t("wh.h.secret")}</th>
+        <th>${t("wh.h.cursor")}</th><th>${t("wh.h.created")}</th><th style="text-align:right">${t("wh.h.op")}</th></tr></thead>
       <tbody>${rows.map((w) => `
         <tr>
           <td class="strong" style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${esc(w.url)}">${esc(w.url)}</td>
           <td>${w.kinds?.length
             ? w.kinds.map((k) => `<span class="lt-tag blue no-dot">${esc(k)}</span>`).join(" ")
-            : `<span class="text-body-3">全部事件</span>`}</td>
+            : `<span class="text-body-3">${t("wh.all.events")}</span>`}</td>
           <td>${w.enabled
-            ? `<span class="lt-tag green">启用</span>`
-            : `<span class="lt-tag red">停用</span>`}</td>
+            ? `<span class="lt-tag green">${t("wh.tag.enabled")}</span>`
+            : `<span class="lt-tag red">${t("wh.tag.disabled")}</span>`}</td>
           <td><code>…${esc(w.secret_tail)}</code></td>
           <td><code style="font-size:12px">${esc(w.last_delivered_id?.slice(0, 16) || "—")}</code></td>
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(w.created_at))}</td>
           <td style="white-space:nowrap; text-align:right">
-            <button class="lt-btn sm" data-op="toggle" data-id="${esc(w.id)}" data-on="${w.enabled ? 1 : 0}">${w.enabled ? "停用" : "启用"}</button>
-            <button class="lt-btn sm" data-op="edit" data-id="${esc(w.id)}">编辑</button>
-            <button class="lt-btn sm" data-op="replay" data-id="${esc(w.id)}">回放</button>
-            <button class="lt-btn sm danger-ghost" data-op="delete" data-id="${esc(w.id)}">删除</button>
+            <button class="lt-btn sm" data-op="toggle" data-id="${esc(w.id)}" data-on="${w.enabled ? 1 : 0}">${w.enabled ? t("wh.btn.disable") : t("wh.btn.enable")}</button>
+            <button class="lt-btn sm" data-op="edit" data-id="${esc(w.id)}">${t("wh.btn.edit")}</button>
+            <button class="lt-btn sm" data-op="replay" data-id="${esc(w.id)}">${t("wh.btn.replay")}</button>
+            <button class="lt-btn sm danger-ghost" data-op="delete" data-id="${esc(w.id)}">${t("wh.btn.delete")}</button>
           </td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : `<div class="lt-empty">当前筛选下无订阅</div>`;
+    : `<div class="lt-empty">${t("wh.empty")}</div>`;
 
   $("page-body").innerHTML = state.loading
     ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
@@ -76,22 +77,22 @@ function render() {
       </div><span class="lt-spin"></span></div>`
     : `
 <div class="lt-card">
-  <div class="lt-card-head"><span>订阅清单</span>
-    <span class="extra lt-tag default no-dot">${state.rows.length} 条</span></div>
+  <div class="lt-card-head"><span>${t("wh.list.title")}</span>
+    <span class="extra lt-tag default no-dot">${t("wh.count", { n: esc(state.rows.length) })}</span></div>
   <form id="toolbar" class="lt-toolbar">
-    <div class="lt-field grow"><label>接收端点</label>
-      <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="URL 子串…"></div>
-    <div class="lt-field"><label>事件族</label>
-      <select class="lt-select" name="kind"><option value="">全部</option>${
-        KIND_FAMILIES.map(([v, l]) => `<option value="${v}"${filters.kind === v ? " selected" : ""}>${l}（${v}）</option>`).join("")}</select></div>
-    <div class="lt-field"><label>状态</label>
+    <div class="lt-field grow"><label>${t("wh.f.url")}</label>
+      <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="${t("wh.ph.url")}"></div>
+    <div class="lt-field"><label>${t("wh.f.kind")}</label>
+      <select class="lt-select" name="kind"><option value="">${t("wh.opt.all")}</option>${
+        KIND_FAMILIES.map(([v, l]) => `<option value="${v}"${filters.kind === v ? " selected" : ""}>${t("wh.fam.opt", { label: esc(l), value: esc(v) })}</option>`).join("")}</select></div>
+    <div class="lt-field"><label>${t("wh.f.status")}</label>
       <select class="lt-select" name="status">
-        <option value="">全部</option>
-        <option value="enabled"${filters.status === "enabled" ? " selected" : ""}>启用</option>
-        <option value="disabled"${filters.status === "disabled" ? " selected" : ""}>停用</option>
+        <option value="">${t("wh.opt.all")}</option>
+        <option value="enabled"${filters.status === "enabled" ? " selected" : ""}>${t("wh.opt.enabled")}</option>
+        <option value="disabled"${filters.status === "disabled" ? " selected" : ""}>${t("wh.opt.disabled")}</option>
       </select></div>
-    <button class="lt-btn primary" type="submit">搜 索</button>
-    <button class="lt-btn" type="button" id="btn-reset">重 置</button>
+    <button class="lt-btn primary" type="submit">${t("wh.search")}</button>
+    <button class="lt-btn" type="button" id="btn-reset">${t("wh.reset")}</button>
   </form>
   <div class="lt-card-body p0">${table}</div>
 </div>
@@ -114,19 +115,20 @@ function render() {
 
 function openForm(w) {
   modalForm({
-    title: w ? `编辑订阅（${w.url.slice(0, 36)}…）` : "新建订阅", icon: w ? "✎" : "✚",
-    okText: w ? "保 存" : "创建订阅",
+    title: w ? t("wh.edit.title", { url: esc(w.url.slice(0, 36)) }) : t("wh.new.title"),
+    icon: w ? "✎" : "✚",
+    okText: w ? t("common.save") : t("wh.new.ok"),
     fields: [
-      { name: "url", label: "接收端点（http/https）", required: true, value: w?.url, span: 2,
+      { name: "url", label: t("wh.f.url.full"), required: true, value: w?.url, span: 2,
         placeholder: "https://example.invalid/hook" },
-      { name: "kinds", label: "事件过滤（族通配，可多选；不选 = 全部事件）", type: "checks",
-        options: KIND_FAMILIES.map(([v, l]) => [v, `${l}（${v}）`]),
+      { name: "kinds", label: t("wh.f.kinds.full"), type: "checks",
+        options: KIND_FAMILIES.map(([v, l]) => [v, t("wh.fam.opt", { label: esc(l), value: esc(v) })]),
         value: w ? (w.kinds ?? []).filter((k) => k.endsWith(".*")) : [], span: 2 },
-      { name: "extra", label: "精确 kind 补充（逗号分隔）", value: w
+      { name: "extra", label: t("wh.f.extra"), value: w
         ? (w.kinds ?? []).filter((k) => !k.endsWith(".*")).join(",") : "", span: 2,
         placeholder: "memories.approved" },
-      ...(w ? [] : [{ name: "secret", label: "签名密钥（可空 = 服务端生成）", span: 2,
-        placeholder: "留空自动生成（自备须 ≥16 字符）" }]),
+      ...(w ? [] : [{ name: "secret", label: t("wh.f.secret"), span: 2,
+        placeholder: t("wh.ph.secret") }]),
     ],
     onSubmit: async (v, h) => {
       const kinds = [...new Set([
@@ -138,14 +140,14 @@ function openForm(w) {
           await api(`/api/webhooks/${encodeURIComponent(w.id)}`, {
             method: "PATCH", body: JSON.stringify({ url: v.url.trim(), kinds }),
           });
-          message("订阅已保存");
+          message(t("wh.edit.done"));
         } else {
           const secretRaw = String(v.secret ?? "").trim();
           const r = await api("/api/webhooks", {
             method: "POST",
             body: JSON.stringify({ url: v.url.trim(), kinds, secret: secretRaw || undefined }),
           });
-          showSecret(`订阅 ${r.url.slice(0, 40)} 的签名密钥`, r.secret);
+          showSecret(t("wh.secret", { url: esc(r.url.slice(0, 40)) }), r.secret);
         }
         h.close();
         await reload();
@@ -167,7 +169,7 @@ $("page-body").addEventListener("click", async (ev) => {
     const restore = busy(b);
     await guard(async () => {
       await api(`/api/webhooks/${enc}`, { method: "PATCH", body: JSON.stringify({ enabled: !on }) });
-      message(!on ? "已启用" : "已停用");
+      message(!on ? t("wh.done.enabled") : t("wh.done.disabled"));
       await reload();
     });
     restore();
@@ -176,32 +178,32 @@ $("page-body").addEventListener("click", async (ev) => {
     if (w) openForm(w);
   } else if (op === "replay") {
     if (!(await confirmAction({
-      title: "回放确认",
-      body: "游标回拨到最早并重投全部历史事件（重复投递由接收端幂等处理）？",
-      okText: "回 放",
+      title: t("wh.replay.title"),
+      body: t("wh.replay.body"),
+      okText: t("wh.replay.ok"),
     }))) return;
     const restore = busy(b);
     await guard(async () => {
       await api(`/api/webhooks/${enc}/replay`, { method: "POST", body: JSON.stringify({}) });
-      message("回放已触发（游标已回拨）");
+      message(t("wh.replay.done"));
       await reload();
     });
     restore();
   } else if (op === "delete") {
     if (!(await confirmAction({
-      title: "删除订阅确认", body: `删除 ${id.slice(0, 16)}…？投递立即停止。`, danger: true, okText: "删 除",
+      title: t("wh.del.title"), body: t("wh.del.body", { id: esc(id.slice(0, 16)) }), danger: true, okText: t("wh.del.ok"),
     }))) return;
     const restore = busy(b);
     await guard(async () => {
       await api(`/api/webhooks/${enc}`, { method: "DELETE" });
-      message("订阅已删除");
+      message(t("wh.del.done"));
       await reload();
     });
     restore();
   }
 });
 
-app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ 新建订阅</button>`;
+app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("wh.new.btn")}</button>`;
 $("btn-new").onclick = () => openForm(null);
 
 reload();
