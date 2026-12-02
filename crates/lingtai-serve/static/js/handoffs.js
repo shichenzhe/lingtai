@@ -2,21 +2,22 @@
 // 数据面：GET /api/handoffs?direction&status；POST /api/handoffs（建单模态）
 // 详情/流转 → /app/handoffs/detail?id=（独立路由页）
 import { $, api, esc, init, message, modalForm } from "./common.js";
+import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false };
 const filters = { direction: "all", status: new Set(["pending", "accepted"]) };
 
 const app = init({
-  active: "/app/handoffs", area: "工作台", crumb: "交接单",
-  title: "交接单",
+  active: "/app/handoffs", area: t("common.area.default"), crumb: t("nav.handoffs"),
+  title: t("nav.handoffs"),
   });
 const { guard } = app;
 
 const STATUS_TAG = {
-  pending: `<span class="lt-tag gold">待接</span>`,
-  accepted: `<span class="lt-tag blue">已接</span>`,
-  done: `<span class="lt-tag green">完成</span>`,
-  cancelled: `<span class="lt-tag default">已撤</span>`,
+  pending: `<span class="lt-tag gold">${t("hdo.status.pending")}</span>`,
+  accepted: `<span class="lt-tag blue">${t("hdo.status.accepted")}</span>`,
+  done: `<span class="lt-tag green">${t("hdo.status.done")}</span>`,
+  cancelled: `<span class="lt-tag default">${t("hdo.status.cancelled")}</span>`,
 };
 const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
@@ -38,41 +39,42 @@ function render() {
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-body" style="padding:14px 20px">
     <form id="filter-form" class="lt-form" style="display:flex;gap:24px;flex-wrap:wrap;align-items:end">
-      <div class="lt-field"><label>方向</label>
+      <div class="lt-field"><label>${t("hdo.f.direction")}</label>
         <select class="lt-select" name="direction">
-          <option value="all"${filters.direction === "all" ? " selected" : ""}>全部（己方两向）</option>
-          <option value="in"${filters.direction === "in" ? " selected" : ""}>收到的（to = 我）</option>
-          <option value="out"${filters.direction === "out" ? " selected" : ""}>发起的（from = 我）</option>
+          <option value="all"${filters.direction === "all" ? " selected" : ""}>${t("hdo.dir.all")}</option>
+          <option value="in"${filters.direction === "in" ? " selected" : ""}>${t("hdo.dir.in")}</option>
+          <option value="out"${filters.direction === "out" ? " selected" : ""}>${t("hdo.dir.out")}</option>
         </select></div>
-      <div class="lt-field"><label>状态（多选，缺省 = 在手工作集）</label>
+      <div class="lt-field"><label>${t("hdo.f.status")}</label>
         <div style="display:flex;gap:12px;padding-top:6px">
-          ${[["pending", "待接"], ["accepted", "已接"], ["done", "完成"], ["cancelled", "已撤"]]
+          ${[["pending", t("hdo.status.pending")], ["accepted", t("hdo.status.accepted")],
+             ["done", t("hdo.status.done")], ["cancelled", t("hdo.status.cancelled")]]
             .map(([v, name]) => `<label style="display:flex;gap:4px;align-items:center;white-space:nowrap">
               <input type="checkbox" name="status" value="${v}"${filters.status.has(v) ? " checked" : ""}> ${name}</label>`).join("")}
         </div></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button>
-        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">重 置</button></div>
+      <div class="lt-field"><button class="lt-btn primary" type="submit">${t("hdo.search")}</button>
+        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">${t("hdo.reset")}</button></div>
     </form>
   </div>
 </div>`;
 
   const table = state.rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>单号</th><th>发起人 → 受赠人</th>
-        <th>状态</th><th>摘要（note.state）</th><th>创建时间</th><th>关闭时间</th></tr></thead>
+      <thead><tr><th>${t("hdo.h.id")}</th><th>${t("hdo.h.fromto")}</th>
+        <th>${t("hdo.h.status")}</th><th>${t("hdo.h.summary")}</th><th>${t("hdo.h.created")}</th><th>${t("hdo.h.closed")}</th></tr></thead>
       <tbody>${state.rows.map((h) => `
-        <tr class="rowlink" data-x="${esc(h.id)}" title="点击进详情">
+        <tr class="rowlink" data-x="${esc(h.id)}" title="${t("hdo.rowdetail")}">
           <td><code>${esc(h.id.slice(0, 16))}</code></td>
           <td style="white-space:nowrap">${esc(h.from_user)} <span class="text-body-3">→</span> <b>${esc(h.to_user)}</b></td>
           <td>${STATUS_TAG[h.status] ?? esc(h.status)}</td>
           <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
-            ${esc(firstLine(h.note?.state) || "（空）")}</td>
+            ${esc(firstLine(h.note?.state)) || t("hdo.emptycell")}</td>
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(h.created_at))}</td>
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(h.closed_at))}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
-       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>当前筛选下无交接单</div>`;
+       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("hdo.empty")}</div>`;
 
   $("page-body").innerHTML = state.loading
     ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
@@ -112,16 +114,16 @@ const firstLine = (v) => {
 
 function openCreate() {
   modalForm({
-    title: "新建交接单", icon: "✚", okText: "建 单",
+    title: t("hdo.new.title"), icon: "✚", okText: t("hdo.new.ok"),
     fields: [
-      { name: "to_user", label: "受赠人 to_user", required: true, placeholder: "username" },
-      { name: "to_machine", label: "受赠机器 to_machine", placeholder: "可选" },
-      { name: "to_agent", label: "受赠代理 to_agent", placeholder: "可选" },
-      { name: "parent", label: "续交父单 parent", placeholder: "可选（单号前缀）" },
-      { name: "state", label: "现状 state（一行一句）", type: "textarea", required: true, rows: 2, span: 2 },
-      { name: "decisions", label: "决策 decisions（一行一条）", type: "textarea", required: true, rows: 2, span: 2 },
-      { name: "next_steps", label: "后续 next_steps（一行一条）", type: "textarea", required: true, rows: 2, span: 2 },
-      { name: "pitfalls", label: "陷阱 pitfalls（一行一条）", type: "textarea", required: true, rows: 2, span: 2 },
+      { name: "to_user", label: t("hdo.f.to_user"), required: true, placeholder: "username" },
+      { name: "to_machine", label: t("hdo.f.to_machine"), placeholder: t("hdo.ph.optional") },
+      { name: "to_agent", label: t("hdo.f.to_agent"), placeholder: t("hdo.ph.optional") },
+      { name: "parent", label: t("hdo.f.parent"), placeholder: t("hdo.ph.parent") },
+      { name: "state", label: t("hdo.f.state"), type: "textarea", required: true, rows: 2, span: 2 },
+      { name: "decisions", label: t("hdo.f.decisions"), type: "textarea", required: true, rows: 2, span: 2 },
+      { name: "next_steps", label: t("hdo.f.next"), type: "textarea", required: true, rows: 2, span: 2 },
+      { name: "pitfalls", label: t("hdo.f.pitfalls"), type: "textarea", required: true, rows: 2, span: 2 },
     ],
     onSubmit: async (v, h) => {
       const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
@@ -140,7 +142,7 @@ function openCreate() {
             docs: [], memory_snapshots: [], session_refs: [],
           }),
         });
-        message(`交接单已创建（${r.id.slice(0, 12)}…）`);
+        message(t("hdo.new.done", { id: esc(r.id.slice(0, 12)) }));
         h.close();
         await reload();
       } catch (e) { h.setError(e.message); }
@@ -148,7 +150,7 @@ function openCreate() {
   });
 }
 
-app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ 新建交接单</button>`;
+app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("hdo.new.btn")}</button>`;
 $("btn-new").onclick = openCreate;
 
 reload();

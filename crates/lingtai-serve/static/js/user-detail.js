@@ -2,14 +2,15 @@
 // 数据面：GET /api/users + /api/users/{u}/tokens；POST reset-token|disable|enable；
 //        PATCH+DELETE /api/users/{u}；DELETE tokens/{id}；GET export；POST purge
 import { $, api, esc, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
+import { t } from "./i18n.js";
 
 const username = new URLSearchParams(location.search).get("username") ?? "";
 const state = { u: null, tokens: [], loading: true };
 
 const app = init({
-  active: "/app/users", area: "管理", crumb: "用户详情",
-  title: "用户详情",
-  sub: username ? "" : "缺少 username 参数",
+  active: "/app/users", area: t("nav.group.admin"), crumb: t("usr.detail"),
+  title: t("usr.detail"),
+  sub: username ? "" : t("usr.missing.username"),
 });
 const { guard } = app;
 const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
@@ -38,7 +39,7 @@ function render() {
     </div><span class="lt-spin"></span></div>`;
     return;
   }
-  if (!state.u) { $("page-body").innerHTML = `<div class="lt-empty">未找到该用户</div>`; return; }
+  if (!state.u) { $("page-body").innerHTML = `<div class="lt-empty">${t("usr.notfound")}</div>`; return; }
   const u = state.u;
   const disabled = !!u.disabled_at;
   const enc = encodeURIComponent(u.username);
@@ -46,59 +47,59 @@ function render() {
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(u.username)}</span>
     <span class="extra">${u.is_admin
-      ? `<span class="lt-tag purple">超管</span>` : `<span class="lt-tag default">普通</span>`}
-      ${disabled ? `<span class="lt-tag red">禁用</span>` : `<span class="lt-tag green">启用</span>`}
-      <button class="lt-btn sm" id="btn-back">← 返回列表</button></span></div>
+      ? `<span class="lt-tag purple">${t("usr.tag.admin")}</span>` : `<span class="lt-tag default">${t("usr.tag.user")}</span>`}
+      ${disabled ? `<span class="lt-tag red">${t("usr.tag.disabled")}</span>` : `<span class="lt-tag green">${t("usr.tag.enabled")}</span>`}
+      <button class="lt-btn sm" id="btn-back">${t("usr.back")}</button></span></div>
   <div class="lt-card-body">
     <div class="mem-detail">
-      <div class="kv"><span class="k">用户名</span><span class="v"><b>${esc(u.username)}</b></span></div>
-      <div class="kv"><span class="k">姓名</span><span class="v">${esc(u.display_name || "—")}</span></div>
-      <div class="kv"><span class="k">邮箱</span><span class="v">${esc(u.email || "—")}</span></div>
-      <div class="kv"><span class="k">角色</span><span class="v">${u.is_admin ? "全局超管（旁路 scope ACL）" : "普通用户"}</span></div>
-      <div class="kv"><span class="k">状态</span><span class="v">${disabled ? `禁用（${esc(fmtAt(u.disabled_at))}）` : "启用中"}</span></div>
-      <div class="kv"><span class="k">创建时间</span><span class="v">${esc(fmtAt(u.created_at))}</span></div>
-      <div class="kv"><span class="k">令牌</span><span class="v">${state.tokens.length} 枚（hash 不出门，列表仅标签面）</span></div>
+      <div class="kv"><span class="k">${t("usr.k.username")}</span><span class="v"><b>${esc(u.username)}</b></span></div>
+      <div class="kv"><span class="k">${t("usr.k.displayname")}</span><span class="v">${esc(u.display_name || "—")}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.email")}</span><span class="v">${esc(u.email || "—")}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.role")}</span><span class="v">${u.is_admin ? t("usr.admin.label") : t("usr.role.user")}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.status")}</span><span class="v">${disabled ? t("usr.status.disabled", { at: esc(fmtAt(u.disabled_at)) }) : t("usr.status.enabled")}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.created")}</span><span class="v">${esc(fmtAt(u.created_at))}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.tokens")}</span><span class="v">${t("usr.tokens.count", { n: esc(state.tokens.length) })}</span></div>
       <div class="actions-row">
-        <button class="lt-btn primary sm" id="btn-edit">✎ 编辑</button>
-        <button class="lt-btn sm" id="btn-reset">重置令牌</button>
-        <button class="lt-btn sm ${disabled ? "" : "danger-ghost"}" id="btn-disable">${disabled ? "启用" : "禁用"}</button>
-        <a class="lt-btn sm link" href="/api/users/${enc}/export?format=md" target="_blank">导出 MD</a>
+        <button class="lt-btn primary sm" id="btn-edit">✎ ${t("usr.btn.edit")}</button>
+        <button class="lt-btn sm" id="btn-reset">${t("usr.btn.reset")}</button>
+        <button class="lt-btn sm ${disabled ? "" : "danger-ghost"}" id="btn-disable">${disabled ? t("usr.btn.enable") : t("usr.btn.disable")}</button>
+        <a class="lt-btn sm link" href="/api/users/${enc}/export?format=md" target="_blank">${t("usr.btn.export.md")}</a>
         <a class="lt-btn sm link" href="/api/users/${enc}/export?format=jsonl" target="_blank">JSONL</a>
       </div>
       <div class="actions-row">
-        <span class="text-body-3">危险区：</span>
-        <button class="lt-btn sm danger" id="btn-delete">删除用户</button>
-        <button class="lt-btn sm danger" id="btn-purge">抹除全部数据（GDPR）</button>
+        <span class="text-body-3">${t("usr.danger.label")}</span>
+        <button class="lt-btn sm danger" id="btn-delete">${t("usr.btn.delete")}</button>
+        <button class="lt-btn sm danger" id="btn-purge">${t("usr.btn.purge")}</button>
       </div>
     </div>
   </div>
 </div>
 <div class="lt-card">
-  <div class="lt-card-head"><span>令牌族（${state.tokens.length} 枚）</span></div>
+  <div class="lt-card-head"><span>${t("usr.tokens.title", { n: esc(state.tokens.length) })}</span></div>
   <div class="lt-card-body p0">${state.tokens.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>ID</th><th>标签</th><th>签发</th><th>到期</th><th style="text-align:right">操作</th></tr></thead>
-      <tbody>${state.tokens.map((t) => `
+      <thead><tr><th>ID</th><th>${t("usr.tokens.h.label")}</th><th>${t("usr.tokens.h.issued")}</th><th>${t("usr.tokens.h.expires")}</th><th style="text-align:right">${t("usr.tokens.h.op")}</th></tr></thead>
+      <tbody>${state.tokens.map((tk) => `
         <tr>
-          <td><code>#${t.id}</code></td>
-          <td>${esc(t.label)}</td>
-          <td class="text-body-3">${esc(fmtAt(t.created_at))}</td>
-          <td class="text-body-3">${t.expires_at ? esc(fmtAt(t.expires_at)) : "永久"}</td>
-          <td style="text-align:right"><button class="lt-btn sm danger-ghost" data-tk="${t.id}">吊销</button></td>
+          <td><code>#${tk.id}</code></td>
+          <td>${esc(tk.label)}</td>
+          <td class="text-body-3">${esc(fmtAt(tk.created_at))}</td>
+          <td class="text-body-3">${tk.expires_at ? esc(fmtAt(tk.expires_at)) : t("usr.tokens.forever")}</td>
+          <td style="text-align:right"><button class="lt-btn sm danger-ghost" data-tk="${tk.id}">${t("usr.tokens.revoke")}</button></td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : `<div class="lt-empty">无令牌（认证不可用——重置令牌可再签发）</div>`}
+    : `<div class="lt-empty">${t("usr.tokens.empty")}</div>`}
   </div>
 </div>`;
 
   $("btn-back").onclick = () => { location.href = "/app/users"; };
   $("btn-edit").onclick = () => {
     modalForm({
-      title: `编辑用户：${u.username}`, icon: "✎", okText: "保 存",
+      title: t("usr.edit.title", { user: esc(u.username) }), icon: "✎", okText: t("common.save"),
       fields: [
-        { name: "display_name", label: "姓名", value: u.display_name ?? "", placeholder: "人读档案（可选）" },
-        { name: "email", label: "邮箱", value: u.email ?? "", placeholder: "name@example.com（可选）" },
-        { name: "is_admin", label: "全局超管（旁路 scope ACL）", type: "checkbox", value: u.is_admin, span: 2 },
+        { name: "display_name", label: t("usr.k.displayname"), value: u.display_name ?? "", placeholder: t("usr.ph.displayname2") },
+        { name: "email", label: t("usr.k.email"), value: u.email ?? "", placeholder: t("usr.ph.email") },
+        { name: "is_admin", label: t("usr.admin.label"), type: "checkbox", value: u.is_admin, span: 2 },
       ],
       onSubmit: async (v, h) => {
         // is_admin 必填（wire 契约）恒带现值；档案字段仅在变化时携带
@@ -109,7 +110,7 @@ function render() {
           await api(`/api/users/${encodeURIComponent(u.username)}`, {
             method: "PATCH", body: JSON.stringify(body),
           });
-          message("用户已保存");
+          message(t("usr.edit.done"));
           h.close();
           await reload();
         } catch (e) { h.setError(e.message); }
@@ -118,26 +119,26 @@ function render() {
   };
   $("btn-reset").onclick = async (ev) => {
     if (!(await confirmAction({
-      title: "重置令牌确认",
-      body: `${u.username} 的全部既有令牌将立即失效（多令牌一并重置），新令牌随即签发。`,
-      danger: true, okText: "重 置",
+      title: t("usr.reset.title"),
+      body: t("usr.reset.body", { user: esc(u.username) }),
+      danger: true, okText: t("usr.reset.ok"),
     }))) return;
     const restore = busy(ev.target);
     await guard(async () => {
       const r = await api(`/api/users/${enc}/reset-token`, { method: "POST" });
-      showSecret(`用户 ${r.username} 的新令牌`, r.token);
+      showSecret(t("usr.reset.secret", { user: esc(r.username) }), r.token);
       await reload();
     });
     restore();
   };
   $("btn-disable").onclick = async (ev) => {
     if (!disabled && !(await confirmAction({
-      title: "禁用确认", body: `${u.username} 将立即认证失效（软禁用，可再启用）。`, danger: true, okText: "禁 用",
+      title: t("usr.disable.title"), body: t("usr.disable.body", { user: esc(u.username) }), danger: true, okText: t("usr.ok.disable"),
     }))) return;
     const restore = busy(ev.target);
     await guard(async () => {
       await api(`/api/users/${enc}/${disabled ? "enable" : "disable"}`, { method: "POST" });
-      message(disabled ? "已启用" : "已禁用");
+      message(disabled ? t("usr.done.enabled") : t("usr.done.disabled"));
       await reload();
     });
     restore();
@@ -149,7 +150,7 @@ function render() {
       const restore = busy(b);
       await guard(async () => {
         await api(`/api/users/${enc}/tokens/${b.dataset.tk}`, { method: "DELETE" });
-        message("令牌已吊销");
+        message(t("usr.tokens.revoked"));
         await reload();
       });
       restore();
@@ -159,13 +160,13 @@ function render() {
 
 async function runDanger(kind) {
   const conf = kind === "delete"
-    ? { title: "删除用户确认", body: `删除账号 ${username}（含令牌族）？记忆与底账数据保留（孤儿归 default 域）。`, danger: true, okText: "删 除" }
-    : { title: "抹除全部数据确认", body: `GDPR 分层抹除 ${username} 的记忆 / 底账 / 图谱 / 索引全部数据（不可恢复）！账号一并移除。`, danger: true, okText: "抹 除" };
+    ? { title: t("usr.del.title"), body: t("usr.del.body", { user: esc(username) }), danger: true, okText: t("usr.del.ok") }
+    : { title: t("usr.purge.title"), body: t("usr.purge.body", { user: esc(username) }), danger: true, okText: t("usr.purge.ok") };
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
     if (kind === "delete") await api(`/api/users/${encodeURIComponent(username)}`, { method: "DELETE" });
     else await api(`/api/users/${encodeURIComponent(username)}/purge`, { method: "POST" });
-    message(kind === "delete" ? "用户已删除" : "数据已抹除");
+    message(kind === "delete" ? t("usr.del.done") : t("usr.purge.done"));
     location.href = "/app/users";
   });
 }
