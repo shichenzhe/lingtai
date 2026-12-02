@@ -432,8 +432,9 @@ keep = 24
 #                                 #   （transcript_search 恒空——既有检索
 #                                 #   行为零漂移）；true 时段通道就绪。
 # session_weight = 0.5            # 会话级重排权重 w（starwingMem 部署值
-#                                 #   起步，消融定去留）；0 = 关；负/NaN
-#                                 #   钳 0。
+#                                 #   起步）；0 = 关；负/NaN 钳 0。
+#                                 #   消融已判负（QA −0.38pp，testing.md
+#                                 #   §3.2）——最优位形显式配 0。
 # transcript_top_k = 20           # 通道独立召回窗（transcript_hits 独立
 #                                 #   top_k，不与 memory 通道共享 limit）；
 #                                 #   0 钳 1。

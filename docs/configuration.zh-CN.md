@@ -319,11 +319,11 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.rerank_context` | `plain` | 精排文本上下文：`plain`（嵌入文本：title + body）/ `meta`（追加 `\n[YYYY-MM-DD] tags: …`——日期是 `lt:t:` 指针回溯的事件时间而非行回写时间；无指针 → 无日期段、不回退行时间）；未知值解析即拒 |
 | `search.mmr_lambda` | 0.0 | MMR 多样性重排 λ：0 = 关（缺省）；>0 时对 `min(200, limit×4)` 加权窗做 MMR 选择出 limit 条（跨主题的第二主题不再被同簇挤出）。值域 [0,1]——1 = 纯语义相关序 cos 降序；<0/>1/NaN 启动报错 |
 | `search.transcript_enabled` | false | transcript 检索通道总开关（M91）：false = 通道、`/api/search` 与 `mem_search` 的 additive `transcript_hits` 块、四机制整体缺席（零漂移）；true = 段混合通道就绪（BM25+向量通道内 RRF + 会话级两级重排 + token 预算尾裁）。通道机制：architecture.zh-CN.md §6.6 |
-| `search.session_weight` | 0.5 | transcript 通道内的会话级两级重排权重 w——段分再加 `w/(60 + 会话排名)`（会话得分 = 会话内前 min(5, 段数) 融合分之和）；0 = 关；负/NaN 钳 0 |
+| `search.session_weight` | 0.5 | transcript 通道内的会话级两级重排权重 w——段分再加 `w/(60 + 会话排名)`（会话得分 = 会话内前 min(5, 段数) 融合分之和）；0 = 关；负/NaN 钳 0。**消融读数（testing.md §3.2）：0.5 对 QA 为 −0.38pp 判负——要落在最优位形（机制全关）显式配 0** |
 | `search.transcript_top_k` | 20 | transcript 通道自有召回/返回窗——`transcript_hits` 不与 memory 通道共享 `limit`；0 钳 1；窗仍受 200 上限钳制 |
 | `search.transcript_budget_tokens` | 16000 | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁（首段保底；裁剪先丢邻段） |
 | `search.adjacent_w` | 0 | 邻段扩展窗（M91 T5）：入选每段随附同会话 ±w 邻段（`adjacent` 键——不占 top_k 名额）；0 = 关（键恒缺席） |
-| `search.transcript_render` | `full` | transcript snippet 渲染模式（M91 T8c）：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益（R-M91-15）；未知值解析即拒 |
+| `search.transcript_render` | `full` | transcript snippet 渲染模式（M91 T8c）：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益（R-M91-15）；未知值解析即拒。**消融读数：full 对 QA 为 −0.92pp 判负——QA 最优位形配 `plain`（full 的保留立场是渲染零漂移，非检索增益）** |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点——≤0/NaN/inf 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
 
