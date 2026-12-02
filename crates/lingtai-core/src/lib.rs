@@ -867,20 +867,6 @@ impl Lingtai {
         self.ledger_svc().capture_transcript_timed(t, at).await
     }
 
-    /// （M91 T6，R-M91-4）段入索引：embed content →
-    /// [`StoreBackend::transcript_upsert_vec`] + [`TranscriptIndexer::add`]。
-    /// [`TranscriptIndexer::indexable`] 守卫（R-M91-3/7）内置——非可索引段
-    /// （untrusted / docs 键域 `-p` 分量）向量与文档**双跳过**（隔离的是
-    /// 检索召回：段向量行同样会被 `transcript_knn` 召回，不能只挡文档）。
-    /// embedder 缺席 = 向量路空转（`Ok(())`——纯 BM25 降级，降级铁则）；
-    /// 嵌入/向量写失败上抛 `Err`（调用方 capture 路径 warn 降级）；tantivy
-    /// 段文档写入失败仅 warn（[`Self::sync_index`] 同款——索引是可重建
-    /// 缓存），pg_search 形态（`bm25_native`）整段跳过（内存占位索引，
-    /// 段检索走引擎内置通道）。
-    pub async fn index_transcript(&self, t: &TranscriptRecord) -> anyhow::Result<()> {
-        self.ledger_svc().index_transcript(t).await
-    }
-
     /// （M91 T6，R-M91-4）段出索引：删段向量行
     /// ([`StoreBackend::transcript_delete_vec`]) + 删 tantivy 段文档
     /// ([`TranscriptIndexer::delete`])。三个清理联动点的公共原语：capture
@@ -4443,7 +4429,8 @@ mod hybrid_tests {
     // ---- M91 T3：transcript_search 通道（开关门 / owner 隔离 / 预算尾裁） ----
 
     /// M91 T3 测试 helper：落一段 transcripts 行并进段索引（生产写入联动
-    /// 在 T6 `index_transcript` 收口，此处手动等价——行落账 + t_index.add）。
+    /// 在 lingtai-memory `LedgerService::index_transcript` 收口，此处手动
+    /// 等价——行落账 + t_index.add）。
     async fn ingest_one_segment(
         lt: &Lingtai,
         owner: &str,
@@ -4886,7 +4873,8 @@ mod hybrid_tests {
         assert_eq!(hits[0].id, up2.record.id);
     }
 
-    /// 索引守卫的向量面（R-M91-3/7 写入收口在 [`Lingtai::index_transcript`]）：
+    /// 索引守卫的向量面（R-M91-3/7 写入收口在
+    /// [`lingtai_memory::LedgerService::index_transcript`]）：
     /// untrusted 段与 docs 键域段（`-p` 分量）经 capture 落库但**向量行与
     /// 段文档双跳过**（隔离的是检索召回——段向量行同样会被
     /// `transcript_knn` 召回，不能只挡文档）。

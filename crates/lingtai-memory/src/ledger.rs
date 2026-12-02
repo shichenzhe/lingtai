@@ -143,8 +143,7 @@ impl<'a> LedgerService<'a> {
     ) -> Result<TranscriptUpsert> {
         if t.owner.trim().is_empty() {
             return Err(CoreError::Invalid(
-                "transcript owner must not be empty; fill it from identity resolution (R-M18-1)"
-                    .into(),
+                "transcript owner must not be empty; fill it from identity resolution".into(),
             )
             .into());
         }
@@ -172,7 +171,7 @@ impl<'a> LedgerService<'a> {
                     machine = %old.machine,
                     session = %old.session_id,
                     invalidated = n,
-                    "capture: transcript rewritten; session memories soft-invalidated (M14)"
+                    "capture: transcript rewritten; session memories soft-invalidated"
                 );
             }
         }
