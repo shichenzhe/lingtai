@@ -37,8 +37,14 @@ tempfile.workspace = true
 # M50 Task 8：login 子命令的密码隐藏读（TTY 无回显；非交互走
 # LINGTAI_PASSWORD env，密码绝不进 argv）
 rpassword = "7"
+# M97：CLI 输出双语字典（locales/cli.yml 编译期嵌入；--lang/LT_LANG →
+# 缺省 zh=现状零漂移，薄封装见 src/cli/i18n.rs——进程级单语言走
+# set_locale + ct 显式 locale 双保险）
+rust-i18n = "4"
 
 [dev-dependencies]
+# M97：cli.yml 键集守卫测试（每键 zh/en 双字段——结构性防漏译）
+serde_yaml = "0.9"
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
 # M35 devpipeline：convert_devlog example 的脱敏正则组（example/test 专用，

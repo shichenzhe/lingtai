@@ -1,0 +1,253 @@
+# M97 CLI 侧输出双语字典（rust-i18n `_version: 2`：每键 zh/en 并列）。
+# **zh = 现状文案逐字**——缺省（zh）路径字节级零漂移的字典面保证
+# （现状事实修正：CLI prose 以中文为主，spec §1「纯英文」记载有误；
+# eval stderr 进度行等英文现状面不键化，见 src/cli/i18n.rs 模块头）。
+# en = 新英译（术语基线：记忆→memory、交接单→handoff、会话→session、
+# 审核→review、嵌入→embedding）。
+# 带插值的条目用 %{name} 占位（ctf 手动替换——rust-i18n t! 具名参数需
+# 编译期字面量，动态 vars 在封装层收口）。
+_version: 2
+
+# ---- formatter ----
+fmt.no_data:
+  zh: '没有数据'
+  en: 'no data'
+
+# ---- doctor（表头 + 后端/鉴权显示行 + 检查详情）----
+doctor.h.item:
+  zh: '检查项'
+  en: 'Check'
+doctor.h.result:
+  zh: '结果'
+  en: 'Result'
+doctor.h.detail:
+  zh: '详情'
+  en: 'Detail'
+doctor.storage:
+  zh: '存储后端: %{v}'
+  en: 'Storage backend: %{v}'
+doctor.storage_unknown:
+  zh: '未知（服务端未上报）'
+  en: 'unknown (server did not report)'
+doctor.auth.label:
+  zh: '鉴权: %{d}'
+  en: 'Auth: %{d}'
+doctor.auth.on_rejected:
+  zh: '服务端鉴权开启，但所配 token 被拒（token 错误或已轮换）'
+  en: 'server auth is on, but the configured token was rejected (wrong or rotated token)'
+doctor.auth.on_no_token:
+  zh: '服务端鉴权开启，本机未配置 token——设置 LINGTAI_TOKEN 环境变量 或 ~/.lingtai/config.toml 的 [client] auth_token'
+  en: 'server auth is on and no local token is configured — set the LINGTAI_TOKEN env var or [client] auth_token in ~/.lingtai/config.toml'
+doctor.auth.carried:
+  zh: '已携带 token（服务端鉴权开启或关闭均可通过）'
+  en: 'token carried (passes whether server auth is on or off)'
+doctor.auth.off:
+  zh: '关闭（服务端未要求凭证）'
+  en: 'off (server did not require credentials)'
+doctor.auth.unknown_status:
+  zh: '未知（REST 探测返回 HTTP %{s}——非 401/2xx，无法判定鉴权状态；详情行见该状态的实际响应）'
+  en: 'unknown (REST probe returned HTTP %{s} — neither 401 nor 2xx, auth state undetermined; see the detail row for the actual response)'
+doctor.auth.unknown_no_resp:
+  zh: '未知（REST 探测未获得响应）'
+  en: 'unknown (REST probe got no response)'
+doctor.rest_ok:
+  zh: '%{ms}ms 内响应'
+  en: 'responded in %{ms}ms'
+doctor.unreachable:
+  zh: '无法访问: %{e}'
+  en: 'unreachable: %{e}'
+doctor.client_build_fail:
+  zh: '构造 HTTP 客户端失败: %{e}'
+  en: 'failed to build HTTP client: %{e}'
+doctor.mcp_handshake_fail:
+  zh: '握手失败: %{e}'
+  en: 'handshake failed: %{e}'
+doctor.mcp_ok_detail:
+  zh: 'serverInfo 含 lingtai'
+  en: 'serverInfo contains lingtai'
+doctor.read_body_fail:
+  zh: '读取响应体失败: %{e}'
+  en: 'failed to read response body: %{e}'
+doctor.timeout_hint:
+  zh: '（请求超时）'
+  en: ' (request timed out)'
+
+# ---- config ----
+config.set_done:
+  zh: '已设置 client.%{key} = %{value}'
+  en: 'Set client.%{key} = %{value}'
+
+# ---- pull ----
+pull.done:
+  zh: 'pull：%{n} 条共享记忆 → %{path}'
+  en: 'pull: %{n} shared memories → %{path}'
+
+# ---- embed ----
+embed.done:
+  zh: '嵌入回填完成：新增 %{n} 条向量，失败 %{m} 条'
+  en: 'embed backfill done: %{n} vectors added, %{m} failed'
+
+# ---- ingest ----
+ingest.summary:
+  zh: '导入%{dry}完成：agent %{agent} | 会话 %{sessions} | 段 %{segments} | 请求 %{requests} | 跳过文件 %{skipped} | 时间 %{first} .. %{last} | redacted: %{red}'
+  en: 'import%{dry} done: agent %{agent} | sessions %{sessions} | segments %{segments} | requests %{requests} | skipped files %{skipped} | time %{first} .. %{last} | redacted: %{red}'
+ingest.dry:
+  zh: '（dry-run）'
+  en: ' (dry-run)'
+ingest.images:
+  zh: '，图片描述 %{done}/失败 %{fail}'
+  en: ', images described %{done}/failed %{fail}'
+
+# ---- import（他牌记忆导入）----
+import.skip_file:
+  zh: '%{rel}：跳过（%{why}）'
+  en: '%{rel}: skipped (%{why})'
+import.file_count:
+  zh: '%{rel}：%{n} 条%{note}'
+  en: '%{rel}: %{n} items%{note}'
+import.note.limit:
+  zh: '%{n} 条超 limit 截断'
+  en: '%{n} truncated over limit'
+import.note.rejected:
+  zh: '%{n} 条被服务端校验拒'
+  en: '%{n} rejected by server validation'
+import.note.wrap:
+  zh: '（%{notes}）'
+  en: ' (%{notes})'
+import.note.joiner:
+  zh: '，'
+  en: ', '
+import.dry_done:
+  zh: '导入（dry-run）完成：文件 %{files} | 条目 %{entries} | 窗内 %{win} | skipped %{skipped} | 解析失败文件 %{failed}——零网络，未入库'
+  en: 'import (dry-run) done: files %{files} | entries %{entries} | in-window %{win} | skipped %{skipped} | unparsable files %{failed} — zero network, nothing stored'
+import.done:
+  zh: '导入完成：文件 %{files} | 条目 %{entries} | imported %{imported} | updated %{updated} | unchanged %{unchanged} | skipped %{skipped} | 解析失败文件 %{failed}'
+  en: 'import done: files %{files} | entries %{entries} | imported %{imported} | updated %{updated} | unchanged %{unchanged} | skipped %{skipped} | unparsable files %{failed}'
+import.why.mtime:
+  zh: '读 mtime 失败：%{e}'
+  en: 'failed to read mtime: %{e}'
+import.why.parse:
+  zh: '解析失败：%{e}'
+  en: 'parse failed: %{e}'
+
+# ---- install / uninstall ----
+install.removed:
+  zh: '已移除 %{label} 接入:'
+  en: 'Removed %{label} integration:'
+install.added:
+  zh: '已接入 %{label}:'
+  en: 'Integrated %{label}:'
+install.nothing:
+  zh: '（无已安装内容，幂等无操作）'
+  en: '(nothing installed, idempotent no-op)'
+install.next:
+  zh: '下一步:'
+  en: 'Next steps:'
+install.restart_hint:
+  zh: '  重启客户端生效；lingtai doctor 验证服务端连通。'
+  en: '  Restart the client to take effect; verify server connectivity with lingtai doctor.'
+install.config_hint:
+  zh: '  若尚未配置服务端地址: lingtai config init && lingtai config set server_url <serve 地址>'
+  en: '  If the server address is not configured yet: lingtai config init && lingtai config set server_url <serve address>'
+install.line.mcp_toml:
+  zh: '  ✓ MCP 注册 → %{path} ([mcp_servers.lingtai], stdio: lingtai local)'
+  en: '  ✓ MCP registered → %{path} ([mcp_servers.lingtai], stdio: lingtai local)'
+install.line.mcp_json:
+  zh: '  ✓ MCP 注册 → %{path} (mcpServers.lingtai, stdio: lingtai local)'
+  en: '  ✓ MCP registered → %{path} (mcpServers.lingtai, stdio: lingtai local)'
+install.line.mcp_oc:
+  zh: '  ✓ MCP 注册 → %{path} (mcp.servers.lingtai, local: lingtai local)'
+  en: '  ✓ MCP registered → %{path} (mcp.servers.lingtai, local: lingtai local)'
+install.line.hooks_scripts:
+  zh: '  ✓ Hooks 脚本 → %{path}'
+  en: '  ✓ Hooks scripts → %{path}'
+install.line.hooks_cfg:
+  zh: '  ✓ Hooks 配置 → %{path} (SessionStart / SessionEnd / PreCompact merge)'
+  en: '  ✓ Hooks config → %{path} (SessionStart / SessionEnd / PreCompact merge)'
+install.line.memspec:
+  zh: '  ✓ 记忆规范 → %{path} (marker 段)'
+  en: '  ✓ Memory spec → %{path} (marker section)'
+install.line.mcp_unreg_json:
+  zh: '  − MCP 注销 ← %{path} (%{keys}.lingtai)'
+  en: '  − MCP unregistered ← %{path} (%{keys}.lingtai)'
+install.line.mcp_unreg_toml:
+  zh: '  − MCP 注销 ← %{path} ([mcp_servers.lingtai])'
+  en: '  − MCP unregistered ← %{path} ([mcp_servers.lingtai])'
+install.line.hooks_unreg:
+  zh: '  − Hooks 配置 ← %{path} (三事件中我们的条目已过滤)'
+  en: '  − Hooks config ← %{path} (our entries filtered out of the three events)'
+install.line.memspec_unreg:
+  zh: '  − 记忆规范段 ← %{path} (marker 段已删除)'
+  en: '  − Memory spec section ← %{path} (marker section removed)'
+install.line.hooks_dir_unreg:
+  zh: '  − Hooks 脚本目录 ← %{path}'
+  en: '  − Hooks scripts dir ← %{path}'
+
+# ---- gen ----
+gen.truncation:
+  zh: '警告：%{kinds} 列表命中 %{limit} 条拉取上限，结果可能截断（服务端条目多于上限时未全量拉取）'
+  en: 'warning: %{kinds} list hit the %{limit}-item fetch limit, results may be truncated (server holds more items than the limit; not all fetched)'
+gen.truncation_joiner:
+  zh: ' 与 '
+  en: ' and '
+gen.l0_unavailable:
+  zh: '提示：L0 会话摘要不可用（%{e}），本次生成不含该段'
+  en: 'note: L0 session digest unavailable (%{e}); this run omits that section'
+gen.project_unavailable:
+  zh: '提示：项目共享段不可用（%{e}），本次生成不含该段'
+  en: 'note: project shared section unavailable (%{e}); this run omits that section'
+gen.handoff_unavailable:
+  zh: '提示：交接单段不可用（%{e}），本次生成不含该段'
+  en: 'note: handoff section unavailable (%{e}); this run omits that section'
+gen.generated:
+  zh: '已生成 %{path}（%{n} 条 active 记忆）'
+  en: 'Generated %{path} (%{n} active memories)'
+gen.cursor_done:
+  zh: '共生成 %{n} 个规则文件（scope: %{scope}）'
+  en: 'Generated %{n} rule files (scope: %{scope})'
+gen.finetune_done:
+  zh: '已生成 %{path}（%{pairs} 行训练对，%{n} 条 active 记忆%{note}）'
+  en: 'Generated %{path} (%{pairs} training pairs, %{n} active memories%{note})'
+gen.finetune_limit_note:
+  zh: '（--limit 截断，库内共 %{n} 条）'
+  en: ' (--limit truncated; %{n} in store)'
+gen.skill_done:
+  zh: '共生成 %{n} 个 skill（scope: %{scope}）'
+  en: 'Generated %{n} skills (scope: %{scope})'
+gen.ft_mem_fail:
+  zh: '提示：记忆 %{id} 查询生成失败（%{e}），跳过'
+  en: 'note: query generation failed for memory %{id} (%{e}); skipped'
+gen.ft_parse_fail:
+  zh: '提示：记忆 %{id} 生成结果非 JSON 数组（%{e}），跳过'
+  en: 'note: result for memory %{id} is not a JSON array (%{e}); skipped'
+gen.ft_search_fail:
+  zh: '提示：查询 %{q} 检索失败（%{e}），跳过'
+  en: 'note: search failed for query %{q} (%{e}); skipped'
+gen.ft_progress:
+  zh: 'finetune-data：%{i}/%{n} 记忆已处理'
+  en: 'finetune-data: %{i}/%{n} memories processed'
+gen.ft_skip_summary:
+  zh: '提示：跳过 LLM 失败 %{a} 条 / 检索失败 %{b} 条'
+  en: 'note: skipped %{a} LLM failures / %{b} search failures'
+gen.handoff_detail_fail:
+  zh: '提示：交接单 %{id} 详情不可用（%{e}），本单省略'
+  en: 'note: handoff %{id} details unavailable (%{e}); omitted'
+
+# ---- watch ----
+watch.banner:
+  zh: 'watch：%{dir} ↔ %{base}（scope %{scope}；push 防抖 %{debounce}ms，pull 间隔 %{pull}s；ctrl-c 退出）（共享缓存：%{shared}）'
+  en: 'watch: %{dir} ↔ %{base} (scope %{scope}; push debounce %{debounce}ms, pull interval %{pull}s; ctrl-c to exit) (shared cache: %{shared})'
+watch.shared_on:
+  zh: '开'
+  en: 'on'
+watch.shared_off:
+  zh: '关'
+  en: 'off'
+
+# ---- eval（stdout 报告行；stderr 进度/诊断英文现状面不键化）----
+eval.note_no_vectors:
+  zh: '# 注意：embedding 态但向量行数为 0——嵌入端点可能未生效，改写子集读数无混合增益意义'
+  en: '# note: embedding mode with 0 vector rows — the embedding endpoint may not be effective; rewritten-subset readings carry no hybrid-gain meaning'
+eval.note_skipped:
+  zh: '# 注意：%{n} 条查询被跳过（HTTP 400 查询语法类，不进指标分母；见 stderr 汇总行与 dataset.skipped_queries）'
+  en: '# note: %{n} queries skipped (HTTP 400 query-syntax class; excluded from metric denominators; see the stderr summary line and dataset.skipped_queries)'

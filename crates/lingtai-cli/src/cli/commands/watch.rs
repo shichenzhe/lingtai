@@ -22,6 +22,8 @@ use anyhow::{Context, Result, bail};
 use lingtai_mcp::MemoryDto;
 use serde::Deserialize;
 
+use crate::cli::i18n::{ct, ctf};
+
 /// push/pull 单请求整体超时。
 pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// pull 列表拉取上限（与 gen 的 LIST_LIMIT 同口径）。
@@ -593,10 +595,25 @@ pub fn execute(
         })
     };
     println!(
-        "watch：{} ↔ {}（scope {scope}；push 防抖 {debounce_ms}ms，pull 间隔 {pull_secs}s；ctrl-c 退出）（共享缓存：{}）",
-        dir.display(),
-        base,
-        if shared.is_some() { "开" } else { "关" }
+        "{}",
+        ctf(
+            "watch.banner",
+            &[
+                ("dir", &dir.display().to_string()),
+                ("base", base.as_str()),
+                ("scope", &scope),
+                ("debounce", &debounce_ms.to_string()),
+                ("pull", &pull_secs.to_string()),
+                (
+                    "shared",
+                    &if shared.is_some() {
+                        ct("watch.shared_on")
+                    } else {
+                        ct("watch.shared_off")
+                    }
+                ),
+            ],
+        )
     );
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_daemon_with(

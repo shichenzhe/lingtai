@@ -15,8 +15,16 @@ mod cli;
 mod config;
 mod output;
 
+// M97：rust-i18n `t!` 宏展开引用 crate 根的 `_rust_i18n_t`/
+// `_rust_i18n_try_translate`，而两者由 `i18n!` 生成于 cli::i18n——
+// 根部再导出闭环（serve lib.rs 同款 glue；二进制 crate 根 = 本文件）。
+pub(crate) use cli::i18n::{_rust_i18n_t, _rust_i18n_try_translate};
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // M97：输出语言一次解析（--lang 优先于 LT_LANG；分发子命令前）
+    cli::i18n::init_lang(cli.lang);
 
     let level: tracing::Level = cli.log_level.clone().into();
     // 日志统一输出到 stderr：stdout 是命令数据通道（表格 / CSV / JSON / ULID /

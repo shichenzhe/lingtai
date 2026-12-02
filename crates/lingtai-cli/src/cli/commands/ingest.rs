@@ -21,6 +21,7 @@ use lingtai_ingest::extract::{
     IngestSegment, IngestStats, Redactor, machine_name, segment_session,
 };
 
+use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::{resolve_client, resolve_vision};
 
 /// 单请求整体超时（与 watch 同额；transcript 单段 ≤24k chars，够用）。
@@ -108,23 +109,33 @@ pub fn execute(
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
-    let mut summary = format!(
-        "导入{}完成：agent {} | 会话 {} | 段 {} | 请求 {} | 跳过文件 {} | 时间 {} .. {} | redacted: {}",
-        if dry_run { "（dry-run）" } else { "" },
-        agent,
-        rep.sessions,
-        rep.segments,
-        rep.requests,
-        rep.skipped_files,
-        rep.at_first.as_deref().unwrap_or("-"),
-        rep.at_last.as_deref().unwrap_or("-"),
-        red.join(" ")
+    let dry = if dry_run {
+        ct("ingest.dry")
+    } else {
+        String::new()
+    };
+    let mut summary = ctf(
+        "ingest.summary",
+        &[
+            ("dry", &dry),
+            ("agent", &agent),
+            ("sessions", &rep.sessions.to_string()),
+            ("segments", &rep.segments.to_string()),
+            ("requests", &rep.requests.to_string()),
+            ("skipped", &rep.skipped_files.to_string()),
+            ("first", rep.at_first.as_deref().unwrap_or("-")),
+            ("last", rep.at_last.as_deref().unwrap_or("-")),
+            ("red", &red.join(" ")),
+        ],
     );
     // M82：图片描述计数仅非零时拼入（未配置 vision 的既有输出逐字节不变）
     if rep.images_described > 0 || rep.images_failed > 0 {
-        summary.push_str(&format!(
-            ", 图片描述 {}/失败 {}",
-            rep.images_described, rep.images_failed
+        summary.push_str(&ctf(
+            "ingest.images",
+            &[
+                ("done", &rep.images_described.to_string()),
+                ("fail", &rep.images_failed.to_string()),
+            ],
         ));
     }
     println!("{summary}");

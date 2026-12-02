@@ -46,6 +46,7 @@ use anyhow::{Context, Result, bail};
 use lingtai_mcp::{MemoryDto, render_skill_md};
 
 use crate::cli::args::GenTarget;
+use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::resolve_client;
 
 /// agents-md 缺省输出文件（cwd 下）。
@@ -173,9 +174,12 @@ fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<Stri
     if hit.is_empty() {
         return None;
     }
-    Some(format!(
-        "警告：{} 列表命中 {LIST_LIMIT} 条拉取上限，结果可能截断（服务端条目多于上限时未全量拉取）",
-        hit.join(" 与 ")
+    Some(ctf(
+        "gen.truncation",
+        &[
+            ("kinds", &hit.join(&ct("gen.truncation_joiner"))),
+            ("limit", &LIST_LIMIT.to_string()),
+        ],
     ))
 }
 
@@ -238,7 +242,7 @@ pub(crate) async fn run(
             let l0 = match fetch_l0(&http, base).await {
                 Ok(l) => Some(l),
                 Err(e) => {
-                    eprintln!("提示：L0 会话摘要不可用（{e:#}），本次生成不含该段");
+                    eprintln!("{}", ctf("gen.l0_unavailable", &[("e", &format!("{e:#}"))]));
                     None
                 }
             };
@@ -247,7 +251,10 @@ pub(crate) async fn run(
             let project = match fetch_project_shared(&http, base, project).await {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("提示：项目共享段不可用（{e:#}），本次生成不含该段");
+                    eprintln!(
+                        "{}",
+                        ctf("gen.project_unavailable", &[("e", &format!("{e:#}"))])
+                    );
                     None
                 }
             };
@@ -259,7 +266,10 @@ pub(crate) async fn run(
             {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!("提示：交接单段不可用（{e:#}），本次生成不含该段");
+                    eprintln!(
+                        "{}",
+                        ctf("gen.handoff_unavailable", &[("e", &format!("{e:#}"))])
+                    );
                     Vec::new()
                 }
             };
@@ -287,7 +297,16 @@ pub(crate) async fn run(
                 _ => std::fs::write(&path, rendered)
                     .with_context(|| format!("写 {} 失败", path.display()))?,
             }
-            println!("已生成 {}（{} 条 active 记忆）", path.display(), total);
+            println!(
+                "{}",
+                ctf(
+                    "gen.generated",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("n", &total.to_string())
+                    ]
+                )
+            );
         }
         GenTarget::CursorRules => {
             // cursor rules 不加 L0（spec §12.9-2）——连请求都不发
@@ -297,9 +316,14 @@ pub(crate) async fn run(
                 println!("{}", p.display());
             }
             println!(
-                "共生成 {} 个规则文件（scope: {}）",
-                paths.len(),
-                scope.unwrap_or("all scopes")
+                "{}",
+                ctf(
+                    "gen.cursor_done",
+                    &[
+                        ("n", &paths.len().to_string()),
+                        ("scope", scope.unwrap_or("all scopes"))
+                    ]
+                )
             );
         }
         GenTarget::FinetuneData => {
@@ -319,15 +343,26 @@ pub(crate) async fn run(
             let n = gen_finetune_data(&http, base, &chat, &memories, finetune, &path).await?;
             let used = memories.len().min(finetune.limit.unwrap_or(usize::MAX));
             println!(
-                "已生成 {}（{} 行训练对，{} 条 active 记忆{}）",
-                path.display(),
-                n,
-                used,
-                if finetune.limit.is_some() {
-                    format!("（--limit 截断，库内共 {} 条）", memories.len())
-                } else {
-                    String::new()
-                }
+                "{}",
+                ctf(
+                    "gen.finetune_done",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("pairs", &n.to_string()),
+                        ("n", &used.to_string()),
+                        (
+                            "note",
+                            &if finetune.limit.is_some() {
+                                ctf(
+                                    "gen.finetune_limit_note",
+                                    &[("n", &memories.len().to_string())],
+                                )
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    ],
+                )
             );
         }
         GenTarget::SkillMd => {
@@ -341,9 +376,14 @@ pub(crate) async fn run(
                 println!("{}", p.display());
             }
             println!(
-                "共生成 {} 个 skill（scope: {}）",
-                paths.len(),
-                scope.unwrap_or("all scopes")
+                "{}",
+                ctf(
+                    "gen.skill_done",
+                    &[
+                        ("n", &paths.len().to_string()),
+                        ("scope", scope.unwrap_or("all scopes"))
+                    ]
+                )
             );
         }
     }
@@ -404,7 +444,13 @@ pub(crate) async fn gen_finetune_data(
         let resp = match chat.complete(system, &user, 512).await {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("提示：记忆 {} 查询生成失败（{e:#}），跳过", m.id);
+                eprintln!(
+                    "{}",
+                    ctf(
+                        "gen.ft_mem_fail",
+                        &[("id", &m.id), ("e", &format!("{e:#}"))]
+                    )
+                );
                 skipped_llm += 1;
                 continue;
             }
@@ -419,7 +465,13 @@ pub(crate) async fn gen_finetune_data(
         let queries: Vec<String> = match serde_json::from_str(trimmed) {
             Ok(q) => q,
             Err(e) => {
-                eprintln!("提示：记忆 {} 生成结果非 JSON 数组（{e}），跳过", m.id);
+                eprintln!(
+                    "{}",
+                    ctf(
+                        "gen.ft_parse_fail",
+                        &[("id", &m.id), ("e", &format!("{e}"))]
+                    )
+                );
                 skipped_llm += 1;
                 continue;
             }
@@ -428,7 +480,13 @@ pub(crate) async fn gen_finetune_data(
             let hits = match search_hits(http, base, &q, opts.negatives).await {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!("提示：查询 {:?} 检索失败（{e:#}），跳过", q);
+                    eprintln!(
+                        "{}",
+                        ctf(
+                            "gen.ft_search_fail",
+                            &[("q", &format!("{q:?}")), ("e", &format!("{e:#}"))]
+                        )
+                    );
                     skipped_search += 1;
                     continue;
                 }
@@ -451,14 +509,26 @@ pub(crate) async fn gen_finetune_data(
                 .to_string(),
             );
         }
-        eprintln!("finetune-data：{}/{} 记忆已处理", idx + 1, total);
+        eprintln!(
+            "{}",
+            ctf(
+                "gen.ft_progress",
+                &[("i", &(idx + 1).to_string()), ("n", &total.to_string())]
+            )
+        );
     }
     let body = lines.join("\n");
     std::fs::write(out, &body).with_context(|| format!("写 {} 失败", out.display()))?;
     if skipped_llm + skipped_search > 0 {
         eprintln!(
-            "提示：跳过 LLM 失败 {} 条 / 检索失败 {} 条",
-            skipped_llm, skipped_search
+            "{}",
+            ctf(
+                "gen.ft_skip_summary",
+                &[
+                    ("a", &skipped_llm.to_string()),
+                    ("b", &skipped_search.to_string())
+                ],
+            )
         );
     }
     Ok(lines.len())
@@ -793,7 +863,13 @@ async fn fetch_handoff_digests(
         let docs = match fetch_handoff_docs(http, base, &row.id).await {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("提示：交接单 {} 详情不可用（{e:#}），本单省略", row.id);
+                eprintln!(
+                    "{}",
+                    ctf(
+                        "gen.handoff_detail_fail",
+                        &[("id", &row.id), ("e", &format!("{e:#}"))]
+                    )
+                );
                 continue;
             }
         };

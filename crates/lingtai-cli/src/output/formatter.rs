@@ -1,10 +1,12 @@
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::cli::i18n::ct;
+
 /// 通用表格输出：按显示宽度对齐（CJK 双宽），空数据显示提示
 pub fn format_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
-        return "没有数据".to_string();
+        return ct("fmt.no_data");
     }
 
     // 每列宽度 = 表头与所有单元格的最大显示宽度

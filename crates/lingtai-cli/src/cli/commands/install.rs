@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::cli::args::InstallTarget;
+use crate::cli::i18n::{ct, ctf};
 
 /// CLI 入口薄壳：解析真实用户主目录与当前可执行文件路径后调编排内核
 /// （home/exe 注入，编排逻辑可测）。
@@ -48,23 +49,21 @@ pub(crate) fn run(
         (InstallTarget::Opencode, true) => uninstall_opencode(home)?,
     };
     if uninstall {
-        println!("已移除 {label} 接入:");
+        println!("{}", ctf("install.removed", &[("label", label)]));
     } else {
-        println!("已接入 {label}:");
+        println!("{}", ctf("install.added", &[("label", label)]));
     }
     if uninstall && lines.is_empty() {
-        println!("（无已安装内容，幂等无操作）");
+        println!("{}", ct("install.nothing"));
     } else {
         for l in &lines {
             println!("{l}");
         }
     }
     if !uninstall {
-        println!("下一步:");
-        println!("  重启客户端生效；lingtai doctor 验证服务端连通。");
-        println!(
-            "  若尚未配置服务端地址: lingtai config init && lingtai config set server_url <serve 地址>"
-        );
+        println!("{}", ct("install.next"));
+        println!("{}", ct("install.restart_hint"));
+        println!("{}", ct("install.config_hint"));
     }
     Ok(())
 }
@@ -189,10 +188,12 @@ fn uninstall_json_mcp_entry(path: &Path, keys: &[&str]) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
     write_json_pretty(path, &v)?;
-    Ok(vec![format!(
-        "  − MCP 注销 ← {} ({}.lingtai)",
-        path.display(),
-        keys.join(".")
+    Ok(vec![ctf(
+        "install.line.mcp_unreg_json",
+        &[
+            ("path", &path.display().to_string()),
+            ("keys", &keys.join(".")),
+        ],
     )])
 }
 
@@ -298,9 +299,9 @@ pub(crate) fn install_codex(home: &Path, exe_path: &Path) -> Result<Vec<String>>
         }
     };
     write_text(&path, &new_text)?;
-    Ok(vec![format!(
-        "  ✓ MCP 注册 → {} ([mcp_servers.lingtai], stdio: lingtai local)",
-        path.display()
+    Ok(vec![ctf(
+        "install.line.mcp_toml",
+        &[("path", &path.display().to_string())],
     )])
 }
 
@@ -315,9 +316,9 @@ pub(crate) fn install_cursor(home: &Path, exe_path: &Path) -> Result<Vec<String>
         "args": ["local"],
     });
     write_json_pretty(&path, &v)?;
-    Ok(vec![format!(
-        "  ✓ MCP 注册 → {} (mcpServers.lingtai, stdio: lingtai local)",
-        path.display()
+    Ok(vec![ctf(
+        "install.line.mcp_json",
+        &[("path", &path.display().to_string())],
     )])
 }
 
@@ -332,9 +333,9 @@ pub(crate) fn install_gemini_cli(home: &Path, exe_path: &Path) -> Result<Vec<Str
         "args": ["local"],
     });
     write_json_pretty(&path, &v)?;
-    Ok(vec![format!(
-        "  ✓ MCP 注册 → {} (mcpServers.lingtai, stdio: lingtai local)",
-        path.display()
+    Ok(vec![ctf(
+        "install.line.mcp_json",
+        &[("path", &path.display().to_string())],
     )])
 }
 
@@ -356,9 +357,9 @@ pub(crate) fn install_opencode(home: &Path, exe_path: &Path) -> Result<Vec<Strin
         "command": [exe_path.display().to_string(), "local"],
     });
     write_json_pretty(&path, &v)?;
-    Ok(vec![format!(
-        "  ✓ MCP 注册 → {} (mcp.servers.lingtai, local: lingtai local)",
-        path.display()
+    Ok(vec![ctf(
+        "install.line.mcp_oc",
+        &[("path", &path.display().to_string())],
     )])
 }
 
@@ -379,9 +380,9 @@ pub(crate) fn uninstall_codex(home: &Path) -> Result<Vec<String>> {
         new_text.pop();
     }
     write_text(&path, &new_text)?;
-    Ok(vec![format!(
-        "  − MCP 注销 ← {} ([mcp_servers.lingtai])",
-        path.display()
+    Ok(vec![ctf(
+        "install.line.mcp_unreg_toml",
+        &[("path", &path.display().to_string())],
     )])
 }
 
@@ -585,7 +586,10 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
                 .with_context(|| format!("设置权限 {} 失败", script_path.display()))?;
         }
-        lines.push(format!("  ✓ Hooks 脚本 → {}", script_path.display()));
+        lines.push(ctf(
+            "install.line.hooks_scripts",
+            &[("path", &script_path.display().to_string())],
+        ));
     }
 
     // 2) ~/.claude.json：注册 mcpServers.lingtai（stdio）。此文件可能是
@@ -598,9 +602,9 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
         "args": ["local"],
     });
     write_json_pretty(&cj_path, &cj)?;
-    lines.push(format!(
-        "  ✓ MCP 注册 → {} (mcpServers.lingtai, stdio: lingtai local)",
-        cj_path.display()
+    lines.push(ctf(
+        "install.line.mcp_json",
+        &[("path", &cj_path.display().to_string())],
     ));
 
     // 3) ~/.claude/settings.json：hooks 三事件 merge——先剥同段内我们的旧
@@ -639,9 +643,9 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
         }
     }
     write_json_pretty(&sj_path, &sj)?;
-    lines.push(format!(
-        "  ✓ Hooks 配置 → {} (SessionStart / SessionEnd / PreCompact merge)",
-        sj_path.display()
+    lines.push(ctf(
+        "install.line.hooks_cfg",
+        &[("path", &sj_path.display().to_string())],
     ));
 
     // 4) ~/.claude/CLAUDE.md：marker 段收敛——含 marker 先清空全部旧段（未
@@ -675,7 +679,10 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
     new_md.push_str(&block);
     new_md.push('\n');
     write_text(&md_path, &new_md)?;
-    lines.push(format!("  ✓ 记忆规范 → {} (marker 段)", md_path.display()));
+    lines.push(ctf(
+        "install.line.memspec",
+        &[("path", &md_path.display().to_string())],
+    ));
 
     Ok(lines)
 }
@@ -728,9 +735,9 @@ fn uninstall_claude_hooks_settings(home: &Path) -> Result<Option<String>> {
         .with_context(|| format!("序列化 {} 失败", path.display()))?;
     out.push('\n');
     write_text(&path, &out)?;
-    Ok(Some(format!(
-        "  − Hooks 配置 ← {} (三事件中我们的条目已过滤)",
-        path.display()
+    Ok(Some(ctf(
+        "install.line.hooks_unreg",
+        &[("path", &path.display().to_string())],
     )))
 }
 
@@ -750,9 +757,9 @@ fn uninstall_claude_md(home: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     write_text(&path, &out)?;
-    Ok(Some(format!(
-        "  − 记忆规范段 ← {} (marker 段已删除)",
-        path.display()
+    Ok(Some(ctf(
+        "install.line.memspec_unreg",
+        &[("path", &path.display().to_string())],
     )))
 }
 
@@ -760,7 +767,10 @@ fn uninstall_claude_md(home: &Path) -> Result<Option<String>> {
 fn uninstall_claude_hooks_dir(home: &Path) -> Result<Option<String>> {
     let dir = claude_hooks_dir(home);
     match fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(Some(format!("  − Hooks 脚本目录 ← {}", dir.display()))),
+        Ok(()) => Ok(Some(ctf(
+            "install.line.hooks_dir_unreg",
+            &[("path", &dir.display().to_string())],
+        ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::Error::new(e).context(format!("删除 {} 失败", dir.display()))),
     }

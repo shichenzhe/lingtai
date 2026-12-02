@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use lingtai_mcp::MemoryDto;
 
+use crate::cli::i18n::ctf;
+
 /// 五类 type 的子目录名，兼作 scope 段保留字（防子 scope 与 type 目录撞名）。
 pub(crate) const TYPE_DIRS: [&str; 5] = ["semantic", "procedural", "episodic", "feedback", "user"];
 /// 文件名保留字（同上防撞）。
@@ -363,7 +365,13 @@ pub fn execute(
     };
     let rt = tokio::runtime::Runtime::new()?;
     let n = rt.block_on(refresh_shared_cache(&client, &base, &root, &meta))?;
-    println!("pull：{n} 条共享记忆 → {}", root.display());
+    println!(
+        "{}",
+        ctf(
+            "pull.done",
+            &[("n", &n.to_string()), ("path", &root.display().to_string())]
+        )
+    );
     Ok(())
 }
 

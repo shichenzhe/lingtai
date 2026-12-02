@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use axum::http::StatusCode;
 
+use crate::cli::i18n::{ct, ctf};
 use crate::output::formatter::format_table;
 
 /// doctor 单项请求的整体超时：TCP 可 accept 但永不响应的「黑洞」地址
@@ -31,11 +32,11 @@ fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
 }
 
 /// 超时错误的补充提示（对齐 starter doctor 的 is_timeout 分支）。
-fn timeout_hint(e: &reqwest::Error) -> &'static str {
+fn timeout_hint(e: &reqwest::Error) -> String {
     if e.is_timeout() {
-        "（请求超时）"
+        ct("doctor.timeout_hint")
     } else {
-        ""
+        String::new()
     }
 }
 
@@ -77,7 +78,14 @@ pub(crate) fn run(
     let failed = checks.iter().any(|c| !c.ok);
     let out = format!(
         "{}\n{}\n{}",
-        format_table(&["检查项", "结果", "详情"], &rows),
+        format_table(
+            &[
+                &ct("doctor.h.item"),
+                &ct("doctor.h.result"),
+                &ct("doctor.h.detail")
+            ],
+            &rows
+        ),
         storage_line(storage.as_deref()),
         auth_line(rest_status, auth)
     );
@@ -88,7 +96,10 @@ pub(crate) fn run(
 /// `存储后端: sqlite|postgres`；头缺失（M4 前旧版服务端）→ "未知"——
 /// 向后兼容：旧服务端不因新头缺失而 FAIL。
 fn storage_line(v: Option<&str>) -> String {
-    format!("存储后端: {}", v.unwrap_or("未知（服务端未上报）"))
+    ctf(
+        "doctor.storage",
+        &[("v", v.unwrap_or(&ct("doctor.storage_unknown")))],
+    )
 }
 
 /// 鉴权探测行（M8-T2）：由 REST 检测拿到的 HTTP 状态 + 本机 token 配置推断——
@@ -102,26 +113,24 @@ fn storage_line(v: Option<&str>) -> String {
 fn auth_line(rest_status: Option<StatusCode>, token: Option<&str>) -> String {
     let has_token = token.map(str::trim).filter(|t| !t.is_empty()).is_some();
     let desc = match rest_status {
-        Some(s) if s == StatusCode::UNAUTHORIZED => if has_token {
-            "服务端鉴权开启，但所配 token 被拒（token 错误或已轮换）"
-        } else {
-            "服务端鉴权开启，本机未配置 token——设置 LINGTAI_TOKEN 环境变量 \
-                 或 ~/.lingtai/config.toml 的 [client] auth_token"
+        Some(s) if s == StatusCode::UNAUTHORIZED => {
+            if has_token {
+                ct("doctor.auth.on_rejected")
+            } else {
+                ct("doctor.auth.on_no_token")
+            }
         }
-        .to_string(),
-        Some(s) if s.is_success() => if has_token {
-            "已携带 token（服务端鉴权开启或关闭均可通过）"
-        } else {
-            "关闭（服务端未要求凭证）"
+        Some(s) if s.is_success() => {
+            if has_token {
+                ct("doctor.auth.carried")
+            } else {
+                ct("doctor.auth.off")
+            }
         }
-        .to_string(),
-        Some(s) => format!(
-            "未知（REST 探测返回 HTTP {s}——非 401/2xx，无法判定鉴权状态；\
-             详情行见该状态的实际响应）"
-        ),
-        None => "未知（REST 探测未获得响应）".to_string(),
+        Some(s) => ctf("doctor.auth.unknown_status", &[("s", &s.to_string())]),
+        None => ct("doctor.auth.unknown_no_resp"),
     };
-    format!("鉴权: {desc}")
+    ctf("doctor.auth.label", &[("d", &desc)])
 }
 
 /// REST 可达性：GET /api/index?max_lines=1（真实 HTTP），报耗时；顺带探测
@@ -135,7 +144,7 @@ fn check_rest(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> C
             return Check::new(
                 "REST /api/index",
                 false,
-                format!("构造 HTTP 客户端失败: {e}"),
+                ctf("doctor.client_build_fail", &[("e", &format!("{e}"))]),
             );
         }
     };
@@ -163,15 +172,24 @@ fn check_rest(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> C
     });
     let elapsed = started.elapsed().as_millis();
     match outcome {
-        RestProbe::Ok(status, storage) => {
-            Check::new("REST /api/index", true, format!("{elapsed}ms 内响应"))
-                .with_storage(storage)
-                .with_status(status)
-        }
-        RestProbe::Bad(status, e) => {
-            Check::new("REST /api/index", false, format!("无法访问: {e}")).with_status(status)
-        }
-        RestProbe::Unreachable(e) => Check::new("REST /api/index", false, format!("无法访问: {e}")),
+        RestProbe::Ok(status, storage) => Check::new(
+            "REST /api/index",
+            true,
+            ctf("doctor.rest_ok", &[("ms", &elapsed.to_string())]),
+        )
+        .with_storage(storage)
+        .with_status(status),
+        RestProbe::Bad(status, e) => Check::new(
+            "REST /api/index",
+            false,
+            ctf("doctor.unreachable", &[("e", &e)]),
+        )
+        .with_status(status),
+        RestProbe::Unreachable(e) => Check::new(
+            "REST /api/index",
+            false,
+            ctf("doctor.unreachable", &[("e", &e)]),
+        ),
     }
 }
 
@@ -207,7 +225,13 @@ fn check_mcp(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Ch
             return Check::new(
                 "MCP /mcp initialize",
                 false,
-                format!("握手失败: 构造 HTTP 客户端失败: {e}"),
+                ctf(
+                    "doctor.mcp_handshake_fail",
+                    &[(
+                        "e",
+                        &ctf("doctor.client_build_fail", &[("e", &format!("{e}"))]),
+                    )],
+                ),
             );
         }
     };
@@ -224,9 +248,12 @@ fn check_mcp(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Ch
             Ok(resp) => {
                 let status = resp.status();
                 match resp.text().await {
-                    Err(e) => Err(format!("读取响应体失败: {e}{}", timeout_hint(&e))),
+                    Err(e) => Err(ctf(
+                        "doctor.read_body_fail",
+                        &[("e", &format!("{e}{}", timeout_hint(&e)))],
+                    )),
                     Ok(text) if status.is_success() && text.contains("lingtai") => {
-                        Ok("握手成功".to_string())
+                        Ok(ct("doctor.mcp_ok_detail"))
                     }
                     Ok(text) => Err(format!("HTTP {status}: {}", truncate(&text))),
                 }
@@ -234,12 +261,12 @@ fn check_mcp(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Ch
         }
     });
     match outcome {
-        Ok(_) => Check::new(
+        Ok(_) => Check::new("MCP /mcp initialize", true, ct("doctor.mcp_ok_detail")),
+        Err(e) => Check::new(
             "MCP /mcp initialize",
-            true,
-            "serverInfo 含 lingtai".to_string(),
+            false,
+            ctf("doctor.mcp_handshake_fail", &[("e", &e)]),
         ),
-        Err(e) => Check::new("MCP /mcp initialize", false, format!("握手失败: {e}")),
     }
 }
 

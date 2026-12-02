@@ -164,6 +164,7 @@ use lingtai_mcp::{
 
 use super::eval_datasets;
 use crate::cli::args::{EvalDatasetFormat, SowMode};
+use crate::cli::i18n::ctf;
 use crate::output::formatter::format_table;
 
 /// 跨 scope 播种槽（personal/team 混合，成员全局四槽轮转——保证每簇
@@ -3275,16 +3276,17 @@ fn print_table(report: &EvalReport) {
         report.dataset.source
     );
     if report.vectors == 0 && report.mode != "bm25" {
-        println!(
-            "# 注意：embedding 态但向量行数为 0——嵌入端点可能未生效，改写子集读数无混合增益意义"
-        );
+        println!("{}", ctf("eval.note_no_vectors", &[]));
     }
     // R-M19-6：跳过计数对表格读者可见（明细示例行在 stderr；JSON 走
     // dataset.skipped_queries）
     if report.dataset.skipped_queries > 0 {
         println!(
-            "# 注意：{} 条查询被跳过（HTTP 400 查询语法类，不进指标分母；见 stderr 汇总行与 dataset.skipped_queries）",
-            report.dataset.skipped_queries
+            "{}",
+            ctf(
+                "eval.note_skipped",
+                &[("n", &report.dataset.skipped_queries.to_string())]
+            )
         );
     }
     let kcols: Vec<String> = report.k.iter().map(|k| format!("R@{k}")).collect();

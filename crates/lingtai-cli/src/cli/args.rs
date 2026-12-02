@@ -23,6 +23,10 @@ pub struct Cli {
     /// --config 以子命令语义为准（遮蔽本全局项），serve 不读客户端配置。
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
+
+    /// 输出语言（zh|en；缺省读 LT_LANG 环境变量，再缺省 zh——现状零漂移）
+    #[arg(long, global = true)]
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

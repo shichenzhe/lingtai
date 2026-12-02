@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::cli::args::ConfigCommands;
+use crate::cli::i18n::ctf;
 use crate::config::settings::Settings;
 
 pub fn execute(command: ConfigCommands, path: Option<&Path>) -> Result<()> {
@@ -21,7 +22,10 @@ pub fn execute(command: ConfigCommands, path: Option<&Path>) -> Result<()> {
             let mut settings = load(path)?;
             settings.set("client", &key, &value)?;
             save(&settings, path)?;
-            println!("已设置 client.{key} = {value}");
+            println!(
+                "{}",
+                ctf("config.set_done", &[("key", &key), ("value", &value)])
+            );
         }
     }
     Ok(())

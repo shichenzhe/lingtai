@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::cli::i18n::ctf;
 use crate::config::settings::resolve_client;
 
 /// 回填单请求整体超时：批量嵌入在服务端逐条执行（每条 LLM 调用），
@@ -34,8 +35,14 @@ pub fn execute(batch: usize, settings_path: Option<&Path>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let rep = rt.block_on(run(batch, &base, auth.as_deref()))?;
     println!(
-        "嵌入回填完成：新增 {} 条向量，失败 {} 条",
-        rep.embedded, rep.errors
+        "{}",
+        ctf(
+            "embed.done",
+            &[
+                ("n", &rep.embedded.to_string()),
+                ("m", &rep.errors.to_string())
+            ]
+        )
     );
     Ok(())
 }

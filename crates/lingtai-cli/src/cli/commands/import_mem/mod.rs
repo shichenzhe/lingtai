@@ -38,6 +38,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::cli::commands::watch;
+use crate::cli::i18n::{ct, ctf};
 use parsers::{Format, ParsedEntry, parse_file, parse_file_with_format};
 
 /// 单请求整体超时（watch/ingest 同额）。
@@ -172,7 +173,7 @@ pub(crate) async fn run_with(
                 stats.push((
                     rel,
                     FileStat {
-                        failed: Some(format!("读 mtime 失败：{e:#}")),
+                        failed: Some(ctf("import.why.mtime", &[("e", &format!("{e:#}"))])),
                         ..FileStat::default()
                     },
                 ));
@@ -209,7 +210,7 @@ pub(crate) async fn run_with(
                 stats.push((
                     rel,
                     FileStat {
-                        failed: Some(format!("解析失败：{e:#}")),
+                        failed: Some(ctf("import.why.parse", &[("e", &format!("{e:#}"))])),
                         ..FileStat::default()
                     },
                 ));
@@ -323,38 +324,67 @@ pub(crate) async fn run_with(
     // 报告：逐文件行（条数 / 跳过原因）+ 尾部汇总行（stdout 数据通道）
     for (rel, st) in &stats {
         if let Some(why) = &st.failed {
-            println!("{rel}：跳过（{why}）");
+            println!("{}", ctf("import.skip_file", &[("rel", rel), ("why", why)]));
             continue;
         }
         let mut notes = Vec::new();
         if st.limit_skipped > 0 {
-            notes.push(format!("{} 条超 limit 截断", st.limit_skipped));
+            notes.push(ctf(
+                "import.note.limit",
+                &[("n", &st.limit_skipped.to_string())],
+            ));
         }
         if st.rejected > 0 {
-            notes.push(format!("{} 条被服务端校验拒", st.rejected));
+            notes.push(ctf(
+                "import.note.rejected",
+                &[("n", &st.rejected.to_string())],
+            ));
         }
         let note = if notes.is_empty() {
             String::new()
         } else {
-            format!("（{}）", notes.join("，"))
+            ctf(
+                "import.note.wrap",
+                &[("notes", &notes.join(&ct("import.note.joiner")))],
+            )
         };
-        println!("{rel}：{} 条{note}", st.parsed);
+        println!(
+            "{}",
+            ctf(
+                "import.file_count",
+                &[("rel", rel), ("n", &st.parsed.to_string()), ("note", &note)]
+            )
+        );
     }
     if dry_run {
         println!(
-            "导入（dry-run）完成：文件 {} | 条目 {} | 窗内 {} | skipped {} | 解析失败文件 {}——零网络，未入库",
-            rep.files, rep.entries, win, rep.skipped, rep.skipped_files
+            "{}",
+            ctf(
+                "import.dry_done",
+                &[
+                    ("files", &rep.files.to_string()),
+                    ("entries", &rep.entries.to_string()),
+                    ("win", &win.to_string()),
+                    ("skipped", &rep.skipped.to_string()),
+                    ("failed", &rep.skipped_files.to_string()),
+                ],
+            )
         );
     } else {
         println!(
-            "导入完成：文件 {} | 条目 {} | imported {} | updated {} | unchanged {} | skipped {} | 解析失败文件 {}",
-            rep.files,
-            rep.entries,
-            rep.imported,
-            rep.updated,
-            rep.unchanged,
-            rep.skipped,
-            rep.skipped_files
+            "{}",
+            ctf(
+                "import.done",
+                &[
+                    ("files", &rep.files.to_string()),
+                    ("entries", &rep.entries.to_string()),
+                    ("imported", &rep.imported.to_string()),
+                    ("updated", &rep.updated.to_string()),
+                    ("unchanged", &rep.unchanged.to_string()),
+                    ("skipped", &rep.skipped.to_string()),
+                    ("failed", &rep.skipped_files.to_string()),
+                ],
+            )
         );
     }
     Ok(rep)
