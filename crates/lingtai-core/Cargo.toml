@@ -23,6 +23,7 @@ neo4rs.workspace = true
 lingtai-types.workspace = true
 lingtai-store.workspace = true
 lingtai-llm.workspace = true
+lingtai-search.workspace = true
 lingtai-memory.workspace = true
 
 [dev-dependencies]

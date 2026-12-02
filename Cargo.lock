@@ -2134,6 +2134,7 @@ dependencies = [
  "jieba-rs",
  "lingtai-llm",
  "lingtai-memory",
+ "lingtai-search",
  "lingtai-store",
  "lingtai-types",
  "neo4rs",
@@ -2235,6 +2236,21 @@ dependencies = [
  "lingtai-store",
  "lingtai-types",
  "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "lingtai-search"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jieba-rs",
+ "lingtai-llm",
+ "lingtai-store",
+ "lingtai-types",
+ "serde_json",
+ "tantivy",
+ "tempfile",
  "tracing",
 ]
 
