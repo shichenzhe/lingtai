@@ -360,6 +360,20 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 客户端网络行为：对 lingtai 自有面（serve / `lingtai local` 网关 / REST——地址恒为本机或内网）的请求恒直连、不走系统代理（Clash 等系统代理劫持回环流量只会带来启动停顿与断链）；用户配置的外部 LLM/嵌入/重排端点（`[llm.*]`）保留系统代理（公司网络可能依赖代理出公网）。
 
+### 15.1 输出语言（`--lang` / `LT_LANG` / `lt-lang`）
+
+不是配置文件键——两个人类面的输出语言是运行期选择（M97；协商链、字典分布与 rust-i18n 消费形态见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §2.5）：
+
+| 面 | 机制（优先级序） | 缺省 |
+|---|---|---|
+| CLI 输出 | `--lang <zh\|en>` 全局 flag（全部子命令可用）→ `LT_LANG` env | zh |
+| Web UI | `lt-lang` cookie → Header「中 / EN」切换按钮（写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh，否则 en） | zh |
+
+- 两缺省都等于 M97 前现状（零漂移）；`RUST_LOG` 诊断日志保持英文。
+- 取值为小写字符串 `zh` / `en`，先归一再匹配（`ZH`、`zh-CN` → zh）；未知值静默回落缺省，绝不报错。
+- 两条链互相独立、不共享偏好存储。
+- 刻意不做：MCP 工具描述与 REST API 错误消息不翻译（保持现状语言）。
+
 ## 16. 缺省、降级与已移除键
 
 **降级铁则——未配置绝不等于坏：**

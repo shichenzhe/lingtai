@@ -43,7 +43,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 ## 2. Overall Shape
 
-Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime modes and ports (§2.3), and the rationale behind the technology choices (§2.4).
+Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime modes and ports (§2.3), the rationale behind the technology choices (§2.4), and the bilingual language negotiation on the human faces (§2.5).
 
 ### 2.1 The Five Layers at a Glance
 
@@ -164,6 +164,21 @@ serve defaults to port **8420**; the local gateway to **8421**. watch's `interva
   - Neo4j (neo4rs bolt native parameter binding, cross-service eventually-consistent mirror).
 - The memory_edges table is always the source of truth; graph engines only mirror the query/display surface — retrieval fusion is untouched. See [docs/deployment.md](deployment.md) for details.
 - **tokio fully async**; rusqlite isolated via `on_blocking_pool`.
+- **rust-i18n 4 (M97)**: the two Rust-side dictionaries (serve `locales/ui.yml` / cli `locales/cli.yml`) ride rust-i18n — external YAML with a `t!` macro and a zh fallback chain, compile-time embedded (no runtime file reads). Selection rationale and the serve/cli consumption-shape difference are in §2.5.
+
+### 2.5 Language Negotiation on the Human Faces (M97)
+
+Since M97 the two human-facing surfaces are bilingual (Chinese/English); the Agent-facing surfaces are deliberately untouched — MCP tool descriptions and REST API error messages keep their current language (a stated non-goal). The two negotiation chains are independent and share no preference storage:
+
+| Face | Negotiation chain | Default |
+|---|---|---|
+| Web UI | `lt-lang` cookie → header toggle button showing the target language (中 when in English, EN when in Chinese; sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, otherwise en) | zh |
+| CLI | `--lang <zh\|en>` global flag (available on every subcommand) → `LT_LANG` env | zh |
+
+- Both defaults equal the pre-M97 posture, so the default paths are zero-drift (the Web UI was Chinese; CLI prose was mostly Chinese — the M97-R4 erratum). `RUST_LOG` diagnostic logging stays English on both faces.
+- Everything on the wire is the lowercase string `zh` / `en`; inputs are normalized before matching (`ZH`, `zh-CN` → zh), and unknown values fall back silently to the face default — never an error. `Accept-Language` parsing honors q values (RFC 7231: bare entries weigh q=1.0, first entry wins ties — M97-R2). Pure-JS pages auto-detect from `navigator.language` (browser side) while the server-rendered entries read `Accept-Language` — same priority shape, different detection source.
+- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (607 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (shell `<title>` / `<html lang>`, the ui.rs fragments, the login three faces) live in `lingtai-serve/locales/ui.yml` (83 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (74 keys). Key-set guards lock zh/en parity on all three dictionaries.
+- **rust-i18n 4** carries the two Rust-side YAML dictionaries — `_version: 2` one-file bilingual form, compile-time embedded, miss → zh fallback → the key itself; interpolation is `%{name}` (the JS side's `{name}` coexists, each documented at its call site). The two consumers differ in shape, each matching its concurrency model: serve is per-request multilingual, so every lookup passes the locale explicitly (`t!(key, locale = …)` — no global `set_locale`, which concurrent requests would trample); the CLI is process-level single-language, so the entry point resolves once (`--lang` / `LT_LANG` / default) and calls `rust_i18n::set_locale` globally. The `Lang` enum and the negotiation primitives (normalization, Accept-Language q parsing) are single-sourced in `lingtai-core`'s `i18n` module — rust-i18n itself does no negotiating.
 
 ## 3. Data Model (What Is Stored)
 

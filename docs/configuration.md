@@ -357,6 +357,20 @@ Client-vision editing notes: **`lingtai config set` has no channel for this key 
 
 Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` gateway / REST — addresses are always loopback or LAN) always connect directly, bypassing the system proxy (a system proxy such as Clash hijacking loopback traffic only adds start-up stalls and link breakage). User-configured external LLM/embedding/reranker endpoints (`[llm.*]`) keep the system proxy (a corporate network may depend on it for outbound access).
 
+### 15.1 Output language (`--lang` / `LT_LANG` / `lt-lang`)
+
+Not config-file keys — the output language of the two human faces is a runtime selection (M97; the negotiation chains, dictionary layout, and the rust-i18n consumption shapes are in [docs/architecture.md](architecture.md) §2.5):
+
+| Face | Mechanism (precedence order) | Default |
+|---|---|---|
+| CLI output | `--lang <zh\|en>` global flag (available on every subcommand) → `LT_LANG` env | zh |
+| Web UI | `lt-lang` cookie → header 中 / EN toggle button (sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, otherwise en) | zh |
+
+- Both defaults equal the pre-M97 posture (zero drift); `RUST_LOG` diagnostic logging stays English.
+- Values are the lowercase strings `zh` / `en`, normalized before matching (`ZH`, `zh-CN` → zh); unknown values fall back silently to the default — never an error.
+- The two chains are independent and share no preference storage.
+- Out of scope by design: MCP tool descriptions and REST API error messages are not translated (unchanged).
+
 ## 16. Defaults, degradation, and removed keys
 
 **Degradation iron rules — unconfigured never means broken:**

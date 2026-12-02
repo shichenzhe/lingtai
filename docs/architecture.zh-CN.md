@@ -43,7 +43,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 ## 2. 总体形态
 
-自下而上：五层鸟瞰（§2.1）、workspace 拓扑（§2.2）、运行模式与端口（§2.3）、技术选型理由（§2.4）。
+自下而上：五层鸟瞰（§2.1）、workspace 拓扑（§2.2）、运行模式与端口（§2.3）、技术选型理由（§2.4）、人类面的双语语言协商（§2.5）。
 
 ### 2.1 五层鸟瞰
 
@@ -147,6 +147,21 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
   - Neo4j（neo4rs bolt 原生参数绑定，跨服务最终一致镜像）。
 - memory_edges 表恒为事实源，图引擎只作查询面/展示面镜像——检索融合路径零触碰。详见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)。
 - **tokio 全异步**；rusqlite 经 `on_blocking_pool` 隔离。
+- **rust-i18n 4（M97）**：两张 Rust 侧字典（serve `locales/ui.yml` / cli `locales/cli.yml`）走 rust-i18n——字典外置 YAML、`t!` 宏带 zh 回落链、编译期嵌入（无运行时文件读取）。选型理由与 serve/cli 消费形态差异见 §2.5。
+
+### 2.5 人类面的语言协商（M97）
+
+M97 起两个人类可见面中英双语；Agent 面刻意不动——MCP 工具描述与 REST API 错误消息保持现状语言（明确的非目标）。两条协商链互相独立、不共享偏好存储：
+
+| 面 | 协商链 | 缺省 |
+|---|---|---|
+| Web UI | `lt-lang` cookie → Header 切换按钮（按钮文案即切换目标：中文界面显 EN、英文界面显 中；写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh，否则 en） | zh |
+| CLI | `--lang <zh\|en>` 全局 flag（全部子命令可用）→ `LT_LANG` env | zh |
+
+- 两缺省都等于 M97 前现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主，M97-R4 勘误口径）。`RUST_LOG` 诊断日志两面保持英文。
+- 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜——M97-R2）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 607 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端渲染段**（壳页 `<title>`/`<html lang>`、ui.rs 拼装片段、login 三面）在 `lingtai-serve/locales/ui.yml`（83 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-core` `i18n` 模块——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
 
