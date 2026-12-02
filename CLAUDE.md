@@ -27,8 +27,8 @@ cargo test -p lingtai-serve --lib             # 单 crate
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
-# 里程碑验收（端到端锁行为，见「冻结契约」）
-scripts/accept-m3.sh                           # 唯一活跃验收：PG serve 端到端（cargo 补不上的面）；其余 11 个验收 + cleanup-tmp 归档 scripts/archive/（R-SCRPT-1/2 两轮精简）
+# 验收（端到端；契约见 docs/frozen-contracts.md）
+scripts/accept-m3.sh                           # PG serve 端到端验收（cargo 补不上的面）
 ```
 
 ### 测试环境与陷阱
@@ -40,6 +40,8 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 
 ## 架构
+
+> **迁移中（2026-12-02 起）**：正按 12-crate 目标态分批重构（见 spec），本表为过渡态描述，批次落地后滚动更新。
 
 ### Crate 拓扑（依赖方向：core ← dream/ingest/mcp ← serve/cli）
 
@@ -74,13 +76,38 @@ scripts/accept-m3.sh                           # 唯一活跃验收：PG serve �
 
 **「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。
 
-## 冻结契约（速览；条款唯一权威 = docs/frozen-contracts.md）
+## 重构期规约（2026-12-02 起；权威 = docs/specs/2026-12-02-lingtai-ddd-restructure-design.md）
 
-- `scripts/accept-m1.sh` **永冻结**（用户契约；R-SCRPT-1 归档至 `scripts/archive/`，身份保留）；accept-m2..m9 / m30+ **房冻**——修改须控制器显式授权并记 SDD 账本（修订处在脚本内注释标记 R-XX-N）；`scripts/lib.sh`（公共骨架，R-SCRPT-1 建立）**同房冻**。R-SCRPT-2（2026-11-25 用户裁定二轮精简）：日常验收面收口至 accept-m3（PG serve 端到端——cargo e2e 唯一补不上的面），m30/m31/m32/m44/m46 与 cleanup-tmp 亦归档（cargo 覆盖充分：dream 十 pass 专测 + mcp wire 三件 + handoffs/promote/project_team + cli real-serve e2e）；归档脚本内容零改动，复跑直接 `bash scripts/archive/accept-m<N>.sh`。
-- `config.example.toml` **零生效键**：只许注释（测试 `example_config_effective_keys_frozen` 锁定）；sed 目标串 `8420` / `./data` / `interval_secs = 300` 不可触碰。
-- **MCP wire 稳定**：工具签名/参数形状不变，新能力走 REST-only 可选参数或 additive 键（已记破例：R-M47-6 mem_search 返回包络 breaking，见上表 lingtai-mcp 行）。
-- **零漂移铁则**：单 token / 无鉴权 + 缺省配置 = 既有行为零漂移；全部既有测试 + 验收脚本不改照绿是每批门槛。
-- `/api/stats` dream 段恒五键（accept-m7 冻结断言）。
+- **原冻结契约已全面解除**（裁定 D2：未发布、无外部兼容负担）。现行门槛：
+  test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿，每批独立合并 main。
+- 结构批（批 1-13）行为零漂移；CLI 命令名/MCP 工具名/config.example.toml 将按
+  spec §5 表在批 11/13 变更（预告性破坏，非漂移）。测试精简只在批 14（裁定 D3）。
+- 历史裁决考古：`.superpowers/sdd/` 账本与 git 历史（archive 脚本已删）。
+
+### 设计原则
+
+- 限界上下文 = crate 边界。依赖红线：identity 不依赖 search/dream；dream 不依赖
+  server/mcp/cli；除 server/cli 外任何 crate 不得依赖 mcp/server；lingtai-types 零 IO。
+- 单一职责硬上限：生产文件 < 2000 行；对外 pub trait ≤ 20 方法（Backend 契约除外，
+  收归 lingtai-store 内部）。
+- 组合根唯一（server/cli）；新增能力先定归属域再动代码。
+
+### 设计模式（本仓既定用法）
+
+- Repository 视图：消费方经 `store.memories()` 等窄视图访问，禁止传递整 Store。
+- Strategy：SqlDialect（批 3）、AuthStep 链（批 9）。
+- Template Method：调度器共享骨架（批 12）。
+- Schema 单源：MCP `#[tool]`+schemars 单源生成，direct/rest 只实现不重复声明。
+- 双后端等价测试 = 参数化矩阵（case 单份 × 两后端）。
+
+### 代码规范
+
+- 注释：rustdoc ≤3 行（是什么+非显然为什么）；禁止里程碑编号考古注释；深语义进
+  docs/architecture.md，代码留一行指针。
+- 命名：CLI 名词-动词；MCP 域前缀（memory_*/session_*/source_*/reminder_*/skill_*）；
+  事件常量单一前缀；两后端 schema 版本常量显式异名。
+- lingtai-store 契约新增方法一律不写缺省实现（编译期强制两形态覆盖）。
+- 测试测行为不测私有细节；用户可见文案双语 + locales 键集守卫测试随动。
 
 ## 语言
 
