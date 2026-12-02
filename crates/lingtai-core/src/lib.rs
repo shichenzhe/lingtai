@@ -4775,7 +4775,7 @@ mod tests {
 
 #[cfg(test)]
 mod hybrid_tests {
-    use super::{AutoReviewPolicy, Lingtai};
+    use super::{AutoReviewPolicy, BackfillReport, Lingtai};
     use crate::backend::VersionRow;
     use crate::index::{HitExplain, MemFilter};
     use crate::llm::{ChatCfg, ChatClient, EmbedCfg, RerankerCfg};
@@ -6130,6 +6130,601 @@ mod hybrid_tests {
                 "槽位 41：窗 max(40, 41) = 41 入窗，confidence 加权上位浮现"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn embedder_none_hybrid_equals_bm25() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let a = lt
+            .add(sem(
+                Some("包管理"),
+                "统一使用 pnpm 安装依赖，禁止混用 npm",
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        let b = lt
+            .add(sem(
+                Some("包管理乙"),
+                "统一使用 pnpm 执行脚本，禁止混用 yarn",
+                "team:eng",
+            ))
+            .await
+            .unwrap();
+        let _ = b;
+
+        let sync = lt.search("pnpm 依赖", &MemFilter::default(), 10).unwrap();
+        assert!(sync.iter().any(|h| h.id == a.id));
+        let hybrid = lt
+            .hybrid_search("pnpm 依赖", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            sync.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            hybrid.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            "embedder None → hybrid 等价纯 BM25"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_embed_failure_degrades_to_pure_bm25() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let a = lt
+            .add(sem(
+                None,
+                "统一使用 pgbouncer 缓解连接耗尽的问题",
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        lt.store.upsert_vector(&a.id, 2, &[0.9, 0.1]).await.unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let hits = lt
+            .hybrid_search("连接 耗尽", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == a.id),
+            "查询嵌入失败 → warn 降级为纯 BM25，命中不丢：{hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_path_respects_mem_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let (a_id, _b_id) = seed_semantic_neighbors(&lt).await;
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // scope 过滤：A 在 personal:hjx，filter scope=team:eng → 向量路不得浮现 A
+        let f = MemFilter {
+            scope: Some(vec!["team:eng".into()]),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        assert!(
+            !hits.iter().any(|h| h.id == a_id),
+            "向量路须遵守 scope 过滤"
+        );
+
+        // type 过滤：A 是 semantic，filter type=episodic → 不浮现
+        let f = MemFilter {
+            type_: Some(vec![MemoryType::Episodic]),
+            ..MemFilter::default()
+        };
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        assert!(!hits.iter().any(|h| h.id == a_id), "向量路须遵守 type 过滤");
+
+        // conflict 状态：A 置 conflict 后对任何查询不可见（向量路同样遵守）
+        lt.set_status(&a_id, MemoryStatus::Conflict, "dream", "audit: 矛盾")
+            .await
+            .unwrap();
+        let hits = lt
+            .hybrid_search(QUERY, &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert!(
+            !hits.iter().any(|h| h.id == a_id),
+            "conflict 不得经向量路浮现"
+        );
+    }
+
+    /// R-M4-1（hybrid 层验收，sqlite 后端）：被过滤项占满向量路 top-30
+    /// 窗口时，窗口外的合格项仍须经向量路召回。35 条 scope=team:eng 的
+    /// 近邻填充项 + 1 条 scope=personal:hjx 的远邻合格项（查询向量贴近
+    /// 填充、远离合格）；MemFilter scope=personal:hjx 下 BM25 路零命中
+    /// （填充项被 scope 过滤、合格项与查询零词重叠）→ 命中只能来自
+    /// 向量路的 pre-filter 召回（knn 过滤后取 top-30，而非过滤前）。
+    #[tokio::test]
+    async fn hybrid_vector_path_recalls_beyond_filtered_top30() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let server = query_embedding_server().await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        for i in 0..35 {
+            let m = lt
+                .add(sem(
+                    None,
+                    &format!("前端构建填充正文编号 {i:02}，内容互不相同"),
+                    "team:eng",
+                ))
+                .await
+                .unwrap();
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9, 0.2 + i as f32 * 0.001])
+                .await
+                .unwrap();
+        }
+        let qualified = lt.add(sem(None, A_BODY, "personal:hjx")).await.unwrap();
+        lt.store
+            .upsert_vector(&qualified.id, 2, &[0.1, 0.99])
+            .await
+            .unwrap();
+
+        let f = MemFilter {
+            scope: Some(vec!["personal:hjx".into()]),
+            ..MemFilter::default()
+        };
+        // 前置：BM25 路（scope 过滤后）对查询零命中——命中只能来自向量路
+        assert!(
+            lt.search(QUERY, &f, 10).unwrap().is_empty(),
+            "前置失败：BM25 路应零命中（语料需换词）"
+        );
+        let hits = lt.hybrid_search(QUERY, &f, 10).await.unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == qualified.id),
+            "过滤项占满 top-30 窗口时窗口外合格项必须召回（R-M4-1）：{hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rerank_top_window_configurable() {
+        // [search] rerank_top（M26+）：缺省 20 = 现状；扩窗后送精排的
+        // 条数随窗口走（mock 请求 texts 长度断言），窗外条目仍融合序
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        for i in 0..22 {
+            let m = lt
+                .add(sem(None, &format!("窗口语料条目 {i} 各异"), "personal:hjx"))
+                .await
+                .unwrap();
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - (i % 5) as f32 * 0.1, 0.1])
+                .await
+                .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        // 缺省窗 20：mock 按实际到达条数回序（score 全 0 = 融合序保持，
+        // 请求体长度即断言面——wiremock body_partial_json 不便数组长，
+        // 改用回调式响应按请求回填 + 长度断言走期望计数）
+        let hit20 = Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.0}
+            ])))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let _ = lt
+            .hybrid_search("窗口", &MemFilter::default(), 22)
+            .await
+            .unwrap();
+        drop(hit20);
+        // mock 请求体里 texts 数量：经 server 收到的请求核对
+        let reqs: Vec<_> = server.received_requests().await.unwrap();
+        let rr: Vec<&wiremock::Request> = reqs
+            .iter()
+            .filter(|r| r.url.path().ends_with("/rerank"))
+            .collect();
+        assert_eq!(rr.len(), 1);
+        let texts = rr[0].body_json::<serde_json::Value>().unwrap()["texts"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(texts, 20, "缺省精排窗 = 20");
+        // 扩窗 22：再跑一次，请求 texts = 22
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.0}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_rerank_top(22);
+        let _ = lt
+            .hybrid_search("窗口", &MemFilter::default(), 22)
+            .await
+            .unwrap();
+        let reqs2: Vec<_> = server.received_requests().await.unwrap();
+        let rr2: Vec<&wiremock::Request> = reqs2
+            .iter()
+            .filter(|r| r.url.path().ends_with("/rerank"))
+            .collect();
+        assert_eq!(rr2.len(), 2);
+        let texts2 = rr2[1].body_json::<serde_json::Value>().unwrap()["texts"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(texts2, 22, "扩窗后精排窗随 rerank_top");
+    }
+
+    #[tokio::test]
+    async fn rerank_rewrites_fused_order_and_failure_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        // 3 条 BM25 均命中「rerank」的记忆 + 各自向量（两路均有候选）
+        let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        for i in 0..3 {
+            mems.push(
+                lt.add(sem(
+                    Some(&format!("排序标题{i}")),
+                    &format!("rerank 关键词正文编号 {i}，内容各不相同"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        for (i, m) in mems.iter().enumerate() {
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
+                .await
+                .unwrap();
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 先取无 reranker 的融合序（顺序的期望基准）
+        let order0: Vec<String> = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(order0.len(), 3);
+
+        // rerank mock：请求体 = {query, texts=[order0 的 title\n\nbody 顺序]}，反序返回
+        let mut texts0: Vec<String> = Vec::with_capacity(order0.len());
+        for id in &order0 {
+            let m = lt.get(id).await.unwrap().unwrap();
+            texts0.push(match &m.title {
+                Some(t) => format!("{t}\n\n{}", m.body),
+                None => m.body,
+            });
+        }
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .and(body_json(json!({"query": "rerank", "texts": texts0})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 2, "score": 0.9},
+                {"index": 1, "score": 0.5},
+                {"index": 0, "score": 0.1},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+
+        let hits = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![order0[2].as_str(), order0[1].as_str(), order0[0].as_str()],
+            "reranker 应把融合序改写为精排序"
+        );
+
+        // rerank 500 → warn，融合序保持
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("rerank boom"))
+            .mount(&server2)
+            .await;
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server2.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let hits = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            order0,
+            "rerank 失败 → 融合序保持"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_memory_upserts_text_shape_and_degrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 3).unwrap();
+        let m = lt
+            .add(sem(
+                Some("嵌入标题"),
+                "嵌入正文内容至少十个字符",
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+
+        // embedder None → Ok 空转，无向量行
+        lt.embed_memory(&m.id).await.unwrap();
+        assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
+
+        // 正常：请求体 = title + "\n\n" + body；向量行按返回维度落库
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": ["嵌入标题\n\n嵌入正文内容至少十个字符"],
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+        lt.embed_memory(&m.id).await.unwrap();
+        let all = lt.store.get_all_vectors().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, m.id);
+        assert_eq!(all[0].1, 3);
+        assert_eq!(all[0].2, vec![0.1, 0.2, 0.3]);
+        server.verify().await;
+
+        // LLM 失败 → Err（调用方 warn，不阻断主路径）
+        let server500 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server500)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server500.uri())));
+        assert!(lt.embed_memory(&m.id).await.is_err());
+
+        // 不存在的 id → Err
+        assert!(lt.embed_memory("01NOPE").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn backfill_embeds_missing_in_batches_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        for i in 0..3 {
+            lt.add(sem(
+                Some(&format!("回填标题{i}")),
+                &format!("回填正文内容编号 {i}，各不相同"),
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        }
+
+        // 无 embedder → 0/0 空转（能力关闭不报错）
+        let rep = lt.backfill_embeddings(32).await.unwrap();
+        assert_eq!(
+            rep,
+            BackfillReport {
+                embedded: 0,
+                errors: 0
+            }
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1, 0.2]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let rep = lt.backfill_embeddings(2).await.unwrap(); // batch=2 → 分两批
+        assert_eq!(rep.embedded, 3);
+        assert_eq!(rep.errors, 0);
+        assert_eq!(lt.store.get_all_vectors().await.unwrap().len(), 3);
+
+        // 幂等：再跑 → embedded=0
+        let rep2 = lt.backfill_embeddings(32).await.unwrap();
+        assert_eq!(rep2.embedded, 0);
+        assert_eq!(rep2.errors, 0);
+    }
+
+    #[tokio::test]
+    async fn rerank_duplicate_indices_deduped_no_repeated_hits() {
+        // T9-M1：rerank 服务端畸形返回重复 index（如 [(0,0.9),(0,0.5),(1,0.3)]）
+        // → reordered 收同一 id 两次，补尾循环只补缺失不去重 → 结果重复 +
+        // truncate 后净丢尾部候选。修复后：同一 index 只收一次，候选全保留。
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let mut mems: Vec<Memory> = Vec::with_capacity(3);
+        for i in 0..3 {
+            mems.push(
+                lt.add(sem(
+                    Some(&format!("去重标题{i}")),
+                    &format!("rerank 关键词去重正文编号 {i}，内容互不相同"),
+                    "personal:hjx",
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        for (i, m) in mems.iter().enumerate() {
+            lt.store
+                .upsert_vector(&m.id, 2, &[0.9 - i as f32 * 0.1, 0.1])
+                .await
+                .unwrap();
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.1]}]})),
+            )
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let order0: Vec<String> = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(order0.len(), 3);
+
+        // rerank mock：畸形返回重复 index 0 两次
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.9},
+                {"index": 0, "score": 0.5},
+                {"index": 1, "score": 0.3},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        lt.set_reranker(Some(
+            Reranker::new(&RerankerCfg {
+                base_url: server.uri(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+
+        let hits = lt
+            .hybrid_search("rerank", &MemFilter::default(), 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ids.len(), "结果不得出现重复 id：{ids:?}");
+        assert_eq!(ids.len(), 3, "3 条候选全部保留（不净丢尾部）：{ids:?}");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn query_embed_failure_degrade_keeps_full_limit_beyond_recall() {
+        // T9-M2：查询嵌入失败降级为纯 BM25 时须与 embedder-None 路径一致，
+        // 尊重全量 limit——不得复用按 HYBRID_RECALL=30 截断的 bm25 结果。
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        // 40 条均命中「降级」的记忆：BM25 命中数 > 30（HYBRID_RECALL）
+        for i in 0..40 {
+            lt.add(sem(
+                Some(&format!("降级标题{i:02}")),
+                &format!("降级正文包含回填关键词，编号 {i:02} 各不相同"),
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("embed boom"))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        let hits = lt
+            .hybrid_search("降级", &MemFilter::default(), 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            40,
+            "嵌入失败降级路径须尊重全量 limit（不得封顶 30）"
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_counts_errors_without_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        for i in 0..3 {
+            lt.add(sem(
+                Some(&format!("失败回填标题{i}")),
+                &format!("失败回填正文编号 {i}，各不相同"),
+                "personal:hjx",
+            ))
+            .await
+            .unwrap();
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        lt.set_embedder(Some(embedder_for(&server.uri())));
+
+        // 失败行保持缺失：本调用内不重复拾取（否则死循环），计数后终止
+        let rep = lt.backfill_embeddings(2).await.unwrap();
+        assert_eq!(rep.embedded, 0);
+        assert_eq!(rep.errors, 3);
+        assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
     }
 
     // ---- M5-T1：检索 recency/confidence 加权 + 命中回写 ----
