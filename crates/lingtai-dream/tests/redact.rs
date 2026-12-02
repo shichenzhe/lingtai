@@ -62,7 +62,7 @@ async fn upsert_transcript(lt: &Lingtai, session: &str, content: &str) {
 }
 
 /// 含各模式凭据的样本 transcript。
-const SECRET_CONTENT: &str = "部署时用了 postgres://lingtai:lingtai@127.0.0.1:15432/lingtai_test \
+const SECRET_CONTENT: &str = "部署时用了 postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test \
      和 api key sk-abcdefghijklmnop1234，还有 password=hunter2";
 
 /// encode：输入侧+产出侧双重过滤 + 报告计数 + 关态直通（R-M11-1）。

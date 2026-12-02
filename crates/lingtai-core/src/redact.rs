@@ -152,7 +152,7 @@ mod tests {
             ),
             (
                 "conn_string",
-                "dsn: postgres://lingtai:lingtai@127.0.0.1:15432/lingtai_test",
+                "dsn: postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test",
                 "postgres://",
             ),
             (
@@ -367,7 +367,7 @@ mod tests {
 
         // scheme 形态整段归 conn_string（单次命中、类正确；路径随整段
         // 一并吃掉——既有行为，cred_pair 不重复计）
-        let (out, n) = redact_text("postgres://lingtai:lingtai@127.0.0.1:15432/db");
+        let (out, n) = redact_text("postgres://lingtai:lingtai@127.0.0.1:15436/db");
         assert_eq!(n, 1, "scheme 形态只计 conn_string 一次：{out}");
         assert_eq!(out, "[REDACTED:conn_string]");
 

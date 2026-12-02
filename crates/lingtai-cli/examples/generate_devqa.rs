@@ -1408,7 +1408,7 @@ mod tests {
         assert_eq!(redact_hit("key sk-abc123def456ghi"), Some("api-key"));
         assert_eq!(redact_hit("Bearer AbCdEfGh12345678"), Some("bearer"));
         assert_eq!(
-            redact_hit("postgresql://lingtai:secretpw@127.0.0.1:15432/db"),
+            redact_hit("postgresql://lingtai:secretpw@127.0.0.1:15436/db"),
             Some("dsn-password")
         );
         assert_eq!(redact_hit("AKIAIOSFODNN7EXAMPLE"), Some("aws-akid"));
@@ -1451,7 +1451,7 @@ mod tests {
             "OpenAI 兼容端点（http://127.0.0.1:8002/v1）"
         ));
         assert!(!has_time_expr("监听 127.0.0.1:8421/mcp 的双传输网关"));
-        assert!(!has_time_expr("连 postgres@localhost:15432 建库"));
+        assert!(!has_time_expr("连 postgres@localhost:15436 建库"));
     }
 
     #[test]

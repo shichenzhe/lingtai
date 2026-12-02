@@ -12,7 +12,7 @@
 //! PG 臂沿 `LINGTAI_TEST_PG_DSN` env 门控先例（project_team.rs /
 //! pg.rs dual_tests 的 skip-warn 模式）：未设 → 跳过并告警，默认路径
 //! 零依赖 PG；sqlite 用例无条件跑（临时目录隔离）。dims=2 + tantivy
-//! 逃生舱与既有 PG 夹具同口径（15432 pgvector 容器无 pg_search）。
+//! 逃生舱与既有 PG 夹具同口径（15436 pgvector 容器无 pg_search）。
 //! handoffs 无 DAO 删除口（交接单底账只进不出），PG 臂 pre-clean 用
 //! 直连池 `DELETE FROM handoffs`（测试专用，断言集与 sqlite 侧逐字
 //! 同形的前提）。

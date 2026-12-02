@@ -41,7 +41,7 @@ async fn project_team_upsert_list_delete_roundtrip_sqlite() {
 }
 
 /// PG 同体用例（env 门控先例：`LINGTAI_TEST_PG_DSN` 未设 → skip-warn）。
-/// dims=2 + tantivy 逃生舱与 pg.rs dual_tests 夹具同口径（15432 pgvector
+/// dims=2 + tantivy 逃生舱与 pg.rs dual_tests 夹具同口径（15436 pgvector
 /// 容器无 pg_search）。共库前置清账：integration 测试触不到
 /// `truncate_for_test`（pub(crate)），经 DAO 自清 project_team 行（用例
 /// 自身残留 + 人工运维行，清后断言集与 sqlite 侧逐字同形）。

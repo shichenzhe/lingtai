@@ -15,7 +15,7 @@
 //!   `{weight,reason}`；无向边按 canonical 存储序
 //!   （[`crate::backend::canonical_edge`]，字典序小者为 src）定向存储，
 //!   匹配经无向变长路径 `*1..{hops}`——与 edges_for 递归 CTE 的双端
-//!   展开语义等价（等价性由双容器用例锁定）。
+//!   展开语义等价（等价性由双库用例锁定）。
 //! - [`Neo4jGraph`]（M24，spec §12.20）：Neo4j bolt 驱动（neo4rs）的
 //!   第三实现——**专业图数据库首例接入**，兑现 M23 适配层「接专业图库
 //!   = 加实现」承诺。与 AGE 两处级别差异（spec §12.20 明示）：①一致性
@@ -793,7 +793,7 @@ mod graph_tests {
         }
     }
 
-    /// sqlite + pg(15432) 双后端夹具（RelationalGraph 通用性）；TempDir
+    /// sqlite + pg(15436) 双后端夹具（RelationalGraph 通用性）；TempDir
     /// 与 PG 锁守卫活到测试结束（dual_tests Harness 同构）。
     struct RelHarness {
         cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
@@ -830,7 +830,7 @@ mod graph_tests {
         }
     }
 
-    /// AGE 容器夹具（15434）：PgStore（业务表）+ AgeGraph（图）同库；
+    /// AGE 容器夹具（15436 AGE 库）：PgStore（业务表）+ AgeGraph（图）同库；
     /// truncate 表 + 清空图。锁守卫活到测试体结束。
     struct AgeHarness {
         pg: PgStore,
@@ -1083,7 +1083,7 @@ mod graph_tests {
         }
     }
 
-    /// ② AGE round-trip（15434 真容器）：sync_edges 写入 → neighborhood
+    /// ② AGE round-trip（15436 AGE 库真容器）：sync_edges 写入 → neighborhood
     /// 读回（hop=2 跨两跳 + weight/reason/顶点元数据 round-trip +
     /// MERGE 幂等）。
     #[tokio::test]
@@ -1217,7 +1217,7 @@ mod graph_tests {
         assert_eq!(s2.edges.len(), 2, "MERGE 幂等无重复边");
     }
 
-    /// ③ rebuild 全量等表（15434）：图先污染（表外 stale 边）→ rebuild
+    /// ③ rebuild 全量等表（15436 AGE 库）：图先污染（表外 stale 边）→ rebuild
     /// 清空重灌返回表内边数 → 图内容 = memory_edges 表（同库 RelationalGraph
     /// 读表对照逐字节相等）。
     #[tokio::test]
@@ -1266,7 +1266,7 @@ mod graph_tests {
         }
     }
 
-    /// ④ 配置 "age" 扩展缺席 → attach 明确报错（15432 pgvector 容器无
+    /// ④ 配置 "age" 扩展缺席 → attach 明确报错（15436 pgvector 容器无
     /// age 扩展），文案含 CREATE EXTENSION 指引（R-M23-5：不静默回落）。
     #[tokio::test]
     async fn age_attach_missing_extension_fails_loud() {
@@ -1312,7 +1312,7 @@ mod graph_tests {
     }
 
     /// ⑥ 等价（R-M23-7 集合级口径）：同数据两实现 SubGraph 等价
-    /// （15432 relational + 15434 age 双容器；多 seed × hop 1/2 × scope
+    /// （15436 relational + 15436 age 双库；多 seed × hop 1/2 × scope
     /// 三态，id 归一到 fixture 位序后逐字段比较）。
     #[tokio::test]
     async fn two_impls_subgraph_equivalent() {
@@ -1321,7 +1321,7 @@ mod graph_tests {
         let _g = crate::pg::tests_pg_guard().lock().await;
         let h = relational_harness(false).await;
         let Some(rel_pg) = h.cases.iter().find(|c| c.0 == "pg").map(|c| c.1.clone()) else {
-            eprintln!("skip-warn: 15432 缺席，等价用例跳过");
+            eprintln!("skip-warn: 15436 缺席，等价用例跳过");
             return;
         };
         let Some(ah) = age_harness(false).await else {
@@ -1329,7 +1329,7 @@ mod graph_tests {
         };
         let rel = RelationalGraph::new(rel_pg.clone());
         let age_store = Arc::new(ah.pg.clone()) as Arc<dyn StoreBackend>;
-        // 同一 fixture 写进两库（15432 relational 表 + 15434 表）
+        // 同一 fixture 写进两库（15436 relational 表 + 15436 表）
         let mut order_by_store: Vec<Vec<String>> = Vec::new();
         for b in [&rel_pg, &age_store] {
             let mut ms = Vec::new();
@@ -1482,7 +1482,7 @@ mod graph_tests {
         assert_eq!(s3.edges.len(), 1, "AGE 写失败图侧无半写");
     }
 
-    /// ⑧ `$` 字面 reason round-trip（T2 评审 nit 的 T4 携带补测，15434
+    /// ⑧ `$` 字面 reason round-trip（T2 评审 nit 的 T4 携带补测，15436
     /// 真容器）：cypher_escape 的 `$` 美元转义（Critical-1 修复——裸 `$`
     /// 不透出 SQL 文本）此前只有纯函数单测
     /// 与探针实证——本用例经两条真实写路径（sync_edges 的 MERGE→SET 路与
@@ -1594,7 +1594,7 @@ mod graph_tests {
     }
 
     /// sqlite 库夹具（Neo4jGraph 的元数据/rebuild 源——解耦首例的存储
-    /// 侧；PG 侧由 AGE 夹具的 15434 承担）。
+    /// 侧；PG 侧由 AGE 夹具的 15436 承担）。
     fn sqlite_arc(dir: &tempfile::TempDir) -> Arc<dyn StoreBackend> {
         let s = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
         Arc::new(s) as Arc<dyn StoreBackend>
@@ -1911,9 +1911,9 @@ mod graph_tests {
         );
     }
 
-    /// ⑬ 三实现等价（R-M24-5 矩阵，R-M16-7 集合级口径）：15432
-    /// relational + 15434 AGE + 17687 Neo4j 同 fixture 同查询集合一致
-    ///（Neo4j 元数据源 = 15434 业务表——AGE 同库；多 seed × hop 1/2 ×
+    /// ⑬ 三实现等价（R-M24-5 矩阵，R-M16-7 集合级口径）：15436
+    /// relational + 15436 AGE + 17687 Neo4j 同 fixture 同查询集合一致
+    ///（Neo4j 元数据源 = 15436 业务表——AGE 同库；多 seed × hop 1/2 ×
     /// scope 态，id 归一到 fixture 位序后逐字段比较）。
     #[tokio::test]
     async fn three_impls_subgraph_equivalent() {
@@ -1922,7 +1922,7 @@ mod graph_tests {
         let _g = crate::pg::tests_pg_guard().lock().await;
         let h = relational_harness(false).await;
         let Some(rel_pg) = h.cases.iter().find(|c| c.0 == "pg").map(|c| c.1.clone()) else {
-            eprintln!("skip-warn: 15432 缺席，三实现等价用例跳过");
+            eprintln!("skip-warn: 15436 缺席，三实现等价用例跳过");
             return;
         };
         let Some((uri, user, pass)) = neo4j_env() else {
@@ -1930,7 +1930,7 @@ mod graph_tests {
             return;
         };
         let Some(ah) = age_harness(false).await else {
-            eprintln!("skip-warn: 15434 缺席，三实现等价用例跳过");
+            eprintln!("skip-warn: 15436 缺席，三实现等价用例跳过");
             return;
         };
         let _n4g = NEO4J_GUARD.lock().await;
@@ -1940,7 +1940,7 @@ mod graph_tests {
             .expect("attach Neo4j 容器");
         n4.wipe_for_test().await.unwrap();
         let rel = RelationalGraph::new(rel_pg.clone());
-        // 同一 fixture 写进两库（15432 relational 表 + 15434 业务表）
+        // 同一 fixture 写进两库（15436 relational 表 + 15436 业务表）
         let mut order_by_store: Vec<Vec<String>> = Vec::new();
         for b in [&rel_pg, &age_store] {
             let mut ms = Vec::new();

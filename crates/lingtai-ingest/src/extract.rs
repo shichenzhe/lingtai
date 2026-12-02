@@ -308,7 +308,7 @@ mod tests {
     fn redaction_hits_each_rule_and_counts() {
         let mut red = Redactor::new();
         let text = "key hd123*pos and sk-abc123XYZ plus Bearer hd123*pos; \
-                    dsn postgresql://lingtai:lingtai@127.0.0.1:15432/lingtai_test and \
+                    dsn postgresql://lingtai:lingtai@127.0.0.1:15436/lingtai_test and \
                     plain postgres://u:secret@db host; AKIA6KXJSKKNFOCF7G4B and \
                     jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4";
         let out = red.scrub(text);
@@ -316,7 +316,7 @@ mod tests {
         assert!(!out.contains("sk-abc123XYZ"), "api key 抹除：{out}");
         assert!(!out.contains("Bearer hd123"), "bearer 串抹除：{out}");
         assert!(
-            out.contains("postgresql://lingtai:***@127.0.0.1:15432/lingtai_test"),
+            out.contains("postgresql://lingtai:***@127.0.0.1:15436/lingtai_test"),
             "DSN 保结构只抹密码：{out}"
         );
         assert!(

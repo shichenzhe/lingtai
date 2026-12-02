@@ -2951,7 +2951,7 @@ mod tests {
         );
     }
 
-    /// AGE 主路径 open 链冒烟（M23）：15434 真容器（`LINGTAI_TEST_AGE_DSN`
+    /// AGE 主路径 open 链冒烟（M23）：AGE DSN 真容器（15436 三库矩阵）（`LINGTAI_TEST_AGE_DSN`
     /// skip-if-missing 门）——graph_backend="age" 时 open 成功 = 扩展预检
     /// + 专用池 + 图就位 + 钩子注入 + 启动 rebuild 全链过；门面邻域查询
     /// 可用（空库空集）。**注意**：该容器测试库由 lingtai-core graph_tests
@@ -2968,7 +2968,7 @@ mod tests {
         cfg.storage.backend = "postgres".into();
         cfg.storage.data_dir = dir.path().display().to_string();
         cfg.storage.postgres.dsn = Some(dsn);
-        // 15434 容器无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
+        // 15436 AGE 库无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
         cfg.storage.postgres.bm25_backend = "tantivy".into();
         cfg.storage.postgres.graph_backend = "age".into();
         // M25 真用例探活注记（模板，两处同款）：真 PG 用例若尾部
@@ -4009,7 +4009,7 @@ model = "vlm"
         cfg.storage.backend = "postgres".into();
         cfg.storage.postgres.dsn = Some(isolated);
         cfg.storage.postgres.max_pool = 2;
-        // M16：15432 容器无 pg_search——显式 tantivy 逃生舱（R-M16-1 前
+        // M16：15436 容器无 pg_search——显式 tantivy 逃生舱（R-M16-1 前
         // 现状；缺省 pg_search 会在该容器上启动报错）
         cfg.storage.postgres.bm25_backend = "tantivy".into();
         // M25 真用例探活注记（模板，两处同款）：真 PG 用例若尾部

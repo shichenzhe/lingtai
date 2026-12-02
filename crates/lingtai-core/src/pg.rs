@@ -8070,7 +8070,7 @@ async fn fetch_vertex_meta(
 /// AGE 邻域查询（M23，AgeGraph::graph_neighborhood 的 SQL 面；AGE 池上
 /// 执行——会话前置已由 after_connect 挂载）。边集 = 无向变长路径
 /// `*1..{hops}` UNWIND 展开去重（与 edges_for 递归 CTE 双端展开语义
-/// 等价——等价性由双容器用例锁定）；节点集 = 边端点的图内顶点（scope
+/// 等价——等价性由双库用例锁定）；节点集 = 边端点的图内顶点（scope
 /// 属性在场过滤——悬空裸顶点不外泄，与 relational 侧元数据缺席剔除
 /// 同口径）；装配经 [`crate::graph::assemble_subgraph`]（canonical 归一
 /// + 确定性排序，两实现同构）。
@@ -19641,7 +19641,7 @@ mod dual_tests {
     }
 
     /// M16 F4（task-A review）：pg_search 扩展缺失分支的容器级锚定——
-    /// 原 15432（pgvector 镜像：vector 在、pg_search 控制文件不存在）+
+    /// 原 15436（pgvector 镜像：vector 在、pg_search 控制文件不存在）+
     /// 缺省 `Bm25Backend::PgSearch` connect → 三形态部署指引文案报错
     /// （不静默回退）。镜像 R-M3-3 vector 用例；错误发生在 migrate 之前，
     /// 不对共享库留任何副作用。
@@ -19836,7 +19836,7 @@ mod dual_tests {
         let fake = PgStore {
             pool: s.pool.clone(),
             _guard: s._guard.clone(),
-            dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15432/lingtai_test".to_string(),
+            dsn: "postgres://lingtai:hunter2-secret@127.0.0.1:15436/lingtai_test".to_string(),
             dims: 2,
             bm25: Bm25Backend::Tantivy,
             edge_sync: Arc::new(std::sync::RwLock::new(None)),
@@ -20062,7 +20062,7 @@ mod dual_tests {
     }
 
     /// 通道分叉基础矩阵（无需容器）：sqlite 恒 false + trait 默认 `None`；
-    /// 15432（pgvector，无 pg_search）显式 tantivy → false + `None`；
+    /// 15436（pgvector，无 pg_search）显式 tantivy → false + `None`；
     /// 15433（pg_search）→ true + `Some`。
     #[tokio::test]
     async fn bm25_native_flags_and_default_fallback() {
@@ -20078,7 +20078,7 @@ mod dual_tests {
                 .is_none(),
             "trait 默认实现返回 None（不覆写 = 回落）"
         );
-        // 15432：tantivy 逃生舱 → false + None（= M16 前现状）
+        // 15436：tantivy 逃生舱 → false + None（= M16 前现状）
         if let Some(case) = pg_only().await {
             let pg = &case.store;
             assert!(!pg.bm25_native(), "tantivy 逃生舱不承担内置 BM25");
@@ -20698,7 +20698,7 @@ mod dual_tests {
 
     /// connect 建索引 + 自愈（spec §12.12-5）：pg_search 模式 connect 后
     /// `idx_memories_bm25` 在场且版本账记 9；DROP INDEX 后重连自愈重建。
-    /// 对照（15432，tantivy 逃生舱）：账照记 9 但不建索引、`bm25_native`
+    /// 对照（15436，tantivy 逃生舱）：账照记 9 但不建索引、`bm25_native`
     /// false（R-M16-1 条件分叉）。
     #[tokio::test]
     async fn pgsearch_index_created_and_self_heals() {
@@ -20764,7 +20764,7 @@ mod dual_tests {
             );
         }
 
-        // 对照：15432 tantivy 逃生舱——账记 9 但不建索引
+        // 对照：15436 tantivy 逃生舱——账记 9 但不建索引
         if let Ok(dsn2) = std::env::var("LINGTAI_TEST_PG_DSN") {
             let _g = PG_GUARD.lock().await;
             let s = PgStore::connect(&dsn2, 2, Bm25Backend::Tantivy)
