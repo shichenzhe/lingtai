@@ -935,7 +935,7 @@ impl SqliteStore {
                 tracing::info!(
                     dims,
                     "mem_vec 表缺失（user_version=5 已记账）：自愈补建空向量表，\
-                     lingtai embed 可全量回填（M4-A1）"
+                     lingtai embed 可全量回填"
                 );
                 migrate_v5(&conn, dims).context("self-heal recreate mem_vec (vec0)")?;
             }
@@ -1190,7 +1190,7 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
-    /// 按 id 原样读取（不触 last_accessed_at——M9-T3 授权探查专用无副作用读）。
+    /// 按 id 原样读取（不触 last_accessed_at——授权探查专用无副作用读）。
     pub(crate) fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
         let conn = self.inner.conn.lock().unwrap();
         conn.query_row(
@@ -1202,7 +1202,7 @@ impl SqliteStore {
         .map_err(Into::into)
     }
 
-    /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写）。
+    /// 批量回写 last_accessed_at = now（检索命中路径的异步回写）。
     /// 空切片空转（不构造 `IN ()`）；未命中 id 静默（幂等，不构成错误）。
     pub(crate) fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
         if ids.is_empty() {
@@ -1220,7 +1220,7 @@ impl SqliteStore {
 
     /// 整体更新：同一事务内先把旧行快照写入 memory_versions（version_no 递增），再改写全部内容字段。
     ///
-    /// TOCTOU 收口（T-C4，T6-M1）：archived 守卫下沉进 UPDATE 的 WHERE 原子
+    /// TOCTOU 收口：archived 守卫下沉进 UPDATE 的 WHERE 原子
     /// 判定——行已归档而本次写会把状态带离 archived（调用方在 get 后被并发
     /// 归档的过期合并值）时拒绝；被拒写连同其版本快照随事务回滚，归档行
     /// 不被复活（复活的唯一正门是 [`SqliteStore::rollback_memory`]）。携带的
@@ -1789,7 +1789,7 @@ impl SqliteStore {
     /// (owner, machine, session_id) 旧行，再照旧 DELETE+INSERT，返回旧记录
     /// 与 [`ReplaceKind::classify`] 纯字节判定（无旧行——首次上传——
     /// `replaced = None`）。写路径为传统先删后插（保持新 id 语义，T4 按
-    /// sources 中 transcript id 幂等判重，见裁定 R-M2-3；先删后插、每次新
+    /// sources 中 transcript id 幂等判重；先删后插、每次新
     /// ULID）。
     pub(crate) fn upsert_transcript_tristate(
         &self,
@@ -1983,7 +1983,7 @@ impl SqliteStore {
     }
 
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多 `limit` 条。
-    /// `after_id` 为 None 时从头扫。M2-4 编码级（dream）的扫描入口。
+    /// `after_id` 为 None 时从头扫。编码级（dream）的扫描入口。
     /// **全局扫描跨 owner**——owner 过滤在 dream 侧。
     /// core 门面过渡面（批 5 门面退役后收敛）。
     pub fn unprocessed_transcripts(
@@ -2150,7 +2150,7 @@ impl SqliteStore {
     pub(crate) fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
         let personal = format!("personal:{username}");
         let conn = self.inner.conn.lock().unwrap();
-        // 判主谓词走 [`Self::PERSONAL_PRED`] 单点（M4 修复：purge 侧同常量
+        // 判主谓词走 [`Self::PERSONAL_PRED`] 单点（purge 侧同常量复用
         // ——消除双份物理拷贝的漂移面）
         let mut stmt = conn.prepare(&format!(
             "SELECT {MEMORY_COLS} FROM memories
@@ -2484,7 +2484,7 @@ impl SqliteStore {
     }
 
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
-    /// M2-5 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
+    /// 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
     /// （同一条可被连续多轮命中；置 conflict 后自然退出抽样池）。
     pub(crate) fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -2505,7 +2505,7 @@ impl SqliteStore {
     }
 
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
-    /// DESC, id ASC`，与 list_memories 同确定性排序）。M5-T2 升级级
+    /// DESC, id ASC`，与 list_memories 同确定性排序）。升级级
     /// （dream upgrade）的扫描窗口：无水位、每轮取最近窗口。
     pub(crate) fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -2525,7 +2525,7 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 衰减级（dream decay，M7）扫描窗口（M8-T3 起带 ULID 游标，R-M8-4）：
+    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
     /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
     /// created_at——COALESCE 同语义）+ id > after（None 从头扫）。cutoff
     /// 与库内时间戳同形（RFC3339 定长纳秒串），字典序 = 时间序。
@@ -2553,7 +2553,7 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// confidence 直写（R-M7-1）：不落版本链快照、不刷 modified_at——
+    /// confidence 直写：不落版本链快照、不刷 modified_at——
     /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
     pub(crate) fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
         anyhow::ensure!(
@@ -2962,7 +2962,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    // ---- M9-T2：scope_acl DAO（v6 表；与 PG 实现等价，双后端参数化测试） ----
+    // ---- scope_acl DAO（v6 表；与 PG 实现等价，双后端参数化测试） ----
 
     /// 全部 ACL 行，按 `(scope, user)` 升序（确定性，与 PG 同形）。
     pub(crate) fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
@@ -3840,10 +3840,10 @@ impl SqliteStore {
         Ok(hit != 0)
     }
 
-    // ---- M2-9→M3-3：向量缓存 DAO（v5 起落 sqlite-vec vec0 表 mem_vec） ----
+    // ---- 向量缓存 DAO（v5 起落 sqlite-vec vec0 表 mem_vec） ----
 
     /// 向量行 UPSERT（同 memory_id 同维度整行覆盖）。dim 与 vec 长度不符
-    /// 拒绝（防写坏行）；dim 与库内固定维度不符明确报错（R-M3-6，与 PG
+    /// 拒绝（防写坏行）；dim 与库内固定维度不符明确报错（与 PG
     /// 同口径）。vec0 不支持 INSERT OR REPLACE / ON CONFLICT → UPDATE
     /// 命中 0 行再 INSERT（单连接 Mutex 串行，无竞态窗口）。BLOB = f32
     /// 小端字节序列（vec0 原生编码）。
@@ -3860,7 +3860,7 @@ impl SqliteStore {
         );
         anyhow::ensure!(
             dim == self.inner.dims,
-            "vector dim {dim} != store dims {} (R-M3-6: dims fixed at open) \
+            "vector dim {dim} != store dims {} (dims fixed at open) \
              for memory {memory_id}",
             self.inner.dims
         );
@@ -3923,7 +3923,7 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// KNN 余弦近邻（M3-3；R-M4-1 扩 filter）：vec0 `WHERE embedding
+    /// KNN 余弦近邻（扩 filter）：vec0 `WHERE embedding
     /// MATCH ? AND k = ?` 下推（KNN 查询原生按距离升序返回）。查询向量以
     /// f32 小端 BLOB 绑定（与存储同编码，无文本精度环节）；
     /// distance_metric=cosine → distance = 余弦距离，score = 1 - distance。
@@ -3931,7 +3931,7 @@ impl SqliteStore {
     /// cosine 零范数守卫同语义）；随后按 (score desc, id asc) 重排——引擎
     /// 原生序对 NULL 行的落点与 PG 的 NaN 排序不同，重排后双后端逐条一致。
     ///
-    /// pre-filter（R-M4-1 sqlite 轨）：over-fetch 迭代扩窗 k→3k→9k——
+    /// pre-filter（sqlite 轨）：over-fetch 迭代扩窗 k→3k→9k——
     /// 每轮取窗口内原始近邻（按距离序），逐 id 经 memories 行判定
     /// [`KnnFilter`]；窗内合格数不足 k 且窗口未到 9k 上限即 3 倍扩窗
     /// 重取（窗口返回行数 < 窗口大小说明库内向量已取尽，也停）。
@@ -3958,7 +3958,7 @@ impl SqliteStore {
     ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             query_vec.len() == self.inner.dims,
-            "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
+            "query vector dim {} != store dims {} (dims fixed at open)",
             query_vec.len(),
             self.inner.dims
         );
@@ -4068,7 +4068,7 @@ impl SqliteStore {
             .context("prepare knn filter check")?;
         let mut out: Vec<(String, f32)> = Vec::new();
         let mut window = k;
-        let cap = 9usize.saturating_mul(k); // R-M4-1：k→3k→9k 上限
+        let cap = 9usize.saturating_mul(k); // k→3k→9k 上限
         loop {
             let mut stmt = conn
                 .prepare(
@@ -4127,7 +4127,7 @@ impl SqliteStore {
     // ---- transcripts 段向量 DAO（vec0 虚表 transcript_vec） ----
 
     /// 段向量行 UPSERT（同段 id 整行覆盖，[`SqliteStore::upsert_vector`]
-    /// 同口径）：embedding 长度与库内固定维度不符明确报错（R-M3-6）；
+    /// 同口径）：embedding 长度与库内固定维度不符明确报错；
     /// vec0 不支持 INSERT OR REPLACE → UPDATE 命中 0 行再 INSERT（单连接
     /// Mutex 串行，无竞态窗口）。
     ///
@@ -4144,7 +4144,7 @@ impl SqliteStore {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             embedding.len() == self.inner.dims,
-            "embedding dim {} != store dims {} (R-M3-6: dims fixed at open) \
+            "embedding dim {} != store dims {} (dims fixed at open) \
              for transcript {transcript_id}",
             embedding.len(),
             self.inner.dims
@@ -4219,7 +4219,7 @@ impl SqliteStore {
     ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             qvec.len() == self.inner.dims,
-            "query vector dim {} != store dims {} (R-M3-6: dims fixed at open)",
+            "query vector dim {} != store dims {} (dims fixed at open)",
             qvec.len(),
             self.inner.dims
         );
@@ -4258,7 +4258,7 @@ impl SqliteStore {
             .context("prepare transcript knn filter check")?;
         let mut out: Vec<(String, f32)> = Vec::new();
         let mut window = k;
-        let cap = 9usize.saturating_mul(k); // R-M4-1：k→3k→9k 上限
+        let cap = 9usize.saturating_mul(k); // k→3k→9k 上限
         loop {
             let mut stmt = conn
                 .prepare(
@@ -4308,7 +4308,7 @@ impl SqliteStore {
     }
 
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
-    /// M2-4 幂等判重（裁定 R-M2-3）：以完整 source
+    /// 幂等判重：以完整 source
     /// `lt:t:<machine>:<date>:<transcript id>` 作 prefix 查是否已编码过。
     /// 用 `json_each` 展开数组 + `substr` 前缀比较（无 LIKE 通配语义，
     /// `_`/`%` 等机器名特殊字符不受影响）。
@@ -5378,7 +5378,7 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// `/api/stats` 计数聚合（M7-T2）：**单条语句**——标量子查询收拢三个
+    /// `/api/stats` 计数聚合：**单条语句**——标量子查询收拢三个
     /// COUNT 与两个 `json_group_object` 动态 pivot（分布 = GROUP BY 后
     /// 聚成 JSON 对象；空表聚合为 NULL，COALESCE 回 `'{}'`）。分布键序
     /// 由 [`count_pairs`] 在 Rust 侧归一为 key 升序。
@@ -5406,7 +5406,7 @@ impl SqliteStore {
         })
     }
 
-    /// `/api/stats` 的 dream 段回放（M7-T2）：逐 kind 取最新一条 payload
+    /// `/api/stats` 的 dream 段回放：逐 kind 取最新一条 payload
     /// （`at DESC, id ASC` 同 [`Self::list_recent_events`] 的确定性次序；
     /// kind 集由调用方给定且恒小，逐条 LIMIT 1 即原生且线性）。
     pub(crate) fn latest_event_payloads(
@@ -5436,7 +5436,7 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// 用 `VACUUM INTO` 导出独立快照（M6-B2 原子写，R-M6-2：临时名 +
+    /// 用 `VACUUM INTO` 导出独立快照（原子写：临时名 +
     /// rename 两步）：先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
     /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
     /// 不存在，恢复侧只认正式名。临时名已存在时先删除（`VACUUM INTO`
@@ -6644,7 +6644,7 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.snapshot_to(&dst)).await
     }
 
-    /// sqlite 后端标识（M4-B3；M4-C 起为编译期强制覆盖——trait 无默认）。
+    /// sqlite 后端标识（编译期强制覆盖——trait 无默认）。
     fn backend_name(&self) -> &'static str {
         "sqlite"
     }
@@ -7081,7 +7081,7 @@ mod tests {
 
     fn tmp_store() -> TmpStore {
         let dir = tempfile::tempdir().unwrap();
-        // dims=2：向量用例的最小维度（R-M3-6：dims 在 open 固定）
+        // dims=2：向量用例的最小维度（dims 在 open 固定）
         let store = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
         TmpStore { store, _dir: dir }
     }
@@ -7406,7 +7406,7 @@ mod tests {
         assert!(!by_id(&t_ok.id).untrusted, "可信行 false 位");
     }
 
-    /// M5-T1：批量回写命中时间——只动传入 id、空切片空转、未知 id 静默。
+    /// 批量回写命中时间——只动传入 id、空切片空转、未知 id 静默。
     /// 经 list_memories 读回（不经 get，避免其自带单条刷新污染观察）。
     #[test]
     fn touch_accessed_sets_only_requested_ids() {
@@ -7488,7 +7488,7 @@ mod tests {
         assert_eq!(got.content, "[{\"role\":\"user\"}]");
     }
 
-    // ---- M2-2：transcripts 按 (machine, session_id) upsert + 迁移 v2 ----
+    // ---- transcripts 按 (machine, session_id) upsert + 迁移 v2 ----
 
     fn nt(session_id: &str, content: &str) -> NewTranscript {
         NewTranscript {
@@ -9125,9 +9125,9 @@ mod tests {
         );
     }
 
-    // ---- M2-4：dream_state kv（迁移 v3）+ 水位扫描 + sources 前缀判重 ----
+    // ---- dream_state kv（迁移 v3）+ 水位扫描 + sources 前缀判重 ----
 
-    // ---- M9-T2：scope_acl（迁移 v6 + DAO + CHECK 约束） ----
+    // ---- scope_acl（迁移 v6 + DAO + CHECK 约束） ----
 
     // ---- team_members + scope_meta(v15 迁移 + DAO + 自愈) ----
 
@@ -10074,7 +10074,7 @@ mod tests {
         s.add_memory(&m2).unwrap();
         let m3 = s.add_memory(&nm("无来源记忆")).unwrap();
 
-        // 完整 source 精确命中（R-M2-3 幂等判重路径）
+        // 完整 source 精确命中（幂等判重路径）
         assert_eq!(
             s.memories_by_source("lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa")
                 .unwrap(),
@@ -10105,7 +10105,7 @@ mod tests {
 
     #[test]
     fn random_active_episodic_filters_type_status_and_limit() {
-        // M2-5 纠错级抽查入口：只抽 active episodic，LIMIT 生效，0 → 空
+        // 纠错级抽查入口：只抽 active episodic，LIMIT 生效，0 → 空
         let s = tmp_store();
         let mut a1 = nm("active episodic 甲");
         a1.status = MemoryStatus::Active;
@@ -10144,7 +10144,7 @@ mod tests {
 
     #[test]
     fn recent_active_episodic_orders_by_modified_desc_and_limits() {
-        // M5-T2 升级级扫描窗口：只收 active episodic，modified_at DESC（最近
+        // 升级级扫描窗口：只收 active episodic，modified_at DESC（最近
         // 优先）+ id ASC 确定性排序，LIMIT 生效，0 → 空
         let s = tmp_store();
         let mut a1 = nm("升级窗口甲");
@@ -10179,9 +10179,9 @@ mod tests {
         );
     }
 
-    /// M7 衰减级窗口：三型 + active + 超龄（last_accessed 优先、NULL 回落
+    /// 衰减级窗口：三型 + active + 超龄（last_accessed 优先、NULL 回落
     /// created_at）；user/feedback/pending/conflict/fresh 排除；id ASC
-    /// （M8-T3 游标分页键）；LIMIT 与 after 游标生效。
+    /// （游标分页键）；LIMIT 与 after 游标生效。
     #[test]
     fn stale_memories_filters_types_statuses_age_and_orders() {
         let s = tmp_store();
@@ -10253,7 +10253,7 @@ mod tests {
         let one = s.stale_memories(90, None, 1).unwrap();
         assert_eq!(one.len(), 1, "LIMIT 生效");
         let all = s.stale_memories(90, None, 100).unwrap();
-        // id ASC（ULID 字典序 = 时间序——M8-T3 游标分页键）
+        // id ASC（ULID 字典序 = 时间序——游标分页键）
         let mut window_ids = vec![
             older_sem.id.as_str(),
             old_epis.id.as_str(),
@@ -10267,9 +10267,9 @@ mod tests {
         );
         assert_eq!(
             one[0].id, window_ids[0],
-            "limit=1 取 id 升序首位（M8-T3 起按游标序而非陈旧度）"
+            "limit=1 取 id 升序首位（按游标序而非陈旧度）"
         );
-        // 游标分页（M8-T3）：after 之后扫，窗口按 id 推进
+        // 游标分页：after 之后扫，窗口按 id 推进
         let page2 = s.stale_memories(90, Some(window_ids[0]), 100).unwrap();
         assert_eq!(
             page2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
@@ -10303,7 +10303,7 @@ mod tests {
         }
     }
 
-    /// R-M7-1 confidence 直写：不落版本链快照、不刷 modified_at；值域校验；
+    /// confidence 直写：不落版本链快照、不刷 modified_at；值域校验；
     /// 未知 id → NotFound。
     #[test]
     fn adjust_confidence_direct_writes_without_snapshot() {
@@ -10322,10 +10322,7 @@ mod tests {
         let updated = s.adjust_confidence(&m.id, 0.42).unwrap();
         assert_eq!(updated.confidence, 0.42);
         assert_eq!(updated.modified_at, modified_before, "不得刷 modified_at");
-        assert!(
-            s.list_versions(&m.id).unwrap().is_empty(),
-            "直写不进版本链（R-M7-1）"
-        );
+        assert!(s.list_versions(&m.id).unwrap().is_empty(), "直写不进版本链");
 
         // 读回一致；再写一次幂等覆盖
         let got = s
@@ -10389,7 +10386,7 @@ mod tests {
         );
     }
 
-    /// M6-B2（R-M6-2）：成功路径不留 .tmp——两步落盘（临时名 + rename）
+    /// 成功路径不留 .tmp——两步落盘（临时名 + rename）
     /// 后正式名完整、临时名消失。
     #[test]
     fn snapshot_leaves_no_tmp_leftover() {
@@ -10405,7 +10402,7 @@ mod tests {
         );
     }
 
-    /// M6-B2（R-M6-2）：写临时名阶段失败（临时路径被占为目录 →
+    /// 写临时名阶段失败（临时路径被占为目录 →
     /// `VACUUM INTO` 拒绝）→ 正式名**不存在**——半成品只可能以 .tmp 形态
     /// 残留，恢复侧只认正式名即天然安全。
     #[test]
@@ -10528,7 +10525,7 @@ mod tests {
 
     #[test]
     fn open_rejects_future_schema_version() {
-        // T-B3（T2-M1）前向降级守卫：user_version > SQLITE_SCHEMA_VERSION 的库由
+        // 前向降级守卫：user_version > SQLITE_SCHEMA_VERSION 的库由
         // 更新版本的 LingTai 创建——拒绝降级打开（明确报错含两个版本号），
         // 绝不静默跑旧迁移/回写版本号
         let f = tempfile::NamedTempFile::new().unwrap();
@@ -10689,7 +10686,7 @@ mod tests {
         );
     }
 
-    /// T-C4（T6-M1 TOCTOU 收口）：archived 守卫下沉 store 层单事务条件更新。
+    /// TOCTOU 收口：archived 守卫下沉 store 层单事务条件更新。
     /// 不变式"不得把 archived 行改写为非 archived 状态"在 UPDATE 的 WHERE
     /// 里原子判定——调用方 get→act 之间被并发归档的过期合并写不再复活行，
     /// 且被拒写连同其版本快照一并回滚。
@@ -10763,7 +10760,7 @@ mod tests {
         ));
     }
 
-    /// `get_memory_quiet` 不触 `last_accessed_at`（M9-T3：授权探查专用
+    /// `get_memory_quiet` 不触 `last_accessed_at`（授权探查专用
     /// 无副作用读——REST set_status/rollback/versions 的 scope 预取不得
     /// 污染 recency 信号；对照 `get_memory` 命中即刷新）。
     #[test]
@@ -11049,7 +11046,7 @@ mod tests {
         assert_eq!(limited.len(), 1);
     }
 
-    // ---- M2-9→M3-3：向量缓存 DAO（v5 起落 sqlite-vec vec0 表） ----
+    // ---- 向量缓存 DAO（v5 起落 sqlite-vec vec0 表） ----
 
     #[test]
     fn vectors_roundtrip_upsert_and_missing_scan() {
@@ -11093,13 +11090,13 @@ mod tests {
         // dim 与 vec 长度不符 → 拒绝（防写坏行）
         assert!(s.upsert_vector(&m3.id, 2, &[0.1]).is_err());
 
-        // R-M3-6（M3-3 起 SQLite 与 PG 同口径）：dim 与库内固定维度不符
+        // dim 与库内固定维度不符（SQLite 与 PG 同口径）
         // → 明确报错（v4 时代"同 id 换维度整行覆盖"是单文件实现细节，
         // vec0 表维度固定后不再允许）
         let err = s.upsert_vector(&m3.id, 3, &[0.0, 0.5, 1.0]).unwrap_err();
         assert!(
             format!("{err:#}").contains("dims"),
-            "R-M3-6 维度不符应明确报错：{err:#}"
+            "维度不符应明确报错：{err:#}"
         );
 
         // 缺向量扫描只剩 m3；limit=0 → 空
@@ -11108,7 +11105,7 @@ mod tests {
         let _ = m3;
     }
 
-    /// M4-A1（M3 终审 Minor-1）向量表自愈：README「换模型重建向量表」路径
+    /// 向量表自愈：README「换模型重建向量表」路径
     /// 是 `user_version=5` 已记账但 `mem_vec` 被 DROP → 重开须 info 日志 +
     /// 按当前 open dims 补建**空表**（而非把 no such table 留给 embed 的
     /// 回填写入）；原记忆回到缺向量扫描，`lingtai embed` 直接可回填。
@@ -11152,7 +11149,7 @@ mod tests {
         // embed 回填写入路径直接走通，且表按新 dims 建
         s2.upsert_vector(&m_id, 3, &[0.1, 0.2, 0.3]).unwrap();
         assert_eq!(s2.get_all_vectors().unwrap().len(), 1);
-        // heal→knn e2e（M4-C，A 批递延 Minor-1）：自愈表不止可写——回填后
+        // heal→knn e2e：自愈表不止可写——回填后
         // KNN 即在自愈的 vec0 表上命中，完整还原「DROP → 重开 → embed →
         // 检索恢复向量路」的换模型重建链路（与 PG 侧同款断言）
         let hits = s2
@@ -11351,7 +11348,7 @@ mod tests {
         }
     }
 
-    /// M4-C（B 批递延）R-M4-1 sqlite 轨 9k 终止分支：k=1 时扩窗序列为
+    /// sqlite 轨 9k 终止分支：k=1 时扩窗序列为
     /// 1→3→9（cap = 9k = 9）——数十条**全被过滤**的近邻把 9 窗填满时，
     /// 扩窗必须停在 9k 上限返回（窗内过滤后仍不足即真不足），不得越过
     /// 上限继续扩窗（无上限即潜在全库扫描）。对照：过滤项只占 2 个近邻
@@ -11928,7 +11925,7 @@ mod tests {
         assert!(!hits.iter().any(|(id, _)| *id == qualified.id));
     }
 
-    // ---- M3-1：trait 对象收口烟囱（收口成立的证据，非新行为断言） ----
+    // ---- trait 对象收口烟囱（收口成立的证据，非新行为断言） ----
 
     /// 装箱为 `Arc<dyn StoreBackend>` 后经 dyn 派发 + 阻塞池桥接走通
     /// 写→读→条件更新→版本链全链路（语义断言与同步路径既有测试同款）。

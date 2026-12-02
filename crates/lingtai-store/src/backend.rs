@@ -2836,7 +2836,7 @@ mod tests {
             !view.is_visible("personal:carol"),
             "无行他人 personal 不可见"
         );
-        // 显式行覆盖默认（personal 可分享，R-M9-6 行>默认）：
+        // 显式行覆盖默认（personal 可分享，行>默认）：
         // (personal:alice, bob) 命中 → 可见
         assert!(
             view.is_visible("personal:alice"),

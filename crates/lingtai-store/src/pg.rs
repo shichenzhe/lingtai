@@ -1181,7 +1181,7 @@ impl PgStore {
         }))
     }
 
-    /// 测试置零（R-M3-7）：清全部数据表，RESTART IDENTITY CASCADE。
+    /// 测试置零：清全部数据表，RESTART IDENTITY CASCADE。
     /// memory_edges 入列（边行是测试数据——不清会跨用例残留，
     /// edges_for 的去重边集断言会被污染）。project_team 入列
     /// （归属映射行同属测试数据——不清会跨用例残留，list 的全量
@@ -1223,7 +1223,7 @@ impl PgStore {
     /// 的 owner 无关行；视图 DDL 单源 [`VIEW_SCOPE_VISIBLE`]）。本人库判主：
     /// 精确命中两段，或 `personal:<me>:` 冒号后继 = 三段项目子 scope
     /// 归首段 owner，spec §A1-2）。四通道：① 本人 personal 精确/子树；
-    /// ② 显式 ACL 行精确命中（行 > 档位，R-M9-6）；③ 成员通道
+    /// ② 显式 ACL 行精确命中（行 > 档位）；③ 成员通道
     /// （team_members 子查询，scope 落在本人任一成员根子树）；④ 档位收紧
     /// （scope_meta private 反连接——`substr(scope, 1, 9) <> 'personal:'`
     /// 收紧 personal 豁免，本人/显式行通道先判不受档位影响）；⑤ 其余可见
@@ -1494,12 +1494,12 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tx.commit().await.context("commit migration v17")?;
         }
     }
-    // M4-A1 向量表自愈（M3 终审 Minor-1）：`schema_migrations` 已记 v4/v5 但
+    // 向量表自愈：`schema_migrations` 已记 v4/v5 但
     // `memory_vectors` 缺失（README「换模型重建向量表」路径 DROP 表后重启）
     // → info 日志 + 按当前 dims 补建空表与 HNSW 索引（原样重放 v4/v5 的
     // 幂等 DDL），随后的 `lingtai embed` 回填直接走通。只补表缺失：vector
-    // 扩展缺失仍在上文 connect 预检处明确报错（R-M3-3 口径不变）。
-    // M4-C（A 批递延 Minor-2）：补建 v4/v5 语句收进**单事务**——若 CREATE
+    // 扩展缺失仍在上文 connect 预检处明确报错（口径不变）。
+    // 补建 v4/v5 语句收进**单事务**——若 CREATE
     // TABLE 与 CREATE INDEX 之间被打断，下次 connect 的 presence 探测见表
     // 即跳过自愈，HNSW 将永不补建（正常迁移路径有版本账逐版兜底，无此问题）。
     if current >= 4 {
@@ -1513,7 +1513,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
             tracing::info!(
                 dims,
                 "memory_vectors 表缺失（schema_migrations 已记 v4+）：\
-                 自愈补建空向量表，lingtai embed 可全量回填（M4-A1）"
+                 自愈补建空向量表，lingtai embed 可全量回填"
             );
             let mut tx = pool
                 .begin()
@@ -1605,7 +1605,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
     // v10 但 owner 列或 v10 索引缺失（DROP COLUMN / DROP INDEX 后重启）→
     // info 日志 + 重放 v10。触发面含索引单缺失（列在场、索引被 DBA DROP
     // ——owner 范围唯一索引是 upsert 键扩展的库级不变量硬依赖，静默缺失
-    // 不可接受）。重放收进**单事务**（M4-C 先例逐字适用：若 ALTER 提交后、
+    // 不可接受）。重放收进**单事务**（同款守卫：若 ALTER 提交后、
     // CREATE UNIQUE INDEX 前中断，裸逐条 autocommit 会让后续 connect 的
     // 列探针见在场即跳过自愈，owner 侧索引永不重建）；语句按列探针裁剪
     // （ALTER 仅列缺失时执行，余句幂等）。列探测走
@@ -1658,8 +1658,8 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
     }
     // memory_edges 自愈（表缺即补）：
     // `schema_migrations` 已记 v11 但 `memory_edges` 缺失（DROP 后重启）
-    // → info 日志 + **单事务**重放 v11（表 + 索引同事务提交——M4-C
-    // 先例：分条 autocommit 中断会让下次 connect 的表探针见在场即跳过、
+    // → info 日志 + **单事务**重放 v11（表 + 索引同事务提交——
+    // 分条 autocommit 中断会让下次 connect 的表探针见在场即跳过、
     // 索引永不补建）。边数据不恢复：link pass 幂等全换可重扫重建（表是
     // 结构，边是可再生产物）。
     if current >= 11 {
@@ -1714,8 +1714,8 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
     }
     // handoffs 自愈：`schema_migrations` 已记 v13
     // 但 `handoffs` 缺失（DROP 后重启——交接单表被误删或手工清理）→
-    // info 日志 + **单事务**重放 v13（表 + 两索引同事务提交——M4-C
-    // 先例逐字适用（sqlite 侧同房式）：分条 autocommit 中断会让下次
+    // info 日志 + **单事务**重放 v13（表 + 两索引同事务提交——
+    // 同款事务守卫（sqlite 侧同房式）：分条 autocommit 中断会让下次
     // connect 的表探针见在场即跳过自愈，idx_handoffs_* 永搁）。交接单
     // 不恢复：活跃单丢失即放行失效——受赠人侧重新发起交接即可（表是
     // 结构，单是可再生产物，sqlite 自愈同教义）；handoffs DAO 随即可用。
@@ -1938,7 +1938,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         }
         // v22 自愈：已记账但 transcripts.untrusted 列缺失（DBA DROP
         // COLUMN 残态）或 conflicts 表缺失（DROP TABLE 残态）→ 单事务重放
-        // v22（列步与建表同批提交——M4-C 先例：分句 autocommit 中断会让
+        // v22（列步与建表同批提交——分句 autocommit 中断会让
         // 下次 connect 的探针见列在场即跳过、表永不补建；语句本身幂等，
         // 探针只驱动日志）。纯结构自愈，行数据不动（与 v20/v21 列自愈
         // 同族；conflicts 行是 T3 落表后的可再生审计面）。
@@ -2014,7 +2014,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
     // 段向量自愈（v18/v19 同房式）：`schema_migrations` 已记
     // v23 但 `transcript_vectors` 缺失（DROP 后重启）→ info + 单事务重放
     // v23（表 + 索引同批提交——分句 autocommit 中断会让下次 connect 的
-    // 表探针见在场即跳过、索引永搁，M4-C 先例）。段向量不恢复（可重建
+    // 表探针见在场即跳过、索引永搁，同 v11 事务守卫）。段向量不恢复（可重建
     // 缓存，ingest 索引联动重扫回填）；三法随即可用。
     if current >= 23 {
         let tv: Option<String> = sqlx::query("SELECT to_regclass('transcript_vectors')::text")
@@ -2137,8 +2137,8 @@ fn extversion_at_least(ver: &str, want_ma: u32, want_mi: u32) -> bool {
 
 impl PgStore {
     /// `personal:<u>` 判主谓词（
-    /// [`PgStore::export_user_data`] 与 T2 purge **共用本常量单点**——M4
-    /// 修复：消除双份物理拷贝漂移面；与 SQLite 版**逐字对齐**——
+    /// [`PgStore::export_user_data`] 与 purge **共用本常量单点**
+    /// （消除双份物理拷贝漂移面）；与 SQLite 版**逐字对齐**——
     /// `$1::text` 绑 `personal:<username>` 全形，substr 字节序等值不走
     /// ILIKE）。多表复用（memories 子查询/直删、entities、
     /// entity_relations）；[`Self::purge_user_data`] 消费。
@@ -2272,7 +2272,7 @@ impl StoreBackend for PgStore {
         row.map(|r| row_to_memory(&r)).transpose()
     }
 
-    /// 按 id 原样读取（不触 last_accessed_at——M9-T3 授权探查专用无副作用读；
+    /// 按 id 原样读取（不触 last_accessed_at——授权探查专用无副作用读；
     /// 与 sqlite 侧 `get_memory_quiet` 等价）。
     async fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
         let row = sqlx::query(&format!("SELECT {MEMORY_COLS} FROM memories WHERE id = $1"))
@@ -2323,7 +2323,7 @@ impl StoreBackend for PgStore {
             .transpose()
     }
 
-    /// 批量回写 last_accessed_at = now（M5-T1 检索命中路径的异步回写；
+    /// 批量回写 last_accessed_at = now（检索命中路径的异步回写；
     /// 与 sqlite 侧 `IN (...)` 语义等价）。空切片空转；未命中 id 静默。
     async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
         if ids.is_empty() {
@@ -3451,7 +3451,7 @@ impl StoreBackend for PgStore {
     /// RFC3339 定长串（[`row_to_transcript`] 既有口径）。
     async fn export_user_data(&self, username: &str) -> anyhow::Result<ExportBundle> {
         let personal = format!("personal:{username}");
-        // 判主谓词走 [`Self::PERSONAL_PRED`] 单点（M4 修复：purge 侧同常量
+        // 判主谓词走 [`Self::PERSONAL_PRED`] 单点（purge 侧同常量复用
         // ——消除双份物理拷贝的漂移面）
         let memory_rows = sqlx::query(&format!(
             "SELECT {MEMORY_COLS} FROM memories
@@ -3837,7 +3837,7 @@ impl StoreBackend for PgStore {
     }
 
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
-    /// DESC, id ASC`，与 SQLite 版同口径）。M5-T2 升级级扫描窗口。
+    /// DESC, id ASC`，与 SQLite 版同口径）。升级级扫描窗口。
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let rows = sqlx::query(&format!(
             "SELECT {MEMORY_COLS} FROM memories
@@ -3853,7 +3853,7 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
-    /// 衰减级（dream decay，M7）扫描窗口（M8-T3 起带 ULID 游标，R-M8-4）：
+    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
     /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
     /// created_at；timestamptz 原生比较）+ id > after（None 从头扫）。
     /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。排序 id ASC
@@ -3884,7 +3884,7 @@ impl StoreBackend for PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
-    /// confidence 直写（R-M7-1）：不落版本链快照、不刷 modified_at——
+    /// confidence 直写：不落版本链快照、不刷 modified_at——
     /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
     async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
         anyhow::ensure!(
@@ -4097,8 +4097,8 @@ impl StoreBackend for PgStore {
         Ok(())
     }
 
-    /// 全部 ACL 行，按 `(scope, user)` 升序（M9-T2，与 SQLite 同形）。
-    /// M9-T3（T2 递延补齐）：`COLLATE "C"`——PG 缺省排序随库 locale 走
+    /// 全部 ACL 行，按 `(scope, user)` 升序（与 SQLite 同形）。
+    /// `COLLATE "C"`——PG 缺省排序随库 locale 走
     /// （中文 scope 在 ICU/libc 排序下与 SQLite BINARY 序不一致），
     /// 显式 C 序使两后端对同一行集给同一顺序（list wire 双后端等价）。
     async fn list_acl(&self) -> anyhow::Result<Vec<AclRow>> {
@@ -4122,7 +4122,7 @@ impl StoreBackend for PgStore {
         Ok(out)
     }
 
-    /// ACL 行 UPSERT（M9-T2）：同 `(scope, user)` 覆盖 role；入参校验
+    /// ACL 行 UPSERT：同 `(scope, user)` 覆盖 role；入参校验
     /// （空 scope/user、`Role::None` → Invalid）与 SQLite 同口径。
     async fn set_acl(&self, scope: &str, user: &str, role: Role) -> anyhow::Result<()> {
         ensure_acl_input(scope, user, role).map_err(anyhow::Error::new)?;
@@ -4139,7 +4139,7 @@ impl StoreBackend for PgStore {
         Ok(())
     }
 
-    /// 删 ACL 行（M9-T2）；行不存在 → Ok 空转（幂等，与 SQLite 同口径）。
+    /// 删 ACL 行；行不存在 → Ok 空转（幂等，与 SQLite 同口径）。
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM scope_acl WHERE scope = $1 AND \"user\" = $2")
             .bind(scope)
@@ -5222,7 +5222,7 @@ impl StoreBackend for PgStore {
 
     /// 向量行 UPSERT（同 memory_id 整行覆盖）。dim 与 vec 长度不符拒绝
     /// （与 SQLite 同口径）；dim 与 connect 固定 dims 不符明确报错
-    /// （R-M3-6，建表 typmod 亦兜底）。vector 以 pgvector 文本形经
+    /// （建表 typmod 亦兜底）。vector 以 pgvector 文本形经
     /// `$3::text::vector` 绑定，免 pgvector-sqlx 特性依赖。
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -5232,7 +5232,7 @@ impl StoreBackend for PgStore {
         );
         anyhow::ensure!(
             dim == self.dims,
-            "vector dim {dim} != configured dims {} (R-M3-6: dims fixed at connect) \
+            "vector dim {dim} != configured dims {} (dims fixed at connect) \
              for memory {memory_id}",
             self.dims
         );
@@ -5293,7 +5293,7 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// KNN 余弦近邻（M3-3；R-M4-1 扩 filter）：`ORDER BY embedding <=> $1
+    /// KNN 余弦近邻（扩 filter）：`ORDER BY embedding <=> $1
     /// LIMIT k` 下推（HNSW 索引吃序；`<=>` = 余弦距离，score =
     /// 1 - distance）。零向量距离为 NaN（pgvector 口径）→ score 记 0.0
     /// （与内存版 cosine 零范数守卫同语义）；实测 pgvector 0.8.7 的 HNSW
@@ -5301,7 +5301,7 @@ impl StoreBackend for PgStore {
     /// 的序与值不受影响，零向量行的取舍差异记入任务报告。随后按
     /// (score desc, id asc) 重排，保证与 SQLite 后端在良定义结果上逐条一致。
     ///
-    /// pre-filter（R-M4-1 PG 轨）：type/scope/status 过滤下推进 KNN SQL
+    /// pre-filter（PG 轨）：type/scope/status 过滤下推进 KNN SQL
     /// （JOIN memories WHERE …）+ 事务内 `SET LOCAL hnsw.iterative_scan =
     /// strict_order`（pgvector 0.8 迭代扫描语义）——带过滤的 LIMIT 查询
     /// 由索引持续补给候选直至取满 k 条合格行，被过滤项不占用 k 个槽位
@@ -5328,7 +5328,7 @@ impl StoreBackend for PgStore {
     ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             query_vec.len() == self.dims,
-            "query vector dim {} != configured dims {} (R-M3-6: dims fixed at connect)",
+            "query vector dim {} != configured dims {} (dims fixed at connect)",
             query_vec.len(),
             self.dims
         );
@@ -5497,7 +5497,7 @@ impl StoreBackend for PgStore {
     // memory_vectors 三法同构，占位段行语义见各方法注） ----
 
     /// 段向量行 UPSERT：embedding 长度与 connect 固定 dims 不符明确
-    /// 报错（R-M3-6，建表 typmod 亦兜底）；vector 以 pgvector 文本形经
+    /// 报错（建表 typmod 亦兜底）；vector 以 pgvector 文本形经
     /// `$2::text::vector` 绑定（免 pgvector-sqlx 特性依赖）。
     ///
     /// **占位段行**：transcripts 行缺席时先补最小占位行（machine/
@@ -5512,7 +5512,7 @@ impl StoreBackend for PgStore {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             embedding.len() == self.dims,
-            "embedding dim {} != configured dims {} (R-M3-6: dims fixed at connect) \
+            "embedding dim {} != configured dims {} (dims fixed at connect) \
              for transcript {transcript_id}",
             embedding.len(),
             self.dims
@@ -5583,7 +5583,7 @@ impl StoreBackend for PgStore {
     ) -> anyhow::Result<Vec<(String, f32)>> {
         anyhow::ensure!(
             qvec.len() == self.dims,
-            "query vector dim {} != configured dims {} (R-M3-6: dims fixed at connect)",
+            "query vector dim {} != configured dims {} (dims fixed at connect)",
             qvec.len(),
             self.dims
         );
@@ -5811,7 +5811,7 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// `/api/stats` 计数聚合（M7-T2）：**单条语句**——标量子查询收拢三个
+    /// `/api/stats` 计数聚合：**单条语句**——标量子查询收拢三个
     /// COUNT 与两个 `jsonb_object_agg` pivot（分布 = GROUP BY 后聚成
     /// JSONB，空表聚合为 NULL，COALESCE 回 `'{}'`；`::text` 后与 SQLite
     /// 侧 `json_group_object` 产物走同一 Rust 解析归一，双后端等价）。
@@ -5852,7 +5852,7 @@ impl StoreBackend for PgStore {
         })
     }
 
-    /// `/api/stats` 的 dream 段回放（M7-T2）：`DISTINCT ON (kind)` 一条
+    /// `/api/stats` 的 dream 段回放：`DISTINCT ON (kind)` 一条
     /// 语句取每个请求 kind 的最新 payload（次序 `kind, at DESC, id ASC`
     /// 同 `list_recent_events` 的确定性口径），按输入序组装。
     async fn latest_event_payloads(
@@ -6167,7 +6167,7 @@ impl StoreBackend for PgStore {
             .collect()
     }
 
-    /// 导出独立快照（R-M3-5；M6-B2 原子写，R-M6-2：临时名 + rename 两步）：
+    /// 导出独立快照（原子写：临时名 + rename 两步）：
     /// `pg_dump -Fc` 先落 `<dst>.tmp` 再 rename 到 `dst`——强退/断电至多
     /// 留下 .tmp 残留（下一轮快照覆盖 + 启动清扫），正式名要么完整要么
     /// 不存在，恢复侧只认正式名。父目录缺失时先创建。二进制读
@@ -6216,7 +6216,7 @@ impl StoreBackend for PgStore {
         ".dump"
     }
 
-    /// PG 后端标识（M4-B3）：`x-lingtai-storage: postgres`。
+    /// PG 后端标识：`x-lingtai-storage: postgres`。
     fn backend_name(&self) -> &'static str {
         "postgres"
     }
@@ -7421,7 +7421,7 @@ fn url_credentials(dsn: &str) -> Option<(String, &str, String)> {
 
 /// keyword 形 DSN 的 token 切分：引号（单/双）内的空白不切——
 /// `password='a b c'` 与 `password="a b c"` 都是一个 token（T2-Minor
-/// 修复单引号残片漏进 pg_dump argv；M6-B4 补齐双引号边界——libpq 两种
+/// 修复单引号残片漏进 pg_dump argv；双引号边界补齐——libpq 两种
 /// 引号包裹等价，只认单引号会把双引号值按空白切碎，密码碎片照样暴露
 /// 给 ps）。外层引号包裹期间另一引号是字面量（`'a "b" c'` 不切换状态）；
 /// 仍只处理无转义的字面量子集（不做 libpq 双引号反斜杠转义全语法）。
@@ -7545,7 +7545,7 @@ pub trait EdgeSyncHook: Send + Sync {
 #[doc(hidden)]
 pub static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// PG 测试串行锁（R-M3-7 单测试库实例）：触达同一 PG 实例的全部测试
+/// PG 测试串行锁（单测试库实例）：触达同一 PG 实例的全部测试
 /// （dual_tests / core 侧 graph 与门面用例）先取锁再 TRUNCATE，杜绝并行
 /// 互踩。编译面为 pub 且不挂 cfg(test) 是重构期跨 crate 测试复用所需
 /// （lingtai-core 经 pg shim 取用；生产代码不得调用）。
@@ -7555,7 +7555,7 @@ pub fn tests_pg_guard() -> &'static tokio::sync::Mutex<()> {
     &PG_GUARD
 }
 
-// ---- M3-2：双后端参数化契约测试（同一断言集，sqlite + pg 都绿是本任务核心交付）。
+// ---- 双后端参数化契约测试（同一断言集，sqlite + pg 都绿是核心交付）。
 // 夹具助手族（harness/pg_only/pgsearch_only）在 crates/lingtai-core/src/pg.rs
 // mod facade_tests 持同源副本（core 门面用例所需）——批 14 收敛 ----
 
@@ -8038,7 +8038,7 @@ mod dual_tests {
         }
     }
 
-    /// M5-T1：批量回写命中时间双后端等价——只动传入 id、空切片空转、
+    /// 批量回写命中时间双后端等价——只动传入 id、空切片空转、
     /// 未知 id 静默；时间戳 RFC3339 可解析且贴 now（1 天窗内）。
     /// 经 list_memories 读回（不经 get，避免其自带单条刷新污染观察）。
     #[tokio::test]
@@ -8974,7 +8974,7 @@ mod dual_tests {
         }
     }
 
-    /// M5-T2：升级级扫描窗口双后端等价——只收 active episodic、
+    /// 升级级扫描窗口双后端等价——只收 active episodic、
     /// modified_at DESC（最近优先）、LIMIT 生效、0 → 空。
     #[tokio::test]
     async fn recent_active_episodic_orders_and_limits() {
@@ -9055,9 +9055,9 @@ mod dual_tests {
         }
     }
 
-    /// M7 衰减级窗口双后端等价：三型 + active + 超龄（last_accessed 优先、
-    /// NULL 回落 created_at）才进窗口；user/feedback 排除；id ASC（M8-T3
-    /// 游标分页键）；LIMIT 与 after 游标生效。
+    /// 衰减级窗口双后端等价：三型 + active + 超龄（last_accessed 优先、
+    /// NULL 回落 created_at）才进窗口；user/feedback 排除；id ASC
+    /// （游标分页键）；LIMIT 与 after 游标生效。
     #[tokio::test]
     async fn stale_memories_filters_types_statuses_age_and_orders() {
         let h = harness().await;
@@ -9103,7 +9103,7 @@ mod dual_tests {
             );
             assert_eq!(
                 one[0].id, window_ids[0],
-                "[{name}] limit=1 取 id 升序首位（M8-T3 游标序）"
+                "[{name}] limit=1 取 id 升序首位（游标序）"
             );
             assert_eq!(
                 b.stale_memories(90, Some(window_ids[0]), 100)
@@ -9129,7 +9129,7 @@ mod dual_tests {
         }
     }
 
-    /// R-M7-1 confidence 直写双后端等价：值更新、不落版本链快照、不刷
+    /// confidence 直写双后端等价：值更新、不落版本链快照、不刷
     /// modified_at；未知 id → NotFound。
     #[tokio::test]
     async fn adjust_confidence_direct_writes_without_snapshot() {
@@ -9155,7 +9155,7 @@ mod dual_tests {
             );
             assert!(
                 b.list_versions(&m.id).await.unwrap().is_empty(),
-                "[{name}] 直写不进版本链（R-M7-1）"
+                "[{name}] 直写不进版本链"
             );
             assert!(
                 b.adjust_confidence(&m.id, 1.5).await.is_err(),
@@ -9166,7 +9166,7 @@ mod dual_tests {
         }
     }
 
-    /// M7-T2：`stats_counts` 单查询聚合双后端等价——空库全零；混合数据
+    /// `stats_counts` 单查询聚合双后端等价——空库全零；混合数据
     /// （四型四态记忆 / 会话去重后的 transcripts / 向量行）下结构与分布
     /// 逐字段一致（分布只含在场取值、key 升序——同一断言集跑两后端即
     /// 等价证明）。
@@ -9244,7 +9244,7 @@ mod dual_tests {
         }
     }
 
-    /// M7-T2：`latest_event_payloads` dream 段回放双后端等价——同 kind 多条
+    /// `latest_event_payloads` dream 段回放双后端等价——同 kind 多条
     /// 取最新（次序同 `list_recent_events`：at DESC, id ASC）；未落过的
     /// kind → None；未请求的 kind 不出现；结果按输入序。
     #[tokio::test]
@@ -10015,7 +10015,7 @@ mod dual_tests {
         }
     }
 
-    /// T-C4（T6-M1 TOCTOU 收口）：archived 守卫在写点原子判定，被拒写连同
+    /// TOCTOU 收口：archived 守卫在写点原子判定，被拒写连同
     /// 版本快照一并回滚；缺 id 的错误种类保持 NotFound。
     #[tokio::test]
     async fn update_and_set_status_guard_archived_atomically() {
@@ -10970,7 +10970,7 @@ mod dual_tests {
         }
     }
 
-    // ---- M9-T2：scope_acl 双后端等价（迁移 v6 + DAO） ----
+    // ---- scope_acl 双后端等价（迁移 v6 + DAO） ----
 
     /// ACL DAO 双后端等价：list 空 → set → UPSERT 覆盖 → list (scope,user)
     /// 升序 → delete 幂等（缺行 Ok）→ 非法入参 Invalid。
@@ -14682,7 +14682,7 @@ mod dual_tests {
     /// 收口内的最大集）：personal 精确/子树/前缀同名 owner（bob2）/三层
     /// 子树；ACL 精确行不继承子树（personal:alice:proj）；成员子树与兄弟
     /// 根（team:eng vs team:eng2）；private 档位覆盖子树（team:priv /
-    /// team:priv:sub）且 ACL 行 > 档位（R-M9-6：bob 持 team:priv 行仍见
+    /// team:priv:sub）且 ACL 行 > 档位（bob 持 team:priv 行仍见
     /// 精确行、不见子树）。视角含零配置用户（ghost——仅④通道）。
     /// 混合大小写前缀臂由 sqlite `list_memories_ranged_view_mixed_case_
     /// scope_is_not_personal` 锁（模板与视图同款表达式，双侧同变）。
@@ -14789,10 +14789,7 @@ mod dual_tests {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
             let bob_scopes = scopes_of(&bob_ids);
-            assert!(
-                bob_scopes.contains(&"team:priv".to_string()),
-                "行 > 档位（R-M9-6）"
-            );
+            assert!(bob_scopes.contains(&"team:priv".to_string()), "行 > 档位");
             assert!(
                 !bob_scopes.contains(&"team:priv:sub".to_string()),
                 "ACL 行不继承子树且档位覆盖子树"
@@ -15916,7 +15913,7 @@ mod dual_tests {
         }
     }
 
-    // ---- M3-T3：KNN 双后端参数化（同一断言集，sqlite-vec / pgvector 都绿） ----
+    // ---- KNN 双后端参数化（同一断言集，sqlite-vec / pgvector 都绿） ----
 
     /// 零查询向量（余弦无定义）：pgvector 返回 NaN 距离、sqlite-vec 返回
     /// NULL 距离——knn 统一映射为 0.0 分，双后端同语义。
@@ -15939,7 +15936,7 @@ mod dual_tests {
         }
     }
 
-    /// R-M3-6：查询向量维度与库内固定维度不符 → 明确报错（两后端同口径）。
+    /// 查询向量维度与库内固定维度不符 → 明确报错（两后端同口径）。
     #[tokio::test]
     async fn knn_rejects_dim_mismatch() {
         let h = harness().await;
@@ -15950,12 +15947,12 @@ mod dual_tests {
                 .unwrap_err();
             assert!(
                 format!("{err:#}").contains("dims"),
-                "[{name}] R-M3-6 维度不符应明确报错：{err:#}"
+                "[{name}] 维度不符应明确报错：{err:#}"
             );
         }
     }
 
-    /// R-M4-1 验收（knn 层，双后端同一断言集）：被过滤项占满 top-k 槽时，
+    /// 验收（knn 层，双后端同一断言集）：被过滤项占满 top-k 槽时，
     /// 两后端都能召回窗口外的合格项。35 条 scope=team:eng 的 pending 填充
     /// 项向量全部贴近查询、1 条 scope=personal:hjx 的 active 合格项向量远
     /// ——k=30 时无 pre-filter 的 top-30 槽全被填充项占用、过滤后清零；
@@ -15994,7 +15991,7 @@ mod dual_tests {
             assert_eq!(
                 hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
                 vec![qualified.id.as_str()],
-                "[{name}] 过滤项占满 top-30 时窗口外合格项必须召回（R-M4-1）"
+                "[{name}] 过滤项占满 top-30 时窗口外合格项必须召回"
             );
 
             // status 维度：35 条 pending 填充项对 statuses=[active] 不可见
@@ -16909,7 +16906,7 @@ mod dual_tests {
         assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
     }
 
-    /// R-M3-6：dims 在 connect 固定——upsert 携不同维度 → 明确报错
+    /// dims 在 connect 固定——upsert 携不同维度 → 明确报错
     /// （SQLite 版 dim 逐行可变是单文件实现细节，PG 侧由建表 typmod 收口）。
     #[tokio::test]
     async fn pg_upsert_vector_rejects_dim_mismatch() {
@@ -16926,11 +16923,11 @@ mod dual_tests {
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("dims"),
-            "R-M3-6 维度不符应明确报错：{err:#}"
+            "维度不符应明确报错：{err:#}"
         );
     }
 
-    /// M3-T3 v5：connect 建 HNSW 余弦索引（vector_cosine_ops；pgvector
+    /// v5：connect 建 HNSW 余弦索引（vector_cosine_ops；pgvector
     /// hnsw 索引上限 2000 维，超界跳过建索引、KNN 走顺序扫描——本用例
     /// dims=2 在界内，必须建出）。
     #[tokio::test]
@@ -16970,7 +16967,7 @@ mod dual_tests {
         );
     }
 
-    /// M4-A1（M3 终审 Minor-1）向量表自愈：`schema_migrations` 已记 v4/v5
+    /// 向量表自愈：`schema_migrations` 已记 v4/v5
     /// 但 `memory_vectors` 被 DROP（README「换模型重建向量表」路径）→
     /// 重连须 info 日志 + 按当前 dims 补建空表与 HNSW 索引——`lingtai embed`
     /// 的回填写入随后直接走通（旧代码把 relation does not exist 留给 embed）。
@@ -17013,7 +17010,7 @@ mod dual_tests {
             s2.memories_without_vector(10).await.unwrap().is_empty(),
             "回填后缺向量扫描清零"
         );
-        // heal→knn e2e（M4-C，A 批递延 Minor-1）：自愈表不止可写——回填后
+        // heal→knn e2e：自愈表不止可写——回填后
         // KNN 即在自愈表上命中（含 HNSW 补建索引路径），完整还原
         // 「DROP → 重启 → embed → 检索恢复向量路」的换模型重建链路
         let hits = s2.knn(&[0.7, 0.7], 1, &KnnFilter::visible()).await.unwrap();
@@ -17608,11 +17605,11 @@ mod dual_tests {
         );
     }
 
-    /// R-M3-3：无 vector 扩展的库 connect → 明确报错（不静默降级）。
+    /// 无 vector 扩展的库 connect → 明确报错（不静默降级）。
     /// 容器 lingtai_noext scratch 库 + 无权角色 lingtai_ro 实测
     /// （pgvector/pgvector 镜像内扩展文件常在，`lingtai` 超管能自行
     /// CREATE EXTENSION——真"不可用"场景须以无 CREATE 权限角色复现：
-    /// `CREATE EXTENSION` → permission denied → connect 的 R-M3-3 报错）。
+    /// `CREATE EXTENSION` → permission denied → connect 的扩展缺失报错）。
     #[tokio::test]
     async fn pg_connect_fails_without_vector_extension() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -17620,7 +17617,7 @@ mod dual_tests {
             return;
         };
         let _g = PG_GUARD.lock().await;
-        // 库名段 → lingtai_noext；凭据 → lingtai_ro（R-M3-7 测试环境预备：
+        // 库名段 → lingtai_noext；凭据 → lingtai_ro（测试环境预备：
         // 仅 CONNECT 权限角色，CREATE EXTENSION 必被服务端拒绝）
         let (base, creds_ok) = match dsn.rfind('/') {
             Some(i) => (
@@ -17651,7 +17648,7 @@ mod dual_tests {
     /// pg_search 扩展缺失分支的容器级锚定——
     /// 原 15436（pgvector 镜像：vector 在、pg_search 控制文件不存在）+
     /// 缺省 `Bm25Backend::PgSearch` connect → 三形态部署指引文案报错
-    /// （不静默回退）。镜像 R-M3-3 vector 用例；错误发生在 migrate 之前，
+    /// （不静默回退）。镜像 vector 缺失用例；错误发生在 migrate 之前，
     /// 不对共享库留任何副作用。
     ///
     /// 2026-11-24 布局修订（单容器三库 @15436）：环境守卫**前置到 connect
@@ -17704,7 +17701,7 @@ mod dual_tests {
         );
     }
 
-    /// R-M3-5：pg_dump -Fc 产物非空；pg_restore 进 lingtai_test_restore
+    /// pg_dump -Fc 产物非空；pg_restore 进 lingtai_test_restore
     /// 后读回快照前行（pg_dump/pg_restore 缺失 → skip-warn，两态皆合法）。
     #[tokio::test]
     async fn pg_snapshot_dump_and_restore() {
@@ -17763,7 +17760,7 @@ mod dual_tests {
         // 不用 --exit-on-error：client/server 版本错配时会话 SET 可被忽略
         // （如 PG18 客户端对 PG16 服务端的 transaction_timeout），是否真
         // 恢复成功以读回断言为准；非"ignored"类失败硬拒。
-        // M6-B5：argv 口径对齐生产 snapshot_to——不传完整 DSN（密码走
+        // argv 口径对齐生产 snapshot_to——不传完整 DSN（密码走
         // PGPASSWORD env），测试子进程的 argv 同样不得对 ps 泄露凭据。
         let mut cmd = tokio::process::Command::new(&restore);
         cmd.arg("--dbname")
@@ -17825,7 +17822,7 @@ mod dual_tests {
             &script,
             format!(
                 // 捕获 argv/env 后按第 3 参（--file 临时名）落一个非空产物，
-                // 供 M6-B2 原子写的 rename 步骤消费
+                // 供原子写的 rename 步骤消费
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\n\
                  printf 'PGDUMP' > \"$3\"\nexit 0\n",
                 argv_path.display(),
@@ -17872,7 +17869,7 @@ mod dual_tests {
         );
     }
 
-    /// M6-B2（R-M6-2）：pg_dump 失败（PG_DUMP_BIN 指向恒败脚本）→ 正式名
+    /// pg_dump 失败（PG_DUMP_BIN 指向恒败脚本）→ 正式名
     /// **不存在**——半成品只可能以 `<正式名>.tmp` 形态残留（下一轮快照
     /// 覆盖 + 启动清扫），恢复侧只认正式名即天然安全。
     #[tokio::test]
@@ -17965,7 +17962,7 @@ mod dual_tests {
             redact_dsn("host=h password='a b c' dbname=d"),
             "host=h password=***"
         );
-        // T2-Minor（M3-4 收编）：keyword 形引号含空格密码——token 按引号
+        // keyword 形引号含空格密码——token 按引号
         // 整体切分：strip 不在 argv 留残片、dsn_password 取到全值
         let kwq =
             "host=h.example port=5432 dbname=lingtai_test password='a b c' application_name=x";
@@ -17978,7 +17975,7 @@ mod dual_tests {
             redact_dsn(kwq),
             "host=h.example port=5432 dbname=lingtai_test password=***"
         );
-        // M6-B4（双引号边界）：libpq 双引号包裹值与单引号同权——整体切分
+        // （双引号边界）：libpq 双引号包裹值与单引号同权——整体切分
         // （strip 零残片）、取值去双引号包裹；外层单引号内的双引号是字面量
         let kwq2 =
             "host=h.example port=5432 dbname=lingtai_test password=\"a b c\" application_name=x";
