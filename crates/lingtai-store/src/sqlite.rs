@@ -7246,6 +7246,12 @@ fn from_sql_conv(idx: usize, e: CoreError) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
 }
 
+/// 任意驱动错误（取 Display 原文）→ [`CoreError::Db`] 的统一入口；
+/// types 侧不持驱动类型，驱动错误一律经此转字符串入芯。
+pub fn db_err(e: impl std::fmt::Display) -> CoreError {
+    CoreError::Db(e.to_string())
+}
+
 /// 小写 ULID。pub(crate)：pg.rs 复用同一 id 生成口径。
 pub(crate) fn new_ulid() -> String {
     ulid::Ulid::new().to_string().to_lowercase()

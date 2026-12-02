@@ -596,8 +596,9 @@ pub enum CoreError {
     /// 判负——get→act 之间被并发归档的过期写由此拒绝（复活走 rollback）。
     #[error("illegal transition: {0}")]
     IllegalTransition(String),
+    /// 驱动错误经 store 侧转字符串入此（types 零驱动依赖）。
     #[error("database error: {0}")]
-    Db(#[from] rusqlite::Error),
+    Db(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
