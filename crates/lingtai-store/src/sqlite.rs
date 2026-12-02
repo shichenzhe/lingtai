@@ -1363,6 +1363,7 @@ impl SqliteStore {
     /// （分页窗口，T-B1 为 gen/watch 拉全量铺路；offset 缺省语义 = 0）；
     /// 过滤参数为 None 时不参与过滤。M86 A7：not_type/not_scope NOT
     /// 排除下推（语义见 trait 面 [`StoreBackend::list_memories`]）。
+    /// core 门面过渡面（批 5 门面退役后收敛）。
     #[allow(clippy::too_many_arguments)]
     pub fn list_memories(
         &self,
@@ -2039,6 +2040,7 @@ impl SqliteStore {
     /// 水位之后未处理的转录，按 id（ULID 字典序 = 时间序）升序、至多 `limit` 条。
     /// `after_id` 为 None 时从头扫。M2-4 编码级（dream）的扫描入口。
     /// **M18（R-M18-3）：全局扫描跨 owner**——owner 过滤在 dream 侧。
+    /// core 门面过渡面（批 5 门面退役后收敛）。
     pub fn unprocessed_transcripts(
         &self,
         after_id: Option<&str>,

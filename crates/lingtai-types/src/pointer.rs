@@ -105,3 +105,126 @@ pub enum PointerResolution {
     /// `lt:t:` 指针（调用方防呆）。
     Missing,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试用 sources 构造（原语签名是 `&[String]`——dream 侧的
+    /// `&Memory` 适配在其 audit.rs 内）。
+    fn srcs(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn transcript_id_takes_first_lt_t_pointer_last_segment() {
+        let sources = srcs(&[
+            "lt:file:notes/x.md",
+            "lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa",
+            "lt:t:mac-2:2026-11-16:01jdz0bbbbbbbbbbbbbbbbbbbbbb",
+        ]);
+        assert_eq!(
+            transcript_id_of(&sources).as_deref(),
+            Some("01jdz0aaaaaaaaaaaaaaaaaaaaaa"),
+            "取首个 lt:t: 指针的 id 段"
+        );
+        // 无 lt:t: 指针 → None
+        assert_eq!(transcript_id_of(&srcs(&["lt:file:x.md"])), None);
+        assert_eq!(transcript_id_of(&srcs(&[])), None);
+        // 畸形指针（id 段为空）→ None
+        assert_eq!(transcript_id_of(&srcs(&["lt:t:"])), None);
+    }
+
+    /// 三段解析：machine/session/hash16 借用直取；旧格式（末段 ULID）
+    /// → None；machine 含 `:` 只剥尾两段仍稳；空段 → None。
+    #[test]
+    fn content_pointer_parses_three_segments_new_format_only() {
+        let sources = srcs(&["lt:t:mac-1:s-1:0123456789abcdef"]);
+        assert_eq!(
+            content_pointer_of(&sources),
+            Some(("mac-1", "s-1", "0123456789abcdef")),
+            "新格式三段直取"
+        );
+        // 跨过非 lt:t: 前导；machine 含 ':' 只剥尾两段
+        let sources = srcs(&["lt:file:x.md", "lt:t:mac:1:s-2:abcdef0123456789"]);
+        assert_eq!(
+            content_pointer_of(&sources),
+            Some(("mac:1", "s-2", "abcdef0123456789"))
+        );
+        // 旧格式（末段 26 位 ULID）→ None（走 transcript_id_of 回表路径）
+        let legacy = srcs(&["lt:t:mac-1:2026-11-15:01jdz0aaaaaaaaaaaaaaaaaaaaaa"]);
+        assert_eq!(content_pointer_of(&legacy), None);
+        // 无指针 / 空段 → None
+        assert_eq!(content_pointer_of(&srcs(&["lt:file:x.md"])), None);
+        assert_eq!(content_pointer_of(&srcs(&[])), None);
+        assert_eq!(
+            content_pointer_of(&srcs(&["lt:t:mac-1::0123456789abcdef"])),
+            None,
+            "空 session → None"
+        );
+        assert_eq!(
+            content_pointer_of(&srcs(&["lt:t::s-1:0123456789abcdef"])),
+            None,
+            "空 machine → None"
+        );
+    }
+
+    /// 二段残形 `lt:t:<非空段>:<hash16>`（漏 session 段，machine 段整个
+    /// 缺失——首段被 rsplit 当作 session，剥尾两段的减数超余长）：不得
+    /// usize 下溢 panic，优雅返回 None。空 machine 三段形（`lt:t::s:
+    /// <hash>`）钉死为 None（统一按残形拒绝，测试钉死现行为防漂移）。
+    #[test]
+    fn content_pointer_rejects_residual_shapes_without_underflow() {
+        // 二段残形：session 守卫拦不住（首段非空、hash16 合法），
+        // 减法下溢点必须优雅让位
+        let residual = srcs(&["lt:t:onlyseg:0123456789abcdef"]);
+        assert_eq!(
+            content_pointer_of(&residual),
+            None,
+            "二段残形 → None（不得下溢 panic）"
+        );
+        // 空 machine 三段形现行为 = None（钉死）
+        let empty_machine = srcs(&["lt:t::s-9:0123456789abcdef"]);
+        assert_eq!(content_pointer_of(&empty_machine), None);
+    }
+
+    /// owner 反解：personal 前缀切首段；三段子 scope 取首段 owner；
+    /// team:/无前缀/空段 → None（rerank 精排日期回溯与 eval
+    /// qa-context-date 共用本原语）。
+    #[test]
+    fn owner_of_scope_strips_personal_prefix() {
+        assert_eq!(owner_of_scope("personal:default"), Some("default"));
+        assert_eq!(owner_of_scope("personal:hjx"), Some("hjx"));
+        // 三段子 scope：取首段（取整段会令会话行定位查错 owner）
+        assert_eq!(owner_of_scope("personal:hjx:lingtai"), Some("hjx"));
+        assert_eq!(owner_of_scope("personal::proj"), None, "空首段 → None");
+        assert_eq!(owner_of_scope("team:eng"), None);
+        assert_eq!(owner_of_scope("personal:"), None, "空 owner 段 → None");
+        assert_eq!(owner_of_scope(""), None);
+    }
+
+    /// 日期面形状门：前 10 字符 `YYYY-MM-DD`；畸形/过短 → None 不猜日期。
+    #[test]
+    fn rfc3339_date_face_validates_shape() {
+        assert_eq!(
+            rfc3339_date_face("2026-03-15T12:00:00Z"),
+            Some("2026-03-15")
+        );
+        assert_eq!(rfc3339_date_face("2026-03-15"), Some("2026-03-15"));
+        assert_eq!(rfc3339_date_face("2026/03/15T"), None, "分隔符不符");
+        assert_eq!(rfc3339_date_face("2026-0x-15T"), None, "非数字");
+        assert_eq!(rfc3339_date_face("2026-03"), None, "过短");
+        assert_eq!(rfc3339_date_face(""), None);
+    }
+
+    /// FNV-1a 64 标准向量（宽 x 定参；`{h:016x}` 定宽 16 位小写）。
+    #[test]
+    fn content_hash16_fnv1a_vectors() {
+        assert_eq!(content_hash16(""), "cbf29ce484222325");
+        assert_eq!(content_hash16("a"), "af63dc4c8601ec8c");
+        assert_eq!(content_hash16("foobar"), "85944171f73967e8");
+        assert_eq!(content_hash16("会话内容").len(), 16, "定宽 16 hex");
+        // 内容差一字节 → 哈希全变（判重键的内容敏感性）
+        assert_ne!(content_hash16("内容甲"), content_hash16("内容乙"));
+    }
+}

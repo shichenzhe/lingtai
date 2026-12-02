@@ -31,8 +31,8 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 | Face | Count |
 |---|---|
-| Crates | 6 (`core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
-| Core tables | 19 (migrations v1..v24, PG chain v1..v25 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
+| Crates | 8 (`types` / `store` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
+| Core tables | 19 (migrations v1..v25, PG chain v1..v26 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
 | MCP | 11 tools (wire frozen) + skills supply face (SEP-2640, M95) |
@@ -58,15 +58,33 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 ```
 lingtai/
 ├── crates/
-│   ├── lingtai-core     # storage abstraction + domain kernel (no axum dependency face)
+│   ├── lingtai-types    # shared kernel, zero IO (batch 1): model.rs (Memory/
+│   │                    #   MemoryType/MemoryStatus/Transcript/Event/
+│   │                    #   HandoffRecord/HandoffStatus + validate), query.rs
+│   │                    #   (selectors), pointer.rs (`lt:t:` parsing primitives,
+│   │                    #   consumed alike by dream/MCP/REST), reasons.rs
+│   │                    #   (event reason constants)
+│   ├── lingtai-store    # storage landed (batch 2; lingtai-core keeps path
+│   │                    #   shims): the StoreBackend contract + the two
+│   │                    #   equivalent backends + the Store facade with 13
+│   │                    #   narrow repository views (views.rs; consumers go
+│   │                    #   through the views, never the whole Store)
 │   │   ├── backend.rs   #   StoreBackend async trait (23+ methods) + TimeRange/ScopeSel/Role
 │   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool; PRAGMA user_version migration
-│   │   │                #   ledger (v1..v24)
+│   │   │                #   ledger (v1..v25)
 │   │   ├── pg.rs        #   sqlx (no macros); schema_migrations ledger; pgvector HNSW
 │   │   │                #   + pg_search BM25 (pdb.jieba / pre-tokenized array queries /
 │   │   │                #   TopK push-down + Rust tiebreak; tantivy escape hatch forked
 │   │   │                #   in the same file)
 │   │   │                #   + session advisory lock single-writer guard + periodic probe
+│   │   └── tpointer_store.rs  # display-semantics pointer resolver (couples
+│   │   │                #   StoreBackend; the pure parsing primitives live in
+│   │   │                #   lingtai-types::pointer)
+│   ├── lingtai-core     # domain kernel (no axum dependency face) — storage has moved
+│   │                    #   out (backend/sqlite/pg -> lingtai-store, model/query/pointer
+│   │                    #   -> lingtai-types); the old paths (backend.rs/sqlite.rs/
+│   │                    #   pg.rs/model.rs/tpointer.rs) remain as re-export shims
+│   │                    #   during the transition
 │   │   ├── graph.rs     #   GraphBackend adapter: three traversals x three implementations
 │   │   │                #   Relational (recursive CTE) / Age (openCypher, cypher_escape) /
 │   │   │                #   Neo4j (bolt native parameter binding + EdgeMirrorHook
@@ -80,10 +98,6 @@ lingtai/
 │   │   ├── index.rs     #   tantivy BM25 index (sqlite full pipeline / PG escape hatch;
 │   │   │                #   doubles as the pg_search query-side pre-tokenizer
 │   │   │                #   tokenize_query)
-│   │   ├── model.rs     #   Memory/MemoryType/MemoryStatus/Transcript/Event/
-│   │   │                #   HandoffRecord/HandoffStatus + validate
-│   │   ├── tpointer.rs  #   `lt:t:` and friends - pointer parsing primitives (consumed
-│   │   │                #   alike by dream/MCP/REST)
 │   │   └── export.rs    #   Markdown escape-hatch export
 │   ├── lingtai-ingest   # multi-Agent session capture adapters: adapters/ registry with
 │   │                    #   11 implementations (claude-code/codex/gemini-cli/opencode/pi/
@@ -189,7 +203,7 @@ Since M97 the two human-facing surfaces are bilingual (Chinese/English); the Age
 
 ## 3. Data Model (What Is Stored)
 
-The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v24; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation, prospective triggers) lives with the distillation story in §7.8.
+The data model spans nineteen core tables: §3.1 gives the inventory, the ER skeleton, and the authoritative DDL; §3.2 the migration ledger v1..v25; §3.3 the memory lifecycle and state machine. The lifecycle governance of the raw layer (transcript retention, memory TTL, untrusted isolation, prospective triggers) lives with the distillation story in §7.8.
 
 ### 3.1 The Nineteen Core Tables (SQLite DDL authoritative form; PG mirrors the shape)
 
@@ -233,8 +247,8 @@ memories (
   modified_at TEXT NOT NULL,      -- refreshed by review/edit/set_status alike
   last_accessed_at TEXT,          -- refreshed on retrieval hits via touch_accessed (recency input)
   expires_at TEXT,                -- v21 TTL column (NULL = permanent; TIMESTAMPTZ on PG)
-  trigger_at TEXT,                -- v24 prospective due trigger (NULL = ordinary memory; TIMESTAMPTZ on PG)
-  fired_at TEXT                   -- v24 one-shot trigger ledger (NULL = not yet fired; the dedup key)
+  trigger_at TEXT,                -- v25 prospective due trigger (NULL = ordinary memory; TIMESTAMPTZ on PG)
+  fired_at TEXT                   -- v25 one-shot trigger ledger (NULL = not yet fired; the dedup key)
 );
 memory_versions (                 -- version chain (edit/review/rollback all leave snapshots)
   id INTEGER PRIMARY KEY, memory_id REFERENCES memories(id),
@@ -428,7 +442,7 @@ conflicts (                       -- v22: the conflict adjudication queue
 - PG side: `memory_vectors` (v4) + an HNSW index.
 - PG full-text (v9, pg_search-specific): `idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)` — `id::pdb.literal` serves as the tiebreaker and the filter columns are configured in one pass (paradedb allows only one bm25 index per table); tantivy escape-hatch mode skips the DDL but still records version 9 (a mid-flight switch to pg_search is self-healed and rebuilt by connect).
 
-### 3.2 Migration Ledger v1..v24 (PG chain v1..v25 — the PG-specific v9/v24 land only on that side; numbering realigns at v10)
+### 3.2 Migration Ledger v1..v25 (PG chain v1..v26 — the PG-specific v9/v24 land only on that side; numbering realigns at v10)
 
 | Version | Content |
 |---|---|
@@ -455,7 +469,8 @@ conflicts (                       -- v22: the conflict adjudication queue
 | v21 | memories gains the `expires_at` TTL column + the `idx_memories_ttl` partial index (semantics in the §7.8 TTL block) |
 | v22 | transcripts gains the `untrusted` flag + the conflicts adjudication table (semantics in the §7.8 untrusted block and §8.2) |
 | v23 | transcripts segment-vector virtual table `transcript_vec` (sqlite-vec vec0, cosine — the M91 transcript retrieval channel's sqlite vector road; rebuildable cache, `IF NOT EXISTS` idempotent). **PG-side counterpart lands as its v24** — a pg_search segment BM25 index the SQLite chain does not record (the v9 precedent for independent backend numbering; the sqlite segment-BM25 form always goes through the facade tantivy TranscriptIndexer) |
-| v24 | memories gains `trigger_at` + `fired_at` (M96 prospective memory — the due-trigger moment and its one-shot ledger column, the mirror of v21's TTL: to-point surfacing vs to-point vanishing) + the `idx_memories_due` partial index (`WHERE trigger_at IS NOT NULL AND fired_at IS NULL` — only armed-not-yet-fired rows, the `idx_memories_ttl` partial-index precedent). **PG lands the same shape as its v25** (independent backend numbering, M83/M91 precedent) |
+| v24 | users gains `display_name TEXT` / `email TEXT` (NULL = unfilled — the Web UI user-profile face). The v8 CREATE TABLE already carries both columns (fresh databases reach the final shape directly), but the v16 users rebuild (token_hash moved out to user_tokens — SQLite cannot DROP an inline-UNIQUE column, forcing a table rebuild) produced a `users_v16` shape without them, swallowing the columns on fully-migrated libraries; this step claws them back at the chain tail (the v20 column_exists-guard precedent, idempotent — a present column is a no-op). **PG lands the same shape as its v25** (independent backend numbering, M83/M91 precedent) |
+| v25 | memories gains `trigger_at` + `fired_at` (M96 prospective memory — the due-trigger moment and its one-shot ledger column, the mirror of v21's TTL: to-point surfacing vs to-point vanishing) + the `idx_memories_due` partial index (`WHERE trigger_at IS NOT NULL AND fired_at IS NULL` — only armed-not-yet-fired rows, the `idx_memories_ttl` partial-index precedent). **PG lands the same shape as its v26** (independent backend numbering — the M96 numbering yield: sqlite v24/PG v25 were already taken by the user-profile face, hence 25 here and 26 on PG) |
 
 SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations).
 

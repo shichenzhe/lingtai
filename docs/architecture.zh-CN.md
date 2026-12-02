@@ -31,8 +31,8 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 | 面 | 数 |
 |---|---|
-| Crate | 6 个（`core` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
-| 核心表 | 19 张（migrations v1..v24、PG 链 v1..v25——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
+| Crate | 8 个（`types` / `store` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
+| 核心表 | 19 张（migrations v1..v25、PG 链 v1..v26——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
 | MCP | 11 个工具（wire 冻结）+ skills 供给面（SEP-2640，M95） |
@@ -58,14 +58,30 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 ```
 lingtai/
 ├── crates/
-│   ├── lingtai-core     # 存储抽象 + 领域内核（无 axum 依赖面）
+│   ├── lingtai-types    # 共享内核，零 IO（批 1）：model.rs（Memory/
+│   │                    #   MemoryType/MemoryStatus/Transcript/Event/
+│   │                    #   HandoffRecord/HandoffStatus + validate）、query.rs
+│   │                    #   （选择器）、pointer.rs（`lt:t:` 纯解析原语，
+│   │                    #   dream/MCP/REST 同源消费）、reasons.rs（事件
+│   │                    #   reason 常量）
+│   ├── lingtai-store    # 存储落地（批 2；lingtai-core 保留路径 shim）：
+│   │                    #   StoreBackend 契约 + 两个等价后端 + Store 门面
+│   │                    #   13 窄视图（views.rs；消费方经视图访问，禁止
+│   │                    #   传递整 Store）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role
 │   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version
-│   │   │                #   迁移账（v1..v24）
+│   │   │                #   迁移账（v1..v25）
 │   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
 │   │   │                #   + pg_search BM25（pdb.jieba / 预分词数组查询 /
 │   │   │                #   TopK 下推 + Rust tiebreak；tantivy 逃生舱同文件分叉）
 │   │   │                #   + session advisory lock 单写者守卫 + 周期探活
+│   │   └── tpointer_store.rs  # 展示语义指针 resolver（复合 StoreBackend；
+│   │   │                #   纯解析原语在 lingtai-types::pointer）
+│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面已迁出
+│   │                    #   （backend/sqlite/pg → lingtai-store、model/query/
+│   │                    #   pointer → lingtai-types）；旧路径（backend.rs/
+│   │                    #   sqlite.rs/pg.rs/model.rs/tpointer.rs）过渡期保留
+│   │                    #   为 re-export shim
 │   │   ├── graph.rs     #   GraphBackend 适配层：三法 × 三实现
 │   │   │                #   Relational（递归 CTE）/ Age（openCypher，cypher_escape）/
 │   │   │                #   Neo4j（bolt 原生参数绑定 + EdgeMirrorHook 最终一致镜像）
@@ -76,9 +92,6 @@ lingtai/
 │   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 索引（sqlite 全链路 / PG 逃生舱；
 │   │   │                #   兼任 pg_search 查询侧预分词器 tokenize_query）
-│   │   ├── model.rs     #   Memory/MemoryType/MemoryStatus/Transcript/Event/
-│   │   │                #   HandoffRecord/HandoffStatus + validate
-│   │   ├── tpointer.rs  #   `lt:t:` 等指针解析原语（dream/MCP/REST 同源消费）
 │   │   └── export.rs    #   Markdown 逃生舱导出
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ registry 11 家实现
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
@@ -170,7 +183,7 @@ M97 起两个人类可见面中英双语；Agent 面刻意不动——MCP 工具
 
 ## 3. 数据模型（存什么）
 
-数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v24，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
+数据模型共十九张核心表：§3.1 给出清单、ER 骨架与权威 DDL，§3.2 是迁移账 v1..v25，§3.3 是记忆生命周期与状态机。原始层的生命周期治理（transcripts 保留、记忆 TTL、不可信隔离、到期触发）随提炼线记在 §7.8。
 
 ### 3.1 十九张核心表（SQLite DDL 权威形态，PG 同形）
 
@@ -214,8 +227,8 @@ memories (
   modified_at TEXT NOT NULL,      -- 审核/编辑/set_status 均刷新
   last_accessed_at TEXT,          -- 检索命中 touch_accessed 刷新（recency 因子输入）
   expires_at TEXT,                -- v21 TTL 列（NULL = 永续；PG 侧 TIMESTAMPTZ）
-  trigger_at TEXT,                -- v24 到期触发时刻（NULL = 普通记忆；PG 侧 TIMESTAMPTZ）
-  fired_at TEXT                   -- v24 一次性触发记账（NULL = 未触发；去重键）
+  trigger_at TEXT,                -- v25 到期触发时刻（NULL = 普通记忆；PG 侧 TIMESTAMPTZ）
+  fired_at TEXT                   -- v25 一次性触发记账（NULL = 未触发；去重键）
 );
 memory_versions (                 -- 版本链（编辑/审核/回滚全留快照）
   id INTEGER PRIMARY KEY, memory_id REFERENCES memories(id),
@@ -394,7 +407,7 @@ conflicts (                       -- v22：矛盾裁决队列
 - PG 侧：`memory_vectors`（v4）+ HNSW 索引。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。
 
-### 3.2 迁移账 v1..v24（PG 链 v1..v25——PG 专属的 v9/v24 只落该侧；v10 起重新对齐）
+### 3.2 迁移账 v1..v25（PG 链 v1..v26——PG 专属的 v9/v24 只落该侧；v10 起重新对齐）
 
 | 版本 | 内容 |
 |---|---|
@@ -421,7 +434,8 @@ conflicts (                       -- v22：矛盾裁决队列
 | v21 | memories 加 `expires_at` TTL 列 + `idx_memories_ttl` 部分索引（语义见 §7.8 TTL 块） |
 | v22 | transcripts 加 `untrusted` 标记位 + conflicts 矛盾裁决表（语义见 §7.8 不可信隔离块与 §8.2） |
 | v23 | transcripts 段向量虚表 `transcript_vec`（sqlite-vec vec0、cosine——M91 transcript 检索通道的 sqlite 向量路；可重建缓存、`IF NOT EXISTS` 幂等）。**PG 侧同义落其 v24**——pg_search 段 BM25 索引（SQLite 链不记账，v9 先例的双后端独立版本号；段 BM25 的 sqlite 形态恒走门面 tantivy TranscriptIndexer） |
-| v24 | memories 加 `trigger_at` + `fired_at`（M96 到期触发记忆——触发时刻与一次性记账列，v21 TTL 的镜像：到点浮现 vs 到点消失）+ `idx_memories_due` 部分索引（`WHERE trigger_at IS NOT NULL AND fired_at IS NULL`——只索引挂账未触发行，`idx_memories_ttl` 部分索引门先例）。**PG 侧同形落其 v25**（双后端独立版本号，M83/M91 先例） |
+| v24 | users 加 `display_name TEXT` / `email TEXT`（NULL = 未填——Web UI 用户档案面）。v8 建表已含两列（新库直达终态），但 v16 重建 users 表（token_hash 搬出至 user_tokens——SQLite 不能 DROP 内联 UNIQUE 列被迫整表重建）的 `users_v16` 形态不含两列，全链迁移后列被吞——本步在链尾兜回（v20 的 column_exists 守卫同款，幂等：列在场即空转）。**PG 侧同形落其 v25**（双后端独立版本号，M83/M91 先例） |
+| v25 | memories 加 `trigger_at` + `fired_at`（M96 到期触发记忆——触发时刻与一次性记账列，v21 TTL 的镜像：到点浮现 vs 到点消失）+ `idx_memories_due` 部分索引（`WHERE trigger_at IS NOT NULL AND fired_at IS NULL`——只索引挂账未触发行，`idx_memories_ttl` 部分索引门先例）。**PG 侧同形落其 v26**（双后端独立版本号——M96 让号：sqlite v24/PG v25 已被用户档案面占用，故本侧 25、PG 侧 26） |
 
 SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手写迁移）。
 

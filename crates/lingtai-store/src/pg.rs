@@ -1255,6 +1255,8 @@ impl PgStore {
     /// 测试数据——本批建表面先行入列，T3 落表后队列断言同理需要）。
     /// 测试夹具专用（清空全部业务表）——pub 非测试门是重构期跨 crate
     /// 测试复用所需（lingtai-core 侧门面用例的 PG 夹具）；生产禁用。
+    /// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+    #[doc(hidden)]
     pub async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
@@ -7541,6 +7543,8 @@ fn strip_dsn_password(dsn: &str) -> String {
 /// 置换 `***`（keyword 形自 `password=` 起截断——保证含空格的引号值也不
 /// 留残片）。
 /// pub 是重构期跨 crate 复用所需（lingtai-core 侧 AGE 连接面同源脱敏）。
+/// 过渡面——core graph.rs AGE 连接面同源脱敏（批 12+ 收敛）。
+#[doc(hidden)]
 pub fn redact_dsn(dsn: &str) -> String {
     if let Some((head, _, tail)) = url_credentials(dsn) {
         return format!("{head}:***@{tail}");
@@ -7593,17 +7597,23 @@ pub trait EdgeSyncHook: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
+/// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+#[doc(hidden)]
 pub static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// PG 测试串行锁（R-M3-7 单测试库实例）：触达同一 PG 实例的全部测试
 /// （dual_tests / core 侧 graph 与门面用例）先取锁再 TRUNCATE，杜绝并行
 /// 互踩。编译面为 pub 且不挂 cfg(test) 是重构期跨 crate 测试复用所需
 /// （lingtai-core 经 pg shim 取用；生产代码不得调用）。
+/// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+#[doc(hidden)]
 pub fn tests_pg_guard() -> &'static tokio::sync::Mutex<()> {
     &PG_GUARD
 }
 
-// ---- M3-2：双后端参数化契约测试（同一断言集，sqlite + pg 都绿是本任务核心交付） ----
+// ---- M3-2：双后端参数化契约测试（同一断言集，sqlite + pg 都绿是本任务核心交付）。
+// 夹具助手族（harness/pg_only/pgsearch_only）在 crates/lingtai-core/src/pg.rs
+// mod facade_tests 持同源副本（core 门面用例所需）——批 14 收敛 ----
 
 #[cfg(test)]
 mod dual_tests {
