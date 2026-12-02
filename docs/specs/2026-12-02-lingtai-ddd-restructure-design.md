@@ -189,6 +189,25 @@ schema 单源（#[tool] + schemars）保留；加「加工具检查单」文档 
 - 清洗随各域批就地完成（与搬移同批，不二次 churn）
 - 每批滚动更新对应 docs 板块（双语）；批 14 出 `docs/milestones.md`（M1→M97 一行摘要）
 
+### 6.1 CLAUDE.md 同步植入设计原则/设计模式/代码规范
+
+批 0 改写 CLAUDE.md 冻结契约段时，同步植入三节新规范（批 14 终版全量校准）：
+
+**设计原则**：限界上下文 = crate 边界（§2 拓扑与依赖红线：identity 不依赖 search/dream、
+dream 不依赖 server/mcp/cli、组合根唯一 = server/cli）；单一职责硬上限（生产文件 <2000 行、
+对外 pub trait ≤20 方法）；lingtai-types 零 IO 依赖；新增能力先定归属域再动代码。
+
+**设计模式**（本仓既定用法，新代码沿用）：Repository 视图（store.memories() 窄视图注入，
+禁止跨域视图透传）；Strategy（SqlDialect / AuthStep 链）；Template Method（调度器
+spawn_tick_loop 骨架）；Schema 单源（#[tool]+schemars，direct/rest 只实现不重复声明）；
+等价测试参数化矩阵（case 单份 × 两后端）。
+
+**代码规范**：注释 = D1 留/删/迁三规则（rustdoc ≤3 行、无编号考古、深语义进 docs）；
+命名 = CLI 名词-动词、MCP 域前缀（memory_*/session_*/source_*/reminder_*/skill_*）、
+事件常量单一前缀、两后端 schema 版本常量显式异名（如 SQLITE_SCHEMA_VERSION）；store
+契约新方法一律不写缺省实现（编译期强制两形态覆盖）；测试测行为不测私有细节；用户可见
+文案双语 + locales 键集守卫测试随动。
+
 ## 7. 测试精简（批 14，D3）
 
 判据：① 同行为重复断言合并 ② 测私有细节者改测行为或删 ③ 孤儿方法测试随删
@@ -198,7 +217,8 @@ schema 单源（#[tool] + schemars）保留；加「加工具检查单」文档 
 ## 8. 批次计划与验收门槛
 
 ```
-批0  解冻与清场（CLAUDE.md 冻结契约段改写、scripts/archive 全删、lib.sh 退役）
+批0  解冻与清场（CLAUDE.md 冻结契约段改写 + 植入设计原则/设计模式/代码规范三节（§6.1）、
+     scripts/archive 全删、lib.sh 退役）
 批1  lingtai-types
 批2  lingtai-store ⅰ（契约+双实现搬入+视图化+孤儿清点）★最大批
 批3  lingtai-store ⅱ（方言 IR+v_scope_visible+迁移折叠）
