@@ -84,9 +84,11 @@ lingtai/
 │   │   │                #   built once here, both backends consume it
 │   │   ├── purge_ir.rs  #   purge cascade IR (batch 3): one FK-ordered shared table
 │   │   │                #   list + per-table DELETE text; both backends loop it
-│   │   └── tpointer_store.rs  # display-semantics pointer resolver (couples
+│   │   ├── tpointer_store.rs  # display-semantics pointer resolver (couples
 │   │   │                #   StoreBackend; the pure parsing primitives live in
 │   │   │                #   lingtai-types::pointer)
+│   │   └── export.rs    #   Markdown escape-hatch export (batch 5: the compliance
+│   │   │                #   face moved in from lingtai-core, which keeps a shim)
 │   ├── lingtai-llm      # LLM clients landed (batch 4; lingtai-core keeps the
 │   │                    #   llm.rs shim): OpenAI-compatible, port-per-file —
 │   │   ├── chat.rs      #   ChatClient (completions; 60s default total timeout,
@@ -94,12 +96,36 @@ lingtai/
 │   │   ├── embed.rs     #   EmbedClient (embed / embed_queries)
 │   │   ├── rerank.rs    #   RerankFormat (tei/cohere) + RerankerCfg
 │   │   └── config.rs    #   ChatCfg / EmbedCfg (the [llm.*] config face)
-│   ├── lingtai-core     # domain kernel (no axum dependency face) — storage and the
-│   │                    #   LLM clients have moved out (backend/sqlite/pg ->
-│   │                    #   lingtai-store, model/query/pointer -> lingtai-types,
-│   │                    #   chat/embed/rerank/config -> lingtai-llm); the old
-│   │                    #   paths (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
-│   │                    #   llm.rs) remain as re-export shims during the transition
+│   ├── lingtai-memory   # memory-write domain landed (batch 5; depends on
+│   │                    #   types+store, the Lingtai facade keeps one-line
+│   │                    #   delegations) —
+│   │   ├── events.rs    #   events-table audit constants single-sourced (12,
+│   │   │                #   values byte-identical, legacy *_EVENT_KIND unified
+│   │   │                #   under the EVENT_* prefix)
+│   │   ├── service.rs   #   MemoryService — the 19 memory-write methods moved
+│   │   │                #   in from the Lingtai facade (the 2 private audit
+│   │   │                #   helpers along; borrows the facade-held run_context
+│   │   │                #   / invalidate-on-rewrite slots per call)
+│   │   ├── ledger.rs    #   LedgerService — the 5 ledger methods (capture /
+│   │   │                #   capture_timed / index_transcript / deindex_transcript /
+│   │   │                #   invalidate_transcript_memories)
+│   │   └── hooks.rs     #   cross-domain retrieval side-effect ports: WriteHooks
+│   │   │                #   (sync_index / embed_memory / index_add / bm25_search)
+│   │   │                #   + LedgerHooks (transcript_indexable / embed_transcript /
+│   │   │                #   transcript_index_add / transcript_index_delete,
+│   │   │                #   supertrait = WriteHooks); core's Lingtai implements
+│   │   │                #   them (the batch 6 SearchEngine takes over); services
+│   │   │                #   are built per call via mem_svc()/ledger_svc() — no Arc cycles
+│   ├── lingtai-core     # domain kernel (no axum dependency face) — storage, the
+│   │                    #   LLM clients, and the memory/ledger write services have
+│   │                    #   moved out (backend/sqlite/pg/export -> lingtai-store,
+│   │                    #   model/query/pointer -> lingtai-types,
+│   │                    #   chat/embed/rerank/config -> lingtai-llm, memory-write
+│   │                    #   19 + ledger 5 -> lingtai-memory with the facade
+│   │                    #   keeping one-line delegations); the old paths
+│   │                    #   (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
+│   │                    #   llm.rs/export.rs) remain as re-export shims during
+│   │                    #   the transition
 │   │   ├── graph.rs     #   GraphBackend adapter: three traversals x three implementations
 │   │   │                #   Relational (recursive CTE) / Age (openCypher, cypher_escape) /
 │   │   │                #   Neo4j (bolt native parameter binding + EdgeMirrorHook
@@ -115,7 +141,9 @@ lingtai/
 │   │   ├── index.rs     #   tantivy BM25 index (sqlite full pipeline / PG escape hatch;
 │   │   │                #   doubles as the pg_search query-side pre-tokenizer
 │   │   │                #   tokenize_query)
-│   │   └── export.rs    #   Markdown escape-hatch export
+│   │   └── export.rs    #   shim — the Markdown escape-hatch export moved to
+│   │   │                #   lingtai-store (batch 5); the 8 embedded tests stay
+│   │   │                #   here (2 of them build via the Lingtai facade)
 │   ├── lingtai-ingest   # multi-Agent session capture adapters: adapters/ registry with
 │   │                    #   11 implementations (claude-code/codex/gemini-cli/opencode/pi/
 │   │                    #   cursor/trae/workbuddy/deepseek-harness/qoder/docs; two more
@@ -180,7 +208,18 @@ lingtai/
 > driver decoupling (lingtai-types carries no DB driver). `lingtai-llm` has landed
 > (batch 4) — the OpenAI-compatible clients split port-per-file (chat/embed/rerank/config)
 > with `RerankFormat` moving along (freeing the llm → vector dependency), lingtai-core
-> keeping the `llm.rs` shim plus the `vector::RerankFormat` re-export. The tree above is
+> keeping the `llm.rs` shim plus the `vector::RerankFormat` re-export. `lingtai-memory`
+> has landed (batch 5) — the memory-write domain (types+store downstream): the 12
+> events-table audit constants single-sourced in `events.rs` (values byte-identical,
+> the legacy `*_EVENT_KIND` spellings unified under `EVENT_*`), the 19 memory-write
+> methods and the 5 ledger methods moved out of the `Lingtai` facade into
+> `MemoryService`/`LedgerService` (the facade keeps one-line delegations;
+> `index_transcript`'s zero-consumer delegation was deleted), the cross-domain retrieval
+> side effects flowing through the `WriteHooks`/`LedgerHooks` ports (implemented by
+> core's Lingtai for now, the batch 6 SearchEngine takes over), and `export.rs` moved
+> to `lingtai-store` (compliance face co-located; lingtai-core keeps a re-export shim
+> with the embedded tests). The facade is thus left with search (43) + the entity-graph
+> face (9) + export thin shells (3) + infra (6), homed in batches 6/8. The tree above is
 > the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports

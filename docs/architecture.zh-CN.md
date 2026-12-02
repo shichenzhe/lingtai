@@ -81,8 +81,10 @@ lingtai/
 │   │   │                #   在此单份构造，两后端共用
 │   │   ├── purge_ir.rs  #   purge 级联 IR（批 3）：FK 依赖序共享表清单 + 逐表
 │   │   │                #   DELETE 文本；两后端循环同一清单
-│   │   └── tpointer_store.rs  # 展示语义指针 resolver（复合 StoreBackend；
+│   │   ├── tpointer_store.rs  # 展示语义指针 resolver（复合 StoreBackend；
 │   │   │                #   纯解析原语在 lingtai-types::pointer）
+│   │   └── export.rs    #   Markdown 逃生舱导出（批 5：compliance 面自
+│   │   │                #   lingtai-core 迁入，core 留 shim）
 │   ├── lingtai-llm      # LLM 客户端落地（批 4；lingtai-core 保留 llm.rs shim）：
 │   │                    #   OpenAI 兼容、端口分文件——
 │   │   ├── chat.rs      #   ChatClient（补全；缺省 60s 总超时，with_timeout_secs
@@ -90,11 +92,30 @@ lingtai/
 │   │   ├── embed.rs     #   EmbedClient（embed / embed_queries）
 │   │   ├── rerank.rs    #   RerankFormat（tei/cohere）+ RerankerCfg
 │   │   └── config.rs    #   ChatCfg / EmbedCfg（[llm.*] 配置面）
-│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面与 LLM 客户端已迁出
-│   │                    #   （backend/sqlite/pg → lingtai-store、model/query/
-│   │                    #   pointer → lingtai-types、chat/embed/rerank/config →
-│   │                    #   lingtai-llm）；旧路径（backend.rs/sqlite.rs/pg.rs/
-│   │                    #   model.rs/tpointer.rs/llm.rs）过渡期保留为 re-export shim
+│   ├── lingtai-memory   # 记忆写入域落地（批 5；依赖 types+store，Lingtai
+│   │                    #   门面保留一行委托）——
+│   │   ├── events.rs    #   events 表审计常量单源（12 个；值逐字节不变，
+│   │   │                #   旧式 *_EVENT_KIND 统一 EVENT_* 前缀）
+│   │   ├── service.rs   #   MemoryService——19 个记忆写入方法自 Lingtai 门面
+│   │   │                #   迁入（audit 私有 2 随迁；按调用借用门面持有的
+│   │   │                #   run_context / 软失效开关槽位）
+│   │   ├── ledger.rs    #   LedgerService——5 个底账方法（capture /
+│   │   │                #   capture_timed / index_transcript / deindex_transcript /
+│   │   │                #   invalidate_transcript_memories）
+│   │   └── hooks.rs     #   跨域检索副作用端口：WriteHooks（sync_index /
+│   │   │                #   embed_memory / index_add / bm25_search）+ LedgerHooks
+│   │   │                #   （transcript_indexable / embed_transcript /
+│   │   │                #   transcript_index_add / transcript_index_delete，
+│   │   │                #   supertrait = WriteHooks）；core 的 Lingtai 实现之
+│   │   │                #   （批 6 SearchEngine 接棒）；服务按调用经
+│   │   │                #   mem_svc()/ledger_svc() 构造——无 Arc 环
+│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面、LLM 客户端与
+│   │                    #   记忆/底账写入服务已迁出（backend/sqlite/pg/export →
+│   │                    #   lingtai-store、model/query/pointer → lingtai-types、
+│   │                    #   chat/embed/rerank/config → lingtai-llm、memory-write
+│   │                    #   19 + 底账 5 → lingtai-memory〔门面一行委托〕）；旧路径
+│   │                    #   （backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
+│   │                    #   llm.rs/export.rs）过渡期保留为 re-export shim
 │   │   ├── graph.rs     #   GraphBackend 适配层：三法 × 三实现
 │   │   │                #   Relational（递归 CTE）/ Age（openCypher，cypher_escape）/
 │   │   │                #   Neo4j（bolt 原生参数绑定 + EdgeMirrorHook 最终一致镜像）
@@ -107,7 +128,8 @@ lingtai/
 │   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 索引（sqlite 全链路 / PG 逃生舱；
 │   │   │                #   兼任 pg_search 查询侧预分词器 tokenize_query）
-│   │   └── export.rs    #   Markdown 逃生舱导出
+│   │   └── export.rs    #   shim——Markdown 逃生舱导出已迁 lingtai-store（批 5）；
+│   │   │                #   8 个内嵌测试留驻（其中 2 个经 Lingtai 门面建库断言）
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ registry 11 家实现
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
 │   │                    #   trae/workbuddy/deepseek-harness/qoder/docs；另有
@@ -158,7 +180,15 @@ lingtai/
 > 驱动解耦（lingtai-types 不带 DB 驱动）。`lingtai-llm` 已落地（批 4）——
 > OpenAI 兼容客户端端口分文件（chat/embed/rerank/config 四文件），
 > `RerankFormat` 随迁（解除 llm → vector 依赖），lingtai-core 保留 `llm.rs`
-> shim 与 `vector::RerankFormat` re-export。上图为过渡态拓扑，随批次落地滚动更新。
+> shim 与 `vector::RerankFormat` re-export。`lingtai-memory` 已落地（批 5）——
+> 记忆写入域（下游 types+store）：events 表审计常量收敛 `events.rs` 单点（12 个
+> 常量、值逐字节不变、旧式 `*_EVENT_KIND` 统一 `EVENT_*` 前缀），19 个记忆写入
+> 方法与 5 个底账方法自 `Lingtai` 门面迁入 `MemoryService`/`LedgerService`
+> （门面保留一行委托；`index_transcript` 零消费委托已删），跨域检索副作用经
+> `WriteHooks`/`LedgerHooks` 端口注入（暂由 core 的 Lingtai 实现，批 6
+> SearchEngine 接棒），`export.rs` 归 `lingtai-store`（compliance 面同居，core
+> 留 re-export shim 与内嵌测试）。门面现余 search 43 + 实体图谱面 9 + export
+> 薄壳 3 + infra 6，批 6/8 归位。上图为过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 
