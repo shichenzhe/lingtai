@@ -904,7 +904,7 @@ fn graph_neighborhood_page(
             lang,
             "graph.nbr.meta",
             &[
-                ("mem_href", &html_escape(&m.id)),
+                ("mem_href", &format!("/memories/{}", html_escape(&m.id))),
                 ("title", &html_escape(&title)),
                 ("scope", &html_escape(scope)),
                 ("l1", &html_escape(&link(hops))),

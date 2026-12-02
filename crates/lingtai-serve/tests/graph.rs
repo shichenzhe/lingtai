@@ -487,6 +487,13 @@ async fn graph_svg_page_rings_weight_href_and_escape() {
     assert_eq!(page.matches("class=\"node\"").count(), 4);
     assert_eq!(page.matches("<line ").count(), 4);
 
+    // M97 fix I-1 回归锚：meta 种子链接保留 /memories/ 前缀（zh 字节级
+    // 零漂移——键化时前缀曾随字面量迁移丢失成相对 href）
+    assert!(
+        page.contains(&format!("href=\"/memories/{s}\"")),
+        "种子 meta 链接带 /memories/ 前缀：{page}"
+    );
+
     // 边深浅/线宽映射 weight（纯函数确定性形态）：w=1.0 → 4.00/0.90；
     // w=0.25 → 1.75/0.41（重边更粗更深）
     assert!(page.contains("stroke-width=\"4.00\""));
