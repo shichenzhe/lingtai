@@ -180,7 +180,7 @@ M94 升级 rmcp 3.12 起，streamable-http MCP 入口缺省校验请求 **Host**
 
 ### 6.2 残留清理
 
-`cleanup-tmp.sh`（归档于 `scripts/archive/`）：残留清理——dry-run 缺省；`--yes <path>` + `--count N` 锁 + 24h 年龄保护。
+`cleanup-tmp.sh` 残留清理工具已于 2026-12-02 按解冻裁定 D2 随归档面全删——残留清理现仅存于 git 历史。
 
 ### 6.3 per-user GDPR / 离职 runbook
 

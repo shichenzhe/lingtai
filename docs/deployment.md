@@ -180,7 +180,7 @@ Deployments that want the tighter posture (serve exposed where every legitimate 
 
 ### 6.2 Residue cleanup
 
-`cleanup-tmp.sh` (archived under `scripts/archive/`): residue cleanup — dry-run by default; `--yes <path>` + a `--count N` lock + 24h age protection.
+The `cleanup-tmp.sh` residue-cleanup tool was deleted along with the archive on 2026-12-02 (unfreeze ruling D2) — residue cleanup now lives only in git history.
 
 ### 6.3 Per-user GDPR / offboarding runbook
 

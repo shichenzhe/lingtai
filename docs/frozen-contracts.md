@@ -1,23 +1,30 @@
-# Frozen Contracts
+# Contracts — Restructure Era (2026-12-02 onward)
 
 English | [简体中文](frozen-contracts.zh-CN.md)
 
-> **Purpose**: This file is the single authority for LingTai's frozen contracts — the full clauses, the revision rules, and the authorized extension surface to date. The freeze section in CLAUDE.md is a quick view linking here; in case of conflict this file prevails. Revising any clause requires explicit authorization from the controller and an entry in the SDD ledger.
+> **Authority change**: LingTai is unpublished; per ruling D2 (2026-12-02, see
+> `docs/specs/2026-12-02-lingtai-ddd-restructure-design.md`) all former freeze
+> clauses are lifted. This file now records the era's contract surface and the
+> design rulings that survive on their merits. The old freeze text lives in git
+> history.
 
-## Frozen Contracts and the Compatibility Invariant (must-read before touching anything)
+## The gate (every batch)
 
-1. **Acceptance scripts are change-frozen**. The current verification surface:
-   - **Active**: `scripts/accept-m3.sh` (PG serve end-to-end acceptance — cargo's serve e2e runs sqlite only and `dual_tests` stop at the store layer, so this is the one surface cargo cannot cover); the shared skeleton `scripts/lib.sh` (change-frozen alike); `scripts/test-all.sh`; `scripts/devlog-bootstrap.sh`.
-   - **Archived** under `scripts/archive/` (zero content changes; re-run directly via `bash scripts/archive/accept-m<N>.sh`): accept-m1 (**permanently frozen** user contract, identity preserved), m2, m5, m7, m8, m9, m30, m31, m32, m44, m46, and cleanup-tmp. Archive rationale: cargo coverage already spans dream's ten passes (13 dedicated test files), the `mcp/tests/{direct,rest,smoke_stdio}` wire trio, `tests/{handoffs,project_team}.rs`, and cli real-serve e2e.
-   - **Revision rule**: modifying any acceptance script (archived ones and `lib.sh` included) requires explicit controller authorization and an SDD ledger entry, with each revision site marked by a ruling-id comment inside the script.
-   - **Known loss**: the full-chain serial view (bash end-to-end with a real serve + scheduler + stub LLM, e.g. the /review observation e2e and the admin-plane UI) sits outside the day-to-day verification surface — re-run the archived scripts when needed.
-   - Historical revision details and ruling IDs: `.superpowers/sdd/<plan>/progress.md`.
-2. **`config.example.toml` has zero effective keys**: only comments are allowed (locked by the `example_config_effective_keys_frozen` test); the sed target strings `8420` / `./data` / `interval_secs = 300` must not be touched.
-3. **MCP wire stability**: tool signatures and parameter shapes do not change; new capabilities arrive as new tools, REST-only optional parameters (explain and since/until follow this form), or additive keys. Authorized extension surface to date: the fifth tool `mem_source(id)` and the additive `sources_readable` key on `mem_get`; the ninth/tenth tools `skill_list(limit?, scope?)` / `skill_read(name)` (M92, R-M92-2 — the in-store skill channel; renderer single-sourced in lingtai-mcp, byte-identical to gen skill-md output); the `mem_search` return is the object envelope `{hits, graph_hits?}` (a recorded exception — tool name, parameter names, and hits entry shape untouched; an array top level cannot take additive keys, so legacy index-style consumers adapt via `.hits`). **M94 additive record (2026-11-30)**: protocol generation upgraded to 2026-07-28 (advertised alongside 2025-06-18 — dual generation, sessionless direct connection via per-request `_meta` for the new generation); the new `server/discover` and `subscriptions/listen` endpoints are protocol-face additive (tool signatures / parameter shapes / return envelopes unchanged); the OAuth authorize response now carries `iss` (RFC 9207 compliance, additive). **M95 additive record (2026-11-30)**: the MCP skills supply face (SEP-2640) — the four protocol methods `skills/list` / `skills/get` / `resources/list` / `resources/read` (capability-advertised only while `[mcp] skills_supply` is true; `false` = the tools-only M94 posture) and the two subscription notifications `notifications/resources/list_changed` / `notifications/resources/updated` (lit by the supply-relevant event kinds through the `subscriptions/listen` loop) are protocol-face additive — the ten-tool signatures / parameter shapes / return envelopes are unchanged, and every SKILL.md byte stays single-sourced in the `render_skill_md` renderer. The REST face gains one additive route `GET /api/events` (event-cursor incremental read — the same `list_events_since` primitive the webhook delivery face and the MCP subscription loop consume; **memory-change kinds only + id-key payload whitelist projection (`memory_id`/`target_id`/`memory_ids`)** — the final review R-M95-F-1 gauge, replacing the earlier "payload is metadata only" phrasing; no memory bodies). **M96 additive record (2026-12-02, prospective memory)**: the eleventh tool `mem_ack(id)` (due-reminder consumption ack — the M92 new-tool precedent; returns `{acked: n}`, idempotent) and the `mem_add` additive key `trigger_at` (RFC3339 due-trigger moment, normalized UTC; the `expires_at` M85 form). REST additive faces: `POST /api/memories/{id}/ack` + `GET /api/due`, the save/PATCH/upsert `trigger_at` keys, the `GET /api/events` kind whitelist widened 4→6 (`memory.due`/`memory.ack`) with the payload whitelist gaining `trigger_at` (bodies still never out), and the additive top-level `/api/stats` `prospective` segment `{pending, fired_24h}` (the dream five-key freeze untouched). Config: `[prospective] scan_secs` (default 60, 0 = off) — commented-only in the example file. Zero drift holds: rows without `trigger_at` behave byte-for-byte as before; the default scan loop with zero due rows writes no events.
-4. **Baseline behavioral contract** (locked by accept-m1): tool semantics, save returning a ULID (last line of stdout), pending-review by default, etc.
-5. **Compatibility invariant**: single token / no auth + default configuration = **zero drift** for existing behavior; all existing tests plus acceptance scripts staying green without modification is the gate for every batch.
-6. The `/api/stats` dream segment always carries exactly five keys (accept-m7 frozen assertion).
-7. **No third retrieval graph road**. Negative-result readings from the real-corpus A/B (frozen v4 devlog library: 1342 memories, 8565 link edges, hybrid form, 219 queries):
+1. `scripts/test-all.sh` rc=0 (colima PG matrix up; 2h budget), `cargo clippy
+   --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`,
+   `scripts/accept-m3.sh` green.
+2. **Zero behavior drift for structural batches**: batches 1-13 move and
+   reorganize code; observable behavior must stay byte-equivalent (existing
+   tests green, unchanged in meaning). Test *reduction* happens only in batch 14
+   under ruling D3.
+3. Wire faces (CLI command names, MCP tool names, config example) WILL change
+   in batches 11/13 per the spec §5 tables — this is announced breakage, not
+   drift.
+
+## Design rulings that survive on merit (do not undo casually)
+
+1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:
+   1342 memories, 8565 link edges, hybrid form, 219 queries):
 
    | Configuration | MRR | r@5 |
    |---|---|---|
@@ -25,4 +32,17 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    | Baseline + graph road (w=0.1) | 0.688 (-19.4%) | 0.9450 |
    | Baseline + graph road (w=0.3) | 0.6888 | 0.9450 |
 
-   Both arms were hurt equally, weight-independently — the third RRF road itself pollutes ranking (the link pass's "same-topic" weak consensus crowds out strong hits). Accordingly the `[search]` `graph_weight` / `edge_weight_floor` keys, the `graph_rank` explain key, and `rrf_add_road` do not exist in the current code. The edge layer remains shared infrastructure: the `memory_edges` table, the dream link pass, `GET /api/graph`, the AGE/Neo4j graph projections, and the entity graph (independently implemented, zero dependency on the removed code). The `graph_hits` block deliberately consumes the graph **outside** ranking (independent context, no fusion) — the design lesson drawn from this negative result.
+   Both arms hurt equally, weight-independently — the third RRF road itself
+   pollutes ranking. The `[search]` `graph_weight` / `edge_weight_floor` keys,
+   the `graph_rank` explain key, and `rrf_add_road` therefore do not exist.
+   The edge layer stays shared infrastructure (`memory_edges` table, dream link
+   pass, `GET /api/graph`, AGE/Neo4j projections, entity graph).
+   `graph_hits` deliberately consumes the graph **outside** ranking.
+2. **`/api/stats` dream segment carries exactly five keys** (kept as a stable
+   consumer surface; the former accept-m7 lock now lives here).
+3. **Baseline semantics** (former accept-m1): save returns a ULID (last stdout
+   line); writes land pending-review by default; dream's four auto-approve
+   pipelines go straight to active with version-chain rollback + event audit
+   as the safety net.
+4. **Dual-backend equivalence**: identical behavioral semantics on SQLite and
+   PG, locked test-by-test. This is the refactoring safety net and stays.

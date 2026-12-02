@@ -398,30 +398,27 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ## 4. 验收脚本体系
 
-里程碑验收锁定端到端行为；冻结规约条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。活跃验收面为单脚本 + 公共骨架，其余归档（§4.2）。
+里程碑验收锁定端到端行为；契约条款本体见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。活跃验收面为单脚本（§4.1）；原归档面已于 2026-12-02 按解冻裁定 D2 全数删除（§4.2）。
 
 ### 4.1 活跃面
 
 - **`scripts/accept-m3.sh`**——双后端存储抽象 serve 端到端；挂 `LINGTAI_ACCEPT_PG_DSN` 指向 15436；段 B 含灾备冒烟；段 C（M91）另做 transcript 通道集合级 diff（同输入段序列 → `transcript_hits` session_id 集合两后端一致，不比跨后端顺序——M16 集合级口径）。PG serve 面是 cargo e2e 唯一补不上的缺口：cargo 的 serve e2e 全是 sqlite、`dual_tests` 只到 store 层。
-- **`scripts/lib.sh`**——公共骨架（free_port/wait_http/wait_for/hash16/urlencode/fetch/pass/fail）；超时次数经 `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` 调，调用点零改动。
 - **`scripts/test-all.sh`**——全量四段（§3）。
 - **`scripts/devlog-bootstrap.sh`**——自举链。
 
 ### 4.2 归档面
 
-`scripts/archive/` 下归档 11 个验收脚本 + cleanup-tmp.sh：
+- 归档验收脚本已于 2026-12-02 按解冻裁定 D2 全数删除（复跑考古靠 git 历史）。
+- 现行验收面 = `scripts/test-all.sh` + `scripts/accept-m3.sh`，契约见 [frozen-contracts.md](frozen-contracts.zh-CN.md)。
 
-- accept-m1（基线契约，永冻结身份保留）/ m2 / m5 / m7 / m8 / m9 / m30 / m31 / m32 / m44 / m46——内容零改动，头部带归档标记，复跑直接 bash 路径。
-- cleanup-tmp.sh——残留清理。
-
-归档面的 cargo 覆盖：
+当初支撑归档的 cargo 覆盖：
 
 - dream 十 pass 专测 13 文件；
 - MCP wire 三件（direct/rest/smoke_stdio）；
 - `tests/{handoffs,project_team}.rs`；
 - cli real-serve e2e——auth_tests/doctor/embed/pull/watch/local 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；依赖 PG 容器，容器未起 skip-warn 降级。
 
-**已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——见 frozen-contracts.md 条款 1 脚本精简条。
+**已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——归档脚本已删（2026-12-02，裁定 D2），复跑考古靠 git 历史。
 
 分发面验证（CI 5-target 构建 + serve 冒烟、`install.sh` 本地模拟测试法）在 [deployment.md](deployment.zh-CN.md)「分发与安装」节。
 

@@ -402,30 +402,27 @@ Representative families from later milestones (summary granularity; assertion de
 
 ## 4. Acceptance script system
 
-Milestone acceptance locks end-to-end behavior; the frozen contract clauses themselves live in [frozen-contracts.md](frozen-contracts.md). The active acceptance surface is a single script plus its shared skeleton; the rest is archived (§4.2).
+Milestone acceptance locks end-to-end behavior; the contract clauses themselves live in [frozen-contracts.md](frozen-contracts.md). The active acceptance surface is a single script (§4.1); the former archive was deleted in full on 2026-12-02 per unfreeze ruling D2 (§4.2).
 
 ### 4.1 Active surface
 
 - **`scripts/accept-m3.sh`** — dual-backend storage abstraction serve end-to-end; hooks `LINGTAI_ACCEPT_PG_DSN` pointing at 15436; stage B includes a disaster-recovery smoke; stage C (M91) also diffs the transcript channel set-level (same segment sequence → `transcript_hits` session-id sets equal across backends, no cross-backend ordering compared — the M16 set-level doctrine). The PG serve surface is the one gap cargo e2e cannot cover: cargo's serve e2e are all sqlite, and `dual_tests` only reaches the store layer.
-- **`scripts/lib.sh`** — shared skeleton (free_port/wait_http/wait_for/hash16/urlencode/fetch/pass/fail); timeout counts are tunable via `WAIT_HTTP_TRIES`/`WAIT_FOR_TRIES` with zero changes at call sites.
 - **`scripts/test-all.sh`** — the full four stages (§3).
 - **`scripts/devlog-bootstrap.sh`** — the bootstrap chain.
 
 ### 4.2 Archived surface
 
-11 acceptance scripts + cleanup-tmp.sh are archived under `scripts/archive/`:
+- The archived acceptance scripts were deleted in full on 2026-12-02 per unfreeze ruling D2 (re-run archaeology lives in git history).
+- The current acceptance surface = `scripts/test-all.sh` + `scripts/accept-m3.sh`; the contracts live in [frozen-contracts.md](frozen-contracts.md).
 
-- accept-m1 (baseline contract, permanently frozen with its identity preserved) / m2 / m5 / m7 / m8 / m9 / m30 / m31 / m32 / m44 / m46 — content untouched, an archive marker in the header, re-run directly by bash path.
-- cleanup-tmp.sh — residue cleanup.
-
-Cargo coverage backing the archived surface:
+Cargo coverage that had backed the archived surface:
 
 - 13 dedicated dream ten-pass test files;
 - the three MCP wire pieces (direct/rest/smoke_stdio);
 - `tests/{handoffs,project_team}.rs`;
 - cli real-serve e2e — auth_tests/doctor/embed/pull/watch/local series; the cluster-role split adds the two-process cluster case `cluster_roles_two_process_e2e` in `bin_e2e.rs`: api+worker on one PG database — coexistence, api writes landing, second-worker fail-fast, api surviving the worker's death; depends on the PG container and skip-warns when it is down.
 
-**Known gap**: the full-chain orchestration view (true serve + scheduler + stub LLM bash end-to-end, e.g. /review observation e2e, the admin UI) has left the daily verification surface — see frozen-contracts.md clause 1, the script-consolidation entry.
+**Known gap**: the full-chain orchestration view (true serve + scheduler + stub LLM bash end-to-end, e.g. /review observation e2e, the admin UI) has left the daily verification surface — the archived scripts are deleted (2026-12-02, ruling D2); re-run archaeology lives in git history.
 
 The distribution-face verification (CI 5-target builds + serve smoke, the local `install.sh` mock test method) lives in the "Distribution & installation" section of [deployment.md](deployment.md).
 
