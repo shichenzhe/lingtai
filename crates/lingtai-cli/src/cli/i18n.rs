@@ -99,7 +99,8 @@ mod tests {
             assert!(m.contains_key("en"), "{key} 缺 en");
             count += 1;
         }
-        assert!(count >= 40, "CLI 字典主面在列，实际 {count}");
+        // 精确计数（fix round I-1 收紧：防漏译过半仍绿；加键须同步改此数）
+        assert_eq!(count, 74, "cli.yml 键数应为 74，实际 {count}");
     }
 
     /// miss 回落链：未知键不 panic、返回键本身（t! 无匹配的回落语义）。
@@ -120,6 +121,12 @@ mod tests {
         assert_eq!(
             ctf("pull.done", &[("n", "3")]),
             "pull：3 条共享记忆 → %{path}"
+        );
+        // fix round I-1 防回归锚：M82 vision 后缀的逗号是 ASCII + 空格
+        // （基线 ingest.rs `", 图片描述 {}/失败 {}"`——全角逗号即字节漂移）
+        assert_eq!(
+            ctf("ingest.images", &[("done", "2"), ("fail", "1")]),
+            ", 图片描述 2/失败 1"
         );
     }
 }

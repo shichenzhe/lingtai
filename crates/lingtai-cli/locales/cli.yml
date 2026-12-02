@@ -95,7 +95,7 @@ ingest.dry:
   zh: '（dry-run）'
   en: ' (dry-run)'
 ingest.images:
-  zh: '，图片描述 %{done}/失败 %{fail}'
+  zh: ', 图片描述 %{done}/失败 %{fail}'
   en: ', images described %{done}/failed %{fail}'
 
 # ---- import（他牌记忆导入）----
