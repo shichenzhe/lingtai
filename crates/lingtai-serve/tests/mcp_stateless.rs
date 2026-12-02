@@ -1386,7 +1386,7 @@ async fn subscription_receives_resources_list_changed_on_memory_change() {
     for _ in 0..3 {
         fx.lt
             .append_event(NewEvent {
-                kind: lingtai_core::APPROVED_EVENT_KIND.into(),
+                kind: lingtai_core::EVENT_MEMORIES_APPROVED.into(),
                 actor: "dream".into(),
                 payload: serde_json::json!({
                     "memory_id": mid,
@@ -1657,7 +1657,7 @@ async fn listen_supplies_visible_events_only() {
     //    （观察窗 NOTIFY_WAIT 覆盖 ≥3 个 1s 轮询跳）
     fx.lt
         .append_event(NewEvent {
-            kind: lingtai_core::APPROVED_EVENT_KIND.into(),
+            kind: lingtai_core::EVENT_MEMORIES_APPROVED.into(),
             actor: "dream".into(),
             payload: serde_json::json!({
                 "memory_id": invisible_id,
@@ -1691,7 +1691,7 @@ async fn listen_supplies_visible_events_only() {
     for _ in 0..3 {
         fx.lt
             .append_event(NewEvent {
-                kind: lingtai_core::APPROVED_EVENT_KIND.into(),
+                kind: lingtai_core::EVENT_MEMORIES_APPROVED.into(),
                 actor: "dream".into(),
                 payload: serde_json::json!({
                     "memory_id": bob_id,

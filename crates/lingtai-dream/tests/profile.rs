@@ -263,7 +263,7 @@ async fn profile_distills_active_user_memory_with_correct_input() {
     // M30: 自动批准审计事件——memories.approved（actor=dream；payload 带
     // memory_id / pipeline="profile" / reason `auto:` 前缀，additive 区分
     // 人工批准）。kind 常量锁定（跨 task 契约：与 encode/upgrade 同常量）
-    assert_eq!(lingtai_core::APPROVED_EVENT_KIND, "memories.approved");
+    assert_eq!(lingtai_core::EVENT_MEMORIES_APPROVED, "memories.approved");
     let events = lt.store.list_recent_events(10).await.unwrap();
     assert!(
         events

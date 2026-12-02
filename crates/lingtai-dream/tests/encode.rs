@@ -1843,7 +1843,7 @@ async fn encode_dream_output_auto_approved_event() {
     assert_eq!(mems.len(), 1, "自动批准：新条即 active");
 
     // 事件 kind 常量锁定（跨 task 契约：T3/T4/T5 复用同常量）
-    assert_eq!(lingtai_core::APPROVED_EVENT_KIND, "memories.approved");
+    assert_eq!(lingtai_core::EVENT_MEMORIES_APPROVED, "memories.approved");
 
     // memories.approved 在场（观测面沿 dream.encode 断言同款：kind + actor）
     let events = lt.store.list_recent_events(5).await.unwrap();

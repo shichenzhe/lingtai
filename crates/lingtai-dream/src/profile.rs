@@ -73,7 +73,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use lingtai_core::APPROVED_EVENT_KIND;
+use lingtai_core::EVENT_MEMORIES_APPROVED;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
@@ -426,7 +426,7 @@ async fn profile_owner(
             // 容错惯例，与 spawn 嵌入失败同款处置）
             if let Err(e) = lt
                 .append_event(NewEvent {
-                    kind: APPROVED_EVENT_KIND.to_string(),
+                    kind: EVENT_MEMORIES_APPROVED.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
                         "memory_id": mem.id,

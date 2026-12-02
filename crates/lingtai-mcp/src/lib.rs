@@ -1090,15 +1090,15 @@ fn event_memory_ids(payload: &serde_json::Value) -> Vec<String> {
 
 /// （M95 终审 F-2）supply-relevant kind 判定单点：记忆变更四类——dream
 /// 自动批准 / rewrite 联动失效 / M51 两提案 apply。常量单源 core pub
-/// （`INVALIDATE_EVENT_KIND` 自本修复波转 pub——原 core 私有迫使本面
+/// （`EVENT_MEMORIES_INVALIDATED` 自本修复波转 pub——原 core 私有迫使本面
 /// 同串字面量手抄的形态退役）；serve 侧 events 路由 kind 白名单同集
 /// （R-M95-F-1——两消费面 kind 域收敛）。feedback 等非内容事件不入集
 /// （终审 Minor-4）。
 fn is_supply_relevant_kind(kind: &str) -> bool {
     matches!(
         kind,
-        lingtai_core::APPROVED_EVENT_KIND
-            | lingtai_core::INVALIDATE_EVENT_KIND
+        lingtai_core::EVENT_MEMORIES_APPROVED
+            | lingtai_core::EVENT_MEMORIES_INVALIDATED
             | lingtai_core::EVENT_MEMORY_EDIT_APPLIED
             | lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED
     )

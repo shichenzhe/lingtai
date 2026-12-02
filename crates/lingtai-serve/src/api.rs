@@ -3797,7 +3797,7 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     let mut ids = HashSet::new();
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::APPROVED_EVENT_KIND, AUTO_REVIEW_SCAN)
+        .list_events_by_kind(lingtai_core::EVENT_MEMORIES_APPROVED, AUTO_REVIEW_SCAN)
         .await?
     {
         let pid = ev.payload.get("memory_id").and_then(|v| v.as_str());
@@ -3811,7 +3811,7 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     let mut conflict = 0u64;
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::CONFLICT_OPENED_EVENT_KIND, AUTO_REVIEW_SCAN)
+        .list_events_by_kind(lingtai_core::EVENT_CONFLICT_OPENED, AUTO_REVIEW_SCAN)
         .await?
     {
         let hit = ["left", "right"].iter().any(|k| {
@@ -3870,7 +3870,7 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let mut quarantined_ids: HashSet<String> = HashSet::new();
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::CONFLICT_OPENED_EVENT_KIND, FEEDBACK_SCAN)
+        .list_events_by_kind(lingtai_core::EVENT_CONFLICT_OPENED, FEEDBACK_SCAN)
         .await?
     {
         if ev.payload.get("trigger").and_then(|v| v.as_str()) != Some("feedback") {
@@ -3886,7 +3886,7 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let (mut confirm, mut dismiss) = (0u64, 0u64);
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::CONFLICT_RESOLVED_EVENT_KIND, FEEDBACK_SCAN)
+        .list_events_by_kind(lingtai_core::EVENT_CONFLICT_RESOLVED, FEEDBACK_SCAN)
         .await?
     {
         let Some(cid) = ev.payload.get("conflict_id").and_then(|v| v.as_str()) else {
@@ -4001,8 +4001,8 @@ async fn stats(State(st): State<Arc<AppState>>) -> Response {
 /// 提案 proposed / webhook 审计 / conflicts.opened 等）不出路由——
 /// authed 恒可读的路由面只放记忆变更行。
 const EVENTS_ROUTE_KINDS: [&str; 6] = [
-    lingtai_core::APPROVED_EVENT_KIND,
-    lingtai_core::INVALIDATE_EVENT_KIND,
+    lingtai_core::EVENT_MEMORIES_APPROVED,
+    lingtai_core::EVENT_MEMORIES_INVALIDATED,
     lingtai_core::EVENT_MEMORY_EDIT_APPLIED,
     lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED,
     // M96（T4，spec §五）：due→ack 成对入白名单（消费确认闭环的事件面）

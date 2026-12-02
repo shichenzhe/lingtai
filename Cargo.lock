@@ -2133,6 +2133,7 @@ dependencies = [
  "chrono",
  "jieba-rs",
  "lingtai-llm",
+ "lingtai-memory",
  "lingtai-store",
  "lingtai-types",
  "neo4rs",
@@ -2223,6 +2224,10 @@ dependencies = [
  "tracing-subscriber",
  "wiremock",
 ]
+
+[[package]]
+name = "lingtai-memory"
+version = "0.1.0"
 
 [[package]]
 name = "lingtai-serve"

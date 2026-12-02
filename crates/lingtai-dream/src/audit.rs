@@ -255,7 +255,7 @@ pub async fn audit_pass(
                             // 阻断 audit 主链：warn 即可（沿 dream 容错惯例）
                             if let Err(e) = lt
                                 .append_event(NewEvent {
-                                    kind: lingtai_core::APPROVED_EVENT_KIND.to_string(),
+                                    kind: lingtai_core::EVENT_MEMORIES_APPROVED.to_string(),
                                     actor: "dream".to_string(),
                                     payload: serde_json::json!({
                                         "memory_id": new.id,
@@ -356,7 +356,7 @@ pub async fn audit_pass(
                             Ok(row) => {
                                 if let Err(e) = lt
                                     .append_event(NewEvent {
-                                        kind: lingtai_core::CONFLICT_OPENED_EVENT_KIND.to_string(),
+                                        kind: lingtai_core::EVENT_CONFLICT_OPENED.to_string(),
                                         actor: "dream".to_string(),
                                         payload: serde_json::json!({
                                             "conflict_id": row.id,

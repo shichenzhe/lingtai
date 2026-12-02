@@ -74,7 +74,7 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
 use lingtai_core::redact::redact_text;
 
-use lingtai_core::{APPROVED_EVENT_KIND, CONFLICT_OPENED_EVENT_KIND};
+use lingtai_core::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
 use crate::encode::strip_code_fence;
 
@@ -323,7 +323,7 @@ pub async fn cross_check(
             // 失败不阻断（沿 dream 容错惯例）
             if let Err(e) = lt
                 .append_event(NewEvent {
-                    kind: APPROVED_EVENT_KIND.to_string(),
+                    kind: EVENT_MEMORIES_APPROVED.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
                         "memory_id": old_id,
@@ -380,7 +380,7 @@ pub async fn cross_check(
                 Ok(row) => {
                     if let Err(e) = lt
                         .append_event(NewEvent {
-                            kind: CONFLICT_OPENED_EVENT_KIND.to_string(),
+                            kind: EVENT_CONFLICT_OPENED.to_string(),
                             actor: "dream".to_string(),
                             payload: serde_json::json!({
                                 "conflict_id": row.id,

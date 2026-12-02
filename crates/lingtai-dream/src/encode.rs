@@ -64,7 +64,7 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
 use lingtai_core::redact::redact_text;
 
-use lingtai_core::APPROVED_EVENT_KIND;
+use lingtai_core::EVENT_MEMORIES_APPROVED;
 use lingtai_core::backend::normalize_trigger_at;
 
 /// 编码级 system prompt（逐字常量，brief M2-4 指定；M32 spec §A1-2 增补
@@ -674,7 +674,7 @@ async fn encode_owner(
                 // spawn 嵌入失败同款处置）
                 if let Err(e) = lt
                     .append_event(NewEvent {
-                        kind: APPROVED_EVENT_KIND.to_string(),
+                        kind: EVENT_MEMORIES_APPROVED.to_string(),
                         actor: "dream".to_string(),
                         payload: serde_json::json!({
                             "memory_id": mem.id,

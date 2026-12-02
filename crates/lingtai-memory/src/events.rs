@@ -1,0 +1,39 @@
+//! events 表审计事件 kind 常量单源：沿 events 表既有 `<域>.<动作>`
+//! 命名风格（dream.encode / memories.approved / … / transcript）。
+//! 消费方（serve 路由白名单 / mcp listen / dream 落库 / 测试断言）一律
+//! 引用本模块常量，勿手抄字符串字面量；core 经 `pub use` 全量再导出。
+
+/// rewrite 软失效联动的审计事件 kind：payload 带 machine/session 标识与
+/// 截断的 memory_ids + overflow 计数。
+pub const EVENT_MEMORIES_INVALIDATED: &str = "memories.invalidated";
+/// dream 四管道（encode/merge/upgrade/profile）产出自动批准时照落的
+/// 审计事件 kind：payload 带 pipeline / reason（`auto:` 前缀）/ memory_id。
+pub const EVENT_MEMORIES_APPROVED: &str = "memories.approved";
+/// 用户写入面自动审后**仍 pending** 的人审介入信号事件 kind：payload 带
+/// memory_id/scope——added 是「等人审」信号非入库流水，自动批不落。
+pub const EVENT_MEMORIES_ADDED: &str = "memories.added";
+
+// ---- 提案审计事件 kind（单点收口；serve/dream 不另行定义）----
+/// 记忆编辑提案落档的审计事件 kind。
+pub const EVENT_MEMORY_EDIT_PROPOSED: &str = "memory.edit_proposed";
+/// 记忆编辑提案经人批 apply（单事务置状态）的审计事件 kind。
+pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
+/// 记忆弃用提案落档的审计事件 kind。
+pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
+/// 记忆弃用提案经人批 apply（单事务置状态）的审计事件 kind。
+pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
+/// 检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
+pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
+/// 矛盾记录落表（conflicts 行追加）时照落的事件 kind：payload 带
+/// conflict_id/left/right/kind（right 单侧形态显式 null）。
+pub const EVENT_CONFLICT_OPENED: &str = "conflicts.opened";
+/// 矛盾裁决终态事件 kind（门面 `Lingtai::resolve_conflict` 单点落）：
+/// payload 带 conflict_id/action/keep/actor；失败仅 warn 不炸响应。
+pub const EVENT_CONFLICT_RESOLVED: &str = "conflicts.resolved";
+
+/// 联动失效的系统身份：沿 human:/dream/sync: 惯例的 actor 常量——
+/// 重捕获是 capture 子系统的机器行为，非人工编辑。
+pub const INVALIDATE_ACTOR: &str = "capture";
+/// 审计事件 payload 中 memory_ids 的截断上限（防大失效面撑爆 payload；
+/// 溢出条数以 `overflow` 计数字段补全信息量）。
+pub const INVALIDATE_EVENT_IDS_MAX: usize = 100;

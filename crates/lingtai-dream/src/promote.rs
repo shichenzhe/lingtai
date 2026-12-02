@@ -96,7 +96,7 @@ use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory}
 use lingtai_core::redact::redact_text;
 use lingtai_core::vector::cosine;
 
-use lingtai_core::APPROVED_EVENT_KIND;
+use lingtai_core::EVENT_MEMORIES_APPROVED;
 
 use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
 
@@ -673,7 +673,7 @@ pub async fn promote_pass(
             // M30 §B1 自动批准审计事件（encode 同形态）：事件失败不阻断
             if let Err(e) = lt
                 .append_event(NewEvent {
-                    kind: APPROVED_EVENT_KIND.to_string(),
+                    kind: EVENT_MEMORIES_APPROVED.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
                         "memory_id": mem.id,
@@ -867,7 +867,7 @@ pub async fn promote_pass(
             // M30 §B1 自动批准审计事件（pipeline=generalize）；失败不阻断
             if let Err(e) = lt
                 .append_event(NewEvent {
-                    kind: APPROVED_EVENT_KIND.to_string(),
+                    kind: EVENT_MEMORIES_APPROVED.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
                         "memory_id": mem.id,

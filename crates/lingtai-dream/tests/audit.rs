@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use lingtai_core::CONFLICT_OPENED_EVENT_KIND;
+use lingtai_core::EVENT_CONFLICT_OPENED;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient};
 use lingtai_core::model::{
@@ -150,7 +150,7 @@ async fn assert_conflicts_empty(lt: &Lingtai) {
     );
     assert!(
         lt.store
-            .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+            .list_events_by_kind(EVENT_CONFLICT_OPENED, 10)
             .await
             .unwrap()
             .is_empty(),
@@ -451,12 +451,12 @@ async fn unverifiable_marks_conflict_for_human_review() {
     // conflicts.opened 事件：actor=dream、payload 四键（right 显式 null）
     let evs = lt
         .store
-        .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+        .list_events_by_kind(EVENT_CONFLICT_OPENED, 10)
         .await
         .unwrap();
     assert_eq!(evs.len(), 1, "恰一条 opened 事件");
     assert_eq!(evs[0].actor, "dream");
-    assert_eq!(evs[0].kind, CONFLICT_OPENED_EVENT_KIND);
+    assert_eq!(evs[0].kind, EVENT_CONFLICT_OPENED);
     assert_eq!(
         evs[0].payload,
         json!({

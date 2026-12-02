@@ -18,7 +18,7 @@
 //! `conflicts.opened` 事件（payload conflict_id/left/right/kind additive）
 //! ；非触发分支（supersede/coexist/consistent/unverifiable）零落行。
 
-use lingtai_core::CONFLICT_OPENED_EVENT_KIND;
+use lingtai_core::EVENT_CONFLICT_OPENED;
 use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
@@ -188,7 +188,7 @@ async fn assert_conflicts_empty(lt: &Lingtai, ctx: &str) {
     );
     assert!(
         lt.store
-            .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+            .list_events_by_kind(EVENT_CONFLICT_OPENED, 10)
             .await
             .unwrap()
             .is_empty(),
@@ -502,12 +502,12 @@ async fn new_suspect_inserts_conflict_row_and_opened_event() {
     // conflicts.opened 事件：actor=dream、payload 四键（right 显式非 null）
     let evs = lt
         .store
-        .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+        .list_events_by_kind(EVENT_CONFLICT_OPENED, 10)
         .await
         .unwrap();
     assert_eq!(evs.len(), 1, "恰一条 opened 事件");
     assert_eq!(evs[0].actor, "dream");
-    assert_eq!(evs[0].kind, CONFLICT_OPENED_EVENT_KIND);
+    assert_eq!(evs[0].kind, EVENT_CONFLICT_OPENED);
     assert_eq!(
         evs[0].payload,
         json!({
@@ -557,7 +557,7 @@ async fn new_suspect_without_old_inserts_single_sided_row() {
     assert_eq!(rows[0].status, ConflictStatus::Open);
     let evs = lt
         .store
-        .list_events_by_kind(CONFLICT_OPENED_EVENT_KIND, 10)
+        .list_events_by_kind(EVENT_CONFLICT_OPENED, 10)
         .await
         .unwrap();
     assert_eq!(evs.len(), 1);

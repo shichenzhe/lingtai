@@ -23,6 +23,9 @@ pub mod index;
 pub mod llm;
 pub mod model;
 pub mod pg;
+// 事件常量单源在 lingtai-memory::events；shim 保 `lingtai_core::<常量>`
+// 旧路径可达（值与历史逐字节不变，命名统一 EVENT_* 前缀）。
+pub use lingtai_memory::events::*;
 pub use lingtai_types::reasons;
 pub mod redact;
 pub mod sqlite;
@@ -114,52 +117,6 @@ fn parse_rewrite_time(line: &str) -> Option<crate::backend::TimeRange> {
     let until = (!until.is_empty()).then_some(until);
     crate::backend::TimeRange::from_rewrite_pair(since, until)
 }
-
-/// M14 软失效联动的审计事件 kind（spec §12.10-2）：沿 events 表既有
-/// `<域>.<动作>` 命名风格（dream.encode / dream.audit / … / transcript）。
-/// M95 终审修复波（R-M95-F-1）转 pub：serve 侧 events 路由 kind 白名单
-/// 与 mcp 侧 listen 提取面须与 core 落库 kind 单源对齐（原私有形态迫使
-/// 两消费方同串字面量手抄，违「勿手抄字符串」口径）。
-pub const INVALIDATE_EVENT_KIND: &str = "memories.invalidated";
-/// M30（spec §B1）自动批准生效的审计事件 kind：dream 四管道（encode /
-/// merge / upgrade / profile）产出自动批准（status 直接 active 或软删
-/// 归档）时照落，payload 带 pipeline / reason（`auto:` 前缀）/ memory_id
-/// ——additive 区分人工批准（人工经 /review 的裁决不落本事件）。沿
-/// events 表既有 `<域>.<动作>` 命名风格（dream.encode /
-/// memories.invalidated / …）。
-pub const APPROVED_EVENT_KIND: &str = "memories.approved";
-/// 用户写入面自动审（governance auto_approve）的介入信号事件 kind：
-/// 仅在**审后仍 pending**的行落（无策略/低于阈值/procedural 豁免/矛盾
-/// 预检命中）——added 是「等人审」信号非入库流水，自动批不落（payload
-/// 带 memory_id/scope；actor = personal scope owner 段，非 personal
-/// 回落 "system" 机身份）。webhook 订阅方收到即确定需要人介入。
-pub const ADDED_EVENT_KIND: &str = "memories.added";
-// ---- M51 提案审计事件 kind（core 单点收口；serve/dream 不另行定义）----
-pub const EVENT_MEMORY_EDIT_PROPOSED: &str = "memory.edit_proposed";
-pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
-pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
-pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
-/// （M52）检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
-pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
-/// （M86 A3，spec 2026-11-28）矛盾记录落表事件 kind：dream 两分支
-/// （audit_write new_suspect / audit unverifiable）置 Conflict 后追加落
-/// conflicts 行时照落，payload 带 `conflict_id`/`left`/`right`/`kind`
-/// （additive 四键；right 单侧形态显式 null）。沿 events 表既有
-/// `<域>.<动作>` 命名风格（dream.encode / memories.approved / …）。
-pub const CONFLICT_OPENED_EVENT_KIND: &str = "conflicts.opened";
-/// （M86 A3，T4）矛盾裁决终态事件 kind：门面 [`Lingtai::resolve_conflict`]
-/// 单点落（REST `POST /api/conflicts/{id}/resolve` 的后端），payload 四键
-/// additive：`conflict_id`/`action`（confirm|dismiss）/`keep`
-/// （left|right；单侧 confirm 与 dismiss 显式 null）/`actor`（M80 口径
-/// `human:<user>`，无鉴权回落既有 fallback）。失败仅 warn 不炸响应——
-/// 行与记忆迁移已事务提交，事件是审计旁路（conflicts.opened 同款容错）。
-pub const CONFLICT_RESOLVED_EVENT_KIND: &str = "conflicts.resolved";
-/// 联动失效的系统身份（R-M14-2）：沿 human:/dream/sync: 惯例的 actor
-/// 常量——重捕获是 capture 子系统的机器行为，非人工编辑。
-const INVALIDATE_ACTOR: &str = "capture";
-/// 审计事件 payload 中 memory_ids 的截断上限（防大失效面撑爆 payload；
-/// 溢出条数以 `overflow` 计数字段补全信息量）。
-const INVALIDATE_EVENT_IDS_MAX: usize = 100;
 
 /// backfill 报告（[`Lingtai::backfill_embeddings`] 的产物，
 /// REST `POST /api/admin/embed-backfill` 原样透出）。
@@ -736,7 +693,7 @@ impl Lingtai {
                 .set_status(&mem.id, MemoryStatus::Active, "auto", &reason)
                 .await?;
             self.audit_event(
-                APPROVED_EVENT_KIND,
+                EVENT_MEMORIES_APPROVED,
                 "auto",
                 serde_json::json!({
                     "memory_id": mem.id,
@@ -758,7 +715,7 @@ impl Lingtai {
     async fn audit_memory_added(&self, mem: &Memory) {
         let actor = crate::tpointer::owner_of_scope(&mem.scope).unwrap_or("system");
         self.audit_event(
-            ADDED_EVENT_KIND,
+            EVENT_MEMORIES_ADDED,
             actor,
             serde_json::json!({
                 "memory_id": mem.id,
@@ -985,7 +942,7 @@ impl Lingtai {
     /// 裁定）。行与记忆态由 DAO 单事务落定（已裁决再裁 / 目标记忆态
     /// 不符 → `IllegalTransition`，serve 409 两形态）；成功后逐行同步
     /// 检索索引（archived/conflict 即时对检索不可见，R-M2-4）+ 落
-    /// [`CONFLICT_RESOLVED_EVENT_KIND`] 审计事件（warn-not-fail）。
+    /// [`EVENT_CONFLICT_RESOLVED`] 审计事件（warn-not-fail）。
     /// 返回终态行（serve 原样透出）。
     pub async fn resolve_conflict(
         &self,
@@ -1076,7 +1033,7 @@ impl Lingtai {
             self.sync_index(m);
         }
         self.audit_event(
-            CONFLICT_RESOLVED_EVENT_KIND,
+            EVENT_CONFLICT_RESOLVED,
             actor,
             serde_json::json!({
                 "conflict_id": id,
@@ -1122,7 +1079,7 @@ impl Lingtai {
     /// (machine=<m>, session=<s>)`，actor = `capture`；索引同步——conflict
     /// 即时对检索不可见）；**已 conflict 跳过**（幂等——连续 Rewrite 重报
     /// 不堆 memory_versions）；**archived 不动**。命中 > 0 落审计事件
-    /// [`INVALIDATE_EVENT_KIND`] 一条（payload：machine/session 标识 +
+    /// [`EVENT_MEMORIES_INVALIDATED`] 一条（payload：machine/session 标识 +
     /// memory_ids 截断 [`INVALIDATE_EVENT_IDS_MAX`] + overflow 计数；
     /// 零命中不落事件）。返回本次实际失效条数。
     ///
@@ -1204,7 +1161,7 @@ impl Lingtai {
         });
         self.store
             .append_event(&NewEvent {
-                kind: INVALIDATE_EVENT_KIND.to_string(),
+                kind: EVENT_MEMORIES_INVALIDATED.to_string(),
                 actor: INVALIDATE_ACTOR.to_string(),
                 payload,
             })

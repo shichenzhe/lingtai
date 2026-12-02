@@ -186,7 +186,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
         {
             Ok(_row) => {
                 let ev = NewEvent {
-                    kind: lingtai_core::CONFLICT_OPENED_EVENT_KIND.to_string(),
+                    kind: lingtai_core::EVENT_CONFLICT_OPENED.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
                         "conflict_id": _row.id,

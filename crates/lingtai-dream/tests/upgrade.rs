@@ -272,11 +272,11 @@ async fn upgrade_auto_approves_archives_originals_and_events_same_round() {
     let events = lt.store.list_recent_events(10).await.unwrap();
     assert!(
         events.iter().any(|(_, kind, actor, _)| {
-            kind == lingtai_core::APPROVED_EVENT_KIND && actor == "dream"
+            kind == lingtai_core::EVENT_MEMORIES_APPROVED && actor == "dream"
         }),
         "events 表应含 kind=memories.approved、actor=dream：{events:?}"
     );
-    let payloads = event_payloads(dir.path(), lingtai_core::APPROVED_EVENT_KIND);
+    let payloads = event_payloads(dir.path(), lingtai_core::EVENT_MEMORIES_APPROVED);
     assert_eq!(payloads.len(), 1, "每条升格提议恰一条 approved 事件");
     assert_eq!(
         payloads[0]["memory_id"], sem.id,
