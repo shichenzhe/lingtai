@@ -117,8 +117,12 @@ fn ui_forbidden(d: &Denial, lang: Lang) -> Response {
     let needed = d.needed.as_str();
     (
         StatusCode::FORBIDDEN,
-        Html(page(
+        // M97 终审 F-1：壳语言随请求（原 page() 硬编码 zh 壳嵌英文正文，
+        // auth.rs login_page 同款 page_named 直传 lang 形态）。
+        Html(page_named(
+            lang,
             &crate::i18n::ui_t(lang, "err.forbidden.title"),
+            "",
             &format!(
                 "<h1>{}</h1>\n\
                  <p>{}</p>\n\
@@ -131,6 +135,7 @@ fn ui_forbidden(d: &Denial, lang: Lang) -> Response {
                 ),
                 crate::i18n::ui_t(lang, "nav.back_search"),
             ),
+            false,
         )),
     )
         .into_response()
@@ -608,10 +613,9 @@ fn replace_title(body: &str, new_title: &str) -> String {
     body.to_string()
 }
 
-/// 页面骨架（无管理导航链接的形态：403 页、oauth 授权页等使用）。
-/// zh 固定形态（oauth 授权页 golden 零漂移契约优先；M97 Task 5 起
-/// auth.rs 登录提示页改走 [`page_named`] 直传 lang——title 经
-/// `shell.title.login` 键化，zh 输出与本形态逐字节等值）。
+/// 页面骨架（zh 固定形态）：现仅 oauth 授权页使用（golden 零漂移契约
+/// 优先）；M97 Task 5 起登录提示页、M97 终审 F-1 起图谱 403/导出两页
+/// 均改走 [`page_named`] 直传 lang——zh 路径输出与本形态逐字节等值。
 pub(crate) fn page(title: &str, body: &str) -> String {
     page_named(Lang::Zh, title, "", body, false)
 }
@@ -1145,14 +1149,18 @@ fn export_denied(auth: Option<&AuthContext>) -> bool {
 fn export_forbidden_response(lang: Lang) -> Response {
     (
         StatusCode::FORBIDDEN,
-        Html(page(
+        // M97 终审 F-1：壳语言随请求（同 ui_forbidden 形态）。
+        Html(page_named(
+            lang,
             &crate::i18n::ui_t(lang, "err.forbidden.title"),
+            "",
             &format!(
                 "<h1>{}</h1>\n             <p>{}</p>\n             <p><a href=\"/\">{}</a></p>",
                 crate::i18n::ui_t(lang, "err.export.denied_h1"),
                 crate::i18n::ui_t(lang, "err.export.denied_p"),
                 crate::i18n::ui_t(lang, "nav.back_search"),
             ),
+            false,
         )),
     )
         .into_response()
@@ -1168,8 +1176,11 @@ async fn export_page(
     if export_denied(auth.as_deref()) {
         return export_forbidden_response(lang);
     }
-    Html(page(
+    // M97 终审 F-1：壳语言随请求（同 ui_forbidden 形态）。
+    Html(page_named(
+        lang,
         &crate::i18n::ui_t(lang, "export.title"),
+        "",
         &format!(
             "<h1>{}</h1>\n\
              <p>{}</p>\n\
@@ -1189,6 +1200,7 @@ async fn export_page(
             lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
             crate::i18n::ui_t(lang, "export.submit"),
         ),
+        false,
     ))
     .into_response()
 }

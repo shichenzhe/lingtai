@@ -713,3 +713,45 @@ async fn entities_ui_en_rendering() {
     assert!(page.contains("Entity not found"), "404 h1 en：{page}");
     assert!(page.contains("Not found · LingTai"), "404 页题 en：{page}");
 }
+
+// ---- ⑩M97 终审 F-1：图谱 403 页壳语言随请求（原 page() 硬编码 zh 壳
+// 嵌英文正文；现 page_named 直传 lang——en cookie 下壳导航组/页题/正文
+// 全 en，zh 零漂移由 ⑧ 的缺省断言盖）。 ----
+
+#[tokio::test]
+async fn entities_ui_forbidden_en_shell() {
+    let dir = DataDir::new();
+    let (app, _lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
+    let alice = create_user(&app, BOOTSTRAP, "t9-ui-403-alice").await;
+
+    // alice 访问 bootstrap 域 scope → 403 UI 页 + en cookie → 壳全 en
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/graph/entities?scope=personal%3Adefault")
+                .header("cookie", "lt-lang=en")
+                .header("authorization", format!("Bearer {alice}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let page = body_string(resp).await;
+    assert!(page.contains("<html lang=\"en\">"), "壳 lang en：{page}");
+    assert!(page.contains("Forbidden · LingTai"), "403 页题 en：{page}");
+    // 英文导航组（壳换译的代表锚点：memories/transcripts 两链接）
+    assert!(page.contains(">Memories</a>"), "导航 en：{page}");
+    assert!(page.contains(">Sessions</a>"), "导航 en：{page}");
+    assert!(page.contains("permission required"), "403 h1 en：{page}");
+    // zh 壳不残留（导航组与页题）
+    for zh in [
+        "<html lang=\"zh\"",
+        ">记忆</a>",
+        ">会话</a>",
+        "无权限 · 灵台",
+    ] {
+        assert!(!page.contains(zh), "zh 壳 {zh:?} 不应残留：{page}");
+    }
+}

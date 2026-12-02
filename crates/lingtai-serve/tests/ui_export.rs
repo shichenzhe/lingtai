@@ -117,6 +117,50 @@ async fn ui_export_page_admin_gate() {
     assert!(html.contains("name=\"with_transcripts\""), "T0 开关在表单");
 }
 
+/// M97 终审 F-1：导出页壳语言随请求（原 page() 硬编码 zh 壳嵌英文正文；
+/// 现 page_named 直传 lang）——en cookie 下壳/表单全 en；zh 缺省零漂移。
+#[tokio::test]
+async fn ui_export_page_en_shell() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    seed_memories(&lt).await;
+
+    // 超管 cookie + lt-lang=en（双 cookie 单头——分号分隔）
+    let headers = vec![(
+        "cookie".to_string(),
+        format!("lingtai_auth={BOOTSTRAP}; lt-lang=en"),
+    )];
+    let resp = req(&app, "GET", "/ui/export", &headers, "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("<html lang=\"en\">"),
+        "壳 lang en：{html:.300}"
+    );
+    assert!(
+        html.contains("Data export · LingTai"),
+        "页题 en：{html:.300}"
+    );
+    assert!(html.contains(">Memories</a>"), "导航 en：{html:.300}");
+    assert!(
+        html.contains("Download export"),
+        "表单提交按钮 en：{html:.300}"
+    );
+    // zh 壳不残留（导航组与页题）
+    for zh in ["<html lang=\"zh\"", ">记忆</a>", "数据导出 · 灵台"] {
+        assert!(!html.contains(zh), "zh 壳 {zh:?} 不应残留：{html:.300}");
+    }
+
+    // zh 缺省零漂移：同一超管不带 lt-lang → zh 壳
+    let resp = req(&app, "GET", "/ui/export", &ui_root(), "").await;
+    let html = body_string(resp).await;
+    assert!(
+        html.contains("<html lang=\"zh\""),
+        "缺省应保持 zh：{html:.300}"
+    );
+    assert!(html.contains("数据导出 · 灵台"), "缺省页题 zh：{html:.300}");
+}
+
 /// 下载门：无认证拒、普通账号 403。
 #[tokio::test]
 async fn ui_export_download_gate() {
