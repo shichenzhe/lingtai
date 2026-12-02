@@ -2,14 +2,15 @@
 // 数据面：GET /api/transcripts?q&machine&session_id&project&owner&limit&offset
 //        全文 → /app/transcripts/detail?id=（独立路由页）
 import { $, api, esc, init } from "./common.js";
+import { t } from "./i18n.js";
 
 const PAGE = 50;
 const state = { rows: [], offset: 0, hasNext: false, loading: false };
 const filters = { q: "", machine: "", session_id: "", project: "", owner: "" };
 
 const app = init({
-  active: "/app/transcripts", area: "工作台", crumb: "会话",
-  title: "会话底账",
+  active: "/app/transcripts", area: t("common.area.default"), crumb: t("nav.transcripts"),
+  title: t("tr.title"),
   });
 const { guard } = app;
 
@@ -37,48 +38,48 @@ function render() {
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-body" style="padding:14px 20px">
     <form id="filter-form" class="lt-form" style="grid-template-columns: repeat(auto-fit,minmax(140px,1fr))">
-      <div class="lt-field grow-2"><label>关键词（全文子串）</label>
-        <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="关键词…"></div>
-      <div class="lt-field"><label>机器</label>
+      <div class="lt-field grow-2"><label>${t("tr.f.q")}</label>
+        <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="${t("tr.ph.q")}"></div>
+      <div class="lt-field"><label>${t("tr.f.machine")}</label>
         <input class="lt-input" name="machine" value="${esc(filters.machine)}" placeholder="dev"></div>
-      <div class="lt-field"><label>会话 ID</label>
+      <div class="lt-field"><label>${t("tr.f.session")}</label>
         <input class="lt-input" name="session_id" value="${esc(filters.session_id)}" placeholder="sess-…"></div>
-      <div class="lt-field"><label>项目</label>
+      <div class="lt-field"><label>${t("tr.f.project")}</label>
         <input class="lt-input" name="project" value="${esc(filters.project)}" placeholder="lingtai"></div>
-      <div class="lt-field"><label>所有者（超管）</label>
-        <input class="lt-input" name="owner" value="${esc(filters.owner)}" placeholder="留空 = 本人/全部"></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button>
-        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">重 置</button></div>
+      <div class="lt-field"><label>${t("tr.f.owner")}</label>
+        <input class="lt-input" name="owner" value="${esc(filters.owner)}" placeholder="${t("tr.ph.owner")}"></div>
+      <div class="lt-field"><button class="lt-btn primary" type="submit">${t("tr.search")}</button>
+        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">${t("tr.reset")}</button></div>
     </form>
   </div>
 </div>`;
 
   const table = state.rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>时间</th><th>所有者</th><th>机器</th>
-        <th>会话</th><th>代理</th><th>摘要</th></tr></thead>
+      <thead><tr><th>${t("tr.h.at")}</th><th>${t("tr.h.owner")}</th><th>${t("tr.h.machine")}</th>
+        <th>${t("tr.h.session")}</th><th>${t("tr.h.agent")}</th><th>${t("tr.h.summary")}</th></tr></thead>
       <tbody>${state.rows.map((r) => `
-        <tr class="rowlink" data-x="${esc(r.id)}" title="点击进详情">
+        <tr class="rowlink" data-x="${esc(r.id)}" title="${t("tr.rowdetail")}">
           <td style="white-space:nowrap">${esc(fmtAt(r.at))}</td>
           <td>${esc(r.owner)}</td>
           <td>${esc(r.machine)}</td>
           <td><code>${esc((r.session_id ?? "").slice(0, 18))}</code></td>
           <td>${esc(r.agent)}</td>
           <td style="max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
-            ${esc((r.excerpt ?? "").trim().slice(0, 60) || "（空）")}
-            ${r.untrusted ? ` <span class="lt-tag gold">外部</span>` : ""}
-            ${r.purged_at ? ` <span class="lt-tag red">已清理</span>` : ""}
+            ${esc((r.excerpt ?? "").trim().slice(0, 60)) || t("tr.emptycell")}
+            ${r.untrusted ? ` <span class="lt-tag gold">${t("tr.tag.external")}</span>` : ""}
+            ${r.purged_at ? ` <span class="lt-tag red">${t("tr.tag.purged")}</span>` : ""}
           </td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
-       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>当前筛选下无会话记录</div>`;
+       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("tr.empty")}</div>`;
 
   const pager = `
 <div class="lt-pager">
-  <span class="lt-tag default no-dot">第 ${state.offset + 1}–${state.offset + state.rows.length} 条</span>
-  <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>← 上一页</button>
-  <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>下一页 →</button>
+  <span class="lt-tag default no-dot">${t("tr.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) })}</span>
+  <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>${t("tr.prev")}</button>
+  <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("tr.next")}</button>
 </div>`;
 
   $("page-body").innerHTML = state.loading

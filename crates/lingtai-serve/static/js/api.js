@@ -1,6 +1,7 @@
 // 灵台静态前端 · REST 封装（试点基建）
 // 鉴权：same-origin fetch 默认携带 lingtai_auth cookie（REST 三通道等价，
 // auth.rs R-M8-2）——已登录无缝；401 跳 /login。
+import { t } from "./i18n.js";
 
 export async function api(path, opts = {}) {
   const resp = await fetch(path, {
@@ -10,7 +11,7 @@ export async function api(path, opts = {}) {
   });
   if (resp.status === 401) {
     location.href = "/login";
-    throw new Error("未登录（跳转登录页）");
+    throw new Error(t("api.unauth"));
   }
   if (!resp.ok) {
     let detail = "";
@@ -31,7 +32,7 @@ export const esc = (s) =>
 
 export function showErr(el, e) {
   el.style.display = "block";
-  el.textContent = `操作失败：${e.message}`;
+  el.textContent = t("api.opfail", { msg: esc(e.message) });
 }
 
 export function hideErr(el) {
