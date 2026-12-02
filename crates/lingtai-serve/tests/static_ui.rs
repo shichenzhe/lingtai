@@ -113,3 +113,34 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
+
+#[test]
+fn i18n_js_dict_keys_parity() {
+    // M97 键集守卫：zh/en 两表键集合相等（防漏译/漂移）
+    let src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    fn keys_of(src: &str, table: &str) -> Vec<String> {
+        let start = src.find(&format!("{table}: {{")).unwrap_or_else(|| panic!("{table} 缺表"));
+        let body = &src[start..src[start..].find("},\n").map(|i| start + i).unwrap_or(src.len())];
+        let mut ks: Vec<String> = vec![];
+        for line in body.lines() {
+            if let Some(q1) = line.find('"') {
+                if let Some(q2) = line[q1 + 1..].find('"') {
+                    ks.push(line[q1 + 1..q1 + 1 + q2].to_string());
+                }
+            }
+        }
+        ks.sort();
+        ks
+    }
+    let zh = keys_of(&src, "zh");
+    let en = keys_of(&src, "en");
+    assert!(!zh.is_empty(), "zh 表非空");
+    assert_eq!(zh, en, "zh/en 键集不一致");
+}
+
+#[test]
+fn i18n_js_lang_toggle_button() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    assert!(common.contains("btn-lang"), "Header 语言切换按钮注入缺失");
+    assert!(common.contains("setLang"), "切换动作接线缺失");
+}

@@ -1,6 +1,7 @@
 // 灵台静态前端 · 页面公共层（AntD 交互原语 + 主题 + Layout 注入）
 // 每页 html 只写 <main> 结构与页面 js；Sider/Header 由 init() 注入。
 import { api, esc } from "./api.js";
+import { t, lang, setLang, initI18n } from "./i18n.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -14,7 +15,7 @@ export function applyTheme(mode) {
   document.documentElement.dataset.bsTheme = dark ? "dark" : "light";
   const btn = $("btn-theme");
   if (btn) {
-    btn.textContent = mode === "auto" ? "◑ 跟随系统" : mode === "light" ? "☀ 浅色" : "🌙 深色";
+    btn.textContent = mode === "auto" ? t("common.theme.auto") : mode === "light" ? t("common.theme.light") : t("common.theme.dark");
   }
 }
 
@@ -43,7 +44,7 @@ export function message(msg, ok = true) {
   setTimeout(() => el.remove(), 2800);
 }
 
-export function confirmAction({ title, body, danger = false, okText = "确 定" }) {
+export function confirmAction({ title, body, danger = false, okText = t("common.ok") }) {
   return new Promise((resolve) => {
     let dlg = $("lt-confirm");
     if (!dlg) {
@@ -54,8 +55,8 @@ export function confirmAction({ title, body, danger = false, okText = "确 定" 
         <div class="lt-modal-head"><span class="icon" data-icon>!</span><span data-title></span></div>
         <div class="lt-modal-body" data-body></div>
         <div class="lt-modal-foot">
-          <button class="lt-btn" data-cancel>取 消</button>
-          <button class="lt-btn primary" data-ok>确 定</button>
+          <button class="lt-btn" data-cancel>${t("common.cancel")}</button>
+          <button class="lt-btn primary" data-ok>${t("common.ok")}</button>
         </div>`;
       document.body.appendChild(dlg);
     }
@@ -113,7 +114,7 @@ export function showSecret(title, secret) {
 
 /* ---------- 通用表单模态：fields 声明式渲染，onSubmit(values, h) ---------- */
 /* h = { close(), setBusy(bool), setError(msg|null) }；type: text|select|textarea|checkbox */
-export function modalForm({ title, icon = "✎", fields = [], okText = "保 存", onSubmit }) {
+export function modalForm({ title, icon = "✎", fields = [], okText = t("common.save"), onSubmit }) {
   let dlg = $("lt-modal-form");
   if (dlg) dlg.remove(); // 前一个实例按新参重建（字段每次不同）
   dlg = document.createElement("dialog");
@@ -155,7 +156,7 @@ export function modalForm({ title, icon = "✎", fields = [], okText = "保 存"
     </div><div class="lt-alert" data-err style="display:none;margin-top:12px">
       <span>⚠</span><span data-text></span></div></form>
     <div class="lt-modal-foot">
-      <button class="lt-btn" id="modal-cancel">取 消</button>
+      <button class="lt-btn" id="modal-cancel">${t("common.cancel")}</button>
       <button class="lt-btn primary" id="modal-ok" type="submit" form="modal-form">${esc(okText)}</button>
     </div>`;
   document.body.appendChild(dlg);
@@ -199,18 +200,18 @@ export function alertHost() {
 /* ---------- Layout 注入（Sider + Header） ---------- */
 
 const MENU = [
-  ["group", "工作台"],
-  ["/app/search", "search", "搜索"],
-  ["/app/memories", "db", "记忆"],
-  ["/app/transcripts", "chat", "会话"],
-  ["/app/review", "review", "审核队列"],
-  ["/app/handoffs", "doc", "交接单"],
-  ["/app/stats", "chart", "统计"],
-  ["group", "管理"],
-  ["/app/acl", "shield", "ACL 治理"],
-  ["/app/users", "user", "用户"],
-  ["/app/teams", "team", "团队·项目"],
-  ["/app/webhooks", "hook", "Webhooks"],
+  ["group", t("nav.group.work")],
+  ["/app/search", "search", t("nav.search")],
+  ["/app/memories", "db", t("nav.memories")],
+  ["/app/transcripts", "chat", t("nav.transcripts")],
+  ["/app/review", "review", t("nav.review")],
+  ["/app/handoffs", "doc", t("nav.handoffs")],
+  ["/app/stats", "chart", t("nav.stats")],
+  ["group", t("nav.group.admin")],
+  ["/app/acl", "shield", t("nav.acl")],
+  ["/app/users", "user", t("nav.users")],
+  ["/app/teams", "team", t("nav.teams")],
+  ["/app/webhooks", "hook", t("nav.webhooks")],
 ];
 
 const ICONS = {
@@ -228,10 +229,10 @@ const ICONS = {
 
 export function init(opts = {}) {
   const active = opts.active ?? "";
-  const area = opts.area ?? "工作台";
+  const area = opts.area ?? t("common.area.default");
   const sider = document.createElement("aside");
   sider.className = "lt-sider";
-  sider.innerHTML = `<div class="lt-brand">灵台</div><nav class="lt-menu">${
+  sider.innerHTML = `<div class="lt-brand">${t("nav.brand")}</div><nav class="lt-menu">${
     MENU.map((m) => m[0] === "group"
       ? `<div class="lt-menu-group">${esc(m[1])}</div>`
       : `<a href="${m[0]}"${m[0] === active ? ' class="active"' : ""}>${
@@ -245,6 +246,7 @@ export function init(opts = {}) {
       <nav class="lt-crumb"><span>${esc(area)}</span><span class="sep">/</span><b>${esc(opts.crumb ?? "")}</b></nav>
       <span class="spacer"></span>
       <button class="lt-btn sm" id="btn-theme" title="切换主题（跟随系统/浅色/深色）"></button>
+      <button class="lt-btn sm" id="btn-lang" title="${t("common.lang.title")}">${t("common.lang.toggle")}</button>
     </header>
     <div class="lt-content">
       <div class="lt-pagehead">
@@ -263,12 +265,14 @@ export function init(opts = {}) {
   document.body.prepend(layout);
 
   $("btn-theme").onclick = cycleTheme;
+  $("btn-lang").onclick = () => setLang(lang() === "zh" ? "en" : "zh");
   $("lt-alert-close").onclick = () => { $("lt-alert").style.display = "none"; };
   applyTheme(localStorage.getItem(THEME_KEY) ?? "auto");
   prefMq.addEventListener("change", () => {
     const m = localStorage.getItem(THEME_KEY) ?? "auto";
     if (m === "auto") applyTheme("auto");
   });
+  initI18n();
 
   // 错误横幅助手
   const banner = (msg) => {
