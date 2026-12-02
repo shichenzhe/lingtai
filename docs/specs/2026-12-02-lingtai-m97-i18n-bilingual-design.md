@@ -62,7 +62,7 @@ export const dicts = { zh: {...}, en: {...} };          // 两张字典
 export function t(key, vars) { ... }                     // 占位符 {name} 插值；miss → zh 表回落 → key 本身
 export function lang() { ... }                           // cookie lt-lang → navigator.language → "zh"（纯 JS 页启动侧；服务端渲染入口用 §3.2 的 cookie → Accept-Language 链，两端解析源不同但优先级同构）
 export function setLang(l) { ... }                       // 写 cookie（Max-Age 1 年，Path=/）+ location.reload()
-export function initI18n() { ... }                       // 设 document.documentElement.lang、document.title
+export function initI18n() { ... }                       // 设 document.documentElement.lang（title 由服务端壳替换负责，JS 不重复设置）
 ```
 
 - 键按页面/域分前缀命名空间（`nav.*`、`mem.*`、`team.*`、`common.*`…），避免 17 个文件键冲突。
@@ -80,7 +80,7 @@ export function initI18n() { ... }                       // 设 document.documen
   - `<html lang="zh|en">` 服务端设对——直链/刷新不闪错语言；
   - 文案键化过 `t(lang, key, vars)`；
   - login.html 静态表单文案按 GET 请求语言渲染（login 壳从纯静态文件改为按语言渲染的模板输出）；POST `/login` 错误回显（auth.rs）同样走 t()。
-- 其余 HTML 壳是空壳（JS 渲染主体），壳内静态 `<title>` 保留中文作为 noscript fallback，JS `initI18n()` 启动即覆盖。
+- 其余 HTML 壳是空壳（JS 渲染主体），`<html lang>` 与 `<title>` 均由服务端静态 handler 按请求语言替换（Task 面见 §4.3 首条）；zh 缺省路径字节级不变。
 
 ## 5. CLI 面设计
 
