@@ -119,8 +119,14 @@ fn i18n_js_dict_keys_parity() {
     // M97 键集守卫：zh/en 两表键集合相等（防漏译/漂移）
     let src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     fn keys_of(src: &str, table: &str) -> Vec<String> {
-        let start = src.find(&format!("{table}: {{")).unwrap_or_else(|| panic!("{table} 缺表"));
-        let body = &src[start..src[start..].find("},\n").map(|i| start + i).unwrap_or(src.len())];
+        let start = src
+            .find(&format!("{table}: {{"))
+            .unwrap_or_else(|| panic!("{table} 缺表"));
+        let body = &src[start
+            ..src[start..]
+                .find("},\n")
+                .map(|i| start + i)
+                .unwrap_or(src.len())];
         let mut ks: Vec<String> = vec![];
         for line in body.lines() {
             if let Some(q1) = line.find('"') {
