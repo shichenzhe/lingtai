@@ -13,7 +13,7 @@
 | Web UI 静态前端 | `crates/lingtai-serve/static/js/*.js`（17 文件，每文件 4~91 处中文，合计约 600 处） | 纯中文 |
 | Web UI HTML 壳 | `static/html/*.html`（11 页 + 3 detail 页，`<html lang="zh">` + 中文 `<title>`；login.html 有整段静态中文表单） | 纯中文 |
 | 服务端渲染页 | `lingtai-serve/src/ui.rs`（graph/实体邻域/404/记忆邻域等拼 HTML 片段）；login GET 静态壳 + POST 错误回显在 `auth.rs` | 纯中文 |
-| CLI 输出 | `lingtai-cli`（19 子命令） | 纯英文 |
+| CLI 输出 | `lingtai-cli`（19 子命令） | 中文 prose 为主（M97-R4 勘误：初判「纯英文」只查了 src 顶层漏 cli/commands/） |
 | MCP 工具描述 | `lingtai-mcp` 12 工具 | **全英文**（中文为代码注释，非用户可见面）——**本里程碑不动** |
 | REST API 错误消息 | core 层 `CoreError` 构造点约 156 处（154 英 + 2 处中文散点） | 以英文为主——**本里程碑不动** |
 
@@ -25,7 +25,7 @@
 
 1. **Web UI**（JS / HTML 壳 / ui.rs 服务端渲染 / login）与 **CLI 输出**支持中英双语。
 2. 协商机制：Web UI = `lt-lang` cookie → Header 手动切换按钮 → `Accept-Language` 自动检测 → 缺省 zh；CLI = `--lang` 全局 flag → `LT_LANG` env → 缺省 en。
-3. **两面缺省值均等于现状语言**——缺省路径零漂移，现有全部测试（test-all 全绿）与验收脚本不改照绿。
+3. **两面缺省值均等于现状语言**（UI=zh、CLI=zh——M97-R4 勘误后）——缺省路径零漂移，现有全部测试（test-all 全绿）与验收脚本不改照绿。
 4. 键集一致性守卫：每张字典 zh/en 两表键集合相等（或每键双语言字段齐全），防漏译/漂移。
 5. 依赖策略：**JS 侧零新依赖**（手写字典 + `t()`）；**Rust 侧引入 rust-i18n 4**（用户裁定 2026-12-02：字典外置 YAML、`t!` 宏与 fallback 链、编译期嵌入，利于后续维护与多语言扩展）。
 
@@ -49,7 +49,7 @@
 | 面 | 协商机制 | 缺省（= 现状，零漂移） |
 |---|---|---|
 | Web UI | `lt-lang` cookie → Header 切换按钮（写 cookie 后 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh\* → zh，否则 en）→ 缺省 zh | zh |
-| CLI | `--lang` 全局 flag → `LT_LANG` env | en |
+| CLI | `--lang` 全局 flag → `LT_LANG` env | zh（M97-R4 勘误：现状 prose 中文为主，缺省随现状） |
 
 两条协商链互相独立，不共享偏好存储。
 
@@ -94,7 +94,7 @@ export function initI18n() { ... }                       // 设 document.documen
 ## 5. CLI 面设计
 
 - 全局 `--lang <zh|en>` flag（clap 定义，所有子命令可用）优先于 `LT_LANG` 环境变量；两者均缺省 → en（= 现状英文输出，零漂移）。
-- `lingtai-cli` 自持输出字典（`locales/cli.yml`，见 §4.4）：`en` 表 = 现状文案，`zh` 表新译；19 个子命令的用户可见输出（成功/进度/错误提示）键化过 `t!`。
+- `lingtai-cli` 自持输出字典（`locales/cli.yml`，见 §4.4）：`zh` 表 = 现状文案（M97-R4 勘误后缺省），`en` 表新译；19 个子命令的用户可见输出（成功/进度/错误提示）键化过 `t!`。
 - 调试/诊断输出（`RUST_LOG` 日志）不翻——保持英文日志惯例。
 
 ## 6. 测试策略

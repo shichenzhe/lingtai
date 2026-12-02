@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Web UI（17 个 JS + 14 个 HTML 壳 + ui.rs/auth.rs 服务端渲染）与 CLI 输出支持中英双语，缺省语言等于现状（UI=zh、CLI=en）零漂移。
+**Goal:** Web UI（17 个 JS + 14 个 HTML 壳 + ui.rs/auth.rs 服务端渲染）与 CLI 输出支持中英双语，缺省语言等于现状（UI=zh、CLI=zh——M97-R4 勘误：CLI 现状 prose 中文为主）零漂移。
 
 **Architecture:** `lingtai-core` 新 `i18n` 模块提供 `Lang` 归一解析（cookie/Accept-Language q 值，rust-i18n 不管协商）；Rust 侧字典走 rust-i18n 4（serve/cli 各自 `locales/*.yml` 双语对照、编译期嵌入，serve 显式 locale 传参、CLI 全局 set_locale）；JS 侧手写 `static/js/i18n.js` 字典 + `t()`（符号键，miss 回落 zh）；壳页/登录页在静态 handler 读文件后按语言替换。
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 缺省零漂移：UI 无 cookie/头 → zh（= 现状）；CLI 无 --lang/LT_LANG → en（= 现状）。全部既有测试与验收脚本不改照绿。
+- 缺省零漂移：UI 无 cookie/头 → zh（= 现状）；CLI 无 --lang/LT_LANG → zh（M97-R4 勘误：现状 prose 中文为主，原「en」判错）。全部既有测试与验收脚本不改照绿。
 - 一切线上形态小写 `"zh" | "en"`；未知值静默回落缺省不报错。
 - 每张字典 zh/en 两表键集合必须相等（键集守卫测试锁定）。
 - 依赖策略（2026-12-02 用户裁定）：JS 侧零新依赖；Rust 侧引入 **rust-i18n 4**（serve/cli 各 `rust-i18n = "4"`，字典 `locales/*.yml` `_version: 2` 双语对照、编译期嵌入）。仍不引入 cookie 提取 crate——cookie 从 `HeaderMap` 手动读。rust-i18n 占位符是 `%{name}`（与 JS 侧 `{name}` 不同，勿混）。
@@ -616,9 +616,9 @@ git commit -m "feat(ui): M97 登录三面双语——静态表单服务端替换
 ```rust
 #[test]
 fn cli_lang_env_and_default() {
-    // 缺省 en（= 现状零漂移）
+    // 缺省 zh（M97-R4 勘误：现状中文）
     std::env::remove_var("LT_LANG");
-    assert_eq!(cli_lang(), Lang::En);
+    assert_eq!(init_lang(None), Lang::Zh);
     std::env::set_var("LT_LANG", "zh");
     assert_eq!(cli_lang(), Lang::Zh);
     std::env::remove_var("LT_LANG");
@@ -631,7 +631,7 @@ fn cli_lang_env_and_default() {
 
 Cargo.toml：`rust-i18n = "4"`；dev-dependencies `serde_yaml = "0.9"`。
 
-`crates/lingtai-cli/locales/cli.yml`（`_version: 2`；en = 现状文案逐字，zh 新译）：
+`crates/lingtai-cli/locales/cli.yml`（`_version: 2`；**zh = 现状文案逐字（M97-R4 勘误，缺省随现状）**，en 新译）：
 
 ```yaml
 _version: 2
@@ -644,12 +644,12 @@ mem.saved:
 `crates/lingtai-cli/src/cli/i18n.rs`：
 
 ```rust
-//! CLI 输出双语（M97）：--lang flag → LT_LANG env → 缺省 en（现状零漂移）。
+//! CLI 输出双语（M97）：--lang flag → LT_LANG env → 缺省 zh（M97-R4 勘误：现状 prose 中文为主）。
 //! CLI 是进程级单语言 → rust_i18n::set_locale 全局态匹配此面。
 //! RUST_LOG 日志不翻（保持英文日志惯例）；每键双字段守卫在底部。
 use lingtai_core::i18n::Lang;
 
-rust_i18n::i18n!("locales", fallback = "en");
+rust_i18n::i18n!("locales", fallback = "zh");
 
 static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
 
@@ -658,14 +658,14 @@ pub fn init_lang(flag: Option<String>) -> Lang {
     let l = flag
         .and_then(|f| Lang::from_norm(&f))
         .or_else(|| std::env::var("LT_LANG").ok().and_then(|v| Lang::from_norm(&v)))
-        .unwrap_or(Lang::En);
+        .unwrap_or(Lang::Zh);
     rust_i18n::set_locale(l.as_str());
     let _ = LANG.set(l);
     l
 }
 
 pub fn cli_lang() -> Lang {
-    *LANG.get().or_insert(Lang::En)
+    *LANG.get().or_insert(Lang::Zh)
 }
 
 pub fn ct(key: &str) -> String {
@@ -713,7 +713,7 @@ args.rs：`Cli` struct 加
 pub lang: Option<String>,
 ```
 
-main.rs：clap 解析后 `lingtai_cli::cli::i18n::init_lang(cli.lang);`（在分发子命令前）。命令输出：`println!("saved")` → `println!("{}", ct("mem.saved"))` 等 63 处逐一映射（en=原文，zh 新译；`format!` 插值换 `ctf("…", &[("name", &name)])`，yml 占位符 `%{name}`）。
+main.rs：clap 解析后 `lingtai_cli::cli::i18n::init_lang(cli.lang);`（在分发子命令前）。命令输出：`println!("saved")` → `println!("{}", ct("mem.saved"))` 等 63 处逐一映射（zh=原文，en 新译——M97-R4；`format!` 插值换 `ctf("…", &[("name", &name)])`，yml 占位符 `%{name}`）。
 
 - [ ] **Step 4: 命令级断言**
 
