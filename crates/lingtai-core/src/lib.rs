@@ -36,18 +36,15 @@ pub mod timeannot;
 pub mod tpointer;
 pub mod vector;
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 
-use lingtai_memory::{MemoryService, WriteHooks};
+use lingtai_memory::{LedgerHooks, LedgerService, MemoryService, WriteHooks};
 
-use crate::backend::{
-    Entity, NewEdge, ReplaceKind, ScopeView, StoreBackend, TranscriptUpsert, VersionRow,
-};
+use crate::backend::{Entity, NewEdge, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use crate::index::{HitExplain, Indexer, MemFilter, SearchHit, TranscriptIndexer};
 use crate::model::{
     ConflictAction, ConflictRecord, ConflictSide, Memory, MemoryStatus, NewEvent, NewMemory,
@@ -395,6 +392,40 @@ impl WriteHooks for Lingtai {
     }
 }
 
+/// 底账写路径的跨域检索副作用：转发门面自有部件（LedgerService 经本
+/// 端口回调；检索域独立后由 SearchEngine 接棒实现）。
+#[async_trait::async_trait]
+impl LedgerHooks for Lingtai {
+    fn transcript_indexable(&self, t: &TranscriptRecord) -> bool {
+        TranscriptIndexer::indexable(t)
+    }
+
+    /// embedder 快照读（不跨 await 持锁）；缺席 None = 向量路空转。
+    async fn embed_transcript(&self, t: &TranscriptRecord) -> anyhow::Result<Option<Vec<f32>>> {
+        let embedder = self.embedder.read().unwrap().clone();
+        if let Some(embedder) = embedder {
+            let vec = embedder
+                .0
+                .embed(&[t.content.as_str()])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("embeddings response empty for transcript {}", t.id))?;
+            Ok(Some(vec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn transcript_index_add(&self, t: &TranscriptRecord) -> anyhow::Result<()> {
+        self.t_index.add(t)
+    }
+
+    fn transcript_index_delete(&self, ids: &[&str]) {
+        self.t_index.delete(ids);
+    }
+}
+
 impl Lingtai {
     /// 打开（或创建）实例：建数据目录 → 开底账（缺省 sqlite——后端注入
     /// 走 [`Lingtai::open_with_backend`]，M3-4：serve 按 `[storage] backend`
@@ -608,6 +639,16 @@ impl Lingtai {
         )
     }
 
+    /// 底账域服务句柄：按调用构造（借用本门面为 LedgerHooks 实现，
+    /// store/软失效开关共享门面槽位——零 Arc 回指环）。
+    fn ledger_svc(&self) -> LedgerService<'_> {
+        LedgerService::new(
+            lingtai_store::Store::from_arc(self.store.clone()),
+            self,
+            &self.invalidate_on_rewrite,
+        )
+    }
+
     /// 新增记忆（领域实现：lingtai-memory `MemoryService::add`——归一
     /// 单点 + 底账先落 + 索引失败仅 warn）。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
@@ -774,75 +815,7 @@ impl Lingtai {
     /// 全量前缀命中不变（零漂移锚点：存量部署 owner 恒 default，行为逐
     /// 字节一致）。
     pub async fn invalidate_transcript_memories(&self, old: &TranscriptRecord) -> Result<usize> {
-        // 前缀查询（BTreeMap 按 id 去重并保 id 升序确定序）
-        let prefix = format!("lt:t:{}:{}:", old.machine, old.session_id);
-        // owner 归属过滤（M18）：default = 共享租户不滤（M14 全量命中）；
-        // 具名 owner 仅本人 personal 库及其项目子树（跨租户指针命中跳过）
-        let owner_scope = if old.owner == "default" {
-            None
-        } else {
-            // personal:<owner> 与 dream 侧 encode::scope_of_owner 的具名分支
-            // 同一映射（core 不 import dream，注释交叉引用防映射漂移）
-            Some(format!("personal:{}", old.owner))
-        };
-        // M32 终审 Important-1：具名 owner 命中面 = base 精确 ∪ `base:`
-        // 前缀子树（三段 `personal:<owner>:<project>` 产物同属本人库树，
-        // 与 dream encode 判重扩段同款口径）——精确等值会漏软失效；
-        // default（None）不滤，M14 全量命中零漂移
-        let owner_subtree = owner_scope.as_deref().map(|s| format!("{s}:"));
-        let in_owner_tree = |m: &Memory| {
-            match (owner_scope.as_deref(), owner_subtree.as_deref()) {
-                (None, _) => true,
-                (Some(s), Some(sub)) => m.scope == s || m.scope.starts_with(sub),
-                (Some(_), None) => false, // 不可达：subtree 随 owner_scope 派生
-            }
-        };
-        let mut targets: BTreeMap<String, Memory> = BTreeMap::new();
-        for m in self.store.memories_by_source_prefix(&prefix).await? {
-            if !in_owner_tree(&m) {
-                continue;
-            }
-            targets.insert(m.id.clone(), m);
-        }
-
-        let reason = format!(
-            "transcript rewritten: session re-captured (machine={}, session={})",
-            old.machine, old.session_id
-        );
-        let mut invalidated: Vec<String> = Vec::new();
-        for (id, m) in targets {
-            match m.status {
-                // 仅 pending/active 失效；conflict 跳过（幂等）、archived 不动
-                MemoryStatus::Pending | MemoryStatus::Active => {
-                    let mem = self
-                        .store
-                        .set_status(&id, MemoryStatus::Conflict, INVALIDATE_ACTOR, &reason)
-                        .await?;
-                    self.sync_index(&mem);
-                    invalidated.push(id);
-                }
-                MemoryStatus::Conflict | MemoryStatus::Archived => {}
-            }
-        }
-        if invalidated.is_empty() {
-            return Ok(0);
-        }
-        // 事件审计一条（payload 截断 100 + 溢出计数 + machine/session 标识）
-        let listed = invalidated.len().min(INVALIDATE_EVENT_IDS_MAX);
-        let payload = serde_json::json!({
-            "machine": old.machine,
-            "session": old.session_id,
-            "memory_ids": invalidated[..listed],
-            "overflow": invalidated.len() - listed,
-        });
-        self.store
-            .append_event(&NewEvent {
-                kind: EVENT_MEMORIES_INVALIDATED.to_string(),
-                actor: INVALIDATE_ACTOR.to_string(),
-                payload,
-            })
-            .await?;
-        Ok(invalidated.len())
+        self.ledger_svc().invalidate_transcript_memories(old).await
     }
 
     /// 注入 Rewrite 软失效联动开关（缺省 true）；消费点
@@ -891,62 +864,7 @@ impl Lingtai {
         t: &NewTranscript,
         at: Option<&str>,
     ) -> Result<TranscriptUpsert> {
-        if t.owner.trim().is_empty() {
-            return Err(crate::model::CoreError::Invalid(
-                "transcript owner must not be empty; fill it from identity resolution (R-M18-1)"
-                    .into(),
-            )
-            .into());
-        }
-        if let Some(a) = at {
-            if chrono::DateTime::parse_from_rfc3339(a).is_err() {
-                return Err(crate::model::CoreError::Invalid(format!(
-                    "transcript at must be RFC3339, got {a:?} \
-                     (event-time fidelity: reject instead of wall-clock fallback)"
-                ))
-                .into());
-            }
-        }
-        let up = self.store.upsert_transcript_tristate_timed(t, at).await?;
-        if let Some((old, ReplaceKind::Rewrite)) = &up.replaced {
-            if self
-                .invalidate_on_rewrite
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                let n = self.invalidate_transcript_memories(old).await?;
-                tracing::info!(
-                    machine = %old.machine,
-                    session = %old.session_id,
-                    invalidated = n,
-                    "capture: transcript rewritten; session memories soft-invalidated (M14)"
-                );
-            }
-        }
-        // M91 T6（R-M91-4）：写路径索引联动——单点收口在 capture（REST
-        // /api/capture、MCP mem_capture、ingest 调度、POST /api/transcripts
-        // 全部经此，等价单点）。upsert 是 DELETE+INSERT 每次生成新 ULID：
-        // 旧行（Unchanged/Growth/Rewrite 三态皆然）物理删除后，其段向量行
-        // （sqlite 无 FK 不自愈）与 tantivy 段文档（进程内漂移，重启 rebuild
-        // 才收敛）都会以孤儿形态持续命中检索——先出索引再入新行。失败仅
-        // warn 不阻断（向量/索引是可重建缓存，底账已提交是事实源——
-        // [`Self::sync_index`] 同哲学）。
-        if let Some((old, _)) = &up.replaced {
-            if let Err(e) = self.deindex_transcript(&old.id).await {
-                tracing::warn!(
-                    transcript_id = %old.id,
-                    error = %e,
-                    "capture: rotated-out segment deindex failed (rebuildable cache)"
-                );
-            }
-        }
-        if let Err(e) = self.index_transcript(&up.record).await {
-            tracing::warn!(
-                transcript_id = %up.record.id,
-                error = %e,
-                "capture: segment index failed (rebuildable cache)"
-            );
-        }
-        Ok(up)
+        self.ledger_svc().capture_transcript_timed(t, at).await
     }
 
     /// （M91 T6，R-M91-4）段入索引：embed content →
@@ -960,30 +878,7 @@ impl Lingtai {
     /// 缓存），pg_search 形态（`bm25_native`）整段跳过（内存占位索引，
     /// 段检索走引擎内置通道）。
     pub async fn index_transcript(&self, t: &TranscriptRecord) -> anyhow::Result<()> {
-        if !TranscriptIndexer::indexable(t) {
-            return Ok(());
-        }
-        let embedder = self.embedder.read().unwrap().clone();
-        if let Some(embedder) = embedder {
-            let vec = embedder
-                .0
-                .embed(&[t.content.as_str()])
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("embeddings response empty for transcript {}", t.id))?;
-            self.store.transcript_upsert_vec(&t.id, &vec).await?;
-        }
-        if !self.store.bm25_native() {
-            if let Err(e) = self.t_index.add(t) {
-                tracing::warn!(
-                    transcript_id = %t.id,
-                    error = %e,
-                    "segment index doc add failed; index is a cache and will be rebuilt on next open"
-                );
-            }
-        }
-        Ok(())
+        self.ledger_svc().index_transcript(t).await
     }
 
     /// （M91 T6，R-M91-4）段出索引：删段向量行
@@ -995,9 +890,7 @@ impl Lingtai {
     /// 失败上抛 `Err`（调用方 warn 降级）；tantivy 删除 best-effort
     /// （[`TranscriptIndexer::delete`] 签名无 Result，brief 裁定）。
     pub async fn deindex_transcript(&self, id: &str) -> anyhow::Result<()> {
-        self.store.transcript_delete_vec(&[id]).await?;
-        self.t_index.delete(&[id]);
-        Ok(())
+        self.ledger_svc().deindex_transcript(id).await
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
@@ -4953,7 +4846,7 @@ mod hybrid_tests {
             .await
             .unwrap();
         let (old, kind) = up2.replaced.expect("轮换应携带旧行三态");
-        assert_eq!(kind, crate::ReplaceKind::Rewrite);
+        assert_eq!(kind, crate::backend::ReplaceKind::Rewrite);
 
         // 旧 id 零残留（双面：段文档 + 段向量行）
         assert!(
