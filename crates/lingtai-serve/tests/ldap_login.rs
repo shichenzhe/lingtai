@@ -89,6 +89,17 @@ fn form_headers() -> Vec<(String, String)> {
     )]
 }
 
+/// UI 表单 POST 头 + 语言 cookie（M97 Task 5 拒绝文案双语断言用）。
+fn form_headers_lang(lang: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+        ("cookie".to_string(), format!("lt-lang={lang}")),
+    ]
+}
+
 /// Location 头提取（303 改道断言用）。
 fn location_of(resp: &axum::http::Response<Body>) -> String {
     resp.headers()
@@ -706,6 +717,131 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
         StatusCode::NOT_FOUND,
         "未配置态带凭证 POST /login → 404（能力不暴露）"
     );
+}
+
+// ---- M97 Task 5：登录三面双语（POST 拒绝文案 + Rust 提示页 title） ----
+
+/// 未配置态 GET /login + lt-lang=en：Rust 提示页 title/壳随语言换译
+/// （title 键化 `shell.title.login`；导航组走 page_named 既有键）。正文
+/// 提示内容保持 zh——Task 5 范围是 title（brief 列表仅 auth.rs:288）。
+/// zh 缺省形态由上方 golden 用例钉死（零漂移）。
+#[tokio::test]
+async fn unconfigured_login_page_en_shell() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let resp = req(
+        &app,
+        "GET",
+        "/login",
+        &[("cookie".to_string(), "lt-lang=en".to_string())],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("<title>Sign in · LingTai</title>"),
+        "title 应随语言键化：{body}"
+    );
+    assert!(
+        body.contains("<html lang=\"en\""),
+        "lang 属性应切 en：{body}"
+    );
+    // 壳导航组随 page_named 既有键换译（brand/nav）
+    assert!(body.contains(">LingTai</a>"), "brand 应换译：{body}");
+    assert!(body.contains(">Memories</a>"), "nav 应换译：{body}");
+    // 正文提示内容 zh 不动（范围外——键化面仅 title）
+    assert!(body.contains("<h1>登录 · 灵台</h1>"), "正文保持 zh：{body}");
+}
+
+/// POST /login 拒绝文案双语（M97 Task 5）：语言取自 POST 请求头
+/// （cookie lt-lang=en → Location `err=` 参数编码英文文案；缺省 zh 原文
+/// 零漂移——`login_form_flow_success_wrong_creds_and_unconfigured_404`
+/// 已锁 credentials 的 zh 面，此处补 en 面 + disabled + 表单解析失败
+/// 两分支的双语对照）。
+#[tokio::test]
+async fn login_denied_err_message_lang_swap() {
+    let dir = DataDir::new();
+    let (app, _lt, mock) = configured_app(dir.path());
+    let _made = create_user_token(&app, BOOTSTRAP, "zoe").await;
+
+    // 凭据错 + en：err 编码英文文案（script 一次 FIFO 弹出，此后回默认放行）
+    mock.script(Err(LdapError::InvalidCredentials));
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers_lang("en"),
+        "username=zoe&password=pw-wrong-9",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER, "凭据错 303 落静态页");
+    let loc = location_of(&resp);
+    assert!(loc.starts_with("/app/login?err="), "err 流：{loc}");
+    assert_eq!(
+        err_of_location(&loc),
+        "Invalid username or password",
+        "en 拒绝文案编码在位"
+    );
+    assert!(!loc.contains("pw-wrong-9"), "所呈密码不得出现在 Location");
+
+    // 禁用 + en：Mock 默认放行 → 命中 users 行 disabled_at → Disabled
+    let resp = req(
+        &app,
+        "POST",
+        "/api/users/zoe/disable",
+        &[("authorization".to_string(), format!("Bearer {BOOTSTRAP}"))],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "预置禁用");
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &form_headers_lang("en"),
+        "username=zoe&password=pw-any-0",
+    )
+    .await;
+    assert_eq!(
+        err_of_location(&location_of(&resp)),
+        "This account has been disabled; please contact the administrator",
+        "en 禁用文案"
+    );
+
+    // 表单解析失败 + en：非 form content-type → FormRejection 分支
+    //（form_urlencoded 解码对非法 UTF-8 是 lossy 的——%FF 会被替换字符
+    // 吞掉落白名单 400；真正触发 FormRejection 的最小形态是 content-type
+    // 不符）
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &[
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("cookie".to_string(), "lt-lang=en".to_string()),
+        ],
+        "username=zoe&password=pw",
+    )
+    .await;
+    let msg = err_of_location(&location_of(&resp));
+    assert!(
+        msg.starts_with("Failed to parse the login form"),
+        "en 表单解析失败文案：{msg}"
+    );
+
+    // 对照：缺省 zh 表单解析失败分支原文（零漂移）
+    let resp = req(
+        &app,
+        "POST",
+        "/login",
+        &[("content-type".to_string(), "text/plain".to_string())],
+        "username=zoe&password=pw",
+    )
+    .await;
+    let msg = err_of_location(&location_of(&resp));
+    assert!(msg.starts_with("表单解析失败："), "zh 原文：{msg}");
 }
 
 // ---- SEC-3（M54 Task 3）：cookie_secure 开 → 表单登录流 cookie 追加 Secure ----

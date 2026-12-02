@@ -485,7 +485,8 @@ async fn ui_static_asset(Path(path): Path<String>) -> Response {
 /// （cookie/Bearer/X-Lingtai-Token 三通道等价，same-origin fetch 自动
 /// 携带 cookie——已登录无缝，401 由前端跳 /login）。
 /// M97 起 html 壳页做服务端语言替换（lang != zh 时）：`<html lang>`
-/// 属性 + `<title>` 换译（磁盘文件不动，按 zh 原文小表匹配）；zh 路径
+/// 属性 + `<title>` 换译（磁盘文件不动，按 zh 原文小表匹配）+ login 页
+/// 表单文案标记替换（Task 5，见 [`LOGIN_SWAP`]）；zh 路径
 /// **字节级不变**，非 html 扩展名直通。
 async fn app_page(Path(path): Path<String>, headers: axum::http::HeaderMap) -> Response {
     // 防穿越与合法页名（白名单段——与 ui_static_asset 同口径）
@@ -512,7 +513,8 @@ async fn app_page(Path(path): Path<String>, headers: axum::http::HeaderMap) -> R
         {
             let lang = crate::i18n::header_lang(&headers);
             let body = if lang != Lang::Zh && p.ends_with(".html") {
-                localize_shell(&b, lang)
+                let page = p.strip_suffix(".html").unwrap_or(p);
+                localize_shell(&b, lang, page)
             } else {
                 b
             };
@@ -527,10 +529,13 @@ async fn app_page(Path(path): Path<String>, headers: axum::http::HeaderMap) -> R
     (StatusCode::NOT_FOUND, "not found".to_string()).into_response()
 }
 
-/// 壳页服务端语言替换（M97，仅 en 等 zh 之外语言调用）：`<html lang="zh"`
-/// 前缀换语（保留标签其余属性，如 data-bs-theme）+ `<title>` 内文按 zh
-/// 原文小表换译。内容文案不走这里（i18n.js 客户端字典的分工面）。
-fn localize_shell(b: &[u8], lang: Lang) -> Vec<u8> {
+/// 壳页服务端语言替换（M97，仅 en 等 zh 之外语言调用；`page` = 去扩展名
+/// 页名）：`<html lang="zh"` 前缀换语（保留标签其余属性，如
+/// data-bs-theme）+ `<title>` 内文按 zh 原文小表换译 + login 页的表单
+/// 文案标记替换（[`LOGIN_SWAP`]——登录页是零 JS 表单，无客户端字典
+/// 可依，服务端换译是唯一通路）。其余页内容文案不走这里（i18n.js 客户端
+/// 字典的分工面）。
+fn localize_shell(b: &[u8], lang: Lang, page: &str) -> Vec<u8> {
     let mut body = String::from_utf8_lossy(b).to_string();
     body = body.replace(
         "<html lang=\"zh\"",
@@ -539,8 +544,28 @@ fn localize_shell(b: &[u8], lang: Lang) -> Vec<u8> {
     if let Some(k) = title_text(&body).and_then(shell_title_key) {
         body = replace_title(&body, &crate::i18n::ui_t(lang, k));
     }
+    if page == "login" {
+        for (marker, key) in LOGIN_SWAP {
+            body = body.replace(marker, &crate::i18n::ui_t(lang, key));
+        }
+    }
     body.into_bytes()
 }
+
+/// login 静态页表单文案标记替换表（M97 Task 5）：(原文标记, 字典键)——
+/// 标记是 login.html 源里的**含锚定标签整段原文**（防裸文本子串误伤），
+/// 换译值单源取自 `locales/ui.yml` 对应键（en 值与 yml en 字段恒一致——
+/// 不是镜像而是同一次取值；zh 字段须与标记逐字相等，由
+/// `login_swap_table_dict_consistency` 单测锁）。title 不在本表（走上方
+/// [`shell_title_key`] 通用机制——`shell.title.login`）。静态页改版动到
+/// 这些标记时须同步本表与 yml（单测的源文件包含性断言会红）。
+const LOGIN_SWAP: &[(&str, &str)] = &[
+    ("</svg>灵台</div>", "login.brand"),
+    ("<h1>登录</h1>", "login.h1"),
+    ("<label>用户名</label>", "login.username"),
+    ("<label>密码</label>", "login.password"),
+    (">登 录</button>", "login.submit"),
+];
 
 /// 壳页 `<title>` zh 原文 → 字典键（15 条：11 入口页 + 4 detail 页；
 /// grep static/html 实际清单枚举——新增壳页须同步补行）。
@@ -583,9 +608,10 @@ fn replace_title(body: &str, new_title: &str) -> String {
     body.to_string()
 }
 
-/// 页面骨架（无管理导航链接的形态：`/login`、403 页等无身份页使用）。
-/// zh 固定形态（auth.rs 登录提示页 / oauth 授权页等 crate 外调用点——
-/// M97 键化范围是 ui.rs 渲染段，此两处 golden 零漂移契约优先）。
+/// 页面骨架（无管理导航链接的形态：403 页、oauth 授权页等使用）。
+/// zh 固定形态（oauth 授权页 golden 零漂移契约优先；M97 Task 5 起
+/// auth.rs 登录提示页改走 [`page_named`] 直传 lang——title 经
+/// `shell.title.login` 键化，zh 输出与本形态逐字节等值）。
 pub(crate) fn page(title: &str, body: &str) -> String {
     page_named(Lang::Zh, title, "", body, false)
 }
@@ -1291,6 +1317,34 @@ mod tests {
         assert_eq!(snippet_to_html("&lt;b&gt;"), "&amp;lt;b&amp;gt;");
         // 实体字符安全：& → &amp;（不产生新实体注入）
         assert_eq!(snippet_to_html("<b>a&b</b>"), "<b>a&amp;b</b>");
+    }
+
+    // ---- M97 Task 5：login 页标记替换表 ↔ 字典 ↔ 源文件三方一致性 ----
+
+    /// LOGIN_SWAP 每对：① 字典 zh 字段值与原文标记逐字相等（zh 零漂移的
+    /// 字典面保证——zh 路径不进替换，但守卫标记本身别漂）；② login.html
+    /// 源文件确实含该标记（静态页改版动到标记时此处先红，替换不会静默
+    /// 扑空）；③ en 值含换译后文本非空（缺译回落 zh 会撞 ① 的标记形态
+    /// 之外——en 取值单源 yml，双字段守卫在 i18n.rs）。
+    #[test]
+    fn login_swap_table_dict_consistency() {
+        let src = std::fs::read_to_string("static/html/login.html").expect("login.html readable");
+        for (marker, key) in LOGIN_SWAP {
+            assert_eq!(
+                crate::i18n::ui_t(Lang::Zh, key),
+                *marker,
+                "{key} 的 zh 字段应与原文标记逐字一致"
+            );
+            assert!(
+                src.contains(marker),
+                "login.html 应含原文标记 {marker:?}（静态页改版须同步 LOGIN_SWAP 与 ui.yml）"
+            );
+            let en = crate::i18n::ui_t(Lang::En, key);
+            assert!(
+                !en.is_empty() && en != *marker,
+                "{key} 的 en 值应在场：{en:?}"
+            );
+        }
     }
 
     // ---- M23（spec §12.19）：/graph 纯函数 ----

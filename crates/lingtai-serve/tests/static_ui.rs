@@ -215,6 +215,59 @@ async fn app_page_accept_language_detect() {
     );
 }
 
+/// M97 Task 5：/app/login 静态表单文案服务端替换——cookie lt-lang=en 时
+/// label/h1/按钮/brand/title 标记替换为英文；缺省 zh 路径**字节级零漂移**
+/// （响应体 == 磁盘文件原样——swap 只在 lang != Zh 路径上做）。
+#[tokio::test]
+async fn login_page_lang_swap() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    // cookie lt-lang=en：表单文案服务端标记替换
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app/login")
+                .header("cookie", "lt-lang=en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("Username"),
+        "用户名 label 应服务端替换: {body}"
+    );
+    assert!(body.contains("Password"), "密码 label 应服务端替换: {body}");
+    assert!(body.contains("Sign in"), "登录 h1/按钮应服务端替换: {body}");
+    assert!(body.contains("LingTai"), "brand/title 应服务端替换: {body}");
+    // zh 表单文案不残留（label/h1/按钮/brand/title）
+    for zh in ["用户名", "密码", "登 录", "<h1>登录</h1>", "灵台"] {
+        assert!(!body.contains(zh), "zh 文案 {zh:?} 不应残留: {body}");
+    }
+
+    // 缺省 zh：字节级零漂移（响应体 == 磁盘文件原样）
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/app/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = body_string(resp).await;
+    let disk = std::fs::read("static/html/login.html").expect("login.html readable");
+    assert_eq!(
+        body.as_bytes(),
+        disk.as_slice(),
+        "zh 路径应与磁盘文件逐字节一致（零漂移）"
+    );
+}
+
 #[test]
 fn i18n_js_dict_keys_parity() {
     // M97 键集守卫：zh/en 两表键集合相等（防漏译/漂移）

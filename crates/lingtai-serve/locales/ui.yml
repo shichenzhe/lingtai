@@ -241,3 +241,37 @@ export.max_label:
 export.submit:
   zh: '导出下载'
   en: 'Download export'
+
+# ---- 登录三面（M97 Task 5）：/app/login 静态表单服务端标记替换 +
+# POST /login 拒绝文案（Location err= 参数载体）+ Rust 提示页 title
+# （title 复用上方 shell.title.login，不在本节重复）。swap 五键的值是
+# **含锚定标签的整段标记**（zh = login.html 原文标记逐字，en = 换译
+# 标记）——表与字典 zh 一致性由 ui.rs 单测 login_swap_table_dict_
+# consistency 锁。 ----
+login.brand:
+  zh: '</svg>灵台</div>'
+  en: '</svg>LingTai</div>'
+login.h1:
+  zh: '<h1>登录</h1>'
+  en: '<h1>Sign in</h1>'
+login.username:
+  zh: '<label>用户名</label>'
+  en: '<label>Username</label>'
+login.password:
+  zh: '<label>密码</label>'
+  en: '<label>Password</label>'
+login.submit:
+  zh: '>登 录</button>'
+  en: '>Sign in</button>'
+login.err.form_parse:
+  zh: '表单解析失败：%{rej}'
+  en: 'Failed to parse the login form: %{rej}'
+login.err.credentials:
+  zh: '用户名或密码错误'
+  en: 'Invalid username or password'
+login.err.unreachable:
+  zh: '登录暂不可用（上游不可达），请稍后重试'
+  en: 'Login is temporarily unavailable (upstream unreachable); please try again later'
+login.err.disabled:
+  zh: '账号已被禁用，请联系管理员'
+  en: 'This account has been disabled; please contact the administrator'

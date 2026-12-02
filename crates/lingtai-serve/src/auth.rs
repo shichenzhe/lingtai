@@ -284,12 +284,11 @@ impl AuthIdentities {
     }
 }
 
-/// 登录提示页标题。
-const LOGIN_TITLE: &str = "登录 · 灵台";
-
 /// `/login` 提示页正文（静态无数据：鉴权开启、?token= 用法、程序化通道；
 /// token 正确来源 = bootstrap 超管的 `[server] auth_token` 或管理员经
-/// `/api/users` 分发的用户 token，页面不回显任何配置）。
+/// `/api/users` 分发的用户 token，页面不回显任何配置）。M97 Task 5：
+/// 正文保持 zh（提示内容键化范围外），title 经 `shell.title.login`
+/// 键化（en 渲染见 [`login_page`]）。
 const LOGIN_BODY: &str = "\
 <h1>登录 · 灵台</h1>\n\
 <p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 \
@@ -307,9 +306,11 @@ const LOGIN_BODY: &str = "\
 </ul>\n";
 
 /// `GET /login`（公开——中间件对 GET /login 放行）：未配置 LDAP →
-/// 静态 [`LOGIN_BODY`] 提示页（**逐字节零漂移**——M8 起形态不动，
-/// golden 快照在 tests/ldap_login.rs 钉死）；已配置 → 登录表单
-/// （POST 回 `/login`，见 [`login_submit`]）。
+/// 静态 [`LOGIN_BODY`] 提示页（zh **逐字节零漂移**——M8 起形态不动，
+/// golden 快照在 tests/ldap_login.rs 钉死；M97 Task 5 起 title 经
+/// `shell.title.login` 键化 + 壳导航组随 [`crate::ui::page_named`] 既有
+/// 键换译——zh 取值与原常量逐字相等，golden 不动）；已配置 → 登录
+/// 表单（303 静态页 `/app/login`，POST 回 `/login`，见 [`login_submit`]）。
 ///
 /// M73 Task 2 起 GET 查询可选 `next`：过 [`sanitize_next`] 白名单 →
 /// 表单加 hidden 域回传（登录成功后回跳——OAuth authorize 的 302 回跳
@@ -318,6 +319,7 @@ const LOGIN_BODY: &str = "\
 /// 既有 200 行为——零漂移）。
 pub(crate) async fn login_page(
     State(st): State<Arc<crate::AppState>>,
+    headers: HeaderMap,
     query: Result<axum::extract::Query<LoginPageQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let raw_next = match query {
@@ -337,7 +339,18 @@ pub(crate) async fn login_page(
         }
         return Redirect::to(&loc).into_response();
     }
-    Html(crate::ui::page(LOGIN_TITLE, LOGIN_BODY)).into_response()
+    // M97 Task 5：语言取请求头（cookie/Accept-Language），title 键化 +
+    // 壳导航组换译；zh 路径与旧 `page(LOGIN_TITLE, LOGIN_BODY)` 输出
+    // 逐字节等值（zh 字典值即原文）。
+    let lang = crate::i18n::header_lang(&headers);
+    Html(crate::ui::page_named(
+        lang,
+        &crate::i18n::ui_t(lang, "shell.title.login"),
+        "",
+        LOGIN_BODY,
+        false,
+    ))
+    .into_response()
 }
 
 /// Location 查询值百分号编码（ui.rs `urlencode` 同形：非保留字符直通、
@@ -398,11 +411,15 @@ pub(crate) struct LoginForm {
 /// `?token=` 换发流同参）+ 302 `/`；失败按态重渲染表单带错误横幅
 /// （不回填凭证）；**未配置 → 404**（先于表单解析判定——与
 /// `/api/auth/login` 同口径，能力不暴露；中间件已兜无凭证请求的 401）。
+/// M97 Task 5：拒绝文案双语——语言取本 POST 请求头（cookie lt-lang →
+/// Accept-Language → 缺省 zh），经 `login.err.*` 键查译（zh 值 = 原文
+/// 逐字，零漂移）；文案经 303 的 `err=` 查询参数送达静态页横幅。
 ///
 /// M54 Task 3 起 `cookie_secure` 经 [`login_route`] 闭包捕获传入（配置
 /// 单源在身份表——表单 handler 的状态面是 `AppState`，取不到身份表）。
 pub(crate) async fn login_submit(
     st: Arc<crate::AppState>,
+    headers: HeaderMap,
     form: Result<Form<LoginForm>, FormRejection>,
     cookie_secure: bool,
 ) -> Response {
@@ -411,10 +428,14 @@ pub(crate) async fn login_submit(
     if st.ldap_verifier.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let lang = crate::i18n::header_lang(&headers);
     let f = match form {
         Ok(Form(f)) => f,
         Err(rej) => {
-            return login_denied_page(StatusCode::BAD_REQUEST, &format!("表单解析失败：{rej}"));
+            return login_denied_page(
+                StatusCode::BAD_REQUEST,
+                &crate::i18n::ui_tf(lang, "login.err.form_parse", &[("rej", &rej.to_string())]),
+            );
         }
     };
     // 与 REST 壳同口径 trim（管道内建号/审计用 trim 后值）
@@ -433,16 +454,18 @@ pub(crate) async fn login_submit(
         Err(crate::login::LoginDenied::BadRequest(msg)) => {
             login_denied_page(StatusCode::BAD_REQUEST, &msg)
         }
-        Err(crate::login::LoginDenied::InvalidCredentials) => {
-            login_denied_page(StatusCode::UNAUTHORIZED, "用户名或密码错误")
-        }
+        Err(crate::login::LoginDenied::InvalidCredentials) => login_denied_page(
+            StatusCode::UNAUTHORIZED,
+            &crate::i18n::ui_t(lang, "login.err.credentials"),
+        ),
         Err(crate::login::LoginDenied::Unreachable) => login_denied_page(
             StatusCode::SERVICE_UNAVAILABLE,
-            "登录暂不可用（上游不可达），请稍后重试",
+            &crate::i18n::ui_t(lang, "login.err.unreachable"),
         ),
-        Err(crate::login::LoginDenied::Disabled) => {
-            login_denied_page(StatusCode::FORBIDDEN, "账号已被禁用，请联系管理员")
-        }
+        Err(crate::login::LoginDenied::Disabled) => login_denied_page(
+            StatusCode::FORBIDDEN,
+            &crate::i18n::ui_t(lang, "login.err.disabled"),
+        ),
     }
 }
 
@@ -472,8 +495,9 @@ pub(crate) fn login_route(
 ) -> axum::routing::MethodRouter<Arc<crate::AppState>> {
     axum::routing::get(login_page).post(
         move |State(st): State<Arc<crate::AppState>>,
+              headers: HeaderMap,
               form: Result<Form<LoginForm>, FormRejection>| {
-            login_submit(st, form, cookie_secure)
+            login_submit(st, headers, form, cookie_secure)
         },
     )
 }
