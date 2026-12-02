@@ -172,7 +172,7 @@ Since M97 the two human-facing surfaces are bilingual (Chinese/English); the Age
 
 | Face | Negotiation chain | Default |
 |---|---|---|
-| Web UI | `lt-lang` cookie → header toggle button showing the target language (中 when in English, EN when in Chinese; sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, otherwise en) | zh |
+| Web UI | `lt-lang` cookie → header toggle button showing the target language (中 when in English, EN when in Chinese; sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, en* → en; no zh*/en* entry at all → the zh default) | zh |
 | CLI | `--lang <zh\|en>` global flag (available on every subcommand) → `LT_LANG` env | zh |
 
 - Both defaults equal the pre-M97 posture, so the default paths are zero-drift (the Web UI was Chinese; CLI prose was mostly Chinese — the M97-R4 erratum). `RUST_LOG` diagnostic logging stays English on both faces.

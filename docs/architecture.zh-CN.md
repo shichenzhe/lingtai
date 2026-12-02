@@ -155,7 +155,7 @@ M97 起两个人类可见面中英双语；Agent 面刻意不动——MCP 工具
 
 | 面 | 协商链 | 缺省 |
 |---|---|---|
-| Web UI | `lt-lang` cookie → Header 切换按钮（按钮文案即切换目标：中文界面显 EN、英文界面显 中；写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh，否则 en） | zh |
+| Web UI | `lt-lang` cookie → Header 切换按钮（按钮文案即切换目标：中文界面显 EN、英文界面显 中；写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh、en* → en，两者皆无 → 落缺省 zh） | zh |
 | CLI | `--lang <zh\|en>` 全局 flag（全部子命令可用）→ `LT_LANG` env | zh |
 
 - 两缺省都等于 M97 前现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主，M97-R4 勘误口径）。`RUST_LOG` 诊断日志两面保持英文。

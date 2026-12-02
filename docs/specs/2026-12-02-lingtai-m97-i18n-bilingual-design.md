@@ -42,7 +42,7 @@
 
 - Rust 内部：`enum Lang { Zh, En }`（变体名按 Rust 惯例大写），放 `lingtai-core` 新 `i18n` 模块（core ← serve/cli 依赖方向天然可达两面）。
 - **一切线上/配置/用户输入形态统一小写字符串 `"zh" | "en"`**：cookie 值、`--lang` flag 值、`LT_LANG` env 值。
-- 解析器统一小写归一化（`ZH`/`En`/`zh-CN` 等输入先归一化再匹配；`zh-*` 区域变体映射到 `zh`，其余映射到 `en`）；**未知值一律静默回落各面缺省，不报错**。`Accept-Language` 解析含 q 值（如 `zh-CN,zh;q=0.9,en;q=0.8`）。
+- 解析器统一小写归一化（`ZH`/`En`/`zh-CN` 等输入先归一化再匹配；`zh-*` 区域变体映射到 `zh`、`en-*` 同理映射到 `en`——**M97-R5 勘误（2026-12-02）**：初版「其余映射到 `en`」作废，与「未知值一律静默回落各面缺省」自相矛盾；落地形态 = `Lang::from_prefix`：未知值返 None，Web 面继续走 Accept-Language 链、CLI 面落缺省 zh，不吞不报错）；**未知值一律静默回落各面缺省，不报错**。`Accept-Language` 解析含 q 值（如 `zh-CN,zh;q=0.9,en;q=0.8`）。
 
 ### 3.2 协商矩阵
 

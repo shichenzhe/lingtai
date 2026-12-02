@@ -22,14 +22,15 @@ rust_i18n::i18n!("locales", fallback = "zh");
 static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
 
 /// main 入口解析一次（--lang 优先于 LT_LANG；clap 解析后、分发子命令前
-/// 调用）。返回解析结果；未知值静默回落缺省 zh（不报错）。
+/// 调用）。返回解析结果；`from_prefix` 归一——`zh-CN`/`ZH` 等区域/大小写
+/// 变体直接命中（M97-R5），未知值静默回落缺省 zh（不报错）。
 pub fn init_lang(flag: Option<String>) -> Lang {
     let l = flag
-        .and_then(|f| Lang::from_norm(&f))
+        .and_then(|f| Lang::from_prefix(&f))
         .or_else(|| {
             std::env::var("LT_LANG")
                 .ok()
-                .and_then(|v| Lang::from_norm(&v))
+                .and_then(|v| Lang::from_prefix(&v))
         })
         .unwrap_or(Lang::Zh);
     rust_i18n::set_locale(l.as_str());
@@ -78,6 +79,16 @@ mod tests {
         unsafe { std::env::set_var("LT_LANG", "bogus") };
         assert_eq!(init_lang(None), Lang::Zh); // 未知值静默回落
         unsafe { std::env::remove_var("LT_LANG") };
+    }
+
+    /// M97-R5：--lang/LT_LANG 的区域/大小写变体经 from_prefix 归一命中
+    /// （zh-CN / ZH → zh）。只用 Zh 取值断言——OnceLock 若由本测试首置，
+    /// 置入值与缺省一致，不污染并行测试的 ct() 缺省（en-US 侧由 core
+    /// `prefix_normalization` 纯函数覆盖，不在进程级全局态上验）。
+    #[test]
+    fn cli_lang_prefix_variants() {
+        assert_eq!(init_lang(Some("zh-CN".into())), Lang::Zh);
+        assert_eq!(init_lang(Some("  ZH ".into())), Lang::Zh);
     }
 
     /// 键集守卫：cli.yml 每键必有 zh/en 双字段（_version: 2 结构性防漏译）。

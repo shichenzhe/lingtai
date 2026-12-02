@@ -364,7 +364,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 | Face | Mechanism (precedence order) | Default |
 |---|---|---|
 | CLI output | `--lang <zh\|en>` global flag (available on every subcommand) → `LT_LANG` env | zh |
-| Web UI | `lt-lang` cookie → header 中 / EN toggle button (sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, otherwise en) | zh |
+| Web UI | `lt-lang` cookie → header language toggle (中/EN; sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, en* → en; no zh*/en* entry at all → the zh default) | zh |
 
 - Both defaults equal the pre-M97 posture (zero drift); `RUST_LOG` diagnostic logging stays English.
 - Values are the lowercase strings `zh` / `en`, normalized before matching (`ZH`, `zh-CN` → zh); unknown values fall back silently to the default — never an error.

@@ -367,7 +367,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 面 | 机制（优先级序） | 缺省 |
 |---|---|---|
 | CLI 输出 | `--lang <zh\|en>` 全局 flag（全部子命令可用）→ `LT_LANG` env | zh |
-| Web UI | `lt-lang` cookie → Header「中 / EN」切换按钮（写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh，否则 en） | zh |
+| Web UI | `lt-lang` cookie → Header「中 / EN」切换按钮（写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh、en* → en，两者皆无 → 落缺省 zh） | zh |
 
 - 两缺省都等于 M97 前现状（零漂移）；`RUST_LOG` 诊断日志保持英文。
 - 取值为小写字符串 `zh` / `en`，先归一再匹配（`ZH`、`zh-CN` → zh）；未知值静默回落缺省，绝不报错。
