@@ -31,7 +31,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 | 面 | 数 |
 |---|---|
-| Crate | 8 个（`types` / `store` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
+| Crate | 9 个（`types` / `store` / `llm` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
 | 核心表 | 19 张（migrations v1..v25、PG 链 v1..v26——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
@@ -83,18 +83,27 @@ lingtai/
 │   │   │                #   DELETE 文本；两后端循环同一清单
 │   │   └── tpointer_store.rs  # 展示语义指针 resolver（复合 StoreBackend；
 │   │   │                #   纯解析原语在 lingtai-types::pointer）
-│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面已迁出
+│   ├── lingtai-llm      # LLM 客户端落地（批 4；lingtai-core 保留 llm.rs shim）：
+│   │                    #   OpenAI 兼容、端口分文件——
+│   │   ├── chat.rs      #   ChatClient（补全；缺省 60s 总超时，with_timeout_secs
+│   │   │                #   可收紧预算）
+│   │   ├── embed.rs     #   EmbedClient（embed / embed_queries）
+│   │   ├── rerank.rs    #   RerankFormat（tei/cohere）+ RerankerCfg
+│   │   └── config.rs    #   ChatCfg / EmbedCfg（[llm.*] 配置面）
+│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面与 LLM 客户端已迁出
 │   │                    #   （backend/sqlite/pg → lingtai-store、model/query/
-│   │                    #   pointer → lingtai-types）；旧路径（backend.rs/
-│   │                    #   sqlite.rs/pg.rs/model.rs/tpointer.rs）过渡期保留
-│   │                    #   为 re-export shim
+│   │                    #   pointer → lingtai-types、chat/embed/rerank/config →
+│   │                    #   lingtai-llm）；旧路径（backend.rs/sqlite.rs/pg.rs/
+│   │                    #   model.rs/tpointer.rs/llm.rs）过渡期保留为 re-export shim
 │   │   ├── graph.rs     #   GraphBackend 适配层：三法 × 三实现
 │   │   │                #   Relational（递归 CTE）/ Age（openCypher，cypher_escape）/
 │   │   │                #   Neo4j（bolt 原生参数绑定 + EdgeMirrorHook 最终一致镜像）
 │   │   ├── lib.rs       #   Lingtai 门面：hybrid_search / BM25 分路 / 加权 /
 │   │   │                #   explain / 行级过滤谓词 + 实体图谱查询面（graph_hits）
 │   │   ├── vector.rs    #   rrf_fuse/rrf_add_road/cosine/recency_boost 纯函数
-│   │   │                #   + RerankFormat（tei/cohere）归一
+│   │   │                #   + Embedder/Reranker 注入结构（HTTP 客户端与
+│   │   │                #   RerankFormat 归一已迁 lingtai-llm；vector::
+│   │   │                #   RerankFormat 路径保留 re-export）
 │   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 索引（sqlite 全链路 / PG 逃生舱；
 │   │   │                #   兼任 pg_search 查询侧预分词器 tokenize_query）
@@ -146,7 +155,10 @@ lingtai/
 > （`query_ir.rs`：WHERE 构造单源）、`v_scope_visible` 四通道可见性视图（内联
 > 谓词模板退出 Rust；视图 ≡ 模板，dual_tests 等价锁）、purge 级联共享清单
 > （`purge_ir.rs`）、SQLite 迁移折叠两段式（与 PG 对齐）、CoreError::Db(String)
-> 驱动解耦（lingtai-types 不带 DB 驱动）。上图为过渡态拓扑，随批次落地滚动更新。
+> 驱动解耦（lingtai-types 不带 DB 驱动）。`lingtai-llm` 已落地（批 4）——
+> OpenAI 兼容客户端端口分文件（chat/embed/rerank/config 四文件），
+> `RerankFormat` 随迁（解除 llm → vector 依赖），lingtai-core 保留 `llm.rs`
+> shim 与 `vector::RerankFormat` re-export。上图为过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 

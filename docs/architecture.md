@@ -31,7 +31,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 | Face | Count |
 |---|---|
-| Crates | 8 (`types` / `store` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
+| Crates | 9 (`types` / `store` / `llm` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v25, PG chain v1..v26 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
@@ -87,11 +87,19 @@ lingtai/
 │   │   └── tpointer_store.rs  # display-semantics pointer resolver (couples
 │   │   │                #   StoreBackend; the pure parsing primitives live in
 │   │   │                #   lingtai-types::pointer)
-│   ├── lingtai-core     # domain kernel (no axum dependency face) — storage has moved
-│   │                    #   out (backend/sqlite/pg -> lingtai-store, model/query/pointer
-│   │                    #   -> lingtai-types); the old paths (backend.rs/sqlite.rs/
-│   │                    #   pg.rs/model.rs/tpointer.rs) remain as re-export shims
-│   │                    #   during the transition
+│   ├── lingtai-llm      # LLM clients landed (batch 4; lingtai-core keeps the
+│   │                    #   llm.rs shim): OpenAI-compatible, port-per-file —
+│   │   ├── chat.rs      #   ChatClient (completions; 60s default total timeout,
+│   │   │                #   with_timeout_secs tightens budgets)
+│   │   ├── embed.rs     #   EmbedClient (embed / embed_queries)
+│   │   ├── rerank.rs    #   RerankFormat (tei/cohere) + RerankerCfg
+│   │   └── config.rs    #   ChatCfg / EmbedCfg (the [llm.*] config face)
+│   ├── lingtai-core     # domain kernel (no axum dependency face) — storage and the
+│   │                    #   LLM clients have moved out (backend/sqlite/pg ->
+│   │                    #   lingtai-store, model/query/pointer -> lingtai-types,
+│   │                    #   chat/embed/rerank/config -> lingtai-llm); the old
+│   │                    #   paths (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
+│   │                    #   llm.rs) remain as re-export shims during the transition
 │   │   ├── graph.rs     #   GraphBackend adapter: three traversals x three implementations
 │   │   │                #   Relational (recursive CTE) / Age (openCypher, cypher_escape) /
 │   │   │                #   Neo4j (bolt native parameter binding + EdgeMirrorHook
@@ -100,7 +108,9 @@ lingtai/
 │   │   │                #   explain / row-level filter predicate + entity-graph query
 │   │   │                #   face (graph_hits)
 │   │   ├── vector.rs    #   rrf_fuse/rrf_add_road/cosine/recency_boost pure functions
-│   │   │                #   + RerankFormat (tei/cohere) normalization
+│   │   │                #   + Embedder/Reranker injection structs (the HTTP clients
+│   │   │                #   and RerankFormat normalization moved to lingtai-llm;
+│   │   │                #   vector::RerankFormat stays re-exported)
 │   │   ├── redact.rs    #   16+ sensitive-pattern regex library, redact_text -> (String, usize)
 │   │   ├── index.rs     #   tantivy BM25 index (sqlite full pipeline / PG escape hatch;
 │   │   │                #   doubles as the pg_search query-side pre-tokenizer
@@ -167,8 +177,11 @@ lingtai/
 > four-channel visibility view (the inline predicate template exits Rust; view ≡ template,
 > equivalence-locked by dual_tests), the shared purge cascade list (`purge_ir.rs`), the
 > SQLite migration fold to the two-phase shape (PG-aligned), and CoreError::Db(String)
-> driver decoupling (lingtai-types carries no DB driver). The tree above is the transitional
-> shape and rolls forward as batches land.
+> driver decoupling (lingtai-types carries no DB driver). `lingtai-llm` has landed
+> (batch 4) — the OpenAI-compatible clients split port-per-file (chat/embed/rerank/config)
+> with `RerankFormat` moving along (freeing the llm → vector dependency), lingtai-core
+> keeping the `llm.rs` shim plus the `vector::RerankFormat` re-export. The tree above is
+> the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 
