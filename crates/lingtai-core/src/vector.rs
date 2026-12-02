@@ -22,26 +22,9 @@ impl Embedder {
     }
 }
 
-/// rerank 请求/响应形态（M26，`[llm.reranker] format` 键，R-M26-1）：
-/// - [`RerankFormat::Tei`]（**缺省**，M2-9 现状逐字节零漂移——未配
-///   format 键的既有部署零影响）：body `{query, texts}` → 裸数组
-///   `[{index, score}]`；
-/// - [`RerankFormat::Cohere`]（主流 Cohere 形态端点，如 omlx `/v1/rerank`）：
-///   body `{model?, query, documents}`（model 从配置透传，未配则省略字段）
-///   → `{results: [{index, relevance_score}]}`（杂项字段忽略）。
-///
-/// 两形态响应都归位为按 score 降序的 `(输入序号, score)`（R-M26-2 同一
-/// 归一面）；路径拼接同走 `{base_url}/rerank`。未知值由 serde 在配置
-/// 解析层直接拒绝（配置语义明确，不自动探测）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RerankFormat {
-    /// TEI `/rerank` 形状（缺省）。
-    #[default]
-    Tei,
-    /// Cohere 形态（`model` 可选透传）。
-    Cohere,
-}
+// RerankFormat 已迁 lingtai-llm::rerank；此处 re-export 保
+// `lingtai_core::vector::RerankFormat` 路径（重构期过渡）。
+pub use lingtai_llm::rerank::RerankFormat;
 
 /// reranker 客户端（M26 起双形态，见 [`RerankFormat`]）：`POST
 /// {base_url}/rerank`，按配置形态分派请求/响应 serde 结构。

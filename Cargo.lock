@@ -2132,6 +2132,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "jieba-rs",
+ "lingtai-llm",
  "lingtai-store",
  "lingtai-types",
  "neo4rs",
@@ -2186,6 +2187,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "lingtai-llm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]

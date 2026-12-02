@@ -22,6 +22,7 @@ sqlx.workspace = true
 neo4rs.workspace = true
 lingtai-types.workspace = true
 lingtai-store.workspace = true
+lingtai-llm.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,309 @@
+//! OpenAI 兼容 embedding 客户端（文档面 + 查询面前缀面）。
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::EmbedCfg;
+use crate::{DEFAULT_TIMEOUT_SECS, endpoint, err_detail, http_with_timeout};
+
+/// OpenAI 兼容 embedding 客户端（`Clone` 供门面快照：RwLock 读锁内克隆后
+/// 立即放锁，避免跨 await 持锁；reqwest::Client 内部是 Arc，克隆廉价）。
+#[derive(Clone)]
+pub struct EmbedClient {
+    http: reqwest::Client,
+    cfg: EmbedCfg,
+}
+
+impl EmbedClient {
+    pub fn new(cfg: &EmbedCfg) -> Result<Self> {
+        reqwest::Url::parse(&cfg.base_url)
+            .with_context(|| format!("invalid llm.embedding base_url {}", cfg.base_url))?;
+        Ok(Self {
+            http: http_with_timeout(DEFAULT_TIMEOUT_SECS)?,
+            cfg: cfg.clone(),
+        })
+    }
+
+    /// 覆盖默认 60s 总超时（测试钩子；生产默认不受影响）。
+    pub fn with_timeout_secs(self, secs: u64) -> Result<Self> {
+        Ok(Self {
+            http: http_with_timeout(secs)?,
+            cfg: self.cfg,
+        })
+    }
+
+    /// POST `{base_url}/embeddings`：body `{model, input: texts[]}`，
+    /// 返回 `Vec<Vec<f32>>`（按输入顺序，服务端 data 数组乱序时按 index 归位）。
+    pub async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let url = endpoint(&self.cfg.base_url, "embeddings");
+        let mut req = self.http.post(&url).json(&serde_json::json!({
+            "model": self.cfg.model,
+            "input": texts,
+        }));
+        if let Some(key) = &self.cfg.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let (status, body) = err_detail(resp).await;
+            bail!("embeddings failed: {status}: body {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct EmbedResp {
+            data: Vec<Datum>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Datum {
+            index: usize,
+            embedding: Vec<f32>,
+        }
+        let parsed: EmbedResp = resp
+            .json()
+            .await
+            .with_context(|| format!("decode {url} response"))?;
+        let mut data = parsed.data;
+        data.sort_by_key(|d| d.index);
+        // index 唯一性/范围校验：按 index 归位的前提是 index 与
+        // 输入位置一一对应——重复 index 会顶掉真位错位归位，越界同理，均拒
+        let n = texts.len();
+        if data.iter().any(|d| d.index >= n) || data.windows(2).any(|w| w[0].index == w[1].index) {
+            bail!("{url} returned duplicate or out-of-range embedding indices");
+        }
+        if data.len() != texts.len() {
+            bail!(
+                "{url} returned {} embeddings for {} inputs",
+                data.len(),
+                texts.len()
+            );
+        }
+        Ok(data.into_iter().map(|d| d.embedding).collect())
+    }
+
+    /// 查询面嵌入：配置了 `query_prefix` 时每条独立拼
+    /// 前缀后走 [`Self::embed`]（instruction-aware 模型的 query 侧指令
+    /// 口径）；缺省 None 直通（与文档面同请求，零漂移——wire 断言锁）。
+    /// 文档面（播种/backfill）不走本方法——前缀只在查询侧。
+    pub async fn embed_queries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        match &self.cfg.query_prefix {
+            None => self.embed(texts).await,
+            Some(prefix) => {
+                let prefixed: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
+                let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
+                self.embed(&refs).await
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn embed_cfg(base: &str) -> EmbedCfg {
+        EmbedCfg {
+            base_url: base.to_string(),
+            model: "test-embed-model".to_string(),
+            api_key: None,
+            dims: None,
+            query_prefix: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_locks_input_order_and_preserves_output_order() {
+        let server = MockServer::start().await;
+        // 线上故意把 data 数组反序返回：保序应按 index 归位，不信任数组顺序
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": ["甲文本", "乙文本"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 1, "embedding": [0.9, 0.8]},
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let out = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .embed(&["甲文本", "乙文本"])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![vec![0.1, 0.2], vec![0.9, 0.8]]);
+    }
+
+    /// query_prefix 只作用于查询面——embed_queries 拼前缀
+    /// （每条独立拼），文档面 embed 裸文本不受配置影响（Qwen3-Embedding
+    /// 官方口径：Instruct/Query 前缀在 query 侧，passage 侧不加）。
+    #[tokio::test]
+    async fn embed_queries_prepends_prefix_per_text() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": ["Instruct: 检索相关记忆\nQuery: 甲查询", "Instruct: 检索相关记忆\nQuery: 乙查询"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                    {"index": 1, "embedding": [0.9, 0.8]},
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cfg = embed_cfg(&server.uri());
+        cfg.query_prefix = Some("Instruct: 检索相关记忆\nQuery: ".into());
+        let out = EmbedClient::new(&cfg)
+            .unwrap()
+            .embed_queries(&["甲查询", "乙查询"])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![vec![0.1, 0.2], vec![0.9, 0.8]]);
+    }
+
+    /// prefix 缺省 None 时 embed_queries 与 embed 逐字节同
+    /// 请求（零漂移）——旧行为 wire 断言锁。
+    #[tokio::test]
+    async fn embed_queries_without_prefix_is_passthrough() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_json(json!({
+                "model": "test-embed-model",
+                "input": ["裸查询"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [0.5]}],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let out = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .embed_queries(&["裸查询"])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![vec![0.5]]);
+    }
+
+    #[tokio::test]
+    async fn embed_4xx_error_carries_status_and_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(r#"{"error":"empty input"}"#))
+            .mount(&server)
+            .await;
+
+        let err = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .embed(&["文本"])
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("400"), "应含状态码：{msg}");
+        assert!(msg.contains("empty input"), "应含错误体：{msg}");
+    }
+
+    #[tokio::test]
+    async fn embed_rejects_duplicate_and_out_of_range_indices() {
+        // index 唯一性/范围校验——重复 index 数量恰好对上也会
+        // 错位归位（两个 index=0 顶掉真正的 index=1），越界同理，均须拒绝
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                    {"index": 0, "embedding": [0.9, 0.8]},
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let err = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .embed(&["甲文本", "乙文本"])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate or out-of-range embedding indices"),
+            "重复 index 应显式拒绝：{err:#}"
+        );
+
+        // 越界 index：2 输入却回 index=5
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {"index": 0, "embedding": [0.1]},
+                    {"index": 5, "embedding": [0.9]},
+                ]
+            })))
+            .mount(&server2)
+            .await;
+        assert!(
+            EmbedClient::new(&embed_cfg(&server2.uri()))
+                .unwrap()
+                .embed(&["甲文本", "乙文本"])
+                .await
+                .is_err(),
+            "越界 index 必须拒绝"
+        );
+
+        // count mismatch 分支：2 输入只回 1 条
+        let server3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": [{"index": 0, "embedding": [0.1]}]})),
+            )
+            .mount(&server3)
+            .await;
+        let err = EmbedClient::new(&embed_cfg(&server3.uri()))
+            .unwrap()
+            .embed(&["甲文本", "乙文本"])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("returned 1 embeddings for 2 inputs"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embed_times_out_via_test_hook() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+
+        let err = EmbedClient::new(&embed_cfg(&server.uri()))
+            .unwrap()
+            .with_timeout_secs(1)
+            .unwrap()
+            .embed(&["文本"])
+            .await
+            .unwrap_err();
+        assert!(
+            err.chain().any(|c| c
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "应为超时错误：{err:#}"
+        );
+    }
+}
