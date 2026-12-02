@@ -905,6 +905,19 @@ impl SqliteStore {
                  请升级程序后再打开该库"
             );
         }
+        // 最低版本拒绝门（2026-12-02 用户裁定「未发版迁移截断」，与 PG 侧
+        // migrate 的拒绝门对称）：0 < version < SCHEMA_VERSION 的旧库拒绝
+        // 打开——历史中间态库不再支持升级；新库（version=0）走 DDL 全形 +
+        // 幂等初始化序列，现役库（=SCHEMA_VERSION）走结构自愈分支。
+        // 绝不静默把旧库盖上当前版本号（链尾盖章只对已知两态可达）。
+        if version > 0 && version < SCHEMA_VERSION {
+            anyhow::bail!(
+                "库 schema 版本过旧（user_version={version}，本程序支持\
+                 v{SCHEMA_VERSION}）：历史中间态库不再支持升级（2026-12-02\
+                 未发版迁移截断）；请重建库，或换用保留旧链的历史版本程序\
+                 迁移后再升级"
+            );
+        }
         conn.execute_batch(DDL).context("run migrations")?;
         if version < 2 {
             conn.execute_batch(MIGRATE_V2)
@@ -7689,110 +7702,6 @@ mod tests {
         );
     }
 
-    /// M85（R-M85-1）：v20 库升级到 v21 迁移路径——旧行 expires_at 全
-    /// NULL（零回填），升级后 exclude 谓词恒过（行为零漂移）。
-    #[tokio::test]
-    async fn memory_ttl_v20_upgrade() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lingtai.db");
-        // 手建 v20 形态库：基线 DDL 建全表 → 手动降 user_version 到 20
-        // 再重开走迁移链（migrate_v21 补列幂等守卫覆盖）。
-        {
-            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
-            s.add_memory(&nm("v20 时代记忆")).unwrap();
-            let conn = s.inner.conn.lock().unwrap();
-            conn.pragma_update(None, "user_version", 20).unwrap();
-        }
-        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
-        let ver: i64 = s2
-            .inner
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        // 链终值随 SCHEMA_VERSION 滚动（M96 v25 起 = 25——v20 库直升链尾，
-        // 行为断言不受影响：旧行 expires_at 仍 NULL 恒过）
-        assert_eq!(ver, 25, "重开升到链尾（Web UI 起 v24；M96 起 v25）");
-        let all = s2
-            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
-            .unwrap();
-        assert_eq!(all.len(), 1, "旧行 NULL 恒过（零漂移）");
-        assert!(all[0].expires_at.is_none());
-    }
-
-    /// M93（T7b，R-M93-7）：真·v20 旧库升级——既有
-    /// `memory_ttl_v20_upgrade` 是「版本回拨」合成形态（schema 满建后仅拨
-    /// user_version=20，expires_at 列从未真缺），从未覆盖真旧 schema。本
-    /// 用例手建真 v20 形态（现基线建全表后拆除 v21/v22 全部增量：TTL 列 +
-    /// 部分索引 + untrusted 列 + conflicts 表）+ `user_version=20` → 重开
-    /// 走迁移链升级：升到链尾、idx_memories_ttl 在场（migrate_v21 建）、
-    /// 既有行零漂移、能写带 TTL 记忆并读回。修复前红于基线 DDL 的
-    /// `no such column: expires_at`（open 到不了迁移链——T7b 根因②）。
-    #[tokio::test]
-    async fn memories_ttl_true_v20_upgrade() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lingtai.db");
-        {
-            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
-            s.add_memory(&nm("v20 时代的永续记忆")).unwrap();
-            let conn = s.inner.conn.lock().unwrap();
-            // 还原真·v20 形态：v21 增量须先 DROP INDEX 再 DROP COLUMN
-            //（列在部分索引 WHERE 里，sqlite 拒删且失败原子）+ v22 增量
-            conn.execute_batch(
-                "DROP INDEX idx_memories_ttl;
-                 ALTER TABLE memories DROP COLUMN expires_at;
-                 ALTER TABLE transcripts DROP COLUMN untrusted;
-                 DROP TABLE conflicts;",
-            )
-            .unwrap();
-            // 前置自证：真·v20 形态成立（列与索引真缺席——非版本回拨）
-            assert!(
-                !column_exists(&conn, "memories", "expires_at").unwrap(),
-                "前置：真·v20 形态 expires_at 列缺席"
-            );
-            conn.pragma_update(None, "user_version", 20).unwrap();
-        }
-        // 重开：真·v20 旧库 → 迁移链升级（修复前死于基线 DDL）
-        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
-        let conn = s2.inner.conn.lock().unwrap();
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ver, SCHEMA_VERSION, "升级到链尾");
-        let idx: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master
-                 WHERE type = 'index' AND name = 'idx_memories_ttl'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(idx, 1, "migrate_v21 建 idx_memories_ttl 部分索引");
-        drop(conn);
-        // 既有行零漂移：v20 旧行读面照常、expires_at NULL 恒过（零回填）
-        let all = s2
-            .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
-            .unwrap();
-        assert_eq!(all.len(), 1, "v20 旧行读面照常");
-        assert!(
-            all[0].expires_at.is_none(),
-            "旧行 expires_at NULL（零回填）"
-        );
-        // 升级后能写带 TTL 记忆并读回（归一落库）
-        let mut ttl = nm("v20 升级后写入的 TTL 记忆");
-        ttl.expires_at =
-            Some(crate::backend::normalize_expires_at("2099-01-01T00:00:00Z").unwrap());
-        let t = s2.add_memory(&ttl).unwrap();
-        let got = s2.get_memory(&t.id).unwrap().unwrap();
-        assert_eq!(got.body, "v20 升级后写入的 TTL 记忆");
-        assert_eq!(
-            got.expires_at.as_deref(),
-            Some("2099-01-01T00:00:00.000000000Z"),
-            "升级后 TTL 写入归一照常"
-        );
-    }
-
     /// M93（T7，M85-c 跟进）：v21 结构自愈——memories TTL 面（与 pg
     /// `pg_memories_ttl_self_heal` 同口径，v22 自愈同房式）：
     /// `user_version` 已记账（=链尾）但 memories.expires_at 列与
@@ -7944,82 +7853,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx, 1, "部分索引 idx_memories_due 必须在场");
-    }
-
-    /// M86（A6/A3）：v21 形态旧库升 v22 迁移路径——transcripts.untrusted
-    /// 列与 conflicts 表出现、版本推进 22、存量行 untrusted=0（零回填
-    /// 零漂移）、conflicts 的 kind/status CHECK 枚举兜库级。
-    #[tokio::test]
-    async fn untrusted_conflicts_v21_upgrade() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("lingtai.db");
-        // 手建 v21 形态库：现基线建全表（含 v22 增量）→ 拆除 v22 增量
-        // （DROP COLUMN + DROP TABLE）还原 M85 时代形态 → 降 user_version
-        // 到 21，重开走迁移链（migrate_v22 真跑 ALTER + CREATE）。
-        {
-            let s = SqliteStore::open_with_dims(&path, 2).unwrap();
-            s.upsert_transcript(&nt("s-v21", "v21 时代的会话")).unwrap();
-            let conn = s.inner.conn.lock().unwrap();
-            conn.execute_batch(
-                "ALTER TABLE transcripts DROP COLUMN untrusted;
-                 DROP TABLE conflicts;",
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 21).unwrap();
-        }
-        let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
-        let conn = s2.inner.conn.lock().unwrap();
-        let ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            ver, SCHEMA_VERSION,
-            "重开升到链尾（v22 起逐版套用至当前链尾）"
-        );
-        // 列出现 + 存量行回填 0（零漂移：旧行不进 encode 排除面）
-        let (flag,): (i64,) = conn
-            .query_row("SELECT untrusted FROM transcripts", [], |r| {
-                Ok((r.get(0)?,))
-            })
-            .unwrap();
-        assert_eq!(flag, 0, "存量行 untrusted=0（零回填）");
-        // 表出现 + CHECK 枚举兜底（DAO 之外直写拒收）
-        assert!(
-            table_exists(&conn, "conflicts").unwrap(),
-            "conflicts 表已建"
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO conflicts (id, owner, kind, left_id, created_at)
-                 VALUES ('01T', 'default', 'bogus_kind', '01L', '2026-01-01T00:00:00Z')",
-                [],
-            )
-            .is_err(),
-            "kind CHECK 应拒非法枚举"
-        );
-        assert!(
-            conn.execute(
-                "INSERT INTO conflicts (id, owner, kind, left_id, status, created_at)
-                 VALUES ('01T', 'default', 'on_write_suspect', '01L', 'closed', \
-                         '2026-01-01T00:00:00Z')",
-                [],
-            )
-            .is_err(),
-            "status CHECK 应拒非法枚举"
-        );
-        // 合法行落表无阻（本批只建表不接线——直写验证通道）
-        conn.execute(
-            "INSERT INTO conflicts (id, owner, kind, left_id, right_id, created_at)
-             VALUES ('01T2', 'default', 'audit_unverifiable', '01L', NULL, \
-                     '2026-01-01T00:00:00Z')",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        // 升级后行为零漂移：旧行读面照常（untrusted=false）
-        let rows = s2.unprocessed_transcripts(None, 10, false).unwrap();
-        assert_eq!(rows.len(), 1, "旧行不进排除面（零漂移）");
-        assert!(!rows[0].untrusted);
     }
 
     /// M86：v22 结构自愈——`user_version=22` 已记账但 untrusted 列被
@@ -8262,51 +8095,6 @@ mod tests {
             s.get_transcript(&b1.id).unwrap().is_some(),
             "bob 行不受 alice 重传影响"
         );
-    }
-
-    /// v10 迁移回填：手工构造 v9 前形态库（v8 记账、transcripts 无 owner
-    /// 列——v9 为 PG 专属 pg_search，SQLite 链 v8 直升 v10）插一行存量 →
-    /// 开库迁移后 `owner='default'`、版本推进到当前。
-    #[test]
-    fn migration_v10_backfills_default_owner() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.execute_batch(DDL).unwrap();
-            c.execute(
-                "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-                 VALUES ('01jdz0m8ry4mq2xq5v2y8a9b1a', 'mac1', 'p', 's1', 'claude-code',
-                         '旧存量全量', '2026-11-15T00:00:00.000000000Z')",
-                [],
-            )
-            .unwrap();
-            c.pragma_update(None, "user_version", 8).unwrap();
-        }
-        let s = SqliteStore::open(f.path()).unwrap();
-        let owner: String = {
-            let c = s.inner.conn.lock().unwrap();
-            c.query_row(
-                "SELECT owner FROM transcripts WHERE id = '01jdz0m8ry4mq2xq5v2y8a9b1a'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(owner, "default", "v10 迁移给存量行回填 owner='default'");
-        let version: i64 = {
-            let c = s.inner.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(version, SCHEMA_VERSION, "迁移后版本推进到当前");
-
-        // 回填后的存量行走 owner 范围 DAO：default 口径可查（零漂移锚点）
-        let got = s
-            .latest_transcript_for("default", "mac1", "s1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.content, "旧存量全量");
-        assert_eq!(got.owner, "default");
     }
 
     /// v10 结构自愈的索引单缺失面（M18 T1 评审 Important-1/Minor-2）：
@@ -9849,230 +9637,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn migration_v2_dedups_transcripts_and_enforces_unique() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        {
-            // 手工构造 v1 库：同 (mac1, s1) 三行重复 + 同 session 不同 machine + 另一 session
-            let c = Connection::open(f.path()).unwrap();
-            c.execute_batch(DDL).unwrap();
-            let ins = |id: &str, machine: &str, sid: &str| {
-                c.execute(
-                    "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-                     VALUES (?1, ?2, 'p', ?3, 'claude-code', 'c', '2026-11-15T00:00:00.000000000Z')",
-                    params![id, machine, sid],
-                )
-                .unwrap();
-            };
-            ins("01jdz0m8ry4mq2xq5v2y8a9b1a", "mac1", "s1");
-            ins("01jdz0m8ry4mq2xq5v2y8a9b1b", "mac1", "s1");
-            ins("01jdz0m8ry4mq2xq5v2y8a9b1c", "mac1", "s1");
-            ins("01jdz0m8ry4mq2xq5v2y8a9b1d", "mac2", "s1"); // 同 session 不同 machine：非重复
-            ins("01jdz0m8ry4mq2xq5v2y8a9b1e", "mac1", "s2");
-            c.pragma_update(None, "user_version", 1).unwrap();
-        }
-        let s = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(
-            transcript_count(&s),
-            3,
-            "三行重复只留一行，另两行无关行不动"
-        );
-        assert!(
-            s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1c")
-                .unwrap()
-                .is_some(),
-            "保留 id 最大（最新）的重复行"
-        );
-        assert!(
-            s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1a")
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            s.get_transcript("01jdz0m8ry4mq2xq5v2y8a9b1d")
-                .unwrap()
-                .is_some(),
-            "不同 machine 的同 session 行不是重复"
-        );
-        // 唯一索引生效：绕过 upsert 直接 INSERT 冲突行 → 报错
-        //（M18 v10 起唯一索引为 (owner, machine, session_id)；本行
-        // 未指定 owner → DEFAULT 'default'，与既有 (default, mac1, s1)
-        // 行冲突——v2 语义在 owner 恒 default 下逐字节保留）
-        {
-            let c = s.inner.conn.lock().unwrap();
-            let r = c.execute(
-                "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-                 VALUES ('01jdz0zzzzzzzzzzzzzzzzzzzzzz', 'mac1', 'p', 's1', 'a', 'c',
-                         '2026-11-15T00:00:00.000000000Z')",
-                [],
-            );
-            let err = r.expect_err("唯一索引应拒绝 (owner, machine, session_id) 冲突行");
-            assert!(err.to_string().contains("UNIQUE"), "意外错误：{err}");
-        }
-        // 迁移幂等：把版本回拨到 1 再 open（模拟迁移中途崩溃后重跑），DELETE/索引均空转
-        drop(s);
-        Connection::open(f.path())
-            .unwrap()
-            .pragma_update(None, "user_version", 1)
-            .unwrap();
-        let s2 = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(transcript_count(&s2), 3, "重跑迁移不得再删任何行");
-        let version: i64 = {
-            let c = s2.inner.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
     // ---- M2-4：dream_state kv（迁移 v3）+ 水位扫描 + sources 前缀判重 ----
 
-    #[test]
-    fn dream_state_roundtrip_and_migration_v3() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        let s = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(s.get_dream_state("encode_watermark").unwrap(), None);
-        s.set_dream_state("encode_watermark", "01jdz0aaaaaaaaaaaaaaaaaaaaaa")
-            .unwrap();
-        // 覆盖写（UPSERT 语义）
-        s.set_dream_state("encode_watermark", "01jdz0bbbbbbbbbbbbbbbbbbbbbb")
-            .unwrap();
-        assert_eq!(
-            s.get_dream_state("encode_watermark").unwrap().as_deref(),
-            Some("01jdz0bbbbbbbbbbbbbbbbbbbbbb")
-        );
-        assert_eq!(s.get_dream_state("other_key").unwrap(), None);
-
-        // 模拟 v2 旧库：删表 + 版本回拨 → 重开迁移建回 dream_state 并推进到 v3
-        drop(s);
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.execute_batch("DROP TABLE dream_state;").unwrap();
-            c.pragma_update(None, "user_version", 2).unwrap();
-        }
-        let s2 = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(s2.get_dream_state("encode_watermark").unwrap(), None);
-        s2.set_dream_state("k", "v").unwrap();
-        assert_eq!(s2.get_dream_state("k").unwrap().as_deref(), Some("v"));
-        let version: i64 = {
-            let c = s2.inner.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(version, SCHEMA_VERSION, "v2 库重开应一路迁移到当前版本");
-    }
-
     // ---- M9-T2：scope_acl（迁移 v6 + DAO + CHECK 约束） ----
-
-    /// v6 迁移 + DAO 全链：open 建 scope_acl；set UPSERT 覆盖；list 按
-    /// (scope, user) 升序确定性返回；delete 幂等（缺行 Ok 空转）；非法入参
-    /// （空 scope/user、不可存储 Role::None）明确报错；v5 库重开迁移补表。
-    #[test]
-    fn acl_roundtrip_and_migration_v6() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        let s = SqliteStore::open(f.path()).unwrap();
-        // 迁移建表 + 版本记账
-        {
-            let c = s.inner.conn.lock().unwrap();
-            let n: i64 = c
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='scope_acl'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 1, "open 应建 scope_acl 表（迁移 v6）");
-        }
-        assert!(s.list_acl().unwrap().is_empty());
-
-        s.set_acl("team:eng", "alice", crate::backend::Role::Reader)
-            .unwrap();
-        s.set_acl("team:eng", "bob", crate::backend::Role::Writer)
-            .unwrap();
-        s.set_acl("personal:hjx", "carol", crate::backend::Role::Admin)
-            .unwrap();
-        // UPSERT：同 (scope,user) 覆盖 role
-        s.set_acl("team:eng", "alice", crate::backend::Role::Admin)
-            .unwrap();
-        assert_eq!(
-            s.list_acl().unwrap(),
-            vec![
-                crate::backend::AclRow {
-                    scope: "personal:hjx".into(),
-                    user: "carol".into(),
-                    role: crate::backend::Role::Admin,
-                },
-                crate::backend::AclRow {
-                    scope: "team:eng".into(),
-                    user: "alice".into(),
-                    role: crate::backend::Role::Admin,
-                },
-                crate::backend::AclRow {
-                    scope: "team:eng".into(),
-                    user: "bob".into(),
-                    role: crate::backend::Role::Writer,
-                },
-            ],
-            "list 按 (scope, user) 升序，UPSERT 覆盖后 alice=Admin"
-        );
-
-        // delete 幂等：缺行 Ok 空转
-        s.delete_acl("team:eng", "alice").unwrap();
-        s.delete_acl("team:eng", "alice").unwrap();
-        let rest = s.list_acl().unwrap();
-        assert_eq!(rest.len(), 2);
-        assert!(!rest.iter().any(|r| r.user == "alice"));
-
-        // 非法入参：空 scope / 空 user / Role::None（不可存储）
-        for (scope, user, role) in [
-            ("", "alice", crate::backend::Role::Reader),
-            ("  ", "alice", crate::backend::Role::Reader),
-            ("team:eng", "", crate::backend::Role::Reader),
-            ("team:eng", "bob", crate::backend::Role::None),
-        ] {
-            let err = s.set_acl(scope, user, role).unwrap_err();
-            assert!(
-                matches!(
-                    err.downcast_ref::<crate::model::CoreError>(),
-                    Some(crate::model::CoreError::Invalid(_))
-                ),
-                "set_acl({scope:?},{user:?},{role:?}) 应 Invalid：{err:#}"
-            );
-        }
-
-        // CHECK 约束（库级兜底）：绕过 DAO 直插越权 role → 报错
-        {
-            let c = s.inner.conn.lock().unwrap();
-            let r = c.execute(
-                "INSERT INTO scope_acl (scope, \"user\", role) VALUES ('x','y','owner')",
-                [],
-            );
-            let err = r.expect_err("CHECK 约束应拒绝非法 role");
-            assert!(err.to_string().contains("CHECK"), "意外错误：{err}");
-        }
-
-        // v5 旧库迁移链：删表 + 版本回拨 → 重开补建空表并推进到当前版本
-        drop(s);
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.execute_batch("DROP TABLE scope_acl;").unwrap();
-            c.pragma_update(None, "user_version", 5).unwrap();
-        }
-        let s2 = SqliteStore::open(f.path()).unwrap();
-        assert!(
-            s2.list_acl().unwrap().is_empty(),
-            "补建为空表（v6 无数据搬运）"
-        );
-        s2.set_acl("team:ops", "dave", crate::backend::Role::Reader)
-            .unwrap();
-        assert_eq!(s2.list_acl().unwrap().len(), 1);
-        let version: i64 = {
-            let c = s2.inner.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(version, SCHEMA_VERSION, "v5 库重开应迁移到 v6");
-    }
 
     // ---- M48(spec §1):team_members + scope_meta(v15 迁移 + DAO + 自愈) ----
 
@@ -10134,64 +9701,6 @@ mod tests {
         assert_eq!(crate::backend::two_seg_root("team:eng:lingtai"), "team:eng");
         assert_eq!(crate::backend::two_seg_root("project:x"), "project:x");
         assert_eq!(crate::backend::two_seg_root("team:eng"), "team:eng");
-    }
-
-    /// M13-TB：gen_cache 迁移 v7 + 自愈 + 幂等重放——v6 库重开推进到 v7、
-    /// DAO 可用；`user_version=7` 已记账但表被 DROP → 重开补建**空表**
-    /// （缓存行不恢复，下一请求重算补齐）；再重开幂等（数据不动）。
-    #[test]
-    fn gen_cache_migration_v7_self_heal_and_idempotent_replay() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        // v6 旧库（open 已推进到当前版本——回拨制造"v6 库重开"前置态）
-        {
-            let s = SqliteStore::open(f.path()).unwrap();
-            let c = s.inner.conn.lock().unwrap();
-            c.pragma_update(None, "user_version", 6).unwrap();
-        }
-        let s2 = SqliteStore::open(f.path()).unwrap();
-        s2.set_gen_cache("l0:s=8:l=15", r#"{"summary":"摘要"}"#, "fp-1")
-            .unwrap();
-        assert_eq!(
-            s2.get_gen_cache("l0:s=8:l=15")
-                .unwrap()
-                .unwrap()
-                .fingerprint,
-            "fp-1",
-            "迁移后 DAO 可用"
-        );
-        let version: i64 = {
-            let c = s2.inner.conn.lock().unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(version, SCHEMA_VERSION, "v6 库重开应迁移到 v7");
-
-        // 自愈：版本账已记 v7 但表被 DROP → 重开补建空表（行不恢复）
-        drop(s2);
-        {
-            let s = SqliteStore::open(f.path()).unwrap();
-            let c = s.inner.conn.lock().unwrap();
-            c.execute_batch("DROP TABLE gen_cache;").unwrap();
-        }
-        let s3 = SqliteStore::open(f.path()).unwrap();
-        assert!(
-            s3.get_gen_cache("l0:s=8:l=15").unwrap().is_none(),
-            "自愈补建的是空表（缓存行不恢复）"
-        );
-        s3.set_gen_cache("l0:s=8:l=15", r#"{"summary":"重算"}"#, "fp-2")
-            .unwrap();
-
-        // 幂等重放：再重开无副作用、数据不动
-        drop(s3);
-        let s4 = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(
-            s4.get_gen_cache("l0:s=8:l=15")
-                .unwrap()
-                .unwrap()
-                .fingerprint,
-            "fp-2",
-            "重开不得丢缓存行"
-        );
     }
 
     /// M15：users 迁移 v8 + DAO 全链——open 建表；create/get/list（username
@@ -10605,80 +10114,6 @@ mod tests {
         assert!(s.get_user("alice").unwrap().is_none());
     }
 
-    /// M50：v15→v16 迁移无感——手工构造 v15 形态库（执行 v15 止的全部
-    /// 迁移 DDL——迁移常量/函数自取，users 含 token_hash 列与一行数据）
-    /// → open 触发 v16 → 旧 token_hash 照常认证命中（label="migrated"）；
-    /// users 表 token_hash 列已不存在（PRAGMA table_info 断言）；升级后
-    /// 签发/吊销照常。
-    #[test]
-    fn user_tokens_migration_v15_to_v16_transparent() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("lingtai.db");
-        {
-            register_sqlite_vec().unwrap();
-            let c = Connection::open(&db).unwrap();
-            c.pragma_update(None, "journal_mode", "WAL").unwrap();
-            c.pragma_update(None, "foreign_keys", "ON").unwrap();
-            let _: String = c
-                .query_row("SELECT vec_version()", [], |r| r.get(0))
-                .unwrap();
-            // v15 止的完整迁移链（与 open 同序逐版推进，读迁移面自取）
-            c.execute_batch(DDL).unwrap();
-            c.execute_batch(MIGRATE_V2).unwrap();
-            c.execute_batch(MIGRATE_V3).unwrap();
-            c.execute_batch(MIGRATE_V4).unwrap();
-            migrate_v5(&c, 2).unwrap();
-            c.execute_batch(MIGRATE_V6).unwrap();
-            c.execute_batch(MIGRATE_V7).unwrap();
-            c.execute_batch(MIGRATE_V8).unwrap();
-            migrate_v10(&c).unwrap();
-            c.execute_batch(MIGRATE_V11).unwrap();
-            c.execute_batch(MIGRATE_V12).unwrap();
-            c.execute_batch(MIGRATE_V13).unwrap();
-            c.execute_batch(MIGRATE_V14).unwrap();
-            c.execute_batch(MIGRATE_V15).unwrap();
-            c.pragma_update(None, "user_version", 15).unwrap();
-            // v15 形态数据：单 token_hash 列的一行
-            c.execute(
-                "INSERT INTO users (username, token_hash, is_admin, created_at, disabled_at)
-                 VALUES ('legacy', 'hash-legacy', 0, '2026-01-01T00:00:00Z', NULL)",
-                [],
-            )
-            .unwrap();
-        }
-        // open 触发 v16：token_hash 搬 user_tokens 首行（label "migrated"）
-        let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-        {
-            let conn = s.inner.conn.lock().unwrap();
-            let v: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "版本推进到 v16");
-            let mut stmt = conn.prepare("PRAGMA table_info(users)").unwrap();
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            assert!(
-                !cols.contains(&"token_hash".to_string()),
-                "users 已无 token_hash 列"
-            );
-            assert!(cols.contains(&"username".to_string()), "其余列保留");
-        }
-        // 旧 token 照常认证（无感）+ label="migrated"
-        let u = s.find_user_by_token_hash("hash-legacy").unwrap().unwrap();
-        assert_eq!(u.username, "legacy");
-        assert!(!u.is_admin);
-        let toks = s.list_tokens("legacy").unwrap();
-        assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].label, "migrated");
-        // 升级后签发/吊销照常
-        let id = s.issue_token("legacy", "hash-new", "a", None).unwrap();
-        assert_eq!(s.revoke_token("legacy", id).unwrap(), 1);
-        assert!(s.find_user_by_token_hash("hash-legacy").unwrap().is_some());
-    }
-
     /// M50：user_tokens 自愈——`user_version=16` 已记账但表被 DROP → 重开
     /// info + 补建**空表**（令牌行不恢复——凭证数据自证不能，重发即恢复；
     /// users 行不动）；重放安全（users 已无 token_hash 列，守卫短路搬运）；
@@ -10854,85 +10289,6 @@ mod tests {
         assert!(s.find_user_by_token_hash("hash-r").unwrap().is_some());
     }
 
-    /// M54：v16→v17 迁移无感——手工构造 v16 形态库（v16 止迁移链 +
-    /// user_version=16 + 一枚令牌行）→ open 触发 v17 → 版本推进、
-    /// expires_at 列补上且**存量行恒 NULL**（旧 token 照常认证）；升级后
-    /// 带 TTL 签发照常。跨后端等价断言见 pg.rs `user_tokens_migration_
-    /// v16_to_v17_pg`。
-    #[test]
-    fn user_tokens_migration_v16_to_v17_transparent() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("lingtai.db");
-        {
-            register_sqlite_vec().unwrap();
-            let c = Connection::open(&db).unwrap();
-            c.pragma_update(None, "journal_mode", "WAL").unwrap();
-            c.pragma_update(None, "foreign_keys", "ON").unwrap();
-            let _: String = c
-                .query_row("SELECT vec_version()", [], |r| r.get(0))
-                .unwrap();
-            // v16 止的完整迁移链（与 open 同序逐版推进，读迁移面自取）
-            c.execute_batch(DDL).unwrap();
-            c.execute_batch(MIGRATE_V2).unwrap();
-            c.execute_batch(MIGRATE_V3).unwrap();
-            c.execute_batch(MIGRATE_V4).unwrap();
-            migrate_v5(&c, 2).unwrap();
-            c.execute_batch(MIGRATE_V6).unwrap();
-            c.execute_batch(MIGRATE_V7).unwrap();
-            c.execute_batch(MIGRATE_V8).unwrap();
-            migrate_v10(&c).unwrap();
-            c.execute_batch(MIGRATE_V11).unwrap();
-            c.execute_batch(MIGRATE_V12).unwrap();
-            c.execute_batch(MIGRATE_V13).unwrap();
-            c.execute_batch(MIGRATE_V14).unwrap();
-            c.execute_batch(MIGRATE_V15).unwrap();
-            migrate_v16(&c).unwrap();
-            c.pragma_update(None, "user_version", 16).unwrap();
-            // v16 形态数据：user_tokens 一行（无 expires_at 列）
-            c.execute(
-                "INSERT INTO users (username, is_admin, created_at, disabled_at)
-                 VALUES ('legacy', 0, '2026-01-01T00:00:00Z', NULL)",
-                [],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO user_tokens (username, token_hash, label, created_at)
-                 VALUES ('legacy', 'hash-legacy', 'migrated', '2026-01-01T00:00:00Z')",
-                [],
-            )
-            .unwrap();
-        }
-        // open 触发 v17：纯加列（存量行不动、NULL = 永久）
-        let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-        {
-            let conn = s.inner.conn.lock().unwrap();
-            let v: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "版本推进到 v17");
-            assert!(
-                column_exists(&conn, "user_tokens", "expires_at").unwrap(),
-                "v17 补 expires_at 列"
-            );
-        }
-        // 旧 token 迁移无感 + 存量行恒 NULL
-        let u = s.find_user_by_token_hash("hash-legacy").unwrap().unwrap();
-        assert_eq!(u.username, "legacy");
-        let toks = s.list_tokens("legacy").unwrap();
-        assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].label, "migrated");
-        assert_eq!(
-            toks[0].expires_at, None,
-            "存量行 expires_at 恒 NULL（永久）"
-        );
-        // 升级后带 TTL 签发照常
-        let exp = (chrono::Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        s.issue_token("legacy", "hash-ttl", "t", Some(&exp))
-            .unwrap();
-        assert!(s.find_user_by_token_hash("hash-ttl").unwrap().is_some());
-    }
-
     /// M54：v17 自愈——`user_version=17` 已记账但 expires_at 列被 DROP →
     /// 重开 info + 补列（重放安全）；**行数据不动**（旧 token 照常认证，
     /// 补列恒 NULL = 永久——与 v16 表自愈的「令牌行不恢复」不同面：本自愈
@@ -10959,83 +10315,6 @@ mod tests {
         let toks = s2.list_tokens("alice").unwrap();
         assert_eq!(toks.len(), 1);
         assert_eq!(toks[0].expires_at, None, "补列恒 NULL");
-    }
-
-    /// M57 Part A：v17→v18 迁移无感——手工构造 v17 形态库（v17 止迁移链 +
-    /// user_version=17 + 一枚实体行）→ open 触发 v18 → 版本推进、
-    /// entity_aliases 表补上；升级后三法照常（实体行不动，别名在空表上
-    /// 全新生长）。新库直建含表由全部 tmp_store 用例隐式锁定（open 即
-    /// 迁移到 SCHEMA_VERSION）。跨后端等价断言见 pg.rs
-    /// `entity_aliases_migration_v17_to_v18_pg`。
-    #[test]
-    fn entity_aliases_migration_v17_to_v18() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("lingtai.db");
-        {
-            register_sqlite_vec().unwrap();
-            let c = Connection::open(&db).unwrap();
-            c.pragma_update(None, "journal_mode", "WAL").unwrap();
-            c.pragma_update(None, "foreign_keys", "ON").unwrap();
-            let _: String = c
-                .query_row("SELECT vec_version()", [], |r| r.get(0))
-                .unwrap();
-            // v17 止的完整迁移链（与 open 同序逐版推进，读迁移面自取）
-            c.execute_batch(DDL).unwrap();
-            c.execute_batch(MIGRATE_V2).unwrap();
-            c.execute_batch(MIGRATE_V3).unwrap();
-            c.execute_batch(MIGRATE_V4).unwrap();
-            migrate_v5(&c, 2).unwrap();
-            c.execute_batch(MIGRATE_V6).unwrap();
-            c.execute_batch(MIGRATE_V7).unwrap();
-            c.execute_batch(MIGRATE_V8).unwrap();
-            migrate_v10(&c).unwrap();
-            c.execute_batch(MIGRATE_V11).unwrap();
-            c.execute_batch(MIGRATE_V12).unwrap();
-            c.execute_batch(MIGRATE_V13).unwrap();
-            c.execute_batch(MIGRATE_V14).unwrap();
-            c.execute_batch(MIGRATE_V15).unwrap();
-            migrate_v16(&c).unwrap();
-            migrate_v17(&c).unwrap();
-            c.pragma_update(None, "user_version", 17).unwrap();
-            // v17 形态数据：一枚实体行（无 entity_aliases 表）
-            c.execute(
-                "INSERT INTO entities (id, name, scope, type, created_at)
-                 VALUES ('01ENTITYLEGACY', 'postgresql', 'personal:hjx', NULL,
-                         '2026-01-01T00:00:00Z')",
-                [],
-            )
-            .unwrap();
-        }
-        // open 触发 v18：纯建表（实体行不动、别名空表起步）
-        let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-        {
-            let conn = s.inner.conn.lock().unwrap();
-            let v: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "版本推进到 v18");
-            assert!(
-                table_exists(&conn, "entity_aliases").unwrap(),
-                "v18 补 entity_aliases 表"
-            );
-        }
-        // 既有实体行无感 + 升级后三法照常
-        let all = s.entities_for("personal:hjx", None).unwrap();
-        assert_eq!(all.len(), 1, "实体行迁移不动");
-        assert_eq!(all[0].id, "01ENTITYLEGACY");
-        assert_eq!(
-            s.resolve_entity_alias("pg", "personal:hjx").unwrap(),
-            None,
-            "空别名表起步"
-        );
-        s.link_entity_alias("01ENTITYLEGACY", "PG", "personal:hjx", "dream.entity")
-            .unwrap();
-        assert_eq!(
-            s.resolve_entity_alias("pg", "personal:hjx")
-                .unwrap()
-                .unwrap(),
-            "01ENTITYLEGACY"
-        );
     }
 
     /// M57 Part A：v18 自愈——`user_version=18` 已记账但 entity_aliases 被
@@ -11203,73 +10482,6 @@ mod tests {
         assert!(s.delete_webhook(&w0.id).unwrap());
         assert!(!s.delete_webhook(&w0.id).unwrap(), "再删幂等 false");
         assert_eq!(s.list_webhooks().unwrap().len(), 1);
-    }
-
-    /// v18→v19 迁移：v18 库 open 建 webhooks 表；v19 已记账但表被 DROP →
-    /// 自愈补建空表（版本不重拨；沿 entity_aliases 迁移/自愈同房式）。
-    #[test]
-    fn webhooks_migration_v18_to_v19_and_self_heal() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("lingtai.db");
-        {
-            register_sqlite_vec().unwrap();
-            let c = Connection::open(&db).unwrap();
-            c.pragma_update(None, "journal_mode", "WAL").unwrap();
-            c.pragma_update(None, "foreign_keys", "ON").unwrap();
-            let _: String = c
-                .query_row("SELECT vec_version()", [], |r| r.get(0))
-                .unwrap();
-            // v18 止的完整迁移链（与 open 同序逐版推进）
-            c.execute_batch(DDL).unwrap();
-            c.execute_batch(MIGRATE_V2).unwrap();
-            c.execute_batch(MIGRATE_V3).unwrap();
-            c.execute_batch(MIGRATE_V4).unwrap();
-            migrate_v5(&c, 2).unwrap();
-            c.execute_batch(MIGRATE_V6).unwrap();
-            c.execute_batch(MIGRATE_V7).unwrap();
-            c.execute_batch(MIGRATE_V8).unwrap();
-            migrate_v10(&c).unwrap();
-            c.execute_batch(MIGRATE_V11).unwrap();
-            c.execute_batch(MIGRATE_V12).unwrap();
-            c.execute_batch(MIGRATE_V13).unwrap();
-            c.execute_batch(MIGRATE_V14).unwrap();
-            c.execute_batch(MIGRATE_V15).unwrap();
-            migrate_v16(&c).unwrap();
-            migrate_v17(&c).unwrap();
-            c.execute_batch(MIGRATE_V18).unwrap();
-            c.pragma_update(None, "user_version", 18).unwrap();
-        }
-        // open 触发 v19：纯建表（无订阅行起步）
-        let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-        {
-            let conn = s.inner.conn.lock().unwrap();
-            let v: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(v, SCHEMA_VERSION);
-            assert!(table_exists(&conn, "webhooks").unwrap(), "v19 建表");
-        }
-        assert!(s.list_webhooks().unwrap().is_empty(), "零回填");
-        // 自愈：v19 已记账 + DROP 后重开 → 补建空表、版本不重拨
-        {
-            let conn = s.inner.conn.lock().unwrap();
-            conn.execute_batch("DROP TABLE webhooks").unwrap();
-        }
-        let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
-        {
-            let conn = s2.inner.conn.lock().unwrap();
-            assert!(table_exists(&conn, "webhooks").unwrap(), "自愈补建订阅表");
-            let v: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
-        }
-        // 空表重建后 DAO 随即可用（订阅行不恢复——用户侧配置，重新创建即恢复）
-        let w = s2
-            .create_webhook("http://heal.example/h", "sec", &[])
-            .unwrap();
-        assert_eq!(s2.list_webhooks().unwrap().len(), 1);
-        assert!(s2.delete_webhook(&w.id).unwrap());
     }
 
     /// M13-TB：L0 输入窗口（sqlite 侧）——at 降序、limit 截断、零库空集
@@ -11793,6 +11005,43 @@ mod tests {
 
     // 以下测试覆盖 Step 3 明确要求、但六个基础测试未触达的行为。
 
+    /// 最低版本拒绝门（2026-12-02 迁移截断，与 [`open_rejects_future_schema_version`]
+    /// 对称）：0 < user_version < SCHEMA_VERSION 的历史中间态库拒绝打开
+    /// （含库版本与程序版本），绝不静默盖版本号。
+    #[test]
+    fn open_rejects_old_schema_version() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        {
+            let s = SqliteStore::open(f.path()).unwrap();
+            let c = s.inner.conn.lock().unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+                .unwrap();
+        }
+        let err = match SqliteStore::open(f.path()) {
+            Ok(_) => panic!(
+                "旧版本库（user_version={}）必须被拒绝门拦截",
+                SCHEMA_VERSION - 1
+            ),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("过旧"), "消息应说明版本过旧：{msg}");
+        assert!(
+            msg.contains(&format!("user_version={}", SCHEMA_VERSION - 1)),
+            "应含库版本：{msg}"
+        );
+        // 拒开后不得改写版本号
+        {
+            let c = SqliteStore::open(f.path()).err();
+            assert!(c.is_some(), "重复打开仍拒绝");
+            let conn = rusqlite::Connection::open(f.path()).unwrap();
+            let ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION - 1, "拒开后不得改写 user_version");
+        }
+    }
+
     #[test]
     fn open_rejects_future_schema_version() {
         // T-B3（T2-M1）前向降级守卫：user_version > SCHEMA_VERSION 的库由
@@ -12308,154 +11557,6 @@ mod tests {
         assert_eq!(s.memories_without_vector(10).unwrap(), vec![m3.id.clone()]);
         assert!(s.memories_without_vector(0).unwrap().is_empty());
         let _ = m3;
-    }
-
-    /// M3-3 v5 迁移：memory_vectors BLOB 行 → sqlite-vec vec0 表数据无损；
-    /// 维度不符行被弃（embed 回填兜底）；旧表删除；版本推进；幂等重开。
-    /// 末段验证既有表维度优先：缺省 dims（1024）打开旧库采用表内维度，
-    /// 读/回填路径不因缺省 dims 楔死（T4 配置接线前的升级兼容）。
-    #[test]
-    fn migration_v5_moves_blobs_to_vec0_lossless_and_idempotent() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        let mk_blob = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
-        // 构造 v4 旧库形：mem_vec 不存在、memory_vectors 存在（dim2 x2 + 混入 dim3 一行）
-        let (m1_id, m2_id, m3_id) = {
-            let s = SqliteStore::open_with_dims(f.path(), 2).unwrap();
-            let m1 = s.add_memory(&nm("迁移无损：连接池正文")).unwrap();
-            let m2 = s.add_memory(&nm("迁移无损：构建正文")).unwrap();
-            let m3 = s.add_memory(&nm("维度不符被弃：正文")).unwrap();
-            (m1.id, m2.id, m3.id)
-        };
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.execute_batch("DROP TABLE mem_vec;").unwrap();
-            c.execute_batch(
-                "CREATE TABLE memory_vectors (
-                   memory_id TEXT PRIMARY KEY REFERENCES memories(id),
-                   dim INTEGER NOT NULL,
-                   vec BLOB NOT NULL
-                 );",
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO memory_vectors VALUES (?1, 2, ?2)",
-                params![m1_id, mk_blob(&[0.99, 0.1])],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO memory_vectors VALUES (?1, 2, ?2)",
-                params![m2_id, mk_blob(&[0.1, 0.99])],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO memory_vectors VALUES (?1, 3, ?2)",
-                params![m3_id, mk_blob(&[0.1, 0.2, 0.3])],
-            )
-            .unwrap();
-            c.pragma_update(None, "user_version", 4).unwrap();
-        }
-
-        let s2 = SqliteStore::open_with_dims(f.path(), 2).unwrap();
-        // 数据无损：dim=2 两行进 vec0，值逐位相等
-        let all = s2.get_all_vectors().unwrap();
-        assert_eq!(all.len(), 2, "维度匹配的两行无损迁入");
-        for (id, dim, v) in &all {
-            assert_eq!(*dim, 2);
-            if id == &m1_id {
-                assert_eq!(v, &vec![0.99, 0.1]);
-            } else {
-                assert_eq!(id, &m2_id);
-                assert_eq!(v, &vec![0.1, 0.99]);
-            }
-        }
-        // 维度不符行被弃（vec0 表固定维度装不下）→ 该记忆回到缺向量扫描，
-        // 由 embed 回填兜底（向量缓存教义）
-        assert_eq!(
-            s2.memories_without_vector(10).unwrap(),
-            vec![m3_id.clone()],
-            "维度不符行被弃后应出现在回填扫描"
-        );
-        {
-            let c = s2.inner.conn.lock().unwrap();
-            let legacy: i64 = c
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_vectors'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                legacy, 0,
-                "旧 memory_vectors 表应被删除（取迁移后删表裁定）"
-            );
-            let version: i64 = c
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(version, SCHEMA_VERSION, "迁移链一路推进到当前版本");
-            let ddl: String = c
-                .query_row(
-                    "SELECT sql FROM sqlite_master WHERE name='mem_vec'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert!(
-                ddl.contains("float[2]") && ddl.contains("distance_metric=cosine"),
-                "vec0 表形态：{ddl}"
-            );
-        }
-
-        // 幂等（崩溃重跑两形态）：
-        // a) 旧表已删、版本回拨 → 重跑空转，数据不重不丢
-        drop(s2);
-        Connection::open(f.path())
-            .unwrap()
-            .pragma_update(None, "user_version", 4)
-            .unwrap();
-        let s3 = SqliteStore::open_with_dims(f.path(), 2).unwrap();
-        assert_eq!(s3.get_all_vectors().unwrap().len(), 2, "重跑不得重复/丢失");
-        // b) 迁移中途崩溃：部分行已搬、旧表还在、版本未推进 → NOT EXISTS
-        //    守卫只补缺失行，旧表随后删除
-        drop(s3);
-        {
-            let c = Connection::open(f.path()).unwrap();
-            c.pragma_update(None, "user_version", 4).unwrap();
-            c.execute_batch(
-                "CREATE TABLE memory_vectors (
-                   memory_id TEXT PRIMARY KEY REFERENCES memories(id),
-                   dim INTEGER NOT NULL,
-                   vec BLOB NOT NULL
-                 );",
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO memory_vectors VALUES (?1, 2, ?2)",
-                params![m3_id, mk_blob(&[0.4, 0.6])],
-            )
-            .unwrap();
-        }
-        let s4 = SqliteStore::open_with_dims(f.path(), 2).unwrap();
-        let all = s4.get_all_vectors().unwrap();
-        assert_eq!(all.len(), 3, "只补缺失行，已迁行不重复");
-        assert!(
-            all.iter()
-                .any(|(id, _, v)| id == &m3_id && v == &vec![0.4, 0.6])
-        );
-
-        // 既有表维度优先：缺省 dims（1024）打开同一库 → 采用表内维度 2，
-        // 读路径与回填写入照常（升级库不被缺省 dims 楔死）
-        drop(s4);
-        let s5 = SqliteStore::open(f.path()).unwrap();
-        assert_eq!(s5.get_all_vectors().unwrap().len(), 3);
-        let m5 = s5.add_memory(&nm("缺省打开后的新记忆")).unwrap();
-        s5.upsert_vector(&m5.id, 2, &[0.5, 0.5]).unwrap();
-        assert_eq!(s5.get_all_vectors().unwrap().len(), 4);
-        // 表内维度 2 已是事实源：1024 维写入仍明确报错（R-M3-6）
-        let big = vec![0.1f32; 1024];
-        assert!(
-            s5.upsert_vector(&m5.id, 1024, &big).is_err(),
-            "与表内维度不符的写入必须报错"
-        );
     }
 
     /// M4-A1（M3 终审 Minor-1）向量表自愈：README「换模型重建向量表」路径

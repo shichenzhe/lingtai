@@ -198,12 +198,6 @@ const MIGRATE_V1: &[&str] = &[
       trigger_at TIMESTAMPTZ,
       fired_at TIMESTAMPTZ
     )",
-    "CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories (id) \
-     WHERE expires_at IS NOT NULL",
-    // M96（v26，与 MIGRATE_V26 同语句）：新建库在 v1 即持全形（v26 步
-    // 幂等空转）；index 只索引挂账未触发行（到期触发扫描面）
-    "CREATE INDEX IF NOT EXISTS idx_memories_due ON memories (trigger_at) \
-     WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
     "CREATE TABLE IF NOT EXISTS memory_versions (
       id BIGSERIAL PRIMARY KEY,
       memory_id TEXT NOT NULL REFERENCES memories(id),
@@ -219,7 +213,9 @@ const MIGRATE_V1: &[&str] = &[
       agent TEXT,
       content TEXT NOT NULL,
       at TIMESTAMPTZ NOT NULL,
-      purged_at TIMESTAMPTZ
+      owner TEXT NOT NULL DEFAULT 'default',
+      purged_at TIMESTAMPTZ,
+      untrusted BOOLEAN NOT NULL DEFAULT FALSE
     )",
     "CREATE TABLE IF NOT EXISTS events (
       id TEXT PRIMARY KEY,
@@ -227,16 +223,6 @@ const MIGRATE_V1: &[&str] = &[
       payload JSONB,
       at TIMESTAMPTZ NOT NULL
     )",
-];
-
-/// v2（清偿 M1 FR-2，与 SQLite MIGRATE_V2 语义等价）：transcripts 按
-/// (machine, session_id) 去重（保留 id 最大 = 最新一行）+ 唯一索引。
-const MIGRATE_V2: &[&str] = &[
-    "DELETE FROM transcripts WHERE id NOT IN (
-      SELECT MAX(id) FROM transcripts GROUP BY machine, session_id
-    )",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_machine_session
-      ON transcripts(machine, session_id)",
 ];
 
 /// v3（M2-4）：dream 离线固化的键值水位表。
@@ -307,6 +293,20 @@ const MIGRATE_V8: &str = "CREATE TABLE IF NOT EXISTS users (
       disabled_at  TEXT
     )";
 
+/// users 终态建表（2026-12-02 迁移截断）：基线直接建 v16 后形态——token
+/// 身份在 user_tokens（MIGRATE_V16_DDL），users 本体**无 token_hash 列**
+/// （v16 搬运后的终点）。与 [`MIGRATE_V8`]（v15 历史形态，v16 专段的前置
+/// 重放依赖其带 token_hash）分立，防基线建出 v15 形态触发 v16 专段搬运
+/// （语义虽收敛但记账混入 16/17 历史行）。
+const USERS_TABLE_FINAL: &str = "CREATE TABLE IF NOT EXISTS users (
+      username     TEXT PRIMARY KEY,
+      is_admin     BOOLEAN NOT NULL,
+      display_name TEXT,
+      email        TEXT,
+      created_at   TEXT NOT NULL,
+      disabled_at  TEXT
+    )";
+
 /// v9（M16，spec §12.12-3，PG 专属）：pg_search BM25 索引——memories
 /// 数据与全文索引同库。分词 **pdb.jieba 缺省配置**（R-M16-5：search_mode
 /// 开=复合词+子词并留、无 chinese_convert——保字节忠实，与 tantivy 侧
@@ -330,11 +330,11 @@ fn migrate_v9_sqls(bm25: Bm25Backend) -> Vec<String> {
 
 /// v10（M18，spec §12.14，与 SQLite `migrate_v10` 语义等价）：transcripts
 /// 加 `owner TEXT NOT NULL DEFAULT 'default'`——PG 11+ 的 ADD COLUMN 带
-/// DEFAULT 即元数据级回填存量行（裁定：单语句，无需 UPDATE）。列步非
-/// 幂等（列在场即报错），由版本账守卫（迁移链整跑）或列探针守卫
-/// （自愈重放，见 [`migrate`]）保证只在对的态上执行。
+/// DEFAULT 即元数据级回填存量行（裁定：单语句，无需 UPDATE）。2026-12-02
+/// 迁移截断起改幂等（`IF NOT EXISTS`）：历史版本链废除后本语句入新库
+/// 基线的列归一段（旧形态表收敛），列探针守卫的自愈重放同句共用。
 const MIGRATE_V10_COLUMN: &str =
-    "ALTER TABLE transcripts ADD COLUMN owner TEXT NOT NULL DEFAULT 'default'";
+    "ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT 'default'";
 
 /// v10 索引步（幂等，迁移链与自愈重放共用）：**唯一索引换代**——v2 的
 /// `idx_transcripts_machine_session (machine, session_id)` 换为
@@ -491,7 +491,8 @@ const MIGRATE_V16_DDL: &[&str] = &[
       username   TEXT NOT NULL REFERENCES users(username),
       token_hash TEXT NOT NULL UNIQUE,
       label      TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      expires_at TEXT
     )",
     "CREATE INDEX IF NOT EXISTS idx_user_tokens_username ON user_tokens(username)",
 ];
@@ -621,10 +622,9 @@ const MIGRATE_V21: &[&str] = &[
 /// CHECK 兜库级；时间列 TIMESTAMPTZ 沿 handoffs 同款，与 SQLite TEXT
 /// 同号同义）。幂等（`IF NOT EXISTS`；列步由版本账守卫，自愈探针重放
 /// 见 [`migrate`]）。
-const MIGRATE_V22: &[&str] = &[
-    "ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS untrusted \
-     BOOLEAN NOT NULL DEFAULT FALSE",
-    "CREATE TABLE IF NOT EXISTS conflicts (
+const MIGRATE_V22_COLUMN: &str = "ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS untrusted \
+     BOOLEAN NOT NULL DEFAULT FALSE";
+const MIGRATE_V22_CONFLICTS: &str = "CREATE TABLE IF NOT EXISTS conflicts (
       id          TEXT PRIMARY KEY,
       owner       TEXT NOT NULL,
       kind        TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
@@ -636,8 +636,7 @@ const MIGRATE_V22: &[&str] = &[
       resolved_by TEXT,
       resolved_at TIMESTAMPTZ,
       created_at  TIMESTAMPTZ NOT NULL
-    )",
-];
+    )";
 
 /// v23（M91，spec 2026-11-29 §1.1，与 SQLite `migrate_v23` 语义等价）：
 /// transcripts 段向量表（`transcript_id` 主键 **FK transcripts ON DELETE
@@ -749,48 +748,82 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
 /// 执行；v17 语句幂等但同样走链后专段（探针自愈面统一，[`MIGRATE_V17`]）
 /// ——两者同持「每版一事务 + 记账」纪律。v18（M57）entity_aliases
 /// ——与 SQLite 同号同构（纯建表无数据步，回链式登记）。
+/// 新库基线（2026-12-02 用户裁定「未发版迁移截断」重写）：历史 27 步
+/// 版本链（v2-v26）废除，新库 = **单步全量基线** + 记账直接落
+/// [`SCHEMA_VERSION`]；旧版本库（0 < current < SCHEMA_VERSION）由
+/// [`migrate`] 的最低版本拒绝门拦截（SQLite 侧同款）。
+///
+/// 基线的组装纪律：各历史版本语句集本就按「最终形态」维护（MIGRATE_V1
+/// 含 v20/v21/v26 的列与索引、MIGRATE_V8 含 v25 档案列），基线按依赖序
+/// 收全部**建表/建索引**语句（全部 IF NOT EXISTS 幂等）；**不入基线**：
+/// ① 数据搬运步（v2 transcripts 去重、v16 token 搬家——新库无旧数据
+/// 可搬）；② 换代中间态（v10 旧索引 DROP——新名直建）；③ 纯加列步
+/// （v10 owner / v17 expires_at / v20 purged_at / v22 untrusted /
+/// v25 / v26——列已并入对应表的建表全形：transcripts（v1）、user_tokens
+/// （v16 DDL）、memories（v1）、users（v8））。被自愈段引用的加列语句
+/// 常量保留（服务现役库的 DROP COLUMN 残态运维场景，M10-TA4 教义）。
 fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
-    let collect = |stmts: &[&str]| stmts.iter().map(|s| (*s).to_string()).collect();
-    // v10 = 列步 + 索引步（常量拆分供自愈按列探针裁剪复用，同版整跑）
-    let v10 = [MIGRATE_V10_COLUMN.to_string()]
-        .into_iter()
-        .chain(MIGRATE_V10_INDEXES.iter().map(|s| (*s).to_string()))
-        .collect();
-    vec![
-        (1, collect(MIGRATE_V1)),
-        (2, collect(MIGRATE_V2)),
-        (3, collect(MIGRATE_V3)),
-        (4, vec![migrate_v4_sql(dims)]),
-        (5, migrate_v5_sqls(dims)),
-        (6, vec![MIGRATE_V6.to_string()]),
-        (7, vec![MIGRATE_V7.to_string()]),
-        (8, vec![MIGRATE_V8.to_string()]),
-        (9, migrate_v9_sqls(bm25)),
-        (10, v10),
-        (11, collect(MIGRATE_V11)),
-        (12, collect(MIGRATE_V12)),
-        (13, collect(MIGRATE_V13)),
-        (14, collect(MIGRATE_V14)),
-        (15, collect(MIGRATE_V15)),
-        (18, collect(MIGRATE_V18)),
-        (19, collect(MIGRATE_V19)),
-        (20, vec![MIGRATE_V20_COLUMN.to_string()]),
-        (21, MIGRATE_V21.iter().map(|s| (*s).to_string()).collect()),
-        (22, MIGRATE_V22.iter().map(|s| (*s).to_string()).collect()),
-        (23, migrate_v23_sqls(dims)),
-        (24, migrate_v24_sqls(bm25)),
-        // Web UI 用户档案面（2026-12-01）：users 两列。ADD COLUMN IF NOT
-        // EXISTS 天然幂等（v17 同款——迁移链步与自愈重放同语句）；
-        // 与 bm25 模式无关（恒执行）。
-        (
-            25,
-            vec![
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT".to_string(),
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT".to_string(),
-            ],
-        ),
-        (26, MIGRATE_V26.iter().map(|s| (*s).to_string()).collect()),
-    ]
+    let collect =
+        |stmts: &[&str]| -> Vec<String> { stmts.iter().map(|s| (*s).to_string()).collect() };
+    let mut baseline: Vec<String> = Vec::new();
+    // —— 表（依赖序：FK 目标先建）——
+    baseline.extend(collect(MIGRATE_V1)); // memories/versions/transcripts/events 全形（含 v10/v20/v21/v22/v26 列 + 换代索引）
+    baseline.extend(collect(MIGRATE_V3)); // dream_state
+    baseline.push(migrate_v4_sql(dims)); // memory_vectors（dims 参数化）
+    baseline.push(MIGRATE_V6.to_string()); // scope_acl
+    baseline.push(MIGRATE_V7.to_string()); // gen_cache
+    baseline.push(USERS_TABLE_FINAL.to_string()); // users 终态（v16 后形态，含 v25 档案列）
+    baseline.extend(collect(MIGRATE_V11)); // memory_edges + idx_dst
+    baseline.extend(collect(MIGRATE_V12)); // project_team
+    baseline.extend(collect(MIGRATE_V13)); // handoffs + 双索引
+    baseline.extend(collect(MIGRATE_V14)); // entities + entity_relations + idx
+    baseline.extend(collect(MIGRATE_V15)); // team_members + idx + scope_meta
+    baseline.extend(collect(MIGRATE_V16_DDL)); // user_tokens 全形（含 v17 expires_at）
+    baseline.extend(collect(MIGRATE_V18)); // entity_aliases
+    baseline.extend(collect(MIGRATE_V19)); // webhooks
+    baseline.push(MIGRATE_V22_CONFLICTS.to_string()); // conflicts（v22 建表部分）
+    baseline.extend(migrate_v23_sqls(dims)); // transcript_vectors + hnsw（dims≤2000）
+    // —— 模式/维度条件索引 ——
+    baseline.extend(migrate_v5_sqls(dims)); // mem_vec HNSW（dims≤2000）
+    baseline.extend(migrate_v9_sqls(bm25)); // memories bm25（仅 pg_search）
+    baseline.extend(migrate_v24_sqls(bm25)); // transcripts bm25（仅 pg_search）
+    // —— 列归一段（旧形态表收敛）——`CREATE TABLE IF NOT EXISTS` 对已在
+    // 场的旧形态表整表 skip（列不补），后续索引/查询引用其列即炸；本段
+    // 用全幂等 `ADD COLUMN IF NOT EXISTS` 把任何历史中间态收敛到全形
+    // （新库空转；自愈类测试构造的 drop 列残态重连即补齐——旧版本链
+    // 「任意中间态收敛」性质的基线版）。
+    baseline.push(MIGRATE_V10_COLUMN.to_string()); // transcripts.owner
+    baseline.push(MIGRATE_V17.to_string()); // user_tokens.expires_at
+    baseline.push(MIGRATE_V20_COLUMN.to_string()); // transcripts.purged_at
+    baseline.extend(collect(MIGRATE_V21)); // memories.expires_at + idx_ttl
+    baseline.push(MIGRATE_V22_COLUMN.to_string()); // transcripts.untrusted
+    baseline.push("ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT".to_string());
+    baseline.push("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT".to_string());
+    baseline.extend(collect(MIGRATE_V26)); // memories.trigger_at/fired_at + idx_due
+    // —— 索引段（列归一之后——索引引用的列此时必在：旧形态表先补列
+    // 再建索引；v1 内不置任何索引，全部索引集中于此，旧版本链的
+    // MIGRATE_V10_INDEXES 换代终态两条 + v1 原两条 memories 部分索引）。
+    baseline.push(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_transcripts_owner_machine_session \
+      ON transcripts(owner, machine, session_id)"
+            .to_string(),
+    );
+    baseline.push(
+        "CREATE INDEX IF NOT EXISTS idx_transcripts_owner_at \
+      ON transcripts(owner, at DESC)"
+            .to_string(),
+    );
+    baseline.push(
+        "CREATE INDEX IF NOT EXISTS idx_memories_ttl ON memories (id) \
+     WHERE expires_at IS NOT NULL"
+            .to_string(),
+    );
+    baseline.push(
+        "CREATE INDEX IF NOT EXISTS idx_memories_due ON memories (trigger_at) \
+     WHERE trigger_at IS NOT NULL AND fired_at IS NULL"
+            .to_string(),
+    );
+    vec![(SCHEMA_VERSION, baseline)]
 }
 
 /// PG 底账（[`StoreBackend`] 实现）。`connect` 即迁移（extension 预检 +
@@ -1177,7 +1210,7 @@ impl PgStore {
             "TRUNCATE memories, memory_versions, transcripts, events, dream_state, \
              memory_vectors, scope_acl, gen_cache, users, memory_edges, project_team, \
              handoffs, entities, entity_relations, team_members, scope_meta, user_tokens, \
-             entity_aliases, conflicts, transcript_vectors RESTART IDENTITY CASCADE",
+             entity_aliases, conflicts, transcript_vectors, webhooks RESTART IDENTITY CASCADE",
         )
         .execute(&self.pool)
         .await
@@ -1525,6 +1558,18 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
              请升级程序后再连接该库"
         );
     }
+    // 最低版本拒绝门（2026-12-02 用户裁定「未发版迁移截断」）：历史版本
+    // 链（v2-v26）已废除为单步全量基线，0 < current < SCHEMA_VERSION 的
+    // 旧库不再支持升级——与上方前向守卫对称，两方向都明确报错、绝不
+    // 静默回写版本账（项目未发过版本，无外部存量库兼容义务）
+    if current > 0 && current < SCHEMA_VERSION {
+        anyhow::bail!(
+            "库 schema 版本过旧（schema_migrations 最大版本={current}，\
+             本程序支持 v{SCHEMA_VERSION}）：历史迁移链已于未发版期废除\
+             （2026-12-02），不再支持旧库升级；请重建库，或换用保留旧链的\
+             历史版本程序迁移后再升级"
+        );
+    }
     for (version, stmts) in migration_steps(dims, bm25) {
         if current >= version {
             continue;
@@ -1596,11 +1641,11 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         } else {
             None
         };
-        if current < 16
-            || tokens_missing.is_none()
-            || users_present.is_none()
-            || users_v15_shape.is_some()
-        {
+        // 2026-12-02 迁移截断：去掉「正向链步」触发（current < 16——历史
+        // 版本链已废，且 current 是基线循环前的快照，新库基线套用后恒 0
+        // 会误触发），只留结构探针（token 面残态自愈——表缺失 / users
+        // v15 形态〔token_hash 在场〕）。
+        if tokens_missing.is_none() || users_present.is_none() || users_v15_shape.is_some() {
             if current >= 16 {
                 tracing::info!(
                     "user_tokens 表缺失或 users 带 token_hash 列（schema_migrations \
@@ -1615,13 +1660,8 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                     .await
                     .context("apply migration v16 (user_tokens)")?;
             }
-            sqlx::query(
-                "INSERT INTO schema_migrations (version) VALUES (16) \
-                 ON CONFLICT (version) DO NOTHING",
-            )
-            .execute(&mut *tx)
-            .await
-            .context("record migration v16")?;
+            // 2026-12-02 迁移截断：自愈不再记账（版本账只反映基线单行
+            // SCHEMA_VERSION；自愈是纯结构修复的运维面，与迁移历史解耦）
             tx.commit().await.context("commit migration v16")?;
         }
     }
@@ -1647,7 +1687,9 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         .map(|r| r.try_get(0))
         .transpose()
         .context("check user_tokens.expires_at presence (v17)")?;
-        if current < 17 || expires_missing.is_none() {
+        // 2026-12-02 迁移截断：同 v16 段——去掉 current < 17 正向链步触发
+        //（快照值在新库基线套用后恒 0 会误触发），只留列探针自愈。
+        if expires_missing.is_none() {
             if current >= 17 {
                 tracing::info!(
                     "user_tokens.expires_at 列缺失（schema_migrations 已记 v17）：\
@@ -1659,13 +1701,8 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .execute(&mut *tx)
                 .await
                 .context("apply migration v17 (user_tokens.expires_at)")?;
-            sqlx::query(
-                "INSERT INTO schema_migrations (version) VALUES (17) \
-                 ON CONFLICT (version) DO NOTHING",
-            )
-            .execute(&mut *tx)
-            .await
-            .context("record migration v17")?;
+            // 2026-12-02 迁移截断：自愈不再记账（同 v16 段——版本账只反映
+            // 基线，自愈是纯结构修复）
             tx.commit().await.context("commit migration v17")?;
         }
     }
@@ -1694,16 +1731,15 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .begin()
                 .await
                 .context("begin tx for self-heal recreate memory_vectors")?;
-            for (version, stmts) in migration_steps(dims, bm25)
-                .into_iter()
-                .filter(|(v, _)| (4..=5).contains(v))
-            {
-                for stmt in &stmts {
-                    sqlx::query(stmt)
-                        .execute(&mut *tx)
-                        .await
-                        .with_context(|| format!("self-heal recreate memory_vectors v{version}"))?;
-                }
+            // 2026-12-02 迁移截断：migration_steps 已并为单步基线（无 v4/v5
+            // 表项可过滤），此处直接调语句函数（原 v4/v5 步骤的 DDL）
+            let mut v45 = vec![migrate_v4_sql(dims)];
+            v45.extend(migrate_v5_sqls(dims));
+            for stmt in &v45 {
+                sqlx::query(stmt)
+                    .execute(&mut *tx)
+                    .await
+                    .context("self-heal recreate memory_vectors (v4/v5 DDL)")?;
             }
             tx.commit()
                 .await
@@ -2142,7 +2178,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                 .begin()
                 .await
                 .context("begin tx for self-heal v22 (transcripts.untrusted + conflicts)")?;
-            for stmt in MIGRATE_V22 {
+            for stmt in [MIGRATE_V22_COLUMN, MIGRATE_V22_CONFLICTS] {
                 sqlx::query(stmt)
                     .execute(&mut *tx)
                     .await
@@ -12935,221 +12971,6 @@ mod dual_tests {
         }
     }
 
-    /// v15→v16 迁移无感（PG 臂，`LINGTAI_TEST_PG_DSN` 门控）：把共享测试库
-    /// 手术回 v15 形态（补回 users.token_hash 可空列、DROP user_tokens、
-    /// 抹掉版本账 16 行——正向链重入安全）后插 legacy 行，
-    /// `PgStore::connect` 触发 v16 → 旧 token 照常认证（label="migrated"）；
-    /// users.token_hash 列已删（pg_attribute 断言）；升级后签发/吊销照常；
-    /// 收尾级联删 legacy 行不污染后续用例。
-    #[tokio::test]
-    async fn user_tokens_migration_v15_to_v16_pg() {
-        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，user_tokens v16 迁移 PG 用例跳过");
-            return;
-        };
-        let _g = PG_GUARD.lock().await;
-        // 手术连接（不取 M20 守卫——只做 DDL 手术；与正式 connect 串行于
-        // PG_GUARD 之下，无并发面）
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&dsn)
-            .await
-            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
-        // ① 回 v15 结构：user_tokens 可不存在（首次跑）/ 在场（重跑），
-        // 版本账抹 16 后由正向链重放
-        sqlx::query("DROP TABLE IF EXISTS user_tokens")
-            .execute(&pool)
-            .await
-            .expect("drop user_tokens for v15 shape");
-        let has_token_hash: Option<String> = sqlx::query(
-            "SELECT attname FROM pg_attribute \
-             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
-               AND attnum > 0 AND NOT attisdropped",
-        )
-        .fetch_optional(&pool)
-        .await
-        .expect("check users.token_hash presence")
-        .map(|r| r.try_get(0))
-        .transpose()
-        .expect("check users.token_hash presence");
-        if has_token_hash.is_none() {
-            sqlx::query("ALTER TABLE users ADD COLUMN token_hash TEXT")
-                .execute(&pool)
-                .await
-                .expect("re-add users.token_hash for v15 shape");
-        }
-        sqlx::query("DELETE FROM schema_migrations WHERE version >= 16")
-            .execute(&pool)
-            .await
-            .expect("roll back schema_migrations to v15");
-        // ② v15 形态数据：单 token_hash 列的一行（重跑先清残留）
-        sqlx::query("DELETE FROM users WHERE username = 'legacy'")
-            .execute(&pool)
-            .await
-            .expect("clean legacy row from previous run");
-        sqlx::query(
-            "INSERT INTO users (username, token_hash, is_admin, created_at, disabled_at)
-             VALUES ('legacy', 'hash-legacy', false, '2026-01-01T00:00:00Z', NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert v15-shape legacy user");
-        pool.close().await;
-
-        // ③ connect 触发 v16（版本账 15 → 正向链推进 16：DDL + 搬运 + 去列）
-        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-            .await
-            .expect("connect 应推进 v16 迁移");
-        let u = store
-            .find_user_by_token_hash("hash-legacy")
-            .await
-            .unwrap()
-            .expect("旧 token 迁移后照常认证（无感）");
-        assert_eq!(u.username, "legacy");
-        assert!(!u.is_admin);
-        let toks = store.list_tokens("legacy").await.unwrap();
-        assert_eq!(toks.len(), 1, "单列搬为首行");
-        assert_eq!(toks[0].label, "migrated", "迁移行 label 固定形态");
-        // users.token_hash 列已删（pg_attribute 断言——PRAGMA table_info 的
-        // PG 对应面）
-        let gone: Option<String> = sqlx::query(
-            "SELECT attname FROM pg_attribute \
-             WHERE attrelid = 'users'::regclass AND attname = 'token_hash' \
-               AND attnum > 0 AND NOT attisdropped",
-        )
-        .fetch_optional(&store.pool)
-        .await
-        .expect("check users.token_hash dropped")
-        .map(|r| r.try_get(0))
-        .transpose()
-        .expect("check users.token_hash dropped");
-        assert!(gone.is_none(), "users 已无 token_hash 列");
-        // 升级后签发/吊销照常
-        let id = store
-            .issue_token("legacy", "hash-new", "a", None)
-            .await
-            .unwrap();
-        assert_eq!(store.revoke_token("legacy", id).await.unwrap(), 1);
-        assert!(
-            store
-                .find_user_by_token_hash("hash-legacy")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        // 收尾：清 legacy 行（令牌行级联同删），不污染后续用例
-        assert_eq!(
-            store.delete_user_cascade("legacy").await.unwrap(),
-            1,
-            "收尾清理 legacy"
-        );
-    }
-
-    /// v16→v17 迁移无感（PG 臂，`LINGTAI_TEST_PG_DSN` 门控）：手术回 v16
-    /// 形态（DROP expires_at 列、抹掉版本账 17 行——链后专段重入安全）+
-    /// legacy 令牌行 → `PgStore::connect` 触发 v17 → 旧 token 照常认证、
-    /// 存量行 expires_at 恒 NULL（永久）；升级后带 TTL 签发/过期过滤照常；
-    /// 收尾级联删 legacy 行不污染后续用例。
-    #[tokio::test]
-    async fn user_tokens_migration_v16_to_v17_pg() {
-        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，user_tokens v17 迁移 PG 用例跳过");
-            return;
-        };
-        let _g = PG_GUARD.lock().await;
-        // 手术连接（不取 M20 守卫——只做 DDL 手术；与正式 connect 串行于
-        // PG_GUARD 之下，无并发面）
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&dsn)
-            .await
-            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
-        // ① 回 v16 结构：expires_at 可在场/缺席（首跑/重跑），版本账抹 17
-        // 后由链后专段重放；user_tokens 表本身由前置测试形态保证在场
-        //（harness/迁移用例共用同一测试库）
-        sqlx::query("ALTER TABLE user_tokens DROP COLUMN IF EXISTS expires_at")
-            .execute(&pool)
-            .await
-            .expect("drop expires_at for v16 shape");
-        sqlx::query("DELETE FROM schema_migrations WHERE version >= 17")
-            .execute(&pool)
-            .await
-            .expect("roll back schema_migrations to v16");
-        // ② v16 形态数据：无 expires_at 列的令牌行（重跑先清残留）
-        sqlx::query("DELETE FROM users WHERE username = 'legacy'")
-            .execute(&pool)
-            .await
-            .expect("clean legacy row from previous run");
-        sqlx::query(
-            "INSERT INTO users (username, is_admin, created_at, disabled_at)
-             VALUES ('legacy', false, '2026-01-01T00:00:00Z', NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert legacy user");
-        sqlx::query(
-            "INSERT INTO user_tokens (username, token_hash, label, created_at)
-             VALUES ('legacy', 'hash-legacy', 'migrated', '2026-01-01T00:00:00Z')",
-        )
-        .execute(&pool)
-        .await
-        .expect("insert v16-shape legacy token");
-        pool.close().await;
-
-        // ③ connect 触发 v17（版本账 16 → 链后专段推进 17：补列 + 记账）
-        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-            .await
-            .expect("connect 应推进 v17 迁移");
-        let u = store
-            .find_user_by_token_hash("hash-legacy")
-            .await
-            .unwrap()
-            .expect("旧 token 迁移后照常认证（无感）");
-        assert_eq!(u.username, "legacy");
-        let toks = store.list_tokens("legacy").await.unwrap();
-        assert_eq!(toks.len(), 1);
-        assert_eq!(toks[0].label, "migrated");
-        assert_eq!(
-            toks[0].expires_at, None,
-            "存量行 expires_at 恒 NULL（永久）"
-        );
-        // 升级后带 TTL 签发/过期过滤照常
-        let exp = (Utc::now() + chrono::Duration::hours(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        let past = (Utc::now() - chrono::Duration::seconds(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        store
-            .issue_token("legacy", "hash-ttl", "t", Some(&exp))
-            .await
-            .unwrap();
-        store
-            .issue_token("legacy", "hash-dead", "d", Some(&past))
-            .await
-            .unwrap();
-        assert!(
-            store
-                .find_user_by_token_hash("hash-ttl")
-                .await
-                .unwrap()
-                .is_some(),
-            "升级后 TTL 签发照常（未到期）"
-        );
-        assert!(
-            store
-                .find_user_by_token_hash("hash-dead")
-                .await
-                .unwrap()
-                .is_none(),
-            "升级后过期过滤照常"
-        );
-        // 收尾：清 legacy 行（令牌行级联同删）
-        assert_eq!(
-            store.delete_user_cascade("legacy").await.unwrap(),
-            1,
-            "收尾清理 legacy"
-        );
-    }
-
     // ---- M21（spec §12.17）：memory_edges 三法双后端等价（迁移 v11 +
     // 递归 CTE；canonical 纯函数表测在 backend.rs） ----
 
@@ -14207,87 +14028,6 @@ mod dual_tests {
         }
     }
 
-    /// M57 Part A ② PG 迁移面（sqlite 侧见 `entity_aliases_migration_v17_
-    /// to_v18`）：回 v17 形态（版本账抹 18 + DROP 表）→ connect 链式推进
-    /// v18 → schema_migrations 记 18、entity_aliases 在场、三法照常；
-    /// `UNIQUE(scope, alias)` 库级兜底（绕过 DAO 直插重复 → 约束错，
-    /// sqlite 侧 `entity_aliases_unique_constraint_db_backstop` 镜像）。
-    #[tokio::test]
-    async fn entity_aliases_migration_v17_to_v18_pg() {
-        let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，entity_aliases v18 迁移 PG 用例跳过");
-            return;
-        };
-        let _g = PG_GUARD.lock().await;
-        // 手术连接（不取 M20 守卫——只做 DDL 手术；与正式 connect 串行于
-        // PG_GUARD 之下，无并发面）
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&dsn)
-            .await
-            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
-        // ① 回 v17 结构：表可在场/缺席（首跑/重跑），版本账抹 18 后由链重放
-        sqlx::query("DROP TABLE IF EXISTS entity_aliases")
-            .execute(&pool)
-            .await
-            .expect("drop entity_aliases for v17 shape");
-        sqlx::query("DELETE FROM schema_migrations WHERE version >= 18")
-            .execute(&pool)
-            .await
-            .expect("roll back schema_migrations to v17");
-        pool.close().await;
-
-        // ② connect 触发 v18（版本账 17 → 链式推进 18：建表 + 记账）
-        let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-            .await
-            .expect("connect 应推进 v18 迁移");
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 18")
-                .fetch_one(&store.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "schema_migrations 应记 v18");
-        let present: Option<String> = sqlx::query("SELECT to_regclass('entity_aliases')::text")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap()
-            .try_get(0)
-            .unwrap();
-        assert!(present.is_some(), "entity_aliases 表应在场");
-
-        // ③ 升级后三法照常 + UNIQUE(scope, alias) 库级兜底（直插重复 → 约束错）
-        let e = store
-            .upsert_entity("PostgreSQL", "personal:hjx", None)
-            .await
-            .unwrap();
-        store
-            .link_entity_alias(&e, "pg", "personal:hjx", "dream.entity")
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .resolve_entity_alias("PG", "personal:hjx")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(e.as_str()),
-            "大小写入参归一命中（升级后照常）"
-        );
-        let dup = sqlx::query(
-            "INSERT INTO entity_aliases (id, canonical_id, alias, source, scope, created_at)
-             VALUES ('01DUPLICATE', $1, 'pg', 'raw-insert', 'personal:hjx', now())",
-        )
-        .bind(&e)
-        .execute(&store.pool)
-        .await;
-        assert!(
-            dup.is_err(),
-            "直插重复 (scope, alias) 应撞 UNIQUE 约束（PG）"
-        );
-    }
-
     /// M64 PG 面镜像（sqlite 侧见 sqlite.rs `webhooks_crud_and_cursor_
     /// semantics`）：CRUD 六法 + 游标/增量读语义逐断言等价——create 游标
     /// 初值 = 当时最大 event id、list id 升序含 disabled、update 部分字段、
@@ -14406,50 +14146,20 @@ mod dual_tests {
         assert_eq!(store.list_webhooks().await.unwrap().len(), 1);
     }
 
-    /// M64 ② PG 迁移面（sqlite 侧见 `webhooks_migration_v18_to_v19_and_
-    /// self_heal`）：回 v18 形态（版本账抹 19 + DROP 表）→ connect 链式
-    /// 推进 v19（建表 + 记账）；已记 v19 + DROP → reconnect 自愈补建。
+    /// M64 ② PG 自愈面（2026-12-02 迁移截断改造：原 v18→v19 链式重放部分
+    /// 随历史版本链废除而删，保留现役自愈面）：已记版本 + DROP 表 →
+    /// reconnect 基线列归一/自愈段补建空表，DAO 随即可用。
     #[tokio::test]
-    async fn webhooks_migration_v18_to_v19_and_self_heal_pg() {
+    async fn webhooks_self_heal_pg() {
         let Ok(dsn) = std::env::var("LINGTAI_TEST_PG_DSN") else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，webhooks v19 迁移 PG 用例跳过");
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，webhooks 自愈 PG 用例跳过");
             return;
         };
         let _g = PG_GUARD.lock().await;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&dsn)
-            .await
-            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
-        sqlx::query("DROP TABLE IF EXISTS webhooks")
-            .execute(&pool)
-            .await
-            .expect("drop webhooks for v18 shape");
-        sqlx::query("DELETE FROM schema_migrations WHERE version >= 19")
-            .execute(&pool)
-            .await
-            .expect("roll back schema_migrations to v18");
-        pool.close().await;
-
-        // connect 触发 v19（链式推进：建表 + 记账）
         let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
-            .expect("connect 应推进 v19 迁移");
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 19")
-                .fetch_one(&store.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "schema_migrations 应记 v19");
-        let present: Option<String> = sqlx::query("SELECT to_regclass('webhooks')::text")
-            .fetch_one(&store.pool)
-            .await
-            .unwrap()
-            .try_get(0)
-            .unwrap();
-        assert!(present.is_some(), "webhooks 表应在场");
+            .expect("connect 应建全形基线");
+        store.truncate_for_test().await.expect("truncate PG 测试表");
         assert!(
             store.list_webhooks().await.unwrap().is_empty(),
             "零回填（空表起步）"
@@ -14461,7 +14171,7 @@ mod dual_tests {
             .unwrap();
         assert!(store.delete_webhook(&w.id).await.unwrap());
 
-        // 自愈：已记 v19 + DROP → reconnect 补建空表
+        // 自愈：DROP 表 → reconnect 补建空表
         sqlx::query("DROP TABLE webhooks")
             .execute(&store.pool)
             .await
@@ -14582,16 +14292,14 @@ mod dual_tests {
             };
             assert_eq!(n, 1, "自愈应补建 {obj}");
         }
-        // 版本账不重记（v11 单行）
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
-                .bind(11)
-                .fetch_one(&s2.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 版本账不动（2026-12-02 迁移截断：自愈不记账，账恒为基线单行）
+        let recorded: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
         // 补建后 DAO 可写（空表形态）
         let x = s2.add_memory(&nm("pg 自愈甲")).await.unwrap();
         let y = s2.add_memory(&nm("pg 自愈乙")).await.unwrap();
@@ -14648,16 +14356,14 @@ mod dual_tests {
         .try_get(0)
         .unwrap();
         assert_eq!(idx, 2, "两索引应同批补建");
-        // 版本账不重记（v13 单行）
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
-                .bind(13)
-                .fetch_one(&s2.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 版本账不动（2026-12-02 迁移截断：自愈不记账，账恒为基线单行）
+        let recorded: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
         // 补建后 DAO 可写（空表形态）：建单初态 pending
         let h = s2
             .create_handoff(&NewHandoff {
@@ -14732,16 +14438,14 @@ mod dual_tests {
             };
             assert_eq!(n, 1, "自愈应补建 {obj}");
         }
-        // 版本账不重记（v14 单行）
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
-                .bind(14)
-                .fetch_one(&s2.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 版本账不动（2026-12-02 迁移截断：自愈不记账，账恒为基线单行）
+        let recorded: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
         // 补建后 DAO 可写（空表形态：实体幂等 + 关系写入 + 邻接读回）
         let m = s2.add_memory(&nm("pg 实体自愈源")).await.unwrap();
         let e = s2
@@ -14815,16 +14519,14 @@ mod dual_tests {
         .try_get(0)
         .unwrap();
         assert_eq!(idx, 1, "自愈应补建 idx_team_members_user");
-        // 版本账不重记（v15 单行）
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
-                .bind(15)
-                .fetch_one(&s2.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 版本账不动（2026-12-02 迁移截断：自愈不记账，账恒为基线单行）
+        let recorded: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
         // 补建后 DAO 可写（空表形态：成员 + 档位写入读回）
         s2.upsert_team_member("team:heal", "alice", Role::Admin)
             .await
@@ -18426,8 +18128,9 @@ mod dual_tests {
 
     // ---- PG 独有：迁移双轨 / 维度 / pg_dump 恢复 ----
 
-    /// schema_migrations 双轨等价：空库（drop schema 模拟）connect 建全链
-    /// v1..v25 并逐版记账；重连幂等（版本不重跑、数据不动）。
+    /// schema_migrations 双轨等价（2026-12-02 迁移截断改写）：空库（drop
+    /// schema 模拟）connect 走**单步全量基线**（建表全形 + 列归一 + 全索引）
+    /// 记单行 SCHEMA_VERSION；重连幂等（基线不重跑、数据不动）。
     #[tokio::test]
     async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -18448,8 +18151,8 @@ mod dual_tests {
             pool.close().await;
         }
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-            .await
-            .expect("空库 connect 应建全链 v1..v25（v15 = team_members + scope_meta，M48；v16 = user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）");
+        .await
+        .expect("空库 connect 应套用全量基线（单步：全部表最终形态 + 列归一 + 全索引，2026-12-02 迁移截断）");
         let versions: Vec<i64> =
             sqlx::query("SELECT version FROM schema_migrations ORDER BY version")
                 .fetch_all(&s.pool)
@@ -18460,24 +18163,41 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
-            ],
-            "逐版记账（v7 = gen_cache；v8 = users；v9 = pg_search 索引——\
-             tantivy 逃生舱跳过 DDL 但照记 9，R-M16-1；v10 = transcripts \
-             owner 列，M18；v11 = memory_edges 边表，M21；v12 = project_team \
-             归属表，M44；v13 = handoffs 交接单表，M46-handoff（2026-11-24 \
-             合并落地）；v14 = 实体图谱两表，M46；v15 = team_members + \
-             scope_meta，M48；v16 = user_tokens 多 token 表，M50；\
-             v17 = user_tokens.expires_at TTL 列，M54；v18 = entity_aliases \
-             实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = \
-             transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at \
-             TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，\
-             M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 \
-             pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；\
-             v25 = memories.trigger_at/fired_at prospective 两列，M96）"
+            vec![SCHEMA_VERSION],
+            "单步基线记账（一行 = 当前 SCHEMA_VERSION；历史版本链已废除）"
         );
+        // 基线全形抽查：核心表在场
+        for t in [
+            "memories",
+            "transcripts",
+            "events",
+            "dream_state",
+            "memory_vectors",
+            "scope_acl",
+            "gen_cache",
+            "users",
+            "user_tokens",
+            "memory_edges",
+            "project_team",
+            "handoffs",
+            "entities",
+            "entity_relations",
+            "team_members",
+            "scope_meta",
+            "entity_aliases",
+            "webhooks",
+            "conflicts",
+            "transcript_vectors",
+        ] {
+            let present: Option<String> = sqlx::query("SELECT to_regclass($1)::text")
+                .bind(t)
+                .fetch_one(&s.pool)
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+            assert!(present.is_some(), "基线应建表 {t}");
+        }
         let m = s.add_memory(&nm("全链迁移后的首条记忆")).await.unwrap();
         s.upsert_vector(&m.id, 2, &[0.99, 0.1]).await.unwrap();
         s.set_acl("team:eng", "alice", crate::backend::Role::Reader)
@@ -18512,14 +18232,14 @@ mod dual_tests {
         );
     }
 
-    /// M18 v10 迁移回填（sqlite.rs `migration_v10_backfills_default_owner`
-    /// 的 PG 镜像）：手工构造 v9 形态库（撤 owner 列 + 撤 v10 版本账，
-    /// DROP COLUMN 连带删 owner 侧索引）种一行存量 → 重连迁移 →
-    /// `owner='default'`、版本账重记 10、owner 侧唯一索引重建。
+    /// v10 owner 列自愈（2026-12-02 迁移截断改造：原「撤 v10 版本账重放迁移」
+    /// 路径废除，保留现役自愈面——DROP COLUMN owner（连带删 owner 侧索引）
+    /// → 重连自愈补列回填 default + 索引重建；sqlite.rs
+    /// `migration_v10_backfills_default_owner` 的 PG 镜像语义）。
     #[tokio::test]
-    async fn pg_migration_v10_backfills_default_owner() {
+    async fn pg_owner_column_self_heal() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v10 回填用例跳过");
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，owner 列自愈用例跳过");
             return;
         };
         let _g = PG_GUARD.lock().await;
@@ -18527,22 +18247,15 @@ mod dual_tests {
             .await
             .unwrap();
         s.truncate_for_test().await.unwrap();
-        // v9 形态：撤列（自动删 owner 侧索引）+ 撤 v10 起版本账（v11 连带
-        // ——版本账是线性链，留 11 会使 current 停在 11 而跳过 v10 重放；
-        // v11 表已在场，重放走 IF NOT EXISTS 空转）+ 种一行
+        // 残态：撤列（自动删 owner 侧索引）+ 种一行存量
         sqlx::query("ALTER TABLE transcripts DROP COLUMN owner")
-            .execute(&s.pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM schema_migrations WHERE version >= $1")
-            .bind(10)
             .execute(&s.pool)
             .await
             .unwrap();
         sqlx::query(
             "INSERT INTO transcripts (id, machine, project, session_id, agent, content, at)
-             VALUES ('01jdz0m8ry4mq2xq5v2y8a9b1a', 'mac1', 'p', 's1', 'claude-code',
-                     '旧存量全量', '2026-11-15T00:00:00Z')",
+         VALUES ('01jdz0m8ry4mq2xq5v2y8a9b1a', 'mac1', 'p', 's1', 'claude-code',
+                 '旧存量全量', '2026-11-15T00:00:00Z')",
         )
         .execute(&s.pool)
         .await
@@ -18558,16 +18271,7 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(owner, "default", "v10 迁移给存量行回填 owner='default'");
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
-                .bind(10)
-                .fetch_one(&s2.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "v10 版本账重记");
+        assert_eq!(owner, "default", "自愈补列给存量行回填 owner='default'");
         let idx: i64 = sqlx::query("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
             .bind("idx_transcripts_owner_machine_session")
             .fetch_one(&s2.pool)
@@ -18630,16 +18334,14 @@ mod dual_tests {
                 .unwrap();
             assert_eq!(n, 1, "自愈应重建 {idx}");
         }
-        // 版本账不重记（v10 单行）
-        let recorded: i64 =
-            sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = $1")
-                .bind(10)
-                .fetch_one(&s2.pool)
-                .await
-                .unwrap()
-                .try_get(0)
-                .unwrap();
-        assert_eq!(recorded, 1, "自愈不得重记版本账");
+        // 版本账不动（2026-12-02 迁移截断：自愈不记账，账恒为基线单行）
+        let recorded: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&s2.pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
         // 存量数据不动 + owner 范围 DAO 照常（重传替换为单行新 id）
         let again = s2
             .upsert_transcript(&nt("s-heal", "自愈后的重传"))
@@ -18698,6 +18400,72 @@ mod dual_tests {
             msg.contains(&format!("{SCHEMA_VERSION}")),
             "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
         );
+    }
+
+    /// 最低版本拒绝门（2026-12-02 迁移截断，与上方前向守卫对称）：历史
+    /// 版本链废除后，0 < current < SCHEMA_VERSION 的旧库拒绝连接（含库
+    /// 版本与程序版本），且绝不回写版本账、不做任何基线套用。
+    #[tokio::test]
+    async fn pg_rejects_old_schema_version() {
+        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，旧版本拒绝门用例跳过");
+            return;
+        };
+        let _g = PG_GUARD.lock().await;
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        // 构造旧版本账（新基线只记 SCHEMA_VERSION 单行——改为整账替换：
+        // 删 26 记 25，使 max 真正回拨到 SCHEMA_VERSION-1）
+        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+            .bind(SCHEMA_VERSION)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+            .bind(SCHEMA_VERSION - 1)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        drop(s);
+        let err = match PgStore::connect(&dsn, 2, Bm25Backend::Tantivy).await {
+            Ok(_) => panic!("旧版本库必须被拒绝门拦截（不可静默套用基线）"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("过旧"), "消息应说明版本过旧：{msg}");
+        assert!(
+            msg.contains(&format!("{}", SCHEMA_VERSION - 1)),
+            "应含库版本：{msg}"
+        );
+        assert!(
+            msg.contains(&format!("{SCHEMA_VERSION}")),
+            "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
+        );
+        // 拒开后版本账不得被改写；清账复原（交还全形态供后续用例）
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .unwrap();
+        let max: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .try_get(0)
+            .unwrap();
+        assert_eq!(max, SCHEMA_VERSION - 1, "拒开后不得改写 schema_migrations");
+        sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+            .bind(SCHEMA_VERSION - 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
+            .bind(SCHEMA_VERSION)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
     }
 
     /// M20：serve 单写者守卫——connect 成功即持有 session 级
@@ -19325,10 +19093,7 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
-            ],
+            vec![SCHEMA_VERSION],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
              列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）"
@@ -19394,10 +19159,7 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
-            ],
+            vec![SCHEMA_VERSION],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
              列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）"
@@ -19495,14 +19257,7 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(
-            versions,
-            vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
-            ],
-            "自愈不得改写版本账"
-        );
+        assert_eq!(versions, vec![SCHEMA_VERSION], "自愈不得改写版本账");
     }
 
     /// M54（SEC-1，v17）：expires_at 列自愈——PG 臂（终审小修波 M-2，与
@@ -19563,91 +19318,7 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(
-            versions,
-            vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
-            ],
-            "自愈不得改写版本账"
-        );
-        drop(s2);
-    }
-
-    /// M86（A6/A3）：v21 库升级到 v22 迁移路径（PG 臂，与 sqlite
-    /// `untrusted_conflicts_v21_upgrade` 同口径）——拆除 v22 增量（DROP
-    /// COLUMN + DROP TABLE + 删版本账 22 行）还原 M85 时代形态 → 重连走
-    /// 迁移链：列+表出现、版本账推进 22、存量行 untrusted=FALSE（零回填
-    /// 零漂移）、encode 门不误排旧行。
-    #[tokio::test]
-    async fn pg_untrusted_conflicts_v21_upgrade() {
-        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M86 v22 升级 PG 用例跳过");
-            return;
-        };
-        let _g = PG_GUARD.lock().await;
-        {
-            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-                .await
-                .unwrap();
-            s.truncate_for_test().await.expect("truncate PG 测试表");
-            s.upsert_transcript(&nt("s-v21", "v21 时代的会话"))
-                .await
-                .unwrap();
-            // 还原 v21 形态：拆 v22 增量 + 删版本账 22 行
-            sqlx::query("ALTER TABLE transcripts DROP COLUMN untrusted")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-            sqlx::query("DROP TABLE conflicts")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-            sqlx::query("DELETE FROM schema_migrations WHERE version = 22")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-        }
-        // 重连：current=21 < 22 → 迁移链套用 v22（ALTER + CREATE + 记账）
-        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-            .await
-            .expect("v21 形态库重连应走 v22 迁移链而非报错");
-        let max_ver: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
-            .fetch_one(&s2.pool)
-            .await
-            .unwrap()
-            .try_get(0)
-            .unwrap();
-        assert_eq!(
-            max_ver, SCHEMA_VERSION,
-            "版本账推进至链头（v22 增量 + v23 段向量表 + v24 段 pg_search 索引均套用）"
-        );
-        // 存量行 FALSE（零回填）+ 门不误排（旧行照常进扫描窗）
-        let un = s2.unprocessed_transcripts(None, 10, false).await.unwrap();
-        assert_eq!(un.len(), 1, "旧行不进排除面（零漂移）");
-        assert!(!un[0].untrusted);
-        // conflicts 表在场 + CHECK 枚举兜库级（合法行落表 / 非法 kind 拒收）
-        let n: i64 = sqlx::query("SELECT count(*) FROM conflicts")
-            .fetch_one(&s2.pool)
-            .await
-            .unwrap()
-            .try_get(0)
-            .unwrap();
-        assert_eq!(n, 0, "空表在位");
-        sqlx::query(
-            "INSERT INTO conflicts (id, owner, kind, left_id, created_at)
-             VALUES ('01T', 'default', 'on_write_suspect', '01L', now())",
-        )
-        .execute(&s2.pool)
-        .await
-        .unwrap();
-        let bad = sqlx::query(
-            "INSERT INTO conflicts (id, owner, kind, left_id, created_at)
-             VALUES ('01T2', 'default', 'bogus_kind', '01L', now())",
-        )
-        .execute(&s2.pool)
-        .await;
-        assert!(bad.is_err(), "kind CHECK 应拒非法枚举");
+        assert_eq!(versions, vec![SCHEMA_VERSION], "自愈不得改写版本账");
         drop(s2);
     }
 
@@ -19770,7 +19441,10 @@ mod dual_tests {
         let max_ver: i64 = ver_row.try_get(0).unwrap();
         let rows: i64 = ver_row.try_get(1).unwrap();
         assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
-        assert_eq!(rows, SCHEMA_VERSION, "自愈不重复记账（行数 = 版本数）");
+        assert_eq!(
+            rows, 1,
+            "自愈不重复记账（2026-12-02 迁移截断后账为单行 SCHEMA_VERSION）"
+        );
         // 既有行仍在且字段值不丢；TTL 位随列去、补列恒 NULL = 回永续
         let got = s2.get_memory(&ttl_id).await.unwrap().unwrap();
         assert_eq!(
@@ -19803,92 +19477,6 @@ mod dual_tests {
         );
         assert!(ids.contains(&fr.id.as_str()), "新 TTL 行照常可见");
         assert!(!ids.contains(&g.id.as_str()), "新过期行 exclude 面隐身");
-        drop(s2);
-    }
-
-    /// M96（v26）：v25 库升级到 v26 迁移路径（PG 臂，`pg_untrusted_
-    /// conflicts_v21_upgrade` 同口径，与 sqlite `migrate_v24_adds_
-    /// prospective_columns` 逐语义等价）——拆除 v25 增量（DROP INDEX +
-    /// DROP COLUMN ×2 + 删版本账 25 行）还原 M91 时代形态 → 重连走迁移
-    /// 链：两列出现、idx_memories_due 在场、版本账推进、存量行两字段
-    /// NULL（零回填零漂移）、升级后能写挂账记忆并读回。
-    #[tokio::test]
-    async fn pg_prospective_v26_upgrade() {
-        let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，M96 v26 升级 PG 用例跳过");
-            return;
-        };
-        let _g = PG_GUARD.lock().await;
-        let old_id = {
-            let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-                .await
-                .unwrap();
-            s.truncate_for_test().await.expect("truncate PG 测试表");
-            let old = s.add_memory(&nm("v25 时代的普通记忆")).await.unwrap();
-            // 还原 v25 形态：拆 v26 增量 + 删版本账 26 行（列在部分索引
-            // 键位与 WHERE 里，拆序先 DROP INDEX 再 DROP COLUMN）
-            sqlx::query("DROP INDEX idx_memories_due")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-            sqlx::query("ALTER TABLE memories DROP COLUMN trigger_at")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-            sqlx::query("ALTER TABLE memories DROP COLUMN fired_at")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-            sqlx::query("DELETE FROM schema_migrations WHERE version = 26")
-                .execute(&s.pool)
-                .await
-                .unwrap();
-            old.id
-        };
-        // 重连：current=25 < 26 → 迁移链套用 v26（ALTER ×2 + CREATE INDEX）
-        let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-            .await
-            .expect("v25 形态库重连应走 v26 迁移链而非报错");
-        let max_ver: i64 = sqlx::query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
-            .fetch_one(&s2.pool)
-            .await
-            .unwrap()
-            .try_get(0)
-            .unwrap();
-        assert_eq!(max_ver, SCHEMA_VERSION, "版本账推进至链头");
-        // 两列在场（pg_attribute 探针，与生产 migrate 同款）
-        for col in ["trigger_at", "fired_at"] {
-            let has: bool = sqlx::query_scalar(&format!(
-                "SELECT EXISTS (SELECT 1 FROM pg_attribute \
-                 WHERE attrelid = to_regclass('memories') AND attname = '{col}')"
-            ))
-            .fetch_one(&s2.pool)
-            .await
-            .unwrap();
-            assert!(has, "v26 迁移补 memories.{col} 列");
-        }
-        // 部分索引在场
-        let idx: Option<String> = sqlx::query("SELECT to_regclass('idx_memories_due')::text")
-            .fetch_one(&s2.pool)
-            .await
-            .unwrap()
-            .try_get(0)
-            .unwrap();
-        assert!(idx.is_some(), "v25 迁移建 idx_memories_due 部分索引");
-        // 存量行两字段 NULL（零回填零漂移）
-        let got = s2.get_memory(&old_id).await.unwrap().unwrap();
-        assert_eq!(got.trigger_at, None, "旧行 trigger_at NULL（零回填）");
-        assert_eq!(got.fired_at, None, "旧行 fired_at NULL（零回填）");
-        // 升级后能写挂账记忆并读回（TIMESTAMPTZ 绑定 → RETURNING 归一串）
-        let mut due = nm("v25 升级后写入的挂账记忆");
-        due.trigger_at = Some("2026-12-05T00:00:00Z".to_string());
-        let d = s2.add_memory(&due).await.unwrap();
-        assert_eq!(
-            d.trigger_at.as_deref(),
-            Some("2026-12-05T00:00:00.000000000Z"),
-            "升级后 trigger_at 写入读回归一串（与 sqlite 同形）"
-        );
-        assert_eq!(d.fired_at, None, "写入面 fired_at 恒 None");
         drop(s2);
     }
 
@@ -19953,7 +19541,10 @@ mod dual_tests {
         let max_ver: i64 = ver_row.try_get(0).unwrap();
         let rows: i64 = ver_row.try_get(1).unwrap();
         assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
-        assert_eq!(rows, SCHEMA_VERSION, "自愈不重复记账（行数 = 版本数）");
+        assert_eq!(
+            rows, 1,
+            "自愈不重复记账（2026-12-02 迁移截断后账为单行 SCHEMA_VERSION）"
+        );
         // 行数据不动（触发位随列去、补列恒 NULL）
         let got = s2.get_memory(&old_id).await.unwrap().unwrap();
         assert_eq!(got.trigger_at, None, "触发位随列去、补列恒 NULL");
@@ -21128,13 +20719,14 @@ mod dual_tests {
                 has_idx(&s.pool).await,
                 "pg_search 模式 connect 应建 idx_memories_bm25"
             );
-            let v9: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 9")
+            // 2026-12-02 迁移截断：版本账为基线单行（不再逐版记 9）
+            let rows: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
                 .fetch_one(&s.pool)
                 .await
                 .unwrap()
                 .try_get(0)
                 .unwrap();
-            assert_eq!(v9, 1, "版本账记 9");
+            assert_eq!(rows, 1, "版本账基线单行（含 bm25 通道记账）");
 
             // DROP INDEX → 重连自愈重建（索引为 BM25 通道硬依赖）
             sqlx::query("DROP INDEX idx_memories_bm25")
@@ -21187,13 +20779,15 @@ mod dual_tests {
             .try_get(0)
             .unwrap();
             assert!(!has, "tantivy 逃生舱不建 bm25 索引（不探测不建）");
-            let v9: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations WHERE version = 9")
+            // 2026-12-02 迁移截断：tantivy 逃生舱的「照记 v9」语义并入基线
+            // 单行（R-M16-1 的模式-账解耦由基线统一承载，不再逐版可见）
+            let rows: i64 = sqlx::query("SELECT COUNT(*) FROM schema_migrations")
                 .fetch_one(&s.pool)
                 .await
                 .unwrap()
                 .try_get(0)
                 .unwrap();
-            assert_eq!(v9, 1, "tantivy 逃生舱照记 v9（R-M16-1 条件分叉）");
+            assert_eq!(rows, 1, "tantivy 逃生舱基线照记单行（R-M16-1 语义并入）");
         } else {
             eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，tantivy 逃生舱对照跳过");
         }

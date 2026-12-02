@@ -438,6 +438,8 @@ conflicts (                       -- v22: the conflict adjudication queue
 
 SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no macros, hand-written migrations).
 
+**Migration-chain truncation (2026-12-02, pre-release ruling)** — the project has never shipped a release, so there are no external legacy libraries to keep compatible. The PG side's 27-step historical chain (v2-v26) is abolished: a fresh database goes through a **single-step full baseline** (all tables in final shape → column normalization via idempotent `ADD COLUMN IF NOT EXISTS` → all indexes, recorded as one `SCHEMA_VERSION` ledger row); the SQLite side keeps its DDL + idempotent initialization sequence (its per-step idempotency is locked by the test suite), semantically closed the same way. Self-heal segments no longer touch the version ledger (structure repair is an ops surface, decoupled from migration history). A database at any intermediate version is refused by the minimum-version gate below rather than upgraded.
+
 **Self-healing doctrine** — at connect/open, if the version ledger is ≥N but a table/column/index is missing → info log + idempotent rebuild in a single transaction (data is not recovered):
 
 - v6/v7/v11/v13/v14/v15: a probe-missing table is rebuilt together with its indexes in one replayed transaction.
@@ -450,7 +452,7 @@ SQLite uses `PRAGMA user_version`, PG uses the `schema_migrations` table (no mac
 - v9 pg_search mode: a missing `idx_memories_bm25` is verified and rebuilt (hard dependency of the BM25 channel; the tantivy escape hatch is not probed).
 - v10: the column probe replays in a single transaction whenever the owner column is missing or either index is missing (ALTER only when the column is missing, indexes always run — guarding against a "half-healed" state).
 
-Forward guard: `user_version > SCHEMA_VERSION` refuses to open.
+Version guards are two-directional: `user_version > SCHEMA_VERSION` (a newer library) refuses to open, and `0 < user_version < SCHEMA_VERSION` (a historical intermediate library) is likewise refused after the 2026-12-02 truncation — neither direction ever silently rewrites the ledger.
 
 ### 3.3 Memory Lifecycle and State Machine
 
