@@ -235,16 +235,6 @@ pub struct TranscriptRecord {
     pub untrusted: bool,
 }
 
-/// 旧格式 transcript source 指针：`lt:t:<machine>:<date(at)>:<id>`
-/// （date 取 `at` 的日期部分）。M14 前编码产物的存量格式——软失效联动
-/// （[`crate::Lingtai::invalidate_transcript_memories`]）双查询中的精确
-/// 旧格式键，构造与 lingtai-dream encode 侧 M14 前的 `transcript_source`
-/// 逐字同形（spec §12.10-2）。存量 source 不迁移、不受扰。
-pub fn legacy_transcript_source(t: &TranscriptRecord) -> String {
-    let date = t.at.split('T').next().unwrap_or("");
-    format!("lt:t:{}:{}:{}", t.machine, date, t.id)
-}
-
 /// 待写入的事件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewEvent {

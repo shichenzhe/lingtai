@@ -8443,7 +8443,6 @@ mod age_escape_tests {
 mod dual_tests {
     use super::*;
     use crate::Lingtai;
-    use crate::model::legacy_transcript_source;
     use crate::sqlite::SqliteStore;
     use std::sync::Arc;
 
@@ -9419,9 +9418,10 @@ mod dual_tests {
     // ---- M14（spec §12.10-2）：软失效联动门面（双后端等价） ----
 
     /// 门面经 [`Lingtai::open_with_backend`] 挂真实后端：记忆四状态
-    /// （pending/active/conflict/archived）× 双查询格式（新格式前缀 /
-    /// 旧格式精确）翻转矩阵——仅 pending/active → conflict；conflict 跳过
-    /// 不堆版本链；archived 不动；无关会话/机器不受扰；事件审计一条。
+    /// （pending/active/conflict/archived）× 新格式前缀翻转矩阵——仅
+    /// pending/active → conflict；conflict 跳过不堆版本链；archived 不动；
+    /// 无关会话/机器不受扰；事件审计一条。（原「旧格式精确」双查询臂
+    /// 已随 2026-12-02 迁移截断移除——旧库不可达。）
     #[tokio::test]
     async fn invalidate_transcript_memories_matrix_across_backends() {
         let h = harness().await;
@@ -9431,15 +9431,14 @@ mod dual_tests {
                 .await
                 .unwrap();
 
-            // 被替换旧记录（M14 前存量形态：任意旧行）
+            // 被替换旧记录
             let first = b
                 .upsert_transcript_tristate(&nt("s-1", "旧分支内容"))
                 .await
                 .unwrap();
             let old = first.record.clone();
-            let legacy = legacy_transcript_source(&old);
 
-            // 新格式前缀四状态 + 旧格式精确 pending + 无关前缀 active
+            // 新格式前缀四状态 + 无关前缀 active
             let mut pending = nm("新格式 pending 应失效");
             pending.sources = vec![format!("lt:t:mac1:s-1:{}", "aa".repeat(8))];
             let pending = b.add_memory(&pending).await.unwrap();
@@ -9455,16 +9454,13 @@ mod dual_tests {
             archived.status = MemoryStatus::Archived;
             archived.sources = vec![format!("lt:t:mac1:s-1:{}", "dd".repeat(8))];
             let archived = b.add_memory(&archived).await.unwrap();
-            let mut legacy_pending = nm("旧格式精确 pending 应失效");
-            legacy_pending.sources = vec![legacy.clone()];
-            let legacy_pending = b.add_memory(&legacy_pending).await.unwrap();
             let mut other_session = nm("其它会话不受扰");
             other_session.status = MemoryStatus::Active;
             other_session.sources = vec![format!("lt:t:mac1:s-2:{}", "ee".repeat(8))];
             let other_session = b.add_memory(&other_session).await.unwrap();
 
             let n = lt.invalidate_transcript_memories(&old).await.unwrap();
-            assert_eq!(n, 3, "[{name}] pending+active（新格式）+ 旧格式 pending");
+            assert_eq!(n, 2, "[{name}] pending+active（新格式）");
 
             // 逐条断言终态与版本链
             async fn expect(
@@ -9487,7 +9483,6 @@ mod dual_tests {
             expect(b, &lt, name, &active.id, MemoryStatus::Conflict, 1).await;
             expect(b, &lt, name, &conflict.id, MemoryStatus::Conflict, 0).await;
             expect(b, &lt, name, &archived.id, MemoryStatus::Archived, 0).await;
-            expect(b, &lt, name, &legacy_pending.id, MemoryStatus::Conflict, 1).await;
             expect(b, &lt, name, &other_session.id, MemoryStatus::Active, 0).await;
 
             // 失效快照的 reason/actor 按 R-M14-2
@@ -9516,8 +9511,8 @@ mod dual_tests {
             assert_eq!(payload["session"], "s-1", "[{name}]");
             assert_eq!(payload["overflow"], 0, "[{name}] 无溢出");
             let ids = payload["memory_ids"].as_array().unwrap();
-            assert_eq!(ids.len(), 3, "[{name}] 失效条目全列");
-            for id in [&pending.id, &active.id, &legacy_pending.id] {
+            assert_eq!(ids.len(), 2, "[{name}] 失效条目全列");
+            for id in [&pending.id, &active.id] {
                 assert!(
                     ids.iter().any(|v| v.as_str() == Some(id.as_str())),
                     "[{name}] {id} 在事件 payload"
@@ -9527,9 +9522,10 @@ mod dual_tests {
     }
 
     /// 幂等（R-M14-2）：连续两次联动重报，第二次返回 0、版本链行数不增、
-    /// 不再落第二条事件；旧格式近失（差 id/差日期）不受扰——精确键语义。
+    /// 不再落第二条事件；近失前缀（差会话/差机器）不受扰——前缀键语义。
+    /// （原「旧格式精确/近失差 id/差日期」臂已随 2026-12-02 迁移截断移除。）
     #[tokio::test]
-    async fn invalidate_transcript_memories_idempotent_and_legacy_exact() {
+    async fn invalidate_transcript_memories_idempotent() {
         let h = harness().await;
         for (name, b) in &h.cases {
             let dir = tempfile::tempdir().unwrap();
@@ -9541,22 +9537,17 @@ mod dual_tests {
                 .await
                 .unwrap();
             let old = first.record.clone();
-            let legacy = legacy_transcript_source(&old);
 
-            let mut m = nm("旧格式 pending");
-            m.sources = vec![legacy.clone()];
+            let mut m = nm("新格式 pending");
+            m.sources = vec![format!("lt:t:mac1:s-1:{}", "ff".repeat(8))];
             let m = b.add_memory(&m).await.unwrap();
-            // 旧格式近失：同 machine 差 id / 差一位日期
-            let mut near_id = nm("旧格式近失：差 id");
-            near_id.sources = vec![format!(
-                "lt:t:mac1:{}:{}",
-                old.at.split('T').next().unwrap(),
-                "01jdz0zzzzzzzzzzzzzzzzzzzz"
-            )];
-            let near_id = b.add_memory(&near_id).await.unwrap();
-            let mut near_date = nm("旧格式近失：差日期");
-            near_date.sources = vec![format!("lt:t:mac1:2026-01-01:{}", old.id)];
-            let near_date = b.add_memory(&near_date).await.unwrap();
+            // 前缀近失：同 machine 差会话 / 差 machine 同会话
+            let mut near_session = nm("近失：差会话");
+            near_session.sources = vec![format!("lt:t:mac1:s-9:{}", "aa".repeat(8))];
+            let near_session = b.add_memory(&near_session).await.unwrap();
+            let mut near_machine = nm("近失：差机器");
+            near_machine.sources = vec![format!("lt:t:mac2:s-1:{}", "bb".repeat(8))];
+            let near_machine = b.add_memory(&near_machine).await.unwrap();
 
             let n1 = lt.invalidate_transcript_memories(&old).await.unwrap();
             let v1 = lt.versions_of(&m.id).await.unwrap().len();
@@ -9565,22 +9556,22 @@ mod dual_tests {
             assert_eq!((n1, n2), (1, 0), "[{name}] 第二次联动零命中");
             assert_eq!((v1, v2), (1, 1), "[{name}] 版本链不堆（幂等铁则）");
             assert_eq!(
-                b.get_memory_quiet(&near_id.id)
+                b.get_memory_quiet(&near_session.id)
                     .await
                     .unwrap()
                     .unwrap()
                     .status,
                 MemoryStatus::Pending,
-                "[{name}] 旧格式近失（差 id）不受扰"
+                "[{name}] 近失（差会话）不受扰"
             );
             assert_eq!(
-                b.get_memory_quiet(&near_date.id)
+                b.get_memory_quiet(&near_machine.id)
                     .await
                     .unwrap()
                     .unwrap()
                     .status,
                 MemoryStatus::Pending,
-                "[{name}] 旧格式近失（差日期）不受扰"
+                "[{name}] 近失（差机器）不受扰"
             );
 
             // 事件恰一条（第二次幂等轮不落）

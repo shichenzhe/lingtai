@@ -80,8 +80,7 @@ use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory}
 use lingtai_core::redact::redact_text;
 
 use crate::encode::{
-    DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
-    truncate_chars,
+    is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence, truncate_chars,
 };
 
 /// 画像级 system prompt（中文常量；输出形状 brief M12-TB 指定，勿改动措辞）。
@@ -146,14 +145,6 @@ fn team_of_scope_str(scope: &str) -> Option<String> {
 /// 内存收紧，见 [`profile_owner`]）。
 fn in_team_tree(scope: &str, team: &str) -> bool {
     scope == team || scope.strip_prefix(team).is_some_and(|r| r.starts_with(':'))
-}
-
-/// pre-M18 的全局水位键（**遗留**，R-M18-4 迁移源）：旧口径只对
-/// default_user 归纳，故旧键形为 `pf:<default_user>`——仅 owner==
-/// "default" 新键缺失时被读取迁移（沿用旧值并写新键），此后不再写入
-/// （留痕无害）。
-fn legacy_memo_key(user: &str) -> String {
-    format!("pf:{user}")
 }
 
 /// 画像级一轮报告。
@@ -281,18 +272,10 @@ async fn profile_owner(
     };
     let source = profile_source(&scope_user);
 
-    // 水位读取 + default 迁移（R-M18-4 同款）：新键缺而旧全局键
-    // `pf:<default_user>` 在 → 沿用旧值并写新键（旧键不动，留痕无害）；
-    // 其他 owner 无水位从头归纳
+    // 水位读取（原 default 旧全局键迁移读已于 2026-12-02 迁移截断后移除
+    // ——旧库被最低版本拒绝门拦截，pre-M18 键不可达）；无水位从头归纳
     let memo_key = profile_memo_key(owner);
-    let mut stored_wm = lt.store.get_dream_state(&memo_key).await?;
-    if stored_wm.is_none() && owner == DEFAULT_OWNER {
-        let legacy = legacy_memo_key(default_user);
-        if let Some(old) = lt.store.get_dream_state(&legacy).await? {
-            lt.store.set_dream_state(&memo_key, &old).await?;
-            stored_wm = Some(old);
-        }
-    }
+    let stored_wm = lt.store.get_dream_state(&memo_key).await?;
 
     // 1+3. 输入集与水位集（排除画像件本身）：user/feedback × 任意状态。
     // M32（spec §A2，R-M32-7）：team 聚合谓词前缀化——尾星递归

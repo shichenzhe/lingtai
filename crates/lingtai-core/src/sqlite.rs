@@ -187,16 +187,6 @@ CREATE TABLE IF NOT EXISTS dream_state (
 
 /// v4 迁移（M2-9）：向量缓存表（memory_id → dim + f32 小端 BLOB）。
 /// 向量与全文索引同为可重建缓存：删表重开后由 backfill 补齐。
-/// `IF NOT EXISTS` 幂等。（v5 迁移把行搬进 sqlite-vec vec0 表后删本表；
-/// 保留此步以维持 v0 库的完整迁移链。）
-const MIGRATE_V4: &str = "
-CREATE TABLE IF NOT EXISTS memory_vectors (
-  memory_id TEXT PRIMARY KEY REFERENCES memories(id),
-  dim INTEGER NOT NULL,
-  vec  BLOB NOT NULL
-);
-";
-
 /// v6 迁移（M9-T2）：scope ACL 权限表——`(scope, user)` 主键 + 角色
 /// CHECK 约束（reader|writer|admin，库级兜住 DAO 之外的直写）。`user` 是
 /// PG 保留字，列名带引号书写（两后端 DDL 同形）。`IF NOT EXISTS` 幂等。
@@ -747,15 +737,13 @@ fn register_sqlite_vec() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// v5 迁移（M3-3）：向量缓存从 memory_vectors BLOB 表迁 sqlite-vec vec0
-/// 虚拟表（`memory_id TEXT PRIMARY KEY, embedding float[dims]
+/// v5（M3-3，2026-12-02 迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
+/// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
-/// 维度匹配行无损搬入（NOT EXISTS 守卫：崩溃重跑只补缺失行——vec0 不
-/// 支持 INSERT OR REPLACE/UPSERT）；维度不符行被弃（向量是可重建缓存，
-/// embed 回填兜底）；迁移后删旧表（preflight 裁定）。单事务，可安全重跑。
+/// 原「从 memory_vectors BLOB 表无损搬运 + 删旧表」段已移除——legacy 表
+/// 随 v4 步骤一并废除（新库直建 vec0；旧库被最低版本拒绝门拦截）。单事务。
 fn migrate_v5(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
     let dims = resolve_vec_dims(conn, open_dims)?;
-    let legacy_exists = table_exists(conn, "memory_vectors")?;
     conn.execute_batch("BEGIN")?;
     let inner = || -> anyhow::Result<()> {
         conn.execute_batch(&format!(
@@ -763,23 +751,6 @@ fn migrate_v5(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
              memory_id TEXT PRIMARY KEY, embedding float[{dims}] distance_metric=cosine)"
         ))
         .context("create mem_vec (vec0)")?;
-        if legacy_exists {
-            conn.execute(
-                &format!(
-                    "INSERT INTO mem_vec (memory_id, embedding)
-                     SELECT mv.memory_id, mv.vec FROM memory_vectors mv
-                     WHERE mv.dim = {dims} AND length(mv.vec) = {bytes}
-                       AND NOT EXISTS (
-                         SELECT 1 FROM mem_vec v WHERE v.memory_id = mv.memory_id
-                       )",
-                    bytes = dims * 4,
-                ),
-                [],
-            )
-            .context("copy legacy vectors into mem_vec")?;
-            conn.execute_batch("DROP TABLE IF EXISTS memory_vectors")
-                .context("drop legacy memory_vectors")?;
-        }
         Ok(())
     };
     match inner() {
@@ -803,8 +774,8 @@ fn table_exists(conn: &Connection, name: &str) -> anyhow::Result<bool> {
 
 /// 向量维度事实源解析：既有 mem_vec 表（DDL 的 `float[N]`）优先——以
 /// 不同 dims 重开旧库时采用表内维度，读/回填路径不因缺省 dims 楔死；
-/// 无表但有旧 memory_vectors 行 → 行多数维度（并列取大者，异维行被弃）；
-/// 两者皆无 → open dims（建新表）。
+/// 无表 → open dims（建新表）。（原「旧 memory_vectors 行多数维度」
+/// 事实源已随 2026-12-02 迁移截断移除——legacy 表不可达。）
 fn resolve_vec_dims(conn: &Connection, open_dims: usize) -> anyhow::Result<usize> {
     let ddl: Option<String> = conn
         .query_row(
@@ -817,19 +788,6 @@ fn resolve_vec_dims(conn: &Connection, open_dims: usize) -> anyhow::Result<usize
         let dims = parse_vec0_dims(&ddl)
             .with_context(|| format!("mem_vec DDL 无法解析向量维度：{ddl}"))?;
         return Ok(dims);
-    }
-    if table_exists(conn, "memory_vectors")? {
-        let mode: Option<i64> = conn
-            .query_row(
-                "SELECT dim FROM memory_vectors
-                 GROUP BY dim ORDER BY count(*) DESC, dim DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(dim) = mode {
-            return usize::try_from(dim).context("legacy vector dim 越界");
-        }
     }
     Ok(open_dims)
 }
@@ -926,10 +884,6 @@ impl SqliteStore {
         if version < 3 {
             conn.execute_batch(MIGRATE_V3)
                 .context("migrate to v3 (dream_state kv)")?;
-        }
-        if version < 4 {
-            conn.execute_batch(MIGRATE_V4)
-                .context("migrate to v4 (memory_vectors)")?;
         }
         if version < 5 {
             migrate_v5(&conn, dims).context("migrate to v5 (sqlite-vec vec0 mem_vec)")?;

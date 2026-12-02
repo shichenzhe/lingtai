@@ -1565,60 +1565,6 @@ async fn legacy_watermark_migrates_for_default_owner() {
     );
 }
 
-/// （R-M18-4）default owner 的旧全局会话哈希键迁移读取：`enc:t:<m>:<s>`
-/// 在而新键缺 → 同哈希整条 NOOP（不触 LLM），并回填新命名空间键。
-#[tokio::test]
-async fn legacy_session_hash_key_migrates_and_dedups() {
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let content = "pre-M18 已编码内容";
-    let t1 = upsert(&lt, "s-1", content).await;
-    // 存量状态：pre-M18 全局会话哈希水位在位（记忆已编码，新键缺失）
-    lt.store
-        .set_dream_state("enc:t:mac-1:s-1", &content_hash16(content))
-        .await
-        .unwrap();
-
-    let (server, chat) = chat_returning("[]").await;
-    let rep = encode_pass(
-        Arc::clone(&lt),
-        &chat,
-        &chat,
-        "default",
-        20,
-        false,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rep.skipped_dup, 1, "旧会话哈希键迁移读取 → 同哈希整条 NOOP");
-    assert_eq!(rep.memories_created, 0);
-    assert!(
-        server.received_requests().await.unwrap().is_empty(),
-        "同哈希跳过不得触 LLM"
-    );
-    // 迁移回填新键 + 行水位照推（dup 推进）
-    assert_eq!(
-        lt.store
-            .get_dream_state(&encode_session_key("default", "mac-1", "s-1"))
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(content_hash16(content).as_str()),
-        "迁移回填新命名空间键"
-    );
-    assert_eq!(
-        lt.store
-            .get_dream_state(&owner_watermark_key("default"))
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(t1.id.as_str()),
-        "dup 也推进行水位"
-    );
-}
-
 /// （R-M18-4）旧全局水位只对 default owner 迁移：其他 owner 无水位从头
 /// 扫——旧键不得让他人行被跳过。
 #[tokio::test]

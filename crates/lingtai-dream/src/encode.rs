@@ -146,12 +146,6 @@ pub fn encode_session_key(owner: &str, machine: &str, session_id: &str) -> Strin
     format!("enc:o:{owner}:t:{machine}:{session_id}")
 }
 
-/// （R-M18-4 迁移读）pre-M18 的全局会话哈希键 `enc:t:<machine>:<session_id>`
-/// ——仅 default owner 新键缺失时的迁移读取用，不再写入。
-fn legacy_session_key(machine: &str, session_id: &str) -> String {
-    format!("enc:t:{machine}:{session_id}")
-}
-
 /// （T3 评审 Important 1 / R-M18-2）owner → episodic 落库 scope 的映射：
 /// - owner == "default"（未鉴权 / 单 token 部署的恒定 owner）→
 ///   `personal:<default_user>`——**改前行为保持**：`DreamCfg.default_user`
@@ -519,15 +513,9 @@ async fn encode_owner(
         let hash = content_hash16(&t.content);
         let source = transcript_source(t);
         let enc_key = encode_session_key(owner, &t.machine, &t.session_id);
-        // 会话哈希水位读取（含 default 的旧全局键迁移，R-M18-4）
-        let mut enc_val = lt.store.get_dream_state(&enc_key).await?;
-        if enc_val.is_none() && owner == DEFAULT_OWNER {
-            let legacy = legacy_session_key(&t.machine, &t.session_id);
-            if let Some(old) = lt.store.get_dream_state(&legacy).await? {
-                lt.store.set_dream_state(&enc_key, &old).await?;
-                enc_val = Some(old);
-            }
-        }
+        // 会话哈希水位读取（原 default 旧全局键迁移读已于 2026-12-02 迁移
+        // 截断后移除——旧库被最低版本拒绝门拦截，pre-M18 键不可达）
+        let enc_val = lt.store.get_dream_state(&enc_key).await?;
         // 同哈希水位跳过（M14，spec §12.10-3）：该会话最近已编码内容与
         // 当前逐字节相同（重捕获 Unchanged 等，行 id 已换）→ 整条 NOOP
         if enc_val.as_deref() == Some(hash.as_str()) {
@@ -795,10 +783,8 @@ async fn encode_owner(
 /// transcript 的记忆来源标识（M14 内容寻址，spec §12.10-3）：
 /// `lt:t:<machine>:<session_id>:<hash16>`（hash16 = content 的
 /// [`content_hash16`]）——判重键不再含行 id（重捕获换 id 跨不过判重的
-/// 缺口由此收口）。M14 前旧格式 `lt:t:<machine>:<date>:<id>` 存量不迁移
-/// 不受扰：软失效联动按"旧格式精确键（core 的
-/// [`lingtai_core::model::legacy_transcript_source`]）+ 新格式前缀"双查询
-/// 覆盖两代产物。
+/// 缺口由此收口）。M14 前旧格式存量产物的软失效迁移读已随 2026-12-02
+/// 迁移截断移除（旧库被拒绝门拦截不可达）。
 fn transcript_source(t: &TranscriptRecord) -> String {
     format!(
         "lt:t:{}:{}:{}",
@@ -1667,7 +1653,5 @@ mod tests {
             encode_session_key("alice", "mac-2", "s-9"),
             "machine 维度隔离（M14 语义保留）"
         );
-        // 迁移源的旧全局键形状（R-M18-4：仅 default 读取用，不再写入）
-        assert_eq!(legacy_session_key("mac-1", "s-9"), "enc:t:mac-1:s-9");
     }
 }

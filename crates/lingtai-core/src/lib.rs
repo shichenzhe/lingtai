@@ -1135,11 +1135,10 @@ impl Lingtai {
     /// Rewrite 重捕获后把旧 source 记忆批量置 conflict（Zep Fact
     /// Invalidation 式软失效：不删除，版本链留完整快照可回滚）。
     ///
-    /// 目标**双查询**（R-M14-3，并集去重）：
-    /// a) 精确旧格式 [`crate::model::legacy_transcript_source`]（由被替换
-    ///    旧记录构造，覆盖 M14 前存量产物，不迁移不受扰）；
-    /// b) 新格式前缀 `lt:t:<machine>:<session_id>:`（覆盖 M14 内容寻址
-    ///    产物，任意 hash16）。
+    /// 目标查询：新格式前缀 `lt:t:<machine>:<session_id>:`（内容寻址
+    /// 产物，任意 hash16）。原「精确旧格式双查询」分支已于 2026-12-02
+    /// 迁移截断后移除——旧库被最低版本拒绝门拦截，M14 前存量产物不可
+    /// 达（live 库实证 `lt:t:` 计数为零）。
     /// 并集中 status ∈ {pending, active} 者逐条 [`Self::set_status`] 置
     /// conflict（reason = `transcript rewritten: session re-captured
     /// (machine=<m>, session=<s>)`，actor = `capture`；索引同步——conflict
@@ -1164,8 +1163,7 @@ impl Lingtai {
     /// 全量前缀命中不变（零漂移锚点：存量部署 owner 恒 default，行为逐
     /// 字节一致）。
     pub async fn invalidate_transcript_memories(&self, old: &TranscriptRecord) -> Result<usize> {
-        // 双查询（BTreeMap 按 id 去重并保 id 升序确定序）
-        let exact = crate::model::legacy_transcript_source(old);
+        // 前缀查询（BTreeMap 按 id 去重并保 id 升序确定序）
         let prefix = format!("lt:t:{}:{}:", old.machine, old.session_id);
         // owner 归属过滤（M18）：default = 共享租户不滤（M14 全量命中）；
         // 具名 owner 仅本人 personal 库及其项目子树（跨租户指针命中跳过）
@@ -1189,13 +1187,11 @@ impl Lingtai {
             }
         };
         let mut targets: BTreeMap<String, Memory> = BTreeMap::new();
-        for key in [&exact, &prefix] {
-            for m in self.store.memories_by_source_prefix(key).await? {
-                if !in_owner_tree(&m) {
-                    continue;
-                }
-                targets.insert(m.id.clone(), m);
+        for m in self.store.memories_by_source_prefix(&prefix).await? {
+            if !in_owner_tree(&m) {
+                continue;
             }
+            targets.insert(m.id.clone(), m);
         }
 
         let reason = format!(
