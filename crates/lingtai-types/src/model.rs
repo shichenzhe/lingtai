@@ -70,6 +70,19 @@ impl MemoryStatus {
             ))),
         }
     }
+
+    /// 合法转移判定（现行简化状态机的守卫单点；SQL 侧条件更新守卫不改，
+    /// 本函数供服务层复用与测试锁定）。唯一拒绝面 = archived 逃逸（复活
+    /// 唯一正门是 rollback_memory）；自环一律合法——幂等写（如幂等归档）
+    /// 是既有语义。
+    pub fn transition_allowed(from: Self, to: Self) -> bool {
+        !matches!(
+            (from, to),
+            (MemoryStatus::Archived, MemoryStatus::Active)
+                | (MemoryStatus::Archived, MemoryStatus::Pending)
+                | (MemoryStatus::Archived, MemoryStatus::Conflict)
+        )
+    }
 }
 
 /// 已持久化的记忆（含存储层生成的 id 与时间戳）。
@@ -799,5 +812,30 @@ mod tests {
         );
         assert!(!is_proposal_memory(&[]));
         assert!(is_proposal_memory(&["lt:edit:01AB".to_string()]));
+    }
+}
+
+#[cfg(test)]
+mod status_transition_tests {
+    use super::MemoryStatus as S;
+
+    /// 16 格穷举锁定现行简化状态机（与 store 层 archived 条件更新守卫
+    /// 逐格一致，零漂移）：唯一拒绝面 = archived 逃逸（复活唯一正门是
+    /// rollback）；其余 13 格全合法——含全部自环（幂等写是既有语义，
+    /// 幂等归档有测试锁定）与 active/conflict→pending（REST status 面
+    /// 不设目标白名单，守卫只挡 archived 源）。
+    #[test]
+    fn transition_matrix_locks_current_guard() {
+        let all = [S::Pending, S::Active, S::Conflict, S::Archived];
+        for from in &all {
+            for to in &all {
+                let want = from != &S::Archived || to == &S::Archived;
+                assert_eq!(
+                    S::transition_allowed(from.clone(), to.clone()),
+                    want,
+                    "{from:?} -> {to:?}"
+                );
+            }
+        }
     }
 }

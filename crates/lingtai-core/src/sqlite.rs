@@ -7497,7 +7497,6 @@ fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::*;
 
     /// 测试库宿主（T-C3 TMPDIR 泄漏修复）：`SqliteStore::open(NamedTempFile::new()
     /// .path())` 的内联临时值在语句末尾——连接还开着——就把主库文件 unlink，
