@@ -43,10 +43,9 @@ pub fn transcript_id_of(sources: &[String]) -> Option<String> {
     transcript_id_of_str(first_lt_t(sources)?).map(str::to_string)
 }
 
-/// 解析新格式内容寻址指针 `(machine, session_id, hash16)`（借用无分配
-/// rsplit 剥尾两段，余前缀整体为 machine——含 `:` 也稳）。旧格式/无指针/
-/// 空段/残形 → None；`checked_sub` 防二段残形（漏 session 段）剥段下溢
-/// panic（sources 是无校验输入，手写漏段是现实误形）。
+/// 解析新格式内容寻址指针 `(machine, session_id, hash16)`（rsplit 剥尾
+/// 两段、余前缀整体为 machine——含 `:` 也稳）；旧格式/空段/残形 → None。
+/// `checked_sub` 防漏 session 残形剥段下溢 panic（sources 无校验输入）。
 pub fn content_pointer_of(sources: &[String]) -> Option<(&str, &str, &str)> {
     content_pointer_of_str(first_lt_t(sources)?)
 }
@@ -69,8 +68,7 @@ pub fn content_pointer_of_str(src: &str) -> Option<(&str, &str, &str)> {
 
 /// `personal:<owner>` / `personal:<owner>:<project>` 取**首段** owner
 /// （取整段会令按 owner 定位会话行的回溯查错 owner 恒空退化）；非
-/// personal 前缀 / 空 owner 段 → None（team 等非个人 scope 无 owner
-/// 可定位会话行，回溯递延）。
+/// personal 前缀 / 空 owner 段 → None（team 等无 owner，回溯递延）。
 pub fn owner_of_scope(scope: &str) -> Option<&str> {
     scope
         .strip_prefix("personal:")

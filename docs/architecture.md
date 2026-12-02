@@ -130,12 +130,17 @@ lingtai/
 ├── integrations/claude-code/   # hooks: session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # test-container compose (PG17 all-in-one age+pg_search+vector)
-├── scripts/                    # test-all.sh standard entry + accept-m3.sh (PG serve
-│                               #   acceptance) + lib.sh skeleton + devlog-bootstrap.sh;
-│                               #   11 acceptance scripts + cleanup-tmp archived under archive/
+├── scripts/                    # test-all.sh standard full-gate entry + accept-m3.sh (PG
+│                               #   serve end-to-end acceptance; contract doc
+│                               #   docs/frozen-contracts.md) + devlog-bootstrap.sh
 ├── config.example.toml         # standalone example (frozen: zero effective keys)
 └── config.server.example.toml  # PG team-deployment template
 ```
+
+> **In transition (crate restructure, 2026-12-02 onward)**: `lingtai-types` has landed
+> (batch 1; restructure in progress) — the model/query/pointer primitives moved there,
+> with lingtai-core keeping path-compatible re-export shims. The tree above is the
+> transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 

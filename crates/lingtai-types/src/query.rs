@@ -119,10 +119,9 @@ impl TimeRange {
         true
     }
 
-    /// PG 绑定形态（TIMESTAMPTZ 时刻比较）：下界亚 µs 分量**向上取整**
-    /// 到下一 µs——PG 仅 µs 分辨率且 sqlx 编码向下截整，floor 会放松下界
-    /// 致两后端分歧；µs 对齐入参不受影响（取整幂等）。全语义见
-    /// docs/architecture.md §3.4。
+    /// PG 绑定形态：下界亚 µs 分量**向上取整**到下一 µs——PG 仅 µs
+    /// 分辨率且 sqlx 编码向下截整，floor 会放松下界致两后端分歧（µs
+    /// 对齐入参取整幂等）。全语义见 docs/architecture.md §3.4。
     pub fn since_dt(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.since
             .as_deref()
@@ -138,8 +137,7 @@ impl TimeRange {
 
 /// 单界归一：RFC3339（带时区）→ UTC 定宽 ns 形态（与库内 created_at
 /// 同款）；否则 `Invalid`。亚 µs 处置不在本层（见 [`TimeRange::since_dt`]）。
-/// `pub` 因 REST `GET /api/memories/{id}?at=` 归一复用本口（`field` 传
-/// 实参名定向错误文案，单点收口）。
+/// `pub` 因 REST `?at=` 归一复用本口（`field` 定向错误文案，单点收口）。
 pub fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {
     let t = chrono::DateTime::parse_from_rfc3339(raw).map_err(|e| {
         CoreError::Invalid(format!(

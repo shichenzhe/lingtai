@@ -113,12 +113,16 @@ lingtai/
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # 测试容器 compose（PG17 三合一 age+pg_search+vector）
-├── scripts/                    # test-all.sh 标准入口 + accept-m3.sh（PG serve
-│                               #   验收）+ lib.sh 骨架 + devlog-bootstrap.sh；
-│                               #   11 验收 + cleanup-tmp 归档 archive/
+├── scripts/                    # test-all.sh 标准全量门槛入口 + accept-m3.sh（PG serve
+│                               #   端到端验收；契约文档 docs/frozen-contracts.md）
+│                               #   + devlog-bootstrap.sh
 ├── config.example.toml         # 单机示例（冻结：零生效键）
 └── config.server.example.toml  # PG 团队部署模板
 ```
+
+> **迁移中（crate 重构，2026-12-02 起）**：`lingtai-types` 已落地（批 1，重构中）——
+> model/query/pointer 原语迁入该 crate，lingtai-core 保留路径兼容 re-export shim。
+> 上图为过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 
