@@ -1,0 +1,15 @@
+[package]
+name = "lingtai-types"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+# 仅类型面：CoreError::Db 变体携带 rusqlite::Error（#[from]），本 crate
+# 自身不做任何 IO。
+rusqlite.workspace = true

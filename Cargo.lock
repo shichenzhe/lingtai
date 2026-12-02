@@ -2132,6 +2132,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "jieba-rs",
+ "lingtai-types",
  "neo4rs",
  "regex",
  "reqwest",
@@ -2246,6 +2247,17 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "wiremock",
+]
+
+[[package]]
+name = "lingtai-types"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

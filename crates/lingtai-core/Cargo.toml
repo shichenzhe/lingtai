@@ -26,6 +26,7 @@ neo4rs.workspace = true
 # M56（spec §2，R-M56-5）：匿名化标识 purged_actor——sha256(username) 前
 # 8 hex。workspace 既有依赖（serve M15 token_hash 同源），零新增外部代码。
 sha2.workspace = true
+lingtai-types.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
