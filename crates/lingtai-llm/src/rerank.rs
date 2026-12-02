@@ -1,6 +1,9 @@
-//! rerank 域配置面：`[llm.reranker]` 配置与请求/响应形态枚举。
-//! HTTP 调用面（`Reranker` 客户端）暂留 `lingtai_core::vector`（分批
-//! 迁移过渡），经 re-export 消费本模块的 [`RerankFormat`]。
+//! rerank 域：`[llm.reranker]` 配置、请求/响应形态枚举与 [`Reranker`]
+//! HTTP 客户端（`POST {base_url}/rerank`，按形态分派）。
+
+use anyhow::{Context, Result};
+
+use crate::{default_timeout_secs, endpoint, err_detail, http_with_timeout};
 
 /// rerank 请求/响应形态（`[llm.reranker] format` 键）：
 /// - [`RerankFormat::Tei`]（**缺省**，现状逐字节零漂移——未配
@@ -40,4 +43,324 @@ pub struct RerankerCfg {
     /// Cohere 形态的 model 透传：缺省 None → 请求省略 model 字段。
     #[serde(default)]
     pub model: Option<String>,
+}
+
+/// reranker 客户端（双形态，见 [`RerankFormat`]）：`POST
+/// {base_url}/rerank`，按配置形态分派请求/响应 serde 结构。
+#[derive(Clone)]
+pub struct Reranker {
+    http: reqwest::Client,
+    base_url: String,
+    api_key: Option<String>,
+    format: RerankFormat,
+    /// Cohere 形态请求的 model 透传（未配 = None → 请求省略 model 字段；
+    /// Tei 形态无 model 概念，不参与）。
+    model: Option<String>,
+}
+
+impl Reranker {
+    pub fn new(cfg: &RerankerCfg) -> Result<Self> {
+        reqwest::Url::parse(&cfg.base_url)
+            .with_context(|| format!("invalid llm.reranker base_url {}", cfg.base_url))?;
+        Ok(Reranker {
+            http: http_with_timeout(default_timeout_secs())?,
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            api_key: cfg.api_key.clone(),
+            format: cfg.format,
+            model: cfg.model.clone(),
+        })
+    }
+
+    /// 精排：返回按 score 降序的 `(原文本序号, score)` 列表
+    /// （服务端乱序返回也在此归位；NaN 防御排最后）。两形态同归一面
+    /// （Cohere relevance_score 与 Tei score 语义同——相关性分，
+    /// 仅用于窗内重排相对序）。
+    pub async fn rerank(&self, query: &str, texts: &[String]) -> anyhow::Result<Vec<(usize, f32)>> {
+        let url = endpoint(&self.base_url, "rerank");
+        let body = match self.format {
+            RerankFormat::Tei => serde_json::json!({
+                "query": query,
+                "texts": texts,
+            }),
+            RerankFormat::Cohere => {
+                // model 未配则省略字段；serde_json Map 默认按
+                // 键排序，与插入序无关（端点不依赖键序）
+                let mut m = serde_json::Map::new();
+                if let Some(model) = &self.model {
+                    m.insert("model".into(), serde_json::json!(model));
+                }
+                m.insert("query".into(), serde_json::json!(query));
+                m.insert("documents".into(), serde_json::json!(texts));
+                serde_json::Value::Object(m)
+            }
+        };
+        let mut req = self.http.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let (status, body) = err_detail(resp).await;
+            anyhow::bail!("rerank failed: {status}: body {body}");
+        }
+        // 响应按形态分派解码，统一到 (usize, f32)
+        let ranked: Vec<(usize, f32)> = match self.format {
+            RerankFormat::Tei => {
+                #[derive(serde::Deserialize)]
+                struct Rank {
+                    index: usize,
+                    score: f32,
+                }
+                let parsed: Vec<Rank> = resp
+                    .json()
+                    .await
+                    .with_context(|| format!("decode {url} response"))?;
+                parsed.into_iter().map(|r| (r.index, r.score)).collect()
+            }
+            RerankFormat::Cohere => {
+                #[derive(serde::Deserialize)]
+                struct CohereRank {
+                    index: usize,
+                    relevance_score: f32,
+                }
+                #[derive(serde::Deserialize)]
+                struct CohereResp {
+                    results: Vec<CohereRank>,
+                }
+                let parsed: CohereResp = resp
+                    .json()
+                    .await
+                    .with_context(|| format!("decode {url} response"))?;
+                parsed
+                    .results
+                    .into_iter()
+                    .map(|r| (r.index, r.relevance_score))
+                    .collect()
+            }
+        };
+        let mut ranked = ranked;
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(ranked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // ---- Reranker（TEI /rerank 形状） ----
+
+    #[tokio::test]
+    async fn reranker_locks_tei_shape_and_sorts_by_score_desc() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .and(body_json(json!({
+                "query": "连接耗尽",
+                "texts": ["文本甲", "文本乙", "文本丙"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"index": 0, "score": 0.5},
+                {"index": 2, "score": 0.9},
+                {"index": 1, "score": 0.7},
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let rr = Reranker::new(&RerankerCfg {
+            base_url: server.uri(),
+            api_key: Some("sk-test".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = rr
+            .rerank(
+                "连接耗尽",
+                &["文本甲".into(), "文本乙".into(), "文本丙".into()],
+            )
+            .await
+            .unwrap();
+        // 服务端乱序返回也要按 score 降序归位：丙(0.9)、乙(0.7)、甲(0.5)
+        assert_eq!(out, vec![(2, 0.9), (1, 0.7), (0, 0.5)]);
+
+        // 请求带 bearer 鉴权
+        let reqs = server.received_requests().await.expect("captured requests");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn reranker_error_carries_status_and_bad_url_rejected() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("tei down"))
+            .mount(&server)
+            .await;
+        let rr = Reranker::new(&RerankerCfg {
+            base_url: server.uri(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = rr.rerank("q", &["t".into()]).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("503"), "应含状态码：{msg}");
+        assert!(msg.contains("tei down"), "应含错误体：{msg}");
+
+        // 非法 base_url 直接拒绝
+        assert!(
+            Reranker::new(&RerankerCfg {
+                base_url: "not a url".into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn reranker_cohere_shape_model_passthrough_and_normalizes_results() {
+        let server = MockServer::start().await;
+        // 请求断言（body_json 精确匹配）：documents 字段（非 texts）+
+        // model 从配置透传；响应带 Cohere v2 杂项字段（id/document/usage）
+        // 须被忽略，results 乱序返回由客户端归位
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .and(body_json(json!({
+                "model": "bge-reranker-v2-m3",
+                "query": "连接耗尽",
+                "documents": ["文本甲", "文本乙", "文本丙"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "rerank-0077",
+                "results": [
+                    {"index": 1, "relevance_score": 0.42, "document": {"text": "文本乙"}},
+                    {"index": 2, "relevance_score": 0.95, "document": {"text": "文本丙"}},
+                    {"index": 0, "relevance_score": 0.11, "document": {"text": "文本甲"}},
+                ],
+                "model": "bge-reranker-v2-m3",
+                "usage": {"total_tokens": 71},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let rr = Reranker::new(&RerankerCfg {
+            base_url: server.uri(),
+            api_key: Some("sk-test".into()),
+            format: RerankFormat::Cohere,
+            model: Some("bge-reranker-v2-m3".into()),
+        })
+        .unwrap();
+        let out = rr
+            .rerank(
+                "连接耗尽",
+                &["文本甲".into(), "文本乙".into(), "文本丙".into()],
+            )
+            .await
+            .unwrap();
+        // relevance_score 降序归位，与 Tei 同归一形态 (usize, f32)
+        assert_eq!(out, vec![(2, 0.95), (1, 0.42), (0, 0.11)]);
+
+        // bearer 鉴权同 Tei 路径
+        let reqs = server.received_requests().await.expect("captured requests");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn reranker_cohere_omits_model_field_when_unconfigured() {
+        let server = MockServer::start().await;
+        // body_json 精确匹配 = 无 model 键的请求才命中（配了 model 透传会失配）
+        Mock::given(method("POST"))
+            .and(path("/rerank"))
+            .and(body_json(json!({
+                "query": "连接耗尽",
+                "documents": ["文本甲", "文本乙"],
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {"index": 1, "relevance_score": 0.9},
+                    {"index": 0, "relevance_score": 0.1},
+                ],
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let rr = Reranker::new(&RerankerCfg {
+            base_url: server.uri(),
+            format: RerankFormat::Cohere,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = rr
+            .rerank("连接耗尽", &["文本甲".into(), "文本乙".into()])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![(1, 0.9), (0, 0.1)]);
+    }
+
+    /// 真端点 env 门控 round-trip：`LINGTAI_TEST_RERANK_URL`
+    /// 设置时直连真实 rerank 端点跑一轮语义精排（配套可选
+    /// `LINGTAI_TEST_RERANK_API_KEY` / `LINGTAI_TEST_RERANK_FORMAT`
+    /// （缺省 tei）/ `LINGTAI_TEST_RERANK_MODEL`——key/model 用 env 传，
+    /// 测试内不硬编码）；未设置则 skip-warn。真 Cohere 形态示例：
+    /// `LINGTAI_TEST_RERANK_URL=http://127.0.0.1:8002/v1
+    ///  LINGTAI_TEST_RERANK_FORMAT=cohere ...`。
+    #[tokio::test]
+    async fn reranker_live_roundtrip_env_gated() {
+        let Ok(base_url) = std::env::var("LINGTAI_TEST_RERANK_URL") else {
+            eprintln!("skip-warn: LINGTAI_TEST_RERANK_URL 未设置，真端点 round-trip 用例跳过");
+            return;
+        };
+        let format = match std::env::var("LINGTAI_TEST_RERANK_FORMAT").as_deref() {
+            Ok("cohere") => RerankFormat::Cohere,
+            Ok("tei") | Err(_) => RerankFormat::Tei,
+            Ok(other) => panic!("LINGTAI_TEST_RERANK_FORMAT 未知值 {other}（合法：tei|cohere）"),
+        };
+        let rr = Reranker::new(&RerankerCfg {
+            base_url,
+            api_key: std::env::var("LINGTAI_TEST_RERANK_API_KEY").ok(),
+            format,
+            model: std::env::var("LINGTAI_TEST_RERANK_MODEL").ok(),
+        })
+        .expect("构造 reranker");
+        let texts: Vec<String> = [
+            "数据库连接池耗尽，新请求被拒绝",
+            "今天的午饭是拉面",
+            "PG 报 too many clients already 错误的排查记录",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let out = rr
+            .rerank("数据库连接耗尽怎么排查", &texts)
+            .await
+            .expect("真端点 rerank round-trip");
+        // 全量返回、index 原位覆盖输入域、score 降序（归位语义）
+        assert_eq!(out.len(), texts.len(), "应全量返回：{out:?}");
+        let mut idx: Vec<usize> = out.iter().map(|(i, _)| *i).collect();
+        idx.sort_unstable();
+        assert_eq!(idx, vec![0, 1, 2], "index 应覆盖输入域且不重复：{out:?}");
+        assert!(
+            out.windows(2).all(|w| w[0].1 >= w[1].1),
+            "应按 score 降序归位：{out:?}"
+        );
+        // 真语义：强相关（连接池耗尽）必须精排到无关（午饭）之上
+        let score = |i: usize| out.iter().find(|(j, _)| *j == i).map(|(_, s)| *s).unwrap();
+        assert!(score(0) > score(1), "相关文本应高于无关文本：{out:?}");
+    }
 }

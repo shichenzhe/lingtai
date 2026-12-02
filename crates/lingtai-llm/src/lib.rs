@@ -1,4 +1,4 @@
-//! OpenAI 兼容 LLM 客户端 crate（chat + embedding + rerank 配置面）：
+//! OpenAI 兼容 LLM 客户端 crate（chat + embedding + rerank）：
 //! 手写 reqwest，不引 SDK。
 //!
 //! 降级铁则的判断在调用方（serve 配置解析）：`[llm.*]` 配置段缺失 =
@@ -15,7 +15,7 @@ pub mod rerank;
 pub use chat::{ChatClient, ChatCompletion};
 pub use config::{ChatCfg, EmbedCfg};
 pub use embed::EmbedClient;
-pub use rerank::{RerankFormat, RerankerCfg};
+pub use rerank::{RerankFormat, Reranker, RerankerCfg};
 
 use std::time::Duration;
 
