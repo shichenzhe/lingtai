@@ -1,14 +1,13 @@
 //! 方言 IR：list_memories 查询构造的单份实现（双后端等价铁则的 SQL 面）。
-//! 迁移前 SQLite/PG 两实现的 WHERE 构造为逐子句镜像，差异全部收敛进
-//! [`Dialect`]（Strategy 模式，重构 spec §3.2）；行映射/执行/分页仍在各后端。
+//! 两后端的 WHERE 子句差异全部收敛进 [`Dialect`]（Strategy 模式）；
+//! 行映射/执行/分页仍在各后端。
 
 use crate::backend::{ScopeSel, ScopeView, TimeRange};
 use lingtai_types::model::{MemoryStatus, MemoryType};
 
 /// 绑定参数 IR：由方言按后端形态产出，后端各按驱动类型绑定（绑定序 =
 /// 占位编号序）。时间绑定形态方言决定（SQLite 直绑规范 TEXT / PG 绑
-/// `DateTime<Utc>`）；布尔差异点落在 [`Dialect::bool_lit`] 的内联字面量，
-/// 不存在布尔绑定形态，故无对应变体。
+/// `DateTime<Utc>`）；布尔差异走 [`Dialect::bool_lit`] 内联字面量，无变体。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundArg {
     /// 文本（type/status/scope 段/可见性两参数/TTL-TEXT）。
@@ -19,10 +18,9 @@ pub enum BoundArg {
     DateTime(chrono::DateTime<chrono::Utc>),
 }
 
-/// SQL 方言差异面：迁移前两后端 WHERE 构造的全部差异点（spec §3.2 的
-/// 四差异点——占位符形态/文本参数消解/布尔字面量/时间绑定——的完备
-/// 展开，含 int 与 timestamptz 消解、空栈承接锚、TTL-now 形态）。时间
-/// 区间的亚 µs ceil 深语义单源在 [`TimeRange`]（docs/architecture.md §3.4）。
+/// SQL 方言差异面：两后端 WHERE 构造的全部差异点（占位符形态/文本·
+/// 数值消解/布尔字面量/时间绑定/空栈承接锚/TTL-now 形态）。时间区间
+/// 亚 µs ceil 深语义单源 [`TimeRange`]（docs/architecture.md §3.4）。
 pub trait Dialect {
     /// 基础占位符（无类型消解；LIMIT/OFFSET 用——两后端裸占位同形）。
     fn placeholder(&self, i: usize) -> String;
@@ -120,11 +118,10 @@ impl Dialect for PgDialect {
     }
 }
 
-/// list_memories 过滤面（从两后端实现的真实签名派生，非 sketch）：None =
-/// 不参与；`Some(空)` 语义按子句族分（正面恒假 / 否定恒真省略）。scope
-/// 段为已归一的 [`ScopeSel`]（纯星 Invalid 在 [`parse_scope_sels`] 上抛）。
-/// limit/offset 不入 IR：分页窗口由各后端在 where 后拼装，占位编号顺延
-/// [`build_memories_where`] 返回的绑定数。
+/// list_memories 过滤面：None = 不参与；`Some(空)` 语义按子句族分
+/// （正面恒假 / 否定恒真省略）。scope 段为已归一的 [`ScopeSel`]（纯星
+/// Invalid 在 [`parse_scope_sels`] 上抛）；limit/offset 不入 IR，由各
+/// 后端在 where 后拼装。
 pub struct MemQuery<'a> {
     pub types: Option<&'a [MemoryType]>,
     pub not_types: Option<&'a [MemoryType]>,
@@ -144,12 +141,11 @@ pub(crate) fn parse_scope_sels(segs: &[String]) -> anyhow::Result<Vec<ScopeSel>>
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-/// WHERE 片段构造（子句序冻结 = 迁移前两后端现状）：type IN → not_type
-/// NOT IN → status → scope 段 OR（substr 前缀）→ TTL → not_scope 否定外裹
-/// → 四通道可见性（批 3 起视图引用 `v_scope_visible`——模板退出 Rust）→
-/// created_at 区间。返回完整 where 子句（含前导 ` WHERE `；全空返回空串）
-/// 与绑定参数（不含 limit/offset；绑定序 = 占位编号序，可见性/时间参数按
-/// 编号多处复用）。
+/// WHERE 片段构造（子句序冻结，快照锁测试把关）：type IN → not_type
+/// NOT IN → status → scope 段 OR（substr 前缀）→ TTL → not_scope 否定
+/// 外裹 → 四通道可见性（视图 `v_scope_visible`）→ created_at 区间。
+/// 返回 where 子句与绑定参数（绑定序 = 占位编号序，可见性/时间参数按
+/// 编号多处复用；不含 limit/offset）。
 pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<BoundArg>) {
     let mut n = 0usize;
     macro_rules! ph {
@@ -210,14 +206,11 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
     if let Some(segs) = q.not_scopes.filter(|s| !s.is_empty()) {
         parts.push(format!("NOT ({})", seg_frags(segs, d, &mut n, &mut binds)));
     }
-    // —— 可见性谓词（M48 四通道，批 3 起视图化）：模板退出 Rust，子句 =
-    //    `v_scope_visible(owner, scope)` 的 owner 定向投影（① personal
-    //    子树全冒号截断 ② ACL 行 ③ 成员行 = owner 显式对；④ 档位通道
-    //    owner 无关 = NULL 哨兵行）。两引擎视图均不可参数化——owner 单参
-    //    留在查询侧 join（视图 DDL 见 sqlite.rs / pg.rs 各一份，语义
-    //    对照表存档 .superpowers/sdd/2026-12-03-restructure-b3/）。
-    //    单绑定参数 u（旧模板双参 u/p 的 p = 'personal:'||u 由视图内
-    //    通道①自行截断导出）。
+    // —— 可见性谓词（四通道，视图化）：子句 = `v_scope_visible(owner,
+    //    scope)` 的 owner 定向投影（① personal 子树全冒号截断 ② ACL 行
+    //    ③ 成员行 ④ 档位通道 owner 无关 = NULL 哨兵行）。两引擎视图均
+    //    不可参数化——owner 单绑定参数 u 留在查询侧 join（p =
+    //    `personal:`||u 前缀由视图内通道①截断导出）。
     let mut tail = String::new();
     if let Some(v) = q.view {
         let u = d.text_cast(&ph!());
@@ -289,9 +282,8 @@ mod tests {
     use crate::backend::{ScopeSel, ScopeView, TimeRange};
     use lingtai_types::model::{MemoryStatus, MemoryType};
 
-    // 快照锁（零漂移）：期望串从迁移前两后端生成的 SQL 逐字抄录——子句
-    // 形态/占位编号/绑定序任何改动即红。TTL now 与 Utc::now() 同源为
-    // 非确定值，只锁绑定形态（kind 序）。
+    // 快照锁（零漂移）：期望串锁子句形态/占位编号/绑定序，任何改动即红。
+    // TTL now 与 Utc::now() 同源为非确定值，只锁绑定形态（kind 序）。
 
     fn kinds(binds: &[BoundArg]) -> Vec<&'static str> {
         binds
@@ -305,7 +297,7 @@ mod tests {
     }
 
     /// 全栈过滤（每一子句族在场）：编号序 = 子句序；可见性视图子句单参
-    /// u（批 3 视图化：旧模板双参 u/p 收敛为单参，p 由视图通道①导出）。
+    /// u（p = `personal:`||u 由视图通道①截断导出）。
     #[test]
     fn where_snapshot_full_stack() {
         let view = ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());

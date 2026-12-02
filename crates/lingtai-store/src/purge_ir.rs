@@ -5,17 +5,10 @@
 
 use crate::query_ir::Dialect;
 
-/// purge 级联显式 DELETE 的表序（FK 依赖序，引用方先行——清单内存在
-/// FK 的父子对〔memory_versions/memory_vectors → memories、
-/// entity_aliases → entities、handoffs 自引〕两后端均为 NO ACTION，无
-/// CASCADE 兜底，序错即整事务被拒）。三段语义由段界常量切分：
-/// `[..PURGE_FULL_START]` 记忆子树（两档恒删，行数计入
-/// counts）/ `[PURGE_FULL_START..PURGE_OWNER_START]` Full 档增量
-/// （Memories 档整段跳过）/ `[PURGE_OWNER_START..]` owner 键缓存族
-/// （两档恒删，行数不计 counts）。`memory_vectors` 为规范名：PG 实表；
-/// SQLite 同槽位以 mem_vec 虚拟表逐 id 等值删实现（引擎局部形态）。
-/// 未列管的连带表靠 FK CASCADE 自动清（PG 的 transcript_vectors 对
-/// transcripts ON DELETE CASCADE）——无需显式 DELETE，故不入清单。
+/// purge 级联表序（FK 依赖序，引用方先行——清单内 FK 父子对均 NO
+/// ACTION 无 CASCADE 兜底，序错即整事务被拒；未列管的连带表靠 FK
+/// CASCADE 自动清）。三段由段界常量切分：记忆子树两档恒删（计
+/// counts）/ Full 档增量 / owner 键缓存族（不计 counts）。
 pub(crate) const PURGE_TABLES_ORDER: &[&str] = &[
     "memory_versions",
     "memory_vectors",
@@ -38,9 +31,7 @@ pub(crate) const PURGE_OWNER_START: usize = 9;
 
 /// 按表生成 purge DELETE 语句文本。`pred` = 调用方后端的判主谓词片段
 /// （PERSONAL_PRED，自带占位符；仅记忆子树段消费）；其余各表占位符经
-/// [`Dialect::text_cast`] 消解（SQLite `?n` / PG `$n::text`）。文本与
-/// 迁移前两后端语句逐字同源——唯一归一：子查询内行缩进统一 15 空格
-/// （SQLite 旧形态 23 空格为纯空白差异，语义不变）。
+/// [`Dialect::text_cast`] 消解（SQLite `?n` / PG `$n::text`）。
 pub(crate) fn purge_delete_sql(table: &str, pred: &str, d: &dyn Dialect) -> String {
     let p1 = d.text_cast(&d.placeholder(1));
     match table {
