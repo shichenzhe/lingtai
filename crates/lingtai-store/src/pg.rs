@@ -49,6 +49,7 @@ use crate::backend::{
     normalize_entity_name, purged_actor, valid_username_shape,
 };
 use crate::backend::{MemFilter, SearchHit};
+use crate::purge_ir::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER, purge_delete_sql};
 use crate::query_ir::Dialect;
 use crate::sqlite::{
     SnapshotRow, illegal_archived_msg, memory_snapshot_json, monotonic_event_ulid, new_ulid,
@@ -3541,8 +3542,11 @@ impl StoreBackend for PgStore {
     }
 
     /// （M56 Task 2，spec §2）per-user 分层抹除（trait 文档同语义）：
-    /// 单事务（[`PgStore::delete_user_cascade_guard_last_admin`] 先例）依 FK 序物理删
-    /// personal 子树（memory_versions → memory_vectors → memory_edges →
+    /// 单事务（[`PgStore::delete_user_cascade_guard_last_admin`] 先例）依
+    /// 共享表序 [`crate::purge_ir::PURGE_TABLES_ORDER`]（FK 依赖序单源，
+    /// 循环生成 DELETE——语句文本单源
+    /// [`crate::purge_ir::purge_delete_sql`]）物理删 personal 子树
+    /// （memory_versions → memory_vectors → memory_edges →
     /// memories → 图谱两表）+ `Full` 档 transcripts/handoffs + events/
     /// 幸存版本链匿名化 + tombstone。要点：
     ///
@@ -3580,117 +3584,164 @@ impl StoreBackend for PgStore {
             .begin()
             .await
             .context("begin tx for purge user data")?;
-        // ① memory_versions（FK 子行先行——NO ACTION 外键下先删 memories
-        //    会被拒；version 行随记忆集整链清）
-        let versions = sqlx::query(&format!(
-            "DELETE FROM memory_versions WHERE memory_id IN (
-               SELECT id FROM memories WHERE {})",
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete memory_versions")?
-        .rows_affected();
-        // ② 向量（普通表——IN 子查询即可；FK 要求先于 memories）
-        let vectors = sqlx::query(&format!(
-            "DELETE FROM memory_vectors WHERE memory_id IN (
-               SELECT id FROM memories WHERE {})",
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete memory_vectors")?
-        .rows_affected();
-        // ③ 边：触达个人记忆集即删（delete_edges_touching 的集形式）
-        let edges = sqlx::query(&format!(
-            "DELETE FROM memory_edges WHERE src_id IN (
-               SELECT id FROM memories WHERE {})
-               OR dst_id IN (
-               SELECT id FROM memories WHERE {})",
-            Self::PERSONAL_PRED,
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete touching edges")?
-        .rows_affected();
-        // ④ memories（判主直删——全 status 无过滤）
-        let memories = sqlx::query(&format!(
-            "DELETE FROM memories WHERE {}",
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete memories")?
-        .rows_affected();
-        // ⑤ 图谱：别名→关系→实体（引用方先行：entity_aliases 对
-        //    entities(id) 有 FK 无 CASCADE——不清别名会卡死 entities 的
-        //    DELETE 使整个抹除事务失败，M89 快审 F1 根因修复）；判主同
-        //    谓词（子树同删），共享 scope 不动（R-M56-5）
-        let entity_aliases = sqlx::query(&format!(
-            "DELETE FROM entity_aliases WHERE {}",
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete entity_aliases")?
-        .rows_affected();
-        let entity_relations = sqlx::query(&format!(
-            "DELETE FROM entity_relations WHERE {}",
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete entity_relations")?
-        .rows_affected();
-        let entities = sqlx::query(&format!(
-            "DELETE FROM entities WHERE {}",
-            Self::PERSONAL_PRED
-        ))
-        .bind(&personal)
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete entities")?
-        .rows_affected();
-        // ⑥ Full 档增量：transcripts（owner 等值）+ handoffs（from/to
-        //    双向归属全清）；Memories 档两表不动（R-M56-3）。
+        // 记忆子树段（两档恒删、行数计入 counts）——显式 DELETE 表序/语句
+        // 文本单源 purge_ir，依 [`PURGE_TABLES_ORDER`] 循环生成
+        let mut versions = 0u64;
+        let mut vectors = 0u64;
+        let mut edges = 0u64;
+        let mut memories = 0u64;
+        let mut entity_aliases = 0u64;
+        let mut entity_relations = 0u64;
+        let mut entities = 0u64;
+        for table in &PURGE_TABLES_ORDER[..PURGE_FULL_START] {
+            match *table {
+                // ① memory_versions（FK 子行先行——NO ACTION 外键下先删
+                //    memories 会被拒；version 行随记忆集整链清）
+                "memory_versions" => {
+                    versions = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete memory_versions")?
+                    .rows_affected();
+                }
+                // ② 向量（普通表——IN 子查询即可；FK NO ACTION 要求先于
+                //    memories；PG 无 SQLITE_MAX_VARIABLE_NUMBER 上限）
+                "memory_vectors" => {
+                    vectors = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete memory_vectors")?
+                    .rows_affected();
+                }
+                // ③ 边：触达个人记忆集即删（delete_edges_touching 的集形式）
+                "memory_edges" => {
+                    edges = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete touching edges")?
+                    .rows_affected();
+                }
+                // ④ memories（判主直删——全 status 无过滤）
+                "memories" => {
+                    memories = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete memories")?
+                    .rows_affected();
+                }
+                // ⑤ 图谱：别名→关系→实体（引用方先行：entity_aliases 对
+                //    entities(id) 有 FK 无 CASCADE——不清别名会卡死
+                //    entities 的 DELETE 使整个抹除事务失败，M89 快审 F1
+                //    根因修复）；判主同谓词（子树同删），共享 scope 不动
+                //    （R-M56-5）
+                "entity_aliases" => {
+                    entity_aliases = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete entity_aliases")?
+                    .rows_affected();
+                }
+                "entity_relations" => {
+                    entity_relations = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete entity_relations")?
+                    .rows_affected();
+                }
+                "entities" => {
+                    entities = sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(&personal)
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete entities")?
+                    .rows_affected();
+                }
+                _ => unreachable!("PURGE_TABLES_ORDER 记忆子树段含未实现表：{table}"),
+            }
+        }
+        // ⑥ Full 档增量段：transcripts（owner 等值）+ handoffs（from/to
+        //    双向归属全清）；Memories 档整段跳过（R-M56-3）。
         //    R-M56-10：先置空幸存交接单对被抹除父单的引用（parent 是
         //    审计元数据，置空属悬空容忍家族——他人交接单不受 purge 牵连
-        //    被 FK 卡死）；IN 子查询同事务取集；置空不计入 handoffs
-        //    计数（只计 DELETE 行数）。
+        //    被 FK 卡死）；置空不计入 handoffs 计数（只计 DELETE 行数）。
         let (transcripts, handoffs) = match scope {
             PurgeScope::Memories => (0u64, 0u64),
             PurgeScope::Full => {
-                let t = sqlx::query("DELETE FROM transcripts WHERE owner = $1::text")
-                    .bind(username)
-                    .execute(&mut *tx)
-                    .await
-                    .context("purge: delete transcripts (full)")?
-                    .rows_affected();
-                sqlx::query(
-                    "UPDATE handoffs SET parent_handoff_id = NULL
+                let mut transcripts = 0u64;
+                let mut handoffs = 0u64;
+                for table in &PURGE_TABLES_ORDER[PURGE_FULL_START..PURGE_OWNER_START] {
+                    match *table {
+                        "transcripts" => {
+                            transcripts = sqlx::query(&purge_delete_sql(
+                                table,
+                                Self::PERSONAL_PRED,
+                                &crate::query_ir::PgDialect,
+                            ))
+                            .bind(username)
+                            .execute(&mut *tx)
+                            .await
+                            .context("purge: delete transcripts (full)")?
+                            .rows_affected();
+                        }
+                        "handoffs" => {
+                            sqlx::query(
+                                "UPDATE handoffs SET parent_handoff_id = NULL
                      WHERE parent_handoff_id IN (
                        SELECT id FROM handoffs WHERE from_user = $1::text OR to_user = $1::text)",
-                )
-                .bind(username)
-                .execute(&mut *tx)
-                .await
-                .context("purge: clear dangling parent handoff refs (R-M56-10)")?;
-                let h = sqlx::query(
-                    "DELETE FROM handoffs WHERE from_user = $1::text OR to_user = $1::text",
-                )
-                .bind(username)
-                .execute(&mut *tx)
-                .await
-                .context("purge: delete handoffs (full)")?
-                .rows_affected();
-                (t, h)
+                            )
+                            .bind(username)
+                            .execute(&mut *tx)
+                            .await
+                            .context("purge: clear dangling parent handoff refs (R-M56-10)")?;
+                            handoffs = sqlx::query(&purge_delete_sql(
+                                table,
+                                Self::PERSONAL_PRED,
+                                &crate::query_ir::PgDialect,
+                            ))
+                            .bind(username)
+                            .execute(&mut *tx)
+                            .await
+                            .context("purge: delete handoffs (full)")?
+                            .rows_affected();
+                        }
+                        _ => unreachable!("PURGE_TABLES_ORDER Full 档段含未实现表：{table}"),
+                    }
+                }
+                (transcripts, handoffs)
             }
         };
         // ⑦ events 匿名化（两档恒做，幂等——单语句 CASE 形态见方法注；
@@ -3730,45 +3781,52 @@ impl StoreBackend for PgStore {
         .await
         .context("purge: anonymize surviving versions")?
         .rows_affected();
-        // ⑨ gen_cache L0 摘要缓存（终审小修 I-1/M-1，两档均清——载荷是
-        //    LLM 摘要派生个人内容，缓存未命中下次重算）：`l0:o=<u>:` 前
-        //    缀族整清；substr 等值前缀谓词（PERSONAL_PRED 同形，不走
-        //    LIKE——owner 含 %/_ 亦按字面，`l0:o=u1:` 不误收 `l0:o=u11:`）；
-        //    行数不计入 PurgeCounts（缓存族，tombstone 十一键保持 spec
-        //    冻结形态）
-        sqlx::query(
-            "DELETE FROM gen_cache
-             WHERE substr(cache_key, 1, length($1::text)) = $1::text
-               AND substr(cache_key, length($1::text) + 1, 1) = ':'",
-        )
-        .bind(format!("l0:o={username}"))
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete gen_cache l0 owner keys")?;
-        // ⑩ dream_state per-owner 水位/游标键（终审小修 M-1，两档均清）：
-        //    enc:o:<u>（行水位精确 ∪ `:t:<m>:<s>` 会话哈希水位冒号边界
-        //    前缀——encode 只按 transcript owner 用户名运行，团队名无 enc
-        //    键，冒号臂只收本人会话子键）∪ pf:o:<u> / lk:o:<u> /
-        //    ent:o:<u>（profile/link/entity 三族现行形态均单键，精确等值
-        //    ——不加冒号臂：防名为 "team" 的用户前缀误收 pf:o:team:<name>
-        //    等团队命名空间键）。非 per-owner 族不清：decay_cursor 全局
-        //    游标、pre-M18 遗留键（encode_watermark / enc:t:<m>:<s> /
-        //    pf:<u>——R-M18-4 迁移「留痕不动」）及 ug:/nm:/mj:/pv:/gv:
-        //    记忆 id 键族；行数同不计入 counts
-        sqlx::query(
-            "DELETE FROM dream_state
-             WHERE key = $1::text
-                OR (substr(key, 1, length($1::text)) = $1::text
-                    AND substr(key, length($1::text) + 1, 1) = ':')
-                OR key = $2::text OR key = $3::text OR key = $4::text",
-        )
-        .bind(format!("enc:o:{username}"))
-        .bind(format!("pf:o:{username}"))
-        .bind(format!("lk:o:{username}"))
-        .bind(format!("ent:o:{username}"))
-        .execute(&mut *tx)
-        .await
-        .context("purge: delete dream_state owner keys")?;
+        // ⑨⑩ owner 键缓存族段（终审小修 I-1/M-1，两档均清、行数不计入
+        //    counts——tombstone 十一键保持冻结形态）；substr 等值前缀
+        //    谓词不走 ILIKE——owner 含 %/_ 亦按字面
+        for table in &PURGE_TABLES_ORDER[PURGE_OWNER_START..] {
+            match *table {
+                // gen_cache L0 摘要缓存：`l0:o=<u>:` 前缀族整清（载荷是
+                // LLM 摘要派生个人内容，缓存未命中下次重算；`l0:o=u1:`
+                // 不误收 `l0:o=u11:`）
+                "gen_cache" => {
+                    sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(format!("l0:o={username}"))
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete gen_cache l0 owner keys")?;
+                }
+                // dream_state per-owner 水位/游标键：enc:o:<u>（行水位
+                // 精确 ∪ `:t:<m>:<s>` 会话哈希水位冒号边界前缀——encode
+                // 只按 transcript owner 用户名运行，团队名无 enc 键，冒号
+                // 臂只收本人会话子键）∪ pf:o:<u> / lk:o:<u> / ent:o:<u>
+                // （profile/link/entity 三族现行形态均单键，精确等值——
+                // 不加冒号臂：防名为 "team" 的用户前缀误收
+                // pf:o:team:<name> 等团队命名空间键）。非 per-owner 族
+                // 不清：decay_cursor 全局游标、pre-M18 遗留键
+                // （encode_watermark / enc:t:<m>:<s> / pf:<u>——R-M18-4
+                // 迁移「留痕不动」）及 ug:/nm:/mj:/pv:/gv: 记忆 id 键族
+                "dream_state" => {
+                    sqlx::query(&purge_delete_sql(
+                        table,
+                        Self::PERSONAL_PRED,
+                        &crate::query_ir::PgDialect,
+                    ))
+                    .bind(format!("enc:o:{username}"))
+                    .bind(format!("pf:o:{username}"))
+                    .bind(format!("lk:o:{username}"))
+                    .bind(format!("ent:o:{username}"))
+                    .execute(&mut *tx)
+                    .await
+                    .context("purge: delete dream_state owner keys")?;
+                }
+                _ => unreachable!("PURGE_TABLES_ORDER owner 键段含未实现表：{table}"),
+            }
+        }
         // ⑪ tombstone：同事务末落（提交即自证「抹除发生过」）
         let counts = PurgeCounts {
             memories,
