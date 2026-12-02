@@ -418,7 +418,9 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 - v9 pg_search 形态：`idx_memories_bm25` 缺失即校验重建（BM25 通道硬依赖；tantivy 逃生舱不探测）。
 - v10：owner 列缺失或两索引任缺即单事务重放（列缺才 ALTER、索引恒跑，防「半愈」态）。
 
-前向守卫：`user_version > SCHEMA_VERSION` 拒绝打开。
+**迁移链截断（2026-12-02，未发版裁定）**——项目从未发过版本，不存在需要兼容的外部存量库。PG 侧 27 步历史链（v2-v26）废除：新库走**单步全量基线**（全部表终态建表 → 幂等 `ADD COLUMN IF NOT EXISTS` 列归一 → 全部索引，记账为单行 `SCHEMA_VERSION`）；SQLite 侧保留 DDL 全形 + 幂等初始化序列（逐步幂等性由测试面锁定），语义同样封闭为两态。自愈段不再触碰版本账（结构修复属运维面，与迁移历史解耦）。任何中间版本库由下方最低版本门拒绝，不再升级。
+
+版本守卫双向：`user_version > SCHEMA_VERSION`（更新库）拒绝打开；`0 < user_version < SCHEMA_VERSION`（历史中间态库）自 2026-12-02 截断起同样拒绝——两个方向都绝不静默改写版本账。
 
 ### 3.3 记忆生命周期与状态机
 
