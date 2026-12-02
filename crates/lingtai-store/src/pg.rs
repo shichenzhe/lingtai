@@ -118,7 +118,8 @@ use lingtai_types::model::{
 /// NULL`——只索引挂账未触发行，v21 idx_memories_ttl 同款）。
 /// **双后端独立版本号 + 让号**（M83/M91 先例；M96 让号——本侧 25 已被
 /// Web UI 用户档案面占用〔2026-12-02 合并时序〕，故 M96 落 26，sqlite 侧 25）。
-pub const SCHEMA_VERSION: i64 = 26;
+/// 与 SQLite 版本号独立演进（两后端形态不同步——同名不同值曾是踩坑点）。
+pub const PG_SCHEMA_VERSION: i64 = 26;
 
 /// M20（R-M20-3）：serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -750,7 +751,7 @@ const RETENTION_CANDIDATES_WHERE: &str = "t.purged_at IS NULL AND t.at < $1
 /// ——与 SQLite 同号同构（纯建表无数据步，回链式登记）。
 /// 新库基线（2026-12-02 用户裁定「未发版迁移截断」重写）：历史 27 步
 /// 版本链（v2-v26）废除，新库 = **单步全量基线** + 记账直接落
-/// [`SCHEMA_VERSION`]；旧版本库（0 < current < SCHEMA_VERSION）由
+/// [`PG_SCHEMA_VERSION`]；旧版本库（0 < current < PG_SCHEMA_VERSION）由
 /// [`migrate`] 的最低版本拒绝门拦截（SQLite 侧同款）。
 ///
 /// 基线的组装纪律：各历史版本语句集本就按「最终形态」维护（MIGRATE_V1
@@ -823,7 +824,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
      WHERE trigger_at IS NOT NULL AND fired_at IS NULL"
             .to_string(),
     );
-    vec![(SCHEMA_VERSION, baseline)]
+    vec![(PG_SCHEMA_VERSION, baseline)]
 }
 
 /// PG 底账（[`StoreBackend`] 实现）。`connect` 即迁移（extension 预检 +
@@ -1552,21 +1553,21 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
         .context("read schema_migrations max version")?;
     // 前向降级守卫（与 SQLite user_version 守卫同语义）：版本更高的库由更新
     // 版本的 LingTai 创建，拒绝降级连接且绝不回写版本号
-    if current > SCHEMA_VERSION {
+    if current > PG_SCHEMA_VERSION {
         anyhow::bail!(
             "库由更新版本的 LingTai 创建（schema_migrations 最大版本={current}），\
-             当前程序仅支持 schema v{SCHEMA_VERSION}，拒绝降级连接；\
+             当前程序仅支持 schema v{PG_SCHEMA_VERSION}，拒绝降级连接；\
              请升级程序后再连接该库"
         );
     }
     // 最低版本拒绝门（2026-12-02 用户裁定「未发版迁移截断」）：历史版本
-    // 链（v2-v26）已废除为单步全量基线，0 < current < SCHEMA_VERSION 的
+    // 链（v2-v26）已废除为单步全量基线，0 < current < PG_SCHEMA_VERSION 的
     // 旧库不再支持升级——与上方前向守卫对称，两方向都明确报错、绝不
     // 静默回写版本账（项目未发过版本，无外部存量库兼容义务）
-    if current > 0 && current < SCHEMA_VERSION {
+    if current > 0 && current < PG_SCHEMA_VERSION {
         anyhow::bail!(
             "库 schema 版本过旧（schema_migrations 最大版本={current}，\
-             本程序支持 v{SCHEMA_VERSION}）：历史迁移链已于未发版期废除\
+             本程序支持 v{PG_SCHEMA_VERSION}）：历史迁移链已于未发版期废除\
              （2026-12-02），不再支持旧库升级；请重建库，或换用保留旧链的\
              历史版本程序迁移后再升级"
         );
@@ -1662,7 +1663,7 @@ async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> anyhow::Resul
                     .context("apply migration v16 (user_tokens)")?;
             }
             // 2026-12-02 迁移截断：自愈不再记账（版本账只反映基线单行
-            // SCHEMA_VERSION；自愈是纯结构修复的运维面，与迁移历史解耦）
+            // PG_SCHEMA_VERSION；自愈是纯结构修复的运维面，与迁移历史解耦）
             tx.commit().await.context("commit migration v16")?;
         }
     }
@@ -15971,7 +15972,7 @@ mod dual_tests {
 
     /// schema_migrations 双轨等价（2026-12-02 迁移截断改写）：空库（drop
     /// schema 模拟）connect 走**单步全量基线**（建表全形 + 列归一 + 全索引）
-    /// 记单行 SCHEMA_VERSION；重连幂等（基线不重跑、数据不动）。
+    /// 记单行 PG_SCHEMA_VERSION；重连幂等（基线不重跑、数据不动）。
     #[tokio::test]
     async fn pg_migrates_fresh_schema_and_reconnect_idempotent() {
         let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -16004,8 +16005,8 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![SCHEMA_VERSION],
-            "单步基线记账（一行 = 当前 SCHEMA_VERSION；历史版本链已废除）"
+            vec![PG_SCHEMA_VERSION],
+            "单步基线记账（一行 = 当前 PG_SCHEMA_VERSION；历史版本链已废除）"
         );
         // 基线全形抽查：核心表在场
         for t in [
@@ -16210,7 +16211,7 @@ mod dual_tests {
             .await
             .unwrap();
         sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
-            .bind(SCHEMA_VERSION + 1)
+            .bind(PG_SCHEMA_VERSION + 1)
             .execute(&s.pool)
             .await
             .unwrap();
@@ -16225,26 +16226,26 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(max, SCHEMA_VERSION + 1, "拒开后不得改写 schema_migrations");
+        assert_eq!(max, PG_SCHEMA_VERSION + 1, "拒开后不得改写 schema_migrations");
         sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
-            .bind(SCHEMA_VERSION + 1)
+            .bind(PG_SCHEMA_VERSION + 1)
             .execute(&s.pool)
             .await
             .unwrap();
         assert!(msg.contains("拒绝降级"), "消息应说明拒绝降级：{msg}");
         assert!(
-            msg.contains(&format!("{}", SCHEMA_VERSION + 1)),
+            msg.contains(&format!("{}", PG_SCHEMA_VERSION + 1)),
             "应含库版本 {}：{msg}",
-            SCHEMA_VERSION + 1
+            PG_SCHEMA_VERSION + 1
         );
         assert!(
-            msg.contains(&format!("{SCHEMA_VERSION}")),
-            "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
+            msg.contains(&format!("{PG_SCHEMA_VERSION}")),
+            "应含程序支持版本 {PG_SCHEMA_VERSION}：{msg}"
         );
     }
 
     /// 最低版本拒绝门（2026-12-02 迁移截断，与上方前向守卫对称）：历史
-    /// 版本链废除后，0 < current < SCHEMA_VERSION 的旧库拒绝连接（含库
+    /// 版本链废除后，0 < current < PG_SCHEMA_VERSION 的旧库拒绝连接（含库
     /// 版本与程序版本），且绝不回写版本账、不做任何基线套用。
     #[tokio::test]
     async fn pg_rejects_old_schema_version() {
@@ -16256,15 +16257,15 @@ mod dual_tests {
         let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
             .await
             .unwrap();
-        // 构造旧版本账（新基线只记 SCHEMA_VERSION 单行——改为整账替换：
-        // 删 26 记 25，使 max 真正回拨到 SCHEMA_VERSION-1）
+        // 构造旧版本账（新基线只记 PG_SCHEMA_VERSION 单行——改为整账替换：
+        // 删 26 记 25，使 max 真正回拨到 PG_SCHEMA_VERSION-1）
         sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
-            .bind(SCHEMA_VERSION)
+            .bind(PG_SCHEMA_VERSION)
             .execute(&s.pool)
             .await
             .unwrap();
         sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
-            .bind(SCHEMA_VERSION - 1)
+            .bind(PG_SCHEMA_VERSION - 1)
             .execute(&s.pool)
             .await
             .unwrap();
@@ -16276,12 +16277,12 @@ mod dual_tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("过旧"), "消息应说明版本过旧：{msg}");
         assert!(
-            msg.contains(&format!("{}", SCHEMA_VERSION - 1)),
+            msg.contains(&format!("{}", PG_SCHEMA_VERSION - 1)),
             "应含库版本：{msg}"
         );
         assert!(
-            msg.contains(&format!("{SCHEMA_VERSION}")),
-            "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
+            msg.contains(&format!("{PG_SCHEMA_VERSION}")),
+            "应含程序支持版本 {PG_SCHEMA_VERSION}：{msg}"
         );
         // 拒开后版本账不得被改写；清账复原（交还全形态供后续用例）
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -16295,14 +16296,14 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(max, SCHEMA_VERSION - 1, "拒开后不得改写 schema_migrations");
+        assert_eq!(max, PG_SCHEMA_VERSION - 1, "拒开后不得改写 schema_migrations");
         sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
-            .bind(SCHEMA_VERSION - 1)
+            .bind(PG_SCHEMA_VERSION - 1)
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query("INSERT INTO schema_migrations (version) VALUES ($1)")
-            .bind(SCHEMA_VERSION)
+            .bind(PG_SCHEMA_VERSION)
             .execute(&pool)
             .await
             .unwrap();
@@ -16880,8 +16881,8 @@ mod dual_tests {
             .try_get(0)
             .unwrap();
         assert_eq!(
-            recorded, SCHEMA_VERSION,
-            "前置：版本账已记 v{SCHEMA_VERSION}"
+            recorded, PG_SCHEMA_VERSION,
+            "前置：版本账已记 v{PG_SCHEMA_VERSION}"
         );
         // 换模型重建路径第一步：DROP 向量表（HNSW 索引随表消亡，版本账不动）
         sqlx::query("DROP TABLE memory_vectors")
@@ -16934,7 +16935,7 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![SCHEMA_VERSION],
+            vec![PG_SCHEMA_VERSION],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
              列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）"
@@ -16966,8 +16967,8 @@ mod dual_tests {
             .try_get(0)
             .unwrap();
         assert_eq!(
-            recorded, SCHEMA_VERSION,
-            "前置：版本账已记 v{SCHEMA_VERSION}"
+            recorded, PG_SCHEMA_VERSION,
+            "前置：版本账已记 v{PG_SCHEMA_VERSION}"
         );
         // DROP 表（版本账不动——「表缺失但版本已记账」即自愈判定条件）
         sqlx::query("DROP TABLE scope_acl")
@@ -17000,7 +17001,7 @@ mod dual_tests {
                 .collect();
         assert_eq!(
             versions,
-            vec![SCHEMA_VERSION],
+            vec![PG_SCHEMA_VERSION],
             "自愈不得改写版本账（v15 = team_members + scope_meta，M48；v16 = \
              user_tokens 多 token 表，M50；v17 = user_tokens.expires_at TTL \
              列，M54；v18 = entity_aliases 实体别名表，M57；v19 = webhooks 订阅表，M64；v20 = transcripts.purged_at tombstone 列，M83；v21 = memories.expires_at TTL 列，M85；v22 = transcripts.untrusted 列 + conflicts 矛盾裁决表，M86；v23 = transcript_vectors 段向量表，M91；v24 = transcripts 段 pg_search 索引，M91 T2——tantivy 逃生舱跳过 DDL 但照记 24；v25 = memories.trigger_at/fired_at prospective 两列，M96）"
@@ -17098,7 +17099,7 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(versions, vec![SCHEMA_VERSION], "自愈不得改写版本账");
+        assert_eq!(versions, vec![PG_SCHEMA_VERSION], "自愈不得改写版本账");
     }
 
     /// M54（SEC-1，v17）：expires_at 列自愈——PG 臂（终审小修波 M-2，与
@@ -17159,7 +17160,7 @@ mod dual_tests {
                 .iter()
                 .map(|r| r.try_get::<i64, _>(0).unwrap())
                 .collect();
-        assert_eq!(versions, vec![SCHEMA_VERSION], "自愈不得改写版本账");
+        assert_eq!(versions, vec![PG_SCHEMA_VERSION], "自愈不得改写版本账");
         drop(s2);
     }
 
@@ -17200,7 +17201,7 @@ mod dual_tests {
             .unwrap()
             .try_get(0)
             .unwrap();
-        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账");
+        assert_eq!(max_ver, PG_SCHEMA_VERSION, "自愈不动版本账");
         // 行数据不动（存量行 FALSE）+ 门/读面照常
         let un = s2.unprocessed_transcripts(None, 10, false).await.unwrap();
         assert_eq!(un.len(), 1);
@@ -17281,10 +17282,10 @@ mod dual_tests {
                 .unwrap();
         let max_ver: i64 = ver_row.try_get(0).unwrap();
         let rows: i64 = ver_row.try_get(1).unwrap();
-        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
+        assert_eq!(max_ver, PG_SCHEMA_VERSION, "自愈不动版本账（max）");
         assert_eq!(
             rows, 1,
-            "自愈不重复记账（2026-12-02 迁移截断后账为单行 SCHEMA_VERSION）"
+            "自愈不重复记账（2026-12-02 迁移截断后账为单行 PG_SCHEMA_VERSION）"
         );
         // 既有行仍在且字段值不丢；TTL 位随列去、补列恒 NULL = 回永续
         let got = s2.get_memory(&ttl_id).await.unwrap().unwrap();
@@ -17381,10 +17382,10 @@ mod dual_tests {
                 .unwrap();
         let max_ver: i64 = ver_row.try_get(0).unwrap();
         let rows: i64 = ver_row.try_get(1).unwrap();
-        assert_eq!(max_ver, SCHEMA_VERSION, "自愈不动版本账（max）");
+        assert_eq!(max_ver, PG_SCHEMA_VERSION, "自愈不动版本账（max）");
         assert_eq!(
             rows, 1,
-            "自愈不重复记账（2026-12-02 迁移截断后账为单行 SCHEMA_VERSION）"
+            "自愈不重复记账（2026-12-02 迁移截断后账为单行 PG_SCHEMA_VERSION）"
         );
         // 行数据不动（触发位随列去、补列恒 NULL）
         let got = s2.get_memory(&old_id).await.unwrap().unwrap();

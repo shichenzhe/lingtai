@@ -143,7 +143,8 @@ const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tag
 /// TTL 镜像语义）+ 部分索引 `idx_memories_due`，与 PG `migrate_v26`
 /// 语义等价（**双后端独立版本号**：M96 让号——sqlite v24/pg v25 已被
 /// Web UI 用户档案面占用〔2026-12-02 合并时序〕，故本侧 25、PG 侧 26）。
-pub const SCHEMA_VERSION: i64 = 25;
+/// 与 PG 版本号独立演进（两后端形态不同步——同名不同值曾是踩坑点）。
+pub const SQLITE_SCHEMA_VERSION: i64 = 25;
 
 /// 缺省向量维度（R-M3-6：bge-m3 口径 1024）。sqlite-vec vec0 表按
 /// open 时的 dims 建（[`SqliteStore::open_with_dims`]）；既有表的维度
@@ -229,7 +230,7 @@ CREATE TABLE IF NOT EXISTS users (
 /// `(owner, machine, session_id)`——owner 键扩展的库级不变量（同 owner 同
 /// 会话至多一行，两 owner 同会话共存；owner 全 `'default'` 时与 v2 语义
 /// 逐字节等价 = 零漂移）+ `(owner, at DESC)` 查询索引（latest/owners 扫描
-/// 吃序）。v9 为 PG 专属（见 [`SCHEMA_VERSION`] 注），SQLite 链 v8 直升
+/// 吃序）。v9 为 PG 专属（见 [`SQLITE_SCHEMA_VERSION`] 注），SQLite 链 v8 直升
 /// v10。[`migrate_v10`] 以列守卫替代裸 ALTER，崩溃重跑/自愈重放均安全。
 fn migrate_v10(conn: &Connection) -> anyhow::Result<()> {
     let has_owner = column_exists(conn, "transcripts", "owner")?;
@@ -641,7 +642,7 @@ fn migrate_v23(conn: &Connection, open_dims: usize) -> anyhow::Result<()> {
 }
 
 /// v24 迁移（Web UI 用户档案面，2026-12-01）：users 加 `display_name` /
-/// `email` 两列——v16 整表重建吞列的链尾兜回（见 [`SCHEMA_VERSION`] 注）。
+/// `email` 两列——v16 整表重建吞列的链尾兜回（见 [`SQLITE_SCHEMA_VERSION`] 注）。
 /// `column_exists` 守卫幂等（v20 同款）：新库（v8 建表已含两列）与
 /// 已迁移库空转。纯加列零回填，无事务包裹必要（v18/v19/v20 加列同房式）。
 fn migrate_v24(conn: &Connection) -> anyhow::Result<()> {
@@ -815,7 +816,7 @@ impl SqliteStore {
     /// 去 token_hash 列（M50 token 面外移，旧 token 迁移无感）；v17：
     /// user_tokens.expires_at 到期列（M54 SEC-1 token TTL，NULL = 永久）），
     /// 最后把版本推进到
-    /// [`SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
+    /// [`SQLITE_SCHEMA_VERSION`]。dims 取 [`DEFAULT_DIMS`]（1024）。
     pub fn open(path: &Path) -> anyhow::Result<SqliteStore> {
         Self::open_with_dims(path, DEFAULT_DIMS)
     }
@@ -843,22 +844,22 @@ impl SqliteStore {
         // 前向降级守卫（T2-M1）：版本更高的库由更新版本的 LingTai 创建，
         // 旧程序既不认识其结构也不该跑旧迁移——明确报错拒绝降级打开
         // （两个版本号都写进消息；绝不静默回写 user_version）
-        if version > SCHEMA_VERSION {
+        if version > SQLITE_SCHEMA_VERSION {
             anyhow::bail!(
                 "库由更新版本的 LingTai 创建（user_version={version}），\
-                 当前程序仅支持 schema v{SCHEMA_VERSION}，拒绝降级打开；\
+                 当前程序仅支持 schema v{SQLITE_SCHEMA_VERSION}，拒绝降级打开；\
                  请升级程序后再打开该库"
             );
         }
         // 最低版本拒绝门（2026-12-02 用户裁定「未发版迁移截断」，与 PG 侧
-        // migrate 的拒绝门对称）：0 < version < SCHEMA_VERSION 的旧库拒绝
+        // migrate 的拒绝门对称）：0 < version < SQLITE_SCHEMA_VERSION 的旧库拒绝
         // 打开——历史中间态库不再支持升级；新库（version=0）走 DDL 全形 +
-        // 幂等初始化序列，现役库（=SCHEMA_VERSION）走结构自愈分支。
+        // 幂等初始化序列，现役库（=SQLITE_SCHEMA_VERSION）走结构自愈分支。
         // 绝不静默把旧库盖上当前版本号（链尾盖章只对已知两态可达）。
-        if version > 0 && version < SCHEMA_VERSION {
+        if version > 0 && version < SQLITE_SCHEMA_VERSION {
             anyhow::bail!(
                 "库 schema 版本过旧（user_version={version}，本程序支持\
-                 v{SCHEMA_VERSION}）：历史中间态库不再支持升级（2026-12-02\
+                 v{SQLITE_SCHEMA_VERSION}）：历史中间态库不再支持升级（2026-12-02\
                  未发版迁移截断）；请重建库，或换用保留旧链的历史版本程序\
                  迁移后再升级"
             );
@@ -1274,7 +1275,7 @@ impl SqliteStore {
             .as_deref(),
         );
         let dims = resolve_vec_dims(&conn, dims)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        conn.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION)
             .context("set user_version")?;
         Ok(SqliteStore {
             inner: Arc::new(StoreInner {
@@ -7646,7 +7647,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, SCHEMA_VERSION, "自愈不动版本账");
+        assert_eq!(ver, SQLITE_SCHEMA_VERSION, "自愈不动版本账");
         assert!(
             column_exists(&conn, "memories", "expires_at").unwrap(),
             "自愈补回 memories.expires_at 列（PRAGMA table_info）"
@@ -7775,7 +7776,7 @@ mod tests {
         let ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, SCHEMA_VERSION, "自愈不动版本账");
+        assert_eq!(ver, SQLITE_SCHEMA_VERSION, "自愈不动版本账");
         assert!(
             column_exists(&conn, "transcripts", "untrusted").unwrap(),
             "自愈补回 untrusted 列"
@@ -8012,7 +8013,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "前置：版本账已记 v10");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：版本账已记 v10");
         }
         let s2 = SqliteStore::open(f.path()).unwrap();
         {
@@ -8033,7 +8034,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
         }
         // 数据不动 + owner 范围 DAO 照常
         let got = s2
@@ -8109,7 +8110,7 @@ mod tests {
                 c.query_row("PRAGMA user_version", [], |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v11");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：新库直开即 v11");
             let c = s.inner.conn.lock().unwrap();
             c.execute_batch("DROP TABLE memory_edges;").unwrap();
         }
@@ -8128,7 +8129,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
         }
         // 补建后 DAO 可写可读（空表形态，canonical 序锚定）
         let x = s2.add_memory(&nm("自愈后锚甲")).unwrap();
@@ -8157,7 +8158,7 @@ mod tests {
                 c.query_row("PRAGMA user_version", [], |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v14");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：新库直开即 v14");
             let c = s.inner.conn.lock().unwrap();
             c.execute_batch("DROP TABLE entity_relations; DROP TABLE entities;")
                 .unwrap();
@@ -8177,7 +8178,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
         }
         // 补建后 DAO 可写可读（空表形态：实体幂等 + 关系 + 邻接读回）
         let m = s2.add_memory(&nm("自愈后实体源")).unwrap();
@@ -9608,7 +9609,7 @@ mod tests {
     #[test]
     fn users_migration_v8_and_dao_cycle() {
         let s = tmp_store();
-        // 迁移建表 + 版本记账（user_version = SCHEMA_VERSION）
+        // 迁移建表 + 版本记账（user_version = SQLITE_SCHEMA_VERSION）
         {
             let conn = s.inner.conn.lock().unwrap();
             let n: i64 = conn
@@ -9622,7 +9623,7 @@ mod tests {
             let v: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION);
+            assert_eq!(v, SQLITE_SCHEMA_VERSION);
         }
         assert!(s.list_users().unwrap().is_empty());
 
@@ -9799,7 +9800,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "前置：user_version 已记账（v8）");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：user_version 已记账（v8）");
         }
         let s2 = SqliteStore::open_with_dims(&db, 2).unwrap();
         assert!(
@@ -10228,7 +10229,7 @@ mod tests {
                 c.query_row("PRAGMA user_version", [], |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v18");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：新库直开即 v18");
             let e = s.upsert_entity("Healed", "personal:hjx", None).unwrap();
             s.link_entity_alias(&e, "heal-alias", "personal:hjx", "dream.entity")
                 .unwrap();
@@ -10245,7 +10246,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
         }
         // 空表重建：既有别名不恢复（消歧步重扫可再生）；DAO 随即可用
         assert_eq!(
@@ -10903,7 +10904,7 @@ mod tests {
     // 以下测试覆盖 Step 3 明确要求、但六个基础测试未触达的行为。
 
     /// 最低版本拒绝门（2026-12-02 迁移截断，与 [`open_rejects_future_schema_version`]
-    /// 对称）：0 < user_version < SCHEMA_VERSION 的历史中间态库拒绝打开
+    /// 对称）：0 < user_version < SQLITE_SCHEMA_VERSION 的历史中间态库拒绝打开
     /// （含库版本与程序版本），绝不静默盖版本号。
     #[test]
     fn open_rejects_old_schema_version() {
@@ -10911,20 +10912,20 @@ mod tests {
         {
             let s = SqliteStore::open(f.path()).unwrap();
             let c = s.inner.conn.lock().unwrap();
-            c.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            c.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION - 1)
                 .unwrap();
         }
         let err = match SqliteStore::open(f.path()) {
             Ok(_) => panic!(
                 "旧版本库（user_version={}）必须被拒绝门拦截",
-                SCHEMA_VERSION - 1
+                SQLITE_SCHEMA_VERSION - 1
             ),
             Err(e) => e,
         };
         let msg = format!("{err:#}");
         assert!(msg.contains("过旧"), "消息应说明版本过旧：{msg}");
         assert!(
-            msg.contains(&format!("user_version={}", SCHEMA_VERSION - 1)),
+            msg.contains(&format!("user_version={}", SQLITE_SCHEMA_VERSION - 1)),
             "应含库版本：{msg}"
         );
         // 拒开后不得改写版本号
@@ -10935,39 +10936,39 @@ mod tests {
             let ver: i64 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, SCHEMA_VERSION - 1, "拒开后不得改写 user_version");
+            assert_eq!(ver, SQLITE_SCHEMA_VERSION - 1, "拒开后不得改写 user_version");
         }
     }
 
     #[test]
     fn open_rejects_future_schema_version() {
-        // T-B3（T2-M1）前向降级守卫：user_version > SCHEMA_VERSION 的库由
+        // T-B3（T2-M1）前向降级守卫：user_version > SQLITE_SCHEMA_VERSION 的库由
         // 更新版本的 LingTai 创建——拒绝降级打开（明确报错含两个版本号），
         // 绝不静默跑旧迁移/回写版本号
         let f = tempfile::NamedTempFile::new().unwrap();
         {
             let s = SqliteStore::open(f.path()).unwrap();
             let c = s.inner.conn.lock().unwrap();
-            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            c.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION + 1)
                 .unwrap();
         }
         let err = match SqliteStore::open(f.path()) {
             Ok(_) => panic!(
                 "未来版本库（user_version={}）必须拒绝降级打开",
-                SCHEMA_VERSION + 1
+                SQLITE_SCHEMA_VERSION + 1
             ),
             Err(e) => e,
         };
         let msg = format!("{err:#}");
         assert!(msg.contains("拒绝降级"), "消息应说明拒绝降级：{msg}");
         assert!(
-            msg.contains(&format!("{}", SCHEMA_VERSION + 1)),
+            msg.contains(&format!("{}", SQLITE_SCHEMA_VERSION + 1)),
             "应含库版本 {}：{msg}",
-            SCHEMA_VERSION + 1
+            SQLITE_SCHEMA_VERSION + 1
         );
         assert!(
-            msg.contains(&format!("{SCHEMA_VERSION}")),
-            "应含程序支持版本 {SCHEMA_VERSION}：{msg}"
+            msg.contains(&format!("{SQLITE_SCHEMA_VERSION}")),
+            "应含程序支持版本 {SQLITE_SCHEMA_VERSION}：{msg}"
         );
         // 版本号不得被回写（库保持原样，升级程序回来仍能识别）
         let version: i64 = {
@@ -10975,7 +10976,7 @@ mod tests {
             c.query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(version, SCHEMA_VERSION + 1, "拒开后不得改写 user_version");
+        assert_eq!(version, SQLITE_SCHEMA_VERSION + 1, "拒开后不得改写 user_version");
     }
 
     #[test]
@@ -10992,7 +10993,7 @@ mod tests {
         let foreign_keys: i64 = c
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, SCHEMA_VERSION);
+        assert_eq!(user_version, SQLITE_SCHEMA_VERSION);
         assert_eq!(journal, "wal");
         assert_eq!(foreign_keys, 1);
     }
@@ -11480,7 +11481,7 @@ mod tests {
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(
-                v, SCHEMA_VERSION,
+                v, SQLITE_SCHEMA_VERSION,
                 "前置：user_version 已记账（v5+，自愈判定条件）"
             );
         }
@@ -11606,7 +11607,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "前置：user_version 已记账（v6）");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：user_version 已记账（v6）");
         }
         // 重开：表缺失但已记账 → 自愈补建空表（而非把 no such table 留给
         // 首次 ACL 读写）
@@ -12277,7 +12278,7 @@ mod tests {
                 c.query_row("PRAGMA user_version", [], |r| r.get(0))
                     .unwrap()
             };
-            assert_eq!(v, SCHEMA_VERSION, "前置：新库直开即 v13");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "前置：新库直开即 v13");
             let c = s.inner.conn.lock().unwrap();
             c.execute_batch("DROP TABLE handoffs;").unwrap();
         }
@@ -12308,7 +12309,7 @@ mod tests {
             let v: i64 = c
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(v, SCHEMA_VERSION, "自愈不得重拨版本");
+            assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
         }
         // 补建后 DAO 可用（同步 DAO 直用——concrete store 上固有方法
         // 优先于 trait 方法，add_memory 自愈用例同形态）：建单初态 pending
