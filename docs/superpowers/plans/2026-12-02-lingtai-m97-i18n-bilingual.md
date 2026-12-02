@@ -62,13 +62,14 @@ mod tests {
         assert_eq!(negotiate("zh-CN,zh;q=0.9,en;q=0.8", Lang::En), Lang::Zh);
         assert_eq!(negotiate("en;q=0.9,zh;q=0.8", Lang::En), Lang::En);
         assert_eq!(negotiate("zh", Lang::En), Lang::Zh);
+        assert_eq!(negotiate("en;q=0.9,zh", Lang::En), Lang::Zh); // RFC 7231：裸条目 q=1.0 > 0.9（M97-R2 修正原 En 笔误）
         assert_eq!(negotiate("", Lang::En), Lang::En);
     }
 
     #[test]
     fn web_chain() {
         assert_eq!(resolve_web_lang(Some("en"), Some("zh")), Lang::En); // cookie 优先
-        assert_eq!(resolve_web_lang(None, Some("en;q=0.9,zh")), Lang::En);
+        assert_eq!(resolve_web_lang(None, Some("en;q=0.9,zh")), Lang::Zh); // RFC 7231：裸 zh q=1.0 胜（M97-R2 笔误修正）
         assert_eq!(resolve_web_lang(None, None), Lang::Zh); // 缺省 zh
         assert_eq!(resolve_web_lang(Some("bogus"), None), Lang::Zh); // 未知 cookie 回落
     }
