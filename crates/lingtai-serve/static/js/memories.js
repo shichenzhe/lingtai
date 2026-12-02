@@ -2,29 +2,30 @@
 // 数据面：GET /api/memories?type&status&scope&limit&offset&include_expired
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
 import { $, api, esc, init } from "./common.js";
+import { t } from "./i18n.js";
 
 const PAGE = 50;
 const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
 const filters = { scope: "", type: "", status: "", include_expired: false };
 
 const app = init({
-  active: "/app/memories", area: "工作台", crumb: "记忆",
-  title: "记忆库",
+  active: "/app/memories", area: t("common.area.default"), crumb: t("nav.memories"),
+  title: t("mem.title"),
   });
 const { guard } = app;
 
 const TYPE_TAG = {
-  episodic: `<span class="lt-tag blue">情景</span>`,
-  semantic: `<span class="lt-tag green">语义</span>`,
-  procedural: `<span class="lt-tag purple">程序性</span>`,
-  feedback: `<span class="lt-tag gold">反馈</span>`,
-  user: `<span class="lt-tag default">画像</span>`,
+  episodic: `<span class="lt-tag blue">${t("mem.type.episodic")}</span>`,
+  semantic: `<span class="lt-tag green">${t("mem.type.semantic")}</span>`,
+  procedural: `<span class="lt-tag purple">${t("mem.type.procedural")}</span>`,
+  feedback: `<span class="lt-tag gold">${t("mem.type.feedback")}</span>`,
+  user: `<span class="lt-tag default">${t("mem.type.profile")}</span>`,
 };
 const STATUS_TAG = {
-  active: `<span class="lt-tag green">启用</span>`,
-  pending: `<span class="lt-tag gold">待审</span>`,
-  conflict: `<span class="lt-tag red">矛盾</span>`,
-  archived: `<span class="lt-tag default">禁用</span>`,
+  active: `<span class="lt-tag green">${t("mem.status.active")}</span>`,
+  pending: `<span class="lt-tag gold">${t("mem.status.pending")}</span>`,
+  conflict: `<span class="lt-tag red">${t("mem.status.conflict")}</span>`,
+  archived: `<span class="lt-tag default">${t("mem.status.archived")}</span>`,
 };
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
@@ -54,44 +55,44 @@ function render() {
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-body" style="padding:14px 20px">
     <form id="filter-form" class="lt-form" style="grid-template-columns: repeat(auto-fit,minmax(150px,1fr))">
-      <div class="lt-field"><label>范围 scope</label>
+      <div class="lt-field"><label>${t("mem.f.scope")}</label>
         <input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="personal:default"></div>
-      <div class="lt-field"><label>类型</label>
+      <div class="lt-field"><label>${t("mem.f.type")}</label>
         <select class="lt-select" name="type">
-          <option value="">全部</option>
-          <option value="episodic"${filters.type === "episodic" ? " selected" : ""}>情景 episodic</option>
-          <option value="semantic"${filters.type === "semantic" ? " selected" : ""}>语义 semantic</option>
-          <option value="procedural"${filters.type === "procedural" ? " selected" : ""}>程序性 procedural</option>
-          <option value="feedback"${filters.type === "feedback" ? " selected" : ""}>反馈 feedback</option>
-          <option value="user"${filters.type === "user" ? " selected" : ""}>画像 user</option>
+          <option value="">${t("mem.opt.all")}</option>
+          <option value="episodic"${filters.type === "episodic" ? " selected" : ""}>${t("mem.opt.episodic")}</option>
+          <option value="semantic"${filters.type === "semantic" ? " selected" : ""}>${t("mem.opt.semantic")}</option>
+          <option value="procedural"${filters.type === "procedural" ? " selected" : ""}>${t("mem.opt.procedural")}</option>
+          <option value="feedback"${filters.type === "feedback" ? " selected" : ""}>${t("mem.opt.feedback")}</option>
+          <option value="user"${filters.type === "user" ? " selected" : ""}>${t("mem.opt.profile")}</option>
         </select></div>
-      <div class="lt-field"><label>状态</label>
+      <div class="lt-field"><label>${t("mem.f.status")}</label>
         <select class="lt-select" name="status">
-          <option value="">全部</option>
-          <option value="active"${filters.status === "active" ? " selected" : ""}>启用 active</option>
-          <option value="pending"${filters.status === "pending" ? " selected" : ""}>待审 pending</option>
-          <option value="conflict"${filters.status === "conflict" ? " selected" : ""}>矛盾 conflict</option>
-          <option value="archived"${filters.status === "archived" ? " selected" : ""}>禁用 archived</option>
+          <option value="">${t("mem.opt.all")}</option>
+          <option value="active"${filters.status === "active" ? " selected" : ""}>${t("mem.opt.active")}</option>
+          <option value="pending"${filters.status === "pending" ? " selected" : ""}>${t("mem.opt.pending")}</option>
+          <option value="conflict"${filters.status === "conflict" ? " selected" : ""}>${t("mem.opt.conflict")}</option>
+          <option value="archived"${filters.status === "archived" ? " selected" : ""}>${t("mem.opt.archived")}</option>
         </select></div>
-      <div class="lt-field"><label>含过期</label>
+      <div class="lt-field"><label>${t("mem.f.expired")}</label>
         <select class="lt-select" name="include_expired">
-          <option value="">否（缺省）</option>
-          <option value="1"${filters.include_expired ? " selected" : ""}>是（治理巡检）</option>
+          <option value="">${t("mem.opt.exp.no")}</option>
+          <option value="1"${filters.include_expired ? " selected" : ""}>${t("mem.opt.exp.yes")}</option>
         </select></div>
-      <div class="lt-field"><button class="lt-btn primary" type="submit">搜 索</button>
-        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">重 置</button></div>
+      <div class="lt-field"><button class="lt-btn primary" type="submit">${t("mem.search")}</button>
+        <button class="lt-btn" type="button" id="btn-reset" style="margin-left:8px">${t("mem.reset")}</button></div>
     </form>
   </div>
 </div>`;
 
   const table = state.rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>标题 / 摘要</th><th>类型</th><th>范围</th>
-        <th>状态</th><th>置信度</th><th>修改时间</th></tr></thead>
+      <thead><tr><th>${t("mem.h.title")}</th><th>${t("mem.h.type")}</th><th>${t("mem.h.scope")}</th>
+        <th>${t("mem.h.status")}</th><th>${t("mem.h.conf")}</th><th>${t("mem.h.modified")}</th></tr></thead>
       <tbody>${state.rows.map((m) => `
-        <tr class="rowlink" data-x="${esc(m.id)}" title="点击进详情">
+        <tr class="rowlink" data-x="${esc(m.id)}" title="${t("mem.rowdetail")}">
           <td class="strong" style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
-            ${esc(m.title?.trim() || (m.body ?? "").slice(0, 46) || "（无题）")}</td>
+            ${esc(m.title?.trim() || (m.body ?? "").slice(0, 46)) || t("mem.untitled")}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
           <td><code>${esc(m.scope)}</code></td>
           <td>${STATUS_TAG[m.status] ?? esc(m.status)}</td>
@@ -100,13 +101,13 @@ function render() {
         </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
-       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>当前筛选下无记忆行</div>`;
+       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("mem.empty")}</div>`;
 
   const pager = `
 <div class="lt-pager">
-  <span class="lt-tag default no-dot">第 ${state.offset + 1}–${state.offset + state.rows.length} 条</span>
-  <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>← 上一页</button>
-  <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>下一页 →</button>
+  <span class="lt-tag default no-dot">${t("mem.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) })}</span>
+  <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>${t("mem.prev")}</button>
+  <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("mem.next")}</button>
 </div>`;
 
   $("page-body").innerHTML = state.loading
