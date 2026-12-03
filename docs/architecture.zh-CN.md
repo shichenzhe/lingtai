@@ -90,14 +90,17 @@ lingtai/
 │   │   ├── chat.rs      #   ChatClient（补全；缺省 60s 总超时，with_timeout_secs
 │   │   │                #   可收紧预算）
 │   │   ├── embed.rs     #   EmbedClient（embed / embed_queries）
-│   │   ├── rerank.rs    #   RerankFormat（tei/cohere）+ RerankerCfg
+│   │   ├── rerank.rs    #   RerankFormat（tei/cohere）+ RerankerCfg +
+│   │   │                #   Reranker HTTP 客户端（批 6 T1 自 core vector.rs
+│   │   │                #   归位；5 wiremock 测试随迁）
 │   │   └── config.rs    #   ChatCfg / EmbedCfg（[llm.*] 配置面）
 │   ├── lingtai-memory   # 记忆写入域落地（批 5；依赖 types+store，Lingtai
 │   │                    #   门面保留一行委托）——
-│   │   ├── events.rs    #   events 表审计常量单源（12 个；值逐字节不变，
-│   │   │                #   旧式 *_EVENT_KIND 统一 EVENT_* 前缀）
-│   │   ├── service.rs   #   MemoryService——19 个记忆写入方法自 Lingtai 门面
-│   │   │                #   迁入（audit 私有 2 随迁；按调用借用门面持有的
+│   │   ├── events.rs    #   events 表审计常量单源（12 个 = 10 事件 kind +
+│   │   │                #   2 辅助 INVALIDATE_ACTOR/INVALIDATE_EVENT_IDS_MAX；
+│   │   │                #   值逐字节不变，旧式 *_EVENT_KIND 统一 EVENT_* 前缀）
+│   │   ├── service.rs   #   MemoryService——18 个迁移体自 Lingtai 门面迁入
+│   │   │                #   （16 pub + audit 私有 2；按调用借用门面持有的
 │   │   │                #   run_context / 软失效开关槽位）
 │   │   ├── ledger.rs    #   LedgerService——5 个底账方法（capture /
 │   │   │                #   capture_timed / index_transcript / deindex_transcript /
@@ -107,27 +110,46 @@ lingtai/
 │   │   │                #   （transcript_indexable / embed_transcript /
 │   │   │                #   transcript_index_add / transcript_index_delete，
 │   │   │                #   supertrait = WriteHooks）；core 的 Lingtai 实现之
-│   │   │                #   （批 6 SearchEngine 接棒）；服务按调用经
+│   │   │                #   （批 6 起转发 lingtai-search 引擎）；服务按调用经
 │   │   │                #   mem_svc()/ledger_svc() 构造——无 Arc 环
-│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面、LLM 客户端与
-│   │                    #   记忆/底账写入服务已迁出（backend/sqlite/pg/export →
-│   │                    #   lingtai-store、model/query/pointer → lingtai-types、
-│   │                    #   chat/embed/rerank/config → lingtai-llm、memory-write
-│   │                    #   19 + 底账 5 → lingtai-memory〔门面一行委托〕）；旧路径
-│   │                    #   （backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
-│   │                    #   llm.rs/export.rs）过渡期保留为 re-export shim
+│   ├── lingtai-search   # 检索域落地（批 6；依赖 types+store+llm，Lingtai
+│   │                    #   门面保留一行委托）——
+│   │   ├── engine.rs    #   SearchEngine——门面检索方法族迁入（BM25/向量
+│   │   │                #   双路融合 + 条件 rerank + transcripts 段通道 +
+│   │   │                #   嵌入回填）；hybrid_search_inner 七阶段拆分、
+│   │   │                #   SearchPlan 显式传递（阶段独享局部留各阶段函数、
+│   │   │                #   跨阶段产物乘 plan）
+│   │   ├── tuning.rs    #   SearchTuning——门面 13 调参槽位收敛单一结构一次
+│   │   │                #   赋值；钳制语义在 normalized() 单点收编
+│   │   ├── index.rs     #   Indexer + TranscriptIndexer（jieba + tantivy BM25；
+│   │   │                #   兼任 pg_search 查询侧预分词器）
+│   │   ├── vector.rs    #   Embedder/Reranker 薄包装 + 余弦/RRF/时间加权
+│   │   │                #   纯函数
+│   │   └── timeannot.rs #   TranscriptRender + 确定性时间标注原语（无 LLM、
+│   │                    #   无 IO）
+│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面、LLM 客户端、
+│   │                    #   记忆/底账写入服务与检索面已迁出（backend/sqlite/
+│   │                    #   pg/export → lingtai-store、model/query/pointer →
+│   │                    #   lingtai-types、chat/embed/rerank/config → lingtai-llm、
+│   │                    #   memory-write 18 + 底账 5 → lingtai-memory、
+│   │                    #   index/vector/timeannot + SearchEngine → lingtai-search，
+│   │                    #   门面均一行委托）；旧路径（backend.rs/sqlite.rs/
+│   │                    #   pg.rs/model.rs/tpointer.rs/llm.rs/index.rs/vector.rs/
+│   │                    #   timeannot.rs/export.rs）过渡期保留为 re-export shim
 │   │   ├── graph.rs     #   GraphBackend 适配层：三法 × 三实现
 │   │   │                #   Relational（递归 CTE）/ Age（openCypher，cypher_escape）/
 │   │   │                #   Neo4j（bolt 原生参数绑定 + EdgeMirrorHook 最终一致镜像）
-│   │   ├── lib.rs       #   Lingtai 门面：hybrid_search / BM25 分路 / 加权 /
-│   │   │                #   explain / 行级过滤谓词 + 实体图谱查询面（graph_hits）
-│   │   ├── vector.rs    #   rrf_fuse/rrf_add_road/cosine/recency_boost 纯函数
-│   │   │                #   + Embedder/Reranker 注入结构（HTTP 客户端与
-│   │   │                #   RerankFormat 归一已迁 lingtai-llm；vector::
-│   │   │                #   RerankFormat 路径保留 re-export）
+│   │   ├── lib.rs       #   Lingtai 门面：检索 pub 方法一行委托 lingtai-search
+│   │   │                #   引擎（另留 embedder/reranker/query-rewriter 三注入器）、
+│   │   │                #   WriteHooks/LedgerHooks impl 留此转发引擎 +
+│   │   │                #   实体图谱查询面（graph_hits）
+│   │   ├── vector.rs    #   shim——向量召回部件（Embedder/Reranker 包装 +
+│   │   │                #   融合纯函数）已迁 lingtai-search（批 6）；Reranker
+│   │   │                #   HTTP 客户端归 lingtai-llm::rerank（批 6 T1）
 │   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text -> (String, usize)
-│   │   ├── index.rs     #   tantivy BM25 索引（sqlite 全链路 / PG 逃生舱；
-│   │   │                #   兼任 pg_search 查询侧预分词器 tokenize_query）
+│   │   ├── index.rs     #   shim——tantivy BM25 索引（Indexer/
+│   │   │                #   TranscriptIndexer）已迁 lingtai-search（批 6）
+│   │   ├── timeannot.rs #   shim——时间标注原语已迁 lingtai-search（批 6）
 │   │   └── export.rs    #   shim——Markdown 逃生舱导出已迁 lingtai-store（批 5）；
 │   │   │                #   8 个内嵌测试留驻（其中 2 个经 Lingtai 门面建库断言）
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ registry 11 家实现
@@ -182,13 +204,21 @@ lingtai/
 > `RerankFormat` 随迁（解除 llm → vector 依赖），lingtai-core 保留 `llm.rs`
 > shim 与 `vector::RerankFormat` re-export。`lingtai-memory` 已落地（批 5）——
 > 记忆写入域（下游 types+store）：events 表审计常量收敛 `events.rs` 单点（12 个
-> 常量、值逐字节不变、旧式 `*_EVENT_KIND` 统一 `EVENT_*` 前缀），19 个记忆写入
-> 方法与 5 个底账方法自 `Lingtai` 门面迁入 `MemoryService`/`LedgerService`
+> 常量 = 10 事件 kind + 2 辅助 INVALIDATE_ACTOR/INVALIDATE_EVENT_IDS_MAX、
+> 值逐字节不变、旧式 `*_EVENT_KIND` 统一 `EVENT_*` 前缀），18 个记忆写入迁移体
+> （16 pub + 2 私有 audit）与 5 个底账方法自 `Lingtai` 门面迁入 `MemoryService`/`LedgerService`
 > （门面保留一行委托；`index_transcript` 零消费委托已删），跨域检索副作用经
-> `WriteHooks`/`LedgerHooks` 端口注入（暂由 core 的 Lingtai 实现，批 6
-> SearchEngine 接棒），`export.rs` 归 `lingtai-store`（compliance 面同居，core
-> 留 re-export shim 与内嵌测试）。门面现余 search 43 + 实体图谱面 9 + export
-> 薄壳 3 + infra 6，批 6/8 归位。上图为过渡态拓扑，随批次落地滚动更新。
+> `WriteHooks`/`LedgerHooks` 端口注入（core 的 Lingtai 实现，批 6 起转发
+> lingtai-search 引擎），`export.rs` 归 `lingtai-store`（compliance 面同居，core
+> 留 re-export shim 与内嵌测试）。`lingtai-search` 已落地（批 6）——检索面：
+> index/vector/timeannot 自 lingtai-core 迁入（core 留路径 shim），`Reranker`
+> HTTP 客户端归 `lingtai-llm::rerank`（T1，5 wiremock 测试随迁），门面检索方法族
+> 落到 `SearchEngine`、`SearchTuning` 将 13 个调参 setter 收敛为单一结构一次赋值
+> （serve 启动 13 次 set_* 归一为一次 apply；钳制语义在 `normalized()` 单点），
+> 单函数 `hybrid_search_inner` 拆为七阶段管线、`SearchPlan` 显式传递（求值顺序
+> 零变化）；门面保留一行委托与三部件注入器（embedder/reranker/query-rewriter），
+> `WriteHooks`/`LedgerHooks` impl 留 core 转发引擎。门面现余实体图谱面（批 8
+> 归位）与 export 薄壳/infra。上图为过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 

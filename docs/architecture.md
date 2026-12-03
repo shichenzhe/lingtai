@@ -94,17 +94,20 @@ lingtai/
 │   │   ├── chat.rs      #   ChatClient (completions; 60s default total timeout,
 │   │   │                #   with_timeout_secs tightens budgets)
 │   │   ├── embed.rs     #   EmbedClient (embed / embed_queries)
-│   │   ├── rerank.rs    #   RerankFormat (tei/cohere) + RerankerCfg
+│   │   ├── rerank.rs    #   RerankFormat (tei/cohere) + RerankerCfg + the
+│   │   │                #   Reranker HTTP client (homed here in batch 6 T1
+│   │   │                #   from core's vector.rs; 5 wiremock tests along)
 │   │   └── config.rs    #   ChatCfg / EmbedCfg (the [llm.*] config face)
 │   ├── lingtai-memory   # memory-write domain landed (batch 5; depends on
 │   │                    #   types+store, the Lingtai facade keeps one-line
 │   │                    #   delegations) —
-│   │   ├── events.rs    #   events-table audit constants single-sourced (12,
-│   │   │                #   values byte-identical, legacy *_EVENT_KIND unified
-│   │   │                #   under the EVENT_* prefix)
-│   │   ├── service.rs   #   MemoryService — the 19 memory-write methods moved
-│   │   │                #   in from the Lingtai facade (the 2 private audit
-│   │   │                #   helpers along; borrows the facade-held run_context
+│   │   ├── events.rs    #   events-table audit constants single-sourced (12 =
+│   │   │                #   10 event kinds + 2 auxiliaries INVALIDATE_ACTOR /
+│   │   │                #   INVALIDATE_EVENT_IDS_MAX; values byte-identical,
+│   │   │                #   legacy *_EVENT_KIND unified under the EVENT_* prefix)
+│   │   ├── service.rs   #   MemoryService — 18 migration bodies moved in from
+│   │   │                #   the Lingtai facade (16 pub + the 2 private audit
+│   │   │                #   helpers; borrows the facade-held run_context
 │   │   │                #   / invalidate-on-rewrite slots per call)
 │   │   ├── ledger.rs    #   LedgerService — the 5 ledger methods (capture /
 │   │   │                #   capture_timed / index_transcript / deindex_transcript /
@@ -114,33 +117,59 @@ lingtai/
 │   │   │                #   + LedgerHooks (transcript_indexable / embed_transcript /
 │   │   │                #   transcript_index_add / transcript_index_delete,
 │   │   │                #   supertrait = WriteHooks); core's Lingtai implements
-│   │   │                #   them (the batch 6 SearchEngine takes over); services
-│   │   │                #   are built per call via mem_svc()/ledger_svc() — no Arc cycles
+│   │   │                #   them, forwarding to the lingtai-search engine
+│   │   │                #   (batch 6); services are built per call via
+│   │   │                #   mem_svc()/ledger_svc() — no Arc cycles
+│   ├── lingtai-search   # retrieval domain landed (batch 6; depends on
+│   │                    #   types+store+llm, the Lingtai facade keeps
+│   │                    #   one-line delegations) —
+│   │   ├── engine.rs    #   SearchEngine — the facade's retrieval method
+│   │   │                #   family moved in (BM25/vector dual-road fusion +
+│   │   │                #   conditional rerank + the transcripts segment
+│   │   │                #   channel + embed backfill); hybrid_search_inner
+│   │   │                #   split into a seven-stage pipeline, SearchPlan
+│   │   │                #   passed explicitly (stage-local vars stay in the
+│   │   │                #   stage fns, cross-stage products ride the plan)
+│   │   ├── tuning.rs    #   SearchTuning — the 13 facade tuning slots
+│   │   │                #   collapsed into one struct assigned at once;
+│   │   │                #   clamping semantics single-sourced in normalized()
+│   │   ├── index.rs     #   Indexer + TranscriptIndexer (jieba + tantivy BM25;
+│   │   │                #   doubles as the pg_search query-side pre-tokenizer)
+│   │   ├── vector.rs    #   Embedder/Reranker thin wrappers + cosine / RRF /
+│   │   │                #   recency pure functions
+│   │   └── timeannot.rs #   TranscriptRender + deterministic time-notation
+│   │                    #   primitives (no LLM, no IO)
 │   ├── lingtai-core     # domain kernel (no axum dependency face) — storage, the
-│   │                    #   LLM clients, and the memory/ledger write services have
-│   │                    #   moved out (backend/sqlite/pg/export -> lingtai-store,
-│   │                    #   model/query/pointer -> lingtai-types,
-│   │                    #   chat/embed/rerank/config -> lingtai-llm, memory-write
-│   │                    #   19 + ledger 5 -> lingtai-memory with the facade
-│   │                    #   keeping one-line delegations); the old paths
-│   │                    #   (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
-│   │                    #   llm.rs/export.rs) remain as re-export shims during
-│   │                    #   the transition
+│   │                    #   LLM clients, the memory/ledger write services, and
+│   │                    #   the retrieval face have moved out (backend/sqlite/
+│   │                    #   pg/export -> lingtai-store, model/query/pointer ->
+│   │                    #   lingtai-types, chat/embed/rerank/config -> lingtai-llm,
+│   │                    #   memory-write 18 + ledger 5 -> lingtai-memory,
+│   │                    #   index/vector/timeannot + SearchEngine -> lingtai-search,
+│   │                    #   the facades keeping one-line delegations); the old
+│   │                    #   paths (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
+│   │                    #   llm.rs/index.rs/vector.rs/timeannot.rs/export.rs)
+│   │                    #   remain as re-export shims during the transition
 │   │   ├── graph.rs     #   GraphBackend adapter: three traversals x three implementations
 │   │   │                #   Relational (recursive CTE) / Age (openCypher, cypher_escape) /
 │   │   │                #   Neo4j (bolt native parameter binding + EdgeMirrorHook
 │   │   │                #   eventually-consistent mirror)
-│   │   ├── lib.rs       #   Lingtai facade: hybrid_search / BM25 road split / weighting /
-│   │   │                #   explain / row-level filter predicate + entity-graph query
+│   │   ├── lib.rs       #   Lingtai facade: the retrieval pub methods one-line
+│   │   │                #   delegate to the lingtai-search engine (plus the
+│   │   │                #   embedder/reranker/query-rewriter injectors), and
+│   │   │                #   the WriteHooks/LedgerHooks impls stay here
+│   │   │                #   forwarding to the engine + entity-graph query
 │   │   │                #   face (graph_hits)
-│   │   ├── vector.rs    #   rrf_fuse/rrf_add_road/cosine/recency_boost pure functions
-│   │   │                #   + Embedder/Reranker injection structs (the HTTP clients
-│   │   │                #   and RerankFormat normalization moved to lingtai-llm;
-│   │   │                #   vector::RerankFormat stays re-exported)
+│   │   ├── vector.rs    #   shim — the vector-recall component (Embedder/
+│   │   │                #   Reranker wrappers + fusion pure functions) moved
+│   │   │                #   to lingtai-search (batch 6); the Reranker HTTP
+│   │   │                #   client homed in lingtai-llm::rerank (batch 6 T1)
 │   │   ├── redact.rs    #   16+ sensitive-pattern regex library, redact_text -> (String, usize)
-│   │   ├── index.rs     #   tantivy BM25 index (sqlite full pipeline / PG escape hatch;
-│   │   │                #   doubles as the pg_search query-side pre-tokenizer
-│   │   │                #   tokenize_query)
+│   │   ├── index.rs     #   shim — the tantivy BM25 index (Indexer /
+│   │   │                #   TranscriptIndexer) moved to lingtai-search
+│   │   │                #   (batch 6)
+│   │   ├── timeannot.rs #   shim — the time-notation primitives moved to
+│   │   │                #   lingtai-search (batch 6)
 │   │   └── export.rs    #   shim — the Markdown escape-hatch export moved to
 │   │   │                #   lingtai-store (batch 5); the 8 embedded tests stay
 │   │   │                #   here (2 of them build via the Lingtai facade)
@@ -210,17 +239,29 @@ lingtai/
 > with `RerankFormat` moving along (freeing the llm → vector dependency), lingtai-core
 > keeping the `llm.rs` shim plus the `vector::RerankFormat` re-export. `lingtai-memory`
 > has landed (batch 5) — the memory-write domain (types+store downstream): the 12
-> events-table audit constants single-sourced in `events.rs` (values byte-identical,
-> the legacy `*_EVENT_KIND` spellings unified under `EVENT_*`), the 19 memory-write
-> methods and the 5 ledger methods moved out of the `Lingtai` facade into
+> events-table audit constants single-sourced in `events.rs` (10 event kinds + the
+> 2 auxiliaries INVALIDATE_ACTOR/INVALIDATE_EVENT_IDS_MAX; values byte-identical,
+> the legacy `*_EVENT_KIND` spellings unified under `EVENT_*`), the 18 memory-write
+> migration bodies (16 pub + 2 private audit) and the 5 ledger methods moved out
+> of the `Lingtai` facade into
 > `MemoryService`/`LedgerService` (the facade keeps one-line delegations;
 > `index_transcript`'s zero-consumer delegation was deleted), the cross-domain retrieval
 > side effects flowing through the `WriteHooks`/`LedgerHooks` ports (implemented by
-> core's Lingtai for now, the batch 6 SearchEngine takes over), and `export.rs` moved
+> core's Lingtai, forwarding to the lingtai-search engine since batch 6), and `export.rs` moved
 > to `lingtai-store` (compliance face co-located; lingtai-core keeps a re-export shim
-> with the embedded tests). The facade is thus left with search (43) + the entity-graph
-> face (9) + export thin shells (3) + infra (6), homed in batches 6/8. The tree above is
-> the transitional shape and rolls forward as batches land.
+> with the embedded tests). `lingtai-search` has landed (batch 6) — the retrieval
+> face: index/vector/timeannot moved in from lingtai-core (which keeps the path
+> shims), the `Reranker` HTTP client homed in `lingtai-llm::rerank` (T1, 5 wiremock
+> tests along), the facade's retrieval method family re-homed on `SearchEngine` with
+> `SearchTuning` collapsing the 13 tuning setters into one assigned-at-once struct
+> (serve startup goes 13 setter calls to one apply; clamping single-sourced in
+> `normalized()`), and the single-function `hybrid_search_inner` split into a
+> seven-stage pipeline with `SearchPlan` passed explicitly (evaluation order
+> unchanged); the facade keeps one-line delegations plus the three component
+> injectors (embedder/reranker/query-rewriter), and the `WriteHooks`/`LedgerHooks`
+> impls stay in core forwarding to the engine. The facade is thus left with the
+> entity-graph face (homed in batch 8) plus the export thin shells and infra.
+> The tree above is the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 
