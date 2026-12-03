@@ -1199,9 +1199,9 @@ fn config_dream_entity_graph_defaults_override_and_clamp() {
     assert_eq!(cfg.dream.audit_sample, 5);
 }
 
-// ---- 冻结契约：config.example.toml 零生效键 ----
+// ---- 参考配置件：config.example.toml / config.server.example.toml ----
 
-/// 递归收集生效键（dotted path；数组元素带 [] 下标）。
+/// 递归收集生效键（dotted path；数组元素带 [] 下标；空数组不产键）。
 fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
     match v {
         toml::Value::Table(t) => {
@@ -1223,9 +1223,131 @@ fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
-/// R-M3-1 两半的后一半：accept-m1.sh 以 sed 消费 config.example.toml
-/// 起 serve，任何新增**生效**键都会弄破冻结验收——本回归锁定 example
-/// 的生效键集与 M1/M2 完全一致（M3 的 backend/dsn/dims 只能以注释示例）。
+/// 参考配置件全键清单：结构体族中**有具体缺省值**的键（67 具名——
+/// `ingest.agents`/`governance.require_approval` 缺省空数组，不产
+/// dotted path，值层由缺省全等断言覆盖）。缺省 = 不写的能力段
+/// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]`/
+/// `[storage.graph]` 族与可选键如 `server.auth_token`/
+/// `dream.encode_prompt`）以注释示例文档化，不在生效集。结构体族新增
+/// 键须同步本清单与两件参考配置——本测试族即守卫（键拼错会被 serde
+/// 静默吞掉〔结构体族不 deny 未知键〕，生效集比对才是「可解析」的
+/// 真守卫；缺省值漂移由缺省全等断言拦截）。
+fn reference_config_effective_keys() -> Vec<String> {
+    let mut keys: Vec<String> = [
+        // [server]
+        "server.bind",
+        "server.cookie_secure",
+        "server.role",
+        "server.rate_limit_per_min",
+        // [storage] / [storage.postgres]（sqlite 形态下不生效，值=缺省）
+        "storage.backend",
+        "storage.data_dir",
+        "storage.postgres.max_pool",
+        "storage.postgres.bm25_backend",
+        "storage.postgres.graph_backend",
+        "storage.postgres.guard_probe_secs",
+        // [backup]
+        "backup.strategy",
+        "backup.interval_secs",
+        "backup.keep",
+        // [dream]
+        "dream.schedule_secs",
+        "dream.default_user",
+        "dream.audit_sample",
+        "dream.upgrade_scan",
+        "dream.merge_scan",
+        "dream.decay_soft_days",
+        "dream.decay_hard_days",
+        "dream.redact",
+        "dream.profile",
+        "dream.invalidate_on_rewrite",
+        "dream.audit_on_write",
+        "dream.promote",
+        "dream.promote_scan",
+        "dream.promote_confidence_floor",
+        "dream.generalize_confidence_floor",
+        "dream.promote_dedup_sim",
+        // [dream.link] / [dream.entity_graph] / [dream.feedback]
+        "dream.link.top_n",
+        "dream.link.sim_floor",
+        "dream.entity_graph.enabled",
+        "dream.entity_graph.hops",
+        "dream.feedback.rejected_floor",
+        "dream.feedback.actors_floor",
+        "dream.feedback.window_days",
+        // [gen]
+        "gen.l0",
+        "gen.l0_sessions",
+        "gen.l0_lines",
+        // [search]
+        "search.recency_weight",
+        "search.confidence_weight",
+        "search.recency_tau_days",
+        "search.rrf_k",
+        "search.bm25_road_weight",
+        "search.vec_road_weight",
+        "search.query_rewrite",
+        "search.rerank_top",
+        "search.rerank_context",
+        "search.query_rewrite_roads",
+        "search.hybrid_recall",
+        "search.transcript_enabled",
+        "search.transcript_top_k",
+        "search.transcript_budget_tokens",
+        "search.adjacent_w",
+        "search.transcript_render",
+        // [ingest]（agents 空数组不产键）
+        "ingest.interval_secs",
+        "ingest.quiet_secs",
+        // [webhook]
+        "webhook.interval_secs",
+        "webhook.batch",
+        "webhook.max_attempts",
+        "webhook.backoff_base_secs",
+        "webhook.backoff_cap_secs",
+        "webhook.disable_after_skips",
+        // [transcripts] / [mcp] / [prospective]
+        "transcripts.retention_days",
+        "transcripts.interval_secs",
+        "mcp.skills_supply",
+        "prospective.scan_secs",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    keys.sort();
+    keys
+}
+
+/// 能力段的文档存在性守卫：两件参考配置都须以注释示例完整文档化这些段
+/// （整段误删即失败；键值语义由生效集比对与缺省全等断言覆盖，此处只
+/// 锁「文档化」这件事本身）。
+fn assert_capability_sections_documented(raw: &str) {
+    for section in [
+        "[auth.ldap]",
+        "[auth.oauth]",
+        "[llm.chat]",
+        "[llm.chat_small]",
+        "[llm.embedding]",
+        "[llm.reranker]",
+        "[llm.vision]",
+        "[search.type_weights]",
+        "[storage.graph]",
+        "[storage.graph.neo4j]",
+        "[ingest.roots]",
+    ] {
+        let documented = format!("# {section}");
+        assert!(
+            raw.contains(documented.as_str()),
+            "能力段 {section} 须以注释示例完整文档化"
+        );
+    }
+}
+
+/// 参考配置件锁（本地件）：「全部文档化键可解析 + 缺省值与代码缺省
+/// 一致」——生效键集 = 全键清单（67 具名键），整件解析值与
+/// [`ServeConfig::default`] **全等**（复制本件为 config.toml 即得缺省
+/// 行为）。
 #[test]
 fn example_config_effective_keys_frozen() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config.example.toml");
@@ -1236,19 +1358,17 @@ fn example_config_effective_keys_frozen() {
     keys.sort();
     assert_eq!(
         keys,
-        vec![
-            "backup.interval_secs",
-            "backup.keep",
-            "backup.strategy",
-            "server.bind",
-            "storage.data_dir",
-        ],
-        "config.example.toml 生效键集必须冻结（新增键请进 config.server.example.toml\
-             或以注释示例）"
+        reference_config_effective_keys(),
+        "config.example.toml 生效键集 = 全键清单（能力段以注释示例文档化，\
+         不进生效集——键拼错/漏文档化/多键即此断言失败）"
     );
-    // 反序列化到 ServeConfig 也走通：缺省 backend=sqlite（M1 行为不变）
     let cfg: ServeConfig = toml::from_str(&raw).unwrap();
-    assert_eq!(cfg.storage.backend, "sqlite");
+    assert_eq!(
+        cfg,
+        ServeConfig::default(),
+        "config.example.toml 生效值须与代码缺省全等（缺省值漂移即此断言失败）"
+    );
+    assert_capability_sections_documented(&raw);
 }
 
 /// M82：chat_small/vision 缺省 None（零漂移）；配齐时逐字段解析。
@@ -1278,7 +1398,9 @@ model = "vlm"
     assert_eq!(cfg.llm.vision.as_ref().unwrap().model, "vlm");
 }
 
-/// PG 部署模板（M3-4 交付物）：占位 dsn 可解析，backend/max_pool 就位。
+/// 参考配置件锁（PG 模板件）：生效键集 = 全键清单 + `storage.postgres.dsn`
+/// 占位（68 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
+///（"postgres"）与 dsn 两处），其余键生效值与代码缺省全等。
 #[test]
 fn server_example_template_parses() {
     let path = concat!(
@@ -1286,10 +1408,29 @@ fn server_example_template_parses() {
         "/../../config.server.example.toml"
     );
     let raw = std::fs::read_to_string(path).unwrap();
+    let val: toml::Value = toml::from_str(&raw).unwrap();
+    let mut keys = Vec::new();
+    effective_keys(&val, "", &mut keys);
+    keys.sort();
+    let mut manifest = reference_config_effective_keys();
+    manifest.push("storage.postgres.dsn".into());
+    manifest.sort();
+    assert_eq!(
+        keys, manifest,
+        "config.server.example.toml 生效键集 = 全键清单 + dsn 占位\
+         （键拼错/漏文档化/多键即此断言失败）"
+    );
     let cfg: ServeConfig = toml::from_str(&raw).unwrap();
     assert_eq!(cfg.storage.backend, "postgres");
     assert!(cfg.storage.postgres.dsn.is_some(), "模板应带 dsn 占位");
-    assert!(cfg.storage.postgres.max_pool >= 1);
+    let mut expect = ServeConfig::default();
+    expect.storage.backend = "postgres".into();
+    expect.storage.postgres.dsn = cfg.storage.postgres.dsn.clone();
+    assert_eq!(
+        cfg, expect,
+        "PG 参考件除 backend=postgres 与 dsn 占位外，全键生效值 = 代码缺省"
+    );
+    assert_capability_sections_documented(&raw);
 }
 
 /// M54 SEC-4 静态断言：集群形态 nginx 样例的 access log 不落 query
