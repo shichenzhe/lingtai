@@ -1,15 +1,17 @@
 //! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43/M44/M46）：周期触发编码级
-//! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
+//! [`lingtai_dream::encode_pass`]、纠错级 [`fn@lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
-//! 衰减级 [`lingtai_dream::decay_pass`]、链接级
+//! 衰减级 [`lingtai_dream::decay_pass`]、反馈级
+//! [`lingtai_dream::feedback::feedback_pass`]、链接级
 //! [`lingtai_dream::link_pass`]、实体级 [`lingtai_dream::entity_pass`]
 //!（M46，spec 2026-11-24 实体图谱——水位后新 active 记忆的 LLM 三元组
 //! 抽取 + 规范化合并落 entities/entity_relations；enabled 缺省关）与
 //! 晋升级 [`lingtai_dream::promote_pass`]
 //!（M44 第八位，L1 personal→project 晋升 + L2 project→team 泛化；
-//! encode → audit → upgrade → merge → profile → decay → link → entity
-//! → promote 同轮先后执行；M43 起 encode 每条新记忆入库后
+//! encode → audit → upgrade → merge → profile → decay → feedback →
+//! link → entity → promote 同轮先后执行，序单点权威 =
+//! [`lingtai_dream::PASS_ORDER`]；M43 起 encode 每条新记忆入库后
 //! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内逐条
 //! 调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
@@ -56,7 +58,7 @@ use crate::{AppState, ServeConfig};
 pub const ENCODE_BATCH: usize = 20;
 
 /// M82：dream 双客户端（R-M82-2）。路由表（R-M82-3，对齐 Graphiti 口径）：
-/// small = audit/audit_write/entity/link/merge/promote（判别/抽取）；
+/// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
 struct DreamChats {
     main: Option<Arc<ChatClient>>,
@@ -108,8 +110,8 @@ impl DreamChats {
 /// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
 /// 控制意图静默失败；评测冻结库用 0 即真冻结）；非 0 值钳 ≥1；首个
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
-/// （encode → audit → upgrade → merge → profile → decay → link →
-/// promote 同轮）。
+/// （encode → audit → upgrade → merge → profile → decay → feedback →
+/// link → entity → promote 同轮）。
 /// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     // 0 = off（M35 终审 F-1）：返回 trivial 任务保 JoinHandle 签名（同

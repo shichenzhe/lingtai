@@ -4,7 +4,7 @@
 //! 一轮流程（逐 owner 同构，沿 M18 逐 owner 水位模式）：
 //!
 //! 1. **owners 集** = memories 中 `personal:` 前缀持有者经
-//!    [`crate::encode::owner_of_scope_str`] 逆映射（profile pass 同款先例
+//!    [`crate::common::owner_of_scope_str`] 逆映射（profile pass 同款先例
 //!    ——链接级的输入是**记忆**不是 transcripts，故不并
 //!    `transcript_owners()`；只有手工记忆/画像件而无 transcripts 的库
 //!    持有者同样产边）。映射以 [`DEFAULT_OWNER`] 为锚：scope
@@ -62,7 +62,7 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{
+use crate::common::{
     DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
     truncate_chars,
 };

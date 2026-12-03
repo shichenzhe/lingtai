@@ -379,7 +379,7 @@ impl Default for GenCfg {
 /// Rewrite 三态判定仍返回但不联动，见 spec §12.10-4）。M21 起接 `link`
 ///（链接级第七位参数，见 [`LinkCfg`]——整段缺省时链接级照跑缺省参数）。
 /// M43 起接 `audit_on_write`（on-write 横向对账开关，缺省开——encode
-/// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream audit_write）。
+/// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream cross_check）。
 /// M44 起接晋升级五键（spec §2.2：`promote`/`promote_scan`/
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
 /// `promote_dedup_sim`——第八位 pass 的总开关/扫描窗/L1、L2 人审阈与
@@ -435,7 +435,7 @@ pub struct DreamCfg {
     /// 新记忆入库后同轮横向对账（同 scope 近邻检索 → 智能门 → LLM 矛盾
     /// 裁决——supersede 旧条归档 + `memories.approved`
     /// pipeline=audit_on_write 事件 / new_suspect 新条 conflict 进
-    /// /review 安全阀，见 lingtai-dream audit_write 模块）；false = 钩子
+    /// /review 安全阀，见 lingtai-dream cross_check 模块）；false = 钩子
     /// 整体短路（encode 路径逐字节零漂移）。**缺省 true**（R-M43-3 有意
     /// 行为变更，用户授权链：薄弱点②推进——台账记翻案锚与成本 caveat）。
     pub audit_on_write: bool,

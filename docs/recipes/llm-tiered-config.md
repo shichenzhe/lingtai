@@ -20,7 +20,7 @@ api_key = "sk-local-vllm"                     # vLLM --api-key 启用时填；�
                                                # 不配此键正文会留在 reasoning_content
 
 # 小模型——判别/抽取面：audit 矛盾审计 / entity 三元组抽取+判同 /
-# link 边精化 / merge / promote（含 encode 内挂 audit_write）。高频短
+# link 边精化 / merge / promote（含 encode 内挂 cross_check）。高频短
 # 输出，7B 级够用。可指向不同端点（ollama / 另一 vLLM 实例）。
 # 整段缺省 = 全走主模型（零漂移）。
 [llm.chat_small]

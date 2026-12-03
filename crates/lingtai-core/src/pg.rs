@@ -422,7 +422,7 @@ mod facade_tests {
     /// - bob 视图：{personal:bob, team:eng:lingtai}（成员子树开通道）；
     /// - carol 视图：{team:eng:lingtai, project:x}——brief 断言矩阵的
     ///   `{project:x}` 为「显式行开缝 private 库」的判别高亮：project:x 对
-    ///   alice/bob 收紧、独 carol 经显式行可见（行 > 档位，R-M9-6）；完整
+    ///   alice/bob 收紧、独 carol 经显式行可见（行 > 档位）；完整
     ///   命中集还含非成员共享根的 internal 兜底行（spec §2.2 判定树 ⑤，
     ///   与 T3 内存谓词同构——档位只收紧 private 根子树，不开除其他共享行）；
     /// - 空快照视图（无成员无档位）= 共享 scope 全可见（零漂移对照，design

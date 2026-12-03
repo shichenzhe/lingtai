@@ -514,7 +514,7 @@ impl SearchEngine {
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
-    /// （M43 T1 fix1 起 pub：dream audit_write 的对账查询向量同此形态
+    /// （M43 T1 fix1 起 pub：dream cross_check 的对账查询向量同此形态
     /// 现场重嵌入——查询与库内存量向量同域，knn 才有效。）
     pub fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -605,7 +605,7 @@ impl SearchEngine {
         Ok(())
     }
 
-    /// （M43 T1 fix1）现场嵌入一段文本返回查询向量：dream audit_write
+    /// （M43 T1 fix1）现场嵌入一段文本返回查询向量：dream cross_check
     /// 对账近邻检索的查询路——`text` 须为 [`Self::embed_text`] 形态
     /// （与库内存量向量同域，knn 余弦才有意义）。embedder 为 `None`
     /// 时 `Ok(None)`（调用方门控跳过——与 link 级「无 embedder 整级

@@ -1065,7 +1065,7 @@ fn skill_uri(id: &str) -> String {
 /// 的真实 payload 键域全覆盖（键域以 core 落库点为准，宽容提取：缺键
 /// 跳过、非串值不取）：
 /// - `memories.approved`：`{memory_id, pipeline, reason}`（dream 六管道
-///   生产者 encode/upgrade/profile/promote/audit/audit_write 自动批准落库）
+///   生产者 encode/upgrade/profile/promote/audit/cross_check 自动批准落库）
 /// - `memories.invalidated`：`{machine, session, memory_ids[], overflow}`
 ///   （rewrite 联动软失效批量，core lib.rs:1093——数组形状唯一来源）
 /// - `memory.edit_applied` / `memory.deprecate_applied`：`{proposal_id,

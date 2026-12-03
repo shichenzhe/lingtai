@@ -38,7 +38,7 @@
 //!    先脱敏（M11，`redact` 开关）后截断（120/480 chars，编码级 A1 裁定
 //!    同序：脱敏标记不吃截断预算）。
 //! 5. **路由**：见模块文档头；Active 晋升落库后挂 M43 on-write 横向
-//!    对账钩子（[`crate::audit_write::cross_check`]，encode 同款——失败
+//!    对账钩子（[`crate::cross_check::cross_check`]，encode 同款——失败
 //!    计数跳过不阻断；**仅 Active 晋升挂**：pending 提议未经自动批准，
 //!    不得以未批准内容触发对账归档）。新条 spawn 后台嵌入（R-M2-7
 //!    同款：不串行等嵌入，缺行由 backfill 补齐）。
@@ -98,7 +98,8 @@ use lingtai_core::vector::cosine;
 
 use lingtai_core::EVENT_MEMORIES_APPROVED;
 
-use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
+use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
+use crate::encode::content_hash16;
 
 /// 晋升级 system prompt（L1 判定器，brief M44 Task 2 逐字常量——输出
 /// 形状 spec Part C 指定：仅一个 JSON 对象，worth_sharing/confidence/
@@ -693,7 +694,7 @@ pub async fn promote_pass(
             // （三段 personal scope 首段——晋升副本矛盾时该 owner 是
             // project 的 ACL 写者，天然适格裁决人）
             let mut redacted = 0usize;
-            match crate::audit_write::cross_check(
+            match crate::cross_check::cross_check(
                 lt.as_ref(),
                 &chat,
                 &mem,
@@ -703,7 +704,7 @@ pub async fn promote_pass(
             )
             .await
             {
-                crate::audit_write::Outcome::Decided(_) | crate::audit_write::Outcome::Gated => {}
+                crate::cross_check::Outcome::Decided(_) | crate::cross_check::Outcome::Gated => {}
                 _ => {
                     cross_check_errors += 1;
                     tracing::warn!(memory_id = %mem.id,
@@ -886,7 +887,7 @@ pub async fn promote_pass(
             // 是两段 project scope，无个人归属段；泛化副本（team scope）
             // 的矛盾记录落恒定 owner，超管面全量可见
             let mut redacted = 0usize;
-            match crate::audit_write::cross_check(
+            match crate::cross_check::cross_check(
                 lt.as_ref(),
                 &chat,
                 &mem,
@@ -896,7 +897,7 @@ pub async fn promote_pass(
             )
             .await
             {
-                crate::audit_write::Outcome::Decided(_) | crate::audit_write::Outcome::Gated => {}
+                crate::cross_check::Outcome::Decided(_) | crate::cross_check::Outcome::Gated => {}
                 _ => {
                     cross_check_errors += 1;
                     tracing::warn!(memory_id = %mem.id,

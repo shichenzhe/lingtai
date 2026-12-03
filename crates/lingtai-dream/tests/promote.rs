@@ -62,7 +62,7 @@ fn chat_cfg(base: &str) -> ChatCfg {
 }
 
 /// 整轮不可达路径：端口 1 属特权端口且在临时端口范围之外，直连必拒绝
-/// （audit_write 测试同款）。
+/// （cross_check 测试同款）。
 fn dead_chat() -> ChatClient {
     ChatClient::new(&chat_cfg("http://127.0.0.1:1/v1"))
         .unwrap()
@@ -153,7 +153,7 @@ fn versions_of(data_dir: &Path, memory_id: &str) -> Vec<(i64, String, String)> {
         .unwrap()
 }
 
-/// 直查 events 表的 memories.approved payload（audit_write 测试同款）。
+/// 直查 events 表的 memories.approved payload（cross_check 测试同款）。
 fn approved_payloads(data_dir: &Path) -> Vec<serde_json::Value> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
     let mut stmt = conn

@@ -9441,7 +9441,7 @@ mod dual_tests {
     /// 生成 id/created_at、初态 open、入参校验空白拒 Invalid）→ list
     /// （owner 过滤 / status 过滤 / limit / 全量、`created_at DESC, id ASC`
     /// 确定性序）→ get（命中同形 / 未命中 None）。行为面由 dream 两分支
-    /// 集成测试（tests/audit_write.rs、tests/audit.rs）锁定；本用例锁
+    /// 集成测试（tests/cross_check.rs、tests/audit_pass.rs）锁定；本用例锁
     /// DAO 语义两后端逐测试等价。
     #[tokio::test]
     async fn conflicts_dao_three_methods_dual() {

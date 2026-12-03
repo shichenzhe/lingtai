@@ -223,7 +223,7 @@ Response shape:
 - `?status=` takes `open` (default) / `resolved` / `dismissed` / `all` (the terminal states filter separately, `all` is the full fallback; an unknown value or an empty/whitespace string → 400); `?limit=` clamps 1..=100, default 20;
 - **owner gate** follows the transcripts-list form with one deliberate tightening: super admin / no-auth may use the owner param (absent = all rows); a normal user is hard-gated to their own library — and an explicit `owner=<someone else>` → **403** (explicitly requesting another's queue on an adjudication face is overreach intent, not a mistyped filter);
 - bare-array response, `created_at DESC`; rows expose the full field set (id / owner / kind / left_id / right_id / status / evidence / resolution / resolved_by / resolved_at / created_at — an audit face; evidence is already a redact-channel product);
-- the queue is populated by the dream landing branches — audit-write new-suspect and audit-unverifiable each append a `conflicts.opened` audit event (payload conflict_id/left/right/kind, right explicitly null in the one-sided form) as they land the row.
+- the queue is populated by the dream landing branches — cross-check new-suspect and audit-unverifiable each append a `conflicts.opened` audit event (payload conflict_id/left/right/kind, right explicitly null in the one-sided form) as they land the row.
 
 **Adjudication** (`POST /api/conflicts/{id}/resolve`; backend = the core facade single point) — body `{action}` (`confirm` | `dismiss`, required) + `{keep}` (`left` | `right`, optional — consumed only by a two-sided confirm). Four-branch state machine (action × pair shape):
 

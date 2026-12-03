@@ -4,7 +4,7 @@
 //!
 //! 一轮流程（逐 owner 同构，沿 M18 逐 owner 水位模式；link pass 形态
 //! 参照——本 pass 输入是**记忆**不是 transcripts，owners 集 = memories
-//! 中 `personal:` 前缀持有者经 [`crate::encode::owner_of_scope_str`]
+//! 中 `personal:` 前缀持有者经 [`crate::common::owner_of_scope_str`]
 //! 逆映射，[`DEFAULT_OWNER`] 恒等锚——见 link 模块文档的映射论证，
 //! `ent:` 键族是本 pass 私有命名空间，无跨 pass 耦合、无旧键迁移）：
 //!
@@ -83,10 +83,11 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{
-    DEFAULT_OWNER, content_hash16, is_unreachable, owner_of_scope_str, scope_of_owner,
-    strip_code_fence, truncate_chars,
+use crate::common::{
+    DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
+    truncate_chars,
 };
+use crate::encode::content_hash16;
 
 /// 实体级 system prompt（中文常量；输出形状 spec §2.1 指定——实体/关系
 /// 双数组 JSON 对象）。约束六则：实体名规范化小写（与
