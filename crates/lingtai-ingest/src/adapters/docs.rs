@@ -1,9 +1,9 @@
-//! 本地目录文档摄取 adapter（M74，GAP-8 薄做：spec
+//! 本地目录文档摄取 adapter（spec
 //! docs/specs/2026-11-28-lingtai-m74-docs-ingest-design.md；
-//! M87 D5-PDF 先行扩 `.pdf`——spec
+//! `.pdf` 扩展 spec
 //! docs/specs/2026-11-28-lingtai-m87-pdf-ingest.md）。
 //!
-//! 递归吃 `.md` + `.pdf`（M87，扩展名大小写不敏感——快审 F6：.PDF/
+//! 递归吃 `.md` + `.pdf`（扩展名大小写不敏感——快审 F6：.PDF/
 //! .Md 常见于扫描件与跨平台）；`.md` 整文件一 RawSegment（一条
 //! Role::User 消息 + mtime RFC3339）；`.pdf` 经 pdf-extract 抽取后
 //! **按块多 RawSegment**（快审 F1：PDF 动辄数百 k 字符，公共层段上限
@@ -11,9 +11,9 @@
 //! `-pNNN`——消费面逐 RawSegment 独立切段，`-wNNN` 是 per-调用局部
 //! 计数，同 key 多块会互撞只剩最后一块；块序入键后各成独立段——
 //! 长文档全量进库）。`session_key` = 相对 root 路径：`.md`
-//! 去扩展名（M74 既有零漂移；**`.pdf.md` 双扩展例外保留全名**——快审
+//! 去扩展名（**`.pdf.md` 双扩展例外保留全名**——快审
 //! F2：x.pdf.md 去扩展得 "x.pdf" 会与同目录 x.pdf 的键相撞）、`.pdf`
-//! 保留扩展（R-M87-3 键域独立）；`/` 原样保唯一——跨目录同名不互覆；
+//! 保留扩展（键域独立）；`/` 原样保唯一——跨目录同名不互覆；
 //! `project` = root 目录名；无默认根（必填 `--path`）。PDF 抽取失败 =
 //! **Err 上抛**（快审 F3：消费面〔CLI/serve 调度〕的文件级 skip 契约
 //! ——计 skipped 不推进该文件水位，下轮可重试）；纯 Rust 零二进制
@@ -31,7 +31,7 @@ use crate::adapter::{AgentAdapter, RawSegment, Role, SessionFile};
 /// 段截断（长 PDF 全量进库）。
 const PDF_CHUNK_CHARS: usize = 20_000;
 
-/// 本地目录文档摄取适配器（agent wire 值 `docs`，R-M74-1）。
+/// 本地目录文档摄取适配器（agent wire 值 `docs`）。
 pub struct DocsAdapter;
 
 /// 文档种类（快审 F4：扩展分派单点——walk 与 parse 共用，防两处判定
@@ -49,7 +49,7 @@ fn doc_kind(p: &Path) -> Option<(DocKind, bool)> {
     let ext = p.extension().and_then(|x| x.to_str())?;
     if ext.eq_ignore_ascii_case("md") {
         // 双扩展例外：stem 以 .pdf 结尾（x.pdf.md）→ rel 保留全名
-        //（去扩展得 "x.pdf" 会与同目录 x.pdf 的键相撞——R-M87-3 要防的
+        //（去扩展得 "x.pdf" 会与同目录 x.pdf 的键相撞——要防的
         // 正是互覆；该形态无既有消费者，键变更零漂移）。
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let stem_ext = Path::new(stem)
@@ -59,7 +59,7 @@ fn doc_kind(p: &Path) -> Option<(DocKind, bool)> {
         let keep = stem_ext.eq_ignore_ascii_case("pdf");
         Some((DocKind::Md, keep))
     } else if ext.eq_ignore_ascii_case("pdf") {
-        Some((DocKind::Pdf, true)) // R-M87-3：pdf rel 保留扩展
+        Some((DocKind::Pdf, true)) // pdf rel 保留扩展
     } else {
         None
     }
@@ -71,7 +71,7 @@ impl AgentAdapter for DocsAdapter {
     }
 
     fn default_roots(&self) -> Vec<std::path::PathBuf> {
-        Vec::new() // R-M74-4：文档目录无天然默认位置，必填 --path
+        Vec::new() // 文档目录无天然默认位置，必填 --path
     }
 
     fn list_sessions(
@@ -96,7 +96,7 @@ impl AgentAdapter for DocsAdapter {
             // 的 keep 判定在 walk 层已作用于 rel_path 生成）。
             return Ok(Vec::new());
         };
-        // 快审 Important-3（M74）：session_key 带 root 名前缀——upsert 键
+        // 快审 Important-3：session_key 带 root 名前缀——upsert 键
         // (owner, machine, session_id) 不含 agent/project，跨 root 同名
         // 文件（GitHub 形态 readme.md 标配）互覆会触发 Rewrite 软失效联动。
         let root_name = file.project.clone().unwrap_or_else(|| "docs".to_string());
@@ -181,10 +181,10 @@ fn chunk_chars(s: &str, chunk: usize) -> Vec<String> {
     out
 }
 
-/// 递归收集 `.md` + `.pdf` 文件（R-M74-2 其他扩展仍递延；M87 扩 pdf，
-/// 大小写不敏感——快审 F6）。`rel`：`.md` 去扩展名（M74 既有零漂移，
-/// `*.pdf.md` 双扩展例外保全名——快审 F2）、`.pdf` 保留扩展（R-M87-3
-/// 键域独立——同目录 a.md/a.pdf 不互覆）。
+/// 递归收集 `.md` + `.pdf` 文件（其他扩展仍递延；大小写不敏感——
+/// 快审 F6）。`rel`：`.md` 去扩展名（`*.pdf.md` 双扩展例外保全名
+/// ——快审 F2）、`.pdf` 保留扩展（键域独立——同目录 a.md/a.pdf
+/// 不互覆）。
 fn walk_docs(
     root: &Path,
     dir: &Path,
@@ -211,7 +211,7 @@ fn walk_docs(
 }
 
 /// 单文档文件 → SessionFile（mtime/size 就绪 + since 过滤 + rel_path 键）。
-/// `keep_ext`：rel_path 是否保留扩展（md=false 既有口径 / pdf=true R-M87-3；
+/// `keep_ext`：rel_path 是否保留扩展（md=false 既有口径 / pdf=true；
 /// `*.pdf.md` 双扩展 true——快审 F2 撞键例外）。
 fn doc_entry(
     root: &Path,
@@ -299,7 +299,7 @@ mod tests {
             .unwrap();
         let segs = ad.parse(sub_a).unwrap();
         assert_eq!(segs.len(), 1, "一文件一 RawSegment");
-        // R-M74-8（快审 Important-3 修）：session_key 带 root 名前缀
+        // 快审 Important-3 修：session_key 带 root 名前缀
         assert_eq!(segs[0].session_key, "mydocs/sub/a");
         assert_eq!(segs[0].project, "mydocs");
         assert_eq!(segs[0].messages.len(), 1);
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(ad.list_sessions(root.path(), past).unwrap().len(), 1);
     }
 
-    /// registry 注册 + 无默认根（R-M74-1/4）。
+    /// registry 注册 + 无默认根。
     #[test]
     fn registry_serves_docs_with_no_default_roots() {
         let ad = registry("docs").unwrap();
@@ -396,7 +396,7 @@ mod tests {
         assert!(files.is_empty());
     }
 
-    // ---- M87（D5-PDF 先行）----
+    // ---- PDF ----
 
     /// 最小合法单页 PDF（Helvetica "Hello PDF MingTai"，592 字节，xref
     /// 偏移程序化算准）——pdf-extract 真读 fixture。
@@ -415,7 +415,7 @@ xref\n0 6\n\
 0000000339 00000 n \n\
 trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n409\n%%EOF\n";
 
-    /// M87（R-M87-1/2/4）：PDF 真读——pdf-extract 抽出文本进 RawSegment。
+    /// PDF 真读——pdf-extract 抽出文本进 RawSegment。
     #[test]
     fn pdf_file_yields_extracted_text_segment() {
         let root = tempfile::tempdir().unwrap();
@@ -429,7 +429,7 @@ trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n409\n%%EOF\n";
             .iter()
             .map(|f| f.rel_path.as_deref().unwrap())
             .collect();
-        assert_eq!(keys, vec!["spec.pdf"], "pdf rel 保留扩展（R-M87-3）");
+        assert_eq!(keys, vec!["spec.pdf"], "pdf rel 保留扩展");
 
         let segs = ad.parse(&files[0]).unwrap();
         assert_eq!(segs.len(), 1, "短 PDF 单块单段");
@@ -445,7 +445,7 @@ trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n409\n%%EOF\n";
         );
     }
 
-    /// M87（R-M87-3 键域独立）：同目录 a.md + a.pdf 不互覆（md 去扩展、
+    /// 同目录 a.md + a.pdf 不互覆（md 去扩展、
     /// pdf 保扩展——session_key 分离）；快审 F2：a.pdf.md 双扩展保留全名
     /// 不与 a.pdf 撞键。
     #[test]

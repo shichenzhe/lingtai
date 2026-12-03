@@ -3,7 +3,7 @@
 //!   侧走 REST `/api/capture`，serve 侧（ingest_sched）走
 //!   `Lingtai::capture_transcript_timed`，本 crate 只产 [`extract::IngestSegment`]。
 //!
-//! 口径（spec §5.3，规则自 M35 `convert_devlog` 原样提升）：
+//! 口径（spec §5.3）：
 //! - 30min 时间窗 / 20 条消息窗先到者切；
 //! - `session_id = <session_key>-w<NNN>`（保多窗段独立成行，防 upsert 互吃）；
 //! - `at` = 窗首消息 RFC3339 原串（时间保真铁则，绝不用墙钟）；

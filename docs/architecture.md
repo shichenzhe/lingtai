@@ -369,7 +369,7 @@ lingtai/
 > SearchEngine field face — the two pub fields (index/transcript_index) went
 > private, five narrow delegate methods now the public face (a batch-6
 > deferral paid off). With the graph domain homed, the facade is thus left
-> with the export thin shells and infra (batches 10–13 home each).
+> with the export thin shells and infra (batches 11–13 home each).
 > `lingtai-identity` has landed (batch 9) — the identity/auth domain carved
 > out of lingtai-serve (not off the core facade: the auth implementation had
 > lived server-side since M50/M73): the auth middleware's nine segments became
@@ -387,8 +387,16 @@ lingtai/
 > (`default_chain()` assembly order + `AuthIdentities` two-source resolve +
 > `inject_identity`), verify()'s semantics living in the chain's two steps
 > (ResolveChannels / JwtChannel); a wrapper would be a pass-through layer
-> (YAGNI). The tree above is the transitional shape and rolls forward as
-> batches land.
+> (YAGNI). `lingtai-ingest` stays as-is (spec §4.5 adjudication, batch 10)
+> — the ingest domain's present shape is already the target shape (the
+> adapters/ implementations + the extract/vision common layers), so this
+> batch takes no structural action; its only action is the D1
+> comment-numbering cleanup landing in place (spec §6: M/R milestone-number
+> archaeology zeroed out, 61 spots, semantics fully preserved), the
+> Cargo.toml dependency-annotation numbers zeroed along with it (5 lines)
+> — with this, the dependency annotations of all 8 migrated crates are
+> clean, mcp/serve/cli each deferred to its own batch. The tree above is
+> the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 
