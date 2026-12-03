@@ -4666,7 +4666,7 @@ async fn run_wiring_session_capture_owner_defaults_to_default() {
 //    archived 行在场且 status 如实；可见性过滤是**消费方的显式参数**
 //    （watch/gen 的 `?status=active` 形态不含 archived；`?status=archived`
 //    恰好圈出归档行——审计通道）。注：brief 原文作「列表不出现」，与
-//    R-M2-1（api.rs 既有 ruling + watch/gen 消费现场）相反——实现按仓库
+//    R-M2-1（api/memories.rs 既有 ruling + watch/gen 消费现场）相反——实现按仓库
 //    现状语义钉（见 task-3 报告选型论证）；
 // ③ GET /api/memories/{id} 按 id 可达（M30 升格归档原件可溯源）；
 // ④ /mcp memory_get（MCP 面）同样可达。

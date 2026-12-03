@@ -1,7 +1,7 @@
 //! M51 REST 提案端点（spec §5）：Writer 门 / 校验错误映射 / 单开互斥 /
 //! 批准-apply 端到端（REST 与 UI 两路）/ 驳回零副作用 / actor 回落。
 //!
-//! 错误映射断言以 api.rs `error_response` **既有实现**为准（brief 草拟的
+//! 错误映射断言以 api/mod.rs `error_response` **既有实现**为准（brief 草拟的
 //! "422" 与既有映射不符处按任务裁定改落实际码）：`CoreError::Invalid` →
 //! 400、`NotFound` → 404、`IllegalTransition` → 422——提案面全空体 /
 //! semantic 短 body / 单开互斥 / deprecate 缺 reason 均走 `Invalid`，

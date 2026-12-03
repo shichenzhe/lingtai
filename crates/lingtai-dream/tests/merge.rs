@@ -258,7 +258,7 @@ async fn human_flipped_earlier_member_is_not_re_archived() {
     assert_eq!(dream_merge_event_count(dir.path()), 1);
 
     // ② 人工翻案：早入者翻回 active（archived→active 复活走 rollback——
-    // REST 状态机拒绝 archived 直接翻转，api.rs"复活走 rollback"；回滚
+    // REST 状态机拒绝 archived 直接翻转，api/memories.rs"复活走 rollback"；回滚
     // 到归档前 v1 快照（active 行），modified_at 刷为翻案时刻、版本链落
     // human 落款）
     lt.rollback(&m1.id, 1, "human:ui").await.unwrap();
