@@ -1,0 +1,25 @@
+[package]
+name = "lingtai-graph"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+lingtai-types.workspace = true
+lingtai-store.workspace = true
+sqlx.workspace = true
+neo4rs.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# tests/facade.rs 门面级用例（缺省装配/镜像容错/镜像正向链）经 Lingtai
+# 断言——dev 面循环依赖（core → graph 为产线依赖，方向不逆；lib 内嵌
+# 测试目标双副本不可行，故驻 integration 目标），批 12+ 随 GraphService
+# 归位收敛。
+lingtai-core.workspace = true

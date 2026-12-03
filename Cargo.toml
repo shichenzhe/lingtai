@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lingtai-core", "crates/lingtai-store", "crates/lingtai-types", "crates/lingtai-llm", "crates/lingtai-memory", "crates/lingtai-search", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli", "crates/lingtai-dream", "crates/lingtai-ingest"]
+members = ["crates/lingtai-core", "crates/lingtai-store", "crates/lingtai-types", "crates/lingtai-llm", "crates/lingtai-memory", "crates/lingtai-search", "crates/lingtai-mcp", "crates/lingtai-serve", "crates/lingtai-cli", "crates/lingtai-dream", "crates/lingtai-ingest", "crates/lingtai-graph"]
 
 # [profile.dev]（2026-12-02 编译性能治理）：59 个集成测试二进制 + 94GB
 # incremental 缓存的体积根源是完整变量级调试信息（core rlib 77MB、
@@ -76,6 +76,7 @@ lingtai-llm = { path = "crates/lingtai-llm" }
 lingtai-search = { path = "crates/lingtai-search" }
 lingtai-memory = { path = "crates/lingtai-memory" }
 lingtai-dream = { path = "crates/lingtai-dream" }
+lingtai-graph = { path = "crates/lingtai-graph" }
 lingtai-mcp = { path = "crates/lingtai-mcp" }
 lingtai-serve = { path = "crates/lingtai-serve" }
 lingtai-ingest = { path = "crates/lingtai-ingest" }
