@@ -129,3 +129,11 @@
 - **实施第一步（先决）**：**目标浏览器矩阵定义**——决定改造深度是「语法 ES5」还是「语法+API 全 ES5 时代」（后者 polyfill 面大得多：Promise/fetch/Object.assign/Array.from 等）；建议同时盘点 `app.css` 是否用到 Grid/Flex 等老浏览器同样不支持的特性（CSS 面不在本条目范围但同期裁定更完整）。
 - **量级预估**：语法面 ~4000 行机械转译 + 模块面结构性改造（路线 a 为最重）；i18n.js 大头是字符串字典、转译风险低。
 - **关联**：M90 release 管线（路线 b 的挂点）；Web UI 静态前端转型线（零构建形态裁定复核）。
+
+**裁定回标（2026-12-03，路线 B 确立）**：
+
+- **用户裁定**：路线 B——转译挂 M90 release 管线构建步，源码保持现代语法、发布产物 ES5。「静态前端零构建」形态随之**收窄为源码开发面**（serve 直出源码不动，零构建开发体验不变），构建步只作用于发布产物。
+- **技术勘误（领取前必读）——纯 `esbuild --target=es5` 不可行**：esbuild 官方文档明示「esbuild only supports transforming most newer JavaScript syntax features to **es6**」，不支持的语法在目标下**直接报错而非降级**；async/await 在 esbuild 支持表中最低降级目标 es2017，spread/解构降 es5 需 helper 注入（esbuild 不做——那是 babel 的活）。而前端 async/await 普遍（`api.js` 导出面即 `export async function api`，common.js/search.js 各 3-6 处）、`...opts` 展开在用。路线 B 落地形态修正二选一：
+  - **b1（推荐）babel 主导**：`@babel/preset-env` targets=es5 + `regenerator-runtime`（async 降级）+ `core-js`（按目标浏览器矩阵注 polyfill），可叠 esbuild 仅作打包/minify 段；发布物多一层 node 工具链依赖（挂 release.yml 的 dist 步）；
+  - **b2 源码深度手改**：去 async/await（改 Promise 链）+ spread/解构手写展开，改完 esbuild 单工具可通——但改造面接近半手转（与路线 a 的手转重合度上升），性价比领取时再评估。
+- **仍待定**：目标浏览器矩阵（决定 core-js polyfill 面——「语法 ES5」与「IE11 级全 API」两档）；serve 静态资源策略（dev 直出源码与 release 产物的路径并存方案）。
