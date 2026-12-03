@@ -1,10 +1,10 @@
-//! docs 摄取内嵌图片 VLM 描述（M82，spec
+//! docs 摄取内嵌图片 VLM 描述（spec
 //! docs/specs/2026-11-28-lingtai-m82-llm-model-split-design.md §3.2）。
 //!
 //! 纯文本后处理：解析 markdown `![alt](rel)` 引用 → 读图 →（缓存查）
-//! → 预处理（长边 1568 缩放 + JPEG q85，R-M82-7）→ describer →
-//! 占位行替换。**ingest 零 core 依赖**（R-M82-5）：describer 是注入
-//! trait，实现在 CLI/serve 消费侧。全链 fail-open（R-M82-6）：读/解
+//! → 预处理（长边 1568 缩放 + JPEG q85）→ describer →
+//! 占位行替换。**ingest 零 core 依赖**：describer 是注入
+//! trait，实现在 CLI/serve 消费侧。全链 fail-open：读/解
 //! 码/VLM 失败保留原行 + 计数，不阻断文件摄取。
 
 use std::path::Path;
@@ -13,12 +13,12 @@ use anyhow::{Context as _, Result};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
-/// 长边上限（Claude 官方口径，R-M82-7 常量硬编码）。
+/// 长边上限（Claude 官方口径，常量硬编码）。
 const IMG_LONG_EDGE: u32 = 1568;
 /// 重编码 JPEG 质量。
 const JPEG_Q: u8 = 85;
 
-/// VLM 描述器注入点（R-M82-5）。`image_b64` 是标准 base64（无 data 前缀）。
+/// VLM 描述器注入点。`image_b64` 是标准 base64（无 data 前缀）。
 ///
 /// `#[async_trait]`：原生 AFIT 不 dyn 兼容（E0038），而本模块以
 /// `&dyn ImageDescriber` 注入；`Send + Sync` 超约束保证 trait 对象可跨
@@ -28,7 +28,7 @@ pub trait ImageDescriber: Send + Sync {
     async fn describe(&self, image_b64: &str, mime: &str) -> Result<String>;
 }
 
-/// 原图 sha256 → 描述文本的目录缓存（R-M82-4：键 = 原图指纹）。
+/// 原图 sha256 → 描述文本的目录缓存（键 = 原图指纹）。
 pub struct ImgDescCache {
     dir: std::path::PathBuf,
 }
@@ -53,9 +53,9 @@ impl ImgDescCache {
     }
 }
 
-/// 预处理（R-M82-7）：解码 → 长边 >1568 等比缩 → JPEG q85 重编码；
+/// 预处理：解码 → 长边 >1568 等比缩 → JPEG q85 重编码；
 /// 小图原样透传（防多重压缩伪影）。GIF 取首帧（解码器天然行为）。
-/// M90：解码带 Limits——宽/高上限 16384、解码分配上限 512MB，超限
+/// 解码带 Limits——宽/高上限 16384、解码分配上限 512MB，超限
 /// （如解压炸弹图）按解码失败走 fail-open，不 OOM。
 fn prep_image(bytes: &[u8]) -> Result<(String, String)> {
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
@@ -69,7 +69,7 @@ fn prep_image(bytes: &[u8]) -> Result<(String, String)> {
     reader.limits(limits);
     let img = reader
         .decode()
-        .with_context(|| "decode image (M90 limits: ≤16384×16384 / alloc ≤512MB)")?;
+        .with_context(|| "decode image (limits: ≤16384×16384 / alloc ≤512MB)")?;
     let (w, h) = (img.width(), img.height());
     if w.max(h) <= IMG_LONG_EDGE {
         let mime = image_guess_mime(bytes);
@@ -122,7 +122,7 @@ fn img_refs(text: &str) -> Vec<(usize, usize, String, String)> {
                         && !path.starts_with("http://")
                         && !path.starts_with("https://")
                         && !path.starts_with('/')
-                        // M90：路径分量含 `..` 拒绝（`/` 与 `\` 双分隔）——
+                        // 路径分量含 `..` 拒绝（`/` 与 `\` 双分隔）——
                         // `![](../..)` 逃出 md_dir 的遍历面归零；与 URL/
                         // 绝对路径同款静默直通
                         && !path.split(['/', '\\']).any(|seg| seg == "..")
@@ -140,7 +140,7 @@ fn img_refs(text: &str) -> Vec<(usize, usize, String, String)> {
 }
 
 /// 主入口：返回 (替换后文本, described, failed)。`describer = None`
-/// 直通（零漂移短路）。占位行（M70 先例格式）：
+/// 直通（零漂移短路）。占位行：
 /// `[图片 alt="<alt>" path="<原路径>" sha256="<16hex>"] <描述>`
 pub async fn describe_md_images(
     text: &str,
@@ -164,7 +164,7 @@ pub async fn describe_md_images(
         cursor = end;
         let resolved = md_dir.join(&path);
         let attempt = async {
-            // M90：读文件与解码缩放（IO/CPU 密集）丢 blocking 池，防
+            // 读文件与解码缩放（IO/CPU 密集）丢 blocking 池，防
             // serve async worker 长停；行为与同步版等价
             let resolved_io = resolved.clone();
             let bytes = tokio::task::spawn_blocking(move || std::fs::read(&resolved_io))
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(sbytes, small);
     }
 
-    /// M90：路径分量含 `..` → 与 URL/绝对路径同款静默直通（不读文件、
+    /// 路径分量含 `..` → 与 URL/绝对路径同款静默直通（不读文件、
     /// 不计数、describer 不调）——`![](../evil.png)` 逃出 md_dir 的
     /// 路径遍历面归零。
     #[tokio::test]
@@ -349,7 +349,7 @@ mod tests {
         );
     }
 
-    /// M90：超宽图（16385×1，超解码上限 16384）触发 Limits 拒解 →
+    /// 超宽图（16385×1，超解码上限 16384）触发 Limits 拒解 →
     /// 走既有 fail-open（保留原行 + fail 计数，describer 不达）。
     #[tokio::test]
     async fn oversized_image_rejected_by_limits_fail_open() {

@@ -1,6 +1,6 @@
-//! 公共抽取层（spec §5.3）：脱敏 / 切段 / session_id / at——规则自 M35
-//! `convert_devlog` 原样提升，所有 adapter 共用（adapter 只读懂各家格式，
-//! 产出 [`RawMsg`] 消息流；切段与脱敏统一在此施加）。
+//! 公共抽取层（spec §5.3）：脱敏 / 切段 / session_id / at——所有
+//! adapter 共用（adapter 只读懂各家格式，产出 [`RawMsg`] 消息流；
+//! 切段与脱敏统一在此施加）。
 
 use std::collections::BTreeMap;
 
@@ -161,10 +161,10 @@ pub struct IngestStats {
     pub segments: usize,
     pub segments_truncated: usize,
     pub redacted: BTreeMap<&'static str, usize>,
-    /// M82：内嵌图片描述成功数（docs agent + llm.vision 在场时的占位行
+    /// 内嵌图片描述成功数（docs agent + llm.vision 在场时的占位行
     /// 替换，含缓存命中；CLI 汇入 ImportReport）。
     pub images_described: usize,
-    /// M82：图片描述失败数（fail-open 原行保留——读/解码/VLM 失败各因）。
+    /// 图片描述失败数（fail-open 原行保留——读/解码/VLM 失败各因）。
     pub images_failed: usize,
 }
 
@@ -198,7 +198,7 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
 /// `session_key` 来源于 adapter（文件 stem 或库内 id）；`-wNNN` 后缀保每窗
 /// 独立成行（capture upsert 键 = (owner, machine, session_id)，同键多窗
 /// 段会互相 DELETE+INSERT 替换——后缀防互吃）。
-/// M91 T7 起 thin 包装：切段本体在 [`segment_with_indices`]（段 ↔ 消息
+/// thin 包装：切段本体在 [`segment_with_indices`]（段 ↔ 消息
 /// 下标映射的公共层辅助，eval 段↔轮 gold 消费），本口签名/行为零改动。
 pub fn segment_session(
     agent: &str,
@@ -213,7 +213,7 @@ pub fn segment_session(
         .collect()
 }
 
-/// [`segment_session`] 的带下标形态（M91 T7）：每段随附**窗内消息下标集**
+/// [`segment_session`] 的带下标形态：每段随附**窗内消息下标集**
 ///（输入 `msgs` 的 0 起下标，段序保序）——切段消费方需要「段 ↔ 消息」
 /// 映射时免重放外挂推算（eval 管线化播种的段↔轮 gold 判定：gold 轮 ∈
 /// 段覆盖集即命中）。切段判定/截断/命名与 [`segment_session`] 同一实现
@@ -444,7 +444,7 @@ mod tests {
         assert!(!machine_name().is_empty(), "hostname -s 非空兜底");
     }
 
-    /// M91 T7：带下标形态的段 ↔ 消息映射——三轮两窗切（时间窗），各段
+    /// 带下标形态的段 ↔ 消息映射——三轮两窗切（时间窗），各段
     /// 随附窗内消息下标集（0 起输入序，段序保序）；与 [`segment_session`]
     /// 薄包装同源等价（段字段逐一相等）。
     #[test]

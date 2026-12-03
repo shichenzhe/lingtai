@@ -1,8 +1,8 @@
-//! Claude Code adapter（行为自 M35 `convert_devlog` 等价迁移，spec §5.4）。
+//! Claude Code adapter（spec §5.4）。
 //!
 //! 源：`~/.claude/projects/<项目目录编码>/*.jsonl`，逐行 JSON 事件流——
 //! 只取 `type` ∈ {user, assistant} 行的 `message.content` 文本（string 直取；
-//! parts 数组取 `type=="text"` 的 part 与 image part 的引用占位行——M70 起顶层
+//! parts 数组取 `type=="text"` 的 part 与 image part 的引用占位行——顶层
 //! 与 tool_result 内的 image 均产 `[图片 sha256=… mime=…]` 占位，本体留源文件；
 //! thinking/tool_use/mcp_* 及 tool_result 的 text 仍剥离）；`timestamp` 必需
 //! （RFC3339 原串保真透传）；空文本跳过。
@@ -103,9 +103,9 @@ fn extract_text(content: &serde_json::Value) -> String {
     }
 }
 
-/// 单个 part → 文本行：`text` 直取；`image` 产引用占位行（M70 R-M70-1，
-/// 指纹 = 解码后字节的 sha256）；`tool_result` 的 content 为 parts 数组时
-/// 只扫其内 image（text 剥离——M35 契约）；其余（thinking/tool_use/mcp_*）
+/// 单个 part → 文本行：`text` 直取；`image` 产引用占位行
+/// （指纹 = 解码后字节的 sha256）；`tool_result` 的 content 为 parts 数组时
+/// 只扫其内 image（text 剥离）；其余（thinking/tool_use/mcp_*）
 /// 剥离。
 fn part_line(p: &serde_json::Value) -> Option<String> {
     match p.get("type").and_then(serde_json::Value::as_str)? {
@@ -138,7 +138,7 @@ fn part_line(p: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// image part → 引用占位行（M70 R-M70-1/4）：`[图片 sha256=<64hex> mime=<m>
+/// image part → 引用占位行：`[图片 sha256=<64hex> mime=<m>
 /// bytes=<n>]`。指纹对 base64 **解码后字节**算（内容指纹语义，跨源可比）；
 /// 解码失败或 source 非 base64 形态 → `sha256=?` 退化（记存在不记指纹，
 /// bytes 同省略）。检索面不解码图片本体（占位行即普通文本）。
@@ -258,7 +258,7 @@ mod tests {
 not-json-at-all
 "#;
 
-    /// 含 image 的行集（M70 R-M70-1/2）：1×1 PNG 已知向量（解码 70 字节，
+    /// 含 image 的行集：1×1 PNG 已知向量（解码 70 字节，
     /// sha256=c414cd0e..ce77）——顶层 text+image / tool_result parts 内
     /// image（text 剥离）/ 坏 base64 退化 / source 非 base64 形态退化。
     const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -294,7 +294,7 @@ not-json-at-all
         assert_eq!(
             segs[0].messages[1].1,
             format!("[图片 sha256={PNG_SHA} mime=image/png bytes=70]"),
-            "tool_result 内 image → 占位行；tool_result text 仍剥离（M35 契约）"
+            "tool_result 内 image → 占位行；tool_result text 仍剥离"
         );
     }
 

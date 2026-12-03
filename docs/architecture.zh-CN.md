@@ -299,7 +299,7 @@ lingtai/
 > rlib（E0277 双副本死结的解法；也是这些测试驻 integration 目标而非 lib
 > 内嵌测试的原因）；过渡面批 12+ 收敛。批 8 并收窄了 SearchEngine 字段面——
 > index/transcript_index 两个 pub 字段转 private、5 个窄委托方法为公开面
-> （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 10-13
+> （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 11-13
 > 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-serve
 > 刻出（非 core 门面迁出：auth 实现自 M50/M73 起就住在 serve 侧）：
 > auth_mw 九段判定→AuthStep 显式有序链（`default_chain()` 装配序单点、
@@ -312,7 +312,12 @@ lingtai/
 > （零代码裁定）**：spec §4.4「对外 `Authenticator::verify() -> Identity`」
 > 门面不设包装结构——链+供给已单点可述（`default_chain()` 装配序 +
 > `AuthIdentities` 两源解析 + `inject_identity`）、verify() 语义住在链内
-> 两步（ResolveChannels/JwtChannel），包一层即空转层（YAGNI）。上图为
+> 两步（ResolveChannels/JwtChannel），包一层即空转层（YAGNI）。
+> `lingtai-ingest` 依 spec §4.5 裁定平移不动（批 10）——采集域现状即
+> 目标形态（adapters/ 各家实现 + extract/vision 公共层），本批零结构
+> 动作；动作面仅 D1 编号清洗就地落地（spec §6：M/R 编号考古归零，
+> 61 处、语义全保留），Cargo.toml 依赖注记编号一并归零（5 行）——
+> 至此 8 个已迁 crate 的依赖注记全清，mcp/serve/cli 各留其批。上图为
 > 过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
