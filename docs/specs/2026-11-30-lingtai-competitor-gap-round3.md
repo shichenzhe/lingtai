@@ -114,3 +114,18 @@
   4. **失效可发现性优先于逐条人审**：被隔离记忆的 digest/周摘要（「本周自动失效 N 条、误判申诉 M 条」）——审 100 条没人干，看一条异常率摘要有人干；stats 面已有 conflict 计数键可作底。
 - **外部互证**：Zep/Graphiti 失效边（t_valid/t_invalid）全自动形态；灵台 M86 auto_review（用户写入面置信阈值 + 确定性矛盾预检自动放行）已开判据自动化先例——本条目是该先例向失效面的延伸。
 - **关联**：A4（信任分级产品面——conflicts 队列同底座，实施时可一并考虑）。
+
+### E3 前端 JS ES5 化（老式浏览器兼容）
+
+**背景**（用户裁定 2026-12-03）：Web UI 前端 JS 改为符合 ES5 标准，便于兼容老式浏览器。
+
+- **现状**（2026-12-03 侦察）：`crates/lingtai-serve/static/js/` 20 文件共 ~3984 行（i18n.js 最大 51.3K——607 键双语字典）。ES6+ 特性普遍使用：箭头函数、let/const、模板字面量、async/await、可选链 `?.`/`??`、解构展开（`api.js:10` `...opts`）。两处结构性事实：
+  1. **模块加载**：全部页面经 `<script type="module">`（如 `html/stats.html:14`），import/export 贯穿文件间（`api.js` `import { t } from "./i18n.js"`）；
+  2. **网络层单点**：fetch 全仓仅 `api.js` 一处封装（其余 19 文件零 fetch 直调），鉴权 same-origin cookie——改造面天然收敛。
+- **改造面三层拆解**：
+  1. **语法面**（机械可转）：箭头函数→function、let/const→var（注意块级作用域/TDZ 语义差异）、模板串→拼接、可选链→显式判空、解构→逐项赋值；
+  2. **模块面**（真障碍——ES5 无 module）：三路线供裁夺——(a) 保持零构建形态：手转 + 去 import/export，改传统 `<script>` 串联加载/全局命名空间（文件顺序依赖须管理）；(b) 引转译器（esbuild `--target=es5`）挂 M90 release 管线构建步，源码保持现代语法、产物 ES5（**注意：与「静态前端零构建」形态裁定冲突，须用户再裁定**）；(c) 语法转 ES5 但 module 保留（仅兼容 Safari 10.1+/老 Chrome——非全 ES5 时代浏览器）；
+  3. **API 面**：fetch/Promise 是 Web API 非语法——IE11 级目标需 `api.js` 单点 XHR 回退或 Promise polyfill；async/await 语法转译产出 generator 或回调形态，与路线选择联动。
+- **实施第一步（先决）**：**目标浏览器矩阵定义**——决定改造深度是「语法 ES5」还是「语法+API 全 ES5 时代」（后者 polyfill 面大得多：Promise/fetch/Object.assign/Array.from 等）；建议同时盘点 `app.css` 是否用到 Grid/Flex 等老浏览器同样不支持的特性（CSS 面不在本条目范围但同期裁定更完整）。
+- **量级预估**：语法面 ~4000 行机械转译 + 模块面结构性改造（路线 a 为最重）；i18n.js 大头是字符串字典、转译风险低。
+- **关联**：M90 release 管线（路线 b 的挂点）；Web UI 静态前端转型线（零构建形态裁定复核）。
