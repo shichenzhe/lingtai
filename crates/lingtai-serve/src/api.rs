@@ -234,8 +234,12 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // M50 Task 4：LDAP login 免鉴权公开端点——管道在 [`crate::login`]
         // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
         // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
-        // 同语义，零漂移铁则）
-        .route("/api/auth/login", post(crate::login::login_rest))
+        // 同语义，零漂移铁则）；路径经放行表同源取径（PUBLIC_PATHS 单一
+        // 权威——挂载与放行两处不漂移）
+        .route(
+            crate::auth::public_path("/api/auth/login"),
+            post(crate::login::login_rest),
+        )
         // M52（spec §2）：反馈面子路由（/api/feedback + summary）——进 api
         // 子路由树，storage 头中间件与既有 /api/* 同覆盖
         .merge(crate::feedback::routes())

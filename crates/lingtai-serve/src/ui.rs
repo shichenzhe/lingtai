@@ -613,13 +613,6 @@ fn replace_title(body: &str, new_title: &str) -> String {
     body.to_string()
 }
 
-/// 页面骨架（zh 固定形态）：现仅 oauth 授权页使用（golden 零漂移契约
-/// 优先）；M97 Task 5 起登录提示页、M97 终审 F-1 起图谱 403/导出两页
-/// 均改走 [`page_named`] 直传 lang——zh 路径输出与本形态逐字节等值。
-pub(crate) fn page(title: &str, body: &str) -> String {
-    page_named(Lang::Zh, title, "", body, false)
-}
-
 /// 容器宽档：数据密集页用宽容器（`main.wide`，76rem），阅读页（登录
 /// 提示/导出表单/错误页）缺省适中行宽（52rem）。2026-12-01 静态前端
 /// 转型后 Rust 保留页仅图谱系（`graph`——邻域/实体清单同族共名）。

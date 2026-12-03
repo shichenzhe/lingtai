@@ -1,6 +1,5 @@
 //! JWT HS256 验签原语（auth_mw 第五通道消费）与 HMAC-SHA256/base64url
-//! 字节核心。签发面（sign_jwt）驻 serve 的 oauth AS——AS 端点组迁移时
-//! 归位本 crate。
+//! 字节核心。签发面（sign_jwt）在 oauth 模块（同 crate）。
 
 use sha2::Digest as _;
 
@@ -11,7 +10,7 @@ use crate::credentials::constant_time_eq;
 /// 长度残 1 字符（%4==1，不可能来自任何字节组编码）→ `None`。残组的
 /// 低位填充位（非 canonical 输入）不校验——只守字符集与长度两道硬界。
 /// 消费面：JWT 验签（本模块）与 oauth authorize 的 code_challenge
-/// 字符集校验（serve 反向引）。
+/// 字符集校验（本 crate oauth 模块）。
 pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     // %4==1 无合法来源：3 字节→4 字符、2→3、1→2、0→0，残数只可能是
     // 0/2/3

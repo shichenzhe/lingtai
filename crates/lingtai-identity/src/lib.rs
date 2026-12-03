@@ -2,8 +2,10 @@
 //! token 身份表（AuthIdentities 两源解析）、凭证原语（token 生成 /
 //! sha256 哈希 / 恒时比较）、JWT HS256 验签原语与 scope 授权门（role_for
 //! 五层序 + ScopeGuard 三快照判定）；鉴权中间件 auth_mw（九段判定 →
-//! AuthStep 显式有序链）与放行路径表 PUBLIC_PATHS（挂载/放行同源）。
-//! 登录页与 OAuth AS 端点等传输壳驻 serve（组合根侧）。
+//! AuthStep 显式有序链）与放行路径表 PUBLIC_PATHS（挂载/放行同源）；
+//! OAuth AS（授权码 + PKCE + JWT 签发 + 五端点组，端点状态面 OAuthCtx
+//! 经 FromRef 自 server AppState 派生）。登录页传输壳驻 serve（组合根
+//! 侧）。
 //!
 //! 五形态鉴权叠加关系（后者依赖前者）：
 //! ```text
@@ -20,6 +22,7 @@ pub mod guard;
 pub mod identities;
 pub mod jwt;
 pub mod middleware;
+pub mod oauth;
 
 pub use context::{AuthContext, MemIdentity};
 pub use credentials::{constant_time_eq, generate_user_token, sha256_hex};

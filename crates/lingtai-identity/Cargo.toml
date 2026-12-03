@@ -21,7 +21,12 @@ sha2.workspace = true
 # AuthStep 有序链（对象安全 async trait）；查询串拆解（?token= 换 cookie
 # 流；axum 传递依赖已在树内，零新增代码）
 async-trait.workspace = true
+# ?token= 拆解与 oauth authorize 表单/跳转参数序列化
 form_urlencoded = "1.2"
+# oauth.rs：`[auth.oauth]` 配置段（OAuthCfg serde derive）；client_id/
+# 授权码/jti 的 ULID
+serde.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

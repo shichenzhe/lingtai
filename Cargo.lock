@@ -2196,11 +2196,13 @@ dependencies = [
  "form_urlencoded",
  "lingtai-store",
  "rand 0.9.5",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -2309,7 +2311,6 @@ dependencies = [
  "lingtai-ingest",
  "lingtai-mcp",
  "lingtai-store",
- "rand 0.9.5",
  "reqwest",
  "rmcp",
  "rusqlite",

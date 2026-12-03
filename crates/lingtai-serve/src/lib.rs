@@ -1304,9 +1304,13 @@ pub fn build_router_with_identities(
     // 零路由零漂移（R-M73-7）；路由路径字面量与 auth_mw 放行表同源
     //（PUBLIC_PATHS 单一权威，经 `auth::public_path` 取径——挂载与
     // 放行两处不会漂移；路由不在场时判定落空无害，404 由 router
-    // 自然出）。
+    // 自然出）。端点组内芯在 lingtai-identity::oauth（handler 状态面
+    // = 其 OAuthCtx——store 窄视图 + 运行态同实例共享），子路由自持
+    // 状态经 `with_state` 装填（泛型返回并入主 router，状态面不依赖
+    // AppState）。
     let oauth_router = if st.oauth.is_some() {
-        let routes = axum::Router::<Arc<AppState>>::new()
+        let ctx = oauth::ctx(&st);
+        let routes = axum::Router::<lingtai_identity::oauth::OAuthCtx>::new()
             .route(
                 auth::public_path("/.well-known/oauth-authorization-server"),
                 axum::routing::get(oauth::well_known_as),
@@ -1328,11 +1332,13 @@ pub fn build_router_with_identities(
                 axum::routing::get(oauth::authorize_get).post(oauth::authorize_post),
             );
         match rate_limiter.clone() {
-            Some(rl) => routes.layer(axum::middleware::from_fn_with_state(
-                rl,
-                rate_limit::rate_limit_mw,
-            )),
-            None => routes,
+            Some(rl) => routes
+                .layer(axum::middleware::from_fn_with_state(
+                    rl,
+                    rate_limit::rate_limit_mw,
+                ))
+                .with_state(ctx),
+            None => routes.with_state(ctx),
         }
     } else {
         axum::Router::new()
@@ -4071,6 +4077,40 @@ model = "vlm"
             toml::from_str::<ServeConfig>("[auth.tokens]\ntok-alice = \"alice\"\n").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("tokens"), "旧 [auth.tokens] 解析即拒：{msg}");
+    }
+
+    /// `[auth.oauth]` TOML 解析面（经 [`crate::ServeConfig`] 全量解析，
+    /// 沿本模块 `parse_cfg`/`ldap_of` 同款口径）：合法键直解 + 缺省
+    /// （ttl=3600）+ 未知键 `deny_unknown_fields` 解析层即拒（沿
+    /// R-M50-I1 窄结构语义——新键即合法键。未知键仍拒）。
+    #[test]
+    fn oauth_cfg_parses_and_denies_unknown() {
+        let cfg: crate::ServeConfig = toml::from_str(
+            "[auth.oauth]\nsigning_key = \"0123456789abcdef0123456789abcdef\"\
+             \ntoken_ttl_secs = 120\n",
+        )
+        .unwrap();
+        let oauth = cfg
+            .auth
+            .expect("[auth] 段出现")
+            .oauth
+            .expect("[auth.oauth] 子段出现");
+        assert_eq!(oauth.signing_key.len(), 32);
+        assert_eq!(oauth.token_ttl_secs, 120);
+        // 缺省：只给 signing_key → token_ttl_secs=3600
+        let cfg: crate::ServeConfig =
+            toml::from_str("[auth.oauth]\nsigning_key = \"0123456789abcdef0123456789abcdef\"\n")
+                .unwrap();
+        assert_eq!(
+            cfg.auth.unwrap().oauth.unwrap().token_ttl_secs,
+            3600,
+            "ttl 缺省 3600"
+        );
+        // 未知键解析层即拒且报错指名键
+        let err = toml::from_str::<crate::ServeConfig>("[auth.oauth]\nissuer_root = \"x\"\n")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("issuer_root"), "报错指名未知键：{msg}");
     }
 
     /// `[auth]` 段启动报错（R-M15-3）：文案含迁移指引关键词——已移除声明、
