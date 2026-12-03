@@ -159,7 +159,7 @@ use lingtai_core::timeannot::TranscriptRender;
 use lingtai_core::tpointer::{content_pointer_of, owner_of_scope, rfc3339_date_face};
 use lingtai_ingest::extract::{IngestStats, RawMsg, segment_with_indices};
 use lingtai_mcp::{
-    AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError, TranscriptHitDto,
+    MemoryAddRequest, MemoryBackend, MemoryDto, RestBackend, SearchError, TranscriptHitDto,
 };
 
 use super::eval_datasets;
@@ -2377,7 +2377,7 @@ async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Result<Vec<Stri
         while spawned < n && set.len() < EVAL_CONCURRENCY {
             let b = shallow_backend(backend);
             let m = &dataset.memories[spawned];
-            let req = AddMemoryRequest {
+            let req = MemoryAddRequest {
                 type_: m.type_.to_string(),
                 body: m.body.clone(),
                 title: m.title.clone(),

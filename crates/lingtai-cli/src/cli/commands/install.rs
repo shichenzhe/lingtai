@@ -1242,7 +1242,7 @@ mod tests {
 
     /// M96 T7：session-start 第三段（due 注入）内容锁定 + bash 语法冒烟。
     /// 内容四要素：`index --due` 调用 / 零噪音门（`[ -n "$due_list" ]` 有
-    /// 才输出——空目录不出段）/ 标题行 / mem_ack 引导语。bash -n 纯语法
+    /// 才输出——空目录不出段）/ 标题行 / reminder_ack 引导语。bash -n 纯语法
     /// 解析无执行副作用；bash 缺席的环境（如 Windows）跳过语法段（内容
     /// 断言仍生效——上下文裁定「没有 hooks 脚本测试先例就 cargo 测试里
     /// std::process::Command 调 bash -n」）。
@@ -1257,8 +1257,8 @@ mod tests {
             "第三段标题行须在场"
         );
         assert!(
-            HOOK_SESSION_START.contains("mem_ack"),
-            "mem_ack 引导语须在场"
+            HOOK_SESSION_START.contains("reminder_ack"),
+            "reminder_ack 引导语须在场"
         );
         assert!(
             HOOK_SESSION_START.contains("[ -n \"$due_list\" ]"),

@@ -79,7 +79,7 @@ use lingtai_core::model::{
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
-use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
+use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -940,7 +940,7 @@ async fn get_memory(
 async fn add_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
-    Json(req): Json<AddMemoryRequest>,
+    Json(req): Json<MemoryAddRequest>,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
@@ -1536,7 +1536,7 @@ async fn list_memories(
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
-    Json(ev): Json<CaptureEvent>,
+    Json(ev): Json<SessionCaptureEvent>,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,

@@ -29,9 +29,9 @@ use reqwest::StatusCode;
 use lingtai_core::model::ProposalPatch;
 
 use crate::{
-    AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
-    MemoryDto, MemorySourceResponse, NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING,
-    SourceEntry, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
+    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
+    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry,
+    SourceViewResponse, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 use lingtai_core::backend::Event;
@@ -429,7 +429,7 @@ impl RestBackend {
     /// ——传输错 / 5xx / 解码漂移）折 kind=error entry 按指针隔离（一条
     /// 坏指针不炸整聚合，序保持）；403 等越权信号（`Fatal`）仍 `?` 硬
     /// Err 炸聚合（M34 doctrine 不吞）。
-    async fn source_of(&self, mem: &MemoryDto) -> Result<MemorySourceResponse> {
+    async fn source_of(&self, mem: &MemoryDto) -> Result<SourceViewResponse> {
         let owner = owner_of_scope(&mem.scope);
         let mut sources = Vec::with_capacity(mem.sources.len());
         for ptr in mem.sources.iter() {
@@ -472,7 +472,7 @@ impl RestBackend {
             };
             sources.push(entry);
         }
-        Ok(MemorySourceResponse {
+        Ok(SourceViewResponse {
             memory: MemoryBrief {
                 id: mem.id.clone(),
                 title: mem.title.clone(),
@@ -605,7 +605,7 @@ impl MemoryBackend for RestBackend {
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> Result<MemSearchResponse> {
+    ) -> Result<MemorySearchResponse> {
         // M47 T3：graph_hits 由 serve 端算（配置在服务端），本面纯中继
         // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
         // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。空 → None
@@ -616,7 +616,7 @@ impl MemoryBackend for RestBackend {
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
             .await
             .map_err(Into::<anyhow::Error>::into)?;
-        Ok(MemSearchResponse {
+        Ok(MemorySearchResponse {
             hits: resp.hits,
             graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
             transcript_hits: (!resp.transcript_hits.is_empty()).then_some(resp.transcript_hits),
@@ -688,7 +688,7 @@ impl MemoryBackend for RestBackend {
         serde_json::from_str(&dtos).context("decode /api/due response (list_due)")
     }
 
-    async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
+    async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {
         let url = self
             .base
             .join("/api/memories")
@@ -861,7 +861,7 @@ impl MemoryBackend for RestBackend {
         Ok((decoded.events.into_iter().map(Event::from).collect(), scan))
     }
 
-    async fn capture(&self, ev: CaptureEvent) -> Result<()> {
+    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
         let url = self
             .base
             .join("/api/capture")
@@ -881,7 +881,7 @@ impl MemoryBackend for RestBackend {
         Ok(())
     }
 
-    async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
+    async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {
         // 记忆行经既有 mem_get 通道（404 → None 契约复用）
         match self.get(id).await? {
             Some(mem) => self.source_of(&mem).await.map(Some),

@@ -3831,7 +3831,7 @@ async fn api_search_explain_param_shape_and_identity() {
 /// A2 消费面核验（M86 T6）：`/api/search` 两路（explain / 非 explain）命中
 /// 条目均为 **MemoryDto 投影**（SearchHit 原生键不进 REST 响应——id/score/
 /// snippet 无一在场），`sources` 经 MemoryDto 呈现且 explain 分支同附不丢。
-/// 锁定该可见性（消费方免二次 mem_source）防后续重复立项放大（backlog
+/// 锁定该可见性（消费方免二次 source_view）防后续重复立项放大（backlog
 /// §二防误报复核表同行记档）。
 #[tokio::test]
 async fn api_search_sources_visible_on_both_faces() {
@@ -4558,19 +4558,19 @@ fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<
 }
 
 /// 锚形态（R-M42-1）：`[dream] default_user = "accept"` 部署 → 真
-/// `run()` 组装的 /mcp 直连 `mem_capture` transcript **owner 位** =
-/// accept（default 名下无行——跨租户对称性）；同键第二锚：`mem_add`
+/// `run()` 组装的 /mcp 直连 `session_capture` transcript **owner 位** =
+/// accept（default 名下无行——跨租户对称性）；同键第二锚：`memory_add`
 /// 无 scope 落 `personal:accept`（`dream_default_scope` 接线行——M41
 /// 终审 F-2 的两行接线在此一并锚住）。删 run() 任一接线行（退化为
 /// pre-M41 硬编码 "default"/"personal:default"）→ 本测必红。
 #[tokio::test]
-async fn run_wiring_mem_capture_owner_follows_dream_default_user() {
+async fn run_wiring_session_capture_owner_follows_dream_default_user() {
     let (base, dir) = spawn_run_serve(Some("accept")).await;
 
     // 锚一（F-2 owner 行）：transcript owner 位 = 配置操作者 accept
     let body = mcp_tools_call(
         &base,
-        "mem_capture",
+        "session_capture",
         serde_json::json!({
             "kind": "transcript",
             "payload": {
@@ -4581,17 +4581,17 @@ async fn run_wiring_mem_capture_owner_follows_dream_default_user() {
         }),
     )
     .await;
-    assert!(body.contains("ok"), "mem_capture 应成功：{body}");
+    assert!(body.contains("ok"), "session_capture 应成功：{body}");
     assert_eq!(
         transcript_owner(dir.path(), "serve-m42t1", "s-anchor").as_deref(),
         Some("accept"),
         "transcript owner 位 = 配置操作者 accept（run() dream_owner 接线）"
     );
 
-    // 锚二（F-2 default_scope 行）：mem_add 无 scope → personal:accept
+    // 锚二（F-2 default_scope 行）：memory_add 无 scope → personal:accept
     let body = mcp_tools_call(
         &base,
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "semantic",
             "body": "M42 run() 缺省落点锚正文：accept 部署锚点"
@@ -4600,7 +4600,7 @@ async fn run_wiring_mem_capture_owner_follows_dream_default_user() {
     .await;
     assert!(
         body.contains("personal:accept"),
-        "mem_add 无 scope 应落 personal:accept（run() dream_default_scope 接线）：{body}"
+        "memory_add 无 scope 应落 personal:accept（run() dream_default_scope 接线）：{body}"
     );
     assert!(
         !body.contains("personal:default"),
@@ -4608,16 +4608,16 @@ async fn run_wiring_mem_capture_owner_follows_dream_default_user() {
     );
 }
 
-/// 现状锁形态：`default_user` 缺省（"default"）→ mem_capture owner 位 =
-/// default、mem_add 无 scope 落 personal:default（M41 接线前行为逐字节
+/// 现状锁形态：`default_user` 缺省（"default"）→ session_capture owner 位 =
+/// default、memory_add 无 scope 落 personal:default（M41 接线前行为逐字节
 /// 不变——缺省部署零漂移）。
 #[tokio::test]
-async fn run_wiring_mem_capture_owner_defaults_to_default() {
+async fn run_wiring_session_capture_owner_defaults_to_default() {
     let (base, dir) = spawn_run_serve(None).await;
 
     let body = mcp_tools_call(
         &base,
-        "mem_capture",
+        "session_capture",
         serde_json::json!({
             "kind": "transcript",
             "payload": {
@@ -4628,7 +4628,7 @@ async fn run_wiring_mem_capture_owner_defaults_to_default() {
         }),
     )
     .await;
-    assert!(body.contains("ok"), "mem_capture 应成功：{body}");
+    assert!(body.contains("ok"), "session_capture 应成功：{body}");
     assert_eq!(
         transcript_owner(dir.path(), "serve-m42t1", "s-default").as_deref(),
         Some("default"),
@@ -4637,7 +4637,7 @@ async fn run_wiring_mem_capture_owner_defaults_to_default() {
 
     let body = mcp_tools_call(
         &base,
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "semantic",
             "body": "M42 run() 缺省形态锁正文：default 部署锚点"
@@ -4646,7 +4646,7 @@ async fn run_wiring_mem_capture_owner_defaults_to_default() {
     .await;
     assert!(
         body.contains("personal:default"),
-        "缺省 mem_add 无 scope 应保持 personal:default（零漂移）：{body}"
+        "缺省 memory_add 无 scope 应保持 personal:default（零漂移）：{body}"
     );
     assert!(
         !body.contains("personal:accept"),
@@ -4669,7 +4669,7 @@ async fn run_wiring_mem_capture_owner_defaults_to_default() {
 //    R-M2-1（api.rs 既有 ruling + watch/gen 消费现场）相反——实现按仓库
 //    现状语义钉（见 task-3 报告选型论证）；
 // ③ GET /api/memories/{id} 按 id 可达（M30 升格归档原件可溯源）；
-// ④ /mcp mem_get（MCP 面）同样可达。
+// ④ /mcp memory_get（MCP 面）同样可达。
 //
 // 形态选型（brief 论证项）：被钉的是 serve 路由行为（处理器过滤逻辑 +
 // /mcp 挂载），run() 只贡献配置解析/TCP 监听（其接线已由上方 run_wiring
@@ -4865,13 +4865,14 @@ async fn archived_visibility_reachability_split_serve_face() {
     assert_eq!(v["id"], arch_id.as_str());
     assert_eq!(v["status"], "archived", "状态如实透出");
 
-    // ④ MCP 面 mem_get 同样可达（同 router 的 /mcp 挂载 + DirectBackend）
-    let body = mcp_oneshot_tools_call(&app, "mem_get", serde_json::json!({ "id": arch_id })).await;
+    // ④ MCP 面 memory_get 同样可达（同 router 的 /mcp 挂载 + DirectBackend）
+    let body =
+        mcp_oneshot_tools_call(&app, "memory_get", serde_json::json!({ "id": arch_id })).await;
     assert!(
         body.contains(&arch_id) && body.contains("归档条目正文"),
-        "mem_get 应取回 archived 原件（R-M34-2）：{body}"
+        "memory_get 应取回 archived 原件（R-M34-2）：{body}"
     );
-    assert!(body.contains("archived"), "mem_get 状态如实：{body}");
+    assert!(body.contains("archived"), "memory_get 状态如实：{body}");
 }
 
 // ---- M47 T3（spec 2026-11-24 实体图谱）：/api/search 的 graph_hits additive 块 ----

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use lingtai_core::Lingtai;
-use lingtai_mcp::{AddMemoryRequest, DirectBackend, MemServer, MemoryBackend, RestBackend};
+use lingtai_mcp::{DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, RestBackend};
 use lingtai_serve::{AppState, build_router};
 
 #[track_caller]
@@ -46,7 +46,7 @@ async fn save_then_search_hits_via_real_serve() {
 
     // save：POST /api/memories → 201 Dto（scope 缺省回填、status=pending）
     // 请求体 wire 键统一 `type`（M2 起，不再序列化为 `type_`）
-    let request = AddMemoryRequest {
+    let request = MemoryAddRequest {
         type_: "episodic".into(),
         body: "灵台 M1 端到端冒烟正文".into(),
         title: Some("端到端".into()),

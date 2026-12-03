@@ -15,7 +15,7 @@
 //!   （Arc 共享），工具调用走上游 REST `/api/*` 矩阵：
 //!   - **通道身份 = 网关 token**（`[client] auth_token` / `LINGTAI_TOKEN`，
 //!     M8-T2 链路不变）——多用户上游下 8421 的会话即网关 token 身份，
-//!     mem_search 无 scope 走 M10 行级可见谓词、越权 403 语义经 REST
+//!     memory_search 无 scope 走 M10 行级可见谓词、越权 403 语义经 REST
 //!     生效（旧裸反代把请求透传上游 `/mcp`，多用户模式非超管一律 403
 //!     ——M9-T4 直挂硬化，8421 随之不可用，本改动即根治）；
 //!   - 单 token / 无鉴权上游：`/mcp` 上的 initialize → initialized →
@@ -52,7 +52,7 @@ pub fn run(config: Option<&std::path::Path>) -> Result<()> {
 ///
 /// M41（Task 2）：两面 `MemServer.default_scope` 同源派生自
 /// `[client] default_user`（[`ClientSettings::mcp_default_scope`]，
-/// `personal:<default_user>`）——mem_add 无 scope 的缺省落点与上游 serve
+/// `personal:<default_user>`）——memory_add 无 scope 的缺省落点与上游 serve
 /// `[dream] default_user` 的 encode 落点对齐（R-M18-4 owner 链；改前恒
 /// 硬编码 personal:default 即本修复对象）。缺省 "default" →
 /// personal:default（现状零漂移）。
@@ -319,10 +319,10 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// 经网关跑一次 `tools/call mem_search`（与 accept-m1 段 3 的 curl 序列
+    /// 经网关跑一次 `tools/call memory_search`（与 accept-m1 段 3 的 curl 序列
     /// 同源：initialize → notifications/initialized → tools/call），返回
     /// tools/call 的（SSE）响应体。
-    async fn mem_search_via(gw: &str, query: &str, scope: Option<&str>) -> String {
+    async fn memory_search_via(gw: &str, query: &str, scope: Option<&str>) -> String {
         let client = lingtai_core::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
@@ -362,7 +362,7 @@ mod tests {
             .body(
                 serde_json::json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": { "name": "mem_search", "arguments": args }
+                    "params": { "name": "memory_search", "arguments": args }
                 })
                 .to_string(),
             )
@@ -374,10 +374,10 @@ mod tests {
             .unwrap()
     }
 
-    /// 经网关跑一次 `tools/call mem_add`（**无 scope**——缺省落点即被测
+    /// 经网关跑一次 `tools/call memory_add`（**无 scope**——缺省落点即被测
     /// 对象；M41），返回 tools/call 的（SSE）响应体。会话三步流与
-    /// [`mem_search_via`] 同源（initialize → initialized → tools/call）。
-    async fn mem_add_via(gw: &str, body: &str) -> String {
+    /// [`memory_search_via`] 同源（initialize → initialized → tools/call）。
+    async fn memory_add_via(gw: &str, body: &str) -> String {
         let client = lingtai_core::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
@@ -413,7 +413,7 @@ mod tests {
             .body(
                 serde_json::json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": { "name": "mem_add", "arguments": {
+                    "params": { "name": "memory_add", "arguments": {
                         "type": "semantic", "body": body
                     } }
                 })
@@ -427,11 +427,11 @@ mod tests {
             .unwrap()
     }
 
-    /// 经 `/mcp` 跑一次 `tools/call mem_capture`（M41 Task 3 接线验收用；
-    /// 三步会话与 [`mem_search_via`] 同源），返回 tools/call 的（SSE）
+    /// 经 `/mcp` 跑一次 `tools/call session_capture`（M41 Task 3 接线验收用；
+    /// 三步会话与 [`memory_search_via`] 同源），返回 tools/call 的（SSE）
     /// 响应体。kind/payload 透传——transcript payload 的 machine/session
     /// 由调用方固定便于底账断言。
-    async fn mem_capture_via(gw: &str, kind: &str, payload: serde_json::Value) -> String {
+    async fn session_capture_via(gw: &str, kind: &str, payload: serde_json::Value) -> String {
         let client = lingtai_core::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
@@ -467,7 +467,7 @@ mod tests {
             .body(
                 serde_json::json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": { "name": "mem_capture", "arguments": {
+                    "params": { "name": "session_capture", "arguments": {
                         "kind": kind, "payload": payload
                     } }
                 })
@@ -481,32 +481,32 @@ mod tests {
             .unwrap()
     }
 
-    /// 无鉴权上游 + 无 token 网关：8421 经 mem_search 通（M10-TA3 行为
+    /// 无鉴权上游 + 无 token 网关：8421 经 memory_search 通（M10-TA3 行为
     /// 等价硬门槛——与旧反代同流的 initialize → tools/call 命中）。
     #[tokio::test]
-    async fn local_mount_serves_mem_search_noauth() {
+    async fn local_mount_serves_memory_search_noauth() {
         let (upstream, id) = spawn_noauth_upstream().await;
         let gw = spawn_gateway(upstream, None, "default").await;
-        let body = mem_search_via(&gw, "甲锚", None).await;
+        let body = memory_search_via(&gw, "甲锚", None).await;
         assert!(
             body.contains(&id),
-            "经 8421 的 mem_search 应命中（无鉴权回归）：{body}"
+            "经 8421 的 memory_search 应命中（无鉴权回归）：{body}"
         );
     }
 
-    /// M41（Task 2）：default_user 配置传播——网关 mem_add 无 scope 落
+    /// M41（Task 2）：default_user 配置传播——网关 memory_add 无 scope 落
     /// `personal:<default_user>`。default_user="accept"（上游 serve
     /// `[dream] default_user = "accept"` 部署的同值声明）→ personal:accept，
     /// 与 encode 落点对齐（R-M18-4 owner 链——改前恒 personal:default 的
     /// owner 错位即本修复对象）。
     #[tokio::test]
-    async fn local_mount_mem_add_default_scope_follows_default_user() {
+    async fn local_mount_memory_add_default_scope_follows_default_user() {
         let (upstream, _id) = spawn_noauth_upstream().await;
         let gw = spawn_gateway(upstream, None, "accept").await;
-        let body = mem_add_via(&gw, "M41 缺省落点验证正文：accept 部署锚点").await;
+        let body = memory_add_via(&gw, "M41 缺省落点验证正文：accept 部署锚点").await;
         assert!(
             body.contains("personal:accept"),
-            "mem_add 无 scope 应落 personal:accept：{body}"
+            "memory_add 无 scope 应落 personal:accept：{body}"
         );
         assert!(
             !body.contains("personal:default"),
@@ -514,20 +514,20 @@ mod tests {
         );
         // 落点可回查：显式 scope=personal:accept 检索命中（无鉴权上游
         // 明文 scope 可读）
-        let hit = mem_search_via(&gw, "accept 部署锚点", Some("personal:accept")).await;
+        let hit = memory_search_via(&gw, "accept 部署锚点", Some("personal:accept")).await;
         assert!(
             hit.contains("M41 缺省落点验证正文"),
             "应能在 personal:accept 检回刚写入的记忆：{hit}"
         );
     }
 
-    /// M41（Task 2）缺省形态锁：default_user="default"（缺省）→ mem_add
+    /// M41（Task 2）缺省形态锁：default_user="default"（缺省）→ memory_add
     /// 无 scope 落 personal:default（M41 前现状逐字节零漂移）。
     #[tokio::test]
-    async fn local_mount_mem_add_default_scope_defaults_to_personal_default() {
+    async fn local_mount_memory_add_default_scope_defaults_to_personal_default() {
         let (upstream, _id) = spawn_noauth_upstream().await;
         let gw = spawn_gateway(upstream, None, "default").await;
-        let body = mem_add_via(&gw, "M41 缺省形态锁正文：default 部署锚点").await;
+        let body = memory_add_via(&gw, "M41 缺省形态锁正文：default 部署锚点").await;
         assert!(
             body.contains("personal:default"),
             "缺省应保持 personal:default（零漂移）：{body}"
@@ -542,14 +542,14 @@ mod tests {
     /// `[dream] default_user = "accept"` 部署形态组装（`run()` 内
     /// `dream_default_scope`/`dream_owner` 同键同源的生产接线在此复刻：
     /// default_scope=personal:accept + owner=accept），直连 `/mcp` 的
-    /// `mem_capture` 经真 HTTP 三步会话 → transcript **owner 位** = 配置
+    /// `session_capture` 经真 HTTP 三步会话 → transcript **owner 位** = 配置
     /// 操作者 accept（default 名下无行——跨租户对称性）；**actor 位不动**
     /// （非 transcript kind 的 events actor 恒 "agent"）。
     /// 注：本用例打上游直连面（DirectBackend 所在）；local 网关自身两面是
     /// `RestBackend`（capture 走上游 REST，owner 由 token 身份解析——
     /// 客户端不得声明租户 R-M18-1），无 direct 接线点。
     #[tokio::test]
-    async fn upstream_mcp_mem_capture_owner_follows_dream_default_user() {
+    async fn upstream_mcp_session_capture_owner_follows_dream_default_user() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         std::mem::forget(dir); // 测试进程内保活数据目录
@@ -583,7 +583,7 @@ mod tests {
         let gw = format!("http://{addr}");
 
         // transcript：owner 位 = 配置操作者（配置声明式 trusted-operator）
-        let body = mem_capture_via(
+        let body = session_capture_via(
             &gw,
             "transcript",
             serde_json::json!({
@@ -593,7 +593,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(body.contains("ok"), "mem_capture 应成功：{body}");
+        assert!(body.contains("ok"), "session_capture 应成功：{body}");
         let got = lt
             .store
             .latest_transcript_for("accept", "cli-m41t3", "s-t3")
@@ -611,7 +611,8 @@ mod tests {
         );
 
         // 非 transcript kind：events 的 actor 位不动（恒 "agent"）
-        let body = mem_capture_via(&gw, "hook", serde_json::json!({"tool": "mem_capture"})).await;
+        let body =
+            session_capture_via(&gw, "hook", serde_json::json!({"tool": "session_capture"})).await;
         assert!(body.contains("ok"), "事件捕获应成功：{body}");
         let events = lt.store.list_recent_events(10).await.unwrap();
         assert!(
@@ -622,7 +623,7 @@ mod tests {
         );
     }
 
-    /// 多用户上游 + 网关持 bob token：mem_search 无 scope 经 REST 行级
+    /// 多用户上游 + 网关持 bob token：memory_search 无 scope 经 REST 行级
     /// 可见谓词（M10-TA1/2）——bob/team 命中、alice 私有不外泄；越权面
     /// 经 REST 生效（scope=personal:alice → 403 语义回传）。
     /// 旧裸反代在本场会把请求透传上游 `/mcp` → bob 非超管一律 403（M9-T4
@@ -632,8 +633,8 @@ mod tests {
         let (upstream, [alice_id, bob_id, team_id], tok_bob) = spawn_multi_upstream().await;
         let gw = spawn_gateway(upstream, Some(tok_bob), "default").await;
 
-        // 无 scope mem_search：通（网关 token 身份），且经 M10 行级过滤
-        let body = mem_search_via(&gw, "乙锚", None).await;
+        // 无 scope memory_search：通（网关 token 身份），且经 M10 行级过滤
+        let body = memory_search_via(&gw, "乙锚", None).await;
         assert!(
             body.contains(&bob_id) && body.contains(&team_id),
             "网关持 bob token：本人 + team 命中：{body}"
@@ -644,7 +645,7 @@ mod tests {
         );
 
         // 越权面经 REST 生效：bob 对 personal:alice 无行 → 403 语义回传
-        let body = mem_search_via(&gw, "乙锚", Some("personal:alice")).await;
+        let body = memory_search_via(&gw, "乙锚", Some("personal:alice")).await;
         assert!(
             body.contains("403") && body.contains("forbidden"),
             "越权 scope 的 403 语义应经 REST 回传网关会话：{body}"
@@ -657,19 +658,19 @@ mod tests {
     async fn local_mount_without_token_surfaces_upstream_401() {
         let (upstream, _id) = spawn_noauth_upstream_with_auth().await;
         let gw = spawn_gateway(upstream, None, "default").await;
-        let body = mem_search_via(&gw, "甲锚", None).await;
+        let body = memory_search_via(&gw, "甲锚", None).await;
         assert!(
             body.contains("401"),
             "无凭证网关对鉴权上游：401 应回传工具错误：{body}"
         );
     }
 
-    /// 鉴权上游（单 token）+ 网关持 token：mem_search 通（单 token 兼容）。
+    /// 鉴权上游（单 token）+ 网关持 token：memory_search 通（单 token 兼容）。
     #[tokio::test]
     async fn local_mount_with_token_passes_single_token_auth() {
         let (upstream, id) = spawn_noauth_upstream_with_auth().await;
         let gw = spawn_gateway(upstream, Some("tok-gw-single".into()), "default").await;
-        let body = mem_search_via(&gw, "甲锚", None).await;
+        let body = memory_search_via(&gw, "甲锚", None).await;
         assert!(
             body.contains(&id),
             "网关注入 token 后应命中（单 token 兼容）：{body}"

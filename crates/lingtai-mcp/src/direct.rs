@@ -30,8 +30,8 @@ use lingtai_core::model::{
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
 use crate::{
-    AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
-    MemoryDto, MemorySourceResponse, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry,
+    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
     memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
@@ -188,7 +188,12 @@ struct TranscriptPayload {
 ///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
 ///   天然忽略（客户端不可声明租户）；
 /// - 其余 kind → 落 events，actor 取入参。
-pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str, owner: &str) -> Result<()> {
+pub async fn capture_event(
+    lt: &Lingtai,
+    ev: SessionCaptureEvent,
+    actor: &str,
+    owner: &str,
+) -> Result<()> {
     if ev.kind == "transcript" {
         let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
             CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
@@ -227,7 +232,7 @@ impl MemoryBackend for DirectBackend {
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> Result<MemSearchResponse> {
+    ) -> Result<MemorySearchResponse> {
         // M91 T4：DRY 委托 [`Self::search_as`] 的 None 形态（配置 owner
         // 现状语义单点收口在 search_as 覆写，两法不异化——
         // propose_edit → propose_edit_as 同款先例）
@@ -249,7 +254,7 @@ impl MemoryBackend for DirectBackend {
         type_: Option<String>,
         scope: Option<String>,
         owner: Option<&str>,
-    ) -> Result<MemSearchResponse> {
+    ) -> Result<MemorySearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
         // M62（R-M62-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
@@ -347,8 +352,8 @@ impl MemoryBackend for DirectBackend {
             }
         };
         // 空 → None（M47 T3 review Med）：键缺席实例与 outputSchema 的
-        // 非 required 声明一致（Option 形态，见 MemSearchResponse 注）
-        Ok(MemSearchResponse {
+        // 非 required 声明一致（Option 形态，见 MemorySearchResponse 注）
+        Ok(MemorySearchResponse {
             hits: out,
             graph_hits: (!graph_hits.is_empty()).then_some(graph_hits),
             transcript_hits: (!transcript_hits.is_empty()).then_some(transcript_hits),
@@ -405,7 +410,7 @@ impl MemoryBackend for DirectBackend {
         Ok(mems.iter().map(to_dto).collect())
     }
 
-    async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
+    async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {
         // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一
         // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
@@ -439,7 +444,7 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    async fn capture(&self, ev: CaptureEvent) -> Result<()> {
+    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
         // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状，
         // owner 与 actor 正交）；owner 取构造身份（M41 Task 3：缺省
         // "default" 零漂移——serve 侧接 [dream] default_user，配置声明式
@@ -455,7 +460,7 @@ impl MemoryBackend for DirectBackend {
     /// `TranscriptPayload` 天然忽略〕；审计记原值递延 R-M76-7，本线只
     /// 钳制不审计）；`None`/超管 → 配置 owner 现状零漂移。actor 位不动
     /// （恒 "agent"，owner 与 actor 正交——R-M18-1）。
-    async fn capture_with_owner(&self, ev: CaptureEvent, owner: Option<&str>) -> Result<()> {
+    async fn capture_with_owner(&self, ev: SessionCaptureEvent, owner: Option<&str>) -> Result<()> {
         let effective = owner.unwrap_or(&self.owner);
         // M80：actor 身份联动——operator 在场（非超管直连会话）记会话
         // 用户名（审计可追，与 REST 面 human:<user> 口径对齐）；缺省
@@ -620,7 +625,7 @@ impl MemoryBackend for DirectBackend {
     /// kind=error entry 按指针隔离，不炸整聚合。direct 面无 Infra/Fatal
     /// 二分面：无 HTTP 越权信号（行级门在上折 missing），`Err` 恒基础设施
     /// 类（resolve_pointer 契约：Err 仅当底账读失败）。
-    async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
+    async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {
         let Some(m) = self.lt.get(id).await? else {
             return Ok(None);
         };
@@ -685,7 +690,7 @@ impl MemoryBackend for DirectBackend {
             };
             sources.push(entry);
         }
-        Ok(Some(MemorySourceResponse {
+        Ok(Some(SourceViewResponse {
             memory: MemoryBrief {
                 id: m.id.clone(),
                 title: m.title.clone(),

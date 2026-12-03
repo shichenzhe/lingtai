@@ -7,15 +7,15 @@
 //! 惯例，不 import 其它测试文件）。
 //!
 //! 五臂矩阵：
-//! 1. 普通用户 JWT → mem_search 缺省钳制本人库（身份贯穿主证据——
+//! 1. 普通用户 JWT → memory_search 缺省钳制本人库（身份贯穿主证据——
 //!    无身份则自由全量，双命中对照见臂内断言）；
 //! 2. 旧通道非超管静态 token → 同钳制（M9-T4 门退役后的新行为——
 //!    从 403 变可用被钳制）；
 //! 3. 超管 token → 跨 scope 搜索自由（现状对照）；
 //! 4. 无鉴权 router → 全工具自由（零漂移锚）；
-//! 5. 普通用户 mem_capture → transcripts owner 强制会话 sub（配置
+//! 5. 普通用户 session_capture → transcripts owner 强制会话 sub（配置
 //!    owner 被覆盖；超管对照臂走配置 owner）；
-//! 6. （M78）普通用户 mem_edit 本人库目标行提案成功——M51 配置 owner
+//! 6. （M78）普通用户 memory_edit 本人库目标行提案成功——M51 配置 owner
 //!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）。
 
 mod common;
@@ -355,12 +355,12 @@ fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
     serde_json::from_str(text).expect("text content 应为工具产物 JSON")
 }
 
-/// 超管经 MCP mem_add 播种一行（scope 显式——自由臂放行原值）。
+/// 超管经 MCP memory_add 播种一行（scope 显式——自由臂放行原值）。
 async fn seed_via_mcp(app: &axum::Router, scope: &str) {
     let body = mcp_tools_call(
         app,
         Some(&format!("Bearer {ADMIN_TOKEN}")),
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "episodic", "scope": scope,
             "body": format!("{SEED_KW} {scope} 播种样本正文")
@@ -373,7 +373,7 @@ async fn seed_via_mcp(app: &axum::Router, scope: &str) {
     assert_eq!(scope_got, serde_json::json!(scope), "播种落点如实");
 }
 
-/// mem_search（查询恒 SEED_KW）→ hits 数组。
+/// memory_search（查询恒 SEED_KW）→ hits 数组。
 async fn search_hits(
     app: &axum::Router,
     auth: Option<&str>,
@@ -383,11 +383,11 @@ async fn search_hits(
     if let Some(s) = scope {
         args["scope"] = serde_json::json!(s);
     }
-    let body = mcp_tools_call(app, auth, "mem_search", args).await;
+    let body = mcp_tools_call(app, auth, "memory_search", args).await;
     tool_payload(&sse_rpc_json(&body))["hits"]
         .as_array()
         .cloned()
-        .expect("mem_search 应有 hits")
+        .expect("memory_search 应有 hits")
 }
 
 /// 只读直查 transcripts 行的 owner 位（machine+session 定位；缺行 →
@@ -411,7 +411,7 @@ fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<
 
 // ---- 1. 普通用户 JWT：身份贯穿主证据 ----
 
-/// 普通用户 JWT 直连 /mcp：initialize 200（M9-T4 门退役）+ mem_search
+/// 普通用户 JWT 直连 /mcp：initialize 200（M9-T4 门退役）+ memory_search
 /// scope 缺省 → 恒命中 personal:bob 库（双用户播种对照——本人+他人各
 /// 一行同命中查询，钳制只回本人）。本测即 T1/T2 递延的「在场臂真
 /// 分发」验证：身份若未贯穿（MemIdentity 缺席=自由），同查询会双命中
@@ -438,7 +438,7 @@ async fn normal_jwt_identity_flows_to_tools() {
 // ---- 2. 旧通道非超管静态 token：同钳制（新行为）----
 
 /// 旧通道（Bearer 静态 token）非超管直连 /mcp：M9-T4 门退役后从 403
-/// 变可用被钳制——mem_search 缺省只回本人库；scope=team:x → JSON-RPC
+/// 变可用被钳制——memory_search 缺省只回本人库；scope=team:x → JSON-RPC
 /// error invalid_params 文案含「身份钳制」。
 #[tokio::test]
 async fn old_channel_normal_token_clamped() {
@@ -455,7 +455,7 @@ async fn old_channel_normal_token_clamped() {
     let body = mcp_tools_call(
         &fxt.app,
         Some(&auth),
-        "mem_search",
+        "memory_search",
         serde_json::json!({ "query": SEED_KW, "scope": "team:x" }),
     )
     .await;
@@ -476,7 +476,7 @@ async fn old_channel_normal_token_clamped() {
 
 // ---- 3. 超管 token：跨 scope 自由（现状对照）----
 
-/// 超管 token 直连 /mcp：mem_search 显式跨 scope（他人库）自由命中；
+/// 超管 token 直连 /mcp：memory_search 显式跨 scope（他人库）自由命中；
 /// scope 缺省透传 None → 无过滤全量（双命中）——超管=现状自由语义
 /// （R-M76-2 超管臂零漂移）。
 #[tokio::test]
@@ -499,18 +499,18 @@ async fn super_token_free() {
 // ---- 4. 无鉴权 router：全工具自由（零漂移锚）----
 
 /// 无鉴权 router：extensions 恒无身份 → 工具层缺席=自由（R-M76-2 的
-/// None 臂）——mem_add 跨 scope 直落（无身份门）；mem_search 缺省无
-/// 过滤全量；mem_capture transcript owner = 配置 owner（"default"——
+/// None 臂）——memory_add 跨 scope 直落（无身份门）；memory_search 缺省无
+/// 过滤全量；session_capture transcript owner = 配置 owner（"default"——
 /// 现状零漂移）。
 #[tokio::test]
 async fn no_auth_router_free() {
     let fxt = plain_fixture();
 
-    // 播种兼自由锚：无鉴权 mem_add 跨 scope 放行原值
+    // 播种兼自由锚：无鉴权 memory_add 跨 scope 放行原值
     let body = mcp_tools_call(
         &fxt.app,
         None,
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "episodic", "scope": "personal:bob",
             "body": format!("{SEED_KW} personal:bob 播种样本正文")
@@ -518,7 +518,10 @@ async fn no_auth_router_free() {
     )
     .await;
     let msg = sse_rpc_json(&body);
-    assert!(msg.get("error").is_none(), "无鉴权 mem_add 应自由：{msg}");
+    assert!(
+        msg.get("error").is_none(),
+        "无鉴权 memory_add 应自由：{msg}"
+    );
     assert_eq!(
         tool_payload(&msg)["scope"],
         serde_json::json!("personal:bob"),
@@ -526,15 +529,15 @@ async fn no_auth_router_free() {
     );
     seed_via_mcp(&fxt.app, "personal:carol").await;
 
-    // mem_search 缺省 → 无过滤全量
+    // memory_search 缺省 → 无过滤全量
     let hits = search_hits(&fxt.app, None, None).await;
     assert_eq!(hits.len(), 2, "无鉴权缺省无过滤全量（零漂移锚）");
 
-    // mem_capture → owner = 配置 owner（default）——身份缺席不强制
+    // session_capture → owner = 配置 owner（default）——身份缺席不强制
     let body = mcp_tools_call(
         &fxt.app,
         None,
-        "mem_capture",
+        "session_capture",
         serde_json::json!({
             "kind": "transcript",
             "payload": {
@@ -548,7 +551,7 @@ async fn no_auth_router_free() {
     let msg = sse_rpc_json(&body);
     assert!(
         msg.get("error").is_none(),
-        "无鉴权 mem_capture 应自由：{msg}"
+        "无鉴权 session_capture 应自由：{msg}"
     );
     assert_eq!(
         transcript_owner(fxt._dir.path(), "m76-noauth", "s-noauth").as_deref(),
@@ -557,9 +560,9 @@ async fn no_auth_router_free() {
     );
 }
 
-// ---- 5. mem_capture owner 强制（D 分面 e2e）----
+// ---- 5. session_capture owner 强制（D 分面 e2e）----
 
-/// 普通用户 mem_capture（payload 夹带外来 owner 字段——客户端不可声明
+/// 普通用户 session_capture（payload 夹带外来 owner 字段——客户端不可声明
 /// 租户，M18 铁则）→ transcripts owner 强制会话 sub（bob），配置 owner
 /// （alice——部署声明的 trusted-operator）被覆盖；超管对照臂 → 配置
 /// owner 原样（R-M76-5 现状零漂移）。
@@ -573,7 +576,7 @@ async fn capture_owner_forced_e2e() {
     let body = mcp_tools_call(
         &fxt.app,
         Some(&format!("Bearer {bob_token}")),
-        "mem_capture",
+        "session_capture",
         serde_json::json!({
             "kind": "transcript",
             "payload": {
@@ -588,7 +591,7 @@ async fn capture_owner_forced_e2e() {
     let msg = sse_rpc_json(&body);
     assert!(
         msg.get("error").is_none(),
-        "非超管 mem_capture 应可用：{msg}"
+        "非超管 session_capture 应可用：{msg}"
     );
     assert_eq!(
         transcript_owner(fxt._dir.path(), "m76-capture", "s-bob").as_deref(),
@@ -600,7 +603,7 @@ async fn capture_owner_forced_e2e() {
     let body = mcp_tools_call(
         &fxt.app,
         Some(&format!("Bearer {ADMIN_TOKEN}")),
-        "mem_capture",
+        "session_capture",
         serde_json::json!({
             "kind": "transcript",
             "payload": {
@@ -612,7 +615,10 @@ async fn capture_owner_forced_e2e() {
     )
     .await;
     let msg = sse_rpc_json(&body);
-    assert!(msg.get("error").is_none(), "超管 mem_capture 应自由：{msg}");
+    assert!(
+        msg.get("error").is_none(),
+        "超管 session_capture 应自由：{msg}"
+    );
     assert_eq!(
         transcript_owner(fxt._dir.path(), "m76-capture", "s-super").as_deref(),
         Some("alice"),
@@ -620,16 +626,16 @@ async fn capture_owner_forced_e2e() {
     );
 }
 
-// ---- 6.（M78）普通用户 mem_edit 本人库提案：F-1 缺口闭合 ----
+// ---- 6.（M78）普通用户 memory_edit 本人库提案：F-1 缺口闭合 ----
 
-/// 普通用户 JWT 直连 /mcp → mem_edit **本人库**目标行提案成功（工具
+/// 普通用户 JWT 直连 /mcp → memory_edit **本人库**目标行提案成功（工具
 /// 响应非 error，pending + `lt:edit:` 指针）——M76 终审 F-1 根治锚：
 /// F-1 部署形态（配置 owner="default"，`[dream] default_user` 未与账号
 /// bob 对齐）下，M51 配置 owner 自查门 M78 起身份感知（非超管按会话
 /// 身份判 owner 域），本人库提案不再被 "outside operator scope" 阻断
 /// （M76 T2 顾虑 2 的递延交互在此收口；actor 身份联动仍递延 R-M76-7）。
 #[tokio::test]
-async fn normal_user_mem_edit_own_row_proposes() {
+async fn normal_user_memory_edit_own_row_proposes() {
     let fxt = authed_fixture("default");
     let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fxt.app, &bob_token).await;
@@ -638,7 +644,7 @@ async fn normal_user_mem_edit_own_row_proposes() {
     let body = mcp_tools_call(
         &fxt.app,
         Some(&format!("Bearer {ADMIN_TOKEN}")),
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "episodic", "scope": "personal:bob",
             "body": format!("{SEED_KW} m78 本人库目标行样本正文")
@@ -649,10 +655,10 @@ async fn normal_user_mem_edit_own_row_proposes() {
     assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
     let target_id = tool_payload(&msg)["id"]
         .as_str()
-        .expect("mem_add 产物应含 id")
+        .expect("memory_add 产物应含 id")
         .to_string();
 
-    // 播种行 pending（mem_add 恒 pending）——提案校验链要求目标 active，
+    // 播种行 pending（memory_add 恒 pending）——提案校验链要求目标 active，
     // 经既有 REST status 面激活（人批语义的生产同一条链路，超管呈递）
     let resp = req(
         &fxt.app,
@@ -671,19 +677,19 @@ async fn normal_user_mem_edit_own_row_proposes() {
         resp.status()
     );
 
-    // bob（非超管）mem_edit 本人行 → 提案成功（F-1：M78 前此处被配置
+    // bob（非超管）memory_edit 本人行 → 提案成功（F-1：M78 前此处被配置
     // owner 自查门拒 "outside operator scope"）
     let body = mcp_tools_call(
         &fxt.app,
         Some(&format!("Bearer {jwt}")),
-        "mem_edit",
+        "memory_edit",
         serde_json::json!({ "id": target_id, "body": "M78 身份感知提案正文。" }),
     )
     .await;
     let msg = sse_rpc_json(&body);
     assert!(
         msg.get("error").is_none(),
-        "非超管本人库 mem_edit 应可用：{msg}"
+        "非超管本人库 memory_edit 应可用：{msg}"
     );
     let prop = tool_payload(&msg);
     assert_eq!(prop["status"], serde_json::json!("pending"));

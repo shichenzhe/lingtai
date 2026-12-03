@@ -22,6 +22,6 @@ if [ -n "$due_list" ]; then
   echo ""
   echo "【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）："
   echo "$due_list"
-  echo "详情用 mem_get；处理完成后调用 mem_ack 摘除提醒。"
+  echo "详情用 mem_get；处理完成后调用 reminder_ack 摘除提醒。"
 fi
 exit 0
