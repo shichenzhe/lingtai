@@ -144,6 +144,7 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 # base_url = "http://127.0.0.1:11434/v1"  # 等判别类 pass 走此端点；encode
 # model = "qwen2.5:7b"     # 总结/upgrade/profile 仍走主 [llm.chat]；缺省
 # api_key = "sk-..."      # 不写 = 全部走主模型（现状零漂移）
+# enable_thinking = false  # 可选：思考模式开关透传（同 [llm.chat] 键）
 
 # [llm.embedding]          # 向量嵌入（无此段 = 检索退纯 BM25）
 # base_url = "http://127.0.0.1:11434/v1"
@@ -173,6 +174,7 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 # base_url = "http://127.0.0.1:8001/v1"    # 引用识别，OpenAI 兼容多模态
 # model = "qwen2.5-vl-7b"  # 端点）；缺省不写 = 图片行原样保留
 # api_key = "sk-..."
+# enable_thinking = false  # 可选：思考模式开关透传（同 [llm.chat] 键）
 
 [dream]
 schedule_secs = 3600       # dream 调度间隔（秒；钳 ≥1）；0 = 关闭调度（不进

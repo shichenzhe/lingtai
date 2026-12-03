@@ -50,10 +50,10 @@ rate_limit_per_min = 0     # per-user 固定窗限流（60s 内每 token 指纹�
 #              service_password / user_base / user_filter
 # [auth.oauth] signing_key（≥32 字节）/ token_ttl_secs（缺省 3600，<60 拒）
 # [llm.chat]     base_url / model / api_key / enable_thinking
-# [llm.chat_small] base_url / model / api_key（判别/抽取小模型）
+# [llm.chat_small] base_url / model / api_key / enable_thinking（判别/抽取小模型）
 # [llm.embedding] base_url / model / api_key / dims / query_prefix
 # [llm.reranker]  base_url / api_key / format（缺省 "tei"）/ model
-# [llm.vision]    base_url / model / api_key（docs 摄取图片识别）
+# [llm.vision]    base_url / model / api_key / enable_thinking（docs 摄取图片识别）
 
 [storage]
 backend = "postgres"
