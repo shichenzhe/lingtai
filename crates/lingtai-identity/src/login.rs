@@ -146,7 +146,7 @@ pub fn user_create_validate(username: &str) -> Result<String, String> {
     if username == SUPER_USER {
         return Err(format!(
             "username {username:?} 是 bootstrap 超管保留名（[server] auth_token 恒映射\
-             该身份，R-M15-2）；请为账号另取用户名"
+             该身份）；请为账号另取用户名"
         ));
     }
     Ok(username)
