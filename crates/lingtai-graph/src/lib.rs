@@ -123,7 +123,7 @@ pub(crate) fn ensure_graph_hops(hops: u32) -> Result<()> {
         Ok(())
     } else {
         Err(anyhow::anyhow!(
-            "graph_neighborhood hops = {hops} 越界（须 1..=2——图邻域 2 跳钳制，R-M21-6/R-M23 口径）"
+            "graph_neighborhood hops = {hops} 越界（须 1..=2——图邻域 2 跳钳制）"
         ))
     }
 }
@@ -290,7 +290,7 @@ impl GraphBackendKind {
             "neo4j" => Ok(Self::Neo4j),
             other => Err(anyhow::anyhow!(
                 "graph_backend = {other:?} 未知（合法域 \"relational\" | \"age\" | \"neo4j\"，\
-                 M23 spec §12.19 / M24 spec §12.20——不静默回退缺省）"
+                 不静默回退缺省）"
             )),
         }
     }
@@ -543,7 +543,7 @@ pub(crate) async fn age_attach(dsn: &str) -> anyhow::Result<AgeGraph> {
     drop(probe);
     anyhow::ensure!(
         present.is_some(),
-        "graph_backend = \"age\" 但库 {} 无 AGE 扩展（R-M23-5：不静默回落 relational）。\
+        "graph_backend = \"age\" 但库 {} 无 AGE 扩展（不静默回落 relational）。\
          请由 DBA 预建：CREATE EXTENSION age;（Apache AGE，PG16 线——镜像 lingtai-age:pg16 \
          编译版或 apache/age 官方镜像；非超级用户会话另需 session_preload_libraries='age' \
          免逐会话 LOAD）；图 'lingtai' 将在就位后自动创建。\
@@ -692,7 +692,7 @@ pub(crate) async fn age_neighborhood(
     let mut conn = pool
         .acquire()
         .await
-        .context("acquire conn for AGE neighborhood meta (M23)")?;
+        .context("acquire conn for AGE neighborhood meta")?;
     let meta_rows = fetch_vertex_meta(&mut conn, &endpoint_ids).await?;
     let meta: std::collections::HashMap<String, GraphNode> = meta_rows
         .into_iter()
@@ -1105,7 +1105,7 @@ impl Neo4jGraph {
             .await
             .with_context(|| {
                 format!(
-                    "graph_backend = \"neo4j\" 但连接失败（R-M24-2：明确报错退出，\
+                    "graph_backend = \"neo4j\" 但连接失败（明确报错退出，\
                      不静默回落 relational）。检查 [storage.graph.neo4j] \
                      uri/user/password（{}）与 Neo4j 服务可达性（bolt 端口，\
                      缺省 7687）",
@@ -1344,7 +1344,7 @@ impl EdgeMirrorHook for Neo4jGraph {
                 error = %e,
                 memory_id = %src_id,
                 edges = edges.len(),
-                "Neo4j 图镜像同步失败（R-M24-1：表已提交恒为源，不回滚；\
+                "Neo4j 图镜像同步失败（表已提交恒为源，不回滚；\
                  serve 启动 rebuild 全量收敛；计数 mirror_failure_count +1）"
             );
         }
@@ -1540,7 +1540,7 @@ mod graph_tests {
         );
         assert!(
             msg.contains("age") && msg.contains("neo4j"),
-            "文案列出全部合法域（M24 扩域）：{msg}"
+            "文案列出全部合法域：{msg}"
         );
     }
 
@@ -1798,7 +1798,7 @@ mod graph_tests {
             .unwrap();
         assert!(
             evil.nodes.is_empty() && evil.edges.is_empty(),
-            "白名单外 seed 空集不报错（R-M23-9）"
+            "白名单外 seed 空集不报错"
         );
         // 混合批：白名单外项视同无匹配，合法 seed 照常查询
         let mixed = age

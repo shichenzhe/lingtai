@@ -59,7 +59,7 @@ mod facade_tests {
         // 表写成功 + 镜像失败：Ok 返回（不回滚不报错）、表有边、计数 +1
         lt.replace_edges(&a.id, &[new_edge(&b.id, 0.55)])
             .await
-            .expect("镜像失败不得使表写失败（R-M24-1：表恒为源）");
+            .expect("镜像失败不得使表写失败（表恒为源）");
         let table = lt
             .store
             .edges_for(std::slice::from_ref(&a.id), 1)
