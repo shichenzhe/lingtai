@@ -1,0 +1,23 @@
+[package]
+name = "lingtai-identity"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+lingtai-store.workspace = true
+# 管理面权限门与 403 响应体（forbidden/Denial::rest/management_denied 族
+# 返回 axum Response——编译器裁定：本 crate 需要 axum，无法零 axum）
+axum.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+# 凭证原语：token 生成（32 字节随机；rand 0.9 已在 ulid 树内，零新增
+# 外部代码）与 sha256(token) hex 存储/查表
+rand.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true

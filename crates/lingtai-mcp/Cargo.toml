@@ -16,6 +16,10 @@ rmcp.workspace = true
 http = "1"
 thiserror.workspace = true
 lingtai-core.workspace = true
+# MemIdentity 类型本体在 lingtai-identity（身份域归位），本 crate
+# re-export 保 lingtai_mcp::MemIdentity 引用面零改（mcp 可依赖非
+# server 基础 crate——红线方向 identity 不依赖 mcp 的反向解法）
+lingtai-identity.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 schemars.workspace = true

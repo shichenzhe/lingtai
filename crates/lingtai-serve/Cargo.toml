@@ -13,6 +13,12 @@ lingtai-core.workspace = true
 lingtai-dream.workspace = true
 lingtai-ingest.workspace = true
 lingtai-mcp.workspace = true
+# 身份域逻辑核心（AuthContext/AuthIdentities/凭证原语/role_for/
+# ScopeGuard）——auth 模块 re-export + 适配壳消费
+lingtai-identity.workspace = true
+# auth 适配壳：AuthIdentities/ScopeGuard 门面构造自 Lingtai 门面槽位
+# 派生 Store 窄视图（批 5-8 服务同款句柄形态）
+lingtai-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
