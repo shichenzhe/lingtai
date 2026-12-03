@@ -234,8 +234,12 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // M50 Task 4：LDAP login 免鉴权公开端点——管道在 [`crate::login`]
         // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
         // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
-        // 同语义，零漂移铁则）
-        .route("/api/auth/login", post(crate::login::login_rest))
+        // 同语义，零漂移铁则）；路径经放行表同源取径（PUBLIC_PATHS 单一
+        // 权威——挂载与放行两处不漂移）
+        .route(
+            crate::auth::public_path("/api/auth/login"),
+            post(crate::login::login_rest),
+        )
         // M52（spec §2）：反馈面子路由（/api/feedback + summary）——进 api
         // 子路由树，storage 头中间件与既有 /api/* 同覆盖
         .merge(crate::feedback::routes())
@@ -4964,7 +4968,9 @@ pub(crate) async fn audit_scope_meta_event(
 // ---- M15（spec §12.11-3）：用户账号管理端点（仅超管；R-M15-1/4/5） ----
 
 /// 审计事件五类（spec §12.11-7；payload 含目标 username，不含 token）。
-pub(crate) const USER_EVENT_CREATED: &str = "user.created";
+/// `user.created` 单点在 lingtai-identity（login 管道 JIT 建号审计同
+/// kind 单源）；其余四类常量驻本模块。
+pub(crate) use lingtai_identity::login::USER_EVENT_CREATED;
 pub(crate) const USER_EVENT_TOKEN_RESET: &str = "user.token_reset";
 pub(crate) const USER_EVENT_DISABLED: &str = "user.disabled";
 pub(crate) const USER_EVENT_ENABLED: &str = "user.enabled";
@@ -5043,28 +5049,10 @@ impl TokenDto {
     }
 }
 
-/// 建号入参校验（REST POST；UI 建号表单同口径消费）：trim + username
-/// 白名单 + "default" 保留名拒绝（bootstrap 超管的固定身份名——users 行
-/// 占用会造成审计/scope 归属歧义，M9 保留名规则在 DB 形态的延续）。
-pub(crate) fn user_create_validate(username: &str) -> Result<String, String> {
-    let username = username.trim().to_string();
-    if username.is_empty() {
-        return Err("username 不能为空".to_string());
-    }
-    if !crate::auth::valid_username(&username) {
-        return Err(format!(
-            "username {username:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
-             （小写字母/数字开头，可含连字符与下划线，至多 32 字符）"
-        ));
-    }
-    if username == crate::auth::SUPER_USER {
-        return Err(format!(
-            "username {username:?} 是 bootstrap 超管保留名（[server] auth_token 恒映射\
-             该身份，R-M15-2）；请为账号另取用户名"
-        ));
-    }
-    Ok(username)
-}
+/// 建号入参校验（REST POST；UI 建号表单同口径消费）——单点在
+/// lingtai-identity（login 管道白名单同口径单源）：trim + username
+/// 白名单 + "default" 保留名拒绝。
+use lingtai_identity::login::user_create_validate;
 
 /// 操作者审计 actor（R-M9-5 同口径）：有身份 → `human:<user>`（token
 /// 解析为准）；无鉴权态 → `x-lingtai-actor` 头 / "human:anonymous"。

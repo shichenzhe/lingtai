@@ -31,7 +31,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 | 面 | 数 |
 |---|---|
-| Crate | 12 个（`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
+| Crate | 13 个（`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
 | 核心表 | 19 张（migrations v1..v25、PG 链 v1..v26——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
@@ -155,6 +155,40 @@ lingtai/
 │   │                    #   graph_hits_anchor + search_graph_hits 管线——
 │   │                    #   REST /api/search 与 MCP mem_search 两消费面
 │   │                    #   共用单点
+│   ├── lingtai-identity # 身份域落地（批 9；自 lingtai-serve 刻出——serve
+│   │                    #   由此全卸 rand/ldap3 产线依赖（form_urlencoded/
+│   │                    #   sha2 降 dev-deps 供 tests/ 五件测试夹具）；
+│   │                    #   五形态叠加关系是 crate doc 的一图（§4.1 引述）——
+│   │   ├── context.rs      #   AuthContext（serve 内部消费身份）+
+│   │   │                #   MemIdentity（MCP 工具层钳制锚——此定义、
+│   │   │                #   lingtai-mcp re-export；中间件双插两者）
+│   │   ├── credentials.rs  #   凭证原语：32 字节随机 token 生成 /
+│   │   │                #   sha256 hex 存储 / 恒时比较
+│   │   ├── guard.rs        #   授权门：role_for 五层序 +
+│   │   │                #   ScopeGuard 三快照判定 + Denial 族
+│   │   │                #   （管理面 403 响应体）
+│   │   ├── identities.rs   #   AuthIdentities——token 身份表，两源
+│   │   │                #   解析单点（静态 bootstrap 行 + users 表
+│   │   │                #   DB 源）+ SUPER_USER + valid_username
+│   │   │                #   白名单
+│   │   ├── jwt.rs          #   JWT HS256 验签原语手写（b64url /
+│   │   │                #   hmac_sha256 / verify_jwt——不引
+│   │   │                #   jsonwebtoken/hmac crate；HMAC 字节
+│   │   │                #   核心同供 webhook 签名）
+│   │   ├── ldap.rs         #   Ldap3Verifier + LdapCfg +
+│   │   │                #   validate_ldap（ldap3 rustls 栈；一次
+│   │   │                #   验证一条新连接，整体期限罩）
+│   │   ├── login.rs        #   login_core——六步登录管道
+│   │   │                #   （404→422→400→401→503→403 错序即
+│   │   │                #   漏洞；三面共用；LoginCtx 状态面由
+│   │   │                #   组合根装配）
+│   │   ├── middleware.rs   #   auth_mw 九段→AuthStep 显式有序链
+│   │   │                #   （default_chain 装配序单点、auth_mw 薄
+│   │   │                #   编排）+ PUBLIC_PATHS（挂载/放行同源）
+│   │   │                #   + inject_identity（双插单点）
+│   │   └── oauth.rs        #   内置轻量 AS：五端点组（well-known×2 /
+│   │                    #   register / authorize / token）+ PKCE S256 +
+│   │                    #   JWT 签发（OAuthCtx 状态面由组合根装配）
 │   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面、LLM 客户端、
 │   │                    #   记忆/底账写入服务、检索面与图谱域已迁出（backend/
 │   │                    #   sqlite/pg/export → lingtai-store、model/query/
@@ -202,9 +236,12 @@ lingtai/
 │   │                    #   反馈信号）+ skill_list/skill_read（M92 库内直读 skill 通道：active procedural 记忆投影为 SKILL.md，与 gen skill-md 落盘逐字节同源、渲染器单源在此）+ mem_ack（M96 到期提醒消费确认——trigger_at/fired_at 归零、行保留、幂等）+ skills 供给面（M95：SEP-2640
 │   │                    #   skills/list / skills/get / resources list+read
 │   │                    #   直供 DB 内 SKILL.md——[mcp] skills_supply 把门；
-│   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity/
+│   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity——
+│   │                    #   lingtai-identity 定义〔批 9〕、此处 re-export /
 │   │                    #   resolve_scope/行级门）
-│   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth +
+│   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth（auth
+│   │                    #   域实现体批 9 起归 lingtai-identity；serve 留组合根
+│   │                    #   装配面 + REST/UI 登录传输壳）+
 │   │                    #   备份调度 + dream_sched（十一 pass；判别/生成双客户端
 │   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；
 │   │                    #   [llm.vision] → docs 图片描述，缓存 <data_dir>/imgcache）
@@ -262,8 +299,21 @@ lingtai/
 > rlib（E0277 双副本死结的解法；也是这些测试驻 integration 目标而非 lib
 > 内嵌测试的原因）；过渡面批 12+ 收敛。批 8 并收窄了 SearchEngine 字段面——
 > index/transcript_index 两个 pub 字段转 private、5 个窄委托方法为公开面
-> （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 9-13
-> 各归位）。上图为过渡态拓扑，随批次落地滚动更新。
+> （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 10-13
+> 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-serve
+> 刻出（非 core 门面迁出：auth 实现自 M50/M73 起就住在 serve 侧）：
+> auth_mw 九段判定→AuthStep 显式有序链（`default_chain()` 装配序单点、
+> `auth_mw` 薄编排），放行表 `PUBLIC_PATHS` 与路由挂载同源声明，
+> OAuth AS（五端点组 + JWT HS256 签发手写）与 LDAP `login_core` 六步管道
+> + `LdapVerifier` 自 serve 迁入——serve 由此全卸 rand/ldap3 产线依赖
+> （form_urlencoded/sha2 留 dev-deps 供五件测试夹具）；
+> `AuthContext`/`MemIdentity`/`AuthIdentities` 与 `ScopeGuard` 门住此，
+> lingtai-mcp re-export `MemIdentity` 引用面零改。**Authenticator 最小形
+> （零代码裁定）**：spec §4.4「对外 `Authenticator::verify() -> Identity`」
+> 门面不设包装结构——链+供给已单点可述（`default_chain()` 装配序 +
+> `AuthIdentities` 两源解析 + `inject_identity`）、verify() 语义住在链内
+> 两步（ResolveChannels/JwtChannel），包一层即空转层（YAGNI）。上图为
+> 过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 
@@ -618,6 +668,20 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 ![认证与身份门链](images/identity-gate.zh-CN.svg)
 
 ### 4.1 五认证形态与凭证通道
+
+实现归属（批 9）：四个带凭证形态的供给面住在 `lingtai-identity`——
+bootstrap/users 两形态的 `AuthIdentities`（token 身份表两源解析：静态
+bootstrap 行 + users 表 DB 源）、LDAP 的 `login_core` 管道、OAuth 的 AS
+与其 JWT 验签原语；无鉴权形态 = 中间件不挂载（链不装配）。五形态叠加
+关系（后者依赖前者）是 lingtai-identity crate doc 的一图，此处引述：
+
+```text
+无鉴权      = 不挂中间件
+bootstrap token = 静态单超管
+users 表    = token sha256 哈希查库
+LDAP        = login 管道 JIT 入 users 表
+MCP OAuth   = JWT 第五通道（AS 判登录态依赖前三）
+```
 
 | 形态 | 身份来源 | 身份 |
 |---|---|---|

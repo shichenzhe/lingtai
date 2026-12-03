@@ -932,18 +932,13 @@ fn err_data(e: anyhow::Error) -> ErrorData {
     }
 }
 
-// ---- M76（spec 2026-11-28 工具层身份贯穿）：身份类型 + 容缺提取器 + 钳制单点 ----
+// ---- 工具层身份贯穿：身份类型（lingtai-identity）+ 容缺提取器 + 钳制单点 ----
 
-/// MCP 工具层身份（M76 R-M76-1）：serve 的 auth_mw 从 AuthContext 映射
-/// 并插 extensions（与 AuthContext 并存——工具层取 mcp 类型，serve
-/// 内部继续用 serve 类型；依赖方向 serve→mcp 不变）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemIdentity {
-    /// 用户名（scope/owner 钳制的锚）。
-    pub user: String,
-    /// 超管标志（true=现状自由语义）。
-    pub is_super: bool,
-}
+/// MCP 工具层身份：serve 的 auth_mw 从 AuthContext 映射并插 extensions
+/// （与 AuthContext 并存——工具层取本类型，serve 内部继续用 serve
+/// 类型）。类型本体在 lingtai-identity（身份域归位），此处 re-export
+/// 保 `lingtai_mcp::MemIdentity` 引用面零改。
+pub use lingtai_identity::MemIdentity;
 
 /// 身份提取器（R-M76-2）：rmcp 无 Option<Extension<T>> 支持（Extension
 /// 缺失=invalid_params 直接报错——direct 单测/rest 网关/无鉴权形态全崩），

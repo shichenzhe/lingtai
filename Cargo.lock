@@ -2187,6 +2187,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtai-identity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "form_urlencoded",
+ "ldap3",
+ "lingtai-store",
+ "lingtai-types",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "lingtai-ingest"
 version = "0.1.0"
 dependencies = [
@@ -2229,6 +2251,7 @@ dependencies = [
  "chrono",
  "http",
  "lingtai-core",
+ "lingtai-identity",
  "reqwest",
  "rmcp",
  "rusqlite",
@@ -2284,12 +2307,12 @@ dependencies = [
  "chrono",
  "form_urlencoded",
  "http-body-util",
- "ldap3",
  "lingtai-core",
  "lingtai-dream",
+ "lingtai-identity",
  "lingtai-ingest",
  "lingtai-mcp",
- "rand 0.9.5",
+ "lingtai-store",
  "reqwest",
  "rmcp",
  "rusqlite",

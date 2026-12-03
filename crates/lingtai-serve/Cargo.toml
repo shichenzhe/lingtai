@@ -13,6 +13,12 @@ lingtai-core.workspace = true
 lingtai-dream.workspace = true
 lingtai-ingest.workspace = true
 lingtai-mcp.workspace = true
+# 身份域逻辑核心（AuthContext/AuthIdentities/凭证原语/role_for/
+# ScopeGuard）——auth 模块 re-export + 适配壳消费
+lingtai-identity.workspace = true
+# auth 适配壳：AuthIdentities/ScopeGuard 门面构造自 Lingtai 门面槽位
+# 派生 Store 窄视图（批 5-8 服务同款句柄形态）
+lingtai-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -21,16 +27,8 @@ chrono.workspace = true
 # R-M46-3-1：error_response 的 rusqlite::Error::FromSqlConversionFailure
 # 二次探——行转换失败内芯 CoreError 的 4xx 映射（损坏 JSON 读面 400）
 rusqlite.workspace = true
-# 查询串拆解（?token= 换 cookie 流；axum 传递依赖已在树内，零新增代码）
-form_urlencoded = "1.2"
-# M15：users 表凭证原语——服务端生成 token（32 字节 hex）与 sha256(token)
-# hex 查表（R-M15-1：明文永不落库）
-rand.workspace = true
-sha2.workspace = true
-# M50 Task 3：LdapVerifier 抽象（async trait）+ ldap3 生产实现
-# （rustls 栈；feature 裁定见根 Cargo.toml 注释）
+# ingest_sched 采集适配器 trait 的 async 形态（对象安全 async 面）
 async-trait.workspace = true
-ldap3.workspace = true
 # M64：webhook 投递面 HTTP 客户端（生产消费——此前仅测试消费提级；
 # 外部端点保留系统代理 + 10s 超时，见 webhook_sched.rs）
 reqwest.workspace = true
@@ -52,6 +50,10 @@ tracing-subscriber.workspace = true
 wiremock = "0.6"
 # M97：ui.yml 键集守卫测试（每键 zh/en 双字段——结构性防漏译）
 serde_yaml = "0.9"
+# 查询串/form 序列化与 sha256 hex 测试夹具（产线原语已随身份域/
+# oauth 迁 lingtai-identity——tests/ 五件仍消费）
+form_urlencoded = "1.2"
+sha2.workspace = true
 # M42 Task 1：run() 接线行为级锚——真起服（tokio::spawn run + 轮询
 # /api/index）后 /mcp 三步会话打 mem_capture/mem_add 的 HTTP 客户端
 # （local.rs 同款流；仅测试消费）

@@ -31,7 +31,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 | Face | Count |
 |---|---|
-| Crates | 12 (`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
+| Crates | 13 (`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v25, PG chain v1..v26 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
@@ -178,6 +178,48 @@ lingtai/
 │   │                    #   family + graph_hits_anchor + the
 │   │                    #   search_graph_hits pipeline — one shared source
 │   │                    #   for REST /api/search and MCP mem_search
+│   ├── lingtai-identity # identity domain landed (batch 9; carved out of
+│   │                    #   lingtai-serve, which thereby sheds the rand/
+│   │                    #   ldap3 production deps entirely (form_urlencoded/
+│   │                    #   sha2 stay dev-only for five test fixtures); the
+│   │                    #   five-form stacking relation is the crate doc's
+│   │                    #   one figure (quoted in §4.1) —
+│   │   ├── context.rs      #   AuthContext (the in-server consumption identity) +
+│   │   │                #   MemIdentity (the MCP tool-layer clamping anchor —
+│   │   │                #   defined here, re-exported by lingtai-mcp; the
+│   │   │                #   middleware double-inserts both)
+│   │   ├── credentials.rs  #   credential primitives: 32-byte random token
+│   │   │                #   generation / sha256 hex storage / constant-time
+│   │   │                #   comparison
+│   │   ├── guard.rs        #   the authorization gate: role_for's five-tier
+│   │   │                #   order + ScopeGuard's three-snapshot adjudication
+│   │   │                #   + the Denial family (the management faces' 403
+│   │   │                #   response bodies)
+│   │   ├── identities.rs   #   AuthIdentities — the token identity table,
+│   │   │                #   two-source resolve single point (static
+│   │   │                #   bootstrap entry + users-table DB source) +
+│   │   │                #   SUPER_USER + valid_username whitelist
+│   │   ├── jwt.rs          #   JWT HS256 verification primitives, hand-written
+│   │   │                #   (b64url / hmac_sha256 / verify_jwt — no
+│   │   │                #   jsonwebtoken/hmac crates; the HMAC byte core
+│   │   │                #   also serves the webhook signature)
+│   │   ├── ldap.rs         #   Ldap3Verifier + LdapCfg + validate_ldap (the
+│   │   │                #   ldap3 rustls stack; one fresh connection per
+│   │   │                #   verification, whole-run deadline cap)
+│   │   ├── login.rs        #   login_core — the six-step login pipeline
+│   │   │                #   (404→422→400→401→503→403 ladder; three faces
+│   │   │                #   share it; LoginCtx state face assembled by the
+│   │   │                #   composition root)
+│   │   ├── middleware.rs   #   auth_mw's nine segments became the explicit
+│   │   │                #   ordered AuthStep chain (default_chain = the
+│   │   │                #   assembly-order single point; auth_mw the thin
+│   │   │                #   traversal) + PUBLIC_PATHS (mount/allow
+│   │   │                #   single-source) + inject_identity (the
+│   │   │                #   double-insert single point)
+│   │   └── oauth.rs        #   the built-in lightweight AS: the five-endpoint
+│   │                    #   group (well-known ×2 / register / authorize /
+│   │                    #   token) + PKCE S256 + JWT issuance (OAuthCtx
+│   │                    #   state face assembled by the composition root)
 │   ├── lingtai-core     # domain kernel (no axum dependency face) — storage, the
 │   │                    #   LLM clients, the memory/ledger write services, the
 │   │                    #   retrieval face, and the graph domain have moved out
@@ -243,9 +285,13 @@ lingtai/
 │   │                    #   + skills supply face (M95: SEP-2640 skills/list / skills/get /
 │   │                    #   resources list+read serving SKILL.md from the DB —
 │   │                    #   [mcp] skills_supply gates; resource subscription notifications)
-│   │                    #   + tool-layer identity clamping (MemIdentity / resolve_scope /
+│   │                    #   + tool-layer identity clamping (MemIdentity — defined in
+│   │                    #   lingtai-identity (batch 9), re-exported here / resolve_scope /
 │   │                    #   row-level gate)
-│   ├── lingtai-serve    # axum: REST + /mcp streamable-http + zero-JS UI + auth + backup
+│   ├── lingtai-serve    # axum: REST + /mcp streamable-http + zero-JS UI + auth (the
+│   │                    #   auth domain's implementation homed in lingtai-identity
+│   │                    #   (batch 9); serve keeps the composition-root assembly
+│   │                    #   face + the REST/UI login transport shells) + backup
 │   │                    #   scheduling + dream_sched (eleven passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
@@ -323,8 +369,26 @@ lingtai/
 > SearchEngine field face — the two pub fields (index/transcript_index) went
 > private, five narrow delegate methods now the public face (a batch-6
 > deferral paid off). With the graph domain homed, the facade is thus left
-> with the export thin shells and infra (batches 9–13 home each). The tree
-> above is the transitional shape and rolls forward as batches land.
+> with the export thin shells and infra (batches 10–13 home each).
+> `lingtai-identity` has landed (batch 9) — the identity/auth domain carved
+> out of lingtai-serve (not off the core facade: the auth implementation had
+> lived server-side since M50/M73): the auth middleware's nine segments became
+> the explicit ordered `AuthStep` chain (`default_chain()` the assembly-order
+> single point, `auth_mw` the thin traversal), `PUBLIC_PATHS` single-sourced
+> with the route mounting, and the OAuth AS (five-endpoint group + JWT HS256
+> issuance, hand-written) plus the LDAP `login_core` six-step pipeline +
+> `LdapVerifier` moved in from serve — which thereby sheds the rand/ldap3
+> production deps entirely (form_urlencoded/sha2 stay dev-only for five test
+> fixtures); `AuthContext`/`MemIdentity`/`AuthIdentities` and the `ScopeGuard`
+> gate live here, lingtai-mcp re-exporting `MemIdentity` unchanged.
+> **Authenticator, minimal form (adjudicated zero-code)**: the spec §4.4
+> "outward `Authenticator::verify() -> Identity`" face does not get a wrapper
+> struct — the chain + the supply are already single-sourced and stateable
+> (`default_chain()` assembly order + `AuthIdentities` two-source resolve +
+> `inject_identity`), verify()'s semantics living in the chain's two steps
+> (ResolveChannels / JwtChannel); a wrapper would be a pass-through layer
+> (YAGNI). The tree above is the transitional shape and rolls forward as
+> batches land.
 
 ### 2.3 Runtime Modes and Ports
 
@@ -695,6 +759,22 @@ Access control has two halves: **who you are** (authentication — five progress
 ![Identity and authentication gate chain](images/identity-gate.svg)
 
 ### 4.1 The Five Authentication Forms and Credential Channels
+
+Implementation home (batch 9): the four credential-bearing forms' supply lives in
+`lingtai-identity` — `AuthIdentities` (the two-source token identity table: the
+static bootstrap entry + the users-table DB source) for the bootstrap/users forms,
+the LDAP `login_core` pipeline, and the OAuth AS with its JWT verification
+primitives; the no-auth form is the middleware simply not being mounted (the chain
+not assembled). The five forms' stacking relation (each later form depending on
+the earlier ones) is one figure in the lingtai-identity crate doc, quoted here:
+
+```text
+no auth         = the chain not mounted
+bootstrap token = a static single super-admin
+users table     = sha256-hash lookup against the table
+LDAP            = the login pipeline JIT-creating rows in users
+MCP OAuth       = the JWT fifth channel (the AS's login-state check rides on the first three)
+```
 
 | Mode | Identity source | Identity |
 |---|---|---|

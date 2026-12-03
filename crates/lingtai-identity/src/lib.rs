@@ -1,0 +1,43 @@
+//! 身份域 crate：请求身份上下文（AuthContext / MCP 工具层 MemIdentity）、
+//! token 身份表（AuthIdentities 两源解析）、凭证原语（token 生成 /
+//! sha256 哈希 / 恒时比较）、JWT HS256 验签原语与 scope 授权门（role_for
+//! 五层序 + ScopeGuard 三快照判定）；鉴权中间件 auth_mw（九段判定 →
+//! AuthStep 显式有序链）与放行路径表 PUBLIC_PATHS（挂载/放行同源）；
+//! OAuth AS（授权码 + PKCE + JWT 签发 + 五端点组，端点状态面 OAuthCtx
+//! 由组合根装配——子路由 `with_state` 装填）；LDAP 登录（login_core
+//! 六步管道 + LdapVerifier/Ldap3Verifier/LdapCfg/validate_ldap +
+//! username 白名单与建号校验归位，状态面 LoginCtx 由组合根装配）。
+//! REST/UI 登录传输壳驻 serve（组合根侧）。
+//!
+//! 五形态鉴权叠加关系（后者依赖前者）：
+//! ```text
+//! 无鉴权      = 不挂中间件
+//! bootstrap token = 静态单超管
+//! users 表    = token sha256 哈希查库
+//! LDAP        = login 管道 JIT 入 users 表
+//! MCP OAuth   = JWT 第五通道（AS 判登录态依赖前三）
+//! ```
+
+pub mod context;
+pub mod credentials;
+pub mod guard;
+pub mod identities;
+pub mod jwt;
+pub mod ldap;
+pub mod login;
+pub mod middleware;
+pub mod oauth;
+
+pub use context::{AuthContext, MemIdentity};
+pub use credentials::{constant_time_eq, generate_user_token, sha256_hex};
+pub use guard::{
+    Denial, ScopeGuard, acl_management_denied, forbidden, role_for, scope_meta_management_denied,
+    team_management_denied, user_management_denied,
+};
+pub use identities::{AuthIdentities, SUPER_USER, valid_username};
+pub use jwt::{b64url_decode, hmac_sha256, verify_jwt};
+pub use middleware::{
+    AuthChainCtx, AuthStep, PUBLIC_PATHS, PublicPath, StepOutcome, auth_mw, bearer_token,
+    cookie_token, default_chain, found_redirect, inject_identity, public_path, set_auth_cookie,
+    x_lingtai_token,
+};

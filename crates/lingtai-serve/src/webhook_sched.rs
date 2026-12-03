@@ -38,7 +38,6 @@ use std::time::Duration;
 use anyhow::Context as _;
 use lingtai_core::backend::WebhookRecord;
 use lingtai_core::model::NewEvent;
-use sha2::Digest as _;
 
 use crate::{AppState, ServeConfig, WebhookCfg};
 
@@ -373,38 +372,9 @@ fn new_delivery_id() -> String {
     ulid::Ulid::from(candidate).to_string().to_lowercase()
 }
 
-/// HMAC-SHA256 字节核心（R-M64-6 手写：ipad/opad 两轮 SHA-256，块长
-/// 64——SHA-2 家族标准构造；RFC 4231 测试向量双测试锁定。不引 hmac
-/// crate 沿 R-M8-2「手写不引依赖」精神。M73 T1 从 hex 版提取字节核心
-/// ——JWT HS256 签名需要字节输出；构造零改动，hex 壳与字节核心同源
-/// 单一构造权威）。
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    // 密钥长于块（64B）先压缩；短于块右填零
-    let key_block: [u8; 64] = if key.len() > 64 {
-        let digested = sha2::Sha256::digest(key);
-        let mut b = [0u8; 64];
-        b[..32].copy_from_slice(&digested);
-        b
-    } else {
-        let mut b = [0u8; 64];
-        b[..key.len()].copy_from_slice(key);
-        b
-    };
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-    let mut inner = sha2::Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-    let mut outer = sha2::Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
-}
+/// HMAC-SHA256 字节核心：已迁 lingtai-identity（JWT HS256 验签同源——
+/// 单一构造权威；RFC 4231 测试向量仍在下方测试锁定）。
+pub use lingtai_identity::hmac_sha256;
 
 /// HMAC-SHA256 hex 壳（R-M64-6 手写原语；M73 T1 起调字节核心格式化——
 /// 单一构造权威，webhook 签名比较面沿用小写 hex 形态不变）。

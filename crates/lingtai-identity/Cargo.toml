@@ -1,0 +1,43 @@
+[package]
+name = "lingtai-identity"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+lingtai-store.workspace = true
+# 管理面权限门与 403 响应体（forbidden/Denial::rest/management_denied 族
+# 返回 axum Response——编译器裁定：本 crate 需要 axum，无法零 axum）
+axum.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+# 凭证原语：token 生成（32 字节随机；rand 0.9 已在 ulid 树内，零新增
+# 外部代码）与 sha256(token) hex 存储/查表；JWT HS256 验签的 HMAC 手写
+# 两轮 SHA-256 同吃 sha2
+rand.workspace = true
+sha2.workspace = true
+# AuthStep 有序链（对象安全 async trait）；查询串拆解（?token= 换 cookie
+# 流；axum 传递依赖已在树内，零新增代码）
+async-trait.workspace = true
+# ?token= 拆解与 oauth authorize 表单/跳转参数序列化
+form_urlencoded = "1.2"
+# oauth.rs：`[auth.oauth]` 配置段（OAuthCfg serde derive）；client_id/
+# 授权码/jti 的 ULID
+serde.workspace = true
+ulid.workspace = true
+# LDAP 验证器生产实现（ldap3 rustls 栈——LdapVerifier/LdapCfg/
+# validate_ldap 随居）
+ldap3.workspace = true
+# Ldap3Verifier::verify 全程整体期限罩（连接+服务 bind+search+用户
+# bind——一次验证一个整体期限）；inline 测试同吃（rt+macros）
+tokio.workspace = true
+# login_core 的 RFC3339 到期串换算（固定 9 位纳秒 + Z 后缀——定长串
+# 字典序即时间序）
+chrono.workspace = true
+# NewEvent（login 审计事件载荷类型——零 IO 原语 crate）
+lingtai-types.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
