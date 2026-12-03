@@ -133,7 +133,7 @@ keep = 24
 #                           # 保持）；具名 owner 恒落 personal:<owner>，
 #                           # 不受此键影响；缺省 "default"。
 #                           # M41 起 serve 侧缺省写点同源消费本键：/mcp 直连
-#                           # mem_add 与 REST /api/memories 无 scope 的回填
+#                           # memory_add 与 REST /api/memories 无 scope 的回填
 #                           # 落 personal:<default_user>（缺省不变；REST 面
 #                           # 仅**无鉴权部署**成立——单 token 态
 #                           # AuthContext{user:"default"} 的 personal_default()
@@ -185,7 +185,7 @@ keep = 24
 # 同样适用，pg_search/pgvector 承载段索引两路；缺省 false = 通道关闭零
 # 漂移，完整注释见 config.example.toml [search] 同组键）：
 # [search]
-# transcript_enabled = true       # 总开关：开启后 /api/search 与 mem_search
+# transcript_enabled = true       # 总开关：开启后 /api/search 与 memory_search
 #                                 #   附 transcript_hits 包络（T4 面）
 # transcript_top_k = 20           # 通道独立召回窗（0 钳 1）
 # transcript_budget_tokens = 16000  # token 预算尾裁（chars/4 近似）
