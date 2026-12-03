@@ -1147,7 +1147,7 @@ impl Lingtai {
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）——领域实现
-    /// 在 [`SearchEngine::embed_text`]（dream audit_write 的对账查询向量
+    /// 在 [`SearchEngine::embed_text`]（dream cross_check 的对账查询向量
     /// 同此形态现场重嵌入，查询与库内存量向量同域）。
     pub fn embed_text(m: &Memory) -> String {
         SearchEngine::embed_text(m)
@@ -1161,7 +1161,7 @@ impl Lingtai {
     }
 
     /// 现场嵌入一段文本返回查询向量（行为见 [`SearchEngine::embed_query`]
-    /// ——dream audit_write 对账近邻检索的查询路；embedder 缺席 None）。
+    /// ——dream cross_check 对账近邻检索的查询路；embedder 缺席 None）。
     pub async fn embed_query(&self, text: &str) -> anyhow::Result<Option<Vec<f32>>> {
         self.search.embed_query(text).await
     }

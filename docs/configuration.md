@@ -179,7 +179,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `llm.reranker.base_url/api_key/format/model` | none = no re-ranking stage | Dual forms: `format` defaults `"tei"` / `"cohere"`; `model` is passed through only in the cohere form (omitted from the request when unset — TEI has no model concept); an unknown format fails startup with an explicit error |
 | `llm.vision.*` (`base_url/model/api_key/enable_thinking`) | none = image references kept verbatim (zero drift) | VLM image description for docs ingestion — detail below |
 
-**chat_small routing** (see [docs/architecture.md](architecture.md) §7): the **small** model serves audit / audit_write (the on-write hook inside encode) / entity / link / merge / promote; the **main** model serves encode summarization / upgrade / profile. The `dream scheduler started` log line carries an additive `chat_small` field showing which form is active.
+**chat_small routing** (see [docs/architecture.md](architecture.md) §7): the **small** model serves audit / cross_check (the on-write hook inside encode) / entity / link / merge / promote; the **main** model serves encode summarization / upgrade / profile. The `dream scheduler started` log line carries an additive `chat_small` field showing which form is active.
 
 **vision detail**:
 

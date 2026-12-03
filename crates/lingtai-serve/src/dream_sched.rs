@@ -1,8 +1,9 @@
 //! dream 调度器（M2-4/M2-5/M5-T2/M5-T3/M7/M12-TB/M21/M43/M44/M46）：周期触发编码级
-//! [`lingtai_dream::encode_pass`]、纠错级 [`lingtai_dream::audit_pass`]、
+//! [`lingtai_dream::encode_pass`]、纠错级 [`fn@lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
-//! 衰减级 [`lingtai_dream::decay_pass`]、链接级
+//! 衰减级 [`lingtai_dream::decay_pass`]、反馈级
+//! [`lingtai_dream::feedback::feedback_pass`]、链接级
 //! [`lingtai_dream::link_pass`]、实体级 [`lingtai_dream::entity_pass`]
 //!（M46，spec 2026-11-24 实体图谱——水位后新 active 记忆的 LLM 三元组
 //! 抽取 + 规范化合并落 entities/entity_relations；enabled 缺省关）与
@@ -57,7 +58,7 @@ use crate::{AppState, ServeConfig};
 pub const ENCODE_BATCH: usize = 20;
 
 /// M82：dream 双客户端（R-M82-2）。路由表（R-M82-3，对齐 Graphiti 口径）：
-/// small = audit/audit_write/entity/link/merge/promote（判别/抽取）；
+/// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
 struct DreamChats {
     main: Option<Arc<ChatClient>>,

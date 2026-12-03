@@ -183,7 +183,7 @@ lingtai/
 │   │                    #   sha256-keyed original-image cache / 1568 downscale + JPEG
 │   │                    #   q85 / fail-open throughout)
 │   ├── lingtai-dream    # L2 offline distillation, eleven passes: encode (with the built-in
-│   │                    #   audit_write on-write hook) / audit / upgrade / merge / profile /
+│   │                    #   cross_check on-write hook) / audit / upgrade / merge / profile /
 │   │                    #   decay / feedback / link / entity / promote (enc:o: ug: nm: mj: pf:o:
 │   │                    #   lk:o: ent:o: pv: gv: lt:e: lt:profile: lt:promote:
 │   │                    #   lt:generalize: - the pointer and watermark keys)
@@ -257,7 +257,10 @@ lingtai/
 > (serve startup goes 13 setter calls to one apply; clamping single-sourced in
 > `normalized()`), and the single-function `hybrid_search_inner` split into a
 > seven-stage pipeline with `SearchPlan` passed explicitly (evaluation order
-> unchanged); the facade keeps one-line delegations plus the three component
+> unchanged; the seven stages: rewrite → time_bounds → channel_dispatch →
+> dual_recall → fuse → rerank → filter_and_touch — the supplementary channels
+> (transcript / graph_hits) are envelope-layer independent entries, not stages
+> of the hybrid pipeline); the facade keeps one-line delegations plus the three component
 > injectors (embedder/reranker/query-rewriter), and the `WriteHooks`/`LedgerHooks`
 > impls stay in core forwarding to the engine. The facade is thus left with the
 > entity-graph face (homed in batch 8) plus the export thin shells and infra.
@@ -535,7 +538,7 @@ conflicts (                       -- v22: the conflict adjudication queue
   owner TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
                                   -- two sources: the encode-embedded audit hook's new-entry
-                                  --   suspicion / the audit pass's unverifiable fallback
+                                  --   suspicion / the audit_pass's unverifiable fallback
   left_id TEXT NOT NULL, right_id TEXT,  -- the suspect pair (on_write: left old, right new;
                                   --   unverifiable: left = memory id, right NULL)
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
@@ -974,7 +977,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven p
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **audit_write**: an on-write hook built into encode, not an independent pass slot).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot).
 - Without `[llm.chat]`, LLM-level stages auto-skip (one startup warn, not a flood); decay is pure rules and runs as usual; link without chat degrades to rule edges and still runs (needs an embedder).
 - **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redact first, then truncate at 120/480 chars).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
@@ -991,7 +994,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven p
 | pass | client |
 |---|---|
 | encode — summarization body | main `[llm.chat]` |
-| encode → **audit_write** hook (on-write contradiction adjudication) | small `[llm.chat_small]` |
+| encode → **cross_check** hook (on-write contradiction adjudication) | small `[llm.chat_small]` |
 | audit (sampling cross-check) | small |
 | upgrade (semantic distillation) | main |
 | merge (equivalence adjudication) | small |
@@ -1014,11 +1017,11 @@ The four pipelines' outputs take effect **with zero human touch**:
 
 ### 7.4 The Pass Catalog
 
-Summary first; per-pass detail after. All watermarks/memos live in the dream_state KV table (§3.1).
+Summary first; per-pass detail after. All watermarks/memos live in the dream_state KV table (§3.1); the execution order's single source of truth = `lingtai_dream::PASS_ORDER` (interlocked by a guard test).
 
 | pass | one-line role | idempotency instrument |
 |---|---|---|
-| encode (+ audit_write hook) | transcripts → active episodic memories, per owner | `enc:o:` cursors + content-addressed hashes |
+| encode (+ cross_check hook) | transcripts → active episodic memories, per owner | `enc:o:` cursors + content-addressed hashes |
 | audit | random-sample cross-check against the ledger | none (independent sampling) |
 | upgrade | episodic → semantic distillation | `lt:e:` pointers + `ug:` memo |
 | merge | equivalent-pair merge | `nm:`/`mj:` memos + generation watermark |
@@ -1063,7 +1066,7 @@ Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
   - the hash watermark advances only when encoding succeeds (including empty output).
 - **M96 prospective addendum**: the system prompt always appends the prospective addendum (`ENCODE_PROSPECTIVE_ADDENDUM`, an independent constant — the base prompt stays byte-identical) plus a dynamic today-anchor line `今天是 YYYY-MM-DD（周X）。` at the **final position** (the anchor is the prompt's last line, adjacent to the user turn; a stable prefix + a daily-varying last line is cache-friendly) — future commitments/plans/appointments voiced in the session surface as memory rows carrying `trigger_at` (RFC3339, normalized; the products land direct-active and enter the scan surface). **fail-open**: a relative time that cannot be reliably converted drops the field but keeps the row, counting `trigger_dropped` (report/event/log, never silent — better a missed reminder than a wrong date). Known boundary (UTC discipline): the anchor is stamped in **UTC** (the system-wide time rule — `trigger_at` stores UTC Z, no per-user timezone exists); for UTC+8 users, encode rounds in the local 00:00–08:00 window anchor to the previous calendar day, so a "tomorrow"-type commitment can land a day off — the product is a legal-but-shifted RFC3339 that fail-open (which only catches unparseable shapes) cannot intercept.
 
-**audit_write (on-write audit hook, inside encode).**
+**cross_check (on-write audit hook, inside encode).**
 
 - After each new memory from encode lands: same-scope near neighbors + LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road.
 - No watermark; `[dream] audit_on_write` defaults on.
@@ -1219,7 +1222,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 **The conflict adjudication flow.**
 
-- Sources: the dream side's two suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair) and the audit pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands.
+- Sources: the dream side's two suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair) and the audit_pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands.
 - The queue = `GET /api/conflicts` (owner-gated, with the explicit-other-owner 403 tightening); human adjudication is the terminal single point `Lingtai::resolve_conflict` (REST `POST /api/conflicts/{id}/resolve`), a four-branch state machine: two-sided confirm keeps one side (conflict→active restored) and archives the other through the version-chain snapshot (reason-signed, rollback-able); one-sided confirm restores the target; dismiss restores both present sides as a false positive; the row goes resolved/dismissed one-shot (re-adjudication 409).
 - Memory migration + row terminal state commit in one DAO transaction, the search index syncs per migrated row (conflict/archived immediately invisible to retrieval), and `conflicts.resolved` audits the terminal (warn-not-fail).
 - The version chain is the safety net throughout — every abandon is a snapshot, every restore is a flip, nothing is ever deleted.

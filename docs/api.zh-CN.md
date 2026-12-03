@@ -223,7 +223,7 @@
 - `?status=` 取 `open`（缺省）/ `resolved` / `dismissed` / `all`（两个终态各自可筛，`all` 全量兜底；未知取值与空串/纯空白串 → 400）；`?limit=` 钳制 1..=100、缺省 20；
 - **owner 门**沿 transcripts 列表形态，外加一处有意收紧：超管/无鉴权可用 owner 入参（缺省全量）；普通用户硬门本人库——显式 `owner=他人` → **403**（裁决面上显式索取他人队列属越权意图，不是拼错的过滤参数）；
 - 裸数组响应，`created_at DESC`；行透出全字段（id/owner/kind/left_id/right_id/status/evidence/resolution/resolved_by/resolved_at/created_at——治理审计面；evidence 已是 redact 通道产物）；
-- 队列来源 = dream 两分支：audit_write new_suspect 与 audit unverifiable 落行时各追加一条 `conflicts.opened` 审计事件（payload conflict_id/left/right/kind，单侧形态 right 显式 null）。
+- 队列来源 = dream 两分支：cross_check new_suspect 与 audit unverifiable 落行时各追加一条 `conflicts.opened` 审计事件（payload conflict_id/left/right/kind，单侧形态 right 显式 null）。
 
 **裁决**（`POST /api/conflicts/{id}/resolve`；后端 = core 门面单点）——body `{action}`（`confirm` | `dismiss`，必填）+ `{keep}`（`left` | `right`，可选，仅双侧 confirm 消费）。四分支状态机（action × 矛盾对形态）：
 

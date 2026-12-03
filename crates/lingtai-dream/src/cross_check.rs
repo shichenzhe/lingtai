@@ -3,7 +3,7 @@
 //! audit=纵向 vs 来源 transcript、merge=语义等价、upgrade=升格归并；
 //! 横向矛盾面零覆盖，矛盾发现此前靠 audit 采样运气）。
 //!
-//! 形状复用三分支仲裁语义（[`crate::audit_pass`] 的同族先例），对照
+//! 形状复用三分支仲裁语义（[`fn@crate::audit_pass`] 的同族先例），对照
 //! 对象不同：audit 纵向（记忆 vs 其来源原文），本模块横向（新记忆 vs
 //! 同 scope 既有记忆）。单条流程（[`cross_check`]）：
 //!

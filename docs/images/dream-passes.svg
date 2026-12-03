@@ -24,7 +24,7 @@
     <rect x="249" y="80" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
     <text x="315" y="108" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">encode</text>
     <text x="315" y="131" font-size="10.5" fill="#5F6368" text-anchor="middle">transcript→episodic</text>
-    <text x="315" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">with audit_write hook</text>
+    <text x="315" y="151" font-size="10.5" fill="#5F6368" text-anchor="middle">with cross_check hook</text>
   </g>
 
   <line x1="383" y1="122" x2="401" y2="122" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>

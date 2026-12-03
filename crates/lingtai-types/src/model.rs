@@ -416,7 +416,7 @@ pub struct HandoffRecord {
 /// 共用 [`ConflictKind::as_str`] 单点，防两侧字面量漂移。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictKind {
-    /// audit_write 横向对账 new_suspect——新条嫌疑（左旧右新双侧；
+    /// cross_check 横向对账 new_suspect——新条嫌疑（左旧右新双侧；
     /// LLM 指不出矛盾对象时退单侧 left=新条 right=NULL）。
     OnWriteSuspect,
     /// audit 纵向对账 unverifiable——证据链断裂（单侧：left=记忆 id，

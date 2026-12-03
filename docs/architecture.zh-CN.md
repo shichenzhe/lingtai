@@ -159,7 +159,7 @@ lingtai/
 │   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）+ vision.rs
 │   │                    #   （docs 内嵌图片 VLM 描述：占位行替换、原图 sha256
 │   │                    #   缓存/1568 缩放 + JPEG q85/全链 fail-open）
-│   ├── lingtai-dream    # L2 离线提炼十一 pass：encode（内挂 audit_write on-write
+│   ├── lingtai-dream    # L2 离线提炼十一 pass：encode（内挂 cross_check on-write
 │   │                    #   钩子）/audit/upgrade/merge/profile/decay/feedback/link/entity/
 │   │                    #   promote（enc:o: ug: nm: mj: pf:o: lk:o: ent:o: pv:
 │   │                    #   gv: lt:e: lt:profile: lt:promote: lt:generalize:
@@ -216,7 +216,9 @@ lingtai/
 > 落到 `SearchEngine`、`SearchTuning` 将 13 个调参 setter 收敛为单一结构一次赋值
 > （serve 启动 13 次 set_* 归一为一次 apply；钳制语义在 `normalized()` 单点），
 > 单函数 `hybrid_search_inner` 拆为七阶段管线、`SearchPlan` 显式传递（求值顺序
-> 零变化）；门面保留一行委托与三部件注入器（embedder/reranker/query-rewriter），
+> 零变化；七阶段：rewrite → time_bounds → channel_dispatch → dual_recall →
+> fuse → rerank → filter_and_touch——附加通道 transcript/graph_hits 为包络层
+> 独立入口，不在 hybrid 管线内）；门面保留一行委托与三部件注入器（embedder/reranker/query-rewriter），
 > `WriteHooks`/`LedgerHooks` impl 留 core 转发引擎。门面现余实体图谱面（批 8
 > 归位）与 export 薄壳/infra。上图为过渡态拓扑，随批次落地滚动更新。
 
@@ -476,7 +478,7 @@ conflicts (                       -- v22：矛盾裁决队列
   owner TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('on_write_suspect','audit_unverifiable')),
                                   -- 两源：encode 内挂审计钩子的新条嫌疑 /
-                                  --   audit pass 的不可验证兜底
+                                  --   audit_pass 的不可验证兜底
   left_id TEXT NOT NULL, right_id TEXT,  -- 矛盾对（on_write：左旧右新；
                                   --   unverifiable：左 = 记忆 id、右 NULL）
   status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','dismissed')),
@@ -912,7 +914,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 
 ### 7.1 调度与轮身份
 
-- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote（10 个 pass 函数 + **audit_write**：encode 内挂 on-write 钩子，非独立 pass 位）。
+- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote（10 个 pass 函数 + **cross_check**：encode 内挂 on-write 钩子，非独立 pass 位）。
 - 无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link 无 chat 时降级为规则边继续运行（需 embedder）。
 - **redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false = 直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（先脱敏后截断 120/480 chars）。
 - **轮身份（`run_id`）**：scheduler 轮首生成小写 ULID 并 set 为门面 run 上下文——
@@ -927,7 +929,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 | pass | 客户端 |
 |---|---|
 | encode——总结正文 | 主 `[llm.chat]` |
-| encode → **audit_write** 钩子（on-write 矛盾对账） | 小 `[llm.chat_small]` |
+| encode → **cross_check** 钩子（on-write 矛盾对账） | 小 `[llm.chat_small]` |
 | audit（抽查对账） | 小 |
 | upgrade（语义蒸馏） | 主 |
 | merge（等价裁决） | 小 |
@@ -950,11 +952,11 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 
 ### 7.4 pass 目录
 
-先概要后逐 pass 详解。全部水位/memo 落 dream_state KV 表（§3.1）。
+先概要后逐 pass 详解。全部水位/memo 落 dream_state KV 表（§3.1）；执行序单点 = `lingtai_dream::PASS_ORDER`（守卫测试互锁）。
 
 | pass | 一行职责 | 幂等手段 |
 |---|---|---|
-| encode（+ audit_write 钩子） | transcripts → active episodic，逐 owner | `enc:o:` 游标 + 内容寻址哈希 |
+| encode（+ cross_check 钩子） | transcripts → active episodic，逐 owner | `enc:o:` 游标 + 内容寻址哈希 |
 | audit | 随机抽查对照底账 | 无（独立抽样） |
 | upgrade | episodic → semantic 蒸馏 | `lt:e:` 指针 + `ug:` memo |
 | merge | 等价对归并 | `nm:`/`mj:` memo + generation 水位 |
@@ -999,7 +1001,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
   - 哈希水位只在编码成功（含空产出）时推进。
 - **M96 prospective 增补段**：system prompt 恒追加 prospective 增补段（`ENCODE_PROSPECTIVE_ADDENDUM` 独立常量——基础 prompt 逐字节不动）+ 动态今日锚行 `今天是 YYYY-MM-DD（周X）。`（**末位**——锚是 prompt 末行、紧邻 user 位；稳定前缀 + 逐日变化的末行对前缀缓存友好），会话中表达的将来要做的事（约定/计划/待办）产为携带 `trigger_at` 的记忆行（RFC3339、归一；产物直 active 进扫描面）。**fail-open**：相对时间无法可靠换算绝对值时丢弃字段、保留行，计 `trigger_dropped`（报告/事件/日志三面可见，不静默——宁可漏提醒不可错日期）。已知边界（UTC 纪律）：今日锚取 **UTC**（全系统时间规则——`trigger_at` 恒 UTC Z 存储、无 per-user 时区）；UTC+8 用户本地 00:00–08:00 时段的 encode 轮锚到前一自然日，「明天」类约定可能偏移一天——产物是格式合法但偏移的 RFC3339，fail-open（只拦不可解析形态）拦不住。
 
-**audit_write（on-write 审计钩子，encode 内）。**
+**cross_check（on-write 审计钩子，encode 内）。**
 
 - encode 每条新记忆入库后同 scope 近邻 + LLM 矛盾裁决：supersede → 新代旧（新条 active + 旧条归档）/ new_suspect → conflict 进 /review；失败跳过不阻断 encode 主路。
 - 无水位；`[dream] audit_on_write` 缺省开。
@@ -1155,7 +1157,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 **矛盾裁决流。**
 
-- 两源：dream 侧两个嫌疑分支落表——on-write 钩子的 new_suspect（`on_write_suspect`，左旧右新对）与 audit pass 的 unverifiable 兜底（`audit_unverifiable`，左 = 记忆 id、右 NULL）——置目标 Conflict 态**并**在 conflicts 行落表时追加 `conflicts.opened` 审计事件。
+- 两源：dream 侧两个嫌疑分支落表——on-write 钩子的 new_suspect（`on_write_suspect`，左旧右新对）与 audit_pass 的 unverifiable 兜底（`audit_unverifiable`，左 = 记忆 id、右 NULL）——置目标 Conflict 态**并**在 conflicts 行落表时追加 `conflicts.opened` 审计事件。
 - 队列 = `GET /api/conflicts`（owner 门；显式他人 owner 403）；人工裁决是终态单点 `Lingtai::resolve_conflict`（REST `POST /api/conflicts/{id}/resolve`），四分支状态机：双侧 confirm 择留（kept 侧 Conflict→active 恢复，被弃侧走版本链快照归档，reason 签名可回滚）；单侧 confirm 恢复裁决对象；dismiss 按误报恢复在场两侧；行一次性转 resolved/dismissed（再裁 409）。
 - 记忆迁移 + 行终态 DAO 单事务落定、逐迁移行同步检索索引（Conflict/Archived 即时对检索不可见）、`conflicts.resolved` 审计终态（warn-not-fail）。
 - 版本链全程是安全网——弃置皆快照、恢复皆翻转、永不物理删。
