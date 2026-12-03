@@ -36,6 +36,7 @@ use lingtai_core::model::{NewEvent, NewTranscript};
 use lingtai_ingest::adapter::{AgentAdapter, Role, registry};
 use lingtai_ingest::extract::{Redactor, machine_name, segment_session};
 
+use crate::sched;
 use crate::{AppState, ServeConfig};
 
 /// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
@@ -88,6 +89,16 @@ pub fn spawn_ingest_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task
     )
 }
 
+/// ingest 循环轮状态（原 spawn 体内捕获面 → 骨架轮参数）；单轮体复用
+/// 既有 `tick`（签名零改——`tick_once` 测试直调面不动）。
+struct IngestLoop {
+    state: Arc<AppState>,
+    agents: Vec<String>,
+    roots: Arc<HashMap<String, Vec<PathBuf>>>,
+    quiet: Duration,
+    docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)>,
+}
+
 /// [`spawn_ingest_scheduler`] 的 root 注入形态（集成测试面：tests/ 在
 /// crate 外）：`roots` 键 = agent 名，值 = 覆盖默认根的扫描目录清单
 /// （空 map / 缺键 → 该 agent 的 adapter 默认根中存在者）。`vision`：
@@ -122,21 +133,33 @@ pub fn spawn_with_roots(
             None
         }
     });
-    tokio::spawn(async move {
-        tracing::info!(
-            interval_secs = interval,
-            ?agents,
-            "ingest scheduler started"
-        );
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if let Err(e) = tick(&state, &agents, &roots, quiet, &docs_vision).await {
-                tracing::warn!(error = %e, "ingest: 本轮失败（水位不动，下轮重试）");
-            }
-        }
-    })
+    sched::spawn_tick_loop(
+        interval,
+        "ingest: 本轮失败（水位不动，下轮重试）",
+        move || {
+            tracing::info!(
+                interval_secs = interval,
+                ?agents,
+                "ingest scheduler started"
+            );
+            Some(IngestLoop {
+                state,
+                agents,
+                roots,
+                quiet,
+                docs_vision,
+            })
+        },
+        |st: &mut IngestLoop, _first: bool| {
+            sched::boxed(tick(
+                &st.state,
+                &st.agents,
+                &st.roots,
+                st.quiet,
+                &st.docs_vision,
+            ))
+        },
+    )
 }
 
 /// [`tick`] 的单轮直调面（M93 T10 集成测试用——多阶段场景〔摄取 → 删源

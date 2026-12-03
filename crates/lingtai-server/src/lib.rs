@@ -38,6 +38,7 @@ pub(crate) use i18n::_rust_i18n_try_translate;
 
 mod config;
 mod run;
+mod sched;
 mod storage;
 
 use std::sync::Arc;

@@ -22,8 +22,8 @@
 //! = `"prospective"`，core 侧单点），本层只补一行 info（可观察面）。
 
 use std::sync::Arc;
-use std::time::Duration;
 
+use crate::sched;
 use crate::{AppState, ProspectiveCfg};
 
 /// 单轮扫描批上限：防长事务（沿 retention PURGE_BATCH=500 教义取小值
@@ -42,20 +42,18 @@ pub fn spawn_due_scheduler(state: AppState, cfg: &ProspectiveCfg) -> tokio::task
     }
     let interval = clamp_scan_secs(cfg.scan_secs);
     let state = Arc::new(state);
-    tokio::spawn(async move {
-        tracing::info!(
-            interval_secs = interval,
-            "prospective due scheduler started（M96：trigger_at 到期的 active 行 fire memory.due 事件）"
-        );
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if let Err(e) = tick(&state).await {
-                tracing::warn!(error = %e, "prospective due: 本轮失败（下轮重试）");
-            }
-        }
-    })
+    sched::spawn_tick_loop(
+        interval,
+        "prospective due: 本轮失败（下轮重试）",
+        move || {
+            tracing::info!(
+                interval_secs = interval,
+                "prospective due scheduler started（M96：trigger_at 到期的 active 行 fire memory.due 事件）"
+            );
+            Some(state)
+        },
+        |st: &mut Arc<AppState>, _first: bool| sched::boxed(tick(&*st)),
+    )
 }
 
 /// 间隔钳（纯函数，测试锁）：due 是分钟级提醒需求，比 retention 清理

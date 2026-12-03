@@ -26,15 +26,22 @@
 //! tombstone 化只清 content，索引/向量残留会让已过期段继续命中检索）。
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use lingtai_core::model::NewEvent;
 
+use crate::sched;
 use crate::{AppState, TranscriptsCfg};
 
 /// 单轮清理批上限（R-M83-5）：防长事务（sqlite 单连接 Mutex 串行面，
 /// 大库全量清一轮会饿死读写）。
 const PURGE_BATCH: u32 = 500;
+
+/// retention 循环轮状态（原 spawn 体内捕获面 → 骨架轮参数）；`first`
+/// 标志经骨架轮参数承载（首轮特殊语义：存量预警只在首轮）。
+struct RetentionLoop {
+    state: Arc<AppState>,
+    days: u32,
+}
 
 /// 启动保留清理循环（run() 挂点）。`retention_days = 0` → 不 spawn
 /// （控制意图明确）；`interval_secs` 钳 ≥60；首个 tick 立即（interval
@@ -51,23 +58,19 @@ pub fn spawn_retention_scheduler(
     let days = cfg.retention_days;
     let interval = cfg.interval_secs.max(60);
     let state = Arc::new(state);
-    tokio::spawn(async move {
-        tracing::info!(
-            retention_days = days,
-            interval_secs = interval,
-            "transcripts retention scheduler started（M83：过期会话 tombstone 化，被引用/未提炼豁免）"
-        );
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut first = true;
-        loop {
-            ticker.tick().await;
-            if let Err(e) = tick(&state, days, first).await {
-                tracing::warn!(error = %e, "transcripts retention: 本轮失败（下轮重试）");
-            }
-            first = false;
-        }
-    })
+    sched::spawn_tick_loop(
+        interval,
+        "transcripts retention: 本轮失败（下轮重试）",
+        move || {
+            tracing::info!(
+                retention_days = days,
+                interval_secs = interval,
+                "transcripts retention scheduler started（M83：过期会话 tombstone 化，被引用/未提炼豁免）"
+            );
+            Some(RetentionLoop { state, days })
+        },
+        |st: &mut RetentionLoop, first: bool| sched::boxed(tick(&st.state, st.days, first)),
+    )
 }
 
 /// 单轮：首轮先 COUNT 存量预警（R-M83-8），再批量清理 + 事件落账

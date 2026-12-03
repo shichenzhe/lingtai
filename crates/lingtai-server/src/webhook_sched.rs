@@ -39,10 +39,19 @@ use anyhow::Context as _;
 use lingtai_core::backend::WebhookRecord;
 use lingtai_core::model::NewEvent;
 
+use crate::sched;
 use crate::{AppState, ServeConfig, WebhookCfg};
 
 /// 投递请求超时（webhook 惯例：秒级——慢端点不得拖垮整轮 tick）。
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// webhook 投递循环轮状态（原 spawn 体内捕获面 → 骨架轮参数）；
+/// `now_secs` 每轮现算（退避基准 = 壁钟，见 `unix_now_secs`）。
+struct WebhookLoop {
+    state: Arc<AppState>,
+    client: reqwest::Client,
+    cfg: WebhookCfg,
+}
 
 /// 启动投递循环（run() 挂点，runs_schedulers 门内；返回句柄便于测试
 /// abort）；首 tick 立即（interval 语义）。
@@ -66,17 +75,17 @@ pub fn spawn_with_client(
             .build()
             .expect("reqwest client")
     });
-    tokio::spawn(async move {
-        tracing::info!(interval_secs = interval, "webhook scheduler started");
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if let Err(e) = tick(&state, &client, &cfg, unix_now_secs()).await {
-                tracing::warn!(error = %e, "webhook: 本轮失败（游标不动，下轮重试）");
-            }
-        }
-    })
+    sched::spawn_tick_loop(
+        interval,
+        "webhook: 本轮失败（游标不动，下轮重试）",
+        move || {
+            tracing::info!(interval_secs = interval, "webhook scheduler started");
+            Some(WebhookLoop { state, client, cfg })
+        },
+        |st: &mut WebhookLoop, _first: bool| {
+            sched::boxed(tick(&st.state, &st.client, &st.cfg, unix_now_secs()))
+        },
+    )
 }
 
 /// 系统时钟 unix 秒——退避基准用壁钟而非单调钟：next: kv 跨重启持久，
