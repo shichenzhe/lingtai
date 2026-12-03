@@ -1183,8 +1183,8 @@ mod tests {
         HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory, NewTranscript,
     };
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::l0::GenState;
-    use lingtai_serve::{AppState, build_router};
+    use lingtai_server::session_summary::GenState;
+    use lingtai_server::{AppState, build_router};
     use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1217,20 +1217,20 @@ mod tests {
     /// （同 doctor 测试的先例：走真实 HTTP 的一律起真 listener）。记忆播种经
     /// 共享的 `Lingtai` 门面（ui_state 同款），active/pending 精确可控。
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
-        spawn_serve_with_gen(lt, lingtai_serve::l0::GenState::default()).await
+        spawn_serve_with_gen(lt, lingtai_server::session_summary::GenState::default()).await
     }
 
-    /// 同 [`spawn_serve`]，但显式注入 `/api/l0` 运行态（M13-TB 的 L0 段
+    /// 同 [`spawn_serve`]，但显式注入 `/api/l0` 运行态（会话摘要段
     /// 测试用——chat 指向 wiremock / 关开关等）。
     async fn spawn_serve_with_gen(
         lt: Arc<Lingtai>,
-        l0: lingtai_serve::l0::GenState,
+        session_summary: lingtai_server::session_summary::GenState,
     ) -> reqwest::Url {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             lt,
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0,
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary,
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -2544,9 +2544,9 @@ mod tests {
             "其余段不受阻塞：{md}"
         );
 
-        // 404：`[gen] l0 = false`（R-M13-6 配置性关停）
+        // 404：`[gen] l0 = false`（配置性关停）
         let gen_off = GenState {
-            l0: false,
+            enabled: false,
             ..GenState::default()
         };
         let base_off = spawn_serve_with_gen(Arc::clone(&lt), gen_off).await;

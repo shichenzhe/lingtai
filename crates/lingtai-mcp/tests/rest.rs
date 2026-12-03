@@ -1,4 +1,4 @@
-//! RestBackend 集成测试（TDD Step 1）：wiremock 模拟 lingtai-serve 的 `/api`
+//! RestBackend 集成测试（TDD Step 1）：wiremock 模拟 lingtai-server 的 `/api`
 //! 契约，锁定 URL/方法/查询参数与 404→None、5xx→Err 的错误约定。
 
 use std::sync::Arc;
@@ -1949,7 +1949,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
 /// （M95-T3）事件游标增量读中继：GET `/api/events`——after 在场带段/
 /// None 不带段两形态 + 行镜像解码回组 `Event` 五字段 + 非 2xx Err 携
 /// 上游状态码（feedback 同口径）。serve 端 `{events, next}` 契约见
-/// lingtai-serve webhooks.rs `events_cursor_read` 臂。
+/// lingtai-server webhooks.rs `events_cursor_read` 臂。
 #[tokio::test]
 async fn rest_backend_list_events_since_relays_cursor_read() {
     let server = MockServer::start().await;

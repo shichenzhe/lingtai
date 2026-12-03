@@ -220,10 +220,10 @@ mod tests {
     use super::*;
     use lingtai_core::Lingtai;
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::LdapCfg;
-    use lingtai_serve::auth::AuthIdentities;
-    use lingtai_serve::ldap::{LdapError, LdapVerifier, MockVerifier};
-    use lingtai_serve::{AppState, build_router_with_identities};
+    use lingtai_server::LdapCfg;
+    use lingtai_server::auth::AuthIdentities;
+    use lingtai_server::ldap::{LdapError, LdapVerifier, MockVerifier};
+    use lingtai_server::{AppState, build_router_with_identities};
     use serde_json::json;
     use std::sync::Arc;
     use wiremock::matchers::{body_json, method, path};
@@ -536,8 +536,8 @@ mod tests {
             let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt_for_ids)));
             let state = AppState {
                 lt,
-                governance: lingtai_serve::governance::GovernanceGate::default(),
-                l0: lingtai_serve::l0::GenState::default(),
+                governance: lingtai_server::governance::GovernanceGate::default(),
+                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

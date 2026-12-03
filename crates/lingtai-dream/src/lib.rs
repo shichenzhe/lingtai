@@ -1,4 +1,4 @@
-//! lingtai-dream：L2 离线提炼十 pass。周期调度在 lingtai-serve 的
+//! lingtai-dream：L2 离线提炼十 pass。周期调度在 lingtai-server 的
 //! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 为
 //! encode 内挂的 on-write 对账钩子，不占独立序位）。
 //!

@@ -4,7 +4,7 @@
 
 **本文档是什么。** LingTai（灵台）的架构全景——一个自托管 Agent 记忆中枢的数据模型、身份与访问、写入路径、检索、Dream 提炼管道、治理、运维与已知边界。描述当前实现现状（截至 2026-11-29）；与代码不一致处一律以代码为准。
 
-**一句话主张。** 灵台是一本人人可审计的唯一底账，其余一切——检索、离线提炼、客户端适配、人工治理——都是叠加在这本底账之上的视图：存储是唯一事实源、`lingtai-serve` 是唯一写入点，全部能力遵循四条常设规则——唯一事实源、双后端等价、零漂移降级、治理门（§1）。
+**一句话主张。** 灵台是一本人人可审计的唯一底账，其余一切——检索、离线提炼、客户端适配、人工治理——都是叠加在这本底账之上的视图：存储是唯一事实源、`lingtai-server` 是唯一写入点，全部能力遵循四条常设规则——唯一事实源、双后端等价、零漂移降级、治理门（§1）。
 
 ![五层架构](images/architecture-layers.zh-CN.svg)
 
@@ -48,7 +48,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 ### 2.1 五层鸟瞰
 
 - **L0——底账（存储）。** 存储抽象现居 `lingtai-store`（批 2；`lingtai-core` 留路径 shim）：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。批 3 起两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以九个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
-- **L1——服务（`lingtai-serve`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
+- **L1——服务（`lingtai-server`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
 - **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、decay 衰减、link 连边、entity 实体抽取、promote 晋升共享。采集适配层从 11 家 Agent 格式加一个 docs 通道喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
 - **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十一件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。M95 在工具面之外增补 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，§6.7），资源订阅通知经 `subscriptions/listen` 点亮。
 - **L4——治理。** 叠在一切之上的人工审核面与护栏：`/review` 队列、写入门禁（require_approval）、TTL 与保留、矛盾裁决队列、ACL/团队/档位管理、append-only events 审计、per-user 导出/抹除。
@@ -155,7 +155,7 @@ lingtai/
 │   │                    #   graph_hits_anchor + search_graph_hits 管线——
 │   │                    #   REST /api/search 与 MCP memory_search 两消费面
 │   │                    #   共用单点
-│   ├── lingtai-identity # 身份域落地（批 9；自 lingtai-serve 刻出——serve
+│   ├── lingtai-identity # 身份域落地（批 9；自 lingtai-server 刻出——serve
 │   │                    #   由此全卸 rand/ldap3 产线依赖（form_urlencoded/
 │   │                    #   sha2 降 dev-deps 供 tests/ 五件测试夹具）；
 │   │                    #   五形态叠加关系是 crate doc 的一图（§4.1 引述）——
@@ -239,7 +239,7 @@ lingtai/
 │   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity——
 │   │                    #   lingtai-identity 定义〔批 9〕、此处 re-export /
 │   │                    #   resolve_scope/行级门）
-│   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth（auth
+│   ├── lingtai-server    # axum：REST + /mcp streamable-http + 零 JS UI + auth（auth
 │   │                    #   域实现体批 9 起归 lingtai-identity；serve 留组合根
 │   │                    #   装配面 + REST/UI 登录传输壳）+
 │   │                    #   备份调度 + dream_sched（十一 pass；判别/生成双客户端
@@ -300,7 +300,7 @@ lingtai/
 > 内嵌测试的原因）；过渡面批 12+ 收敛。批 8 并收窄了 SearchEngine 字段面——
 > index/transcript_index 两个 pub 字段转 private、5 个窄委托方法为公开面
 > （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 11-13
-> 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-serve
+> 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-server
 > 刻出（非 core 门面迁出：auth 实现自 M50/M73 起就住在 serve 侧）：
 > auth_mw 九段判定→AuthStep 显式有序链（`default_chain()` 装配序单点、
 > `auth_mw` 薄编排），放行表 `PUBLIC_PATHS` 与路由挂载同源声明，
@@ -360,7 +360,7 @@ M97 起两个人类可见面中英双语；Agent 面刻意不动——MCP 工具
 
 - 两缺省都等于 M97 前现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主，M97-R4 勘误口径）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜——M97-R2）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 607 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端渲染段**（壳页 `<title>`/`<html lang>`、ui.rs 拼装片段、login 三面）在 `lingtai-serve/locales/ui.yml`（83 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 607 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端渲染段**（壳页 `<title>`/`<html lang>`、ui.rs 拼装片段、login 三面）在 `lingtai-server/locales/ui.yml`（83 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-core` `i18n` 模块——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）

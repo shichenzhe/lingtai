@@ -319,7 +319,7 @@ mod tests {
     use super::*;
     use lingtai_core::Lingtai;
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::{AppState, build_router, build_router_with_auth};
+    use lingtai_server::{AppState, build_router, build_router_with_auth};
     use std::sync::Arc;
 
     /// doctor 鉴权测试共用 token。
@@ -336,8 +336,8 @@ mod tests {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             lt,
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -478,8 +478,8 @@ mod tests {
         let app = build_router_with_auth(
             AppState {
                 lt,
-                governance: lingtai_serve::governance::GovernanceGate::default(),
-                l0: lingtai_serve::l0::GenState::default(),
+                governance: lingtai_server::governance::GovernanceGate::default(),
+                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: "personal:default".into(),

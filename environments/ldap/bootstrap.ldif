@@ -7,7 +7,7 @@
 # 明文落 ldif；OpenLDAP 对无 {scheme} 前缀的 userPassword 做字面比较，
 # simple bind 语义不变。
 #
-# 账号清单（lingtai-serve 真库用例 ldap_real.rs 与 CLI e2e 的契约）：
+# 账号清单（lingtai-server 真库用例 ldap_real.rs 与 CLI e2e 的契约）：
 #   uid=alice   ou=people  alicepass  直绑形态终端用户
 #   uid=bob     ou=people  bobpass    搜索形态终端用户
 #   cn=lingtai-svc ou=svc  svcpass    搜索形态服务账号（bind 后检索 people）

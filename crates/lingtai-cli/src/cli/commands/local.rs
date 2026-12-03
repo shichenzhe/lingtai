@@ -159,8 +159,8 @@ mod tests {
     use lingtai_core::Lingtai;
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::DirectBackend;
-    use lingtai_serve::auth::AuthIdentities;
-    use lingtai_serve::{
+    use lingtai_server::auth::AuthIdentities;
+    use lingtai_server::{
         AppState, build_router, build_router_with_auth, build_router_with_identities,
     };
     use std::sync::Arc;
@@ -189,8 +189,8 @@ mod tests {
         std::mem::forget(dir); // 测试进程内保活数据目录
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend: Arc::new(DirectBackend::with_defaults(lt)),
                 default_scope: "personal:default".into(),
@@ -245,8 +245,8 @@ mod tests {
         let bootstrap = "tok-gw-bootstrap".to_string();
         let state = AppState {
             lt,
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -563,8 +563,8 @@ mod tests {
         ));
         let app = build_router(AppState {
             lt: Arc::clone(&lt),
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:accept".into(),
@@ -701,8 +701,8 @@ mod tests {
         let app = build_router_with_auth(
             AppState {
                 lt: Arc::clone(&lt),
-                governance: lingtai_serve::governance::GovernanceGate::default(),
-                l0: lingtai_serve::l0::GenState::default(),
+                governance: lingtai_server::governance::GovernanceGate::default(),
+                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend: Arc::new(DirectBackend::with_defaults(lt)),
                     default_scope: "personal:default".into(),

@@ -1,4 +1,4 @@
-# lingtai-serve PG 团队部署模板（M3-4）。使用：拷贝为 config.toml，替换
+# lingtai-server PG 团队部署模板。使用：拷贝为 config.toml，替换
 # dsn 占位（含密码/库名）后 `lingtai serve --config config.toml`。
 #
 # 部署前提一（R-M3-3）：PG 服务端已装 pgvector 扩展，连接角色有权

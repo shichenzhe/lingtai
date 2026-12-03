@@ -85,7 +85,7 @@ mod tests {
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_core::vector::Embedder;
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::{AppState, build_router};
+    use lingtai_server::{AppState, build_router};
     use serde_json::json;
     use std::sync::Arc;
     use wiremock::matchers::{method, path};
@@ -102,8 +102,8 @@ mod tests {
         ));
         let app = build_router(AppState {
             lt,
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:hjx".into(),

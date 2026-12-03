@@ -1,4 +1,4 @@
-# lingtai-serve 示例配置（M1 键 + M2 可选 [llm.*]；全部可缺省，见 ServeConfig::default）
+# lingtai-server 示例配置（基础键 + 可选 [llm.*]；全部可缺省，见 ServeConfig::default）
 # 冻结契约（R-M3-1）：本文件零新增生效键——accept-m1.sh 以 sed 消费它起 serve，
 # 任何生效键都会弄破冻结验收；新能力只以注释示例（如 M3 的 [storage] backend）。
 [server]

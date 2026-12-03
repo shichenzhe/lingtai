@@ -3,7 +3,7 @@
 osixia/openldap 2.6.15 单容器：宿主 `127.0.0.1:1389` 明文 LDAP，
 bootstrap ldif 预置两终端用户 + 一服务账号（见 `bootstrap.ldif` 头注释）。
 
-与 pg17-all @15436 / neo4j @17687 并列的第三张测试矩阵；`lingtai-serve`
+与 pg17-all @15436 / neo4j @17687 并列的第三张测试矩阵；`lingtai-server`
 真库用例（`tests/ldap_real.rs`）与 CLI e2e（`tests/bin_e2e.rs`）经
 `LINGTAI_TEST_LDAP_URL`（缺省 `ldap://127.0.0.1:1389`）指向本容器。
 **容器不常驻**（与 PG 矩阵惯例不同——LDAP 矩阵只有跑真库用例时才需要）：
@@ -60,6 +60,6 @@ docker --context colima-dev compose -f environments/ldap/docker-compose.yml down
 - 环境变量：`LINGTAI_TEST_LDAP_URL`（`scripts/test-all.sh` export 段缺省
   `ldap://127.0.0.1:1389`）；**未设或为空 → 真库用例 eprintln skip-warn
   后跳过（测试数不变，静默降级沿 PG/Neo4J 先例）**——全绿 ≠ LDAP 真跑了。
-- 真库用例：`crates/lingtai-serve/tests/ldap_real.rs`（直绑/搜索两形态 +
+- 真库用例：`crates/lingtai-server/tests/ldap_real.rs`（直绑/搜索两形态 +
   错密码 + 死端口 + REST 401/503）；CLI e2e：`crates/lingtai-cli/tests/bin_e2e.rs`
   的 `ldap_login_container_e2e`（真 serve + 真 CLI login 全链）。
