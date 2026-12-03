@@ -4,7 +4,7 @@
 //! 五层序 + ScopeGuard 三快照判定）；鉴权中间件 auth_mw（九段判定 →
 //! AuthStep 显式有序链）与放行路径表 PUBLIC_PATHS（挂载/放行同源）；
 //! OAuth AS（授权码 + PKCE + JWT 签发 + 五端点组，端点状态面 OAuthCtx
-//! 经 FromRef 自 server AppState 派生）。登录页传输壳驻 serve（组合根
+//! 由组合根装配——子路由 `with_state` 装填）。登录页传输壳驻 serve（组合根
 //! 侧）。
 //!
 //! 五形态鉴权叠加关系（后者依赖前者）：
