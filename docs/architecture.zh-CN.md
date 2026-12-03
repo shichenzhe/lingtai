@@ -31,7 +31,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 | 面 | 数 |
 |---|---|
-| Crate | 9 个（`types` / `store` / `llm` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
+| Crate | 12 个（`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
 | 核心表 | 19 张（migrations v1..v25、PG 链 v1..v26——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
@@ -118,7 +118,12 @@ lingtai/
 │   │   │                #   双路融合 + 条件 rerank + transcripts 段通道 +
 │   │   │                #   嵌入回填）；hybrid_search_inner 七阶段拆分、
 │   │   │                #   SearchPlan 显式传递（阶段独享局部留各阶段函数、
-│   │   │                #   跨阶段产物乘 plan）
+│   │   │                #   跨阶段产物乘 plan）；批 8 字段收窄：仅有的
+│   │   │                #   两个 pub 字段（index/transcript_index）转
+│   │   │                #   private——5 个窄委托方法（index_add /
+│   │   │                #   index_delete_memory_documents /
+│   │   │                #   transcript_index_add / transcript_index_delete /
+│   │   │                #   transcript_index_search）为公开面
 │   │   ├── tuning.rs    #   SearchTuning——门面 13 调参槽位收敛单一结构一次
 │   │   │                #   赋值；钳制语义在 normalized() 单点收编
 │   │   ├── index.rs     #   Indexer + TranscriptIndexer（jieba + tantivy BM25；
@@ -127,22 +132,48 @@ lingtai/
 │   │   │                #   纯函数
 │   │   └── timeannot.rs #   TranscriptRender + 确定性时间标注原语（无 LLM、
 │   │                    #   无 IO）
+│   ├── lingtai-graph    # 图谱域落地（批 8；依赖 types+store，Lingtai 门面保留
+│   │                    #   一行委托；过渡期 dev-dep 循环——门面级集成测试
+│   │                    #   （tests/facade.rs）经 lingtai-core 断言、驻
+│   │                    #   integration 目标——graph dev 依赖 core 而 core
+│   │                    #   产线依赖 graph，两目标链接同一 rlib（E0277
+│   │                    #   双副本死结的解法）；过渡面批 12+ 收敛）——
+│   │   ├── lib.rs       #   GraphBackend 独立 trait（不扩 StoreBackend），
+│   │   │                #   三实现：RelationalGraph（递归 CTE 语义经
+│   │   │                #   edges_for 复用）/ AgeGraph（openCypher 镜像，
+│   │   │                #   同事务同步钩子）/ Neo4jGraph（bolt 原生参数绑定 +
+│   │   │                #   EdgeMirrorHook 最终一致镜像）；自 core 迁入——
+│   │   │                #   core 由此卸下 sqlx/neo4rs 产线依赖（sqlx 留
+│   │   │                #   dev-deps 供 handoffs 测试工具面）
+│   │   ├── service.rs   #   GraphService——门面图谱三槽（graph 后端/边镜像/
+│   │   │                #   实体图谱查询，并入门面单槽）+ 9 方法（3 setter
+│   │   │                #   + replace_edges/graph_neighborhood/
+│   │   │                #   entity_neighborhood/entity_graph_enabled/
+│   │   │                #   entity_graph_hops/search_graph_hits）自 Lingtai
+│   │   │                #   门面归位（一行委托；setter 由 serve open 链注入）
+│   │   └── hits.rs      #   graph_hits 消费面原语：GraphHit 族 +
+│   │                    #   graph_hits_anchor + search_graph_hits 管线——
+│   │                    #   REST /api/search 与 MCP mem_search 两消费面
+│   │                    #   共用单点
 │   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面、LLM 客户端、
-│   │                    #   记忆/底账写入服务与检索面已迁出（backend/sqlite/
-│   │                    #   pg/export → lingtai-store、model/query/pointer →
-│   │                    #   lingtai-types、chat/embed/rerank/config → lingtai-llm、
-│   │                    #   memory-write 18 + 底账 5 → lingtai-memory、
-│   │                    #   index/vector/timeannot + SearchEngine → lingtai-search，
-│   │                    #   门面均一行委托）；旧路径（backend.rs/sqlite.rs/
-│   │                    #   pg.rs/model.rs/tpointer.rs/llm.rs/index.rs/vector.rs/
-│   │                    #   timeannot.rs/export.rs）过渡期保留为 re-export shim
-│   │   ├── graph.rs     #   GraphBackend 适配层：三法 × 三实现
-│   │   │                #   Relational（递归 CTE）/ Age（openCypher，cypher_escape）/
-│   │   │                #   Neo4j（bolt 原生参数绑定 + EdgeMirrorHook 最终一致镜像）
+│   │                    #   记忆/底账写入服务、检索面与图谱域已迁出（backend/
+│   │                    #   sqlite/pg/export → lingtai-store、model/query/
+│   │                    #   pointer → lingtai-types、chat/embed/rerank/config
+│   │                    #   → lingtai-llm、memory-write 18 + 底账 5 →
+│   │                    #   lingtai-memory、index/vector/timeannot +
+│   │                    #   SearchEngine → lingtai-search、GraphBackend ×3 +
+│   │                    #   GraphService + graph_hits → lingtai-graph——
+│   │                    #   core 产线依赖零驱动，门面均一行委托）；旧路径
+│   │                    #   （backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
+│   │                    #   llm.rs/index.rs/vector.rs/timeannot.rs/export.rs/
+│   │                    #   graph.rs）过渡期保留为 re-export shim
+│   │   ├── graph.rs     #   shim——GraphBackend 适配层（三实现）已迁
+│   │   │                #   lingtai-graph（批 8）；根 re-export 保旧路径存活
 │   │   ├── lib.rs       #   Lingtai 门面：检索 pub 方法一行委托 lingtai-search
 │   │   │                #   引擎（另留 embedder/reranker/query-rewriter 三注入器）、
-│   │   │                #   WriteHooks/LedgerHooks impl 留此转发引擎 +
-│   │   │                #   实体图谱查询面（graph_hits）
+│   │   │                #   WriteHooks/LedgerHooks impl 留此转发引擎；图谱面
+│   │   │                #   （graph_hits + neighborhood + 3 setter）一行委托
+│   │   │                #   lingtai-graph 的 GraphService
 │   │   ├── vector.rs    #   shim——向量召回部件（Embedder/Reranker 包装 +
 │   │   │                #   融合纯函数）已迁 lingtai-search（批 6）；Reranker
 │   │   │                #   HTTP 客户端归 lingtai-llm::rerank（批 6 T1）
@@ -219,8 +250,20 @@ lingtai/
 > 零变化；七阶段：rewrite → time_bounds → channel_dispatch → dual_recall →
 > fuse → rerank → filter_and_touch——附加通道 transcript/graph_hits 为包络层
 > 独立入口，不在 hybrid 管线内）；门面保留一行委托与三部件注入器（embedder/reranker/query-rewriter），
-> `WriteHooks`/`LedgerHooks` impl 留 core 转发引擎。门面现余实体图谱面（批 8
-> 归位）与 export 薄壳/infra。上图为过渡态拓扑，随批次落地滚动更新。
+> `WriteHooks`/`LedgerHooks` impl 留 core 转发引擎。`lingtai-graph` 已落地
+> （批 8）——图谱域：GraphBackend trait 三实现（Relational 递归 CTE / AGE
+> openCypher / Neo4j bolt）自 lingtai-core 迁入——core 卸下 sqlx/neo4rs 产线
+> 依赖（sqlx 留 dev-deps 供 handoffs 测试工具面）、保 graph.rs 路径 shim 与
+> 根 re-export；GraphService（graph/边镜像/实体图谱三槽 + 9 方法）与
+> hits.rs 原语（GraphHit 族 / graph_hits_anchor / search_graph_hits 管线）
+> 自 `Lingtai` 门面归位（一行委托；三槽并入门面单槽）。随之而来的是过渡期
+> dev-dep 循环——门面级集成测试（tests/facade.rs）经 lingtai-core 断言，
+> lingtai-graph dev 依赖 core 而 core 产线依赖 graph——两目标链接同一
+> rlib（E0277 双副本死结的解法；也是这些测试驻 integration 目标而非 lib
+> 内嵌测试的原因）；过渡面批 12+ 收敛。批 8 并收窄了 SearchEngine 字段面——
+> index/transcript_index 两个 pub 字段转 private、5 个窄委托方法为公开面
+> （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 9-13
+> 各归位）。上图为过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
 
