@@ -73,7 +73,7 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{is_unreachable, search_text, strip_code_fence};
+use crate::common::{is_unreachable, search_text, strip_code_fence};
 
 /// 归并级 system prompt（中文常量；输出形状 brief M5-T3 指定，勿改动措辞）。
 pub const MERGE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆归并器。给你两条同作用域同类型的记忆，判断它们是否为语义等价的重复条目——陈述的是同一条经验，保留其一即可。

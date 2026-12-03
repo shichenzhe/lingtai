@@ -76,7 +76,7 @@ use lingtai_core::redact::redact_text;
 
 use lingtai_core::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
-use crate::encode::strip_code_fence;
+use crate::common::strip_code_fence;
 
 /// 横向对账 system prompt（沿 [`crate::audit::AUDIT_SYSTEM_PROMPT`] 的
 /// 形状改造：对象 = 新记忆 vs 同库近邻逐对，输出 JSON verdict + 理由 +

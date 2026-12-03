@@ -63,7 +63,7 @@ use lingtai_core::tpointer::transcript_id_of;
 use lingtai_core::vector::cosine;
 
 use crate::audit::session_hint_of;
-use crate::encode::{is_unreachable, search_text, strip_code_fence};
+use crate::common::{is_unreachable, search_text, strip_code_fence};
 
 /// 升级级 system prompt（中文常量；输出形状 brief M5-T2 指定，勿改动措辞）。
 pub const UPGRADE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆升格器。给你一组来自不同会话的相似 episodic 记忆，判断它们是否在不同场景重复印证了同一条可长期复用的规则性经验。

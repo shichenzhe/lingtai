@@ -98,7 +98,8 @@ use lingtai_core::vector::cosine;
 
 use lingtai_core::EVENT_MEMORIES_APPROVED;
 
-use crate::encode::{content_hash16, is_unreachable, strip_code_fence, truncate_chars};
+use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
+use crate::encode::content_hash16;
 
 /// 晋升级 system prompt（L1 判定器，brief M44 Task 2 逐字常量——输出
 /// 形状 spec Part C 指定：仅一个 JSON 对象，worth_sharing/confidence/

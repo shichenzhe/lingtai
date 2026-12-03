@@ -55,7 +55,7 @@ use lingtai_core::model::{
 use lingtai_core::redact::redact_text;
 use lingtai_core::tpointer::{content_hash16, content_pointer_of, transcript_id_of};
 
-use crate::encode::{is_unreachable, strip_code_fence, truncate_chars};
+use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 
 /// 纠错级 system prompt（brief M2-5 指定底稿；M30 spec §B2 扩展四值
 /// verdict + 可选 correction，保持既有输出格式约定风格）。
@@ -106,7 +106,7 @@ pub struct AuditReport {
 /// 重新独立抽样）。
 /// `default_user`（T3 评审 Important 1）：scope 反解映射的配置侧——
 /// `personal:<default_user>` 的记忆反解 owner "default"，与 encode 落库
-/// 映射同源（见 [`owner_of_scope`]）。
+/// 映射同源（见 [`crate::common::owner_of_scope_str`]）。
 /// `redact`（M11，R-M11-1）：true = 送 LLM 的记忆 title/body 与 transcript
 /// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），产出侧 correction
 /// （新条正文）与调试日志 reason 同过滤（B 批②——LLM 产物可能回显
@@ -340,7 +340,7 @@ pub async fn audit_pass(
                             (v.reason.clone(), 0)
                         };
                         report.redacted += rn;
-                        let owner = owner_of_scope(m, default_user)
+                        let owner = crate::common::owner_of_scope_str(&m.scope, default_user)
                             .unwrap_or_else(|| crate::encode::DEFAULT_OWNER.to_string());
                         match lt
                             .store
@@ -457,20 +457,6 @@ pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
     content_pointer_of(&m.sources).map(|(_, session, _)| session.to_string())
 }
 
-/// （M18，R-M18-5 + T3 评审 Important 1）从记忆 scope 反解捕获者 owner——
-/// encode 落库映射（[`crate::encode::scope_of_owner`]）的**逆**：
-/// `personal:<user>` strip 前缀后，user == default_user → owner "default"
-/// （未鉴权部署的 encode 产物落 `personal:<default_user>`——不反解回
-/// "default" 则哈希门控查 `latest_transcript_for(user)` 查无行，全体退化
-/// skip）；否则 owner = user（具名 owner 自映射）。非 personal scope
-/// （team: 等）/ 空 user 段 → None——新格式指针的对照行查询
-/// （[`StoreBackend::latest_transcript_for`]）需要 owner，无从归属即
-/// 无从查行。M18 Task 4 起逆映射本体在 [`crate::encode::owner_of_scope_str`]
-/// （profile 的 owners 集共用，同源），本品为其 Memory 包装。
-pub(crate) fn owner_of_scope(m: &Memory, default_user: &str) -> Option<String> {
-    crate::encode::owner_of_scope_str(&m.scope, default_user)
-}
-
 /// 抽中记忆的对照原文解析结果（[`resolve_transcript`] 的三态：区分
 /// "非 personal scope 的跳过"与"查无原文的跳过"，R-M18-5 计数分桶）。
 enum Resolved {
@@ -487,7 +473,8 @@ enum Resolved {
 /// （M14，R-M14-7；M18，R-M18-5）抽中记忆的对照原文解析——两代指针分径：
 ///
 /// - **新格式**（末段 hash16，[`content_pointer_of`] 命中）：owner 从记忆
-///   scope `personal:<owner>` 反解（[`owner_of_scope`]），取**该 owner**
+///   scope `personal:<owner>` 反解（[`crate::common::owner_of_scope_str`]），
+///   取**该 owner**
 ///   会话最新行（[`StoreBackend::latest_transcript_for`]），**行内容的
 ///   [`content_hash16`] == 指针 hash16 才返回**（编码时原文逐字节在场，
 ///   对照即精确纠错）；不等（Growth/Rewrite 后）、查无行（含他人库记忆
@@ -510,7 +497,7 @@ async fn resolve_transcript(
     if let Some((machine, session, hash)) = content_pointer_of(&m.sources) {
         // M18 Task 3（R-M18-5）：owner 从记忆 scope personal:<owner> 反解
         //（Task 1 的"暂恒 default"零漂移口径到此退役）
-        let Some(owner) = owner_of_scope(m, default_user) else {
+        let Some(owner) = crate::common::owner_of_scope_str(&m.scope, default_user) else {
             return Ok(Resolved::NonPersonalScope);
         };
         let row = lt
@@ -650,24 +637,41 @@ mod tests {
         // default_user="accept"：personal:accept → owner "default"（未鉴权
         // 产物映射反解）
         m.scope = "personal:accept".into();
-        assert_eq!(owner_of_scope(&m, "accept"), Some("default".to_string()));
+        assert_eq!(
+            crate::common::owner_of_scope_str(&m.scope, "accept"),
+            Some("default".to_string())
+        );
         // 具名 owner 自映射（不受 default_user 影响）
         m.scope = "personal:alice".into();
-        assert_eq!(owner_of_scope(&m, "accept"), Some("alice".to_string()));
+        assert_eq!(
+            crate::common::owner_of_scope_str(&m.scope, "accept"),
+            Some("alice".to_string())
+        );
         // default_user="default"（缺省配置）：personal:default → "default"
         // （恒等亦走映射分支）
         m.scope = "personal:default".into();
-        assert_eq!(owner_of_scope(&m, "default"), Some("default".to_string()));
+        assert_eq!(
+            crate::common::owner_of_scope_str(&m.scope, "default"),
+            Some("default".to_string())
+        );
         m.scope = "team:eng".into();
         assert_eq!(
-            owner_of_scope(&m, "accept"),
+            crate::common::owner_of_scope_str(&m.scope, "accept"),
             None,
             "非 personal scope → None"
         );
         m.scope = "personal:".into();
-        assert_eq!(owner_of_scope(&m, "accept"), None, "空 owner 段 → None");
+        assert_eq!(
+            crate::common::owner_of_scope_str(&m.scope, "accept"),
+            None,
+            "空 owner 段 → None"
+        );
         m.scope = "personalish:alice".into();
-        assert_eq!(owner_of_scope(&m, "accept"), None, "前缀须精确为 personal:");
+        assert_eq!(
+            crate::common::owner_of_scope_str(&m.scope, "accept"),
+            None,
+            "前缀须精确为 personal:"
+        );
     }
 
     #[test]

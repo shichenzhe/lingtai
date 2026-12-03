@@ -79,6 +79,7 @@
 
 pub mod audit;
 pub mod audit_write;
+pub mod common;
 pub mod decay;
 pub mod encode;
 pub mod entity;

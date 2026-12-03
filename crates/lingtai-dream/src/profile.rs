@@ -1,5 +1,5 @@
 //! 画像级（profile pass，M12-TB，spec §12.8-4；M18 Task 4 起逐 owner）：
-//! 逐 owner 聚合其库（personal owner 经 [`crate::encode::scope_of_owner`]
+//! 逐 owner 聚合其库（personal owner 经 [`crate::common::scope_of_owner`]
 //! ——owner=="default" 聚合 `personal:<default_user>`，具名 owner 聚合
 //! `personal:<owner>`；M32 spec §A2 team owner（`team:<name>`）聚合
 //! `team:<name>` 主库 ∪ `team:<name>:*` 子树，R-M32-7 子 scope 归首段
@@ -10,7 +10,7 @@
 //! 版本链可回滚兜底）。
 //!
 //! owners 集（M18 Task 4，R-M18-10）：`transcript_owners()` ∪ memories 中
-//! personal 前缀持有者经 [`crate::encode::owner_of_scope_str`] 逆映射的
+//! personal 前缀持有者经 [`crate::common::owner_of_scope_str`] 逆映射的
 //! owner 集（与 T3 audit 逆映射同源）——只有 transcripts 的 owner、只有
 //! 手工记忆的 personal 库持有者都各自归纳；画像件本身也是 personal 持有
 //! 者，owner 不会因 transcripts 清空而丢轮。M32（spec §A2）再并 **team
@@ -79,7 +79,7 @@ use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::redact::redact_text;
 
-use crate::encode::{
+use crate::common::{
     is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence, truncate_chars,
 };
 
@@ -123,7 +123,7 @@ pub fn profile_memo_key(owner: &str) -> String {
 
 /// M32（spec §A2）：owner 是否 team 形态（`team:<name>`——owners 集经
 /// [`team_of_scope_str`] 归并的 team 持有者）。personal owner 出自
-/// [`crate::encode::owner_of_scope_str`] 的首段逆映射（或 transcript
+/// [`crate::common::owner_of_scope_str`] 的首段逆映射（或 transcript
 /// owner 用户名），首段不含冒号，不会误中 `team:` 前缀。
 fn is_team_owner(owner: &str) -> bool {
     owner.starts_with("team:")
@@ -131,7 +131,7 @@ fn is_team_owner(owner: &str) -> bool {
 
 /// M32（spec §A2，R-M32-7）：scope 字符串 → team owner：`team:` 前缀库取
 /// **前两段**（`team:eng`；子 scope `team:eng:proj` 归 `team:eng`——与
-/// personal 侧 [`crate::encode::owner_of_scope_str`] 取首段同款折叠），
+/// personal 侧 [`crate::common::owner_of_scope_str`] 取首段同款折叠），
 /// 名段为空（`team:`）→ None；非 team scope（personal: 等 / 无前缀）→
 /// None。
 fn team_of_scope_str(scope: &str) -> Option<String> {
