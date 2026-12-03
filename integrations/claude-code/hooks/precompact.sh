@@ -23,12 +23,12 @@ command -v lingtai >/dev/null 2>&1 || exit 0
 index=$(lingtai index --scope "personal:${LINGTAI_USER:-default}" --max-lines 120 2>/dev/null) || exit 0
 [ -n "$index" ] || exit 0  # 索引为空不注入
 out="【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。
-生成压缩摘要时请保留这些记忆线索的引用；压缩后需要细节时调用 MCP 工具 mem_search / mem_get 深读。
+生成压缩摘要时请保留这些记忆线索的引用；压缩后需要细节时调用 MCP 工具 memory_search / memory_get 深读。
 $index"
 # 9500 字符内自截（留余量给官方计法差异），截断标记一行告知 Agent 不完整
 if [ "${#out}" -gt 9500 ]; then
   out="${out:0:9500}
-…（索引超长已截断；完整目录用 mem_search / lingtai index 查看）"
+…（索引超长已截断；完整目录用 memory_search / lingtai index 查看）"
 fi
 printf '%s\n' "$out"
 exit 0

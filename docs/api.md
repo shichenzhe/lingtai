@@ -191,7 +191,7 @@ Response shape:
 
 - entries `{id, session_id, at, score, agent, project, snippet, adjacent?}` — the retrieval unit is the ingest segment; `at` is the event time; `snippet` is the rendered product (framework label `<past_conversation index="k">` + natural-date prefix + relative-time annotation — the `timeannot` single source); `adjacent` carries the same-projection ±w neighbor segments when `[search] adjacent_w > 0` (key absent when empty).
 - layered ordering: `transcript_hits` sits after `hits` (and `graph_hits`) as an independent evidence block with its own `transcript_top_k` (default 20) and token budget (tail-trimmed); no cross-layer RRF fusion into the memory ranking.
-- owner scoping follows the identity chain (no-auth `"default"`); storage errors drop the block fail-open (the M47 graph_hits precedent); the MCP `mem_search` envelope carries the same block (§3).
+- owner scoping follows the identity chain (no-auth `"default"`); storage errors drop the block fail-open (the M47 graph_hits precedent); the MCP `memory_search` envelope carries the same block (§3).
 - full-channel mechanics (in-channel RRF, session rerank, the four mechanisms, the dual-layer on-demand note): architecture.md §6.6.
 
 **Detail** (`GET /api/transcripts/{id}`) — dual semantics: `:id` is either a ULID row id (direct read under the row-owner gate) or a URL-encoded `lt:t:` pointer:
@@ -207,7 +207,7 @@ Response shape:
 - expiry is a tombstone — `content` blanked, the row and metadata stay (API-visible form in the Detail paragraph above); purged rows leave the dream encode candidate set;
 - two exemptions keep content alive: an **active** memory's `sources` naming the row via an `lt:t:` row-id pointer, and rows beyond the owner's dream watermark (not yet encoded);
 - the scheduler batches ≤500/tick (oldest first), warns the pending count before the first round, and appends a `transcripts.purged` event per productive round;
-- MCP `mem_source` mirrors the same placeholder: a purged pointer resolves to `status=purged` with an explanatory note (distinct from `missing` — the row is present, the content is gone).
+- MCP `source_view` mirrors the same placeholder: a purged pointer resolves to `status=purged` with an explanatory note (distinct from `missing` — the row is present, the content is gone).
 
 ### 1.5 conflicts and dream runs
 
@@ -448,33 +448,33 @@ EXISTS (SELECT 1 FROM handoffs h
 
 | Tool | Signature | One-liner |
 |---|---|---|
-| `mem_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?, transcript_hits?}` |
-| `mem_get` | `(id)` | read one memory; additive `sources_readable` key |
-| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt); `trigger_at` additive key (M96) = the prospective due trigger (normalized UTC on store, invalid → `invalid_params`; a past time is legal = immediate trigger; the row still lands pending — approval enters the scan surface) |
-| `mem_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
-| `mem_source` | `(id)` | aggregated traceback: T0 raw transcript + memory pointer family |
-| `mem_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved) |
-| `mem_deprecate` | `(id, reason)` | gated deprecation proposal |
-| `mem_feedback` | `(memory_id, signal, query?)` | retrieval-feedback signal |
+| `memory_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?, transcript_hits?}` |
+| `memory_get` | `(id)` | read one memory; additive `sources_readable` key |
+| `memory_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt); `trigger_at` additive key (M96) = the prospective due trigger (normalized UTC on store, invalid → `invalid_params`; a past time is legal = immediate trigger; the row still lands pending — approval enters the scan surface) |
+| `session_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
+| `source_view` | `(id)` | aggregated traceback: T0 raw transcript + memory pointer family |
+| `memory_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved) |
+| `memory_deprecate` | `(id, reason)` | gated deprecation proposal |
+| `memory_feedback` | `(memory_id, signal, query?)` | retrieval-feedback signal |
 | `skill_list` | `(limit?, scope?)` | skill catalog projected from active procedural memories |
 | `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `gen --target skill-md` output |
-| `mem_ack` | `(id)` | due-reminder consumption ack (M96) — clears the trigger, keeps the row; idempotent `{acked: n}` |
+| `reminder_ack` | `(id)` | due-reminder consumption ack (M96) — clears the trigger, keeps the row; idempotent `{acked: n}` |
 
 Tool semantics:
 
-- `mem_search(query, type?, scope?)` — `scope` supports the trailing-star prefix-value syntax; there are **no time parameters** (the REST face carries `since`/`until`/`not_*`/`include_expired`/`explain`);
+- `memory_search(query, type?, scope?)` — `scope` supports the trailing-star prefix-value syntax; there are **no time parameters** (the REST face carries `since`/`until`/`not_*`/`include_expired`/`explain`);
   - `graph_hits` is an independent entity-graph context block — the linearized text of the matched entities' 1-2 hop relation subgraph, each line `src_name → predicate → dst_name` + a `source_memory_id` drill-down anchor + `src_status` for the current status of the source memory;
   - the key is absent when the graph is disabled / the scope has no anchor / no entity matches;
   - `transcript_hits` (M91) is the raw-session evidence block — the same additive `transcript_hits` the REST search face returns (shape and mechanics in §1.4's transcript-search paragraph); absent when the channel is off (default) or nothing matches; storage errors drop the block fail-open (the graph_hits precedent).
-- `mem_get(id)` — carries the additive `sources_readable` key: true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:`).
-- `mem_capture(kind, payload?)` — under a non-super-admin session the owner is forced to the session subject (see the clamping paragraphs below).
-- `mem_source(id)` — aggregated traceback: the `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact / changed (+note) / missing; no hit → null. A purged pointer resolves to `status=purged` with an explanatory note (§1.4).
-- `mem_edit(id, body?/title?/tags?/confidence?)` — gated edit proposal: at least one content field required, omitted fields keep the target's current values; returns the created proposal row (status=pending, `sources` carrying `lt:edit:<target id>`).
-- `mem_deprecate(id, reason)` — gated deprecation proposal: `reason` required — it becomes the proposal text a human reads; on approval the target moves to conflict (excluded from search but traceable); the proposal row links back via `lt:deprecate:<target id>`.
-- `skill_list(limit?, scope?)` — the M92 in-store skill channel's catalog face: active procedural memories projected as skills (the same content source `lingtai gen --target skill-md` writes — edits take effect immediately, no re-run). Returns the envelope `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`; name+description are the agentskills.io routing pair. `limit` defaults to 50, clamped to [1,200] (the gen LIST_LIMIT contract); the scope clamp follows mem_search (non-super-admin forced to own personal scope).
+- `memory_get(id)` — carries the additive `sources_readable` key: true when a drill-down-able pointer exists (`lt:t:` or any of the memory pointer family `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:`).
+- `session_capture(kind, payload?)` — under a non-super-admin session the owner is forced to the session subject (see the clamping paragraphs below).
+- `source_view(id)` — aggregated traceback: the `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact / changed (+note) / missing; no hit → null. A purged pointer resolves to `status=purged` with an explanatory note (§1.4).
+- `memory_edit(id, body?/title?/tags?/confidence?)` — gated edit proposal: at least one content field required, omitted fields keep the target's current values; returns the created proposal row (status=pending, `sources` carrying `lt:edit:<target id>`).
+- `memory_deprecate(id, reason)` — gated deprecation proposal: `reason` required — it becomes the proposal text a human reads; on approval the target moves to conflict (excluded from search but traceable); the proposal row links back via `lt:deprecate:<target id>`.
+- `skill_list(limit?, scope?)` — the M92 in-store skill channel's catalog face: active procedural memories projected as skills (the same content source `lingtai gen --target skill-md` writes — edits take effect immediately, no re-run). Returns the envelope `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`; name+description are the agentskills.io routing pair. `limit` defaults to 50, clamped to [1,200] (the gen LIST_LIMIT contract); the scope clamp follows memory_search (non-super-admin forced to own personal scope).
 - `skill_read(name)` — the same channel's read face: accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id; returns `{name, description, content}` with `content` byte-identical to the gen-written SKILL.md (renderer single-sourced in lingtai-mcp). null when the id is not an active procedural memory (pending/archived/conflict, TTL-expired, or unknown — not distinguishable, no existence leak); a cross-owner row under a non-super-admin session → `invalid_params`.
-- `mem_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the mem_capture-style minimal reply.
-- `mem_ack(id)` (M96) — the due-reminder consumption ack, the eleventh tool (the M92 skill pair precedent for adding tools): the same store primitive as `POST /api/memories/{id}/ack` — `trigger_at`/`fired_at` both nulled, the row kept as an ordinary searchable memory, a `memory.ack` event landed (actor = the session identity — a non-super-admin session records its username, no-identity records `"agent"`; the fire side's actor stays the constant `"prospective"`). Input `{id}` = the memory id from mem_search / due listings; response `{acked: n}` with n=0 idempotent on re-ack. Gate: row-level identity clamp + operator gate (the mem_edit/mem_deprecate family — a non-super-admin's own-library rows work, another's library → `invalid_params`); unknown id → `invalid_params` (the mem_deprecate gauge — idempotence holds only for existing rows). The direct face goes through the core facade; the rest face relays the REST route (the serve side judges by token, the feedback-relay division of labor).
+- `memory_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the session_capture-style minimal reply.
+- `reminder_ack(id)` (M96) — the due-reminder consumption ack, the eleventh tool (the M92 skill pair precedent for adding tools): the same store primitive as `POST /api/memories/{id}/ack` — `trigger_at`/`fired_at` both nulled, the row kept as an ordinary searchable memory, a `memory.ack` event landed (actor = the session identity — a non-super-admin session records its username, no-identity records `"agent"`; the fire side's actor stays the constant `"prospective"`). Input `{id}` = the memory id from memory_search / due listings; response `{acked: n}` with n=0 idempotent on re-ack. Gate: row-level identity clamp + operator gate (the memory_edit/memory_deprecate family — a non-super-admin's own-library rows work, another's library → `invalid_params`); unknown id → `invalid_params` (the memory_deprecate gauge — idempotence holds only for existing rows). The direct face goes through the core facade; the rest face relays the REST route (the serve side judges by token, the feedback-relay division of labor).
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
 
@@ -502,13 +502,13 @@ Two protocol-face endpoints, both additive (the eleven-tool signatures / paramet
 
 **Tool-layer identity clamping** — under a non-super-admin identity (a serve `/mcp` direct-connection session — static token, cookie, or OAuth JWT alike), scope/owner are server-side clamped:
 
-- `mem_search` / `mem_add` go through the `resolve_scope` single point: an absent scope is filled with `personal:<sub>`; an explicitly out-of-bounds scope → tool error `invalid_params` with the "identity clamp" message — never silently rewritten; a trailing-star `personal:<sub>*` is query-face syntax only, the storage face rejects literal stars;
-- `mem_capture` owner is forced to the session subject (overriding the configured owner; a foreign owner field in the payload stays naturally ignored);
-- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` / `skill_read` / `mem_ack` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
+- `memory_search` / `memory_add` go through the `resolve_scope` single point: an absent scope is filled with `personal:<sub>`; an explicitly out-of-bounds scope → tool error `invalid_params` with the "identity clamp" message — never silently rewritten; a trailing-star `personal:<sub>*` is query-face syntax only, the storage face rejects literal stars;
+- `session_capture` owner is forced to the session subject (overriding the configured owner; a foreign owner field in the payload stays naturally ignored);
+- `memory_get` / `source_view` / `memory_edit` / `memory_deprecate` / `memory_feedback` / `skill_read` / `reminder_ack` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
 - team/project shared scopes are rejected wholesale for non-super-admins — shared-library reads/writes go through the REST face (the reader/writer gates); the MCP-face team ACL is deferred;
 - super admin / no-auth sessions stay free — zero drift — and the **tool wire (names/parameter shapes) is unchanged**.
 
-The configured-owner self-check gate behind `mem_edit`/`mem_deprecate`/`mem_feedback` is identity-aware: a non-super-admin session is judged by the session identity (proposals/feedback on one's own rows work even when the configured `[dream] default_user` is not aligned to the account); super-admin/no-identity sessions still judge by the configured owner.
+The configured-owner self-check gate behind `memory_edit`/`memory_deprecate`/`memory_feedback` is identity-aware: a non-super-admin session is judged by the session identity (proposals/feedback on one's own rows work even when the configured `[dream] default_user` is not aligned to the account); super-admin/no-identity sessions still judge by the configured owner.
 
 **Entity-graph query posture**: keyword/normalized-name substring matching (LLM extraction of query entities deferred); it does **not** do graph-road weighted re-ranking, result-set injection, or fallback triggering — `graph_hits` is an independent context block and how to use it is the consumer's decision (avoiding the retired retrieval graph road's failure mode: graph signals competing redundantly with vector signals inside one ranking).
 
@@ -521,11 +521,36 @@ The configured-owner self-check gate behind `mem_edit`/`mem_deprecate`/`mem_feed
 | `lt:file:<relative path>` | source files synced by watch | watch push |
 | `lt:profile:<user>` | the aggregation input corpus of profile artifacts | dream profile |
 | `lt:promote:<original id>` / `lt:generalize:<original id>` | the originals of promotion/generalization | dream promote |
-| `lt:edit:<id>` / `lt:deprecate:<id>` | the target originals of edit / deprecation proposals | agent proposals (mem_edit / mem_deprecate) |
+| `lt:edit:<id>` / `lt:deprecate:<id>` | the target originals of edit / deprecation proposals | agent proposals (memory_edit / memory_deprecate) |
 
-`mem_source` / `GET /api/transcripts/{id}` consume `lt:t:`; the memory pointer family resolves back by id accepting only the five prefixes `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` (archived allowed, no recursion) — `lt:file:` / `lt:profile:` exist only as the sources data plane and never go through pointer resolution back to the store.
+`source_view` / `GET /api/transcripts/{id}` consume `lt:t:`; the memory pointer family resolves back by id accepting only the five prefixes `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` (archived allowed, no recursion) — `lt:file:` / `lt:profile:` exist only as the sources data plane and never go through pointer resolution back to the store.
 
-**mem_search envelope exception note**: under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `mem_search` return envelope is a recorded, authorized exception (see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
+**memory_search envelope exception note**: under the MCP wire stability invariant (tool signatures/parameter shapes unchanged), the `memory_search` return envelope is a recorded, authorized exception (see [docs/frozen-contracts.md](frozen-contracts.md)) — tool names/parameter names/hits entry shape untouched; a top-level array cannot take additive keys, so legacy index-style consumers adapt via `.hits`.
+
+### 3.2 Tool inventory and the add-a-tool checklist
+
+The current inventory (names are the wire literals):
+
+| Tool | One-liner duty | Input essentials |
+|---|---|---|
+| `memory_search` | hybrid retrieval; the envelope `{hits, graph_hits?, transcript_hits?}` | `query, type?, scope?` |
+| `memory_get` | read one memory | `id` |
+| `memory_add` | write — lands pending (auto-review above the confidence threshold) | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
+| `session_capture` | archive a session stream | `kind, payload?` |
+| `source_view` | aggregated traceback — T0 raw transcript + pointer family | `id` |
+| `memory_edit` | gated edit proposal (target untouched until approved) | `id, body?, title?, tags?, confidence?` |
+| `memory_deprecate` | gated deprecation proposal | `id, reason` |
+| `memory_feedback` | retrieval-feedback signal | `memory_id, signal, query?` |
+| `skill_list` | skill catalog projected from active procedural memories | `limit?, scope?` |
+| `skill_read` | read a skill's SKILL.md (byte-identical to gen output) | `name` |
+| `reminder_ack` | due-reminder consumption ack (idempotent) | `id` |
+
+**The add-a-tool checklist** — all four steps, every time a tool is added:
+
+1. **Schema single-sourcing** — declare once at the `#[tool]` + schemars layer; the direct and rest forms implement without re-declaring.
+2. **Dual-form coverage test** — the traversal asserts every tool × {Direct, Rest} pair with no "not implemented" bail; adding a tool extends the matrix.
+3. **No default trait implementations** — trait methods are declared without default impls, so the compiler forces both forms to be covered.
+4. **Docs rolling** — this checklist, the tool table above, and the en/zh bilingual pair move together.
 
 ## 4. Web UI (zero JS, html_escape full coverage, 29 routes)
 

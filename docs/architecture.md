@@ -25,7 +25,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 1. **Single source of truth** — the database is the ledger and never a cache: every memory lands in the store traceably, the version chain supports rollback, and every action enters the events audit stream. The escape hatch keeps the ledger yours — Markdown export plus a plain single-file SQLite database; at any moment the data does not belong to the system.
 2. **Dual-backend equivalence** — one set of behavioral semantics, test-by-test equivalent on SQLite and PostgreSQL (retrieval, filtering, and migration included).
 3. **Zero-drift degradation** — LLM unconfigured = capability off, never an error: retrieval degrades to pure BM25 in the vectorless state; when the endpoint is unavailable, L0 summarization drops that segment while gen still emits the rest; every new switch defaults to the previous world byte-for-byte.
-4. **Governance gates** — human quality control narrowed to DELETE-class (the auto-approval policy): REST save / MCP `mem_add` always land pending; dream pipeline outputs are auto-approved straight to active (§7.3); the upsert-by-source new-source branch remains the only other write surface landing active directly, gated by require_approval (§5.2).
+4. **Governance gates** — human quality control narrowed to DELETE-class (the auto-approval policy): REST save / MCP `memory_add` always land pending; dream pipeline outputs are auto-approved straight to active (§7.3); the upsert-by-source new-source branch remains the only other write surface landing active directly, gated by require_approval (§5.2).
 
 ### Quick numbers
 
@@ -177,7 +177,7 @@ lingtai/
 │   │   └── hits.rs      #   graph_hits consumption primitives: the GraphHit
 │   │                    #   family + graph_hits_anchor + the
 │   │                    #   search_graph_hits pipeline — one shared source
-│   │                    #   for REST /api/search and MCP mem_search
+│   │                    #   for REST /api/search and MCP memory_search
 │   ├── lingtai-identity # identity domain landed (batch 9; carved out of
 │   │                    #   lingtai-serve, which thereby sheds the rand/
 │   │                    #   ldap3 production deps entirely (form_urlencoded/
@@ -273,14 +273,14 @@ lingtai/
 │   │                    #   lk:o: ent:o: pv: gv: lt:e: lt:profile: lt:promote:
 │   │                    #   lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
-│   │                    #   the eleven tools mem_search/mem_get/mem_add/mem_capture/
-│   │                    #   mem_source/mem_edit/mem_deprecate/mem_feedback
-│   │                    #   (mem_edit/mem_deprecate go through the gated proposal form;
-│   │                    #   mem_feedback carries retrieval feedback signals)
+│   │                    #   the eleven tools memory_search/memory_get/memory_add/session_capture/
+│   │                    #   source_view/memory_edit/memory_deprecate/memory_feedback
+│   │                    #   (memory_edit/memory_deprecate go through the gated proposal form;
+│   │                    #   memory_feedback carries retrieval feedback signals)
 │   │                    #   + skill_list/skill_read (M92: in-store skill channel — active
 │   │                    #   procedural memories projected as SKILL.md, byte-identical to
 │   │                    #   gen skill-md output, renderer single-sourced here)
-│   │                    #   + mem_ack (M96: prospective due-reminder consumption ack —
+│   │                    #   + reminder_ack (M96: prospective due-reminder consumption ack —
 │   │                    #   clears trigger_at/fired_at, keeps the row, idempotent)
 │   │                    #   + skills supply face (M95: SEP-2640 skills/list / skills/get /
 │   │                    #   resources list+read serving SKILL.md from the DB —
@@ -742,7 +742,7 @@ Version guards are two-directional: `user_version > SCHEMA_VERSION` (a newer lib
 
 The machine in one sentence: new writes land **pending** and reach active only through human approval (the gated upsert-by-source branch aside — §5); dream outputs enter active directly; from active, decay hard proposals (180d unvisited and confidence<0.2) and the audit-unverifiable fallback push entries to **conflict** for human adjudication, merge/upgrade reconciliations archive the superseded original, and human archive is the terminal move — every transition leaves a version-chain snapshot, so any past state is rollback-reachable.
 
-- **Effectiveness semantics for machine writes**: REST save / MCP `mem_add` always land pending; dream pipeline outputs are auto-approved straight to active; the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama in §5, the require_approval gate in §5.2).
+- **Effectiveness semantics for machine writes**: REST save / MCP `memory_add` always land pending; dream pipeline outputs are auto-approved straight to active; the upsert-by-source new-source branch remains the only other write surface landing active directly (panorama in §5, the require_approval gate in §5.2).
 - Every edit (PATCH), status flip (status), and rollback (rollback) appends a memory_versions snapshot; actor records the identity (`human:<user>` / `dream` / `sync:<machine>`).
 - user/feedback types never enter decay (the stability guarantee for profile raw material).
 - **As-of reads**: the additive REST parameter `GET /api/memories/{id}?at=<RFC3339, timezone mandatory>` rebuilds **the row's form at time T** from the chain —
@@ -827,10 +827,10 @@ REST `POST /api/auth/login` / Web UI `/login` form / CLI `lingtai login` over RE
 
 The historical super-admin-only direct-connection gate is retired — tool-layer identity propagation (auth_mw injects MemIdentity, extracted to the tools through rmcp extensions) plus the **scope/owner/row-level three-level clamp** holds the line:
 
-- For a non-super-admin, scope is always `personal:<sub>` (an explicitly out-of-bounds scope → tool error invalid_params, the "identity clamp" message — never silently rewritten), mem_capture owner is forced to the session sub, and the by-id direct-fetch tools sit behind a row-level gate sealing cross-library fetches.
+- For a non-super-admin, scope is always `personal:<sub>` (an explicitly out-of-bounds scope → tool error invalid_params, the "identity clamp" message — never silently rewritten), session_capture owner is forced to the session sub, and the by-id direct-fetch tools sit behind a row-level gate sealing cross-library fetches.
 - A normal user's credentials (JWT/static token/cookie) connecting directly are **usable under clamping** — the old super-admin-bypass hole is closed at the tool layer; super-admin direct connection stays free; no-auth stays fully open (zero drift).
 - Normal-user Agents may still go through the local gateway (8421, REST identity holding that user's token — the full form for team/project shared-library reads/writes) or REST.
-- Identity-aware self-check gates: the configured-owner self-check behind `mem_edit`/`mem_deprecate`/`mem_feedback` judges a non-super-admin session by the session identity (proposals/feedback on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
+- Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate`/`memory_feedback` judges a non-super-admin session by the session identity (proposals/feedback on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
 - Event actor linkage: proposal/feedback/capture events from a non-super direct session carry the session username as actor, aligned with the REST `human:<user>` convention; no-identity/gateway sessions keep the "agent" status quo.
 - Deferred: fine-grained team/project ACLs on the MCP face.
 
@@ -898,7 +898,7 @@ Key points:
 - Isolation is expressed as **invisible (empty set), not 403** (403 lives only on write faces and the management surface).
 - Hybrid retrieval over-fetches on both roads (BM25/knn) and applies the same-semantics in-memory predicate before fusion (`ScopeView::is_visible` is the isomorphic decision tree; the view/in-memory two expressions × sqlite/pg two backends are locked four-way equivalent by parameterized tests).
 
-**scope prefix syntax.** `?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `mem_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
+**scope prefix syntax.** `?scope=team:eng*` with a trailing star = recursive prefix (matches `team:eng`, `team:engops`...); no trailing star = exact equality. Empty star / pure star → 400. REST list/search and the MCP `memory_search` scope parameter share the same syntax (syntax inside the value, wire untouched).
 
 ### 4.8 ACL and the Management Surface
 
@@ -938,7 +938,7 @@ Boundaries: an unmapped project sets tiers freely (no ceiling); `personal:*` is 
 
 ## 5. Write Paths and Effectiveness (How You Get In: the Road)
 
-Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces always land pending** (REST save, MCP `mem_add` — they reach active only through human approval); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
+Three entry paths govern how anything becomes effective, and the figure carries them: **human/agent faces always land pending** (REST save, MCP `memory_add` — they reach active only through human approval); **the dream pipeline auto-approves straight to active** (§7.3); **agents editing existing memories go through the proposal gate** (§8.2 — the target row stays untouched until a human applies the proposal). The safety net underneath all three is the rollback-able version chain plus the replayable events audit.
 
 ![Write paths and landing states](images/write-paths.svg)
 
@@ -947,16 +947,16 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 | Entry | Landing |
 |---|---|
 | REST `POST /api/memories` (save) | Always **pending** (the review contract) |
-| MCP `mem_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs) |
+| MCP `memory_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs) |
 | dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
 | dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
 | The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review |
 | REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
 | The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
-| MCP `mem_edit` / `mem_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
+| MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
 | `POST /{id}/status` / rollback | Human adjudication actions themselves |
 | UI forms | All of them edit/adjudicate/rollback (no create form) |
-| `POST /api/capture` / MCP `mem_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
+| `POST /api/capture` / MCP `session_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
 
 ### 5.2 The require_approval Write Gate
 
@@ -1029,7 +1029,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
 - **Hit-level citation (`SearchHit.sources`)**: the core hit struct carries a `sources` provenance-pointer list (serde skip-empty — an empty array grows no key, wire additive zero-drift; `explain` likewise skip-None aligned).
   - Backfilled at the two facade choke points: the fusion road assembles from the by-id candidate metadata, zero extra queries; the pure-BM25 degraded road batch-fetches `memories_by_ids` ≤limit after truncation, failure warns and leaves empty — availability-side degradation.
   - The tantivy / pg_search engine roads construct it empty for the facade to fill (both tracks equivalent); the sync-contract face and dream's `bm25_search` keep sources permanently empty (no provenance consumer there).
-  - REST/MCP consumer faces still return MemoryDto (which has carried `sources` all along) — this field closes the core-struct completeness gap so direct SearchHit consumers need no second `mem_source`/per-id get (conclusion-level citation, the Honcho form).
+  - REST/MCP consumer faces still return MemoryDto (which has carried `sources` all along) — this field closes the core-struct completeness gap so direct SearchHit consumers need no second `source_view`/per-id get (conclusion-level citation, the Honcho form).
 - **The edge layer today**: `memory_edges`, the dream link pass, `/api/graph`, and the AGE/Neo4j projections are unaffected shared infrastructure — retrieval carries no graph ranking road; storage and the explicit query surfaces were never touched.
 
 ### 6.2 Parameters and Calibrated Defaults
@@ -1066,7 +1066,7 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark 
 - `GET /api/memories` and `GET /api/search` accept optional `since` / `until`: RFC3339 **must carry a timezone**; illegal or timezone-less → 400; **closed interval**; target column **created_at** (memory formation time — modified_at is polluted by review/touch and is not business time).
 - Timezone normalization: inputs normalize to UTC fixed-width strings before parameterized binding (parameterized throughout, no injection surface); +08:00 and Z at the same instant yield the same result (measured on both backends).
 - Sub-µs edge: PG timestamptz encoding truncates to µs while SQLite ns lexicographic order is exact → on the since side the PG binding layer **rounds up to the next µs**; both backends and both roads (knn/BM25) judge identically (the cost is that rows inside the sub-µs sliding window are consistently excluded; noted in the contract documentation).
-- MCP `mem_search` does **not** take time parameters (wire frozen, following the explain REST-only precedent).
+- MCP `memory_search` does **not** take time parameters (wire frozen, following the explain REST-only precedent).
 
 ### 6.4 The L0 Session Summary Layer
 
@@ -1105,9 +1105,9 @@ The raw-session layer as a **first-class retrieval citizen** (Zep episode / Lett
 
 - **Retrieval unit = the ingest segment** (`-wNNN`, 30min/20-message windows). Segment content carries a hybrid index on both backends: tantivy + sqlite-vec (sqlite) / pg_search + pgvector (PG); writes ride the capture single point (`index_transcript` / `deindex_transcript` — rotation, M83 purge, and M56 erasure all stay in sync; the index is a rebuildable cache). `untrusted` segments (R-M91-3) and the docs key domain `-pNNN` (R-M91-7) stay out of the index by default.
 - **In-channel fusion only**: the transcript channel runs its own BM25 + vector RRF (k=60 default). **No cross-layer RRF with the memory channel** (§7.6's negative reading generalizes: a third road pollutes ranking).
-- **Envelope, not fusion**: `/api/search` and `mem_search` return `transcript_hits` as an independent context block after `hits` — own `transcript_top_k` (default 20) and own token budget (`transcript_budget_tokens`, default 16k, tail-trimmed with the first segment guaranteed; adjacent segments go first when trimming). Storage errors drop the block fail-open (the M47 graph_hits precedent).
+- **Envelope, not fusion**: `/api/search` and `memory_search` return `transcript_hits` as an independent context block after `hits` — own `transcript_top_k` (default 20) and own token budget (`transcript_budget_tokens`, default 16k, tail-trimmed with the first segment guaranteed; adjacent segments go first when trimming). Storage errors drop the block fail-open (the M47 graph_hits precedent).
 - **Three mechanisms** (AML ablation-inspired, default off/neutral): date annotation (natural-date prefix + relative-time annotation, deterministic rules — `timeannot` single source), adjacent-segment expansion (`adjacent_w`, ±w neighbors ride along without occupying top-k slots), framework labels (`<past_conversation index="k">` wrapping — also an injection-defense dividend for consumer models). Ablation readings and the default-on verdicts: testing.md §2.1's M91 block. The fourth M91 mechanism — session-level two-stage rerank (`session_weight`) — was removed 2026-12-02 after the ablation read negative (−0.38pp) and the seven-product industry survey found zero adoption.
-- **The dual-layer on-demand mechanism (R-M91-2)**: the server-side waterfall ("query the raw layer only when distilled hits seem insufficient") was rejected — the sufficiency judgment is unreliable (starwingMem's same-scenario LLM sufficiency check measured 72%/64% false negatives) and the high-confidence-but-incomplete silent miss is exactly the target scenario. What ships instead is **parallel return + layered ordering + independent budgets** on the server, with **agent-side pointer drill-down** (`mem_search` → `mem_source` over the `lt:t:` family, the MemGPT/ReFind lineage) as the complementary second layer — the two recorded as one dual-layer on-demand mechanism.
+- **The dual-layer on-demand mechanism (R-M91-2)**: the server-side waterfall ("query the raw layer only when distilled hits seem insufficient") was rejected — the sufficiency judgment is unreliable (starwingMem's same-scenario LLM sufficiency check measured 72%/64% false negatives) and the high-confidence-but-incomplete silent miss is exactly the target scenario. What ships instead is **parallel return + layered ordering + independent budgets** on the server, with **agent-side pointer drill-down** (`memory_search` → `source_view` over the `lt:t:` family, the MemGPT/ReFind lineage) as the complementary second layer — the two recorded as one dual-layer on-demand mechanism.
 - Write face: `POST /api/transcripts` (api.md §1.4) is the additive REST write entry (eval pipeline and bootstrap forms); owner is identity-resolved, never client-declared.
 
 ### 6.7 The MCP skills supply face (M95)
@@ -1161,7 +1161,7 @@ The four pipelines' outputs take effect **with zero human touch**:
 - encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/review` page's "Auto-approved (dream)" section replays the latest 20);
 - merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
 - human quality control narrows to DELETE-class (decay hard proposals), the unverifiable fallback, and feedback-quarantined rows (the feedback pass's trigger=feedback conflicts); the `/review` queue = decay hard proposals + unverifiable + feedback quarantines + legacy unadjudicated rows;
-- confidence becomes a telemetry field; REST save / MCP mem_add stay always-pending, unchanged.
+- confidence becomes a telemetry field; REST save / MCP memory_add stay always-pending, unchanged.
 
 ### 7.4 The Pass Catalog
 
@@ -1277,7 +1277,7 @@ Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
   - the LLM judges worth_sharing + confidence.
 - ≥ `promote_confidence_floor=0.7` → a `project:<slug>` new entry **active** (verbatim copy, confidence 0.5, `memories.approved` + the on-write reconciliation hook); low confidence → **pending** into /review; !worth → a `pv:` memo.
 - L2: two-segment project candidates resolve the team target via the **project_team ownership table** (skip when unmapped); the equivalent cluster serves only as a judgment signal with **zero writes**; org_level+confidence ≥ `generalize_confidence_floor=0.8` (stricter than L1) → team-scope active (sources = one `lt:generalize:<id>` each for the candidate + cluster members).
-- **Dual-alive invariant**: originals are never modified, and deleting the original does not cascade (`mem_source` traces provenance). One `dream.promote` event per non-all-zero round.
+- **Dual-alive invariant**: originals are never modified, and deleting the original does not cascade (`source_view` traces provenance). One `dream.promote` event per non-all-zero round.
 - Idempotency: no watermark (the triple dedup defense carries the idempotency — when chat is unreachable the whole round returns Err and the next round rescans the same window, neither losing nor duplicating); `pv:`/`gv:` content-addressed memos (title+body FNV-1a — editing the original breaks the hash match and auto-unlocks re-judgment); single-entry LLM failures count and skip (parse failures write no memo).
 - **Structural zero-eligibility short-circuit**: no `project:` ACL rows at writer-or-above and an empty mapping → an early return before scanning on an all-zero round (a quiet steady state on default deployments).
 
@@ -1317,14 +1317,14 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 - The raw-session layer gains a `purged_at` column (NULL = live; TEXT on SQLite, TIMESTAMPTZ on PG). Retention is **on by default**: `[transcripts] retention_days = 30` (the user ruling and the industry anchor — Claude Code local `cleanupPeriodDays` 30 / cloud 30 / Codex Chronicle >6h / Copilot 90d-tiered; the distilled layer stays long-lived, only the raw layer is short).
 - Expiry is a tombstone, never a delete: `content` blanked + `purged_at` stamped in one statement; the row and all metadata columns stay.
-- Unbroken pointers: the `lt:t:` row-id consumers (`GET /api/transcripts/{id}`, MCP `mem_source`) answer 200 + `status=purged` instead of a broken 404; second-generation content-addressed pointers degrade through the changed→purged path (also unbroken).
+- Unbroken pointers: the `lt:t:` row-id consumers (`GET /api/transcripts/{id}`, MCP `source_view`) answer 200 + `status=purged` instead of a broken 404; second-generation content-addressed pointers degrade through the changed→purged path (also unbroken).
 - Two exemptions keep content: **referenced** (an active memory's `sources` names the row id inside an `lt:t:` pointer — non-active references do not exempt) and **not-yet-encoded** (row id beyond the owner's dream watermark `enc:o:<owner>`, or no watermark — never encoded).
 - The scheduler (retention_sched.rs, scheduler-holding roles) batches ≤500 rows per tick oldest-first, warns the pending count before the first round (legacy-library fate visibility; export is the escape hatch), appends a `transcripts.purged` event per productive round, and excludes tombstones from the dream encode candidate set.
 
 **Memory TTL (v21).**
 
 - `memories.expires_at` (NULL = permanent; TEXT on SQLite, TIMESTAMPTZ on PG). Expiry is **read-side dynamic invisibility**, never a state change: rows past `expires_at` drop out of listings and search by default (`include_expired=true` surfaces them; `GET /api/memories/{id}` still returns the row with the field — TTL means invisible-to-retrieval, not gone).
-- Write faces take an optional absolute RFC3339 key (REST save body / MCP `mem_add` additive key; normalized to UTC on store, invalid → 400).
+- Write faces take an optional absolute RFC3339 key (REST save body / MCP `memory_add` additive key; normalized to UTC on store, invalid → 400).
 - No dream cleanup pass, no status mutation (the distilled-layer-stays-long consensus + the soft-invalidation iron rule; raw-layer volume governance already belongs to retention above).
 - Filtering lands as SQL pushdown on the list face and a post-fusion retain on the search face (the row-filter slot — candidate metadata is already loaded there; missing-metadata rows pass through, an availability-side fail-open that keeps the no-TTL-data world byte-identical).
 
@@ -1337,10 +1337,10 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 `memories.trigger_at` (the due moment) + `fired_at` (the one-shot trigger ledger and dedup key) + the `idx_memories_due` partial index (only armed-not-yet-fired rows — the v21 has_ttl precedent). The **mirror of TTL**: `expires_at` to-point = vanishing (negative lifecycle), `trigger_at` to-point = surfacing (positive reminder) — the two halves of the time dimension.
 
-- **Write faces** (all normalized to UTC at the same single point as `expires_at`; invalid → 400/`invalid_params`; a past time is legal = fires on the next scan — a feature, not an error): the REST save body key, the MCP `mem_add` additive key, the PATCH edit face (passing a value re-arms — `fired_at` resets to null, a new trigger cycle), the upsert update branch (three-state: passed → set, absent → keep, empty string → treated as absent). Rows still land **pending** — pending rows do not fire; approval enters the scan surface. Export/import carries both fields (the M85 TTL gauge).
+- **Write faces** (all normalized to UTC at the same single point as `expires_at`; invalid → 400/`invalid_params`; a past time is legal = fires on the next scan — a feature, not an error): the REST save body key, the MCP `memory_add` additive key, the PATCH edit face (passing a value re-arms — `fired_at` resets to null, a new trigger cycle), the upsert update branch (three-state: passed → set, absent → keep, empty string → treated as absent). Rows still land **pending** — pending rows do not fire; approval enters the scan surface. Export/import carries both fields (the M85 TTL gauge).
 - **The scheduler** (`due_sched.rs`, scheduler-holding roles; `[prospective] scan_secs` default 60, 0 = off — the section absent means the default takes effect, the dream-scheduler default-on precedent) scans `trigger_at <= now AND fired_at IS NULL AND status='active'` (the partial index) in ≤200-row batches oldest-first. **fire = one transaction** (`fired_at = now` + the `memory.due` event, actor = the constant `"prospective"`, payload `{memory_id, body, trigger_at, scope}` — the full payload rides the webhook/listen consumption faces); one-shot by the `fired_at` dedup key (repeat scans never refire); the first tick is immediate (backfill: rows that came due during downtime fire on startup). **The row itself is untouched** — never deleted, never demoted, retrieval-unaffected.
 - **Consumption**: three faces share the event/listing stream — webhooks (pull-cursor delivery, full payload), `GET /api/events` (kind-whitelisted, id-key projection), and the hooks session-start due injection (`lingtai index --due` over `GET /api/due`, 24h window — fired-not-yet-acked rows, oldest first). The encode NL extraction (§7.4's addendum) is the fourth, supply-side face: future commitments voiced in sessions grow `trigger_at` organically.
-- **ack** (the consumption confirmation): `POST /api/memories/{id}/ack` / MCP `mem_ack` null both fields in one transaction — "this is handled": the row stays an ordinary searchable memory, naturally leaving every due listing (the predicate requires the fields present), and a `memory.ack` event lands (payload `{memory_id}`, actor = the acking identity — the due→ack pair is queryable as an observation loop). **Idempotent**: an ack on a trigger-less row is a no-op `200 {acked: 0}`. No third column — ack = both fields null is the whole state.
+- **ack** (the consumption confirmation): `POST /api/memories/{id}/ack` / MCP `reminder_ack` null both fields in one transaction — "this is handled": the row stays an ordinary searchable memory, naturally leaving every due listing (the predicate requires the fields present), and a `memory.ack` event lands (payload `{memory_id}`, actor = the acking identity — the due→ack pair is queryable as an observation loop). **Idempotent**: an ack on a trigger-less row is a no-op `200 {acked: 0}`. No third column — ack = both fields null is the whole state.
 - **stats**: the additive top-level `prospective` segment `{pending, fired_24h}` (§7.7; the dream five keys untouched) — the "configured but nothing happens" triage.
 - **Deferred**: cron recurrence (one-shot first; periodic items are the calendar's domain) and due-row retrieval weighting/top-pinning (the ranking-face "add signal" family carries a six-straight-negative record — retrieval stays untouched).
 
@@ -1360,7 +1360,7 @@ The events table is append-only: dream passes, review actions, ACL changes, gate
 
 **The feedback signal flow.**
 
-- Retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `mem_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched).
+- Retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `memory_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched).
 - The drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation).
 - The consumption side is deliberately deferred to phase two: decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`.
 
@@ -1379,7 +1379,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 - Approval flows through the single adjudication face (`POST /{id}/status` / the UI status button, Admin gate unchanged), where the core facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
 - At most one open proposal per target (edit/deprecate alike); audit events `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` record the proposal lifecycle without memory bodies.
-- Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring mem_source.
+- Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring source_view.
 
 ### 8.3 Per-User Lifecycle: Export and Layered Erasure
 
@@ -1458,7 +1458,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
   - acceptance gate: human-reviewed entity accuracy ≥80% to start.
 - **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
 - **per-user purge pointer dangling**:
-  - `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the open-proposal check reads surviving-row sources only and never resolves targets back; encode/mem_source pointer consumption answers a deleted row with the same 404 as a missing one);
+  - `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the open-proposal check reads surviving-row sources only and never resolves targets back; encode/source_view pointer consumption answers a deleted row with the same 404 as a missing one);
   - no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed;
   - the one face the purge rewrites instead of tolerating: a surviving handoff note's `parent_handoff_id` pointing at a purged note is nulled before the DELETE (parent is audit metadata, nulling belongs to this same dangling-tolerance family; a third party's note is never FK-blocked by someone else's purge);
   - also an accepted boundary: event payload keys outside the anonymization whitelist (`memory.feedback`'s `query`, the login pair's `machine` label) are retained as-is — the actor link is already severed by the `human:purged:<sha8>` rewrite and these payloads have no read face beyond the DB itself.
