@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType, ProposalPatch};
 use lingtai_mcp::{
-    AddMemoryRequest, CaptureEvent, DirectBackend, MemServer, MemoryBackend, MemoryDto,
+    DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, MemoryDto, SessionCaptureEvent,
     capture_event,
 };
 use rmcp::ServiceExt;
@@ -17,7 +17,7 @@ async fn direct_backend_crud() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::new(lt, "personal:hjx", "default", None);
     let m = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "procedural".into(),
             body: "发布前跑 lingtai export 校验".into(),
             title: None,
@@ -48,7 +48,7 @@ async fn capture_transcript_vs_event() {
         count(dir.path(), "transcripts"),
         count(dir.path(), "events"),
     );
-    b.capture(CaptureEvent {
+    b.capture(SessionCaptureEvent {
         kind: "transcript".into(),
         payload: serde_json::json!({
             "machine": "mac-1", "project": "lingtai", "session_id": "s-1",
@@ -63,9 +63,9 @@ async fn capture_transcript_vs_event() {
     assert!(lt.store.list_recent_events(10).await.unwrap().is_empty());
 
     // kind="hook" → events 表 +1（actor=agent），transcripts 不变
-    b.capture(CaptureEvent {
+    b.capture(SessionCaptureEvent {
         kind: "hook".into(),
-        payload: serde_json::json!({"tool": "mem_add"}),
+        payload: serde_json::json!({"tool": "memory_add"}),
     })
     .await
     .unwrap();
@@ -77,7 +77,7 @@ async fn capture_transcript_vs_event() {
 
     // transcript payload 缺字段 → Err 且不落库
     let bad = b
-        .capture(CaptureEvent {
+        .capture(SessionCaptureEvent {
             kind: "transcript".into(),
             payload: serde_json::json!({"machine": "mac-1"}),
         })
@@ -111,8 +111,8 @@ fn dto_serde_roundtrip() {
     let back: MemoryDto = serde_json::from_value(v).unwrap();
     assert_eq!(back, dto);
 
-    // AddMemoryRequest：wire 键 `type`；可选字段缺省（title/scope/tags/sources 均有 default）
-    let req: AddMemoryRequest = serde_json::from_value(serde_json::json!({
+    // MemoryAddRequest：wire 键 `type`；可选字段缺省（title/scope/tags/sources 均有 default）
+    let req: MemoryAddRequest = serde_json::from_value(serde_json::json!({
         "type": "episodic", "body": "正文内容"
     }))
     .unwrap();
@@ -122,8 +122,9 @@ fn dto_serde_roundtrip() {
     assert_eq!(req.tags, Vec::<String>::new());
     assert_eq!(req.sources, Vec::<String>::new());
 
-    // CaptureEvent：payload 缺省为 Null
-    let ev: CaptureEvent = serde_json::from_value(serde_json::json!({"kind": "hook"})).unwrap();
+    // SessionCaptureEvent：payload 缺省为 Null
+    let ev: SessionCaptureEvent =
+        serde_json::from_value(serde_json::json!({"kind": "hook"})).unwrap();
     assert_eq!(ev.kind, "hook");
     assert!(ev.payload.is_null());
 }
@@ -139,7 +140,7 @@ fn count(data_dir: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
-// ---- M2-9：mem_save 后嵌入 + mem_search 切 hybrid（与 REST 同一行为） ----
+// ---- M2-9：mem_save 后嵌入 + memory_search 切 hybrid（与 REST 同一行为） ----
 
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::EmbedCfg;
@@ -181,7 +182,7 @@ async fn direct_add_embeds_after_add() {
 
     let b = DirectBackend::new(lt, "personal:hjx", "default", None);
     let dto = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "episodic".into(),
             body: "新增正文：统一使用 pnpm 管理依赖".into(),
             title: None,
@@ -204,7 +205,7 @@ async fn direct_add_embeds_after_add() {
 #[tokio::test]
 async fn direct_search_uses_hybrid_vector_recall() {
     // 语义近邻场景（与 core/REST 同款）：查询与 A 零 BM25 重叠，
-    // mem_search 切 hybrid 后应经向量路召回 A
+    // memory_search 切 hybrid 后应经向量路召回 A
     let dir = tempfile::tempdir().unwrap();
     // dims=2：种子向量与查询嵌入 mock 均为 2 维（R-M3-6）
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
@@ -282,14 +283,14 @@ async fn direct_search_uses_hybrid_vector_recall() {
     let found = b.search("连接经常耗尽", None, None).await.unwrap().hits;
     assert!(
         found.iter().any(|x| x.id == a.id),
-        "mem_search 走 hybrid：与 REST 一致经向量路召回 A"
+        "memory_search 走 hybrid：与 REST 一致经向量路召回 A"
     );
 }
 
 // ---- M14（spec §12.10-2，Task B）：Rewrite 重捕获的软失效联动（direct 面）----
 
-fn transcript_event(machine: &str, session_id: &str, content: &str) -> CaptureEvent {
-    CaptureEvent {
+fn transcript_event(machine: &str, session_id: &str, content: &str) -> SessionCaptureEvent {
+    SessionCaptureEvent {
         kind: "transcript".into(),
         payload: serde_json::json!({
             "machine": machine, "project": "lingtai",
@@ -430,7 +431,7 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
     );
 }
 
-// ---- M31（spec §A4-2/A4-3）：mem_source 指针回溯（进程内 resolve_pointer） ----
+// ---- M31（spec §A4-2/A4-3）：source_view 指针回溯（进程内 resolve_pointer） ----
 
 use lingtai_core::tpointer::content_hash16;
 
@@ -453,7 +454,7 @@ async fn row_of(
 
 /// 一条 scope=personal:default、sources 如参的 episodic（回溯目标记忆）。
 async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String>) -> MemoryDto {
-    b.add(AddMemoryRequest {
+    b.add(MemoryAddRequest {
         type_: "episodic".into(),
         body: "编码自会话的记忆正文".into(),
         title: Some("会话记忆".into()),
@@ -471,7 +472,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
 /// 两代指针（新格式哈希匹配 + 旧格式行 id）均回溯 exact：原文逐字节在场、
 /// 无 note / pointer_hash。
 #[tokio::test]
-async fn direct_mem_source_traces_both_pointer_generations_exact() {
+async fn direct_source_view_traces_both_pointer_generations_exact() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -507,7 +508,7 @@ async fn direct_mem_source_traces_both_pointer_generations_exact() {
 /// 新格式哈希不等（Rewrite 重捕获后）：如实返回当前行 + 指针哈希 + changed
 /// note（不静默对照，spec §A4-2）。
 #[tokio::test]
-async fn direct_mem_source_changed_hash_returns_current_row_with_note() {
+async fn direct_source_view_changed_hash_returns_current_row_with_note() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -541,7 +542,7 @@ async fn direct_mem_source_changed_hash_returns_current_row_with_note() {
 /// missing（指针解析无行）：status=missing + note（missing≠404 语义显式说明，
 /// T2 评审裁定），内容缺席。
 #[tokio::test]
-async fn direct_mem_source_missing_pointer_carries_note() {
+async fn direct_source_view_missing_pointer_carries_note() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -569,7 +570,7 @@ async fn direct_mem_source_missing_pointer_carries_note() {
 /// team scope（R-M31-5）：无 personal owner → 指针标 missing + 文案，即便
 /// 行本身在场（owner=default 名下有该会话行也不跨 scope 回溯）。
 #[tokio::test]
-async fn direct_mem_source_team_scope_marks_missing() {
+async fn direct_source_view_team_scope_marks_missing() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -607,7 +608,7 @@ async fn direct_mem_source_team_scope_marks_missing() {
 /// （T1 audit 级合同）——Exact 行 owner ≠ 记忆 scope 反解 owner 时必须
 /// 标 missing 且不泄漏内容（direct 面无 HTTP 层守卫，门在进程内自带）。
 #[tokio::test]
-async fn direct_mem_source_row_gate_foreign_owner_row_is_missing() {
+async fn direct_source_view_row_gate_foreign_owner_row_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -652,9 +653,9 @@ async fn direct_mem_source_row_gate_foreign_owner_row_is_missing() {
     assert!(!note.contains("alice"));
 }
 
-/// 记忆不在场 → None（沿 mem_get 契约）。
+/// 记忆不在场 → None（沿 memory_get 契约）。
 #[tokio::test]
-async fn direct_mem_source_unknown_memory_is_none() {
+async fn direct_source_view_unknown_memory_is_none() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -664,7 +665,7 @@ async fn direct_mem_source_unknown_memory_is_none() {
 /// direct 面本地截断：超 24k 的原文按字符截断并标 truncated（与 T2 端点
 /// 同界同语义——UTF-8 字符边界）。
 #[tokio::test]
-async fn direct_mem_source_truncates_long_content() {
+async fn direct_source_view_truncates_long_content() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -685,7 +686,7 @@ async fn direct_mem_source_truncates_long_content() {
     assert_eq!(r.sources[0].truncated, Some(true), "超界必须标 truncated");
 }
 
-// ---- M83-b（M93 T9）：mem_source purged 占位（tombstone 行双分支行为测） ----
+// ---- M83-b（M93 T9）：source_view purged 占位（tombstone 行双分支行为测） ----
 
 /// 测试夹具：直改 transcripts.at（core M83 用例同款手法——存储层墙钟
 /// 不可注入，经直 SQL 写目标时刻；Z 纳秒归一形态与生产同形，与 core
@@ -699,14 +700,14 @@ fn set_transcript_at(data_dir: &Path, id: &str, at: &str) {
     .unwrap();
 }
 
-/// M83（R-M83-6）tombstone 占位：mem_capture 落 transcript（at 设远过去，
+/// M83（R-M83-6）tombstone 占位：session_capture 落 transcript（at 设远过去，
 /// 手法照 M83 core 用例）→ `purge_expired_transcripts_ids` 触发清理 →
-/// mem_source 两代指针双分支（旧格式行 id 回表 Exact 分支 + 新格式哈希
+/// source_view 两代指针双分支（旧格式行 id 回表 Exact 分支 + 新格式哈希
 /// 不等 Changed 分支——清后内容空、哈希必不等）均回 status=purged 占位：
 /// note 含「已过保留期」与清理时刻、无原文内容（指针链不断——与
 /// missing 的行不在库语义分层）。
 #[tokio::test]
-async fn mem_source_direct_returns_purged_placeholder() {
+async fn source_view_direct_returns_purged_placeholder() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -762,7 +763,7 @@ async fn mem_source_direct_returns_purged_placeholder() {
     }
 }
 
-// ---- M34（R-M34-1..4）：mem_source 扩 lt:e: 簇指针（T2→T1 下钻） ----
+// ---- M34（R-M34-1..4）：source_view 扩 lt:e: 簇指针（T2→T1 下钻） ----
 
 /// 一条 personal:default 的 active episodic 原件（升格簇成员形态）。
 async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core::model::Memory {
@@ -785,7 +786,7 @@ async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core
 
 /// 升格产物形态的持有记忆：semantic + sources 携指针（M30 升格同款）。
 async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto {
-    b.add(AddMemoryRequest {
+    b.add(MemoryAddRequest {
         type_: "semantic".into(),
         body: "升格所得语义记忆正文。".into(),
         title: Some("T2 语义".into()),
@@ -804,7 +805,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
 /// title?, status, excerpt}`——excerpt = body 前 200 chars（字符边界：250 字
 /// CJK 正文钳到恰 200，不切碎 UTF-8）。
 #[tokio::test]
-async fn direct_mem_source_lte_resolves_active_original() {
+async fn direct_source_view_lte_resolves_active_original() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -844,7 +845,7 @@ async fn direct_mem_source_lte_resolves_active_original() {
 /// 升格场景（M30 同轮归档）：semantic 的 lt:e: 指向的 episodic 原件已
 /// archived——仍可达（R-M34-2：溯源语义不受检索可见性限），status 如实。
 #[tokio::test]
-async fn direct_mem_source_lte_resolves_archived_original() {
+async fn direct_source_view_lte_resolves_archived_original() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -881,7 +882,7 @@ async fn direct_mem_source_lte_resolves_archived_original() {
 /// 无行 missing：lt:e: 指向不存在的 id → status=missing + note（missing≠404
 /// 语义说明），id/type/excerpt 缺席。
 #[tokio::test]
-async fn direct_mem_source_lte_missing_row_carries_note() {
+async fn direct_source_view_lte_missing_row_carries_note() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -915,7 +916,7 @@ async fn direct_mem_source_lte_missing_row_carries_note() {
 /// 与 dream reconcile 同款跳过口径——既非 missing 条目也不出 get_memory
 /// 查询，sources 聚合为空、响应余部（memory brief）原样。
 #[tokio::test]
-async fn direct_mem_source_lte_empty_id_residue_skipped() {
+async fn direct_source_view_lte_empty_id_residue_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -934,7 +935,7 @@ async fn direct_mem_source_lte_empty_id_residue_skipped() {
 /// 序保持、无关 source 不进聚合；lt:e: 条目不递归（R-M34-3：原件自身
 /// sources 不展开）。
 #[tokio::test]
-async fn direct_mem_source_mixed_kinds_return_both_entries() {
+async fn direct_source_view_mixed_kinds_return_both_entries() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -983,7 +984,7 @@ async fn direct_mem_source_mixed_kinds_return_both_entries() {
     assert!(r.sources[1].content.is_none());
 }
 
-// ---- M41（R-M41-1）：mem_source 毒指针 per-entry 错误隔离（底账读失败注入） ----
+// ---- M41（R-M41-1）：source_view 毒指针 per-entry 错误隔离（底账读失败注入） ----
 
 /// 委托包装（失败注入专用，沿 core lib.rs 测试 TouchFail 先例）：
 /// `latest_transcript_for` 命中 `poison_session`、`get_memory` 命中
@@ -1965,6 +1966,36 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     fn bm25_native(&self) -> bool {
         lingtai_core::backend::StoreBackend::bm25_native(self.inner.as_ref())
     }
+    // 批 11（spec §5.2）：StoreBackend 零缺省实现——原 trait 缺省（None /
+    // Ok(None)）收编为显式转发（inner 为真实 sqlite 后端，语义逐字节同）。
+    async fn transcript_bm25_native(
+        &self,
+        q: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+        lingtai_core::backend::StoreBackend::transcript_bm25_native(
+            self.inner.as_ref(),
+            q,
+            owner,
+            limit,
+        )
+        .await
+    }
+    async fn bm25_search(
+        &self,
+        query_tokens: &[String],
+        filter: &lingtai_core::backend::MemFilter,
+        cap: usize,
+    ) -> anyhow::Result<Option<Vec<lingtai_core::backend::SearchHit>>> {
+        lingtai_core::backend::StoreBackend::bm25_search(
+            self.inner.as_ref(),
+            query_tokens,
+            filter,
+            cap,
+        )
+        .await
+    }
     // ---- M46：handoffs 交接单（trait 扩口补转发——Task 1 trait 扩 7 方法
     // 无默认实现，本测试夹具全量转发真实 sqlite 后端，TraceFail 毒针只注
     // 转录/记忆读面，handoff 面无注入需求） ----
@@ -2069,7 +2100,7 @@ async fn poisoned_backend(poison_session: &str, poison_memory_id: &str) -> Direc
 /// 指针隔离：毒指针 → kind=error entry（wire 恰 {kind, pointer, error}），
 /// 同聚合好指针 exact 并存；direct 面无 HTTP 越权信号，Err 恒基础设施类。
 #[tokio::test]
-async fn direct_mem_source_store_failure_isolated_as_error_entry() {
+async fn direct_source_view_store_failure_isolated_as_error_entry() {
     let b = poisoned_backend("s-poison", "01NEVERNEVERNEVERNEVERNEVER").await;
     let content = "好指针会话行的原文。";
     row_of(&b, "mac-g", "s-good", content).await;
@@ -2113,7 +2144,7 @@ async fn direct_mem_source_store_failure_isolated_as_error_entry() {
 /// 底账读失败（lt:e: 分径，get_memory）同款隔离：毒簇指针 → error
 /// entry，正常簇指针 kind=memory 条目并存。
 #[tokio::test]
-async fn direct_mem_source_lte_store_failure_isolated_as_error_entry() {
+async fn direct_source_view_lte_store_failure_isolated_as_error_entry() {
     let poison_id = "01NEVERNEVERNEVERNEVERNEVER";
     let b = poisoned_backend("s-none", poison_id).await;
     let orig = original(&b.lt, "好原件的正文。", None).await;
@@ -2143,7 +2174,7 @@ async fn direct_mem_source_lte_store_failure_isolated_as_error_entry() {
 /// 新 schema 不变——lt:t: 条目仅多 `kind: "transcript"` 单键，其余键集与
 /// M31 逐字节同形。
 #[tokio::test]
-async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
+async fn direct_source_view_lt_t_only_shape_unchanged_except_kind() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt);
@@ -2168,12 +2199,12 @@ async fn direct_mem_source_lt_t_only_shape_unchanged_except_kind() {
     );
 }
 
-// ---- M44（R-M44-8）：mem_source 记忆指针族扩展 lt:promote:/lt:generalize: ----
+// ---- M44（R-M44-8）：source_view 记忆指针族扩展 lt:promote:/lt:generalize: ----
 
 /// 晋升/泛化产物形态的持有记忆（M44）：semantic + 目标库 scope
 /// （project:/team:）+ sources 携指针。
 async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -> MemoryDto {
-    b.add(AddMemoryRequest {
+    b.add(MemoryAddRequest {
         type_: "semantic".into(),
         body: "晋升/泛化所得语义记忆正文。".into(),
         title: Some("M44 语义".into()),
@@ -2193,7 +2224,7 @@ async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -
 /// 持有记忆取晋升件实态 scope=project:<slug>（解析面 scope 无关——记忆行
 /// 无 owner 分区）；行缺 → memory_missing + note。
 #[tokio::test]
-async fn direct_mem_source_promote_pointer_resolves_original_and_missing() {
+async fn direct_source_view_promote_pointer_resolves_original_and_missing() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -2242,7 +2273,7 @@ async fn direct_mem_source_promote_pointer_resolves_original_and_missing() {
 /// 序保持；缺行 memory_missing；非记忆指针（chat:）不进聚合。持有记忆取
 /// 泛化件实态 scope=team:<组>。
 #[tokio::test]
-async fn direct_mem_source_generalize_pointer_resolves_original_and_missing() {
+async fn direct_source_view_generalize_pointer_resolves_original_and_missing() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::with_defaults(lt.clone());
@@ -2295,7 +2326,7 @@ async fn direct_mem_source_generalize_pointer_resolves_original_and_missing() {
 
 /// `capture_event` 的 owner 是显式入参（不反解 actor 字符串——REST 面传
 /// token 解析出的用户名，与 `human:<user>` 审计串正交）；MCP direct 面
-/// （mem_capture）取构造 owner（M41 起可配，缺省 `"default"`——本用例即
+/// （session_capture）取构造 owner（M41 起可配，缺省 `"default"`——本用例即
 /// 缺省现状锁）；payload 携带的外来 owner 字段被服务端忽略（R-M18-1）。
 #[tokio::test]
 async fn capture_event_owner_parameter_scopes_transcript() {
@@ -2357,7 +2388,7 @@ async fn capture_event_owner_parameter_scopes_transcript() {
 
 // ---- M41（Task 3，R-M41-3）：direct 面操作者身份（配置声明 trusted-operator） ----
 
-/// owner="alice" 构造：mem_capture 的 transcript **owner 位**按构造身份落
+/// owner="alice" 构造：session_capture 的 transcript **owner 位**按构造身份落
 /// alice 名下（缺省 default 名下无行——跨租户对称性恢复）；**actor 位
 /// 不动**（非 transcript kind 的 events actor 恒 "agent"，M1 起现状——
 /// owner 与 actor 正交，R-M18-1）。
@@ -2392,9 +2423,9 @@ async fn direct_capture_owner_field_scopes_transcript() {
     );
 
     // 非 transcript kind：events 的 actor 位不动（恒 "agent"）
-    b.capture(CaptureEvent {
+    b.capture(SessionCaptureEvent {
         kind: "hook".into(),
-        payload: serde_json::json!({"tool": "mem_capture"}),
+        payload: serde_json::json!({"tool": "session_capture"}),
     })
     .await
     .unwrap();
@@ -2407,7 +2438,7 @@ async fn direct_capture_owner_field_scopes_transcript() {
     );
 }
 
-// ---- M47 T3（spec 2026-11-24 实体图谱）：mem_search 的 graph_hits additive 块（direct 面）----
+// ---- M47 T3（spec 2026-11-24 实体图谱）：memory_search 的 graph_hits additive 块（direct 面）----
 
 /// direct 面三态 + scope 锚定：disabled 空图 / enabled 无匹配空图 /
 /// enabled 有匹配出 [`GraphHitDto`] 集；scope 缺省（无锚）与前缀星不
@@ -2422,7 +2453,7 @@ async fn direct_search_graph_hits_three_states() {
 
     // 语料：active 记忆 + lingtai→依赖→postgresql（溯源）
     let m = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "semantic".into(),
             body: "lingtai 的存储依赖 postgresql。".into(),
             title: None,
@@ -2435,7 +2466,7 @@ async fn direct_search_graph_hits_three_states() {
         })
         .await
         .unwrap();
-    // mem_add 恒 pending；实体面不滤状态，溯源状态如实标注（pending 也建图）
+    // memory_add 恒 pending；实体面不滤状态，溯源状态如实标注（pending 也建图）
     let a = lt
         .store
         .upsert_entity("lingtai", "personal:hjx", None)
@@ -2512,7 +2543,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogBuf {
     }
 }
 
-/// M47 终审 A-1：mem_search 的 graph_hits 存储抖动 **fail-open**（direct
+/// M47 终审 A-1：memory_search 的 graph_hits 存储抖动 **fail-open**（direct
 /// 面）——坏库态注入（第二 rusqlite 连接 `DROP TABLE entities`）后
 /// `search_graph_hits` 恒 Err，而主检索面（tantivy 召回 + get 回填）不触
 /// 该表。断言三联：工具成功（`?` 不上抛）、主检索 hits 在场、
@@ -2527,7 +2558,7 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
 
     // 语料：记忆 + lingtai→依赖→postgresql（溯源）
     let m = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "semantic".into(),
             body: "lingtai 的存储依赖 postgresql。".into(),
             title: None,
@@ -2611,14 +2642,14 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
 // ---- M51：Agent 自编辑提案（propose_edit/propose_deprecate 直连面） ----
 
 /// direct 面 propose 全链：owner 门（personal 异主拒/team 放行）+ 提案
-/// 返回 Dto（pending + 指针）+ mem_get 提案行 sources_readable=true +
-/// mem_source 提案行回溯得目标行 + lt.set_status 批准后 get 得目标新内容。
+/// 返回 Dto（pending + 指针）+ memory_get 提案行 sources_readable=true +
+/// source_view 提案行回溯得目标行 + lt.set_status 批准后 get 得目标新内容。
 #[tokio::test]
 async fn direct_propose_edit_owner_gate_and_provenance() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     // owner=op 的操作者身份（trusted-operator 门基准；经 Arc<dyn> 统一走
-    // trait 面——与 mem_get 工具面共用同一后端实例）
+    // trait 面——与 memory_get 工具面共用同一后端实例）
     let b: Arc<dyn MemoryBackend> =
         Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op", None));
 
@@ -2699,8 +2730,8 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     assert_eq!(unchanged.body, "本人记忆原文。", "目标行不动");
     assert_eq!(unchanged.status, "active");
 
-    // 4) mem_get 提案行 → sources_readable=true（指针族扩后提案行如实
-    //    提示可下钻——真 mem_get 工具面，in-process duplex 沿 tests/rest.rs 先例）
+    // 4) memory_get 提案行 → sources_readable=true（指针族扩后提案行如实
+    //    提示可下钻——真 memory_get 工具面，in-process duplex 沿 tests/rest.rs 先例）
     let ms = MemServer::new(b.clone(), "personal:op");
     let (srv_tx, cli_tx) = tokio::io::duplex(4096);
     let srv = tokio::spawn(async move {
@@ -2709,7 +2740,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     let client = ().serve(cli_tx).await.unwrap();
     let got = client
         .call_tool(
-            rmcp::model::CallToolRequestParams::new("mem_get").with_arguments(
+            rmcp::model::CallToolRequestParams::new("memory_get").with_arguments(
                 serde_json::json!({ "id": dto.id })
                     .as_object()
                     .unwrap()
@@ -2718,7 +2749,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
         )
         .await
         .unwrap();
-    let v = got.structured_content.expect("mem_get 结构化输出");
+    let v = got.structured_content.expect("memory_get 结构化输出");
     assert_eq!(
         v["sources_readable"], true,
         "提案行 lt:edit: 指针在场 → 可下钻提示: {v}"
@@ -2726,7 +2757,7 @@ async fn direct_propose_edit_owner_gate_and_provenance() {
     client.cancel().await.unwrap();
     srv.await.unwrap();
 
-    // 5) mem_source 提案行 → 回溯目标行：kind=memory、id==目标、
+    // 5) source_view 提案行 → 回溯目标行：kind=memory、id==目标、
     //    pointer==lt:edit:<目标>
     let r = b.source(&dto.id).await.unwrap().expect("提案行在场");
     assert_eq!(r.sources.len(), 1);
@@ -3030,7 +3061,7 @@ async fn wire_text(
     name: &str,
     args: serde_json::Value,
 ) -> (bool, String) {
-    // 协议层 Err（invalid_params 等工具 Err 的传播形态——mem_search 钳制
+    // 协议层 Err（invalid_params 等工具 Err 的传播形态——memory_search 钳制
     // 同款）与 is_error 内容两径都归入错误路径
     let got = match client
         .call_tool(
@@ -3221,7 +3252,7 @@ async fn skill_list_limit_clamp() {
     srv.await.unwrap().unwrap();
 }
 
-// ---- M91 T4（spec 2026-11-29 §1.2/§1.3）：mem_search 的 transcript_hits 块（direct 面）----
+// ---- M91 T4（spec 2026-11-29 §1.2/§1.3）：memory_search 的 transcript_hits 块（direct 面）----
 
 /// M91 T4 测试 helper：落一段 transcripts 行并进段索引（core T3 测试
 /// helper 同款——行落账 + t_index.add；生产写入联动在 T6 收口）。
@@ -3406,7 +3437,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 }
 
 /// M91 T4（控制器裁定「双改写调用收口」）：direct 面双通道单次 LLM 改写
-/// ——改写器在场时同一次 mem_search 里 memories 通道（hybrid）+
+/// ——改写器在场时同一次 memory_search 里 memories 通道（hybrid）+
 /// transcript 通道只发一次改写调用（wiremock `expect(1)` 锁死），且共享
 /// 产物驱动段命中（段语料只含改写关键词、与原查询零词重叠）。
 #[tokio::test]
@@ -3446,7 +3477,7 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
     // wiremock drop 时校验 expect(1)：任何第二次改写调用都会在此败
 }
 
-// ---- M96 T5（spec §三/§六）：mem_add trigger_at + mem_ack 十一件套 ----
+// ---- M96 T5（spec §三/§六）：memory_add trigger_at + reminder_ack 十一件套 ----
 
 /// 服务端当前时刻（RFC3339 Z 纳秒定长——fire 入参/归一断言共用形态）。
 fn m96_now() -> String {
@@ -3473,12 +3504,12 @@ async fn m96_seed_due(lt: &Lingtai, scope: &str, body: &str) -> lingtai_core::mo
     .unwrap()
 }
 
-/// ① mem_add 带 trigger_at：+08:00 偏移入参归一落库（UTC Z 纳秒定长串
+/// ① memory_add 带 trigger_at：+08:00 偏移入参归一落库（UTC Z 纳秒定长串
 /// ——due 谓词字典序比较前提）+ 响应 wire 呈现 trigger_at 读键（fired_at
 /// 不进写面 wire）；缺省零漂移（无键、行两字段 None）；非法形态工具错
 /// （文案含键名与 RFC3339 指引——fail-fast 不静默落普通记忆）。
 #[tokio::test]
-async fn m96_mem_add_trigger_at_wire_normalized_and_zero_drift() {
+async fn m96_memory_add_trigger_at_wire_normalized_and_zero_drift() {
     use rmcp::ServiceExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -3495,7 +3526,7 @@ async fn m96_mem_add_trigger_at_wire_normalized_and_zero_drift() {
     // 带 trigger_at（偏移时区形态）：wire 呈现归一读键，fired_at 缺席
     let (is_err, text) = wire_text(
         &client,
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "semantic",
             "body": "十二月五号和小王复盘项目的到期约定正文",
@@ -3525,7 +3556,7 @@ async fn m96_mem_add_trigger_at_wire_normalized_and_zero_drift() {
     // 缺省零漂移：wire 无 trigger_at/fired_at 键、行两字段 None
     let (is_err, text) = wire_text(
         &client,
-        "mem_add",
+        "memory_add",
         serde_json::json!({"type": "episodic", "body": "不带触发键的普通记忆正文"}),
     )
     .await;
@@ -3542,7 +3573,7 @@ async fn m96_mem_add_trigger_at_wire_normalized_and_zero_drift() {
     // 非法形态 → 工具错（invalid_params，文案含键名与格式指引）
     let (is_err, text) = wire_text(
         &client,
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "semantic",
             "body": "格式错误的到期约定正文样本",
@@ -3560,13 +3591,13 @@ async fn m96_mem_add_trigger_at_wire_normalized_and_zero_drift() {
     srv.await.unwrap().unwrap();
 }
 
-/// ②④ mem_ack 归零/幂等/未知 id 口径 + DTO 两读键呈现：挂账已 fire 行
-/// mem_get wire 呈现 trigger_at/fired_at 两键；mem_ack → {acked:1} 双字段
-/// 归零（行保留可检索、mem_get 两键同时缺席）；重复 ack / 无 trigger 行 →
-/// {acked:0} 幂等 no-op；未知 id → 工具错（mem_deprecate 既有口径——
+/// ②④ reminder_ack 归零/幂等/未知 id 口径 + DTO 两读键呈现：挂账已 fire 行
+/// memory_get wire 呈现 trigger_at/fired_at 两键；reminder_ack → {acked:1} 双字段
+/// 归零（行保留可检索、memory_get 两键同时缺席）；重复 ack / 无 trigger 行 →
+/// {acked:0} 幂等 no-op；未知 id → 工具错（memory_deprecate 既有口径——
 /// not found invalid_params，非静默 0：幂等只对「行在场」成立）。
 #[tokio::test]
-async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
+async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     use rmcp::ServiceExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -3587,8 +3618,8 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     });
     let client = ().serve(cli_tx).await.unwrap();
 
-    // ④ mem_get：两读键呈现（归一 trigger_at + 落账 fired_at）
-    let (is_err, text) = wire_text(&client, "mem_get", serde_json::json!({"id": m.id})).await;
+    // ④ memory_get：两读键呈现（归一 trigger_at + 落账 fired_at）
+    let (is_err, text) = wire_text(&client, "memory_get", serde_json::json!({"id": m.id})).await;
     assert!(!is_err, "{text}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
@@ -3600,9 +3631,9 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
         "fire 后 fired_at 读键在场: {v}"
     );
 
-    // ② mem_ack → {acked:1} + 双字段归零（行保留可检索）
-    let (is_err, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": m.id})).await;
-    assert!(!is_err, "mem_ack 不应报错: {text}");
+    // ② reminder_ack → {acked:1} + 双字段归零（行保留可检索）
+    let (is_err, text) = wire_text(&client, "reminder_ack", serde_json::json!({"id": m.id})).await;
+    assert!(!is_err, "reminder_ack 不应报错: {text}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["acked"], 1, "归零一行: {v}");
     let row = lt.get(&m.id).await.unwrap().unwrap();
@@ -3622,7 +3653,7 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     assert_eq!(acks[0].actor, "agent", "无身份 wire 面 actor 缺省 agent");
 
     // 幂等：重复 ack → {acked:0}（不再落事件）
-    let (_, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": m.id})).await;
+    let (_, text) = wire_text(&client, "reminder_ack", serde_json::json!({"id": m.id})).await;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["acked"], 0, "重复 ack 幂等 0: {v}");
     let acks = lt
@@ -3632,8 +3663,8 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
         .unwrap();
     assert_eq!(acks.len(), 1, "no-op 不再落 memory.ack 事件");
 
-    // 归零后 mem_get：两键同时缺席（普通记忆化读面）
-    let (_, text) = wire_text(&client, "mem_get", serde_json::json!({"id": m.id})).await;
+    // 归零后 memory_get：两键同时缺席（普通记忆化读面）
+    let (_, text) = wire_text(&client, "memory_get", serde_json::json!({"id": m.id})).await;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(
         v.get("trigger_at").is_none() && v.get("fired_at").is_none(),
@@ -3643,7 +3674,7 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     // 无 trigger 行（行在场）→ {acked:0}（幂等 no-op 对行在场成立）
     let (is_err, text) = wire_text(
         &client,
-        "mem_add",
+        "memory_add",
         serde_json::json!({"type": "episodic", "body": "普通记忆无触发键的正文"}),
     )
     .await;
@@ -3652,14 +3683,18 @@ async fn m96_mem_ack_wire_reset_idempotent_unknown_and_dto_keys() {
         .as_str()
         .unwrap()
         .to_string();
-    let (_, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": plain_id})).await;
+    let (_, text) = wire_text(&client, "reminder_ack", serde_json::json!({"id": plain_id})).await;
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["acked"], 0, "无 trigger 行 no-op 0: {v}");
 
-    // 未知 id → 工具错（mem_deprecate 同款 not found 口径，不静默 0）
-    let (is_err, text) = wire_text(&client, "mem_ack", serde_json::json!({"id": "01NOPE"})).await;
+    // 未知 id → 工具错（memory_deprecate 同款 not found 口径，不静默 0）
+    let (is_err, text) =
+        wire_text(&client, "reminder_ack", serde_json::json!({"id": "01NOPE"})).await;
     assert!(is_err, "未知 id 须报错（幂等只对行在场成立）: {text}");
-    assert!(text.contains("not found"), "口径对齐 mem_deprecate: {text}");
+    assert!(
+        text.contains("not found"),
+        "口径对齐 memory_deprecate: {text}"
+    );
 
     client.cancel().await.unwrap();
     srv.await.unwrap().unwrap();
@@ -3783,4 +3818,146 @@ async fn list_due_window_scope_ack_semantics() {
         vec![w1.id.clone(), w2.id.clone(), other.id.clone()],
         "None = 全库（升序：w1→w2→other）"
     );
+}
+
+// ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——direct 形态全矩阵 ----
+
+/// 11 工具 × direct 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 无『未实现』bail」的 direct 半边；rest 半边 = tests/rest.rs
+/// `tools_coverage_rest`）。断言两层：tools/list 注册面 11 工具零缺
+/// （经 DirectBackend 面）+ 逐工具**最小入参**真调用全部非 bail——
+/// 「未实现」bail 在调用面炸为协议 Err 或 is_error（wire_text 两径归一），
+/// 任一工具未实现或不可分发即红。与上方逐工具行为断言互补（本测试 =
+/// 系统性覆盖断言，不是行为断言）；新增工具时扩展矩阵（docs/api.md
+/// §3.2 检查单第 2 步；trait 零缺省实现〔检查单第 3 步〕在编译期承担
+/// 另一半）。
+#[tokio::test]
+async fn tools_coverage_direct() {
+    use rmcp::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 播种（各工具最小入参可成功的行面）：edit 与 deprecate 各占一目标
+    // 行（M51 单开互斥——同目标已有 pending 提案即 Invalid，两工具须
+    // 不同目标）；skill_read 需一条 active procedural；feedback/
+    // reminder_ack 用 edit 目标行（无 trigger 行 → 幂等 acked 0）。
+    let seed = |type_: MemoryType, title: &str, body: &str| NewMemory {
+        type_,
+        scope: "personal:default".into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+    };
+    let edit_target = lt
+        .add(seed(
+            MemoryType::Episodic,
+            "覆盖矩阵编辑目标",
+            "覆盖矩阵编辑目标的正文档言。",
+        ))
+        .await
+        .unwrap();
+    let dep_target = lt
+        .add(seed(
+            MemoryType::Episodic,
+            "覆盖矩阵废弃目标",
+            "覆盖矩阵废弃目标的正文档言。",
+        ))
+        .await
+        .unwrap();
+    let skill_row = lt
+        .add(seed(
+            MemoryType::Procedural,
+            "覆盖矩阵流程",
+            "覆盖矩阵流程的十字符以上正文档言。",
+        ))
+        .await
+        .unwrap();
+    let (edit_id, dep_id, skill_name) = (
+        edit_target.id.as_str(),
+        dep_target.id.as_str(),
+        format!("lingtai-{}", skill_row.id),
+    );
+
+    let ms = MemServer::new(
+        Arc::new(DirectBackend::with_defaults(lt)),
+        "personal:default",
+    );
+    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+
+    // 1) 注册面：tools/list 全量（11 名 ASCII 升序硬锁——smoke_stdio 同款
+    //    断言形态，经 DirectBackend 面锁「router 注册零缺」）
+    let tools = client.list_tools(Default::default()).await.unwrap();
+    let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(tools.tools.len(), 11, "十一件套注册面零缺：{names:?}");
+    assert_eq!(
+        names,
+        vec![
+            "memory_add",
+            "memory_deprecate",
+            "memory_edit",
+            "memory_feedback",
+            "memory_get",
+            "memory_search",
+            "reminder_ack",
+            "session_capture",
+            "skill_list",
+            "skill_read",
+            "source_view"
+        ]
+    );
+
+    // 2) 分发面：逐工具最小入参真调用（search 的 query / add 的
+    // type+body / get·edit·deprecate·feedback·ack 的目标行 id 等）——
+    // 全部非 bail。工具清单与注册面同基数（新工具两处同步扩）。
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("memory_search", serde_json::json!({"query": "覆盖矩阵"})),
+        ("memory_get", serde_json::json!({"id": edit_id})),
+        (
+            "memory_add",
+            serde_json::json!({"type": "episodic", "body": "覆盖矩阵新增记忆的正文档言。"}),
+        ),
+        (
+            "memory_edit",
+            serde_json::json!({"id": edit_id, "body": "覆盖矩阵提案修正的正文档言。"}),
+        ),
+        (
+            "memory_deprecate",
+            serde_json::json!({"id": dep_id, "reason": "覆盖矩阵废弃理由"}),
+        ),
+        (
+            "memory_feedback",
+            serde_json::json!({"memory_id": edit_id, "signal": "adopted"}),
+        ),
+        (
+            "session_capture",
+            serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
+        ),
+        ("source_view", serde_json::json!({"id": edit_id})),
+        ("skill_list", serde_json::json!({})),
+        ("skill_read", serde_json::json!({"name": skill_name})),
+        ("reminder_ack", serde_json::json!({"id": edit_id})),
+    ];
+    assert_eq!(cases.len(), 11, "矩阵与注册面同基数：{cases:?}");
+    for (tool, args) in &cases {
+        let (is_err, text) = wire_text(&client, tool, args.clone()).await;
+        assert!(
+            !is_err,
+            "{tool} direct 形态须真实可调用（『未实现』bail / 协议错即矩阵缺口）: {text}"
+        );
+    }
+
+    client.cancel().await.unwrap();
+    srv.await.unwrap().unwrap();
 }

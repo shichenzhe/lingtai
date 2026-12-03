@@ -602,7 +602,7 @@ const CLAMP_KW: &str = "m76clamp";
 /// users 表建普通用户（超管 POST /api/users——生产同一条链路）→ 用户
 /// token 设 cookie authorize → JWT super=false → 该 JWT 直连 `/mcp`
 /// （R-M76-4：M9-T4 门退役——普通用户从 403 变可用被工具层钳制）：
-/// initialize 非 403（MCP 协议响应）；同 JWT `mem_search`（JSON-RPC
+/// initialize 非 403（MCP 协议响应）；同 JWT `memory_search`（JSON-RPC
 /// tools/call）scope 缺省 → 命中恒 personal:bob 库（预播种本人+他人
 /// 记忆，断言只回本人）；scope=team:x → JSON-RPC error invalid_params
 /// 文案含「身份钳制」；同 JWT GET /api/memories 200（REST ACL 完整
@@ -659,13 +659,13 @@ async fn full_flow_normal_user_mcp_clamped() {
         "resource 缺省 aud = lingtai-mcp"
     );
 
-    // 预播种：超管静态 token 经 MCP mem_add 落 bob 本人库 + carol 他人库
+    // 预播种：超管静态 token 经 MCP memory_add 落 bob 本人库 + carol 他人库
     // 各一（两正文同含 CLAMP_KW——查询双命中，钳制只回本人）
     for scope in ["personal:bob", "personal:carol"] {
         let body = mcp_tools_call_auth(
             &fxt.app,
             &format!("Bearer {ADMIN_TOKEN}"),
-            "mem_add",
+            "memory_add",
             serde_json::json!({
                 "type": "episodic", "scope": scope,
                 "body": format!("{CLAMP_KW} {scope} 播种样本正文")
@@ -684,19 +684,19 @@ async fn full_flow_normal_user_mcp_clamped() {
         "普通用户 JWT 应得 MCP 协议响应（M9-T4 门退役，非 403）"
     );
 
-    // 同 JWT mem_search scope 缺省 → 钳制回填 personal:bob：双命中查询
+    // 同 JWT memory_search scope 缺省 → 钳制回填 personal:bob：双命中查询
     // 只回本人库一行
     let body = mcp_tools_call_auth(
         &fxt.app,
         &format!("Bearer {jwt}"),
-        "mem_search",
+        "memory_search",
         serde_json::json!({ "query": CLAMP_KW }),
     )
     .await;
     let hits = tool_payload(&sse_rpc_json(&body))["hits"]
         .as_array()
         .cloned()
-        .expect("mem_search 应有 hits");
+        .expect("memory_search 应有 hits");
     assert_eq!(
         hits.len(),
         1,
@@ -704,12 +704,12 @@ async fn full_flow_normal_user_mcp_clamped() {
     );
     assert_eq!(hits[0]["scope"], serde_json::json!("personal:bob"));
 
-    // 同 JWT mem_search scope=team:x → invalid_params「身份钳制」（显式
+    // 同 JWT memory_search scope=team:x → invalid_params「身份钳制」（显式
     // 越界不静默改写——R-M76-3 文案锚）
     let body = mcp_tools_call_auth(
         &fxt.app,
         &format!("Bearer {jwt}"),
-        "mem_search",
+        "memory_search",
         serde_json::json!({ "query": CLAMP_KW, "scope": "team:x" }),
     )
     .await;

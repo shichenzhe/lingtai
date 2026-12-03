@@ -66,7 +66,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 M92 skill 目录段）之后追加 **M96 到期提醒段**——有到期事项才输出（`lingtai index --due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `mem_get` 取全文、处理完调 `mem_ack` 摘除。
+- **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 M92 skill 目录段）之后追加 **M96 到期提醒段**——有到期事项才输出（`lingtai index --due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
 - **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
 - **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。Claude Code PreCompact 契约：不支持 `additionalContext`，`{` 开头输出会被 JSON 解析且无回退——故恒明文；官方每 hook 注入上限 **10000 字符**（超限保留前 10k + 追加官方截断标记）。脚本自截断 120 行 / 9500 字符（留官方计法余量）。lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 
@@ -79,15 +79,15 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 并入项目 `CLAUDE.md` 的 Agent 使用规范（按文件现行内容）：
 
-- **会话启动检索**：直接 `mem_search` 全类型混合检索，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与。需要过程细节/出处时用 `mem_source` 顺指针下钻：semantic 的 `lt:e:` 条目通向情景原件（可再下钻），episodic 的 `lt:t:` 条目通向 transcript 原文。
-- 涉及既往工作/偏好/教训的问题，先 `mem_search` 检索再回答。用户说「记住这条 / 以后都这样」时调 `mem_add`——type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic。
-- 用户交代**将来要做的事**（约定/计划/待办——「周五和小王复盘」）时，调 `mem_add` 携带可选 `trigger_at` 键保存（RFC3339 绝对时间；服务端归一）。到期提醒随后出现在会话启动注入的【LingTai 到期提醒】段；详情用 `mem_get` 取全文，处理完调 `mem_ack(id)` 摘除提醒（记忆行本体保留——幂等，重复 ack 安全）。
-- 发现既有记忆有误/过时，不要在其上堆积相矛盾的 `mem_add`——改为提案修正：
-  - `mem_edit(id, ...)`：body/title/tags/confidence 至少一项；未传字段继承目标现值。
-  - `mem_deprecate(id, reason)`：reason 必填。
-  - 两者只创建 **pending 提案**——提案过门禁靠人审，人工批准前记忆不被改动（批准走既有审核面；deprecate 批准后记忆置 conflict——退出检索但可溯源）。提案进度用 `mem_get` 回查提案行，目标原件经 `mem_source` 顺 `lt:edit:` / `lt:deprecate:` 指针回溯。
-- 检索命中的记忆在任务中实际被采纳（用到/采信）或判定无用/有误时，随手调 `mem_feedback(memory_id, signal, query?)` 上报——`signal` 二元：`"adopted"`（命中被采纳）/ `"rejected"`（无用或不对）。判断即报、无需攒批，`query` 尽量带原查询（供检索质量分析）。
-- 新会话注入的【LingTai 记忆索引】只是目录，细节用 `mem_get` 深读。上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `mem_search` 找回而非臆造。
+- **会话启动检索**：直接 `memory_search` 全类型混合检索，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与。需要过程细节/出处时用 `source_view` 顺指针下钻：semantic 的 `lt:e:` 条目通向情景原件（可再下钻），episodic 的 `lt:t:` 条目通向 transcript 原文。
+- 涉及既往工作/偏好/教训的问题，先 `memory_search` 检索再回答。用户说「记住这条 / 以后都这样」时调 `memory_add`——type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic。
+- 用户交代**将来要做的事**（约定/计划/待办——「周五和小王复盘」）时，调 `memory_add` 携带可选 `trigger_at` 键保存（RFC3339 绝对时间；服务端归一）。到期提醒随后出现在会话启动注入的【LingTai 到期提醒】段；详情用 `memory_get` 取全文，处理完调 `reminder_ack(id)` 摘除提醒（记忆行本体保留——幂等，重复 ack 安全）。
+- 发现既有记忆有误/过时，不要在其上堆积相矛盾的 `memory_add`——改为提案修正：
+  - `memory_edit(id, ...)`：body/title/tags/confidence 至少一项；未传字段继承目标现值。
+  - `memory_deprecate(id, reason)`：reason 必填。
+  - 两者只创建 **pending 提案**——提案过门禁靠人审，人工批准前记忆不被改动（批准走既有审核面；deprecate 批准后记忆置 conflict——退出检索但可溯源）。提案进度用 `memory_get` 回查提案行，目标原件经 `source_view` 顺 `lt:edit:` / `lt:deprecate:` 指针回溯。
+- 检索命中的记忆在任务中实际被采纳（用到/采信）或判定无用/有误时，随手调 `memory_feedback(memory_id, signal, query?)` 上报——`signal` 二元：`"adopted"`（命中被采纳）/ `"rejected"`（无用或不对）。判断即报、无需攒批，`query` 尽量带原查询（供检索质量分析）。
+- 新会话注入的【LingTai 记忆索引】只是目录，细节用 `memory_get` 深读。上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `memory_search` 找回而非臆造。
 - 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL），回退到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
 
 ### 3.4 skill 分发（`lingtai gen --target skill-md`）
@@ -206,7 +206,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 ### 7.2 source 键与幂等
 
-逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义，不走 REST save / mem_add 的 pending 通道；confidence 0.6）。source 键 `import:<fmt>:<rel>#<n>` 每条唯一：`#<n>` 为文件内拆条序号（整文件条 `#0`），`rel` 为相对 `--path` 根的路径（分隔符统一 `/`）。
+逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义，不走 REST save / memory_add 的 pending 通道；confidence 0.6）。source 键 `import:<fmt>:<rel>#<n>` 每条唯一：`#<n>` 为文件内拆条序号（整文件条 `#0`），`rel` 为相对 `--path` 根的路径（分隔符统一 `/`）。
 
 - **幂等**：同根重跑——body 全同逐条计 `unchanged`（客户端内容比对守门零请求发出）、body 有变走服务端 update 分支（计 `updated`）；报告逐跑汇总 imported / updated / unchanged / skipped。
 - `import:` 前缀刻意非 `lt:` 指针——`memories_by_source_prefix("import:")` 即批量认领口（下线/清理面）。

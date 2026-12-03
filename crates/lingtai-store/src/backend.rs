@@ -1818,18 +1818,18 @@ pub trait StoreBackend: Send + Sync {
     /// 通道（`r` 为 `Ok(hits)` / `Err`——SQL 失败原样上抛不吞错）；
     /// `None` = 无内置通道，门面回落本地 tantivy
     /// [`crate::index::TranscriptIndexer::search`]（sqlite 全链路 / PG
-    /// tantivy 逃生舱——默认实现；PG pg_search 模式覆写为段表全文检索）。
+    /// tantivy 逃生舱——两实现显式 `None` 覆盖；PG pg_search 模式为段表
+    /// 全文检索）。批 11 起 trait 方法零缺省实现（spec §5.2——编译期
+    /// 强制逐实现覆盖，不留「忘覆盖而静默回落」窗口）。
     /// 守卫（`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）
     /// 与 [`crate::index::TranscriptIndexer::indexable`] 同一语义；空查询
     /// token / 零窗 → `Some(空)`（0 命中，与 memories 通道同口径）。
     async fn transcript_bm25_native(
         &self,
-        _q: &str,
-        _owner: &str,
-        _limit: usize,
-    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
-        None
-    }
+        q: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>>;
 
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
@@ -2403,17 +2403,17 @@ pub trait StoreBackend: Send + Sync {
 
     /// 快照产物文件后缀（含点）：门面
     /// [`crate::Lingtai::snapshot`] 的命名与备份 prune 的过滤按后端取
-    /// （sqlite `.db`、pg 的 pg_dump 自定义格式 `.dump`）。同步默认方法，
-    /// 后端按自身快照产物形态覆盖。
-    fn snapshot_suffix(&self) -> &'static str {
-        ".db"
-    }
+    /// （sqlite `.db`、pg 的 pg_dump 自定义格式 `.dump`）。批 11 起无
+    /// 缺省实现（spec §5.2——后端按自身快照产物形态显式覆盖）。
+    fn snapshot_suffix(&self) -> &'static str;
 
     /// 存储后端标识：serve 的 `/api/*` 只读响应头
     /// `x-lingtai-storage` 取此值（`"sqlite"` | `"postgres"`），doctor
-    /// 后端探测显示同源。**无默认实现**：新增后端漏报
-    /// 在编译期即失败，不再有"忘覆盖而静默报 sqlite"的窗口（与
-    /// [`StoreBackend::snapshot_suffix`] 的默认方法先例有意相左）。
+    /// 后端探测显示同源。**无缺省实现**：新增后端漏报
+    /// 在编译期即失败，不再有"忘覆盖而静默报 sqlite"的窗口（批 11 起
+    /// [`StoreBackend`] 全 trait 零缺省实现——spec §5.2，原
+    /// [`StoreBackend::snapshot_suffix`]/[`StoreBackend::bm25_search`]
+    /// 的默认方法先例已一并清退）。
     fn backend_name(&self) -> &'static str;
 
     /// BM25 通道能力探询：本后端是否提供**引擎内置**
@@ -2430,8 +2430,9 @@ pub trait StoreBackend: Send + Sync {
     /// `Some(hits)` = 本后端承担 BM25 通道（hits 已按 `(score DESC,
     /// id ASC)` 确定性排序，score 为引擎 BM25 分——rank 由调用侧按序
     /// 赋予）；`Ok(None)` = 无内置通道，门面回落本地 tantivy
-    /// [`crate::index::Indexer::search`]（默认实现；sqlite 全链路 / PG
-    /// tantivy 逃生舱——既有语义逐字节保持）。空 token 数组 →
+    /// [`crate::index::Indexer::search`]（sqlite 全链路 / PG tantivy
+    /// 逃生舱——两实现显式 `Ok(None)` 覆盖，既有语义逐字节保持；批 11
+    /// 起 trait 方法零缺省实现，spec §5.2）。空 token 数组 →
     /// `Some(vec![])`（0 命中，与 tantivy 空查询语义对齐）。
     ///
     /// 签名注记：任务 brief 给出的裸 `Option<Vec<SearchHit>>` 收口为
@@ -2440,12 +2441,10 @@ pub trait StoreBackend: Send + Sync {
     /// 详见任务报告的自审发现）。
     async fn bm25_search(
         &self,
-        _query_tokens: &[String],
-        _filter: &MemFilter,
-        _cap: usize,
-    ) -> anyhow::Result<Option<Vec<SearchHit>>> {
-        Ok(None)
-    }
+        query_tokens: &[String],
+        filter: &MemFilter,
+        cap: usize,
+    ) -> anyhow::Result<Option<Vec<SearchHit>>>;
 }
 
 #[cfg(test)]
@@ -3107,7 +3106,7 @@ pub struct SearchHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<HitExplain>,
     /// 溯源指针列表（结论级引用）：命中记忆 `memories.sources`
-    /// 的直投——消费方免二次 `mem_source`/逐 id get。空 = 行无指针或
+    /// 的直投——消费方免二次 `source_view`/逐 id get。空 = 行无指针或
     /// 回填降级（键不出现，wire additive 零漂移）。REST/MCP 消费面仍回
     /// MemoryDto（sources 早在），本字段服务直接消费 SearchHit 的面。
     /// 两回填点（门面 [`crate::Lingtai`] 检索路收口）：融合路组装自候选

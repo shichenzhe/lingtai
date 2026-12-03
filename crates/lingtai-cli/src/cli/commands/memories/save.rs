@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use lingtai_mcp::{AddMemoryRequest, MemoryBackend};
+use lingtai_mcp::{MemoryAddRequest, MemoryBackend};
 
 use super::backend;
 
@@ -17,7 +17,7 @@ pub fn execute(
     settings_path: Option<&Path>,
 ) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
-    let dto = rt.block_on(backend(settings_path)?.add(AddMemoryRequest {
+    let dto = rt.block_on(backend(settings_path)?.add(MemoryAddRequest {
         type_: r#type.unwrap_or_else(|| "episodic".into()),
         body: text,
         title,

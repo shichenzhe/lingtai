@@ -204,7 +204,7 @@ keep = 24
 #                           # 保持）；具名 owner 恒落 personal:<owner>，
 #                           # 不受此键影响；缺省 "default"。
 #                           # M41 起 serve 侧缺省写点同源消费本键：/mcp 直连
-#                           # mem_add 与 REST /api/memories 无 scope 的回填
+#                           # memory_add 与 REST /api/memories 无 scope 的回填
 #                           # 落 personal:<default_user>（缺省不变；REST 面
 #                           # 仅**无鉴权部署**成立——单 token 态
 #                           # AuthContext{user:"default"} 的 personal_default()
@@ -319,14 +319,14 @@ keep = 24
 # 零漂移）；配置后命中列表的**新写入**落 pending 进人工审核（防投毒的
 # 轻量实现）。前缀语义与检索 scope 尾星一致（team:* 命中 team:eng）；
 # 功能落点 = watch push（upsert-by-source 新 source，唯一直落 active 的
-# 写入面）；REST save / MCP mem_add 恒 pending（M1 审核队列语义）；
+# 写入面）；REST save / MCP memory_add 恒 pending（M1 审核队列语义）；
 # PATCH 等编辑既有不设门；超管同受门。详见 README「安全」节的写入门禁
 # 小节。
 # [governance]
 # require_approval = ["team:*"]
 #
 # 用户写入面自动审（缺省关 = 恒 pending 零漂移）：auto_approve_min_confidence
-# 是主开关——REST save / MCP mem_add 落 pending 后 confidence ≥ 阈值自动批
+# 是主开关——REST save / MCP memory_add 落 pending 后 confidence ≥ 阈值自动批
 # active（版本链可回滚 + memories.approved 审计 reason=auto:confidence≥x）；
 # procedural 类恒豁免（SKILL.md 投影直达执行面）。auto_approve_conflict_floor
 # 为可选矛盾预检（同 scope BM25 top-1 ≥ floor → 留人审；分数未归一，校准走
@@ -409,7 +409,7 @@ keep = 24
 # transcripts 段检索通道（M91，spec 2026-11-29——transcripts 一等检索面；
 # 冻结契约：本文件零生效键，只注释示例）：原始会话段（-wNNN）自成
 # BM25+向量混合通道（R-M91-1：通道内独立融合，不与 memory 通道跨层
-# RRF）；开启后 REST /api/search 与 MCP mem_search 的 transcript_hits
+# RRF）；开启后 REST /api/search 与 MCP memory_search 的 transcript_hits
 # 包络面（T4）消费——命中按 token 预算尾裁呈现。
 # transcript_enabled = false      # 总开关：缺省 false = 通道整体关闭
 #                                 #   （transcript_search 恒空——既有检索

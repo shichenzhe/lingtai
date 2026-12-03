@@ -55,6 +55,6 @@ serde_yaml = "0.9"
 form_urlencoded = "1.2"
 sha2.workspace = true
 # M42 Task 1：run() 接线行为级锚——真起服（tokio::spawn run + 轮询
-# /api/index）后 /mcp 三步会话打 mem_capture/mem_add 的 HTTP 客户端
+# /api/index）后 /mcp 三步会话打 session_capture/memory_add 的 HTTP 客户端
 # （local.rs 同款流；仅测试消费）
 reqwest.workspace = true

@@ -5,7 +5,7 @@
 //! - upsert-by-source（watch push 的服务端落点）：命中 → pending（响应
 //!   如实反映）、未命中 → active（现状保持）；update 分支（编辑既有）
 //!   不设门；
-//! - REST save / MCP mem_add：恒 pending（M1 起审核队列现状——门禁对
+//! - REST save / MCP memory_add：恒 pending（M1 起审核队列现状——门禁对
 //!   这两面天然满足，零行为变化，测试锁定不变量）；
 //! - 超管同受门（治理开关不分身份）；
 //! - PATCH 编辑既有不设门；
@@ -23,7 +23,7 @@ use axum::extract::Request;
 use axum::http::header;
 use lingtai_core::Lingtai;
 use lingtai_core::model::MemoryStatus;
-use lingtai_mcp::{AddMemoryRequest, DirectBackend, MemServer};
+use lingtai_mcp::{DirectBackend, MemServer, MemoryAddRequest};
 use lingtai_serve::auth::AuthIdentities;
 use lingtai_serve::governance::{GovernanceCfg, GovernanceGate};
 use lingtai_serve::{AppState, build_router, build_router_with_identities};
@@ -208,11 +208,11 @@ async fn upsert_update_branch_not_gated() {
     assert_eq!(status_of(&state.lt, &seeded.id).await, MemoryStatus::Active);
 }
 
-// ---- REST save / MCP mem_add：恒 pending（M1 审核队列现状，门禁天然满足）----
+// ---- REST save / MCP memory_add：恒 pending（M1 审核队列现状，门禁天然满足）----
 
-/// REST save（POST /api/memories）与 MCP mem_add（DirectBackend，/mcp 面
+/// REST save（POST /api/memories）与 MCP memory_add（DirectBackend，/mcp 面
 /// 与网关 REST 面同经此处）命中门禁 scope → pending；未命中 → 同样
-/// pending（M1 起现状——mem_add 恒进审核队列，早于本门禁；本测试锁定
+/// pending（M1 起现状——memory_add 恒进审核队列，早于本门禁；本测试锁定
 /// 该不变量而非新行为）。
 #[tokio::test]
 async fn rest_save_and_mcp_add_land_pending_under_gate() {
@@ -233,11 +233,11 @@ async fn rest_save_and_mcp_add_land_pending_under_gate() {
     let id = v["id"].as_str().unwrap().to_string();
     assert_eq!(status_of(&state.lt, &id).await, MemoryStatus::Pending);
 
-    // MCP mem_add 面（DirectBackend.add —— /mcp 挂载与网关的同一落点）
+    // MCP memory_add 面（DirectBackend.add —— /mcp 挂载与网关的同一落点）
     let dto = state
         .mcp
         .backend
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "feedback".into(),
             body: "回答一律附迁移步骤。".into(),
             title: None,
@@ -250,7 +250,7 @@ async fn rest_save_and_mcp_add_land_pending_under_gate() {
         })
         .await
         .unwrap();
-    assert_eq!(dto.status, "pending", "MCP mem_add 命中门：{dto:?}");
+    assert_eq!(dto.status, "pending", "MCP memory_add 命中门：{dto:?}");
     assert_eq!(status_of(&state.lt, &dto.id).await, MemoryStatus::Pending);
 }
 

@@ -6,7 +6,7 @@
 //! BM25，wire 不变）、`add` 成功后内联 await 嵌入（M2-9 R-M2-7：嵌入失败
 //! 仅 warn，绝不阻断）。
 //!
-//! M31 起（spec §A4-2）：`source`（mem_source）进程内回溯——记忆行经
+//! M31 起（spec §A4-2）：`source`（source_view）进程内回溯——记忆行经
 //! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
 //! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
 //! 必须自带）。M34 起扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
@@ -30,8 +30,8 @@ use lingtai_core::model::{
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 
 use crate::{
-    AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
-    MemoryDto, MemorySourceResponse, NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry,
+    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
     memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
@@ -46,10 +46,10 @@ use crate::{
 pub struct DirectBackend {
     /// core 门面（集成测试读 `b.lt.store` 直查底账——保持公开）。
     pub lt: Arc<Lingtai>,
-    /// `mem_add` 未传 scope 时的回填缺省（serve 侧经 `dream_default_scope`
+    /// `memory_add` 未传 scope 时的回填缺省（serve 侧经 `dream_default_scope`
     /// 同源注入）。
     default_scope: String,
-    /// direct 面操作者身份（M41 Task 3，R-M41-3）：`mem_capture` 的
+    /// direct 面操作者身份（M41 Task 3，R-M41-3）：`session_capture` 的
     /// transcript **owner 位**——配置声明的 trusted-operator（部署声明的
     /// 操作者，非 HTTP 身份传播；该面工具调用不携带 AuthContext 的现状
     /// 不变）。缺省 `"default"` 现状零漂移（M18 起恒 `"default"`）；serve
@@ -87,7 +87,7 @@ impl DirectBackend {
         Self::new(lt, "personal:default", "default", None)
     }
 
-    /// owner 自查门（R-M51-7，镜像 mem_source T2 门）：personal:* 目标
+    /// owner 自查门（R-M51-7，镜像 source_view T2 门）：personal:* 目标
     /// owner 段须等于 effective owner——M78（R-M78-2）起 `identity_owner`
     /// 在场时身份优先（非超管会话身份，工具层经 `*_as` 覆写传递——
     /// effective_owner = `identity_owner.unwrap_or(self.owner)`，F-1 缺口
@@ -135,7 +135,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
     }
 }
 
-/// `mem_capture` kind="transcript" 时的 payload 形状；缺字段在反序列化处报 Invalid。
+/// `session_capture` kind="transcript" 时的 payload 形状；缺字段在反序列化处报 Invalid。
 #[derive(Debug, serde::Deserialize)]
 struct TranscriptPayload {
     machine: String,
@@ -161,7 +161,7 @@ struct TranscriptPayload {
     /// 不可信会话（粘贴的网文/他源材料）——行照常落库（`lt:t:` 溯源与
     /// 读面不受影响），encode 门下推排除（不进提炼——污染隔离在源头）。
     /// 缺键 = false（既有调用面 wire 形状与行为零漂移）。REST `/api/capture`
-    /// 与 MCP mem_capture 共经本 payload 形状（payload 本就是自由 JSON，
+    /// 与 MCP session_capture 共经本 payload 形状（payload 本就是自由 JSON，
     /// 可选键 additive——MCP 工具签名零触碰）。
     #[serde(default)]
     untrusted: bool,
@@ -169,7 +169,7 @@ struct TranscriptPayload {
 
 /// capture 本体（M9-T3 起 actor 参数化）：REST `/api/capture`（有身份模式
 /// 记 `human:<user>`，无鉴权态沿用 "agent"）与 [`DirectBackend::capture`]
-/// （MCP mem_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
+/// （MCP session_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
 ///
 /// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
 ///   content，按 (owner, machine, session_id) upsert（M2-2 服务端去重，
@@ -188,7 +188,12 @@ struct TranscriptPayload {
 ///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
 ///   天然忽略（客户端不可声明租户）；
 /// - 其余 kind → 落 events，actor 取入参。
-pub async fn capture_event(lt: &Lingtai, ev: CaptureEvent, actor: &str, owner: &str) -> Result<()> {
+pub async fn capture_event(
+    lt: &Lingtai,
+    ev: SessionCaptureEvent,
+    actor: &str,
+    owner: &str,
+) -> Result<()> {
     if ev.kind == "transcript" {
         let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
             CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
@@ -227,7 +232,7 @@ impl MemoryBackend for DirectBackend {
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> Result<MemSearchResponse> {
+    ) -> Result<MemorySearchResponse> {
         // M91 T4：DRY 委托 [`Self::search_as`] 的 None 形态（配置 owner
         // 现状语义单点收口在 search_as 覆写，两法不异化——
         // propose_edit → propose_edit_as 同款先例）
@@ -238,7 +243,7 @@ impl MemoryBackend for DirectBackend {
     /// transcripts（transcript_search）两独立上下文块。**单次 LLM 改写
     /// 双消费**（控制器裁定「双改写调用收口」）：
     /// [`Lingtai::hybrid_search_outcome`] 带外产出改写产物，喂
-    /// transcript 通道的 `pre_rewrite`——同一次 mem_search 不出现第二次
+    /// transcript 通道的 `pre_rewrite`——同一次 memory_search 不出现第二次
     /// rewrite LLM 调用。`owner` = transcript 通道检索锚（`Some(会话
     /// 用户名)` 工具层身份钳制产物 / `None` 配置 trusted-operator）；
     /// top_k 取门面独立槽（`transcript_top_k`，不与 memories 的 20 共享
@@ -249,7 +254,7 @@ impl MemoryBackend for DirectBackend {
         type_: Option<String>,
         scope: Option<String>,
         owner: Option<&str>,
-    ) -> Result<MemSearchResponse> {
+    ) -> Result<MemorySearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
         // M62（R-M62-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
@@ -258,18 +263,18 @@ impl MemoryBackend for DirectBackend {
             type_: type_.map(|t| vec![t]),
             status: None,
             scope: scope.clone().map(|s| vec![s]),
-            // M86 A7：MCP wire 冻结——mem_search 不加 not 参数（REST-only，
+            // M86 A7：MCP wire 冻结——memory_search 不加 not 参数（REST-only，
             // 沿 explain/since 先例），恒 None
             not_type: None,
             not_scope: None,
             // MCP wire 冻结（M13，沿 explain 的 REST-only 先例）：
-            // mem_search 不加时间参数，恒 None
+            // memory_search 不加时间参数，恒 None
             time: None,
             // M85（R-M85-2）：TTL 过期行检索面缺省隐身（false——与 REST
             // /api/search 缺省同口径；wire 不加开关键，治理面走 REST）
             include_expired: false,
         };
-        // M2-9：mem_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
+        // M2-9：memory_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。
         // M91 T4：取数口换 [`Lingtai::hybrid_search_outcome`]——同管线
         // 同行为（view=None / explain=false），仅多带出改写产物供双通道
@@ -347,8 +352,8 @@ impl MemoryBackend for DirectBackend {
             }
         };
         // 空 → None（M47 T3 review Med）：键缺席实例与 outputSchema 的
-        // 非 required 声明一致（Option 形态，见 MemSearchResponse 注）
-        Ok(MemSearchResponse {
+        // 非 required 声明一致（Option 形态，见 MemorySearchResponse 注）
+        Ok(MemorySearchResponse {
             hits: out,
             graph_hits: (!graph_hits.is_empty()).then_some(graph_hits),
             transcript_hits: (!transcript_hits.is_empty()).then_some(transcript_hits),
@@ -362,7 +367,7 @@ impl MemoryBackend for DirectBackend {
 
     /// M92：与 serve REST 列表端点同口径（`list_memories_ranged` 全参
     /// 形态，view/range 恒 None——direct 面可见性由工具层 M76 钳制承担，
-    /// 与 mem_search 自由路径一致）；exclude_expired=true：skill 语义 =
+    /// 与 memory_search 自由路径一致）；exclude_expired=true：skill 语义 =
     /// 可用能力，TTL 过期即不可用（与目录面缺省隐身互为镜像）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
         let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
@@ -405,7 +410,7 @@ impl MemoryBackend for DirectBackend {
         Ok(mems.iter().map(to_dto).collect())
     }
 
-    async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
+    async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {
         // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一
         // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
@@ -429,7 +434,7 @@ impl MemoryBackend for DirectBackend {
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending
         // +added 介入事件）；None = add 直通零漂移。
         let m = self.lt.add_reviewed(new, self.auto_review.as_ref()).await?;
-        // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP mem_add
+        // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP memory_add
         // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
         // （缺向量行由 `lingtai embed` backfill 补齐）。
         if let Err(e) = self.lt.embed_memory(&m.id).await {
@@ -439,8 +444,8 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    async fn capture(&self, ev: CaptureEvent) -> Result<()> {
-        // MCP mem_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状，
+    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
+        // MCP session_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状，
         // owner 与 actor 正交）；owner 取构造身份（M41 Task 3：缺省
         // "default" 零漂移——serve 侧接 [dream] default_user，配置声明式
         // trusted-operator，跨租户对称性恢复；鉴权门在 HTTP 层、身份不进
@@ -455,7 +460,7 @@ impl MemoryBackend for DirectBackend {
     /// `TranscriptPayload` 天然忽略〕；审计记原值递延 R-M76-7，本线只
     /// 钳制不审计）；`None`/超管 → 配置 owner 现状零漂移。actor 位不动
     /// （恒 "agent"，owner 与 actor 正交——R-M18-1）。
-    async fn capture_with_owner(&self, ev: CaptureEvent, owner: Option<&str>) -> Result<()> {
+    async fn capture_with_owner(&self, ev: SessionCaptureEvent, owner: Option<&str>) -> Result<()> {
         let effective = owner.unwrap_or(&self.owner);
         // M80：actor 身份联动——operator 在场（非超管直连会话）记会话
         // 用户名（审计可追，与 REST 面 human:<user> 口径对齐）；缺省
@@ -543,7 +548,7 @@ impl MemoryBackend for DirectBackend {
 
     /// （M78 R-M78-2）身份感知检索反馈覆写：operator 语义同
     /// [`Self::propose_edit_as`]（effective_owner 门——非超管本人库反馈
-    /// 可用，F-1 缺口闭合含 mem_feedback；actor 恒 "agent"）。
+    /// 可用，F-1 缺口闭合含 memory_feedback；actor 恒 "agent"）。
     async fn feedback_as(
         &self,
         memory_id: &str,
@@ -565,7 +570,7 @@ impl MemoryBackend for DirectBackend {
     /// 事件，actor = `operator.unwrap_or("agent")`——M80 联动同款，
     /// R-M96-T4b「谁 ack 的」审计可辨；fire 的 actor 恒 "prospective"
     /// 系统常量，两口径分流）。**未知 id → Invalid not found**
-    /// （mem_deprecate 既有口径——ack_trigger 对未知 id 静默 0，区分由
+    /// （memory_deprecate 既有口径——ack_trigger 对未知 id 静默 0，区分由
     /// 本预取收口；幂等 no-op 只对行在场成立）。预取走
     /// `get_memory_quiet`（无副作用读——REST ack 路由同款：ack 是消费
     /// 确认非检索，不触 last_accessed_at 加权不变量）。
@@ -598,7 +603,7 @@ impl MemoryBackend for DirectBackend {
     }
 
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
-    /// M41 毒指针隔离）mem_source 进程内解析：`get_memory` → 逐指针分径
+    /// M41 毒指针隔离）source_view 进程内解析：`get_memory` → 逐指针分径
     /// ——`lt:t:` 走 [`resolve_pointer`]（两代指针分径在 core 单点）；
     /// 记忆指针族（`lt:e:`/`lt:promote:`/`lt:generalize:`——M44 起三前缀，
     /// R-M44-8）走 `get_memory` 按 id 取关联记忆行（M34 语义原样延展：
@@ -620,7 +625,7 @@ impl MemoryBackend for DirectBackend {
     /// kind=error entry 按指针隔离，不炸整聚合。direct 面无 Infra/Fatal
     /// 二分面：无 HTTP 越权信号（行级门在上折 missing），`Err` 恒基础设施
     /// 类（resolve_pointer 契约：Err 仅当底账读失败）。
-    async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
+    async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {
         let Some(m) = self.lt.get(id).await? else {
             return Ok(None);
         };
@@ -685,7 +690,7 @@ impl MemoryBackend for DirectBackend {
             };
             sources.push(entry);
         }
-        Ok(Some(MemorySourceResponse {
+        Ok(Some(SourceViewResponse {
             memory: MemoryBrief {
                 id: m.id.clone(),
                 title: m.title.clone(),

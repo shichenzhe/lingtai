@@ -228,7 +228,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值 |
-| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP mem_add 落 pending 的行若 `confidence >= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（经 M92 投影 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
+| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若 `confidence >= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（经 M92 投影 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
 | `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-1（排除自命中、仅 active 行），分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流 |
 
 ## 8. 生成物（[gen]）
@@ -317,7 +317,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.hybrid_recall` | 30 | 两路召回条数；0 钳 1；负值/非整数解析即拒；过滤在场时 over-fetch 窗另受 200 钳制 |
 | `search.rerank_top` | 20 | 精排窗口（融合序前 N 条送精排；扩窗抬天花板、文本量线性涨）；0 钳 1 |
 | `search.rerank_context` | `plain` | 精排文本上下文：`plain`（嵌入文本：title + body）/ `meta`（追加 `\n[YYYY-MM-DD] tags: …`——日期是 `lt:t:` 指针回溯的事件时间而非行回写时间；无指针 → 无日期段、不回退行时间）；未知值解析即拒 |
-| `search.transcript_enabled` | false | transcript 检索通道总开关（M91）：false = 通道、`/api/search` 与 `mem_search` 的 additive `transcript_hits` 块、四机制整体缺席（零漂移）；true = 段混合通道就绪（BM25+向量通道内 RRF + token 预算尾裁）。通道机制：architecture.zh-CN.md §6.6 |
+| `search.transcript_enabled` | false | transcript 检索通道总开关（M91）：false = 通道、`/api/search` 与 `memory_search` 的 additive `transcript_hits` 块、四机制整体缺席（零漂移）；true = 段混合通道就绪（BM25+向量通道内 RRF + token 预算尾裁）。通道机制：architecture.zh-CN.md §6.6 |
 | `search.transcript_top_k` | 20 | transcript 通道自有召回/返回窗——`transcript_hits` 不与 memory 通道共享 `limit`；0 钳 1；窗仍受 200 上限钳制 |
 | `search.transcript_budget_tokens` | 16000 | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁（首段保底；裁剪先丢邻段） |
 | `search.adjacent_w` | 0 | 邻段扩展窗（M91 T5）：入选每段随附同会话 ±w 邻段（`adjacent` 键——不占 top_k 名额）；0 = 关（键恒缺席） |
@@ -352,7 +352,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.auth_token` | 空 = 不发送 | serve 鉴权 token（生效优先级 `LINGTAI_TOKEN` env > 本键；空白 = 未配置） |
 | `client.memory_dir` | 空 = 未启用 | `lingtai watch` 的 auto memory 同步根目录（与 Claude Code 的 autoMemoryDirectory 指向同一目录） |
 | `client.watch_scope` | `personal:default` | `lingtai watch` 同步的 scope |
-| `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 mem_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
+| `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 memory_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
 | `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`；**非空时启用 watch 叠加刷新**） |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai ingest docs` 消费（推送前做本地 markdown 图片描述；占位行格式与预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配） |
 

@@ -191,7 +191,7 @@
 
 - 条目 `{id, session_id, at, score, agent, project, snippet, adjacent?}`——检索单位 = ingest 段；`at` = 事件时间；`snippet` = 渲染产物（框架标签 `<past_conversation index="k">` + 自然日期前缀 + 相对表达标注——`timeannot` 单点）；`adjacent`（`[search] adjacent_w > 0` 时）随附同会话 ±w 邻段同款投影（空 → 键缺席）。
 - 分层排序：`transcript_hits` 排在 `hits`（及 `graph_hits`）之后，是自带 `transcript_top_k`（缺省 20）与 token 预算（超预算尾裁）的独立证据块；不与 memory 排序做跨层 RRF 融合。
-- owner 走身份链（无鉴权 `"default"`）；存储错丢块 fail-open（M47 graph_hits 先例）；MCP `mem_search` 包络同块（§3）。
+- owner 走身份链（无鉴权 `"default"`）；存储错丢块 fail-open（M47 graph_hits 先例）；MCP `memory_search` 包络同块（§3）。
 - 通道全貌（通道内 RRF、会话重排、四机制、双层按需机制注记）：architecture.zh-CN.md §6.6。
 
 **详情**（`GET /api/transcripts/{id}`）——双语义：`:id` 为 ULID 行 id（行 owner 门下直读）或 URL 编码的 `lt:t:` 指针：
@@ -207,7 +207,7 @@
 - 过期是 tombstone 化——`content` 置空、行与元数据留驻（API 可见面见上方详情段）；purged 行同时退出 dream encode 候选集；
 - 两档豁免保内容：**active** 记忆的 `sources` 经 `lt:t:` 行 id 指针引用该行；行 id 超出 owner 的 dream 水位（尚未提炼）；
 - 调度器单轮批 ≤500（最老先清）、首轮前 warn 存量预警、有清理轮落一条 `transcripts.purged` 事件；
-- MCP `mem_source` 同款占位：purged 指针解析为 `status=purged` 并附说明 note（与 `missing` 分层：行在场，内容已清）。
+- MCP `source_view` 同款占位：purged 指针解析为 `status=purged` 并附说明 note（与 `missing` 分层：行在场，内容已清）。
 
 ### 1.5 conflicts 与 dream runs
 
@@ -449,33 +449,33 @@ EXISTS (SELECT 1 FROM handoffs h
 
 | 工具 | 签名 | 概要 |
 |---|---|---|
-| `mem_search` | `(query, type?, scope?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?}` |
-| `mem_get` | `(id)` | 读单条；additive `sources_readable` 键 |
-| `mem_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | 写入——落 pending；高于 `[governance] auto_approve_min_confidence` 阈值自动批（`confidence` additive 键，缺省 0.5；procedural 豁免）；`trigger_at` additive 键（M96）= 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行仍落 pending——审批后进扫描面） |
-| `mem_capture` | `(kind, payload?)` | 会话流水归档（core 门面单点） |
-| `mem_source` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
-| `mem_edit` | `(id, body?, title?, tags?, confidence?)` | 门禁编辑提案（批准前目标不动） |
-| `mem_deprecate` | `(id, reason)` | 门禁弃用提案 |
-| `mem_feedback` | `(memory_id, signal, query?)` | 检索反馈信号 |
+| `memory_search` | `(query, type?, scope?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?}` |
+| `memory_get` | `(id)` | 读单条；additive `sources_readable` 键 |
+| `memory_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | 写入——落 pending；高于 `[governance] auto_approve_min_confidence` 阈值自动批（`confidence` additive 键，缺省 0.5；procedural 豁免）；`trigger_at` additive 键（M96）= 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行仍落 pending——审批后进扫描面） |
+| `session_capture` | `(kind, payload?)` | 会话流水归档（core 门面单点） |
+| `source_view` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
+| `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 门禁编辑提案（批准前目标不动） |
+| `memory_deprecate` | `(id, reason)` | 门禁弃用提案 |
+| `memory_feedback` | `(memory_id, signal, query?)` | 检索反馈信号 |
 | `skill_list` | `(limit?, scope?)` | active procedural 记忆投影的 skill 目录 |
 | `skill_read` | `(name)` | 读 skill 的 SKILL.md 全文——与 `gen --target skill-md` 产物逐字节同源 |
-| `mem_ack` | `(id)` | 到期提醒消费确认（M96）——归零触发、保留行；幂等 `{acked: n}` |
+| `reminder_ack` | `(id)` | 到期提醒消费确认（M96）——归零触发、保留行；幂等 `{acked: n}` |
 
 工具语义：
 
-- `mem_search(query, type?, scope?)`——`scope` 支持尾星前缀值语法；**无时间参数**（REST 面携带 `since`/`until`/`not_*`/`include_expired`/`explain`）；
+- `memory_search(query, type?, scope?)`——`scope` 支持尾星前缀值语法；**无时间参数**（REST 面携带 `since`/`until`/`not_*`/`include_expired`/`explain`）；
   - `graph_hits` 是实体图谱的独立上下文块——命中实体 1-2 跳关系子图的线性化文本，每条 `src_name → predicate → dst_name` + `source_memory_id` 下钻锚 + `src_status`（溯源记忆当前状态）；
   - 图谱关闭 / scope 无锚 / 实体无匹配时该键缺席；
   - `transcript_hits`（M91）是原文证据块——REST 检索面同款 additive `transcript_hits`（形状与机制见 §1.4 的 transcript 检索面段）；通道关（缺省）或无命中时缺席；存储错丢块 fail-open（graph_hits 先例）。
-- `mem_get(id)`——携带 additive `sources_readable` 键：存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）时为 true。
-- `mem_capture(kind, payload?)`——非超管会话下 owner 强制为会话主体（见下方钳制段）。
-- `mem_source(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。
-- `mem_edit(id, body?/title?/tags?/confidence?)`——门禁编辑提案：至少一项内容字段，未传字段继承目标现值；返回创建的提案行（status=pending、`sources` 携 `lt:edit:<目标id>`）。
-- `mem_deprecate(id, reason)`——门禁弃用提案：`reason` 必填，即评审人读到的提案文本；批准后目标置 conflict（退出检索但可溯源）；提案行经 `lt:deprecate:<目标id>` 回链目标。
-- `skill_list(limit?, scope?)`——M92 库内直读 skill 通道的目录面：active procedural 记忆投影为 skill（与 `lingtai gen --target skill-md` 落盘同一内容源——库内改即生效，无须重跑）。返回包络 `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`；name+description 是 agentskills.io 的路由触发对。`limit` 缺省 50、钳 [1,200]（gen LIST_LIMIT 契约对齐）；scope 钳制同 mem_search（非超管强制本人 personal 库）。
+- `memory_get(id)`——携带 additive `sources_readable` 键：存在可下钻指针（`lt:t:` 或记忆指针族 `lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`/`lt:deprecate:` 任一）时为 true。
+- `session_capture(kind, payload?)`——非超管会话下 owner 强制为会话主体（见下方钳制段）。
+- `source_view(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。
+- `memory_edit(id, body?/title?/tags?/confidence?)`——门禁编辑提案：至少一项内容字段，未传字段继承目标现值；返回创建的提案行（status=pending、`sources` 携 `lt:edit:<目标id>`）。
+- `memory_deprecate(id, reason)`——门禁弃用提案：`reason` 必填，即评审人读到的提案文本；批准后目标置 conflict（退出检索但可溯源）；提案行经 `lt:deprecate:<目标id>` 回链目标。
+- `skill_list(limit?, scope?)`——M92 库内直读 skill 通道的目录面：active procedural 记忆投影为 skill（与 `lingtai gen --target skill-md` 落盘同一内容源——库内改即生效，无须重跑）。返回包络 `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`；name+description 是 agentskills.io 的路由触发对。`limit` 缺省 50、钳 [1,200]（gen LIST_LIMIT 契约对齐）；scope 钳制同 memory_search（非超管强制本人 personal 库）。
 - `skill_read(name)`——同通道的直读面：接受 `lingtai-<id>`（skill_list 返回形态）或裸记忆 id；返回 `{name, description, content}`，`content` 与 gen 落盘的 SKILL.md **逐字节同源**（渲染器单源于 lingtai-mcp）。id 非 active procedural 记忆（pending/archived/conflict、TTL 过期、未知——不区分，不泄漏在场性）→ null；非超管会话跨库行 → `invalid_params`。
-- `mem_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——mem_capture 同款极简回执。
-- `mem_ack(id)`（M96）——到期提醒消费确认，第十一件工具（M92 加工具先例）：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = mem_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：行级身份钳制 + operator 门（mem_edit/mem_deprecate 族——非超管本人库可用，他人库 → `invalid_params`）；未知 id → `invalid_params`（mem_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判，feedback 中继同款分工）。
+- `memory_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——session_capture 同款极简回执。
+- `reminder_ack(id)`（M96）——到期提醒消费确认，第十一件工具（M92 加工具先例）：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：行级身份钳制 + operator 门（memory_edit/memory_deprecate 族——非超管本人库可用，他人库 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判，feedback 中继同款分工）。
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
 
@@ -503,13 +503,13 @@ EXISTS (SELECT 1 FROM handoffs h
 
 **工具层身份钳制**——非超管身份（serve `/mcp` 直连会话——静态 token、cookie、OAuth JWT 同等）下，scope/owner 由服务端钳制：
 
-- `mem_search` / `mem_add` 经 `resolve_scope` 单点：缺省 scope 回填 `personal:<sub>`；显式越界 → 工具错 `invalid_params`（「身份钳制」提示），绝不静默改写；`personal:<sub>*` 尾星是查询面语法，存储面拒绝字面星；
-- `mem_capture` 的 owner 强制为会话主体（覆盖配置 owner；payload 中的外来 owner 字段仍被天然忽略）；
-- `mem_get` / `mem_source` / `mem_edit` / `mem_deprecate` / `mem_feedback` / `skill_read` / `mem_ack` 走行级门——目标/持有行不在本人库 → 同款 `invalid_params`；
+- `memory_search` / `memory_add` 经 `resolve_scope` 单点：缺省 scope 回填 `personal:<sub>`；显式越界 → 工具错 `invalid_params`（「身份钳制」提示），绝不静默改写；`personal:<sub>*` 尾星是查询面语法，存储面拒绝字面星；
+- `session_capture` 的 owner 强制为会话主体（覆盖配置 owner；payload 中的外来 owner 字段仍被天然忽略）；
+- `memory_get` / `source_view` / `memory_edit` / `memory_deprecate` / `memory_feedback` / `skill_read` / `reminder_ack` 走行级门——目标/持有行不在本人库 → 同款 `invalid_params`；
 - team/project 共享 scope 对非超管一并拒绝——共享库读写走 REST 面（reader/writer 门）；MCP 面的 team ACL 已递延；
 - 超管/无鉴权会话保持自由、零漂移，且**工具 wire（名称/参数形状）零改动**。
 
-`mem_edit`/`mem_deprecate`/`mem_feedback` 背后的配置 owner 自查门具备身份感知：非超管会话按会话身份判定（即使 `[dream] default_user` 未与账号对齐，本人库上的提案/反馈也可用）；超管/无身份会话仍按配置 owner 判定。
+`memory_edit`/`memory_deprecate`/`memory_feedback` 背后的配置 owner 自查门具备身份感知：非超管会话按会话身份判定（即使 `[dream] default_user` 未与账号对齐，本人库上的提案/反馈也可用）；超管/无身份会话仍按配置 owner 判定。
 
 **实体图谱查询姿态**：关键词/规范化名子串匹配（LLM 抽取查询实体已递延）；**不做**图路加权重排、结果集注入、兜底触发——`graph_hits` 是独立上下文块，怎么用由消费方决定（已废止的检索图路当年即败于此：图信号与向量信号在同一排序中冗余竞争）。
 
@@ -522,11 +522,36 @@ EXISTS (SELECT 1 FROM handoffs h
 | `lt:file:<相对路径>` | watch 同步的源文件 | watch push |
 | `lt:profile:<user>` | 画像件的聚合输入库 | dream profile |
 | `lt:promote:<原id>` / `lt:generalize:<原id>` | 晋升/泛化的原件 | dream promote |
-| `lt:edit:<id>` / `lt:deprecate:<id>` | edit / deprecate 提案的目标原件 | agent 提案（mem_edit / mem_deprecate） |
+| `lt:edit:<id>` / `lt:deprecate:<id>` | edit / deprecate 提案的目标原件 | agent 提案（memory_edit / memory_deprecate） |
 
-`mem_source` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 五前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
+`source_view` / `GET /api/transcripts/{id}` 消费 `lt:t:`；记忆指针族按 id 回表仅认 `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 五前缀（archived 放行、不递归）——`lt:file:` / `lt:profile:` 只作 sources 数据面，不经指针解析回表。
 
-**mem_search 包络破例注记**：在 MCP wire 稳定铁则（工具签名/参数形状不变）下，`mem_search` 返回包络是已记录的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）——工具名/参数名/hits 条目形状不动；数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
+**memory_search 包络破例注记**：在 MCP wire 稳定铁则（工具签名/参数形状不变）下，`memory_search` 返回包络是已记录的授权破例（见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）——工具名/参数名/hits 条目形状不动；数组顶层无法 additive 挂键，旧索引式消费者按 `.hits` 适配。
+
+### 3.2 工具清单与加工具检查单
+
+现行清单（名字即 wire 字面量）：
+
+| 工具 | 职责一句话 | 入参要点 |
+|---|---|---|
+| `memory_search` | 混合检索；包络 `{hits, graph_hits?, transcript_hits?}` | `query, type?, scope?` |
+| `memory_get` | 读单条记忆 | `id` |
+| `memory_add` | 写入——落 pending（高于置信阈值自动审） | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
+| `session_capture` | 会话流水归档 | `kind, payload?` |
+| `source_view` | 聚合回溯——T0 原文 + 指针族 | `id` |
+| `memory_edit` | 门禁编辑提案（批准前目标不动） | `id, body?, title?, tags?, confidence?` |
+| `memory_deprecate` | 门禁弃用提案 | `id, reason` |
+| `memory_feedback` | 检索反馈信号 | `memory_id, signal, query?` |
+| `skill_list` | active procedural 记忆投影的 skill 目录 | `limit?, scope?` |
+| `skill_read` | 读 skill 的 SKILL.md（与 gen 产物逐字节同源） | `name` |
+| `reminder_ack` | 到期提醒消费确认（幂等） | `id` |
+
+**加工具检查单**——加新工具时四步全走：
+
+1. **schema 单源**——schema 在 `#[tool]` + schemars 层声明一次；direct / rest 两形态只实现、不重复声明。
+2. **双形态覆盖测试**——遍历断言每对工具 × {Direct, Rest} 无「未实现」bail；加工具随矩阵扩。
+3. **trait 方法不写缺省实现**——trait 方法声明不带缺省实现，编译期强制两形态覆盖。
+4. **docs 滚动**——本检查单、上方工具表、en/zh 双语对位同步滚动。
 
 ## 4. Web UI（零 JS，html_escape 全覆盖，29 路由）
 

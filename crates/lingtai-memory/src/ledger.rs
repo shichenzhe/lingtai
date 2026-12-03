@@ -124,7 +124,7 @@ impl<'a> LedgerService<'a> {
     }
 
     /// capture 写入面的 transcript 落库单点：三态 upsert + Rewrite 软失效
-    /// 联动 + 段索引轮换（REST `/api/capture` 与 MCP `mem_capture` 同经
+    /// 联动 + 段索引轮换（REST `/api/capture` 与 MCP `session_capture` 同经
     /// 此方法，两面行为一致）。Unchanged / Growth 如实判定但无副作用。
     pub async fn capture_transcript(&self, t: &NewTranscript) -> Result<TranscriptUpsert> {
         self.capture_transcript_timed(t, None).await
@@ -176,7 +176,7 @@ impl<'a> LedgerService<'a> {
             }
         }
         // 写路径索引联动——单点收口在 capture（REST /api/capture、MCP
-        // mem_capture、ingest 调度、POST /api/transcripts 全部经此，等价
+        // session_capture、ingest 调度、POST /api/transcripts 全部经此，等价
         // 单点）。upsert 是 DELETE+INSERT 每次生成新 ULID：旧行
         // （Unchanged/Growth/Rewrite 三态皆然）物理删除后，其段向量行
         // （sqlite 无 FK 不自愈）与 tantivy 段文档（进程内漂移，重启

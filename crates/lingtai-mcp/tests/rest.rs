@@ -6,7 +6,8 @@ use std::sync::Arc;
 use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use lingtai_mcp::{
-    AddMemoryRequest, CaptureEvent, DirectBackend, MemoryBackend, RestBackend, render_skill_md,
+    DirectBackend, MemoryAddRequest, MemoryBackend, RestBackend, SessionCaptureEvent,
+    render_skill_md,
 };
 use wiremock::matchers::{self, body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -62,7 +63,7 @@ async fn rest_backend_search_and_add() {
     };
     assert_eq!(b.search("x", None, None).await.unwrap().hits.len(), 1);
     let dto = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "episodic".into(),
             body: "t".into(),
             title: None,
@@ -163,9 +164,9 @@ async fn rest_backend_capture_and_index() {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
     };
-    b.capture(CaptureEvent {
+    b.capture(SessionCaptureEvent {
         kind: "hook".into(),
-        payload: serde_json::json!({"tool": "mem_add"}),
+        payload: serde_json::json!({"tool": "memory_add"}),
     })
     .await
     .unwrap();
@@ -176,13 +177,13 @@ async fn rest_backend_capture_and_index() {
     );
 }
 
-// ---- M31（spec §A4-2/A4-3）：mem_source 指针回溯 + mem_get sources_readable ----
+// ---- M31（spec §A4-2/A4-3）：source_view 指针回溯 + memory_get sources_readable ----
 
 use lingtai_mcp::MemServer;
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 
-/// dto_json 的变体：覆写 scope 与 sources（mem_source 的回溯入参面）。
+/// dto_json 的变体：覆写 scope 与 sources（source_view 的回溯入参面）。
 fn mem_json(id: &str, scope: &str, sources: &[&str]) -> serde_json::Value {
     let mut v = dto_json(id);
     v["scope"] = serde_json::json!(scope);
@@ -191,7 +192,7 @@ fn mem_json(id: &str, scope: &str, sources: &[&str]) -> serde_json::Value {
 }
 
 /// T2 transcripts 端点的响应形状（wire 以 T2 实现为准——元信息键全量带上，
-/// 证明真实响应形状可解码；mem_source 消费 status/content/truncated/
+/// 证明真实响应形状可解码；source_view 消费 status/content/truncated/
 /// pointer_hash——truncated 必须透传：端点已按 24k 截断的内容恰 24000 字符，
 /// 客户端 `> 24k` 重算恒 false）。
 fn transcript_json(
@@ -231,7 +232,7 @@ fn enc(s: &str) -> String {
 }
 
 #[tokio::test]
-async fn rest_mem_source_traces_both_pointer_generations_exact() {
+async fn rest_source_view_traces_both_pointer_generations_exact() {
     let server = MockServer::start().await;
     let legacy = "lt:t:mac-1:2026-11-15:01JDLEGACYLEGACYLEGACY01";
     let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
@@ -292,7 +293,7 @@ async fn rest_mem_source_traces_both_pointer_generations_exact() {
 }
 
 #[tokio::test]
-async fn rest_mem_source_changed_hash_returns_current_row_with_note() {
+async fn rest_source_view_changed_hash_returns_current_row_with_note() {
     let server = MockServer::start().await;
     let stale = "lt:t:mac-1:s-1:1111222233334444";
     Mock::given(method("GET"))
@@ -344,7 +345,7 @@ async fn rest_mem_source_changed_hash_returns_current_row_with_note() {
 /// missing（200 无行）与端点 404（owner 门/行不存在）都归 status=missing，
 /// 但 note 各给一句（T2 评审裁定：missing≠404 语义须在文案显式说明防误读）。
 #[tokio::test]
-async fn rest_mem_source_missing_and_endpoint_404_carry_distinct_notes() {
+async fn rest_source_view_missing_and_endpoint_404_carry_distinct_notes() {
     let server = MockServer::start().await;
     let gone = "lt:t:mac-g:s-g:aaaabbbbccccdddd";
     let foreign = "lt:t:mac-f:2026-11-01:01JDFOREIGNFOREIGN000";
@@ -412,7 +413,7 @@ async fn rest_mem_source_missing_and_endpoint_404_carry_distinct_notes() {
 /// 清理时刻；②purged_at 缺席的 purged DTO（服务端契约必带——缺席仍给
 /// 占位不炸聚合）→ 回退 "unknown" 时刻。两分支均 status=purged、无原文。
 #[tokio::test]
-async fn rest_mem_source_purged_dto_carries_time_and_unknown_fallback() {
+async fn rest_source_view_purged_dto_carries_time_and_unknown_fallback() {
     let server = MockServer::start().await;
     let gone = "lt:t:mac-1:s-1:aaaabbbbccccdddd";
     let bare = "lt:t:mac-2:2026-11-01:01JDPURGEDPURGED0000P";
@@ -479,7 +480,7 @@ async fn rest_mem_source_purged_dto_carries_time_and_unknown_fallback() {
 /// team scope（R-M31-5）：无 personal owner 可定位会话行——不出回溯 HTTP，
 /// 指针标 missing + 说明文案。
 #[tokio::test]
-async fn rest_mem_source_team_scope_marks_missing_without_http_trace() {
+async fn rest_source_view_team_scope_marks_missing_without_http_trace() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-t"))
@@ -523,9 +524,9 @@ async fn rest_mem_source_team_scope_marks_missing_without_http_trace() {
     server.verify().await;
 }
 
-/// 记忆不在场：沿 mem_get 的 404 → None 契约（不 Err）。
+/// 记忆不在场：沿 memory_get 的 404 → None 契约（不 Err）。
 #[tokio::test]
-async fn rest_mem_source_unknown_memory_is_none() {
+async fn rest_source_view_unknown_memory_is_none() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-x"))
@@ -545,7 +546,7 @@ async fn rest_mem_source_unknown_memory_is_none() {
 /// 端点 truncated 标记必须透传：端点已按 24k 截断的正文恰 24000 字符，
 /// 客户端本地 `> 24k` 重算恒 false——丢标记会让 Agent 误以为拿到全文。
 #[tokio::test]
-async fn rest_mem_source_passes_through_endpoint_truncation_flag() {
+async fn rest_source_view_passes_through_endpoint_truncation_flag() {
     let server = MockServer::start().await;
     let ptr = "lt:t:mac-1:s-big:0123456789abcdef";
     // 服务端已截断：返回恰 24000 字符 + truncated=true
@@ -589,11 +590,11 @@ async fn rest_mem_source_passes_through_endpoint_truncation_flag() {
     );
 }
 
-/// mem_get 的 sources_readable 键（spec §A4-3，additive——R-M31-4；
+/// memory_get 的 sources_readable 键（spec §A4-3，additive——R-M31-4；
 /// R-M34-5 扩两类指针）三态：有 `lt:t:` 指针 → true；仅 `lt:e:`（semantic
 /// 升格产物形态）→ true（M34 新）；非指针 source → false。原 DTO 键共存。
 #[tokio::test]
-async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()> {
+async fn rest_memory_get_reports_sources_readable_over_wire() -> anyhow::Result<()> {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-ptr"))
@@ -641,25 +642,25 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
     // new().with_arguments()，args 闭包随之去 Option 壳（断言零改动）
     let args = |id: &str| serde_json::json!({"id": id}).as_object().unwrap().clone();
     let got = client
-        .call_tool(CallToolRequestParams::new("mem_get").with_arguments(args("m-ptr")))
+        .call_tool(CallToolRequestParams::new("memory_get").with_arguments(args("m-ptr")))
         .await?;
-    let v = got.structured_content.expect("mem_get 结构化输出");
+    let v = got.structured_content.expect("memory_get 结构化输出");
     assert_eq!(v["sources_readable"], true, "lt:t: 指针在场 → true: {v}");
     assert_eq!(v["type"], "episodic", "additive 键与原 DTO 键共存");
 
     let got = client
-        .call_tool(CallToolRequestParams::new("mem_get").with_arguments(args("m-lte")))
+        .call_tool(CallToolRequestParams::new("memory_get").with_arguments(args("m-lte")))
         .await?;
-    let v = got.structured_content.expect("mem_get 结构化输出");
+    let v = got.structured_content.expect("memory_get 结构化输出");
     assert_eq!(
         v["sources_readable"], true,
         "仅 lt:e: 指针（semantic 升格产物）→ true（R-M34-5 两类指针任一）: {v}"
     );
 
     let got = client
-        .call_tool(CallToolRequestParams::new("mem_get").with_arguments(args("m-plain")))
+        .call_tool(CallToolRequestParams::new("memory_get").with_arguments(args("m-plain")))
         .await?;
-    let v = got.structured_content.expect("mem_get 结构化输出");
+    let v = got.structured_content.expect("memory_get 结构化输出");
     assert_eq!(v["sources_readable"], false, "非指针 source → false: {v}");
 
     client.cancel().await?;
@@ -668,7 +669,7 @@ async fn rest_mem_get_reports_sources_readable_over_wire() -> anyhow::Result<()>
     Ok(())
 }
 
-// ---- M34（R-M34-1..4）：mem_source 扩 lt:e: 簇指针（T2→T1 下钻） ----
+// ---- M34（R-M34-1..4）：source_view 扩 lt:e: 簇指针（T2→T1 下钻） ----
 
 /// 升格产物形态的持有记忆 JSON：semantic + sources 携指针。
 fn semantic_json(id: &str, sources: &[&str]) -> serde_json::Value {
@@ -698,7 +699,7 @@ fn original_json(id: &str, status: &str, body: &str, title: Option<&str>) -> ser
 /// lt:e: 命中 active 原件（rest 形态）：GET /api/memories/{id} 取行 →
 /// kind=memory 条目；excerpt = body 前 200 chars（字符边界）。
 #[tokio::test]
-async fn rest_mem_source_lte_resolves_active_original() {
+async fn rest_source_view_lte_resolves_active_original() {
     let server = MockServer::start().await;
     let body: String = "字".repeat(250);
     Mock::given(method("GET"))
@@ -754,7 +755,7 @@ async fn rest_mem_source_lte_resolves_active_original() {
 /// 升格场景（M30 同轮归档）：archived 原件经 GET /api/memories/{id} 仍
 /// 200 放行（R-M34-2）→ status=archived 如实透出。
 #[tokio::test]
-async fn rest_mem_source_lte_resolves_archived_original() {
+async fn rest_source_view_lte_resolves_archived_original() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-34a"))
@@ -805,7 +806,7 @@ async fn rest_mem_source_lte_resolves_archived_original() {
 /// 无行 missing：端点 404 → missing + note（missing≠404 语义说明），
 /// id/excerpt 缺席。
 #[tokio::test]
-async fn rest_mem_source_lte_missing_row_carries_note() {
+async fn rest_source_view_lte_missing_row_carries_note() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-34m"))
@@ -856,7 +857,7 @@ async fn rest_mem_source_lte_missing_row_carries_note() {
 /// 与 dream reconcile 同款跳过口径——不出 `/api/memories/` 空段 GET
 /// （mock 未挂该路径，若误发即 unmatched 失败），sources 聚合为空。
 #[tokio::test]
-async fn rest_mem_source_lte_empty_id_residue_skipped() {
+async fn rest_source_view_lte_empty_id_residue_skipped() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-34e"))
@@ -883,7 +884,7 @@ async fn rest_mem_source_lte_empty_id_residue_skipped() {
 /// 混排：lt:t: + lt:e: + 无关 source（chat:）——两类条目齐返、序保持、
 /// 无关不进聚合；lt:e: 条目不递归。
 #[tokio::test]
-async fn rest_mem_source_mixed_kinds_return_both_entries() {
+async fn rest_source_view_mixed_kinds_return_both_entries() {
     let server = MockServer::start().await;
     let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
     Mock::given(method("GET"))
@@ -940,7 +941,7 @@ async fn rest_mem_source_mixed_kinds_return_both_entries() {
 /// 零漂移（M34 全局约束 + R-M34-4）：无 lt:e: sources 的响应按 additive 后
 /// 新 schema 不变——lt:t: 条目仅多 `kind: "transcript"` 单键。
 #[tokio::test]
-async fn rest_mem_source_lt_t_only_shape_unchanged_except_kind() {
+async fn rest_source_view_lt_t_only_shape_unchanged_except_kind() {
     let server = MockServer::start().await;
     let ptr = "lt:t:mac-z:s-z:0123456789abcdef";
     Mock::given(method("GET"))
@@ -979,14 +980,14 @@ async fn rest_mem_source_lt_t_only_shape_unchanged_except_kind() {
     server.verify().await;
 }
 
-// ---- M41（R-M41-1）：mem_source 毒指针 per-entry 错误隔离 ----
+// ---- M41（R-M41-1）：source_view 毒指针 per-entry 错误隔离 ----
 
 /// 基础设施失败（5xx）按指针隔离：一条 5xx 毒指针 + 一条正常指针 →
 /// 聚合 Ok（整体 200）且 kind=error entry 与 exact entry 并存；error
 /// entry wire 形恰 `{kind, pointer, error}`（无 status/content——回溯
 /// 失败非指针解析结果），error 消息携带上游状态码与响应体。
 #[tokio::test]
-async fn rest_mem_source_infra_5xx_isolated_as_error_entry() {
+async fn rest_source_view_infra_5xx_isolated_as_error_entry() {
     let server = MockServer::start().await;
     let poison = "lt:t:mac-p:s-poison:0000000000000000";
     let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
@@ -1050,7 +1051,7 @@ async fn rest_mem_source_infra_5xx_isolated_as_error_entry() {
 /// 基础设施失败（解码漂移）同隔离：200 应答 status/content 组合非法
 /// （exact 无 content）→ error entry，聚合仍 Ok。
 #[tokio::test]
-async fn rest_mem_source_decode_drift_isolated_as_error_entry() {
+async fn rest_source_view_decode_drift_isolated_as_error_entry() {
     let server = MockServer::start().await;
     let drift = "lt:t:mac-d:s-d:1111111111111111";
     Mock::given(method("GET"))
@@ -1099,7 +1100,7 @@ async fn rest_mem_source_decode_drift_isolated_as_error_entry() {
 /// ——`to_string()` 只剩最外层 context 会丢根因，须以 `{e:#}` 交替格式
 /// 全链透传。
 #[tokio::test]
-async fn rest_mem_source_error_entry_carries_root_cause_chain() {
+async fn rest_source_view_error_entry_carries_root_cause_chain() {
     let server = MockServer::start().await;
     let ptr = "lt:t:mac-r:s-r:2222222222222222";
     Mock::given(method("GET"))
@@ -1146,7 +1147,7 @@ async fn rest_mem_source_error_entry_carries_root_cause_chain() {
 /// lt:e: 分径同款：子取原件 5xx → error entry，另一条正常 lt:e: →
 /// kind=memory 条目并存（不递归口径不变）。
 #[tokio::test]
-async fn rest_mem_source_lte_infra_5xx_isolated_as_error_entry() {
+async fn rest_source_view_lte_infra_5xx_isolated_as_error_entry() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-41e"))
@@ -1205,7 +1206,7 @@ async fn rest_mem_source_lte_infra_5xx_isolated_as_error_entry() {
 /// 403 回归锁（R-M41-1 / M34 doctrine）：越权信号不吞——transcripts 端点
 /// 403 仍硬 Err 整聚合（同聚合内已有好指针成功也不救）。
 #[tokio::test]
-async fn rest_mem_source_403_remains_hard_error() {
+async fn rest_source_view_403_remains_hard_error() {
     let server = MockServer::start().await;
     let fresh = "lt:t:mac-2:s-2:0123456789abcdef";
     let cross = "lt:t:mac-f:2026-11-01:01JDCROSSCROSSCROSS01";
@@ -1259,7 +1260,7 @@ async fn rest_mem_source_403_remains_hard_error() {
 /// 404 回归锁：端点 404 仍落 missing entry（owner 门归因文案），不落
 /// error entry（missing=指针解析结果非错误——M34 口径）。
 #[tokio::test]
-async fn rest_mem_source_404_still_missing_entry() {
+async fn rest_source_view_404_still_missing_entry() {
     let server = MockServer::start().await;
     let gone = "lt:t:mac-f:2026-11-01:01JDGONEGONEGONE0001";
     Mock::given(method("GET"))
@@ -1302,7 +1303,7 @@ async fn rest_mem_source_404_still_missing_entry() {
 /// 聚合边界回归锁：隔离只及单指针——持有记忆行本体获取失败（5xx）仍
 /// 整 Err（无 row 即无聚合，目标行不属 per-pointer 隔离面）。
 #[tokio::test]
-async fn rest_mem_source_target_row_5xx_stays_hard_error() {
+async fn rest_source_view_target_row_5xx_stays_hard_error() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-45"))
@@ -1320,7 +1321,7 @@ async fn rest_mem_source_target_row_5xx_stays_hard_error() {
     );
 }
 
-// ---- M44（R-M44-8）：mem_source 记忆指针族扩展 lt:promote:/lt:generalize: ----
+// ---- M44（R-M44-8）：source_view 记忆指针族扩展 lt:promote:/lt:generalize: ----
 
 /// M44 晋升/泛化产物形态的持有记忆 JSON：semantic + 目标库 scope
 /// （project:/team:）+ sources 携指针。
@@ -1336,7 +1337,7 @@ fn promoted_json(id: &str, scope: &str, sources: &[&str]) -> serde_json::Value {
 /// excerpt 200 chars）；持有记忆在 project scope（记忆指针族解析 scope
 /// 无关——非 personal scope 不落 lt:t: 的 missing 分流）。
 #[tokio::test]
-async fn rest_mem_source_promote_pointer_resolves_original() {
+async fn rest_source_view_promote_pointer_resolves_original() {
     let server = MockServer::start().await;
     let body: String = "字".repeat(250);
     Mock::given(method("GET"))
@@ -1406,7 +1407,7 @@ async fn rest_mem_source_promote_pointer_resolves_original() {
 /// memory_missing + note（missing≠404 语义同款），id/excerpt 缺席，wire
 /// 恰 {kind, note, pointer, status}。
 #[tokio::test]
-async fn rest_mem_source_promote_missing_row_carries_note() {
+async fn rest_source_view_promote_missing_row_carries_note() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/memories/m-44m"))
@@ -1491,7 +1492,7 @@ async fn rest_backend_injects_bearer_and_x_lingtai_token_headers() {
     let view = b.index_view(None, 1).await.unwrap();
     assert!(!view.is_empty());
     let dto = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "episodic".into(),
             body: "t".into(),
             title: None,
@@ -1526,7 +1527,7 @@ fn auth_headers_empty_when_no_token_and_never_leak_plaintext_in_default() {
     );
 }
 
-// ---- M47 T3（spec 2026-11-24）：mem_search graph_hits additive（rest 面中继）----
+// ---- M47 T3（spec 2026-11-24）：memory_search graph_hits additive（rest 面中继）----
 
 /// rest 面 = REST `/api/search` 响应的 graph_hits 键中继：服务端出键 →
 /// 透传；旧服务端/无匹配（键缺席）→ 空（wire additive 不破既有）。
@@ -1583,7 +1584,7 @@ async fn rest_search_relays_graph_hits_additive() {
     assert!(out.graph_hits.is_none(), "键缺席 → None（additive 不破旧）");
 }
 
-// ---- M91 T4（spec 2026-11-29 §1.2）：mem_search transcript_hits additive（rest 面中继）----
+// ---- M91 T4（spec 2026-11-29 §1.2）：memory_search transcript_hits additive（rest 面中继）----
 
 /// rest 面 = REST `/api/search` 响应的 transcript_hits 键中继（graph_hits
 /// 同款）：服务端出键（渲染后 DTO——snippet 已是 `<past_conversation>`
@@ -2117,13 +2118,13 @@ async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
     );
 }
 
-// ---- M96 T5：mem_add trigger_at 键透传 + mem_ack 中继（wiremock 契约锁定）----
+// ---- M96 T5：memory_add trigger_at 键透传 + reminder_ack 中继（wiremock 契约锁定）----
 
 /// ③ 两形态同 schema（rest 面）：add 请求体精确匹配携带 trigger_at 键
 ///（skip-None——缺省请求不带键，既有 wire 零漂移；归一在 serve 端，本面
 /// 纯透传原始串）；响应 DTO 携归一 trigger_at 读键（与 direct 面同
 /// schema——R-M96-T4a）。ack 中继 POST `/api/memories/{id}/ack` → 200
-/// `{acked:n}` 逐值回传；404 → Err 携上游状态码与响应体（mem_deprecate
+/// `{acked:n}` 逐值回传；404 → Err 携上游状态码与响应体（memory_deprecate
 /// 同口径——未知 id 不静默吞为 0）。
 #[tokio::test]
 async fn rest_backend_add_trigger_at_key_and_ack_relay() {
@@ -2185,7 +2186,7 @@ async fn rest_backend_add_trigger_at_key_and_ack_relay() {
     };
     // add：trigger_at 键透传 → 响应 DTO 携归一读键（两形态同 schema）
     let dto = b
-        .add(AddMemoryRequest {
+        .add(MemoryAddRequest {
             type_: "semantic".into(),
             body: "rest 面透传到期键的约定正文".into(),
             title: None,
@@ -2213,7 +2214,7 @@ async fn rest_backend_add_trigger_at_key_and_ack_relay() {
         "幂等重放 0 直通"
     );
 
-    // 未知 id → Err 携 404 与响应体（mem_deprecate 同口径）
+    // 未知 id → Err 携 404 与响应体（memory_deprecate 同口径）
     let err = b.ack("01NOPE", None).await.unwrap_err();
     assert!(
         err.to_string().contains("404"),
@@ -2287,4 +2288,202 @@ async fn rest_backend_list_due_relay() {
     assert!(got.is_empty(), "空目录直通");
 
     server.verify().await;
+}
+
+// ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——rest 形态全矩阵 ----
+
+/// 11 工具 × rest 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 无『未实现』bail」的 rest 半边；direct 半边 = tests/direct.rs
+/// `tools_coverage_direct`）。基础设施沿本文件 wiremock 中继形态：
+/// rest 形态是全端点真实现（11 工具各中继既定 `/api` 端点），最强断言
+/// ——tools/list 注册面 11 工具零缺 + 逐工具**最小入参**真调用全部成功
+/// （每个端点 mock `.expect` 精确计数 + `server.verify` 锁「真实现了
+/// 而非缺」）。新增工具时矩阵与 mocks 两处同步扩展（docs/api.md §3.2
+/// 检查单第 2 步）。
+#[tokio::test]
+async fn tools_coverage_rest() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    // memory_search → GET /api/search?q=&limit=20（trait 契约固定 20）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "qt"))
+        .and(query_param("limit", "20"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"hits": [dto_json("01covhit")] })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_get + source_view 共用 GET /api/memories/{id}（目标行 get 2 次）
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01covmem"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "01covmem",
+            "personal:default",
+            &[],
+        )))
+        .expect(2)
+        .mount(&server)
+        .await;
+    // memory_add → POST /api/memories（请求体 wire 键形状由
+    // rest_backend_search_and_add 精确锁定，本矩阵只锁端点可达）
+    Mock::given(method("POST"))
+        .and(path("/api/memories"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(dto_json("01covadd")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_edit → POST /api/memories/{id}/edit-proposal
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01covmem/edit-proposal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01covedit")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_deprecate → POST /api/memories/{id}/deprecate-proposal
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01covdep/deprecate-proposal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01covdone")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_feedback → POST /api/feedback（200 体不消费——中继只看状态码）
+    Mock::given(method("POST"))
+        .and(path("/api/feedback"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // session_capture → POST /api/capture（同上：200 体不消费）
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // skill_list → GET /api/memories?type=procedural&status=active&limit=50
+    // （工具面 limit 缺省 50——钳制在工具层）
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("limit", "50"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([skill_dto_json("01covskill")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // skill_read → GET /api/memories/{id}（lingtai-<id> 反解裸 id）
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01covskill"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(skill_dto_json("01covskill")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // reminder_ack → POST /api/memories/{id}/ack
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01covmem/ack"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"acked": 1})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let backend = Arc::new(RestBackend {
+        base: reqwest::Url::parse(&server.uri())?,
+        auth_token: None,
+    });
+    let ms = MemServer::new(backend, "personal:default");
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        ms.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    // 注册面：tools/list 全量（11 名 ASCII 升序硬锁——与 direct 形态同款
+    // 断言，矩阵两半边同构）
+    let tools = client.list_tools(Default::default()).await?;
+    let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(tools.tools.len(), 11, "十一件套注册面零缺：{names:?}");
+    assert_eq!(
+        names,
+        vec![
+            "memory_add",
+            "memory_deprecate",
+            "memory_edit",
+            "memory_feedback",
+            "memory_get",
+            "memory_search",
+            "reminder_ack",
+            "session_capture",
+            "skill_list",
+            "skill_read",
+            "source_view"
+        ]
+    );
+
+    // 分发面：逐工具最小入参真调用（每工具一次真实中继——mock 计数 +
+    // verify 锁每个端点真实现了而非「缺」）。工具清单与注册面同基数
+    // （新工具两处同步扩）。
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("memory_search", serde_json::json!({"query": "qt"})),
+        ("memory_get", serde_json::json!({"id": "01covmem"})),
+        (
+            "memory_add",
+            serde_json::json!({"type": "episodic", "body": "rest 覆盖矩阵新增正文档言。"}),
+        ),
+        (
+            "memory_edit",
+            serde_json::json!({"id": "01covmem", "body": "rest 覆盖矩阵提案正文档言。"}),
+        ),
+        (
+            "memory_deprecate",
+            serde_json::json!({"id": "01covdep", "reason": "rest 覆盖矩阵废弃理由"}),
+        ),
+        (
+            "memory_feedback",
+            serde_json::json!({"memory_id": "01covmem", "signal": "adopted"}),
+        ),
+        (
+            "session_capture",
+            serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
+        ),
+        ("source_view", serde_json::json!({"id": "01covmem"})),
+        ("skill_list", serde_json::json!({})),
+        (
+            "skill_read",
+            serde_json::json!({"name": "lingtai-01covskill"}),
+        ),
+        ("reminder_ack", serde_json::json!({"id": "01covmem"})),
+    ];
+    assert_eq!(cases.len(), 11, "矩阵与注册面同基数：{cases:?}");
+    for (tool, args_v) in &cases {
+        let got = client
+            .call_tool(
+                CallToolRequestParams::new(*tool)
+                    .with_arguments(args_v.as_object().unwrap().clone()),
+            )
+            .await;
+        let got = match got {
+            Ok(g) => g,
+            Err(e) => {
+                panic!("{tool} rest 形态须真实可调用（『未实现』bail / 协议错即矩阵缺口）: {e}")
+            }
+        };
+        assert_ne!(
+            got.is_error,
+            Some(true),
+            "{tool} rest 形态不得回工具错误（『未实现』bail 形态）"
+        );
+    }
+
+    client.cancel().await?;
+    server_handle.await??;
+    // 每个端点恰命中预期次数——「全端点真实现」的 verify 半边
+    server.verify().await;
+    Ok(())
 }

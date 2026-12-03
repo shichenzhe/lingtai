@@ -79,7 +79,7 @@ use lingtai_core::model::{
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
-use lingtai_mcp::{AddMemoryRequest, CaptureEvent, MemoryDto, capture_event};
+use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -936,11 +936,11 @@ async fn get_memory(
 }
 
 /// POST /api/memories：写 = writer（M9-T3）——scope 取 body 或 default_scope
-/// 回填（回填点与 MCP mem_add 同一），判过再进 backend。
+/// 回填（回填点与 MCP memory_add 同一），判过再进 backend。
 async fn add_memory(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
-    Json(req): Json<AddMemoryRequest>,
+    Json(req): Json<MemoryAddRequest>,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
@@ -948,7 +948,7 @@ async fn add_memory(
     };
     // scope 缺省：有身份 → 本人 personal:<user>（"无 scope = 本人的库"，
     // M9-T3 裁定——单 token "default"/无鉴权态沿用服务器缺省，零漂移）。
-    // 判定与落库同源：回填进 req 再经 backend（与 MCP mem_add 的
+    // 判定与落库同源：回填进 req 再经 backend（与 MCP memory_add 的
     // default_scope 回填同属"缺省落点"，此处仅多用户分流）。
     let mut req = req;
     if req.scope.is_none() {
@@ -1536,7 +1536,7 @@ async fn list_memories(
 async fn capture(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
-    Json(ev): Json<CaptureEvent>,
+    Json(ev): Json<SessionCaptureEvent>,
 ) -> Response {
     let guard = match guard_of(&st, auth).await {
         Ok(g) => g,
@@ -1727,7 +1727,7 @@ async fn upsert_by_source(
                     // 裸 "" 落库后字典序恒 due 的伪触发）。fired_at 不联动
                     // 重置：本家导出成对携带（fire 仅在 trigger_at 非空时置
                     // fired_at），重置会破坏 fired 状态还原——「改 trigger_at
-                    // 重置 fired_at」是 PATCH/mem_edit 内容编辑面口径
+                    // 重置 fired_at」是 PATCH/memory_edit 内容编辑面口径
                     //（spec §三），非导入还原面（T2 审查顾虑②裁定）。
                     trigger_at: match req.trigger_at.as_deref().filter(|s| !s.trim().is_empty()) {
                         Some(raw) => Some(lingtai_core::backend::normalize_trigger_at(raw)?),
@@ -1755,7 +1755,7 @@ async fn upsert_by_source(
                 // 审核（watch push 是唯一现状直落 active 的写入面——本分支
                 // 即门禁的功能落点）；未命中保持现状 active。update 分支与
                 // PATCH 同属"编辑既有"（版本链可回滚），不设门。REST save /
-                // MCP mem_add 经 DirectBackend 恒落 pending（M1 审核队列
+                // MCP memory_add 经 DirectBackend 恒落 pending（M1 审核队列
                 // 语义），门禁对那两面天然满足。
                 let status = if st.governance.requires_approval(&scope) {
                     MemoryStatus::Pending
@@ -2171,7 +2171,7 @@ struct EntityNodeDto {
 
 /// 实体邻域边 wire 形态（R-M89-6）：`{src,dst,predicate,source_memory_id}`
 /// ——有向三元组不折叠（底账事实，方向语义载荷）；溯源 id 供消费方
-/// 下钻（mem_get/mem_source），逻辑状态不标注（实体面不滤状态，T1 口径）。
+/// 下钻（memory_get/source_view），逻辑状态不标注（实体面不滤状态，T1 口径）。
 #[derive(serde::Serialize)]
 struct EntityEdgeDto {
     src: String,
@@ -4016,7 +4016,7 @@ const EVENTS_ROUTE_KINDS: [&str; 6] = [
 
 /// （M95 终审 F-1）payload 投影白名单键：id 三键 + M96 `trigger_at`
 /// （due 事件的呈现键——到期时刻对订阅方有信息量；**body 永不出**——
-/// events 路由是 skills 订阅面，正文经 MCP `mem_get` 按需取，沿 M95
+/// events 路由是 skills 订阅面，正文经 MCP `memory_get` 按需取，沿 M95
 /// 跨租户泄露教训）。query/signal/reason/pipeline/proposal_id/scope 等
 /// 一律不回显（检索原文等用户输入与管理面配置字段不出 authed 恒可读
 /// 的路由面——跨租户泄露面收敛）。

@@ -159,7 +159,7 @@ use lingtai_core::timeannot::TranscriptRender;
 use lingtai_core::tpointer::{content_pointer_of, owner_of_scope, rfc3339_date_face};
 use lingtai_ingest::extract::{IngestStats, RawMsg, segment_with_indices};
 use lingtai_mcp::{
-    AddMemoryRequest, MemoryBackend, MemoryDto, RestBackend, SearchError, TranscriptHitDto,
+    MemoryAddRequest, MemoryBackend, MemoryDto, RestBackend, SearchError, TranscriptHitDto,
 };
 
 use super::eval_datasets;
@@ -2377,7 +2377,7 @@ async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Result<Vec<Stri
         while spawned < n && set.len() < EVAL_CONCURRENCY {
             let b = shallow_backend(backend);
             let m = &dataset.memories[spawned];
-            let req = AddMemoryRequest {
+            let req = MemoryAddRequest {
                 type_: m.type_.to_string(),
                 body: m.body.clone(),
                 title: m.title.clone(),
@@ -2798,7 +2798,7 @@ fn pipeline_gold_segments(seed: &PipelineSeed, gold: &[usize]) -> Vec<String> {
 
 /// D 臂指针回溯（M91 T8，R-M91-11）：蒸馏 memory hit 的 sources 首
 /// `lt:t:` 指针（新格式 `lt:t:<machine>:<session_id>:<hash16>` 三段直取
-/// ——[`content_pointer_of`] 单指针语义，与 mem_source/audit 同源；encode
+/// ——[`content_pointer_of`] 单指针语义，与 source_view/audit 同源；encode
 /// 恒单指针，多指针时首指针胜）解析出段 session_id，经
 /// [`PipelineSeed::covers`] 判可达：指针段在 covers → 该段进 ranked；
 /// **无指针 / 旧格式 / 段不在 covers**（他库指针、轮换出局的段）→

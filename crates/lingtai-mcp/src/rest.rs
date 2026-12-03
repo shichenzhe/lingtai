@@ -4,21 +4,21 @@
 //! （`base` 是 serve 根地址）。错误约定：`get` 的 404 → `Ok(None)`；
 //! 其余非 2xx（含 5xx）→ `Err`，消息携带上游状态码与响应体。
 //!
-//! M41（R-M41-1）例外分叉——**mem_source 聚合内的单指针回溯**：基础设施
+//! M41（R-M41-1）例外分叉——**source_view 聚合内的单指针回溯**：基础设施
 //! 失败（传输错 / 5xx / 解码漂移）折 [`SourceEntry`] 的 kind=error entry
 //! 按指针隔离（一条坏指针不炸整聚合，聚合整体成功；分类见
 //! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（M34 doctrine：
 //! 显式呈错优于静默折叠，不吞越权信号）、404 仍 missing entry。聚合外
-//! 通道（get/search/add/capture 与 mem_source 的持有记忆行本体获取）
+//! 通道（get/search/add/capture 与 source_view 的持有记忆行本体获取）
 //! 错误约定不变。
 //!
 //! M8-T2 起：`auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
 //! 统一收口）随每次调用注入。
 //!
-//! M31 起（spec §A4-2）：`source`（mem_source）——GET `/api/memories/{id}`
+//! M31 起（spec §A4-2）：`source`（source_view）——GET `/api/memories/{id}`
 //! 取行后逐 `lt:t:` 指针 GET `/api/transcripts/{urlencoded 指针}?owner=`
 //! （T2 端点）聚合回溯响应。M34 起扩 `lt:e:` 簇指针：GET
-//! `/api/memories/{id}`（既有 mem_get 通道——serve 侧按 id get 无 status
+//! `/api/memories/{id}`（既有 memory_get 通道——serve 侧按 id get 无 status
 //! 滤，archived 原件放行）取关联记忆行聚合概要。M44 起（R-M44-8）记忆
 //! 指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→个人库原件 / L2
 //! 泛化件→项目库原件），同一 GET 通道回表。
@@ -29,9 +29,9 @@ use reqwest::StatusCode;
 use lingtai_core::model::ProposalPatch;
 
 use crate::{
-    AddMemoryRequest, CaptureEvent, GraphHitDto, MemSearchResponse, MemoryBackend, MemoryBrief,
-    MemoryDto, MemorySourceResponse, NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING,
-    SourceEntry, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
+    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
+    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry,
+    SourceViewResponse, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 use lingtai_core::backend::Event;
@@ -196,7 +196,7 @@ async fn read_err(r: reqwest::Response) -> (StatusCode, String) {
     (status, body)
 }
 
-/// （M41，R-M41-1）mem_source 聚合内**单指针回溯**失败的二分：
+/// （M41，R-M41-1）source_view 聚合内**单指针回溯**失败的二分：
 ///
 /// - [`Infra`](PointerFailure::Infra)：回溯基础设施失败（传输错 / 5xx /
 ///   解码漂移）——聚合循环折 kind=error entry 按指针隔离，一条坏指针
@@ -417,7 +417,7 @@ impl RestBackend {
     }
 
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
-    /// M41 毒指针隔离）mem_source 聚合：记忆行（既有 mem_get 通道）→
+    /// M41 毒指针隔离）source_view 聚合：记忆行（既有 memory_get 通道）→
     /// 逐指针分径——`lt:t:` 走 [`Self::trace_pointer`]（scope 反解 owner：
     /// `personal:<owner>`——team 等非个人 scope 无 owner，不出回溯 HTTP，
     /// 指针标 missing + R-M31-5 文案）；记忆指针族（`lt:e:`/`lt:promote:`/
@@ -429,7 +429,7 @@ impl RestBackend {
     /// ——传输错 / 5xx / 解码漂移）折 kind=error entry 按指针隔离（一条
     /// 坏指针不炸整聚合，序保持）；403 等越权信号（`Fatal`）仍 `?` 硬
     /// Err 炸聚合（M34 doctrine 不吞）。
-    async fn source_of(&self, mem: &MemoryDto) -> Result<MemorySourceResponse> {
+    async fn source_of(&self, mem: &MemoryDto) -> Result<SourceViewResponse> {
         let owner = owner_of_scope(&mem.scope);
         let mut sources = Vec::with_capacity(mem.sources.len());
         for ptr in mem.sources.iter() {
@@ -472,7 +472,7 @@ impl RestBackend {
             };
             sources.push(entry);
         }
-        Ok(MemorySourceResponse {
+        Ok(SourceViewResponse {
             memory: MemoryBrief {
                 id: mem.id.clone(),
                 title: mem.title.clone(),
@@ -605,10 +605,10 @@ impl MemoryBackend for RestBackend {
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-    ) -> Result<MemSearchResponse> {
+    ) -> Result<MemorySearchResponse> {
         // M47 T3：graph_hits 由 serve 端算（配置在服务端），本面纯中继
         // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
-        // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。空 → None
+        // 无锚/无匹配）解码为空集，memory_search wire 同态缺席。空 → None
         // （review Med）：实例键缺席与 outputSchema 非 required 声明一致。
         // M91 T4：transcript_hits 同款中继（serve 已渲染——snippet 直通
         // 不重渲染；空集 → 键缺席）。
@@ -616,11 +616,25 @@ impl MemoryBackend for RestBackend {
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
             .await
             .map_err(Into::<anyhow::Error>::into)?;
-        Ok(MemSearchResponse {
+        Ok(MemorySearchResponse {
             hits: resp.hits,
             graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
             transcript_hits: (!resp.transcript_hits.is_empty()).then_some(resp.transcript_hits),
         })
+    }
+
+    /// （M91 T4）身份感知检索覆写：rest 形态身份在 serve 端按呈递
+    /// token 解析（transcript 通道 owner 锚由服务端 guard 承担）——
+    /// 显式委托 [`Self::search`]。批 11 起 trait 零缺省实现
+    /// （spec §5.2——语义与原缺省体逐字节同）。
+    async fn search_as(
+        &self,
+        query: &str,
+        type_: Option<String>,
+        scope: Option<String>,
+        _owner: Option<&str>,
+    ) -> Result<MemorySearchResponse> {
+        self.search(query, type_, scope).await
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {
@@ -688,7 +702,7 @@ impl MemoryBackend for RestBackend {
         serde_json::from_str(&dtos).context("decode /api/due response (list_due)")
     }
 
-    async fn add(&self, req: AddMemoryRequest) -> Result<MemoryDto> {
+    async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {
         let url = self
             .base
             .join("/api/memories")
@@ -764,6 +778,30 @@ impl MemoryBackend for RestBackend {
             .context("decode deprecate-proposal response")
     }
 
+    /// （M78 R-M78-1）身份感知 edit 提案覆写：rest 形态治理由 serve 端
+    /// reader/writer ACL 承担（operator 身份在服务端）——显式委托
+    /// [`Self::propose_edit`]。批 11 起 trait 零缺省实现（spec §5.2
+    /// ——语义与原缺省体逐字节同）。
+    async fn propose_edit_as(
+        &self,
+        target_id: &str,
+        patch: ProposalPatch,
+        _operator: Option<&str>,
+    ) -> Result<MemoryDto> {
+        self.propose_edit(target_id, patch).await
+    }
+
+    /// （M78 R-M78-1）身份感知 deprecate 提案覆写：同 [`Self::propose_edit_as`]
+    /// 分工（治理在 serve 端）——显式委托 [`Self::propose_deprecate`]。
+    async fn propose_deprecate_as(
+        &self,
+        target_id: &str,
+        reason: &str,
+        _operator: Option<&str>,
+    ) -> Result<MemoryDto> {
+        self.propose_deprecate(target_id, reason).await
+    }
+
     /// （M52）反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
     /// "signal", "query"}` 三键（Option→null 键在场——serve 端同 schema）。
     /// 非 2xx 处置同 add（Err 消息携带上游状态码与响应体）；200 体不
@@ -786,6 +824,19 @@ impl MemoryBackend for RestBackend {
             bail!("POST /api/feedback failed: {status}: {body}");
         }
         Ok(())
+    }
+
+    /// （M78 R-M78-1）身份感知检索反馈覆写：rest 形态治理与事件 actor
+    /// 都在服务端（按呈递 token 解析）——显式委托 [`Self::feedback`]。
+    /// 批 11 起 trait 零缺省实现（spec §5.2——语义与原缺省体逐字节同）。
+    async fn feedback_as(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        _operator: Option<&str>,
+    ) -> Result<()> {
+        self.feedback(memory_id, signal, query).await
     }
 
     /// （M96 T5）ack 中继：POST `/api/memories/{id}/ack`（无请求体——
@@ -861,7 +912,7 @@ impl MemoryBackend for RestBackend {
         Ok((decoded.events.into_iter().map(Event::from).collect(), scan))
     }
 
-    async fn capture(&self, ev: CaptureEvent) -> Result<()> {
+    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
         let url = self
             .base
             .join("/api/capture")
@@ -881,8 +932,20 @@ impl MemoryBackend for RestBackend {
         Ok(())
     }
 
-    async fn source(&self, id: &str) -> Result<Option<MemorySourceResponse>> {
-        // 记忆行经既有 mem_get 通道（404 → None 契约复用）
+    /// （M76 D 分面）身份感知 capture 覆写：rest 形态 owner 由 serve 端
+    /// 按呈递 token 解析（客户端不可声明租户，M18 铁则）——显式委托
+    /// [`Self::capture`]。批 11 起 trait 零缺省实现（spec §5.2——语义
+    /// 与原缺省体逐字节同）。
+    async fn capture_with_owner(
+        &self,
+        ev: SessionCaptureEvent,
+        _owner: Option<&str>,
+    ) -> Result<()> {
+        self.capture(ev).await
+    }
+
+    async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {
+        // 记忆行经既有 memory_get 通道（404 → None 契约复用）
         match self.get(id).await? {
             Some(mem) => self.source_of(&mem).await.map(Some),
             None => Ok(None),

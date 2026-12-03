@@ -1,6 +1,6 @@
 //! graph_hits 消费面原语：线性化三元组（GraphHit）、邻域子图两类型、
 //! scope 锚定判定（graph_hits_anchor）与最小参与长度常量——REST
-//! `/api/search` 与 MCP mem_search 两消费面共用单点。
+//! `/api/search` 与 MCP memory_search 两消费面共用单点。
 
 /// graph_hits 实体匹配的最小参与长度（终审收窄）：token 与实体名
 /// （均归一化后）`chars().count()` 达本值才参与互相包含判定。
@@ -26,7 +26,7 @@ pub struct GraphHit {
     pub predicate: String,
     /// 关系宾语实体规范化名。
     pub dst_name: String,
-    /// 溯源记忆 id（消费方下钻锚：mem_get/mem_source）。
+    /// 溯源记忆 id（消费方下钻锚：memory_get/source_view）。
     pub source_memory_id: String,
     /// 溯源记忆当前状态（见类型注）。
     pub src_status: String,

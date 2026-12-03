@@ -7,7 +7,7 @@
 //!   的服务端落点）：命中 → pending（本门禁唯一改变落点状态的面——该
 //!   路径现状直落 active，是唯一绕过审核队列的写入面）；未命中 → active
 //!   （现状）。update 分支与 PATCH 同属"编辑既有"——版本链可回滚，不设门。
-//! - REST save（`POST /api/memories`）与 MCP `mem_add`：经
+//! - REST save（`POST /api/memories`）与 MCP `memory_add`：经
 //!   [`crate::AppState.mcp.backend`]（DirectBackend）**恒落 pending**
 //!   （M1 起的审核队列语义，早于本门禁），命中与否都进人工审核——门禁
 //!   对这两面天然满足，无行为变化（`api_roundtrip` 测试与冻结
@@ -31,7 +31,7 @@ pub struct GovernanceCfg {
     pub require_approval: Vec<String>,
     /// 用户写入面自动审：置信度阈值（缺省缺省 = **关**，恒 pending 零
     /// 漂移）。Some(x) 时 DirectBackend 注入 [`AutoReviewPolicy`]——
-    /// REST save / MCP mem_add 落 pending 后 confidence ≥ x 自动批
+    /// REST save / MCP memory_add 落 pending 后 confidence ≥ x 自动批
     /// Active（procedural 恒豁免；版本链快照可回滚 + memories.approved
     /// 审计 reason=`auto:confidence≥x`）。
     pub auto_approve_min_confidence: Option<f64>,

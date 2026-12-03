@@ -20,7 +20,7 @@
   <g>
     <rect x="170" y="118" width="170" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
     <text x="255" y="143" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">REST save</text>
-    <text x="255" y="163" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">MCP mem_add</text>
+    <text x="255" y="163" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">MCP memory_add</text>
   </g>
   <line x1="344" y1="150" x2="376" y2="150" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
   <g>
@@ -77,8 +77,8 @@
   </g>
   <g>
     <rect x="170" y="386" width="170" height="64" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="255" y="411" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">mem_edit /</text>
-    <text x="255" y="431" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">mem_deprecate</text>
+    <text x="255" y="411" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">memory_edit /</text>
+    <text x="255" y="431" font-size="12" font-weight="bold" fill="#202124" text-anchor="middle">memory_deprecate</text>
   </g>
   <line x1="344" y1="418" x2="376" y2="418" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
   <g>

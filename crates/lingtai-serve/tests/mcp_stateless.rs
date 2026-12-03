@@ -534,7 +534,7 @@ fn find_subscription_id(v: &serde_json::Value) -> Option<serde_json::Value> {
 
 // ---- 1. stateless 身份链贯穿：钳制与 legacy session 同语义 ----
 
-/// stateless 请求身位贯穿：普通用户（bob）JWT 直发 tools/call mem_search，
+/// stateless 请求身位贯穿：普通用户（bob）JWT 直发 tools/call memory_search，
 /// 钳制语义与 legacy session 一致（IdentityPart 从 stateless Parts 读得，
 /// 恒钳 personal:bob——播种即 bob 本人，非超管 owner 强制）。
 #[tokio::test]
@@ -543,11 +543,11 @@ async fn stateless_identity_flows_and_clamps() {
     let bob_token = create_user(&fx.app, ADMIN_TOKEN, "bob").await;
     let jwt = user_jwt(&fx.app, &bob_token).await;
 
-    // bob 本人播种（非超管 mem_add，owner 强制 sub=bob → personal:bob）
+    // bob 本人播种（非超管 memory_add，owner 强制 sub=bob → personal:bob）
     let seed_body = mcp_tools_call(
         &fx.app,
         Some(&format!("Bearer {bob_token}")),
-        "mem_add",
+        "memory_add",
         serde_json::json!({
             "type": "episodic",
             "body": format!("{SEED_KW} stateless 钳制播种样本正文")
@@ -563,14 +563,14 @@ async fn stateless_identity_flows_and_clamps() {
         &fx.app,
         Some(&format!("Bearer {jwt}")),
         "tools/call",
-        serde_json::json!({ "name": "mem_search", "arguments": { "query": SEED_KW } }),
+        serde_json::json!({ "name": "memory_search", "arguments": { "query": SEED_KW } }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let msg = rpc_message(resp).await;
     assert!(
         msg.get("error").is_none(),
-        "stateless mem_search 应成功：{msg}"
+        "stateless memory_search 应成功：{msg}"
     );
     let hits = tool_payload(&msg)["hits"].as_array().cloned().unwrap();
     assert!(!hits.is_empty(), "应命中本人播种");
@@ -722,7 +722,7 @@ async fn subscriptions_listen_establishes_and_acks() {
 
 /// M95 播种（M92 direct.rs `list_skills_active_procedural_only` 的 mk 形态
 /// 迁移）：core 直插 Active 行——供给面只收 active procedural，wire 播种
-/// 不走 mem_add（恒落 pending 必被面级过滤，须绕过审批流直插；brief 裁定）。
+/// 不走 memory_add（恒落 pending 必被面级过滤，须绕过审批流直插；brief 裁定）。
 async fn seed_row(
     lt: &Arc<Lingtai>,
     type_: MemoryType,
@@ -1167,7 +1167,7 @@ async fn stateless_post_without_mcp_method_header_is_400() {
     );
 }
 
-/// 终审必带：stateless 超管直通——super Bearer 的 tools/call mem_search
+/// 终审必带：stateless 超管直通——super Bearer 的 tools/call memory_search
 /// 全域自由（scope 不钳 personal:*——M76 双径自由路径 None 透传 = 无过滤
 /// 全库），与 legacy 面 `super_token_free`（mcp_identity.rs）同语义。
 #[tokio::test]
@@ -1194,12 +1194,15 @@ async fn stateless_super_free_scope() {
         &fx.app,
         Some(&format!("Bearer {ADMIN_TOKEN}")),
         "tools/call",
-        serde_json::json!({ "name": "mem_search", "arguments": { "query": SUPER_KW } }),
+        serde_json::json!({ "name": "memory_search", "arguments": { "query": SUPER_KW } }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let msg = rpc_message(resp).await;
-    assert!(msg.get("error").is_none(), "超管 mem_search 应成功：{msg}");
+    assert!(
+        msg.get("error").is_none(),
+        "超管 memory_search 应成功：{msg}"
+    );
     let hits = tool_payload(&msg)["hits"].as_array().cloned().unwrap();
     let hit_ids: Vec<&str> = hits.iter().filter_map(|h| h["id"].as_str()).collect();
     assert!(

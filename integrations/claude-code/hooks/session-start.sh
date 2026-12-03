@@ -4,7 +4,7 @@
 # （env 优先于 ~/.lingtai/config.toml 的 [client] auth_token；缺省不发送）
 command -v lingtai >/dev/null 2>&1 || exit 0
 echo "【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。"
-echo "需要详情时调用 MCP 工具 mem_search / mem_get；用户要求记住某条时调用 mem_add。"
+echo "需要详情时调用 MCP 工具 memory_search / memory_get；用户要求记住某条时调用 memory_add。"
 lingtai index --scope "personal:${LINGTAI_USER:-default}" --max-lines 200 2>/dev/null || exit 0
 # M92：skill 目录注入（成熟模式第三件——会话启动推送，agent 不会自发发现
 # 发现工具）：active procedural 记忆的 skill 投影目录，与 .claude/skills 落盘
@@ -22,6 +22,6 @@ if [ -n "$due_list" ]; then
   echo ""
   echo "【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）："
   echo "$due_list"
-  echo "详情用 mem_get；处理完成后调用 mem_ack 摘除提醒。"
+  echo "详情用 memory_get；处理完成后调用 reminder_ack 摘除提醒。"
 fi
 exit 0
