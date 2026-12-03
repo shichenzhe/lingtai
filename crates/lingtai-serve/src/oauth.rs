@@ -40,6 +40,10 @@ use axum::response::{Html, IntoResponse, Response};
 use lingtai_core::Lingtai;
 use serde::Deserialize;
 
+// base64url 解码原语在 lingtai-identity::jwt（JWT 验签迁 identity 时
+// 归位；此处回引——authorize 的 PKCE challenge 字符集校验消费）。
+use lingtai_identity::b64url_decode;
+
 // ---- base64url（RFC 4648 §5：字母表 A-Za-z0-9-_，无 padding） ----
 
 /// base64url 字母表（标准 base64 的 62/63 位换 `+`/`/` 为 `-`/`_`，
@@ -75,43 +79,7 @@ pub(crate) fn b64url_encode(data: &[u8]) -> String {
     out
 }
 
-/// base64url 解码（逆运算，fail-closed）：非法字符（含标准 base64 的
-/// `+`/`/` 与 padding `=`，及任何字母表外字符）→ `None`；长度残 1 字符
-/// （%4==1，不可能来自任何字节组编码）→ `None`。残组的低位填充位
-/// （非 canonical 输入）不校验——只守字符集与长度两道硬界。
-/// Task 2 起生产消费：authorize 的 code_challenge 字符集校验
-/// （[`valid_challenge`]）经此拒字母表外输入。
-pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
-    // %4==1 无合法来源：3 字节→4 字符、2→3、1→2、0→0，残数只可能是
-    // 0/2/3
-    if s.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() * 3 / 4 + 2);
-    // 6bit 流式拼装：攒满 8bit 出一字节，尾部不足 8bit 的填充位丢弃
-    let mut buffer: u32 = 0;
-    let mut bits: u32 = 0;
-    for &c in s.as_bytes() {
-        let v = match c {
-            b'A'..=b'Z' => u32::from(c - b'A'),
-            b'a'..=b'z' => u32::from(c - b'a') + 26,
-            b'0'..=b'9' => u32::from(c - b'0') + 52,
-            b'-' => 62,
-            b'_' => 63,
-            // 字母表外（含 + / =）即拒
-            _ => return None,
-        };
-        buffer = (buffer << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
-// ---- JWT HS256 签发/验签（R-M73-4；JWS RFC 7515 §4.1.1 三段式紧凑形态） ----
+// ---- JWT HS256 签发（验签原语在 lingtai-identity::jwt） ----
 
 /// 签发 JWT（HS256）：header 固定 `{"alg":"HS256","typ":"JWT"}`（键序
 /// 固定 alg,typ——本工作区 serde_json 未启 `preserve_order`，Map 按
@@ -131,52 +99,6 @@ pub(crate) fn sign_jwt(claims: &serde_json::Value, key: &[u8]) -> String {
     let sig =
         crate::webhook_sched::hmac_sha256(key, format!("{header_b64}.{claims_b64}").as_bytes());
     format!("{header_b64}.{claims_b64}.{}", b64url_encode(&sig))
-}
-
-/// 验签 JWT（HS256，fail-closed 逐步收紧）：
-/// 1. `split('.')` 恰三段，否则 `None`；
-/// 2. 各段 b64url 解码 + header/claims UTF-8 解 JSON（任一失败 → `None`）；
-/// 3. header.alg == "HS256" 否则 `None`——**算法白名单**（防 `none`/
-///    算法混淆攻击：验签方绝不接受 header 自述的其它算法）；
-/// 4. 对 wire 字节重算 HMAC，与签名段恒时比较（复用
-///    [`crate::auth::constant_time_eq`]——长度差折叠进累加器 + 逐字节
-///    XOR 累积，无提前退出；长度非秘密可先行短路，本实现直接交折叠）；
-/// 5. claims.exp（u64）> now_secs 否则 `None`（严格大于，等于即过期）；
-///    exp 缺失/非 u64 → `None`（fail-closed：无期限的 token 不放行）；
-/// 6. 全过 → `Some(claims)`。
-///
-/// 生产消费：auth_mw 第五通道（auth.rs，Bearer 三段 heuristic 命中后
-/// 验签注入身份）。
-pub(crate) fn verify_jwt(token: &str, key: &[u8], now_secs: u64) -> Option<serde_json::Value> {
-    // 1. 恰三段
-    let mut parts = token.split('.');
-    let header_b64 = parts.next()?;
-    let claims_b64 = parts.next()?;
-    let sig_b64 = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    // 2. 解码 + 解 JSON（from_slice 内含 UTF-8 校验）
-    let header: serde_json::Value = serde_json::from_slice(&b64url_decode(header_b64)?).ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&b64url_decode(claims_b64)?).ok()?;
-    let sig = b64url_decode(sig_b64)?;
-    // 3. 算法白名单
-    if header.get("alg")?.as_str()? != "HS256" {
-        return None;
-    }
-    // 4. 恒时 MAC 比较（signing_input 用 token 的 wire 段原样，不重组）
-    let signing_input = format!("{header_b64}.{claims_b64}");
-    let expect = crate::webhook_sched::hmac_sha256(key, signing_input.as_bytes());
-    if !crate::auth::constant_time_eq(&sig, &expect) {
-        return None;
-    }
-    // 5. exp 严格大于当前时刻（缺失/非 u64 fail-closed）
-    let exp = claims.get("exp")?.as_u64()?;
-    if exp <= now_secs {
-        return None;
-    }
-    // 6. 全过
-    Some(claims)
 }
 
 // ---- OAuth 运行态 + AS 端点组（M73 Task 2） ----
@@ -1100,6 +1022,9 @@ pub fn validate_oauth(cfg: &OAuthCfg) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // 验签原语在 lingtai-identity::jwt（签发 sign_jwt 在本模块——测试
+    // 锁签发/验签对）
+    use lingtai_identity::verify_jwt;
 
     /// RFC 4648 §5 base64url 向量：2 字节残组 → 3 字符无 padding
     /// （0xfb 0xff → `-_8`）；常规组（`fo` → `Zm8`）。

@@ -1,8 +1,9 @@
 //! 身份域 crate：请求身份上下文（AuthContext / MCP 工具层 MemIdentity）、
 //! token 身份表（AuthIdentities 两源解析）、凭证原语（token 生成 /
-//! sha256 哈希 / 恒时比较）与 scope 授权门（role_for 五层序 +
-//! ScopeGuard 三快照判定）。传输面（auth_mw 中间件、登录页、OAuth AS
-//! 端点）驻 serve（组合根侧）。
+//! sha256 哈希 / 恒时比较）、JWT HS256 验签原语与 scope 授权门（role_for
+//! 五层序 + ScopeGuard 三快照判定）；鉴权中间件 auth_mw（九段判定 →
+//! AuthStep 显式有序链）与放行路径表 PUBLIC_PATHS（挂载/放行同源）。
+//! 登录页与 OAuth AS 端点等传输壳驻 serve（组合根侧）。
 //!
 //! 五形态鉴权叠加关系（后者依赖前者）：
 //! ```text
@@ -17,6 +18,8 @@ pub mod context;
 pub mod credentials;
 pub mod guard;
 pub mod identities;
+pub mod jwt;
+pub mod middleware;
 
 pub use context::{AuthContext, MemIdentity};
 pub use credentials::{constant_time_eq, generate_user_token, sha256_hex};
@@ -25,3 +28,9 @@ pub use guard::{
     team_management_denied, user_management_denied,
 };
 pub use identities::{AuthIdentities, SUPER_USER};
+pub use jwt::{b64url_decode, hmac_sha256, verify_jwt};
+pub use middleware::{
+    AuthChainCtx, AuthStep, PUBLIC_PATHS, PublicPath, StepOutcome, auth_mw, bearer_token,
+    cookie_token, default_chain, found_redirect, inject_identity, public_path, set_auth_cookie,
+    x_lingtai_token,
+};

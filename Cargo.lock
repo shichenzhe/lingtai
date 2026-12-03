@@ -2191,7 +2191,9 @@ name = "lingtai-identity"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
+ "form_urlencoded",
  "lingtai-store",
  "rand 0.9.5",
  "serde_json",

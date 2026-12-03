@@ -1301,22 +1301,30 @@ pub fn build_router_with_identities(
     // /mcp 面同款）后 merge 进主 router——限流覆盖语义与 M68 一致
     //（register 是无认证开放注册面，spec §5 风险表明示靠限流窗兜），
     // 不动 api.rs 的 router 构造。oauth 缺席（None）＝空子 router，
-    // 零路由零漂移（R-M73-7）；auth_mw 对这些路径的公开放行判定在
-    // auth.rs（路由不在场时判定落空无害，404 由 router 自然出）。
+    // 零路由零漂移（R-M73-7）；路由路径字面量与 auth_mw 放行表同源
+    //（PUBLIC_PATHS 单一权威，经 `auth::public_path` 取径——挂载与
+    // 放行两处不会漂移；路由不在场时判定落空无害，404 由 router
+    // 自然出）。
     let oauth_router = if st.oauth.is_some() {
         let routes = axum::Router::<Arc<AppState>>::new()
             .route(
-                "/.well-known/oauth-authorization-server",
+                auth::public_path("/.well-known/oauth-authorization-server"),
                 axum::routing::get(oauth::well_known_as),
             )
             .route(
-                "/.well-known/oauth-protected-resource",
+                auth::public_path("/.well-known/oauth-protected-resource"),
                 axum::routing::get(oauth::well_known_rs),
             )
-            .route("/oauth/register", axum::routing::post(oauth::register))
-            .route("/oauth/token", axum::routing::post(oauth::token))
             .route(
-                "/oauth/authorize",
+                auth::public_path("/oauth/register"),
+                axum::routing::post(oauth::register),
+            )
+            .route(
+                auth::public_path("/oauth/token"),
+                axum::routing::post(oauth::token),
+            )
+            .route(
+                auth::public_path("/oauth/authorize"),
                 axum::routing::get(oauth::authorize_get).post(oauth::authorize_post),
             );
         match rate_limiter.clone() {
@@ -1357,11 +1365,20 @@ pub fn build_router_with_identities(
             // AppState，cookie 配置单源在身份表；换发流由中间件直读）
             let cookie_secure = ids.cookie_secure();
             router
-                // M50 Task 7：GET 条件渲染（未配置 = M8 起静态提示页逐字节
-                // 零漂移 / 配置 = 表单）+ POST 表单壳（管道在 crate::login；
-                // 未配置态 handler 恒 404——与 /api/auth/login 同口径）
-                .route("/login", auth::login_route(cookie_secure))
-                .layer(axum::middleware::from_fn_with_state(ids, auth::auth_mw))
+                // GET 条件渲染（未配置 = 静态提示页逐字节零漂移 / 配置 =
+                // 表单）+ POST 表单壳（管道在 crate::login；未配置态
+                // handler 恒 404——与 /api/auth/login 同口径）；路径与
+                // auth_mw 放行表同源（PUBLIC_PATHS 单一权威）
+                .route(
+                    auth::public_path("/login"),
+                    auth::login_route(cookie_secure),
+                )
+                // 中间件 = lingtai-identity auth_mw（九段判定→AuthStep
+                // 有序链）；state 经适配壳 identity_core 转交 identity 内芯
+                .layer(axum::middleware::from_fn_with_state(
+                    ids.identity_core(),
+                    auth::auth_mw,
+                ))
         }
         None => router,
     }

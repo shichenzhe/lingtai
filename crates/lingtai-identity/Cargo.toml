@@ -14,9 +14,14 @@ serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 # 凭证原语：token 生成（32 字节随机；rand 0.9 已在 ulid 树内，零新增
-# 外部代码）与 sha256(token) hex 存储/查表
+# 外部代码）与 sha256(token) hex 存储/查表；JWT HS256 验签的 HMAC 手写
+# 两轮 SHA-256 同吃 sha2
 rand.workspace = true
 sha2.workspace = true
+# AuthStep 有序链（对象安全 async trait）；查询串拆解（?token= 换 cookie
+# 流；axum 传递依赖已在树内，零新增代码）
+async-trait.workspace = true
+form_urlencoded = "1.2"
 
 [dev-dependencies]
 tokio.workspace = true
