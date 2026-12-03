@@ -2176,7 +2176,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "lingtai-core",
  "lingtai-store",
  "lingtai-types",
  "neo4rs",

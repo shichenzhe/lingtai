@@ -999,7 +999,7 @@ mod age_escape_tests {
 /// 跨服务边镜像钩子——replace_edges 表写
 /// **提交成功后**的图同步分派接口。与 AGE 的 [`lingtai_store::pg::EdgeSyncHook`]
 /// （事务内嵌、表图同生共死强一致）相对：Neo4j 跨进程无跨库事务，本
-/// 钩子由门面（[`lingtai_core::Lingtai::replace_edges`]）在表提交后调用；失败
+/// 钩子由 [`GraphService::replace_edges`] 在表提交后调用；失败
 /// 语义 = **warn + 计数不回滚**（表恒为源纪律；镜像允许暂时
 /// 落后，serve 启动 [`GraphBackend::rebuild_graph`] 全量收敛）——即
 /// 「同事务强一致（AGE）vs 最终一致 + 重启收敛（Neo4j）」的级别分野
@@ -1008,7 +1008,8 @@ mod age_escape_tests {
 pub trait EdgeMirrorHook: Send + Sync {
     /// `edges` 为本批全换后的新边集（与 EdgeSyncHook 同口径：canonical
     /// 归一前的入参原样，钩子内自行归一）；空批 = 纯删形态。返回 Err =
-    /// 调用方（门面）兜底 warn（仍不回滚表——表已提交）。
+    /// 调用方（[`GraphService::replace_edges`]）兜底 warn（仍不回滚表——
+    /// 表已提交）。
     async fn after_edges_committed(&self, src_id: &str, edges: &[NewEdge]) -> Result<()>;
 }
 
@@ -1125,9 +1126,7 @@ impl Neo4jGraph {
     /// 由已就绪驱动构造（attach 内部用；测试夹具的死端口注入面——池
     /// 惰性建连使「构造成功 + 后续语句必败」可组合，失败容错用例借此
     /// 免容器停启）。
-    /// 生产禁用——跨 crate 测试可见性所需的过渡面（批 12+ 收敛）。
-    #[doc(hidden)]
-    pub fn from_graph(graph: neo4rs::Graph, store: Arc<dyn StoreBackend>) -> Self {
+    fn from_graph(graph: neo4rs::Graph, store: Arc<dyn StoreBackend>) -> Self {
         Self {
             graph,
             store,
@@ -1195,10 +1194,9 @@ impl Neo4jGraph {
     }
 
     /// 清空图内 Memory 顶点（测试夹具用；rebuild 自带清空——本口独立
-    /// 暴露供夹具）。生产禁用——跨 crate 测试可见性所需的过渡面（批 12+
-    /// 收敛）。
-    #[doc(hidden)]
-    pub async fn wipe_for_test(&self) -> Result<()> {
+    /// 暴露供夹具）。
+    #[cfg(test)]
+    async fn wipe_for_test(&self) -> Result<()> {
         let mut txn = self.graph.start_txn().await.context("begin tx for wipe")?;
         txn.run(neo4rs::query("MATCH (n:Memory) DETACH DELETE n"))
             .await
@@ -2593,5 +2591,105 @@ mod graph_tests {
                 "seed#{i} hops={hops} scope={scope:?}：AGE = Neo4j（三实现集合一致）"
             );
         }
+    }
+
+    /// ⑭ Neo4j 失败容错：表写成功 + 镜像失败 → GraphService
+    /// replace_edges 照常 Ok、**表不回滚**、失败计数可见（+warn，日志
+    /// 面）。失败注入 = 死端口驱动（neo4rs 池惰性建连：构造成功、语句
+    /// 必败——免容器停启）。表恒为源的最终一致纪律直证。
+    #[tokio::test]
+    async fn neo4j_mirror_failure_warns_counts_and_never_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = sqlite_arc(&dir);
+        let svc = GraphService::new(Arc::clone(&store));
+        let dead = neo4rs::Graph::new("neo4j://127.0.0.1:1", "neo4j", "x")
+            .await
+            .expect("死端口池构造（惰性建连成功）");
+        let n4 = Arc::new(Neo4jGraph::from_graph(dead, Arc::clone(&store)));
+        svc.set_edge_mirror(n4.clone());
+        let a = store
+            .add_memory(&nm("容错锚甲", "personal:hjx"))
+            .await
+            .unwrap();
+        let b = store
+            .add_memory(&nm("容错锚乙", "personal:hjx"))
+            .await
+            .unwrap();
+        // 表写成功 + 镜像失败：Ok 返回（不回滚不报错）、表有边、计数 +1
+        svc.replace_edges(&a.id, &[new_edge(&b.id, 0.55)])
+            .await
+            .expect("镜像失败不得使表写失败（表恒为源）");
+        let table = store
+            .edges_for(std::slice::from_ref(&a.id), 1)
+            .await
+            .unwrap();
+        assert_eq!(table.len(), 1, "表已提交不回滚（表恒为源）");
+        assert!((table[0].weight - 0.55).abs() < 1e-9, "表侧 weight 原值");
+        assert_eq!(n4.mirror_failure_count(), 1, "镜像失败计数可见（+1）");
+        // 第二轮：计数累加；表侧全换语义照常（0.55 → 0.6）
+        svc.replace_edges(&a.id, &[new_edge(&b.id, 0.6)])
+            .await
+            .expect("连续失败仍不阻断表写");
+        let table2 = store
+            .edges_for(std::slice::from_ref(&a.id), 1)
+            .await
+            .unwrap();
+        assert_eq!(table2.len(), 1, "表侧全换语义不受镜像失败影响");
+        assert!((table2[0].weight - 0.6).abs() < 1e-9, "表侧 weight 更新");
+        assert_eq!(n4.mirror_failure_count(), 2, "计数累加（每次失败都计）");
+    }
+
+    /// ⑮ 镜像正向链（17687 真容器）：GraphService replace_edges 提交
+    /// 后镜像即时反映，且**全换语义同镜像**（缩批删旧边——mirror_replace
+    /// 删触达 + 建新集同事务）；服务层邻域查询委托 Neo4j 后端（sqlite 表
+    /// + Neo4j 图的解耦组合在服务层打通）。
+    #[tokio::test]
+    async fn neo4j_mirror_replace_semantics_on_service() {
+        let Some((uri, user, pass)) = neo4j_env() else {
+            eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，Neo4j 用例跳过");
+            return;
+        };
+        let _g = NEO4J_GUARD.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = sqlite_arc(&dir);
+        let n4 = Arc::new(
+            Neo4jGraph::attach(&uri, &user, &pass, Arc::clone(&store))
+                .await
+                .expect("attach Neo4j 容器"),
+        );
+        n4.wipe_for_test().await.unwrap();
+        let svc = GraphService::new(Arc::clone(&store));
+        svc.set_graph_backend(n4.clone());
+        svc.set_edge_mirror(n4.clone());
+        let mut ms = Vec::new();
+        for i in 0..3 {
+            ms.push(
+                store
+                    .add_memory(&nm(&format!("镜像锚{i}"), "personal:hjx"))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut ids: Vec<&str> = ms.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        // 全换镜像：一批两边 → 图 2 边（提交后即时同步）
+        svc.replace_edges(ids[1], &[new_edge(ids[0], 0.5), new_edge(ids[2], 0.6)])
+            .await
+            .unwrap();
+        let s1 = svc
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s1.edges.len(), 2, "镜像即时反映（表提交后同步）");
+        // 缩批：一批一边 → 图 1 边（删触达同镜像——全换不留旧）
+        svc.replace_edges(ids[1], &[new_edge(ids[0], 0.5)])
+            .await
+            .unwrap();
+        let s2 = svc
+            .graph_neighborhood(&[ids[0].to_string()], 2, None)
+            .await
+            .unwrap();
+        assert_eq!(s2.edges.len(), 1, "全换语义镜像（缩批删旧边）");
+        assert_eq!(n4.mirror_failure_count(), 0, "真容器正向链零失败计数");
     }
 }
