@@ -881,7 +881,7 @@ pub async fn token(
     let Ok(Form(p)) = form else {
         return token_error("invalid_request");
     };
-    // grant 白名单分派（两形态共用端点
+    // grant 白名单分派（两形态共用端点）
     match p.grant_type.as_str() {
         "authorization_code" => token_authorization_code(&st, &oa, &headers, &p).await,
         "refresh_token" => token_refresh(&st, &oa, &headers, &p).await,
