@@ -4,7 +4,7 @@
 
 **本文档是什么。** LingTai（灵台）的架构全景——一个自托管 Agent 记忆中枢的数据模型、身份与访问、写入路径、检索、Dream 提炼管道、治理、运维与已知边界。描述当前实现现状（截至 2026-11-29）；与代码不一致处一律以代码为准。
 
-**一句话主张。** 灵台是一本人人可审计的唯一底账，其余一切——检索、离线提炼、客户端适配、人工治理——都是叠加在这本底账之上的视图：存储是唯一事实源、`lingtai-serve` 是唯一写入点，全部能力遵循四条常设规则——唯一事实源、双后端等价、零漂移降级、治理门（§1）。
+**一句话主张。** 灵台是一本人人可审计的唯一底账，其余一切——检索、离线提炼、客户端适配、人工治理——都是叠加在这本底账之上的视图：存储是唯一事实源、`lingtai-server` 是唯一写入点，全部能力遵循四条常设规则——唯一事实源、双后端等价、零漂移降级、治理门（§1）。
 
 ![五层架构](images/architecture-layers.zh-CN.svg)
 
@@ -48,7 +48,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 ### 2.1 五层鸟瞰
 
 - **L0——底账（存储）。** 存储抽象现居 `lingtai-store`（批 2；`lingtai-core` 留路径 shim）：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。批 3 起两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以九个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
-- **L1——服务（`lingtai-serve`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
+- **L1——服务（`lingtai-server`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
 - **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、decay 衰减、link 连边、entity 实体抽取、promote 晋升共享。采集适配层从 11 家 Agent 格式加一个 docs 通道喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
 - **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十一件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。M95 在工具面之外增补 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，§6.7），资源订阅通知经 `subscriptions/listen` 点亮。
 - **L4——治理。** 叠在一切之上的人工审核面与护栏：`/review` 队列、写入门禁（require_approval）、TTL 与保留、矛盾裁决队列、ACL/团队/档位管理、append-only events 审计、per-user 导出/抹除。
@@ -133,11 +133,11 @@ lingtai/
 │   │   └── timeannot.rs #   TranscriptRender + 确定性时间标注原语（无 LLM、
 │   │                    #   无 IO）
 │   ├── lingtai-graph    # 图谱域落地（批 8；依赖 types+store，Lingtai 门面保留
-│   │                    #   一行委托；过渡期 dev-dep 循环——门面级集成测试
-│   │                    #   （tests/facade.rs）经 lingtai-core 断言、驻
-│   │                    #   integration 目标——graph dev 依赖 core 而 core
-│   │                    #   产线依赖 graph，两目标链接同一 rlib（E0277
-│   │                    #   双副本死结的解法）；过渡面批 12+ 收敛）——
+│   │                    #   一行委托；过渡期 dev-dep 循环批 12 已收敛——
+│   │                    #   tests/facade.rs 退役（镜像失败/真容器两用例
+│   │                    #   降级 GraphService+Store 层断言内联 lib 内嵌
+│   │                    #   测试、缺省装配用例归 core 侧 facade_tests；
+│   │                    #   dev-deps 仅剩 tempfile）——
 │   │   ├── lib.rs       #   GraphBackend 独立 trait（不扩 StoreBackend），
 │   │   │                #   三实现：RelationalGraph（递归 CTE 语义经
 │   │   │                #   edges_for 复用）/ AgeGraph（openCypher 镜像，
@@ -155,7 +155,7 @@ lingtai/
 │   │                    #   graph_hits_anchor + search_graph_hits 管线——
 │   │                    #   REST /api/search 与 MCP memory_search 两消费面
 │   │                    #   共用单点
-│   ├── lingtai-identity # 身份域落地（批 9；自 lingtai-serve 刻出——serve
+│   ├── lingtai-identity # 身份域落地（批 9；自 lingtai-server 刻出——serve
 │   │                    #   由此全卸 rand/ldap3 产线依赖（form_urlencoded/
 │   │                    #   sha2 降 dev-deps 供 tests/ 五件测试夹具）；
 │   │                    #   五形态叠加关系是 crate doc 的一图（§4.1 引述）——
@@ -239,14 +239,26 @@ lingtai/
 │   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity——
 │   │                    #   lingtai-identity 定义〔批 9〕、此处 re-export /
 │   │                    #   resolve_scope/行级门）
-│   ├── lingtai-serve    # axum：REST + /mcp streamable-http + 零 JS UI + auth（auth
+│   ├── lingtai-server    # axum：REST + /mcp streamable-http + 零 JS UI + auth（auth
 │   │                    #   域实现体批 9 起归 lingtai-identity；serve 留组合根
 │   │                    #   装配面 + REST/UI 登录传输壳）+
 │   │                    #   备份调度 + dream_sched（十一 pass；判别/生成双客户端
 │   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；
 │   │                    #   [llm.vision] → docs 图片描述，缓存 <data_dir>/imgcache）
 │   │                    #   / due_sched（M96 到期触发扫描；[prospective] scan_secs）
-│   │                    #   + governance + l0；集群角色分派：role=api 无状态副本
+│   │                    #   + governance + session_summary（L0 面——模块批 12
+│   │                    #   更名；路由 /api/l0 与配置键零改）；批 12 结构：
+│   │                    #   src/api/ 分域（mod.rs=router+跨域助手；十域文件：
+│   │                    #   search/memories/transcripts/handoffs/conflicts/dream/users/admin/events/graph）、
+│   │                    #   组合根拆件
+│   │                    #   （config.rs+config/tests.rs+storage.rs+run.rs，
+│   │                    #   run()=prepare→wire→serve_loop）、sched.rs=
+│   │                    #   spawn_tick_loop 共享骨架（Template Method——
+│   │                    #   五件 interval tick 循环同构化，backup 保留
+│   │                    #   sleep 形态）、dream_sched 迭代
+│   │                    #   lingtai_dream::PASS_ORDER 表驱动分派（+serve 侧
+│   │                    #   分派锁互锁测试）；
+│   │                    #   集群角色分派：role=api 无状态副本
 │   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
 │   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
 │   └── lingtai-cli      # lingtai 二进制（19 顶层子命令 + config 3 子命令）
@@ -256,8 +268,9 @@ lingtai/
 ├── scripts/                    # test-all.sh 标准全量门槛入口 + accept-m3.sh（PG serve
 │                               #   端到端验收；契约文档 docs/frozen-contracts.md）
 │                               #   + devlog-bootstrap.sh
-├── config.example.toml         # 单机示例（冻结：零生效键）
-└── config.server.example.toml  # PG 团队部署模板
+├── config.example.toml         # 单机参考配置（全键+缺省值+注释；能力段
+│                               #   键以注释示例文档化）
+└── config.server.example.toml  # PG 团队部署模板（同键集）
 ```
 
 > **迁移中（crate 重构，2026-12-02 起）**：`lingtai-types` 已落地（批 1）——
@@ -297,10 +310,14 @@ lingtai/
 > dev-dep 循环——门面级集成测试（tests/facade.rs）经 lingtai-core 断言，
 > lingtai-graph dev 依赖 core 而 core 产线依赖 graph——两目标链接同一
 > rlib（E0277 双副本死结的解法；也是这些测试驻 integration 目标而非 lib
-> 内嵌测试的原因）；过渡面批 12+ 收敛。批 8 并收窄了 SearchEngine 字段面——
+> 内嵌测试的原因）。过渡面批 12 已收敛：tests/facade.rs 退役——镜像失败
+> 与真容器两用例降级为 GraphService+Store 层断言内联 lib 内嵌测试、缺省
+> 装配用例归 core 侧 graph.rs facade_tests、from_graph/wipe_for_test 过渡
+> 面降私+cfg(test) 门，graph dev-deps 收敛到仅 tempfile（循环归零；
+> core→graph 正向产线边保留）。批 8 并收窄了 SearchEngine 字段面——
 > index/transcript_index 两个 pub 字段转 private、5 个窄委托方法为公开面
 > （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 11-13
-> 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-serve
+> 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-server
 > 刻出（非 core 门面迁出：auth 实现自 M50/M73 起就住在 serve 侧）：
 > auth_mw 九段判定→AuthStep 显式有序链（`default_chain()` 装配序单点、
 > `auth_mw` 薄编排），放行表 `PUBLIC_PATHS` 与路由挂载同源声明，
@@ -317,7 +334,21 @@ lingtai/
 > 目标形态（adapters/ 各家实现 + extract/vision 公共层），本批零结构
 > 动作；动作面仅 D1 编号清洗就地落地（spec §6：M/R 编号考古归零，
 > 61 处、语义全保留），Cargo.toml 依赖注记编号一并归零（5 行）——
-> 至此 8 个已迁 crate 的依赖注记全清，mcp/serve/cli 各留其批。上图为
+> 至此 8 个已迁 crate 的依赖注记全清，mcp/serve/cli 各留其批。**批 12**
+> 已落地 serve crate 目标形态：lingtai-serve 更名 **lingtai-server**（spec §2
+> 组合根定名；随之三处启动日志行变更——预告性破坏；REST 路径/MCP
+> wire/配置键/持久键逐字节不变），`l0.rs`→`session_summary.rs`（模块与内部
+> 标识符；路由 `/api/l0`、`[gen] l0*` 键与 `l0:o=` 缓存前缀不动），6014 行
+> api.rs 分域拆入 `src/api/`（mod.rs=router+跨域助手；十域文件：
+> search/memories/transcripts/handoffs/conflicts/dream/users/admin/events/graph），
+> 4392 行 lib.rs 拆为 config.rs（+config/tests.rs）/storage.rs/run.rs，
+> run()=prepare→wire→serve_loop（逐字节保体搬移、装配序不变），
+> sched.rs=`spawn_tick_loop` 共享骨架（Template Method：五件 interval
+> tick 循环同构化——零值短路/钳制/一次性提示留各调度器，backup 保留
+> sleep 形态），dream_sched 迭代 `lingtai_dream::PASS_ORDER` 表驱动分派
+> （执行序唯一真消费单点，serve 侧分派记录测试互锁），配置示例件转
+> 真实参考配置（全部生效键带缺省值；能力段键注释示例——见
+> [docs/configuration.zh-CN.md](configuration.zh-CN.md)）。上图为
 > 过渡态拓扑，随批次落地滚动更新。
 
 ### 2.3 运行模式与端口
@@ -360,7 +391,7 @@ M97 起两个人类可见面中英双语；Agent 面刻意不动——MCP 工具
 
 - 两缺省都等于 M97 前现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主，M97-R4 勘误口径）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜——M97-R2）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 607 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端渲染段**（壳页 `<title>`/`<html lang>`、ui.rs 拼装片段、login 三面）在 `lingtai-serve/locales/ui.yml`（83 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 607 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端渲染段**（壳页 `<title>`/`<html lang>`、ui.rs 拼装片段、login 三面）在 `lingtai-server/locales/ui.yml`（83 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-core` `i18n` 模块——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
@@ -1026,7 +1057,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 
 ### 7.1 调度与轮身份
 
-- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote（10 个 pass 函数 + **cross_check**：encode 内挂 on-write 钩子，非独立 pass 位）。
+- 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote（10 个 pass 函数 + **cross_check**：encode 内挂 on-write 钩子，非独立 pass 位）。serve 侧调度器迭代 `lingtai_dream::PASS_ORDER` 分派（批 12 起表驱动——执行序恰一个真消费单点）。
 - 无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；decay 纯规则照常；link 无 chat 时降级为规则边继续运行（需 embedder）。
 - **redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false = 直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（先脱敏后截断 120/480 chars）。
 - **轮身份（`run_id`）**：scheduler 轮首生成小写 ULID 并 set 为门面 run 上下文——
@@ -1064,7 +1095,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 
 ### 7.4 pass 目录
 
-先概要后逐 pass 详解。全部水位/memo 落 dream_state KV 表（§3.1）；执行序单点 = `lingtai_dream::PASS_ORDER`（守卫测试互锁）。
+先概要后逐 pass 详解。全部水位/memo 落 dream_state KV 表（§3.1）；执行序单点 = `lingtai_dream::PASS_ORDER`（批 12 起双重互锁：dream 侧镜像测试 + serve 侧分派锁测试）。
 
 | pass | 一行职责 | 幂等手段 |
 |---|---|---|

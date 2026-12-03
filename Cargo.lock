@@ -2103,7 +2103,7 @@ dependencies = [
  "lingtai-core",
  "lingtai-ingest",
  "lingtai-mcp",
- "lingtai-serve",
+ "lingtai-server",
  "notify",
  "notify-debouncer-full",
  "regex",
@@ -2176,7 +2176,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "lingtai-core",
  "lingtai-store",
  "lingtai-types",
  "neo4rs",
@@ -2298,7 +2297,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lingtai-serve"
+name = "lingtai-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",

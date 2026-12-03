@@ -19,7 +19,7 @@
 
 ## 1. REST（61 route 项 / 74 个 method handler）
 
-计数说明（与代码实核一致）：`api.rs` 51 项 / 61 handler（M96 增 ack + due 两路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
+计数说明（与代码实核一致）：`api/mod.rs` 51 项 / 61 handler（M96 增 ack + due 两路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
 
 整个 `/api` 面通用的约定：
 

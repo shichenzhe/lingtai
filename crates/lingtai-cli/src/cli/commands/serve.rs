@@ -1,14 +1,14 @@
 //! serve 子命令（服务端侧；export 已分家至 [`super::export`]，
 //! 客户端配置见 [`crate::config::settings`]）。
 //!
-//! - serve：读服务端 TOML（`[server]/[storage]/[backup]`，与 lingtai-serve 一致）
-//!   → `lingtai_serve::run`；本命令自建 tokio Runtime（main 是同步的）。
+//! - serve：读服务端 TOML（`[server]/[storage]/[backup]`，与 lingtai-server 一致）
+//!   → `lingtai_server::run`；本命令自建 tokio Runtime（main 是同步的）。
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// serve 子命令：读 TOML（缺省用 `ServeConfig::default`）→ `lingtai_serve::run`。
+/// serve 子命令：读 TOML（缺省用 `ServeConfig::default`）→ `lingtai_server::run`。
 /// 注意此处 `config` 是**服务端**配置，与顶层客户端 `--config` 语义不同（见 args.rs）。
 pub fn serve_cmd(config: Option<&Path>) -> Result<()> {
     let cfg = match config {
@@ -17,8 +17,8 @@ pub fn serve_cmd(config: Option<&Path>) -> Result<()> {
                 std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
             toml::from_str(&raw).with_context(|| format!("parse {}", p.display()))?
         }
-        None => lingtai_serve::ServeConfig::default(),
+        None => lingtai_server::ServeConfig::default(),
     };
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(lingtai_serve::run(cfg))
+    rt.block_on(lingtai_server::run(cfg))
 }

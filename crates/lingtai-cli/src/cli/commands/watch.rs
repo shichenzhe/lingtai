@@ -633,14 +633,14 @@ mod tests {
     use lingtai_core::Lingtai;
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::{AppState, build_router, build_router_with_auth};
+    use lingtai_server::{AppState, build_router, build_router_with_auth};
     use std::sync::Arc;
 
     /// 测试目录守卫（T-C3 TMPDIR 泄漏修复）：本模块的 serve 任务持有
     /// `Arc<Lingtai>` 常驻、daemon 对 memdir 的写也是 abort 后异步收尾，
     /// TempDir 的一次性 remove_dir_all 撞上在途写就静默失败（实测 macOS
     /// ENOTEMPTY，整目录漏进 TMPDIR）。drop 改为小步重试清理（与
-    /// lingtai-serve 集成测试同款；tantivy 自家测试同样等待池线程收尾）。
+    /// lingtai-server 集成测试同款；tantivy 自家测试同样等待池线程收尾）。
     struct DataDir {
         inner: Option<tempfile::TempDir>,
     }
@@ -692,8 +692,8 @@ mod tests {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
             lt,
-            governance: lingtai_serve::governance::GovernanceGate::default(),
-            l0: lingtai_serve::l0::GenState::default(),
+            governance: lingtai_server::governance::GovernanceGate::default(),
+            session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
                 backend,
                 default_scope: "personal:default".into(),
@@ -794,8 +794,8 @@ mod tests {
         let app = build_router_with_auth(
             AppState {
                 lt,
-                governance: lingtai_serve::governance::GovernanceGate::default(),
-                l0: lingtai_serve::l0::GenState::default(),
+                governance: lingtai_server::governance::GovernanceGate::default(),
+                session_summary: lingtai_server::session_summary::GenState::default(),
                 mcp: MemServer {
                     backend,
                     default_scope: SCOPE.into(),

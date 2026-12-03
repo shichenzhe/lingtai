@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, RestBackend};
-use lingtai_serve::{AppState, build_router};
+use lingtai_server::{AppState, build_router};
 
 #[track_caller]
 fn test_state(dir: &std::path::Path) -> AppState {
@@ -14,8 +14,8 @@ fn test_state(dir: &std::path::Path) -> AppState {
     let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
     AppState {
         lt,
-        governance: lingtai_serve::governance::GovernanceGate::default(),
-        l0: lingtai_serve::l0::GenState::default(),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),

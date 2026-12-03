@@ -1,4 +1,4 @@
-//! `RestBackend`：把 [`MemoryBackend`] 映射到 lingtai-serve 的 `/api` REST 端点。
+//! `RestBackend`：把 [`MemoryBackend`] 映射到 lingtai-server 的 `/api` REST 端点。
 //!
 //! CLI（save/search/get/index）与 local 网关共用这一层：所有 URL 只在本模块拼接
 //! （`base` 是 serve 根地址）。错误约定：`get` 的 404 → `Ok(None)`；
@@ -36,7 +36,7 @@ use crate::{
 
 use lingtai_core::backend::Event;
 
-/// REST 后端：`base` 指向 lingtai-serve 根（如 `http://127.0.0.1:8420`）。
+/// REST 后端：`base` 指向 lingtai-server 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
     pub base: reqwest::Url,
     /// serve 鉴权 token（M8-T2）：`None`/空 = 不注入（鉴权关闭态零变化）；

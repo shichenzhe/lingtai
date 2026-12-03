@@ -1,0 +1,1209 @@
+use std::sync::Arc;
+
+use axum::Extension;
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use lingtai_core::backend::{Role, ScopeSel, TimeRange, normalize_bound};
+use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch};
+use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
+use serde::Deserialize;
+
+use crate::AppState;
+use crate::auth::{AuthContext, ScopeGuard};
+
+use super::{
+    actor_of, error_response, guard_of, require_scope_reader, system_write_denied, to_dto,
+};
+
+/// 按条目 scope 授权的预取三分支（set_status/rollback/versions 共用；
+/// M9-T4，T3 评审 Minor 1：fail-open → **fail-closed**）：
+/// - `Ok(Some)` → 按条目 scope 判所需角色（[`ScopeGuard::denied`]）；
+/// - `Ok(None)` → 放行：缺 id 的 404 / versions 200 `[]` 语义在原路径
+///   保持（越权 ≠ 不存在）；
+/// - `Err` → **透传错误**（调用方 [`error_response`] 出 500）——权限执行
+///   面不得因存储读失败跳过检查（对照 PATCH/get/UI 的既有 fail-closed
+///   口径；利用窗口原为"同一 store 两次调用间瞬时故障恢复"，现收口）。
+fn prefetch_denied(
+    quiet: anyhow::Result<Option<Memory>>,
+    guard: &ScopeGuard,
+    needed: Role,
+) -> anyhow::Result<Option<crate::auth::Denial>> {
+    match quiet {
+        Ok(Some(m)) => Ok(guard.denied(&m.scope, needed)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// GET /api/memories/{id} 查询参数（M57 Part B additive）：`at` 省略 =
+/// 现状当前行读（零漂移）；在场 → as-of 历史读。未知查询参沿 serde
+/// 缺省忽略——既有调用方不受新增提取器影响。
+#[derive(Deserialize)]
+pub(super) struct GetMemoryQuery {
+    #[serde(default)]
+    at: Option<String>,
+}
+
+/// GET /api/memories/{id}（M57 起 additive `?at=`）：按条目 scope 精确判
+/// reader（M9-T3）；不存在仍 404（现状）——403 只对在场条目出（越权 ≠
+/// 不存在）。缺省（无 at）走 `lt.get` 触 recency——现状零漂移；at 在场
+/// → as-of 历史读（`get_memory_as_of`，quiet——历史读不触
+/// last_accessed_at，沿 versions 面惯例），响应在 DTO 之上 additive 组装
+/// `as_of`/`as_of_version` 两键（handler 层组装——MemoryDto 零改动，MCP
+/// 面恒不出现）。`as_of` 回显归一 UTC 串；`as_of_version`：命中链上
+/// 快照的 version_no，当前行 → JSON null。校验口径沿 since/until：空串/
+/// 纯空白 → 400（R-FU-2 严格式）；RFC3339 必须带时区（normalize_bound
+/// 单点复用，field 名指向实参 `at`）。
+pub(super) async fn get_memory(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    Query(p): Query<GetMemoryQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // at 空串严格式（R-FU-2 同口径）：过滤参数只有"省略 = 不过滤"一种
+    // 免过滤形态，纯空白同空串
+    if p.at.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "parameter `at` must not be empty; omit it to disable the filter"
+            })),
+        )
+            .into_response();
+    }
+    match p.at.as_deref() {
+        // 缺省分支：现状零改动（lt.get 触 recency + 纯 DTO 响应）
+        None => match st.lt.get(&id).await {
+            Ok(Some(m)) => {
+                if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+                    return d.rest();
+                }
+                (StatusCode::OK, Json(to_dto(&m))).into_response()
+            }
+            Ok(None) => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+            )
+                .into_response(),
+            Err(e) => error_response(e),
+        },
+        // as-of 分支（M57）：归一 → store 直调（quiet）→ 门按命中形态的
+        // scope 判（快照 scope 可能与当前行相异——判所回数据）→ 双键组装
+        Some(raw) => {
+            let at = match normalize_bound("at", raw) {
+                Ok(t) => t,
+                Err(e) => return error_response(anyhow::Error::new(e)),
+            };
+            match st.lt.store.get_memory_as_of(&id, &at).await {
+                Ok(Some((m, version_no))) => {
+                    if let Some(d) = guard.denied(&m.scope, Role::Reader) {
+                        return d.rest();
+                    }
+                    let mut v = serde_json::to_value(to_dto(&m)).unwrap();
+                    v["as_of"] = serde_json::json!(at);
+                    // Option<i64> 序列化：Some(vn) → 数字；None → JSON null
+                    v["as_of_version"] = serde_json::json!(version_no);
+                    (StatusCode::OK, Json(v)).into_response()
+                }
+                Ok(None) => (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+                )
+                    .into_response(),
+                Err(e) => error_response(e),
+            }
+        }
+    }
+}
+
+/// POST /api/memories：写 = writer（M9-T3）——scope 取 body 或 default_scope
+/// 回填（回填点与 MCP memory_add 同一），判过再进 backend。
+pub(super) async fn add_memory(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<MemoryAddRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // scope 缺省：有身份 → 本人 personal:<user>（"无 scope = 本人的库"，
+    // M9-T3 裁定——单 token "default"/无鉴权态沿用服务器缺省，零漂移）。
+    // 判定与落库同源：回填进 req 再经 backend（与 MCP memory_add 的
+    // default_scope 回填同属"缺省落点"，此处仅多用户分流）。
+    let mut req = req;
+    if req.scope.is_none() {
+        if let Some(mine) = guard.personal_default() {
+            req.scope = Some(mine);
+        }
+    }
+    let effective = req
+        .scope
+        .clone()
+        .unwrap_or_else(|| st.mcp.default_scope.clone());
+    if let Some(d) = guard.denied(&effective, Role::Writer) {
+        return d.rest();
+    }
+    match st.mcp.backend.add(req).await {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M2-6：审核/版本端点（走门面：store 写成功后同步索引，R-M2-4） ----
+
+/// PATCH /api/memories/{id}：部分更新——body 中出现的字段更新
+/// （title/body/tags/confidence/type），未出现的字段保留旧值（scope/status/
+/// sources 不经 PATCH）；版本链 +1，actor 取 [`ScopeGuard::actor`]（有身份
+/// `human:<user>`；无鉴权态回落 `x-lingtai-actor` 头）。
+/// merged 携带 get 时刻的 status：get→act 之间被并发归档时，store 层
+/// archived 守卫原子拒写 → 422（T-C4，T6-M1 TOCTOU 收口）；稳态下编辑
+/// 已归档条目（status 原样携带 archived）不受影响。
+#[derive(Deserialize)]
+pub(super) struct PatchMemoryRequest {
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    confidence: Option<f64>,
+    /// M85（快审 F1，R-M85-2 配套出口）：可选 `expires_at`——TTL 修正/
+    /// 续期出口（typo 抢救；传合法 RFC3339 = 设值，**不传 = 保留旧值**；
+    /// 显式清空先不做双态〔serde None 语义混叠〕——清 TTL 走设远未来
+    /// 等效或治理面，记档跟进池）。非法形态 400（与 save 面同口径）。
+    #[serde(default)]
+    expires_at: Option<String>,
+    /// M96（T4，spec §三）：可选 `trigger_at`——编辑面改挂到期触发
+    ///（传合法 RFC3339 = 归一设值 + `fired_at` **强制重置 None**——新
+    /// 触发周期，spec §三编辑面条款；不传 = 两键保旧——fired 状态跨
+    /// 无关编辑存活）。非法形态 400（与 save 面同口径，R-M96-T1a 归一
+    /// 单点）；显式清空同 expires_at 不做双态（清触发走 ack——归零语义
+    /// 的正门）。
+    #[serde(default)]
+    trigger_at: Option<String>,
+}
+
+pub(super) async fn patch_memory(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<PatchMemoryRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let type_ = match req.type_.as_deref().map(MemoryType::from_str).transpose() {
+        Ok(t) => t,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    let lt = Arc::clone(&st.lt);
+    // 先取旧值（缺 id 404 语义保持）→ 写门（403，按条目 scope 判 writer）
+    // → 合并更新；merged 携带 get 时刻的 status（archived 守卫由 store 原子判）
+    let old = match lt.get(&id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
+                "memory {id}"
+            ))));
+        }
+        Err(e) => return error_response(e),
+    };
+    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+        return d.rest();
+    }
+    let res: anyhow::Result<(MemoryDto, bool)> = async {
+        // M85（快审 F1）：expires_at 传入即归一（fail-fast 400），不传保留
+        // 旧值——TTL 写后可改（typo 抢救/续期正门）。
+        let expires_at = match &req.expires_at {
+            Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
+            None => old.expires_at.clone(),
+        };
+        // M96（T4，R-M96-T1a+spec §三）：trigger_at 传入即归一（fail-fast
+        // 400）+ fired_at 强制重置 None（新触发周期）；不传两键保旧——
+        // 归一单点收口（update 路径 store 不再归一，expires_at 同款）。
+        let (trigger_at, fired_at) = match &req.trigger_at {
+            Some(raw) => (
+                Some(lingtai_core::backend::normalize_trigger_at(raw)?),
+                None,
+            ),
+            None => (old.trigger_at.clone(), old.fired_at.clone()),
+        };
+        let merged = NewMemory {
+            type_: type_.unwrap_or_else(|| old.type_.clone()),
+            scope: old.scope.clone(),
+            title: req.title.clone().or_else(|| old.title.clone()),
+            body: req.body.clone().unwrap_or_else(|| old.body.clone()),
+            confidence: req.confidence.unwrap_or(old.confidence),
+            status: old.status.clone(),
+            tags: req.tags.clone().unwrap_or_else(|| old.tags.clone()),
+            sources: old.sources.clone(),
+            expires_at,
+            trigger_at,
+            fired_at,
+        };
+        // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
+        let reembed = merged.body != old.body || merged.title != old.title;
+        let updated = lt
+            .update(&id, &merged, &actor, lingtai_core::reasons::EDIT_VIA_PATCH)
+            .await?;
+        Ok((to_dto(&updated), reembed))
+    }
+    .await;
+    match res {
+        Ok((dto, reembed)) => {
+            // R-M2-7 落点：改 body/title 后内联重新嵌入；失败仅 warn 不阻断响应
+            if reembed {
+                if let Err(e) = st.lt.embed_memory(&dto.id).await {
+                    tracing::warn!(memory_id = %dto.id, error = %e,
+                        "re-embed after PATCH failed; vector stale until next backfill");
+                }
+            }
+            (StatusCode::OK, Json(dto)).into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/edit-proposal（M51 spec §5）：{body?, title?,
+/// tags?, confidence?} 至少一项 → 门面 propose_edit → 200 提案 Dto。
+/// 门 = Writer-on-目标scope（沿 PATCH get→denied 顺序）；actor =
+/// guard.actor()，缺失回落 x-lingtai-actor 头（R-M51-7 rest 面=传输身份）。
+#[derive(Deserialize)]
+pub(super) struct EditProposalRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+pub(super) async fn edit_proposal(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<EditProposalRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let lt = Arc::clone(&st.lt);
+    let old = match lt.get(&id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
+                "memory {id}"
+            ))));
+        }
+        Err(e) => return error_response(e),
+    };
+    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+        return d.rest();
+    }
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    let patch = ProposalPatch {
+        title: req.title,
+        body: req.body,
+        tags: req.tags,
+        confidence: req.confidence,
+    };
+    match lt
+        .propose_edit(&id, &patch, &actor, "edit proposal via REST")
+        .await
+    {
+        Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/deprecate-proposal（M51）：{reason} 必填。
+#[derive(Deserialize)]
+pub(super) struct DeprecateProposalRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub(super) async fn deprecate_proposal(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DeprecateProposalRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let reason = match req.reason.filter(|r| !r.trim().is_empty()) {
+        Some(r) => r,
+        None => {
+            return error_response(anyhow::Error::new(CoreError::Invalid(
+                "reason is required for deprecation proposals".to_string(),
+            )));
+        }
+    };
+    let lt = Arc::clone(&st.lt);
+    let old = match lt.get(&id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return error_response(anyhow::Error::new(CoreError::NotFound(format!(
+                "memory {id}"
+            ))));
+        }
+        Err(e) => return error_response(e),
+    };
+    if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+        return d.rest();
+    }
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    match lt.propose_deprecate(&id, &reason, &actor).await {
+        Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/status：{status, reason?}。reason 缺省（或
+/// 空串）时落实义默认 "status change via REST"（T6-M3：版本链不落无
+/// 信息量的空串）。非法转换 422——
+/// 简化状态机：仅 archived→其他一律拒绝（复活走 rollback），其余转换均合法
+/// （pending→active=批准、→archived=驳回、active→conflict=标记矛盾、
+/// conflict→active=裁决通过 等）。archived 守卫由 store 层单事务条件更新
+/// 原子判定（T-C4，T6-M1：get→act 竞态不再复活归档行），拒绝经
+/// CoreError::IllegalTransition → 422；缺 id → NotFound → 404。
+#[derive(Deserialize)]
+pub(super) struct SetStatusRequest {
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub(super) async fn set_status(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SetStatusRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let target = match MemoryStatus::from_str(&req.status) {
+        Ok(s) => s,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    // 缺省/空串 reason → 实义默认（T6-M3）
+    let reason = req
+        .reason
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "status change via REST".to_string());
+    // 裁决 = admin（M9-T3）：按条目 scope 判；缺 id 不在此处 404——
+    // 保持既有路径（store NotFound → 404）。预取走 `get_memory_quiet`
+    //（无副作用读——set_status 不触 last_accessed_at 是检索加权的既有
+    // 不变量，不得为授权探查破坏）；三分支 fail-closed（M9-T4，Minor 1）。
+    let lt = Arc::clone(&st.lt);
+    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
+        Ok(Some(d)) => return d.rest(),
+        Ok(None) => {}
+        Err(e) => return error_response(e),
+    }
+    let res = lt.set_status(&id, target, &actor, &reason).await;
+    match res {
+        Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/ack（M96，spec §六，T4）：到期提醒消费确认
+/// ——store `ack_trigger` 单事务（`trigger_at`/`fired_at` 双置 NULL、行
+/// 保留普通记忆化可检索、刷新 modified_at + `memory.ack` 事件，payload
+/// `{memory_id}`——与 `memory.due` 成对可查）。响应 `200 {acked: n}`：
+/// **幂等**——无 trigger 行（重复 ack / 迟到 ack）no-op 返回 0 也 200，
+/// 不报错。门沿 set_status 形态（spec §六「与 status 面同门」）：裁决 =
+/// admin 按条目 scope 判（personal 库即 owner/超管——默认策略同门），预
+/// 取走 `get_memory_quiet`（无副作用读——不触 last_accessed_at 检索加权
+/// 不变量）；**缺 id 在此显式 404**（与 set_status 透传 store NotFound
+/// 的差异：ack_trigger 对未知 id 静默 0，404 须由路由预取收口——幂等
+/// no-op 只对「行在场的重复 ack」成立，未知 id 是调用方错误）。无请求
+/// 体（fire 的 `fired_at` 落账由存储层扫描循环独占，wire 无输入面）。
+/// **事件 actor = 调用者身份**（R-M96-T4b，T5 接线）：set_status 同源
+/// 取法——有身份 `human:<user>`（token 解析，头不可伪造）；无鉴权态回落
+/// `x-lingtai-actor` 头/匿名显示名。fire 的 actor 恒 `"prospective"`
+/// 系统常量（系统行为），ack 是人机消费确认——两口径分流。
+pub(super) async fn ack_memory(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    let lt = Arc::clone(&st.lt);
+    // 预取三分支（fail-closed 同 set_status，但不走 prefetch_denied——
+    // 其 Ok(None) 对「缺 id」与「在场已授权」同形，ack 须区分：缺 id 显式
+    // 404〔ack_trigger 对未知 id 静默 0，见函数文档〕，已授权放行进 ack）。
+    match lt.store.get_memory_quiet(&id).await {
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("memory {id} not found") })),
+            )
+                .into_response();
+        }
+        Ok(Some(m)) => {
+            if let Some(d) = guard.denied(&m.scope, Role::Admin) {
+                return d.rest();
+            }
+        }
+        Err(e) => return error_response(e),
+    }
+    match lt.store.ack_trigger(&id, &actor).await {
+        Ok(n) => (StatusCode::OK, Json(serde_json::json!({ "acked": n }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// GET /api/memories/{id}/versions：[{version_no, actor, reason, at}] 升序。
+/// M9-T3：reader 按条目 scope 精确判；未知 id → 200 []（现状保持——
+/// 角色检查只在条目在场时发生）。
+#[derive(serde::Serialize)]
+struct VersionDto {
+    version_no: i64,
+    actor: String,
+    reason: Option<String>,
+    at: String,
+}
+
+pub(super) async fn versions(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let lt = Arc::clone(&st.lt);
+    // 预取走无副作用读（同 set_status：versions 调用不得触 recency 刷新）；
+    // 三分支 fail-closed（M9-T4，Minor 1）
+    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Reader) {
+        Ok(Some(d)) => return d.rest(),
+        Ok(None) => {}
+        Err(e) => return error_response(e),
+    }
+    let res: anyhow::Result<Vec<VersionDto>> = async {
+        Ok(lt
+            .versions_of(&id)
+            .await?
+            .into_iter()
+            .map(|(version_no, actor, reason, at)| VersionDto {
+                version_no,
+                actor,
+                reason,
+                at,
+            })
+            .collect())
+    }
+    .await;
+    match res {
+        Ok(vs) => (StatusCode::OK, Json(vs)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/memories/{id}/rollback/{version_no}：快照整体覆盖（含状态——
+/// archived 的复活正门），当前行先再快照（版本链 +1）。裁决级操作 =
+/// admin（M9-T3）。
+pub(super) async fn rollback(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Path((id, version_no)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    let lt = Arc::clone(&st.lt);
+    // 缺 id 走原路径（store NotFound → 404 现状保持）；在场才判 403；
+    // 预取走无副作用读（同 set_status）；三分支 fail-closed（M9-T4，Minor 1）
+    match prefetch_denied(lt.store.get_memory_quiet(&id).await, &guard, Role::Admin) {
+        Ok(Some(d)) => return d.rest(),
+        Ok(None) => {}
+        Err(e) => return error_response(e),
+    }
+    let res = lt.rollback(&id, version_no, &actor).await;
+    match res {
+        Ok(m) => (StatusCode::OK, Json(to_dto(&m))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// GET /api/memories?type=&status=&scope=&since=&until=&limit=&offset=：
+/// 审核列表（Ruling R-M2-1，T8 gen 消费；不按检索可见性过滤——archived/
+/// conflict 也要能列出），按 modified_at DESC, id ASC（确定性）；limit
+/// 默认 100、钳制 ≥1；offset 可选（缺省 0，T-B1 分页窗口——与 limit 组合
+/// 翻页）。M13（spec §12.9-1，R-M13-1）：可选 `since`/`until`
+/// （RFC3339 **带时区**、闭区间、作用 created_at）与既有过滤栈 AND——
+/// SQL 下推、分页窗口在全部谓词过滤后的行集上取。
+///
+/// 空串参数语义统一（R-FU-2 严格式，T-B1）：`type`/`status`/`scope`/
+/// `since`/`until` 出现但为空串（或纯空白）一律 400——过滤参数只有
+/// "省略 = 不过滤"一种免过滤形态，与未知枚举值同列调用方输入错误。
+#[derive(Deserialize)]
+pub(super) struct ListQuery {
+    r#type: Option<String>,
+    status: Option<String>,
+    scope: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    since: Option<String>,
+    until: Option<String>,
+    /// M85（R-M85-2）：TTL 过期行可见开关——缺省 false（列表滤过期行），
+    /// true 显式含过期（治理/巡检面）；与 M83 transcripts `include_purged`
+    /// 同款语义形态。
+    include_expired: Option<bool>,
+}
+
+pub(super) async fn list_memories(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<ListQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // 空串守卫先于枚举解析（type/status 空串本就会被 from_str 拒绝，
+    // 此处显式统一五参口径，错误消息直指空参数本身）
+    for (name, v) in [
+        ("type", &p.r#type),
+        ("status", &p.status),
+        ("scope", &p.scope),
+        ("since", &p.since),
+        ("until", &p.until),
+    ] {
+        if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "parameter `{name}` must not be empty; omit it to disable the filter"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
+    // M9-T3：带 scope= 按该 scope 精确判 reader；无 scope 跨库列表 =
+    // 已认证门 + 行级可见谓词（M10-TA1，见下方 list_memories_ranged 传 view 分流）。
+    // M11（R-M11-2）：scope 可带尾星前缀——纯星 400；reader 门按星剥离
+    // 后的基 scope 判（前缀只扩候选，行级谓词照逐行判，两层正交）。
+    let scope_sel = match p.scope.as_deref().map(ScopeSel::parse) {
+        Some(Ok(sel)) => Some(sel),
+        Some(Err(e)) => return error_response(anyhow::Error::new(e)),
+        None => None,
+    };
+    let scope_base = scope_sel.as_ref().map(|sel| match sel {
+        ScopeSel::Exact(s) => s.clone(),
+        ScopeSel::Prefix(pfx) => pfx.clone(),
+    });
+    // M62：`require_scope_reader` 列表化——list 面单值形态（wire 扩形只动
+    // /api/search），单段列表与旧单值语义一致（零漂移）
+    let scope_bases: Vec<String> = scope_base.into_iter().collect();
+    if let Some(d) = require_scope_reader(&guard, &scope_bases) {
+        return d.rest();
+    }
+    let type_ = match p.r#type.as_deref().map(MemoryType::from_str).transpose() {
+        Ok(t) => t,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let status = match p.status.as_deref().map(MemoryStatus::from_str).transpose() {
+        Ok(s) => s,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    // M13：since/until 时间区间（闭区间、created_at）——非法/无时区 →
+    // Invalid → 400；None/None 折叠为 None（无谓词零漂移）
+    let range = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
+    let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
+    let lt = Arc::clone(&st.lt);
+    // M10-TA1（R-M10-1）+ M13（spec §12.9-1）：跨库列表的行级可见谓词与
+    // created_at 时间区间同走 [`StoreBackend::list_memories_ranged`]（全部
+    // 谓词 AND 下推进 SQL——LIMIT/OFFSET 分页窗口在过滤后的行集上取，
+    // 分页精确）；超管/无鉴权 `scope_view()` → None 走全可见（谓词=全可见，
+    // 行为零漂移）。显式 ACL 行覆盖 personal 默认私有（R-M9-6 行>默认
+    // ——谓词 IN 子句即覆盖路径）。
+    let view = guard.scope_view();
+    let res: anyhow::Result<Vec<MemoryDto>> = async {
+        // M62：type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
+        // Task 2 的事，本处机械适配形态）。M86 A7：list 面 wire 不扩
+        // （沿 M62 先例只动 /api/search），not_* 恒 None（零漂移）。
+        let type_list = type_.map(|t| vec![t]);
+        let scope_list = p.scope.clone().map(|s| vec![s]);
+        let mems = lt
+            .store
+            .list_memories_ranged(
+                type_list.as_deref(),
+                status.as_ref(),
+                scope_list.as_deref(),
+                None,
+                None,
+                view.as_ref(),
+                range.as_ref(),
+                // M85（R-M85-2）：缺省滤 TTL 过期行；include_expired=true
+                // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
+                !p.include_expired.unwrap_or(false),
+                limit,
+                offset,
+            )
+            .await?;
+        Ok(mems.iter().map(to_dto).collect())
+    }
+    .await;
+    match res {
+        Ok(dtos) => (StatusCode::OK, Json(dtos)).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// POST /api/capture：采集事件/transcript。M9-T3：无 scope 的系统级写，
+/// 门 = 本人 `personal:<user>` 的 writer（[`system_write_denied`]——owner
+/// 默认 admin 即通，hooks/watch 等 agent 链路零配置可用，显式降权行可
+/// 封禁）；actor：有身份 `human:<user>`（events 审计），无鉴权 "agent"
+/// （现状）。M18（spec §12.14，R-M18-1）：transcript 的 owner = 呈递
+/// token 解析出的用户名（单 token 超管恒 "default"），未鉴权 `"default"`
+/// （现状零漂移）；请求体任何 owner 字段被 direct.rs 的 payload 反序列化
+/// 忽略（客户端不可声明租户）。M35（devpipeline Task 2）：transcript
+/// payload 可选 `at`（RFC3339）= 事件时间透传（自举回填时间保真——
+/// 缺键仍服务端墙钟，既有调用面零漂移）。信任边界（T2 评审 F3）：at 与
+/// content 同级信任锚（事件时刻只有客户端知道，墙钟只知捕获时刻）；当前
+/// 单用户 localhost 自举形态 client == owner 无伪造面，多租户开放前应
+/// 钳制远未来值（递延记档，见 direct.rs TranscriptPayload 注释）。
+/// M86（A6，spec 2026-11-28）：transcript payload 可选 `untrusted`
+/// （bool，缺省 false 零漂移）= 外部上下文标记——行照常落库（读面/
+/// `lt:t:` 溯源照常），encode 门下推排除（不可信会话不进提炼）。
+pub(super) async fn capture(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Json(ev): Json<SessionCaptureEvent>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    if let Some(d) = system_write_denied(&guard) {
+        return d.rest();
+    }
+    let actor = guard.actor().unwrap_or_else(|| "agent".into());
+    let owner = guard.user().unwrap_or("default").to_string();
+    match capture_event(&st.lt, ev, &actor, &owner).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M2-10：watch 跨机同步的 upsert 端点（R-M2-15 服务端 mtime 终审仲裁） ----
+
+/// POST /api/memories/upsert-by-source：按 source 幂等落一条记忆
+/// （`lingtai watch` push 的服务端落点）。
+/// - sources 含该 source → 门面 `update`（保旧 status/confidence；title
+///   缺省或空串同样保旧——T-B2，不得抹空；sources 并入；**tags 整体替换**
+///   （请求给什么就是什么，缺省 = []）；旧行快照入版本链）——但先过两道
+///   守卫（R-M2-15 服务端 mtime 终审仲裁，
+///   终审 Important-2：客户端列表窗口（LIST_LIMIT 截断）之外的条目会被盲推，
+///   时间仲裁收归服务端权威，旧内容绝不覆盖较新条目）：
+///   - body 与条目相同 → **no-op**（不 update、不 bump modified_at、不留版本）；
+///   - 条目 modified_at > 请求 mtime 且内容不同 → **拒更新**
+///     （`skipped_stale: true`，客户端据此 warn 并等服务端内容 pull 落盘）；
+/// - 否则 → 门面 `add`（status=Active、confidence=0.6、sources=[该 source]）。
+///
+/// add/update 两条路径成功后内联 `embed_memory`（失败仅 warn 不阻断响应，
+/// R-M2-7 同款；守卫跳过的两分支不重嵌）；actor：有身份 `human:<user>`
+///（M9-T3/R-M9-5），无鉴权态固定 "watch"（现状）。
+/// `mtime` 除参与仲裁外透传进版本链 reason 供溯源。
+#[derive(Deserialize)]
+pub(super) struct UpsertBySourceRequest {
+    source: String,
+    #[serde(default)]
+    title: Option<String>,
+    body: String,
+    /// 缺省 episodic（watch 映射规则 R-M2-11 下客户端恒发 episodic）
+    #[serde(default, rename = "type")]
+    type_: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    mtime: f64,
+    /// M85（快审 F3）：可选 TTL——import（本家 mirror 格式）逃生舱读回
+    /// 透传（additive 键：watch 客户端不传 = 既有行为零漂移）。语义同
+    /// PATCH：传入即设（归一在 Lingtai 层单点）、不传保旧值。
+    #[serde(default)]
+    expires_at: Option<String>,
+    /// M96（T2，spec §三）：可选到期触发——import（本家 mirror 格式）
+    /// 逃生舱读回透传（additive 键：watch 客户端不传 = 既有行为零漂移，
+    /// 语义同 expires_at——传入即设、不传保旧值）。归一已由 T4 收口
+    /// （R-M96-T1a：update 分支归本 handler、create 分支归 Lingtai::add
+    /// 单点）；本家导出值已归一往返保形。
+    #[serde(default)]
+    trigger_at: Option<String>,
+    /// M96（T2）：可选触发记账——仅本家导出还原面使用（fired 状态一并
+    /// 还原，导入后不重复触发；fire 常规写入由存储层扫描独占，wire 不
+    /// 暴露）。空串视同缺席（防裸 "" 落库后字典序恒 due 的伪触发）。
+    #[serde(default)]
+    fired_at: Option<String>,
+}
+
+/// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
+enum UpsertAction {
+    /// 新 source → add
+    Created(lingtai_core::model::Memory),
+    /// 既有条目 → update
+    Updated(lingtai_core::model::Memory),
+    /// 条目较新且内容不同 → 拒更新（R-M2-15）
+    SkippedStale(lingtai_core::model::Memory),
+    /// 内容相同 → no-op（防回环内容比对守门的服务端镜像）
+    Unchanged(lingtai_core::model::Memory),
+}
+
+/// 条目 modified_at（RFC3339 UTC）→ epoch 秒；解析失败按 0（视为最旧——
+/// 坏时间戳宁可放行更新也不误拒，与 watch 客户端 entry_epoch 同约定）。
+fn rfc3339_epoch(s: &str) -> f64 {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| t.timestamp() as f64 + t.timestamp_subsec_nanos() as f64 / 1e9)
+        .unwrap_or(0.0)
+}
+
+pub(super) async fn upsert_by_source(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Json(req): Json<UpsertBySourceRequest>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let type_ = match MemoryType::from_str(req.type_.as_deref().unwrap_or("episodic")) {
+        Ok(t) => t,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let scope = req
+        .scope
+        .clone()
+        .or_else(|| guard.personal_default())
+        .unwrap_or_else(|| st.mcp.default_scope.clone());
+    // M9-T3：watch push = writer——目标 scope（body scope 或 default 回填）
+    // 精确判（R-M2-15 仲裁之外先过权限门：reader 探测 no-op/内容相同性
+    // 也算越权——fail-closed）
+    if let Some(d) = guard.denied(&scope, Role::Writer) {
+        return d.rest();
+    }
+    let actor = guard.actor().unwrap_or_else(|| "watch".to_string());
+    let lt = Arc::clone(&st.lt);
+    // 判存（提到权限门外）：前缀扫描后逐条核对 sources **精确含**该 source
+    // （memories_by_source 是前缀匹配，`lt:file:a.md` 会误中 `lt:file:a.md2`）
+    let existing = {
+        let probed: anyhow::Result<Option<lingtai_core::model::Memory>> = async {
+            let ids = lt.store.memories_by_source(&req.source).await?;
+            let mut found = None;
+            for id in ids {
+                if let Some(m) = lt.get(&id).await.ok().flatten() {
+                    if m.sources.iter().any(|s| s == &req.source) {
+                        found = Some(m);
+                        break;
+                    }
+                }
+            }
+            Ok(found)
+        }
+        .await;
+        match probed {
+            Ok(v) => v,
+            Err(e) => return error_response(e),
+        }
+    };
+    // M9-T3 跨库搬移守卫：目标 scope 与条目所在 scope 不同时，旧 scope 也
+    // 须 writer——防 writer@目标库 以同 source 把他人 personal 库条目"接走"
+    //（改写 + 迁库一步完成）；同 scope 时目标门已覆盖
+    if let Some(old) = &existing {
+        if old.scope != scope {
+            if let Some(d) = guard.denied(&old.scope, Role::Writer) {
+                return d.rest();
+            }
+        }
+    }
+    let res: anyhow::Result<UpsertAction> = async {
+        match existing {
+            Some(old) => {
+                // R-M2-15 两道守卫（顺序：内容比对优先于时间仲裁）
+                if old.body == req.body {
+                    return Ok(UpsertAction::Unchanged(old));
+                }
+                if rfc3339_epoch(&old.modified_at) > req.mtime {
+                    tracing::warn!(id = %old.id, push_mtime = req.mtime,
+                        "upsert-by-source: entry newer than pushed mtime; \
+                         keeping server version (skipped_stale)");
+                    return Ok(UpsertAction::SkippedStale(old));
+                }
+                let mut sources = old.sources.clone();
+                if !sources.contains(&req.source) {
+                    sources.push(req.source.clone());
+                }
+                let merged = NewMemory {
+                    type_,
+                    scope,
+                    // title 缺省（或空串）保旧值（T-B2 终审 Minor）：update
+                    // 不得抹空既有标题——与 PATCH 的 or_else 保旧同款；
+                    // tags 是**整体替换**语义（请求给什么就是什么，缺省 = []）
+                    title: req
+                        .title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| old.title.clone()),
+                    body: req.body.clone(),
+                    confidence: old.confidence,
+                    status: old.status.clone(),
+                    tags: req.tags.clone(),
+                    sources,
+                    // M85（快审 F3）：传入即归一设值、不传保旧（PATCH 同款）
+                    expires_at: match &req.expires_at {
+                        Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
+                        None => old.expires_at.clone(),
+                    },
+                    // M96（T2 接线/T4 归一 R-M96-T1a）：import 逃生舱读回
+                    //——传入即归一设值、不传保旧（expires_at 同款；watch
+                    // push 不携两键 → 恒保旧值零漂移。空串视同缺席——防
+                    // 裸 "" 落库后字典序恒 due 的伪触发）。fired_at 不联动
+                    // 重置：本家导出成对携带（fire 仅在 trigger_at 非空时置
+                    // fired_at），重置会破坏 fired 状态还原——「改 trigger_at
+                    // 重置 fired_at」是 PATCH/memory_edit 内容编辑面口径
+                    //（spec §三），非导入还原面（T2 审查顾虑②裁定）。
+                    trigger_at: match req.trigger_at.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(raw) => Some(lingtai_core::backend::normalize_trigger_at(raw)?),
+                        None => old.trigger_at.clone(),
+                    },
+                    fired_at: req
+                        .fired_at
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| old.fired_at.clone()),
+                };
+                let updated = lt
+                    .update(
+                        &old.id,
+                        &merged,
+                        &actor,
+                        &lingtai_core::reasons::watch_upsert(req.mtime),
+                    )
+                    .await?;
+                Ok(UpsertAction::Updated(updated))
+            }
+            None => {
+                // 写入门禁（M12，spec §12.8-3 / R-M12-2）：命中
+                // `[governance] require_approval` 的新写入落 pending 进人工
+                // 审核（watch push 是唯一现状直落 active 的写入面——本分支
+                // 即门禁的功能落点）；未命中保持现状 active。update 分支与
+                // PATCH 同属"编辑既有"（版本链可回滚），不设门。REST save /
+                // MCP memory_add 经 DirectBackend 恒落 pending（M1 审核队列
+                // 语义），门禁对那两面天然满足。
+                let status = if st.governance.requires_approval(&scope) {
+                    MemoryStatus::Pending
+                } else {
+                    MemoryStatus::Active
+                };
+                let m = lt
+                    .add(NewMemory {
+                        type_,
+                        scope,
+                        title: req.title.clone(),
+                        body: req.body.clone(),
+                        confidence: 0.6,
+                        status,
+                        tags: req.tags.clone(),
+                        sources: vec![req.source.clone()],
+                        expires_at: req.expires_at.clone(),
+                        // M96（T2 接线/T4 归一）：import 逃生舱读回透传
+                        //（空串视同缺席——防裸 "" 落库后字典序恒 due 的
+                        // 伪触发；fired 状态一并还原，导出侧成对导出）。
+                        // 归一在 Lingtai::add 单点（R-M96-T1a——update
+                        // 分支归本 handler，create 分支归门面，两口同形）
+                        trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
+                        fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
+                    })
+                    .await?;
+                Ok(UpsertAction::Created(m))
+            }
+        }
+    }
+    .await;
+    match res {
+        Ok(action) => {
+            let (m, created, skipped_stale, embed) = match action {
+                UpsertAction::Created(m) => (m, true, false, true),
+                UpsertAction::Updated(m) => (m, false, false, true),
+                // 守卫跳过的两分支内容未变，不重嵌
+                UpsertAction::SkippedStale(m) => (m, false, true, false),
+                UpsertAction::Unchanged(m) => (m, false, false, false),
+            };
+            if embed {
+                // R-M2-7 落点（与 PATCH/direct add 同款）：内联 await 重嵌；
+                // 失败仅 warn——upsert 永不因嵌入失败而失败
+                if let Err(e) = st.lt.embed_memory(&m.id).await {
+                    tracing::warn!(memory_id = %m.id, error = %e,
+                        "embed after upsert-by-source failed; vector stale until next backfill");
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": m.id,
+                    "created": created,
+                    "skipped_stale": skipped_stale,
+                    // M12：落点状态如实透出（门禁命中的新写入 = pending）——
+                    // 只增键，watch 客户端按既有三键消费不受影响
+                    "status": m.status.as_str(),
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct IndexQuery {
+    scope: Option<String>,
+    max_lines: Option<usize>,
+}
+
+/// GET /api/index：索引视图 = reader（M9-T3），scope 取参数或无参落点
+/// （有身份 → 本人 `personal:<user>`，M9-T3 裁定；单 token/无鉴权 →
+/// `personal:default` 既有口径）——按生效 scope 精确判。
+pub(super) async fn index_view(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<IndexQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let scope = p
+        .scope
+        .or_else(|| guard.personal_default())
+        .unwrap_or_else(|| "personal:default".into());
+    if let Some(d) = guard.denied(&scope, Role::Reader) {
+        return d.rest();
+    }
+    let max_lines = p.max_lines.unwrap_or(200).max(1);
+    let lt = Arc::clone(&st.lt);
+    match lt.index_view(&scope, max_lines).await {
+        Ok(md) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/markdown")],
+            md,
+        )
+            .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+// ---- M96（T7，spec §六）：GET /api/due 到期目录（消费闭环的注入数据面）----
+
+/// GET /api/due 入参：`scope`（可选——M11 尾星语法与 `/api/memories` 同
+/// 口径）；`window_secs`（可选，缺省 86400 = 24h——spec §六缺省窗口，
+/// CLI `--due-window-secs` 缺省同值）。
+#[derive(Deserialize)]
+pub(super) struct DueQuery {
+    scope: Option<String>,
+    window_secs: Option<u64>,
+}
+
+/// GET /api/due（M96 T7，spec §六）：到期目录——已触发未 ack 行
+/// （[`StoreBackend::list_fired_triggers`]：`fired_at IS NOT NULL AND
+/// fired_at > now-window AND trigger_at IS NOT NULL`——ack 双置 NULL 天然
+/// 出局）的 `MemoryDto` 列表，fired_at 升序（最老先呈现）。消费面 =
+/// CLI `lingtai index --due`（hooks session-start 第三段注入）经
+/// RestBackend 中继本路由——目录行渲染在 mcp `render_due_catalog`
+/// 客户端单源（skill 目录同范式：本路由出 JSON 行）。
+///
+/// 门沿 [`list_memories`]（M9-T3/M10-TA 同源）：scope 在场按段基判
+/// reader（M11：前缀只扩候选集，门口径不放松）；**行级可见谓词 view
+/// 在场即无条件叠加**（内存后滤——与 `/api/memories` 的 SQL 视图谓词、
+/// `/api/search` 的检索管线两层正交的既有形态对齐：scope 过滤与行级
+/// 视图独立执行，ACL 精确行授根不放宽子树可见性；due 行稀疏，逐行
+/// [`ScopeView::is_visible`] 成本可忽略）。`LIMIT` 截断在行过滤前
+/// （不可见行填满上限时可见行可能被截——病态堆积边缘，记档于
+/// [`DUE_CATALOG_LIMIT`] 注）。now 服务端墙钟（stats handler /
+/// due_sched tick 同形态）。
+pub(super) async fn due_list(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    Query(p): Query<DueQuery>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    // 空串守卫（R-FU-2 严格式——scope 单参口径同 list_memories：过滤参数
+    // 只有省略一种免过滤形态）
+    if p.scope.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "parameter `scope` must not be empty; omit it to disable the filter"
+            })),
+        )
+            .into_response();
+    }
+    let scope_sel = match p.scope.as_deref().map(ScopeSel::parse) {
+        Some(Ok(sel)) => Some(sel),
+        Some(Err(e)) => return error_response(anyhow::Error::new(e)),
+        None => None,
+    };
+    let scope_bases: Vec<String> = scope_sel
+        .as_ref()
+        .map(|sel| match sel {
+            ScopeSel::Exact(s) => s.clone(),
+            ScopeSel::Prefix(pfx) => pfx.clone(),
+        })
+        .into_iter()
+        .collect();
+    if let Some(d) = require_scope_reader(&guard, &scope_bases) {
+        return d.rest();
+    }
+    let window = p.window_secs.unwrap_or(86_400);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let view = guard.scope_view();
+    let lt = Arc::clone(&st.lt);
+    let res = lt
+        .store
+        .list_fired_triggers(
+            &now,
+            window,
+            p.scope.as_deref(),
+            lingtai_core::backend::DUE_CATALOG_LIMIT,
+        )
+        .await;
+    match res {
+        Ok(rows) => {
+            // 行级可见谓词（内存后滤）：view 在场即**无条件**叠加——与
+            // /api/memories、/api/search 两先例同语义（T7 fix1 F-1：scope
+            // 过滤与行级视图两层正交，前缀段只扩候选集，ACL 精确行授根
+            // 不放宽子树可见性；超管/无鉴权 view None 全可见零漂移）
+            let rows = match &view {
+                Some(v) => rows
+                    .into_iter()
+                    .filter(|m| v.is_visible(&m.scope))
+                    .collect::<Vec<_>>(),
+                None => rows,
+            };
+            (
+                StatusCode::OK,
+                Json(rows.iter().map(to_dto).collect::<Vec<_>>()),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtai_core::Lingtai;
+
+    /// 构造仅 scope 不同的最小 Memory（预取判定只消费 scope）。
+    fn mem_in(scope: &str) -> Memory {
+        Memory {
+            id: "01TEST".into(),
+            type_: MemoryType::Semantic,
+            scope: scope.into(),
+            title: None,
+            body: "x".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            modified_at: "2026-01-01T00:00:00Z".into(),
+            last_accessed_at: None,
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        }
+    }
+
+    /// 预取三分支（T3 评审 Minor 1：fail-open → fail-closed）：
+    /// Ok(Some) 按条目 scope 判定；Ok(None) 放行（缺 id 走原 404/200 []
+    /// 语义）；**Err → Err（500）**——权限执行面不得因存储读失败跳过检查。
+    #[tokio::test]
+    async fn prefetch_denied_three_branches_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        // bob（非超管，无 ACL 行）：personal:alice 默认 None、team:x 默认 reader
+        let guard = ScopeGuard::for_identity(
+            &lt,
+            Some(AuthContext {
+                user: "bob".into(),
+                is_super: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Ok(Some) + 权限不足 → Some(Denial)（越权面照判）
+        let d = prefetch_denied(Ok(Some(mem_in("personal:alice"))), &guard, Role::Reader)
+            .unwrap()
+            .expect("bob 对 personal:alice 无行应拒");
+        assert_eq!(d.scope, "personal:alice");
+
+        // Ok(Some) + 权限足够（team:x 默认 reader）→ None（放行）
+        assert!(
+            prefetch_denied(Ok(Some(mem_in("team:x"))), &guard, Role::Reader)
+                .unwrap()
+                .is_none()
+        );
+
+        // Ok(None)（缺 id）→ None 放行（404/200 [] 语义在原路径保持）
+        assert!(
+            prefetch_denied(Ok(None), &guard, Role::Admin)
+                .unwrap()
+                .is_none()
+        );
+
+        // Err → Err：fail-closed（fail-open 时此处会 Ok(None) 跳过检查）
+        let res = prefetch_denied(
+            Err(anyhow::anyhow!("store read failed")),
+            &guard,
+            Role::Admin,
+        );
+        assert!(res.is_err(), "预取读失败必须 fail-closed（Err → 500）");
+    }
+}

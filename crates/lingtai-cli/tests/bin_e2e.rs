@@ -479,7 +479,7 @@ impl Drop for KillOnDrop {
 /// ② api 写入落共享库（REST save 恒落 pending，M30 政策——直查 PG 证实）；
 /// ③ 第二 worker fail-fast（守卫互斥 = 一库一调度器持有者）；
 /// ④ worker 停（SIGTERM 优雅退出）后 api 读面独立存活，检索命中 ② 的写入。
-/// 独立临时库自建自清理（沿 lingtai-serve 工厂 PG 用例建库先例：admin 连
+/// 独立临时库自建自清理（沿 lingtai-server 工厂 PG 用例建库先例：admin 连
 /// base 库 DROP IF EXISTS FORCE + CREATE，空库由 connect 自建扩展与迁移）；
 /// 容器未起（DSN 未设）skip-warn 不挂。固定库名令上轮失败残留自愈（下次
 /// 运行开头 DROP 清场）。
@@ -572,7 +572,7 @@ async fn cluster_roles_two_process_e2e() {
     }
     let a1_logs = std::fs::read_to_string(&a1_log).unwrap_or_default();
     assert!(
-        a1_logs.contains("lingtai-serve api 副本"),
+        a1_logs.contains("lingtai-server api 副本"),
         "api 启动日志应有无守卫行：{a1_logs}"
     );
     assert!(
@@ -922,10 +922,10 @@ async fn ldap_login_container_e2e() {
 #[tokio::test]
 async fn login_ttl_full_chain_e2e() {
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::LdapCfg;
-    use lingtai_serve::auth::AuthIdentities;
-    use lingtai_serve::ldap::{LdapVerifier, MockVerifier};
-    use lingtai_serve::{AppState, build_router_with_identities};
+    use lingtai_server::LdapCfg;
+    use lingtai_server::auth::AuthIdentities;
+    use lingtai_server::ldap::{LdapVerifier, MockVerifier};
+    use lingtai_server::{AppState, build_router_with_identities};
     use std::sync::Arc;
     use tokio::io::AsyncWriteExt as _;
 
@@ -939,8 +939,8 @@ async fn login_ttl_full_chain_e2e() {
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
         lt: Arc::clone(&lt),
-        governance: lingtai_serve::governance::GovernanceGate::default(),
-        l0: lingtai_serve::l0::GenState::default(),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),
@@ -1072,7 +1072,7 @@ async fn login_ttl_full_chain_e2e() {
 /// REST 落库；数据目录由测试持有（M50/M54 同款）。
 async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::TempDir) {
     use lingtai_mcp::{DirectBackend, MemServer};
-    use lingtai_serve::{AppState, build_router};
+    use lingtai_server::{AppState, build_router};
     use std::sync::Arc;
 
     let data = tempfile::tempdir().unwrap();
@@ -1080,8 +1080,8 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let app = build_router(AppState {
         lt: Arc::clone(&lt),
-        governance: lingtai_serve::governance::GovernanceGate::default(),
-        l0: lingtai_serve::l0::GenState::default(),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
         mcp: MemServer {
             backend,
             default_scope: "personal:default".into(),

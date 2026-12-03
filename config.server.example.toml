@@ -1,231 +1,244 @@
-# lingtai-serve PG 团队部署模板（M3-4）。使用：拷贝为 config.toml，替换
-# dsn 占位（含密码/库名）后 `lingtai serve --config config.toml`。
+# lingtai-server PG 团队部署模板（全键参考配置的 PG 形态；本地单机
+# 形态与各键深读注释见 config.example.toml）。使用：拷贝为
+# config.toml，替换 dsn 占位（含密码/库名）后
+# `lingtai serve --config config.toml`。
 #
-# 部署前提一（R-M3-3）：PG 服务端已装 pgvector 扩展，连接角色有权
-#   CREATE EXTENSION 或由 DBA 预建（`CREATE EXTENSION vector;`）——缺失时
-#   serve 启动即明确报错，不降级。
-# 部署前提二（M16，缺省 bm25_backend="pg_search"）：PG 服务端已装
-#   pg_search（ParadeDB，≥ 0.25）且 shared_preload_libraries = 'pg_search'；
-#   官方 paradedb/paradedb 镜像自带。缺失时启动明确报错（附三形态部署
-#   指引），或显式设 bm25_backend = "tantivy" 逃生舱（沿用本地 tantivy，
-#   行为 = M16 前现状，不探测扩展不建索引）。
+# 部署前提一（pgvector）：PG 服务端已装 pgvector 扩展，连接角色有权
+#   CREATE EXTENSION 或由 DBA 预建（`CREATE EXTENSION vector;`）——
+#   缺失时 serve 启动即明确报错，不降级。
+# 部署前提二（缺省 bm25_backend = "pg_search"）：服务端已装 pg_search
+#  （ParadeDB ≥ 0.25）且 shared_preload_libraries = 'pg_search'（官方
+#   paradedb/paradedb 镜像自带）；无法安装的环境显式设
+#   bm25_backend = "tantivy" 逃生舱（沿用本地 tantivy，不探测扩展不建
+#   索引）。
 # 部署前提三（快照）：部署机 PATH 有 pg_dump（Debian/Ubuntu：
 #   apt install postgresql-client；macOS：brew install libpq 并把
-#   /opt/homebrew/opt/libpq/bin 加入 PATH，或设 PG_DUMP_BIN 指路）。缺失时
-#   serve 启动 warn"快照不可用"、备份循环逐轮跳过——检索/读写不受影响。
+#   /opt/homebrew/opt/libpq/bin 加入 PATH，或设 PG_DUMP_BIN 指路）。
+#   缺失时 serve 启动 warn"快照不可用"、备份循环逐轮跳过——检索/
+#   读写不受影响。
 #
 # 启动后能力日志（一行）：`storage=postgres vectors=pgvector`。
-# backend=postgres 而 dsn 缺失/连不上 → 启动明确报错退出，绝不静默回退 sqlite。
+# backend=postgres 而 dsn 缺失/连不上 → 启动明确报错退出，绝不静默
+# 回退 sqlite。生效键集与缺省值由
+# crates/lingtai-server/src/config/tests.rs 锁定（与本地件同清单，仅
+# backend/dsn 两处部署差异）；全键语义详表见 docs/configuration.md；
+# 集群形态见 docs/deployment.md §7 形态 C。
 [server]
 bind = "0.0.0.0:8420"
-# 集群角色(M49):缺省 "all" = 单实例全功能;多副本部署时 api 副本设
-# "api"(无守卫无调度器,读扩容),调度器持有者设 "worker"(恒 1 副本);
-# 亦可用环境变量 LINGTAI_ROLE 覆盖(env > toml)。见 docs/deployment.md §7 形态 C。
-# role = "all"
+# Token 鉴权（可选键——缺省不写 = 关闭）：写入非空值 = 全端点鉴权
+#（REST /api、MCP /mcp、Web UI）；生成建议 openssl rand -hex 32；空串
+# 启动报错。本模板形态：先以此键配 bootstrap 超管启动，再经 /users 建
+# 各团队账号（runbook 见 docs/api.md §1.9 与 docs/architecture.md §4.3——用户管理面）。
+# auth_token = "change-me-openssl-rand-hex-32"
+cookie_secure = false       # 登录 cookie Secure 标记（HTTPS 反代/TLS 终结
+                            # 部署写 true；纯 HTTP 勿开——浏览器拒收即
+                            # 登录失效）
+role = "all"                # 集群角色：缺省 "all" = 单实例全功能；多副本
+                            # 读扩容形态：api 副本设 "api"（不取守卫不跑
+                            # 调度器、禁 tantivy 逃生舱），调度器持有者设
+                            # "worker"（恒 1 副本）；LINGTAI_ROLE 环境变量
+                            # 覆盖本键（env > toml）。两非 all 角色仅支持
+                            # postgres 存储
+rate_limit_per_min = 0     # per-user 固定窗限流（60s 内每 token 指纹最大
+                            # 请求数，/api/* 与 /mcp 一层覆盖；0 = 关）。
+                            # 团队多用户部署的目标场景：hooks/watch 轮询
+                            # 形态建议 ≥300
 
-# 登录 cookie Secure 标记（M54，整键可选）：HTTPS 反代/TLS 终结部署写
-# true → 浏览器登录 cookie（?token= 换发与 /login 表单两流）追加 Secure
-#（仅经 HTTPS 发送）；缺省不写 = 不追加。纯 HTTP 勿开——浏览器会拒收
-# Secure cookie 导致登录失效。详见 docs/deployment.md。
-# cookie_secure = true
-
-# per-user 限流（M68，整键可选——团队多用户部署的目标场景）：60s 固定窗
-# 内每 token 指纹的最大请求数，覆盖 /api/* 与 /mcp（一层中间件；超限
-# 429 + Retry-After + X-RateLimit-Limit/Remaining 头）。缺省不写 = 0 = 关
-#（不挂中间件零头零行为）。推荐值：hooks/watch 轮询形态 ≥300（每 token
-# 每分钟）；键与配额说明见 docs/configuration.md §1。
-# rate_limit_per_min = 300
+# LDAP 身份源 / MCP OAuth / [llm.*] 各能力段与 config.example.toml 的
+# 注释示例一致（放开即启用；完整键说明见该文件）：
+# [auth.ldap]  url / starttls / timeout_secs / dn_template / service_dn /
+#              service_password / user_base / user_filter
+# [auth.oauth] signing_key（≥32 字节）/ token_ttl_secs（缺省 3600，<60 拒）
+# [llm.chat]     base_url / model / api_key / enable_thinking
+# [llm.chat_small] base_url / model / api_key / enable_thinking（判别/抽取小模型）
+# [llm.embedding] base_url / model / api_key / dims / query_prefix
+# [llm.reranker]  base_url / api_key / format（缺省 "tei"）/ model
+# [llm.vision]    base_url / model / api_key / enable_thinking（docs 摄取图片识别）
 
 [storage]
 backend = "postgres"
-data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载快照目录
-                           # （BM25/向量全在库内；tantivy 逃生舱时仍承载索引缓存）
+data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载快照
+                           # 目录（BM25/向量全在库内；tantivy 逃生舱时仍
+                           # 承载本地 tantivy 索引缓存）
 
 [storage.postgres]
 dsn = "postgresql://lingtai:CHANGE_ME@db.example.internal:5432/lingtai"
-max_pool = 8               # 可选：连接池上限（缺省 8；M20 起单写者守卫连接恒占
-                           # 1 条，业务可用 = max_pool − 1，钳 ≥2）
-bm25_backend = "pg_search" # 可选（M16）：BM25 通道——"pg_search"（缺省，BM25
-                           # 内置 PG，connect 预建扩展 + bm25 索引）|
-                           # "tantivy"（逃生舱：无法安装 pg_search 的环境沿用
-                           # 本地 tantivy）；未知值启动报错
-# guard_probe_secs = 30    # 可选（M25）：守卫连接 split-brain 探活周期
-                           # 秒——serve 周期经守卫连接自身自检 advisory
-                           # lock 持有（既探活又验证锁在）：失联/失锁 →
-                           # error! + 立即退出 exit(1) fail-closed（宁可
-                           # 停服不可双写）。缺省 30 = 缺省开启（M25 语义
-                           # 修订：成功静默零日志，可观察面不变，仅 PG 侧
-                           # 每周期一条轻查询）；0 = 关闭逃生舱（回 M20
-                           # 行为，split-brain 风险由部署侧自查承担）。
-                           # 与 config.example.toml 注释示例同款。
-# graph_backend = "relational" # 可选（M23，M24 起为回落键）：图谱查询面（/api/graph
-                           # 与 /graph）图引擎——"relational"（缺省：既有递归 CTE，
-                           # 零漂移）| "age"（Apache AGE openCypher 镜像：DBA 先
-                           # CREATE EXTENSION age;，扩展缺席启动明确报错）|
-                           # "neo4j"（M24：Neo4j Cypher 镜像，参数在
-                           # [storage.graph.neo4j]，最终一致跨服务镜像）；
-                           # 未知值启动报错。M24 权威键 [storage.graph] graph_backend
-                           #（未设回落本键）——详见 README「图谱查询面」节与
-                           # config.example.toml 的 [storage.graph] 注释示例
+max_pool = 8               # 连接池上限（钳 ≥2；单写者守卫连接恒占 1 条，
+                           # 业务可用 = max_pool − 1）
+bm25_backend = "pg_search"  # BM25 通道："pg_search"（缺省）| "tantivy"
+                            #（逃生舱）；未知值启动报错
+graph_backend = "relational"  # 图谱查询面图引擎（回落键——权威键是
+                            # [storage.graph] graph_backend）："relational"
+                            #（缺省）| "age"（Apache AGE openCypher 镜像，
+                            # 扩展缺席启动报错）| "neo4j"（参数在
+                            # [storage.graph.neo4j]）；未知值启动报错
+guard_probe_secs = 30      # 守卫连接 split-brain 探活周期秒（周期自检
+                            # advisory lock 持有，失联/失锁 fail-closed
+                            # exit(1)；api 角色不持守卫不受本键影响；
+                            # 0 = 关闭逃生舱）
+
+# 图谱面权威段（缺省不写 = 回落 [storage.postgres] graph_backend；与
+# 存储后端正交：sqlite 库 + neo4j 图合法、sqlite + age 启动拒绝）：
+# [storage.graph]
+# graph_backend = "neo4j"
+# [storage.graph.neo4j]    # graph_backend = "neo4j" 时三键必填——缺任一
+#                          # 启动指名报错；连不上明确报错不静默回落
+# uri = "neo4j://127.0.0.1:7687"   # bolt 端口缺省 7687（uri userinfo 凭据
+#                                 # 不解析——认证走 user/password 两键）
+# user = "neo4j"
+# password = "change-me"
 
 [backup]
-strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物（backups/lingtai-*.dump）
+strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物
+                            #（backups/lingtai-*.dump；pg_dump 缺失见前提三）
 interval_secs = 300
-keep = 24
+keep = 24                  # 快照保留数（滚动清理只留最新 N）
 
-# ---- 以下可选段与 config.example.toml 的注释示例一致，按需放开 ----
+[dream]
+schedule_secs = 3600       # dream 调度间隔（秒；钳 ≥1）；0 = 关闭调度
+default_user = "default"    # owner=="default" 的 dream 落库映射用户
+                            #（personal:<default_user> 三处同源；具名 owner
+                            # 恒落 personal:<owner> 不受本键影响）
+audit_sample = 20           # 纠错级每轮随机抽查条数（0 = 关闭）
+upgrade_scan = 2000         # 升级级每轮扫描窗口条数（0 = 关闭，含批准对账）
+merge_scan = 1000           # 归并级每轮扫描窗口条数（0 = 关闭）
+decay_soft_days = 90        # 衰减软降阈值（天；unaccessed 超此 →
+                            # confidence ×0.9 地板 0.1；user/feedback 永不
+                            # 衰减；0 = 关软级）
+decay_hard_days = 180      # 衰减硬提议阈值（天；confidence <0.2 → conflict
+                            # 提议人工裁决，永不自动归档；0 = 关硬级）
+redact = true              # LLM 管道敏感信息双重过滤（false = 直通；
+                            # 缺省 true = 安全默认）
+profile = true             # 画像级开关（merge 后同轮归纳 lt:profile: 单键
+                            # upsert 的 active user 型画像；false = 跳过）
+invalidate_on_rewrite = true  # 会话回退软失效联动（false = 三态判定仍
+                            # 返回但不联动）
+audit_on_write = true      # on-write 横向对账（false = 钩子整体短路；成本
+                            # caveat：每条新记忆 +1 次检索、门过后 +1 次
+                            # LLM 调用）
+promote = true              # 晋升级总开关（L1 personal→project + L2
+                            # project→team 泛化；缺省开的零动作由 ACL
+                            # 资格门保证——无 project ACL 行全程零动作）
+promote_scan = 500          # 晋升级每轮候选上限（无水位近窗；0 = 关闭）
+promote_confidence_floor = 0.7  # L1 低置信人审阈值（钳 [0,1]；NaN 启动
+                            # 报错）
+generalize_confidence_floor = 0.8  # L2 泛化人审阈值（比 L1 严——team
+                            # 广播面更宽；钳 [0,1]；NaN 启动报错）
+promote_dedup_sim = 0.6    # 目标库前置查重下限（L1/L2 共用；钳 [0,1]；
+                            # NaN 启动报错）
+# encode_prompt = ""       # encode 级 system prompt 覆盖（缺省不写 = 生产
+#                          # 常量逐字不变；域适配值仅用于消融跑数，生产
+#                          # 不建议配置——见 config.example.toml）
 
-# LDAP 身份源（M50，整段可选；段内仅允许 ldap 子键，其余键 TOML 解析即拒）：
-# 两种绑定形态二选一——直绑（只配 dn_template，{login} 占位）或搜索
-# （user_base/user_filter 必备 + service_dn/service_password 可选服务账号，
-# 匿名 bind/search 形态有意允许）；启动校验六条：url 空 / 两形态同配 /
-# 搜索缺 base 或 filter / ldaps:// 且 starttls 同开 / 绑定形态必选一
-# （只配 url 拒）/ 孤儿 service_password（无 service_dn 拒）。
-# 完整键说明见 config.example.toml 注释。
-# [auth.ldap]
-# url = "ldap://ldap.example.com:389"
-# starttls = false                # 缺省 false；ldaps:// 下不可开
-# timeout_secs = 5                # 缺省 5
-# service_dn = "cn=lingtai,ou=apps,dc=example,dc=com"
-# service_password = "change-me"
-# user_base = "ou=people,dc=example,dc=com"
-# user_filter = "(uid={login})"
+[dream.link]
+top_n = 8                  # knn 候选邻居数（0 = 关闭链接级；无 [llm.chat]
+                            # 候选降级规则边、无 [llm.embedding] 整体 skip）
+sim_floor = 0.35            # 候选余弦下限（纯规则分阈，无 LLM 参与候选生成）
 
-# LLM 能力（整段可选；降级铁则：缺省=能力关闭，不报错）
-# [llm.chat]
-# base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀，部署方拼好）
-# model = "qwen2.5:14b"
-# api_key = "sk-..."                        # 可选；无鉴权服务可省略
+[dream.entity_graph]
+enabled = false             # 实体图谱总开关（缺省关 = 成本闸门须显式开启；
+                            # 关闭态不消费水位，重新启用从上次水位续扫）
+hops = 1                    # 实体邻接遍历跳数上限（消费时钳 1..=2——深链
+                            # 爆炸防线）
 
-# [llm.embedding]
-# base_url = "http://127.0.0.1:11434/v1"
-# model = "bge-m3"
-# api_key = "sk-..."
-# dims = 1024                               # 可选（R-M3-6）：向量维度，缺省 1024
-#                                           # （bge-m3 口径）——须与模型实际输出一致
+[dream.feedback]
+rejected_floor = 0          # 反馈隔离级主开关（窗口内 rejected 的
+                            # distinct actors 达阈 → conflict 入人审；
+                            # 0 = 整级关闭）
+actors_floor = 2            # distinct actors 下限（防单点围剿）
+window_days = 7             # 信号新鲜度窗（天，窗外不计）
 
-# [llm.reranker]                            # 可选精排（M2-9；不配置即不精排）
-# base_url = "http://127.0.0.1:8080"        # rerank 服务根：POST {base}/rerank
-# api_key = "sk-..."                        # 可选
-# format = "tei"                            # 请求/响应形态（M26；缺省 "tei" = 现状
-#                                           # 逐字节不变，未配键的既有部署零影响）：
-#                                           #   "tei"    TEI 形状：body {query, texts}
-#                                           #            → [{index, score}]
-#                                           #   "cohere" Cohere 形态（主流 /v1/rerank
-#                                           #            端点，如 omlx——base_url 含 /v1
-#                                           #            前缀，与 embeddings 同口径）：
-#                                           #            body {model?, query, documents}
-#                                           #            → {results:[{index, relevance_score}]}
-#                                           # 未知值启动明确报错（不自动探测）
-# model = "bge-reranker-v2-m3"               # 可选，仅 cohere 形态：请求透传 model 字段；
-#                                           # 未配则请求省略该字段（端点要求 model 的
-#                                           # 部署须显式配置）
+[governance]
+require_approval = []       # 要求审批的 scope 模式列表（前缀匹配：team:*
+                            # 命中 team:eng；空列表 = 现状直通；超管同受门）
+# auto_approve_min_confidence = 0.8    # 用户写入面自动审主开关（缺省不写 =
+#                          # 关，恒 pending；confidence ≥ 阈值自动批 active，
+#                          # procedural 恒豁免）
+# auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-1 分数
+#                          # ≥ 此值 → 留人审；分数未归一，校准走 stats
+#                          # auto_review 质量三键回流）
 
-# dream 离线固化（整段可选）：周期把 transcripts 编码为 episodic 记忆，
-# 并随机抽查既有记忆对照底账纠错；未配置 [llm.chat] 时 dream 自动跳过
-# （启动单次 warn，不刷屏）
-# [dream]
-# schedule_secs = 3600      # dream 调度间隔（秒）
-# default_user = "default"  # owner=="default"（未鉴权/单 token 部署的恒定
-#                           # owner）的 dream 落库映射用户（M18 scope_of_owner）：
-#                           # encode 落点 / audit 指针反解 / profile 聚合库
-#                           # 三处同源映射 personal:<default_user>（改前行为
-#                           # 保持）；具名 owner 恒落 personal:<owner>，
-#                           # 不受此键影响；缺省 "default"。
-#                           # M41 起 serve 侧缺省写点同源消费本键：/mcp 直连
-#                           # memory_add 与 REST /api/memories 无 scope 的回填
-#                           # 落 personal:<default_user>（缺省不变；REST 面
-#                           # 仅**无鉴权部署**成立——单 token 态
-#                           # AuthContext{user:"default"} 的 personal_default()
-#                           # 先胜〔M9-T3 doctrine〕，具名身份落本人库）。
-# audit_sample = 20         # 纠错级每轮随机抽查的 active episodic 条数（0 = 关闭）
-# audit_on_write = true     # M43：on-write 横向对账——encode 每条新记忆入库后
-#                           # 对照同 scope 既有记忆找矛盾（近邻检索 + 智能门 +
-#                           # LLM 裁决）：supersede = 旧条归档（落款 superseded
-#                           # by <新条id>，软删可回滚）+ memories.approved
-#                           # pipeline=audit_on_write 事件；new_suspect = 新条
-#                           # conflict 进 /review 人工裁决（不拒新）。失败计数
-#                           # 跳过不阻断 encode 主路；false = 钩子整体短路
-#                           # （encode 行为零漂移——关态事件仍带 on_write_*: 0
-#                           # additive 计数键）；缺省 true。
-# upgrade_scan = 2000       # 升级级每轮扫描的最近 active episodic 窗口条数
-#                           # （M5；0 = 关闭升级级含批准对账）
-# merge_scan = 1000         # 归并级每轮扫描的最近 active 记忆窗口条数
-#                           # （M5；等价对后入者置 conflict 待人工终审；0 = 关闭）
-# encode_prompt = ""        # M91（R-M91-13 配套）：encode 级 system prompt
-#                           # 覆盖——缺省/空白 = 现行生产 prompt 逐字零漂移。
-#                           # 消融跑数（D/H 臂域适配）专用口径：域适配值只进
-#                           # 跑数 LINGTAI_EVAL_EXTRA_TOML 与报告，生产部署
-#                           # 不建议配置（生产 prompt 即编码 Agent 会话口径
-#                           # 本位）；此处仅注释示例。
-# 晋升级五键（M44——dream 第八位 pass，link 之后同轮：L1 personal→project
-# 晋升 + L2 project→team 泛化；团队部署的共享知识生产面）。缺省全开 =
-# 零漂移由 ACL 资格门保证——无 project ACL 行时全程零动作；无 [llm.chat]
-# 时 pass 内部自 skip。完整口径见 README「项目晋升（promote）」节与
-# 「多团队部署纪律」小节。
-# promote = true             # 晋升级总开关（false = 整体短路；缺省 true）
-# promote_scan = 500         # 每轮候选上限（无水位近窗；0 = 关；缺省 500）
-# promote_confidence_floor = 0.7   # L1 低置信人审阈值（worth 而低于此值 →
-#                           # project 库 pending 人审；缺省 0.7；钳 [0,1]，
-#                           # NaN 启动报错）
-# generalize_confidence_floor = 0.8 # L2 泛化人审阈值（缺省 0.8——比 L1 严，
-#                           # team 广播面更宽；钳 [0,1]，NaN 启动报错）
-# promote_dedup_sim = 0.6    # 目标库前置查重下限（L1/L2 共用，knn top-1
-#                           # 余弦 ≥ 此值 → deduped；缺省 0.6；钳 [0,1]，
-#                           # NaN 启动报错）
+[gen]
+l0 = true                   # 会话摘要端点开关（false = GET /api/l0 404）
+l0_sessions = 8             # 输入窗口：最近会话数 N（钳 ≥1）
+l0_lines = 15               # 产出行数上限
 
-# 检索参数（整段可省；缺省 = 0.1/0/τ30 + rrf_k 60，见 config.example.toml
-# 注释示例）。M17 新键示例：
-# [search]
-# query_rewrite = false  # M17：BM25 路查询改写（需 [llm.chat]；缺省关）——
-#                        # 双重闸：本键 true 且 [llm.chat] 在场才生效，缺任一
-#                        # 即关不报错；开启后向量路仍用原查询，改写失败回落
-#                        # 原查询；explain=1 顶层附 rewritten_query
-# transcripts 段检索通道（M91，spec 2026-11-29；注释示例——团队 PG 部署
-# 同样适用，pg_search/pgvector 承载段索引两路；缺省 false = 通道关闭零
-# 漂移，完整注释见 config.example.toml [search] 同组键）：
-# [search]
-# transcript_enabled = true       # 总开关：开启后 /api/search 与 memory_search
-#                                 #   附 transcript_hits 包络（T4 面）
-# transcript_top_k = 20           # 通道独立召回窗（0 钳 1）
-# transcript_budget_tokens = 16000  # token 预算尾裁（chars/4 近似）
-# adjacent_w = 1                 # 邻段扩展窗（M91 T5，缺省 0 = 不扩）：
-#                                 #   入选每段随附同会话 ±w 相邻段
+[search]
+recency_weight = 0.1        # recency 加权强度 w_r（0 = 关；负值钳 0）
+confidence_weight = 0.0     # confidence 加权强度 w_c（缺省 0 = 实测有害
+                            # 因子不启用）
+recency_tau_days = 30.0     # recency 时间常数 τ，天（负值钳 0）
+rrf_k = 60                  # RRF 融合常数 k（0 钳 1；负值/非整数解析即拒）
+bm25_road_weight = 1.0      # RRF 两路权重之 BM25 路（缺省等权；0 = 该路
+                            # 零贡献；负值钳 0；NaN 启动报错）
+vec_road_weight = 1.0       # RRF 两路权重之向量路（语义同上）
+query_rewrite = false       # 查询改写开关（true 时 BM25 路先经
+                            # [llm.chat] 改写；chat 未配置恒关）
+rerank_top = 20             # 精排窗口（融合序前 N 条送 [llm.reranker]；
+                            # 0 钳 1）
+rerank_context = "plain"    # 精排文本上下文："plain"（缺省）| "meta"（追加
+                            # 事件日期 + tags 行）；未知值解析即拒
+query_rewrite_roads = "bm25"  # 改写喂哪几路："bm25"（缺省）| "both"（双路
+                            # 同吃改写产物）；未知值解析即拒
+hybrid_recall = 30          # 两路召回条数（0 钳 1；过滤在场的 over-fetch
+                            # 窗仍受 CAP 200 钳制；负值/非整数解析即拒）
+transcript_enabled = false  # transcripts 段检索通道总开关（true 时
+                            # /api/search 与 memory_search 附
+                            # transcript_hits 原文证据层；缺省关）
+transcript_top_k = 20       # transcript 通道独立召回窗（不与 memory 通道
+                            # 共享 limit；0 钳 1）
+transcript_budget_tokens = 16000  # transcript_hits token 预算（chars/4
+                            # 近似，超预算从尾部裁段，首段保底）
+adjacent_w = 0              # 邻段扩展窗（0 = 不扩；入选每段随附同会话
+                            # ±w 相邻段，不占 top_k 名额）
+transcript_render = "full"  # snippet 渲染模式："full"（缺省）| "plain"
+                            #（裸 snippet 三剥）；未知值解析即拒
 
-# 到期触发记忆（M96，spec 2026-12-01；缺省启用——不配置该段 =
-# scan_secs = 60 生效；trigger_at 到期的 active 记忆行周期 fire
-# memory.due 事件供 webhook/listen/REST events 消费，团队部署可订阅
-# memory.due 走 webhook 外发；无到期行零事件零日志）：
-# [prospective]
-# scan_secs = 60           # 到期触发扫描间隔（M96：trigger_at 到期 fire
-#                          # memory.due 事件；0 = 关闭）
+# [search.type_weights]     # type 路由权重（缺省不写 = identity 全 1；
+#                          # ≤0/NaN/inf 解析即拒）：
+# episodic = 1.0
+# semantic = 1.0
+# procedural = 1.0
+# feedback = 1.0
+# user = 1.0
 
-# Webhook 事件外发（M64 + M69 可靠性对）：调度参数——订阅清单在
-# webhooks 表（REST /api/webhooks 动态增删，管理门同 users 族）。投递
-# 语义：拉取游标 + at-least-once（失败按指数退避重投，轮数耗尽跳过并
-# 落 webhook.skipped 事件；连续 skip 达死信阈值自动禁用订阅并落
-# webhook.disabled 审计——PATCH enabled=true 重启用即重新计数）；
-# HMAC-SHA256 签名头 X-Lingtai-Signature（secret 建订阅时服务端生成）。
+[ingest]
+agents = []                 # 启用的 adapter 名（空 = 不调度；未知名 warn
+                            # 跳过）
+interval_secs = 300         # 扫描间隔（秒；钳 ≥1）
+quiet_secs = 120             # 会话静默判定（秒）：mtime 距今超过该值才算
+                            # 写完（进行中不采）
+# [ingest.roots]             # per-agent 扫描根覆盖（键存在即完全取代默认
+#                          # 根；缺键 = 默认根）：
+# docs = ["/srv/notes", "/srv/docs"]
+
 [webhook]
-interval_secs = 10   # 投递轮询间隔（秒；钳 ≥1）
-batch = 100          # 单订阅单轮最大拉取事件数
-max_attempts = 5     # 单事件重投轮数上限（耗尽跳过 + webhook.skipped）
-backoff_base_secs = 10    # 指数退避基间隔（秒，M69）：失败后按
-                          #   base×2^(n-1) 间隔重投（钳 ≥1）
-backoff_cap_secs = 3600   # 退避封顶（秒，M69）
-disable_after_skips = 3   # 连续 skip 死信阈值（M69）：达此值自动禁用
-                          #   订阅（webhook.disabled 审计）；0 = 关自动禁用
+interval_secs = 10          # 投递轮询间隔（秒；钳 ≥1）
+batch = 100                 # 单订阅单轮最大拉取事件数（钳 ≥1）
+max_attempts = 5            # 单事件重投轮数上限（at-least-once；耗尽
+                            # 跳过 + webhook.skipped 事件；钳 ≥1）
+backoff_base_secs = 10     # 指数退避基间隔（秒）：失败后下次可试时刻 =
+                            # now + min(base × 2^(attempts-1), cap)（钳 ≥1）
+backoff_cap_secs = 3600    # 指数退避封顶（秒）
+disable_after_skips = 3    # 连续 skip 死信阈值（达此值自动禁用订阅 +
+                            # webhook.disabled 审计；0 = 关自动禁用）。
+                            # 订阅清单在 webhooks 表（REST /api/webhooks
+                            # 动态增删，管理门同 users 族；投递带
+                            # HMAC-SHA256 签名头 X-Lingtai-Signature）
 
-# 嵌入查询面前缀（M67）：instruction-aware 嵌入模型（如 Qwen3-Embedding）
-# 的 query 侧指令前缀——只作用于检索/查询嵌入，文档面恒裸文本（官方
-# 口径 passage 侧不加）；缺省不配 = 两面同裸文本（零漂移）。
-# [llm.embedding]
-# query_prefix = "Instruct: Given a memory retrieval query, retrieve relevant memories\nQuery: "
+[transcripts]
+retention_days = 30         # 原始会话层自动过期天数（tombstone 化保 lt:t:
+                            # 指针链；被 active 记忆引用或未提炼行豁免；
+                            # 硬默认启用，段缺失 = 30 照样生效；0 = 显式
+                            # 关闭）
+interval_secs = 3600        # 清理循环间隔（秒；钳 ≥60）
 
-# [ingest]（可选：多 Agent 会话增量采集调度；agents 空 = 不调度）
-# [ingest]
-# agents = ["claude-code", "docs"]
-# interval_secs = 300
-# quiet_secs = 120
-# [ingest.roots]                       # M75：per-agent 扫描根覆盖（键存在即
-# docs = ["/srv/notes", "/srv/docs"]   # 完全取代默认根；docs 无默认根必配）
+[mcp]
+skills_supply = true        # skills 供给开关（false = 关闭 skills/resources
+                            # capability 广告——企业自审场景的来源管控）
+
+[prospective]
+scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：trigger_at 到期
+                            # fire memory.due 事件（webhook/listen/REST
+                            # events 消费——团队部署可订阅 memory.due 走
+                            # webhook 外发；无到期行零事件零日志）；0 = 关闭

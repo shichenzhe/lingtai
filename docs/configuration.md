@@ -14,9 +14,8 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 ## Conventions
 
 - **`config.example.toml` is the single example source** (local single-machine form); for the team PG deployment template see `config.server.example.toml`.
-- **Frozen example-file contract**: in `config.example.toml` the only effective keys are the frozen baseline — `server.bind`, `storage.data_dir`, and the `[backup]` trio. Their values are what the acceptance scripts rewrite via sed, so the target strings `8420` / `./data` / `interval_secs = 300` are frozen and must not be touched.
-  Every other key in the file exists only as a **commented example**; adding any new effective key is forbidden (locked by the `example_config_effective_keys_frozen` test — the clause itself is in [docs/frozen-contracts.md](frozen-contracts.md)).
-- Deriving a working config: copy the example, rewrite the baseline values, and uncomment what you need, e.g.
+- **`config.example.toml` is a real reference config** (since batch 12): every effective key appears with its default value — copying the file as `config.toml` yields the default behavior unchanged; capability keys whose default is *absent* (the `[llm.*]` / `[auth.ldap]` / `[auth.oauth]` / graph-authority keys) stay as commented examples — uncommenting enables them. The documented key set and the defaults-equal-code invariants are locked by the `example_config_effective_keys_frozen` test in `crates/lingtai-server/src/config/tests.rs` (the test name is historical — the freeze itself was lifted by ruling D2).
+- Deriving a working config: copy the example, rewrite the values you want changed (e.g. bind / data_dir), and uncomment what you need, e.g.
 
   ```bash
   sed 's|8420|9420|; s|\./data|/srv/lingtai/data|' config.example.toml > config.toml
@@ -57,7 +56,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `server.cookie_secure` | false | Login-cookie Secure flag: `true` appends `Secure` to the login cookie (both the `?token=` exchange and the `/login` form flows) — for HTTPS (TLS-terminated / reverse-proxied) deployments. Plain HTTP must not enable it (browsers reject Secure cookies and login breaks). See [docs/deployment.md](deployment.md) §5 |
 | `server.rate_limit_per_min` | 0 (off) | Per-user rate limit — mechanics in §1.1 |
 
-Minimal customization example (the full commented dictionary is the frozen `config.example.toml`):
+Minimal customization example (the full annotated key reference is `config.example.toml`):
 
 ```toml
 [server]
@@ -91,7 +90,7 @@ Removed legacy surface:
 
 ### 2.1 LDAP identity source ([auth.ldap])
 
-The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `/login` stays the notice page — POST gets 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (frozen example-file contract). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `/login` stays the notice page — POST gets 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -125,7 +124,7 @@ LDAP login behavior (pipeline, JIT provisioning, multi-token) is in [docs/archit
 
 The whole section is optional — absent = every OAuth endpoint unmounted (404), the JWT credential channel inert (the five routes and channel semantics are in [docs/api.md](api.md) §1).
 
-**Prerequisite**: `[server] auth_token` must be present — the authorize flow presupposes a login state, so auth off + this section present **fails startup** with guidance in the error. The example file keeps this entire block commented (frozen example-file contract).
+**Prerequisite**: `[server] auth_token` must be present — the authorize flow presupposes a login state, so auth off + this section present **fails startup** with guidance in the error. The example file keeps this entire block commented (the capability-section form — uncomment to enable).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -295,7 +294,7 @@ Prospective memory (M96) — memories carrying a `trigger_at` surface when due: 
 Posture notes:
 
 - The scan candidate predicate is single-sourced in core: **active rows only** (pending rows do not fire — approval enters the scan surface), `trigger_at <= now AND fired_at IS NULL`, batched ≤200 per tick oldest-first; fire is one transaction (`fired_at` + the event).
-- `config.example.toml` carries this key commented only (the frozen zero-effective-keys contract).
+- `config.example.toml` carries this key with its default value (`scan_secs = 60`).
 
 ## 13. Retrieval parameters ([search] / [search.type_weights])
 
@@ -336,7 +335,7 @@ Posture notes:
 - The supply face reuses the M92 renderer single source (`render_skill_md`) — every served SKILL.md is byte-identical to `gen --target skill-md` output and the `skill_read` tool; there is no second content path.
 - Limits are fixed constants, not config keys: the supply caps at the **newest 100** skills (the client per-server limit; `modified_at` descending) and skips a rendered SKILL.md over **100KB** — both warn in the logs when they bite.
 - Identity clamping matches the tool face: a non-super-admin session sees only its own `personal:<sub>` skills (absent scope filled, an explicit out-of-bounds scope rejected); super admin / no-auth see the whole library (the `skill_list` semantics).
-- `config.example.toml` carries this key commented only (the frozen zero-effective-keys contract).
+- `config.example.toml` carries this key with its default value (`skills_supply = true`).
 
 ## 15. Client (~/.lingtai/config.toml, [client] + [llm.vision])
 

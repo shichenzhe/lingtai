@@ -31,7 +31,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 启动 REST/UI/MCP 服务（lingtai-serve）
+    /// 启动 REST/UI/MCP 服务（lingtai-server）
     Serve {
         /// serve 配置 TOML（服务端 [server]/[storage]/[backup]；缺省内置默认：bind 0.0.0.0:8420、./data）
         #[arg(long)]

@@ -4,7 +4,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 **What this document is.** The architecture panorama of LingTai, a self-hosted Agent memory hub: data model, identity and access, write paths, retrieval, Dream distillation, governance, operations, and known boundaries. It describes the current implementation as it stands (state as of 2026-11-29); wherever it disagrees with the code, the code prevails.
 
-**The one-sentence claim.** LingTai is one auditable ledger with everything else built as views over it: the store is the single source of truth and `lingtai-serve` the sole writer, and every capability on top — retrieval, offline distillation, client adaptation, human governance — reads and writes through that ledger under four standing rules: single source of truth, dual-backend equivalence, zero-drift degradation, gated writes (§1).
+**The one-sentence claim.** LingTai is one auditable ledger with everything else built as views over it: the store is the single source of truth and `lingtai-server` the sole writer, and every capability on top — retrieval, offline distillation, client adaptation, human governance — reads and writes through that ledger under four standing rules: single source of truth, dual-backend equivalence, zero-drift degradation, gated writes (§1).
 
 ![Five-layer architecture](images/architecture-layers.svg)
 
@@ -48,7 +48,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 ### 2.1 The Five Layers at a Glance
 
 - **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store` (batch 2; `lingtai-core` keeps path shims): the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. Since batch 3 the two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its nine methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms; row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
-- **L1 — the service (`lingtai-serve`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery / prospective due scan). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
+- **L1 — the service (`lingtai-server`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery / prospective due scan). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
 - **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
 - **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eleven-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). M95 adds the MCP **skills supply face** alongside the tool surface — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge.
@@ -147,14 +147,13 @@ lingtai/
 │   │                    #   primitives (no LLM, no IO)
 │   ├── lingtai-graph    # graph domain landed (batch 8; depends on
 │   │                    #   types+store, the Lingtai facade keeps one-line
-│   │                    #   delegations; transitional dev-dep circle: the
-│   │                    #   facade-level integration tests (tests/facade.rs)
-│   │                    #   assert through lingtai-core and live in the
-│   │                    #   integration target — graph dev-deps core while
-│   │                    #   core production-deps graph, both linking the
-│   │                    #   same rlib (the E0277 double-copy deadlock's
-│   │                    #   solution); the transitional face converges at
-│   │                    #   batch 12+) —
+│   │                    #   delegations; the transitional dev-dep circle
+│   │                    #   closed in batch 12 — tests/facade.rs retired
+│   │                    #   (the mirror-failure and live-Neo4j cases became
+│   │                    #   GraphService+Store-layer assertions in the lib's
+│   │                    #   embedded tests, the default-assembly case moved
+│   │                    #   to core's facade_tests; dev-deps = tempfile
+│   │                    #   only) —
 │   │   ├── lib.rs       #   GraphBackend, its own trait (not a StoreBackend
 │   │   │                #   extension), three implementations:
 │   │   │                #   RelationalGraph (recursive-CTE semantics reused
@@ -179,7 +178,7 @@ lingtai/
 │   │                    #   search_graph_hits pipeline — one shared source
 │   │                    #   for REST /api/search and MCP memory_search
 │   ├── lingtai-identity # identity domain landed (batch 9; carved out of
-│   │                    #   lingtai-serve, which thereby sheds the rand/
+│   │                    #   lingtai-server, which thereby sheds the rand/
 │   │                    #   ldap3 production deps entirely (form_urlencoded/
 │   │                    #   sha2 stay dev-only for five test fixtures); the
 │   │                    #   five-form stacking relation is the crate doc's
@@ -288,7 +287,7 @@ lingtai/
 │   │                    #   + tool-layer identity clamping (MemIdentity — defined in
 │   │                    #   lingtai-identity (batch 9), re-exported here / resolve_scope /
 │   │                    #   row-level gate)
-│   ├── lingtai-serve    # axum: REST + /mcp streamable-http + zero-JS UI + auth (the
+│   ├── lingtai-server    # axum: REST + /mcp streamable-http + zero-JS UI + auth (the
 │   │                    #   auth domain's implementation homed in lingtai-identity
 │   │                    #   (batch 9); serve keeps the composition-root assembly
 │   │                    #   face + the REST/UI login transport shells) + backup
@@ -298,7 +297,21 @@ lingtai/
 │   │                    #   description, cache under <data_dir>/imgcache) + due_sched
 │   │                    #   (M96: prospective due-trigger scan, [prospective] scan_secs)
 │   │                    #   + governance
-│   │                    #   + l0; cluster roles: role=api stateless replicas xN + the
+│   │                    #   + session_summary (the L0 face — module renamed in
+│   │                    #   batch 12; the route /api/l0 and the config keys
+│   │                    #   unchanged); batch 12 structure: src/api/ split per
+│   │                    #   domain (mod.rs = router + cross-domain helpers; the
+│   │                    #   ten domain files
+│   │                    #   search/memories/transcripts/handoffs/conflicts/dream/users/admin/events/graph),
+│   │                    #   the composition root split (config.rs +
+│   │                    #   config/tests.rs + storage.rs + run.rs, with run()
+│   │                    #   as prepare → wire → serve_loop), sched.rs = the
+│   │                    #   shared spawn_tick_loop skeleton (Template Method
+│   │                    #   — five interval tick loops homogenized, backup
+│   │                    #   keeps its sleep loop), dream_sched dispatch
+│   │                    #   table-driven by iterating lingtai_dream::PASS_ORDER
+│   │                    #   (+ the serve-side dispatch-lock interlock test);
+│   │                    #   cluster roles: role=api stateless replicas xN + the
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
@@ -310,8 +323,10 @@ lingtai/
 ├── scripts/                    # test-all.sh standard full-gate entry + accept-m3.sh (PG
 │                               #   serve end-to-end acceptance; contract doc
 │                               #   docs/frozen-contracts.md) + devlog-bootstrap.sh
-├── config.example.toml         # standalone example (frozen: zero effective keys)
-└── config.server.example.toml  # PG team-deployment template
+├── config.example.toml         # the single-machine reference config (every key
+│                               #   + its default + comments; capability keys
+│                               #   as commented examples)
+└── config.server.example.toml  # PG team-deployment template (same key set)
 ```
 
 > **In transition (crate restructure, 2026-12-02 onward)**: `lingtai-types` has landed
@@ -360,18 +375,23 @@ lingtai/
 > slots + 9 methods) and the `hits.rs` primitives (GraphHit family /
 > graph_hits_anchor / the search_graph_hits pipeline) re-homed off the `Lingtai`
 > facade (one-line delegations; the three slots merged into one facade slot).
-> A transitional dev-dep circle comes with it: the facade-level integration
-> tests (tests/facade.rs) assert through lingtai-core, so lingtai-graph
-> dev-deps core while core production-deps graph — both link the same rlib
-> (the E0277 double-copy deadlock's solution; that is why those tests live in
-> the integration target rather than the lib's embedded tests); the
-> transitional face converges at batch 12+. Batch 8 also narrowed the
+> A transitional dev-dep circle came with it: the facade-level integration
+> tests (tests/facade.rs) asserted through lingtai-core, so lingtai-graph
+> dev-depped core while core production-depped graph — both linking the same
+> rlib (the E0277 double-copy deadlock's solution; that is why those tests
+> lived in the integration target rather than the lib's embedded tests). The
+> transitional face closed in batch 12: tests/facade.rs retired — the
+> mirror-failure and live-Neo4j cases re-homed as GraphService+Store-layer
+> assertions in the lib's embedded tests, the default-assembly case moved to
+> core's graph.rs facade_tests, from_graph/wipe_for_test demoted to private
+> + cfg(test), and the graph dev-deps collapsed to tempfile only (the circle
+> is gone; core→graph stays the legal production edge). Batch 8 also narrowed the
 > SearchEngine field face — the two pub fields (index/transcript_index) went
 > private, five narrow delegate methods now the public face (a batch-6
 > deferral paid off). With the graph domain homed, the facade is thus left
 > with the export thin shells and infra (batches 11–13 home each).
 > `lingtai-identity` has landed (batch 9) — the identity/auth domain carved
-> out of lingtai-serve (not off the core facade: the auth implementation had
+> out of lingtai-server (not off the core facade: the auth implementation had
 > lived server-side since M50/M73): the auth middleware's nine segments became
 > the explicit ordered `AuthStep` chain (`default_chain()` the assembly-order
 > single point, `auth_mw` the thin traversal), `PUBLIC_PATHS` single-sourced
@@ -395,8 +415,28 @@ lingtai/
 > archaeology zeroed out, 61 spots, semantics fully preserved), the
 > Cargo.toml dependency-annotation numbers zeroed along with it (5 lines)
 > — with this, the dependency annotations of all 8 migrated crates are
-> clean, mcp/serve/cli each deferred to its own batch. The tree above is
-> the transitional shape and rolls forward as batches land.
+> clean, mcp/serve/cli each deferred to its own batch. **Batch 12** landed the
+> serve crate's target shape: lingtai-serve renamed **lingtai-server** (the
+> spec §2 composition root's name; three startup log lines changed with it —
+> announced breakage; REST paths, MCP wire, config keys, and persisted keys
+> byte-identical), `l0.rs` → `session_summary.rs` (the module and its
+> internal identifiers; the route `/api/l0`, the `[gen] l0*` keys, and the
+> `l0:o=` cache prefix untouched), the 6014-line api.rs split per domain
+> into `src/api/` (mod.rs = the router + cross-domain helpers; the ten
+> domain files
+> search/memories/transcripts/handoffs/conflicts/dream/users/admin/events/graph),
+> the 4392-line lib.rs split into config.rs (+ config/tests.rs) / storage.rs
+> / run.rs with run() as prepare → wire → serve_loop (byte-preserving moves,
+> the assembly order unchanged), sched.rs = the
+> shared `spawn_tick_loop` skeleton (Template Method: the five interval
+> tick loops homogenized — zero-value short-circuits, clamps, and one-shot
+> warns stay per-scheduler; backup keeps its sleep loop), dream_sched
+> dispatching by iterating `lingtai_dream::PASS_ORDER` (table-driven — the
+> order's true single consumption point, interlocked serve-side by a
+> dispatch-recording test), and the config example turned into the real
+> reference config (every effective key with its default; capability keys
+> as commented examples — see [docs/configuration.md](configuration.md)).
+> The tree above is the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 
@@ -438,7 +478,7 @@ Since M97 the two human-facing surfaces are bilingual (Chinese/English); the Age
 
 - Both defaults equal the pre-M97 posture, so the default paths are zero-drift (the Web UI was Chinese; CLI prose was mostly Chinese — the M97-R4 erratum). `RUST_LOG` diagnostic logging stays English on both faces.
 - Everything on the wire is the lowercase string `zh` / `en`; inputs are normalized before matching (`ZH`, `zh-CN` → zh), and unknown values fall back silently to the face default — never an error. `Accept-Language` parsing honors q values (RFC 7231: bare entries weigh q=1.0, first entry wins ties — M97-R2). Pure-JS pages auto-detect from `navigator.language` (browser side) while the server-rendered entries read `Accept-Language` — same priority shape, different detection source.
-- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (607 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (shell `<title>` / `<html lang>`, the ui.rs fragments, the login three faces) live in `lingtai-serve/locales/ui.yml` (83 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (74 keys). Key-set guards lock zh/en parity on all three dictionaries.
+- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (607 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (shell `<title>` / `<html lang>`, the ui.rs fragments, the login three faces) live in `lingtai-server/locales/ui.yml` (83 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (74 keys). Key-set guards lock zh/en parity on all three dictionaries.
 - **rust-i18n 4** carries the two Rust-side YAML dictionaries — `_version: 2` one-file bilingual form, compile-time embedded, miss → zh fallback → the key itself; interpolation is `%{name}` (the JS side's `{name}` coexists, each documented at its call site). The two consumers differ in shape, each matching its concurrency model: serve is per-request multilingual, so every lookup passes the locale explicitly (`t!(key, locale = …)` — no global `set_locale`, which concurrent requests would trample); the CLI is process-level single-language, so the entry point resolves once (`--lang` / `LT_LANG` / default) and calls `rust_i18n::set_locale` globally. The `Lang` enum and the negotiation primitives (normalization, Accept-Language q parsing) are single-sourced in `lingtai-core`'s `i18n` module — rust-i18n itself does no negotiating.
 
 ## 3. Data Model (What Is Stored)
@@ -1125,7 +1165,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven p
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven since batch 12 — the order has exactly one consumption point).
 - Without `[llm.chat]`, LLM-level stages auto-skip (one startup warn, not a flood); decay is pure rules and runs as usual; link without chat degrades to rule edges and still runs (needs an embedder).
 - **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redact first, then truncate at 120/480 chars).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
@@ -1165,7 +1205,7 @@ The four pipelines' outputs take effect **with zero human touch**:
 
 ### 7.4 The Pass Catalog
 
-Summary first; per-pass detail after. All watermarks/memos live in the dream_state KV table (§3.1); the execution order's single source of truth = `lingtai_dream::PASS_ORDER` (interlocked by a guard test).
+Summary first; per-pass detail after. All watermarks/memos live in the dream_state KV table (§3.1); the execution order's single source of truth = `lingtai_dream::PASS_ORDER` (interlocked twice since batch 12: the dream-side mirror test + the serve-side dispatch-lock test).
 
 | pass | one-line role | idempotency instrument |
 |---|---|---|

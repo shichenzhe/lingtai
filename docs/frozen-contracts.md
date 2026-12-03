@@ -17,9 +17,11 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    reorganize code; observable behavior must stay byte-equivalent (existing
    tests green, unchanged in meaning). Test *reduction* happens only in batch 14
    under ruling D3.
-3. Wire faces (CLI command names, MCP tool names, config example) WILL change
-   in batches 11/13 per the spec §5 tables — this is announced breakage, not
-   drift.
+3. Wire faces change per the spec §5 tables as **announced breakage, never silent drift**: batch 11
+   landed the MCP tool renames; batch 12 turned the config example into the full-key reference
+   config and renamed the serve crate (lingtai-serve → lingtai-server — three startup log lines
+   changed with it; REST paths, MCP wire, config keys, and persisted keys byte-identical); CLI
+   command names remain batch 13's face.
 
 ## Design rulings that survive on merit (do not undo casually)
 
