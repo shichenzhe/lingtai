@@ -44,6 +44,12 @@
 //! 校验已保证库内边恒同 scope 两端，本过滤是查询面的
 //! defense-in-depth（显示层不走它就会整库泄漏的防线）。
 
+pub mod hits;
+pub mod service;
+
+pub use hits::{EntityNode, EntitySubGraph, GraphHit, MIN_MATCH_CHARS, graph_hits_anchor};
+pub use service::GraphService;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
