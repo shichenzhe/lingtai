@@ -159,6 +159,79 @@ fn llm_rewrite_salvage(rewritten: &Option<String>, original: &str) -> bool {
     rewritten.as_deref().is_some_and(|r| r != original)
 }
 
+/// [`SearchEngine::hybrid_search_inner`] 的 Ok 产物形态（命中 + 带外
+/// 改写双产物）——三早退路在子函数内即组好同形值，经 `Some` 信号由
+/// 编排层直接透传返回。
+type SearchOutcome = (Vec<SearchHit>, Option<String>, Option<TimeRange>);
+
+/// 七阶段检索管线的显式传递载体（spec §4.2）：字段 = 原
+/// `hybrid_search_inner` 单函数内**跨阶段**传递的既有局部变量（命名
+/// 逐一保持），阶段独享的局部留在各子函数内。借用型产物（合并后的
+/// `f`、候选元数据 `by_id`）不能自引用 plan 字段（安全 Rust 无自引用
+/// 结构），由编排层持有并随参传递；候选 Vec 因此不入 plan。
+struct SearchPlan<'a> {
+    /// 入参随行（q 至精排、view 至行过滤、explain 至组装、limit 钳制
+    /// 后至截断）。
+    q: &'a str,
+    view: Option<&'a ScopeView>,
+    explain: bool,
+    limit: usize,
+    /// 阶段 1（改写）产物：`None` = 改写器缺席（带外判据与执行同源）。
+    rewritten_kw: Option<String>,
+    rewritten_time: Option<TimeRange>,
+    /// 阶段 4 起持有的改写串快照（原单函数内的 clone 点），早退路与
+    /// 最终返回共用。
+    rewritten: Option<String>,
+    /// 阶段 3（通道分派）产物：prefilter 判定基元、召回窗与部件快照
+    /// （tuning 读点位置与原序一致）。
+    time: Option<&'a TimeRange>,
+    not_filter: bool,
+    recall: usize,
+    tuning: SearchTuning,
+    reranker: Option<Reranker>,
+    embedder: Option<Embedder>,
+    /// 阶段 4（双路召回）产物。
+    bm25: Vec<SearchHit>,
+    bm25_rank: HashMap<String, u32>,
+    scored: Vec<(f32, String)>,
+    vec_rank: HashMap<String, u32>,
+    /// 阶段 5（RRF 融合 + 加权）产物。
+    rrf_by_id: HashMap<String, f32>,
+    explain_parts: HashMap<String, (Option<f32>, f32, Option<f32>)>,
+    score_by_id: HashMap<String, f32>,
+    order: Vec<String>,
+}
+
+impl<'a> SearchPlan<'a> {
+    /// 组装：产物槽位置缺省占位（阶段序保证先写后读——tuning/部件
+    /// 快照由阶段 3 落位后，阶段 4 起才读）。
+    fn new(q: &'a str, view: Option<&'a ScopeView>, limit: usize, explain: bool) -> Self {
+        SearchPlan {
+            q,
+            view,
+            explain,
+            limit,
+            rewritten_kw: None,
+            rewritten_time: None,
+            rewritten: None,
+            time: None,
+            not_filter: false,
+            recall: 0,
+            tuning: SearchTuning::default(),
+            reranker: None,
+            embedder: None,
+            bm25: Vec::new(),
+            bm25_rank: HashMap::new(),
+            scored: Vec::new(),
+            vec_rank: HashMap::new(),
+            rrf_by_id: HashMap::new(),
+            explain_parts: HashMap::new(),
+            score_by_id: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
 /// 检索引擎：索引部件 + 三部件注入槽（embedder/reranker/query_rewriter，
 /// serve 启动注入 → interior mutability）+ 调参快照（一次赋值）+ 存储
 /// 视图。Lingtai 门面持有并委托；常被 Arc 共享，读取时克隆快照，不跨
@@ -716,6 +789,9 @@ impl SearchEngine {
         }
     }
 
+    /// 七阶段编排（spec §4.2 拆分重构）：各阶段逻辑逐字节自原单函数
+    /// 搬运、求值顺序零变化；阶段 1-4 可早退，早退值即最终返回值
+    /// （逐字段同构，等价对照见 SDD task-4 报告）。
     async fn hybrid_search_inner(
         &self,
         q: &str,
@@ -724,7 +800,47 @@ impl SearchEngine {
         limit: usize,
         explain: bool,
     ) -> Result<(Vec<SearchHit>, Option<String>, Option<TimeRange>)> {
-        let limit = limit.max(1);
+        let mut plan = SearchPlan::new(q, view, limit, explain);
+        // 阶段 1：改写（limit 钳制 + conflict/archived 早退 + 单次 LLM 改写）
+        if let Some(early) = self.stage_rewrite(&mut plan, f).await? {
+            return Ok(early);
+        }
+        // 阶段 2：时间档合并（merge 产物在编排层重绑 f——借用不入 plan）
+        let f_owned = Self::stage_time_bounds(&plan.rewritten_time, f);
+        let f: &MemFilter = match &f_owned {
+            Some(owned) => owned,
+            None => f,
+        };
+        // 阶段 3：通道分派（prefilter 判定 + recall 窗 + embedder 在场判定）
+        if let Some(early) = self.stage_channel_dispatch(&mut plan, f).await? {
+            return Ok(early);
+        }
+        // 阶段 4：双路召回（BM25 + 向量，嵌入失败降级早退）；候选元数据
+        // 随返编排层——by_id 共享借用供阶段 5-7（入 plan 会与 &mut 别名
+        // 冲突）
+        let (early, candidates) = self.stage_dual_recall(&mut plan, f).await?;
+        if let Some(early) = early {
+            return Ok(early);
+        }
+        let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
+        // 阶段 5：RRF 融合 + 加权（recency/confidence/type_w + explain 快照）
+        Self::stage_fuse(&mut plan, &by_id);
+        // 阶段 6：行过滤 + TTL 隐身 + 精排 + 截断（过滤在精排窗之前——
+        // 原序保持）
+        self.stage_rerank(&mut plan, f, &by_id).await;
+        // 阶段 7：命中组装 + touch 回写
+        let hits = self.stage_filter_and_touch(&plan, &by_id);
+        Ok((hits, plan.rewritten, plan.rewritten_time))
+    }
+
+    /// 阶段 1（改写）：limit 钳制 + conflict/archived 显式过滤早退 +
+    /// 单次双路共用的 LLM 改写（产物入 plan 带外随行）。
+    async fn stage_rewrite(
+        &self,
+        plan: &mut SearchPlan<'_>,
+        f: &MemFilter,
+    ) -> Result<Option<SearchOutcome>> {
+        plan.limit = plan.limit.max(1);
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询。
         // R-M17-7：本早退上提到 embedder 判定与查询改写之前（原顺序为
         // embedder-None 先退）——空结果不得烧 LLM 调用；pure 路径对
@@ -736,7 +852,7 @@ impl SearchEngine {
             f.status,
             Some(MemoryStatus::Conflict) | Some(MemoryStatus::Archived)
         ) {
-            return Ok((Vec::new(), None, None));
+            return Ok(Some((Vec::new(), None, None)));
         }
         // M17 带外 rewritten_query 的 Some/None 判据与实际执行同源
         //（[`Self::rewrite_for_bm25`] 返回 None = 改写器缺席；Some = 改写
@@ -746,27 +862,40 @@ impl SearchEngine {
         // 早退路 / BM25 主路两处调用点删并），时间档并入 f 后才判
         // over-fetch（享受 M13 过滤预留窗口）。改写器缺席（外层 None）摊平
         // 为 `(None, None)`——下游 `rewritten` 的 None 语义与 M17 逐字同。
-        let (rewritten_kw, rewritten_time) = match self.rewrite_for_bm25(q).await {
+        let (rewritten_kw, rewritten_time) = match self.rewrite_for_bm25(plan.q).await {
             Some((kw, t)) => (Some(kw), t),
             None => (None, None),
         };
+        plan.rewritten_kw = rewritten_kw;
+        plan.rewritten_time = rewritten_time;
+        Ok(None)
+    }
+
+    /// 阶段 2（时间档合并）：R-M60-4 显式优先——改写时间档仅在 f.time
+    /// 缺席时回填；`None` = 未合并（沿用入参 f 原引用）。
+    fn stage_time_bounds(rewritten_time: &Option<TimeRange>, f: &MemFilter) -> Option<MemFilter> {
         // M60（R-M60-4 显式优先）：改写时间档仅在 f.time 缺席时回填——REST
         // 显式 since/until 在场（handler 已填 f.time）即自动优先。merge 后再
         // 判 prefilter（R-M60-9）：时间档享受 M13 over-fetch 窗口。
         // rewritten_time 本体保留 merge 前 LLM 产物供带外返回（呈现解析
         // 产物，与过滤生效态可区分——显式在场时带外仍呈现解析产物而
         // 过滤未生效）。
-        let f_owned;
-        let f: &MemFilter = match &rewritten_time {
-            Some(t) if f.time.is_none() => {
-                f_owned = MemFilter {
-                    time: Some(t.clone()),
-                    ..f.clone()
-                };
-                &f_owned
-            }
-            _ => f,
-        };
+        match rewritten_time {
+            Some(t) if f.time.is_none() => Some(MemFilter {
+                time: Some(t.clone()),
+                ..f.clone()
+            }),
+            _ => None,
+        }
+    }
+
+    /// 阶段 3（通道分派）：prefilter 判定 + recall 窗 + 部件快照
+    /// （tuning/reranker/embedder）+ embedder 缺席早退（纯 BM25 加权降级）。
+    async fn stage_channel_dispatch<'a>(
+        &self,
+        plan: &mut SearchPlan<'a>,
+        f: &'a MemFilter,
+    ) -> Result<Option<SearchOutcome>> {
         // 融合前过滤在场标记（M13）：行级 ACL（M10-TA2）或时间区间
         // （spec §12.9-1）任一在场即 over-fetch——两路召回条数取
         // `min(BM25_WEIGHT_WINDOW_CAP, max(召回槽位, 3×limit))`——为
@@ -784,14 +913,14 @@ impl SearchEngine {
         // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP
         // ——排除项占召回槽位不补拉，倍率为 limit 窗预留存活候选）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
-        let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
+        let private_in_flight = plan.view.is_some_and(|v| v.private_roots_in_flight());
         let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
             || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
-        let prefilter = view.is_some() || private_in_flight || time.is_some() || not_filter;
+        let prefilter = plan.view.is_some() || private_in_flight || time.is_some() || not_filter;
         let tuning = self.tuning();
         let hybrid_recall = tuning.hybrid_recall;
         let recall = if prefilter {
-            BM25_WEIGHT_WINDOW_CAP.min(hybrid_recall.max(limit.saturating_mul(3)))
+            BM25_WEIGHT_WINDOW_CAP.min(hybrid_recall.max(plan.limit.saturating_mul(3)))
         } else {
             hybrid_recall
         };
@@ -803,21 +932,37 @@ impl SearchEngine {
             // M60 起复用前移的单次改写调用）；
             // M45 ticket：真改写产物对 BM25 通道开 lenient（判据
             // [`llm_rewrite_salvage`]），用户原始查询字面仍严格
-            let rewritten = rewritten_kw.clone();
-            let qb = rewritten.clone().unwrap_or_else(|| q.to_string());
+            let rewritten = plan.rewritten_kw.clone();
+            let qb = rewritten.clone().unwrap_or_else(|| plan.q.to_string());
             let hits = self
                 .pure_bm25_weighted(
                     &qb,
                     f,
-                    view,
-                    limit,
-                    explain,
-                    llm_rewrite_salvage(&rewritten, q),
+                    plan.view,
+                    plan.limit,
+                    plan.explain,
+                    llm_rewrite_salvage(&rewritten, plan.q),
                 )
                 .await?;
-            return Ok((hits, rewritten, rewritten_time));
+            return Ok(Some((hits, rewritten, plan.rewritten_time.clone())));
         };
+        plan.time = time;
+        plan.not_filter = not_filter;
+        plan.recall = recall;
+        plan.tuning = tuning;
+        plan.reranker = reranker;
+        plan.embedder = Some(embedder);
+        Ok(None)
+    }
 
+    /// 阶段 4（双路召回）：BM25 路（含改写产物消费与 rank 快照）→ 查询
+    /// 嵌入（失败降级早退）→ 候选加载 → 融合前时间/NOT 后滤 → 向量路 +
+    /// rank 快照；候选元数据（by_id 源）随返回值交编排层。
+    async fn stage_dual_recall(
+        &self,
+        plan: &mut SearchPlan<'_>,
+        f: &MemFilter,
+    ) -> Result<(Option<SearchOutcome>, Vec<Memory>)> {
         // BM25 路（M16 起先问 backend 引擎内置通道（pg_search），None 回落
         // 本地 tantivy——[`Self::bm25_channel`]：sqlite 全链路 / PG tantivy
         // 逃生舱零漂移；M17 起本路吃 LLM 改写产物
@@ -825,13 +970,15 @@ impl SearchEngine {
         // M45 ticket——产物是机器输出（无 UX 契约），DSL 炸字符走 lenient
         // 挽救不 Err；用户原始查询字面（改写器缺席/改写失败回落）仍严格
         // → API 层 400 语义不变（判据 [`llm_rewrite_salvage`]）
-        let rewritten = rewritten_kw.clone();
-        let q_bm25 = rewritten.clone().unwrap_or_else(|| q.to_string());
-        let bm25_salvage = llm_rewrite_salvage(&rewritten, q);
-        let mut bm25 = self.bm25_channel(&q_bm25, f, recall, bm25_salvage).await?;
+        plan.rewritten = plan.rewritten_kw.clone();
+        let q_bm25 = plan.rewritten.clone().unwrap_or_else(|| plan.q.to_string());
+        let bm25_salvage = llm_rewrite_salvage(&plan.rewritten, plan.q);
+        let mut bm25 = self
+            .bm25_channel(&q_bm25, f, plan.recall, bm25_salvage)
+            .await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
         // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
-        let bm25_rank: HashMap<String, u32> = if explain {
+        let bm25_rank: HashMap<String, u32> = if plan.explain {
             bm25.iter()
                 .enumerate()
                 .map(|(i, h)| (h.id.clone(), (i + 1) as u32))
@@ -847,21 +994,39 @@ impl SearchEngine {
         // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）。降级路的 BM25 复用已
         // 改写的 `q_bm25`（一次改写，两处 BM25 执行同查询——与
         // embedder-None 路口径一致）
-        let rewrite_both = tuning.rewrite_both;
+        let rewrite_both = plan.tuning.rewrite_both;
         // M67：查询面走 embed_queries（query_prefix 只在查询侧拼接——
-        // 改写态查询与裸查询同走前缀面）
+        // 改写态查询与裸查询同走前缀面）；embedder 在场由阶段 3 判定
+        //（缺席早退在彼处），此处取快照用
+        let Some(embedder) = plan.embedder.as_ref() else {
+            unreachable!("通道分派已判定 embedder 在场");
+        };
         let qvec = match embedder
             .0
-            .embed_queries(&[if rewrite_both { q_bm25.as_str() } else { q }])
+            .embed_queries(&[if rewrite_both {
+                q_bm25.as_str()
+            } else {
+                plan.q
+            }])
             .await
         {
             Ok(v) => v.into_iter().next().unwrap_or_default(),
             Err(e) => {
                 tracing::warn!(error = %e, "query embedding failed; hybrid search degrades to BM25");
                 let hits = self
-                    .pure_bm25_weighted(&q_bm25, f, view, limit, explain, bm25_salvage)
+                    .pure_bm25_weighted(
+                        &q_bm25,
+                        f,
+                        plan.view,
+                        plan.limit,
+                        plan.explain,
+                        bm25_salvage,
+                    )
                     .await?;
-                return Ok((hits, rewritten, rewritten_time));
+                return Ok((
+                    Some((hits, plan.rewritten.clone(), plan.rewritten_time.clone())),
+                    Vec::new(),
+                ));
             }
         };
 
@@ -883,7 +1048,7 @@ impl SearchEngine {
         // （fail-closed，与行级 ACL 同口径——created_at 无法判定的行不得
         // 外泄）。bm25_rank 快照在过滤前取（explain 的 BM25 路真排名语义
         // 不变，被滤条目不出现）。
-        if let Some(range) = time {
+        if let Some(range) = plan.time {
             bm25.retain(|h| {
                 by_id
                     .get(h.id.as_str())
@@ -898,7 +1063,7 @@ impl SearchEngine {
         // 向量路候选在下方 knn 结果的 by_id 成员滤除点同源后滤（KnnFilter
         // 不扩展——排除项占召回槽位不补拉，极端全排场景结果为空属
         // 预期语义，spec 记档）。
-        if not_filter {
+        if plan.not_filter {
             bm25.retain(|h| by_id.contains_key(h.id.as_str()));
         }
         // by_id 交集保留作防御网（向量行悬空/索引与底账瞬时不一致时不
@@ -908,7 +1073,7 @@ impl SearchEngine {
         let mut scored: Vec<(f32, String)> = self
             .store
             .vectors()
-            .knn_ranged(&qvec, recall, &f.knn_filter(), time)
+            .knn_ranged(&qvec, plan.recall, &f.knn_filter(), plan.time)
             .await?
             .into_iter()
             .filter_map(|(id, score)| by_id.get(id.as_str()).map(|_| (score, id)))
@@ -919,9 +1084,9 @@ impl SearchEngine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.1.cmp(&b.1))
         });
-        scored.truncate(recall);
+        scored.truncate(plan.recall);
         // 向量路排名快照（1 起；explain 分解用）
-        let vec_rank: HashMap<String, u32> = if explain {
+        let vec_rank: HashMap<String, u32> = if plan.explain {
             scored
                 .iter()
                 .enumerate()
@@ -930,15 +1095,24 @@ impl SearchEngine {
         } else {
             HashMap::new()
         };
+        plan.bm25 = bm25;
+        plan.bm25_rank = bm25_rank;
+        plan.scored = scored;
+        plan.vec_rank = vec_rank;
+        Ok((None, candidates))
+    }
 
+    /// 阶段 5（RRF 融合 + 加权）：两路融合 → recency/confidence/type_w
+    /// 加权（explain 快照随行）→ 稳定重排；产物入 plan。
+    fn stage_fuse(plan: &mut SearchPlan<'_>, by_id: &HashMap<&str, &Memory>) {
         // RRF 融合 → M5-T1 recency/confidence 加权重排（rerank 之前——
         // 精排窗取**加权后**的前 RERANK_TOP 条）。乘性因子
         // `rrf * (1 + w_r·exp(-days/τ) + w_c·conf)`：从未访问（无
         // last_accessed_at）→ recency 无信号不加成；全 0 → 原序原分。
-        let bm25_ids: Vec<String> = bm25.iter().map(|h| h.id.clone()).collect();
-        let vec_ids: Vec<String> = scored.iter().map(|(_, id)| id.clone()).collect();
-        let rrf_k = tuning.rrf_k;
-        let road_w = tuning.road_weights;
+        let bm25_ids: Vec<String> = plan.bm25.iter().map(|h| h.id.clone()).collect();
+        let vec_ids: Vec<String> = plan.scored.iter().map(|(_, id)| id.clone()).collect();
+        let rrf_k = plan.tuning.rrf_k;
+        let road_w = plan.tuning.road_weights;
         let mut entries = rrf_fuse(&bm25_ids, &vec_ids, rrf_k, road_w.0, road_w.1);
 
         // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25）：A/B 判负——
@@ -951,13 +1125,13 @@ impl SearchEngine {
         // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) ×
         // type_w（M40 起 type 项入分解——此前缺项是 M36/M37 两轮的已知
         // 限制，本批收口）；缺省图路关时与两路快照逐位一致）
-        let rrf_by_id: HashMap<String, f32> = if explain {
+        let rrf_by_id: HashMap<String, f32> = if plan.explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
         } else {
             HashMap::new()
         };
-        let weights = tuning.search_weights;
-        let type_weights = tuning.type_weights;
+        let weights = plan.tuning.search_weights;
+        let type_weights = plan.tuning.type_weights;
         // 加权因子分解快照（id → (recency_boost?, confidence_w, type_w?)）
         // ——M40 起 type_w 入快照：identity 时记 None（键不出现零漂移），
         // 非 identity 时与分数乘的 `tw.of(&m.type_)` 同值（行缺项按 1）
@@ -978,7 +1152,7 @@ impl SearchEngine {
                 let tw = by_id
                     .get(id.as_str())
                     .map_or(1.0, |m| type_weights.of(&m.type_) as f32);
-                if explain {
+                if plan.explain {
                     let tw_field = if type_weights.is_identity() {
                         None
                     } else {
@@ -992,16 +1166,27 @@ impl SearchEngine {
             // 降序稳定重排：平手保持融合序（a 路 BM25 在前）
             entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         }
-        let score_by_id: HashMap<String, f32> =
-            entries.iter().map(|(id, s)| (id.clone(), *s)).collect();
-        let mut order: Vec<String> = entries.into_iter().map(|(id, _)| id).collect();
+        plan.score_by_id = entries.iter().map(|(id, s)| (id.clone(), *s)).collect();
+        plan.order = entries.into_iter().map(|(id, _)| id).collect();
+        plan.rrf_by_id = rrf_by_id;
+        plan.explain_parts = explain_parts;
+    }
 
+    /// 阶段 6（过滤 + 精排）：行过滤（ScopeView fail-closed）→ TTL 隐身
+    /// （fail-open）→ 条件精排 → limit 截断。行过滤/TTL 在精排窗之前
+    /// 为原序铁则（精排窗只作用可见条目）。
+    async fn stage_rerank(
+        &self,
+        plan: &mut SearchPlan<'_>,
+        f: &MemFilter,
+        by_id: &HashMap<&str, &Memory>,
+    ) {
         // 行过滤（M10-TA2，R-M10-1：融合 → 行过滤 → 截断）：内存可见谓词
         // （与列表端点 SQL 版同语义）在 rerank 窗口之前生效——精排与截断
         // 都只作用于可见条目。候选缺项（索引与底账瞬时漂移的防御路径）
         // 按不可见处理（fail-closed——scope 无法判定的行不得外泄）。
-        if let Some(view) = view {
-            order.retain(|id| {
+        if let Some(view) = plan.view {
+            plan.order.retain(|id| {
                 by_id
                     .get(id.as_str())
                     .is_some_and(|m| view.is_visible(&m.scope))
@@ -1017,7 +1202,7 @@ impl SearchEngine {
         // TTL 数据时行为逐字节零漂移」铁则。
         if !f.include_expired {
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-            order.retain(|id| match by_id.get(id.as_str()) {
+            plan.order.retain(|id| match by_id.get(id.as_str()) {
                 None => true,
                 Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
             });
@@ -1028,10 +1213,15 @@ impl SearchEngine {
         // [`Self::embed_text`] 形态（现状逐字节零漂移）；true 追加
         // `\n[YYYY-MM-DD] tags: …`——日期取 M35 事件时间口径（
         // [`Self::event_date_of`] 回溯，嵌入写入格式不动，存量向量不受影响）
-        if let Some(rr) = reranker {
-            let top: Vec<String> = order.iter().take(tuning.rerank_top).cloned().collect();
+        if let Some(rr) = &plan.reranker {
+            let top: Vec<String> = plan
+                .order
+                .iter()
+                .take(plan.tuning.rerank_top)
+                .cloned()
+                .collect();
             if !top.is_empty() {
-                let rerank_meta = tuning.rerank_meta;
+                let rerank_meta = plan.tuning.rerank_meta;
                 // M35 Task 1：meta 开时对精排窗（rerank_top ~20）逐记忆回溯
                 // 首个 lt:t: 指针的 transcript at——进程内直调 store 单查
                 // （resolve_pointer：旧格式 PK 回表 / 新格式 owner 唯一索引
@@ -1077,7 +1267,7 @@ impl SearchEngine {
                             .unwrap_or_default()
                     })
                     .collect();
-                match rr.rerank(q, &texts).await {
+                match rr.rerank(plan.q, &texts).await {
                     Ok(pairs) => {
                         // 重复 index 去重（T9-M1）：服务端畸形返回同一 index
                         // 多次时只收首个，防 reordered 出现重复 id 挤掉尾部候选
@@ -1093,8 +1283,8 @@ impl SearchEngine {
                                 reordered.push(id.clone());
                             }
                         }
-                        reordered.extend(order.iter().skip(top.len()).cloned());
-                        order = reordered;
+                        reordered.extend(plan.order.iter().skip(top.len()).cloned());
+                        plan.order = reordered;
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "rerank failed; keeping fused order")
@@ -1102,8 +1292,17 @@ impl SearchEngine {
                 }
             }
         }
-        order.truncate(limit);
+        plan.order.truncate(plan.limit);
+    }
 
+    /// 阶段 7（组装 + 回写）：SearchHit 组装（score 取加权融合分、
+    /// snippet 优先 BM25 高亮、explain 分解、sources 回带）→
+    /// touch_hits_async 异步回写。
+    fn stage_filter_and_touch(
+        &self,
+        plan: &SearchPlan<'_>,
+        by_id: &HashMap<&str, &Memory>,
+    ) -> Vec<SearchHit> {
         // 组装 SearchHit：score 取（加权后的）融合分；snippet 优先 BM25 高亮，
         // 纯向量命中的条目取正文前 100 字作纯文本摘要；explain 请求时附
         // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
@@ -1112,10 +1311,10 @@ impl SearchEngine {
         // M86 A2 起 sources 自候选元数据回带（by_id 已在场零额外查询，
         // 候选缺项的瞬时漂移防御路径回空）
         let bm25_by_id: HashMap<&str, &SearchHit> =
-            bm25.iter().map(|h| (h.id.as_str(), h)).collect();
-        let mut hits = Vec::with_capacity(order.len());
-        for id in &order {
-            let score = score_by_id.get(id.as_str()).copied().unwrap_or(0.0);
+            plan.bm25.iter().map(|h| (h.id.as_str(), h)).collect();
+        let mut hits = Vec::with_capacity(plan.order.len());
+        for id in &plan.order {
+            let score = plan.score_by_id.get(id.as_str()).copied().unwrap_or(0.0);
             let snippet = match bm25_by_id.get(id.as_str()) {
                 Some(h) => h.snippet.clone(),
                 None => by_id
@@ -1123,13 +1322,17 @@ impl SearchEngine {
                     .map(|m| excerpt_plain(&m.body))
                     .unwrap_or_default(),
             };
-            let explanation = explain.then(|| HitExplain {
-                bm25_rank: bm25_rank.get(id.as_str()).copied(),
-                vec_rank: vec_rank.get(id).copied(),
-                rrf: rrf_by_id.get(id).copied().unwrap_or(0.0),
-                recency_boost: explain_parts.get(id).and_then(|(b, _, _)| *b),
-                confidence_w: explain_parts.get(id).map(|(_, cw, _)| *cw).unwrap_or(0.0),
-                type_w: explain_parts.get(id).and_then(|(_, _, tw)| *tw),
+            let explanation = plan.explain.then(|| HitExplain {
+                bm25_rank: plan.bm25_rank.get(id.as_str()).copied(),
+                vec_rank: plan.vec_rank.get(id).copied(),
+                rrf: plan.rrf_by_id.get(id).copied().unwrap_or(0.0),
+                recency_boost: plan.explain_parts.get(id).and_then(|(b, _, _)| *b),
+                confidence_w: plan
+                    .explain_parts
+                    .get(id)
+                    .map(|(_, cw, _)| *cw)
+                    .unwrap_or(0.0),
+                type_w: plan.explain_parts.get(id).and_then(|(_, _, tw)| *tw),
                 final_score: score,
             });
             hits.push(SearchHit {
@@ -1147,7 +1350,7 @@ impl SearchEngine {
         // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
         self.touch_hits_async(&hits);
-        Ok((hits, rewritten, rewritten_time))
+        hits
     }
 
     /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
