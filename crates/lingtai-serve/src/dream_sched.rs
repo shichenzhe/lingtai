@@ -8,8 +8,9 @@
 //! 抽取 + 规范化合并落 entities/entity_relations；enabled 缺省关）与
 //! 晋升级 [`lingtai_dream::promote_pass`]
 //!（M44 第八位，L1 personal→project 晋升 + L2 project→team 泛化；
-//! encode → audit → upgrade → merge → profile → decay → link → entity
-//! → promote 同轮先后执行；M43 起 encode 每条新记忆入库后
+//! encode → audit → upgrade → merge → profile → decay → feedback →
+//! link → entity → promote 同轮先后执行，序单点权威 =
+//! [`lingtai_dream::PASS_ORDER`]；M43 起 encode 每条新记忆入库后
 //! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内逐条
 //! 调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
@@ -108,8 +109,8 @@ impl DreamChats {
 /// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
 /// 控制意图静默失败；评测冻结库用 0 即真冻结）；非 0 值钳 ≥1；首个
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
-/// （encode → audit → upgrade → merge → profile → decay → link →
-/// promote 同轮）。
+/// （encode → audit → upgrade → merge → profile → decay → feedback →
+/// link → entity → promote 同轮）。
 /// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     // 0 = off（M35 终审 F-1）：返回 trivial 任务保 JoinHandle 签名（同
