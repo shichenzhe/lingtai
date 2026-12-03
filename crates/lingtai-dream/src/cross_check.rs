@@ -1,9 +1,9 @@
-//! on-write 横向对账（M43，spec 薄弱点②）：encode 每条新记忆入库后的
+//! on-write 横向对账（spec 薄弱点②）：encode 每条新记忆入库后的
 //! 矛盾发现触发式治理——补「新旧记忆矛盾」的治理空缺（现有覆盖面：
 //! audit=纵向 vs 来源 transcript、merge=语义等价、upgrade=升格归并；
 //! 横向矛盾面零覆盖，矛盾发现此前靠 audit 采样运气）。
 //!
-//! 形状复用 M30 三分支仲裁语义（[`crate::audit`] 的同族先例），对照
+//! 形状复用三分支仲裁语义（[`crate::audit_pass`] 的同族先例），对照
 //! 对象不同：audit 纵向（记忆 vs 其来源原文），本模块横向（新记忆 vs
 //! 同 scope 既有记忆）。单条流程（[`cross_check`]）：
 //!
@@ -24,17 +24,17 @@
 //!    → 无查询向量源，[`Outcome::Gated`] 返回（与 link 级「无 embedder
 //!    整级 skip」同语义，单次 warn 可 grep）；嵌入调用失败 →
 //!    [`Outcome::RetrievalError`]（检索前提失败，归既有分类）；
-//! 2. **智能门**（R-M43-2）：top-1 余弦低于 [`SCORE_GATE`]（含无近邻）
+//! 2. **智能门**：top-1 余弦低于 [`SCORE_GATE`]（含无近邻）
 //!    → 零 LLM 调用直接返回 [`Outcome::Gated`]（成本门 + 精度门，稳态
 //!    安静不计数）；
 //! 3. **LLM 对账**（[`CROSS_CHECK_SYSTEM_PROMPT`]）：新记忆 vs 近邻逐对，
 //!    输出 JSON verdict + 一句依据 + 矛盾对象序号（[`parse_verdict`]，
 //!    沿 audit 的裁决解析容错——围栏/闲聊包裹均可提取）；
-//! 4. **动作**（R-M43-1 安全语义——**不拒新**，capture 事实不被 LLM
+//! 4. **动作**（安全语义——**不拒新**，capture 事实不被 LLM
 //!    单方面否决）：
 //!    - **supersede**（新代旧）：旧条 `set_status(Archived, "dream",
 //!      "audit_write: superseded by <新条id>")`（软删可回滚）+
-//!      `memories.approved` 事件（M30 §B1 自动批准通道：actor=dream、
+//!      `memories.approved` 事件（§B1 自动批准通道：actor=dream、
 //!      pipeline=audit_on_write、reason 带 successor id；memory_id=旧条
 //!      ——被治理对象，详情页版本历史即回滚导航）；新条不动；
 //!    - **new_suspect**（新疑）：新条照常在场但置 conflict 进 `/review`
@@ -44,7 +44,7 @@
 //!      硬提议——与 audit 的 unverifiable→conflict 分工不同：纵向对账
 //!      查无原文属证据链断裂，横向两造俱在只是裁不动，不动更安全）。
 //!
-//! 失败语义（与 audit 整轮 `Err` 的**有意差异**，M43 裁定）：钩子挂在
+//! 失败语义（与 audit 整轮 `Err` 的**有意差异**）：钩子挂在
 //! encode 主路内（每条 add 成功后），整轮 `Err` 会丢 encode 产出——
 //! 横向对账是增益件非正确性前置，故任何失败（LLM 4xx/5xx/**连接不可达**、
 //! 解析失败、动作落库失败、检索失败）一律计数跳过
@@ -52,14 +52,14 @@
 //! 的「不可达 → 整轮 Err」在本模块退化为单条 skip：不可达若发生在轮首，
 //! encode 自身的 LLM 调用会先失败并保持水位（既有语义不受扰）。
 //!
-//! `audit_on_write = false`（DreamCfg 键，缺省 true——R-M43-3 有意行为
+//! `audit_on_write = false`（DreamCfg 键，缺省 true——有意行为
 //! 变更）时钩子在 encode 侧整体短路，encode 路径逐字节零漂移。
 //!
-//! M11（R-M11-1）脱敏面：输入侧（新条与近邻的 title/body）+ 产出侧
+//! 脱敏面：输入侧（新条与近邻的 title/body）+ 产出侧
 //! （reason 只进调试日志）同过滤，命中经 `redacted` 出参计入 encode
 //! 报告（与编码级同一报告面）。
 //!
-//! M86（A3，spec 2026-11-28）：new_suspect 分支在置 Conflict 之外**追加**
+//! new_suspect 分支在置 Conflict 之外**追加**
 //! 落 conflicts 矛盾裁决表行（kind=on_write_suspect、左旧右新、初态
 //! open、evidence = reason 的 redact 通道产物）+ `conflicts.opened` 事件
 //! （payload conflict_id/left/right/kind additive）——既有置 Conflict 行为
@@ -78,7 +78,7 @@ use lingtai_core::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
 use crate::common::strip_code_fence;
 
-/// 横向对账 system prompt（沿 [`crate::audit::AUDIT_SYSTEM_PROMPT`] 的
+/// 横向对账 system prompt（沿 [`crate::audit_pass::AUDIT_SYSTEM_PROMPT`] 的
 /// 形状改造：对象 = 新记忆 vs 同库近邻逐对，输出 JSON verdict + 理由 +
 /// 矛盾对象序号）。
 pub const CROSS_CHECK_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆对账员。一条新记忆刚入库，给你这条新记忆和从同库检出的若干条既有记忆，判断新旧之间是否存在事实矛盾（同一主题上陈述相反或互斥，而非等价重复或视角差异）。
@@ -90,12 +90,12 @@ supersede 时必须附 old 字段：被取代的既有记忆的序号（neighbor
 /// 数组上限；检索 limit = N+1，新条自身剔除后仍可满 N）。
 pub const CROSS_CHECK_NEIGHBORS: usize = 5;
 
-/// 智能门阈值（R-M43-2；T1 fix1 换域）：top-1 近邻余弦低于此值（含无
+/// 智能门阈值（T1 fix1 换域）：top-1 近邻余弦低于此值（含无
 /// 近邻）→ 零 LLM 调用。
 ///
 /// 分数域论证（缺省值报告论证的常量锚）：knn 检索路（T1 fix1 起）的
 /// top-1 分是**余弦相似度**（[-1,1] 域）——与 link 级 `sim_floor`
-/// （M21 校准的「语义相关成边」门槛，serve 缺省 0.35）**同值同域**：
+/// （「语义相关成边」门槛，serve 缺省 0.35）**同值同域**：
 /// 对账门语义 =「语义相关才值得 LLM 看矛盾」，与成边门槛同一判据。
 /// 门松方向安全：门放行多花的是一次 LLM 调用，是否矛盾由 LLM 终裁
 /// 兜底（误放行不产动作）；门紧方向的代价才是漏检（矛盾对零覆盖）
@@ -109,7 +109,7 @@ const SCORE_GATE: f32 = 0.35;
 const CROSS_CHECK_MAX_TOKENS: u32 = 1024;
 
 /// 状态翻转落款（[`Lingtai::set_status`] 含索引同步）的 reason 前缀
-/// （人工排查可 grep；LLM 依据不进版本链——M30 落款即判重锚惯例）。
+/// （人工排查可 grep；LLM 依据不进版本链——落款即判重锚惯例）。
 const REASON_PREFIX: &str = "audit_write: ";
 
 /// 对账裁决（plan Task 1 接口形状；动作语义见模块文档）。
@@ -165,10 +165,10 @@ fn warn_no_embedder_once() {
 }
 
 /// 单条新记忆的横向对账（encode 钩子入口；直接可用作测试/工具面）。
-/// `redact`（M11）：true = 送 LLM 的新旧 title/body 与产出 reason 先
+/// `redact`：true = 送 LLM 的新旧 title/body 与产出 reason 先
 /// 脱敏，命中数经 `redacted` 出参累计（调用方并入 encode 报告）；false
 /// = 直通。永不返回 `Err`——失败分类见 [`Outcome`]（encode 主路优先）。
-/// `owner`（M86 A3）：新记忆归属 owner（conflicts 裁决行的队列门键）——
+/// `owner`：新记忆归属 owner（conflicts 裁决行的队列门键）——
 /// encode/promote 调用方从上下文传入（encode = 该 transcript 的 owner；
 /// promote L1 = 源记忆 owner、L2 泛化相 team scope 无个人归属传
 /// DEFAULT_OWNER——跨上下文反解不可靠，显式传入是唯一准确源）。
@@ -246,7 +246,7 @@ pub async fn cross_check(
         return Outcome::Gated;
     }
 
-    // 输入侧脱敏（M11）：新条与近邻的 title/body 送 LLM 前过滤
+    // 输入侧脱敏：新条与近邻的 title/body 送 LLM 前过滤
     let mut rn = 0usize;
     let new_title = redact_opt(&new.title, redact, &mut rn);
     let new_body = redact_str(&new.body, redact, &mut rn);
@@ -297,7 +297,7 @@ pub async fn cross_check(
             return Outcome::ParseFail;
         }
     };
-    // 产出侧脱敏（M11，B 批②沿袭）：reason 只进调试日志，同样过滤
+    // 产出侧脱敏（沿袭 B 批②）：reason 只进调试日志，同样过滤
     let (llm_reason, r2) = if redact {
         redact_text(&parsed.reason)
     } else {
@@ -318,7 +318,7 @@ pub async fn cross_check(
                      (both stay active)");
                 return Outcome::ActionError;
             }
-            // M30 §B1 自动批准审计事件：memory_id=旧条（被治理对象——
+            // §B1 自动批准审计事件：memory_id=旧条（被治理对象——
             // 详情页版本历史即回滚导航），reason 带 successor id。事件
             // 失败不阻断（沿 dream 容错惯例）
             if let Err(e) = lt
@@ -355,7 +355,7 @@ pub async fn cross_check(
                     "dream audit_write: conflict flag of suspect new failed; skip");
                 return Outcome::ActionError;
             }
-            // M86（A3，spec 2026-11-28）：追加落 conflicts 行 +
+            // 追加落 conflicts 行 +
             // conflicts.opened 事件——纯追加（既有置 Conflict 行为不变），
             // 行/事件失败 warn 跳过、Outcome 不改分类（沿 append
             // memories.approved 容错惯例——队列缺席可 grep 收尸，不折损
@@ -548,16 +548,16 @@ mod tests {
         ));
     }
 
-    /// 智能门缺省值的分数域锚（R-M43-2「缺省值报告论证」的可执行面；
+    /// 智能门缺省值的分数域锚（「缺省值报告论证」的可执行面；
     /// T1 fix1 换域后）：knn 检索路的 top-1 分是**余弦相似度**——0.35
-    /// 与 link 级 `sim_floor`（M21 校准的「语义相关成边」门槛，serve
+    /// 与 link 级 `sim_floor`（「语义相关成边」门槛，serve
     /// 缺省 0.35）同值同域；域内锚：语义相关对（近平行向量）远在门上、
     /// 无关对（近正交向量）远在门下。N=5 起步（plan 指定）。
     #[test]
     fn score_gate_is_cosine_domain_link_sim_floor_value() {
         assert_eq!(
             SCORE_GATE, 0.35,
-            "与 link 级 sim_floor 同值同域（M21 校准的语义相关门槛）"
+            "与 link 级 sim_floor 同值同域（校准的语义相关门槛）"
         );
         let related = lingtai_core::vector::cosine(&[0.95, 0.15], &[0.99, 0.1]);
         let unrelated = lingtai_core::vector::cosine(&[0.95, 0.15], &[0.1, 0.99]);
@@ -618,7 +618,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fenced.verdict, Verdict::Coexist);
-        // 围栏前后夹闲聊（T4-M1 提取法共用）
+        // 围栏前后夹闲聊（提取法共用）
         let chatty = "裁决如下：\n```json\n{\"verdict\":\"unverifiable\",\"reason\":\"不足\"}\n```\n请复核。";
         assert_eq!(
             parse_verdict(chatty, &neighbors).unwrap().verdict,

@@ -1,5 +1,5 @@
-//! 纠错级（audit_pass）行为测试（brief M2-5 场景 + M30 三分支仲裁）：
-//! wiremock 假 chat 与 tempdir 库，覆盖 M30 三分支（spec §B2）——
+//! 纠错级（audit_pass）行为测试（三分支仲裁场景）：
+//! wiremock 假 chat 与 tempdir 库，覆盖三分支（spec §B2）——
 //! contradictory 有 correction 新代旧（新条 active + 旧条归档 superseded
 //! by + memories.approved 事件）/ 无 correction 作废旧条（no successor）、
 //! coexist 双 active 不动作、unverifiable 兜底置 conflict 进 /review、
@@ -16,7 +16,7 @@ use lingtai_core::llm::{ChatCfg, ChatClient};
 use lingtai_core::model::{
     ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory, NewTranscript,
 };
-use lingtai_dream::audit::AUDIT_SYSTEM_PROMPT;
+use lingtai_dream::audit_pass::AUDIT_SYSTEM_PROMPT;
 use lingtai_dream::{AuditReport, audit_pass};
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -122,7 +122,7 @@ fn versions_of(data_dir: &std::path::Path, memory_id: &str) -> Vec<(i64, String,
         .unwrap()
 }
 
-/// 直查 events 表的 memories.approved payload（M30；沿 encode 测试同款
+/// 直查 events 表的 memories.approved payload（沿 encode 测试同款
 /// 只读连接——list_recent_events 不回 payload，需要逐条 payload 断言）。
 fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
@@ -138,7 +138,7 @@ fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// M86 A3 非触发面共用断言：零 conflicts 行 + 零 `conflicts.opened` 事件。
+/// 非触发面共用断言：零 conflicts 行 + 零 `conflicts.opened` 事件。
 async fn assert_conflicts_empty(lt: &Lingtai) {
     assert!(
         lt.store
@@ -158,7 +158,7 @@ async fn assert_conflicts_empty(lt: &Lingtai) {
     );
 }
 
-/// （M30，spec §B2）分支 ②：contradictory 无 correction——audit 自身无新
+/// （spec §B2）分支 ②：contradictory 无 correction——audit 自身无新
 /// 内容不产新条，只作废旧条（archived + no successor 落款，版本链快照
 /// 可回滚）；全库不增条。保留请求形状断言（prompt 逐字 + user JSON）。
 #[tokio::test]
@@ -196,12 +196,12 @@ async fn contradictory_without_correction_archives_old_no_successor() {
     );
 
     // 旧条作废（archived 不删除），versions 落 1 条快照：actor="dream"、
-    // 固定落款（LLM 依据不进版本链——M30 落款即判重锚，可 grep）
+    // 固定落款（LLM 依据不进版本链——落款即判重锚，可 grep）
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
     assert_eq!(
         got.status,
         MemoryStatus::Archived,
-        "M30 分支②：无 correction 只作废旧条（软删可回滚）"
+        "分支②：无 correction 只作废旧条（软删可回滚）"
     );
     assert_eq!(got.body, m.body, "正文不动（仅状态位）");
     let versions = versions_of(dir.path(), &m.id);
@@ -233,7 +233,7 @@ async fn contradictory_without_correction_archives_old_no_successor() {
         approved_payloads(dir.path()).is_empty(),
         "无新条不落 memories.approved"
     );
-    // M86 A3：非触发面零矛盾行/零 opened 事件
+    // 非触发面零矛盾行/零 opened 事件
     assert_conflicts_empty(&lt).await;
 
     // 请求形状：system=AUDIT_SYSTEM_PROMPT（逐字）；user=JSON {memory:{title,body}, transcript_content}
@@ -258,7 +258,7 @@ async fn contradictory_without_correction_archives_old_no_successor() {
     );
 }
 
-/// （M30，spec §B2）分支 ①：contradictory + correction 新代旧（UPDATE
+/// （spec §B2）分支 ①：contradictory + correction 新代旧（UPDATE
 /// 语义，mem0 形态）——correction 落新条 **active**（type/scope/tags/
 /// sources/confidence 沿旧条，title 不沿：旧题可能同错），旧条版本链
 /// 快照后归档（`superseded by <new_id>` 落款），新条逐条落
@@ -358,7 +358,7 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
     );
 }
 
-/// （M30，spec §B2）分支 ③：coexist——LLM 判两者皆真（视角/时间尺度
+/// （spec §B2）分支 ③：coexist——LLM 判两者皆真（视角/时间尺度
 /// 不同），双 active 不动作（不落版本、不产新条）。
 #[tokio::test]
 async fn coexist_leaves_both_active_no_action() {
@@ -386,9 +386,9 @@ async fn coexist_leaves_both_active_no_action() {
     );
 }
 
-/// （M30，spec §B2）分支 ④：unverifiable——证据链断裂不硬裁，conflict
+/// （spec §B2）分支 ④：unverifiable——证据链断裂不硬裁，conflict
 /// 兜底进 /review（conflict 状态保留给 unverifiable 与 decay 硬提议）。
-/// M86（A3，spec 2026-11-28）追加：落 conflicts 行（kind=
+/// 追加：落 conflicts 行（kind=
 /// audit_unverifiable、left=记忆 id、right=NULL 单侧、status=open、
 /// owner=记忆 scope 反解、evidence=LLM 依据脱敏摘要）+ `conflicts.opened`
 /// 事件（payload 四键，right=null）——既有置 Conflict 行为不变（纯追加）。
@@ -421,7 +421,7 @@ async fn unverifiable_marks_conflict_for_human_review() {
         "固定落款（人工排查可 grep）"
     );
 
-    // M86 A3：conflicts 行（单侧——right NULL，裁决对象即 left）
+    // conflicts 行（单侧——right NULL，裁决对象即 left）
     let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
     assert_eq!(rows.len(), 1, "unverifiable 恰落一行矛盾记录");
     let row = &rows[0];
@@ -469,9 +469,9 @@ async fn unverifiable_marks_conflict_for_human_review() {
     );
 }
 
-/// （M30，spec §B2）回滚路径：分支 ① 归档旧条后，人工可翻案——直接
+/// （spec §B2）回滚路径：分支 ① 归档旧条后，人工可翻案——直接
 /// set_status 复活被状态机拒绝（archived→其他一律拒绝，复活走 rollback，
-/// 既有裁定不因 M30 松动），经版本链 rollback 整体覆盖回 active 合法；
+/// 既有裁定不松动），经版本链 rollback 整体覆盖回 active 合法；
 /// 新条不受扰（人工翻案 = 双 active 并存，由人接管裁决）。
 #[tokio::test]
 async fn rollback_after_supersede_restores_old_active() {
@@ -531,7 +531,7 @@ async fn consistent_leaves_memory_untouched() {
     let t = upsert_transcript(&lt, "会话内容：统一用 pnpm").await;
     let m = active_memory(&lt, "选型", "本仓库统一用 pnpm 管理依赖。", Some(&t)).await;
 
-    // consistent：不动（M30 三分支里的"现状保留"分支）
+    // consistent：不动（三分支里的"现状保留"分支）
     let (_s, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
     let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
         .await
@@ -547,7 +547,7 @@ async fn consistent_leaves_memory_untouched() {
     assert_conflicts_empty(&lt).await;
 }
 
-/// M86（A3）伴生：audit 侧 evidence 同经 redact 通道——开态下 LLM 依据
+/// 伴生：audit 侧 evidence 同经 redact 通道——开态下 LLM 依据
 /// 中的凭据形态替换为 `[REDACTED:*]` 后入表，命中计入报告 redacted。
 #[tokio::test]
 async fn unverifiable_evidence_redacted_when_redact_on() {
@@ -663,7 +663,7 @@ async fn fenced_verdict_json_is_parsed_not_skipped() {
 
 #[tokio::test]
 async fn chitchat_wrapped_verdict_json_is_parsed() {
-    // T4-M1 递延：verdict 围栏前后夹闲聊文本 → 切片提取后正常解析生效
+    // 递延：verdict 围栏前后夹闲聊文本 → 切片提取后正常解析生效
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = upsert_transcript(&lt, "会话内容").await;
@@ -799,7 +799,7 @@ async fn long_transcript_truncated_to_24k_chars_in_request() {
     assert!(content.chars().all(|c| c == '字'));
 }
 
-// ---- M14（R-M14-7，Task B）：新格式内容寻址指针的哈希门控对照 ----
+// ---- 新格式内容寻址指针的哈希门控对照 ----
 
 use lingtai_core::model::TranscriptRecord;
 use lingtai_dream::encode::content_hash16;
@@ -829,7 +829,7 @@ async fn upsert_session_transcript(
 }
 
 /// 一条 active episodic，sources 为新格式内容寻址指针
-/// `lt:t:<machine>:<session_id>:<hash16>`（M14 encode 产物形状）。
+/// `lt:t:<machine>:<session_id>:<hash16>`（encode 产物形状）。
 async fn new_format_memory(
     lt: &Lingtai,
     title: &str,
@@ -1032,7 +1032,7 @@ async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
     assert!(versions_of(dir.path(), &m.id).is_empty());
 }
 
-// ---- M18（spec §12.14，Task 3 / R-M18-5）：audit 指针 owner 判定 ----
+// ---- audit 指针 owner 判定 ----
 
 /// 指定 owner 的会话 transcript 落库（既有 helper 固定 default，此处参数化）。
 async fn upsert_owner_session(
@@ -1086,7 +1086,7 @@ async fn new_format_memory_in_scope(
     .unwrap()
 }
 
-/// （R-M18-5）新格式指针的 owner 从记忆 scope `personal:<owner>` 反解：
+/// 新格式指针的 owner 从记忆 scope `personal:<owner>` 反解：
 /// 本人记忆（scope 与 transcript owner 一致）取**该 owner** 会话最新行照常
 /// 对照；他人库的记忆指向同一会话哈希 → 该 owner 名下查无会话行 → 优雅
 /// 跳过（跨租户不串审计）。
@@ -1138,7 +1138,7 @@ async fn new_format_pointer_owner_resolves_from_personal_scope() {
     assert_eq!(
         lt.store.get_memory(&own.id).await.unwrap().unwrap().status,
         MemoryStatus::Archived,
-        "本人记忆照常裁决（M30 无 correction → 作废归档）"
+        "本人记忆照常裁决（无 correction → 作废归档）"
     );
     assert_eq!(
         lt.store
@@ -1152,7 +1152,7 @@ async fn new_format_pointer_owner_resolves_from_personal_scope() {
     );
 }
 
-/// （R-M18-5）非 personal scope（team: 等）的新格式指针记忆：无从归属
+/// 非 personal scope（team: 等）的新格式指针记忆：无从归属
 /// 捕获者 owner → 诚实跳过计 skipped_non_personal（独立明细计数，不与
 /// 悬空指针的 skipped_no_transcript 混桶）；不触 LLM、记忆不动。
 #[tokio::test]
@@ -1191,7 +1191,7 @@ async fn non_personal_scope_new_pointer_skips_with_counter() {
     assert!(versions_of(dir.path(), &m.id).is_empty());
 }
 
-// ---- T3 评审 Important 1（R-M18-2）：audit 反解与 encode 映射同源 ----
+// ---- audit 反解与 encode 映射同源 ----
 
 /// default_user="accept" 配置下（未鉴权部署）：encode 产物落
 /// `personal:accept`（owner=default 行经映射）；audit 以**同一** default_user
@@ -1206,7 +1206,7 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
     let t = upsert_session_transcript(&lt, "s-acc", content).await; // owner=default
 
     // encode（default_user="accept"）：产物落 personal:accept:lingtai
-    // （映射 + R-M44-E2 目录名 fallback——upsert helper 的 project 列
+    // （映射 + 目录名 fallback——upsert helper 的 project 列
     // "lingtai"，LLM 输出无 project）
     let (_se, chat_e) = chat_returning(
         r#"[{"title":"选型 pnpm","body":"本仓库统一用 pnpm 管理依赖。","tags":["工程"],"type":"episodic"}]"#,
@@ -1241,7 +1241,7 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
     assert_eq!(
         mems.len(),
         1,
-        "encode 落 personal:accept:lingtai（映射 + M44② 目录名段）"
+        "encode 落 personal:accept:lingtai（映射 + 目录名段）"
     );
     assert_eq!(
         mems[0].sources,

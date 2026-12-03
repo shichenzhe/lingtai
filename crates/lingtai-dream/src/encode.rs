@@ -44,7 +44,7 @@
 //! 每条新建记忆后台 `tokio::spawn` 嵌入
 //! （M2-9 R-M2-7：不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
 //! backfill 补齐）。M43（spec 薄弱点②）起每条 add 成功后挂 on-write
-//! 横向对账钩子（[`crate::audit_write::cross_check`]，DreamCfg
+//! 横向对账钩子（[`crate::cross_check::cross_check`]，DreamCfg
 //! `audit_on_write` 缺省开——R-M43-3 有意行为变更；false 时整体短路
 //! 零漂移，钩子失败计数跳过不阻断主路）。
 //!
@@ -194,7 +194,7 @@ pub struct EncodeReport {
     /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（transcript
     /// content）+ 产出侧（memory title/body）两道网的总和；`redact = false`
     /// 时恒 0（直通）。M43 起并入 on-write 横向对账的输入/产出侧命中
-    /// （[`crate::audit_write::cross_check`] 经 `redacted` 出参累计）。
+    /// （[`crate::cross_check::cross_check`] 经 `redacted` 出参累计）。
     pub redacted: usize,
     /// M96（T6，prospective memory）：item trigger_at 解析失败 fail-open
     /// 丢弃数（字段丢弃、**行保留**——宁可漏提醒不可错日期；不静默计数
@@ -314,7 +314,7 @@ fn normalize_or_drop_trigger_at(m: &mut NewMemory) -> bool {
 /// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
 /// `audit_on_write`（M43，R-M43-3）：true = 每条新记忆入库后同轮横向
-/// 对账（[`crate::audit_write::cross_check`]——同 scope 近邻矛盾发现）；
+/// 对账（[`crate::cross_check::cross_check`]——同 scope 近邻矛盾发现）；
 /// false = 钩子整体短路，encode 路径逐字节零漂移。
 /// `chat_audit`（M82，R-M82-3）：audit_on_write 钩子的独立 LLM 客户端位
 /// （小模型路由）——cross_check 裁决打此客户端；`chat` 仍只管总结主路。
@@ -666,12 +666,12 @@ async fn encode_owner(
                 // M43（spec 薄弱点②）：on-write 横向对账——每条新记忆
                 // 入库后对照同 scope 既有记忆找矛盾（近邻检索 + 智能门 +
                 // LLM 裁决 + supersede/new_suspect 动作，见
-                // [`crate::audit_write`]）。`audit_on_write=false` 整体短路
+                // [`crate::cross_check`]）。`audit_on_write=false` 整体短路
                 // （encode 路径逐字节零漂移）；钩子失败一律计数跳过不阻断
                 // encode 主路（增益件非正确性前置——与 audit 整轮 Err 的
-                // 语义差异见 audit_write 模块文档）
+                // 语义差异见 cross_check 模块文档）
                 if audit_on_write {
-                    match crate::audit_write::cross_check(
+                    match crate::cross_check::cross_check(
                         lt,
                         chat_audit,
                         &mem,
@@ -681,19 +681,19 @@ async fn encode_owner(
                     )
                     .await
                     {
-                        crate::audit_write::Outcome::Decided(v) => {
+                        crate::cross_check::Outcome::Decided(v) => {
                             report.on_write_checked += 1;
                             match v {
-                                crate::audit_write::Verdict::SupersedeOld { .. } => {
+                                crate::cross_check::Verdict::SupersedeOld { .. } => {
                                     report.on_write_superseded += 1;
                                 }
-                                crate::audit_write::Verdict::NewSuspect { .. } => {
+                                crate::cross_check::Verdict::NewSuspect { .. } => {
                                     report.on_write_flagged += 1;
                                 }
                                 _ => {}
                             }
                         }
-                        crate::audit_write::Outcome::Gated => {}
+                        crate::cross_check::Outcome::Gated => {}
                         _ => report.on_write_errors += 1,
                     }
                 }

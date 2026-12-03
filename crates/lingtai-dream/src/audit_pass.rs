@@ -1,10 +1,10 @@
-//! 纠错级（audit pass，brief M2-5）：active episodic 记忆对照 transcripts
+//! 纠错级（audit pass）：active episodic 记忆对照 transcripts
 //! 底账的随机抽查。
 //!
 //! 一轮流程：store 的 `random_active_episodic` 抽 `sample` 条（**无水位**：
 //! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析首个 `lt:t:` 指针
 //! 取 transcript 原文（缺失 → skipped_no_transcript）→ LLM 裁决 →
-//! **M30 起三分支仲裁**（spec §B2，推翻 M2「contradictory → conflict 进
+//! **三分支仲裁**（spec §B2，推翻「contradictory → conflict 进
 //! 人工终审」——conflict 状态保留给本级的 unverifiable 兜底与 decay 硬
 //! 提议）：
 //!
@@ -18,16 +18,16 @@
 //! - **coexist**：LLM 判两者皆真（视角/时间尺度不同）→ 双 active 不动作；
 //! - **unverifiable**：证据链断裂不硬裁 → conflict 兜底进 `/review`
 //!   （`audit: unverifiable, needs human review`，安全阀保持人工可见）；
-//!   M86（A3）起追加落 conflicts 矛盾裁决表行（单侧）+ `conflicts.opened`
+//!   追加落 conflicts 矛盾裁决表行（单侧）+ `conflicts.opened`
 //!   事件——既有置 Conflict 行为不变（纯追加）；
 //! - **consistent**：不动。
 //!
 //! 四种 verdict 均计入 checked。失败分类与编码级（encode.rs）一致：单条
 //! LLM 失败（HTTP 4xx/5xx、JSON 解析失败）→ 计数跳过；ChatClient 不可达
-//! （连接错误）→ 整轮 `Err`（无状态，下轮重新独立抽样）。M3-1 起 store
+//! （连接错误）→ 整轮 `Err`（无状态，下轮重新独立抽样）。store
 //! 数据面经 async trait 调用（阻塞池桥接在 SQLite 实现内部）。
 //!
-//! M14（spec §12.10-3，R-M14-7）起指针分两代（见 [`resolve_transcript`]）：
+//! 指针分两代（见 [`resolve_transcript`]）：
 //! 旧格式 `lt:t:<machine>:<date>:<id>` 照旧按末段 id 回表；新格式
 //! `lt:t:<machine>:<session_id>:<hash16>` 走**哈希门控精确对照**——取该
 //! 会话最新行（[`StoreBackend::latest_transcript_for`]），**行内容的
@@ -35,7 +35,7 @@
 //! （Growth/Rewrite 后行内容已非编码时原文）或查无行 → 优雅跳过计
 //! skipped_no_transcript（对照会产生伪矛盾，跳过是诚实行为）。
 //!
-//! M18（spec §12.14，R-M18-5 + T3 评审 Important 1）起新格式对照按记忆
+//! 新格式对照按记忆
 //! 归属 owner 反解：owner 取自记忆 scope `personal:<user>`（strip 前缀后
 //! 经 encode 落库映射的**逆**映射——user == default_user → owner
 //! "default"，否则自映射）——只查**该 owner** 名下的会话行（跨租户不串
@@ -57,7 +57,7 @@ use lingtai_core::tpointer::{content_hash16, content_pointer_of, transcript_id_o
 
 use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 
-/// 纠错级 system prompt（brief M2-5 指定底稿；M30 spec §B2 扩展四值
+/// 纠错级 system prompt（指定底稿；spec §B2 扩展四值
 /// verdict + 可选 correction，保持既有输出格式约定风格）。
 pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
 verdict 取值：consistent（流水支持该记忆）/ contradictory（流水显示记忆陈述有误）/ coexist（两者皆真：视角或时间尺度不同，不构成矛盾）/ unverifiable（流水中找不到依据）。
@@ -71,7 +71,7 @@ const MAX_TRANSCRIPT_CHARS: usize = 24_000;
 const AUDIT_MAX_TOKENS: u32 = 1024;
 
 /// 状态翻转落款（[`Lingtai::set_status`] 门面，含索引同步）的 reason
-/// 前缀（人工排查可 grep 的落款；M30 起三种固定落款——
+/// 前缀（人工排查可 grep 的落款；三种固定落款——
 /// `superseded by <新条id>` / `contradicted, no successor` /
 /// `unverifiable, needs human review`，LLM 依据不再拼入版本链）。
 const REASON_PREFIX: &str = "audit: ";
@@ -80,7 +80,7 @@ const REASON_PREFIX: &str = "audit: ";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AuditReport {
     pub checked: usize,
-    /// M30（spec §B2）三分支仲裁计数（原单一 `conflicts` 拆三）：
+    /// 三分支仲裁计数（spec §B2，原单一 `conflicts` 拆三）：
     /// contradictory（有/无 correction 均计）——旧条被作废（归档）数。
     pub superseded: usize,
     /// coexist（两者皆真）——双 active 不动作数。
@@ -88,26 +88,26 @@ pub struct AuditReport {
     /// unverifiable——conflict 兜底进 /review 数。
     pub unverifiable: usize,
     pub skipped_no_transcript: usize,
-    /// 非 personal scope 的新格式指针跳过数（M18，R-M18-5）：记忆不归属
+    /// 非 personal scope 的新格式指针跳过数：记忆不归属
     /// 任何捕获者（team:/global 等），lt:t 指针无从按 owner 反解——独立
     /// 明细计数，与悬空指针的 skipped_no_transcript 分桶（additive 键）。
     pub skipped_non_personal: usize,
     pub skipped_parse_fail: usize,
     pub errors: usize,
-    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（记忆 title/body +
+    /// 敏感信息脱敏命中数：LLM 输入侧（记忆 title/body +
     /// transcript content）与产出侧（correction 落新条正文 + 调试日志
     /// reason 字符串，B 批②）的总和。
     pub redacted: usize,
 }
 
 /// 单轮纠错：随机抽查 active episodic → 逐条对照 transcript 原文裁决 →
-/// M30 三分支仲裁（见模块文档，spec §B2）。返回 `Err` 仅当整轮不可达
+/// 三分支仲裁（见模块文档，spec §B2）。返回 `Err` 仅当整轮不可达
 /// （连接错误）或底账读写失败——**无状态**（不设水位，Err 后下一轮
 /// 重新独立抽样）。
 /// `default_user`（T3 评审 Important 1）：scope 反解映射的配置侧——
 /// `personal:<default_user>` 的记忆反解 owner "default"，与 encode 落库
 /// 映射同源（见 [`crate::common::owner_of_scope_str`]）。
-/// `redact`（M11，R-M11-1）：true = 送 LLM 的记忆 title/body 与 transcript
+/// `redact`：true = 送 LLM 的记忆 title/body 与 transcript
 /// content 先脱敏（**先脱敏后截断**，A1 裁定同编码级），产出侧 correction
 /// （新条正文）与调试日志 reason 同过滤（B 批②——LLM 产物可能回显
 /// 凭据），命中计入报告；false = 直通。
@@ -124,19 +124,19 @@ pub async fn audit_pass(
     }
     let limit = u32::try_from(sample).unwrap_or(u32::MAX);
 
-    // 随机抽样（M3-1：store 经 async trait，阻塞池在实现内部）
+    // 随机抽样（store 经 async trait，阻塞池在实现内部）
     let memories = lt.store.random_active_episodic(limit).await?;
     let sampled = memories.len();
     if sampled == 0 {
         return Ok(report);
     }
-    // 分支①新条的后台嵌入句柄（沿 encode/upgrade R-M2-7：add 后 spawn，
+    // 分支①新条的后台嵌入句柄（沿 encode/upgrade：add 后 spawn，
     // 批处理不串行等嵌入；失败仅 warn，缺行由 `lingtai embed` backfill 补齐）
     let rt = tokio::runtime::Handle::current();
 
     for m in &memories {
         // sources 里的首个 transcript 指针 → 原文；指针缺失/查无原文 → 跳过
-        // （M14 起两代指针分径 + M18 起 owner 反解，见 [`resolve_transcript`]）
+        // （两代指针分径 + owner 反解，见 [`resolve_transcript`]）
         let t = match resolve_transcript(&lt, m, default_user).await? {
             Resolved::Row(t) => *t,
             Resolved::NonPersonalScope => {
@@ -152,7 +152,7 @@ pub async fn audit_pass(
             }
         };
 
-        // 输入侧脱敏（M11）：title/body + transcript content 送 LLM 前过滤；
+        // 输入侧脱敏：title/body + transcript content 送 LLM 前过滤；
         // content 同编码级口径——先脱敏后截断（A1）。title 保持 Option 形态
         // （None 序列化为 null，与既有请求体一致）。
         let mut red_n = 0usize;
@@ -208,13 +208,13 @@ pub async fn audit_pass(
         match parse_verdict(&raw) {
             Ok(v) => {
                 report.checked += 1;
-                // M30: 政策——audit 三分支仲裁（spec §B2，推翻 M2
+                // 政策——audit 三分支仲裁（spec §B2，推翻
                 // 「contradictory → conflict 人工终审」）：contradictory
                 // 新代旧 / coexist 并存不裁 / unverifiable 兜底进人审；
                 // conflict 状态保留给 unverifiable 与 decay 硬提议
                 match v.kind {
                     VerdictKind::Contradictory => {
-                        // 产出侧脱敏（M11，B 批②沿袭）：correction 落新条
+                        // 产出侧脱敏（沿袭 B 批②）：correction 落新条
                         // 正文、reason 进调试日志——离开本函数边界的 LLM
                         // 产物一律过滤（关态直通零计数）
                         let (llm_reason, rn) = if redact {
@@ -248,7 +248,7 @@ pub async fn audit_pass(
                                     fired_at: None,
                                 })
                                 .await?;
-                            // M30（spec §B1）：自动批准审计事件——新条逐条
+                            // （spec §B1）：自动批准审计事件——新条逐条
                             // 照落 memories.approved（actor=dream，payload 带
                             // pipeline/reason `auto:` 前缀，additive 区分
                             // 人工批准；范式同 encode/upgrade）。事件失败不
@@ -324,7 +324,7 @@ pub async fn audit_pass(
                         let reason = format!("{REASON_PREFIX}unverifiable, needs human review");
                         lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
                             .await?;
-                        // M86（A3，spec 2026-11-28）：追加落 conflicts 行
+                        // 追加落 conflicts 行
                         // （单侧：left=记忆、right NULL——right NULL = 裁决
                         // 对象即 left）+ conflicts.opened 事件——纯追加
                         // （既有置 Conflict 行为不变），行/事件失败 warn
@@ -420,13 +420,13 @@ struct RawVerdict {
     verdict: String,
     #[serde(default)]
     reason: String,
-    /// M30（spec §B2）：contradictory 时可选的正确事实表述（从 transcript
+    /// （spec §B2）：contradictory 时可选的正确事实表述（从 transcript
     /// 原文提取，可直接作新条正文；给不出则缺省空串 → 分支②）。
     #[serde(default)]
     correction: String,
 }
 
-/// verdict 取值（M30 起四值，spec §B2；其余按解析失败计）。
+/// verdict 取值（四值，spec §B2；其余按解析失败计）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerdictKind {
     Consistent,
@@ -448,7 +448,7 @@ struct Verdict {
 /// 非 hash16 形）→ None（其 session 归属须经 [`transcript_id_of`] 回表，
 /// 由调用方处理）。crate 内共享（upgrade.rs 跨场景资格的判定输入）。
 ///
-/// M31（spec §A4）起指针解析原语本体挪位 [`lingtai_core::tpointer`]
+/// 指针解析原语本体挪位 [`lingtai_core::tpointer`]
 /// （`content_pointer_of` / `transcript_id_of` / `is_hash16_segment` /
 /// `content_hash16`——serve/mcp 读端点共用同一解析，单点防漂移；原语
 /// 单测随迁 core 侧）；本函数保留为 `&Memory` 适配层，内部改调 core
@@ -458,9 +458,9 @@ pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
 }
 
 /// 抽中记忆的对照原文解析结果（[`resolve_transcript`] 的三态：区分
-/// "非 personal scope 的跳过"与"查无原文的跳过"，R-M18-5 计数分桶）。
+/// "非 personal scope 的跳过"与"查无原文的跳过"，计数分桶）。
 enum Resolved {
-    /// 对照原文（新格式路径：原文逐字节在场）。M83 起 Box 化——
+    /// 对照原文（新格式路径：原文逐字节在场）。Box 化——
     /// TranscriptRecord 加 `purged_at` 后超 clippy large_enum_variant
     /// 阈值（另两变体零载荷，按最大变体分配浪费）。
     Row(Box<TranscriptRecord>),
@@ -470,7 +470,7 @@ enum Resolved {
     NoTranscript,
 }
 
-/// （M14，R-M14-7；M18，R-M18-5）抽中记忆的对照原文解析——两代指针分径：
+/// 抽中记忆的对照原文解析——两代指针分径：
 ///
 /// - **新格式**（末段 hash16，[`content_pointer_of`] 命中）：owner 从记忆
 ///   scope `personal:<owner>` 反解（[`crate::common::owner_of_scope_str`]），
@@ -486,7 +486,7 @@ enum Resolved {
 ///
 /// NoTranscript / NonPersonalScope 一律由调用方分桶计数跳过。
 ///
-/// M31（spec §A4）起三原语（`content_pointer_of` / `transcript_id_of` /
+/// 三原语（`content_pointer_of` / `transcript_id_of` /
 /// `content_hash16`）挪位 [`lingtai_core::tpointer`]，本品改调 core 引用
 /// ——对照语义与 filter 行为逐字节保留（指针入参经 `&m.sources` 适配）。
 async fn resolve_transcript(
@@ -495,7 +495,7 @@ async fn resolve_transcript(
     default_user: &str,
 ) -> anyhow::Result<Resolved> {
     if let Some((machine, session, hash)) = content_pointer_of(&m.sources) {
-        // M18 Task 3（R-M18-5）：owner 从记忆 scope personal:<owner> 反解
+        // owner 从记忆 scope personal:<owner> 反解
         //（Task 1 的"暂恒 default"零漂移口径到此退役）
         let Some(owner) = crate::common::owner_of_scope_str(&m.scope, default_user) else {
             return Ok(Resolved::NonPersonalScope);
@@ -514,7 +514,7 @@ async fn resolve_transcript(
             .store
             .get_transcript(&id)
             .await?
-            // M83 快审修复：tombstone 行（content 已置空）不作对照原文
+            // tombstone 行（content 已置空）不作对照原文
             // ——与新格式哈希门同向降级 NoTranscript（拿空串送 LLM 会产
             // 伪矛盾/误挂 human review；purged 行只作占位读面，audit 跳过）。
             .filter(|r| r.purged_at.is_none())
@@ -570,11 +570,11 @@ mod tests {
 
     #[test]
     fn system_prompt_constant_locked() {
-        // 常量逐字在位（M2-5 底稿 + M30 扩展）；关键措辞抽样锁定
+        // 常量逐字在位（底稿 + 扩展）；关键措辞抽样锁定
         assert!(AUDIT_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆审计员"));
         assert!(AUDIT_SYSTEM_PROMPT.contains("consistent（流水支持该记忆）"));
         assert!(AUDIT_SYSTEM_PROMPT.contains("contradictory（流水显示记忆陈述有误）"));
-        // M30（spec §B2）：四值 verdict + 可选 correction
+        // 四值 verdict + 可选 correction
         assert!(
             AUDIT_SYSTEM_PROMPT.contains("coexist（两者皆真：视角或时间尺度不同，不构成矛盾）")
         );
@@ -587,9 +587,9 @@ mod tests {
         ));
     }
 
-    /// （M14，spec §12.10-3）session 直取只对新格式（末段 hash16）生效；
+    /// session 直取只对新格式（末段 hash16）生效；
     /// 旧格式（末段 26 位 ULID）→ None（归属走 id 回表）；两代判别无交集。
-    /// M31 起解析原语单测随原语迁 core tpointer，此处钉死 `&Memory`
+    /// 解析原语单测随原语迁 core tpointer，此处钉死 `&Memory`
     /// 适配层（session_hint_of）不分叉。
     #[test]
     fn session_hint_only_resolves_new_content_addressed_format() {
@@ -616,7 +616,7 @@ mod tests {
 
     /// （Fix R1，审查 F1）二段残形 `lt:t:<非空段>:<hash16>`（漏 session 段，
     /// machine 段整个缺失）与 F2 空 machine 三段形经 [`session_hint_of`]
-    /// （内部 content_pointer_of，M31 起在 core tpointer——残形守卫的
+    /// （内部 content_pointer_of，在 core tpointer——残形守卫的
     /// 下溢单测随原语迁 core 侧）均优雅 None——此处钉死适配层不分叉。
     #[test]
     fn session_hint_rejects_residual_shapes() {
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(session_hint_of(&empty_machine), None);
     }
 
-    /// （M18，R-M18-5 + T3 评审 Important 1）owner 反解 = encode 落库映射
+    /// owner 反解 = encode 落库映射
     /// 的逆：user == default_user → "default"；具名 owner 自映射；非
     /// personal scope（team:）/ 空 user 段 / 无前缀 → None。
     #[test]
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(v.kind, VerdictKind::Contradictory);
         assert_eq!(v.reason, "流水显示用 npm");
         assert_eq!(v.correction, "", "correction 缺省容忍为空串（分支②）");
-        // M30（spec §B2）：contradictory + correction 完整形状
+        // contradictory + correction 完整形状
         let v = parse_verdict(
             r#"{"verdict":"contradictory","reason":"流水显示用 npm","correction":"本仓库统一用 npm 管理依赖。"}"#,
         )
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn parse_verdict_tolerates_chitchat_around_fenced_object() {
-        // T4-M1 递延（encode/audit 共用提取法）：verdict JSON 前后夹闲聊
+        // 递延（encode/audit 共用提取法）：verdict JSON 前后夹闲聊
         // 文本 + 围栏 → 首 { 到末 } 切片提取后正常解析
         let chatty = "分析完成，裁决如下：\n```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆相反\"}\n```\n如需复核请查看原文。";
         let v = parse_verdict(chatty).unwrap();

@@ -1,4 +1,4 @@
-//! on-write 横向对账（M43，cross_check）行为测试。检索路自 T1 fix1 起
+//! on-write 横向对账（cross_check）行为测试。检索路自 T1 fix1 起
 //! 是**纯向量 knn**：基建 = 2 维向量库（`open_with_dims`）+ wiremock 假
 //! `/embeddings` 端点（对账查询向量）+ 挂 embedder，旧条向量由用例
 //! `upsert_vector` 直接种入（title+\n\n+body 的 embed_text 域由查询侧
@@ -13,7 +13,7 @@
 //! Err 的差异锚）。另锁：近邻排除新条自身、knn 限同 scope（异 scope
 //! 向量恒等也不串检）、查询向量 embed_text 同域、请求形状（prompt
 //! 逐字 + user JSON）。
-//! M86（A3，spec 2026-11-28）：③ 扩展——new_suspect 追加落 conflicts
+//! ③ 扩展——new_suspect 追加落 conflicts
 //! 行（kind=on_write_suspect / 左旧右新 / open / evidence 脱敏摘要）+
 //! `conflicts.opened` 事件（payload conflict_id/left/right/kind additive）
 //! ；非触发分支（supersede/coexist/consistent/unverifiable）零落行。
@@ -23,13 +23,13 @@ use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
 use lingtai_core::vector::Embedder;
-use lingtai_dream::audit_write::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
+use lingtai_dream::cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// 对账落表的 conflicts 行归属 owner（与 SCOPE `personal:hjx` 的记忆归属
-/// 一致——调用方显式传入，M86 A3 的 cross_check owner 参数）。
+/// 一致——调用方显式传入的 cross_check owner 参数）。
 const OWNER: &str = "hjx";
 
 /// 对账查询向量（假 embeddings 对任意输入恒回）——2 维平面第一象限。
@@ -176,7 +176,7 @@ fn user_json_of(req: &wiremock::Request) -> serde_json::Value {
     serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
 }
 
-/// M86 A3 非触发面共用断言：零 conflicts 行 + 零 `conflicts.opened` 事件。
+/// 非触发面共用断言：零 conflicts 行 + 零 `conflicts.opened` 事件。
 async fn assert_conflicts_empty(lt: &Lingtai, ctx: &str) {
     assert!(
         lt.store
@@ -201,7 +201,7 @@ const SCOPE: &str = "personal:hjx";
 /// ① 矛盾对（同 scope 新旧矛盾）→ SupersedeOld：旧条 archived（落款
 /// `audit_write: superseded by <新条id>`）+ `memories.approved` 事件
 /// （actor=dream，pipeline=audit_on_write，reason 带 successor id——沿
-/// M30 §B1 形态）+ 新条不动（active）。请求形状：system prompt 逐字 +
+/// §B1 形态）+ 新条不动（active）。请求形状：system prompt 逐字 +
 /// user JSON {new_memory, neighbors} + 查询向量 embed_text 同域
 /// （title+\n\n+body——与库内存量向量同域，knn 才有效）。
 #[tokio::test]
@@ -242,7 +242,7 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
     assert_eq!(
         versions[0].2,
         format!("audit_write: superseded by {}", new.id),
-        "固定落款（LLM 依据不进版本链——M30 落款惯例）"
+        "固定落款（LLM 依据不进版本链——落款惯例）"
     );
 
     // 新条不动：仍 active、不落版本
@@ -298,7 +298,7 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
         json!("本仓库统一用 pnpm 管理依赖。")
     );
 
-    // M86 A3：supersede 非触发面——零 conflicts 行、零 opened 事件
+    // supersede 非触发面——零 conflicts 行、零 opened 事件
     assert_conflicts_empty(&lt, "supersede 正常路不落矛盾行").await;
 }
 
@@ -384,7 +384,7 @@ async fn coexist_and_consistent_leave_both_active_no_action() {
     }
 }
 
-/// ③ 新疑（new_suspect）：新条照常在场（R-M43-1 不拒新）但置 conflict
+/// ③ 新疑（new_suspect）：新条照常在场（不拒新）但置 conflict
 /// 进 /review（conflict 状态面——/review 收 conflict），落款指向矛盾旧条；
 /// 旧条不动。
 #[tokio::test]
@@ -437,7 +437,7 @@ async fn new_suspect_flags_new_conflict_visible_in_review() {
     assert_eq!(conflicts[0].id, new.id);
 }
 
-/// ③ M86（A3，spec 2026-11-28）：new_suspect 追加落 conflicts 行——
+/// ③ new_suspect 追加落 conflicts 行——
 /// kind=on_write_suspect、left=矛盾旧条、right=嫌疑新条（左旧右新）、
 /// status=open、owner=调用方传入的新记忆归属、evidence=LLM 一句依据
 /// （redact 通道产物；关态直通原文）——**既有置 Conflict 行为不变**
@@ -530,7 +530,7 @@ async fn new_suspect_inserts_conflict_row_and_opened_event() {
     );
 }
 
-/// ③ 伴生（M86 A3）：new_suspect 无 old 字段（LLM 指不出矛盾对象）→
+/// ③ 伴生：new_suspect 无 old 字段（LLM 指不出矛盾对象）→
 /// 仍落行——退化**单侧形态** left=新条、right=NULL（right NULL = 裁决
 /// 对象即 left，与 unverifiable 单侧同构；队列不漏 flagged 记忆），
 /// 事件 payload right=null。
@@ -571,7 +571,7 @@ async fn new_suspect_without_old_inserts_single_sided_row() {
     assert_eq!(evs[0].payload["kind"], json!("on_write_suspect"));
 }
 
-/// ③ 伴生（M86 A3）：evidence 经 redact 通道——开态下 LLM 依据中的凭据
+/// ③ 伴生：evidence 经 redact 通道——开态下 LLM 依据中的凭据
 /// 形态替换为 `[REDACTED:*]` 后入表（脱敏摘要），命中计入 redacted 出参
 /// （并入 encode 报告面）。
 #[tokio::test]
@@ -634,7 +634,7 @@ async fn new_suspect_without_old_still_flags_generic_reason() {
     );
 }
 
-/// ④ 智能门（R-M43-2）——无近邻（异 scope 不串检）→ 零 LLM 调用。
+/// ④ 智能门——无近邻（异 scope 不串检）→ 零 LLM 调用。
 /// 异 scope 旧条向量与查询向量**恒等**（余弦 1.0）：若 scope 下推失效
 /// 必过门触 LLM——本测试即 scope 隔离的活性锁。
 #[tokio::test]
