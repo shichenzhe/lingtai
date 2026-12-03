@@ -14,10 +14,8 @@
 ## 约定
 
 - **`config.example.toml` 是唯一示例源**（本地单机形态）；团队 PG 部署模板另见 `config.server.example.toml`。
-- **示例文件冻结契约**：`config.example.toml` 里生效的键只有冻结基线——`server.bind`、`storage.data_dir` 与 `[backup]` 三键。
-  其取值由验收脚本以 sed 改写，故目标串 `8420` / `./data` / `interval_secs = 300` 已冻结、不可触碰。
-  其余全部键只以**注释示例**存在；向该文件新增任何生效键都被禁止（`example_config_effective_keys_frozen` 测试锁定——条款本体见 [docs/frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
-- 派生可用配置：复制示例文件、改写基线取值、按需解注释，例如：
+- **`config.example.toml` 是真实参考配置**（批 12 起）：每个生效键都以缺省值在场——复制本文件为 config.toml 即得缺省行为零改；缺省=不写的能力段键（`[llm.*]` / `[auth.ldap]` / `[auth.oauth]` / 图谱权威键）以注释示例文档化——解除注释即启用。文档化键集与「缺省值与代码缺省一致」由 `crates/lingtai-server/src/config/tests.rs` 的 `example_config_effective_keys_frozen` 测试锁定（测试名承史实存——冻结本身已按裁定 D2 解除）。
+- 派生可用配置：复制示例文件、改写需要的取值（如 bind / data_dir）、按需解注释，例如：
 
   ```bash
   sed 's|8420|9420|; s|\./data|/srv/lingtai/data|' config.example.toml > config.toml
@@ -58,7 +56,7 @@
 | `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
 
-最小定制示例（完整注释字典见冻结的 `config.example.toml`）：
+最小定制示例（完整注释键字典见 `config.example.toml`）：
 
 ```toml
 [server]
@@ -94,7 +92,7 @@ bind = "0.0.0.0:8420"
 
 ### 2.1 LDAP 身份源（[auth.ldap]）
 
-整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`/login` 保持提示页——POST 无凭证落 401、带有效凭证 404）。示例文件整段保持注释形态（示例文件冻结契约）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`/login` 保持提示页——POST 无凭证落 401、带有效凭证 404）。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -128,7 +126,7 @@ LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.m
 
 整段可选——段缺失 = 全部 OAuth 端点不挂载（404）、JWT 凭证通道不激活（五条路由与通道语义见 [docs/api.zh-CN.md](api.zh-CN.md) §1）。
 
-**启用前提**：`[server] auth_token` 必须在场——authorize 流以登录态为前提，故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（示例文件冻结契约）。
+**启用前提**：`[server] auth_token` 必须在场——authorize 流以登录态为前提，故鉴权关闭 + 本段在场**启动报错**（错误文案附指引）。示例文件整段保持注释形态（能力段形态——解除注释即启用）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -298,7 +296,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 姿态注记：
 
 - 扫描候选谓词在 core 单点：**仅 active 行**（pending 行不触发——审批通过即进扫描面），`trigger_at <= now AND fired_at IS NULL`，单轮批 ≤200 最老先触发；fire 单事务（`fired_at` + 事件）。
-- `config.example.toml` 只以注释形态携带此键（冻结的零生效键契约）。
+- `config.example.toml` 以缺省值（`scan_secs = 60`）携带此键。
 
 ## 13. 检索参数（[search] / [search.type_weights]）
 
@@ -339,7 +337,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 - 供给面复用 M92 渲染器单源（`render_skill_md`）——每份 SKILL.md 与 `gen --target skill-md` 落盘及 `skill_read` 工具逐字节同源，无第二内容路径。
 - 限额是固定常量、非配置键：供给钳**最新 100** 条（客户端每 server 上限；`modified_at` 降序），渲染产物超 **100KB** 跳过供给——两者触发时均在日志 warn。
 - 身份钳制与工具面同款：非超管会话只见本人 `personal:<sub>` 的 skill（缺省 scope 回填、显式越界拒绝）；超管 / 无鉴权见全库（`skill_list` 语义）。
-- `config.example.toml` 只以注释形态携带此键（冻结的零生效键契约）。
+- `config.example.toml` 以缺省值（`skills_supply = true`）携带此键。
 
 ## 15. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
 

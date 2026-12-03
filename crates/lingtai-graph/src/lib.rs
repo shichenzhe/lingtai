@@ -40,7 +40,7 @@
 //!
 //! ACL fail-closed 口径：`only_scope` 过滤在节点集上收口——scope 不符
 //! 节点剔除、两端任一不可见的边不外泄（同判定口径，纯函数
-//! [`apply_only_scope`] 两实现共用，等价性由构造保证）。注：边写
+//! `apply_only_scope` 两实现共用，等价性由构造保证）。注：边写
 //! 校验已保证库内边恒同 scope 两端，本过滤是查询面的
 //! defense-in-depth（显示层不走它就会整库泄漏的防线）。
 
@@ -102,7 +102,7 @@ pub struct SubGraph {
 pub trait GraphBackend: Send + Sync {
     /// 种子邻域查询：`hops ∈ 1..=2`（与 edges_for 同域钳制，越界明确
     /// 报错）；`only_scope = Some` 时 fail-closed 过滤（scope 不符节点
-    /// 剔除、其边不外泄——[`apply_only_scope`]）。空种子集不触库返回
+    /// 剔除、其边不外泄——`apply_only_scope`）。空种子集不触库返回
     /// 空 SubGraph（与 edges_for 零漂移口径一致）。
     async fn graph_neighborhood(
         &self,
@@ -203,7 +203,7 @@ pub struct RelationalGraph {
 
 impl RelationalGraph {
     /// 由存储后端装配（门面 `Lingtai::assemble` 缺省挂载；PG+AGE 配置
-    /// 时被 AgeGraph 替换——[`Lingtai::set_graph_backend`]）。
+    /// 时被 AgeGraph 替换——[`GraphService::set_graph_backend`]）。
     pub fn new(store: Arc<dyn StoreBackend>) -> Self {
         Self { store }
     }
@@ -310,7 +310,7 @@ impl GraphBackendKind {
 /// 解析失败）——专用池隔离，不污染 store 会话的名称解析。同库保证
 /// AGE 图表与业务表**同事务**可达：边写路径的图同步经
 /// [`lingtai_store::pg::EdgeSyncHook`] 在 PgStore 的 replace_edges 事务连接上
-/// 内嵌执行（[`Self::after_replace_edges`]）。
+/// 内嵌执行（[`lingtai_store::pg::EdgeSyncHook::after_replace_edges`]）。
 ///
 /// 邻域查询 = 无向变长路径 `*1..{hops}` 从种子展开（与 edges_for 递归
 /// CTE 双端展开语义等价）；节点元数据**自 memories 表实时装配**
@@ -318,7 +318,7 @@ impl GraphBackendKind {
 /// ——update_memory/set_status 改表即刻反映，无「陈旧至重启」窗口；
 /// 图内顶点属性仅为拓扑锚）。openCypher 文本无参数绑定通道（cypher
 /// `$$` 字面串不吃 SQL 参数；AGE v1.5 第三参须裸 Param 节点且 agtype
-/// 二进制编码 sqlx 不可产——探针实测，见 [`lingtai_store::pg::cypher_escape`]），
+/// 二进制编码 sqlx 不可产——探针实测，见 `cypher_escape`），
 /// id/权重/文本经**校验或转义后拼接**。
 #[derive(Clone, Debug)]
 pub struct AgeGraph {
@@ -326,7 +326,7 @@ pub struct AgeGraph {
 }
 
 impl AgeGraph {
-    /// 连接 + 探测 + 挂载（open 链 AGE 分支入口，细节见 [`age_attach`]）：
+    /// 连接 + 探测 + 挂载（open 链 AGE 分支入口，细节见 `age_attach`）：
     /// 扩展预检缺席**明确报错**（文案含 CREATE EXTENSION 指引）；
     /// 专用池 after_connect 挂 AGE 会话前置；图 `'lingtai'` 缺席自动
     /// `create_graph`（幂等 check-then-create）。
@@ -1065,7 +1065,7 @@ fn edge_param_rows(batch: &[Edge]) -> Vec<HashMap<String, neo4rs::BoltType>> {
 /// 语句面纪律：**全程原生参数绑定 `$param`**（id/weight/reason/种子列
 /// 表无一拼接——注入结构性闭死；与 AGE 的转义拼接通道相对）。
 /// 唯一例外：变长路径深度 `*1..{hops}` 的 hops 位不可绑参数（Neo4j
-/// 语法限制）——hops 已由 [`ensure_graph_hops`] 钳 1..=2，按白名单值
+/// 语法限制）——hops 已由 `ensure_graph_hops` 钳 1..=2，按白名单值
 /// 分派两条字面语句（1/2），无用户数据进文本。写路径经 `start_txn`
 /// 显式事务（neo4rs `Graph::run` 对连接失败按 transient 无限退避至
 /// 60s——事务路径单发不重试，死端口快败；镜像「删触达 + 建新集」同

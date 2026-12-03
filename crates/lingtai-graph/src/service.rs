@@ -105,7 +105,7 @@ impl GraphService {
     /// 检索融合路径不经此口（图路 edges_for 直调不变）。
     ///
     /// TTL 过期记忆从本面隐身——
-    /// [`GraphEdge`] 无 `source_memory_id` 字段，**两端即记忆**
+    /// [`crate::GraphEdge`] 无 `source_memory_id` 字段，**两端即记忆**
     /// （DAO 返回面适配：边源集 = 端点集），任一端过期整条边隐身；
     /// nodes 随保留边重算（本面既有语义 nodes = 可见边端点——TTL 滤后
     /// 仍守，不留无边孤点）。**滤边不滤 seed 孤点**（查询正确性优先）
@@ -174,8 +174,8 @@ impl GraphService {
     /// graph_hits 是给消费方的独立证据块，「弱结果兜底」是消费方策略）。
     ///
     /// 管线：
-    /// 1. **门**：`[dream.entity_graph] enabled`（[`Self::entity_graph`]
-    ///    槽，缺省关 → 恒空）+ scope 须为 **personal 前缀**（team/project
+    /// 1. **门**：`[dream.entity_graph] enabled`（`entity_graph` 槽，缺省关
+    ///    → 恒空）+ scope 须为 **personal 前缀**（team/project
     ///    恒空图——递延裁定：抽取面 T2 仅 personal 持有者，消费
     ///    面同口径不扩面）；
     /// 2. **查询实体匹配**（起步形态：查询侧 LLM 抽取递延）：

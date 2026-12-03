@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 **What this is**: a self-hosted memory hub for AI agents (Rust workspace). Long-term memories and session transcripts consolidate into one pluggable storage backend as the single source of truth — SQLite by default, zero-config on a single machine; team deployments switch to the PostgreSQL trio (fact tables + pgvector vectors + pg_search BM25). Clients such as Claude Code, Codex, and Cursor read and write through MCP / REST; a session injects only a ≤200-line memory index, and the agent deep-reads details on demand.
 
-**Who it's for**: anyone who wants their coding agents to remember across sessions — solo on one machine, or as a team. **Project status**: under active development; the external interfaces and configuration surface are held stable by the [frozen contracts](docs/frozen-contracts.md).
+**Who it's for**: anyone who wants their coding agents to remember across sessions — solo on one machine, or as a team. **Project status**: under active development; the contract surface of the restructure era (wire faces change as announced breakage, never silent drift) is recorded in the [contracts file](docs/frozen-contracts.md).
 
 ## Features
 

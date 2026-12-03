@@ -7,7 +7,7 @@
 # 图谱权威键等）以注释示例文档化（放开注释即启用）。生效键集与缺省值
 # 由 crates/lingtai-server/src/config/tests.rs 的 example_config_* 测试
 # 锁定（结构体族新增键须同步本文件与该测试清单）。全键语义详表见
-# docs/configuration.md；安全/runbook 见 README「安全」节。
+# docs/configuration.md；安全姿态见 docs/architecture.md §9.3。
 
 [server]
 bind = "0.0.0.0:8420"       # HTTP 监听地址（REST/MCP/Web UI 同口）。绑定开放
@@ -41,7 +41,8 @@ rate_limit_per_min = 0     # per-user 固定窗限流：60s 内每 token 指纹�
 # /users 页表单建号（token 结果页一次性显示）或 REST
 # POST /api/users 建号；重置/禁用/启用/删除走
 # POST /api/users/{u}/reset-token|disable|enable 与 DELETE /api/users/{u}
-#（仅超管；最后一个超管行禁删）。runbook 与安全说明见 README「安全」节。
+#（仅超管；最后一个超管行禁删）。runbook 与安全说明见 docs/api.md §1.9 与
+# docs/architecture.md §4.3（用户管理面——建号/重置/禁用/启停/删除）。
 
 # LDAP 身份源（能力段——缺省不写 = 关闭）：两种绑定形态二选一——直绑
 #（dn_template，{login} 占位，匿名免服务账号）或服务账号搜索

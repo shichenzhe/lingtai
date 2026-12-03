@@ -19,7 +19,7 @@ English | [简体中文](api.zh-CN.md)
 
 ## 1. REST (61 route entries / 74 method handlers)
 
-Count provenance (code-verified): `api.rs` 51 route entries / 61 handlers (M96 adds the ack + due routes) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
+Count provenance (code-verified): `api/mod.rs` 51 route entries / 61 handlers (M96 adds the ack + due routes) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST). `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
 
 Conventions that hold across the whole `/api` surface:
 

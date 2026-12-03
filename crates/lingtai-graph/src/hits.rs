@@ -60,7 +60,7 @@ pub struct EntitySubGraph {
 /// 图谱的 store 面是单 scope 精确查询，前缀扩面递延）/ 纯星（解析错，
 /// 检索主面已先行 400，此处防御性无锚不重复报错）/ 无 scope（跨库检索
 /// 无单一 scope 可锚）→ None → 恒空图。personal 之外的 team/project
-/// 精确 scope 由此放行、由 [`GraphService::search_graph_hits`] 的
+/// 精确 scope 由此放行、由 [`crate::GraphService::search_graph_hits`] 的
 /// personal 门收口（递延裁定——锚定性与政策性两道判定分层单点）。
 pub fn graph_hits_anchor(scope: Option<&str>) -> Option<String> {
     match scope {

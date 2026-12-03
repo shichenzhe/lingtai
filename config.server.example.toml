@@ -28,7 +28,7 @@ bind = "0.0.0.0:8420"
 # Token 鉴权（可选键——缺省不写 = 关闭）：写入非空值 = 全端点鉴权
 #（REST /api、MCP /mcp、Web UI）；生成建议 openssl rand -hex 32；空串
 # 启动报错。本模板形态：先以此键配 bootstrap 超管启动，再经 /users 建
-# 各团队账号（runbook 见 README「安全」节与 config.example.toml）。
+# 各团队账号（runbook 见 docs/api.md §1.9 与 docs/architecture.md §4.3——用户管理面）。
 # auth_token = "change-me-openssl-rand-hex-32"
 cookie_secure = false       # 登录 cookie Secure 标记（HTTPS 反代/TLS 终结
                             # 部署写 true；纯 HTTP 勿开——浏览器拒收即

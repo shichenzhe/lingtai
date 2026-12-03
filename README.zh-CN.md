@@ -6,7 +6,7 @@
 
 **这是什么**：自托管的 Agent 记忆中枢服务（Rust workspace）。长期记忆与会话底账（transcripts）沉淀进同一个可插拔存储后端，作为唯一事实源——缺省 SQLite，单机零配置；团队部署切 PostgreSQL 三件套（事实表 + pgvector 向量 + pg_search BM25）。客户端（Claude Code、Codex、Cursor 等）经 MCP / REST 检索与写入；会话只注入 ≤200 行记忆索引，细节由 Agent 按需深读。
 
-**给谁看**：想让编码 agent 跨会话记住事情的人——单机自用，或团队共用。**项目状态**：活跃开发中；对外接口与配置面受[冻结契约](docs/frozen-contracts.zh-CN.md)约束保持稳定。
+**给谁看**：想让编码 agent 跨会话记住事情的人——单机自用，或团队共用。**项目状态**：活跃开发中；重构期契约面（wire 面=预告性破坏、绝不静默漂移）记录于[契约文件](docs/frozen-contracts.zh-CN.md)。
 
 ## 特性
 

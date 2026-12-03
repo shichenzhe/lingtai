@@ -42,7 +42,7 @@ struct FeedbackRequest {
     query: Option<String>,
 }
 
-/// 采集 body 解析（沿 api.rs `handoff_body_json` 先例——不走 Json 提取器）：
+/// 采集 body 解析（沿 api/handoffs.rs `handoff_body_json` 先例——不走 Json 提取器）：
 /// 提取器缺字段是 422 裸面（与端点其余 400 JSON 形态不一致），此处收口为
 /// 缺必填键/坏 JSON → [`CoreError::Invalid`] → 400 统一 `{"error"}` 体。
 fn body_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> anyhow::Result<T> {

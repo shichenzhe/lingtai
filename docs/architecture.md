@@ -147,14 +147,13 @@ lingtai/
 │   │                    #   primitives (no LLM, no IO)
 │   ├── lingtai-graph    # graph domain landed (batch 8; depends on
 │   │                    #   types+store, the Lingtai facade keeps one-line
-│   │                    #   delegations; transitional dev-dep circle: the
-│   │                    #   facade-level integration tests (tests/facade.rs)
-│   │                    #   assert through lingtai-core and live in the
-│   │                    #   integration target — graph dev-deps core while
-│   │                    #   core production-deps graph, both linking the
-│   │                    #   same rlib (the E0277 double-copy deadlock's
-│   │                    #   solution); the transitional face converges at
-│   │                    #   batch 12+) —
+│   │                    #   delegations; the transitional dev-dep circle
+│   │                    #   closed in batch 12 — tests/facade.rs retired
+│   │                    #   (the mirror-failure and live-Neo4j cases became
+│   │                    #   GraphService+Store-layer assertions in the lib's
+│   │                    #   embedded tests, the default-assembly case moved
+│   │                    #   to core's facade_tests; dev-deps = tempfile
+│   │                    #   only) —
 │   │   ├── lib.rs       #   GraphBackend, its own trait (not a StoreBackend
 │   │   │                #   extension), three implementations:
 │   │   │                #   RelationalGraph (recursive-CTE semantics reused
@@ -298,7 +297,21 @@ lingtai/
 │   │                    #   description, cache under <data_dir>/imgcache) + due_sched
 │   │                    #   (M96: prospective due-trigger scan, [prospective] scan_secs)
 │   │                    #   + governance
-│   │                    #   + l0; cluster roles: role=api stateless replicas xN + the
+│   │                    #   + session_summary (the L0 face — module renamed in
+│   │                    #   batch 12; the route /api/l0 and the config keys
+│   │                    #   unchanged); batch 12 structure: src/api/ split per
+│   │                    #   domain (mod.rs = router + cross-domain helpers; the
+│   │                    #   ten domain files
+│   │                    #   search/memories/transcripts/handoffs/conflicts/dream/users/admin/events/graph),
+│   │                    #   the composition root split (config.rs +
+│   │                    #   config/tests.rs + storage.rs + run.rs, with run()
+│   │                    #   as prepare → wire → serve_loop), sched.rs = the
+│   │                    #   shared spawn_tick_loop skeleton (Template Method
+│   │                    #   — five interval tick loops homogenized, backup
+│   │                    #   keeps its sleep loop), dream_sched dispatch
+│   │                    #   table-driven by iterating lingtai_dream::PASS_ORDER
+│   │                    #   (+ the serve-side dispatch-lock interlock test);
+│   │                    #   cluster roles: role=api stateless replicas xN + the
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
@@ -310,8 +323,10 @@ lingtai/
 ├── scripts/                    # test-all.sh standard full-gate entry + accept-m3.sh (PG
 │                               #   serve end-to-end acceptance; contract doc
 │                               #   docs/frozen-contracts.md) + devlog-bootstrap.sh
-├── config.example.toml         # standalone example (frozen: zero effective keys)
-└── config.server.example.toml  # PG team-deployment template
+├── config.example.toml         # the single-machine reference config (every key
+│                               #   + its default + comments; capability keys
+│                               #   as commented examples)
+└── config.server.example.toml  # PG team-deployment template (same key set)
 ```
 
 > **In transition (crate restructure, 2026-12-02 onward)**: `lingtai-types` has landed
@@ -360,12 +375,17 @@ lingtai/
 > slots + 9 methods) and the `hits.rs` primitives (GraphHit family /
 > graph_hits_anchor / the search_graph_hits pipeline) re-homed off the `Lingtai`
 > facade (one-line delegations; the three slots merged into one facade slot).
-> A transitional dev-dep circle comes with it: the facade-level integration
-> tests (tests/facade.rs) assert through lingtai-core, so lingtai-graph
-> dev-deps core while core production-deps graph — both link the same rlib
-> (the E0277 double-copy deadlock's solution; that is why those tests live in
-> the integration target rather than the lib's embedded tests); the
-> transitional face converges at batch 12+. Batch 8 also narrowed the
+> A transitional dev-dep circle came with it: the facade-level integration
+> tests (tests/facade.rs) asserted through lingtai-core, so lingtai-graph
+> dev-depped core while core production-depped graph — both linking the same
+> rlib (the E0277 double-copy deadlock's solution; that is why those tests
+> lived in the integration target rather than the lib's embedded tests). The
+> transitional face closed in batch 12: tests/facade.rs retired — the
+> mirror-failure and live-Neo4j cases re-homed as GraphService+Store-layer
+> assertions in the lib's embedded tests, the default-assembly case moved to
+> core's graph.rs facade_tests, from_graph/wipe_for_test demoted to private
+> + cfg(test), and the graph dev-deps collapsed to tempfile only (the circle
+> is gone; core→graph stays the legal production edge). Batch 8 also narrowed the
 > SearchEngine field face — the two pub fields (index/transcript_index) went
 > private, five narrow delegate methods now the public face (a batch-6
 > deferral paid off). With the graph domain homed, the facade is thus left
@@ -395,8 +415,28 @@ lingtai/
 > archaeology zeroed out, 61 spots, semantics fully preserved), the
 > Cargo.toml dependency-annotation numbers zeroed along with it (5 lines)
 > — with this, the dependency annotations of all 8 migrated crates are
-> clean, mcp/serve/cli each deferred to its own batch. The tree above is
-> the transitional shape and rolls forward as batches land.
+> clean, mcp/serve/cli each deferred to its own batch. **Batch 12** landed the
+> serve crate's target shape: lingtai-serve renamed **lingtai-server** (the
+> spec §2 composition root's name; three startup log lines changed with it —
+> announced breakage; REST paths, MCP wire, config keys, and persisted keys
+> byte-identical), `l0.rs` → `session_summary.rs` (the module and its
+> internal identifiers; the route `/api/l0`, the `[gen] l0*` keys, and the
+> `l0:o=` cache prefix untouched), the 6014-line api.rs split per domain
+> into `src/api/` (mod.rs = the router + cross-domain helpers; the ten
+> domain files
+> search/memories/transcripts/handoffs/conflicts/dream/users/admin/events/graph),
+> the 4392-line lib.rs split into config.rs (+ config/tests.rs) / storage.rs
+> / run.rs with run() as prepare → wire → serve_loop (byte-preserving moves,
+> the assembly order unchanged), sched.rs = the
+> shared `spawn_tick_loop` skeleton (Template Method: the five interval
+> tick loops homogenized — zero-value short-circuits, clamps, and one-shot
+> warns stay per-scheduler; backup keeps its sleep loop), dream_sched
+> dispatching by iterating `lingtai_dream::PASS_ORDER` (table-driven — the
+> order's true single consumption point, interlocked serve-side by a
+> dispatch-recording test), and the config example turned into the real
+> reference config (every effective key with its default; capability keys
+> as commented examples — see [docs/configuration.md](configuration.md)).
+> The tree above is the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 
@@ -1125,7 +1165,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: eleven p
 
 ### 7.1 Scheduling and Round Identity
 
-- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot).
+- Scheduling (`dream_sched`, `[dream] schedule_secs = 3600` default) runs one round in the order: encode → audit → upgrade → merge → profile → decay → feedback → link → entity → promote (10 pass functions + **cross_check**: an on-write hook built into encode, not an independent pass slot). The serve-side scheduler dispatches by iterating `lingtai_dream::PASS_ORDER` (table-driven since batch 12 — the order has exactly one consumption point).
 - Without `[llm.chat]`, LLM-level stages auto-skip (one startup warn, not a flood); decay is pure rules and runs as usual; link without chat degrades to rule edges and still runs (needs an embedder).
 - **redact defaults on** (`[dream] redact = true`): double filtering on the LLM input side and the produced body; false = pass-through — link always redacts LLM input regardless of this switch (conservative bias); promote's judgment input goes through this switch (redact first, then truncate at 120/480 chars).
 - **Run identity (`run_id`)**: the scheduler mints a lowercase ULID at each round's head and sets it as the facade's run context —
@@ -1165,7 +1205,7 @@ The four pipelines' outputs take effect **with zero human touch**:
 
 ### 7.4 The Pass Catalog
 
-Summary first; per-pass detail after. All watermarks/memos live in the dream_state KV table (§3.1); the execution order's single source of truth = `lingtai_dream::PASS_ORDER` (interlocked by a guard test).
+Summary first; per-pass detail after. All watermarks/memos live in the dream_state KV table (§3.1); the execution order's single source of truth = `lingtai_dream::PASS_ORDER` (interlocked twice since batch 12: the dream-side mirror test + the serve-side dispatch-lock test).
 
 | pass | one-line role | idempotency instrument |
 |---|---|---|
