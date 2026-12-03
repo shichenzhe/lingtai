@@ -5072,7 +5072,7 @@ async fn search_transcript_hits_wire_three_states() {
             .await
             .unwrap()
             .record;
-        lt.search.transcript_index.add(&rec).unwrap();
+        lt.search.transcript_index_add(&rec).unwrap();
     }
 
     let backend = Arc::new(DirectBackend::new(

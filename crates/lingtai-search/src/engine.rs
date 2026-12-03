@@ -240,14 +240,14 @@ pub struct SearchEngine {
     /// 调参快照（13 槽位收敛形态；[`SearchEngine::apply_tuning`] 归一后
     /// 整体写，检索管线单次快照读）。
     tuning: RwLock<SearchTuning>,
-    pub index: Indexer,
+    index: Indexer,
     /// 段全文索引（M91 T2，transcripts 一等检索面的 BM25 通道）：
     /// sqlite 全链路 / PG tantivy 逃生舱的段检索本体（`data_dir/
     /// transcripts-index/`，与 memories 的 `index/` 平级独立目录——独立
     /// tantivy 文件锁）；pg_search 形态为内存空索引占位（段检索走
     /// [`StoreBackend::transcript_bm25_native`]，[`Indexer`] 同款降级形态）。
     /// 守卫 [`TranscriptIndexer::indexable`]（R-M91-3/7）在写入面收口。
-    pub transcript_index: TranscriptIndexer,
+    transcript_index: TranscriptIndexer,
     /// 嵌入器（None = 向量召回关闭）。
     embedder: RwLock<Option<Embedder>>,
     /// 精排器（None = 不精排，条件启用：仅 [llm.reranker] 配置时注入）。
@@ -406,6 +406,36 @@ impl SearchEngine {
     /// 嵌入器快照读（不跨 await 持锁）；缺席 None = 向量路空转。
     pub fn embedder(&self) -> Option<Embedder> {
         self.embedder.read().unwrap().clone()
+    }
+
+    /// 单条记忆写入 tantivy 索引（WriteHooks index_add 副作用转发面）。
+    pub fn index_add(&self, m: &Memory) -> Result<()> {
+        self.index.add(m)
+    }
+
+    /// 按存储层 id 集删 tantivy 记忆文档（purge 段清理面；空集 no-op）。
+    pub fn index_delete_memory_documents(&self, ids: &[String]) -> Result<()> {
+        self.index.delete_memory_documents(ids)
+    }
+
+    /// 单段写入段索引（indexable 守卫在 [`TranscriptIndexer::add`] 入口收口）。
+    pub fn transcript_index_add(&self, t: &TranscriptRecord) -> Result<()> {
+        self.transcript_index.add(t)
+    }
+
+    /// 按段 id 集批量删段索引文档（best-effort：失败仅 warn 不上抛）。
+    pub fn transcript_index_delete(&self, ids: &[&str]) {
+        self.transcript_index.delete(ids)
+    }
+
+    /// 段 BM25 检索：owner 精确项相交，返回前 `limit` 条 `(段id, 分)`。
+    pub fn transcript_index_search(
+        &self,
+        q: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>> {
+        self.transcript_index.search(q, owner, limit)
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。

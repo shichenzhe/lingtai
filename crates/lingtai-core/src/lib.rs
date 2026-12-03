@@ -108,7 +108,7 @@ pub struct Lingtai {
 #[async_trait::async_trait]
 impl WriteHooks for Lingtai {
     fn index_add(&self, mem: &Memory) -> Result<()> {
-        self.search.index.add(mem)
+        self.search.index_add(mem)
     }
 
     /// 引擎 sync_index（含 bm25_native 门控与失败告警）。
@@ -151,11 +151,11 @@ impl LedgerHooks for Lingtai {
     }
 
     fn transcript_index_add(&self, t: &TranscriptRecord) -> anyhow::Result<()> {
-        self.search.transcript_index.add(t)
+        self.search.transcript_index_add(t)
     }
 
     fn transcript_index_delete(&self, ids: &[&str]) {
-        self.search.transcript_index.delete(ids)
+        self.search.transcript_index_delete(ids)
     }
 }
 
@@ -2094,7 +2094,7 @@ mod hybrid_tests {
             .await
             .unwrap()
             .record;
-        lt.search.transcript_index.add(&rec).unwrap();
+        lt.search.transcript_index_add(&rec).unwrap();
         rec
     }
 
@@ -2500,7 +2500,7 @@ mod hybrid_tests {
             .unwrap();
         assert!(up1.replaced.is_none(), "首写无旧行");
         // 前置：capture 联动已把首写段送进索引与向量（生产路径本体）
-        let hits = lt.search.transcript_index.search("蓝绿", "o1", 5).unwrap();
+        let hits = lt.search.transcript_index_search("蓝绿", "o1", 5).unwrap();
         assert_eq!(hits.len(), 1, "首写段应入段索引");
         assert_eq!(hits[0].0, up1.record.id);
         assert_eq!(
@@ -2520,8 +2520,7 @@ mod hybrid_tests {
         // 旧 id 零残留（双面：段文档 + 段向量行）
         assert!(
             lt.search
-                .transcript_index
-                .search("蓝绿", "o1", 5)
+                .transcript_index_search("蓝绿", "o1", 5)
                 .unwrap()
                 .is_empty(),
             "轮换后旧段文档须出索引"
@@ -2534,8 +2533,7 @@ mod hybrid_tests {
         // 新行双在场
         let hits = lt
             .search
-            .transcript_index
-            .search("回退分支", "o1", 5)
+            .transcript_index_search("回退分支", "o1", 5)
             .unwrap();
         assert_eq!(hits.len(), 1, "新段应入段索引");
         assert_eq!(hits[0].0, up2.record.id);
@@ -2600,8 +2598,7 @@ mod hybrid_tests {
         }
         assert!(
             lt.search
-                .transcript_index
-                .search("守卫段", "o1", 5)
+                .transcript_index_search("守卫段", "o1", 5)
                 .unwrap()
                 .is_empty(),
             "守卫段不应入段索引"

@@ -3248,7 +3248,7 @@ async fn ingest_segment(
         .await
         .unwrap()
         .record;
-    lt.search.transcript_index.add(&rec).unwrap();
+    lt.search.transcript_index_add(&rec).unwrap();
     rec
 }
 
