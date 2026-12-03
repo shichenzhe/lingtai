@@ -1474,7 +1474,7 @@ mod facade_tests {
                 .await
                 .unwrap()
                 .record;
-            lt.search.transcript_index.add(&rec).unwrap();
+            lt.search.transcript_index_add(&rec).unwrap();
             // 缺省关：零行为（零漂移铁门）
             assert!(
                 lt.transcript_search("蓝绿发布", "o1", 5, None)
@@ -1531,7 +1531,7 @@ mod facade_tests {
                 .await
                 .unwrap()
                 .record;
-            lt.search.transcript_index.add(&rec).unwrap();
+            lt.search.transcript_index_add(&rec).unwrap();
             lt.apply_search_tuning(SearchTuning {
                 transcript_enabled: true,
                 ..lt.search_tuning()

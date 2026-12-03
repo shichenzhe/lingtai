@@ -31,7 +31,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 | Face | Count |
 |---|---|
-| Crates | 9 (`types` / `store` / `llm` / `core` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
+| Crates | 12 (`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v25, PG chain v1..v26 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
@@ -129,7 +129,13 @@ lingtai/
 │   │   │                #   channel + embed backfill); hybrid_search_inner
 │   │   │                #   split into a seven-stage pipeline, SearchPlan
 │   │   │                #   passed explicitly (stage-local vars stay in the
-│   │   │                #   stage fns, cross-stage products ride the plan)
+│   │   │                #   stage fns, cross-stage products ride the plan);
+│   │   │                #   batch 8 narrowing: the only two pub fields
+│   │   │                #   (index/transcript_index) went private — five
+│   │   │                #   narrow delegate methods (index_add /
+│   │   │                #   index_delete_memory_documents /
+│   │   │                #   transcript_index_add / transcript_index_delete /
+│   │   │                #   transcript_index_search) are the public face
 │   │   ├── tuning.rs    #   SearchTuning — the 13 facade tuning slots
 │   │   │                #   collapsed into one struct assigned at once;
 │   │   │                #   clamping semantics single-sourced in normalized()
@@ -139,27 +145,64 @@ lingtai/
 │   │   │                #   recency pure functions
 │   │   └── timeannot.rs #   TranscriptRender + deterministic time-notation
 │   │                    #   primitives (no LLM, no IO)
+│   ├── lingtai-graph    # graph domain landed (batch 8; depends on
+│   │                    #   types+store, the Lingtai facade keeps one-line
+│   │                    #   delegations; transitional dev-dep circle: the
+│   │                    #   facade-level integration tests (tests/facade.rs)
+│   │                    #   assert through lingtai-core and live in the
+│   │                    #   integration target — graph dev-deps core while
+│   │                    #   core production-deps graph, both linking the
+│   │                    #   same rlib (the E0277 double-copy deadlock's
+│   │                    #   solution); the transitional face converges at
+│   │                    #   batch 12+) —
+│   │   ├── lib.rs       #   GraphBackend, its own trait (not a StoreBackend
+│   │   │                #   extension), three implementations:
+│   │   │                #   RelationalGraph (recursive-CTE semantics reused
+│   │   │                #   via edges_for) / AgeGraph (openCypher mirror,
+│   │   │                #   same-transaction sync hook) / Neo4jGraph (bolt
+│   │   │                #   native parameter binding + EdgeMirrorHook
+│   │   │                #   eventually-consistent mirror); moved in from
+│   │   │                #   core, which thereby sheds the sqlx/neo4rs
+│   │   │                #   production deps (sqlx stays dev-only for the
+│   │   │                #   handoffs test tooling)
+│   │   ├── service.rs   #   GraphService — the graph's three facade slots
+│   │   │                #   (graph backend / edge mirror / entity-graph
+│   │   │                #   query, merged into one facade slot) + 9 methods
+│   │   │                #   (the 3 setters + replace_edges /
+│   │   │                #   graph_neighborhood / entity_neighborhood /
+│   │   │                #   entity_graph_enabled / entity_graph_hops /
+│   │   │                #   search_graph_hits) re-homed off the Lingtai
+│   │   │                #   facade (one-line delegations; setters injected
+│   │   │                #   by the serve open chain)
+│   │   └── hits.rs      #   graph_hits consumption primitives: the GraphHit
+│   │                    #   family + graph_hits_anchor + the
+│   │                    #   search_graph_hits pipeline — one shared source
+│   │                    #   for REST /api/search and MCP mem_search
 │   ├── lingtai-core     # domain kernel (no axum dependency face) — storage, the
-│   │                    #   LLM clients, the memory/ledger write services, and
-│   │                    #   the retrieval face have moved out (backend/sqlite/
-│   │                    #   pg/export -> lingtai-store, model/query/pointer ->
-│   │                    #   lingtai-types, chat/embed/rerank/config -> lingtai-llm,
-│   │                    #   memory-write 18 + ledger 5 -> lingtai-memory,
-│   │                    #   index/vector/timeannot + SearchEngine -> lingtai-search,
-│   │                    #   the facades keeping one-line delegations); the old
+│   │                    #   LLM clients, the memory/ledger write services, the
+│   │                    #   retrieval face, and the graph domain have moved out
+│   │                    #   (backend/sqlite/pg/export -> lingtai-store, model/
+│   │                    #   query/pointer -> lingtai-types, chat/embed/rerank/
+│   │                    #   config -> lingtai-llm, memory-write 18 + ledger 5
+│   │                    #   -> lingtai-memory, index/vector/timeannot +
+│   │                    #   SearchEngine -> lingtai-search, GraphBackend x3 +
+│   │                    #   GraphService + graph_hits -> lingtai-graph —
+│   │                    #   core's production deps thus driver-free, the
+│   │                    #   facades keeping one-line delegations); the old
 │   │                    #   paths (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
-│   │                    #   llm.rs/index.rs/vector.rs/timeannot.rs/export.rs)
-│   │                    #   remain as re-export shims during the transition
-│   │   ├── graph.rs     #   GraphBackend adapter: three traversals x three implementations
-│   │   │                #   Relational (recursive CTE) / Age (openCypher, cypher_escape) /
-│   │   │                #   Neo4j (bolt native parameter binding + EdgeMirrorHook
-│   │   │                #   eventually-consistent mirror)
+│   │                    #   llm.rs/index.rs/vector.rs/timeannot.rs/export.rs/
+│   │                    #   graph.rs) remain as re-export shims during the
+│   │                    #   transition
+│   │   ├── graph.rs     #   shim — the GraphBackend adapter (its three
+│   │   │                #   implementations) moved to lingtai-graph (batch 8);
+│   │   │                #   the root re-exports keep the old paths alive
 │   │   ├── lib.rs       #   Lingtai facade: the retrieval pub methods one-line
 │   │   │                #   delegate to the lingtai-search engine (plus the
-│   │   │                #   embedder/reranker/query-rewriter injectors), and
-│   │   │                #   the WriteHooks/LedgerHooks impls stay here
-│   │   │                #   forwarding to the engine + entity-graph query
-│   │   │                #   face (graph_hits)
+│   │   │                #   embedder/reranker/query-rewriter injectors), the
+│   │   │                #   WriteHooks/LedgerHooks impls stay here forwarding
+│   │   │                #   to the engine, and the graph face (graph_hits +
+│   │   │                #   neighborhood + the 3 setters) one-line delegates
+│   │   │                #   to lingtai-graph's GraphService
 │   │   ├── vector.rs    #   shim — the vector-recall component (Embedder/
 │   │   │                #   Reranker wrappers + fusion pure functions) moved
 │   │   │                #   to lingtai-search (batch 6); the Reranker HTTP
@@ -262,9 +305,26 @@ lingtai/
 > (transcript / graph_hits) are envelope-layer independent entries, not stages
 > of the hybrid pipeline); the facade keeps one-line delegations plus the three component
 > injectors (embedder/reranker/query-rewriter), and the `WriteHooks`/`LedgerHooks`
-> impls stay in core forwarding to the engine. The facade is thus left with the
-> entity-graph face (homed in batch 8) plus the export thin shells and infra.
-> The tree above is the transitional shape and rolls forward as batches land.
+> impls stay in core forwarding to the engine. `lingtai-graph` has landed
+> (batch 8) — the graph domain: the `GraphBackend` trait with its three
+> implementations (Relational recursive CTE / AGE openCypher / Neo4j bolt) moved
+> in from lingtai-core, which sheds the sqlx/neo4rs production deps (sqlx stays
+> dev-only for the handoffs test tooling) and keeps the graph.rs path shim plus
+> the root re-exports; `GraphService` (the graph/edge-mirror/entity-graph three
+> slots + 9 methods) and the `hits.rs` primitives (GraphHit family /
+> graph_hits_anchor / the search_graph_hits pipeline) re-homed off the `Lingtai`
+> facade (one-line delegations; the three slots merged into one facade slot).
+> A transitional dev-dep circle comes with it: the facade-level integration
+> tests (tests/facade.rs) assert through lingtai-core, so lingtai-graph
+> dev-deps core while core production-deps graph — both link the same rlib
+> (the E0277 double-copy deadlock's solution; that is why those tests live in
+> the integration target rather than the lib's embedded tests); the
+> transitional face converges at batch 12+. Batch 8 also narrowed the
+> SearchEngine field face — the two pub fields (index/transcript_index) went
+> private, five narrow delegate methods now the public face (a batch-6
+> deferral paid off). With the graph domain homed, the facade is thus left
+> with the export thin shells and infra (batches 9–13 home each). The tree
+> above is the transitional shape and rolls forward as batches land.
 
 ### 2.3 Runtime Modes and Ports
 

@@ -17,14 +17,12 @@ regex.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
-# graph.rs 的 AGE 实现面（pg pool 上的 cypher 查询）
-sqlx.workspace = true
-neo4rs.workspace = true
 lingtai-types.workspace = true
 lingtai-store.workspace = true
 lingtai-llm.workspace = true
 lingtai-search.workspace = true
 lingtai-memory.workspace = true
+lingtai-graph.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -32,3 +30,5 @@ tokio.workspace = true
 wiremock = "0.6"
 # lib.rs 集成用例直读 sqlite 库文件（只读校验快照产物）
 rusqlite.workspace = true
+# tests/handoffs.rs 直连池预清理/脏行注入（测试工具面；产线依赖零 sqlx）
+sqlx.workspace = true

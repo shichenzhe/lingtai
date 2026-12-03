@@ -1186,16 +1186,14 @@ async fn purge_full_cleans_transcript_vectors_and_segment_index() {
     // 前置锚定：段索引/段向量行已入场（owner 域内检索命中 + 底账 3 行）
     assert_eq!(
         lt.search
-            .transcript_index
-            .search("蓝绿", "u1", 5)
+            .transcript_index_search("蓝绿", "u1", 5)
             .unwrap()
             .len(),
         1
     );
     assert_eq!(
         lt.search
-            .transcript_index
-            .search("蓝绿", "u2", 5)
+            .transcript_index_search("蓝绿", "u2", 5)
             .unwrap()
             .len(),
         1
@@ -1236,16 +1234,14 @@ async fn purge_full_cleans_transcript_vectors_and_segment_index() {
     );
     assert!(
         lt.search
-            .transcript_index
-            .search("蓝绿", "u1", 5)
+            .transcript_index_search("蓝绿", "u1", 5)
             .unwrap()
             .is_empty(),
         "u1 tantivy 段文档全清"
     );
     assert_eq!(
         lt.search
-            .transcript_index
-            .search("蓝绿", "u2", 5)
+            .transcript_index_search("蓝绿", "u2", 5)
             .unwrap()
             .len(),
         1,
