@@ -27,7 +27,17 @@ form_urlencoded = "1.2"
 # 授权码/jti 的 ULID
 serde.workspace = true
 ulid.workspace = true
+# LDAP 验证器生产实现（ldap3 rustls 栈——LdapVerifier/LdapCfg/
+# validate_ldap 随居）
+ldap3.workspace = true
+# Ldap3Verifier::verify 全程整体期限罩（连接+服务 bind+search+用户
+# bind——一次验证一个整体期限）；inline 测试同吃（rt+macros）
+tokio.workspace = true
+# login_core 的 RFC3339 到期串换算（固定 9 位纳秒 + Z 后缀——定长串
+# 字典序即时间序）
+chrono.workspace = true
+# NewEvent（login 审计事件载荷类型——零 IO 原语 crate）
+lingtai-types.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
 tempfile.workspace = true

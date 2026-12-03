@@ -37,7 +37,8 @@ pub use lingtai_identity::{
 // 中间件、oauth 跳转同源消费）。
 use lingtai_identity::set_auth_cookie;
 pub(crate) use lingtai_identity::{
-    auth_mw, bearer_token, cookie_token, found_redirect, public_path, x_lingtai_token,
+    auth_mw, bearer_token, cookie_token, found_redirect, public_path, valid_username,
+    x_lingtai_token,
 };
 
 /// token 身份表适配壳：门面构造签名保持 `Arc<Lingtai>`（组合根装配面
@@ -106,31 +107,6 @@ impl AuthIdentities {
     pub fn identity_core(&self) -> lingtai_identity::AuthIdentities {
         self.inner.clone()
     }
-}
-
-/// username 白名单（carried MUST）：`^[a-z0-9][a-z0-9_-]{0,31}$`
-/// ——小写字母/数字开头，可含连字符与下划线，至多 32 字符。禁冒号
-/// （scope 定界符 `personal:<user>` 的注入面）、空格/控制字符、大写、
-/// 非 ASCII、点（token 白名单允许点，username 不允许——身份名与凭证
-/// 字符集刻意分离）。`personal:<user>` scope 解析与 `human:<user>`
-/// 审计消费前在此收口。
-pub(crate) fn valid_username(u: &str) -> bool {
-    let mut chars = u.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
-        _ => return false,
-    }
-    let mut len = 1usize;
-    for c in chars {
-        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
-            return false;
-        }
-        len += 1;
-        if len > 32 {
-            return false;
-        }
-    }
-    true
 }
 
 /// 单请求授权门适配壳：`for_identity` 门面签名保持 `&Lingtai`（api/ui
@@ -319,7 +295,8 @@ pub(crate) async fn login_submit(
     // 与 REST 壳同口径 trim（管道内建号/审计用 trim 后值）
     let username = f.username.trim().to_string();
     // 表单无 TTL 输入位 → 恒 0 = 永久（TTL 只做 REST/CLI 按次可选）
-    match crate::login::login_core(&st, &username, &f.password, "web", 0).await {
+    let ctx = crate::login::LoginCtx::new(st.ldap_verifier.clone(), Arc::clone(&st.lt.store));
+    match crate::login::login_core(&ctx, &username, &f.password, "web", 0).await {
         Ok((token, _created)) => {
             // 表单携带 next 且过白名单 → 登录后回跳该值（OAuth authorize
             // 回跳链）；无 next / 白名单拒 → 302 /（现状零漂移）

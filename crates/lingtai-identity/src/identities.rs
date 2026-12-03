@@ -10,6 +10,31 @@ use crate::credentials::{constant_time_eq, sha256_hex};
 /// 持该 token 即超管 "default"。
 pub const SUPER_USER: &str = "default";
 
+/// username 白名单（carried MUST）：`^[a-z0-9][a-z0-9_-]{0,31}$`
+/// ——小写字母/数字开头，可含连字符与下划线，至多 32 字符。禁冒号
+/// （scope 定界符 `personal:<user>` 的注入面）、空格/控制字符、大写、
+/// 非 ASCII、点（token 白名单允许点，username 不允许——身份名与凭证
+/// 字符集刻意分离）。`personal:<user>` scope 解析与 `human:<user>`
+/// 审计消费前在此收口。
+pub fn valid_username(u: &str) -> bool {
+    let mut chars = u.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
+        _ => return false,
+    }
+    let mut len = 1usize;
+    for c in chars {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+            return false;
+        }
+        len += 1;
+        if len > 32 {
+            return false;
+        }
+    }
+    true
+}
+
 /// token 身份表（中间件状态）：**两源**——静态表（bootstrap token）与
 /// users 表 DB 身份源。静态表恒 ≤1 行（bootstrap `[server] auth_token`
 /// → 超管 "default"；`[auth] tokens` 多用户静态表已随配置段移除而退役

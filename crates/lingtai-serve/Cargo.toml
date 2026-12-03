@@ -27,10 +27,8 @@ chrono.workspace = true
 # R-M46-3-1：error_response 的 rusqlite::Error::FromSqlConversionFailure
 # 二次探——行转换失败内芯 CoreError 的 4xx 映射（损坏 JSON 读面 400）
 rusqlite.workspace = true
-# M50 Task 3：LdapVerifier 抽象（async trait）+ ldap3 生产实现
-# （rustls 栈；feature 裁定见根 Cargo.toml 注释）
+# ingest_sched 采集适配器 trait 的 async 形态（对象安全 async 面）
 async-trait.workspace = true
-ldap3.workspace = true
 # M64：webhook 投递面 HTTP 客户端（生产消费——此前仅测试消费提级；
 # 外部端点保留系统代理 + 10s 超时，见 webhook_sched.rs）
 reqwest.workspace = true

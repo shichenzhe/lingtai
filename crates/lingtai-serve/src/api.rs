@@ -4968,7 +4968,9 @@ pub(crate) async fn audit_scope_meta_event(
 // ---- M15（spec §12.11-3）：用户账号管理端点（仅超管；R-M15-1/4/5） ----
 
 /// 审计事件五类（spec §12.11-7；payload 含目标 username，不含 token）。
-pub(crate) const USER_EVENT_CREATED: &str = "user.created";
+/// `user.created` 单点在 lingtai-identity（login 管道 JIT 建号审计同
+/// kind 单源）；其余四类常量驻本模块。
+pub(crate) use lingtai_identity::login::USER_EVENT_CREATED;
 pub(crate) const USER_EVENT_TOKEN_RESET: &str = "user.token_reset";
 pub(crate) const USER_EVENT_DISABLED: &str = "user.disabled";
 pub(crate) const USER_EVENT_ENABLED: &str = "user.enabled";
@@ -5047,28 +5049,10 @@ impl TokenDto {
     }
 }
 
-/// 建号入参校验（REST POST；UI 建号表单同口径消费）：trim + username
-/// 白名单 + "default" 保留名拒绝（bootstrap 超管的固定身份名——users 行
-/// 占用会造成审计/scope 归属歧义，M9 保留名规则在 DB 形态的延续）。
-pub(crate) fn user_create_validate(username: &str) -> Result<String, String> {
-    let username = username.trim().to_string();
-    if username.is_empty() {
-        return Err("username 不能为空".to_string());
-    }
-    if !crate::auth::valid_username(&username) {
-        return Err(format!(
-            "username {username:?} 非法：须匹配白名单 ^[a-z0-9][a-z0-9_-]{{0,31}}$\
-             （小写字母/数字开头，可含连字符与下划线，至多 32 字符）"
-        ));
-    }
-    if username == crate::auth::SUPER_USER {
-        return Err(format!(
-            "username {username:?} 是 bootstrap 超管保留名（[server] auth_token 恒映射\
-             该身份，R-M15-2）；请为账号另取用户名"
-        ));
-    }
-    Ok(username)
-}
+/// 建号入参校验（REST POST；UI 建号表单同口径消费）——单点在
+/// lingtai-identity（login 管道白名单同口径单源）：trim + username
+/// 白名单 + "default" 保留名拒绝。
+use lingtai_identity::login::user_create_validate;
 
 /// 操作者审计 actor（R-M9-5 同口径）：有身份 → `human:<user>`（token
 /// 解析为准）；无鉴权态 → `x-lingtai-actor` 头 / "human:anonymous"。

@@ -21,7 +21,6 @@ pub mod governance;
 pub mod i18n;
 pub mod ingest_sched;
 pub mod l0;
-pub mod ldap;
 pub mod login;
 pub mod oauth;
 pub mod purge;
@@ -49,6 +48,8 @@ use lingtai_core::pg::PgStore;
 use lingtai_core::sqlite::DEFAULT_DIMS;
 use lingtai_core::timeannot::TranscriptRender;
 use lingtai_core::vector::{Embedder, Reranker};
+use lingtai_identity::ldap::validate_ldap;
+pub use lingtai_identity::ldap::{self, LdapCfg};
 use lingtai_mcp::{DirectBackend, MemServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -262,54 +263,6 @@ pub struct AuthSection {
     /// 内置 OAuth AS 配置（M73 Task 1 配置面——JWT HS256 签发密钥与
     /// TTL；端点组/通道接线归后续 task，缺段 = 能力关闭零漂移）。
     pub oauth: Option<oauth::OAuthCfg>,
-}
-
-/// LDAP 认证配置（`[auth.ldap]`，M50 Task 2）：两种绑定形态二选一——
-/// 直绑（`dn_template` 带 `{login}` 占位，匿名免服务账号）或搜索
-/// （`user_base` + `user_filter`（`{login}` 占位）定位用户 DN；
-/// `service_dn`/`service_password` 为可选服务账号——双键配则同配，
-/// 单缺 `service_dn` 属孤儿键（校验⑥拒）；匿名 bind/search 形态有意
-/// 允许（校验③注记），由 [`validate_ldap`] 启动校验守）。全部键可缺省
-/// （`url` 缺省空串，由校验①拦——配了段却没给服务器地址属配置错误，
-/// 不得静默）。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LdapCfg {
-    /// LDAP 服务器地址（`ldap://host:389` 或 `ldaps://host:636`）。
-    pub url: String,
-    /// 明文端口上协商 STARTTLS（缺省 false；`ldaps://` 下配 true 属
-    /// 双重封装，校验④拒）。
-    pub starttls: bool,
-    /// 连接/搜索超时秒（缺省 5）。
-    pub timeout_secs: u64,
-    /// 直绑形态：用户 DN 模板，`{login}` 占位（如
-    /// `uid={login},ou=people,dc=example,dc=com`）。
-    pub dn_template: Option<String>,
-    /// 服务账号搜索形态：绑定用服务账号 DN（与 `service_password`
-    /// 成对——无 password 为匿名服务 bind，合法；有 password 无本键
-    /// 为孤儿键，校验⑥拒）。
-    pub service_dn: Option<String>,
-    /// 服务账号密码。
-    pub service_password: Option<String>,
-    /// 用户搜索基 DN（如 `ou=people,dc=example,dc=com`）。
-    pub user_base: Option<String>,
-    /// 用户搜索过滤器，`{login}` 占位（如 `(uid={login})`）。
-    pub user_filter: Option<String>,
-}
-
-impl Default for LdapCfg {
-    fn default() -> Self {
-        Self {
-            url: String::new(),
-            starttls: false,
-            timeout_secs: 5,
-            dn_template: None,
-            service_dn: None,
-            service_password: None,
-            user_base: None,
-            user_filter: None,
-        }
-    }
 }
 
 /// LLM 能力配置（M2 起可选；降级铁则：段缺失=能力关闭，不报错）。
@@ -1484,105 +1437,6 @@ fn warn_open_bind(auth_token: Option<&str>, bind: &str) -> bool {
         false
     };
     !host_is_loopback
-}
-
-/// LDAP 配置启动校验六条（M50 Task 2；`effective_auth_token` 校验先例
-/// ——配置错误不得静默，文案含键名与修复指引自助；`run()` 经
-/// [`effective_auth_identities`] 消费，挂同一装配面）：
-/// 1. `url` 空（缺键取缺省空串——配了 `[auth.ldap]` 段却没给服务器
-///    地址是最糟状态，不得静默当关闭处理）；
-/// 2. `dn_template` 与 service 形态键（`service_dn`/`service_password`/
-///    `user_base`/`user_filter` 任一）同配——直绑与搜索两形态二选一；
-/// 3. service 形态键在场但缺 `user_base` 或 `user_filter`（两者是搜索
-///    定位用户 DN 的必备键；service_dn/service_password 可缺省——匿名
-///    bind/search 形态有意允许，小修①，M50 Task 3）；
-/// 4. `ldaps://`（大小写不敏感，小修②）且 `starttls = true`（ldaps 连接建立时已完成 TLS
-///    封装，再发 STARTTLS 属双重封装冗余且多数服务器将拒）；
-/// 5. 绑定形态必选一（M50 Task 4 审查带下）：`dn_template`（直绑）与
-///    `service_dn` / `user_base`+`user_filter`（搜索两变体）均不在场 →
-///    拒——只配 `url` 的退化形态每次登录恒 Unreachable（无从定位用户
-///    DN），不得静默放行到运行期；
-/// 6. 孤儿 `service_password`（M50 Task 4 审查带下）：有 password 无
-///    `service_dn` → 拒——服务账号密码只与服务账号 DN 成对使用；匿名
-///    形态（`service_dn` 无 password）仍合法（对称方向不放开）。
-fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
-    if cfg.url.is_empty() {
-        return Err("[auth.ldap] url 为空：配了 [auth.ldap] 段却未给服务器地址\
-             （缺键取缺省空串）——请配置 ldap://host:389 或 \
-             ldaps://host:636 后重启"
-            .into());
-    }
-    let service_keys = [
-        ("service_dn", cfg.service_dn.is_some()),
-        ("service_password", cfg.service_password.is_some()),
-        ("user_base", cfg.user_base.is_some()),
-        ("user_filter", cfg.user_filter.is_some()),
-    ];
-    let service_form = service_keys.iter().any(|(_, present)| *present);
-    if cfg.dn_template.is_some() && service_form {
-        return Err("[auth.ldap] dn_template 与 service 搜索形态键\
-             （service_dn/service_password/user_base/user_filter）同配：\
-             直绑与搜索两形态二选一——直绑只留 dn_template，搜索则删除\
-             dn_template 并配齐 user_base/user_filter（service_dn/\
-             service_password 为可选服务账号，配则两键同配）；请修正后重启"
-            .into());
-    }
-    if service_form {
-        let missing: Vec<&str> = service_keys
-            .iter()
-            .filter(|(key, present)| !present && (*key == "user_base" || *key == "user_filter"))
-            .map(|(key, _)| *key)
-            .collect();
-        if !missing.is_empty() {
-            // 小修①（M50 Task 3 审查带下）：只强制 user_base/user_filter
-            // （搜索定位用户 DN 的必备键）；service_dn/service_password
-            // 可缺省——匿名搜索形态有意允许（user_base + filter 无
-            // service_dn 可跑匿名 search、service_dn 无 password 可匿名
-            // 服务 bind，两键配则同配）。文案不再称 service 四键
-            // 「同进同出/缺一不可」。
-            return Err(format!(
-                "[auth.ldap] service 搜索形态缺 {missing:?}：\
-                 user_base 与 user_filter 是搜索定位用户 DN 的必备键，\
-                 两者不可缺；service_dn/service_password 可缺省（匿名\
-                 bind/search 形态，两键需同配为服务账号）；请补齐后重启"
-            ));
-        }
-    }
-    if cfg.url.to_ascii_lowercase().starts_with("ldaps://") && cfg.starttls {
-        // 小修②（M50 Task 3 审查带下）：scheme 判断大小写不敏感——
-        // RFC 3986 scheme 大小写不敏感，`LDAPS://` 此前逃逸本条校验
-        //（ldap3/url 解析侧 scheme 归一小写，校验侧同口径）
-        return Err(
-            "[auth.ldap] url 为 ldaps:// 且 starttls = true：ldaps 在连接\
-             建立时已完成 TLS 封装，再发 STARTTLS 属双重封装冗余（多数\
-             服务器将拒）。两选一：ldaps:// 配 starttls = false，或 \
-             ldap:// 配 starttls = true；请修正后重启"
-                .into(),
-        );
-    }
-    // 规则⑤（M50 Task 4 审查带下）：绑定形态必选一——直绑（dn_template）
-    // 或搜索（service_dn，或匿名 user_base+user_filter）至少一者在场。
-    // 只配 url 的形态无从定位用户 DN（每次登录恒 Unreachable），属
-    // 「配了段却等于没配」的最糟状态，启动即拒（规则①同族）。
-    let search_form_ready =
-        cfg.service_dn.is_some() || (cfg.user_base.is_some() && cfg.user_filter.is_some());
-    if cfg.dn_template.is_none() && !search_form_ready {
-        return Err("[auth.ldap] 未配置任何绑定形态：dn_template（直绑）或 \
-             user_base+user_filter（搜索；service_dn/service_password 为\
-             可选服务账号）至少配一者——只配 url 无从定位用户 DN，每次\
-             登录都将 Unreachable；请补齐后重启"
-            .into());
-    }
-    // 规则⑥（M50 Task 4 审查带下）：孤儿 service_password——密码只与
-    // 服务账号 DN 成对使用；匿名形态 = service_dn 无 password（合法，
-    // 规则③注记），反向（有 password 无 service_dn）是配置残迹，拒。
-    if cfg.service_password.is_some() && cfg.service_dn.is_none() {
-        return Err("[auth.ldap] service_password 无 service_dn（孤儿键）：服务\
-             账号密码只与服务账号 DN 成对使用——匿名搜索形态请删除\
-             service_password，配服务账号则补 service_dn；请修正后重启"
-            .into());
-    }
-    Ok(())
 }
 
 /// `[auth]` 段收窄后的启动报错（M15 R-M15-3 路径保持）：段出现而无

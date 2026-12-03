@@ -1,20 +1,20 @@
-//! LDAP 验证抽象层（M50 Task 3）：[`LdapVerifier`] 单一验证面——
-//! `verify(username, password) -> Result<(), LdapError>`，Task 4 认证
-//! 管道消费（登录路径 users 表之外的旁路身份源，经 AppState 的
-//! `ldap_verifier` 字段注入）。
+//! LDAP 验证抽象层：[`LdapVerifier`] 单一验证面——
+//! `verify(username, password) -> Result<(), LdapError>`，登录管道
+//! 消费（users 表之外的旁路身份源，经装配槽注入）。
 //!
 //! - 生产实现 [`Ldap3Verifier`]：ldap3（rustls 栈）直绑/服务账号搜索
-//!   两形态，形态互斥由 [`crate::validate_ldap`] 启动校验守（构造期
+//!   两形态，形态互斥由 [`validate_ldap`] 启动校验守（构造期
 //!   再校验一次，防绕过启动装配直接构造）；真 LDAP 服务器行为用例归
-//!   Task 9 容器矩阵，本模块测试只锚构造期校验、错误映射与 Mock 行为；
-//! - 测试实现 [`MockVerifier`]：记录调用 + 可编程结果序列，Task 4 起
-//!   注入 AppState 做认证管道单测。
+//!   容器集成锁（serve tests/ldap_real.rs），本模块测试只锚构造期校验、
+//!   错误映射与 Mock 行为；
+//! - 测试实现 [`MockVerifier`]：记录调用 + 可编程结果序列，登录管道
+//!   单测经装配槽注入。
 //!
-//! 密码三不进铁则（M50）：不进日志、不进 argv、不进错误消息——
+//! 密码三不进铁则：不进日志、不进 argv、不进错误消息——
 //! [`LdapError::Unreachable`] 的 String 只含连接层错误（ldap3 的
 //! `LdapError` Display 不含呈递凭证；bind 凭证走协议报文，不进错误
 //! 路径），本模块零 tracing 调用、本层代码不 panic（`{login}` 注入由
-//! Task 4 管道序的白名单守，本层 `replace` 天然不 panic）。
+//! 管道序的白名单守，本层 `replace` 天然不 panic）。
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -22,13 +22,155 @@ use std::time::Duration;
 
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 
-use crate::LdapCfg;
+/// LDAP 认证配置（`[auth.ldap]`）：两种绑定形态二选一——
+/// 直绑（`dn_template` 带 `{login}` 占位，匿名免服务账号）或搜索
+/// （`user_base` + `user_filter`（`{login}` 占位）定位用户 DN；
+/// `service_dn`/`service_password` 为可选服务账号——双键配则同配，
+/// 单缺 `service_dn` 属孤儿键（校验⑥拒）；匿名 bind/search 形态有意
+/// 允许（校验③注记），由 [`validate_ldap`] 启动校验守）。全部键可缺省
+/// （`url` 缺省空串，由校验①拦——配了段却没给服务器地址属配置错误，
+/// 不得静默）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LdapCfg {
+    /// LDAP 服务器地址（`ldap://host:389` 或 `ldaps://host:636`）。
+    pub url: String,
+    /// 明文端口上协商 STARTTLS（缺省 false；`ldaps://` 下配 true 属
+    /// 双重封装，校验④拒）。
+    pub starttls: bool,
+    /// 连接/搜索超时秒（缺省 5）。
+    pub timeout_secs: u64,
+    /// 直绑形态：用户 DN 模板，`{login}` 占位（如
+    /// `uid={login},ou=people,dc=example,dc=com`）。
+    pub dn_template: Option<String>,
+    /// 服务账号搜索形态：绑定用服务账号 DN（与 `service_password`
+    /// 成对——无 password 为匿名服务 bind，合法；有 password 无本键
+    /// 为孤儿键，校验⑥拒）。
+    pub service_dn: Option<String>,
+    /// 服务账号密码。
+    pub service_password: Option<String>,
+    /// 用户搜索基 DN（如 `ou=people,dc=example,dc=com`）。
+    pub user_base: Option<String>,
+    /// 用户搜索过滤器，`{login}` 占位（如 `(uid={login})`）。
+    pub user_filter: Option<String>,
+}
+
+impl Default for LdapCfg {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            starttls: false,
+            timeout_secs: 5,
+            dn_template: None,
+            service_dn: None,
+            service_password: None,
+            user_base: None,
+            user_filter: None,
+        }
+    }
+}
+
+/// LDAP 配置启动校验六条（配置错误不得静默——文案含键名与修复指引
+/// 自助；serve 启动装配消费）：
+/// 1. `url` 空（缺键取缺省空串——配了 `[auth.ldap]` 段却没给服务器
+///    地址是最糟状态，不得静默当关闭处理）；
+/// 2. `dn_template` 与 service 形态键（`service_dn`/`service_password`/
+///    `user_base`/`user_filter` 任一）同配——直绑与搜索两形态二选一；
+/// 3. service 形态键在场但缺 `user_base` 或 `user_filter`（两者是搜索
+///    定位用户 DN 的必备键；service_dn/service_password 可缺省——匿名
+///    bind/search 形态有意允许，见函数体注记）；
+/// 4. `ldaps://`（大小写不敏感）且 `starttls = true`（ldaps 连接建立时已完成 TLS
+///    封装，再发 STARTTLS 属双重封装冗余且多数服务器将拒）；
+/// 5. 绑定形态必选一：`dn_template`（直绑）与
+///    `service_dn` / `user_base`+`user_filter`（搜索两变体）均不在场 →
+///    拒——只配 `url` 的退化形态每次登录恒 Unreachable（无从定位用户
+///    DN），不得静默放行到运行期；
+/// 6. 孤儿 `service_password`：有 password 无
+///    `service_dn` → 拒——服务账号密码只与服务账号 DN 成对使用；匿名
+///    形态（`service_dn` 无 password）仍合法（对称方向不放开）。
+pub fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
+    if cfg.url.is_empty() {
+        return Err("[auth.ldap] url 为空：配了 [auth.ldap] 段却未给服务器地址\
+             （缺键取缺省空串）——请配置 ldap://host:389 或 \
+             ldaps://host:636 后重启"
+            .into());
+    }
+    let service_keys = [
+        ("service_dn", cfg.service_dn.is_some()),
+        ("service_password", cfg.service_password.is_some()),
+        ("user_base", cfg.user_base.is_some()),
+        ("user_filter", cfg.user_filter.is_some()),
+    ];
+    let service_form = service_keys.iter().any(|(_, present)| *present);
+    if cfg.dn_template.is_some() && service_form {
+        return Err("[auth.ldap] dn_template 与 service 搜索形态键\
+             （service_dn/service_password/user_base/user_filter）同配：\
+             直绑与搜索两形态二选一——直绑只留 dn_template，搜索则删除\
+             dn_template 并配齐 user_base/user_filter（service_dn/\
+             service_password 为可选服务账号，配则两键同配）；请修正后重启"
+            .into());
+    }
+    if service_form {
+        let missing: Vec<&str> = service_keys
+            .iter()
+            .filter(|(key, present)| !present && (*key == "user_base" || *key == "user_filter"))
+            .map(|(key, _)| *key)
+            .collect();
+        if !missing.is_empty() {
+            // 只强制 user_base/user_filter（搜索定位用户 DN 的必备键）；
+            // service_dn/service_password 可缺省——匿名搜索形态有意
+            // 允许（user_base + filter 无 service_dn 可跑匿名 search、
+            // service_dn 无 password 可匿名服务 bind，两键配则同配）。
+            return Err(format!(
+                "[auth.ldap] service 搜索形态缺 {missing:?}：\
+                 user_base 与 user_filter 是搜索定位用户 DN 的必备键，\
+                 两者不可缺；service_dn/service_password 可缺省（匿名\
+                 bind/search 形态，两键需同配为服务账号）；请补齐后重启"
+            ));
+        }
+    }
+    if cfg.url.to_ascii_lowercase().starts_with("ldaps://") && cfg.starttls {
+        // scheme 判断大小写不敏感——RFC 3986 scheme 大小写不敏感
+        //（ldap3/url 解析侧 scheme 归一小写；校验侧同口径，大写
+        // 形态同拦）
+        return Err(
+            "[auth.ldap] url 为 ldaps:// 且 starttls = true：ldaps 在连接\
+             建立时已完成 TLS 封装，再发 STARTTLS 属双重封装冗余（多数\
+             服务器将拒）。两选一：ldaps:// 配 starttls = false，或 \
+             ldap:// 配 starttls = true；请修正后重启"
+                .into(),
+        );
+    }
+    // 规则⑤：绑定形态必选一——直绑（dn_template）
+    // 或搜索（service_dn，或匿名 user_base+user_filter）至少一者在场。
+    // 只配 url 的形态无从定位用户 DN（每次登录恒 Unreachable），属
+    // 「配了段却等于没配」的最糟状态，启动即拒（规则①同族）。
+    let search_form_ready =
+        cfg.service_dn.is_some() || (cfg.user_base.is_some() && cfg.user_filter.is_some());
+    if cfg.dn_template.is_none() && !search_form_ready {
+        return Err("[auth.ldap] 未配置任何绑定形态：dn_template（直绑）或 \
+             user_base+user_filter（搜索；service_dn/service_password 为\
+             可选服务账号）至少配一者——只配 url 无从定位用户 DN，每次\
+             登录都将 Unreachable；请补齐后重启"
+            .into());
+    }
+    // 规则⑥：孤儿 service_password——密码只与
+    // 服务账号 DN 成对使用；匿名形态 = service_dn 无 password（合法，
+    // 规则③注记），反向（有 password 无 service_dn）是配置残迹，拒。
+    if cfg.service_password.is_some() && cfg.service_dn.is_none() {
+        return Err("[auth.ldap] service_password 无 service_dn（孤儿键）：服务\
+             账号密码只与服务账号 DN 成对使用——匿名搜索形态请删除\
+             service_password，配服务账号则补 service_dn；请修正后重启"
+            .into());
+    }
+    Ok(())
+}
 
 /// RFC 4511 结果码：invalidCredentials（凭证错——用户可感知，换
 /// 用户名/密码重试）。
 const LDAP_INVALID_CREDENTIALS: u32 = 49;
 
-/// LDAP 验证错误（M50 Task 3）：两态穷尽——凭证错与不可达（服务端
+/// LDAP 验证错误：两态穷尽——凭证错与不可达（服务端
 /// 问题，管理员看 [`LdapError::Unreachable`] 内文定位）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LdapError {
@@ -41,8 +183,8 @@ pub enum LdapError {
     Unreachable(String),
 }
 
-/// LDAP 验证面（M50 Task 3）：`Ok(())` = 凭证有效。实现方保证不
-/// panic（`username` 已过 Task 4 管道白名单；本 trait 是防线内侧的
+/// LDAP 验证面：`Ok(())` = 凭证有效。实现方保证不
+/// panic（`username` 已过登录管道白名单；本 trait 是防线内侧的
 /// 唯一 LDAP 出口）。
 #[async_trait::async_trait]
 pub trait LdapVerifier: Send + Sync {
@@ -62,7 +204,7 @@ pub struct Ldap3Verifier {
     dn_template: Option<String>,
     /// 搜索形态：服务账号 DN 与密码——**双 `Some` 才做服务 bind**，
     /// 任一缺省即匿名 search（有意允许的形态，裁定见
-    /// [`crate::validate_ldap`] 第③条）。
+    /// [`validate_ldap`] 第③条）。
     service_dn: Option<String>,
     service_password: Option<String>,
     user_base: String,
@@ -92,12 +234,12 @@ impl std::fmt::Debug for Ldap3Verifier {
 
 impl Ldap3Verifier {
     /// 由 [`LdapCfg`] 构造（`run()` 装配面在启动校验后调用）：
-    /// 构造期复跑 [`crate::validate_ldap`] 六条——未过校验的配置
+    /// 构造期复跑 [`validate_ldap`] 六条——未过校验的配置
     /// 返回 `Err`（与启动报错同源同文案；防绕过启动装配直接构造的
     /// 编程错误）。`timeout_secs` 钳 ≥1（0 秒 = 恒超时的坏配置，
     /// `[ingest] interval_secs` 先例——消费点钳制不报错）。
     pub fn new(cfg: &LdapCfg) -> anyhow::Result<Self> {
-        crate::validate_ldap(cfg).map_err(anyhow::Error::msg)?;
+        validate_ldap(cfg).map_err(anyhow::Error::msg)?;
         Ok(Self {
             url: cfg.url.clone(),
             starttls: cfg.starttls,
@@ -199,10 +341,10 @@ fn bind_outcome(res: ldap3::LdapResult) -> Result<(), LdapError> {
     }
 }
 
-/// 测试 Mock（M50 Task 3；Task 4 起认证管道单测经 AppState 注入）：
-/// 记录每次 `verify` 的 `(username, password)` 快照 + 可编程结果序列
-/// （[`MockVerifier::script`] 压入按 FIFO 弹出，耗尽后恒 `Ok(())`——
-/// 「默认放行」便于多用例只编排个别失败）。
+/// 测试 Mock：记录每次 `verify` 的 `(username, password)` 快照 +
+/// 可编程结果序列（[`MockVerifier::script`] 压入按 FIFO 弹出；耗尽后
+/// 恒 `Ok(())`——「默认放行」便于多用例只编排个别失败）；登录管道
+/// 单测经装配槽注入。
 #[derive(Default)]
 pub struct MockVerifier {
     /// 调用记录（呈递凭证快照——测试断言面，不外泄）。
@@ -300,16 +442,15 @@ mod tests {
         );
     }
 
-    /// trait object 形态可用（AppState 挂的是 `Arc<dyn LdapVerifier>`，
-    /// Task 4 注入口子）。
+    /// trait object 形态可用（装配槽类型是 `Arc<dyn LdapVerifier>`）。
     #[tokio::test]
     async fn mock_verifier_usable_as_trait_object() {
         let v: Arc<dyn LdapVerifier> = Arc::new(MockVerifier::new());
         assert!(v.verify("u", "p").await.is_ok());
     }
 
-    /// `Ldap3Verifier::new` 构造期校验：①至④未过各一例返回 Err（⑤⑥见 lib.rs 用例）（与
-    /// [`crate::validate_ldap`] 同源——绕过启动装配直接构造是编程错误）。
+    /// `Ldap3Verifier::new` 构造期校验：①至④未过各一例返回 Err（⑤⑥见 serve 启动校验测试用例）（与
+    /// [`validate_ldap`] 同源——绕过启动装配直接构造是编程错误）。
     #[test]
     fn ldap3_verifier_new_rejects_unvalidated_configs() {
         // ① url 空
@@ -409,8 +550,8 @@ mod tests {
         assert!(msg.contains("51"), "内文含结果码：{msg}");
     }
 
-    /// 真连接错误路径（无服务器——非 Task 9 容器矩阵，只锚编排不
-    /// panic、错误两态、内文无密码）：不可达端口 → Unreachable。
+    /// 真连接错误路径（无服务器——容器真跑行为归集成锁；此处只锚
+    /// 编排不 panic、错误两态、内文无密码）：不可达端口 → Unreachable。
     #[tokio::test]
     async fn verify_unreachable_server_maps_to_unreachable_without_credentials() {
         let v = Ldap3Verifier::new(&LdapCfg {
