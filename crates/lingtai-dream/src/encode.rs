@@ -129,7 +129,7 @@ pub const WATERMARK_KEY: &str = "encode_watermark";
 
 /// 共享层原语已迁 [`crate::common`]；此处 re-export 保持
 /// `lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars}` 跨 crate 路径
-/// 兼容（serve api.rs/l0.rs/login.rs 三处消费零改）。
+/// 兼容（serve api 模块/session_summary.rs/login.rs 三处消费零改）。
 pub use crate::common::{DEFAULT_OWNER, truncate_chars};
 
 /// dream_state 表中的编码级行水位键（M18 起按 owner 命名空间，R-M18-4）：

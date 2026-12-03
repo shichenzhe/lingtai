@@ -31,7 +31,7 @@ use lingtai_core::backend::{PurgeCounts, PurgeScope};
 use crate::AppState;
 
 /// per-user 分层抹除编排（DB purge → tantivy 索引清理 → 返回计数）。
-/// 响应面（200 + counts JSON）与权限门在 api.rs 的路由处理器；tombstone
+/// 响应面（200 + counts JSON）与权限门在 api/users.rs 的路由处理器；tombstone
 /// 由 core 事务末承担（operator 原样入 actor），serve 层不重复落。
 pub(crate) async fn purge_and_reindex(
     st: &Arc<AppState>,
