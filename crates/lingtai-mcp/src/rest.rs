@@ -4,21 +4,21 @@
 //! （`base` 是 serve 根地址）。错误约定：`get` 的 404 → `Ok(None)`；
 //! 其余非 2xx（含 5xx）→ `Err`，消息携带上游状态码与响应体。
 //!
-//! M41（R-M41-1）例外分叉——**mem_source 聚合内的单指针回溯**：基础设施
+//! M41（R-M41-1）例外分叉——**source_view 聚合内的单指针回溯**：基础设施
 //! 失败（传输错 / 5xx / 解码漂移）折 [`SourceEntry`] 的 kind=error entry
 //! 按指针隔离（一条坏指针不炸整聚合，聚合整体成功；分类见
 //! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（M34 doctrine：
 //! 显式呈错优于静默折叠，不吞越权信号）、404 仍 missing entry。聚合外
-//! 通道（get/search/add/capture 与 mem_source 的持有记忆行本体获取）
+//! 通道（get/search/add/capture 与 source_view 的持有记忆行本体获取）
 //! 错误约定不变。
 //!
 //! M8-T2 起：`auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
 //! 统一收口）随每次调用注入。
 //!
-//! M31 起（spec §A4-2）：`source`（mem_source）——GET `/api/memories/{id}`
+//! M31 起（spec §A4-2）：`source`（source_view）——GET `/api/memories/{id}`
 //! 取行后逐 `lt:t:` 指针 GET `/api/transcripts/{urlencoded 指针}?owner=`
 //! （T2 端点）聚合回溯响应。M34 起扩 `lt:e:` 簇指针：GET
-//! `/api/memories/{id}`（既有 mem_get 通道——serve 侧按 id get 无 status
+//! `/api/memories/{id}`（既有 memory_get 通道——serve 侧按 id get 无 status
 //! 滤，archived 原件放行）取关联记忆行聚合概要。M44 起（R-M44-8）记忆
 //! 指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→个人库原件 / L2
 //! 泛化件→项目库原件），同一 GET 通道回表。
@@ -196,7 +196,7 @@ async fn read_err(r: reqwest::Response) -> (StatusCode, String) {
     (status, body)
 }
 
-/// （M41，R-M41-1）mem_source 聚合内**单指针回溯**失败的二分：
+/// （M41，R-M41-1）source_view 聚合内**单指针回溯**失败的二分：
 ///
 /// - [`Infra`](PointerFailure::Infra)：回溯基础设施失败（传输错 / 5xx /
 ///   解码漂移）——聚合循环折 kind=error entry 按指针隔离，一条坏指针
@@ -417,7 +417,7 @@ impl RestBackend {
     }
 
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
-    /// M41 毒指针隔离）mem_source 聚合：记忆行（既有 mem_get 通道）→
+    /// M41 毒指针隔离）source_view 聚合：记忆行（既有 memory_get 通道）→
     /// 逐指针分径——`lt:t:` 走 [`Self::trace_pointer`]（scope 反解 owner：
     /// `personal:<owner>`——team 等非个人 scope 无 owner，不出回溯 HTTP，
     /// 指针标 missing + R-M31-5 文案）；记忆指针族（`lt:e:`/`lt:promote:`/
@@ -608,7 +608,7 @@ impl MemoryBackend for RestBackend {
     ) -> Result<MemorySearchResponse> {
         // M47 T3：graph_hits 由 serve 端算（配置在服务端），本面纯中继
         // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
-        // 无锚/无匹配）解码为空集，mem_search wire 同态缺席。空 → None
+        // 无锚/无匹配）解码为空集，memory_search wire 同态缺席。空 → None
         // （review Med）：实例键缺席与 outputSchema 非 required 声明一致。
         // M91 T4：transcript_hits 同款中继（serve 已渲染——snippet 直通
         // 不重渲染；空集 → 键缺席）。
@@ -882,7 +882,7 @@ impl MemoryBackend for RestBackend {
     }
 
     async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {
-        // 记忆行经既有 mem_get 通道（404 → None 契约复用）
+        // 记忆行经既有 memory_get 通道（404 → None 契约复用）
         match self.get(id).await? {
             Some(mem) => self.source_of(&mem).await.map(Some),
             None => Ok(None),

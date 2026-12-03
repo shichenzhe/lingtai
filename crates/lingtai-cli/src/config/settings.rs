@@ -61,7 +61,7 @@ pub struct ClientSettings {
     /// `lingtai watch` 同步的 scope
     #[serde(default = "default_watch_scope")]
     pub watch_scope: String,
-    /// MCP 缺省落点的用户段（M41）：`lingtai local` 网关的 mem_add 无
+    /// MCP 缺省落点的用户段（M41）：`lingtai local` 网关的 memory_add 无
     /// scope 时落 `personal:<default_user>`——与上游 serve `[dream]
     /// default_user` 的 encode 落点对齐（R-M18-4 owner 链；上游配置过非
     /// "default" 值时本键同值声明，缺省写点即一致）。缺省 "default" →

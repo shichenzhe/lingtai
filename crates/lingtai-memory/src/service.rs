@@ -375,7 +375,7 @@ impl<'a> MemoryService<'a> {
 
     /// 事件门面（`run_id` 注入单点）：run 上下文在位时向对象 payload 注
     /// `run_id` additive 键（已含显式键不覆盖）；非对象 payload 直通。
-    /// 用户触发面（login/ingest/retention/webhook/mem_feedback）不经本方法。
+    /// 用户触发面（login/ingest/retention/webhook/memory_feedback）不经本方法。
     pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
         let mut ev = ev;
         if let Some(run_id) = self.dream_run_context() {

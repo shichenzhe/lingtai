@@ -3107,7 +3107,7 @@ pub struct SearchHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<HitExplain>,
     /// 溯源指针列表（结论级引用）：命中记忆 `memories.sources`
-    /// 的直投——消费方免二次 `mem_source`/逐 id get。空 = 行无指针或
+    /// 的直投——消费方免二次 `source_view`/逐 id get。空 = 行无指针或
     /// 回填降级（键不出现，wire additive 零漂移）。REST/MCP 消费面仍回
     /// MemoryDto（sources 早在），本字段服务直接消费 SearchHit 的面。
     /// 两回填点（门面 [`crate::Lingtai`] 检索路收口）：融合路组装自候选

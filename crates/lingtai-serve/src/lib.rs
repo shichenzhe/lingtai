@@ -1861,7 +1861,7 @@ fn dream_default_scope(cfg: &ServeConfig) -> String {
 
 /// serve 侧 direct 面操作者身份（M41，Task 3）：`[dream] default_user`——
 /// `run()` 组装 `AppState` 时注入 `DirectBackend.owner`（直连 `/mcp` 的
-/// mem_capture transcript owner 位；actor 位不动恒 "agent"）。与
+/// session_capture transcript owner 位；actor 位不动恒 "agent"）。与
 /// [`dream_default_scope`] **同键同源**（单真相：缺省写点
 /// `personal:<default_user>` 与 transcript 采集 owner `<default_user>` 必属
 /// 同一操作者——配置声明式 trusted-operator，单用户便利不破）；缺省
@@ -2073,7 +2073,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // 实体图谱查询面（M47 T3，spec 2026-11-24）：`[dream.entity_graph]`
     // 的消费侧注入（enabled 门 + hops——与产图侧 T2 同键同源，钳后
     // 形态经 [`DreamCfg::entity_graph_hops`]）。REST `/api/search` 与
-    // MCP mem_search 两面同读门面槽 [`Lingtai::set_entity_graph_query`]
+    // MCP memory_search 两面同读门面槽 [`Lingtai::set_entity_graph_query`]
     // （配置单点，不各自持副本）；缺省关 = graph_hits 键恒不出现
     // （两 wire 零漂移）。
     lt.set_entity_graph_query(
@@ -2090,7 +2090,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
     // M14（spec §12.10-4）：Rewrite 软失效联动开关注入 core 门面——capture
-    // 两面（REST /api/capture 与 MCP mem_capture 直连）同经
+    // 两面（REST /api/capture 与 MCP session_capture 直连）同经
     // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
     lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
     if !cfg.dream.invalidate_on_rewrite {
@@ -2119,7 +2119,7 @@ pub async fn run(mut cfg: ServeConfig) -> anyhow::Result<()> {
     // ——直连 /mcp 与 REST /api/memories 回填同源，与 encode 落点对齐；
     // 缺省 "default" → personal:default 现状零漂移）
     let default_scope = dream_default_scope(&cfg);
-    // M41（Task 3）：direct 面操作者身份——mem_capture 的 transcript
+    // M41（Task 3）：direct 面操作者身份——session_capture 的 transcript
     // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
     // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
     // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
@@ -2464,7 +2464,7 @@ mod tests {
     fn dream_owner_follows_dream_default_user() {
         // 缺省形态锁
         assert_eq!(dream_owner(&ServeConfig::default()), "default");
-        // default_user="accept" 部署：direct 面 mem_capture 的 owner 位
+        // default_user="accept" 部署：direct 面 session_capture 的 owner 位
         let cfg = parse_cfg("[dream]\ndefault_user = \"accept\"\n");
         assert_eq!(dream_owner(&cfg), "accept");
     }

@@ -32,7 +32,7 @@ pub struct GraphService {
     /// 接线同键）：`(enabled, hops)`。缺省 `(false, 1)` = graph_hits 恒空
     /// （REST/MCP wire 键不出现，零漂移）；serve 启动经
     /// [`Self::set_entity_graph_query`] 注入，REST `/api/search` 与 MCP
-    /// mem_search 两面同读本槽（配置单点，不各自持配置副本）。hops
+    /// memory_search 两面同读本槽（配置单点，不各自持配置副本）。hops
     /// 消费时钳 `1..=2`（0 → 1、>2 → 2——`ensure_edge_hops` / serve
     /// `DreamCfg::entity_graph_hops` 同口径）。
     entity_graph: RwLock<(bool, u32)>,
@@ -162,7 +162,7 @@ impl GraphService {
     }
 
     /// 实体图谱 hops 读数（钳后形态）：消费面缺省跳数值——
-    /// REST `/api/search` 与 MCP mem_search 传本值进
+    /// REST `/api/search` 与 MCP memory_search 传本值进
     /// [`Self::search_graph_hits`]（显式 hops 入参留给 eval/测试臂扫参）。
     pub fn entity_graph_hops(&self) -> u32 {
         self.entity_graph.read().unwrap().1.clamp(1, 2)

@@ -91,7 +91,7 @@ pub struct ExplainOutcome {
 /// （`{会话键}-wNNN`）；`at` = 事件时间（`TranscriptRecord.at`，R-M91-6）；
 /// `snippet` = content 前 200 字符（`TranscriptSummary.excerpt` 同口径）；
 /// `score` = 通道内 RRF 融合分。
-/// REST `/api/search` additive 键 `transcript_hits` 与 MCP mem_search 包络
+/// REST `/api/search` additive 键 `transcript_hits` 与 MCP memory_search 包络
 /// 的渲染源（T4 消费；serialize 供 wire 投影）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TranscriptHit {
@@ -584,7 +584,7 @@ impl SearchEngine {
     /// - 无 `lt:t:` 指针 → `Ok(None)`；
     /// - scope 反解不出 owner（team 等非个人 scope，[`owner_of_scope`]）
     ///   → `Ok(None)` 不回表（R-M31-5 回溯递延口径在检索面的等价物
-    ///   ——与 eval qa-context-date / mem_source 同款）；
+    ///   ——与 eval qa-context-date / source_view 同款）；
     /// - Exact / Changed 都取**在场行的 `at`**（changed = 重捕获后的最新
     ///   行，事件时间随在场行走；pointer_hash 只对照原文不对照时间）；
     /// - Missing（含残形指针）→ `Ok(None)`；
@@ -1377,7 +1377,7 @@ impl SearchEngine {
             });
         }
         // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
-        // MCP mem_search / UI 均经 hybrid_search，回写只此一处；失败仅
+        // MCP memory_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
         self.touch_hits_async(&hits);
         hits
@@ -1523,7 +1523,7 @@ impl SearchEngine {
     }
 
     /// 纯 BM25 降级路的 `SearchHit.sources` 回填单点（M86 A2）：按命中 id
-    /// 批取底账行回带溯源指针（消费方免二次 `mem_source`）。融合路不走
+    /// 批取底账行回带溯源指针（消费方免二次 `source_view`）。融合路不走
     /// 本口——组装点候选元数据已在场（by_id，零额外查询）。批取失败仅
     /// warn 留空：sources 是可用性增益件非正确性路径（命中集本身不受
     /// 影响，与 rerank 失败保序同款铁则）。

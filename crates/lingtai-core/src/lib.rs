@@ -88,7 +88,7 @@ pub struct Lingtai {
     /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
-    /// （REST `/api/capture` 与 MCP `mem_capture` 直连）同经
+    /// （REST `/api/capture` 与 MCP `session_capture` 直连）同经
     /// [`Lingtai::capture_transcript`] 消费——false = Rewrite 只判定不联动。
     invalidate_on_rewrite: std::sync::atomic::AtomicBool,
     /// 图谱域服务（查询后端/边镜像/实体图谱参数三槽 + 消费面方法族
@@ -373,7 +373,7 @@ impl Lingtai {
 
     /// 事件门面（`run_id` 注入单点）：run 上下文在位时向对象 payload 注
     /// `run_id` additive 键（已含显式键不覆盖）；非对象 payload 直通。
-    /// 用户触发面（login/ingest/retention/webhook/mem_feedback）不经本方法。
+    /// 用户触发面（login/ingest/retention/webhook/memory_feedback）不经本方法。
     pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
         self.mem_svc().append_event(ev).await
     }
@@ -420,7 +420,7 @@ impl Lingtai {
     /// **不含 Rewrite 判定与开关**：三态由
     /// [`crate::backend::StoreBackend::upsert_transcript_tristate_timed`] 返回，
     /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture /
-    /// MCP mem_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
+    /// MCP session_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
     ///
     /// **M18（spec §12.14）：失效目标按 owner 归属过滤**——具名 owner
     /// （如 alice/bob）只失效本人 `personal:<owner>` 库**及其项目子树**
@@ -445,7 +445,7 @@ impl Lingtai {
     /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate_timed`]）
     /// 加 Rewrite 软失效联动（开关开时
     /// [`Self::invalidate_transcript_memories`]）。REST `/api/capture` 与
-    /// MCP `mem_capture`（DirectBackend 直连）同经此方法，两面行为一致
+    /// MCP `session_capture`（DirectBackend 直连）同经此方法，两面行为一致
     /// （RestBackend 走 REST 自然继承）。
     ///
     /// - Unchanged / Growth：如实判定但**无副作用**（增长语义交给 merge
@@ -2013,7 +2013,7 @@ mod hybrid_tests {
     /// A2（M86 T6）：检索命中带回 sources 溯源指针——纯 BM25 降级路
     /// （embedder 缺席 = 缺省零注入形态，最常见部署面）：播种带双指针行，
     /// hybrid_search 命中后 `hit.sources` 逐指针回带（消费方免二次
-    /// `mem_source`）。
+    /// `source_view`）。
     #[tokio::test]
     async fn search_hit_sources_pure_bm25_path() {
         let dir = tempfile::tempdir().unwrap();

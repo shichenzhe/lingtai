@@ -267,7 +267,7 @@ pub enum ProposalKind {
     Deprecate,
 }
 
-/// 提案内容字段（mem_edit PATCH 式四字段；全 Option，至少一项由
+/// 提案内容字段（memory_edit PATCH 式四字段；全 Option，至少一项由
 /// store 层 `is_empty` 校验拒全空）。
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ProposalPatch {
