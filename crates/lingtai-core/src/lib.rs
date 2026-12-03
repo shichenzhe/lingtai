@@ -7247,9 +7247,40 @@ mod hybrid_tests {
             crate::backend::StoreBackend::backend_name(self.inner.as_ref())
         }
         // M16：trait 扩口（编译期强制补齐）——转发即可（inner 为 sqlite，
-        // 恒 false；bm25_search 用默认 Ok(None)，本 mock 无 BM25 注入面）
+        // 恒 false；BM25 两法转发 sqlite 的 Ok(None) 覆盖，本 mock 无 BM25
+        // 注入面——批 11 起零缺省实现，语义经 inner 显式覆盖承担）
         fn bm25_native(&self) -> bool {
             crate::backend::StoreBackend::bm25_native(self.inner.as_ref())
+        }
+        // 批 11（spec §5.2）：原 trait 缺省（None / Ok(None)）收编为显式
+        // 转发——inner 为 sqlite，语义逐字节同。
+        async fn transcript_bm25_native(
+            &self,
+            q: &str,
+            owner: &str,
+            limit: usize,
+        ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+            crate::backend::StoreBackend::transcript_bm25_native(
+                self.inner.as_ref(),
+                q,
+                owner,
+                limit,
+            )
+            .await
+        }
+        async fn bm25_search(
+            &self,
+            query_tokens: &[String],
+            filter: &crate::backend::MemFilter,
+            cap: usize,
+        ) -> anyhow::Result<Option<Vec<crate::backend::SearchHit>>> {
+            crate::backend::StoreBackend::bm25_search(
+                self.inner.as_ref(),
+                query_tokens,
+                filter,
+                cap,
+            )
+            .await
         }
         async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
             anyhow::bail!("touch boom (injected failure)")

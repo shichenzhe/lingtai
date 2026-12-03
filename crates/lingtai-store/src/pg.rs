@@ -18033,12 +18033,13 @@ mod dual_tests {
         }
     }
 
-    /// 通道分叉基础矩阵（无需容器）：sqlite 恒 false + trait 默认 `None`；
+    /// 通道分叉基础矩阵（无需容器）：sqlite 恒 false + 显式覆盖 `None`；
     /// 15436（pgvector，无 pg_search）显式 tantivy → false + `None`；
     /// 15433（pg_search）→ true + `Some`。
     #[tokio::test]
     async fn bm25_native_flags_and_default_fallback() {
-        // sqlite：恒 false；默认实现 Ok(None)（回落 tantivy 的语义源）
+        // sqlite：恒 false；显式 Ok(None) 覆盖（回落 tantivy 的语义源——
+        // 批 11 起 trait 零缺省实现，覆盖体承担原默认体语义）
         let dir = tempfile::tempdir().unwrap();
         let sqlite = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
         assert!(!sqlite.bm25_native(), "sqlite 恒本地 tantivy");
@@ -18048,7 +18049,7 @@ mod dual_tests {
                 .await
                 .unwrap()
                 .is_none(),
-            "trait 默认实现返回 None（不覆写 = 回落）"
+            "sqlite 显式覆盖返回 None（回落 tantivy）"
         );
         // 15436：tantivy 逃生舱 → false + None（本地 tantivy 现状）
         if let Some(case) = pg_only().await {

@@ -761,18 +761,16 @@ pub trait MemoryBackend: Send + Sync {
     /// 超管取会话用户名——写面 capture_with_owner 的 None-超管回落是
     /// 写归属零漂移约束，读面新通道无此约束、以两面对齐优先）；
     /// `None` = 无身份（direct 面回落配置 trusted-operator / rest 面由
-    /// serve 按 token 解析）。缺省实现弃 owner 委托
-    /// [`MemoryBackend::search`]——RestBackend 零改动零漂移
-    /// （`capture_with_owner` M76 / `*_as` M78 同款 additive 缺省法）。
+    /// serve 按 token 解析——rest 实现显式委托 [`MemoryBackend::search`]，
+    /// 身份在服务端解析本面无额外动作）。批 11 起 trait 方法零缺省实现
+    /// （spec §5.2——编译期强制两形态覆盖）。
     async fn search_as(
         &self,
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
-        _owner: Option<&str>,
-    ) -> anyhow::Result<MemorySearchResponse> {
-        self.search(query, type_, scope).await
-    }
+        owner: Option<&str>,
+    ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     /// （M92）skill 目录面：active procedural 记忆专属列表——skill_list
     /// 工具的后端契约。语义固化（type=procedural + status=active + TTL
@@ -792,33 +790,28 @@ pub trait MemoryBackend: Send + Sync {
     /// ；可见性执法在 serve reader 门/行级视图——MCP 无 due 工具面
     /// 〔spec §六：reminder_ack 之外不加工具〕，本面无身份钳制接线）。
     /// direct 形态走 core `list_fired_triggers`（now 服务端墙钟，排序
-    /// fired_at ASC 最老先呈现）；rest 形态中继 `GET /api/due`。缺省法
-    /// Err 未实现（M95 `list_events_since`/M96 `ack` 三缺省法先例——仅
-    /// direct/rest 两形态覆写，第三方 backend 形态显式暴露未覆盖）。
+    /// fired_at ASC 最老先呈现）；rest 形态中继 `GET /api/due`。批 11
+    /// 起无缺省实现（spec §5.2——编译期强制两形态覆盖，未覆盖形态
+    /// 编译期即失败）。
     async fn list_due(
         &self,
         scope: Option<&str>,
         window_secs: u64,
-    ) -> anyhow::Result<Vec<MemoryDto>> {
-        let _ = (scope, window_secs);
-        anyhow::bail!("list_due 未实现（backend 形态未覆盖）")
-    }
+    ) -> anyhow::Result<Vec<MemoryDto>>;
     async fn add(&self, req: MemoryAddRequest) -> anyhow::Result<MemoryDto>;
     async fn capture(&self, ev: SessionCaptureEvent) -> anyhow::Result<()>;
     /// （M76 D 分面，R-M76-5）身份感知 capture：`owner` 为工具层身份
     /// 钳制产物——`Some(sub)` = 非超管会话身份强制 transcript 归属
     /// （配置/客户端声明值被覆盖；审计记原值递延 R-M76-7）；`None` =
-    /// 现状缺省。缺省实现弃 owner 回落 [`MemoryBackend::capture`]——
-    /// rest 形态 owner 由 serve 端按呈递 token 解析（客户端不可声明
-    /// 租户，M18 铁则），本面无额外动作；additive 缺省法零破坏既有
-    /// 实现与调用方。
+    /// 现状缺省。rest 形态 owner 由 serve 端按呈递 token 解析（客户端
+    /// 不可声明租户，M18 铁则）——显式委托 [`MemoryBackend::capture`]
+    /// 本面无额外动作。批 11 起 trait 方法零缺省实现（spec §5.2——
+    /// 编译期强制两形态覆盖）。
     async fn capture_with_owner(
         &self,
         ev: SessionCaptureEvent,
-        _owner: Option<&str>,
-    ) -> anyhow::Result<()> {
-        self.capture(ev).await
-    }
+        owner: Option<&str>,
+    ) -> anyhow::Result<()>;
     /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:）
     /// 回溯记忆 sources 里的两类指针：`lt:t:` transcript 指针（两代指针
     /// 分径在 core/端点单点）与记忆指针族——`lt:e:` 簇指针 / `lt:promote:`
@@ -849,39 +842,35 @@ pub trait MemoryBackend: Send + Sync {
     ) -> anyhow::Result<()>;
     /// （M78 R-M78-1）身份感知 edit 提案：`operator = Some(会话用户名)`
     /// = 非超管会话身份（M51 owner 自查门按会话身份判——本人库可用，
-    /// F-1 缺口闭合）；`None` = 配置 owner 现状。缺省实现弃 operator
-    /// 委托既有 [`MemoryBackend::propose_edit`]——RestBackend 零改动
-    /// 零漂移（T2 `capture_with_owner` 同款先例；rest 面治理由 serve
-    /// 端 reader/writer ACL 承担，本面无额外动作）。
+    /// F-1 缺口闭合）；`None` = 配置 owner 现状。rest 形态显式委托
+    /// [`MemoryBackend::propose_edit`]（rest 面治理由 serve 端
+    /// reader/writer ACL 承担，本面无额外动作）；批 11 起 trait 方法零
+    /// 缺省实现（spec §5.2——编译期强制两形态覆盖）。
     async fn propose_edit_as(
         &self,
         target_id: &str,
         patch: ProposalPatch,
-        _operator: Option<&str>,
-    ) -> anyhow::Result<MemoryDto> {
-        self.propose_edit(target_id, patch).await
-    }
-    /// （M78 R-M78-1）身份感知 deprecate 提案：缺省弃 operator 委托
-    /// [`MemoryBackend::propose_deprecate`]——RestBackend 零改动零漂移。
+        operator: Option<&str>,
+    ) -> anyhow::Result<MemoryDto>;
+    /// （M78 R-M78-1）身份感知 deprecate 提案：rest 形态显式委托
+    /// [`MemoryBackend::propose_deprecate`]（治理在 serve 端——同
+    /// [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
     async fn propose_deprecate_as(
         &self,
         target_id: &str,
         reason: &str,
-        _operator: Option<&str>,
-    ) -> anyhow::Result<MemoryDto> {
-        self.propose_deprecate(target_id, reason).await
-    }
-    /// （M78 R-M78-1）身份感知检索反馈：缺省弃 operator 委托
-    /// [`MemoryBackend::feedback`]——RestBackend 零改动零漂移。
+        operator: Option<&str>,
+    ) -> anyhow::Result<MemoryDto>;
+    /// （M78 R-M78-1）身份感知检索反馈：rest 形态显式委托
+    /// [`MemoryBackend::feedback`]（治理与 actor 都在服务端——同
+    /// [`Self::propose_edit_as`] 分工）；批 11 起 trait 方法零缺省实现。
     async fn feedback_as(
         &self,
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
-        _operator: Option<&str>,
-    ) -> anyhow::Result<()> {
-        self.feedback(memory_id, signal, query).await
-    }
+        operator: Option<&str>,
+    ) -> anyhow::Result<()>;
     /// （M95-T3，O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
     /// 增量（ASC 升序，webhook 投递面同一游标原语）；`None` = 从头。
     /// MCP 订阅 listen 循环（[`MemServer::listen`]）的数据面。返回
@@ -889,18 +878,13 @@ pub trait MemoryBackend: Send + Sync {
     /// `scan_cursor` = **原始扫描位**（后端/路由实际扫到的批末 id——rest
     /// 形态下路由按 kind 过滤，rows 是过滤后幸存行而 scan 恒原始批尾，
     /// listen 据此越过白名单外区不钝滞；direct 形态 scan = rows 批尾，
-    /// 与旧行为逐字节同）。缺省法 = Err 未实现（沿 M78
-    /// `capture_with_owner` 三缺省法先例——仅 direct/rest 两形态覆写；
-    /// 第三方 backend 形态显式暴露未覆盖，listen 侧 Err 退化为「首批推
-    /// 全量历史」幂等无害语义）。
+    /// 与旧行为逐字节同）。批 11 起无缺省实现（spec §5.2——编译期
+    /// 强制两形态覆盖，未覆盖形态编译期即失败）。
     async fn list_events_since(
         &self,
         after: Option<&str>,
         limit: u32,
-    ) -> anyhow::Result<(Vec<Event>, Option<String>)> {
-        let _ = (after, limit);
-        anyhow::bail!("list_events_since 未实现（backend 形态未覆盖）")
-    }
+    ) -> anyhow::Result<(Vec<Event>, Option<String>)>;
     /// （M96 T5，spec §六）到期提醒消费确认：`trigger_at`/`fired_at` 双置
     /// NULL（行保留——普通记忆化，可检索，不再提醒）+ `memory.ack` 事件
     /// （payload `{memory_id}`；**actor = `operator.unwrap_or("agent")`**
@@ -913,12 +897,8 @@ pub trait MemoryBackend: Send + Sync {
     /// 事件 actor 记会话用户名；`None` = 配置 owner 现状 + actor
     /// `"agent"`。rest 形态忽略 operator（serve 端按呈递 token 解析身份
     /// ——治理与 actor 都在服务端，[`Self::feedback`] 中继同款分工）。
-    /// 缺省法 Err 未实现（M95 `list_events_since` 三缺省法先例——仅
-    /// direct/rest 两形态覆写，第三方 backend 形态显式暴露未覆盖）。
-    async fn ack(&self, id: &str, operator: Option<&str>) -> anyhow::Result<u64> {
-        let _ = (id, operator);
-        anyhow::bail!("ack 未实现（backend 形态未覆盖）")
-    }
+    /// 批 11 起无缺省实现（spec §5.2——编译期强制两形态覆盖）。
+    async fn ack(&self, id: &str, operator: Option<&str>) -> anyhow::Result<u64>;
 }
 
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
@@ -2043,7 +2023,8 @@ impl ServerHandler for MemServer {
     ///   `evs.last()` 拿到的是**头**（该原语 ASC 从头，limit=1 返回最旧
     ///   事件），cursor 锚在头而非尾，首批必推全量历史，与其注释「只推
     ///   订阅后新事件」自相矛盾。改 500/批翻页（与 REST /api/events 上限
-    ///   同窗）到尾（批 < limit 即尾）；backend 未覆写（缺省法 Err）→
+    ///   同窗）到尾（批 < limit 即尾）；backend Err（rest 面传输错等
+    ///   ——批 11 起零缺省实现，未覆盖形态编译期即失败）→
     ///   退化 None（首批推全量历史，幂等无害——草案同语义容忍）。
     /// ② **list_changed 按批去重**——草案逐事件发：一批 200 命中即 200
     ///   帧重复通知；list_changed 是边沿触发语义，重发零信息量，批末至
@@ -2084,8 +2065,9 @@ impl ServerHandler for MemServer {
                 .list_events_since(cursor.as_deref(), ANCHOR_PAGE)
                 .await
             {
-                // 缺省法 Err → cursor 恒 None（全量历史首批；Minor-2：warn
-                // 对齐轮询圈——退化语义非静默）
+                // Err → cursor 恒 None（全量历史首批；rest 面传输错等
+                // 路径——批 11 起零缺省实现，未覆盖形态编译期即失败；
+                // Minor-2：warn 对齐轮询圈——退化语义非静默）
                 Err(e) => {
                     tracing::warn!(error = %e, "订阅游标锚定读失败：退化为首批全量");
                     break;

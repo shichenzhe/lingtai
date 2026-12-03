@@ -2289,3 +2289,201 @@ async fn rest_backend_list_due_relay() {
 
     server.verify().await;
 }
+
+// ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——rest 形态全矩阵 ----
+
+/// 11 工具 × rest 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 无『未实现』bail」的 rest 半边；direct 半边 = tests/direct.rs
+/// `tools_coverage_direct`）。基础设施沿本文件 wiremock 中继形态：
+/// rest 形态是全端点真实现（11 工具各中继既定 `/api` 端点），最强断言
+/// ——tools/list 注册面 11 工具零缺 + 逐工具**最小入参**真调用全部成功
+/// （每个端点 mock `.expect` 精确计数 + `server.verify` 锁「真实现了
+/// 而非缺」）。新增工具时矩阵与 mocks 两处同步扩展（docs/api.md §3.2
+/// 检查单第 2 步）。
+#[tokio::test]
+async fn tools_coverage_rest() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    // memory_search → GET /api/search?q=&limit=20（trait 契约固定 20）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "qt"))
+        .and(query_param("limit", "20"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"hits": [dto_json("01covhit")] })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_get + source_view 共用 GET /api/memories/{id}（目标行 get 2 次）
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01covmem"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(mem_json(
+            "01covmem",
+            "personal:default",
+            &[],
+        )))
+        .expect(2)
+        .mount(&server)
+        .await;
+    // memory_add → POST /api/memories（请求体 wire 键形状由
+    // rest_backend_search_and_add 精确锁定，本矩阵只锁端点可达）
+    Mock::given(method("POST"))
+        .and(path("/api/memories"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(dto_json("01covadd")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_edit → POST /api/memories/{id}/edit-proposal
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01covmem/edit-proposal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01covedit")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_deprecate → POST /api/memories/{id}/deprecate-proposal
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01covdep/deprecate-proposal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01covdone")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // memory_feedback → POST /api/feedback（200 体不消费——中继只看状态码）
+    Mock::given(method("POST"))
+        .and(path("/api/feedback"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // session_capture → POST /api/capture（同上：200 体不消费）
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // skill_list → GET /api/memories?type=procedural&status=active&limit=50
+    // （工具面 limit 缺省 50——钳制在工具层）
+    Mock::given(method("GET"))
+        .and(path("/api/memories"))
+        .and(query_param("type", "procedural"))
+        .and(query_param("status", "active"))
+        .and(query_param("limit", "50"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([skill_dto_json("01covskill")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // skill_read → GET /api/memories/{id}（lingtai-<id> 反解裸 id）
+    Mock::given(method("GET"))
+        .and(path("/api/memories/01covskill"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(skill_dto_json("01covskill")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // reminder_ack → POST /api/memories/{id}/ack
+    Mock::given(method("POST"))
+        .and(path("/api/memories/01covmem/ack"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"acked": 1})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let backend = Arc::new(RestBackend {
+        base: reqwest::Url::parse(&server.uri())?,
+        auth_token: None,
+    });
+    let ms = MemServer::new(backend, "personal:default");
+    let (server_transport, client_transport) = tokio::io::duplex(4096);
+    let server_handle = tokio::spawn(async move {
+        ms.serve(server_transport).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_transport).await?;
+
+    // 注册面：tools/list 全量（11 名 ASCII 升序硬锁——与 direct 形态同款
+    // 断言，矩阵两半边同构）
+    let tools = client.list_tools(Default::default()).await?;
+    let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(tools.tools.len(), 11, "十一件套注册面零缺：{names:?}");
+    assert_eq!(
+        names,
+        vec![
+            "memory_add",
+            "memory_deprecate",
+            "memory_edit",
+            "memory_feedback",
+            "memory_get",
+            "memory_search",
+            "reminder_ack",
+            "session_capture",
+            "skill_list",
+            "skill_read",
+            "source_view"
+        ]
+    );
+
+    // 分发面：逐工具最小入参真调用（每工具一次真实中继——mock 计数 +
+    // verify 锁每个端点真实现了而非「缺」）。工具清单与注册面同基数
+    // （新工具两处同步扩）。
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("memory_search", serde_json::json!({"query": "qt"})),
+        ("memory_get", serde_json::json!({"id": "01covmem"})),
+        (
+            "memory_add",
+            serde_json::json!({"type": "episodic", "body": "rest 覆盖矩阵新增正文档言。"}),
+        ),
+        (
+            "memory_edit",
+            serde_json::json!({"id": "01covmem", "body": "rest 覆盖矩阵提案正文档言。"}),
+        ),
+        (
+            "memory_deprecate",
+            serde_json::json!({"id": "01covdep", "reason": "rest 覆盖矩阵废弃理由"}),
+        ),
+        (
+            "memory_feedback",
+            serde_json::json!({"memory_id": "01covmem", "signal": "adopted"}),
+        ),
+        (
+            "session_capture",
+            serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
+        ),
+        ("source_view", serde_json::json!({"id": "01covmem"})),
+        ("skill_list", serde_json::json!({})),
+        (
+            "skill_read",
+            serde_json::json!({"name": "lingtai-01covskill"}),
+        ),
+        ("reminder_ack", serde_json::json!({"id": "01covmem"})),
+    ];
+    assert_eq!(cases.len(), 11, "矩阵与注册面同基数：{cases:?}");
+    for (tool, args_v) in &cases {
+        let got = client
+            .call_tool(
+                CallToolRequestParams::new(*tool)
+                    .with_arguments(args_v.as_object().unwrap().clone()),
+            )
+            .await;
+        let got = match got {
+            Ok(g) => g,
+            Err(e) => {
+                panic!("{tool} rest 形态须真实可调用（『未实现』bail / 协议错即矩阵缺口）: {e}")
+            }
+        };
+        assert_ne!(
+            got.is_error,
+            Some(true),
+            "{tool} rest 形态不得回工具错误（『未实现』bail 形态）"
+        );
+    }
+
+    client.cancel().await?;
+    server_handle.await??;
+    // 每个端点恰命中预期次数——「全端点真实现」的 verify 半边
+    server.verify().await;
+    Ok(())
+}

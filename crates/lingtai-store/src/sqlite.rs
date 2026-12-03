@@ -20,6 +20,7 @@ use crate::backend::{
     ensure_relation_scopes, ensure_scope_input, ensure_user_exists, escape_like,
     normalize_entity_name, purged_actor, valid_username_shape,
 };
+use crate::backend::{MemFilter, SearchHit};
 use crate::purge_ir::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER, purge_delete_sql};
 use crate::query_ir::{Dialect, SqliteDialect};
 use lingtai_types::model::{
@@ -6650,10 +6651,38 @@ impl StoreBackend for SqliteStore {
     }
 
     /// sqlite 形态 BM25 恒本地 tantivy（SQLite 形态
-    /// 零变化）；[`StoreBackend::bm25_search`] 用 trait 默认 `Ok(None)`
+    /// 零变化）；[`StoreBackend::bm25_search`] 显式 `Ok(None)` 覆盖
     ///（门面回落 [`crate::index::Indexer`]，行为逐字节现状）。
     fn bm25_native(&self) -> bool {
         false
+    }
+
+    /// sqlite 恒无内置段 BM25 通道——显式 `None`（原 trait 缺省语义的
+    /// 零缺省化收编：门面回落本地 tantivy 段索引，行为逐字节现状）。
+    async fn transcript_bm25_native(
+        &self,
+        _q: &str,
+        _owner: &str,
+        _limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+        None
+    }
+
+    /// sqlite 快照 = `VACUUM INTO` 产物，后缀 `.db`（原 trait 缺省
+    /// ".db" 的零缺省化收编——语义逐字节现状）。
+    fn snapshot_suffix(&self) -> &'static str {
+        ".db"
+    }
+
+    /// sqlite 恒本地 tantivy——显式 `Ok(None)`（原 trait 缺省语义的
+    /// 零缺省化收编：门面回落 [`crate::index::Indexer`]，行为逐字节现状）。
+    async fn bm25_search(
+        &self,
+        _query_tokens: &[String],
+        _filter: &MemFilter,
+        _cap: usize,
+    ) -> anyhow::Result<Option<Vec<SearchHit>>> {
+        Ok(None)
     }
 }
 

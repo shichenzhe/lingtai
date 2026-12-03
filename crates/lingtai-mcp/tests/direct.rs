@@ -1966,6 +1966,36 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     fn bm25_native(&self) -> bool {
         lingtai_core::backend::StoreBackend::bm25_native(self.inner.as_ref())
     }
+    // 批 11（spec §5.2）：StoreBackend 零缺省实现——原 trait 缺省（None /
+    // Ok(None)）收编为显式转发（inner 为真实 sqlite 后端，语义逐字节同）。
+    async fn transcript_bm25_native(
+        &self,
+        q: &str,
+        owner: &str,
+        limit: usize,
+    ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
+        lingtai_core::backend::StoreBackend::transcript_bm25_native(
+            self.inner.as_ref(),
+            q,
+            owner,
+            limit,
+        )
+        .await
+    }
+    async fn bm25_search(
+        &self,
+        query_tokens: &[String],
+        filter: &lingtai_core::backend::MemFilter,
+        cap: usize,
+    ) -> anyhow::Result<Option<Vec<lingtai_core::backend::SearchHit>>> {
+        lingtai_core::backend::StoreBackend::bm25_search(
+            self.inner.as_ref(),
+            query_tokens,
+            filter,
+            cap,
+        )
+        .await
+    }
     // ---- M46：handoffs 交接单（trait 扩口补转发——Task 1 trait 扩 7 方法
     // 无默认实现，本测试夹具全量转发真实 sqlite 后端，TraceFail 毒针只注
     // 转录/记忆读面，handoff 面无注入需求） ----
@@ -3788,4 +3818,146 @@ async fn list_due_window_scope_ack_semantics() {
         vec![w1.id.clone(), w2.id.clone(), other.id.clone()],
         "None = 全库（升序：w1→w2→other）"
     );
+}
+
+// ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——direct 形态全矩阵 ----
+
+/// 11 工具 × direct 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 无『未实现』bail」的 direct 半边；rest 半边 = tests/rest.rs
+/// `tools_coverage_rest`）。断言两层：tools/list 注册面 11 工具零缺
+/// （经 DirectBackend 面）+ 逐工具**最小入参**真调用全部非 bail——
+/// 「未实现」bail 在调用面炸为协议 Err 或 is_error（wire_text 两径归一），
+/// 任一工具未实现或不可分发即红。与上方逐工具行为断言互补（本测试 =
+/// 系统性覆盖断言，不是行为断言）；新增工具时扩展矩阵（docs/api.md
+/// §3.2 检查单第 2 步；trait 零缺省实现〔检查单第 3 步〕在编译期承担
+/// 另一半）。
+#[tokio::test]
+async fn tools_coverage_direct() {
+    use rmcp::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // 播种（各工具最小入参可成功的行面）：edit 与 deprecate 各占一目标
+    // 行（M51 单开互斥——同目标已有 pending 提案即 Invalid，两工具须
+    // 不同目标）；skill_read 需一条 active procedural；feedback/
+    // reminder_ack 用 edit 目标行（无 trigger 行 → 幂等 acked 0）。
+    let seed = |type_: MemoryType, title: &str, body: &str| NewMemory {
+        type_,
+        scope: "personal:default".into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+    };
+    let edit_target = lt
+        .add(seed(
+            MemoryType::Episodic,
+            "覆盖矩阵编辑目标",
+            "覆盖矩阵编辑目标的正文档言。",
+        ))
+        .await
+        .unwrap();
+    let dep_target = lt
+        .add(seed(
+            MemoryType::Episodic,
+            "覆盖矩阵废弃目标",
+            "覆盖矩阵废弃目标的正文档言。",
+        ))
+        .await
+        .unwrap();
+    let skill_row = lt
+        .add(seed(
+            MemoryType::Procedural,
+            "覆盖矩阵流程",
+            "覆盖矩阵流程的十字符以上正文档言。",
+        ))
+        .await
+        .unwrap();
+    let (edit_id, dep_id, skill_name) = (
+        edit_target.id.as_str(),
+        dep_target.id.as_str(),
+        format!("lingtai-{}", skill_row.id),
+    );
+
+    let ms = MemServer::new(
+        Arc::new(DirectBackend::with_defaults(lt)),
+        "personal:default",
+    );
+    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+
+    // 1) 注册面：tools/list 全量（11 名 ASCII 升序硬锁——smoke_stdio 同款
+    //    断言形态，经 DirectBackend 面锁「router 注册零缺」）
+    let tools = client.list_tools(Default::default()).await.unwrap();
+    let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(tools.tools.len(), 11, "十一件套注册面零缺：{names:?}");
+    assert_eq!(
+        names,
+        vec![
+            "memory_add",
+            "memory_deprecate",
+            "memory_edit",
+            "memory_feedback",
+            "memory_get",
+            "memory_search",
+            "reminder_ack",
+            "session_capture",
+            "skill_list",
+            "skill_read",
+            "source_view"
+        ]
+    );
+
+    // 2) 分发面：逐工具最小入参真调用（search 的 query / add 的
+    // type+body / get·edit·deprecate·feedback·ack 的目标行 id 等）——
+    // 全部非 bail。工具清单与注册面同基数（新工具两处同步扩）。
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("memory_search", serde_json::json!({"query": "覆盖矩阵"})),
+        ("memory_get", serde_json::json!({"id": edit_id})),
+        (
+            "memory_add",
+            serde_json::json!({"type": "episodic", "body": "覆盖矩阵新增记忆的正文档言。"}),
+        ),
+        (
+            "memory_edit",
+            serde_json::json!({"id": edit_id, "body": "覆盖矩阵提案修正的正文档言。"}),
+        ),
+        (
+            "memory_deprecate",
+            serde_json::json!({"id": dep_id, "reason": "覆盖矩阵废弃理由"}),
+        ),
+        (
+            "memory_feedback",
+            serde_json::json!({"memory_id": edit_id, "signal": "adopted"}),
+        ),
+        (
+            "session_capture",
+            serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
+        ),
+        ("source_view", serde_json::json!({"id": edit_id})),
+        ("skill_list", serde_json::json!({})),
+        ("skill_read", serde_json::json!({"name": skill_name})),
+        ("reminder_ack", serde_json::json!({"id": edit_id})),
+    ];
+    assert_eq!(cases.len(), 11, "矩阵与注册面同基数：{cases:?}");
+    for (tool, args) in &cases {
+        let (is_err, text) = wire_text(&client, tool, args.clone()).await;
+        assert!(
+            !is_err,
+            "{tool} direct 形态须真实可调用（『未实现』bail / 协议错即矩阵缺口）: {text}"
+        );
+    }
+
+    client.cancel().await.unwrap();
+    srv.await.unwrap().unwrap();
 }

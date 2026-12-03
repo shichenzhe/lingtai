@@ -623,6 +623,20 @@ impl MemoryBackend for RestBackend {
         })
     }
 
+    /// （M91 T4）身份感知检索覆写：rest 形态身份在 serve 端按呈递
+    /// token 解析（transcript 通道 owner 锚由服务端 guard 承担）——
+    /// 显式委托 [`Self::search`]。批 11 起 trait 零缺省实现
+    /// （spec §5.2——语义与原缺省体逐字节同）。
+    async fn search_as(
+        &self,
+        query: &str,
+        type_: Option<String>,
+        scope: Option<String>,
+        _owner: Option<&str>,
+    ) -> Result<MemorySearchResponse> {
+        self.search(query, type_, scope).await
+    }
+
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {
         // M41：单实现收口 get_graded——Infra/Fatal 同形还原 anyhow（消息
         // 逐字节保持既有口径），聚合外调用面零漂移
@@ -764,6 +778,30 @@ impl MemoryBackend for RestBackend {
             .context("decode deprecate-proposal response")
     }
 
+    /// （M78 R-M78-1）身份感知 edit 提案覆写：rest 形态治理由 serve 端
+    /// reader/writer ACL 承担（operator 身份在服务端）——显式委托
+    /// [`Self::propose_edit`]。批 11 起 trait 零缺省实现（spec §5.2
+    /// ——语义与原缺省体逐字节同）。
+    async fn propose_edit_as(
+        &self,
+        target_id: &str,
+        patch: ProposalPatch,
+        _operator: Option<&str>,
+    ) -> Result<MemoryDto> {
+        self.propose_edit(target_id, patch).await
+    }
+
+    /// （M78 R-M78-1）身份感知 deprecate 提案覆写：同 [`Self::propose_edit_as`]
+    /// 分工（治理在 serve 端）——显式委托 [`Self::propose_deprecate`]。
+    async fn propose_deprecate_as(
+        &self,
+        target_id: &str,
+        reason: &str,
+        _operator: Option<&str>,
+    ) -> Result<MemoryDto> {
+        self.propose_deprecate(target_id, reason).await
+    }
+
     /// （M52）反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
     /// "signal", "query"}` 三键（Option→null 键在场——serve 端同 schema）。
     /// 非 2xx 处置同 add（Err 消息携带上游状态码与响应体）；200 体不
@@ -786,6 +824,19 @@ impl MemoryBackend for RestBackend {
             bail!("POST /api/feedback failed: {status}: {body}");
         }
         Ok(())
+    }
+
+    /// （M78 R-M78-1）身份感知检索反馈覆写：rest 形态治理与事件 actor
+    /// 都在服务端（按呈递 token 解析）——显式委托 [`Self::feedback`]。
+    /// 批 11 起 trait 零缺省实现（spec §5.2——语义与原缺省体逐字节同）。
+    async fn feedback_as(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        _operator: Option<&str>,
+    ) -> Result<()> {
+        self.feedback(memory_id, signal, query).await
     }
 
     /// （M96 T5）ack 中继：POST `/api/memories/{id}/ack`（无请求体——
@@ -879,6 +930,18 @@ impl MemoryBackend for RestBackend {
             bail!("POST /api/capture failed: {status}: {body}");
         }
         Ok(())
+    }
+
+    /// （M76 D 分面）身份感知 capture 覆写：rest 形态 owner 由 serve 端
+    /// 按呈递 token 解析（客户端不可声明租户，M18 铁则）——显式委托
+    /// [`Self::capture`]。批 11 起 trait 零缺省实现（spec §5.2——语义
+    /// 与原缺省体逐字节同）。
+    async fn capture_with_owner(
+        &self,
+        ev: SessionCaptureEvent,
+        _owner: Option<&str>,
+    ) -> Result<()> {
+        self.capture(ev).await
     }
 
     async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {
