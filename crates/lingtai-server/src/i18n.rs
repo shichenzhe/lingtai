@@ -3,7 +3,7 @@
 //! per-request 语言 → 恒显式 locale 传参，不用全局 set_locale（并发请求
 //! 互踩）。调用面只认 [`ui_t`]/[`ui_tf`]/[`header_lang`] 三个名字。
 
-use lingtai_core::i18n::Lang;
+use lingtai_types::i18n::Lang;
 
 rust_i18n::i18n!("locales", fallback = "zh");
 
@@ -38,7 +38,7 @@ pub(crate) fn header_lang(headers: &axum::http::HeaderMap) -> Lang {
     let accept = headers
         .get(axum::http::header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok());
-    lingtai_core::i18n::resolve_web_lang(cookie.as_deref(), accept)
+    lingtai_types::i18n::resolve_web_lang(cookie.as_deref(), accept)
 }
 
 #[cfg(test)]

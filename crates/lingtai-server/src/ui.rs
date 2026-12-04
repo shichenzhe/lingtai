@@ -46,8 +46,8 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use lingtai_core::backend::Role;
 use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
-use lingtai_core::i18n::Lang;
 use lingtai_core::model::Memory;
+use lingtai_types::i18n::Lang;
 use serde::Deserialize;
 
 use crate::AppState;

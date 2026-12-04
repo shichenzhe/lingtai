@@ -19,6 +19,7 @@ lingtai-identity.workspace = true
 # auth 适配壳：AuthIdentities/ScopeGuard 门面构造自 Lingtai 门面槽位
 # 派生 Store 窄视图（批 5-8 服务同款句柄形态）
 lingtai-store.workspace = true
+lingtai-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
