@@ -2283,8 +2283,12 @@ dependencies = [
  "lingtai-search",
  "lingtai-store",
  "lingtai-types",
+ "rusqlite",
  "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
