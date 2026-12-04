@@ -258,7 +258,7 @@ The raw-session layer auto-expires **on by default** (`[transcripts] retention_d
 **Pending manual acceptance** (requires real environments; this list is the authoritative complete surface — the README acceptance quick-view links here):
 
 - Two-machine watch sync;
-- Claude Code full chain (SessionEnd→transcripts→dream→review→gen + the three PreCompact items);
+- Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items);
 - Real PG server deployment (including one of the three pg_search forms + a pg_dump backup/restore drill — the restore target database must have pg_search + preload);
 - Cluster compose live smoke (`environments/cluster/`: stack up → `lingtai doctor` through the nginx entry; both api containers' logs show zero scheduler lines; the worker log shows the guard lock line plus `role=worker`; killing one api container leaves the other still serving);
 - Multi-user three-role walkthrough;

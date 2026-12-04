@@ -257,7 +257,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 **待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：
 
 - 双机 watch 同步；
-- Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；
+- Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项）；
 - 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
 - 集群 compose 实机冒烟（`environments/cluster/`：起栈 → 经 nginx 入口 `lingtai doctor`；两 api 容器日志零调度行；worker 日志有守卫持锁行与 `role=worker`；kill 一个 api 容器后另一 api 继续服务）；
 - 多用户三角色走查；
