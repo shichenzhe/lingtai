@@ -5,12 +5,12 @@
 //! （pg.rs dual_tests 的 skip-warn 模式）：未设 → 跳过并告警，默认路径
 //! 零依赖 PG；sqlite 用例无条件跑（临时目录隔离）。
 
-use lingtai_core::backend::StoreBackend;
+use lingtai_store::backend::StoreBackend;
 
 #[tokio::test]
 async fn project_team_upsert_list_delete_roundtrip_sqlite() {
     let dir = tempfile::tempdir().unwrap();
-    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
     // 空 → 空列表
     assert!(store.list_project_team().await.unwrap().is_empty());
     // 插入
@@ -51,9 +51,10 @@ async fn project_team_upsert_list_delete_roundtrip_pg() {
         eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，project_team PG 用例跳过");
         return;
     };
-    let store = lingtai_core::pg::PgStore::connect(&dsn, 2, lingtai_core::pg::Bm25Backend::Tantivy)
-        .await
-        .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+    let store =
+        lingtai_store::pg::PgStore::connect(&dsn, 2, lingtai_store::pg::Bm25Backend::Tantivy)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
     for row in store.list_project_team().await.unwrap() {
         store.delete_project_team(&row.project).await.unwrap();
     }

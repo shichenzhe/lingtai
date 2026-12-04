@@ -17,8 +17,8 @@
 //! 直连池 `DELETE FROM handoffs`（测试专用，断言集与 sqlite 侧逐字
 //! 同形的前提）。
 
-use lingtai_core::backend::StoreBackend;
-use lingtai_core::model::{CoreError, HandoffStatus, NewHandoff};
+use lingtai_store::backend::StoreBackend;
+use lingtai_types::model::{CoreError, HandoffStatus, NewHandoff};
 
 /// PG 臂串行锁（R-M3-7 单测试库）：tokio Mutex 跨 await 持有，handoffs
 /// 的 pre-clean/断言窗口互不交叠（PG 测试库共享，残留互踩防）。
@@ -434,10 +434,11 @@ async fn assert_reachable_dirty_rows_no_error(sb: &dyn StoreBackend) {
 /// `PgStore::connect`（迁移链随连推进/自愈）+ 直连池 `DELETE FROM
 /// handoffs` pre-clean（跨用例残留清零——断言集与 sqlite 臂逐字同形的
 /// 前提；handoffs 底账 DAO 只进不出，直连 DELETE 仅测试专用）。
-async fn pg_arm(dsn: &str) -> lingtai_core::pg::PgStore {
-    let store = lingtai_core::pg::PgStore::connect(dsn, 2, lingtai_core::pg::Bm25Backend::Tantivy)
-        .await
-        .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
+async fn pg_arm(dsn: &str) -> lingtai_store::pg::PgStore {
+    let store =
+        lingtai_store::pg::PgStore::connect(dsn, 2, lingtai_store::pg::Bm25Backend::Tantivy)
+            .await
+            .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
     let pool = sqlx::PgPool::connect(dsn).await.expect("pre-clean 直连池");
     sqlx::query("DELETE FROM handoffs")
         .execute(&pool)
@@ -452,21 +453,21 @@ async fn pg_arm(dsn: &str) -> lingtai_core::pg::PgStore {
 #[tokio::test]
 async fn handoff_crud_state_machine_lists_sqlite() {
     let dir = tempfile::tempdir().unwrap();
-    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
     assert_crud_state_machine_lists(&store).await;
 }
 
 #[tokio::test]
 async fn handoff_reachable_positive_and_negative_gates_sqlite() {
     let dir = tempfile::tempdir().unwrap();
-    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
     assert_reachable_gates(&store).await;
 }
 
 #[tokio::test]
 async fn handoff_redirect_cancel_all_parent_guards_sqlite() {
     let dir = tempfile::tempdir().unwrap();
-    let store = lingtai_core::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&dir.path().join("t.db")).unwrap();
     assert_redirect_cancel_all_parent(&store).await;
 }
 
@@ -476,7 +477,7 @@ async fn handoff_redirect_cancel_all_parent_guards_sqlite() {
 async fn handoff_corrupt_note_json_fails_loudly_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.db");
-    let store = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&path).unwrap();
     let h = store
         .create_handoff(&nh_minimal("alice", "bob"))
         .await
@@ -490,7 +491,7 @@ async fn handoff_corrupt_note_json_fails_loudly_sqlite() {
         )
         .unwrap();
     }
-    let store2 = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    let store2 = lingtai_store::sqlite::SqliteStore::open(&path).unwrap();
     assert_corrupt_note_fails_loudly(&store2, &h.id).await;
 }
 
@@ -558,7 +559,7 @@ async fn handoff_corrupt_note_json_fails_loudly_pg() {
 async fn handoff_reachable_dirty_rows_no_error_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.db");
-    let store = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    let store = lingtai_store::sqlite::SqliteStore::open(&path).unwrap();
     let (mixed, pure, nonarray) = create_dirty_targets(&store).await;
     drop(store);
     {
@@ -575,7 +576,7 @@ async fn handoff_reachable_dirty_rows_no_error_sqlite() {
             .unwrap();
         }
     }
-    let store2 = lingtai_core::sqlite::SqliteStore::open(&path).unwrap();
+    let store2 = lingtai_store::sqlite::SqliteStore::open(&path).unwrap();
     assert_reachable_dirty_rows_no_error(&store2).await;
 }
 
