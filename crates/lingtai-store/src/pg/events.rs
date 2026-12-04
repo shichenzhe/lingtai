@@ -1,0 +1,207 @@
+//! events 域 DAO（pg 侧真体）。镜像：`sqlite/events.rs`
+use super::*;
+
+impl PgStore {
+    /// 追加事件（payload 以 JSONB 落库），返回生成的 ULID id。
+    pub(crate) async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
+        // 单调 ULID 且生成与 INSERT 同临界域
+        // （写序锁——池上并发的提交序 == 生成序，游标读面无越后窗口）
+        let _wl = self.event_write_lock.lock().await;
+        let id = monotonic_event_ulid();
+        sqlx::query(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&id)
+        .bind(&e.kind)
+        .bind(&e.actor)
+        .bind(Json(e.payload.clone()))
+        .bind(Utc::now())
+        .execute(&self.pool)
+        .await
+        .context("insert event")?;
+        Ok(id)
+    }
+
+    /// 最近事件 (id, kind, actor, at)，按 at 降序（id 升序作确定性次序）。
+    pub(crate) async fn list_recent_events(
+        &self,
+        limit: u32,
+    ) -> anyhow::Result<Vec<(String, String, String, String)>> {
+        let rows =
+            sqlx::query("SELECT id, kind, actor, at FROM events ORDER BY at DESC, id ASC LIMIT $1")
+                .bind(limit as i64)
+                .fetch_all(&self.pool)
+                .await
+                .context("list recent events")?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<String, _>(0).context("decode id")?,
+                    r.try_get::<String, _>(1).context("decode kind")?,
+                    r.try_get::<String, _>(2).context("decode actor")?,
+                    ts_str(&r.try_get::<DateTime<Utc>, _>(3).context("decode at")?),
+                ))
+            })
+            .collect()
+    }
+
+    /// `/api/stats` 的 dream 段回放：`DISTINCT ON (kind)` 一条
+    /// 语句取每个请求 kind 的最新 payload（次序 `kind, at DESC, id ASC`
+    /// 同 `list_recent_events` 的确定性口径），按输入序组装。
+    pub(crate) async fn latest_event_payloads(
+        &self,
+        kinds: &[String],
+    ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (kind) kind, payload::text FROM events
+             WHERE kind = ANY($1)
+             ORDER BY kind, at DESC, id ASC",
+        )
+        .bind(kinds)
+        .fetch_all(&self.pool)
+        .await
+        .context("latest event payloads")?;
+        let by_kind: std::collections::HashMap<String, Option<String>> = rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<String, _>(0).context("decode kind")?,
+                    r.try_get::<Option<String>, _>(1)
+                        .context("decode payload")?,
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        kinds
+            .iter()
+            .map(|kind| {
+                let payload = match by_kind.get(kind) {
+                    Some(Some(text)) => Some(
+                        serde_json::from_str(text)
+                            .with_context(|| format!("decode event payload for kind {kind}"))?,
+                    ),
+                    _ => None,
+                };
+                Ok((kind.clone(), payload))
+            })
+            .collect()
+    }
+
+    /// 按 kind 的最近事件：完整事件行（payload JSONB → text →
+    /// JSON 值，NULL 容忍为 `Value::Null`），`at DESC, id ASC` 确定性次序
+    /// （同 `list_recent_events`），至多 `limit` 条；无该 kind 事件 → 空集。
+    pub(crate) async fn list_events_by_kind(
+        &self,
+        kind: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, actor, payload::text, at FROM events
+             WHERE kind = $1 ORDER BY at DESC, id ASC LIMIT $2",
+        )
+        .bind(kind)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("list events by kind")?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect()
+    }
+
+    /// dream runs 读取口（契约源 = backend.rs trait 文档；sqlite
+    /// 同形）：前缀 `starts_with` + 可选 `payload->>'run_id'`
+    /// 过滤（条件 bind 免 `$1::text` 空值定型，`list_conflicts` 同款）；
+    /// `payload->>` 对无键 / 非对象 JSONB 恒 NULL → 过滤态不命中。
+    pub(crate) async fn list_dream_run_events(
+        &self,
+        run_id: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let (filter, limit_k) = if run_id.is_some() {
+            (" AND payload->>'run_id' = $1", 2)
+        } else {
+            ("", 1)
+        };
+        let sql = format!(
+            "SELECT id, kind, actor, payload::text, at FROM events
+             WHERE starts_with(kind, 'dream.'){filter}
+             ORDER BY at DESC, id ASC LIMIT ${limit_k}"
+        );
+        let mut q = sqlx::query(&sql);
+        if let Some(r) = run_id {
+            q = q.bind(r);
+        }
+        q = q.bind(limit as i64);
+        let rows = q
+            .fetch_all(&self.pool)
+            .await
+            .context("list dream run events")?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn list_events_since(
+        &self,
+        after_id: &str,
+        limit: u32,
+    ) -> anyhow::Result<Vec<crate::backend::Event>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, actor, payload::text, at FROM events
+             WHERE id > $1 ORDER BY id ASC LIMIT $2",
+        )
+        .bind(after_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("list events since")?;
+        rows.iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect()
+    }
+}
