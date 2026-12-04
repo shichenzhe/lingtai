@@ -1407,7 +1407,7 @@ mod tests {
             "semantic",
             "--dry-run",
             "--limit",
-            "1",
+            "5",
         ])
         .unwrap();
         match cli.command {
@@ -1428,7 +1428,7 @@ mod tests {
                 assert_eq!(scope.as_deref(), Some("personal:hjx"));
                 assert_eq!(r#type.as_deref(), Some("semantic"));
                 assert!(dry_run);
-                assert_eq!(limit, Some(1));
+                assert_eq!(limit, Some(5));
             }
             other => panic!("应解析为 Memory(Import)，实际 {other:?}"),
         }
