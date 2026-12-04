@@ -24,8 +24,8 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+use lingtai_memory::Lingtai;
 
 fn nm(body: &str) -> NewMemory {
     NewMemory {

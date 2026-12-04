@@ -7,12 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_core::vector::Embedder;
 use lingtai_dream::link::link_memo_key;
 use lingtai_dream::link_pass;
+use lingtai_memory::Lingtai;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

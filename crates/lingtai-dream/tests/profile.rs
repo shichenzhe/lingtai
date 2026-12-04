@@ -10,11 +10,11 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient};
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::profile::{PROFILE_SYSTEM_PROMPT, profile_memo_key, profile_source};
 use lingtai_dream::{ProfileReport, profile_pass};
+use lingtai_memory::Lingtai;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

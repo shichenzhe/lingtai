@@ -378,8 +378,8 @@ pub fn execute(args: PullArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_memory::Lingtai;
     use std::path::PathBuf;
     use std::sync::Arc;
 

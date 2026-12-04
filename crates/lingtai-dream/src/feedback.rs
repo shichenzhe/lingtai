@@ -27,8 +27,8 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::{ConflictKind, NewConflict, NewEvent};
+use lingtai_memory::Lingtai;
 
 /// dream_state 表中的反馈级游标键（decay_cursor 同模式）：值为已消费至
 /// 的 event id（ULID）；空串 = 从头消费（初始态）。

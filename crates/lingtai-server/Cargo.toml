@@ -10,6 +10,9 @@ axum.workspace = true
 tokio.workspace = true
 rmcp.workspace = true
 lingtai-core.workspace = true
+# 批 13b T4（D-1 甲）：`Lingtai` 门面本体迁 lingtai-memory::facade——
+# 三持有面（storage/AppState/auth 壳）引用换径
+lingtai-memory.workspace = true
 lingtai-dream.workspace = true
 lingtai-ingest.workspace = true
 lingtai-mcp.workspace = true

@@ -112,7 +112,7 @@ impl DreamChats {
 /// 形态逐字节同形（行为零漂移）。
 #[derive(Clone)]
 struct DreamLoop {
-    lt: Arc<lingtai_core::Lingtai>,
+    lt: Arc<lingtai_memory::Lingtai>,
     chat_main: Option<Arc<ChatClient>>,
     chat_small: Option<Arc<ChatClient>>,
     default_user: String,
@@ -949,7 +949,7 @@ mod dispatch_lock_tests {
     async fn dream_dispatch_sequence_locked_to_pass_order() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(
-            lingtai_core::Lingtai::open_with_dims(dir.path(), lingtai_core::sqlite::DEFAULT_DIMS)
+            lingtai_memory::Lingtai::open_with_dims(dir.path(), lingtai_core::sqlite::DEFAULT_DIMS)
                 .unwrap(),
         );
         // 安静轮参数面：chat 双 None（LLM 五级门静默跳过）+ 扫描/

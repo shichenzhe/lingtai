@@ -10,7 +10,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient};
 use lingtai_core::model::{
     Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript, TranscriptRecord,
@@ -18,6 +17,7 @@ use lingtai_core::model::{
 use lingtai_dream::UpgradeReport;
 use lingtai_dream::upgrade::UPGRADE_SYSTEM_PROMPT;
 use lingtai_dream::upgrade_pass;
+use lingtai_memory::Lingtai;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

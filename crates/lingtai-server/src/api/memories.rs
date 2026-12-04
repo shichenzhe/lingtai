@@ -1137,7 +1137,7 @@ pub(super) async fn due_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
+    use lingtai_memory::Lingtai;
 
     /// 构造仅 scope 不同的最小 Memory（预取判定只消费 scope）。
     fn mem_in(scope: &str) -> Memory {

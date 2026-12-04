@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
+use lingtai_memory::Lingtai;
 
 /// 回拨一条记忆的时间戳（独立连接直写；WAL 允许与 store 连接并存）：
 /// created_at 回拨 `created_days_ago` 天；`accessed_days_ago` 为 None 置

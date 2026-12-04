@@ -20,7 +20,7 @@ use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use lingtai_core::Lingtai;
+use lingtai_memory::Lingtai;
 use serde::Deserialize;
 
 // 身份域迁移面 re-export（lingtai-identity；api/ui/login/oauth/webhooks

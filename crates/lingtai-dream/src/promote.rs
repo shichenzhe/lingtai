@@ -90,11 +90,11 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::{AclRow, KnnFilter, Role, TeamMemberRow};
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_core::vector::cosine;
+use lingtai_memory::Lingtai;
 
 use lingtai_core::EVENT_MEMORIES_APPROVED;
 

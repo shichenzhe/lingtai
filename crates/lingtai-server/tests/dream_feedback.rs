@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::feedback::{FEEDBACK_CURSOR_KEY, FeedbackCfg, feedback_pass};
+use lingtai_memory::Lingtai;
 
 fn cfg(floor: u32, actors: u32, window: u64) -> FeedbackCfg {
     FeedbackCfg {

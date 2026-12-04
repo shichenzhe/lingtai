@@ -16,6 +16,9 @@ rmcp.workspace = true
 http = "1"
 thiserror.workspace = true
 lingtai-core.workspace = true
+# 批 13b T4（D-1 甲）：DirectBackend `pub lt` 槽持有 `Arc<Lingtai>`——
+# 门面本体迁 lingtai-memory::facade
+lingtai-memory.workspace = true
 # 批 13b T1：http::lingtai_client 自 core 迁 lingtai-llm（rest.rs 网关
 # 客户端构建点换径）
 lingtai-llm.workspace = true

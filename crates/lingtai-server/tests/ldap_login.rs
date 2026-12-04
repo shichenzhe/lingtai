@@ -145,7 +145,13 @@ fn err_of_location(loc: &str) -> String {
 
 /// 装配配置态 app（直绑形态配置 + 默认放行 Mock；测试侧共享 Arc 可
 /// script/recorded）。
-fn configured_app(dir: &Path) -> (axum::Router, Arc<lingtai_core::Lingtai>, Arc<MockVerifier>) {
+fn configured_app(
+    dir: &Path,
+) -> (
+    axum::Router,
+    Arc<lingtai_memory::Lingtai>,
+    Arc<MockVerifier>,
+) {
     let mock = Arc::new(MockVerifier::new());
     let ldap = LdapCfg {
         url: "ldap://ldap.example.com:389".into(),
@@ -1147,7 +1153,7 @@ async fn jit_login_with_ttl_first_token_respects_ttl() {
 
 /// 最新 `user.token_issued` payload 是否含 `expires_in_secs` 键的断言面。
 async fn assert_ttl_key(
-    lt: &Arc<lingtai_core::Lingtai>,
+    lt: &Arc<lingtai_memory::Lingtai>,
     username: &str,
     expect_present: bool,
     ctx: &str,
@@ -1171,7 +1177,7 @@ async fn assert_ttl_key(
 
 /// 最后一枚「login」标签行的 expires_at 与 now 的差（秒）落在预期区间。
 async fn assert_expiry_delta(
-    lt: &Arc<lingtai_core::Lingtai>,
+    lt: &Arc<lingtai_memory::Lingtai>,
     username: &str,
     expect_secs: std::ops::RangeInclusive<i64>,
 ) {

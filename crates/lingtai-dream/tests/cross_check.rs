@@ -19,11 +19,11 @@
 //! ；非触发分支（supersede/coexist/consistent/unverifiable）零落行。
 
 use lingtai_core::EVENT_CONFLICT_OPENED;
-use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
 use lingtai_core::vector::Embedder;
 use lingtai_dream::cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
+use lingtai_memory::Lingtai;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

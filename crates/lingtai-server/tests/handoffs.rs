@@ -52,10 +52,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::StoreBackend;
 use lingtai_core::model::NewEvent;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
 use tower::ServiceExt;
 

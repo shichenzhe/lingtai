@@ -57,10 +57,10 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::{KnnFilter, NewEdge};
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_memory::Lingtai;
 
 use crate::common::{
     DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,

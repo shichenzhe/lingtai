@@ -94,7 +94,7 @@ mod tests {
 
     /// 起真 listener serve（embed 生产路径走 reqwest 真实 HTTP；doctor/generate 同款
     /// 先例）于 127.0.0.1:0，返回根地址。库内预播 3 条无向量记忆并挂假 embedder。
-    async fn spawn_serve_with_embedder(lt: Arc<lingtai_core::Lingtai>) -> reqwest::Url {
+    async fn spawn_serve_with_embedder(lt: Arc<lingtai_memory::Lingtai>) -> reqwest::Url {
         let backend = Arc::new(DirectBackend::new(
             Arc::clone(&lt),
             "personal:hjx",
@@ -127,7 +127,7 @@ mod tests {
     async fn embed_backfills_via_real_serve_and_is_idempotent() {
         let data = tempfile::tempdir().unwrap();
         // dims=2：嵌入 mock 为 2 维（R-M3-6：vec0 表维度 open 时固定）
-        let lt = Arc::new(lingtai_core::Lingtai::open_with_dims(data.path(), 2).unwrap());
+        let lt = Arc::new(lingtai_memory::Lingtai::open_with_dims(data.path(), 2).unwrap());
         for i in 0..3 {
             lt.add(NewMemory {
                 type_: MemoryType::Episodic,

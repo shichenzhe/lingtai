@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::AppState;
 use lingtai_server::IngestCfg;
 use lingtai_server::ingest_sched::{DocsVisionCfg, spawn_with_roots};

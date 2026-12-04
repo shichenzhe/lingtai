@@ -159,9 +159,9 @@ fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::DirectBackend;
+    use lingtai_memory::Lingtai;
     use lingtai_server::auth::AuthIdentities;
     use lingtai_server::{
         AppState, build_router, build_router_with_auth, build_router_with_identities,

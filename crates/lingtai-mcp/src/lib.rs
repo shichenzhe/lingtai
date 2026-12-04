@@ -2606,8 +2606,8 @@ mod m76_identity_tests {
 mod m76_direct_clamp_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use lingtai_memory::Lingtai;
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3140,8 +3140,8 @@ mod m76_direct_clamp_tests {
 mod m78_operator_gate_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use lingtai_memory::Lingtai;
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3417,8 +3417,8 @@ mod m78_operator_gate_tests {
 mod m92_skill_clamp_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use lingtai_memory::Lingtai;
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3747,8 +3747,8 @@ mod m96_due_catalog_tests {
 mod m96_reminder_ack_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
+    use lingtai_memory::Lingtai;
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 

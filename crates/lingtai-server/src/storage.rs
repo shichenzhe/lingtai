@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use lingtai_core::Lingtai;
 use lingtai_core::graph::GraphBackend;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::pg::PgStore;
 use lingtai_core::sqlite::DEFAULT_DIMS;
+use lingtai_memory::Lingtai;
 
 use crate::config::{ServeConfig, ServerRole, role_name, validate_cluster_role};
 

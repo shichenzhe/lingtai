@@ -70,7 +70,7 @@ fn nm(body: &str, scope: &str) -> lingtai_core::model::NewMemory {
     }
 }
 
-async fn seed_memories(lt: &lingtai_core::Lingtai) {
+async fn seed_memories(lt: &lingtai_memory::Lingtai) {
     lt.add(nm("alice 的导出内容样例足够长", "personal:alice"))
         .await
         .unwrap();
@@ -79,7 +79,7 @@ async fn seed_memories(lt: &lingtai_core::Lingtai) {
         .unwrap();
 }
 
-async fn seed_transcript(lt: &lingtai_core::Lingtai) {
+async fn seed_transcript(lt: &lingtai_memory::Lingtai) {
     use lingtai_core::backend::StoreBackend;
     StoreBackend::upsert_transcript_tristate_timed(
         lt.store.as_ref(),

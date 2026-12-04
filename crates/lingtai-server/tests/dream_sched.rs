@@ -4,10 +4,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatCfg;
 use lingtai_core::model::NewTranscript;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::AppState;
 use lingtai_server::ServeConfig;
 use lingtai_server::dream_sched::spawn_dream_scheduler;

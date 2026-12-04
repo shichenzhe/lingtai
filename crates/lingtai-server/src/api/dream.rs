@@ -4,8 +4,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use lingtai_core::Lingtai;
 use lingtai_core::backend::Event;
+use lingtai_memory::Lingtai;
 use serde::Deserialize;
 
 use crate::AppState;

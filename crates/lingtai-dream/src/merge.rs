@@ -67,11 +67,11 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::KnnFilter;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_memory::Lingtai;
 
 use crate::common::{is_unreachable, search_text, strip_code_fence};
 

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
+use lingtai_memory::Lingtai;
 
 /// 备份主循环。`interval_secs` 钳 ≥1（避免 0 退化成热循环）；
 /// 每轮先快照再等待（启动即产生首份快照）。

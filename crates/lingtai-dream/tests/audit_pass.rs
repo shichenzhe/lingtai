@@ -11,13 +11,13 @@
 use std::sync::Arc;
 
 use lingtai_core::EVENT_CONFLICT_OPENED;
-use lingtai_core::Lingtai;
 use lingtai_core::llm::{ChatCfg, ChatClient};
 use lingtai_core::model::{
     ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory, NewTranscript,
 };
 use lingtai_dream::audit_pass::AUDIT_SYSTEM_PROMPT;
 use lingtai_dream::{AuditReport, audit_pass};
+use lingtai_memory::Lingtai;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

@@ -69,10 +69,10 @@
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::KnnFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
+use lingtai_memory::Lingtai;
 
 use lingtai_core::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 

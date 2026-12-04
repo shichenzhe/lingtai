@@ -227,8 +227,8 @@ fn truncate(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_memory::Lingtai;
     use lingtai_server::LdapCfg;
     use lingtai_server::auth::AuthIdentities;
     use lingtai_server::ldap::{LdapError, LdapVerifier, MockVerifier};

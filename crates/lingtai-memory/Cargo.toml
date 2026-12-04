@@ -8,6 +8,11 @@ license.workspace = true
 [dependencies]
 lingtai-types.workspace = true
 lingtai-store.workspace = true
+# 批 13b T4（D-1 甲）：Lingtai 门面迁入所需三直接依赖（闭包无环——
+# search/graph/llm 均不依赖 memory）
+lingtai-search.workspace = true
+lingtai-graph.workspace = true
+lingtai-llm.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

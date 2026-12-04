@@ -438,7 +438,7 @@ fn under_root(abs: &str, root: &str) -> bool {
 /// tombstone 只发生在 root 在场可扫而文件消失时（放回可自愈）。返回
 /// 清理文件数。
 async fn cleanup_removed_docs_sources(
-    lt: &lingtai_core::Lingtai,
+    lt: &lingtai_memory::Lingtai,
     machine: &str,
     docs_scanned: &[(String, HashSet<String>)],
 ) -> anyhow::Result<usize> {

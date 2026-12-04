@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer, MemoryDto, RestBackend, render_skill_md};
+use lingtai_memory::Lingtai;
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, ReadResourceRequestParams, ResourceContents, SkillResources,

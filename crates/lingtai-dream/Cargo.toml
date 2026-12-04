@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 lingtai-core.workspace = true
+# 批 13b T4（D-1 甲）：11 pass 传参 `lt: Arc<Lingtai>`——门面本体迁
+# lingtai-memory::facade
+lingtai-memory.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

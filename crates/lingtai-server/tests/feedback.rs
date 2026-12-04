@@ -13,8 +13,8 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use lingtai_core::EVENT_MEMORY_FEEDBACK;
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
 use tower::ServiceExt;
 

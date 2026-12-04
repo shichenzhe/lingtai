@@ -11,9 +11,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::NewEvent;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::webhook_sched::{hmac_sha256_hex, spawn_with_client, tick};
 use lingtai_server::{AppState, WebhookCfg};
 use wiremock::matchers::method;

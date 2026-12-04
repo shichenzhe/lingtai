@@ -21,7 +21,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::backend::Role;
 use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
@@ -31,6 +30,7 @@ use lingtai_dream::promote::{
     GENERALIZE_SYSTEM_PROMPT, PROMOTE_SYSTEM_PROMPT, generalize_memo_key, promote_memo_key,
 };
 use lingtai_dream::promote_pass;
+use lingtai_memory::Lingtai;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

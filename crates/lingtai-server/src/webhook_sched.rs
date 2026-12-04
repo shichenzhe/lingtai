@@ -126,7 +126,7 @@ pub async fn tick(
 /// 单订阅投递（存储层 Err 上抛停本轮后续订阅——下轮自愈，语义同
 /// ingest「失败不推水位」；投递失败本身在内部消化为日志 + kv 计数）。
 async fn deliver_one_sub(
-    lt: &Arc<lingtai_core::Lingtai>,
+    lt: &Arc<lingtai_memory::Lingtai>,
     client: &reqwest::Client,
     sub: &WebhookRecord,
     cfg: &WebhookCfg,

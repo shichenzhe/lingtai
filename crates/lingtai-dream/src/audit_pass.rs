@@ -48,12 +48,12 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{
     ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent, NewMemory, TranscriptRecord,
 };
 use lingtai_core::tpointer::{content_hash16, content_pointer_of, transcript_id_of};
+use lingtai_memory::Lingtai;
 
 use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 

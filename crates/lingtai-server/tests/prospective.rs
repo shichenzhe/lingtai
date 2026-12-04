@@ -19,10 +19,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::{MEMORY_ACK_EVENT_KIND, MEMORY_DUE_EVENT_KIND};
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
 use tower::ServiceExt;
 

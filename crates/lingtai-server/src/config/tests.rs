@@ -1,10 +1,10 @@
 use super::*;
-use lingtai_core::Lingtai;
 use lingtai_core::llm::ChatCfg;
 use lingtai_core::llm::EmbedCfg;
 use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_identity::ldap::validate_ldap;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use std::sync::Arc;
 
 use crate::auth;

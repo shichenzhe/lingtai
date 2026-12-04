@@ -43,8 +43,8 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_memory::Lingtai;
 
 /// 硬提议 conflict 的 reason 前缀（R-M7-2，与 merge candidate 同模式）：
 /// `decay candidate: <n>d unaccessed, confidence <0.2`——前缀即人工可

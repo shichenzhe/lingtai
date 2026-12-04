@@ -21,13 +21,13 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::Event;
 use lingtai_core::index::MemFilter;
 use lingtai_core::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
 };
 use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
+use lingtai_memory::Lingtai;
 
 use crate::{
     GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,

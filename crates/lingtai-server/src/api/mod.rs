@@ -76,11 +76,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lingtai_core::Lingtai;
 use lingtai_core::backend::{Role, ScopeView};
 use lingtai_core::graph::SubGraph;
 use lingtai_core::model::{CoreError, Memory};
 use lingtai_mcp::MemoryDto;
+use lingtai_memory::Lingtai;
 
 use crate::AppState;
 use crate::auth::{AuthContext, ScopeGuard};

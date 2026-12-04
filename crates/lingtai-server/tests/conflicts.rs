@@ -29,12 +29,12 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
 use lingtai_core::backend::StoreBackend;
 use lingtai_core::model::{
     ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewConflict, NewMemory,
 };
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router};
 use tower::ServiceExt;

@@ -43,8 +43,8 @@ mod storage;
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_mcp::MemServer;
+use lingtai_memory::Lingtai;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 

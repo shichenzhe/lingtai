@@ -632,9 +632,9 @@ pub fn execute(args: WatchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
     use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_memory::Lingtai;
     use lingtai_server::{AppState, build_router, build_router_with_auth};
     use std::sync::Arc;
 

@@ -3,12 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_core::model::{MemoryStatus, MemoryType, ProposalPatch};
 use lingtai_mcp::{
     DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, MemoryDto, SessionCaptureEvent,
     capture_event,
 };
+use lingtai_memory::Lingtai;
 use rmcp::ServiceExt;
 
 #[tokio::test]

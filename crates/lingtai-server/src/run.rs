@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use lingtai_core::Lingtai;
 use lingtai_core::SearchTuning;
 use lingtai_core::vector::{Embedder, Reranker};
 use lingtai_identity::ldap::validate_ldap;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 
 use crate::auth;
 use crate::backup;

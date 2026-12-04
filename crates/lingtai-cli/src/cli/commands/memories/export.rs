@@ -123,7 +123,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seed = tokio::runtime::Runtime::new().unwrap();
         seed.block_on(async {
-            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
+            let lt = lingtai_memory::Lingtai::open(dir.path()).unwrap();
             lt.add(lingtai_core::model::NewMemory {
                 type_: lingtai_core::model::MemoryType::Semantic,
                 scope: "personal:hjx".into(),
@@ -190,7 +190,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seed = tokio::runtime::Runtime::new().unwrap();
         seed.block_on(async {
-            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
+            let lt = lingtai_memory::Lingtai::open(dir.path()).unwrap();
             lt.add(lingtai_core::model::NewMemory {
                 type_: lingtai_core::model::MemoryType::Semantic,
                 scope: "personal:hjx".into(),
@@ -258,7 +258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seed = tokio::runtime::Runtime::new().unwrap();
         let u1_id = seed.block_on(async {
-            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
+            let lt = lingtai_memory::Lingtai::open(dir.path()).unwrap();
             let nm = |scope: &str, body: &str| lingtai_core::model::NewMemory {
                 type_: lingtai_core::model::MemoryType::Semantic,
                 scope: scope.into(),

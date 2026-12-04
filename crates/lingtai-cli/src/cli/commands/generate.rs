@@ -1174,13 +1174,13 @@ fn handoff_field(v: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
     use lingtai_core::llm::{ChatCfg, ChatClient};
     use lingtai_core::model::Memory;
     use lingtai_core::model::{
         HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory, NewTranscript,
     };
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_memory::Lingtai;
     use lingtai_server::session_summary::GenState;
     use lingtai_server::{AppState, build_router};
     use std::sync::Arc;
