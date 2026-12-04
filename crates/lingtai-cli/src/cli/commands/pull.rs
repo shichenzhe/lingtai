@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use lingtai_mcp::MemoryDto;
 
+use crate::cli::args::PullArgs;
 use crate::cli::i18n::ctf;
 
 /// 五类 type 的子目录名，兼作 scope 段保留字（防子 scope 与 type 目录撞名）。
@@ -344,12 +345,10 @@ fn cache_root(
     Ok(home.join(".lingtai").join("shared-cache"))
 }
 
-pub fn execute(
-    out: Option<std::path::PathBuf>,
-    settings_path: Option<&std::path::Path>,
-) -> anyhow::Result<()> {
+pub fn execute(args: PullArgs) -> anyhow::Result<()> {
+    let PullArgs { out, config } = args;
     use anyhow::Context;
-    let c = crate::config::settings::resolve_client(settings_path)?;
+    let c = crate::config::settings::resolve_client(config.as_deref())?;
     let root = cache_root(out, &c)?;
     let base = reqwest::Url::parse(&c.server_url)
         .with_context(|| format!("invalid server_url {:?}", c.server_url))?;

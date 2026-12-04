@@ -4,21 +4,21 @@
 //! 原文直出、空结果零输出（hook 契约零噪音）；行数上限在
 //! DUE_CATALOG_LIMIT 单点（due 行稀疏），不设 --max-lines。
 
-use std::path::Path;
-
 use anyhow::Result;
 
 use super::memories::backend;
+use crate::cli::args::DueArgs;
 
-pub fn execute(
-    scope: Option<String>,
-    due_window_secs: u64,
-    settings_path: Option<&Path>,
-) -> Result<()> {
+pub fn execute(args: DueArgs) -> Result<()> {
+    let DueArgs {
+        scope,
+        due_window_secs,
+        config,
+    } = args;
     let rt = tokio::runtime::Runtime::new()?;
     let mems = rt.block_on(async {
         use lingtai_mcp::MemoryBackend as _;
-        backend(settings_path)?
+        backend(config.as_deref())?
             .list_due(scope.as_deref(), due_window_secs)
             .await
     })?;

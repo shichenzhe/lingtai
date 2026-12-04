@@ -1,15 +1,17 @@
 //! config 子命令：管 `[client]` section（key 不带 section 前缀，参照 starter
-//! demo config 命令样式）。`path` 来自顶层 `--config`（缺省 ~/.lingtai/config.toml）。
+//! demo config 命令样式）。`--config` 组级旗标（缺省 ~/.lingtai/config.toml）。
 
 use std::path::Path;
 
 use anyhow::Result;
 
-use crate::cli::args::ConfigCommands;
+use crate::cli::args::{ConfigArgs, ConfigCommands};
 use crate::cli::i18n::ctf;
 use crate::config::settings::Settings;
 
-pub fn execute(command: ConfigCommands, path: Option<&Path>) -> Result<()> {
+pub fn execute(args: ConfigArgs) -> Result<()> {
+    let ConfigArgs { command, config } = args;
+    let path = config.as_deref();
     match command {
         ConfigCommands::Init => init(path)?,
         ConfigCommands::Show => {

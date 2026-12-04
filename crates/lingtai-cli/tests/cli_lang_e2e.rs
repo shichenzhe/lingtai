@@ -96,9 +96,9 @@ fn config_set_confirms_in_both_langs() {
         let cfg = dir.path().join("c.toml");
         // set 需配置文件已存在（load 面语义）——先 init 再 set
         let init = Command::new(env!("CARGO_BIN_EXE_lingtai"))
-            .arg("--config")
+            .args(["config", "--config"])
             .arg(&cfg)
-            .args(["config", "init"])
+            .args(["init"])
             .output()
             .expect("spawn lingtai config init");
         assert!(init.status.success());
@@ -108,14 +108,9 @@ fn config_set_confirms_in_both_langs() {
             None => cmd.env_remove("LT_LANG"),
         };
         let out = cmd
-            .args([
-                "--config",
-                cfg.to_str().unwrap(),
-                "config",
-                "set",
-                "server_url",
-                "http://127.0.0.1:8420",
-            ])
+            .args(["config", "--config"])
+            .arg(cfg.to_str().unwrap())
+            .args(["set", "server_url", "http://127.0.0.1:8420"])
             .output()
             .expect("spawn lingtai config set");
         assert!(out.status.success());

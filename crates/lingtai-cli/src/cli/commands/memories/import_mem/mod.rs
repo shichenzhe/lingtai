@@ -37,6 +37,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::cli::args::ImportArgs;
 use crate::cli::commands::watch;
 use crate::cli::i18n::{ct, ctf};
 use parsers::{Format, ParsedEntry, parse_file, parse_file_with_format};
@@ -96,16 +97,17 @@ struct FileStat {
 
 /// 子命令入口：服务端定位同 ingest/watch 链（`LINGTAI_URL`/`LINGTAI_TOKEN`
 /// env > `~/.lingtai/config.toml` > 默认/不发送），编排走 [`run_with`]。
-pub fn run(
-    format: Format,
-    path: Option<PathBuf>,
-    scope: Option<String>,
-    r#type: Option<String>,
-    dry_run: bool,
-    limit: Option<usize>,
-    settings_path: Option<&Path>,
-) -> Result<()> {
-    let c = crate::config::settings::resolve_client(settings_path)?;
+pub fn run(args: ImportArgs) -> Result<()> {
+    let ImportArgs {
+        format,
+        path,
+        scope,
+        r#type,
+        dry_run,
+        limit,
+        config,
+    } = args;
+    let c = crate::config::settings::resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&c.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
     let auth = c.effective_auth_token().map(str::to_string);

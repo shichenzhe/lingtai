@@ -163,7 +163,7 @@ use lingtai_mcp::{
 };
 
 use super::eval_datasets;
-use crate::cli::args::{EvalDatasetFormat, SowMode};
+use crate::cli::args::{EvalArgs, EvalDatasetFormat, SowMode};
 use crate::cli::i18n::ctf;
 use crate::output::formatter::format_table;
 
@@ -329,29 +329,28 @@ const FILLERS: &[&str] = &[
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
 /// Runtime 跑 [`run_eval`] → 表格 / JSON 输出（stdout 数据通道）。
-/// 平参签名与 main.rs 的 clap 变体解构一一对应（18 参，见 allow）。
-#[allow(clippy::too_many_arguments)]
-pub fn execute(
-    suite: String,
-    dataset_file: Option<PathBuf>,
-    dataset_format: EvalDatasetFormat,
-    ks: Vec<usize>,
-    embedding_url: Option<String>,
-    embedding_model: Option<String>,
-    json: bool,
-    seed: u64,
-    adopt: u32,
-    data_dir: Option<PathBuf>,
-    warmup_secs: u64,
-    pg_dsn: Option<String>,
-    qa_judge: bool,
-    qa_context_date: bool,
-    qa_bootstrap_context: bool,
-    qa_per_query: bool,
-    qa_context_top: Option<usize>,
-    qa_transcript_ctx_budget: Option<usize>,
-    sow: SowMode,
-) -> Result<()> {
+pub fn execute(args: EvalArgs) -> Result<()> {
+    let EvalArgs {
+        suite,
+        dataset_file,
+        dataset_format,
+        k: ks,
+        embedding_url,
+        embedding_model,
+        json,
+        seed,
+        adopt,
+        data_dir,
+        warmup_secs,
+        pg_dsn,
+        qa_judge,
+        qa_context_date,
+        qa_bootstrap_context,
+        qa_per_query,
+        qa_context_top,
+        qa_transcript_ctx_budget,
+        sow,
+    } = args;
     // M38 R-M38-2 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
     // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/
     // 读 env；文案与 --embedding-* 成对校验同族）
@@ -3637,17 +3636,17 @@ mod tests {
     fn adopt_args_parse_and_default_zero() {
         use clap::Parser;
 
-        use crate::cli::args::{Cli, Command};
+        use crate::cli::args::{Cli, Command, EvalArgs};
         // 缺省 0（零漂移：不注入 = 现行为）
         let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
         match cli.command {
-            Command::Eval { adopt, .. } => assert_eq!(adopt, 0),
+            Command::Eval(EvalArgs { adopt, .. }) => assert_eq!(adopt, 0),
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
         // 显式 --adopt 3 → 3
         let cli = Cli::try_parse_from(["lingtai", "eval", "--adopt", "3"]).unwrap();
         match cli.command {
-            Command::Eval { adopt, .. } => assert_eq!(adopt, 3),
+            Command::Eval(EvalArgs { adopt, .. }) => assert_eq!(adopt, 3),
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
         // 负值 / 非数值 / 缺值 → clap u32 拒绝
@@ -6717,27 +6716,27 @@ mod tests {
     /// 失败——不解析数据集、不起 serve、不读 env。
     #[test]
     fn qa_per_query_without_qa_judge_errors() {
-        let err = execute(
-            "synth-zh-100".to_string(),
-            None,
-            EvalDatasetFormat::Auto,
-            vec![5, 20],
-            None,
-            None,
-            false,
-            42,
-            0,
-            None,
-            0,
-            None,  // --pg-dsn 未给（sqlite 形态）
-            false, // --qa-judge 关
-            false,
-            false,
-            true, // 仅 --qa-per-query
-            None, // --qa-context-top 未给
-            None, // --qa-transcript-ctx-budget 未给
-            SowMode::Memory,
-        )
+        let err = execute(EvalArgs {
+            suite: "synth-zh-100".to_string(),
+            dataset_file: None,
+            dataset_format: EvalDatasetFormat::Auto,
+            k: vec![5, 20],
+            embedding_url: None,
+            embedding_model: None,
+            json: false,
+            seed: 42,
+            adopt: 0,
+            data_dir: None,
+            warmup_secs: 0,
+            pg_dsn: None,    // --pg-dsn 未给（sqlite 形态）
+            qa_judge: false, // --qa-judge 关
+            qa_context_date: false,
+            qa_bootstrap_context: false,
+            qa_per_query: true,             // 仅 --qa-per-query
+            qa_context_top: None,           // --qa-context-top 未给
+            qa_transcript_ctx_budget: None, // --qa-transcript-ctx-budget 未给
+            sow: SowMode::Memory,
+        })
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
@@ -6797,12 +6796,12 @@ mod tests {
     fn eval_dataset_format_flag_parses_and_requires_dataset_file() {
         use clap::Parser;
 
-        use crate::cli::args::{Cli, Command};
+        use crate::cli::args::{Cli, Command, EvalArgs};
         // 缺省 auto：--dataset-file 单给不传格式 = 探测路径
         let cli =
             Cli::try_parse_from(["lingtai", "eval", "--dataset-file", "/tmp/ds.json"]).unwrap();
         match cli.command {
-            Command::Eval { dataset_format, .. } => {
+            Command::Eval(EvalArgs { dataset_format, .. }) => {
                 assert_eq!(dataset_format, EvalDatasetFormat::Auto)
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
@@ -6824,7 +6823,7 @@ mod tests {
             ])
             .unwrap();
             match cli.command {
-                Command::Eval { dataset_format, .. } => {
+                Command::Eval(EvalArgs { dataset_format, .. }) => {
                     assert_eq!(dataset_format, expect, "--dataset-format {s}")
                 }
                 other => panic!("应解析为 Eval，实际 {other:?}"),

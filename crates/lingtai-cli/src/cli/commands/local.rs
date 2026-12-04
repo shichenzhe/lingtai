@@ -32,13 +32,16 @@ use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
+use crate::cli::args::LocalArgs;
 use crate::config::settings::{self, ClientSettings};
 
 /// local 子命令入口：解析客户端配置（`LINGTAI_URL` env > settings 文件 > 默认，
 /// 与其它客户端命令同一链）→ 自建 Runtime 运行网关。
-/// `config` 是**网关客户端配置文件**路径，缺省回落顶层客户端 `--config`（main 分发）。
-pub fn run(config: Option<&std::path::Path>) -> Result<()> {
-    let client = settings::resolve_client(config)?;
+/// `--config` 是**网关客户端配置文件**路径（缺省 resolve_client 回落
+/// ~/.lingtai/config.toml）。
+pub fn run(args: LocalArgs) -> Result<()> {
+    let LocalArgs { config } = args;
+    let client = settings::resolve_client(config.as_deref())?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(run_gateway(client))
 }

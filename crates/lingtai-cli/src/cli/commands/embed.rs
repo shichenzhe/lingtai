@@ -6,12 +6,12 @@
 //! （`LINGTAI_URL` / `LINGTAI_TOKEN` env > `~/.lingtai/config.toml` >
 //! 默认/不发送；M8-T2 鉴权头随请求注入）。
 
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::cli::args::EmbedArgs;
 use crate::cli::i18n::ctf;
 use crate::config::settings::resolve_client;
 
@@ -27,8 +27,9 @@ pub struct BackfillReportDto {
 }
 
 /// embed 子命令入口：解析服务端地址后走 [`run`]，stdout 打一行摘要。
-pub fn execute(batch: usize, settings_path: Option<&Path>) -> Result<()> {
-    let client = resolve_client(settings_path)?;
+pub fn execute(args: EmbedArgs) -> Result<()> {
+    let EmbedArgs { batch, config } = args;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);

@@ -22,6 +22,7 @@ use anyhow::{Context, Result, bail};
 use lingtai_mcp::MemoryDto;
 use serde::Deserialize;
 
+use crate::cli::args::WatchArgs;
 use crate::cli::i18n::{ct, ctf};
 
 /// push/pull 单请求整体超时。
@@ -555,13 +556,14 @@ fn write_file(path: &Path, body: &str) -> Result<()> {
 
 /// watch 子命令入口：解析服务端地址与目录后进 [`run_daemon_with`]。
 /// 目录解析：`--dir` > settings `[client] memory_dir`；两者皆空 → 报错退出。
-pub fn execute(
-    dir: Option<std::path::PathBuf>,
-    debounce_ms: u64,
-    pull_secs: u64,
-    settings_path: Option<&Path>,
-) -> Result<()> {
-    let c = crate::config::settings::resolve_client(settings_path)?;
+pub fn execute(args: WatchArgs) -> Result<()> {
+    let WatchArgs {
+        dir,
+        debounce_ms,
+        pull_secs,
+        config,
+    } = args;
+    let c = crate::config::settings::resolve_client(config.as_deref())?;
     let dir = match dir {
         Some(d) => d,
         None if !c.memory_dir.trim().is_empty() => std::path::PathBuf::from(&c.memory_dir),

@@ -26,6 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::cli::args::LoginArgs;
 use crate::config::settings::{Settings, mask_secret, resolve_client};
 use lingtai_ingest::extract::machine_name;
 
@@ -48,13 +49,14 @@ pub(crate) struct LoginGranted {
 /// login 子命令入口：定位服务端 → 交互读凭证 → POST → 落盘 + stdout 确认行。
 /// `ttl_secs`（M54 Task 2）：`--ttl-secs` 直传（None/0 = 永久——与缺省
 /// 同义；服务端钳 60..31_536_000）。
-pub fn execute(
-    label: Option<String>,
-    ttl_secs: Option<u64>,
-    settings_path: Option<&Path>,
-) -> Result<()> {
+pub fn execute(args: LoginArgs) -> Result<()> {
+    let LoginArgs {
+        label,
+        ttl_secs,
+        config,
+    } = args;
     // 服务端定位先于交互（坏 server_url 早失败，不浪费用户一次密码输入）
-    let client = resolve_client(settings_path)?;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let username = read_username()?;
@@ -64,7 +66,14 @@ pub fn execute(
             .context("读取密码失败（非交互环境请设置 LINGTAI_PASSWORD 环境变量）")?,
     };
     let label = resolve_label(label);
-    let line = login_and_store(&base, &username, &password, &label, ttl_secs, settings_path)?;
+    let line = login_and_store(
+        &base,
+        &username,
+        &password,
+        &label,
+        ttl_secs,
+        config.as_deref(),
+    )?;
     println!("{line}");
     Ok(())
 }

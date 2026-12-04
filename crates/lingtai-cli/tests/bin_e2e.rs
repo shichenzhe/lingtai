@@ -807,9 +807,9 @@ async fn ldap_login_container_e2e() {
     // （如交互读挂起）时 fail 而非 hang 整个测试
     let client_cfg = dir.path().join("client.toml");
     let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
-        .args(["--config"])
+        .args(["login", "--config"])
         .arg(&client_cfg)
-        .args(["login", "--label", "e2e-ldap"])
+        .args(["--label", "e2e-ldap"])
         .env("LINGTAI_PASSWORD", "alicepass")
         .env("LINGTAI_URL", format!("http://127.0.0.1:{port}"))
         .stdin(Stdio::piped())
@@ -984,9 +984,9 @@ async fn login_ttl_full_chain_e2e() {
     let dir = tempfile::tempdir().unwrap();
     let client_cfg = dir.path().join("client.toml");
     let mut login = tokio::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
-        .args(["--config"])
+        .args(["login", "--config"])
         .arg(&client_cfg)
-        .args(["login", "--label", "ttl-e2e", "--ttl-secs", "60"])
+        .args(["--label", "ttl-e2e", "--ttl-secs", "60"])
         .env("LINGTAI_PASSWORD", "pw-ttl-e2e")
         .env("LINGTAI_URL", &base)
         .stdin(Stdio::piped())

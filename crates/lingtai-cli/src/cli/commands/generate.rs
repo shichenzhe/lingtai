@@ -45,7 +45,7 @@ use anyhow::{Context, Result, bail};
 // 同源的单点）——gen 面仅消费 render_skill_md，其余两件经其内部调用。
 use lingtai_mcp::{MemoryDto, render_skill_md};
 
-use crate::cli::args::GenerateTarget;
+use crate::cli::args::{GenerateArgs, GenerateTarget};
 use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::resolve_client;
 
@@ -116,22 +116,20 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUST_MODE_ME: &str = "default";
 
 /// generate 子命令入口：解析服务端地址后走 [`run`]。
-/// 10 参系 run() 的 M44/M77 additive 尾扩同款（聚合 struct 只挪测试调用
-/// 点无行为收益——allow 就地记因，先例见 run()）。
-#[allow(clippy::too_many_arguments)]
-pub fn execute(
-    target: GenerateTarget,
-    out: Option<PathBuf>,
-    scope: Option<String>,
-    project: Option<String>,
-    machine: Option<String>,
-    agent: Option<String>,
-    per_memory: Option<usize>,
-    negatives: Option<usize>,
-    limit: Option<usize>,
-    settings_path: Option<&Path>,
-) -> Result<()> {
-    let client = resolve_client(settings_path)?;
+pub fn execute(args: GenerateArgs) -> Result<()> {
+    let GenerateArgs {
+        target,
+        out,
+        scope,
+        project,
+        machine,
+        agent,
+        per_memory,
+        negatives,
+        limit,
+        config,
+    } = args;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);

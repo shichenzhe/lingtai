@@ -14,7 +14,9 @@ use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_server::{AppState, build_router_with_auth};
 
-use crate::cli::args::GenerateTarget;
+use crate::cli::args::{
+    AddArgs, DueArgs, EmbedArgs, GenerateArgs, GenerateTarget, GetArgs, SearchArgs, ViewArgs,
+};
 use crate::cli::commands::generate;
 use crate::cli::commands::{due, embed, memories};
 
@@ -74,28 +76,33 @@ fn all_client_commands_pass_with_token_config() {
     let with_tok = config_at(&cfg_dir.path().join("with.toml"), &base, Some(TOK));
 
     // add（stdout 末行 ULID；此处只断言成功）
-    memories::add::execute(
-        "鉴权端到端：客户端全链 token 注入冒烟正文".into(),
-        Some("episodic".into()),
-        Some("鉴权e2e".into()),
-        Some("personal:e2e".into()),
-        vec![],
-        Some(&with_tok),
-    )
+    memories::add::execute(AddArgs {
+        text: "鉴权端到端：客户端全链 token 注入冒烟正文".into(),
+        r#type: Some("episodic".into()),
+        title: Some("鉴权e2e".into()),
+        scope: Some("personal:e2e".into()),
+        tags: vec![],
+        config: Some(with_tok.clone()),
+    })
     .unwrap();
 
     // search / view：走同一 backend 链，输出 stdout
-    memories::search::execute(
-        "鉴权 端到端".into(),
-        None,
-        None,
-        20,
-        false,
-        false,
-        Some(&with_tok),
-    )
+    memories::search::execute(SearchArgs {
+        q: "鉴权 端到端".into(),
+        r#type: None,
+        scope: None,
+        limit: 20,
+        csv: false,
+        json: false,
+        config: Some(with_tok.clone()),
+    })
     .unwrap();
-    memories::view::execute(Some("personal:e2e".into()), 10, Some(&with_tok)).unwrap();
+    memories::view::execute(ViewArgs {
+        scope: Some("personal:e2e".into()),
+        max_lines: 10,
+        config: Some(with_tok.clone()),
+    })
+    .unwrap();
 
     // get：经同链 backend 取一条命中 id（add 已入库）
     let be = memories::backend(Some(&with_tok)).unwrap();
@@ -103,26 +110,34 @@ fn all_client_commands_pass_with_token_config() {
         .block_on(be.search_with_limit("鉴权", None, None, 5))
         .unwrap();
     assert!(!hits.is_empty(), "add 后 search 应命中");
-    memories::get::execute(hits[0].id.clone(), Some(&with_tok)).unwrap();
+    memories::get::execute(GetArgs {
+        id: hits[0].id.clone(),
+        config: Some(with_tok.clone()),
+    })
+    .unwrap();
 
     // generate：agents-md 产物落盘
-    generate::execute(
-        GenerateTarget::AgentsMd,
-        Some(work.path().join("AGENTS.md")),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(&with_tok),
-    )
+    generate::execute(GenerateArgs {
+        target: GenerateTarget::AgentsMd,
+        out: Some(work.path().join("AGENTS.md")),
+        scope: None,
+        project: None,
+        machine: None,
+        agent: None,
+        per_memory: None,
+        negatives: None,
+        limit: None,
+        config: Some(with_tok.clone()),
+    })
     .unwrap();
     assert!(work.path().join("AGENTS.md").exists());
 
     // embed：未配 embedder → 200 embedded=0（鉴权面只看不再 401）
-    embed::execute(4, Some(&with_tok)).unwrap();
+    embed::execute(EmbedArgs {
+        batch: 4,
+        config: Some(with_tok.clone()),
+    })
+    .unwrap();
 }
 
 /// 不带 token：全命令被 401 拒（错误消息透出 401，退出码 1）。
@@ -135,45 +150,71 @@ fn all_client_commands_rejected_401_without_token() {
     let base = spawn_authed_serve(&rt, data.path());
     let no_tok = config_at(&cfg_dir.path().join("without.toml"), &base, None);
 
-    let e = memories::add::execute(
-        "无凭证写入应被拒".into(),
-        Some("episodic".into()),
-        None,
-        None,
-        vec![],
-        Some(&no_tok),
-    )
+    let e = memories::add::execute(AddArgs {
+        text: "无凭证写入应被拒".into(),
+        r#type: Some("episodic".into()),
+        title: None,
+        scope: None,
+        tags: vec![],
+        config: Some(no_tok.clone()),
+    })
     .unwrap_err();
     assert!(e.to_string().contains("401"), "add: {e}");
 
-    let e = memories::search::execute("任何词".into(), None, None, 20, false, false, Some(&no_tok))
-        .unwrap_err();
+    let e = memories::search::execute(SearchArgs {
+        q: "任何词".into(),
+        r#type: None,
+        scope: None,
+        limit: 20,
+        csv: false,
+        json: false,
+        config: Some(no_tok.clone()),
+    })
+    .unwrap_err();
     assert!(e.to_string().contains("401"), "search: {e}");
 
-    let e = memories::get::execute("01ANYTHING".into(), Some(&no_tok)).unwrap_err();
+    let e = memories::get::execute(GetArgs {
+        id: "01ANYTHING".into(),
+        config: Some(no_tok.clone()),
+    })
+    .unwrap_err();
     assert!(e.to_string().contains("401"), "get: {e}");
 
     // due 命令同链鉴权（缺省窗口 24h——401 面与窗口值无关）
-    let e = memories::view::execute(None, 10, Some(&no_tok)).unwrap_err();
+    let e = memories::view::execute(ViewArgs {
+        scope: None,
+        max_lines: 10,
+        config: Some(no_tok.clone()),
+    })
+    .unwrap_err();
     assert!(e.to_string().contains("401"), "view: {e}");
-    let e = due::execute(None, 86_400, Some(&no_tok)).unwrap_err();
+    let e = due::execute(DueArgs {
+        scope: None,
+        due_window_secs: 86_400,
+        config: Some(no_tok.clone()),
+    })
+    .unwrap_err();
     assert!(e.to_string().contains("401"), "due: {e}");
 
-    let e = generate::execute(
-        GenerateTarget::AgentsMd,
-        Some(work.path().join("AGENTS.md")),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(&no_tok),
-    )
+    let e = generate::execute(GenerateArgs {
+        target: GenerateTarget::AgentsMd,
+        out: Some(work.path().join("AGENTS.md")),
+        scope: None,
+        project: None,
+        machine: None,
+        agent: None,
+        per_memory: None,
+        negatives: None,
+        limit: None,
+        config: Some(no_tok.clone()),
+    })
     .unwrap_err();
     assert!(e.to_string().contains("401"), "generate: {e}");
 
-    let e = embed::execute(4, Some(&no_tok)).unwrap_err();
+    let e = embed::execute(EmbedArgs {
+        batch: 4,
+        config: Some(no_tok.clone()),
+    })
+    .unwrap_err();
     assert!(e.to_string().contains("401"), "embed: {e}");
 }

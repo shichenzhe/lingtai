@@ -21,6 +21,7 @@ use lingtai_ingest::extract::{
     IngestSegment, IngestStats, Redactor, machine_name, segment_session,
 };
 
+use crate::cli::args::IngestArgs;
 use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::{resolve_client, resolve_vision};
 
@@ -75,21 +76,22 @@ pub(crate) struct VisionCtx<'a> {
 }
 
 /// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
-pub fn execute(
-    agent: String,
-    path: Option<PathBuf>,
-    since: Option<String>,
-    limit: Option<usize>,
-    dry_run: bool,
-    settings_path: Option<&Path>,
-) -> Result<()> {
+pub fn execute(args: IngestArgs) -> Result<()> {
+    let IngestArgs {
+        agent,
+        path,
+        since,
+        limit,
+        dry_run,
+        config,
+    } = args;
     let ad = registry(&agent)?;
-    let client = resolve_client(settings_path)?;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
     // M82：[llm.vision]（文件不存在/无段 → None = 不做图片识别，零漂移）
-    let vision = resolve_vision(settings_path)?;
+    let vision = resolve_vision(config.as_deref())?;
     let rt = tokio::runtime::Runtime::new()?;
     let rep = rt.block_on(run_import_with(
         ad,
