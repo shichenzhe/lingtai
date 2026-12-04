@@ -111,8 +111,8 @@ err.export.denied_h1:
   zh: '403 · 需要管理员权限'
   en: '403 · Administrator access required'
 err.export.denied_p:
-  zh: "数据导出仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。自助导出可用 <code>lingtai export</code> CLI。"
-  en: 'Data export is restricted to superadmins (users-table <code>is_admin</code> accounts, or the bootstrap-token holder). For self-service export use the <code>lingtai export</code> CLI.'
+  zh: "数据导出仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。自助导出可用 <code>lingtai memory export</code> CLI。"
+  en: 'Data export is restricted to superadmins (users-table <code>is_admin</code> accounts, or the bootstrap-token holder). For self-service export use the <code>lingtai memory export</code> CLI.'
 
 # ---- 实体清单/邻域页 /graph/entities ----
 graph.entity.notfound.h1:
@@ -227,8 +227,8 @@ export.h1:
   zh: '数据导出'
   en: 'Data export'
 export.intro:
-  zh: "导出为单文件 Markdown（记忆层全状态逐条 + 可选 transcripts 原文，\n逐条 frontmatter 口径与 <code>lingtai export</code> CLI 一致）。"
-  en: 'Export as a single Markdown file (every memory row in every status + optional raw transcripts; per-row frontmatter matches the <code>lingtai export</code> CLI).'
+  zh: "导出为单文件 Markdown（记忆层全状态逐条 + 可选 transcripts 原文，\n逐条 frontmatter 口径与 <code>lingtai memory export</code> CLI 一致）。"
+  en: 'Export as a single Markdown file (every memory row in every status + optional raw transcripts; per-row frontmatter matches the <code>lingtai memory export</code> CLI).'
 export.scope_label:
   zh: 'scope 前缀过滤（缺省全部，如 <code>personal:alice</code>）'
   en: 'scope prefix filter (default: all, e.g. <code>personal:alice</code>)'

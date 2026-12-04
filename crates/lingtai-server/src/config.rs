@@ -244,7 +244,7 @@ pub struct LlmCfg {
 #[serde(default)]
 pub struct GenCfg {
     /// L0 会话摘要端点开关：false = `GET /api/l0` 404（R-M13-6：配置性
-    /// 关停 = 能力不存在——端点不撒谎，`lingtai gen` 侧降级省段）。
+    /// 关停 = 能力不存在——端点不撒谎，`lingtai generate` 侧降级省段）。
     /// **缺省 true**。
     pub l0: bool,
     /// L0 输入窗口：最近会话数 N（钳 ≥1；不足 N 返回现有全部）。

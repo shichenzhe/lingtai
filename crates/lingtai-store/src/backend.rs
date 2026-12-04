@@ -1326,7 +1326,7 @@ pub trait StoreBackend: Send + Sync {
     async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64>;
 
     /// ack 消费确认：`trigger_at`/`fired_at` 双置
-    /// NULL（行保留——普通记忆化，可检索，不再提醒；`index --due` 的
+    /// NULL（行保留——普通记忆化，可检索，不再提醒；`lingtai due` 的
     /// 查询条件天然排除）、刷新 modified_at（生命周期终结是可观察变更），
     /// 同事务 INSERT events（kind = [`MEMORY_ACK_EVENT_KIND`]，payload
     /// `{memory_id}`——due→ack 成对可查）。**事件 actor = `actor` 入参**

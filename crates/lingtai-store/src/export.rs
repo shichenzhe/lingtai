@@ -208,7 +208,7 @@ fn scope_dir(scope: &str) -> Option<String> {
 /// 单条记忆的 Markdown 文件内容：frontmatter + 空行 + body。
 /// （pub 供 serve UI 导出复用——单文件流式下载逐条嵌同款口径。）
 /// 带 TTL 的行附 `expires`
-/// 键（无 TTL 不出键——既有导出形态零漂移）；`lingtai import` 的
+/// 键（无 TTL 不出键——既有导出形态零漂移）；`lingtai memory import` 的
 /// 本家 mirror 格式读回该键还原 TTL（他牌格式无此键恒永续）。
 /// prospective 两键同族追加——`trigger_at`/
 /// `fired_at`（无 trigger 不出键——零漂移）；fired 状态一并导出，

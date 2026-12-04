@@ -148,7 +148,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         .call_tool(
             CallToolRequestParams::new("memory_add").with_arguments(args(serde_json::json!({
                 "type": "procedural",
-                "body": "发布前跑 lingtai export 校验",
+                "body": "发布前跑 lingtai memory export 校验",
                 "title": "发布检查单",
                 "tags": ["release"],
             }))),
@@ -169,7 +169,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         )
         .await?;
     let got_v = got.structured_content.expect("memory_get 结构化输出");
-    assert_eq!(got_v["body"], "发布前跑 lingtai export 校验");
+    assert_eq!(got_v["body"], "发布前跑 lingtai memory export 校验");
     // sources_readable 三态之 false：该记忆无 lt:t:/lt:e: 指针（spec §A4-3
     // additive 键；R-M34-5 起两类指针任一在场才 true）
     assert_eq!(got_v["sources_readable"], false, "{got_v}");
@@ -779,7 +779,7 @@ async fn skills_list_and_read_resource_over_stdio_gateway() -> anyhow::Result<()
         "type": "procedural",
         "scope": "personal:default",
         "title": "发布检查单",
-        "body": "发布前跑 lingtai export 校验",
+        "body": "发布前跑 lingtai memory export 校验",
         "confidence": 0.8,
         "status": "active",
         "tags": [],

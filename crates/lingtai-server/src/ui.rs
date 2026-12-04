@@ -1246,7 +1246,7 @@ async fn export_download(
 
     let now = chrono::Utc::now();
     let mut md = format!(
-        "# lingtai export\n\n\
+        "# lingtai memory export\n\n\
          - generated: {}\n\
          - scope filter: {}\n\
          - memories: {} rows（全状态）\n\

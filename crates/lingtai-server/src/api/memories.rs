@@ -1049,7 +1049,7 @@ pub(super) struct DueQuery {
 /// （[`StoreBackend::list_fired_triggers`]：`fired_at IS NOT NULL AND
 /// fired_at > now-window AND trigger_at IS NOT NULL`——ack 双置 NULL 天然
 /// 出局）的 `MemoryDto` 列表，fired_at 升序（最老先呈现）。消费面 =
-/// CLI `lingtai index --due`（hooks session-start 第三段注入）经
+/// CLI `lingtai due`（hooks session-start 第三段注入）经
 /// RestBackend 中继本路由——目录行渲染在 mcp `render_due_catalog`
 /// 客户端单源（skill 目录同范式：本路由出 JSON 行）。
 ///

@@ -784,8 +784,8 @@ pub trait MemoryBackend: Send + Sync {
     /// `fired_at IS NOT NULL AND fired_at > now - window_secs AND
     /// trigger_at IS NOT NULL`（ack 双置 NULL 天然出局；缺省窗口语义由
     /// 调用方承担——CLI `--due-window-secs` 缺省 86400）。**消费面 =
-    /// CLI `lingtai index --due`**（hooks session-start 第三段注入的
-    /// 数据源，[`render_due_catalog`] 单源渲染）——index --skills 的
+    /// CLI `lingtai due`**（hooks session-start 第三段注入的
+    /// 数据源，[`render_due_catalog`] 单源渲染）——`lingtai skills` 的
     /// `list_skills` 同范式（scope 段语法透传存储层，None = 无过滤全库
     /// ；可见性执法在 serve reader 门/行级视图——MCP 无 due 工具面
     /// 〔spec §六：reminder_ack 之外不加工具〕，本面无身份钳制接线）。
@@ -1634,7 +1634,7 @@ impl MemServer {
     }
 
     /// （M92）skill 目录：active procedural 记忆的投影目录——与
-    /// `lingtai gen --target skill-md` 落盘产物同一内容源（库内改即
+    /// `lingtai generate --target skill-md` 落盘产物同一内容源（库内改即
     /// 生效，不落地文件）。scope 钳制同 memory_search（非超管强制本人库，
     /// resolve_scope 17 臂同款）；limit 钳 [1,200]（gen LIST_LIMIT 契约
     /// 对齐）。

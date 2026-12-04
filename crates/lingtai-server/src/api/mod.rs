@@ -138,7 +138,7 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         .route("/api/capture", post(capture))
         .route("/api/index", get(index_view))
         // M96（T7，spec §六）：到期目录——已触发未 ack 行列表（CLI
-        // `index --due` 经 RestBackend 中继的数据源，hooks 第三段注入）。
+        // `lingtai due` 经 RestBackend 中继的数据源，hooks 第三段注入）。
         // additive 路由：门沿 GET /api/memories（scope 段基 reader /
         // 无 scope 行级视图），渲染在 mcp render_due_catalog 客户端单源。
         .route("/api/due", get(due_list))

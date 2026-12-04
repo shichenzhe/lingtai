@@ -19,7 +19,7 @@ async fn direct_backend_crud() {
     let m = b
         .add(MemoryAddRequest {
             type_: "procedural".into(),
-            body: "发布前跑 lingtai export 校验".into(),
+            body: "发布前跑 lingtai memory export 校验".into(),
             title: None,
             scope: Some("personal:hjx".into()),
             tags: vec![],
@@ -34,7 +34,7 @@ async fn direct_backend_crud() {
     let found = b.search("export 校验", None, None).await.unwrap().hits;
     assert!(found.iter().any(|x| x.id == m.id));
     let got = b.get(&m.id).await.unwrap().unwrap();
-    assert_eq!(got.body, "发布前跑 lingtai export 校验");
+    assert_eq!(got.body, "发布前跑 lingtai memory export 校验");
 }
 
 #[tokio::test]
@@ -3128,7 +3128,7 @@ async fn skill_list_and_read_wire_projection() {
             type_: MemoryType::Procedural,
             scope: "personal:default".into(),
             title: Some("发布流程".into()),
-            body: "发布前跑 lingtai export 校验，通过后打 tag 并发版公告".into(),
+            body: "发布前跑 lingtai memory export 校验，通过后打 tag 并发版公告".into(),
             confidence: 0.9,
             status: MemoryStatus::Active,
             tags: vec![],
