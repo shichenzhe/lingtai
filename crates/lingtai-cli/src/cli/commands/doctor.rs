@@ -25,7 +25,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 防系统代理把连通性自检劫持成慢代理停顿/黑洞）+ 整体超时（连接→响应
 /// 体读完）+ 鉴权头注入（M8-T2：token 配置时两项检测都带凭证）。
 fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
-    Ok(lingtai_core::http::lingtai_client()
+    Ok(lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()?)

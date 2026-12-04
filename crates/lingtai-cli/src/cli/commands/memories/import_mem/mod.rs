@@ -234,7 +234,7 @@ pub(crate) async fn run_with(
     }
 
     if !dry_run && win > 0 {
-        let client = lingtai_core::http::lingtai_client()
+        let client = lingtai_llm::http::lingtai_client()
             .timeout(HTTP_TIMEOUT)
             .default_headers(lingtai_mcp::auth_headers(auth))
             .build()

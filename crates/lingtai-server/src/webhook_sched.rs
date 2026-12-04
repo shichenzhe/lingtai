@@ -9,7 +9,7 @@
 //! `X-Lingtai-Delivery`（投递 ULID，接收方对账去重）/ `X-Lingtai-
 //! Signature: sha256=<HMAC-SHA256(secret, body)>`（R-M64-6 手写 ipad/
 //! opad，R-M8-2 不引 subtle 同精神——RFC 4231 向量锁测试）。成功 = HTTP
-//! 2xx；超时 10s；**外部端点保留系统代理**（core::http 划界注释：外部
+//! 2xx；超时 10s；**外部端点保留系统代理**（llm::http 划界注释：外部
 //! 端点非 lingtai 自有面）。
 //!
 //! 失败语义（R-M64-3 at-least-once 简化版）：attempts 记 dream_state kv

@@ -277,7 +277,7 @@ mod tests {
             let url = url.clone();
             let bootstrap = bootstrap.clone();
             async move {
-                let resp = lingtai_core::http::lingtai_client()
+                let resp = lingtai_llm::http::lingtai_client()
                     .build()
                     .unwrap()
                     .post(url.join("/api/users").unwrap())
@@ -326,7 +326,7 @@ mod tests {
     /// 同源：initialize → notifications/initialized → tools/call），返回
     /// tools/call 的（SSE）响应体。
     async fn memory_search_via(gw: &str, query: &str, scope: Option<&str>) -> String {
-        let client = lingtai_core::http::lingtai_client().build().unwrap();
+        let client = lingtai_llm::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
             .header("content-type", "application/json")
@@ -381,7 +381,7 @@ mod tests {
     /// 对象；M41），返回 tools/call 的（SSE）响应体。会话三步流与
     /// [`memory_search_via`] 同源（initialize → initialized → tools/call）。
     async fn memory_add_via(gw: &str, body: &str) -> String {
-        let client = lingtai_core::http::lingtai_client().build().unwrap();
+        let client = lingtai_llm::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
             .header("content-type", "application/json")
@@ -435,7 +435,7 @@ mod tests {
     /// 响应体。kind/payload 透传——transcript payload 的 machine/session
     /// 由调用方固定便于底账断言。
     async fn session_capture_via(gw: &str, kind: &str, payload: serde_json::Value) -> String {
-        let client = lingtai_core::http::lingtai_client().build().unwrap();
+        let client = lingtai_llm::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
             .header("content-type", "application/json")

@@ -29,6 +29,7 @@ notify-debouncer-full.workspace = true
 lingtai-server.workspace = true
 lingtai-mcp.workspace = true
 lingtai-core.workspace = true
+lingtai-llm.workspace = true
 lingtai-ingest.workspace = true
 # M82 T5：ImageDescriber impl（async trait——原生 AFIT 不 dyn 兼容，沿
 # workspace 既有 async-trait 惯例）

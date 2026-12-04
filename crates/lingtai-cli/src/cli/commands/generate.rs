@@ -216,7 +216,7 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let http = lingtai_core::http::lingtai_client()
+    let http = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()
@@ -1797,7 +1797,7 @@ mod tests {
 
         let out = tempfile::tempdir().unwrap();
         let path = out.path().join("train.jsonl");
-        let http = lingtai_core::http::lingtai_client().build().unwrap();
+        let http = lingtai_llm::http::lingtai_client().build().unwrap();
         let n = gen_finetune_data(
             &http,
             &base,
@@ -3277,7 +3277,7 @@ mod tests {
             );
         }
         // ② 逐字节一致：同源拉取 DTO（run 同款 fetch_active）→ render_skill_md
-        let http = lingtai_core::http::lingtai_client().build().unwrap();
+        let http = lingtai_llm::http::lingtai_client().build().unwrap();
         let dtos = fetch_active(&http, &base, "procedural", None)
             .await
             .unwrap();

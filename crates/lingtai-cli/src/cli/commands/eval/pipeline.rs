@@ -351,7 +351,7 @@ async fn post_transcript_segment(
         .base
         .join("/api/transcripts")
         .context("join /api/transcripts")?;
-    let resp = lingtai_core::http::lingtai_client()
+    let resp = lingtai_llm::http::lingtai_client()
         .build()
         .unwrap()
         .post(url)

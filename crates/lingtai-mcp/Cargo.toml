@@ -16,6 +16,9 @@ rmcp.workspace = true
 http = "1"
 thiserror.workspace = true
 lingtai-core.workspace = true
+# 批 13b T1：http::lingtai_client 自 core 迁 lingtai-llm（rest.rs 网关
+# 客户端构建点换径）
+lingtai-llm.workspace = true
 # MemIdentity 类型本体在 lingtai-identity（身份域归位），本 crate
 # re-export 保 lingtai_mcp::MemIdentity 引用面零改（mcp 可依赖非
 # server 基础 crate——红线方向 identity 不依赖 mcp 的反向解法）

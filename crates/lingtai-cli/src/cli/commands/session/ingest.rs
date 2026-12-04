@@ -338,7 +338,7 @@ pub(crate) async fn run_import_with(
 
     // 落库：逐段 POST /api/capture（kind=transcript，payload 带 at；
     // owner 不发送——服务端身份面，R-M18-1）
-    let http = lingtai_core::http::lingtai_client()
+    let http = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()

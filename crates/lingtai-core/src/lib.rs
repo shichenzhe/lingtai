@@ -17,7 +17,6 @@
 pub mod backend;
 pub mod export;
 pub mod graph;
-pub mod http;
 pub mod i18n;
 pub mod index;
 pub mod llm;
