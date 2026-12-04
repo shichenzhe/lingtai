@@ -21,11 +21,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::model::{NewTranscript, TranscriptRecord};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router};
+use lingtai_types::model::{NewTranscript, TranscriptRecord};
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m53-t2-bootstrap";

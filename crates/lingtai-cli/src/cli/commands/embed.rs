@@ -82,11 +82,11 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::llm::EmbedCfg;
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
-    use lingtai_core::vector::Embedder;
+    use lingtai_llm::EmbedCfg;
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_search::vector::Embedder;
     use lingtai_server::{AppState, build_router};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
     use serde_json::json;
     use std::sync::Arc;
     use wiremock::matchers::{method, path};

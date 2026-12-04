@@ -19,11 +19,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::backend::NewEdge;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
+use lingtai_store::backend::NewEdge;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
 /// 测试⑤多用户 router 的 bootstrap 超管 token（common 夹具入参）。

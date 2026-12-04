@@ -57,10 +57,10 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::backend::{KnnFilter, NewEdge};
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
+use lingtai_store::backend::{KnnFilter, NewEdge};
+use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
 use crate::common::{
     DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
@@ -530,7 +530,7 @@ fn parse_verdicts(raw: &str, expect: usize) -> anyhow::Result<Vec<Option<Verdict
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::MemoryType;
+    use lingtai_types::model::MemoryType;
 
     fn mem(id: &str, scope: &str, created_at: &str) -> Memory {
         Memory {

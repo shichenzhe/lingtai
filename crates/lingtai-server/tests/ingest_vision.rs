@@ -120,7 +120,7 @@ async fn ingest_sched_describes_docs_images_when_vision_configured() {
         &docs_cfg(),
         roots,
         Some(DocsVisionCfg {
-            cfg: lingtai_core::llm::ChatCfg {
+            cfg: lingtai_llm::ChatCfg {
                 base_url: vision.uri(),
                 model: "test-vlm".to_string(),
                 ..Default::default()
@@ -227,7 +227,7 @@ async fn ingest_sched_non_docs_agent_passes_refs_through_with_vision_configured(
         &cfg,
         roots,
         Some(DocsVisionCfg {
-            cfg: lingtai_core::llm::ChatCfg {
+            cfg: lingtai_llm::ChatCfg {
                 base_url: vision.uri(),
                 model: "test-vlm".to_string(),
                 ..Default::default()

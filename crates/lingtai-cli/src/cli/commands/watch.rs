@@ -632,10 +632,10 @@ pub fn execute(args: WatchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::{DirectBackend, MemServer};
     use lingtai_memory::Lingtai;
     use lingtai_server::{AppState, build_router, build_router_with_auth};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
     use std::sync::Arc;
 
     /// 测试目录守卫（T-C3 TMPDIR 泄漏修复）：本模块的 serve 任务持有
@@ -715,7 +715,7 @@ mod tests {
     }
 
     /// 播种一条 active 文件记忆（sources 指定 rel）。
-    async fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_core::model::Memory {
+    async fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_types::model::Memory {
         lt.add(NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),

@@ -5,8 +5,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use lingtai_core::model::{CoreError, HandoffRecord, HandoffStatus, NewHandoff};
 use lingtai_dream::encode::DEFAULT_OWNER;
+use lingtai_types::model::{CoreError, HandoffRecord, HandoffStatus, NewHandoff};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -403,12 +403,12 @@ pub(crate) async fn audit_handoff_event(
     actor: &str,
     payload: serde_json::Value,
 ) {
-    let e = lingtai_core::model::NewEvent {
+    let e = lingtai_types::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),
         payload,
     };
-    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+    if let Err(err) = lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "handoff 审计事件落库失败（主操作已提交）");
     }
 }
@@ -685,12 +685,12 @@ pub(super) async fn handoff_decline(
     };
     let mut payload = handoff_event_payload(&rec);
     payload["reason"] = serde_json::json!(req.reason);
-    let e = lingtai_core::model::NewEvent {
+    let e = lingtai_types::model::NewEvent {
         kind: HANDOFF_DECLINED_EVENT.to_string(),
         actor: actor.to_string(),
         payload,
     };
-    match lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+    match lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         Ok(_) => (StatusCode::OK, Json(HandoffDto::of_record(&rec))).into_response(),
         Err(err) => error_response(err),
     }

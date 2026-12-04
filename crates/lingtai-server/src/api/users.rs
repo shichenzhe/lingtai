@@ -5,8 +5,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use lingtai_core::backend::{PurgeCounts, PurgeScope};
-use lingtai_core::model::{CoreError, Memory};
+use lingtai_store::backend::{PurgeCounts, PurgeScope};
+use lingtai_types::model::{CoreError, Memory};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -50,7 +50,7 @@ pub(crate) struct UserDto {
 }
 
 impl UserDto {
-    fn of(u: &lingtai_core::backend::UserRecord) -> Self {
+    fn of(u: &lingtai_store::backend::UserRecord) -> Self {
         Self {
             username: u.username.clone(),
             is_admin: u.is_admin,
@@ -81,7 +81,7 @@ pub(crate) struct UserRoleDto {
 }
 
 /// 令牌 wire 形态（M50，spec §3）：`{id, label, created_at}`——源
-/// [`lingtai_core::backend::TokenRecord`] 无 hash 字段 = 编译期锁死泄漏面
+/// [`lingtai_store::backend::TokenRecord`] 无 hash 字段 = 编译期锁死泄漏面
 /// （明文 token 库里本就没有，R-M15-1 沿袭）；id 是吊销的定向键。
 #[derive(serde::Serialize)]
 pub(crate) struct TokenDto {
@@ -91,7 +91,7 @@ pub(crate) struct TokenDto {
 }
 
 impl TokenDto {
-    fn of(t: &lingtai_core::backend::TokenRecord) -> Self {
+    fn of(t: &lingtai_store::backend::TokenRecord) -> Self {
         Self {
             id: t.id,
             label: t.label.clone(),
@@ -106,8 +106,8 @@ impl TokenDto {
 use lingtai_identity::login::user_create_validate;
 
 /// 最后超管锁死 409 响应（R-M15-4）：判定已下沉到 core 的**单语句条件
-/// disable/delete**（[`lingtai_core::backend::StoreBackend::disable_user_guard_last_admin`]
-/// / [`lingtai_core::backend::StoreBackend::delete_user_cascade_guard_last_admin`]，
+/// disable/delete**（[`lingtai_store::backend::StoreBackend::disable_user_guard_last_admin`]
+/// / [`lingtai_store::backend::StoreBackend::delete_user_cascade_guard_last_admin`]，
 /// rows_affected 判定——三步 TOCTOU 窗口收窄到语句内；并发语义注记见
 /// trait 文档）。bootstrap "default" 是配置身份不入 users 表 = 永远有
 /// 兜底入口，但库内至少保留一个超管行是账号体系的完整性要求。
@@ -130,7 +130,7 @@ fn last_admin_locked_response(username: &str) -> Response {
 async fn get_target_user(
     st: &Arc<AppState>,
     username: &str,
-) -> Result<lingtai_core::backend::UserRecord, Response> {
+) -> Result<lingtai_store::backend::UserRecord, Response> {
     match st.lt.store.get_user(username).await {
         Ok(Some(u)) => Ok(u),
         Ok(None) => Err(error_response(anyhow::Error::new(CoreError::NotFound(
@@ -353,7 +353,7 @@ pub(super) async fn users_delete(
 /// 升降超管位——仅超管；缺 is_admin 字段 → 422（serde 拒收）；404 不
 /// 存在（前置 [`get_user`]）；**最后超管锁死**（单语句条件 UPDATE，
 /// R-M50-I3——降级需存在其他超管行，判定与写入同语句原子，
-/// [`lingtai_core::backend::StoreBackend::set_user_admin`] 返 false → 409，
+/// [`lingtai_store::backend::StoreBackend::set_user_admin`] 返 false → 409，
 /// disable/delete 同族）；审计 `user.role_changed`（payload = username +
 /// is_admin）；200 回 `{username, is_admin}`。UI 表单
 /// `/ui/users/{username}/set-admin` 同口径消费（Task 7）。
@@ -714,12 +714,12 @@ pub(super) async fn users_export(
             for m in &bundle.memories {
                 // 标题行防换行破坏结构（text/markdown 无 XSS 面——UI 导出
                 // 同款处理）
-                let title = lingtai_core::export::label(m).replace(['\n', '\r'], " ");
+                let title = lingtai_store::export::label(m).replace(['\n', '\r'], " ");
                 md.push_str(&format!(
                     "### {} · {}\n\n{}\n\n---\n\n",
                     m.id,
                     title,
-                    lingtai_core::export::memory_md(m)
+                    lingtai_store::export::memory_md(m)
                 ));
             }
             md.push_str("## transcripts\n\n");
@@ -728,7 +728,7 @@ pub(super) async fn users_export(
                     "### {} · owner={}\n\n{}\n\n---\n\n",
                     t.id,
                     t.owner,
-                    lingtai_core::export::transcript_md(t, 0)
+                    lingtai_store::export::transcript_md(t, 0)
                 ));
             }
             (

@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use lingtai_core::backend::{Role, Visibility};
+use lingtai_store::backend::{Role, Visibility};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -376,12 +376,12 @@ pub(crate) async fn audit_project_team_event(
         Some(t) => serde_json::json!({ "project": project, "team": t }),
         None => serde_json::json!({ "project": project }),
     };
-    let e = lingtai_core::model::NewEvent {
+    let e = lingtai_types::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),
         payload,
     };
-    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+    if let Err(err) = lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "project_team 审计事件落库失败（主操作已提交）");
     }
 }
@@ -462,12 +462,12 @@ pub(crate) async fn audit_team_event(
     if let Some(r) = role {
         payload["role"] = serde_json::json!(r);
     }
-    let e = lingtai_core::model::NewEvent {
+    let e = lingtai_types::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),
         payload,
     };
-    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+    if let Err(err) = lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "team 审计事件落库失败（主操作已提交）");
     }
 }
@@ -690,7 +690,7 @@ pub(crate) fn scope_meta_validate(
 ///
 /// 违例元组沿 DAO 行原样回传（project 为裸 slug，team 为两段全形）——409
 /// 明细与 /api/project-team 管理面同一身份口径。比对注意：DAO 的
-/// [`lingtai_core::backend::ProjectTeamRow`] project 是裸 slug，而
+/// [`lingtai_store::backend::ProjectTeamRow`] project 是裸 slug，而
 /// scope_meta 行与 override scope 是两段全形——查表与 override 匹配前统一
 /// `project:{slug}` 全形（brief 原稿直接以 m.project 查 metas，裸 slug 永不
 /// 命中 = 四收口静默失效 + 私有 team 恒误报，计划缺陷；M44 行契约为准）。
@@ -701,7 +701,7 @@ pub(crate) async fn ceiling_violations(
     project_override: Option<(&str, Visibility)>,
     team_override: Option<(&str, Visibility)>,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    use lingtai_core::backend::StoreBackend;
+    use lingtai_store::backend::StoreBackend;
     let maps = StoreBackend::list_project_team(&*st.lt.store).await?;
     let metas = StoreBackend::list_scope_meta(&*st.lt.store).await?;
     let vis = |scope: &str| {
@@ -919,12 +919,12 @@ pub(crate) async fn audit_scope_meta_event(
     scope: &str,
     visibility: &str,
 ) {
-    let e = lingtai_core::model::NewEvent {
+    let e = lingtai_types::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),
         payload: serde_json::json!({ "scope": scope, "visibility": visibility }),
     };
-    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+    if let Err(err) = lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "scope_meta 审计事件落库失败（主操作已提交）");
     }
 }

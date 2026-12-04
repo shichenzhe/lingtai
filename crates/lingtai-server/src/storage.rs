@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use lingtai_core::graph::GraphBackend;
-use lingtai_core::llm::ChatClient;
-use lingtai_core::pg::PgStore;
-use lingtai_core::sqlite::DEFAULT_DIMS;
+use lingtai_graph::GraphBackend;
+use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
+use lingtai_store::pg::PgStore;
+use lingtai_store::sqlite::DEFAULT_DIMS;
 
 use crate::config::{ServeConfig, ServerRole, role_name, validate_cluster_role};
 
@@ -68,7 +68,7 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
     // M24：图后端归一前置（未知取值启动报错，两入口同源收口）。age
     // 需同库 PG（同事务前提）；neo4j 跨服务与存储解耦；解析先于任何
     // 连接动作（无网络触碰——错误面与 R-M23-5 同口径）
-    let graph_kind = lingtai_core::graph::GraphBackendKind::parse(
+    let graph_kind = lingtai_graph::GraphBackendKind::parse(
         cfg.storage
             .graph
             .graph_backend
@@ -81,24 +81,21 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
     validate_cluster_role(cfg, None)?;
     let lt = match kind {
         StorageKind::Sqlite => match graph_kind {
-            lingtai_core::graph::GraphBackendKind::Relational => {
-                Lingtai::open_with_dims(&data_dir, dims).with_context(|| {
-                    format!("open lingtai sqlite data dir {}", data_dir.display())
-                })?
-            }
-            lingtai_core::graph::GraphBackendKind::Age => anyhow::bail!(
+            lingtai_graph::GraphBackendKind::Relational => Lingtai::open_with_dims(&data_dir, dims)
+                .with_context(|| format!("open lingtai sqlite data dir {}", data_dir.display()))?,
+            lingtai_graph::GraphBackendKind::Age => anyhow::bail!(
                 "graph_backend = \"age\" 仅 postgres 存储可用（AGE 图与业务表同库\
                  同事务前提，R-M23-2）；sqlite 存储可选 \"neo4j\"（跨服务镜像，\
                  M24 spec §12.20）或保持缺省 \"relational\"（递归 CTE 零漂移）"
             ),
-            lingtai_core::graph::GraphBackendKind::Neo4j => {
+            lingtai_graph::GraphBackendKind::Neo4j => {
                 // 解耦首例：sqlite 库（事实源）+ Neo4j 图镜像（查询面）
                 std::fs::create_dir_all(&data_dir)
                     .with_context(|| format!("create data dir {}", data_dir.display()))?;
-                let store = Arc::new(lingtai_core::sqlite::SqliteStore::open_with_dims(
+                let store = Arc::new(lingtai_store::sqlite::SqliteStore::open_with_dims(
                     &data_dir.join("lingtai.db"),
                     dims,
-                )?) as Arc<dyn lingtai_core::backend::StoreBackend>;
+                )?) as Arc<dyn lingtai_store::backend::StoreBackend>;
                 let neo4j = attach_neo4j(cfg, Arc::clone(&store)).await?;
                 let lt = Lingtai::open_with_backend(&data_dir, store)
                     .await
@@ -123,7 +120,7 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             // M16（spec §12.12-5）：bm25_backend 归一（未知取值启动报错，
             // serve/cli 两入口同源经本工厂收口——cli 的 serve 子命令读同
             // 形 TOML 后走 [`crate::run`] → 本函数）
-            let bm25 = lingtai_core::pg::Bm25Backend::parse(&pg.bm25_backend)?;
+            let bm25 = lingtai_store::pg::Bm25Backend::parse(&pg.bm25_backend)?;
             // M49(spec §3)第 2 刀：api 禁 tantivy（分派前已查过 sqlite 面，
             // 函数幂等——all+PG 二次调用无害）。
             validate_cluster_role(cfg, Some(bm25))?;
@@ -160,9 +157,9 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
                 None
             };
             match graph_kind {
-                lingtai_core::graph::GraphBackendKind::Relational => {}
-                lingtai_core::graph::GraphBackendKind::Age => {
-                    let age = lingtai_core::graph::AgeGraph::attach(dsn).await?;
+                lingtai_graph::GraphBackendKind::Relational => {}
+                lingtai_graph::GraphBackendKind::Age => {
+                    let age = lingtai_graph::AgeGraph::attach(dsn).await?;
                     store.set_edge_sync(Arc::new(age.clone()));
                     let lt = Lingtai::open_with_backend(&data_dir, Arc::new(store))
                         .await
@@ -180,8 +177,8 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
                     lt.set_graph_backend(Arc::new(age));
                     return Ok((Arc::new(lt), kind));
                 }
-                lingtai_core::graph::GraphBackendKind::Neo4j => {
-                    let store = Arc::new(store) as Arc<dyn lingtai_core::backend::StoreBackend>;
+                lingtai_graph::GraphBackendKind::Neo4j => {
+                    let store = Arc::new(store) as Arc<dyn lingtai_store::backend::StoreBackend>;
                     let neo4j = attach_neo4j(cfg, Arc::clone(&store)).await?;
                     let lt = Lingtai::open_with_backend(&data_dir, store)
                         .await
@@ -209,13 +206,13 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
 }
 
 /// M24（spec §12.20，R-M24-2）：`[storage.graph.neo4j]` 参数齐备性校验 +
-/// [`lingtai_core::graph::Neo4jGraph::attach`]（连不上明确报错不静默
+/// [`lingtai_graph::Neo4jGraph::attach`]（连不上明确报错不静默
 /// 回落——attach 面文案点名配置键 + 脱敏 uri）。uri/user/password
 /// 三键必填，缺任一指名报错。
 async fn attach_neo4j(
     cfg: &ServeConfig,
-    store: Arc<dyn lingtai_core::backend::StoreBackend>,
-) -> anyhow::Result<lingtai_core::graph::Neo4jGraph> {
+    store: Arc<dyn lingtai_store::backend::StoreBackend>,
+) -> anyhow::Result<lingtai_graph::Neo4jGraph> {
     let n = &cfg.storage.graph.neo4j;
     let uri = n.uri.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -235,20 +232,20 @@ async fn attach_neo4j(
              （R-M24-2：三键 uri/user/password 须齐备）"
         )
     })?;
-    lingtai_core::graph::Neo4jGraph::attach(uri, user, password, store).await
+    lingtai_graph::Neo4jGraph::attach(uri, user, password, store).await
 }
 
 /// M24：Neo4j 图挂载（open 链 neo4j 分支共用——sqlite/PG 两存储同款）：
 /// 启动全量 rebuild（镜像收敛点——上轮镜像落后在此抹平）→ 门面替换图
 /// 后端 + 注入边镜像槽（成对，replace_edges 提交后分派）。
-async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_core::graph::Neo4jGraph) -> anyhow::Result<()> {
+async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_graph::Neo4jGraph) -> anyhow::Result<()> {
     let n = neo4j
         .rebuild_graph()
         .await
         .context("Neo4j 图谱启动全量重建（M24 rebuild_graph——镜像收敛点）")?;
     tracing::info!(edges = n, "Neo4j graph rebuilt from memory_edges (M24)");
     let neo4j = Arc::new(neo4j);
-    lt.set_graph_backend(Arc::clone(&neo4j) as Arc<dyn lingtai_core::graph::GraphBackend>);
+    lt.set_graph_backend(Arc::clone(&neo4j) as Arc<dyn lingtai_graph::GraphBackend>);
     lt.set_edge_mirror(neo4j);
     Ok(())
 }
@@ -300,12 +297,12 @@ pub(crate) fn storage_capability_line(kind: StorageKind) -> String {
 
 /// M20 单写者守卫日志行（内容单测锁定）：PG 分支在 open_lingtai 成功
 /// （= 守卫 advisory lock 已取得）后打一行——key 直接消费 core 常量
-/// [`lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY`]，与锁实现同源不漂移。
+/// [`lingtai_store::pg::SERVE_GUARD_ADVISORY_KEY`]，与锁实现同源不漂移。
 /// M49（spec §2）：附 role——持锁角色 = 调度器持有者（worker/all 可辨）。
 pub(crate) fn guard_lock_line(role: ServerRole) -> String {
     format!(
         "advisory lock acquired (key {:#x}, role={})",
-        lingtai_core::pg::SERVE_GUARD_ADVISORY_KEY,
+        lingtai_store::pg::SERVE_GUARD_ADVISORY_KEY,
         role_name(role)
     )
 }

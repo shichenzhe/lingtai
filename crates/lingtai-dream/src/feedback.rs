@@ -27,8 +27,8 @@
 
 use std::sync::Arc;
 
-use lingtai_core::model::{ConflictKind, NewConflict, NewEvent};
 use lingtai_memory::Lingtai;
+use lingtai_types::model::{ConflictKind, NewConflict, NewEvent};
 
 /// dream_state 表中的反馈级游标键（decay_cursor 同模式）：值为已消费至
 /// 的 event id（ULID）；空串 = 从头消费（初始态）。
@@ -119,7 +119,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
     let mut agg: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
     for ev in &events {
-        if ev.kind != lingtai_core::EVENT_MEMORY_FEEDBACK {
+        if ev.kind != lingtai_memory::events::EVENT_MEMORY_FEEDBACK {
             continue;
         }
         if ev.payload.get("signal").and_then(|v| v.as_str()) != Some("rejected") {
@@ -145,7 +145,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
         let Some(m) = lt.store.get_memory_quiet(id).await? else {
             continue;
         };
-        if m.status != lingtai_core::model::MemoryStatus::Active {
+        if m.status != lingtai_types::model::MemoryStatus::Active {
             continue; // pending 待审面/conflict 已隔离/archived 已退场
         }
         let reason = format!(
@@ -157,7 +157,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
         if let Err(e) = lt
             .set_status(
                 &m.id,
-                lingtai_core::model::MemoryStatus::Conflict,
+                lingtai_types::model::MemoryStatus::Conflict,
                 "dream",
                 &reason,
             )
@@ -186,7 +186,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
         {
             Ok(_row) => {
                 let ev = NewEvent {
-                    kind: lingtai_core::EVENT_CONFLICT_OPENED.to_string(),
+                    kind: lingtai_memory::events::EVENT_CONFLICT_OPENED.to_string(),
                     actor: "dream".to_string(),
                     payload: serde_json::json!({
                         "conflict_id": _row.id,
@@ -234,8 +234,8 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
 
 /// owner 反解（audit 同款口径）：personal scope → owner 段；非 personal
 /// （team/project 等）→ default_user 兜底。
-fn lingtai_dream_owner_of(m: &lingtai_core::model::Memory, default_user: &str) -> String {
-    lingtai_core::tpointer::owner_of_scope(&m.scope)
+fn lingtai_dream_owner_of(m: &lingtai_types::model::Memory, default_user: &str) -> String {
+    lingtai_types::pointer::owner_of_scope(&m.scope)
         .map(str::to_string)
         .unwrap_or_else(|| default_user.to_string())
 }

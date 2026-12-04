@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use lingtai_core::backend::WebhookRecord;
-use lingtai_core::model::NewEvent;
+use lingtai_store::backend::WebhookRecord;
+use lingtai_types::model::NewEvent;
 
 use crate::sched;
 use crate::{AppState, ServeConfig, WebhookCfg};
@@ -335,7 +335,7 @@ fn backoff_secs(base: u64, cap: u64, attempts: u64) -> u64 {
 async fn deliver(
     client: &reqwest::Client,
     sub: &WebhookRecord,
-    ev: &lingtai_core::backend::Event,
+    ev: &lingtai_store::backend::Event,
 ) -> anyhow::Result<()> {
     let body = serde_json::to_string(&serde_json::json!({
         "id": ev.id,

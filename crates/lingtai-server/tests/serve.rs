@@ -11,16 +11,16 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
-use lingtai_core::SearchTuning;
-use lingtai_core::backend::Role;
-use lingtai_core::index::MemFilter;
-use lingtai_core::llm::EmbedCfg;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript};
-use lingtai_core::vector::Embedder;
+use lingtai_llm::EmbedCfg;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
+use lingtai_search::engine::SearchTuning;
+use lingtai_search::index::MemFilter;
+use lingtai_search::vector::Embedder;
 use lingtai_server::backup::backup_loop;
 use lingtai_server::{AppState, DreamCfg, ServeConfig, build_router, run};
+use lingtai_store::backend::Role;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript};
 use tower::ServiceExt;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -930,7 +930,7 @@ fn capture_llm_log(cfg: &ServeConfig) -> String {
 fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
     let mut cfg = ServeConfig::default();
     if chat {
-        cfg.llm.chat = Some(lingtai_core::llm::ChatCfg {
+        cfg.llm.chat = Some(lingtai_llm::ChatCfg {
             base_url: "http://127.0.0.1:11434/v1".into(),
             model: "qwen2.5:14b".into(),
             api_key: None,
@@ -938,7 +938,7 @@ fn llm_cfg(chat: bool, embedding: bool) -> ServeConfig {
         });
     }
     if embedding {
-        cfg.llm.embedding = Some(lingtai_core::llm::EmbedCfg {
+        cfg.llm.embedding = Some(lingtai_llm::EmbedCfg {
             base_url: "http://127.0.0.1:11435/v1".into(),
             model: "bge-m3".into(),
             api_key: None,
@@ -1622,7 +1622,7 @@ async fn get_memory_asof_quiet_no_recency_touch() {
     // 无 at 现状锚：lt.get 触 recency → last_accessed_at 由 None 落值
     let resp = get(&app, &format!("/api/memories/{id}")).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let touched = lingtai_core::backend::StoreBackend::get_memory_quiet(&*lt.store, &id)
+    let touched = lingtai_store::backend::StoreBackend::get_memory_quiet(&*lt.store, &id)
         .await
         .unwrap()
         .expect("行在场")
@@ -1638,7 +1638,7 @@ async fn get_memory_asof_quiet_no_recency_touch() {
         let resp = get(&app, &format!("/api/memories/{id}{suffix}")).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
-    let after = lingtai_core::backend::StoreBackend::get_memory_quiet(&*lt.store, &id)
+    let after = lingtai_store::backend::StoreBackend::get_memory_quiet(&*lt.store, &id)
         .await
         .unwrap()
         .expect("行在场")
@@ -2280,7 +2280,7 @@ fn fresh_mtime() -> f64 {
 }
 
 /// 播种一条带 `lt:file:` source 的 active 条目（模拟他机已推送）。
-async fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_core::model::Memory {
+async fn upsert_seed(lt: &Lingtai, source: &str, body: &str) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
@@ -4166,8 +4166,8 @@ async fn chat_rewrite_mock(server: &MockServer, reply: &'static str) {
 }
 
 /// 指向 mock 的改写器客户端（serve 接线同款构造）。
-fn rewriter_for(base: &str) -> lingtai_core::llm::ChatClient {
-    lingtai_core::llm::ChatClient::new(&lingtai_core::llm::ChatCfg {
+fn rewriter_for(base: &str) -> lingtai_llm::ChatClient {
+    lingtai_llm::ChatClient::new(&lingtai_llm::ChatCfg {
         base_url: base.to_string(),
         model: "test-model".into(),
         api_key: None,
@@ -5173,7 +5173,7 @@ async fn search_transcript_hits_wire_three_states() {
     // content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段同剥，
     // 键在场性与邻段随附不受渲染模式影响）
     lt.apply_search_tuning(SearchTuning {
-        transcript_render: lingtai_core::timeannot::TranscriptRender::Plain,
+        transcript_render: lingtai_search::timeannot::TranscriptRender::Plain,
         ..lt.search_tuning()
     });
     let resp = get(&app, "/api/search?q=%E6%89%A7%E8%A1%8C%E5%88%87%E6%8D%A2").await;

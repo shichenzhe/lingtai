@@ -43,8 +43,8 @@
 
 use std::sync::Arc;
 
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
 use lingtai_memory::Lingtai;
+use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
 /// 硬提议 conflict 的 reason 前缀（R-M7-2，与 merge candidate 同模式）：
 /// `decay candidate: <n>d unaccessed, confidence <0.2`——前缀即人工可
@@ -271,7 +271,7 @@ async fn already_proposed(lt: &Lingtai, id: &str) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::MemoryType;
+    use lingtai_types::model::MemoryType;
 
     fn mem(id: &str, created_at: &str, last_accessed_at: Option<&str>) -> Memory {
         Memory {

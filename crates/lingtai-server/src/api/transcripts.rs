@@ -5,10 +5,11 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use lingtai_core::backend::{TimeRange, TranscriptFilter};
-use lingtai_core::model::TranscriptRecord;
-use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
+use lingtai_store::backend::{TimeRange, TranscriptFilter};
+use lingtai_store::tpointer_store::resolve_pointer;
+use lingtai_types::model::TranscriptRecord;
+use lingtai_types::pointer::PointerResolution;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -161,7 +162,7 @@ pub(super) async fn add_transcript(
         return d.rest();
     }
     let owner = guard.user().unwrap_or("default").to_string();
-    let nt = lingtai_core::model::NewTranscript {
+    let nt = lingtai_types::model::NewTranscript {
         owner,
         machine: req.machine,
         project: req.project,

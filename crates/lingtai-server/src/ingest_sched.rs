@@ -32,9 +32,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::model::{NewEvent, NewTranscript};
 use lingtai_ingest::adapter::{AgentAdapter, Role, registry};
 use lingtai_ingest::extract::{Redactor, machine_name, segment_session};
+use lingtai_types::model::{NewEvent, NewTranscript};
 
 use crate::sched;
 use crate::{AppState, ServeConfig};
@@ -43,7 +43,7 @@ use crate::{AppState, ServeConfig};
 /// lingtai-ingest、ChatClient 在 lingtai-core，serve 消费侧直 impl 不
 /// 合法，newtype 一层桥接；与 CLI 侧各 impl 本地类型合法不冲突；
 /// ingest 仍零 core 依赖）。
-struct VisionChatClient(lingtai_core::llm::ChatClient);
+struct VisionChatClient(lingtai_llm::ChatClient);
 
 #[async_trait::async_trait]
 impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
@@ -65,7 +65,7 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
 /// （生产 = `<data_dir>/imgcache`，R-M82-4 原图 sha256 键；测试注入
 /// tempdir 防真实家目录串扰）。None = 未配置 = 直通零漂移。
 pub struct DocsVisionCfg {
-    pub cfg: lingtai_core::llm::ChatCfg,
+    pub cfg: lingtai_llm::ChatCfg,
     pub cache_dir: PathBuf,
 }
 
@@ -123,7 +123,7 @@ pub fn spawn_with_roots(
     // M82：docs 图片描述器（R-M82-8/9）——进程内建一次；配置无效
     // （base_url 不可解析等）warn + None 跳过，不阻断调度（降级铁则
     // 同 LlmCfg 段缺失）。仅 docs agent 消费（tick 内门控）。
-    let docs_vision = vision.and_then(|v| match lingtai_core::llm::ChatClient::new(&v.cfg) {
+    let docs_vision = vision.and_then(|v| match lingtai_llm::ChatClient::new(&v.cfg) {
         Ok(c) => Some((
             VisionChatClient(c),
             lingtai_ingest::vision::ImgDescCache::new(v.cache_dir),

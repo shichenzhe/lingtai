@@ -5,8 +5,8 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use lingtai_core::backend::Role;
-use lingtai_core::graph::SubGraph;
+use lingtai_graph::SubGraph;
+use lingtai_store::backend::Role;
 use serde::Deserialize;
 
 use crate::AppState;

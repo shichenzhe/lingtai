@@ -32,8 +32,8 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
-use lingtai_core::backend::Event;
-use lingtai_core::model::ProposalPatch;
+use lingtai_store::backend::Event;
+use lingtai_types::model::ProposalPatch;
 
 /// 记忆 DTO：`core::Memory` 的纯字符串投影，跨 backend 边界的稳定形状。
 /// wire 键统一 `type`（Rust 字段名保留 `type_`，serde rename）。
@@ -196,7 +196,7 @@ pub fn render_due_catalog(mems: &[MemoryDto]) -> String {
 
 /// graph_hits 单条（M47 T3，spec §2.3）：实体锚定子图线性化的有向
 /// 三元组行 + 溯源。wire 五键（snake_case，与 core
-/// [`lingtai_core::GraphHit`] 同名投影）：`src_name → predicate →
+/// [`lingtai_graph::GraphHit`] 同名投影）：`src_name → predicate →
 /// dst_name` 为关系本体（规范化名，大小写折叠形态）；`source_memory_id`
 /// 是下钻锚（memory_get / source_view）；`src_status` = 溯源记忆**当前**
 /// 状态（active/pending/conflict/archived；行已物理清理 → `"missing"`
@@ -211,8 +211,8 @@ pub struct GraphHitDto {
     pub src_status: String,
 }
 
-impl From<&lingtai_core::GraphHit> for GraphHitDto {
-    fn from(h: &lingtai_core::GraphHit) -> Self {
+impl From<&lingtai_graph::GraphHit> for GraphHitDto {
+    fn from(h: &lingtai_graph::GraphHit) -> Self {
         Self {
             src_name: h.src_name.clone(),
             predicate: h.predicate.clone(),
@@ -263,7 +263,7 @@ pub struct MemorySearchResponse {
 /// transcript 通道命中的 wire 投影（M91 T4）：检索单位 = ingest 段
 /// （`-wNNN`）；`at` = 事件时间 RFC3339 原值（R-M91-6）；**`snippet` =
 /// 渲染产物**（框架标签 `<past_conversation index>` + 自然日期前缀 +
-/// 相对表达标注——[`lingtai_core::timeannot`] 单点，spec §1.3-2「渲染面
+/// 相对表达标注——[`lingtai_search::timeannot`] 单点，spec §1.3-2「渲染面
 /// 统一走 timeannot」），`at`/`session_id` 等结构化字段保留原值（消费方
 /// 自选）。`adjacent`（M91 T5 填充）= 同会话 ±w 邻段的同款投影（渲染
 /// `index` 沿所属主段序号——同一证据槽的补充轮次；空 → 键缺席，
@@ -285,7 +285,7 @@ pub struct TranscriptHitDto {
 }
 
 /// core [`TranscriptHit`] 集 → [`TranscriptHitDto`] 渲染转换（M91 T4）：
-/// snippet = [`lingtai_core::timeannot::TranscriptRender::render`] 产物
+/// snippet = [`lingtai_search::timeannot::TranscriptRender::render`] 产物
 /// （`index` 取 1 起序号——消费方按序引用；**M91 T8c（R-M91-15）起按
 /// `render` 模式分派**：full = 三件套〔框架标签 + 日期前缀 + 相对标注，
 /// 缺省零漂移〕/ plain = 裸 snippet 三剥——消融跑数分离渲染增益）；
@@ -295,9 +295,9 @@ pub struct TranscriptHitDto {
 /// ——core 侧已封口；渲染 `index` 沿所属主段序号，同槽补充轮次不占
 /// 新序）。
 pub fn transcript_hit_dtos(
-    hits: &[lingtai_core::TranscriptHit],
+    hits: &[lingtai_search::engine::TranscriptHit],
     now: chrono::DateTime<chrono::Utc>,
-    render: lingtai_core::timeannot::TranscriptRender,
+    render: lingtai_search::timeannot::TranscriptRender,
 ) -> Vec<TranscriptHitDto> {
     hits.iter()
         .enumerate()
@@ -427,7 +427,7 @@ pub(crate) fn memory_excerpt(body: &str) -> String {
 /// M35 Task 1 起实现改委托 core `tpointer::owner_of_scope`（单点防漂移
 /// ——core 面 rerank 精排日期回溯与 eval qa-context-date 与本品同语义）。
 pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
-    lingtai_core::tpointer::owner_of_scope(scope)
+    lingtai_types::pointer::owner_of_scope(scope)
 }
 
 /// sources 里是否存在可下钻指针（R-M34-5，M34 起；M44 扩三前缀族；M51
@@ -904,8 +904,8 @@ pub trait MemoryBackend: Send + Sync {
 /// anyhow 错误 → MCP 错误：core 的校验错误（CoreError::Invalid）映射为 invalid_params
 /// （多为调用方输入问题），其余按 internal_error 透出消息。
 fn err_data(e: anyhow::Error) -> ErrorData {
-    match e.downcast_ref::<lingtai_core::model::CoreError>() {
-        Some(lingtai_core::model::CoreError::Invalid(msg)) => {
+    match e.downcast_ref::<lingtai_types::model::CoreError>() {
+        Some(lingtai_types::model::CoreError::Invalid(msg)) => {
             ErrorData::invalid_params(msg.clone(), None)
         }
         _ => ErrorData::internal_error(e.to_string(), None),
@@ -1071,10 +1071,10 @@ fn event_memory_ids(payload: &serde_json::Value) -> Vec<String> {
 fn is_supply_relevant_kind(kind: &str) -> bool {
     matches!(
         kind,
-        lingtai_core::EVENT_MEMORIES_APPROVED
-            | lingtai_core::EVENT_MEMORIES_INVALIDATED
-            | lingtai_core::EVENT_MEMORY_EDIT_APPLIED
-            | lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED
+        lingtai_memory::events::EVENT_MEMORIES_APPROVED
+            | lingtai_memory::events::EVENT_MEMORIES_INVALIDATED
+            | lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED
+            | lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED
     )
 }
 
@@ -2606,8 +2606,8 @@ mod m76_identity_tests {
 mod m76_direct_clamp_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use lingtai_memory::Lingtai;
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3140,8 +3140,8 @@ mod m76_direct_clamp_tests {
 mod m78_operator_gate_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use lingtai_memory::Lingtai;
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3417,8 +3417,8 @@ mod m78_operator_gate_tests {
 mod m92_skill_clamp_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use lingtai_memory::Lingtai;
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3576,7 +3576,7 @@ mod m92_skill_clamp_tests {
             lt.clone(),
             "personal:hjx",
             "hjx",
-            Some(lingtai_core::AutoReviewPolicy {
+            Some(lingtai_memory::AutoReviewPolicy {
                 min_confidence: 0.4,
                 conflict_floor: None,
             }),
@@ -3747,8 +3747,8 @@ mod m96_due_catalog_tests {
 mod m96_reminder_ack_tests {
     use super::*;
     use crate::direct::DirectBackend;
-    use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use lingtai_memory::Lingtai;
+    use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
     use rmcp::model::ErrorCode;
     use std::sync::Arc;
 
@@ -3856,7 +3856,7 @@ mod m96_reminder_ack_tests {
         assert!(row.trigger_at.is_none() && row.fired_at.is_none());
         let acks = lt
             .store
-            .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+            .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
             .await
             .unwrap();
         assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
@@ -3867,7 +3867,7 @@ mod m96_reminder_ack_tests {
         // fire 事件 actor 恒系统常量（两条种子行各 fire 一次）
         let dues = lt
             .store
-            .list_events_by_kind(lingtai_core::backend::MEMORY_DUE_EVENT_KIND, 10)
+            .list_events_by_kind(lingtai_store::backend::MEMORY_DUE_EVENT_KIND, 10)
             .await
             .unwrap();
         assert_eq!(dues.len(), 2);
@@ -3895,7 +3895,7 @@ mod m96_reminder_ack_tests {
         assert_eq!(resp.acked, 1, "无身份配置域内可用");
         let acks = lt
             .store
-            .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+            .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
             .await
             .unwrap();
         assert_eq!(acks.len(), 1);

@@ -149,13 +149,13 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         let ctx_top = qa_context_top.unwrap_or(QA_CONTEXT_TOP);
         let ctx_budget = qa_transcript_ctx_budget.unwrap_or(QA_TRANSCRIPT_CTX_BUDGET_TOKENS);
         let client = if ctx_top > 50 || ctx_budget > QA_TRANSCRIPT_CTX_BUDGET_TOKENS {
-            lingtai_core::llm::ChatClient::new(&cfg)
+            lingtai_llm::ChatClient::new(&cfg)
                 .and_then(|c| c.with_timeout_secs(300))
                 .context("构造 QA-judge chat 客户端（宽上下文 300s 超时）失败")?
         } else {
             // M92 顺偿 main 3f44c95 带入的 fmt 债（不修则本分支 fmt 门红；
             // M91 在飞线同文件，合并时此 hunk 小冲突手工并）
-            lingtai_core::llm::ChatClient::new(&cfg).context("构造 QA-judge chat 客户端失败")?
+            lingtai_llm::ChatClient::new(&cfg).context("构造 QA-judge chat 客户端失败")?
         };
         Some(QaChat {
             client,

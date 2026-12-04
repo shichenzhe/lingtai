@@ -509,7 +509,7 @@ async fn memory_search_graph_hits_wire_three_states() -> anyhow::Result<()> {
 /// semantic/procedural ≥10 校验。
 #[tokio::test]
 async fn memory_edit_memory_deprecate_wire_roundtrip() -> anyhow::Result<()> {
-    use lingtai_core::model::MemoryStatus;
+    use lingtai_types::model::MemoryStatus;
 
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);

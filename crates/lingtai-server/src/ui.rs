@@ -44,10 +44,10 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
-use lingtai_core::backend::Role;
-use lingtai_core::graph::{GraphEdge, GraphNode, SubGraph};
-use lingtai_core::model::Memory;
+use lingtai_graph::{GraphEdge, GraphNode, SubGraph};
+use lingtai_store::backend::Role;
 use lingtai_types::i18n::Lang;
+use lingtai_types::model::Memory;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -1190,7 +1190,7 @@ async fn export_page(
             crate::i18n::ui_t(lang, "export.scope_label"),
             crate::i18n::ui_t(lang, "export.t0_label"),
             crate::i18n::ui_t(lang, "export.max_label"),
-            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
             crate::i18n::ui_t(lang, "export.submit"),
         ),
         false,
@@ -1217,7 +1217,7 @@ async fn export_download(
         .is_some_and(|v| matches!(v, "1" | "on" | "true" | "yes"));
     let max_chars = q
         .max_chars
-        .unwrap_or(lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS);
+        .unwrap_or(lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS);
 
     // M62：scope 过滤参数列表形（单值 vec 同旧语义——机械适配）
     let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
@@ -1260,12 +1260,12 @@ async fn export_download(
     );
     for m in &mems {
         // 标题行防换行破坏结构（Content-Type 是 text/markdown，无 XSS 面）
-        let title = lingtai_core::export::label(m).replace(['\n', '\r'], " ");
+        let title = lingtai_store::export::label(m).replace(['\n', '\r'], " ");
         md.push_str(&format!(
             "### {} · {}\n\n{}\n\n---\n\n",
             m.id,
             title,
-            lingtai_core::export::memory_md(m)
+            lingtai_store::export::memory_md(m)
         ));
     }
     if with_t0 {
@@ -1275,7 +1275,7 @@ async fn export_download(
                 "### {} · owner={}\n\n{}\n\n---\n\n",
                 t.id,
                 t.owner,
-                lingtai_core::export::transcript_md(t, max_chars)
+                lingtai_store::export::transcript_md(t, max_chars)
             ));
         }
     }

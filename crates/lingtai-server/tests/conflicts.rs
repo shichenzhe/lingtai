@@ -29,14 +29,14 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::backend::StoreBackend;
-use lingtai_core::model::{
-    ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewConflict, NewMemory,
-};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router};
+use lingtai_store::backend::StoreBackend;
+use lingtai_types::model::{
+    ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewConflict, NewMemory,
+};
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m86-t4-bootstrap";
@@ -67,7 +67,7 @@ async fn seed_memory(
     lt: &Lingtai,
     body: &str,
     status: MemoryStatus,
-) -> lingtai_core::model::Memory {
+) -> lingtai_types::model::Memory {
     let m = NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:bob".into(),
@@ -102,7 +102,7 @@ async fn seed_conflict(
     left: &str,
     right: Option<String>,
     kind: ConflictKind,
-) -> lingtai_core::model::ConflictRecord {
+) -> lingtai_types::model::ConflictRecord {
     lt.store
         .insert_conflict(&NewConflict {
             owner: owner.into(),
@@ -193,7 +193,7 @@ fn ids(body: &serde_json::Value) -> Vec<&str> {
 async fn seed_pair(
     lt: &Lingtai,
     owner: &str,
-) -> (lingtai_core::model::ConflictRecord, String, String) {
+) -> (lingtai_types::model::ConflictRecord, String, String) {
     let old = seed_memory(lt, "旧条：X 方案敲定", MemoryStatus::Active).await;
     let new = seed_memory(lt, "新条：Y 方案敲定", MemoryStatus::Conflict).await;
     let cf = seed_conflict(

@@ -17,16 +17,16 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::SearchTuning;
-use lingtai_core::model::{
-    HandoffRecord, HandoffStatus, NewHandoff, NewTranscript, TranscriptRecord,
-};
-use lingtai_core::tpointer::content_hash16;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
+use lingtai_search::engine::SearchTuning;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, build_router, build_router_with_identities};
+use lingtai_types::model::{
+    HandoffRecord, HandoffStatus, NewHandoff, NewTranscript, TranscriptRecord,
+};
+use lingtai_types::pointer::content_hash16;
 use tower::ServiceExt;
 
 /// 起组装态（transcripts 端点不依赖 gen 运行态——缺省 GenState 即可）。

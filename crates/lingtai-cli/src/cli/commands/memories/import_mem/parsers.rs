@@ -564,7 +564,7 @@ const DESCRIPTION_TITLE_MAX_CHARS: usize = 300;
 /// 合法记忆类型判定（lingtai-core 单一事实源：episodic|semantic|
 /// procedural|feedback|user）。
 fn is_legal_memory_type(s: &str) -> bool {
-    lingtai_core::model::MemoryType::from_str(s.trim()).is_ok()
+    lingtai_types::model::MemoryType::from_str(s.trim()).is_ok()
 }
 
 /// agents-md 节头类型后缀（generate 形：`## 规则（semantic）` /

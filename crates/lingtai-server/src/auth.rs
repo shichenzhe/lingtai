@@ -398,7 +398,7 @@ mod tests {
             ("bob", "tok-bob", false),
             ("root", "tok-root", true),
         ] {
-            lingtai_core::backend::StoreBackend::create_user(
+            lingtai_store::backend::StoreBackend::create_user(
                 &*lt.store,
                 name,
                 &sha256_hex(token),

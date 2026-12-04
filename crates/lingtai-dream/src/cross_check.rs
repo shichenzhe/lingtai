@@ -69,12 +69,12 @@
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::backend::KnnFilter;
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
+use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
+use lingtai_store::backend::KnnFilter;
+use lingtai_types::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
 
-use lingtai_core::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
+use lingtai_memory::events::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
 use crate::common::strip_code_fence;
 
@@ -502,7 +502,7 @@ fn redact_str(s: &str, redact: bool, n: &mut usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::MemoryType;
+    use lingtai_types::model::MemoryType;
 
     fn mem(id: &str, body: &str) -> Memory {
         Memory {
@@ -559,8 +559,8 @@ mod tests {
             SCORE_GATE, 0.35,
             "与 link 级 sim_floor 同值同域（校准的语义相关门槛）"
         );
-        let related = lingtai_core::vector::cosine(&[0.95, 0.15], &[0.99, 0.1]);
-        let unrelated = lingtai_core::vector::cosine(&[0.95, 0.15], &[0.1, 0.99]);
+        let related = lingtai_search::vector::cosine(&[0.95, 0.15], &[0.99, 0.1]);
+        let unrelated = lingtai_search::vector::cosine(&[0.95, 0.15], &[0.1, 0.99]);
         assert!(related > SCORE_GATE, "语义相关对（cos={related:.4}）须过门");
         assert!(unrelated < SCORE_GATE, "无关对（cos={unrelated:.4}）须被拦");
         assert_eq!(CROSS_CHECK_NEIGHBORS, 5, "N=5 常量起步（plan Task 1）");

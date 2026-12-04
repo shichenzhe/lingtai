@@ -1,10 +1,10 @@
 use super::*;
-use lingtai_core::llm::ChatCfg;
-use lingtai_core::llm::EmbedCfg;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_identity::ldap::validate_ldap;
+use lingtai_llm::ChatCfg;
+use lingtai_llm::EmbedCfg;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use std::sync::Arc;
 
 use crate::auth;
@@ -156,8 +156,8 @@ fn config_postgres_bm25_backend_values() {
     assert_eq!(cfg.storage.postgres.bm25_backend, "tantivy");
     // 归一面：Bm25Backend::parse（工厂消费的同一收口）
     assert_eq!(
-        lingtai_core::pg::Bm25Backend::parse(&cfg.storage.postgres.bm25_backend).unwrap(),
-        lingtai_core::pg::Bm25Backend::Tantivy
+        lingtai_store::pg::Bm25Backend::parse(&cfg.storage.postgres.bm25_backend).unwrap(),
+        lingtai_store::pg::Bm25Backend::Tantivy
     );
 }
 
@@ -269,7 +269,7 @@ fn validate_cluster_role_rejects_api_tantivy() {
              [storage.postgres]\ndsn = \"postgresql://x/y\"\nbm25_backend = \"tantivy\"\n",
     )
     .unwrap();
-    let bm25 = lingtai_core::pg::Bm25Backend::parse("tantivy").unwrap();
+    let bm25 = lingtai_store::pg::Bm25Backend::parse("tantivy").unwrap();
     let err = validate_cluster_role(&cfg, Some(bm25)).unwrap_err();
     assert!(
         err.to_string().contains("pg_search"),
@@ -331,7 +331,7 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
     // 缺省 tei：段内不写 format 键 = 现状形态
     let cfg = parse_cfg("[llm.reranker]\nbase_url = \"http://127.0.0.1:8080\"\n");
     let rr = cfg.llm.reranker.unwrap();
-    assert_eq!(rr.format, lingtai_core::vector::RerankFormat::Tei);
+    assert_eq!(rr.format, lingtai_search::vector::RerankFormat::Tei);
     assert_eq!(rr.model, None);
     // 显式两值 + model 透传键
     let cfg = parse_cfg(
@@ -339,12 +339,12 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
              model = \"bge-reranker-v2-m3\"\n",
     );
     let rr = cfg.llm.reranker.unwrap();
-    assert_eq!(rr.format, lingtai_core::vector::RerankFormat::Cohere);
+    assert_eq!(rr.format, lingtai_search::vector::RerankFormat::Cohere);
     assert_eq!(rr.model.as_deref(), Some("bge-reranker-v2-m3"));
     let cfg = parse_cfg("[llm.reranker]\nbase_url = \"http://x:1\"\nformat = \"tei\"\n");
     assert_eq!(
         cfg.llm.reranker.unwrap().format,
-        lingtai_core::vector::RerankFormat::Tei
+        lingtai_search::vector::RerankFormat::Tei
     );
     // 未知值：解析层直接拒绝（启动报错信息列出合法值）
     let err = toml::from_str::<ServeConfig>(
@@ -949,7 +949,7 @@ fn search_cfg_query_rewrite_default_off_parses() {
 /// （降级铁则：检索照常返回，rewritten_query 恒 None）。
 #[tokio::test]
 async fn wire_query_rewriter_double_gate_matrix() {
-    use lingtai_core::index::MemFilter;
+    use lingtai_search::index::MemFilter;
     use wiremock::matchers::method;
     use wiremock::{Mock, ResponseTemplate};
 
@@ -1524,7 +1524,7 @@ async fn factory_sqlite_default_opens_and_wires_dims() {
         .knn(
             &[0.1, 0.2, 0.3],
             1,
-            &lingtai_core::backend::KnnFilter::visible(),
+            &lingtai_store::backend::KnnFilter::visible(),
         )
         .await
         .unwrap_err();
@@ -1639,7 +1639,7 @@ async fn factory_pg_backend_integration_env_gated() {
         .knn(
             &[0.1, 0.2, 0.3],
             1,
-            &lingtai_core::backend::KnnFilter::visible(),
+            &lingtai_store::backend::KnnFilter::visible(),
         )
         .await
         .unwrap_err();

@@ -26,6 +26,13 @@ lingtai-llm.workspace = true
 # re-export 保 lingtai_mcp::MemIdentity 引用面零改（mcp 可依赖非
 # server 基础 crate——红线方向 identity 不依赖 mcp 的反向解法）
 lingtai-identity.workspace = true
+# 批 13b T6：shim 清退切 canonical——StoreBackend 契约/tpointer_store 面
+lingtai-store.workspace = true
+lingtai-types.workspace = true
+# 批 13b T6：shim 清退切 canonical——vector/timeannot/index/SearchTuning 面
+lingtai-search.workspace = true
+# 批 13b T6：shim 清退切 canonical——GraphHit/graph_hits_anchor DTO 面
+lingtai-graph.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 schemars.workspace = true

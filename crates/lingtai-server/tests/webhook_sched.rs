@@ -11,11 +11,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::model::NewEvent;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::webhook_sched::{hmac_sha256_hex, spawn_with_client, tick};
 use lingtai_server::{AppState, WebhookCfg};
+use lingtai_types::model::NewEvent;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -100,7 +100,7 @@ impl wiremock::Respond for Seq {
 async fn anchored_sub(
     lt: &Arc<Lingtai>,
     url: &str,
-) -> (lingtai_core::backend::WebhookRecord, String) {
+) -> (lingtai_store::backend::WebhookRecord, String) {
     let pre = lt
         .store
         .append_event(&NewEvent {

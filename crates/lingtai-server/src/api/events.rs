@@ -19,13 +19,13 @@ use super::error_response;
 /// 提案 proposed / webhook 审计 / conflicts.opened 等）不出路由——
 /// authed 恒可读的路由面只放记忆变更行。
 const EVENTS_ROUTE_KINDS: [&str; 6] = [
-    lingtai_core::EVENT_MEMORIES_APPROVED,
-    lingtai_core::EVENT_MEMORIES_INVALIDATED,
-    lingtai_core::EVENT_MEMORY_EDIT_APPLIED,
-    lingtai_core::EVENT_MEMORY_DEPRECATE_APPLIED,
+    lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+    lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
+    lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED,
+    lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED,
     // M96（T4，spec §五）：due→ack 成对入白名单（消费确认闭环的事件面）
-    lingtai_core::backend::MEMORY_DUE_EVENT_KIND,
-    lingtai_core::backend::MEMORY_ACK_EVENT_KIND,
+    lingtai_store::backend::MEMORY_DUE_EVENT_KIND,
+    lingtai_store::backend::MEMORY_ACK_EVENT_KIND,
 ];
 
 /// （M95 终审 F-1）payload 投影白名单键：id 三键 + M96 `trigger_at`

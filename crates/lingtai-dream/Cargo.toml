@@ -10,6 +10,14 @@ lingtai-core.workspace = true
 # 批 13b T4（D-1 甲）：11 pass 传参 `lt: Arc<Lingtai>`——门面本体迁
 # lingtai-memory::facade
 lingtai-memory.workspace = true
+# 批 13b T6：shim 清退切 canonical——backend/tpointer_store 面
+lingtai-store.workspace = true
+# 批 13b T6：shim 清退切 canonical——model/pointer 原语面
+lingtai-types.workspace = true
+# 批 13b T6：shim 清退切 canonical——ChatClient（encode/summary 调用面）
+lingtai-llm.workspace = true
+# 批 13b T6：shim 清退切 canonical——vector（Embedder 余弦聚类）/index 面
+lingtai-search.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

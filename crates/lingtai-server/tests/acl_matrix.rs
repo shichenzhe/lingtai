@@ -25,14 +25,14 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::backend::{NewEdge, Role, Visibility};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::{
     AppState, build_router, build_router_with_auth, build_router_with_identities,
 };
+use lingtai_store::backend::{NewEdge, Role, Visibility};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参；建号用）。

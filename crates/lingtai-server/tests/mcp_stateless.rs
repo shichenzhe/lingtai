@@ -24,13 +24,13 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer, MemoryBackend, render_skill_md};
 use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::ldap::MockVerifier;
 use lingtai_server::oauth::{OAuthCfg, OAuthState};
 use lingtai_server::{AppState, LdapCfg, build_router_with_identities};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（cookie/bearer 呈递即超管 "default"）。
@@ -1389,7 +1389,7 @@ async fn subscription_receives_resources_list_changed_on_memory_change() {
     for _ in 0..3 {
         fx.lt
             .append_event(NewEvent {
-                kind: lingtai_core::EVENT_MEMORIES_APPROVED.into(),
+                kind: lingtai_memory::events::EVENT_MEMORIES_APPROVED.into(),
                 actor: "dream".into(),
                 payload: serde_json::json!({
                     "memory_id": mid,
@@ -1487,7 +1487,7 @@ async fn subscription_per_uri_receives_resource_updated() {
     for _ in 0..3 {
         fx.lt
             .append_event(NewEvent {
-                kind: lingtai_core::EVENT_MEMORY_EDIT_APPLIED.into(),
+                kind: lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED.into(),
                 actor: "gate".into(),
                 payload: serde_json::json!({
                     "proposal_id": "01PROPPROPPROPPROPPROPPROP",
@@ -1660,7 +1660,7 @@ async fn listen_supplies_visible_events_only() {
     //    （观察窗 NOTIFY_WAIT 覆盖 ≥3 个 1s 轮询跳）
     fx.lt
         .append_event(NewEvent {
-            kind: lingtai_core::EVENT_MEMORIES_APPROVED.into(),
+            kind: lingtai_memory::events::EVENT_MEMORIES_APPROVED.into(),
             actor: "dream".into(),
             payload: serde_json::json!({
                 "memory_id": invisible_id,
@@ -1694,7 +1694,7 @@ async fn listen_supplies_visible_events_only() {
     for _ in 0..3 {
         fx.lt
             .append_event(NewEvent {
-                kind: lingtai_core::EVENT_MEMORIES_APPROVED.into(),
+                kind: lingtai_memory::events::EVENT_MEMORIES_APPROVED.into(),
                 actor: "dream".into(),
                 payload: serde_json::json!({
                     "memory_id": bob_id,

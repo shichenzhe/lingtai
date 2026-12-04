@@ -48,12 +48,12 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{
+use lingtai_llm::ChatClient;
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{
     ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent, NewMemory, TranscriptRecord,
 };
-use lingtai_core::tpointer::{content_hash16, content_pointer_of, transcript_id_of};
-use lingtai_memory::Lingtai;
+use lingtai_types::pointer::{content_hash16, content_pointer_of, transcript_id_of};
 
 use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 
@@ -255,7 +255,8 @@ pub async fn audit_pass(
                             // 阻断 audit 主链：warn 即可（沿 dream 容错惯例）
                             if let Err(e) = lt
                                 .append_event(NewEvent {
-                                    kind: lingtai_core::EVENT_MEMORIES_APPROVED.to_string(),
+                                    kind: lingtai_memory::events::EVENT_MEMORIES_APPROVED
+                                        .to_string(),
                                     actor: "dream".to_string(),
                                     payload: serde_json::json!({
                                         "memory_id": new.id,
@@ -356,7 +357,8 @@ pub async fn audit_pass(
                             Ok(row) => {
                                 if let Err(e) = lt
                                     .append_event(NewEvent {
-                                        kind: lingtai_core::EVENT_CONFLICT_OPENED.to_string(),
+                                        kind: lingtai_memory::events::EVENT_CONFLICT_OPENED
+                                            .to_string(),
                                         actor: "dream".to_string(),
                                         payload: serde_json::json!({
                                             "conflict_id": row.id,
@@ -448,10 +450,10 @@ struct Verdict {
 /// 非 hash16 形）→ None（其 session 归属须经 [`transcript_id_of`] 回表，
 /// 由调用方处理）。crate 内共享（upgrade.rs 跨场景资格的判定输入）。
 ///
-/// 指针解析原语本体挪位 [`lingtai_core::tpointer`]
+/// 指针解析原语本体挪位 [`lingtai_types::pointer`]
 /// （`content_pointer_of` / `transcript_id_of` / `is_hash16_segment` /
 /// `content_hash16`——serve/mcp 读端点共用同一解析，单点防漂移；原语
-/// 单测随迁 core 侧）；本函数保留为 `&Memory` 适配层，内部改调 core
+/// 单测随迁 types 侧）；本函数保留为 `&Memory` 适配层，内部改调 types
 /// 原语（行为零漂移——dream 侧集成测试零改动全绿即证）。
 pub(crate) fn session_hint_of(m: &Memory) -> Option<String> {
     content_pointer_of(&m.sources).map(|(_, session, _)| session.to_string())
@@ -487,7 +489,7 @@ enum Resolved {
 /// NoTranscript / NonPersonalScope 一律由调用方分桶计数跳过。
 ///
 /// 三原语（`content_pointer_of` / `transcript_id_of` /
-/// `content_hash16`）挪位 [`lingtai_core::tpointer`]，本品改调 core 引用
+/// `content_hash16`）挪位 [`lingtai_types::pointer`]，本品改调 types 引用
 /// ——对照语义与 filter 行为逐字节保留（指针入参经 `&m.sources` 适配）。
 async fn resolve_transcript(
     lt: &Lingtai,
@@ -546,7 +548,7 @@ fn parse_verdict(raw: &str) -> anyhow::Result<Verdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::{MemoryType, TranscriptRecord};
+    use lingtai_types::model::{MemoryType, TranscriptRecord};
 
     fn mem_with_sources(sources: &[&str]) -> Memory {
         Memory {

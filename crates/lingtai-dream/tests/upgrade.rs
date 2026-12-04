@@ -10,14 +10,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{
-    Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript, TranscriptRecord,
-};
 use lingtai_dream::UpgradeReport;
 use lingtai_dream::upgrade::UPGRADE_SYSTEM_PROMPT;
 use lingtai_dream::upgrade_pass;
+use lingtai_llm::{ChatCfg, ChatClient};
 use lingtai_memory::Lingtai;
+use lingtai_types::model::{
+    Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript, TranscriptRecord,
+};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -272,11 +272,11 @@ async fn upgrade_auto_approves_archives_originals_and_events_same_round() {
     let events = lt.store.list_recent_events(10).await.unwrap();
     assert!(
         events.iter().any(|(_, kind, actor, _)| {
-            kind == lingtai_core::EVENT_MEMORIES_APPROVED && actor == "dream"
+            kind == lingtai_memory::events::EVENT_MEMORIES_APPROVED && actor == "dream"
         }),
         "events 表应含 kind=memories.approved、actor=dream：{events:?}"
     );
-    let payloads = event_payloads(dir.path(), lingtai_core::EVENT_MEMORIES_APPROVED);
+    let payloads = event_payloads(dir.path(), lingtai_memory::events::EVENT_MEMORIES_APPROVED);
     assert_eq!(payloads.len(), 1, "每条升格提议恰一条 approved 事件");
     assert_eq!(
         payloads[0]["memory_id"], sem.id,

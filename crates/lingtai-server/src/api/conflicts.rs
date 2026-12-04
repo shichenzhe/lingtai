@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use lingtai_core::model::{
+use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError,
 };
 use serde::Deserialize;

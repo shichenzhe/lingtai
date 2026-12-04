@@ -24,8 +24,8 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
 fn nm(body: &str) -> NewMemory {
     NewMemory {
@@ -880,7 +880,7 @@ async fn ldap_login_container_e2e() {
         .expect("wait serve 失败");
     assert!(status.success(), "SIGTERM 优雅退出应为 0：{status:?}");
 
-    use lingtai_core::backend::StoreBackend;
+    use lingtai_store::backend::StoreBackend;
     let lt = Lingtai::open(&data_dir).expect("打开 e2e 数据目录");
     let alice = StoreBackend::get_user(&*lt.store, "alice")
         .await
@@ -1016,7 +1016,7 @@ async fn login_ttl_full_chain_e2e() {
     assert!(!token.is_empty(), "换发 token 非空");
 
     // ①b 令牌行真带到期（≈ now+60——签发面落地，非仅 200）
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "tina")
         .await
         .unwrap();
     let exp = rows
@@ -1183,7 +1183,7 @@ fn import_mixed_dir() -> tempfile::TempDir {
 /// 零落库（前后 count 不变）。
 #[tokio::test]
 async fn import_mixed_dir_roundtrip_e2e() {
-    use lingtai_core::backend::StoreBackend;
+    use lingtai_store::backend::StoreBackend;
 
     let (lt, base, _data) = import_spawn_serve().await;
     let dir = import_mixed_dir();
@@ -1355,7 +1355,7 @@ async fn import_mixed_dir_roundtrip_e2e() {
 /// 键上生效）+ `--limit` 截断（超出计 skipped）。
 #[tokio::test]
 async fn import_overrides_and_limit_e2e() {
-    use lingtai_core::backend::StoreBackend;
+    use lingtai_store::backend::StoreBackend;
 
     let (lt, base, _data) = import_spawn_serve().await;
     let dir = tempfile::tempdir().unwrap();

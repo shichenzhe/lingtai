@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use lingtai_core::backend::WebhookRecord;
+use lingtai_store::backend::WebhookRecord;
 use serde::Deserialize;
 
 use crate::AppState;

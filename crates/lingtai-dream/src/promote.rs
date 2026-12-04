@@ -90,13 +90,13 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::backend::{AclRow, KnnFilter, Role, TeamMemberRow};
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
-use lingtai_core::vector::cosine;
+use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
+use lingtai_search::vector::cosine;
+use lingtai_store::backend::{AclRow, KnnFilter, Role, TeamMemberRow};
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
 
-use lingtai_core::EVENT_MEMORIES_APPROVED;
+use lingtai_memory::events::EVENT_MEMORIES_APPROVED;
 
 use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 use crate::encode::content_hash16;
@@ -939,7 +939,7 @@ pub async fn promote_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::backend::{AclRow, Role, TeamMemberRow};
+    use lingtai_store::backend::{AclRow, Role, TeamMemberRow};
 
     fn mem(id: &str, scope: &str, type_: MemoryType) -> Memory {
         Memory {

@@ -67,11 +67,11 @@ use std::sync::Arc;
 
 use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::backend::KnnFilter;
-use lingtai_core::index::MemFilter;
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
+use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
+use lingtai_search::index::MemFilter;
+use lingtai_store::backend::KnnFilter;
+use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
 use crate::common::{is_unreachable, search_text, strip_code_fence};
 
@@ -126,7 +126,7 @@ fn pair_watermark(earlier: &Memory, later: &Memory) -> String {
 /// [`MERGE_REASON_PREFIX`] + <早者id>（M30 前人工否决的存量对，兼容
 /// 计数——存在即人工已裁，不触发自动归档）。
 fn chain_marker_count(
-    chain: &[lingtai_core::backend::VersionRow],
+    chain: &[lingtai_store::backend::VersionRow],
     prefix: &str,
     pair_id: &str,
 ) -> u64 {
@@ -520,7 +520,7 @@ async fn filter_rejected(
 ) -> anyhow::Result<(Vec<(Memory, Memory)>, HashMap<String, u64>)> {
     // 成员 id → 版本链（M30 判重锚迁移：早入者链查 superseded 落款、
     // 晚入者链查存量 merge candidate 落款——两侧一次取全）
-    let mut chains: HashMap<String, Vec<lingtai_core::backend::VersionRow>> = HashMap::new();
+    let mut chains: HashMap<String, Vec<lingtai_store::backend::VersionRow>> = HashMap::new();
     for (earlier, later) in &pairs {
         for id in [&earlier.id, &later.id] {
             if !chains.contains_key(id) {
@@ -640,7 +640,7 @@ fn parse_verdict(raw: &str) -> anyhow::Result<Verdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::MemoryType;
+    use lingtai_types::model::MemoryType;
 
     fn mem(id: &str, created_at: &str) -> Memory {
         Memory {
@@ -771,7 +771,7 @@ mod tests {
         // 代数 = 早入者链中指向该晚者的 superseded 落款条数（VersionRow =
         // version_no/actor/reason/at）——同对两次落款 = 两代归并（翻案
         // 后再归并各 +1）
-        let e_chain: Vec<lingtai_core::backend::VersionRow> = vec![
+        let e_chain: Vec<lingtai_store::backend::VersionRow> = vec![
             (
                 1,
                 "dream".into(),
@@ -809,7 +809,7 @@ mod tests {
         );
 
         // 存量兼容：晚入者链旧前缀落款（M30 前人工否决对）照常识别
-        let l_chain: Vec<lingtai_core::backend::VersionRow> = vec![
+        let l_chain: Vec<lingtai_store::backend::VersionRow> = vec![
             (
                 1,
                 "dream".into(),

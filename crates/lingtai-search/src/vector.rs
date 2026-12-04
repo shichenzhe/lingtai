@@ -22,7 +22,7 @@ impl Embedder {
 }
 
 // RerankFormat/Reranker 客户端在 lingtai-llm::rerank；此处 re-export 保
-// 检索域路径（core shim 经此转发旧 `lingtai_core::vector::` 路径）。
+// 检索域路径（`lingtai_search::vector::*` 单点可达）。
 pub use lingtai_llm::rerank::{RerankFormat, Reranker};
 
 /// 余弦相似度：长度不等或零向量 → 0.0（不 panic、不 NaN）。

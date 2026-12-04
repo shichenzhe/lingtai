@@ -18,8 +18,8 @@ use crate::index::{HitExplain, Indexer, MemFilter, SearchHit, TranscriptIndexer}
 use crate::timeannot::TranscriptRender;
 use crate::vector::{Embedder, Reranker, recency_boost, rrf_fuse};
 
-// 检索域组装面单点：调参结构经 engine 模块对外（core shim 经此转发
-// `lingtai_core::SearchTuning` 路径）。
+// 检索域组装面单点：调参结构经 engine 模块对外
+// （`lingtai_search::engine::SearchTuning` 单点可达）。
 pub use crate::tuning::SearchTuning;
 
 /// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取

@@ -291,7 +291,7 @@ pub struct ExportArgs {
     #[arg(long)]
     pub with_transcripts: bool,
     /// transcripts 单行导出截断上限（chars；缺省 24000，0 = 不截断；仅 --with-transcripts 时生效）
-    #[arg(long, default_value_t = lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS)]
+    #[arg(long, default_value_t = lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS)]
     pub transcript_max_chars: usize,
     /// 只导出该用户的 per-user 数据（`personal:<u>` 全 status 记忆 +
     /// owner=u transcripts——REST 导出端点同款投影，他人/共享 scope 不

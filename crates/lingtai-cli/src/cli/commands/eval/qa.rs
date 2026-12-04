@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
-use lingtai_core::timeannot::TranscriptRender;
-use lingtai_core::tpointer::{owner_of_scope, rfc3339_date_face};
 use lingtai_mcp::{MemoryDto, RestBackend, TranscriptHitDto};
+use lingtai_search::timeannot::TranscriptRender;
+use lingtai_types::pointer::{owner_of_scope, rfc3339_date_face};
 
 use super::{CaseSeed, Dataset, PipelineSeed};
 
@@ -51,7 +51,7 @@ Output nothing else - no explanation, no punctuation.";
 /// [`execute`] 从 `LINGTAI_EVAL_EXTRA_TOML` 构造注入；测试直接构造指向
 /// wiremock——env 注入在 libtest 并行下是竞态键，见 R2 教训注释）。
 pub(super) struct QaChat {
-    pub(super) client: lingtai_core::llm::ChatClient,
+    pub(super) client: lingtai_llm::ChatClient,
     /// 报告溯源用模型名（ChatCfg.model 的快照）。
     pub(super) judge_model: String,
     /// M33 `--qa-context-date`：开 = 生成上下文每条命中前缀
@@ -97,7 +97,7 @@ pub(super) struct QaChat {
 /// 与被测 serve 一致）。纯函数注入字符串（env 读取只在生产 execute）。
 /// 无内容 / 无 chat 段 → 明确报错（文案带 env 名与 `[llm.chat]` 指引）；
 /// 未知节忽略（EXTRA_TOML 可同时含 `[search]` 等 serve 段）。
-pub(super) fn qa_chat_cfg(extra: &str) -> Result<lingtai_core::llm::ChatCfg> {
+pub(super) fn qa_chat_cfg(extra: &str) -> Result<lingtai_llm::ChatCfg> {
     if extra.trim().is_empty() {
         bail!(
             "--qa-judge 需要 chat 端点：环境变量 LINGTAI_EVAL_EXTRA_TOML 未设置或为空\
@@ -115,7 +115,7 @@ pub(super) fn qa_chat_cfg(extra: &str) -> Result<lingtai_core::llm::ChatCfg> {
     #[derive(Debug, Default, serde::Deserialize)]
     #[serde(default)]
     struct EvalExtraLlm {
-        chat: Option<lingtai_core::llm::ChatCfg>,
+        chat: Option<lingtai_llm::ChatCfg>,
     }
     let parsed: EvalExtraToml = toml::from_str(extra)
         .with_context(|| "解析 LINGTAI_EVAL_EXTRA_TOML 失败（--qa-judge 读 [llm.chat] 段）")?;
@@ -345,10 +345,10 @@ pub(super) fn qa_gen_empty_skip_line(n: usize) -> String {
 ///（连接错 / 5xx / decode）原样上抛——配置性/自身缺陷性失败不静默记
 /// 0 分毒化读数，既有硬中断口径不变。
 pub(super) async fn qa_generate(
-    client: &lingtai_core::llm::ChatClient,
+    client: &lingtai_llm::ChatClient,
     ctx: &str,
     query: &str,
-) -> Result<Option<lingtai_core::llm::ChatCompletion>> {
+) -> Result<Option<lingtai_llm::ChatCompletion>> {
     let user = qa_gen_user(ctx, query);
     let completion = match client
         .complete_with_usage(QA_SYSTEM_PROMPT, &user, QA_GEN_MAX_TOKENS)

@@ -45,7 +45,7 @@ use common::{DataDir, authed_test_app, create_user};
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::backend::{Role, StoreBackend, Visibility};
+use lingtai_store::backend::{Role, StoreBackend, Visibility};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参；映射超管

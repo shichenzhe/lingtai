@@ -35,7 +35,7 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CliLlm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision: Option<lingtai_core::llm::ChatCfg>,
+    pub vision: Option<lingtai_llm::ChatCfg>,
 }
 
 impl CliLlm {
@@ -322,7 +322,7 @@ fn apply_env(
 /// 缺省语义同 [`resolve_client`]：文件不存在 → None（未配置 = 能力关闭，
 /// 零漂移）；无 env 覆盖（vision 段无 env 通道）。execute 侧在
 /// `resolve_client` 之后调用——文件存在时两读同一文件，可解析性已验证。
-pub fn resolve_vision(path: Option<&Path>) -> Result<Option<lingtai_core::llm::ChatCfg>> {
+pub fn resolve_vision(path: Option<&Path>) -> Result<Option<lingtai_llm::ChatCfg>> {
     let p = match path {
         Some(p) => p.to_path_buf(),
         None => Settings::config_path()?,

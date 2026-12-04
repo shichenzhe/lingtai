@@ -26,7 +26,7 @@
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
-use lingtai_core::model::ProposalPatch;
+use lingtai_types::model::ProposalPatch;
 
 use crate::{
     GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
@@ -34,7 +34,7 @@ use crate::{
     SourceViewResponse, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
-use lingtai_core::backend::Event;
+use lingtai_store::backend::Event;
 
 /// REST 后端：`base` 指向 lingtai-server 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
