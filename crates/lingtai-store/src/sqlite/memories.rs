@@ -1,0 +1,992 @@
+//! memories 域 DAO（sqlite 侧真体）。镜像：`pg/memories.rs`
+use super::*;
+
+impl SqliteStore {
+    /// 新增记忆（先校验），生成 ULID id 与 created_at/modified_at；last_accessed_at 置 NULL。
+    pub(crate) fn add_memory(&self, m: &NewMemory) -> anyhow::Result<Memory> {
+        m.validate()?;
+        let conn = self.inner.conn.lock().unwrap();
+        insert_memory_row(&conn, m)
+    }
+
+    /// 按 id 读取记忆；命中时顺带刷新 last_accessed_at（返回值含刷新后的时间）。
+    pub(crate) fn get_memory(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE memories SET last_accessed_at = ?1 WHERE id = ?2",
+            params![now_rfc3339(), id],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .map(Some)
+        .map_err(Into::into)
+    }
+
+    /// 按 id 原样读取（不触 last_accessed_at——授权探查专用无副作用读）。
+    pub(crate) fn get_memory_quiet(&self, id: &str) -> anyhow::Result<Option<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// 批量回写 last_accessed_at = now（检索命中路径的异步回写）。
+    /// 空切片空转（不构造 `IN ()`）；未命中 id 静默（幂等，不构成错误）。
+    pub(crate) fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!("UPDATE memories SET last_accessed_at = ? WHERE id IN ({placeholders})");
+        let mut vals: Vec<String> = Vec::with_capacity(ids.len() + 1);
+        vals.push(now_rfc3339());
+        vals.extend(ids.iter().cloned());
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+        Ok(())
+    }
+
+    /// 整体更新：同一事务内先把旧行快照写入 memory_versions（version_no 递增），再改写全部内容字段。
+    ///
+    /// TOCTOU 收口：archived 守卫下沉进 UPDATE 的 WHERE 原子
+    /// 判定——行已归档而本次写会把状态带离 archived（调用方在 get 后被并发
+    /// 归档的过期合并值）时拒绝；被拒写连同其版本快照随事务回滚，归档行
+    /// 不被复活（复活的唯一正门是 [`SqliteStore::rollback_memory`]）。携带的
+    /// status 与行一致（archived→archived）则照常放行，watch upsert 对已
+    /// 归档文件条目的更新依赖此语义。
+    pub(crate) fn update_memory(
+        &self,
+        id: &str,
+        m: &NewMemory,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        m.validate()?;
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        snapshot_old_version(&tx, id, actor, reason, &now)?;
+        let n = tx.execute(
+            "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
+             status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10, \
+             trigger_at = ?11, fired_at = ?12 \
+             WHERE id = ?13 AND NOT (status = 'archived' AND ?6 != 'archived')",
+            params![
+                m.type_.as_str(),
+                m.scope,
+                m.title,
+                m.body,
+                m.confidence,
+                m.status.as_str(),
+                serde_json::to_string(&m.tags)?,
+                serde_json::to_string(&m.sources)?,
+                now,
+                m.expires_at,
+                m.trigger_at,
+                m.fired_at,
+                id
+            ],
+        )?;
+        if n == 0 {
+            // 行存在性已由 snapshot_old_version 先行判定（缺失 → NotFound），
+            // 到这里 0 行命中只可能是守卫拦下
+            return Err(
+                CoreError::IllegalTransition(illegal_archived_msg(id, m.status.as_str())).into(),
+            );
+        }
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 仅改状态：同样先落旧行快照，再改 status 与 modified_at。
+    ///
+    /// archived 守卫同 [`SqliteStore::update_memory`] 下沉 WHERE（T-C4）：简化状态机
+    /// "仅 archived→其他一律拒绝"在写点原子判定（复活走 rollback）。
+    pub(crate) fn set_status(
+        &self,
+        id: &str,
+        status: MemoryStatus,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        snapshot_old_version(&tx, id, actor, reason, &now)?;
+        let n = tx.execute(
+            "UPDATE memories SET status = ?1, modified_at = ?2 \
+             WHERE id = ?3 AND NOT (status = 'archived' AND ?1 != 'archived')",
+            params![status.as_str(), now, id],
+        )?;
+        if n == 0 {
+            return Err(
+                CoreError::IllegalTransition(illegal_archived_msg(id, status.as_str())).into(),
+            );
+        }
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 列表查询（裁定 R2）：`ORDER BY modified_at DESC, id ASC`（确定性
+    /// ——id 作并列次序键），limit 用 SQL LIMIT、offset 用 SQL OFFSET
+    /// （分页窗口，T-B1 为 gen/watch 拉全量铺路；offset 缺省语义 = 0）；
+    /// 过滤参数为 None 时不参与过滤。not_type/not_scope NOT
+    /// 排除下推（语义见 trait 面 [`StoreBackend::list_memories`]）。
+    /// core 门面过渡面（批 5 门面退役后收敛）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_memories(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.list_memories_ranged(
+            type_, status, scope, not_type, not_scope, None, None, false, limit, offset,
+        )
+    }
+
+    /// 列表实现（全入口共用：`list_memories` / trait `list_memories_ranged`）。
+    ///
+    /// 可见性谓词（view = Some 时）拼进 WHERE（四通道，
+    /// 与内存版 [`ScopeView::is_visible`] 同语义）——模板视图化：
+    /// 子句 = `scope IN (SELECT scope FROM v_scope_visible v WHERE
+    /// v.owner = ?u OR v.owner IS NULL)`（单参 u=username；旧双参的
+    /// p=`personal:<username>` 由视图通道①截断导出；NULL 哨兵 = 档位
+    /// 通道的 owner 无关行）。视图 DDL 单源 [`VIEW_SCOPE_VISIBLE`]
+    /// （本人库判主：精确命中两段，或 `personal:<me>:` 冒号后继 =
+    /// 三段项目子 scope 归首段 owner）。四通道：① 本人
+    /// personal 精确/子树；② 显式 ACL 行精确命中（行 > 档位）；
+    /// ③ 成员通道（team_members 子查询，scope 落在本人任一成员根子树）；
+    /// ④ 档位收紧（scope_meta private 反连接——`substr(scope, 1, 9)
+    /// <> 'personal:'` 收紧 personal 豁免，本人/显式行通道先判不受档位
+    /// 影响）；⑤ 其余可见（internal 兜底 = 现状）。
+    ///
+    /// 子树匹配安全前提：③④ 的子树匹配用
+    /// substr 字节序等值（根前缀等值 + 后随分隔符 `:` 单字符，与 personal
+    /// 通道同口径）——根白名单 `_` 合法（valid_username 放行），若
+    /// 走 LIKE 则 `_` 单字符通配会过匹配异团队根（fail-open 越权可见），
+    /// substr 等值下通配符语义整体不适用；`%` 与冒号被白名单禁除
+    /// （team_members.team / scope_meta.scope 写入面契约，serve 写入面收口；
+    /// 行契约见 [`TeamMemberRow`] / [`ScopeMetaRow`]：均为两段根全形——档位
+    /// 行的两段根形态同时保证 SQL 子树判定与内存版 `two_seg_root` 判定
+    /// 同构）。personal 通道判主
+    /// 仍用 substr 等值比较：SQLite 的 LIKE 对 ASCII
+    /// 大小写不敏感，`NOT LIKE 'personal:%'` 会把 `Personal:alice` 等混合
+    /// 大小写 scope 误判为私有过度收口；substr 等值在两后端同为逐字节
+    /// 精确比较，双后端语料测试锁定（批 3 起同款匹配收进视图，本函数
+    /// 零模板正文）。全程参数化（可见性子句单参 u，视图子查询零 Rust
+    /// 拼接），无注入面（preflight A1）。
+    ///
+    /// scope 段可携带尾星前缀语法（`team:eng*`）——前缀
+    /// 段走 `substr(scope, 1, ?n) = ?m`（?n = 前缀字符窗宽、?m = 前缀；
+    /// substr 取字符窗、等值按 BINARY 逐字节，与 [`ScopeSel::matches`]
+    /// 同口径）；纯星（空前缀）经 [`ScopeSel::parse`] 拒绝（Invalid）。
+    ///
+    /// `type_`/`scope` 列表化——`type IN (?,…)`（占位符
+    /// 数随列表）与 `(scope = ? OR substr(…) = ? OR …)` 段列表 OR 组合，
+    /// 全参数化占位符（无值拼接）；字段内列表 = OR、跨字段 = AND、
+    /// `None` = 不过滤；空列表 = 诚实 IN 空集（恒假子句 `0`）。占位符
+    /// 按子句出现
+    /// 顺序逐个编号（绑定序 = 编号序；可见性/时间参数按编号多处复用）。
+    ///
+    /// `created_at` 闭区间（[`TimeRange`]）
+    /// 下推进 WHERE——TEXT 列按库内规范形态（定宽纳秒 + Z）字典序比较
+    /// = 时间序，界值由 [`TimeRange`] 归一成同形态后传入（+08:00 与 Z
+    /// 同时刻同谓词）；与既有过滤栈 AND 组合，分页窗口在全部谓词过滤后
+    /// 的行集上取（分页精确，同裁定）。range = None 时该谓词不
+    /// 参与（零漂移）。
+    /// `not_type`/`not_scope` NOT 排除下推——`type NOT IN (?,…)`
+    /// 与 scope 段列表 OR 的否定外裹 `NOT (scope = ? OR substr(…) = ? …)`
+    /// （段语法与正面完全一致：精确段等值 / 前缀段 substr 字符窗等值，
+    /// 任一段纯星 Invalid 上抛）；None/空列表 = 不排除（否定空集恒真，
+    /// 子句省略——与正面空列表恒假 `0` 互为镜像）。与全部既有谓词 AND
+    /// 组合。10 参（含 self）见 trait 面同名方法的 allow 注记。
+    /// 批 3 起 WHERE 构造单源在 [`crate::query_ir::build_memories_where`]
+    /// （方言差异面 = [`crate::query_ir::Dialect`]），本函数保留行映射/
+    /// 执行/分页窗口。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        use rusqlite::types::Value as Sv;
+        // scope 段逐段归一（尾星语法；列表化——任一段纯星 Invalid；
+        // A7 not_scope 同归一）
+        let sels: Option<Vec<ScopeSel>> = match scope {
+            Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
+            None => None,
+        };
+        let not_sels: Option<Vec<ScopeSel>> = match not_scope {
+            Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
+            None => None,
+        };
+        let mq = crate::query_ir::MemQuery {
+            types: type_,
+            not_types: not_type,
+            status,
+            scopes: sels.as_deref(),
+            not_scopes: not_sels.as_deref(),
+            view,
+            range,
+            exclude_expired,
+        };
+        let (where_clause, ir_binds) =
+            crate::query_ir::build_memories_where(&mq, &crate::query_ir::SqliteDialect);
+        // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
+        let base = ir_binds.len();
+        let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
+        let off = crate::query_ir::SqliteDialect.placeholder(base + 2);
+        // vis/time 片段以 " AND" 起头：全空 = 无 WHERE；过滤栈空而谓词
+        // 在场时以 `WHERE 1=1` 承接（语义不变，纯承接形态）
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories{where_clause}
+             ORDER BY modified_at DESC, id ASC LIMIT {lim} OFFSET {off}"
+        );
+        // 绑定序 = 占位编号序 + 尾部分页两参（u32 与 i64 同 INTEGER 存储）
+        let mut binds: Vec<Sv> = ir_binds
+            .iter()
+            .map(|a| match a {
+                crate::query_ir::BoundArg::Text(s) => Sv::Text(s.clone()),
+                crate::query_ir::BoundArg::Int(i) => Sv::Integer(*i),
+                // SqliteDialect 时间绑定恒 TEXT；本臂为穷尽性而在——映射回
+                // 库内规范纳秒形态（诚实不可达路径）
+                crate::query_ir::BoundArg::DateTime(dt) => {
+                    Sv::Text(dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+                }
+            })
+            .collect();
+        binds.push(Sv::Integer(i64::from(limit)));
+        binds.push(Sv::Integer(i64::from(offset)));
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), row_to_memory)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 版本链（version_no, actor, reason, at），按 version_no 升序；
+    /// 该记忆尚无快照时返回空（不报 NotFound）。
+    pub(crate) fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT version_no, actor, reason, at FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )?;
+        let rows = stmt.query_map(params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// as-of 历史读（sync 内核）：`SELECT snapshot, at,
+    /// version_no` 按 version_no 升序取链，第一条 `at > T` 的快照直取
+    /// （严格大于：T == at(vK) → v_{K+1}；T < at(v1) → v1 初态）；全部
+    /// `at <= T`（或空链）→ 当前行。RFC3339 纳秒定宽串：字典序 = 时间序
+    /// （[`now_rfc3339`] 同口径），免解析。quiet 纪律：当前行路径内联
+    /// [`SqliteStore::get_memory_quiet`] 的同款 SELECT（连接锁已持有，
+    /// 不自调 async 包装口——`list_versions` 同款锁纪律）。
+    pub(crate) fn get_memory_as_of(
+        &self,
+        id: &str,
+        at: &str,
+    ) -> anyhow::Result<Option<(Memory, Option<i64>)>> {
+        ensure_asof_input(id, at)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT snapshot, at, version_no FROM memory_versions
+             WHERE memory_id = ?1 ORDER BY version_no ASC",
+        )?;
+        let rows: Vec<(String, String, i64)> = {
+            let mapped = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        drop(stmt);
+        // version_no 升序扫描，命中即最老合格快照（快照 N = 第 N 次变更前
+        // 状态——at(vK) 时刻的第 K 次变更已发生，故取 v_{K+1}）
+        for (snap, snap_at, version_no) in &rows {
+            if snap_at.as_str() > at {
+                return parse_snapshot_full(snap).map(|m| Some((m, Some(*version_no))));
+            }
+        }
+        // 全部快照 at <= T（或空链）→ 当前行（quiet：内联同款 SELECT）
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .optional()
+        .map_err(Into::into)
+        .map(|m| m.map(|mem| (mem, None)))
+    }
+
+    /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
+    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status 与
+    /// created_at；modified_at 刷新为当前时间）。版本不存在 → NotFound。
+    pub(crate) fn rollback_memory(
+        &self,
+        id: &str,
+        version_no: i64,
+        actor: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let snap: String = tx
+            .query_row(
+                "SELECT snapshot FROM memory_versions WHERE memory_id = ?1 AND version_no = ?2",
+                params![id, version_no],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {id} version {version_no}")))?;
+        snapshot_old_version(
+            &tx,
+            id,
+            actor,
+            &format!("rollback to version {version_no}"),
+            &now,
+        )?;
+        let s: SnapshotRow = serde_json::from_str(&snap)
+            .with_context(|| format!("parse version snapshot of memory {id} v{version_no}"))?;
+        tx.execute(
+            "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
+             status = ?6, tags = ?7, sources = ?8, created_at = ?9, modified_at = ?10 WHERE id = ?11",
+            params![
+                MemoryType::from_str(&s.r#type)?.as_str(),
+                s.scope,
+                s.title,
+                s.body,
+                s.confidence,
+                MemoryStatus::from_str(&s.status)?.as_str(),
+                serde_json::to_string(&s.tags)?,
+                serde_json::to_string(&s.sources)?,
+                s.created_at,
+                now,
+                id
+            ],
+        )?;
+        let updated =
+            fetch_memory(&tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// edit 提案：单事务——读目标 → 校验（active /
+    /// 非提案行）→ 合并 patch 成提案 NewMemory（未传字段继承目标）→
+    /// validate → 单开提案检查（json_each 精确等值双前缀）→ 插提案行。
+    pub(crate) fn propose_memory_edit(
+        &self,
+        target_id: &str,
+        patch: &ProposalPatch,
+    ) -> anyhow::Result<Memory> {
+        if patch.is_empty() {
+            return Err(CoreError::Invalid(
+                "proposal must change at least one of title/body/tags/confidence".into(),
+            )
+            .into());
+        }
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target = fetch_memory(&tx, target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        if target.status != MemoryStatus::Active {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals target active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        if is_proposal_memory(&target.sources) {
+            return Err(CoreError::Invalid(format!(
+                "cannot propose on a proposal row (memory {target_id})"
+            ))
+            .into());
+        }
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let open: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM json_each(m.sources) je WHERE je.value IN (?1, ?2)))",
+            params![edit_ptr, dep_ptr],
+            |r| r.get(0),
+        )?;
+        if open {
+            return Err(CoreError::Invalid(format!(
+                "an open proposal already exists for memory {target_id}"
+            ))
+            .into());
+        }
+        let proposal = NewMemory {
+            type_: target.type_.clone(),
+            scope: target.scope.clone(),
+            title: patch.title.clone().or_else(|| target.title.clone()),
+            body: patch.body.clone().unwrap_or_else(|| target.body.clone()),
+            confidence: patch.confidence.unwrap_or(target.confidence),
+            status: MemoryStatus::Pending,
+            tags: patch.tags.clone().unwrap_or_else(|| target.tags.clone()),
+            sources: vec![edit_ptr],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        };
+        proposal.validate()?;
+        let row = insert_memory_row(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// deprecate 提案：同 propose_memory_edit 的校验/互斥
+    /// 链，type=feedback、title 合成、body=reason、
+    /// sources=[lt:deprecate:<target>]。
+    pub(crate) fn propose_memory_deprecation(
+        &self,
+        target_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let target = fetch_memory(&tx, target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        if target.status != MemoryStatus::Active {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals target active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        if is_proposal_memory(&target.sources) {
+            return Err(CoreError::Invalid(format!(
+                "cannot propose on a proposal row (memory {target_id})"
+            ))
+            .into());
+        }
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let open: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM json_each(m.sources) je WHERE je.value IN (?1, ?2)))",
+            params![edit_ptr, dep_ptr],
+            |r| r.get(0),
+        )?;
+        if open {
+            return Err(CoreError::Invalid(format!(
+                "an open proposal already exists for memory {target_id}"
+            ))
+            .into());
+        }
+        let label = target.title.as_deref().unwrap_or(target_id);
+        let proposal = NewMemory {
+            type_: MemoryType::Feedback,
+            scope: target.scope.clone(),
+            title: Some(format!("deprecation proposal: {label}")),
+            body: reason.to_string(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![dep_ptr],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        };
+        proposal.validate()?;
+        let row = insert_memory_row(&tx, &proposal)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// 批准 apply：单事务——提案 pending 校验 →
+    /// 指针解析 kind/target → 目标 archived 守卫 → edit：快照 + 整体改写
+    /// （sources 保目标自带，status 保持目标现状）/ deprecate：快照 + 置
+    /// conflict → 提案行快照 + 归档（reason="proposal applied"）→ 提交前
+    /// 统一重取目标行返回（两分支只落库，最简形态）。
+    pub(crate) fn apply_memory_proposal(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> anyhow::Result<Memory> {
+        let now = now_rfc3339();
+        let mut conn = self.inner.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let proposal = fetch_memory(&tx, proposal_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {proposal_id}")))?;
+        if proposal.status != MemoryStatus::Pending {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposal {proposal_id} is not pending (got {})",
+                proposal.status.as_str()
+            ))
+            .into());
+        }
+        let (kind, target_id) = proposal_kind_of(&proposal.sources).ok_or_else(|| {
+            anyhow::Error::new(CoreError::IllegalTransition(format!(
+                "memory {proposal_id} carries no proposal pointer"
+            )))
+        })?;
+        let target = fetch_memory(&tx, &target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        // 目标 archived 守卫：提案批准只作用于未归档目标（归档行的唯一
+        // 复活正门是 rollback_memory）；edit 的改写 UPDATE 同款守卫下沉
+        // WHERE（T-C4 形态）作纵深防御。
+        if target.status == MemoryStatus::Archived {
+            return Err(CoreError::IllegalTransition(format!(
+                "proposals apply to active memories, got {} (memory {target_id})",
+                target.status.as_str()
+            ))
+            .into());
+        }
+        match kind {
+            ProposalKind::Edit => {
+                // 先快照旧行再整体改写（版本链账目完整）；sources 保目标
+                // 自带（不带提案指针），status 保持目标现状。
+                snapshot_old_version(&tx, &target_id, actor, reason, &now)?;
+                let n = tx.execute(
+                    "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, \
+                     confidence = ?5, status = ?6, tags = ?7, sources = ?8, modified_at = ?9 \
+                     WHERE id = ?10 AND NOT (status = 'archived' AND ?6 != 'archived')",
+                    params![
+                        proposal.type_.as_str(),
+                        target.scope,
+                        proposal.title,
+                        proposal.body,
+                        proposal.confidence,
+                        target.status.as_str(),
+                        serde_json::to_string(&proposal.tags)?,
+                        serde_json::to_string(&target.sources)?,
+                        now,
+                        target_id
+                    ],
+                )?;
+                if n == 0 {
+                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                        &target_id,
+                        target.status.as_str(),
+                    ))
+                    .into());
+                }
+            }
+            ProposalKind::Deprecate => {
+                snapshot_old_version(&tx, &target_id, actor, reason, &now)?;
+                let n = tx.execute(
+                    "UPDATE memories SET status = 'conflict', modified_at = ?1 \
+                     WHERE id = ?2 AND status != 'archived'",
+                    params![now, target_id],
+                )?;
+                if n == 0 {
+                    return Err(CoreError::IllegalTransition(illegal_archived_msg(
+                        &target_id, "conflict",
+                    ))
+                    .into());
+                }
+            }
+        }
+        // 提案行归档：先快照后改（版本链账目完整）。连接互斥下归档守卫
+        // 不会判负（提案行已在同事务校验 pending）。
+        snapshot_old_version(&tx, proposal_id, actor, "proposal applied", &now)?;
+        tx.execute(
+            "UPDATE memories SET status = 'archived', modified_at = ?1 \
+             WHERE id = ?2 AND status != 'archived'",
+            params![now, proposal_id],
+        )?;
+        let final_target = fetch_memory(&tx, &target_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("memory {target_id}")))?;
+        tx.commit()?;
+        Ok(final_target)
+    }
+
+    /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
+    /// 纠错级（dream audit）的抽查入口：无水位语义，每轮独立抽样
+    /// （同一条可被连续多轮命中；置 conflict 后自然退出抽样池）。
+    pub(crate) fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = ?1 AND status = ?2
+             ORDER BY RANDOM() LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                MemoryType::Episodic.as_str(),
+                MemoryStatus::Active.as_str(),
+                n
+            ],
+            row_to_memory,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
+    /// DESC, id ASC`，与 list_memories 同确定性排序）。升级级
+    /// （dream upgrade）的扫描窗口：无水位、每轮取最近窗口。
+    pub(crate) fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = ?1 AND status = ?2
+             ORDER BY modified_at DESC, id ASC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                MemoryType::Episodic.as_str(),
+                MemoryStatus::Active.as_str(),
+                limit
+            ],
+            row_to_memory,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
+    /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
+    /// created_at——COALESCE 同语义）+ id > after（None 从头扫）。cutoff
+    /// 与库内时间戳同形（RFC3339 定长纳秒串），字典序 = 时间序。
+    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。排序 id ASC
+    /// （ULID 字典序 = 时间序——游标分页键，跨轮分页稳定）。
+    pub(crate) fn stale_memories(
+        &self,
+        older_than_days: u64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let cutoff = (chrono::Utc::now() - chrono::TimeDelta::days(older_than_days as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type IN ('episodic', 'semantic', 'procedural')
+               AND status = 'active'
+               AND ((last_accessed_at IS NOT NULL AND last_accessed_at < ?1)
+                    OR (last_accessed_at IS NULL AND created_at < ?1))
+               AND (?2 IS NULL OR id > ?2)
+             ORDER BY id ASC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![cutoff, after, limit], row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// confidence 直写：不落版本链快照、不刷 modified_at——
+    /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
+    pub(crate) fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&new_v),
+            "confidence must be within [0.0, 1.0], got {new_v}"
+        );
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE memories SET confidence = ?1 WHERE id = ?2",
+            params![new_v, id],
+        )?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("memory {id}")).into());
+        }
+        conn.query_row(
+            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+            params![id],
+            row_to_memory,
+        )
+        .map_err(Into::into)
+    }
+
+    // ---- prospective memory 四原语（与 PG 逐语义
+    //      等价，dual_tests 参数化锁定）----
+
+    /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
+    /// 幂等判重：以完整 source
+    /// `lt:t:<machine>:<date>:<transcript id>` 作 prefix 查是否已编码过。
+    /// 用 `json_each` 展开数组 + `substr` 前缀比较（无 LIKE 通配语义，
+    /// `_`/`%` 等机器名特殊字符不受影响）。
+    pub(crate) fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.id FROM memories m, json_each(m.sources) je
+             WHERE substr(je.value, 1, length(?1)) = ?1
+             ORDER BY m.id ASC",
+        )?;
+        let rows = stmt.query_map(params![prefix], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// sources 前缀命中的完整记忆行（按 id 升序）：
+    /// 软失效联动的目标查询口。前缀比较沿用 [`SqliteStore::memories_by_source`]
+    /// 的 substr 等值形态（取字符窗 + BINARY 逐字节等值——不用 LIKE：SQLite
+    /// LIKE 对 ASCII 大小写不敏感）；EXISTS 半连接免 DISTINCT。
+    pub(crate) fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories m
+             WHERE EXISTS (SELECT 1 FROM json_each(m.sources) je
+                           WHERE substr(je.value, 1, length(?1)) = ?1)
+             ORDER BY m.id ASC"
+        ))?;
+        let rows = stmt.query_map(params![prefix], row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// by ids 批量取记忆行（图谱查询面节点元数据装配）：动态 IN
+    /// 占位（[`SqliteStore::edges_for`] 同构），按 id 升序确定性返回；
+    /// 不在场的 id 静默缺席（fail-closed 由调用方处理）；空集不触库。
+    pub(crate) fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories WHERE id IN ({placeholders}) ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids), row_to_memory)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ---- memory_edges DAO（trait 面 docs 见
+    // [`StoreBackend::edges_for`] 等三法；与 pg.rs 语义等价，dual_tests
+    // 参数化锁定） ----
+}
+
+/// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`
+/// （v21）与 `trigger_at`/`fired_at`（v25）列尾——所有
+/// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带，与 transcripts 的
+/// owner/purged_at 列尾惯例同族）。
+pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
+                           created_at, modified_at, last_accessed_at, expires_at, \
+                           trigger_at, fired_at";
+
+/// INSERT 一行记忆并返回带 id/时间戳的 Memory（自 add_memory 抽出
+/// 供提案行复用；调用方持锁形态自由——`&Connection` 对 `&Transaction`
+/// 皆可，Transaction Deref 到 Connection）。写入列与返回值同 add_memory
+/// 旧实现逐字节一致（零漂移）。
+pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Result<Memory> {
+    let id = new_ulid();
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
+         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14)",
+        params![
+            id,
+            m.type_.as_str(),
+            m.scope,
+            m.title,
+            m.body,
+            m.confidence,
+            m.status.as_str(),
+            serde_json::to_string(&m.tags)?,
+            serde_json::to_string(&m.sources)?,
+            now,
+            now,
+            m.expires_at,
+            m.trigger_at,
+            m.fired_at,
+        ],
+    )?;
+    Ok(Memory {
+        id,
+        type_: m.type_.clone(),
+        scope: m.scope.clone(),
+        title: m.title.clone(),
+        body: m.body.clone(),
+        confidence: m.confidence,
+        status: m.status.clone(),
+        tags: m.tags.clone(),
+        sources: m.sources.clone(),
+        created_at: now.clone(),
+        modified_at: now,
+        last_accessed_at: None,
+        expires_at: m.expires_at.clone(),
+        trigger_at: m.trigger_at.clone(),
+        fired_at: m.fired_at.clone(),
+    })
+}
+
+/// 事务内读取指定记忆行；不存在返回 None。
+pub(super) fn fetch_memory(conn: &Connection, id: &str) -> anyhow::Result<Option<Memory>> {
+    conn.query_row(
+        &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
+        params![id],
+        row_to_memory,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// archived 守卫拒写消息（api 422 body 与既有 handler 文案同形，T-C4）。
+/// pub(crate)：pg.rs 复用同一文案，保证跨后端 422 形状一致。
+pub(crate) fn illegal_archived_msg(id: &str, target: &str) -> String {
+    format!(
+        "memory {id} is archived and cannot become {target}; \
+         use rollback to a prior version instead"
+    )
+}
+
+/// 事务内把记忆旧行整体 JSON 快照写入 memory_versions（version_no = 既有最大 + 1）。
+pub(super) fn snapshot_old_version(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    actor: &str,
+    reason: &str,
+    now: &str,
+) -> anyhow::Result<()> {
+    let old = fetch_memory(tx, id)?.ok_or_else(|| CoreError::NotFound(format!("memory {id}")))?;
+    let version_no: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version_no), 0) + 1 FROM memory_versions WHERE memory_id = ?1",
+        params![id],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO memory_versions (memory_id, version_no, snapshot, actor, reason, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            id,
+            version_no,
+            memory_snapshot_json(&old)?,
+            actor,
+            reason,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+/// 旧行整体 JSON 快照（Memory 无 serde derive，手工构造）。
+/// pub(crate)：pg.rs 复用——版本快照 JSON 形状跨后端逐字一致。
+pub(crate) fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
+    Ok(serde_json::json!({
+        "id": m.id,
+        "type": m.type_.as_str(),
+        "scope": m.scope,
+        "title": m.title,
+        "body": m.body,
+        "confidence": m.confidence,
+        "status": m.status.as_str(),
+        "tags": m.tags,
+        "sources": m.sources,
+        "created_at": m.created_at,
+        "modified_at": m.modified_at,
+        "last_accessed_at": m.last_accessed_at,
+    })
+    .to_string())
+}
+
+/// [`memory_snapshot_json`] 产物的读取形状（rollback 解析用；id/modified_at/
+/// last_accessed_at 不参与覆盖，不在此列）。pub(crate)：pg.rs 复用同形解析。
+#[derive(serde::Deserialize)]
+pub(crate) struct SnapshotRow {
+    pub(crate) r#type: String,
+    pub(crate) scope: String,
+    pub(crate) title: Option<String>,
+    pub(crate) body: String,
+    pub(crate) confidence: f64,
+    pub(crate) status: String,
+    pub(crate) tags: Vec<String>,
+    pub(crate) sources: Vec<String>,
+    pub(crate) created_at: String,
+}
+
+/// [`memory_snapshot_json`] 产物的全量读取（as-of 读用）：rollback 的
+/// [`SnapshotRow`] 只取 9 字段（id/modified_at/last_accessed_at 不参与
+/// 覆盖），as-of 需 12 键全行——独立全解析。必填键缺失或类型不符 →
+/// `Invalid`（防脏数据静默成空行）；title / last_accessed_at 为可空键
+/// （null 容忍 → None）；tags / sources 缺席容忍为空 Vec。type/status 走
+/// `from_str`（坏枚举串 → Invalid）。pub(crate)：pg.rs 复用——跨后端
+/// 逐字一致惯例。
+pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
+    let v: serde_json::Value = serde_json::from_str(s).with_context(|| "快照 JSON 解析失败")?;
+    let req = |k: &str| -> anyhow::Result<&str> {
+        v.get(k).and_then(serde_json::Value::as_str).ok_or_else(|| {
+            anyhow::Error::new(CoreError::Invalid(format!("快照缺必填键或非字符串：`{k}`")))
+        })
+    };
+    Ok(Memory {
+        id: req("id")?.to_string(),
+        type_: MemoryType::from_str(req("type")?)?,
+        scope: req("scope")?.to_string(),
+        title: v
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        body: req("body")?.to_string(),
+        confidence: v
+            .get("confidence")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| {
+                anyhow::Error::new(CoreError::Invalid(
+                    "快照缺必填键或非数值：`confidence`".to_string(),
+                ))
+            })?,
+        status: MemoryStatus::from_str(req("status")?)?,
+        tags: serde_json::from_value(v.get("tags").cloned().unwrap_or(serde_json::Value::Null))
+            .unwrap_or_default(),
+        sources: serde_json::from_value(
+            v.get("sources").cloned().unwrap_or(serde_json::Value::Null),
+        )
+        .unwrap_or_default(),
+        created_at: req("created_at")?.to_string(),
+        modified_at: req("modified_at")?.to_string(),
+        last_accessed_at: v
+            .get("last_accessed_at")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        expires_at: None,
+        // 快照 JSON 只携 12 键（expires_at/trigger_at 同款不随快照
+        // 走）——trigger/fired 是「活」状态非版本化内容，rollback 不还原
+        // （触发周期随回滚归零，与 TTL 位随回滚归永续同口径）。
+        trigger_at: None,
+        fired_at: None,
+    })
+}
+
+/// 行 → Memory（tags/sources 列为 JSON 字符串；type/status 坏值映射为 CoreError::Invalid）。
+pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
+    let type_s: String = r.get(1)?;
+    let status_s: String = r.get(6)?;
+    let tags_s: String = r.get(7)?;
+    let sources_s: String = r.get(8)?;
+    Ok(Memory {
+        id: r.get(0)?,
+        type_: MemoryType::from_str(&type_s).map_err(|e| from_sql_conv(1, e))?,
+        scope: r.get(2)?,
+        title: r.get(3)?,
+        body: r.get(4)?,
+        confidence: r.get(5)?,
+        status: MemoryStatus::from_str(&status_s).map_err(|e| from_sql_conv(6, e))?,
+        tags: serde_json::from_str(&tags_s)
+            .map_err(|e| from_sql_conv(7, CoreError::Invalid(format!("bad tags json: {e}"))))?,
+        sources: serde_json::from_str(&sources_s)
+            .map_err(|e| from_sql_conv(8, CoreError::Invalid(format!("bad sources json: {e}"))))?,
+        created_at: r.get(9)?,
+        modified_at: r.get(10)?,
+        last_accessed_at: r.get(11)?,
+        expires_at: r.get(12)?,
+        trigger_at: r.get(13)?,
+        fired_at: r.get(14)?,
+    })
+}

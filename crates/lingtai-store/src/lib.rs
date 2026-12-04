@@ -1,5 +1,7 @@
 //! 存储基础设施：Backend 契约 + SQLite/PG 双实现 + Repository 视图。
 pub mod backend;
+#[cfg(test)]
+mod dual_tests;
 pub mod export;
 pub mod pg;
 pub mod purge_ir;

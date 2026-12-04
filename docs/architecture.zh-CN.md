@@ -69,13 +69,17 @@ lingtai/
 │   │                    #   13 窄视图（views.rs；消费方经视图访问，禁止
 │   │                    #   传递整 Store）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool；PRAGMA user_version
-│   │   │                #   两段式迁移（批 3 折叠：v0 = DDL 全形 + 幂等初始化
-│   │   │                #   全序列 / 现役版本结构自愈 / 中间态拒绝——与 PG 对齐）
-│   │   ├── pg.rs        #   sqlx（无宏）；schema_migrations 迁移账；pgvector HNSW
-│   │   │                #   + pg_search BM25（pdb.jieba / 预分词数组查询 /
-│   │   │                #   TopK 下推 + Rust tiebreak；tantivy 逃生舱同文件分叉）
-│   │   │                #   + session advisory lock 单写者守卫 + 周期探活
+│   │   ├── sqlite/      #   16 生产文件：mod/migrations/backend_bridge + 13 域
+│   │   │                #   文件（批 12b 双层：真体 + 单块薄桥）；rusqlite +
+│   │   │                #   on_blocking_pool；PRAGMA user_version 两段式迁移
+│   │   │                #   （批 3 折叠：v0 = DDL 全形 + 幂等初始化全序列 /
+│   │   │                #   现役版本结构自愈 / 中间态拒绝——与 PG 对齐）；
+│   │   │                #   tests.rs 内嵌单测
+│   │   ├── pg/          #   同构 16 文件（批 12b 双层化）；双后端等价用例
+│   │   │                #   上提 src/dual_tests/；sqlx（无宏）；schema_migrations
+│   │   │                #   迁移账；pgvector HNSW + pg_search BM25（pdb.jieba /
+│   │   │                #   预分词数组查询 / TopK 下推 + Rust tiebreak；tantivy
+│   │   │                #   逃生舱）+ session advisory lock 单写者守卫 + 周期探活
 │   │   ├── query_ir.rs  #   方言 IR（批 3）：Dialect（Sqlite/Pg）+ MemQuery +
 │   │   │                #   build_memories_where——list_memories 的 WHERE 子句
 │   │   │                #   在此单份构造，两后端共用

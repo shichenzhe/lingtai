@@ -1,0 +1,1191 @@
+//! memories 查询面双后端等价用例（ranged 视图/scope 前缀/时间窗）。
+
+use super::harness::*;
+use crate::backend::Role;
+use crate::backend::StoreBackend;
+use crate::sqlite::SqliteStore;
+use lingtai_types::model::{CoreError, Memory, MemoryStatus};
+use sqlx::Row;
+use std::sync::Arc;
+
+/// 行级可见列表双后端等价：谓词 `(非 personal) ∪
+/// (personal:<me>) ∪ (显式 ACL 行)`；LIMIT/OFFSET 分页窗口在**过滤后**
+/// 的行集上取（分页精确）；SQL 谓词与 [`crate::backend::ScopeView`]
+/// 的内存版逐行一致；scope 参数与谓词正交组合。
+#[tokio::test]
+async fn list_memories_ranged_view_equivalent_across_backends() {
+    let h = harness().await;
+    use crate::backend::ScopeView;
+    for (name, b) in &h.cases {
+        // alice 把自己的库显式分享给 bob（行覆盖 personal 默认私有）
+        b.set_acl("personal:alice", "bob", Role::Reader)
+            .await
+            .unwrap();
+        let scopes = [
+            "personal:alice",
+            "personal:alice",
+            // ACL 行不继承子树（裁定锁）：alice 把 base 库
+            // 显式分享给 bob（上方 set_acl），她的**项目子 scope 行**
+            // 不得因 base 行被连带可见——ACL 是显式授权面 fail-closed，
+            // 自动继承会把 personal:alice 的授权静默扩散到未来所有
+            // project 子树（授权面静默扩大更危险）；分享子树是显式动作
+            // set_acl(personal:xxx:proj)
+            "personal:alice:lingtai",
+            "personal:bob",
+            "personal:carol",
+            // 项目打标——三段子 scope 随语料入集：
+            // bob 的项目子树（bob 应可见）、carol 的项目子树（bob 不可见）
+            "personal:bob:lingtai",
+            "personal:carol:lingtai",
+            // 前缀同名 owner 冒号定界：
+            // personal:bob2 是独立 owner 的库而非 personal:bob 的
+            // 子 scope，bob 不得因前缀相等误见
+            "personal:bob2",
+            "team:x",
+            "team:ops",
+        ];
+        for (i, sc) in scopes.iter().enumerate() {
+            let mut m = nm(&format!("可见谓词正文编号{i:02}：跨库过滤锚点"));
+            m.scope = (*sc).to_string();
+            b.add_memory(&m).await.unwrap();
+        }
+
+        // bob 视角：可见 = alice×2（显式行）+ 本人 + 本人项目子 scope
+        // + team + global = 6 行；carol 的 personal（含其项目子树）无行
+        // → 不可见
+        let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
+        let all = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&view),
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        let got: Vec<&str> = all.iter().map(|m| m.scope.as_str()).collect();
+        assert_eq!(got.len(), 6, "[{name}] 可见行数（carol 及其子树过滤）");
+        for s in [
+            "personal:alice",
+            "personal:bob",
+            "personal:bob:lingtai",
+            "team:x",
+            "team:ops",
+        ] {
+            assert!(got.contains(&s), "[{name}] 应含 {s}");
+        }
+        assert!(
+            !got.contains(&"personal:carol"),
+            "[{name}] 无行他人 personal 不可见"
+        );
+        assert!(
+            !got.contains(&"personal:carol:lingtai"),
+            "[{name}] 无行他人项目子 scope 不可见"
+        );
+        // 锁定断言——bob 持 personal:alice base
+        // 行 ACL（reader），alice 的项目子树行**仍不可见**：可见性谓词
+        // 的 ACL 子查询按 scope 精确等值命中（内存版 r.scope == scope
+        // 同口径），不沿子树继承——分享子树须显式 set_acl
+        assert!(
+            !got.contains(&"personal:alice:lingtai"),
+            "[{name}] base ACL 行不继承子树（personal:alice:lingtai 不可见，分享子树须显式 set_acl）"
+        );
+        // 冒号定界锁（SQL 谓词与内存版同口径）：
+        // personal:bob2 对 bob 不可见（子段须以 : 分隔，前缀相等不放宽）
+        assert!(
+            !got.contains(&"personal:bob2"),
+            "[{name}] 前缀同名 owner（personal:bob2）不得误入 bob 可见集"
+        );
+
+        // 分页精确：limit/offset 窗口在过滤后的行集上取（三页拼回全量）
+        let mut paged: Vec<String> = Vec::new();
+        for off in [0u32, 2, 4, 6] {
+            let page = b
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&view),
+                    None,
+                    false,
+                    2,
+                    off,
+                )
+                .await
+                .unwrap();
+            assert!(page.len() <= 2, "[{name}] 页宽不超 limit");
+            paged.extend(page.into_iter().map(|m| m.id));
+        }
+        let full: Vec<String> = all.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(paged, full, "[{name}] 分页窗口 = 过滤后行集的连续切片");
+
+        // SQL 谓词 vs 内存版逐行一致（语义统一）
+        let everything = b
+            .list_memories(None, None, None, None, None, 100, 0)
+            .await
+            .unwrap();
+        // 语料入 personal:alice:lingtai（裁定锁行）与
+        // personal:bob2 → 全量 10 行（bob 可见集不变：alice 子树行被
+        // base ACL 行的精确口径挡在外面）
+        assert_eq!(everything.len(), 10, "[{name}] 全量（无过滤）");
+        for m in &everything {
+            assert_eq!(
+                all.iter().any(|v| v.id == m.id),
+                view.is_visible(&m.scope),
+                "[{name}] SQL 谓词与内存版对 scope {} 应一致",
+                m.scope
+            );
+        }
+
+        // scope 参数与谓词正交组合（team 精确 + bob 可见）
+        let team = b
+            .list_memories_ranged(
+                None,
+                None,
+                Some(&["team:x".to_string()][..]),
+                None,
+                None,
+                Some(&view),
+                None,
+                false,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(team.len(), 1, "[{name}] scope+谓词组合");
+
+        // alice 视角（无 bob 行）：bob 的 personal（含项目子树）不可见，
+        // 可见 = 本人×2 + 本人项目子 scope（三段归首段 owner）+ team
+        // + global = 5 行
+        let alice_view =
+            ScopeView::new("alice", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
+        let a_all = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&alice_view),
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(a_all.len(), 5, "[{name}] alice 视角可见行数");
+        assert!(
+            !a_all.iter().any(|m| m.scope == "personal:bob"),
+            "[{name}] bob 的 personal 对 alice 不可见"
+        );
+        assert!(
+            !a_all.iter().any(|m| m.scope == "personal:bob:lingtai"),
+            "[{name}] bob 的项目子 scope 对 alice 不可见"
+        );
+        assert!(
+            a_all.iter().any(|m| m.scope == "personal:alice:lingtai"),
+            "[{name}] alice 的本人项目子 scope 可见（首段 owner 判主；与 bob 的 base ACL 不继承对照）"
+        );
+
+        // 状态过滤与谓词组合（nm 缺省 Pending；Active 集合下仅 team/global
+        // 的 Active 播种……此处用 Pending 全量核对：10 行全 Pending）
+        let pending = b
+            .list_memories_ranged(
+                None,
+                Some(&MemoryStatus::Pending),
+                None,
+                None,
+                None,
+                Some(&view),
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 6, "[{name}] 状态+可见谓词组合");
+    }
+}
+
+// ---- 批 3（restructure）：v_scope_visible 视图 vs 冻结内联模板等价锁 ----
+
+/// 冻结旧模板（批 3 视图化前的生产谓词，逐字转录 query_ir 批 2 落地
+/// 形态——视图语义漂移的唯一权威对照；生产面已无此文本）。参数：
+/// ?1/$1 = u（username）、?2/$2 = p（`personal:<username>` 全形）。
+/// 判定 = ① scope 精确/子树两臂 ② ACL 行 ③ 成员子树 ④ 非 personal
+/// 前缀且未被 private 档位覆盖。
+const INLINE_TEMPLATE_SQLITE: &str = "SELECT id FROM memories WHERE (
+    scope = ?2
+    OR (substr(scope, 1, length(?2)) = ?2
+        AND substr(scope, length(?2) + 1, 1) = ':')
+    OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = ?1)
+    OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = ?1
+          AND (scope = t.team
+               OR (substr(scope, 1, length(t.team)) = t.team
+                   AND substr(scope, length(t.team) + 1, 1) = ':')))
+    OR (substr(scope, 1, 9) <> 'personal:'
+        AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private'
+              AND (memories.scope = m.scope
+                   OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                       AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))
+    ORDER BY id";
+
+/// PG 形态同款（占位符/类型消解差异；正文逐字同构）。
+const INLINE_TEMPLATE_PG: &str = "SELECT id FROM memories WHERE (
+    scope = $2::text
+    OR (substr(scope, 1, length($2::text)) = $2::text
+        AND substr(scope, length($2::text) + 1, 1) = ':')
+    OR scope IN (SELECT scope FROM scope_acl WHERE \"user\" = $1::text)
+    OR EXISTS (SELECT 1 FROM team_members t WHERE t.\"user\" = $1::text
+          AND (scope = t.team
+               OR (substr(scope, 1, length(t.team)) = t.team
+                   AND substr(scope, length(t.team) + 1, 1) = ':')))
+    OR (substr(scope, 1, 9) <> 'personal:'
+        AND NOT EXISTS (SELECT 1 FROM scope_meta m WHERE m.visibility = 'private'
+              AND (memories.scope = m.scope
+                   OR (substr(memories.scope, 1, length(m.scope)) = m.scope
+                       AND substr(memories.scope, length(m.scope) + 1, 1) = ':')))))
+    ORDER BY id";
+
+/// 视图等价锁（批 3 防漂移）：同一库同一数据，(a) 走 `v_scope_visible`
+/// 视图的查询与 (b) 冻结旧内联模板（[`INLINE_TEMPLATE_SQLITE`] /
+/// [`INLINE_TEMPLATE_PG`]）对**每个视角用户**结果集逐 id 一致——视图
+/// 语义 = 模板语义。语料覆盖四通道全臂 + 边界（`NewMemory::validate`
+/// 收口内的最大集）：personal 精确/子树/前缀同名 owner（bob2）/三层
+/// 子树；ACL 精确行不继承子树（personal:alice:proj）；成员子树与兄弟
+/// 根（team:eng vs team:eng2）；private 档位覆盖子树（team:priv /
+/// team:priv:sub）且 ACL 行 > 档位（bob 持 team:priv 行仍见
+/// 精确行、不见子树）。视角含零配置用户（ghost——仅④通道）。
+/// 混合大小写前缀臂由 sqlite `list_memories_ranged_view_mixed_case_
+/// scope_is_not_personal` 锁（模板与视图同款表达式，双侧同变）。
+#[tokio::test]
+async fn v_scope_visible_view_matches_inline_template() {
+    use crate::backend::{Role, Visibility};
+    const SCOPES: [&str; 13] = [
+        "personal:bob",
+        "personal:bob:proj",
+        "personal:bob:proj:deep",
+        "personal:alice",
+        "personal:alice:proj",
+        "personal:bob2",
+        "team:eng",
+        "team:eng:sub",
+        "team:eng2",
+        "team:priv",
+        "team:priv:sub",
+        "team:priv2",
+        "project:x",
+    ];
+    const OWNERS: [&str; 4] = ["bob", "alice", "carol", "ghost"];
+
+    // —— sqlite 臂：种子经 DAO 落库，重开裸连接双查对拍 ——
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lingtai.db");
+        {
+            let s = SqliteStore::open_with_dims(&db, 2).unwrap();
+            for (i, sc) in SCOPES.iter().enumerate() {
+                let mut m = nm(&format!("视图等价正文编号{i:02}：四通道对拍锚点"));
+                m.scope = (*sc).to_string();
+                s.add_memory(&m).unwrap();
+            }
+            // 通道②：ACL 精确行（personal:alice 给 bob——子树不继承；
+            // team:priv/project:x 给 bob——行 > 档位）
+            s.set_acl("personal:alice", "bob", Role::Reader).unwrap();
+            s.set_acl("team:priv", "bob", Role::Writer).unwrap();
+            s.set_acl("project:x", "bob", Role::Reader).unwrap();
+            // 通道③：alice 是 team:eng 成员（子树含 team:eng:sub）
+            s.upsert_team_member("team:eng", "alice", Role::Writer)
+                .unwrap();
+            // 通道④收紧：team:priv / project:x 落 private 档位
+            s.upsert_scope_meta("team:priv", Visibility::Private, None)
+                .unwrap();
+            s.upsert_scope_meta("project:x", Visibility::Private, None)
+                .unwrap();
+        }
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        for owner in OWNERS {
+            let personal = format!("personal:{owner}");
+            let via_view: Vec<String> = raw
+                .prepare(
+                    "SELECT id FROM memories
+                      WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                       WHERE v.owner = ?1 OR v.owner IS NULL)
+                      ORDER BY id",
+                )
+                .unwrap()
+                .query_map(rusqlite::params![owner], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let via_tmpl: Vec<String> = raw
+                .prepare(INLINE_TEMPLATE_SQLITE)
+                .unwrap()
+                .query_map(rusqlite::params![owner, personal], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                via_view, via_tmpl,
+                "sqlite：视图与冻结模板对视角 {owner} 结果集须逐 id 一致"
+            );
+            assert!(
+                !via_view.is_empty(),
+                "sqlite：视角 {owner} 不应零可见（④通道兜底）"
+            );
+        }
+        // 定向抽查（防对拍空转）：bob 持 team:priv ACL 行——精确行可见、
+        // 子树行被档位拦；alice 无该行——两行皆不可见
+        let scopes_of = |ids: &[String]| -> Vec<String> {
+            ids.iter()
+                .map(|id| {
+                    raw.query_row(
+                        "SELECT scope FROM memories WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        let bob_ids: Vec<String> = raw
+            .prepare(
+                "SELECT id FROM memories
+                  WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                   WHERE v.owner = ?1 OR v.owner IS NULL)
+                  ORDER BY id",
+            )
+            .unwrap()
+            .query_map(rusqlite::params!["bob"], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let bob_scopes = scopes_of(&bob_ids);
+        assert!(bob_scopes.contains(&"team:priv".to_string()), "行 > 档位");
+        assert!(
+            !bob_scopes.contains(&"team:priv:sub".to_string()),
+            "ACL 行不继承子树且档位覆盖子树"
+        );
+        assert!(
+            bob_scopes.contains(&"personal:alice".to_string()),
+            "通道②：显式 ACL 行"
+        );
+        assert!(
+            !bob_scopes.contains(&"personal:alice:proj".to_string()),
+            "通道②不继承子树"
+        );
+        let alice_ids: Vec<String> = raw
+            .prepare(
+                "SELECT id FROM memories
+                  WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                   WHERE v.owner = ?1 OR v.owner IS NULL)
+                  ORDER BY id",
+            )
+            .unwrap()
+            .query_map(rusqlite::params!["alice"], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let alice_scopes = scopes_of(&alice_ids);
+        assert!(
+            !alice_scopes.contains(&"team:priv".to_string()),
+            "无行无成员：private 档位拦精确行"
+        );
+        assert!(
+            !alice_scopes.contains(&"team:priv:sub".to_string()),
+            "private 档位覆盖子树"
+        );
+        assert!(
+            alice_scopes.contains(&"team:priv2".to_string()),
+            "private 根的兄弟根不吃子树匹配（前缀等值 + ':' 后继定界）"
+        );
+        assert!(
+            alice_scopes.contains(&"team:eng:sub".to_string()),
+            "通道③：成员根子树"
+        );
+        assert!(
+            !alice_scopes.contains(&"personal:bob2".to_string()),
+            "前缀同名 owner 冒号定界"
+        );
+    }
+
+    // —— PG 臂：同种子同对拍（LINGTAI_TEST_PG_DSN 缺省 skip-warn）——
+    if let Some(case) = pg_only().await {
+        use crate::backend::StoreBackend;
+        for (i, sc) in SCOPES.iter().enumerate() {
+            let mut m = nm(&format!("视图等价正文编号{i:02}：四通道对拍锚点"));
+            m.scope = (*sc).to_string();
+            StoreBackend::add_memory(&case.store, &m).await.unwrap();
+        }
+        StoreBackend::set_acl(&case.store, "personal:alice", "bob", Role::Reader)
+            .await
+            .unwrap();
+        StoreBackend::set_acl(&case.store, "team:priv", "bob", Role::Writer)
+            .await
+            .unwrap();
+        StoreBackend::set_acl(&case.store, "project:x", "bob", Role::Reader)
+            .await
+            .unwrap();
+        StoreBackend::upsert_team_member(&case.store, "team:eng", "alice", Role::Writer)
+            .await
+            .unwrap();
+        StoreBackend::upsert_scope_meta(&case.store, "team:priv", Visibility::Private, None)
+            .await
+            .unwrap();
+        StoreBackend::upsert_scope_meta(&case.store, "project:x", Visibility::Private, None)
+            .await
+            .unwrap();
+        for owner in OWNERS {
+            let personal = format!("personal:{owner}");
+            let via_view: Vec<String> = sqlx::query(
+                "SELECT id FROM memories
+                              WHERE scope IN (SELECT scope FROM v_scope_visible v
+                                               WHERE v.owner = $1::text OR v.owner IS NULL)
+                              ORDER BY id",
+            )
+            .bind(owner)
+            .fetch_all(&case.store.pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.try_get::<String, _>(0).unwrap())
+            .collect();
+            let via_tmpl: Vec<String> = sqlx::query(INLINE_TEMPLATE_PG)
+                .bind(owner)
+                .bind(personal)
+                .fetch_all(&case.store.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.try_get::<String, _>(0).unwrap())
+                .collect();
+            assert_eq!(
+                via_view, via_tmpl,
+                "pg：视图与冻结模板对视角 {owner} 结果集须逐 id 一致"
+            );
+            assert!(
+                !via_view.is_empty(),
+                "pg：视角 {owner} 不应零可见（④通道兜底）"
+            );
+        }
+    } else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，视图等价锁仅跑 sqlite 臂");
+    }
+}
+
+// ---- scope 尾星前缀——列表/可见列表/knn 三面双后端等价 ----
+
+/// 前缀语料：team:eng 父+两子+兄弟 + personal:alice/bob + 向量（近邻
+/// 贴近查询的项在 team:ops、其余远查询）。scope 的模型校验字符集
+/// 收 ASCII（`NewMemory::validate`），字节窗=字符窗恒等；中文前缀的
+/// 字符窗语义由 [`crate::backend::ScopeSel::prefix_window_chars`]
+/// 单元测试锁定。
+async fn seed_prefix_corpus(b: &Arc<dyn StoreBackend>) {
+    let scopes = [
+        "team:eng",
+        "team:eng:be",
+        "team:eng:fe",
+        "team:ops",
+        "personal:alice",
+        "personal:bob",
+    ];
+    for (i, sc) in scopes.iter().enumerate() {
+        let mut m = nm(&format!("前缀等价正文编号{i:02}：跨后端锚点"));
+        m.scope = (*sc).to_string();
+        m.status = MemoryStatus::Active;
+        let mem = b.add_memory(&m).await.unwrap();
+        // team:ops 贴查询（会被前缀滤掉）、其余远查询（合格）
+        let v: [f32; 2] = if *sc == "team:ops" {
+            [0.9, 0.2]
+        } else {
+            [0.1, 0.99]
+        };
+        b.upsert_vector(&mem.id, 2, &v).await.unwrap();
+    }
+}
+
+/// 双后端等价：`team:eng*` 列表命中父+子树；可见列表 + `personal:*`
+/// 前缀扩候选 + 行级逐行照判（bob 只见本人）；中文前缀 `团队:工程*`
+/// 命中子树（substr 字符窗语义）；knn 前缀滤近邻填充、召回子树合格；
+/// 纯星 Invalid。
+#[tokio::test]
+async fn scope_prefix_equivalent_across_backends() {
+    let h = harness().await;
+    use crate::backend::{KnnFilter, ScopeView};
+    for (name, b) in &h.cases {
+        seed_prefix_corpus(b).await;
+
+        // 列表前缀：team:eng* = 父 + 两子（兄弟/中文/其他不命中）
+        let got = b
+            .list_memories(
+                None,
+                None,
+                Some(&["team:eng*".to_string()][..]),
+                None,
+                None,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        let mut scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
+        scopes.sort_unstable();
+        assert_eq!(
+            scopes,
+            vec!["team:eng", "team:eng:be", "team:eng:fe"],
+            "[{name}] 列表前缀命中子树"
+        );
+
+        // 中文多字节前缀：scope 字符集校验收 ASCII，此处验证非法 scope
+        // 造不进去（前缀路径不另开字符集口子）——多字节窗口语义由
+        // ScopeSel::prefix_window_chars 单测锁定，不再在此重复。
+        let mut bad = nm("非法 scope 正文");
+        bad.scope = "团队:工程".to_string();
+        let err = b.add_memory(&bad).await.unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "[{name}] 非 ASCII scope 应 Invalid：{err:#}"
+        );
+
+        // 精确（无星）零漂移
+        let got = b
+            .list_memories(
+                None,
+                None,
+                Some(&["team:eng".to_string()][..]),
+                None,
+                None,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "[{name}] 无星精确等值");
+
+        // 可见列表 + 前缀组合（preflight A2）：bob 视角 `personal:*`
+        // ——前缀扩候选到 alice+bob，行级照判只见本人
+        let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                Some(&["personal:*".to_string()][..]),
+                None,
+                None,
+                Some(&view),
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        let scopes: Vec<&str> = got.iter().map(|m| m.scope.as_str()).collect();
+        assert_eq!(scopes, vec!["personal:bob"], "[{name}] 前缀+行级ACL组合");
+
+        // knn 前缀：查询贴 team:ops（被滤），前缀 team:eng* 召回
+        // team:eng 三条（合格子树）
+        let f = KnnFilter {
+            type_: None,
+            scope: Some(vec!["team:eng*".into()]),
+            statuses: vec![MemoryStatus::Active],
+        };
+        let hits = b.knn(&[0.9f32, 0.2], 5, &f).await.unwrap();
+        let mut scopes: Vec<String> = Vec::new();
+        for (id, _) in &hits {
+            if let Some(m) = b.get_memory_quiet(id).await.unwrap() {
+                scopes.push(m.scope.clone());
+            }
+        }
+        scopes.sort();
+        scopes.dedup();
+        assert_eq!(
+            scopes,
+            vec![
+                "team:eng".to_string(),
+                "team:eng:be".to_string(),
+                "team:eng:fe".to_string()
+            ],
+            "[{name}] knn 前缀候选同语义"
+        );
+
+        // 纯星 → Invalid（两后端同 400 语义）
+        let err = b
+            .list_memories(None, None, Some(&["*".to_string()][..]), None, None, 10, 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "[{name}] 纯星应 Invalid：{err:#}"
+        );
+        let err = b
+            .knn(
+                &[0.9f32, 0.2],
+                3,
+                &KnnFilter {
+                    type_: None,
+                    scope: Some(vec!["*".into()]),
+                    statuses: vec![MemoryStatus::Active],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "[{name}] knn 纯星应 Invalid：{err:#}"
+        );
+    }
+}
+
+// ---- type/scope 多值——列表 SQL / knn / tantivy 三面双后端等价 ----
+
+// ---- not_type/not_scope 布尔 NOT 排除——
+//      双后端等价（语料与集合级口径同多值形态；knn 前置不扩展
+//      KnnFilter，向量候选经融合管线候选面后滤，故无 knn 直查段）----
+
+// ---- created_at 时间区间（双后端，trait 面） ----
+
+/// 时间语料播种（双后端同序）：按插入序落 5 条——a(team:eng:be/
+/// active)、b(team:ops/active)、c(personal:alice/active)、d
+/// (personal:bob/active)、e(team:eng:be/pending)；行间 sleep 2ms
+/// （PG µs 精度下确定性分隔），返回 (tag, id, created_at) 按插入序，
+/// 插入序 = created_at 严格升序作前置断言。
+async fn seed_time_corpus(b: &Arc<dyn StoreBackend>) -> Vec<(char, String, String)> {
+    let plan = [
+        ('a', "team:eng:be", MemoryStatus::Active),
+        ('b', "team:ops", MemoryStatus::Active),
+        ('c', "personal:alice", MemoryStatus::Active),
+        ('d', "personal:bob", MemoryStatus::Active),
+        ('e', "team:eng:be", MemoryStatus::Pending),
+    ];
+    let mut out = Vec::new();
+    for (tag, sc, st) in plan {
+        let mut m = nm(&format!("时间等价正文{tag}"));
+        m.scope = sc.to_string();
+        m.status = st;
+        let mem = b.add_memory(&m).await.unwrap();
+        out.push((tag, mem.id, mem.created_at));
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    for w in out.windows(2) {
+        assert!(w[0].2 < w[1].2, "前置：插入序 = created_at 严格升序");
+    }
+    out
+}
+
+/// 双后端各按自身行取界（序数边界）：闭区间两端恰好命中、+08:00 与
+/// Z 同时刻同结果集、分页精确、与 scope 前缀/status/行级 ACL 的 AND
+/// 组合。严格同数据同参数的跨后端等价由
+/// [`time_range_strict_same_data_same_params`] 锁定。
+#[tokio::test]
+async fn time_range_closed_boundaries_combinations_across_backends() {
+    use crate::backend::{ScopeView, TimeRange};
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let seed = seed_time_corpus(b).await;
+        let created_of =
+            |tag: char| -> String { seed.iter().find(|(t, _, _)| *t == tag).unwrap().2.clone() };
+        let tags_of = |ms: &[Memory]| -> Vec<char> {
+            let mut v: Vec<char> = ms
+                .iter()
+                .map(|m| seed.iter().find(|(_, id, _)| *id == m.id).unwrap().0)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+
+        // since = b 的 created_at：闭下界恰好命中 b（a 更早被剔）
+        let r = TimeRange::parse_opt(Some(created_of('b').as_str()), None)
+            .unwrap()
+            .unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            tags_of(&got),
+            vec!['b', 'c', 'd', 'e'],
+            "[{name}] since 闭下界恰好命中"
+        );
+
+        // until = b 的 created_at：闭上界恰好命中 b
+        let r_until = TimeRange::parse_opt(None, Some(created_of('b').as_str()))
+            .unwrap()
+            .unwrap();
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r_until),
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tags_of(&got),
+            vec!['a', 'b'],
+            "[{name}] until 闭上界恰好命中"
+        );
+
+        // 跨时区等价：b 时刻的 +08:00 表达 → 同一结果集
+        let cst = chrono::DateTime::parse_from_rfc3339(&created_of('b'))
+            .unwrap()
+            .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        assert!(cst.ends_with("+08:00"), "[{name}] 前置：+08:00 形态");
+        let r_cst = TimeRange::parse_opt(Some(cst.as_str()), None)
+            .unwrap()
+            .unwrap();
+        let got_cst = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r_cst),
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        let got_z = b
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            tags_of(&got_cst),
+            tags_of(&got_z),
+            "[{name}] +08:00 与 Z 同时刻同结果集"
+        );
+
+        // 分页精确：since=b 行集按 modified_at DESC = [e,d,c,b]，
+        // limit=2 offset=1 → {c,d}
+        let got = b
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            tags_of(&got),
+            vec!['c', 'd'],
+            "[{name}] 时间过滤下的分页窗口"
+        );
+
+        // 组合：scope 前缀 + since（team:eng* 子树内 ≥b 只剩 e）
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                Some(&["team:eng*".to_string()][..]),
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tags_of(&got), vec!['e'], "[{name}] 前缀 + 时间 AND");
+        // 组合：+ status=Active → e 是 pending → 空
+        let got = b
+            .list_memories_ranged(
+                None,
+                Some(&MemoryStatus::Active),
+                Some(&["team:eng*".to_string()][..]),
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] 前缀 + Active + 时间 AND");
+        // 组合：行级 ACL（bob 视角）+ since → c(personal:alice) 不可见
+        let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&view),
+                Some(&r),
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tags_of(&got),
+            vec!['b', 'd', 'e'],
+            "[{name}] 行级 ACL + 时间 AND"
+        );
+    }
+}
+
+/// **同数据同参数同结果集**（双后端等价的严格形态）：两库各播 4 行
+/// 后把 created_at/modified_at 钉到**同一定值序列**（直接 SQL，
+/// µs 对齐形态——PG TIMESTAMPTZ 精度；sqlite 读回同串），同一
+/// TimeRange 参数下断言**逐位相同**的结果序列（含 +08:00 形态参数
+/// 与 Z 形态参数同结果）。
+#[tokio::test]
+async fn time_range_strict_same_data_same_params() {
+    use crate::backend::TimeRange;
+    // 定值序列（µs 对齐；modified_at 同值 → 结果序由 id ASC 次序键定）
+    let pins = [
+        ('a', "2026-11-10T00:00:00.000000000Z"),
+        ('b', "2026-11-11T12:00:00.000000000Z"),
+        ('c', "2026-11-12T00:00:00.000000000Z"),
+        ('d', "2026-11-13T00:00:00.000000000Z"),
+    ];
+
+    // sqlite：自建库（in-module 私有字段直访钉值）
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStore::open_with_dims(&dir.path().join("l.db"), 2).unwrap();
+        let mut ids: Vec<(char, String)> = Vec::new();
+        for (tag, _) in pins {
+            let mut m = nm(&format!("严格等价正文{tag}"));
+            m.status = MemoryStatus::Active;
+            let mem = s.add_memory(&m).unwrap();
+            ids.push((tag, mem.id));
+        }
+        // 钉值走旁路连接（SqliteStore.inner 对 pg 模块私有；WAL 态
+        // 多连接并发写合法，store 空闲无锁竞争）
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
+            for (tag, ts) in pins.iter() {
+                let id = &ids.iter().find(|(t, _)| t == tag).unwrap().1;
+                conn.execute(
+                    "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+                    rusqlite::params![ts, id],
+                )
+                .unwrap();
+            }
+        }
+        let b = std::sync::Arc::new(s) as std::sync::Arc<dyn StoreBackend>;
+        // since=b until=c（闭区间）→ {b,c}，序 = id ASC = 插入序
+        let r = TimeRange::parse_opt(
+            Some("2026-11-11T12:00:00.000000000Z"),
+            Some("2026-11-12T00:00:00.000000000Z"),
+        )
+        .unwrap()
+        .unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+            .await
+            .unwrap();
+        let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
+        // 序 = modified_at DESC（钉值 c 晚于 b → c 在前）
+        let expect: Vec<String> = ['c', 'b']
+            .iter()
+            .map(|t| ids.iter().find(|(g, _)| g == t).unwrap().1.clone())
+            .collect();
+        assert_eq!(seq, expect, "[sqlite] 闭区间 {{b..=c}} 逐位一致");
+        // 读回钉值无损（sqlite 串形态原样；got[0] = c，DESC 序首位）
+        assert_eq!(got[0].created_at, "2026-11-12T00:00:00.000000000Z");
+    }
+
+    // pg：pg_only（未设 DSN → 本用例跳过 PG 侧，sqlite 侧已断言）
+    if let Some(case) = pg_only().await {
+        let pg = &case.store;
+        let mut ids: Vec<(char, String)> = Vec::new();
+        for (tag, _) in pins {
+            let mut m = nm(&format!("严格等价正文{tag}"));
+            m.status = MemoryStatus::Active;
+            let mem = pg.add_memory(&m).await.unwrap();
+            ids.push((tag, mem.id));
+        }
+        for (tag, ts) in pins.iter() {
+            let id = &ids.iter().find(|(t, _)| t == tag).unwrap().1;
+            sqlx::query(
+                "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz WHERE id = $2",
+            )
+                .bind(ts)
+                .bind(id)
+                .execute(&pg.pool)
+                .await
+                .unwrap();
+        }
+        let b = std::sync::Arc::new(pg.clone()) as std::sync::Arc<dyn StoreBackend>;
+        // 同参数（Z 形态）
+        let r = TimeRange::parse_opt(
+            Some("2026-11-11T12:00:00.000000000Z"),
+            Some("2026-11-12T00:00:00.000000000Z"),
+        )
+        .unwrap()
+        .unwrap();
+        let got = b
+            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+            .await
+            .unwrap();
+        let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
+        // 序 = modified_at DESC（钉值 c 晚于 b → c 在前；与 sqlite 同序）
+        let expect: Vec<String> = ['c', 'b']
+            .iter()
+            .map(|t| ids.iter().find(|(g, _)| g == t).unwrap().1.clone())
+            .collect();
+        assert_eq!(seq, expect, "[pg] 闭区间 {{b..=c}} 逐位一致");
+        // 同参数（+08:00 形态，b+8h=20:00+08:00）→ 同结果
+        let r_cst = TimeRange::parse_opt(
+            Some("2026-11-11T20:00:00.000000000+08:00"),
+            Some("2026-11-12T08:00:00.000000000+08:00"),
+        )
+        .unwrap()
+        .unwrap();
+        let got_cst = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r_cst),
+                false,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            got_cst.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            seq,
+            "[pg] +08:00 与 Z 同时刻同结果集"
+        );
+        // 读回钉值（PG µs 精度 → 定宽纳秒串同值，µs 对齐无损；c 在 DESC 首）
+        assert_eq!(got[0].created_at, "2026-11-12T00:00:00.000000000Z");
+    }
+}
+
+/// R1（亚 µs 下界跨后端一致，fix 回合）：钉一行在整 µs（两后端同值
+/// 同向量），since = 行 + 789ns——sqlx 对 `DateTime` 的 floor 编码曾使
+/// PG 的 SQL 路误含该行（sqlite 字典序正确排除，PG 内部 knn（含）与
+/// BM25 retain（不含）也互不一致）；`since_dt` 的 µs 向上取整后列表
+/// 与 knn、两后端同判排除。对照组：since = 行原值（µs 对齐闭区间恰好
+/// 命中）、until = 行 - 789ns（floor 收紧上界与字典序同向，同排除）。
+async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
+    use crate::backend::{KnnFilter, TimeRange};
+    const PIN: &str = "2026-11-18T00:00:00.000000000Z";
+    const SINCE_ABOVE: &str = "2026-11-18T00:00:00.000000789Z";
+    const UNTIL_BELOW: &str = "2026-11-17T23:59:59.999999211Z";
+
+    // 列表：since = 行 + 789ns → 空（R1 修复的分歧点）
+    let r = TimeRange::parse_opt(Some(SINCE_ABOVE), None)
+        .unwrap()
+        .unwrap();
+    let got = b
+        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .await
+        .unwrap();
+    assert!(got.is_empty(), "[{name}] since=行+789ns 应排除：{got:?}");
+
+    // +08:00 形态同判（归一同串 → 同一绑定值）
+    let r = TimeRange::parse_opt(Some("2026-11-18T08:00:00.000000789+08:00"), None)
+        .unwrap()
+        .unwrap();
+    let got = b
+        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .await
+        .unwrap();
+    assert!(got.is_empty(), "[{name}] +08:00 形态同判排除");
+
+    // 对照：since = 行原值（µs 对齐）→ 闭区间恰好命中
+    let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
+    let got = b
+        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1, "[{name}] µs 对齐闭下界恰好命中");
+    assert_eq!(got[0].id, row_id);
+
+    // knn：since = 行 + 789ns → 空（SQL 下推路与列表同判）
+    let f = KnnFilter::visible();
+    let r = TimeRange::parse_opt(Some(SINCE_ABOVE), None)
+        .unwrap()
+        .unwrap();
+    let hits = b
+        .knn_ranged(&[0.1f32, 0.99], 1, &f, Some(&r))
+        .await
+        .unwrap();
+    assert!(hits.is_empty(), "[{name}] knn 同判排除：{hits:?}");
+    // 对照：since = 行原值 → 召回
+    let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
+    let hits = b
+        .knn_ranged(&[0.1f32, 0.99], 1, &f, Some(&r))
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        vec![row_id],
+        "[{name}] µs 对齐闭下界 knn 命中"
+    );
+
+    // until = 行 - 789ns → 空（floor 收紧上界与字典序同向，
+    // 两后端本就一致——不取整的对照组）
+    let r = TimeRange::parse_opt(None, Some(UNTIL_BELOW))
+        .unwrap()
+        .unwrap();
+    let got = b
+        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .await
+        .unwrap();
+    assert!(got.is_empty(), "[{name}] until=行-789ns 同判排除");
+}
+
+#[tokio::test]
+async fn time_range_sub_microsecond_since_consistent_across_backends() {
+    // sqlite：自建库 + 旁路连接钉整 µs + 向量
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStore::open_with_dims(&dir.path().join("l.db"), 2).unwrap();
+        let mut m = nm("亚微秒等价正文甲");
+        m.status = MemoryStatus::Active;
+        let row = s.add_memory(&m).unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
+        conn.execute(
+            "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+            rusqlite::params!["2026-11-18T00:00:00.000000000Z", row.id],
+        )
+        .unwrap();
+        drop(conn);
+        s.upsert_vector(&row.id, 2, &[0.1, 0.99]).unwrap();
+        sub_us_checks(
+            &(std::sync::Arc::new(s) as Arc<dyn StoreBackend>),
+            &row.id,
+            "sqlite",
+        )
+        .await;
+    }
+    // pg：pg_only + 同钉值同向量
+    if let Some(case) = pg_only().await {
+        let pg = &case.store;
+        let mut m = nm("亚微秒等价正文甲");
+        m.status = MemoryStatus::Active;
+        let row = pg.add_memory(&m).await.unwrap();
+        sqlx::query(
+            "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz WHERE id = $2",
+        )
+        .bind("2026-11-18T00:00:00.000000000Z")
+        .bind(&row.id)
+        .execute(&pg.pool)
+        .await
+        .unwrap();
+        pg.upsert_vector(&row.id, 2, &[0.1, 0.99]).await.unwrap();
+        sub_us_checks(
+            &(std::sync::Arc::new(pg.clone()) as Arc<dyn StoreBackend>),
+            &row.id,
+            "pg",
+        )
+        .await;
+    }
+}
+
+/// 混合大小写 scope 两态：模型门只放行小写
+/// `personal:`/`team:` 前缀，库内混合大小写行只能来自门外直写（历史
+/// 数据/旁路 SQL）——语料经直 UPDATE 种入。substr 等值谓词（PG 本就
+/// 逐字节）下 `Personal:alice` ≠ personal 前缀 → 对无行用户可见
+/// （非私有）；`personal:alice` 小写态照旧收口（本人/显式行外不可见）。
+/// 与 sqlite.rs 白盒版 + 内存版 `ScopeView` 三面同判。
+#[tokio::test]
+async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
+    let Some(case) = pg_only().await else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，混合大小写用例跳过");
+        return;
+    };
+    let s = &case.store;
+    let mut lower = nm("大小写两态锚点：小写正门写入");
+    lower.scope = "personal:alice".into();
+    let lower = s.add_memory(&lower).await.unwrap();
+    let mut mixed = nm("大小写两态锚点：混合大小写门外直写");
+    mixed.scope = "team:x".into();
+    let mixed = s.add_memory(&mixed).await.unwrap();
+    sqlx::query("UPDATE memories SET scope = 'Personal:alice' WHERE id = $1")
+        .bind(&mixed.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    let view = crate::backend::ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
+    let vis = s
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&view),
+            None,
+            false,
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    let got: Vec<&str> = vis.iter().map(|m| m.scope.as_str()).collect();
+    assert!(
+        got.contains(&"Personal:alice"),
+        "混合大小写 scope 非 personal 前缀应可见（got {got:?}）"
+    );
+    assert!(
+        !got.contains(&"personal:alice"),
+        "小写 personal:alice 无行不可见"
+    );
+    // SQL 谓词 vs 内存版逐行一致
+    for m in &s
+        .list_memories(None, None, None, None, None, 10, 0)
+        .await
+        .unwrap()
+    {
+        assert_eq!(
+            vis.iter().any(|v| v.id == m.id),
+            view.is_visible(&m.scope),
+            "SQL 谓词与内存版对 scope {} 应一致",
+            m.scope
+        );
+    }
+    // 对照：小写态本人可见（alice 视角，无 ACL 行）
+    let alice = crate::backend::ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
+    let a_vis = s
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&alice),
+            None,
+            false,
+            10,
+            0,
+        )
+        .await
+        .unwrap();
+    assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
+}
