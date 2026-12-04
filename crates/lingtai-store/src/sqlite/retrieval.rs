@@ -1,0 +1,478 @@
+//! 检索/向量域 DAO（sqlite 侧真体）。镜像：`pg/retrieval.rs`
+use super::*;
+
+impl SqliteStore {
+    /// 向量行 UPSERT（同 memory_id 同维度整行覆盖）。dim 与 vec 长度不符
+    /// 拒绝（防写坏行）；dim 与库内固定维度不符明确报错（与 PG
+    /// 同口径）。vec0 不支持 INSERT OR REPLACE / ON CONFLICT → UPDATE
+    /// 命中 0 行再 INSERT（单连接 Mutex 串行，无竞态窗口）。BLOB = f32
+    /// 小端字节序列（vec0 原生编码）。
+    pub(crate) fn upsert_vector(
+        &self,
+        memory_id: &str,
+        dim: usize,
+        vec: &[f32],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            dim == vec.len(),
+            "vector dim {dim} != vec len {} for memory {memory_id}",
+            vec.len()
+        );
+        anyhow::ensure!(
+            dim == self.inner.dims,
+            "vector dim {dim} != store dims {} (dims fixed at open) \
+             for memory {memory_id}",
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(dim * 4);
+        for f in vec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let updated = conn
+            .execute(
+                "UPDATE mem_vec SET embedding = ?2 WHERE memory_id = ?1",
+                params![memory_id, blob],
+            )
+            .context("update vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO mem_vec (memory_id, embedding) VALUES (?1, ?2)",
+                params![memory_id, blob],
+            )
+            .context("insert vector row")?;
+        }
+        Ok(())
+    }
+
+    /// 全部向量行 `(memory_id, dim, vec)`，按 memory_id 升序（确定性）。
+    /// vec0 的 embedding 列读出为 f32 小端 BLOB；长度非 4 倍数的坏行跳过
+    /// （向量是可重建缓存，不阻断检索）。
+    pub(crate) fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT memory_id, embedding FROM mem_vec ORDER BY memory_id ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, blob) = row?;
+            if blob.is_empty() || blob.len() % 4 != 0 {
+                continue; // 坏行：跳过，不阻断
+            }
+            let vec: Vec<f32> = blob
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            out.push((id, vec.len(), vec));
+        }
+        Ok(out)
+    }
+
+    /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
+    pub(crate) fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.id FROM memories m
+             LEFT JOIN mem_vec mv ON mv.memory_id = m.id
+             WHERE mv.memory_id IS NULL
+             ORDER BY m.id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// KNN 余弦近邻（扩 filter）：vec0 `WHERE embedding
+    /// MATCH ? AND k = ?` 下推（KNN 查询原生按距离升序返回）。查询向量以
+    /// f32 小端 BLOB 绑定（与存储同编码，无文本精度环节）；
+    /// distance_metric=cosine → distance = 余弦距离，score = 1 - distance。
+    /// 零向量距离为 NULL（sqlite-vec 口径）→ score 记 0.0（与内存版
+    /// cosine 零范数守卫同语义）；随后按 (score desc, id asc) 重排——引擎
+    /// 原生序对 NULL 行的落点与 PG 的 NaN 排序不同，重排后双后端逐条一致。
+    ///
+    /// pre-filter（sqlite 轨）：over-fetch 迭代扩窗 k→3k→9k——
+    /// 每轮取窗口内原始近邻（按距离序），逐 id 经 memories 行判定
+    /// [`KnnFilter`]；窗内合格数不足 k 且窗口未到 9k 上限即 3 倍扩窗
+    /// 重取（窗口返回行数 < 窗口大小说明库内向量已取尽，也停）。
+    /// 9k 窗内仍不足即真不足。返回**过滤后**的 top-k。
+    pub(crate) fn knn(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &crate::backend::KnnFilter,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        self.knn_ranged(query_vec, k, filter, None)
+    }
+
+    /// 带时间区间的 KNN：`created_at` 闭区间并入
+    /// 逐候选行判定（与 type/scope/status 同一 `stmt_check`，AND 语义）——
+    /// 界外近邻不占 top-k 槽位，扩窗形状（k→3k→9k）同
+    /// 教义。range = None 时与 [`SqliteStore::knn`] 逐字节同语义（零漂移）。
+    pub(crate) fn knn_ranged(
+        &self,
+        query_vec: &[f32],
+        k: usize,
+        filter: &crate::backend::KnnFilter,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(
+            query_vec.len() == self.inner.dims,
+            "query vector dim {} != store dims {} (dims fixed at open)",
+            query_vec.len(),
+            self.inner.dims
+        );
+        if k == 0 || filter.statuses.is_empty() {
+            return Ok(Vec::new()); // 空状态集 = 无可见行（conflict/archived 归一）
+        }
+        let mut blob = Vec::with_capacity(query_vec.len() * 4);
+        for f in query_vec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        // 过滤项判定：memories 行按 id 命中 type/scope/status/时间区间
+        // （type IN / scope 段
+        // 列表 OR 的占位符数随列表伸缩——按子句出现顺序编号，绑定序 =
+        // 编号序）；status IN 恒两槽——单状态集重复绑同一值（statuses
+        // 已保证非空）。
+        // scope 段可带尾星前缀——前缀段换
+        // `substr(scope, 1, ?n) = ?m`（字符窗 + BINARY 等值，与列表 SQL
+        // 同口径）。纯星经 ScopeSel::parse 拒绝。
+        // 时间区间界在场才有子句（None = 无谓词；
+        // prepare_cached 按最终 SQL 串缓存：单值形态与列表
+        // 语义同构（仅编号伸缩），多值形态按列表伸缩。
+        let status1 = filter.statuses[0].as_str();
+        let status2 = filter
+            .statuses
+            .get(1)
+            .unwrap_or(&filter.statuses[0])
+            .as_str();
+        let sels: Option<Vec<ScopeSel>> = match &filter.scope {
+            Some(segs) => Some(
+                segs.iter()
+                    .map(|s| ScopeSel::parse(s))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            None => None,
+        };
+        use rusqlite::types::Value as Sv;
+        let mut n = 0usize;
+        macro_rules! ph {
+            () => {{
+                n += 1;
+                format!("?{n}")
+            }};
+        }
+        let mut parts: Vec<String> = vec![format!("id = {}", ph!())];
+        let type_vals: Vec<Sv> = filter
+            .type_
+            .as_ref()
+            .map(|ts| {
+                ts.iter()
+                    .map(|t| Sv::Text(t.as_str().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        match filter.type_.as_deref() {
+            None => {}
+            Some([]) => parts.push("0".to_string()), // 空列表 = 空集（诚实 IN）
+            Some(_) => {
+                let mut phs = Vec::with_capacity(type_vals.len());
+                for _ in &type_vals {
+                    phs.push(ph!());
+                }
+                parts.push(format!("type IN ({})", phs.join(", ")));
+            }
+        }
+        let mut scope_vals: Vec<Sv> = Vec::new();
+        match sels.as_deref() {
+            None => {}
+            Some([]) => parts.push("0".to_string()),
+            Some(segs) => {
+                let mut frags = Vec::with_capacity(segs.len());
+                for sel in segs {
+                    match sel {
+                        ScopeSel::Exact(e) => {
+                            let p = ph!();
+                            frags.push(format!("scope = {p}"));
+                            scope_vals.push(Sv::Text(e.clone()));
+                        }
+                        ScopeSel::Prefix(pfx) => {
+                            let w = ph!();
+                            let p = ph!();
+                            frags.push(format!("substr(scope, 1, {w}) = {p}"));
+                            scope_vals.push(Sv::Integer(ScopeSel::prefix_window_chars(pfx)));
+                            scope_vals.push(Sv::Text(pfx.clone()));
+                        }
+                    }
+                }
+                parts.push(format!("({})", frags.join(" OR ")));
+            }
+        }
+        let s1 = ph!();
+        let s2 = ph!();
+        parts.push(format!("status IN ({s1}, {s2})"));
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since.clone(), r.until.clone()),
+            None => (None, None),
+        };
+        if since_v.is_some() {
+            parts.push(format!("created_at >= {}", ph!()));
+        }
+        if until_v.is_some() {
+            parts.push(format!("created_at <= {}", ph!()));
+        }
+        let check_sql = format!("SELECT 1 FROM memories WHERE {}", parts.join(" AND "));
+        let mut stmt_check = conn
+            .prepare_cached(&check_sql)
+            .context("prepare knn filter check")?;
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut window = k;
+        let cap = 9usize.saturating_mul(k); // k→3k→9k 上限
+        loop {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT memory_id, distance FROM mem_vec WHERE embedding MATCH ?1 AND k = ?2",
+                )
+                .context("prepare knn")?;
+            let rows = stmt
+                .query_map(params![blob, window as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+                })
+                .context("run knn")?;
+            let mut raw = 0usize; // 窗口内原始行数（过滤前）
+            out.clear();
+            for row in rows {
+                let (id, dist) = row?;
+                raw += 1;
+                // 逐行绑定：id 槽逐行换值，其余槽复用构造期 owned 池
+                let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(n);
+                binds.push(&id);
+                binds.extend(type_vals.iter().map(|v| v as &dyn rusqlite::ToSql));
+                binds.extend(scope_vals.iter().map(|v| v as &dyn rusqlite::ToSql));
+                binds.push(&status1);
+                binds.push(&status2);
+                if let Some(sv) = &since_v {
+                    binds.push(sv);
+                }
+                if let Some(uv) = &until_v {
+                    binds.push(uv);
+                }
+                let pass = stmt_check.exists(binds.as_slice())?;
+                if pass {
+                    let score = match dist {
+                        Some(d) => 1.0 - d,
+                        None => 0.0, // 零向量：余弦无定义 → 0.0 分
+                    };
+                    let score = if score.is_nan() { 0.0 } else { score } as f32;
+                    out.push((id, score));
+                }
+            }
+            drop(stmt);
+            // 合格数已够 / 库内向量取尽 / 到 9k 上限 → 停；否则 3 倍扩窗
+            if out.len() >= k || raw < window || window >= cap {
+                break;
+            }
+            window = window.saturating_mul(3);
+        }
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.truncate(k);
+        Ok(out)
+    }
+
+    // ---- transcripts 段向量 DAO（vec0 虚表 transcript_vec） ----
+
+    /// 段向量行 UPSERT（同段 id 整行覆盖，[`SqliteStore::upsert_vector`]
+    /// 同口径）：embedding 长度与库内固定维度不符明确报错；
+    /// vec0 不支持 INSERT OR REPLACE → UPDATE 命中 0 行再 INSERT（单连接
+    /// Mutex 串行，无竞态窗口）。
+    ///
+    /// **占位段行**：transcripts 行缺席时先补最小占位行（machine/
+    /// session_id NULL、content 空、at=now、owner 走列缺省 'default'——
+    /// 真实行在场则 `INSERT OR IGNORE` 空转不覆写）。占位是「向量先于
+    /// 段行落库」的直连 DAO 形态兜底（PG 侧 FK 强制同构，双后端等价）；
+    /// 生产索引联动恒先落真实段行，占位分支不触发。占位行随
+    /// [`SqliteStore::transcript_delete_vec`] 清理。
+    pub(crate) fn transcript_upsert_vec(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            embedding.len() == self.inner.dims,
+            "embedding dim {} != store dims {} (dims fixed at open) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(embedding.len() * 4);
+        for f in embedding {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO transcripts (id, machine, session_id, content, at)
+             VALUES (?1, NULL, NULL, '', ?2)",
+            params![transcript_id, now_rfc3339()],
+        )
+        .context("insert placeholder transcript row")?;
+        let updated = conn
+            .execute(
+                "UPDATE transcript_vec SET embedding = ?2 WHERE transcript_id = ?1",
+                params![transcript_id, blob],
+            )
+            .context("update transcript vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO transcript_vec (transcript_id, embedding) VALUES (?1, ?2)",
+                params![transcript_id, blob],
+            )
+            .context("insert transcript vector row")?;
+        }
+        Ok(())
+    }
+
+    /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位形态的段行
+    /// （machine/session_id NULL——真实段行不动：purge/untrusted 联动只
+    /// 出向量不出底账，占位行的生命周期封闭在 upsert/delete 对内）。
+    /// vec0 逐 id 等值删（mem_vec purge 同款）。
+    pub(crate) fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        {
+            let mut stmt = conn.prepare("DELETE FROM transcript_vec WHERE transcript_id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id])
+                    .context("delete transcript vector row")?;
+            }
+        }
+        let mut stmt = conn.prepare(
+            "DELETE FROM transcripts WHERE id = ?1 AND machine IS NULL AND session_id IS NULL",
+        )?;
+        for id in ids {
+            stmt.execute(params![id])
+                .context("delete placeholder transcript row")?;
+        }
+        Ok(())
+    }
+
+    /// transcripts 段 KNN 余弦近邻：vec0 `WHERE embedding
+    /// MATCH ? AND k = ?` 下推 + `owner`/`at` 闭区间经 join transcripts
+    /// 逐行 `stmt_check` 判定（join 键 `transcripts.id = 段id`，与
+    /// [`SqliteStore::knn_ranged`] 的 over-fetch 扩窗 k→3k→9k 同教义——
+    /// 界外/异主段不占 top-k 槽位）。占位段行（machine/session_id NULL）
+    /// 无 owner/at 元数据 → 跳过两谓词；段行缺席的孤儿向量不命中
+    /// （fail-closed；DAO 面不产生孤儿，仅外力残态可达）。零向量距离
+    /// NULL → score 0.0；返回按 (score desc, id asc) 重排后 truncate(k)。
+    pub(crate) fn transcript_knn(
+        &self,
+        qvec: &[f32],
+        k: usize,
+        owner: &str,
+        range: Option<&TimeRange>,
+    ) -> anyhow::Result<Vec<(String, f32)>> {
+        anyhow::ensure!(
+            qvec.len() == self.inner.dims,
+            "query vector dim {} != store dims {} (dims fixed at open)",
+            qvec.len(),
+            self.inner.dims
+        );
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut blob = Vec::with_capacity(qvec.len() * 4);
+        for f in qvec {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        // 过滤判定：段行按 id 命中后——占位（machine/session NULL）直过，
+        // 真实行按 owner 等值 + at 闭区间（界在场才有子句，None = 无谓词；
+        // at 为 TEXT RFC3339 串比较，与时间区间谓词同口径）。
+        // prepare_cached 按最终 SQL 串缓存（四形态：无界/仅下/仅上/双界）。
+        let (since_v, until_v) = match range {
+            Some(r) => (r.since.clone(), r.until.clone()),
+            None => (None, None),
+        };
+        let mut check_sql = String::from(
+            "SELECT 1 FROM transcripts WHERE id = ?1 \
+             AND ((machine IS NULL AND session_id IS NULL) OR (owner = ?2",
+        );
+        let mut n = 2usize;
+        if since_v.is_some() {
+            n += 1;
+            check_sql.push_str(&format!(" AND at >= ?{n}"));
+        }
+        if until_v.is_some() {
+            n += 1;
+            check_sql.push_str(&format!(" AND at <= ?{n}"));
+        }
+        check_sql.push_str("))");
+        let mut stmt_check = conn
+            .prepare_cached(&check_sql)
+            .context("prepare transcript knn filter check")?;
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut window = k;
+        let cap = 9usize.saturating_mul(k); // k→3k→9k 上限
+        loop {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT transcript_id, distance FROM transcript_vec \
+                     WHERE embedding MATCH ?1 AND k = ?2",
+                )
+                .context("prepare transcript knn")?;
+            let rows = stmt
+                .query_map(params![blob, window as i64], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))
+                })
+                .context("run transcript knn")?;
+            let mut raw = 0usize; // 窗口内原始行数（过滤前）
+            out.clear();
+            for row in rows {
+                let (id, dist) = row?;
+                raw += 1;
+                let pass = match (&since_v, &until_v) {
+                    (Some(s), Some(u)) => stmt_check.exists(params![id, owner, s, u]),
+                    (Some(s), None) => stmt_check.exists(params![id, owner, s]),
+                    (None, Some(u)) => stmt_check.exists(params![id, owner, u]),
+                    (None, None) => stmt_check.exists(params![id, owner]),
+                }?;
+                if pass {
+                    let score = match dist {
+                        Some(d) => 1.0 - d,
+                        None => 0.0, // 零向量：余弦无定义 → 0.0 分
+                    };
+                    let score = if score.is_nan() { 0.0 } else { score } as f32;
+                    out.push((id, score));
+                }
+            }
+            drop(stmt);
+            // 合格数已够 / 库内向量取尽 / 到 9k 上限 → 停；否则 3 倍扩窗
+            if out.len() >= k || raw < window || window >= cap {
+                break;
+            }
+            window = window.saturating_mul(3);
+        }
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.truncate(k);
+        Ok(out)
+    }
+}
+
+/// 计数分布 JSON 对象（`{k: n}`，[`SqliteStore::stats_counts`] 的 pivot
+/// 产物）→ `(k, n)` 序列，key 升序（BTreeMap 归一——与 PG 侧
+/// `jsonb_object_agg` 产物同路解析，双后端等价）。
+pub(super) fn count_pairs(json: &str) -> anyhow::Result<Vec<(String, u64)>> {
+    let map: std::collections::BTreeMap<String, u64> =
+        serde_json::from_str(json).context("decode stats distribution json")?;
+    Ok(map.into_iter().collect())
+}
