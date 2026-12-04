@@ -31,7 +31,8 @@ fn first_lt_t(sources: &[String]) -> Option<&str> {
 
 /// 单个 `lt:t:` 指针的旧格式行 id 段（最后一个 `:` 之后，rsplit 对
 /// 机器名/日期含 `:` 也稳）；id 段为空（畸形指针）→ None。`pub` 因
-/// core resolver 的单指针回落路径共用（单点防漂移）。
+/// store 指针解析（`tpointer_store::resolve_pointer`）的单指针回落路径
+/// 共用（单点防漂移）。
 pub fn transcript_id_of_str(src: &str) -> Option<&str> {
     src.rsplit(':').next().filter(|id| !id.is_empty())
 }
@@ -51,7 +52,7 @@ pub fn content_pointer_of(sources: &[String]) -> Option<(&str, &str, &str)> {
 }
 
 /// 单个 `lt:t:` 指针串的三段解析（[`content_pointer_of`] 的无切片内核，
-/// core resolver 的单指针入口共用——`pub` 单点防漂移）。
+/// store 指针解析的单指针入口共用——`pub` 单点防漂移）。
 pub fn content_pointer_of_str(src: &str) -> Option<(&str, &str, &str)> {
     let rest = &src["lt:t:".len()..];
     let mut parts = rest.rsplit(':');
