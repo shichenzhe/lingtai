@@ -1465,7 +1465,7 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
 /// (want_ma, want_mi)`（patch 位不参与——API 代际按 minor 断裂；`1.0` >
 /// `0.25` 按 major 优先成立）。解析失败按不达标处理（版本串不可读 →
 /// 无法证明达标，fail-closed——代际门的判定源）。
-pub(super) fn extversion_at_least(ver: &str, want_ma: u32, want_mi: u32) -> bool {
+pub(crate) fn extversion_at_least(ver: &str, want_ma: u32, want_mi: u32) -> bool {
     let mut parts = ver.split('.');
     match (
         parts.next().and_then(|p| p.parse::<u32>().ok()),
