@@ -73,7 +73,7 @@ fn accumulate(
 /// bm25/vec_road_weight`）：`(1.0, 1.0)` = 等权 RRF（与加权重构前
 /// 逐位一致——w=1 时 `w/(k+rank)` 即既有 `1/(k+rank)`）；`0` = 该路
 /// 零贡献（条目仍入池，分数恒 0——不剔除，融合面对两路召回并集
-/// 保持完整）；负值由注入侧钳 0（core `Lingtai::set_road_weights`
+/// 保持完整）；负值由注入侧钳 0（门面 `Lingtai::set_road_weights`
 /// / serve [`SearchCfg::road_weights`] 同口径）。
 pub fn rrf_fuse(a: &[String], b: &[String], k: u32, w_a: f32, w_b: f32) -> Vec<(String, f32)> {
     let mut out: Vec<(String, f32)> = Vec::with_capacity(a.len() + b.len());
@@ -135,7 +135,7 @@ impl SearchWeights {
 /// 行为逐字节与引入前一致）。加权语义：type_w 在既有加权循环内、
 /// `1.0 + b + cw` 乘完后再乘——`final = fused × (1.0 + recency_boost? +
 /// confidence_w) × type_w`。值域 = 正浮点（≤0 / NaN / 非法 type 名由
-/// serve 解析面拒——core setter 是信任注入，与 `set_road_weights` 的
+/// serve 解析面拒——门面 setter 是信任注入，与 `set_road_weights` 的
 /// 负值钳 0 分工同口径不重复判）。
 ///
 /// explain 面：开启 type_weights 时 [`crate::index::

@@ -22,32 +22,32 @@ use crate::vector::{Embedder, Reranker, recency_boost, rrf_fuse};
 // （`lingtai_search::engine::SearchTuning` 单点可达）。
 pub use crate::tuning::SearchTuning;
 
-/// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取
+/// 纯 BM25 加权路径的候选窗上限：窗口取
 /// `min(max(limit, hybrid_recall 槽位缺省), 本上限)`——既拉足候选供加权可见
 /// limit 页之外的条目，又防超大 limit 触发全表扫描与全量元数据加载。
-/// 钳制独立于权重（门面缺省全 0 同样生效）。M10-B 起融合路（embedder
+/// 钳制独立于权重（门面缺省全 0 同样生效）。融合路（embedder
 /// 在场）的两路 over-fetch recall 同以本上限钳——两路 recall 与纯 BM25
 /// 降级路候选窗同口径。
 pub const BM25_WEIGHT_WINDOW_CAP: usize = 200;
 
-/// M17 关键词改写指令（首行语义，逐字冻结——R-M60-3：只在其后追加
+/// 关键词改写指令（首行语义，逐字冻结——只在其后追加
 /// 时间协议段，本段不动）。
 const REWRITE_SYS_PROMPT_BASE: &str = "你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。";
 
-/// M60（R-M60-1）：改写器双产物协议 system prompt——首行关键词（语义
-/// 与 M17 逐字同），次行时间协议：`TIME:下界|上界`（RFC3339 带时区
+/// 改写器双产物协议 system prompt——首行关键词（语义
+/// 与首行基指令逐字同），次行时间协议：`TIME:下界|上界`（RFC3339 带时区
 /// 偏移，闭区间；单界留空段）或 `TIME:-`（无时间意图）。now 为服务器
-/// 本地时区锚（R-M60-5），LLM 按自然语言惯用语义换算绝对区间。
+/// 本地时区锚，LLM 按自然语言惯用语义换算绝对区间。
 fn rewriter_sys_prompt(now: &str) -> String {
     format!(
         "{REWRITE_SYS_PROMPT_BASE}\n若问题含时间限定（如「上周」「三天前」「上个月」），在第二行输出换算后的绝对时间区间，格式恰为 TIME:下界|上界——两段均为 RFC3339 带时区偏移、闭区间，单界留空段（如 TIME:2026-11-16T00:00:00+08:00|）；问题无时间限定则第二行恰为 TIME:-。时间表达模糊时宁可放宽区间。当前时刻：{now}。"
     )
 }
 
-/// M60（R-M60-1/2）：解析改写产物次行 `TIME:` 协议。严格形态：前缀
+/// 解析改写产物次行 `TIME:` 协议。严格形态：前缀
 /// 大小写敏感、恰一竖线、各段 RFC3339 带时区；任何不合形态或倒挂 →
 /// None（fail-open：弃时间档，关键词照用，检索不因时间解析失败而
-/// 失败——与 M17 改写失败回落同哲学）。`TIME:-` 与失败同形（None）。
+/// 失败——与改写失败回落原查询同哲学）。`TIME:-` 与失败同形（None）。
 /// R1 修复（I-1，spec §2「多于两行 → 只取前两行」）：次行之后的
 /// 啰嗦内容忽略——行中换行 trim 剥不掉，整串解析会让第三行并进段值
 /// 而静默弃档，故取首个子行（`lines()` 兼容 `\r\n`）。
@@ -73,12 +73,12 @@ pub struct BackfillReport {
     pub errors: usize,
 }
 
-/// explain 检索结果（M17）：命中 + 带外信息（`rewritten_query` 仅在
+/// explain 检索结果：命中 + 带外信息（`rewritten_query` 仅在
 /// 改写器在场时 Some——REST `/api/search?explain=1` 顶层字段后端）。
-/// M60 带外：`rewritten_time` = 改写器产出的时间窗解析产物；None =
+/// 带外 `rewritten_time` = 改写器产出的时间窗解析产物；None =
 /// 改写器缺席/无时间意图（`TIME:-`）/解析失败（fail-open 弃时间档）；
 /// **呈现态 ≠ 过滤生效态**——显式 since/until 在场时改写时间不覆盖
-/// （R-M60-4 显式优先），带外仍如实呈现解析产物而过滤未生效。
+/// （显式优先），带外仍如实呈现解析产物而过滤未生效。
 #[derive(Debug, Clone)]
 pub struct ExplainOutcome {
     pub hits: Vec<SearchHit>,
@@ -86,9 +86,9 @@ pub struct ExplainOutcome {
     pub rewritten_time: Option<TimeRange>,
 }
 
-/// transcript 通道命中（M91 T3，spec §1.2 返回面包络的核心侧形态）：
+/// transcript 通道命中（spec §1.2 返回面包络的核心侧形态）：
 /// 检索单位 = ingest 段（`-wNNN`），`session_id` 为段行原生字段全形
-/// （`{会话键}-wNNN`）；`at` = 事件时间（`TranscriptRecord.at`，R-M91-6）；
+/// （`{会话键}-wNNN`）；`at` = 事件时间（`TranscriptRecord.at`）；
 /// `snippet` = content 前 200 字符（`TranscriptSummary.excerpt` 同口径）；
 /// `score` = 通道内 RRF 融合分。
 /// REST `/api/search` additive 键 `transcript_hits` 与 MCP memory_search 包络
@@ -102,7 +102,7 @@ pub struct TranscriptHit {
     pub agent: String,
     pub project: String,
     pub snippet: String,
-    /// 邻段（M91 T5 `adjacent_w`）：同会话 ±w 相邻段按 w 升序随附——
+    /// 邻段（`adjacent_w`）：同会话 ±w 相邻段按 w 升序随附——
     /// 不占 top_k 名额、score 恒 0（非检索命中）；超预算先裁（与
     /// 「截断先丢原文块」同向）。空（`adjacent_w = 0` / 无相邻段 /
     /// 预算耗尽）→ wire 投影 skip 空 Vec（键缺席，additive 语义）。
@@ -110,7 +110,7 @@ pub struct TranscriptHit {
     pub adjacent: Vec<TranscriptHit>,
 }
 
-/// M60 改写双产物（BM25 关键词 + 时间档）的跨通道共享形态（M91 T4
+/// 改写双产物（BM25 关键词 + 时间档）的跨通道共享形态（
 /// 控制器裁定：**同请求双通道只做一次 LLM 改写、产物双消费**——
 /// memories 通道 [`SearchEngine::hybrid_search_outcome`] /
 /// [`SearchEngine::hybrid_search_explain`] 产出带外产物，transcript 通道
@@ -130,7 +130,7 @@ fn is_index_lock_held(e: &anyhow::Error) -> bool {
     })
 }
 
-/// 清洗 LLM 改写产物为可用 BM25 查询串（M17 纯函数，表驱动单测锁定）：
+/// 清洗 LLM 改写产物为可用 BM25 查询串（纯函数，表驱动单测锁定）：
 /// trim → 剥首尾引号/反引号（双/单/反引号混剥）→ 空白折叠为单空格 →
 /// 256 字符截断（按字符边界，不切碎 UTF-8）。清洗后为空（纯空白/纯
 /// 引号）→ `None`（调用方回落原查询）。
@@ -149,9 +149,9 @@ fn clean_rewrite(raw: &str) -> Option<String> {
     }
 }
 
-/// hybrid 面改写产物消费点的 salvage 判定（M45 ticket）：LLM 改写产物是
+/// hybrid 面改写产物消费点的 salvage 判定：LLM 改写产物是
 /// 机器输出（无 UX 契约），DSL 炸字符（`error:` 字段前缀/孤立引号——
-/// M43/M45 实证形态）交给 lenient 挽救而非 Err 上抛。判定面精确到
+/// 实证形态）交给 lenient 挽救而非 Err 上抛。判定面精确到
 /// 「真改写产物」：`Some` 且不等于原查询——`None`（改写器缺席）与回落
 /// 串 == 原查询（[`clean_rewrite`] 清空 / chat 调用失败的降级路）消费的
 /// 都是**用户键入**查询字面，严格 400 契约（REST 面语义源）不动。
@@ -241,18 +241,18 @@ pub struct SearchEngine {
     /// 整体写，检索管线单次快照读）。
     tuning: RwLock<SearchTuning>,
     index: Indexer,
-    /// 段全文索引（M91 T2，transcripts 一等检索面的 BM25 通道）：
+    /// 段全文索引（transcripts 一等检索面的 BM25 通道）：
     /// sqlite 全链路 / PG tantivy 逃生舱的段检索本体（`data_dir/
     /// transcripts-index/`，与 memories 的 `index/` 平级独立目录——独立
     /// tantivy 文件锁）；pg_search 形态为内存空索引占位（段检索走
     /// [`StoreBackend::transcript_bm25_native`]，[`Indexer`] 同款降级形态）。
-    /// 守卫 [`TranscriptIndexer::indexable`]（R-M91-3/7）在写入面收口。
+    /// 守卫 [`TranscriptIndexer::indexable`] 在写入面收口。
     transcript_index: TranscriptIndexer,
     /// 嵌入器（None = 向量召回关闭）。
     embedder: RwLock<Option<Embedder>>,
     /// 精排器（None = 不精排，条件启用：仅 [llm.reranker] 配置时注入）。
     reranker: RwLock<Option<Reranker>>,
-    /// 查询改写器（M17，`[search] query_rewrite` + `[llm.chat]`）：注入后
+    /// 查询改写器（`[search] query_rewrite` + `[llm.chat]`）：注入后
     /// 混合检索 BM25 路先经 LLM 改写（向量路保持原查询）；None = 关。
     query_rewriter: RwLock<Option<ChatClient>>,
     /// 存储视图（from_arc 共享同一后端 Arc）。
@@ -262,7 +262,7 @@ pub struct SearchEngine {
 impl SearchEngine {
     /// 组装：以库为源重建索引（损坏清缓存重试一次 / 仍败降内存空索引 /
     /// 锁被占直报错）。两个开门面路径（sqlite 同步 / 后端注入 async）
-    /// 经 core 门面 assemble 共用。M91 T2 起段索引（[`TranscriptIndexer`]）
+    /// 经 Lingtai 门面 assemble 共用。段索引（[`TranscriptIndexer`]）
     /// 同款独立收口（`transcripts-index/` 自有目录与文件锁——段索引损坏
     /// 的清缓存重试不牵连 memories 索引，两索引的降级互不影响）。
     pub fn new(
@@ -272,7 +272,7 @@ impl SearchEngine {
         segs: Vec<TranscriptRecord>,
     ) -> Result<SearchEngine> {
         let index_dir = data_dir.join("index");
-        // M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy
+        // 引擎内置 BM25（pg_search，spec §12.12-4）模式下 tantivy
         // Indexer 不再被写入也不被查询（仅存在）——内存空索引占位（不建
         // 目录、不抢文件锁、不全量重建）；检索走
         // [`StoreBackend::bm25_search`]，写入由 PG 侧索引即时维护。
@@ -314,7 +314,7 @@ impl SearchEngine {
                 }
             }
         };
-        // M91 T2：段索引同款收口（memories index 块的段面同构——降级
+        // 段索引同款收口（memories index 块的段面同构——降级
         // 语义逐条对齐：pg_search 形态内存占位 / 损坏清缓存重试一次 /
         // 锁被占直报错 / 仍败降内存空索引）
         let t_index_dir = data_dir.join("transcripts-index");
@@ -384,8 +384,8 @@ impl SearchEngine {
         *self.embedder.write().unwrap() = e;
     }
 
-    /// 嵌入器是否在场（M21 link pass 的候选源门控：无 embedder → 链接级
-    /// 整体 skip——R-M21-2 降级铁则）。presence-only 探查（读快照不克隆），
+    /// 嵌入器是否在场（link pass 的候选源门控：无 embedder → 链接级
+    /// 整体 skip——降级铁则）。presence-only 探查（读快照不克隆），
     /// 与检索路的 embedder 判定同槽同源。
     pub fn has_embedder(&self) -> bool {
         self.embedder.read().unwrap().is_some()
@@ -397,7 +397,7 @@ impl SearchEngine {
     }
 
     /// 注入/移除查询改写器（`None` = 改写关闭，缺省态）。仅 `[llm.chat]`
-    /// 配置且 `[search] query_rewrite = true` 时由 serve 注入（M17，降级
+    /// 配置且 `[search] query_rewrite = true` 时由 serve 注入（降级
     /// 铁则：缺任一配置即不注入，不报错）。
     pub fn set_query_rewriter(&self, c: Option<ChatClient>) {
         *self.query_rewriter.write().unwrap() = c;
@@ -439,7 +439,7 @@ impl SearchEngine {
     }
 
     /// 索引单条同步：replace 失败仅告警（缓存可重建），不影响底账事实。
-    /// M16（spec §12.12-4）：引擎内置 BM25（pg_search）模式下 tantivy 写入
+    /// 引擎内置 BM25（pg_search，spec §12.12-4）模式下 tantivy 写入
     /// 跳过（`bm25_native` 门控——`add` 同款；本口覆盖 update/set_status/
     /// rollback/invalidate 全部变更路径）。
     pub fn sync_index(&self, mem: &Memory) {
@@ -453,29 +453,29 @@ impl SearchEngine {
     }
 
     /// BM25 检索。入口把 limit 钳制为 ≥1（Indexer::search 在 limit=0 时会 panic）。
-    /// M1 契约面：恒本地 tantivy [`Indexer::search`]——M16 起 hybrid 面
+    /// 同步契约面：恒本地 tantivy [`Indexer::search`]——hybrid 面
     /// （[`SearchEngine::hybrid_search`] 系）才分路引擎内置 BM25（见
     /// [`Self::bm25_channel`]）；pg_search 形态下本同步口不再是有服务的
-    /// 检索路径（tantivy 为空索引），行为上返回空命中。M86 A2：本口
+    /// 检索路径（tantivy 为空索引），行为上返回空命中。本口
     /// 不经门面回填，`sources` 恒空——溯源指针消费走 hybrid 检索面。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
         self.index.search(q, f, limit.max(1))
     }
 
-    /// BM25 检索（async 通道形态，M16，spec §12.12-2）：走 [`Self::bm25_channel`]
+    /// BM25 检索（async 通道形态，spec §12.12-2）：走 [`Self::bm25_channel`]
     /// 单一接线点——引擎内置通道（pg_search 形态）优先，None 回落本地
     /// tantivy（sqlite 全链路 / PG tantivy 逃生舱，行为 = 同步 [`Self::search`]
     /// 逐字节一致）。消费方是 dream upgrade/merge 的相似检索（pg_search
-    /// 形态下 tantivy 不被查询——同步 M1 契约口在该形态为空索引，dream
+    /// 形态下 tantivy 不被查询——同步契约口在该形态为空索引，dream
     /// 的检索语义须走本口）；hybrid 面两分路内部同源。
     ///
-    /// M45（R-M45-1）：本口是 **body 原文查询的安全入口**——tantivy
+    /// 本口是 **body 原文查询的安全入口**——tantivy
     /// 回落轨改走 [`crate::index::Indexer::search_lenient`]（DSL 炸样本
-    /// 严格解析 Err 时 lenient 挽救：坏子句摘除、合法子句保留），M43
+    /// 严格解析 Err 时 lenient 挽救：坏子句摘除、合法子句保留），
     /// 实证 209 次 `neighbor retrieval failed` 的同类根因（merge 退化路 /
     /// upgrade 主路）单点关死。REST 检索面（hybrid/pure）与同步契约口
     /// [`Self::search`] 不受波及（用户键入查询的严格 400 语义不动）。
-    /// M86 A2：dream 相似检索消费本口，`sources` 恒空不回填（无溯源
+    /// dream 相似检索消费本口，`sources` 恒空不回填（无溯源
     /// 消费面，回填只上 hybrid 检索路）。
     pub async fn bm25_search(
         &self,
@@ -486,7 +486,7 @@ impl SearchEngine {
         self.bm25_channel(q, f, limit, true).await
     }
 
-    /// BM25 分路（M16，spec §12.12-2，单一接线点）：`bm25_native` 后端先走
+    /// BM25 分路（spec §12.12-2，单一接线点）：`bm25_native` 后端先走
     /// 引擎内置通道（[`StoreBackend::bm25_search`]，pg_search 形态）——查询
     /// 经 [`Indexer::tokenize_query`] 预分词成 token 数组（同源同版本分词器，
     /// 规避 pg_search jieba 空格 token 污染）；`None`（sqlite 全链路 / PG
@@ -494,14 +494,14 @@ impl SearchEngine {
     /// 语义逐字节保持（含查询语法错误 → 400 的错误路径）。两消费面（hybrid
     /// 融合路的 BM25 分路 / 纯 BM25 降级路）同源本口。
     ///
-    /// `salvage`（M45，R-M45-1）：tantivy 回落轨的 DSL 炸开关——`true`
+    /// `salvage`：tantivy 回落轨的 DSL 炸开关——`true`
     /// 严格解析 Err 时回落 [`Indexer::search_lenient`]；`false` 保持严格
     /// [`Indexer::search`]。`true` 的两消费面：[`Self::bm25_search`]
     /// （dream 的 body 原文相似检索——不可信机器输入）与 hybrid 面的
-    /// **LLM 改写产物**消费点（M45 ticket，判据 [`llm_rewrite_salvage`]
+    /// **LLM 改写产物**消费点（判据 [`llm_rewrite_salvage`]
     /// ——机器产物无 UX 契约）；`false`：用户键入查询字面（改写器缺席/
     /// 改写失败回落）——REST 400 契约源。引擎内置轨不受开关影响：
-    /// `|||` 数组元素按字面 term 匹配（M45 容器实证，无 DSL 解析面），
+    /// `|||` 数组元素按字面 term 匹配（容器实证，无 DSL 解析面），
     /// 本就无炸可言。
     async fn bm25_channel(
         &self,
@@ -528,7 +528,7 @@ impl SearchEngine {
         }
     }
 
-    /// 读 transcript 通道两路召回窗当前值（M91 T4：REST `/api/search` 与
+    /// 读 transcript 通道两路召回窗当前值（REST `/api/search` 与
     /// MCP direct 面拼包络时的 `top_k` 实参——通道独立窗不与 memory
     /// 通道 limit 共享，spec §1.2；Lingtai::entity_graph_hops 同款只读
     /// getter）。
@@ -536,7 +536,7 @@ impl SearchEngine {
         self.tuning().transcript_top_k
     }
 
-    /// 读 transcript snippet 渲染模式当前值（M91 T8c：REST `/api/search`
+    /// 读 transcript snippet 渲染模式当前值（REST `/api/search`
     /// 与 MCP direct 面拼 `transcript_hits` 包络时的渲染分派实参——
     /// [`Self::transcript_top_k`] 同款只读 getter）。
     pub fn transcript_render(&self) -> TranscriptRender {
@@ -544,7 +544,7 @@ impl SearchEngine {
     }
 
     /// 记忆的嵌入文本：title + 空行 + body（无标题即 body）。
-    /// （M43 T1 fix1 起 pub：dream cross_check 的对账查询向量同此形态
+    /// （pub：dream cross_check 的对账查询向量同此形态
     /// 现场重嵌入——查询与库内存量向量同域，knn 才有效。）
     pub fn embed_text(m: &Memory) -> String {
         match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -553,16 +553,16 @@ impl SearchEngine {
         }
     }
 
-    /// 精排文本（M27 W6；M35 Task 1 日期源事件时间化）：`meta=false` 恒等
+    /// 精排文本（rerank_context 配置面；日期源事件时间化）：`meta=false` 恒等
     /// [`Self::embed_text`]（缺省现状逐字节零漂移）；`meta=true` 且事件日期
     /// 在场时在其后追加 `\n[YYYY-MM-DD] tags: a,b`（**日期只来自
     /// [`Self::event_date_of`] 回溯的 transcript `at`**——记忆行时间字段
     /// 不参与；tags 空则止于 `]`）。事件日期 `None`（无指针 / 回溯
     /// missing / 回溯失败降级）→ **无日期段**：整行不追加、tags 也不挂，
-    /// 不回落行时间（M35 裁定：语义诚实——M33 temporal 实验判负根因即
+    /// 不回落行时间（语义诚实——temporal 实验判负根因即
     /// 事件时间与行回写时间的两层错位）。只供 rerank 消费点分派——嵌入
     /// 写入格式（[`Self::embed_text`]）绝不动，改它使全库存量向量失效。
-    /// pub：检索域门面（core）测试与精排文本组装消费面对照用。
+    /// pub：lingtai-memory 门面测试与精排文本组装消费面对照用。
     pub fn rerank_text(m: &Memory, meta: bool, event_date: Option<&str>) -> String {
         let base = Self::embed_text(m);
         if !meta {
@@ -578,12 +578,12 @@ impl SearchEngine {
         }
     }
 
-    /// （M35 Task 1）记忆的**事件时间**日期面：sources 首个 `lt:t:` 指针
+    /// 记忆的**事件时间**日期面：sources 首个 `lt:t:` 指针
     /// 经 [`resolve_pointer`] 回溯 transcript 行的 `at` 前 10 字符
     ///（[`rfc3339_date_face`] 形状门——畸形不猜日期）。
     /// - 无 `lt:t:` 指针 → `Ok(None)`；
     /// - scope 反解不出 owner（team 等非个人 scope，[`owner_of_scope`]）
-    ///   → `Ok(None)` 不回表（R-M31-5 回溯递延口径在检索面的等价物
+    ///   → `Ok(None)` 不回表（回溯递延口径在检索面的等价物
     ///   ——与 eval qa-context-date / source_view 同款）；
     /// - Exact / Changed 都取**在场行的 `at`**（changed = 重捕获后的最新
     ///   行，事件时间随在场行走；pointer_hash 只对照原文不对照时间）；
@@ -635,7 +635,7 @@ impl SearchEngine {
         Ok(())
     }
 
-    /// （M43 T1 fix1）现场嵌入一段文本返回查询向量：dream cross_check
+    /// 现场嵌入一段文本返回查询向量：dream cross_check
     /// 对账近邻检索的查询路——`text` 须为 [`Self::embed_text`] 形态
     /// （与库内存量向量同域，knn 余弦才有意义）。embedder 为 `None`
     /// 时 `Ok(None)`（调用方门控跳过——与 link 级「无 embedder 整级
@@ -645,7 +645,7 @@ impl SearchEngine {
         let Some(embedder) = embedder else {
             return Ok(None);
         };
-        // M67：查询面走 embed_queries（query_prefix 只在查询侧拼接）
+        // 查询面走 embed_queries（query_prefix 只在查询侧拼接）
         embedder
             .0
             .embed_queries(&[text])
@@ -656,36 +656,36 @@ impl SearchEngine {
             .ok_or_else(|| anyhow!("embeddings response empty for query embedding"))
     }
 
-    /// 混合检索（M2-9 新查询面；同步 [`Self::search`] 为 M1 契约原样保留）：
-    /// BM25 与向量余弦各 top-召回槽位（M27 W1 起经 `[search]
+    /// 混合检索（查询面；同步 [`Self::search`] 为同步契约原样保留）：
+    /// BM25 与向量余弦各 top-召回槽位（经 `[search]`
     /// hybrid_recall` 可配，缺省 30；候选记忆先按 MemFilter 过滤，向量得分
-    /// M3-3 起经 [`StoreBackend::knn`] 由后端引擎下推）→
+    /// 经 [`StoreBackend::knn`] 由后端引擎下推）→
     /// [`crate::vector::rrf_fuse`]（k 缺省 [`crate::tuning`]=60，`[search] rrf_k`
-    /// 可注入，M12）→ M5-T1 recency/confidence 加权重排 →
+    /// 可注入）→ recency/confidence 加权重排 →
     /// reranker 有则对加权后的前 20 条精排 → limit 截断 → 命中 id 异步回写
     /// last_accessed_at（失败仅 warn 不阻断）。
     /// - embedder 为 `None` → 纯 BM25（与同步 search 等价，但**同样加权**——
-    ///   一致性，M5-T1）；
+    ///   一致性）；
     /// - 查询嵌入失败 → warn，降级为纯 BM25（同样加权）；
-    /// - 查询向量维度与库内固定维度不符 → 明确报错（R-M3-6，不静默降级）；
+    /// - 查询向量维度与库内固定维度不符 → 明确报错（不静默降级）；
     /// - rerank 失败 → warn，保持加权序；
     /// - conflict/archived 对任何查询不可见（与 Indexer 语义一致）；
-    /// - 加权全 0（缺省）→ 序与分值与 M2-9 完全一致（零额外开销；
-    ///   纯 BM25 降级路的候选窗自 M6-B1 起钳 BM25_WEIGHT_WINDOW_CAP，
+    /// - 加权全 0（缺省）→ 序与分值与未加权完全一致（零额外开销；
+    ///   纯 BM25 降级路的候选窗钳 BM25_WEIGHT_WINDOW_CAP，
     ///   limit 超上限时返回条数随窗——正常查询面 limit ≤ 上限不受影响）；
-    /// - M17：注入改写器（[`Self::set_query_rewriter`]）后 BM25 路先经 LLM
-    ///   改写；改写失败仅 warn 回落原查询。M27 W3（`[search]
+    /// - 注入改写器（[`Self::set_query_rewriter`]）后 BM25 路先经 LLM
+    ///   改写；改写失败仅 warn 回落原查询。`[search]
     ///   query_rewrite_roads`）缺省 bm25 = 向量路保持原查询（现状零漂移），
     ///   both 时向量路嵌入输入同吃改写产物。
-    /// - M27 W6（M35 日期源事件时间化）：`[search] rerank_context =
+    /// - 日期源事件时间化：`[search] rerank_context =
     ///   "meta"` 时精排文本在嵌入文本后追加 `\n[YYYY-MM-DD] tags: …`
     ///   （日期 = [`Self::event_date_of`] 回溯记忆 `lt:t:` 指针的
     ///   transcript `at`；无指针 / 回溯 missing / 回溯失败 → 无日期段；
     ///   [`Self::rerank_text`]；缺省 plain = 嵌入文本形态零漂移）。
-    /// - M21 检索图路已废弃（R-GRAPH-AB，2026-11-25：A/B 判负 MRR -19.4%
+    /// - 检索图路已废弃（2026-11-25 A/B 判负 MRR -19.4%
     ///   且与权重无关——弱共识邻居挤强命中；spec §12.17/12.18 废止）。
     ///
-    /// 其中的同步 index 调用为短调用，直接内联（brief M2-9 约定；store 调用
+    /// 其中的同步 index 调用为短调用，直接内联（store 调用
     /// 经 async trait 走阻塞池）。
     pub async fn hybrid_search(
         &self,
@@ -696,12 +696,12 @@ impl SearchEngine {
         Ok(self.hybrid_search_inner(q, f, None, limit, false).await?.0)
     }
 
-    /// 可解释混合检索（M11，R-M11-3）：语义同 [`Self::hybrid_search`]，
+    /// 可解释混合检索：语义同 [`Self::hybrid_search`]，
     /// 每条命中附 [`HitExplain`] 分路贡献分解（REST `/api/search?explain=1`
     /// 的后端；MCP wire 零变化——DirectBackend 不走本口）。`view` 语义同
-    /// [`Self::hybrid_search_visible`]（`None` = 全可见原路径）。M17 起带外
+    /// [`Self::hybrid_search_visible`]（`None` = 全可见原路径）。带外
     /// 返回 [`ExplainOutcome`]：`rewritten_query` 在改写器在场时 Some
-    /// （BM25 路实际吃到的查询；改写失败回落时等于原查询）；M60 起附
+    /// （BM25 路实际吃到的查询；改写失败回落时等于原查询）；另附
     /// `rewritten_time`（改写器时间档解析产物）。
     pub async fn hybrid_search_explain(
         &self,
@@ -719,7 +719,7 @@ impl SearchEngine {
         })
     }
 
-    /// 带**带外改写产物**的混合检索（M91 T4，控制器裁定「双改写调用
+    /// 带**带外改写产物**的混合检索（控制器裁定「双改写调用
     /// 收口」的取数口）：语义同 [`Self::hybrid_search`] /
     /// [`Self::hybrid_search_visible`]（`view` None/Some 两形态，explain
     /// 恒 false——命中不带分解），外加返回改写产物（`rewritten_query` /
@@ -745,19 +745,19 @@ impl SearchEngine {
         })
     }
 
-    /// 行级可见混合检索（M10-TA2，R-M10-1）：跨库检索的行过滤面——语义同
+    /// 行级可见混合检索：跨库检索的行过滤面——语义同
     /// [`Self::hybrid_search`]，外加融合后的内存可见谓词（[`ScopeView`]
     /// ——与列表端点的 SQL 谓词同语义）。管线：两路 over-fetch
     /// `min(BM25_WEIGHT_WINDOW_CAP, max(召回槽位, 3×limit))`（BM25 与
-    /// knn 同倍率，CAP 钳制沿 M6-B1 教义——M10-B 两路 recall 与纯 BM25
-    /// 降级路同口径）→ RRF 融合 → M5-T1 加权 → **行过滤** → rerank →
+    /// knn 同倍率，CAP 钳制防全表——两路 recall 与纯 BM25
+    /// 降级路同口径）→ RRF 融合 → 加权 → **行过滤** → rerank →
     /// 截断 `limit`（过滤后不足即真不足——与 KNN 扩窗同教义；limit 超
     /// CAP 时返回条数随窗，正常查询面 limit ≤ CAP 不受影响）。候选元数据
     /// 加载失败 → `Err`（fail-closed：无法判定可见性时不得放行未过滤
     /// 结果）。超管/无鉴权调用方走 [`Self::hybrid_search`]（不构造视图，
-    /// 行为零漂移）。M48 §3 扩窗缓解：private 根在飞
+    /// 行为零漂移）。扩窗缓解：private 根在飞
     /// （[`ScopeView::private_roots_in_flight`]）时可见性谓词视同"过滤
-    /// 在飞"，两路窗口按既有倍数/上限加宽补偿（R-M48-5 tantivy 组合
+    /// 在飞"，两路窗口按既有倍数/上限加宽补偿（tantivy 组合
     /// 下推 deferred 的过渡方案——view 在场即触发，恒等承载）。
     pub async fn hybrid_search_visible(
         &self,
@@ -772,7 +772,7 @@ impl SearchEngine {
             .0)
     }
 
-    /// BM25 路查询改写（M17；M60 起双产物）：改写器缺席 → `None`（带外
+    /// BM25 路查询改写（双产物形态）：改写器缺席 → `None`（带外
     /// rewritten_query/rewritten_time 的 Some/None 判据与实际执行**同源**
     /// ——单次快照，消 explain 标记与执行分两次读槽位的 TOCTOU）；在场
     /// 则调 LLM——产物按首个换行拆两行：首行关键词（[`clean_rewrite`]
@@ -783,16 +783,16 @@ impl SearchEngine {
     /// 时间档丢失——关键词回落原查询、首行自身作时间行解析（其后的
     /// 啰嗦行忽略）。调用失败整体回落 `(q.to_string(), None)`（检索
     /// 永不因改写失败而失败，仍返回 `Some`：改写已发生，带外如实呈现
-    /// 回落串）。max_tokens 64→96（M60：时间行占额）；now 锚取服务器
-    /// 本地时区（R-M60-5）。
+    /// 回落串）。max_tokens 64→96（时间行占额）；now 锚取服务器
+    /// 本地时区。
     async fn rewrite_for_bm25(&self, q: &str) -> Option<(String, Option<TimeRange>)> {
         let rewriter = self.query_rewriter.read().unwrap().clone()?;
         let now = chrono::Local::now().to_rfc3339();
         match rewriter.complete(&rewriter_sys_prompt(&now), q, 96).await {
             Ok(raw) => {
-                // M60：先按首个换行拆两行再清洗首行——clean_rewrite 的空白
+                // 先按首个换行拆两行再清洗首行——clean_rewrite 的空白
                 // 折叠会把换行并进关键词串，拆序不可颠倒；无次行 → 时间档
-                // None（行为同 M17 单产物）
+                // None（沿用单产物时代行为）
                 let (first, second) = match raw.split_once('\n') {
                     Some((f, rest)) => (f, Some(rest)),
                     None => (raw.as_str(), None),
@@ -872,26 +872,26 @@ impl SearchEngine {
     ) -> Result<Option<SearchOutcome>> {
         plan.limit = plan.limit.max(1);
         // conflict/archived 显式过滤 → 同步语义即空结果，无需嵌入查询。
-        // R-M17-7：本早退上提到 embedder 判定与查询改写之前（原顺序为
+        // 本早退上提到 embedder 判定与查询改写之前（原顺序为
         // embedder-None 先退）——空结果不得烧 LLM 调用；pure 路径对
         // conflict/archived 过滤同样返回空，行为等价。改写未发生 → 带外
-        // rewritten_query 恒 None。M60（R-M60-9）：改写调用前移到本早退
+        // rewritten_query 恒 None。改写调用前移到本早退
         // 之后、prefilter 判定之前，本块相应上提到 prefilter 计算之前
-        // （该计算无副作用，纯次序换位）——R-M17-7 不破。
+        // （该计算无副作用，纯次序换位）——早退语义不破。
         if matches!(
             f.status,
             Some(MemoryStatus::Conflict) | Some(MemoryStatus::Archived)
         ) {
             return Ok(Some((Vec::new(), None, None)));
         }
-        // M17 带外 rewritten_query 的 Some/None 判据与实际执行同源
+        // 带外 rewritten_query 的 Some/None 判据与实际执行同源
         //（[`Self::rewrite_for_bm25`] 返回 None = 改写器缺席；Some = 改写
         // 已发生——失败/清洗为空回落时等于原查询），无二次读槽位。
-        // M60（R-M60-9）：改写调用前移——conflict/archived 早退之后、
+        // 改写调用前移——conflict/archived 早退之后、
         // `let time` prefilter 判定之前，一次调用双路共用（原 embedder-None
         // 早退路 / BM25 主路两处调用点删并），时间档并入 f 后才判
-        // over-fetch（享受 M13 过滤预留窗口）。改写器缺席（外层 None）摊平
-        // 为 `(None, None)`——下游 `rewritten` 的 None 语义与 M17 逐字同。
+        // over-fetch（享受过滤预留窗口）。改写器缺席（外层 None）摊平
+        // 为 `(None, None)`——下游 `rewritten` 的 None 语义与单产物时代逐字同。
         let (rewritten_kw, rewritten_time) = match self.rewrite_for_bm25(plan.q).await {
             Some((kw, t)) => (Some(kw), t),
             None => (None, None),
@@ -901,12 +901,12 @@ impl SearchEngine {
         Ok(None)
     }
 
-    /// 阶段 2（时间档合并）：R-M60-4 显式优先——改写时间档仅在 f.time
+    /// 阶段 2（时间档合并）：显式优先——改写时间档仅在 f.time
     /// 缺席时回填；`None` = 未合并（沿用入参 f 原引用）。
     fn stage_time_bounds(rewritten_time: &Option<TimeRange>, f: &MemFilter) -> Option<MemFilter> {
-        // M60（R-M60-4 显式优先）：改写时间档仅在 f.time 缺席时回填——REST
+        // 显式优先：改写时间档仅在 f.time 缺席时回填——REST
         // 显式 since/until 在场（handler 已填 f.time）即自动优先。merge 后再
-        // 判 prefilter（R-M60-9）：时间档享受 M13 over-fetch 窗口。
+        // 判 prefilter：时间档享受 over-fetch 窗口。
         // rewritten_time 本体保留 merge 前 LLM 产物供带外返回（呈现解析
         // 产物，与过滤生效态可区分——显式在场时带外仍呈现解析产物而
         // 过滤未生效）。
@@ -926,21 +926,21 @@ impl SearchEngine {
         plan: &mut SearchPlan<'a>,
         f: &'a MemFilter,
     ) -> Result<Option<SearchOutcome>> {
-        // 融合前过滤在场标记（M13）：行级 ACL（M10-TA2）或时间区间
+        // 融合前过滤在场标记：行级 ACL 或时间区间
         // （spec §12.9-1）任一在场即 over-fetch——两路召回条数取
         // `min(BM25_WEIGHT_WINDOW_CAP, max(召回槽位, 3×limit))`——为
         // 过滤预留候选（倍率与纯 BM25 降级路的候选窗对称），CAP 钳制沿
-        // M6-B1 教义（超大 limit 不触发无界召回/全量元数据加载，两路
+        // CAP 教义（超大 limit 不触发无界召回/全量元数据加载，两路
         // recall 与纯 BM25 路同口径）；无过滤维持召回槽位原值。召回
-        // 槽位（M27 W1，`[search] hybrid_recall`）缺省 30
+        // 槽位（`[search] hybrid_recall`）缺省 30
         // = 现状逐字节零漂移。
-        // M48 §3 扩窗缓解（R-M48-5 tantivy 组合下推 deferred 的过渡
+        // 扩窗缓解（tantivy 组合下推 deferred 的过渡
         // 方案）：private 根在飞 = 档位收紧对候选池的过滤在飞，视同本
         // 触发面（与 scope/时间过滤同款倍数/上限，不发明新参数）。锚点
-        // 读证：view 在场（M10-TA2 行级 ACL）本就覆盖本条件——子句为
-        // 触发面自明的恒等并入（行为零变化），并使触发面对 M48 语义
+        // 读证：view 在场（行级 ACL）本就覆盖本条件——子句为
+        // 触发面自明的恒等并入（行为零变化），并使触发面对扩窗缓解语义
         // grep 可见。
-        // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP
+        // NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP
         // ——排除项占召回槽位不补拉，倍率为 limit 窗预留存活候选）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = plan.view.is_some_and(|v| v.private_roots_in_flight());
@@ -956,11 +956,11 @@ impl SearchEngine {
         };
         let reranker = self.reranker.read().unwrap().clone();
         let Some(embedder) = self.embedder.read().unwrap().clone() else {
-            // 向量召回关闭：等价纯 BM25 + 同样加权（M5-T1 一致性；候选窗
-            // 对称 + 钳制 M6-B1，两降级态共用同一实现）——M17 起 BM25 路
+            // 向量召回关闭：等价纯 BM25 + 同样加权（一致性；候选窗
+            // 对称 + CAP 钳制，两降级态共用同一实现）——BM25 路
             // 先经改写器（None = 改写器缺席，原查询直通零 LLM 调用；
-            // M60 起复用前移的单次改写调用）；
-            // M45 ticket：真改写产物对 BM25 通道开 lenient（判据
+            // 复用前移的单次改写调用）；
+            // 真改写产物对 BM25 通道开 lenient（判据
             // [`llm_rewrite_salvage`]），用户原始查询字面仍严格
             let rewritten = plan.rewritten_kw.clone();
             let qb = rewritten.clone().unwrap_or_else(|| plan.q.to_string());
@@ -993,11 +993,11 @@ impl SearchEngine {
         plan: &mut SearchPlan<'_>,
         f: &MemFilter,
     ) -> Result<(Option<SearchOutcome>, Vec<Memory>)> {
-        // BM25 路（M16 起先问 backend 引擎内置通道（pg_search），None 回落
+        // BM25 路（先问 backend 引擎内置通道（pg_search），None 回落
         // 本地 tantivy——[`Self::bm25_channel`]：sqlite 全链路 / PG tantivy
-        // 逃生舱零漂移；M17 起本路吃 LLM 改写产物
-        // （[`Self::rewrite_for_bm25`]；M60 起复用前移的单次改写调用））：
-        // M45 ticket——产物是机器输出（无 UX 契约），DSL 炸字符走 lenient
+        // 逃生舱零漂移；本路吃 LLM 改写产物
+        // （[`Self::rewrite_for_bm25`]；复用前移的单次改写调用））：
+        // 产物是机器输出（无 UX 契约），DSL 炸字符走 lenient
         // 挽救不 Err；用户原始查询字面（改写器缺席/改写失败回落）仍严格
         // → API 层 400 语义不变（判据 [`llm_rewrite_salvage`]）
         plan.rewritten = plan.rewritten_kw.clone();
@@ -1007,7 +1007,7 @@ impl SearchEngine {
             .bm25_channel(&q_bm25, f, plan.recall, bm25_salvage)
             .await?;
         // 分路排名快照（1 起；explain 分解用，无请求时零成本）。键持
-        // String（M13：随后的融合前时间过滤需 &mut bm25，借用不得跨越）
+        // String（随后的融合前时间过滤需 &mut bm25，借用不得跨越）
         let bm25_rank: HashMap<String, u32> = if plan.explain {
             bm25.iter()
                 .enumerate()
@@ -1016,16 +1016,16 @@ impl SearchEngine {
         } else {
             HashMap::new()
         };
-        // 查询嵌入输入分派（M27 W3，`[search] query_rewrite_roads`）：缺省
-        // both=false 保持原查询（M17「向量路不吃改写产物」现状逐字节
+        // 查询嵌入输入分派（`[search] query_rewrite_roads`）：缺省
+        // both=false 保持原查询（「向量路不吃改写产物」现状逐字节
         // 零漂移）；both=true 时改吃 `q_bm25`（改写产物对嵌入也贴近陈述
         // 句形态）。失败 warn 降级为纯 BM25——两降级态共用同一加权实现
-        // （T9-M2：embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
-        // 钳 BM25_WEIGHT_WINDOW_CAP 承载，M6-B1）。降级路的 BM25 复用已
+        // （embedder-None 与嵌入失败行为一致；全量 limit 由候选窗
+        // 钳 BM25_WEIGHT_WINDOW_CAP 承载）。降级路的 BM25 复用已
         // 改写的 `q_bm25`（一次改写，两处 BM25 执行同查询——与
         // embedder-None 路口径一致）
         let rewrite_both = plan.tuning.rewrite_both;
-        // M67：查询面走 embed_queries（query_prefix 只在查询侧拼接——
+        // 查询面走 embed_queries（query_prefix 只在查询侧拼接——
         // 改写态查询与裸查询同走前缀面）；embedder 在场由阶段 3 判定
         //（缺席早退在彼处），此处取快照用
         let Some(embedder) = plan.embedder.as_ref() else {
@@ -1060,20 +1060,20 @@ impl SearchEngine {
             }
         };
 
-        // 向量路（M3-3 切换，R-M4-1 起 pre-filter 下推）：MemFilter 归一为
+        // 向量路（pre-filter 下推形态）：MemFilter 归一为
         // KnnFilter（type/scope + active|pending 可见集）随 knn 下推到后端
         // 引擎——PG 侧 SQL JOIN memories 过滤（pgvector 0.8 迭代扫描），
         // sqlite-vec 侧 over-fetch 扩窗后窗内过滤；knn 返回的已是**过滤后**
         // 的 top-k，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
-        // 窗口外合格项丢失"）。M13（spec §12.9-1）：created_at 闭区间随
+        // 窗口外合格项丢失"）。created_at 闭区间（spec §12.9-1）随
         // [`StoreBackend::knn_ranged`] 同下推（PG BETWEEN 下推 / sqlite
         // 逐候选判定）。by_id 交集保留作防御网（向量行悬空/索引与底账瞬时
-        // 不一致时不浮现）；查询向量维度与库内不符 → 明确报错（R-M3-6，
+        // 不一致时不浮现）；查询向量维度与库内不符 → 明确报错（
         // 不静默降级）
         let candidates = self.load_candidates(f).await?;
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
-        // M13：BM25 路时间过滤（**融合前**）——tantivy schema 无 created_at
-        // 字段，按候选元数据逐条判（M10 候选过滤模式：over-fetch 窗口内
+        // BM25 路时间过滤（**融合前**）——tantivy schema 无 created_at
+        // 字段，按候选元数据逐条判（候选过滤模式：over-fetch 窗口内
         // 过滤，窗口外合格项由 3× 扩窗承载）；候选缺项按不合格处理
         // （fail-closed，与行级 ACL 同口径——created_at 无法判定的行不得
         // 外泄）。bm25_rank 快照在过滤前取（explain 的 BM25 路真排名语义
@@ -1086,7 +1086,7 @@ impl SearchEngine {
                     .is_some_and(|m| range.contains_created(&m.created_at))
             });
         }
-        // M86 A7：NOT 排除（BM25 路，融合前——M13 时间过滤同点位同
+        // NOT 排除（BM25 路，融合前——时间过滤同点位同
         // 口径）：候选元数据集（load_candidates 经 SQL NOT 下推）已不含
         // 排除行，BM25 命中按成员资格滤除（tantivy/pg_search 两轨的 BM25
         // 面不感知 NOT——排除在此收口；候选缺项按 fail-closed 同判）。
@@ -1097,7 +1097,7 @@ impl SearchEngine {
             bm25.retain(|h| by_id.contains_key(h.id.as_str()));
         }
         // by_id 交集保留作防御网（向量行悬空/索引与底账瞬时不一致时不
-        // 浮现）；M86 A7 起本点兼为向量路的 NOT 后滤点——by_id 经
+        // 浮现）；本点兼为向量路的 NOT 后滤点——by_id 经
         // load_candidates 的 SQL NOT 下推已不含排除行，knn 返回的排除项
         // 在此滤除（KnnFilter 不扩展，融合后后滤口径——见上方 A7 注记）
         let mut scored: Vec<(f32, String)> = self
@@ -1135,7 +1135,7 @@ impl SearchEngine {
     /// 阶段 5（RRF 融合 + 加权）：两路融合 → recency/confidence/type_w
     /// 加权（explain 快照随行）→ 稳定重排；产物入 plan。
     fn stage_fuse(plan: &mut SearchPlan<'_>, by_id: &HashMap<&str, &Memory>) {
-        // RRF 融合 → M5-T1 recency/confidence 加权重排（rerank 之前——
+        // RRF 融合 → recency/confidence 加权重排（rerank 之前——
         // 精排窗取**加权后**的前 RERANK_TOP 条）。乘性因子
         // `rrf * (1 + w_r·exp(-days/τ) + w_c·conf)`：从未访问（无
         // last_accessed_at）→ recency 无信号不加成；全 0 → 原序原分。
@@ -1145,15 +1145,15 @@ impl SearchEngine {
         let road_w = plan.tuning.road_weights;
         let mut entries = rrf_fuse(&bm25_ids, &vec_ids, rrf_k, road_w.0, road_w.1);
 
-        // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25）：A/B 判负——
+        // 检索图路已废弃（2026-11-25 A/B 判负）：
         // graph_weight 0.1/0.3 同伤 MRR -19.4%（弱共识邻居挤强命中，
         // 与召回窗扩大判负同模式），spec §12.17/12.18 条款废止。RRF
-        // 回归两路（BM25+向量）融合；edges_for 本体保留（M23 /api/graph
+        // 回归两路（BM25+向量）融合；edges_for 本体保留（/api/graph
         // 与图投影三实现消费）。
 
-        // RRF 快照（加权前；explain 分解用——M21 起图路开时含图路贡献，
+        // RRF 快照（加权前；explain 分解用——图路开时含图路贡献，
         // 恒等式 final = rrf × (1 + recency_boost? + confidence_w) ×
-        // type_w（M40 起 type 项入分解——此前缺项是 M36/M37 两轮的已知
+        // type_w（type 项入分解——此前缺项是两轮改造的已知
         // 限制，本批收口）；缺省图路关时与两路快照逐位一致）
         let rrf_by_id: HashMap<String, f32> = if plan.explain {
             entries.iter().map(|(id, s)| (id.clone(), *s)).collect()
@@ -1163,19 +1163,19 @@ impl SearchEngine {
         let weights = plan.tuning.search_weights;
         let type_weights = plan.tuning.type_weights;
         // 加权因子分解快照（id → (recency_boost?, confidence_w, type_w?)）
-        // ——M40 起 type_w 入快照：identity 时记 None（键不出现零漂移），
+        // ——type_w 入快照：identity 时记 None（键不出现零漂移），
         // 非 identity 时与分数乘的 `tw.of(&m.type_)` 同值（行缺项按 1）
         let mut explain_parts: HashMap<String, (Option<f32>, f32, Option<f32>)> = HashMap::new();
         if !weights.all_disabled() || !type_weights.is_identity() {
             let now = chrono::Utc::now();
             for (id, score) in &mut entries {
                 let (b, cw) = Self::weight_parts(by_id.get(id.as_str()).copied(), &weights, now);
-                // type 路由第三因子（M36，spec §A3）：`1.0 + b + cw` 乘完后
+                // type 路由第三因子（spec §A3）：`1.0 + b + cw` 乘完后
                 // 再乘 w_type——final = fused × (1+b+cw) × w_type；候选缺项
                 //（索引与底账瞬时漂移）按 1 兜底（identity，不惩罚不放大）；
                 // identity 全 1 时 ×1.0 IEEE 精确（逐字节零漂移）。作用面 =
                 // 混合排序段（rerank 前——精排窗按加权序取，精排语义相关性
-                // 不被 type 扭曲）。M40：该值同步进 explain_parts（attach
+                // 不被 type 扭曲）。该值同步进 explain_parts（attach
                 // 填充与分数乘同源——恒等式扩式闭环）；identity 时记 None、
                 // 键不出现，缺省/全 1 时 explain 逐位不变仍是硬门
                 //（hybrid_type_weights_identity_is_byte_identical 锁）。
@@ -1211,7 +1211,7 @@ impl SearchEngine {
         f: &MemFilter,
         by_id: &HashMap<&str, &Memory>,
     ) {
-        // 行过滤（M10-TA2，R-M10-1：融合 → 行过滤 → 截断）：内存可见谓词
+        // 行过滤（融合 → 行过滤 → 截断）：内存可见谓词
         // （与列表端点 SQL 版同语义）在 rerank 窗口之前生效——精排与截断
         // 都只作用于可见条目。候选缺项（索引与底账瞬时漂移的防御路径）
         // 按不可见处理（fail-closed——scope 无法判定的行不得外泄）。
@@ -1223,7 +1223,7 @@ impl SearchEngine {
             });
         }
 
-        // M85（R-M85-4，A1 记忆级 TTL）：过期行后置隐身——与 view 行过滤
+        // 记忆级 TTL：过期行后置隐身——与 view 行过滤
         // 同点位（融合 → TTL/行过滤 → rerank → 截断），候选元数据已全量
         // 在场（load_candidates）零额外查询。include_expired=true 显式
         // 放行（治理/巡检面）。比较串同归一 Z 纳秒定长形态（字典序 =
@@ -1239,9 +1239,9 @@ impl SearchEngine {
         }
 
         // 条件精排：仅注入 reranker 时对前 RERANK_TOP 条改写顺序。精排
-        // 文本分派（M27 W6，`[search] rerank_context`）：缺省 false =
+        // 文本分派（`[search] rerank_context`）：缺省 false =
         // [`Self::embed_text`] 形态（现状逐字节零漂移）；true 追加
-        // `\n[YYYY-MM-DD] tags: …`——日期取 M35 事件时间口径（
+        // `\n[YYYY-MM-DD] tags: …`——日期取事件时间口径（
         // [`Self::event_date_of`] 回溯，嵌入写入格式不动，存量向量不受影响）
         if let Some(rr) = &plan.reranker {
             let top: Vec<String> = plan
@@ -1252,7 +1252,7 @@ impl SearchEngine {
                 .collect();
             if !top.is_empty() {
                 let rerank_meta = plan.tuning.rerank_meta;
-                // M35 Task 1：meta 开时对精排窗（rerank_top ~20）逐记忆回溯
+                // meta 开时对精排窗（rerank_top ~20）逐记忆回溯
                 // 首个 lt:t: 指针的 transcript at——进程内直调 store 单查
                 // （resolve_pointer：旧格式 PK 回表 / 新格式 owner 唯一索引
                 // 定位，µs-ms 级），相对精排 LLM 调用（百 ms 级）可忽略，
@@ -1299,7 +1299,7 @@ impl SearchEngine {
                     .collect();
                 match rr.rerank(plan.q, &texts).await {
                     Ok(pairs) => {
-                        // 重复 index 去重（T9-M1）：服务端畸形返回同一 index
+                        // 重复 index 去重：服务端畸形返回同一 index
                         // 多次时只收首个，防 reordered 出现重复 id 挤掉尾部候选
                         let mut seen = std::collections::HashSet::new();
                         let mut reordered: Vec<String> = pairs
@@ -1335,10 +1335,10 @@ impl SearchEngine {
     ) -> Vec<SearchHit> {
         // 组装 SearchHit：score 取（加权后的）融合分；snippet 优先 BM25 高亮，
         // 纯向量命中的条目取正文前 100 字作纯文本摘要；explain 请求时附
-        // 分路贡献分解（M11，R-M11-3——恒等式 final = rrf×(1+boost?+cw)×
-        // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——M40
+        // 分路贡献分解（恒等式 final = rrf×(1+boost?+cw)×
+        // type_w?，权重关/候选缺项时因子按缺失/0/1 形态如实呈现——
         // 起 type 项入分解，未开/identity 时键不出现零漂移）；
-        // M86 A2 起 sources 自候选元数据回带（by_id 已在场零额外查询，
+        // sources 自候选元数据回带（by_id 已在场零额外查询，
         // 候选缺项的瞬时漂移防御路径回空）
         let bm25_by_id: HashMap<&str, &SearchHit> =
             plan.bm25.iter().map(|h| (h.id.as_str(), h)).collect();
@@ -1376,32 +1376,32 @@ impl SearchEngine {
                     .unwrap_or_default(),
             });
         }
-        // M5-T1：命中 id 异步回写 last_accessed_at（收口点——REST search /
+        // 命中 id 异步回写 last_accessed_at（收口点——REST search /
         // MCP memory_search / UI 均经 hybrid_search，回写只此一处；失败仅
         // warn，见 [`Self::touch_hits_async`]）
         self.touch_hits_async(&hits);
         hits
     }
 
-    /// 纯 BM25 加权路径（M6-B1 候选窗对称）：embedder 缺失与查询嵌入
-    /// 失败两态共用（T9-M2 两态行为一致）——拉足候选窗
+    /// 纯 BM25 加权路径（候选窗对称）：embedder 缺失与查询嵌入
+    /// 失败两态共用（两态行为一致）——拉足候选窗
     /// `min(BM25_WEIGHT_WINDOW_CAP, max(limit, hybrid_recall 槽位) × mult)`
-    /// （mult：行级 ACL 或时间区间任一在场时 3×——M10-TA2 over-fetch
-    /// 与融合路同倍率，M13 沿用；M48 §3 扩窗缓解：private 根在飞视同
-    /// "过滤在飞"触发同款倍率/上限，R-M48-5 deferred 的过渡方案——view
-    /// 在场即覆盖，恒等承载；召回槽位 M27 W1 起可配，缺省 30；CAP
+    /// （mult：行级 ACL 或时间区间任一在场时 3×——over-fetch
+    /// 与融合路同倍率沿用；扩窗缓解：private 根在飞视同
+    /// "过滤在飞"触发同款倍率/上限，tantivy 组合下推 deferred 的过渡方案——view
+    /// 在场即覆盖，恒等承载；召回槽位可配，缺省 30；CAP
     /// 钳制防全表）→ **融合前过滤**
-    /// （行级可见谓词的内存版 + created_at 时间区间（M13，tantivy 无该
+    /// （行级可见谓词的内存版 + created_at 时间区间（tantivy 无该
     /// 字段——候选元数据逐条判）；两者都需候选元数据，加载失败 → `Err`
     /// fail-closed）→ [`Self::reweight_hits`] 加权、截断回 `limit`。此前
     /// 直接对"已按 limit 截断的页"加权：加权后本应上位的窗外候选永不可见
     /// （页内自嗨重排）；窗不窄于融合路两路召回（召回槽位缺省）即与
     /// hybrid 加权口径对称，上限钳制防全表。全 0 权重 reweight 恒等 → 窗内
     /// 序即 BM25 序、截断后与旧行为一致（limit ≤ 上限时逐位不变）。
-    /// explain 分解（M11）：rrf = 原始 BM25 分、bm25_rank 取行过滤前
+    /// explain 分解：rrf = 原始 BM25 分、bm25_rank 取行过滤前
     /// 的窗口序（被滤条目不出现，A3）。
     ///
-    /// `salvage`（M45 ticket）：BM25 通道 DSL 炸开关的传导——两调用点
+    /// `salvage`：BM25 通道 DSL 炸开关的传导——两调用点
     /// （embedder 缺席 / 嵌入失败降级）消费的查询可能是 LLM 改写产物
     /// （机器输出，lenient 挽救）或用户原始查询字面（严格 400 契约），
     /// 判据 [`llm_rewrite_salvage`] 由调用方算好传入。
@@ -1414,12 +1414,12 @@ impl SearchEngine {
         explain: bool,
         salvage: bool,
     ) -> Result<Vec<SearchHit>> {
-        // 融合前过滤在场（M13）：行级 ACL 或时间区间任一在场即 3× 倍率
-        // （M10-TA2 over-fetch 与融合路同倍率，CAP 钳制防全表）；召回
-        // 槽位（M27 W1）缺省 30 = 改前逐字节零漂移。M48 §3 扩窗缓解
-        // （R-M48-5 deferred 的过渡方案）：private 根在飞视同过滤在飞，
+        // 融合前过滤在场：行级 ACL 或时间区间任一在场即 3× 倍率
+        // （over-fetch 与融合路同倍率，CAP 钳制防全表）；召回
+        // 槽位缺省 30 = 改前逐字节零漂移。扩窗缓解
+        // （tantivy 组合下推 deferred 的过渡方案）：private 根在飞视同过滤在飞，
         // 同款倍率/上限——view 在场本就覆盖（恒等子句，触发面自明）。
-        // M86 A7：NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP，
+        // NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP，
         // 与融合路 prefilter 对称——排除项占召回槽位不补拉）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
@@ -1432,9 +1432,9 @@ impl SearchEngine {
         };
         let hybrid_recall = self.tuning().hybrid_recall;
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(hybrid_recall).saturating_mul(mult));
-        // M16：纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
+        // 纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
         // 形态下 tantivy 为空索引，不走引擎通道会零命中）；salvage 开关
-        // 由调用方按查询来源（改写产物/用户字面）判定传入（M45 ticket）
+        // 由调用方按查询来源（改写产物/用户字面）判定传入
         let mut hits = self.bm25_channel(q, f, window, salvage).await?;
         // 行过滤前快照（explain 用）：BM25 路真排名（1 起）与原始分
         let pure_ctx: HashMap<String, (u32, f32)> = if explain {
@@ -1445,14 +1445,14 @@ impl SearchEngine {
         } else {
             HashMap::new()
         };
-        // 融合前过滤先于加权与截断（M10-TA2 行级 / M13 时间——两者都需
+        // 融合前过滤先于加权与截断（行级 / 时间——两者都需
         // 候选元数据：加载失败即检索失败（fail-closed，不得放行未过滤
-        // 结果）；候选缺项按不合格处理）。M85（R-M85-4，快审 F5 收口）：
+        // 结果）；候选缺项按不合格处理）。记忆级 TTL（快审收口）：
         // TTL 过期隐身同需元数据——**has_ttl 门**（v21 部分索引 EXISTS，
         // O(1)）先行：库内无 TTL 行时纯 BM25 降级路不付全量候选加载
         // 成本（无 TTL 世界回到零额外加载，行为零漂移）。**加载失败
         // 分流**：view/time 在场 → 上抛（fail-closed 原语义，权限/时间
-        // 面不得放行未过滤结果）；NOT 在场 → 同上抛（M86 A7 rebase 裁定：
+        // 面不得放行未过滤结果）；NOT 在场 → 同上抛（rebase 裁定：
         // 排除语义要求候选集完整才能判「非排除」，放行未过滤结果=可能
         // 泄漏被排除行——与 view/time 同为正确性面 fail-closed）；仅
         // TTL 面在场 → 降级不滤（元数据不可得 = 无法判过期，与缺项保活
@@ -1496,7 +1496,7 @@ impl SearchEngine {
                         .is_some_and(|m| range.contains_created(&m.created_at))
                 });
             }
-            // M85：TTL 过期行隐身（缺项保活——by_id 空 = 全保活，等效不滤）
+            // TTL 过期行隐身（缺项保活——by_id 空 = 全保活，等效不滤）
             if !f.include_expired {
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
                 hits.retain(|h| match by_id.get(h.id.as_str()) {
@@ -1504,7 +1504,7 @@ impl SearchEngine {
                     Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
                 });
             }
-            // M86 A7：NOT 排除——候选集（SQL NOT 下推）已不含排除行，
+            // NOT 排除——候选集（SQL NOT 下推）已不含排除行，
             // 按成员资格滤除（BM25 面不感知 NOT，排除在此收口；缺项
             // fail-closed 同判——与融合路同口径）
             if not_filter {
@@ -1513,7 +1513,7 @@ impl SearchEngine {
         }
         let mut hits = self.reweight_hits(hits, f, &pure_ctx, explain).await;
         hits.truncate(limit);
-        // M86 A2：溯源指针回填（纯 BM25 降级路）——BM25 通道产物不带底账
+        // 溯源指针回填（纯 BM25 降级路）——BM25 通道产物不带底账
         // sources 列（tantivy schema / pg_search SELECT 均无），截断后按命中
         // id 批取（≤limit 行主键查，单次小查询）；失败仅 warn 留空
         //（可用性面，检索结果不受损——降级铁则）
@@ -1522,7 +1522,7 @@ impl SearchEngine {
         Ok(hits)
     }
 
-    /// 纯 BM25 降级路的 `SearchHit.sources` 回填单点（M86 A2）：按命中 id
+    /// 纯 BM25 降级路的 `SearchHit.sources` 回填单点：按命中 id
     /// 批取底账行回带溯源指针（消费方免二次 `source_view`）。融合路不走
     /// 本口——组装点候选元数据已在场（by_id，零额外查询）。批取失败仅
     /// warn 留空：sources 是可用性增益件非正确性路径（命中集本身不受
@@ -1549,20 +1549,20 @@ impl SearchEngine {
         }
     }
 
-    // ---- M91 T3：transcripts 段混合检索通道（spec 2026-11-29 §1.1/§1.2/§1.3-1） ----
+    // ---- transcripts 段混合检索通道（spec 2026-11-29 §1.1/§1.2/§1.3-1） ----
 
-    /// transcripts 段混合检索（M91 T3；T4 起 `pre_rewrite` 双通道共享）：
+    /// transcripts 段混合检索（`pre_rewrite` 双通道共享）：
     /// [`Self::hybrid_search_inner`] 的
     /// 段面同构裁剪——**通道内独立融合**（BM25 + 向量两路 RRF，不与
-    /// memory 通道跨层融合，R-M91-1）。管线：守卫
+    /// memory 通道跨层融合）。管线：守卫
     /// `transcript_enabled`（缺省 false → 恒空 Vec——既有行为
     /// 零漂移铁门）→ `limit` 钳 ≥1（控制器裁定：门面统一收口 tantivy/
     /// PG 的 limit=0 分歧，T2 审查 Minor-1）→ [`Self::rewrite_for_bm25`]
-    /// 复用（**`pre_rewrite` 在场时直用共享产物不再调 LLM**——M91 T4
+    /// 复用（**`pre_rewrite` 在场时直用共享产物不再调 LLM**——
     /// 控制器裁定「双改写调用收口」：同请求 memories + transcripts 双
     /// 通道单次改写、产物双消费，[`RewriteProduct`]；改写器在场时
     /// BM25 路吃关键词产物、时间档 tuple 下推向量路
-    /// knn；向量路嵌入输入保持原查询——M17 缺省口径；M45 salvage 判据
+    /// knn；向量路嵌入输入保持原查询——缺省口径；salvage 判据
     /// 同款：真改写产物对本地 tantivy 严格解析炸时 warn 降级空路不 Err
     /// ——检索不因改写产物失败而失败，用户原始字面仍严格上抛）→ BM25 路
     /// （[`StoreBackend::transcript_bm25_native`] 引擎内置优先，`None`
@@ -1578,7 +1578,7 @@ impl SearchEngine {
     /// `TranscriptSummary.excerpt` 同口径）→ truncate(limit) → token
     /// 预算尾裁（`transcript_budget_tokens`：snippet chars/4 近似逐段
     /// 累计，超预算从尾部裁段——AML textual-v1 尾裁语义，首段保底）→
-    /// **邻段填充**（M91 T5：`adjacent_w > 0` 时对入选每段查
+    /// **邻段填充**（`adjacent_w > 0` 时对入选每段查
     /// [`StoreBackend::transcript_neighbors`] 填 `adjacent`——同会话
     /// ±w 相邻段按 w 升序随附，**不占 top_k 名额**；超预算**先裁邻段**
     /// （主段占用后的余量供邻段按命中序入场，超支即停——与「截断先
@@ -1587,9 +1587,9 @@ impl SearchEngine {
     /// 两路召回窗 = `min(BM25_WEIGHT_WINDOW_CAP, max(transcript_top_k,
     /// limit))`——`transcript_top_k`（缺省 20）
     /// 是通道独立召回窗（spec §1.2：transcript_hits 独立 top_k），CAP
-    /// 钳制沿 M6-B1 教义。owner 等值隔离在两路引擎侧收口（索引 owner
+    /// 钳制同 CAP 教义。owner 等值隔离在两路引擎侧收口（索引 owner
     /// term / knn join 谓词）。时间档只下推向量路（段 tantivy schema 与
-    /// 内置 BM25 面无 `at` 字段可滤——与 memories 面 M13 的候选元数据
+    /// 内置 BM25 面无 `at` 字段可滤——与 memories 面的候选元数据
     /// 过滤不同构，段通道召回窗即过滤窗）。
     pub async fn transcript_search(
         &self,
@@ -1603,8 +1603,8 @@ impl SearchEngine {
         }
         let limit = limit.max(1);
         let recall = BM25_WEIGHT_WINDOW_CAP.min(self.tuning().transcript_top_k.max(limit));
-        // M60 改写复用（一次调用双产物：关键词喂 BM25 路，时间档下推 knn；
-        // 改写器缺席摊平 (None, None)——下游语义与 M17 同）。M91 T4 起
+        // 改写复用（一次调用双产物：关键词喂 BM25 路，时间档下推 knn；
+        // 改写器缺席摊平 (None, None)——下游语义同单产物时代）。
         // `pre_rewrite` 在场时**直用共享产物不再调 LLM**（控制器裁定：
         // 同请求双通道单次改写——memories 通道
         // [`Self::hybrid_search_outcome`] 产出喂入）；缺席时自调（独立
@@ -1640,7 +1640,7 @@ impl SearchEngine {
             },
         };
         // 向量路：embedder 缺席 / 嵌入失败 warn 短路（纯 BM25 降级两态
-        // 一致）；knn 维度不符等真错误原样上抛（R-M3-6 fail-closed）。
+        // 一致）；knn 维度不符等真错误原样上抛（fail-closed）。
         // 快照先取（let 语句末释放读锁——不跨 await 持锁，embedder 同款
         // 纪律；if let 形态的临时守卫会活到分支体尾）
         let embedder = self.embedder.read().unwrap().clone();
@@ -1720,8 +1720,8 @@ impl SearchEngine {
         // 邻段全裁——「先裁邻段保主段」），余量内邻段按命中序/w 序入场、
         // 超支即停（尾部邻段先出局）。邻段 score 恒 0（非检索命中，随附
         // 上下文不参与排序）；adjacent 不再嵌套（一层随附）。锚定身份取
-        // 主段行的 (owner, machine)（fix-1 R-M91-10：跨 owner 同
-        // session_id 碰撞下他用户段不随附——M76 身份钳制底线）。
+        // 主段行的 (owner, machine)（跨 owner 同
+        // session_id 碰撞下他用户段不随附——身份钳制底线）。
         let adjacent_w = self.tuning().adjacent_w;
         if adjacent_w > 0 {
             let budget_left = budget.saturating_sub(used);
@@ -1769,8 +1769,8 @@ impl SearchEngine {
         Ok(hits)
     }
 
-    /// 单条加权因子分解（M5-T1 公式 `base * (1 + recency_boost + w_c·conf)`
-    /// 的部件形态，M11 起供 explain 与两路加权共用）：
+    /// 单条加权因子分解（公式 `base * (1 + recency_boost + w_c·conf)`
+    /// 的部件形态，供 explain 与两路加权共用）：
     /// - 记忆不在候选集（索引与底账瞬时不一致的防御路径）→ `(None, 0)`
     ///   （final = base，因子按缺失/0 呈现）；
     /// - 从未访问（`last_accessed_at` NULL/不可解析）或 recency 因子关
@@ -1801,16 +1801,16 @@ impl SearchEngine {
         (boost, cw)
     }
 
-    /// 纯 BM25 路径的加权重排（M5-T1 一致性）：按 MemFilter 拉候选元数据
+    /// 纯 BM25 路径的加权重排（与融合路口径一致）：按 MemFilter 拉候选元数据
     /// （confidence / last_accessed_at）乘因子后稳定降序。全 0 或空命中 →
     /// 原样返回（零额外开销；explain 请求时仍附分解——rrf=原分、因子
     /// 缺失/0）；元数据加载失败 → warn 降级为不加权（检索绝不因加权
     /// 元数据缺失而失败——降级铁则）。`pure_ctx` 为行过滤前的
-    /// (bm25_rank, 原始分) 快照（M11 explain：排名反映 BM25 路真实序，
-    /// 被滤条目不出现）。M37（M36 终审 L-1）起 type_weights 非 identity
+    /// (bm25_rank, 原始分) 快照（explain：排名反映 BM25 路真实序，
+    /// 被滤条目不出现）。type_weights 非 identity
     /// 时同样生效——`final = bm25 × (1+b+cw) × w_type`（与 hybrid 加权
     /// 段恒等式同构），早退门相应扩展（须 search_weights 与 type_weights
-    /// 双 identity 才短路）；identity 时逐字节零漂移。M40：attach 的
+    /// 双 identity 才短路）；identity 时逐字节零漂移。attach 的
     /// explain 分解补 type_w 项（与 hybrid 路同口径收口——identity 时
     /// None 键不出现；Err 分支元数据不可得时随 recency 一并降级缺失）。
     async fn reweight_hits(
@@ -1827,7 +1827,7 @@ impl SearchEngine {
         if hits.is_empty() {
             return hits;
         }
-        // attach 闭包签名带 type_w（M40）：与分数乘的 `tw.of(&m.type_)`
+        // attach 闭包签名带 type_w：与分数乘的 `tw.of(&m.type_)`
         // 同值；identity → None（键不出现零漂移）；Err 分支因子整体降级
         // 时同样 None（分数未乘，恒等式两侧一致）
         let attach = |h: &mut SearchHit,
@@ -1849,7 +1849,7 @@ impl SearchEngine {
                 final_score: h.score,
             });
         };
-        // 早退门补 `tw.is_identity()`（M37，与 hybrid 段门条件同构）：type
+        // 早退门补 `tw.is_identity()`（与 hybrid 段门条件同构）：type
         // 非 identity 时不得早退——否则配置了 type_weights 的部署在降级
         // 态（embedder 缺席/嵌入失败）静默失去 type routing；双 identity
         // 时早退路径原样（零漂移硬门）
@@ -1876,12 +1876,12 @@ impl SearchEngine {
                         .copied()
                         .unwrap_or(((i + 1) as u32, h.score));
                     h.score = rrf * (1.0 + b.unwrap_or(0.0) + cw);
-                    // type 路由第三因子（M37 贯通降级路，hybrid 加权段
+                    // type 路由第三因子（贯通降级路，hybrid 加权段
                     // 同构）：`1.0 + b + cw` 乘完后再乘 w_type——final =
                     // bm25 × (1+b+cw) × w_type；行缺项（by_id 无该 id——
                     // 索引与底账瞬时漂移）按 1 兜底（identity，不惩罚不
                     // 放大）；identity 全 1 时 ×1.0 IEEE 精确（逐字节
-                    // 零漂移）。M40：该值同步进 attach 的 explain 分解
+                    // 零漂移）。该值同步进 attach 的 explain 分解
                     //（identity 时记 None，键不出现）
                     let type_factor = by_id
                         .get(h.id.as_str())
@@ -1920,7 +1920,7 @@ impl SearchEngine {
         }
     }
 
-    /// 命中 id 异步回写 last_accessed_at（M5-T1，fire-and-forget）：克隆
+    /// 命中 id 异步回写 last_accessed_at（fire-and-forget）：克隆
     /// store 句柄丢给后台任务，[`StoreBackend::touch_accessed`] 失败仅 warn
     /// ——回写永不上抛、永不阻塞检索响应。空命中空转。
     fn touch_hits_async(&self, hits: &[SearchHit]) {
@@ -1938,14 +1938,14 @@ impl SearchEngine {
     }
 
     /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
-    /// 与 [`Indexer::search`] 的状态语义一致）。M62 起 type/scope 列表原样
+    /// 与 [`Indexer::search`] 的状态语义一致）。type/scope 列表原样
     /// 下推（SQL IN / 段列表 OR——字段内 OR 语义与 tantivy/knn 同口径）。
-    /// M86 A7：not_type/not_scope 同随 SQL 下推——候选集（= 两路融合管线
+    /// not_type/not_scope 同随 SQL 下推——候选集（= 两路融合管线
     /// 的 by_id 元数据面）**不含排除行**：向量路候选在下方 knn 结果的
     /// by_id 成员滤除点后滤（KnnFilter 不扩展，融合后后滤口径），BM25 路
-    /// 命中按 by_id 成员资格滤除（M13 时间过滤同点位）。召回窗口固定、
+    /// 命中按 by_id 成员资格滤除（时间过滤同点位）。召回窗口固定、
     /// 排除项占槽不补拉（候选超采由 prefilter 触发面 3× 倍率承载——
-    /// 记档倍率同 M10/M13）。
+    /// 记档倍率同行级/时间过滤）。
     async fn load_candidates(&self, f: &MemFilter) -> Result<Vec<Memory>> {
         let mems = self
             .store
@@ -2010,9 +2010,9 @@ impl SearchEngine {
         Ok(index)
     }
 
-    /// 建段索引目录并按底账全量重建（M91 T2，[`Self::open_index_dir`]
+    /// 建段索引目录并按底账全量重建（[`Self::open_index_dir`]
     /// 的段面同构）；供 `new` 段索引两次尝试复用。守卫过滤
-    /// （R-M91-3/7）在 [`TranscriptIndexer::rebuild`] 内单点收口。
+    /// 在 [`TranscriptIndexer::rebuild`] 内单点收口。
     fn open_transcript_index_dir(
         dir: &Path,
         segs: &[TranscriptRecord],
