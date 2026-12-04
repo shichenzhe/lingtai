@@ -34,6 +34,7 @@ pub mod link;
 pub mod merge;
 pub mod profile;
 pub mod promote;
+pub mod redact;
 pub mod upgrade;
 
 pub use audit_pass::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};

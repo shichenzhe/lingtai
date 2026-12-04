@@ -40,8 +40,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::TranscriptRecord;
-use lingtai_core::redact::redact_text;
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
+use lingtai_dream::redact::redact_text;
 
 use crate::AppState;
 use crate::auth::AuthContext;

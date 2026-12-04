@@ -50,13 +50,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::redact::redact_text;
 use anyhow::Context as _;
 use lingtai_core::EVENT_MEMORIES_APPROVED;
 use lingtai_core::Lingtai;
 use lingtai_core::index::MemFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
-use lingtai_core::redact::redact_text;
 // M31：指针解析原语挪位 core tpointer（dream audit 的 &Memory 形态退役，
 // 入参改 sources 切片——行为零漂移）
 use lingtai_core::tpointer::transcript_id_of;

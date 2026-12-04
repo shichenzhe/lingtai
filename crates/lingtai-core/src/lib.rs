@@ -40,7 +40,6 @@ pub use lingtai_search::engine::BM25_WEIGHT_WINDOW_CAP;
 // lingtai-graph；shim 保 `lingtai_core::<名>` 旧路径可达（重构期过渡）。
 pub use lingtai_graph::{EntityNode, EntitySubGraph, GraphHit, GraphService, graph_hits_anchor};
 pub use lingtai_types::reasons;
-pub mod redact;
 pub mod sqlite;
 pub mod timeannot;
 pub mod tpointer;

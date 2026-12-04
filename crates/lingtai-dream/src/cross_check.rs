@@ -67,12 +67,12 @@
 //! LLM 指不出矛盾对象（old None）时退单侧形态 left=新条、right=NULL
 //! （right NULL = 裁决对象即 left，与 audit unverifiable 单侧同构）。
 
+use crate::redact::redact_text;
 use anyhow::Context as _;
 use lingtai_core::Lingtai;
 use lingtai_core::backend::KnnFilter;
 use lingtai_core::llm::ChatClient;
 use lingtai_core::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
-use lingtai_core::redact::redact_text;
 
 use lingtai_core::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
