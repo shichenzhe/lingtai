@@ -652,8 +652,8 @@ impl From<EvalDatasetFormat> for crate::cli::commands::eval_datasets::DatasetFor
     }
 }
 
-/// eval 的播种形态（M91 T7 `--sow`）：flag 值是对外契约（memory/pipeline），
-/// 消费语义见 eval.rs 模块头 M91 段与 [`crate::cli::commands::eval::pipeline_seed`]。
+/// eval 的播种形态（`--sow`）：flag 值是对外契约（memory/pipeline），
+/// 消费语义见 docs/testing.md §1.1 与 [`crate::cli::commands::eval::pipeline_seed`]。
 #[derive(Debug, clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
 pub enum SowMode {
     /// 缺省现行：MemSeed 经 REST add 直灌（scope 四槽轮转 + adopt/异质化

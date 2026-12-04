@@ -41,8 +41,8 @@ use super::{
 };
 use convert::OutDataset;
 
-/// 数据集格式（M58 `--dataset-format` 的取值域；auto 是探测过程不是格式
-/// 本态——探测产物即三选一，接线层见 eval.rs）。
+/// 数据集格式（`--dataset-format` 的取值域；auto 是探测过程不是格式
+/// 本态——探测产物即三选一，接线层见 eval/mod.rs）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DatasetFormat {
     /// 既有 wire schema（parse_dataset_file 全套校验零漂移）
