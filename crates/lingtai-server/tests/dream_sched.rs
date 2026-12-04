@@ -4,19 +4,19 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lingtai_core::Lingtai;
-use lingtai_core::llm::ChatCfg;
-use lingtai_core::model::NewTranscript;
+use lingtai_llm::ChatCfg;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::AppState;
 use lingtai_server::ServeConfig;
 use lingtai_server::dream_sched::spawn_dream_scheduler;
+use lingtai_types::model::NewTranscript;
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn test_state(dir: &std::path::Path) -> AppState {
-    test_state_with_dims(dir, lingtai_core::sqlite::DEFAULT_DIMS)
+    test_state_with_dims(dir, lingtai_store::sqlite::DEFAULT_DIMS)
 }
 
 /// dims 参数化（升级级用例挂 2 维向量，走余弦聚类路径，R-M3-6：vec0 表
@@ -232,13 +232,13 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
     // 一条 active episodic，sources 指向该 transcript → 纠错级样本
     let m = state
         .lt
-        .add(lingtai_core::model::NewMemory {
-            type_: lingtai_core::model::MemoryType::Episodic,
+        .add(lingtai_types::model::NewMemory {
+            type_: lingtai_types::model::MemoryType::Episodic,
             scope: "personal:default".into(),
             title: Some("选型".into()),
             body: "统一用 pnpm 管理依赖。".into(),
             confidence: 0.8,
-            status: lingtai_core::model::MemoryStatus::Active,
+            status: lingtai_types::model::MemoryStatus::Active,
             tags: vec![],
             sources: vec![format!("lt:t:mac-1:2026-11-15:{t_id}")],
             expires_at: None,
@@ -282,7 +282,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             .unwrap()
             .unwrap()
             .status;
-        if status == lingtai_core::model::MemoryStatus::Archived {
+        if status == lingtai_types::model::MemoryStatus::Archived {
             break;
         }
         assert!(
@@ -329,7 +329,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
 /// 随轮落。
 #[tokio::test]
 async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
     let dir = tempfile::tempdir().unwrap();
     let state = test_state_with_dims(dir.path(), 2);
@@ -524,7 +524,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
 /// 升级级视其不合格（不产提议），归并级不受影响。
 #[tokio::test]
 async fn dream_scheduler_runs_merge_after_upgrade() {
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
     let dir = tempfile::tempdir().unwrap();
     let state = test_state_with_dims(dir.path(), 2);
@@ -640,7 +640,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
 /// 照常逐轮执行（软降 confidence），LLM 五级保持跳过（无水位写入）。
 #[tokio::test]
 async fn dream_scheduler_runs_decay_without_chat() {
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
@@ -721,7 +721,7 @@ async fn dream_scheduler_runs_decay_without_chat() {
 /// 组内单成员——唯一触 LLM 的就是画像级。
 #[tokio::test]
 async fn dream_scheduler_runs_profile_after_merge() {
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
@@ -823,12 +823,12 @@ async fn dream_scheduler_runs_profile_after_merge() {
 /// 不触 LLM、不落 dream.profile 事件。
 #[tokio::test]
 async fn dream_scheduler_profile_off_skips() {
-    use lingtai_core::model::{MemoryStatus, MemoryType};
+    use lingtai_types::model::{MemoryStatus, MemoryType};
 
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
     let lt = &state.lt;
-    lt.add(lingtai_core::model::NewMemory {
+    lt.add(lingtai_types::model::NewMemory {
         type_: MemoryType::User,
         scope: "personal:default".into(),
         title: None,
@@ -913,13 +913,13 @@ async fn dream_scheduler_zero_secs_is_off() {
 
     // 一条超龄 active episodic（缺省 decay 90/180：衰减级若运行必软降）
     let m = lt
-        .add(lingtai_core::model::NewMemory {
-            type_: lingtai_core::model::MemoryType::Episodic,
+        .add(lingtai_types::model::NewMemory {
+            type_: lingtai_types::model::MemoryType::Episodic,
             scope: "personal:default".into(),
             title: Some("关闭调度".into()),
             body: "调度关闭期间不得衰减的正文。".into(),
             confidence: 0.5,
-            status: lingtai_core::model::MemoryStatus::Active,
+            status: lingtai_types::model::MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
             expires_at: None,

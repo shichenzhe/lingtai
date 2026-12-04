@@ -19,11 +19,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
-use lingtai_core::backend::{MEMORY_ACK_EVENT_KIND, MEMORY_DUE_EVENT_KIND};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
+use lingtai_store::backend::{MEMORY_ACK_EVENT_KIND, MEMORY_DUE_EVENT_KIND};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
 /// 无鉴权态 AppState（memory_ttl.rs 同款——add/PATCH/stats/upsert 的
@@ -95,7 +95,7 @@ async fn seed_trigger_row(
     scope: &str,
     body: &str,
     trigger_at: &str,
-) -> lingtai_core::model::Memory {
+) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Semantic,
         scope: scope.into(),

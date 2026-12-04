@@ -142,7 +142,7 @@ pub(crate) async fn run_with(
     // 早期校验：--type/--scope 形状非法即整体失败（否则逐条必然被服务端
     // 400 拒，报告噪音无意义）
     if let Some(t) = type_override {
-        lingtai_core::model::MemoryType::from_str(t)
+        lingtai_types::model::MemoryType::from_str(t)
             .map_err(|e| anyhow::anyhow!("--type 非法：{e}"))?;
     }
     if let Some(s) = scope_override.filter(|s| !is_valid_scope_shape(s)) {
@@ -234,7 +234,7 @@ pub(crate) async fn run_with(
     }
 
     if !dry_run && win > 0 {
-        let client = lingtai_core::http::lingtai_client()
+        let client = lingtai_llm::http::lingtai_client()
             .timeout(HTTP_TIMEOUT)
             .default_headers(lingtai_mcp::auth_headers(auth))
             .build()

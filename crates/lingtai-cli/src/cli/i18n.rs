@@ -15,7 +15,7 @@
 //! [`ctf`] 动态插值：`%{name}` 占位、vars 手动替换（rust-i18n `t!` 具名
 //! 参数需编译期字面量）。每键双字段守卫在底部。
 
-use lingtai_core::i18n::Lang;
+use lingtai_types::i18n::Lang;
 
 rust_i18n::i18n!("locales", fallback = "zh");
 

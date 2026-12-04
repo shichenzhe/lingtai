@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::{DECAY_CURSOR_KEY, DecayReport, decay_pass};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 
 /// 回拨一条记忆的时间戳（独立连接直写；WAL 允许与 store 连接并存）：
 /// created_at 回拨 `created_days_ago` 天；`accessed_days_ago` 为 None 置
@@ -215,8 +215,8 @@ async fn soft_decay_multiplies_confidence_with_floor_short_circuit() {
 
     // 检索加权联动（M5-T1 公式零改动）：confidence 变小 → 因子变小
     let (w_c, rrf, boost) = (0.2f32, 1.0f32, 0.1f32);
-    let before = lingtai_core::vector::weighted_score(rrf, 0.5, boost, w_c);
-    let after = lingtai_core::vector::weighted_score(rrf, 0.405, boost, w_c);
+    let before = lingtai_search::vector::weighted_score(rrf, 0.5, boost, w_c);
+    let after = lingtai_search::vector::weighted_score(rrf, 0.405, boost, w_c);
     assert!(
         after < before,
         "衰减后 weighted_score 应变小：{after} vs {before}"

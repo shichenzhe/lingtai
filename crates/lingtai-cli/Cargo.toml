@@ -28,8 +28,13 @@ notify.workspace = true
 notify-debouncer-full.workspace = true
 lingtai-server.workspace = true
 lingtai-mcp.workspace = true
-lingtai-core.workspace = true
+lingtai-llm.workspace = true
 lingtai-ingest.workspace = true
+lingtai-types.workspace = true
+# 批 13b T6：shim 清退切 canonical——backend/export/sqlite/tpointer_store 面
+lingtai-store.workspace = true
+# 批 13b T6：shim 清退切 canonical——vector/timeannot 检索面
+lingtai-search.workspace = true
 # M82 T5：ImageDescriber impl（async trait——原生 AFIT 不 dyn 兼容，沿
 # workspace 既有 async-trait 惯例）
 async-trait.workspace = true
@@ -43,6 +48,9 @@ rpassword = "7"
 rust-i18n = "4"
 
 [dev-dependencies]
+# 批 13b T4（D-1 甲）：测试夹具 `Lingtai::open*` 构造面（bin_e2e/cli_e2e/
+# local/export 等 12 处）——产线零 Lingtai（附录 B 实锤），仅 dev 段可见
+lingtai-memory.workspace = true
 # M97：cli.yml 键集守卫测试（每键 zh/en 双字段——结构性防漏译）
 serde_yaml = "0.9"
 tokio = { workspace = true, features = ["test-util"] }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
+use lingtai_memory::Lingtai;
 use tower::ServiceExt;
 
 const BOOTSTRAP: &str = "tok-m64-bootstrap";
@@ -250,12 +250,12 @@ async fn webhook_empty_list_on_fresh_deploy() {
 // tests/webhook_sched.rs test_state 的合体）；client 一律 .no_proxy()
 //（watch daemon flaky 教义：系统代理劫持回环测试流量）。
 
-use lingtai_core::model::NewEvent;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_server::AppState;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::webhook_sched::tick;
 use lingtai_server::{WebhookCfg, build_router_with_identities};
+use lingtai_types::model::NewEvent;
 use std::time::Duration;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};

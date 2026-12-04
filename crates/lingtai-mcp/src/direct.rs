@@ -1,4 +1,4 @@
-//! `DirectBackend`：serve 端直连 lingtai-core 的 [`MemoryBackend`] 实现。
+//! `DirectBackend`：serve 端直连 Lingtai 门面（lingtai-memory）的 [`MemoryBackend`] 实现。
 //!
 //! M3-1 起 core 的 store 数据面经 async trait（阻塞池桥接在 SQLite 实现
 //! 内部），本层直接 await；`search` 走 `Lingtai::hybrid_search`
@@ -21,13 +21,14 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use lingtai_core::Lingtai;
-use lingtai_core::backend::Event;
-use lingtai_core::index::MemFilter;
-use lingtai_core::model::{
+use lingtai_memory::Lingtai;
+use lingtai_search::index::MemFilter;
+use lingtai_store::backend::Event;
+use lingtai_store::tpointer_store::resolve_pointer;
+use lingtai_types::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
 };
-use lingtai_core::tpointer::{PointerResolution, resolve_pointer};
+use lingtai_types::pointer::PointerResolution;
 
 use crate::{
     GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
@@ -59,7 +60,7 @@ pub struct DirectBackend {
     owner: String,
     /// 用户写入面自动审策略（governance auto_approve，serve 从
     /// `[governance]` 配置注入；None = 关——恒 pending 零漂移）。
-    auto_review: Option<lingtai_core::AutoReviewPolicy>,
+    auto_review: Option<lingtai_memory::AutoReviewPolicy>,
 }
 
 impl DirectBackend {
@@ -70,7 +71,7 @@ impl DirectBackend {
         lt: Arc<Lingtai>,
         default_scope: impl Into<String>,
         owner: impl Into<String>,
-        auto_review: Option<lingtai_core::AutoReviewPolicy>,
+        auto_review: Option<lingtai_memory::AutoReviewPolicy>,
     ) -> Self {
         Self {
             lt,
@@ -292,11 +293,12 @@ impl MemoryBackend for DirectBackend {
             }
         }
         // M47 T3（spec 2026-11-24）：graph_hits additive 块——scope 锚定
-        // （精确 personal，[`lingtai_core::graph_hits_anchor`] 单点，与
+        // （精确 personal，[`lingtai_graph::graph_hits_anchor`] 单点，与
         // REST `/api/search` 同口径）→ 门面 `search_graph_hits`（enabled
         // 门 + personal 门 + hops 在门面内收口；配置槽 serve 启动注入，
         // 本面不持副本）。独立上下文块，不融合不重排（R-M47-2）。
-        let graph_hits: Vec<GraphHitDto> = match lingtai_core::graph_hits_anchor(scope.as_deref()) {
+        let graph_hits: Vec<GraphHitDto> = match lingtai_graph::graph_hits_anchor(scope.as_deref())
+        {
             Some(scope) => match self
                 .lt
                 .search_graph_hits(query, &scope, self.lt.entity_graph_hops())
@@ -325,7 +327,7 @@ impl MemoryBackend for DirectBackend {
         // `transcript_render` 配置槽分派 full/plain）。存储错 fail-open
         // 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn 单点
         // grep 双面同文）。
-        let pre_rewrite: Option<lingtai_core::RewriteProduct> = outcome
+        let pre_rewrite: Option<lingtai_search::engine::RewriteProduct> = outcome
             .rewritten_query
             .clone()
             .map(|kw| (kw, outcome.rewritten_time.clone()));
@@ -404,7 +406,7 @@ impl MemoryBackend for DirectBackend {
                 &now,
                 window_secs,
                 scope,
-                lingtai_core::backend::DUE_CATALOG_LIMIT,
+                lingtai_store::backend::DUE_CATALOG_LIMIT,
             )
             .await?;
         Ok(mems.iter().map(to_dto).collect())

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::AppState;
 use lingtai_server::IngestCfg;
 use lingtai_server::ingest_sched::{DocsVisionCfg, spawn_with_roots};
@@ -120,7 +120,7 @@ async fn ingest_sched_describes_docs_images_when_vision_configured() {
         &docs_cfg(),
         roots,
         Some(DocsVisionCfg {
-            cfg: lingtai_core::llm::ChatCfg {
+            cfg: lingtai_llm::ChatCfg {
                 base_url: vision.uri(),
                 model: "test-vlm".to_string(),
                 ..Default::default()
@@ -227,7 +227,7 @@ async fn ingest_sched_non_docs_agent_passes_refs_through_with_vision_configured(
         &cfg,
         roots,
         Some(DocsVisionCfg {
-            cfg: lingtai_core::llm::ChatCfg {
+            cfg: lingtai_llm::ChatCfg {
                 base_url: vision.uri(),
                 model: "test-vlm".to_string(),
                 ..Default::default()

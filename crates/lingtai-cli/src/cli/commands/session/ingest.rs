@@ -46,9 +46,9 @@ pub struct ImportReport {
 }
 
 /// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
-/// lingtai-ingest、ChatClient 在 lingtai-core，消费侧直 impl 不合法，
+/// lingtai-ingest、ChatClient 在 lingtai-llm，消费侧直 impl 不合法，
 /// newtype 一层桥接；ingest 仍零 core 依赖）。
-struct VisionChatClient(lingtai_core::llm::ChatClient);
+struct VisionChatClient(lingtai_llm::ChatClient);
 
 #[async_trait::async_trait]
 impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
@@ -71,7 +71,7 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
 /// 测试注入 mock 端点 + tempdir 缓存（防真实家目录串扰），execute 侧
 /// 经 [`crate::config::settings::resolve_vision`] 解析后传入。
 pub(crate) struct VisionCtx<'a> {
-    pub cfg: &'a lingtai_core::llm::ChatCfg,
+    pub cfg: &'a lingtai_llm::ChatCfg,
     pub cache_dir: Option<&'a Path>,
 }
 
@@ -219,7 +219,7 @@ pub(crate) async fn run_import_with(
     // ~/.lingtai/imgcache（R-M82-4：原图 sha256 键）。
     let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> =
         if ad.agent() == "docs" {
-            vision.and_then(|v| match lingtai_core::llm::ChatClient::new(v.cfg) {
+            vision.and_then(|v| match lingtai_llm::ChatClient::new(v.cfg) {
                 Ok(c) => {
                     let dir = v.cache_dir.map(Path::to_path_buf).unwrap_or_else(|| {
                         dirs::home_dir()
@@ -338,7 +338,7 @@ pub(crate) async fn run_import_with(
 
     // 落库：逐段 POST /api/capture（kind=transcript，payload 带 at；
     // owner 不发送——服务端身份面，R-M18-1）
-    let http = lingtai_core::http::lingtai_client()
+    let http = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()
@@ -521,7 +521,7 @@ mod tests {
         vision: &MockServer,
     ) -> (ImportReport, String) {
         let cache = tempfile::tempdir().unwrap();
-        let vcfg = lingtai_core::llm::ChatCfg {
+        let vcfg = lingtai_llm::ChatCfg {
             base_url: vision.uri(),
             model: "test-vlm".to_string(),
             ..Default::default()

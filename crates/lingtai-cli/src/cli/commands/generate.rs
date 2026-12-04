@@ -216,7 +216,7 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let http = lingtai_core::http::lingtai_client()
+    let http = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))
         .build()
@@ -334,7 +334,7 @@ pub(crate) async fn run(
                     .as_deref()
                     .expect("FinetuneData 臂内 env 必已被读"),
             )?;
-            let chat = lingtai_core::llm::ChatClient::new(&chat_cfg)?;
+            let chat = lingtai_llm::ChatClient::new(&chat_cfg)?;
             let mut memories = semantic;
             memories.extend(procedural);
             let path = out.unwrap_or_else(|| PathBuf::from("finetune-data.jsonl"));
@@ -392,7 +392,7 @@ pub(crate) async fn run(
 /// eval `qa_chat_cfg` 同款包装解析——`[llm.chat]` 段形态（文档口径）与
 /// 平底根形态（base_url/model 直接在根层）双兼容；两者都无 base_url
 /// 时报错指路）。
-pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_core::llm::ChatCfg> {
+pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_llm::ChatCfg> {
     #[derive(serde::Deserialize, Default)]
     struct Wrapper {
         #[serde(default)]
@@ -401,7 +401,7 @@ pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_core::llm::Cha
     #[derive(serde::Deserialize, Default)]
     struct LlmSec {
         #[serde(default)]
-        chat: Option<lingtai_core::llm::ChatCfg>,
+        chat: Option<lingtai_llm::ChatCfg>,
     }
     // 段形态优先
     let w: Wrapper = toml::from_str(toml_str)
@@ -421,7 +421,7 @@ pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_core::llm::Cha
 pub(crate) async fn gen_finetune_data(
     http: &reqwest::Client,
     base: &reqwest::Url,
-    chat: &lingtai_core::llm::ChatClient,
+    chat: &lingtai_llm::ChatClient,
     memories: &[MemoryDto],
     opts: &FinetuneOpts,
     out: &Path,
@@ -1174,15 +1174,15 @@ fn handoff_field(v: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
-    use lingtai_core::llm::{ChatCfg, ChatClient};
-    use lingtai_core::model::Memory;
-    use lingtai_core::model::{
-        HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory, NewTranscript,
-    };
+    use lingtai_llm::{ChatCfg, ChatClient};
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_memory::Lingtai;
     use lingtai_server::session_summary::GenState;
     use lingtai_server::{AppState, build_router};
+    use lingtai_types::model::Memory;
+    use lingtai_types::model::{
+        HandoffRecord, MemoryStatus, MemoryType, NewHandoff, NewMemory, NewTranscript,
+    };
     use std::sync::Arc;
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1788,7 +1788,7 @@ mod tests {
             ))
             .mount(&llm)
             .await;
-        let chat = lingtai_core::llm::ChatClient::new(&lingtai_core::llm::ChatCfg {
+        let chat = lingtai_llm::ChatClient::new(&lingtai_llm::ChatCfg {
             base_url: llm.uri(),
             model: "mock".into(),
             ..Default::default()
@@ -1797,7 +1797,7 @@ mod tests {
 
         let out = tempfile::tempdir().unwrap();
         let path = out.path().join("train.jsonl");
-        let http = lingtai_core::http::lingtai_client().build().unwrap();
+        let http = lingtai_llm::http::lingtai_client().build().unwrap();
         let n = gen_finetune_data(
             &http,
             &base,
@@ -3277,7 +3277,7 @@ mod tests {
             );
         }
         // ② 逐字节一致：同源拉取 DTO（run 同款 fetch_active）→ render_skill_md
-        let http = lingtai_core::http::lingtai_client().build().unwrap();
+        let http = lingtai_llm::http::lingtai_client().build().unwrap();
         let dtos = fetch_active(&http, &base, "procedural", None)
             .await
             .unwrap();

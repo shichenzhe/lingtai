@@ -180,7 +180,7 @@ pub(super) async fn patch_confidence(
         .base
         .join(&format!("/api/memories/{id}"))
         .with_context(|| format!("join /api/memories/{id}"))?;
-    let resp = lingtai_core::http::lingtai_client()
+    let resp = lingtai_llm::http::lingtai_client()
         .build()
         .unwrap()
         .patch(url)

@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use lingtai_core::model::NewEvent;
+use lingtai_types::model::NewEvent;
 
 use crate::sched;
 use crate::{AppState, TranscriptsCfg};

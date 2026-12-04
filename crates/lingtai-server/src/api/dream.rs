@@ -4,8 +4,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use lingtai_core::Lingtai;
-use lingtai_core::backend::Event;
+use lingtai_memory::Lingtai;
+use lingtai_store::backend::Event;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -139,7 +139,10 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     let mut ids = HashSet::new();
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_MEMORIES_APPROVED, AUTO_REVIEW_SCAN)
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+            AUTO_REVIEW_SCAN,
+        )
         .await?
     {
         let pid = ev.payload.get("memory_id").and_then(|v| v.as_str());
@@ -153,7 +156,10 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     let mut conflict = 0u64;
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_CONFLICT_OPENED, AUTO_REVIEW_SCAN)
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_CONFLICT_OPENED,
+            AUTO_REVIEW_SCAN,
+        )
         .await?
     {
         let hit = ["left", "right"].iter().any(|k| {
@@ -168,7 +174,10 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     let mut rejected = 0u64;
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_MEMORY_FEEDBACK, AUTO_REVIEW_SCAN)
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_MEMORY_FEEDBACK,
+            AUTO_REVIEW_SCAN,
+        )
         .await?
     {
         let hit = ev
@@ -212,7 +221,7 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let mut quarantined_ids: HashSet<String> = HashSet::new();
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_CONFLICT_OPENED, FEEDBACK_SCAN)
+        .list_events_by_kind(lingtai_memory::events::EVENT_CONFLICT_OPENED, FEEDBACK_SCAN)
         .await?
     {
         if ev.payload.get("trigger").and_then(|v| v.as_str()) != Some("feedback") {
@@ -228,7 +237,10 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let (mut confirm, mut dismiss) = (0u64, 0u64);
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_CONFLICT_RESOLVED, FEEDBACK_SCAN)
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_CONFLICT_RESOLVED,
+            FEEDBACK_SCAN,
+        )
         .await?
     {
         let Some(cid) = ev.payload.get("conflict_id").and_then(|v| v.as_str()) else {
@@ -246,7 +258,7 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let mut queries: HashSet<String> = HashSet::new();
     for ev in lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_MEMORY_FEEDBACK, FEEDBACK_SCAN)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_FEEDBACK, FEEDBACK_SCAN)
         .await?
     {
         if ev.payload.get("signal").and_then(|v| v.as_str()) != Some("rejected") {

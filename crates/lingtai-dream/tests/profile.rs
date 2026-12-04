@@ -10,11 +10,11 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::profile::{PROFILE_SYSTEM_PROMPT, profile_memo_key, profile_source};
 use lingtai_dream::{ProfileReport, profile_pass};
+use lingtai_llm::{ChatCfg, ChatClient};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -263,7 +263,10 @@ async fn profile_distills_active_user_memory_with_correct_input() {
     // M30: 自动批准审计事件——memories.approved（actor=dream；payload 带
     // memory_id / pipeline="profile" / reason `auto:` 前缀，additive 区分
     // 人工批准）。kind 常量锁定（跨 task 契约：与 encode/upgrade 同常量）
-    assert_eq!(lingtai_core::EVENT_MEMORIES_APPROVED, "memories.approved");
+    assert_eq!(
+        lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+        "memories.approved"
+    );
     let events = lt.store.list_recent_events(10).await.unwrap();
     assert!(
         events
@@ -589,7 +592,7 @@ async fn profile_dual_owner_each_distills_own_library() {
     }
     lt.store
         .upsert_transcript_tristate_timed(
-            &lingtai_core::model::NewTranscript {
+            &lingtai_types::model::NewTranscript {
                 owner: "default".into(),
                 machine: "mac-1".into(),
                 project: "p".into(),

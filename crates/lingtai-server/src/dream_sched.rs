@@ -51,7 +51,7 @@
 
 use std::sync::Arc;
 
-use lingtai_core::llm::ChatClient;
+use lingtai_llm::ChatClient;
 
 use crate::sched;
 use crate::{AppState, DreamFeedbackCfg, ServeConfig};
@@ -112,7 +112,7 @@ impl DreamChats {
 /// 形态逐字节同形（行为零漂移）。
 #[derive(Clone)]
 struct DreamLoop {
-    lt: Arc<lingtai_core::Lingtai>,
+    lt: Arc<lingtai_memory::Lingtai>,
     chat_main: Option<Arc<ChatClient>>,
     chat_small: Option<Arc<ChatClient>>,
     default_user: String,
@@ -856,7 +856,7 @@ mod tests {
 #[cfg(test)]
 mod m82_tests {
     use super::*;
-    use lingtai_core::llm::ChatCfg;
+    use lingtai_llm::ChatCfg;
 
     fn cfg(model: Option<&str>) -> crate::ServeConfig {
         let mut c = crate::ServeConfig::default();
@@ -949,8 +949,11 @@ mod dispatch_lock_tests {
     async fn dream_dispatch_sequence_locked_to_pass_order() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(
-            lingtai_core::Lingtai::open_with_dims(dir.path(), lingtai_core::sqlite::DEFAULT_DIMS)
-                .unwrap(),
+            lingtai_memory::Lingtai::open_with_dims(
+                dir.path(),
+                lingtai_store::sqlite::DEFAULT_DIMS,
+            )
+            .unwrap(),
         );
         // 安静轮参数面：chat 双 None（LLM 五级门静默跳过）+ 扫描/
         // 开关全零（decay 两参 0 整级关、feedback floor 0 关、link

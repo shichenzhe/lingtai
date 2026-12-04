@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use lingtai_core::model::{
+use lingtai_types::model::{
     ConflictAction, ConflictRecord, ConflictSide, ConflictStatus, CoreError,
 };
 use serde::Deserialize;
@@ -132,7 +132,7 @@ pub(super) async fn conflicts_list(
 
 /// `POST /api/conflicts/{id}/resolve` body：`action`（confirm|dismiss，
 /// 必填）+ `keep`（left|right，可选——仅双侧 confirm 消费，形态对合在
-/// 门面 [`lingtai_core::Lingtai::resolve_conflict`]）。
+/// 门面 [`lingtai_memory::Lingtai::resolve_conflict`]）。
 #[derive(Deserialize)]
 pub(super) struct ConflictResolveRequest {
     action: String,
@@ -173,7 +173,7 @@ fn conflict_action_err(e: anyhow::Error) -> Response {
 
 /// `POST /api/conflicts/{id}/resolve`（M86 A3）：人工裁决终态。owner 门
 /// （读行 → 普通用户 × 他人行 → 403；无行 → 404）→ body 值域（action/
-/// keep 非 Enum 值 → 400）→ 门面 [`lingtai_core::Lingtai::resolve_conflict`]
+/// keep 非 Enum 值 → 400）→ 门面 [`lingtai_memory::Lingtai::resolve_conflict`]
 /// （形态对合 400 + 状态机 409 + 事务迁移 + 索引同步 + 审计事件）。
 /// actor 沿 M80 口径：有身份 `human:<user>`，无鉴权回落
 /// `x-lingtai-actor` 头 / `human:anonymous`（[`user_mgmt_actor`]）。

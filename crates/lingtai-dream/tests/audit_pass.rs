@@ -10,14 +10,14 @@
 
 use std::sync::Arc;
 
-use lingtai_core::EVENT_CONFLICT_OPENED;
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{
-    ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory, NewTranscript,
-};
 use lingtai_dream::audit_pass::AUDIT_SYSTEM_PROMPT;
 use lingtai_dream::{AuditReport, audit_pass};
+use lingtai_llm::{ChatCfg, ChatClient};
+use lingtai_memory::Lingtai;
+use lingtai_memory::events::EVENT_CONFLICT_OPENED;
+use lingtai_types::model::{
+    ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory, NewTranscript,
+};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -56,7 +56,7 @@ fn dead_chat() -> ChatClient {
         .unwrap()
 }
 
-async fn upsert_transcript(lt: &Lingtai, content: &str) -> lingtai_core::model::TranscriptRecord {
+async fn upsert_transcript(lt: &Lingtai, content: &str) -> lingtai_types::model::TranscriptRecord {
     lt.store
         .upsert_transcript_tristate_timed(
             &NewTranscript {
@@ -80,8 +80,8 @@ async fn active_memory(
     lt: &Lingtai,
     title: &str,
     body: &str,
-    transcript: Option<&lingtai_core::model::TranscriptRecord>,
-) -> lingtai_core::model::Memory {
+    transcript: Option<&lingtai_types::model::TranscriptRecord>,
+) -> lingtai_types::model::Memory {
     let sources = transcript
         .map(|t| {
             let date = t.at.split('T').next().unwrap_or("");
@@ -801,8 +801,8 @@ async fn long_transcript_truncated_to_24k_chars_in_request() {
 
 // ---- 新格式内容寻址指针的哈希门控对照 ----
 
-use lingtai_core::model::TranscriptRecord;
 use lingtai_dream::encode::content_hash16;
+use lingtai_types::model::TranscriptRecord;
 
 /// 指定会话的 transcript 落库（既有 helper 固定 s-1，此处参数化以免互踩）。
 async fn upsert_session_transcript(
@@ -837,7 +837,7 @@ async fn new_format_memory(
     machine: &str,
     session_id: &str,
     hash16: &str,
-) -> lingtai_core::model::Memory {
+) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:default".into(),
@@ -1068,7 +1068,7 @@ async fn new_format_memory_in_scope(
     machine: &str,
     session_id: &str,
     hash16: &str,
-) -> lingtai_core::model::Memory {
+) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: scope.into(),

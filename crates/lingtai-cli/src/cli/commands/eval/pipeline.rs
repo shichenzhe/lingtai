@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow, bail};
-use lingtai_core::timeannot::TranscriptRender;
-use lingtai_core::tpointer::content_pointer_of;
 use lingtai_ingest::extract::{IngestStats, RawMsg, segment_with_indices};
 use lingtai_mcp::{MemoryDto, RestBackend};
+use lingtai_search::timeannot::TranscriptRender;
+use lingtai_types::pointer::content_pointer_of;
 
 use super::Dataset;
 
@@ -351,7 +351,7 @@ async fn post_transcript_segment(
         .base
         .join("/api/transcripts")
         .context("join /api/transcripts")?;
-    let resp = lingtai_core::http::lingtai_client()
+    let resp = lingtai_llm::http::lingtai_client()
         .build()
         .unwrap()
         .post(url)

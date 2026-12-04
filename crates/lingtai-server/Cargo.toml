@@ -9,7 +9,9 @@ license.workspace = true
 axum.workspace = true
 tokio.workspace = true
 rmcp.workspace = true
-lingtai-core.workspace = true
+# 批 13b T4（D-1 甲）：`Lingtai` 门面本体迁 lingtai-memory::facade——
+# 三持有面（storage/AppState/auth 壳）引用换径
+lingtai-memory.workspace = true
 lingtai-dream.workspace = true
 lingtai-ingest.workspace = true
 lingtai-mcp.workspace = true
@@ -19,6 +21,13 @@ lingtai-identity.workspace = true
 # auth 适配壳：AuthIdentities/ScopeGuard 门面构造自 Lingtai 门面槽位
 # 派生 Store 窄视图（批 5-8 服务同款句柄形态）
 lingtai-store.workspace = true
+lingtai-types.workspace = true
+# 批 13b T6：shim 清退切 canonical——ChatClient 配置面经 llm
+lingtai-llm.workspace = true
+# 批 13b T6：shim 清退切 canonical——vector/timeannot/index/SearchTuning 面
+lingtai-search.workspace = true
+# 批 13b T6：shim 清退切 canonical——GraphBackend/graph_hits_anchor 面
+lingtai-graph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

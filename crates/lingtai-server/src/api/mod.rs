@@ -76,11 +76,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lingtai_core::Lingtai;
-use lingtai_core::backend::{Role, ScopeView};
-use lingtai_core::graph::SubGraph;
-use lingtai_core::model::{CoreError, Memory};
+use lingtai_graph::SubGraph;
 use lingtai_mcp::MemoryDto;
+use lingtai_memory::Lingtai;
+use lingtai_store::backend::{Role, ScopeView};
+use lingtai_types::model::{CoreError, Memory};
 
 use crate::AppState;
 use crate::auth::{AuthContext, ScopeGuard};
@@ -319,7 +319,7 @@ pub(crate) fn error_response(e: anyhow::Error) -> Response {
         Some(CoreError::NotFound(m)) => (StatusCode::NOT_FOUND, m.clone()),
         // 状态机拒绝（archived 守卫，T-C4）：store 层原子判负的过期/非法写
         Some(CoreError::IllegalTransition(m)) => (StatusCode::UNPROCESSABLE_ENTITY, m.clone()),
-        _ if lingtai_core::index::is_query_syntax_error(&e) => {
+        _ if lingtai_search::index::is_query_syntax_error(&e) => {
             (StatusCode::BAD_REQUEST, format!("invalid query: {e}"))
         }
         _ => {
@@ -443,7 +443,7 @@ const DREAM_EVENT_KINDS: [&str; 5] = [
 /// `dream` 固定五级序（级名 = kind 前缀剥离）；`tail` 为
 /// `(id, kind, actor, at)` 最新在前（UI 侧不渲染 id）。
 pub(crate) struct StatsView {
-    pub counts: lingtai_core::backend::StatsCounts,
+    pub counts: lingtai_store::backend::StatsCounts,
     pub dream: Vec<(&'static str, Option<serde_json::Value>)>,
     pub tail: Vec<(String, String, String, String)>,
 }
@@ -496,12 +496,12 @@ pub(crate) async fn audit_user_event_payload(
     actor: &str,
     payload: serde_json::Value,
 ) {
-    let e = lingtai_core::model::NewEvent {
+    let e = lingtai_types::model::NewEvent {
         kind: kind.to_string(),
         actor: actor.to_string(),
         payload,
     };
-    if let Err(err) = lingtai_core::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+    if let Err(err) = lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
         tracing::warn!(kind, error = %err, "用户审计事件落库失败（主操作已提交）");
     }
 }

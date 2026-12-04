@@ -352,7 +352,7 @@ pub fn execute(args: PullArgs) -> anyhow::Result<()> {
     let root = cache_root(out, &c)?;
     let base = reqwest::Url::parse(&c.server_url)
         .with_context(|| format!("invalid server_url {:?}", c.server_url))?;
-    let client = lingtai_core::http::lingtai_client()
+    let client = lingtai_llm::http::lingtai_client()
         .timeout(crate::cli::commands::watch::HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
@@ -378,8 +378,8 @@ pub fn execute(args: PullArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    use lingtai_core::Lingtai;
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
+    use lingtai_memory::Lingtai;
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -692,7 +692,7 @@ mod tests {
     }
 
     async fn seed(lt: &Lingtai, type_: MemoryType, scope: &str, id_tag: &str) {
-        // body ≥10 chars：lingtai-core 对 semantic 校验最小长度（brief 夹具
+        // body ≥10 chars：lingtai-types 对 semantic 校验最小长度（brief 夹具
         // "b-{id_tag}" 仅 3 字符会被服务端拒收——断言不变，夹具补足）
         lt.add(NewMemory {
             type_,
@@ -745,7 +745,7 @@ mod tests {
         let root = tmp_root("refresh");
         let m = meta();
         let n = refresh_shared_cache(
-            &lingtai_core::http::lingtai_client().build().unwrap(),
+            &lingtai_llm::http::lingtai_client().build().unwrap(),
             &base,
             &root,
             &m,
@@ -769,7 +769,7 @@ mod tests {
         let root = tmp_root("fail");
         let m = meta();
         refresh_shared_cache(
-            &lingtai_core::http::lingtai_client().build().unwrap(),
+            &lingtai_llm::http::lingtai_client().build().unwrap(),
             &base,
             &root,
             &m,
@@ -780,7 +780,7 @@ mod tests {
         let dead = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
         assert!(
             refresh_shared_cache(
-                &lingtai_core::http::lingtai_client().build().unwrap(),
+                &lingtai_llm::http::lingtai_client().build().unwrap(),
                 &dead,
                 &root,
                 &m
@@ -803,7 +803,7 @@ mod tests {
         let gone = seed_ret_id(&lt, MemoryType::Semantic, "team:eng", "gone").await;
         let root = tmp_root("e2e");
         let m = meta();
-        let client = lingtai_core::http::lingtai_client().build().unwrap();
+        let client = lingtai_llm::http::lingtai_client().build().unwrap();
 
         let n = refresh_shared_cache(&client, &base, &root, &m)
             .await
@@ -864,7 +864,7 @@ mod tests {
         };
         let handle = tokio::spawn(async move {
             run_daemon_with(
-                lingtai_core::http::lingtai_client().build().unwrap(),
+                lingtai_llm::http::lingtai_client().build().unwrap(),
                 base,
                 &dir_buf,
                 "personal:hjx",

@@ -12,9 +12,9 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::EVENT_MEMORY_FEEDBACK;
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
+use lingtai_memory::events::EVENT_MEMORY_FEEDBACK;
 use lingtai_server::{AppState, build_router};
 use tower::ServiceExt;
 
@@ -102,7 +102,7 @@ async fn fb(app: &axum::Router, memory_id: &str, signal: &str, query: Option<&st
 }
 
 /// 该 kind 的全部事件行（at DESC, id ASC）。
-async fn feedback_events(lt: &Lingtai) -> Vec<lingtai_core::backend::Event> {
+async fn feedback_events(lt: &Lingtai) -> Vec<lingtai_store::backend::Event> {
     lt.store
         .list_events_by_kind(EVENT_MEMORY_FEEDBACK, 10_000)
         .await

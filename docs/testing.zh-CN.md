@@ -371,7 +371,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
   - v18 别名面双后端——探针丢表自愈；`UNIQUE(scope, alias)` 库级兜底（当年的升级无感臂——手工构造 v17 形态库版本推进升级——已随 2026-12-02 迁移截断与批 3 SQLite 两段式折叠退役：中间版本库现被拒绝，仅新库基线与现役自愈两态可达）；
   - store 三方法等价矩阵——同目标重链幂等 no-op / 异目标链 → Invalid / 别名撞任何既有 canonical 名 → Invalid / resolve + list 的 names 过滤与全量两形态；
   - `lingtai-dream` entity pass 三级判同族——别名精确命中复用 canonical id 不新建行；LLM same 落别名且 canonical 名不变 + 事件 additive 计数键 + 判同输入恒脱敏；distinct 否决 → 新建 + `ea:` memo 经水位回拨重扫零 LLM 调用实证；判同失败计数跳过且水位照常推进；
-  - `lingtai-core` 查询侧解析族——别名命中解析进种子且 `graph_hits` wire 不变；MIN_MATCH_CHARS 长度门对别名与 canonical 名用同一规则；别名拉取失败 **fail-open**（只丢扩展候选，不丢搜索主路）。
+  - `lingtai-graph` 查询侧解析族——别名命中解析进种子且 `graph_hits` wire 不变；MIN_MATCH_CHARS 长度门对别名与 canonical 名用同一规则；别名拉取失败 **fail-open**（只丢扩展候选，不丢搜索主路）。
 
 其后里程碑的代表族（概要粒度；断言细节见 SDD 账本）：
 

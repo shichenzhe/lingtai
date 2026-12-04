@@ -8,8 +8,22 @@ license.workspace = true
 [dependencies]
 lingtai-types.workspace = true
 lingtai-store.workspace = true
+# 批 13b T4（D-1 甲）：Lingtai 门面迁入所需三直接依赖（闭包无环——
+# search/graph/llm 均不依赖 memory）
+lingtai-search.workspace = true
+lingtai-graph.workspace = true
+lingtai-llm.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# tests/hybrid.rs 的 #[tokio::test] 宏面（workspace tokio=full 含 macros/rt）
+tokio.workspace = true
+# 门面行为测试的 query-rewrite / embedder mock 组需要
+wiremock = "0.6"
+# tests/hybrid.rs 直读 sqlite 库文件（只读 vec 行观测）
+rusqlite.workspace = true

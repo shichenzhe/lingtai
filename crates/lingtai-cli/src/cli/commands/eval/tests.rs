@@ -2,7 +2,7 @@ use super::*;
 
 use std::time::Duration;
 
-use lingtai_core::timeannot::TranscriptRender;
+use lingtai_search::timeannot::TranscriptRender;
 
 use super::dataset::{LEX_TOPICS, PARA_TEMPLATES, split_sizes};
 use super::pipeline::{parse_eval_ts, pipeline_turn_ts};
@@ -1932,14 +1932,14 @@ fn qa_chat_opts(
     bootstrap: bool,
     per_query: bool,
 ) -> QaChat {
-    let cfg = lingtai_core::llm::ChatCfg {
+    let cfg = lingtai_llm::ChatCfg {
         base_url: server.uri(),
         model: "mock-judge-model".to_string(),
         api_key: None,
         enable_thinking: None,
     };
     QaChat {
-        client: lingtai_core::llm::ChatClient::new(&cfg).unwrap(),
+        client: lingtai_llm::ChatClient::new(&cfg).unwrap(),
         judge_model: cfg.model.clone(),
         context_date,
         bootstrap_context: bootstrap,

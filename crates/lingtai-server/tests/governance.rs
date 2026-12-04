@@ -21,12 +21,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::header;
-use lingtai_core::Lingtai;
-use lingtai_core::model::MemoryStatus;
 use lingtai_mcp::{DirectBackend, MemServer, MemoryAddRequest};
+use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::governance::{GovernanceCfg, GovernanceGate};
 use lingtai_server::{AppState, build_router, build_router_with_identities};
+use lingtai_types::model::MemoryStatus;
 use tower::ServiceExt;
 
 /// 指定门禁的测试态（`patterns = &[]` 即缺省空门 = 现状）。
@@ -177,8 +177,8 @@ async fn upsert_update_branch_not_gated() {
     // 播种一条 active 既有条目（绕过门：空门时期写入，或直接门面直种）
     let seeded = state
         .lt
-        .add(lingtai_core::model::NewMemory {
-            type_: lingtai_core::model::MemoryType::Episodic,
+        .add(lingtai_types::model::NewMemory {
+            type_: lingtai_types::model::MemoryType::Episodic,
             scope: "team:eng".into(),
             title: None,
             body: "旧正文内容。".into(),
@@ -303,8 +303,8 @@ async fn patch_not_gated() {
 
     let seeded = state
         .lt
-        .add(lingtai_core::model::NewMemory {
-            type_: lingtai_core::model::MemoryType::Semantic,
+        .add(lingtai_types::model::NewMemory {
+            type_: lingtai_types::model::MemoryType::Semantic,
             scope: "team:eng".into(),
             title: Some("待编辑条目".into()),
             body: "PATCH 前的正文内容，超过十个字符。".into(),

@@ -7,12 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
-use lingtai_core::vector::Embedder;
 use lingtai_dream::link::link_memo_key;
 use lingtai_dream::link_pass;
+use lingtai_llm::{ChatCfg, ChatClient, EmbedCfg};
+use lingtai_memory::Lingtai;
+use lingtai_search::vector::Embedder;
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -91,7 +91,7 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
 }
 
 /// 边集读取（hop=1，含种子边）。
-async fn edges_of(lt: &Lingtai, ids: &[String]) -> Vec<lingtai_core::backend::Edge> {
+async fn edges_of(lt: &Lingtai, ids: &[String]) -> Vec<lingtai_store::backend::Edge> {
     lt.store.edges_for(ids, 1).await.unwrap()
 }
 
@@ -112,7 +112,7 @@ fn dream_link_payloads(data_dir: &Path) -> Vec<serde_json::Value> {
 }
 
 /// 边端点无序对（canonical 序断言用）。
-fn pair_of(e: &lingtai_core::backend::Edge) -> (String, String) {
+fn pair_of(e: &lingtai_store::backend::Edge) -> (String, String) {
     (e.src_id.clone(), e.dst_id.clone())
 }
 

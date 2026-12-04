@@ -1,10 +1,10 @@
 use super::*;
-use lingtai_core::Lingtai;
-use lingtai_core::llm::ChatCfg;
-use lingtai_core::llm::EmbedCfg;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_identity::ldap::validate_ldap;
+use lingtai_llm::ChatCfg;
+use lingtai_llm::EmbedCfg;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use std::sync::Arc;
 
 use crate::auth;
@@ -156,8 +156,8 @@ fn config_postgres_bm25_backend_values() {
     assert_eq!(cfg.storage.postgres.bm25_backend, "tantivy");
     // 归一面：Bm25Backend::parse（工厂消费的同一收口）
     assert_eq!(
-        lingtai_core::pg::Bm25Backend::parse(&cfg.storage.postgres.bm25_backend).unwrap(),
-        lingtai_core::pg::Bm25Backend::Tantivy
+        lingtai_store::pg::Bm25Backend::parse(&cfg.storage.postgres.bm25_backend).unwrap(),
+        lingtai_store::pg::Bm25Backend::Tantivy
     );
 }
 
@@ -269,7 +269,7 @@ fn validate_cluster_role_rejects_api_tantivy() {
              [storage.postgres]\ndsn = \"postgresql://x/y\"\nbm25_backend = \"tantivy\"\n",
     )
     .unwrap();
-    let bm25 = lingtai_core::pg::Bm25Backend::parse("tantivy").unwrap();
+    let bm25 = lingtai_store::pg::Bm25Backend::parse("tantivy").unwrap();
     let err = validate_cluster_role(&cfg, Some(bm25)).unwrap_err();
     assert!(
         err.to_string().contains("pg_search"),
@@ -331,7 +331,7 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
     // 缺省 tei：段内不写 format 键 = 现状形态
     let cfg = parse_cfg("[llm.reranker]\nbase_url = \"http://127.0.0.1:8080\"\n");
     let rr = cfg.llm.reranker.unwrap();
-    assert_eq!(rr.format, lingtai_core::vector::RerankFormat::Tei);
+    assert_eq!(rr.format, lingtai_search::vector::RerankFormat::Tei);
     assert_eq!(rr.model, None);
     // 显式两值 + model 透传键
     let cfg = parse_cfg(
@@ -339,12 +339,12 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
              model = \"bge-reranker-v2-m3\"\n",
     );
     let rr = cfg.llm.reranker.unwrap();
-    assert_eq!(rr.format, lingtai_core::vector::RerankFormat::Cohere);
+    assert_eq!(rr.format, lingtai_search::vector::RerankFormat::Cohere);
     assert_eq!(rr.model.as_deref(), Some("bge-reranker-v2-m3"));
     let cfg = parse_cfg("[llm.reranker]\nbase_url = \"http://x:1\"\nformat = \"tei\"\n");
     assert_eq!(
         cfg.llm.reranker.unwrap().format,
-        lingtai_core::vector::RerankFormat::Tei
+        lingtai_search::vector::RerankFormat::Tei
     );
     // 未知值：解析层直接拒绝（启动报错信息列出合法值）
     let err = toml::from_str::<ServeConfig>(
@@ -427,9 +427,9 @@ async fn factory_postgres_unknown_graph_backend_errors_clearly() {
 /// AGE 主路径 open 链冒烟（M23）：AGE DSN 真容器（15436 三库矩阵）（`LINGTAI_TEST_AGE_DSN`
 /// skip-if-missing 门）——graph_backend="age" 时 open 成功 = 扩展预检
 /// + 专用池 + 图就位 + 钩子注入 + 启动 rebuild 全链过；门面邻域查询
-/// 可用（空库空集）。**注意**：该容器测试库由 lingtai-core graph_tests
-/// 串行锁管理——本用例只读（无写入无 truncate），与 core 用例并发
-/// 只读安全；AGE 容器业务表清理由 core 夹具自理。
+/// 可用（空库空集）。**注意**：该容器测试库由 lingtai-graph 的
+/// graph_hits 测试串行锁管理——本用例只读（无写入无 truncate），
+/// 并发只读安全；AGE 容器业务表清理由其夹具自理。
 #[tokio::test]
 async fn factory_postgres_age_backend_opens_end_to_end() {
     let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
@@ -448,7 +448,7 @@ async fn factory_postgres_age_backend_opens_end_to_end() {
     // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
     // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
     // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
-    // 判定逻辑由 lingtai-core 的注入回调用例回归。本用例尾部虽
+    // 判定逻辑由 lingtai-memory pg_facade 用例的注入回调回归。本用例尾部虽
     // 无 DROP，保守同款（探活任务钉守卫连接至进程存续）。
     cfg.storage.postgres.guard_probe_secs = 0;
     let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
@@ -949,7 +949,7 @@ fn search_cfg_query_rewrite_default_off_parses() {
 /// （降级铁则：检索照常返回，rewritten_query 恒 None）。
 #[tokio::test]
 async fn wire_query_rewriter_double_gate_matrix() {
-    use lingtai_core::index::MemFilter;
+    use lingtai_search::index::MemFilter;
     use wiremock::matchers::method;
     use wiremock::{Mock, ResponseTemplate};
 
@@ -1524,7 +1524,7 @@ async fn factory_sqlite_default_opens_and_wires_dims() {
         .knn(
             &[0.1, 0.2, 0.3],
             1,
-            &lingtai_core::backend::KnnFilter::visible(),
+            &lingtai_store::backend::KnnFilter::visible(),
         )
         .await
         .unwrap_err();
@@ -1540,7 +1540,7 @@ async fn factory_sqlite_default_opens_and_wires_dims() {
 }
 
 /// PG 工厂集成（挂 LINGTAI_TEST_PG_DSN，未设 skip-warn）：自建独立临时库
-/// ——lingtai-core 的 PG 用例共享 lingtai_test 且以**进程内**锁串行，
+/// ——lingtai-memory 的 PG 用例共享 lingtai_test 且以**进程内**锁串行，
 /// 跨 crate 测试进程无法共享该锁，独立库杜绝互踩。M16：该容器
 ///（pgvector:pg16，无 pg_search）显式 `bm25_backend = "tantivy"`
 /// 逃生舱（= M16 前现状；pg_search 主路径工厂由 pg.rs 的
@@ -1577,7 +1577,7 @@ async fn factory_pg_backend_integration_env_gated() {
     // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
     // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
     // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
-    // 判定逻辑由 lingtai-core 的注入回调用例回归。本用例末尾即
+    // 判定逻辑由 lingtai-memory pg_facade 用例的注入回调回归。本用例末尾即
     // DROP DATABASE WITH (FORCE) 掐断守卫——正是该形态，必须置 0。
     cfg.storage.postgres.guard_probe_secs = 0;
     cfg.llm.embedding = Some(EmbedCfg {
@@ -1639,7 +1639,7 @@ async fn factory_pg_backend_integration_env_gated() {
         .knn(
             &[0.1, 0.2, 0.3],
             1,
-            &lingtai_core::backend::KnnFilter::visible(),
+            &lingtai_store::backend::KnnFilter::visible(),
         )
         .await
         .unwrap_err();

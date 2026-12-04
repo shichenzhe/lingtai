@@ -54,14 +54,14 @@ fn ui_root() -> Vec<(String, String)> {
     vec![("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}"))]
 }
 
-fn nm(body: &str, scope: &str) -> lingtai_core::model::NewMemory {
-    lingtai_core::model::NewMemory {
-        type_: lingtai_core::model::MemoryType::Semantic,
+fn nm(body: &str, scope: &str) -> lingtai_types::model::NewMemory {
+    lingtai_types::model::NewMemory {
+        type_: lingtai_types::model::MemoryType::Semantic,
         scope: scope.into(),
         title: Some("UI 导出验证条".into()),
         body: body.into(),
         confidence: 0.9,
-        status: lingtai_core::model::MemoryStatus::Active,
+        status: lingtai_types::model::MemoryStatus::Active,
         tags: vec![],
         sources: vec![],
         expires_at: None,
@@ -70,7 +70,7 @@ fn nm(body: &str, scope: &str) -> lingtai_core::model::NewMemory {
     }
 }
 
-async fn seed_memories(lt: &lingtai_core::Lingtai) {
+async fn seed_memories(lt: &lingtai_memory::Lingtai) {
     lt.add(nm("alice 的导出内容样例足够长", "personal:alice"))
         .await
         .unwrap();
@@ -79,11 +79,11 @@ async fn seed_memories(lt: &lingtai_core::Lingtai) {
         .unwrap();
 }
 
-async fn seed_transcript(lt: &lingtai_core::Lingtai) {
-    use lingtai_core::backend::StoreBackend;
+async fn seed_transcript(lt: &lingtai_memory::Lingtai) {
+    use lingtai_store::backend::StoreBackend;
     StoreBackend::upsert_transcript_tristate_timed(
         lt.store.as_ref(),
-        &lingtai_core::model::NewTranscript {
+        &lingtai_types::model::NewTranscript {
             owner: "alice".into(),
             machine: "m1".into(),
             project: "demo".into(),

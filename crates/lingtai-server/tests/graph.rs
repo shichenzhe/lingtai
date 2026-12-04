@@ -14,7 +14,7 @@
 //! 挂 RelationalGraph）：测试项⑦的等价口径——R-M23-7 三环境
 //! （sqlite / PG+relational / PG+age）中 serve 侧形态即此；PG/AGE 两路
 //! 的后端等价由 core T2 双容器用例锁定，handler 经
-//! [`lingtai_core::Lingtai::graph_neighborhood`] 门面与图后端解耦。
+//! [`lingtai_memory::Lingtai::graph_neighborhood`] 门面与图后端解耦。
 
 mod common;
 
@@ -27,11 +27,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
-use lingtai_core::Lingtai;
-use lingtai_core::backend::NewEdge;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
+use lingtai_store::backend::NewEdge;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
 /// 测试④多用户 router 的 bootstrap 超管 token（common 夹具入参）。

@@ -5,11 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewTranscript};
 use lingtai_dream::encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT};
 use lingtai_dream::{EncodeReport, encode_pass};
+use lingtai_llm::{ChatCfg, ChatClient};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewTranscript};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -82,7 +82,7 @@ async fn upsert(
     lt: &Lingtai,
     session: &str,
     content: &str,
-) -> lingtai_core::model::TranscriptRecord {
+) -> lingtai_types::model::TranscriptRecord {
     lt.store
         .upsert_transcript_tristate_timed(
             &NewTranscript {
@@ -791,8 +791,8 @@ async fn long_content_truncated_to_24k_chars_in_request() {
 
 // ---- M2-9：encode_pass 每条 add 后 spawn 嵌入（批处理不串行等嵌入） ----
 
-use lingtai_core::llm::EmbedCfg;
-use lingtai_core::vector::Embedder;
+use lingtai_llm::EmbedCfg;
+use lingtai_search::vector::Embedder;
 
 #[tokio::test]
 async fn encode_spawns_embedding_for_created_memories() {
@@ -1137,7 +1137,7 @@ async fn upsert_owner(
     owner: &str,
     session: &str,
     content: &str,
-) -> lingtai_core::model::TranscriptRecord {
+) -> lingtai_types::model::TranscriptRecord {
     lt.store
         .upsert_transcript_tristate_timed(
             &NewTranscript {
@@ -1843,7 +1843,10 @@ async fn encode_dream_output_auto_approved_event() {
     assert_eq!(mems.len(), 1, "自动批准：新条即 active");
 
     // 事件 kind 常量锁定（跨 task 契约：T3/T4/T5 复用同常量）
-    assert_eq!(lingtai_core::EVENT_MEMORIES_APPROVED, "memories.approved");
+    assert_eq!(
+        lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+        "memories.approved"
+    );
 
     // memories.approved 在场（观测面沿 dream.encode 断言同款：kind + actor）
     let events = lt.store.list_recent_events(5).await.unwrap();
@@ -1981,7 +1984,7 @@ async fn upsert_with_project(
     session: &str,
     project: &str,
     content: &str,
-) -> lingtai_core::model::TranscriptRecord {
+) -> lingtai_types::model::TranscriptRecord {
     lt.store
         .upsert_transcript_tristate_timed(
             &NewTranscript {
@@ -2302,8 +2305,8 @@ async fn embeddings_returning(vec: [f32; 2]) -> MockServer {
     server
 }
 
-fn embedder_for(base: &str) -> lingtai_core::vector::Embedder {
-    lingtai_core::vector::Embedder::new(&lingtai_core::llm::EmbedCfg {
+fn embedder_for(base: &str) -> lingtai_search::vector::Embedder {
+    lingtai_search::vector::Embedder::new(&lingtai_llm::EmbedCfg {
         base_url: base.to_string(),
         model: "test-embed-model".to_string(),
         api_key: None,
@@ -2333,8 +2336,8 @@ fn version_reasons(data_dir: &std::path::Path, memory_id: &str) -> Vec<String> {
 /// R-M44-E2：encode 产物落点漂移到三段子 scope（transcripts 行 project
 /// 列 "lingtai" 的目录名 fallback），cross_check 近邻检索按新条 scope
 /// 精确匹配——矛盾对象随迁同款三段 scope，保持"同 scope 近邻"语义。
-async fn preset_old(lt: &Lingtai, body: &str) -> lingtai_core::model::Memory {
-    lt.add(lingtai_core::model::NewMemory {
+async fn preset_old(lt: &Lingtai, body: &str) -> lingtai_types::model::Memory {
+    lt.add(lingtai_types::model::NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:default:lingtai".into(),
         title: Some("选型 pnpm".into()),

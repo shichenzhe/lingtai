@@ -58,14 +58,14 @@
 
 use std::sync::Arc;
 
+use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
-use lingtai_core::redact::redact_text;
+use lingtai_llm::ChatClient;
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewEvent, NewMemory, TranscriptRecord};
 
-use lingtai_core::EVENT_MEMORIES_APPROVED;
-use lingtai_core::backend::normalize_trigger_at;
+use lingtai_memory::events::EVENT_MEMORIES_APPROVED;
+use lingtai_store::backend::normalize_trigger_at;
 
 use crate::common::{is_unreachable, scope_of_owner, strip_code_fence};
 
@@ -153,11 +153,11 @@ pub fn encode_session_key(owner: &str, machine: &str, session_id: &str) -> Strin
 /// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
 /// 跨编译版本稳定）。
 ///
-/// M31（spec §A4）起本体挪位 [`lingtai_core::tpointer::content_hash16`]
+/// M31（spec §A4）起本体挪位 [`lingtai_types::pointer::content_hash16`]
 /// （serve/mcp 读端点共用，实现逐字不动；单测随迁 core 侧）——此处
 /// re-export 保持 `lingtai_dream::encode::content_hash16` 路径兼容
 /// （本文件判重键与 dream 集成测试照旧引用，最小改动形态）。
-pub use lingtai_core::tpointer::content_hash16;
+pub use lingtai_types::pointer::content_hash16;
 
 /// 单条 transcript 送 LLM 前的 content 截断上限（chars，按字符边界）。
 const MAX_CONTENT_CHARS: usize = 24_000;

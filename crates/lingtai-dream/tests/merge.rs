@@ -12,12 +12,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::MergeReport;
 use lingtai_dream::merge::MERGE_SYSTEM_PROMPT;
 use lingtai_dream::merge_pass;
+use lingtai_llm::{ChatCfg, ChatClient};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

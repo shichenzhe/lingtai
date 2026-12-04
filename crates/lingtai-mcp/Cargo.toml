@@ -15,11 +15,23 @@ rmcp.workspace = true
 # （rmcp/axum 同源，Cargo.lock 既有 1.5.0），非新第三方。
 http = "1"
 thiserror.workspace = true
-lingtai-core.workspace = true
+# 批 13b T4（D-1 甲）：DirectBackend `pub lt` 槽持有 `Arc<Lingtai>`——
+# 门面本体迁 lingtai-memory::facade
+lingtai-memory.workspace = true
+# 批 13b T1：http::lingtai_client 自 core 迁 lingtai-llm（rest.rs 网关
+# 客户端构建点换径）
+lingtai-llm.workspace = true
 # MemIdentity 类型本体在 lingtai-identity（身份域归位），本 crate
 # re-export 保 lingtai_mcp::MemIdentity 引用面零改（mcp 可依赖非
 # server 基础 crate——红线方向 identity 不依赖 mcp 的反向解法）
 lingtai-identity.workspace = true
+# 批 13b T6：shim 清退切 canonical——StoreBackend 契约/tpointer_store 面
+lingtai-store.workspace = true
+lingtai-types.workspace = true
+# 批 13b T6：shim 清退切 canonical——vector/timeannot/index/SearchTuning 面
+lingtai-search.workspace = true
+# 批 13b T6：shim 清退切 canonical——GraphHit/graph_hits_anchor DTO 面
+lingtai-graph.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 schemars.workspace = true

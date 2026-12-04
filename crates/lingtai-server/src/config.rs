@@ -1,9 +1,9 @@
 //! serve 配置面：TOML 反序列化结构体族（全部段可缺省，未知键/非法值
 //! 解析即拒——配置语义明确铁则）+ 启动校验；[`crate::run`] 启动消费。
 
-use lingtai_core::llm::{ChatCfg, EmbedCfg, RerankerCfg};
-use lingtai_core::timeannot::TranscriptRender;
 use lingtai_identity::ldap::LdapCfg;
+use lingtai_llm::{ChatCfg, EmbedCfg, RerankerCfg};
+use lingtai_search::timeannot::TranscriptRender;
 
 use crate::governance;
 use crate::oauth;
@@ -540,7 +540,7 @@ pub struct StorageCfg {
 /// `graph_backend` 键语义：**None = 未配置** → 回落 `[storage.postgres]
 /// graph_backend`（M23 键——既有 PG 部署零漂移）；**Some** → 覆盖之
 /// （解耦面的权威键，两键同设以本键为准——文档与错误文案同口径）。
-/// 取值域同 [`lingtai_core::graph::GraphBackendKind::parse`]：
+/// 取值域同 [`lingtai_graph::GraphBackendKind::parse`]：
 /// `"relational"` | `"age"`（仅 postgres 存储——同库同事务前提）|
 /// `"neo4j"`（任意存储；连接参数见 [`Neo4jCfg`]）。
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
@@ -577,7 +577,7 @@ pub struct PostgresCfg {
     /// PG，connect 预建扩展 + v9 索引）| `"tantivy"`（逃生舱：无法安装
     /// pg_search 的环境沿用本地 tantivy，行为 = M16 前现状，不探测扩展
     /// 不建索引）。未知取值启动报错（serve/cli 两入口同源经
-    /// [`lingtai_core::pg::Bm25Backend::parse`] 收口，不静默回退）。
+    /// [`lingtai_store::pg::Bm25Backend::parse`] 收口，不静默回退）。
     pub bm25_backend: String,
     /// 图谱查询面后端（M23，spec §12.19；M24 起为回落键——权威键是
     /// `[storage.graph] graph_backend`，见 [`GraphCfg`]）：`"relational"`
@@ -585,12 +585,12 @@ pub struct PostgresCfg {
     /// 镜像：扩展在场 + 显式开启，缺席启动明确报错不静默回落——
     /// R-M23-5）| `"neo4j"`（跨服务镜像，参数在
     /// `[storage.graph.neo4j]`）。未知取值启动报错（serve/cli 两入口
-    /// 同源经 [`lingtai_core::graph::GraphBackendKind::parse`] 收口）。
+    /// 同源经 [`lingtai_graph::GraphBackendKind::parse`] 收口）。
     /// SQLite 部署经 `[storage.graph]` 键选图后端（本键不消费）。
     pub graph_backend: String,
     /// 守卫连接 split-brain 探活周期秒（M25，spec §12.21）：缺省 30——
     /// serve 启动 spawn 周期任务，经守卫连接自身跑 advisory lock 持有
-    /// 自检（[`lingtai_core::pg::PgStore::spawn_guard_probe`]），探针
+    /// 自检（[`lingtai_store::pg::PgStore::spawn_guard_probe`]），探针
     /// 失败或锁不在 → `error!` + `exit(1)` fail-closed（宁可停服不可
     /// 双写）；成功静默零日志（可观察面不变——缺省开启为 M25 有意的
     /// 语义修订，README/design 由 Task 2 承接）。0 = 关闭逃生舱（回
@@ -632,7 +632,7 @@ pub struct BackupCfg {
 ///   文本无时间元数据即无从判时序新旧。
 ///
 /// 未知值由 serde 在配置解析层直接拒绝（`rename_all = "lowercase"`，沿
-/// [`lingtai_core::vector::RerankFormat`] format 键先例——配置语义明确，
+/// [`lingtai_search::vector::RerankFormat`] format 键先例——配置语义明确，
 /// 不自动探测）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -695,7 +695,7 @@ impl<'de> serde::de::Deserialize<'de> for PositiveF64 {
 /// inf 解析即拒，见 [`PositiveF64`]）；未给键槽位 = 1（identity）。缺省无
 /// 子表 = None = identity 全 1——检索行为逐字节零漂移（M12 教训：读数
 /// 出来前不动生产缺省，评测臂经 `LINGTAI_EVAL_EXTRA_TOML` 显式开）。
-/// 核心侧形态与加权语义见 [`lingtai_core::vector::TypeWeights`]。
+/// 核心侧形态与加权语义见 [`lingtai_search::vector::TypeWeights`]。
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypeWeightsCfg {
@@ -835,8 +835,8 @@ impl Default for SearchCfg {
 impl SearchCfg {
     /// 核心侧注入形态（负值钳 0——负 w_c 会把低置信排前，属配置错误，
     /// 按 0 关闭处理）。
-    pub fn weights(&self) -> lingtai_core::vector::SearchWeights {
-        lingtai_core::vector::SearchWeights {
+    pub fn weights(&self) -> lingtai_search::vector::SearchWeights {
+        lingtai_search::vector::SearchWeights {
             recency_weight: self.recency_weight.max(0.0),
             confidence_weight: self.confidence_weight.max(0.0),
             recency_tau_days: self.recency_tau_days.max(0.0),
@@ -885,11 +885,11 @@ impl SearchCfg {
     /// type 路由权重注入形态（M36，spec §A3）：None 或未给键槽位 → 1
     /// （identity）；值域已由解析面校验（正浮点），此处直接透传（缺省
     /// identity = 检索行为零漂移）。
-    pub fn type_weights(&self) -> lingtai_core::vector::TypeWeights {
+    pub fn type_weights(&self) -> lingtai_search::vector::TypeWeights {
         let Some(t) = &self.type_weights else {
-            return lingtai_core::vector::TypeWeights::default();
+            return lingtai_search::vector::TypeWeights::default();
         };
-        lingtai_core::vector::TypeWeights {
+        lingtai_search::vector::TypeWeights {
             episodic: t.episodic.map_or(1.0, |p| p.0),
             semantic: t.semantic.map_or(1.0, |p| p.0),
             procedural: t.procedural.map_or(1.0, |p| p.0),
@@ -1033,7 +1033,7 @@ impl Default for DreamCfg {
 impl DreamCfg {
     /// 实体图谱 hops 注入形态（M46；T3 查询面消费）：钳 `1..=2`——
     /// 0 → 1（配置错误收边到最小跳数）、>2 → 2（2 跳钳制是深链爆炸
-    /// 防线，T1 [`lingtai_core::backend::StoreBackend::relations_from_entities`]
+    /// 防线，T1 [`lingtai_store::backend::StoreBackend::relations_from_entities`]
     /// 的 `ensure_edge_hops` 同口径——此处预钳避免消费面各自为政）。
     pub fn entity_graph_hops(&self) -> u32 {
         self.entity_graph.hops.clamp(1, 2)
@@ -1089,9 +1089,9 @@ pub fn role_name(role: ServerRole) -> &'static str {
 ///    worker 单例本地索引 = 现行为合法。
 pub(crate) fn validate_cluster_role(
     cfg: &ServeConfig,
-    bm25: Option<lingtai_core::pg::Bm25Backend>,
+    bm25: Option<lingtai_store::pg::Bm25Backend>,
 ) -> anyhow::Result<()> {
-    use lingtai_core::pg::Bm25Backend;
+    use lingtai_store::pg::Bm25Backend;
     if cfg.server.role != ServerRole::All {
         anyhow::ensure!(
             cfg.storage.backend == "postgres",

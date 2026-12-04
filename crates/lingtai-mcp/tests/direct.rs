@@ -1,14 +1,14 @@
-//! DirectBackend 集成测试：真实 lingtai-core 往返（TDD Step 1，先于实现）。
+//! DirectBackend 集成测试：真实 Lingtai 门面往返（TDD Step 1，先于实现）。
 
 use std::path::Path;
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::model::{MemoryStatus, MemoryType, ProposalPatch};
 use lingtai_mcp::{
     DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, MemoryDto, SessionCaptureEvent,
     capture_event,
 };
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, ProposalPatch};
 use rmcp::ServiceExt;
 
 #[tokio::test]
@@ -142,10 +142,10 @@ fn count(data_dir: &Path, table: &str) -> i64 {
 
 // ---- M2-9：mem_save 后嵌入 + memory_search 切 hybrid（与 REST 同一行为） ----
 
-use lingtai_core::index::MemFilter;
-use lingtai_core::llm::EmbedCfg;
-use lingtai_core::model::{MemoryStatus as St, MemoryType as Ty, NewMemory};
-use lingtai_core::vector::Embedder;
+use lingtai_llm::EmbedCfg;
+use lingtai_search::index::MemFilter;
+use lingtai_search::vector::Embedder;
+use lingtai_types::model::{MemoryStatus as St, MemoryType as Ty, NewMemory};
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -304,7 +304,7 @@ async fn session_memory(
     lt: &Lingtai,
     machine: &str,
     session_id: &str,
-) -> lingtai_core::model::Memory {
+) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
@@ -433,7 +433,7 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
 
 // ---- M31（spec §A4-2/A4-3）：source_view 指针回溯（进程内 resolve_pointer） ----
 
-use lingtai_core::tpointer::content_hash16;
+use lingtai_types::pointer::content_hash16;
 
 /// owner="default" 名下落一行 transcript，返回该行（供两代指针构造）。
 async fn row_of(
@@ -441,7 +441,7 @@ async fn row_of(
     machine: &str,
     session: &str,
     content: &str,
-) -> lingtai_core::model::TranscriptRecord {
+) -> lingtai_types::model::TranscriptRecord {
     b.capture(transcript_event(machine, session, content))
         .await
         .unwrap();
@@ -766,7 +766,7 @@ async fn source_view_direct_returns_purged_placeholder() {
 // ---- M34（R-M34-1..4）：source_view 扩 lt:e: 簇指针（T2→T1 下钻） ----
 
 /// 一条 personal:default 的 active episodic 原件（升格簇成员形态）。
-async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_core::model::Memory {
+async fn original(lt: &Lingtai, body: &str, title: Option<&str>) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:default".into(),
@@ -992,13 +992,13 @@ async fn direct_source_view_mixed_kinds_return_both_entries() {
 /// ——direct 面回溯的「基础设施失败」= 底账读失败（无 HTTP 层），注入即
 /// 模拟 rest 面 5xx 的同类。
 struct TraceFail {
-    inner: Arc<dyn lingtai_core::backend::StoreBackend>,
+    inner: Arc<dyn lingtai_store::backend::StoreBackend>,
     poison_session: String,
     poison_memory_id: String,
 }
 
 #[async_trait::async_trait]
-impl lingtai_core::backend::StoreBackend for TraceFail {
+impl lingtai_store::backend::StoreBackend for TraceFail {
     // M64：webhooks 六法 + kv 删除口（trait 义务——纯转发，毒针面只
     // 覆盖 transcript/memory 读）
     async fn create_webhook(
@@ -1006,12 +1006,17 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         url: &str,
         secret: &str,
         kinds: &[String],
-    ) -> anyhow::Result<lingtai_core::backend::WebhookRecord> {
-        lingtai_core::backend::StoreBackend::create_webhook(self.inner.as_ref(), url, secret, kinds)
-            .await
+    ) -> anyhow::Result<lingtai_store::backend::WebhookRecord> {
+        lingtai_store::backend::StoreBackend::create_webhook(
+            self.inner.as_ref(),
+            url,
+            secret,
+            kinds,
+        )
+        .await
     }
-    async fn list_webhooks(&self) -> anyhow::Result<Vec<lingtai_core::backend::WebhookRecord>> {
-        lingtai_core::backend::StoreBackend::list_webhooks(self.inner.as_ref()).await
+    async fn list_webhooks(&self) -> anyhow::Result<Vec<lingtai_store::backend::WebhookRecord>> {
+        lingtai_store::backend::StoreBackend::list_webhooks(self.inner.as_ref()).await
     }
     async fn update_webhook(
         &self,
@@ -1019,8 +1024,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         url: Option<&str>,
         kinds: Option<&[String]>,
         enabled: Option<bool>,
-    ) -> anyhow::Result<Option<lingtai_core::backend::WebhookRecord>> {
-        lingtai_core::backend::StoreBackend::update_webhook(
+    ) -> anyhow::Result<Option<lingtai_store::backend::WebhookRecord>> {
+        lingtai_store::backend::StoreBackend::update_webhook(
             self.inner.as_ref(),
             id,
             url,
@@ -1030,10 +1035,10 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn delete_webhook(&self, id: &str) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::delete_webhook(self.inner.as_ref(), id).await
+        lingtai_store::backend::StoreBackend::delete_webhook(self.inner.as_ref(), id).await
     }
     async fn set_webhook_cursor(&self, id: &str, last_delivered_id: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_webhook_cursor(
+        lingtai_store::backend::StoreBackend::set_webhook_cursor(
             self.inner.as_ref(),
             id,
             last_delivered_id,
@@ -1044,16 +1049,20 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         after_id: &str,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
-        lingtai_core::backend::StoreBackend::list_events_since(self.inner.as_ref(), after_id, limit)
-            .await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Event>> {
+        lingtai_store::backend::StoreBackend::list_events_since(
+            self.inner.as_ref(),
+            after_id,
+            limit,
+        )
+        .await
     }
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
+        lingtai_store::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
     }
     // M93 T10（trait 义务——纯转发，毒针面只覆盖 transcript/memory 读）
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
-        lingtai_core::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix)
+        lingtai_store::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix)
             .await
     }
     // M93 T10（trait 义务——纯转发）
@@ -1064,7 +1073,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         session_ids: &[String],
         now_rfc3339: &str,
     ) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::tombstone_transcript_sessions(
+        lingtai_store::backend::StoreBackend::tombstone_transcript_sessions(
             self.inner.as_ref(),
             owner,
             machine,
@@ -1075,40 +1084,40 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn add_memory(
         &self,
-        m: &lingtai_core::model::NewMemory,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::add_memory(self.inner.as_ref(), m).await
+        m: &lingtai_types::model::NewMemory,
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::add_memory(self.inner.as_ref(), m).await
     }
-    async fn get_memory(&self, id: &str) -> anyhow::Result<Option<lingtai_core::model::Memory>> {
+    async fn get_memory(&self, id: &str) -> anyhow::Result<Option<lingtai_types::model::Memory>> {
         if id == self.poison_memory_id {
             // 两层链（真实 sqlite 失败的形态——rusqlite 根因在链尾）：
             // entry 消息必须完整透传因果链（M41 T1 评审 Med）
             return Err(anyhow::anyhow!("injected read failure (poison memory row)")
                 .context("sqlite read memories"));
         }
-        lingtai_core::backend::StoreBackend::get_memory(self.inner.as_ref(), id).await
+        lingtai_store::backend::StoreBackend::get_memory(self.inner.as_ref(), id).await
     }
     async fn get_memory_quiet(
         &self,
         id: &str,
-    ) -> anyhow::Result<Option<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
+    ) -> anyhow::Result<Option<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::get_memory_quiet(self.inner.as_ref(), id).await
     }
     // M57 as-of 历史读（trait 义务——纯转发，毒针面只覆盖读路径）
     async fn get_memory_as_of(
         &self,
         id: &str,
         at: &str,
-    ) -> anyhow::Result<Option<(lingtai_core::model::Memory, Option<i64>)>> {
-        lingtai_core::backend::StoreBackend::get_memory_as_of(self.inner.as_ref(), id, at).await
+    ) -> anyhow::Result<Option<(lingtai_types::model::Memory, Option<i64>)>> {
+        lingtai_store::backend::StoreBackend::get_memory_as_of(self.inner.as_ref(), id, at).await
     }
     // M51 提案三方法（trait 义务——纯转发，毒针面只覆盖读路径）
     async fn propose_memory_edit(
         &self,
         target_id: &str,
-        patch: &lingtai_core::model::ProposalPatch,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::propose_memory_edit(
+        patch: &lingtai_types::model::ProposalPatch,
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::propose_memory_edit(
             self.inner.as_ref(),
             target_id,
             patch,
@@ -1119,8 +1128,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         target_id: &str,
         reason: &str,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::propose_memory_deprecation(
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::propose_memory_deprecation(
             self.inner.as_ref(),
             target_id,
             reason,
@@ -1132,8 +1141,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         proposal_id: &str,
         actor: &str,
         reason: &str,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::apply_memory_proposal(
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::apply_memory_proposal(
             self.inner.as_ref(),
             proposal_id,
             actor,
@@ -1142,16 +1151,16 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn touch_accessed(&self, ids: &[String]) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::touch_accessed(self.inner.as_ref(), ids).await
+        lingtai_store::backend::StoreBackend::touch_accessed(self.inner.as_ref(), ids).await
     }
     async fn update_memory(
         &self,
         id: &str,
-        m: &lingtai_core::model::NewMemory,
+        m: &lingtai_types::model::NewMemory,
         actor: &str,
         reason: &str,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::update_memory(
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::update_memory(
             self.inner.as_ref(),
             id,
             m,
@@ -1163,11 +1172,11 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn set_status(
         &self,
         id: &str,
-        status: lingtai_core::model::MemoryStatus,
+        status: lingtai_types::model::MemoryStatus,
         actor: &str,
         reason: &str,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::set_status(
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::set_status(
             self.inner.as_ref(),
             id,
             status,
@@ -1178,15 +1187,15 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn list_memories(
         &self,
-        type_: Option<&[lingtai_core::model::MemoryType]>,
-        status: Option<&lingtai_core::model::MemoryStatus>,
+        type_: Option<&[lingtai_types::model::MemoryType]>,
+        status: Option<&lingtai_types::model::MemoryStatus>,
         scope: Option<&[String]>,
-        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_type: Option<&[lingtai_types::model::MemoryType]>,
         not_scope: Option<&[String]>,
         limit: u32,
         offset: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::list_memories(
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::list_memories(
             self.inner.as_ref(),
             type_,
             status,
@@ -1200,18 +1209,18 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn list_memories_ranged(
         &self,
-        type_: Option<&[lingtai_core::model::MemoryType]>,
-        status: Option<&lingtai_core::model::MemoryStatus>,
+        type_: Option<&[lingtai_types::model::MemoryType]>,
+        status: Option<&lingtai_types::model::MemoryStatus>,
         scope: Option<&[String]>,
-        not_type: Option<&[lingtai_core::model::MemoryType]>,
+        not_type: Option<&[lingtai_types::model::MemoryType]>,
         not_scope: Option<&[String]>,
-        view: Option<&lingtai_core::backend::ScopeView>,
-        range: Option<&lingtai_core::backend::TimeRange>,
+        view: Option<&lingtai_store::backend::ScopeView>,
+        range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
         limit: u32,
         offset: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::list_memories_ranged(
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::list_memories_ranged(
             self.inner.as_ref(),
             type_,
             status,
@@ -1229,11 +1238,11 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn list_versions(
         &self,
         id: &str,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::VersionRow>> {
-        lingtai_core::backend::StoreBackend::list_versions(self.inner.as_ref(), id).await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::VersionRow>> {
+        lingtai_store::backend::StoreBackend::list_versions(self.inner.as_ref(), id).await
     }
     async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
+        lingtai_store::backend::StoreBackend::has_ttl_memories(self.inner.as_ref()).await
     }
     // M96 prospective 四原语（trait 义务——纯转发，毒针面只覆盖
     // transcript/memory 读）
@@ -1241,18 +1250,18 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         now: &str,
         batch: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::list_due_triggers(self.inner.as_ref(), now, batch)
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::list_due_triggers(self.inner.as_ref(), now, batch)
             .await
     }
     async fn fire_due_triggers(&self, ids: &[String], now: &str) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
+        lingtai_store::backend::StoreBackend::fire_due_triggers(self.inner.as_ref(), ids, now).await
     }
     async fn ack_trigger(&self, id: &str, actor: &str) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id, actor).await
+        lingtai_store::backend::StoreBackend::ack_trigger(self.inner.as_ref(), id, actor).await
     }
     async fn prospective_stats(&self, now: &str) -> anyhow::Result<(u64, u64)> {
-        lingtai_core::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
+        lingtai_store::backend::StoreBackend::prospective_stats(self.inner.as_ref(), now).await
     }
     // M96 T7 到期目录原语（trait 义务——纯转发，毒针面只覆盖读）
     async fn list_fired_triggers(
@@ -1261,8 +1270,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         window_secs: u64,
         scope: Option<&str>,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::list_fired_triggers(
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::list_fired_triggers(
             self.inner.as_ref(),
             now,
             window_secs,
@@ -1274,16 +1283,16 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn memories_by_ids(
         &self,
         ids: &[String],
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::memories_by_ids(self.inner.as_ref(), ids).await
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::memories_by_ids(self.inner.as_ref(), ids).await
     }
     async fn rollback_memory(
         &self,
         id: &str,
         version_no: i64,
         actor: &str,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::rollback_memory(
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::rollback_memory(
             self.inner.as_ref(),
             id,
             version_no,
@@ -1293,10 +1302,10 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn upsert_transcript_tristate_timed(
         &self,
-        t: &lingtai_core::model::NewTranscript,
+        t: &lingtai_types::model::NewTranscript,
         at: Option<&str>,
-    ) -> anyhow::Result<lingtai_core::backend::TranscriptUpsert> {
-        lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+    ) -> anyhow::Result<lingtai_store::backend::TranscriptUpsert> {
+        lingtai_store::backend::StoreBackend::upsert_transcript_tristate_timed(
             self.inner.as_ref(),
             t,
             at,
@@ -1306,15 +1315,15 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn get_transcript(
         &self,
         id: &str,
-    ) -> anyhow::Result<Option<lingtai_core::model::TranscriptRecord>> {
-        lingtai_core::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
+    ) -> anyhow::Result<Option<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
     }
     // M91 T3：段行批量回填（trait 义务——纯转发，毒针面只覆盖读）
     async fn get_transcripts_by_ids(
         &self,
         ids: &[String],
-    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
-        lingtai_core::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::get_transcripts_by_ids(self.inner.as_ref(), ids).await
     }
     // M91 T5：段邻查（trait 义务——纯转发）
     async fn transcript_neighbors(
@@ -1323,8 +1332,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         owner: &str,
         machine: &str,
         adjacent: usize,
-    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
-        lingtai_core::backend::StoreBackend::transcript_neighbors(
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::transcript_neighbors(
             self.inner.as_ref(),
             seg_session_id,
             owner,
@@ -1338,7 +1347,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         owner: &str,
         machine: &str,
         session_id: &str,
-    ) -> anyhow::Result<Option<lingtai_core::model::TranscriptRecord>> {
+    ) -> anyhow::Result<Option<lingtai_types::model::TranscriptRecord>> {
         if session_id == self.poison_session {
             // 两层链（同上——根因在链尾，entry 消息须全链透传）
             return Err(
@@ -1346,7 +1355,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
                     .context("sqlite read transcripts"),
             );
         }
-        lingtai_core::backend::StoreBackend::latest_transcript_for(
+        lingtai_store::backend::StoreBackend::latest_transcript_for(
             self.inner.as_ref(),
             owner,
             machine,
@@ -1359,8 +1368,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         after_id: Option<&str>,
         limit: u32,
         include_untrusted: bool,
-    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
-        lingtai_core::backend::StoreBackend::unprocessed_transcripts(
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::unprocessed_transcripts(
             self.inner.as_ref(),
             after_id,
             limit,
@@ -1369,7 +1378,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn transcript_owners(&self) -> anyhow::Result<Vec<String>> {
-        lingtai_core::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
+        lingtai_store::backend::StoreBackend::transcript_owners(self.inner.as_ref()).await
     }
     // M91 T6：trait 扩口（编译期强制补齐）——转发即可
     async fn purge_expired_transcripts_ids(
@@ -1378,7 +1387,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         batch: u32,
         now_rfc3339: &str,
     ) -> anyhow::Result<Vec<String>> {
-        lingtai_core::backend::StoreBackend::purge_expired_transcripts_ids(
+        lingtai_store::backend::StoreBackend::purge_expired_transcripts_ids(
             self.inner.as_ref(),
             retention_days,
             batch,
@@ -1391,7 +1400,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         retention_days: u32,
         now_rfc3339: &str,
     ) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::count_expired_transcripts(
+        lingtai_store::backend::StoreBackend::count_expired_transcripts(
             self.inner.as_ref(),
             retention_days,
             now_rfc3339,
@@ -1401,16 +1410,16 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn export_user_data(
         &self,
         username: &str,
-    ) -> anyhow::Result<lingtai_core::backend::ExportBundle> {
-        lingtai_core::backend::StoreBackend::export_user_data(self.inner.as_ref(), username).await
+    ) -> anyhow::Result<lingtai_store::backend::ExportBundle> {
+        lingtai_store::backend::StoreBackend::export_user_data(self.inner.as_ref(), username).await
     }
     async fn purge_user_data(
         &self,
         username: &str,
-        scope: lingtai_core::backend::PurgeScope,
+        scope: lingtai_store::backend::PurgeScope,
         operator: &str,
-    ) -> anyhow::Result<lingtai_core::backend::PurgeCounts> {
-        lingtai_core::backend::StoreBackend::purge_user_data(
+    ) -> anyhow::Result<lingtai_store::backend::PurgeCounts> {
+        lingtai_store::backend::StoreBackend::purge_user_data(
             self.inner.as_ref(),
             username,
             scope,
@@ -1421,14 +1430,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn random_active_episodic(
         &self,
         n: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
     }
     async fn recent_active_episodic(
         &self,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit)
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit)
             .await
     }
     async fn stale_memories(
@@ -1436,8 +1445,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         older_than_days: u64,
         after: Option<&str>,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::stale_memories(
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::stale_memories(
             self.inner.as_ref(),
             older_than_days,
             after,
@@ -1449,21 +1458,22 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         id: &str,
         new_v: f64,
-    ) -> anyhow::Result<lingtai_core::model::Memory> {
-        lingtai_core::backend::StoreBackend::adjust_confidence(self.inner.as_ref(), id, new_v).await
+    ) -> anyhow::Result<lingtai_types::model::Memory> {
+        lingtai_store::backend::StoreBackend::adjust_confidence(self.inner.as_ref(), id, new_v)
+            .await
     }
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
-        lingtai_core::backend::StoreBackend::get_dream_state(self.inner.as_ref(), key).await
+        lingtai_store::backend::StoreBackend::get_dream_state(self.inner.as_ref(), key).await
     }
     async fn set_dream_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_dream_state(self.inner.as_ref(), key, value).await
+        lingtai_store::backend::StoreBackend::set_dream_state(self.inner.as_ref(), key, value).await
     }
     async fn recent_session_transcripts(
         &self,
         owner: &str,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::TranscriptRecord>> {
-        lingtai_core::backend::StoreBackend::recent_session_transcripts(
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::recent_session_transcripts(
             self.inner.as_ref(),
             owner,
             limit,
@@ -1473,11 +1483,11 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     // M53：trait 扩口（编译期强制补齐）——转发即可
     async fn list_transcripts(
         &self,
-        filter: &lingtai_core::backend::TranscriptFilter,
+        filter: &lingtai_store::backend::TranscriptFilter,
         limit: u32,
         offset: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::TranscriptSummary>> {
-        lingtai_core::backend::StoreBackend::list_transcripts(
+    ) -> anyhow::Result<Vec<lingtai_store::backend::TranscriptSummary>> {
+        lingtai_store::backend::StoreBackend::list_transcripts(
             self.inner.as_ref(),
             filter,
             limit,
@@ -1488,8 +1498,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn get_gen_cache(
         &self,
         cache_key: &str,
-    ) -> anyhow::Result<Option<lingtai_core::backend::GenCacheRow>> {
-        lingtai_core::backend::StoreBackend::get_gen_cache(self.inner.as_ref(), cache_key).await
+    ) -> anyhow::Result<Option<lingtai_store::backend::GenCacheRow>> {
+        lingtai_store::backend::StoreBackend::get_gen_cache(self.inner.as_ref(), cache_key).await
     }
     async fn set_gen_cache(
         &self,
@@ -1497,7 +1507,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         payload: &str,
         fingerprint: &str,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_gen_cache(
+        lingtai_store::backend::StoreBackend::set_gen_cache(
             self.inner.as_ref(),
             cache_key,
             payload,
@@ -1506,28 +1516,33 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::upsert_vector(self.inner.as_ref(), memory_id, dim, vec)
-            .await
+        lingtai_store::backend::StoreBackend::upsert_vector(
+            self.inner.as_ref(),
+            memory_id,
+            dim,
+            vec,
+        )
+        .await
     }
     async fn get_all_vectors(&self) -> anyhow::Result<Vec<(String, usize, Vec<f32>)>> {
-        lingtai_core::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
+        lingtai_store::backend::StoreBackend::get_all_vectors(self.inner.as_ref()).await
     }
     async fn knn(
         &self,
         query_vec: &[f32],
         k: usize,
-        filter: &lingtai_core::backend::KnnFilter,
+        filter: &lingtai_store::backend::KnnFilter,
     ) -> anyhow::Result<Vec<(String, f32)>> {
-        lingtai_core::backend::StoreBackend::knn(self.inner.as_ref(), query_vec, k, filter).await
+        lingtai_store::backend::StoreBackend::knn(self.inner.as_ref(), query_vec, k, filter).await
     }
     async fn knn_ranged(
         &self,
         query_vec: &[f32],
         k: usize,
-        filter: &lingtai_core::backend::KnnFilter,
-        range: Option<&lingtai_core::backend::TimeRange>,
+        filter: &lingtai_store::backend::KnnFilter,
+        range: Option<&lingtai_store::backend::TimeRange>,
     ) -> anyhow::Result<Vec<(String, f32)>> {
-        lingtai_core::backend::StoreBackend::knn_ranged(
+        lingtai_store::backend::StoreBackend::knn_ranged(
             self.inner.as_ref(),
             query_vec,
             k,
@@ -1542,7 +1557,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         transcript_id: &str,
         embedding: &[f32],
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::transcript_upsert_vec(
+        lingtai_store::backend::StoreBackend::transcript_upsert_vec(
             self.inner.as_ref(),
             transcript_id,
             embedding,
@@ -1550,16 +1565,16 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
+        lingtai_store::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
     }
     async fn transcript_knn(
         &self,
         qvec: &[f32],
         k: usize,
         owner: &str,
-        range: Option<&lingtai_core::backend::TimeRange>,
+        range: Option<&lingtai_store::backend::TimeRange>,
     ) -> anyhow::Result<Vec<(String, f32)>> {
-        lingtai_core::backend::StoreBackend::transcript_knn(
+        lingtai_store::backend::StoreBackend::transcript_knn(
             self.inner.as_ref(),
             qvec,
             k,
@@ -1569,43 +1584,44 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
-        lingtai_core::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit)
+        lingtai_store::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit)
             .await
     }
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
-        lingtai_core::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await
+        lingtai_store::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await
     }
     async fn memories_by_source_prefix(
         &self,
         prefix: &str,
-    ) -> anyhow::Result<Vec<lingtai_core::model::Memory>> {
-        lingtai_core::backend::StoreBackend::memories_by_source_prefix(self.inner.as_ref(), prefix)
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::memories_by_source_prefix(self.inner.as_ref(), prefix)
             .await
     }
-    async fn append_event(&self, e: &lingtai_core::model::NewEvent) -> anyhow::Result<String> {
-        lingtai_core::backend::StoreBackend::append_event(self.inner.as_ref(), e).await
+    async fn append_event(&self, e: &lingtai_types::model::NewEvent) -> anyhow::Result<String> {
+        lingtai_store::backend::StoreBackend::append_event(self.inner.as_ref(), e).await
     }
     async fn list_recent_events(
         &self,
         limit: u32,
     ) -> anyhow::Result<Vec<(String, String, String, String)>> {
-        lingtai_core::backend::StoreBackend::list_recent_events(self.inner.as_ref(), limit).await
+        lingtai_store::backend::StoreBackend::list_recent_events(self.inner.as_ref(), limit).await
     }
-    async fn stats_counts(&self) -> anyhow::Result<lingtai_core::backend::StatsCounts> {
-        lingtai_core::backend::StoreBackend::stats_counts(self.inner.as_ref()).await
+    async fn stats_counts(&self) -> anyhow::Result<lingtai_store::backend::StatsCounts> {
+        lingtai_store::backend::StoreBackend::stats_counts(self.inner.as_ref()).await
     }
     async fn latest_event_payloads(
         &self,
         kinds: &[String],
     ) -> anyhow::Result<Vec<(String, Option<serde_json::Value>)>> {
-        lingtai_core::backend::StoreBackend::latest_event_payloads(self.inner.as_ref(), kinds).await
+        lingtai_store::backend::StoreBackend::latest_event_payloads(self.inner.as_ref(), kinds)
+            .await
     }
     async fn list_events_by_kind(
         &self,
         kind: &str,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
-        lingtai_core::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Event>> {
+        lingtai_store::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
             .await
     }
     // M86 A4：trait 扩口（编译期强制补齐）——转发即可
@@ -1613,8 +1629,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         run_id: Option<&str>,
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Event>> {
-        lingtai_core::backend::StoreBackend::list_dream_run_events(
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Event>> {
+        lingtai_store::backend::StoreBackend::list_dream_run_events(
             self.inner.as_ref(),
             run_id,
             limit,
@@ -1625,17 +1641,17 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     // transcript/memory 读）
     async fn insert_conflict(
         &self,
-        c: &lingtai_core::model::NewConflict,
-    ) -> anyhow::Result<lingtai_core::model::ConflictRecord> {
-        lingtai_core::backend::StoreBackend::insert_conflict(self.inner.as_ref(), c).await
+        c: &lingtai_types::model::NewConflict,
+    ) -> anyhow::Result<lingtai_types::model::ConflictRecord> {
+        lingtai_store::backend::StoreBackend::insert_conflict(self.inner.as_ref(), c).await
     }
     async fn list_conflicts(
         &self,
         owner: Option<&str>,
-        statuses: &[lingtai_core::model::ConflictStatus],
+        statuses: &[lingtai_types::model::ConflictStatus],
         limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::model::ConflictRecord>> {
-        lingtai_core::backend::StoreBackend::list_conflicts(
+    ) -> anyhow::Result<Vec<lingtai_types::model::ConflictRecord>> {
+        lingtai_store::backend::StoreBackend::list_conflicts(
             self.inner.as_ref(),
             owner,
             statuses,
@@ -1646,21 +1662,21 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn get_conflict(
         &self,
         id: &str,
-    ) -> anyhow::Result<Option<lingtai_core::model::ConflictRecord>> {
-        lingtai_core::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
+    ) -> anyhow::Result<Option<lingtai_types::model::ConflictRecord>> {
+        lingtai_store::backend::StoreBackend::get_conflict(self.inner.as_ref(), id).await
     }
     // M86 T4：裁决终态法（trait 义务——纯转发）
     async fn resolve_conflict(
         &self,
         id: &str,
-        to: lingtai_core::model::ConflictStatus,
+        to: lingtai_types::model::ConflictStatus,
         resolution: &str,
         actor: &str,
         abandon: &[String],
         restore: &[String],
         reason: &str,
-    ) -> anyhow::Result<lingtai_core::model::ConflictResolution> {
-        lingtai_core::backend::StoreBackend::resolve_conflict(
+    ) -> anyhow::Result<lingtai_types::model::ConflictResolution> {
+        lingtai_store::backend::StoreBackend::resolve_conflict(
             self.inner.as_ref(),
             id,
             to,
@@ -1672,31 +1688,33 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn list_acl(&self) -> anyhow::Result<Vec<lingtai_core::backend::AclRow>> {
-        lingtai_core::backend::StoreBackend::list_acl(self.inner.as_ref()).await
+    async fn list_acl(&self) -> anyhow::Result<Vec<lingtai_store::backend::AclRow>> {
+        lingtai_store::backend::StoreBackend::list_acl(self.inner.as_ref()).await
     }
     async fn set_acl(
         &self,
         scope: &str,
         user: &str,
-        role: lingtai_core::backend::Role,
+        role: lingtai_store::backend::Role,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_acl(self.inner.as_ref(), scope, user, role).await
+        lingtai_store::backend::StoreBackend::set_acl(self.inner.as_ref(), scope, user, role).await
     }
     async fn delete_acl(&self, scope: &str, user: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
+        lingtai_store::backend::StoreBackend::delete_acl(self.inner.as_ref(), scope, user).await
     }
     // M48：trait 扩口（编译期强制补齐）——转发即可
-    async fn list_team_members(&self) -> anyhow::Result<Vec<lingtai_core::backend::TeamMemberRow>> {
-        lingtai_core::backend::StoreBackend::list_team_members(self.inner.as_ref()).await
+    async fn list_team_members(
+        &self,
+    ) -> anyhow::Result<Vec<lingtai_store::backend::TeamMemberRow>> {
+        lingtai_store::backend::StoreBackend::list_team_members(self.inner.as_ref()).await
     }
     async fn upsert_team_member(
         &self,
         team: &str,
         user: &str,
-        role: lingtai_core::backend::Role,
+        role: lingtai_store::backend::Role,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::upsert_team_member(
+        lingtai_store::backend::StoreBackend::upsert_team_member(
             self.inner.as_ref(),
             team,
             user,
@@ -1705,19 +1723,19 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn delete_team_member(&self, team: &str, user: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::delete_team_member(self.inner.as_ref(), team, user)
+        lingtai_store::backend::StoreBackend::delete_team_member(self.inner.as_ref(), team, user)
             .await
     }
-    async fn list_scope_meta(&self) -> anyhow::Result<Vec<lingtai_core::backend::ScopeMetaRow>> {
-        lingtai_core::backend::StoreBackend::list_scope_meta(self.inner.as_ref()).await
+    async fn list_scope_meta(&self) -> anyhow::Result<Vec<lingtai_store::backend::ScopeMetaRow>> {
+        lingtai_store::backend::StoreBackend::list_scope_meta(self.inner.as_ref()).await
     }
     async fn upsert_scope_meta(
         &self,
         scope: &str,
-        visibility: lingtai_core::backend::Visibility,
+        visibility: lingtai_store::backend::Visibility,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::upsert_scope_meta(
+        lingtai_store::backend::StoreBackend::upsert_scope_meta(
             self.inner.as_ref(),
             scope,
             visibility,
@@ -1726,26 +1744,27 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await
+        lingtai_store::backend::StoreBackend::delete_scope_meta(self.inner.as_ref(), scope).await
     }
     // M44：trait 扩口（编译期强制补齐）——转发即可
     async fn list_project_team(
         &self,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::ProjectTeamRow>> {
-        lingtai_core::backend::StoreBackend::list_project_team(self.inner.as_ref()).await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::ProjectTeamRow>> {
+        lingtai_store::backend::StoreBackend::list_project_team(self.inner.as_ref()).await
     }
     async fn set_project_team(&self, project: &str, team: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_project_team(self.inner.as_ref(), project, team)
+        lingtai_store::backend::StoreBackend::set_project_team(self.inner.as_ref(), project, team)
             .await
     }
     async fn delete_project_team(&self, project: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project).await
+        lingtai_store::backend::StoreBackend::delete_project_team(self.inner.as_ref(), project)
+            .await
     }
     async fn find_user_by_token_hash(
         &self,
         token_hash: &str,
-    ) -> anyhow::Result<Option<lingtai_core::backend::UserRecord>> {
-        lingtai_core::backend::StoreBackend::find_user_by_token_hash(
+    ) -> anyhow::Result<Option<lingtai_store::backend::UserRecord>> {
+        lingtai_store::backend::StoreBackend::find_user_by_token_hash(
             self.inner.as_ref(),
             token_hash,
         )
@@ -1754,11 +1773,11 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn get_user(
         &self,
         username: &str,
-    ) -> anyhow::Result<Option<lingtai_core::backend::UserRecord>> {
-        lingtai_core::backend::StoreBackend::get_user(self.inner.as_ref(), username).await
+    ) -> anyhow::Result<Option<lingtai_store::backend::UserRecord>> {
+        lingtai_store::backend::StoreBackend::get_user(self.inner.as_ref(), username).await
     }
-    async fn list_users(&self) -> anyhow::Result<Vec<lingtai_core::backend::UserRecord>> {
-        lingtai_core::backend::StoreBackend::list_users(self.inner.as_ref()).await
+    async fn list_users(&self) -> anyhow::Result<Vec<lingtai_store::backend::UserRecord>> {
+        lingtai_store::backend::StoreBackend::list_users(self.inner.as_ref()).await
     }
     async fn create_user(
         &self,
@@ -1767,7 +1786,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         is_admin: bool,
         expires_at: Option<&str>,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::create_user(
+        lingtai_store::backend::StoreBackend::create_user(
             self.inner.as_ref(),
             username,
             token_hash,
@@ -1777,7 +1796,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn reset_user_token(&self, username: &str, token_hash: &str) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::reset_user_token(
+        lingtai_store::backend::StoreBackend::reset_user_token(
             self.inner.as_ref(),
             username,
             token_hash,
@@ -1792,7 +1811,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         label: &str,
         expires_at: Option<&str>,
     ) -> anyhow::Result<i64> {
-        lingtai_core::backend::StoreBackend::issue_token(
+        lingtai_store::backend::StoreBackend::issue_token(
             self.inner.as_ref(),
             username,
             token_hash,
@@ -1804,15 +1823,19 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn list_tokens(
         &self,
         username: &str,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::TokenRecord>> {
-        lingtai_core::backend::StoreBackend::list_tokens(self.inner.as_ref(), username).await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::TokenRecord>> {
+        lingtai_store::backend::StoreBackend::list_tokens(self.inner.as_ref(), username).await
     }
     async fn revoke_token(&self, username: &str, id: i64) -> anyhow::Result<u64> {
-        lingtai_core::backend::StoreBackend::revoke_token(self.inner.as_ref(), username, id).await
+        lingtai_store::backend::StoreBackend::revoke_token(self.inner.as_ref(), username, id).await
     }
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::set_user_admin(self.inner.as_ref(), username, is_admin)
-            .await
+        lingtai_store::backend::StoreBackend::set_user_admin(
+            self.inner.as_ref(),
+            username,
+            is_admin,
+        )
+        .await
     }
     async fn update_user_profile(
         &self,
@@ -1820,7 +1843,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         display_name: Option<&str>,
         email: Option<&str>,
     ) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::update_user_profile(
+        lingtai_store::backend::StoreBackend::update_user_profile(
             self.inner.as_ref(),
             username,
             display_name,
@@ -1829,7 +1852,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn set_user_disabled(&self, username: &str, disabled: bool) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::set_user_disabled(
+        lingtai_store::backend::StoreBackend::set_user_disabled(
             self.inner.as_ref(),
             username,
             disabled,
@@ -1837,14 +1860,14 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         .await
     }
     async fn disable_user_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::disable_user_guard_last_admin(
+        lingtai_store::backend::StoreBackend::disable_user_guard_last_admin(
             self.inner.as_ref(),
             username,
         )
         .await
     }
     async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::delete_user_cascade_guard_last_admin(
+        lingtai_store::backend::StoreBackend::delete_user_cascade_guard_last_admin(
             self.inner.as_ref(),
             username,
         )
@@ -1854,15 +1877,16 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         &self,
         ids: &[String],
         hops: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Edge>> {
-        lingtai_core::backend::StoreBackend::edges_for(self.inner.as_ref(), ids, hops).await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Edge>> {
+        lingtai_store::backend::StoreBackend::edges_for(self.inner.as_ref(), ids, hops).await
     }
     async fn replace_edges(
         &self,
         src_id: &str,
-        edges: &[lingtai_core::backend::NewEdge],
+        edges: &[lingtai_store::backend::NewEdge],
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges).await
+        lingtai_store::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges)
+            .await
     }
     // M46：trait 扩口（编译期强制补齐）——转发即可
     async fn upsert_entity(
@@ -1871,23 +1895,23 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         scope: &str,
         type_: Option<&str>,
     ) -> anyhow::Result<String> {
-        lingtai_core::backend::StoreBackend::upsert_entity(self.inner.as_ref(), name, scope, type_)
+        lingtai_store::backend::StoreBackend::upsert_entity(self.inner.as_ref(), name, scope, type_)
             .await
     }
     async fn entities_for(
         &self,
         scope: &str,
         names: Option<&[String]>,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Entity>> {
-        lingtai_core::backend::StoreBackend::entities_for(self.inner.as_ref(), scope, names).await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Entity>> {
+        lingtai_store::backend::StoreBackend::entities_for(self.inner.as_ref(), scope, names).await
     }
     // M93 T6：trait 扩口（编译期强制补齐）——转发即可
     async fn entities_by_ids(
         &self,
         scope: &str,
         ids: &[&str],
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Entity>> {
-        lingtai_core::backend::StoreBackend::entities_by_ids(self.inner.as_ref(), scope, ids).await
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Entity>> {
+        lingtai_store::backend::StoreBackend::entities_by_ids(self.inner.as_ref(), scope, ids).await
     }
     async fn insert_relation(
         &self,
@@ -1897,7 +1921,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         source_memory_id: &str,
         scope: &str,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::insert_relation(
+        lingtai_store::backend::StoreBackend::insert_relation(
             self.inner.as_ref(),
             src_id,
             dst_id,
@@ -1912,8 +1936,8 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         scope: &str,
         ids: &[String],
         hops: u32,
-    ) -> anyhow::Result<Vec<lingtai_core::backend::Relation>> {
-        lingtai_core::backend::StoreBackend::relations_from_entities(
+    ) -> anyhow::Result<Vec<lingtai_store::backend::Relation>> {
+        lingtai_store::backend::StoreBackend::relations_from_entities(
             self.inner.as_ref(),
             scope,
             ids,
@@ -1929,7 +1953,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         scope: &str,
         source: &str,
     ) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::link_entity_alias(
+        lingtai_store::backend::StoreBackend::link_entity_alias(
             self.inner.as_ref(),
             canonical_id,
             alias,
@@ -1943,28 +1967,32 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         alias: &str,
         scope: &str,
     ) -> anyhow::Result<Option<String>> {
-        lingtai_core::backend::StoreBackend::resolve_entity_alias(self.inner.as_ref(), alias, scope)
-            .await
+        lingtai_store::backend::StoreBackend::resolve_entity_alias(
+            self.inner.as_ref(),
+            alias,
+            scope,
+        )
+        .await
     }
     async fn list_entity_aliases(
         &self,
         scope: &str,
         names: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        lingtai_core::backend::StoreBackend::list_entity_aliases(self.inner.as_ref(), scope, names)
+        lingtai_store::backend::StoreBackend::list_entity_aliases(self.inner.as_ref(), scope, names)
             .await
     }
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
-        lingtai_core::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
+        lingtai_store::backend::StoreBackend::snapshot_to(self.inner.as_ref(), dst).await
     }
     fn snapshot_suffix(&self) -> &'static str {
-        lingtai_core::backend::StoreBackend::snapshot_suffix(self.inner.as_ref())
+        lingtai_store::backend::StoreBackend::snapshot_suffix(self.inner.as_ref())
     }
     fn backend_name(&self) -> &'static str {
-        lingtai_core::backend::StoreBackend::backend_name(self.inner.as_ref())
+        lingtai_store::backend::StoreBackend::backend_name(self.inner.as_ref())
     }
     fn bm25_native(&self) -> bool {
-        lingtai_core::backend::StoreBackend::bm25_native(self.inner.as_ref())
+        lingtai_store::backend::StoreBackend::bm25_native(self.inner.as_ref())
     }
     // 批 11（spec §5.2）：StoreBackend 零缺省实现——原 trait 缺省（None /
     // Ok(None)）收编为显式转发（inner 为真实 sqlite 后端，语义逐字节同）。
@@ -1974,7 +2002,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         owner: &str,
         limit: usize,
     ) -> Option<anyhow::Result<Vec<(String, f32)>>> {
-        lingtai_core::backend::StoreBackend::transcript_bm25_native(
+        lingtai_store::backend::StoreBackend::transcript_bm25_native(
             self.inner.as_ref(),
             q,
             owner,
@@ -1985,10 +2013,10 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     async fn bm25_search(
         &self,
         query_tokens: &[String],
-        filter: &lingtai_core::backend::MemFilter,
+        filter: &lingtai_store::backend::MemFilter,
         cap: usize,
-    ) -> anyhow::Result<Option<Vec<lingtai_core::backend::SearchHit>>> {
-        lingtai_core::backend::StoreBackend::bm25_search(
+    ) -> anyhow::Result<Option<Vec<lingtai_store::backend::SearchHit>>> {
+        lingtai_store::backend::StoreBackend::bm25_search(
             self.inner.as_ref(),
             query_tokens,
             filter,
@@ -2001,23 +2029,23 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     // 转录/记忆读面，handoff 面无注入需求） ----
     async fn create_handoff(
         &self,
-        h: &lingtai_core::model::NewHandoff,
-    ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
-        lingtai_core::backend::StoreBackend::create_handoff(self.inner.as_ref(), h).await
+        h: &lingtai_types::model::NewHandoff,
+    ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
+        lingtai_store::backend::StoreBackend::create_handoff(self.inner.as_ref(), h).await
     }
     async fn get_handoff(
         &self,
         id: &str,
-    ) -> anyhow::Result<Option<lingtai_core::model::HandoffRecord>> {
-        lingtai_core::backend::StoreBackend::get_handoff(self.inner.as_ref(), id).await
+    ) -> anyhow::Result<Option<lingtai_types::model::HandoffRecord>> {
+        lingtai_store::backend::StoreBackend::get_handoff(self.inner.as_ref(), id).await
     }
     async fn list_handoffs(
         &self,
         user: &str,
         direction: &str,
-        statuses: &[lingtai_core::model::HandoffStatus],
-    ) -> anyhow::Result<Vec<lingtai_core::model::HandoffRecord>> {
-        lingtai_core::backend::StoreBackend::list_handoffs(
+        statuses: &[lingtai_types::model::HandoffStatus],
+    ) -> anyhow::Result<Vec<lingtai_types::model::HandoffRecord>> {
+        lingtai_store::backend::StoreBackend::list_handoffs(
             self.inner.as_ref(),
             user,
             direction,
@@ -2027,27 +2055,27 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
     }
     async fn list_handoffs_all(
         &self,
-        statuses: &[lingtai_core::model::HandoffStatus],
-    ) -> anyhow::Result<Vec<lingtai_core::model::HandoffRecord>> {
-        lingtai_core::backend::StoreBackend::list_handoffs_all(self.inner.as_ref(), statuses).await
+        statuses: &[lingtai_types::model::HandoffStatus],
+    ) -> anyhow::Result<Vec<lingtai_types::model::HandoffRecord>> {
+        lingtai_store::backend::StoreBackend::list_handoffs_all(self.inner.as_ref(), statuses).await
     }
     async fn set_handoff_status(
         &self,
         id: &str,
-        to: lingtai_core::model::HandoffStatus,
+        to: lingtai_types::model::HandoffStatus,
         actor: &str,
-    ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
-        lingtai_core::backend::StoreBackend::set_handoff_status(self.inner.as_ref(), id, to, actor)
+    ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
+        lingtai_store::backend::StoreBackend::set_handoff_status(self.inner.as_ref(), id, to, actor)
             .await
     }
     async fn redirect_handoff(
         &self,
         id: &str,
         new_to_user: &str,
-        expect_status: lingtai_core::model::HandoffStatus,
+        expect_status: lingtai_types::model::HandoffStatus,
         actor: &str,
-    ) -> anyhow::Result<lingtai_core::model::HandoffRecord> {
-        lingtai_core::backend::StoreBackend::redirect_handoff(
+    ) -> anyhow::Result<lingtai_types::model::HandoffRecord> {
+        lingtai_store::backend::StoreBackend::redirect_handoff(
             self.inner.as_ref(),
             id,
             new_to_user,
@@ -2063,7 +2091,7 @@ impl lingtai_core::backend::StoreBackend for TraceFail {
         machine: &str,
         session_id: &str,
     ) -> anyhow::Result<bool> {
-        lingtai_core::backend::StoreBackend::handoff_reachable(
+        lingtai_store::backend::StoreBackend::handoff_reachable(
             self.inner.as_ref(),
             to_user,
             row_owner,
@@ -2895,12 +2923,12 @@ async fn direct_feedback_owner_gate_and_event() {
     // 不保证调用序）
     let evs = lt
         .store
-        .list_events_by_kind(lingtai_core::EVENT_MEMORY_FEEDBACK, 10)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_FEEDBACK, 10)
         .await
         .unwrap();
     assert_eq!(evs.len(), 2, "owner 门拒的一条不落库");
     for e in &evs {
-        assert_eq!(e.kind, lingtai_core::EVENT_MEMORY_FEEDBACK);
+        assert_eq!(e.kind, lingtai_memory::events::EVENT_MEMORY_FEEDBACK);
         assert_eq!(e.actor, "agent", "MCP 面 actor 恒 agent: {e:?}");
     }
     let mine_ev = evs
@@ -3261,11 +3289,11 @@ async fn ingest_segment(
     owner: &str,
     session_id: &str,
     content: &str,
-) -> lingtai_core::model::TranscriptRecord {
+) -> lingtai_types::model::TranscriptRecord {
     let rec = lt
         .store
         .upsert_transcript_tristate_timed(
-            &lingtai_core::model::NewTranscript {
+            &lingtai_types::model::NewTranscript {
                 owner: owner.into(),
                 machine: "mac1".into(),
                 project: "p".into(),
@@ -3303,7 +3331,7 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     );
 
     // 态二：enabled 有命中——渲染产物 + 结构化字段原值
-    lt.apply_search_tuning(lingtai_core::SearchTuning {
+    lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
         transcript_enabled: true,
         ..lt.search_tuning()
     });
@@ -3330,7 +3358,7 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
         th[0].snippet
     );
     // at 的自然日期在场（与结构化 at 同日——渲染单点自洽）
-    let nd = lingtai_core::timeannot::natural_date(&rec.at);
+    let nd = lingtai_search::timeannot::natural_date(&rec.at);
     assert!(
         th[0].snippet.contains(&format!("[{nd}]")),
         "自然日期前缀取 at 原值：{}",
@@ -3341,7 +3369,7 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     // 态二追加（M91 T5）：adjacent_w > 0 时邻段随附——渲染 index 沿主段
     // 序号（同一证据槽的补充轮次）、score 恒 0、结构化字段原值
     ingest_segment(&lt, "default", "conv-1-w002", "第二天复盘了灰度过程").await;
-    lt.apply_search_tuning(lingtai_core::SearchTuning {
+    lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
         adjacent_w: 1,
         ..lt.search_tuning()
     });
@@ -3366,8 +3394,8 @@ async fn direct_search_transcript_hits_envelope_and_rendering() {
     // 态二追加（M91 T8c，R-M91-15）：transcript_render = plain——snippet
     // 裸 content 三剥（无框架标签/无日期前缀/无相对标注；主段与邻段
     // 同剥，键在场性与邻段随附不受渲染模式影响）
-    lt.apply_search_tuning(lingtai_core::SearchTuning {
-        transcript_render: lingtai_core::timeannot::TranscriptRender::Plain,
+    lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
+        transcript_render: lingtai_search::timeannot::TranscriptRender::Plain,
         ..lt.search_tuning()
     });
     let out = b.search("蓝绿发布", None, None).await.unwrap();
@@ -3404,7 +3432,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
-    lt.apply_search_tuning(lingtai_core::SearchTuning {
+    lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
         transcript_enabled: true,
         ..lt.search_tuning()
     });
@@ -3448,7 +3476,7 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
-    lt.apply_search_tuning(lingtai_core::SearchTuning {
+    lt.apply_search_tuning(lingtai_search::engine::SearchTuning {
         transcript_enabled: true,
         ..lt.search_tuning()
     });
@@ -3462,7 +3490,7 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
         .mount(&server)
         .await;
     lt.set_query_rewriter(Some(
-        lingtai_core::llm::ChatClient::new(&lingtai_core::llm::ChatCfg {
+        lingtai_llm::ChatClient::new(&lingtai_llm::ChatCfg {
             base_url: server.uri(),
             model: "test-model".into(),
             api_key: None,
@@ -3486,7 +3514,7 @@ fn m96_now() -> String {
 
 /// 底账直造挂账 active 行（种子不经被测工具面——被测对象是 wire 行为；
 /// Lingtai::add 归一收口，入参可用裸 Z 形态）。
-async fn m96_seed_due(lt: &Lingtai, scope: &str, body: &str) -> lingtai_core::model::Memory {
+async fn m96_seed_due(lt: &Lingtai, scope: &str, body: &str) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: Ty::Semantic,
         scope: scope.into(),
@@ -3645,7 +3673,7 @@ async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     // memory.ack 事件恰一条（无身份 wire 面 → actor 缺省 "agent"）
     let acks = lt
         .store
-        .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
@@ -3658,7 +3686,7 @@ async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     assert_eq!(v["acked"], 0, "重复 ack 幂等 0: {v}");
     let acks = lt
         .store
-        .list_events_by_kind(lingtai_core::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "no-op 不再落 memory.ack 事件");

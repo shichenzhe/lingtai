@@ -145,7 +145,13 @@ fn err_of_location(loc: &str) -> String {
 
 /// 装配配置态 app（直绑形态配置 + 默认放行 Mock；测试侧共享 Arc 可
 /// script/recorded）。
-fn configured_app(dir: &Path) -> (axum::Router, Arc<lingtai_core::Lingtai>, Arc<MockVerifier>) {
+fn configured_app(
+    dir: &Path,
+) -> (
+    axum::Router,
+    Arc<lingtai_memory::Lingtai>,
+    Arc<MockVerifier>,
+) {
     let mock = Arc::new(MockVerifier::new());
     let ldap = LdapCfg {
         url: "ldap://ldap.example.com:389".into(),
@@ -187,7 +193,7 @@ async fn jit_login_creates_user_and_token_authenticates() {
     assert_eq!(token.len(), 64, "服务端生成 64 hex（generate_user_token）");
 
     // 建号形态：非超管、未禁用
-    let u = lingtai_core::backend::StoreBackend::get_user(&*lt.store, "alice")
+    let u = lingtai_store::backend::StoreBackend::get_user(&*lt.store, "alice")
         .await
         .unwrap()
         .expect("JIT 应建号");
@@ -214,7 +220,7 @@ async fn jit_login_creates_user_and_token_authenticates() {
     );
 
     // label 缺省 "login"：token_issued 事件 payload 侧
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &["user.token_issued".to_string()],
     )
@@ -254,7 +260,7 @@ async fn existing_user_login_created_false_and_label_recorded() {
     // label 入 issue_token）
     assert_eq!(bearer_probe(&app, &admin_tok).await, StatusCode::OK);
     assert_eq!(bearer_probe(&app, &login_tok).await, StatusCode::OK);
-    let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "bob")
+    let toks = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "bob")
         .await
         .unwrap();
     let labels: Vec<&str> = toks.iter().map(|t| t.label.as_str()).collect();
@@ -281,7 +287,7 @@ async fn disabled_user_login_denied_403() {
 
     let resp = login(&app, r#"{"username":"carol","password":"pw3"}"#).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "disabled 拒登 403");
-    let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "carol")
+    let toks = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "carol")
         .await
         .unwrap();
     assert_eq!(toks.len(), 1, "拒登不发新 token（仅建号首枚在表）");
@@ -342,13 +348,13 @@ async fn invalid_credentials_401_no_side_effects() {
     let resp = login(&app, r#"{"username":"mallory","password":"wrong"}"#).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "凭据错 401");
     assert!(
-        lingtai_core::backend::StoreBackend::get_user(&*lt.store, "mallory")
+        lingtai_store::backend::StoreBackend::get_user(&*lt.store, "mallory")
             .await
             .unwrap()
             .is_none(),
         "验证未过不建号"
     );
-    let events = lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 10)
+    let events = lingtai_store::backend::StoreBackend::list_recent_events(&*lt.store, 10)
         .await
         .unwrap();
     assert!(
@@ -375,7 +381,7 @@ async fn unreachable_503_generic_body() {
         "503 通用文案，细节不外泄：{body}"
     );
     assert!(
-        lingtai_core::backend::StoreBackend::get_user(&*lt.store, "dave")
+        lingtai_store::backend::StoreBackend::get_user(&*lt.store, "dave")
             .await
             .unwrap()
             .is_none(),
@@ -450,7 +456,7 @@ async fn login_audit_events_shape() {
     assert_eq!(resp.status(), StatusCode::OK);
     let token = json_body(resp).await["token"].as_str().unwrap().to_string();
 
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &[
             "user.created".to_string(),
@@ -476,7 +482,7 @@ async fn login_audit_events_shape() {
         );
     }
     // actor：登录者本人（免鉴权端点无操作者身份——身份即登录主体）
-    let events = lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 10)
+    let events = lingtai_store::backend::StoreBackend::list_recent_events(&*lt.store, 10)
         .await
         .unwrap();
     assert!(
@@ -659,12 +665,12 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     );
 
     // label="web"：令牌行第二枚 + token_issued 审计 payload
-    let toks = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "zoe")
+    let toks = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "zoe")
         .await
         .unwrap();
     let labels: Vec<&str> = toks.iter().map(|t| t.label.as_str()).collect();
     assert_eq!(labels, vec!["created", "web"], "web 表单登录 label=web");
-    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+    let events = lingtai_store::backend::StoreBackend::list_events_by_kind(
         &*lt.store,
         "user.token_issued",
         5,
@@ -937,7 +943,7 @@ async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
         StatusCode::OK,
         "窗口内 token 可用"
     );
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "tina")
         .await
         .unwrap();
     let exp = rows
@@ -955,7 +961,7 @@ async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
         "到期 ≈ now+3600（实际 {exp}）"
     );
     // 审计：token_issued 带钳后有效值；ldap_login 不带（键只属签发事件）
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &[
             "user.token_issued".to_string(),
@@ -983,7 +989,7 @@ async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
     // 缺省（不带键）：永久行 + 审计不带键
     let resp = login(&app, r#"{"username":"tina","password":"pw-hush-2"}"#).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "tina")
         .await
         .unwrap();
     let last = rows.last().unwrap();
@@ -997,7 +1003,7 @@ async fn login_ttl_issues_expiring_token_and_default_stays_permanent() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "tina")
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "tina")
         .await
         .unwrap();
     assert!(
@@ -1023,7 +1029,7 @@ async fn login_ttl_clamped_at_60_secs_min_and_365_days_max() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "钳制而非 400");
     assert_expiry_delta(&lt, "ulla", 55..=60).await;
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &["user.token_issued".to_string()],
     )
@@ -1043,7 +1049,7 @@ async fn login_ttl_clamped_at_60_secs_min_and_365_days_max() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "上界同样钳制不拒绝");
     assert_expiry_delta(&lt, "ulla", 31_535_990..=31_536_000).await;
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &["user.token_issued".to_string()],
     )
@@ -1084,7 +1090,7 @@ async fn jit_login_with_ttl_first_token_respects_ttl() {
         StatusCode::OK,
         "JIT 首登 token 窗口内可用"
     );
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "vera")
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "vera")
         .await
         .unwrap();
     assert_eq!(rows.len(), 1, "JIT 首登单枚（建号原子首枚）");
@@ -1101,7 +1107,7 @@ async fn jit_login_with_ttl_first_token_respects_ttl() {
         "首枚到期 ≈ now+3600（实际 {exp}）"
     );
     assert_ttl_key(&lt, "vera", true, "JIT+TTL 首枚实际生效——审计应带键").await;
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &["user.token_issued".to_string()],
     )
@@ -1134,7 +1140,7 @@ async fn jit_login_with_ttl_first_token_respects_ttl() {
     // JIT 无 TTL（另一用户）：首枚恒永久 + 审计不带键（零漂移）
     let resp = login(&app, r#"{"username":"walt","password":"pw-hush-5"}"#).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, "walt")
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, "walt")
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -1147,12 +1153,12 @@ async fn jit_login_with_ttl_first_token_respects_ttl() {
 
 /// 最新 `user.token_issued` payload 是否含 `expires_in_secs` 键的断言面。
 async fn assert_ttl_key(
-    lt: &Arc<lingtai_core::Lingtai>,
+    lt: &Arc<lingtai_memory::Lingtai>,
     username: &str,
     expect_present: bool,
     ctx: &str,
 ) {
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &["user.token_issued".to_string()],
     )
@@ -1171,11 +1177,11 @@ async fn assert_ttl_key(
 
 /// 最后一枚「login」标签行的 expires_at 与 now 的差（秒）落在预期区间。
 async fn assert_expiry_delta(
-    lt: &Arc<lingtai_core::Lingtai>,
+    lt: &Arc<lingtai_memory::Lingtai>,
     username: &str,
     expect_secs: std::ops::RangeInclusive<i64>,
 ) {
-    let rows = lingtai_core::backend::StoreBackend::list_tokens(&*lt.store, username)
+    let rows = lingtai_store::backend::StoreBackend::list_tokens(&*lt.store, username)
         .await
         .unwrap();
     let exp = rows

@@ -5,11 +5,11 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use lingtai_core::backend::{ScopeSel, TimeRange};
-use lingtai_core::index::MemFilter;
-use lingtai_core::model::MemoryType;
 use lingtai_dream::encode::DEFAULT_OWNER;
 use lingtai_mcp::MemoryDto;
+use lingtai_search::index::MemFilter;
+use lingtai_store::backend::{ScopeSel, TimeRange};
+use lingtai_types::model::MemoryType;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -318,7 +318,7 @@ pub(super) async fn search(
     // 存储错丢块）键不出现——`skip_serializing_if` 空语义，既有响应形状
     // 零漂移。hops 取门面槽（serve 启动按 `[dream.entity_graph] hops` 钳后
     // 注入）。
-    let graph_dtos: Vec<lingtai_mcp::GraphHitDto> = match lingtai_core::graph_hits_anchor(
+    let graph_dtos: Vec<lingtai_mcp::GraphHitDto> = match lingtai_graph::graph_hits_anchor(
         p.scope.as_deref(),
     ) {
         Some(scope) => match lt
@@ -364,7 +364,7 @@ pub(super) async fn search(
     // 早退未调——transcript 通道内自行判定，无重复调用面）。存储错
     // fail-open 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn
     // 与 MCP direct 面同文——单点 grep 双面）。
-    let pre_rewrite: Option<lingtai_core::RewriteProduct> = rewritten_query
+    let pre_rewrite: Option<lingtai_search::engine::RewriteProduct> = rewritten_query
         .clone()
         .map(|kw| (kw, rewritten_time.clone()));
     let t_owner = guard.user().unwrap_or(DEFAULT_OWNER).to_string();

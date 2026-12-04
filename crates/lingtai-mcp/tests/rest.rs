@@ -3,12 +3,12 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use lingtai_mcp::{
     DirectBackend, MemoryAddRequest, MemoryBackend, RestBackend, SessionCaptureEvent,
     render_skill_md,
 };
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use wiremock::matchers::{self, body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

@@ -16,13 +16,13 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{StatusCode, header};
-use lingtai_core::Lingtai;
-use lingtai_core::backend::StoreBackend;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::ldap::MockVerifier;
 use lingtai_server::oauth::{OAuthCfg, OAuthState};
 use lingtai_server::{AppState, LdapCfg, build_router_with_identities};
+use lingtai_store::backend::StoreBackend;
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（cookie 呈递即超管 "default"——authorize 同意页

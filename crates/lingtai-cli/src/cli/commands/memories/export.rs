@@ -40,14 +40,14 @@ pub fn export_cmd(args: ExportArgs) -> Result<PathBuf> {
             data_dir.display()
         );
     }
-    let store: std::sync::Arc<dyn lingtai_core::backend::StoreBackend> = std::sync::Arc::new(
-        lingtai_core::sqlite::SqliteStore::open(&db)
+    let store: std::sync::Arc<dyn lingtai_store::backend::StoreBackend> = std::sync::Arc::new(
+        lingtai_store::sqlite::SqliteStore::open(&db)
             .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
     );
     let rt = tokio::runtime::Runtime::new()?;
     let root = match owner.as_deref() {
         Some(u) => {
-            let (root, n) = rt.block_on(lingtai_core::export::export_user(
+            let (root, n) = rt.block_on(lingtai_store::export::export_user(
                 store.as_ref(),
                 u,
                 out,
@@ -63,9 +63,9 @@ pub fn export_cmd(args: ExportArgs) -> Result<PathBuf> {
             root
         }
         None => {
-            let root = rt.block_on(lingtai_core::export::export_all(store.as_ref(), out))?;
+            let root = rt.block_on(lingtai_store::export::export_all(store.as_ref(), out))?;
             if with_transcripts {
-                let n = rt.block_on(lingtai_core::export::export_transcripts(
+                let n = rt.block_on(lingtai_store::export::export_transcripts(
                     store.as_ref(),
                     out,
                     transcript_max_chars,
@@ -95,7 +95,7 @@ mod tests {
             out: Some(out.path().join("export")),
             data_dir: Some(dir.path().to_path_buf()),
             with_transcripts: false,
-            transcript_max_chars: lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            transcript_max_chars: lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
             owner: None,
         })
         .expect_err("缺 lingtai.db 必须报错");
@@ -123,14 +123,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seed = tokio::runtime::Runtime::new().unwrap();
         seed.block_on(async {
-            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
-            lt.add(lingtai_core::model::NewMemory {
-                type_: lingtai_core::model::MemoryType::Semantic,
+            let lt = lingtai_memory::Lingtai::open(dir.path()).unwrap();
+            lt.add(lingtai_types::model::NewMemory {
+                type_: lingtai_types::model::MemoryType::Semantic,
                 scope: "personal:hjx".into(),
                 title: Some("导出正路".into()),
                 body: "sqlite 数据目录必须照常导出".into(),
                 confidence: 0.9,
-                status: lingtai_core::model::MemoryStatus::Active,
+                status: lingtai_types::model::MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
@@ -145,12 +145,12 @@ mod tests {
         // 库里种一条 transcript（SqliteStore 直写，门面无必要）
         {
             let store =
-                lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+                lingtai_store::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(
-                lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+                lingtai_store::backend::StoreBackend::upsert_transcript_tristate_timed(
                     &store,
-                    &lingtai_core::model::NewTranscript {
+                    &lingtai_types::model::NewTranscript {
                         owner: "default".into(),
                         machine: "m1".into(),
                         project: "demo".into(),
@@ -170,7 +170,7 @@ mod tests {
             out: Some(out.path().to_path_buf()),
             data_dir: Some(dir.path().to_path_buf()),
             with_transcripts: false,
-            transcript_max_chars: lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            transcript_max_chars: lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
             owner: None,
         })
         .unwrap();
@@ -190,14 +190,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seed = tokio::runtime::Runtime::new().unwrap();
         seed.block_on(async {
-            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
-            lt.add(lingtai_core::model::NewMemory {
-                type_: lingtai_core::model::MemoryType::Semantic,
+            let lt = lingtai_memory::Lingtai::open(dir.path()).unwrap();
+            lt.add(lingtai_types::model::NewMemory {
+                type_: lingtai_types::model::MemoryType::Semantic,
                 scope: "personal:hjx".into(),
                 title: Some("双导出".into()),
                 body: "记忆层与原文层同根并存的导出验证".into(),
                 confidence: 0.9,
-                status: lingtai_core::model::MemoryStatus::Active,
+                status: lingtai_types::model::MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
@@ -209,12 +209,12 @@ mod tests {
         });
         let tid = {
             let store =
-                lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+                lingtai_store::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(
-                lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+                lingtai_store::backend::StoreBackend::upsert_transcript_tristate_timed(
                     &store,
-                    &lingtai_core::model::NewTranscript {
+                    &lingtai_types::model::NewTranscript {
                         owner: "default".into(),
                         machine: "m1".into(),
                         project: "demo".into(),
@@ -258,14 +258,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let seed = tokio::runtime::Runtime::new().unwrap();
         let u1_id = seed.block_on(async {
-            let lt = lingtai_core::Lingtai::open(dir.path()).unwrap();
-            let nm = |scope: &str, body: &str| lingtai_core::model::NewMemory {
-                type_: lingtai_core::model::MemoryType::Semantic,
+            let lt = lingtai_memory::Lingtai::open(dir.path()).unwrap();
+            let nm = |scope: &str, body: &str| lingtai_types::model::NewMemory {
+                type_: lingtai_types::model::MemoryType::Semantic,
                 scope: scope.into(),
                 title: None,
                 body: body.into(),
                 confidence: 0.9,
-                status: lingtai_core::model::MemoryStatus::Active,
+                status: lingtai_types::model::MemoryStatus::Active,
                 tags: vec![],
                 sources: vec![],
                 expires_at: None,
@@ -289,13 +289,13 @@ mod tests {
         // transcripts：u1/u2 各一（SqliteStore 直写，门面无必要）
         {
             let store =
-                lingtai_core::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
+                lingtai_store::sqlite::SqliteStore::open(&dir.path().join("lingtai.db")).unwrap();
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
                 for (owner, session) in [("u1", "s1"), ("u2", "s2")] {
-                    lingtai_core::backend::StoreBackend::upsert_transcript_tristate_timed(
+                    lingtai_store::backend::StoreBackend::upsert_transcript_tristate_timed(
                         &store,
-                        &lingtai_core::model::NewTranscript {
+                        &lingtai_types::model::NewTranscript {
                             owner: owner.into(),
                             machine: "m1".into(),
                             project: "demo".into(),

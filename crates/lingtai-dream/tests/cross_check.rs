@@ -18,12 +18,12 @@
 //! `conflicts.opened` 事件（payload conflict_id/left/right/kind additive）
 //! ；非触发分支（supersede/coexist/consistent/unverifiable）零落行。
 
-use lingtai_core::EVENT_CONFLICT_OPENED;
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
-use lingtai_core::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
-use lingtai_core::vector::Embedder;
 use lingtai_dream::cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
+use lingtai_llm::{ChatCfg, ChatClient, EmbedCfg};
+use lingtai_memory::Lingtai;
+use lingtai_memory::events::EVENT_CONFLICT_OPENED;
+use lingtai_search::vector::Embedder;
+use lingtai_types::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -119,7 +119,7 @@ async fn active_memory(
     scope: &str,
     title: &str,
     body: &str,
-) -> lingtai_core::model::Memory {
+) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: scope.into(),

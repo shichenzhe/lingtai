@@ -82,7 +82,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use lingtai_core::llm::{ChatCfg, ChatClient};
+use lingtai_llm::{ChatCfg, ChatClient};
 use regex::Regex;
 
 // ---- 常量（目标配比：brief 精确值） ----

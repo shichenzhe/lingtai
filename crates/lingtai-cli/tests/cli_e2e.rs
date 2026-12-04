@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, RestBackend};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
 
 #[track_caller]

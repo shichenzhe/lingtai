@@ -76,12 +76,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::redact::redact_text;
 use anyhow::Context as _;
-use lingtai_core::Lingtai;
-use lingtai_core::backend::normalize_entity_name;
-use lingtai_core::llm::ChatClient;
-use lingtai_core::model::{Memory, MemoryStatus, NewEvent};
-use lingtai_core::redact::redact_text;
+use lingtai_llm::ChatClient;
+use lingtai_memory::Lingtai;
+use lingtai_store::backend::normalize_entity_name;
+use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
 use crate::common::{
     DEFAULT_OWNER, is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence,
@@ -869,7 +869,7 @@ fn clean_extraction(raw: &str) -> anyhow::Result<(Vec<CleanEntity>, Vec<CleanRel
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::model::MemoryType;
+    use lingtai_types::model::MemoryType;
 
     fn mem(id: &str, scope: &str, created_at: &str) -> Memory {
         Memory {

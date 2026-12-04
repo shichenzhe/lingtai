@@ -19,7 +19,7 @@
 //! - **超管同受门**：门禁在身份/ACL 判定之后的写路径上，不区分角色
 //!   （治理开关不分身份）；缺省空列表时所有写入与现状逐位一致。
 
-use lingtai_core::backend::ScopeSel;
+use lingtai_store::backend::ScopeSel;
 
 /// 写入门禁配置（`[governance]` 段，M12 新增，整段可缺省）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
@@ -44,9 +44,9 @@ pub struct GovernanceCfg {
 /// 自动审策略构建（serve 接线单点）：`auto_approve_min_confidence` 是
 /// 主开关——None（含 floor-only 形态）恒 None（关）；Some(min) 带 floor
 /// 透传。
-pub fn auto_review_policy(cfg: &GovernanceCfg) -> Option<lingtai_core::AutoReviewPolicy> {
+pub fn auto_review_policy(cfg: &GovernanceCfg) -> Option<lingtai_memory::AutoReviewPolicy> {
     cfg.auto_approve_min_confidence
-        .map(|min| lingtai_core::AutoReviewPolicy {
+        .map(|min| lingtai_memory::AutoReviewPolicy {
             min_confidence: min,
             conflict_floor: cfg.auto_approve_conflict_floor,
         })
@@ -215,7 +215,7 @@ mod tests {
         };
         assert_eq!(
             auto_review_policy(&both),
-            Some(lingtai_core::AutoReviewPolicy {
+            Some(lingtai_memory::AutoReviewPolicy {
                 min_confidence: 0.8,
                 conflict_floor: Some(1.5),
             })

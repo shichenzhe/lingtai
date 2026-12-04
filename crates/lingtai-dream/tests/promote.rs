@@ -21,16 +21,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::backend::Role;
-use lingtai_core::llm::{ChatCfg, ChatClient, EmbedCfg};
-use lingtai_core::model::{Memory, MemoryStatus, MemoryType, NewMemory};
-use lingtai_core::vector::Embedder;
 use lingtai_dream::encode::content_hash16;
 use lingtai_dream::promote::{
     GENERALIZE_SYSTEM_PROMPT, PROMOTE_SYSTEM_PROMPT, generalize_memo_key, promote_memo_key,
 };
 use lingtai_dream::promote_pass;
+use lingtai_llm::{ChatCfg, ChatClient, EmbedCfg};
+use lingtai_memory::Lingtai;
+use lingtai_search::vector::Embedder;
+use lingtai_store::backend::Role;
+use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewMemory};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

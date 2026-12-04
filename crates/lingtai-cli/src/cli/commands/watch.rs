@@ -577,7 +577,7 @@ pub fn execute(args: WatchArgs) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
     // M8-T2：[client] auth_token（LINGTAI_TOKEN env 优先）经 default_headers
     // 注入 push/pull 全部请求；未配置 = 不发送（鉴权关闭态现状兼容）
-    let client = lingtai_core::http::lingtai_client()
+    let client = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
@@ -632,10 +632,10 @@ pub fn execute(args: WatchArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
-    use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
     use lingtai_mcp::{DirectBackend, MemServer};
+    use lingtai_memory::Lingtai;
     use lingtai_server::{AppState, build_router, build_router_with_auth};
+    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
     use std::sync::Arc;
 
     /// 测试目录守卫（T-C3 TMPDIR 泄漏修复）：本模块的 serve 任务持有
@@ -715,7 +715,7 @@ mod tests {
     }
 
     /// 播种一条 active 文件记忆（sources 指定 rel）。
-    async fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_core::model::Memory {
+    async fn seed_file_memory(lt: &Lingtai, rel: &str, body: &str) -> lingtai_types::model::Memory {
         lt.add(NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
@@ -818,7 +818,7 @@ mod tests {
         let base = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
 
         // 与 execute 同款构造：no_proxy（自有面直连）+ timeout + default_headers
-        let authed = lingtai_core::http::lingtai_client()
+        let authed = lingtai_llm::http::lingtai_client()
             .timeout(HTTP_TIMEOUT)
             .default_headers(lingtai_mcp::auth_headers(Some(TOK)))
             .build()

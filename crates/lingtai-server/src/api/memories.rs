@@ -5,9 +5,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use lingtai_core::backend::{Role, ScopeSel, TimeRange, normalize_bound};
-use lingtai_core::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
+use lingtai_store::backend::{Role, ScopeSel, TimeRange, normalize_bound};
+use lingtai_types::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -228,7 +228,7 @@ pub(super) async fn patch_memory(
         // M85（快审 F1）：expires_at 传入即归一（fail-fast 400），不传保留
         // 旧值——TTL 写后可改（typo 抢救/续期正门）。
         let expires_at = match &req.expires_at {
-            Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
+            Some(raw) => Some(lingtai_store::backend::normalize_expires_at(raw)?),
             None => old.expires_at.clone(),
         };
         // M96（T4，R-M96-T1a+spec §三）：trigger_at 传入即归一（fail-fast
@@ -236,7 +236,7 @@ pub(super) async fn patch_memory(
         // 归一单点收口（update 路径 store 不再归一，expires_at 同款）。
         let (trigger_at, fired_at) = match &req.trigger_at {
             Some(raw) => (
-                Some(lingtai_core::backend::normalize_trigger_at(raw)?),
+                Some(lingtai_store::backend::normalize_trigger_at(raw)?),
                 None,
             ),
             None => (old.trigger_at.clone(), old.fired_at.clone()),
@@ -257,7 +257,7 @@ pub(super) async fn patch_memory(
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
         let updated = lt
-            .update(&id, &merged, &actor, lingtai_core::reasons::EDIT_VIA_PATCH)
+            .update(&id, &merged, &actor, lingtai_types::reasons::EDIT_VIA_PATCH)
             .await?;
         Ok((to_dto(&updated), reembed))
     }
@@ -783,13 +783,13 @@ pub(super) struct UpsertBySourceRequest {
 /// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
 enum UpsertAction {
     /// 新 source → add
-    Created(lingtai_core::model::Memory),
+    Created(lingtai_types::model::Memory),
     /// 既有条目 → update
-    Updated(lingtai_core::model::Memory),
+    Updated(lingtai_types::model::Memory),
     /// 条目较新且内容不同 → 拒更新（R-M2-15）
-    SkippedStale(lingtai_core::model::Memory),
+    SkippedStale(lingtai_types::model::Memory),
     /// 内容相同 → no-op（防回环内容比对守门的服务端镜像）
-    Unchanged(lingtai_core::model::Memory),
+    Unchanged(lingtai_types::model::Memory),
 }
 
 /// 条目 modified_at（RFC3339 UTC）→ epoch 秒；解析失败按 0（视为最旧——
@@ -829,7 +829,7 @@ pub(super) async fn upsert_by_source(
     // 判存（提到权限门外）：前缀扫描后逐条核对 sources **精确含**该 source
     // （memories_by_source 是前缀匹配，`lt:file:a.md` 会误中 `lt:file:a.md2`）
     let existing = {
-        let probed: anyhow::Result<Option<lingtai_core::model::Memory>> = async {
+        let probed: anyhow::Result<Option<lingtai_types::model::Memory>> = async {
             let ids = lt.store.memories_by_source(&req.source).await?;
             let mut found = None;
             for id in ids {
@@ -893,7 +893,7 @@ pub(super) async fn upsert_by_source(
                     sources,
                     // M85（快审 F3）：传入即归一设值、不传保旧（PATCH 同款）
                     expires_at: match &req.expires_at {
-                        Some(raw) => Some(lingtai_core::backend::normalize_expires_at(raw)?),
+                        Some(raw) => Some(lingtai_store::backend::normalize_expires_at(raw)?),
                         None => old.expires_at.clone(),
                     },
                     // M96（T2 接线/T4 归一 R-M96-T1a）：import 逃生舱读回
@@ -905,7 +905,7 @@ pub(super) async fn upsert_by_source(
                     // 重置 fired_at」是 PATCH/memory_edit 内容编辑面口径
                     //（spec §三），非导入还原面（T2 审查顾虑②裁定）。
                     trigger_at: match req.trigger_at.as_deref().filter(|s| !s.trim().is_empty()) {
-                        Some(raw) => Some(lingtai_core::backend::normalize_trigger_at(raw)?),
+                        Some(raw) => Some(lingtai_store::backend::normalize_trigger_at(raw)?),
                         None => old.trigger_at.clone(),
                     },
                     fired_at: req
@@ -919,7 +919,7 @@ pub(super) async fn upsert_by_source(
                         &old.id,
                         &merged,
                         &actor,
-                        &lingtai_core::reasons::watch_upsert(req.mtime),
+                        &lingtai_types::reasons::watch_upsert(req.mtime),
                     )
                     .await?;
                 Ok(UpsertAction::Updated(updated))
@@ -1108,7 +1108,7 @@ pub(super) async fn due_list(
             &now,
             window,
             p.scope.as_deref(),
-            lingtai_core::backend::DUE_CATALOG_LIMIT,
+            lingtai_store::backend::DUE_CATALOG_LIMIT,
         )
         .await;
     match res {
@@ -1137,7 +1137,7 @@ pub(super) async fn due_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtai_core::Lingtai;
+    use lingtai_memory::Lingtai;
 
     /// 构造仅 scope 不同的最小 Memory（预取判定只消费 scope）。
     fn mem_in(scope: &str) -> Memory {

@@ -20,11 +20,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
-use lingtai_core::backend::StoreBackend;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::{AppState, build_router_with_identities};
+use lingtai_store::backend::StoreBackend;
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。

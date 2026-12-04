@@ -9,7 +9,7 @@
 //! `X-Lingtai-Delivery`（投递 ULID，接收方对账去重）/ `X-Lingtai-
 //! Signature: sha256=<HMAC-SHA256(secret, body)>`（R-M64-6 手写 ipad/
 //! opad，R-M8-2 不引 subtle 同精神——RFC 4231 向量锁测试）。成功 = HTTP
-//! 2xx；超时 10s；**外部端点保留系统代理**（core::http 划界注释：外部
+//! 2xx；超时 10s；**外部端点保留系统代理**（llm::http 划界注释：外部
 //! 端点非 lingtai 自有面）。
 //!
 //! 失败语义（R-M64-3 at-least-once 简化版）：attempts 记 dream_state kv
@@ -36,8 +36,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use lingtai_core::backend::WebhookRecord;
-use lingtai_core::model::NewEvent;
+use lingtai_store::backend::WebhookRecord;
+use lingtai_types::model::NewEvent;
 
 use crate::sched;
 use crate::{AppState, ServeConfig, WebhookCfg};
@@ -126,7 +126,7 @@ pub async fn tick(
 /// 单订阅投递（存储层 Err 上抛停本轮后续订阅——下轮自愈，语义同
 /// ingest「失败不推水位」；投递失败本身在内部消化为日志 + kv 计数）。
 async fn deliver_one_sub(
-    lt: &Arc<lingtai_core::Lingtai>,
+    lt: &Arc<lingtai_memory::Lingtai>,
     client: &reqwest::Client,
     sub: &WebhookRecord,
     cfg: &WebhookCfg,
@@ -335,7 +335,7 @@ fn backoff_secs(base: u64, cap: u64, attempts: u64) -> u64 {
 async fn deliver(
     client: &reqwest::Client,
     sub: &WebhookRecord,
-    ev: &lingtai_core::backend::Event,
+    ev: &lingtai_store::backend::Event,
 ) -> anyhow::Result<()> {
     let body = serde_json::to_string(&serde_json::json!({
         "id": ev.id,

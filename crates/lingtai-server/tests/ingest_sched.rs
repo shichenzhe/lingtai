@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::AppState;
 use lingtai_server::IngestCfg;
 use lingtai_server::ingest_sched::spawn_with_roots;
@@ -319,8 +319,8 @@ docs = ["{}"]
 /// 行级取回助手：`list_transcripts(include_purged)` 定位（M83 R-M83-7
 /// 治理面——tombstone 行默认缺席）+ `get_transcript` 下钻拿全文与
 /// purged_at。
-async fn transcript_row(st: &AppState, session_id: &str) -> lingtai_core::model::TranscriptRecord {
-    use lingtai_core::backend::TranscriptFilter;
+async fn transcript_row(st: &AppState, session_id: &str) -> lingtai_types::model::TranscriptRecord {
+    use lingtai_store::backend::TranscriptFilter;
     let f = TranscriptFilter {
         session_id: Some(session_id.into()),
         include_purged: true,
@@ -393,15 +393,15 @@ async fn ingest_sched_tombstones_removed_source_files() {
 
     // 派生记忆宿主：active 记忆经 `lt:t:` 行 id 指针引用 a 行——R-M93-5
     //「派生记忆不动」的行为锚
-    let mem_src = lingtai_core::model::NewMemory {
+    let mem_src = lingtai_types::model::NewMemory {
         title: Some("甲文档派生".into()),
         body: "从文档甲提炼的语义".into(),
-        status: lingtai_core::model::MemoryStatus::Active,
+        status: lingtai_types::model::MemoryStatus::Active,
         sources: vec![format!("lt:t:{}:{}:{}", ra.machine, "20261130", ra.id)],
         ..Default::default()
     };
     let mem = st.lt.store.add_memory(&mem_src).await.unwrap();
-    assert_eq!(mem.status, lingtai_core::model::MemoryStatus::Active);
+    assert_eq!(mem.status, lingtai_types::model::MemoryStatus::Active);
 
     // 删 a → 轮 2：孤儿清理
     std::fs::remove_file(&a).unwrap();
@@ -440,7 +440,7 @@ async fn ingest_sched_tombstones_removed_source_files() {
     );
     // 派生记忆不动：仍 active、body 不变（R-M93-5）
     let m2 = st.lt.store.get_memory(&mem.id).await.unwrap().unwrap();
-    assert_eq!(m2.status, lingtai_core::model::MemoryStatus::Active);
+    assert_eq!(m2.status, lingtai_types::model::MemoryStatus::Active);
     assert_eq!(m2.body, "从文档甲提炼的语义");
 
     // 放回 a（mtime = 现在，较摄取时更新）→ 轮 3：重新摄取 + purged_at
@@ -467,7 +467,7 @@ async fn ingest_sched_tombstones_removed_source_files() {
     let m3 = st.lt.store.get_memory(&mem.id).await.unwrap().unwrap();
     assert_eq!(
         m3.status,
-        lingtai_core::model::MemoryStatus::Active,
+        lingtai_types::model::MemoryStatus::Active,
         "恢复是 Growth 非 Rewrite：不软失效派生记忆"
     );
 }

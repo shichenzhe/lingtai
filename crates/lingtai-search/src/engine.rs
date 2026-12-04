@@ -1,7 +1,7 @@
 //! 检索引擎：Lingtai 门面检索方法族的领域实现（BM25/向量双路融合 +
 //! rerank + transcripts 段通道 + 嵌入回填），组合索引部件与存储视图。
 //! 调参经 [`SearchTuning`] 一次赋值（原 13 个 set_* 收敛）；门面
-//! （lingtai-core）持本引擎并一行委托。
+//! （lingtai-memory::facade）持本引擎并一行委托。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,8 +18,8 @@ use crate::index::{HitExplain, Indexer, MemFilter, SearchHit, TranscriptIndexer}
 use crate::timeannot::TranscriptRender;
 use crate::vector::{Embedder, Reranker, recency_boost, rrf_fuse};
 
-// 检索域组装面单点：调参结构经 engine 模块对外（core shim 经此转发
-// `lingtai_core::SearchTuning` 路径）。
+// 检索域组装面单点：调参结构经 engine 模块对外
+// （`lingtai_search::engine::SearchTuning` 单点可达）。
 pub use crate::tuning::SearchTuning;
 
 /// 纯 BM25 加权路径的候选窗上限（M6-B1 钳制）：窗口取

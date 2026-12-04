@@ -22,11 +22,11 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
-use lingtai_core::Lingtai;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::session_summary::GenState;
 use lingtai_server::{AppState, ServeConfig, build_router, run};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript};
 use std::path::Path;
 use tower::ServiceExt;
 
@@ -1135,8 +1135,8 @@ fn transcript_vec_total(data_dir: &Path) -> i64 {
 /// 缺席（R-M56-3 transcripts 不动）由 counts 面（transcripts=2）锚定。
 #[tokio::test]
 async fn purge_full_cleans_transcript_vectors_and_segment_index() {
-    use lingtai_core::llm::EmbedCfg;
-    use lingtai_core::vector::Embedder;
+    use lingtai_llm::EmbedCfg;
+    use lingtai_search::vector::Embedder;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
 

@@ -18,3 +18,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# tests/graph_hits.rs 的 TouchFail 全量转发 impl：latest_event_payloads
+# 签名含 serde_json::Value（批 13b T5 实测所需——plan「graph Cargo 零改」
+# 漏记此面，记档偏离）
+serde_json.workspace = true

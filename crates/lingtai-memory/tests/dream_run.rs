@@ -4,8 +4,8 @@
 //! run_id 不被覆盖 / 门面外直写 store 零注入（非 dream 路径不感知，
 //! 零漂移）。夹具沿 tests/feedback.rs（Lingtai::open 临时目录）。
 
-use lingtai_core::Lingtai;
-use lingtai_core::model::NewEvent;
+use lingtai_memory::Lingtai;
+use lingtai_types::model::NewEvent;
 
 fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()

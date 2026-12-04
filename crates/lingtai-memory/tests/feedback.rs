@@ -1,7 +1,8 @@
 //! M52 反馈信号门面（spec §4）：枚举校验 / NotFound 兜底 / 事件落库形态。
 //! 夹具沿 tests/proposals.rs（Lingtai::open 临时目录 + active 记忆 helper）。
-use lingtai_core::model::*;
-use lingtai_core::{EVENT_MEMORY_FEEDBACK, Lingtai};
+use lingtai_memory::Lingtai;
+use lingtai_memory::events::EVENT_MEMORY_FEEDBACK;
+use lingtai_types::model::*;
 
 // ---- 夹具（tests/proposals.rs 的 Lingtai::open 临时目录形态） ----
 

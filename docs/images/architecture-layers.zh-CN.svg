@@ -63,7 +63,7 @@
   <text x="805" y="180" font-size="12.5" font-weight="bold" fill="#202124" text-anchor="middle">crate 对应</text>
   <g>
     <rect x="690" y="190" width="230" height="44" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-dasharray="4 3"/>
-    <text x="805" y="217" font-size="13" fill="#202124" text-anchor="middle">lingtai-core · L0</text>
+    <text x="805" y="217" font-size="13" fill="#202124" text-anchor="middle">lingtai-store · L0</text>
   </g>
   <g>
     <rect x="690" y="246" width="230" height="44" rx="8" fill="#FFFFFF" stroke="#4285F4" stroke-dasharray="4 3"/>

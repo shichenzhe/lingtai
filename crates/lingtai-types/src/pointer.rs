@@ -1,6 +1,6 @@
 //! 指针族纯解析原语（零 IO）：`lt:t:` 两代指针（旧 ULID 行 id / 新内容
 //! 寻址 hash16）与 scope/日期面解析判定。展示语义 resolver 复合
-//! StoreBackend，留 lingtai-core::tpointer（此处全量 re-export）。
+//! StoreBackend（resolver 本体在 lingtai-store::tpointer_store）。
 
 use crate::model::TranscriptRecord;
 

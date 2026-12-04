@@ -40,7 +40,7 @@
 //! - direction 校验统一（携带项）：超管分支不再静默忽略非法值
 //!   （?direction=sideways → 400）。
 //!
-//! PG 等价（handoff_reachable 脏行防御谓词，R-M46-3-2）在 lingtai-core
+//! PG 等价（handoff_reachable 脏行防御谓词，R-M46-3-2）在 lingtai-store
 //! tests/handoffs.rs 双臂等价套锁定；本文件走 sqlite 生产全链。
 
 mod common;
@@ -52,11 +52,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use lingtai_core::Lingtai;
-use lingtai_core::backend::StoreBackend;
-use lingtai_core::model::NewEvent;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
+use lingtai_store::backend::StoreBackend;
+use lingtai_types::model::NewEvent;
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（[server] auth_token 的等价入参）。

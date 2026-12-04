@@ -8,7 +8,7 @@
 //! 最后超管锁死三动作拒绝；权限门（非超管 403 / 未认证 401 全六端点）；
 //! 五类审计事件（actor=操作超管，payload 含 username 不含 token）；
 //! 三通道经 DB 解析不变（Bearer / X-Lingtai-Token / cookie）。
-//! users DAO 的双后端（PG）等价在 lingtai-core 参数化用例锁定，此处
+//! users DAO 的双后端（PG）等价在 lingtai-store 参数化用例锁定，此处
 //! sqlite 走生产全链。
 
 mod common;
@@ -249,7 +249,7 @@ async fn users_lifecycle_and_plaintext_never_stored() {
     );
     // 审计事件随链路落全（见独立用例断言 payload 形状）
     let kinds: Vec<String> =
-        lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 20)
+        lingtai_store::backend::StoreBackend::list_recent_events(&*lt.store, 20)
             .await
             .unwrap()
             .into_iter()
@@ -276,7 +276,7 @@ async fn user_audit_events_actor_and_payload_shape() {
     bearer(&app, BOOTSTRAP, "POST", "/api/users/bob/reset-token", "").await;
     bearer(&app, BOOTSTRAP, "DELETE", "/api/users/bob", "").await;
 
-    let payloads = lingtai_core::backend::StoreBackend::latest_event_payloads(
+    let payloads = lingtai_store::backend::StoreBackend::latest_event_payloads(
         &*lt.store,
         &[
             "user.created".to_string(),
@@ -300,7 +300,7 @@ async fn user_audit_events_actor_and_payload_shape() {
         );
     }
     // actor：bootstrap 操作者 = human:default
-    let events = lingtai_core::backend::StoreBackend::list_recent_events(&*lt.store, 10)
+    let events = lingtai_store::backend::StoreBackend::list_recent_events(&*lt.store, 10)
         .await
         .unwrap();
     assert!(
@@ -531,15 +531,15 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
         assert_eq!(resp.status(), StatusCode::OK);
     }
     // alice 的 personal 库落一条记忆（软数据）
-    let m = lingtai_core::backend::StoreBackend::add_memory(
+    let m = lingtai_store::backend::StoreBackend::add_memory(
         &*lt.store,
-        &lingtai_core::model::NewMemory {
-            type_: lingtai_core::model::MemoryType::Semantic,
+        &lingtai_types::model::NewMemory {
+            type_: lingtai_types::model::MemoryType::Semantic,
             scope: "personal:alice".into(),
             title: Some("级联锚点".into()),
             body: "delete 用户后本条仍在".into(),
             confidence: 0.5,
-            status: lingtai_core::model::MemoryStatus::Active,
+            status: lingtai_types::model::MemoryStatus::Active,
             tags: vec![],
             sources: vec![],
             expires_at: None,
@@ -563,7 +563,7 @@ async fn users_delete_cascades_scope_acl_only_same_user_rows() {
         "alice 的 ACL 行级联清理，bob 行保留"
     );
     assert!(
-        lingtai_core::backend::StoreBackend::get_memory(&*lt.store, &m.id)
+        lingtai_store::backend::StoreBackend::get_memory(&*lt.store, &m.id)
             .await
             .unwrap()
             .is_some(),
@@ -742,7 +742,7 @@ async fn users_patch_is_admin_gates_and_audit_shape() {
     )
     .await;
 
-    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+    let events = lingtai_store::backend::StoreBackend::list_events_by_kind(
         &*lt.store,
         "user.role_changed",
         10,
@@ -859,7 +859,7 @@ async fn users_tokens_list_revoke_idempotent_and_reset_semantics() {
     let _bob_tok = create_user_via_api(&app, BOOTSTRAP, "bob", false).await;
     // 第二枚经 DAO 直发（REST 无签发面——login 管道的签发在 ldap_login.rs 锁）
     let tok_b = "b".repeat(64);
-    let id_b = lingtai_core::backend::StoreBackend::issue_token(
+    let id_b = lingtai_store::backend::StoreBackend::issue_token(
         &*lt.store,
         "alice",
         &sha256_hex_of(&tok_b),
@@ -1046,7 +1046,7 @@ async fn users_tokens_gates_and_revoked_audit_shape() {
     )
     .await;
 
-    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+    let events = lingtai_store::backend::StoreBackend::list_events_by_kind(
         &*lt.store,
         "user.token_revoked",
         10,
@@ -1113,7 +1113,7 @@ async fn login_label_clamped_to_128_chars() {
     );
 
     // 审计：token_issued 事件 payload 的 label 同为 clamp 后值
-    let events = lingtai_core::backend::StoreBackend::list_events_by_kind(
+    let events = lingtai_store::backend::StoreBackend::list_events_by_kind(
         &*lt.store,
         "user.token_issued",
         5,

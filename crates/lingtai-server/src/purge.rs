@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use lingtai_core::backend::{PurgeCounts, PurgeScope};
+use lingtai_store::backend::{PurgeCounts, PurgeScope};
 
 use crate::AppState;
 

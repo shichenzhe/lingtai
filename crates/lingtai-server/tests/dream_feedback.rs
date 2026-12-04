@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::model::{MemoryStatus, MemoryType, NewMemory};
 use lingtai_dream::feedback::{FEEDBACK_CURSOR_KEY, FeedbackCfg, feedback_pass};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 
 fn cfg(floor: u32, actors: u32, window: u64) -> FeedbackCfg {
     FeedbackCfg {
@@ -70,7 +70,7 @@ async fn feedback_pass_quarantines_on_threshold() {
         .store
         .list_conflicts(
             Some("hjx"),
-            &[lingtai_core::model::ConflictStatus::Open],
+            &[lingtai_types::model::ConflictStatus::Open],
             10,
         )
         .await
@@ -80,7 +80,7 @@ async fn feedback_pass_quarantines_on_threshold() {
     assert_eq!(rows[0].right_id, None, "单侧形态");
     assert_eq!(
         rows[0].kind,
-        lingtai_core::model::ConflictKind::AuditUnverifiable
+        lingtai_types::model::ConflictKind::AuditUnverifiable
     );
     assert!(
         rows[0]
@@ -137,7 +137,7 @@ async fn feedback_pass_disabled_zero_floor_zero_drift() {
     assert!(cursor.is_none(), "游标不动");
     let rows = lt
         .store
-        .list_conflicts(None, &[lingtai_core::model::ConflictStatus::Open], 10)
+        .list_conflicts(None, &[lingtai_types::model::ConflictStatus::Open], 10)
         .await
         .unwrap();
     assert!(rows.is_empty());

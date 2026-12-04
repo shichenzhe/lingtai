@@ -4,10 +4,12 @@
 //! 服务的跨域检索副作用端口。
 
 pub mod events;
+pub mod facade;
 pub mod hooks;
 pub mod ledger;
 pub mod service;
 
+pub use facade::Lingtai;
 pub use hooks::{LedgerHooks, WriteHooks};
 pub use ledger::LedgerService;
 pub use service::{AutoReviewPolicy, MemoryService};

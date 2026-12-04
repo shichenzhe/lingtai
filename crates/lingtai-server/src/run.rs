@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use lingtai_core::Lingtai;
-use lingtai_core::SearchTuning;
-use lingtai_core::vector::{Embedder, Reranker};
 use lingtai_identity::ldap::validate_ldap;
 use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
+use lingtai_search::engine::SearchTuning;
+use lingtai_search::vector::{Embedder, Reranker};
 
 use crate::auth;
 use crate::backup;
@@ -203,7 +203,7 @@ pub(crate) async fn effective_auth_identities(
     let bootstrap = bootstrap.expect("上方已判 None 分支返回");
     // 双源撞值探测（不炸：bootstrap 优先 + warn 指引 reset）
     let bootstrap_hash = auth::sha256_hex(&bootstrap);
-    match lingtai_core::backend::StoreBackend::find_user_by_token_hash(&*lt.store, &bootstrap_hash)
+    match lingtai_store::backend::StoreBackend::find_user_by_token_hash(&*lt.store, &bootstrap_hash)
         .await
     {
         Ok(Some(u)) => tracing::warn!(

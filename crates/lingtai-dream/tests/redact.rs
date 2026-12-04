@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
-use lingtai_core::Lingtai;
-use lingtai_core::llm::{ChatCfg, ChatClient};
-use lingtai_core::model::{MemoryStatus, MemoryType, NewTranscript};
+use lingtai_llm::{ChatCfg, ChatClient};
+use lingtai_memory::Lingtai;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewTranscript};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -183,7 +183,7 @@ async fn audit_redacts_memory_and_transcript_input() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     // 造一条 active episodic（sources 指向 transcript）
-    let m = lingtai_core::model::NewMemory {
+    let m = lingtai_types::model::NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
         title: Some("连接串记录".into()),
@@ -215,7 +215,7 @@ async fn audit_redacts_memory_and_transcript_input() {
         .unwrap()
         .record;
     // sources 换成 transcript 指针
-    let updated = lingtai_core::model::NewMemory {
+    let updated = lingtai_types::model::NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
         title: Some("连接串记录".into()),
@@ -273,7 +273,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
             .await
             .unwrap()
             .record;
-        let m = lingtai_core::model::NewMemory {
+        let m = lingtai_types::model::NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
             title: Some(format!("连接池经验{i}")),
@@ -335,7 +335,7 @@ async fn merge_redacts_pair_input() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     for i in 0..2 {
-        let m = lingtai_core::model::NewMemory {
+        let m = lingtai_types::model::NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
             title: Some(format!("重复经验{i}")),
@@ -438,7 +438,7 @@ async fn upgrade_redacts_proposal_title() {
             .await
             .unwrap()
             .record;
-        let m = lingtai_core::model::NewMemory {
+        let m = lingtai_types::model::NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
             title: Some(format!("连接池经验{i}")),
@@ -507,7 +507,7 @@ async fn audit_redacts_correction_in_new_entry_body() {
         .await
         .unwrap()
         .record;
-    let m = lingtai_core::model::NewMemory {
+    let m = lingtai_types::model::NewMemory {
         type_: MemoryType::Episodic,
         scope: "personal:hjx".into(),
         title: Some("部署结论".into()),
@@ -557,7 +557,7 @@ async fn merge_redacts_near_miss_reason_in_event() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
     for i in 0..2 {
-        let m = lingtai_core::model::NewMemory {
+        let m = lingtai_types::model::NewMemory {
             type_: MemoryType::Episodic,
             scope: "personal:hjx".into(),
             title: Some(format!("相邻经验{i}")),

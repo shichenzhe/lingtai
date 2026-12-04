@@ -33,7 +33,7 @@ pub(super) async fn graph_edge_total(backend: &RestBackend, ids: &[String]) -> R
             .append_pair("seed", id)
             .append_pair("hops", "1")
             .append_pair("scope", SCOPES[idx % SCOPES.len()]);
-        let resp = lingtai_core::http::lingtai_client()
+        let resp = lingtai_llm::http::lingtai_client()
             .build()
             .unwrap()
             .get(url)

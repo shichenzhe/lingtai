@@ -10,6 +10,7 @@
 pub mod chat;
 pub mod config;
 pub mod embed;
+pub mod http;
 pub mod rerank;
 
 pub use chat::{ChatClient, ChatCompletion};
