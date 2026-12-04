@@ -2183,6 +2183,7 @@ dependencies = [
  "lingtai-store",
  "lingtai-types",
  "neo4rs",
+ "serde_json",
  "sqlx",
  "tempfile",
  "tokio",

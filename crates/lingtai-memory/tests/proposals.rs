@@ -1,7 +1,7 @@
 //! M51 门面提案族（spec 2026-11-26 §3）：propose 审计事件 / set_status
 //! 批准分支路由三态 / 驳回零副作用 / edit apply 触发重嵌不炸。
-use lingtai_core::Lingtai;
-use lingtai_core::model::*;
+use lingtai_memory::Lingtai;
+use lingtai_types::model::*;
 
 // ---- 夹具（tests/handoffs.rs 的 Lingtai::open 临时目录形态） ----
 
