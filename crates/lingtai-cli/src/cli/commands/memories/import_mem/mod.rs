@@ -127,7 +127,7 @@ pub fn run(args: ImportArgs) -> Result<()> {
 
 /// 导入本体（run 与测试共用；`base` 为 serve 根，`auth` 可选鉴权 token）。
 /// 逐文件行 + 尾部汇总行打 stdout（数据通道），告警走 tracing（stderr）。
-// 参数面沿 CLI flag 直传位置风格（gen/eval 同款豁免）
+// 参数面沿 CLI flag 直传位置风格（generate/eval 同款豁免）
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with(
     format: Format,

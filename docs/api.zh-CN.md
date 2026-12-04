@@ -15,7 +15,7 @@
 | REST | `http://<host>:8420/api/...` | 61 route 项 / 74 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、events、治理、users、webhooks、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 11 个工具 + skills 供给面（M95） | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认；另有 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | 29 条路由 | 零 JS 浏览器控制台：审核、统计、管理面 |
-| CLI | `lingtai <子命令>` | 19 个子命令（+`config` 3 子命令） | 运维与客户端侧入口 |
+| CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
 ## 1. REST（61 route 项 / 74 个 method handler）
 
@@ -89,7 +89,7 @@
 - 谓词 = `fired_at IS NOT NULL AND fired_at > now − window AND trigger_at IS NOT NULL`（ack 双置 NULL 天然出局），`fired_at ASC` 排序（最老先呈现——待办队列语义）；响应 = `MemoryDto` 裸数组（与列表面同 schema）；
 - `window_secs` 缺省 86400（24h），饱和钳 1e11（chrono 域安全）；`scope` 收 M11 尾星语法（空串/纯空白 → 400，R-FU-2 严格式）；
 - 门沿 `GET /api/memories`：带 `scope=` 时逐段判去星基名 reader；**行级可见视图在场即无条件叠加**（ACL 精确行授根不因前缀段查询放宽子树可见性——与列表/检索面同款两层正交形态）；`now` 取服务端墙钟；
-- 目录上限 200 行、保最老（`DUE_CATALOG_LIMIT` 单源，与 MCP 面共用）；LIMIT 截断发生在行过滤前（不可见行病态堆积可挤占可见行——已记档边界）；逐行渲染（`lingtai-<id>：<body 首行>（due <trigger_at>）`）单源于 MCP 侧 `render_due_catalog`，`lingtai index --due` 消费。
+- 目录上限 200 行、保最老（`DUE_CATALOG_LIMIT` 单源，与 MCP 面共用）；LIMIT 截断发生在行过滤前（不可见行病态堆积可挤占可见行——已记档边界）；逐行渲染（`lingtai-<id>：<body 首行>（due <trigger_at>）`）单源于 MCP 侧 `render_due_catalog`，`lingtai due` 消费。
 
 **版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。
 
@@ -458,7 +458,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_deprecate` | `(id, reason)` | 门禁弃用提案 |
 | `memory_feedback` | `(memory_id, signal, query?)` | 检索反馈信号 |
 | `skill_list` | `(limit?, scope?)` | active procedural 记忆投影的 skill 目录 |
-| `skill_read` | `(name)` | 读 skill 的 SKILL.md 全文——与 `gen --target skill-md` 产物逐字节同源 |
+| `skill_read` | `(name)` | 读 skill 的 SKILL.md 全文——与 `generate --target skill-md` 产物逐字节同源 |
 | `reminder_ack` | `(id)` | 到期提醒消费确认（M96）——归零触发、保留行；幂等 `{acked: n}` |
 
 工具语义：
@@ -472,8 +472,8 @@ EXISTS (SELECT 1 FROM handoffs h
 - `source_view(id)`——聚合回溯：`lt:t:` 指针的 T0 原文 + 记忆指针族五前缀按 id 回表——status ∈ exact / changed（+note）/ missing；未命中 → null。purged 指针解析为 `status=purged` 并附说明 note（§1.4）。
 - `memory_edit(id, body?/title?/tags?/confidence?)`——门禁编辑提案：至少一项内容字段，未传字段继承目标现值；返回创建的提案行（status=pending、`sources` 携 `lt:edit:<目标id>`）。
 - `memory_deprecate(id, reason)`——门禁弃用提案：`reason` 必填，即评审人读到的提案文本；批准后目标置 conflict（退出检索但可溯源）；提案行经 `lt:deprecate:<目标id>` 回链目标。
-- `skill_list(limit?, scope?)`——M92 库内直读 skill 通道的目录面：active procedural 记忆投影为 skill（与 `lingtai gen --target skill-md` 落盘同一内容源——库内改即生效，无须重跑）。返回包络 `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`；name+description 是 agentskills.io 的路由触发对。`limit` 缺省 50、钳 [1,200]（gen LIST_LIMIT 契约对齐）；scope 钳制同 memory_search（非超管强制本人 personal 库）。
-- `skill_read(name)`——同通道的直读面：接受 `lingtai-<id>`（skill_list 返回形态）或裸记忆 id；返回 `{name, description, content}`，`content` 与 gen 落盘的 SKILL.md **逐字节同源**（渲染器单源于 lingtai-mcp）。id 非 active procedural 记忆（pending/archived/conflict、TTL 过期、未知——不区分，不泄漏在场性）→ null；非超管会话跨库行 → `invalid_params`。
+- `skill_list(limit?, scope?)`——M92 库内直读 skill 通道的目录面：active procedural 记忆投影为 skill（与 `lingtai generate --target skill-md` 落盘同一内容源——库内改即生效，无须重跑）。返回包络 `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`；name+description 是 agentskills.io 的路由触发对。`limit` 缺省 50、钳 [1,200]（generate LIST_LIMIT 契约对齐）；scope 钳制同 memory_search（非超管强制本人 personal 库）。
+- `skill_read(name)`——同通道的直读面：接受 `lingtai-<id>`（skill_list 返回形态）或裸记忆 id；返回 `{name, description, content}`，`content` 与 generate 落盘的 SKILL.md **逐字节同源**（渲染器单源于 lingtai-mcp）。id 非 active procedural 记忆（pending/archived/conflict、TTL 过期、未知——不区分，不泄漏在场性）→ null；非超管会话跨库行 → `invalid_params`。
 - `memory_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——session_capture 同款极简回执。
 - `reminder_ack(id)`（M96）——到期提醒消费确认，第十一件工具（M92 加工具先例）：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：行级身份钳制 + operator 门（memory_edit/memory_deprecate 族——非超管本人库可用，他人库 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判，feedback 中继同款分工）。
 
@@ -483,7 +483,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 工具十一件套之外，服务端可广告 MCP Skills 扩展：`skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法，由 `[mcp] skills_supply` 把门（缺省 true；`false` = M94 的纯工具形态——capability 广告整体撤下 skills / resources / list_changed / subscribe，零漂移；键见 [configuration.zh-CN.md](configuration.zh-CN.md) §14）。两个协议代际同供此面（legacy 会话路径形态一致）；stdio/http 双传输同样覆盖——`lingtai local` 共用同一 `MemServer`。
 
-- **投影**：全部 active procedural 记忆（排除 TTL 过期——与 `skill_read` 共享 `skill_row_expired` 口径）逐条投影为 skill。URI 形态 `skill://lingtai-<id>/SKILL.md`；frontmatter `name`/`description` 对与 `skill_list` 工具同源。每份 SKILL.md 字节均出自 `render_skill_md` 单源——与 `gen --target skill-md` 落盘及 `skill_read` 逐字节同源（第三消费通道；不存在第二内容路径）。
+- **投影**：全部 active procedural 记忆（排除 TTL 过期——与 `skill_read` 共享 `skill_row_expired` 口径）逐条投影为 skill。URI 形态 `skill://lingtai-<id>/SKILL.md`；frontmatter `name`/`description` 对与 `skill_list` 工具同源。每份 SKILL.md 字节均出自 `render_skill_md` 单源——与 `generate --target skill-md` 落盘及 `skill_read` 逐字节同源（第三消费通道；不存在第二内容路径）。
 - **身份钳制**（`supply_scope` 单点——`skill_list` 语义，spec §3.2）：非超管会话钳至本人 `personal:<sub>`（缺省 scope 回填、显式越界 `invalid_params` 拒绝——绝不静默改写）；超管 / 无鉴权见全库。
 - **限额**（固定常量、非配置键）：供给钳**最新 100** 条（`modified_at` 降序——客户端每 server 上限；钳制触发时日志 warn）；渲染产物超 **100KB** 跳过供给（warn + 跳过，绝不报错）。
 - **方法语义**：`skills/list` 每条记忆一个 Skill 条目（frontmatter + SKILL.md 字节作 `resources[0]`，携 sha256 `digest`）；`skills/get` 应答单条目；`resources/list` 与列表同源、每 skill 一行 Resource（name / headline description / mime `text/markdown` / 字节数）；`resources/read` 应答 SKILL.md 字节（`mimeType: text/markdown`）。
@@ -543,7 +543,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_deprecate` | 门禁弃用提案 | `id, reason` |
 | `memory_feedback` | 检索反馈信号 | `memory_id, signal, query?` |
 | `skill_list` | active procedural 记忆投影的 skill 目录 | `limit?, scope?` |
-| `skill_read` | 读 skill 的 SKILL.md（与 gen 产物逐字节同源） | `name` |
+| `skill_read` | 读 skill 的 SKILL.md（与 generate 产物逐字节同源） | `name` |
 | `reminder_ack` | 到期提醒消费确认（幂等） | `id` |
 
 **加工具检查单**——加新工具时四步全走：
@@ -580,50 +580,54 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - 无鉴权态 `/login` 整个不挂载；既有 `?token=` 换 cookie 流不变；
 - 管理入口顶部导航仅超管可见（无鉴权信任态同屏可见）。
 
-## 5. CLI（19 顶层子命令 + config 3 子命令）
+## 5. CLI（16 顶层子命令 + config 3 子命令）
 
-二进制 `lingtai`（`crates/lingtai-cli`）。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）与 `--config <PATH>`（客户端配置路径覆盖）。serve/local 另带同名 `--config` 但语义不同：serve 指服务端 TOML、local 指网关客户端配置，以子命令为准。
+二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形（批 13）：记忆域动词归 `memory` 组、底账采集归 `session` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），install/uninstall/`memory export`/eval 不读客户端配置、无此旗标。
 
 | 子命令 | 职责 / 关键旗标 |
 |---|---|
 | `serve` | 启动 REST / MCP(http) / Web UI 服务端（`--config` 为服务端 TOML；缺省 bind `0.0.0.0:8420`、`./data`） |
 | `local` | 每台机器的 stdio MCP 网关 + `/mcp` http 反代（缺省 `127.0.0.1:8421`），统一转发 serve |
-| `save <TEXT>` | 写入记忆（始终 pending 待审；`--type` / `--title` / `--scope` / `--tags`；成功时末行打印 ULID） |
-| `search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
-| `get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
-| `index` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200）；M92 增 `--skills`——skill 目录面，每条 active procedural 记忆一行 `lingtai-<id>：description`（hooks 会话注入源）；M96 增 `--due`——到期目录面，每条已触发未 ack 提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`（`--due-window-secs` 缺省 86400；原文直出、空结果零输出——hook 零噪音契约） |
-| `export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属；`--with-transcripts`、`--owner <u>`——见下 export 段） |
-| `gen` | 生成物：`--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` 必填；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 gen 段 |
-| `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏） |
-| `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1 |
-| `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
-| `ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。该命令由 `import` 改名而来，既有脚本/hooks 须相应更新（`lingtai import <agent>` 现在落在他牌记忆导入命令上且拒绝位置参数） |
-| `import` | 他牌记忆/rules 导入（`gen` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
-| `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
-| `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
-| `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.zh-CN.md) §1.1） |
 | `login` | LDAP 凭证换发——见下 login 段 |
+| `config` | 客户端配置管理：`init` 建骨架 / `show` 查看 / `set <KEY> <VALUE>`（auth_token 展示尾 4 位脱敏）；`--config <PATH>` 挂组级 |
+| `doctor` | 连通性自检：REST `/api/index` + MCP `/mcp` initialize 握手，任一失败退出码 1 |
 | `install <TARGET>` | 五 target 一键接入客户端——见下 install 段；幂等；落点清单见 [docs/integrations.md](integrations.zh-CN.md) §4.6 |
 | `uninstall <TARGET>` | 对称卸载——只移除 `install` 写入的内容（不动用户其他配置；无已安装内容即幂等无操作） |
+| `memory` | 记忆域名词组——叶命令见下诸行：`add` / `search` / `get` / `view` / `import` / `export` |
+| `memory add <TEXT>` | 写入记忆（始终 pending 待审；`--type` / `--title` / `--scope` / `--tags`；成功时末行打印 ULID） |
+| `memory search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
+| `memory get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
+| `memory view` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200；即已退役 `index` 命令的主路径） |
+| `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
+| `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属；`--with-transcripts`、`--owner <u>`——见下 export 段） |
+| `session` | 底账域名词组——单叶命令 `ingest` 见下行 |
+| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。更名史且不保留别名：`import` → `ingest`（M59）→ `session ingest`（批 13）——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
+| `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
+| `skills` | skill 目录面（M92；自已退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `lingtai-<id>：description`（`--scope` / `--max-lines` 缺省 200、钳 1..200；hooks 会话注入源，与 `skill_list` 工具同源） |
+| `due` | 到期目录面（M96；自已退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省 86400；原文直出、空结果零输出——hook 零噪音契约） |
+| `watch` | auto memory 目录跨机双向同步（`--dir` / `--debounce-ms` 缺省 2000 / `--pull-secs` 缺省 30；启动先 pull 后 push） |
+| `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
+| `generate` | 生成物：`--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` 必填；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 generate 段 |
+| `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.zh-CN.md) §1.1） |
 
 `--type` 取值五件：`episodic | semantic | procedural | feedback | user`。`config` 三个子命令见上表行。客户端配置在 `~/.lingtai/config.toml`（`[client]` 七键：server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user——键表见 [docs/configuration.md](configuration.zh-CN.md)）。
 
-**`lingtai export`**——`--with-transcripts` 追加 T0 原文；`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，是 `GET /api/users/{u}/export` 的本地等价面。
+**`lingtai memory export`**——`--with-transcripts` 追加 T0 原文；`--owner <u>` 过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO，是 `GET /api/users/{u}/export` 的本地等价面。
 
-**`lingtai gen`**——各 target 缺省 `--out` 路径：agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`；target 专属语义：
+**`lingtai generate`**——各 target 缺省 `--out` 路径：agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`；target 专属语义：
 
-- **claude-md** 渲染与 agents-md 逐字节同构，但写入采用 **marker 段合并**语义——gen 在 `CLAUDE.md` 中只收敛恰好一个 `<!-- lingtai:memories -->` 段（Claude Code 原生加载），段外用户手写内容原样保留；agents-md 保持整文件覆写。target 语义见 [docs/architecture.md](architecture.zh-CN.md)；
+- **claude-md** 渲染与 agents-md 逐字节同构，但写入采用 **marker 段合并**语义——generate 在 `CLAUDE.md` 中只收敛恰好一个 `<!-- lingtai:memories -->` 段（Claude Code 原生加载），段外用户手写内容原样保留；agents-md 保持整文件覆写。target 语义见 [docs/architecture.md](architecture.zh-CN.md)；
 - **finetune-data**——active 记忆 → LLM 生成查询（`--per-memory` 缺省 2）+ 检索取 hard negatives（`--negatives` 缺省 7；`--limit` 限记忆数），FlagEmbedding JSONL；LLM 配置经 `LINGTAI_FINETUNE_CHAT_TOML`（一个 `[llm.chat]` 段）——训练与验收回环见 [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)；
 - **skill-md**——全形态与边界见下 skill-md 段。
 
-**`gen --target skill-md`** 把 **active procedural 记忆**编译为 agentskills.io 兼容的 skill 目录树——每条记忆一个目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面：它是「是什么」，不是「怎么做」）：
+**`generate --target skill-md`** 把 **active procedural 记忆**编译为 agentskills.io 兼容的 skill 目录树——每条记忆一个目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面：它是「是什么」，不是「怎么做」）：
 
-- SKILL.md frontmatter 恰取规范必填的两键——`name` = `lingtai-<id>`（小写 ULID 天然满足 `[a-z0-9-]` 合法域）、`description` = 标题行（title 在场取 title，缺席取 body 首行，空白归一）截取 300 字符，并经 YAML 引号转义防解析破坏与提示注入；正文沿 gen 条目惯例追加溯源尾注；
+- SKILL.md frontmatter 恰取规范必填的两键——`name` = `lingtai-<id>`（小写 ULID 天然满足 `[a-z0-9-]` 合法域）、`description` = 标题行（title 在场取 title，缺席取 body 首行，空白归一）截取 300 字符，并经 YAML 引号转义防解析破坏与提示注入；正文沿 generate 条目惯例追加溯源尾注；
 - 缺省 `--out` = `./.claude/skills`（项目级 Claude Code skills 目录；用户级分发用 `--out ~/.claude/skills`）；`--scope` 省略时跨全部 scope；
-- **先清后建**：写前清理 `lingtai-` 前缀旧目录（孤儿回收，非 lingtai 目录与 `lingtai-*.md` 文件不动），产物始终是当前 active 集的快照，重跑 gen 即同步记忆变更/删除；0 条时旧目录照清、零新建；
-- 已知边界：`--scope` 省略时 personal 记忆会落盘项目目录（`.claude/skills` 进 git 即暴露，用户可用 `--scope` 自行限制）；拉取上限 LIST_LIMIT=200（命中出 stderr 截断警告）；快照非订阅（记忆更新需重跑 gen）；gen 产物不脱敏（与其他 target 同规则）。Claude Code 接入用例见 [docs/integrations.md](integrations.zh-CN.md) §4.2。
+- **先清后建**：写前清理 `lingtai-` 前缀旧目录（孤儿回收，非 lingtai 目录与 `lingtai-*.md` 文件不动），产物始终是当前 active 集的快照，重跑 generate 即同步记忆变更/删除；0 条时旧目录照清、零新建；
+- 已知边界：`--scope` 省略时 personal 记忆会落盘项目目录（`.claude/skills` 进 git 即暴露，用户可用 `--scope` 自行限制）；拉取上限 LIST_LIMIT=200（命中出 stderr 截断警告）；快照非订阅（记忆更新需重跑 generate）；generate 产物不脱敏（与其他 target 同规则）。Claude Code 接入用例见 [docs/integrations.md](integrations.zh-CN.md) §4.2。
 
-**`lingtai import`** 导入他牌记忆/rules 文件——Cursor `.mdc` 规则、Windsurf 规则、`.clinerules`、`CLAUDE.md` 式自由 markdown，以及灵台自家 `memory_md`/OKF 条目与 gen `AGENTS.md` 产物（往返）。六 flag：
+**`lingtai memory import`** 导入他牌记忆/rules 文件——Cursor `.mdc` 规则、Windsurf 规则、`.clinerules`、`CLAUDE.md` 式自由 markdown，以及灵台自家 `memory_md`/OKF 条目与 generate `AGENTS.md` 产物（往返）。六 flag：
 
 - `--format auto|mirror|cursor-rules|windsurf|clinerules|agents-md`（缺省 `auto`，逐文件嗅探，混合目录合法）；
 - `--path`（缺省 `.`；目录递归收集 `.md`/`.mdc`，文件则单文件导入）；
@@ -635,7 +639,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - 键每条唯一：`#<n>` 是文件内拆条序号（整文件条 `#0`）；`rel` 是相对 `--path` 根的路径、分隔符统一 `/`。幂等以「同根重跑」为前提：body 全同的重跑逐条计 `unchanged`、零请求发出；
 - title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；
 - 元数据注意：body 未变时 upsert 即 no-op——只改已导入条目的 title/tags/scope/type，须先下线旧条目（source 前缀批量下线）再重导；
-- 五格式明细、`##` 拆条语义与 gen/pull 双向闭环见 [docs/integrations.md](integrations.zh-CN.md) §5。
+- 五格式明细、`##` 拆条语义与 generate/pull 双向闭环见 [docs/integrations.md](integrations.zh-CN.md) §5。
 
 **`lingtai login`**——交互读取用户名（可见）+ 密码（隐藏读，或 `LINGTAI_PASSWORD` env 供 CI——绝不进 argv）→ `POST /api/auth/login` → 换发的 token 落盘 `[client] auth_token`（复用 `config set` 写入路径；配置文件不存在时从骨架起步，首登机器无须先 `config init`）：
 

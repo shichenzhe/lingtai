@@ -1,4 +1,4 @@
-//! serve 子命令（服务端侧；export 已分家至 [`super::memories::export`]，
+//! serve 子命令（服务端侧；memory export 已分家至 [`super::memories::export`]，
 //! 客户端配置见 [`crate::config::settings`]）。
 //!
 //! - serve：读服务端 TOML（`[server]/[storage]/[backup]`，与 lingtai-server 一致）

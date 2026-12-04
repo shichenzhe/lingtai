@@ -6,11 +6,11 @@
 //! 或 `LINGTAI_PASSWORD` env 非交互通道）、**不进日志**（本模块零 tracing
 //! 语句携带凭证）、**不打印回显**（stdout 是数据通道——确认行只含
 //! username/label/token 尾 4 位，脱敏复用 [`mask_secret`] 与 `config show`
-//! 同源）。服务端定位同 save/search 链：`resolve_client`
+//! 同源）。服务端定位同 memory add/search 链：`resolve_client`
 //! （`LINGTAI_URL` env > `[client] server_url` > 默认）。
 //!
 //! 交互序：username（可见，stdin）→ password（env 优先，否则
-//! `rpassword` TTY 隐藏读）→ label（缺省 `hostname -s`——复用 ingest 的
+//! `rpassword` TTY 隐藏读）→ label（缺省 `hostname -s`——复用 session ingest 的
 //! [`machine_name`] 同源口径）→ POST `/api/auth/login` → 写 config +
 //! stdout 一行确认。失败（401/503/404/网络错/写盘错）anyhow Err → stderr
 //! 中文报错、退出码 1（main 既有链）。
@@ -85,7 +85,7 @@ fn env_password(env: Option<&str>) -> Option<String> {
     env.filter(|s| !s.trim().is_empty()).map(str::to_string)
 }
 
-/// label 缺省：显式值 trim 后非空用之，否则 `hostname -s`（复用 ingest 的
+/// label 缺省：显式值 trim 后非空用之，否则 `hostname -s`（复用 session ingest 的
 /// [`machine_name`]——machine 字段统一口径；取不到时其内部兜底常量）。
 fn resolve_label(label: Option<String>) -> String {
     label
@@ -256,7 +256,7 @@ mod tests {
     }
 
     /// label 缺省逻辑：显式值 trim 后用之；空白/缺省回落 hostname -s
-    /// （machine_name 非空——ingest 侧已有同款兜底断言）。
+    /// （machine_name 非空——session ingest 侧已有同款兜底断言）。
     #[test]
     fn resolve_label_trims_explicit_and_defaults_to_hostname() {
         assert_eq!(resolve_label(Some(" mac-x ".into())), "mac-x");

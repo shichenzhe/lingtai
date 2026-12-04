@@ -827,7 +827,7 @@ mod tests {
 
     #[test]
     fn skills_flags_parse() {
-        // skills 目录面（原 `lingtai index --skills`）——构造 argv → parse → 断言
+        // skills 目录面（自已退役 index 命令的 --skills 形拆出）——构造 argv → parse → 断言
         let cli = Cli::try_parse_from(["lingtai", "skills", "--scope", "personal:hjx"]).unwrap();
         match cli.command {
             Command::Skills(SkillsArgs {
@@ -962,7 +962,7 @@ mod tests {
 
     #[test]
     fn memory_view_flags_parse() {
-        // memory view（读视图——原 `lingtai index` 主路径）——构造 argv →
+        // memory view（读视图——即已退役 index 命令的主路径）——构造 argv →
         // parse → 断言
         let cli = Cli::try_parse_from([
             "lingtai",

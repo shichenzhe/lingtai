@@ -24,7 +24,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 1. **唯一事实源**——数据库是底账、绝不是缓存：记忆全部落库可追溯，版本链可回滚，一切动作进 events 审计流。逃生舱保底账属于你——Markdown 导出 + 纯 SQLite 单文件，任何时候数据不属于系统。
 2. **双后端等价**——同一套行为语义在 SQLite 与 PostgreSQL 上逐测试等价（含检索、过滤、迁移）。
-3. **零漂移降级**——LLM 未配置 = 能力关闭不报错：检索在无向量态退化为纯 BM25；端点不可用时 L0 摘要省段、gen 照常出其余段；每个新开关缺省即前一世界逐字节不变。
+3. **零漂移降级**——LLM 未配置 = 能力关闭不报错：检索在无向量态退化为纯 BM25；端点不可用时 L0 摘要省段、generate 照常出其余段；每个新开关缺省即前一世界逐字节不变。
 4. **治理门**——人工质控收窄至 DELETE 类（自动批准政策）：REST save 与 MCP `memory_add` 恒落 pending；dream 管道自动批准、直接 active（§7.3）；upsert-by-source 的新 source 分支是其余写入面中唯一可直落 active 的一条，统一受 require_approval 门禁管理（§5.2）。
 
 ### 快速数字
@@ -36,7 +36,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
 | MCP | 11 个工具（wire 冻结）+ skills 供给面（SEP-2640，M95） |
-| CLI | 19 个顶层子命令（`config` 另含 3 个子命令） |
+| CLI | 16 个顶层子命令（`memory`/`session` 名词组；`config` 另含 3 个子命令） |
 | Dream 管道 | 十一 pass（10 个 pass 函数 + encode 内挂的审计钩子） |
 | 图引擎 | 3 实现（Relational / AGE / Neo4j） |
 | 采集 | 11 家已实现 + 2 家注册 stub（已知 agent 名 13 个） |
@@ -233,7 +233,7 @@ lingtai/
 │   │                    #   工具十一件套 memory_search/memory_get/memory_add/session_capture/
 │   │                    #   source_view/memory_edit/memory_deprecate/memory_feedback
 │   │                    #   （memory_edit/memory_deprecate 过门禁提案；memory_feedback
-│   │                    #   反馈信号）+ skill_list/skill_read（M92 库内直读 skill 通道：active procedural 记忆投影为 SKILL.md，与 gen skill-md 落盘逐字节同源、渲染器单源在此）+ reminder_ack（M96 到期提醒消费确认——trigger_at/fired_at 归零、行保留、幂等）+ skills 供给面（M95：SEP-2640
+│   │                    #   反馈信号）+ skill_list/skill_read（M92 库内直读 skill 通道：active procedural 记忆投影为 SKILL.md，与 generate skill-md 落盘逐字节同源、渲染器单源在此）+ reminder_ack（M96 到期提醒消费确认——trigger_at/fired_at 归零、行保留、幂等）+ skills 供给面（M95：SEP-2640
 │   │                    #   skills/list / skills/get / resources list+read
 │   │                    #   直供 DB 内 SKILL.md——[mcp] skills_supply 把门；
 │   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity——
@@ -261,7 +261,7 @@ lingtai/
 │   │                    #   集群角色分派：role=api 无状态副本
 │   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
 │   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
-│   └── lingtai-cli      # lingtai 二进制（19 顶层子命令 + config 3 子命令）
+│   └── lingtai-cli      # lingtai 二进制（16 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # 测试容器 compose（PG17 三合一 age+pg_search+vector）
@@ -792,7 +792,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 
 - 形态：`team:<组>:<项目>` / `personal:<owner>:<项目>`——`validate` 的 split_once 天然放行（零机制改动）；检索面用尾星前缀语法按段过滤子树（`?scope=personal:alice*`）。
 - 产侧打标：encode prompt 判（可选 `project` 字段，slug 形态，判断不出省略不虚构）+ upgrade 继承簇成员第三段（多成员取字典序最小）。
-- 消费侧：gen agents-md 按 project 分组小节。
+- 消费侧：generate agents-md 按 project 分组小节。
 - **可见性/权限判主归首段 owner**（`personal:bob2` 非子 scope——冒号定界），SQL 谓词与内存版判定一致。
 - **ACL 精确匹配规则**：ACL 行不继承子树——持 `personal:alice` base 行者对 `personal:alice:lingtai` 子树仍不可见（scope_acl 精确等值命中，fail-closed）；分享子树是显式 `set_acl(personal:xxx:proj)` 动作（自动继承会把授权静默扩散到未来所有 project 子树）。
 
@@ -908,7 +908,7 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 
 ## 6. 检索（怎么读）
 
-读有一个核心管线加两个派生消费面：§6.1 走混合管线，§6.2 给参数缺省与校准结论，§6.3 是时间过滤；§6.4（L0 滚动摘要）与 §6.5（gen 生成物）是 Agent 客户端真正消费的读面；§6.6 讲 transcript 检索通道（M91）——原始会话层自有的混合检索，缺省关。
+读有一个核心管线加两个派生消费面：§6.1 走混合管线，§6.2 给参数缺省与校准结论，§6.3 是时间过滤；§6.4（L0 滚动摘要）与 §6.5（generate 生成物）是 Agent 客户端真正消费的读面；§6.6 讲 transcript 检索通道（M91）——原始会话层自有的混合检索，缺省关。
 
 ![混合检索管线](images/retrieval-pipeline.zh-CN.svg)
 
@@ -1002,33 +1002,33 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 
 ### 6.4 L0 会话摘要层
 
-未经审核的**最近会话滚动摘要**——gen 输出的最底层上下文（与审核层明确区分）：
+未经审核的**最近会话滚动摘要**——generate 输出的最底层上下文（与审核层明确区分）：
 
 - `GET /api/l0`（已认证全局门，reader+；`[gen] l0=false` → 404）：返回 `{summary, sessions, generated_at, cached}`。
 - 输入：**按 owner 过滤**——窗口按请求者身份取**本人**最近 `l0_sessions=8` 个会话（owner = token 用户名；未鉴权/无鉴权模式恒 `"default"`；与 `[dream] default_user` 配置无关——L0 是底账视图不是记忆库视图），(owner, machine, session_id) 去重、at 降序。他人行不进窗口不占名额；本人零行返回空摘要形态。
 - 管道：输入 redact → 中文 system prompt（常量）→ LLM ≤ `l0_lines=15` 行 → 产出再 redact + 行数钳制。
 - 缓存（gen_cache 表）：指纹 = 所选 N 行 (id,content) 的 FNV-1a 哈希 + N（同会话重捕获变指纹触发重算；at 不参与——免疫时钟扰动）；命中直接回放不触 LLM。
-- LLM 失败端点**如实 503**（chat 未配置/上游错/空产出三路）；gen 侧降级省段不阻塞。
+- LLM 失败端点**如实 503**（chat 未配置/上游错/空产出三路）；generate 侧降级省段不阻塞。
 - cache_key 服务端常量派生（`l0:o=<owner>:s=8:l=15`），query 参数注入全忽略，POST 405。
 
-### 6.5 生成物（`lingtai gen`）
+### 6.5 生成物（`lingtai generate`）
 
-CLI gen 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通用 Agent 客户端、claude-md 供 Claude Code 天然装载的项目指令、cursor-rules 供 Cursor、skill-md 供 Claude Code 及 agentskills.io 兼容生态、finetune-data 供嵌入模型训练。输出缺省：agents-md `./AGENTS.md`；claude-md `./CLAUDE.md`；cursor-rules `./.cursor/rules/`；skill-md `./.claude/skills`；finetune-data `./finetune-data.jsonl`。
+CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通用 Agent 客户端、claude-md 供 Claude Code 天然装载的项目指令、cursor-rules 供 Cursor、skill-md 供 Claude Code 及 agentskills.io 兼容生态、finetune-data 供嵌入模型训练。输出缺省：agents-md `./AGENTS.md`；claude-md `./CLAUDE.md`；cursor-rules `./.cursor/rules/`；skill-md `./.claude/skills`；finetune-data `./finetune-data.jsonl`。
 
 - **agents-md**：元信息 + `## 最近会话摘要（L0·未经审核）` 段（L0 可用时）+ 语义/流程记忆清单（拉 `/api/memories?type=semantic|procedural&scope=`）+ **项目共享两节**：
   - `--project <slug>` 拉 `scope=project:<slug>` 的 semantic/procedural 追加项目共享段（缺省 basename $PWD，与 hooks session-end 的 project 列一致）；
   - **`## 发给我的活跃交接单` 段**：拉 `GET /api/handoffs?direction=in&status=pending,accepted` 收件箱，按**注入路由键**过滤——`to_machine` 为 NULL 或 == `--machine` 且 `to_agent` 为 NULL 或 == `--agent` 才注入（NULL = 不限定；`--machine`/`--agent` 缺省 None = 不限定路由，**不做隐式 hostname 探测**——hostname 漂移会破坏路由可复现性）；
   - 每单列 from 工作位标注 / note 四字段摘要 / docs 名单 / 可下钻会话数 / 单据 id。
 - **claude-md**（回注）：渲染与 agents-md 逐字节同构（同段结构、同 L0/项目/交接单 best-effort 拉取——段内容字节级相等测试锁定），但文件级写盘为 **marker 段合并**语义：
-  - gen 恒收敛恰一段 `<!-- lingtai:memories -->…<!-- /lingtai:memories -->`，段外内容绝不触碰——CLAUDE.md 生态位是人机共写文件，用户手写内容逐字保留；
-  - 与 install 的 `~/.claude/CLAUDE.md` 记忆规范段同款收敛算法，marker 刻意不同名——install/gen 互不删对方段；
+  - generate 恒收敛恰一段 `<!-- lingtai:memories -->…<!-- /lingtai:memories -->`，段外内容绝不触碰——CLAUDE.md 生态位是人机共写文件，用户手写内容逐字保留；
+  - 与 install 的 `~/.claude/CLAUDE.md` 记忆规范段同款收敛算法，marker 刻意不同名——install/generate 互不删对方段；
   - agents-md 保持整文件覆写（其生态位是纯产物文件，往返设计背书）。
 - **cursor-rules**：每条 active 记忆一个 `.cursor/rules/` 文件（不含 L0/项目共享/交接单段，连请求都不发）。
 - **skill-md**：每条 active **procedural** 记忆一个 skill 目录 `<out>/lingtai-<id>/SKILL.md`（semantic 不入 skill 面——是「是什么」不是「怎么做」）；frontmatter 恰 agentskills.io 开放标准必填两键 `name`（`lingtai-<id>`）/ `description`（标题行截 300 字符，YAML 引号转义防注入）。
   - 治理全复用记忆流：只拉 active（审批 = 既有 pending→active 门）、内容修订 = 提案流、版本化 = memory_versions。
-  - 先清后建——`lingtai-` 前缀旧目录写前回收，产物恒为当前 active 集快照（重跑 gen 即同步；快照非订阅）；已知边界与 Claude Code 接入形态见 [docs/api.zh-CN.md](api.zh-CN.md) §5 与 [docs/integrations.zh-CN.md](integrations.zh-CN.md) §4.2。
-- **finetune-data**（嵌入选型数据管线）：`lingtai gen --target finetune-data` 从 active 记忆导出 FlagEmbedding 格式训练 JSONL（LLM 生成查询经 `LINGTAI_FINETUNE_CHAT_TOML` + 检索挖掘 hard negatives）；训练本体外部——配方见 [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)。
-- **零漂移硬断言**：无活跃单时 agents-md 输出逐字节不变；gen 参数缺省时既有行为逐字节不变（冻结兼容门槛）。
+  - 先清后建——`lingtai-` 前缀旧目录写前回收，产物恒为当前 active 集快照（重跑 generate 即同步；快照非订阅）；已知边界与 Claude Code 接入形态见 [docs/api.zh-CN.md](api.zh-CN.md) §5 与 [docs/integrations.zh-CN.md](integrations.zh-CN.md) §4.2。
+- **finetune-data**（嵌入选型数据管线）：`lingtai generate --target finetune-data` 从 active 记忆导出 FlagEmbedding 格式训练 JSONL（LLM 生成查询经 `LINGTAI_FINETUNE_CHAT_TOML` + 检索挖掘 hard negatives）；训练本体外部——配方见 [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md)。
+- **零漂移硬断言**：无活跃单时 agents-md 输出逐字节不变；generate 参数缺省时既有行为逐字节不变（冻结兼容门槛）。
 - 拉取有 LIST_LIMIT 上限，命中出 stderr 截断警告（不阻塞）。无缓存失效问题：agents-md 实时生成，gen_cache 仅 L0。
 
 ### 6.6 transcript 检索通道（M91）
@@ -1044,7 +1044,7 @@ CLI gen 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通�
 
 ### 6.7 MCP skills 供给面（M95）
 
-procedural 记忆的 skill 分发获得第三消费通道：**经 MCP Skills 扩展（SEP-2640）的 DB 直供**——全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省 true）。同一 `render_skill_md` 单源的三个消费通道：gen `skill-md` 落盘（文件）/ `skill_read` 工具 / **MCP skills 供给面**——三者逐字节同源（hooks 的 `lingtai index --skills` 注入亦乘同一渲染器）。供给语义：身份钳制走 `supply_scope` 单点（`skill_list` 语义），钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。
+procedural 记忆的 skill 分发获得第三消费通道：**经 MCP Skills 扩展（SEP-2640）的 DB 直供**——全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省 true）。同一 `render_skill_md` 单源的三个消费通道：generate `skill-md` 落盘（文件）/ `skill_read` 工具 / **MCP skills 供给面**——三者逐字节同源（hooks 的 `lingtai skills` 注入亦乘同一渲染器）。供给语义：身份钳制走 `supply_scope` 单点（`skill_list` 语义），钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。
 
 - **为什么 DB 直供而非 rmcp 的 SkillCatalog**（spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1，三条理由）：目录树形态做不到 per-owner 过滤（MemIdentity——所有客户端将共享一份全局快照）；落盘即第二事实源（违背 serve 唯一写入点的架构声明）；目录快照 + 显式 reload 存在 staleness 窗口——DB 直供恒实时（编辑在下一次列表即生效，无 reload 步骤）。
 - **事件订阅通道**（M95-T3 对 M94 `subscriptions/listen` 基建的收割）：listen 循环游标轮询 `list_events_since`（1s 一跳——webhook 外发面与 `GET /api/events` 消费的同一原语），把四类 supply-relevant 事件 kind——`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`（dream 管道、rewrite 联动与 M51 提案 apply）——映射为通知：列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），对某 skill URI 订阅的客户端（`resourceSubscriptions` opt-in）推 per-URI `notifications/resources/updated`（事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射回 `skill://lingtai-<id>/SKILL.md`）。通知加订阅者自身供给面可见性门（终审修复 R-M95-F-2：listen 起手走 supply-scope 身份链、提取面限四 kind、事件提取 id 须与订阅者 `supply_skills` 面相交才出帧；accepted 既无承诺位又无 per-URI 订阅时短路只等取消）。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 面的重试机件有意分径）。游标轮询实现即 O-4 裁定的记档。
@@ -1269,7 +1269,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 
 - **写入面**（与 `expires_at` 同一单点归一 UTC；非法 → 400/`invalid_params`；过去时间合法 = 下轮扫描即触发——是特性不是错误）：REST save body 键、MCP `memory_add` additive 键、PATCH 编辑面（传值即重挂——`fired_at` 重置 null，新触发周期）、upsert update 分支（三态：传入即设/不传保旧/空串视同缺席）。行仍落 **pending**——pending 行不触发，审批通过才进扫描面。export/import 携带两字段（M85 TTL 口径）。
 - **调度器**（`due_sched.rs`，持调度角色；`[prospective] scan_secs` 缺省 60、0 = 关——段缺席即缺省生效，dream 调度器缺省开先例）扫 `trigger_at <= now AND fired_at IS NULL AND status='active'`（走部分索引），单轮批 ≤200 最老先触发。**fire = 单事务**（`fired_at = now` + `memory.due` 事件，actor = 常量 `"prospective"`，payload `{memory_id, body, trigger_at, scope}`——完整 payload 供 webhook/listen 消费面）；`fired_at` 去重键保证一次性（重复扫描不重触发）；首个 tick 立即（回补：停机期间到期的行启动即触发）。**行本体不动**——不删除、不降级、检索面照常。
-- **消费面**：三面共用事件/列表流——webhook（拉取游标投递，完整 payload）、`GET /api/events`（kind 白名单 + id 键投影）、hooks 会话启动到期注入（`lingtai index --due` 经 `GET /api/due`，24h 窗——已触发未 ack 行，最老先呈现）。encode NL 提取（§7.4 增补段）是第四个供给侧入口：会话中的将来约定内生长出 `trigger_at`。
+- **消费面**：三面共用事件/列表流——webhook（拉取游标投递，完整 payload）、`GET /api/events`（kind 白名单 + id 键投影）、hooks 会话启动到期注入（`lingtai due` 经 `GET /api/due`，24h 窗——已触发未 ack 行，最老先呈现）。encode NL 提取（§7.4 增补段）是第四个供给侧入口：会话中的将来约定内生长出 `trigger_at`。
 - **ack（消费确认）**：`POST /api/memories/{id}/ack` / MCP `reminder_ack` 单事务双字段归零——「这件事处理完了」：行保留为普通可检索记忆，天然退出一切到期目录（谓词要求两字段在场），落 `memory.ack` 事件（payload `{memory_id}`，actor = 确认者身份——due→ack 成对可查的观测闭环）。**幂等**：对无 trigger 行 ack 是 no-op `200 {acked: 0}`。不加第三列——ack = 两字段归零即全部状态。
 - **stats**：additive 顶层 `prospective` 段 `{pending, fired_24h}`（§7.7；dream 五键不动）——「配了没反应」排障定位。
 - **递延**：cron 周期提醒（一次性先行；周期性事项是日历的领域）与 due 行检索面加权/置顶（排序面「加信号」家族六连负——检索面零改动）。
@@ -1394,7 +1394,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - **领域微调**：用灵台自有语料微调嵌入模型（finetune-data 管线供数；配方 recipes/finetune-bge-m3.md）。
 - 交接单**主动推送 IM**（webhook 半边已实现——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 [docs/api.zh-CN.md](api.zh-CN.md) /api/webhooks）。
 - 图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）。
-- MCP 会话层每工具身份；stats UI 下钻；`gen --all-scopes`。
+- MCP 会话层每工具身份；stats UI 下钻；`generate --all-scopes`。
 - 迁移外套 pg_advisory_lock 根除并发首连竞态。
 - business-time valid_at 进记忆体。
 

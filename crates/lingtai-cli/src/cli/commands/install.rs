@@ -493,7 +493,7 @@ fn strip_ours_from_hook_wrappers(arr: &mut Vec<serde_json::Value>, hooks_dir_pre
 
 /// 在 text[start..] 中定位结束标记；缺失则报"标记段未闭合"错（带文件路径
 /// 上下文）——静默跳过会让 install 追加双段、uninstall 永不收敛。
-/// M88 参数化：end_marker 由调用方传入（install 记忆规范段与 gen claude-md
+/// M88 参数化：end_marker 由调用方传入（install 记忆规范段与 generate claude-md
 /// 记忆清单段两套 marker 共用此定位算法）。
 pub(crate) fn find_marker_end(
     text: &str,
@@ -520,7 +520,7 @@ pub(crate) fn find_marker_end(
 /// 存在未闭合起始标记时报错。返回 (新文本, 是否删过段)。install 的
 /// "清空旧段再追加一段"与 uninstall 的"删段"共用——install 恒收敛为恰一段，
 /// 不做逐段替换（多段旧文件会残留多段输出）。
-/// M88 参数化：marker 对由调用方传入（gen claude-md 复用，行为同构）。
+/// M88 参数化：marker 对由调用方传入（generate claude-md 复用，行为同构）。
 /// M93 T3（M88-M2 薄加固）：段删除后顺带清「孤立 END 残行」——历史版本
 /// 算法曾可能留下无 START 配对、恰等于 END 常量的行；那是灵台产物非用户
 /// 手写内容，清之安全且永不增长。逐行 trim 整行比较（行内含 marker 的

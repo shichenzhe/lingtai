@@ -12,7 +12,7 @@ model = "Qwen3.6-35B-A3B-4bit"
 api_key = "..."
 enable_thinking = false
 '
-lingtai gen --target finetune-data --out train.jsonl --per-memory 2 --negatives 7
+lingtai generate --target finetune-data --out train.jsonl --per-memory 2 --negatives 7
 ```
 
 产出 FlagEmbedding 官方 AbsDataset 契约：每行 `{"query", "pos": [<passage>], "neg": [...]}`——

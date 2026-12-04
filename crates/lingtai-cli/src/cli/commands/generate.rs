@@ -1,5 +1,5 @@
 //! generate 子命令：从 serve 的 active 记忆渲染 Agent 规则文件
-//! （`AGENTS.md` / Cursor rules）。gen 是 CLI 远程消费方——**只走 REST**
+//! （`AGENTS.md` / Cursor rules）。generate 是 CLI 远程消费方——**只走 REST**
 //! （T6 的列表端点 `GET /api/memories`），绝不直连 Store。
 //!
 //! - 数据获取：semantic 与 procedural 各一次请求（端点单 type），均
@@ -41,8 +41,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 // M92：skill 渲染三件（skill_headline/skill_description/render_skill_md）
-// 自本文件迁 lingtai-mcp（gen 落盘与 skill_read 运行时直读两通道逐字节
-// 同源的单点）——gen 面仅消费 render_skill_md，其余两件经其内部调用。
+// 自本文件迁 lingtai-mcp（generate 落盘与 skill_read 运行时直读两通道逐字节
+// 同源的单点）——generate 面仅消费 render_skill_md，其余两件经其内部调用。
 use lingtai_mcp::{MemoryDto, render_skill_md};
 
 use crate::cli::args::{GenerateArgs, GenerateTarget};
@@ -55,9 +55,9 @@ pub const DEFAULT_AGENTS_MD: &str = "AGENTS.md";
 /// CLAUDE.md；渲染与 agents-md 同构，仅缺省文件名不同，用户裁定 2026-11-28）。
 pub const DEFAULT_CLAUDE_MD: &str = "CLAUDE.md";
 /// claude-md 的记忆清单 marker 段对（快审 F1 修复：CLAUDE.md 生态位是
-/// 「人机共写文件」——install 的记忆规范段同款合并语义，gen 只收敛替换
+/// 「人机共写文件」——install 的记忆规范段同款合并语义，generate 只收敛替换
 /// 本 marker 段，段外用户手写内容原样保留；与 install 的
-/// `lingtai:memory-spec` 段对刻意不同名，install/gen 互不删对方段）。
+/// `lingtai:memory-spec` 段对刻意不同名，install/generate 互不删对方段）。
 pub const MEM_MD_MARKER_START: &str = "<!-- lingtai:memories -->";
 pub const MEM_MD_MARKER_END: &str = "<!-- /lingtai:memories -->";
 
@@ -103,7 +103,7 @@ pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
 /// skill-md 缺省输出目录（cwd 下项目级 Claude Code skills 目录；
 /// 用户级分发 `--out ~/.claude/skills` 由用户自定——M55 spec §1）。
 pub const DEFAULT_SKILLS_DIR: &str = ".claude/skills";
-/// 列表拉取上限（对外契约：与端点缺省 100 不同，gen 固定 200）。
+/// 列表拉取上限（对外契约：与端点缺省 100 不同，generate 固定 200）。
 const LIST_LIMIT: usize = 200;
 /// 两次列表请求共用的整体超时（doctor 同款共享超时 Client 模式；
 /// limit=200 的响应体大于 doctor 的探活请求，放宽到 10s）。
@@ -111,7 +111,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 无鉴权信任态的 me（M46 交接单段 trust 收窄用）：M18 身份链 serve 处
 /// 理器未鉴权分支恒 `lingtai_dream::encode::DEFAULT_OWNER`（"default"）
-/// ——gen 只走 REST 不直连 dream，本地同值常量并对齐注释（改值须两处
+/// ——generate 只走 REST 不直连 dream，本地同值常量并对齐注释（改值须两处
 /// 同步）。
 const TRUST_MODE_ME: &str = "default";
 
@@ -634,7 +634,7 @@ struct ProjectShared {
 /// （空白归一为省略，scope 同款），缺省 basename(current_dir)——与 hooks
 /// session-end 的 project 列同口径；随后按 `scope=project:<slug>` 各拉
 /// semantic/procedural 一类。cwd 不可得或无文件名段 → Ok(None)（省段；
-/// 在文件系统根目录跑 gen 属病态用法，静默降级不添噪）。任一请求失败
+/// 在文件系统根目录跑 generate 属病态用法，静默降级不添噪）。任一请求失败
 /// → Err（调用方 L0 同款降级：warn 省段不阻塞）。
 async fn fetch_project_shared(
     http: &reqwest::Client,
@@ -662,7 +662,7 @@ async fn fetch_project_shared(
 
 // ---- M46（spec §5）：agents-md 交接单注入段 ----
 
-/// 交接单渲染视图（M46 spec §5）：gen 经 REST 拉取的列表/详情 DTO 投影
+/// 交接单渲染视图（M46 spec §5）：generate 经 REST 拉取的列表/详情 DTO 投影
 /// 出的最小渲染面——与存储层 `HandoffRecord` 分离（渲染视图 vs 存储记录，
 /// plan 类型一致性裁定）。note 四字段取字符串原值（缺键/非字符串 → 空串，
 /// 渲染层「（无）」占位）；行宽截断与空白归一在渲染层（与 M32/M44 标题
@@ -1053,7 +1053,7 @@ pub(crate) fn write_cursor_rules(
     let mut paths = Vec::with_capacity(mems.len());
     for m in mems {
         // id 是 ULID（Crockford base32），文件名安全；此处仅防御性拒绝
-        // 路径分隔符与相对段（gen 消费 REST，服务端异常数据不得越出 --out 目录）
+        // 路径分隔符与相对段（generate 消费 REST，服务端异常数据不得越出 --out 目录）
         if m.id.is_empty() || m.id.contains(['/', '\\']) || m.id.contains("..") {
             bail!("非法记忆 id（不能作文件名）: {:?}", m.id);
         }
@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     /// 起假 serve：in-process `build_router`（tempdir 数据目录）于 127.0.0.1:0
-    /// 随机端口——gen 生产路径走 reqwest 真实 HTTP，tower oneshot 无法承载
+    /// 随机端口——generate 生产路径走 reqwest 真实 HTTP，tower oneshot 无法承载
     /// （同 doctor 测试的先例：走真实 HTTP 的一律起真 listener）。记忆播种经
     /// 共享的 `Lingtai` 门面（ui_state 同款），active/pending 精确可控。
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
@@ -1499,7 +1499,7 @@ mod tests {
     #[test]
     fn claude_md_write_clears_orphan_end_marker_lines() {
         // M93 T3（M88-M2 薄加固）：strip_marker_sections 段删除后顺带清孤立
-        // END 残行——单源在 install 侧，此处以 write_claude_md 消费面复验 gen
+        // END 残行——单源在 install 侧，此处以 write_claude_md 消费面复验 generate
         // marker 对同覆盖（段前/段后各一处孤立 END，重同步后仅段尾一处）。
         let dir = tempfile::tempdir().unwrap();
         let claude = dir.path().join("CLAUDE.md");

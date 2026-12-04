@@ -2,7 +2,7 @@
 //!
 //! **缺省语言的事实修正（相对 spec §1 现状表）**：spec 记 CLI 现状为
 //! 「纯英文」，实测 CLI 用户可见 prose 以中文为主（doctor 表头/鉴权行、
-//! gen/install/ingest/import 各提示行；eval stderr 进度行为英文）。
+//! generate/install/session-ingest/memory-import 各提示行；eval stderr 进度行为英文）。
 //! 按零漂移铁则（缺省输出与现状逐字节一致 + 既有测试不改照绿），
 //! **zh = 现状文案逐字、en = 新英译、缺省 zh**——与 serve 侧同向
 //! （serve：zh = 现状；差异仅在 CLI en 表是新译）。eval 侧英文 stderr

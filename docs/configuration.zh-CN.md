@@ -278,7 +278,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 - 过期是 **tombstone 化而非物理删除**：`content` 置空、`purged_at` 落清理时刻，行与元数据留驻（id/machine/project/session_id/agent/at/owner）——`lt:t:` 行 id 指针解析为 `purged` 占位（200），不会断链 404。
 - 两档豁免保活：**被引用**（active 记忆的 `sources` 含指向该行的 `lt:t:` 行 id 指针；二代内容寻址指针在清理后落 changed→purged 降级路径，同样不断链）与 **dream 未提炼**（行 id 超出该 owner 水位 `enc:o:<owner>`，或无水位）。
 - 调度器只在持调度角色运行，单轮批 ≤500（最老先清），有清理的轮落一条 `transcripts.purged` 事件。
-- 首轮清理前 warn 存量预警（旧库命运可见；需要保留的原文先经 `lingtai export` / per-user export 导出）。
+- 首轮清理前 warn 存量预警（旧库命运可见；需要保留的原文先经 `lingtai memory export` / per-user export 导出）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -334,7 +334,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 姿态注记：
 
-- 供给面复用 M92 渲染器单源（`render_skill_md`）——每份 SKILL.md 与 `gen --target skill-md` 落盘及 `skill_read` 工具逐字节同源，无第二内容路径。
+- 供给面复用 M92 渲染器单源（`render_skill_md`）——每份 SKILL.md 与 `generate --target skill-md` 落盘及 `skill_read` 工具逐字节同源，无第二内容路径。
 - 限额是固定常量、非配置键：供给钳**最新 100** 条（客户端每 server 上限；`modified_at` 降序），渲染产物超 **100KB** 跳过供给——两者触发时均在日志 warn。
 - 身份钳制与工具面同款：非超管会话只见本人 `personal:<sub>` 的 skill（缺省 scope 回填、显式越界拒绝）；超管 / 无鉴权见全库（`skill_list` 语义）。
 - `config.example.toml` 以缺省值（`skills_supply = true`）携带此键。
@@ -352,7 +352,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.watch_scope` | `personal:default` | `lingtai watch` 同步的 scope |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 memory_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
 | `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`；**非空时启用 watch 叠加刷新**） |
-| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai ingest docs` 消费（推送前做本地 markdown 图片描述；占位行格式与预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配） |
+| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai session ingest docs` 消费（推送前做本地 markdown 图片描述；占位行格式与预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配） |
 
 客户端 vision 编辑注记：**`lingtai config set` 没有此键的通道——须手编 TOML**（set 只覆盖上表七个 `[client]` 键；`config init` 的骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
 

@@ -5,7 +5,7 @@
 //! embed/watch）。幂等可重放：同键 (owner, machine, session_id) DELETE+
 //! INSERT，内容一致判 exact 无版本污染（重复导入安全，不做前置去重查询）。
 //!
-//! 服务端定位与凭证同 embed/gen 链：`resolve_client`
+//! 服务端定位与凭证同 embed/generate 链：`resolve_client`
 //! （`LINGTAI_URL` / `LINGTAI_TOKEN` env > `~/.lingtai/config.toml` > 默认/
 //! 不发送）。`--dry-run` 走完整解析与脱敏（计数可见）但零请求。
 
@@ -65,7 +65,7 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
     }
 }
 
-/// M82：ingest docs 图片描述注入（`run_import_with` 参数形态）。
+/// M82：session ingest docs 图片描述注入（`run_import_with` 参数形态）。
 /// `cfg` = `[llm.vision]`；`cache_dir` None → 缺省 `~/.lingtai/imgcache`
 /// （R-M82-4：原图 sha256 键，跨轮去重）。独立参数而非函数内读配置：
 /// 测试注入 mock 端点 + tempdir 缓存（防真实家目录串扰），execute 侧

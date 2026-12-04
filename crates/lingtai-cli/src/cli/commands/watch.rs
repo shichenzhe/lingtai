@@ -27,7 +27,7 @@ use crate::cli::i18n::{ct, ctf};
 
 /// push/pull 单请求整体超时。
 pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// pull 列表拉取上限（与 gen 的 LIST_LIMIT 同口径）。
+/// pull 列表拉取上限（与 generate 的 LIST_LIMIT 同口径）。
 pub(crate) const LIST_LIMIT: usize = 200;
 /// pull 翻页轮数上限（M4-A4，FU-B 递延清偿）：对忽略 offset 的旧/异常
 /// 服务端封顶 32 轮即停 + warn——同页重复更早拦截（见 [`list_all_active`]）。
@@ -303,7 +303,7 @@ pub async fn pull_once(
     for m in &entries {
         let Some(rel) = rel_of_entry(m) else { continue };
         rep.entries += 1;
-        // 服务端数据不得越出同步目录（gen 的防御同款）
+        // 服务端数据不得越出同步目录（generate 的防御同款）
         if !is_safe_rel(&rel) {
             tracing::warn!(rel = %rel, id = %m.id, "watch pull: unsafe rel in sources; skipped");
             continue;
@@ -688,7 +688,7 @@ mod tests {
             .unwrap()
     }
 
-    /// 起真 listener serve（watch 生产路径走 reqwest 真实 HTTP；doctor/gen 同款
+    /// 起真 listener serve（watch 生产路径走 reqwest 真实 HTTP；doctor/generate 同款
     /// 先例）于 127.0.0.1:0，返回根地址。
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
