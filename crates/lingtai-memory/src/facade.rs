@@ -1,4 +1,4 @@
-//! Lingtai 组合门面（批 13b 自 core 迁入，D-1 甲）：组合存储
+//! Lingtai 组合门面：组合存储
 //! 后端（`Arc<dyn StoreBackend>`）+ 检索引擎 + 图谱服务三槽装配，写路径
 //! 经 MemoryService/LedgerService（hooks 端口由本门面实现）。
 
@@ -33,7 +33,7 @@ pub struct Lingtai {
     /// RwLock 槽）。
     pub search: SearchEngine,
     data_dir: PathBuf,
-    /// M14（spec §12.10-4）：Rewrite 重捕获的软失效联动开关，缺省 **true**
+    /// Rewrite 重捕获的软失效联动开关（spec §12.10-4），缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
     /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
     /// （REST `/api/capture` 与 MCP `session_capture` 直连）同经
@@ -43,7 +43,7 @@ pub struct Lingtai {
     /// ——领域实现在 lingtai-graph；门面方法一行委托，setter 转发服务
     /// RwLock 槽）。
     pub graph: GraphService,
-    /// dream run 上下文（M86 A4，spec 2026-11-28）：scheduler 轮内在位
+    /// dream run 上下文（spec 2026-11-28）：scheduler 轮内在位
     /// 的 run_id（小写 ULID）——轮首 set / 轮尾 clear；缺省 None = 无
     /// run 语义（CLI 直跑路径与历史事件同态）。事件门面
     /// [`Self::append_event`] 读本槽向 payload 注 `run_id` additive 键。
@@ -109,7 +109,7 @@ impl LedgerHooks for Lingtai {
 
 impl Lingtai {
     /// 打开（或创建）实例：建数据目录 → 开底账（缺省 sqlite——后端注入
-    /// 走 [`Lingtai::open_with_backend`]，M3-4：serve 按 `[storage] backend`
+    /// 走 [`Lingtai::open_with_backend`]——serve 按 `[storage] backend`
     /// 选择）→ 开索引并以库为准重建（启动路径为一次性同步 IO，与既有行为
     /// 一致）。索引目录只是缓存：打开失败时告警、清空重试一次；仍失败则
     /// 降级为内存空索引（检索无命中但不报错），底账与逃生舱
@@ -119,28 +119,28 @@ impl Lingtai {
         Self::open_with_dims(data_dir, lingtai_store::sqlite::DEFAULT_DIMS)
     }
 
-    /// 打开（或创建）实例，显式指定向量维度（R-M3-6：sqlite-vec vec0 表
+    /// 打开（或创建）实例，显式指定向量维度（sqlite-vec vec0 表
     /// 按 dims 建，缺省 [`lingtai_store::sqlite::DEFAULT_DIMS`] = 1024 = bge-m3
-    /// 口径；M3-4 起由 serve 的 `[llm.embedding] dims` 接线）。其余语义同
+    /// 口径；由 serve 的 `[llm.embedding] dims` 接线）。其余语义同
     /// [`Lingtai::open`]。
     pub fn open_with_dims(data_dir: &Path, dims: usize) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let store = SqliteStore::open_with_dims(&data_dir.join("lingtai.db"), dims)?;
         let mems = store.list_memories(None, None, None, None, None, u32::MAX, 0)?;
-        // M91 T2：段索引重建的输入列（全量扫表 id ASC——unprocessed 的
+        // 段索引重建的输入列（全量扫表 id ASC——unprocessed 的
         // 扫描原语带 after_id=None 即全量；purged 行天然排除〔content 已
         // 置空〕，守卫过滤在 TranscriptIndexer::rebuild 内单点收口）
         let segs = store.unprocessed_transcripts(None, u32::MAX, true)?;
         Self::assemble(data_dir, Arc::new(store), mems, segs)
     }
 
-    /// 打开（或创建）实例，注入已建好的存储后端（M3-4：serve 工厂按
+    /// 打开（或创建）实例，注入已建好的存储后端（serve 工厂按
     /// `[storage]` 配置造 `PgStore` / `SqliteStore` 后由此挂上门面）。
     /// PG 等后端数据面全走 async trait，故本构造是 async；`data_dir`
     /// 仍承载 tantivy 索引缓存与快照产物目录（backend=postgres 时不含
     /// 库文件本身）。索引语义同 [`Lingtai::open`]——例外：后端声明
-    /// [`StoreBackend::bm25_native`]（M16 pg_search 形态）时 tantivy
+    /// [`StoreBackend::bm25_native`]（pg_search 形态）时 tantivy
     /// 不重建不落盘（内存空索引占位，见 [`Self::assemble`]）。
     pub async fn open_with_backend(
         data_dir: &Path,
@@ -148,8 +148,8 @@ impl Lingtai {
     ) -> Result<Lingtai> {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
-        // M16：pg_search 形态不重建 tantivy，免全量拉取（内存元数据只为
-        // 索引重建服务）；M91 T2：段列同款（pg_search 模式段检索走引擎
+        // pg_search 形态不重建 tantivy，免全量拉取（内存元数据只为
+        // 索引重建服务）；段列同款（pg_search 模式段检索走引擎
         // 内置通道，段 tantivy 为内存占位）
         let (mems, segs) = if store.bm25_native() {
             (Vec::new(), Vec::new())
@@ -165,8 +165,8 @@ impl Lingtai {
     }
 
     /// 组装：清扫快照残留 → 检索引擎组装（以库为源重建索引：损坏清
-    /// 缓存重试一次 / 仍败降内存空索引 / 锁被占直报错——M16 pg_search
-    /// 内存占位与 M91 T2 段索引同款独立收口，见 [`SearchEngine::new`]）
+    /// 缓存重试一次 / 仍败降内存空索引 / 锁被占直报错——pg_search
+    /// 内存占位与段索引同款独立收口，见 [`SearchEngine::new`]）
     /// → 挂剩余门面槽。两个开门面路径（sqlite 同步 / 后端注入 async）
     /// 共用。
     fn assemble(
@@ -175,7 +175,7 @@ impl Lingtai {
         mems: Vec<Memory>,
         segs: Vec<TranscriptRecord>,
     ) -> Result<Lingtai> {
-        // M6-B2：清扫上一进程强退可能留下的快照 .tmp 残留（rename 原子性
+        // 清扫上一进程强退可能留下的快照 .tmp 残留（rename 原子性
         // 保证正式名不受影响，残留只占空间；失败仅 warn 不阻断启动）
         sweep_snapshot_tmp(data_dir);
         let search = SearchEngine::new(data_dir, store.clone(), mems, segs)?;
@@ -187,7 +187,7 @@ impl Lingtai {
             // 图谱域服务缺省装配（RelationalGraph 挂本 store / 边镜像
             // None / 实体图谱查询面关——三槽缺省态见 GraphService::new）
             graph: GraphService::new(store.clone()),
-            // M86 A4：dream run 上下文缺省 None（无 run 语义——scheduler
+            // dream run 上下文缺省 None（无 run 语义——scheduler
             // 轮首 set / 轮尾 clear；CLI 直跑路径恒走缺省态）
             run_context: Arc::new(RwLock::new(None)),
         })
@@ -348,13 +348,13 @@ impl Lingtai {
         self.mem_svc().versions_of(id).await
     }
 
-    /// M14（spec §12.10-2，R-M14-2/R-M14-3）：会话回退的软失效联动——
+    /// 会话回退的软失效联动（spec §12.10-2）——
     /// Rewrite 重捕获后把旧 source 记忆批量置 conflict（Zep Fact
     /// Invalidation 式软失效：不删除，版本链留完整快照可回滚）。
     ///
     /// 目标查询：新格式前缀 `lt:t:<machine>:<session_id>:`（内容寻址
     /// 产物，任意 hash16）。原「精确旧格式双查询」分支已于 2026-12-02
-    /// 迁移截断后移除——旧库被最低版本拒绝门拦截，M14 前存量产物不可
+    /// 迁移截断后移除——旧库被最低版本拒绝门拦截，旧格式存量产物不可
     /// 达（live 库实证 `lt:t:` 计数为零）。
     /// 并集中 status ∈ {pending, active} 者逐条 [`Self::set_status`] 置
     /// conflict（reason = `transcript rewritten: session re-captured
@@ -370,13 +370,13 @@ impl Lingtai {
     /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture /
     /// MCP session_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
     ///
-    /// **M18（spec §12.14）：失效目标按 owner 归属过滤**——具名 owner
+    /// **失效目标按 owner 归属过滤（spec §12.14）**——具名 owner
     /// （如 alice/bob）只失效本人 `personal:<owner>` 库**及其项目子树**
-    /// （`personal:<owner>:<project>` 三段，M32 终审 Important-1：encode
+    /// （`personal:<owner>:<project>` 三段——encode
     /// 产侧打标起本人产物可落三段子 scope，精确等值会令其 Rewrite 后不被
-    /// 软失效——M14 安全网对新产线失联，且失联条目仍可被 upgrade 聚类
-    /// 升格传播已改写内容）的指针命中（记忆归属按 scope 反解取首段，
-    /// R-M18-5 口径）；`"default"`（未鉴权/单 token 的共享租户）保持 M14
+    /// 软失效——软失效安全网对新产线失联，且失联条目仍可被 upgrade 聚类
+    /// 升格传播已改写内容）的指针命中（记忆归属按 scope 反解取首段）；
+    /// `"default"`（未鉴权/单 token 的共享租户）保持
     /// 全量前缀命中不变（零漂移锚点：存量部署 owner 恒 default，行为逐
     /// 字节一致）。
     pub async fn invalidate_transcript_memories(&self, old: &TranscriptRecord) -> Result<usize> {
@@ -389,7 +389,7 @@ impl Lingtai {
         self.mem_svc().set_invalidate_on_rewrite(on)
     }
 
-    /// M14（spec §12.10-1/2，Task B 接线）：**capture 写入面的 transcript
+    /// **capture 写入面的 transcript（spec §12.10-1/2）
     /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate_timed`]）
     /// 加 Rewrite 软失效联动（开关开时
     /// [`Self::invalidate_transcript_memories`]）。REST `/api/capture` 与
@@ -406,7 +406,7 @@ impl Lingtai {
     /// 返回三态结果供调用方观测（两面响应形状冻结——REST 204 无体 /
     /// MCP 工具回 "ok"，`replaced` 目前仅日志消费）。
     ///
-    /// M18（spec §12.14，Task 2）：`t.owner` 是租户归属的唯一事实源，
+    /// `t.owner` 是租户归属的唯一事实源，
     /// 门面单点校验非空（空串/纯空白 = 调用面漏填身份——明确报错而非
     /// 静默落库产生不可归属的共享行）；Rewrite 软失效联动同 owner 判定
     /// （[`Self::invalidate_transcript_memories`] 按 `t.owner` 归属过滤）。
@@ -414,9 +414,9 @@ impl Lingtai {
         self.capture_transcript_timed(t, None).await
     }
 
-    /// （M35，devpipeline Task 2）[`Self::capture_transcript`] 的时间保真
+    /// [`Self::capture_transcript`] 的时间保真
     /// 形态：`at = Some(RFC3339)` 时以**事件时间**落库（自举回填路径——
-    /// Claude Code 会话 jsonl 窗首消息 timestamp；transcripts.at 自 M35-T1
+    /// Claude Code 会话 jsonl 窗首消息 timestamp；transcripts.at
     /// 起是检索时间上下文与 `lt:t:` 指针日期面的事实源，回填取墙钟会污染
     /// 整条时间线，时间保真是本里程碑立项目标）；`None` 时与既有口逐字节
     /// 一致（服务端墙钟——既有调用面零漂移）。
@@ -432,10 +432,10 @@ impl Lingtai {
         self.ledger_svc().capture_transcript_timed(t, at).await
     }
 
-    /// （M91 T6，R-M91-4）段出索引：删段向量行
+    /// 段出索引：删段向量行
     /// ([`StoreBackend::transcript_delete_vec`]) + 删 tantivy 段文档
     /// ([`TranscriptIndexer::delete`])。三个清理联动点的公共原语：capture
-    /// 轮换旧行 / M83 保留清理（`purged_at` 置位）/ M56 GDPR 抹除。双后端
+    /// 轮换旧行 / 保留清理（`purged_at` 置位）/ GDPR 抹除。双后端
     /// 语义一致（PG 段向量 FK CASCADE 下删除为空集 no-op，显式调用保持
     /// 两后端同序同义——[`PgStore::transcript_delete_vec`] 同注）。向量删除
     /// 失败上抛 `Err`（调用方 warn 降级）；tantivy 删除 best-effort
@@ -449,7 +449,7 @@ impl Lingtai {
         self.mem_svc().get(id).await
     }
 
-    /// BM25 检索（M1 契约面，同步——行为见 [`SearchEngine::search`]）：
+    /// BM25 检索（同步——行为见 [`SearchEngine::search`]）：
     /// 一行委托检索引擎。
     pub fn search(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
         self.search.search(q, f, limit)
@@ -466,7 +466,7 @@ impl Lingtai {
         self.search.bm25_search(q, f, limit).await
     }
 
-    // ---- M2-9：向量召回 + RRF 融合 + 条件 rerank（领域实现：
+    // ---- 向量召回 + RRF 融合 + 条件 rerank（领域实现：
     // lingtai-search::SearchEngine——门面委托 + 调参一次赋值） ----
 
     /// 注入/移除嵌入器（`None` = 向量召回关闭）。serve 启动时按
@@ -475,7 +475,7 @@ impl Lingtai {
         self.search.set_embedder(e)
     }
 
-    /// 嵌入器是否在场（M21 link pass 的候选源门控）。presence-only 探查。
+    /// 嵌入器是否在场（link pass 的候选源门控）。presence-only 探查。
     pub fn has_embedder(&self) -> bool {
         self.search.has_embedder()
     }
@@ -486,7 +486,7 @@ impl Lingtai {
     }
 
     /// 注入/移除查询改写器（`None` = 改写关闭，缺省态）。仅 `[llm.chat]`
-    /// 配置且 `[search] query_rewrite = true` 时由 serve 注入（M17，降级
+    /// 配置且 `[search] query_rewrite = true` 时由 serve 注入（降级
     /// 铁则：缺任一配置即不注入，不报错）。
     pub fn set_query_rewriter(&self, c: Option<ChatClient>) {
         self.search.set_query_rewriter(c)
@@ -506,7 +506,7 @@ impl Lingtai {
         self.search.tuning()
     }
 
-    /// 读 transcript 通道两路召回窗当前值（M91 T4：REST `/api/search` 与
+    /// 读 transcript 通道两路召回窗当前值（REST `/api/search` 与
     /// MCP direct 面拼包络时的 `top_k` 实参——通道独立窗不与 memory
     /// 通道 limit 共享，spec §1.2；[`Self::entity_graph_hops`] 同款只读
     /// getter）。
@@ -514,7 +514,7 @@ impl Lingtai {
         self.search.transcript_top_k()
     }
 
-    /// 读 transcript snippet 渲染模式当前值（M91 T8c：REST `/api/search`
+    /// 读 transcript snippet 渲染模式当前值（REST `/api/search`
     /// 与 MCP direct 面拼 `transcript_hits` 包络时的渲染分派实参——
     /// [`Self::transcript_top_k`] 同款只读 getter）。
     pub fn transcript_render(&self) -> timeannot::TranscriptRender {
@@ -619,7 +619,7 @@ impl Lingtai {
         self.search.embed_query(text).await
     }
 
-    /// 混合检索（M2-9 查询面——双路融合管线与降级语义见
+    /// 混合检索（查询面——双路融合管线与降级语义见
     /// [`SearchEngine::hybrid_search`]）：一行委托检索引擎。
     pub async fn hybrid_search(
         &self,
@@ -630,7 +630,7 @@ impl Lingtai {
         self.search.hybrid_search(q, f, limit).await
     }
 
-    /// 可解释混合检索（M11——行为见 [`SearchEngine::hybrid_search_explain`]，
+    /// 可解释混合检索（行为见 [`SearchEngine::hybrid_search_explain`]，
     /// REST `/api/search?explain=1` 的后端）：一行委托检索引擎。
     pub async fn hybrid_search_explain(
         &self,
@@ -642,7 +642,7 @@ impl Lingtai {
         self.search.hybrid_search_explain(q, f, view, limit).await
     }
 
-    /// 带带外改写产物的混合检索（M91 T4——行为见
+    /// 带带外改写产物的混合检索（行为见
     /// [`SearchEngine::hybrid_search_outcome`]，同请求双通道单次改写）：
     /// 一行委托检索引擎。
     pub async fn hybrid_search_outcome(
@@ -655,7 +655,7 @@ impl Lingtai {
         self.search.hybrid_search_outcome(q, f, view, limit).await
     }
 
-    /// 行级可见混合检索（M10-TA2——行为见
+    /// 行级可见混合检索（行为见
     /// [`SearchEngine::hybrid_search_visible`]）：一行委托检索引擎。
     pub async fn hybrid_search_visible(
         &self,
@@ -667,7 +667,7 @@ impl Lingtai {
         self.search.hybrid_search_visible(q, f, view, limit).await
     }
 
-    /// transcripts 段混合检索（M91 T3——行为见
+    /// transcripts 段混合检索（行为见
     /// [`SearchEngine::transcript_search`]，守卫缺省关恒空）：一行委托
     /// 检索引擎。
     pub async fn transcript_search(
@@ -711,7 +711,7 @@ impl Lingtai {
     }
 
     /// scope 内记忆的 Memory.md 视图：按 modified 降序，至多 `max_lines` 行。
-    /// 终审 I-2（M85，R-M85-2）：走 [`StoreBackend::list_memories_ranged`]
+    /// 走 [`StoreBackend::list_memories_ranged`]
     /// 显式滤 TTL 过期行（与 REST 列表/检索缺省同口径——SQL 下推，分页
     /// 窗口在过滤后行集上取）。
     pub async fn index_view(&self, scope: &str, max_lines: usize) -> Result<String> {
@@ -746,7 +746,7 @@ impl Lingtai {
     }
 }
 
-/// 启动清扫 backups 目录的快照 `.tmp` 残留（M6-B2）。目录缺失/清扫
+/// 启动清扫 backups 目录的快照 `.tmp` 残留。目录缺失/清扫
 /// 失败仅 warn，绝不阻断打开。
 fn sweep_snapshot_tmp(data_dir: &Path) {
     let dir = data_dir.join("backups");
@@ -816,8 +816,8 @@ mod tests {
         assert!(clamped.len() <= 1);
     }
 
-    /// M45（R-M45-1）：bm25_search（dream merge/upgrade 的相似检索口）
-    /// 对 DSL 炸查询不再 Err——M43 实证 209 次 `neighbor retrieval failed`
+    /// bm25_search（dream merge/upgrade 的相似检索口）
+    /// 对 DSL 炸查询不再 Err——历史实证 209 次 `neighbor retrieval failed`
     /// 的同类根因（body 原文当查询串触发查询引擎 DSL 炸）在本入口单点关死；
     /// 同步契约口 [`Lingtai::search`] 保持严格（REST 400 语义源不动）。
     #[tokio::test]
@@ -826,7 +826,7 @@ mod tests {
         let lt = Lingtai::open(dir.path()).unwrap();
         let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
 
-        // M43 实证样本 + search_text 形态（title+\n\n+body）的 body 原文查询
+        // 实证样本 + search_text 形态（title+\n\n+body）的 body 原文查询
         for q in [
             "error: 连接失败重试手册",
             "personal:hjx 的偏好 [v2]",
@@ -838,7 +838,9 @@ mod tests {
             let hits = lt
                 .bm25_search(q, &MemFilter::default(), 10)
                 .await
-                .unwrap_or_else(|e| panic!("bm25_search 不得 Err（M45 单点关死）：{q:?} -> {e:#}"));
+                .unwrap_or_else(|e| {
+                    panic!("bm25_search 不得 Err（DSL 挽救单点关死）：{q:?} -> {e:#}")
+                });
             assert!(hits.len() <= 1, "命中数不得超过库规模：{q:?}");
         }
         // 部分召回锚：search_text 形态（合法词 + 无 DSL 炸字符）命中本体
@@ -1519,9 +1521,9 @@ mod tests {
         assert!(!hits.is_empty(), "改写失败须回落原查询，检索不得失败");
     }
 
-    /// M45 ticket：hybrid 面改写产物 DSL 400 暴露——LLM 改写产物是机器
+    /// hybrid 面改写产物 DSL 400 暴露——LLM 改写产物是机器
     /// 输出（无 UX 契约），`error:` 字段前缀/孤立引号等 DSL 炸字符不得让
-    /// hybrid 检索 Err（接入 M45 T2 的 lenient 挽救：坏子句摘除、合法
+    /// hybrid 检索 Err（lenient DSL 挽救：坏子句摘除、合法
     /// 子句保留）。embedder 缺席早退路（[`Lingtai::pure_bm25_weighted`]
     /// 传导）先行——主路见下测。
     #[tokio::test]
@@ -1529,7 +1531,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lt = Lingtai::open(dir.path()).unwrap();
         let m1 = lt.add(nm("统一使用 pnpm 安装依赖")).await.unwrap();
-        // M43/M45 实证同款 DSL 炸形态，经 clean_rewrite 后仍炸（首尾无
+        // 实证同款 DSL 炸形态，经 clean_rewrite 后仍炸（首尾无
         // 引号壳、孤立引号在正文中间——清洗不波及）
         for product in ["error: pnpm 安装", "部署 \"未闭合引号"] {
             let server = wiremock::MockServer::start().await;
@@ -1539,7 +1541,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| {
                     panic!(
-                        "改写产物 DSL 炸不得让 hybrid 检索 Err（M45 ticket）：{product:?} -> {e:#}"
+                        "改写产物 DSL 炸不得让 hybrid 检索 Err（DSL 挽救单点关死）：{product:?} -> {e:#}"
                     )
                 });
         }
@@ -1558,7 +1560,7 @@ mod tests {
         );
     }
 
-    /// M45 ticket 主路（embedder 在场，两路融合）：改写产物 DSL 炸时
+    /// 主路（embedder 在场，两路融合）：改写产物 DSL 炸时
     /// BM25 通道走 lenient（不 Err），向量路照常融合。
     #[tokio::test]
     async fn query_rewrite_dsl_product_salvaged_hybrid_path() {
@@ -1597,7 +1599,7 @@ mod tests {
             .hybrid_search("生产环境怎么配依赖", &MemFilter::default(), 5)
             .await
             .unwrap_or_else(|e| {
-                panic!("主路改写产物 DSL 炸不得让 hybrid 检索 Err（M45 ticket）：{e:#}")
+                panic!("主路改写产物 DSL 炸不得让 hybrid 检索 Err（DSL 挽救单点关死）：{e:#}")
             });
         assert!(
             hits.iter().any(|h| h.id == m1.id),
@@ -1606,7 +1608,7 @@ mod tests {
         );
     }
 
-    /// 语义边界（M45 ticket）：改写失败回落原查询时消费的是**用户键入**
+    /// 语义边界：改写失败回落原查询时消费的是**用户键入**
     /// 查询字面——严格 400 契约不动（不得因改写器在场而放宽）。
     #[tokio::test]
     async fn query_rewrite_fallback_keeps_strict_400_contract() {
@@ -1629,7 +1631,7 @@ mod tests {
         );
     }
 
-    /// 语义边界（M45 ticket）：改写器缺席（rewritten = None）时 BM25 路
+    /// 语义边界：改写器缺席（rewritten = None）时 BM25 路
     /// 消费用户原始查询——严格 400 契约不动。
     #[tokio::test]
     async fn user_query_dsl_keeps_strict_400_contract() {

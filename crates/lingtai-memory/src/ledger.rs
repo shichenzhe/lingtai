@@ -26,7 +26,7 @@ pub struct LedgerService<'a> {
 }
 
 impl<'a> LedgerService<'a> {
-    /// 按调用构造（hooks 通常即门面自身——core 侧 `impl LedgerHooks`）。
+    /// 按调用构造（hooks 通常即门面自身——见 facade.rs 的 `impl LedgerHooks`）。
     pub fn new(
         store: Store,
         hooks: &'a dyn LedgerHooks,

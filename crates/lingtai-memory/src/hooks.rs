@@ -1,5 +1,5 @@
 //! 跨域检索副作用端口：记忆/底账写路径体内实际调用的检索面原语最小集。
-//! core 门面实现之（转发自有部件）；检索域独立后由 SearchEngine 接棒。
+//! Lingtai 门面实现之（转发自有部件，见 facade.rs）；检索原语在 lingtai-search。
 
 use anyhow::Result;
 use async_trait::async_trait;
