@@ -2,8 +2,8 @@
 # LingTai M3 验收：存储抽象双后端（Task 5；Ruling R-M3-4/7/10）。
 # 三段全绿输出 ALL PASS、退出码 0；任一失败立即退出且信息带段落名。
 #   A) sqlite 后端（永远跑）   显式 backend="sqlite" 起 serve → 核心链抽测：
-#                             save→search 命中→PATCH 编辑→status 批准→
-#                             gen 产 AGENTS.md 含条目→快照 lingtai-*.db 存在
+#                             memory add→search 命中→PATCH 编辑→status 批准→
+#                             generate 产 AGENTS.md 含条目→快照 lingtai-*.db 存在
 #   B) PG 后端（挂 LINGTAI_ACCEPT_PG_DSN） 脚本自建 lingtai_accept_<pid> 独立库
 #                             （收尾 WITH (FORCE) DROP，零残留），backend="postgres"
 #                             起 serve → 与段 A 完全相同的断言序列 → 快照产物
@@ -163,15 +163,15 @@ start_serve() {
 # （M16 追加项 7：段 B 灾备冒烟在恢复库上重搜该 id 断言命中）
 run_core_chain() {
   local url=$1 seg=$2 id resp
-  id=$(LINGTAI_URL=$url "$BIN" save \
+  id=$(LINGTAI_URL=$url "$BIN" memory add \
     "M3 验收核心链语义规则：双后端走同一条断言链，正文带检索锚点 m3core。" \
     --type semantic --title "M3验收-核心链规则" --scope personal:accept \
     2>"$WORK/save-$seg.log" | awk '{print $NF}') \
-    || { echo "FAIL($seg): save 语义规则失败"; tail -5 "$WORK/save-$seg.log" >&2; exit 1; }
-  [ -n "$id" ] || { echo "FAIL($seg): save 未返回 ULID"; exit 1; }
+    || { echo "FAIL($seg): memory add 语义规则失败"; tail -5 "$WORK/save-$seg.log" >&2; exit 1; }
+  [ -n "$id" ] || { echo "FAIL($seg): memory add 未返回 ULID"; exit 1; }
   CORE_CHAIN_ID="$id"
   curl -s "$url/api/search?q=m3core" | grep -q "$id" \
-    || { echo "FAIL($seg): search 未命中 save 条目（锚点 m3core）"; exit 1; }
+    || { echo "FAIL($seg): search 未命中 memory add 条目（锚点 m3core）"; exit 1; }
   resp=$(curl -sf -X PATCH "$url/api/memories/$id" -H 'content-type: application/json' \
     -d '{"body":"M3 验收核心链语义规则（编辑后）：PATCH 改写正文，仍带锚点 m3core。"}') \
     || { echo "FAIL($seg): PATCH 编辑失败"; exit 1; }
@@ -180,9 +180,9 @@ run_core_chain() {
   curl -sf -o /dev/null -X POST "$url/api/memories/$id/status" \
     -H 'content-type: application/json' -d '{"status":"active"}' \
     || { echo "FAIL($seg): status 批准（pending→active）失败"; exit 1; }
-  LINGTAI_URL=$url "$BIN" gen --target agents-md --out "$WORK/AGENTS-$seg.md" \
+  LINGTAI_URL=$url "$BIN" generate --target agents-md --out "$WORK/AGENTS-$seg.md" \
     >"$WORK/gen-$seg.log" 2>&1 \
-    || { echo "FAIL($seg): gen 失败"; tail -5 "$WORK/gen-$seg.log" >&2; exit 1; }
+    || { echo "FAIL($seg): generate 失败"; tail -5 "$WORK/gen-$seg.log" >&2; exit 1; }
   grep -q "M3验收-核心链规则" "$WORK/AGENTS-$seg.md" \
     || { echo "FAIL($seg): AGENTS.md 缺核心链条目标题"; exit 1; }
   grep -q "来源: $id" "$WORK/AGENTS-$seg.md" \

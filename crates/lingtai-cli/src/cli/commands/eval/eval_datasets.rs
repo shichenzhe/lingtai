@@ -3,7 +3,7 @@
 //!
 //! 三格式：
 //! - **lingtai**：既有 wire schema（`{"memories":[…],"queries":[…]}`）——
-//!   委托 [`super::eval::parse_dataset_file`] 全套校验，零漂移；
+//!   委托 [`super::parse_dataset_file`] 全套校验，零漂移；
 //! - **locomo**：snap-research locomo10.json（官方实测 = 顶层数组；HF
 //!   包装形态 `{"samples":[…]}` 装载层解包）——session 轮次→memory、
 //!   QA→query、gold=evidence dia_ids、category 子集归类保守命名；
@@ -23,7 +23,7 @@
 //! 终映射 [`to_eval_dataset`]：转换产物（OutDataset 中间形态）→ eval
 //! 内部 [`Dataset`]——实况：Dataset 的查询字段实名 `cases`（brief 草案
 //! 写作 queries，实况优先）；gold 的 memory id 折算语料下标、subset
-//! 缺省 [`super::eval::SUBSET_DEFAULT`]、type_ 沿外部装载既有口径硬编码
+//! 缺省 [`super::SUBSET_DEFAULT`]、type_ 沿外部装载既有口径硬编码
 //! "episodic"、title 恒 None（原始轮次无自然标题）——与
 //! parse_dataset_file 的外部装载同构。M91 T7 起 `OutMemory.at` 旁路
 //! 透传进 `Dataset.turns`（`at` + id 结构会话键，`--sow pipeline`
@@ -36,13 +36,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use super::eval::{
+use super::{
     CaseSeed, Dataset, MemSeed, SUBSET_DEFAULT, TurnSeed, parse_dataset_file, turn_session_key,
 };
 use convert::OutDataset;
 
-/// 数据集格式（M58 `--dataset-format` 的取值域；auto 是探测过程不是格式
-/// 本态——探测产物即三选一，接线层见 eval.rs）。
+/// 数据集格式（`--dataset-format` 的取值域；auto 是探测过程不是格式
+/// 本态——探测产物即三选一，接线层见 eval/mod.rs）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DatasetFormat {
     /// 既有 wire schema（parse_dataset_file 全套校验零漂移）

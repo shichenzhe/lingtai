@@ -2,7 +2,7 @@
 
 English | [简体中文](integrations.zh-CN.md)
 
-> **What this document is**: the authoritative reference for LingTai's integration surface — connecting Agent clients (MCP, plus REST and the Web UI), keeping local memory in sync (`lingtai watch` / `lingtai pull`), ingesting sessions and documents (`lingtai ingest`), importing third-party memory/rules (`lingtai import`), and distributing memories back out (`lingtai gen`).
+> **What this document is**: the authoritative reference for LingTai's integration surface — connecting Agent clients (MCP, plus REST and the Web UI), keeping local memory in sync (`lingtai watch` / `lingtai pull`), ingesting sessions and documents (`lingtai session ingest`), importing third-party memory/rules (`lingtai memory import`), and distributing memories back out (`lingtai generate`).
 >
 > **Who it's for**: anyone pointing an Agent client (Claude Code, Codex CLI, Cursor, OpenCode, Gemini CLI, …) at a LingTai server, or feeding session history, local documents, or third-party rules into one. Server operation: [deployment.md](deployment.md); routes and MCP tools: [api.md](api.md); configuration: [configuration.md](configuration.md).
 
@@ -15,9 +15,9 @@ English | [简体中文](integrations.zh-CN.md)
 | Web UI | `http://<host>:8420/` | zero-JS browser console (review, stats, admin faces) |
 | watch sync | `lingtai watch` | two-way sync between the local auto-memory directory and the server |
 | Offline shared cache | `lingtai pull` | snapshot the shared-memory OKF tree into `shared_cache_dir` for offline retrieval |
-| Session / document ingestion | `lingtai ingest <agent>` (+ serve scheduler) | import session history from 11 Agent sources and local `.md`/`.pdf` documents |
-| Third-party memory/rules import | `lingtai import` | ingest `.cursor/rules`, `.windsurf/rules`, `.clinerules`, `CLAUDE.md`-style markdown into the store |
-| Distribution back out | `lingtai gen` | compile active memories into `AGENTS.md` / `CLAUDE.md` / `.cursor/rules` / skills / finetune data |
+| Session / document ingestion | `lingtai session ingest <agent>` (+ serve scheduler) | import session history from 11 Agent sources and local `.md`/`.pdf` documents |
+| Third-party memory/rules import | `lingtai memory import` | ingest `.cursor/rules`, `.windsurf/rules`, `.clinerules`, `CLAUDE.md`-style markdown into the store |
+| Distribution back out | `lingtai generate` | compile active memories into `AGENTS.md` / `CLAUDE.md` / `.cursor/rules` / skills / finetune data |
 
 ## 2. Agent client access (MCP)
 
@@ -70,7 +70,7 @@ Claude Code is the deepest-integrated client, shipping the **complete integratio
 
 ### 3.1 The three hook scripts
 
-- **`hooks/session-start.sh`**: injects the `lingtai index` memory index — a catalog view of ≤200 lines; the Agent drills into details on demand over MCP. `LINGTAI_USER` selects the scope (default `personal:default`). lingtai missing / failing / empty index all exit 0 silently — it never blocks the session. After the index (and the M92 skill-catalog block when non-empty) it appends the **M96 due-reminder block** when due items exist (`lingtai index --due`, fired-not-yet-acked within the past 24h — zero output when empty, the hook's zero-noise contract): a 【LingTai 到期提醒】 heading + one `lingtai-<id>：<body first line>（due <trigger_at>）` line per reminder + a closing hint to `memory_get` for details and `reminder_ack` once handled.
+- **`hooks/session-start.sh`**: injects the `lingtai memory view` memory index — a catalog view of ≤200 lines; the Agent drills into details on demand over MCP. `LINGTAI_USER` selects the scope (default `personal:default`). lingtai missing / failing / empty index all exit 0 silently — it never blocks the session. After the index (and the M92 skill-catalog block when non-empty) it appends the **M96 due-reminder block** when due items exist (`lingtai due`, fired-not-yet-acked within the past 24h — zero output when empty, the hook's zero-noise contract): a 【LingTai 到期提醒】 heading + one `lingtai-<id>：<body first line>（due <trigger_at>）` line per reminder + a closing hint to `memory_get` for details and `reminder_ack` once handled.
 - **`hooks/session-end.sh`**: reads `transcript_path` / `session_id` from stdin JSON and archives the session ledger via curl straight to `POST /api/capture` (not via the CLI — `LINGTAI_URL` is the report address; `LINGTAI_TOKEN` carries credentials explicitly; when serve runs without auth, none is injected).
 - **`hooks/precompact.sh`**: prints a plain-text pre-compaction context hint to stdout.
   Claude Code PreCompact contract: `additionalContext` is not supported, and output beginning with `{` gets JSON-parsed with no fallback — hence always plain text;
@@ -101,15 +101,15 @@ Agent usage guidelines to merge into the project `CLAUDE.md` (per the file's cur
   first read the master index at `<shared_cache_dir>/MEMORY.md`, locate the scope, then read the subdirectory `MEMORY.md`, or Grep the tree directly (frontmatter scope/type/tags all work as grep anchors).
   The copy is a snapshot as of `manifest.toml`'s `generated_at` — label it truthfully when citing; while offline, write operations are unavailable (tell the user honestly; never fabricate a successful write).
 
-### 3.4 Skill distribution (`lingtai gen --target skill-md`)
+### 3.4 Skill distribution (`lingtai generate --target skill-md`)
 
 Compiles active procedural memories into agentskills.io-compatible `lingtai-<id>/SKILL.md` trees that Claude Code (and the agentskills ecosystem) loads natively — the same memory set distributed in a third form, alongside agents-md (generic Agent clients) and cursor-rules (Cursor).
 
 - **Two landing forms**: project-level — the default `--out` lands in the project's `./.claude/skills`; user-level — `--out ~/.claude/skills` (a personal skill pool across projects).
-- **Snapshot semantics**: the tree is a snapshot of the current active set — rerun gen to re-sync after memory changes/deletions.
+- **Snapshot semantics**: the tree is a snapshot of the current active set — rerun generate to re-sync after memory changes/deletions.
 - **Exposure note**: with `--scope` omitted the pull spans all scopes — personal memories landing in a project directory are exposed once `.claude/skills` enters git, so self-limit via `--scope` (the project-level form suits `team:`/`project:` scope memories; the user-level form suits personal ones).
-- **Runtime read channel (M92)**: the no-landing mirror face — MCP tools `skill_list` (catalog) and `skill_read` (full text, `content` byte-identical to the written tree — renderer single-sourced in lingtai-mcp); store edits take effect immediately with no gen re-run. Suits multi-machine / distribution-free setups and clients without native local-skill loading. Session-start injection is borne by the hooks: `session-start.sh` appends a skill-catalog block after the memory index (`lingtai index --skills`, capped at 30 lines); agents pick by description and fetch via `skill_read`.
-- **MCP supply channel (M95, SEP-2640)**: the server itself now serves the skills face over MCP — `skills/list` / `resources/list` discover the catalog, `skills/get` / `resources/read` fetch the SKILL.md bytes (byte-identical to the gen tree — the renderer single source; channel semantics in [api.md](api.md) §3.1). Claude Code 2.1.331+ over the 2026-07-28 generation picks this up natively: every skill surfaces as `lingtai:lingtai-<id>` (the `<server>:<skill>` naming form) and is **approved per version** client-side — the per-version lock is the trust boundary (a store-side edit mints a new version and re-prompts; approval state lives in the client, the server adds no opt-in beyond the supply switch). No landing directory, always live, works for every MCP client. Gate: `[mcp] skills_supply` (default true, off = the tools-only posture — [configuration.md](configuration.md) §14).
+- **Runtime read channel (M92)**: the no-landing mirror face — MCP tools `skill_list` (catalog) and `skill_read` (full text, `content` byte-identical to the written tree — renderer single-sourced in lingtai-mcp); store edits take effect immediately with no generate re-run. Suits multi-machine / distribution-free setups and clients without native local-skill loading. Session-start injection is borne by the hooks: `session-start.sh` appends a skill-catalog block after the memory index (`lingtai skills`, capped at 30 lines); agents pick by description and fetch via `skill_read`.
+- **MCP supply channel (M95, SEP-2640)**: the server itself now serves the skills face over MCP — `skills/list` / `resources/list` discover the catalog, `skills/get` / `resources/read` fetch the SKILL.md bytes (byte-identical to the generate tree — the renderer single source; channel semantics in [api.md](api.md) §3.1). Claude Code 2.1.331+ over the 2026-07-28 generation picks this up natively: every skill surfaces as `lingtai:lingtai-<id>` (the `<server>:<skill>` naming form) and is **approved per version** client-side — the per-version lock is the trust boundary (a store-side edit mints a new version and re-prompts; approval state lives in the client, the server adds no opt-in beyond the supply switch). No landing directory, always live, works for every MCP client. Gate: `[mcp] skills_supply` (default true, off = the tools-only posture — [configuration.md](configuration.md) §14).
 
 Full form and boundaries in [api.md](api.md) §5.
 
@@ -131,7 +131,7 @@ Full form and boundaries in [api.md](api.md) §5.
 - **Snapshot-view semantics**: what the server no longer has, the local tree no longer has either.
 - **Guard**: a non-empty directory without a manifest refuses to be overwritten — protects user files from being wiped by mistake.
 
-## 6. Session and document ingestion (`lingtai ingest`)
+## 6. Session and document ingestion (`lingtai session ingest`)
 
 ### 6.1 Supported sources
 
@@ -163,19 +163,19 @@ Every adapter funnels into the shared layer: segmentation at 30-minute windows /
 
 All three surfaces converge idempotently on the same transcript key `(owner, machine, session_id)`:
 
-- `lingtai ingest`: one-shot import of stock history (`--since` / `--limit` / `--dry-run`);
+- `lingtai session ingest`: one-shot import of stock history (`--since` / `--limit` / `--dry-run`);
 - serve `ingest_sched`: incremental scheduling — `[ingest]` agents / `interval_secs = 300` / `quiet_secs = 120`; an empty `agents` list = no spawn; the watermark reuses the dream_state key `ingest:<agent>:<path>`; emits the `ingest.scan` event;
 - the session-end hook: reports when a Claude Code session ends (§3.1).
 
 ### 6.4 The docs channel (local documents)
 
-`lingtai ingest docs --path <dir>` walks the directory recursively for `.md` + `.pdf` (pdf-extract text extraction, pure Rust, zero external binaries; a failed extraction skips that file at the file level — warn, never blocks the batch):
+`lingtai session ingest docs --path <dir>` walks the directory recursively for `.md` + `.pdf` (pdf-extract text extraction, pure Rust, zero external binaries; a failed extraction skips that file at the file level — warn, never blocks the batch):
 
 - **One file = one independent segment**: `session_key` = the relative path (extension-stripped for md, extension-kept for pdf — so same-stem `a.md`/`a.pdf` never collide, and same-name files in different dirs never collide); `ts` = mtime.
 - **md**: one message for the whole file. **pdf**: chunked into multiple segments of ≤20k characters at char boundaries — multi-block pdfs carry a `-pNNN` block suffix in `session_key`, so blocks never collide on the transcript upsert key and long documents enter in full.
 - Markdown image/link references survive as plain text.
 - **Serve-side incremental scheduling** goes through the `[ingest.roots]` channel: `[ingest.roots] docs = ["<dir>"]` plus `"docs"` in `[ingest]` `agents` enables incremental ingestion; a present key fully replaces the default roots.
-- **Orphan cleanup on source-file removal (serve scheduler only, M93)**: each scheduling round diffs the `ingest:docs:` watermark key set against that round's scan set — a file that vanished from a **successfully scanned** root has its transcript rows tombstoned (content wiped, `purged_at` stamped, row and metadata retained — the same M83 retention-purge parts) and its watermark key deleted; **derived memories are left untouched** (the source file can be put back — re-ingest upserts the same key and restores the row, clearing `purged_at`; the restore classifies as Growth, not Rewrite, so no soft-invalidation fires). Keys are never cleaned in three cases: out-of-domain (root removed from config / scan failure this round = a missing observation, not a vanished file — which also prevents "disabling docs scanning wipes all transcripts"); the root directory itself being absent this round (mount flap / network drive / wholesale deletion are indistinguishable — that domain's cleanup is skipped until the root is reachable again, one warn per round); pre-upgrade watermarks without the session list (skipped until that file is re-ingested once). Tombstone only happens when the root is present and scannable while the file is gone. The one-shot CLI `lingtai ingest docs` does no cleanup (no incremental semantics). Each cleaned file is logged as one warn line (owner/sessions/path).
+- **Orphan cleanup on source-file removal (serve scheduler only, M93)**: each scheduling round diffs the `ingest:docs:` watermark key set against that round's scan set — a file that vanished from a **successfully scanned** root has its transcript rows tombstoned (content wiped, `purged_at` stamped, row and metadata retained — the same M83 retention-purge parts) and its watermark key deleted; **derived memories are left untouched** (the source file can be put back — re-ingest upserts the same key and restores the row, clearing `purged_at`; the restore classifies as Growth, not Rewrite, so no soft-invalidation fires). Keys are never cleaned in three cases: out-of-domain (root removed from config / scan failure this round = a missing observation, not a vanished file — which also prevents "disabling docs scanning wipes all transcripts"); the root directory itself being absent this round (mount flap / network drive / wholesale deletion are indistinguishable — that domain's cleanup is skipped until the root is reachable again, one warn per round); pre-upgrade watermarks without the session list (skipped until that file is re-ingested once). Tombstone only happens when the root is present and scannable while the file is gone. The one-shot CLI `lingtai session ingest docs` does no cleanup (no incremental semantics). Each cleaned file is logged as one warn line (owner/sessions/path).
 
 ### 6.5 Image references
 
@@ -190,14 +190,14 @@ Two mechanisms, one principle — the image payload never enters the store; a fi
   ```
 
   - **serve route**: `[llm.vision]` in the server config (base_url / model / api_key — an OpenAI-compatible multimodal endpoint) + the `[ingest.roots]` docs scheduling (§6.4); the description cache lands at `<data_dir>/imgcache/`.
-  - **CLI route**: the same `[llm.vision]` shape in the **client** config `~/.lingtai/config.toml`, consumed by `lingtai ingest docs --path <dir>`; the cache lands at `~/.lingtai/imgcache/`. `lingtai config set` has no channel for this key — hand-edit the TOML (see [configuration.md](configuration.md)).
+  - **CLI route**: the same `[llm.vision]` shape in the **client** config `~/.lingtai/config.toml`, consumed by `lingtai session ingest docs --path <dir>`; the cache lands at `~/.lingtai/imgcache/`. `lingtai config set` has no channel for this key — hand-edit the TOML (see [configuration.md](configuration.md)).
   - **Boundary set**: only inline **relative-path** refs `![alt](rel)` are recognized — `http(s)://` and absolute paths are skipped verbatim; preprocessing = proportional downscale when the long edge >1568 + JPEG q85 (small images pass through; GIF takes the first frame); the cache is keyed by the **original** image's sha256 (a re-describe never fires for an unchanged image); thinking models need `enable_thinking = false`.
   - **Fail-open everywhere**: read/decode/VLM failures keep the original line and count (`图片描述 X/失败 Y` appended to the CLI summary only when non-zero) — file ingestion is never blocked.
   - **PDF embedded images are deferred** (no mature Rust path for embedded images + OCR) — convert to markdown externally and drop it into the docs root instead.
 
-## 7. Third-party memory/rules import (`lingtai import`)
+## 7. Third-party memory/rules import (`lingtai memory import`)
 
-`lingtai import` ingests third-party memory/rules files into the store — the reverse direction of gen (industry reference points: Claude `/import`, Codex `/import`, and `/init` absorbing `.cursor/rules` / `.windsurf` / `.clinerules`). Five formats, plus `auto`:
+`lingtai memory import` ingests third-party memory/rules files into the store — the reverse direction of generate (industry reference points: Claude `/import`, Codex `/import`, and `/init` absorbing `.cursor/rules` / `.windsurf` / `.clinerules`). Five formats, plus `auto`:
 
 | Format | Source shape | Parsing |
 |---|---|---|
@@ -205,7 +205,7 @@ Two mechanisms, one principle — the image payload never enters the store; a fi
 | `cursor-rules` | `.cursor/rules/*.mdc` | frontmatter `description` (title fallback: the first `# ` heading wins, else the description capped at 300 chars) / `globs` (→ tags; array and comma/space-separated string both accepted); body = content |
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags; body = content |
 | `clinerules` | `.clinerules` and free markdown (`CLAUDE.md` style) | one entry per `## ` second-level heading (title = the heading text); `### ` third-level subsections merge into the parent entry (not split separately); a file without any `## ` = one whole-file entry (title = the file-name stem) |
-| `agents-md` | lingtai gen's `AGENTS.md` output (round-trip) | header `> scope: <s>｜共 N 条` line → scope default; `## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` sections → type/scope mapping (project-section entries scope=`project:<p>`, type inherited from the parent section); `### <title>` one entry each; `> 来源: <ULID>` footer lines stripped out of the body; the L0-summary and handoff-note sections are skipped (not memory entries) |
+| `agents-md` | lingtai generate's `AGENTS.md` output (round-trip) | header `> scope: <s>｜共 N 条` line → scope default; `## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` sections → type/scope mapping (project-section entries scope=`project:<p>`, type inherited from the parent section); `### <title>` one entry each; `> 来源: <ULID>` footer lines stripped out of the body; the L0-summary and handoff-note sections are skipped (not memory entries) |
 
 ### 7.1 Auto-detection and flags
 
@@ -235,6 +235,6 @@ Every entry lands through `POST /api/memories/upsert-by-source` **directly activ
 
 One sedimentation, multi-format interop:
 
-- **gen → other tools**: `lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` compiles active memories into the other tools' native rule/skill formats — `AGENTS.md` (generic Agent clients); `CLAUDE.md` (byte-identical to agents-md, marker-section merge preserves user-authored content, Claude Code loads it natively from the project root); `.cursor/rules/*.mdc` (Cursor); `.claude/skills` trees (Claude Code / the agentskills ecosystem). The fifth target `finetune-data` exports training-data JSONL ([api.md](api.md) §5).
-- **other tools → lingtai**: `lingtai import` ingests the other tools' rules and memory markdown back into the store under `import:` source keys (§7).
+- **generate → other tools**: `lingtai generate --target agents-md | claude-md | cursor-rules | skill-md` compiles active memories into the other tools' native rule/skill formats — `AGENTS.md` (generic Agent clients); `CLAUDE.md` (byte-identical to agents-md, marker-section merge preserves user-authored content, Claude Code loads it natively from the project root); `.cursor/rules/*.mdc` (Cursor); `.claude/skills` trees (Claude Code / the agentskills ecosystem). The fifth target `finetune-data` exports training-data JSONL ([api.md](api.md) §5).
+- **other tools → lingtai**: `lingtai memory import` ingests the other tools' rules and memory markdown back into the store under `import:` source keys (§7).
 - **OKF tree**: `lingtai pull` snapshots the shared-memory OKF file tree for offline retrieval; the `md` export face emits the same mirror format, re-importable elsewhere with `--format mirror` (§5, §7).

@@ -1,4 +1,4 @@
-//! export 子命令（服务端侧；M3 起与 serve 分家——serve 管进程，export 管直读）。
+//! memory export 子命令（服务端侧；M3 起与 serve 分家——serve 管进程，export 管直读）。
 //!
 //! sqlite 专属（R-M3-10）：`--data-dir` 语义绑定文件库，数据目录必须已有
 //! `lingtai.db`——缺失（PG 后端的 data_dir、或任意未初始化目录）时**报错退出**，
@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// export 子命令：直连 `data_dir` 只开底账库（`SqliteStore` 装箱为
+use crate::cli::args::ExportArgs;
+
+/// memory export：直连 `data_dir` 只开底账库（`SqliteStore` 装箱为
 /// `Arc<dyn StoreBackend>`）后导出，返回导出根目录。导出只需要底账——
 /// 绝不开 `Lingtai` 门面：门面会开 tantivy 索引，与运行中的 serve 抢
 /// writer 锁（此前还会触发误清索引，见 F1）。M3-1 起 store 数据面经 async
@@ -18,15 +20,16 @@ use anyhow::{Context, Result};
 /// `--owner <u>`（M56）：走 per-user 投影（core `export_user_data` ——
 /// REST 导出端点同款 DAO）进同一目录树渲染口径，他人/共享 scope 与他人
 /// transcripts 零混入；缺省 `None` = 既有全库导出路径逐字节不变。
-pub fn export_cmd(
-    out: Option<&Path>,
-    data_dir: Option<&Path>,
-    with_transcripts: bool,
-    transcript_max_chars: usize,
-    owner: Option<&str>,
-) -> Result<PathBuf> {
-    let data_dir = data_dir.unwrap_or_else(|| Path::new("./data"));
-    let out = out.unwrap_or_else(|| Path::new("./export"));
+pub fn export_cmd(args: ExportArgs) -> Result<PathBuf> {
+    let ExportArgs {
+        out,
+        data_dir,
+        with_transcripts,
+        transcript_max_chars,
+        owner,
+    } = args;
+    let data_dir = data_dir.as_deref().unwrap_or_else(|| Path::new("./data"));
+    let out = out.as_deref().unwrap_or_else(|| Path::new("./export"));
     let db = data_dir.join("lingtai.db");
     // T4-M1：先验库再开——SqliteStore::open 会建库，不检查就把空目录静默
     // 变成空库导出空树（PG 后端的 data_dir 正是这种目录形态）。
@@ -42,7 +45,7 @@ pub fn export_cmd(
             .with_context(|| format!("open lingtai data dir {}", data_dir.display()))?,
     );
     let rt = tokio::runtime::Runtime::new()?;
-    let root = match owner {
+    let root = match owner.as_deref() {
         Some(u) => {
             let (root, n) = rt.block_on(lingtai_core::export::export_user(
                 store.as_ref(),
@@ -88,13 +91,13 @@ mod tests {
     fn export_errors_on_missing_sqlite_db_without_side_effects() {
         let dir = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
-        let err = export_cmd(
-            Some(&out.path().join("export")),
-            Some(dir.path()),
-            false,
-            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
-            None,
-        )
+        let err = export_cmd(ExportArgs {
+            out: Some(out.path().join("export")),
+            data_dir: Some(dir.path().to_path_buf()),
+            with_transcripts: false,
+            transcript_max_chars: lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            owner: None,
+        })
         .expect_err("缺 lingtai.db 必须报错");
         let msg = format!("{err:#}");
         assert!(msg.contains("不是 sqlite 后端库或未初始化"), "{msg}");
@@ -163,13 +166,13 @@ mod tests {
         }
 
         let out = tempfile::tempdir().unwrap();
-        let root = export_cmd(
-            Some(out.path()),
-            Some(dir.path()),
-            false,
-            lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
-            None,
-        )
+        let root = export_cmd(ExportArgs {
+            out: Some(out.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            with_transcripts: false,
+            transcript_max_chars: lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS,
+            owner: None,
+        })
         .unwrap();
         assert!(root.join("INDEX.md").exists());
         assert!(
@@ -229,7 +232,14 @@ mod tests {
         };
 
         let out = tempfile::tempdir().unwrap();
-        let root = export_cmd(Some(out.path()), Some(dir.path()), true, 24_000, None).unwrap();
+        let root = export_cmd(ExportArgs {
+            out: Some(out.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            with_transcripts: true,
+            transcript_max_chars: 24_000,
+            owner: None,
+        })
+        .unwrap();
         assert!(root.join("INDEX.md").exists());
         assert!(root.join("personal/hjx/memories").exists());
         let tf = root.join("transcripts/default").join(format!("{tid}.md"));
@@ -303,8 +313,14 @@ mod tests {
         }
 
         let out = tempfile::tempdir().unwrap();
-        let root =
-            export_cmd(Some(out.path()), Some(dir.path()), true, 24_000, Some("u1")).unwrap();
+        let root = export_cmd(ExportArgs {
+            out: Some(out.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            with_transcripts: true,
+            transcript_max_chars: 24_000,
+            owner: Some("u1".into()),
+        })
+        .unwrap();
         // 记忆树：恰 u1 一行（他人/共享零混入）
         assert!(
             root.join("personal/u1/memories")
@@ -335,13 +351,13 @@ mod tests {
         // ghost 用户：谓词空集是合法形态——空 INDEX 不报错（与全库导出的
         // 空库形态同款：INDEX.md 空文件、无记忆目录）
         let out2 = tempfile::tempdir().unwrap();
-        let root2 = export_cmd(
-            Some(out2.path()),
-            Some(dir.path()),
-            false,
-            24_000,
-            Some("ghost"),
-        )
+        let root2 = export_cmd(ExportArgs {
+            out: Some(out2.path().to_path_buf()),
+            data_dir: Some(dir.path().to_path_buf()),
+            with_transcripts: false,
+            transcript_max_chars: 24_000,
+            owner: Some("ghost".into()),
+        })
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(root2.join("INDEX.md"))

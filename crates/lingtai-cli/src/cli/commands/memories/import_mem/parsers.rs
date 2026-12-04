@@ -1,5 +1,5 @@
-//! M59 Task 2：`lingtai import` 的格式解析器族（纯解析无网络——入库
-//! 编排归 `commands/import_mem/mod.rs` 的 Task 3）。
+//! `lingtai memory import` 的格式解析器族（纯解析无网络；入库
+//! 编排归 `commands/memories/import_mem/mod.rs`）。
 //!
 //! 五格式（spec §2）+ auto 嗅探（spec §1 嗅探序，逐文件独立判定）：
 //! - **mirror**：灵台 `memory_md`/OKF 条目（frontmatter
@@ -10,9 +10,9 @@
 //!   `description`→tags）；
 //! - **clinerules/自由 md**：按 `## ` 拆条（R-M59-2），`### ` 归并不拆，
 //!   无 `## ` 整文件一条（title=文件名 stem）；
-//! - **agents-md**：自家 gen 产物往返——头部 `> scope: <s>｜共 N 条` 行
+//! - **agents-md**：自家 generate 产物往返——头部 `> scope: <s>｜共 N 条` 行
 //!   → scope 缺省；`## 规则（semantic）`/`## 流程（procedural）`/项目节
-//!   → type/scope 映射（对齐 gen `render_agents_md` 实际输出：项目节是
+//!   → type/scope 映射（对齐 generate `render_agents_md` 实际输出：项目节是
 //!   `##` 级兄弟节、无类型后缀 → mtype 沿父节）；节内 `### <title>` 拆条；
 //!   `> 来源: <ULID>` 尾注行剥离记 extra_sources；L0 摘要节与交接单节
 //!   跳过。
@@ -46,7 +46,7 @@ pub enum Format {
     Windsurf,
     /// .clinerules 与自由 markdown（`## ` 拆条族，嗅探兜底）
     Clinerules,
-    /// 自家 gen 产物往返（AGENTS.md）
+    /// 自家 generate 产物往返（AGENTS.md）
     #[value(name = "agents-md")]
     AgentsMd,
 }
@@ -451,7 +451,7 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         .collect())
 }
 
-/// agents-md（自家 gen 产物往返，对齐 `render_agents_md` 实际输出）：
+/// agents-md（自家 generate 产物往返，对齐 `render_agents_md` 实际输出）：
 /// 头部 `> scope: <s> ｜ 共 N 条` → scope 缺省（`all scopes` 视为无）；
 /// `##` 级节序 = 规则（semantic）→ 项目：<p>（兄弟节、无类型后缀，mtype
 /// 沿父节）→ 流程（procedural）→ 项目共享规则/流程：<slug>（带类型
@@ -460,7 +460,7 @@ fn parse_agents_md(_path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
     let default_scope = content.lines().find_map(|l| {
         let s = l.trim().strip_prefix("> scope: ")?;
         let s = s.split(" ｜ ").next().unwrap_or(s).trim();
-        // gen 无 scope 时写 "all scopes"——非真 scope，导入侧不设
+        // generate 无 scope 时写 "all scopes"——非真 scope，导入侧不设
         (!s.is_empty() && s != "all scopes").then(|| s.to_string())
     });
     let mut entries = Vec::new();
@@ -539,7 +539,7 @@ fn stem_of(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// 字符计截断（chars 边界，超长加省略号——gen display_title 同款计数
+/// 字符计截断（chars 边界，超长加省略号——generate display_title 同款计数
 /// 口径）。
 fn truncate_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
@@ -557,7 +557,7 @@ fn rule_title(body: &str, description: Option<&str>, path: &Path) -> String {
         .unwrap_or_else(|| stem_of(path))
 }
 
-/// description 截断为 title 的上限（chars）——gen 侧 skill_description
+/// description 截断为 title 的上限（chars）——generate 侧 skill_description
 /// 的 300 字同口径（R-M55-3 截断哲学：description 才截断）。
 const DESCRIPTION_TITLE_MAX_CHARS: usize = 300;
 
@@ -567,7 +567,7 @@ fn is_legal_memory_type(s: &str) -> bool {
     lingtai_core::model::MemoryType::from_str(s.trim()).is_ok()
 }
 
-/// agents-md 节头类型后缀（gen 形：`## 规则（semantic）` /
+/// agents-md 节头类型后缀（generate 形：`## 规则（semantic）` /
 /// `## 项目共享流程：x（procedural）`）；无后缀（`## 项目：<p>`）→ None
 /// （沿父节）。
 fn section_mtype(heading: &str) -> Option<String> {
@@ -599,8 +599,8 @@ fn section_scope(heading: &str) -> Option<String> {
     None
 }
 
-/// 剥离 `> 来源: <ULID>` 尾注行 → (正文, sources)。gen 的来源行是条目
-/// 末行，按行前缀剥离（正文中间出现同前缀行也剥——该前缀是 gen 专属
+/// 剥离 `> 来源: <ULID>` 尾注行 → (正文, sources)。generate 的来源行是条目
+/// 末行，按行前缀剥离（正文中间出现同前缀行也剥——该前缀是 generate 专属
 /// 溯源标记，不是内容面）。
 fn strip_source_notes(body: &str) -> (String, Vec<String>) {
     const PREFIX: &str = "> 来源: ";
@@ -766,7 +766,7 @@ created: 2026-11-27T00:00:00Z\nmodified: 2026-11-27T01:00:00Z\n---\n\n\
 
     #[test]
     fn cursor_rules_globs_array_and_split_forms() {
-        // 数组形（gen render_cursor_rule 往返 + 官方 .mdc 形）
+        // 数组形（generate render_cursor_rule 往返 + 官方 .mdc 形）
         let array_form = "---\ndescription: \"Rust 规则\"\n\
 globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         let es = parse_cursor_rules(Path::new(".cursor/rules/rust.mdc"), array_form).unwrap();
@@ -794,7 +794,7 @@ globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         let long_desc = "D".repeat(305);
         let md = format!("---\ndescription: {long_desc}\n---\n\n正文\n");
         let es = parse_cursor_rules(Path::new("r.mdc"), &md).unwrap();
-        // 300 字 + 省略号（gen skill_description 同口径）
+        // 300 字 + 省略号（generate skill_description 同口径）
         assert_eq!(es[0].title.chars().count(), 301);
         assert!(es[0].title.starts_with('D'));
         assert!(es[0].title.ends_with('…'));
@@ -845,9 +845,9 @@ globs: [\"**/*.rs\", \"Cargo.toml\"]\n---\n\n# Rust 约定\n\n正文\n";
         assert!(es.iter().all(|e| e.tags == vec!["公共"]));
     }
 
-    // ---- agents-md（对齐 gen render_agents_md 实际输出结构） ----
+    // ---- agents-md（对齐 generate render_agents_md 实际输出结构） ----
 
-    /// gen 全形样例：头部 scope 行 + L0 摘要节（跳过）+ 规则节 + 项目节
+    /// generate 全形样例：头部 scope 行 + L0 摘要节（跳过）+ 规则节 + 项目节
     /// （`##` 级兄弟节、无类型后缀）+ 流程节 + 交接单节（跳过）。
     const AGENTS_MD: &str = "\
 # LingTai Agent Memories
@@ -932,7 +932,7 @@ L0 摘要（跳过）。
 
     #[test]
     fn agents_md_project_shared_sections_carry_type_and_scope() {
-        // M44 项目共享两节（gen 实际输出面）：标题自带类型后缀 + slug
+        // M44 项目共享两节（generate 实际输出面）：标题自带类型后缀 + slug
         let md = "\
 # LingTai Agent Memories
 > scope: personal:hjx ｜ 共 2 条

@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
-use crate::cli::commands::import_mem::parsers::Format;
+use crate::cli::commands::memories::import_mem::parsers::Format;
 
 #[derive(Debug, Parser)]
 #[command(name = "lingtai", version, about = "LingTai M1 记忆服务 CLI", long_about = None)]
@@ -16,384 +16,85 @@ pub struct Cli {
     #[arg(short, long, global = true, value_enum, default_value = "warn")]
     pub log_level: LogLevel,
 
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；save/search/get/index/gen/embed/local/doctor/config/login 生效；install/uninstall 不读客户端配置（纯接线动作））
-    ///
-    /// 注意：serve/local 子命令另带同名 --config 且语义不同——serve 的是服务端 TOML
-    /// （[server]/[storage]/[backup]），local 的是网关客户端配置文件；跟在子命令后的
-    /// --config 以子命令语义为准（遮蔽本全局项），serve 不读客户端配置。
-    #[arg(long, global = true)]
-    pub config: Option<PathBuf>,
-
     /// 输出语言（zh|en；缺省读 LT_LANG 环境变量，再缺省 zh——现状零漂移）
     #[arg(long, global = true)]
     pub lang: Option<String>,
 }
-
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// 启动 REST/UI/MCP 服务（lingtai-server）
-    Serve {
-        /// serve 配置 TOML（服务端 [server]/[storage]/[backup]；缺省内置默认：bind 0.0.0.0:8420、./data）
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
+    Serve(ServeArgs),
     /// 本地网关：stdio MCP server + /mcp http 反代
-    Local {
-        /// 网关客户端配置 TOML（[client] section；缺省 ~/.lingtai/config.toml）
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
-    /// 保存一条记忆；成功时最后一行打印新记忆的 ULID id
-    Save {
-        /// 记忆正文
-        text: String,
-        /// 记忆类型：episodic|semantic|procedural|feedback|user（缺省 episodic）
-        #[arg(long = "type")]
-        r#type: Option<String>,
-        /// 标题
-        #[arg(long)]
-        title: Option<String>,
-        /// scope（缺省由服务端回填 personal:default）
-        #[arg(long)]
-        scope: Option<String>,
-        /// 逗号分隔标签
-        #[arg(long, value_delimiter = ',')]
-        tags: Vec<String>,
-    },
-    /// 全文检索；默认表格输出（含 id 列），可选 CSV / JSON
-    Search {
-        /// 检索词
-        q: String,
-        /// 按类型过滤
-        #[arg(long = "type")]
-        r#type: Option<String>,
-        /// 按 scope 过滤
-        #[arg(long)]
-        scope: Option<String>,
-        /// 至多返回条数
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// CSV 输出
-        #[arg(long)]
-        csv: bool,
-        /// JSON 输出（与 --csv 同给时优先）
-        #[arg(long)]
-        json: bool,
-    },
-    /// 按 id 读取单条记忆，打印 JSON
-    Get {
-        /// 记忆 ULID
-        id: String,
-    },
-    /// 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀）
-    Index {
-        /// scope（缺省 personal:default）
-        #[arg(long)]
-        scope: Option<String>,
-        /// 至多行数
-        #[arg(long, default_value_t = 200)]
-        max_lines: usize,
-        /// M92：skill 目录面——active procedural 记忆的
-        /// `lingtai-<id>：description` 行目录（hooks 会话注入用；与
-        /// skill_list 工具同源）。缺省 false = 记忆索引视图（零漂移）。
-        #[arg(long, default_value_t = false)]
-        skills: bool,
-        /// M96：到期目录面——已触发未 ack 的提醒行
-        /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
-        /// 会话注入用；空结果零输出——hook 契约零噪音）。缺省 false =
-        /// 记忆索引视图（零漂移）；与 --skills 同给时 skills 优先。
-        #[arg(long, default_value_t = false)]
-        due: bool,
-        /// M96：到期窗口秒数（仅 --due 生效；缺省 86400 = 24h——窗口外
-        /// 已触发行出局）
-        #[arg(long, default_value_t = 86_400)]
-        due_window_secs: u64,
-    },
-    /// 直连数据目录导出 Markdown（不走 REST）
-    Export {
-        /// 导出目录（缺省 ./export）
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// 数据目录（缺省 ./data）
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// 追加导出 transcripts 原文（T0，transcripts/<owner>/<id>.md；缺省只导记忆层）
-        #[arg(long)]
-        with_transcripts: bool,
-        /// transcripts 单行导出截断上限（chars；缺省 24000，0 = 不截断；仅 --with-transcripts 时生效）
-        #[arg(long, default_value_t = lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS)]
-        transcript_max_chars: usize,
-        /// 只导出该用户的 per-user 数据（M56：`personal:<u>` 全 status 记忆 +
-        /// owner=u transcripts——REST 导出端点同款投影，他人/共享 scope 不
-        /// 混入；缺省不传 = 既有全库导出路径零漂移）
-        #[arg(long)]
-        owner: Option<String>,
-    },
-    /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
-    /// Cursor rules / skills / 微调 JSONL；REST 拉取）
-    Gen {
-        /// 生成目标：agents-md | claude-md | cursor-rules | skill-md | finetune-data
-        #[arg(long, value_enum)]
-        target: GenTarget,
-        /// 输出路径（agents-md / claude-md 是文件，缺省 ./AGENTS.md 与
-        /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；skill-md
-        /// 缺省 ./.claude/skills；finetune-data 缺省 ./finetune-data.jsonl）
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// scope 过滤（缺省跨全部 scope）
-        #[arg(long)]
-        scope: Option<String>,
-        /// 项目共享段 slug（M44 spec Part D-1；仅 agents-md / claude-md
-        /// 生效——拉 `scope=project:<slug>` 的 semantic/procedural 追加
-        /// 项目共享两节；缺省 basename $PWD，与 hooks session-end 的
-        /// project 列同口径）
-        #[arg(long)]
-        project: Option<String>,
-        /// 交接单注入路由键 machine（M46 spec §5；仅 agents-md / claude-md
-        /// 生效）：交接单段只注入 to_machine 为 NULL（单未限定=恒匹配）
-        /// 或等于本值的单；缺省 None=不限定路由（不做隐式 hostname 探测——
-        /// 避免 hostname 漂移破坏路由可复现性）
-        #[arg(long)]
-        machine: Option<String>,
-        /// 交接单注入路由键 agent（M46 spec §5）：同 --machine，作用于
-        /// to_agent
-        #[arg(long)]
-        agent: Option<String>,
-        /// 每条记忆生成的查询数（M77；仅 finetune-data 生效，缺省 2）
-        #[arg(long)]
-        per_memory: Option<usize>,
-        /// 每查询 hard negative 数上限（M77；仅 finetune-data 生效，缺省 7）
-        #[arg(long)]
-        negatives: Option<usize>,
-        /// 记忆条数上限（M77；仅 finetune-data 生效，缺省不限）
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
-    Config {
-        #[command(subcommand)]
-        command: ConfigCommands,
-    },
-    /// 检测服务端连通性（REST /api/index + MCP /mcp initialize），任一失败退出码 1
-    Doctor,
-    /// 向量嵌入回填（REST 调 POST /api/admin/embed-backfill；服务端持有 embedder）
-    Embed {
-        /// 每批嵌入的记忆条数
-        #[arg(long, default_value_t = 32)]
-        batch: usize,
-    },
-    /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要；
-    ///   R-M59-1 前身子命令名 import）
-    Ingest {
-        /// Agent 名（claude-code / pi / opencode / codex / gemini-cli / cursor / trae /
-        ///   qoder 等已实现面；仍为 stub 的注册名报"暂未支持"——支持矩阵见 README）
-        agent: String,
-        /// 覆盖默认扫描根（缺省用该 Agent 实测默认根中存在者）
-        #[arg(long)]
-        path: Option<PathBuf>,
-        /// 只导入文件 mtime 晚于该 RFC3339 时间的会话
-        #[arg(long)]
-        since: Option<String>,
-        /// 至多导入的会话文件数
-        #[arg(long)]
-        limit: Option<usize>,
-        /// 只打印摘要，不发送任何请求
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// 他牌记忆/rules 导入（M59：mirror/cursor-rules/windsurf/clinerules/
-    ///   agents-md 五格式 + auto 嗅探；入库走 upsert-by-source 直 active；
-    ///   R-M59-1 前身 transcripts 采集现为 `ingest`）
-    Import {
-        /// 导入格式（缺省 auto：逐文件嗅探——.mdc 扩展名/路径特征/
-        /// agents-md 节头/mirror frontmatter，混合目录合法）
-        #[arg(long, value_enum, default_value = "auto")]
-        format: Format,
-        /// 导入根（缺省 .；目录递归收集 .md/.mdc，文件则单文件）
-        #[arg(long)]
-        path: Option<PathBuf>,
-        /// 显式 scope 覆盖（覆盖该批全部条目；缺省用各格式解析值）
-        #[arg(long)]
-        scope: Option<String>,
-        /// 显式类型覆盖（semantic|procedural|episodic；缺省 semantic）
-        #[arg(long = "type")]
-        r#type: Option<String>,
-        /// 只解析 + 报告，零网络调用
-        #[arg(long)]
-        dry_run: bool,
-        /// 至多导入条数（防误指大目录）
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
-    ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
-    Pull {
-        /// 输出根目录
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// auto memory 目录跨机双向同步（push 文件变更 / pull 服务端更新）
-    Watch {
-        /// 同步目录（缺省取 [client] memory_dir；两者皆空报错）
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        /// 文件变更 push 的防抖毫秒数
-        #[arg(long, default_value_t = 2000)]
-        debounce_ms: u64,
-        /// pull 服务端的间隔秒数
-        #[arg(long, default_value_t = 30)]
-        pull_secs: u64,
-    },
-    /// 检索质量评测（M11：自起临时 serve，seeded 数据集，recall@k / MRR；
-    ///   M19：--dataset-file 外部数据集，公开基准对齐）
-    Eval {
-        /// 评测集：synth-zh-<查询数>（如 synth-zh-100；10..=1000；与 --dataset-file 互斥）
-        #[arg(long, default_value = "synth-zh-100", conflicts_with = "dataset_file")]
-        suite: String,
-        /// 外部数据集 JSON 文件：{"memories":[{"id","title?","body","tags?"}],
-        /// "queries":[{"q","gold":[id],"subset?"}]}（gold 引用 memory id；
-        /// 重复 id / 悬空 gold / 坏 JSON 确定性报错；与 --suite 互斥——
-        /// 同给报错，都不给走缺省 synth 套件）
-        #[arg(long)]
-        dataset_file: Option<PathBuf>,
-        /// 外部数据集装载格式（M58：auto|lingtai|locomo|longmemeval，
-        /// 缺省 auto——读文件特征探测，对既有 lingtai wire 文件行为零
-        /// 漂移；显式三值跳过探测直接按指定格式装载，与文件实况不符时
-        /// 由转换失败路径报错带指引）；格式属 dataset-file 面语义：须与
-        /// --dataset-file 同给（requires），并与 --suite 显式互斥（沿
-        /// --dataset-file 的冲突关系——requires 单挂会被 clap 的冲突豁免
-        /// 静默放过 --suite 组合，故双挂）
-        #[arg(
-            long,
-            value_enum,
-            default_value = "auto",
-            requires = "dataset_file",
-            conflicts_with = "suite"
-        )]
-        dataset_format: EvalDatasetFormat,
-        /// 逗号分隔的 k 列表（recall@k 逐 k 分列）
-        #[arg(long, value_delimiter = ',', default_value = "5,20")]
-        k: Vec<usize>,
-        /// 嵌入端点（OpenAI 兼容根，含 /v1；与 --embedding-model 成对给出
-        /// = 混合检索态评测，缺省纯 BM25 态）
-        #[arg(long)]
-        embedding_url: Option<String>,
-        /// 嵌入模型名（与 --embedding-url 成对给出）
-        #[arg(long)]
-        embedding_model: Option<String>,
-        /// JSON 输出（缺省表格）
-        #[arg(long)]
-        json: bool,
-        /// 数据集种子（同 seed 同数据，R-M11-5 确定性）
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// 采纳注入：种子后对每个查询 gold 集前 N 条发 GET 触访问时间戳（模拟行为历史，度量 recency 旋钮用；0=关闭）
-        #[arg(long, default_value_t = 0)]
-        adopt: u32,
-        /// 预热库目录（M28 跨臂复用：目录含 eval-seed-map.json 时复用库、
-        /// 跳过播种/adopt/异质化；首跑播种后写 seed-map。目录不存在先建、
-        /// 跑完不删——A/B 各臂换 --embedding-*/LINGTAI_EVAL_EXTRA_TOML 复用
-        /// 同一份语料库；各臂先 cp -r 副本再分别指向：共享同路径会因每次
-        /// 检索命中的 touch_accessed 回写互相污染 recency 底账）
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（M28：GET
-        /// /api/graph?seed=&hops=1 轮询，5s 间隔，读数连续两个间隔不变即
-        /// 收敛；0=不等待）
-        #[arg(long, default_value_t = 0)]
-        warmup_secs: u64,
-        /// PG 评测库 DSN（2026-11-25 PG 形态评测）：eval 临时 serve 起在
-        /// postgres 后端（[storage.postgres] dsn=此值，bm25 缺省 pg_search、
-        /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
-        /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
-        /// 如 lingtai_eval_arm1/arm2）；播种/打分全走 REST 后端无关。
-        /// 注意 M20 advisory lock 是实例级：评测期间该 PG 实例上不得有
-        /// 其他 lingtai serve（跨 database 也互斥 fail-fast）。
-        #[arg(long, conflicts_with = "data_dir")]
-        pg_dsn: Option<String>,
-        /// LLM-as-judge QA 评测层（M29：检索 top-5 上下文 → chat 生成 →
-        /// judge 0/1 打分，报告加 qa_judge 块；需数据集 queries 带 answer
-        /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）。
-        /// M33 R-M33-5：qa_judge 块含 by_subset per-subset 分层（cat2 =
-        /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
-        #[arg(long)]
-        qa_judge: bool,
-        /// QA 上下文日期前缀（M33 引入；M35 起日期源 = 事件时间）：--
-        /// qa-judge 的生成上下文每条检索命中前缀 [YYYY-MM-DD]——顺命中
-        /// sources 首个 lt:t: 指针经被测 serve 回溯 transcript at 的日期面；
-        /// 无指针/回溯 missing/owner 反解失败 → 该条无前缀（不猜日期）+
-        /// stderr 计数行；仅控制日期前缀，by_subset 分层随 --qa-judge 恒出
-        /// 不受本旗标影响（R-M33-5）；仅 --qa-judge 开时生效，缺省关 =
-        /// 零漂移（零回溯调用）
-        #[arg(long)]
-        qa_context_date: bool,
-        /// QA 上下文分层前置（M36，A3-1 消费层分层模拟）：--qa-judge 的
-        /// 生成上下文在主检索后追加两路 type 过滤检索（type=user top-3 +
-        /// type=semantic top-3，同一查询文本——会话启动先读高层），按 id
-        /// 去重后前置于主路 top-5 命中（总窗上限 11）；仅动 QA 生成上下文
-        /// 与日期回溯窗（合并后前 5），检索打分（r@k/MRR）不受影响；报告
-        /// qa_judge 块加 bootstrap_context: true 键；仅 --qa-judge 开时
-        /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
-        #[arg(long)]
-        qa_bootstrap_context: bool,
-        /// QA 逐查询分数明细（M38 体积面收窄，opt-in）：报告 qa_judge 块
-        /// 加 per_query 数组（元素 {idx, subset, score}——idx 与源数据集
-        /// queries 行对齐，事后 join 文本可做任意拆分）；LOCOMO n≈1297 时
-        /// ~8k 行 pretty JSON，故仅 --qa-judge --qa-per-query 双开时出现，
-        /// 缺省关 = 报告无 per_query 键（回到 M37 前形态）；需与
-        /// --qa-judge 同给（单独给报错——per_query 是 QA 链逐查询分数）
-        #[arg(long)]
-        qa_per_query: bool,
-        /// QA 生成上下文窗口条数（口径对照臂）：缺省 5——本仓库有测量依据
-        /// 的裁定（检索融合窗加宽实测负收益、弱共识挤强命中）；Mem0 官方
-        /// benchmark 的 search 缺省 top_k=200（mem0_client.py 源码），本旗标
-        /// 供同口径对照臂使用（如 --qa-context-top 200）；仅 --qa-judge 开
-        /// 时生效，缺省 = 既有行为零漂移；只动 QA 上下文与日期回溯窗，
-        /// 检索打分（r@k/MRR）不受影响
-        #[arg(long)]
-        qa_context_top: Option<usize>,
-        /// QA 上下文 transcript 段全文预算 tokens（M91 AML 契约对照臂）：
-        /// 缺省 16_000（R-M91-17 口径——16k token 尾裁），宽预算臂覆盖
-        /// （AML 契约 top_k=100+117k 的段形态等价：--qa-transcript-ctx-budget
-        /// 117000 --qa-context-top 40）；仅 --qa-judge 开时生效，缺省 =
-        /// 既有行为零漂移；只动 QA 上下文窗，检索打分（r@k/MRR）不受影响
-        #[arg(long)]
-        qa_transcript_ctx_budget: Option<usize>,
-        /// 播种形态（M91 T7）：memory = 缺省现行（MemSeed 经 REST add 直灌
-        /// 待审记忆，打分走 hits——既有行为零漂移）；pipeline = 管线化播种
-        ///（eval 侧切段 → POST /api/transcripts 段直写，打分走 additive
-        /// transcript_hits 的段 gold——covers[段] ∩ case.gold 非空，QA 上下
-        /// 在 hits 后并入渲染 snippet）。三臂消融（T/D/H）= 本旗标 +
-        /// LINGTAI_EVAL_EXTRA_TOML 差异（[search] transcript_enabled /
-        /// [llm.chat]），无新旗标组；--sow pipeline 下 --adopt 与 seed-map
-        /// 复用面跳过（段播种无 pending 语义）
-        #[arg(long, value_enum, default_value = "memory")]
-        sow: SowMode,
-    },
+    Local(LocalArgs),
     /// LDAP 登录换发 token 并落盘客户端配置（M50 Task 8：交互读用户名
     ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
-    Login {
-        /// 换发令牌的标签（缺省 hostname -s；审计事件与令牌列表展示用）
-        #[arg(long)]
-        label: Option<String>,
-        /// 令牌有效期秒数（M54：缺省 = 永久；服务端钳 60..31536000
-        /// 即 1 分钟..365 天，超界取边界值不报错）
-        #[arg(long)]
-        ttl_secs: Option<u64>,
-    },
+    Login(LoginArgs),
+    /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
+    Config(ConfigArgs),
+    /// 检测服务端连通性（REST /api/index + MCP /mcp initialize），任一失败退出码 1
+    Doctor(DoctorArgs),
     /// 一键接入 AI Agent 客户端（写 MCP 注册/hooks/记忆规范；stdio 形态，
     /// 凭证收敛在 ~/.lingtai/config.toml 不落第三方配置）
-    Install {
-        /// 目标客户端（claude-code 全套 / codex / cursor / gemini-cli / opencode）
-        #[arg(value_enum)]
-        target: InstallTarget,
-    },
+    Install(InstallArgs),
     /// 移除 install 写入的接入物（对称卸载；不动用户其他配置）
-    Uninstall {
-        /// 目标客户端
-        #[arg(value_enum)]
-        target: InstallTarget,
+    Uninstall(UninstallArgs),
+    /// 记忆域命令组：add / search / get / view / import / export
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
     },
+    /// 底账域命令组：ingest（transcripts 会话采集导入）
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// 向量嵌入回填（REST 调 POST /api/admin/embed-backfill；服务端持有 embedder）
+    Embed(EmbedArgs),
+    /// skill 目录面——active procedural 记忆的
+    /// `lingtai-<id>：description` 行目录（hooks 会话注入用；与
+    /// skill_list 工具同源）。
+    Skills(SkillsArgs),
+    /// 到期目录面——已触发未 ack 的提醒行
+    /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
+    /// 会话注入用；空结果零输出——hook 契约零噪音）。
+    Due(DueArgs),
+    /// auto memory 目录跨机双向同步（push 文件变更 / pull 服务端更新）
+    Watch(WatchArgs),
+    /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
+    ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
+    Pull(PullArgs),
+    /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
+    /// Cursor rules / skills / 微调 JSONL；REST 拉取）
+    Generate(GenerateArgs),
+    /// 检索质量评测（M11：自起临时 serve，seeded 数据集，recall@k / MRR；
+    ///   M19：--dataset-file 外部数据集，公开基准对齐）
+    Eval(EvalArgs),
+}
+
+/// 记忆域子命令（add/search/get/view/import/export）。
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommand {
+    /// 添加一条记忆；成功时最后一行打印新记忆的 ULID id
+    Add(AddArgs),
+    /// 全文检索；默认表格输出（含 id 列），可选 CSV / JSON
+    Search(SearchArgs),
+    /// 按 id 读取单条记忆，打印 JSON
+    Get(GetArgs),
+    /// 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀）
+    View(ViewArgs),
+    /// 他牌记忆/rules 导入（mirror/cursor-rules/windsurf/clinerules/
+    ///   agents-md 五格式 + auto 嗅探；入库走 upsert-by-source 直 active；
+    ///   transcripts 采集在 `session ingest`）
+    Import(ImportArgs),
+    /// 直连数据目录导出 Markdown（不走 REST）
+    Export(ExportArgs),
+}
+
+/// 底账域子命令（transcripts 会话采集导入）。
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要）
+    Ingest(IngestArgs),
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）
@@ -407,6 +108,459 @@ pub enum ConfigCommands {
     Set { key: String, value: String },
 }
 
+// 各子命令 payload（clap Args struct——main.rs 直传 commands/，三层手动
+// 转发退役）。--config 一旗三义收编：客户端读者各自带 `--config` 旗标
+// （缺省 None → resolve_client 回落 ~/.lingtai/config.toml）；serve/local
+// 的 `--config` 同名不同义（服务端 TOML / 网关配置）；config 组旗标挂
+// 组级；install/uninstall/export/eval 不读客户端配置（无 config 字段）。
+
+/// serve 子命令 payload（`--config` 语义 = 服务端 TOML，非客户端配置）。
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// serve 配置 TOML（服务端 [server]/[storage]/[backup]；缺省内置默认：bind 0.0.0.0:8420、./data）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// local 子命令 payload（`--config` 语义 = 网关客户端配置文件）。
+#[derive(Debug, Args)]
+pub struct LocalArgs {
+    /// 网关客户端配置 TOML（[client] section；缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// login 子命令 payload。
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// 换发令牌的标签（缺省 hostname -s；审计事件与令牌列表展示用）
+    #[arg(long)]
+    pub label: Option<String>,
+    /// 令牌有效期秒数（M54：缺省 = 永久；服务端钳 60..31536000
+    /// 即 1 分钟..365 天，超界取边界值不报错）
+    #[arg(long)]
+    pub ttl_secs: Option<u64>,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// config 子命令组 payload（`--config` 挂组级：
+/// `lingtai config --config <path> set <k> <v>`；三臂子树零改）。
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommands,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// doctor 子命令 payload。
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// install 子命令 payload（纯接线动作，不读客户端配置）。
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// 目标客户端（claude-code 全套 / codex / cursor / gemini-cli / opencode）
+    #[arg(value_enum)]
+    pub target: InstallTarget,
+}
+
+/// uninstall 子命令 payload（纯接线动作，不读客户端配置）。
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// 目标客户端
+    #[arg(value_enum)]
+    pub target: InstallTarget,
+}
+
+/// memory add 子命令 payload。
+#[derive(Debug, Args)]
+pub struct AddArgs {
+    /// 记忆正文
+    pub text: String,
+    /// 记忆类型：episodic|semantic|procedural|feedback|user（缺省 episodic）
+    #[arg(long = "type")]
+    pub r#type: Option<String>,
+    /// 标题
+    #[arg(long)]
+    pub title: Option<String>,
+    /// scope（缺省由服务端回填 personal:default）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 逗号分隔标签
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory search 子命令 payload。
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// 检索词
+    pub q: String,
+    /// 按类型过滤
+    #[arg(long = "type")]
+    pub r#type: Option<String>,
+    /// 按 scope 过滤
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 至多返回条数
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    /// CSV 输出
+    #[arg(long)]
+    pub csv: bool,
+    /// JSON 输出（与 --csv 同给时优先）
+    #[arg(long)]
+    pub json: bool,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory get 子命令 payload。
+#[derive(Debug, Args)]
+pub struct GetArgs {
+    /// 记忆 ULID
+    pub id: String,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory view 子命令 payload。
+#[derive(Debug, Args)]
+pub struct ViewArgs {
+    /// scope（缺省 personal:default）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 至多行数
+    #[arg(long, default_value_t = 200)]
+    pub max_lines: usize,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory import 子命令 payload。
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// 导入格式（缺省 auto：逐文件嗅探——.mdc 扩展名/路径特征/
+    /// agents-md 节头/mirror frontmatter，混合目录合法）
+    #[arg(long, value_enum, default_value = "auto")]
+    pub format: Format,
+    /// 导入根（缺省 .；目录递归收集 .md/.mdc，文件则单文件）
+    #[arg(long)]
+    pub path: Option<PathBuf>,
+    /// 显式 scope 覆盖（覆盖该批全部条目；缺省用各格式解析值）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 显式类型覆盖（semantic|procedural|episodic；缺省 semantic）
+    #[arg(long = "type")]
+    pub r#type: Option<String>,
+    /// 只解析 + 报告，零网络调用
+    #[arg(long)]
+    pub dry_run: bool,
+    /// 至多导入条数（防误指大目录）
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory export 子命令 payload（直连数据目录，不读客户端配置）。
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// 导出目录（缺省 ./export）
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// 数据目录（缺省 ./data）
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// 追加导出 transcripts 原文（T0，transcripts/<owner>/<id>.md；缺省只导记忆层）
+    #[arg(long)]
+    pub with_transcripts: bool,
+    /// transcripts 单行导出截断上限（chars；缺省 24000，0 = 不截断；仅 --with-transcripts 时生效）
+    #[arg(long, default_value_t = lingtai_core::export::DEFAULT_TRANSCRIPT_MAX_CHARS)]
+    pub transcript_max_chars: usize,
+    /// 只导出该用户的 per-user 数据（`personal:<u>` 全 status 记忆 +
+    /// owner=u transcripts——REST 导出端点同款投影，他人/共享 scope 不
+    /// 混入；缺省不传 = 既有全库导出路径零漂移）
+    #[arg(long)]
+    pub owner: Option<String>,
+}
+
+/// session ingest 子命令 payload。
+#[derive(Debug, Args)]
+pub struct IngestArgs {
+    /// Agent 名（claude-code / pi / opencode / codex / gemini-cli / cursor / trae /
+    ///   qoder 等已实现面；仍为 stub 的注册名报"暂未支持"——支持矩阵见 README）
+    pub agent: String,
+    /// 覆盖默认扫描根（缺省用该 Agent 实测默认根中存在者）
+    #[arg(long)]
+    pub path: Option<PathBuf>,
+    /// 只导入文件 mtime 晚于该 RFC3339 时间的会话
+    #[arg(long)]
+    pub since: Option<String>,
+    /// 至多导入的会话文件数
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// 只打印摘要，不发送任何请求
+    #[arg(long)]
+    pub dry_run: bool,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// generate 子命令 payload。
+#[derive(Debug, Args)]
+pub struct GenerateArgs {
+    /// 生成目标：agents-md | claude-md | cursor-rules | skill-md | finetune-data
+    #[arg(long, value_enum)]
+    pub target: GenerateTarget,
+    /// 输出路径（agents-md / claude-md 是文件，缺省 ./AGENTS.md 与
+    /// ./CLAUDE.md；cursor-rules 是目录，缺省 ./.cursor/rules；skill-md
+    /// 缺省 ./.claude/skills；finetune-data 缺省 ./finetune-data.jsonl）
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// scope 过滤（缺省跨全部 scope）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 项目共享段 slug（仅 agents-md / claude-md
+    /// 生效——拉 `scope=project:<slug>` 的 semantic/procedural 追加
+    /// 项目共享两节；缺省 basename $PWD，与 hooks session-end 的
+    /// project 列同口径）
+    #[arg(long)]
+    pub project: Option<String>,
+    /// 交接单注入路由键 machine（仅 agents-md / claude-md
+    /// 生效）：交接单段只注入 to_machine 为 NULL（单未限定=恒匹配）
+    /// 或等于本值的单；缺省 None=不限定路由（不做隐式 hostname 探测——
+    /// 避免 hostname 漂移破坏路由可复现性）
+    #[arg(long)]
+    pub machine: Option<String>,
+    /// 交接单注入路由键 agent：同 --machine，作用于
+    /// to_agent
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// 每条记忆生成的查询数（仅 finetune-data 生效，缺省 2）
+    #[arg(long)]
+    pub per_memory: Option<usize>,
+    /// 每查询 hard negative 数上限（仅 finetune-data 生效，缺省 7）
+    #[arg(long)]
+    pub negatives: Option<usize>,
+    /// 记忆条数上限（仅 finetune-data 生效，缺省不限）
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// skills 子命令 payload。
+#[derive(Debug, Args)]
+pub struct SkillsArgs {
+    /// scope（缺省 personal:default）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 至多行数（缺省 200，钳制 1..200）
+    #[arg(long, default_value_t = 200)]
+    pub max_lines: usize,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// due 子命令 payload。
+#[derive(Debug, Args)]
+pub struct DueArgs {
+    /// scope（缺省 personal:default）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 到期窗口秒数（缺省 86400 = 24h——窗口外已触发行出局）
+    #[arg(long, default_value_t = 86_400)]
+    pub due_window_secs: u64,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// embed 子命令 payload。
+#[derive(Debug, Args)]
+pub struct EmbedArgs {
+    /// 每批嵌入的记忆条数
+    #[arg(long, default_value_t = 32)]
+    pub batch: usize,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// watch 子命令 payload。
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// 同步目录（缺省取 [client] memory_dir；两者皆空报错）
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// 文件变更 push 的防抖毫秒数
+    #[arg(long, default_value_t = 2000)]
+    pub debounce_ms: u64,
+    /// pull 服务端的间隔秒数
+    #[arg(long, default_value_t = 30)]
+    pub pull_secs: u64,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// pull 子命令 payload。
+#[derive(Debug, Args)]
+pub struct PullArgs {
+    /// 输出根目录
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// eval 子命令 payload（自起临时 serve，不读客户端配置）。
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    /// 评测集：synth-zh-<查询数>（如 synth-zh-100；10..=1000；与 --dataset-file 互斥）
+    #[arg(long, default_value = "synth-zh-100", conflicts_with = "dataset_file")]
+    pub suite: String,
+    /// 外部数据集 JSON 文件：{"memories":[{"id","title?","body","tags?"}],
+    /// "queries":[{"q","gold":[id],"subset?"}]}（gold 引用 memory id；
+    /// 重复 id / 悬空 gold / 坏 JSON 确定性报错；与 --suite 互斥——
+    /// 同给报错，都不给走缺省 synth 套件）
+    #[arg(long)]
+    pub dataset_file: Option<PathBuf>,
+    /// 外部数据集装载格式（M58：auto|lingtai|locomo|longmemeval，
+    /// 缺省 auto——读文件特征探测，对既有 lingtai wire 文件行为零
+    /// 漂移；显式三值跳过探测直接按指定格式装载，与文件实况不符时
+    /// 由转换失败路径报错带指引）；格式属 dataset-file 面语义：须与
+    /// --dataset-file 同给（requires），并与 --suite 显式互斥（沿
+    /// --dataset-file 的冲突关系——requires 单挂会被 clap 的冲突豁免
+    /// 静默放过 --suite 组合，故双挂）
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        requires = "dataset_file",
+        conflicts_with = "suite"
+    )]
+    pub dataset_format: EvalDatasetFormat,
+    /// 逗号分隔的 k 列表（recall@k 逐 k 分列）
+    #[arg(long, value_delimiter = ',', default_value = "5,20")]
+    pub k: Vec<usize>,
+    /// 嵌入端点（OpenAI 兼容根，含 /v1；与 --embedding-model 成对给出
+    /// = 混合检索态评测，缺省纯 BM25 态）
+    #[arg(long)]
+    pub embedding_url: Option<String>,
+    /// 嵌入模型名（与 --embedding-url 成对给出）
+    #[arg(long)]
+    pub embedding_model: Option<String>,
+    /// JSON 输出（缺省表格）
+    #[arg(long)]
+    pub json: bool,
+    /// 数据集种子（同 seed 同数据，R-M11-5 确定性）
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// 采纳注入：种子后对每个查询 gold 集前 N 条发 GET 触访问时间戳（模拟行为历史，度量 recency 旋钮用；0=关闭）
+    #[arg(long, default_value_t = 0)]
+    pub adopt: u32,
+    /// 预热库目录（M28 跨臂复用：目录含 eval-seed-map.json 时复用库、
+    /// 跳过播种/adopt/异质化；首跑播种后写 seed-map。目录不存在先建、
+    /// 跑完不删——A/B 各臂换 --embedding-*/LINGTAI_EVAL_EXTRA_TOML 复用
+    /// 同一份语料库；各臂先 cp -r 副本再分别指向：共享同路径会因每次
+    /// 检索命中的 touch_accessed 回写互相污染 recency 底账）
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（M28：GET
+    /// /api/graph?seed=&hops=1 轮询，5s 间隔，读数连续两个间隔不变即
+    /// 收敛；0=不等待）
+    #[arg(long, default_value_t = 0)]
+    pub warmup_secs: u64,
+    /// PG 评测库 DSN（2026-11-25 PG 形态评测）：eval 临时 serve 起在
+    /// postgres 后端（[storage.postgres] dsn=此值，bm25 缺省 pg_search、
+    /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
+    /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
+    /// 如 lingtai_eval_arm1/arm2）；播种/打分全走 REST 后端无关。
+    /// 注意 M20 advisory lock 是实例级：评测期间该 PG 实例上不得有
+    /// 其他 lingtai serve（跨 database 也互斥 fail-fast）。
+    #[arg(long, conflicts_with = "data_dir")]
+    pub pg_dsn: Option<String>,
+    /// LLM-as-judge QA 评测层（M29：检索 top-5 上下文 → chat 生成 →
+    /// judge 0/1 打分，报告加 qa_judge 块；需数据集 queries 带 answer
+    /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）。
+    /// M33 R-M33-5：qa_judge 块含 by_subset per-subset 分层（cat2 =
+    /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
+    #[arg(long)]
+    pub qa_judge: bool,
+    /// QA 上下文日期前缀（M33 引入；M35 起日期源 = 事件时间）：--
+    /// qa-judge 的生成上下文每条检索命中前缀 [YYYY-MM-DD]——顺命中
+    /// sources 首个 lt:t: 指针经被测 serve 回溯 transcript at 的日期面；
+    /// 无指针/回溯 missing/owner 反解失败 → 该条无前缀（不猜日期）+
+    /// stderr 计数行；仅控制日期前缀，by_subset 分层随 --qa-judge 恒出
+    /// 不受本旗标影响（R-M33-5）；仅 --qa-judge 开时生效，缺省关 =
+    /// 零漂移（零回溯调用）
+    #[arg(long)]
+    pub qa_context_date: bool,
+    /// QA 上下文分层前置（M36，A3-1 消费层分层模拟）：--qa-judge 的
+    /// 生成上下文在主检索后追加两路 type 过滤检索（type=user top-3 +
+    /// type=semantic top-3，同一查询文本——会话启动先读高层），按 id
+    /// 去重后前置于主路 top-5 命中（总窗上限 11）；仅动 QA 生成上下文
+    /// 与日期回溯窗（合并后前 5），检索打分（r@k/MRR）不受影响；报告
+    /// qa_judge 块加 bootstrap_context: true 键；仅 --qa-judge 开时
+    /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
+    #[arg(long)]
+    pub qa_bootstrap_context: bool,
+    /// QA 逐查询分数明细（M38 体积面收窄，opt-in）：报告 qa_judge 块
+    /// 加 per_query 数组（元素 {idx, subset, score}——idx 与源数据集
+    /// queries 行对齐，事后 join 文本可做任意拆分）；LOCOMO n≈1297 时
+    /// ~8k 行 pretty JSON，故仅 --qa-judge --qa-per-query 双开时出现，
+    /// 缺省关 = 报告无 per_query 键（回到 M37 前形态）；需与
+    /// --qa-judge 同给（单独给报错——per_query 是 QA 链逐查询分数）
+    #[arg(long)]
+    pub qa_per_query: bool,
+    /// QA 生成上下文窗口条数（口径对照臂）：缺省 5——本仓库有测量依据
+    /// 的裁定（检索融合窗加宽实测负收益、弱共识挤强命中）；Mem0 官方
+    /// benchmark 的 search 缺省 top_k=200（mem0_client.py 源码），本旗标
+    /// 供同口径对照臂使用（如 --qa-context-top 200）；仅 --qa-judge 开
+    /// 时生效，缺省 = 既有行为零漂移；只动 QA 上下文与日期回溯窗，
+    /// 检索打分（r@k/MRR）不受影响
+    #[arg(long)]
+    pub qa_context_top: Option<usize>,
+    /// QA 上下文 transcript 段全文预算 tokens（M91 AML 契约对照臂）：
+    /// 缺省 16_000（R-M91-17 口径——16k token 尾裁），宽预算臂覆盖
+    /// （AML 契约 top_k=100+117k 的段形态等价：--qa-transcript-ctx-budget
+    /// 117000 --qa-context-top 40）；仅 --qa-judge 开时生效，缺省 =
+    /// 既有行为零漂移；只动 QA 上下文窗，检索打分（r@k/MRR）不受影响
+    #[arg(long)]
+    pub qa_transcript_ctx_budget: Option<usize>,
+    /// 播种形态（M91 T7）：memory = 缺省现行（MemSeed 经 REST add 直灌
+    /// 待审记忆，打分走 hits——既有行为零漂移）；pipeline = 管线化播种
+    ///（eval 侧切段 → POST /api/transcripts 段直写，打分走 additive
+    /// transcript_hits 的段 gold——covers[段] ∩ case.gold 非空，QA 上下
+    /// 在 hits 后并入渲染 snippet）。三臂消融（T/D/H）= 本旗标 +
+    /// LINGTAI_EVAL_EXTRA_TOML 差异（[search] transcript_enabled /
+    /// [llm.chat]），无新旗标组；--sow pipeline 下 --adopt 与 seed-map
+    /// 复用面跳过（段播种无 pending 语义）
+    #[arg(long, value_enum, default_value = "memory")]
+    pub sow: SowMode,
+}
+
 #[derive(Debug, clap::ValueEnum, Clone)]
 pub enum LogLevel {
     Error,
@@ -416,25 +570,25 @@ pub enum LogLevel {
     Trace,
 }
 
-/// gen 子命令的生成目标（flag 值是对外契约，见 commands/gen.rs）。
+/// generate 子命令的生成目标（flag 值是对外契约，见 commands/generate.rs）。
 #[derive(Debug, clap::ValueEnum, Clone)]
-pub enum GenTarget {
+pub enum GenerateTarget {
     /// 单文件 AGENTS.md（规则/流程两分节）
     #[value(name = "agents-md")]
     AgentsMd,
-    /// 单文件 CLAUDE.md（M88 D1 回注——与 agents-md 同构，Claude Code
-    /// 天然装载；仅缺省输出文件名不同）
+    /// 单文件 CLAUDE.md（与 agents-md 同构，Claude Code 天然
+    /// 装载；仅缺省输出文件名不同）
     #[value(name = "claude-md")]
     ClaudeMd,
     /// Cursor rules 目录（每条 active 记忆一文件 lingtai-<id>.md）
     #[value(name = "cursor-rules")]
     CursorRules,
     /// skill 目录树（每条 active procedural 记忆一目录 lingtai-<id>/SKILL.md，
-    /// M55——agentskills.io 开放标准，Claude Code 等客户端直接装载）
+    /// agentskills.io 开放标准，Claude Code 等客户端直接装载）
     #[value(name = "skill-md")]
     SkillMd,
     /// 微调数据集 JSONL（每条 active 记忆 LLM 生成 N 查询 + 检索取 hard
-    /// negatives，FlagEmbedding 格式；M77 GAP-9 终章数据管线）
+    /// negatives，FlagEmbedding 格式）
     #[value(name = "finetune-data")]
     FinetuneData,
 }
@@ -498,8 +652,8 @@ impl From<EvalDatasetFormat> for crate::cli::commands::eval_datasets::DatasetFor
     }
 }
 
-/// eval 的播种形态（M91 T7 `--sow`）：flag 值是对外契约（memory/pipeline），
-/// 消费语义见 eval.rs 模块头 M91 段与 [`crate::cli::commands::eval::pipeline_seed`]。
+/// eval 的播种形态（`--sow`）：flag 值是对外契约（memory/pipeline），
+/// 消费语义见 docs/testing.md §1.1 与 [`crate::cli::commands::eval::pipeline_seed`]。
 #[derive(Debug, clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
 pub enum SowMode {
     /// 缺省现行：MemSeed 经 REST add 直灌（scope 四槽轮转 + adopt/异质化
@@ -530,10 +684,9 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn log_level_defaults_to_warn_and_config_absent() {
+    fn log_level_defaults_to_warn() {
         let cli = Cli::try_parse_from(["lingtai", "doctor"]).unwrap();
         assert!(matches!(cli.log_level, LogLevel::Warn));
-        assert!(cli.config.is_none());
     }
 
     #[test]
@@ -543,50 +696,74 @@ mod tests {
     }
 
     #[test]
-    fn global_config_flag_parses() {
-        let cli =
-            Cli::try_parse_from(["lingtai", "--config", "/tmp/a.toml", "search", "词"]).unwrap();
-        assert_eq!(cli.config, Some(PathBuf::from("/tmp/a.toml")));
+    fn subcommand_config_flag_parses() {
+        // --config 收编为各子命令显式旗标（原全局槽位已退役）：子命令位
+        // 生效、缺省 None（resolve_client 回落 ~/.lingtai/config.toml）
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "memory",
+            "search",
+            "词",
+            "--config",
+            "/tmp/a.toml",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Memory {
+                command: MemoryCommand::Search(SearchArgs { config, .. }),
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/a.toml")));
+            }
+            other => panic!("应解析为 Memory(Search)，实际 {other:?}"),
+        }
     }
 
     #[test]
-    fn subcommand_config_shadows_global() {
-        // serve/local 的 --config 语义不同（服务端/网关配置）：子命令绑定为 sub 路径，
-        // 分发只看子命令绑定。clap 还会把子命令级的值向上回填到 global 槽位
-        // （覆盖 top）——无碍：Local 分发优先用子命令绑定。
-        let cli = Cli::try_parse_from([
-            "lingtai",
-            "--config",
-            "/tmp/top.toml",
-            "local",
-            "--config",
-            "/tmp/sub.toml",
-        ])
-        .unwrap();
-        assert_eq!(cli.config, Some(PathBuf::from("/tmp/sub.toml")));
+    fn global_config_form_is_rejected() {
+        // 全局形态退役（预告性破坏）：--config 只在各子命令位生效，
+        // 顶层形态 clap 直接拒绝（unrecognized argument——不静默忽略）
+        assert!(
+            Cli::try_parse_from(["lingtai", "--config", "/tmp/a.toml", "doctor"]).is_err(),
+            "全局 --config 形态须拒绝（旗标已收编子命令位）"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "lingtai",
+                "--config",
+                "/tmp/a.toml",
+                "memory",
+                "search",
+                "词",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn serve_and_local_config_bind_to_own_args() {
+        // serve/local 的 --config 同名不同义（服务端 TOML / 网关客户端
+        // 配置）：绑定各自 Args——独立于客户端配置旗标面
+        let cli = Cli::try_parse_from(["lingtai", "serve", "--config", "/srv.toml"]).unwrap();
         match cli.command {
-            Command::Local { config } => assert_eq!(config, Some(PathBuf::from("/tmp/sub.toml"))),
+            Command::Serve(ServeArgs { config }) => {
+                assert_eq!(config, Some(PathBuf::from("/srv.toml")))
+            }
+            other => panic!("应解析为 Serve，实际 {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["lingtai", "local", "--config", "/tmp/sub.toml"]).unwrap();
+        match cli.command {
+            Command::Local(LocalArgs { config }) => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/sub.toml")))
+            }
             other => panic!("应解析为 Local，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn subcommand_config_binds_to_subcommand() {
-        let cli = Cli::try_parse_from(["lingtai", "serve", "--config", "/srv.toml"]).unwrap();
-        match cli.command {
-            Command::Serve { config } => assert_eq!(config, Some(PathBuf::from("/srv.toml"))),
-            other => panic!("应解析为 Serve，实际 {other:?}"),
-        }
-        // clap 将子命令级 --config 回填到 global 槽位；serve 分发只用子命令绑定，
-        // 顶层客户端语义不受影响（serve 不读客户端配置）。
-        assert_eq!(cli.config, Some(PathBuf::from("/srv.toml")));
-    }
-
-    #[test]
-    fn gen_flags_parse() {
+    fn generate_flags_parse() {
         let cli = Cli::try_parse_from([
             "lingtai",
-            "gen",
+            "generate",
             "--target",
             "cursor-rules",
             "--out",
@@ -602,7 +779,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Gen {
+            Command::Generate(GenerateArgs {
                 target,
                 out,
                 scope,
@@ -612,69 +789,75 @@ mod tests {
                 per_memory: _,
                 negatives: _,
                 limit: _,
-            } => {
-                assert!(matches!(target, GenTarget::CursorRules));
+                ..
+            }) => {
+                assert!(matches!(target, GenerateTarget::CursorRules));
                 assert_eq!(out, Some(PathBuf::from("/tmp/rules")));
                 assert_eq!(scope.as_deref(), Some("team:eng"));
-                // M44（spec Part D-1）：--project 显式 slug 绑定
+                // --project 显式 slug 绑定（缺省 basename $PWD 同口径）
                 assert_eq!(project.as_deref(), Some("lingtai"));
-                // M46（spec §5）：--machine/--agent 注入路由键绑定
+                // --machine/--agent 注入路由键绑定（缺省不限定路由）
                 assert_eq!(machine.as_deref(), Some("mac-1"));
                 assert_eq!(agent.as_deref(), Some("claude-code"));
             }
-            other => panic!("应解析为 Gen，实际 {other:?}"),
+            other => panic!("应解析为 Generate，实际 {other:?}"),
         }
-        // 缺省 None = 不限定路由（M46 零漂移缺省——无隐式 hostname 探测）
-        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "agents-md"]).unwrap();
+        // 缺省 None = 不限定路由（无隐式 hostname 探测——路由可复现）
+        let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "agents-md"]).unwrap();
         match cli.command {
-            Command::Gen { machine, agent, .. } => {
+            Command::Generate(GenerateArgs { machine, agent, .. }) => {
                 assert_eq!(machine, None);
                 assert_eq!(agent, None);
             }
-            other => panic!("应解析为 Gen，实际 {other:?}"),
+            other => panic!("应解析为 Generate，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn gen_target_is_required_and_rejects_unknown_value() {
+    fn generate_target_is_required_and_rejects_unknown_value() {
         assert!(
-            Cli::try_parse_from(["lingtai", "gen"]).is_err(),
+            Cli::try_parse_from(["lingtai", "generate"]).is_err(),
             "target 必填"
         );
         assert!(
-            Cli::try_parse_from(["lingtai", "gen", "--target", "bogus"]).is_err(),
+            Cli::try_parse_from(["lingtai", "generate", "--target", "bogus"]).is_err(),
             "未知 target 取值应拒绝"
         );
     }
 
     #[test]
-    fn index_skills_flag_parses() {
-        // M92：index --skills（bool 旗标是对外契约）——构造 argv → parse → 断言
-        let cli = Cli::try_parse_from(["lingtai", "index", "--skills", "--scope", "personal:hjx"])
-            .unwrap();
+    fn skills_flags_parse() {
+        // skills 目录面（自已退役 index 命令的 --skills 形拆出）——构造 argv → parse → 断言
+        let cli = Cli::try_parse_from(["lingtai", "skills", "--scope", "personal:hjx"]).unwrap();
         match cli.command {
-            Command::Index { skills, scope, .. } => {
-                assert!(skills, "--skills 须解析为 true");
+            Command::Skills(SkillsArgs {
+                scope, max_lines, ..
+            }) => {
                 assert_eq!(scope.as_deref(), Some("personal:hjx"));
+                assert_eq!(max_lines, 200, "缺省 max-lines 200（原索引缺省同源）");
             }
-            other => panic!("应解析为 Index，实际 {other:?}"),
+            other => panic!("应解析为 Skills，实际 {other:?}"),
         }
-        // 缺省 false（零漂移）
-        let cli = Cli::try_parse_from(["lingtai", "index"]).unwrap();
+        // 缺省零漂移：scope 可选、max_lines 200
+        let cli = Cli::try_parse_from(["lingtai", "skills"]).unwrap();
         match cli.command {
-            Command::Index { skills, .. } => assert!(!skills, "缺省不带 --skills = false"),
-            other => panic!("应解析为 Index，实际 {other:?}"),
+            Command::Skills(SkillsArgs {
+                scope, max_lines, ..
+            }) => {
+                assert_eq!(scope, None);
+                assert_eq!(max_lines, 200);
+            }
+            other => panic!("应解析为 Skills，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn index_due_flags_parse() {
-        // M96：index --due + --due-window-secs（flag/值是对外契约——hooks
-        // session-start 第三段消费）——构造 argv → parse → 断言
+    fn due_flags_parse() {
+        // due + --due-window-secs（flag/值是对外契约——hooks 会话注入第三段
+        // 消费）——构造 argv → parse → 断言
         let cli = Cli::try_parse_from([
             "lingtai",
-            "index",
-            "--due",
+            "due",
             "--due-window-secs",
             "3600",
             "--scope",
@@ -682,65 +865,68 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Index {
-                due,
+            Command::Due(DueArgs {
                 due_window_secs,
                 scope,
                 ..
-            } => {
-                assert!(due, "--due 须解析为 true");
+            }) => {
                 assert_eq!(due_window_secs, 3600, "--due-window-secs 须解析为值");
                 assert_eq!(scope.as_deref(), Some("personal:hjx"));
             }
-            other => panic!("应解析为 Index，实际 {other:?}"),
+            other => panic!("应解析为 Due，实际 {other:?}"),
         }
-        // 缺省零漂移：due=false / 窗口 86400（24h——spec §六缺省窗口）
-        let cli = Cli::try_parse_from(["lingtai", "index"]).unwrap();
+        // 缺省零漂移：窗口 86400（24h）
+        let cli = Cli::try_parse_from(["lingtai", "due"]).unwrap();
         match cli.command {
-            Command::Index {
-                due,
+            Command::Due(DueArgs {
                 due_window_secs,
+                scope,
                 ..
-            } => {
-                assert!(!due, "缺省不带 --due = false");
+            }) => {
                 assert_eq!(due_window_secs, 86_400, "缺省窗口 24h");
+                assert_eq!(scope, None);
             }
-            other => panic!("应解析为 Index，实际 {other:?}"),
+            other => panic!("应解析为 Due，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn gen_target_skill_md_parses() {
-        // M55：第三 target skill-md（flag 值是对外契约）——构造 argv → parse → 断言 target
-        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "skill-md"]).unwrap();
+    fn generate_target_skill_md_parses() {
+        // 第三 target skill-md（flag 值是对外契约）——构造 argv → parse → 断言 target
+        let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "skill-md"]).unwrap();
         match cli.command {
-            Command::Gen { target, .. } => assert!(matches!(target, GenTarget::SkillMd)),
-            other => panic!("应解析为 Gen，实际 {other:?}"),
+            Command::Generate(GenerateArgs { target, .. }) => {
+                assert!(matches!(target, GenerateTarget::SkillMd))
+            }
+            other => panic!("应解析为 Generate，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn gen_target_claude_md_parses() {
-        // M88（D1 回注）：第五 target claude-md（flag 值是对外契约）——
-        // 构造 argv → parse → 断言 target（M55 skill-md 同款先例）
-        let cli = Cli::try_parse_from(["lingtai", "gen", "--target", "claude-md"]).unwrap();
+    fn generate_target_claude_md_parses() {
+        // 第五 target claude-md（flag 值是对外契约；skill-md 同款先例）——
+        // 构造 argv → parse → 断言 target
+        let cli = Cli::try_parse_from(["lingtai", "generate", "--target", "claude-md"]).unwrap();
         match cli.command {
-            Command::Gen { target, .. } => assert!(matches!(target, GenTarget::ClaudeMd)),
-            other => panic!("应解析为 Gen，实际 {other:?}"),
+            Command::Generate(GenerateArgs { target, .. }) => {
+                assert!(matches!(target, GenerateTarget::ClaudeMd))
+            }
+            other => panic!("应解析为 Generate，实际 {other:?}"),
         }
     }
 
     #[test]
-    fn gen_target_skill_md_rejects_underscore_alias() {
-        // M55：bogus 值仍拒——`skill_md`（下划线形态）不在合法值域
-        assert!(Cli::try_parse_from(["lingtai", "gen", "--target", "skill_md"]).is_err());
+    fn generate_target_skill_md_rejects_underscore_alias() {
+        // bogus 值仍拒——`skill_md`（下划线形态）不在合法值域
+        assert!(Cli::try_parse_from(["lingtai", "generate", "--target", "skill_md"]).is_err());
     }
 
     #[test]
-    fn save_flags_parse() {
+    fn memory_add_flags_parse() {
         let cli = Cli::try_parse_from([
             "lingtai",
-            "save",
+            "memory",
+            "add",
             "正文",
             "--type",
             "semantic",
@@ -753,12 +939,16 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Save {
-                text,
-                r#type,
-                title,
-                scope,
-                tags,
+            Command::Memory {
+                command:
+                    MemoryCommand::Add(AddArgs {
+                        text,
+                        r#type,
+                        title,
+                        scope,
+                        tags,
+                        ..
+                    }),
             } => {
                 assert_eq!(text, "正文");
                 assert_eq!(r#type.as_deref(), Some("semantic"));
@@ -766,7 +956,49 @@ mod tests {
                 assert_eq!(scope.as_deref(), Some("personal:hjx"));
                 assert_eq!(tags, vec!["a".to_string(), "b".to_string()]);
             }
-            other => panic!("应解析为 Save，实际 {other:?}"),
+            other => panic!("应解析为 Memory(Add)，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn memory_view_flags_parse() {
+        // memory view（读视图——即已退役 index 命令的主路径）——构造 argv →
+        // parse → 断言
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "memory",
+            "view",
+            "--scope",
+            "personal:hjx",
+            "--max-lines",
+            "50",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Memory {
+                command:
+                    MemoryCommand::View(ViewArgs {
+                        scope, max_lines, ..
+                    }),
+            } => {
+                assert_eq!(scope.as_deref(), Some("personal:hjx"));
+                assert_eq!(max_lines, 50, "--max-lines 须解析为值");
+            }
+            other => panic!("应解析为 Memory(View)，实际 {other:?}"),
+        }
+        // 缺省零漂移：scope 可选、max_lines 200（原索引缺省同源）
+        let cli = Cli::try_parse_from(["lingtai", "memory", "view"]).unwrap();
+        match cli.command {
+            Command::Memory {
+                command:
+                    MemoryCommand::View(ViewArgs {
+                        scope, max_lines, ..
+                    }),
+            } => {
+                assert_eq!(scope, None);
+                assert_eq!(max_lines, 200, "缺省 max-lines 200");
+            }
+            other => panic!("应解析为 Memory(View)，实际 {other:?}"),
         }
     }
 
@@ -775,13 +1007,13 @@ mod tests {
         // 缺省 batch=32
         let cli = Cli::try_parse_from(["lingtai", "embed"]).unwrap();
         match cli.command {
-            Command::Embed { batch } => assert_eq!(batch, 32),
+            Command::Embed(EmbedArgs { batch, .. }) => assert_eq!(batch, 32),
             other => panic!("应解析为 Embed，实际 {other:?}"),
         }
         // 显式 --batch
         let cli = Cli::try_parse_from(["lingtai", "embed", "--batch", "8"]).unwrap();
         match cli.command {
-            Command::Embed { batch } => assert_eq!(batch, 8),
+            Command::Embed(EmbedArgs { batch, .. }) => assert_eq!(batch, 8),
             other => panic!("应解析为 Embed，实际 {other:?}"),
         }
         // 缺 batch 值 → 解析失败
@@ -793,11 +1025,12 @@ mod tests {
         // 缺省 debounce 2000ms / pull 30s / dir 可省
         let cli = Cli::try_parse_from(["lingtai", "watch"]).unwrap();
         match cli.command {
-            Command::Watch {
+            Command::Watch(WatchArgs {
                 dir,
                 debounce_ms,
                 pull_secs,
-            } => {
+                ..
+            }) => {
                 assert_eq!(dir, None);
                 assert_eq!(debounce_ms, 2000);
                 assert_eq!(pull_secs, 30);
@@ -817,11 +1050,12 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Watch {
+            Command::Watch(WatchArgs {
                 dir,
                 debounce_ms,
                 pull_secs,
-            } => {
+                ..
+            }) => {
                 assert_eq!(dir, Some(PathBuf::from("/tmp/mem")));
                 assert_eq!(debounce_ms, 300);
                 assert_eq!(pull_secs, 1);
@@ -838,7 +1072,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["lingtai", "eval", "--dataset-file", "/tmp/ds.json"]).unwrap();
         match cli.command {
-            Command::Eval { dataset_file, .. } => {
+            Command::Eval(EvalArgs { dataset_file, .. }) => {
                 assert_eq!(dataset_file, Some(PathBuf::from("/tmp/ds.json")))
             }
             other => panic!("应解析为 Eval，实际 {other:?}"),
@@ -859,7 +1093,7 @@ mod tests {
         // 都不给 → None（缺省 synth 套件路径零漂移）
         let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
         match cli.command {
-            Command::Eval { dataset_file, .. } => assert_eq!(dataset_file, None),
+            Command::Eval(EvalArgs { dataset_file, .. }) => assert_eq!(dataset_file, None),
             other => panic!("应解析为 Eval，实际 {other:?}"),
         }
         // 缺值 → 解析失败
@@ -871,7 +1105,7 @@ mod tests {
         // 缺省：suite synth-zh-100 / k 5,20 / seed 42 / 纯 BM25 态 / adopt 关
         let cli = Cli::try_parse_from(["lingtai", "eval"]).unwrap();
         match cli.command {
-            Command::Eval {
+            Command::Eval(EvalArgs {
                 suite,
                 dataset_file,
                 dataset_format,
@@ -891,7 +1125,7 @@ mod tests {
                 qa_context_top,
                 qa_transcript_ctx_budget,
                 sow,
-            } => {
+            }) => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
                 // M58：--dataset-format 缺省 auto（不传 = 探测路径零漂移）
@@ -952,7 +1186,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Eval {
+            Command::Eval(EvalArgs {
                 suite,
                 dataset_file,
                 dataset_format: _, // M58 显式解析面归 eval_dataset_format_flag_parses_and_requires_dataset_file
@@ -972,7 +1206,7 @@ mod tests {
                 qa_context_top,
                 qa_transcript_ctx_budget,
                 sow,
-            } => {
+            }) => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
                 assert_eq!(k, vec![5, 10, 20]);
@@ -1007,7 +1241,9 @@ mod tests {
         // 缺省：无 --label（运行时取 hostname -s）、无 --ttl-secs（= 永久）
         let cli = Cli::try_parse_from(["lingtai", "login"]).unwrap();
         match cli.command {
-            Command::Login { label, ttl_secs } => {
+            Command::Login(LoginArgs {
+                label, ttl_secs, ..
+            }) => {
                 assert_eq!(label, None);
                 assert_eq!(ttl_secs, None, "缺省无 TTL（永久）");
             }
@@ -1016,13 +1252,13 @@ mod tests {
         // 显式 --label
         let cli = Cli::try_parse_from(["lingtai", "login", "--label", "mac-x"]).unwrap();
         match cli.command {
-            Command::Login { label, .. } => assert_eq!(label.as_deref(), Some("mac-x")),
+            Command::Login(LoginArgs { label, .. }) => assert_eq!(label.as_deref(), Some("mac-x")),
             other => panic!("应解析为 Login，实际 {other:?}"),
         }
         // M54 Task 2：显式 --ttl-secs（u64；0 = 与缺省同义——服务端永久）
         let cli = Cli::try_parse_from(["lingtai", "login", "--ttl-secs", "60"]).unwrap();
         match cli.command {
-            Command::Login { ttl_secs, .. } => assert_eq!(ttl_secs, Some(60)),
+            Command::Login(LoginArgs { ttl_secs, .. }) => assert_eq!(ttl_secs, Some(60)),
             other => panic!("应解析为 Login，实际 {other:?}"),
         }
         // TTL 非法形态拒绝（负数不是 u64——防「-1 溢成巨值」类手滑）
@@ -1034,19 +1270,27 @@ mod tests {
 
     #[test]
     fn export_owner_flag_parses() {
-        // M56：--owner <u> per-user 过滤（缺省 None = 既有全库导出零漂移）
-        let cli = Cli::try_parse_from(["lingtai", "export", "--owner", "u1"]).unwrap();
+        // --owner <u> per-user 过滤（缺省 None = 既有全库导出零漂移）
+        let cli = Cli::try_parse_from(["lingtai", "memory", "export", "--owner", "u1"]).unwrap();
         match cli.command {
-            Command::Export { owner, .. } => assert_eq!(owner.as_deref(), Some("u1")),
-            other => panic!("应解析为 Export，实际 {other:?}"),
+            Command::Memory {
+                command: MemoryCommand::Export(ExportArgs { owner, .. }),
+            } => {
+                assert_eq!(owner.as_deref(), Some("u1"))
+            }
+            other => panic!("应解析为 Memory(Export)，实际 {other:?}"),
         }
-        let cli = Cli::try_parse_from(["lingtai", "export"]).unwrap();
+        let cli = Cli::try_parse_from(["lingtai", "memory", "export"]).unwrap();
         match cli.command {
-            Command::Export { owner, .. } => assert_eq!(owner, None),
-            other => panic!("应解析为 Export，实际 {other:?}"),
+            Command::Memory {
+                command: MemoryCommand::Export(ExportArgs { owner, .. }),
+            } => {
+                assert_eq!(owner, None)
+            }
+            other => panic!("应解析为 Memory(Export)，实际 {other:?}"),
         }
         // 缺值 → 解析失败
-        assert!(Cli::try_parse_from(["lingtai", "export", "--owner"]).is_err());
+        assert!(Cli::try_parse_from(["lingtai", "memory", "export", "--owner"]).is_err());
     }
 
     #[test]
@@ -1061,12 +1305,12 @@ mod tests {
             ] {
                 let cli = Cli::try_parse_from(["lingtai", verb, name]).unwrap();
                 match cli.command {
-                    Command::Install { target } if !expected_uninstall => {
+                    Command::Install(InstallArgs { target }) if !expected_uninstall => {
                         assert!(
                             matches!(target, w if std::mem::discriminant(&w) == std::mem::discriminant(&which))
                         )
                     }
-                    Command::Uninstall { target } if expected_uninstall => {
+                    Command::Uninstall(UninstallArgs { target }) if expected_uninstall => {
                         assert!(
                             matches!(target, w if std::mem::discriminant(&w) == std::mem::discriminant(&which))
                         )
@@ -1083,13 +1327,13 @@ mod tests {
     }
 
     #[test]
-    fn ingest_subcommand_parses_and_import_rejects_positional_form() {
-        // R-M59-1：transcripts 采集子命令 `import` 改名 `ingest`（语义对齐
-        // lingtai-ingest crate；不保留别名）。R-M59-2 起 `import` 承接他牌
-        // 记忆导入新面——**无位置参数**（五格式经 --format 给出），因此旧
-        // transcripts 形 `import <AGENT>` 在新命令形态锁下持续非法。
+    fn session_ingest_subcommand_parses_and_memory_import_rejects_positional_form() {
+        // 底账域 transcripts 采集 `session ingest`（语义对齐 lingtai-ingest
+        // crate）；他牌记忆导入 `memory import` **无位置参数**（五格式经
+        // --format 给出）——带位置参数的调用形持续非法。
         let cli = Cli::try_parse_from([
             "lingtai",
+            "session",
             "ingest",
             "claude-code",
             "--path",
@@ -1102,12 +1346,16 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Ingest {
-                agent,
-                path,
-                since,
-                limit,
-                dry_run,
+            Command::Session {
+                command:
+                    SessionCommand::Ingest(IngestArgs {
+                        agent,
+                        path,
+                        since,
+                        limit,
+                        dry_run,
+                        ..
+                    }),
             } => {
                 assert_eq!(agent, "claude-code");
                 assert_eq!(path, Some(PathBuf::from("/tmp/sessions")));
@@ -1115,35 +1363,39 @@ mod tests {
                 assert_eq!(limit, Some(5));
                 assert!(dry_run);
             }
-            other => panic!("应解析为 Ingest，实际 {other:?}"),
+            other => panic!("应解析为 Session(Ingest)，实际 {other:?}"),
         }
         // 最小缺省形：仅必填 agent，其余 flag 全缺省
-        let cli = Cli::try_parse_from(["lingtai", "ingest", "claude-code"]).unwrap();
+        let cli = Cli::try_parse_from(["lingtai", "session", "ingest", "claude-code"]).unwrap();
         match cli.command {
-            Command::Ingest {
-                path,
-                since,
-                limit,
-                dry_run,
-                ..
+            Command::Session {
+                command:
+                    SessionCommand::Ingest(IngestArgs {
+                        path,
+                        since,
+                        limit,
+                        dry_run,
+                        ..
+                    }),
             } => {
                 assert_eq!(path, None);
                 assert_eq!(since, None);
                 assert_eq!(limit, None);
                 assert!(!dry_run);
             }
-            other => panic!("应解析为 Ingest，实际 {other:?}"),
+            other => panic!("应解析为 Session(Ingest)，实际 {other:?}"),
         }
-        // 旧名不保留别名：带位置参数的旧调用形立即失效
-        assert!(Cli::try_parse_from(["lingtai", "import", "claude-code"]).is_err());
+        // memory import 无位置参数：带位置参数的调用形拒绝
+        assert!(Cli::try_parse_from(["lingtai", "memory", "import", "claude-code"]).is_err());
     }
 
     #[test]
-    fn import_subcommand_parses_without_positional_args() {
-        // M59 T2：`import` 承接他牌记忆导入（五格式 + auto 嗅探）——无位置
-        // 参数，全 flag 面（spec §1）。
+    fn memory_import_subcommand_parses_without_positional_args() {
+        // `memory import` 他牌记忆导入（五格式 + auto 嗅探）——无位置参数，
+        // 全 flag 面（spec §1）。
         let cli = Cli::try_parse_from([
             "lingtai",
+            "memory",
             "import",
             "--format",
             "cursor-rules",
@@ -1159,13 +1411,17 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Command::Import {
-                format,
-                path,
-                scope,
-                r#type,
-                dry_run,
-                limit,
+            Command::Memory {
+                command:
+                    MemoryCommand::Import(ImportArgs {
+                        format,
+                        path,
+                        scope,
+                        r#type,
+                        dry_run,
+                        limit,
+                        ..
+                    }),
             } => {
                 assert!(matches!(format, Format::CursorRules));
                 assert_eq!(path, Some(PathBuf::from("/tmp/rules")));
@@ -1174,18 +1430,22 @@ mod tests {
                 assert!(dry_run);
                 assert_eq!(limit, Some(5));
             }
-            other => panic!("应解析为 Import，实际 {other:?}"),
+            other => panic!("应解析为 Memory(Import)，实际 {other:?}"),
         }
         // 最小缺省形：format=auto，其余全缺省
-        let cli = Cli::try_parse_from(["lingtai", "import"]).unwrap();
+        let cli = Cli::try_parse_from(["lingtai", "memory", "import"]).unwrap();
         match cli.command {
-            Command::Import {
-                format,
-                path,
-                scope,
-                r#type,
-                dry_run,
-                limit,
+            Command::Memory {
+                command:
+                    MemoryCommand::Import(ImportArgs {
+                        format,
+                        path,
+                        scope,
+                        r#type,
+                        dry_run,
+                        limit,
+                        ..
+                    }),
             } => {
                 assert!(matches!(format, Format::Auto));
                 assert_eq!(path, None);
@@ -1194,9 +1454,9 @@ mod tests {
                 assert!(!dry_run);
                 assert_eq!(limit, None);
             }
-            other => panic!("应解析为 Import（缺省 auto），实际 {other:?}"),
+            other => panic!("应解析为 Memory(Import)（缺省 auto），实际 {other:?}"),
         }
         // 非法格式值拒绝（ValueEnum 列举合法值）
-        assert!(Cli::try_parse_from(["lingtai", "import", "--format", "yaml"]).is_err());
+        assert!(Cli::try_parse_from(["lingtai", "memory", "import", "--format", "yaml"]).is_err());
     }
 }

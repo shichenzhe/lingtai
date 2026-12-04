@@ -2,16 +2,16 @@
 //! `POST /api/admin/embed-backfill`（服务端持有 embedder，Ruling R-M2-9），
 //! stdout 一行摘要（数据通道；日志走 stderr）。
 //!
-//! 服务端定位与凭证同 doctor/gen 链：`resolve_client`
+//! 服务端定位与凭证同 doctor/generate 链：`resolve_client`
 //! （`LINGTAI_URL` / `LINGTAI_TOKEN` env > `~/.lingtai/config.toml` >
 //! 默认/不发送；M8-T2 鉴权头随请求注入）。
 
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::cli::args::EmbedArgs;
 use crate::cli::i18n::ctf;
 use crate::config::settings::resolve_client;
 
@@ -27,8 +27,9 @@ pub struct BackfillReportDto {
 }
 
 /// embed 子命令入口：解析服务端地址后走 [`run`]，stdout 打一行摘要。
-pub fn execute(batch: usize, settings_path: Option<&Path>) -> Result<()> {
-    let client = resolve_client(settings_path)?;
+pub fn execute(args: EmbedArgs) -> Result<()> {
+    let EmbedArgs { batch, config } = args;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
@@ -91,7 +92,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// 起真 listener serve（embed 生产路径走 reqwest 真实 HTTP；doctor/gen 同款
+    /// 起真 listener serve（embed 生产路径走 reqwest 真实 HTTP；doctor/generate 同款
     /// 先例）于 127.0.0.1:0，返回根地址。库内预播 3 条无向量记忆并挂假 embedder。
     async fn spawn_serve_with_embedder(lt: Arc<lingtai_core::Lingtai>) -> reqwest::Url {
         let backend = Arc::new(DirectBackend::new(

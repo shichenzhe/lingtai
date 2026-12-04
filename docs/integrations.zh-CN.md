@@ -2,7 +2,7 @@
 
 [English](integrations.md) | 简体中文
 
-> **本文件是什么**：灵台集成面的权威参考——Agent 客户端接入（MCP，外加 REST 与 Web UI）、本地记忆同步（`lingtai watch` / `lingtai pull`）、会话与文档采集（`lingtai ingest`）、他牌记忆/rules 导入（`lingtai import`）、记忆反向分发（`lingtai gen`）。
+> **本文件是什么**：灵台集成面的权威参考——Agent 客户端接入（MCP，外加 REST 与 Web UI）、本地记忆同步（`lingtai watch` / `lingtai pull`）、会话与文档采集（`lingtai session ingest`）、他牌记忆/rules 导入（`lingtai memory import`）、记忆反向分发（`lingtai generate`）。
 >
 > **给谁看**：把 Agent 客户端（Claude Code、Codex CLI、Cursor、OpenCode、Gemini CLI 等）接到灵台服务端的人，或把会话历史/本地文档/他牌规则喂进灵台的人。服务端运维见 [deployment.zh-CN.md](deployment.zh-CN.md)；路由与 MCP 工具见 [api.zh-CN.md](api.zh-CN.md)；配置见 [configuration.zh-CN.md](configuration.zh-CN.md)。
 
@@ -15,9 +15,9 @@
 | Web UI | `http://<host>:8420/` | 零 JS 浏览器控制台（审核/统计/管理面） |
 | watch 同步 | `lingtai watch` | 本地 auto memory 目录与服务端双向同步 |
 | 离线共享缓存 | `lingtai pull` | 共享记忆 OKF 树快照落 `shared_cache_dir`，断网兜底检索 |
-| 会话/文档采集 | `lingtai ingest <agent>`（+ serve 调度） | 11 家 Agent 会话源 + 本地 `.md`/`.pdf` 文档导入 |
-| 他牌记忆/rules 导入 | `lingtai import` | `.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 式 markdown 入库 |
-| 反向分发 | `lingtai gen` | 库内 active 记忆编译为 `AGENTS.md` / `CLAUDE.md` / `.cursor/rules` / skills / 微调数据 |
+| 会话/文档采集 | `lingtai session ingest <agent>`（+ serve 调度） | 11 家 Agent 会话源 + 本地 `.md`/`.pdf` 文档导入 |
+| 他牌记忆/rules 导入 | `lingtai memory import` | `.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 式 markdown 入库 |
+| 反向分发 | `lingtai generate` | 库内 active 记忆编译为 `AGENTS.md` / `CLAUDE.md` / `.cursor/rules` / skills / 微调数据 |
 
 ## 2. Agent 客户端接入（MCP）
 
@@ -66,7 +66,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：注入 `lingtai index` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 M92 skill 目录段）之后追加 **M96 到期提醒段**——有到期事项才输出（`lingtai index --due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
+- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 M92 skill 目录段）之后追加 **M96 到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
 - **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
 - **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。Claude Code PreCompact 契约：不支持 `additionalContext`，`{` 开头输出会被 JSON 解析且无回退——故恒明文；官方每 hook 注入上限 **10000 字符**（超限保留前 10k + 追加官方截断标记）。脚本自截断 120 行 / 9500 字符（留官方计法余量）。lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 
@@ -90,15 +90,15 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `memory_get` 深读。上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `memory_search` 找回而非臆造。
 - 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL），回退到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
 
-### 3.4 skill 分发（`lingtai gen --target skill-md`）
+### 3.4 skill 分发（`lingtai generate --target skill-md`）
 
 把 active procedural 记忆编译为 agentskills.io 兼容的 `lingtai-<id>/SKILL.md` 目录树，Claude Code（及 agentskills 生态）原生装载——同一批记忆的第三分发形态，与 agents-md（通用 Agent 客户端）/ cursor-rules（Cursor）并列。
 
 - **两种落盘形态**：项目级——缺省 `--out` 落项目 `./.claude/skills`；用户级——`--out ~/.claude/skills`（跨项目的个人 skill 池）。
-- **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 gen 即同步。
+- **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 generate 即同步。
 - **暴露面提示**：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。
-- **运行时直读通道（M92）**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 gen；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai index --skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
-- **MCP 供给通道（M95，SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 gen 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §14）。
+- **运行时直读通道（M92）**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 generate；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
+- **MCP 供给通道（M95，SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 generate 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §14）。
 
 完整形态与边界见 [api.zh-CN.md](api.zh-CN.md) §5。
 
@@ -120,7 +120,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - **快照视图语义**：服务端消失的条目本地随之消失。
 - **守门**：非空且无 manifest 的目录拒绝覆盖——防误删用户文件。
 
-## 6. 会话与文档采集（`lingtai ingest`）
+## 6. 会话与文档采集（`lingtai session ingest`）
 
 ### 6.1 支持的源
 
@@ -152,19 +152,19 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 三面同键 `(owner, machine, session_id)` 幂等收敛：
 
-- `lingtai ingest`：存量历史一次性导入（`--since` / `--limit` / `--dry-run`）；
+- `lingtai session ingest`：存量历史一次性导入（`--since` / `--limit` / `--dry-run`）；
 - serve `ingest_sched`：增量调度——`[ingest]` agents / `interval_secs = 300` / `quiet_secs = 120`；`agents` 空 = 不 spawn；水位复用 dream_state 键 `ingest:<agent>:<path>`；发 `ingest.scan` 事件；
 - session-end hook：Claude Code 会话结束时上报（§3.1）。
 
 ### 6.4 docs 通道（本地文档）
 
-`lingtai ingest docs --path <目录>` 递归摄取 `.md` + `.pdf`（pdf-extract 文本抽取，纯 Rust 零外部二进制；抽取失败文件级跳过——warn 不阻断整批）：
+`lingtai session ingest docs --path <目录>` 递归摄取 `.md` + `.pdf`（pdf-extract 文本抽取，纯 Rust 零外部二进制；抽取失败文件级跳过——warn 不阻断整批）：
 
 - **一文件一独立段**：`session_key` = 相对路径（md 去扩展、pdf 保留 `.pdf` 扩展——同茎 `a.md`/`a.pdf` 不互覆，跨目录同名亦不互覆）；`ts` = mtime。
 - **md**：整文件一条消息。**pdf**：按字符边界分块 ≤20k 字符多段——多块时 `session_key` 带 `-pNNN` 块序后缀，块间不撞 transcripts upsert 键，长文档全量进库。
 - markdown 内图片/链接引用纯文本天然保留。
 - **serve 侧增量调度**走 `[ingest.roots]` 通道：`[ingest.roots] docs = ["<目录>"]` + `[ingest]` `agents` 含 `"docs"` 即增量摄取；键存在即完全取代默认根。
-- **孤儿清理（源文件删除，仅 serve 调度面，M93）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用 M83 保留清理零件）并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
+- **孤儿清理（源文件删除，仅 serve 调度面，M93）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用 M83 保留清理零件）并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai session ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
 
 ### 6.5 图片引用
 
@@ -179,14 +179,14 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
   ```
 
   - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`。
-  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai ingest docs --path <目录>` 消费；缓存落 `~/.lingtai/imgcache/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
+  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai session ingest docs --path <目录>` 消费；缓存落 `~/.lingtai/imgcache/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
   - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过。预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）。缓存键 = **原图** sha256，图未变不再触发描述。思考模型须配 `enable_thinking = false`。
   - **全链 fail-open**：读取/解码/VLM 失败保留原行并计数（CLI 摘要行仅非零时附 `图片描述 X/失败 Y`）——文件摄取永不阻断。
   - **PDF 内嵌图暂不支持**（内嵌图 + OCR 无成熟 Rust 方案）——外部先转 markdown 再落 docs 根。
 
-## 7. 他牌记忆/rules 导入（`lingtai import`）
+## 7. 他牌记忆/rules 导入（`lingtai memory import`）
 
-`lingtai import` 把他牌记忆/rules 文件导入灵台——`gen` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 `auto`：
+`lingtai memory import` 把他牌记忆/rules 文件导入灵台——`generate` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 `auto`：
 
 | 格式 | 源形态 | 解析 |
 |---|---|---|
@@ -194,7 +194,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 | `cursor-rules` | `.cursor/rules/*.mdc` | frontmatter `description`（title 参考位：首 `# ` 标题优先，缺席取 description 截 300 字符）/ `globs`（→ tags；数组与逗号/空格分隔串两形都吃）；body 即 content |
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags；body 即 content |
 | `clinerules` | `.clinerules` 与自由 markdown（`CLAUDE.md` 式） | 每个 `## ` 二级标题一条（title = 标题文本）；`### ` 三级子节归并入父条（不单独拆）；无 `## ` 的文件整文件一条（title = 文件名 stem） |
-| `agents-md` | 灵台 gen 产物 `AGENTS.md`（往返） | 头部 `> scope: <s>｜共 N 条` 行 → scope 缺省；`## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` 节 → type/scope 映射（项目节条目 scope=`project:<p>`、type 沿所在父节）；节内 `### <title>` 逐条；`> 来源: <ULID>` 尾注行剥离出 body；L0 摘要节与交接单节跳过（非记忆条目） |
+| `agents-md` | 灵台 generate 产物 `AGENTS.md`（往返） | 头部 `> scope: <s>｜共 N 条` 行 → scope 缺省；`## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` 节 → type/scope 映射（项目节条目 scope=`project:<p>`、type 沿所在父节）；节内 `### <title>` 逐条；`> 来源: <ULID>` 尾注行剥离出 body；L0 摘要节与交接单节跳过（非记忆条目） |
 
 ### 7.1 自动探测与参数
 
@@ -224,6 +224,6 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 一次沉淀、多格式互通：
 
-- **gen → 他牌**：`lingtai gen --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为他牌原生规则/skill 格式——`AGENTS.md`（通用 Agent 客户端）；`CLAUDE.md`（与 agents-md 字节同构，marker 段合并不覆写用户手写内容，Claude Code 从项目根天然装载）；`.cursor/rules/*.mdc`（Cursor）；`.claude/skills` 目录树（Claude Code / agentskills 生态）。第五 target `finetune-data` 导出训练数据 JSONL（[api.zh-CN.md](api.zh-CN.md) §5）。
-- **他牌 → 灵台**：`lingtai import` 把他牌规则与记忆 markdown 以 `import:` source 键导回库（§7）。
+- **generate → 他牌**：`lingtai generate --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为他牌原生规则/skill 格式——`AGENTS.md`（通用 Agent 客户端）；`CLAUDE.md`（与 agents-md 字节同构，marker 段合并不覆写用户手写内容，Claude Code 从项目根天然装载）；`.cursor/rules/*.mdc`（Cursor）；`.claude/skills` 目录树（Claude Code / agentskills 生态）。第五 target `finetune-data` 导出训练数据 JSONL（[api.zh-CN.md](api.zh-CN.md) §5）。
+- **他牌 → 灵台**：`lingtai memory import` 把他牌规则与记忆 markdown 以 `import:` source 键导回库（§7）。
 - **OKF 树**：`lingtai pull` 快照共享记忆 OKF 文件树供离线检索；`md` 导出面产出同款 mirror 格式，可在别处 `--format mirror` 重导入（§5、§7）。

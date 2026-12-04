@@ -24,7 +24,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 1. **Single source of truth** — the database is the ledger and never a cache: every memory lands in the store traceably, the version chain supports rollback, and every action enters the events audit stream. The escape hatch keeps the ledger yours — Markdown export plus a plain single-file SQLite database; at any moment the data does not belong to the system.
 2. **Dual-backend equivalence** — one set of behavioral semantics, test-by-test equivalent on SQLite and PostgreSQL (retrieval, filtering, and migration included).
-3. **Zero-drift degradation** — LLM unconfigured = capability off, never an error: retrieval degrades to pure BM25 in the vectorless state; when the endpoint is unavailable, L0 summarization drops that segment while gen still emits the rest; every new switch defaults to the previous world byte-for-byte.
+3. **Zero-drift degradation** — LLM unconfigured = capability off, never an error: retrieval degrades to pure BM25 in the vectorless state; when the endpoint is unavailable, L0 summarization drops that segment while generate still emits the rest; every new switch defaults to the previous world byte-for-byte.
 4. **Governance gates** — human quality control narrowed to DELETE-class (the auto-approval policy): REST save / MCP `memory_add` always land pending; dream pipeline outputs are auto-approved straight to active (§7.3); the upsert-by-source new-source branch remains the only other write surface landing active directly, gated by require_approval (§5.2).
 
 ### Quick numbers
@@ -36,7 +36,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 | REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
 | MCP | 11 tools (wire frozen) + skills supply face (SEP-2640, M95) |
-| CLI | 19 top-level subcommands (`config` carries 3 subcommands of its own) |
+| CLI | 16 top-level subcommands (`memory`/`session` noun groups; `config` carries 3 subcommands of its own) |
 | Dream pipeline | eleven passes (10 pass functions + the audit hook built into encode) |
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
@@ -278,7 +278,7 @@ lingtai/
 │   │                    #   memory_feedback carries retrieval feedback signals)
 │   │                    #   + skill_list/skill_read (M92: in-store skill channel — active
 │   │                    #   procedural memories projected as SKILL.md, byte-identical to
-│   │                    #   gen skill-md output, renderer single-sourced here)
+│   │                    #   generate skill-md output, renderer single-sourced here)
 │   │                    #   + reminder_ack (M96: prospective due-reminder consumption ack —
 │   │                    #   clears trigger_at/fired_at, keeps the row, idempotent)
 │   │                    #   + skills supply face (M95: SEP-2640 skills/list / skills/get /
@@ -315,7 +315,7 @@ lingtai/
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
-│   └── lingtai-cli      # the lingtai binary (19 top-level subcommands + 3 config
+│   └── lingtai-cli      # the lingtai binary (16 top-level subcommands + 3 config
 │                        #   subcommands)
 ├── integrations/claude-code/   # hooks: session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
@@ -897,7 +897,7 @@ The wire flow in one sentence (carried by the gate-chain figure above): an unaut
 
 - Forms: `team:<group>:<project>` / `personal:<owner>:<project>` — `validate`'s split_once naturally lets them through (zero mechanism change); retrieval filters the subtree by segment with the trailing-star prefix (`?scope=personal:alice*`).
 - Producer-side tagging: the encode prompt judges an optional `project` field (slug form; omitted when undecidable, never fabricated) + upgrade inherits the third segment from cluster members (multiple members take the lexicographically smallest).
-- Consumer side: gen agents-md groups sections by project.
+- Consumer side: generate agents-md groups sections by project.
 - **Visibility/permission is adjudicated by the first-segment owner** (`personal:bob2` is not a sub-scope — colon-delimited); the SQL predicate matches the in-memory version exactly.
 - **ACL exact-match semantics**: ACL rows do not inherit into subtrees — a holder of a `personal:alice` base row still cannot see the `personal:alice:lingtai` subtree (scope_acl hits on exact equality, fail-closed); sharing a subtree is an explicit `set_acl(personal:xxx:proj)` action (automatic inheritance would silently spread the grant to all future project subtrees).
 
@@ -1013,7 +1013,7 @@ require_approval = ["team:*"]   # scope prefix list; default empty = status-quo 
 
 ## 6. Retrieval (How It Is Read)
 
-Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the gen artifacts) are the read faces Agent clients actually consume; §6.6 covers the transcript retrieval channel (M91) — the raw-session layer's own hybrid search, off by default.
+Reading has a core pipeline and two derived consumption faces: §6.1 walks the hybrid pipeline, §6.2 the parameter defaults and calibration conclusions, §6.3 the time filtering; §6.4 (the L0 rolling summary) and §6.5 (the generate artifacts) are the read faces Agent clients actually consume; §6.6 covers the transcript retrieval channel (M91) — the raw-session layer's own hybrid search, off by default.
 
 ![Hybrid retrieval pipeline](images/retrieval-pipeline.svg)
 
@@ -1110,33 +1110,33 @@ Calibration conclusions (synth-zh-100 / seed 42 measured + the public-benchmark 
 
 ### 6.4 The L0 Session Summary Layer
 
-The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of gen output (clearly distinguished from the review layer):
+The **rolling summary of recent sessions** that has not been reviewed — the bottommost context layer of generate output (clearly distinguished from the review layer):
 
 - `GET /api/l0` (an authenticated global gate, reader+; `[gen] l0=false` → 404): returns `{summary, sessions, generated_at, cached}`.
 - Input: **owner-based scoping** — the window filters by the requester's identity (owner = the token's username; no-auth mode is always `"default"`; unrelated to the `[dream] default_user` config — L0 is a ledger view, not a memory-store view), taking the requester's own most recent `l0_sessions=8` sessions — deduped by (owner, machine, session_id), at descending; other people's rows neither enter the window nor occupy slots; zero own rows returns the empty-summary shape.
 - Pipeline: input redact → a Chinese system prompt (constant) → the LLM ≤ `l0_lines=15` lines → the output redacted again + the line count clamped.
 - Cache (the gen_cache table): fingerprint = the FNV-1a hash of the selected N rows' (id,content) + N (re-capturing the same session changes the fingerprint and triggers a recompute; at does not participate — immune to clock perturbation); on a hit it replays directly without touching the LLM.
-- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the gen side drops the segment and does not block.
+- On LLM failure the endpoint **reports 503 honestly** (three paths: chat unconfigured / upstream error / empty output); the generate side drops the segment and does not block.
 - cache_key is server-side constant-derived (`l0:o=<owner>:s=8:l=15`); query-parameter injection is fully ignored; POST is 405.
 
-### 6.5 Generated Artifacts (`lingtai gen`)
+### 6.5 Generated Artifacts (`lingtai generate`)
 
-CLI gen pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions, cursor-rules for Cursor, skill-md for Claude Code and the agentskills.io-compatible ecosystem, finetune-data for embedding-model training. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`; cursor-rules `./.cursor/rules/`; skill-md `./.claude/skills`; finetune-data `./finetune-data.jsonl`.
+CLI generate pulls and generates over REST — one sedimentation, multi-client distribution: agents-md for generic Agent clients, claude-md for Claude Code's natively-loaded project instructions, cursor-rules for Cursor, skill-md for Claude Code and the agentskills.io-compatible ecosystem, finetune-data for embedding-model training. Output defaults: agents-md `./AGENTS.md`; claude-md `./CLAUDE.md`; cursor-rules `./.cursor/rules/`; skill-md `./.claude/skills`; finetune-data `./finetune-data.jsonl`.
 
 - **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
   - `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD, the same gauge as the hooks session-end project column);
   - **a `## Active handoff notes addressed to me` section**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility);
   - each note lists the from-workstation annotation / a four-field note summary / the docs roster / the count of drill-down-able sessions / the note's id.
 - **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort L0/project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
-  - gen converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
-  - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and gen never strip each other's section;
+  - generate converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
+  - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and generate never strip each other's section;
   - agents-md keeps whole-file overwrite (its slot is a pure generated artifact, the round-trip design).
 - **cursor-rules**: one `.cursor/rules/` file per active memory (no L0/project-share/handoff sections; those requests are not even sent).
 - **skill-md**: each active **procedural** memory becomes one skill directory `<out>/lingtai-<id>/SKILL.md` (semantic does not enter the skill surface — it is "what", not "how"); frontmatter carries exactly the agentskills.io open standard's two required keys `name` (`lingtai-<id>`) / `description` (headline capped at 300 chars, YAML-quote-escaped against injection).
   - Governance fully reuses the memory flows: active-only (approval = the existing pending→active gate), content revision = the proposal flow, versioning = memory_versions.
-  - Clean-then-build — stale `lingtai-` prefixed directories are recycled before writing, so the tree is always a snapshot of the current active set (rerun gen to re-sync; snapshot, not a subscription); known boundaries and Claude Code wiring forms in [docs/api.md](api.md) §5 and [docs/integrations.md](integrations.md) §4.2.
-- **finetune-data** (the embedding-selection data pipeline): `lingtai gen --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` + retrieval-mined hard negatives); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
-- **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with gen parameters defaulted, the existing behavior is byte-for-byte unchanged (frozen compatibility threshold).
+  - Clean-then-build — stale `lingtai-` prefixed directories are recycled before writing, so the tree is always a snapshot of the current active set (rerun generate to re-sync; snapshot, not a subscription); known boundaries and Claude Code wiring forms in [docs/api.md](api.md) §5 and [docs/integrations.md](integrations.md) §4.2.
+- **finetune-data** (the embedding-selection data pipeline): `lingtai generate --target finetune-data` exports a FlagEmbedding-format training JSONL from active memories (LLM-generated queries via `LINGTAI_FINETUNE_CHAT_TOML` + retrieval-mined hard negatives); the training itself is external — recipe in [recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md).
+- **Zero-drift hard assertions**: with no active notes, the agents-md output is byte-for-byte unchanged; with generate parameters defaulted, the existing behavior is byte-for-byte unchanged (frozen compatibility threshold).
 - Pulls carry a LIST_LIMIT cap; on a hit, a stderr truncation warning appears (non-blocking). No cache-invalidation concerns: agents-md is generated live; gen_cache is L0-only.
 
 ### 6.6 The transcript retrieval channel (M91)
@@ -1152,7 +1152,7 @@ The raw-session layer as a **first-class retrieval citizen** (Zep episode / Lett
 
 ### 6.7 The MCP skills supply face (M95)
 
-The procedural-memory skill distribution gains a third consumption channel: **DB supply over the MCP Skills extension (SEP-2640)** — every active procedural memory is projected live as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read`, no landing directory involved (method semantics in [docs/api.md](api.md) §3.1; gate key `[mcp] skills_supply`, default true). The channels of one `render_skill_md` single source: gen `skill-md` output (files) / the `skill_read` tool / **the MCP skills supply face** — byte-identical across the three (the hooks' `lingtai index --skills` injection rides the same renderer too). Supply semantics: identity clamping via the `supply_scope` single point (`skill_list` semantics), caps at the newest 100 skills and skips SKILL.md over 100KB — both fixed constants, api.md §3.1.
+The procedural-memory skill distribution gains a third consumption channel: **DB supply over the MCP Skills extension (SEP-2640)** — every active procedural memory is projected live as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read`, no landing directory involved (method semantics in [docs/api.md](api.md) §3.1; gate key `[mcp] skills_supply`, default true). The channels of one `render_skill_md` single source: generate `skill-md` output (files) / the `skill_read` tool / **the MCP skills supply face** — byte-identical across the three (the hooks' `lingtai skills` injection rides the same renderer too). Supply semantics: identity clamping via the `supply_scope` single point (`skill_list` semantics), caps at the newest 100 skills and skips SKILL.md over 100KB — both fixed constants, api.md §3.1.
 
 - **Why DB supply, not rmcp's SkillCatalog** (spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1, three reasons): the directory-tree form cannot do per-owner filtering (MemIdentity — every client would share one global snapshot); a landing tree is a **second fact source** (violates the serve-is-the-sole-write-point doctrine); a directory snapshot + explicit reload carries a staleness window — DB supply is always live (an edit reaches the next list with no reload step).
 - **The event subscription channel** (the M95-T3 harvest of M94's `subscriptions/listen` base): the listen loop cursor-polls `list_events_since` (1s tick — the same primitive the webhook delivery face and `GET /api/events` consume) and maps the four supply-relevant event kinds — `memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied` (dream pipelines, rewrite linkage, and the M51 proposal applies) — to notifications: `notifications/resources/list_changed` for list-shape changes (batch-deduped, edge-triggered) and per-URI `notifications/resources/updated` for clients who subscribed to a skill URI (`resourceSubscriptions` opt-in; the event payload's memory ids — `memory_id` ∪ `target_id` ∪ `memory_ids[]` — map back to `skill://lingtai-<id>/SKILL.md`). Notifications gate on the subscriber's own supply face (the R-M95-F-2 final-review fix: the listen loop opens with the supply-scope identity chain, extraction is limited to the four kinds, and an event's extracted ids must intersect the subscriber's `supply_skills` face before any frame is sent; an accepted filter with neither promise nor per-URI subscriptions short-circuits to cancel-wait). Advisory semantics — no delivery guarantee; a missed push recovers by re-listing or re-subscribing (deliberately a different path from the webhook face's retry machinery). The cursor-polling implementation is the recorded O-4 ruling.
@@ -1379,7 +1379,7 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 - **Write faces** (all normalized to UTC at the same single point as `expires_at`; invalid → 400/`invalid_params`; a past time is legal = fires on the next scan — a feature, not an error): the REST save body key, the MCP `memory_add` additive key, the PATCH edit face (passing a value re-arms — `fired_at` resets to null, a new trigger cycle), the upsert update branch (three-state: passed → set, absent → keep, empty string → treated as absent). Rows still land **pending** — pending rows do not fire; approval enters the scan surface. Export/import carries both fields (the M85 TTL gauge).
 - **The scheduler** (`due_sched.rs`, scheduler-holding roles; `[prospective] scan_secs` default 60, 0 = off — the section absent means the default takes effect, the dream-scheduler default-on precedent) scans `trigger_at <= now AND fired_at IS NULL AND status='active'` (the partial index) in ≤200-row batches oldest-first. **fire = one transaction** (`fired_at = now` + the `memory.due` event, actor = the constant `"prospective"`, payload `{memory_id, body, trigger_at, scope}` — the full payload rides the webhook/listen consumption faces); one-shot by the `fired_at` dedup key (repeat scans never refire); the first tick is immediate (backfill: rows that came due during downtime fire on startup). **The row itself is untouched** — never deleted, never demoted, retrieval-unaffected.
-- **Consumption**: three faces share the event/listing stream — webhooks (pull-cursor delivery, full payload), `GET /api/events` (kind-whitelisted, id-key projection), and the hooks session-start due injection (`lingtai index --due` over `GET /api/due`, 24h window — fired-not-yet-acked rows, oldest first). The encode NL extraction (§7.4's addendum) is the fourth, supply-side face: future commitments voiced in sessions grow `trigger_at` organically.
+- **Consumption**: three faces share the event/listing stream — webhooks (pull-cursor delivery, full payload), `GET /api/events` (kind-whitelisted, id-key projection), and the hooks session-start due injection (`lingtai due` over `GET /api/due`, 24h window — fired-not-yet-acked rows, oldest first). The encode NL extraction (§7.4's addendum) is the fourth, supply-side face: future commitments voiced in sessions grow `trigger_at` organically.
 - **ack** (the consumption confirmation): `POST /api/memories/{id}/ack` / MCP `reminder_ack` null both fields in one transaction — "this is handled": the row stays an ordinary searchable memory, naturally leaving every due listing (the predicate requires the fields present), and a `memory.ack` event lands (payload `{memory_id}`, actor = the acking identity — the due→ack pair is queryable as an observation loop). **Idempotent**: an ack on a trigger-less row is a no-op `200 {acked: 0}`. No third column — ack = both fields null is the whole state.
 - **stats**: the additive top-level `prospective` segment `{pending, fired_24h}` (§7.7; the dream five keys untouched) — the "configured but nothing happens" triage.
 - **Deferred**: cron recurrence (one-shot first; periodic items are the calendar's domain) and due-row retrieval weighting/top-pinning (the ranking-face "add signal" family carries a six-straight-negative record — retrieval stays untouched).
@@ -1510,7 +1510,7 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 - **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
 - Graph-engine mirroring (revisit after readings); typed `kind` memory edges; an entity REST management face (alias manual add/remove and mis-merge correction).
-- Per-tool identity at the MCP session layer; stats UI drill-down; `gen --all-scopes`.
+- Per-tool identity at the MCP session layer; stats UI drill-down; `generate --all-scopes`.
 - Wrapping migrations in pg_advisory_lock to eradicate the concurrent first-connect race.
 - Business-time valid_at inside the memory body.
 

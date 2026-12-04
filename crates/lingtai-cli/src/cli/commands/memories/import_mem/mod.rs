@@ -1,4 +1,4 @@
-//! M59：`lingtai import`——他牌记忆/rules 导入（Task 3 入库编排，spec §1/§3）。
+//! 他牌记忆/rules 导入 `lingtai memory import`（入库编排，spec §1/§3）。
 //!
 //! 编排链（R-M59-3/4）：文件收集（`--path` 目录递归 `.md`/`.mdc` 或单文件）
 //! → 逐文件 [`parsers::parse_file_with_format`]（auto 先逐文件嗅探）→
@@ -37,6 +37,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::cli::args::ImportArgs;
 use crate::cli::commands::watch;
 use crate::cli::i18n::{ct, ctf};
 use parsers::{Format, ParsedEntry, parse_file, parse_file_with_format};
@@ -96,16 +97,17 @@ struct FileStat {
 
 /// 子命令入口：服务端定位同 ingest/watch 链（`LINGTAI_URL`/`LINGTAI_TOKEN`
 /// env > `~/.lingtai/config.toml` > 默认/不发送），编排走 [`run_with`]。
-pub fn run(
-    format: Format,
-    path: Option<PathBuf>,
-    scope: Option<String>,
-    r#type: Option<String>,
-    dry_run: bool,
-    limit: Option<usize>,
-    settings_path: Option<&Path>,
-) -> Result<()> {
-    let c = crate::config::settings::resolve_client(settings_path)?;
+pub fn run(args: ImportArgs) -> Result<()> {
+    let ImportArgs {
+        format,
+        path,
+        scope,
+        r#type,
+        dry_run,
+        limit,
+        config,
+    } = args;
+    let c = crate::config::settings::resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&c.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
     let auth = c.effective_auth_token().map(str::to_string);
@@ -125,7 +127,7 @@ pub fn run(
 
 /// 导入本体（run 与测试共用；`base` 为 serve 根，`auth` 可选鉴权 token）。
 /// 逐文件行 + 尾部汇总行打 stdout（数据通道），告警走 tracing（stderr）。
-// 参数面沿 CLI flag 直传位置风格（gen/eval 同款豁免）
+// 参数面沿 CLI flag 直传位置风格（generate/eval 同款豁免）
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_with(
     format: Format,

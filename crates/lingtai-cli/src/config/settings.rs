@@ -1,8 +1,8 @@
 //! 客户端配置（`~/.lingtai/config.toml`）：参照 shu-rust-cli-starter 的
 //! config/settings.rs（load/load_from/save/init/set/display/skeleton + 0600 权限）。
 //!
-//! 服务端定位与鉴权凭证的解析优先级（save/search/get/index/gen/embed/watch/
-//! local/doctor 共用同一函数 [`resolve_client`]）：`LINGTAI_URL` /
+//! 服务端定位与鉴权凭证的解析优先级（memory add/search/get/view、skills/due、
+//! generate、embed、watch、local/doctor 共用同一函数 [`resolve_client`]）：`LINGTAI_URL` /
 //! `LINGTAI_TOKEN` env > 配置文件（`server_url` / `auth_token`）> 内置默认 /
 //! 不发送（M8-T2）。
 
@@ -23,7 +23,7 @@ pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 pub struct Settings {
     #[serde(default)]
     pub client: ClientSettings,
-    /// M82：客户端 LLM 段（仅 vision——CLI ingest docs 的本地图片描述，
+    /// M82：客户端 LLM 段（仅 vision——CLI session ingest docs 的本地图片描述，
     /// R-M82-8）。缺省整段缺席 = 不做图片识别（零漂移）；序列化时整段
     /// skip（toml 不支持 None 值，且保 skeleton 落盘输出逐字节不变——
     /// `config set`/`init` 既有行为零漂移）。
@@ -274,7 +274,7 @@ pub(crate) fn mask_secret(v: &str) -> String {
     }
 }
 
-/// 客户端命令（save/search/get/index/gen/local/doctor）共用的服务端定位入口：
+/// 客户端命令（memory add/search/get/view、skills/due、generate、local/doctor）共用的服务端定位入口：
 /// `path` 缺省读 `~/.lingtai/config.toml`，文件不存在 → 全默认（配置可选），
 /// 最后套用 env 覆盖（`LINGTAI_URL` → server_url、`LINGTAI_TOKEN` → auth_token）。
 pub fn resolve_client(path: Option<&Path>) -> Result<ClientSettings> {
@@ -318,7 +318,7 @@ fn apply_env(
     client
 }
 
-/// M82：解析 `[llm.vision]`（CLI ingest docs 的本地图片描述配置）。
+/// M82：解析 `[llm.vision]`（CLI session ingest docs 的本地图片描述配置）。
 /// 缺省语义同 [`resolve_client`]：文件不存在 → None（未配置 = 能力关闭，
 /// 零漂移）；无 env 覆盖（vision 段无 env 通道）。execute 侧在
 /// `resolve_client` 之后调用——文件存在时两读同一文件，可解析性已验证。
@@ -536,7 +536,7 @@ mod tests {
         assert!(p.ends_with(".lingtai/config.toml"));
     }
 
-    // ---- M82：[llm.vision] —— CLI ingest docs 的图片描述配置 ----
+    // ---- M82：[llm.vision] —— CLI session ingest docs 的图片描述配置 ----
 
     /// M82：llm.vision 缺省 None；配齐解析逐字段。
     #[test]

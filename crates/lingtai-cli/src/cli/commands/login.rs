@@ -6,11 +6,11 @@
 //! 或 `LINGTAI_PASSWORD` env 非交互通道）、**不进日志**（本模块零 tracing
 //! 语句携带凭证）、**不打印回显**（stdout 是数据通道——确认行只含
 //! username/label/token 尾 4 位，脱敏复用 [`mask_secret`] 与 `config show`
-//! 同源）。服务端定位同 save/search 链：`resolve_client`
+//! 同源）。服务端定位同 memory add/search 链：`resolve_client`
 //! （`LINGTAI_URL` env > `[client] server_url` > 默认）。
 //!
 //! 交互序：username（可见，stdin）→ password（env 优先，否则
-//! `rpassword` TTY 隐藏读）→ label（缺省 `hostname -s`——复用 ingest 的
+//! `rpassword` TTY 隐藏读）→ label（缺省 `hostname -s`——复用 session ingest 的
 //! [`machine_name`] 同源口径）→ POST `/api/auth/login` → 写 config +
 //! stdout 一行确认。失败（401/503/404/网络错/写盘错）anyhow Err → stderr
 //! 中文报错、退出码 1（main 既有链）。
@@ -26,6 +26,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+use crate::cli::args::LoginArgs;
 use crate::config::settings::{Settings, mask_secret, resolve_client};
 use lingtai_ingest::extract::machine_name;
 
@@ -48,13 +49,14 @@ pub(crate) struct LoginGranted {
 /// login 子命令入口：定位服务端 → 交互读凭证 → POST → 落盘 + stdout 确认行。
 /// `ttl_secs`（M54 Task 2）：`--ttl-secs` 直传（None/0 = 永久——与缺省
 /// 同义；服务端钳 60..31_536_000）。
-pub fn execute(
-    label: Option<String>,
-    ttl_secs: Option<u64>,
-    settings_path: Option<&Path>,
-) -> Result<()> {
+pub fn execute(args: LoginArgs) -> Result<()> {
+    let LoginArgs {
+        label,
+        ttl_secs,
+        config,
+    } = args;
     // 服务端定位先于交互（坏 server_url 早失败，不浪费用户一次密码输入）
-    let client = resolve_client(settings_path)?;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let username = read_username()?;
@@ -64,7 +66,14 @@ pub fn execute(
             .context("读取密码失败（非交互环境请设置 LINGTAI_PASSWORD 环境变量）")?,
     };
     let label = resolve_label(label);
-    let line = login_and_store(&base, &username, &password, &label, ttl_secs, settings_path)?;
+    let line = login_and_store(
+        &base,
+        &username,
+        &password,
+        &label,
+        ttl_secs,
+        config.as_deref(),
+    )?;
     println!("{line}");
     Ok(())
 }
@@ -76,7 +85,7 @@ fn env_password(env: Option<&str>) -> Option<String> {
     env.filter(|s| !s.trim().is_empty()).map(str::to_string)
 }
 
-/// label 缺省：显式值 trim 后非空用之，否则 `hostname -s`（复用 ingest 的
+/// label 缺省：显式值 trim 后非空用之，否则 `hostname -s`（复用 session ingest 的
 /// [`machine_name`]——machine 字段统一口径；取不到时其内部兜底常量）。
 fn resolve_label(label: Option<String>) -> String {
     label
@@ -247,7 +256,7 @@ mod tests {
     }
 
     /// label 缺省逻辑：显式值 trim 后用之；空白/缺省回落 hostname -s
-    /// （machine_name 非空——ingest 侧已有同款兜底断言）。
+    /// （machine_name 非空——session ingest 侧已有同款兜底断言）。
     #[test]
     fn resolve_label_trims_explicit_and_defaults_to_hostname() {
         assert_eq!(resolve_label(Some(" mac-x ".into())), "mac-x");

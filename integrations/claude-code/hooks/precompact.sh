@@ -10,7 +10,7 @@
 # 故沿用 session-start.sh 的纯文本 stdout 形态，不走 JSON（stdout 一旦以
 # { 开头会被按 JSON 输出解析，字段被丢弃且不再进入压缩指令，等于注入失效）。
 # 铁则（R-M7-4）：lingtai 缺失/失败静默退出 0，绝不阻塞压缩。
-# M8 鉴权：走 CLI（lingtai index），导出 LINGTAI_TOKEN 即由 CLI 自动注入
+# 鉴权：走 CLI（lingtai memory view），导出 LINGTAI_TOKEN 即由 CLI 自动注入
 # （env 优先于 [client] auth_token；缺省不发送——服务端鉴权关闭态无害）。
 # 注入量上限自保（T3 递延小修）：官方超限语义 = 保留前 10k + 追加官方
 # 截断标记——满额索引行均宽 70-85 字符，200 行可达 14-17k，直接交出去
@@ -20,7 +20,7 @@
 # 保前缀的截断下天然存活）。
 input=$(cat)  # 读走 stdin hook JSON（trigger/custom_instructions 等，本脚本不解析）
 command -v lingtai >/dev/null 2>&1 || exit 0
-index=$(lingtai index --scope "personal:${LINGTAI_USER:-default}" --max-lines 120 2>/dev/null) || exit 0
+index=$(lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --max-lines 120 2>/dev/null) || exit 0
 [ -n "$index" ] || exit 0  # 索引为空不注入
 out="【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。
 生成压缩摘要时请保留这些记忆线索的引用；压缩后需要细节时调用 MCP 工具 memory_search / memory_get 深读。
@@ -28,7 +28,7 @@ $index"
 # 9500 字符内自截（留余量给官方计法差异），截断标记一行告知 Agent 不完整
 if [ "${#out}" -gt 9500 ]; then
   out="${out:0:9500}
-…（索引超长已截断；完整目录用 memory_search / lingtai index 查看）"
+…（索引超长已截断；完整目录用 memory_search / lingtai memory view 查看）"
 fi
 printf '%s\n' "$out"
 exit 0

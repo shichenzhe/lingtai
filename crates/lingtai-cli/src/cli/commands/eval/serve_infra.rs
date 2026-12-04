@@ -1,0 +1,123 @@
+//! 临时 serve 编排（TOML 构造、随机端口、子进程就绪等待/关闭、
+//! 日志尾取、测试用浅层后端）。
+
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use lingtai_mcp::RestBackend;
+
+/// 空闲端口取号（bind :0 → 取号 → 释放；racy 窗口对单进程评测可接受）。
+pub(super) fn free_port() -> Result<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
+}
+
+/// TOML 字符串字面量转义（路径含反斜杠/引号时保形）。
+fn toml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// 临时 serve 配置（缺省 sqlite 态；`--embedding-*` 成对给出时注入
+/// `[llm.embedding]`——dims 缺省 1024（bge-m3 口径）；dream 无 chat
+/// 天然不跑，备份/调度间隔放大到不干扰评测）。**调优逃生舱**：环境变量
+/// `LINGTAI_EVAL_EXTRA_TOML` 非空时原样追加进临时配置（如注入改写过的
+/// `[search]` 加权段做开/关 A/B——CLI flag 面按 plan 冻结，配置实验走
+/// env；坏 TOML 由 serve 启动失败暴露，就绪超时错误带日志尾部）。
+/// recency 段的 A/B 需配 `--adopt N`（gold 采纳注入访问历史）方有差异
+/// 可读。
+///
+/// **PG 形态（`--pg-dsn`，2026-11-25）**：`pg_dsn` 给出时 storage 段换
+/// postgres（dsn 原样透传、`max_pool = 2`——M20 起守卫连接恒占 1 条，
+/// 业务可用 = max_pool − 1 = 1，评测串行打分足够；`bm25_backend` 不写 =
+/// 缺省 pg_search 主路径——逃生舱臂可经 `LINGTAI_EVAL_EXTRA_TOML` 注入
+/// `[storage.postgres]` 覆盖？**否**——TOML 后写覆盖表级键，但 dsn 是
+/// 本函数先写，extra 的同表键会整表替换导致 dsn 丢失——故 extra 里不
+/// 要放 `[storage.postgres]` 段，逃生舱臂暂不经 extra 配置）。data_dir
+/// 仍写（postgres 后端不消费，仅供 serve 内部日志/快照路径落临时态）。
+pub(super) fn serve_toml(
+    data_dir: &std::path::Path,
+    port: u16,
+    embedding: Option<(&str, &str)>,
+    pg_dsn: Option<&str>,
+) -> String {
+    let storage = match pg_dsn {
+        None => format!(
+            "[storage]\nbackend = \"sqlite\"\ndata_dir = {}\n",
+            toml_str(&data_dir.display().to_string())
+        ),
+        Some(dsn) => format!(
+            "[storage]\nbackend = \"postgres\"\ndata_dir = {}\n\n\
+             [storage.postgres]\ndsn = {}\nmax_pool = 2\n",
+            toml_str(&data_dir.display().to_string()),
+            toml_str(dsn)
+        ),
+    };
+    let mut s = format!(
+        "[server]\nbind = \"127.0.0.1:{port}\"\n\n{storage}\n\
+         [backup]\nstrategy = \"snapshot\"\ninterval_secs = 86400\nkeep = 2\n"
+    );
+    // EXTRA 里的 [llm.embedding] 段全量接管时参数段让位（GAP-9 二轮修）：
+    // 文本拼接下重复表头是 TOML 非法（duplicate key），而 EXTRA 面可携带
+    // dims/query_prefix 等参数面没有的键——两源并给时以 EXTRA 为准。
+    let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
+    let extra_owns_embedding = extra.contains("[llm.embedding]");
+    if let Some((url, model)) = embedding {
+        if !extra_owns_embedding {
+            s.push_str(&format!(
+                "\n[llm.embedding]\nbase_url = {}\nmodel = {}\n",
+                toml_str(url),
+                toml_str(model)
+            ));
+        }
+    }
+    if !extra.trim().is_empty() {
+        s.push_str(&format!("\n{extra}\n"));
+    }
+    s
+}
+
+/// 优雅关停子进程：SIGTERM → 限时等待（serve 优雅退出码 0）；超时兜底
+/// SIGKILL + reap（`kill_on_drop` 已设，panic/早退路径同样零残留）。
+pub(super) async fn shutdown_child(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    if tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// serve.log 尾部（失败诊断用）。
+pub(super) fn log_tail(path: &std::path::Path) -> String {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(8);
+    lines[start..].join("\n")
+}
+
+/// 就绪探测：`/api/index` 200（60s 上限）。
+pub(super) async fn wait_ready(backend: &RestBackend) -> Result<()> {
+    for _ in 0..120 {
+        if backend.index_view(None, 1).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    bail!("临时 serve 60s 内未就绪")
+}
+
+// ---- 评测本体（serve 已就绪） ----
+
+/// RestBackend 的浅拷贝（spawn 任务需 'static；base/token 均廉价克隆）。
+pub(super) fn shallow_backend(b: &RestBackend) -> RestBackend {
+    RestBackend {
+        base: b.base.clone(),
+        auth_token: b.auth_token.clone(),
+    }
+}

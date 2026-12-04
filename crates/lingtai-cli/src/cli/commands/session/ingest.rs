@@ -1,11 +1,11 @@
-//! ingest 子命令（R-M59-1 前身 `import`；spec §6，多 Agent 采集）：Agent
+//! session ingest 子命令（spec §6，多 Agent 采集）：Agent
 //! session 历史导入一等命令。CLI 是远程消费方——REST 调 serve 的
 //! `POST /api/capture`
 //! （kind=transcript，payload 带 `at` 时间保真），绝不直连 Store（铁则同
 //! embed/watch）。幂等可重放：同键 (owner, machine, session_id) DELETE+
 //! INSERT，内容一致判 exact 无版本污染（重复导入安全，不做前置去重查询）。
 //!
-//! 服务端定位与凭证同 embed/gen 链：`resolve_client`
+//! 服务端定位与凭证同 embed/generate 链：`resolve_client`
 //! （`LINGTAI_URL` / `LINGTAI_TOKEN` env > `~/.lingtai/config.toml` > 默认/
 //! 不发送）。`--dry-run` 走完整解析与脱敏（计数可见）但零请求。
 
@@ -21,6 +21,7 @@ use lingtai_ingest::extract::{
     IngestSegment, IngestStats, Redactor, machine_name, segment_session,
 };
 
+use crate::cli::args::IngestArgs;
 use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::{resolve_client, resolve_vision};
 
@@ -64,7 +65,7 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
     }
 }
 
-/// M82：ingest docs 图片描述注入（`run_import_with` 参数形态）。
+/// M82：session ingest docs 图片描述注入（`run_import_with` 参数形态）。
 /// `cfg` = `[llm.vision]`；`cache_dir` None → 缺省 `~/.lingtai/imgcache`
 /// （R-M82-4：原图 sha256 键，跨轮去重）。独立参数而非函数内读配置：
 /// 测试注入 mock 端点 + tempdir 缓存（防真实家目录串扰），execute 侧
@@ -75,21 +76,22 @@ pub(crate) struct VisionCtx<'a> {
 }
 
 /// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
-pub fn execute(
-    agent: String,
-    path: Option<PathBuf>,
-    since: Option<String>,
-    limit: Option<usize>,
-    dry_run: bool,
-    settings_path: Option<&Path>,
-) -> Result<()> {
+pub fn execute(args: IngestArgs) -> Result<()> {
+    let IngestArgs {
+        agent,
+        path,
+        since,
+        limit,
+        dry_run,
+        config,
+    } = args;
     let ad = registry(&agent)?;
-    let client = resolve_client(settings_path)?;
+    let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
     // M82：[llm.vision]（文件不存在/无段 → None = 不做图片识别，零漂移）
-    let vision = resolve_vision(settings_path)?;
+    let vision = resolve_vision(config.as_deref())?;
     let rt = tokio::runtime::Runtime::new()?;
     let rep = rt.block_on(run_import_with(
         ad,

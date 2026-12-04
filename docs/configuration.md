@@ -276,7 +276,7 @@ Raw-session retention policy — **on by default** (30 days; industry anchor: Cl
 - Expiry is a **tombstone, not a delete**: `content` is blanked and `purged_at` stamped, while the row and its metadata stay (id/machine/project/session_id/agent/at/owner) — `lt:t:` row-id pointers resolve to a `purged` placeholder (200), never a broken 404.
 - Two exemptions keep rows alive: **referenced** (an active memory's `sources` carries an `lt:t:` pointer naming the row id — content-addressed second-generation pointers degrade to the changed→purged path instead, equally unbroken) and **not-yet-encoded** (row id beyond the owner's dream watermark `enc:o:<owner>`, or no watermark at all).
 - The scheduler runs only on scheduler-holding roles, batches ≤500 rows per tick (oldest first), and appends one `transcripts.purged` event per productive round.
-- Before the first cleanup it warns with the pending count (legacy-library visibility; `lingtai export` / per-user export is the escape hatch for content you need to keep).
+- Before the first cleanup it warns with the pending count (legacy-library visibility; `lingtai memory export` / per-user export is the escape hatch for content you need to keep).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -332,7 +332,7 @@ One key (M95, spec §3.3). The whole section is optional — absent = the defaul
 
 Posture notes:
 
-- The supply face reuses the M92 renderer single source (`render_skill_md`) — every served SKILL.md is byte-identical to `gen --target skill-md` output and the `skill_read` tool; there is no second content path.
+- The supply face reuses the M92 renderer single source (`render_skill_md`) — every served SKILL.md is byte-identical to `generate --target skill-md` output and the `skill_read` tool; there is no second content path.
 - Limits are fixed constants, not config keys: the supply caps at the **newest 100** skills (the client per-server limit; `modified_at` descending) and skips a rendered SKILL.md over **100KB** — both warn in the logs when they bite.
 - Identity clamping matches the tool face: a non-super-admin session sees only its own `personal:<sub>` skills (absent scope filled, an explicit out-of-bounds scope rejected); super admin / no-auth see the whole library (the `skill_list` semantics).
 - `config.example.toml` carries this key with its default value (`skills_supply = true`).
@@ -350,7 +350,7 @@ Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables 
 | `client.watch_scope` | `personal:default` | The scope `lingtai watch` syncs |
 | `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's memory_add carries no scope it lands on `personal:<default_user>` — keep aligned with the upstream serve `[dream] default_user` |
 | `client.shared_cache_dir` | empty = default path | The shared-cache root directory for `lingtai pull` (empty = `~/.lingtai/shared-cache`; **when non-empty, watch overlay refresh is enabled**) |
-| `llm.vision.*` (`base_url/model/api_key/enable_thinking`) | section absent = no image recognition | The **client-side** `[llm.vision]` face — consumed only by `lingtai ingest docs` (local markdown image description before the push; same placeholder-line format and preprocessing as the serve face, see §5). Cache lands at `~/.lingtai/imgcache/`, keyed by the original image's sha256 (the directory is not configurable) |
+| `llm.vision.*` (`base_url/model/api_key/enable_thinking`) | section absent = no image recognition | The **client-side** `[llm.vision]` face — consumed only by `lingtai session ingest docs` (local markdown image description before the push; same placeholder-line format and preprocessing as the serve face, see §5). Cache lands at `~/.lingtai/imgcache/`, keyed by the original image's sha256 (the directory is not configurable) |
 
 Client-vision editing notes: **`lingtai config set` has no channel for this key — hand-edit the TOML** (set covers only the seven `[client]` keys above; `config init`'s skeleton output stays byte-identical, the section serializes only when present). No env override for this section.
 

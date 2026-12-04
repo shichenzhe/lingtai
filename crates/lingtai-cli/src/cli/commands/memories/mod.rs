@@ -1,9 +1,13 @@
-//! save / search / get：经 `RestBackend` 走 serve 的 REST API
-//! （URL 只在 lingtai-mcp 的 rest.rs 拼接）。各命令自建 tokio Runtime。
+//! memory 命令组：add / search / get / view 经 `RestBackend` 走 serve 的
+//! REST API（URL 只在 lingtai-mcp 的 rest.rs 拼接）。各命令自建 tokio
+//! Runtime。import（他牌记忆导入）与 export（直连数据目录）同组。
 
+pub mod add;
+pub mod export;
 pub mod get;
-pub mod save;
+pub mod import_mem;
 pub mod search;
+pub mod view;
 
 use std::path::Path;
 

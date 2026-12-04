@@ -1,26 +1,26 @@
 //! search 子命令：默认 `format_table` 表格输出（**含 id 列**，可 grep ULID——
 //! 验收脚本契约）；`--csv` / `--json`（同时给出时 --json 优先）。
 
-use std::path::Path;
-
 use anyhow::Result;
 use lingtai_mcp::MemoryDto;
 
+use crate::cli::args::SearchArgs;
 use crate::output::formatter::{format_csv, format_json, format_table};
 
 use super::backend;
 
-pub fn execute(
-    q: String,
-    r#type: Option<String>,
-    scope: Option<String>,
-    limit: usize,
-    csv: bool,
-    json: bool,
-    settings_path: Option<&Path>,
-) -> Result<()> {
+pub fn execute(args: SearchArgs) -> Result<()> {
+    let SearchArgs {
+        q,
+        r#type,
+        scope,
+        limit,
+        csv,
+        json,
+        config,
+    } = args;
     let rt = tokio::runtime::Runtime::new()?;
-    let hits = rt.block_on(backend(settings_path)?.search_with_limit(
+    let hits = rt.block_on(backend(config.as_deref())?.search_with_limit(
         &q,
         r#type.as_deref(),
         scope.as_deref(),

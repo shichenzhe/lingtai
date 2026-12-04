@@ -82,7 +82,7 @@ server_url = "http://127.0.0.1:8420"
 auth_token = "你的 token"
 # default_user 缺省即 "default"——两端一致即可，单机形态直接省略
 
-# CLI `lingtai ingest docs --path` 的本地图片识别（M82）。
+# CLI `lingtai session ingest docs --path` 的本地图片识别（M82）。
 # ⚠️ `lingtai config set` 尚无此键通道——须手编本文件。
 # 描述缓存自动落 ~/.lingtai/imgcache/（按图片指纹命中，无需配置）。
 [llm.vision]

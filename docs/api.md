@@ -15,7 +15,7 @@ English | [简体中文](api.zh-CN.md)
 | REST | `http://<host>:8420/api/...` | 61 route entries / 74 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, events, governance, users, webhooks, auth/OAuth, prospective due/ack |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face (M95) | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
 | Web UI | `http://<host>:8420/` | 29 routes | zero-JS browser console: review, stats, admin faces |
-| CLI | `lingtai <subcommand>` | 19 subcommands (+3 `config` subcommands) | operator and client-side entry points |
+| CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
 ## 1. REST (61 route entries / 74 method handlers)
 
@@ -89,7 +89,7 @@ Conventions that hold across the whole `/api` surface:
 - predicate = `fired_at IS NOT NULL AND fired_at > now − window AND trigger_at IS NOT NULL` (the ack's double-null naturally drops rows out), ordered `fired_at ASC` (oldest first — a todo-queue reading); response = a bare `MemoryDto` array (same schema as the list face);
 - `window_secs` default 86400 (24h), saturating-clamped at 1e11 (chrono domain safety); `scope` takes the M11 trailing-star syntax (empty/whitespace → 400, the R-FU-2 strict form);
 - gate follows `GET /api/memories`: with `scope=` the reader role is judged per star-stripped segment base; the **row-level visibility view stacks unconditionally whenever present** (the ACL exact-row grant never widens subtree visibility via a prefix query — same orthogonal-layer form as the list/search faces); `now` is the server wall clock;
-- catalog cap = 200 rows oldest-first (the `DUE_CATALOG_LIMIT` single source shared with the MCP face); the LIMIT truncates before the row filter (a pathological pile of invisible rows can starve visible ones — recorded boundary); the per-row rendering (`lingtai-<id>：<body first line>（due <trigger_at>）`) is single-sourced in the MCP crate's `render_due_catalog`, consumed by `lingtai index --due`.
+- catalog cap = 200 rows oldest-first (the `DUE_CATALOG_LIMIT` single source shared with the MCP face); the LIMIT truncates before the row filter (a pathological pile of invisible rows can starve visible ones — recorded boundary); the per-row rendering (`lingtai-<id>：<body first line>（due <trigger_at>）`) is single-sourced in the MCP crate's `render_due_catalog`, consumed by `lingtai due`.
 
 **Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`).
 
@@ -457,7 +457,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `memory_deprecate` | `(id, reason)` | gated deprecation proposal |
 | `memory_feedback` | `(memory_id, signal, query?)` | retrieval-feedback signal |
 | `skill_list` | `(limit?, scope?)` | skill catalog projected from active procedural memories |
-| `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `gen --target skill-md` output |
+| `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `generate --target skill-md` output |
 | `reminder_ack` | `(id)` | due-reminder consumption ack (M96) — clears the trigger, keeps the row; idempotent `{acked: n}` |
 
 Tool semantics:
@@ -471,8 +471,8 @@ Tool semantics:
 - `source_view(id)` — aggregated traceback: the `lt:t:` pointer to the T0 raw transcript + the memory pointer family's five prefixes resolved back by id — status ∈ exact / changed (+note) / missing; no hit → null. A purged pointer resolves to `status=purged` with an explanatory note (§1.4).
 - `memory_edit(id, body?/title?/tags?/confidence?)` — gated edit proposal: at least one content field required, omitted fields keep the target's current values; returns the created proposal row (status=pending, `sources` carrying `lt:edit:<target id>`).
 - `memory_deprecate(id, reason)` — gated deprecation proposal: `reason` required — it becomes the proposal text a human reads; on approval the target moves to conflict (excluded from search but traceable); the proposal row links back via `lt:deprecate:<target id>`.
-- `skill_list(limit?, scope?)` — the M92 in-store skill channel's catalog face: active procedural memories projected as skills (the same content source `lingtai gen --target skill-md` writes — edits take effect immediately, no re-run). Returns the envelope `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`; name+description are the agentskills.io routing pair. `limit` defaults to 50, clamped to [1,200] (the gen LIST_LIMIT contract); the scope clamp follows memory_search (non-super-admin forced to own personal scope).
-- `skill_read(name)` — the same channel's read face: accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id; returns `{name, description, content}` with `content` byte-identical to the gen-written SKILL.md (renderer single-sourced in lingtai-mcp). null when the id is not an active procedural memory (pending/archived/conflict, TTL-expired, or unknown — not distinguishable, no existence leak); a cross-owner row under a non-super-admin session → `invalid_params`.
+- `skill_list(limit?, scope?)` — the M92 in-store skill channel's catalog face: active procedural memories projected as skills (the same content source `lingtai generate --target skill-md` writes — edits take effect immediately, no re-run). Returns the envelope `{skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}`; name+description are the agentskills.io routing pair. `limit` defaults to 50, clamped to [1,200] (the generate LIST_LIMIT contract); the scope clamp follows memory_search (non-super-admin forced to own personal scope).
+- `skill_read(name)` — the same channel's read face: accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id; returns `{name, description, content}` with `content` byte-identical to the generate-written SKILL.md (renderer single-sourced in lingtai-mcp). null when the id is not an active procedural memory (pending/archived/conflict, TTL-expired, or unknown — not distinguishable, no existence leak); a cross-owner row under a non-super-admin session → `invalid_params`.
 - `memory_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the session_capture-style minimal reply.
 - `reminder_ack(id)` (M96) — the due-reminder consumption ack, the eleventh tool (the M92 skill pair precedent for adding tools): the same store primitive as `POST /api/memories/{id}/ack` — `trigger_at`/`fired_at` both nulled, the row kept as an ordinary searchable memory, a `memory.ack` event landed (actor = the session identity — a non-super-admin session records its username, no-identity records `"agent"`; the fire side's actor stays the constant `"prospective"`). Input `{id}` = the memory id from memory_search / due listings; response `{acked: n}` with n=0 idempotent on re-ack. Gate: row-level identity clamp + operator gate (the memory_edit/memory_deprecate family — a non-super-admin's own-library rows work, another's library → `invalid_params`); unknown id → `invalid_params` (the memory_deprecate gauge — idempotence holds only for existing rows). The direct face goes through the core facade; the rest face relays the REST route (the serve side judges by token, the feedback-relay division of labor).
 
@@ -482,7 +482,7 @@ Tool semantics:
 
 Beyond the eleven tools, the server can advertise the MCP Skills extension: the four methods `skills/list` / `skills/get` / `resources/list` / `resources/read`, gated by `[mcp] skills_supply` (default true; `false` = the tools-only M94 posture — the capability advertisement drops skills / resources / list_changed / subscribe wholesale, zero drift; key in [configuration.md](configuration.md) §14). Both protocol generations serve the face (the legacy session path identical); stdio and http dual transports included — `lingtai local` shares the same `MemServer`.
 
-- **Projection**: every active procedural memory (TTL-expired excluded — the `skill_row_expired` gauge shared with `skill_read`) is projected as one skill. The URI form is `skill://lingtai-<id>/SKILL.md`; the frontmatter `name`/`description` pair is the same source as the `skill_list` tool. Every served SKILL.md byte comes from the `render_skill_md` single source — byte-identical to `gen --target skill-md` output and `skill_read` (the third consumption channel; no second content path exists).
+- **Projection**: every active procedural memory (TTL-expired excluded — the `skill_row_expired` gauge shared with `skill_read`) is projected as one skill. The URI form is `skill://lingtai-<id>/SKILL.md`; the frontmatter `name`/`description` pair is the same source as the `skill_list` tool. Every served SKILL.md byte comes from the `render_skill_md` single source — byte-identical to `generate --target skill-md` output and `skill_read` (the third consumption channel; no second content path exists).
 - **Identity clamping** (the `supply_scope` single point — `skill_list` semantics, spec §3.2): a non-super-admin session is clamped to its own `personal:<sub>` (absent scope filled, an explicit out-of-bounds scope rejected `invalid_params` — never silently rewritten); super admin / no-auth see the whole library.
 - **Limits** (fixed constants, not config keys): the supply caps at the **newest 100** skills (`modified_at` descending — the client per-server limit; clamping warns in the logs) and skips a rendered SKILL.md over **100KB** (warn + skip, never an error).
 - **Method semantics**: `skills/list` answers one Skill entry per memory (frontmatter + the SKILL.md bytes as `resources[0]` with a sha256 `digest`); `skills/get` answers a single entry; `resources/list` mirrors the list one Resource row per skill (name / headline description / mime `text/markdown` / byte size); `resources/read` answers the SKILL.md bytes (`mimeType: text/markdown`).
@@ -542,7 +542,7 @@ The current inventory (names are the wire literals):
 | `memory_deprecate` | gated deprecation proposal | `id, reason` |
 | `memory_feedback` | retrieval-feedback signal | `memory_id, signal, query?` |
 | `skill_list` | skill catalog projected from active procedural memories | `limit?, scope?` |
-| `skill_read` | read a skill's SKILL.md (byte-identical to gen output) | `name` |
+| `skill_read` | read a skill's SKILL.md (byte-identical to generate output) | `name` |
 | `reminder_ack` | due-reminder consumption ack (idempotent) | `id` |
 
 **The add-a-tool checklist** — all four steps, every time a tool is added:
@@ -579,50 +579,54 @@ POST action routes (17): `edit` / `status` / `rollback` (per-memory), `acl-set` 
 - with auth off entirely, `/login` is not mounted at all; the `?token=` cookie-exchange flow is unchanged;
 - the top navigation of the admin entry points is visible to super admins only (with no auth, the trusted state is on the same screen).
 
-## 5. CLI (19 top-level subcommands + 3 config subcommands)
+## 5. CLI (16 top-level subcommands + 3 config subcommands)
 
-Binary `lingtai` (`crates/lingtai-cli`). Global options: `-l/--log-level <error|warn|info|debug|trace>` (default warn — logs go to stderr, stdout is the data channel) and `--config <PATH>` (client config path override; `serve`/`local` additionally carry a same-named `--config` with different semantics — serve's is the server-side TOML, local's is the gateway client config; the subcommand governs).
+Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped (batch 13): memory-domain verbs group under `memory`, session-ledger ingestion under `session`; renames keep no aliases. Global option: `-l/--log-level <error|warn|info|debug|trace>` (default warn — logs go to stderr, stdout is the data channel). `--config <PATH>` is no longer global — each config-reading subcommand carries it as its own flag (client config path override; absent → `~/.lingtai/config.toml`); `serve`/`local` keep a same-named `--config` with different semantics (serve's is the server-side TOML, local's is the gateway client config), while `install`/`uninstall`/`memory export`/`eval` read no client config and carry no such flag.
 
 | Subcommand | Duty / key flags |
 |---|---|
 | `serve` | starts the REST / MCP(http) / Web UI server (`--config` is the server-side TOML; defaults bind `0.0.0.0:8420`, `./data`) |
 | `local` | per-machine stdio MCP gateway + `/mcp` http reverse proxy (default `127.0.0.1:8421`), forwarding uniformly to serve |
-| `save <TEXT>` | writes a memory (always pending review; `--type` / `--title` / `--scope` / `--tags`; on success prints the ULID on the last line) |
-| `search <QUERY>` | retrieval (`--type` / `--scope` / `--limit` default 20 / `--csv` / `--json`; default table output includes the id column) |
-| `get <ID>` | reads one memory by ULID, prints JSON; a miss exits with code 1 |
-| `index` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200); M92 adds `--skills` — the skill catalog face, one `lingtai-<id>：description` line per active procedural memory (hooks session-start injection source); M96 adds `--due` — the due-catalog face, one `lingtai-<id>：<body first line>（due <trigger_at>）` line per fired-not-acked reminder (`--due-window-secs` default 86400; raw output, empty result prints nothing — the hook's zero-noise contract) |
-| `export` | Markdown escape hatch: direct data-directory export, bypassing REST (sqlite only — the PG escape hatch is pg_dump; `--with-transcripts`, `--owner <u>` — see the export paragraph below) |
-| `gen` | generated artifacts: `--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` required; `--out` overrides the per-target default path; `--project` / `--machine` / `--agent` injection routing — details in the gen paragraph below |
-| `config` | client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted) |
-| `doctor` | connectivity self-check: REST `/api/index` + MCP `/mcp` initialize handshake; any failure exits with code 1 |
-| `embed` | vector backfill (calls `POST /api/admin/embed-backfill` over REST, the server holds the embedder; idempotent; `--batch` default 32) |
-| `ingest <AGENT>` | agent session history import (`--path` / `--since` / `--limit` / `--dry-run`; idempotent and replayable, goes through `POST /api/capture`; support matrix in [docs/integrations.md](integrations.md) §3). Renamed from `import` — update existing scripts/hooks (`lingtai import <agent>` now hits the third-party-memory import below and rejects a positional argument) |
-| `import` | third-party memory/rules import (the reverse direction of `gen`): five formats + `auto` per-file sniffing; lands direct-active over `POST /api/memories/upsert-by-source` — the source-key discipline and six flags in the import paragraph below; format details in [docs/integrations.md](integrations.md) §5 |
-| `pull` | pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
-| `watch` | cross-machine bidirectional sync of the auto memory directory (`--dir` / `--debounce-ms` default 2000 / `--pull-secs` default 30; on startup pull first, then push) |
-| `eval` | retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; `--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval` — public-benchmark pointers and the full flag set in [docs/testing.md](testing.md) §1.1) |
 | `login` | LDAP credential exchange — see the login paragraph below |
+| `config` | client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted); `--config <PATH>` sits at the group level |
+| `doctor` | connectivity self-check: REST `/api/index` + MCP `/mcp` initialize handshake; any failure exits with code 1 |
 | `install <TARGET>` | one-shot client wiring for five targets — see the install paragraph below; idempotent; landing points in [docs/integrations.md](integrations.md) §4.6 |
 | `uninstall <TARGET>` | symmetric teardown — removes exactly what `install` wrote (user's other configuration untouched; nothing installed = idempotent no-op) |
+| `memory` | memory-domain noun group — leaves in the rows below: `add` / `search` / `get` / `view` / `import` / `export` |
+| `memory add <TEXT>` | writes a memory (always pending review; `--type` / `--title` / `--scope` / `--tags`; on success prints the ULID on the last line) |
+| `memory search <QUERY>` | retrieval (`--type` / `--scope` / `--limit` default 20 / `--csv` / `--json`; default table output includes the id column) |
+| `memory get <ID>` | reads one memory by ULID, prints JSON; a miss exits with code 1 |
+| `memory view` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200; the retired `index` command's main path) |
+| `memory import` | third-party memory/rules import (the reverse direction of `generate`): five formats + `auto` per-file sniffing; lands direct-active over `POST /api/memories/upsert-by-source` — the source-key discipline and six flags in the import paragraph below; format details in [docs/integrations.md](integrations.md) §5 |
+| `memory export` | Markdown escape hatch: direct data-directory export, bypassing REST (sqlite only — the PG escape hatch is pg_dump; `--with-transcripts`, `--owner <u>` — see the export paragraph below) |
+| `session` | session-ledger noun group — the single leaf `ingest` in the row below |
+| `session ingest <AGENT>` | agent session history import (`--path` / `--since` / `--limit` / `--dry-run`; idempotent and replayable, goes through `POST /api/capture`; support matrix in [docs/integrations.md](integrations.md) §3). Rename history, no aliases kept: `import` → `ingest` (M59) → `session ingest` (batch 13) — the old top-level spellings no longer parse, update existing scripts/hooks |
+| `embed` | vector backfill (calls `POST /api/admin/embed-backfill` over REST, the server holds the embedder; idempotent; `--batch` default 32) |
+| `skills` | the skill catalog face (M92; split out of the retired `index` as its own command): one `lingtai-<id>：description` line per active procedural memory (`--scope` / `--max-lines` default 200, clamped 1..200; hooks session-start injection source, same source as the `skill_list` tool) |
+| `due` | the due-catalog face (M96; split out of the retired `index` as its own command): one `lingtai-<id>：<body first line>（due <trigger_at>）` line per fired-not-yet-acked reminder (`--scope` / `--due-window-secs` default 86400; raw output, empty result prints nothing — the hook's zero-noise contract) |
+| `watch` | cross-machine bidirectional sync of the auto memory directory (`--dir` / `--debounce-ms` default 2000 / `--pull-secs` default 30; on startup pull first, then push) |
+| `pull` | pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
+| `generate` | generated artifacts: `--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` required; `--out` overrides the per-target default path; `--project` / `--machine` / `--agent` injection routing — details in the generate paragraph below |
+| `eval` | retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; `--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval` — public-benchmark pointers and the full flag set in [docs/testing.md](testing.md) §1.1) |
 
 `--type` takes five values: `episodic | semantic | procedural | feedback | user`. The three `config` subcommands are in the table row above. Client config lives at `~/.lingtai/config.toml` (`[client]` seven keys: server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user — key table in [docs/configuration.md](configuration.md)).
 
-**`lingtai export`** — `--with-transcripts` appends the T0 raw transcripts; `--owner <u>` filters to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint, the local twin of `GET /api/users/{u}/export`.
+**`lingtai memory export`** — `--with-transcripts` appends the T0 raw transcripts; `--owner <u>` filters to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint, the local twin of `GET /api/users/{u}/export`.
 
-**`lingtai gen`** — per-target default `--out` paths: agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`; target-specific semantics:
+**`lingtai generate`** — per-target default `--out` paths: agents-md `./AGENTS.md` / claude-md `./CLAUDE.md` / cursor-rules `./.cursor/rules/` / skill-md `./.claude/skills` / finetune-data `./finetune-data.jsonl`; target-specific semantics:
 
-- **claude-md** renders byte-identical to agents-md but writes with **marker-section merge** semantics — gen converges exactly one `<!-- lingtai:memories -->` section in `CLAUDE.md` (Claude Code natively loads it), user-authored content outside the section is preserved verbatim; agents-md keeps whole-file overwrite. Target semantics in [docs/architecture.md](architecture.md);
+- **claude-md** renders byte-identical to agents-md but writes with **marker-section merge** semantics — generate converges exactly one `<!-- lingtai:memories -->` section in `CLAUDE.md` (Claude Code natively loads it), user-authored content outside the section is preserved verbatim; agents-md keeps whole-file overwrite. Target semantics in [docs/architecture.md](architecture.md);
 - **finetune-data** — active memories → LLM-generated queries (`--per-memory`, default 2) + retrieval-mined hard negatives (`--negatives`, default 7; `--limit` caps memory count), FlagEmbedding JSONL; LLM config via `LINGTAI_FINETUNE_CHAT_TOML` (an `[llm.chat]` section) — training and acceptance loop in [docs/recipes/finetune-bge-m3.md](recipes/finetune-bge-m3.md);
 - **skill-md** — the full form and boundaries in the skill-md paragraph below.
 
-**`gen --target skill-md`** compiles **active procedural memories** into an agentskills.io-compatible skill tree — one directory per memory, `<out>/lingtai-<id>/SKILL.md` (semantic does not enter the skill surface: it is "what", not "how"):
+**`generate --target skill-md`** compiles **active procedural memories** into an agentskills.io-compatible skill tree — one directory per memory, `<out>/lingtai-<id>/SKILL.md` (semantic does not enter the skill surface: it is "what", not "how"):
 
-- SKILL.md frontmatter carries exactly the standard's two required keys — `name` = `lingtai-<id>` (the lowercase ULID natively satisfies the `[a-z0-9-]` legality domain), `description` = the headline (title if present, else the body's first line, whitespace-normalized) capped at 300 chars, YAML-quote-escaped against parsing breakage and prompt injection; the body appends the source footer along gen's entry convention;
+- SKILL.md frontmatter carries exactly the standard's two required keys — `name` = `lingtai-<id>` (the lowercase ULID natively satisfies the `[a-z0-9-]` legality domain), `description` = the headline (title if present, else the body's first line, whitespace-normalized) capped at 300 chars, YAML-quote-escaped against parsing breakage and prompt injection; the body appends the source footer along generate's entry convention;
 - default `--out` = `./.claude/skills` (the project-level Claude Code skills directory; user-level distribution is `--out ~/.claude/skills`); `--scope` omitted spans all scopes;
-- clean-then-build: stale `lingtai-` prefixed directories are removed before writing (orphan recycling — non-lingtai directories and `lingtai-*.md` files are untouched), so the tree is always a snapshot of the current active set; rerunning gen re-syncs memory changes/deletions; with 0 entries the ghosts are still cleaned and nothing is created;
-- known boundaries: with `--scope` omitted, personal memories land in the project directory (exposed once `.claude/skills` enters git — self-limit via `--scope`); pulls cap at LIST_LIMIT=200 (hit → stderr truncation warning); the tree is a snapshot, not a subscription (memory updates need a gen rerun); gen output is not redacted (same gauge as the other targets). Claude Code wiring example in [docs/integrations.md](integrations.md) §4.2.
+- clean-then-build: stale `lingtai-` prefixed directories are removed before writing (orphan recycling — non-lingtai directories and `lingtai-*.md` files are untouched), so the tree is always a snapshot of the current active set; rerunning generate re-syncs memory changes/deletions; with 0 entries the ghosts are still cleaned and nothing is created;
+- known boundaries: with `--scope` omitted, personal memories land in the project directory (exposed once `.claude/skills` enters git — self-limit via `--scope`); pulls cap at LIST_LIMIT=200 (hit → stderr truncation warning); the tree is a snapshot, not a subscription (memory updates need a generate rerun); generate output is not redacted (same gauge as the other targets). Claude Code wiring example in [docs/integrations.md](integrations.md) §4.2.
 
-**`lingtai import`** imports third-party memory/rules files — Cursor `.mdc` rules, Windsurf rules, `.clinerules`, free `CLAUDE.md`-style markdown, and lingtai's own `memory_md`/OKF entries and gen `AGENTS.md` output (round-trip). Six flags:
+**`lingtai memory import`** imports third-party memory/rules files — Cursor `.mdc` rules, Windsurf rules, `.clinerules`, free `CLAUDE.md`-style markdown, and lingtai's own `memory_md`/OKF entries and generate `AGENTS.md` output (round-trip). Six flags:
 
 - `--format auto|mirror|cursor-rules|windsurf|clinerules|agents-md` (default `auto` — per-file sniffing, so a mixed directory is legal);
 - `--path` (default `.`; a directory recursively collects `.md`/`.mdc`, a file imports alone);
@@ -634,7 +638,7 @@ Landing semantics — every entry lands **direct active** (watch-family machine-
 - the key is unique per entry: `#<n>` is the split index inside the file (whole-file entries `#0`); `rel` is the path relative to the `--path` root with `/` separators, so idempotence is premised on re-running from the same root — a rerun with identical bodies counts every entry `unchanged` and sends zero requests;
 - title/body/tags pass the ten-rule credential Redactor (third-party files may carry secrets);
 - metadata caveat: with the body unchanged the upsert is a no-op — editing only title/tags/scope/type on an already-imported entry requires retiring the old entries first (source-prefix bulk deprecation) and re-importing;
-- the five formats, `##` splitting, and the gen/pull bidirectional closed loop are in [docs/integrations.md](integrations.md) §5.
+- the five formats, `##` splitting, and the generate/pull bidirectional closed loop are in [docs/integrations.md](integrations.md) §5.
 
 **`lingtai login`** — prompts for username (visible) + password (hidden read, or the `LINGTAI_PASSWORD` env for CI — never argv) → `POST /api/auth/login` → the issued token lands in `[client] auth_token` (reusing the `config set` write path; a missing config file starts from the skeleton — no `config init` needed on a fresh machine):
 

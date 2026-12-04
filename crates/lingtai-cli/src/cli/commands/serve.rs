@@ -1,17 +1,18 @@
-//! serve 子命令（服务端侧；export 已分家至 [`super::export`]，
+//! serve 子命令（服务端侧；memory export 已分家至 [`super::memories::export`]，
 //! 客户端配置见 [`crate::config::settings`]）。
 //!
 //! - serve：读服务端 TOML（`[server]/[storage]/[backup]`，与 lingtai-server 一致）
 //!   → `lingtai_server::run`；本命令自建 tokio Runtime（main 是同步的）。
 
-use std::path::Path;
-
 use anyhow::{Context, Result};
 
+use crate::cli::args::ServeArgs;
+
 /// serve 子命令：读 TOML（缺省用 `ServeConfig::default`）→ `lingtai_server::run`。
-/// 注意此处 `config` 是**服务端**配置，与顶层客户端 `--config` 语义不同（见 args.rs）。
-pub fn serve_cmd(config: Option<&Path>) -> Result<()> {
-    let cfg = match config {
+/// 注意此处 `--config` 是**服务端**配置，与客户端配置旗标语义不同（见 args.rs）。
+pub fn serve_cmd(args: ServeArgs) -> Result<()> {
+    let ServeArgs { config } = args;
+    let cfg = match config.as_deref() {
         Some(p) => {
             let raw =
                 std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;

@@ -176,7 +176,7 @@ Deployments that want the tighter posture (serve exposed where every legitimate 
 
 ### 6.1 export — the Markdown escape hatch
 
-`lingtai export` exports the memory tier by scope/status. `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut. `--owner <u>` filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization. UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with the CLI).
+`lingtai memory export` exports the memory tier by scope/status. `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut. `--owner <u>` filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization. UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with the CLI).
 
 ### 6.2 Residue cleanup
 
@@ -184,7 +184,7 @@ The `cleanup-tmp.sh` residue-cleanup tool was deleted along with the archive on 
 
 ### 6.3 Per-user GDPR / offboarding runbook
 
-The per-user face is `GET /api/users/{u}/export` (super admin or the user themselves; jsonl|md) + `POST /api/users/{u}/purge` (super admin only; body `{"scope":"memories"|"full"}`, default memories); the CLI `lingtai export --owner <u>` is the local sqlite direct-read twin of the export. Recommended order:
+The per-user face is `GET /api/users/{u}/export` (super admin or the user themselves; jsonl|md) + `POST /api/users/{u}/purge` (super admin only; body `{"scope":"memories"|"full"}`, default memories); the CLI `lingtai memory export --owner <u>` is the local sqlite direct-read twin of the export. Recommended order:
 
 1. **Export first** (Art.20 portability, an export filed before any deletion): `?format=jsonl` is the machine-readable full-field form, `md` the human-readable one; the bundle covers all statuses — pending/conflict/archived included.
 2. **Purge**: `memories` tier = the `personal:<u>` subtree (memories + version chain + vectors + touching edges + personal entity graph); `full` adds transcripts (owner=u) + handoffs (from/to). Shared project/team assets survive by design; the events audit stream is anonymized, never deleted. Idempotent — a re-run answers all-zero counts plus one more tombstone.
@@ -246,7 +246,7 @@ Reverse-proxy note: `issuer` is derived from the request **Host** header — the
 
 The raw-session layer auto-expires **on by default** (`[transcripts] retention_days = 30`; industry-aligned — Claude Code local `cleanupPeriodDays` 30 / cloud 30). Operations notes:
 
-1. **Content that must outlive retention** belongs in `lingtai export` / per-user export (the escape hatch) — expired rows keep metadata and pointer-chain placeholders but lose content irrecoverably.
+1. **Content that must outlive retention** belongs in `lingtai memory export` / per-user export (the escape hatch) — expired rows keep metadata and pointer-chain placeholders but lose content irrecoverably.
 2. The first scheduler round logs a `warn` with the pending count before cleaning (legacy-library visibility — read it before assuming data loss).
 3. Both exemptions are automatic (active `lt:t:` references, dream-unencoded rows), no operator action needed.
 4. To restore the old keep-forever behavior set `retention_days = 0` (the scheduler is not spawned at all).
@@ -258,7 +258,7 @@ The raw-session layer auto-expires **on by default** (`[transcripts] retention_d
 **Pending manual acceptance** (requires real environments; this list is the authoritative complete surface — the README acceptance quick-view links here):
 
 - Two-machine watch sync;
-- Claude Code full chain (SessionEnd→transcripts→dream→review→gen + the three PreCompact items);
+- Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items);
 - Real PG server deployment (including one of the three pg_search forms + a pg_dump backup/restore drill — the restore target database must have pg_search + preload);
 - Cluster compose live smoke (`environments/cluster/`: stack up → `lingtai doctor` through the nginx entry; both api containers' logs show zero scheduler lines; the worker log shows the guard lock line plus `role=worker`; killing one api container leaves the other still serving);
 - Multi-user three-role walkthrough;

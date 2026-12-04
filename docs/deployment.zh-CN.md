@@ -176,7 +176,7 @@ M94 升级 rmcp 3.12 起，streamable-http MCP 入口缺省校验请求 **Host**
 
 ### 6.1 export——Markdown 逃生舱
 
-`lingtai export` 按 scope/status 导出记忆层。`--with-transcripts` 选择追加 T0 原文：`--transcript-max-chars` 缺省 24000（沿 dream 24k 惯例），0 表示不截断；截断行标 `truncated`/`chars_total`，不静默截断。`--owner <u>` 把导出过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO；本地直读的授权就是文件系统权限。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条语义与 CLI 同源复用）。
+`lingtai memory export` 按 scope/status 导出记忆层。`--with-transcripts` 选择追加 T0 原文：`--transcript-max-chars` 缺省 24000（沿 dream 24k 惯例），0 表示不截断；截断行标 `truncated`/`chars_total`，不静默截断。`--owner <u>` 把导出过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO；本地直读的授权就是文件系统权限。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条语义与 CLI 同源复用）。
 
 ### 6.2 残留清理
 
@@ -184,7 +184,7 @@ M94 升级 rmcp 3.12 起，streamable-http MCP 入口缺省校验请求 **Host**
 
 ### 6.3 per-user GDPR / 离职 runbook
 
-per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POST /api/users/{u}/purge`（仅超管；body `{"scope":"memories"|"full"}`，缺省 memories）；CLI `lingtai export --owner <u>` 是导出的 sqlite 本地直读对齐面。建议顺序：
+per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POST /api/users/{u}/purge`（仅超管；body `{"scope":"memories"|"full"}`，缺省 memories）；CLI `lingtai memory export --owner <u>` 是导出的 sqlite 本地直读对齐面。建议顺序：
 
 1. **先 export**（Art.20 可携带权——删除前先归档导出件）：`?format=jsonl` 机器可读全字段形态、`md` 人类可读形态；bundle 覆盖全 status——pending/conflict/archived 含。
 2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流匿名化、恒不删。幂等——重跑答全 0 计数 + 再落一条 tombstone。
@@ -245,7 +245,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 
 原始会话层自动过期**默认启用**（`[transcripts] retention_days = 30`；业界对齐——Claude Code 本地 `cleanupPeriodDays` 30/云端 30）。运维要点：
 
-1. **需要活得比保留期长的内容**走 `lingtai export`/per-user export（逃生舱）——过期行留元数据与指针链占位但内容不可恢复。
+1. **需要活得比保留期长的内容**走 `lingtai memory export`/per-user export（逃生舱）——过期行留元数据与指针链占位但内容不可恢复。
 2. 调度器首轮清理前会以 `warn` 打存量计数（旧库命运可见——先看日志再判断是否丢数据）。
 3. 两档豁免全自动（active `lt:t:` 引用、dream 未提炼行），无需运维介入。
 4. 要恢复旧的永续行为设 `retention_days = 0`（调度器完全不 spawn）。
@@ -257,7 +257,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 **待人工验收**（需真实环境；本清单为权威完整面，README 验收速览链接至此）：
 
 - 双机 watch 同步；
-- Claude Code 全链路（SessionEnd→transcripts→dream→review→gen + PreCompact 三项）；
+- Claude Code 全链路（SessionEnd→transcripts→dream→review→generate + PreCompact 三项）；
 - 真实 PG 服务器部署（含 pg_search 三形态之一 + pg_dump 备份恢复演练——恢复目标库须具备 pg_search + preload）；
 - 集群 compose 实机冒烟（`environments/cluster/`：起栈 → 经 nginx 入口 `lingtai doctor`；两 api 容器日志零调度行；worker 日志有守卫持锁行与 `role=worker`；kill 一个 api 容器后另一 api 继续服务）；
 - 多用户三角色走查；
