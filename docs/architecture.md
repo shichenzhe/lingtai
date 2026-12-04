@@ -70,15 +70,20 @@ lingtai/
 │   │                    #   narrow repository views (views.rs; consumers go
 │   │                    #   through the views, never the whole Store)
 │   │   ├── backend.rs   #   StoreBackend async trait (23+ methods) + TimeRange/ScopeSel/Role
-│   │   ├── sqlite.rs    #   rusqlite + on_blocking_pool; PRAGMA user_version
-│   │   │                #   two-phase migration (batch 3 fold: v0 = DDL + full
-│   │   │                #   init sequence / current-version structural self-heal /
-│   │   │                #   intermediates refused — PG-aligned)
-│   │   ├── pg.rs        #   sqlx (no macros); schema_migrations ledger; pgvector HNSW
-│   │   │                #   + pg_search BM25 (pdb.jieba / pre-tokenized array queries /
-│   │   │                #   TopK push-down + Rust tiebreak; tantivy escape hatch forked
-│   │   │                #   in the same file)
-│   │   │                #   + session advisory lock single-writer guard + periodic probe
+│   │   ├── sqlite/      #   16 production files: mod/migrations/backend_bridge
+│   │   │                #   + 13 domain files (batch 12b two-tier: real bodies
+│   │   │                #   + thin bridges); rusqlite + on_blocking_pool;
+│   │   │                #   PRAGMA user_version two-phase migration (batch 3
+│   │   │                #   fold: v0 = DDL + full init sequence / current-version
+│   │   │                #   structural self-heal / intermediates refused);
+│   │   │                #   tests.rs holds the embedded unit tests
+│   │   ├── pg/          #   same-shape 16 files (batch 12b two-tier); the
+│   │   │                #   dual-backend equivalence suite lives in src/dual_tests/;
+│   │   │                #   sqlx (no macros); schema_migrations ledger; pgvector
+│   │   │                #   HNSW + pg_search BM25 (pdb.jieba / pre-tokenized array
+│   │   │                #   queries / TopK push-down + Rust tiebreak; tantivy
+│   │   │                #   escape hatch) + session advisory lock single-writer
+│   │   │                #   guard + periodic probe
 │   │   ├── query_ir.rs  #   dialect IR (batch 3): Dialect (Sqlite/Pg) + MemQuery +
 │   │   │                #   build_memories_where — the list_memories WHERE clause is
 │   │   │                #   built once here, both backends consume it
