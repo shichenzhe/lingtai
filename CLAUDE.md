@@ -43,7 +43,7 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 
 > **12-crate 目标构成已达成（2026-12-04 批 13b：原领域内核 crate 退役）**：本表为终态描述；重构过程档案见 `docs/specs/` 与 `.superpowers/sdd/` 账本。
 
-### Crate 拓扑（依赖方向：types/store/llm ← search/graph/identity ← memory ← dream/mcp/ingest ← server/cli）
+### Crate 拓扑（依赖方向：types/store/llm ← search/graph/identity ← memory ← dream/mcp ← server/cli；ingest 零 lingtai 依赖独立叶）
 
 | Crate | 职责 |
 |---|---|
