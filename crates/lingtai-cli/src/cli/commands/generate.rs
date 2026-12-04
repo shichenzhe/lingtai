@@ -1,4 +1,4 @@
-//! gen 子命令：从 serve 的 active 记忆渲染 Agent 规则文件
+//! generate 子命令：从 serve 的 active 记忆渲染 Agent 规则文件
 //! （`AGENTS.md` / Cursor rules）。gen 是 CLI 远程消费方——**只走 REST**
 //! （T6 的列表端点 `GET /api/memories`），绝不直连 Store。
 //!
@@ -45,7 +45,7 @@ use anyhow::{Context, Result, bail};
 // 同源的单点）——gen 面仅消费 render_skill_md，其余两件经其内部调用。
 use lingtai_mcp::{MemoryDto, render_skill_md};
 
-use crate::cli::args::GenTarget;
+use crate::cli::args::GenerateTarget;
 use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::resolve_client;
 
@@ -63,9 +63,9 @@ pub const MEM_MD_MARKER_END: &str = "<!-- /lingtai:memories -->";
 
 /// 单文件两 target 的缺省输出文件名分派（快审 F5：抽纯函数直测——
 /// 这是 claude-md 与 agents-md 间唯一的新行为分支）。
-fn default_single_file_out(target: &GenTarget) -> &'static str {
+fn default_single_file_out(target: &GenerateTarget) -> &'static str {
     match target {
-        GenTarget::ClaudeMd => DEFAULT_CLAUDE_MD,
+        GenerateTarget::ClaudeMd => DEFAULT_CLAUDE_MD,
         _ => DEFAULT_AGENTS_MD,
     }
 }
@@ -115,12 +115,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 同步）。
 const TRUST_MODE_ME: &str = "default";
 
-/// gen 子命令入口：解析服务端地址后走 [`run`]。
+/// generate 子命令入口：解析服务端地址后走 [`run`]。
 /// 10 参系 run() 的 M44/M77 additive 尾扩同款（聚合 struct 只挪测试调用
 /// 点无行为收益——allow 就地记因，先例见 run()）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
-    target: GenTarget,
+    target: GenerateTarget,
     out: Option<PathBuf>,
     scope: Option<String>,
     project: Option<String>,
@@ -191,7 +191,7 @@ fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<Stri
 /// 成 struct 只挪动 13 处测试调用点，无行为收益——allow 就地记因）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
-    target: GenTarget,
+    target: GenerateTarget,
     out: Option<PathBuf>,
     scope: Option<&str>,
     project: Option<&str>,
@@ -207,7 +207,7 @@ pub(crate) async fn run(
     let machine = machine.map(str::trim).filter(|s| !s.is_empty());
     let agent = agent.map(str::trim).filter(|s| !s.is_empty());
     // M77 finetune-data：env 前置读取（Minor-7 校验次序——配置问题先报）
-    let chat_toml = if matches!(target, GenTarget::FinetuneData) {
+    let chat_toml = if matches!(target, GenerateTarget::FinetuneData) {
         Some(std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
             anyhow::anyhow!(
                 "需设 LINGTAI_FINETUNE_CHAT_TOML（[llm.chat] 段或平底 TOML，\
@@ -235,7 +235,7 @@ pub(crate) async fn run(
         // M88（D1 回注）：claude-md 与 agents-md 同构合并臂——L0/项目
         // 共享/交接单三 best-effort 段与渲染完全复用（用户裁定「与
         // AGENTS.md 同构」），仅缺省输出文件名不同。
-        GenTarget::AgentsMd | GenTarget::ClaudeMd => {
+        GenerateTarget::AgentsMd | GenerateTarget::ClaudeMd => {
             // L0 段（M13-TB）：best-effort 拉取——失败（含 404 开关关 /
             // 503 LLM 失败 / 网络错）降级省段，绝不阻塞其余段（spec
             // §12.9-2 降级路径；端点语义见 serve l0 模块）
@@ -293,7 +293,7 @@ pub(crate) async fn run(
             // marker 段合并（CLAUDE.md 生态位是人机共写文件，段外用户
             // 内容原样保留——install 记忆规范段同款收敛算法）。
             match target {
-                GenTarget::ClaudeMd => write_claude_md(&path, &rendered)?,
+                GenerateTarget::ClaudeMd => write_claude_md(&path, &rendered)?,
                 _ => std::fs::write(&path, rendered)
                     .with_context(|| format!("写 {} 失败", path.display()))?,
             }
@@ -308,7 +308,7 @@ pub(crate) async fn run(
                 )
             );
         }
-        GenTarget::CursorRules => {
+        GenerateTarget::CursorRules => {
             // cursor rules 不加 L0（spec §12.9-2）——连请求都不发
             let dir = out.unwrap_or_else(|| PathBuf::from(DEFAULT_CURSOR_RULES_DIR));
             let paths = write_cursor_rules(&semantic, &procedural, &dir)?;
@@ -326,7 +326,7 @@ pub(crate) async fn run(
                 )
             );
         }
-        GenTarget::FinetuneData => {
+        GenerateTarget::FinetuneData => {
             // R-M77-3：LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
             // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）。校验前移
             // 到 fetch_active 之前（快审 Minor-7：serve 不可达 + env 未设时
@@ -365,7 +365,7 @@ pub(crate) async fn run(
                 )
             );
         }
-        GenTarget::SkillMd => {
+        GenerateTarget::SkillMd => {
             // skill-md 只消费 procedural（semantic 是「是什么」不是「怎么做」，
             // 不入 skill 面——spec R-M55-1）；拉取已在前（fetch_active 复用）
             let dir = out
@@ -1316,7 +1316,7 @@ mod tests {
 
         let out = data.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             None,
@@ -1386,7 +1386,7 @@ mod tests {
 
         let agents = data.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(agents.clone()),
             None,
             None,
@@ -1404,7 +1404,7 @@ mod tests {
         .unwrap();
         let claude = data.path().join("CLAUDE.md");
         run(
-            GenTarget::ClaudeMd,
+            GenerateTarget::ClaudeMd,
             Some(claude.clone()),
             None,
             None,
@@ -1450,7 +1450,7 @@ mod tests {
         .unwrap();
         let run_gen = || async {
             run(
-                GenTarget::ClaudeMd,
+                GenerateTarget::ClaudeMd,
                 Some(claude.clone()),
                 None,
                 None,
@@ -1533,8 +1533,14 @@ mod tests {
     fn default_single_file_out_dispatches_by_target() {
         // 快审 F5：两 target 间唯一的新行为分支（缺省文件名分派）直测——
         // 写反（ClaudeMd → AGENTS.md）在此当场红，不依赖端到端显式 out 路径。
-        assert_eq!(default_single_file_out(&GenTarget::ClaudeMd), "CLAUDE.md");
-        assert_eq!(default_single_file_out(&GenTarget::AgentsMd), "AGENTS.md");
+        assert_eq!(
+            default_single_file_out(&GenerateTarget::ClaudeMd),
+            "CLAUDE.md"
+        );
+        assert_eq!(
+            default_single_file_out(&GenerateTarget::AgentsMd),
+            "AGENTS.md"
+        );
     }
 
     #[tokio::test]
@@ -1546,7 +1552,7 @@ mod tests {
 
         let rules = data.path().join(".cursor/rules");
         run(
-            GenTarget::CursorRules,
+            GenerateTarget::CursorRules,
             Some(rules.clone()),
             None,
             None,
@@ -1606,7 +1612,7 @@ mod tests {
 
         let out = data.path().join("team-AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             Some("team:eng"),
             None,
@@ -1647,7 +1653,7 @@ mod tests {
         // agents-md：0 条仍写文件，两节均「（无）」
         let agents = data.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(agents.clone()),
             None,
             None,
@@ -1676,7 +1682,7 @@ mod tests {
         // cursor-rules：0 条不建目录
         let rules = data.path().join("rules");
         run(
-            GenTarget::CursorRules,
+            GenerateTarget::CursorRules,
             Some(rules.clone()),
             None,
             None,
@@ -2153,7 +2159,7 @@ mod tests {
 
         let out = data.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             Some("lingtai"),
@@ -2208,7 +2214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             Some("lingtai"),
@@ -2435,7 +2441,7 @@ mod tests {
 
         let out = data.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             None,
@@ -2465,7 +2471,7 @@ mod tests {
         // cursor rules 不加 L0（spec §12.9-2）：文件正文不得含该段
         let rules = data.path().join("rules");
         run(
-            GenTarget::CursorRules,
+            GenerateTarget::CursorRules,
             Some(rules.clone()),
             None,
             None,
@@ -2521,7 +2527,7 @@ mod tests {
         let base = spawn_serve_with_gen(Arc::clone(&lt), gen_503).await;
         let out = data.path().join("a-503.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             None,
@@ -2552,7 +2558,7 @@ mod tests {
         let base_off = spawn_serve_with_gen(Arc::clone(&lt), gen_off).await;
         let out = data.path().join("a-404.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             None,
@@ -2583,7 +2589,7 @@ mod tests {
 
         let out = data.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             None,
@@ -2836,7 +2842,7 @@ mod tests {
 
         // 缺省 None/None → 命中全部（本人单）；段标题与渲染形状在位
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out("all.md")),
             None,
             None,
@@ -2874,7 +2880,7 @@ mod tests {
         // --machine=mac-b：命中 h_b/h_cc（精确等值）+ h_codex/h_null
         // （to_machine NULL 通配）；h_a（mac-a）不命中不注入
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out("mb.md")),
             None,
             None,
@@ -2901,7 +2907,7 @@ mod tests {
 
         // --machine=mac-a：h_b（mac-b）不命中不注入；NULL 通配单照常
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out("ma.md")),
             None,
             None,
@@ -2929,7 +2935,7 @@ mod tests {
         // --agent=codex：h_cc（claude-code）不命中不注入；to_agent NULL
         // 通配单（h_b/h_a/h_null）照常命中
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out("ac.md")),
             None,
             None,
@@ -2956,7 +2962,7 @@ mod tests {
         // 与 h_codex（machine NULL 通配）命中；h_a（machine 失配）与
         // h_cc（agent 失配）均不注入
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out("both.md")),
             None,
             None,
@@ -3005,7 +3011,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("AGENTS.md");
         run(
-            GenTarget::AgentsMd,
+            GenerateTarget::AgentsMd,
             Some(out.clone()),
             None,
             None,
@@ -3229,7 +3235,7 @@ mod tests {
 
         let skills = data.path().join(".claude").join("skills");
         run(
-            GenTarget::SkillMd,
+            GenerateTarget::SkillMd,
             Some(skills.clone()),
             None,
             None,
@@ -3317,7 +3323,7 @@ mod tests {
 
         let skills = data.path().join("skills");
         run(
-            GenTarget::SkillMd,
+            GenerateTarget::SkillMd,
             Some(skills.clone()),
             Some("personal:a"),
             None,
@@ -3372,7 +3378,7 @@ mod tests {
 
         let skills = data.path().join("skills");
         run(
-            GenTarget::SkillMd,
+            GenerateTarget::SkillMd,
             Some(skills.clone()),
             None,
             None,
@@ -3415,7 +3421,7 @@ mod tests {
             .await
             .unwrap();
         run(
-            GenTarget::SkillMd,
+            GenerateTarget::SkillMd,
             Some(skills.clone()),
             None,
             None,

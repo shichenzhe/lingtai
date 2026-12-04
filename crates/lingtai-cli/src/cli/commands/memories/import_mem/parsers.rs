@@ -1,5 +1,5 @@
-//! M59 Task 2：`lingtai import` 的格式解析器族（纯解析无网络——入库
-//! 编排归 `commands/import_mem/mod.rs` 的 Task 3）。
+//! `lingtai memory import` 的格式解析器族（纯解析无网络；入库
+//! 编排归 `commands/memories/import_mem/mod.rs`）。
 //!
 //! 五格式（spec §2）+ auto 嗅探（spec §1 嗅探序，逐文件独立判定）：
 //! - **mirror**：灵台 `memory_md`/OKF 条目（frontmatter

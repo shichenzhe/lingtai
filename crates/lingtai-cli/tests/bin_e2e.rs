@@ -1,7 +1,7 @@
 //! 子进程 e2e（fix-wave F1a/F2 + M4-C1）：用真实 `lingtai` 二进制复现
 //! 评审缺陷路径与真实信号语义。
 //!
-//! - F1a：serve 存活（持 tantivy 索引锁）时 `lingtai export` 仍可用且不触碰索引；
+//! - F1a：serve 存活（持 tantivy 索引锁）时 `lingtai memory export` 仍可用且不触碰索引；
 //! - F2：gateway_bind 端口被占时 `lingtai local` 不退出，stdio MCP 握手照常完成；
 //! - M4-C1：serve 收 SIGTERM 后优雅退出——在途慢请求（半发送头）被排空
 //!   服务完成为 200，进程退出码 0；
@@ -56,12 +56,12 @@ async fn export_works_while_index_lock_held() {
 
     let out = tempfile::tempdir().unwrap();
     let st = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
-        .args(["export", "--data-dir"])
+        .args(["memory", "export", "--data-dir"])
         .arg(dir.path())
         .args(["--out"])
         .arg(out.path())
         .output()
-        .expect("spawn lingtai export");
+        .expect("spawn lingtai memory export");
     assert!(
         st.status.success(),
         "export 应只读底账、不碰索引锁；stderr={}",
@@ -79,20 +79,20 @@ async fn export_works_while_index_lock_held() {
 }
 
 /// T4-M1 回归：数据目录没有 `lingtai.db` 时（如 PG 后端的 data_dir，或任意
-/// 未初始化目录）`lingtai export` 必须**报错退出**——不得静默新建空库导出
-/// 空树（R-M3-10：`lingtai export` 是 sqlite 专属，PG 逃生舱 = pg_dump 快照）。
+/// 未初始化目录）`lingtai memory export` 必须**报错退出**——不得静默新建空库导出
+/// 空树（R-M3-10：`lingtai memory export` 是 sqlite 专属，PG 逃生舱 = pg_dump 快照）。
 #[test]
 fn export_fails_fast_on_missing_sqlite_db() {
     let dir = tempfile::tempdir().unwrap(); // 空数据目录：无 lingtai.db
     let out = tempfile::tempdir().unwrap();
     let out_path = out.path().join("export"); // 尚不存在的导出目录
     let st = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
-        .args(["export", "--data-dir"])
+        .args(["memory", "export", "--data-dir"])
         .arg(dir.path())
         .args(["--out"])
         .arg(&out_path)
         .output()
-        .expect("spawn lingtai export");
+        .expect("spawn lingtai memory export");
     let stderr = String::from_utf8_lossy(&st.stderr);
     assert!(
         !st.status.success(),
@@ -588,7 +588,8 @@ async fn cluster_roles_two_process_e2e() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
         .env("LINGTAI_URL", format!("http://127.0.0.1:{api_port}"))
         .args([
-            "save",
+            "memory",
+            "add",
             "M49 双进程 e2e 标记",
             "--type",
             "semantic",
@@ -598,10 +599,10 @@ async fn cluster_roles_two_process_e2e() {
             "m49",
         ])
         .output()
-        .expect("spawn lingtai save");
+        .expect("spawn lingtai memory add");
     assert!(
         out.status.success(),
-        "api save 应成功：{}",
+        "api memory add 应成功：{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let save_out = String::from_utf8_lossy(&out.stdout);
@@ -610,7 +611,10 @@ async fn cluster_roles_two_process_e2e() {
         .last()
         .unwrap_or_default()
         .to_string();
-    assert!(!id.is_empty(), "save 末行应打印新记忆 ULID：{save_out}");
+    assert!(
+        !id.is_empty(),
+        "memory add 末行应打印新记忆 ULID：{save_out}"
+    );
     // 直查 PG 共享库：写入真实落库且恒 pending（worker 持锁不碍 api 写）
     let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
     let (status, title): (String, String) =
@@ -663,9 +667,9 @@ async fn cluster_roles_two_process_e2e() {
     assert!(wstat.success(), "worker 优雅退出应为 0，实际 {wstat:?}");
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_lingtai"))
         .env("LINGTAI_URL", format!("http://127.0.0.1:{api_port}"))
-        .args(["search", "m49-e2e"])
+        .args(["memory", "search", "m49-e2e"])
         .output()
-        .expect("spawn lingtai search");
+        .expect("spawn lingtai memory search");
     assert!(
         out.status.success(),
         "worker 停后 api 应继续服务（读面独立）：{}",
@@ -1065,7 +1069,7 @@ async fn login_ttl_full_chain_e2e() {
     assert_eq!(r.status().as_u16(), 401, "过期后同 token 应 401");
 }
 
-// ---- M59（Task 3）：`lingtai import` 他牌记忆导入全链 e2e ----
+// ---- 他牌记忆导入全链 e2e（`lingtai memory import`）----
 
 /// M59 e2e 辅助：进程内真 serve（sqlite tempdir，无鉴权态）于 127.0.0.1:0，
 /// 返回 (Lingtai 句柄, 根地址, 数据目录)。CLI 是纯远程消费方——子进程只经
@@ -1098,10 +1102,10 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
     (lt, format!("http://{addr}"), data)
 }
 
-/// M59 e2e 辅助：真 CLI 子进程跑 `lingtai import`，断言退出码 0 并返回
+/// e2e 辅助：真 CLI 子进程跑 `lingtai memory import`，断言退出码 0 并返回
 /// (stdout, stderr)。
 async fn import_cli(base: &str, args: &[&str]) -> (String, String) {
-    let mut argv = vec!["import"];
+    let mut argv = vec!["memory", "import"];
     argv.extend_from_slice(args);
     let out = tokio::time::timeout(
         Duration::from_secs(60),
@@ -1111,13 +1115,13 @@ async fn import_cli(base: &str, args: &[&str]) -> (String, String) {
             .output(),
     )
     .await
-    .expect("lingtai import 60s 内未完成（防挂死）")
-    .expect("spawn lingtai import");
+    .expect("lingtai memory import 60s 内未完成（防挂死）")
+    .expect("spawn lingtai memory import");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
         out.status.success(),
-        "import 应退出码 0；argv={argv:?}；stdout：{stdout}；stderr：{stderr}"
+        "memory import 应退出码 0；argv={argv:?}；stdout：{stdout}；stderr：{stderr}"
     );
     (stdout, stderr)
 }

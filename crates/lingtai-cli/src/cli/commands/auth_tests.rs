@@ -4,8 +4,8 @@
 //!
 //! 分工：env 优先链在 settings.rs 单测（避免测试改全局 env）；doctor 三态在
 //! doctor.rs；local 反代在 local.rs；watch 在 watch.rs；RestBackend 双头在
-//! lingtai-mcp/tests/rest.rs。此处收敛「全命令」面：save / search / get /
-//! index / gen / embed（export 本地直连不涉 REST；watch/local/doctor 见上）。
+//! lingtai-mcp/tests/rest.rs。此处收敛「全命令」面：memory add / search / get / view、due /
+//! generate / embed（export 本地直连不涉 REST；watch/local/doctor 见上）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,9 +14,9 @@ use lingtai_core::Lingtai;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_server::{AppState, build_router_with_auth};
 
-use crate::cli::args::GenTarget;
-use crate::cli::commands::r#gen;
-use crate::cli::commands::{embed, index, memories};
+use crate::cli::args::GenerateTarget;
+use crate::cli::commands::generate;
+use crate::cli::commands::{due, embed, memories};
 
 /// e2e 共用 token（serve 与客户端配置两侧同值）。
 const TOK: &str = "tok-e2e-m8";
@@ -73,8 +73,8 @@ fn all_client_commands_pass_with_token_config() {
     let base = spawn_authed_serve(&rt, data.path());
     let with_tok = config_at(&cfg_dir.path().join("with.toml"), &base, Some(TOK));
 
-    // save（stdout 末行 ULID；此处只断言成功）
-    memories::save::execute(
+    // add（stdout 末行 ULID；此处只断言成功）
+    memories::add::execute(
         "鉴权端到端：客户端全链 token 注入冒烟正文".into(),
         Some("episodic".into()),
         Some("鉴权e2e".into()),
@@ -84,7 +84,7 @@ fn all_client_commands_pass_with_token_config() {
     )
     .unwrap();
 
-    // search / index：走同一 backend 链，输出 stdout
+    // search / view：走同一 backend 链，输出 stdout
     memories::search::execute(
         "鉴权 端到端".into(),
         None,
@@ -95,27 +95,19 @@ fn all_client_commands_pass_with_token_config() {
         Some(&with_tok),
     )
     .unwrap();
-    index::execute(
-        Some("personal:e2e".into()),
-        10,
-        false,
-        false,
-        86_400,
-        Some(&with_tok),
-    )
-    .unwrap();
+    memories::view::execute(Some("personal:e2e".into()), 10, Some(&with_tok)).unwrap();
 
-    // get：经同链 backend 取一条命中 id（save 已入库）
+    // get：经同链 backend 取一条命中 id（add 已入库）
     let be = memories::backend(Some(&with_tok)).unwrap();
     let hits = rt
         .block_on(be.search_with_limit("鉴权", None, None, 5))
         .unwrap();
-    assert!(!hits.is_empty(), "save 后 search 应命中");
+    assert!(!hits.is_empty(), "add 后 search 应命中");
     memories::get::execute(hits[0].id.clone(), Some(&with_tok)).unwrap();
 
-    // gen：agents-md 产物落盘
-    r#gen::execute(
-        GenTarget::AgentsMd,
+    // generate：agents-md 产物落盘
+    generate::execute(
+        GenerateTarget::AgentsMd,
         Some(work.path().join("AGENTS.md")),
         None,
         None,
@@ -143,7 +135,7 @@ fn all_client_commands_rejected_401_without_token() {
     let base = spawn_authed_serve(&rt, data.path());
     let no_tok = config_at(&cfg_dir.path().join("without.toml"), &base, None);
 
-    let e = memories::save::execute(
+    let e = memories::add::execute(
         "无凭证写入应被拒".into(),
         Some("episodic".into()),
         None,
@@ -152,7 +144,7 @@ fn all_client_commands_rejected_401_without_token() {
         Some(&no_tok),
     )
     .unwrap_err();
-    assert!(e.to_string().contains("401"), "save: {e}");
+    assert!(e.to_string().contains("401"), "add: {e}");
 
     let e = memories::search::execute("任何词".into(), None, None, 20, false, false, Some(&no_tok))
         .unwrap_err();
@@ -161,14 +153,14 @@ fn all_client_commands_rejected_401_without_token() {
     let e = memories::get::execute("01ANYTHING".into(), Some(&no_tok)).unwrap_err();
     assert!(e.to_string().contains("401"), "get: {e}");
 
-    // M96 T7：due 分支同链鉴权（缺省窗口 24h——401 面与窗口值无关）
-    let e = index::execute(None, 10, false, false, 86_400, Some(&no_tok)).unwrap_err();
-    assert!(e.to_string().contains("401"), "index: {e}");
-    let e = index::execute(None, 10, false, true, 86_400, Some(&no_tok)).unwrap_err();
-    assert!(e.to_string().contains("401"), "index --due: {e}");
+    // due 命令同链鉴权（缺省窗口 24h——401 面与窗口值无关）
+    let e = memories::view::execute(None, 10, Some(&no_tok)).unwrap_err();
+    assert!(e.to_string().contains("401"), "view: {e}");
+    let e = due::execute(None, 86_400, Some(&no_tok)).unwrap_err();
+    assert!(e.to_string().contains("401"), "due: {e}");
 
-    let e = r#gen::execute(
-        GenTarget::AgentsMd,
+    let e = generate::execute(
+        GenerateTarget::AgentsMd,
         Some(work.path().join("AGENTS.md")),
         None,
         None,
@@ -180,7 +172,7 @@ fn all_client_commands_rejected_401_without_token() {
         Some(&no_tok),
     )
     .unwrap_err();
-    assert!(e.to_string().contains("401"), "gen: {e}");
+    assert!(e.to_string().contains("401"), "generate: {e}");
 
     let e = embed::execute(4, Some(&no_tok)).unwrap_err();
     assert!(e.to_string().contains("401"), "embed: {e}");

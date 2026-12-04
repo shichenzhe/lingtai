@@ -1,4 +1,4 @@
-//! export 子命令（服务端侧；M3 起与 serve 分家——serve 管进程，export 管直读）。
+//! memory export 子命令（服务端侧；M3 起与 serve 分家——serve 管进程，export 管直读）。
 //!
 //! sqlite 专属（R-M3-10）：`--data-dir` 语义绑定文件库，数据目录必须已有
 //! `lingtai.db`——缺失（PG 后端的 data_dir、或任意未初始化目录）时**报错退出**，
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// export 子命令：直连 `data_dir` 只开底账库（`SqliteStore` 装箱为
+/// memory export：直连 `data_dir` 只开底账库（`SqliteStore` 装箱为
 /// `Arc<dyn StoreBackend>`）后导出，返回导出根目录。导出只需要底账——
 /// 绝不开 `Lingtai` 门面：门面会开 tantivy 索引，与运行中的 serve 抢
 /// writer 锁（此前还会触发误清索引，见 F1）。M3-1 起 store 数据面经 async

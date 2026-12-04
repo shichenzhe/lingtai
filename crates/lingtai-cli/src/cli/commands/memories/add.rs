@@ -1,4 +1,4 @@
-//! save 子命令：`RestBackend::add` 写入；**stdout 末行纯 ULID**（hooks 与
+//! memory add 子命令：`RestBackend::add` 写入；**stdout 末行纯 ULID**（hooks 与
 //! 验收脚本 `awk '{print $NF}'` 依赖；tracing 一律走 stderr，不得污染）。
 
 use std::path::Path;

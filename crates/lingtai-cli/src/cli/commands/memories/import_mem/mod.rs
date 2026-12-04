@@ -1,4 +1,4 @@
-//! M59：`lingtai import`——他牌记忆/rules 导入（Task 3 入库编排，spec §1/§3）。
+//! 他牌记忆/rules 导入 `lingtai memory import`（入库编排，spec §1/§3）。
 //!
 //! 编排链（R-M59-3/4）：文件收集（`--path` 目录递归 `.md`/`.mdc` 或单文件）
 //! → 逐文件 [`parsers::parse_file_with_format`]（auto 先逐文件嗅探）→
