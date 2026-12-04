@@ -31,7 +31,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 
 | Face | Count |
 |---|---|
-| Crates | 13 (`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `serve` / `cli`) + 1 integration directory |
+| Crates | 12 (`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`) + 1 integration directory |
 | Core tables | 19 (migrations v1..v25, PG chain v1..v26 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 61 route entries (74 method handlers) |
 | Web UI | 29 routes (zero JS) |
@@ -47,7 +47,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 
 ### 2.1 The Five Layers at a Glance
 
-- **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store` (batch 2; `lingtai-core` keeps path shims): the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. Since batch 3 the two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its nine methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms; row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
+- **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store` (batch 2): the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. Since batch 3 the two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its nine methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms; row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-server`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the zero-JS Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / retention / webhook delivery / prospective due scan). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
 - **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer from 11 Agent formats plus a docs channel. Dream outputs are auto-approved with a rollback-able safety net.
 - **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eleven-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). M95 adds the MCP **skills supply face** alongside the tool surface — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
@@ -64,8 +64,8 @@ lingtai/
 │   │                    #   (selectors), pointer.rs (`lt:t:` parsing primitives,
 │   │                    #   consumed alike by dream/MCP/REST), reasons.rs
 │   │                    #   (event reason constants)
-│   ├── lingtai-store    # storage landed (batch 2; lingtai-core keeps path
-│   │                    #   shims): the StoreBackend contract + the two
+│   ├── lingtai-store    # storage landed (batch 2): the StoreBackend contract
+│   │                    #   + the two
 │   │                    #   equivalent backends + the Store facade with 13
 │   │                    #   narrow repository views (views.rs; consumers go
 │   │                    #   through the views, never the whole Store)
@@ -88,9 +88,9 @@ lingtai/
 │   │   │                #   StoreBackend; the pure parsing primitives live in
 │   │   │                #   lingtai-types::pointer)
 │   │   └── export.rs    #   Markdown escape-hatch export (batch 5: the compliance
-│   │   │                #   face moved in from lingtai-core, which keeps a shim)
-│   ├── lingtai-llm      # LLM clients landed (batch 4; lingtai-core keeps the
-│   │                    #   llm.rs shim): OpenAI-compatible, port-per-file —
+│   │   │                #   face moved in from the core crate)
+│   ├── lingtai-llm      # LLM clients landed (batch 4), OpenAI-compatible,
+│   │                    #   port-per-file —
 │   │   ├── chat.rs      #   ChatClient (completions; 60s default total timeout,
 │   │   │                #   with_timeout_secs tightens budgets)
 │   │   ├── embed.rs     #   EmbedClient (embed / embed_queries)
@@ -98,9 +98,9 @@ lingtai/
 │   │   │                #   Reranker HTTP client (homed here in batch 6 T1
 │   │   │                #   from core's vector.rs; 5 wiremock tests along)
 │   │   └── config.rs    #   ChatCfg / EmbedCfg (the [llm.*] config face)
-│   ├── lingtai-memory   # memory-write domain landed (batch 5; depends on
-│   │                    #   types+store, the Lingtai facade keeps one-line
-│   │                    #   delegations) —
+│   ├── lingtai-memory   # memory-write domain landed (batch 5; batch 13b added
+│   │                    #   the search/graph/llm deps — the topmost core-domain
+│   │                    #   crate) —
 │   │   ├── events.rs    #   events-table audit constants single-sourced (12 =
 │   │   │                #   10 event kinds + 2 auxiliaries INVALIDATE_ACTOR /
 │   │   │                #   INVALIDATE_EVENT_IDS_MAX; values byte-identical,
@@ -112,14 +112,20 @@ lingtai/
 │   │   ├── ledger.rs    #   LedgerService — the 5 ledger methods (capture /
 │   │   │                #   capture_timed / index_transcript / deindex_transcript /
 │   │   │                #   invalidate_transcript_memories)
-│   │   └── hooks.rs     #   cross-domain retrieval side-effect ports: WriteHooks
+│   │   ├── hooks.rs     #   cross-domain retrieval side-effect ports: WriteHooks
 │   │   │                #   (sync_index / embed_memory / index_add / bm25_search)
 │   │   │                #   + LedgerHooks (transcript_indexable / embed_transcript /
 │   │   │                #   transcript_index_add / transcript_index_delete,
-│   │   │                #   supertrait = WriteHooks); core's Lingtai implements
+│   │   │                #   supertrait = WriteHooks); the Lingtai facade implements
 │   │   │                #   them, forwarding to the lingtai-search engine
 │   │   │                #   (batch 6); services are built per call via
 │   │   │                #   mem_svc()/ledger_svc() — no Arc cycles
+│   │   └── facade.rs    #   the Lingtai composite facade (batch 13b, from the
+│   │                    #   retired core crate): open/open_with_dims/
+│   │                    #   open_with_backend assembly + assemble + the 57 pub
+│   │                    #   method family + the WriteHooks/LedgerHooks impls +
+│   │                    #   snapshot/index_view; held by server/mcp/dream in
+│   │                    #   production and by cli test fixtures
 │   ├── lingtai-search   # retrieval domain landed (batch 6; depends on
 │   │                    #   types+store+llm, the Lingtai facade keeps
 │   │                    #   one-line delegations) —
@@ -152,8 +158,9 @@ lingtai/
 │   │                    #   (the mirror-failure and live-Neo4j cases became
 │   │                    #   GraphService+Store-layer assertions in the lib's
 │   │                    #   embedded tests, the default-assembly case moved
-│   │                    #   to core's facade_tests; dev-deps = tempfile
-│   │                    #   only) —
+│   │                    #   to the facade tests (lingtai-memory's
+│   │                    #   tests/graph_default since batch 13b); dev-deps =
+│   │                    #   tempfile only) —
 │   │   ├── lib.rs       #   GraphBackend, its own trait (not a StoreBackend
 │   │   │                #   extension), three implementations:
 │   │   │                #   RelationalGraph (recursive-CTE semantics reused
@@ -161,9 +168,9 @@ lingtai/
 │   │   │                #   same-transaction sync hook) / Neo4jGraph (bolt
 │   │   │                #   native parameter binding + EdgeMirrorHook
 │   │   │                #   eventually-consistent mirror); moved in from
-│   │   │                #   core, which thereby sheds the sqlx/neo4rs
-│   │   │                #   production deps (sqlx stays dev-only for the
-│   │   │                #   handoffs test tooling)
+│   │   │                #   core (which thereby shed its sqlx/neo4rs
+│   │   │                #   production deps; sqlx stayed dev-only there
+│   │   │                #   until the crate retired in batch 13b)
 │   │   ├── service.rs   #   GraphService — the graph's three facade slots
 │   │   │                #   (graph backend / edge mirror / entity-graph
 │   │   │                #   query, merged into one facade slot) + 9 methods
@@ -219,44 +226,6 @@ lingtai/
 │   │                    #   group (well-known ×2 / register / authorize /
 │   │                    #   token) + PKCE S256 + JWT issuance (OAuthCtx
 │   │                    #   state face assembled by the composition root)
-│   ├── lingtai-core     # domain kernel (no axum dependency face) — storage, the
-│   │                    #   LLM clients, the memory/ledger write services, the
-│   │                    #   retrieval face, and the graph domain have moved out
-│   │                    #   (backend/sqlite/pg/export -> lingtai-store, model/
-│   │                    #   query/pointer -> lingtai-types, chat/embed/rerank/
-│   │                    #   config -> lingtai-llm, memory-write 18 + ledger 5
-│   │                    #   -> lingtai-memory, index/vector/timeannot +
-│   │                    #   SearchEngine -> lingtai-search, GraphBackend x3 +
-│   │                    #   GraphService + graph_hits -> lingtai-graph —
-│   │                    #   core's production deps thus driver-free, the
-│   │                    #   facades keeping one-line delegations); the old
-│   │                    #   paths (backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
-│   │                    #   llm.rs/index.rs/vector.rs/timeannot.rs/export.rs/
-│   │                    #   graph.rs) remain as re-export shims during the
-│   │                    #   transition
-│   │   ├── graph.rs     #   shim — the GraphBackend adapter (its three
-│   │   │                #   implementations) moved to lingtai-graph (batch 8);
-│   │   │                #   the root re-exports keep the old paths alive
-│   │   ├── lib.rs       #   Lingtai facade: the retrieval pub methods one-line
-│   │   │                #   delegate to the lingtai-search engine (plus the
-│   │   │                #   embedder/reranker/query-rewriter injectors), the
-│   │   │                #   WriteHooks/LedgerHooks impls stay here forwarding
-│   │   │                #   to the engine, and the graph face (graph_hits +
-│   │   │                #   neighborhood + the 3 setters) one-line delegates
-│   │   │                #   to lingtai-graph's GraphService
-│   │   ├── vector.rs    #   shim — the vector-recall component (Embedder/
-│   │   │                #   Reranker wrappers + fusion pure functions) moved
-│   │   │                #   to lingtai-search (batch 6); the Reranker HTTP
-│   │   │                #   client homed in lingtai-llm::rerank (batch 6 T1)
-│   │   ├── redact.rs    #   16+ sensitive-pattern regex library, redact_text -> (String, usize)
-│   │   ├── index.rs     #   shim — the tantivy BM25 index (Indexer /
-│   │   │                #   TranscriptIndexer) moved to lingtai-search
-│   │   │                #   (batch 6)
-│   │   ├── timeannot.rs #   shim — the time-notation primitives moved to
-│   │   │                #   lingtai-search (batch 6)
-│   │   └── export.rs    #   shim — the Markdown escape-hatch export moved to
-│   │   │                #   lingtai-store (batch 5); the 8 embedded tests stay
-│   │   │                #   here (2 of them build via the Lingtai facade)
 │   ├── lingtai-ingest   # multi-Agent session capture adapters: adapters/ registry with
 │   │                    #   11 implementations (claude-code/codex/gemini-cli/opencode/pi/
 │   │                    #   cursor/trae/workbuddy/deepseek-harness/qoder/docs; two more
@@ -329,9 +298,8 @@ lingtai/
 └── config.server.example.toml  # PG team-deployment template (same key set)
 ```
 
-> **In transition (crate restructure, 2026-12-02 onward)**: `lingtai-types` has landed
-> (batch 1) — the model/query/pointer primitives moved there, with lingtai-core keeping
-> path-compatible re-export shims. `lingtai-store` has landed (batch 2: backend/sqlite/pg
+> **Restructure, 2026-12-02 → 2026-12-04 (terminal 12-crate shape)**: `lingtai-types` has landed
+> (batch 1) — the model/query/pointer primitives moved there. `lingtai-store` has landed (batch 2: backend/sqlite/pg
 > moved in + the `Store` facade with 13 narrow repository views + the trait contract shed
 > 8 orphan methods with zero production callers), and its second wave landed in batch 3 —
 > the dialect IR (`query_ir.rs`: single-sourced WHERE construction), the `v_scope_visible`
@@ -340,8 +308,7 @@ lingtai/
 > SQLite migration fold to the two-phase shape (PG-aligned), and CoreError::Db(String)
 > driver decoupling (lingtai-types carries no DB driver). `lingtai-llm` has landed
 > (batch 4) — the OpenAI-compatible clients split port-per-file (chat/embed/rerank/config)
-> with `RerankFormat` moving along (freeing the llm → vector dependency), lingtai-core
-> keeping the `llm.rs` shim plus the `vector::RerankFormat` re-export. `lingtai-memory`
+> with `RerankFormat` moving along (freeing the llm → vector dependency). `lingtai-memory`
 > has landed (batch 5) — the memory-write domain (types+store downstream): the 12
 > events-table audit constants single-sourced in `events.rs` (10 event kinds + the
 > 2 auxiliaries INVALIDATE_ACTOR/INVALIDATE_EVENT_IDS_MAX; values byte-identical,
@@ -351,11 +318,10 @@ lingtai/
 > `MemoryService`/`LedgerService` (the facade keeps one-line delegations;
 > `index_transcript`'s zero-consumer delegation was deleted), the cross-domain retrieval
 > side effects flowing through the `WriteHooks`/`LedgerHooks` ports (implemented by
-> core's Lingtai, forwarding to the lingtai-search engine since batch 6), and `export.rs` moved
-> to `lingtai-store` (compliance face co-located; lingtai-core keeps a re-export shim
-> with the embedded tests). `lingtai-search` has landed (batch 6) — the retrieval
-> face: index/vector/timeannot moved in from lingtai-core (which keeps the path
-> shims), the `Reranker` HTTP client homed in `lingtai-llm::rerank` (T1, 5 wiremock
+> the Lingtai facade, forwarding to the lingtai-search engine since batch 6), and `export.rs` moved
+> to `lingtai-store` (compliance face co-located; the embedded tests moved along in
+> batch 13b). `lingtai-search` has landed (batch 6) — the retrieval
+> face: index/vector/timeannot moved in from core, the `Reranker` HTTP client homed in `lingtai-llm::rerank` (T1, 5 wiremock
 > tests along), the facade's retrieval method family re-homed on `SearchEngine` with
 > `SearchTuning` collapsing the 13 tuning setters into one assigned-at-once struct
 > (serve startup goes 13 setter calls to one apply; clamping single-sourced in
@@ -366,30 +332,36 @@ lingtai/
 > (transcript / graph_hits) are envelope-layer independent entries, not stages
 > of the hybrid pipeline); the facade keeps one-line delegations plus the three component
 > injectors (embedder/reranker/query-rewriter), and the `WriteHooks`/`LedgerHooks`
-> impls stay in core forwarding to the engine. `lingtai-graph` has landed
+> impls sit in the facade (lingtai-memory::facade since batch 13b), forwarding to the
+> engine. `lingtai-graph` has landed
 > (batch 8) — the graph domain: the `GraphBackend` trait with its three
 > implementations (Relational recursive CTE / AGE openCypher / Neo4j bolt) moved
-> in from lingtai-core, which sheds the sqlx/neo4rs production deps (sqlx stays
-> dev-only for the handoffs test tooling) and keeps the graph.rs path shim plus
-> the root re-exports; `GraphService` (the graph/edge-mirror/entity-graph three
+> in from core (which thereby shed its sqlx/neo4rs production deps; sqlx stayed
+> dev-only there for the handoffs test tooling until the crate retired in batch 13b); `GraphService` (the graph/edge-mirror/entity-graph three
 > slots + 9 methods) and the `hits.rs` primitives (GraphHit family /
 > graph_hits_anchor / the search_graph_hits pipeline) re-homed off the `Lingtai`
 > facade (one-line delegations; the three slots merged into one facade slot).
 > A transitional dev-dep circle came with it: the facade-level integration
-> tests (tests/facade.rs) asserted through lingtai-core, so lingtai-graph
+> tests (tests/facade.rs) asserted through the core crate, so lingtai-graph
 > dev-depped core while core production-depped graph — both linking the same
 > rlib (the E0277 double-copy deadlock's solution; that is why those tests
 > lived in the integration target rather than the lib's embedded tests). The
 > transitional face closed in batch 12: tests/facade.rs retired — the
 > mirror-failure and live-Neo4j cases re-homed as GraphService+Store-layer
 > assertions in the lib's embedded tests, the default-assembly case moved to
-> core's graph.rs facade_tests, from_graph/wipe_for_test demoted to private
+> the core-side facade tests (re-homed to lingtai-memory's
+> tests/graph_default in batch 13b), from_graph/wipe_for_test demoted to private
 > + cfg(test), and the graph dev-deps collapsed to tempfile only (the circle
-> is gone; core→graph stays the legal production edge). Batch 8 also narrowed the
+> is gone). Batch 8 also narrowed the
 > SearchEngine field face — the two pub fields (index/transcript_index) went
 > private, five narrow delegate methods now the public face (a batch-6
-> deferral paid off). With the graph domain homed, the facade is thus left
-> with the export thin shells and infra (batches 11–13 home each).
+> deferral paid off). Batches 11–13 homed the remaining shells (MCP tool
+> renames, the CLI noun-verb tree), and batch 13b retired the core crate
+> itself: the `Lingtai` composite facade landed whole in
+> `lingtai-memory::facade` (D-1; the http/i18n/redact entity modules went to
+> lingtai-llm::http / lingtai-types::i18n / lingtai-dream::redact along the
+> way), the workspace reaching its terminal 12-crate shape with zero behavior
+> drift (162 tests migrated conservation-locked).
 > `lingtai-identity` has landed (batch 9) — the identity/auth domain carved
 > out of lingtai-server (not off the core facade: the auth implementation had
 > lived server-side since M50/M73): the auth middleware's nine segments became
@@ -436,7 +408,7 @@ lingtai/
 > dispatch-recording test), and the config example turned into the real
 > reference config (every effective key with its default; capability keys
 > as commented examples — see [docs/configuration.md](configuration.md)).
-> The tree above is the transitional shape and rolls forward as batches land.
+> The tree above is the terminal 12-crate shape; the per-batch landing history lives in the SDD ledgers (`.superpowers/sdd/`).
 
 ### 2.3 Runtime Modes and Ports
 
@@ -479,7 +451,7 @@ Since M97 the two human-facing surfaces are bilingual (Chinese/English); the Age
 - Both defaults equal the pre-M97 posture, so the default paths are zero-drift (the Web UI was Chinese; CLI prose was mostly Chinese — the M97-R4 erratum). `RUST_LOG` diagnostic logging stays English on both faces.
 - Everything on the wire is the lowercase string `zh` / `en`; inputs are normalized before matching (`ZH`, `zh-CN` → zh), and unknown values fall back silently to the face default — never an error. `Accept-Language` parsing honors q values (RFC 7231: bare entries weigh q=1.0, first entry wins ties — M97-R2). Pure-JS pages auto-detect from `navigator.language` (browser side) while the server-rendered entries read `Accept-Language` — same priority shape, different detection source.
 - Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (607 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (shell `<title>` / `<html lang>`, the ui.rs fragments, the login three faces) live in `lingtai-server/locales/ui.yml` (83 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (74 keys). Key-set guards lock zh/en parity on all three dictionaries.
-- **rust-i18n 4** carries the two Rust-side YAML dictionaries — `_version: 2` one-file bilingual form, compile-time embedded, miss → zh fallback → the key itself; interpolation is `%{name}` (the JS side's `{name}` coexists, each documented at its call site). The two consumers differ in shape, each matching its concurrency model: serve is per-request multilingual, so every lookup passes the locale explicitly (`t!(key, locale = …)` — no global `set_locale`, which concurrent requests would trample); the CLI is process-level single-language, so the entry point resolves once (`--lang` / `LT_LANG` / default) and calls `rust_i18n::set_locale` globally. The `Lang` enum and the negotiation primitives (normalization, Accept-Language q parsing) are single-sourced in `lingtai-core`'s `i18n` module — rust-i18n itself does no negotiating.
+- **rust-i18n 4** carries the two Rust-side YAML dictionaries — `_version: 2` one-file bilingual form, compile-time embedded, miss → zh fallback → the key itself; interpolation is `%{name}` (the JS side's `{name}` coexists, each documented at its call site). The two consumers differ in shape, each matching its concurrency model: serve is per-request multilingual, so every lookup passes the locale explicitly (`t!(key, locale = …)` — no global `set_locale`, which concurrent requests would trample); the CLI is process-level single-language, so the entry point resolves once (`--lang` / `LT_LANG` / default) and calls `rust_i18n::set_locale` globally. The `Lang` enum and the negotiation primitives (normalization, Accept-Language q parsing) are single-sourced in `lingtai-types::i18n` (moved there from the core crate's i18n module in batch 13b) — rust-i18n itself does no negotiating.
 
 ## 3. Data Model (What Is Stored)
 
@@ -996,7 +968,7 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 | MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
 | `POST /{id}/status` / rollback | Human adjudication actions themselves |
 | UI forms | All of them edit/adjudicate/rollback (no create form) |
-| `POST /api/capture` / MCP `session_capture` | transcripts/events (not memory writes); both go through the core facade `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
+| `POST /api/capture` / MCP `session_capture` | transcripts/events (not memory writes); both go through the Lingtai facade's `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
 
 ### 5.2 The require_approval Write Gate
 
@@ -1417,7 +1389,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 **The gated self-edit form (agents edit by proposal).**
 
-- Approval flows through the single adjudication face (`POST /{id}/status` / the UI status button, Admin gate unchanged), where the core facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
+- Approval flows through the single adjudication face (`POST /{id}/status` / the UI status button, Admin gate unchanged), where the Lingtai facade detects a proposal row and applies it in **one transaction** (edit: version-chain snapshot then full-content rewrite + re-embed; deprecate: target to conflict — "outdated but traceable"; the proposal row archives in the same transaction; rejection archives the proposal row only, the target untouched).
 - At most one open proposal per target (edit/deprecate alike); audit events `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` record the proposal lifecycle without memory bodies.
 - Trust boundary (declared): on the direct face, team/project-scope targets are proposable by the operator (the trusted-operator doctrine — the approval gate stays Admin); personal targets carry an owner self-check mirroring source_view.
 

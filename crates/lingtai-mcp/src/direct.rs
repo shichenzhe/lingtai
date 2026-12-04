@@ -1,4 +1,4 @@
-//! `DirectBackend`：serve 端直连 lingtai-core 的 [`MemoryBackend`] 实现。
+//! `DirectBackend`：serve 端直连 Lingtai 门面（lingtai-memory）的 [`MemoryBackend`] 实现。
 //!
 //! M3-1 起 core 的 store 数据面经 async trait（阻塞池桥接在 SQLite 实现
 //! 内部），本层直接 await；`search` 走 `Lingtai::hybrid_search`

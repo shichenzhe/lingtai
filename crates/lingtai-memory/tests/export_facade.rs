@@ -1,5 +1,5 @@
 //! 导出面门面行为测试（P-2 整文件落 memory：6 件 SqliteStore 直构 +
-//! 2 件经门面播种）。批 13b T5 自 lingtai-core src/export.rs 平移，
+//! 2 件经门面播种）。批 13b T5 自 core 时代 src/export.rs 平移，
 //! 断言零改——`super::` shim glob 引用展开为 canonical 路径
 //!（`super::tests::list_snapshot` 为本文件内夹具，去壳后直接可见）。
 

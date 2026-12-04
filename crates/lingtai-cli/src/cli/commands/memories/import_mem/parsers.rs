@@ -561,7 +561,7 @@ fn rule_title(body: &str, description: Option<&str>, path: &Path) -> String {
 /// 的 300 字同口径（R-M55-3 截断哲学：description 才截断）。
 const DESCRIPTION_TITLE_MAX_CHARS: usize = 300;
 
-/// 合法记忆类型判定（lingtai-core 单一事实源：episodic|semantic|
+/// 合法记忆类型判定（lingtai-types 单一事实源：episodic|semantic|
 /// procedural|feedback|user）。
 fn is_legal_memory_type(s: &str) -> bool {
     lingtai_types::model::MemoryType::from_str(s.trim()).is_ok()

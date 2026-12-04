@@ -140,7 +140,7 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             // M25（spec §12.21，R-M25-1/2/4）：守卫连接 split-brain 探活
             // ——周期经守卫连接自身跑锁持有自检；失败/失锁 → 生产闭包
             // error! + exit(1) fail-closed（宁可停服不可双写；测试注入
-            // 面在 lingtai-core pg 用例）。guard_probe_secs=0 → 不 spawn
+            // 面在 lingtai-store pg 用例）。guard_probe_secs=0 → 不 spawn
             //（逃生舱，回 M20 行为）；成功静默零日志。M49（spec §2）：
             // api 角色不持守卫连接，不 spawn 探活（core 侧对 None 形态
             // 亦短路——双保险）。图后端三分派分支共用，故置于 match

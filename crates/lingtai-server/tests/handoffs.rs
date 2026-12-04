@@ -40,7 +40,7 @@
 //! - direction 校验统一（携带项）：超管分支不再静默忽略非法值
 //!   （?direction=sideways → 400）。
 //!
-//! PG 等价（handoff_reachable 脏行防御谓词，R-M46-3-2）在 lingtai-core
+//! PG 等价（handoff_reachable 脏行防御谓词，R-M46-3-2）在 lingtai-store
 //! tests/handoffs.rs 双臂等价套锁定；本文件走 sqlite 生产全链。
 
 mod common;

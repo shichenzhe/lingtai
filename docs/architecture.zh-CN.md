@@ -31,7 +31,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 | 面 | 数 |
 |---|---|
-| Crate | 13 个（`types` / `store` / `llm` / `core` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `serve` / `cli`）+ 1 个集成目录 |
+| Crate | 12 个（`types` / `store` / `llm` / `memory` / `search` / `graph` / `identity` / `dream` / `ingest` / `mcp` / `server` / `cli`）+ 1 个集成目录 |
 | 核心表 | 19 张（migrations v1..v25、PG 链 v1..v26——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | 29 条路由（零 JS） |
@@ -47,7 +47,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 
 ### 2.1 五层鸟瞰
 
-- **L0——底账（存储）。** 存储抽象现居 `lingtai-store`（批 2；`lingtai-core` 留路径 shim）：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。批 3 起两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以九个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
+- **L0——底账（存储）。** 存储抽象现居 `lingtai-store`（批 2）：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。批 3 起两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以九个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
 - **L1——服务（`lingtai-server`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、零 JS Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
 - **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、decay 衰减、link 连边、entity 实体抽取、promote 晋升共享。采集适配层从 11 家 Agent 格式加一个 docs 通道喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
 - **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十一件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。M95 在工具面之外增补 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，§6.7），资源订阅通知经 `subscriptions/listen` 点亮。
@@ -64,8 +64,8 @@ lingtai/
 │   │                    #   （选择器）、pointer.rs（`lt:t:` 纯解析原语，
 │   │                    #   dream/MCP/REST 同源消费）、reasons.rs（事件
 │   │                    #   reason 常量）
-│   ├── lingtai-store    # 存储落地（批 2；lingtai-core 保留路径 shim）：
-│   │                    #   StoreBackend 契约 + 两个等价后端 + Store 门面
+│   ├── lingtai-store    # 存储落地（批 2）：StoreBackend 契约 + 两个等价
+│   │                    #   后端 + Store 门面
 │   │                    #   13 窄视图（views.rs；消费方经视图访问，禁止
 │   │                    #   传递整 Store）
 │   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role
@@ -84,9 +84,8 @@ lingtai/
 │   │   ├── tpointer_store.rs  # 展示语义指针 resolver（复合 StoreBackend；
 │   │   │                #   纯解析原语在 lingtai-types::pointer）
 │   │   └── export.rs    #   Markdown 逃生舱导出（批 5：compliance 面自
-│   │   │                #   lingtai-core 迁入，core 留 shim）
-│   ├── lingtai-llm      # LLM 客户端落地（批 4；lingtai-core 保留 llm.rs shim）：
-│   │                    #   OpenAI 兼容、端口分文件——
+│   │   │                #   core 迁入）
+│   ├── lingtai-llm      # LLM 客户端落地（批 4），OpenAI 兼容、端口分文件——
 │   │   ├── chat.rs      #   ChatClient（补全；缺省 60s 总超时，with_timeout_secs
 │   │   │                #   可收紧预算）
 │   │   ├── embed.rs     #   EmbedClient（embed / embed_queries）
@@ -94,8 +93,8 @@ lingtai/
 │   │   │                #   Reranker HTTP 客户端（批 6 T1 自 core vector.rs
 │   │   │                #   归位；5 wiremock 测试随迁）
 │   │   └── config.rs    #   ChatCfg / EmbedCfg（[llm.*] 配置面）
-│   ├── lingtai-memory   # 记忆写入域落地（批 5；依赖 types+store，Lingtai
-│   │                    #   门面保留一行委托）——
+│   ├── lingtai-memory   # 记忆写入域落地（批 5；批 13b 增 search/graph/llm
+│   │                    #   三依赖——核心域最上层 crate）——
 │   │   ├── events.rs    #   events 表审计常量单源（12 个 = 10 事件 kind +
 │   │   │                #   2 辅助 INVALIDATE_ACTOR/INVALIDATE_EVENT_IDS_MAX；
 │   │   │                #   值逐字节不变，旧式 *_EVENT_KIND 统一 EVENT_* 前缀）
@@ -105,13 +104,18 @@ lingtai/
 │   │   ├── ledger.rs    #   LedgerService——5 个底账方法（capture /
 │   │   │                #   capture_timed / index_transcript / deindex_transcript /
 │   │   │                #   invalidate_transcript_memories）
-│   │   └── hooks.rs     #   跨域检索副作用端口：WriteHooks（sync_index /
+│   │   ├── hooks.rs     #   跨域检索副作用端口：WriteHooks（sync_index /
 │   │   │                #   embed_memory / index_add / bm25_search）+ LedgerHooks
 │   │   │                #   （transcript_indexable / embed_transcript /
 │   │   │                #   transcript_index_add / transcript_index_delete，
-│   │   │                #   supertrait = WriteHooks）；core 的 Lingtai 实现之
+│   │   │                #   supertrait = WriteHooks）；Lingtai 门面实现之
 │   │   │                #   （批 6 起转发 lingtai-search 引擎）；服务按调用经
 │   │   │                #   mem_svc()/ledger_svc() 构造——无 Arc 环
+│   │   └── facade.rs    #   Lingtai 组合门面（批 13b 自退役的 core 迁入）：
+│   │                    #   open/open_with_dims/open_with_backend 装配 +
+│   │                    #   assemble + 57 pub 方法族 + WriteHooks/
+│   │                    #   LedgerHooks impl + snapshot/index_view；产线由
+│   │                    #   server/mcp/dream 持有，cli 测试夹具亦用
 │   ├── lingtai-search   # 检索域落地（批 6；依赖 types+store+llm，Lingtai
 │   │                    #   门面保留一行委托）——
 │   │   ├── engine.rs    #   SearchEngine——门面检索方法族迁入（BM25/向量
@@ -189,34 +193,6 @@ lingtai/
 │   │   └── oauth.rs        #   内置轻量 AS：五端点组（well-known×2 /
 │   │                    #   register / authorize / token）+ PKCE S256 +
 │   │                    #   JWT 签发（OAuthCtx 状态面由组合根装配）
-│   ├── lingtai-core     # 领域内核（无 axum 依赖面）——存储面、LLM 客户端、
-│   │                    #   记忆/底账写入服务、检索面与图谱域已迁出（backend/
-│   │                    #   sqlite/pg/export → lingtai-store、model/query/
-│   │                    #   pointer → lingtai-types、chat/embed/rerank/config
-│   │                    #   → lingtai-llm、memory-write 18 + 底账 5 →
-│   │                    #   lingtai-memory、index/vector/timeannot +
-│   │                    #   SearchEngine → lingtai-search、GraphBackend ×3 +
-│   │                    #   GraphService + graph_hits → lingtai-graph——
-│   │                    #   core 产线依赖零驱动，门面均一行委托）；旧路径
-│   │                    #   （backend.rs/sqlite.rs/pg.rs/model.rs/tpointer.rs/
-│   │                    #   llm.rs/index.rs/vector.rs/timeannot.rs/export.rs/
-│   │                    #   graph.rs）过渡期保留为 re-export shim
-│   │   ├── graph.rs     #   shim——GraphBackend 适配层（三实现）已迁
-│   │   │                #   lingtai-graph（批 8）；根 re-export 保旧路径存活
-│   │   ├── lib.rs       #   Lingtai 门面：检索 pub 方法一行委托 lingtai-search
-│   │   │                #   引擎（另留 embedder/reranker/query-rewriter 三注入器）、
-│   │   │                #   WriteHooks/LedgerHooks impl 留此转发引擎；图谱面
-│   │   │                #   （graph_hits + neighborhood + 3 setter）一行委托
-│   │   │                #   lingtai-graph 的 GraphService
-│   │   ├── vector.rs    #   shim——向量召回部件（Embedder/Reranker 包装 +
-│   │   │                #   融合纯函数）已迁 lingtai-search（批 6）；Reranker
-│   │   │                #   HTTP 客户端归 lingtai-llm::rerank（批 6 T1）
-│   │   ├── redact.rs    #   16+ 敏感模式正则库 redact_text -> (String, usize)
-│   │   ├── index.rs     #   shim——tantivy BM25 索引（Indexer/
-│   │   │                #   TranscriptIndexer）已迁 lingtai-search（批 6）
-│   │   ├── timeannot.rs #   shim——时间标注原语已迁 lingtai-search（批 6）
-│   │   └── export.rs    #   shim——Markdown 逃生舱导出已迁 lingtai-store（批 5）；
-│   │   │                #   8 个内嵌测试留驻（其中 2 个经 Lingtai 门面建库断言）
 │   ├── lingtai-ingest   # 多 Agent 会话采集适配层：adapters/ registry 11 家实现
 │   │                    #   （claude-code/codex/gemini-cli/opencode/pi/cursor/
 │   │                    #   trae/workbuddy/deepseek-harness/qoder/docs；另有
@@ -273,8 +249,8 @@ lingtai/
 └── config.server.example.toml  # PG 团队部署模板（同键集）
 ```
 
-> **迁移中（crate 重构，2026-12-02 起）**：`lingtai-types` 已落地（批 1）——
-> model/query/pointer 原语迁入该 crate，lingtai-core 保留路径兼容 re-export shim。
+> **crate 重构（2026-12-02 → 2026-12-04，已收口为 12-crate 终态）**：`lingtai-types` 已落地（批 1）——
+> model/query/pointer 原语迁入该 crate。
 > `lingtai-store` 已落地（批 2：backend/sqlite/pg 迁入 + `Store` 门面 13 窄视图 +
 > 契约清退 8 个零生产调用的孤儿方法），其第二波随批 3 落地——方言 IR
 > （`query_ir.rs`：WHERE 构造单源）、`v_scope_visible` 四通道可见性视图（内联
@@ -282,17 +258,16 @@ lingtai/
 > （`purge_ir.rs`）、SQLite 迁移折叠两段式（与 PG 对齐）、CoreError::Db(String)
 > 驱动解耦（lingtai-types 不带 DB 驱动）。`lingtai-llm` 已落地（批 4）——
 > OpenAI 兼容客户端端口分文件（chat/embed/rerank/config 四文件），
-> `RerankFormat` 随迁（解除 llm → vector 依赖），lingtai-core 保留 `llm.rs`
-> shim 与 `vector::RerankFormat` re-export。`lingtai-memory` 已落地（批 5）——
+> `RerankFormat` 随迁（解除 llm → vector 依赖）。`lingtai-memory` 已落地（批 5）——
 > 记忆写入域（下游 types+store）：events 表审计常量收敛 `events.rs` 单点（12 个
 > 常量 = 10 事件 kind + 2 辅助 INVALIDATE_ACTOR/INVALIDATE_EVENT_IDS_MAX、
 > 值逐字节不变、旧式 `*_EVENT_KIND` 统一 `EVENT_*` 前缀），18 个记忆写入迁移体
 > （16 pub + 2 私有 audit）与 5 个底账方法自 `Lingtai` 门面迁入 `MemoryService`/`LedgerService`
 > （门面保留一行委托；`index_transcript` 零消费委托已删），跨域检索副作用经
-> `WriteHooks`/`LedgerHooks` 端口注入（core 的 Lingtai 实现，批 6 起转发
-> lingtai-search 引擎），`export.rs` 归 `lingtai-store`（compliance 面同居，core
-> 留 re-export shim 与内嵌测试）。`lingtai-search` 已落地（批 6）——检索面：
-> index/vector/timeannot 自 lingtai-core 迁入（core 留路径 shim），`Reranker`
+> `WriteHooks`/`LedgerHooks` 端口注入（Lingtai 门面实现，批 6 起转发
+> lingtai-search 引擎），`export.rs` 归 `lingtai-store`（compliance 面同居，
+> 内嵌测试批 13b 随迁）。`lingtai-search` 已落地（批 6）——检索面：
+> index/vector/timeannot 自 core 迁入，`Reranker`
 > HTTP 客户端归 `lingtai-llm::rerank`（T1，5 wiremock 测试随迁），门面检索方法族
 > 落到 `SearchEngine`、`SearchTuning` 将 13 个调参 setter 收敛为单一结构一次赋值
 > （serve 启动 13 次 set_* 归一为一次 apply；钳制语义在 `normalized()` 单点），
@@ -300,25 +275,29 @@ lingtai/
 > 零变化；七阶段：rewrite → time_bounds → channel_dispatch → dual_recall →
 > fuse → rerank → filter_and_touch——附加通道 transcript/graph_hits 为包络层
 > 独立入口，不在 hybrid 管线内）；门面保留一行委托与三部件注入器（embedder/reranker/query-rewriter），
-> `WriteHooks`/`LedgerHooks` impl 留 core 转发引擎。`lingtai-graph` 已落地
+> `WriteHooks`/`LedgerHooks` impl 随门面落 `lingtai-memory::facade`（批 13b）转发引擎。`lingtai-graph` 已落地
 > （批 8）——图谱域：GraphBackend trait 三实现（Relational 递归 CTE / AGE
-> openCypher / Neo4j bolt）自 lingtai-core 迁入——core 卸下 sqlx/neo4rs 产线
-> 依赖（sqlx 留 dev-deps 供 handoffs 测试工具面）、保 graph.rs 路径 shim 与
-> 根 re-export；GraphService（graph/边镜像/实体图谱三槽 + 9 方法）与
+> openCypher / Neo4j bolt）自 core 迁入——core 由此卸下 sqlx/neo4rs 产线
+> 依赖（sqlx 在彼处留 dev-deps 供 handoffs 测试工具面，直至批 13b 退役）；
+> GraphService（graph/边镜像/实体图谱三槽 + 9 方法）与
 > hits.rs 原语（GraphHit 族 / graph_hits_anchor / search_graph_hits 管线）
 > 自 `Lingtai` 门面归位（一行委托；三槽并入门面单槽）。随之而来的是过渡期
-> dev-dep 循环——门面级集成测试（tests/facade.rs）经 lingtai-core 断言，
+> dev-dep 循环——门面级集成测试（tests/facade.rs）经 core 断言，
 > lingtai-graph dev 依赖 core 而 core 产线依赖 graph——两目标链接同一
 > rlib（E0277 双副本死结的解法；也是这些测试驻 integration 目标而非 lib
 > 内嵌测试的原因）。过渡面批 12 已收敛：tests/facade.rs 退役——镜像失败
 > 与真容器两用例降级为 GraphService+Store 层断言内联 lib 内嵌测试、缺省
-> 装配用例归 core 侧 graph.rs facade_tests、from_graph/wipe_for_test 过渡
-> 面降私+cfg(test) 门，graph dev-deps 收敛到仅 tempfile（循环归零；
-> core→graph 正向产线边保留）。批 8 并收窄了 SearchEngine 字段面——
+> 装配用例归 core 侧 graph.rs facade_tests（批 13b 重迁 lingtai-memory
+> tests/graph_default）、from_graph/wipe_for_test 过渡
+> 面降私+cfg(test) 门，graph dev-deps 收敛到仅 tempfile（循环归零）。
+> 批 8 并收窄了 SearchEngine 字段面——
 > index/transcript_index 两个 pub 字段转 private、5 个窄委托方法为公开面
-> （批 6 递延清偿）。图域已归位，门面现余 export 薄壳/infra（批 11-13
-> 各归位）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-server
-> 刻出（非 core 门面迁出：auth 实现自 M50/M73 起就住在 serve 侧）：
+> （批 6 递延清偿）。批 11-13 归位余下薄壳（MCP 工具改名、CLI 名词-动词树），
+> 批 13b 退役 core 本体：`Lingtai` 组合门面整体落 `lingtai-memory::facade`
+> （D-1；http/i18n/redact 三实体模块随批分赴 lingtai-llm::http /
+> lingtai-types::i18n / lingtai-dream::redact），workspace 达成 12-crate
+> 终态构成、行为零漂移（162 件测试守恒迁移）。`lingtai-identity` 已落地（批 9）——身份/鉴权域自 lingtai-server
+> 刻出（非自 core 门面：auth 实现自 M50/M73 起就住在 serve 侧）——
 > auth_mw 九段判定→AuthStep 显式有序链（`default_chain()` 装配序单点、
 > `auth_mw` 薄编排），放行表 `PUBLIC_PATHS` 与路由挂载同源声明，
 > OAuth AS（五端点组 + JWT HS256 签发手写）与 LDAP `login_core` 六步管道
@@ -349,7 +328,7 @@ lingtai/
 > （执行序唯一真消费单点，serve 侧分派记录测试互锁），配置示例件转
 > 真实参考配置（全部生效键带缺省值；能力段键注释示例——见
 > [docs/configuration.zh-CN.md](configuration.zh-CN.md)）。上图为
-> 过渡态拓扑，随批次落地滚动更新。
+> 上图即 12-crate 终态构成；各批次落地史见 SDD 账本（`.superpowers/sdd/`）。
 
 ### 2.3 运行模式与端口
 
@@ -392,7 +371,7 @@ M97 起两个人类可见面中英双语；Agent 面刻意不动——MCP 工具
 - 两缺省都等于 M97 前现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主，M97-R4 勘误口径）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜——M97-R2）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
 - 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 607 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端渲染段**（壳页 `<title>`/`<html lang>`、ui.rs 拼装片段、login 三面）在 `lingtai-server/locales/ui.yml`（83 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
-- **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-core` `i18n` 模块——rust-i18n 自身不做协商。
+- **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-types::i18n`（批 13b 自 core 的 i18n 模块迁入）——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
 
@@ -891,7 +870,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 | MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | 创建独立 **pending 提案行**（全内容快照；`sources` 携指向目标的 `lt:edit:` / `lt:deprecate:` 指针）——提案 open 期间目标行零改动；提案行不可检索（pending 过滤既有覆盖），与一切 pending 写入同一规则 |
 | `POST /{id}/status` / rollback | 人工裁决动作本身 |
 | UI 表单 | 全部是编辑/裁决/回滚（无新建表单） |
-| `POST /api/capture` / MCP `session_capture` | transcripts/事件（非记忆写入）；同经 core 门面 `capture_transcript` 单点——三态判定（Unchanged/Growth/Rewrite，纯字节比较）+ Rewrite 且 `[dream] invalidate_on_rewrite`（缺省 true）时旧 source 记忆**软失效**置 conflict（`memories.invalidated` 事件审计，REST/MCP direct 两面行为一致；REST 恒 204、MCP 回 "ok" 不变） |
+| `POST /api/capture` / MCP `session_capture` | transcripts/事件（非记忆写入）；同经 Lingtai 门面 `capture_transcript` 单点——三态判定（Unchanged/Growth/Rewrite，纯字节比较）+ Rewrite 且 `[dream] invalidate_on_rewrite`（缺省 true）时旧 source 记忆**软失效**置 conflict（`memories.invalidated` 事件审计，REST/MCP direct 两面行为一致；REST 恒 204、MCP 回 "ok" 不变） |
 
 ### 5.2 require_approval 写入门禁
 
@@ -1307,7 +1286,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 **过门禁自编辑形态（agent 只走提案）。**
 
-- 批准走唯一裁决面（`POST /{id}/status` / UI 状态按钮，Admin 门不变）。core 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
+- 批准走唯一裁决面（`POST /{id}/status` / UI 状态按钮，Admin 门不变）。Lingtai 门面在该处检测提案行并**单事务** apply：edit 先版本链快照再全量改写 + 重嵌；deprecate 把目标置 conflict（「过时勿信但可追溯」）；提案行同事务归档；驳回只归档提案行，目标不动。
 - 每目标同时至多一条 open 提案（edit/deprecate 不分）；审计事件 `memory.edit_proposed` / `memory.deprecate_proposed` / `memory.edit_applied` / `memory.deprecate_applied` 记录提案生命周期，不含记忆正文。
 - 信任边界（如实记）：direct 面 team/project 目标操作员可提案（受信操作员原则——批准门仍在 Admin）；personal 目标有镜像 source_view 的 owner 自查门。
 

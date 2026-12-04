@@ -28,7 +28,6 @@ notify.workspace = true
 notify-debouncer-full.workspace = true
 lingtai-server.workspace = true
 lingtai-mcp.workspace = true
-lingtai-core.workspace = true
 lingtai-llm.workspace = true
 lingtai-ingest.workspace = true
 lingtai-types.workspace = true

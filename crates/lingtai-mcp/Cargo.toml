@@ -15,7 +15,6 @@ rmcp.workspace = true
 # （rmcp/axum 同源，Cargo.lock 既有 1.5.0），非新第三方。
 http = "1"
 thiserror.workspace = true
-lingtai-core.workspace = true
 # 批 13b T4（D-1 甲）：DirectBackend `pub lt` 槽持有 `Arc<Lingtai>`——
 # 门面本体迁 lingtai-memory::facade
 lingtai-memory.workspace = true

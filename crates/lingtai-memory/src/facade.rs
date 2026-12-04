@@ -1,4 +1,4 @@
-//! Lingtai 组合门面（批 13b 自 lingtai-core 迁入，D-1 甲）：组合存储
+//! Lingtai 组合门面（批 13b 自 core 迁入，D-1 甲）：组合存储
 //! 后端（`Arc<dyn StoreBackend>`）+ 检索引擎 + 图谱服务三槽装配，写路径
 //! 经 MemoryService/LedgerService（hooks 端口由本门面实现）。
 

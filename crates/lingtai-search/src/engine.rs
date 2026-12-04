@@ -1,7 +1,7 @@
 //! 检索引擎：Lingtai 门面检索方法族的领域实现（BM25/向量双路融合 +
 //! rerank + transcripts 段通道 + 嵌入回填），组合索引部件与存储视图。
 //! 调参经 [`SearchTuning`] 一次赋值（原 13 个 set_* 收敛）；门面
-//! （lingtai-core）持本引擎并一行委托。
+//! （lingtai-memory::facade）持本引擎并一行委托。
 
 use std::collections::HashMap;
 use std::path::Path;

@@ -1,5 +1,5 @@
 //! hybrid 检索面门面行为测试（M2-9 起累积；批 13b T5 自
-//! lingtai-core lib.rs `hybrid_tests` 整段平移，P-1 落 memory——
+//! core 时代 lib.rs `hybrid_tests` 整段平移，P-1 落 memory——
 //! 播种/底账/调参全走门面写路径，断言零改，仅路径按切换表换）。
 
 // ---- M2-9：向量召回 + RRF 融合 + 条件 rerank（门面行为测试） ----

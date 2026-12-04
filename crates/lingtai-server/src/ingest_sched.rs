@@ -40,7 +40,7 @@ use crate::sched;
 use crate::{AppState, ServeConfig};
 
 /// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
-/// lingtai-ingest、ChatClient 在 lingtai-core，serve 消费侧直 impl 不
+/// lingtai-ingest、ChatClient 在 lingtai-llm，serve 消费侧直 impl 不
 /// 合法，newtype 一层桥接；与 CLI 侧各 impl 本地类型合法不冲突；
 /// ingest 仍零 core 依赖）。
 struct VisionChatClient(lingtai_llm::ChatClient);

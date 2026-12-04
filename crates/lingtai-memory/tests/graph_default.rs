@@ -1,5 +1,5 @@
 //! 缺省 RelationalGraph 装配用例（门面 open 链组合断言）。批 13b
-//! T5 自 lingtai-core src/graph.rs `facade_tests` 平移，断言零改。
+//! T5 自 core 时代 src/graph.rs `facade_tests` 平移，断言零改。
 
 use lingtai_memory::Lingtai;
 use lingtai_store::backend::*;

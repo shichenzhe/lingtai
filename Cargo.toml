@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lingtai-core", "crates/lingtai-store", "crates/lingtai-types", "crates/lingtai-llm", "crates/lingtai-memory", "crates/lingtai-search", "crates/lingtai-mcp", "crates/lingtai-server", "crates/lingtai-cli", "crates/lingtai-dream", "crates/lingtai-ingest", "crates/lingtai-graph", "crates/lingtai-identity"]
+members = ["crates/lingtai-store", "crates/lingtai-types", "crates/lingtai-llm", "crates/lingtai-memory", "crates/lingtai-search", "crates/lingtai-mcp", "crates/lingtai-server", "crates/lingtai-cli", "crates/lingtai-dream", "crates/lingtai-ingest", "crates/lingtai-graph", "crates/lingtai-identity"]
 
 # [profile.dev]（2026-12-02 编译性能治理）：59 个集成测试二进制 + 94GB
 # incremental 缓存的体积根源是完整变量级调试信息（core rlib 77MB、
@@ -69,7 +69,6 @@ ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-
 # 定在根（cargo 禁止成员覆盖 workspace 依赖的 default-features），格式
 # feature 由消费成员自带
 image = { version = "0.25", default-features = false }
-lingtai-core = { path = "crates/lingtai-core" }
 lingtai-types = { path = "crates/lingtai-types" }
 lingtai-store = { path = "crates/lingtai-store" }
 lingtai-llm = { path = "crates/lingtai-llm" }

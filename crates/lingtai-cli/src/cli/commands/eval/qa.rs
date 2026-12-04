@@ -316,7 +316,7 @@ pub(super) fn judge_user(question: &str, gold: &str, candidate: &str) -> String 
     )
 }
 
-/// QA 生成空 content 错误判别（M91 T8e）：lingtai-core 对 thinking 模型
+/// QA 生成空 content 错误判别（M91 T8e）：lingtai-llm 对 thinking 模型
 /// 正文留空的 bail 文案锚（`response has empty content`——core 侧字符串
 /// bail 无类型面，eval 侧按文案判别；生产面零改动）。
 fn is_empty_content_err(e: &anyhow::Error) -> bool {

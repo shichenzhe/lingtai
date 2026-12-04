@@ -1,6 +1,6 @@
 //! lingtai-mcp：`MemoryBackend` 后端契约 + MCP 工具服务器（rmcp）。
 //!
-//! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-core；
+//! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-memory 的 Lingtai 门面；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-server 的 HTTP API。
 //! - [`MemServer`] 用 rmcp 把十一个固定工具（`memory_search`/`memory_get`/
 //!   `memory_add`/`session_capture`/`source_view`——M31 起第五件，spec §A4-2；

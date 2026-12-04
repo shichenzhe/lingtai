@@ -1,4 +1,4 @@
-//! DirectBackend 集成测试：真实 lingtai-core 往返（TDD Step 1，先于实现）。
+//! DirectBackend 集成测试：真实 Lingtai 门面往返（TDD Step 1，先于实现）。
 
 use std::path::Path;
 use std::sync::Arc;

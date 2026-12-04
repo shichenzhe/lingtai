@@ -1,5 +1,5 @@
 //! PG 门面行为测试（双后端等价矩阵 + pg_search 主路径 + 快照件）。
-//! 批 13b T5 自 lingtai-core src/pg.rs `facade_tests` 平移：原
+//! 批 13b T5 自 core 时代 src/pg.rs `facade_tests` 平移：原
 //! `use super::*`（shim glob）展开为 canonical 显式行，断言零改。
 
 use lingtai_memory::Lingtai;

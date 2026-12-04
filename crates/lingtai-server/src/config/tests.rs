@@ -427,9 +427,9 @@ async fn factory_postgres_unknown_graph_backend_errors_clearly() {
 /// AGE 主路径 open 链冒烟（M23）：AGE DSN 真容器（15436 三库矩阵）（`LINGTAI_TEST_AGE_DSN`
 /// skip-if-missing 门）——graph_backend="age" 时 open 成功 = 扩展预检
 /// + 专用池 + 图就位 + 钩子注入 + 启动 rebuild 全链过；门面邻域查询
-/// 可用（空库空集）。**注意**：该容器测试库由 lingtai-core graph_tests
-/// 串行锁管理——本用例只读（无写入无 truncate），与 core 用例并发
-/// 只读安全；AGE 容器业务表清理由 core 夹具自理。
+/// 可用（空库空集）。**注意**：该容器测试库由 lingtai-graph 的
+/// graph_hits 测试串行锁管理——本用例只读（无写入无 truncate），
+/// 并发只读安全；AGE 容器业务表清理由其夹具自理。
 #[tokio::test]
 async fn factory_postgres_age_backend_opens_end_to_end() {
     let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
@@ -448,7 +448,7 @@ async fn factory_postgres_age_backend_opens_end_to_end() {
     // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
     // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
     // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
-    // 判定逻辑由 lingtai-core 的注入回调用例回归。本用例尾部虽
+    // 判定逻辑由 lingtai-memory pg_facade 用例的注入回调回归。本用例尾部虽
     // 无 DROP，保守同款（探活任务钉守卫连接至进程存续）。
     cfg.storage.postgres.guard_probe_secs = 0;
     let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
@@ -1540,7 +1540,7 @@ async fn factory_sqlite_default_opens_and_wires_dims() {
 }
 
 /// PG 工厂集成（挂 LINGTAI_TEST_PG_DSN，未设 skip-warn）：自建独立临时库
-/// ——lingtai-core 的 PG 用例共享 lingtai_test 且以**进程内**锁串行，
+/// ——lingtai-memory 的 PG 用例共享 lingtai_test 且以**进程内**锁串行，
 /// 跨 crate 测试进程无法共享该锁，独立库杜绝互踩。M16：该容器
 ///（pgvector:pg16，无 pg_search）显式 `bm25_backend = "tantivy"`
 /// 逃生舱（= M16 前现状；pg_search 主路径工厂由 pg.rs 的
@@ -1577,7 +1577,7 @@ async fn factory_pg_backend_integration_env_gated() {
     // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
     // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
     // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
-    // 判定逻辑由 lingtai-core 的注入回调用例回归。本用例末尾即
+    // 判定逻辑由 lingtai-memory pg_facade 用例的注入回调回归。本用例末尾即
     // DROP DATABASE WITH (FORCE) 掐断守卫——正是该形态，必须置 0。
     cfg.storage.postgres.guard_probe_secs = 0;
     cfg.llm.embedding = Some(EmbedCfg {

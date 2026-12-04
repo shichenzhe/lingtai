@@ -8,7 +8,7 @@
 //! 最后超管锁死三动作拒绝；权限门（非超管 403 / 未认证 401 全六端点）；
 //! 五类审计事件（actor=操作超管，payload 含 username 不含 token）；
 //! 三通道经 DB 解析不变（Bearer / X-Lingtai-Token / cookie）。
-//! users DAO 的双后端（PG）等价在 lingtai-core 参数化用例锁定，此处
+//! users DAO 的双后端（PG）等价在 lingtai-store 参数化用例锁定，此处
 //! sqlite 走生产全链。
 
 mod common;

@@ -692,7 +692,7 @@ mod tests {
     }
 
     async fn seed(lt: &Lingtai, type_: MemoryType, scope: &str, id_tag: &str) {
-        // body ≥10 chars：lingtai-core 对 semantic 校验最小长度（brief 夹具
+        // body ≥10 chars：lingtai-types 对 semantic 校验最小长度（brief 夹具
         // "b-{id_tag}" 仅 3 字符会被服务端拒收——断言不变，夹具补足）
         lt.add(NewMemory {
             type_,

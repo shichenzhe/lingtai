@@ -1,5 +1,5 @@
 //! SQLite 门面行为测试（交接单 handoff 主链路）。批 13b T5 自
-//! lingtai-core src/sqlite.rs `facade_tests` 平移，断言零改
+//! core 时代 src/sqlite.rs `facade_tests` 平移，断言零改
 //!（D-5：随门面落 memory，不降 store 层）。
 
 use lingtai_types::model::*;

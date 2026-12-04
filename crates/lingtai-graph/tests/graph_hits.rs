@@ -1,5 +1,5 @@
 //! graph_hits 门面行为测试（M47/M57/M89 实体图谱面）。批 13b T5 自
-//! lingtai-core lib.rs `graph_hits_tests` 迁入（P-2 唯一构造面改写）：
+//! core 时代 lib.rs `graph_hits_tests` 迁入（P-2 唯一构造面改写）：
 //! Lingtai::open* → SqliteStore + GraphService::new 直构，播种
 //! lt.add → store.add_memory 直插、lt.set_status → store.set_status
 //!（backend 契约同参）、lt.store.X 去中缀；查询面 lt.search_graph_hits/

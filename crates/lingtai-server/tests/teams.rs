@@ -35,7 +35,7 @@
 //! 违例明细不落库 / ui_project_team_set 倒挂映射 409 且行未落（R-M48-4 UI
 //! 绕过面闭合——此前直调 set_project_team 无校验）。
 //!
-//! 聚合/幂等 DAO 语义的双后端（PG）等价在 lingtai-core 参数化用例锁定；
+//! 聚合/幂等 DAO 语义的双后端（PG）等价在 lingtai-store 参数化用例锁定；
 //! 本文件走 sqlite 生产全链。
 
 mod common;
