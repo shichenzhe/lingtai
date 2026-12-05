@@ -133,6 +133,7 @@ struct DreamLoop {
     promote_scan: usize,
     promote_confidence_floor: f64,
     generalize_confidence_floor: f64,
+    generalize_require_approval: bool,
     promote_dedup_sim: f64,
 }
 
@@ -185,6 +186,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let promote_scan = cfg.dream.promote_scan;
     let (promote_confidence_floor, generalize_confidence_floor, promote_dedup_sim) =
         cfg.dream.promote_floors();
+    let generalize_require_approval = cfg.dream.generalize_require_approval;
     // 0 已在函数首分流为 off；此钳制对非 0 值仅防御性保留（u64 无分数
     // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
@@ -272,6 +274,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 promote_scan,
                 promote_confidence_floor,
                 generalize_confidence_floor,
+                generalize_require_approval,
                 promote_dedup_sim,
             })
         },
@@ -307,6 +310,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         promote_scan,
         promote_confidence_floor,
         generalize_confidence_floor,
+        generalize_require_approval,
         promote_dedup_sim,
     } = st;
     // 轮首生成 run_id（小写 ULID）并 set run 上下文——
@@ -645,6 +649,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                         generalize_confidence_floor,
                         promote_dedup_sim,
                         redact,
+                        generalize_require_approval,
                     )
                     .await
                     {
@@ -981,6 +986,7 @@ mod dispatch_lock_tests {
             promote_scan: 0,
             promote_confidence_floor: 0.0,
             generalize_confidence_floor: 0.0,
+            generalize_require_approval: false,
             promote_dedup_sim: 0.0,
         };
         super::dispatch_lock::DISPATCH_SEQ.with(|seq| seq.borrow_mut().clear());

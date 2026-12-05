@@ -367,6 +367,12 @@ pub struct DreamCfg {
     /// **缺省 0.8**（比 L1 严——team 广播面更宽，误泛化代价更高）；
     /// 消费时钳 [0,1]，NaN 启动校验报错。
     pub generalize_confidence_floor: f64,
+    /// L2 泛化默认人审（R-B15-3）：true → 泛化产物恒落 team 库
+    /// pending 等人批（team 是全组织信任边界，晋升裁决留人；pending
+    /// 落点连带跳过 on-write cross_check）；false 回旧径
+    /// （confidence ≥ floor 直接 active）。**缺省 true**——与检索
+    /// 默认可见集（R-B15-1）联动成闭环：批准前团队检索不到。
+    pub generalize_require_approval: bool,
     /// 目标库前置查重相似度下限（spec §2.2；L1/L2 共用——无矩阵
     /// 证据不分裂键，spec §5.1 递延项）：目标库 knn top-1 相似度 ≥ 此值
     /// → deduped 跳过（不重写等价内容）。**缺省 0.6**；消费时钳 [0,1]，
@@ -1016,6 +1022,7 @@ impl Default for DreamCfg {
             promote_scan: 500,
             promote_confidence_floor: 0.7,
             generalize_confidence_floor: 0.8,
+            generalize_require_approval: true,
             promote_dedup_sim: 0.6,
             link: LinkCfg::default(),
             // encode prompt 覆盖缺省 None——生产常量零漂移

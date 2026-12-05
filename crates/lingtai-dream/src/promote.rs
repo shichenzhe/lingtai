@@ -104,24 +104,17 @@ use crate::encode::content_hash16;
 /// 晋升级 system prompt（L1 判定器，brief 逐字常量——输出
 /// 形状 spec Part C 指定：仅一个 JSON 对象，worth_sharing/confidence/
 /// reason 三键）。
-pub const PROMOTE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的项目晋升判定器。给你一条候选记忆与目标项目名，判断它是否值得进入该项目的共享知识库——项目里任何人（不只是本人）都该知道才值得共享；个人偏好、单人临时经验、尚不确定的猜测不值得。
+pub const PROMOTE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的项目晋升判定器。给你一条候选记忆与目标项目名，判断它是否值得进入该项目的共享知识库——项目里任何人（不只是本人）都该知道才值得共享；个人偏好、单人临时经验、尚不确定的猜测不值得。包含个人隐私或敏感信息（薪资、健康状况、人事评价、私人秘密、凭证密钥）的内容一律不共享。
 输出：仅一个 JSON 对象 {\"worth_sharing\": true, \"confidence\": 0.85, \"reason\": \"一句话依据\"}，无其他文字。confidence 取 0 到 1。";
 
 /// 泛化相 system prompt（L2 判定器，brief 逐字常量——输出
 /// 形状 spec Part C 指定：仅一个 JSON 对象，org_level/confidence/
 /// reason 三键；与 L1 判定器字段名分途）。
-pub const GENERALIZE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的组织级泛化判定器。给你一条项目共享知识（可能附带其它项目中的等价知识），判断它是否跨项目通用、应该进入团队级共享库。仅单项目适用、或尚不确定的不要泛化。
+pub const GENERALIZE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的组织级泛化判定器。给你一条项目共享知识（可能附带其它项目中的等价知识），判断它是否跨项目通用、应该进入团队级共享库。仅单项目适用、或尚不确定的不要泛化。包含个人隐私或敏感信息（薪资、健康状况、人事评价、私人秘密、凭证密钥）的内容一律不共享。
 输出：仅一个 JSON 对象 {\"org_level\": true, \"confidence\": 0.9, \"reason\": \"一句话依据\"}，无其他文字。confidence 取 0 到 1。";
 
 /// 单条判定的 max_tokens（一个判定对象 + 一句依据）。
 const PROMOTE_MAX_TOKENS: u32 = 512;
-
-/// 判定 payload 的 title 截断上限（chars，按字符边界——link 候选成员
-/// 同额）。
-const MAX_TITLE_CHARS: usize = 120;
-
-/// 判定 payload 的 body 截断上限（chars）。
-const MAX_BODY_CHARS: usize = 480;
 
 /// LLM reason 的截断上限（reason 仅进调试日志——Judge 结构不携带）。
 const MAX_REASON_CHARS: usize = 200;
@@ -334,22 +327,32 @@ enum JudgeOutcome {
     ParseFail(anyhow::Error),
 }
 
-/// 判定 payload 的 title/body 净化（L1/L2 两判定器共用）：先脱敏
-/// （`redact` 开关）后截断（120/480 chars，编码级 A1 裁定同序：
-/// 脱敏标记不吃截断预算）。
+/// 送判/共享同源视图：redact 开启时对 title/body 脱敏，**任何长度
+/// 不截断**（R-B15 同源化裁决：判定器看到的就是将被共享的——共享
+/// 产物与送判 payload 同出于本函数）。redact=false 全文送判全文
+/// 落库（配置者自担）。
 fn sanitize_for_judge(m: &Memory, redact: bool) -> (Option<String>, String) {
-    let (title, body) = if redact {
+    if redact {
         (
             m.title.as_deref().map(|t| redact_text(t).0),
             redact_text(&m.body).0,
         )
     } else {
         (m.title.clone(), m.body.clone())
-    };
-    (
-        title.map(|t| truncate_chars(&t, MAX_TITLE_CHARS).to_string()),
-        truncate_chars(&body, MAX_BODY_CHARS).to_string(),
-    )
+    }
+}
+
+/// L2 泛化落点（R-B15-3）：`generalize_require_approval`（缺省 true）
+/// → 恒 pending 人审——team 是全组织信任边界，晋升裁决留人；关闸回
+/// 旧径（confidence ≥ floor 直接 active）。pending 落点连带跳过
+/// on-write cross_check（`generalized_active` 为假）——未生效内容
+/// 不参与矛盾裁决。
+fn l2_status(confidence: f64, floor: f64, require_approval: bool) -> MemoryStatus {
+    if require_approval || confidence < floor {
+        MemoryStatus::Pending
+    } else {
+        MemoryStatus::Active
+    }
 }
 
 /// 单条送判：拼 user payload（`{"project": slug, "memory": {id,title,
@@ -489,6 +492,7 @@ pub async fn promote_pass(
     conf_floor_l2: f64,
     dedup_sim: f64,
     redact: bool,
+    l2_require_approval: bool,
 ) -> anyhow::Result<PromoteReport> {
     let mut report = PromoteReport::default();
     let Some(chat) = chat else {
@@ -647,11 +651,13 @@ pub async fn promote_pass(
             MemoryStatus::Pending
         };
         let promoted_active = status == MemoryStatus::Active;
+        // 共享产物 = 送判视图（R-B15 同源化：redact=true 时共享脱敏全文）
+        let (shared_title, shared_body) = sanitize_for_judge(m, redact);
         let new = NewMemory {
             type_: m.type_.clone(),
             scope: target.clone(),
-            title: m.title.clone(),
-            body: m.body.clone(),
+            title: shared_title,
+            body: shared_body,
             confidence: 0.5,
             status,
             tags: m.tags.clone(),
@@ -829,11 +835,7 @@ pub async fn promote_pass(
         // 路由：高置信 active / 低置信 pending；sources = 候选自身 + 等价
         // 簇成员各一条 lt:generalize: 指针（簇成员经防重①不再重复泛化）；
         // type/title/body/tags 逐字复制候选原件（双活同 L1）
-        let status = if j.confidence >= conf_floor_l2 {
-            MemoryStatus::Active
-        } else {
-            MemoryStatus::Pending
-        };
+        let status = l2_status(j.confidence, conf_floor_l2, l2_require_approval);
         let generalized_active = status == MemoryStatus::Active;
         let mut sources = vec![format!("lt:generalize:{}", m.id)];
         sources.extend(
@@ -841,11 +843,13 @@ pub async fn promote_pass(
                 .iter()
                 .map(|e| format!("lt:generalize:{}", e.id)),
         );
+        // 共享产物 = 送判视图（同 L1，R-B15 同源化）
+        let (shared_title, shared_body) = sanitize_for_judge(m, redact);
         let new = NewMemory {
             type_: m.type_.clone(),
             scope: team.clone(),
-            title: m.title.clone(),
-            body: m.body.clone(),
+            title: shared_title,
+            body: shared_body,
             confidence: 0.5,
             status,
             tags: m.tags.clone(),
@@ -966,6 +970,47 @@ mod tests {
         assert!(PROMOTE_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的项目晋升判定器"));
         assert!(PROMOTE_SYSTEM_PROMPT.contains("worth_sharing"));
         assert!(PROMOTE_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
+        // R-B15 配套：两个判定器都带"该不该保密"否决判据
+        assert!(PROMOTE_SYSTEM_PROMPT.contains("一律不共享"));
+        assert!(GENERALIZE_SYSTEM_PROMPT.contains("一律不共享"));
+    }
+
+    /// 送判视图（= 共享产物视图，同源化）：任何长度不截断；redact
+    /// 开启时脱敏且不截断。
+    #[test]
+    fn sanitize_for_judge_no_truncation_and_redact() {
+        let mut m = mem("01", "personal:u", MemoryType::Semantic);
+        m.title = Some("标".repeat(200));
+        m.body = "正".repeat(600);
+        let (t, b) = sanitize_for_judge(&m, false);
+        assert_eq!(b.chars().count(), 600, "body 全文不截断");
+        assert_eq!(t.as_ref().unwrap().chars().count(), 200, "title 全文不截断");
+
+        m.body = format!("api_key=sk-{} 剩余正文", "x".repeat(600));
+        let (_, b) = sanitize_for_judge(&m, true);
+        assert!(b.contains("REDACTED"), "redact=true 脱敏生效");
+        assert!(b.contains("剩余正文"), "脱敏不截断——密钥后的正文保留");
+    }
+
+    /// L2 泛化落点（R-B15-3）：require_approval 恒 pending 人审；
+    /// 关闸回旧径（高置信 active / 低置信 pending）。
+    #[test]
+    fn l2_status_three_forms() {
+        assert_eq!(
+            l2_status(0.99, 0.8, true),
+            MemoryStatus::Pending,
+            "require_approval 恒人审（team 全组织信任边界）"
+        );
+        assert_eq!(
+            l2_status(0.99, 0.8, false),
+            MemoryStatus::Active,
+            "关闸回旧径：高置信直接 active"
+        );
+        assert_eq!(
+            l2_status(0.5, 0.8, false),
+            MemoryStatus::Pending,
+            "关闸回旧径：低置信照旧人审"
+        );
     }
 
     #[test]
