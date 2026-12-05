@@ -1,0 +1,184 @@
+//! backend 检索契约类型与检索面共享助手。
+
+use super::*;
+
+// ---- 检索接口类型 ----
+
+/// 检索命中条目。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub score: f32,
+    pub snippet: String,
+    /// 分路贡献分解（`/api/search?explain=1` 时填充；
+    /// 缺省 `None` = wire 不带该字段——现有消费者零破坏）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explain: Option<HitExplain>,
+    /// 溯源指针列表（结论级引用）：命中记忆 `memories.sources`
+    /// 的直投——消费方免二次 `source_view`/逐 id get。空 = 行无指针或
+    /// 回填降级（键不出现，wire additive 零漂移）。REST/MCP 消费面仍回
+    /// MemoryDto（sources 早在），本字段服务直接消费 SearchHit 的面。
+    /// 两回填点（门面 [`crate::Lingtai`] 检索路收口）：融合路组装自候选
+    /// 元数据（零额外查询）；纯 BM25 降级路截断后按命中 id 批取。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+}
+
+/// 单条命中的检索可解释分解：BM25/向量两路各路排名、
+/// RRF 融合分、加权因子与最终分。恒等式
+/// `final = rrf × (1 + recency_boost? + confidence_w) × type_w`
+/// （`recency_boost` 缺失即 0、`type_w` 缺失即 1——因子关闭/从未访问/
+/// identity 时字段不出现，与加权公式一致；type 项同入分解）。
+/// 降级路字段缺失形态：无 embedder（纯 BM25 路）→ `vec_rank`
+/// 缺失；从未访问 → `recency_boost` 缺失；被 over-fetch/行过滤滤掉的
+/// 条目不出现（explain 只在最终返回集上组装）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct HitExplain {
+    /// BM25 路排名（1 起；该条目不在 BM25 召回窗 → None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bm25_rank: Option<u32>,
+    /// 向量路排名（1 起；无 embedder/不在向量召回窗 → None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vec_rank: Option<u32>,
+    /// RRF 融合分（纯 BM25 降级路 = 原始 BM25 分）。
+    pub rrf: f32,
+    /// recency 加成 `w_r·exp(-days/τ)`（因子关/从未访问 → None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recency_boost: Option<f32>,
+    /// confidence 加权贡献 `w_c·conf`（权重关 → 0；恒在场）。
+    pub confidence_w: f32,
+    /// type 路由因子（`[search.type_weights]`）：与分数乘的
+    /// `tw.of(&m.type_)` 同值（行缺项按 1）；type_weights 未注入/
+    /// identity → None（键不出现——缺失即 1，零漂移）。两路（hybrid
+    /// 融合段与纯 BM25 降级路）同口径；降级路元数据整体不可得时因子
+    /// 随 recency 一并降级缺失（分数未乘，恒等式两侧一致）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub type_w: Option<f32>,
+    /// 最终分（= 命中的 score）。
+    #[serde(rename = "final")]
+    pub final_score: f32,
+}
+
+/// 检索过滤条件；`Default` 为全 None（type/status/scope/time 均不过滤）。
+/// `scope` 可携带尾星前缀语法（`team:eng*`）——BM25 路
+/// 经 [`ScopeSel`] 归一为前缀匹配（RegexQuery），与列表 SQL/knn 同语义；
+/// 纯星（空前缀）→ [`Indexer::search`] 返回 `CoreError::Invalid`（→400）。
+/// `time` 为 created_at 闭区间（[`TimeRange`] 归一
+/// 形态）——tantivy schema 无 created_at 字段，**本索引不消费**（消费在
+/// 门面 hybrid 两路融合前的候选过滤与 knn 下推，[`crate::Lingtai`]）；
+/// 同步 [`crate::Lingtai::search`] 同样不消费（时间过滤只在
+/// hybrid 面，REST-only 参数语义）。None = 无时间谓词。
+/// `type_`/`scope` 列表化（诚实 IN 语义）——字段内
+/// 列表 = OR（任一命中）；跨字段 = AND；`None` = 不过滤。scope 每段
+/// 独立星语法（段级 [`ScopeSel::parse`]，任一段纯星 → Invalid）；
+/// 单值 `vec![x]` 与旧单值同语义（零漂移）。
+/// `not_type`/`not_scope` 布尔 NOT 排除——`NOT (匹配任一排除
+/// 值)`，与正面过滤跨字段 AND；`not_scope` 段语法与正面 scope 完全
+/// 一致（含段级星前缀，任一段纯星 → Invalid）。消费面：列表 SQL 双
+/// 后端下推（NOT IN / 否定外裹）+ 检索管线的候选面后滤（knn 前置
+/// [`crate::backend::KnnFilter`] **不扩展**——向量候选融合管线内后滤，
+/// REST-only 入参，MCP wire 不加）。本 tantivy 索引不消费 NOT 字段
+/// （排除在门面候选面收口）；`None`/空列表 = 不排除（否定空集恒真）。
+#[derive(Debug, Clone, Default)]
+pub struct MemFilter {
+    pub type_: Option<Vec<MemoryType>>,
+    pub status: Option<MemoryStatus>,
+    pub scope: Option<Vec<String>>,
+    /// type 排除列表——`NOT (type 匹配任一)`，与正面过滤
+    /// 跨字段 AND；None/空列表 = 不排除。
+    pub not_type: Option<Vec<MemoryType>>,
+    /// scope 排除段列表（段语法与正面 [`MemFilter::scope`]
+    /// 完全一致，含段级星前缀）——`NOT (任一段命中)`；None/空列表 =
+    /// 不排除。
+    pub not_scope: Option<Vec<String>>,
+    /// created_at 闭区间：Some 自带至少一界（空区间由
+    /// [`TimeRange::parse_opt`] 折叠为 None）。
+    pub time: Option<crate::backend::TimeRange>,
+    /// 过期行可见开关（记忆级 TTL）——缺省 false =
+    /// 检索面滤 `expires_at` 过期行（融合后置过滤，见
+    /// [`Lingtai::hybrid_search_inner`]）；true 显式含过期（治理/巡检）。
+    /// 既有构造点缺省 false：存量库全 NULL 谓词恒过，行为零漂移。
+    pub include_expired: bool,
+}
+
+impl MemFilter {
+    /// MemFilter → KNN pre-filter：status 归一为可见状态集——
+    /// 显式 active/pending → 单状态；未指定 → {active, pending}；
+    /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
+    /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
+    /// 属双保险）。type/scope 原样透传（列表形态，OR 语义由
+    /// 各后端下推消费）。`not_type`/`not_scope` **不进本
+    /// 面**（KnnFilter 维持现状）——向量候选的 NOT 排除由门面在融合
+    /// 管线候选面后滤承担（召回窗口固定，排除项占槽不补拉——利用率
+    /// 降记档于递延池）。
+    pub fn knn_filter(&self) -> crate::backend::KnnFilter {
+        let statuses = match &self.status {
+            Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],
+            Some(_) => Vec::new(),
+            None => vec![MemoryStatus::Active, MemoryStatus::Pending],
+        };
+        crate::backend::KnnFilter {
+            type_: self.type_.clone(),
+            scope: self.scope.clone(),
+            statuses,
+        }
+    }
+}
+
+/// 纯文本摘要（无 BM25 高亮时的 snippet 兜底）：正文前 100 字，超长加省略号。
+/// 两处消费：门面融合组装的向量路命中兜底与 pg_search 通道命中兜底
+/// （无 tantivy 式高亮，正文前 100 字纯文本同源）。
+pub fn excerpt_plain(body: &str) -> String {
+    let trimmed = body.trim();
+    let mut s: String = trimmed.chars().take(100).collect();
+    if trimmed.chars().count() > 100 {
+        s.push('…');
+    }
+    s
+}
+
+/// 快照临时名：正式名 + `.tmp`。两步落盘（写临时名 → rename 到正式名）
+/// 的中间产物；正式名要么完整要么不存在，恢复侧与备份 prune 只认
+/// 正式名（`lingtai-*.{db,dump}`）。
+pub(crate) fn snapshot_tmp_path(dst: &std::path::Path) -> std::path::PathBuf {
+    let mut s = dst.as_os_str().to_os_string();
+    s.push(".tmp");
+    std::path::PathBuf::from(s)
+}
+
+/// 进程级共享 jieba 分词实例：pg_search 段内置 BM25 通道
+/// （[`crate::pg::PgStore::transcript_bm25_native`]）的查询预分词源。
+/// memories 通道在**门面**预分词（`bm25_channel` 持 [`Indexer`]
+/// 实例，token 数组跨 trait 传递）；段通道的 trait 口收**原始查询串**
+/// （后端自治，门面零 token 化），PG 侧无索引句柄，经本全局单例取分词器
+/// ——jieba-rs 词典静态内嵌且实例初始化后不可变，任一实例的分词结果
+/// 恒同，与 [`Indexer::tokenize_query`] 的「同源同版本分词器」前提等价。
+/// `OnceLock` 惰性初始化，每进程只加载一次词典。
+pub fn shared_jieba() -> &'static Jieba {
+    static J: std::sync::OnceLock<Jieba> = std::sync::OnceLock::new();
+    J.get_or_init(Jieba::new)
+}
+
+/// jieba 查询预分词公共体（`cut(q, true)` + 空白 token 过滤）：memories
+/// 通道（[`Indexer::tokenize_query`]——索引自有 jieba 实例）与段通道
+/// （[`tokenize_transcript_query`]——进程级共享单例）的同一函数体单点
+/// （两处逐字重复的 DRY；分词器实例不同但
+/// jieba-rs 词典静态内嵌且实例不可变，任一实例分词结果恒同——行为
+/// 逐位零漂移）。空串/纯空白 → 空 token 数组（调用方 0 命中短路）。
+pub fn jieba_query_tokens(jieba: &Jieba, q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in jieba.cut(q, true) {
+        if !seg.trim().is_empty() {
+            out.push(seg.to_string());
+        }
+    }
+    out
+}
+
+/// 段通道查询预分词：pg_search `|||` 数组由此构造（预分词
+/// 数组形式规避 pg_search jieba 把空格本身作为 token 的污染陷阱）；
+/// 空串/纯空白 → 空 token 数组（调用方 0 命中短路——与 tantivy 空查询
+/// 语义对齐）。
+pub fn tokenize_transcript_query(q: &str) -> Vec<String> {
+    jieba_query_tokens(shared_jieba(), q)
+}
