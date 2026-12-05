@@ -10,19 +10,19 @@ use lingtai_types::pointer::{owner_of_scope, rfc3339_date_face};
 
 use super::{CaseSeed, Dataset, PipelineSeed};
 
-/// QA-judge（M29）生成上下文的检索命中条数。缺省 5 是本仓库有测量依据
+/// QA-judge 生成上下文的检索命中条数。缺省 5 是本仓库有测量依据
 /// 的裁定（检索融合窗加宽实测负收益）；Mem0 官方 benchmark 的 search 缺省
 /// top_k=200（mem0_client.py 源码）——同口径对照臂经 `--qa-context-top`
 /// 覆盖本常量。
 pub(super) const QA_CONTEXT_TOP: usize = 5;
 
-/// QA 上下文 transcript 段全文预算（M91 T8d，R-M91-17）：chars/4 近似
+/// QA 上下文 transcript 段全文预算：chars/4 近似
 /// 逐段累计，超预算从尾裁段（首段保底）——沿 serve `[search]
 /// transcript_budget_tokens` 缺省 16_000 同口径（段全文渲染在 eval 侧
 /// 本地构造，不经 serve 预算面，同值自持）。
 pub(super) const QA_TRANSCRIPT_CTX_BUDGET_TOKENS: usize = 16_000;
 
-/// M36 `--qa-bootstrap-context` 每路 type 过滤检索的 top-N（A3-1「先读
+/// `--qa-bootstrap-context` 每路 type 过滤检索的 top-N（A3-1「先读
 /// 高层」的两路窗口：user + semantic 各 top-3，与主路 top-5 合并后窗口
 /// 上限 11，去重后更少）。
 const QA_BOOTSTRAP_TOP: usize = 3;
@@ -54,19 +54,19 @@ pub(super) struct QaChat {
     pub(super) client: lingtai_llm::ChatClient,
     /// 报告溯源用模型名（ChatCfg.model 的快照）。
     pub(super) judge_model: String,
-    /// M33 `--qa-context-date`：开 = 生成上下文每条命中前缀
-    /// `[YYYY-MM-DD] `（M35 起日期源 = 事件时间——[`hit_event_dates`]
-    /// 回溯 transcript `at`；by_subset 分层不挂此旗标——R-M33-5 起随
+    /// `--qa-context-date`：开 = 生成上下文每条命中前缀
+    /// `[YYYY-MM-DD] `（日期源 = 事件时间——[`hit_event_dates`]
+    /// 回溯 transcript `at`；by_subset 分层不挂此旗标——随
     /// --qa-judge 恒出）；关 = 前缀零漂移（零回溯调用）。
     pub(super) context_date: bool,
-    /// M36 `--qa-bootstrap-context`：开 = QA 生成上下文前置两路 type
+    /// `--qa-bootstrap-context`：开 = QA 生成上下文前置两路 type
     /// 过滤命中（A3-1 消费层分层模拟，[`bootstrap_context_hits`] /
     /// [`merge_bootstrap_hits`]）；关 = 上下文 = 主路命中原样（零新增
     /// REST 调用，零漂移）。
     pub(super) bootstrap_context: bool,
-    /// M38 `--qa-per-query`：开 = 报告 `qa_judge.per_query` 逐查询分数
+    /// `--qa-per-query`：开 = 报告 `qa_judge.per_query` 逐查询分数
     /// 数组出场（收集链恒收集，构造门按本旗标置 Some/None——体积面
-    /// opt-in，缺省报告回到 M37 前形态）；关 = 无 per_query 键。
+    /// opt-in）；关 = 无 per_query 键。
     pub(super) per_query: bool,
     /// `--qa-context-top N`（口径对照臂）：QA 生成上下文窗口条数。
     /// 缺省 [`QA_CONTEXT_TOP`]（=5）——本仓库有测量依据的裁定；Mem0
@@ -74,7 +74,7 @@ pub(super) struct QaChat {
     /// 对照臂经 `--qa-context-top 200` 覆盖。只动 QA 上下文与日期回溯
     /// 窗，检索打分（r@k/MRR）不受影响。
     pub(super) context_top: usize,
-    /// QA 上下文 transcript 段全文渲染模式（M91 T8d，R-M91-17）：
+    /// QA 上下文 transcript 段全文渲染模式：
     /// EXTRA_TOML `[search] transcript_render` 的 eval 侧视图
     /// （[`super::pipeline::eval_extra_transcript_render`]——与 serve 同串同键，渲染天然
     /// 同 mode）；只消费在 pipeline 臂 QA 上下文的段全文构造
@@ -82,9 +82,9 @@ pub(super) struct QaChat {
     /// 不消费。随 QA 链携带（消费面唯一在 QA 上下文构造，env 读取只在
     /// 生产 [`execute`]）。
     pub(super) transcript_render: TranscriptRender,
-    /// `--qa-transcript-ctx-budget`（M91 AML 契约对照臂）：QA 上下文
+    /// `--qa-transcript-ctx-budget`（AML 契约对照臂）：QA 上下文
     /// transcript 段全文预算 tokens（chars/4 近似累计尾裁）。缺省
-    /// [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]（=16_000，R-M91-17 口径）
+    /// [`QA_TRANSCRIPT_CTX_BUDGET_TOKENS`]（=16_000）
     /// ——零漂移；宽预算对照臂覆盖（AML 契约 top_k=100+117k 的段
     /// 形态等价——40 段全文 ≈ 112k tokens）。只动 QA 上下文窗，
     /// 检索打分（r@k/MRR）不受影响。
@@ -133,7 +133,7 @@ pub(super) fn qa_answer_of(c: &CaseSeed) -> Option<&str> {
     c.answer.as_deref().filter(|a| !a.trim().is_empty())
 }
 
-/// `--qa-judge` 前置守卫（M29 T1 fix 语义）：**有效 answer 为 0** 才拒
+/// `--qa-judge` 前置守卫：**有效 answer 为 0** 才拒
 /// （synth 全缺 / 外部数据集恰好全无 answer——QA 读数无意义，在播种前
 /// 拦截不跑评测）；**部分缺失放行**——缺 answer 的查询在打分循环内跳过
 /// QA 链（不进 QA 分母，检索打分照常）+ stderr 计数行 [`qa_skip_line`]。
@@ -174,8 +174,8 @@ pub(super) fn parse_judge(out: &str) -> (f64, bool) {
 
 /// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body
 /// 拼接（title 缺省仅 body；条间 `---` 分隔——LLM 可读的证据块）。
-/// M33 `with_date`（`--qa-context-date`；M35 日期源事件时间化）：开时
-/// 每条证据块前缀 `[YYYY-MM-DD] `——`dates` 与命中窗口平行（M35 起由
+/// `with_date`（`--qa-context-date`；日期源事件时间化）：开时
+/// 每条证据块前缀 `[YYYY-MM-DD] `——`dates` 与命中窗口平行（由
 /// [`hit_event_dates`] 顺 `lt:t:` 指针回溯 transcript `at` 产出；None =
 /// 该条无前缀，不猜日期）；关 = 前缀零漂移（`dates` 不参与）。
 pub(super) fn qa_context(
@@ -208,11 +208,11 @@ pub(super) fn qa_context(
         .join("\n---\n")
 }
 
-/// M35 Task 1（`--qa-context-date` 日期源事件时间化）：QA 上下文窗口
+/// `--qa-context-date` 日期源事件时间化：QA 上下文窗口
 /// （[`QA_CONTEXT_TOP`]）内逐命中顺 sources 首个 `lt:t:` 指针回溯
 /// transcript 的事件时间（`at` 日期面，[`rfc3339_date_face`] 形状门）。
 /// 回溯通道选型：eval 检索走 serve（[`RestBackend`]）——回溯同走 serve
-/// 的 M31 REST 端点（[`RestBackend::transcript_at`]）最同源（同 base 同
+/// 的 REST 端点（[`RestBackend::transcript_at`]）最同源（同 base 同
 /// 鉴权同 wire 契约）；性能预算 QA_CONTEXT_TOP=5 × ~1300 查询 ≈ 6500 次
 /// ms 级 REST 调用可接受，`cache` 以 (owner, 指针) 为键跨查询去重（同一
 /// 会话指针在多查询命中集重复出现是常态；eval 打分期只读，回溯幂等）。
@@ -254,20 +254,20 @@ pub(super) async fn hit_event_dates(
     Ok(out)
 }
 
-/// 无事件日期命中的 stderr 汇总行（M35 Task 1）：无指针 / 回溯 missing /
+/// 无事件日期命中的 stderr 汇总行：无指针 / 回溯 missing /
 /// owner 反解失败的命中计数——不猜日期也不静默（stdout 是数据通道；
 /// 纯函数化供测试锁，[`qa_skip_line`] 同款先例）。
 pub(super) fn qa_context_date_skip_line(n: usize) -> String {
     format!("qa-context-date: {n} hits without event date")
 }
 
-/// M36 `--qa-bootstrap-context` 的两路前置检索（A3-1 消费层分层模拟）：
+/// `--qa-bootstrap-context` 的两路前置检索（A3-1 消费层分层模拟）：
 /// 同一查询文本先读高层——`type=user` top-[`QA_BOOTSTRAP_TOP`] 与
 /// `type=semantic` top-[`QA_BOOTSTRAP_TOP`]（用户画像/机制结论在前，
 /// 会话过程细节按需才全类型检索的约定）。两路串行（user → semantic）
 /// 保请求序确定。失败硬中断：主路同查询已成功，此路失败 = 被测 serve
 /// 缺陷（与 QA 链 chat 失败同口径——eval 自起 serve，静默吞掉反而掩盖
-/// 回归）；只进 QA 生成链，不进检索打分 hits（与 M33 ctx 臂同构的
+/// 回归）；只进 QA 生成链，不进检索打分 hits（与 ctx 臂同构的
 /// 生成侧实验面）。
 pub(super) async fn bootstrap_context_hits(
     backend: &RestBackend,
@@ -284,7 +284,7 @@ pub(super) async fn bootstrap_context_hits(
     Ok(user.into_iter().chain(semantic).collect())
 }
 
-/// M36 合并语义（纯函数供测试锁）：前置路命中（user 路 + semantic 路，
+/// 合并语义（纯函数供测试锁）：前置路命中（user 路 + semantic 路，
 /// [`bootstrap_context_hits`] 的串联序）按 id 去重后**前置于**主路命中
 /// ——重叠 id 保先到（user 位次 > semantic 位次 > 主路位次，主路里的
 /// 重叠项删除）。合并窗口进 [`qa_context`] / [`hit_event_dates`]，两者
@@ -316,28 +316,28 @@ pub(super) fn judge_user(question: &str, gold: &str, candidate: &str) -> String 
     )
 }
 
-/// QA 生成空 content 错误判别（M91 T8e）：lingtai-llm 对 thinking 模型
+/// QA 生成空 content 错误判别：lingtai-llm 对 thinking 模型
 /// 正文留空的 bail 文案锚（`response has empty content`——core 侧字符串
 /// bail 无类型面，eval 侧按文案判别；生产面零改动）。
 fn is_empty_content_err(e: &anyhow::Error) -> bool {
     e.to_string().contains("response has empty content")
 }
 
-/// QA 生成空 content 重试提示行（M91 T8e，stderr；纯函数化供测试锁，
+/// QA 生成空 content 重试提示行（stderr；纯函数化供测试锁，
 /// adopt_skip_note 同款先例）：单问重试的可见性——静默重试会掩盖端点
 /// 系统性空正文（每问都触发 = 配置问题而非偶发，读数面应能看见）。
 pub(super) fn qa_gen_retry_note(query: &str) -> String {
     format!("note: qa-judge gen empty content, retrying once (query {query:?})")
 }
 
-/// QA 生成空 content 跳过计数行（M91 T8e，stderr 汇总；纯函数化供测试
+/// QA 生成空 content 跳过计数行（stderr 汇总；纯函数化供测试
 /// 锁，qa_skip_line 同款先例）：重试一次后仍空正文的查询数——该问不
 /// 进 QA 分母，不静默缩分母。
 pub(super) fn qa_gen_empty_skip_line(n: usize) -> String {
     format!("qa-judge: {n} queries skipped (empty content after retry)")
 }
 
-/// QA 生成调用 + 空 content 单问重试（M91 T8e，d-prod 实测：特定 query
+/// QA 生成调用 + 空 content 单问重试（d-prod 实测：特定 query
 /// 稳定触发 omlx thinking 空正文——fail-fast 一次即崩整评测，两次跑数
 /// 同位置挂）。空 content → 原样重试 1 次（同 prompt 同参数）：重试
 /// 成功照常返回；重试仍空 → `Ok(None)`（该问跳过 QA 链——调用方计数
@@ -387,8 +387,8 @@ pub(super) fn qa_context_narrowed_note(max_k: usize) -> String {
 
 // ---- 临时 serve（accept 脚本模式移植：tempdir + 随机端口 + 全清） ----
 
-/// QA 上下文的 transcript 块（M91 T7；T8d 重构，R-M91-17）：取前 `top`
-/// 条命中，**排在 hits 后**（原文证据层与提炼层并列，R-M91-2 的消费面
+/// QA 上下文的 transcript 块：取前 `top`
+/// 条命中，**排在 hits 后**（原文证据层与提炼层并列
 /// 形态）；空集 → 空串（memory 播种路径不调用，零漂移）。
 ///
 /// 段正文来源（T8d 起）：`seed` 给出（pipeline 臂）且 hit 的 session_id

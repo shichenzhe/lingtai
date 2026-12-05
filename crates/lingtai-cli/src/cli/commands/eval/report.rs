@@ -8,14 +8,14 @@ use crate::output::formatter::format_table;
 
 /// 评测报告（JSON 输出形状；`mode` = "bm25" | "embedding"，`vectors` =
 /// 播种后库里向量行数——embedding 态下为 0 说明嵌入端点未生效，读数
-/// 无混合增益意义）。M19 additive：`dataset` 溯源块与 `probe_hits`
+/// 无混合增益意义）。additive：`dataset` 溯源块与 `probe_hits`
 /// （既有键全保留；外部路径 `suite` 置 "external"、`seed` 置 0——
 /// 文件路径 / 不适用语义收编进 `dataset.source`）。
 #[derive(Debug, serde::Serialize)]
 pub(super) struct EvalReport {
     pub(super) suite: String,
     pub(super) seed: u64,
-    /// 采纳注入条数/查询（M17 `--adopt N`；0 = 未开启）
+    /// 采纳注入条数/查询（`--adopt N`；0 = 未开启）
     pub(super) adopt: u32,
     pub(super) mode: String,
     pub(super) queries: usize,
@@ -24,20 +24,20 @@ pub(super) struct EvalReport {
     pub(super) k: Vec<usize>,
     pub(super) subsets: Subsets,
     pub(super) scope_prefix_ok: bool,
-    /// scope-prefix 探针命中数（0 = 空命中，展示层标 n/a——M19 拆信号）
+    /// scope-prefix 探针命中数（0 = 空命中，展示层标 n/a——拆信号）
     pub(super) probe_hits: usize,
     pub(super) dataset: DatasetInfo,
-    /// QA-judge 读数（M29 `--qa-judge`）：旗标关 = None → 键不出现
+    /// QA-judge 读数（`--qa-judge`）：旗标关 = None → 键不出现
     /// （缺省报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) qa_judge: Option<QaJudgeMetrics>,
-    /// pipeline 臂溯源块（M91 T8，R-M91-11）：`--sow pipeline` 才出现
+    /// pipeline 臂溯源块：`--sow pipeline` 才出现
     /// （memory 臂 None → 键不出现，缺省报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pipeline: Option<PipelineInfo>,
 }
 
-/// pipeline 臂溯源块（M91 T8，R-M91-11）：13 臂消融账本的读数防混锚——
+/// pipeline 臂溯源块：13 臂消融账本的读数防混锚——
 /// 同一份报告落盘后须能自证来自哪条打分轨。`scoring` = "segments"
 /// （transcript 通道开：T/H 臂——ranked = transcript_hits 段 id）|
 /// "pointers"（通道关：D 臂——蒸馏 hits 经 `lt:t:` 指针回溯，
@@ -56,15 +56,15 @@ pub(super) struct PipelineInfo {
     pub(super) transcript_ctx_budget: Option<usize>,
 }
 
-/// 数据集溯源块（M19 additive）：`source` = "synth"（`--suite` 生成）
+/// 数据集溯源块（additive）：`source` = "synth"（`--suite` 生成）
 /// 或外部文件路径（`--dataset-file`）；`subsets` = 实际出现的子集名
-/// （首见序去重，见 [`super::dataset::subset_names`]）。`skipped_queries`（M19 final
-/// review R-M19-6）= 查询语法类（HTTP 400）跳过的查询数——跳过项不进
+/// （首见序去重，见 [`super::dataset::subset_names`]）。`skipped_queries`：
+/// 查询语法类（HTTP 400）跳过的查询数——跳过项不进
 /// recall/MRR 分母；synth 查询恒安全，该字段恒 0。
 #[derive(Debug, serde::Serialize)]
 pub(super) struct DatasetInfo {
     pub(super) source: String,
-    /// 装载格式（M58 `--dataset-format` / auto 探测产物）："lingtai" /
+    /// 装载格式（`--dataset-format` / auto 探测产物）："lingtai" /
     /// "locomo" / "longmemeval"——dataset-file 路径恒有值；suite 路径无
     /// 文件语义 → None 键不出现（skip 缺省；由 run 层按 ReportOrigin
     /// 回填，eval_body 本身无格式上下文恒置 None）
@@ -83,11 +83,11 @@ pub(super) struct Subsets {
     pub(super) all: SubsetMetrics,
 }
 
-// ---- M29：QA-judge 链（--qa-judge：检索 top-k → chat 生成 → judge 0/1） ----
+// ---- QA-judge 链（--qa-judge：检索 top-k → chat 生成 → judge 0/1） ----
 
 /// QA-judge 指标块（报告顶层 `qa_judge` 键；旗标关 = [`Option::is_none`]
 /// → 键不出现，缺省报告逐字节零漂移）。`n` = 进 QA 链的查询数（HTTP 400
-/// skip、缺 answer 与生成空 content〔重试一次后仍空，M91 T8e〕的查询
+/// skip、缺 answer 与生成空 content〔重试一次后仍空〕的查询
 /// 不进分母）；`judge_parse_fail` = judge 输出非
 /// 严格 "0"/"1" 的次数（该查询按 0 计，不剔分母）；`judge_model` =
 /// 生成/judge 共用 chat 端点的模型名（读数溯源）。
@@ -97,17 +97,17 @@ pub(super) struct QaJudgeMetrics {
     pub(super) n: usize,
     pub(super) judge_parse_fail: u32,
     pub(super) judge_model: String,
-    /// 逐查询分数明细（M37，R-M37-3；M38 改 opt-in）：仅
+    /// 逐查询分数明细（opt-in）：仅
     /// `--qa-judge --qa-per-query` 双开时 Some（收集链恒收集不动——构造
-    /// 门按旗标置 Some/None，见 M38 体积面收窄；LOCOMO n≈1297 时 ~8k
+    /// 门按旗标置 Some/None，体积面收窄；LOCOMO n≈1297 时 ~8k
     /// 行 pretty JSON）；长度 = `n`（进 QA 链查询数——HTTP 400 skip、
-    /// 缺 answer 与生成空 content 跳过〔M91 T8e〕不进，parse fail 进且
+    /// 缺 answer 与生成空 content 跳过〔重试后仍空〕不进，parse fail 进且
     /// score=0.0）；仅 --qa-judge / qa
     /// 关 = None → 键不出现（qa 关时随 qa_judge 键整体缺席，缺省报告
-    /// 逐字节零漂移，回到 M37 前形态）。
+    /// 逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) per_query: Option<Vec<PerQueryScore>>,
-    /// per-subset 分层（M33，R-M33-5）：键 = 查询 subset 名（LOCOMO
+    /// per-subset 分层：键 = 查询 subset 名（LOCOMO
     /// 转换的 cat2 = temporal 类单列）；无 subset 查询（缺省
     /// [`super::dataset::SUBSET_DEFAULT`] 哨兵）不进桶；**随 --qa-judge 恒出**（qa 开
     /// 即填——报告面 additive 键，不挂 --qa-context-date；qa 关 =
@@ -115,18 +115,18 @@ pub(super) struct QaJudgeMetrics {
     /// 零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) by_subset: Option<BTreeMap<String, SubsetQa>>,
-    /// M36 `--qa-bootstrap-context` 溯源键：开 = QA 生成上下文由两路
+    /// `--qa-bootstrap-context` 溯源键：开 = QA 生成上下文由两路
     /// type 过滤前置命中（user/semantic top-3，去重前置于主路 top-5）
     /// 拼装（A3-1 消费层分层模拟，见 [`super::qa::bootstrap_context_hits`]）；
     /// 旗标关 = [`Option::is_none`] → 键不出现（报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bootstrap_context: Option<bool>,
-    /// M58 判分形态溯源：恒 "strict_0_1"（judge 严格 0/1 打分口径——qa
+    /// 判分形态溯源：恒 "strict_0_1"（judge 严格 0/1 打分口径——qa
     /// 开即出；后续引入其他判分形态时在此区分）；qa 关 = 随 qa_judge 键
     /// 整体缺席。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) judge_form: Option<&'static str>,
-    /// M58 answerer token 计量：生成调用（complete_with_usage）逐题累计
+    /// answerer token 计量：生成调用（complete_with_usage）逐题累计
     /// 的 usage——judge 的 8-token 判分调用沿 complete 不计量（口径对齐
     /// Mem0 memory-benchmarks 的 answerer 生成 token 面）；qa 关 = 随
     /// qa_judge 键整体缺席。
@@ -134,7 +134,7 @@ pub(super) struct QaJudgeMetrics {
     pub(super) token_usage: Option<TokenUsage>,
 }
 
-/// M58 `qa_judge.token_usage` 块：answerer 生成调用的 usage 逐题累计
+/// `qa_judge.token_usage` 块：answerer 生成调用的 usage 逐题累计
 /// （prompt/completion 两计数，u64）。
 #[derive(Debug, serde::Serialize, PartialEq)]
 pub(super) struct TokenUsage {
@@ -142,7 +142,7 @@ pub(super) struct TokenUsage {
     pub(super) completion_tokens: u64,
 }
 
-/// QA 子集读数（M33 `by_subset` 桶）：`score` = 桶内 judge 均值、
+/// QA 子集读数（`by_subset` 桶）：`score` = 桶内 judge 均值、
 /// `n` = 桶内查询数。
 #[derive(Debug, serde::Serialize)]
 pub(super) struct SubsetQa {
@@ -150,7 +150,7 @@ pub(super) struct SubsetQa {
     pub(super) n: usize,
 }
 
-/// 逐查询 QA 分数（M37 `per_query` 数组元素，R-M37-3）：`idx` =
+/// 逐查询 QA 分数（`per_query` 数组元素）：`idx` =
 /// dataset.queries 下标（与源 dataset 行对齐——400-skip 的下标缺席，
 /// 事后 join 按 idx 对齐文本做任意拆分）；`subset` = 查询 subset 名
 /// （无 subset = [`super::dataset::SUBSET_DEFAULT`] 哨兵**原样记录**——by_subset 桶不
@@ -177,7 +177,7 @@ pub(super) fn print_table(report: &EvalReport) {
     if report.vectors == 0 && report.mode != "bm25" {
         println!("{}", ctf("eval.note_no_vectors", &[]));
     }
-    // R-M19-6：跳过计数对表格读者可见（明细示例行在 stderr；JSON 走
+    // 跳过计数对表格读者可见（明细示例行在 stderr；JSON 走
     // dataset.skipped_queries）
     if report.dataset.skipped_queries > 0 {
         println!(
@@ -206,14 +206,14 @@ pub(super) fn print_table(report: &EvalReport) {
         row_of("all", &report.subsets.all),
     ];
     println!("{}", format_table(&headers, &rows));
-    // M19 拆信号：n/a = 探针零命中（空命中 ≠ 越界泄漏，无从断言）；
+    // n/a = 探针零命中（空命中 ≠ 越界泄漏，无从断言）；
     // synth 路径四槽轮转保证有命中，正常读数不会出现 n/a
     println!(
         "scope-prefix sanity: {} (probe hits: {})",
         scope_prefix_state(report.scope_prefix_ok, report.probe_hits),
         report.probe_hits
     );
-    // M29：QA-judge 读数行（旗标关不打印——表格输出零漂移）
+    // QA-judge 读数行（旗标关不打印——表格输出零漂移）
     if let Some(q) = &report.qa_judge {
         println!(
             "qa-judge: score {:.3} | n {} | judge_parse_fail {} | judge {}",

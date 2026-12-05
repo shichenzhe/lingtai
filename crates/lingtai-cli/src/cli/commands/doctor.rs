@@ -1,13 +1,13 @@
 //! doctor 子命令：服务端连通性检测（真实 HTTP，非 in-process oneshot）。
 //!
 //! 1. server_url 与鉴权 token 由调用方按统一链解析（`LINGTAI_URL` /
-//!    `LINGTAI_TOKEN` env > settings > 默认/不发送，M8-T2）；
-//! 2. GET `{url}/api/index?max_lines=1` → OK/FAIL + 耗时（M4-B3 起顺带探测
+//!    `LINGTAI_TOKEN` env > settings > 默认/不发送）；
+//! 2. GET `{url}/api/index?max_lines=1` → OK/FAIL + 耗时（顺带探测
 //!    `x-lingtai-storage` 响应头，输出加一行后端显示）；
 //! 3. POST `{url}/mcp` initialize（JSON-RPC 报文与 accept-m1.sh 一致，双
 //!    Accept 头；响应体 grep "lingtai" 判 serverInfo）→ OK/FAIL；
 //! 4. `format_table` 三列输出（检查项/结果/详情）+ 后端显示一行 + 鉴权
-//!    探测一行（M8-T2，见 [`auth_line`]）；任一 FAIL → Err（退出码 1）。
+//!    探测一行（见 [`auth_line`]）；任一 FAIL → Err（退出码 1）。
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// doctor 专用 HTTP 客户端（两项检测共用）：恒 no_proxy（自有面直连，
 /// 防系统代理把连通性自检劫持成慢代理停顿/黑洞）+ 整体超时（连接→响应
-/// 体读完）+ 鉴权头注入（M8-T2：token 配置时两项检测都带凭证）。
+/// 体读完）+ 鉴权头注入（token 配置时两项检测都带凭证）。
 fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
     Ok(lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
@@ -41,7 +41,7 @@ fn timeout_hint(e: &reqwest::Error) -> String {
 }
 
 /// 执行 doctor：跑两项检测、打印表格；任一失败返回 Err（main 退出码 1）。
-/// `auth_token` 为可选凭证（M8-T2，随两项检测注入）。
+/// `auth_token` 为可选凭证（随两项检测注入）。
 pub fn execute(server_url: &str, auth_token: Option<&str>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let (table, failed) = run(server_url, auth_token, &rt);
@@ -53,8 +53,8 @@ pub fn execute(server_url: &str, auth_token: Option<&str>) -> Result<()> {
 }
 
 /// 执行两项检测并渲染表格；返回 (表格文本, 是否有失败)。execute 与测试共用。
-/// M4-B3 起表格后附一行后端显示（探测 `x-lingtai-storage` 头，见
-/// [`storage_line`]）；M8-T2 起再附一行鉴权探测（见 [`auth_line`]）——
+/// 表格后附一行后端显示（探测 `x-lingtai-storage` 头，见
+/// [`storage_line`]）；再附一行鉴权探测（见 [`auth_line`]）——
 /// 两个显示项都不是检查项，不参与 FAIL 判定。
 pub(crate) fn run(
     server_url: &str,
@@ -92,8 +92,8 @@ pub(crate) fn run(
     (out, failed)
 }
 
-/// 后端显示行（M4-B3）：REST 探测到的 `x-lingtai-storage` 头 →
-/// `存储后端: sqlite|postgres`；头缺失（M4 前旧版服务端）→ "未知"——
+/// 后端显示行：REST 探测到的 `x-lingtai-storage` 头 →
+/// `存储后端: sqlite|postgres`；头缺失（旧版服务端）→ "未知"——
 /// 向后兼容：旧服务端不因新头缺失而 FAIL。
 fn storage_line(v: Option<&str>) -> String {
     ctf(
@@ -102,12 +102,12 @@ fn storage_line(v: Option<&str>) -> String {
     )
 }
 
-/// 鉴权探测行（M8-T2）：由 REST 检测拿到的 HTTP 状态 + 本机 token 配置推断——
+/// 鉴权探测行：由 REST 检测拿到的 HTTP 状态 + 本机 token 配置推断——
 /// - 401 = 服务端鉴权开启：无 token → 提示配置链（LINGTAI_TOKEN /
 ///   `[client] auth_token`）；带 token → token 被拒（错误或已轮换）；
 /// - 2xx 无 token = 鉴权关闭（开启态无凭证必 401，2xx 即证明关闭）；
 /// - 2xx 带 token = 凭证已携带（服务端开启或关闭均可通过）；
-/// - 其他有响应状态（404/500/302 等，M8-T3 措辞修正）→ 如实显示状态码
+/// - 其他有响应状态（404/500/302 等）→ 如实显示状态码
 ///   （非 401/2xx 无法判定鉴权态，但"有响应"是事实，不得写成未获得响应）；
 /// - 无响应（不可达/超时）→ 未知（两项检测已按各自详情 FAIL）。
 fn auth_line(rest_status: Option<StatusCode>, token: Option<&str>) -> String {
@@ -134,8 +134,8 @@ fn auth_line(rest_status: Option<StatusCode>, token: Option<&str>) -> String {
 }
 
 /// REST 可达性：GET /api/index?max_lines=1（真实 HTTP），报耗时；顺带探测
-/// `x-lingtai-storage` 响应头（M4-B3，serve 的 /api/* 中间件统一注入）。
-/// `auth` 随请求注入（M8-T2）；HTTP 状态记录进 Check.status 供鉴权探测行。
+/// `x-lingtai-storage` 响应头（serve 的 /api/* 中间件统一注入）。
+/// `auth` 随请求注入；HTTP 状态记录进 Check.status 供鉴权探测行。
 fn check_rest(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Check {
     let url = format!("{base}/api/index?max_lines=1");
     let client = match http_client(auth) {
@@ -206,7 +206,7 @@ enum RestProbe {
 /// MCP 握手：POST /mcp initialize。报文与 scripts/accept-m1.sh 一致；rmcp
 /// streamable-http 要求同时接受 JSON 与 SSE（双 Accept 头，否则 406）；
 /// 响应体（SSE 事件）里应含 serverInfo 的 "lingtai"。
-/// `auth` 随请求注入（M8-T2）。
+/// `auth` 随请求注入。
 fn check_mcp(base: &str, auth: Option<&str>, rt: &tokio::runtime::Runtime) -> Check {
     let url = format!("{base}/mcp");
     let body = serde_json::json!({
@@ -279,9 +279,9 @@ fn truncate(s: &str) -> String {
     out
 }
 
-/// 单项检测结果；`storage` 为 REST 探测到的后端标识（M4-B3，可空——
+/// 单项检测结果；`storage` 为 REST 探测到的后端标识（可空——
 /// 旧版服务端无 `x-lingtai-storage` 头）；`status` 为拿到的 HTTP 状态
-/// （M8-T2 鉴权探测行消费，连接失败 → None）。
+/// （鉴权探测行消费，连接失败 → None）。
 struct Check {
     name: &'static str,
     ok: bool,

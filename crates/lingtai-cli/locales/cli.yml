@@ -1,4 +1,4 @@
-# M97 CLI 侧输出双语字典（rust-i18n `_version: 2`：每键 zh/en 并列）。
+# CLI 侧输出双语字典（rust-i18n `_version: 2`：每键 zh/en 并列）。
 # **zh = 现状文案逐字**——缺省（zh）路径字节级零漂移的字典面保证
 # （现状事实修正：CLI prose 以中文为主，spec §1「纯英文」记载有误；
 # eval stderr 进度行等英文现状面不键化，见 src/cli/i18n.rs 模块头）。

@@ -38,14 +38,14 @@ pub struct ImportReport {
     pub redacted: BTreeMap<String, usize>,
     pub at_first: Option<String>,
     pub at_last: Option<String>,
-    /// M82：内嵌图片描述成功数（additive——docs agent + `llm.vision` 在场
+    /// 内嵌图片描述成功数（additive——docs agent + `llm.vision` 在场
     /// 才非零，含缓存命中）。
     pub images_described: usize,
-    /// M82：图片描述失败数（fail-open 原行保留）。
+    /// 图片描述失败数（fail-open 原行保留）。
     pub images_failed: usize,
 }
 
-/// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
+/// core ChatClient 的描述器包装（孤儿规则——trait 在
 /// lingtai-ingest、ChatClient 在 lingtai-llm，消费侧直 impl 不合法，
 /// newtype 一层桥接；ingest 仍零 core 依赖）。
 struct VisionChatClient(lingtai_llm::ChatClient);
@@ -65,9 +65,9 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
     }
 }
 
-/// M82：session ingest docs 图片描述注入（`run_import_with` 参数形态）。
+/// session ingest docs 图片描述注入（`run_import_with` 参数形态）。
 /// `cfg` = `[llm.vision]`；`cache_dir` None → 缺省 `~/.lingtai/imgcache`
-/// （R-M82-4：原图 sha256 键，跨轮去重）。独立参数而非函数内读配置：
+/// （原图 sha256 键，跨轮去重）。独立参数而非函数内读配置：
 /// 测试注入 mock 端点 + tempdir 缓存（防真实家目录串扰），execute 侧
 /// 经 [`crate::config::settings::resolve_vision`] 解析后传入。
 pub(crate) struct VisionCtx<'a> {
@@ -90,7 +90,7 @@ pub fn execute(args: IngestArgs) -> Result<()> {
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
     let auth = client.effective_auth_token().map(str::to_string);
-    // M82：[llm.vision]（文件不存在/无段 → None = 不做图片识别，零漂移）
+    // [llm.vision]（文件不存在/无段 → None = 不做图片识别，零漂移）
     let vision = resolve_vision(config.as_deref())?;
     let rt = tokio::runtime::Runtime::new()?;
     let rep = rt.block_on(run_import_with(
@@ -130,7 +130,7 @@ pub fn execute(args: IngestArgs) -> Result<()> {
             ("red", &red.join(" ")),
         ],
     );
-    // M82：图片描述计数仅非零时拼入（未配置 vision 的既有输出逐字节不变）
+    // 图片描述计数仅非零时拼入（未配置 vision 的既有输出逐字节不变）
     if rep.images_described > 0 || rep.images_failed > 0 {
         summary.push_str(&ctf(
             "ingest.images",
@@ -145,7 +145,7 @@ pub fn execute(args: IngestArgs) -> Result<()> {
 }
 
 /// 导入本体（execute 与测试共用）。`base` 为 serve 根；`auth` 可选鉴权
-/// token（M8-T2 经 default_headers 注入）。execute 走 [`run_import_with`]
+/// token（经 default_headers 注入）。execute 走 [`run_import_with`]
 /// （注入 adapter 形态），本便捷形态仅测试消费——非测试构建免死代码告警。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn run_import(
@@ -161,9 +161,9 @@ pub(crate) async fn run_import(
 }
 
 /// [`run_import`] 的 adapter 注入形态（execute 与测试共用；测试直接给
-/// fixture root，不依赖默认根存在性）。`vision`：M82 图片描述注入
+/// fixture root，不依赖默认根存在性）。`vision`：图片描述注入
 /// （[`VisionCtx`]；None = 直通零漂移——既有调用面不变）。
-#[allow(clippy::too_many_arguments)] // M82 增 vision 一参超 7 上限（仓库既有口径）
+#[allow(clippy::too_many_arguments)] // vision 一参超 7 上限（仓库既有口径）
 pub(crate) async fn run_import_with(
     ad: std::sync::Arc<dyn AgentAdapter>,
     path: Option<PathBuf>,
@@ -213,10 +213,10 @@ pub(crate) async fn run_import_with(
             + std::time::Duration::from_secs(t.timestamp().max(0) as u64)
     });
 
-    // M82：docs agent 的本地图片描述器（R-M82-8/9）——仅 docs agent、仅
+    // docs agent 的本地图片描述器——仅 docs agent、仅
     // 配置 `llm.vision` 时在场（其他 agent / 未配置 → None，行为零漂移）；
     // 配置无效（base_url 不可解析等）warn 后跳过不阻断。缓存缺省
-    // ~/.lingtai/imgcache（R-M82-4：原图 sha256 键）。
+    // ~/.lingtai/imgcache（原图 sha256 键）。
     let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> =
         if ad.agent() == "docs" {
             vision.and_then(|v| match lingtai_llm::ChatClient::new(v.cfg) {
@@ -256,7 +256,7 @@ pub(crate) async fn run_import_with(
             Ok(raws) => {
                 st.files += 1;
                 for mut raw in raws {
-                    // M82：docs 消息先过图片描述（占位行替换，fail-open 计数），
+                    // docs 消息先过图片描述（占位行替换，fail-open 计数），
                     // 再进时间过滤/脱敏/切段——描述文本与原文走同一条后续链
                     if let Some((vc, cache)) = &docs_vision {
                         let mut msgs = Vec::with_capacity(raw.messages.len());
@@ -337,7 +337,7 @@ pub(crate) async fn run_import_with(
     }
 
     // 落库：逐段 POST /api/capture（kind=transcript，payload 带 at；
-    // owner 不发送——服务端身份面，R-M18-1）
+    // owner 不发送——服务端身份面）
     let http = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(auth))

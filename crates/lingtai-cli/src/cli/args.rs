@@ -26,7 +26,7 @@ pub enum Command {
     Serve(ServeArgs),
     /// 本地网关：stdio MCP server + /mcp http 反代
     Local(LocalArgs),
-    /// LDAP 登录换发 token 并落盘客户端配置（M50 Task 8：交互读用户名
+    /// LDAP 登录换发 token 并落盘客户端配置（交互读用户名
     ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
     Login(LoginArgs),
     /// 客户端配置管理（写 ~/.lingtai/config.toml 的 [client] section）
@@ -66,8 +66,8 @@ pub enum Command {
     /// 从 active 记忆生成 Agent 规则/产物文件（AGENTS.md / CLAUDE.md /
     /// Cursor rules / skills / 微调 JSONL；REST 拉取）
     Generate(GenerateArgs),
-    /// 检索质量评测（M11：自起临时 serve，seeded 数据集，recall@k / MRR；
-    ///   M19：--dataset-file 外部数据集，公开基准对齐）
+    /// 检索质量评测（自起临时 serve，seeded 数据集，recall@k / MRR；
+    ///   --dataset-file 外部数据集，公开基准对齐）
     Eval(EvalArgs),
 }
 
@@ -136,7 +136,7 @@ pub struct LoginArgs {
     /// 换发令牌的标签（缺省 hostname -s；审计事件与令牌列表展示用）
     #[arg(long)]
     pub label: Option<String>,
-    /// 令牌有效期秒数（M54：缺省 = 永久；服务端钳 60..31536000
+    /// 令牌有效期秒数（缺省 = 永久；服务端钳 60..31536000
     /// 即 1 分钟..365 天，超界取边界值不报错）
     #[arg(long)]
     pub ttl_secs: Option<u64>,
@@ -446,7 +446,7 @@ pub struct EvalArgs {
     /// 同给报错，都不给走缺省 synth 套件）
     #[arg(long)]
     pub dataset_file: Option<PathBuf>,
-    /// 外部数据集装载格式（M58：auto|lingtai|locomo|longmemeval，
+    /// 外部数据集装载格式（auto|lingtai|locomo|longmemeval，
     /// 缺省 auto——读文件特征探测，对既有 lingtai wire 文件行为零
     /// 漂移；显式三值跳过探测直接按指定格式装载，与文件实况不符时
     /// 由转换失败路径报错带指引）；格式属 dataset-file 面语义：须与
@@ -474,20 +474,20 @@ pub struct EvalArgs {
     /// JSON 输出（缺省表格）
     #[arg(long)]
     pub json: bool,
-    /// 数据集种子（同 seed 同数据，R-M11-5 确定性）
+    /// 数据集种子（同 seed 同数据，确定性）
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
     /// 采纳注入：种子后对每个查询 gold 集前 N 条发 GET 触访问时间戳（模拟行为历史，度量 recency 旋钮用；0=关闭）
     #[arg(long, default_value_t = 0)]
     pub adopt: u32,
-    /// 预热库目录（M28 跨臂复用：目录含 eval-seed-map.json 时复用库、
+    /// 预热库目录（跨臂复用：目录含 eval-seed-map.json 时复用库、
     /// 跳过播种/adopt/异质化；首跑播种后写 seed-map。目录不存在先建、
     /// 跑完不删——A/B 各臂换 --embedding-*/LINGTAI_EVAL_EXTRA_TOML 复用
     /// 同一份语料库；各臂先 cp -r 副本再分别指向：共享同路径会因每次
     /// 检索命中的 touch_accessed 回写互相污染 recency 底账）
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
-    /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（M28：GET
+    /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（GET
     /// /api/graph?seed=&hops=1 轮询，5s 间隔，读数连续两个间隔不变即
     /// 收敛；0=不等待）
     #[arg(long, default_value_t = 0)]
@@ -497,27 +497,27 @@ pub struct EvalArgs {
     /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
     /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
     /// 如 lingtai_eval_arm1/arm2）；播种/打分全走 REST 后端无关。
-    /// 注意 M20 advisory lock 是实例级：评测期间该 PG 实例上不得有
+    /// 注意 advisory lock 是实例级：评测期间该 PG 实例上不得有
     /// 其他 lingtai serve（跨 database 也互斥 fail-fast）。
     #[arg(long, conflicts_with = "data_dir")]
     pub pg_dsn: Option<String>,
-    /// LLM-as-judge QA 评测层（M29：检索 top-5 上下文 → chat 生成 →
+    /// LLM-as-judge QA 评测层（检索 top-5 上下文 → chat 生成 →
     /// judge 0/1 打分，报告加 qa_judge 块；需数据集 queries 带 answer
     /// 与 LINGTAI_EVAL_EXTRA_TOML 的 [llm.chat] 段；缺省关=零漂移）。
-    /// M33 R-M33-5：qa_judge 块含 by_subset per-subset 分层（cat2 =
+    /// qa_judge 块含 by_subset per-subset 分层（cat2 =
     /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
     #[arg(long)]
     pub qa_judge: bool,
-    /// QA 上下文日期前缀（M33 引入；M35 起日期源 = 事件时间）：--
+    /// QA 上下文日期前缀（日期源 = 事件时间）：--
     /// qa-judge 的生成上下文每条检索命中前缀 [YYYY-MM-DD]——顺命中
     /// sources 首个 lt:t: 指针经被测 serve 回溯 transcript at 的日期面；
     /// 无指针/回溯 missing/owner 反解失败 → 该条无前缀（不猜日期）+
     /// stderr 计数行；仅控制日期前缀，by_subset 分层随 --qa-judge 恒出
-    /// 不受本旗标影响（R-M33-5）；仅 --qa-judge 开时生效，缺省关 =
+    /// 不受本旗标影响；仅 --qa-judge 开时生效，缺省关 =
     /// 零漂移（零回溯调用）
     #[arg(long)]
     pub qa_context_date: bool,
-    /// QA 上下文分层前置（M36，A3-1 消费层分层模拟）：--qa-judge 的
+    /// QA 上下文分层前置（A3-1 消费层分层模拟）：--qa-judge 的
     /// 生成上下文在主检索后追加两路 type 过滤检索（type=user top-3 +
     /// type=semantic top-3，同一查询文本——会话启动先读高层），按 id
     /// 去重后前置于主路 top-5 命中（总窗上限 11）；仅动 QA 生成上下文
@@ -526,11 +526,11 @@ pub struct EvalArgs {
     /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
     #[arg(long)]
     pub qa_bootstrap_context: bool,
-    /// QA 逐查询分数明细（M38 体积面收窄，opt-in）：报告 qa_judge 块
+    /// QA 逐查询分数明细（体积面收窄，opt-in）：报告 qa_judge 块
     /// 加 per_query 数组（元素 {idx, subset, score}——idx 与源数据集
     /// queries 行对齐，事后 join 文本可做任意拆分）；LOCOMO n≈1297 时
     /// ~8k 行 pretty JSON，故仅 --qa-judge --qa-per-query 双开时出现，
-    /// 缺省关 = 报告无 per_query 键（回到 M37 前形态）；需与
+    /// 缺省关 = 无 per_query 键；需与
     /// --qa-judge 同给（单独给报错——per_query 是 QA 链逐查询分数）
     #[arg(long)]
     pub qa_per_query: bool,
@@ -542,14 +542,14 @@ pub struct EvalArgs {
     /// 检索打分（r@k/MRR）不受影响
     #[arg(long)]
     pub qa_context_top: Option<usize>,
-    /// QA 上下文 transcript 段全文预算 tokens（M91 AML 契约对照臂）：
-    /// 缺省 16_000（R-M91-17 口径——16k token 尾裁），宽预算臂覆盖
+    /// QA 上下文 transcript 段全文预算 tokens（AML 契约对照臂）：
+    /// 缺省 16_000（16k token 尾裁），宽预算臂覆盖
     /// （AML 契约 top_k=100+117k 的段形态等价：--qa-transcript-ctx-budget
     /// 117000 --qa-context-top 40）；仅 --qa-judge 开时生效，缺省 =
     /// 既有行为零漂移；只动 QA 上下文窗，检索打分（r@k/MRR）不受影响
     #[arg(long)]
     pub qa_transcript_ctx_budget: Option<usize>,
-    /// 播种形态（M91 T7）：memory = 缺省现行（MemSeed 经 REST add 直灌
+    /// 播种形态：memory = 缺省现行（MemSeed 经 REST add 直灌
     /// 待审记忆，打分走 hits——既有行为零漂移）；pipeline = 管线化播种
     ///（eval 侧切段 → POST /api/transcripts 段直写，打分走 additive
     /// transcript_hits 的段 gold——covers[段] ∩ case.gold 非空，QA 上下
@@ -605,15 +605,15 @@ pub enum InstallTarget {
     /// Cursor：MCP（~/.cursor/mcp.json）
     #[value(name = "cursor")]
     Cursor,
-    /// Gemini CLI：MCP（~/.gemini/settings.json 的 mcpServers.lingtai，M63）
+    /// Gemini CLI：MCP（~/.gemini/settings.json 的 mcpServers.lingtai）
     #[value(name = "gemini-cli")]
     GeminiCli,
-    /// OpenCode：MCP（~/.config/opencode/opencode.json 的 mcp.lingtai，M63）
+    /// OpenCode：MCP（~/.config/opencode/opencode.json 的 mcp.lingtai）
     #[value(name = "opencode")]
     Opencode,
 }
 
-/// eval 的外部数据集装载格式（M58 `--dataset-format`）：auto = 读文件
+/// eval 的外部数据集装载格式（`--dataset-format`）：auto = 读文件
 /// 特征探测（缺省）；三确定值跳过探测直接装载。Auto 无库侧对应（探测
 /// 产物才是格式本态）——[`From`] 只覆盖三确定值，调用点先判 Auto 走
 /// 探测分支再转换（见 commands/eval.rs 的 [`load_external_dataset`]）。

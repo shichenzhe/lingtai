@@ -8,15 +8,15 @@ use lingtai_mcp::{MemoryAddRequest, MemoryBackend, RestBackend};
 
 use super::{Dataset, SCOPES, shallow_backend};
 
-/// 播种/异质化并发窗口（M28：串行 for-await 是 peer 会话三慢因之二；
+/// 播种/异质化并发窗口（串行 for-await 是 peer 会话三慢因之二；
 /// 结果按请求序归位保 ids ↔ memories 映射，打分循环保持串行不动）。
 pub(super) const EVAL_CONCURRENCY: usize = 8;
 
-/// seed-map 文件名（M28 --data-dir）：`<data_dir>/eval-seed-map.json`，
+/// seed-map 文件名（--data-dir）：`<data_dir>/eval-seed-map.json`，
 /// wire 形态见 [`SeedMap`]（语料数指纹 + 请求序 ids）。
 const SEED_MAP_FILE: &str = "eval-seed-map.json";
 
-/// 并发播种（M28）：`buffer_unordered(8)` 语义经 tokio JoinSet 落地
+/// 并发播种：`buffer_unordered(8)` 语义经 tokio JoinSet 落地
 /// （窗口 [`EVAL_CONCURRENCY`]，仓库无 futures 直依赖）；每个任务带
 /// 请求下标返回 `(i, id)`，**按请求序归位**——ids[i] ↔ dataset.memories[i]
 /// 是 gold 打分的事实源，完成序乱序不得泄漏（测④锁）。失败 fail-fast：
@@ -58,7 +58,7 @@ pub(super) async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Resu
     Ok(ids)
 }
 
-/// 语料异质化（M28 并发化，语义与原串行段一致）：按槽位 PATCH confidence
+/// 语料异质化（并发化，语义与原串行段一致）：按槽位 PATCH confidence
 /// 0.4..0.9 + 每第 3 条 GET 刷 last_accessed_at；每条内部保持 PATCH → GET
 /// 顺序（读时间戳晚于置信度落定）。无结果需归位，仅 fail-fast。
 pub(super) async fn heterogenize_corpus(backend: &RestBackend, ids: &[String]) -> Result<()> {
@@ -94,8 +94,8 @@ fn seed_map_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SEED_MAP_FILE)
 }
 
-/// seed-map wire 形态（M28 T2 修复：`{"memories": <N>, "ids": [...]}`，
-/// 取代初版裸 `Vec<String>`）：`memories` = 建库数据集的语料数**指纹位**
+/// seed-map wire 形态：`{"memories": <N>, "ids": [...]}`，
+/// 取代初版裸 `Vec<String>`：`memories` = 建库数据集的语料数**指纹位**
 /// （复用时与当前数据集比对，不符即拒——同长度异 seed 的错位打分防不了
 /// 长度、指纹至少把「换数据集」类误用拦成显式报错）；`ids` = 播种请求序
 /// （与 dataset.memories 下标一一对应）。
@@ -142,7 +142,7 @@ pub(super) async fn memory_count(backend: &RestBackend) -> Option<u64> {
     v["memories"]["total"].as_u64()
 }
 
-/// `GET /api/stats` 的 transcripts 计数（M91 T7：pipeline 臂的空库守卫
+/// `GET /api/stats` 的 transcripts 计数（pipeline 臂的空库守卫
 /// 读数——memories.total 对段直写库恒 0，守卫若只看 memory 面即静默空转；
 /// memory_count 同款尽力而为形态）。
 pub(super) async fn transcript_count(backend: &RestBackend) -> Option<u64> {
@@ -155,13 +155,13 @@ pub(super) async fn transcript_count(backend: &RestBackend) -> Option<u64> {
     v["transcripts"].as_u64()
 }
 
-/// 复用路跳过 adopt 注入的 stderr 提示（M28 T2 评审 M-1）：格式经纯函数
+/// 复用路跳过 adopt 注入的 stderr 提示：格式经纯函数
 /// 供测试锁（eprintln 走 libtest 捕获不可断）。
 pub(super) fn adopt_skip_note(adopt: u32) -> String {
     format!("note: --adopt {adopt} skipped on prebuilt store (adoption needs fresh run)")
 }
 
-/// `--sow pipeline` 跳过 --adopt 的 stderr 提示（M91 T7 fix-1 Minor-2）：
+/// `--sow pipeline` 跳过 --adopt 的 stderr 提示：
 /// 与复用库路不同因——adopt 是 memory 播种的 gold GET 访问历史注入面，
 /// 段播种无 pending/gold-id 语义，**换 fresh run 同样无效**（复用库路的
 /// "needs fresh run" 文案在本语境误导）；纯函数化供测试锁。
@@ -212,4 +212,4 @@ pub(super) async fn fetch_vectors(backend: &RestBackend) -> u64 {
     }
 }
 
-// ---- M91 T7（--sow pipeline）：管线化播种（切段 → POST /api/transcripts） ----
+// ---- --sow pipeline：管线化播种（切段 → POST /api/transcripts） ----

@@ -1,4 +1,4 @@
-//! login 子命令（M50 Task 8）：`lingtai login` —— LDAP 凭证换发 token 并
+//! login 子命令：`lingtai login` —— LDAP 凭证换发 token 并
 //! 落盘客户端配置 `[client] auth_token`（复用 `config set` 的既有写入路径：
 //! `Settings::set` → `save_to`，0600 权限同源收口）。
 //!
@@ -38,7 +38,7 @@ pub const ENV_PASSWORD: &str = "LINGTAI_PASSWORD";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// `/api/auth/login` 的 200 响应形状：`{username, token, created}`
-/// （token 唯一一次可见——R-M15-1 同口径）。
+/// （token 唯一一次可见——同口径）。
 #[derive(Debug, Deserialize, PartialEq)]
 pub(crate) struct LoginGranted {
     pub(crate) username: String,
@@ -47,7 +47,7 @@ pub(crate) struct LoginGranted {
 }
 
 /// login 子命令入口：定位服务端 → 交互读凭证 → POST → 落盘 + stdout 确认行。
-/// `ttl_secs`（M54 Task 2）：`--ttl-secs` 直传（None/0 = 永久——与缺省
+/// `ttl_secs`：`--ttl-secs` 直传（None/0 = 永久——与缺省
 /// 同义；服务端钳 60..31_536_000）。
 pub fn execute(args: LoginArgs) -> Result<()> {
     let LoginArgs {
@@ -124,8 +124,8 @@ fn confirm_line(username: &str, label: &str, token: &str) -> String {
 /// POST `/api/auth/login`（HTTP 薄壳；execute 与测试共用）。已知失败面
 /// （401/403/404/503——服务端 login 管道拒绝映射的镜像）出可行动的中文
 /// 文案；其余非 2xx 透传状态码与响应体（截断防刷屏）。`ttl_secs`
-/// （M54）：**>0 才带 body 键**（`expires_in_secs`）——None/0 不带键，
-/// wire 与 M50 三键形态逐字节同形（零漂移）。
+/// **>0 才带 body 键**（`expires_in_secs`）——None/0 不带键，
+/// wire 与三键形态逐字节同形（零漂移）。
 pub(crate) async fn login(
     base: &reqwest::Url,
     username: &str,

@@ -4,7 +4,7 @@
 //! 服务端定位与鉴权凭证的解析优先级（memory add/search/get/view、skills/due、
 //! generate、embed、watch、local/doctor 共用同一函数 [`resolve_client`]）：`LINGTAI_URL` /
 //! `LINGTAI_TOKEN` env > 配置文件（`server_url` / `auth_token`）> 内置默认 /
-//! 不发送（M8-T2）。
+//! 不发送。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// 覆盖 server_url 的环境变量名（验收脚本与 hooks 依赖）。
 pub const ENV_SERVER_URL: &str = "LINGTAI_URL";
 
-/// 覆盖 auth_token 的环境变量名（M8-T2：hooks / CI 注入凭证的通道；
+/// 覆盖 auth_token 的环境变量名（hooks / CI 注入凭证的通道；
 /// 优先级 `LINGTAI_TOKEN` env > `[client] auth_token` > 不发送）。
 pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 
@@ -23,15 +23,15 @@ pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 pub struct Settings {
     #[serde(default)]
     pub client: ClientSettings,
-    /// M82：客户端 LLM 段（仅 vision——CLI session ingest docs 的本地图片描述，
-    /// R-M82-8）。缺省整段缺席 = 不做图片识别（零漂移）；序列化时整段
+    /// 客户端 LLM 段（仅 vision——CLI session ingest docs 的本地图片描述
+    /// 的配置）。缺省整段缺席 = 不做图片识别（零漂移）；序列化时整段
     /// skip（toml 不支持 None 值，且保 skeleton 落盘输出逐字节不变——
     /// `config set`/`init` 既有行为零漂移）。
     #[serde(default, skip_serializing_if = "CliLlm::is_absent")]
     pub llm: CliLlm,
 }
 
-/// `[llm]`（客户端段，M82）。
+/// `[llm]`（客户端段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CliLlm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,15 +61,15 @@ pub struct ClientSettings {
     /// `lingtai watch` 同步的 scope
     #[serde(default = "default_watch_scope")]
     pub watch_scope: String,
-    /// MCP 缺省落点的用户段（M41）：`lingtai local` 网关的 memory_add 无
+    /// MCP 缺省落点的用户段：`lingtai local` 网关的 memory_add 无
     /// scope 时落 `personal:<default_user>`——与上游 serve `[dream]
-    /// default_user` 的 encode 落点对齐（R-M18-4 owner 链；上游配置过非
+    /// default_user` 的 encode 落点对齐（owner 链；上游配置过非
     /// "default" 值时本键同值声明，缺省写点即一致）。缺省 "default" →
-    /// personal:default（M41 前现状零漂移）。派生见
+    /// personal:default（缺省现状，零漂移）。派生见
     /// [`ClientSettings::mcp_default_scope`]。
     #[serde(default = "default_default_user")]
     pub default_user: String,
-    /// serve 鉴权 token（M8-T2）：空 = 未配置（不发送——鉴权关闭态现状
+    /// serve 鉴权 token：空 = 未配置（不发送——鉴权关闭态现状
     /// 兼容）；生效优先级 `LINGTAI_TOKEN` env > 本键（见 [`resolve_client`]）
     #[serde(default)]
     pub auth_token: String,
@@ -95,16 +95,16 @@ impl Default for ClientSettings {
 }
 
 impl ClientSettings {
-    /// 生效的鉴权 token（M8-T2）：trim 后非空才算配置；`None` = 不发送。
+    /// 生效的鉴权 token：trim 后非空才算配置；`None` = 不发送。
     pub fn effective_auth_token(&self) -> Option<&str> {
         let t = self.auth_token.trim();
         (!t.is_empty()).then_some(t)
     }
 
-    /// MCP 缺省 scope（M41）：`personal:<default_user>`——local 网关 stdio
+    /// MCP 缺省 scope：`personal:<default_user>`——local 网关 stdio
     /// 与 http 两面 `MemServer.default_scope` 同源派生（serve 侧直连面经
     /// `dream_default_scope` 同式）。缺省 "default" → personal:default
-    /// （M41 前现状逐字节）。
+    /// （缺省现状逐字节）。
     pub fn mcp_default_scope(&self) -> String {
         format!("personal:{}", self.default_user)
     }
@@ -122,8 +122,8 @@ fn default_watch_scope() -> String {
     "personal:default".to_string()
 }
 
-/// `[client] default_user` 缺省（M41）：与 `DreamCfg.default_user` 同值
-/// "default"——缺省落点 personal:default 即 M41 前现状。
+/// `[client] default_user` 缺省：与 `DreamCfg.default_user` 同值
+/// "default"——缺省落点即 personal:default。
 fn default_default_user() -> String {
     "default".to_string()
 }
@@ -171,7 +171,7 @@ impl Settings {
         fs::write(path, content)
             .with_context(|| format!("无法写入配置文件: {}", path.display()))?;
 
-        // 配置含环境拓扑信息，M2 将加 api_key 等凭据；权限统一收敛 0600（仅属主可读写）
+        // 配置含环境拓扑信息（将含 api_key 等凭据）；权限统一收敛 0600（仅属主可读写）
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -225,7 +225,7 @@ impl Settings {
         Ok(())
     }
 
-    /// 显示指定 section 的配置。`auth_token` 是敏感凭据（M8-T2 起），
+    /// 显示指定 section 的配置。`auth_token` 是敏感凭据，
     /// 展示走 [`mask_secret`] 脱敏（尾 4 位可见，便于核对而非泄露）。
     pub fn display(&self, section: &str) -> String {
         match section {
@@ -261,9 +261,9 @@ impl Settings {
     }
 }
 
-/// 敏感值脱敏（M8-T2，[client] auth_token）：尾 4 位保留（核对用），
+/// 敏感值脱敏（[client] auth_token）：尾 4 位保留（核对用），
 /// 其余打码；长度 ≤4 全打码（短值尾 4 位即全值，不得露明文）。
-/// M50 Task 8 起 login 确认行同源复用（token=…<尾4位> 展示口径一致）。
+/// login 确认行同源复用（token=…<尾4位> 展示口径一致）。
 pub(crate) fn mask_secret(v: &str) -> String {
     let chars: Vec<char> = v.trim().chars().collect();
     if chars.len() > 4 {
@@ -301,7 +301,7 @@ pub(crate) fn resolve_client_with_env(
     Ok(apply_env(settings.client, env_url, env_token))
 }
 
-/// 覆盖链最后一环（M8-T2 起双键）：非空（trim 后）env 覆盖——
+/// 覆盖链最后一环（双键）：非空（trim 后）env 覆盖——
 /// `LINGTAI_URL` → server_url、`LINGTAI_TOKEN` → auth_token（凭证优先级
 /// env > 配置文件 > 无）。空白 env 视同未设置，不冲掉文件值。
 fn apply_env(
@@ -318,7 +318,7 @@ fn apply_env(
     client
 }
 
-/// M82：解析 `[llm.vision]`（CLI session ingest docs 的本地图片描述配置）。
+/// 解析 `[llm.vision]`（CLI session ingest docs 的本地图片描述配置）。
 /// 缺省语义同 [`resolve_client`]：文件不存在 → None（未配置 = 能力关闭，
 /// 零漂移）；无 env 覆盖（vision 段无 env 通道）。execute 侧在
 /// `resolve_client` 之后调用——文件存在时两读同一文件，可解析性已验证。

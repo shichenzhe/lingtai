@@ -1,10 +1,10 @@
-//! embed 子命令（M2-9）：向量嵌入回填。CLI 是远程消费方——REST 调 serve 的
-//! `POST /api/admin/embed-backfill`（服务端持有 embedder，Ruling R-M2-9），
+//! embed 子命令：向量嵌入回填。CLI 是远程消费方——REST 调 serve 的
+//! `POST /api/admin/embed-backfill`（服务端持有 embedder），
 //! stdout 一行摘要（数据通道；日志走 stderr）。
 //!
 //! 服务端定位与凭证同 doctor/generate 链：`resolve_client`
 //! （`LINGTAI_URL` / `LINGTAI_TOKEN` env > `~/.lingtai/config.toml` >
-//! 默认/不发送；M8-T2 鉴权头随请求注入）。
+//! 默认/不发送；鉴权头随请求注入）。
 
 use std::time::Duration;
 
@@ -49,7 +49,7 @@ pub fn execute(args: EmbedArgs) -> Result<()> {
 }
 
 /// POST `/api/admin/embed-backfill?batch=`（execute 与测试共用；`base` 为
-/// serve 根；`auth` 为可选鉴权 token——M8-T2 经 default_headers 注入）。
+/// serve 根；`auth` 为可选鉴权 token——经 default_headers 注入）。
 pub(crate) async fn run(
     batch: usize,
     base: &reqwest::Url,

@@ -9,18 +9,18 @@
 //! - **stdio MCP server**：`MemServer` 挂 `RestBackend`，经 rmcp 的
 //!   `transport::io::stdio()`（`transport-io` feature）对外服务——本进程 stdout
 //!   被协议占用，日志一律走 stderr（main.rs 初始化时固定）。
-//! - **http 面（M10-TA3，R-M10-2）**：8421 从裸反代上游 `/mcp` 改为
+//! - **http 面**：8421 从裸反代上游 `/mcp` 改为
 //!   **本地挂载** streamable-http MCP 服务（与 serve 的 `/mcp` 挂载同一
 //!   rmcp `StreamableHttpService` 用法）——两面共用同一 `RestBackend`
 //!   （Arc 共享），工具调用走上游 REST `/api/*` 矩阵：
 //!   - **通道身份 = 网关 token**（`[client] auth_token` / `LINGTAI_TOKEN`，
-//!     M8-T2 链路不变）——多用户上游下 8421 的会话即网关 token 身份，
-//!     memory_search 无 scope 走 M10 行级可见谓词、越权 403 语义经 REST
+//!     链路不变）——多用户上游下 8421 的会话即网关 token 身份，
+//!     memory_search 无 scope 走行级可见谓词、越权 403 语义经 REST
 //!     生效（旧裸反代把请求透传上游 `/mcp`，多用户模式非超管一律 403
-//!     ——M9-T4 直挂硬化，8421 随之不可用，本改动即根治）；
+//!     ——直挂硬化后 8421 一度不可用，网关挂载即根治）；
 //!   - 单 token / 无鉴权上游：`/mcp` 上的 initialize → initialized →
 //!     tools/call 流与旧反代逐段等价（accept-m1 段 3 实跑为证）；
-//!   - 裸反代代码退役（R-M10-2）：不再有转发/逐跳头/凭证补头逻辑。
+//!   - 裸反代代码退役：不再有转发/逐跳头/凭证补头逻辑。
 //! - 网关自身的 stdio 面不鉴权（本机信任），凭证只对上游。
 
 use std::sync::Arc;
@@ -49,14 +49,14 @@ pub fn run(args: LocalArgs) -> Result<()> {
 /// 运行网关：stdio MCP server 与本地挂载的 http MCP 并发，任一退出即返回；
 /// http bind 失败（端口被占）仅告警降级为 stdio 单模，不退出进程。
 ///
-/// M8-T2：`[client] auth_token`（`LINGTAI_TOKEN` env 优先，resolve 链内）
+/// `[client] auth_token`（`LINGTAI_TOKEN` env 优先，resolve 链内）
 /// 由 `RestBackend` 携带——两面（stdio / http）共用同一实例，即同一身份
 /// 对上游 REST 生效。网关自身的 stdio 面不鉴权（本机信任），凭证只对上游。
 ///
-/// M41（Task 2）：两面 `MemServer.default_scope` 同源派生自
+/// 两面 `MemServer.default_scope` 同源派生自
 /// `[client] default_user`（[`ClientSettings::mcp_default_scope`]，
 /// `personal:<default_user>`）——memory_add 无 scope 的缺省落点与上游 serve
-/// `[dream] default_user` 的 encode 落点对齐（R-M18-4 owner 链；改前恒
+/// `[dream] default_user` 的 encode 落点对齐（owner 链；改前恒
 /// 硬编码 personal:default 即本修复对象）。缺省 "default" →
 /// personal:default（现状零漂移）。
 pub async fn run_gateway(client: ClientSettings) -> Result<()> {
@@ -86,7 +86,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
         }
     };
 
-    // http 面（M10-TA3）：先 bind（在 select 之前），失败只是降级而非退出——
+    // http 面：先 bind（在 select 之前），失败只是降级而非退出——
     // 典型场景是本机已有另一个 local 实例占住 gateway_bind，此时本进程
     // 作为 stdio MCP server 仍应可用，杀掉整个进程会连带断掉 stdio 会话。
     let http = match tokio::net::TcpListener::bind(&client.gateway_bind).await {
@@ -123,10 +123,10 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
     }
 }
 
-/// 本地 MCP 挂载面（M10-TA3，R-M10-2）：与 serve 的 `/mcp` 挂载同一 rmcp
+/// 本地 MCP 挂载面：与 serve 的 `/mcp` 挂载同一 rmcp
 /// `StreamableHttpService` 用法——每会话一个 `MemServer`（backend 共享
 /// 同一 Arc `RestBackend`，与 stdio 面同一实例 = 同一上游身份）。
-/// `default_scope` 由调用方传入（M41：run_gateway 经
+/// `default_scope` 由调用方传入（run_gateway 经
 /// `ClientSettings::mcp_default_scope` 派生——与 stdio 面同源）。
 fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
     let mcp = StreamableHttpService::new(
@@ -141,7 +141,7 @@ fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
                 skills_supply: true,
             })
         },
-        // M94-T1（R-M94-T1-2）：rmcp 3.12 起每个 SSE 流首部发空载荷 priming
+        // rmcp 3.12 起每个 SSE 流首部发空载荷 priming
         // 事件（`data: ` + `id: 0` + retry 提示；0.6.4 从不发送）——与 serve
         // 面字节零漂移一致化，tower config 与 LocalSessionManager 自带的
         // SessionConfig **两处都要** sse_retry=None（per-request 流的 priming

@@ -17,7 +17,7 @@ use crate::config::settings::resolve_client;
 use lingtai_mcp::RestBackend;
 
 /// 客户端配置（settings 路径可选覆盖，env 链在 resolve 内）→ `RestBackend`
-/// （server_url 解析失败立即报错；auth_token 按同链注入——M8-T2）。
+/// （server_url 解析失败立即报错；auth_token 按同链注入）。
 pub(crate) fn backend(settings_path: Option<&Path>) -> Result<RestBackend> {
     let client = resolve_client(settings_path)?;
     let base = reqwest::Url::parse(&client.server_url)
