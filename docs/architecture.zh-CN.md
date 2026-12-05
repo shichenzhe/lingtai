@@ -68,7 +68,11 @@ lingtai/
 │   │                    #   后端 + Store 门面
 │   │                    #   13 窄视图（views.rs；消费方经视图访问，禁止
 │   │                    #   传递整 Store）
-│   │   ├── backend.rs   #   StoreBackend async trait（23+ 方法）+ TimeRange/ScopeSel/Role
+│   │   ├── backend/      #   7 文件（批 14 纵切）：mod（伞面再导出）+ kinds（事件/
+│   │                #   上限常量）+ rows（行类型）+ validators（两后端共用入参
+│   │                #   校验）+ trait_def（StoreBackend 异步契约）+
+│   │                #   search_contract（检索契约类型）+ tests；
+│   │                #   TimeRange/ScopeSel 再导出自 lingtai-types
 │   │   ├── sqlite/      #   16 生产文件：mod/migrations/backend_bridge + 13 域
 │   │   │                #   文件（批 12b 双层：真体 + 单块薄桥）；rusqlite +
 │   │   │                #   on_blocking_pool；PRAGMA user_version 两段式迁移

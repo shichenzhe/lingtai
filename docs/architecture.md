@@ -69,7 +69,11 @@ lingtai/
 │   │                    #   equivalent backends + the Store facade with 13
 │   │                    #   narrow repository views (views.rs; consumers go
 │   │                    #   through the views, never the whole Store)
-│   │   ├── backend.rs   #   StoreBackend async trait (23+ methods) + TimeRange/ScopeSel/Role
+│   │   ├── backend/      #   7 files (batch 14): mod (umbrella re-exports) + kinds
+│   │                #   (event/limit constants) + rows (row types) + validators
+│   │                #   (shared input validation) + trait_def (the StoreBackend
+│   │                #   async contract) + search_contract (retrieval types) +
+│   │                #   tests; TimeRange/ScopeSel re-exported from lingtai-types
 │   │   ├── sqlite/      #   16 production files: mod/migrations/backend_bridge
 │   │   │                #   + 13 domain files (batch 12b two-tier: real bodies
 │   │   │                #   + thin bridges); rusqlite + on_blocking_pool;
