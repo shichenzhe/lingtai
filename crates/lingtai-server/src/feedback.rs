@@ -1,4 +1,4 @@
-//! M52 在线反馈信号（spec 2026-11-26 §2）：采集端点 + summary 聚合下钻。
+//! 在线反馈信号（spec 2026-11-26 §2）：采集端点 + summary 聚合下钻。
 //! 信号 = events 行（kind=memory.feedback）——`/api/stats` 五键冻结不动，
 //! 本模块独立端点。聚合走 list_events_by_kind 拉取 + 内存 per-memory
 //! 计票（FETCH_CAP 量级护栏，超量级 SQL GROUP BY 二期）。

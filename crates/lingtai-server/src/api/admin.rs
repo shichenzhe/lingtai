@@ -15,14 +15,14 @@ use crate::auth::{
 
 use super::{error_response, guard_of, system_write_denied, user_mgmt_actor};
 
-// ---- M2-9：向量回填端点（服务端持有 embedder；CLI `lingtai embed` 消费） ----
+// ---- 向量回填端点（服务端持有 embedder；CLI `lingtai embed` 消费） ----
 
 /// backfill 缺省批量（与 CLI `lingtai embed --batch` 缺省一致）。
 const BACKFILL_DEFAULT_BATCH: usize = 32;
 
 /// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量（幂等），
 /// 响应 `{"embedded": n, "errors": m}`。未配置 `[llm.embedding]` 时 0/0。
-/// M9-T3（R-M9-4 embed=writer）：无 scope 的全库回填以本人
+/// （embed=writer 裁定）：无 scope 的全库回填以本人
 /// `personal:<user>` 判 writer（[`system_write_denied`]）。
 #[derive(Deserialize)]
 pub(super) struct BackfillQuery {
@@ -55,7 +55,7 @@ pub(super) async fn embed_backfill(
     }
 }
 
-// ---- M9-T2：scope ACL 管理端点（仅超管，v1 简化裁定；T3 起矩阵执行） ----
+// ---- scope ACL 管理端点（仅超管） ----
 
 /// ACL 行 wire 形态（字段序 scope/user/role，与 UI 表格同源）。
 #[derive(serde::Serialize)]
@@ -185,7 +185,7 @@ pub(super) async fn acl_delete(
     }
 }
 
-// ---- M44（spec Part C，R-M44-5）：project_team 归属管理端点（仅超管，/api/acl 同款门） ----
+// ---- （spec Part C）project_team 归属管理端点（仅超管，/api/acl 同款门） ----
 
 /// project_team 审计事件两类（actor=请求者身份；payload 含 project/team，
 /// 不含凭证）。
@@ -273,7 +273,7 @@ pub(super) async fn project_team_put(
                 .into_response();
         }
     };
-    // 天花板收口点 3（spec §4，R-M48-4）：挂/改映射前双侧校验，两侧均取库内
+    // 天花板收口点 3（spec §4）：挂/改映射前双侧校验，两侧均取库内
     // 现值（project 无行 = internal 缺省），违例 409 列明细，不静默改写：
     // ①既有映射全量扫（库面倒挂存量防御——brief 收口口径）；
     // ②目标对直判——新映射不在库面，①扫不到，是 spec「目标 team private 且
@@ -364,7 +364,7 @@ pub(super) async fn project_team_delete(
 
 /// project_team 审计事件落库（payload：set `{project, team}` / delete
 /// `{project}`；失败仅 warn 不阻断管理操作——[`audit_user_event`] 同款
-/// 审计旁路口径）。REST 三端点与 UI /project-team 页（M44 Task 6）共用。
+/// 审计旁路口径）。REST 三端点与 UI /project-team 页共用。
 pub(crate) async fn audit_project_team_event(
     st: &Arc<AppState>,
     kind: &str,
@@ -386,7 +386,7 @@ pub(crate) async fn audit_project_team_event(
     }
 }
 
-// ---- M48（spec §5）：团队成员管理端点（仅超管，/api/acl 同款门） ----
+// ---- （spec §5）团队成员管理端点（仅超管，/api/acl 同款门） ----
 
 /// team_members 审计事件三类（actor=请求者身份；payload 最小化含 team/user
 /// ——added/changed 另带 role，removed 不带——行已删，无角色可记）。
@@ -417,12 +417,12 @@ struct TeamMemberDto {
 /// 两段 `team:<name>` + name/user 走 username 白名单同口径 + role 解析；
 /// 用户可读错误消息（REST 400 体同源）。
 ///
-/// **写侧白名单是 `personal:alice` 形态成员行的唯一防线**（M48 移交硬要求）：
+/// **写侧白名单是 `personal:alice` 形态成员行的唯一防线**（硬性要求）：
 /// role_for 第三层成员通道不做前缀校验——若放过非 `team:` 前缀的成员行，
 /// 成员默认会在 personal 判主前命中他人 personal 子树（越权）。team 根名
 /// 白名单与 user 名同口径（[`crate::auth::valid_username`]）——白名单禁
 /// `%`（通配符）与冒号；`_` 合法——子树匹配走 substr 字节序等值（非
-/// LIKE），通配符语义不适用（与 personal 通道 M10-B 同口径）。
+/// LIKE），通配符语义不适用（与 personal 通道同口径）。
 pub(crate) fn team_member_validate(
     team: &str,
     user: &str,
@@ -643,7 +643,7 @@ pub(super) async fn team_member_delete(
     }
 }
 
-// ---- M48（spec §4/§5）：scope_meta 档位端点 + 天花板四收口（R-M48-4，仅超管） ----
+// ---- （spec §4/§5）scope_meta 档位端点 + 天花板四收口（仅超管） ----
 
 /// scope_meta 审计事件（actor=请求者身份；payload 最小化 {scope, visibility}——
 /// spec §5 口径，team.* 事件同型）。
@@ -652,8 +652,8 @@ pub(crate) const SCOPE_META_EVENT_VISIBILITY_CHANGED: &str = "scope_meta.visibil
 /// scope_meta 写入校验：两段根形态 + team/project 前缀 + name 白名单；
 /// personal:* 拒绝（400）——personal 私有语义独立不可改档（spec §4）。
 /// name 白名单即通配符禁令：`%` 非法（通配符）——子树匹配走 substr 字节序
-/// 等值（T6 修复轮，spec §2.2），通配符语义不适用（与成员通道 M10-B 同口径）；
-/// `_` 合法。M48 移交硬要求（T5 Minor-2）：Private 行若存三段 scope，
+/// 等值（T6 修复轮，spec §2.2），通配符语义不适用（与成员通道同口径）；
+/// `_` 合法。硬性要求：Private 行若存三段 scope，
 /// `two_seg_root` 比对会静默失效——故此处 enforce 两段根全形。
 pub(crate) fn scope_meta_validate(
     scope: &str,
@@ -684,7 +684,7 @@ pub(crate) fn scope_meta_validate(
     Ok((s, v))
 }
 
-/// 天花板违例判定（M48 R-M48-4，spec §4）：对每个相关映射，project 侧
+/// 天花板违例判定（spec §4）：对每个相关映射，project 侧
 /// 生效档位 > team 侧生效档位 → 违例。override 传 Some((scope, 目标档))
 /// 表示该侧以目标档替换现值（None = 库内现值；缺行 = internal 缺省）。
 ///
@@ -693,7 +693,7 @@ pub(crate) fn scope_meta_validate(
 /// [`lingtai_store::backend::ProjectTeamRow`] project 是裸 slug，而
 /// scope_meta 行与 override scope 是两段全形——查表与 override 匹配前统一
 /// `project:{slug}` 全形（brief 原稿直接以 m.project 查 metas，裸 slug 永不
-/// 命中 = 四收口静默失效 + 私有 team 恒误报，计划缺陷；M44 行契约为准）。
+/// 命中 = 四收口静默失效 + 私有 team 恒误报，计划缺陷；行契约为准）。
 /// `pub(crate)`：REST 四收口端点之外，UI 面同判复用（Task 8 `/teams` meta
 /// 表单 + `/project-team/set` 绕过面收口——UI 写点与 REST 同套判定）。
 pub(crate) async fn ceiling_violations(
@@ -809,7 +809,7 @@ pub(super) async fn scope_meta_put(
                 .into_response();
         }
     };
-    // 天花板（R-M48-4，spec §4 收口点 1/2）：本侧以目标档、映射对侧以库内
+    // 天花板（spec §4 收口点 1/2）：本侧以目标档、映射对侧以库内
     // 现值（缺行 = internal 缺省）参与判定——project 调档查所属 team，
     // team 收紧反查映射 project
     let violations = if s.starts_with("project:") {

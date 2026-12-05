@@ -1,11 +1,11 @@
 //! lingtai-server：axum REST（`/api`）+ 只读 UI（`/`、`/memories/{id}`）
 //! + MCP streamable-http 挂载（`/mcp`，rmcp `StreamableHttpService`）
 //! + 快照备份循环
-//! + Token 鉴权中间件（M8：`[server] auth_token` 配置时全端点鉴权，
-//!   缺省关闭零旁路，见 [`auth`]；M15 起身份源迁库——bootstrap 超管 +
+//! + Token 鉴权中间件（`[server] auth_token` 配置时全端点鉴权，
+//!   缺省关闭零旁路，见 [`auth`]；身份源迁库——bootstrap 超管 +
 //!   users 表（sha256 等值查）双源，`[auth]` 配置段曾整体移除（出现即启动
-//!   报错，R-M15-3），M50 起由 `[auth.ldap]` 复活为窄结构（R-M50-I1：
-//!   仅允许 ldap 子键——空段仍走 M15 报错，未知键解析层即拒；配置面见
+//!   报错），后由 `[auth.ldap]` 复活为窄结构（
+//!   仅允许 ldap 子键——空段仍走报错，未知键解析层即拒；配置面见
 //!   [`AuthSection`]/[`LdapCfg`]，认证逻辑后续 task 接线），通过即注入
 //!   [`auth::AuthContext`], 403 语义见 [`auth::forbidden`]）。
 //!
@@ -30,7 +30,7 @@ pub mod ui;
 pub mod webhook_sched;
 pub mod webhooks;
 
-// M97：rust-i18n `t!` 宏展开引用 crate 根的 `_rust_i18n_t!`/`
+// rust-i18n `t!` 宏展开引用 crate 根的 `_rust_i18n_t!`/`
 // _rust_i18n_try_translate`，而两者由 `i18n!` 生成于调用点（crate::i18n）
 // ——根部再导出闭环。
 pub(crate) use i18n::_rust_i18n_t;
@@ -59,30 +59,30 @@ pub use run::{log_llm_capabilities, run};
 pub use storage::{StorageKind, log_storage_capabilities, open_lingtai};
 
 /// 组装态：core 门面 + MCP 工具服务器（DirectBackend 直连）+ 写入门禁
-/// （M12：`[governance] require_approval` 编译后的匹配器；缺省空门 =
+/// （`[governance] require_approval` 编译后的匹配器；缺省空门 =
 /// 恒 false 直通，见 [`governance`]）+ 会话摘要运行态（`[gen]`
-/// 装配产物，`/api/l0` 消费，见 [`session_summary::GenState`]）+ LDAP 验证器（M50
-/// Task 3：`[auth.ldap]` 装配产物，Task 4 认证管道消费，见
+/// 装配产物，`/api/l0` 消费，见 [`session_summary::GenState`]）+ LDAP 验证器（
+/// `[auth.ldap]` 装配产物，认证管道消费，见
 /// [`ldap`]）。
 pub struct AppState {
     pub lt: Arc<Lingtai>,
     pub mcp: MemServer,
     pub governance: governance::GovernanceGate,
     pub session_summary: session_summary::GenState,
-    /// LDAP 身份源配置快照（M50 Task 3；`None` = `[auth.ldap]` 未配，
+    /// LDAP 身份源配置快照（`None` = `[auth.ldap]` 未配，
     /// 现状零漂移）。生产由 `run()` 从 `ServeConfig` 装填。
     pub ldap: Option<LdapCfg>,
-    /// LDAP 验证器（M50 Task 3：生产 = [`ldap::Ldap3Verifier`]，`run()`
+    /// LDAP 验证器（生产 = [`ldap::Ldap3Verifier`]，`run()`
     /// 构造；测试注入口子——Task 4 认证管道单测填
     /// [`ldap::MockVerifier`]）。`None` = 未配 `[auth.ldap]`。
     pub ldap_verifier: Option<Arc<dyn ldap::LdapVerifier>>,
-    /// per-user 限流器（M68，T-7）：`[server] rate_limit_per_min > 0` 时
+    /// per-user 限流器：`[server] rate_limit_per_min > 0` 时
     /// `run()` 装配；`None` = 关——api `/api/*` 与 `/mcp` 两面都不挂
     /// 限流层（零头零行为，零漂移铁则）。见 [`rate_limit`]。
     pub rate_limiter: Option<Arc<rate_limit::RateLimiter>>,
-    /// OAuth 运行态（M73 Task 2）：`[auth.oauth]` 在场时 `run()` 装配
+    /// OAuth 运行态：`[auth.oauth]` 在场时 `run()` 装配
     /// （配置快照 + 身份表共享 + 授权码内存态，见 [`oauth::OAuthState`]）；
-    /// `None` = 段缺席——AS 端点组整体不挂载（零漂移，R-M73-7）。
+    /// `None` = 段缺席——AS 端点组整体不挂载（零漂移）。
     pub oauth: Option<Arc<oauth::OAuthState>>,
 }
 
@@ -105,7 +105,7 @@ impl Clone for AppState {
     }
 }
 
-/// M94-T1（spec O-6 零漂移）：rmcp 3.12 起 streamable-http 服务入口
+/// （spec O-6 零漂移）：rmcp 3.12 起 streamable-http 服务入口
 /// 无条件校验 Host（`validate_dns_rebinding_headers`）——**缺 Host 头
 /// 且 URI 无 authority 的请求直接 400**（0.6.4 无此校验，行为是 Host
 /// 无关）。真 HTTP（hyper 恒合成 Host）不受影响，但 axum `oneshot`
@@ -126,15 +126,15 @@ async fn mcp_fill_missing_host(
 
 /// 组装完整 router：REST + UI + `/mcp`（streamable http）。
 ///
-/// 鉴权关闭便捷入口（现状=M1 行为）：见 [`build_router_with_auth`]。
+/// 鉴权关闭便捷入口（现状=无鉴权行为）：见 [`build_router_with_auth`]。
 pub fn build_router(state: AppState) -> axum::Router {
     build_router_with_auth(state, None)
 }
 
-/// 组装带 Token 鉴权的完整 router（M8-T1；M9-T1 起内部走身份表——单
-/// token 映射超管 "default"，外部语义与 M8 逐字节一致）。
+/// 组装带 Token 鉴权的完整 router（内部走身份表——单
+/// token 映射超管 "default"，外部语义与原单 token 形态逐字节一致）。
 ///
-/// - `auth_token = None`：**不挂鉴权中间件**——与 M1 起的现状逐字节一致
+/// - `auth_token = None`：**不挂鉴权中间件**——与现状逐字节一致
 ///   （零旁路开销；`/login` 路由也不存在）；
 /// - `Some(token)`：`/login` 提示页（公开、零数据）入路由 + 鉴权中间件
 ///   挂在最外层（layer 在所有路由注册**之后**添加=最外层，请求先进
@@ -144,7 +144,7 @@ pub fn build_router_with_auth(state: AppState, auth_token: Option<String>) -> ax
     build_router_with_identities(state, auth_token.map(auth::AuthIdentities::single_super))
 }
 
-/// 组装带多用户 token 身份的完整 router（M9-T1）。
+/// 组装带多用户 token 身份的完整 router。
 ///
 /// - `identities = None`：**不挂鉴权中间件**——与 [`build_router`] 同一
 ///   现状直通（`/login` 路由不存在）；
@@ -156,14 +156,14 @@ pub fn build_router_with_identities(
     identities: Option<auth::AuthIdentities>,
 ) -> axum::Router {
     let st = Arc::new(state);
-    // M68（T-7）：限流器在场性快照——api `/api/*` 尾层与下方 `/mcp`
+    // 限流器在场性快照——api `/api/*` 尾层与下方 `/mcp`
     // 同层两处消费；None（缺省 0）= 两面都不挂层（零漂移）
     let rate_limiter = st.rate_limiter.clone();
     // MCP：每会话一个 MemServer 实例（backend 共享同一 Arc）
     let mcp = {
         let backend = Arc::clone(&st.mcp.backend);
         let default_scope = st.mcp.default_scope.clone();
-        // M95：skills 供给开关随 MemServer 快照（bool Copy——闭包 move st
+        // skills 供给开关随 MemServer 快照（bool Copy——闭包 move st
         // 前先取值，与 backend/default_scope 两 clone 同法）
         let skills_supply = st.mcp.skills_supply;
         StreamableHttpService::new(
@@ -174,7 +174,7 @@ pub fn build_router_with_identities(
                     skills_supply,
                 })
             },
-            // M94-T1：rmcp 3.12 起缺省 allowed_hosts=[localhost,127.0.0.1,::1]
+            // rmcp 3.12 起缺省 allowed_hosts=[localhost,127.0.0.1,::1]
             // （DNS rebinding 防护）——serve 绑 0.0.0.0 且反代经容器网/局域网
             // 访问，Host 校验会拒非 loopback Host；显式 disable 保零漂移。
             // sse_retry=None 关掉 3.12 新增的 SSE priming 事件（空 `data: `
@@ -192,7 +192,7 @@ pub fn build_router_with_identities(
                 .with_sse_retry(None),
         )
     };
-    // M68：/mcp 同层覆盖（R-M68-4）——独立子 router 挂层再并入（UI 面
+    // /mcp 同层覆盖——独立子 router 挂层再并入（UI 面
     // 不入限流；HTTP 层 429 是传输防护，MCP wire 零变化）；None 态
     // 短路不挂
     let mcp_router = match rate_limiter.clone() {
@@ -207,12 +207,12 @@ pub fn build_router_with_identities(
             .route_service("/mcp", mcp)
             .layer(axum::middleware::map_request(mcp_fill_missing_host)),
     };
-    // M73 Task 2（实现裁定，brief 装配节）：oauth 端点组独立子 router +
-    // 自挂 rate_limit_mw（from_fn_with_state(rl, ...) 与 M68 的 /api、
-    // /mcp 面同款）后 merge 进主 router——限流覆盖语义与 M68 一致
+    // oauth 端点组独立子 router +
+    // 自挂 rate_limit_mw（from_fn_with_state(rl, ...) 与 /api、
+    // /mcp 面同款）后 merge 进主 router——限流覆盖语义与 /api 面一致
     //（register 是无认证开放注册面，spec §5 风险表明示靠限流窗兜），
     // 不动 api/mod.rs 的 router 构造。oauth 缺席（None）＝空子 router，
-    // 零路由零漂移（R-M73-7）；路由路径字面量与 auth_mw 放行表同源
+    // 零路由零漂移；路由路径字面量与 auth_mw 放行表同源
     //（PUBLIC_PATHS 单一权威，经 `auth::public_path` 取径——挂载与
     // 放行两处不会漂移；路由不在场时判定落空无害，404 由 router
     // 自然出）。端点组内芯在 lingtai-identity::oauth（handler 状态面
@@ -255,7 +255,7 @@ pub fn build_router_with_identities(
         axum::Router::new()
     };
     let router = api::router(rate_limiter)
-        // M4-B3（R-M4-2）：/api/* 统一注入只读响应头 x-lingtai-storage
+        // /api/* 统一注入只读响应头 x-lingtai-storage
         // （sqlite|postgres，doctor 后端探测）；只挂 api 子路由——UI 与
         // /mcp 不带，只增不改向后兼容
         .layer(axum::middleware::from_fn_with_state(
@@ -267,7 +267,7 @@ pub fn build_router_with_identities(
         .merge(mcp_router);
     match identities {
         Some(mut ids) => {
-            // M73 Task 3：oauth 在场 → JWT 验签密钥随身份表走（**装配面
+            // oauth 在场 → JWT 验签密钥随身份表走（**装配面
             // 唯一填充点**——jwt_key 在场性 = oauth 在场性，auth_mw 第五
             // 通道与 /mcp 无凭证挑战头同源消费该位）。run() 装配序里
             // OAuthState 内嵌的身份表 clone 发生在本填充之前（不含
@@ -276,7 +276,7 @@ pub fn build_router_with_identities(
             if let Some(oa) = st.oauth.as_ref() {
                 ids.jwt_key = Some(oa.cfg.signing_key.clone().into_bytes());
             }
-            // M54 Task 3（SEC-3）：cookie_secure 随身份表走（`run()` 装配，
+            // cookie_secure 随身份表走（`run()` 装配，
             // 测试经 `with_cookie_secure` 同源注入）——/login 表单流经
             // [`auth::login_route`] 闭包捕获（表单 handler 状态面是
             // AppState，cookie 配置单源在身份表；换发流由中间件直读）

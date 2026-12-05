@@ -1,4 +1,4 @@
-//! prospective memory 到期触发扫描调度器（M96，spec 2026-12-01）：
+//! prospective memory 到期触发扫描调度器（spec 2026-12-01）：
 //! 周期驱动 core 的 [`StoreBackend::list_due_triggers`] →
 //! [`StoreBackend::fire_due_triggers`]（fire 单事务内置 `fired_at`
 //! 落账 + `memory.due` 事件落档——本调度器**不再额外 append 事件**，
@@ -14,7 +14,7 @@
 //! 语义）。
 //!
 //! **无首轮存量预警**（与 retention 的关键差异）：due 是正向提醒非
-//! 删除——到期行被 fire 无损失面，无需 R-M83-8 式的「首轮命运预警」
+//! 删除——到期行被 fire 无损失面，无需 retention 式的「首轮存量预警」
 //! （启动 info 一行 started 即可）。
 //!
 //! 稳态安静（dream/ingest/retention 同口径）：零到期轮不落 events、

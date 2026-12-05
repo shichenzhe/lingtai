@@ -1,10 +1,10 @@
-//! M64 webhook 订阅管理面（spec 2026-11-27 §3）：REST 动态管理（用户
-//! 裁定 R-M64-2——订阅进表动态增删即刻生效，配置文件只承载调度参数）。
+//! webhook 订阅管理面（spec 2026-11-27 §3）：REST 动态管理（用户
+//! 裁定——订阅进表动态增删即刻生效，配置文件只承载调度参数）。
 //! 四路由：POST/GET `/api/webhooks` + PATCH/DELETE `/api/webhooks/{id}`；
-//! M72 增第五路由 POST `/api/webhooks/{id}/replay`（游标回拨补历史）；
+//! 第五路由 POST `/api/webhooks/{id}/replay`（游标回拨补历史）；
 //! 门沿 users 族（`user_management_denied`——多用户形态超管门，单
 //! token/无鉴权自然放行）。secret 是**须送达接收方**的 HMAC 共享密钥
-//! （R-M64-4：明文行存哈希即无法投递），创建响应唯一一次可见、列表
+//! （明文行存哈希即无法投递），创建响应唯一一次可见、列表
 //! 脱敏尾 4 位（token_hash「hash 不出门」同精神，脱敏边界在管理面）；
 //! audit 事件 payload 永不含 secret。
 
@@ -63,7 +63,7 @@ impl WebhookDto {
     }
 }
 
-/// 创建响应（+secret 全量——**唯一一次可见**，R-M64-4 沿 UserTokenDto
+/// 创建响应（+secret 全量——**唯一一次可见**，沿 UserTokenDto
 /// 先例：管理面再次读取只剩尾 4 位）。
 #[derive(serde::Serialize)]
 struct WebhookCreatedDto {
@@ -89,7 +89,7 @@ struct UpdateWebhookRequest {
     enabled: Option<bool>,
 }
 
-/// 回放请求（M72，R-M72-1）：`after` = events 表既有 ULID——回拨到该
+/// 回放请求：`after` = events 表既有 ULID——回拨到该
 /// 事件**之后**重投；缺省/空 = 回拨到最早（全量回放）。
 #[derive(Deserialize, Default)]
 struct ReplayRequest {
@@ -329,18 +329,18 @@ async fn delete(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// POST /api/webhooks/{id}/replay `{after?}`（M72，spec §2）：游标回拨补
+/// POST /api/webhooks/{id}/replay `{after?}`（spec §2）：游标回拨补
 /// 历史——新订阅游标锚定建订阅时刻、故障窗口漏投，均经本端点回拨让既有
-/// 调度器下个 tick 起补投（R-M72-1 游标回拨：`set_webhook_cursor` 一调用，
+/// 调度器下个 tick 起补投（游标回拨：`set_webhook_cursor` 一调用，
 /// 零新投递逻辑；缺省回拨到最早 = 全量回放）。门/404 沿既有四路由；禁用
-/// 订阅 409（R-M72-2——禁用态回放与死信裁定矛盾，错误体言明先 PATCH
+/// 订阅 409（禁用态回放与死信裁定矛盾，错误体言明先 PATCH
 /// enabled=true）；`after` 存在性择最小探测：backend 无单事件 get 方法，
 /// [`StoreBackend::list_events_since`] `(after, 1)` 非空即判「after 在场
 /// 或其后有事件」（语义 = 非法 after 400；合法但即最新的事件同样 400
 /// ——其后无事件可补，回放本无事可做）。重投即 at-least-once 重复
-/// （R-M72-3——接收方按 `X-Lingtai-Delivery`/`X-Lingtai-Event` 信封头
-/// 去重，退避/死信语义全继承 M69）。audit `webhook.replayed`
-/// （payload: webhook_id/url/after——沿 M64 审计族，永不含 secret）。
+/// （接收方按 `X-Lingtai-Delivery`/`X-Lingtai-Event` 信封头
+/// 去重，退避/死信语义全继承投递调度器）。audit `webhook.replayed`
+/// （payload: webhook_id/url/after——沿既有审计族，永不含 secret）。
 async fn replay(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,

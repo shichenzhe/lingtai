@@ -36,7 +36,7 @@ fn prune(latest: &Path, keep: usize) {
         Ok(rd) => rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            // M3-4（T2 Minor-2）：sqlite 产物 .db 与 pg 的 pg_dump 产物 .dump
+            // sqlite 产物 .db 与 pg 的 pg_dump 产物 .dump
             // 都是快照，统一轮转（sqlite→pg 迁移期同一目录两种产物共存）
             .filter(|n| n.starts_with("lingtai-") && (n.ends_with(".db") || n.ends_with(".dump")))
             .collect(),

@@ -37,7 +37,7 @@ pub(crate) struct LoginRequest {
 }
 
 /// 200 响应（`{username, token, created}`——token 唯一一次可见，
-/// R-M15-1 同口径；`created` 标识本次是否 JIT 建号）。
+/// 同口径；`created` 标识本次是否 JIT 建号）。
 #[derive(serde::Serialize)]
 struct LoginGranted {
     username: String,

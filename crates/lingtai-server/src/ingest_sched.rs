@@ -13,15 +13,15 @@
 //! 落 `kind="ingest.scan"`（payload：agent/scanned/imported/skipped 分类
 //! 计数）。单文件失败 warn + 计 skipped，**不推进水位**（下轮重试同文件）。
 //!
-//! owner 口径（M18）：serve 自采无请求身份，恒 `"default"`（与无鉴权
+//! owner 口径：serve 自采无请求身份，恒 `"default"`（与无鉴权
 //! capture 同源语义）。
 //!
-//! M93 T10（R-M93-5，M87-b 跟进）：docs 源文件孤儿清理——`[ingest.roots]`
+//! docs 源文件孤儿清理——`[ingest.roots]`
 //! 增量调度只扫现存文件，源文件删除后 transcripts 行与水位键永留成
 //! 孤儿。调度轮尾段做「docs 水位键集 vs 本轮扫描集」diff：消失文件的
-//! transcripts 行 tombstone 化（复用 M83 零件——content 清空 + purged_at
+//! transcripts 行 tombstone 化（复用 retention 零件——content 清空 + purged_at
 //! 落时刻、行与元数据留驻）并抹水位键；**派生记忆不动**（源文件可放
-//! 回，重摄取同键 upsert 恢复；软失效记忆语义过重且与 M83「被引用豁
+//! 回，重摄取同键 upsert 恢复；软失效记忆语义过重且与 retention「被引用豁
 //! 免」哲学相悖）。水位值因此 additive 扩存会话清单（仅 docs agent——
 //! abs path → session_id 映射不可逆：PDF 块数与 root 前缀知识在文件
 //! 删除后不可重建），v1 旧水位无清单容缺跳过。CLI 一次性
@@ -39,7 +39,7 @@ use lingtai_types::model::{NewEvent, NewTranscript};
 use crate::sched;
 use crate::{AppState, ServeConfig};
 
-/// M82 R-M82-5：core ChatClient 的描述器包装（孤儿规则——trait 在
+/// core ChatClient 的描述器包装（孤儿规则——trait 在
 /// lingtai-ingest、ChatClient 在 lingtai-llm，serve 消费侧直 impl 不
 /// 合法，newtype 一层桥接；与 CLI 侧各 impl 本地类型合法不冲突；
 /// ingest 仍零 core 依赖）。
@@ -60,9 +60,9 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
     }
 }
 
-/// M82：serve 侧 docs 图片描述注入（[`spawn_with_roots`] 参数形态）。
+/// serve 侧 docs 图片描述注入（[`spawn_with_roots`] 参数形态）。
 /// `cfg` = `[llm.vision]`（`ChatCfg`）；`cache_dir` = 描述缓存目录
-/// （生产 = `<data_dir>/imgcache`，R-M82-4 原图 sha256 键；测试注入
+/// （生产 = `<data_dir>/imgcache`，原图 sha256 键；测试注入
 /// tempdir 防真实家目录串扰）。None = 未配置 = 直通零漂移。
 pub struct DocsVisionCfg {
     pub cfg: lingtai_llm::ChatCfg,
@@ -73,9 +73,9 @@ pub struct DocsVisionCfg {
 /// 不 spawn（控制意图明确，单次 info 后返回——同 dream `schedule_secs=0`
 /// 语义）；非 0 值钳 ≥1；首个 tick 立即（interval 语义）。
 pub fn spawn_ingest_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
-    // M75 R-M75-2：[ingest.roots] 配置通道——键存在即完全取代该 agent 的
+    // [ingest.roots] 配置通道——键存在即完全取代该 agent 的
     // default_roots（空数组 = 显式不扫）；缺键 = 默认根原行为（零漂移）。
-    // M82 R-M82-8/9：[llm.vision] → docs 图片描述注入（缺省 None = 图片
+    // [llm.vision] → docs 图片描述注入（缺省 None = 图片
     // 行原样保留，零漂移）；缓存挂 <data_dir>/imgcache。
     let vision = cfg.llm.vision.as_ref().map(|vc| DocsVisionCfg {
         cfg: vc.clone(),
@@ -102,7 +102,7 @@ struct IngestLoop {
 /// [`spawn_ingest_scheduler`] 的 root 注入形态（集成测试面：tests/ 在
 /// crate 外）：`roots` 键 = agent 名，值 = 覆盖默认根的扫描目录清单
 /// （空 map / 缺键 → 该 agent 的 adapter 默认根中存在者）。`vision`：
-/// M82 docs 图片描述注入（[`DocsVisionCfg`]；None = 直通零漂移——
+/// docs 图片描述注入（[`DocsVisionCfg`]；None = 直通零漂移——
 /// 既有调用面语义不变）。
 pub fn spawn_with_roots(
     state: AppState,
@@ -120,7 +120,7 @@ pub fn spawn_with_roots(
     let agents = cfg.agents.clone();
     let roots = Arc::new(roots);
     let state = Arc::new(state);
-    // M82：docs 图片描述器（R-M82-8/9）——进程内建一次；配置无效
+    // docs 图片描述器——进程内建一次；配置无效
     // （base_url 不可解析等）warn + None 跳过，不阻断调度（降级铁则
     // 同 LlmCfg 段缺失）。仅 docs agent 消费（tick 内门控）。
     let docs_vision = vision.and_then(|v| match lingtai_llm::ChatClient::new(&v.cfg) {
@@ -162,7 +162,7 @@ pub fn spawn_with_roots(
     )
 }
 
-/// [`tick`] 的单轮直调面（M93 T10 集成测试用——多阶段场景〔摄取 → 删源
+/// [`tick`] 的单轮直调面（集成测试用——多阶段场景〔摄取 → 删源
 /// → 再轮 → 放回〕须逐轮精确控制轮次边界，spawn + sleep 形态不可判轮）。
 /// docs 图片描述不注入（vision 与孤儿清理面正交——清理只看扫描集与
 /// 水位键，不触消息文本）。
@@ -176,7 +176,7 @@ pub async fn tick_once(
 }
 
 /// 单轮扫描：逐 agent 发现 → 水位/静默判定 → 解析（docs agent 先过
-/// 图片描述，M82）→ 脱敏切段 → 落库 → 推水位；轮末有动作才落
+/// 图片描述）→ 脱敏切段 → 落库 → 推水位；轮末有动作才落
 /// ingest.scan 事件。
 async fn tick(
     state: &AppState,
@@ -191,7 +191,7 @@ async fn tick(
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut imported_segments = 0usize;
-    // M93 T10：docs 本轮**成功扫描**的 root 域 + 文件 abs 集（孤儿清理
+    // docs 本轮**成功扫描**的 root 域 + 文件 abs 集（孤儿清理
     // 的 diff 域——扫描失败的 root 不入域，其水位键不参与 diff 防误清）
     let mut docs_scanned: Vec<(String, HashSet<String>)> = Vec::new();
     for name in agents {
@@ -241,7 +241,7 @@ async fn tick(
                 let key = format!("ingest:{}:{}", ad.agent(), f.path.display());
                 let stamp = format!("{}:{}", f.mtime_secs, f.size);
                 let watermark = lt.store.get_dream_state(&key).await?;
-                // M93 T10：等值判定取水位值的 stamp 段（v2 值后缀是会话
+                // 等值判定取水位值的 stamp 段（v2 值后缀是会话
                 // 清单，见 [`split_docs_watermark`]）；docs 还须清单在场
                 // ——v1 旧水位（纯 stamp）fall through 重摄取一次升级值
                 // （同内容 classify=Unchanged 无 Rewrite 联动；upsert 恒
@@ -273,10 +273,10 @@ async fn tick(
                         continue;
                     }
                 };
-                // M82 R-M82-9：仅 docs agent 做内嵌图片描述（其他 agent
+                // 仅 docs agent 做内嵌图片描述（其他 agent
                 // 的 `![]()` 文本原样直通，零漂移）；parse 后、脱敏切段
                 // 前——描述文本与原文走同一条后续链。全链 fail-open
-                // （R-M82-6，vision 模块内）：失败保留原行不阻断摄取。
+                // （vision 模块内）：失败保留原行不阻断摄取。
                 if ad.agent() == "docs" {
                     if let Some((vc, cache)) = docs_vision {
                         for raw in &mut raws {
@@ -295,7 +295,7 @@ async fn tick(
                 }
                 let mut redactor = Redactor::new();
                 let mut ok = true;
-                // M93 T10：docs 会话清单收集（水位值 v2 后缀——孤儿清理的
+                // docs 会话清单收集（水位值 v2 后缀——孤儿清理的
                 // 行定位面；PDF 多块文件多清单项）
                 let mut file_sessions: Vec<String> = Vec::new();
                 for raw in raws {
@@ -349,7 +349,7 @@ async fn tick(
                     }
                 }
                 if ok {
-                    // M93 T10：docs 水位值 v2 = `"<mtime>:<size>;<会话清单
+                    // docs 水位值 v2 = `"<mtime>:<size>;<会话清单
                     // json>"`（additive——stamp 段与 v1 逐字节同形，旧值
                     // 容缺语义见 [`split_docs_watermark`]）；非 docs 值形
                     // 态不变（零漂移）
@@ -365,7 +365,7 @@ async fn tick(
             }
         }
     }
-    // M93 T10（R-M93-5）：docs 摄取孤儿清理（水位键集 vs 扫描集 diff）。
+    // docs 摄取孤儿清理（水位键集 vs 扫描集 diff）。
     // 独立 warn 不向上抛——摄取账（事件/水位）与清理账解耦，清理失败
     // 下轮重做（幂等：水位未抹的键重入 diff；tombstone IS NULL 门值稳定）
     if let Err(e) = cleanup_removed_docs_sources(lt, &machine, &docs_scanned).await {
@@ -394,11 +394,11 @@ async fn tick(
     Ok(())
 }
 
-/// docs 水位键前缀（M93 T10 孤儿清理的键域；tick 写键形态
+/// docs 水位键前缀（孤儿清理的键域；tick 写键形态
 /// `ingest:docs:<abs>` 单点在此锚定）。
 const DOCS_WM_PREFIX: &str = "ingest:docs:";
 
-/// （M93 T10）水位值拆解：v1 = `"<mtime>:<size>"`（无 `;`）→
+/// 水位值拆解：v1 = `"<mtime>:<size>"`（无 `;`）→
 /// `(原值, None)`；v2 = `"<mtime>:<size>;<会话清单 json>"` →
 /// `(stamp, Some(清单))`。stamp 段是纯数字对不含 `;`——**首个** `;`
 /// 即分隔（清单 json 内任意 `;` 落在尾段不影响拆分）。坏 json →
@@ -410,7 +410,7 @@ fn split_docs_watermark(value: &str) -> (&str, Option<Vec<String>>) {
     }
 }
 
-/// （M93 T10）abs 路径是否落在 root 域内：字节前缀 + 分隔符边界
+/// abs 路径是否落在 root 域内：字节前缀 + 分隔符边界
 /// （root `/a` 不误收 `/ab/x.md`）。水位键与扫描集同源
 /// `Path::display` 字符串，词法比较一致。
 fn under_root(abs: &str, root: &str) -> bool {
@@ -421,9 +421,9 @@ fn under_root(abs: &str, root: &str) -> bool {
     }
 }
 
-/// （M93 T10，R-M93-5 逐条）docs 摄取孤儿清理：本轮成功扫描的 root
+/// docs 摄取孤儿清理：本轮成功扫描的 root
 /// 域内、**水位键有而扫描集没有**的 abs 路径 = 消失文件——其水位值
-/// v2 会话清单逐行 tombstone（复用 M83 零件：content 清空 +
+/// v2 会话清单逐行 tombstone（复用 retention 零件：content 清空 +
 /// `purged_at` 落时刻、行与元数据留驻、`lt:t:` 指针消费面回占位）+
 /// 抹水位键。**派生记忆不动**（源文件可放回，重摄取同键 upsert 恢复
 /// ——DELETE+INSERT 新行恒 `purged_at NULL`，且空 content 对新内容判

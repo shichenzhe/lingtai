@@ -1,5 +1,5 @@
-//! M64 webhook 投递调度器（spec 2026-11-27 §4）+ M69 指数退避/死信
-//! 自动禁用（spec 2026-11-27 §2）：拉取游标模型（用户裁定 R-M64-1
+//! webhook 投递调度器（spec 2026-11-27 §4）+ 指数退避/死信
+//! 自动禁用（spec 2026-11-27 §2）：拉取游标模型（用户裁定
 //! ——零侵入不动 append_event 写点、崩溃安全：游标与 attempts 全持
 //! 久）。周期 tick 读 enabled 订阅 → `list_events_since` 游标增量拉
 //! 取 → kinds 过滤（空 = 全部；`prefix.*` 通配 + 精确，容未知
@@ -7,18 +7,18 @@
 //!
 //! 投递形态：envelope = Event 全字段 JSON；头 `X-Lingtai-Event` /
 //! `X-Lingtai-Delivery`（投递 ULID，接收方对账去重）/ `X-Lingtai-
-//! Signature: sha256=<HMAC-SHA256(secret, body)>`（R-M64-6 手写 ipad/
-//! opad，R-M8-2 不引 subtle 同精神——RFC 4231 向量锁测试）。成功 = HTTP
+//! Signature: sha256=<HMAC-SHA256(secret, body)>`（手写 ipad/
+//! opad，不引 subtle 同精神——RFC 4231 向量锁测试）。成功 = HTTP
 //! 2xx；超时 10s；**外部端点保留系统代理**（llm::http 划界注释：外部
 //! 端点非 lingtai 自有面）。
 //!
-//! 失败语义（R-M64-3 at-least-once 简化版）：attempts 记 dream_state kv
+//! 失败语义（at-least-once 简化版）：attempts 记 dream_state kv
 //! `webhook:att:{sub}:{event}`；< max_attempts → 游标停（**保序头阻塞**
-//! R-M64-5：头卡住本订阅后续不投，乱序并行递延）；≥ max_attempts → 落
+//! 头卡住本订阅后续不投，乱序并行递延）；≥ max_attempts → 落
 //! `webhook.skipped` 事件（可观测）+ 删 kv + 游标推进过该条（毒丸不卡）。
 //! 成功批末一次 `set_webhook_cursor`（最后成功 event id）。
 //!
-//! M69 可靠性对（R-M69-1/2，缺省即启用——安全默认）：
+//! 可靠性对（缺省即启用——安全默认）：
 //! - **指数退避**：失败写 `webhook:next:{sub}:{event}` = now +
 //!   min(base×2^(attempts-1), cap)（unix 秒）；tick 扫到事件且 next >
 //!   now → 本轮不试（游标停/attempts 不增，保序头阻塞不变）；成功或
@@ -29,7 +29,7 @@
 //!   （PATCH enabled=true 重启用即重新计数）。
 //!
 //! 稳态安静（ingest 同口径）：零事件零投递不落 events；零订阅 tick 首查
-//! 即短路（R-M64-7：调度器恒 spawn——订阅动态增删，REST 创建即刻生效，
+//! 即短路（调度器恒 spawn——订阅动态增删，REST 创建即刻生效，
 //! 无配置开关；零漂移 = 空转不写库不落事件）。
 
 use std::sync::Arc;
@@ -106,7 +106,7 @@ pub async fn tick(
     now_secs: u64,
 ) -> anyhow::Result<()> {
     let lt = &state.lt;
-    // 零订阅短路（R-M64-7：空转零成本——一次 SELECT 即返回）
+    // 零订阅短路（空转零成本——一次 SELECT 即返回）
     let subs: Vec<WebhookRecord> = lt
         .store
         .list_webhooks()
@@ -150,7 +150,7 @@ async fn deliver_one_sub(
             last_ok = Some(&ev.id); // 过滤掉的事件 = 无需投递，游标照推
             continue;
         }
-        // M69 R-M69-1：退避未到期 → 本轮不试（游标停/attempts 不增；
+        // 退避未到期 → 本轮不试（游标停/attempts 不增；
         // 保序头阻塞同款 break——后续事件不得越过）。键缺席/值损坏 =
         // 立即可试（旧数据零漂移兼容）。
         if let Some(next) = lt
@@ -174,7 +174,7 @@ async fn deliver_one_sub(
                 last_ok = Some(&ev.id);
                 // 重投成功后删 attempts/next 计数键（I-3：UPSERT 空串不
                 // 删行会随事件量×订阅数无界累积；删除才是真清理）+ 死信
-                // 计数清零（M69 R-M69-2：任一成功即清——缺键 = 0）
+                // 计数清零（任一成功即清——缺键 = 0）
                 let _ = lt.store.delete_dream_state(&att_key(&sub.id, &ev.id)).await;
                 let _ = lt
                     .store
@@ -202,7 +202,7 @@ async fn deliver_one_sub(
                     lt.store
                         .set_dream_state(&key, &attempts.to_string())
                         .await?;
-                    // M69 R-M69-1：写下次可试时刻（unix 秒，kv 持久——
+                    // 写下次可试时刻（unix 秒，kv 持久——
                     // 崩溃重启后退避不丢，同 attempts 语义）
                     lt.store
                         .set_dream_state(
@@ -210,7 +210,7 @@ async fn deliver_one_sub(
                             &(now + backoff_secs(base, cap, attempts)).to_string(),
                         )
                         .await?;
-                    break; // R-M64-5：头阻塞——本订阅后续不投
+                    break; // 头阻塞——本订阅后续不投
                 }
                 // 毒丸跳过：可观测 + 删 kv + 游标推进过该条。I-4 自反馈
                 // 守卫：被跳过的事件本身就是 webhook.skipped 时不再生成
@@ -243,7 +243,7 @@ async fn deliver_one_sub(
                         .await?;
                 }
                 last_ok = Some(&ev.id);
-                // M69 R-M69-2：死信计数（连续 skip；键缺席 = 0 起步）。
+                // 死信计数（连续 skip；键缺席 = 0 起步）。
                 // 阈值 0 = 关自动禁用（计数照走，可观测面保留）。
                 let dkey = dead_key(&sub.id);
                 let dead: u64 = lt
@@ -312,17 +312,17 @@ fn att_key(sub_id: &str, event_id: &str) -> String {
     format!("webhook:att:{sub_id}:{event_id}")
 }
 
-/// 退避到期时刻 kv 键（M69 R-M69-1，与 att 同族同生命周期）。
+/// 退避到期时刻 kv 键（与 att 同族同生命周期）。
 fn next_key(sub_id: &str, event_id: &str) -> String {
     format!("webhook:next:{sub_id}:{event_id}")
 }
 
-/// 死信计数 kv 键（M69 R-M69-2，订阅级——跨事件连续 skip）。
+/// 死信计数 kv 键（订阅级——跨事件连续 skip）。
 fn dead_key(sub_id: &str) -> String {
     format!("webhook:dead:{sub_id}")
 }
 
-/// 指数退避间隔（M69 R-M69-1）：`min(base × 2^(attempts-1), cap)`，
+/// 指数退避间隔：`min(base × 2^(attempts-1), cap)`，
 /// attempts 为失败后的新值（≥1：1→base、2→2b、3→4b…）。位移钳 30 +
 /// saturating_mul 双保险防 u64 溢出（base=10 时 2^9 已触 cap，钳位只
 /// 对极端 base 生效）；base 钳 ≥1（0 配置不退化成零退避）。
@@ -368,7 +368,7 @@ async fn deliver(
     Ok(())
 }
 
-/// 投递 ULID（对账去重键；进程内单调——同毫秒保序，R-M64-8 同款语义
+/// 投递 ULID（对账去重键；进程内单调——同毫秒保序
 /// 但独立计数面，不与 events id 混用）。
 fn new_delivery_id() -> String {
     static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
@@ -385,7 +385,7 @@ fn new_delivery_id() -> String {
 /// 单一构造权威；RFC 4231 测试向量仍在下方测试锁定）。
 pub use lingtai_identity::hmac_sha256;
 
-/// HMAC-SHA256 hex 壳（R-M64-6 手写原语；M73 T1 起调字节核心格式化——
+/// HMAC-SHA256 hex 壳（手写原语；调字节核心格式化——
 /// 单一构造权威，webhook 签名比较面沿用小写 hex 形态不变）。
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     hmac_sha256(key, message)

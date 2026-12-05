@@ -22,7 +22,7 @@ pub(super) struct SearchQuery {
     q: String,
     r#type: Option<String>,
     scope: Option<String>,
-    /// M86 A7：`not_type`/`not_scope` NOT 排除（REST-only——MCP wire
+    /// `not_type`/`not_scope` NOT 排除（REST-only——MCP wire
     /// 冻结，沿 explain/since 先例）——与 type/scope 对称的多值逗号段
     ///（复用 [`split_multi_param`] 全规则：空段 400 / >64 段 400 /
     /// scope 纯星段沿正面规则）；语义 `NOT (匹配任一排除值)`，与正面
@@ -30,15 +30,15 @@ pub(super) struct SearchQuery {
     not_type: Option<String>,
     not_scope: Option<String>,
     limit: Option<usize>,
-    /// M11（R-M11-3）：`?explain=1`（或 `true`）附每条命中的分路贡献分解
+    /// `?explain=1`（或 `true`）附每条命中的分路贡献分解
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
     explain: Option<String>,
-    /// M13（spec §12.9-1，R-M13-1）：`since`/`until` 可选时间区间
+    /// （spec §12.9-1）`since`/`until` 可选时间区间
     /// （RFC3339 **带时区**，闭区间，作用 created_at）——REST-only（MCP
     /// wire 冻结，沿 explain 先例）；非法/无时区 → 400（[`TimeRange`]）。
     since: Option<String>,
     until: Option<String>,
-    /// M85（R-M85-2，A1 记忆级 TTL）：TTL 过期行可见开关——缺省 false
+    /// TTL 过期行可见开关（记忆级 TTL）——缺省 false
     /// （检索面滤过期行），true 显式含过期（治理/巡检；REST-only 沿
     /// explain 先例，与列表端点同参数名）。
     include_expired: Option<bool>,
@@ -58,12 +58,12 @@ fn explain_enabled(v: Option<&str>) -> Option<bool> {
     }
 }
 
-/// 多值参数分段数上限（M62 终审 minor-①）：防畸形超长参数把 SQL
+/// 多值参数分段数上限：防畸形超长参数把 SQL
 /// 参数化 IN 的占位符推爆（无钳制会撞 PG 参数上限报 500，非优雅）。
 const MULTI_PARAM_MAX_SEGMENTS: usize = 64;
 
-/// M62（R-M62-1）：`type`/`scope` 多值参数分段——逗号切分、逐段 trim；
-/// 空段（中段空/首尾逗号/整段纯空白/整参空串）→ 400 严格式（沿 R-FU-2
+/// `type`/`scope` 多值参数分段——逗号切分、逐段 trim；
+/// 空段（中段空/首尾逗号/整段纯空白/整参空串）→ 400 严格式（沿
 /// 空参数口径：拼错立即暴露而非静默忽略）。段内语义（type 枚举/scope
 /// 星语法）由调用方逐段解析；`Ok(None)` = 参数缺席（不过滤）。单值请求
 /// 同路径（切分出一段）——行为零漂移。Err 装箱：[`Response`] ≥128 字节
@@ -90,7 +90,7 @@ fn split_multi_param(raw: Option<&str>, name: &str) -> Result<Option<Vec<String>
         }
         segs.push(seg.to_string());
     }
-    // M62（终审 minor-①）：段数钳制——超上限 400（文案言明上限），防
+    // 段数钳制——超上限 400（文案言明上限），防
     // 占位符爆炸；恰在上限（64 段）放行。
     if segs.len() > MULTI_PARAM_MAX_SEGMENTS {
         return Err(Box::new(
@@ -119,9 +119,9 @@ pub(super) async fn search(
         Ok(g) => g,
         Err(resp) => return resp,
     };
-    // scope 语法归一（M11 R-M11-2；M62 R-M62-1/2 多段化）：逗号分段（空段
+    // scope 语法归一（尾星语法 + 多段化）：逗号分段（空段
     // 400——[`split_multi_param`]），每段独立星语法——尾星 = 前缀递归；纯星
-    // 段 400（M11 语义段级沿用）。段透传 trim 后原形（Exact 即基串、Prefix
+    // 段 400（语义段级沿用）。段透传 trim 后原形（Exact 即基串、Prefix
     // 回填尾星）——索引/SQL/knn 三面同语义逐段解析。
     let scope_segs: Option<Vec<ScopeSel>> = match split_multi_param(p.scope.as_deref(), "scope") {
         Ok(None) => None,
@@ -137,9 +137,9 @@ pub(super) async fn search(
         }
         Err(resp) => return *resp,
     };
-    // 带 scope= → 逐段基 scope（星剥离后）判 reader（M62 R-M62-3：多段
+    // 带 scope= → 逐段基 scope（星剥离后）判 reader（多段
     // 任一段 denied 即 403）；无 scope → 跨库检索叠加行级可见谓词
-    // （M10-TA2，见下方 hybrid_search_visible 分流）
+    // （见下方 hybrid_search_visible 分流）
     let scope_bases: Vec<String> = scope_segs
         .iter()
         .flatten()
@@ -166,7 +166,7 @@ pub(super) async fn search(
                 .into_response();
         }
     };
-    // M62（R-M62-1）：type 多值——逗号分段（空段 400），逐段
+    // type 多值——逗号分段（空段 400），逐段
     // `MemoryType::from_str`（任一段非法 → 400 沿现错误语义）；单段亦走
     // 同路径（vec![one]，单值请求零漂移）。
     let type_list: Option<Vec<MemoryType>> = match split_multi_param(p.r#type.as_deref(), "type") {
@@ -183,7 +183,7 @@ pub(super) async fn search(
         }
         Err(resp) => return *resp,
     };
-    // M86 A7：not_type 多值——与 type 对称（空段/超段 400、逐段枚举
+    // not_type 多值——与 type 对称（空段/超段 400、逐段枚举
     // 解析任一段非法 400）；None = 不排除。
     let not_type_list: Option<Vec<MemoryType>> =
         match split_multi_param(p.not_type.as_deref(), "not_type") {
@@ -200,11 +200,11 @@ pub(super) async fn search(
             }
             Err(resp) => return *resp,
         };
-    // M86 A7：not_scope 多段——段语法与正面 scope 完全一致（逐段
+    // not_scope 多段——段语法与正面 scope 完全一致（逐段
     // [`ScopeSel::parse`]，尾星前缀 / 纯星段 400 沿正面规则）。**不进
     // ACL 判定**（scope_bases 只吃正面 scope 段）：排除只收窄结果集，
     // 不引入新的检索锚——无 scope= 参数时普通用户的行级可见谓词
-    // （scope_view，M10-TA2）照常叠加，排除面无越权通道。
+    // （scope_view）照常叠加，排除面无越权通道。
     let not_scope_segs: Option<Vec<ScopeSel>> =
         match split_multi_param(p.not_scope.as_deref(), "not_scope") {
             Ok(None) => None,
@@ -220,7 +220,7 @@ pub(super) async fn search(
             }
             Err(resp) => return *resp,
         };
-    // M13：since/until 时间区间解析（REST-only）——非法/无时区/空串 →
+    // since/until 时间区间解析（REST-only）——非法/无时区/空串 →
     // CoreError::Invalid → 400（空串守卫与 type/status/scope 同口径）
     for (name, v) in [("since", &p.since), ("until", &p.until)] {
         if v.as_deref().is_some_and(|s| s.trim().is_empty()) {
@@ -239,11 +239,11 @@ pub(super) async fn search(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
-    // M62（R-M62-1/2）：MemFilter type_/scope 多值列表（字段内 OR——core
+    // MemFilter type_/scope 多值列表（字段内 OR——core
     // 三路 OR-of-list 消费，Task 1 产物）；scope 段透传 trim 后原形
     // （Exact 即基串、Prefix 回填尾星——三面同语义逐段解析）。graph_hits
-    // 锚定仍吃原始 scope 参数（R-M47 精确 personal 判定——多值形态无锚，
-    // 单值形态行为不变）。M86 A7：not_type/not_scope 同构透传（NOT 排除
+    // 锚定仍吃原始 scope 参数（精确 personal 判定——多值形态无锚，
+    // 单值形态行为不变）。not_type/not_scope 同构透传（NOT 排除
     // 在 core 双后端 SQL + 融合管线候选面消费）。
     let filter = MemFilter {
         type_: type_list,
@@ -266,22 +266,22 @@ pub(super) async fn search(
                 .collect()
         }),
         time,
-        // M85（R-M85-2）：TTL 过期行检索面缺省隐身；include_expired=true
+        // TTL 过期行检索面缺省隐身；include_expired=true
         // 显式含过期（治理/巡检——与列表端点同参数名同语义）
         include_expired: p.include_expired.unwrap_or(false),
     };
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
     let lt = Arc::clone(&st.lt);
     let q = p.q.clone();
-    // 混合检索（M2-9）：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder
+    // 混合检索：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder
     // 时门面内部等价纯 BM25——wire 不变，仅排序变优。查询语法错误仍映射 400。
-    // M10-TA2（R-M10-1）：普通用户的无 scope 跨库检索走行级可见版（两路
+    // 普通用户的无 scope 跨库检索走行级可见版（两路
     // over-fetch 3× → 融合 → 内存谓词（与列表 SQL 版同语义）→ 截断）；
-    // 超管/无鉴权走原路径（零漂移）。M11（R-M11-3）：explain=1 走可解释
+    // 超管/无鉴权走原路径（零漂移）。explain=1 走可解释
     // 口（同管线附分解；MCP wire 不动）。
-    // M17：explain 口返回 ExplainOutcome（命中 + 带外 rewritten_query
+    // explain 口返回 ExplainOutcome（命中 + 带外 rewritten_query
     // ——查询改写发生时才有）；非 explain 路归一为 (hits, None, None)。
-    // M60：带外扩 rewritten_time（改写器时间档解析产物，R-M60-7 同面
+    // 带外扩 rewritten_time（改写器时间档解析产物，同面
     // 透出）。两分支的 Err 统一单点走 error_response（查询语法错误 →
     // 400 语义同源）
     let searched = if explain {
@@ -295,7 +295,7 @@ pub(super) async fn search(
                 )
             })
     } else {
-        // M91 T4（控制器裁定「双改写调用收口」）：非 explain 路改走
+        // 双改写调用收口：非 explain 路改走
         // [`Lingtai::hybrid_search_outcome`]——与 hybrid_search /
         // hybrid_search_visible 同管线同行为（view None/Some 两形态），
         // 仅多带出改写产物供 transcript 通道双消费（同请求单次 LLM
@@ -310,11 +310,11 @@ pub(super) async fn search(
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
-    // M47 T3（spec 2026-11-24）：graph_hits additive 块——`[dream.entity_graph]
+    // （spec 2026-11-24）graph_hits additive 块——`[dream.entity_graph]
     // enabled` 且 scope 可锚定（**精确 personal**——[`graph_hits_anchor`]
     // 单点：前缀星/无 scope 无锚；team/project 由门面 personal 门收口
-    // R-M47-5）时尝试实体匹配 → 子图线性化。独立上下文块：不融合不
-    // 重排不注入命中序（R-M47-2 核心裁定）；空集（关/无锚/team/无匹配/
+    // ）时尝试实体匹配 → 子图线性化。独立上下文块：不融合不
+    // 重排不注入命中序；空集（关/无锚/team/无匹配/
     // 存储错丢块）键不出现——`skip_serializing_if` 空语义，既有响应形状
     // 零漂移。hops 取门面槽（serve 启动按 `[dream.entity_graph] hops` 钳后
     // 注入）。
@@ -326,7 +326,7 @@ pub(super) async fn search(
             .await
         {
             Ok(gh) => gh.iter().map(lingtai_mcp::GraphHitDto::from).collect(),
-            // M47 终审 A-1 fail-open：graph_hits 是独立上下文块——存储
+            // graph_hits 是独立上下文块——存储
             // 抖动只丢块（键缺席，与空集同形），不拖垮主检索（未消费
             // 该块的调用方零损失）；warn 可 grep 计数（`{e:#}` 因果链，
             // 与 MCP direct 面同文——单点 grep 双面）
@@ -349,20 +349,20 @@ pub(super) async fn search(
             Err(e) => return error_response(e.into()),
         }
     };
-    // M91 T4（spec 2026-11-29 §1.2）：transcript_hits additive 块——
+    // （spec 2026-11-29 §1.2）transcript_hits additive 块——
     // transcripts 段检索独立上下文块（原文证据层，不融合不重排，
-    // R-M91-2；分层排序在 `hits` 之后——包络键序）。`[search]
+    // 分层排序在 `hits` 之后——包络键序）。`[search]
     // transcript_enabled` 门在 [`Lingtai::transcript_search`] 门面内收口
     // （disabled 恒空 → 键缺席，graph_hits 同款空语义）；owner 取身份链
     // 用户名（无鉴权 `"default"`——与 transcripts 读面 [`transcript_view`]
     // 口径一致）；top_k 独立槽（`transcript_top_k`，不与 memory 通道
     // limit 共享——spec §1.2）；渲染走 timeannot 单点
-    // （[`lingtai_mcp::transcript_hit_dtos`]——MCP/eval 消费面同源；M91
-    // T8c 起按 `transcript_render` 配置槽分派 full/plain）。
+    // （[`lingtai_mcp::transcript_hit_dtos`]——MCP/eval 消费面同源；
+    // 按 `transcript_render` 配置槽分派 full/plain）。
     // 改写产物双消费（控制器裁定「双改写调用收口」）：memories 通道
     // 带外产物喂 `pre_rewrite`（None = 改写器缺席或 conflict/archived
     // 早退未调——transcript 通道内自行判定，无重复调用面）。存储错
-    // fail-open 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn
+    // fail-open 丢块（与 graph_hits 同款：独立块的抖动不拖垮主检索，warn
     // 与 MCP direct 面同文——单点 grep 双面）。
     let pre_rewrite: Option<lingtai_search::engine::RewriteProduct> = rewritten_query
         .clone()
@@ -390,9 +390,9 @@ pub(super) async fn search(
         }
     };
     if !explain {
-        // 无 explain 参数：响应形状零变化（R-M11-3）——与既有路径逐字节
+        // 无 explain 参数：响应形状零变化——与既有路径逐字节
         // 同构（Dto 直接序列化，不经 Value 转手）；transcript_hits/
-        // graph_hits 两 additive 键仅非空时在场（M91 T4/M47 T3）
+        // graph_hits 两 additive 键仅非空时在场
         let res: anyhow::Result<Vec<MemoryDto>> = async {
             let mut dtos = Vec::with_capacity(hits.len());
             for h in &hits {
@@ -439,7 +439,7 @@ pub(super) async fn search(
     .await;
     match res {
         Ok(dtos) => {
-            // M17：rewritten_query 仅改写发生时出现在顶层（缺省不出现
+            // rewritten_query 仅改写发生时出现在顶层（缺省不出现
             // ——explain=0 / 无改写两路响应形状零漂移）
             let mut body = serde_json::json!({ "hits": dtos });
             if let Some(rq) = &rewritten_query {
@@ -448,7 +448,7 @@ pub(super) async fn search(
                     serde_json::Value::String(rq.clone()),
                 );
             }
-            // M60（R-M60-7）：改写时间档带外——与 rewritten_query 同面
+            // 改写时间档带外——与 rewritten_query 同面
             // （仅 explain 口），skip-None 缺席不出现。TimeRange 无
             // serde derive，此处手动组装 {"since","until"}（值 = 归一
             // UTC 定宽串或 null——恒真区间已被 from_rewrite_pair 折叠，
@@ -462,9 +462,9 @@ pub(super) async fn search(
                     }),
                 );
             }
-            // M47 T3：graph_hits 在 explain 分支同附（additive 键在两响应
+            // graph_hits 在 explain 分支同附（additive 键在两响应
             // 分支一致——explain 只是命中条目附分解，不改变块语义）；
-            // M91 T4：transcript_hits 同附（同款两分支一致）
+            // transcript_hits 同附（同款两分支一致）
             if let Some(v) = graph_value {
                 body.as_object_mut().unwrap().insert("graph_hits".into(), v);
             }

@@ -32,7 +32,7 @@ use crate::storage::{
 use crate::webhook_sched;
 use crate::{AppState, build_router_with_identities};
 
-/// 启动时打印 LLM 能力就绪/缺失（M2）：`info!` 就绪、`warn!` 关闭原因。
+/// 启动时打印 LLM 能力就绪/缺失：`info!` 就绪、`warn!` 关闭原因。
 /// 降级铁则：配置缺失=能力关闭，不报错；dream（T4）/向量召回（T9）据此跳过。
 pub fn log_llm_capabilities(cfg: &ServeConfig) {
     match &cfg.llm.chat {
@@ -57,7 +57,7 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
     }
 }
 
-/// 鉴权 token 生效值（M8-T1，`run()` 启动消费；M8-T3 起加字符集校验）：
+/// 鉴权 token 生效值（`run()` 启动消费；含字符集校验）：
 /// - `None` → `None`（关闭，不打日志——现状兼容）；
 /// - `Some(非空)` → 字符集校验（见 [`valid_auth_token_charset`]）→
 ///   `Some(token)` + `info!` 一行 `"auth enabled (token auth)"`；
@@ -86,10 +86,10 @@ pub(crate) fn effective_auth_token(cfg: &ServeConfig) -> anyhow::Result<Option<S
     }
 }
 
-/// token 字符集白名单（M8-T3）：ASCII 字母数字 + `-._~+/=`（URL/Cookie
+/// token 字符集白名单：ASCII 字母数字 + `-._~+/=`（URL/Cookie
 /// 安全子集——`openssl rand -hex 32` / base64url 天然在列）。分号（cookie
 /// 值定界符）、空格/控制字符/非 ASCII（HeaderValue 非法）、逗号/引号等
-/// 一概拒绝，校验前移到启动（配置错误不得静默）。M15 起 users 表的
+/// 一概拒绝，校验前移到启动（配置错误不得静默）。users 表的
 /// token 由服务端生成（hex，天然合规）；本白名单只守 bootstrap 的
 /// `[server] auth_token`。
 fn valid_auth_token_charset(t: &str) -> bool {
@@ -97,7 +97,7 @@ fn valid_auth_token_charset(t: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || "-._~+/=".contains(c))
 }
 
-/// SEC-2 无鉴权 + 非 loopback 启动警告判定（M54 Task 3，`run()` 启动
+/// SEC-2 无鉴权 + 非 loopback 启动警告判定（`run()` 启动
 /// 消费；纯函数——单测友好，不抓真日志）：
 /// - `auth_token = None`（鉴权关闭）**且** bind host ∉ {`127.0.0.1`、
 ///   `::1`、`localhost`} → `true`（该警）；
@@ -127,14 +127,14 @@ pub(crate) fn warn_open_bind(auth_token: Option<&str>, bind: &str) -> bool {
     !host_is_loopback
 }
 
-/// `[auth]` 段收窄后的启动报错（M15 R-M15-3 路径保持）：段出现而无
-/// ldap 子段（M50 后唯一到达形态 = 空段——其余键 TOML 解析层已拒，
+/// `[auth]` 段收窄后的启动报错（既有路径保持）：段出现而无
+/// ldap 子段（唯一到达形态 = 空段——其余键 TOML 解析层已拒，
 /// [`AuthSection`]）即拒——文案附迁移指引不弱化（显式破坏经用户批准
-/// 在案，R-M14-5 同类程序；不做自动导入：账号由 bootstrap 超管显式
-/// 重建）。`[auth.ldap]` 在场 = M50 合法新形态，本检查放行（合法性归
-/// [`validate_ldap`] 六条）；M73 起 `[auth.oauth]` 单配（ldap 缺席）同为
+/// 在案，同类先例；不做自动导入：账号由 bootstrap 超管显式
+/// 重建）。`[auth.ldap]` 在场 = 合法新形态，本检查放行（合法性归
+/// [`validate_ldap`] 六条）；`[auth.oauth]` 单配（ldap 缺席）同为
 /// 合法形态（T1 接线点 1——合法性归 [`oauth::validate_oauth`]）——仅
-/// 两子段皆缺（真空段）保持 M15 报错路径不动。
+/// 两子段皆缺（真空段）保持报错路径不动。
 pub(crate) fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<()> {
     if cfg
         .auth
@@ -151,42 +151,42 @@ pub(crate) fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<(
     Ok(())
 }
 
-/// M15 身份源装配（`run()` 启动消费）：`[server] auth_token` = bootstrap
-/// 超管（[`auth::SUPER_USER`]，常量时间比较照旧——R-M15-2）+ users 表
+/// 身份源装配（`run()` 启动消费）：`[server] auth_token` = bootstrap
+/// 超管（[`auth::SUPER_USER`]，常量时间比较照旧）+ users 表
 /// DB 身份源（sha256 等值查）——
 /// - `[auth]` 段出现而 ldap/oauth 两子段皆缺（真空段）→ **启动明确
-///   报错**（[`reject_removed_auth_section`]，R-M15-3；含迁移指引，
-///   不做自动导入）；旧 tokens/admins 等键 TOML 解析层即拒（M50，
-///   R-M50-I1）；M73 起单配 `[auth.oauth]` 是合法形态，放行；
+///   报错**（[`reject_removed_auth_section`]；含迁移指引，
+///   不做自动导入）；旧 tokens/admins 等键 TOML 解析层即拒（
+///   旧键即拒）；单配 `[auth.oauth]` 是合法形态，放行；
 /// - `[auth.ldap]` 在场 → [`validate_ldap`] 六条启动校验（挂
 ///   `effective_auth_token` 先例旁——配置错误不得静默；认证逻辑后续
 ///   task 接线，本面只收配置）；
-/// - `[auth.oauth]` 在场 → [`oauth::validate_oauth`] 启动校验（M73
-///   Task 2，同位挂）+ **鉴权须开启**（oauth 授权流以登录态为前提，
+/// - `[auth.oauth]` 在场 → [`oauth::validate_oauth`] 启动校验（
+///   同位挂）+ **鉴权须开启**（oauth 授权流以登录态为前提，
 ///   鉴权关闭即报错——配置错误不得静默）；
 /// - `auth_token = None` → `None`（鉴权关闭，现状兼容——无鉴权模式零漂移）；
 /// - `auth_token = Some(非空)` → DB 双源形态；同 token 双源撞值（bootstrap
 ///   token 的 sha256 与某用户 token_hash 相同）→ **启动不炸**：warn 一行，
-///   认证以 bootstrap 超管优先（2^256 理论不可达，R-M15-7）；
+///   认证以 bootstrap 超管优先（2^256 理论不可达）；
 /// - 开启态能力日志一行 `auth enabled (token auth)`（[`effective_auth_token`]）。
 pub(crate) async fn effective_auth_identities(
     cfg: &ServeConfig,
     lt: &Arc<Lingtai>,
 ) -> anyhow::Result<Option<auth::AuthIdentities>> {
     reject_removed_auth_section(cfg)?;
-    // M50 Task 2：[auth.ldap] 配置面校验六条（配置错误不得静默铁则）
+    // [auth.ldap] 配置面校验六条（配置错误不得静默铁则）
     if let Some(ldap) = cfg.auth.as_ref().and_then(|a| a.ldap.as_ref()) {
         validate_ldap(ldap).map_err(anyhow::Error::msg)?;
     }
-    // M73 Task 2：[auth.oauth] 启动校验（validate_ldap 同位挂——
+    // [auth.oauth] 启动校验（validate_ldap 同位挂——
     // signing_key ≥32 字节 / token_ttl_secs ≥60，Err 即启动失败）
     if let Some(oauth) = cfg.auth.as_ref().and_then(|a| a.oauth.as_ref()) {
         oauth::validate_oauth(oauth)?;
     }
-    // M8 半边原样复用：空串/字符集校验与单 token 能力日志行
+    // 空串/字符集校验与单 token 能力日志行
     let bootstrap = effective_auth_token(cfg)?;
     if bootstrap.is_none() {
-        // M73 Task 2：oauth 在场却鉴权关闭——authorize 的登录态判别
+        // oauth 在场却鉴权关闭——authorize 的登录态判别
         // 无从谈起（无 bootstrap token = 无身份表，`/login` 面也不在），
         // 明确报错不静默（配置错误不得静默铁则）
         if cfg.auth.as_ref().is_some_and(|a| a.oauth.is_some()) {
@@ -225,13 +225,13 @@ pub(crate) async fn effective_auth_identities(
 }
 
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
-/// M3-4）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
+/// ）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
 /// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、衰减级
 /// 照常运行）。
-/// 优雅退出（M4-C1）：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
+/// 优雅退出：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
 /// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个
-/// SIGINT/SIGTERM → warn + 立即退出（M6-B3，见 [`shutdown_sequence`]
+/// SIGINT/SIGTERM → warn + 立即退出（见 [`shutdown_sequence`]
 /// ——冻结验收脚本只发一次信号，不受影响）。
 pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
     let Prepared {
@@ -265,13 +265,13 @@ async fn prepare(mut cfg: ServeConfig) -> anyhow::Result<Prepared> {
     }
     log_llm_capabilities(&cfg);
     let (lt, kind) = open_lingtai(&cfg).await?;
-    // M49（spec §2）：守卫日志行按角色分派（api 无守卫行）
+    // 守卫日志行按角色分派（api 无守卫行）
     log_storage_capabilities(kind, cfg.server.role);
-    // Token 鉴权（M8-T1 / M15）：开 → 能力日志一行（info）；关 → 不打
-    // （现状兼容）；空串 = 配置错误，明确报错退出；[auth] 段出现（M15 已
+    // Token 鉴权：开 → 能力日志一行（info）；关 → 不打
+    // （现状兼容）；空串 = 配置错误，明确报错退出；[auth] 段出现（已
     // 移除）→ 报错附迁移指引；开启态 = bootstrap 超管 + users 表双源
     let identities = effective_auth_identities(&cfg, &lt).await?;
-    // SEC-2（M54 Task 3）：无鉴权 + 非 loopback bind → 启动 warn 一行
+    // SEC-2：无鉴权 + 非 loopback bind → 启动 warn 一行
     //（内网信任期定位说明 + 指路配置键与部署文档）。挂在 identities
     // 装配之后、listener bind 之前：配置级警告（与上方「auth enabled」
     // 能力日志同一装配面），bind 后续失败也能让运维看到该配置形态的
@@ -286,7 +286,7 @@ async fn prepare(mut cfg: ServeConfig) -> anyhow::Result<Prepared> {
              或将 bind 改为回环地址，详见 docs/deployment.md"
         );
     }
-    // 写入门禁（M12，spec §12.8-3）：条目解析失败的配置错误启动明确报错；
+    // 写入门禁（spec §12.8-3）：条目解析失败的配置错误启动明确报错；
     // 空门 = 现状直通（零漂移），不开日志
     let governance = governance::GovernanceGate::build(&cfg.governance)?;
     if !cfg.governance.require_approval.is_empty() {
@@ -312,7 +312,7 @@ fn wire(
     identities: Option<auth::AuthIdentities>,
     governance: governance::GovernanceGate,
 ) -> anyhow::Result<(AppState, Option<auth::AuthIdentities>, ServeConfig)> {
-    // 向量召回 / 精排（M2-9）：按配置注入门面。降级铁则：段缺失=能力关闭；
+    // 向量召回 / 精排：按配置注入门面。降级铁则：段缺失=能力关闭；
     // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
     if let Some(c) = &cfg.llm.embedding {
         match Embedder::new(c) {
@@ -327,13 +327,13 @@ fn wire(
         }
     }
     // 检索调参一次赋值（原 13 个 set_* 的收敛）：字段值逐项对照原 setter
-    // 实参——加权（M5-T1，M12 校准缺省 0.1/0/τ30）/ type 路由（M36，
-    // 缺省 identity 全 1 零漂移）/ RRF 常数 k（M12，缺省 60）/ RRF 两路
-    // 权重（M27 W2，缺省等权 (1.0, 1.0)——负值钳 0、NaN 由
+    // 实参——加权（校准缺省 0.1/0/τ30）/ type 路由（
+    // 缺省 identity 全 1 零漂移）/ RRF 常数 k（缺省 60）/ RRF 两路
+    // 权重（缺省等权 (1.0, 1.0)——负值钳 0、NaN 由
     // validate_search_road_weights 启动拦截）/ 精排窗（缺省 20）/ 精排
-    // 文本上下文（M27 W6，缺省 plain）/ 改写双路（M27 W3，缺省 bm25）/
-    // 召回窗（M27 W1，缺省 30——A 组实证扩窗双臂负收益）/ transcripts
-    // 段通道四键 + 邻段窗（M91 T3/T5/T8c，缺省关/20/16_000/0/full——
+    // 文本上下文（缺省 plain）/ 改写双路（缺省 bm25）/
+    // 召回窗（缺省 30——A 组实证扩窗双臂负收益）/ transcripts
+    // 段通道四键 + 邻段窗（缺省关/20/16_000/0/full——
     // 零漂移铁则）。钳制在 core [`SearchTuning::normalized`] 单点。
     let type_weights = cfg.search.type_weights();
     let weights = cfg.search.weights();
@@ -372,14 +372,14 @@ fn wire(
             "transcript search channel enabled (M91): hybrid segment search"
         );
     }
-    // M21 检索图路已废弃（R-GRAPH-AB，2026-11-25：A/B 判负 MRR -19.4%
+    // 检索图路已废弃（A/B 判负 MRR -19.4%
     // 且与权重无关；spec §12.17/12.18 废止）——[search] graph_weight /
     // edge_weight_floor 两键随之移除（曾配该两键的部署重启时 TOML 将
     // 报 unknown key，按报错文案删除即可）。
-    // RRF 两路权重（M27 W2）：NaN 属配置错误，启动明确报错（负值不拦——
+    // RRF 两路权重：NaN 属配置错误，启动明确报错（负值不拦——
     // 钳 0 = 该路零贡献，语义明确）
     validate_search_road_weights(&cfg)?;
-    // 实体图谱查询面（M47 T3，spec 2026-11-24）：`[dream.entity_graph]`
+    // 实体图谱查询面（spec 2026-11-24）：`[dream.entity_graph]`
     // 的消费侧注入（enabled 门 + hops——与产图侧 T2 同键同源，钳后
     // 形态经 [`DreamCfg::entity_graph_hops`]）。REST `/api/search` 与
     // MCP memory_search 两面同读门面槽 [`Lingtai::set_entity_graph_query`]
@@ -395,10 +395,10 @@ fn wire(
             "entity graph hits enabled (M47): entity-anchored searches append graph_hits block (independent context, no fusion/rerank)"
         );
     }
-    // 查询改写（M17，[search] query_rewrite）：双重闸——开关开且 [llm.chat]
+    // 查询改写（[search] query_rewrite）：双重闸——开关开且 [llm.chat]
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
-    // M14（spec §12.10-4）：Rewrite 软失效联动开关注入 core 门面——capture
+    // （spec §12.10-4）Rewrite 软失效联动开关注入 core 门面——capture
     // 两面（REST /api/capture 与 MCP session_capture 直连）同经
     // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
     lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
@@ -408,7 +408,7 @@ fn wire(
              Rewrite re-captures classify but do not invalidate session memories"
         );
     }
-    // 晋升级三浮点键（M44，[dream] promote_confidence_floor /
+    // 晋升级三浮点键（[dream] promote_confidence_floor /
     // generalize_confidence_floor / promote_dedup_sim）：NaN 启动校验拦截
     //（配置错误不得静默）；越界由消费点钳 [0,1]（dream_sched 启动捕获经
     // [`DreamCfg::promote_floors`]）
@@ -424,15 +424,15 @@ fn wire(
             "search weighting enabled (M5-T1)"
         );
     }
-    // M41（Task 2）：缺省落点接 [dream] default_user（dream_default_scope
+    // 缺省落点接 [dream] default_user（dream_default_scope
     // ——直连 /mcp 与 REST /api/memories 回填同源，与 encode 落点对齐；
     // 缺省 "default" → personal:default 现状零漂移）
     let default_scope = dream_default_scope(&cfg);
-    // M41（Task 3）：direct 面操作者身份——session_capture 的 transcript
+    // direct 面操作者身份——session_capture 的 transcript
     // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
     // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
     // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
-    // 零漂移（M18 起该面恒 "default"）。M42 起构造走
+    // 零漂移（该面恒 "default"）。构造走
     // DirectBackend::new 显式全参（终审 F-3 构造收口）；auto_review 从
     // [governance] auto_approve 配置构建（缺省 None = 关零漂移）。
     let backend = Arc::new(DirectBackend::new(
@@ -441,7 +441,7 @@ fn wire(
         dream_owner(&cfg),
         crate::governance::auto_review_policy(&cfg.governance),
     ));
-    // M50 Task 3：[auth.ldap] 验证器装配——配置已过 validate_ldap 六条
+    // [auth.ldap] 验证器装配——配置已过 validate_ldap 六条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里
     // 构造生产 ldap3 验证器挂 AppState（Task 4 认证管道消费；测试经
     // ldap_verifier 字段注入 Mock）。未配段 = 双 None，现状零漂移。
@@ -452,21 +452,21 @@ fn wire(
         ),
         None => (None, None),
     };
-    // M50 Task 4：ldap 已配置 → 身份表开 login 免鉴权放行位（中间件
+    // ldap 已配置 → 身份表开 login 免鉴权放行位（中间件
     // 据此放行 POST /api/auth/login 与 POST /login；未配置恒关——
     // /api/auth/login 中间件面 404，零漂移）。管道本体在 login.rs。
     let identities = match (identities, ldap_cfg.is_some()) {
         (Some(ids), true) => Some(ids.with_ldap_login()),
         (ids, _) => ids,
     };
-    // M54 Task 3（SEC-3）：[server] cookie_secure = true → 登录 cookie
+    // [server] cookie_secure = true → 登录 cookie
     // 追加 `; Secure`（`?token=` 换发流与 `/login` 表单流同吃——单一
     // choke point `auth::set_auth_cookie`，配置随身份表走）。缺省
     // false = cookie 串逐字节不变（零漂移）。
     let identities = identities.map(|ids| ids.with_cookie_secure(cfg.server.cookie_secure));
-    // M68（T-7）：[server] rate_limit_per_min > 0 → 构造 per-user 固定窗
+    // [server] rate_limit_per_min > 0 → 构造 per-user 固定窗
     // 限流器挂 AppState（api /api/* 与 /mcp 两面中间件消费）；缺省 0 =
-    // None——两面都不挂层，零头零行为（零漂移铁则，R-M68-3）
+    // None——两面都不挂层，零头零行为（零漂移铁则）
     let rate_limiter = (cfg.server.rate_limit_per_min > 0).then(|| {
         tracing::info!(
             per_min = cfg.server.rate_limit_per_min,
@@ -474,7 +474,7 @@ fn wire(
         );
         Arc::new(rate_limit::RateLimiter::new(cfg.server.rate_limit_per_min))
     });
-    // M73 Task 2：[auth.oauth] 在场 → OAuthState 运行态挂 AppState（端点
+    // [auth.oauth] 在场 → OAuthState 运行态挂 AppState（端点
     // 组装在 build_router_with_identities 按 oauth 在场性并入）。身份表
     // 经 clone 后 Arc 化共享：AuthIdentities 是浅 Clone（store/Lingtai
     // 与 bootstrap 表随 clone 共享），authorize 的登录态判别与 auth_mw
@@ -523,18 +523,18 @@ async fn serve_loop(
     state: AppState,
     identities: Option<auth::AuthIdentities>,
 ) -> anyhow::Result<()> {
-    // M49(spec §1)：三调度器归调度器持有者(all/worker)；api 副本零后台
+    // 三调度器归调度器持有者(all/worker)；api 副本零后台
     // 任务(真·无状态,dream/ingest/backup 全收口 worker)
     if cfg.server.role.runs_schedulers() {
         dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
         ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
-        // M64：webhook 投递调度器同块（订阅动态增删——恒 spawn，零订阅
-        // tick 首查短路，R-M64-7）
+        // webhook 投递调度器同块（订阅动态增删——恒 spawn，零订阅
+        // tick 首查短路）
         webhook_sched::spawn_webhook_scheduler(state.clone(), &cfg);
-        // M83：transcripts 保留清理调度器同块（retention_days=0 在
-        // spawn 内自短路；硬默认 30 天生效，R-M83-1）
+        // transcripts 保留清理调度器同块（retention_days=0 在
+        // spawn 内自短路；硬默认 30 天生效）
         retention_sched::spawn_retention_scheduler(state.clone(), &cfg.transcripts);
-        // M96：prospective 到期触发扫描调度器同块（scan_secs=0 在
+        // prospective 到期触发扫描调度器同块（scan_secs=0 在
         // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
         due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);
         // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
@@ -557,18 +557,18 @@ async fn serve_loop(
         role = role_name(cfg.server.role),
         "lingtai-server listening (REST /api, UI /, MCP /mcp)"
     );
-    // 启动提示（M4-C1）：优雅退出语义一行（-l info 起可见）
+    // 启动提示：优雅退出语义一行（-l info 起可见）
     tracing::info!(
         drain_secs = SHUTDOWN_DRAIN_SECS,
         "graceful shutdown armed: SIGINT/SIGTERM 停止接入新请求，在途请求排空（超时强退）；\
          排空期内第二信号立即退出"
     );
-    // 优雅退出接线（M4-C1 + M6-B3）：信号经 watch 广播给两方——axum 的
+    // 优雅退出接线：信号经 watch 广播给两方——axum 的
     // graceful shutdown 触发器（停 accept、排空在途）与 run() 自己的
     // 排空窗口计时。**超时只罩信号后的排空段**，不罩正常服务期（首版
     // 误把 timeout 套在整个 serve future 上：无信号也会在 10s 处被当
     // 排空超时强退——验收脚本段 C 的 serve 活不到断言就死，已修）。
-    // 排空期内第二个信号 → warn 一句 + 立即退出（M6-B3）。
+    // 排空期内第二个信号 → warn 一句 + 立即退出。
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(shutdown_sequence(shutdown_tx));
     let shutdown_seen = shutdown_rx.clone();
@@ -602,7 +602,7 @@ async fn serve_loop(
     Ok(())
 }
 
-/// 优雅退出窗口（M4-C1）：SIGINT/SIGTERM 后在途请求的排空时限——超时即
+/// 优雅退出窗口：SIGINT/SIGTERM 后在途请求的排空时限——超时即
 /// 放弃等待（在途连接被 runtime 收尾切断），防单条悬挂请求拖死停机。
 const SHUTDOWN_DRAIN_SECS: u64 = 10;
 
@@ -616,14 +616,14 @@ async fn flag_when(mut rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// 信号两段接线（M4-C1 + M6-B3）：首个 SIGINT/SIGTERM → watch 置位
+/// 信号两段接线：首个 SIGINT/SIGTERM → watch 置位
 /// （axum 停 accept + run() 开始排空计时，在途请求继续服务至完成）；
 /// **排空期内第二个** SIGINT/SIGTERM → warn 一句 + 立即退出——第二击
 /// = 操作者不愿再等排空。退出码 0（与排空超时强退同口径，"停止"语义
 /// 统一，systemd/脚本的成功判定不受影响）。同一对已注册信号流贯穿
 /// 两段等待，无重装丢号窗口。
 ///
-/// Windows 移植（M90 dry-run 首跑发现，R-M90-T5）：无 unix 信号流，
+/// Windows 移植：无 unix 信号流，
 /// 以 `tokio::signal::ctrl_c`（Ctrl+C；Ctrl+Break 未接——保持系统缺省
 /// 强杀，类比 unix 侧不接 SIGQUIT）等价两段口径——首击置 watch 排空、
 /// 排空期第二击立即退出；unix 路径代码生成零漂移。

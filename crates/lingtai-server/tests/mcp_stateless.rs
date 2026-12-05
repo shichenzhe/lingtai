@@ -1481,7 +1481,7 @@ async fn subscription_per_uri_receives_resource_updated() {
     .expect("ack 应携 subscriptionId");
     // 同 id 的 memory.edit_applied 事件 → resource_updated 命中
     // （≤3 轮尾锚竞态自愈，同上一臂）。payload 对齐 core 落库真实形状
-    // {proposal_id, target_id, actor}（core lib.rs:706）——R-M95-T3-1：
+    // {proposal_id, target_id, actor}（lingtai-memory `MemoryService::set_status` 提案 apply 分支）——R-M95-T3-1：
     // 提取面吃 target_id，虚构 {memory_id} 会与真实键域相悖
     let mut notified = String::new();
     for _ in 0..3 {
@@ -1531,8 +1531,8 @@ async fn subscription_per_uri_receives_resource_updated() {
 }
 
 /// resourceSubscriptions 数组形状（R-M95-T3-1）：`memories.invalidated`
-/// 的真实 payload `{machine, session, memory_ids[], overflow}`（core
-/// lib.rs:1093——rewrite 联动软失效批量，唯一数组键域来源）→
+/// 的真实 payload `{machine, session, memory_ids[], overflow}`（lingtai-memory
+/// `invalidate_transcript_memories`——rewrite 联动软失效批量，唯一数组键域来源）→
 /// memory_ids[] 逐个映射，订阅 URI 命中 resource_updated。
 #[tokio::test]
 async fn subscription_per_uri_receives_resource_updated_on_invalidated_batch() {

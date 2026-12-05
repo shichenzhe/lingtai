@@ -1,4 +1,4 @@
-//! serve 侧 UI 文案（M97）：rust-i18n 承字典（locales/ui.yml 编译期嵌入，
+//! serve 侧 UI 文案：rust-i18n 承字典（locales/ui.yml 编译期嵌入，
 //! 路径相对 crate 根即 CARGO_MANIFEST_DIR），本模块只做语言协商 + 薄封装。
 //! per-request 语言 → 恒显式 locale 传参，不用全局 set_locale（并发请求
 //! 互踩）。调用面只认 [`ui_t`]/[`ui_tf`]/[`header_lang`] 三个名字。

@@ -14,9 +14,9 @@ use crate::auth::AuthContext;
 
 use super::{apply_graph_row_visibility, error_response, guard_of, resolve_graph_hops};
 
-// ---- M23（spec §12.19，R-M23-3）：GET /api/graph 图谱邻域查询面 ----
+// ---- （spec §12.19）GET /api/graph 图谱邻域查询面 ----
 
-/// 邻域节点 wire 形态（R-M23-3）：`{id,title,scope,type,status}`——键序
+/// 邻域节点 wire 形态：`{id,title,scope,type,status}`——键序
 /// 即裁定文案原序；`type` 键沿 [`MemoryDto`] 的 rename 先例（Rust 字段名
 /// 保留 `type_`）。`title` 可空（无标题记忆）照 `Option` 直出 null。
 #[derive(serde::Serialize)]
@@ -29,7 +29,7 @@ struct GraphNodeDto {
     status: String,
 }
 
-/// 邻域边 wire 形态（R-M23-3）：`{src,dst,weight,reason}`——无向边的
+/// 邻域边 wire 形态：`{src,dst,weight,reason}`——无向边的
 /// canonical 存储序（字典序小者为 src，与 core `GraphEdge` 同源）。
 #[derive(serde::Serialize)]
 struct GraphEdgeDto {
@@ -39,8 +39,8 @@ struct GraphEdgeDto {
     reason: String,
 }
 
-// 查询形态复用面：/api/graph（M23，seed=记忆 id）与 /api/graph/entities
-//（M89，seed=实体名——归一匹配）两 handler 共用本 struct（字段全同）。
+// 查询形态复用面：/api/graph（seed=记忆 id）与 /api/graph/entities
+//（seed=实体名——归一匹配）两 handler 共用本 struct（字段全同）。
 #[derive(Deserialize)]
 pub(super) struct GraphQuery {
     seed: String,
@@ -48,14 +48,14 @@ pub(super) struct GraphQuery {
     scope: Option<String>,
 }
 
-/// `GET /api/graph?seed=<id>&hops=1|2&scope=`：图谱邻域查询（M23，
+/// `GET /api/graph?seed=<id>&hops=1|2&scope=`：图谱邻域查询（
 /// additive REST-only——MCP wire 冻结，explain/since 先例）。
 ///
-/// - hops 缺省 1；`0`/越界 → 400（2 跳钳制，R-M21-6 域延续）；
+/// - hops 缺省 1；`0`/越界 → 400（2 跳钳制，沿既有域上限）；
 /// - ACL 同 index_view guard 模式：scope 缺省
 ///   `guard.personal_default()`（无鉴权态回退 `personal:default`），
 ///   denied → 403（[`Denial::rest`] 同款）；
-/// - seed 悬空 → 404（R-M23-9：handler 查 memories 表判存在性，与图
+/// - seed 悬空 → 404（handler 查 memories 表判存在性，与图
 ///   后端解耦——图后端对不可能存在的 seed 返回空集而非报错）；
 /// - 数据面走 [`Lingtai::graph_neighborhood`] 门面（缺省 RelationalGraph，
 ///   `graph_backend = "age"` 时 AgeGraph——open 链分派，T2）；行级
@@ -88,7 +88,7 @@ pub(super) async fn graph_view(
     if let Some(d) = guard.denied(&scope, Role::Reader) {
         return d.rest();
     }
-    // 种子存在性（R-M23-9）：查表判定，404 与图后端解耦
+    // 种子存在性：查表判定，404 与图后端解耦
     match st.lt.get(&p.seed).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -145,10 +145,10 @@ struct GraphResponseDto {
     edges: Vec<GraphEdgeDto>,
 }
 
-// ---- M89（D3，spec 2026-11-28-lingtai-m89-entity-graph）：
+// ---- （spec 2026-11-28-lingtai-m89-entity-graph）：
 // GET /api/graph/entities 实体图谱邻域查询面 ----
 
-/// 实体邻域节点 wire 形态（R-M89-6）：`{id,name,type,degree}`——键序即
+/// 实体邻域节点 wire 形态：`{id,name,type,degree}`——键序即
 /// 裁定文案原序；`type` 可空 null（`Entity.type_` Option，GraphNodeDto 的
 /// rename 先例）。
 #[derive(serde::Serialize)]
@@ -160,7 +160,7 @@ struct EntityNodeDto {
     degree: u32,
 }
 
-/// 实体邻域边 wire 形态（R-M89-6）：`{src,dst,predicate,source_memory_id}`
+/// 实体邻域边 wire 形态：`{src,dst,predicate,source_memory_id}`
 /// ——有向三元组不折叠（底账事实，方向语义载荷）；溯源 id 供消费方
 /// 下钻（memory_get/source_view），逻辑状态不标注（实体面不滤状态，T1 口径）。
 #[derive(serde::Serialize)]
@@ -182,7 +182,7 @@ struct EntityGraphResponseDto {
 // /api/graph 是记忆 id、/api/graph/entities 是实体名（归一匹配）。
 
 /// `GET /api/graph/entities?seed=<name>&hops=1|2&scope=`：实体图谱邻域
-/// 查询（M89，D3——REST-only，MCP wire 冻结不变）。
+/// 查询（D3——REST-only，MCP wire 冻结不变）。
 ///
 /// - seed 为**实体名**（core 门面归一后精确匹配 canonical，miss 过别名
 ///   表解析——双 miss → 404，判定源在 core `Option` 返回与查询面解耦）；
@@ -190,7 +190,7 @@ struct EntityGraphResponseDto {
 /// - ACL 同 graph_view guard 模式：scope 缺省 `guard.personal_default()`
 ///   （无鉴权态回退 `personal:default`），denied → 403；实体数据的
 ///   scope 过滤由 `entities_for`/`relations_from_entities` 天然收口
-///   （M18——不做 graph_hits 的 personal 前缀门：显式查询面语义）；
+///   （不做 graph_hits 的 personal 前缀门——显式查询面语义）；
 /// - degree = 子图内无向度数（core 装配）；命中但无关系 → 200 空态
 ///   （nodes 含 seed 单节点 degree=0）。
 pub(super) async fn entity_graph_view(
@@ -221,7 +221,7 @@ pub(super) async fn entity_graph_view(
         return d.rest();
     }
     match st.lt.entity_neighborhood(&p.seed, &scope, hops).await {
-        // 双 miss（canonical + 别名）→ 404（R-M89-3；判定源在 core）
+        // 双 miss（canonical + 别名）→ 404（判定源在 core）
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
