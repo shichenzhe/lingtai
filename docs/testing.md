@@ -328,7 +328,7 @@ Statistical honesty: n=218, a positive point estimate is not strong significance
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **1942 tests pass / 82 suites** (calibrated 2026-12-05, the batch-14 test-slimming closeout — §3.6; M95 set 1913 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **1944 tests pass / 82 suites** (calibrated 2026-12-05, the batch-14 closeout incl. the §3.6 slimming plus the truncate_chars value locks; M95 set 1913 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 
