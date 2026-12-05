@@ -707,6 +707,7 @@ pub async fn promote_pass(
                 &mem,
                 &owner,
                 redact,
+                true,
                 &mut redacted,
             )
             .await
@@ -898,6 +899,7 @@ pub async fn promote_pass(
                 &mem,
                 crate::encode::DEFAULT_OWNER,
                 redact,
+                true,
                 &mut redacted,
             )
             .await

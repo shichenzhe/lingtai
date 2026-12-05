@@ -223,7 +223,7 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
     )
     .await;
 
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::SupersedeOld {
@@ -319,7 +319,7 @@ async fn neighbor_retrieval_excludes_the_new_memory_itself() {
         r#"{"verdict":"supersede","reason":"pnpm 与 npm 矛盾，新记忆正确","old":1}"#,
     )
     .await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::SupersedeOld {
@@ -352,7 +352,7 @@ async fn coexist_and_consistent_leave_both_active_no_action() {
 
         let (server, chat) =
             chat_returning(&format!(r#"{{"verdict":"{verdict}","reason":"依据"}}"#)).await;
-        let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+        let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
         assert_eq!(
             outcome,
             Outcome::Decided(match verdict {
@@ -398,7 +398,7 @@ async fn new_suspect_flags_new_conflict_visible_in_review() {
     let (_s, chat) =
         chat_returning(r#"{"verdict":"new_suspect","reason":"旧记忆更可信，新记忆可疑","old":1}"#)
             .await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect {
@@ -454,7 +454,7 @@ async fn new_suspect_inserts_conflict_row_and_opened_event() {
     let (_s, chat) =
         chat_returning(r#"{"verdict":"new_suspect","reason":"旧记忆更可信，新记忆可疑","old":1}"#)
             .await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect {
@@ -543,7 +543,7 @@ async fn new_suspect_without_old_inserts_single_sided_row() {
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (_s, chat) = chat_returning(r#"{"verdict":"new_suspect","reason":"可疑"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect { old_id: None })
@@ -587,7 +587,7 @@ async fn new_suspect_evidence_redacted_when_redact_on() {
     )
     .await;
     let mut redacted = 0usize;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, true, &mut redacted).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, true, true, &mut redacted).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect {
@@ -619,7 +619,7 @@ async fn new_suspect_without_old_still_flags_generic_reason() {
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (_s, chat) = chat_returning(r#"{"verdict":"new_suspect","reason":"可疑"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::NewSuspect { old_id: None })
@@ -653,7 +653,7 @@ async fn no_neighbors_gates_without_llm_call() {
     let new = active_memory(&lt, SCOPE, "无关", "周一站会改到下午三点。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(outcome, Outcome::Gated, "无近邻 → 门下（零 LLM 调用）");
     assert!(server.received_requests().await.unwrap().is_empty());
     assert_eq!(
@@ -680,7 +680,7 @@ async fn low_similarity_top1_gates_without_llm_call() {
     let new = active_memory(&lt, SCOPE, "选型", "本仓库统一用 npm 管理依赖。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Gated,
@@ -746,7 +746,7 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
         r#"{"verdict":"supersede","reason":"旧记忆称 pnpm，新记忆纠正为 npm","old":1}"#,
     )
     .await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Decided(Verdict::SupersedeOld {
@@ -775,7 +775,7 @@ async fn no_embedder_gates_without_llm_call() {
     let new = active_memory(&lt, SCOPE, "选型 npm", "本仓库统一用 npm 管理依赖。").await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let outcome = cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
     assert_eq!(
         outcome,
         Outcome::Gated,
@@ -813,7 +813,7 @@ async fn embed_http_5xx_counts_retrieval_error() {
     let (chat_server, chat) =
         chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
     assert_eq!(
-        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await,
         Outcome::RetrievalError,
         "嵌入失败 = 检索前提失败（归既有 RetrievalError 分类）"
     );
@@ -851,7 +851,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
     assert_eq!(
-        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await,
         Outcome::LlmError
     );
     assert_eq!(
@@ -862,7 +862,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
     // 不可达（连接被拒）→ 同 LlmError skip（不是 Err）
     let dead = dead_chat();
     assert_eq!(
-        cross_check(&lt, &dead, &new, OWNER, false, &mut 0).await,
+        cross_check(&lt, &dead, &new, OWNER, false, true, &mut 0).await,
         Outcome::LlmError,
         "不可达在 on-write 钩子是单条 skip（encode 主路优先）"
     );
@@ -870,7 +870,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
     // 坏 JSON → ParseFail
     let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
     assert_eq!(
-        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await,
         Outcome::ParseFail
     );
 
@@ -882,7 +882,7 @@ async fn failure_classes_skip_without_blocking_or_actions() {
     ] {
         let (_s, chat) = chat_returning(raw).await;
         assert_eq!(
-            cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
+            cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await,
             Outcome::ParseFail,
             "坏 old 序号按解析失败计：{raw}"
         );
@@ -910,7 +910,7 @@ async fn unverifiable_takes_no_action() {
 
     let (_s, chat) = chat_returning(r#"{"verdict":"unverifiable","reason":"依据不足"}"#).await;
     assert_eq!(
-        cross_check(&lt, &chat, &new, OWNER, false, &mut 0).await,
+        cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await,
         Outcome::Decided(Verdict::Unverifiable)
     );
     for id in [&old.id, &new.id] {
@@ -921,4 +921,88 @@ async fn unverifiable_takes_no_action() {
         assert!(versions_of(dir.path(), id).is_empty());
     }
     assert_conflicts_empty(&lt, "横向 unverifiable 不落矛盾行").await;
+}
+
+/// 一条人写 active 记忆（sources 空——无 dream 指针；不对称判据的人侧形态）。
+async fn human_active_memory(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+) -> lingtai_types::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.into(),
+        title: Some(title.into()),
+        body: body.into(),
+        confidence: 0.9,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// 批 15 B1 来源不对称门：dream 新条 supersede 人写旧条（sources 空）
+/// → 降级 NewSuspect（旧条不动、新条 conflict、落矛盾行）；人写新条
+/// 同场景 → 旧径直接归档（人纠正机器不被拦截）。
+#[tokio::test]
+async fn supersede_source_asymmetry_gates_dream_new_over_human_old() {
+    // 阶段一：dream 新条（new_is_dream=true）× 人写旧条 → 降级人审
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+        let old = human_active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+        seed_vector(&lt, &old.id, NEAR).await;
+        let new = active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await;
+
+        let (_server, chat) =
+            chat_returning(r#"{"verdict":"supersede","reason":"新更可信","old":1}"#).await;
+        let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
+        assert_eq!(
+            outcome,
+            Outcome::Decided(Verdict::NewSuspect {
+                old_id: Some(old.id.clone())
+            }),
+            "不对称 supersede 降级 NewSuspect"
+        );
+        assert_eq!(
+            lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+            MemoryStatus::Active,
+            "人写旧条不被 dream 新条归档"
+        );
+        assert_eq!(
+            lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+            MemoryStatus::Conflict,
+            "dream 新条置 conflict 进人审"
+        );
+    }
+    // 阶段二：人写新条（new_is_dream=false）× 同场景 → 旧径直接归档
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+        let old = human_active_memory(&lt, SCOPE, "选型", "本仓库统一用 pnpm 管理依赖。").await;
+        seed_vector(&lt, &old.id, NEAR).await;
+        let new = human_active_memory(&lt, SCOPE, "改选", "本仓库统一用 npm 管理依赖。").await;
+
+        let (_server, chat) =
+            chat_returning(r#"{"verdict":"supersede","reason":"新更可信","old":1}"#).await;
+        let outcome = cross_check(&lt, &chat, &new, OWNER, false, false, &mut 0).await;
+        assert_eq!(
+            outcome,
+            Outcome::Decided(Verdict::SupersedeOld {
+                old_id: old.id.clone()
+            }),
+            "人写新条照旧径（人纠正机器不拦截）"
+        );
+        assert_eq!(
+            lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+            MemoryStatus::Archived,
+            "旧径归档生效"
+        );
+    }
 }

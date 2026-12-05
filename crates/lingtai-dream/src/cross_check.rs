@@ -178,6 +178,7 @@ pub async fn cross_check(
     new: &Memory,
     owner: &str,
     redact: bool,
+    new_is_dream: bool,
     redacted: &mut usize,
 ) -> Outcome {
     // 1. 近邻检索（T1 fix1：纯向量 knn）：查询向量 = 新条嵌入文本
@@ -307,6 +308,27 @@ pub async fn cross_check(
 
     match &parsed.verdict {
         Verdict::SupersedeOld { old_id } => {
+            // 来源不对称门（批 15 B1）：dream 新条不得直接淘汰人写/人审
+            // 旧条——降级为 NewSuspect 动作（新条 conflict 进人审，旧条
+            // 不动）。旧条 dream 判据 = sources 指针前缀（伪造 `lt:` 前缀
+            // 只会让伪造者自己的旧条失去保护，无提权面）；读旧条失败
+            // fail-safe 降人审（权限/对账面不因存储读失败走归档）。
+            let asymmetric = if new_is_dream {
+                match lt.store.get_memory_quiet(old_id).await {
+                    Ok(Some(o)) => !is_dream_sourced(&o.sources),
+                    Ok(None) => false, // 旧条已不在——旧径走 set_status 自然 NotFound
+                    Err(_) => true,    // 读失败 fail-safe：人审
+                }
+            } else {
+                false
+            };
+            if asymmetric {
+                let evidence = format!(
+                    "{llm_reason} [downgraded: supersede of human-curated old \
+                     by dream new requires human review]"
+                );
+                return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
+            }
             // 新代旧：旧条版本链快照后归档（软删可回滚），落款指向新条
             let reason = format!("{REASON_PREFIX}superseded by {}", new.id);
             if let Err(e) = lt
@@ -343,68 +365,7 @@ pub async fn cross_check(
         Verdict::NewSuspect { old_id } => {
             // 新疑：新条 conflict 进 /review（不拒新——条目在场，人工
             // 裁决安全阀），落款指向矛盾旧条
-            let reason = match old_id.as_deref() {
-                Some(o) => format!("{REASON_PREFIX}suspect contradiction vs {o}"),
-                None => format!("{REASON_PREFIX}suspected contradiction, needs human review"),
-            };
-            if let Err(e) = lt
-                .set_status(&new.id, MemoryStatus::Conflict, "dream", &reason)
-                .await
-            {
-                tracing::warn!(memory_id = %new.id, error = %e,
-                    "dream audit_write: conflict flag of suspect new failed; skip");
-                return Outcome::ActionError;
-            }
-            // 追加落 conflicts 行 +
-            // conflicts.opened 事件——纯追加（既有置 Conflict 行为不变），
-            // 行/事件失败 warn 跳过、Outcome 不改分类（沿 append
-            // memories.approved 容错惯例——队列缺席可 grep 收尸，不折损
-            // 安全阀）。矛盾对左旧右新；old None（LLM 指不出对侧）退单侧
-            // left=新条（right NULL = 裁决对象即 left）。evidence =
-            // llm_reason（redact 通道产物——开态已替换凭据形态，关态直通）
-            let (left_id, right_id) = match old_id.as_deref() {
-                Some(o) => (o.to_string(), Some(new.id.clone())),
-                None => (new.id.clone(), None),
-            };
-            match lt
-                .store
-                .insert_conflict(&NewConflict {
-                    owner: owner.to_string(),
-                    kind: ConflictKind::OnWriteSuspect,
-                    left_id,
-                    right_id,
-                    evidence: Some(llm_reason.clone()),
-                })
-                .await
-            {
-                Ok(row) => {
-                    if let Err(e) = lt
-                        .append_event(NewEvent {
-                            kind: EVENT_CONFLICT_OPENED.to_string(),
-                            actor: "dream".to_string(),
-                            payload: serde_json::json!({
-                                "conflict_id": row.id,
-                                "left": row.left_id,
-                                "right": row.right_id,
-                                "kind": row.kind.as_str(),
-                            }),
-                        })
-                        .await
-                    {
-                        tracing::warn!(memory_id = %new.id, conflict_id = %row.id,
-                            error = %e,
-                            "dream audit_write: append conflicts.opened failed; \
-                             cross-check continues");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(memory_id = %new.id, error = %e,
-                        "dream audit_write: insert conflict row failed; \
-                         cross-check continues");
-                }
-            }
-            tracing::debug!(memory_id = %new.id, llm_reason = %llm_reason,
-                "dream audit_write: new suspect; flagged conflict for human review");
+            return act_new_suspect(lt, new, owner, &llm_reason, old_id.clone()).await;
         }
         Verdict::Consistent | Verdict::Coexist | Verdict::Unverifiable => {
             tracing::debug!(memory_id = %new.id, verdict = ?parsed.verdict,
@@ -413,6 +374,91 @@ pub async fn cross_check(
         }
     }
     Outcome::Decided(parsed.verdict)
+}
+
+/// dream 产物指针前缀族（旧条侧判据）：encode（lt:t:）/upgrade
+/// 蒸馏（lt:e:）/profile/promote/generalize。伪造前缀只会让伪造者
+/// 自己的旧条失去不对称保护（被对称处理），无提权面。
+fn is_dream_sourced(sources: &[String]) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "lt:t:",
+        "lt:e:",
+        "lt:profile:",
+        "lt:promote:",
+        "lt:generalize:",
+    ];
+    sources
+        .iter()
+        .any(|s| PREFIXES.iter().any(|p| s.starts_with(p)))
+}
+
+/// NewSuspect 动作单点（NewSuspect 裁决与 supersede 不对称降级共用）：
+/// 新条置 conflict 进 /review + conflicts 行 + conflicts.opened 事件
+/// ——矛盾对左旧右新；old None 退单侧 left=新条。行/事件失败 warn 跳过
+/// （队列缺席可 grep 收尸，不折损安全阀）。
+async fn act_new_suspect(
+    lt: &Lingtai,
+    new: &Memory,
+    owner: &str,
+    evidence: &str,
+    old_id: Option<String>,
+) -> Outcome {
+    let reason = match old_id.as_deref() {
+        Some(o) => format!("{REASON_PREFIX}suspect contradiction vs {o}"),
+        None => format!("{REASON_PREFIX}suspected contradiction, needs human review"),
+    };
+    if let Err(e) = lt
+        .set_status(&new.id, MemoryStatus::Conflict, "dream", &reason)
+        .await
+    {
+        tracing::warn!(memory_id = %new.id, error = %e,
+            "dream audit_write: conflict flag of suspect new failed; skip");
+        return Outcome::ActionError;
+    }
+    let (left_id, right_id) = match old_id.as_deref() {
+        Some(o) => (o.to_string(), Some(new.id.clone())),
+        None => (new.id.clone(), None),
+    };
+    match lt
+        .store
+        .insert_conflict(&NewConflict {
+            owner: owner.to_string(),
+            kind: ConflictKind::OnWriteSuspect,
+            left_id,
+            right_id,
+            evidence: Some(evidence.to_string()),
+        })
+        .await
+    {
+        Ok(row) => {
+            if let Err(e) = lt
+                .append_event(NewEvent {
+                    kind: EVENT_CONFLICT_OPENED.to_string(),
+                    actor: "dream".to_string(),
+                    payload: serde_json::json!({
+                        "conflict_id": row.id,
+                        "left": row.left_id,
+                        "right": row.right_id,
+                        "kind": row.kind.as_str(),
+                    }),
+                })
+                .await
+            {
+                tracing::warn!(memory_id = %new.id, conflict_id = %row.id,
+                    error = %e,
+                    "dream audit_write: append conflicts.opened failed; \
+                     cross-check continues");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(memory_id = %new.id, error = %e,
+                "dream audit_write: insert conflict row failed; \
+                 cross-check continues");
+        }
+    }
+    tracing::debug!(memory_id = %new.id, evidence = %evidence,
+        "dream audit_write: new suspect; flagged conflict for human review");
+    Outcome::Decided(Verdict::NewSuspect { old_id })
 }
 
 /// LLM 裁决输出的形状（reason/old 缺省容忍：reason 空串、old None——
