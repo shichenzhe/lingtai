@@ -12,7 +12,6 @@ pub const EVENT_MEMORY_DUE: &str = "memory.due";
 /// [`EVENT_MEMORY_DUE`] 成对可查（due→ack 观测闭环）。
 pub const EVENT_MEMORY_ACK: &str = "memory.ack";
 
-
 /// fire 事件的 actor 身份：到期触发是 prospective 子系统的
 /// 机器行为（沿 `"retention"` / `"capture"` 机身份惯例——非人工编辑）。
 /// ack 事件**不走本常量**：消费确认是人机行为，actor 记
