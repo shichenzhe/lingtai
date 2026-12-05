@@ -180,7 +180,7 @@ fn user_json_of(req: &wiremock::Request) -> serde_json::Value {
 async fn assert_conflicts_empty(lt: &Lingtai, ctx: &str) {
     assert!(
         lt.store
-            .list_conflicts(None, &[], 10)
+            .list_conflicts(None, &[], 10, 0)
             .await
             .unwrap()
             .is_empty(),
@@ -463,7 +463,7 @@ async fn new_suspect_inserts_conflict_row_and_opened_event() {
     );
 
     // conflicts 行：恰一行，矛盾对左旧右新、初态 open、裁决面字段全空
-    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    let rows = lt.store.list_conflicts(None, &[], 10, 0).await.unwrap();
     assert_eq!(rows.len(), 1, "new_suspect 恰落一行矛盾记录");
     let row = &rows[0];
     assert_eq!(row.kind, ConflictKind::OnWriteSuspect, "两源枚举之一");
@@ -549,7 +549,7 @@ async fn new_suspect_without_old_inserts_single_sided_row() {
         Outcome::Decided(Verdict::NewSuspect { old_id: None })
     );
 
-    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    let rows = lt.store.list_conflicts(None, &[], 10, 0).await.unwrap();
     assert_eq!(rows.len(), 1, "无 old 也落行（队列完整）");
     assert_eq!(rows[0].kind, ConflictKind::OnWriteSuspect);
     assert_eq!(rows[0].left_id, new.id, "单侧形态：left = 嫌疑新条自身");
@@ -594,7 +594,7 @@ async fn new_suspect_evidence_redacted_when_redact_on() {
             old_id: Some(old.id.clone())
         })
     );
-    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    let rows = lt.store.list_conflicts(None, &[], 10, 0).await.unwrap();
     assert_eq!(rows.len(), 1);
     let evidence = rows[0].evidence.as_deref().unwrap_or_default();
     assert!(
