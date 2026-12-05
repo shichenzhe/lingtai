@@ -3137,7 +3137,7 @@ async fn stats_dream_section_stays_five_keys_with_link_events() {
     .unwrap();
     lt.store
         .append_event(&NewEvent {
-            kind: "dream.link".into(),
+            kind: lingtai_dream::EVENT_DREAM_LINK.into(),
             actor: "dream".into(),
             payload: serde_json::json!({
                 "owner": "hjx", "candidates": 2, "confirmed": 1,
@@ -3162,7 +3162,8 @@ async fn stats_dream_section_stays_five_keys_with_link_events() {
     // 事件流面可见（additive）：dream.link 进 events_tail
     let tail = v["events_tail"].as_array().unwrap();
     assert!(
-        tail.iter().any(|e| e["kind"] == "dream.link"),
+        tail.iter()
+            .any(|e| e["kind"] == lingtai_dream::EVENT_DREAM_LINK),
         "dream.link 事件经 events_tail 可查"
     );
 }

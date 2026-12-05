@@ -462,7 +462,7 @@ async fn entity_owner(
             "aliases_linked": report.aliases_linked,
         });
         lt.append_event(NewEvent {
-            kind: "dream.entity".into(),
+            kind: crate::EVENT_DREAM_ENTITY.into(),
             actor: "dream".into(),
             payload,
         })
@@ -594,7 +594,8 @@ async fn disambiguate_step(
         };
         match lt
             .store
-            .link_entity_alias(cid, alias, scope, "dream.entity")
+            // alias source 与事件 kind 同值同源（entity pass 标识）
+            .link_entity_alias(cid, alias, scope, crate::EVENT_DREAM_ENTITY)
             .await
         {
             Ok(()) => report.aliases_linked += 1,

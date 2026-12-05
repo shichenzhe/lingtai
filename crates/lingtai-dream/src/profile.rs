@@ -509,7 +509,7 @@ async fn finish_with_event(
         "source": source,
     });
     lt.append_event(NewEvent {
-        kind: "dream.profile".into(),
+        kind: crate::EVENT_DREAM_PROFILE.into(),
         actor: "dream".into(),
         payload,
     })

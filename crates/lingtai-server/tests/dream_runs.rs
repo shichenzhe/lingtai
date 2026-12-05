@@ -90,7 +90,7 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
 async fn seed(lt: &Lingtai) {
     dream_ev(lt, lingtai_dream::EVENT_DREAM_ENCODE, Some(RUN_A), 1).await;
     dream_ev(lt, lingtai_dream::EVENT_DREAM_DECAY, Some(RUN_A), 2).await;
-    dream_ev(lt, "dream.link", None, 3).await;
+    dream_ev(lt, lingtai_dream::EVENT_DREAM_LINK, None, 3).await;
     dream_ev(lt, lingtai_dream::EVENT_DREAM_ENCODE, Some(RUN_B), 4).await;
     dream_ev(lt, lingtai_dream::EVENT_DREAM_DECAY, Some(RUN_B), 5).await;
     dream_ev(lt, "memories.approved", Some(RUN_A), 6).await;

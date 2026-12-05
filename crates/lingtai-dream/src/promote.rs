@@ -927,7 +927,7 @@ pub async fn promote_pass(
             "l2": l2_payload(&report.l2),
         });
         lt.append_event(NewEvent {
-            kind: "dream.promote".into(),
+            kind: crate::EVENT_DREAM_PROMOTE.into(),
             actor: "dream".into(),
             payload,
         })

@@ -806,13 +806,15 @@ async fn dream_scheduler_runs_profile_after_merge() {
     // dream.profile 事件随轮落库（画像与事件落库之间有毫秒级间隙：轮询等待）
     let ev_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let landed = lt
-            .store
-            .list_recent_events(10)
-            .await
-            .unwrap()
-            .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.profile" && actor == "dream");
+        let landed =
+            lt.store
+                .list_recent_events(10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, kind, actor, _)| {
+                    kind == lingtai_dream::EVENT_DREAM_PROFILE && actor == "dream"
+                });
         if landed {
             break;
         }
@@ -894,7 +896,7 @@ async fn dream_scheduler_profile_off_skips() {
         .await
         .unwrap()
         .iter()
-        .filter(|(_, kind, _, _)| kind == "dream.profile")
+        .filter(|(_, kind, _, _)| kind == lingtai_dream::EVENT_DREAM_PROFILE)
         .count();
     assert_eq!(profile_events, 0, "profile=off 不得落 dream.profile 事件");
     assert!(

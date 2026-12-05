@@ -212,7 +212,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
     // 报告事件：有实际动作才落（稳态安静，decay 同教义）
     if report.quarantined > 0 {
         let ev = NewEvent {
-            kind: "dream.feedback".to_string(),
+            kind: crate::EVENT_DREAM_FEEDBACK.to_string(),
             actor: "dream".to_string(),
             payload: serde_json::json!({
                 "scanned": report.scanned,

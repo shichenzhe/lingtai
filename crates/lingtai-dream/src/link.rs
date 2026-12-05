@@ -414,7 +414,7 @@ async fn link_owner(
             "rule_fallback": report.rule_fallback,
         });
         lt.append_event(NewEvent {
-            kind: "dream.link".into(),
+            kind: crate::EVENT_DREAM_LINK.into(),
             actor: "dream".into(),
             payload,
         })

@@ -23,20 +23,27 @@ pub const PASS_ORDER: &[&str] = &[
     "promote",
 ];
 
-/// dream 五级 pass 的落库事件 kind（与 [`PASS_ORDER`] 前五项一一对应；
-/// serve `DREAM_EVENT_KINDS` 回放白名单同源消费）。值 = events 表
-/// wire 契约，落库与消费面一律引常量勿手抄字面量。
+/// dream 十 pass 的落库事件 kind（与 [`PASS_ORDER`] 十项按名一一对应，
+/// 常量序=定义序非执行序）。值 = events 表 wire 契约，落库与消费面一律
+/// 引常量勿手抄字面量；encode→decay 五件另被 serve `DREAM_EVENT_KINDS`
+/// 回放白名单同源消费。
 pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
 pub const EVENT_DREAM_MERGE: &str = "dream.merge";
 pub const EVENT_DREAM_DECAY: &str = "dream.decay";
+pub const EVENT_DREAM_PROFILE: &str = "dream.profile";
+pub const EVENT_DREAM_LINK: &str = "dream.link";
+pub const EVENT_DREAM_ENTITY: &str = "dream.entity";
+pub const EVENT_DREAM_FEEDBACK: &str = "dream.feedback";
+pub const EVENT_DREAM_PROMOTE: &str = "dream.promote";
 
 #[cfg(test)]
 mod event_kind_locks {
     use crate::{
-        EVENT_DREAM_AUDIT, EVENT_DREAM_DECAY, EVENT_DREAM_ENCODE, EVENT_DREAM_MERGE,
-        EVENT_DREAM_UPGRADE,
+        EVENT_DREAM_AUDIT, EVENT_DREAM_DECAY, EVENT_DREAM_ENCODE, EVENT_DREAM_ENTITY,
+        EVENT_DREAM_FEEDBACK, EVENT_DREAM_LINK, EVENT_DREAM_MERGE, EVENT_DREAM_PROFILE,
+        EVENT_DREAM_PROMOTE, EVENT_DREAM_UPGRADE,
     };
 
     /// 值锁：字面量常量化不改值——events 表存量与 serve 回放/聚合
@@ -48,6 +55,17 @@ mod event_kind_locks {
         assert_eq!(EVENT_DREAM_UPGRADE, "dream.upgrade");
         assert_eq!(EVENT_DREAM_MERGE, "dream.merge");
         assert_eq!(EVENT_DREAM_DECAY, "dream.decay");
+    }
+
+    /// 值锁（补件五族）：profile/link/entity/feedback/promote 同款
+    /// wire 契约逐字节冻结——EVENT_DREAM_ENTITY 兼任 alias source 值。
+    #[test]
+    fn dream_late_pass_kind_values_frozen() {
+        assert_eq!(EVENT_DREAM_PROFILE, "dream.profile");
+        assert_eq!(EVENT_DREAM_LINK, "dream.link");
+        assert_eq!(EVENT_DREAM_ENTITY, "dream.entity");
+        assert_eq!(EVENT_DREAM_FEEDBACK, "dream.feedback");
+        assert_eq!(EVENT_DREAM_PROMOTE, "dream.promote");
     }
 }
 

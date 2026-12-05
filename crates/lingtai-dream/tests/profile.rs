@@ -145,7 +145,9 @@ async fn profile_event_count(lt: &Lingtai) -> usize {
         .await
         .unwrap()
         .iter()
-        .filter(|(_, kind, actor, _)| kind == "dream.profile" && actor == "dream")
+        .filter(|(_, kind, actor, _)| {
+            kind == lingtai_dream::EVENT_DREAM_PROFILE && actor == "dream"
+        })
         .count()
 }
 
