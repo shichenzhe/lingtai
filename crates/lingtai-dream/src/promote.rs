@@ -1,29 +1,29 @@
-//! 晋升级（promote pass，M44 第八位，spec Part C；R-M44-2/3/4/6/7）：
+//! 晋升级（promote pass，spec Part C）：
 //! personal → project 的知识晋升（L1 相）与 project → team 的跨项目
 //! 泛化（L2 相）——三段子库 `personal:<owner>:<project>` 近窗 active 的
 //! semantic/procedural 记忆逐条经 LLM 判定「值不值得进该项目的共享知识
 //! 库」，值得且高置信 → `project:<project>` 落新条 **active**
 //! （`memories.approved` 事件 pipeline=promote）；值得但低置信 → 同形
 //! **pending** 提议（进 /review，无 approved 事件）；不值得 → 写否决
-//! memo。**双活铁则（R-M44-3）**：原件永不改动——无 set_status/
+//! memo。**双活铁则**：原件永不改动——无 set_status/
 //! update 调用，个人库记忆晋升后原位保留，删原件不级联（指针 source
 //! 仍可溯源）。
 //!
 //! 一轮流程（L1 相 = personal→project；L2 相 = project→team 泛化
-//! （R-M44-4），同轮紧随 L1——共用同一 recent 快照与 chat/嵌入设施）：
+//! ，同轮紧随 L1——共用同一 recent 快照与 chat/嵌入设施）：
 //!
 //! 1. **候选**：`list_memories`（modified_at DESC）近窗 `scan` 条内
 //!    active 的三段 personal + semantic/procedural 型（[`l1_candidate`]，
-//!    R-M44-3：episodic 单场记忆/画像件/反馈不晋——共享库收的是跨人
+//!    episodic 单场记忆/画像件/反馈不晋——共享库收的是跨人
 //!    通用的知识与流程）；无水位——防重由三路守卫承担（见 3）。候选
-//!    扫描前有**结构性零资格短路**（R-M44-9，见 [`promote_pass`] 头注）：
+//!    扫描前有**结构性零资格短路**（见 [`promote_pass`] 头注）：
 //!    无任何 `project:` scope 的 ≥Writer ACL 行且 project_team 映射为空
 //!    → 直接返回全零报告（两相都只可能产出全 skip 计数——零候选零动作）。
-//! 2. **资格门（R-M44-2）**：scope_acl 行 `(project:<project>, owner)`
+//! 2. **资格门**：scope_acl 行 `(project:<project>, owner)`
 //!    角色 writer|admin 才可晋（reader = 观察者不晋；无行不晋——
 //!    **超管旁路不获资格**：本 pass 只读原始 ACL 行，不构造 serve 的
 //!    ScopeView/超管判定，共享是成员的授权行为而非管理员的行政行为）。
-//! 3. **防重三路（LLM 前置，R-M44-7）**：①已晋升指针——sources 前缀
+//! 3. **防重三路（LLM 前置）**：①已晋升指针——sources 前缀
 //!    `lt:promote:<id>` 任一命中 → `skipped_promoted`（ULID 定长，前缀
 //!    不误中他条）；②否决 memo——dream_state `pv:<id>:<hash16>`
 //!    （[`promote_memo_key`]）在场 → `declined`，hash16 内容寻址
@@ -35,19 +35,19 @@
 //!    embedder 缺席的部署向量面不适用）。
 //! 4. **判定**（[`PROMOTE_SYSTEM_PROMPT`] 单条送判）：user payload
 //!    `{"project": "<slug>", "memory": {"id","title","body"}}`——title/body
-//!    先脱敏（M11，`redact` 开关）后截断（120/480 chars，编码级 A1 裁定
+//!    先脱敏（`redact` 开关）后截断（120/480 chars，编码级 A1 裁定
 //!    同序：脱敏标记不吃截断预算）。
-//! 5. **路由**：见模块文档头；Active 晋升落库后挂 M43 on-write 横向
+//! 5. **路由**：见模块文档头；Active 晋升落库后挂 on-write 横向
 //!    对账钩子（[`crate::cross_check::cross_check`]，encode 同款——失败
 //!    计数跳过不阻断；**仅 Active 晋升挂**：pending 提议未经自动批准，
-//!    不得以未批准内容触发对账归档）。新条 spawn 后台嵌入（R-M2-7
+//!    不得以未批准内容触发对账归档）。新条 spawn 后台嵌入（
 //!    同款：不串行等嵌入，缺行由 backfill 补齐）。
 //! 6. **事件**：非全零轮落单条 `dream.promote`（actor=dream，payload
 //!    `{owners, l1, l2}`——owners = 本轮 L1 送判候选的 owner 去重升序
 //!    集，L2 候选无 owner 段不入）。stats 五键冻结面零触碰（/api/stats
-//!    只读五种既有 kind，R-M21-4 同教义）。
+//!    只读五种既有 kind，同教义）。
 //!
-//! L2 相（project → team 泛化，R-M44-4；L1 循环后同轮跑）：
+//! L2 相（project → team 泛化；L1 循环后同轮跑）：
 //!
 //! 1. **候选**：同一 recent 快照内**两段精确** `project:<slug>` 的
 //!    active semantic/procedural 记忆（[`l2_candidate`]——L1 本轮产物
@@ -62,7 +62,7 @@
 //!    `pv:`——编辑后 hash 失配可重判）→ `declined`；③目标 team 库
 //!    knn 前置查重（top-1 余弦 ≥ `dedup_sim`，scope 精确 + active）
 //!    → `deduped`（候选无向量或未配 embedder 时跳过本路）。
-//! 4. **等价簇（R-M44-6 豁免）**：其它 `project:` scope 记忆中与候选
+//! 4. **等价簇（豁免）**：其它 `project:` scope 记忆中与候选
 //!    余弦 ≥ `dedup_sim` 者（内存全量比对 recent + get_all_vectors，
 //!    link 先例；缺向量无从比对即空簇）——**只作判定器输入信号，
 //!    零写入**：等价件不动、不标、不归并（豁免正来自「晋升是复制不
@@ -101,13 +101,13 @@ use lingtai_memory::events::EVENT_MEMORIES_APPROVED;
 use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 use crate::encode::content_hash16;
 
-/// 晋升级 system prompt（L1 判定器，brief M44 Task 2 逐字常量——输出
+/// 晋升级 system prompt（L1 判定器，brief 逐字常量——输出
 /// 形状 spec Part C 指定：仅一个 JSON 对象，worth_sharing/confidence/
 /// reason 三键）。
 pub const PROMOTE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的项目晋升判定器。给你一条候选记忆与目标项目名，判断它是否值得进入该项目的共享知识库——项目里任何人（不只是本人）都该知道才值得共享；个人偏好、单人临时经验、尚不确定的猜测不值得。
 输出：仅一个 JSON 对象 {\"worth_sharing\": true, \"confidence\": 0.85, \"reason\": \"一句话依据\"}，无其他文字。confidence 取 0 到 1。";
 
-/// 泛化相 system prompt（L2 判定器，brief M44 Task 3 逐字常量——输出
+/// 泛化相 system prompt（L2 判定器，brief 逐字常量——输出
 /// 形状 spec Part C 指定：仅一个 JSON 对象，org_level/confidence/
 /// reason 三键；与 L1 判定器字段名分途）。
 pub const GENERALIZE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的组织级泛化判定器。给你一条项目共享知识（可能附带其它项目中的等价知识），判断它是否跨项目通用、应该进入团队级共享库。仅单项目适用、或尚不确定的不要泛化。
@@ -126,13 +126,13 @@ const MAX_BODY_CHARS: usize = 480;
 /// LLM reason 的截断上限（reason 仅进调试日志——Judge 结构不携带）。
 const MAX_REASON_CHARS: usize = 200;
 
-/// dream_state 否决 memo 键（R-M44-7，内容寻址）：`pv:<id>:<hash16>`
+/// dream_state 否决 memo 键（内容寻址）：`pv:<id>:<hash16>`
 /// → 值恒 "1"（在位即否决；重判由 hash 失配达成，不改值语义）。
 pub fn promote_memo_key(id: &str, hash16: &str) -> String {
     format!("pv:{id}:{hash16}")
 }
 
-/// dream_state 泛化否决 memo 键（L2 相，R-M44-7 同族内容寻址）：`gv:
+/// dream_state 泛化否决 memo 键（L2 相，同族内容寻址）：`gv:
 /// <id>:<hash16>` → 值恒 "1"（在位即否决；重判由 hash 失配达成——
 /// 原件编辑后 hash 变自动解锁，与 `pv:` 同语义）。前缀隔离：`gv:` =
 /// generalized verdict，防重①的指针前缀是 `lt:generalize:`（ULID 定长
@@ -164,7 +164,7 @@ pub struct L1Rep {
     pub skipped_parse_fail: u64,
 }
 
-/// L2 相（project→team 泛化，R-M44-4/6）一轮计数（事件 payload 的
+/// L2 相（project→team 泛化）一轮计数（事件 payload 的
 /// `l2` 子对象同形）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L2Rep {
@@ -254,9 +254,9 @@ fn parse_judge_l2(raw: &str) -> anyhow::Result<Judge> {
     })
 }
 
-/// 资格门纯函数(R-M44-2 + M48 扩,spec §6):显式 ACL 行 ≥Writer,
+/// 资格门纯函数(spec §6):显式 ACL 行 ≥Writer,
 /// 或成员默认 ≥Writer(目标落在本人在 team_members 的某根子树内——
-/// M44「共享是成员的授权行为」在成员实体上的真载体;L2 目标 team:<name>
+/// 「共享是成员的授权行为」在成员实体上的真载体;L2 目标 team:<name>
 /// 恰为成员根,L1 目标 project:<slug> 不在 team 子树故不受影响)。
 /// 超管旁路不进本判定(调用方只喂原始行,与 serve 视图两层正交,口径不变)。
 fn is_member(acl: &[AclRow], memberships: &[TeamMemberRow], scope: &str, user: &str) -> bool {
@@ -273,7 +273,7 @@ fn is_member(acl: &[AclRow], memberships: &[TeamMemberRow], scope: &str, user: &
     })
 }
 
-/// L1 候选门（R-M44-3）：三段 `personal:<owner>:<project>` +
+/// L1 候选门：三段 `personal:<owner>:<project>` +
 /// semantic/procedural 型。两段 base 无项目段不晋；episodic（单场）、
 /// user（画像件）、feedback（个人反馈）不晋；project/team 库自身不回流。
 fn l1_candidate(m: &Memory) -> bool {
@@ -295,7 +295,7 @@ fn split_personal_project(scope: &str) -> (String, String) {
     )
 }
 
-/// L2 候选门（R-M44-4）：两段精确 `project:<slug>` + semantic/procedural
+/// L2 候选门：两段精确 `project:<slug>` + semantic/procedural
 /// 型。三段（L1 产物的个人子 scope）不回流；episodic/user/feedback 不
 /// 泛化；personal/team 库不经此相（team 是本相的**目标**不是候选）。
 fn l2_candidate(m: &Memory) -> bool {
@@ -335,7 +335,7 @@ enum JudgeOutcome {
 }
 
 /// 判定 payload 的 title/body 净化（L1/L2 两判定器共用）：先脱敏
-/// （M11，`redact` 开关）后截断（120/480 chars，编码级 A1 裁定同序：
+/// （`redact` 开关）后截断（120/480 chars，编码级 A1 裁定同序：
 /// 脱敏标记不吃截断预算）。
 fn sanitize_for_judge(m: &Memory, redact: bool) -> (Option<String>, String) {
     let (title, body) = if redact {
@@ -464,20 +464,20 @@ fn l2_payload(l2: &L2Rep) -> serde_json::Value {
     })
 }
 
-/// 单轮晋升（M44 第八位）：L1 相近窗候选逐条「资格门 → 防重三路 → LLM
+/// 单轮晋升）：L1 相近窗候选逐条「资格门 → 防重三路 → LLM
 /// 判定 → 路由写入」，L2 相（project→team 泛化）同轮紧随——目标解析 →
 /// 防重三路 → 等价簇信号 → LLM 判定 → 路由写入；非全零轮落单条
 /// `dream.promote` 事件。返回 `Err` 仅当 ChatClient 整轮不可达或底账
 /// 读写失败；chat 缺席整轮 skip（`skipped_reason = "no chat"`，零写入
-/// 零报错）。原件永不改动（双活，R-M44-3——L2 的等价簇成员同样零触达，
-/// R-M44-6）。
+/// 零报错）。原件永不改动（双活——L2 的等价簇成员同样零触达
+/// ）。
 ///
-/// **结构性零资格短路（R-M44-9）**：ACL/映射加载后、候选扫描前，若
+/// **结构性零资格短路**：ACL/映射加载后、候选扫描前，若
 /// 无任何 `project:` scope 的 ≥Writer ACL 行**且** project_team 映射
 /// 为空 → 直接返回默认报告（零计数零事件——调度层 touched 判定同安
 /// 静）。此时 L1 全员必被资格门拦（skipped_not_member）、L2 全员必
 /// no_team_mapping，正常路径会每轮落 `dream.promote` 事件 + 调度 info
-/// 日志——在缺省部署（M44 后三段 personal 子 scope 常见、无任何项目
+/// 日志——在缺省部署（三段 personal 子 scope 常见、无任何项目
 /// 授权）下成为永久噪音，违反 spec §2.1/§8-1「无 ACL 行时零候选自然
 /// 短路……零候选零动作」的稳态安静铁则。任一前提不满足（有项目
 /// writer/admin 行，或映射非空）则照常扫描——计数面/事件面零漂移。
@@ -500,7 +500,7 @@ pub async fn promote_pass(
 
     // ACL 全量 + 成员份全量 + L2 归属映射（个人规模全表拉取，link/profile
     // 先例）：映射 v12 project_team（Task 1 DAO），slug → `team:<name>` 全形
-    // scope，内存索引——行量 = 项目数；成员份 v15 team_members（M48 Task 1
+    // scope，内存索引——行量 = 项目数；成员份 v15 team_members（
     // DAO）——资格门成员默认通道的轮级快照，逐条判定共用（非逐条取值）。
     let acl: Vec<AclRow> = lt.store.list_acl().await?;
     let memberships: Vec<TeamMemberRow> = lt.store.list_team_members().await?;
@@ -511,7 +511,7 @@ pub async fn promote_pass(
         .into_iter()
         .map(|r| (r.project, r.team))
         .collect();
-    // 结构性零资格短路（R-M44-9，见本函数头注）：无任何 `project:`
+    // 结构性零资格短路（见本函数头注）：无任何 `project:`
     // scope 的 ≥Writer ACL 行且映射为空 → 两相都只可能产出全 skip
     // 计数（skipped_not_member / no_team_mapping），提前返回默认报告
     // ——零计数零事件零调度日志（spec §2.1/§8-1「零候选零动作」）。
@@ -552,7 +552,7 @@ pub async fn promote_pass(
         report.l1.candidates += 1;
         let (owner, project) = split_personal_project(&m.scope);
         let target = format!("project:{project}");
-        // 资格门（R-M44-2）：writer|admin 才可晋（reader/无行/超管旁路均不获资格）
+        // 资格门：writer|admin 才可晋（reader/无行/超管旁路均不获资格）
         if !is_member(&acl, &memberships, &target, &owner) {
             report.l1.skipped_not_member += 1;
             continue;
@@ -567,7 +567,7 @@ pub async fn promote_pass(
             report.l1.skipped_promoted += 1;
             continue;
         }
-        // 防重②：否决 memo（内容寻址——编辑后 hash 变可重判，R-M44-7）
+        // 防重②：否决 memo（内容寻址——编辑后 hash 变可重判）
         let hash16 = content_hash16_of(m);
         if lt
             .store
@@ -661,7 +661,7 @@ pub async fn promote_pass(
             fired_at: None,
         };
         let mem = lt.add(new).await?;
-        // 后台嵌入（fire-and-forget，R-M2-7 同款：embedder 未配置时空转）
+        // 后台嵌入（fire-and-forget 同款：embedder 未配置时空转）
         let lt_e = Arc::clone(&lt);
         let mid = mem.id.clone();
         rt.spawn(async move {
@@ -671,7 +671,7 @@ pub async fn promote_pass(
             }
         });
         if promoted_active {
-            // M30 §B1 自动批准审计事件（encode 同形态）：事件失败不阻断
+            // 自动批准审计事件（spec §B1，encode 同形态）：事件失败不阻断
             if let Err(e) = lt
                 .append_event(NewEvent {
                     kind: EVENT_MEMORIES_APPROVED.to_string(),
@@ -688,9 +688,9 @@ pub async fn promote_pass(
                     "dream promote: append memories.approved failed; promote continues");
             }
             report.l1.promoted += 1;
-            // M43 on-write 横向对账钩子（encode 同款——仅 Active 晋升挂：
+            // on-write 横向对账钩子（encode 同款——仅 Active 晋升挂：
             // pending 提议未经自动批准，不得以未批准内容触发对账归档；
-            // 钩子失败计数跳过不阻断）。owner（M86 A3）= 源记忆 owner
+            // 钩子失败计数跳过不阻断）。owner = 源记忆 owner
             // （三段 personal scope 首段——晋升副本矛盾时该 owner 是
             // project 的 ACL 写者，天然适格裁决人）
             let mut redacted = 0usize;
@@ -720,11 +720,11 @@ pub async fn promote_pass(
             "dream promote: memory routed");
     }
 
-    // ---- L2 相（project→team 泛化，R-M44-4/6）：同轮紧随 L1，共用
+    // ---- L2 相（project→team 泛化）：同轮紧随 L1，共用
     // recent 快照（L1 本轮落库的 project 条不在快照内——下轮才入窗，
     // 天然错峰不重复判定）----
     // 归属映射已在扫描前与 ACL 同批加载（短路判定需要其空否——见函数
-    // 头 R-M44-9）：project slug → team scope（v12 project_team）。
+    // 头结构性短路判定）：project slug → team scope（v12 project_team）。
     for m in recent.iter().filter(|m| l2_candidate(m)) {
         report.l2.candidates += 1;
         // 目标解析：无映射跳过（不判不强造目标）
@@ -780,7 +780,7 @@ pub async fn promote_pass(
                 }
             }
         }
-        // 等价簇（R-M44-6 豁免）：其它 project scope 的近余弦记忆——仅作
+        // 等价簇（豁免）：其它 project scope 的近余弦记忆——仅作
         // 判定器输入信号，零写入（不动不标不归并；内存全量比对，link
         // 先例；缺向量无从比对即空簇）
         let equivalents: Vec<&Memory> = recent
@@ -865,7 +865,7 @@ pub async fn promote_pass(
             }
         });
         if generalized_active {
-            // M30 §B1 自动批准审计事件（pipeline=generalize）；失败不阻断
+            // 自动批准审计事件（spec §B1，pipeline=generalize）；失败不阻断
             if let Err(e) = lt
                 .append_event(NewEvent {
                     kind: EVENT_MEMORIES_APPROVED.to_string(),
@@ -882,8 +882,8 @@ pub async fn promote_pass(
                     "dream promote L2: append memories.approved failed; generalize continues");
             }
             report.l2.generalized += 1;
-            // M43 on-write 横向对账钩子（仅 Active 泛化挂，同 L1；失败
-            // 计数跳过不阻断）。owner（M86 A3）= DEFAULT_OWNER——L2 候选
+            // on-write 横向对账钩子（仅 Active 泛化挂，同 L1；失败
+            // 计数跳过不阻断）。owner = DEFAULT_OWNER——L2 候选
             // 是两段 project scope，无个人归属段；泛化副本（team scope）
             // 的矛盾记录落恒定 owner，超管面全量可见
             let mut redacted = 0usize;

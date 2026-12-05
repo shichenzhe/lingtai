@@ -1,54 +1,54 @@
-//! 编码级（encode pass，brief M2-4）：水位驱动的 transcripts → 记忆提炼
-//! （M39 前 episodic 单型；M39 起 LLM 自报 `type` 经 [`item_type`] 白名单
+//! 编码级（encode pass，brief）：水位驱动的 transcripts → 记忆提炼
+//! （episodic 单型起家；后 LLM 自报 `type` 经 [`item_type`] 白名单
 //! 直产 user/feedback——纯 AI 流水线 T3 入口，缺省/非法保守落 episodic）。
 //!
-//! 一轮流程（M18，spec §12.14 起逐 owner）：owners 集 = transcripts 表
+//! 一轮流程（spec §12.14 起逐 owner）：owners 集 = transcripts 表
 //! DISTINCT owner（[`StoreBackend::transcript_owners`]，确定性排序）→
 //! 逐 owner 读本人水位 → [`Lingtai::store`] 的 `unprocessed_transcripts`
-//! 扫一批（全局签名不动，R-M18-3）→ 按 owner 过滤本人行 → 逐条
+//! 扫一批（全局签名不动）→ 按 owner 过滤本人行 → 逐条
 //! （content 截断 24k chars 后）调 LLM → 解析 JSON 数组 → 幂等判重入库
-//! （M30 起**自动批准生效**：直接 active + 逐条 `memories.approved` 审计
+//! （**自动批准生效**：直接 active + 逐条 `memories.approved` 审计
 //! 事件，spec §B1）→ 推进本人水位、落本人一条 `dream.encode` 事件
-//! （payload 带 owner，additive 键）。M3-1 起 store 数据面经 async trait
+//! （payload 带 owner，additive 键）。store 数据面经 async trait
 //! （`StoreBackend`）调用，阻塞池桥接在 SQLite 实现内部。失败分类
 //! （brief 步骤 5）：
 //! - 单条失败（HTTP 4xx/5xx 响应、JSON 解析失败、条目校验失败）→ 计数跳过，
-//!   **水位仍推进**（坏条不重试；M38 起 JSON 解析失败先同输入单次重试——
+//!   **水位仍推进**（坏条不重试；JSON 解析失败先同输入单次重试——
 //!   v5 实证 parse-fail 为 temperature 0.2 概率性极早停，见 [`encode_owner`]
 //!   内重试说明，重试仍败才落入本分类）；
 //! - ChatClient 整轮不可达（连接错误，含 DNS）→ 返回 `Err`，**水位不动**，
 //!   调度层 warn 后下一轮重试同一批。
 //!
-//! 幂等判重（裁定 R-M2-3）：入库前查 sources 含 `lt:t:<machine>:<session_id>:<hash16>`
+//! 幂等判重：入库前查 sources 含 `lt:t:<machine>:<session_id>:<hash16>`
 //! 的既有条目（store 的 `memories_by_source_prefix`，命中过滤到本人 scope——
-//! M18 终审 Minor 1），命中 → `skipped_dup`。
-//! M14（spec §12.10-3）起 source 内容寻址化（hash16 = content 的 FNV-1a 64），
+//! 判重范围裁定），命中 → `skipped_dup`。
+//! source 内容寻址化（spec §12.10-3）（hash16 = content 的 FNV-1a 64），
 //! 配合会话哈希水位——同会话重捕获同内容（Unchanged）整条 NOOP，不再因
-//! 换行 id 跨不过判重而全量重编码。M18 起两档水位均按 owner 命名空间
-//! （R-M18-4）：行水位 `enc:o:<owner>`、会话哈希水位
+//! 换行 id 跨不过判重而全量重编码。两档水位均按 owner 命名空间
+//! ：行水位 `enc:o:<owner>`、会话哈希水位
 //! `enc:o:<owner>:t:<machine>:<session_id>`——**旧全局键**
 //! （`encode_watermark` / `enc:t:<machine>:<session_id>`）仅对 default
 //! owner 做一次性迁移读取（新键缺而旧键在 → 沿用旧值并写新键，旧键留痕
 //! 不动）；其他 owner 无水位从头扫。
 //!
-//! 归属（M18 核心修复 + T3 评审 Important 1 的 R-M18-2 落点保持）：具名
+//! 归属（核心修复 + 归属评审 Important 1 落点保持）：具名
 //! owner 的 episodic 落捕获者本人的 `personal:<owner>` 库（此前硬编码
 //! default 用户的库——所有人 transcripts 混编进一个库的多用户缺陷由此
 //! 收口）；owner=="default"（未鉴权 / 单 token 部署）的行落配置的
 //! `personal:<default_user>`（改前行为保持，见 [`scope_of_owner`]）。
-//! M32（spec §A1-2）产侧项目打标：LLM 判断出当前项目名（slug）时条目
+//! （spec §A1-2）产侧项目打标：LLM 判断出当前项目名（slug）时条目
 //! 落三段子 scope `personal:<owner>:<project>`（[`parse_items`]），判断
-//! 不出落两段 base（不虚构）。M44（spec Part E②，R-M44-E2）起判断
+//! 不出落两段 base（不虚构）。（spec Part E②）起判断
 //! 不出时先退 transcript 行 project 列（hooks 上报目录名，[`parse_items`]
 //! 的 `dir_project` 第三档）再落 base——空/非法列零漂移。
 //! 每条新建记忆后台 `tokio::spawn` 嵌入
-//! （M2-9 R-M2-7：不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
-//! backfill 补齐）。M43（spec 薄弱点②）起每条 add 成功后挂 on-write
+//! （不串行等嵌入；失败仅 warn，缺行由 `lingtai embed`
+//! backfill 补齐）。（spec 薄弱点②）起每条 add 成功后挂 on-write
 //! 横向对账钩子（[`crate::cross_check::cross_check`]，DreamCfg
-//! `audit_on_write` 缺省开——R-M43-3 有意行为变更；false 时整体短路
+//! `audit_on_write` 缺省开——有意行为变更；false 时整体短路
 //! 零漂移，钩子失败计数跳过不阻断主路）。
 //!
-//! M96（T6，prospective memory——主动性内生）起 system prompt 恒拼接
+//! prospective memory（主动性内生）起 system prompt 恒拼接
 //! 增补段 [`ENCODE_PROSPECTIVE_ADDENDUM`] 与动态今日锚（[`today_anchor`]
 //! ——「今天是 {date}（周X）。」，LLM 据此把「周五」类相对表述换算成
 //! RFC3339 绝对时间；encode_prompt 覆盖时锚/增补恒在）；item 的
@@ -69,11 +69,11 @@ use lingtai_store::backend::normalize_trigger_at;
 
 use crate::common::{is_unreachable, scope_of_owner, strip_code_fence};
 
-/// 编码级 system prompt（逐字常量，brief M2-4 指定；M32 spec §A1-2 增补
-/// 可选 `project` 字段指引——增补段之后勿改动措辞；M35 T2 评审第二刀
+/// 编码级 system prompt（逐字常量，brief 指定；spec §A1-2 增补
+/// 可选 `project` 字段指引——增补段之后勿改动措辞；评审第二刀
 /// 增补输出形态澄清——Qwen3.6 实测被 project 指引诱发输出顶层
 /// `{"project", "data"}` 包裹对象，prompt 侧预防 + parse 侧容错双管；
-/// M39 增补 type 三值指引——encode 直产 user/feedback 型打通纯 AI 流水线
+/// 增补 type 三值指引——encode 直产 user/feedback 型打通纯 AI 流水线
 /// T3 入口，映射白名单见 [`item_type`]）。
 pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器。从一段编码 Agent 的会话流水（JSONL）中提炼值得长期记住的隐性经验。
 只提炼：明确的决策与选型理由、新发现的长效约束/规则、踩坑与根因、用户表达的偏好、敲定的固定流程。
@@ -83,11 +83,11 @@ pub const ENCODE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆编码器�
 type 字段取值指引：用户表达的偏好或稳定工作方式 → \"user\"；用户或流程给出的明确反馈结论 → \"feedback\"；其余（事件/决策/坑/约束）→ \"episodic\"；拿不准一律输出 \"episodic\"。
 没有值得记的内容时输出 []。";
 
-/// M96（T6，prospective memory）encode 增补段（brief 步骤 3 全文逐字）：
+/// prospective memory encode 增补段（brief 步骤 3 全文逐字）：
 /// 将来要做的事（约定/计划/待办）也值得记——会话中有明确将来的事时输出
 /// 该条并附 `trigger_at`（RFC3339 UTC 绝对时间，依据今日锚换算）；换算
 /// 不可靠时省略字段（只存记忆不挂提醒——**宁可漏提醒不可错日期**）。
-/// 独立常量（沿 M32/M35/M39 增补先例）：[`ENCODE_SYSTEM_PROMPT`] 本体
+/// 独立常量（沿增补先例）：[`ENCODE_SYSTEM_PROMPT`] 本体
 /// 一字不动（「增补段之后勿改动措辞」冻结契约保持）——拼接见
 /// [`prospective_system_prompt`]（覆盖 encode_prompt 时本段与今日锚恒在）。
 pub const ENCODE_PROSPECTIVE_ADDENDUM: &str = r#"将来要做的事（约定/计划/待办）也是值得记的记忆：若会话中有明确将来的事
@@ -95,7 +95,7 @@ pub const ENCODE_PROSPECTIVE_ADDENDUM: &str = r#"将来要做的事（约定/计
 绝对时间（依据上面的"今天是"锚换算）；相对时间无法可靠换算成绝对时间时
 省略 trigger_at 字段（只存记忆，不挂提醒——宁可漏提醒不可错日期）。"#;
 
-/// M96（T6）：今日锚行——`\n今天是 {YYYY-MM-DD}（周X）。`（X ∈ 中文周几
+/// 今日锚行——`\n今天是 {YYYY-MM-DD}（周X）。`（X ∈ 中文周几
 /// 「一二三四五六日」，周日 = 日）。日期/周几取入参 `now`（调用点传
 /// [`chrono::Utc::now`]，encode 轮首单值——轮内一致）；LLM 依据该锚把
 /// 「周五」类相对表述换算成 RFC3339 绝对时间（[`ENCODE_PROSPECTIVE_ADDENDUM`]
@@ -114,15 +114,15 @@ fn today_anchor(now: chrono::DateTime<chrono::Utc>) -> String {
     format!("\n今天是 {}（周{w}）。", now.format("%Y-%m-%d"))
 }
 
-/// M96（T6）：完整 encode system prompt = 基础段 + `\n` +
+/// 完整 encode system prompt = 基础段 + `\n` +
 /// [`ENCODE_PROSPECTIVE_ADDENDUM`] + [`today_anchor`]（末位）。基础段 =
-/// 生产常量 [`ENCODE_SYSTEM_PROMPT`] 或 encode_prompt 覆盖值（M91
-/// R-M91-13 选择点，trim 后）——**覆盖的只是基础段，锚/增补恒在**。
+/// 生产常量 [`ENCODE_SYSTEM_PROMPT`] 或 encode_prompt 覆盖值（
+/// 选择点，trim 后）——**覆盖的只是基础段，锚/增补恒在**。
 fn prospective_system_prompt(base: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     format!("{base}\n{ENCODE_PROSPECTIVE_ADDENDUM}{}", today_anchor(now))
 }
 
-/// pre-M18 的全局编码水位键（**遗留**，R-M18-4 迁移源）：M18 起活跃键为
+/// 旧全局编码水位键（**遗留**，迁移源）：活跃键为
 /// [`owner_watermark_key`] 的 `enc:o:<owner>`；本键仅在 default owner 新键
 /// 缺失时被读取迁移（沿用旧值并写新键），此后不再写入（留痕无害）。
 pub const WATERMARK_KEY: &str = "encode_watermark";
@@ -132,15 +132,15 @@ pub const WATERMARK_KEY: &str = "encode_watermark";
 /// 兼容（serve api 模块/session_summary.rs/login.rs 三处消费零改）。
 pub use crate::common::{DEFAULT_OWNER, truncate_chars};
 
-/// dream_state 表中的编码级行水位键（M18 起按 owner 命名空间，R-M18-4）：
+/// dream_state 表中的编码级行水位键（按 owner 命名空间）：
 /// `enc:o:<owner>` → 该 owner 已处理的最大 transcript 行 id（全局扫描的
 /// 本人游标；不变式：值 X ⟹ 无未处理的本人行 id ≤ X）。
 pub fn owner_watermark_key(owner: &str) -> String {
     format!("enc:o:{owner}")
 }
 
-/// dream_state 表中的编码级"最近已编码哈希"水位键（M14，spec §12.10-3；
-/// M18 起按 owner 命名空间，R-M18-4）：
+/// dream_state 表中的编码级"最近已编码哈希"水位键（spec §12.10-3；
+/// 按 owner 命名空间）：
 /// `enc:o:<owner>:t:<machine>:<session_id>` → 该 owner 该会话最近一次
 /// **成功编码**内容的 hash16（[`content_hash16`]）。同会话重捕获同内容
 /// （Unchanged）→ 同哈希 → 整条 NOOP（skipped_dup 同类计数）；parse_fail/
@@ -153,8 +153,8 @@ pub fn encode_session_key(owner: &str, machine: &str, session_id: &str) -> Strin
 /// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
 /// 跨编译版本稳定）。
 ///
-/// M31（spec §A4）起本体挪位 [`lingtai_types::pointer::content_hash16`]
-/// （serve/mcp 读端点共用，实现逐字不动；单测随迁 core 侧）——此处
+/// 本体挪位（spec §A4） [`lingtai_types::pointer::content_hash16`]
+/// （serve/mcp 读端点共用，实现逐字不动；单测随原语同迁）——此处
 /// re-export 保持 `lingtai_dream::encode::content_hash16` 路径兼容
 /// （本文件判重键与 dream 集成测试照旧引用，最小改动形态）。
 pub use lingtai_types::pointer::content_hash16;
@@ -162,17 +162,17 @@ pub use lingtai_types::pointer::content_hash16;
 /// 单条 transcript 送 LLM 前的 content 截断上限（chars，按字符边界）。
 const MAX_CONTENT_CHARS: usize = 24_000;
 
-/// parse-fail warn 携带的输出体前缀长度（chars，M37 T3 观测面补齐）：
-/// M35 v4 自举 10% parse fail 时 serve warn 无输出体，形态漂移细节无从
-/// 确证——先落前 200 chars 收集实证样本，R-M37-1 容错键名扩展递延到
+/// parse-fail warn 携带的输出体前缀长度（chars，观测面补齐）：
+/// 历史自举 10% parse fail 时 serve warn 无输出体，形态漂移细节无从
+/// 确证——先落前 200 chars 收集实证样本，容错键名扩展递延到
 /// 有样本后再定（盲改键名违反「先确认无坑再动」）。截断与主链 24k
 /// 同走 [`truncate_chars`]（char_indices 边界安全，不劈多字节）。
 const RAW_HEAD_CHARS: usize = 200;
 
 /// 编码级 LLM 调用的 max_tokens（提炼输出上限，非截断输入）。
-/// M35 修正 4096→16384：真实开发语料长段（24k chars 输入）的 memory
+/// 真实开发语料长段（24k chars 输入）的 memory
 /// 数组输出实测可达 ~9.4k chars（Qwen3.6 实验finish=length 截断→parse
-/// fail 55%，M35-T2 首跑实测）；16384 下 finish=stop 合法 JSON。模拟语料
+/// fail 55%，首跑实测）；16384 下 finish=stop 合法 JSON。模拟语料
 /// （LOCOMO 短段）从未触发此上限。
 const ENCODE_MAX_TOKENS: u32 = 16_384;
 
@@ -182,7 +182,7 @@ pub struct EncodeReport {
     pub transcripts_scanned: usize,
     pub memories_created: usize,
     pub skipped_parse_fail: usize,
-    /// parse-fail 单次重试触发数（M38，Task 2）：首次 parse Err 触发的
+    /// parse-fail 单次重试触发数（Task 2）：首次 parse Err 触发的
     /// complete+parse 重试计数——重试成功走正常入库路（不进任何 skipped
     /// 桶），仍败才计 `skipped_parse_fail`。证据链：v5 采集 6 条
     /// parse-fail 样本全部为 `[` 单字符极早停（temperature 0.2 概率性，
@@ -191,16 +191,16 @@ pub struct EncodeReport {
     pub parse_retried: usize,
     pub skipped_llm_error: usize,
     pub skipped_dup: usize,
-    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（transcript
+    /// 敏感信息脱敏命中数：LLM 输入侧（transcript
     /// content）+ 产出侧（memory title/body）两道网的总和；`redact = false`
-    /// 时恒 0（直通）。M43 起并入 on-write 横向对账的输入/产出侧命中
+    /// 时恒 0（直通）。并入 on-write 横向对账的输入/产出侧命中
     /// （[`crate::cross_check::cross_check`] 经 `redacted` 出参累计）。
     pub redacted: usize,
-    /// M96（T6，prospective memory）：item trigger_at 解析失败 fail-open
+    /// prospective memory：item trigger_at 解析失败 fail-open
     /// 丢弃数（字段丢弃、**行保留**——宁可漏提醒不可错日期；不静默计数
     /// ——报告/dream.encode 事件 payload/调度日志三面可见）。
     pub trigger_dropped: usize,
-    /// M43 on-write 横向对账计数（additive；`audit_on_write=false` 时恒 0
+    /// on-write 横向对账计数（additive；`audit_on_write=false` 时恒 0
     /// ——钩子整体短路零漂移）：裁决落定数（含 consistent/coexist/
     /// unverifiable/supersede/new_suspect——「对账过」口径与 audit 的
     /// checked 同族）。
@@ -215,7 +215,7 @@ pub struct EncodeReport {
 }
 
 /// LLM 单条输出的元素形状（title/tags/project/type 可缺省；wire 的
-/// "type" 键 M39 起反序列化并经 [`item_type`] 白名单映射——"user"/
+/// "type" 键起反序列化并经 [`item_type`] 白名单映射——"user"/
 /// "feedback" 放行直产，其余保守落 episodic）。
 #[derive(serde::Deserialize)]
 struct RawItem {
@@ -224,21 +224,21 @@ struct RawItem {
     body: String,
     #[serde(default)]
     tags: Vec<String>,
-    /// M32（spec §A1-2）：LLM 从 transcript 判断的当前项目名（slug）；
+    /// （spec §A1-2）：LLM 从 transcript 判断的当前项目名（slug）；
     /// 合法性防呆见 [`valid_project`]（不合法按空处理，不落子 scope）。
     /// **Option 形**（T1 评审 Minor-3）：LLM 显式回 `"project": null` 时
     /// String 反序列化失败会拖垮整个 JSON 数组 → parse_fail + 水位推进 =
     /// 该 transcript 编码永久丢失；Option 化把 null 容忍为缺省。
     #[serde(default)]
     project: Option<String>,
-    /// M39（纯 AI 流水线 T3 入口）：LLM 自报的记忆类型，白名单映射见
+    /// （纯 AI 流水线入口）：LLM 自报的记忆类型，白名单映射见
     /// [`item_type`]——"user"/"feedback" 放行；"semantic"/"procedural" 不
     /// 开放（升格/流程归纳是 upgrade/人工面语义，encode 直产会绕过升格
     /// 治理）；非法/缺失/null 保守落 episodic。Option 形同 project：显式
     /// null 容忍为缺省。
     #[serde(default, rename = "type")]
     type_: Option<String>,
-    /// M96（T6，prospective memory）：LLM 自报的将来事项触发时刻（RFC3339
+    /// prospective memory：LLM 自报的将来事项触发时刻（RFC3339
     /// 绝对串）。**原样透传**——「解析后校验」分层（brief 步骤 3）：归一
     /// 与 fail-open 在 encode_owner 消费面的 [`normalize_or_drop_trigger_at`]
     /// （非法字段丢弃、行保留 + trigger_dropped 计数）。Option 形同
@@ -247,7 +247,7 @@ struct RawItem {
     trigger_at: Option<String>,
 }
 
-/// M32（spec §A1-2）子 scope 项目段合法性：trim 后非空、不含 `:`
+/// （spec §A1-2）子 scope 项目段合法性：trim 后非空、不含 `:`
 /// （不伪造第四段——scope 分段以 `:` 为界）、长度 ≤ 64 chars（slug 短
 /// 标识符；防 LLM 长篇输出膨胀 scope）。不合法按空处理（落 base scope，
 /// 不报错——prompt 已指引省略字段，此处对 LLM 输出防呆）。
@@ -260,12 +260,12 @@ fn valid_project(project: &str) -> Option<&str> {
     }
 }
 
-/// M39（纯 AI 流水线 T3 入口）：wire `type` 键 → 入库 [`MemoryType`] 的
+/// （纯 AI 流水线入口）：wire `type` 键 → 入库 [`MemoryType`] 的
 /// 白名单映射：`"user"`（用户表达的偏好/稳定工作方式）→ User、
 /// `"feedback"`（用户或流程给出的明确反馈结论）→ Feedback；**其余一切**
 /// ——显式 `"episodic"`（照落原位）、`"semantic"`/`"procedural"`（不开放：
 /// 升格/流程归纳是 upgrade/人工面语义，encode 直产会绕过升格治理）、
-/// 大小写/空白不匹配、乱串、缺失——保守落 Episodic（零漂移：pre-M39
+/// 大小写/空白不匹配、乱串、缺失——保守落 Episodic（零漂移：type 自报前
 /// 行为不变）。精确匹配不 trim：宽容面只放宽到白名单两值，不放宽匹配
 /// 规则（`" user"` 落 episodic 是保守方向）。
 fn item_type(raw: Option<&str>) -> MemoryType {
@@ -276,7 +276,7 @@ fn item_type(raw: Option<&str>) -> MemoryType {
     }
 }
 
-/// （M96 T6，brief 步骤 3「解析后校验」）NewMemory.trigger_at 的 encode
+/// （brief 步骤 3「解析后校验」）NewMemory.trigger_at 的 encode
 /// 消费面钩子：经**归一单点** [`normalize_trigger_at`]（REST/MCP/dream
 /// 写入面同一单点——不绕）——
 /// - `Some(raw)` 合法（RFC3339，含偏移形态）→ 原位替换为 UTC Z 纳秒
@@ -302,23 +302,23 @@ fn normalize_or_drop_trigger_at(m: &mut NewMemory) -> bool {
     }
 }
 
-/// 单轮编码（M18 起逐 owner，R-M18-3）：owners 集 = transcripts DISTINCT
+/// 单轮编码（逐 owner）：owners 集 = transcripts DISTINCT
 /// owner（确定性排序）→ 逐 owner 扫一批 → 过滤本人行 → LLM 提炼 →
 /// 幂等判重入库 → 推进本人水位。返回**聚合报告**（各 owner 计数之和，
 /// 调度层口径不变）；事件按 owner 各落一条（payload 带 owner）。返回
 /// `Err` 仅当整轮不可达（连接错误）或底账读写失败——水位不动。
-/// `default_user`（T3 评审 Important 1 / R-M18-2）：owner=="default"（未鉴权
+/// `default_user`（归属评审 Important 1）：owner=="default"（未鉴权
 /// / 单 token 部署）行的 episodic 落 `personal:<default_user>`（改前行为
 /// 保持，[`scope_of_owner`]）；具名 owner 落 `personal:<owner>` 不受影响。
-/// `redact`（M11，R-M11-1）：true = LLM 输入侧（content，**先脱敏后截断**
+/// `redact`：true = LLM 输入侧（content，**先脱敏后截断**
 /// ——preflight A1：脱敏标记不吃 24k 窗口预算）与产出侧（memory title/body）
 /// 双重过滤，命中计入报告；false = 直通。
-/// `audit_on_write`（M43，R-M43-3）：true = 每条新记忆入库后同轮横向
+/// `audit_on_write`：true = 每条新记忆入库后同轮横向
 /// 对账（[`crate::cross_check::cross_check`]——同 scope 近邻矛盾发现）；
 /// false = 钩子整体短路，encode 路径逐字节零漂移。
-/// `chat_audit`（M82，R-M82-3）：audit_on_write 钩子的独立 LLM 客户端位
+/// `chat_audit`：audit_on_write 钩子的独立 LLM 客户端位
 /// （小模型路由）——cross_check 裁决打此客户端；`chat` 仍只管总结主路。
-/// `encode_prompt`（M91，R-M91-13 配套）：encode 级 system prompt 覆盖——
+/// `encode_prompt`（选择点配套）：encode 级 system prompt 覆盖——
 /// **None / 空白串 = 现行生产常量 [`ENCODE_SYSTEM_PROMPT`] 逐字零漂移**
 /// （缺省铁则）；配置值 trim 后生效。消费动机是消融跑数 D/H 臂的域适配
 /// prompt（生产 prompt 是编码 Agent 会话口径，对 LoCoMo 等日常生活语料
@@ -327,10 +327,10 @@ fn normalize_or_drop_trigger_at(m: &mut NewMemory) -> bool {
 /// 键。输出 JSON 数组契约（title/body/tags/project/type/trigger_at）不随
 /// prompt 覆盖变化——parse 层（[`parse_items`]）不动，配了不兼容契约的
 /// prompt 自负 parse_fail 计数（水位照推的既有失败分类）。
-/// M96（T6）：选定基础段后恒拼接 [`ENCODE_PROSPECTIVE_ADDENDUM`] + 今日
+/// 选定基础段后恒拼接 [`ENCODE_PROSPECTIVE_ADDENDUM`] + 今日
 /// 锚（[`prospective_system_prompt`]）——覆盖 encode_prompt 时锚/增补
 /// 同样在场（覆盖的只是基础段）。
-#[allow(clippy::too_many_arguments)] // M91 起第 8 参（encode_prompt）——沿 encode_owner 位置参数先例
+#[allow(clippy::too_many_arguments)] // 第 8 参（encode_prompt）——沿 encode_owner 位置参数先例
 pub async fn encode_pass(
     lt: Arc<Lingtai>,
     chat: &ChatClient,
@@ -341,9 +341,9 @@ pub async fn encode_pass(
     audit_on_write: bool,
     encode_prompt: Option<&str>,
 ) -> anyhow::Result<EncodeReport> {
-    // R-M91-13：prompt 选择点——None/空白 → 生产常量（零漂移锚）；
+    // prompt 选择点——None/空白 → 生产常量（零漂移锚）；
     // 配置值 trim 后生效（toml 多行串首尾空白不侵入可比性）。
-    // M96（T6）：选定基础段后恒拼接 prospective 增补段 + 动态今日锚
+    // 选定基础段后恒拼接 prospective 增补段 + 动态今日锚
     // （[`prospective_system_prompt`]）——覆盖 encode_prompt 时锚/增补
     // 同样在场（覆盖的只是基础段；LLM 把「周五」类相对表述换算成
     // RFC3339 绝对时间需要「今天是」参照）。锚取轮首单值（轮内一致）。
@@ -352,7 +352,7 @@ pub async fn encode_pass(
         .filter(|p| !p.is_empty())
         .unwrap_or(ENCODE_SYSTEM_PROMPT);
     let system_prompt = prospective_system_prompt(base_prompt, chrono::Utc::now());
-    // R-M18-3：逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
+    // 逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
     // owner。空 owner 行防御（NewTranscript 无校验面，DB 直写/上游缺陷
     // 可能落空串行）：空串派生 scope `personal:` 过不了 NewMemory 校验，
     // 会毒化整轮（lt.add 恒 Err）——剔除；剔除后无有效 owner 单次 warn
@@ -369,7 +369,7 @@ pub async fn encode_pass(
         return Ok(EncodeReport::default());
     }
     let limit = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
-    // 异步嵌入任务的 spawn 句柄（M2-9 R-M2-7：每条 add 后 spawn 嵌入，
+    // 异步嵌入任务的 spawn 句柄（每条 add 后 spawn 嵌入，
     // 批处理不串行等嵌入；显式 Handle spawn 与本函数解耦）
     let rt = tokio::runtime::Handle::current();
 
@@ -419,17 +419,17 @@ fn warn_no_owners_once() {
 }
 
 /// 单 owner 一轮编码（[`encode_pass`] 的逐 owner 内核）：本人水位读取
-/// （含 default 的旧键迁移，R-M18-4）→ 全局扫描一批 → **按 owner 过滤
+/// （含 default 的旧键迁移）→ 全局扫描一批 → **按 owner 过滤
 /// 本人行**（跨 owner 行不处理）→ 逐条 LLM 提炼 → 幂等判重入库 →
 /// 推进本人水位 + 落本人事件。
 ///
-/// 水位推进（R-M18-3 铁则）：本人水位只推进**本人已处理的最大行 id**——
+/// 水位推进（铁则）：本人水位只推进**本人已处理的最大行 id**——
 /// 混窗内更高的跨 owner 行不得推高本人水位。唯一例外见函数尾：本窗
 /// **零本人行**时游标推进到窗尾（窗内无本人行 → 不跳过任何本人行，
 /// 不变式保持；不推进则本人新行会被高频 owner 的行墙挡在窗外——batch
 /// 窗被他人行占满时本人行永远不落窗内，语义性饿死）。纯游标推进：
 /// 不落事件、不计报告（稳态安静）。
-#[allow(clippy::too_many_arguments)] // M43 起第 8 参（audit_on_write）、M82 起第 9 参（chat_audit）、M91 起第 10 参（system_prompt）——参数面沿既有位置风格
+#[allow(clippy::too_many_arguments)] // 第 8/9/10 参（audit_on_write/chat_audit/system_prompt）——参数面沿既有位置风格
 async fn encode_owner(
     lt: &Arc<Lingtai>,
     chat: &ChatClient,
@@ -444,7 +444,7 @@ async fn encode_owner(
 ) -> anyhow::Result<EncodeReport> {
     let mut report = EncodeReport::default();
     let wm_key = owner_watermark_key(owner);
-    // 行水位读取 + default 迁移（R-M18-4）：新键缺而旧全局键在 → 沿用
+    // 行水位读取 + default 迁移：新键缺而旧全局键在 → 沿用
     // 旧值并写新键（旧键不动，留痕无害）；其他 owner 无水位从头扫
     let mut wm = lt.store.get_dream_state(&wm_key).await?;
     if wm.is_none() && owner == DEFAULT_OWNER {
@@ -453,17 +453,17 @@ async fn encode_owner(
             wm = Some(old);
         }
     }
-    // 全局扫描（M3-1 起 store 经 async trait，阻塞池在实现内部）
+    // 全局扫描（store 经 async trait，阻塞池在实现内部）
     let transcripts = lt
         .store
         .unprocessed_transcripts(wm.as_deref(), limit, false)
         .await?;
-    // R-M18-3：全局扫描跨 owner——只取本人行；跨 owner 行不处理，其行 id
+    // 全局扫描跨 owner——只取本人行；跨 owner 行不处理，其行 id
     // 也不得推高本人水位（推进规则见函数尾）
     let own: Vec<&TranscriptRecord> = transcripts.iter().filter(|t| t.owner == owner).collect();
     report.transcripts_scanned = own.len();
 
-    // 归属（M18 核心修复 + T3 评审 Important 1）：具名 owner 落本人库；
+    // 归属（核心修复 + 归属评审 Important 1）：具名 owner 落本人库；
     // owner=="default"（未鉴权/单 token 部署）落配置的 personal:<default_user>
     // （改前行为保持，见 [`scope_of_owner`]）
     let scope = scope_of_owner(owner, default_user);
@@ -476,9 +476,9 @@ async fn encode_owner(
         let source = transcript_source(t);
         let enc_key = encode_session_key(owner, &t.machine, &t.session_id);
         // 会话哈希水位读取（原 default 旧全局键迁移读已于 2026-12-02 迁移
-        // 截断后移除——旧库被最低版本拒绝门拦截，pre-M18 键不可达）
+        // 截断后移除——旧库被最低版本拒绝门拦截，旧键不可达）
         let enc_val = lt.store.get_dream_state(&enc_key).await?;
-        // 同哈希水位跳过（M14，spec §12.10-3）：该会话最近已编码内容与
+        // 同哈希水位跳过（spec §12.10-3）：该会话最近已编码内容与
         // 当前逐字节相同（重捕获 Unchanged 等，行 id 已换）→ 整条 NOOP
         if enc_val.as_deref() == Some(hash.as_str()) {
             tracing::debug!(transcript_id = %t.id, owner, "dream encode: same content hash; skip");
@@ -486,10 +486,10 @@ async fn encode_owner(
             last_processed = Some(t.id.as_str());
             continue;
         }
-        // 幂等判重（R-M2-3，双保险）：该 content 寻址 source 已产出过记忆
+        // 幂等判重（双保险）：该 content 寻址 source 已产出过记忆
         // → 跳过并推进；命中时回补哈希水位（水位缺失/被清而记忆在场的
-        // 存量收敛路径）。命中过滤到**本人 scope 子树**（M18 终审 Minor 1；
-        // M32 spec §A1-2 扩段）：同 (machine, session) 两 owner 字节相同
+        // 存量收敛路径）。命中过滤到**本人 scope 子树**（判重范围裁定；
+        // spec §A1-2 扩段）：同 (machine, session) 两 owner 字节相同
         // 内容时 source 逐字节相同，无 scope 过滤会令第二 owner 误
         // `skipped_dup` 拿不到记忆——判重与落库同映射（[`scope_of_owner`]）；
         // project 打标后本人产物可能落 `base:<project>` 三段子 scope，仅比
@@ -511,7 +511,7 @@ async fn encode_owner(
             continue;
         }
 
-        // 输入侧脱敏（M11）：先 redact 后截断（A1 裁定——脱敏标记不吃
+        // 输入侧脱敏：先 redact 后截断（A1 裁定——脱敏标记不吃
         // 24k 窗口预算：先截断后脱敏会让替换标记占窗、可见内容失真）
         let (content_red, n_red) = if redact {
             redact_text(&t.content)
@@ -520,7 +520,7 @@ async fn encode_owner(
         };
         report.redacted += n_red;
         let content = truncate_chars(&content_red, MAX_CONTENT_CHARS);
-        // R-M91-13：system prompt 经选择点注入（缺省=生产常量逐字）
+        // system prompt 经选择点注入（缺省=生产常量逐字）
         let raw = match chat
             .complete(system_prompt, content, ENCODE_MAX_TOKENS)
             .await
@@ -543,7 +543,7 @@ async fn encode_owner(
             }
         };
 
-        // M38（Task 2）：parse-fail 单次重试。首次 parse Err → 同输入重试
+        // parse-fail 单次重试。首次 parse Err → 同输入重试
         // 一次 complete+parse（v5 采集实证：6 条 parse-fail 样本全部为
         // `[` 单字符极早停——temperature 0.2 概率性而非输入确定性，
         // 12609 字符 fail 段重放 3/3 成功；容错键名扩展判负——无样本
@@ -555,7 +555,7 @@ async fn encode_owner(
             Ok(items) => items,
             Err(first) => {
                 report.parse_retried += 1;
-                // M37 T3 观测面：warn 字段结构不动，只加 attempt 区分首次/
+                // warn 字段结构不动，只加 attempt 区分首次/
                 // 重试（首次失败即记——重试救回的条目也留观测痕）
                 tracing::warn!(transcript_id = %t.id, owner, error = %first, attempt = 1,
                     raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
@@ -588,7 +588,7 @@ async fn encode_owner(
                 match parse_items(&raw, &scope, &source, valid_project(&t.project)) {
                     Ok(items) => items,
                     Err(e) => {
-                        // R-M37-2 脱敏面：raw_head 是脱敏链下游的观测——
+                        // raw_head 是脱敏链下游的观测——
                         // encode 输入 transcript 已过 serve redact（缺省
                         // true），此处落的是脱敏后文本；redact=false 部署的
                         // 日志暴露属部署方裁定。前 200 chars 与主链 24k 同走
@@ -604,18 +604,18 @@ async fn encode_owner(
                 }
             }
         };
-        // 正常入库路（M38 起首过成功与重试成功共用；空数组合法成功同途）
+        // 正常入库路（首过成功与重试成功共用；空数组合法成功同途）
         {
             let created = items.len();
             for mut m in items {
-                // M96（T6，prospective memory）trigger_at fail-open：LLM 附带
+                // prospective memory trigger_at fail-open：LLM 附带
                 // 的触发时刻经归一单点校验——非法（非 RFC3339）字段丢弃、
                 // **行保留**（宁可漏提醒不可错日期），计数不静默；合法值
                 // 归一为 UTC Z 纳秒定长串（Lingtai::add 的二次归一幂等）。
                 if normalize_or_drop_trigger_at(&mut m) {
                     report.trigger_dropped += 1;
                 }
-                // 产出侧脱敏（M11 双重过滤第二道网）：LLM 回显/补全的
+                // 产出侧脱敏（双重过滤第二道网）：LLM 回显/补全的
                 // 凭据（截断边界半截 token 等）入库前再过一遍——
                 // title 与 body 两道（B 批①：标题同样可能回显凭据）
                 if redact {
@@ -629,7 +629,7 @@ async fn encode_owner(
                     }
                 }
                 let mem = lt.add(m).await?;
-                // M30（spec §B1）：自动批准审计事件——每条新记忆逐条照落
+                // 自动批准审计事件（spec §B1）——每条新记忆逐条照落
                 // memories.approved（actor=dream，payload 带 pipeline/
                 // reason `auto:` 前缀，additive 区分人工批准）。事件失败
                 // 不阻断 encode 主链：warn 即可（沿 dream 容错惯例，与
@@ -649,7 +649,7 @@ async fn encode_owner(
                     tracing::warn!(memory_id = %mem.id, error = %e,
                         "dream encode: append memories.approved failed; encode continues");
                 }
-                // R-M2-7：spawn 后台嵌入（fire-and-forget）——
+                // spawn 后台嵌入（fire-and-forget）——
                 // embedder 未配置时空转；失败仅 warn，缺行由
                 // `lingtai embed` backfill 补齐
                 let lt_e = Arc::clone(lt);
@@ -663,7 +663,7 @@ async fn encode_owner(
                 tracing::debug!(memory_id = %mem.id, transcript_id = %t.id, owner,
                     mem_type = mem.type_.as_str(),
                     "dream encode: memory created");
-                // M43（spec 薄弱点②）：on-write 横向对账——每条新记忆
+                // （spec 薄弱点②）：on-write 横向对账——每条新记忆
                 // 入库后对照同 scope 既有记忆找矛盾（近邻检索 + 智能门 +
                 // LLM 裁决 + supersede/new_suspect 动作，见
                 // [`crate::cross_check`]）。`audit_on_write=false` 整体短路
@@ -708,7 +708,7 @@ async fn encode_owner(
 
     if report.transcripts_scanned > 0 {
         if let Some(id) = last_processed {
-            // R-M18-3 铁则：只推进本人已处理的最大行 id
+            // 只推进本人已处理的最大行 id
             lt.store.set_dream_state(&wm_key, id).await?;
         }
         let payload = serde_json::json!({
@@ -720,9 +720,9 @@ async fn encode_owner(
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_dup": report.skipped_dup,
             "redacted": report.redacted,
-            // M96 T6：trigger_at fail-open 丢弃计数（additive）
+            // trigger_at fail-open 丢弃计数（additive）
             "trigger_dropped": report.trigger_dropped,
-            // M43 on-write 横向对账计数（additive；关态恒 0）
+            // on-write 横向对账计数（additive；关态恒 0）
             "on_write_checked": report.on_write_checked,
             "on_write_superseded": report.on_write_superseded,
             "on_write_flagged": report.on_write_flagged,
@@ -742,10 +742,10 @@ async fn encode_owner(
     Ok(report)
 }
 
-/// transcript 的记忆来源标识（M14 内容寻址，spec §12.10-3）：
+/// transcript 的记忆来源标识（内容寻址，spec §12.10-3）：
 /// `lt:t:<machine>:<session_id>:<hash16>`（hash16 = content 的
 /// [`content_hash16`]）——判重键不再含行 id（重捕获换 id 跨不过判重的
-/// 缺口由此收口）。M14 前旧格式存量产物的软失效迁移读已随 2026-12-02
+/// 缺口由此收口）。旧格式存量产物的软失效迁移读已随 2026-12-02
 /// 迁移截断移除（旧库被拒绝门拦截不可达）。
 fn transcript_source(t: &TranscriptRecord) -> String {
     format!(
@@ -763,35 +763,35 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// JSON 数组反序列化，逐条构造 `NewMemory` 并校验（body 空/越界等构造
 /// 失败按整条解析失败计）。空数组（"没有值得记的内容"）返回空列表。
 ///
-/// M32（spec §A1-2）子 scope 约定：条目带合法 `project`（[`valid_project`]）
+/// （spec §A1-2）子 scope 约定：条目带合法 `project`（[`valid_project`]）
 /// → 落库 scope = `format!("{base}:{project}")`（三段
 /// `personal:<owner>:<project>`，base 为 [`scope_of_owner`] 产物）；
 /// 无/非法 project → base 两段零漂移（`NewMemory::validate` 的
-/// split_once 校验天然放行三段，R-M32-4）。
+/// split_once 校验天然放行三段）。
 ///
-/// M35（T2 评审第二刀）双形态容错：除裸数组（契约形态）外接受顶层
+/// 双形态容错：除裸数组（契约形态）外接受顶层
 /// `{"project"?: string, "data": [...]}` 包裹对象——Qwen3.6 实测漂移
-/// 形态（M32 project 指引诱发模型把 project 提到顶层包裹，v3 重放 55%
+/// 形态（project 指引诱发模型把 project 提到顶层包裹，v3 重放 55%
 /// parse_fail 的根因）。unwrap `data` 为数组体；顶层 `project` 仅当合法
 /// slug 时作为**缺省**应用到未自带（合法）project 的元素——元素级优先。
 /// 无 `data` 键 / `data` 非数组的对象**仍报错**（静默吞错形态会连真正的
 /// 坏输出一起吞成空列表——parse_fail 的可观测性是水位推进语义的前提）。
 ///
-/// M39（纯 AI 流水线 T3 入口）：元素 `type` 键经 [`item_type`] 白名单
-/// 映射——user/feedback 直产对应型（status 沿用 M30 Active，R-M39-4），
-/// 非法/缺失保守落 episodic（pre-M39 行为零漂移）。
+/// （纯 AI 流水线入口）：元素 `type` 键经 [`item_type`] 白名单
+/// 映射——user/feedback 直产对应型（status 沿用自动批准的 Active），
+/// 非法/缺失保守落 episodic（type 自报前行为零漂移）。
 ///
-/// M44（spec Part E②，R-M44-E2）目录名 fallback ②：`dir_project`（调用点
+/// （spec Part E②）目录名 fallback ②：`dir_project`（调用点
 /// 传 transcript 行 project 列——hooks 上报的目录名 `basename $PWD`，经
 /// [`valid_project`] 防呆，非法按 None 处理）作为第三档缺省插入项目
 /// 缺省链：元素级 → 顶层包裹 → **dir_project** → base 两段。LLM 判断
 /// 不出项目（prompt 指引省略不虚构）而目录名在场时，条目仍落三段子
 /// scope；dir_project 缺省/非法 → base 两段零漂移——空/非法 project 列
-/// 的 transcript 行为与 pre-M44 逐字节一致（缺省铁则）。系统 prompt
+/// 的 transcript 行为与泛化前逐字节一致（缺省铁则）。系统 prompt
 /// （[`ENCODE_SYSTEM_PROMPT`]）冻结不动：目录名不进 prompt，parse 层
 /// 消费（不改 LLM 契约）。
 ///
-/// M96（T6，prospective memory）：元素 `trigger_at`（RFC3339 绝对串，
+/// prospective memory：元素 `trigger_at`（RFC3339 绝对串，
 /// [`ENCODE_PROSPECTIVE_ADDENDUM`] 指引）原样透传进 NewMemory——
 /// 「解析后校验」分层（brief 步骤 3）：归一与 fail-open（非法字段丢弃、
 /// 行保留、计数）在 encode_owner 消费面（[`normalize_or_drop_trigger_at`]）。
@@ -831,11 +831,11 @@ fn parse_items(
             .title
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        // M32: 项目打标（spec §A1-2）——合法 project 拼 base 成三段子 scope
+        // 项目打标（spec §A1-2）——合法 project 拼 base 成三段子 scope
         // （null/缺省/非法同落 base 两段：Option 化后 null 容忍为缺省）；
-        // M35 包裹缺省：元素级合法 project 优先，退顶层包裹合法 project，
+        // 元素级合法 project 优先，退顶层包裹合法 project，
         // 再退 base（元素级非法不可用时不丢信息——用得上就用顶层缺省）；
-        // M44②（spec Part E②，R-M44-E2）目录名第三档：两档 LLM 打标均
+        // ②（spec Part E②）目录名第三档：两档 LLM 打标均
         // 缺时退 dir_project（transcript 行 project 列）。调用点虽已过
         // valid_project，直调面（测试/工具）可能传未防呆值——此处再过
         // 一道同款防呆（幂等），非法按 None 落 base 不伪造段
@@ -850,19 +850,19 @@ fn parse_items(
             None => scope.to_string(),
         };
         let m = NewMemory {
-            // M39: LLM 自报 type 白名单映射（user/feedback 放行，其余
-            // 保守 episodic）——pre-M39 恒 Episodic
+            // LLM 自报 type 白名单映射（user/feedback 放行，其余
+            // 保守 episodic）——type 自报前恒 Episodic
             type_: item_type(it.type_.as_deref()),
             scope: item_scope,
             title,
             body: it.body.trim().to_string(),
             confidence: 0.5,
-            // M30: 政策——encode 产出直接 active（spec §B1），不再落 pending 人审
+            // 政策——encode 产出直接 active（spec §B1），不再落 pending 人审
             status: MemoryStatus::Active,
             tags: it.tags,
             sources: vec![source.to_string()],
             expires_at: None,
-            // M96（T6）：wire 值原样透传——「解析后校验」分层（归一与
+            // wire 值原样透传——「解析后校验」分层（归一与
             // fail-open 在 encode_owner 消费面，见 [`normalize_or_drop_trigger_at`]）
             trigger_at: it.trigger_at,
             fired_at: None,

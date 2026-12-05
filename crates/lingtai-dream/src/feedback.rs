@@ -1,9 +1,9 @@
 //! 反馈隔离级（feedback quarantine，消费端检索反馈闭环）。
 //!
 //! 业界对照（UGC 审核 auto-quarantine / 防围剿 / 时效滞回三原则）在
-//! 灵台的落地：`memory.feedback`（M52）负反馈信号此前止于观测
+//! 灵台的落地：`memory.feedback`负反馈信号此前止于观测
 //! （summary/stats/webhook），本 pass 把达阈条目接进 **conflicts 人审
-//! 队列**（M86 现成裁决面：UI/webhook/resolve 零新建）——检索即隐、
+//! 队列**（现成裁决面：UI/webhook/resolve 零新建）——检索即隐、
 //! 人工 dismiss 即恢复。
 //!
 //! - **判据**：窗口（`window_days`）内同一 memory 的 rejected 信号，按
@@ -36,7 +36,7 @@ pub const FEEDBACK_CURSOR_KEY: &str = "feedback_cursor";
 /// 隔离落款前缀（decay candidate 同模式）：`feedback quarantine: `——
 /// 人工可 grep 的幂等落款。
 const FEEDBACK_REASON_PREFIX: &str = "feedback quarantine: ";
-/// 每轮消费钳制（R-M8-4 分批推进同款）：事件再多每轮也只消化一批。
+/// 每轮消费钳制（分批推进同款）：事件再多每轮也只消化一批。
 const FEEDBACK_BATCH: u32 = 1000;
 
 /// 反馈隔离级配置（`[dream.feedback]` 子段，整段可缺省）。
@@ -51,7 +51,7 @@ pub struct FeedbackCfg {
     /// 信号新鲜度窗（天）：窗口外的 rejected 不计（防陈年信号翻案）。
     /// 缺省 7。
     pub window_days: u64,
-    /// owner=="default" 的归属映射（M18 同键同源，audit 反解同款）。
+    /// owner=="default" 的归属映射（同键同源，audit 反解同款）。
     pub default_user: String,
 }
 
