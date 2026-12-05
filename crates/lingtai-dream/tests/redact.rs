@@ -588,7 +588,7 @@ async fn merge_redacts_near_miss_reason_in_event() {
     assert!(rep.redacted >= 1, "reason 命中计入报告：{rep:?}");
     let payloads = lt
         .store
-        .latest_event_payloads(&["dream.merge".to_string()])
+        .latest_event_payloads(&[lingtai_dream::EVENT_DREAM_MERGE.to_string()])
         .await
         .unwrap();
     let payload = payloads[0].1.as_ref().expect("dream.merge 事件在场");

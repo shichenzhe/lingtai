@@ -7,21 +7,21 @@ use lingtai_mcp::RestBackend;
 
 use super::SCOPES;
 
-/// warmup 边集采样数（M28 --warmup-secs）：ids 均匀取样。
+/// warmup 边集采样数（--warmup-secs）：ids 均匀取样。
 const WARMUP_SAMPLES: usize = 8;
 
 /// warmup 轮询间隔秒数。
 const WARMUP_INTERVAL_SECS: u64 = 5;
 
-/// warmup 收敛判据 = 读数连续两个间隔不变（M28 brief 测③语义：首次
+/// warmup 收敛判据 = 读数连续两个间隔不变（brief 测③语义：首次
 /// 读数与其后一次复查相等不算收敛——防播种刚结束的伪稳定；「两轮
 /// 不变」按两个间隔的持平解，边数变更即重置计数）。
 const WARMUP_STABLE_INTERVALS: u32 = 2;
 
 /// 单轮 warmup 读数：ids 均匀 [`WARMUP_SAMPLES`] 样本，逐个
-/// `GET /api/graph?seed=<id>&hops=1&scope=<槽位>`（M23 端点；scope 与样本
+/// `GET /api/graph?seed=<id>&hops=1&scope=<槽位>`（graph 端点；scope 与样本
 /// 播种槽位对齐——播种 scope = `SCOPES[idx % 4]`，缺省无参查询会回退
-/// `personal:default` 而四槽语料恒空读数，M28 T2 修复；无鉴权态 Reader 门
+/// `personal:default` 而四槽语料恒空读数；无鉴权态 Reader 门
 /// 恒放行，team 槽样本可读）。RestBackend 无 graph 面，fetch_vectors 同款
 /// 直连形态——MCP crate 零触碰。
 pub(super) async fn graph_edge_total(backend: &RestBackend, ids: &[String]) -> Result<u64> {
@@ -61,7 +61,7 @@ pub(super) fn warmup_summary_line(edges: u64, waited: u64, converged: bool) -> S
     )
 }
 
-/// 边集收敛等待（M28 --warmup-secs）：播种/复用完成后、首查询前轮询
+/// 边集收敛等待（--warmup-secs）：播种/复用完成后、首查询前轮询
 /// [`graph_edge_total`]；[`WARMUP_INTERVAL_SECS`] 间隔，读数连续
 /// [`WARMUP_STABLE_INTERVALS`] 个间隔不变 = converged，budget 秒上限到
 /// = timeout——两态都继续评测（等待是收敛性优化不是正确性前提）。
@@ -100,8 +100,8 @@ pub(super) async fn warmup_converge(
     }
 }
 
-/// `GET /api/dream/runs` 的 dream.encode 段扫描**累计**数（M91 T8，
-/// R-M91-5 小样本实测发现后的判据换轨）：对全部 run 的 `dream.encode`
+/// `GET /api/dream/runs` 的 dream.encode 段扫描**累计**数
+/// 判据（小样本实测后换轨）：对全部 run 的 `dream.encode`
 /// pass 求和 `payload.transcripts_scanned`——事件只在轮末落盘且零扫轮
 /// 不落（encode.rs 的 `transcripts_scanned>0` 门），累计值在轮在飞期间
 /// 恒小于真实进度 ⇒ 天然不伪收敛（旧 /api/stats 读数是**最近一轮**的
@@ -132,7 +132,7 @@ async fn dream_encode_scanned_cumulative(backend: &RestBackend) -> Option<u64> {
     )
 }
 
-/// pipeline 臂 encode 收敛等待（M91 T8 判据：**累计目标制**）——轮询
+/// pipeline 臂 encode 收敛等待（判据：**累计目标制**）——轮询
 /// [`dream_encode_scanned_cumulative`] 至累计 ≥ `target_segments`（=
 /// 管线播种段数；每段恰扫一次〔dup 跳过也计 scanned〕，事件轮末落盘 ⇒
 /// 目标可达且轮在飞时不伪收敛）；`budget_secs` 越界 → timeout 返回 Ok

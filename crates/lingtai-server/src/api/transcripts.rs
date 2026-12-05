@@ -17,9 +17,9 @@ use crate::auth::AuthContext;
 
 use super::{error_response, guard_of, system_write_denied};
 
-// ---- M53（spec §13）：GET /api/transcripts 底账列表/检索端点 ----
+// ---- （spec §13）GET /api/transcripts 底账列表/检索端点 ----
 
-/// `GET /api/transcripts` 查询参数（M53，spec §13）：等值过滤×4 +
+/// `GET /api/transcripts` 查询参数（spec §13）：等值过滤×4 +
 /// `q` 子串 + `since`/`until` 时间闭区间 + `limit`/`offset` 分页。
 #[derive(Deserialize)]
 pub(super) struct TranscriptListQuery {
@@ -41,15 +41,15 @@ pub(super) struct TranscriptListQuery {
     limit: Option<u32>,
     #[serde(default)]
     offset: Option<u32>,
-    /// M83（R-M83-7）：tombstone 行默认缺席；`true` 显式可见（治理巡检
+    /// tombstone 行默认缺席；`true` 显式可见（治理巡检
     /// 面——purged_at 时刻随摘要投影返回）。
     #[serde(default)]
     include_purged: bool,
 }
 
-/// `GET /api/transcripts`（M53，spec §13）：底账列表/检索——`q` 缺省纯
+/// `GET /api/transcripts`（spec §13）：底账列表/检索——`q` 缺省纯
 /// 过滤列表，`q` 在场 content 子串包含（通配符按字面）。**普通用户
-/// owner 硬门**：服务端强制 `owner=本人`（入参无视——沿 M18「租户不可
+/// owner 硬门**：服务端强制 `owner=本人`（入参无视——「租户不可
 /// 客户端声明」；判定分支与 [`list_memories`] 的行级可见谓词同源：
 /// [`ScopeGuard::scope_view`] 为 `Some` 即普通用户，`None` 即超管/无
 /// 鉴权）；超管/无鉴权 `owner` 入参可用（缺省全量）。摘要投影（excerpt
@@ -89,13 +89,13 @@ pub(super) async fn list_transcripts(
                 .into_response();
         }
     }
-    // M13 同款：since/until 时间闭区间（作用 at，RFC3339 带时区）——
+    // since/until 时间闭区间（作用 at，RFC3339 带时区）——
     // 非法/无时区 → Invalid → 400；None/None 折叠 None（无谓词零漂移）
     let range = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
-    // owner 硬门（M53）：普通用户 = 有身份且非超管（scope_view() Some
+    // owner 硬门：普通用户 = 有身份且非超管（scope_view() Some
     // 分支——与 list_memories 行级可见谓词同一判定源）→ 强制 owner=本人
     //（入参无视）；超管/无鉴权（scope_view() None，全可见口径）→ 入参
     // owner 可用。
@@ -120,12 +120,12 @@ pub(super) async fn list_transcripts(
     }
 }
 
-// ---- M91 T6（R-M91-4）：POST /api/transcripts 段直写端点 ----
+// ---- POST /api/transcripts 段直写端点 ----
 
-/// `POST /api/transcripts` 请求体（M91 T6，R-M91-4）：machine/project/
-/// session_id/agent/content 必填 + 可选 `at`（RFC3339 事件时间——M35 时间
-/// 保真透传，缺键 = 服务端墙钟）。**owner 不可客户端声明**（M18
-/// R-M18-1：恒取呈递 token 解析出的用户名，未鉴权 `"default"`——body
+/// `POST /api/transcripts` 请求体：machine/project/
+/// session_id/agent/content 必填 + 可选 `at`（RFC3339 事件时间——时间
+/// 保真透传，缺键 = 服务端墙钟）。**owner 不可客户端声明**（
+/// 恒取呈递 token 解析出的用户名，未鉴权 `"default"`——body
 /// 携带的外来 owner 字段被本结构反序列化天然忽略）。
 #[derive(Deserialize)]
 pub(super) struct NewTranscriptReq {
@@ -138,10 +138,10 @@ pub(super) struct NewTranscriptReq {
     at: Option<String>,
 }
 
-/// `POST /api/transcripts`（M91 T6，R-M91-4）：段直写端点——写入语义
+/// `POST /api/transcripts`：段直写端点——写入语义
 /// 单点 = [`Lingtai::capture_transcript_timed`]（(owner, machine,
 /// session_id) upsert 轮换 + ReplaceKind 三态 + Rewrite 软失效联动 +
-/// M91 段索引/段向量联动，与 POST /api/capture 的 transcript 分支同径；
+/// 段索引/段向量联动，与 POST /api/capture 的 transcript 分支同径；
 /// 坏 `at` → 400 零写入——门面 fail-closed 拒绝，不静默回落墙钟）。
 /// 与 capture 的差异仅在响应面：200 + [`TranscriptDto`]（落库行回显，
 /// `status = "exact"`——行内容与响应一致；复用 `GET /{id}` 的 wire
@@ -185,7 +185,7 @@ pub(super) async fn add_transcript(
     }
 }
 
-// ---- M31（spec §A4-1）：GET /api/transcripts/{id} T0 回溯读端点 ----
+// ---- （spec §A4-1）GET /api/transcripts/{id} T0 回溯读端点 ----
 
 /// content 截断缺省与钳制顶（spec §A4-1："沿 encode 的 24k 上限或参数化"
 /// ——两者兼取：`?max_chars=` 钳 [1, 24000]，缺省 24000；截断按字符边界
@@ -211,7 +211,7 @@ pub(super) struct TranscriptQuery {
 /// transcript 响应 wire 形态（键序即裁定文案原序）：`{status, id, owner,
 /// machine, project, session_id, agent, at, content, truncated,
 /// pointer_hash?}`。missing 时内容键全 null（端点可达、内容缺席——与
-/// 404〔行不存在/无权限〕语义分层，R-M31-3）；`pointer_hash` 仅 changed
+/// 404〔行不存在/无权限〕语义分层）；`pointer_hash` 仅 changed
 /// 附带（skip 序列化——exact/missing 响应无此键）。
 #[derive(serde::Serialize)]
 struct TranscriptDto {
@@ -227,7 +227,7 @@ struct TranscriptDto {
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pointer_hash: Option<String>,
-    /// M83（R-M83-6）：tombstone 清理时刻（仅 status=purged 附带；
+    /// tombstone 清理时刻（仅 status=purged 附带；
     /// exact/changed/missing 无此键）。
     #[serde(skip_serializing_if = "Option::is_none")]
     purged_at: Option<String>,
@@ -236,7 +236,7 @@ struct TranscriptDto {
 impl TranscriptDto {
     /// 在场行（exact/changed 共用）：元信息全量 + 截断后的 content
     /// （`truncated` = 截断是否实际发生——按字符数计，不切碎 UTF-8）。
-    /// M83（R-M83-6）：行是 tombstone（`purged_at` 在场）→ status 覆盖
+    /// 行是 tombstone（`purged_at` 在场）→ status 覆盖
     /// 为 `"purged"`、content 恒 None（已清空，截断位无意义）——200 占
     /// 位而非 404，`lt:t:` 指针消费面不断链。
     fn of_row(status: &'static str, row: &TranscriptRecord, max_chars: usize) -> Self {
@@ -263,7 +263,7 @@ impl TranscriptDto {
         }
     }
 
-    /// 无行形态：200 + status=missing + 内容键 null（R-M31-3 分层语义）。
+    /// 无行形态：200 + status=missing + 内容键 null（分层语义）。
     fn missing() -> Self {
         Self {
             status: "missing",
@@ -283,7 +283,7 @@ impl TranscriptDto {
 }
 
 /// 404（行 id 路径无行 / 他人行；指针路径 owner 非本人——防探测）：两因
-/// 同文案同码，不区分不泄漏（M18 行级口径——越权 ≠ 不存在）。
+/// 同文案同码，不区分不泄漏（行级口径——越权 ≠ 不存在）。
 fn transcript_not_found(id: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
@@ -292,7 +292,7 @@ fn transcript_not_found(id: &str) -> Response {
         .into_response()
 }
 
-/// M46 Task 5 窄放行探针（fail-closed）：活跃交接单（pending/accepted）
+/// 窄放行探针（fail-closed）：活跃交接单（pending/accepted）
 /// `to_user = me` 且 `from_user = row_owner` 且 `session_refs` 命中行的
 /// `{machine, session_id}` → true。这是 `owner == me` 租户不变式的唯一
 /// additive 例外（交接通道的判权原语——行 id 径与指针径同款消费）。
@@ -328,7 +328,7 @@ pub(crate) async fn handoff_grants_transcript(
     }
 }
 
-/// `GET /api/transcripts/{id}`（M31，spec §A4-1）：Agent 回溯 T0 原文——
+/// `GET /api/transcripts/{id}`（spec §A4-1）：Agent 回溯 T0 原文——
 /// `:id` 双语义：
 ///
 /// - **ULID 行 id**（非 `lt:t:` 起头）：直读 [`StoreBackend::get_transcript`]
@@ -339,12 +339,12 @@ pub(crate) async fn handoff_grants_transcript(
 ///   指引文案）且必须 == 请求者本人（他人 owner → 404 防探测）；解析三态
 ///   ——Exact → 200 exact / Changed → 200 changed（当前内容 +
 ///   `pointer_hash`，不静默对照）/ Missing → **200 + status=missing +
-///   内容键 null**（端点可达、内容缺席，与 404 分层，R-M31-3）。三态之上
+///   内容键 null**（端点可达、内容缺席，与 404 分层）。三态之上
 ///   再叠**行级守卫**：Exact/Changed 的在场行 owner 必须 == 请求者
 ///   （resolve_pointer 的旧格式/残形回落按行 id 回表不做 owner 过滤——
 ///   T1 audit 级合同；租户收口在端点层，不过 → 404 与无行同义）。
 ///
-/// M46 Task 5 窄放行（唯一既有安全面开孔）：以上 `owner == me` 门的
+/// 窄放行（唯一既有安全面开孔）：以上 `owner == me` 门的
 /// **additive 例外**——活跃交接单（pending/accepted）to=请求者 且
 /// from=行 owner 且 session_refs 命中行的 `{machine, session_id}`
 /// （[`StoreBackend::handoff_reachable`]）→ 放行，行 id 径与指针径同款：
@@ -362,7 +362,7 @@ pub(crate) async fn handoff_grants_transcript(
 ///   owner==请求者 → 仍 200（参数是解析提示非授权原语）。
 ///
 /// 授权面 = 已认证全局门（`/api/l0` 同款：中间件 401 已拒未认证；无鉴权
-/// 模式直通）。owner 口径沿 M18 身份链（token 用户名；未鉴权/无鉴权模式
+/// 模式直通）。owner 口径沿身份链（token 用户名；未鉴权/无鉴权模式
 /// 恒 [`DEFAULT_OWNER`]，与 capture 的 owner 注入同源）。`?max_chars=`
 /// 钳 [1, 24000] 缺省 24000（[`clamp_transcript_max_chars`]）。
 /// transcript 原文**未脱敏**（dream 输入侧才脱敏）——本人租户限制是
@@ -394,7 +394,7 @@ pub(super) async fn transcript_view(
                 .into_response();
         };
         return match resolve_pointer(&*st.lt.store, &id, ptr_owner).await {
-            // 行级守卫（T2 评审 Major-1）+ M46 窄放行：resolve_pointer 的
+            // 行级守卫 + 窄放行：resolve_pointer 的
             // 旧格式/残形回落按末段行 id 回表**不做 owner 过滤**（T1 audit
             // 级合同，core 侧不改）——端点层的租户收口在此：Exact/Changed
             // 的在场行 owner 必须 == 请求者，或活跃交接单会话键命中
@@ -442,7 +442,7 @@ pub(super) async fn transcript_view(
                 }
             }
             // 指针解析无行：端点可达、内容缺席——200 missing（非 404）。
-            // **missing 分层仅限本人 owner**（R-M31-3 语义零漂移）：非本人
+            // **missing 分层仅限本人 owner**（语义零漂移）：非本人
             // owner 落 404 同义（防探测——解析无行即无 machine/session_id
             // 可探针，无单者不得凭 missing/404 差异探测他人会话）
             Ok(PointerResolution::Missing) if ptr_owner == me => {
@@ -453,7 +453,7 @@ pub(super) async fn transcript_view(
             Err(e) => error_response(e),
         };
     }
-    // 行 id 路径：直读 + 行 owner 门（M46 窄放行 OR 活跃交接单会话键命中
+    // 行 id 路径：直读 + 行 owner 门（窄放行 OR 活跃交接单会话键命中
     // ——guard 不过 → 落 404 分支：他人行与无行同文案同码，不区分不泄漏）
     match st.lt.store.get_transcript(&id).await {
         Ok(Some(row)) => {

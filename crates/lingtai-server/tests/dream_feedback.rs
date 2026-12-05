@@ -103,7 +103,7 @@ async fn feedback_pass_quarantines_on_threshold() {
     // 报告事件（有动作才落）
     let rpt = lt
         .store
-        .list_events_by_kind("dream.feedback", 10)
+        .list_events_by_kind(lingtai_dream::EVENT_DREAM_FEEDBACK, 10)
         .await
         .unwrap();
     assert_eq!(rpt.len(), 1);

@@ -1,15 +1,15 @@
-//! 写入门禁（M12-TB，spec §12.8-3）：`[governance] require_approval` ——
+//! 写入门禁（spec §12.8-3）：`[governance] require_approval` ——
 //! scope 前缀匹配列表，命中列表的**新写入**落 pending 进人工审核（防投毒
 //! 模式的轻量实现）；缺省空列表 = 现状直通（零漂移铁则）。
 //!
-//! 收口裁决（R-M12-2）：门禁在**服务端写路径**收口——
+//! 收口裁决：门禁在**服务端写路径**收口——
 //! - `POST /api/memories/upsert-by-source` 的**新 source 分支**（watch push
 //!   的服务端落点）：命中 → pending（本门禁唯一改变落点状态的面——该
 //!   路径现状直落 active，是唯一绕过审核队列的写入面）；未命中 → active
 //!   （现状）。update 分支与 PATCH 同属"编辑既有"——版本链可回滚，不设门。
 //! - REST save（`POST /api/memories`）与 MCP `memory_add`：经
 //!   [`crate::AppState.mcp.backend`]（DirectBackend）**恒落 pending**
-//!   （M1 起的审核队列语义，早于本门禁），命中与否都进人工审核——门禁
+//!   （既有审核队列语义，早于本门禁），命中与否都进人工审核——门禁
 //!   对这两面天然满足，无行为变化（`api_roundtrip` 测试与冻结
 //!   accept-m5 §1 锁定该现状）。
 //! - UI 无新建表单（只有编辑/裁决/回滚，均为"编辑既有"面）。
@@ -21,11 +21,11 @@
 
 use lingtai_store::backend::ScopeSel;
 
-/// 写入门禁配置（`[governance]` 段，M12 新增，整段可缺省）。
+/// 写入门禁配置（`[governance]` 段，整段可缺省）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct GovernanceCfg {
-    /// 要求审批的 scope 模式列表（前缀匹配语义与 M11 检索的 scope 尾星
+    /// 要求审批的 scope 模式列表（前缀匹配语义与检索的 scope 尾星
     /// 一致：`team:*` 命中 `team:eng`；无尾星条目按精确等值）。缺省空 =
     /// 现状直通（所有写入保持各自路径的既有落点，零漂移）。
     pub require_approval: Vec<String>,
@@ -59,7 +59,7 @@ pub struct GovernanceGate {
 }
 
 impl GovernanceGate {
-    /// 从配置构建（serve 启动消费）：逐条按 M11 [`ScopeSel`] 语义解析，
+    /// 从配置构建（serve 启动消费）：逐条按 [`ScopeSel`] 语义解析，
     /// 配置错误（空条目/纯星 `*` = 空前缀匹配一切）启动明确报错，不静默
     /// （铁则：配置错误不得静默）。
     pub fn build(cfg: &GovernanceCfg) -> anyhow::Result<Self> {
@@ -84,7 +84,7 @@ impl GovernanceGate {
     }
 
     /// 该 scope 的写入是否要求审批（任一模式命中即门）：前缀条目按
-    /// `starts_with`（与 M11 检索前缀同语义——无分隔符感知，
+    /// `starts_with`（与检索前缀同语义——无分隔符感知，
     /// `team:*` 同样命中 `team:engops`），精确条目按等值。空门恒 false。
     pub fn requires_approval(&self, scope: &str) -> bool {
         self.selectors.iter().any(|sel| sel.matches(scope))

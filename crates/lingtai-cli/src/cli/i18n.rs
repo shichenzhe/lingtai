@@ -1,4 +1,4 @@
-//! CLI 输出双语（M97）：`--lang` flag → `LT_LANG` env → 缺省 zh。
+//! CLI 输出双语：`--lang` flag → `LT_LANG` env → 缺省 zh。
 //!
 //! **缺省语言的事实修正（相对 spec §1 现状表）**：spec 记 CLI 现状为
 //! 「纯英文」，实测 CLI 用户可见 prose 以中文为主（doctor 表头/鉴权行、
@@ -23,7 +23,7 @@ static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
 
 /// main 入口解析一次（--lang 优先于 LT_LANG；clap 解析后、分发子命令前
 /// 调用）。返回解析结果；`from_prefix` 归一——`zh-CN`/`ZH` 等区域/大小写
-/// 变体直接命中（M97-R5），未知值静默回落缺省 zh（不报错）。
+/// 变体直接命中，未知值静默回落缺省 zh（不报错）。
 pub fn init_lang(flag: Option<String>) -> Lang {
     let l = flag
         .and_then(|f| Lang::from_prefix(&f))

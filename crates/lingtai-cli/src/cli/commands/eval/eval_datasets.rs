@@ -1,4 +1,4 @@
-//! （M58）公共评测数据集的格式探测与装载（R-M58-2/3：官方 JSON 直读——
+//! 公共评测数据集的格式探测与装载（官方 JSON 直读——
 //! eval.rs 5393 行不再增厚，新逻辑全进本模块；转换主体在 [`convert`]）。
 //!
 //! 三格式：
@@ -9,7 +9,7 @@
 //!   QA→query、gold=evidence dia_ids、category 子集归类保守命名；
 //! - **longmemeval**：HF longmemeval-cleaned（顶层实例数组）——
 //!   haystack_sessions→memory、gold 轮级 has_answer 优先退化为
-//!   answer_session_ids、六类 question_type 子集、**answer 补格**（M58：
+//!   answer_session_ids、六类 question_type 子集、**answer 补格**（
 //!   converter 零假数据时期刻意不透传，QA 链需要参考答案）。
 //!
 //! 探测特征（缺省 auto 路径）：顶键 `memories`→lingtai / 顶键 `samples`→
@@ -25,7 +25,7 @@
 //! 写作 queries，实况优先）；gold 的 memory id 折算语料下标、subset
 //! 缺省 [`super::SUBSET_DEFAULT`]、type_ 沿外部装载既有口径硬编码
 //! "episodic"、title 恒 None（原始轮次无自然标题）——与
-//! parse_dataset_file 的外部装载同构。M91 T7 起 `OutMemory.at` 旁路
+//! parse_dataset_file 的外部装载同构。`OutMemory.at` 旁路
 //! 透传进 `Dataset.turns`（`at` + id 结构会话键，`--sow pipeline`
 //! 切段事实源；MemSeed 不动——memory 播种路径零感知）。
 
@@ -54,7 +54,7 @@ pub(crate) enum DatasetFormat {
 }
 
 impl DatasetFormat {
-    /// 报告溯源标签（`dataset.format` 键取值；M58 接线层消费，见
+    /// 报告溯源标签（`dataset.format` 键取值；接线层消费，见
     /// eval.rs 的 [`load_external_dataset`]）。
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -65,7 +65,7 @@ impl DatasetFormat {
     }
 }
 
-/// （M58）三格式 schema 特征探测：顶键 `memories`→Lingtai / 顶键
+/// 三格式 schema 特征探测：顶键 `memories`→Lingtai / 顶键
 /// `samples`→Locomo（HF 包装形态）/ 顶层数组且首元素含 `question_type`
 /// （或必填的 `question_id`）→LongMemEval / 数组首元素含 `conversation`
 /// （或 `sample_id`）→Locomo——官方 locomo10.json 实测即顶层数组。
@@ -96,7 +96,7 @@ pub(crate) fn detect_dataset_format(v: &serde_json::Value) -> Result<DatasetForm
     );
 }
 
-/// （M58）按显式格式装载外部数据集文件：lingtai → 既有
+/// 按显式格式装载外部数据集文件：lingtai → 既有
 /// [`parse_dataset_file`] 原路径（零漂移——校验与报错文案原样）；
 /// locomo/longmemeval → [`convert`] 转换 + [`to_eval_dataset`] 终映射。
 /// 转换统计（跳过计数）在本层返回值中不外露——计数语义在转换器内部
@@ -138,7 +138,7 @@ fn unwrap_samples_wrapper(raw: &str, path: &Path) -> Result<String> {
     }
 }
 
-/// （M58）官方数据集 → eval 内部 Dataset 的终映射（中间形态 OutDataset
+/// 官方数据集 → eval 内部 Dataset 的终映射（中间形态 OutDataset
 /// 与 eval 的 MemSeed/CaseSeed 字段对位——实况：Dataset 的查询字段实名
 /// `cases`〔brief 草案写作 queries，实况优先〕；gold 的 memory id 折算
 /// 语料下标、subset 缺省 [`SUBSET_DEFAULT`]、type_ 沿外部装载既有口径
@@ -155,7 +155,7 @@ fn to_eval_dataset(out: OutDataset) -> Result<Dataset> {
         bail!("转换产物 queries 为空——检查输入是否为对应基准的原始 JSON");
     }
     let OutDataset { memories, queries } = out;
-    // M91 T7：轮级 origin 旁路提取（consumed 前快照——at 透传 + id 结构
+    // 轮级 origin 旁路提取（consumed 前快照——at 透传 + id 结构
     // 会话键，`--sow pipeline` 切段事实源；memory 播种路径不消费）
     let turns: Vec<TurnSeed> = memories
         .iter()

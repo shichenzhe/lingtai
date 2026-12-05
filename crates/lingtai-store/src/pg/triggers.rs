@@ -82,7 +82,7 @@ impl PgStore {
                 "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(monotonic_event_ulid())
-            .bind(crate::backend::MEMORY_DUE_EVENT_KIND)
+            .bind(crate::backend::EVENT_MEMORY_DUE)
             .bind(crate::backend::PROSPECTIVE_ACTOR)
             .bind(Json(serde_json::json!({
                 "memory_id": id,
@@ -129,7 +129,7 @@ impl PgStore {
                 "INSERT INTO events (id, kind, actor, payload, at) VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(monotonic_event_ulid())
-            .bind(crate::backend::MEMORY_ACK_EVENT_KIND)
+            .bind(crate::backend::EVENT_MEMORY_ACK)
             .bind(actor)
             .bind(Json(serde_json::json!({ "memory_id": id })))
             .bind(Utc::now())

@@ -1,5 +1,5 @@
-//! 公开基准原始 JSON → eval 外部数据集 wire 形态的转换器（M19 Task 2 于
-//! convert_bench example 建立；M58 R-M58-3 提库至此——example 不可被库
+//! 公开基准原始 JSON → eval 外部数据集 wire 形态的转换器（建于
+//! convert_bench example，后提库至此——example 不可被库
 //! 代码 import 而 eval 直读官方 JSON 需要本逻辑在库内；example 退化为
 //! 薄壳经 `#[path]` 编入本文件——lingtai-cli 是 bin-only crate 无 lib
 //! 目标，example 无法链接 crate 内模块，单源真相零复制）。转换主体自
@@ -31,13 +31,13 @@
 //!   `<sample_id>-s<n>-t<m>`，`m` 取 `dia_id` 的 `D<n>:<m>` 后缀；正文 =
 //!   `[<会话时间>] <speaker>: <text>`）；QA → query，gold = `evidence`
 //!   dia_id 对应轮次；无 `evidence`（或空）跳过并计数，evidence 引用不
-//!   存在的 dia_id 同样跳过（计数 dangling——不造假 gold）。M29：QA 的
+//!   存在的 dia_id 同样跳过（计数 dangling——不造假 gold）。QA 的
 //!   `answer`（参考答案）原样透传进 queries（--qa-judge 判分锚）。
 //! - LongMemEval：`haystack_sessions` 轮次 → memory（id =
 //!   `<question_id>-s<会话id>-t<轮序>`）；question → query，gold 优先取
 //!   轮级证据（官方 `has_answer: true` 标注，README 明示用于 turn-level
 //!   memory recall），退化为 `answer_session_ids` 会话全部轮次；两者皆无
-//!   （如 abstention 题）跳过并计数。M58 补格：实例级 `answer`（参考
+//!   （如 abstention 题）跳过并计数。实例级 `answer`（参考
 //!   答案）透传进 queries（QA 链判分锚——converter 零假数据时期刻意
 //!   不透传；缺失 = None 且**不是跳过因**，gold 缺失才是）。
 //! - subset：LOCOMO = QA `category`（官方 `task_eval/evaluation.py` 消歧
@@ -46,7 +46,7 @@
 //!   LongMemEval = `question_type` 原样（single-session-user /
 //!   multi-session / temporal-reasoning / …）。
 //! - tags：空白 tag 剔除（T1 递延的把关在此：loader 只透传不校验）。
-//! - `at`（M91 T7，`--sow pipeline` 切段事实源）：LOCOMO = 原始轮
+//! - `at`（`--sow pipeline` 切段事实源）：LOCOMO = 原始轮
 //!   `timestamp` 原串透传（官方形态可能无时区 offset，eval 侧归一解析）；
 //!   LongMemEval 按可得性取会话级 `haystack_dates`（date-only 原串），
 //!   null/缺失 → None **不造**（eval 侧确定性合成时序兜底）。
@@ -60,7 +60,7 @@ use anyhow::{Context, Result};
 // ---- 输出 DTO（loader schema：eval.rs parse_dataset_file 的 wire 形态） ----
 
 /// 输出 memory（title 不产——原始轮次无自然标题；tags 空则不写键）。
-/// M91 T7 增 `at`（轮级事件时间原串透传：LOCOMO 原始轮 `timestamp` /
+/// `at`（轮级事件时间原串透传：LOCOMO 原始轮 `timestamp` /
 /// LongMemEval 会话级 `haystack_dates` 按可得性；缺失 → None **不造**
 /// ——eval `--sow pipeline` 切段与段直写 `at` 的事实源，缺者由 eval 侧
 /// 确定性合成时序兜底）。键缺省不出现（wire 向后兼容）。
@@ -75,7 +75,7 @@ pub struct OutMemory {
 }
 
 /// 输出 query（subset 缺失 → loader 侧缺省 "all"；answer 缺失 → 键不
-/// 出现——M29 QA-judge 判分锚，LOCOMO 的 qa.answer 原样透传；M58 起
+/// 出现——QA-judge 判分锚，LOCOMO 的 qa.answer 原样透传；
 /// LongMemEval 的实例级 answer 同样透传）。
 #[derive(Debug, serde::Serialize, PartialEq)]
 pub struct OutQuery {
@@ -87,7 +87,7 @@ pub struct OutQuery {
     pub(crate) subset: Option<String>,
 }
 
-/// 输出数据集（`lingtai eval --dataset-file` 的输入文件；M58 起亦由
+/// 输出数据集（`lingtai eval --dataset-file` 的输入文件；亦由
 /// eval_datasets::to_eval_dataset 直接映射进 eval 内部 Dataset）。
 #[derive(Debug, serde::Serialize, PartialEq, Default)]
 pub struct OutDataset {
@@ -130,7 +130,7 @@ pub(crate) fn clean_tags(tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// answer 字段归一反序列化（M29 T1 fix：LOCOMO 原始实测 6 条整数形态，
+/// answer 字段归一反序列化（LOCOMO 原始实测 6 条整数形态，
 /// 如年份 2022——`Option<String>` 直解即崩）：String → 原样、Number →
 /// `to_string`（产物 answer 恒字符串语义，eval 加载器/QA 链零改动）、
 /// bool/null/其它 → None（无参考答案——eval QA 链侧按查询 skip）。
@@ -164,7 +164,7 @@ struct LocomoSample {
 }
 
 /// QA 标注（实测 4/1986 条无 evidence、444 条无 answer——adversarial 类
-/// 数据本性；answer = 基准参考答案，M29 QA-judge 判分锚——经
+/// 数据本性；answer = 基准参考答案，QA-judge 判分锚——经
 /// [`de_answer_string`] 归一为字符串透传，不清洗）。
 #[derive(Debug, serde::Deserialize)]
 struct LocomoQa {
@@ -180,7 +180,7 @@ struct LocomoQa {
 }
 
 /// 单轮（实测键：speaker/dia_id/text；含图轮次的 img_url 等键忽略）。
-/// M91 T7：`timestamp`（原始轮事件时间串——官方数据无时区 offset 的
+/// `timestamp`（原始轮事件时间串——官方数据无时区 offset 的
 /// 形态原样透传，eval 侧归一解析）缺省容错，缺失 → at None 不造。
 #[derive(Debug, serde::Deserialize)]
 struct LocomoTurn {
@@ -208,7 +208,7 @@ struct LmeItem {
     #[serde(default)]
     question_type: Option<String>,
     question: String,
-    /// 参考答案（M58 补格：官方 cleaned 版该字段在场——QA 链判分锚；
+    /// 参考答案（官方 cleaned 版该字段在场——QA 链判分锚；
     /// serde 缺省容错，缺失 = None 且**不是跳过因**——gold 缺失才是。
     /// **实数据修正（2026-11-28 业界集联调）**：原「官方形态恒字符串」
     /// 假设被 longmemeval_oracle 实测推翻（实例 60 answer=3 整数等）
@@ -344,7 +344,7 @@ pub fn convert_locomo(raw: &str) -> Result<(OutDataset, Stats)> {
                     // 保序去重：官方 evidence 可含同轮重复引用（实测
                     // conv-50-s4-t5 在 queries[1777] 双现）——重复 gold 无
                     // 信息量，去重保序忠实转换；eval 加载器组内重复校验
-                    // （R-M19-1 严格）拒绝未去重产物——转换器与加载器闭环
+                    // 严格拒绝未去重产物——转换器与加载器闭环
                     Some(id) => {
                         if !gold.contains(id) {
                             gold.push(id.clone());
@@ -416,7 +416,7 @@ pub fn convert_longmemeval(raw: &str) -> Result<(OutDataset, Stats)> {
                     tags: clean_tags(vec!["longmemeval".to_string(), format!("session-{sid}")]),
                     id: id.clone(),
                     body,
-                    // M91 T7：LME 无轮级 timestamp，按可得性取会话级
+                    // LME 无轮级 timestamp，按可得性取会话级
                     // haystack_dates（原串透传，实测 `2024-01-02` 与
                     // `2023/04/10 (Mon) 17:50` 两形态——eval 侧
                     // parse_eval_ts 归一）；null/缺失 → None 不造
@@ -466,8 +466,8 @@ pub fn convert_longmemeval(raw: &str) -> Result<(OutDataset, Stats)> {
         ds.queries.push(OutQuery {
             q: item.question.clone(),
             gold,
-            // M58 补格：官方实例级 answer 透传（QA 链判分锚——converter
-            // 零假数据时期刻意不透传，M58 起补映射）；缺失 = None 且
+            // 官方实例级 answer 透传（QA 链判分锚——converter
+            // 零假数据时期刻意不透传，后补映射）；缺失 = None 且
             // 不是跳过因（gold 缺失才是）
             answer: item.answer.clone(),
             subset: item.question_type.clone(),

@@ -36,7 +36,9 @@ pub const fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
 
-/// 响应体截断到前 200 字符（按字符边界，不切碎 UTF-8）。
+/// 响应体截断到前 200 字符（按字符边界，不切碎 UTF-8）——与
+/// `lingtai_types::text::truncate_chars` 同语义镜像（本 crate 零
+/// workspace 依赖红线，不引 types；单源指针）。
 fn truncate_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         Some((i, _)) => &s[..i],

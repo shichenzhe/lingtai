@@ -6,22 +6,22 @@
 //!   `status=active`、`limit=200`；`--scope` 省略时**整个 query 参数不传**
 //!   （端点对空串参数报 400——绝不传空串；CLI 侧把空白 scope 归一为省略）。
 //! - agents-md：单文件，`## 规则（semantic）` / `## 流程（procedural）`
-//!   两分节，空节写「（无）」；0 条仍写文件。M13-TB 起头部另含
+//!   两分节，空节写「（无）」；0 条仍写文件。头部另含
 //!   `## 最近会话摘要（L0·未经审核）` 段——`GET /api/l0` 成功才包含
 //!   （404/503/请求失败 → 降级省段不阻塞其余段，stderr 一行提示；
-//!   零 transcripts 的空摘要同样无该段——缺省空库输出与 M13 前逐字节
+//!   零 transcripts 的空摘要同样无该段——缺省空库输出逐字节
 //!   一致）。**cursor-rules 目标不拉 L0、不加该段**（spec §12.9-2）。
-//!   M32（spec §A1-3）起 semantic 清单按 scope 第三段（project）分组：
+//!   semantic 清单按 scope 第三段（project）分组（spec §A1-3）：
 //!   带 project 段的条目落 `## 项目：<project>` 小节（字典序），无段条目
 //!   留规则节原位——全部条目无 project 段时输出逐字节不变（零漂移）。
-//!   M44（spec Part D-1）起 agents-md 另含项目共享两节
+//!   agents-md 另含项目共享两节（spec Part D-1）
 //!   `## 项目共享规则：<slug>（semantic）` / `## 项目共享流程：<slug>`
 //!   `（procedural）`——slug 取 `--project`（缺省 basename $PWD，与 hooks
 //!   session-end 的 project 列同口径），按 `scope=project:<slug>` 各拉
 //!   一类清单，追加在既有节之后；双空列表或拉取失败（warn 省段不阻塞，
 //!   L0 同款降级）→ 不追加任何字节（零漂移）。**cursor-rules 目标不做
 //!   项目拉取、不加该两节**。
-//!   M46（spec §5）起 agents-md 再追加 `## 发给我的活跃交接单` 段——
+//!   agents-md 再追加 `## 发给我的活跃交接单` 段（spec §5）——
 //!   `GET /api/handoffs?direction=in&status=pending,accepted` 拉收件箱
 //!   活跃单，按 `--machine`/`--agent` 路由过滤（`(to_machine IS NULL OR
 //!   == --machine) AND (to_agent IS NULL OR == --agent)`，单侧 NULL =
@@ -29,7 +29,7 @@
 //!   ——避免 hostname 漂移破坏路由可复现性），docs 名单经详情端点逐单
 //!   补拉；空集或拉取失败（warn 省段不阻塞，L0 同款降级）→ 不追加任何
 //!   字节（零漂移）。无鉴权信任态服务端列表全量（direction 不参与）→
-//!   客户端按 trust 身份（M18 身份链 default）收窄 to_user。
+//!   客户端按 trust 身份（身份链 default）收窄 to_user。
 //!   **cursor-rules 目标不拉交接单、不加该段**。
 //! - cursor-rules：每条一文件 `<out>/lingtai-<id>.md`（frontmatter 仅
 //!   `description` 一键，无 paths 无 triggers）；0 条不建目录。
@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-// M92：skill 渲染三件（skill_headline/skill_description/render_skill_md）
+// skill 渲染三件（skill_headline/skill_description/render_skill_md）
 // 自本文件迁 lingtai-mcp（generate 落盘与 skill_read 运行时直读两通道逐字节
 // 同源的单点）——generate 面仅消费 render_skill_md，其余两件经其内部调用。
 use lingtai_mcp::{MemoryDto, render_skill_md};
@@ -51,7 +51,7 @@ use crate::config::settings::resolve_client;
 
 /// agents-md 缺省输出文件（cwd 下）。
 pub const DEFAULT_AGENTS_MD: &str = "AGENTS.md";
-/// claude-md 缺省输出文件（cwd 下——M88 D1 回注：Claude Code 天然装载
+/// claude-md 缺省输出文件（cwd 下——Claude Code 天然装载
 /// CLAUDE.md；渲染与 agents-md 同构，仅缺省文件名不同，用户裁定 2026-11-28）。
 pub const DEFAULT_CLAUDE_MD: &str = "CLAUDE.md";
 /// claude-md 的记忆清单 marker 段对（快审 F1 修复：CLAUDE.md 生态位是
@@ -101,7 +101,7 @@ fn write_claude_md(path: &Path, rendered: &str) -> Result<()> {
 /// cursor-rules 缺省输出目录（cwd 下）。
 pub const DEFAULT_CURSOR_RULES_DIR: &str = ".cursor/rules";
 /// skill-md 缺省输出目录（cwd 下项目级 Claude Code skills 目录；
-/// 用户级分发 `--out ~/.claude/skills` 由用户自定——M55 spec §1）。
+/// 用户级分发 `--out ~/.claude/skills` 由用户自定——spec §1）。
 pub const DEFAULT_SKILLS_DIR: &str = ".claude/skills";
 /// 列表拉取上限（对外契约：与端点缺省 100 不同，generate 固定 200）。
 const LIST_LIMIT: usize = 200;
@@ -109,7 +109,7 @@ const LIST_LIMIT: usize = 200;
 /// limit=200 的响应体大于 doctor 的探活请求，放宽到 10s）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 无鉴权信任态的 me（M46 交接单段 trust 收窄用）：M18 身份链 serve 处
+/// 无鉴权信任态的 me（交接单段 trust 收窄用）：身份链 serve 处
 /// 理器未鉴权分支恒 `lingtai_dream::encode::DEFAULT_OWNER`（"default"）
 /// ——generate 只走 REST 不直连 dream，本地同值常量并对齐注释（改值须两处
 /// 同步）。
@@ -151,7 +151,7 @@ pub fn execute(args: GenerateArgs) -> Result<()> {
     ))
 }
 
-/// finetune-data 生成参数（M77 R-M77-1：CLI 旗标在 execute 层归一默认值；
+/// finetune-data 生成参数（CLI 旗标在 execute 层归一默认值；
 /// 尾参 additive——测试面块尾一行即可）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FinetuneOpts {
@@ -160,7 +160,7 @@ pub(crate) struct FinetuneOpts {
     pub limit: Option<usize>,
 }
 
-/// T-B4（T8-M1）：语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
+/// 语义/流程两类列表是否命中 LIST_LIMIT 上限 → 截断警告
 /// 文案（未命中返回 None）。纯函数，run() 与测试共用；命中即提示——
 /// 服务端条目多于上限时本轮未全量拉取，产物可能不完整。
 fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<String> {
@@ -182,9 +182,9 @@ fn truncation_warning(semantic_len: usize, procedural_len: usize) -> Option<Stri
 }
 
 /// 拉取 + 渲染 + 落盘 + stdout 汇总（execute 与测试共用；`base` 指向 serve 根；
-/// `auth` 为可选鉴权 token——M8-T2 经 default_headers 注入全部请求；
-/// `machine`/`agent` 为交接单注入路由键（M46 spec §5，缺省 None=不限定
-/// 路由——空白值归一为缺省，无隐式 hostname 探测）。8 参系 M44 形态的
+/// `auth` 为可选鉴权 token——经 default_headers 注入全部请求；
+/// `machine`/`agent` 为交接单注入路由键（spec §5，缺省 None=不限定
+/// 路由——空白值归一为缺省，无隐式 hostname 探测）。8 参形态的
 /// additive 尾扩（路由键与 scope/project 同层的扁平 CLI 旗标直传；聚合
 /// 成 struct 只挪动 13 处测试调用点，无行为收益——allow 就地记因）。
 #[allow(clippy::too_many_arguments)]
@@ -204,7 +204,7 @@ pub(crate) async fn run(
     // 路由键空白同 scope 口径归一（显式空串 = 不限定）
     let machine = machine.map(str::trim).filter(|s| !s.is_empty());
     let agent = agent.map(str::trim).filter(|s| !s.is_empty());
-    // M77 finetune-data：env 前置读取（Minor-7 校验次序——配置问题先报）
+    // env 前置读取（Minor-7 校验次序——配置问题先报）
     let chat_toml = if matches!(target, GenerateTarget::FinetuneData) {
         Some(std::env::var("LINGTAI_FINETUNE_CHAT_TOML").map_err(|_| {
             anyhow::anyhow!(
@@ -230,11 +230,11 @@ pub(crate) async fn run(
     }
 
     match target {
-        // M88（D1 回注）：claude-md 与 agents-md 同构合并臂——L0/项目
+        // claude-md 与 agents-md 同构合并臂——L0/项目
         // 共享/交接单三 best-effort 段与渲染完全复用（用户裁定「与
         // AGENTS.md 同构」），仅缺省输出文件名不同。
         GenerateTarget::AgentsMd | GenerateTarget::ClaudeMd => {
-            // L0 段（M13-TB）：best-effort 拉取——失败（含 404 开关关 /
+            // L0 段：best-effort 拉取——失败（含 404 开关关 /
             // 503 LLM 失败 / 网络错）降级省段，绝不阻塞其余段（spec
             // §12.9-2 降级路径；端点语义见 serve l0 模块）
             let l0 = match fetch_l0(&http, base).await {
@@ -244,7 +244,7 @@ pub(crate) async fn run(
                     None
                 }
             };
-            // M44（spec Part D-1）：项目共享段——`scope=project:<slug>` 两类
+            // 项目共享段（spec Part D-1）——`scope=project:<slug>` 两类
             // 清单 best-effort 拉取（L0 同款降级：失败省段不阻塞其余段）
             let project = match fetch_project_shared(&http, base, project).await {
                 Ok(p) => p,
@@ -256,7 +256,7 @@ pub(crate) async fn run(
                     None
                 }
             };
-            // M46（spec §5）：交接单段——best-effort 拉取（L0/项目段同款
+            // 交接单段（spec §5）——best-effort 拉取（L0/项目段同款
             // 降级：失败 warn 省段不阻塞其余段）；无鉴权信任态服务端列表
             // 全量（direction 不参与），客户端按 trust 身份收窄 to_user
             let trust_me = auth.is_none().then_some(TRUST_MODE_ME);
@@ -286,8 +286,8 @@ pub(crate) async fn run(
                 }),
                 &handoffs,
             );
-            // M88（快审 F1）：两 target 落盘语义分派——agents-md 是纯产物
-            // 文件（M59 往返设计背书，整文件覆写零漂移）；claude-md 走
+            // 两 target 落盘语义分派——agents-md 是纯产物
+            // 文件（往返设计背书，整文件覆写零漂移）；claude-md 走
             // marker 段合并（CLAUDE.md 生态位是人机共写文件，段外用户
             // 内容原样保留——install 记忆规范段同款收敛算法）。
             match target {
@@ -325,7 +325,7 @@ pub(crate) async fn run(
             );
         }
         GenerateTarget::FinetuneData => {
-            // R-M77-3：LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
+            // LLM 配置经 LINGTAI_FINETUNE_CHAT_TOML 注入（客户端
             // 配置无 LLM 面；LINGTAI_EVAL_EXTRA_TOML 同款先例）。校验前移
             // 到 fetch_active 之前（快审 Minor-7：serve 不可达 + env 未设时
             // 先见配置指路而非连接错误）——env 在 run 头部已读。
@@ -365,7 +365,7 @@ pub(crate) async fn run(
         }
         GenerateTarget::SkillMd => {
             // skill-md 只消费 procedural（semantic 是「是什么」不是「怎么做」，
-            // 不入 skill 面——spec R-M55-1）；拉取已在前（fetch_active 复用）
+            // 不入 skill 面）；拉取已在前（fetch_active 复用）
             let dir = out
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_SKILLS_DIR));
@@ -388,7 +388,7 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// `LINGTAI_FINETUNE_CHAT_TOML` → ChatCfg（M77 快审 Critical-1 修复：
+/// `LINGTAI_FINETUNE_CHAT_TOML` → ChatCfg（
 /// eval `qa_chat_cfg` 同款包装解析——`[llm.chat]` 段形态（文档口径）与
 /// 平底根形态（base_url/model 直接在根层）双兼容；两者都无 base_url
 /// 时报错指路）。
@@ -414,7 +414,7 @@ pub(crate) fn finetune_chat_cfg(toml_str: &str) -> Result<lingtai_llm::ChatCfg> 
         .with_context(|| "LINGTAI_FINETUNE_CHAT_TOML 无 [llm.chat] 段且根层缺 base_url/model")
 }
 
-/// finetune-data 生成本体（M77 R-M77-2）：逐记忆 LLM 生成 N 查询 → 每查询
+/// finetune-data 生成本体：逐记忆 LLM 生成 N 查询 → 每查询
 /// 检索取 hard negatives（去 gold 前 K）→ FlagEmbedding JSONL 落盘。
 /// 返回写入行数。
 #[allow(clippy::too_many_arguments)]
@@ -607,7 +607,7 @@ pub(crate) struct L0Summary {
     pub(crate) summary: String,
 }
 
-/// `GET /api/l0` → L0 摘要（M13-TB）。失败即 `Err`（网络错 / 非 2xx /
+/// `GET /api/l0` → L0 摘要。失败即 `Err`（网络错 / 非 2xx /
 /// 解码失败）——调用方降级省段，不阻塞生成。
 async fn fetch_l0(http: &reqwest::Client, base: &reqwest::Url) -> Result<L0Summary> {
     let url = base.join("/api/l0").context("join /api/l0")?;
@@ -622,7 +622,7 @@ async fn fetch_l0(http: &reqwest::Client, base: &reqwest::Url) -> Result<L0Summa
         .context("decode /api/l0 response")
 }
 
-/// 项目共享段数据（M44 spec Part D-1）：slug + `project:<slug>` scope 的
+/// 项目共享段数据（spec Part D-1）：slug + `project:<slug>` scope 的
 /// semantic/procedural 两列表（渲染层裁定去留：双空零追加——零漂移铁则）。
 struct ProjectShared {
     slug: String,
@@ -630,7 +630,7 @@ struct ProjectShared {
     procedural: Vec<MemoryDto>,
 }
 
-/// 项目共享段拉取（M44 spec Part D-1）：slug 先取 `--project` 显式值
+/// 项目共享段拉取（spec Part D-1）：slug 先取 `--project` 显式值
 /// （空白归一为省略，scope 同款），缺省 basename(current_dir)——与 hooks
 /// session-end 的 project 列同口径；随后按 `scope=project:<slug>` 各拉
 /// semantic/procedural 一类。cwd 不可得或无文件名段 → Ok(None)（省段；
@@ -660,12 +660,12 @@ async fn fetch_project_shared(
     }))
 }
 
-// ---- M46（spec §5）：agents-md 交接单注入段 ----
+// ---- agents-md 交接单注入段（spec §5） ----
 
-/// 交接单渲染视图（M46 spec §5）：generate 经 REST 拉取的列表/详情 DTO 投影
+/// 交接单渲染视图（spec §5）：generate 经 REST 拉取的列表/详情 DTO 投影
 /// 出的最小渲染面——与存储层 `HandoffRecord` 分离（渲染视图 vs 存储记录，
 /// plan 类型一致性裁定）。note 四字段取字符串原值（缺键/非字符串 → 空串，
-/// 渲染层「（无）」占位）；行宽截断与空白归一在渲染层（与 M32/M44 标题
+/// 渲染层「（无）」占位）；行宽截断与空白归一在渲染层（与标题
 /// 归一同一防线位置）。
 pub(crate) struct HandoffDigest {
     /// 单据 id（ULID）——accept/done 等动作面的引用键
@@ -707,7 +707,7 @@ struct HandoffDetail {
 }
 
 /// `GET /api/handoffs?direction=in&status=pending,accepted` → 收件箱活跃
-/// 单瘦身列表（M46）。status 双态显式传参（不依赖端点缺省漂移）；
+/// 单瘦身列表。status 双态显式传参（不依赖端点缺省漂移）；
 /// direction=in 鉴权态由服务端按 to_user=me 收窄，无鉴权信任态服务端
 /// 全量（direction 不参与）——信任态收窄由调用方客户端侧补（[`run`]）。
 async fn fetch_handoff_list(
@@ -731,7 +731,7 @@ async fn fetch_handoff_list(
         .context("decode /api/handoffs response")
 }
 
-/// `GET /api/handoffs/{id}` → 随单文档 name 名单（M46：列表瘦身 DTO 无
+/// `GET /api/handoffs/{id}` → 随单文档 name 名单（列表瘦身 DTO 无
 /// docs 数组——名单必须逐单下钻一跳详情）。id 形态防御同
 /// write_cursor_rules（ULID 不得含路径段——服务端异常数据不得越出
 /// /api/handoffs 前缀）。
@@ -775,7 +775,7 @@ async fn fetch_handoff_docs(
         .unwrap_or_default())
 }
 
-/// 注入路由判定（M46 spec §5）：`(to_machine IS NULL OR == --machine) AND
+/// 注入路由判定（spec §5）：`(to_machine IS NULL OR == --machine) AND
 /// (to_agent IS NULL OR == --agent)`——单侧 NULL = 该维不限定（恒匹配）；
 /// 参数 None = 该维不限定路由（恒匹配）。双方有值才精确等值。
 fn handoff_route_matches(
@@ -792,7 +792,7 @@ fn handoff_route_matches(
     dim(to_machine, machine) && dim(to_agent, agent)
 }
 
-/// 列表行 + 详情 docs 名单 → 渲染视图（M46）。from 工作位标注按
+/// 列表行 + 详情 docs 名单 → 渲染视图。from 工作位标注按
 /// `user@machine/agent` 组装（缺省段省略；空白段视为缺省）；note 四字段
 /// 取字符串原值（缺键/非字符串 → 空串——建单面四键齐约束仅覆盖合法行，
 /// 脏行防御）；可下钻会话数 = session_refs 数组长度（非数组形态计 0）。
@@ -827,7 +827,7 @@ fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
     }
 }
 
-/// 交接单段拉取编排（M46 spec §5）：收件箱活跃单列表 → 路由过滤
+/// 交接单段拉取编排（spec §5）：收件箱活跃单列表 → 路由过滤
 /// （--machine/--agent，[`handoff_route_matches`]）→ 无鉴权信任态按
 /// trust 身份收窄（serve 未鉴权分支恒 DEFAULT_OWNER——信任态服务端列表
 /// 全量、direction 不参与；鉴权态服务端已按 direction=in 收窄到
@@ -876,17 +876,17 @@ async fn fetch_handoff_digests(
     Ok(digests)
 }
 
-/// agents-md 全文：头部 + 元信息行 + L0 段（可选，M13-TB）+ 规则/流程
-/// 两分节（空节写「（无）」）+ 项目共享两节（可选，M44 spec Part D-1）。
-/// `l0` 为 None 或空摘要时**不追加任何字节**——与 M13 前的输出逐字节
-/// 一致（零 transcripts 的零漂移铁则）。M32（spec §A1-3）起 semantic
+/// agents-md 全文：头部 + 元信息行 + L0 段（可选）+ 规则/流程
+/// 两分节（空节写「（无）」）+ 项目共享两节（可选，spec Part D-1）。
+/// `l0` 为 None 或空摘要时**不追加任何字节**——逐字节
+/// 一致（零 transcripts 的零漂移铁则）。semantic
 /// 清单经 [`semantic_sections`] 按 project 分组（无 project 条目时同样
-/// 逐字节不变）。M44 起 `project` 为 None 或双空列表时同样不追加任何
+/// 逐字节不变）。`project` 为 None 或双空列表时同样不追加任何
 /// 字节（缺省零漂移）；非空时在既有节之后追加
 /// `## 项目共享规则：<slug>（semantic）` / `## 项目共享流程：<slug>`
 /// `（procedural）` 两节（经 [`section`]→[`section_of`]，与既有节同一
 /// 渲染形状；slug 进 `## ` 层级行按 T-B6a 归一——仅展示，不改拉取键）。
-/// M46（spec §5）起 `handoffs` 非空时在项目共享两节之后追加
+/// `handoffs` 非空时在项目共享两节之后追加
 /// `## 发给我的活跃交接单` 段（每单：from 工作位标注标题 + 单据 id +
 /// note 四字段摘要 + docs 名单 + 可下钻会话数）；空切片不追加任何字节
 /// （缺省零漂移铁则）。行内值防线同 T-B6a：from/note 字段/docs name
@@ -913,7 +913,7 @@ pub(crate) fn render_agents_md(
     }
     md.push_str(&semantic_sections(semantic));
     md.push_str(&section("## 流程（procedural）", procedural));
-    // M44（spec Part D-1）：None 或双空列表零追加（缺省零漂移铁则）
+    // None 或双空列表零追加（缺省零漂移铁则）
     if let Some((slug, sem, proc)) = project.filter(|(_, s, p)| !s.is_empty() || !p.is_empty()) {
         let display = slug.split_whitespace().collect::<Vec<_>>().join(" ");
         md.push_str(&section(
@@ -925,7 +925,7 @@ pub(crate) fn render_agents_md(
             proc,
         ));
     }
-    // M46（spec §5）：交接单注入段——M44 project 段之后追加；空切片
+    // 交接单注入段——project 段之后追加；空切片
     // 零追加（缺省零漂移铁则）。行内值一律经 inline_norm/handoff_field
     // 归一（T-B6a 防线：对端用户内容不得伪造行/节结构）
     if !handoffs.is_empty() {
@@ -957,7 +957,7 @@ pub(crate) fn render_agents_md(
     md
 }
 
-/// scope 的 project 段（M32，spec §A1-3）：第三段 `split(':').nth(2)`
+/// scope 的 project 段（spec §A1-3）：第三段 `split(':').nth(2)`
 /// （`personal:<owner>:<project>` 的 project——与 encode 产侧/upgrade
 /// 继承同一抽取口径）。两段 scope / 空第三段 → None（不分组）。
 fn project_of(scope: &str) -> Option<&str> {
@@ -965,18 +965,18 @@ fn project_of(scope: &str) -> Option<&str> {
     (!p.is_empty()).then_some(p)
 }
 
-/// semantic 清单 + 项目小节（M32，spec §A1-3）：scope 带第三段 project
+/// semantic 清单 + 项目小节（spec §A1-3）：scope 带第三段 project
 /// 的条目落 `## 项目：<project>` 小节（标题形态沿既有 `## ` 节标题风格；
 /// project 按字典序排小节——确定性，同 project 归并一小节、小节内保持
 /// 列表序），无段条目留 `## 规则（semantic）` 原位。全部条目均无
-/// project 段 → 不追加任何项目小节（输出与 M32 前逐字节一致）；条目
+/// project 段 → 不追加任何项目小节（输出逐字节一致）；条目
 /// 全落项目小节时规则节写「（无）」（节恒渲染，空节占位惯例）。
 fn semantic_sections(semantic: &[MemoryDto]) -> String {
     let mut plain: Vec<&MemoryDto> = Vec::new();
     let mut by_project: std::collections::BTreeMap<&str, Vec<&MemoryDto>> =
         std::collections::BTreeMap::new();
     for m in semantic {
-        // M32: 项目分组（spec §A1-3）——scope 第三段决定归属小节
+        // 项目分组（spec §A1-3）——scope 第三段决定归属小节
         match project_of(&m.scope) {
             Some(p) => by_project.entry(p).or_default().push(m),
             None => plain.push(m),
@@ -994,14 +994,14 @@ fn semantic_sections(semantic: &[MemoryDto]) -> String {
 }
 
 /// 单分节：标题行 + 各条目（或空节占位「（无）」）；条目间空行分隔。
-/// M32 起分组条目切片是借用聚合（`&[&MemoryDto]`），本体下沉
+/// 分组条目切片是借用聚合（`&[&MemoryDto]`），本体下沉
 /// [`section_of`]；本函数保持 `&[MemoryDto]` 入参（procedural 等整列表
 /// 调用点零漂移）。
 fn section(heading: &str, mems: &[MemoryDto]) -> String {
     section_of(heading, &mems.iter().collect::<Vec<_>>())
 }
 
-/// [`section`] 的借用聚合内核（M32 semantic 项目分组共用同一渲染形状）。
+/// [`section`] 的借用聚合内核（semantic 项目分组共用同一渲染形状）。
 fn section_of(heading: &str, mems: &[&MemoryDto]) -> String {
     let mut s = format!("\n{heading}\n");
     if mems.is_empty() {
@@ -1022,7 +1022,7 @@ fn section_of(heading: &str, mems: &[&MemoryDto]) -> String {
 /// 每条一文件 `<dir>/lingtai-<id>.md`，返回生成路径（顺序同入参）。
 /// 0 条时不创建目录（--out 目录仅在有条目时创建）。
 ///
-/// 生成前先清理**本工具命名空间**的旧产物（`lingtai-*.md`，T-B6b/T8-M3）：
+/// 生成前先清理**本工具命名空间**的旧产物（`lingtai-*.md`）：
 /// 上轮生成、本轮已不在服务端的规则文件必须清掉——重生成不得留"幽灵规则"。
 /// 只清 `lingtai-` 前缀的 `.md`：--out 目录属用户，其他文件一律不动。
 pub(crate) fn write_cursor_rules(
@@ -1077,7 +1077,7 @@ pub(crate) fn render_cursor_rule(m: &MemoryDto) -> String {
     )
 }
 
-/// （M55）skill-md 落盘：每条 procedural 记忆一目录 `lingtai-<id>/SKILL.md`。
+/// skill-md 落盘：每条 procedural 记忆一目录 `lingtai-<id>/SKILL.md`。
 /// 先清理本命名空间旧目录（`lingtai-*` **目录**——注意与 cursor-rules 的
 /// 文件清理区分）防「幽灵 skill」；非 lingtai 前缀目录与 lingtai-*.md
 /// 文件不在清理面。id 防御：空/含路径分隔符/相对段/非 [a-z0-9]（name
@@ -1129,7 +1129,7 @@ fn write_skill_dirs(procedural: &[MemoryDto], dir: &Path) -> Result<Vec<PathBuf>
 
 /// 展示标题：非空 title 优先，否则 body 前 30 字（超长加省略号，
 /// 与 search 表格的 title_or_body 同口径）。
-/// 换行/连续空白一律归一为单空格（T-B6a，T8-M2）：标题要进 `### `/`# `
+/// 换行/连续空白一律归一为单空格：标题要进 `### `/`# `
 /// 层级行——原始换行会把后续行"提升"出标题层级，伪造正文结构（注入）。
 fn display_title(m: &MemoryDto) -> String {
     let raw = match m.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -1146,7 +1146,7 @@ fn display_title(m: &MemoryDto) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// note 四字段摘要的行宽上限（chars，M46 spec §5「各截断合理行宽」）：
+/// note 四字段摘要的行宽上限（chars，spec §5「各截断合理行宽」）：
 /// 80 列是 agents-md 消费终端的常规行宽。
 const HANDOFF_FIELD_MAX_CHARS: usize = 80;
 
@@ -1156,7 +1156,7 @@ fn inline_norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// note 四字段摘要行（M46 spec §5）：空白归一先行 + chars 计截断
+/// note 四字段摘要行（spec §5）：空白归一先行 + chars 计截断
 /// （display_title 的 30 字同口径计数单位），超长加省略号；空白值
 /// （缺键/非字符串/纯空白）→「（无）」占位。
 fn handoff_field(v: &str) -> String {

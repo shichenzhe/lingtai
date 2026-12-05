@@ -1,4 +1,4 @@
-//! 中英双语语言原语（M97）：Lang 归一解析 + Accept-Language q 值协商 +
+//! 中英双语语言原语：Lang 归一解析 + Accept-Language q 值协商 +
 //! `{name}` 占位符插值。纯函数零依赖，serve（Web UI）与 cli 共用。
 
 /// 语言（线上形态统一小写字符串 "zh" | "en"）。
@@ -25,7 +25,7 @@ impl Lang {
         }
     }
 
-    /// trim + 小写后的前缀归一（M97-R5 接线 spec §3.1「zh-* 区域变体映射
+    /// trim + 小写后的前缀归一（spec §3.1「zh-* 区域变体映射
     /// 到 zh」）：`zh`/`ZH`/`zh-CN` → Zh，`en`/`en-US` → En，其余（含
     /// 空串）→ None——None 由调用方决定静默回落（缺省或继续走协商链），
     /// 不吞、不报错。
@@ -43,7 +43,7 @@ impl Lang {
 
 /// Accept-Language q 值协商（RFC 7231）：只认 zh*/en* 条目，取权重最高者；
 /// 解析不出 → fallback。无 `q=` 属性的裸条目记最高权重 1.0，`q=` 值非法
-/// 亦回落 1.0；权重相同时先出现者胜（M97-R2 裁定）。
+/// 亦回落 1.0；权重相同时先出现者胜。
 pub fn negotiate(accept: &str, fallback: Lang) -> Lang {
     let mut best: Option<(f32, Lang)> = None;
     for part in accept.split(',') {
@@ -53,7 +53,7 @@ pub fn negotiate(accept: &str, fallback: Lang) -> Lang {
             Some(l) => l,
             None => continue, // 只认 zh*/en* 条目（* 与其他语言不参与）
         };
-        let mut q = 1.0f32; // RFC 7231：无 q 属性的裸条目即 1.0（M97-R2）
+        let mut q = 1.0f32; // RFC 7231：无 q 属性的裸条目即 1.0
         for attr in seg {
             let attr = attr.trim();
             if let Some(v) = attr.strip_prefix("q=") {

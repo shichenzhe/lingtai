@@ -2895,7 +2895,7 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
     };
     lt.store
         .append_event(&dream_ev(
-            "dream.encode",
+            lingtai_dream::EVENT_DREAM_ENCODE,
             serde_json::json!({"memories_created": 1}),
         ))
         .await
@@ -2903,14 +2903,14 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     lt.store
         .append_event(&dream_ev(
-            "dream.encode",
+            lingtai_dream::EVENT_DREAM_ENCODE,
             serde_json::json!({"memories_created": 2, "transcripts_scanned": 1}),
         ))
         .await
         .unwrap();
     lt.store
         .append_event(&dream_ev(
-            "dream.decay",
+            lingtai_dream::EVENT_DREAM_DECAY,
             serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2}),
         ))
         .await
@@ -3137,7 +3137,7 @@ async fn stats_dream_section_stays_five_keys_with_link_events() {
     .unwrap();
     lt.store
         .append_event(&NewEvent {
-            kind: "dream.link".into(),
+            kind: lingtai_dream::EVENT_DREAM_LINK.into(),
             actor: "dream".into(),
             payload: serde_json::json!({
                 "owner": "hjx", "candidates": 2, "confirmed": 1,
@@ -3162,7 +3162,8 @@ async fn stats_dream_section_stays_five_keys_with_link_events() {
     // 事件流面可见（additive）：dream.link 进 events_tail
     let tail = v["events_tail"].as_array().unwrap();
     assert!(
-        tail.iter().any(|e| e["kind"] == "dream.link"),
+        tail.iter()
+            .any(|e| e["kind"] == lingtai_dream::EVENT_DREAM_LINK),
         "dream.link 事件经 events_tail 可查"
     );
 }

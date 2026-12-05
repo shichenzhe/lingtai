@@ -1,10 +1,10 @@
-//! 版本链 reason 常量与编辑类判定（M4-C2，M2-FU 递延清偿）。
+//! 版本链 reason 常量与编辑类判定。
 //!
 //! `Lingtai::update` / `set_status` 调用点的 reason 字面量收口于本模块：
 //! serve 的 UI 与 REST 写路径从这儿取常量；"该 reason 是否编辑类快照"
 //! 的判定（[`is_edit_reason`]）也以本模块的前缀集为唯一事实源——新增
 //! 编辑类写入路径只需在此登记常量并沿用前缀，UI 的矛盾原因展示
-//! （跳过编辑快照，T7-M1）不再依赖逐处"知会清单"。
+//! （跳过编辑快照）不再依赖逐处"知会清单"。
 //!
 //! 非编辑类 reason（状态翻转 `ui: …` / `audit: …`、缺省
 //! `status change via REST`、rollback 快照 `rollback to version N`）
@@ -23,23 +23,23 @@ pub const EDIT_VIA_PATCH: &str = "edit via PATCH";
 /// 分支）落版本链的 reason 前缀：`watch upsert (file mtime <mtime>)`。
 pub const WATCH_UPSERT_PREFIX: &str = "watch upsert";
 
-/// watch 文件同步 upsert 的完整 reason（mtime 透传溯源，R-M2-15）。
+/// watch 文件同步 upsert 的完整 reason（mtime 透传溯源）。
 pub fn watch_upsert(mtime: f64) -> String {
     format!("{WATCH_UPSERT_PREFIX} (file mtime {mtime})")
 }
 
-/// （M51）edit 提案批准 apply 落版本链的 reason——`edit` 前缀 →
+/// edit 提案批准 apply 落版本链的 reason——`edit` 前缀 →
 /// [`is_edit_reason`] 判编辑类（UI 矛盾原因展示正确跳过）。
 pub const EDIT_PROPOSAL_APPLY: &str = "edit proposal apply";
 
-/// （M51）deprecate 提案批准置 conflict 落版本链的 reason——非
+/// deprecate 提案批准置 conflict 落版本链的 reason——非
 /// edit/watch 前缀，状态翻转语义照常展示。
 pub const DEPRECATE_PROPOSAL_APPLY: &str = "deprecate proposal apply";
 
 /// 版本链 reason 是否为**内容编辑类**快照（不携带状态语义）——UI 审核
-/// 展示用（矛盾原因向前跳过编辑快照，T7-M1）。前缀集即本模块登记的
+/// 展示用（矛盾原因向前跳过编辑快照）。前缀集即本模块登记的
 /// 编辑类 reason 全集：`EDIT_VIA_UI` / `EDIT_VIA_PATCH`（`edit` 前缀）
-/// 与 `watch_upsert(…)`；状态翻转与 rollback 快照不在此列。M51 提案
+/// 与 `watch_upsert(…)`；状态翻转与 rollback 快照不在此列。提案
 /// apply 同归属：[`EDIT_PROPOSAL_APPLY`] 沿 `edit` 前缀判编辑类；
 /// [`DEPRECATE_PROPOSAL_APPLY`] 无 edit/watch 前缀，不属编辑类。
 pub fn is_edit_reason(reason: &str) -> bool {

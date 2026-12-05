@@ -1,35 +1,35 @@
-//! UI：搜索页 `/`、审核队列 `/review`（M30 起含「自动批准（dream）」
+//! UI：搜索页 `/`、审核队列 `/review`（含「自动批准（dream）」
 //! 观测段——`memories.approved` 最近 20 条回放，spec §B4）、记忆详情页
 //! `/memories/{id}`
-//! （M2 起详情页含编辑表单、状态操作、版本历史回滚——零 JS 纯 form，
+//! （详情页含编辑表单、状态操作、版本历史回滚——零 JS 纯 form，
 //! POST 成功后 303 回详情（PRG 模式）；写路径一律走 `Lingtai` 门面，
-//! Ruling R-M2-5：索引同步与 archived 守卫不旁路）；
-//! M7 起统计页 `/stats`（只读：计数分布 + dream 五级最新报告 + 最近
+//! （索引同步与 archived 守卫不旁路）；
+//! 统计页 `/stats`（只读：计数分布 + dream 五级最新报告 + 最近
 //! 事件尾部；数据组装复用 [`crate::api::stats_view`]）；
-//! M9-T2 起治理页 `/acl`（超管可视：scope ACL 列表 + 增删改表单，
+//! 治理页 `/acl`（超管可视：scope ACL 列表 + 增删改表单，
 //! 303 PRG、零 JS；顶部导航对超管附管理链接，见 [`nav_admin_links`]）；
-//! M15 Task B 起账号管理页 `/users`（超管可视：users 表列表 + 建号表单 +
+//! 账号管理页 `/users`（超管可视：users 表列表 + 建号表单 +
 //! 重置/禁用/启用/删除；token 创建/重置后在结果页**一次性**显示——不走
 //! 303（重定向即丢），再次 GET 不可复得；锁死/校验失败以横幅重渲染）；
-//! M50 Task 7 起行内扩「设为/撤销超管」表单（REST PATCH 同 DAO 同审计）
-//! 与令牌管理子页 `/users/{u}/tokens`（label/created_at/到期〔M54：
+//! 行内扩「设为/撤销超管」表单（REST PATCH 同 DAO 同审计）
+//! 与令牌管理子页 `/users/{u}/tokens`（label/created_at/到期〔
 //! `—`=永久 / RFC3339 串〕列表、行级吊销与重置换发；吊销 303 PRG 回子页）；
-//! M23 起 SVG 邻域页 `/graph`（R-M23-4：服务端渲染 SVG——种子居中辐射
+//! SVG 邻域页 `/graph`（服务端渲染 SVG——种子居中辐射
 //! 布局、边深浅映射 weight、reason 悬停提示、节点 href 点击=新种子；
 //! 纯 SVG 零 JS，门与 `/api/graph` 同套，见 [`graph_page`]）；
-//! M44 Task 6 起项目归属页 `/project-team`（超管可视：project_team 表
+//! 项目归属页 `/project-team`（超管可视：project_team 表
 //! 列表 + set 表单 + 行删除，303 PRG、零 JS；门与 REST `/api/project-team`
 //! 同套 `acl_management_denied`，见 [`project_team_page`]）。
-//! M48 Task 8 起团队管理页 `/teams`（超管可视：team_members 成员表 +
+//! 团队管理页 `/teams`（超管可视：team_members 成员表 +
 //! scope_meta 档位表 + 三表单 set/delete/meta，303 PRG、零 JS；门与 REST
 //! `/api/teams*`/`/api/scope-meta*` 同套 `team_management_denied`/
 //! `scope_meta_management_denied`，见 [`teams_page`]；天花板违例以 409
 //! 明细页呈现——UI 写点与 REST 四收口同判）。
-//! M9-T3 起执行面：读页走已认证全局门（跨库搜索/队列/统计，同 REST
+//! 读页走已认证全局门（跨库搜索/队列/统计，同 REST
 //! 口径——README 治理节）；详情页读 = reader、编辑表单 = writer、状态
 //! 翻转/回滚 = admin，全部按条目 scope 精确判（403 HTML 页
 //! [`ui_forbidden`]）；actor 审计有身份模式记 `human:<user>`（表单
-//! actor 字段仅无鉴权模式生效，R-M9-5）。
+//! actor 字段仅无鉴权模式生效）。
 //!
 //! 零外部 JS/CDN，样式内嵌 `<style>`。XSS 规则（控制器补充）：
 //! 所有动态文本先经 [`html_escape`]；snippet（tantivy `to_html()` 产物，
@@ -48,6 +48,7 @@ use lingtai_graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_store::backend::Role;
 use lingtai_types::i18n::Lang;
 use lingtai_types::model::Memory;
+use lingtai_types::text::truncate_chars_ellipsis;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -67,40 +68,40 @@ pub fn router() -> Router<Arc<AppState>> {
         // 迭代——见 ui_static_asset 文档）+ 静态前端试点入口
         .route("/static/{*path}", get(ui_static_asset))
         .route("/app/{*path}", get(app_page))
-        // M50 Task 7（spec §3）：令牌管理子页（超管门；label/created_at
+        // （spec §3）令牌管理子页（超管门；label/created_at
         // 列表 + 行级吊销 + 重置换发表单）
-        // M44 Task 6（spec Part C，R-M44-5）：项目归属管理页 + 写路径
-        // M48 Task 8（spec §5）：团队成员名册 + 档位管理页 + 写路径（与
+        // （spec Part C）项目归属管理页 + 写路径
+        // （spec §5）团队成员名册 + 档位管理页 + 写路径（与
         // /acl、/project-team 同位挂法）
         // 2026-11-30 起 transcript 下钻页：从详情页 sources 的 `lt:t:`
         // 指针进——双语义（指针解析/行 id 直读）与 REST 同口径，owner
         // 恒取请求者身份（UI 不收 owner 参数）
-        // 2026-11-30 起交接单 UI 面（M46 REST 八路由的 UI 皮）：列表/
+        // 2026-11-30 起交接单 UI 面（REST 八路由的 UI 皮）：列表/
         // 详情 + 五状态转移（accept/done/cancel/redirect/decline）——
         // 门与动作语义照搬 REST（handoff_action_ctx 单点复用），303 PRG
         // 2026-12-01 起交接单后续两块管理闭环：webhooks 订阅管理页
-        // （M64 五路由 UI 皮，secret 一次性显示沿 token 先例）+ 矛盾
-        // 人工裁决队列（M86 A3 resolve 的 UI 面，review 页第四段）
-        // 2026-12-01 第二批：transcripts 会话底账列表/检索页（M53 面）
-        // + 实体清单/邻域页（M89 面，清单行直达实体邻域 SVG/表）
+        // （五路由 UI 皮，secret 一次性显示沿 token 先例）+ 矛盾
+        // 人工裁决队列（resolve 的 UI 面，review 页第四段）
+        // 2026-12-01 第二批：transcripts 会话底账列表/检索页（transcripts 底账面）
+        // + 实体清单/邻域页（实体图谱面，清单行直达实体邻域 SVG/表）
         .route("/graph/entities", get(entities_page))
-        // M23（spec §12.19，R-M23-4）：SVG 邻域页（additive——既有路由零触碰）
+        // （spec §12.19）SVG 邻域页（additive——既有路由零触碰）
         .route("/graph", get(graph_page))
-        // M50 Task 7（spec §3）：设/撤超管表单 + 令牌行级吊销（均超管门，
+        // （spec §3）设/撤超管表单 + 令牌行级吊销（均超管门，
         // 对称 ui_users_disable 先例；set-admin 与 REST PATCH 同 DAO 同审计）
         .route("/ui/export", get(export_page))
         .route("/ui/export/download", get(export_download))
 }
 
 /// 顶部导航是否附管理链接（`/acl` 治理 + `/users` 账号 + `/project-team`
-/// 项目归属 + `/teams` 团队管理，M9-T2/M15/M44/M48）：无鉴权模式（无身份
+/// 项目归属 + `/teams` 团队管理）：无鉴权模式（无身份
 /// 注入）恒显示——内网信任态，与管理端点同口径开放；鉴权模式仅超管
 /// （非超管不见入口，直达由页内权限门 403）。
 pub(crate) fn nav_admin_links(auth: Option<&AuthContext>) -> bool {
     auth.map(|c| c.is_super).unwrap_or(true)
 }
 
-/// 构造 UI 请求授权门（同 [`crate::api::guard_of`]，M9-T3）。
+/// 构造 UI 请求授权门（同 [`crate::api::guard_of`]）。
 async fn guard_of(
     st: &Arc<AppState>,
     auth: Option<Extension<AuthContext>>,
@@ -111,13 +112,13 @@ async fn guard_of(
 }
 
 /// UI 面 403 页（与 REST 的 JSON 403 同判不同皮）：越权事实回显
-/// scope 与所需角色，所有动态文本经 [`html_escape`]。文案键化（M97），
+/// scope 与所需角色，所有动态文本经 [`html_escape`]。文案键化，
 /// zh 表条目 = 原文逐字——zh 渲染零漂移。
 fn ui_forbidden(d: &Denial, lang: Lang) -> Response {
     let needed = d.needed.as_str();
     (
         StatusCode::FORBIDDEN,
-        // M97 终审 F-1：壳语言随请求（原 page() 硬编码 zh 壳嵌英文正文，
+        // 壳语言随请求（原 page() 硬编码 zh 壳嵌英文正文，
         // auth.rs login_page 同款 page_named 直传 lang 形态）。
         Html(page_named(
             lang,
@@ -142,7 +143,7 @@ fn ui_forbidden(d: &Denial, lang: Lang) -> Response {
 }
 
 // ---- 实体清单/邻域页 /graph/entities（2026-12-01，UI 补全第二批）：
-// M89 实体图谱 REST 面（`GET /api/graph/entities` + entities_for 清单）
+// 实体图谱 REST 面（`GET /api/graph/entities` + entities_for 清单）
 // 的 UI 皮。 ----
 
 /// 实体页 query：无 seed = scope 维度清单；seed 在场 = 邻域视图（hops
@@ -157,8 +158,8 @@ struct EntitiesBrowseQuery {
 /// `GET /graph/entities`：实体清单 + 邻域双视图（零 JS）。scope 归一与
 /// Reader 门照搬 REST `entity_graph_view`（`personal_default` 兜底 +
 /// `denied` 403）；邻域经 [`Lingtai::entity_neighborhood`]（双 miss →
-/// 404 页，R-M89-3）；实体数据的 scope 过滤由 `entities_for`/关系查询
-/// 天然收口（M18），不做 personal 前缀门（显式查询面语义）。
+/// 404 页）；实体数据的 scope 过滤由 `entities_for`/关系查询
+/// 天然收口，不做 personal 前缀门（显式查询面语义）。
 async fn entities_page(
     State(st): State<Arc<AppState>>,
     Query(p): Query<EntitiesBrowseQuery>,
@@ -189,7 +190,7 @@ async fn entities_page(
         Err(msg) => return graph_bad_request_page(&msg, acl_link, lang),
     };
     let sub = match st.lt.entity_neighborhood(seed, &scope, hops).await {
-        // 双 miss（canonical + 别名）→ 404 页（判定源在 core，R-M89-3）
+        // 双 miss（canonical + 别名）→ 404 页（判定源在 core）
         Ok(Some(sub)) => sub,
         Ok(None) => {
             return (
@@ -264,7 +265,7 @@ async fn entities_page(
         let src_mem = format!(
             "<a href=\"/memories/{}\">{}</a>",
             urlencode(&e.source_memory_id),
-            html_escape(&truncate_chars(&e.source_memory_id, 12))
+            html_escape(&truncate_chars_ellipsis(&e.source_memory_id, 12))
         );
         edges_t.push_str(&format!(
             "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{src_mem}</td></tr>\n",
@@ -449,7 +450,7 @@ const STATIC_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/static");
 /// GET /static/{*path}：静态资源泛型服务（css/js/html，试点静态前端
 /// [`static/html`] 的基建）。**磁盘直读优先**（源码树绝对路径 → CWD
 /// 相对），`app.css` 缺文件回退 [`STYLE_EMBEDDED`]（安装形态单二进制
-/// 兜底——仅样式有内嵌副本，试点期其余资源 404）。防穿越（M82 同款
+/// 兜底——仅样式有内嵌副本，试点期其余资源 404）。防穿越（同款
 /// 姿势）：拒绝 `..` 分量与空段，段字符白名单外的直接 404；content-type
 /// 按扩展名映射。dev 改任意静态文件保存即生效（浏览器强刷），零编译
 /// 零重启；`no-cache` 保迭代正确性。
@@ -489,7 +490,7 @@ async fn ui_static_asset(Path(path): Path<String>) -> Response {
 /// 免编译迭代；缺文件 404——试点期不内嵌）。数据面全走既有 REST
 /// （cookie/Bearer/X-Lingtai-Token 三通道等价，same-origin fetch 自动
 /// 携带 cookie——已登录无缝，401 由前端跳 /login）。
-/// M97 起 html 壳页做服务端语言替换（lang != zh 时）：`<html lang>`
+/// html 壳页做服务端语言替换（lang != zh 时）：`<html lang>`
 /// 属性 + `<title>` 换译（磁盘文件不动，按 zh 原文小表匹配）+ login 页
 /// 表单文案标记替换（Task 5，见 [`LOGIN_SWAP`]）；zh 路径
 /// **字节级不变**，非 html 扩展名直通。
@@ -534,7 +535,7 @@ async fn app_page(Path(path): Path<String>, headers: axum::http::HeaderMap) -> R
     (StatusCode::NOT_FOUND, "not found".to_string()).into_response()
 }
 
-/// 壳页服务端语言替换（M97，仅 en 等 zh 之外语言调用；`page` = 去扩展名
+/// 壳页服务端语言替换（仅 en 等 zh 之外语言调用；`page` = 去扩展名
 /// 页名）：`<html lang="zh"` 前缀换语（保留标签其余属性，如
 /// data-bs-theme）+ `<title>` 内文按 zh 原文小表换译 + login 页的表单
 /// 文案标记替换（[`LOGIN_SWAP`]——登录页是零 JS 表单，无客户端字典
@@ -557,7 +558,7 @@ fn localize_shell(b: &[u8], lang: Lang, page: &str) -> Vec<u8> {
     body.into_bytes()
 }
 
-/// login 静态页表单文案标记替换表（M97 Task 5）：(原文标记, 字典键)——
+/// login 静态页表单文案标记替换表：(原文标记, 字典键)——
 /// 标记是 login.html 源里的**含锚定标签整段原文**（防裸文本子串误伤），
 /// 换译值单源取自 `locales/ui.yml` 对应键（en 值与 yml en 字段恒一致——
 /// 不是镜像而是同一次取值；zh 字段须与标记逐字相等，由
@@ -678,7 +679,7 @@ fn excerpt(body: &str) -> String {
     first_line.chars().take(60).collect()
 }
 
-// ---- M23（spec §12.19，R-M23-4）：/graph SVG 邻域页（零 JS） ----
+// ---- （spec §12.19）/graph SVG 邻域页（零 JS） ----
 
 /// 辐射布局常量（v1 最小辐射布局，不做力导向）：种子居中原点，hop=1
 /// 内环半径 [`GRAPH_RING_R1`]、hop=2 外环 [`GRAPH_RING_R2`]；viewBox 留
@@ -723,7 +724,7 @@ fn graph_hops(seed: &str, edges: &[GraphEdge]) -> HashMap<String, u32> {
     hops
 }
 
-/// 辐射布局纯函数（R-M23-4）：种子（hop 0）居中原点；hop=1 内环 /
+/// 辐射布局纯函数：种子（hop 0）居中原点；hop=1 内环 /
 /// hop≥2 外环，同环角度均分、起点固定 [`GRAPH_ANGLE_START`]；环内按 id
 /// 升序布位——**同输入同输出，且与输入顺序无关**（确定性，单测锁定）。
 /// 返回 `(id, x, y)`（SVG 坐标系，y 向下）。
@@ -800,16 +801,6 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// 标题截断（按字符，防 UTF-8 边界 panic）：超限取前 `max` 字符 + `…`。
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max).collect();
-        format!("{cut}…")
-    }
-}
-
 #[derive(Deserialize)]
 struct GraphPageQuery {
     seed: Option<String>,
@@ -817,7 +808,7 @@ struct GraphPageQuery {
     scope: Option<String>,
 }
 
-/// `GET /graph?seed=…&hops=1|2&scope=`：SVG 邻域页（M23，R-M23-4——零
+/// `GET /graph?seed=…&hops=1|2&scope=`：SVG 邻域页（零
 /// JS 服务端渲染）。与 /api/graph 同一套参数与门（hops 预检 400 HTML
 /// 页 / scope guard / 种子悬空 404 页 / 行级 fail-closed 第二道）；另加
 /// **种子本体 reader 门**（详情页同款）：本页渲染种子标题等元数据，
@@ -842,7 +833,7 @@ async fn graph_page(
         Ok(h) => h,
         Err(msg) => return graph_bad_request_page(&msg, acl_link, lang),
     };
-    // 种子存在性（R-M23-9）+ 种子本体 reader 门（本页渲染种子内容）
+    // 种子存在性+ 种子本体 reader 门（本页渲染种子内容）
     let m = match st.lt.get(&seed).await {
         Ok(Some(m)) => m,
         Ok(None) => return not_found_response(acl_link, lang),
@@ -1075,7 +1066,7 @@ fn svg_node(
     scope_param: Option<&str>,
 ) -> String {
     let full_title = n.title.as_deref().unwrap_or(&n.id);
-    let label = truncate_chars(full_title, GRAPH_TITLE_MAX);
+    let label = truncate_chars_ellipsis(full_title, GRAPH_TITLE_MAX);
     let (sw, so) = node_style(hop);
     let mut href = format!("/graph?seed={}&hops={hops}", urlencode(&n.id));
     if let Some(s) = scope_param {
@@ -1101,7 +1092,7 @@ fn svg_node(
     )
 }
 
-/// 通用 404 详情页（原 M1 记忆详情 404，现服务导出等保留页）。
+/// 通用 404 详情页（原记忆详情 404，现服务导出等保留页）。
 fn not_found_response(acl_link: bool, lang: Lang) -> Response {
     (
         StatusCode::NOT_FOUND,
@@ -1142,7 +1133,7 @@ fn export_denied(auth: Option<&AuthContext>) -> bool {
 fn export_forbidden_response(lang: Lang) -> Response {
     (
         StatusCode::FORBIDDEN,
-        // M97 终审 F-1：壳语言随请求（同 ui_forbidden 形态）。
+        // 壳语言随请求（同 ui_forbidden 形态）。
         Html(page_named(
             lang,
             &crate::i18n::ui_t(lang, "err.forbidden.title"),
@@ -1169,7 +1160,7 @@ async fn export_page(
     if export_denied(auth.as_deref()) {
         return export_forbidden_response(lang);
     }
-    // M97 终审 F-1：壳语言随请求（同 ui_forbidden 形态）。
+    // 壳语言随请求（同 ui_forbidden 形态）。
     Html(page_named(
         lang,
         &crate::i18n::ui_t(lang, "export.title"),
@@ -1219,7 +1210,7 @@ async fn export_download(
         .max_chars
         .unwrap_or(lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS);
 
-    // M62：scope 过滤参数列表形（单值 vec 同旧语义——机械适配）
+    // scope 过滤参数列表形（单值 vec 同旧语义——机械适配）
     let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
     let mems = match st
         .lt
@@ -1246,7 +1237,7 @@ async fn export_download(
 
     let now = chrono::Utc::now();
     let mut md = format!(
-        "# lingtai export\n\n\
+        "# lingtai memory export\n\n\
          - generated: {}\n\
          - scope filter: {}\n\
          - memories: {} rows（全状态）\n\
@@ -1462,12 +1453,15 @@ mod tests {
 
     #[test]
     fn graph_title_truncates_on_char_boundary() {
-        assert_eq!(truncate_chars("短标题", 12), "短标题");
+        assert_eq!(truncate_chars_ellipsis("短标题", 12), "短标题");
         let long = "乙邻居超长标题需要截断处理才行";
         // take(9)：乙邻居超长标题需要（9 字符）+ …
-        assert_eq!(truncate_chars(long, 9), "乙邻居超长标题需要…");
-        assert_eq!(truncate_chars(long, 12), "乙邻居超长标题需要截断处…");
-        assert_eq!(truncate_chars("", 12), "");
+        assert_eq!(truncate_chars_ellipsis(long, 9), "乙邻居超长标题需要…");
+        assert_eq!(
+            truncate_chars_ellipsis(long, 12),
+            "乙邻居超长标题需要截断处…"
+        );
+        assert_eq!(truncate_chars_ellipsis("", 12), "");
     }
 
     #[test]

@@ -1,13 +1,13 @@
-//! dream 敏感信息过滤（M11，spec §12.7-2）：共享正则脱敏库。
+//! dream 敏感信息过滤（spec §12.7-2）：共享正则脱敏库。
 //!
 //! [`redact_text`] 以固定规则族对文本做逐规则替换：命中片段替换为
 //! `[REDACTED:<类>]` 标记，返回 `(脱敏后文本, 命中计数)`。规则族覆盖
-//! （brief 指定全模式 + M12 扩族四模式，spec §12.8-2）：api key 前缀族 /
+//! （brief 指定全模式 + 扩族四模式，spec §12.8-2）：api key 前缀族 /
 //! AKIA / Google AIza / ghp_ / glpat- / xoxb- 与 xoxe- / JWT / Bearer /
 //! password 赋值 / 带凭证连接串 / 无 scheme 凭据对 user:pass@host /
 //! 私钥块（完整 + 截断半截）。
 //!
-//! 消费方（lingtai-dream 五级 LLM 管道，R-M11-1）：
+//! 消费方（lingtai-dream 五级 LLM 管道）：
 //! - **输入侧**：transcript content / 记忆 title+body 送 LLM 前脱敏
 //!   （顺带保护 LLM 服务日志）；顺序上**先脱敏后截断**（preflight A1：
 //!   脱敏标记不吃 24k 窗口预算——先截断后脱敏会让替换标记占用窗口，
@@ -15,7 +15,7 @@
 //! - **产出侧**：LLM 产出的 memory body 入库前再过一遍（双重过滤——
 //!   截断边界半截 token、LLM 自行补全/复读的凭据由第二道网兜住）。
 //!
-//! decay 级纯规则无 LLM，不接（R-M11-1）。
+//! decay 级纯规则无 LLM，不接。
 //!
 //! 关态（`[dream] redact = false`）由调用方短路（直通不过滤）；本模块
 //! 无配置。标记文本自守恒：`[REDACTED:<类>]` 不再被任何规则命中
@@ -33,7 +33,7 @@ const RULES: &[(&str, &str)] = &[
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         "private_key",
     ),
-    // 截断私钥块（M12 扩族）：BEGIN 在场、END 缺席（日志/窗口截断的半截
+    // 截断私钥块（扩族）：BEGIN 在场、END 缺席（日志/窗口截断的半截
     // 私钥）。完整块已被上一条整体吃掉，能到此的 BEGIN 必是截断残留：
     // 头行 + 后续整行 base64（行长 1..=4096，R1 放宽——旧下限 20/尾行
     // 上限 76 会让超长尾行残留泄露、多条短体行提前停）+ 尾行半截
@@ -49,7 +49,7 @@ const RULES: &[(&str, &str)] = &[
         r#"(?i)\b[a-z][a-z0-9+.\-]{1,20}://[^\s/:@"']+:[^\s/@"']+@[^\s"'>]+"#,
         "conn_string",
     ),
-    // 无 scheme 凭据对（M12 扩族）：user:pass@host 直连串写法（无 // 前缀
+    // 无 scheme 凭据对（扩族）：user:pass@host 直连串写法（无 // 前缀
     // 形态；scheme 形态已被上一条吃掉）。host 须至少一个点（IP/域名），
     // 裸词 host 的「12:30@noon」类时间样放过；端口并入替换。已知保守
     // 边界（R1 声明）：mailto: 等单冒号 URI 与 C:\Users\foo@bar.com 类
@@ -69,7 +69,7 @@ const RULES: &[(&str, &str)] = &[
     ),
     // api key 前缀族（OpenAI/Anthropic 等以 sk- 起头的长随机串）
     (r"\bsk-[A-Za-z0-9_\-]{16,}", "api_key"),
-    // Google API key（M12 扩族）：AIza + 恰 35 位
+    // Google API key（扩族）：AIza + 恰 35 位
     (r"\bAIza[0-9A-Za-z_\-]{35}", "google_key"),
     // AWS Access Key ID（AKIA + 16 位大写字母数字）
     (r"\bAKIA[0-9A-Z]{16}", "aws_key"),
@@ -78,7 +78,7 @@ const RULES: &[(&str, &str)] = &[
     (r"\bgithub_pat_[A-Za-z0-9_]{20,}", "github_token"),
     // GitLab token
     (r"\bglpat-[A-Za-z0-9_\-]{16,}", "gitlab_token"),
-    // Slack token（xoxb-/xoxa-/xoxp-/xoxs-/xoxr- 及 xoxe- refresh 族，M12 扩）
+    // Slack token（xoxb-/xoxa-/xoxp-/xoxs-/xoxr- 及 xoxe- refresh 族，扩族）
     (r"\bxox[abprse]-[A-Za-z0-9\-]{10,}", "slack_token"),
     // password 赋值（password/passwd/pwd + 可选引号 + 分隔 + 值；整段替换，
     // 值吃到空白/常见收尾符，`[`/`]` 排除保证标记文本不被再命中——幂等）

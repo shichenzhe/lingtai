@@ -78,12 +78,12 @@ fn cursor_mcp_path(home: &Path) -> PathBuf {
     home.join(".cursor/mcp.json")
 }
 
-/// Gemini CLI 配置（M63）：mcpServers 块所在。
+/// Gemini CLI 配置：mcpServers 块所在。
 fn gemini_settings_path(home: &Path) -> PathBuf {
     home.join(".gemini/settings.json")
 }
 
-/// OpenCode 配置（M63）：mcp 块所在（XDG 形态目录）。
+/// OpenCode 配置：mcp 块所在（XDG 形态目录）。
 fn opencode_config_path(home: &Path) -> PathBuf {
     home.join(".config/opencode/opencode.json")
 }
@@ -112,7 +112,7 @@ fn write_text(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-// ---- JSON merge 公共骨架（M63 DRY：cursor / gemini-cli / opencode /
+// ---- JSON merge 公共骨架（DRY：cursor / gemini-cli / opencode /
 // claude-code 两文件共用；错误文案与行为沿既有三家零漂移） ----
 
 /// 读 JSON 配置作 merge 载体：文件缺失 = 空对象新建；损坏 JSON / 顶层非
@@ -322,7 +322,7 @@ pub(crate) fn install_cursor(home: &Path, exe_path: &Path) -> Result<Vec<String>
     )])
 }
 
-/// 写 ~/.gemini/settings.json 的 mcpServers.lingtai（M63；JSON merge，形态
+/// 写 ~/.gemini/settings.json 的 mcpServers.lingtai（JSON merge，形态
 /// 同 cursor——command/args 两键）。返回动作描述行。
 pub(crate) fn install_gemini_cli(home: &Path, exe_path: &Path) -> Result<Vec<String>> {
     let path = gemini_settings_path(home);
@@ -339,7 +339,7 @@ pub(crate) fn install_gemini_cli(home: &Path, exe_path: &Path) -> Result<Vec<Str
     )])
 }
 
-/// 写 ~/.config/opencode/opencode.json 的 mcp.servers.lingtai（M63；JSON
+/// 写 ~/.config/opencode/opencode.json 的 mcp.servers.lingtai（JSON
 /// merge。opencode 两条异构：键路径两级〔V2 规范——mcp 下直挂服务器名
 /// 的 V1 扁平形官方 schema 已标 deprecated，不写〕+ 条目为 type=local 与
 /// command argv 数组〔exe 与子命令同列〕，非 command/args 两键形）。
@@ -392,13 +392,13 @@ pub(crate) fn uninstall_cursor(home: &Path) -> Result<Vec<String>> {
     uninstall_json_mcp_entry(&cursor_mcp_path(home), &["mcpServers"])
 }
 
-/// 删 ~/.gemini/settings.json 的 mcpServers.lingtai 键（M63；幂等语义同
+/// 删 ~/.gemini/settings.json 的 mcpServers.lingtai 键（幂等语义同
 /// cursor——键不存在不重写、容器保留）。
 pub(crate) fn uninstall_gemini_cli(home: &Path) -> Result<Vec<String>> {
     uninstall_json_mcp_entry(&gemini_settings_path(home), &["mcpServers"])
 }
 
-/// 删 ~/.config/opencode/opencode.json 的 mcp.servers.lingtai 键（M63；
+/// 删 ~/.config/opencode/opencode.json 的 mcp.servers.lingtai 键（
 /// V2 两级键路径，幂等语义同上）。
 pub(crate) fn uninstall_opencode(home: &Path) -> Result<Vec<String>> {
     uninstall_json_mcp_entry(&opencode_config_path(home), &["mcp", "servers"])
@@ -493,7 +493,7 @@ fn strip_ours_from_hook_wrappers(arr: &mut Vec<serde_json::Value>, hooks_dir_pre
 
 /// 在 text[start..] 中定位结束标记；缺失则报"标记段未闭合"错（带文件路径
 /// 上下文）——静默跳过会让 install 追加双段、uninstall 永不收敛。
-/// M88 参数化：end_marker 由调用方传入（install 记忆规范段与 generate claude-md
+/// end_marker 由调用方传入（install 记忆规范段与 generate claude-md
 /// 记忆清单段两套 marker 共用此定位算法）。
 pub(crate) fn find_marker_end(
     text: &str,
@@ -520,8 +520,8 @@ pub(crate) fn find_marker_end(
 /// 存在未闭合起始标记时报错。返回 (新文本, 是否删过段)。install 的
 /// "清空旧段再追加一段"与 uninstall 的"删段"共用——install 恒收敛为恰一段，
 /// 不做逐段替换（多段旧文件会残留多段输出）。
-/// M88 参数化：marker 对由调用方传入（generate claude-md 复用，行为同构）。
-/// M93 T3（M88-M2 薄加固）：段删除后顺带清「孤立 END 残行」——历史版本
+/// marker 对由调用方传入（generate claude-md 复用，行为同构）。
+/// 段删除后顺带清「孤立 END 残行」——历史版本
 /// 算法曾可能留下无 START 配对、恰等于 END 常量的行；那是灵台产物非用户
 /// 手写内容，清之安全且永不增长。逐行 trim 整行比较（行内含 marker 的
 /// 普通行不动）；段内 END 已随段删除不会双重处理；尾空行收口保持在过滤
@@ -690,7 +690,7 @@ pub(crate) fn install_claude_code(home: &Path, exe_path: &Path) -> Result<Vec<St
 /// 删 ~/.claude.json 的 mcpServers.lingtai 键。文件缺失/键缺失/mcpServers
 /// 非对象 = 幂等无操作（不重写文件）；JSON 解析失败报错带路径上下文。
 fn uninstall_claude_mcp(home: &Path) -> Result<Option<String>> {
-    // M63 收口进 uninstall_json_mcp_entry（行为/文案零漂移），Option 形仅
+    // 收口进 uninstall_json_mcp_entry（行为/文案零漂移），Option 形仅
     // 适配四件套聚合（[].is_empty() → None，取首行动作行）
     uninstall_json_mcp_entry(&claude_json_path(home), &["mcpServers"]).map(|mut lines| {
         if lines.is_empty() {

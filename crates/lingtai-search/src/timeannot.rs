@@ -1,17 +1,17 @@
-//! 时间标注纯函数模块（M91 T4，spec 2026-11-29 §1.3-2/§1.3-4）：
+//! 时间标注纯函数模块（spec 2026-11-29 §1.3-2/§1.3-4）：
 //! transcript 检索命中的**确定性**时间渲染原语——无 LLM、无 IO、无状态。
 //!
 //! 三个消费口：
 //! - [`natural_date`]：RFC3339 → 自然日期写法 `16 June 2023 (Friday)`
 //!   （固定英文写法——语料为英文，与 locale 无关；解析失败原样返回，
-//!   M60 fail-open 精神）；
+//!   fail-open 精神）；
 //! - [`annotate_relative_times`]：正文相对表达标注
 //!   `yesterday [i.e. 21 February 2023]`（anchor = now 锚；已知模式外
 //!   原文保持）；
 //! - [`render_past_conversation`]：MCP snippet 与 eval QA 上下文构造的
 //!   统一组装单点（框架标签 + 日期前缀 + 相对标注——两消费面零分叉，
 //!   spec §1.3-2「渲染面统一走 timeannot」）；
-//! - [`TranscriptRender`]（M91 T8c，R-M91-15）：渲染模式开关——full
+//! - [`TranscriptRender`]：渲染模式开关——full
 //!   走三件套（缺省零漂移），plain 裸 snippet 三剥（消融跑数分离
 //!   渲染增益）。
 //!
@@ -65,7 +65,7 @@ pub fn natural_date(rfc3339: &str) -> String {
                 WEEKDAYS[d.weekday().num_days_from_monday() as usize]
             )
         }
-        // fail-open（M60 精神）：坏值不炸渲染面，原样透出由消费方裁量
+        // fail-open：坏值不炸渲染面，原样透出由消费方裁量
         Err(_) => rfc3339.to_string(),
     }
 }
@@ -126,7 +126,7 @@ fn weekday_anchored(
     }
 }
 
-/// 相对表达标注：anchor 为 now 锚。已知模式外原文保持（M60 fail-open
+/// 相对表达标注：anchor 为 now 锚。已知模式外原文保持（fail-open
 /// 精神）。覆盖：yesterday / tomorrow / last <weekday> / next <weekday> /
 /// <n> days ago / in <n> days / last week / next week（大小写不敏感，
 /// 词边界匹配）。命中形态：`<原文> [i.e. 21 February 2023]`（保留原
@@ -216,7 +216,7 @@ pub fn annotate_relative_times(text: &str, anchor: chrono::DateTime<chrono::Utc>
     out
 }
 
-/// M91 T4 渲染组装单点（spec §1.3-2/§1.3-4）：框架标签 + 自然日期前缀 +
+/// 渲染组装单点（spec §1.3-2/§1.3-4）：框架标签 + 自然日期前缀 +
 /// 相对表达标注。`index` 为 1 起序号（消费方按序引用）；`at` = 事件时间
 /// RFC3339 原值；`content` = 段正文（snippet 面，调用方已截断）；`anchor`
 /// = now 锚（相对表达解析基准）。MCP snippet 与 eval QA 上下文构造统一
@@ -234,7 +234,7 @@ pub fn render_past_conversation(
     )
 }
 
-/// transcript snippet 渲染模式（M91 T8c，R-M91-15，`[search]
+/// transcript snippet 渲染模式（`[search]
 /// transcript_render`）：
 /// - [`TranscriptRender::Full`]（**缺省** = "full"）：现行三件套渲染
 ///   （[`render_past_conversation`] 单点——框架标签 + 自然日期前缀 +
@@ -243,7 +243,7 @@ pub fn render_past_conversation(
 ///   （无 `<past_conversation index>` 包裹、无 `[16 June 2023 (Friday)]`
 ///   日期前缀、无 `yesterday [i.e. …]` 相对标注，content 原样透传；
 ///   前 200 字符截断在上游 snippet 构造面，口径不变）。消融跑数借此
-///   分离渲染增益（R-M91-15）。
+///   分离渲染增益。
 ///
 /// 未知值由 serde 在配置解析层直接拒绝（`rename_all = "lowercase"`，
 /// 沿 [`crate::vector::RerankFormat`] 配置枚举先例——serve `SearchCfg`
@@ -259,7 +259,7 @@ pub enum TranscriptRender {
 }
 
 impl TranscriptRender {
-    /// 渲染分派单点（M91 T8c）：full 走 [`render_past_conversation`]
+    /// 渲染分派单点：full 走 [`render_past_conversation`]
     /// 三件套；plain 裸 `content` 透传。签名与 full 面对齐（`index`/
     /// `at`/`anchor` plain 臂不消费）——消费方 [`TranscriptRender::
     /// render`] 一口进出，不自持 match。
@@ -372,7 +372,7 @@ mod tests {
         );
     }
 
-    /// 渲染模式分派（M91 T8c，R-M91-15）：full = 现行三件套逐字节恒等
+    /// 渲染模式分派：full = 现行三件套逐字节恒等
     /// （与 [`render_past_conversation`] 直调同串——零漂移）；plain =
     /// 裸 content 三剥（无框架标签 / 无日期前缀 / 无相对标注）。
     /// 缺省 = full（不写键行为不变）。

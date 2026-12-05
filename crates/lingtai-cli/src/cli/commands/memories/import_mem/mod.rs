@@ -1,6 +1,6 @@
 //! 他牌记忆/rules 导入 `lingtai memory import`（入库编排，spec §1/§3）。
 //!
-//! 编排链（R-M59-3/4）：文件收集（`--path` 目录递归 `.md`/`.mdc` 或单文件）
+//! 编排链：文件收集（`--path` 目录递归 `.md`/`.mdc` 或单文件）
 //! → 逐文件 [`parsers::parse_file_with_format`]（auto 先逐文件嗅探）→
 //! `--scope`/`--type` 批级覆盖（覆盖含解析值；type 缺省 `semantic`）→
 //! mtime（epoch 秒）→ source 键 `import:<fmt>:<rel>#<n>`（跨文件唯一，
@@ -24,8 +24,8 @@
 //! agents-md 来源 ULID）无法经本通道上送——upsert-by-source 端点只收单个
 //! `source` 键，update 分支仅在「请求 source 精确命中既有条目」时合并
 //! sources，PATCH/edit-proposal 均不经 sources，POST /api/memories（可带
-//! sources）恒落 pending 违反 R-M59-3 直 active 裁定。导入条目的机器
-//! source 即 `import:` 键（溯源留驻源文件，spec R-M59-4 认领口不受影响）。
+//! sources）恒落 pending 违反直 active 裁定。导入条目的机器
+//! source 即 `import:` 键（溯源留驻源文件，认领口不受影响）。
 
 pub mod parsers;
 
@@ -44,7 +44,7 @@ use parsers::{Format, ParsedEntry, parse_file, parse_file_with_format};
 
 /// 单请求整体超时（watch/ingest 同额）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// source 键前缀（R-M59-4：非 `lt:` 前缀合法惰性；服务端
+/// source 键前缀（非 `lt:` 前缀合法惰性；服务端
 /// `memories_by_source_prefix("import:")` 现成认领口）。
 const SOURCE_PREFIX: &str = "import:";
 /// `--type` 缺省（spec §1）。
@@ -280,10 +280,10 @@ pub(crate) async fn run_with(
                     "scope": scope,
                     "tags": e.tags,
                     "mtime": mtime,
-                    // M85（快审 F3）：本家 mirror 的 TTL 读回透传（None →
+                    // 本家 mirror 的 TTL 读回透传（None →
                     // null 与缺席等价——端点保旧值/永续，watch 客户端零漂移）
                     "expires_at": e.expires_at,
-                    // M96（T2）：本家 mirror 的 prospective 两键读回透传
+                    // 本家 mirror 的 prospective 两键读回透传
                     //（None → null 与缺席等价——端点保旧值/普通记忆，
                     // watch 客户端零漂移；fired 状态一并还原）
                     "trigger_at": e.trigger_at,

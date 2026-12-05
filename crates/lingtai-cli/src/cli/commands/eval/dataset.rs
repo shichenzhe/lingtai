@@ -21,7 +21,7 @@ pub(super) const SUBSET_LEXICAL: &str = "lexical";
 
 pub(super) const SUBSET_PARAPHRASE: &str = "paraphrase";
 
-/// M58 起开 `pub(crate)`：eval_datasets 终映射的 subset 缺省与装载器
+/// 开 `pub(crate)` 供 eval_datasets 终映射的 subset 缺省与装载器
 /// 共用同一哨兵（单一定义点，语义零改动）。
 pub(crate) const SUBSET_DEFAULT: &str = "all";
 
@@ -147,7 +147,7 @@ pub(super) fn normalize_ks(ks: Vec<usize>) -> Result<Vec<usize>> {
     Ok(ks)
 }
 
-// ---- 确定性数据集生成（R-M11-5） ----
+// ---- 确定性数据集生成 ----
 
 /// SplitMix64：跨平台/跨版本的确定性 PRNG（无 rand 依赖；同 seed 同序列）。
 struct Rng(u64);
@@ -174,7 +174,7 @@ impl Rng {
 /// 待播种记忆（gold 关系经各查询 `gold` 的下标保持）。type_ 固定字面量：
 /// synth 生成器给 semantic/episodic；外部数据集恒 episodic（NewMemory 对
 /// 其无 ≥10 字符下限——外部短正文不因选型误伤，且评测查询不带 type
-/// 过滤，type 对指标惰性）。M58：可见性开 `pub(crate)` 供 eval_datasets
+/// 过滤，type 对指标惰性）。可见性开 `pub(crate)` 供 eval_datasets
 /// 终映射构造（字段语义零改动）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemSeed {
@@ -186,7 +186,7 @@ pub(crate) struct MemSeed {
 }
 
 /// 一条评测查询（gold = 语料下标集；synth 路径由生成器构造——
-/// R-M11-5，外部数据集由 loader 从 memory id 映射）。
+/// 外部数据集由 loader 从 memory id 映射）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CaseSeed {
     pub(crate) query: String,
@@ -194,7 +194,7 @@ pub(crate) struct CaseSeed {
     /// 数据集取 "subset?" 字段（缺省 [`SUBSET_DEFAULT`]）。
     pub(crate) subset: String,
     pub(crate) gold: Vec<usize>,
-    /// 参考答案（M29 --qa-judge 判分锚）：外部数据集 "answer?" 字段
+    /// 参考答案（--qa-judge 判分锚）：外部数据集 "answer?" 字段
     /// 透传（convert_bench 已产，整数形态归一为字符串）；synth 恒 None
     /// （有效 answer 为 0 → 旗标开整体报错；外部部分缺失 → 按查询
     /// skip，见 [`qa_answer_of`]）。
@@ -203,9 +203,9 @@ pub(crate) struct CaseSeed {
 
 /// 数据集：语料 + 查询（synth 同 `(n, seed)` 逐字节确定；外部数据集同
 /// 文件逐字节确定——加载即校验，非法数据不进管线）。`pub(crate)` 仅为
-/// 匹配 [`parse_dataset_file`] 的可见性；M58 起字段一并开 `pub(crate)`
+/// 匹配 [`parse_dataset_file`] 的可见性；字段一并开 `pub(crate)`
 /// （eval_datasets 终映射构造——字段语义零改动）。
-/// M91 T7 增 [`Dataset::turns`]（`--sow pipeline` 切段事实源；memory
+/// [`Dataset::turns`]（`--sow pipeline` 切段事实源；memory
 /// 播种路径不消费——synth 恒空表，现行行为零漂移）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dataset {
@@ -221,7 +221,7 @@ pub(crate) struct Dataset {
     pub(crate) turns: Vec<TurnSeed>,
 }
 
-/// [`Dataset::turns`] 元素（M91 T7）：一轮的切段 origin。
+/// [`Dataset::turns`] 元素：一轮的切段 origin。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnSeed {
     /// 原始事件时间串（RFC3339 / 无时区日期时间 / 日期 / LME 斜杠形态
@@ -254,7 +254,7 @@ pub(super) fn split_sizes(n: usize, per: usize) -> Vec<usize> {
     sizes
 }
 
-/// 采纳注入目标（M17 `--adopt N`）：每查询 gold 集前 n 条（gold 是语料
+/// 采纳注入目标（`--adopt N`）：每查询 gold 集前 n 条（gold 是语料
 /// 下标，取数据集既有固定顺序；n=0 → 空集）。确定性：同输入恒同输出；
 /// 注入时经 `ids[i]` 映射成播种后的真实记忆 id 再逐条 GET。
 pub(super) fn adopt_targets(dataset: &Dataset, n: usize) -> Vec<usize> {
@@ -364,7 +364,7 @@ pub(super) fn gen_dataset(n: usize, seed: u64) -> Dataset {
     }
 }
 
-// ---- 外部数据集加载（M19 Task 1：--dataset-file，公开基准对齐） ----
+// ---- 外部数据集加载（--dataset-file，公开基准对齐） ----
 
 /// loader 的文件 DTO（wire schema，serde 反序列化；未知字段忽略——前向
 /// 兼容，转换脚本多出的元数据键不致炸）。顶层 memories/queries 与每条
@@ -383,7 +383,7 @@ struct MemoryEntry {
     body: String,
     #[serde(default)]
     tags: Vec<String>,
-    /// 轮级事件时间原串（M91 T7，`--sow pipeline` 消费；convert 产物经
+    /// 轮级事件时间原串（`--sow pipeline` 消费；convert 产物经
     /// convert_bench 落盘的 `at?` 键回读）。缺键 = None（memory 播种
     /// 路径不消费，零漂移）。
     #[serde(default)]
@@ -396,7 +396,7 @@ struct QueryEntry {
     gold: Vec<String>,
     #[serde(default)]
     subset: Option<String>,
-    /// 参考答案（M29 --qa-judge 判分锚；可选向后兼容——缺键 = 无 QA 读数）
+    /// 参考答案（--qa-judge 判分锚；可选向后兼容——缺键 = 无 QA 读数）
     #[serde(default)]
     answer: Option<String>,
 }
@@ -461,7 +461,7 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
             tags: m.tags.clone(),
         })
         .collect();
-    // M91 T7：轮级 origin 旁路（at 原串 + id 结构会话键；MemSeed 不动——
+    // 轮级 origin 旁路（at 原串 + id 结构会话键；MemSeed 不动——
     // memory 播种路径零感知）
     let turns: Vec<TurnSeed> = file
         .memories
@@ -539,7 +539,7 @@ pub(crate) fn parse_dataset_file(path: &Path) -> Result<Dataset> {
     })
 }
 
-/// M58 `--dataset-format` 装载分派（纯函数，供测试直锁）：Auto = 读文件
+/// `--dataset-format` 装载分派（纯函数，供测试直锁）：Auto = 读文件
 /// 为 serde_json::Value → [`eval_datasets::detect_dataset_format`] 按特征
 /// 探测 → 按探测产物装载；显式格式直接装载（与文件实况不符时由转换器
 /// 解析失败路径确定性报错——文案自带数据源指引）。返回 `(Dataset,

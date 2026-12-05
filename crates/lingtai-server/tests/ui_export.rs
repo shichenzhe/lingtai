@@ -228,7 +228,7 @@ async fn ui_export_download_defaults_and_scope_filter() {
         "附件名：{cd}"
     );
     let md = body_string(resp).await;
-    assert!(md.contains("# lingtai export"), "文档头");
+    assert!(md.contains("# lingtai memory export"), "文档头");
     assert!(md.contains("## memories"), "记忆节");
     assert!(md.contains("alice 的导出内容样例足够长"));
     assert!(md.contains("eng 团队的导出内容样例足够长"));

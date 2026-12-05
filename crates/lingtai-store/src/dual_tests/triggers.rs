@@ -48,7 +48,7 @@ async fn prospective_primitives_roundtrip() {
         let evs = b.list_recent_events(10).await.unwrap();
         assert!(
             evs.iter()
-                .any(|(_, kind, ..)| kind == crate::backend::MEMORY_DUE_EVENT_KIND),
+                .any(|(_, kind, ..)| kind == crate::backend::EVENT_MEMORY_DUE),
             "[{name}] memory.due 事件落档"
         );
         // ⑤ ack：两字段归零 + memory.ack 事件 + 幂等 no-op。
@@ -75,17 +75,17 @@ async fn prospective_primitives_roundtrip() {
         let evs = b.list_recent_events(10).await.unwrap();
         assert!(
             evs.iter()
-                .any(|(_, kind, ..)| kind == crate::backend::MEMORY_ACK_EVENT_KIND),
+                .any(|(_, kind, ..)| kind == crate::backend::EVENT_MEMORY_ACK),
             "[{name}] memory.ack 事件落档（due→ack 成对可查）"
         );
         let ack_ev = evs
             .iter()
-            .find(|(_, kind, ..)| kind == crate::backend::MEMORY_ACK_EVENT_KIND)
+            .find(|(_, kind, ..)| kind == crate::backend::EVENT_MEMORY_ACK)
             .unwrap();
         assert_eq!(ack_ev.2, "t2-acker", "[{name}] ack 事件 actor=调用者");
         let due_ev = evs
             .iter()
-            .find(|(_, kind, ..)| kind == crate::backend::MEMORY_DUE_EVENT_KIND)
+            .find(|(_, kind, ..)| kind == crate::backend::EVENT_MEMORY_DUE)
             .unwrap();
         assert_eq!(
             due_ev.2, "prospective",

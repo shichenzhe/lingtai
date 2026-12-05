@@ -8,7 +8,7 @@
 //!   `globs`→tags；globs 逗号/空格分隔串或数组两形都吃）；
 //! - **windsurf**：`.windsurf/rules/*.md`（frontmatter `trigger`/
 //!   `description`→tags）；
-//! - **clinerules/自由 md**：按 `## ` 拆条（R-M59-2），`### ` 归并不拆，
+//! - **clinerules/自由 md**：按 `## ` 拆条，`### ` 归并不拆，
 //!   无 `## ` 整文件一条（title=文件名 stem）；
 //! - **agents-md**：自家 generate 产物往返——头部 `> scope: <s>｜共 N 条` 行
 //!   → scope 缺省；`## 规则（semantic）`/`## 流程（procedural）`/项目节
@@ -17,11 +17,11 @@
 //!   `> 来源: <ULID>` 尾注行剥离记 extra_sources；L0 摘要节与交接单节
 //!   跳过。
 //!
-//! 全族公共尾步（R-M59-6）：body、title 与 tags 过 [`Redactor`] 十条凭据正则
+//! 全族公共尾步：body、title 与 tags 过 [`Redactor`] 十条凭据正则
 //! （他牌文件可能含 secret）；mtime 与 source 键构造（`import:<fmt>:<rel>
-//! #<n>`，R-M59-4）归 T3 编排层。
+//! #<n>`）归 T3 编排层。
 //!
-//! frontmatter 为手写简易解析（R-M59-5 零新依赖）：行级 `key: value`，
+//! frontmatter 为手写简易解析（零新依赖）：行级 `key: value`，
 //! 支持引号串剥离与 JSON 数组形（serde_json——crate 既有依赖，非新增）；
 //! 嵌套/多行 YAML 不支持，遇不支持形跳过该键不炸（边界）。
 
@@ -29,6 +29,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use lingtai_ingest::extract::Redactor;
+use lingtai_types::text::truncate_chars_ellipsis;
 
 // ---- 公共面（T3 编排消费） ----
 
@@ -52,7 +53,7 @@ pub enum Format {
 }
 
 /// 解析产物：一条待导入记忆（T3 编排消费）。`mtime` 与 source 键不在
-/// 解析层构造——归 T3（R-M59-3/4）；body/title 已过 Redactor（R-M59-6）。
+/// 解析层构造——归 T3；body/title 已过 Redactor。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedEntry {
     /// 标题（mirror=frontmatter `title`/首 `# `；cursor/windsurf=首 `# ` 或
@@ -73,14 +74,14 @@ pub struct ParsedEntry {
     /// 附加 sources（mirror frontmatter `sources` / agents-md `> 来源:`
     /// 尾注——保留溯源）
     pub extra_sources: Vec<String>,
-    /// M85（快审 F3）：TTL 过期时刻（**仅本家 mirror 格式**读 frontmatter
+    /// TTL 过期时刻（**仅本家 mirror 格式**读 frontmatter
     /// `expires:`——export 逃生舱语义闭环；他牌格式无此概念恒 None=永续）。
     pub expires_at: Option<String>,
-    /// M96（T2，spec §三）：到期触发时刻（**仅本家 mirror 格式**读
+    /// 到期触发时刻（spec §三；**仅本家 mirror 格式**读
     /// frontmatter `trigger_at:`——与 expires_at 同族的逃生舱闭环键；
     /// 他牌格式无此概念恒 None=普通记忆）。
     pub trigger_at: Option<String>,
-    /// M96（T2）：触发记账（仅本家 mirror 读 `fired_at:`——导入还原
+    /// 触发记账（仅本家 mirror 读 `fired_at:`——导入还原
     /// 已触发状态，导入后不重复触发；他牌恒 None）。
     pub fired_at: Option<String>,
 }
@@ -123,7 +124,7 @@ pub fn sniff(path: &Path, content: &str) -> Format {
 }
 
 /// 读文件 + 按格式分派解析（Auto 先嗅探）；全族公共尾步 = body/title/tags
-/// 过 [`Redactor`]（R-M59-6——他牌文件可能含 secret；title/tags 同过是
+/// 过 [`Redactor`]（他牌文件可能含 secret；title/tags 同过是
 /// 纵深：标题来自 heading/description、tags 来自 frontmatter，同可能夹带
 /// 凭据）。mtime 不在此层（T3）。
 pub fn parse_file(path: &Path, fmt: Format) -> Result<Vec<ParsedEntry>> {
@@ -172,7 +173,7 @@ pub fn fmt_key_name(f: Format) -> &'static str {
     }
 }
 
-// ---- frontmatter 简易解析（R-M59-5） ----
+// ---- frontmatter 简易解析 ----
 
 /// frontmatter 值：标量（引号已剥离）或字符串列表（JSON 数组形）。
 #[derive(Debug, Clone, PartialEq)]
@@ -225,7 +226,7 @@ fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     (None, content)
 }
 
-/// 行级 `key: value` 简易解析（R-M59-5）：
+/// 行级 `key: value` 简易解析：
 /// - 值支持裸标量 / 引号串（单双引号剥离，不处理转义）/ JSON 数组形
 ///   （serde_json 解析 `Vec<String>`——crate 既有依赖）；
 /// - 缩进行（嵌套 YAML）/ 无 `:` 分隔符行 / 空值 / 数组解析失败 →
@@ -322,8 +323,8 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         .map(str::to_string)
         .or_else(|| first_h1(body))
         .unwrap_or_else(|| stem_of(path));
-    // frontmatter 时间键读回（M85 expires / M96 两键同族）：非空即透传
-    //（归一在写入面单点收口 R-M96-T1a〔T4：Lingtai::add / serve
+    // frontmatter 时间键读回（expires / prospective 两键同族）：非空即透传
+    //（归一在写入面单点收口〔Lingtai::add / serve
     // upsert〕；本家导出值已归一，往返保形）
     let ts_field = |key: &str| {
         fm_str(&fm, key)
@@ -331,9 +332,9 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             .filter(|e| !e.is_empty())
             .map(str::to_string)
     };
-    // M85（快审 F3）：本家导出的 `expires:` 读回（TTL 逃生舱闭环）
+    // 本家导出的 `expires:` 读回（TTL 逃生舱闭环）
     let expires_at = ts_field("expires");
-    // M96（T2）：`trigger_at:`/`fired_at:` 读回（prospective 逃生舱
+    // `trigger_at:`/`fired_at:` 读回（prospective 逃生舱
     // 闭环——fired 状态一并还原）
     let trigger_at = ts_field("trigger_at");
     let fired_at = ts_field("fired_at");
@@ -411,7 +412,7 @@ fn parse_windsurf(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
     }])
 }
 
-/// clinerules/自由 md（R-M59-2）：按 `## ` 拆条（title=标题文本、
+/// clinerules/自由 md：按 `## ` 拆条（title=标题文本、
 /// body=节内容含下属 `###`）；无 `##` 整文件一条（title=文件名 stem）；
 /// frontmatter 若有则其 tags 并入每条。首个 `## ` 之前的前言丢弃（拆条
 /// 语义面=各 `## ` 节——边界记录）。
@@ -539,26 +540,16 @@ fn stem_of(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// 字符计截断（chars 边界，超长加省略号——generate display_title 同款计数
-/// 口径）。
-fn truncate_chars(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().take(max).collect();
-    if s.chars().count() > max {
-        out.push('…');
-    }
-    out
-}
-
 /// cursor/windsurf 共用 title：首 `# ` 标题 > description 截断 > 文件名
 /// stem（spec §2：description 仅作 body 无 `# ` 标题时的 title 参考）。
 fn rule_title(body: &str, description: Option<&str>, path: &Path) -> String {
     first_h1(body)
-        .or_else(|| description.map(|d| truncate_chars(d, DESCRIPTION_TITLE_MAX_CHARS)))
+        .or_else(|| description.map(|d| truncate_chars_ellipsis(d, DESCRIPTION_TITLE_MAX_CHARS)))
         .unwrap_or_else(|| stem_of(path))
 }
 
 /// description 截断为 title 的上限（chars）——generate 侧 skill_description
-/// 的 300 字同口径（R-M55-3 截断哲学：description 才截断）。
+/// 的 300 字同口径（截断哲学：description 才截断）。
 const DESCRIPTION_TITLE_MAX_CHARS: usize = 300;
 
 /// 合法记忆类型判定（lingtai-types 单一事实源：episodic|semantic|

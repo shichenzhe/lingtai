@@ -4,22 +4,22 @@
 //! （`base` 是 serve 根地址）。错误约定：`get` 的 404 → `Ok(None)`；
 //! 其余非 2xx（含 5xx）→ `Err`，消息携带上游状态码与响应体。
 //!
-//! M41（R-M41-1）例外分叉——**source_view 聚合内的单指针回溯**：基础设施
+//! 基础设施
 //! 失败（传输错 / 5xx / 解码漂移）折 [`SourceEntry`] 的 kind=error entry
 //! 按指针隔离（一条坏指针不炸整聚合，聚合整体成功；分类见
-//! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（M34 doctrine：
+//! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（doctrine：
 //! 显式呈错优于静默折叠，不吞越权信号）、404 仍 missing entry。聚合外
 //! 通道（get/search/add/capture 与 source_view 的持有记忆行本体获取）
 //! 错误约定不变。
 //!
-//! M8-T2 起：`auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
+//! `auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
 //! 统一收口）随每次调用注入。
 //!
-//! M31 起（spec §A4-2）：`source`（source_view）——GET `/api/memories/{id}`
+//! （spec §A4-2）：`source`（source_view）——GET `/api/memories/{id}`
 //! 取行后逐 `lt:t:` 指针 GET `/api/transcripts/{urlencoded 指针}?owner=`
-//! （T2 端点）聚合回溯响应。M34 起扩 `lt:e:` 簇指针：GET
+//! （T2 端点）聚合回溯响应。扩 `lt:e:` 簇指针：GET
 //! `/api/memories/{id}`（既有 memory_get 通道——serve 侧按 id get 无 status
-//! 滤，archived 原件放行）取关联记忆行聚合概要。M44 起（R-M44-8）记忆
+//! 滤，archived 原件放行）取关联记忆行聚合概要。记忆
 //! 指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→个人库原件 / L2
 //! 泛化件→项目库原件），同一 GET 通道回表。
 
@@ -39,18 +39,18 @@ use lingtai_store::backend::Event;
 /// REST 后端：`base` 指向 lingtai-server 根（如 `http://127.0.0.1:8420`）。
 pub struct RestBackend {
     pub base: reqwest::Url,
-    /// serve 鉴权 token（M8-T2）：`None`/空 = 不注入（鉴权关闭态零变化）；
+    /// serve 鉴权 token：`None`/空 = 不注入（鉴权关闭态零变化）；
     /// 配置后每次调用都带 [`auth_headers`] 双凭证头。
     pub auth_token: Option<String>,
 }
 
-/// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`；M47 T3 起
+/// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`；
 /// enabled 且实体锚定命中时 additive 附 `graph_hits`——键缺席 = 空集，
 /// [`serde(default)`] 容忍旧版 serve / disabled / 无匹配三形态）。
-/// M91 T4（spec 2026-11-29 §1.2）扩 additive `transcript_hits`（serve
+/// （spec 2026-11-29 §1.2）扩 additive `transcript_hits`（serve
 /// 端渲染后 DTO——snippet 形态随 serve `[search] transcript_render`
-/// 配置：full = `<past_conversation>` 框架文本 / plain = 裸正文〔M91
-/// T8c〕，本面纯中继不重渲染；键缺席 = 空，同款三形态容忍）。
+/// 配置：full = `<past_conversation>` 框架文本 / plain = 裸正文，
+/// 本面纯中继不重渲染；键缺席 = 空，同款三形态容忍）。
 #[derive(serde::Deserialize)]
 struct SearchResponse {
     hits: Vec<MemoryDto>,
@@ -60,11 +60,11 @@ struct SearchResponse {
     transcript_hits: Vec<TranscriptHitDto>,
 }
 
-/// （M95-T3）`GET /api/events` 的响应形状（serve 端 `{events, next}`）：
+/// `GET /api/events` 的响应形状（serve 端 `{events, next}`）：
 /// 行结构本地镜像 core `Event`（该类型无 serde derive——沿本文件
 /// `SearchResponse`/`TranscriptView` 本地镜像先例解码后回组，不给 core
-/// 类型扩 derive 面；字段漂移由 serve 端 wire 契约锁）。M95 终审
-/// F-2b 起 `next` **本面消费**：路由按 kind 过滤后 rows 是幸存行，
+/// 类型扩 derive 面；字段漂移由 serve 端 wire 契约锁）。
+/// `next` **本面消费**：路由按 kind 过滤后 rows 是幸存行，
 /// `next` 才是原始扫描位（scan cursor）——listen 游标据其越过白名单外
 /// 区（旧「取批末事件 id」形态在过滤批上会钝滞，裁定根治）。
 #[derive(serde::Deserialize)]
@@ -102,7 +102,7 @@ impl From<EventRow> for Event {
 /// truncated, pointer_hash?}`——元信息键 serde 默认忽略；回溯聚合消费
 /// status/content/truncated/pointer_hash——truncated 必须取端点标记：端点
 /// 已按 24k 截断的内容恰为 24000 字符，本地 `> 24000` 重算恒 false，丢标记
-/// 会让 Agent 误以为拿到全文；M35 起 eval qa-context-date 另消费 `at`
+/// 会让 Agent 误以为拿到全文；eval qa-context-date 另消费 `at`
 /// （事件时间——行在场即有）。非法 status / 缺 content 等契约漂移在
 /// [`RestBackend::trace_pointer`] 处 bail。
 #[derive(serde::Deserialize)]
@@ -116,15 +116,15 @@ struct TranscriptView {
     pointer_hash: Option<String>,
     #[serde(default)]
     at: Option<String>,
-    /// M83（R-M83-6）：status=purged 时的清理时刻（服务端 tombstone 占位）。
+    /// status=purged 时的清理时刻（服务端 tombstone 占位）。
     #[serde(default)]
     purged_at: Option<String>,
 }
 
-/// 客户端鉴权头统一收口（M8-T2，CLI 各命令共用）：token 非空（trim 后）→
+/// 客户端鉴权头统一收口（CLI 各命令共用）：token 非空（trim 后）→
 /// `Authorization: Bearer <t>` + `X-Lingtai-Token: <t>` 双头——serve 三通道
 /// 任一命中即过，双头等价同值；`None`/空白 → 空 HeaderMap（不发送任何
-/// 凭证头，鉴权关闭态与 M1 起现状逐字节一致）。token 含 HTTP 头非法字符
+/// 凭证头，鉴权关闭态与现状逐字节一致）。token 含 HTTP 头非法字符
 /// （非 ASCII/控制字符）→ 跳过注入并 warn：错误面由服务端 401 呈现，
 /// 不在客户端静默吞掉。
 pub fn auth_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
@@ -153,7 +153,7 @@ pub fn auth_headers(token: Option<&str>) -> reqwest::header::HeaderMap {
     hs
 }
 
-/// `/api/search` 的失败分级（M19 final review R-M19-6）：`Http` = 服务端
+/// `/api/search` 的失败分级：`Http` = 服务端
 /// 应答了非 2xx（携带状态码——调用方可分级处置：eval 仅把 400 查询语法
 /// 类失败降级为单查询 skip+计数，连接错 / 5xx 等其余失败仍硬中断）；
 /// `Transport` = 请求未达或应答不可解码（连接错等，恒硬失败）。转
@@ -177,8 +177,8 @@ impl From<SearchError> for anyhow::Error {
     }
 }
 
-/// 每次调用新建短生命周期客户端（M1 CLI 用量下无须连接池配置）；
-/// token 配置时经 `default_headers` 统一注入（M8-T2）；恒 no_proxy——
+/// 每次调用新建短生命周期客户端（CLI 用量下无须连接池配置）；
+/// token 配置时经 `default_headers` 统一注入；恒 no_proxy——
 /// local 网关/CLI 转发目标恒为本机 serve（自有面直连，见
 /// `lingtai_llm::http::lingtai_client`），系统代理劫持回环只会带来
 /// 启动停顿与断链面。
@@ -196,18 +196,18 @@ async fn read_err(r: reqwest::Response) -> (StatusCode, String) {
     (status, body)
 }
 
-/// （M41，R-M41-1）source_view 聚合内**单指针回溯**失败的二分：
+/// source_view 聚合内**单指针回溯**失败的二分：
 ///
 /// - [`Infra`](PointerFailure::Infra)：回溯基础设施失败（传输错 / 5xx /
 ///   解码漂移）——聚合循环折 kind=error entry 按指针隔离，一条坏指针
 ///   不炸整聚合（聚合整体成功，其余 entries 照常返回）；
 /// - [`Fatal`](PointerFailure::Fatal)：其余失败（403 越权及一切非 5xx 的
 ///   非 2xx 应答）——沿本模块「非 2xx → Err 整聚合」既有约定硬 Err
-///   （M34 doctrine：显式呈错优于静默折叠，不吞越权信号）。
+///   （doctrine：显式呈错优于静默折叠，不吞越权信号）。
 ///
 /// 404 不经本类型：transcripts 侧映射 missing entry（owner 门归因文案）、
-/// memories 侧映射 `Ok(None)` → missing entry，均为既有口径（M34 二分
-/// doctrine 在 M41 后原样保持）。转 anyhow 时两臂同形还原（消息逐字节
+/// memories 侧映射 `Ok(None)` → missing entry，均为既有口径（二分
+/// doctrine 原样保持）。转 anyhow 时两臂同形还原（消息逐字节
 /// 保持——trait 版 `get` 等聚合外通道经此零漂移）。
 enum PointerFailure {
     /// 基础设施失败 → error entry 隔离
@@ -258,12 +258,12 @@ impl RestBackend {
         client_for(self.auth_token.as_deref())
     }
 
-    /// （M31，spec §A4-2）单指针回溯：GET `/api/transcripts/{urlencoded
+    /// （spec §A4-2）单指针回溯：GET `/api/transcripts/{urlencoded
     /// 指针}?owner=<scope 反解 owner>`——T2 端点指针路径（双语义分径在
     /// 服务端单点；三道门：owner 参数 == 请求者、resolve 三态、行级守卫）。
     /// 200 exact/changed/missing 逐态映射 [`SourceEntry`]；**404**（owner
     /// 门/行级守卫拦截）→ missing + 404 归因文案（跨租户原文直读不开放）；
-    /// 其余失败经 [`PointerFailure`] 二分（M41，R-M41-1）——5xx / 传输错 /
+    /// 其余失败经 [`PointerFailure`] 二分——5xx / 传输错 /
     /// 解码失败 → Infra（聚合循环折 error entry），403 等其余非 2xx →
     /// Fatal（硬 Err 炸聚合）。
     async fn trace_pointer(
@@ -311,7 +311,7 @@ impl RestBackend {
                         SourceEntry::changed(pointer, &content, v.truncated, hash)
                     }
                     ("missing", _) => SourceEntry::missing(pointer, NOTE_MISSING),
-                    // M83（R-M83-6）：tombstone 占位（行在场、原文已清——
+                    // tombstone 占位（行在场、原文已清——
                     // purged_at 缺席按解码漂移不成立：服务端契约必带，但
                     // 缺席时仍给占位（时刻文案缺省）而非炸聚合）
                     ("purged", _) => {
@@ -331,7 +331,7 @@ impl RestBackend {
         }
     }
 
-    /// （M35 Task 1）单指针的**事件时间**回溯：与 [`Self::trace_pointer`]
+    /// 单指针的**事件时间**回溯：与 [`Self::trace_pointer`]
     /// 同一 T2 端点（GET `/api/transcripts/{urlencoded 指针}?owner=`——
     /// eval qa-context-date 的日期源：eval 检索走 serve，回溯同走 serve
     /// 最同源，同 base 同鉴权），只取 `at` 不取正文：
@@ -343,7 +343,7 @@ impl RestBackend {
     ///   侧与检索 5xx 同口径：自起 serve 的 5xx 是自身缺陷，静默吞掉
     ///   反而掩盖回归）。
     ///
-    /// M35 T3（T1 评审 Low-2）：请求附 `max_chars=1`——本调用只消费 `at`
+    /// 请求附 `max_chars=1`——本调用只消费 `at`
     /// 与 `status`，正文是死重；缺省 24000 chars 在 qa-context-date 全量
     /// 规模（QA_CONTEXT_TOP=5 × ~1300 查询 ≈ 6500 次回溯）下环回 ~150MB，
     /// 钳到 1 char 由服务端 [`truncate_chars`] 截断（端点域 [1, 24000]）。
@@ -379,7 +379,7 @@ impl RestBackend {
         }
     }
 
-    /// [`MemoryBackend::get`] 的失败分级形态（M41 聚合循环专用）：404 →
+    /// [`MemoryBackend::get`] 的失败分级形态（聚合循环专用）：404 →
     /// `Ok(None)`、5xx / 传输错 / 解码漂移 → [`PointerFailure::Infra`]、
     /// 403 等其余非 2xx → [`PointerFailure::Fatal`]——各臂消息与 trait 版
     /// 逐字节一致（trait 版经 `From` 还原为 anyhow 硬 Err，聚合外通道
@@ -416,19 +416,19 @@ impl RestBackend {
         }
     }
 
-    /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
-    /// M41 毒指针隔离）source_view 聚合：记忆行（既有 memory_get 通道）→
+    /// （spec §A4-2；扩 lt:e:；扩 lt:promote:/lt:generalize:；
+    /// 毒指针隔离）source_view 聚合：记忆行（既有 memory_get 通道）→
     /// 逐指针分径——`lt:t:` 走 [`Self::trace_pointer`]（scope 反解 owner：
     /// `personal:<owner>`——team 等非个人 scope 无 owner，不出回溯 HTTP，
-    /// 指针标 missing + R-M31-5 文案）；记忆指针族（`lt:e:`/`lt:promote:`/
-    /// `lt:generalize:`——M44 起三前缀，R-M44-8）走 [`Self::get_graded`]
-    /// （GET `/api/memories/{id}`——archived 放行 R-M34-2；404 → None →
-    /// missing + note；不递归 R-M34-3）。非 `lt:t:`/记忆指针族（`lt:e:`/
-    /// `lt:promote:`/`lt:generalize:`）source 不进聚合。M41（R-M41-1）起
+    /// 指针标 missing + 文案）；记忆指针族（`lt:e:`/`lt:promote:`/
+    /// `lt:generalize:`——三前缀）走 [`Self::get_graded`]
+    /// （GET `/api/memories/{id}`——archived 放行；404 → None →
+    /// missing + note；不递归）。非 `lt:t:`/记忆指针族（`lt:e:`/
+    /// `lt:promote:`/`lt:generalize:`）source 不进聚合。M41起
     /// 两分径的**基础设施失败**（[`PointerFailure::Infra`]
     /// ——传输错 / 5xx / 解码漂移）折 kind=error entry 按指针隔离（一条
     /// 坏指针不炸整聚合，序保持）；403 等越权信号（`Fatal`）仍 `?` 硬
-    /// Err 炸聚合（M34 doctrine 不吞）。
+    /// Err 炸聚合（doctrine 不吞）。
     async fn source_of(&self, mem: &MemoryDto) -> Result<SourceViewResponse> {
         let owner = owner_of_scope(&mem.scope);
         let mut sources = Vec::with_capacity(mem.sources.len());
@@ -448,13 +448,13 @@ impl RestBackend {
                     None => SourceEntry::missing(ptr, non_personal_note(&mem.scope)),
                 }
             } else if let Some(tid) = memory_pointer_id(ptr) {
-                // M34：空 id 残形被 filter 拦下、走下方 continue 跳过
+                // 空 id 残形被 filter 拦下、走下方 continue 跳过
                 // 不进聚合（dream reconcile 同款跳过口径，不出
                 // /api/memories/ 空段请求）；scope 门由 serve 端 get
                 // handler 的 reader ACL 承担（403 等其余非 2xx 沿模块
                 // 错误约定硬失败——越权显式呈错不静默折叠；5xx/传输/
-                // 解码 M41 起折 error entry）。
-                // M44（R-M44-8）：族扩 lt:promote:/lt:generalize:（L1 晋升件
+                // 解码折 error entry）。
+                // 族扩 lt:promote:/lt:generalize:（L1 晋升件
                 // →个人库原件 / L2 泛化件→项目库原件）——GET
                 // /api/memories/{id} 回表同径同语义，三前缀共用本分径链
                 // （剥离收口 lib memory_pointer_id 单点）。
@@ -514,7 +514,7 @@ impl RestBackend {
             .hits)
     }
 
-    /// M91 T7（eval 管线化播种臂）：`/api/search` 完整响应的失败分级
+    /// （eval 管线化播种臂）`/api/search` 完整响应的失败分级
     /// 取数——hits 与 additive `transcript_hits` 两键一并透出（serve 端
     /// 已渲染的 DTO 直通；transcript 通道关 / 旧服务端 / 无匹配 → 空集，
     /// [`serde(default)`] 三形态容忍）。消费面 = eval `--sow pipeline`
@@ -532,7 +532,7 @@ impl RestBackend {
     }
 
     /// `/api/search` 的取数本体（两 trait/CLI 口共用单点）：GET + 解码
-    /// 完整响应（`hits` + M47 T3 additive `graph_hits`——键缺席解码为
+    /// 完整响应（`hits` + additive `graph_hits`——键缺席解码为
     /// 空集，旧服务端零破坏）。
     async fn search_fetch_graded(
         &self,
@@ -606,11 +606,11 @@ impl MemoryBackend for RestBackend {
         type_: Option<String>,
         scope: Option<String>,
     ) -> Result<MemorySearchResponse> {
-        // M47 T3：graph_hits 由 serve 端算（配置在服务端），本面纯中继
+        // graph_hits 由 serve 端算（配置在服务端），本面纯中继
         // REST `/api/search` 的 additive 键——键缺席（旧服务端/disabled/
         // 无锚/无匹配）解码为空集，memory_search wire 同态缺席。空 → None
         // （review Med）：实例键缺席与 outputSchema 非 required 声明一致。
-        // M91 T4：transcript_hits 同款中继（serve 已渲染——snippet 直通
+        // transcript_hits 同款中继（serve 已渲染——snippet 直通
         // 不重渲染；空集 → 键缺席）。
         let resp = self
             .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
@@ -623,7 +623,7 @@ impl MemoryBackend for RestBackend {
         })
     }
 
-    /// （M91 T4）身份感知检索覆写：rest 形态身份在 serve 端按呈递
+    /// 身份感知检索覆写：rest 形态身份在 serve 端按呈递
     /// token 解析（transcript 通道 owner 锚由服务端 guard 承担）——
     /// 显式委托 [`Self::search`]。批 11 起 trait 零缺省实现
     /// （spec §5.2——语义与原缺省体逐字节同）。
@@ -638,12 +638,12 @@ impl MemoryBackend for RestBackend {
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {
-        // M41：单实现收口 get_graded——Infra/Fatal 同形还原 anyhow（消息
+        // 单实现收口 get_graded——Infra/Fatal 同形还原 anyhow（消息
         // 逐字节保持既有口径），聚合外调用面零漂移
         self.get_graded(id).await.map_err(Into::into)
     }
 
-    /// M92：中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/
+    /// 中继既有列表端点（零新 REST 面）——过滤语义在服务端（type/
     /// status/exclude_expired 由端点缺省承担），本面纯转发。scope 仅
     /// Some 时入 query（None = 自由路径全库，不带段）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
@@ -673,7 +673,7 @@ impl MemoryBackend for RestBackend {
         serde_json::from_str(&dtos).context("decode /api/memories response (list_skills)")
     }
 
-    /// （M96 T7）到期目录中继：GET `/api/due?scope=&window_secs=`（serve
+    /// 到期目录中继：GET `/api/due?scope=&window_secs=`（serve
     /// T7 路由——due 谓词/reader 门/升序在服务端单点；窗口缺省 86400 在
     /// 两端同值——本面恒传显式值，serve 端缺省仅为裸 REST 调用者保留）。
     /// 响应 `Vec<MemoryDto>` 与 `/api/memories` 同 schema（含
@@ -726,7 +726,7 @@ impl MemoryBackend for RestBackend {
         Ok(dto)
     }
 
-    /// （M51）edit 提案中继：POST `/api/memories/{id}/edit-proposal`，体
+    /// edit 提案中继：POST `/api/memories/{id}/edit-proposal`，体
     /// = ProposalPatch 序列化（与 serve 端反序列化同 schema——URL 契约即
     /// serve 侧提案端点）。非 2xx → Err 消息携带上游状态码与响应体（沿
     /// add 的既有口径，不静默吞）。目标行校验链（active / 非提案行 /
@@ -753,7 +753,7 @@ impl MemoryBackend for RestBackend {
             .context("decode edit-proposal response")
     }
 
-    /// （M51）deprecate 提案中继：POST `/api/memories/{id}/deprecate-proposal`，
+    /// deprecate 提案中继：POST `/api/memories/{id}/deprecate-proposal`，
     /// 体 = `{"reason": ...}` 单键（reason 兼提案 body——serve 端同语义）。
     /// 非 2xx 处置同上。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
@@ -778,7 +778,7 @@ impl MemoryBackend for RestBackend {
             .context("decode deprecate-proposal response")
     }
 
-    /// （M78 R-M78-1）身份感知 edit 提案覆写：rest 形态治理由 serve 端
+    /// 身份感知 edit 提案覆写：rest 形态治理由 serve 端
     /// reader/writer ACL 承担（operator 身份在服务端）——显式委托
     /// [`Self::propose_edit`]。批 11 起 trait 零缺省实现（spec §5.2
     /// ——语义与原缺省体逐字节同）。
@@ -791,7 +791,7 @@ impl MemoryBackend for RestBackend {
         self.propose_edit(target_id, patch).await
     }
 
-    /// （M78 R-M78-1）身份感知 deprecate 提案覆写：同 [`Self::propose_edit_as`]
+    /// 身份感知 deprecate 提案覆写：同 [`Self::propose_edit_as`]
     /// 分工（治理在 serve 端）——显式委托 [`Self::propose_deprecate`]。
     async fn propose_deprecate_as(
         &self,
@@ -802,7 +802,7 @@ impl MemoryBackend for RestBackend {
         self.propose_deprecate(target_id, reason).await
     }
 
-    /// （M52）反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
+    /// 反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
     /// "signal", "query"}` 三键（Option→null 键在场——serve 端同 schema）。
     /// 非 2xx 处置同 add（Err 消息携带上游状态码与响应体）；200 体不
     /// 消费（中继只看状态码）。
@@ -826,7 +826,7 @@ impl MemoryBackend for RestBackend {
         Ok(())
     }
 
-    /// （M78 R-M78-1）身份感知检索反馈覆写：rest 形态治理与事件 actor
+    /// 身份感知检索反馈覆写：rest 形态治理与事件 actor
     /// 都在服务端（按呈递 token 解析）——显式委托 [`Self::feedback`]。
     /// 批 11 起 trait 零缺省实现（spec §5.2——语义与原缺省体逐字节同）。
     async fn feedback_as(
@@ -839,7 +839,7 @@ impl MemoryBackend for RestBackend {
         self.feedback(memory_id, signal, query).await
     }
 
-    /// （M96 T5）ack 中继：POST `/api/memories/{id}/ack`（无请求体——
+    /// ack 中继：POST `/api/memories/{id}/ack`（无请求体——
     /// fire 的 `fired_at` 落账由存储层扫描循环独占）。200 体 `{acked: n}`
     /// 逐值回传（幂等 0 直通——两形态同 schema）；非 2xx → Err 消息
     /// 携带上游状态码与响应体（沿 [`Self::propose_deprecate`] 既有口径
@@ -873,11 +873,11 @@ impl MemoryBackend for RestBackend {
             .map(|v| v.acked)
     }
 
-    /// （M95-T3）事件游标增量读中继：GET `/api/events?after=…&limit=…`
+    /// 事件游标增量读中继：GET `/api/events?after=…&limit=…`
     /// （webhook 投递面同原语的 REST 形态——本面即订阅 listen 的数据源）。
     /// `after` None = 不带段（serve 端缺省从头）；limit 直传（serve 端
     /// 钳 [1,500]——本面 200 批窗远在其内）。行镜像解码回组 `Event`
-    /// （[`EventsResponse`]）。M95 终审 F-2b：返回 `(幸存行, scan 位)`
+    /// （[`EventsResponse`]）。返回 `(幸存行, scan 位)`
     /// ——scan 位 = 路由 `next`（**原始扫描位**：路由按 kind 过滤后 rows
     /// 是幸存行、next 恒原始批尾，listen 游标据其越过白名单外区；缺键
     /// /null 回退 None，listen 侧 or_else 批尾兜底）。非 2xx → Err 携
@@ -932,8 +932,8 @@ impl MemoryBackend for RestBackend {
         Ok(())
     }
 
-    /// （M76 D 分面）身份感知 capture 覆写：rest 形态 owner 由 serve 端
-    /// 按呈递 token 解析（客户端不可声明租户，M18 铁则）——显式委托
+    /// 身份感知 capture 覆写：rest 形态 owner 由 serve 端
+    /// 按呈递 token 解析（客户端不可声明租户，铁则）——显式委托
     /// [`Self::capture`]。批 11 起 trait 零缺省实现（spec §5.2——语义
     /// 与原缺省体逐字节同）。
     async fn capture_with_owner(

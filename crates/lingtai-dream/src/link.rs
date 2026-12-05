@@ -1,7 +1,7 @@
-//! 链接级（link pass，M21 第七位，spec §12.17；R-M21-2）：水位驱动的
+//! 链接级（link pass，spec §12.17）：水位驱动的
 //! memory↔memory 无向边生产——**两阶段**（候选纯规则 + LLM 确认降级链）。
 //!
-//! 一轮流程（逐 owner 同构，沿 M18 逐 owner 水位模式）：
+//! 一轮流程（逐 owner 同构，沿既有逐 owner 水位模式）：
 //!
 //! 1. **owners 集** = memories 中 `personal:` 前缀持有者经
 //!    [`crate::common::owner_of_scope_str`] 逆映射（profile pass 同款先例
@@ -15,12 +15,12 @@
 //! 2. **候选（纯规则，无 LLM）**：对水位后新记忆（本人 scope、任意状态、
 //!    `created_at > 水位`）逐条 [`StoreBackend::knn`] top `top_n`（缺省
 //!    8），取余弦 ≥ `sim_floor`（缺省 0.35）的本人 scope 可见
-//!    （active|pending——conflict/archived 死行不成候选，R-M21-5「浮现
-//!    由谓词把门」的产边侧对应物）邻居。候选必须便宜且确定（R-M21-2）。
+//!    （active|pending——conflict/archived 死行不成候选，「浮现
+//!    由谓词把门」的产边侧对应物）邻居。候选必须便宜且确定。
 //! 3. **确认（LLM 增强）**：`chat` 在场时候选对分块（≤24k chars/块）
 //!    送 LLM 批判——prompt 给候选对 id+title+body（脱敏 + 截断），要求
 //!    与候选序对位的 JSON 数组 `{"related","weight","reason"}`；**强校验
-//!    清洗**（M17 纪律）：逐条目解析，非法值（缺 related/weight 越界
+//!    清洗**（清洗纪律）：逐条目解析，非法值（缺 related/weight 越界
 //!    (0,1]/类型错）剔除不整体失败——被剔条目与整块坏输出（HTTP 4xx/5xx
 //!    /坏 JSON）的候选**降级规则边**（与 chat 缺席同链：候选是边的
 //!    事实源，LLM 只精化 weight/reason）；ChatClient 整轮不可达（连接
@@ -32,25 +32,25 @@
 //!    写入——水位不消费，重新启用不丢存量）。
 //! 5. **写入**：确认/降级边经 [`canonical_edge`] 归一后
 //!    [`StoreBackend::replace_edges`] 逐种子写——**触达端全换语义**
-//!    （M21 T1 裁定①：canonical 序下 A 的边分散两列，DELETE 谓词
+//!    （裁定①：canonical 序下 A 的边分散两列，DELETE 谓词
 //!    src OR dst）：对种子 A 产边即 A 的邻居集整体重产；同轮多种子时
 //!    后扫端点的判定覆盖先扫端（most-recent-scan wins，knn 不对称下的
 //!    接受语义）。拒绝对不产边；零候选种子不触 replace（无邻居集可换，
 //!    也不抹掉同轮对端已产的边）。跨 scope 候选（knn 已下推 scope，
-//!    理论不出）按防御层跳过计数（warn）不报错（R-M21-5）。
+//!    理论不出）按防御层跳过计数（warn）不报错。
 //! 6. **水位（`lk:o:<owner>` 新键族，首扫全量）**：值 = 处理窗内本人记忆
 //!    最大 created_at（RFC3339 定长串字典序即时间序，与既有水位一致）。
-//!    **无向量屏障（R-M18-9 纪律的 created_at 域适配）**：无向量的新
+//!    **无向量屏障（既有纪律的 created_at 域适配）**：无向量的新
 //!    记忆（encode 同 tick spawn 嵌入的竞态窗 / 待 backfill 行）是未处理
 //!    行——水位只推到首个屏障**前**；屏障行与其后的行下一轮重扫（向量
 //!    落库即补产边），不变式「水位 X ⟹ 无未处理本人记忆 created_at
 //!    ≤ X」严格保持（无向量 = 未处理 ⟹ 恒 > 水位）。屏障消失前屏障后
-//!    的已处理行每轮重扫（R-M18-9 裁定的回退代价同款：正确性优先，
+//!    的已处理行每轮重扫（裁定的回退代价同款：正确性优先，
 //!    个人规模可承受）；per-scope 扫描无跨 owner 行墙，「零本人行推窗
 //!    尾」的饥饿面结构性不存在（空新集 = 稳态安静，水位不动）。
 //! 7. **事件** `dream.link` 逐 owner 一条（非全零轮才落；payload 带
 //!    owner + 四计数，additive 键——capture/append 既有形态）。stats
-//!    聚合面零触碰（/api/stats dream 五键冻结，R-M21-4）。
+//!    聚合面零触碰（/api/stats dream 五键冻结）。
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -73,7 +73,7 @@ pub const LINK_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆关联器。
 确属相关取 related true，并给 0 到 1 之间（可取 1）的关联强度 weight 与一句话依据；不相关取 related false。
 输出：仅一个 JSON 数组，与输入候选对顺序一致，每元素 {\"related\": true, \"weight\": 0.8, \"reason\": \"一句话依据\"}，无其他文字。";
 
-/// 降级规则边的固定 reason（R-M21-2：产边依据可审计——规则候选来源）。
+/// 降级规则边的固定 reason（产边依据可审计——规则候选来源）。
 const RULE_REASON: &str = "rule:knn";
 
 /// 降级规则边的固定 weight。
@@ -96,7 +96,7 @@ const MAX_REASON_CHARS: usize = 500;
 /// LLM 确认边 reason 缺省（related=true 而 reason 空/缺失时的落款）。
 const LLM_REASON_DEFAULT: &str = "llm:link";
 
-/// dream_state 水位键（M21，逐 owner 命名空间沿 M18 模式）：
+/// dream_state 水位键（逐 owner 命名空间沿既有模式）：
 /// `lk:o:<owner>` → 值 = 该 owner 处理窗内本人记忆最大 created_at
 /// （首扫缺省 = 全量候选；无旧键迁移——本键族 link pass 私有）。
 pub fn link_memo_key(owner: &str) -> String {
@@ -145,7 +145,7 @@ struct Cand<'a> {
     neighbor: &'a Memory,
 }
 
-/// 单轮链接（M21 第七位）：owners 集各自「扫新 → knn 候选 → LLM 确认或
+/// 单轮链接）：owners 集各自「扫新 → knn 候选 → LLM 确认或
 /// 降级 → 逐种子全换写边 → 推进本人水位并落本人事件」。返回**聚合报告**
 /// （各 owner 计数之和）；返回 `Err` 仅当 ChatClient 整轮不可达（连接
 /// 错误——含尚未处理的后续 owner，水位不动，下轮重试同窗）或底账读写
@@ -165,7 +165,7 @@ pub async fn link_pass(
         return Ok(total);
     }
     if !lt.has_embedder() {
-        // 降级铁则（R-M21-2）：无 embedder = 无候选源 → 整体 skip。
+        // 降级铁则：无 embedder = 无候选源 → 整体 skip。
         // 稳态安静：单次 warn（进程生命周期），后续轮零日志零写入。
         warn_no_embedder_once();
         total.skipped_reason = Some("no embedder".into());
@@ -226,7 +226,7 @@ fn warn_no_embedder_once() {
 
 /// 候选接受判定（纯函数，防御层单测锚点）：邻居与种子同 scope 才成候选
 /// ——knn 已带 scope 下推（理论不出跨 scope），本判定是写入前的第二道
-/// 防线（R-M21-5 租户口径）。
+/// 防线（租户口径）。
 fn candidate_in_scope(seed: &Memory, neighbor: &Memory) -> bool {
     seed.scope == neighbor.scope
 }
@@ -257,8 +257,8 @@ async fn link_owner(
         .filter(|m| m.scope == scope && wm.as_deref().is_none_or(|w| m.created_at.as_str() > w))
         .collect();
     if seeds.is_empty() {
-        // 稳态安静（M6 同款）：无新记忆 → 零重送零事件；per-scope 扫描无
-        // 跨 owner 行墙，无「零本人行推窗尾」饥饿面（R-M18-9 纪律的
+        // 稳态安静（同款）：无新记忆 → 零重送零事件；per-scope 扫描无
+        // 跨 owner 行墙，无「零本人行推窗尾」饥饿面（既有纪律的
         // 域适配结论，见模块文档）
         return Ok(report);
     }
@@ -280,7 +280,7 @@ async fn link_owner(
                 "dream link: seed has no vector yet; retried next round");
             continue;
         };
-        // k = top_n + 1（自身命中占一槽，knn 过滤后语义同 R-M4-1——被过滤
+        // k = top_n + 1（自身命中占一槽，knn 过滤后语义同 pre-filter——被过滤
         // 项不占槽位）；命中按 score 降序
         for (id, score) in lt.store.knn(v, top_n + 1, &knn_filter).await? {
             if id == seed.id {
@@ -294,7 +294,7 @@ async fn link_owner(
             };
             if !candidate_in_scope(seed, neighbor) {
                 // 跨 scope 防御层：knn 已下推 scope，理论不出——跳过计数
-                // （warn）不报错（R-M21-5 明确报错面留给写入路径）
+                // （warn）不报错（报错面留给写入路径）
                 tracing::warn!(seed = %seed.id, neighbor = %id,
                     "dream link: cross-scope candidate skipped (defensive; knn scope pushdown leaked?)");
                 continue;
@@ -350,7 +350,7 @@ async fn link_owner(
 
     // ---- 写入：逐种子触达端全换（canonical 归一在 replace_edges 内）----
     // 种子序（created_at ASC）确定 → 同轮多种子的 most-recent-scan wins
-    // 语义确定（后扫端点覆盖先扫端，M21 T1 裁定①的推论）
+    // 语义确定（后扫端点覆盖先扫端，裁定①推论）
     let mut by_seed: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, c) in cands.iter().enumerate() {
         by_seed.entry(c.seed.id.as_str()).or_default().push(i);
@@ -375,8 +375,8 @@ async fn link_owner(
                 }),
             })
             .collect();
-        // M24：门面口收口——表写后分派跨服务图镜像（neo4j 配置时）；
-        // 镜像槽 None 时纯表写直通（M24 前行为等价）；AGE 模式图同步
+        // 门面口收口——表写后分派跨服务图镜像（neo4j 配置时）；
+        // 镜像槽 None 时纯表写直通（无镜像行为等价）；AGE 模式图同步
         // 在 store 事务内嵌（本口镜像段空转），两路互斥由 open 链保证
         lt.replace_edges(&seed.id, &edges).await?;
         tracing::debug!(memory_id = %seed.id, owner, edges = edges.len(),
@@ -414,7 +414,7 @@ async fn link_owner(
             "rule_fallback": report.rule_fallback,
         });
         lt.append_event(NewEvent {
-            kind: "dream.link".into(),
+            kind: crate::EVENT_DREAM_LINK.into(),
             actor: "dream".into(),
             payload,
         })
@@ -427,7 +427,7 @@ async fn link_owner(
 /// `(start, end, payload)` 三元组序列——payload 为
 /// `{"candidates":[{"a":{"id","title","body"},"b":{…}}, …]}`（块内序 =
 /// 候选序 = 种子 created_at ASC × knn 分降序，确定）。成员 title/body
-/// 先脱敏（M11 安全默认——本 pass 签名无 redact 开关，保守恒脱敏）后
+/// 先脱敏（安全默认——本 pass 签名无 redact 开关，保守恒脱敏）后
 /// 截断（`MAX_TITLE_CHARS`/`MAX_BODY_CHARS`）。空候选返回空序列；单条
 /// 超预算的候选自成一块（不丢——脱敏+字段截断后单对 ≤ ~1k chars，
 /// 正常不达）。
@@ -467,7 +467,7 @@ fn pair_json(c: &Cand<'_>) -> String {
     format!("{{\"a\":{},\"b\":{}}}", member(c.seed), member(c.neighbor))
 }
 
-/// 成员 title/body 脱敏（M11 安全默认：redact_text 恒过——本 pass 签名
+/// 成员 title/body 脱敏（安全默认：redact_text 恒过——本 pass 签名
 /// 无 redact 开关，保守恒脱敏；title 保持 Option 形态——None 序列化为
 /// null，与既有请求体一致）。
 fn redact_member(m: &Memory) -> (Option<String>, String) {
@@ -481,7 +481,7 @@ fn wrap_payload(items: &[String]) -> String {
     format!("{{\"candidates\":[{}]}}", items.join(","))
 }
 
-/// LLM 输出条目的宽松形状（逐条目解析——M17 纪律：单条非法不整体失败；
+/// LLM 输出条目的宽松形状（逐条目解析——清洗纪律：单条非法不整体失败；
 /// related 必为 bool、weight/reason 可缺省由清洗判定）。
 #[derive(serde::Deserialize)]
 struct RawVerdict {

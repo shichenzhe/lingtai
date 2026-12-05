@@ -1,14 +1,14 @@
-//! 衰减级（decay pass，spec §12.3-1，M7）：dream 第五级——**纯规则无
+//! 衰减级（decay pass，spec §12.3-1）：dream 第五级——**纯规则无
 //! LLM**。长期无人访问的记忆逐级退场：先软降 confidence（可逆、无破坏，
-//! confidence 降低联动检索加权自然降权——M5-T1 公式零改动），衰退到底
+//! confidence 降低联动检索加权自然降权——加权公式零改动），衰退到底
 //! 再提议人工裁决（铁则：**硬提议（conflict）永不自动归档**）。
 //!
 //! 一轮流程（软硬同轮串行，逐条判定）：
 //!
 //! 1. **窗口**：[`StoreBackend::stale_memories`]（取启用各级阈值的较小者
 //!    ——两参全 0 整级关闭，全零报告不落事件）**带 `decay_cursor` 水位
-//!    游标、每轮钳 500 条**（M8-T3，R-M8-4——大窗口分批消化，已否决/
-//!    地板条目随水位推进不再每轮重扫，R-M7-5 滞留自然解决）。窗口在
+//!    游标、每轮钳 500 条**（大窗口分批消化，已否决/
+//!    地板条目随水位推进不再每轮重扫，滞留自然解决）。窗口在
 //!    SQL 层即限定 type ∈ {episodic, semantic, procedural} 且
 //!    status = active，按 id（ULID 字典序 = 时间序）升序分页：
 //!    **user/feedback 型永不衰减**（铁则）；conflict/pending/archived
@@ -20,7 +20,7 @@
 //! 2. **软衰减**：unaccessed > `soft_days` 且 confidence > 0.1 →
 //!    confidence ×0.9（地板 0.1：乘后不足地板取地板；已地板短路不再降，
 //!    计 `skipped_floor`）。写回走 store 专用 [`StoreBackend::
-//!    adjust_confidence`] 直写（裁定 R-M7-1）：**不走版本链快照、不刷
+//!    adjust_confidence`] 直写：**不走版本链快照、不刷
 //!    modified_at**——高频数值微调进版本链会淹没人工编辑史，刷
 //!    modified_at 会把记忆浮回归并/升级窗口并解锁 `nm:`/`mj:` 记忆化
 //!    水位，制造无谓 LLM 重判；审计由 `dream.decay` 事件聚合承担。
@@ -29,32 +29,32 @@
 //!    < 0.2 且 unaccessed > `hard_days` → 置 conflict（门面
 //!    [`Lingtai::set_status`]，actor=`dream`，reason=`decay candidate:
 //!    <n>d unaccessed, confidence <0.2`，旧行快照进版本链，UI `/review`
-//!    冲突段即见）。**幂等两半**（R-M7-2，与 merge candidate 同模式）：
+//!    冲突段即见）。**幂等两半**（与 merge candidate 同模式）：
 //!    置位后非 active 自动退出窗口不重置；人工否决（翻回 active）后版本
 //!    链前缀判重——整条跳过（不重提、不再软降、不进任何计数）。
 //!
 //! 失败语义：底账读写失败 → 整轮 `Err`，**游标不动**（与 encode 水位同
 //! 口径，下轮重扫同批重试）；无 LLM 依赖，无"不可达"分类。事件
 //! `dream.decay`（payload = 报告三计数 + memory_id 明细列表**常态附带**
-//! ——各截断 100 条 + 溢出计数，M10-B；"仅溢出时附"的门已按 R-M10-5
+//! ——各截断 100 条 + 溢出计数；"仅溢出时附"的门已
 //! 撤除，常规轮次同样可审计到条）仅在有过实际动作
 //! （soft_decayed/hard_proposed 非零）时落——地板短路纯计数的稳态轮不落
-//! 事件（M6 稳态安静教义：常驻窗口的地板条不得让每 tick 落事件）。
+//! 事件（稳态安静教义：常驻窗口的地板条不得让每 tick 落事件）。
 
 use std::sync::Arc;
 
 use lingtai_memory::Lingtai;
 use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
-/// 硬提议 conflict 的 reason 前缀（R-M7-2，与 merge candidate 同模式）：
+/// 硬提议 conflict 的 reason 前缀（与 merge candidate 同模式）：
 /// `decay candidate: <n>d unaccessed, confidence <0.2`——前缀即人工可
 /// grep 的幂等落款，重提议判重按前缀扫版本链。
 const DECAY_REASON_PREFIX: &str = "decay candidate: ";
-/// dream_state 表中的衰减级游标键（M8-T3，R-M8-4——与 encode 水位
+/// dream_state 表中的衰减级游标键（与 encode 水位
 /// `encode_watermark` 同模式）。值为窗口内已扫至的记忆 id（ULID）；
 /// 空串 = 从头扫（初始态/回卷后）。
 pub const DECAY_CURSOR_KEY: &str = "decay_cursor";
-/// 每轮扫描钳制（R-M8-4）：窗口再大每 tick 也只消化一批（500 条）——
+/// 每轮扫描钳制：窗口再大每 tick 也只消化一批（500 条）——
 /// 分批推进游标，已否决/地板条目随水位推进不再每轮重扫。
 const DECAY_BATCH: u32 = 500;
 /// 软衰减乘子（spec §12.3-1 逐字：×0.9）。
@@ -63,8 +63,8 @@ const DECAY_FACTOR: f64 = 0.9;
 const CONFIDENCE_FLOOR: f64 = 0.1;
 /// 硬提议的 confidence 阈值（< 0.2 且超硬窗口 → conflict 提议）。
 const HARD_CONFIDENCE_THRESHOLD: f64 = 0.2;
-/// dream.decay 事件 payload 的明细列表截断（M10-B，裁定 R-M10-4）：
-/// soft/hard 的 memory_id 明细列表**常态附带**（R-M10-5——不再仅在
+/// dream.decay 事件 payload 的明细列表截断（裁定）：
+/// soft/hard 的 memory_id 明细列表**常态附带**（不再仅在
 /// 溢出时附，常规轮次同样可审计到条）：各截断保序前 100 条，真溢出时
 /// 另附 `_omitted` 溢出计数键（无溢出不附）。
 const DECAY_DETAIL_CAP: usize = 100;
@@ -92,7 +92,7 @@ pub async fn decay_pass(
     hard_days: u64,
 ) -> anyhow::Result<DecayReport> {
     let mut report = DecayReport::default();
-    // 审计明细（M10-B）：软降/硬提议的 memory_id 逐条收集，事件 payload
+    // 审计明细：软降/硬提议的 memory_id 逐条收集，事件 payload
     // 附明细列表（各截断 [`DECAY_DETAIL_CAP`]，见 [`decay_payload`]）。
     let mut soft_ids: Vec<String> = Vec::new();
     let mut hard_ids: Vec<String> = Vec::new();
@@ -106,7 +106,7 @@ pub async fn decay_pass(
         (0, h) => h,
         _ => unreachable!("两参全 0 已提前返回"),
     };
-    // 水位游标（M8-T3，R-M8-4）：空串/缺省 = 从头扫
+    // 水位游标：空串/缺省 = 从头扫
     let cursor_raw = lt.store.get_dream_state(DECAY_CURSOR_KEY).await?;
     let after = cursor_raw.as_deref().filter(|c| !c.is_empty());
     let window = lt
@@ -136,7 +136,7 @@ pub async fn decay_pass(
         let hard_candidate =
             hard_days > 0 && days > hard_days as f64 && post_confidence < HARD_CONFIDENCE_THRESHOLD;
 
-        // 幂等前半（R-M7-2 前缀判重）：版本链已有 decay candidate: 落款 =
+        // 幂等前半（前缀判重）：版本链已有 decay candidate: 落款 =
         // 曾硬提议且被人工否决（翻回 active）→ 整条跳过——不重提、不再
         // 软降（人工已裁决"保留"，不再逐年压低其 confidence）、不进任何
         // 计数。另一半幂等由状态过滤承担：conflict 置位后自动退出 active
@@ -148,7 +148,7 @@ pub async fn decay_pass(
             continue;
         }
 
-        // 软级落点：直写（R-M7-1——不进版本链、不刷 modified_at、无索引
+        // 软级落点：直写（不进版本链、不刷 modified_at、无索引
         // 同步：confidence 不在 tantivy schema）
         match target {
             Some(v) => {
@@ -179,7 +179,7 @@ pub async fn decay_pass(
         }
     }
 
-    // 水位推进（M8-T3，R-M8-4）：批满 → 游标推到本批末条 id；批不满
+    // 水位推进：批满 → 游标推到本批末条 id；批不满
     // （窗口扫尽）→ 回卷到头（空串），下轮从头开新纪元。值有变化才写
     // （稳态空窗不产生每 tick 写 churn）。中途任何写失败已提前 bail——
     // 游标停在批前，下轮重扫同批（重试语义与 encode 水位一致）。
@@ -195,11 +195,11 @@ pub async fn decay_pass(
     }
 
     // 事件仅在有实际动作时落（地板短路纯计数不构成动作——常驻窗口的
-    // 地板条不得让每 tick 落事件，M6 稳态安静教义）
+    // 地板条不得让每 tick 落事件，稳态安静教义）
     if report.soft_decayed > 0 || report.hard_proposed > 0 {
         let payload = decay_payload(&report, &soft_ids, &hard_ids);
         lt.append_event(NewEvent {
-            kind: "dream.decay".into(),
+            kind: crate::EVENT_DREAM_DECAY.into(),
             actor: "dream".into(),
             payload,
         })
@@ -208,12 +208,12 @@ pub async fn decay_pass(
     Ok(report)
 }
 
-/// dream.decay 事件 payload 组装（M10-B 审计明细）：报告三计数恒在
-/// （M7 wire 口径的计数键不动）；soft/hard 的 memory_id 明细列表**常态
-/// 附带**（R-M10-5 撤除"仅溢出时附"门——accept-m7 段 2 原"恰三键"
+/// dream.decay 事件 payload 组装（审计明细）：报告三计数恒在
+/// （wire 口径的计数键不动）；soft/hard 的 memory_id 明细列表**常态
+/// 附带**（撤除"仅溢出时附"门——accept-m7 段 2 原"恰三键"
 /// 断言属验收惯例冻结件，已授权透明修订）：各截断保序前
 /// [`DECAY_DETAIL_CAP`] 条，真溢出时另附 `_omitted` 溢出计数键
-/// （R-M10-4，无溢出不附）。`/api/stats` dream 段对 payload 原样透传。
+/// （无溢出不附）。`/api/stats` dream 段对 payload 原样透传。
 fn decay_payload(
     report: &DecayReport,
     soft_ids: &[String],
@@ -239,7 +239,7 @@ fn decay_payload(
         (soft_ids, "soft_decayed_ids", "soft_decayed_ids_omitted"),
         (hard_ids, "hard_proposed_ids", "hard_proposed_ids_omitted"),
     ] {
-        // 常态附带（R-M10-5）：列表键恒在（空侧为 []，形状对消费方稳定）；
+        // 常态附带：列表键恒在（空侧为 []，形状对消费方稳定）；
         // `_omitted` 溢出计数仅真溢出时标注
         let (listed, omitted) = detail_of(ids);
         obj.insert(list_key.into(), serde_json::json!(listed));

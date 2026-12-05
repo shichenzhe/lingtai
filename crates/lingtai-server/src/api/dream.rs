@@ -12,7 +12,7 @@ use crate::AppState;
 
 use super::{error_response, stats_view};
 
-// ---- M86 A4：dream runs 只读观测端点（spec 2026-11-28，T5）----
+// ---- dream runs 只读观测端点（spec 2026-11-28）----
 
 /// 每 run 聚合的事件预算（列表路由取回窗口 = limit × 本值）：一轮 ≤
 /// 九个 dream.* kind 各一（多 owner 轮 encode 逐 owner 分事件），16
@@ -66,11 +66,11 @@ fn dream_run_row(run_id: &str, mut evs: Vec<Event>) -> serde_json::Value {
     })
 }
 
-/// `GET /api/dream/runs?limit=`（M86 A4）：dream run 聚合列表——events
+/// `GET /api/dream/runs?limit=`：dream run 聚合列表——events
 /// 按 dream.* 倒序按 payload `run_id` 聚合，`limit` = 返回 run 行数上限
 /// （缺省 20，钳 1..=100——conflicts 面同款）。裸数组响应
 /// （`conflicts_list` 先例），最新 run 在前。**门形态沿 `/api/stats`**
-/// （M9-T3 已认证全局门：跨 owner 只读观测聚合，reader 可见——内网
+/// （已认证全局门：跨 owner 只读观测聚合，reader 可见——内网
 /// 口径；中间件 401 已拒未认证，handler 无逐 scope 判定）。
 pub(super) async fn dream_runs_list(
     State(st): State<Arc<AppState>>,
@@ -91,7 +91,7 @@ pub(super) async fn dream_runs_list(
     }
 }
 
-/// `GET /api/dream/runs/{id}`（M86 A4）：单 run 全明细——run_id 精确
+/// `GET /api/dream/runs/{id}`：单 run 全明细——run_id 精确
 /// 过滤直取（SQL 侧 payload 键过滤，不受列表取回窗口深度限制）；
 /// 未知 id / A4 前历史事件（无 run_id）→ 404。
 pub(super) async fn dream_run_detail(
@@ -116,7 +116,7 @@ pub(super) async fn dream_run_detail(
     }
 }
 
-// ---- M7-T2：只读统计端点 GET /api/stats（wire 唯一授权扩展，M1 契约不动） ----
+// ---- 只读统计端点 GET /api/stats（wire 唯一授权扩展，既有契约不动） ----
 
 /// 自动批质量三键扫描窗（每 kind 最近 N 条事件——聚合口径，非全表）。
 const AUTO_REVIEW_SCAN: u32 = 2000;
@@ -199,7 +199,7 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
 /// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
 /// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
 /// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
-/// M9-T3：跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
+/// 跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
 /// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
 /// 反馈隔离回流段扫描窗（与 [`AUTO_REVIEW_SCAN`] 同口径独立常量）。
 const FEEDBACK_SCAN: u32 = 2000;
@@ -286,7 +286,7 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
         let v = stats_view(&st.lt).await?;
         let auto_review = auto_review_segment(&st.lt).await?;
         let feedback = feedback_segment(&st.lt).await?;
-        // M96（T4，spec §七）：prospective 两键——pending（挂账未触发，
+        // （spec §七）：prospective 两键——pending（挂账未触发，
         // 无状态门——「配了没反应」排障面）+ fired_24h（24h 窗口内已
         // 触发未 ack）。now 服务端取（due_sched tick 同款形态）；dream
         // 五键不动（accept-m7 冻结断言）。
@@ -331,7 +331,7 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "events_tail": tail,
                     "auto_review": auto_review,
                     "feedback": feedback,
-                    // M96（T4，spec §七）：additive 顶层段——排障定位
+                    // （spec §七）：additive 顶层段——排障定位
                     // 「配了没反应」：pending 不动 = 没进扫描面（pending
                     // 待审），fired_24h 有数 = fire 了没消费。
                     "prospective": {

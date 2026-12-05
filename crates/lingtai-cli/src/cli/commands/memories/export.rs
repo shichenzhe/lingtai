@@ -1,8 +1,8 @@
-//! memory export 子命令（服务端侧；M3 起与 serve 分家——serve 管进程，export 管直读）。
+//! memory export 子命令（服务端侧；与 serve 分家——serve 管进程，export 管直读）。
 //!
-//! sqlite 专属（R-M3-10）：`--data-dir` 语义绑定文件库，数据目录必须已有
+//! sqlite 专属：`--data-dir` 语义绑定文件库，数据目录必须已有
 //! `lingtai.db`——缺失（PG 后端的 data_dir、或任意未初始化目录）时**报错退出**，
-//! 不静默新建空库导出空树（T4-M1）；PG 后端的逃生舱 = pg_dump 快照（R-M3-5）。
+//! 不静默新建空库导出空树；PG 后端的逃生舱 = pg_dump 快照。
 
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,11 @@ use crate::cli::args::ExportArgs;
 /// memory export：直连 `data_dir` 只开底账库（`SqliteStore` 装箱为
 /// `Arc<dyn StoreBackend>`）后导出，返回导出根目录。导出只需要底账——
 /// 绝不开 `Lingtai` 门面：门面会开 tantivy 索引，与运行中的 serve 抢
-/// writer 锁（此前还会触发误清索引，见 F1）。M3-1 起 store 数据面经 async
+/// writer 锁（此前还会触发误清索引，见 F1）。store 数据面经 async
 /// trait（阻塞池在实现内部），本命令自建 Runtime（main 是同步的，与
 /// serve_cmd 同款）。
 ///
-/// `--owner <u>`（M56）：走 per-user 投影（core `export_user_data` ——
+/// `--owner <u>`：走 per-user 投影（core `export_user_data` ——
 /// REST 导出端点同款 DAO）进同一目录树渲染口径，他人/共享 scope 与他人
 /// transcripts 零混入；缺省 `None` = 既有全库导出路径逐字节不变。
 pub fn export_cmd(args: ExportArgs) -> Result<PathBuf> {
@@ -31,7 +31,7 @@ pub fn export_cmd(args: ExportArgs) -> Result<PathBuf> {
     let data_dir = data_dir.as_deref().unwrap_or_else(|| Path::new("./data"));
     let out = out.as_deref().unwrap_or_else(|| Path::new("./export"));
     let db = data_dir.join("lingtai.db");
-    // T4-M1：先验库再开——SqliteStore::open 会建库，不检查就把空目录静默
+    // 先验库再开——SqliteStore::open 会建库，不检查就把空目录静默
     // 变成空库导出空树（PG 后端的 data_dir 正是这种目录形态）。
     if !db.exists() {
         anyhow::bail!(

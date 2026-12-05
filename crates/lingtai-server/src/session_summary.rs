@@ -1,5 +1,5 @@
 //! 会话摘要层：`GET /api/l0`——**未经审核的
-//! 最近会话滚动摘要**，供 `lingtai gen`（AGENTS_MD 目标）头部段消费。
+//! 最近会话滚动摘要**，供 `lingtai generate`（AGENTS_MD 目标）头部段消费。
 //!
 //! 输入：**请求者本人**最近 N 个会话（`recent_session_transcripts`：按
 //! (machine, session_id) 去重、`at` 降序取前 N）。owner

@@ -45,7 +45,7 @@ pub struct MemoryService<'a> {
 }
 
 impl<'a> MemoryService<'a> {
-    /// 按调用构造（hooks 通常即门面自身——core 侧 `impl WriteHooks`）。
+    /// 按调用构造（hooks 通常即门面自身——见 facade.rs 的 `impl WriteHooks`）。
     pub fn new(
         store: Store,
         hooks: &'a dyn WriteHooks,

@@ -45,7 +45,7 @@ fn is_weekday_word(w: &str) -> bool {
     WEEKDAYS.contains(&w.to_ascii_lowercase().as_str())
 }
 
-/// LME 会话级 haystack_date 的斜杠形态归一（M91 T8e，d-prod 跑数实测
+/// LME 会话级 haystack_date 的斜杠形态归一（d-prod 跑数实测
 /// `2023/04/10 (Mon) 17:50`——原三态解析缺失该形态，pipeline 播种
 /// 切段轮[0] 即确定性崩）：星期段容错剥除（两形态：括号段 ` (Mon) `
 /// 整段剥——内容不校验，缩写/全称/大小写变体皆过；日期与时刻之间的
@@ -142,7 +142,7 @@ pub(crate) fn turn_session_key(id: &str) -> String {
         .unwrap_or_else(|| "eval".to_string())
 }
 
-/// 管线化播种产物（M91 T7）：段集 + 段↔轮覆盖 + 段事件时间——打分侧
+/// 管线化播种产物：段集 + 段↔轮覆盖 + 段事件时间——打分侧
 /// gold 判定（[`pipeline_gold_segments`]）的单一事实源。
 pub(crate) struct PipelineSeed {
     /// 段 session_id（`<会话键>-wNNN`，播种请求序：会话键首见序 × 窗序）。
@@ -151,15 +151,15 @@ pub(crate) struct PipelineSeed {
     /// [`segment_with_indices`] 窗内成员的事实体）。
     pub covers: HashMap<String, Vec<usize>>,
     /// 段 session_id → 事件时间（POST 的 `at`，归一 RFC3339）。
-    /// **T8 消费面核查记档（R-M91-11 顺带项，T7 Minor-1「只写不读」）**：
+    /// **消费面核查记档（顺带项——「只写不读」疑虑）**：
     /// 指针回溯打分（[`pipeline_pointer_ranked`]）只消费段 session_id
     /// （covers 键域），时刻不参与；QA 日期面（`--qa-context-date`）沿
-    /// M35 的 serve 回溯单源不改道——本地 at_of 捷径会让该旗标语义随
+    /// serve 回溯单源不改道——本地 at_of 捷径会让该旗标语义随
     /// sow 臂分叉（memory 臂走 REST、pipeline 臂走本地映射），消融账本
     /// 的可比性受损；报告溯源块取计数不取时刻。保留为管线播种的事实
     /// 数据（段级时序分层读数等未来消费面就绪即用，不删）。
     pub at_of: HashMap<String, String>,
-    /// 段 session_id → 段全文（M91 T8d，R-M91-17：QA 上下文段全文 join
+    /// 段 session_id → 段全文（QA 上下文段全文 join
     /// 的单一事实源——eval 切段时已持有全部段 content，按 hit 的
     /// session_id 就地取全文，不再消费 serve snippet 的 200 字符截断面；
     /// 与 `at`/covers 同为播种时刻的事实数据，无 serve 回表依赖）。
@@ -178,7 +178,7 @@ pub(super) fn pipeline_gold_segments(seed: &PipelineSeed, gold: &[usize]) -> Vec
         .collect()
 }
 
-/// D 臂指针回溯（M91 T8，R-M91-11）：蒸馏 memory hit 的 sources 首
+/// D 臂指针回溯：蒸馏 memory hit 的 sources 首
 /// `lt:t:` 指针（新格式 `lt:t:<machine>:<session_id>:<hash16>` 三段直取
 /// ——[`content_pointer_of`] 单指针语义，与 source_view/audit 同源；encode
 /// 恒单指针，多指针时首指针胜）解析出段 session_id，经
@@ -203,7 +203,7 @@ pub(super) fn pipeline_pointer_ranked(seed: &PipelineSeed, hits: &[MemoryDto]) -
         .collect()
 }
 
-/// 指针回溯汇总行（M91 T8，D 臂 stderr）：resolved = 指针解析且段在
+/// 指针回溯汇总行（D 臂 stderr）：resolved = 指针解析且段在
 /// covers 的 hit 数；unresolved = 无指针/旧格式/他库段占位数——「回溯
 /// 非空 + 占位可见」的可观测信号（与 [`pipeline_hits_line`] 同族）。
 pub(super) fn pipeline_pointer_line(resolved: usize, unresolved: usize, queries: usize) -> String {
@@ -212,7 +212,7 @@ pub(super) fn pipeline_pointer_line(resolved: usize, unresolved: usize, queries:
     )
 }
 
-/// `LINGTAI_EVAL_EXTRA_TOML` 的通道视图（M91 T8，R-M91-11）：只取
+/// `LINGTAI_EVAL_EXTRA_TOML` 的通道视图：只取
 /// `[search] transcript_enabled`——serve 侧同字符串同键控制检索通道，
 /// eval 侧据此自动选打分轨（true = 段打分〔T/H 臂，ranked =
 /// transcript_hits 段 id〕；false/缺席 = 指针回溯打分〔D 臂〕）。纯函数
@@ -236,7 +236,7 @@ pub(super) fn eval_extra_transcript_channel(extra: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `LINGTAI_EVAL_EXTRA_TOML` 的渲染视图（M91 T8d，R-M91-17）：只取
+/// `LINGTAI_EVAL_EXTRA_TOML` 的渲染视图：只取
 /// `[search] transcript_render`——serve 侧同字符串同键控制 snippet 渲染
 /// 模式，eval 侧据此分派 QA 上下文段全文的渲染（full = 三件套 / plain =
 /// 裸全文；[`eval_extra_transcript_channel`] 同款先例——纯函数注入字符
@@ -316,7 +316,7 @@ pub(crate) async fn pipeline_seed(
             // covers 的轮下标回映全局语料下标（组内子序列 → 全局）
             let cover_global: Vec<usize> = cover.iter().map(|&c| idxs[c]).collect();
             seed.at_of.insert(seg.session_id.clone(), seg.at.clone());
-            // R-M91-17：段全文随播种留存（QA 上下文 join 面——POST 的
+            // 段全文随播种留存（QA 上下文 join 面——POST 的
             // content 同值，切段产物单源）
             seed.content_of
                 .insert(seg.session_id.clone(), seg.content.clone());
@@ -335,7 +335,7 @@ pub(crate) async fn pipeline_seed(
     Ok(seed)
 }
 
-/// `POST /api/transcripts`（M91 T6 端点，R-M91-4）：machine = "eval"
+/// `POST /api/transcripts`：machine = "eval"
 /// 常量 / project = dataset 溯源串 / agent = "eval" / 显式 `at`（归一
 /// RFC3339——serve 门面 fail-closed 校验）。RestBackend 无 transcript
 /// 写面（MCP 工具族只读），沿 [`patch_confidence`] 的直连先例；非 2xx

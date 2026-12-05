@@ -16,7 +16,7 @@ use super::{
     audit_user_event, audit_user_event_payload, error_response, guard_of, user_mgmt_actor,
 };
 
-// ---- M15（spec §12.11-3）：用户账号管理端点（仅超管；R-M15-1/4/5） ----
+// ---- （spec §12.11-3）用户账号管理端点（仅超管） ----
 
 /// 审计事件五类（spec §12.11-7；payload 含目标 username，不含 token）。
 /// `user.created` 单点在 lingtai-identity（login 管道 JIT 建号审计同
@@ -26,18 +26,18 @@ pub(crate) const USER_EVENT_TOKEN_RESET: &str = "user.token_reset";
 pub(crate) const USER_EVENT_DISABLED: &str = "user.disabled";
 pub(crate) const USER_EVENT_ENABLED: &str = "user.enabled";
 pub(crate) const USER_EVENT_DELETED: &str = "user.deleted";
-/// M50 Task 5（spec §3）：角色变更审计——payload 含 username + is_admin
+/// （spec §3）角色变更审计——payload 含 username + is_admin
 /// （目标账号 + 变更后角色；仍无 token 面）。
 pub(crate) const USER_EVENT_ROLE_CHANGED: &str = "user.role_changed";
 /// v24（2026-12-01）：用户档案变更审计——payload 含 username +
 /// display_name/email（请求镜像；None = 未改字段，Some = 终值语义同 PATCH）。
 pub(crate) const USER_EVENT_PROFILE_UPDATED: &str = "user.profile_updated";
-/// M50 Task 6（spec §3）：令牌吊销审计——payload 含 username + id
+/// （spec §3）令牌吊销审计——payload 含 username + id
 /// （定向吊销键；token 明文/hash 永不进事件）。
 pub(crate) const USER_EVENT_TOKEN_REVOKED: &str = "user.token_revoked";
 
 /// 用户 wire 形态（列表/状态变更响应；**无 token_hash**——hash 是凭证
-/// 等价物，不出管理面，R-M15-1）。
+/// 等价物，不出管理面）。
 #[derive(serde::Serialize)]
 pub(crate) struct UserDto {
     username: String,
@@ -62,14 +62,14 @@ impl UserDto {
     }
 }
 
-/// 建/重置响应（`{username, token}`——token **唯一一次可见**，R-M15-1）。
+/// 建/重置响应（`{username, token}`——token **唯一一次可见**）。
 #[derive(serde::Serialize)]
 pub(crate) struct UserTokenDto {
     username: String,
     token: String,
 }
 
-/// 角色变更响应（M50，spec §3：精确两键 `{username, is_admin}`）。
+/// 角色变更响应（spec §3：精确两键 `{username, is_admin}`）。
 #[derive(serde::Serialize)]
 pub(crate) struct UserRoleDto {
     username: String,
@@ -80,9 +80,9 @@ pub(crate) struct UserRoleDto {
     email: Option<String>,
 }
 
-/// 令牌 wire 形态（M50，spec §3）：`{id, label, created_at}`——源
+/// 令牌 wire 形态（spec §3）：`{id, label, created_at}`——源
 /// [`lingtai_store::backend::TokenRecord`] 无 hash 字段 = 编译期锁死泄漏面
-/// （明文 token 库里本就没有，R-M15-1 沿袭）；id 是吊销的定向键。
+/// （明文 token 库里本就没有）；id 是吊销的定向键。
 #[derive(serde::Serialize)]
 pub(crate) struct TokenDto {
     id: i64,
@@ -105,7 +105,7 @@ impl TokenDto {
 /// 白名单 + "default" 保留名拒绝。
 use lingtai_identity::login::user_create_validate;
 
-/// 最后超管锁死 409 响应（R-M15-4）：判定已下沉到 core 的**单语句条件
+/// 最后超管锁死 409 响应：判定已下沉到 core 的**单语句条件
 /// disable/delete**（[`lingtai_store::backend::StoreBackend::disable_user_guard_last_admin`]
 /// / [`lingtai_store::backend::StoreBackend::delete_user_cascade_guard_last_admin`]，
 /// rows_affected 判定——三步 TOCTOU 窗口收窄到语句内；并发语义注记见
@@ -158,7 +158,7 @@ pub(super) async fn users_list(
 }
 
 /// POST /api/users `{username, is_admin?}`：服务端生成 token（32 字节 hex，
-/// R-M15-7）→ 201 + `{username, token}`（token 唯一一次可见）；同名 409；
+/// ）→ 201 + `{username, token}`（token 唯一一次可见）；同名 409；
 /// 审计 `user.created`。
 #[derive(Deserialize)]
 pub(super) struct CreateUserRequest {
@@ -207,7 +207,7 @@ pub(super) async fn users_create(
     }
     // 服务端生成 token：明文只进响应（一次性），库里只落 sha256 hex；
     // 管理员建号无 TTL 面 → None = 首枚永久（缺省零漂移；TTL 只在
-    // login 管道按次可选——R-M54-2）
+    // login 管道按次可选）
     let token = crate::auth::generate_user_token();
     let hash = crate::auth::sha256_hex(&token);
     if let Err(e) = st
@@ -260,7 +260,7 @@ pub(super) async fn users_reset_token(
 }
 
 /// POST /api/users/{u}/disable：软禁用（`disabled_at` 落当前时间——认证
-/// 即时失效）；最后超管锁死（R-M15-4，单语句条件 UPDATE——判定与写入
+/// 即时失效）；最后超管锁死（单语句条件 UPDATE——判定与写入
 /// 原子）；审计 `user.disabled`；响应刷新后的用户行。
 pub(super) async fn users_disable(
     State(st): State<Arc<AppState>>,
@@ -316,8 +316,8 @@ pub(super) async fn users_enable(
     }
 }
 
-/// DELETE /api/users/{u}：物理删 + scope_acl 同名行级联清理（R-M15-5；
-/// memories/events 软数据不动）；最后超管锁死（R-M15-4，单语句条件
+/// DELETE /api/users/{u}：物理删 + scope_acl 同名行级联清理（
+/// memories/events 软数据不动）；最后超管锁死（单语句条件
 /// DELETE——判定与删除 + 级联同事务/同锁原子）；审计 `user.deleted`；204。
 pub(super) async fn users_delete(
     State(st): State<Arc<AppState>>,
@@ -349,10 +349,10 @@ pub(super) async fn users_delete(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// PATCH /api/users/{u} `{is_admin}`（M50，spec §3，R-M50-3 操作面）：
+/// PATCH /api/users/{u} `{is_admin}`（spec §3）：
 /// 升降超管位——仅超管；缺 is_admin 字段 → 422（serde 拒收）；404 不
 /// 存在（前置 [`get_user`]）；**最后超管锁死**（单语句条件 UPDATE，
-/// R-M50-I3——降级需存在其他超管行，判定与写入同语句原子，
+/// 降级需存在其他超管行，判定与写入同语句原子，
 /// [`lingtai_store::backend::StoreBackend::set_user_admin`] 返 false → 409，
 /// disable/delete 同族）；审计 `user.role_changed`（payload = username +
 /// is_admin）；200 回 `{username, is_admin}`。UI 表单
@@ -449,7 +449,7 @@ pub(super) async fn users_set_admin(
         .into_response()
 }
 
-/// GET /api/users/{u}/tokens（M50，spec §3）：用户令牌列表——仅超管；
+/// GET /api/users/{u}/tokens（spec §3）：用户令牌列表——仅超管；
 /// 404 用户不存在（前置 [`get_user`]，404 存在性口径沿 users 面先例）；
 /// `[{id, label, created_at}]`（id 升序 = 签发序；无 token 明文——库里
 /// 本就没有，[`TokenDto`] 无 hash 面）。
@@ -473,7 +473,7 @@ pub(super) async fn users_tokens_list(
     }
 }
 
-/// DELETE /api/users/{u}/tokens/{id}（M50，spec §3）：吊销一枚——仅超管；
+/// DELETE /api/users/{u}/tokens/{id}（spec §3）：吊销一枚——仅超管；
 /// **幂等 204**（对称 teams DELETE 先例：行不存在再删 = 无操作）；
 /// username 定域（DAO `WHERE username AND id` 双键——不可跨用户吊销他人
 /// 令牌）；审计 `user.token_revoked`（payload = username + id；**仅实际
@@ -508,7 +508,7 @@ pub(super) async fn users_token_revoke(
     StatusCode::NO_CONTENT.into_response()
 }
 
-// ---- M56（spec §1/§2）：per-user 导出/抹除端点 ----
+// ---- （spec §1/§2）per-user 导出/抹除端点 ----
 
 /// `GET /api/users/{u}/export` 查询参数。
 #[derive(Deserialize)]
@@ -523,7 +523,7 @@ pub(super) struct UserExportQuery {
 
 /// format 归一：缺省（键缺席）→ jsonl；白名单值 → 纯旗；**显式空串/纯
 /// 空白/未知值 → None**（调用方出 400——Query 惯例「拼错立即可见」，
-/// M5 修复：不得静默折回缺省）。
+/// 不得静默折回缺省）。
 fn export_format(raw: Option<&str>) -> Option<&'static str> {
     match raw {
         None => Some("jsonl"),
@@ -531,13 +531,13 @@ fn export_format(raw: Option<&str>) -> Option<&'static str> {
             "jsonl" => Some("jsonl"),
             "md" => Some("md"),
             // 显式空串/纯空白/未知值一律 None（400）——trim 后空串与其余
-            // 非白名单值同归（M5：不静默折回缺省）
+            // 非白名单值同归（不静默折回缺省）
             _ => None,
         },
     }
 }
 
-/// 导出 404（用户不存在 / 普通用户探他人——两因同文案同码，M53 防探测
+/// 导出 404（用户不存在 / 普通用户探他人——两因同文案同码，防探测
 /// 同款）：与 [`get_target_user`] 缺行 NotFound 的 `{"error": "user <u>"}` 逐字
 /// 一致，不区分不泄漏。
 fn user_export_not_found(username: &str) -> Response {
@@ -584,7 +584,7 @@ fn memory_jsonl(m: &Memory) -> serde_json::Value {
     })
 }
 
-/// 多用户形态判定（R-M56-12）：export/purge 的 users 前置读（用户不存在
+/// 多用户形态判定：export/purge 的 users 前置读（用户不存在
 /// 404）仅在本判定为真时生效。判据两条（形态面，非权限面——权限门各自
 /// 在前）：
 ///
@@ -592,7 +592,7 @@ fn memory_jsonl(m: &Memory) -> serde_json::Value {
 ///   （`crate::login` 的「未配置恒 404」读同槽；JIT 建号可随时产生身份行，
 ///   在场即多用户部署）；
 /// - **DB users 表有行**：`list_users()` 非空——users 表是唯一多用户身份
-///   供给路径（`[auth] tokens` 静态表已随 M15 夹具迁移退役，
+///   供给路径（`[auth] tokens` 静态表已随夹具迁移退役，
 ///   [`crate::auth::AuthIdentities::db_backed`] 注释在案）。
 ///
 /// 两者皆无 = 无鉴权 / 单 token 信任态（无身份库）：u 不过前置读，按
@@ -609,8 +609,8 @@ async fn multi_user_form(st: &Arc<AppState>) -> Result<bool, Response> {
     }
 }
 
-/// users 前置读（R-M56-12）：多用户形态 + 非保留身份 → [`get_target_user`]
-/// （缺行 404）；bootstrap 超管 "default" 是 users 表外的配置身份（M15
+/// users 前置读：多用户形态 + 非保留身份 → [`get_target_user`]
+/// （缺行 404）；bootstrap 超管 "default" 是 users 表外的配置身份（
 /// 注释在案）——在场性由配置自证，恒过前置读（多用户形态下超管导出/
 /// 抹除自己名下数据不受「config 身份不入表」牵连）；信任态（无鉴权/
 /// 单 token）整段跳过。
@@ -628,7 +628,7 @@ async fn user_row_precheck(
     }
 }
 
-/// `GET /api/users/{u}/export?format=jsonl|md`（M56，spec §1，R-M56-2/4/6）：
+/// `GET /api/users/{u}/export?format=jsonl|md`（spec §1）：
 /// per-user 数据导出（GDPR Art.20）。内容 = [`StoreBackend::export_user_data`]
 /// 投影（`personal:<u>` 全 status + `owner=u` transcripts，他人/共享零混入）。
 ///
@@ -642,10 +642,10 @@ async fn user_row_precheck(
 /// - 两形态均 `Content-Disposition: attachment;
 ///   filename="lingtai-export-<u>.<ext>"`（`u` 经 [`export_filename_safe`]）。
 ///
-/// **响应是原文**（R-M56-6：不接 redact——本人导本人/超管有权限，脱敏破坏
+/// **响应是原文**（不接 redact——本人导本人/超管有权限，脱敏破坏
 /// 用途）。权限门：超管放行；普通用户（`scope_view` Some）强制 `u == 请求者`
-/// ，否则 404 与无行同文案（M53 防探测）；未认证 401（中间件面）；用户不
-/// 存在 404（users 前置读**仅多用户形态**——R-M56-12：users 表有行或 LDAP
+/// ，否则 404 与无行同文案（防探测）；未认证 401（中间件面）；用户不
+/// 存在 404（users 前置读**仅多用户形态**——users 表有行或 LDAP
 /// 在场；无鉴权/单 token 信任态无身份库，u 按谓词直取：default 部署 =
 /// 全库、ghost u = 空 bundle 200，spec §1）。
 pub(super) async fn users_export(
@@ -677,13 +677,13 @@ pub(super) async fn users_export(
         Err(resp) => return resp,
     };
     // 普通用户（scope_view Some）：强制 u == 请求者——他人 404 与无行同
-    // 文案（M53 owner 硬门同款语义）；超管 scope_view None 旁路
+    // 文案（owner 硬门同款语义）；超管 scope_view None 旁路
     if let Some(view) = guard.scope_view() {
         if username != view.user {
             return user_export_not_found(&username);
         }
     }
-    // users 前置读（R-M56-12）：仅多用户形态 + 非 SUPER_USER——信任态
+    // users 前置读：仅多用户形态 + 非 SUPER_USER——信任态
     // （无鉴权/单 token）无身份库，u 按谓词直取（default = 全库、
     // ghost = 空 bundle 200）
     let multi = match multi_user_form(&st).await {
@@ -830,7 +830,7 @@ fn parse_purge_scope(body: &[u8]) -> Result<PurgeScope, String> {
 }
 
 /// `PurgeCounts` → 响应 JSON（十一键 snake_case，与 tombstone payload 的
-/// counts 同源数值——操作者即时可见；entity_aliases M89 增）。
+/// counts 同源数值——操作者即时可见；entity_aliases 后增）。
 fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
     serde_json::json!({
         "memories": c.memories,
@@ -847,11 +847,11 @@ fn purge_counts_json(c: &PurgeCounts) -> serde_json::Value {
     })
 }
 
-/// `POST /api/users/{u}/purge` body `{"scope":"memories"|"full"}`（M56，
-/// spec §2，R-M56-3/4）：per-user 分层抹除（GDPR 删除权）。**仅超管**
+/// `POST /api/users/{u}/purge` body `{"scope":"memories"|"full"}`（
+/// spec §2）：per-user 分层抹除（GDPR 删除权）。**仅超管**
 /// （[`crate::auth::user_management_denied`] 族——不可逆高危 + 离职场景
 /// 本人常失联，无自毁路径；无鉴权放行=trusted）；404 用户不存在（users
-/// 前置读**仅多用户形态**——R-M56-12 判定同 export：users 表有行或 LDAP
+/// 前置读**仅多用户形态**——判定同 export：users 表有行或 LDAP
 /// 在场；信任态对任意 u 对称可达，空集幂等全 0）；body 解析见
 /// [`parse_purge_scope`]（缺省 memories、非串/非法 422）；编排见
 /// [`crate::purge`]（core purge 单事务 → tantivy 索引清理）；响应 200 +
@@ -868,7 +868,7 @@ pub(super) async fn users_purge(
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
-    // users 前置读（R-M56-12）：仅多用户形态 + 非 SUPER_USER（同 export）
+    // users 前置读：仅多用户形态 + 非 SUPER_USER（同 export）
     let multi = match multi_user_form(&st).await {
         Ok(b) => b,
         Err(resp) => return resp,

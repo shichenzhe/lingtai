@@ -1,7 +1,7 @@
-//! 归并级（merge pass，brief M5-T3；M30 政策改版 spec §B1）：等价记忆对
+//! 归并级（merge pass，brief；政策改版 spec §B1）：等价记忆对
 //! 自动归并——早入者归档、后入者保留。
 //!
-//! 一轮流程（spec §12.2-2。M30 推翻了 R-M5-2 的「等价 → conflict 人工
+//! 一轮流程（spec §12.2-2。自动批准推翻「等价 → conflict 人工
 //! 裁决提议」旧政策：归档原件属**软删**——archived + 版本链可回滚、不
 //! 物理丢数据，归自动执行，不算 DELETE 类）：
 //!
@@ -12,7 +12,7 @@
 //!    不会重复归档。
 //! 2. **分组 + 近邻对**：同 scope 同 type 才可能等价，组内取近邻——有
 //!    向量行的成员走既有 [`StoreBackend::knn`]（k=3，brief 指定；带
-//!    `KnnFilter` 下推本组 type/scope + active，R-M4-1 pre-filter），
+//!    `KnnFilter` 下推本组 type/scope + active，pre-filter），
 //!    命中过滤回组内、去自身后取前 3 成对；无向量行的成员退化 BM25
 //!    交叉检索近似（以 `title+空行+body` 为查询，实现取简：单向成对
 //!    即入集——与 knn 路径同为单向，去重对集吸收双向重复，不设分阈
@@ -21,33 +21,33 @@
 //!    （warn），不上抛整轮（T2 fix Important-1 同模式）。
 //!    近邻对集随后过两道记忆化滤除（送 LLM 前，被剔除的对不计数不落
 //!    事件——稳态零重送、零事件堆积）：
-//!    - **翻案防重判滤除**（[`filter_rejected`]，fix Important-1 + M6-A2；
-//!      M30 判重锚迁移）：早入者版本链中已存在
+//!    - **翻案防重判滤除**（[`filter_rejected`]，fix Important-1；
+//!      判重锚迁移）：早入者版本链中已存在
 //!      `merge: superseded by <该晚者id>` 快照的对 = 该对已自动归并过
 //!      且被人工翻案（早入者翻回 active = "误判"裁决；archived→active
 //!      复活走 rollback——REST 状态机拒绝 archived 直接翻转，回滚刷
 //!      modified_at、版本链照落 human 落款）；存量兼容：晚入
-//!      者版本链中存在旧前缀 `merge candidate: ~<该早者id>` 快照（M30
+//!      者版本链中存在旧前缀 `merge candidate: ~<该早者id>` 快照（迁移
 //!      前提议且人工否决）的存量对同样剔除——人工已裁的对不重复归档。
 //!      翻案状态记忆进 dream_state（`mj:` 键，值 = `<代数>:<成员
 //!      modified_at 水位>`）；成员未再编辑 → 整对剔除；任一成员**后来
 //!      被编辑**（水位推进且代数未变）→ 解锁重判——被翻案不是永久抑制
-//!      （R-M6-3），但翻案翻转自身不构成编辑、再次归并推进代数照旧抑制
+//!      ，但翻案翻转自身不构成编辑、再次归并推进代数照旧抑制
 //!      （重归档环不得复活）。`mj:` 的解锁分支不预写记忆，刷新延迟到
-//!      LLM 裁决落点（M6-B：`Ok(false)` 连同 `nm:` 刷新、`Ok(true)` 由
+//!      LLM 裁决落点（`Ok(false)` 连同 `nm:` 刷新、`Ok(true)` 由
 //!      代数推进自愈、失败不写——瞬时失败不得吞掉编辑解锁）。
 //!      **<1 tick 吸收边界**：翻案后、下一次 merge 检测前落在窗口内的
 //!      成员编辑会被首次检测按当时水位一次性吸收（保守抑制到下一次
 //!      成员写入——一次性、可由再编辑恢复，不漏判也不误判）。
-//!    - **近而未等价滤除**（[`filter_near_missed`]，M6-A1）：上轮 LLM 判
+//!    - **近而未等价滤除**（[`filter_near_missed`]）：上轮 LLM 判
 //!      `equivalent=false` 的对记忆进 dream_state（`nm:` 键，值 = 成员
 //!      modified_at 水位）；任一成员被编辑（水位推进）即过期重判，否则
 //!      整对剔除——事件仅在"新对/过期对"时落。
 //! 3. **LLM 裁决** `{"equivalent": bool, "reason": "..."}` 逐对进行：
-//!    - **equivalent=true**（M30: 政策——merge 等价即并，spec §B1）：
+//!    - **equivalent=true**（政策——merge 等价即并，spec §B1）：
 //!      早入者（created_at 较早；并列取 id 小者，结果确定）
 //!      `set_status(Archived, "dream", "merge: superseded by <晚者id>")`
-//!      （门面调用，索引同步 R-M2-4——archived 即时对检索不可见；旧行
+//!      （门面调用，索引同步——archived 即时对检索不可见；旧行
 //!      快照进版本链，软删可回滚），后入者**不动**（保留侧保持 active，
 //!      B1 后 encode 产 active）。自动动作的全部可观测面 = `dream.merge`
 //!      事件的 `merged` 计数 + 版本链快照（不产 `memories.approved`
@@ -75,7 +75,7 @@ use lingtai_types::model::{Memory, MemoryStatus, NewEvent};
 
 use crate::common::{is_unreachable, search_text, strip_code_fence};
 
-/// 归并级 system prompt（中文常量；输出形状 brief M5-T3 指定，勿改动措辞）。
+/// 归并级 system prompt（中文常量；输出形状 brief 指定，勿改动措辞）。
 pub const MERGE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆归并器。给你两条同作用域同类型的记忆，判断它们是否为语义等价的重复条目——陈述的是同一条经验，保留其一即可。
 只是相近但各有价值（互补细节、不同侧面）时 equivalent 取 false；确属重复条目时取 true。
 输出：仅一个 JSON 对象 {\"equivalent\": true, \"reason\": \"一句话依据\"}，无其他文字。";
@@ -84,27 +84,27 @@ pub const MERGE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆归并器�
 const NEIGHBOR_K: usize = 3;
 /// 归并级单对裁决的 max_tokens（一个裁决对象 + 一句依据，与纠错级同额）。
 const MERGE_MAX_TOKENS: u32 = 1024;
-/// 等价对自动归档早入者的 reason 前缀（M30，spec §B1）：
+/// 等价对自动归档早入者的 reason 前缀（spec §B1）：
 /// `merge: superseded by <晚者id>`——晚者 id 即保留件；前缀即人工可
-/// grep 的幂等落款，也是 M30 判重锚：早入者版本链存在该落款 = 此对
+/// grep 的幂等落款，也是判重锚：早入者版本链存在该落款 = 此对
 /// 已自动归并过（人工翻案翻回 active 后重扫不重复归档）。
 const MERGE_SUPERSEDED_PREFIX: &str = "merge: superseded by ";
-/// 存量兼容前缀（M30 判重锚迁移）：M30 前等价对置 conflict 的落款
+/// 存量兼容前缀（判重锚迁移）：迁移前等价对置 conflict 的落款
 /// `merge candidate: ~<早者id>`——晚入者版本链存在该落款的存量对 =
-/// 曾提议且人工已否决（翻回 active），M30 起照旧剔除、不触发自动归档
+/// 曾提议且人工已否决（翻回 active），照旧剔除、不触发自动归档
 /// （人工已裁的存量对不动）。
 const MERGE_REASON_PREFIX: &str = "merge candidate: ~";
 
-/// dream_state 近而未等价对的记忆键（M6-A1）：`nm:<早者id>:<晚者id>` →
+/// dream_state 近而未等价对的记忆键：`nm:<早者id>:<晚者id>` →
 /// 值 = 裁决时的成员 modified_at 水位（见 [`pair_watermark`]）。任一成员
 /// 后来被编辑（水位推进）即过期重判——稳态零重送 LLM、零事件堆积。
 pub fn near_miss_key(earlier: &str, later: &str) -> String {
     format!("nm:{earlier}:{later}")
 }
 
-/// dream_state 被翻案对的记忆键（M6-A2；M30 语义随判重锚迁移）：`mj:<早者
+/// dream_state 被翻案对的记忆键（解锁语义，随判重锚迁移）：`mj:<早者
 /// id>:<晚者id>` → 值 = `<代数>:<成员 modified_at 水位>`。代数 = 该对在
-/// 版本链中的判重落款条数（M30 起：早入者链 `merge: superseded by` 落款 +
+/// 版本链中的判重落款条数（早入者链 `merge: superseded by` 落款 +
 /// 晚入者链存量 `merge candidate` 落款，每翻案一次归并一次 +1）；任一成员
 /// 后来被编辑（水位推进）且代数未变 → 解锁重判；代数推进（新一次归并）
 /// → 刷新记忆照旧抑制——翻案翻转自身刷新的 modified_at 不构成解锁。
@@ -115,15 +115,15 @@ pub fn rejected_key(earlier: &str, later: &str) -> String {
 /// 对成员 modified_at 水位：取较晚者。store 全路径（add/update/set_status/
 /// rollback）统一走 RFC3339 纳秒定长格式（`now_rfc3339` 口径），字符串
 /// 字典序即时间序——任一成员被写（编辑/翻状态都刷 modified_at）水位即
-/// 严格推进，"内容变了才重判"（R-M6-1）。
+/// 严格推进，"内容变了才重判"。
 fn pair_watermark(earlier: &Memory, later: &Memory) -> String {
     std::cmp::max(&earlier.modified_at, &later.modified_at).clone()
 }
 
-/// 版本链中 reason == `<prefix><对侧成员id>` 的落款条数——M30 双判重锚
+/// 版本链中 reason == `<prefix><对侧成员id>` 的落款条数——双判重锚
 /// 共用（spec §B1 判重锚迁移）：早入者链 [`MERGE_SUPERSEDED_PREFIX`] +
 /// <晚者id>（该对累计自动归并次数，人工每翻案一次可再 +1）；晚入者链
-/// [`MERGE_REASON_PREFIX`] + <早者id>（M30 前人工否决的存量对，兼容
+/// [`MERGE_REASON_PREFIX`] + <早者id>（迁移前人工否决的存量对，兼容
 /// 计数——存在即人工已裁，不触发自动归档）。
 fn chain_marker_count(
     chain: &[lingtai_store::backend::VersionRow],
@@ -151,7 +151,7 @@ fn parse_rejected_memo(v: &str) -> Option<(u64, String)> {
 pub struct MergeReport {
     /// 送 LLM 裁决的去重近邻对数。
     pub pairs_scanned: usize,
-    /// 自动归档的早入者成员数（M30: 政策——merge 等价即并，spec §B1；
+    /// 自动归档的早入者成员数（政策——merge 等价即并，spec §B1；
     /// 同一成员本轮多对只计一次。原 `conflicts_flagged` 更名 `merged`，
     /// dream.merge 事件 payload 键同步）。
     pub merged: usize,
@@ -159,7 +159,7 @@ pub struct MergeReport {
     pub near_misses: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
-    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（对成员
+    /// 敏感信息脱敏命中数：LLM 输入侧（对成员
     /// title/body）与产出侧（near_miss 事件 payload 的 reason 字符串，
     /// B 批②）的总和——裁决输出不产 memory body。
     pub redacted: usize,
@@ -181,10 +181,10 @@ struct Verdict {
 }
 
 /// 单轮归并：窗口分组 → knn/BM25 近邻对 → 逐对 LLM 裁决 → 等价对早入者
-/// 自动归档（M30: 政策——merge 等价即并，spec §B1；后入者保留）。
+/// 自动归档（政策——merge 等价即并，spec §B1；后入者保留）。
 /// 返回 `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无水位**
 /// （Err 后下一轮重扫最近窗口）。`scan=0` → 全零报告（归并级整体关闭，
-/// 不落事件）。`redact`（M11，R-M11-1）：true = 送 LLM 的对成员
+/// 不落事件）。`redact`：true = 送 LLM 的对成员
 /// title/body 先脱敏；near_miss 事件 payload 的 reason 字符串同过滤
 /// （B 批②；裁决输出不产 body）；false = 直通。
 pub async fn merge_pass(
@@ -216,8 +216,8 @@ pub async fn merge_pass(
         .await?;
 
     // 2. 同 scope 同 type 分组 → knn(3)/BM25 近邻对（去重、序确定）→
-    //    人工翻案/存量否决过的同对剔除（fix Important-1 + M6-A2 解锁
-    //    语义，M30 判重锚）→ 近而未等价对剔除（M6-A1 记忆化）——两道
+    //    人工翻案/存量否决过的同对剔除（fix Important-1 解锁
+    //    语义，判重锚）→ 近而未等价对剔除（记忆化）——两道
     //    滤除均"不送 LLM、不计数"
     let pairs = neighbor_pairs(&lt, &window).await?;
     let (pairs, rejected_markers) = filter_rejected(&lt, pairs).await?;
@@ -232,7 +232,7 @@ pub async fn merge_pass(
     for (earlier, later) in &pairs {
         report.pairs_scanned += 1;
         // 成员 title/body 足够判定等价；a=先入者、b=后入者（序仅影响呈现）。
-        // 输入侧脱敏（M11）：对成员 title/body 送 LLM 前过滤（title 保持
+        // 输入侧脱敏：对成员 title/body 送 LLM 前过滤（title 保持
         // Option 形态——None 序列化为 null，与既有请求体一致）
         let red_one = |m: &Memory| -> (Option<String>, String, usize) {
             if !redact {
@@ -279,7 +279,7 @@ pub async fn merge_pass(
 
         match parse_verdict(&raw) {
             Ok(v) if v.equivalent => {
-                // M30: 政策——merge 等价即并（spec §B1）：早入者版本链
+                // 政策——merge 等价即并（spec §B1）：早入者版本链
                 // 快照后自动归档（软删可回滚），后入者不动（保留侧保持
                 // active）
                 if archived.contains(&earlier.id) {
@@ -288,7 +288,7 @@ pub async fn merge_pass(
                     continue;
                 }
                 let reason = format!("{MERGE_SUPERSEDED_PREFIX}{}", later.id);
-                // 门面 set_status（R-M2-4）：store 落定后同步索引，archived
+                // 门面 set_status：store 落定后同步索引，archived
                 // 即时对检索不可见；旧行快照进版本链可回滚，reason 落款即
                 // 翻案防重判的判重锚
                 lt.set_status(&earlier.id, MemoryStatus::Archived, "dream", &reason)
@@ -300,7 +300,7 @@ pub async fn merge_pass(
             }
             Ok(v) => {
                 // 近邻但不等价：不动状态，事件 payload 记对供人工翻；记忆化
-                // 水位（M6-A1）——成员未再编辑的后续轮次整对剔除不重送。
+                // 水位——成员未再编辑的后续轮次整对剔除不重送。
                 // reason 字符串脱敏（B 批②）：LLM 依据可能回显凭据，
                 // 落事件 payload 前过滤（关态直通零计数）
                 report.near_misses += 1;
@@ -321,7 +321,7 @@ pub async fn merge_pass(
                         &pair_watermark(earlier, later),
                     )
                     .await?;
-                // mj: 记忆刷新延迟到裁决落点（M6-B，A2 递延）：解锁重判的
+                // mj: 记忆刷新延迟到裁决落点（A2 递延）：解锁重判的
                 // 原翻案对在此连同 nm: 一起刷新——预写会被该轮 LLM 瞬时
                 // 失败吞掉一次编辑解锁；Ok(true) 由代数推进自愈、失败不写
                 if let Some(&markers) = rejected_markers.get(&rejected_key(&earlier.id, &later.id))
@@ -346,7 +346,7 @@ pub async fn merge_pass(
     if report != MergeReport::default() {
         let payload = serde_json::json!({
             "pairs_scanned": report.pairs_scanned,
-            // M30: 政策——merge 等价即并（spec §B1），自动归并计数
+            // 政策——merge 等价即并（spec §B1），自动归并计数
             //（原 `conflicts_flagged` 更名 `merged`）
             "merged": report.merged,
             "near_misses": report.near_misses,
@@ -356,7 +356,7 @@ pub async fn merge_pass(
             "near_miss_pairs": near_miss_pairs,
         });
         lt.append_event(NewEvent {
-            kind: "dream.merge".into(),
+            kind: crate::EVENT_DREAM_MERGE.into(),
             actor: "dream".into(),
             payload,
         })
@@ -373,7 +373,7 @@ pub async fn merge_pass(
 /// 近邻来源（实现取简，组内逐成员）：
 /// - **向量路径**：成员有向量行 → [`StoreBackend::knn`]（k =
 ///   [`NEIGHBOR_K`]+1，自身命中占一槽；`KnnFilter` 下推本组 type/scope +
-///   active，R-M4-1——被过滤项不占槽位），命中过滤回组内、去自身后取
+///   active——被过滤项不占槽位），命中过滤回组内、去自身后取
 ///   前 [`NEIGHBOR_K`]；
 /// - **BM25 退化**：成员无向量行（未配置 embedding 的常态）→ 以
 ///   [`search_text`]（title+空行+body）为查询同步 BM25 检索，命中过滤回
@@ -426,7 +426,7 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
             not_type: None,
             not_scope: None,
             time: None,
-            // M85（快审 F6 改口）：bm25_search 路径不消费 include_expired
+            // （快审改口）：bm25_search 路径不消费 include_expired
             // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，
             // 「提炼层长」共识；不设字段免误导），缺省 false 即本义。
             include_expired: false,
@@ -447,7 +447,7 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
                     .collect()
             } else {
                 // BM25 退化：检索量取组大小（先过滤回组内再截前 K）。
-                // M16：走 async 通道形态（pg_search 形态下同步 M1 契约口为
+                // 走 async 通道形态（pg_search 形态下同步契约口为
                 // 空 tantivy；sqlite/逃生舱下与同步口逐字节一致）
                 match lt
                     .bm25_search(&search_text(m), &mem_filter, members.len())
@@ -461,7 +461,7 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
                         .collect(),
                     Err(e) => {
                         // 坏查询文本成员单点孤立（warn），不上抛整轮。
-                        // M45 起 DSL 炸类已在 [`Lingtai::bm25_search`] 入口
+                        // DSL 炸类已在 [`Lingtai::bm25_search`] 入口
                         // lenient 挽救根治，本 Err 路只剩真 IO/引擎错误。
                         tracing::warn!(memory_id = %m.id, error = %e,
                                 "dream merge: bm25 fallback search failed on member text; \
@@ -483,24 +483,24 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
     Ok(pairs)
 }
 
-/// 人工翻案过的同对不重归档（fix Important-1；M6-A2 补解锁语义；M30
+/// 人工翻案过的同对不重归档（fix Important-1；补解锁语义；
 /// 判重锚迁移，spec §B1）：等价对自动归档后人工把早入者翻回 active
 /// （"误判"翻案——archived→active 复活走 rollback，REST 状态机拒绝
 /// archived 直接翻转；回滚与翻转同效：刷 modified_at）时，被翻案者浮回
 /// `modified_at DESC` 窗口顶，而其文本/向量未变 → 同一近邻对每轮重现、
 /// 同一内容反复送 LLM 重判等价、反复归档——人工无限复读。
 ///
-/// 链式读法落 brief 幂等条目（M30 锚）：早入者版本链（[`Lingtai::
+/// 链式读法落 brief 幂等条目（判重锚）：早入者版本链（[`Lingtai::
 /// versions_of`]，与 UI 回滚同源）中已存在 reason == `merge: superseded
 /// by <晚者id>` 的快照 = **该对**已自动归并且此后被人工翻回（仍在
 /// active 窗口 = 翻案而非采纳）→ 抑制重归档：不送 LLM、不进任何
 /// [`MergeReport`] 计数（六字段冻结）、不落事件，warn 一行含对双方 id。
 /// 晚者不同（历史 reason 指向别的 id）= 新对，照常送裁。**存量兼容**：
-/// 晚入者版本链中存在旧前缀 `merge candidate: ~<早者id>` 快照（M30 前
+/// 晚入者版本链中存在旧前缀 `merge candidate: ~<早者id>` 快照（迁移前
 /// 提议 conflict 且人工翻回的否决对）同样剔除——人工已裁的存量对不动。
 /// 每成员一条版本链一次取全（早/晚两侧），对内查集合。
 ///
-/// **解锁语义（M6-A2，R-M6-3，锚迁移后保留）**：翻案状态记忆进
+/// **解锁语义（锚迁移后保留）**：翻案状态记忆进
 /// dream_state `mj:` 键（值 = `<代数>:<成员 modified_at 水位>`，代数 =
 /// 版本链中该对的双锚落款条数）。任一成员**后来被编辑**（水位推过
 /// 记忆）且代数未变 → 解锁重判——修复"later 编辑不解锁"的字面语义
@@ -508,7 +508,7 @@ async fn neighbor_pairs(lt: &Lingtai, window: &[Memory]) -> anyhow::Result<Vec<(
 /// 记忆照旧抑制——翻案翻转自身刷新的 modified_at 不构成解锁，重归档
 /// 环不得复活。
 ///
-/// **记忆刷新时机（M6-B，A2 递延 Minor）**：解锁分支**不预写** `mj:`
+/// **记忆刷新时机（A2 递延 Minor）**：解锁分支**不预写** `mj:`
 /// ——刷新延迟到 LLM 裁决落点（`Ok(false)` 连同 `nm:` 一起刷新；
 /// `Ok(true)` 由代数推进自愈；失败/不可达不写）。预写会把"解锁"提前
 /// 记为"已重判"，该轮 LLM 瞬时失败（5xx/坏 JSON/整轮 Err）即吞掉本次
@@ -518,7 +518,7 @@ async fn filter_rejected(
     lt: &Lingtai,
     pairs: Vec<(Memory, Memory)>,
 ) -> anyhow::Result<(Vec<(Memory, Memory)>, HashMap<String, u64>)> {
-    // 成员 id → 版本链（M30 判重锚迁移：早入者链查 superseded 落款、
+    // 成员 id → 版本链（判重锚迁移：早入者链查 superseded 落款、
     // 晚入者链查存量 merge candidate 落款——两侧一次取全）
     let mut chains: HashMap<String, Vec<lingtai_store::backend::VersionRow>> = HashMap::new();
     for (earlier, later) in &pairs {
@@ -537,7 +537,7 @@ async fn filter_rejected(
             out.push((earlier, later));
             continue;
         };
-        // 该对的判重代数（M30 双锚）：≥1 即人工已裁（翻案或存量否决）
+        // 该对的判重代数（双锚）：≥1 即人工已裁（翻案或存量否决）
         let markers = chain_marker_count(e_chain, MERGE_SUPERSEDED_PREFIX, &later.id)
             + chain_marker_count(l_chain, MERGE_REASON_PREFIX, &earlier.id);
         if markers == 0 {
@@ -564,7 +564,7 @@ async fn filter_rejected(
         if stored.is_some_and(|(c, _)| c == markers) {
             // 代数未变而水位推过记忆：成员被编辑（编辑刷 modified_at）→
             // 解锁重判；**不预写 mj:**（刷新延迟到裁决落点，瞬时失败不得
-            // 吞掉本次编辑解锁——M6-B；翻案翻转自身已随代数检测排除在外）
+            // 吞掉本次编辑解锁——递延；翻案翻转自身已随代数检测排除在外）
             tracing::debug!(earlier = %earlier.id, later = %later.id,
                 "dream merge: flipped pair unlocked by member edit; re-judge");
             unlocked_rejected.insert(key, markers);
@@ -582,7 +582,7 @@ async fn filter_rejected(
     Ok((out, unlocked_rejected))
 }
 
-/// 近而未等价对的记忆化滤除（M6-A1）：上轮 LLM 判 `equivalent=false` 的对
+/// 近而未等价对的记忆化滤除：上轮 LLM 判 `equivalent=false` 的对
 /// 已落 dream_state `nm:` 键（值 = 裁决时的成员 modified_at 水位）；成员
 /// 未再编辑（水位未推进）→ 整对剔除——不送 LLM、不进计数、不落事件，
 /// 稳态零重送零堆积。任一成员被编辑（水位推过记忆）即过期，照常送裁
@@ -606,7 +606,7 @@ async fn filter_near_missed(
     Ok(out)
 }
 
-/// 对内定先后：created_at 较晚者为后入者（等价时的保留侧——M30 起归档
+/// 对内定先后：created_at 较晚者为后入者（等价时的保留侧——归档
 /// 动作在早入者）；
 /// 并列取 id 大者（RFC3339 定长字符串字典序即时间序——store 的
 /// now_rfc3339 口径；ULID 同毫秒内不保证字典序，此处仅作确定性并列

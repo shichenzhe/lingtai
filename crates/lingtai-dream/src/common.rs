@@ -56,13 +56,11 @@ pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
     })
 }
 
-/// 截断到前 `n` 个字符（按字符边界，不切碎 UTF-8）；serve 的 L0 会话
-/// 摘要跨 crate 复用同一截断语义。
+/// 截断到前 `n` 个字符（按字符边界，不切碎 UTF-8）——单源
+/// [`lingtai_types::text::truncate_chars`]（crate 内 8 文件与 encode
+/// re-export、serve L0 跨 crate 消费沿本 pub 面零改）。
 pub fn truncate_chars(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
+    lingtai_types::text::truncate_chars(s, n)
 }
 
 /// 检索/嵌入文本形状：`title + 空行 + body`（无标题即 body）——与门面

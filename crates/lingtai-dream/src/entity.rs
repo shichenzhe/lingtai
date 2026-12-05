@@ -1,8 +1,8 @@
-//! 实体级（entity pass，M46，spec 2026-11-24 实体图谱，dream 序列
+//! 实体级（entity pass，spec 2026-11-24 实体图谱，dream 序列
 //! link 之后同轮）：水位驱动的**实体-关系图**生产——LLM 从新记忆抽
 //! 三元组，规范化合并落库（Mem0 方式，lingtai 加溯源）。
 //!
-//! 一轮流程（逐 owner 同构，沿 M18 逐 owner 水位模式；link pass 形态
+//! 一轮流程（逐 owner 同构，沿既有逐 owner 水位模式；link pass 形态
 //! 参照——本 pass 输入是**记忆**不是 transcripts，owners 集 = memories
 //! 中 `personal:` 前缀持有者经 [`crate::common::owner_of_scope_str`]
 //! 逆映射，[`DEFAULT_OWNER`] 恒等锚——见 link 模块文档的映射论证，
@@ -16,17 +16,17 @@
 //!    尾部常见态）下一轮自然补扫；被更晚 active 行越过水位的转正行是
 //!    接受边界（与「扫描后编辑内容不重抽」同族的一次性抽取语义，
 //!    spec §2.2 从简起步；modified_at 域重触发递延）。
-//! 2. **抽取**（逐记忆单调用）：title/body 恒脱敏（M11 安全默认——本
+//! 2. **抽取**（逐记忆单调用）：title/body 恒脱敏（安全默认——本
 //!    pass 签名无 redact 开关，link 同款保守恒脱敏）+ 截断（title 120 /
 //!    body 480）→ [`ENTITY_SYSTEM_PROMPT`]（约束：实体名规范化小写
 //!    〔与 [`normalize_entity_name`] 口径一致〕、predicate ≤4 词短动词/
 //!    介词短语、无关系输出空数组、每记忆实体数上限 8 防爆炸、实体限
 //!    名词性独立对象〔字段名/参数名/状态值/锚点号/纯数值不抽〕、名须
-//!    具体自含〔裸短缩写撞名泛化防治〕——后两则 M47 C-1 人审瑕疵反推）
+//!    具体自含〔裸短缩写撞名泛化防治〕——后两则人审瑕疵反推）
 //!    → 输出
 //!    JSON 对象 `{"entities":[{"name","type"}],"relations":
 //!    [{"src","predicate","dst"}]}`。
-//! 3. **清洗**（M17/M21 纪律）：先 [`strip_code_fence`] 提取载荷（容忍
+//! 3. **清洗**（清洗纪律）：先 [`strip_code_fence`] 提取载荷（容忍
 //!    围栏与前后闲聊），整体非 JSON 对象 → 该记忆 parse_fail 计数跳过；
 //!    **逐条目**清洗（单条非法剔除不废整记忆）：实体名 trim + 归一 +
 //!    超长截断（120 chars）、空名/超上限（8）/归一后重名剔除并计
@@ -34,7 +34,7 @@
 //!    （src==dst 抽取伪影，T1 写入面同口径拒绝）/悬空端点（未在本记忆
 //!    实体集内）剔除同计。**空数组 = 正常**（无关系不报错，计
 //!    `no_relations` 可见性）。
-//! 4. **合并落库**（T1 四法 + M57 二期三级判同）：新名先过三级判同——
+//! 4. **合并落库**（T1 四法 + 判同二期三级判同）：新名先过三级判同——
 //!    ①精确命中 scope 内 canonical 名（现状路径原样，upsert 幂等复用
 //!    既有 id + type 补填）；②精确命中既有别名（[`StoreBackend::
 //!    list_entity_aliases`] 批量解析 → 复用 canonical id，不 upsert——
@@ -50,7 +50,7 @@
 //!    [`StoreBackend::insert_relation`]（`(src_id, dst_id, predicate,
 //!    source_memory_id)` 四元主键幂等——**同记忆重抽不重复建行**；计数
 //!    面是写入调用数，幂等重落在表上零重复行）。scope = 记忆自身的
-//!    scope（M18：跨 scope 同名是不同实体行）。方向不折叠（A→B 与 B→A
+//!    scope（跨 scope 同名是不同实体行）。方向不折叠（A→B 与 B→A
 //!    是不同事实，spec §2.1）。
 //!    **判同降级纪律**：待判集空或既有 canonical 名集空（冷启动——
 //!    same 平凡不可能）→ 零判同调用（与现状精确匹配路径零漂移）；判同
@@ -93,8 +93,8 @@ use crate::encode::content_hash16;
 /// 双数组 JSON 对象）。约束六则：实体名规范化小写（与
 /// [`normalize_entity_name`] 口径一致）、predicate 短动词/介词短语
 /// （≤4 词）、无关系输出空数组、每记忆实体数上限 8、实体限名词性独立
-/// 对象（字段名/参数名/状态值/测试锚点号/纯数值不抽——M47 C-1 字段
-/// 实体化防治）、实体名具体自含（裸短缩写撞名泛化防治——M47 C-1）。
+/// 对象（字段名/参数名/状态值/测试锚点号/纯数值不抽——字段
+/// 实体化防治）、实体名具体自含（裸短缩写撞名泛化防治）。
 pub const ENTITY_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的实体抽取器。给你一条记忆（标题与正文），从中抽取实体及实体间关系，供知识图谱使用。
 实体是记忆里提到的具体名词：人、组织、项目、技术、模块、地点、决策主题等；实体名用规范化小写形式（如 PostgreSQL 记作 postgresql），不要用代词。
 实体必须是名词性的概念、事物、人物、项目、技术这类独立对象，不是文本里的技术性记号：字段名、参数名、状态值（如 vec、pending）、测试锚点号（如 m2:175）、纯数值（如 365）一律不抽。
@@ -104,7 +104,7 @@ pub const ENTITY_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的实体抽取器�
 每条记忆最多抽取 8 个实体，只取最重要的。
 输出：仅一个 JSON 对象 {\"entities\": [{\"name\": \"postgresql\", \"type\": \"技术\"}], \"relations\": [{\"src\": \"lingtai\", \"predicate\": \"使用\", \"dst\": \"postgresql\"}]}，无其他文字。type 可省略，或用简短分类（人/组织/项目/技术/模块/地点/主题）。";
 
-/// 实体消歧判定 system prompt（M57 二期三级判同第 3 级，中文常量；输出
+/// 实体消歧判定 system prompt（判同二期三级判同第 3 级，中文常量；输出
 /// 形状 spec §2 指定——same/distinct 双键单 JSON 对象）。判据铁则：
 /// **明确同一现实对象才 same**；不确定或不同 → distinct（保守口径——
 /// 误合污染图谱不可自动纠错 v1，错过的别名下一轮还有机会补判）。canonical
@@ -141,7 +141,7 @@ const MAX_PREDICATE_CHARS: usize = 64;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 480;
 
-/// dream_state 水位键（M46，逐 owner 命名空间沿 M18 模式）：
+/// dream_state 水位键（逐 owner 命名空间沿既有模式）：
 /// `ent:o:<owner>` → 值 = 该 owner 处理窗内本人 **active** 记忆最大
 /// created_at（首扫缺省 = 全量候选；无旧键迁移——本键族 entity pass
 /// 私有）。
@@ -149,7 +149,7 @@ pub fn entity_memo_key(owner: &str) -> String {
     format!("ent:o:{owner}")
 }
 
-/// dream_state 判同否决 memo 键（M57 二期，内容寻址）：`ea:<owner>:
+/// dream_state 判同否决 memo 键（判同二期，内容寻址）：`ea:<owner>:
 /// <hash16>` → 值 = 生效结论 JSON（`{"same":[...],"distinct":[...]}`，
 /// [`disambig_json`]）——命中时整批跳过 LLM 沿结论重放（link 幂等安全）。
 /// 沿 promote `pv:` 先例：待判集 + 既有名集不变不重送（hash 失配自动
@@ -180,13 +180,13 @@ pub struct EntityReport {
     pub skipped_parse_fail: u64,
     /// 清洗剔除的条目数（坏实体/坏关系/超上限/自环/悬空端点/归一重名）。
     pub skipped_invalid: u64,
-    /// 经判同级（LLM 或 memo）落定结论的待判名数（M57 二期）。
+    /// 经判同级（LLM 或 memo）落定结论的待判名数（判同二期）。
     pub disambiguated: u64,
-    /// 判同命中落表的别名链接数（link_entity_alias 成功，M57 二期）。
+    /// 判同命中落表的别名链接数（link_entity_alias 成功，判同二期）。
     pub aliases_linked: u64,
-    /// 判同调用 HTTP 4xx/5xx 计数跳过（待判整批走新建，M57 二期）。
+    /// 判同调用 HTTP 4xx/5xx 计数跳过（待判整批走新建，判同二期）。
     pub skipped_disambig_llm_error: u64,
-    /// 判同输出不可解析计数跳过（同上，不写 memo 下轮重试，M57 二期）。
+    /// 判同输出不可解析计数跳过（同上，不写 memo 下轮重试，判同二期）。
     pub skipped_disambig_parse_fail: u64,
     /// 整轮 skip 原因（"disabled" | "no chat"）；正常轮 None。
     pub skipped_reason: Option<String>,
@@ -224,7 +224,7 @@ struct CleanRelation {
     dst: String,
 }
 
-/// 单轮实体抽取（M46，link 之后同轮）：owners 集各自「扫新 active →
+/// 单轮实体抽取（link 之后同轮）：owners 集各自「扫新 active →
 /// LLM 抽三元组 → 清洗 → 规范化合并落图 → 推进本人水位并落本人事件」。
 /// 返回**聚合报告**（各 owner 计数之和）；返回 `Err` 仅当 ChatClient 整轮
 /// 不可达（连接错误——含尚未处理的后续 owner，水位不动，下轮重试）或
@@ -321,7 +321,7 @@ async fn entity_owner(
         })
         .collect();
     if seeds.is_empty() {
-        // 稳态安静（M6 同款）：无新 active 记忆 → 零 LLM 零事件零水位写
+        // 稳态安静（同款）：无新 active 记忆 → 零 LLM 零事件零水位写
         return Ok(report);
     }
     seeds.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
@@ -353,7 +353,7 @@ async fn entity_owner(
                 continue;
             }
         };
-        // ---- 清洗（M17 纪律：逐条目剔除不废整记忆）----
+        // ---- 清洗（清洗纪律：逐条目剔除不废整记忆）----
         let (entities, relations, invalid) = match clean_extraction(&raw) {
             Ok(x) => x,
             Err(e) => {
@@ -368,7 +368,7 @@ async fn entity_owner(
             // 空数组 = 正常（无关系不报错）：可见性计数
             report.no_relations += 1;
         }
-        // ---- 三级判同（M57 二期）+ 合并落库（T1 四法；scope = 记忆自身
+        // ---- 三级判同（判同二期）+ 合并落库（T1 四法；scope = 记忆自身
         // 的 scope）----
         // 级 ① 精确命中 canonical：现状探测路径原样（归一名命中集）
         let names: Vec<String> = entities.iter().map(|e| e.name.clone()).collect();
@@ -457,12 +457,12 @@ async fn entity_owner(
             "skipped_llm_error": report.skipped_llm_error,
             "skipped_parse_fail": report.skipped_parse_fail,
             "skipped_invalid": report.skipped_invalid,
-            // M57 二期 additive 两键（判同计数面）
+            // 判同二期 additive 两键（判同计数面）
             "disambiguated": report.disambiguated,
             "aliases_linked": report.aliases_linked,
         });
         lt.append_event(NewEvent {
-            kind: "dream.entity".into(),
+            kind: crate::EVENT_DREAM_ENTITY.into(),
             actor: "dream".into(),
             payload,
         })
@@ -481,7 +481,7 @@ fn extraction_payload(m: &Memory) -> String {
     serde_json::json!({"title": title, "body": body}).to_string()
 }
 
-// ---- M57 二期：三级判同第 ③ 级（保守 LLM 批量判同 + 别名落表）----
+// ---- 判同二期：三级判同第 ③ 级（保守 LLM 批量判同 + 别名落表）----
 
 /// 判同结论（LLM 输出清洗后 / memo 重放的生效形态）：same 对 + 未覆盖
 /// 待判名保守并入的 distinct 名单（结论恒覆盖全部待判名——数据不丢）。
@@ -513,7 +513,7 @@ enum DisambigOutcome {
     ParseFail(anyhow::Error),
 }
 
-/// 三级判同第 ③ 级内核（M57 二期，逐记忆一调）：待判名批量**单次** LLM
+/// 三级判同第 ③ 级内核（判同二期，逐记忆一调）：待判名批量**单次** LLM
 /// 判同 + 否决 memo 记忆化。返回 same 映射（alias → canonical_id，已
 /// `link_entity_alias` 落表——canonical 名永不改）供主循环 id 复用；
 /// distinct 名不在此处理（主循环走 upsert 新建）。
@@ -594,7 +594,8 @@ async fn disambiguate_step(
         };
         match lt
             .store
-            .link_entity_alias(cid, alias, scope, "dream.entity")
+            // alias source 与事件 kind 同值同源（entity pass 标识）
+            .link_entity_alias(cid, alias, scope, crate::EVENT_DREAM_ENTITY)
             .await
         {
             Ok(()) => report.aliases_linked += 1,
@@ -631,7 +632,7 @@ async fn disambiguate_names(
     }
 }
 
-/// 解析并清洗判同输出（M17 纪律——逐条目剔除不整体失败）：先
+/// 解析并清洗判同输出（清洗纪律——逐条目剔除不整体失败）：先
 /// [`strip_code_fence`] 提取载荷（容忍围栏与前后闲聊），整体须为 JSON
 /// **对象**（否则 Err——调用方计数跳过）；`same`/`distinct` 键缺省/null/
 /// 型错容忍为空（空结论 = 全批 distinct，保守正确）。逐条目清洗：
@@ -750,7 +751,7 @@ fn disambig_json(dr: &DisambigResult) -> String {
     .to_string()
 }
 
-/// LLM 输出条目的宽松形状（逐条目解析——M17 纪律：单条非法不整体失败；
+/// LLM 输出条目的宽松形状（逐条目解析——清洗纪律：单条非法不整体失败；
 /// type 可缺省/为 null）。
 #[derive(serde::Deserialize)]
 struct RawEntity {

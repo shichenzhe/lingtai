@@ -35,11 +35,11 @@ anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 regex = "1"
-# M15：users 表凭证原语——token 生成（32 字节随机；rand 0.9 已在 ulid 树内，
+# users 表凭证原语——token 生成（32 字节随机；rand 0.9 已在 ulid 树内，
 # 零新增外部代码）与 sha256(token) hex 存储/查表
 rand = "0.9"
 sha2 = "0.10"
-# M70（spec R-M70-1）：ingest 图片引用占位——base64 解码后算 sha256 内容指纹
+# ingest 图片引用占位——base64 解码后算 sha256 内容指纹
 base64 = "0.22"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
@@ -47,24 +47,24 @@ csv = "1.4"
 notify = "8"
 notify-debouncer-full = "0.5"
 async-trait = "0.1"
-# M24（spec §12.20，R-M24-6）：Neo4j bolt 驱动——GraphBackend 第三实现
+# Neo4j bolt 驱动——GraphBackend 第三实现
 # Neo4jGraph 的连接面（原生参数绑定，无转义拼接注入面）
 neo4rs = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json"] }
-# M94-T1：rmcp 0.6.4→3.12.0。features 裁剪 transport-child-process（全仓
-# grep 无 ChildProcess 调用）；**保留 client**——M76 T1 duplex/smoke_stdio/
+# rmcp 0.6.4→3.12.0。features 裁剪 transport-child-process（全仓
+# grep 无 ChildProcess 调用）；**保留 client**——duplex/smoke_stdio/
 # direct/rest 各 wire 测试的 `().serve(...)`/`RoleClient`/`call_tool` 客户
 # 端面依赖 handler::client（feature 门内），裁掉即全测试面崩。
 rmcp = { version = "3.12", features = ["server", "client", "transport-io", "transport-streamable-http-server"] }
 # deepseek-harness 采集（M-ingest）：会话正文 session.v4.jsonl.zstd——纯 Rust
 # zstd 解压器（无 C 绑定、只读方向即 ingest 全部需求）
 ruzstd = "0.7"
-# M50 Task 3：LDAP 验证（Ldap3Verifier）——rustls 栈（复用 rmcp/reqwest
+# LDAP 验证（Ldap3Verifier）——rustls 栈（复用 rmcp/reqwest
 # 树内既有 rustls 0.23 + ring 0.17，零新增 crypto provider）；0.12 起
 # tls-rustls 必须搭配 provider feature，故用 tls-rustls-ring（含
 # tls-rustls）；关 default = 去 sync + native-tls
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
-# M82（spec R-M82-7）：ingest docs 图片预处理——解码/长边 1568 等比缩/
+# ingest docs 图片预处理——解码/长边 1568 等比缩/
 # JPEG q85 重编码（消费侧 VLM 描述前的本地压缩）；default-features=false
 # 定在根（cargo 禁止成员覆盖 workspace 依赖的 default-features），格式
 # feature 由消费成员自带

@@ -15,7 +15,7 @@ use crate::auth::AuthContext;
 
 use super::{error_response, guard_of, user_mgmt_actor};
 
-// ---- M86（spec 2026-11-28 A3，T4）：矛盾审阅队列 + 人工裁决终态 ----
+// ---- （spec 2026-11-28 A3）矛盾审阅队列 + 人工裁决终态 ----
 
 /// `GET /api/conflicts` 查询参数：`status`（open 缺省 | resolved |
 /// dismissed | all——brief 三值外补 dismissed：终态两支各自可筛，all
@@ -49,9 +49,9 @@ fn conflict_dto(r: &ConflictRecord) -> serde_json::Value {
     })
 }
 
-/// `GET /api/conflicts`（M86 A3）：审阅队列。**owner 门**（M53
+/// `GET /api/conflicts`：审阅队列。**owner 门**（沿
 /// transcripts 列表形态 + 一处有意收严）：超管/无鉴权（`scope_view()`
-/// None）owner 入参可用、缺省全量；普通用户硬门本人库——与 M53 的
+/// None）owner 入参可用、缺省全量；普通用户硬门本人库——与其
 /// 「入参无视」不同，**显式 `owner=他人` → 403 指认**（治理裁决面：
 /// 显式索取他人队列是越权意图，不是拼错过滤参数——裁定记 T4 报告）。
 /// 裸数组响应，`created_at DESC`（DAO 确定性序）。
@@ -171,11 +171,11 @@ fn conflict_action_err(e: anyhow::Error) -> Response {
     }
 }
 
-/// `POST /api/conflicts/{id}/resolve`（M86 A3）：人工裁决终态。owner 门
+/// `POST /api/conflicts/{id}/resolve`：人工裁决终态。owner 门
 /// （读行 → 普通用户 × 他人行 → 403；无行 → 404）→ body 值域（action/
 /// keep 非 Enum 值 → 400）→ 门面 [`lingtai_memory::Lingtai::resolve_conflict`]
 /// （形态对合 400 + 状态机 409 + 事务迁移 + 索引同步 + 审计事件）。
-/// actor 沿 M80 口径：有身份 `human:<user>`，无鉴权回落
+/// actor 口径：有身份 `human:<user>`，无鉴权回落
 /// `x-lingtai-actor` 头 / `human:anonymous`（[`user_mgmt_actor`]）。
 pub(super) async fn conflict_resolve(
     State(st): State<Arc<AppState>>,

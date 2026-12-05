@@ -154,7 +154,7 @@ async fn upgrade_event_landed(lt: &Lingtai) -> bool {
         .await
         .unwrap()
         .iter()
-        .any(|(_, kind, actor, _)| kind == "dream.upgrade" && actor == "dream")
+        .any(|(_, kind, actor, _)| kind == lingtai_dream::EVENT_DREAM_UPGRADE && actor == "dream")
 }
 
 /// 直查 events 表的指定 kind payload 列表（M30；沿 encode 测试同款只读
@@ -307,7 +307,7 @@ async fn upgrade_auto_approves_archives_originals_and_events_same_round() {
 
     // dream.upgrade 事件随轮落，payload 的 reconciled_archived 涵盖同轮归档
     assert!(upgrade_event_landed(&lt).await);
-    let ups = event_payloads(dir.path(), "dream.upgrade");
+    let ups = event_payloads(dir.path(), lingtai_dream::EVENT_DREAM_UPGRADE);
     assert_eq!(ups.len(), 1);
     assert_eq!(
         ups[0]["reconciled_archived"], 2,

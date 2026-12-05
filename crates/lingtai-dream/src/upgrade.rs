@@ -1,41 +1,41 @@
-//! 升级级（upgrade pass，brief M5-T2）：跨场景 episodic → semantic 提议。
+//! 升级级（upgrade pass，brief）：跨场景 episodic → semantic 提议。
 //!
-//! 一轮流程（每轮开头先做**批准对账**，裁定 R-M5-1：REST 批准端点保持
+//! 一轮流程（每轮开头先做**批准对账**：REST 批准端点保持
 //! 纯状态翻转，批准后的联动归档收敛在此幂等对账，不走端点魔法）：
 //!
 //! 1. **对账**：扫 active 且 sources 含 `lt:e:` 指针的 semantic，逐指针取
-//!    原件——仍 active 且 `type==episodic`（M6-A4 守卫：`lt:e:` 误指或
+//!    原件——仍 active 且 `type==episodic`（type 守卫：`lt:e:` 误指或
 //!    类型被改的非 episodic 目标 warn 跳过不归档）则
 //!    `set_status(Archived, "dream", "upgraded to <semantic_id>")`
-//!    （门面调用，索引同步 R-M2-4；旧行快照进版本链，可回滚）。M30 起
+//!    （门面调用，索引同步；旧行快照进版本链，可回滚）。
 //!    本函数兼任同轮对账执行器（见 5）与**存量 pending 提议**（政策前
 //!    落库）人工批准后的延迟对账口；已 archived/conflict 的原件不动——
 //!    对账幂等，重入零副作用。
 //! 2. **窗口**：[`StoreBackend::recent_active_episodic`]（无水位，每轮取
 //!    最近 `scan` 条）；无 `lt:t:` 指针的 episodic 不参与升级（场景归属
 //!    无从判定）；`lt:e:<id>` 已被任一记忆 sources 引用者 skipped_dup
-//!    （M30 提议同轮归档原件，原件退出 active 窗口天然不重提；人工驳回
+//!    （提议同轮归档原件，原件退出 active 窗口天然不重提；人工驳回
 //!    提议并翻回原件后指针仍在 sources——dup 滤除防重提，机器不覆盖
 //!    人裁）。
-//! 3. **聚类**（R-M5-4，实现取简）：窗口成员**全部**有向量行 → 两两余弦
+//! 3. **聚类**（实现取简）：窗口成员**全部**有向量行 → 两两余弦
 //!    超过 0.80 阈值即连边成连通簇（O(n²) 成对比较，n ≤ scan 窗口，后台
 //!    轮次可接受）；任一缺向量（如未配置 embedding）→ 整批退化 BM25 交叉
 //!    检索近似（互为批内 top-5 且分超低阈才连边——BM25 分值随语料漂移，
 //!    阈值只作粗筛，等价与否由 LLM 兜底裁决）。**same-scope 聚类门**
-//!    （M22，R-M22-1 根治 R-M18-11）：聚类按 scope 分桶——跨 scope
+//!    （same-scope 聚类根治跨租户成簇）：聚类按 scope 分桶——跨 scope
 //!    （跨租户）成员永不成簇；断新增不溯往（存量 pending 历史 cross-scope
 //!    提议不清理，人工批准面仍可处置）。
 //! 4. **跨场景资格**：簇须跨 ≥2 个不同 session 的 transcript 指针（取每
 //!    成员首个 `lt:t:` 指针解析 session；同 session 的相似簇是单场景
 //!    重复，不升格——场景独立性）。
 //! 5. **LLM 裁决** → upgrade=true：产出 semantic 提议（confidence 0.6
-//!    遥测字段、scope=簇成员多数 scope——M22 same-scope 聚类门后簇内恒同
-//!    scope，多数裁定退化为直取该 scope；M32（spec §A1-2 升级侧，R-M32-3）
+//!    遥测字段、scope=簇成员多数 scope——same-scope 聚类门后簇内恒同
+//!    scope，多数裁定退化为直取该 scope；（spec §A1-2 升级侧）
 //!    起继承簇成员的 **project 段**——成员带三段子 scope
 //!    `personal:<owner>:<project>` 时提议落同 project 子 scope、多成员
 //!    project 不一致取字典序最小（确定性）、全无则两段现状
 //!    （[`proposal_scope`]）、sources=全部成员 `lt:e:<id>`）。
-//!    **M30 自动批准生效**（spec §B1，推翻 M5「升级永不自动生效」）：
+//!    **自动批准生效**（spec §B1，推翻「升级永不自动生效」）：
 //!    提议直接 active + 逐条 `memories.approved` 审计事件（pipeline=
 //!    "upgrade"）+ **同轮对账归档全部簇原件**（提议落库后重入 1 的幂等
 //!    对账，报告 `reconciled_archived` 涵盖同轮即时归档）——「批准-归档
@@ -57,7 +57,7 @@ use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_MEMORIES_APPROVED;
 use lingtai_search::index::MemFilter;
 use lingtai_types::model::{Memory, MemoryStatus, MemoryType, NewEvent, NewMemory};
-// M31：指针解析原语挪位 core tpointer（dream audit 的 &Memory 形态退役，
+// 指针解析原语在 lingtai-store tpointer_store（dream audit 的 &Memory 形态退役，
 // 入参改 sources 切片——行为零漂移）
 use lingtai_search::vector::cosine;
 use lingtai_types::pointer::transcript_id_of;
@@ -65,26 +65,26 @@ use lingtai_types::pointer::transcript_id_of;
 use crate::audit_pass::session_hint_of;
 use crate::common::{is_unreachable, search_text, strip_code_fence};
 
-/// 升级级 system prompt（中文常量；输出形状 brief M5-T2 指定，勿改动措辞）。
+/// 升级级 system prompt（中文常量；输出形状 brief 指定，勿改动措辞）。
 pub const UPGRADE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆升格器。给你一组来自不同会话的相似 episodic 记忆，判断它们是否在不同场景重复印证了同一条可长期复用的规则性经验。
 只有跨场景重复出现才值得升格为 semantic：upgrade 取 true，并给出剥离单次场景的规则陈述；只在单一场景出现过时 upgrade 取 false。
 输出：仅一个 JSON 对象 {\"upgrade\": true, \"title\": \"简短标题(<=20字)\", \"body\": \"一两句规则陈述，剥离单次场景\", \"tags\": [\"主题\"]}，无其他文字。";
 
-/// 向量聚类相似边判据：余弦严格大于该阈值才连边（R-M5-4）。
+/// 向量聚类相似边判据：余弦严格大于该阈值才连边。
 const COSINE_THRESHOLD: f32 = 0.80;
 /// BM25 退化路径（无向量）的互近邻参数：互为批内 top-N 且分超低阈才连边。
 /// 阈值刻意取低——BM25 分值随语料规模/分词漂移，此处只作粗筛，等价与
-/// 否由 LLM 兜底裁决（R-M5-4）。
+/// 否由 LLM 兜底裁决。
 const BM25_MUTUAL_TOP: usize = 5;
 const BM25_MUTUAL_MIN_SCORE: f32 = 0.5;
 /// 升级级单簇裁决的 max_tokens（一个裁决对象 + 标题/正文/标签，与纠错级同额）。
 const UPGRADE_MAX_TOKENS: u32 = 1024;
-/// 升级提议的固定 confidence（brief 指定 0.6）。M30（spec §B1，R-M30-6）
+/// 升级提议的固定 confidence（brief 指定 0.6）。（spec §B1）
 /// 起为遥测字段——不做批准门，沿 0.6 标记升格产出置信档。
 const PROPOSAL_CONFIDENCE: f64 = 0.6;
 /// 对账归档 reason 前缀：`upgraded to <semantic_id>`（人工排查可 grep）。
 const ARCHIVE_REASON_PREFIX: &str = "upgraded to ";
-/// dream_state 升级级 false 簇的记忆键前缀（M6-A3）：`ug:<簇成员 id 排序
+/// dream_state 升级级 false 簇的记忆键前缀：`ug:<簇成员 id 排序
 /// 哈希>` → 值 = 剩余抑制轮数。LLM 判 false 的簇在成员集不变的后续
 /// [`UPGRADE_FALSE_SUPPRESS_ROUNDS`] 轮内不重送（每轮递减，衰减到期重判
 /// 一次并重新记账）；簇成员集变化（新增/归档）自然形成新键照常送裁。
@@ -119,7 +119,7 @@ pub struct UpgradeReport {
     pub skipped_dup: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
-    /// 敏感信息脱敏命中数（M11，R-M11-1）：LLM 输入侧（簇成员
+    /// 敏感信息脱敏命中数：LLM 输入侧（簇成员
     /// title/body）+ 产出侧（提议 title/body）。
     pub redacted: usize,
 }
@@ -138,10 +138,10 @@ struct RawProposal {
 }
 
 /// 单轮升级：对账 → 窗口聚类 → 跨场景资格 → LLM 裁决 → 自动批准生效的
-/// active semantic 提议（+ 同轮对账归档簇原件，M30 spec §B1）。返回
+/// active semantic 提议（+ 同轮对账归档簇原件，spec §B1）。返回
 /// `Err` 仅当整轮不可达（连接错误）或底账读写失败——**无
 /// 水位**（Err 后下一轮重扫最近窗口）。`scan=0` → 全零报告（升级级关闭，
-/// 不对账、不落事件）。`redact`（M11，R-M11-1）：true = 送 LLM 的簇成员
+/// 不对账、不落事件）。`redact`：true = 送 LLM 的簇成员
 /// title/body 与产出的提议 title/body 双重过滤；false = 直通。
 pub async fn upgrade_pass(
     lt: Arc<Lingtai>,
@@ -154,7 +154,7 @@ pub async fn upgrade_pass(
         return Ok(report);
     }
 
-    // 1. 批准对账（R-M5-1）：每轮开头幂等归档已批准 semantic 的原件
+    // 1. 批准对账：每轮开头幂等归档已批准 semantic 的原件
     report.reconciled_archived = reconcile_archived(&lt).await?;
 
     // 2. 窗口 + 参与资格滤除（无 lt:t: 指针不参与；已被 lt:e: 引用者 dup）
@@ -177,10 +177,10 @@ pub async fn upgrade_pass(
         candidates.push(m.clone());
     }
 
-    // 3. 聚类（R-M5-4：向量余弦连通 / BM25 互近邻退化）
+    // 3. 聚类（向量余弦连通 / BM25 互近邻退化）
     let clusters = cluster_candidates(&lt, &candidates).await?;
 
-    // 提议 semantic 的后台嵌入句柄（同 encode 级 R-M2-7：add 后 spawn，
+    // 提议 semantic 的后台嵌入句柄（同 encode 级：add 后 spawn，
     // 批处理不串行等嵌入；失败仅 warn，缺行由 `lingtai embed` backfill 补齐）
     let rt = tokio::runtime::Handle::current();
 
@@ -191,7 +191,7 @@ pub async fn upgrade_pass(
                 "dream upgrade: cluster within a single scene; not eligible");
             continue;
         }
-        // M6-A3 false 簇衰减记忆化：成员集不变的簇在剩余抑制轮数内整簇
+        // 成员集不变的簇在剩余抑制轮数内整簇
         // 剔除（不重送、不进计数、不落事件，每轮计数递减）；成员集变化
         // （新增/归档）自然形成新键照常送裁
         let ug_key = upgrade_false_key(&cluster.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
@@ -210,7 +210,7 @@ pub async fn upgrade_pass(
 
         // 5. LLM 裁决（成员 title/body 足够判定等价；记忆正文有长度下限
         // 无上限，本层不截断——与 transcripts 的 24k 截断不同源）。
-        // 输入侧脱敏（M11）：成员 title/body 送 LLM 前过滤
+        // 输入侧脱敏：成员 title/body 送 LLM 前过滤
         let mut red_n = 0usize;
         let members_json: Vec<serde_json::Value> = cluster
             .iter()
@@ -258,7 +258,7 @@ pub async fn upgrade_pass(
 
         match build_proposal(cluster, &raw) {
             Ok(Some(mut m)) => {
-                // 产出侧脱敏（M11 双重过滤第二道网）：提议 title/body 入库前
+                // 产出侧脱敏（双重过滤第二道网）：提议 title/body 入库前
                 // 再过一遍（B 批①：标题同样可能回显凭据）
                 if redact {
                     let (body, n) = redact_text(&m.body);
@@ -271,7 +271,7 @@ pub async fn upgrade_pass(
                     }
                 }
                 let mem = lt.add(m).await?;
-                // M30（spec §B1）：自动批准审计事件——升格提议直接 active
+                // 自动批准审计事件（spec §B1）——升格提议直接 active
                 // 生效，逐条照落 memories.approved（actor=dream，payload 带
                 // pipeline/reason `auto:` 前缀，additive 区分人工批准；
                 // 范式同 encode）。事件失败不阻断升级主链：warn 即可
@@ -305,7 +305,7 @@ pub async fn upgrade_pass(
                 report.proposals_created += 1;
             }
             // upgrade=false：LLM 判定不升格，本簇到此为止（已计入 scanned）
-            // + 衰减记忆化（M6-A3）：成员集不变则 N 轮内不重送
+            // + 衰减记忆化：成员集不变则 N 轮内不重送
             Ok(None) => {
                 lt.store
                     .set_dream_state(&ug_key, &UPGRADE_FALSE_SUPPRESS_ROUNDS.to_string())
@@ -319,10 +319,10 @@ pub async fn upgrade_pass(
         }
     }
 
-    // M30（spec §B1，R-M30-2）：同轮对账——本轮提议即 active 生效，立即
+    // 同轮对账（spec §B1）——本轮提议即 active 生效，立即
     // 归档其指向的簇原件。复用 reconcile_archived 幂等全量扫描：轮首对账
     // 已清空全部到期项，此处重扫的增量恰为本轮新提议的原件（全量重扫与
-    // 点对点归档行为等价，且天然容忍轮内并发改动、沿用 M6-A4 type 守卫
+    // 点对点归档行为等价，且天然容忍轮内并发改动、沿用 type 守卫
     // 与悬空指针处置）；存量 pending 提议不受影响（active 守卫跳过）。
     // 计数并入 reconciled_archived（报告涵盖同轮即时归档）
     if report.proposals_created > 0 {
@@ -341,7 +341,7 @@ pub async fn upgrade_pass(
             "redacted": report.redacted,
         });
         lt.append_event(NewEvent {
-            kind: "dream.upgrade".into(),
+            kind: crate::EVENT_DREAM_UPGRADE.into(),
             actor: "dream".into(),
             payload,
         })
@@ -350,11 +350,11 @@ pub async fn upgrade_pass(
     Ok(report)
 }
 
-/// 批准对账（R-M5-1，幂等）：扫 active 且 sources 含 `lt:e:` 指针的
-/// semantic，指针原件仍 active 且 `type==episodic`（M6-A4：`lt:e:` 误指/
+/// 批准对账（幂等）：扫 active 且 sources 含 `lt:e:` 指针的
+/// semantic，指针原件仍 active 且 `type==episodic`（type 守卫：`lt:e:` 误指/
 /// 类型被改的非 episodic 目标 warn 跳过——对账归档只针对 episodic 原件）
 /// 则归档（reason `upgraded to <semantic_id>`，旧行自动快照进
-/// memory_versions，可回滚）。M30（spec §B1，推翻 M5「升级永不自动生效」）
+/// memory_versions，可回滚）。（spec §B1 自动批准——推翻「升级永不自动生效」）
 /// 起本函数身兼三职：① 轮首对账全部到期项（含**存量 pending 提议**——
 /// 政策前落库，人工批准置 active 后由此延迟归档其原件；pending 非
 /// active，守卫天然跳过、批准前原件不动）；② upgrade_pass 产出提议后
@@ -388,7 +388,7 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
                 continue;
             }
             if type_ != &MemoryType::Episodic {
-                // M6-A4 type 守卫：lt:e: 误指 semantic 等非 episodic 目标
+                // lt:e: 误指 semantic 等非 episodic 目标
                 // （或原件类型被改）→ warn 跳过不归档（归档语义只属
                 // episodic 原件；归档一条 semantic 会丢失可独立复用规则）
                 tracing::warn!(memory_id = %id, semantic_id = %sem.id,
@@ -409,7 +409,7 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
     Ok(archived)
 }
 
-/// 窗口聚类（R-M5-4，实现取简）：
+/// 窗口聚类（实现取简）：
 /// - **向量路径**：窗口成员全部有向量行 → 两两余弦 > [`COSINE_THRESHOLD`]
 ///   连通簇（O(n²) 成对比较，n = scan 窗口上限，后台轮次可接受；不做
 ///   混合聚类——任一缺向量即整批退化）；
@@ -419,7 +419,7 @@ async fn reconcile_archived(lt: &Lingtai) -> anyhow::Result<usize> {
 ///   才连边（tantivy 序即分值降序，过滤后截前 N 保持 top-N 语义）。
 ///   查询语法解析失败的成员（正文含 `error:` 前缀/不成对引号等）按
 ///   孤立点单点跳过（warn），不上抛整轮。
-/// - **same-scope 聚类门**（M22，R-M22-1 根治 R-M18-11）：候选生成层按
+/// - **same-scope 聚类门**（根治跨租户成簇）：候选生成层按
 ///   scope 分桶后桶内聚类——向量路径跨 scope 对不比较不连边，BM25 退化
 ///   top-N 只计同 scope 桶内命中（跨 scope 命中不占槽，与窗口外命中同
 ///   口径）；跨桶无边 → 连通分量（簇）组内恒同 scope，跨租户成员永不成
@@ -454,7 +454,7 @@ async fn cluster_candidates(
         for i in 0..n {
             for j in (i + 1)..n {
                 if candidates[i].scope != candidates[j].scope {
-                    continue; // same-scope 聚类门（M22）：跨租户成员永不成簇
+                    continue; // same-scope 聚类门：跨租户成员永不成簇
                 }
                 let (a, b) = (
                     vec_by_id[candidates[i].id.as_str()],
@@ -479,7 +479,7 @@ async fn cluster_candidates(
             not_type: None,
             not_scope: None,
             time: None,
-            // M85（快审 F6 改口）：bm25_search 路径不消费 include_expired
+            // （快审改口）：bm25_search 路径不消费 include_expired
             // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，
             // 「提炼层长」共识；不设字段免误导），缺省 false 即本义。
             include_expired: false,
@@ -490,10 +490,10 @@ async fn cluster_candidates(
             // 单成员查询 Err → 该成员按孤立点处理（空 top → 不进交叉对、
             // 独簇被丢弃），**不上抛整轮**——坏文本常驻最近窗口（无水位），
             // 上抛会让升级级每 tick 持续失败、提议全停（fix Important-1：
-            // 单点跳过，非连接/底账错误不整轮 Err）。M45 起 DSL 炸类
+            // 单点跳过，非连接/底账错误不整轮 Err）。DSL 炸类
             // （`error:` 前缀/不成对引号等）已在 [`Lingtai::bm25_search`]
             // 入口 lenient 挽救根治，本 Err 路只剩真 IO/引擎错误。
-            // M16：走 async 通道形态（pg_search 形态下同步 M1 契约口为空
+            // 走 async 通道形态（pg_search 形态下同步契约口为空
             // tantivy——dream 的检索语义须路由引擎内置通道；sqlite/逃生舱
             // 下与同步口逐字节一致）
             let hits = match lt.bm25_search(&search_text(m), &filter, n).await {
@@ -510,7 +510,7 @@ async fn cluster_candidates(
                 .into_iter()
                 .filter(|h| h.id != m.id)
                 .filter_map(|h| index_of.get(h.id.as_str()).map(|&j| (j, h.score)))
-                // same-scope 聚类门（M22）：top-N 只计同 scope 桶内命中
+                // same-scope 聚类门：top-N 只计同 scope 桶内命中
                 //（跨 scope 命中不占槽——与窗口外命中同口径，过滤在截断前）
                 .filter(|&(j, _)| candidates[j].scope == m.scope)
                 .take(BM25_MUTUAL_TOP)
@@ -547,7 +547,7 @@ async fn cluster_candidates(
 
 /// 簇是否跨 ≥2 个不同 session（场景独立性）：取每成员首个 `lt:t:` 指针
 /// 解析 transcript 的 session_id（encode 产物每条恰一个指针，实现取简
-/// 不聚合多指针）。指针悬空视作该成员无场景证据。M14（spec §12.10-3）
+/// 不聚合多指针）。指针悬空视作该成员无场景证据。（spec §12.10-3）
 /// 起新格式 source 内容寻址（`lt:t:<machine>:<session_id>:<hash16>`）：
 /// session 直取指针段（[`session_hint_of`]——回表只能拿到该会话最新行，
 /// session 归属无需回表）；旧格式仍按 id 回表。
@@ -579,7 +579,7 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
     }
     let m = NewMemory {
         type_: MemoryType::Semantic,
-        // M32（spec §A1-2 升级侧，R-M32-3）：提议 scope 继承簇成员 project 段
+        // （spec §A1-2 升级侧）：提议 scope 继承簇成员 project 段
         scope: proposal_scope(cluster),
         title: p
             .title
@@ -587,7 +587,7 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
             .filter(|s| !s.is_empty()),
         body: p.body.trim().to_string(),
         confidence: PROPOSAL_CONFIDENCE,
-        // M30: 政策——upgrade 自动生效（spec §B1，推翻 M5）
+        // 政策——upgrade 自动生效（spec §B1）
         status: MemoryStatus::Active,
         tags: p.tags,
         sources: cluster.iter().map(|m| format!("lt:e:{}", m.id)).collect(),
@@ -601,7 +601,7 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
 }
 
 /// 簇成员多数 scope（并列取窗口序先出现者——窗口排序确定，结果确定）。
-/// M22 same-scope 聚类门（R-M22-1）根治 R-M18-11 后，`cluster_candidates`
+/// same-scope 聚类门根治跨租户成簇后，`cluster_candidates`
 /// 产出的簇组内恒同 scope——本裁定在升级链路上退化为直取该 scope；
 /// 保留多数实现作为 `build_proposal` 的确定性兜底（门在候选生成层，
 /// 本函数自身不设防，直调仍按多数裁定）。
@@ -619,14 +619,14 @@ fn majority_scope(cluster: &[Memory]) -> String {
         .expect("cluster has at least one member")
 }
 
-/// （M32，spec §A1-2 升级侧，R-M32-3）提议 scope 构造——继承簇成员的
+/// （spec §A1-2 升级侧）提议 scope 构造——继承簇成员的
 /// **project 段**。spec 字面「upgrade prompt 判 project」不可执行：upgrade
 /// 的输入是记忆簇（成员 title/body）而非 transcript 上下文，LLM 无从判
 /// 项目——继承簇成员（episodic 原件）scope 的第三段（`split(':').nth(2)`，
 /// 与 encode 产侧 [`crate::encode`] 的三段约定同一抽取口径）语义干净：
 /// - 任一成员带 project 段 → 提议落同 project 子 scope；多成员 project
 ///   不一致取**字典序最小**（确定性——同簇裁决结果不随成员序/迭代序漂移；
-///   M22 same-scope 聚类门后 `cluster_candidates` 产出的簇内恒同 scope，
+///   same-scope 聚类门后 `cluster_candidates` 产出的簇内恒同 scope，
 ///   不一致仅直调可构造，本分支与 [`majority_scope`] 同款不设防确定性
 ///   兜底）。base 取多数 scope 的前两段（owner 段）；
 /// - 成员全无 project 段 → 沿现状两段（[`majority_scope`] 直取，零漂移）。
@@ -645,7 +645,7 @@ fn proposal_scope(cluster: &[Memory]) -> String {
     // 字典序最小（确定性；sort_unstable 对 &str 无稳定性顾虑——取最小值
     // 与重复无关）
     projects.sort_unstable();
-    // M32: base = 多数 scope 的前两段（owner 段），与选定 project 拼回三段。
+    // base = 多数 scope 的前两段（owner 段），与选定 project 拼回三段。
     // 畸形 4+ 段输入（REST 可直接构造 `personal:a:p:x`，encode 永不产出——
     // valid_project 拒含冒号的 project 段，产侧至多三段）在此截断到两段
     // base 再拼回三段：防御路径，第四段及以后静默丢弃（4+ 段无既有语义，

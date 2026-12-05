@@ -6,152 +6,16 @@ use lingtai_memory::Lingtai;
 use lingtai_search::engine::SearchTuning;
 use lingtai_store::backend::*;
 use lingtai_store::pg::*;
-use lingtai_store::sqlite::SqliteStore;
 use lingtai_types::model::*;
 use std::sync::Arc;
 
-/// 双后端用例集：sqlite 恒在（临时目录隔离，可并行）；pg 仅当
-/// `LINGTAI_TEST_PG_DSN` 已设（未设 → skip-warn，默认路径零依赖 PG）。
-/// 宿主结构持有 TempDir 与串行锁守卫，活到测试结束。
-///
-/// M16：本容器的既有 PG 夹具全部显式 `bm25_backend = "tantivy"`
-///（逃生舱 = M16 前现状——该容器无 pg_search，既有断言不动应全绿）；
-/// pg_search 主路径用例走 [`pgsearch_only`]（单容器三库矩阵下 =
-/// `lingtai-pg17-all` @15436 的 lingtai_test 库，
-/// `LINGTAI_TEST_PGSEARCH_DSN` skip-if-missing 门）。
-struct Harness {
-    _dir: tempfile::TempDir,
-    // M66（修正 M61 R-M61-2 注释语义反）：struct 字段**按声明序** drop
-    // （M61 原注释误用局部变量逆序规则）——cases（含 PG 池 = M20 守卫
-    // 会话持有者）声明在 _pg_guard **之前**，drop 时池先关、guard 后放
-    // （与 M65 PgCase 同向）：半开连接滞留窗口推出互斥区外，下一用例
-    // 取锁时旧池连接已先行关闭。
-    cases: Vec<(&'static str, Arc<dyn StoreBackend>)>,
-    _pg_guard: Option<tokio::sync::MutexGuard<'static, ()>>,
-}
-
-async fn harness() -> Harness {
-    let dir = tempfile::tempdir().unwrap();
-    // dims=2 与 PG 侧 connect(dsn, 2) 对齐（KNN 双后端同维度断言）
-    let sqlite = SqliteStore::open_with_dims(&dir.path().join("lingtai.db"), 2).unwrap();
-    let mut cases = vec![("sqlite", Arc::new(sqlite) as Arc<dyn StoreBackend>)];
-    let mut guard = None;
-    match std::env::var("LINGTAI_TEST_PG_DSN") {
-        Ok(dsn) => {
-            let g = PG_GUARD.lock().await;
-            let pg = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-                .await
-                .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
-            pg.truncate_for_test().await.expect("truncate PG 测试表");
-            cases.push(("pg", Arc::new(pg) as Arc<dyn StoreBackend>));
-            guard = Some(g);
-        }
-        Err(_) => {
-            eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，双后端用例仅跑 sqlite");
-        }
-    }
-    Harness {
-        cases,
-        _pg_guard: guard,
-        _dir: dir,
-    }
-}
-
-/// PG 独有用例宿主（M65，R-M65-1）：字段序裁定 = store 在前、guard 在
-/// 后——struct 字段按声明序 drop，使 store（sqlx 池 = M20 守卫会话持有者）**先于**
-/// PG_GUARD 释放，半开连接滞后窗口（colima 转发断开延迟）结构上被推出
-/// 互斥区外（M61 Harness 字段序同手法；M62 终审 IMP-1 收口）。
-struct PgCase {
-    store: PgStore,
-    _guard: tokio::sync::MutexGuard<'static, ()>,
-}
-
-/// PG 独有用例的 setup：同上，但只返回 PG store + 串行锁守卫。
-async fn pg_only() -> Option<PgCase> {
-    let dsn = std::env::var("LINGTAI_TEST_PG_DSN").ok()?;
-    let g = PG_GUARD.lock().await;
-    let store = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
-        .await
-        .expect("LINGTAI_TEST_PG_DSN 已设但连接失败");
-    store.truncate_for_test().await.expect("truncate PG 测试表");
-    Some(PgCase { store, _guard: g })
-}
-
-/// pg_search 主路径用例的 setup（M16，spec §12.12-7）：`LINGTAI_TEST_PGSEARCH_DSN`
-/// skip-if-missing 门（未设 → None，用例跳过 PG 侧断言）。连接固定
-/// `Bm25Backend::PgSearch`（缺省主路径）。串行锁取 [`PG_GUARD`]
-/// （与 tantivy 套同一把）——2026-11-25 单容器三库合并后 connect 所取
-/// M20 守卫 key 跨库可见，独立锁并发会令 M20 守卫断言假红。
-async fn pgsearch_only() -> Option<PgCase> {
-    let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
-    let g = PG_GUARD.lock().await;
-    let store = PgStore::connect(&dsn, 2, Bm25Backend::PgSearch)
-        .await
-        .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
-    store.truncate_for_test().await.expect("truncate PG 测试表");
-    Some(PgCase { store, _guard: g })
-}
-
-/// pg_search 主路径连接的 **harness 窗口内** 形态（M62 R2 修复）：
-/// 调用方经 [`harness`] 已持 [`PG_GUARD`]（`Harness::_pg_guard` 在场）
-/// 时使用——本函数**不再取进程内锁**（同任务对 tokio Mutex 重入 =
-/// 自死锁，T1 遗留形态），改走 [`PgStore::connect_with_pool_unguarded`]
-/// （M49 api 副本形态：不取实例级 advisory lock，可与 harness 持锁
-/// store 同实例并存）。
-///
-/// 根因背景（R2，三轮全量并发定锤）：M20 session advisory lock 键固定
-/// 且**实例级**（跨库互斥，「换库隔离」不成立）；且 `drop(PgStore)` 后
-/// 守卫会话经 sqlx 池**异步**关闭——锁释放滞后于 store 生命周期。T1 的
-/// 「pgsearch 先行段（自带锁）→ 释放 → harness 再取锁连接」结构每测
-/// 两次持锁生命周期，第二段连接常撞上第一段（或他测）滞后释放的守卫
-/// 会话 → M20 fail-fast 假红。收口：单测试单 PG_GUARD 窗口 + 单
-/// advisory lock 生命周期（harness store 独占持锁），pgsearch 段以
-/// unguarded 副本并存。
-async fn pgsearch_under_guard() -> Option<PgStore> {
-    let dsn = std::env::var("LINGTAI_TEST_PGSEARCH_DSN").ok()?;
-    let store = PgStore::connect_with_pool_unguarded(&dsn, 2, 4, Bm25Backend::PgSearch)
-        .await
-        .expect("LINGTAI_TEST_PGSEARCH_DSN 已设但连接失败");
-    store.truncate_for_test().await.expect("truncate PG 测试表");
-    Some(store)
-}
-
-fn nm(body: &str) -> NewMemory {
-    NewMemory {
-        type_: MemoryType::Episodic,
-        scope: "personal:hjx".into(),
-        title: Some("t".into()),
-        body: body.into(),
-        confidence: 0.6,
-        status: MemoryStatus::Pending,
-        tags: vec!["proj".into()],
-        sources: vec![],
-        expires_at: None,
-        trigger_at: None,
-        fired_at: None,
-    }
-}
-
-fn nt(session_id: &str, content: &str) -> NewTranscript {
-    NewTranscript {
-        owner: "default".into(),
-        machine: "mac1".into(),
-        project: "p".into(),
-        session_id: session_id.into(),
-        agent: "claude-code".into(),
-        content: content.into(),
-        untrusted: false,
-    }
-}
-
-/// M18 Task 1：显式 owner 的转录夹具（nt 的 owner 参数化形态）。
-fn nt_owner(owner: &str, session_id: &str, content: &str) -> NewTranscript {
-    NewTranscript {
-        owner: owner.into(),
-        ..nt(session_id, content)
-    }
-}
-
+// 夹具族（Harness/harness/pg_only/pgsearch_only/pgsearch_under_guard/nm/nt/nt_owner）
+// 自批 14 T5 起收敛 lingtai_store::test_support 单点（C③ 夹具同源——
+// 与 dual_tests 同一实现，删本地副本）。PG_GUARD 串行锁/字段序 drop/
+// unguarded 副本语义的机构知识随实现体单点维护。
+use lingtai_store::test_support::{
+    harness, nm, nt, nt_owner, pg_only, pgsearch_only, pgsearch_under_guard,
+};
 /// 快照/恢复工具可用性（缺省 PATH，可经 PG_DUMP_BIN/PG_RESTORE_BIN 覆盖）。
 fn dump_bin() -> String {
     std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".into())

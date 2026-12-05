@@ -1,5 +1,5 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
-// 数据面：GET /api/search?q=&limit=20（M47 起包络 {hits, graph_hits?}）
+// 数据面：GET /api/search?q=&limit=20（响应包络 {hits, graph_hits?}）
 import { $, api, esc, init } from "./common.js";
 import { t } from "./i18n.js";
 

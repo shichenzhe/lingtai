@@ -1,21 +1,21 @@
-//! 画像级（profile pass，M12-TB，spec §12.8-4；M18 Task 4 起逐 owner）：
+//! 画像级（profile pass，spec §12.8-4；逐 owner）：
 //! 逐 owner 聚合其库（personal owner 经 [`crate::common::scope_of_owner`]
 //! ——owner=="default" 聚合 `personal:<default_user>`，具名 owner 聚合
-//! `personal:<owner>`；M32 spec §A2 team owner（`team:<name>`）聚合
-//! `team:<name>` 主库 ∪ `team:<name>:*` 子树，R-M32-7 子 scope 归首段
+//! `personal:<owner>`；spec §A2 team owner（`team:<name>`）聚合
+//! `team:<name>` 主库 ∪ `team:<name>:*` 子树，子 scope 归首段
 //! team）的 user/feedback 型 active 记忆 → LLM 归纳 → 以
 //! `lt:profile:<库用户段>` 为 source 的 **active user 型**画像记忆单键
-//! upsert（M30 spec §B1 自动批准——推翻裁定 R-M12-3「提议恒 pending」：
+//! upsert（spec §B1 自动批准——推翻「提议恒 pending」：
 //! 归纳新条直接生效，add 后照落 `memories.approved` 审计事件；旧画像
 //! 版本链可回滚兜底）。
 //!
-//! owners 集（M18 Task 4，R-M18-10）：`transcript_owners()` ∪ memories 中
+//! owners 集：`transcript_owners()` ∪ memories 中
 //! personal 前缀持有者经 [`crate::common::owner_of_scope_str`] 逆映射的
 //! owner 集（与 T3 audit 逆映射同源）——只有 transcripts 的 owner、只有
 //! 手工记忆的 personal 库持有者都各自归纳；画像件本身也是 personal 持有
-//! 者，owner 不会因 transcripts 清空而丢轮。M32（spec §A2）再并 **team
+//! 者，owner 不会因 transcripts 清空而丢轮。（spec §A2）再并 **team
 //! scope 持有者**（[`team_of_scope_str`]：`team:` 前缀库取前两段
-//! `team:<name>`——子 scope `team:eng:proj` 归 `team:eng`，R-M32-7），
+//! `team:<name>`——子 scope `team:eng:proj` 归 `team:eng`），
 //! team 画像归纳落 team 主 scope 库（个人库素材不进 team 画像——隐私
 //! 边界，跨库聚合递延）。聚合报告 = 各 owner 之和（调度层口径不变）；
 //! 事件逐 owner 各落一条（payload 带 owner，additive 键——personal
@@ -29,32 +29,32 @@
 //!    的写入/批准翻转也不扰动输入水位）。user 在前 feedback 在后，各按
 //!    `list_memories` 的 modified_at DESC 序——输入序确定。空集 → 全零
 //!    报告（不触 LLM、不落事件），但仍推进输入水位（见 3）。
-//! 2. **LLM 归纳**：输入 title/body 先脱敏（M11 四管同款：`redact = true`
+//! 2. **LLM 归纳**：输入 title/body 先脱敏（四管同款：`redact = true`
 //!    缺省开）→ 序列化 `{"memories":[{title,body}...]}` → 截断 24k chars
 //!    → [`ChatClient::complete`]（system prompt 中文常量，输出仅
 //!    `{"profile": "...", "tags": [...]}`）。
-//! 3. **稳态水位（M6 同款安静铁则）**：dream_state `pf:o:<owner>` 键
-//!    （M18 Task 4 起 owner 命名空间）存**输入集水位**（排除画像件后的
+//! 3. **稳态水位（同款安静铁则）**：dream_state `pf:o:<owner>` 键
+//!    （owner 命名空间）存**输入集水位**（排除画像件后的
 //!    user/feedback 行——**任意状态**——的最大 modified_at；集合成员变化
 //!    必然刷新该行 modified_at：新增/编辑/状态翻转都刷，删除不存在；空集
 //!    记 "-"）。水位未动 → 该 owner 整轮安静跳过（零重送 LLM、零事件）。
 //!    **memo 只在归纳落定后写**（新建/更新/内容未变跳过/空素材）：LLM
 //!    失败（宕机/HTTP 4xx/5xx/坏 JSON）与底账写失败不落 memo → 下轮重试
-//!    同输入。**迁移**（R-M18-4 同款）：owner=="default" 且新键缺而旧键
+//!    同输入。**迁移**（同款）：owner=="default" 且新键缺而旧键
 //!    `pf:<default_user>` 在 → 沿用旧值并写新键（旧键留痕不动）；其他
 //!    owner 无水位从头归纳。
 //! 4. **单键 upsert**（幂等 = 内容不变不更新，版本链不动）：
 //!    探测 sources **精确含** `lt:profile:<库用户段>` 的既有条目
 //!    （`memories_by_source` 是前缀匹配，`lt:profile:default` 会误中
 //!    `lt:profile:default2`——逐条核对精确成员，与 REST upsert 端点同款）：
-//!    - 无 → `lt.add`（active user 型——M30: 政策——profile 自动批准
-//!      （spec §B1，推翻 R-M12-3），confidence 0.6，sources=[键]，add 后
+//!    - 无 → `lt.add`（active user 型——政策：profile 自动批准
+//!      （spec §B1），confidence 0.6，sources=[键]，add 后
 //!      照落 `memories.approved` 审计事件）；
 //!    - 有且 (title, body, tags) 未变 → **no-op**（不 update、不刷
 //!      modified_at、不留版本快照）；
 //!    - 有且内容变化 → `lt.update` 同 id 版本链更新（旧行快照入
 //!      memory_versions，actor=`dream`，reason `dream profile distillation`
-//!      可 grep）；落点沿共享 `new` 同为 active（M30 推翻「落点恒
+//!      可 grep）；落点沿共享 `new` 同为 active（推翻「落点恒
 //!      pending」），但 update 非新批准——不另落 approved 事件。
 //!
 //!    写入成功后 `tokio::spawn` 后台嵌入（同 encode/upgrade：不串行等
@@ -83,7 +83,7 @@ use crate::common::{
     is_unreachable, owner_of_scope_str, scope_of_owner, strip_code_fence, truncate_chars,
 };
 
-/// 画像级 system prompt（中文常量；输出形状 brief M12-TB 指定，勿改动措辞）。
+/// 画像级 system prompt（中文常量；输出形状 brief 指定，勿改动措辞）。
 pub const PROFILE_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的用户画像归纳器。给你一位用户的全部 user/feedback 型记忆（偏好、反馈与长期特征），归纳为一段综合的用户画像陈述。
 只依据给出的记忆归纳，不得臆造记忆之外的结论。
 输出：仅一个 JSON 对象 {\"profile\": \"一段用户画像陈述\", \"tags\": [\"主题\"]}，无其他文字。";
@@ -94,34 +94,34 @@ const PROFILE_MAX_TOKENS: u32 = 1024;
 /// 送 LLM 前的输入截断上限（chars，按字符边界——与编码级 transcript 同额）。
 const MAX_INPUT_CHARS: usize = 24_000;
 
-/// 画像归纳产出的固定 confidence（M30 起纯遥测字段——spec §B1：不做
+/// 画像归纳产出的固定 confidence（纯遥测字段——spec §B1：不做
 /// 批准门，自动批准无置信门槛）。
 const PROPOSAL_CONFIDENCE: f64 = 0.6;
 
 /// 版本链更新 reason（人工排查可 grep）。
 const PROFILE_UPDATE_REASON: &str = "dream profile distillation";
 
-/// 画像件的来源键：`lt:profile:<user>`（单键 upsert 的幂等锚；M18 Task 4
-/// 起各 owner 画像件落**本人库**——键的 user 段 = 落库 scope 的用户段，
+/// 画像件的来源键：`lt:profile:<user>`（单键 upsert 的幂等锚；
+/// 各 owner 画像件落**本人库**——键的 user 段 = 落库 scope 的用户段，
 /// 即 `scope_of_owner(owner)` 库内的指针件：owner=="default" 沿用
 /// `lt:profile:<default_user>`（存量部署零漂移），具名 owner 用本人名。
-/// M32（spec §A2）：team owner（`team:<name>`）直接以 owner 串为段——
+/// （spec §A2）：team owner（`team:<name>`）直接以 owner 串为段——
 /// `lt:profile:team:<name>`（owner 串即可构造入参；personal owner 逆映射
 /// 恒无冒号，两族键天然不相交）。
 pub fn profile_source(user: &str) -> String {
     format!("lt:profile:{user}")
 }
 
-/// dream_state 输入水位键（M18 Task 4 起 owner 命名空间）：`pf:o:<owner>`
+/// dream_state 输入水位键（owner 命名空间）：`pf:o:<owner>`
 /// → 值 = 排除画像件后的 user/feedback 行（任意状态）最大 modified_at
-/// （空集 = "-"）。稳态安静（M6 同款）：水位未动整轮跳过，零重送 LLM。
-/// M32（spec §A2）：team owner 直接入同一命名空间——`pf:o:team:<name>`
+/// （空集 = "-"）。稳态安静（同款）：水位未动整轮跳过，零重送 LLM。
+/// （spec §A2）：team owner 直接入同一命名空间——`pf:o:team:<name>`
 ///（personal owner 逆映射恒无冒号、不成 `team:` 前缀，天然不撞）。
 pub fn profile_memo_key(owner: &str) -> String {
     format!("pf:o:{owner}")
 }
 
-/// M32（spec §A2）：owner 是否 team 形态（`team:<name>`——owners 集经
+/// （spec §A2）：owner 是否 team 形态（`team:<name>`——owners 集经
 /// [`team_of_scope_str`] 归并的 team 持有者）。personal owner 出自
 /// [`crate::common::owner_of_scope_str`] 的首段逆映射（或 transcript
 /// owner 用户名），首段不含冒号，不会误中 `team:` 前缀。
@@ -129,7 +129,7 @@ fn is_team_owner(owner: &str) -> bool {
     owner.starts_with("team:")
 }
 
-/// M32（spec §A2，R-M32-7）：scope 字符串 → team owner：`team:` 前缀库取
+/// （spec §A2）：scope 字符串 → team owner：`team:` 前缀库取
 /// **前两段**（`team:eng`；子 scope `team:eng:proj` 归 `team:eng`——与
 /// personal 侧 [`crate::common::owner_of_scope_str`] 取首段同款折叠），
 /// 名段为空（`team:`）→ None；非 team scope（personal: 等 / 无前缀）→
@@ -139,7 +139,7 @@ fn team_of_scope_str(scope: &str) -> Option<String> {
     (!name.is_empty()).then(|| format!("team:{name}"))
 }
 
-/// M32（spec §A2，R-M32-7）：scope 是否属 team `team`（`team:<name>`）的
+/// （spec §A2）：scope 是否属 team `team`（`team:<name>`）的
 /// 聚合面：精确主库 ∪ 冒号后继子树（`team:eng:proj` ∈ `team:eng`）；
 /// 同名前缀异 team 不混入（`team:engx` ∉ `team:eng`——尾星前缀候选的
 /// 内存收紧，见 [`profile_owner`]）。
@@ -154,13 +154,13 @@ pub struct ProfileReport {
     pub memories_scanned: usize,
     /// 新建画像（此前无该 source 条目）。
     pub created: usize,
-    /// 版本链更新（内容变化；落点沿 `new` 同 active——M30，无新批准事件）。
+    /// 版本链更新（内容变化；落点沿 `new` 同 active，无新批准事件）。
     pub updated: usize,
     /// 幂等跳过（归纳内容与既有画像一致：不更新、版本链不动）。
     pub skipped_unchanged: usize,
     pub skipped_llm_error: usize,
     pub skipped_parse_fail: usize,
-    /// 敏感信息脱敏命中数（M11 四管同款）：输入侧（记忆 title/body）+
+    /// 敏感信息脱敏命中数（四管同款）：输入侧（记忆 title/body）+
     /// 产出侧（画像 body）的总和。
     pub redacted: usize,
 }
@@ -180,15 +180,15 @@ struct Distilled {
     tags: Vec<String>,
 }
 
-/// 单轮画像归纳（M18 Task 4 起逐 owner）：owners 集各自「聚合 → LLM →
-/// active user 型画像单键 upsert（M30 自动批准）」。owners 集 = transcripts
+/// 单轮画像归纳（逐 owner）：owners 集各自「聚合 → LLM →
+/// active user 型画像单键 upsert（自动批准）」。owners 集 = transcripts
 /// owners ∪ memories personal 持有者逆映射 ∪ **team scope 持有者**
-/// （M32 spec §A2，R-M32-7——`team:` 前缀库前两段 `team:<name>`）。
+/// （spec §A2，子 scope 归首段——`team:` 前缀库前两段 `team:<name>`）。
 /// 返回**聚合报告**（各 owner 计数之和，调度层口径不变）；返回 `Err` 仅当
 /// 整轮不可达（连接错误——含尚未处理的后续 owner，下轮重试）或底账读写
 /// 失败。`default_user`：owner=="default" 的聚合库映射
 /// （`personal:<default_user>`，改前行为保持；team owner 无此映射——
-/// default_user 语义不适用 team）；`redact`（M11 同款）：true = 送 LLM 的
+/// default_user 语义不适用 team）；`redact`（同款）：true = 送 LLM 的
 /// 记忆 title/body 与产出的画像 body 双重过滤（命中计报告 `redacted`）；
 /// false = 直通。
 pub async fn profile_pass(
@@ -198,7 +198,7 @@ pub async fn profile_pass(
     redact: bool,
 ) -> anyhow::Result<ProfileReport> {
     // owners 集 = transcripts owners ∪ memories personal 持有者逆映射 ∪
-    // team 持有者（M32: 团队画像，spec §A2——画像件本身也是持有者——
+    // team 持有者（团队画像，spec §A2——画像件本身也是持有者——
     // owner 不因 transcripts 清空而丢轮；BTreeSet 去重 + 字典序确定性
     // 排序，与 encode 的 transcript_owners 排序同款）
     let mut owners: std::collections::BTreeSet<String> = lt
@@ -216,8 +216,8 @@ pub async fn profile_pass(
         if let Some(owner) = owner_of_scope_str(&m.scope, default_user) {
             owners.insert(owner);
         }
-        // M32: 团队画像（spec §A2）——team 前缀库的持有者（前两段
-        // `team:<name>`，R-M32-7 子 scope 归首段）也进 owners 集
+        // 团队画像（spec §A2）——team 前缀库的持有者（前两段
+        // `team:<name>`，子 scope 归首段）也进 owners 集
         if let Some(team) = team_of_scope_str(&m.scope) {
             owners.insert(team);
         }
@@ -240,8 +240,8 @@ pub async fn profile_pass(
 /// default 的旧键迁移）→ 聚合本人库 → LLM → 单键 upsert → 推进本人水位
 /// 并落本人事件。聚合库：personal owner = [`scope_of_owner`]
 /// （owner=="default" → `personal:<default_user>` 改前行为保持；具名 →
-/// `personal:<owner>`）；team owner（M32 spec §A2，`team:<name>`）=
-/// `team:<name>` 主 scope ∪ `team:<name>:*` 子树（R-M32-7）。画像件落
+/// `personal:<owner>`）；team owner（spec §A2，`team:<name>`）=
+/// `team:<name>` 主 scope ∪ `team:<name>:*` 子树。画像件落
 /// 该库（team 落主 scope，不落子 scope）、source 键取该库的用户段
 /// （team owner 串即段，[`profile_source`] 直构；存量 default 部署零漂移）。
 /// 水位键/事件 owner 键沿 owner 原串（team 形态 `team:<name>` 自然成
@@ -254,7 +254,7 @@ async fn profile_owner(
     redact: bool,
 ) -> anyhow::Result<ProfileReport> {
     let mut report = ProfileReport::default();
-    // M32（spec §A2）：team owner 不走 scope_of_owner 的 personal 映射
+    // （spec §A2）：team owner 不走 scope_of_owner 的 personal 映射
     //（default_user 语义不适用 team）——owner 串即 team 主 scope
     let team = is_team_owner(owner);
     let scope = if team {
@@ -273,13 +273,13 @@ async fn profile_owner(
     let source = profile_source(&scope_user);
 
     // 水位读取（原 default 旧全局键迁移读已于 2026-12-02 迁移截断后移除
-    // ——旧库被最低版本拒绝门拦截，pre-M18 键不可达）；无水位从头归纳
+    // ——旧库被最低版本拒绝门拦截，旧键不可达）；无水位从头归纳
     let memo_key = profile_memo_key(owner);
     let stored_wm = lt.store.get_dream_state(&memo_key).await?;
 
     // 1+3. 输入集与水位集（排除画像件本身）：user/feedback × 任意状态。
-    // M32（spec §A2，R-M32-7）：team 聚合谓词前缀化——尾星递归
-    //（R-M11-2 ScopeSel）`team:<name>*` 下推 SQL 命中主库及全部子树，
+    // （spec §A2）：team 聚合谓词前缀化——尾星递归
+    //（ScopeSel）`team:<name>*` 下推 SQL 命中主库及全部子树，
     // 内存再收紧为「精确 ∪ 冒号后继」（[`in_team_tree`]）：star 前缀会
     // 误中同名前缀的异 team（`team:engx`），前两段归属口径不容混入。
     // personal 沿精确等值（改前行为保持）
@@ -313,7 +313,7 @@ async fn profile_owner(
         .unwrap_or("-")
         .to_string();
     if stored_wm.is_some_and(|stored| stored >= watermark) {
-        // 稳态安静（M6 同款）：输入未动 → 零重送、零事件
+        // 稳态安静（同款）：输入未动 → 零重送、零事件
         return Ok(report);
     }
 
@@ -385,7 +385,7 @@ async fn profile_owner(
         }
     };
 
-    // 产出侧脱敏（M11 第二道网）：画像 body 入库前再过一遍（LLM 可能
+    // 产出侧脱敏（第二道网）：画像 body 入库前再过一遍（LLM 可能
     // 回显输入里漏网的凭据）；tags 是受控短标签，与 encode 同口径不过滤
     let (body, n) = if redact {
         redact_text(&distilled.body)
@@ -400,7 +400,7 @@ async fn profile_owner(
         title: None,
         body,
         confidence: PROPOSAL_CONFIDENCE,
-        // M30: 政策——profile 自动批准（spec §B1，推翻 R-M12-3）：归纳
+        // 政策——profile 自动批准（spec §B1）：归纳
         // 产物直接 active 生效（update 分支共享本 `new`，落点同 active）
         status: MemoryStatus::Active,
         tags: distilled.tags,
@@ -419,7 +419,7 @@ async fn profile_owner(
     match existing {
         None => {
             let mem = lt.add(new).await?;
-            // M30（spec §B1）：自动批准审计事件——画像新条直接 active 生效，
+            // 自动批准审计事件（spec §B1）——画像新条直接 active 生效，
             // 照落 memories.approved（actor=dream，payload 带 pipeline/
             // reason `auto:` 前缀，additive 区分人工批准；范式同 encode/
             // upgrade）。事件失败不阻断 profile 主链：warn 即可（沿 dream
@@ -452,7 +452,7 @@ async fn profile_owner(
                 report.skipped_unchanged += 1;
                 tracing::debug!(memory_id = %old.id, owner, "dream profile: content unchanged; skip");
             } else {
-                // M30：update 分支沿现状（actor/reason 不动、不另落
+                // update 分支沿现状（actor/reason 不动、不另落
                 // approved 事件——update 非新批准）；落点沿 `new` 同 active
                 let mem = lt
                     .update(&old.id, &new, "dream", PROFILE_UPDATE_REASON)
@@ -486,8 +486,8 @@ async fn probe_by_source(lt: &Lingtai, source: &str) -> anyhow::Result<Option<Me
     Ok(None)
 }
 
-/// 非零报告落 `dream.profile` 事件（全零空转轮不落——稳态安静）。M18
-/// Task 4 起逐 owner 各落一条：payload 带 owner（additive 键）+ source 键。
+/// 非零报告落 `dream.profile` 事件（全零空转轮不落——稳态安静）。
+/// 逐 owner 各落一条：payload 带 owner（additive 键）+ source 键。
 async fn finish_with_event(
     lt: &Lingtai,
     owner: &str,
@@ -509,7 +509,7 @@ async fn finish_with_event(
         "source": source,
     });
     lt.append_event(NewEvent {
-        kind: "dream.profile".into(),
+        kind: crate::EVENT_DREAM_PROFILE.into(),
         actor: "dream".into(),
         payload,
     })

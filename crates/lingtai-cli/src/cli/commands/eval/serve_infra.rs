@@ -27,7 +27,7 @@ fn toml_str(s: &str) -> String {
 /// 可读。
 ///
 /// **PG 形态（`--pg-dsn`，2026-11-25）**：`pg_dsn` 给出时 storage 段换
-/// postgres（dsn 原样透传、`max_pool = 2`——M20 起守卫连接恒占 1 条，
+/// postgres（dsn 原样透传、`max_pool = 2`——守卫连接恒占 1 条，
 /// 业务可用 = max_pool − 1 = 1，评测串行打分足够；`bm25_backend` 不写 =
 /// 缺省 pg_search 主路径——逃生舱臂可经 `LINGTAI_EVAL_EXTRA_TOML` 注入
 /// `[storage.postgres]` 覆盖？**否**——TOML 后写覆盖表级键，但 dsn 是

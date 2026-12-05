@@ -1,0 +1,159 @@
+# 里程碑索引（M1→M97 + DDD 重构批 0-14）
+
+> 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
+> 过程细节以 `docs/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
+> 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
+
+## 一、产品里程碑（M1→M97）
+
+| 里程碑 | 主题 | 落点 |
+|---|---|---|
+| M1 | 个人闭环：core/serve/CLI/本地网关 + Claude Code 全套接入（两机共享记忆验收） | spec §10（agent-memory-hub-design） |
+| M2 | dream 提炼管道 + 全工具接入 + UI 编辑/审核/回滚 + watch 双向同步 + 向量与 Reranker | spec §10 |
+| M3 | 团队化起步 + 存储后端抽象（SQLite/PG 双后端契约成型） | spec §12.1 |
+| M4 | KNN 预过滤双轨（pgvector SQL 下推 / sqlite-vec 扩窗）+ doctor 后端探测头 | sdd 2026-11-16-m4-followup |
+| M5 | 提炼第三级 + 归并提议 + 检索加权 | spec §12.2 |
+| M6 | 记忆化统一走 dream_state 键值 + 备份快照原子化（temp+rename） | sdd 2026-11-17-m6 |
+| M7 | 记忆生命周期 + 轻量运营 + 压缩前注入 | spec §12.3 |
+| M8 | API 鉴权（bootstrap token）+ 衰减扫描治理 | spec §12.4 |
+| M9 | L4 治理最小可用：多用户身份 + scope ACL | spec §12.5 |
+| M10 | 跨库读过滤 + 网关语义根治 | spec §12.6 |
+| M11 | 评测基建 + 记忆安全 + 检索增强 | spec §12.7 |
+| M12 | 检索参数配置化校准 + 写入门禁 + 画像归纳 | spec §12.8 |
+| M13 | 时间过滤 + L0 会话摘要层 | spec §12.9 |
+| M14 | 会话回退软失效联动（范式 A：Rewrite 触发旧源记忆置 conflict） | spec §12.10 |
+| M15 | 账号入库 + 管理员统一管理面（users 表凭证原语） | spec §12.11 |
+| M16 | PG 形态 BM25 内置化——pg_search（ParadeDB） | spec §12.12 |
+| M17 | 查询改写（BM25 路 LLM 关键词化）+ 采纳度量轨 `--adopt` | spec §12.13 |
+| M18 | transcripts 租户隔离：owner 列 + capture 身份注入 + 四消费链 owner 化 | spec §12.14 |
+| M19 | 公开基准对齐：eval 外部数据集加载器与离线转换 | spec §12.15 |
+| M20 | PG 单写者 serve 守卫（session advisory lock） | spec §12.16 |
+| M21 | 图谱化：记忆边模型 + link pass + 检索图路融合（图路后经 R-GRAPH-AB 判负移除） | spec §12.17/§12.44 |
+| M22 | 加固批：same-scope 聚类门 + 边 weight 门槛 + 测试补强 | spec §12.18 |
+| M23 | 图谱显示搜索：AGE 图引擎适配层与邻域查询面 | spec §12.19 |
+| M24 | Neo4j GraphBackend——专业图数据库首例接入 | spec §12.20 |
+| M25 | 守卫连接 split-brain 探活 | spec §12.21 |
+| M26 | Reranker 双形态（tei/cohere）+ rerank 窗可配 | spec §12.22 |
+| M27 | 检索管线校准第二波：RRF 路权/rerank 上下文/改写双路/召回窗 | spec §12.23 |
+| M28 | eval 执行效率：thinking 透传/预热库/播种并发 | spec §12.24 |
+| M29 | QA-judge 评测层 | spec §12.25 |
+| M30 | 四管道自动批准 + audit 三分支仲裁（人工质控收窄至 DELETE 类） | spec §12.26 |
+| M31 | T0 原文回溯：指针解析原语 + REST 双语义端点 + MCP source 五件套 | spec §12.27 |
+| M32 | 组织批：项目子 scope 产侧打标 + 团队画像 | spec §12.28 |
+| M33 | temporal QA 增强——低成本补法判负 | spec §12.29 |
+| M34 | `lt:e:` 簇指针——分层下钻链贯通 | spec §12.30 |
+| M35 | 真实语料基准 + 时间语义贯通（M33 判负推翻） | spec §12.31 |
+| M36 | type 路由 A/B 终局证据实验——四层 spec 销账 | spec §12.32 |
+| M37 | 收尾批三件：降级路 type 因子/eval per_query/encode warn 输出体 | spec §12.33 |
+| M38 | per_query 收窄 + encode parse-fail 单次重试 | spec §12.34 |
+| M39 | encode 扩型：纯 AI 流水线 T3 入口贯通 | spec §12.35 |
+| M40 | 观测微批：explain type_w 两路 + sched parse_retried 日志 | spec §12.36 |
+| M41 | MCP 面 robustness 三件：毒指针隔离/default_user 传播/direct 身份 | spec §12.37 |
+| M42 | 小件池四件：run() 锚/构造减面/archived 钉死/验证固化 | spec §12.38 |
+| M43 | on-write 横向对账：矛盾发现写入即查 | spec §12.39 |
+| M44 | 并行双线：项目晋升管道（personal→project→team）+ MMR 多样性重排 | spec §12.40/§12.41 |
+| M45 | 递延池三件：vectors_for 批口/BM25 token 安全化/run() 锚 | spec §12.42 |
+| M46 | 记忆交接 handoff（跨会话/跨人知识移交底账） | spec 2026-11-24-m46 |
+| M47 | 实体图谱——Mem0 消费形态的灵台实现（图 2.0 判据 A 用户翻案） | spec 2026-11-24-m47 |
+| M48 | 团队档位（substr 字节序/天花板四收口） | merge 8e5d6a2 |
+| M49 | 集群角色 cluster-roles | merge（含 watch 根因修复 51bd9dd） |
+| M50 | LDAP 登录（四形态/多 token v16/login 三面） | merge d566cb7 |
+| M51 | agent 自编辑提案（过门禁提案→人批单事务 apply） | merge 3bc1e37 |
+| M52 | 反馈信号（signal 二元落 events + 两遍法聚合） | merge a6e77e3 |
+| M53 | 会话检索（transcripts 检索面 + 摘要投影） | merge 44a2d58 |
+| M54 | 安全加固（TTL v17/启动警告/cookie Secure/nginx $uri） | merge bf7f4ce |
+| M55 | Skill 产物化（gen skill-md 第三 target） | merge 15ef8cb |
+| M56 | 用户导出/分层抹除（GDPR 双格式） | merge da26a8e |
+| M57 | 实体别名 + as-of 快照读（别名表 v18/三级判同） | merge e9a023c |
+| M58 | 公共评测基准（LoCoMo/LongMemEval 直读 + token 计量） | merge 2195e18 |
+| M59 | 他牌导入（ingest 改名 + import 五格式） | merge 424f909 |
+| M60 | NL 时间解析（改写器双产物/TIME: 行 fail-open） | merge 6acbd81 |
+| M61 | 守卫重试（M20 半开残留假红根治） | merge f7178eb |
+| M62 | 复合过滤（/api/search type/scope 多值 + MemFilter Vec 化） | merge 8703c90 系 |
+| M63 | install 扩展（目标 3→5：gemini-cli + opencode） | merge 3a5b367 |
+| M64 | webhook 外发（v19 表 + 拉取游标投递 + HMAC） | merge 5f27f57 |
+| M65 | pgsearch drop 序收口（字段按声明序 drop） | merge（M62 IMP-1） |
+| M66 | Harness 字段序修正（M65 同向 3 行） | merge |
+| M67 | 嵌入前缀（query_prefix 只作用查询面） | merge 9da929f |
+| M68 | per-user 限流（固定窗/token 指纹键/429） | merge b018aa0 |
+| M69 | webhook 退避 + 死信（指数退避/连续 skip 禁用） | merge 7084530 |
+| M70 | 图片引用占位（指纹引用占位行，本体留源） | merge 87e6e6a |
+| M71 | 静态加密——裁定递延实现 + deployment.md 文档兜底收口 | deployment.md §5 |
+| M72 | webhook 回放（replay 游标回拨补历史） | merge 3ddd2b3 |
+| M73 | MCP OAuth（内置轻量 AS + PKCE + JWT 第五通道） | merge 20d6e17 |
+| M74 | 文档摄取（docs 适配器 md 摄取） | merge 064bb1f |
+| M75 | ingest roots（`[ingest.roots]` 三态覆盖根治静默 no-op） | merge 75ce57e |
+| M76 | 工具层身份贯穿（MemIdentity 钳制/八工具闭合） | merge 2f348ee |
+| M77 | 微调数据管线（finetune-data 官方契约 JSONL） | merge 805de97 |
+| M78 | operator 门根治（非超管本人库写面可用） | merge a8fce1f（M79 翻案 d7aea5e/M80 actor 联动 ee81226 随线） |
+| M79 | bootstrap-token OAuth「断链」翻案文档化（authorize URL 附 token 换发流） | d7aea5e |
+| M80 | events 四元组 actor 联动 | ee81226 |
+| M81 | refresh_token（OAuth 授权码流完备 + 用即旋转防重放） | merge a697993 |
+| M82 | LLM 配置面扩展（chat_small 判别路由 + vision VLM） | merge 30e8082 |
+| M83 | transcripts 保留（tombstone/硬默认 30 天/两档豁免） | merge 4b1b399 |
+| M84 | 业界集评测读数收口（LoCoMo/lme 六类分层 + r@20 三语料交叉印证） | docs/testing.md §1.1 |
+| M85 | 记忆 TTL（expires_at 读面动态隐身 + 部分索引门） | merge f0b9101 |
+| M86 | A 组治理包（A2/A3/A4/A6/A7 七任务） | merge ee63ea0 |
+| M87 | PDF 摄取（pdf-extract 分块多段） | merge 7b0ef50 |
+| M88 | 编码双向回注（claude-md 第五 target + marker 段合并落盘） | merge 62fbe52 |
+| M89 | 实体图谱 REST（seed+hops+子图内 degree 第 54 路由） | merge 5904aa8 |
+| M90 | 一键安装分发（install.sh/ps1 + release 5 target 管线 + vision 加固） | merge 8aa569f |
+| M91 | 消融矩阵终局（四机制全负/双轨两语料稳定正/蒸馏 -37pp） | merge 819a8a9 |
+| M92 | skills 库内直读（skill_list/skill_read 通道 + 渲染器单源） | sdd m92-skill-read-channel |
+| M93 | 债务打包（五线 Minor 全清 + M85 真缺陷修复） | merge 6f9dd49 |
+| M94 | rmcp 升级（0.6.4→3.12 四处零漂移修复） | merge e325361 |
+| M95 | skills 供给面（skills/resources 四方法直供 + 订阅通知） | merge ab79fcc |
+| M96 | prospective memory（trigger_at/fired_at + REST ack/due + mem_ack） | merge 8feca11 |
+| M97 | 中英双语 i18n（Web UI + CLI 双语 + core 原语 + rust-i18n） | merge 78a1ba5 |
+
+## 二、DDD 重构（批 0-14，2026-12-02 → 2026-12-05）
+
+权威 spec：[2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
+（裁定 D1-D5：平衡清洗注释/全面解冻契约/真冗余+参数化测试/业界粒度 crate 重划/方案甲逐域搬家）。
+
+| 批 | 主题 | 落点（merge） |
+|---|---|---|
+| 批 0 | 契约解冻起步：archive 12 脚本退役 + frozen-contracts 重写为重构期口径 + CLAUDE.md 三节植入 | 46720d9 |
+| 批 1 | lingtai-types crate（model/query/pointer 迁入） | 5b3eff1 |
+| 批 2 | lingtai-store crate（backend/sqlite/pg + 13 窄视图 + 契约清退） | f1c8be1 |
+| 批 3 | store 方言 IR（query_ir/purge_ir）+ sqlite 迁移两段式折叠 | 04b6f0c |
+| 批 4 | lingtai-llm crate（chat/embed/rerank/config 四端口，零 workspace 依赖） | 8775572 |
+| 批 5 | lingtai-memory crate（events 12 常量 + MemoryService/LedgerService + hooks 端口） | 506b8b4 |
+| 批 6 | lingtai-search crate（SearchEngine 七阶段 + SearchTuning 13 槽位收敛） | f208686 |
+| 批 7 | dream 整理（common 七项单点 + PASS_ORDER 总表 + 四改名） | 021111a |
+| 批 8 | lingtai-graph crate（GraphBackend 三实现 + GraphService + hits） | bfad1b0 |
+| 批 9 | lingtai-identity crate（AuthStep 链 + login_core + OAuth AS + LDAP） | e8d9f48 |
+| 批 10 | lingtai-ingest D1 注释清洗（66 处全清） | be77410 |
+| 批 11 | MCP 工具重命名（九件套新名落 wire + 双形态覆盖测试） | 124cf2d |
+| 批 12 | server 分域（src/api 十域）+ 调度器骨架化（spawn_tick_loop） | — |
+| 批 13 | CLI 名词-动词树（16 顶点 + args struct 化 + eval 拆轴） | 3750c59 |
+| 批 13b | core 退役——12-crate 终态达成（门面迁 memory + shim 清退） | 73db354 |
+| 批 12b | store 大文件拆分（sqlite/ 17 + pg/ 16 双层化 + dual_tests 140 上提） | 6bb4798 |
+| 批 14 | 收尾清洗批（见下节收官叙事） | 本批 |
+
+### 批 14 收官叙事（2026-12-05）
+
+批 14 = DDD 重构收尾清洗批，七件串行（T6→T1→T2→T3→T4→T5→T7）：
+
+1. **旧命令名清尾**（25 处处置：21 改 + 盲区扩面 4 + MCP wire 冻结豁免 2）；
+2. **生产注释面编号全量清洗** 2724 处（7 crate 80 文件；串面 31 处豁免记档）；
+3. **事件常量前缀收口**（store 两常量改名 `EVENT_MEMORY_DUE/ACK` + dream 十 pass kind
+   常量化，值逐字节冻结 + 双值锁）；
+4. **命名与门面终局**（`stage_assemble_and_touch` 改名 + engine.rs 微外提守行数线 +
+   三豁免落账）；
+5. **store 治理包**（backend.rs 3290 → `backend/` 目录七文件纵切 + purge 段界互锁 +
+   test-util feature 门 + mcp/engine 行数线补漏——**全仓生产文件 <2000 行达标**）；
+6. **测试精简**（断言集合等价锁判据下七族表驱动化 + 结构面三件；**裁定 D3 预估
+   −15~25% 经实测修正为 −0.7% 真值终态**——判据优先于数字：全仓字面重复测试体
+   0 组 + 断言等价逐族映射 + llvm-cov 六域不降三重证，读数详见
+   [testing.md](testing.md) §3.6）；
+7. **docs 终态化**（本 milestones 双语 + CLAUDE.md 终版 + 架构/测试板块滚动 +
+   豁免面 EX-1~12 终态记档 + `truncate_chars` 文本原语归一 types::text）。
+
+重构全程行为零漂移（结构批 1-13）+ 受控收尾（批 14）；每批独立合并 main、全量门槛
+（test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿）。
+
+---
+
+*维护惯例：新里程碑/新批次完成时本表滚动追加；一行一条不展开叙事，细节归 specs 与
+SDD 账本。*

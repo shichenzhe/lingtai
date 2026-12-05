@@ -13,7 +13,7 @@ use lingtai_store::sqlite::DEFAULT_DIMS;
 
 use crate::config::{ServeConfig, ServerRole, role_name, validate_cluster_role};
 
-/// 存储后端种类（M3-4 工厂分流结果；启动能力日志与测试共用）。
+/// 存储后端种类（工厂分流结果；启动能力日志与测试共用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageKind {
     Sqlite,
@@ -42,7 +42,7 @@ impl StorageKind {
     }
 }
 
-/// 向量维度（R-M3-6）：`[llm.embedding] dims` 可选，缺省 1024
+/// 向量维度：`[llm.embedding] dims` 可选，缺省 1024
 /// （bge-m3 口径）。传给两后端建/校验向量表；须与嵌入模型输出一致。
 fn embedding_dims(cfg: &ServeConfig) -> usize {
     cfg.llm
@@ -52,12 +52,12 @@ fn embedding_dims(cfg: &ServeConfig) -> usize {
         .unwrap_or(DEFAULT_DIMS)
 }
 
-/// M3-4 存储工厂：按 `[storage]` 配置开 `Lingtai`——缺省 sqlite（单机
-/// 零配置，M1 行为不动）；`backend = "postgres"` 时连 PG 并开门面
-/// （dsn 缺失或连不上 → 明确报错退出，R-M3-1：不静默回退 sqlite）；
+/// 按 `[storage]` 配置开 `Lingtai`——缺省 sqlite（单机
+/// 零配置，既有行为不动）；`backend = "postgres"` 时连 PG 并开门面
+/// （dsn 缺失或连不上 → 明确报错退出，不静默回退 sqlite）；
 /// 未知 backend 取值同样报错。
 ///
-/// M24（spec §12.20，R-M24-2）：图后端选择**前置统一收口**（存储后端
+/// （spec §12.20）图后端选择**前置统一收口**（存储后端
 /// 分派之前——`[storage.graph] graph_backend` 权威键优先，未设回落
 /// `[storage.postgres] graph_backend`），`"neo4j"` 与存储后端正交
 /// （sqlite/PG 库 + Neo4j 图均合法——解耦首例）。
@@ -65,9 +65,9 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
     let dims = embedding_dims(cfg);
     let data_dir = PathBuf::from(&cfg.storage.data_dir);
     let kind = StorageKind::parse(&cfg.storage.backend)?;
-    // M24：图后端归一前置（未知取值启动报错，两入口同源收口）。age
+    // 图后端归一前置（未知取值启动报错，两入口同源收口）。age
     // 需同库 PG（同事务前提）；neo4j 跨服务与存储解耦；解析先于任何
-    // 连接动作（无网络触碰——错误面与 R-M23-5 同口径）
+    // 连接动作（无网络触碰——错误面同口径）
     let graph_kind = lingtai_graph::GraphBackendKind::parse(
         cfg.storage
             .graph
@@ -75,7 +75,7 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
             .as_deref()
             .unwrap_or(&cfg.storage.postgres.graph_backend),
     )?;
-    // M49(spec §3)：集群角色校验第 1 刀（storage 分派前，sqlite 形态
+    // 集群角色校验第 1 刀（storage 分派前，sqlite 形态
     // bm25 传 None）——role ∈ {api, worker} 仅支持 PG；PG 分支 bm25
     // 解析后二次调用（幂等无害），补第 2 刀 api 禁 tantivy。
     validate_cluster_role(cfg, None)?;
@@ -117,31 +117,31 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
                      （R-M3-1：明确报错退出，不回退 sqlite）"
                 )
             })?;
-            // M16（spec §12.12-5）：bm25_backend 归一（未知取值启动报错，
+            // bm25_backend 归一（未知取值启动报错，
             // serve/cli 两入口同源经本工厂收口——cli 的 serve 子命令读同
             // 形 TOML 后走 [`crate::run`] → 本函数）
             let bm25 = lingtai_store::pg::Bm25Backend::parse(&pg.bm25_backend)?;
-            // M49(spec §3)第 2 刀：api 禁 tantivy（分派前已查过 sqlite 面，
+            // api 禁 tantivy（分派前已查过 sqlite 面，
             // 函数幂等——all+PG 二次调用无害）。
             validate_cluster_role(cfg, Some(bm25))?;
-            // M23/M24 图后端分派：age = 同库同事务钩子（AgeGraph 挂载 +
+            // age = 同库同事务钩子（AgeGraph 挂载 +
             // store 边写同步钩子注入 + 启动 rebuild）；neo4j = 跨服务镜像
-            //（attach 明确报错 R-M24-2 + 门面镜像槽 + 启动 rebuild 收敛）；
+            //（attach 明确报错 + 门面镜像槽 + 启动 rebuild 收敛）；
             // relational 缺省：零额外动作零漂移
-            // M49（spec §2）：守卫降位——api 角色走 unguarded（不持锁不占
+            // 守卫降位——api 角色走 unguarded（不持锁不占
             // 守卫连接，同库可与持锁 worker 并存）；all/worker 照旧持锁
-            // （advisory lock 语义 = 一库一调度器持有者，M20 fail-fast
+            // （advisory lock 语义 = 一库一调度器持有者，fail-fast
             // 不回归）
             let store = if cfg.server.role.runs_schedulers() {
                 PgStore::connect_with_pool(dsn, dims, pg.max_pool, bm25).await?
             } else {
                 PgStore::connect_with_pool_unguarded(dsn, dims, pg.max_pool, bm25).await?
             };
-            // M25（spec §12.21，R-M25-1/2/4）：守卫连接 split-brain 探活
+            // （spec §12.21）守卫连接 split-brain 探活
             // ——周期经守卫连接自身跑锁持有自检；失败/失锁 → 生产闭包
             // error! + exit(1) fail-closed（宁可停服不可双写；测试注入
             // 面在 lingtai-store pg 用例）。guard_probe_secs=0 → 不 spawn
-            //（逃生舱，回 M20 行为）；成功静默零日志。M49（spec §2）：
+            //（逃生舱，回退为不探活）；成功静默零日志。集群角色（spec §2）：
             // api 角色不持守卫连接，不 spawn 探活（core 侧对 None 形态
             // 亦短路——双保险）。图后端三分派分支共用，故置于 match
             // 之前注入。
@@ -205,7 +205,7 @@ pub async fn open_lingtai(cfg: &ServeConfig) -> anyhow::Result<(Arc<Lingtai>, St
     Ok((Arc::new(lt), kind))
 }
 
-/// M24（spec §12.20，R-M24-2）：`[storage.graph.neo4j]` 参数齐备性校验 +
+/// （spec §12.20）`[storage.graph.neo4j]` 参数齐备性校验 +
 /// [`lingtai_graph::Neo4jGraph::attach`]（连不上明确报错不静默
 /// 回落——attach 面文案点名配置键 + 脱敏 uri）。uri/user/password
 /// 三键必填，缺任一指名报错。
@@ -235,7 +235,7 @@ async fn attach_neo4j(
     lingtai_graph::Neo4jGraph::attach(uri, user, password, store).await
 }
 
-/// M24：Neo4j 图挂载（open 链 neo4j 分支共用——sqlite/PG 两存储同款）：
+/// Neo4j 图挂载（open 链 neo4j 分支共用——sqlite/PG 两存储同款）：
 /// 启动全量 rebuild（镜像收敛点——上轮镜像落后在此抹平）→ 门面替换图
 /// 后端 + 注入边镜像槽（成对，replace_edges 提交后分派）。
 async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_graph::Neo4jGraph) -> anyhow::Result<()> {
@@ -250,19 +250,19 @@ async fn mount_neo4j(lt: &Lingtai, neo4j: lingtai_graph::Neo4jGraph) -> anyhow::
     Ok(())
 }
 
-/// 启动存储能力日志（M3-4）：一行 `storage=<backend> vectors=<引擎>`；
+/// 启动存储能力日志：一行 `storage=<backend> vectors=<引擎>`；
 /// postgres 时调度器持有者顺带探 pg_dump 可用性（缺失单次 warn"快照不可
 /// 用"——备份循环此后逐轮跳过并记 error，快照产物依赖 pg_dump；api 副本
-/// 不跑备份循环，不探不打——M49 收口）。M49（spec §2）：守卫日志行按
+/// 不跑备份循环，不探不打——按角色收口）。集群角色（spec §2）：守卫日志行按
 /// 角色分派——持锁角色（all/worker）报 advisory lock 已取得（附 role）；
 /// api 副本报无守卫读扩容形态一行。
 pub fn log_storage_capabilities(kind: StorageKind, role: ServerRole) {
     tracing::info!("{}", storage_capability_line(kind));
     if let StorageKind::Postgres = kind {
-        // M20：本函数在 open_lingtai 成功之后调用——PG 分支此时守卫
+        // 本函数在 open_lingtai 成功之后调用——PG 分支此时守卫
         // advisory lock 已取得（PgStore::connect 语义），info 一行如实
         // 报告（auth enabled 行同类：能力日志，分支 only，零漂移面
-        // 多一行）。M49（spec §2）：仅持锁角色（runs_schedulers）打
+        // 多一行）。仅持锁角色（runs_schedulers）打
         // 守卫行；api 角色走 unguarded connect，改打无守卫行。
         if role.runs_schedulers() {
             tracing::info!("{}", guard_lock_line(role));
@@ -272,7 +272,7 @@ pub fn log_storage_capabilities(kind: StorageKind, role: ServerRole) {
                 "lingtai-server api 副本(无守卫无调度器,读扩容形态)"
             );
         }
-        // M49：pg_dump 缺失 warn 只对跑备份循环的角色有意义（api 不跑，
+        // pg_dump 缺失 warn 只对跑备份循环的角色有意义（api 不跑，
         // 不该见此 warn）
         if role.runs_schedulers() && !pg_dump_available() {
             tracing::warn!(
@@ -295,10 +295,10 @@ pub(crate) fn storage_capability_line(kind: StorageKind) -> String {
     )
 }
 
-/// M20 单写者守卫日志行（内容单测锁定）：PG 分支在 open_lingtai 成功
+/// 单写者守卫日志行（内容单测锁定）：PG 分支在 open_lingtai 成功
 /// （= 守卫 advisory lock 已取得）后打一行——key 直接消费 core 常量
 /// [`lingtai_store::pg::SERVE_GUARD_ADVISORY_KEY`]，与锁实现同源不漂移。
-/// M49（spec §2）：附 role——持锁角色 = 调度器持有者（worker/all 可辨）。
+/// 附 role——持锁角色 = 调度器持有者（worker/all 可辨）。
 pub(crate) fn guard_lock_line(role: ServerRole) -> String {
     format!(
         "advisory lock acquired (key {:#x}, role={})",
@@ -317,38 +317,38 @@ fn pg_dump_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// 查询改写 chat 调用超时（M17）：改写在交互检索关键路径上，缺省 60s
+/// 查询改写 chat 调用超时：改写在交互检索关键路径上，缺省 60s
 /// （LLM 长响应的 dream 口径）不可接受——超时即 warn 回落原查询，检索
 /// 不因改写慢而拖住。
 const QUERY_REWRITE_TIMEOUT_SECS: u64 = 10;
 
-/// serve 侧 MCP/REST 缺省 scope（M41，Task 2）：`personal:<[dream]
+/// serve 侧 MCP/REST 缺省 scope（Task 2）：`personal:<[dream]
 /// default_user>`——`run()` 组装 `AppState` 时消费（直连 `/mcp` 的
 /// `MemServer.default_scope`；REST `/api/memories` 及 upsert-by-source 的
 /// scope 回填同源取 `st.mcp.default_scope`），与 encode 落点
-/// `scope_of_owner(owner, default_user)` 对齐（R-M18-4 owner 链——改前
-/// 硬编码 "personal:default" 即 M31 台账递延的同类错位）。缺省
+/// `scope_of_owner(owner, default_user)` 对齐（owner 链——改前
+/// 硬编码 "personal:default" 即台账递延的同类错位）。缺省
 /// "default" → personal:default（现状零漂移）。
 pub(crate) fn dream_default_scope(cfg: &ServeConfig) -> String {
     format!("personal:{}", cfg.dream.default_user)
 }
 
-/// serve 侧 direct 面操作者身份（M41，Task 3）：`[dream] default_user`——
+/// serve 侧 direct 面操作者身份（Task 3）：`[dream] default_user`——
 /// `run()` 组装 `AppState` 时注入 `DirectBackend.owner`（直连 `/mcp` 的
 /// session_capture transcript owner 位；actor 位不动恒 "agent"）。与
 /// [`dream_default_scope`] **同键同源**（单真相：缺省写点
 /// `personal:<default_user>` 与 transcript 采集 owner `<default_user>` 必属
 /// 同一操作者——配置声明式 trusted-operator，单用户便利不破）；缺省
-/// "default" 现状零漂移（M18 起该面无身份传播恒 "default"，跨租户对称性
+/// "default" 现状零漂移（该面无身份传播恒 "default"，跨租户对称性
 /// 递延到本任务收口）。
 pub(crate) fn dream_owner(cfg: &ServeConfig) -> String {
     cfg.dream.default_user.clone()
 }
 
-/// 查询改写接线（M17，`[search] query_rewrite` + `[llm.chat]` 双重闸，
+/// 查询改写接线（`[search] query_rewrite` + `[llm.chat]` 双重闸，
 /// 由 [`run`] 在 `set_rrf_k` 之后调用；独立成函数以便矩阵测试）：开关
 /// 开且 chat 在场才注入 [`Lingtai::set_query_rewriter`]；chat 缺失单次
-/// warn（配置意图未满足，R-M17-3 降级铁则不报错不阻断），chat 在场但
+/// warn（配置意图未满足——降级铁则不报错不阻断），chat 在场但
 /// 构造失败同款单次 warn。缺省 false = 零注入零漂移。client 超时收紧
 /// 到 [`QUERY_REWRITE_TIMEOUT_SECS`]（构造失败含超时 client 建立失败，
 /// 同款单次 warn）。

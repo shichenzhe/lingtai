@@ -19,7 +19,7 @@ async fn direct_backend_crud() {
     let m = b
         .add(MemoryAddRequest {
             type_: "procedural".into(),
-            body: "发布前跑 lingtai export 校验".into(),
+            body: "发布前跑 lingtai memory export 校验".into(),
             title: None,
             scope: Some("personal:hjx".into()),
             tags: vec![],
@@ -34,7 +34,7 @@ async fn direct_backend_crud() {
     let found = b.search("export 校验", None, None).await.unwrap().hits;
     assert!(found.iter().any(|x| x.id == m.id));
     let got = b.get(&m.id).await.unwrap().unwrap();
-    assert_eq!(got.body, "发布前跑 lingtai export 校验");
+    assert_eq!(got.body, "发布前跑 lingtai memory export 校验");
 }
 
 #[tokio::test]
@@ -3128,7 +3128,7 @@ async fn skill_list_and_read_wire_projection() {
             type_: MemoryType::Procedural,
             scope: "personal:default".into(),
             title: Some("发布流程".into()),
-            body: "发布前跑 lingtai export 校验，通过后打 tag 并发版公告".into(),
+            body: "发布前跑 lingtai memory export 校验，通过后打 tag 并发版公告".into(),
             confidence: 0.9,
             status: MemoryStatus::Active,
             tags: vec![],
@@ -3673,7 +3673,7 @@ async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     // memory.ack 事件恰一条（无身份 wire 面 → actor 缺省 "agent"）
     let acks = lt
         .store
-        .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_ACK, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
@@ -3686,7 +3686,7 @@ async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     assert_eq!(v["acked"], 0, "重复 ack 幂等 0: {v}");
     let acks = lt
         .store
-        .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_ACK, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "no-op 不再落 memory.ack 事件");

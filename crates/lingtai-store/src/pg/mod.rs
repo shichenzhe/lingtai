@@ -518,9 +518,10 @@ impl PgStore {
     /// 测试数据——不清会跨用例残留，list_entity_aliases 的全量升序与
     /// 幂等不重复行断言会被污染）。conflicts 入列（矛盾对行同属
     /// 测试数据——本批建表面先行入列，T3 落表后队列断言同理需要）。
-    /// 测试夹具专用（清空全部业务表）——pub 非测试门是重构期跨 crate
-    /// 测试复用所需（lingtai-memory 侧门面用例的 PG 夹具）；生产禁用。
-    /// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+    /// 测试夹具专用（清空全部业务表）——可见性经 `test-util` feature
+    /// 门控（本 crate cfg(test) 与跨 crate dev-dep 测试两形态可编译；
+    /// release 构建恒关）。生产禁用。
+    #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub async fn truncate_for_test(&self) -> anyhow::Result<()> {
         sqlx::query(
@@ -731,9 +732,9 @@ pub static PG_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// PG 测试串行锁（单测试库实例）：触达同一 PG 实例的全部测试
 /// （dual_tests / lingtai-graph 与 memory 门面用例）先取锁再 TRUNCATE，
-/// 杜绝并行互踩。编译面为 pub 且不挂 cfg(test) 是重构期跨 crate 测试
-/// 复用所需（lingtai-graph 与门面用例取用；生产代码不得调用）。
-/// 生产禁用——跨 crate cfg(test) 可见性所需的过渡面（批 12+ 收敛）。
+/// 杜绝并行互踩。可见性经 `test-util` feature 门控（本 crate cfg(test)
+/// 与跨 crate dev-dep 测试两形态可编译；release 构建恒关）。生产禁用。
+#[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn tests_pg_guard() -> &'static tokio::sync::Mutex<()> {
     &PG_GUARD

@@ -330,7 +330,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 3.1 标准与入口
 
-全量标准：**1907 个测试通过 / 65 suites**（校准于 2026-12-01，M95；M91 定 1892——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**1944 个测试通过 / 82 suites**（校准于 2026-12-05，批 14 收口含 §3.6 测试精简与 truncate_chars 值锁；M95 定 1913——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
@@ -395,6 +395,14 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **O-3 值向分歧记档**：spec §2.2 期望 skills 列表面 `ttlMs` 长 + `cacheScope: "public"`（工具列表静态可缓存）；实测 rmcp 框架自动填最保守值 `ttlMs: 0` / `cacheScope: "private"`（`fill_missing_cache_hints`，handler/server.rs:320；`DiscoverResult::from_server_info` 同式）。协议合规无缺（2026-07-28 只要求键在场）；缓存优化静默降级——显式 `with_ttl_ms` 调优留 M95+ 后续增量（ListSkillsResult 构造器已备 with_ttl_ms）。
 - **Claude Code 实连**（手工步骤，不入自动断言）：`lingtai install` 配置 → 新会话 → skills 面出现 `lingtai:lingtai-<id>` 逐个审批（per-version 锁）→ skills 触发行为。留待下一次真会话人工验证（wire 面本身已由 mcp_stateless 族的 skills/订阅臂锁定）。
 - **终审修复波**（R-M95-F-1/-2/-3，单提交）：`GET /api/events` 限四 kind + payload 白名单投影（终审 R-M95-F-1；跨租户泄露面收敛——feedback `query` 与管道元数据不出路由，`next` 恒原始批批末、游标推进覆盖全事件）；MCP listen 闭合身份链（R-M95-F-2——订阅者供给面可见性门 + accepted 空短路 + 提取面限四 kind，`listen_supplies_visible_events_only` 臂锁定）；spec §3.5 限额钳制用例补齐（R-M95-F-3——三臂：101 播种钳最新 100 / 超限 SKILL.md 跳过 / 空供给面）。
+
+### 3.6 批 14 测试精简记档（2026-12-05）
+
+**判据硬门（裁定 D3：判据优先于数字）**：每个合并/删除动作在 SDD 账本留断言映射行——合并 N→1 参数化时旧 N 的断言族并集逐条存活于新表驱动行；llvm-cov 六域抽核覆盖率不降。**预估修正**：spec 预估降幅 −15~25%，实测收口 **−0.7%**（1930→1917 workspace 口径，test-all 82 段 1942 含 examples 25）——真值终态三重证：全仓字面重复测试体 0 组（剥注释/归一空白后哈希 0 碰撞）+ 七族断言并集逐行迁移映射 + llvm-cov 六域不降（五域逐位恒等、store +2.14pp 反升）。机械证据定天花板：先批（dual_tests 140 上提等）已清同行为重复，77 个 flag-parse 测中同形可参数化族实为 20——其余为互异行为测，「为凑数并行为测」违判据条款，如实记缺口。
+
+- **七族表驱动化**（−13）：eval 侧 F1-F6 六族 17→5（loader 拒绝面/serve_toml 形态/套件纯函数/dataset_format/warmup 守卫/qa_context_date 回溯三态）+ store F7 版本拒绝门 2→1（断言并集逐行迁移，含「重复打开仍拒绝」并集补强）。
+- **结构面（计数零增删）**：eval/tests.rs 4678→tests/ 八文件按关注点拆分；sqlite/tests.rs 5355 展平+按域拆 12 文件+backend/tests.rs 去壳（行多重集护栏零内容行丢失）；C③ 夹具同源（store test_support 单点 cfg(any(test, feature="test-util")) 门，pg_facade 删本地同源副本 142 行）。
+- **记档回退**：mcp direct/rest 两层非参数化射程（进程内语义 vs 传输映射，断言集不重合）；E④ 桥桩宏形态污染 crate 根命名空间，观察项回退维持。
 
 ## 4. 验收脚本体系
 

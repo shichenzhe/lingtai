@@ -85,7 +85,7 @@ impl TokenStream for JiebaTokenStream {
 // ---- 检索接口类型 ----
 
 // SearchHit/HitExplain/MemFilter 定义在 lingtai-store::backend（StoreBackend
-// 契约签名依赖）；此处 re-export 保检索面路径（core shim 经此转发）。
+// 契约签名依赖）；此处 re-export 保检索面路径。
 pub use lingtai_store::backend::{HitExplain, MemFilter, SearchHit};
 
 /// tantivy 全文索引器（BM25 + jieba 中文分词）。
@@ -239,7 +239,7 @@ impl Indexer {
     /// 走与 [`Self::search`] 完全相同的代码路径（strict-first），命中集
     /// 逐字节一致（直通锁测试锚）；只有本来就会 Err 的查询改变行为
     /// （Err → Ok 空/部分命中，清洗后整体为空 → 低召回可接受）。
-    /// 消费面：core 门面 `Lingtai::bm25_search`（dream merge 退化路 /
+    /// 消费面：`Lingtai::bm25_search`（lingtai-memory 门面；dream merge 退化路 /
     /// upgrade 主路的 body 原文相似检索）——REST 检索面继续走严格
     /// [`Self::search`]（用户键入查询的 400 契约不动）。
     pub fn search_lenient(&self, q: &str, f: &MemFilter, limit: usize) -> Result<Vec<SearchHit>> {
@@ -299,7 +299,7 @@ impl Indexer {
                     query = %q,
                     strict_error = %e,
                     salvaged_errors = errs.len(),
-                    "bm25 query salvaged (M45 DSL cure)"
+                    "bm25 query salvaged (lenient DSL cure)"
                 );
                 salvaged
             }
@@ -398,7 +398,7 @@ impl Indexer {
         }
     }
 
-    /// 查询预分词 helper（spec §12.12-4，暴露给 core 门面消费）：
+    /// 查询预分词 helper（spec §12.12-4，暴露给门面消费）：
     /// `jieba.cut(text, true)` + 空白 token
     /// 过滤——与索引侧 `JiebaTokenStream` 同一实例（共享 Arc）同一函数
     /// 体逻辑。pg_search 通道的 `|||` 查询数组由此构造：与 tantivy 通道

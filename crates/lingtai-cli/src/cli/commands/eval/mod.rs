@@ -84,7 +84,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         qa_transcript_ctx_budget,
         sow,
     } = args;
-    // M38 R-M38-2 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
+    // 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
     // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/
     // 读 env；文案与 --embedding-* 成对校验同族）
     if qa_per_query && !qa_judge {
@@ -94,14 +94,14 @@ pub fn execute(args: EvalArgs) -> Result<()> {
     if qa_context_top.is_some() && !qa_judge {
         bail!("--qa-context-top 需要 --qa-judge（只动 QA 生成上下文窗口）");
     }
-    // --qa-transcript-ctx-budget 同族依赖声明（M91 AML 契约对照臂）
+    // --qa-transcript-ctx-budget 同族依赖声明（AML 契约对照臂）
     if qa_transcript_ctx_budget.is_some() && !qa_judge {
         bail!("--qa-transcript-ctx-budget 需要 --qa-judge（只动 QA 生成上下文预算）");
     }
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
-    // 都不给 → suite 缺省 synth-zh-100，与 M11 行为零漂移。报告溯源：
+    // 都不给 → suite 缺省 synth-zh-100，行为零漂移。报告溯源：
     // synth → suite 名 + seed；外部 → dataset.source = 路径、suite 置
-    // "external"、seed 置 0（见 ReportOrigin）。M58 --dataset-format：
+    // "external"、seed 置 0（见 ReportOrigin）。--dataset-format：
     // 装载走 [`load_external_dataset`] 分派（auto 探测 / 显式直载），
     // 格式串随 origin 进报告 dataset.format
     let (dataset, origin) = match &dataset_file {
@@ -132,7 +132,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         _ => bail!("--embedding-url 与 --embedding-model 必须成对给出（或都不给 = 纯 BM25 态）"),
     };
     let ks = normalize_ks(ks)?;
-    // QA-judge 接线（M29 --qa-judge）：answer 前置守卫先于 chat 配置
+    // QA-judge 接线（--qa-judge）：answer 前置守卫先于 chat 配置
     // （数据面问题先报——有效 answer 为 0 的报错不被 env 缺失的报错
     // 遮蔽）；chat 配置与 serve 同源（LINGTAI_EVAL_EXTRA_TOML 的
     // [llm.chat] 段，见 [`qa_chat_cfg`]）——在起 serve 前构造，
@@ -153,19 +153,17 @@ pub fn execute(args: EvalArgs) -> Result<()> {
                 .and_then(|c| c.with_timeout_secs(300))
                 .context("构造 QA-judge chat 客户端（宽上下文 300s 超时）失败")?
         } else {
-            // M92 顺偿 main 3f44c95 带入的 fmt 债（不修则本分支 fmt 门红；
-            // M91 在飞线同文件，合并时此 hunk 小冲突手工并）
             lingtai_llm::ChatClient::new(&cfg).context("构造 QA-judge chat 客户端失败")?
         };
         Some(QaChat {
             client,
             judge_model: cfg.model,
-            // M33 --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
+            // --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
             context_date: qa_context_date,
-            // M36 --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
+            // --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
             bootstrap_context: qa_bootstrap_context,
-            // M38 --qa-per-query：同族随 QA 链携带（qa 关路径到不了——
-            // R-M38-2 依赖校验已拦；构造门按它置 per_query Some/None）
+            // --qa-per-query：同族随 QA 链携带（qa 关路径到不了——
+            // 依赖校验已拦；构造门按它置 per_query Some/None）
             per_query: qa_per_query,
             // --qa-context-top：缺省 QA_CONTEXT_TOP（零漂移），对照臂覆盖
             context_top: qa_context_top.unwrap_or(QA_CONTEXT_TOP),
@@ -173,7 +171,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
             // 对照臂（AML 契约）覆盖
             transcript_ctx_budget: qa_transcript_ctx_budget
                 .unwrap_or(QA_TRANSCRIPT_CTX_BUDGET_TOKENS),
-            // M91 T8d（R-M91-17）：QA 上下文段全文渲染模式——同一份
+            // QA 上下文段全文渲染模式——同一份
             // EXTRA_TOML 的 [search] transcript_render（serve 侧同串
             // 同键），full/plain 与被测 serve 逐字一致
             transcript_render: eval_extra_transcript_render(&extra),
@@ -182,7 +180,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         None
     };
     let rt = tokio::runtime::Runtime::new()?;
-    // M91 T8（R-M91-11）：pipeline 臂打分轨自动选择——EXTRA_TOML 的
+    // pipeline 臂打分轨自动选择——EXTRA_TOML 的
     // `[search] transcript_enabled`（serve 侧同字符串同键控制通道）eval
     // 侧解析：true = 段打分（T/H 臂），false/缺席 = 蒸馏 hits 指针回溯
     // （D 臂）。memory 臂不消费（eval_body_sow 侧按 sow 分支守卫）。
@@ -211,7 +209,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
     Ok(())
 }
 
-/// 报告的数据集来源回填（M19 正式化）：synth → suite 名 + seed（既有
+/// 报告的数据集来源回填：synth → suite 名 + seed（既有
 /// 语义零漂移）；外部文件 → `dataset.source` = 文件路径，`suite` 置
 /// "external"（回归 synth 语义——suite 是 synth 套件名，外部数据集
 /// 不是套件）、`seed` 置 0（外部文件逐字节确定，不适用 seed）。
@@ -221,7 +219,7 @@ enum ReportOrigin {
         suite: String,
         seed: u64,
     },
-    /// format（M58 `--dataset-format` / auto 探测产物）：装载格式串 →
+    /// format（`--dataset-format` / auto 探测产物）：装载格式串 →
     /// 报告 `dataset.format` 溯源键；Option 仅为测试直调路径留缺省面
     /// （None → 键不出现，与既有断言零漂移）。
     External {
@@ -230,7 +228,7 @@ enum ReportOrigin {
     },
 }
 
-/// scope-prefix 探针判定（M19 拆信号）：断言语义收敛为「有命中时无
+/// scope-prefix 探针判定（拆信号）：断言语义收敛为「有命中时无
 /// 越界」（命中全部落 team 子树）；synth 路径（`require_nonempty`——
 /// 有 lexical 子集，语料四槽轮转保证 team 槽有成员）另断非空。空命中
 /// 在外部路径 ≠ 越界泄漏，降为信息位（返回 `(ok, probe_hits)`，
@@ -255,7 +253,7 @@ fn scope_prefix_state(ok: bool, probe_hits: usize) -> &'static str {
     }
 }
 
-/// stderr 的 skip 汇总行（R-M19-6）：`skipped N queries (HTTP 400,
+/// stderr 的 skip 汇总行：`skipped N queries (HTTP 400,
 /// syntax-class; e.g. "…")`——首条示例按 char 截断（多字节问句不 panic；
 /// stdout 是数据通道，汇总行只走 stderr）。
 fn skip_summary_line(count: usize, first_example: &str) -> String {
@@ -274,18 +272,18 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// 异质化 → warmup 收敛等待（--warmup-secs）→ 逐查询打分 → 指标 +
 /// 顺带断言。`source` = dataset.source（synth | 外部文件路径）。
 ///
-/// M28 `--data-dir`：给出且含可解析 seed-map 时复用预热库——**跳过播种
+/// `--data-dir`：给出且含可解析 seed-map 时复用预热库——**跳过播种
 /// /adopt/异质化三段**（时间戳与 confidence 是 recency/confidence A/B 的
 /// 旋钮面，复用库上重放会漂移；ids 读自 seed-map）；首跑播种后写
-/// seed-map。M28 `--warmup-secs > 0`：播种/复用完成后、首查询前轮询
+/// seed-map。`--warmup-secs > 0`：播种/复用完成后、首查询前轮询
 /// /api/graph 边集至收敛或上限（见 [`warmup_converge`]）。
 ///
-/// M29 `qa`（`--qa-judge`）：QA-judge 链的 chat 上下文；Some 时先过
+/// `qa`（`--qa-judge`）：QA-judge 链的 chat 上下文；Some 时先过
 /// [`ensure_qa_answers`] 前置守卫（**有效 answer 为 0** 不跑评测——
 /// 零播种零检索），再在既有逐查询循环内串行追加 生成→judge 两步
 /// （缺 answer 查询按查询跳过，见循环内注释）。
 ///
-/// M91 T7 起 eval 本体在 [`eval_body_sow`]（播种形态参数化）；本口是
+/// eval 本体在 [`eval_body_sow`]（播种形态参数化）；本口是
 /// `SowMode::Memory` 的薄包装——既有调用面（测试/直调）签名与行为零
 /// 漂移（缺省 `--sow memory` 的现行路径）。生产链走 `eval_body_sow`
 ///（run_eval_with_bin 携真实 sow），非测试构建无调用面故豁免 dead_code。
@@ -321,10 +319,10 @@ async fn eval_body(
     .await
 }
 
-/// [`eval_body`] 的播种形态参数化形态（M91 T7）：`sow = Pipeline` 时
-/// 播种/打分/QA 三面换轨（见函数体内 M91 注释）；`Memory` 与既有行为
+/// [`eval_body`] 的播种形态参数化形态：`sow = Pipeline` 时
+/// 播种/打分/QA 三面换轨（见函数体内注释）；`Memory` 与既有行为
 /// 逐字节一致（既有测试/直调路径走 [`eval_body`] 薄包装，零漂移由
-/// 构造保证）。`transcript_channel_on`（M91 T8，R-M91-11）= EXTRA_TOML
+/// 构造保证）。`transcript_channel_on` = EXTRA_TOML
 /// `[search] transcript_enabled` 的 eval 侧视图（[`execute`] 解析注入，
 /// [`eval_extra_transcript_channel`]）：pipeline 臂打分轨自动选择——
 /// true = 段打分（T/H 臂）、false = 蒸馏 hits 指针回溯（D 臂）；memory
@@ -344,7 +342,7 @@ async fn eval_body_sow(
     sow: SowMode,
     transcript_channel_on: bool,
 ) -> Result<EvalReport> {
-    // QA-judge 前置守卫（M29）：有效 answer 为 0 才拒（不进管线——
+    // QA-judge 前置守卫：有效 answer 为 0 才拒（不进管线——
     // execute 层同款早失败，此处兜底测试/直调路径）；部分缺失放行，
     // 缺 answer 查询在循环内按查询跳过 QA 链
     if qa.is_some() {
@@ -357,7 +355,7 @@ async fn eval_body_sow(
     // = 每臂独立 database（CREATE DATABASE lingtai_eval_arm1/arm2 …），
     // 与 sqlite 的 cp -r 副本铁律同语义（recency 回写互污）。stats
     // 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
-    // M91 T7：pipeline 臂的污染面是 transcripts（段直写不打 memory 行）
+    // pipeline 臂的污染面是 transcripts（段直写不打 memory 行）
     // ——memory 面读数恒 0 会让守卫静默空转，段计数一并门。
     if pg_dsn.is_some() {
         if let Some(n) = memory_count(backend).await {
@@ -381,12 +379,12 @@ async fn eval_body_sow(
             }
         }
     }
-    // 播种分派（M91 T7 --sow）：pipeline = 管线化播种（切段 → POST
+    // 播种分派（--sow）：pipeline = 管线化播种（切段 → POST
     // /api/transcripts 段直写，[`pipeline_seed`]）——段播种无 pending
     // 语义，`--adopt`（memory 的访问历史注入）与 seed-map 复用面
     // （memory 播种专属：ids 指纹 + confidence/recency 旋钮）一并跳过，
     // 给出显式提示而非静默忽略；memory = 既有播种/复用分派零改动
-    //（M28 --data-dir。播种（scope 四槽轮转；add 内联嵌入——embedding
+    //（--data-dir。播种（scope 四槽轮转；add 内联嵌入——embedding
     // 态下向量即时就位；外部数据集的 title/tags 透传，type 恒按数据集，
     // 走既有 NewMemory 校验）并发化（窗口 [`seeding::EVAL_CONCURRENCY`]），ids
     // 按请求序归位）。
@@ -412,7 +410,7 @@ async fn eval_body_sow(
         SowMode::Memory => {
             ids = match data_dir.and_then(load_seed_map) {
                 Some(map) => {
-                    // 指纹防错位（M28 T2 修复）：map.memories 是建库数据集的语料数
+                    // 指纹防错位：map.memories 是建库数据集的语料数
                     // 指纹——与当前数据集不符 = 换过 --suite/--seed/--dataset-file 而
                     // 目录没换，重播会叠加语料、沿用会错位打分，都拒
                     if map.memories != dataset.memories.len() {
@@ -424,7 +422,7 @@ async fn eval_body_sow(
                             dataset.memories.len()
                         );
                     }
-                    // 库实况校验（M28 T2 评审 I-2）：map 在而库不在/变小 = 删库留
+                    // 库实况校验：map 在而库不在/变小 = 删库留
                     // map 或库损坏——复用会拿空库打全零报告，拒（stats 不可读时
                     // 跳过，与空库守卫同款尽力而为）
                     if let Some(n) = memory_count(backend).await {
@@ -443,7 +441,7 @@ async fn eval_body_sow(
                             .unwrap_or_default(),
                         map.ids.len()
                     );
-                    // adopt 注入只在播种路有意义（M28 T2 评审 M-1）：复用库的时间戳
+                    // adopt 注入只在播种路有意义：复用库的时间戳
                     // 是 A/B 旋钮面，重放即污染——给出显式提示而非静默忽略
                     if adopt > 0 {
                         eprintln!("{}", adopt_skip_note(adopt));
@@ -451,7 +449,7 @@ async fn eval_body_sow(
                     map.ids
                 }
                 None => {
-                    // 空库守卫（M28 T2 修复）：--data-dir 复用判定未命中而库非空 =
+                    // 空库守卫：--data-dir 复用判定未命中而库非空 =
                     // 首跑崩溃残留（seed-map 末写）或 map 格式不符——重播会叠加语料，
                     // 拒并给重建指引。仅 --data-dir 路径（缺省临时库恒新，零漂移）；
                     // stats 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
@@ -467,7 +465,7 @@ async fn eval_body_sow(
                     }
                     let ids = seed_store(backend, dataset).await?;
 
-                    // 采纳注入（M17 --adopt N）：种子完成之后、第一条评测查询之前——对每
+                    // 采纳注入（--adopt N）：种子完成之后、第一条评测查询之前——对每
                     // 查询 gold 集前 N 条发 GET 触服务端 last_accessed_at（get 底账语义），
                     // 给 gold 注入人工行为历史，使 LINGTAI_EVAL_EXTRA_TOML 注入的
                     // `[search]` recency 旋钮首次可在有访问记录的数据上 A/B。失败仅跳过
@@ -488,7 +486,7 @@ async fn eval_body_sow(
                     // ——全同置信 + 零 recency 下加权因子是数学 no-op，`[search]` 开/关
                     // 的 A/B 读不出差异。按槽位确定性打散：confidence 0.4..0.9（PATCH），
                     // 每第 3 条触发一次读取（get 刷 last_accessed_at = recency 信号）。
-                    // M28 并发化（每条内部保持 PATCH → GET 顺序）。
+                    // 并发化（每条内部保持 PATCH → GET 顺序）。
                     heterogenize_corpus(backend, &ids).await?;
 
                     if let Some(dir) = data_dir {
@@ -501,8 +499,8 @@ async fn eval_body_sow(
         }
     };
 
-    // warmup 收敛等待（M28 --warmup-secs）：复用/播种两路径之后、首查询前。
-    // M91 T7：pipeline 臂换 encode 收敛（dream.encode 段扫描数两间隔持平
+    // warmup 收敛等待（--warmup-secs）：复用/播种两路径之后、首查询前。
+    // pipeline 臂换 encode 收敛（dream.encode 段扫描数两间隔持平
     //——D/H 臂 encode 蒸馏的等待面；memory 臂沿边集收敛零改动）
     if warmup_secs > 0 {
         match sow {
@@ -517,16 +515,16 @@ async fn eval_body_sow(
     // 逐查询打分（limit = max k；返回序即排名）。单查询 HTTP 400（tantivy
     // QueryParser 把自然问句里的 `10:30` 按 `字段:值` 解析等**查询语法类**
     // 失败，serve 端 400——见 error_response 的 is_query_syntax_error 分派）
-    // 降级为 skip+计数（R-M19-6 终审裁定）——与转换器「不造假」哲学同构：
+    // 降级为 skip+计数——与转换器「不造假」哲学同构：
     // 不虚构零分读数、也不整体中止无报告；跳过项记 `dataset.skipped_queries`
     // + stderr 一行汇总（首条示例），不进 recall/MRR 分母。降级面最小：
     // **仅 400 一类**——连接错 / 5xx 等其余失败仍硬中断（eval 自起
     // serve，5xx = 自身缺陷，静默吞掉反而掩盖回归）。
     let max_k = *ks.last().unwrap();
-    // QA 上下文口径提示（M29 review Minor①）：--k 最大值 < QA_CONTEXT_TOP
+    // QA 上下文口径提示：--k 最大值 < QA_CONTEXT_TOP
     // 时生成上下文只剩 max_k 条命中——缩水不静默（沿用 adopt_skip_note 的
     // note: 英文一行 stderr 先例；格式经 qa_context_narrowed_note 供测试
-    // 锁）。M36 T2 fix（评审 Low-2）：--qa-bootstrap-context 开时不出——
+    // 锁）。--qa-bootstrap-context 开时不出——
     // 合并窗口口径本就变了（前置路可补足 top-5，「只剩 max_k 条」不再
     // 成立）；门条件只收窄触发面，旗标关路径零漂移
     if qa.is_some_and(|c| !c.bootstrap_context) && max_k < QA_CONTEXT_TOP {
@@ -534,42 +532,42 @@ async fn eval_body_sow(
     }
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
     let mut skipped_idx: Vec<usize> = Vec::new();
-    // QA-judge 累计器（M29）：qa=None 时全零不动（零漂移）；qa_no_answer
+    // QA-judge 累计器：qa=None 时全零不动（零漂移）；qa_no_answer
     // = 缺 answer 查询数（T1 fix：skip 计数，不进 QA 分母）
     let mut qa_sum = 0.0f64;
     let mut qa_n = 0usize;
     let mut qa_fail = 0u32;
     let mut qa_no_answer = 0usize;
-    // M91 T8e：QA 生成空 content 重试后仍空的跳过计数（该问不进 QA
+    // QA 生成空 content 重试后仍空的跳过计数（该问不进 QA
     // 分母——报告 n 相应减一；stderr 汇总行在循环后；fail-fast 崩整
     // 评测的跑数阻断修复）
     let mut qa_gen_empty = 0usize;
-    // M58：answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
+    // answerer 生成的 usage 逐题累计（complete_with_usage；judge 沿
     // complete 不计量）——qa=None 时零累计不动（零漂移）
     let mut qa_prompt_tokens = 0u64;
     let mut qa_completion_tokens = 0u64;
-    // M33（R-M33-5）：per-subset QA 分桶累计器（(sum, n)）——随 qa 恒出
+    // per-subset QA 分桶累计器（(sum, n)）——随 qa 恒出
     //（--qa-judge 开即 Some：分层是报告面 additive 键，base/rerank 臂无
     // 日期前缀也拿得到 cat2 对照；日期前缀才归 --qa-context-date 控）
     let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> = qa.map(|_| BTreeMap::new());
-    // M37（R-M37-3）：逐查询 QA 分数收集（与 by_subset 聚合同点——QA
+    // 逐查询 QA 分数收集（与 by_subset 聚合同点——QA
     // 循环内逐查询 push；qa=None 时零 push，不进报告）
     let mut qa_per_query: Vec<PerQueryScore> = Vec::new();
-    // M35 Task 1：qa-context-date 的回溯缓存（(owner, 指针) → at 日期面）
+    // qa-context-date 的回溯缓存（(owner, 指针) → at 日期面）
     // 与无事件日期命中计数（旗标关恒 0 = 零回溯零输出，零漂移）
     let mut qa_date_cache: HashMap<(String, String), Option<String>> = HashMap::new();
     let mut qa_date_missing = 0usize;
-    // M91 T7：transcript 通道命中累计（pipeline 臂的通道可观测信号——
+    // transcript 通道命中累计（pipeline 臂的通道可观测信号——
     // 冒烟/消融跑数「通道非空」读数面，循环后 stderr 汇总行；memory 臂
     // 恒 0 不出，零漂移）
     let mut pipeline_hits = 0usize;
-    // M91 T8（R-M91-11）：D 臂指针回溯计数（resolved = 指针解析且段在
+    // D 臂指针回溯计数（resolved = 指针解析且段在
     // covers；total = hits 总数）——循环后 stderr 汇总 + 报告溯源块；
     // 段打分轨（通道开）恒 0/0
     let mut pointer_resolved = 0usize;
     let mut pointer_total = 0usize;
     for (i, c) in dataset.cases.iter().enumerate() {
-        // M91 T7：pipeline 臂取数换 `/api/search` 完整响应（hits +
+        // pipeline 臂取数换 `/api/search` 完整响应（hits +
         // additive transcript_hits 两键一并；ranked = transcript_hits 段
         // session_id）；memory 臂沿 [`search_with_limit_graded`]（丢弃
         // transcript_hits——serve 端即使经 EXTRA_TOML 开了通道也不进
@@ -613,7 +611,7 @@ async fn eval_body_sow(
             }
         };
         pipeline_hits += transcript_hits.len();
-        // QA-judge 链（M29 --qa-judge）：嵌在逐查询循环内**串行**执行
+        // QA-judge 链（--qa-judge）：嵌在逐查询循环内**串行**执行
         // （与打分循环同序——recency 回写时序不受 QA 流量扰动）。两类
         // 查询不进 QA 分母：①HTTP 400 skip（上方 continue）；②缺 answer
         //（数据本性，T1 fix——跳过 QA 链但检索打分照常，循环后计数行）。
@@ -622,7 +620,7 @@ async fn eval_body_sow(
         // 读数）。
         if let Some(chat) = qa {
             if let Some(gold) = qa_answer_of(c) {
-                // M36 --qa-bootstrap-context（A3-1 消费层分层模拟）：开时
+                // --qa-bootstrap-context（A3-1 消费层分层模拟）：开时
                 // 主检索后追加两路 type 过滤检索（user/semantic 各 top-3），
                 // 按 id 去重后前置于主路命中——QA 上下文与日期回溯窗都吃
                 // 合并后窗口（内部 take(QA_CONTEXT_TOP) 取前 5：前置路
@@ -638,7 +636,7 @@ async fn eval_body_sow(
                     None
                 };
                 let window: &[MemoryDto] = merged.as_deref().unwrap_or(&hits);
-                // M35 Task 1：日期源事件时间化——context_date 开时逐命中
+                // 日期源事件时间化——context_date 开时逐命中
                 // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
                 // 循环后；旗标关零回溯调用零漂移）
                 let dates = if chat.context_date {
@@ -649,9 +647,9 @@ async fn eval_body_sow(
                 } else {
                     Vec::new()
                 };
-                // M91 T7：QA 上下文在 hits 窗后并入 transcript 块（原文
-                // 证据层与提炼层并列，R-M91-2 消费面形态）。**T8d
-                // （R-M91-17）起 pipeline 臂正文换段全文**：按 hit 的
+                // QA 上下文在 hits 窗后并入 transcript 块（原文
+                // 证据层与提炼层并列）。**段全文渲染模式下
+                // pipeline 臂正文换段全文**：按 hit 的
                 // session_id 从 PipelineSeed::content_of join（serve
                 // snippet 的 200 字符截断不再进上下文），渲染 eval 侧
                 // 构造（render 与 serve 同 EXTRA_TOML 同 mode，逐字一致）
@@ -672,9 +670,9 @@ async fn eval_body_sow(
                     (false, true) => mem_ctx,
                     (false, false) => format!("{mem_ctx}\n---\n{tr_ctx}"),
                 };
-                // M58 answerer 计量：生成切 complete_with_usage（judge 沿
+                // 生成切 complete_with_usage（judge 沿
                 // complete——8-token 判分不进计量口径）；usage 逐题累计进
-                // 报告 qa_judge.token_usage。M91 T8e：生成经
+                // 报告 qa_judge.token_usage。生成经
                 // [`qa_generate`]（空 content 单问重试一次；重试仍空 →
                 // 该问跳过 QA 链——qa_gen_empty 计数、检索打分照常，
                 // 不炸整评测；非空 content 失败仍硬中断）
@@ -700,7 +698,7 @@ async fn eval_body_sow(
                     if !parsed {
                         qa_fail += 1;
                     }
-                    // M37 per_query（R-M37-3）：与 by_subset 同点收集——idx =
+                    // 与 by_subset 同点收集——idx =
                     // dataset.queries 下标（400-skip 在上方 continue，下标
                     // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
                     // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
@@ -710,7 +708,7 @@ async fn eval_body_sow(
                         subset: c.subset.clone(),
                         score: s,
                     });
-                    // M33 by_subset 分桶（R-M33-5：随 qa 恒出）；无 subset 查询
+                    // by_subset 分桶（随 qa 恒出）；无 subset 查询
                     //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
                     // 照常含（分层是切面，不是替代读数）
                     if let Some(buckets) = qa_by_subset.as_mut() {
@@ -733,10 +731,10 @@ async fn eval_body_sow(
                 qa_no_answer += 1;
             }
         }
-        // M91 T7 打分换轨：pipeline 臂 gold = covers 相交段集
+        // pipeline 臂 gold = covers 相交段集
         // （[`pipeline_gold_segments`] 预映——subset_metrics 公式零改动
         // 复用，spec §2.2 确定性不经 `lt:t:` 指针）；ranked 按**通道
-        // 开关自动选轨**（M91 T8，R-M91-11）：通道开（T/H 臂）=
+        // 开关自动选轨**：通道开（T/H 臂）=
         // transcript_hits 段 session_id（原文层检索读数）；通道关（D 臂）
         // = 蒸馏 hits 的 `lt:t:` 指针回溯（[`pipeline_pointer_ranked`]——
         // 蒸馏水位读数；无指针/他库段按未命中占位）。memory 臂沿 ids
@@ -782,29 +780,29 @@ async fn eval_body_sow(
             skip_summary_line(skipped_idx.len(), &dataset.cases[skipped_idx[0]].query)
         );
     }
-    // 缺 answer 的 QA skip 计数（M29 T1 fix）：检索打分照常，仅 QA 链
+    // 缺 answer 的 QA skip 计数：检索打分照常，仅 QA 链
     // 按查询跳过——stderr 一行，不静默缩分母
     if qa.is_some() && qa_no_answer > 0 {
         eprintln!("{}", qa_skip_line(qa_no_answer));
     }
-    // QA 生成空 content 跳过计数（M91 T8e）：重试一次后仍空正文的查询
+    // QA 生成空 content 跳过计数：重试一次后仍空正文的查询
     // 数——该问不进 QA 分母（报告 n 减一），不炸整评测；stderr 一行，
     // 不静默缩分母（qa_gen_empty_skip_line）
     if qa.is_some() && qa_gen_empty > 0 {
         eprintln!("{}", qa_gen_empty_skip_line(qa_gen_empty));
     }
-    // 无事件日期命中的汇总（M35 Task 1）：--qa-context-date 开时无指针 /
+    // 无事件日期命中的汇总：--qa-context-date 开时无指针 /
     // 回溯 missing / owner 反解失败的命中计数——不猜日期也不静默（旗标
     // 关恒 0 不出，零漂移）
     if qa_date_missing > 0 {
         eprintln!("{}", qa_context_date_skip_line(qa_date_missing));
     }
-    // transcript 通道命中汇总（M91 T7）：pipeline 臂的「通道非空」可观测
+    // transcript 通道命中汇总：pipeline 臂的「通道非空」可观测
     // 信号（recall 数字之外的冒烟/消融读数面）；memory 臂恒 0 不出
     if sow == SowMode::Pipeline {
         eprintln!("{}", pipeline_hits_line(pipeline_hits, dataset.cases.len()));
     }
-    // 指针回溯汇总（M91 T8，R-M91-11）：D 形态（pipeline + 通道关）的
+    // 指针回溯汇总：D 形态（pipeline + 通道关）的
     // 回溯命中/占位计数——「回溯非空 + 占位可见」不静默（段打分轨恒
     // 0/0 不出；memory 臂不属 pipeline 不出）
     if sow == SowMode::Pipeline && !transcript_channel_on {
@@ -818,12 +816,12 @@ async fn eval_body_sow(
         );
     }
 
-    // 顺带断言（R-M11-2 面）：任一词法查询 + `team:*` 前缀 → 命中全部
+    // 顺带断言：任一词法查询 + `team:*` 前缀 → 命中全部
     // 落 team 子树（synth 路径语料四槽轮转保证非空，断言含非空）；
     // 外部数据集无 lexical 子集时探针退用首条**未跳过**查询（400 语法类
     // 查询重放必再 400——不能作探针，否则误报 FAIL），只断「有命中时无
-    // 越界」——空命中是 n/a 信息而非 FAIL（M19 拆信号，probe_hits 记
-    // 命中数）。M91 T7：pipeline 臂无 memory 语料（段不打 scope），探针
+    // 越界」——空命中是 n/a 信息而非 FAIL（probe_hits 记
+    // 命中数）。pipeline 臂无 memory 语料（段不打 scope），探针
     // 无从断言 → 直呈 (true, 0)，展示层 n/a（空命中 ≠ 越界泄漏）
     let not_skipped = |i: usize| !skipped_idx.contains(&i);
     let lexical_probe = dataset
@@ -858,7 +856,7 @@ async fn eval_body_sow(
     // 向量行数（embedding 态读数有效性的旁证）
     let vectors = fetch_vectors(backend).await;
 
-    // 两子集分列 + 全量（R-M11-4：改写子集 = 混合增益的度量面；分列按
+    // 两子集分列 + 全量（改写子集 = 混合增益的度量面；分列按
     // 子集名匹配——外部数据集的自定义子集名仅计入 all）
     let to_owned = |v: Vec<&ScoredCase>| -> Vec<ScoredCase> {
         v.into_iter()
@@ -901,7 +899,7 @@ async fn eval_body_sow(
         probe_hits,
         dataset: DatasetInfo {
             source: source.to_string(),
-            // M58：格式溯源由 run 层按 ReportOrigin 回填（本层无格式上下文；
+            // 格式溯源由 run 层按 ReportOrigin 回填（本层无格式上下文；
             // suite 与直调路径保持 None → 键不出现，缺省报告零漂移）
             format: None,
             memories: dataset.memories.len(),
@@ -909,15 +907,15 @@ async fn eval_body_sow(
             subsets: subset_names(dataset),
             skipped_queries: skipped_idx.len() as u32,
         },
-        // QA-judge 读数（M29）：旗标关 → None → 键不出现；n=0（qa 开而
+        // QA-judge 读数：旗标关 → None → 键不出现；n=0（qa 开而
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
-        // by_subset（M33 R-M33-5）：随 --qa-judge 恒出（qa 开即 Some——
+        // by_subset：随 --qa-judge 恒出（qa 开即 Some——
         // 空桶 Some({}) 如实呈现，开而无 subset 查询是数据事实）。
-        // per_query（M37 R-M37-3；M38 改 opt-in）：仅 --qa-judge
+        // per_query（opt-in）：仅 --qa-judge
         // --qa-per-query 双开才 Some（收集链恒收集不动——门在构造/
         // 序列化侧，Vec 移入 Option 零拷贝）；仅 --qa-judge = None →
-        // 键不出现（报告回到 M37 前形态）。
-        // bootstrap_context（M36）：旗标开才 Some(true)——additive 溯源
+        // 键不出现。
+        // bootstrap_context：旗标开才 Some(true)——additive 溯源
         // 键，关 = 键不出现（报告逐字节零漂移）
         qa_judge: qa.map(|chat| QaJudgeMetrics {
             score: if qa_n > 0 { qa_sum / qa_n as f64 } else { 0.0 },
@@ -940,7 +938,7 @@ async fn eval_body_sow(
                     .collect()
             }),
             bootstrap_context: chat.bootstrap_context.then_some(true),
-            // M58 两 additive 键：judge_form 恒 strict_0_1（qa 开即出——
+            // 两 additive 键：judge_form 恒 strict_0_1（qa 开即出——
             // 判分形态溯源）；token_usage = answerer 生成累计（judge 判分
             // 沿 complete 不计量）
             judge_form: qa.map(|_| "strict_0_1"),
@@ -949,7 +947,7 @@ async fn eval_body_sow(
                 completion_tokens: qa_completion_tokens,
             }),
         }),
-        // pipeline（M91 T8，R-M91-11）：pipeline 臂的打分轨/段数/回溯
+        // pipeline：pipeline 臂的打分轨/段数/回溯
         // 计数溯源块——13 臂消融账本的读数防混锚（memory 臂 None →
         // 键不出现，缺省报告逐字节零漂移）
         pipeline: match sow {
@@ -963,7 +961,7 @@ async fn eval_body_sow(
                 segments: pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0),
                 pointer_resolved,
                 pointer_unresolved: pointer_total - pointer_resolved,
-                // M91 AML 契约对照臂：宽预算才出键（缺省 16_000 臂键
+                // 宽预算才出键（缺省 16_000 臂键
                 // 缺席——报告形态零漂移）
                 transcript_ctx_budget: qa
                     .map(|q| q.transcript_ctx_budget)
@@ -973,15 +971,15 @@ async fn eval_body_sow(
     })
 }
 
-// ---- M28：并发播种 / 异质化、seed-map、warmup 收敛 ----
+// ---- 并发播种 / 异质化、seed-map、warmup 收敛 ----
 
 /// 全流程：起临时 serve → 评测 → 全清（含失败路径；tempdir 随 work drop）。
 /// 数据集由调用方构造（synth [`gen_dataset`] / 外部 [`parse_dataset_file`]
-/// 二选一，M19）；`origin` 回填报告溯源（suite/seed/dataset.source，
+/// 二选一）；`origin` 回填报告溯源（suite/seed/dataset.source，
 /// 见 [`ReportOrigin`]）。serve 子进程 = 自身二进制（生产路径零漂移）；
-/// 测试注入见 [`run_eval_with_bin`]。`data_dir`（M28 --data-dir）给出时
+/// 测试注入见 [`run_eval_with_bin`]。`data_dir`（--data-dir）给出时
 /// 作为 serve 数据目录（跨臂复用预热库，跑完不删）；`warmup_secs` 见
-/// [`warmup_converge`]；`qa`（M29 --qa-judge）见 [`eval_body`]。
+/// [`warmup_converge`]；`qa`（--qa-judge）见 [`eval_body`]。
 #[allow(clippy::too_many_arguments)]
 async fn run_eval(
     dataset: &Dataset,
@@ -1014,7 +1012,7 @@ async fn run_eval(
     .await
 }
 
-/// [`run_eval`] 的二进制注入形态（M19 Task 2）：serve 子进程路径由调用方
+/// [`run_eval`] 的二进制注入形态：serve 子进程路径由调用方
 /// 给出——生产走 [`run_eval`]（current_exe）；单元测试内 current_exe 是
 /// libtest 壳非 CLI，注入真二进制以复用同一评测全流程。
 #[allow(clippy::too_many_arguments)]
@@ -1033,7 +1031,7 @@ async fn run_eval_with_bin(
     transcript_channel_on: bool,
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
-    // M28 --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
+    // --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
     // ——cfg/log 仍走临时 work 照删，仅持久库不删）；缺省 work/data 临时
     // 态随 work 全清（零漂移）。**PG 形态（--pg-dsn，2026-11-25）**：库
     // 即 DSN 所指（持久性由 PG 库天然承载），serve 数据目录用临时态——
@@ -1109,7 +1107,7 @@ async fn run_eval_with_bin(
             report.seed = 0;
         }
     }
-    // M58：dataset.format 溯源键回填（装载格式串；suite 路径 None 键不
+    // dataset.format 溯源键回填（装载格式串；suite 路径 None 键不
     // 出现）——与 suite/seed 同点的 ReportOrigin 回填面
     if let ReportOrigin::External { format, .. } = origin {
         report.dataset.format = format.clone();

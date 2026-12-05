@@ -14,9 +14,9 @@ use crate::auth::AuthContext;
 
 use super::{error_response, user_mgmt_actor};
 
-// ---- M46：交接单 REST 面（建单/列表/详情；状态机转移端点由 Task 4 接） ----
+// ---- 交接单 REST 面（建单/列表/详情） ----
 
-/// 交接单 wire 形态（M46）：`HandoffRecord` → JSON。note/docs/
+/// 交接单 wire 形态：`HandoffRecord` → JSON。note/docs/
 /// memory_snapshots/session_refs 是透传 JSON 值（store 原样往返），
 /// 静态 struct 反而失真——组装式 `serde_json::Value`（`TranscriptDto`
 /// 的组合同先例）。两个变体：
@@ -54,7 +54,7 @@ impl HandoffDto {
         })
     }
 
-    /// 详情全量（M46）：docs/memory_snapshots 原文整附。`declined`
+    /// 详情全量：docs/memory_snapshots 原文整附。`declined`
     /// additive 键由 [`handoff_detail`] 自 events 回查后注入（建单/转移
     /// 响应不附——Task 4 的响应形态自理）。
     pub(crate) fn of_record(r: &HandoffRecord) -> serde_json::Value {
@@ -64,7 +64,7 @@ impl HandoffDto {
         v
     }
 
-    /// 列表瘦身变体（M46）：docs/memory_snapshots 数组整体缺席，
+    /// 列表瘦身变体：docs/memory_snapshots 数组整体缺席，
     /// `docs_count`/`memory_count` 计数键替代。
     pub(crate) fn of_record_list(r: &HandoffRecord) -> serde_json::Value {
         let mut v = Self::base(r);
@@ -74,7 +74,7 @@ impl HandoffDto {
     }
 }
 
-/// 404（无行 / 越权同文案同码，M18 行级口径——越权 ≠ 不存在，存在性
+/// 404（无行 / 越权同文案同码，行级口径——越权 ≠ 不存在，存在性
 /// 不泄露；transcript_not_found 先例）。
 fn handoff_not_found(id: &str) -> Response {
     (
@@ -84,7 +84,7 @@ fn handoff_not_found(id: &str) -> Response {
         .into_response()
 }
 
-/// 详情 `declined` additive 键的事件 kind（M46）：Task 4 状态机端点
+/// 详情 `declined` additive 键的事件 kind：Task 4 状态机端点
 /// 拒收时落库（本 task 只读回查——事件未落 → 响应键 null）。
 pub(crate) const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
 
@@ -94,7 +94,7 @@ pub(crate) const HANDOFF_DECLINED_EVENT: &str = "handoff.declined";
 /// 事件密度是宽裕上限，首条 payload.id 命中即该单最近一次拒收）。
 const HANDOFF_DECLINED_SCAN: u32 = 200;
 
-/// 最近一条该单的拒收事件 → `{reason, at}`（M46 详情 additive 键）：
+/// 最近一条该单的拒收事件 → `{reason, at}`（详情 additive 键）：
 /// events 表按 kind 取最近 [`HANDOFF_DECLINED_SCAN`] 条
 /// （`at DESC, id ASC`），首个 `payload.id == 单 id` 的事件（各单只看
 /// 自己的；kind 不同 / payload.id 不同的事件不入）。payload 缺 reason
@@ -123,7 +123,7 @@ pub(crate) async fn handoff_declined(
         }))
 }
 
-/// POST /api/handoffs 建单入参（M46）：`from_user` **不在形态里**——
+/// POST /api/handoffs 建单入参：`from_user` **不在形态里**——
 /// 服务端强制 = 请求者（capture 的 owner 忽略先例：body 同名字段静默
 /// 忽略，客户端不可声明租户）；`from_machine`/`from_agent` 由 body
 /// 显式给（发起侧机器/代理标注是客户端自述，服务端不自动填）。四个
@@ -155,7 +155,7 @@ pub(super) struct HandoffCreateRequest {
     parent_handoff_id: Option<String>,
 }
 
-/// `POST /api/handoffs`（M46）：建交接单。身份沿 M18 身份链
+/// `POST /api/handoffs`：建交接单。身份沿 owner 身份链
 /// （token 用户名；未鉴权/无鉴权模式恒 [`DEFAULT_OWNER`]，与
 /// transcript_view 同源）；from_user 强制 = 请求者。store 写入校验
 /// （同工作位 / note 四键齐 / docs 与 session_refs 形态 / parent 在场）
@@ -201,7 +201,7 @@ pub(super) async fn handoff_create(
     }
 }
 
-/// GET /api/handoffs 查询参数（M46）。
+/// GET /api/handoffs 查询参数。
 #[derive(Deserialize)]
 pub(super) struct HandoffListQuery {
     /// `in`（收件箱，to_user=me）/ `out`（发件箱，from_user=me）/
@@ -216,7 +216,7 @@ pub(super) struct HandoffListQuery {
     status: Option<String>,
 }
 
-/// `?status=` 逗号多值解析（M46）：缺省/空值 → `pending,accepted`；
+/// `?status=` 逗号多值解析：缺省/空值 → `pending,accepted`；
 /// 空白段跳过；未知值 → [`CoreError::Invalid`]（400，四态白名单指路）。
 fn parse_handoff_statuses(spec: Option<&str>) -> Result<Vec<HandoffStatus>, CoreError> {
     let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -235,7 +235,7 @@ fn parse_handoff_statuses(spec: Option<&str>) -> Result<Vec<HandoffStatus>, Core
         .collect()
 }
 
-/// `GET /api/handoffs`（M46）：交接单列表。**己方单** = `from_user==me
+/// `GET /api/handoffs`：交接单列表。**己方单** = `from_user==me
 /// OR to_user==me`（direction 过滤方向；缺省 all）；**超管**
 /// （[`AuthContext`] 的 `is_super`——users 面先例，DB `is_admin` 进身份
 /// 时已归一）走 `list_handoffs_all` 全量（合法 direction 值不参与过滤，
@@ -291,14 +291,14 @@ pub(super) async fn handoff_list(
     }
 }
 
-/// `GET /api/handoffs/{id}`（M46）：交接单详情。**from/to/超管可读**
+/// `GET /api/handoffs/{id}`：交接单详情。**from/to/超管可读**
 /// （`from_user==me OR to_user==me OR is_super`；无鉴权信任态同超管）；
 /// 越权 404 与无行同文案同码（存在性不泄露，transcript_not_found 先例
-/// ——M18 行级口径）。响应 = 全量 DTO（[`HandoffDto::of_record`]，docs/
+/// ——行级口径）。响应 = 全量 DTO（[`HandoffDto::of_record`]，docs/
 /// memory_snapshots 原文整附）+ additive 键 `declined`：自 events 回查
 /// 最近一条 `handoff.declined` 且 payload.id==该单的事件（`{reason, at}`
 /// 或 null——见 [`handoff_declined`]）。读面损坏 JSON（历史脏行）→
-/// [`CoreError::Invalid`] → 400（R-M46-3-1 二次探）。
+/// [`CoreError::Invalid`] → 400（rusqlite 二次探）。
 pub(super) async fn handoff_detail(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -323,7 +323,7 @@ pub(super) async fn handoff_detail(
     }
 }
 
-// ---- M46 Task 4：交接单动作端点（accept/done/cancel/redirect/decline）+ 审计 ----
+// ---- 交接单动作端点（accept/done/cancel/redirect/decline）+ 审计 ----
 
 /// handoff.* 审计事件 kind（六类）：沿 user.* 事件先例——payload 只含
 /// 标识不含快照内容（note/docs/memory_snapshots 不进事件）；declined 的
@@ -369,7 +369,7 @@ fn handoff_action_store_err(id: &str, e: anyhow::Error) -> Response {
 
 /// 动作端点公共前置：身份解析（无鉴权信任态同超管——[`handoff_detail`]
 /// 同源）+ 读行 + **可见性门**（非 from/to/超管 → 404 与无行同文案，
-/// 存在性不泄露）+ actor（R-M9-5 口径：有身份 `human:<user>`，信任态
+/// 存在性不泄露）+ actor（有身份 `human:<user>`，信任态
 /// `x-lingtai-actor` 头 / `human:anonymous`——[`user_mgmt_actor`]）。
 /// 返回（行, me, is_super, actor）或已成形错误响应。
 pub(crate) async fn handoff_action_ctx(
@@ -537,7 +537,7 @@ pub(super) async fn handoff_cancel(
 }
 
 /// POST /api/handoffs/{id}/redirect 请求体：`to_user` 必填。username
-/// 形态白名单**serve 侧前置校验**（R-M46-4-1：[`auth::valid_username`]
+/// 形态白名单**serve 侧前置校验**（[`auth::valid_username`]
 /// 形态错 → 400 [`error_response`] 通用表，在调 store 之前——修正"缺
 /// to_user 键 400 / 键在形态坏 409"的内部不一致，body 输入问题统一
 /// 400；store 侧 [`StoreBackend::redirect_handoff`] 白名单保留为防御
@@ -573,14 +573,14 @@ fn handoff_body_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, C
 /// to_machine/to_agent（原受赠人的机器/代理提示对新受赠人不再成立，
 /// store 侧已实现）。审计 `handoff.redirected`（old_to/new_to）。
 ///
-/// R-M46-4-2：期望态 CAS——store `redirect_handoff` 按**授权判定所读
+/// 期望态 CAS——store `redirect_handoff` 按**授权判定所读
 /// 状态**（`rec.status`）条件 UPDATE（`AND status = expect`）：授权读值
 /// 与写时状态不符（并发 accept 翻态后 from 绕过"accepted 仅超管"授权
 /// 窗 / 并发改派翻态）→ 0 行命中 → `Invalid` → 409，客户端重读重判。
 /// `old_to` 沿授权读值（CAS 保证读时状态 = 写时状态；同态并发改派的
 /// old_to 漂移面由"改派不改状态、事件记录授权所见值"口径兜底——事件
 /// 轨迹不失真的实现简者）。
-/// 目标 username 形态**serve 侧前置校验**（R-M46-4-1）→ 形态错 400。
+/// 目标 username 形态**serve 侧前置校验**→ 形态错 400。
 pub(super) async fn handoff_redirect(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -614,7 +614,7 @@ pub(super) async fn handoff_redirect(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
-    // R-M46-4-1：目标 username 形态 serve 侧前置校验（调 store 之前）——
+    // 目标 username 形态 serve 侧前置校验（调 store 之前）——
     // body 输入问题 → 400 通用表（与缺 to_user 键 400 同形态，消除
     // "键在形态坏走 409"的动作面内部不一致）
     if !crate::auth::valid_username(&req.to_user) {

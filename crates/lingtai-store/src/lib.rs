@@ -7,6 +7,8 @@ pub mod pg;
 pub mod purge_ir;
 pub mod query_ir;
 pub mod sqlite;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 pub mod tpointer_store;
 pub mod views;
 

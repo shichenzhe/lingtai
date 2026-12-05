@@ -1,17 +1,17 @@
-//! watch 子命令（M2-10）：auto memory 目录跨机双向同步。
+//! watch 子命令：auto memory 目录跨机双向同步。
 //!
 //! CLI 是远程消费方——只走 REST（push：`POST /api/memories/upsert-by-source`；
 //! pull：`GET /api/memories`，`limit=200&offset=` 分页拉全量），绝不直连
-//! Store。防回环铁则（Ruling R-M2-12）：
+//! Store。防回环铁则：
 //! **内容比对守门**——两侧内容相同 → 双向 no-op（不写盘、不上传）；内容不同 →
 //! 时间新者胜（文件 mtime vs 条目 modified_at），输者仅 warn。绝不做裸
 //! mtime→mtime 的推拉（pull 落盘会推高文件 mtime → 下轮 push"更新" →
 //! 服务器 modified_at 再涨 → 死循环）。
-//! push 另有服务端终审仲裁（R-M2-15）：列表窗口之外的条目客户端查不到而
+//! push 另有服务端终审仲裁：列表窗口之外的条目客户端查不到而
 //! 盲推时，服务端以请求 mtime 拒掉陈旧推送（`skipped_stale=true`）——本地
 //! warn 后不动文件，等服务端内容经 pull 落盘。
 //!
-//! 类型映射（Ruling R-M2-11，收紧）：仅 `memories/**.md` → episodic；
+//! 类型映射（收紧）：仅 `memories/**.md` → episodic；
 //! **其余一律忽略**（含根 MEMORY.md 与未知路径，debug 日志说明）。
 //! 删除不传播（README 注明）。
 
@@ -29,7 +29,7 @@ use crate::cli::i18n::{ct, ctf};
 pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// pull 列表拉取上限（与 generate 的 LIST_LIMIT 同口径）。
 pub(crate) const LIST_LIMIT: usize = 200;
-/// pull 翻页轮数上限（M4-A4，FU-B 递延清偿）：对忽略 offset 的旧/异常
+/// pull 翻页轮数上限（FU-B 递延清偿）：对忽略 offset 的旧/异常
 /// 服务端封顶 32 轮即停 + warn——同页重复更早拦截（见 [`list_all_active`]）。
 pub(crate) const MAX_PULL_PAGES: usize = 32;
 /// watch push 固定 tag。
@@ -45,7 +45,7 @@ pub enum PushOutcome {
     /// 内容与服务端一致 → no-op（防回环：不上传，不推高 modified_at）
     NoChange,
     /// 服务端条目较新（modified_at > 文件 mtime）→ 本地输：跳过上传仅 warn
-    /// （时间新者胜的 push 侧，R-M2-12 对称保护；R-M2-15 起服务端终审仲裁
+    /// （时间新者胜的 push 侧，对称保护；服务端终审仲裁
     /// 判负时——skipped_stale=true——同样落此结果：不改本地文件等 pull 落盘）
     SkippedStale,
     /// 映射规则忽略（非 `memories/**.md`）
@@ -65,7 +65,7 @@ pub struct PullReport {
     pub entries: usize,
 }
 
-/// `rel` 是否属于同步映射（仅 `memories/**.md`；R-M2-11）。
+/// `rel` 是否属于同步映射（仅 `memories/**.md`）。
 fn is_synced_rel(rel: &str) -> bool {
     let rel = rel.trim_start_matches("./");
     rel.starts_with("memories/") && rel.ends_with(".md")
@@ -95,9 +95,9 @@ fn title_of(body: &str, rel: &str) -> String {
 
 /// `GET /api/memories?status=active&scope=<S>&limit=200&offset=<N>`（type 不
 /// 传——过滤只看 sources 前缀）→ Dto 列表单页。scope 为 `Option<&str>`：
-/// None 时该查询参数整个不传 → 服务端跨全部 scope（M10 行级可见谓词收口）。
-/// offset 供 pull 分页翻页（T-B5/T10-M2）；push 侧固定第 0 页（列表窗口外
-/// 盲推由服务端 R-M2-15 终审仲裁兜底）。
+/// None 时该查询参数整个不传 → 服务端跨全部 scope（行级可见谓词收口）。
+/// offset 供 pull 分页翻页；push 侧固定第 0 页（列表窗口外
+/// 盲推由服务端终审仲裁兜底）。
 async fn list_active(
     client: &reqwest::Client,
     base: &reqwest::Url,
@@ -108,7 +108,7 @@ async fn list_active(
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("status", "active");
-        // scope=None：参数整个不传 → 服务端跨全部 scope（M10 行级可见谓词收口）
+        // scope=None：参数整个不传 → 服务端跨全部 scope（行级可见谓词收口）
         if let Some(s) = scope {
             q.append_pair("scope", s);
         }
@@ -128,16 +128,16 @@ async fn list_active(
     resp.json().await.context("decode /api/memories response")
 }
 
-/// 拉全量条目：`limit=200&offset=` 逐页拉到**短页**（T-B5/T10-M2——
-/// 单页截断会漏同步第 201 条以后的 `lt:file:` 条目）。整数倍满页时
+/// 拉全量条目：`limit=200&offset=` 逐页拉到**短页**——
+/// 单页截断会漏同步第 201 条以后的 `lt:file:` 条目。整数倍满页时
 /// 多拉一次空页收尾，正确性不受影响。
 ///
-/// M4-A4（FU-B 递延清偿）双保险防无限翻页（对忽略 offset 的旧/异常
+/// 双保险防无限翻页（对忽略 offset 的旧/异常
 /// 服务端）：① 同页重复——服务端原样吐回同一页时，本页首条 id 与上页
 /// 相同即 warn 停止（不 extend 重复项）；② 轮数封顶——每页互异且恒满页
 /// （如随机序服务端）时判重不触发，拉满 [`MAX_PULL_PAGES`] 轮即 warn
 /// 停止。两态均 warn 留痕后**停止翻页**（不重试、不补拉——服务端分页
-/// 行为异常须人工排查，M4-C 措辞修正：旧说法"下轮补齐"不成立，稳定
+/// 行为异常须人工排查：旧说法"下轮补齐"不成立，稳定
 /// 排序下封顶截断的尾部条目每轮都拉不到）。
 pub(crate) async fn list_all_active(
     client: &reqwest::Client,
@@ -197,7 +197,7 @@ fn is_safe_rel(rel: &str) -> bool {
 }
 
 /// upsert-by-source 端点响应：`{"id": <ULID>, "created": bool,
-/// "skipped_stale": bool}`（R-M2-15 新增字段，旧服务端缺省 false——向后兼容）。
+/// "skipped_stale": bool}`（旧服务端缺省 false——向后兼容）。
 #[derive(Debug, Deserialize)]
 struct UpsertResponse {
     id: String,
@@ -206,8 +206,8 @@ struct UpsertResponse {
     skipped_stale: bool,
 }
 
-/// 同步单个文件到服务端。客户端先行内容比对 + 时间仲裁（R-M2-12），服务端
-/// 以请求 mtime 做终审仲裁（R-M2-15，兜底客户端列表窗口截断导致的盲推）：
+/// 同步单个文件到服务端。客户端先行内容比对 + 时间仲裁，服务端
+/// 以请求 mtime 做终审仲裁（兜底客户端列表窗口截断导致的盲推）：
 /// 响应 `skipped_stale=true` 时本地输——warn 后不改本地文件，等服务端内容
 /// 经下一轮 pull 落盘。
 pub async fn push_file(
@@ -217,7 +217,7 @@ pub async fn push_file(
     scope: &str,
     rel: &str,
 ) -> Result<PushOutcome> {
-    // 映射规则（R-M2-11）：仅 memories/**.md；其余（含根 MEMORY.md）一律忽略
+    // 映射规则：仅 memories/**.md；其余（含根 MEMORY.md）一律忽略
     if !is_synced_rel(rel) {
         tracing::debug!(rel = %rel, "watch push: ignored (only memories/**.md sync, R-M2-11)");
         return Ok(PushOutcome::SkippedIgnore);
@@ -228,11 +228,11 @@ pub async fn push_file(
     let mtime = file_mtime(&path)?;
     let source = source_of(rel);
 
-    // 内容比对守门 + 时间仲裁（R-M2-12 的 push 侧，与 pull 对称）：
+    // 内容比对守门 + 时间仲裁（push 侧，与 pull 对称）：
     // 同 source 条目 body 相同 → 双向 no-op；条目较新（modified_at > 文件
     // mtime）且内容不同 → 本地输：跳过上传仅 warn（离线期间的旧文件
     // 绝不覆盖他机已推送的新内容）。单页列表（第 0 页）：窗口外条目由
-    // 服务端 R-M2-15 终审仲裁兜底
+    // 服务端终审仲裁兜底
     let entries = list_active(client, base, Some(scope), 0).await?;
     if let Some(m) = entries
         .iter()
@@ -276,7 +276,7 @@ pub async fn push_file(
         .json()
         .await
         .context("decode /api/memories/upsert-by-source response")?;
-    // R-M2-15 服务端终审仲裁：skipped_stale=true = 服务端条目较新（mtime 新于
+    // skipped_stale=true = 服务端条目较新（mtime 新于
     // 本文件）已保留 → 本地输，仅 warn；不改本地文件（push 绝不反向写盘），
     // 等服务端内容经下一轮 pull 落盘
     if upsert.skipped_stale {
@@ -575,7 +575,7 @@ pub fn execute(args: WatchArgs) -> Result<()> {
     let scope = c.watch_scope.clone();
     let base = reqwest::Url::parse(&c.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", c.server_url))?;
-    // M8-T2：[client] auth_token（LINGTAI_TOKEN env 优先）经 default_headers
+    // [client] auth_token（LINGTAI_TOKEN env 优先）经 default_headers
     // 注入 push/pull 全部请求；未配置 = 不发送（鉴权关闭态现状兼容）
     let client = lingtai_llm::http::lingtai_client()
         .timeout(HTTP_TIMEOUT)
