@@ -1064,6 +1064,8 @@ async fn run_eval_with_bin(
     let backend = RestBackend {
         base,
         auth_token: None,
+
+        timeout: None,
     };
     if let Err(e) = wait_ready(&backend).await {
         shutdown_child(&mut child).await;

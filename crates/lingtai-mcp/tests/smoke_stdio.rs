@@ -28,7 +28,17 @@ fn args(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
 async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default", None));
+    // 对齐 run() 无鉴权装配（R-B15-2：缺省 auto-approve——add 即 active
+    // 可检索，测试往返语义与生产 local 网关一致）
+    let backend = Arc::new(DirectBackend::new(
+        lt,
+        "personal:hjx",
+        "default",
+        Some(lingtai_memory::AutoReviewPolicy {
+            min_confidence: 0.5,
+            conflict_floor: None,
+        }),
+    ));
     let server = MemServer::new(backend, "personal:hjx");
 
     let (server_transport, client_transport) = tokio::io::duplex(4096);
@@ -254,13 +264,15 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         .await?;
     let found_v = found.structured_content.expect("memory_search 结构化输出");
     // M47 T3 起 memory_search 包络 {hits, graph_hits?}（hits 条目形状不变）
+    // R-B15-1/2：procedural 恒豁免自动批（skill 供给面谨慎语义）→
+    // pending 默认不可见；行在场已由上方 memory_get 往返锚定
     assert!(
         found_v["hits"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|x| x["id"] == serde_json::json!(id)),
-        "检索应命中刚新增的记忆: {found_v}"
+            .all(|x| x["id"] != serde_json::json!(id)),
+        "procedural 豁免自动批：pending 不入默认检索面: {found_v}"
     );
     assert!(
         found_v.get("graph_hits").is_none(),
@@ -330,7 +342,17 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
 async fn memory_search_scope_prefix_passthrough_over_wire() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend::new(lt, "personal:hjx", "default", None));
+    // 对齐 run() 无鉴权装配（R-B15-2：缺省 auto-approve——add 即 active
+    // 可检索，测试往返语义与生产 local 网关一致）
+    let backend = Arc::new(DirectBackend::new(
+        lt,
+        "personal:hjx",
+        "default",
+        Some(lingtai_memory::AutoReviewPolicy {
+            min_confidence: 0.5,
+            conflict_floor: None,
+        }),
+    ));
     let server = MemServer::new(backend, "personal:hjx");
 
     // 跨 scope 语料（共享锚点「级联」；经 memory_add 的请求形状直落）
@@ -803,6 +825,7 @@ async fn skills_list_and_read_resource_over_stdio_gateway() -> anyhow::Result<()
     let backend = Arc::new(RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+        timeout: None,
     });
     let gateway = MemServer::new(backend, "personal:hjx");
 

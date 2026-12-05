@@ -251,8 +251,8 @@ async fn chat_confirms_and_rejects_branches() {
 
     // B1 余弦 (~0.99998) > B2 (~0.976)：prompt 候选序 [B1, B2] → 判定对位
     let (server, chat) = chat_returning(
-        r#"[{"related":true,"weight":0.8,"reason":"同属连接池治理主题"},
-            {"related":false,"reason":"日志与连接池主题无关"}]"#,
+        r#"[{"idx":0,"related":true,"weight":0.8,"reason":"同属连接池治理主题"},
+            {"idx":1,"related":false,"reason":"日志与连接池主题无关"}]"#,
     )
     .await;
     let rep = link_pass(Arc::clone(&lt), Some(chat), 8, 0.35)
@@ -343,7 +343,8 @@ async fn watermark_advances_and_second_round_skips_processed() {
         .await
         .unwrap();
 
-    let (server, chat) = chat_returning(r#"[{"related":true,"weight":0.7,"reason":"相关"}]"#).await;
+    let (server, chat) =
+        chat_returning(r#"[{"idx":0,"related":true,"weight":0.7,"reason":"相关"}]"#).await;
     // 轮 1：双种子互为候选（2 对 → 1 块 1 调用）
     let rep = link_pass(Arc::clone(&lt), Some(chat.clone()), 8, 0.35)
         .await

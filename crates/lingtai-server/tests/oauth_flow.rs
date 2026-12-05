@@ -674,6 +674,26 @@ async fn full_flow_normal_user_mcp_clamped() {
         .await;
         let msg = sse_rpc_json(&body);
         assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
+        // R-B15-1：wire 播种恒 pending 默认不可检索——超管批转 active
+        // （钳制断言与可见性解耦）
+        let sid = tool_payload(&msg)["id"].as_str().expect("id").to_string();
+        let resp = fxt
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/memories/{sid}/status"))
+                    .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"status":"active","reason":"seed"}"#.to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .expect("status 请求");
+        assert_eq!(resp.status(), StatusCode::OK, "种子批转 {sid}");
     }
 
     // /mcp initialize：非 403——M9-T4 门退役后是 MCP 协议响应（200 建会话）

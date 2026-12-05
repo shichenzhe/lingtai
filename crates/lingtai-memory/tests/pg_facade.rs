@@ -1426,10 +1426,30 @@ async fn knn_topk_order_and_scores_across_backends() {
             "[{name}] 空库 KNN 应为空"
         );
 
-        let near = b.add_memory(&nm("近邻：连接池正文")).await.unwrap();
-        let far = b.add_memory(&nm("远邻：前端构建正文")).await.unwrap();
-        let orth = b.add_memory(&nm("正交：饮食记录正文")).await.unwrap();
-        let zero = b.add_memory(&nm("零向量：空转正文")).await.unwrap();
+        let near_mem = {
+            let mut m = nm("近邻：连接池正文");
+            m.status = MemoryStatus::Active;
+            m
+        };
+        let near = b.add_memory(&near_mem).await.unwrap();
+        let far_mem = {
+            let mut m = nm("远邻：前端构建正文");
+            m.status = MemoryStatus::Active;
+            m
+        };
+        let far = b.add_memory(&far_mem).await.unwrap();
+        let orth_mem = {
+            let mut m = nm("正交：饮食记录正文");
+            m.status = MemoryStatus::Active;
+            m
+        };
+        let orth = b.add_memory(&orth_mem).await.unwrap();
+        let zero_mem = {
+            let mut m = nm("零向量：空转正文");
+            m.status = MemoryStatus::Active;
+            m
+        };
+        let zero = b.add_memory(&zero_mem).await.unwrap();
         let near_vec = [0.99f32, 0.1];
         let far_vec = [0.1f32, 0.99];
         let orth_vec = [-0.15f32, 0.95]; // 与查询点积 = 0 → 余弦 0
@@ -1535,8 +1555,8 @@ async fn pg_facade_snapshot_names_dump_suffix() {
 /// search_mode 保留复合词子词，复合词锚点（如「连接池」）会造成
 /// pg 侧子词命中而 tantivy 侧不命中的召回差，语义差异如实留给
 /// 报告记录）：A 只含「连接」、B 只含「耗尽」、C 双词并存（pending
-/// 也可见）、D conflict 不可见、E 无重叠——OR 语义由 A/B 各命中一
-/// 词佐证。
+/// ——R-B15-1 起默认不可见，跨后端一致地退出默认面）、D conflict
+/// 不可见、E 无重叠——OR 语义由 A/B 各命中一词佐证。
 #[tokio::test]
 async fn pgsearch_bm25_or_hit_set_matches_sqlite_tantivy() {
     let corpus = [
@@ -1615,12 +1635,8 @@ async fn pgsearch_bm25_or_hit_set_matches_sqlite_tantivy() {
         let got = scope_keys(&pg_hits, &pg_by_id);
         assert_eq!(
             got,
-            vec![
-                "team:eq-a".to_string(),
-                "team:eq-b".into(),
-                "team:eq-c".into()
-            ],
-            "OR 命中 = {{a,b,c}}（conflict 不可见、无重叠不命中）"
+            vec!["team:eq-a".to_string(), "team:eq-b".into()],
+            "OR 命中 = {{a,b}}（c=pending 默认不可见、conflict 不可见、无重叠不命中）"
         );
     } else {
         eprintln!(
@@ -1630,12 +1646,8 @@ async fn pgsearch_bm25_or_hit_set_matches_sqlite_tantivy() {
         let got = scope_keys(&sqlite_hits, &sqlite_by_id);
         assert_eq!(
             got,
-            vec![
-                "team:eq-a".to_string(),
-                "team:eq-b".into(),
-                "team:eq-c".into()
-            ],
-            "sqlite(tantivy) OR 命中 3 条（conflict 不可见、无重叠不命中）"
+            vec!["team:eq-a".to_string(), "team:eq-b".into()],
+            "sqlite(tantivy) OR 命中 2 条（c=pending 默认不可见、conflict 不可见）"
         );
     }
 }

@@ -103,7 +103,8 @@ pub struct MemFilter {
 
 impl MemFilter {
     /// MemFilter → KNN pre-filter：status 归一为可见状态集——
-    /// 显式 active/pending → 单状态；未指定 → {active, pending}；
+    /// 显式 active/pending → 单状态；未指定 → {active}（R-B15-1：
+    /// pending 默认不可见——审批拦截内容生效，管理面走显式查询）；
     /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
     /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
     /// 属双保险）。type/scope 原样透传（列表形态，OR 语义由
@@ -115,7 +116,7 @@ impl MemFilter {
         let statuses = match &self.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],
             Some(_) => Vec::new(),
-            None => vec![MemoryStatus::Active, MemoryStatus::Pending],
+            None => vec![MemoryStatus::Active],
         };
         crate::backend::KnnFilter {
             type_: self.type_.clone(),

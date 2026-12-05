@@ -132,6 +132,16 @@ async fn api_roundtrip() {
     assert_eq!(dto["type"], "feedback");
     assert!(dto.get("type_").is_none(), "响应 wire 键不得残留 type_");
     let id = dto["id"].as_str().unwrap().to_string();
+    // R-B15-1：pending 默认不可检索——行级 owner 批转后再断言检索面
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{id}/status"),
+        r#"{"status":"active","reason":"seed"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "roundtrip 种子批转");
 
     // 中文检索：hits[0].body 命中
     let resp = get(&app, "/api/search?q=%E5%9B%9E%E7%AD%94").await; // q=回答
@@ -4060,7 +4070,8 @@ async fn api_search_since_until_time_filter() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
     let arr = body["hits"].as_array().unwrap();
-    assert_eq!(arr.len(), 5, "无参数零漂移：全量 5 命中");
+    // R-B15-1：pending（e）退出检索默认命中集——全量 4 命中
+    assert_eq!(arr.len(), 4, "无参数零漂移：默认面 4 命中");
     let all = lt
         .store
         .list_memories(None, None, None, None, None, 100, 0)
@@ -4092,7 +4103,7 @@ async fn api_search_since_until_time_filter() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(tags_of(json_body(resp).await), vec!['b', 'c', 'd', 'e']);
+    assert_eq!(tags_of(json_body(resp).await), vec!['b', 'c', 'd']);
 
     // until = b：闭上界恰好命中
     let resp = get(
@@ -4112,7 +4123,8 @@ async fn api_search_since_until_time_filter() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(tags_of(json_body(resp).await), vec!['b', 'e']);
+    // R-B15-1：e 是 pending 默认不命中——scope+since 仅 b
+    assert_eq!(tags_of(json_body(resp).await), vec!['b']);
 
     // explain=1 与 since 组合：explain 形状不受影响（过滤发生在融合前，
     // 恒等式照常成立）

@@ -234,6 +234,7 @@ async fn high_conf_promotes_active_pointer_and_events() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -336,6 +337,7 @@ async fn low_conf_proposes_pending_without_approved_event() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -397,6 +399,7 @@ async fn declined_writes_content_addressed_memo() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -432,6 +435,7 @@ async fn declined_writes_content_addressed_memo() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -471,6 +475,7 @@ async fn no_acl_row_skips_with_zero_writes() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -528,6 +533,7 @@ async fn non_project_acl_row_only_still_short_circuits() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -581,6 +587,7 @@ async fn second_round_fully_skips_via_pointer_guard() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -595,6 +602,7 @@ async fn second_round_fully_skips_via_pointer_guard() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -674,6 +682,7 @@ async fn target_library_near_duplicate_dedups_without_llm() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -721,6 +730,7 @@ async fn llm_failure_semantics_err_status_and_parse() {
             CONF_FLOOR,
             CONF_FLOOR,
             DEDUP_SIM,
+            false,
             false
         )
         .await
@@ -756,6 +766,7 @@ async fn llm_failure_semantics_err_status_and_parse() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -785,6 +796,7 @@ async fn llm_failure_semantics_err_status_and_parse() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -816,6 +828,7 @@ async fn llm_failure_semantics_err_status_and_parse() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -854,6 +867,7 @@ async fn chat_absent_skips_whole_round_zero_writes() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -921,6 +935,7 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -1014,6 +1029,7 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -1070,6 +1086,7 @@ async fn l2_no_team_mapping_skips_without_llm() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -1156,6 +1173,7 @@ async fn l2_team_library_near_duplicate_dedups_without_llm() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -1200,6 +1218,7 @@ async fn l2_low_conf_proposes_pending_without_approved_event() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -1280,6 +1299,7 @@ async fn l2_not_org_level_declines_with_memo_second_round_skips() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -1315,6 +1335,7 @@ async fn l2_not_org_level_declines_with_memo_second_round_skips() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await
@@ -1365,6 +1386,7 @@ async fn judge_payload_redacts_secrets_before_llm() {
         CONF_FLOOR,
         DEDUP_SIM,
         true,
+        false,
     )
     .await
     .unwrap();
@@ -1424,6 +1446,7 @@ async fn editing_original_rejudges_after_decline_memo() {
         CONF_FLOOR,
         DEDUP_SIM,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -1477,6 +1500,7 @@ async fn editing_original_rejudges_after_decline_memo() {
         CONF_FLOOR,
         CONF_FLOOR,
         DEDUP_SIM,
+        false,
         false,
     )
     .await

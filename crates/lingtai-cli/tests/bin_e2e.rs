@@ -623,7 +623,12 @@ async fn cluster_roles_two_process_e2e() {
             .fetch_one(&pool)
             .await
             .expect("api 写入应落共享库 memories 表");
-    assert_eq!(status, "pending", "REST save 恒落 pending（M30）：{status}");
+    // R-B15-2：无鉴权部署缺省注入 auto-approve（自报 confidence ≥0.5
+    // 自动批）——直查落库即 active；恒 pending 旧义仅存于有鉴权形态
+    assert_eq!(
+        status, "active",
+        "无鉴权 REST save 自动批（R-B15-2）：{status}"
+    );
     assert_eq!(title, "m49-e2e", "title 应原样落库：{title}");
 
     // ③ 第二 worker fail-fast（守卫互斥，退出码非 0 + 报错文案）。互斥若

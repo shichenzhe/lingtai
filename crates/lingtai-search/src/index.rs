@@ -267,22 +267,15 @@ impl Indexer {
             ),
             None => None,
         };
-        // status 规则：conflict/archived 对任何查询不可见（显式过滤也返回空）。
+        // status 规则：conflict/archived 对任何查询不可见（显式过滤也返回空）；
+        // pending 默认不可见（R-B15-1：审批真正拦截内容生效），显式
+        // status=Pending 查询可见（review/CLI 管理面）。
         let status_query: Box<dyn Query> = match &f.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => {
                 Box::new(self.term_query(self.status_field, s.as_str()))
             }
             Some(_) => return Ok(Vec::new()),
-            None => Box::new(BooleanQuery::new(vec![
-                (
-                    Occur::Should,
-                    Box::new(self.term_query(self.status_field, MemoryStatus::Active.as_str())),
-                ),
-                (
-                    Occur::Should,
-                    Box::new(self.term_query(self.status_field, MemoryStatus::Pending.as_str())),
-                ),
-            ])),
+            None => Box::new(self.term_query(self.status_field, MemoryStatus::Active.as_str())),
         };
 
         let mut parser =
@@ -743,20 +736,20 @@ mod tests {
         let ix = Indexer::create(dir.path()).unwrap();
         ix.rebuild(&mems).unwrap();
 
-        // 默认 filter：仅 Active 与 Pending 可见（c3/d4 不可见）。
+        // 默认 filter：仅 Active 可见（b2/c3/d4 不可见——R-B15-1：
+        // pending 退出默认可见集，显式 status 查询才可见）。
         let hits = ix.search("记忆", &MemFilter::default(), 10).unwrap();
         let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         ids.sort_unstable();
-        assert_eq!(ids, vec!["a1", "b2"]);
+        assert_eq!(ids, vec!["a1"]);
 
-        // filter type=Episodic → 只命中 b2。
+        // filter type=Episodic（默认 status）→ b2 为 pending 不可见，0 命中。
         let f = MemFilter {
             type_: Some(vec![MemoryType::Episodic]),
             ..MemFilter::default()
         };
         let hits = ix.search("记忆", &f, 10).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, "b2");
+        assert_eq!(hits.len(), 0);
 
         // filter status=Active → 只命中 a1（b2 为 Pending）。
         let f = MemFilter {
@@ -933,7 +926,12 @@ mod tests {
                 .is_empty(),
             "旧文档应被 replace 删除"
         );
-        let hits = ix.search("bun", &MemFilter::default(), 10).unwrap();
+        // 新文档为 pending：显式 status 查询验证恰好一条（默认面已不可见）
+        let f = MemFilter {
+            status: Some(MemoryStatus::Pending),
+            ..MemFilter::default()
+        };
+        let hits = ix.search("bun", &f, 10).unwrap();
         assert_eq!(hits.len(), 1, "新文档恰好一条（不得重复）");
         assert_eq!(hits[0].id, "01");
     }

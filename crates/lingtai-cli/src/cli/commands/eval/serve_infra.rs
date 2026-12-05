@@ -119,5 +119,7 @@ pub(super) fn shallow_backend(b: &RestBackend) -> RestBackend {
     RestBackend {
         base: b.base.clone(),
         auth_token: b.auth_token.clone(),
+
+        timeout: None,
     }
 }

@@ -248,6 +248,8 @@ fn mock_backend(server: &MockServer) -> RestBackend {
     RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     }
 }
 

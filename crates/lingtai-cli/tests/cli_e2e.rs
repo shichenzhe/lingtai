@@ -11,7 +11,17 @@ use lingtai_server::{AppState, build_router};
 #[track_caller]
 fn test_state(dir: &std::path::Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
-    let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
+    // 对齐 run() 无鉴权装配（R-B15-2：缺省 auto-approve——save 即 active
+    // 可检索，save→search 命中语义与生产一致）
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:default",
+        "default",
+        Some(lingtai_memory::AutoReviewPolicy {
+            min_confidence: 0.5,
+            conflict_floor: None,
+        }),
+    ));
     AppState {
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
@@ -42,6 +52,7 @@ async fn save_then_search_hits_via_real_serve() {
     let client = RestBackend {
         base: reqwest::Url::parse(&format!("http://{addr}")).unwrap(),
         auth_token: None,
+        timeout: None,
     };
 
     // save：POST /api/memories → 201 Dto（scope 缺省回填、status=pending）
@@ -64,7 +75,8 @@ async fn save_then_search_hits_via_real_serve() {
         "save 请求体不得残留 type_: {req_v}"
     );
     let dto = client.add(request).await.unwrap();
-    assert_eq!(dto.status, "pending");
+    // R-B15-2：无鉴权装配缺省自动批（自报缺省 0.5 ≥ 0.5）→ active
+    assert_eq!(dto.status, "active");
     assert_eq!(dto.scope, "personal:default");
 
     // search：GET /api/search?q=...&limit=... → 命中刚 save 的那条

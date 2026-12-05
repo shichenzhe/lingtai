@@ -52,6 +52,20 @@ pub fn auto_review_policy(cfg: &GovernanceCfg) -> Option<lingtai_memory::AutoRev
         })
 }
 
+/// 生效策略（装配单点消费）：显式配置优先；无鉴权形态（auth 链
+/// 完全不挂——写=批=用）未配置时缺省注入 min=0.5（R-B15-2：恒
+/// pending 纯审批税收窄为低置信闸，自报 <0.5 留审）；conflict_floor
+/// 缺省不注入。有鉴权形态缺省恒 None（现状零漂移）。
+pub fn effective_auto_review_policy(
+    cfg: &GovernanceCfg,
+    auth_enabled: bool,
+) -> Option<lingtai_memory::AutoReviewPolicy> {
+    auto_review_policy(cfg).or((!auth_enabled).then_some(lingtai_memory::AutoReviewPolicy {
+        min_confidence: 0.5,
+        conflict_floor: None,
+    }))
+}
+
 /// 编译后的门禁：解析好的 scope 选择器集。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GovernanceGate {
@@ -219,6 +233,38 @@ mod tests {
                 min_confidence: 0.8,
                 conflict_floor: Some(1.5),
             })
+        );
+    }
+
+    /// 生效策略三态（R-B15-2）：无鉴权形态缺省注入 min=0.5（写=批=用，
+    /// 恒 pending 纯审批税）；显式配置优先；有鉴权形态缺省不变（None）。
+    #[test]
+    fn effective_auto_review_policy_three_forms() {
+        assert_eq!(
+            effective_auto_review_policy(&GovernanceCfg::default(), false),
+            Some(lingtai_memory::AutoReviewPolicy {
+                min_confidence: 0.5,
+                conflict_floor: None,
+            }),
+            "无鉴权 + 未配置 → 缺省自动批 0.5"
+        );
+        let explicit = GovernanceCfg {
+            auto_approve_min_confidence: Some(0.9),
+            auto_approve_conflict_floor: Some(1.5),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_auto_review_policy(&explicit, false),
+            Some(lingtai_memory::AutoReviewPolicy {
+                min_confidence: 0.9,
+                conflict_floor: Some(1.5),
+            }),
+            "无鉴权 + 显式配置 → 显式值优先（floor 一并透传）"
+        );
+        assert_eq!(
+            effective_auto_review_policy(&GovernanceCfg::default(), true),
+            None,
+            "有鉴权 + 未配置 → None（现状零漂移）"
         );
     }
 }

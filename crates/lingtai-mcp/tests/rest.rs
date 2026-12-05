@@ -60,6 +60,8 @@ async fn rest_backend_search_and_add() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     assert_eq!(b.search("x", None, None).await.unwrap().hits.len(), 1);
     let dto = b
@@ -103,6 +105,8 @@ async fn rest_backend_get_404_is_none() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     assert!(b.get("01NOPE").await.unwrap().is_none());
     let err = b.get("01BOOM").await.unwrap_err();
@@ -133,6 +137,8 @@ async fn rest_backend_get_percent_encodes_id() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     assert_eq!(b.get("a?b").await.unwrap().unwrap().id, "a?b");
     assert_eq!(b.get("../admin").await.unwrap().unwrap().id, "../admin");
@@ -163,6 +169,8 @@ async fn rest_backend_capture_and_index() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     b.capture(SessionCaptureEvent {
         kind: "hook".into(),
@@ -263,6 +271,8 @@ async fn rest_source_view_traces_both_pointer_generations_exact() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-31").await.unwrap().expect("记忆在场");
     // memory brief：四键投影（body/status 等全量 DTO 键不进聚合）
@@ -321,6 +331,8 @@ async fn rest_source_view_changed_hash_returns_current_row_with_note() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-c").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 1);
@@ -381,6 +393,8 @@ async fn rest_source_view_missing_and_endpoint_404_carry_distinct_notes() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-m").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 2);
@@ -452,6 +466,8 @@ async fn rest_source_view_purged_dto_carries_time_and_unknown_fallback() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-p83").await.unwrap().expect("记忆在场");
     assert_eq!(r.sources.len(), 2);
@@ -509,6 +525,8 @@ async fn rest_source_view_team_scope_marks_missing_without_http_trace() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-t").await.unwrap().unwrap();
     assert_eq!(r.memory.scope, "team:eng");
@@ -539,6 +557,8 @@ async fn rest_source_view_unknown_memory_is_none() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     assert!(b.source("m-x").await.unwrap().is_none());
 }
@@ -579,6 +599,8 @@ async fn rest_source_view_passes_through_endpoint_truncation_flag() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-big").await.unwrap().unwrap();
     assert_eq!(r.sources[0].status, "exact");
@@ -629,6 +651,8 @@ async fn rest_memory_get_reports_sources_readable_over_wire() -> anyhow::Result<
     let backend = Arc::new(RestBackend {
         base: reqwest::Url::parse(&server.uri())?,
         auth_token: None,
+
+        timeout: None,
     });
     let ms = MemServer::new(backend, "personal:default");
     let (server_transport, client_transport) = tokio::io::duplex(4096);
@@ -726,6 +750,8 @@ async fn rest_source_view_lte_resolves_active_original() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-34").await.unwrap().expect("记忆在场");
     assert_eq!(r.sources.len(), 1);
@@ -789,6 +815,8 @@ async fn rest_source_view_lte_resolves_archived_original() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-34a").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 2);
@@ -829,6 +857,8 @@ async fn rest_source_view_lte_missing_row_carries_note() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-34m").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 1);
@@ -871,6 +901,8 @@ async fn rest_source_view_lte_empty_id_residue_skipped() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-34e").await.unwrap().unwrap();
     assert!(
@@ -922,6 +954,8 @@ async fn rest_source_view_mixed_kinds_return_both_entries() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-34x").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 2, "chat: 无关 source 不进聚合");
@@ -965,6 +999,8 @@ async fn rest_source_view_lt_t_only_shape_unchanged_except_kind() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-34z").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 1);
@@ -1023,6 +1059,8 @@ async fn rest_source_view_infra_5xx_isolated_as_error_entry() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-41").await.unwrap().expect("毒指针不炸整聚合");
     assert_eq!(r.sources.len(), 2, "error entry 与正常 entry 并存");
@@ -1079,6 +1117,8 @@ async fn rest_source_view_decode_drift_isolated_as_error_entry() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b
         .source("m-41d")
@@ -1128,6 +1168,8 @@ async fn rest_source_view_error_entry_carries_root_cause_chain() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b
         .source("m-41r")
@@ -1182,6 +1224,8 @@ async fn rest_source_view_lte_infra_5xx_isolated_as_error_entry() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b
         .source("m-41e")
@@ -1245,6 +1289,8 @@ async fn rest_source_view_403_remains_hard_error() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let err = b
         .source("m-43")
@@ -1286,6 +1332,8 @@ async fn rest_source_view_404_still_missing_entry() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-44").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 1);
@@ -1314,6 +1362,8 @@ async fn rest_source_view_target_row_5xx_stays_hard_error() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     assert!(
         b.source("m-45").await.is_err(),
@@ -1379,6 +1429,8 @@ async fn rest_source_view_promote_pointer_resolves_original() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-44p").await.unwrap().expect("记忆在场");
     assert_eq!(r.memory.scope, "project:lingtai");
@@ -1436,6 +1488,8 @@ async fn rest_source_view_promote_missing_row_carries_note() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let r = b.source("m-44m").await.unwrap().unwrap();
     assert_eq!(r.sources.len(), 2);
@@ -1488,6 +1542,8 @@ async fn rest_backend_injects_bearer_and_x_lingtai_token_headers() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: Some("tok-m8".into()),
+
+        timeout: None,
     };
     let view = b.index_view(None, 1).await.unwrap();
     assert!(!view.is_empty());
@@ -1566,6 +1622,8 @@ async fn rest_search_relays_graph_hits_additive() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let out = b
         .search("postgresql", None, Some("personal:hjx".into()))
@@ -1627,6 +1685,8 @@ async fn rest_search_relays_transcript_hits_additive() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let out = b.search("蓝绿发布", None, None).await.unwrap();
     assert_eq!(out.hits.len(), 1);
@@ -1715,6 +1775,8 @@ async fn rest_backend_propose_forwards_two_endpoints() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     // edit 中继：提案 Dto 原样回传（pending + lt:edit: 指针）
     let dto = b
@@ -1798,6 +1860,8 @@ async fn rest_backend_feedback_forwards_endpoint() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     // 成功中继：缺省 query → null 键在场（精确体匹配已锁）
     b.feedback("01TARGETX", "adopted", None).await.unwrap();
@@ -1851,6 +1915,8 @@ async fn rest_backend_list_skills_forwards_with_scope() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let got = b.list_skills(Some("personal:default"), 2).await.unwrap();
     assert_eq!(got.len(), 2);
@@ -1877,6 +1943,8 @@ async fn rest_backend_list_skills_forwards_without_scope() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let got = b.list_skills(None, 50).await.unwrap();
     assert_eq!(got.len(), 1);
@@ -1933,6 +2001,8 @@ async fn rest_backend_skill_render_matches_direct_face() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let rest_dtos = b.list_skills(None, 200).await.unwrap();
 
@@ -1998,6 +2068,8 @@ async fn rest_backend_list_events_since_relays_cursor_read() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     let (evs, scan) = b
         .list_events_since(Some("01ANCHORANCHORANCHORANCHORAN"), 200)
@@ -2082,6 +2154,8 @@ async fn rest_backend_list_events_since_scan_cursor_skips_filtered_region() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     // 页 1：rows = 3 条 feedback；scan 位 = 原始批尾（≠ rows 批末
     // 01FB…03——**越过页 1 全部行**，listen 据此下跳从页 2 起读）
@@ -2183,6 +2257,8 @@ async fn rest_backend_add_trigger_at_key_and_ack_relay() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     // add：trigger_at 键透传 → 响应 DTO 携归一读键（两形态同 schema）
     let dto = b
@@ -2271,6 +2347,8 @@ async fn rest_backend_list_due_relay() {
     let b = RestBackend {
         base: reqwest::Url::parse(&server.uri()).unwrap(),
         auth_token: None,
+
+        timeout: None,
     };
     // Some(scope)：DTO 解码（trigger_at/fired_at 读键往返呈现）
     let got = b.list_due(Some("personal:default"), 86_400).await.unwrap();
@@ -2394,6 +2472,8 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     let backend = Arc::new(RestBackend {
         base: reqwest::Url::parse(&server.uri())?,
         auth_token: None,
+
+        timeout: None,
     });
     let ms = MemServer::new(backend, "personal:default");
     let (server_transport, client_transport) = tokio::io::duplex(4096);

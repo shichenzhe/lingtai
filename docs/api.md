@@ -39,6 +39,7 @@ Conventions that hold across the whole `/api` surface:
 | `/api/memories/{id}` | GET | reader on row scope | read one memory; optional `?at=` as-of historical read |
 | `/api/memories/{id}` | PATCH | writer+ | edit — version-chain snapshot first |
 | `/api/memories/{id}/status` | POST | admin+ | review adjudication; also the approval face for proposals |
+| `/api/memories/status-batch` | POST | admin per row (single-face gate) | batch status flip — per-item results `{results:[{id,ok,memory?/error?}]}`, partial failure never 4xx; ids 1..=100 (empty/over-limit/non-status → 400); M51 proposal apply rides the single-item path |
 | `/api/memories/{id}/ack` | POST | admin on row scope (status-face gate) | due-reminder consumption ack — clears `trigger_at`/`fired_at`, row kept; idempotent `200 {acked:n}` |
 | `/api/memories/{id}/versions` | GET | reader | version-chain listing |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | roll the row back to snapshot N |

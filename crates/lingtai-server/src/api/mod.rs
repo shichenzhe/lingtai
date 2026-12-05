@@ -100,7 +100,8 @@ use handoffs::{
 };
 use memories::{
     ack_memory, add_memory, capture, deprecate_proposal, due_list, edit_proposal, get_memory,
-    index_view, list_memories, patch_memory, rollback, set_status, upsert_by_source, versions,
+    index_view, list_memories, patch_memory, rollback, set_status, status_batch, upsert_by_source,
+    versions,
 };
 use search::search;
 use transcripts::{add_transcript, list_transcripts, transcript_view};
@@ -123,6 +124,9 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         .route("/api/memories/upsert-by-source", post(upsert_by_source))
         .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
         .route("/api/memories/{id}/status", post(set_status))
+        // （批 15 A4a）批量状态翻转——逐条复用上面的单条面（行级门/
+        // M51 提案检测/版本链/审计），部分失败逐条上报；上限 100。
+        .route("/api/memories/status-batch", post(status_batch))
         // （spec §六）消费确认面——到期提醒处理完毕的摘除动作
         //（两字段归零、行保留普通记忆化）；owner/超管门沿 status 面。
         .route("/api/memories/{id}/ack", post(ack_memory))

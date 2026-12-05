@@ -433,13 +433,25 @@ fn wire(
     // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
     // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
     // 零漂移（该面恒 "default"）。构造走
-    // DirectBackend::new 显式全参（终审 F-3 构造收口）；auto_review 从
-    // [governance] auto_approve 配置构建（缺省 None = 关零漂移）。
+    // DirectBackend::new 显式全参（终审 F-3 构造收口）；auto_review 按
+    // [governance] auto_approve 构建，无鉴权形态缺省注入 min=0.5
+    // （R-B15-2，显式配置优先）。
+    let auth_enabled = identities.is_some();
+    let auto_review =
+        crate::governance::effective_auto_review_policy(&cfg.governance, auth_enabled);
+    if let Some(p) = &auto_review {
+        if cfg.governance.auto_approve_min_confidence.is_none() {
+            tracing::info!(
+                min_confidence = p.min_confidence,
+                "auth disabled: auto-approve default on（[governance] auto_approve_min_confidence 可覆盖）"
+            );
+        }
+    }
     let backend = Arc::new(DirectBackend::new(
         Arc::clone(&lt),
         default_scope.clone(),
         dream_owner(&cfg),
-        crate::governance::auto_review_policy(&cfg.governance),
+        auto_review,
     ));
     // [auth.ldap] 验证器装配——配置已过 validate_ldap 六条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里

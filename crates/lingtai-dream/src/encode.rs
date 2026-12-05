@@ -677,6 +677,7 @@ async fn encode_owner(
                         &mem,
                         owner,
                         redact,
+                        true,
                         &mut report.redacted,
                     )
                     .await

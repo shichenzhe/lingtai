@@ -8,6 +8,48 @@ use crate::sqlite::SqliteStore;
 use lingtai_types::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory, NewTranscript};
 use sqlx::{PgPool, Row};
 
+/// 默认可见集仅 active（R-B15-1）双后端等价：pending 行带向量且更近，
+/// 默认 KNN 仍不可见；显式 statuses=[Pending] 管理面可查。
+#[tokio::test]
+async fn default_visible_set_excludes_pending_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut a = nm("默认可见 active 条目：灵台记忆正文");
+        a.status = MemoryStatus::Active;
+        let a = b.add_memory(&a).await.unwrap();
+        b.upsert_vector(&a.id, 2, &[0.9, 0.2]).await.unwrap();
+
+        let mut p = nm("待审 pending 条目：待审记忆正文");
+        p.status = MemoryStatus::Pending;
+        let p = b.add_memory(&p).await.unwrap();
+        // pending 向量与查询更近——默认集仍须排除
+        b.upsert_vector(&p.id, 2, &[0.95, 0.1]).await.unwrap();
+
+        let hits = b
+            .knn(&[0.95f32, 0.1], 5, &KnnFilter::visible())
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|(id, _)| *id != p.id),
+            "[{name}] pending 退出默认 KNN 可见集"
+        );
+        assert!(
+            hits.iter().any(|(id, _)| *id == a.id),
+            "[{name}] active 仍在默认可见集"
+        );
+
+        let f = KnnFilter {
+            statuses: vec![MemoryStatus::Pending],
+            ..KnnFilter::visible()
+        };
+        let hits = b.knn(&[0.95f32, 0.1], 5, &f).await.unwrap();
+        assert!(
+            hits.iter().any(|(id, _)| *id == p.id),
+            "[{name}] 显式 pending 可查（管理面）"
+        );
+    }
+}
+
 /// knn 时间过滤（双后端）：近邻填充早于 since、合格项晚于 since 且
 /// 向量更远——k=1 扩窗召回合格项（PG SQL 下推 BETWEEN 形 / sqlite
 /// 逐候选判定同语义）；until 早于一切 → 空；无区间零漂移。
@@ -241,8 +283,12 @@ async fn vectors_roundtrip_upsert_and_missing_scan() {
 async fn knn_zero_query_vector_maps_to_zero_scores() {
     let h = harness().await;
     for (name, b) in &h.cases {
-        let m1 = b.add_memory(&nm("零查询命中一")).await.unwrap();
-        let m2 = b.add_memory(&nm("零查询命中二")).await.unwrap();
+        let mut m1s = nm("零查询命中一");
+        m1s.status = MemoryStatus::Active;
+        let m1 = b.add_memory(&m1s).await.unwrap();
+        let mut m2s = nm("零查询命中二");
+        m2s.status = MemoryStatus::Active;
+        let m2 = b.add_memory(&m2s).await.unwrap();
         b.upsert_vector(&m1.id, 2, &[0.99, 0.1]).await.unwrap();
         b.upsert_vector(&m2.id, 2, &[0.1, 0.99]).await.unwrap();
         let top = b.knn(&[0.0, 0.0], 2, &KnnFilter::visible()).await.unwrap();
@@ -302,10 +348,12 @@ async fn knn_prefilter_recalls_qualified_beyond_filtered_topk() {
             .await
             .unwrap();
 
-        // scope 过滤（缺省可见集 active|pending）：合格项必须召回
+        // scope 过滤（显式 [active,pending] 全集：本用例测 pre-filter
+        // 扩窗机制，可见集显式声明以与缺省语义解耦）：合格项必须召回
         let f = KnnFilter {
             scope: Some(vec!["personal:hjx".into()]),
-            ..KnnFilter::visible()
+            statuses: vec![MemoryStatus::Active, MemoryStatus::Pending],
+            type_: None,
         };
         let hits = b.knn(&query, 30, &f).await.unwrap();
         assert_eq!(
@@ -323,10 +371,11 @@ async fn knn_prefilter_recalls_qualified_beyond_filtered_topk() {
         assert_eq!(hits.len(), 1, "[{name}] pending 填充项不得经 KNN 浮现");
         assert_eq!(hits[0].0, qualified.id, "[{name}]");
 
-        // 对照：过滤与目标集一致（scope=team:eng）→ top-30 照常取满
+        // 对照：过滤与目标集一致（scope=team:eng + 全集）→ top-30 照常取满
         let f = KnnFilter {
             scope: Some(vec!["team:eng".into()]),
-            ..KnnFilter::visible()
+            statuses: vec![MemoryStatus::Active, MemoryStatus::Pending],
+            type_: None,
         };
         let hits = b.knn(&query, 30, &f).await.unwrap();
         assert_eq!(hits.len(), 30, "[{name}] 目标集充足时 top-k 不缺");
@@ -537,11 +586,11 @@ async fn pgsearch_bm25_filter_pushdown_matrix() {
         v
     };
 
-    // 默认：active|pending 可见（s4 conflict 不可见）
+    // 默认：仅 active 可见（s2 pending / s4 conflict 不可见——R-B15-1）
     assert_eq!(
         ids_of(pgs, &tokens, &MemFilter::default()).await,
-        expect(&[&s1, &s2, &s3]),
-        "默认过滤：conflict 不可见"
+        expect(&[&s1, &s3]),
+        "默认过滤：pending 与 conflict 均不可见"
     );
     // status 显式
     let f = MemFilter {
@@ -586,8 +635,19 @@ async fn pgsearch_bm25_filter_pushdown_matrix() {
     };
     assert_eq!(
         ids_of(pgs, &tokens, &f).await,
-        expect(&[&s1, &s2]),
-        "scope 前缀命中子树"
+        expect(&[&s1]),
+        "scope 前缀在默认（active）面命中精确段"
+    );
+    // 前缀展开命中子树的证据经显式 pending 通道（s2=team:eng:be pending）
+    let f = MemFilter {
+        scope: Some(vec!["team:eng*".into()]),
+        status: Some(MemoryStatus::Pending),
+        ..MemFilter::default()
+    };
+    assert_eq!(
+        ids_of(pgs, &tokens, &f).await,
+        expect(&[&s2]),
+        "scope 前缀命中子树（显式 pending 面）"
     );
     // type
     let f = MemFilter {
@@ -595,30 +655,51 @@ async fn pgsearch_bm25_filter_pushdown_matrix() {
         ..MemFilter::default()
     };
     assert_eq!(ids_of(pgs, &tokens, &f).await, expect(&[&s3]), "type 等值");
-    // created_at 闭区间：两端恰好命中（since=s2 → {s2,s3}；until=s2 → {s1,s2}）
+    // created_at 闭区间：两端恰好命中。默认面（active 集）：since=s2 →
+    // {s3}、until=s2 → {s1}；s2（pending）的闭边界证据经显式 status 通道
     let r = crate::backend::TimeRange::parse_opt(Some(s2.created_at.as_str()), None)
         .unwrap()
         .unwrap();
     let f = MemFilter {
-        time: Some(r),
+        time: Some(r.clone()),
         ..MemFilter::default()
     };
     assert_eq!(
         ids_of(pgs, &tokens, &f).await,
-        expect(&[&s2, &s3]),
-        "since 闭下界恰好命中"
+        expect(&[&s3]),
+        "since 闭下界恰好命中（默认 active 面）"
+    );
+    let f = MemFilter {
+        time: Some(r),
+        status: Some(MemoryStatus::Pending),
+        ..MemFilter::default()
+    };
+    assert_eq!(
+        ids_of(pgs, &tokens, &f).await,
+        expect(&[&s2]),
+        "since 闭下界含 pending 边界行（显式面）"
     );
     let r = crate::backend::TimeRange::parse_opt(None, Some(s2.created_at.as_str()))
         .unwrap()
         .unwrap();
     let f = MemFilter {
-        time: Some(r),
+        time: Some(r.clone()),
         ..MemFilter::default()
     };
     assert_eq!(
         ids_of(pgs, &tokens, &f).await,
-        expect(&[&s1, &s2]),
-        "until 闭上界恰好命中"
+        expect(&[&s1]),
+        "until 闭上界恰好命中（默认 active 面）"
+    );
+    let f = MemFilter {
+        time: Some(r),
+        status: Some(MemoryStatus::Pending),
+        ..MemFilter::default()
+    };
+    assert_eq!(
+        ids_of(pgs, &tokens, &f).await,
+        expect(&[&s2]),
+        "until 闭上界含 pending 边界行（显式面）"
     );
     // 纯星 → Invalid（与 tantivy/knn 同 400 语义）
     let f = MemFilter {
@@ -753,7 +834,21 @@ async fn pgsearch_bm25_update_delete_immediate_visibility() {
             .map(|h| h.id)
             .collect::<Vec<_>>()
     };
-    assert_eq!(hit_ids().await, vec![m.id.clone()], "pending 默认可见");
+    // R-B15-1：pending 默认不可见，显式 status 可查（管理面）
+    assert!(hit_ids().await.is_empty(), "pending 默认不可见");
+    let pf = MemFilter {
+        status: Some(MemoryStatus::Pending),
+        ..MemFilter::default()
+    };
+    let pending_ids = pgs
+        .bm25_search(&tokens, &pf, 10)
+        .await
+        .unwrap()
+        .expect("pg_search Some")
+        .into_iter()
+        .map(|h| h.id)
+        .collect::<Vec<_>>();
+    assert_eq!(pending_ids, vec![m.id.clone()], "pending 显式可查");
 
     // pending → active：仍命中（UPDATE 后即时）
     pgs.set_status(&m.id, MemoryStatus::Active, "human:hjx", "批准")

@@ -93,6 +93,17 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
   **测试精简判据优先于数字**（裁定 D3 预估 −15~25% 修正为实测 −0.7% 真值收口：全仓
   字面重复测试体 0 组 + 断言集合等价锁逐族映射 + llvm-cov 六域不降三重证——不得为凑
   数删行为覆盖；读数详见 docs/testing.md §3.6）。
+- **批 15（语义正确性修复批，2026-12-05）已收官**：对抗性评审驱动（spec
+  `docs/specs/2026-12-05-lingtai-b15-semantic-fixes-design.md`）——三裁决：
+  R-B15-1 检索默认命中集仅 Active（pending 退出默认可见集，tantivy/pg_search/KNN
+  同源收敛 + due 扫描对齐）、R-B15-2 无鉴权形态缺省注入 AutoReviewPolicy
+  min=0.5（`governance::effective_auto_review_policy` 装配单点）、R-B15-3 L2
+  team 泛化默认人审（`[dream.promote] l2_require_approval` 缺省 true）；另含
+  promote 送判/共享同源化、cross_check 来源不对称门、link 裁决 idx 锚定、
+  `POST /api/memories/status-batch` 批量审批、local 网关 60s 转发超时、hooks
+  session-end outbox。**递延批 15b**：A4b（review 分页/提案标注 UI + 409 增强）、
+  B2（encode 行级 fail 计数）、C2（dims 漂移 warn + backfill 调度）——spec 规则
+  已定稿可直接执行。
 - 历史裁决考古：`.superpowers/sdd/` 账本与 git 历史（archive 脚本已删）。
 
 ### 设计原则

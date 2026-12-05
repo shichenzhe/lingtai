@@ -371,6 +371,28 @@ async fn seed_via_mcp(app: &axum::Router, scope: &str) {
     assert!(msg.get("error").is_none(), "超管播种应成功：{msg}");
     let scope_got = tool_payload(&msg)["scope"].clone();
     assert_eq!(scope_got, serde_json::json!(scope), "播种落点如实");
+    // R-B15-1：memory_add 恒 pending 默认不可检索——种子批转 active
+    // （经 REST status 面，超管 token；用例断言身份钳制非可见性）
+    let mid = tool_payload(&msg)["id"]
+        .as_str()
+        .expect("播种响应含 id")
+        .to_string();
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::extract::Request::builder()
+                .method("POST")
+                .uri(format!("/api/memories/{mid}/status"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"status":"active","reason":"seed"}"#.to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("status 请求");
+    assert_eq!(resp.status(), 200, "种子批转 active：{mid}");
 }
 
 /// memory_search（查询恒 SEED_KW）→ hits 数组。
@@ -527,6 +549,24 @@ async fn no_auth_router_free() {
         serde_json::json!("personal:bob"),
         "跨 scope 存储放行原值（无身份门）"
     );
+    // R-B15-1：裸播种子同样批转 active（无鉴权无 token——status 面同放行）
+    let free_id = tool_payload(&msg)["id"].as_str().expect("id").to_string();
+    let resp = fxt
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/memories/{free_id}/status"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"status":"active","reason":"seed"}"#.to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("status 请求");
+    assert_eq!(resp.status(), 200, "裸播种子批转");
     seed_via_mcp(&fxt.app, "personal:carol").await;
 
     // memory_search 缺省 → 无过滤全量
