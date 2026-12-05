@@ -15,9 +15,9 @@ use lingtai_types::model::{
 /// 到期触发事件的 kind：fire 落账（fire_due_triggers 事务内 INSERT），
 /// webhook 拉取游标 / listen 订阅 / hooks 的共同消费信号。沿 events 表
 /// 既有 `<域>.<动作>` 命名风格（dream.encode / memories.invalidated / …）。
-/// **core 单源**：serve 的 events 路由 kind 白名单与 stats/调度面复用
-/// 本常量，不手抄字面量（EVENT_MEMORIES_INVALIDATED 同口径，彼处在
-/// lingtai-memory::events，core 全量再导出）。
+/// 单源约定：serve 的 events 路由 kind 白名单与 stats/调度面复用
+/// 本常量，不手抄字面量（EVENT_MEMORIES_INVALIDATED 同口径，定义在
+/// lingtai-memory::events 单源）。
 pub const MEMORY_DUE_EVENT_KIND: &str = "memory.due";
 /// 消费确认事件的 kind：ack 归零事务内落档，与
 /// [`MEMORY_DUE_EVENT_KIND`] 成对可查（due→ack 观测闭环）。
