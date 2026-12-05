@@ -341,7 +341,7 @@ pub async fn upgrade_pass(
             "redacted": report.redacted,
         });
         lt.append_event(NewEvent {
-            kind: "dream.upgrade".into(),
+            kind: crate::EVENT_DREAM_UPGRADE.into(),
             actor: "dream".into(),
             payload,
         })

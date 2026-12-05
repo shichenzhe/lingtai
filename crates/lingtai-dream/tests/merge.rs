@@ -152,7 +152,7 @@ async fn merge_event_landed(lt: &Lingtai) -> bool {
         .await
         .unwrap()
         .iter()
-        .any(|(_, kind, actor, _)| kind == "dream.merge" && actor == "dream")
+        .any(|(_, kind, actor, _)| kind == lingtai_dream::EVENT_DREAM_MERGE && actor == "dream")
 }
 
 #[tokio::test]

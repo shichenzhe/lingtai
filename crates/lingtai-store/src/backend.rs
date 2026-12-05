@@ -17,11 +17,26 @@ use lingtai_types::model::{
 /// 既有 `<域>.<动作>` 命名风格（dream.encode / memories.invalidated / …）。
 /// 单源约定：serve 的 events 路由 kind 白名单与 stats/调度面复用
 /// 本常量，不手抄字面量（EVENT_MEMORIES_INVALIDATED 同口径，定义在
-/// lingtai-memory::events 单源）。
-pub const MEMORY_DUE_EVENT_KIND: &str = "memory.due";
+/// lingtai-memory::events 单源）；due/ack 一对经 lingtai-memory::events
+/// `pub use` 再导出为消费单一入口。
+pub const EVENT_MEMORY_DUE: &str = "memory.due";
 /// 消费确认事件的 kind：ack 归零事务内落档，与
-/// [`MEMORY_DUE_EVENT_KIND`] 成对可查（due→ack 观测闭环）。
-pub const MEMORY_ACK_EVENT_KIND: &str = "memory.ack";
+/// [`EVENT_MEMORY_DUE`] 成对可查（due→ack 观测闭环）。
+pub const EVENT_MEMORY_ACK: &str = "memory.ack";
+
+#[cfg(test)]
+mod event_kind_locks {
+    use super::{EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
+
+    /// 值锁：常量改名不改值——events 表存量与 webhook/listen/hooks
+    /// 消费方按字面值匹配（wire 契约逐字节冻结）。
+    #[test]
+    fn due_ack_kind_values_frozen() {
+        assert_eq!(EVENT_MEMORY_DUE, "memory.due");
+        assert_eq!(EVENT_MEMORY_ACK, "memory.ack");
+    }
+}
+
 /// fire 事件的 actor 身份：到期触发是 prospective 子系统的
 /// 机器行为（沿 `"retention"` / `"capture"` 机身份惯例——非人工编辑）。
 /// ack 事件**不走本常量**：消费确认是人机行为，actor 记
@@ -1316,7 +1331,7 @@ pub trait StoreBackend: Send + Sync {
     /// fire 单事务：逐 id 条件置 `fired_at = now`
     /// （`trigger_at IS NOT NULL AND fired_at IS NULL` 才命中——一次性
     /// 去重键；未知 id 静默跳过不计）+ 同事务 INSERT events（kind =
-    /// [`MEMORY_DUE_EVENT_KIND`]，actor = `"prospective"`，payload
+    /// [`EVENT_MEMORY_DUE`]，actor = `"prospective"`，payload
     /// `{memory_id, body, trigger_at, scope}`——webhook/listen 消费面要
     /// body 呈现）。返回 fire 的行数；行本体不动（不删除、不降级、检索
     /// 面照常）。**不进版本链**（与 [`Self::set_status`] 的关键差异：
@@ -1328,7 +1343,7 @@ pub trait StoreBackend: Send + Sync {
     /// ack 消费确认：`trigger_at`/`fired_at` 双置
     /// NULL（行保留——普通记忆化，可检索，不再提醒；`lingtai due` 的
     /// 查询条件天然排除）、刷新 modified_at（生命周期终结是可观察变更），
-    /// 同事务 INSERT events（kind = [`MEMORY_ACK_EVENT_KIND`]，payload
+    /// 同事务 INSERT events（kind = [`EVENT_MEMORY_ACK`]，payload
     /// `{memory_id}`——due→ack 成对可查）。**事件 actor = `actor` 入参**
     /// （ack 是人机消费确认——REST `human:<user>` / MCP 会话
     /// 用户名或 `"agent"`；fire 的 actor 恒 [`PROSPECTIVE_ACTOR`] 系统

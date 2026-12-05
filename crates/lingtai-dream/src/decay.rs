@@ -199,7 +199,7 @@ pub async fn decay_pass(
     if report.soft_decayed > 0 || report.hard_proposed > 0 {
         let payload = decay_payload(&report, &soft_ids, &hard_ids);
         lt.append_event(NewEvent {
-            kind: "dream.decay".into(),
+            kind: crate::EVENT_DREAM_DECAY.into(),
             actor: "dream".into(),
             payload,
         })

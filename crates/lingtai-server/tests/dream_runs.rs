@@ -88,11 +88,11 @@ async fn json_body(resp: axum::http::Response<Body>) -> serde_json::Value {
 /// run-a（encode m1 → decay m2）→ legacy link m3 → run-b（encode m4 →
 /// decay m5）→ approved（run-a，m6——非 dream 前缀不进聚合面）。
 async fn seed(lt: &Lingtai) {
-    dream_ev(lt, "dream.encode", Some(RUN_A), 1).await;
-    dream_ev(lt, "dream.decay", Some(RUN_A), 2).await;
+    dream_ev(lt, lingtai_dream::EVENT_DREAM_ENCODE, Some(RUN_A), 1).await;
+    dream_ev(lt, lingtai_dream::EVENT_DREAM_DECAY, Some(RUN_A), 2).await;
     dream_ev(lt, "dream.link", None, 3).await;
-    dream_ev(lt, "dream.encode", Some(RUN_B), 4).await;
-    dream_ev(lt, "dream.decay", Some(RUN_B), 5).await;
+    dream_ev(lt, lingtai_dream::EVENT_DREAM_ENCODE, Some(RUN_B), 4).await;
+    dream_ev(lt, lingtai_dream::EVENT_DREAM_DECAY, Some(RUN_B), 5).await;
     dream_ev(lt, "memories.approved", Some(RUN_A), 6).await;
 }
 
@@ -116,9 +116,13 @@ async fn dream_runs_list_aggregates_by_run() {
     assert_eq!(b["pass_count"], json!(2));
     let passes = b["passes"].as_array().unwrap();
     assert_eq!(passes.len(), 2);
-    assert_eq!(passes[0]["kind"], json!("dream.encode"), "passes 时间升序");
+    assert_eq!(
+        passes[0]["kind"],
+        json!(lingtai_dream::EVENT_DREAM_ENCODE),
+        "passes 时间升序"
+    );
     assert_eq!(passes[0]["payload"]["marker"], json!(4));
-    assert_eq!(passes[1]["kind"], json!("dream.decay"));
+    assert_eq!(passes[1]["kind"], json!(lingtai_dream::EVENT_DREAM_DECAY));
     assert_eq!(passes[1]["payload"]["marker"], json!(5));
     // started_at/ended_at 与首尾 pass 对齐
     assert_eq!(b["started_at"], passes[0]["at"]);

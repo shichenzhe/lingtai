@@ -224,9 +224,9 @@ async fn contradictory_without_correction_archives_old_no_successor() {
     // dream.audit 事件落库（actor="dream"，报告字段入 payload）
     let events = lt.store.list_recent_events(5).await.unwrap();
     assert!(
-        events
-            .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream")
+        events.iter().any(
+            |(_, kind, actor, _)| kind == lingtai_dream::EVENT_DREAM_AUDIT && actor == "dream"
+        )
     );
     // 分支②无新条：不落 memories.approved
     assert!(
@@ -354,7 +354,9 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
             .await
             .unwrap()
             .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream")
+            .any(
+                |(_, kind, actor, _)| kind == lingtai_dream::EVENT_DREAM_AUDIT && actor == "dream"
+            )
     );
 }
 
@@ -761,7 +763,7 @@ async fn sample_zero_returns_empty_report_without_llm_or_event() {
             .await
             .unwrap()
             .iter()
-            .any(|(_, kind, _, _)| kind == "dream.audit"),
+            .any(|(_, kind, _, _)| kind == lingtai_dream::EVENT_DREAM_AUDIT),
         "空转轮不落 dream.audit 事件"
     );
 }

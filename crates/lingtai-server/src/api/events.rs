@@ -15,7 +15,8 @@ use super::error_response;
 /// （终审 F-1）events 路由 kind 白名单：记忆变更四类
 /// （dream 自动批准 / rewrite 联动失效 / 两提案 apply）+ due/ack
 /// 两类（到期触发与消费确认——spec §五：hooks/listen/webhook 三消费面
-/// 共用的事件流；常量单源 `lingtai_memory::events` 与 `lingtai_store::backend`，勿手抄字符串）。其余 kind（feedback /
+/// 共用的事件流；常量单源 `lingtai_memory::events`——due/ack 一对经其
+/// `pub use` 再导出同 face，勿手抄字符串）。其余 kind（feedback /
 /// 提案 proposed / webhook 审计 / conflicts.opened 等）不出路由——
 /// authed 恒可读的路由面只放记忆变更行。
 const EVENTS_ROUTE_KINDS: [&str; 6] = [
@@ -24,8 +25,8 @@ const EVENTS_ROUTE_KINDS: [&str; 6] = [
     lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED,
     lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED,
     // （spec §五）：due→ack 成对入白名单（消费确认闭环的事件面）
-    lingtai_store::backend::MEMORY_DUE_EVENT_KIND,
-    lingtai_store::backend::MEMORY_ACK_EVENT_KIND,
+    lingtai_memory::events::EVENT_MEMORY_DUE,
+    lingtai_memory::events::EVENT_MEMORY_ACK,
 ];
 
 /// （终审 F-1）payload 投影白名单键：id 三键 + `trigger_at`

@@ -3673,7 +3673,7 @@ async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     // memory.ack 事件恰一条（无身份 wire 面 → actor 缺省 "agent"）
     let acks = lt
         .store
-        .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_ACK, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
@@ -3686,7 +3686,7 @@ async fn m96_reminder_ack_wire_reset_idempotent_unknown_and_dto_keys() {
     assert_eq!(v["acked"], 0, "重复 ack 幂等 0: {v}");
     let acks = lt
         .store
-        .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_ACK, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "no-op 不再落 memory.ack 事件");

@@ -3856,7 +3856,7 @@ mod m96_reminder_ack_tests {
         assert!(row.trigger_at.is_none() && row.fired_at.is_none());
         let acks = lt
             .store
-            .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
+            .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_ACK, 10)
             .await
             .unwrap();
         assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
@@ -3867,7 +3867,7 @@ mod m96_reminder_ack_tests {
         // fire 事件 actor 恒系统常量（两条种子行各 fire 一次）
         let dues = lt
             .store
-            .list_events_by_kind(lingtai_store::backend::MEMORY_DUE_EVENT_KIND, 10)
+            .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_DUE, 10)
             .await
             .unwrap();
         assert_eq!(dues.len(), 2);
@@ -3895,7 +3895,7 @@ mod m96_reminder_ack_tests {
         assert_eq!(resp.acked, 1, "无身份配置域内可用");
         let acks = lt
             .store
-            .list_events_by_kind(lingtai_store::backend::MEMORY_ACK_EVENT_KIND, 10)
+            .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_ACK, 10)
             .await
             .unwrap();
         assert_eq!(acks.len(), 1);

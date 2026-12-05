@@ -23,6 +23,34 @@ pub const PASS_ORDER: &[&str] = &[
     "promote",
 ];
 
+/// dream 五级 pass 的落库事件 kind（与 [`PASS_ORDER`] 前五项一一对应；
+/// serve `DREAM_EVENT_KINDS` 回放白名单同源消费）。值 = events 表
+/// wire 契约，落库与消费面一律引常量勿手抄字面量。
+pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
+pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
+pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
+pub const EVENT_DREAM_MERGE: &str = "dream.merge";
+pub const EVENT_DREAM_DECAY: &str = "dream.decay";
+
+#[cfg(test)]
+mod event_kind_locks {
+    use crate::{
+        EVENT_DREAM_AUDIT, EVENT_DREAM_DECAY, EVENT_DREAM_ENCODE, EVENT_DREAM_MERGE,
+        EVENT_DREAM_UPGRADE,
+    };
+
+    /// 值锁：字面量常量化不改值——events 表存量与 serve 回放/聚合
+    /// 消费方按字面值匹配（wire 契约逐字节冻结）。
+    #[test]
+    fn dream_pass_kind_values_frozen() {
+        assert_eq!(EVENT_DREAM_ENCODE, "dream.encode");
+        assert_eq!(EVENT_DREAM_AUDIT, "dream.audit");
+        assert_eq!(EVENT_DREAM_UPGRADE, "dream.upgrade");
+        assert_eq!(EVENT_DREAM_MERGE, "dream.merge");
+        assert_eq!(EVENT_DREAM_DECAY, "dream.decay");
+    }
+}
+
 pub mod audit_pass;
 pub mod common;
 pub mod cross_check;

@@ -309,7 +309,9 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             .await
             .unwrap()
             .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.audit" && actor == "dream");
+            .any(|(_, kind, actor, _)| {
+                kind == lingtai_dream::EVENT_DREAM_AUDIT && actor == "dream"
+            });
         if landed {
             break;
         }
@@ -498,13 +500,15 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
     // dream.upgrade 事件随轮落库（提议与事件落库之间有毫秒级间隙：轮询等待）
     let ev_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let landed = lt
-            .store
-            .list_recent_events(10)
-            .await
-            .unwrap()
-            .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.upgrade" && actor == "dream");
+        let landed =
+            lt.store
+                .list_recent_events(10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, kind, actor, _)| {
+                    kind == lingtai_dream::EVENT_DREAM_UPGRADE && actor == "dream"
+                });
         if landed {
             break;
         }
@@ -617,13 +621,15 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
     // dream.merge 事件随轮落库（置位与事件落库之间有毫秒级间隙：轮询等待）
     let ev_deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let landed = lt
-            .store
-            .list_recent_events(10)
-            .await
-            .unwrap()
-            .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.merge" && actor == "dream");
+        let landed =
+            lt.store
+                .list_recent_events(10)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(_, kind, actor, _)| {
+                    kind == lingtai_dream::EVENT_DREAM_MERGE && actor == "dream"
+                });
         if landed {
             break;
         }
@@ -1134,7 +1140,7 @@ async fn dream_scheduler_round_sets_and_clears_run_context() {
         let evs = state
             .lt
             .store
-            .list_events_by_kind("dream.encode", 1)
+            .list_events_by_kind(lingtai_dream::EVENT_DREAM_ENCODE, 1)
             .await
             .unwrap();
         if let Some(e) = evs.first() {

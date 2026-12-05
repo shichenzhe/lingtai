@@ -356,7 +356,7 @@ pub async fn merge_pass(
             "near_miss_pairs": near_miss_pairs,
         });
         lt.append_event(NewEvent {
-            kind: "dream.merge".into(),
+            kind: crate::EVENT_DREAM_MERGE.into(),
             actor: "dream".into(),
             payload,
         })

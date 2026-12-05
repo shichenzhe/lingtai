@@ -408,7 +408,7 @@ pub async fn audit_pass(
         "redacted": report.redacted,
     });
     lt.append_event(NewEvent {
-        kind: "dream.audit".into(),
+        kind: crate::EVENT_DREAM_AUDIT.into(),
         actor: "dream".into(),
         payload,
     })

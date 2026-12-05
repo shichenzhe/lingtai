@@ -84,7 +84,7 @@ impl SqliteStore {
                 "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     monotonic_event_ulid(),
-                    crate::backend::MEMORY_DUE_EVENT_KIND,
+                    crate::backend::EVENT_MEMORY_DUE,
                     crate::backend::PROSPECTIVE_ACTOR,
                     serde_json::json!({
                         "memory_id": id,
@@ -122,7 +122,7 @@ impl SqliteStore {
                 "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     monotonic_event_ulid(),
-                    crate::backend::MEMORY_ACK_EVENT_KIND,
+                    crate::backend::EVENT_MEMORY_ACK,
                     actor,
                     serde_json::json!({ "memory_id": id }).to_string(),
                     now_rfc3339()

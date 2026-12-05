@@ -21,8 +21,8 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
+use lingtai_memory::events::{EVENT_MEMORY_ACK, EVENT_MEMORY_DUE};
 use lingtai_server::{AppState, build_router};
-use lingtai_store::backend::{MEMORY_ACK_EVENT_KIND, MEMORY_DUE_EVENT_KIND};
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
@@ -333,7 +333,7 @@ async fn rest_ack_owner_gate_reset_idempotent_and_404() {
     assert_eq!(row.body, "和小王复盘的到期事项正文", "行本体保留");
     let acks = lt
         .store
-        .list_events_by_kind(MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(EVENT_MEMORY_ACK, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "memory.ack 事件恰一条");
@@ -366,7 +366,7 @@ async fn rest_ack_owner_gate_reset_idempotent_and_404() {
     assert_eq!(v["acked"], 0, "重复 ack acked=0：{v}");
     let acks = lt
         .store
-        .list_events_by_kind(MEMORY_ACK_EVENT_KIND, 10)
+        .list_events_by_kind(EVENT_MEMORY_ACK, 10)
         .await
         .unwrap();
     assert_eq!(acks.len(), 1, "no-op 不再落 memory.ack 事件");
@@ -505,7 +505,7 @@ async fn rest_events_whitelists_due_ack_and_projects_payload() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == MEMORY_DUE_EVENT_KIND)
+        .find(|e| e["kind"] == EVENT_MEMORY_DUE)
         .expect("memory.due 在 kind 白名单内可见")
         .clone();
     assert_eq!(
@@ -542,7 +542,7 @@ async fn rest_events_whitelists_due_ack_and_projects_payload() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == MEMORY_ACK_EVENT_KIND)
+        .find(|e| e["kind"] == EVENT_MEMORY_ACK)
         .expect("memory.ack 在 kind 白名单内可见")
         .clone();
     let payload = ack_ev["payload"].as_object().unwrap();

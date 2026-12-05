@@ -18,8 +18,8 @@
 //! （启动 info 一行 started 即可）。
 //!
 //! 稳态安静（dream/ingest/retention 同口径）：零到期轮不落 events、
-//! 不打 info；有触发轮 fire 内部已落 `kind="memory.due"` 事件（actor
-//! = `"prospective"`，core 侧单点），本层只补一行 info（可观察面）。
+//! 不打 info；有触发轮 fire 内部已落 kind = `EVENT_MEMORY_DUE` 事件
+//! （actor = `"prospective"`，core 侧单点），本层只补一行 info（可观察面）。
 
 use std::sync::Arc;
 

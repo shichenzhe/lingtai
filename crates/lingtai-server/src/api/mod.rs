@@ -430,13 +430,14 @@ const EVENTS_TAIL: u32 = 20;
 
 /// dream 五级的 events kind（dream 段从 events 表回放——单一
 /// 事实源，不另存状态）。响应键取 kind 去 `dream.` 前缀
-/// （encode / audit / upgrade / merge / decay）。
+/// （encode / audit / upgrade / merge / decay）；常量单源
+/// `lingtai_dream` 五件，勿手抄字面量。
 const DREAM_EVENT_KINDS: [&str; 5] = [
-    "dream.encode",
-    "dream.audit",
-    "dream.upgrade",
-    "dream.merge",
-    "dream.decay",
+    lingtai_dream::EVENT_DREAM_ENCODE,
+    lingtai_dream::EVENT_DREAM_AUDIT,
+    lingtai_dream::EVENT_DREAM_UPGRADE,
+    lingtai_dream::EVENT_DREAM_MERGE,
+    lingtai_dream::EVENT_DREAM_DECAY,
 ];
 
 /// 统计视图（`GET /api/stats` 与 UI `/stats` 共用一次读侧组装，只读不写）。

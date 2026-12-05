@@ -186,9 +186,9 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     // 审计事件落库（actor="dream"，报告字段可查）
     let events = lt.store.list_recent_events(5).await.unwrap();
     assert!(
-        events
-            .iter()
-            .any(|(_, kind, actor, _)| kind == "dream.encode" && actor == "dream")
+        events.iter().any(
+            |(_, kind, actor, _)| kind == lingtai_dream::EVENT_DREAM_ENCODE && actor == "dream"
+        )
     );
 
     // 请求形状：system = 基础常量逐字在前（M96 T6 起恒追加增补段 + 今日锚
@@ -1644,7 +1644,7 @@ async fn no_owners_round_is_quiet_noop() {
             .await
             .unwrap()
             .iter()
-            .any(|(_, kind, _, _)| kind == "dream.encode"),
+            .any(|(_, kind, _, _)| kind == lingtai_dream::EVENT_DREAM_ENCODE),
         "空 owners 空转轮不落事件"
     );
 }
@@ -2863,7 +2863,7 @@ async fn encode_events_carry_run_context() {
     // dream.encode：三条（每轮一条），只有 set 轮带 run_id
     let enc = lt
         .store
-        .list_events_by_kind("dream.encode", 10)
+        .list_events_by_kind(lingtai_dream::EVENT_DREAM_ENCODE, 10)
         .await
         .unwrap();
     assert_eq!(enc.len(), 3, "三轮各一条 dream.encode");

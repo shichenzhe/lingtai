@@ -729,7 +729,7 @@ async fn encode_owner(
             "on_write_errors": report.on_write_errors,
         });
         lt.append_event(NewEvent {
-            kind: "dream.encode".into(),
+            kind: crate::EVENT_DREAM_ENCODE.into(),
             actor: "dream".into(),
             payload,
         })
