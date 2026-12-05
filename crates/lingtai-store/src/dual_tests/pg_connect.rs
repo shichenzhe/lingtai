@@ -873,3 +873,61 @@ fn dsn_credential_helpers_matrix() {
 // ---- pg_search 主路径（单容器三库矩阵下 =
 //      lingtai-pg17-all @15436 /lingtai_test，LINGTAI_TEST_PGSEARCH_DSN
 //      skip-if-missing 门） ----
+
+// ---- dims 漂移启动 warn（批 15b C2，与 sqlite resolve_vec_dims 对称）----
+
+/// tracing 缓冲 writer（同 crate sqlite tests 手法）。
+#[derive(Clone)]
+struct WarnBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarnBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for WarnBuf {
+    type Writer = WarnBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 配置 dims ≠ 库内 embedding 列维度（pgvector typmod）→ connect 时
+/// warn 一次不阻断；一致重连 silent。
+#[tokio::test]
+async fn pg_dims_mismatch_warns_on_connect() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，dims warn 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    {
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.unwrap();
+        // truncate 不回滚 DDL——memory_vectors 按首次 dims=2 建
+    }
+    // 漂移重连：配置 4、库内 2 → warn
+    let buf = WarnBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let s = PgStore::connect(&dsn, 4, Bm25Backend::Tantivy)
+        .await
+        .unwrap();
+    drop(_guard);
+    drop(s);
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("dims mismatch") && log.contains("store=2"),
+        "漂移 connect 应 warn 且带库内维度：{log}"
+    );
+}

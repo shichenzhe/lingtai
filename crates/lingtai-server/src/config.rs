@@ -808,6 +808,12 @@ pub struct SearchCfg {
     /// 未知值 TOML 解析即拒（[`TranscriptRender`]，沿 `rerank_context`
     /// 枚举先例）。
     pub transcript_render: TranscriptRender,
+    /// 嵌入回填调度间隔秒（`[search] backfill_secs`，批 15b C2）：周期
+    /// 驱动 [`Lingtai::backfill_embeddings`] 收敛缺向量行（dims 漂移窗口/
+    /// embed 服务宕机窗口的缺行）。缺省 300 开（收敛性任务）；0 = 显式
+    /// 关闭；间隔钳 ≥60（[`backfill_sched::clamp_backfill_secs`]）。
+    /// embedder 未配置时空转 no-op（无缺行零嵌入调用）。
+    pub backfill_secs: u64,
 }
 
 impl Default for SearchCfg {
@@ -834,6 +840,8 @@ impl Default for SearchCfg {
             transcript_budget_tokens: 16_000,
             adjacent_w: 0,
             transcript_render: TranscriptRender::Full,
+            // 嵌入回填缺省 300 开（批 15b C2：缺行收敛性任务）
+            backfill_secs: 300,
         }
     }
 }

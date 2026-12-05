@@ -762,6 +762,7 @@ fn config_search_defaults_mild_and_overridable() {
             transcript_budget_tokens: 16_000,
             adjacent_w: 0,
             transcript_render: TranscriptRender::Full,
+            backfill_secs: 300,
         },
         "缺省 = 0.1/0/τ30（M12 校准落定：冻结兼容域内最优）"
     );
@@ -1296,6 +1297,7 @@ fn reference_config_effective_keys() -> Vec<String> {
         "search.transcript_budget_tokens",
         "search.adjacent_w",
         "search.transcript_render",
+        "search.backfill_secs",
         // [ingest]（agents 空数组不产键）
         "ingest.interval_secs",
         "ingest.quiet_secs",
@@ -2190,4 +2192,23 @@ fn dream_feedback_cfg_defaults_and_parses() {
     assert_eq!(cfg.dream.feedback.rejected_floor, 3);
     assert_eq!(cfg.dream.feedback.actors_floor, 4);
     assert_eq!(cfg.dream.feedback.window_days, 14);
+}
+
+// ---- 批 15b C2：[search] backfill_secs 嵌入回填调度配置面 ----
+
+/// 缺省 300 开（停机/失败窗口的缺行由周期回填收敛）；0=显式关闭；
+/// 钳 ≥60（回填是收敛性任务非实时性，比 due 的 ≥30 更粗一档）。
+#[test]
+fn config_search_backfill_secs_default_and_override() {
+    assert_eq!(
+        ServeConfig::default().search.backfill_secs,
+        300,
+        "缺省 300 开"
+    );
+    let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
+    assert_eq!(cfg.search.backfill_secs, 300, "段缺失 → 缺省");
+    let cfg = parse_cfg("[search]\nbackfill_secs = 0\n");
+    assert_eq!(cfg.search.backfill_secs, 0, "0 = 关");
+    let cfg = parse_cfg("[search]\nbackfill_secs = 120\n");
+    assert_eq!(cfg.search.backfill_secs, 120);
 }

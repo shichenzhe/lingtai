@@ -13,6 +13,7 @@ use lingtai_search::vector::{Embedder, Reranker};
 
 use crate::auth;
 use crate::backup;
+use crate::backfill_sched;
 use crate::config::{
     ServeConfig, apply_role_env_override, role_name, validate_dream_promote_floats,
     validate_search_road_weights,
@@ -549,6 +550,9 @@ async fn serve_loop(
         // prospective 到期触发扫描调度器同块（scan_secs=0 在
         // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
         due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);
+        // 嵌入回填调度器同块（backfill_secs=0 在 spawn 内自短路；
+        // 缺省 300 开——embedder 未配置空转、无缺行零嵌入调用）
+        backfill_sched::spawn_backfill_scheduler(state.clone(), cfg.search.backfill_secs);
         // backup 循环同归本块：lt clone 只在跑调度器时发生（api 路径不
         // clone）——spawn 必须在 state 移入 build_router 之前，故从原
         // listener bind 之后上移至此。

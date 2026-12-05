@@ -1,0 +1,92 @@
+//! 嵌入回填调度器（批 15b C2）：周期驱动门面
+//! [`Lingtai::backfill_embeddings`] 收敛缺向量行——dims 漂移窗口 /
+//! embed 服务宕机窗口落下的缺行，此前只有手动触发点（REST admin +
+//! CLI `lingtai embed`），serve 运行态无自愈路径。
+//!
+//! **缺省 300 开**（`[search] backfill_secs` 段缺失 = 缺省生效——收敛
+//! 性任务「写入即生效」直觉，due 调度器缺省开先例）；`backfill_secs = 0`
+//! = 显式关闭（不进循环，单次 info——同 due `scan_secs=0` 语义）；
+//! 间隔钳 ≥60（回填是收敛任务非实时需求，比 due 的 ≥30 粗一档）。
+//!
+//! **稳态安静**：embedder 未配置时 tick 首查 `has_embedder` 短路空转
+//! （静默——`backfill_embeddings` 内部的 "not configured" warn 是手动
+//! 触发面文案，调度面每 5 分钟刷一次是噪音）；无缺行时
+//! `backfill_embeddings` 零嵌入调用（单次缺行扫描查询），零日志。
+
+use std::sync::Arc;
+
+use crate::AppState;
+
+/// 单轮回填批上限：逐条嵌入防长轮（`backfill_embeddings` 内部按此分批；
+/// 32 = admin REST 端点同款建议值）。
+const BACKFILL_BATCH: usize = 32;
+
+/// 启动嵌入回填循环（run() 挂点）。`backfill_secs = 0` → 不 spawn
+/// （控制意图明确）；间隔钳 ≥60；首个 tick 立即（interval 语义——停机
+/// 窗口落下的缺行首轮即收敛）。
+pub fn spawn_backfill_scheduler(state: AppState, backfill_secs: u64) -> tokio::task::JoinHandle<()> {
+    if backfill_secs == 0 {
+        return tokio::spawn(async {
+            tracing::info!("embed backfill 调度关闭：backfill_secs = 0（不进入循环）");
+        });
+    }
+    let interval = clamp_backfill_secs(backfill_secs);
+    let state = Arc::new(state);
+    crate::sched::spawn_tick_loop(
+        interval,
+        "embed backfill: 本轮失败（下轮重试）",
+        move || {
+            tracing::info!(
+                interval_secs = interval,
+                "embed backfill scheduler started（缺向量行周期收敛；embedder 未配置时空转）"
+            );
+            Some(state)
+        },
+        |st: &mut Arc<AppState>, _first: bool| {
+            crate::sched::boxed(tick(&*st))
+        },
+    )
+}
+
+/// 间隔钳（纯函数，测试锁）：收敛性任务 ≥60 一档（与 retention 同档；
+/// 频次再高无收益——幂等扫描本身是库负载）。
+fn clamp_backfill_secs(secs: u64) -> u64 {
+    secs.max(60)
+}
+
+/// 单轮：embedder 未配置短路空转（静默——缺省无 embedder 部署不刷日志）；
+/// 有 embedder 时扫缺行逐条嵌入（无缺行零嵌入调用零日志）。
+async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
+    if !state.lt.has_embedder() {
+        return Ok(());
+    }
+    let report = state.lt.backfill_embeddings(BACKFILL_BATCH).await?;
+    if report.embedded > 0 || report.errors > 0 {
+        tracing::info!(
+            embedded = report.embedded,
+            errors = report.errors,
+            "embed backfill: 本轮回填（缺行收敛）"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 间隔钳 ≥60：1 钳 60、59 钳 60、60 原样、300 原样。
+    #[test]
+    fn clamp_backfill_secs_min_60() {
+        assert_eq!(clamp_backfill_secs(1), 60);
+        assert_eq!(clamp_backfill_secs(59), 60);
+        assert_eq!(clamp_backfill_secs(60), 60);
+        assert_eq!(clamp_backfill_secs(300), 300);
+    }
+
+    /// 单轮批上限锁 32（admin REST 端点同款建议值；改动须连文档一起审）。
+    #[test]
+    fn backfill_batch_locked_at_32() {
+        assert_eq!(BACKFILL_BATCH, 32);
+    }
+}
