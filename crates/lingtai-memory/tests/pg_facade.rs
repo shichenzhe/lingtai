@@ -13,7 +13,9 @@ use std::sync::Arc;
 // 自批 14 T5 起收敛 lingtai_store::test_support 单点（C③ 夹具同源——
 // 与 dual_tests 同一实现，删本地副本）。PG_GUARD 串行锁/字段序 drop/
 // unguarded 副本语义的机构知识随实现体单点维护。
-use lingtai_store::test_support::{harness, nm, nt, nt_owner, pg_only, pgsearch_only, pgsearch_under_guard};
+use lingtai_store::test_support::{
+    harness, nm, nt, nt_owner, pg_only, pgsearch_only, pgsearch_under_guard,
+};
 /// 快照/恢复工具可用性（缺省 PATH，可经 PG_DUMP_BIN/PG_RESTORE_BIN 覆盖）。
 fn dump_bin() -> String {
     std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".into())
