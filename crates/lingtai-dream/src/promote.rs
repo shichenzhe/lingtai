@@ -484,6 +484,7 @@ fn l2_payload(l2: &L2Rep) -> serde_json::Value {
 /// 授权）下成为永久噪音，违反 spec §2.1/§8-1「无 ACL 行时零候选自然
 /// 短路……零候选零动作」的稳态安静铁则。任一前提不满足（有项目
 /// writer/admin 行，或映射非空）则照常扫描——计数面/事件面零漂移。
+#[allow(clippy::too_many_arguments)] // pass 参数族沿调度器平铺传参（eval/generate 同款豁免）
 pub async fn promote_pass(
     lt: Arc<Lingtai>,
     chat: Option<ChatClient>,
