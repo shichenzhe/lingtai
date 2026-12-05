@@ -177,14 +177,20 @@ impl From<SearchError> for anyhow::Error {
     }
 }
 
+/// 转发总超时（批 15 C1）：对齐 lingtai-llm 缺省口径——serve 挂死
+/// （进程在、不响应）时 MCP 调用 60s 内失败返回，而非无限期吊死。
+pub(crate) const LOCAL_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 每次调用新建短生命周期客户端（CLI 用量下无须连接池配置）；
 /// token 配置时经 `default_headers` 统一注入；恒 no_proxy——
 /// local 网关/CLI 转发目标恒为本机 serve（自有面直连，见
 /// `lingtai_llm::http::lingtai_client`），系统代理劫持回环只会带来
-/// 启动停顿与断链面。
+/// 启动停顿与断链面；总超时 [`LOCAL_FORWARD_TIMEOUT`]（连接拒绝/
+/// 网络黑洞/挂死三分形态都有界）。
 fn client_for(token: Option<&str>) -> reqwest::Client {
     lingtai_llm::http::lingtai_client()
         .default_headers(auth_headers(token))
+        .timeout(LOCAL_FORWARD_TIMEOUT)
         .build()
         .expect("reqwest client build")
 }
@@ -958,6 +964,13 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// 批 15 C1：转发链恒带 60s 总超时（serve 挂死有界失败；reqwest
+    /// timeout 语义由库保证——60s 真等不可测，锁常量值与构造引用）。
+    #[test]
+    fn local_forward_timeout_is_60s() {
+        assert_eq!(LOCAL_FORWARD_TIMEOUT, std::time::Duration::from_secs(60));
+    }
 
     fn backend(server: &MockServer) -> RestBackend {
         RestBackend {
