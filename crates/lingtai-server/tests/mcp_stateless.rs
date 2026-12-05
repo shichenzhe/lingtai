@@ -558,6 +558,28 @@ async fn stateless_identity_flows_and_clamps() {
         sse_rpc_json(&seed_body).get("error").is_none(),
         "bob 播种应成功：{seed_body}"
     );
+    // R-B15-1：wire 播种恒 pending 默认不可检索——本人批转 active
+    let seed_id = tool_payload(&sse_rpc_json(&seed_body))["id"]
+        .as_str()
+        .expect("播种响应含 id")
+        .to_string();
+    let resp = fx
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/memories/{seed_id}/status"))
+                .header("authorization", format!("Bearer {bob_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"status":"active","reason":"seed"}"#.to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("status 请求");
+    assert_eq!(resp.status(), StatusCode::OK, "bob 种子批转");
 
     let resp = stateless_rpc(
         &fx.app,
