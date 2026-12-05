@@ -3428,88 +3428,79 @@ mod tests {
 
     // 以下测试覆盖 Step 3 明确要求、但六个基础测试未触达的行为。
 
-    /// 最低版本拒绝门（2026-12-02 迁移截断，与 [`open_rejects_future_schema_version`]
-    /// 对称）：0 < user_version < SQLITE_SCHEMA_VERSION 的历史中间态库拒绝打开
-    /// （含库版本与程序版本），绝不静默盖版本号。
+    /// 版本拒绝门表驱动（批 14 T5 表驱动化：旧双测断言并集逐行迁移）。
+    /// 两方向对称：过旧（0 < user_version < SQLITE_SCHEMA_VERSION 的历史
+    /// 中间态库——最低版本拒绝门）/ 过新（前向降级守卫：更新版本程序
+    /// 创建的库拒绝降级打开）。共同铁则：明确报错含版本号、绝不静默
+    /// 盖版本号 / 跑旧迁移（拒开后 user_version 原样，升级程序回来仍能
+    /// 识别；重复打开仍拒绝）。
     #[test]
-    fn open_rejects_old_schema_version() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        {
-            let s = SqliteStore::open(f.path()).unwrap();
-            let c = s.inner.conn.lock().unwrap();
-            c.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION - 1)
-                .unwrap();
+    fn open_rejects_wrong_schema_version_table_driven() {
+        struct Row {
+            label: &'static str,
+            delta: i64,
+            reject_msg: &'static str,
+            needles: Vec<String>,
         }
-        let err = match SqliteStore::open(f.path()) {
-            Ok(_) => panic!(
-                "旧版本库（user_version={}）必须被拒绝门拦截",
-                SQLITE_SCHEMA_VERSION - 1
-            ),
-            Err(e) => e,
-        };
-        let msg = format!("{err:#}");
-        assert!(msg.contains("过旧"), "消息应说明版本过旧：{msg}");
-        assert!(
-            msg.contains(&format!("user_version={}", SQLITE_SCHEMA_VERSION - 1)),
-            "应含库版本：{msg}"
-        );
-        // 拒开后不得改写版本号
-        {
-            let c = SqliteStore::open(f.path()).err();
-            assert!(c.is_some(), "重复打开仍拒绝");
-            let conn = rusqlite::Connection::open(f.path()).unwrap();
-            let ver: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
+        let cases = [
+            Row {
+                label: "过旧",
+                delta: -1,
+                reject_msg: "旧版本库必须被拒绝门拦截",
+                needles: vec![
+                    "过旧".to_string(),
+                    format!("user_version={}", SQLITE_SCHEMA_VERSION - 1),
+                ],
+            },
+            Row {
+                label: "过新",
+                delta: 1,
+                reject_msg: "未来版本库必须拒绝降级打开",
+                needles: vec![
+                    "拒绝降级".to_string(),
+                    format!("{}", SQLITE_SCHEMA_VERSION + 1),
+                    format!("{SQLITE_SCHEMA_VERSION}"),
+                ],
+            },
+        ];
+        for case in &cases {
+            let stamped = SQLITE_SCHEMA_VERSION + case.delta;
+            let f = tempfile::NamedTempFile::new().unwrap();
+            {
+                let s = SqliteStore::open(f.path()).unwrap();
+                let c = s.inner.conn.lock().unwrap();
+                c.pragma_update(None, "user_version", stamped).unwrap();
+            }
+            let err = match SqliteStore::open(f.path()) {
+                Ok(_) => panic!("{}（user_version={stamped}）", case.reject_msg),
+                Err(e) => e,
+            };
+            let msg = format!("{err:#}");
+            for n in &case.needles {
+                assert!(
+                    msg.contains(n.as_str()),
+                    "{}：错误链应含 {n:?}：{msg}",
+                    case.label
+                );
+            }
+            // 拒开后不得改写版本号（库保持原样）
+            let version: i64 = {
+                let c = Connection::open(f.path()).unwrap();
+                c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap()
+            };
             assert_eq!(
-                ver,
-                SQLITE_SCHEMA_VERSION - 1,
-                "拒开后不得改写 user_version"
+                version, stamped,
+                "{}：拒开后不得改写 user_version",
+                case.label
+            );
+            // 重复打开仍拒绝
+            assert!(
+                SqliteStore::open(f.path()).is_err(),
+                "{}：重复打开仍拒绝",
+                case.label
             );
         }
-    }
-
-    #[test]
-    fn open_rejects_future_schema_version() {
-        // 前向降级守卫：user_version > SQLITE_SCHEMA_VERSION 的库由
-        // 更新版本的 LingTai 创建——拒绝降级打开（明确报错含两个版本号），
-        // 绝不静默跑旧迁移/回写版本号
-        let f = tempfile::NamedTempFile::new().unwrap();
-        {
-            let s = SqliteStore::open(f.path()).unwrap();
-            let c = s.inner.conn.lock().unwrap();
-            c.pragma_update(None, "user_version", SQLITE_SCHEMA_VERSION + 1)
-                .unwrap();
-        }
-        let err = match SqliteStore::open(f.path()) {
-            Ok(_) => panic!(
-                "未来版本库（user_version={}）必须拒绝降级打开",
-                SQLITE_SCHEMA_VERSION + 1
-            ),
-            Err(e) => e,
-        };
-        let msg = format!("{err:#}");
-        assert!(msg.contains("拒绝降级"), "消息应说明拒绝降级：{msg}");
-        assert!(
-            msg.contains(&format!("{}", SQLITE_SCHEMA_VERSION + 1)),
-            "应含库版本 {}：{msg}",
-            SQLITE_SCHEMA_VERSION + 1
-        );
-        assert!(
-            msg.contains(&format!("{SQLITE_SCHEMA_VERSION}")),
-            "应含程序支持版本 {SQLITE_SCHEMA_VERSION}：{msg}"
-        );
-        // 版本号不得被回写（库保持原样，升级程序回来仍能识别）
-        let version: i64 = {
-            let c = Connection::open(f.path()).unwrap();
-            c.query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(
-            version,
-            SQLITE_SCHEMA_VERSION + 1,
-            "拒开后不得改写 user_version"
-        );
     }
 
     /// 迁移折叠（两段式）现役路冒烟：v25 已记账但**全部结构缺席**的极端
