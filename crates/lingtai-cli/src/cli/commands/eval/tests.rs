@@ -11,30 +11,39 @@ use super::warmup::{graph_edge_total, warmup_encode_summary_line, warmup_summary
 
 use crate::cli::args::EvalDatasetFormat;
 
+/// 合成套件纯函数三面表驱动（批 14 T5 表驱动化：旧三测断言并集逐行
+/// 迁移，域标签分面：parse_suite 界内/界外、normalize_ks 去重排序钳制、
+/// split_sizes 均分）。
 #[test]
-fn suite_parsing_bounds_and_errors() {
-    assert_eq!(parse_suite("synth-zh-10").unwrap(), 10);
-    assert_eq!(parse_suite("synth-zh-100").unwrap(), 100);
-    assert!(parse_suite("synth-zh-9").is_err(), "下界 10");
-    assert!(parse_suite("synth-zh-1001").is_err(), "上界 1000");
-    assert!(parse_suite("synth-en-10").is_err());
-    assert!(parse_suite("bogus").is_err());
-}
-
-#[test]
-fn ks_normalized_dedup_sorted_and_clamped() {
-    assert_eq!(normalize_ks(vec![20, 5, 5]).unwrap(), vec![5, 20]);
-    assert_eq!(normalize_ks(vec![5]).unwrap(), vec![5]);
-    assert!(normalize_ks(vec![]).is_err());
+fn synth_suite_pure_helpers_table_driven() {
+    // parse_suite：合法两值 + 拒绝五态
+    for (s, expect) in [("synth-zh-10", 10), ("synth-zh-100", 100)] {
+        assert_eq!(parse_suite(s).unwrap(), expect, "{s}");
+    }
+    let suite_err = [
+        ("synth-zh-9", "下界 10"),
+        ("synth-zh-1001", "上界 1000"),
+        ("synth-en-10", "仅 zh 语料"),
+        ("bogus", "套件名形态"),
+    ];
+    for (s, why) in suite_err {
+        assert!(parse_suite(s).is_err(), "{why}：{s}");
+    }
+    // normalize_ks：归一去重排序 + 空/越界拒
+    for (input, expect) in [(vec![20, 5, 5], vec![5, 20]), (vec![5], vec![5])] {
+        assert_eq!(normalize_ks(input.clone()).unwrap(), expect, "{input:?}");
+    }
+    assert!(normalize_ks(Vec::<usize>::new()).is_err(), "空集拒");
     assert!(normalize_ks(vec![0, 1001]).is_err(), "越界值全滤后为空");
-}
-
-#[test]
-fn split_sizes_sum_exact() {
-    assert_eq!(split_sizes(6, 2), vec![2, 2, 2]);
-    assert_eq!(split_sizes(7, 2), vec![2, 2, 2, 1]);
-    assert_eq!(split_sizes(1, 2), vec![1]);
-    assert!(split_sizes(0, 2).is_empty());
+    // split_sizes：均分与余数尾差
+    for (n, size, expect) in [
+        (6usize, 2usize, vec![2, 2, 2]),
+        (7, 2, vec![2, 2, 2, 1]),
+        (1, 2, vec![1]),
+    ] {
+        assert_eq!(split_sizes(n, size), expect, "{n}/{size}");
+    }
+    assert!(split_sizes(0, 2).is_empty(), "零语料空切分");
 }
 
 #[test]
@@ -162,44 +171,74 @@ fn metrics_math_exact() {
     assert_eq!(empty.mrr, 0.0);
 }
 
+/// serve_toml 形态表驱动（批 14 T5 表驱动化：旧双测断言并集逐行迁移）。
+/// 四形态：裸 sqlite / 带嵌入 / PG（--pg-dsn：storage 段切 postgres、
+/// dsn 原样透传、max_pool=2=守卫 1+业务 1、bm25_backend 不写=缺省
+/// pg_search 主路径）/ PG 后互斥参照的 sqlite 缺省位（互斥由 clap
+/// conflicts_with 保证，此处校验 sqlite 缺省位未受染）。
 #[test]
-fn serve_toml_shape_with_and_without_embedding() {
+fn serve_toml_shapes_table_driven() {
     use std::path::Path;
-    let bare = serve_toml(Path::new("/tmp/x y/data"), 18420, None, None);
-    assert!(bare.contains("bind = \"127.0.0.1:18420\""));
-    assert!(bare.contains("backend = \"sqlite\""));
-    assert!(!bare.contains("[llm.embedding]"), "缺省纯 BM25 态");
-    let emb = serve_toml(
-        Path::new("/tmp/d"),
-        1,
-        Some(("http://127.0.0.1:9999/v1", "bge-m3")),
-        None,
-    );
-    assert!(emb.contains("[llm.embedding]"));
-    assert!(emb.contains("base_url = \"http://127.0.0.1:9999/v1\""));
-    assert!(emb.contains("model = \"bge-m3\""));
-}
-
-/// PG 形态（--pg-dsn，2026-11-25）：storage 段切 postgres、dsn 原样
-/// 透传、max_pool=2（守卫占 1 业务 1）、bm25_backend 不写 = 缺省
-/// pg_search 主路径；sqlite 形态逐字节不受影响（同参 None 走旧路）。
-#[test]
-fn serve_toml_pg_shape() {
-    use std::path::Path;
-    let pg = serve_toml(
-        Path::new("/tmp/d"),
-        2,
-        None,
-        Some("postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval"),
-    );
-    assert!(pg.contains("backend = \"postgres\""), "PG 后端");
-    assert!(pg.contains("dsn = \"postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval\""));
-    assert!(pg.contains("max_pool = 2"), "守卫 1 + 业务 1");
-    assert!(!pg.contains("bm25_backend"), "不写 = 缺省 pg_search 主路径");
-    // 互斥由 clap conflicts_with 保证；此处校验 sqlite 缺省位未受染
-    let still_sqlite = serve_toml(Path::new("/tmp/d"), 3, None, None);
-    assert!(still_sqlite.contains("backend = \"sqlite\""));
-    assert!(!still_sqlite.contains("[storage.postgres]"));
+    /// 行参数：present/absent = TOML 产物必含/不得含子串。
+    struct ShapeCase {
+        port: u16,
+        embedding: Option<(&'static str, &'static str)>,
+        pg_dsn: Option<&'static str>,
+        present: &'static [&'static str],
+        absent: &'static [&'static str],
+        label: &'static str,
+    }
+    let cases = [
+        ShapeCase {
+            port: 18420,
+            embedding: None,
+            pg_dsn: None,
+            present: &["bind = \"127.0.0.1:18420\"", "backend = \"sqlite\""],
+            absent: &["[llm.embedding]"],
+            label: "缺省纯 BM25 态",
+        },
+        ShapeCase {
+            port: 1,
+            embedding: Some(("http://127.0.0.1:9999/v1", "bge-m3")),
+            pg_dsn: None,
+            present: &[
+                "[llm.embedding]",
+                "base_url = \"http://127.0.0.1:9999/v1\"",
+                "model = \"bge-m3\"",
+            ],
+            absent: &[],
+            label: "带嵌入段",
+        },
+        ShapeCase {
+            port: 2,
+            embedding: None,
+            pg_dsn: Some("postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval"),
+            present: &[
+                "backend = \"postgres\"",
+                "dsn = \"postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_eval\"",
+                "max_pool = 2",
+            ],
+            absent: &["bm25_backend"],
+            label: "PG 后端（不写 = 缺省 pg_search 主路径）",
+        },
+        ShapeCase {
+            port: 3,
+            embedding: None,
+            pg_dsn: None,
+            present: &["backend = \"sqlite\""],
+            absent: &["[storage.postgres]"],
+            label: "sqlite 缺省位未受染",
+        },
+    ];
+    for case in &cases {
+        let s = serve_toml(Path::new("/tmp/d"), case.port, case.embedding, case.pg_dsn);
+        for p in case.present {
+            assert!(s.contains(p), "{}：应含 {p:?}：{s}", case.label);
+        }
+        for a in case.absent {
+            assert!(!s.contains(a), "{}：不得含 {a:?}：{s}", case.label);
+        }
+    }
 }
 
 #[test]
@@ -488,56 +527,130 @@ fn dataset_file_loader_passes_turn_at_into_turns() {
     assert_eq!(ds.turns[1].key, "eval", "非 convert 契约 id → 兜底键");
 }
 
+/// dataset_file_loader 拒绝面表驱动（批 14 T5 表驱动化：旧行为族五测
+/// 并入，断言并集逐行迁移——每行 = 一次 err_chain + 必含子串集；行
+/// 标签即旧行为注释锚）。覆盖：重复 id / 悬空 gold / 截断与非法 JSON
+/// / 缺必填字段 / 退化取值（空数组、空白串）。
 #[test]
-fn dataset_file_loader_rejects_duplicate_memory_ids() {
+fn dataset_file_loader_rejects_table_driven() {
     let dir = tempfile::tempdir().unwrap();
-    let msg = err_chain(
-        &dir,
-        "dup.json",
-        r#"{"memories":[{"id":"m1","body":"a"},{"id":"m2","body":"b"},{"id":"m1","body":"c"}],
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        // 重复 id（旧行：带重复处/首见索引定位）
+        (
+            "重复 memory id",
+            "dup.json",
+            r#"{"memories":[{"id":"m1","body":"a"},{"id":"m2","body":"b"},{"id":"m1","body":"c"}],
                 "queries":[{"q":"x","gold":["m1"]}]}"#,
-    );
-    assert!(msg.contains("memories[2]"), "带重复处索引定位：{msg}");
-    assert!(msg.contains("memories[0]"), "带首见索引定位：{msg}");
-    assert!(msg.contains("m1"), "带重复 id：{msg}");
-}
-
-#[test]
-fn dataset_file_loader_rejects_dangling_gold() {
-    let dir = tempfile::tempdir().unwrap();
-    let msg = err_chain(
-        &dir,
-        "dangling.json",
-        r#"{"memories":[{"id":"m1","body":"a"}],
+            &["memories[2]", "memories[0]", "m1"],
+        ),
+        // 悬空 gold（旧行：带查询索引定位+悬空 id）
+        (
+            "悬空 gold id",
+            "dangling.json",
+            r#"{"memories":[{"id":"m1","body":"a"}],
                 "queries":[{"q":"x","gold":["m1"]},{"q":"y","gold":["m9","m1"]}]}"#,
-    );
-    assert!(msg.contains("queries[1]"), "带查询索引定位：{msg}");
-    assert!(msg.contains("m9"), "带悬空 id：{msg}");
-    // gold 内重复引用同一 id 同样确定性报错
-    let msg = err_chain(
-        &dir,
-        "dup-gold.json",
-        r#"{"memories":[{"id":"m1","body":"a"}],
+            &["queries[1]", "m9"],
+        ),
+        // gold 内重复引用同一 id 同样确定性报错（旧行 dangling 附带臂）
+        (
+            "gold 内重复引用",
+            "dup-gold.json",
+            r#"{"memories":[{"id":"m1","body":"a"}],
                 "queries":[{"q":"x","gold":["m1","m1"]}]}"#,
-    );
-    assert!(msg.contains("queries[0].gold"), "gold 内重复引用：{msg}");
-}
-
-#[test]
-fn dataset_file_loader_rejects_bad_json_with_position() {
-    let dir = tempfile::tempdir().unwrap();
-    // 截断 JSON → serde 带行列位置
-    let msg = err_chain(
-        &dir,
-        "trunc.json",
-        r#"{"memories": [{"id": "a", "body": "x"}"#,
-    );
-    assert!(msg.contains("line"), "带行定位：{msg}");
-    assert!(msg.contains("column"), "带列定位：{msg}");
-    // 完全非法
-    let msg = err_chain(&dir, "garbage.json", "not json at all");
-    assert!(msg.contains("line 1"), "带行定位：{msg}");
-    // 文件不存在 → 读取失败带路径
+            &["queries[0].gold"],
+        ),
+        // 截断 JSON → serde 带行列位置（旧行 bad_json 臂一）
+        (
+            "截断 JSON",
+            "trunc.json",
+            r#"{"memories": [{"id": "a", "body": "x"}"#,
+            &["line", "column"],
+        ),
+        // 完全非法（旧行 bad_json 臂二：带行定位）
+        (
+            "完全非法 JSON",
+            "garbage.json",
+            "not json at all",
+            &["line 1"],
+        ),
+        // 缺必填字段四态（旧行 missing_fields 全臂）
+        (
+            "缺 body",
+            "no-body.json",
+            r#"{"memories":[{"id":"m1"}],"queries":[{"q":"x","gold":["m1"]}]}"#,
+            &["missing field `body`"],
+        ),
+        (
+            "缺 id",
+            "no-id.json",
+            r#"{"memories":[{"body":"b"}],"queries":[{"q":"x","gold":[]}]}"#,
+            &["missing field `id`"],
+        ),
+        // 顶层缺 queries 键 → serde 报缺字段（位置 = 对象收尾）
+        (
+            "缺 queries",
+            "no-queries.json",
+            r#"{"memories":[{"id":"m1","body":"b"}]}"#,
+            &["missing field `queries`"],
+        ),
+        (
+            "缺 gold",
+            "no-gold.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x"}]}"#,
+            &["missing field `gold`"],
+        ),
+        // 退化取值（空数组 / 空白串）逐项确定性报错——空 gold 会使
+        // recall 分母为 0（NaN 毒化均值），空 memories/queries 无评测意义
+        (
+            "空 memories",
+            "empty-mem.json",
+            r#"{"memories":[],"queries":[{"q":"x","gold":["m1"]}]}"#,
+            &["memories"],
+        ),
+        (
+            "空 queries",
+            "empty-q.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[]}"#,
+            &["queries"],
+        ),
+        (
+            "空 gold",
+            "empty-gold.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":[]}]}"#,
+            &["queries[0].gold"],
+        ),
+        (
+            "空白 id",
+            "blank-id.json",
+            r#"{"memories":[{"id":"  ","body":"b"}],"queries":[{"q":"x","gold":[" "]}]}"#,
+            &["memories[0].id"],
+        ),
+        (
+            "空白 body",
+            "blank-body.json",
+            r#"{"memories":[{"id":"m1","body":"  "}],"queries":[{"q":"x","gold":["m1"]}]}"#,
+            &["memories[0].body"],
+        ),
+        (
+            "空白 q",
+            "blank-q.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"","gold":["m1"]}]}"#,
+            &["queries[0].q"],
+        ),
+        (
+            "空串 subset",
+            "blank-subset.json",
+            r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":["m1"],"subset":""}]}"#,
+            &["queries[0].subset"],
+        ),
+    ];
+    for (label, name, content, needles) in cases {
+        let msg = err_chain(&dir, name, content);
+        for n in *needles {
+            assert!(msg.contains(n), "{label}：错误链应含 {n:?}：{msg}");
+        }
+    }
+    // 文件不存在 → 读取失败带路径（旧行 bad_json 尾臂，非 err_chain 形态独立保留）
     let err =
         parse_dataset_file(std::path::Path::new("/nonexistent/lingtai-eval-ds.json")).unwrap_err();
     let msg = format!("{err:#}");
@@ -545,88 +658,6 @@ fn dataset_file_loader_rejects_bad_json_with_position() {
         msg.contains("/nonexistent/lingtai-eval-ds.json"),
         "带路径：{msg}"
     );
-}
-
-#[test]
-fn dataset_file_loader_rejects_missing_required_fields() {
-    let dir = tempfile::tempdir().unwrap();
-    // memory 缺 body / 缺 id → serde 必填字段错误
-    let msg = err_chain(
-        &dir,
-        "no-body.json",
-        r#"{"memories":[{"id":"m1"}],"queries":[{"q":"x","gold":["m1"]}]}"#,
-    );
-    assert!(msg.contains("missing field `body`"), "缺 body：{msg}");
-    let msg = err_chain(
-        &dir,
-        "no-id.json",
-        r#"{"memories":[{"body":"b"}],"queries":[{"q":"x","gold":[]}]}"#,
-    );
-    assert!(msg.contains("missing field `id`"), "缺 id：{msg}");
-    // 顶层缺 queries 键 → serde 报缺字段（位置 = 对象收尾）
-    let msg = err_chain(
-        &dir,
-        "no-queries.json",
-        r#"{"memories":[{"id":"m1","body":"b"}]}"#,
-    );
-    assert!(msg.contains("missing field `queries`"), "缺 queries：{msg}");
-    // gold 键缺失 → 必填
-    let msg = err_chain(
-        &dir,
-        "no-gold.json",
-        r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x"}]}"#,
-    );
-    assert!(msg.contains("missing field `gold`"), "缺 gold：{msg}");
-}
-
-/// 退化取值（空数组 / 空白串）逐项确定性报错——空 gold 会使 recall
-/// 分母为 0（NaN 毒化均值），空 memories/queries 无评测意义。
-#[test]
-fn dataset_file_loader_rejects_degenerate_values() {
-    let dir = tempfile::tempdir().unwrap();
-    let msg = err_chain(
-        &dir,
-        "empty-mem.json",
-        r#"{"memories":[],"queries":[{"q":"x","gold":["m1"]}]}"#,
-    );
-    assert!(msg.contains("memories"), "空 memories：{msg}");
-    let msg = err_chain(
-        &dir,
-        "empty-q.json",
-        r#"{"memories":[{"id":"m1","body":"b"}],"queries":[]}"#,
-    );
-    assert!(msg.contains("queries"), "空 queries：{msg}");
-    let msg = err_chain(
-        &dir,
-        "empty-gold.json",
-        r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":[]}]}"#,
-    );
-    assert!(msg.contains("queries[0].gold"), "空 gold：{msg}");
-    // 空白 id / 空白 body / 空白 q / 空串 subset
-    let msg = err_chain(
-        &dir,
-        "blank-id.json",
-        r#"{"memories":[{"id":"  ","body":"b"}],"queries":[{"q":"x","gold":[" "]}]}"#,
-    );
-    assert!(msg.contains("memories[0].id"), "空白 id：{msg}");
-    let msg = err_chain(
-        &dir,
-        "blank-body.json",
-        r#"{"memories":[{"id":"m1","body":"  "}],"queries":[{"q":"x","gold":["m1"]}]}"#,
-    );
-    assert!(msg.contains("memories[0].body"), "空白 body：{msg}");
-    let msg = err_chain(
-        &dir,
-        "blank-q.json",
-        r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"","gold":["m1"]}]}"#,
-    );
-    assert!(msg.contains("queries[0].q"), "空白 q：{msg}");
-    let msg = err_chain(
-        &dir,
-        "blank-subset.json",
-        r#"{"memories":[{"id":"m1","body":"b"}],"queries":[{"q":"x","gold":["m1"],"subset":""}]}"#,
-    );
-    assert!(msg.contains("queries[0].subset"), "空串 subset：{msg}");
 }
 
 // ---- M19 Task 2：公开基准 fixture（转换脚本输出的最小形态） ----
@@ -1671,161 +1702,123 @@ fn warmup_graph_queries_carry_seeded_scope() {
     });
 }
 
-/// 测⑥（M28 T2 修复：seed-map 指纹）：map 的 memories 指纹与当前数据集
-/// 语料数不符 → 明确报错（文案含两数字与重建指引），不播种不覆盖。
+/// 复用守卫错误路径表驱动（批 14 T5 表驱动化：旧三测断言并集逐行迁移
+/// ——复用判定三面：seed-map 指纹 / 空库守卫 / 库实况校验）。共同
+/// 形态：数据集 + mock 面（stats 计数可控）+ 可选预置 seed-map →
+/// eval_body 必失败 → 错误链必含指引子串 + 对应计数器须零（不播种 /
+/// 不开跑打分——防语料叠加与空库全零报告）。
 #[test]
-fn seed_map_fingerprint_mismatch_errors() {
+fn warmup_reuse_guards_table_driven() {
+    /// 行参数：map 预置 = (id 前缀, 条数)——map 自身内部一致
+    /// （memories == ids.len()）；alt_pair = 指引二选一（OR 语义）；
+    /// zero_counter = 该 (method, path) 请求数必须为 0。
+    struct GuardCase {
+        label: &'static str,
+        dir_tag: &'static str,
+        n: usize,
+        stats_total: u64,
+        map: Option<(&'static str, usize)>,
+        needles: &'static [&'static str],
+        alt_pair: Option<(&'static str, &'static str)>,
+        zero_counter: (&'static str, &'static str),
+    }
+    let cases = [
+        // 测⑥（指纹）：map 的 memories 指纹与当前数据集语料数不符 →
+        // 明确报错（文案含两数字与重建指引），不播种不覆盖
+        GuardCase {
+            label: "指纹不符",
+            dir_tag: "fingerprint",
+            n: 6,
+            stats_total: 0,
+            map: Some(("foreign", 16)),
+            needles: &["16", "6", "同数据集", "删目录重建"],
+            alt_pair: None,
+            zero_counter: ("POST", "/api/memories"),
+        },
+        // 测⑦（空库守卫）：复用判定未命中而库非空（首跑崩溃残留 /
+        // map 格式不符）→ 明确报错退出，零播种
+        GuardCase {
+            label: "非空目录守卫",
+            dir_tag: "guard",
+            n: 4,
+            stats_total: 13,
+            map: None,
+            needles: &["13 条记忆"],
+            alt_pair: Some(("删目录重建", "换空目录")),
+            zero_counter: ("POST", "/api/memories"),
+        },
+        // 测⑧（库实况校验）：指纹通过而库实况不符（删库留 map / 库
+        // 损坏——stats ≠ map.memories）→ 报错不进打分（防空库全零报告）
+        GuardCase {
+            label: "库实况不符",
+            dir_tag: "count-mismatch",
+            n: 6,
+            stats_total: 2,
+            map: Some(("residual", 6)),
+            needles: &["2 条记忆", "6 条", "库文件缺失/损坏", "删目录重建"],
+            alt_pair: None,
+            zero_counter: ("GET", "/api/search"),
+        },
+    ];
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let ds = dataset_n(6);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| dto_json(&echo_id(&m.body)))
-            .collect();
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 0).await;
-        let dir = TempSubdir::new("fingerprint");
-        // 伪 map：内部一致（16 ids ↔ memories 16）但与数据集（6）不符
-        let foreign_ids: Vec<String> = (0..16).map(|i| format!("foreign-{i}")).collect();
-        std::fs::create_dir_all(dir.path()).unwrap();
-        std::fs::write(
-            dir.path().join("eval-seed-map.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "memories": foreign_ids.len(),
-                "ids": foreign_ids,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let err = eval_body(
-            &mock_backend(&server),
-            &ds,
-            "synth",
-            &[5],
-            "bm25",
-            0,
-            Some(dir.path()),
-            0,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("16") && msg.contains("6"), "两数字：{msg}");
-        assert!(msg.contains("同数据集"), "指引：{msg}");
-        assert!(msg.contains("删目录重建"), "指引：{msg}");
-        // 未播种（指纹不符在空库守卫与播种之前拦截）
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(
-            count_requests(&reqs, "POST", "/api/memories"),
-            0,
-            "指纹不符不得播种"
-        );
-    });
-}
-
-/// 测⑦（M28 T2 修复：空库守卫）：--data-dir 复用判定未命中而库非空
-/// （首跑崩溃残留 / map 格式不符）→ 明确报错退出，零播种（防语料叠加）。
-#[test]
-fn non_empty_dir_seeding_guard_errors() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let ds = dataset_n(4);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| dto_json(&echo_id(&m.body)))
-            .collect();
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 13).await; // stats：库已含 13 条
-        let dir = TempSubdir::new("guard");
-
-        let err = eval_body(
-            &mock_backend(&server),
-            &ds,
-            "synth",
-            &[5],
-            "bm25",
-            0,
-            Some(dir.path()),
-            0,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("13 条记忆"), "带残留计数：{msg}");
-        assert!(
-            msg.contains("删目录重建") || msg.contains("换空目录"),
-            "指引：{msg}"
-        );
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(
-            count_requests(&reqs, "POST", "/api/memories"),
-            0,
-            "非空目录不得播种（防叠加语料）"
-        );
-    });
-}
-
-/// 测⑧（M28 T2 评审 I-2：库实况校验）：seed-map 指纹通过而库实况
-/// 不符（删库留 map / 库损坏——stats 读数 ≠ map.memories）→ 明确报错
-/// （文案含两数字 + 库缺失/损坏指引），不进打分（防空库全零报告）。
-#[test]
-fn reuse_store_count_mismatch_errors() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let ds = dataset_n(6);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| dto_json(&echo_id(&m.body)))
-            .collect();
-        // stats 初始存量 2 ≠ map 记录的 6（库被删/缩小后残留 map）
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 2).await;
-        let dir = TempSubdir::new("count-mismatch");
-        std::fs::create_dir_all(dir.path()).unwrap();
-        std::fs::write(
-            dir.path().join("eval-seed-map.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "memories": 6,
-                "ids": (0..6).map(|i| format!("residual-{i}")).collect::<Vec<_>>(),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let err = eval_body(
-            &mock_backend(&server),
-            &ds,
-            "synth",
-            &[5],
-            "bm25",
-            0,
-            Some(dir.path()),
-            0,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("2 条记忆"), "库实况数字：{msg}");
-        assert!(msg.contains("6 条"), "map 记录数字：{msg}");
-        assert!(msg.contains("库文件缺失/损坏"), "指引：{msg}");
-        assert!(msg.contains("删目录重建"), "指引：{msg}");
-        // 未进打分（报错在 reuse 行与查询之前）
-        let reqs = server.received_requests().await.unwrap();
-        assert_eq!(
-            count_requests(&reqs, "GET", "/api/search"),
-            0,
-            "库实况不符不得开跑打分"
-        );
+        for case in &cases {
+            let ds = dataset_n(case.n);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| dto_json(&echo_id(&m.body)))
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, case.stats_total).await;
+            let dir = TempSubdir::new(case.dir_tag);
+            if let Some((prefix, count)) = case.map {
+                std::fs::create_dir_all(dir.path()).unwrap();
+                std::fs::write(
+                    dir.path().join("eval-seed-map.json"),
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "memories": count,
+                        "ids": (0..count).map(|i| format!("{prefix}-{i}")).collect::<Vec<_>>(),
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let err = eval_body(
+                &mock_backend(&server),
+                &ds,
+                "synth",
+                &[5],
+                "bm25",
+                0,
+                Some(dir.path()),
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            for n in case.needles {
+                assert!(msg.contains(n), "{}：错误链应含 {n:?}：{msg}", case.label);
+            }
+            if let Some((a, b)) = case.alt_pair {
+                assert!(
+                    msg.contains(a) || msg.contains(b),
+                    "{}：指引二选一缺失：{msg}",
+                    case.label
+                );
+            }
+            let reqs = server.received_requests().await.unwrap();
+            assert_eq!(
+                count_requests(&reqs, case.zero_counter.0, case.zero_counter.1),
+                0,
+                "{}：{} {} 计数须为零",
+                case.label,
+                case.zero_counter.0,
+                case.zero_counter.1
+            );
+        }
     });
 }
 
@@ -2678,149 +2671,150 @@ fn qa_context_date_on_prefixes_and_by_subset() {
     });
 }
 
-// ---- M35 Task 1：--qa-context-date 日期源事件时间化（回溯三态） ----
+// ---- --qa-context-date 日期源事件时间化（回溯三态） ----
 
-/// 测①（M35 回溯成功 → 事件时间）：命中带 `lt:t:` 指针 + personal
-/// scope、回溯端点回 exact + at → 生成 user 的证据块前缀 = at 日期面
-/// （modified_at 日期不出现——两层时间错位的修正面）。
+/// 回溯三态参数化（批 14 T5 表驱动化：旧三测断言并集逐行迁移）：
+/// 回溯成功 → 事件时间前缀 / 无指针 → 不回表不猜日期 / 回溯 missing
+/// → 不猜日期不回落。共同铁则：modified_at 日期（2026-11-21 统一放
+/// hits）恒不出现——证日期源是事件时间而非行回写时间。
 #[test]
-fn qa_context_date_uses_transcript_event_time() {
+fn qa_context_date_backtrack_three_states_table_driven() {
+    /// sources 形态：Lt = `lt:t:` 指针（可回溯）；File = 非 transcript
+    /// 指针（不可回溯）。
+    /// 回溯端点形态：Exact = 200 + exact + at；Missing = 200 +
+    /// status=missing；端点形态为 None 且 sources=File → 零回溯请求。
+    #[derive(Clone, Copy)]
+    enum Sources {
+        Lt,
+        File,
+    }
+    #[derive(Clone, Copy)]
+    enum Endpoint {
+        Exact,
+        Missing,
+    }
+    struct Row {
+        label: &'static str,
+        sources: Sources,
+        endpoint: Option<Endpoint>,
+        /// 生成 user 应含的事件时间前缀+体文（回溯成功行）
+        expect_event_prefix: Option<&'static str>,
+        /// 无前缀语法断言（`[` 不出现——不猜日期）
+        expect_no_prefix_syntax: bool,
+        /// 回溯端点零请求断言（无指针行：不回表）
+        expect_zero_backtrack_requests: bool,
+    }
+    let cases = [
+        // 测①（回溯成功 → 事件时间）：两层时间错位的修正面
+        Row {
+            label: "回溯成功→事件时间",
+            sources: Sources::Lt,
+            endpoint: Some(Endpoint::Exact),
+            expect_event_prefix: Some("[2026-03-15] mock body"),
+            expect_no_prefix_syntax: false,
+            expect_zero_backtrack_requests: false,
+        },
+        // 测②（无指针 → 无前缀）：不回表（零请求）、不猜日期、不回落
+        Row {
+            label: "无指针→无前缀",
+            sources: Sources::File,
+            endpoint: None,
+            expect_event_prefix: None,
+            expect_no_prefix_syntax: true,
+            expect_zero_backtrack_requests: true,
+        },
+        // 测③（回溯 missing → 无前缀）：会话无行（200 + missing）
+        Row {
+            label: "回溯missing→无前缀",
+            sources: Sources::Lt,
+            endpoint: Some(Endpoint::Missing),
+            expect_event_prefix: None,
+            expect_no_prefix_syntax: true,
+            expect_zero_backtrack_requests: false,
+        },
+    ];
+    const PTR: &str = "lt:t:mac:s-1:aaaaaaaaaaaaaaaa";
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let ds = dataset_with_answers(4);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| {
-                let mut v = dto_json(&echo_id(&m.body));
-                v["scope"] = serde_json::json!("personal:default");
-                v["sources"] = serde_json::json!(["lt:t:mac:s-1:aaaaaaaaaaaaaaaa"]);
-                v
-            })
-            .collect();
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 0).await;
-        mount_transcript_at_for(
-            &server,
-            "lt:t:mac:s-1:aaaaaaaaaaaaaaaa",
-            "2026-03-15T09:00:00Z",
-        )
-        .await;
-        mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
-        eval_body(
-            &mock_backend(&server),
-            &ds,
-            "external",
-            &[5],
-            "bm25",
-            0,
-            None,
-            0,
-            None,
-            Some(&qa_chat_opts(&server, true, false, false)),
-        )
-        .await
-        .unwrap();
-        let users = gen_users(&server).await;
-        assert!(!users.is_empty(), "QA 链应有生成调用");
-        for u in &users {
-            assert!(u.contains("[2026-03-15] mock body"), "事件时间前缀：{u}");
-            assert!(!u.contains("2026-11-21"), "modified_at 日期不得出现：{u}");
-        }
-    });
-}
-
-/// 测②（M35 无指针 → 无前缀）：sources 无 `lt:t:` 指针 → 不回表
-/// （/api/transcripts 零请求）、无前缀（不猜日期、不回落 modified_at）。
-#[test]
-fn qa_context_date_without_pointer_no_prefix() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let ds = dataset_with_answers(4);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| {
-                let mut v = dto_json(&echo_id(&m.body));
-                v["sources"] = serde_json::json!(["lt:file:x.md"]);
-                v
-            })
-            .collect();
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 0).await;
-        mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
-        eval_body(
-            &mock_backend(&server),
-            &ds,
-            "external",
-            &[5],
-            "bm25",
-            0,
-            None,
-            0,
-            None,
-            Some(&qa_chat_opts(&server, true, false, false)),
-        )
-        .await
-        .unwrap();
-        for u in gen_users(&server).await {
-            assert!(!u.contains('['), "无指针命中不加前缀：{u}");
-            assert!(!u.contains("2026-11-21"), "不回落 modified_at：{u}");
-        }
-        let reqs = server.received_requests().await.unwrap();
-        assert!(
-            reqs.iter()
-                .all(|r| !r.url.path().starts_with("/api/transcripts/")),
-            "无指针不得发回溯请求（owner 反解失败同款零请求）"
-        );
-    });
-}
-
-/// 测③（M35 回溯 missing → 无前缀）：指针在场但端点回 missing（会话
-/// 无行）→ 无前缀（不猜日期、不回落 modified_at）。
-#[test]
-fn qa_context_date_missing_transcript_no_prefix() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let ds = dataset_with_answers(4);
-        let hits: Vec<_> = ds
-            .memories
-            .iter()
-            .map(|m| {
-                let mut v = dto_json(&echo_id(&m.body));
-                v["scope"] = serde_json::json!("personal:default");
-                v["sources"] = serde_json::json!(["lt:t:mac:s-1:aaaaaaaaaaaaaaaa"]);
-                v
-            })
-            .collect();
-        let server = MockServer::start().await;
-        mount_eval_surface(&server, hits, 0).await;
-        // 回溯端点恒回 200 + status=missing（内容键缺席）
-        Mock::given(method("GET"))
-            .and(path_regex(r"^/api/transcripts/"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "missing"})),
+        for case in &cases {
+            let ds = dataset_with_answers(4);
+            let hits: Vec<_> = ds
+                .memories
+                .iter()
+                .map(|m| {
+                    let mut v = dto_json(&echo_id(&m.body));
+                    // 无指针行不加 scope（旧行为原样：owner 反解面仅
+                    // 指针行需要）；指针行 personal scope（owner 反解可达）
+                    if matches!(case.sources, Sources::Lt) {
+                        v["scope"] = serde_json::json!("personal:default");
+                    }
+                    v["sources"] = serde_json::json!([match case.sources {
+                        Sources::Lt => PTR,
+                        Sources::File => "lt:file:x.md",
+                    }]);
+                    v
+                })
+                .collect();
+            let server = MockServer::start().await;
+            mount_eval_surface(&server, hits, 0).await;
+            match case.endpoint {
+                Some(Endpoint::Exact) => {
+                    mount_transcript_at_for(&server, PTR, "2026-03-15T09:00:00Z").await;
+                }
+                Some(Endpoint::Missing) => {
+                    // 回溯端点恒回 200 + status=missing（内容键缺席）
+                    Mock::given(method("GET"))
+                        .and(path_regex(r"^/api/transcripts/"))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .set_body_json(serde_json::json!({"status": "missing"})),
+                        )
+                        .mount(&server)
+                        .await;
+                }
+                None => {}
+            }
+            mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
+            eval_body(
+                &mock_backend(&server),
+                &ds,
+                "external",
+                &[5],
+                "bm25",
+                0,
+                None,
+                0,
+                None,
+                Some(&qa_chat_opts(&server, true, false, false)),
             )
-            .mount(&server)
-            .await;
-        mount_chat_qa(&server, "ans", vec!["1".to_string()]).await;
-        eval_body(
-            &mock_backend(&server),
-            &ds,
-            "external",
-            &[5],
-            "bm25",
-            0,
-            None,
-            0,
-            None,
-            Some(&qa_chat_opts(&server, true, false, false)),
-        )
-        .await
-        .unwrap();
-        for u in gen_users(&server).await {
-            assert!(!u.contains('['), "missing 指针不加前缀：{u}");
-            assert!(!u.contains("2026-11-21"), "不回落 modified_at：{u}");
+            .await
+            .unwrap();
+            let users = gen_users(&server).await;
+            if case.expect_event_prefix.is_some() {
+                assert!(!users.is_empty(), "{}：QA 链应有生成调用", case.label);
+            }
+            for u in &users {
+                if let Some(prefix) = case.expect_event_prefix {
+                    assert!(u.contains(prefix), "{}：事件时间前缀：{u}", case.label);
+                }
+                if case.expect_no_prefix_syntax {
+                    assert!(!u.contains('['), "{}：不加前缀：{u}", case.label);
+                }
+                assert!(
+                    !u.contains("2026-11-21"),
+                    "{}：modified_at 日期不得出现：{u}",
+                    case.label
+                );
+            }
+            if case.expect_zero_backtrack_requests {
+                let reqs = server.received_requests().await.unwrap();
+                assert!(
+                    reqs.iter()
+                        .all(|r| !r.url.path().starts_with("/api/transcripts/")),
+                    "{}：不得发回溯请求（owner 反解失败同款零请求）",
+                    case.label
+                );
+            }
         }
     });
 }
@@ -3532,22 +3526,29 @@ fn eval_dataset_format_flag_parses_and_requires_dataset_file() {
     );
 }
 
-/// 断言 1：--dataset-format lingtai 与缺省 auto 对同一 lingtai 文件等价
-/// ——显式 = load_dataset_file(Lingtai) 委托 parse_dataset_file 原路径；
-/// auto = 探测顶键 memories 命中后同路。既有 dataset_file 测试不改照绿
-/// 是另一半零漂移证据。
+/// dataset_format 装载面表驱动（批 14 T5 表驱动化：旧两测断言并集逐行
+/// 迁移）。Ok 行：--dataset-format lingtai 与缺省 auto 对同一 lingtai
+/// 文件等价——显式 = load_dataset_file(Lingtai) 委托 parse_dataset_file
+/// 原路径；auto = 探测顶键 memories 命中后同路（既有 dataset_file 测试
+/// 不改照绿是另一半零漂移证据）。Err 行：显式格式与文件实况不符
+/// （lingtai 文件传 locomo）→ 报错含指引（convert 解析失败路径的文案
+/// 兜底——数据源指引在转换器文案里）。
 #[test]
-fn dataset_format_lingtai_explicit_equals_auto_equals_legacy() {
+fn dataset_format_load_table_driven() {
     let dir = tempfile::tempdir().unwrap();
     let p = fixture(&dir, "lingtai.json", BENCH_DATASET_FIXTURE);
     let legacy = parse_dataset_file(&p).unwrap();
-    let (via_auto, fmt_auto) = load_external_dataset(&p, EvalDatasetFormat::Auto).unwrap();
-    let (via_explicit, fmt_explicit) =
-        load_external_dataset(&p, EvalDatasetFormat::Lingtai).unwrap();
-    assert_eq!(via_auto, legacy, "auto 探测命中 lingtai → 同结果");
-    assert_eq!(via_explicit, legacy, "显式 lingtai → 同结果（零漂移）");
-    assert_eq!(fmt_auto, "lingtai");
-    assert_eq!(fmt_explicit, "lingtai");
+    // Ok 行：auto 探测命中 lingtai 与显式 lingtai 同结果、同格式键
+    for fmt in [EvalDatasetFormat::Auto, EvalDatasetFormat::Lingtai] {
+        let (via, fmt_key) = load_external_dataset(&p, fmt).unwrap();
+        assert_eq!(via, legacy, "{fmt:?} → 同结果（零漂移）");
+        assert_eq!(fmt_key, "lingtai", "{fmt:?} → 格式键 lingtai");
+    }
+    // Err 行：显式 locomo 对 lingtai 文件 → 转换器语境化报错带数据源指引
+    let err = load_external_dataset(&p, EvalDatasetFormat::Locomo).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("LOCOMO"), "转换器语境化报错：{msg}");
+    assert!(msg.contains("数据源"), "带数据源指引：{msg}");
 }
 
 /// 断言 3：auto 探测（不传 format）命中 locomo / longmemeval——官方
@@ -3575,18 +3576,6 @@ fn dataset_format_auto_detects_locomo_and_longmemeval() {
     assert_eq!(ds_lme.cases[0].gold, vec![0]);
     assert_eq!(ds_lme.cases[0].answer.as_deref(), Some("risotto"));
     assert_eq!(ds_lme.cases[0].subset, "multi-session");
-}
-
-/// 断言 7：显式格式与文件实况不符（lingtai 文件传 locomo）→ 报错含
-/// 指引（convert 解析失败路径的文案兜底——数据源指引在转换器文案里）。
-#[test]
-fn dataset_format_explicit_mismatch_errors_with_guidance() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = fixture(&dir, "lingtai.json", BENCH_DATASET_FIXTURE);
-    let err = load_external_dataset(&p, EvalDatasetFormat::Locomo).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("LOCOMO"), "转换器语境化报错：{msg}");
-    assert!(msg.contains("数据源"), "带数据源指引：{msg}");
 }
 
 /// 断言 2：--dataset-format locomo 小样本 → 报告 dataset.format ==
