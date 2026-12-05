@@ -394,6 +394,77 @@ pub(super) struct SetStatusRequest {
     reason: Option<String>,
 }
 
+/// 批量状态翻转请求体（status-batch）：ids 上限 100（批 15 A4a）。
+#[derive(Deserialize)]
+pub(super) struct StatusBatchRequest {
+    ids: Vec<String>,
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// POST /api/memories/status-batch 批量状态翻转（批 15 A4a）：逐条
+/// 复用单条面的门（行级 admin 预取）与 `lt.set_status` 单条路径——M51
+/// 提案检测/版本链/审计事件原样生效；部分失败逐条上报互不阻断
+/// （整体恒 200）；空 ids / 超 100 / 非法 status → 400。
+pub(super) async fn status_batch(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Json(req): Json<StatusBatchRequest>,
+) -> Response {
+    const BATCH_LIMIT: usize = 100;
+    if req.ids.is_empty() || req.ids.len() > BATCH_LIMIT {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("ids 须 1..={BATCH_LIMIT} 条，收到 {}", req.ids.len())
+            })),
+        )
+            .into_response();
+    }
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let target = match MemoryStatus::from_str(&req.status) {
+        Ok(s) => s,
+        Err(e) => return error_response(anyhow::Error::new(e)),
+    };
+    let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
+    let reason = req
+        .reason
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| "status change via REST (batch)".to_string());
+    let lt = Arc::clone(&st.lt);
+    let mut results = Vec::with_capacity(req.ids.len());
+    for id in &req.ids {
+        // 预取 + 行级门（set_status 同款三分支：越权逐条 forbidden、
+        // 缺 id 透传单条路径的 NotFound、读失败 fail-closed 记 error）
+        match prefetch_denied(lt.store.get_memory_quiet(id).await, &guard, Role::Admin) {
+            Ok(Some(_)) => results.push(serde_json::json!({
+                "id": id, "ok": false, "error": "forbidden",
+            })),
+            Ok(None) => match lt.set_status(id, target.clone(), &actor, &reason).await {
+                Ok(m) => results.push(serde_json::json!({
+                    "id": id, "ok": true, "memory": to_dto(&m),
+                })),
+                Err(e) => results.push(serde_json::json!({
+                    "id": id, "ok": false, "error": e.to_string(),
+                })),
+            },
+            Err(e) => results.push(serde_json::json!({
+                "id": id, "ok": false, "error": e.to_string(),
+            })),
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "results": results })),
+    )
+        .into_response()
+}
+
 pub(super) async fn set_status(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
