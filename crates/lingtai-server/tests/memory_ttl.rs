@@ -17,11 +17,16 @@ use tower::ServiceExt;
 
 fn state_with(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
+    // 对齐 run() 无鉴权装配（R-B15-2：save 即 active 可检索——TTL
+    // 隐身断言与 status 可见性正交，语义保持）
     let backend = Arc::new(DirectBackend::new(
         lt.clone(),
         "personal:hjx",
         "default",
-        None,
+        lingtai_server::governance::effective_auto_review_policy(
+            &lingtai_server::governance::GovernanceCfg::default(),
+            false,
+        ),
     ));
     AppState {
         lt,
@@ -357,10 +362,11 @@ async fn expires_at_visible_in_list_search_and_detail() {
     //    行展示已随 Rust 版页面退役）
     let (s, v0) = req(&app, "GET", &format!("/api/memories/{ttl_id}"), None).await;
     assert_eq!(s, StatusCode::OK, "{v0}");
+    // R-B15-2：无鉴权装配缺省自动批 → active（恒落待审旧义属有鉴权形态）
     assert_eq!(
         v0["status"].as_str().unwrap(),
-        "pending",
-        "新写恒落待审：{v0}"
+        "active",
+        "无鉴权新写自动批：{v0}"
     );
 
     // 3) 批准转 active（REST PATCH）
