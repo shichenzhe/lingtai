@@ -83,3 +83,18 @@ pub(crate) fn purge_delete_sql(table: &str, pred: &str, d: &dyn Dialect) -> Stri
         _ => unreachable!("purge_delete_sql 未覆盖 PURGE_TABLES_ORDER 表：{table}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{PURGE_FULL_START, PURGE_OWNER_START, PURGE_TABLES_ORDER};
+
+    /// 段界互锁：表序插表/错档即红——段界常量是裸下标，插入或删减
+    /// 表项会让 Full/owner 档静默错段（删错表/漏删表），测试计数锁
+    /// 无法捕捉，本锁是唯一哨兵。
+    #[test]
+    fn purge_tables_order_segment_locks() {
+        assert_eq!(PURGE_TABLES_ORDER[PURGE_FULL_START], "transcripts");
+        assert_eq!(PURGE_TABLES_ORDER[PURGE_OWNER_START], "gen_cache");
+        assert_eq!(PURGE_TABLES_ORDER.len(), 11);
+    }
+}
