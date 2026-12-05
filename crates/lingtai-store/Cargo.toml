@@ -6,9 +6,11 @@ version.workspace = true
 license.workspace = true
 
 [features]
-# 测试面专用工具（pg truncate/串行锁）对跨 crate 测试的编译期门：
-# 消费方以 dev-dependencies 启用；release 构建恒关（生产二进制不含测试面）。
-test-util = []
+# 测试面专用工具（pg truncate/串行锁/双后端夹具族）对跨 crate 测试的
+# 编译期门：消费方以 dev-dependencies 启用；release 构建恒关（生产
+# 二进制不含测试面）。夹具族的 tempfile 仅随本 feature 引入（optional
+# dep——不开 feature 的生产依赖图零新增）。
+test-util = ["dep:tempfile"]
 
 [dependencies]
 lingtai-types.workspace = true
@@ -25,6 +27,7 @@ chrono.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
