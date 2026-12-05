@@ -446,8 +446,6 @@ mod m76_direct_clamp_tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
-            proposal_kind: None,
-            proposal_target: None,
         })
         .await
         .unwrap()
@@ -982,8 +980,6 @@ mod m78_operator_gate_tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
-            proposal_kind: None,
-            proposal_target: None,
         })
         .await
         .unwrap()
@@ -1258,8 +1254,6 @@ mod m92_skill_clamp_tests {
             expires_at: expires_at.map(String::from),
             trigger_at: None,
             fired_at: None,
-            proposal_kind: None,
-            proposal_target: None,
         })
         .await
         .unwrap()
@@ -1503,6 +1497,8 @@ mod m96_due_catalog_tests {
             sources: vec![],
             modified_at: "2026-12-01T00:00:00Z".into(),
             expires_at: None,
+            proposal_kind: None,
+            proposal_target: None,
             trigger_at: Some(trigger_at.into()),
             fired_at: Some("2026-12-02T00:00:00Z".into()),
         }
@@ -1595,8 +1591,6 @@ mod m96_reminder_ack_tests {
                 expires_at: None,
                 trigger_at: Some("2020-01-01T00:00:00Z".into()),
                 fired_at: None,
-                proposal_kind: None,
-                proposal_target: None,
             })
             .await
             .unwrap();

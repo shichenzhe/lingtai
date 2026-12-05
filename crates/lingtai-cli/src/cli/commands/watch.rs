@@ -1383,6 +1383,8 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            proposal_kind: None,
+            proposal_target: None,
         }
     }
 
