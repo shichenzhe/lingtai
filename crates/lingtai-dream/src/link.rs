@@ -71,7 +71,7 @@ use crate::common::{
 /// 序对位的 JSON 数组，逐元素 related/weight/reason）。
 pub const LINK_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆关联器。给你一批候选记忆对（每对一条新记忆与它的近邻），判断两条记忆是否语义相关——相关即检索时值得互相带出。
 确属相关取 related true，并给 0 到 1 之间（可取 1）的关联强度 weight 与一句话依据；不相关取 related false。
-输出：仅一个 JSON 数组，与输入候选对顺序一致，每元素 {\"related\": true, \"weight\": 0.8, \"reason\": \"一句话依据\"}，无其他文字。";
+输出：仅一个 JSON 数组，每元素回显该候选对的 idx 并给判定：{\"idx\": 0, \"related\": true, \"weight\": 0.8, \"reason\": \"一句话依据\"}——idx 必须与输入候选对的 idx 一致，无 idx 的元素将被丢弃。无其他文字。";
 
 /// 降级规则边的固定 reason（产边依据可审计——规则候选来源）。
 const RULE_REASON: &str = "rule:knn";
@@ -313,10 +313,10 @@ async fn link_owner(
                 .complete(LINK_SYSTEM_PROMPT, &payload, LINK_MAX_TOKENS)
                 .await
             {
-                Ok(raw) => match parse_verdicts(&raw, end - start) {
+                Ok(raw) => match parse_verdicts(&raw, cands.len()) {
                     Ok(vs) => {
-                        for (i, v) in vs.into_iter().enumerate() {
-                            verdicts[start + i] = v;
+                        for (idx, v) in vs {
+                            verdicts[idx] = v;
                         }
                     }
                     Err(e) => {
@@ -435,7 +435,11 @@ fn chunk_payloads(cands: &[Cand<'_>]) -> Vec<(usize, usize, String)> {
     const WRAP_OVERHEAD: usize = 18; // {"candidates":[]} 骨架 + 保险余量
     let budget = MAX_CHUNK_CHARS.saturating_sub(WRAP_OVERHEAD);
     // 序列化缓存（pair_json 只算一次——脱敏/截断是纯函数，幂等）
-    let items: Vec<String> = cands.iter().map(pair_json).collect();
+    let items: Vec<String> = cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| pair_json(c, i))
+        .collect();
     let sizes: Vec<usize> = items.iter().map(|s| s.chars().count()).collect();
 
     let mut out = Vec::new();
@@ -456,15 +460,21 @@ fn chunk_payloads(cands: &[Cand<'_>]) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// 单候选对的 JSON 文本（脱敏 + 截断后的受控形态；id 明文——判定对位键）。
-fn pair_json(c: &Cand<'_>) -> String {
+/// 单候选对的 JSON 文本（脱敏 + 截断后的受控形态；`idx` = 候选全局
+/// 序——判定对位键，verdict 必须回显才应用，批 15 B3 消位置对位）。
+fn pair_json(c: &Cand<'_>, idx: usize) -> String {
     let member = |m: &Memory| {
         let (title, body) = redact_member(m);
         let title = title.as_deref().map(|t| truncate_chars(t, MAX_TITLE_CHARS));
         let body = truncate_chars(&body, MAX_BODY_CHARS);
         serde_json::json!({"id": m.id, "title": title, "body": body}).to_string()
     };
-    format!("{{\"a\":{},\"b\":{}}}", member(c.seed), member(c.neighbor))
+    format!(
+        "{{\"idx\":{},\"a\":{},\"b\":{}}}",
+        idx,
+        member(c.seed),
+        member(c.neighbor)
+    )
 }
 
 /// 成员 title/body 脱敏（安全默认：redact_text 恒过——本 pass 签名
@@ -486,6 +496,10 @@ fn wrap_payload(items: &[String]) -> String {
 #[derive(serde::Deserialize)]
 struct RawVerdict {
     related: bool,
+    /// 候选全局序回显（对位键）：缺失/越界 → 该条丢弃（宁不建边不错
+    /// 建边）。
+    #[serde(default)]
+    idx: Option<usize>,
     #[serde(default)]
     weight: Option<f64>,
     #[serde(default)]
@@ -504,15 +518,30 @@ struct RawVerdict {
 ///   None（降级）。
 ///
 /// 整体不是 JSON 数组 → Err（调用方整块降级 + warn）。
-fn parse_verdicts(raw: &str, expect: usize) -> anyhow::Result<Vec<Option<Verdict>>> {
+fn parse_verdicts(raw: &str, expect: usize) -> anyhow::Result<Vec<(usize, Option<Verdict>)>> {
     let arr: Vec<serde_json::Value> = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a JSON array of link verdicts")?;
-    Ok(arr
-        .into_iter()
-        .take(expect)
-        .map(|v| match serde_json::from_value::<RawVerdict>(v) {
-            Ok(rv) if !rv.related => Some(Verdict::Rejected),
-            Ok(rv) => match rv.weight {
+    let mut out = Vec::new();
+    let mut unanchored = 0usize;
+    for v in arr {
+        let rv = match serde_json::from_value::<RawVerdict>(v) {
+            Ok(rv) => rv,
+            Err(_) => {
+                unanchored += 1; // 单条目解析失败：剔除不整体失败
+                continue;
+            }
+        };
+        let idx = match rv.idx {
+            Some(i) if i < expect => i,
+            _ => {
+                unanchored += 1; // 缺/越界锚：丢弃（宁不建边不错建边）
+                continue;
+            }
+        };
+        let verdict = if !rv.related {
+            Some(Verdict::Rejected)
+        } else {
+            match rv.weight {
                 Some(w) if w > 0.0 && w <= 1.0 => Some(Verdict::Confirmed(
                     w,
                     rv.reason
@@ -520,11 +549,19 @@ fn parse_verdicts(raw: &str, expect: usize) -> anyhow::Result<Vec<Option<Verdict
                         .filter(|r| !r.is_empty())
                         .unwrap_or_else(|| LLM_REASON_DEFAULT.to_string()),
                 )),
-                _ => None, // weight 缺失/越界：非法条目剔除
-            },
-            Err(_) => None, // 单条目解析失败：剔除不整体失败
-        })
-        .collect())
+                _ => None, // weight 缺失/越界：非法条目剔除（该候选降级）
+            }
+        };
+        out.push((idx, verdict));
+    }
+    if unanchored > 0 {
+        tracing::warn!(
+            unanchored,
+            expect,
+            "dream link: verdicts without valid idx dropped (positional alignment retired)"
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -561,11 +598,11 @@ mod tests {
         // 常量关键措辞抽样锁定（输出形状 spec §12.17 指定）
         assert!(LINK_SYSTEM_PROMPT.starts_with("你是 LingTai 灵台的记忆关联器"));
         assert!(LINK_SYSTEM_PROMPT.contains("语义相关"));
-        assert!(LINK_SYSTEM_PROMPT.contains("与输入候选对顺序一致"));
+        assert!(LINK_SYSTEM_PROMPT.contains("idx 必须与输入候选对的 idx 一致"));
         assert!(LINK_SYSTEM_PROMPT.contains("仅一个 JSON 数组"));
         assert!(
             LINK_SYSTEM_PROMPT
-                .contains(r#"{"related": true, "weight": 0.8, "reason": "一句话依据"}"#)
+                .contains(r#"{"idx": 0, "related": true, "weight": 0.8, "reason": "一句话依据"}"#)
         );
     }
 
@@ -593,19 +630,20 @@ mod tests {
     #[test]
     fn parse_verdicts_accepts_bare_fenced_and_chitchat() {
         let vs = parse_verdicts(
-            r#"[{"related":true,"weight":0.8,"reason":"同主题"},
-                {"related":false,"reason":"无关"}]"#,
+            r#"[{"idx":0,"related":true,"weight":0.8,"reason":"同主题"},
+                {"idx":1,"related":false,"reason":"无关"}]"#,
             2,
         )
         .unwrap();
-        assert_eq!(vs[0], Some(Verdict::Confirmed(0.8, "同主题".into())));
-        assert_eq!(vs[1], Some(Verdict::Rejected));
+        assert_eq!(vs[0], (0, Some(Verdict::Confirmed(0.8, "同主题".into()))));
+        assert_eq!(vs[1], (1, Some(Verdict::Rejected)));
         // 围栏 + 前后闲聊（复用编码级首尾定界提取）
-        let chatty = "判定完成：\n```json\n[{\"related\":true,\"weight\":1}]\n```\n以上。";
+        let chatty =
+            "判定完成：\n```json\n[{\"idx\":0,\"related\":true,\"weight\":1}]\n```\n以上。";
         let vs = parse_verdicts(chatty, 1).unwrap();
         assert_eq!(
             vs[0],
-            Some(Verdict::Confirmed(1.0, LLM_REASON_DEFAULT.into())),
+            (0, Some(Verdict::Confirmed(1.0, LLM_REASON_DEFAULT.into()))),
             "reason 缺省容忍为 llm:link"
         );
     }
@@ -615,44 +653,68 @@ mod tests {
     #[test]
     fn parse_verdicts_cleans_invalid_entries_not_whole_block() {
         let raw = r#"[
-            {"related":true,"weight":0.7,"reason":"合法确认"},
-            {"related":true,"weight":1.5,"reason":"weight 越界"},
-            {"related":true,"weight":0.0,"reason":"weight 非正"},
-            {"related":true,"reason":"缺 weight"},
-            {"related":true,"weight":0.9},
-            {"related":"yes","weight":0.9},
-            {"weight":0.9},
-            {"related":false,"weight":99,"reason":"拒绝行 weight 忽略"}
+            {"idx":0,"related":true,"weight":0.7,"reason":"合法确认"},
+            {"idx":1,"related":true,"weight":1.5,"reason":"weight 越界"},
+            {"idx":2,"related":true,"weight":0.0,"reason":"weight 非正"},
+            {"idx":3,"related":true,"reason":"缺 weight"},
+            {"idx":4,"related":true,"weight":0.9},
+            {"idx":5,"related":"yes","weight":0.9},
+            {"idx":6,"weight":0.9},
+            {"idx":7,"related":false,"weight":99,"reason":"拒绝行 weight 忽略"}
         ]"#;
         let vs = parse_verdicts(raw, 8).unwrap();
-        assert_eq!(vs.len(), 8, "条目数对齐候选数");
-        assert_eq!(vs[0], Some(Verdict::Confirmed(0.7, "合法确认".into())));
-        assert_eq!(vs[1], None, "weight > 1 剔除");
-        assert_eq!(vs[2], None, "weight ≤ 0 剔除");
-        assert_eq!(vs[3], None, "缺 weight 剔除");
+        assert_eq!(vs[0], (0, Some(Verdict::Confirmed(0.7, "合法确认".into()))));
+        assert_eq!(vs[1], (1, None), "weight > 1 剔除（该候选降级）");
+        assert_eq!(vs[2], (2, None), "weight ≤ 0 剔除");
+        assert_eq!(vs[3], (3, None), "缺 weight 剔除");
         assert_eq!(
             vs[4],
-            Some(Verdict::Confirmed(0.9, LLM_REASON_DEFAULT.into()))
+            (4, Some(Verdict::Confirmed(0.9, LLM_REASON_DEFAULT.into())))
         );
-        assert_eq!(vs[5], None, "related 类型错剔除");
-        assert_eq!(vs[6], None, "缺 related 剔除");
-        assert_eq!(vs[7], Some(Verdict::Rejected), "拒绝行 weight 非法可忽略");
+        // idx=5（related 类型错）/idx=6（缺 related）：整条反序列化失败
+        // → 无锚丢弃（序列中无该 idx 条目——与 weight 类非法的 (idx, None)
+        // 降级不同：后者锚在、verdict 无效）
+        assert!(!vs.iter().any(|(i, _)| *i == 5), "related 类型错整条丢弃");
+        assert!(!vs.iter().any(|(i, _)| *i == 6), "缺 related 整条丢弃");
+        assert_eq!(
+            vs[5],
+            (7, Some(Verdict::Rejected)),
+            "拒绝行 weight 非法可忽略"
+        );
     }
 
+    /// 批 15 B3 锚定纪律：乱序按 idx 应用；缺 idx / 越界 idx / 未知
+    /// idx 条目丢弃（宁不建边不错建边）；位置对位退役。
     #[test]
-    fn parse_verdicts_extra_entries_dropped_missing_default() {
-        // 多余条目丢弃（take expect）；缺失尾条 → None（调用方降级）
+    fn parse_verdicts_idx_anchored_out_of_order_and_unanchored_dropped() {
+        // 乱序：idx=1 在前 idx=0 在后——按 idx 锚定不按位置
+        let vs = parse_verdicts(
+            r#"[{"idx":1,"related":true,"weight":0.9,"reason":"次条"},
+                {"idx":0,"related":false,"reason":"首条"}]"#,
+            2,
+        )
+        .unwrap();
+        assert_eq!(vs[0], (1, Some(Verdict::Confirmed(0.9, "次条".into()))));
+        assert_eq!(vs[1], (0, Some(Verdict::Rejected)));
+        // 缺 idx / 越界 idx：全丢弃
+        let vs = parse_verdicts(
+            r#"[{"related":true,"weight":0.9},
+                {"idx":9,"related":true,"weight":0.8},
+                {"idx":0,"related":false}]"#,
+            2,
+        )
+        .unwrap();
+        assert_eq!(vs, vec![(0, Some(Verdict::Rejected))], "仅锚定条目存活");
+        // 旧形态（无 idx 整体）→ 空结果（全丢弃，调用方降级规则边）
         let vs = parse_verdicts(
             r#"[{"related":false},{"related":false},{"related":false}]"#,
             2,
         )
         .unwrap();
-        assert_eq!(vs, vec![Some(Verdict::Rejected), Some(Verdict::Rejected)]);
-        // 零条目输出：返回空 vec——调用方按缺尾处理（verdicts 槽保持
-        // None → 降级），与缺失尾条同链
+        assert!(vs.is_empty(), "无 idx 的旧形态整体丢弃");
+        // 零条目输出：空 vec；整体非数组 → Err
         let vs = parse_verdicts(r#"[]"#, 2).unwrap();
-        assert!(vs.is_empty(), "零条目：空 vec（缺尾由调用方降级）");
-        // 整体非数组（编码级对象形状）→ Err（整块降级由调用方 warn）
+        assert!(vs.is_empty());
         assert!(parse_verdicts(r#"{"related":true}"#, 1).is_err());
         assert!(parse_verdicts("not json", 1).is_err());
     }
@@ -661,12 +723,12 @@ mod tests {
     fn reason_truncated_and_trimmed() {
         let long_reason = "长".repeat(600);
         let vs = parse_verdicts(
-            &format!(r#"[{{"related":true,"weight":0.5,"reason":"  {long_reason}  "}}]"#),
+            &format!(r#"[{{"idx":0,"related":true,"weight":0.5,"reason":"  {long_reason}  "}}]"#),
             1,
         )
         .unwrap();
         match vs[0] {
-            Some(Verdict::Confirmed(_, ref r)) => {
+            (0, Some(Verdict::Confirmed(_, ref r))) => {
                 assert_eq!(r.chars().count(), MAX_REASON_CHARS, "reason 截断 500 chars");
             }
             ref other => panic!("应确认为边：{other:?}"),
@@ -716,7 +778,7 @@ mod tests {
         seed.title = Some("含密钥 sk-live-abcdef1234567890 的标题".into());
         seed.body = "长".repeat(1_000);
         let neighbor = mem("01b", "personal:x", "2026-11-20T00:00:01.000000000Z");
-        let s = pair_json(&cand(&seed, &neighbor));
+        let s = pair_json(&cand(&seed, &neighbor), 0);
         assert!(!s.contains("sk-live-abcdef1234567890"), "title 脱敏");
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(
