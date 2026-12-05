@@ -71,7 +71,9 @@ fn open_self_heals_dropped_mem_vec() {
     let db = dir.path().join("lingtai.db");
     let m_id = {
         let s = SqliteStore::open_with_dims(&db, 2).unwrap();
-        let m = s.add_memory(&nm("自愈前已有记忆")).unwrap();
+        let mut m0 = nm("自愈前已有记忆");
+        m0.status = MemoryStatus::Active;
+        let m = s.add_memory(&m0).unwrap();
         s.upsert_vector(&m.id, 2, &[0.6, 0.8]).unwrap();
         drop(s);
         m.id

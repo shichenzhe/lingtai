@@ -725,7 +725,9 @@ async fn pg_self_heals_dropped_memory_vectors() {
     let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
         .await
         .unwrap();
-    let m = s2.add_memory(&nm("自愈后回填的记忆")).await.unwrap();
+    let mut m_new = nm("自愈后回填的记忆");
+    m_new.status = lingtai_types::model::MemoryStatus::Active;
+    let m = s2.add_memory(&m_new).await.unwrap();
     s2.upsert_vector(&m.id, 2, &[0.7, 0.7]).await.unwrap();
     assert_eq!(s2.get_all_vectors().await.unwrap().len(), 1);
     assert!(

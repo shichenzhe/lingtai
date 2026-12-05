@@ -157,7 +157,9 @@ impl KnnFilter {
         Self {
             type_: None,
             scope: None,
-            statuses: vec![MemoryStatus::Active, MemoryStatus::Pending],
+            // 默认可见集与 MemFilter::knn_filter 的 None 分支同义
+            // （R-B15-1：pending 默认不可见，管理面走显式 statuses）
+            statuses: vec![MemoryStatus::Active],
         }
     }
 }
