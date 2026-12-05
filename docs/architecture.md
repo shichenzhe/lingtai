@@ -968,16 +968,18 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 | Entry | Landing |
 |---|---|
 | REST `POST /api/memories` (save) | Always **pending** (the review contract) |
-| MCP `memory_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs) |
+| MCP `memory_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs); **unauthenticated deployments** default-inject AutoReviewPolicy min=0.5 (self-reported confidence ≥0.5 auto-approves to active; explicit `[governance] auto_approve_min_confidence` wins; procedural is always exempt — R-B15-2) |
 | dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
 | dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
-| The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review |
+| The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review. **Source-asymmetry gate (R-B15)**: a dream-sourced new entry may not directly archive a human-curated old one (sources without dream pointers) — the supersede downgrades to new_suspect (human review); read failure of the old entry fails safe into review |
 | REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
 | The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
 | MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
 | `POST /{id}/status` / rollback | Human adjudication actions themselves |
 | UI forms | All of them edit/adjudicate/rollback (no create form) |
 | `POST /api/capture` / MCP `session_capture` | transcripts/events (not memory writes); both go through the Lingtai facade's `capture_transcript` as a single point — three-state adjudication (Unchanged/Growth/Rewrite, pure byte comparison) + on Rewrite with `[dream] invalidate_on_rewrite` (default true), old-source memories are **soft-invalidated** to conflict (`memories.invalidated` event audit; behavior identical on the REST and MCP direct sides; REST always 204, MCP replies "ok" unchanged) |
+
+**Batch-15 semantic revisions (R-B15-1/2/3)**: (1) the **default retrieval visible set is active only** — pending exits the default recall of all four retrieval roads (tantivy / pg_search / PG KNN / MCP+REST passthrough); explicit `status=pending` queries remain for the review/CLI management faces; the due-fire gate already carried `status='active'` on both backends. (2) L2 generalization (`[dream] generalize_require_approval`, default true) lands **pending** for human review — the team-wide trust boundary gets a human gate (pending skips the on-write cross-check; `false` restores the confidence route). (3) Batch adjudication: `POST /api/memories/status-batch` (≤100 ids, per-item results). (4) promote judge/share same-view: full text to the judge, redacted full text lands (no truncation split). (5) link verdicts anchor by chunk-local `idx` echo — positional alignment retired.
 
 ### 5.2 The require_approval Write Gate
 

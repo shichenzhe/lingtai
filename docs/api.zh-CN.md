@@ -39,6 +39,7 @@
 | `/api/memories/{id}` | GET | 行 scope 的 reader | 读单条；可选 `?at=` as-of 历史读 |
 | `/api/memories/{id}` | PATCH | writer+ | 编辑——先入版本链快照 |
 | `/api/memories/{id}/status` | POST | admin+ | 审核裁决；同时是提案的批准面 |
+| `/api/memories/status-batch` | POST | 逐条行级 admin（单条面同门） | 批量状态翻转——逐条结果 `{results:[{id,ok,memory?/error?}]}`，部分失败不上 4xx；ids 1..=100（空/超限/非法 status → 400）；M51 提案 apply 随单条路径 |
 | `/api/memories/{id}/ack` | POST | 行 scope 的 admin（status 面同门） | 到期提醒消费确认——`trigger_at`/`fired_at` 归零、行保留；幂等 `200 {acked:n}` |
 | `/api/memories/{id}/versions` | GET | reader | 版本链列表 |
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照 |
