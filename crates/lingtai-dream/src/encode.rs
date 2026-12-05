@@ -591,9 +591,9 @@ async fn encode_owner(
         // 水位照推）；重试仍 Err → 行级 fail 计数 +1 不推水位（批 15b
         // B2 改语义），封顶放弃。不动面：llm_error（complete Err）不
         // 重试（两分类语义不动）；空数组是合法成功不触发重试。
-        let (items, parse_bad) =
-            match parse_items(&raw, &scope, &source, valid_project(&t.project)) {
-                Ok(v) => v,
+        let (items, parse_bad) = match parse_items(&raw, &scope, &source, valid_project(&t.project))
+        {
+            Ok(v) => v,
             Err(first) => {
                 report.parse_retried += 1;
                 // warn 字段结构不动，只加 attempt 区分首次/
@@ -651,9 +651,7 @@ async fn encode_owner(
                             report.fail_capped += 1;
                             last_processed = Some(t.id.as_str());
                         } else {
-                            lt.store
-                                .set_dream_state(&fail_key, &n.to_string())
-                                .await?;
+                            lt.store.set_dream_state(&fail_key, &n.to_string()).await?;
                         }
                         continue;
                     }
@@ -693,10 +691,9 @@ async fn encode_owner(
                 // 漂移的条目照入库，重复由 merge pass 收敛——宁可重试
                 // 不可丢失的方向安全面）。scope 过滤与 transcript 级判重
                 // 同面：跨 owner 同 source 同 body 的合法条目不误杀
-                if existing
-                    .iter()
-                    .any(|e| e.body == m.body && (e.scope == scope || e.scope.starts_with(&subtree_prefix)))
-                {
+                if existing.iter().any(|e| {
+                    e.body == m.body && (e.scope == scope || e.scope.starts_with(&subtree_prefix))
+                }) {
                     report.skipped_dup_item += 1;
                     continue;
                 }
@@ -809,9 +806,7 @@ async fn encode_owner(
                     report.fail_capped += 1;
                     last_processed = Some(t.id.as_str());
                 } else {
-                    lt.store
-                        .set_dream_state(&fail_key, &n.to_string())
-                        .await?;
+                    lt.store.set_dream_state(&fail_key, &n.to_string()).await?;
                 }
             }
         }
@@ -1195,7 +1190,10 @@ mod tests {
 
         // 无围栏、纯前后闲聊同样提取
         let chatty2 = "提炼结果如下：[{\"body\":\"裸 JSON 前后带闲聊文本。\"}] 以上。";
-        assert_eq!(parse_items(chatty2, scope, source, None).unwrap().0.len(), 1);
+        assert_eq!(
+            parse_items(chatty2, scope, source, None).unwrap().0.len(),
+            1
+        );
 
         // 纯闲聊无任何 JSON 定界符 → 仍是解析失败（坏输出分类不变）
         assert!(parse_items("这段输出里没有任何 JSON 载荷", scope, source, None).is_err());
@@ -1207,8 +1205,7 @@ mod tests {
         assert!(e.to_string().contains("not a JSON array"), "{e:#}");
         // 逐条容错（批 15b B2）：空 body 校验失败按坏条跳过计——不再
         // 拖垮整批
-        let (items, bad) = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s", None)
-            .unwrap();
+        let (items, bad) = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s", None).unwrap();
         assert!(items.is_empty());
         assert_eq!(bad, 1, "validate 失败计坏条");
         // 坏条不丢好条：缺 body 坏条 + 好条共存
@@ -1525,7 +1522,10 @@ mod tests {
             "personal:alice"
         );
         assert_eq!(
-            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None).unwrap().0[0].scope,
+            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None)
+                .unwrap()
+                .0[0]
+                .scope,
             "personal:alice" // 既有测试 3 参改 4 参后 None 恒 base——零漂移锚
         );
     }

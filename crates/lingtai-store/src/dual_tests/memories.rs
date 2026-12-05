@@ -1352,7 +1352,8 @@ async fn open_proposal_for_resolves_pending_and_clears_after_archive() {
             "[{name}] 在席 pending 提案 → 提案行 id"
         );
         // 提案归档（拒绝路径）→ 无在席提案
-        b.set_status(&p.id, MemoryStatus::Archived, "test", "reject").await
+        b.set_status(&p.id, MemoryStatus::Archived, "test", "reject")
+            .await
             .unwrap_or_else(|e| panic!("[{name}] archive: {e}"));
         assert!(
             b.open_proposal_for(&t.id).await.unwrap().is_none(),

@@ -182,10 +182,17 @@ async fn edit_proposal_happy_validation_and_mutex() {
     // kind 的指针命中）→ 第二次提案 **409**（批 15b A4b：资源状态冲突升
     // 409，body 带 existing_proposal_id 供前端跳转在席提案）
     let resp = propose_edit(&app, &t, "另一份提案内容，长度足够通过校验").await;
-    assert_eq!(resp.status(), StatusCode::CONFLICT, "二次提案应被互斥拒（409）");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "二次提案应被互斥拒（409）"
+    );
     let dup = json_body(resp).await;
     assert!(
-        dup["error"].as_str().unwrap_or_default().contains("an open proposal already exists"),
+        dup["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("an open proposal already exists"),
         "互斥文案逐字命中：{dup}"
     );
     assert_eq!(
@@ -202,7 +209,11 @@ async fn edit_proposal_happy_validation_and_mutex() {
         r#"{"reason":"内容过时应废弃"}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::CONFLICT, "跨 kind 互斥同拒（409）");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "跨 kind 互斥同拒（409）"
+    );
     let dup2 = json_body(resp).await;
     assert_eq!(
         dup2["existing_proposal_id"].as_str(),

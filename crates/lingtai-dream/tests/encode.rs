@@ -3210,10 +3210,9 @@ async fn partial_failure_retries_next_round_and_recovers() {
     assert_eq!(watermark(&lt).await, None, "失败轮不推水位");
     assert_eq!(fail_count(&lt, &t.id).await.as_deref(), Some("1"));
 
-    let (_s, good_chat) = chat_returning(
-        r#"[{"title":"恢复","body":"重试恢复条目。","tags":[],"type":"episodic"}]"#,
-    )
-    .await;
+    let (_s, good_chat) =
+        chat_returning(r#"[{"title":"恢复","body":"重试恢复条目。","tags":[],"type":"episodic"}]"#)
+            .await;
     let rep2 = encode_pass(
         Arc::clone(&lt),
         &good_chat,
@@ -3279,14 +3278,8 @@ async fn fail_caps_at_three_and_abandons_transcript() {
     }
 
     // 重置行水位强制重扫：哈希水位在位 → 同哈希 NOOP
-    lt.store
-        .set_dream_state("enc:o:default", "")
-        .await
-        .unwrap();
-    lt.store
-        .delete_dream_state("enc:o:default")
-        .await
-        .unwrap();
+    lt.store.set_dream_state("enc:o:default", "").await.unwrap();
+    lt.store.delete_dream_state("enc:o:default").await.unwrap();
     let rep4 = encode_pass(
         Arc::clone(&lt),
         &bad_chat,

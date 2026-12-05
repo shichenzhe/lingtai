@@ -135,8 +135,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         fired_at: m.fired_at.clone(),
         proposal_kind: lingtai_types::model::proposal_kind_of(&m.sources)
             .map(|(k, _)| k.as_str().to_string()),
-        proposal_target: lingtai_types::model::proposal_kind_of(&m.sources)
-            .map(|(_, t)| t),
+        proposal_target: lingtai_types::model::proposal_kind_of(&m.sources).map(|(_, t)| t),
     }
 }
 

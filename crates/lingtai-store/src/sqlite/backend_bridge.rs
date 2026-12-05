@@ -971,10 +971,8 @@ impl StoreBackend for SqliteStore {
         let store = self.clone();
         let owner = owner.map(str::to_string);
         let statuses = statuses.to_vec();
-        on_blocking_pool(move || {
-            store.list_conflicts(owner.as_deref(), &statuses, limit, offset)
-        })
-        .await
+        on_blocking_pool(move || store.list_conflicts(owner.as_deref(), &statuses, limit, offset))
+            .await
     }
 
     async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {

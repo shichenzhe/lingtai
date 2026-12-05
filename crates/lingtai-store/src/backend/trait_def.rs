@@ -1187,8 +1187,7 @@ pub trait StoreBackend: Send + Sync {
     /// `propose_memory_edit` 单开互斥检查同判据）；无在席提案 → None。
     /// 批 15b A4b：提案互斥 409 body 的 `existing_proposal_id` 数据源
     /// （proposal 已归档/批准 → None）。
-    async fn open_proposal_for(&self, target_id: &str)
-    -> anyhow::Result<Option<String>>;
+    async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>>;
 
     /// 按 id 原样读矛盾记录；未命中 → `None`。kind/status 坏值（外部
     /// 手工改库绕过 CHECK 的理论残态）→ 数据损坏 `CoreError::Invalid`

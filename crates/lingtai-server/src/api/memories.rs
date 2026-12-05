@@ -346,7 +346,13 @@ async fn proposal_conflict_response(
     if !is_mutex {
         return error_response(e);
     }
-    let existing = st.lt.store.open_proposal_for(target_id).await.ok().flatten();
+    let existing = st
+        .lt
+        .store
+        .open_proposal_for(target_id)
+        .await
+        .ok()
+        .flatten();
     let mut body = serde_json::json!({ "error": e.to_string() });
     if let Some(pid) = existing {
         body["existing_proposal_id"] = serde_json::json!(pid);

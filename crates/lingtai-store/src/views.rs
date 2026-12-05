@@ -656,7 +656,9 @@ impl ConflictsRef<'_> {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>> {
-        self.inner.list_conflicts(owner, statuses, limit, offset).await
+        self.inner
+            .list_conflicts(owner, statuses, limit, offset)
+            .await
     }
 
     /// 目标记忆的在席提案行 id（批 15b A4b：提案互斥 409 数据源）。

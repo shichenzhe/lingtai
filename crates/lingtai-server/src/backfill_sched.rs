@@ -24,7 +24,10 @@ const BACKFILL_BATCH: usize = 32;
 /// 启动嵌入回填循环（run() 挂点）。`backfill_secs = 0` → 不 spawn
 /// （控制意图明确）；间隔钳 ≥60；首个 tick 立即（interval 语义——停机
 /// 窗口落下的缺行首轮即收敛）。
-pub fn spawn_backfill_scheduler(state: AppState, backfill_secs: u64) -> tokio::task::JoinHandle<()> {
+pub fn spawn_backfill_scheduler(
+    state: AppState,
+    backfill_secs: u64,
+) -> tokio::task::JoinHandle<()> {
     if backfill_secs == 0 {
         return tokio::spawn(async {
             tracing::info!("embed backfill 调度关闭：backfill_secs = 0（不进入循环）");
@@ -42,9 +45,7 @@ pub fn spawn_backfill_scheduler(state: AppState, backfill_secs: u64) -> tokio::t
             );
             Some(state)
         },
-        |st: &mut Arc<AppState>, _first: bool| {
-            crate::sched::boxed(tick(&*st))
-        },
+        |st: &mut Arc<AppState>, _first: bool| crate::sched::boxed(tick(&*st)),
     )
 }
 

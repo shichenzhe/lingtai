@@ -79,7 +79,10 @@ impl PgStore {
 
     /// 目标记忆的在席提案行 id（sqlite 同形——jsonb 存在性双前缀判据，
     /// 与 propose 单开互斥检查同源）。
-    pub(crate) async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
+    pub(crate) async fn open_proposal_for(
+        &self,
+        target_id: &str,
+    ) -> anyhow::Result<Option<String>> {
         let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
         let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
         let id: Option<String> = sqlx::query_scalar(
