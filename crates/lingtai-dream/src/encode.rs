@@ -149,6 +149,20 @@ pub fn encode_session_key(owner: &str, machine: &str, session_id: &str) -> Strin
     format!("enc:o:{owner}:t:{machine}:{session_id}")
 }
 
+/// dream_state 表中的行级 fail 计数键（批 15b B2）：`enc:fail:<owner>:<rowid>`
+/// → 该 transcript 行连续有损轮数（整体 parse 失败 / 部分坏条 / 部分 add
+/// 失败均 +1）。达 [`ENCODE_FAIL_CAP`] 封顶推水位放弃；全成轮清零。
+/// 锚行 id 而非会话哈希：重捕获换行 id 后从零计数（新行新机会）。
+pub fn encode_fail_key(owner: &str, rowid: &str) -> String {
+    format!("enc:fail:{owner}:{rowid}")
+}
+
+/// 行级 fail 计数封顶（批 15b B2 规则 3）：连续有损 ≥3 → 推水位放弃该
+/// transcript（防坏输出永久阻塞队列反复烧 LLM），error 日志 + fail_capped
+/// 计数。3 的量纲：parse-fail 单次重试机制（轮内两连败）+ 跨轮一机会，
+/// 封顶前合计至多 4 次 LLM 调用/坏行。
+pub const ENCODE_FAIL_CAP: u32 = 3;
+
 /// content 的 FNV-1a 64 十六进制（16 位定宽小写；非安全边界——内容寻址
 /// 判重用，与 serve l0 指纹 / 升级级 `ug:` 键同款确定性哈希族，跨进程/
 /// 跨编译版本稳定）。
@@ -212,6 +226,19 @@ pub struct EncodeReport {
     /// 对账失败跳过数（LLM 4xx/5xx/不可达、解析失败、动作落库失败、
     /// 检索失败——钩子失败一律计数跳过不阻断 encode 主路）。
     pub on_write_errors: usize,
+    /// 输出数组中个别坏条（缺 body/字段类型错）跳过数——逐条容错
+    /// （批 15b B2 洞②）：坏条不拖垮整批，好条照入库；有坏条 = 有损
+    /// 轮 → fail 计数 +1 不推水位，下轮重扫重试。
+    pub skipped_bad_item: usize,
+    /// 单条 add 落库失败数（批 15b B2 洞③）：不再 `?` bail 整轮——
+    /// warn 后继续落后续条目；有失败 = 有损轮 → fail 计数 +1。
+    pub add_failed: usize,
+    /// 行级 fail 计数达 3 封顶放弃的 transcript 数——推水位放弃
+    /// （防坏 transcript 永久阻塞队列烧 LLM 钱）+ error 日志。
+    pub fail_capped: usize,
+    /// 有损轮重扫时同 source 已入库 body 命中的条目级判重跳过数
+    /// （好条不重复入库；重采样 body 漂移的条目照入库由 merge 收敛）。
+    pub skipped_dup_item: usize,
 }
 
 /// LLM 单条输出的元素形状（title/tags/project/type 可缺省；wire 的
@@ -400,6 +427,10 @@ pub async fn encode_pass(
         total.on_write_superseded += rep.on_write_superseded;
         total.on_write_flagged += rep.on_write_flagged;
         total.on_write_errors += rep.on_write_errors;
+        total.skipped_bad_item += rep.skipped_bad_item;
+        total.add_failed += rep.add_failed;
+        total.fail_capped += rep.fail_capped;
+        total.skipped_dup_item += rep.skipped_dup_item;
     }
     Ok(total)
 }
@@ -495,15 +526,24 @@ async fn encode_owner(
         // project 打标后本人产物可能落 `base:<project>` 三段子 scope，仅比
         // base 两段会漏判重（重扫同 transcript 新建重复条目），故命中面 =
         // base 精确 ∪ `base:` 前缀子树；跨 owner 子树仍互不命中。default =
-        // 共享租户，本人子树内全量命中语义不变
+        // 共享租户，本人子树内全量命中语义不变。
+        //
+        // 行级 fail 计数在途（批 15b B2）：命中但 fail>0 = 上轮部分成功
+        // 有损失——**不整条 skip**（否则损失条目静默永久丢失，洞③ 收口），
+        // 改走主链重试（好条经条目级 body 判重 skip，见入库循环）。
         let subtree_prefix = format!("{scope}:");
-        let dup = lt
+        let fail_key = encode_fail_key(owner, &t.id);
+        let fail_n: u32 = lt
             .store
-            .memories_by_source_prefix(&source)
+            .get_dream_state(&fail_key)
             .await?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let existing = lt.store.memories_by_source_prefix(&source).await?;
+        let dup = existing
             .iter()
             .any(|m| m.scope == scope || m.scope.starts_with(&subtree_prefix));
-        if dup {
+        if dup && fail_n == 0 {
             lt.store.set_dream_state(&enc_key, &hash).await?;
             tracing::debug!(transcript_id = %t.id, owner, "dream encode: duplicate transcript; skip");
             report.skipped_dup += 1;
@@ -548,11 +588,12 @@ async fn encode_owner(
         // `[` 单字符极早停——temperature 0.2 概率性而非输入确定性，
         // 12609 字符 fail 段重放 3/3 成功；容错键名扩展判负——无样本
         // 支撑，不盲改键名）。重试成功 → 走下方正常入库路（会话哈希
-        // 水位照推）；重试仍 Err → skip 推水位（现状语义）。不动面：
-        // llm_error（complete Err）不重试（两分类语义不动）；空数组是
-        // 合法成功不触发重试。
-        let items = match parse_items(&raw, &scope, &source, valid_project(&t.project)) {
-            Ok(items) => items,
+        // 水位照推）；重试仍 Err → 行级 fail 计数 +1 不推水位（批 15b
+        // B2 改语义），封顶放弃。不动面：llm_error（complete Err）不
+        // 重试（两分类语义不动）；空数组是合法成功不触发重试。
+        let (items, parse_bad) =
+            match parse_items(&raw, &scope, &source, valid_project(&t.project)) {
+                Ok(v) => v,
             Err(first) => {
                 report.parse_retried += 1;
                 // warn 字段结构不动，只加 attempt 区分首次/
@@ -586,27 +627,46 @@ async fn encode_owner(
                     }
                 };
                 match parse_items(&raw, &scope, &source, valid_project(&t.project)) {
-                    Ok(items) => items,
+                    Ok(v) => v,
                     Err(e) => {
                         // raw_head 是脱敏链下游的观测——
                         // encode 输入 transcript 已过 serve redact（缺省
                         // true），此处落的是脱敏后文本；redact=false 部署的
                         // 日志暴露属部署方裁定。前 200 chars 与主链 24k 同走
                         // truncate_chars（char_indices 边界安全）。
+                        // 行级 fail 计数（批 15b B2 洞①收口）：不再无条件
+                        // 推水位——计数 +1 不推，下轮重扫再试；达
+                        // [`ENCODE_FAIL_CAP`] 封顶推水位放弃（error 日志）。
                         tracing::warn!(transcript_id = %t.id, owner, error = %e, attempt = 2,
                             raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
-                            "dream encode: LLM output not a valid memory array; skip transcript \
-                             (watermark advances)");
+                            "dream encode: LLM output not a valid memory array; \
+                             fail count +1 (watermark holds)");
                         report.skipped_parse_fail += 1;
-                        last_processed = Some(t.id.as_str());
+                        let n = fail_n + 1;
+                        if n >= ENCODE_FAIL_CAP {
+                            lt.store.set_dream_state(&enc_key, &hash).await?;
+                            lt.store.delete_dream_state(&fail_key).await?;
+                            tracing::error!(transcript_id = %t.id, owner, fails = n,
+                                "dream encode: row fail cap reached; abandon transcript");
+                            report.fail_capped += 1;
+                            last_processed = Some(t.id.as_str());
+                        } else {
+                            lt.store
+                                .set_dream_state(&fail_key, &n.to_string())
+                                .await?;
+                        }
                         continue;
                     }
                 }
             }
         };
-        // 正常入库路（首过成功与重试成功共用；空数组合法成功同途）
+        // 正常入库路（首过成功与重试成功共用；空数组合法成功同途）。
+        // 行级容错（批 15b B2）：条目级 body 判重（有损重扫轮好条不
+        // 重复入库）+ add 失败不 bail（坏条计数继续）；轮末按
+        // 全成 / 有损 / 封顶 三态收水位。
         {
-            let created = items.len();
+            let mut created = 0usize;
+            let mut add_failed = 0usize;
             for mut m in items {
                 // prospective memory trigger_at fail-open：LLM 附带
                 // 的触发时刻经归一单点校验——非法（非 RFC3339）字段丢弃、
@@ -628,7 +688,30 @@ async fn encode_owner(
                         report.redacted += n;
                     }
                 }
-                let mem = lt.add(m).await?;
+                // 条目级判重（有损重扫轮）：同 source 已入库 body 逐字节
+                // 相同 = 上轮落成的好条 → skip 不重复入库（重采样 body
+                // 漂移的条目照入库，重复由 merge pass 收敛——宁可重试
+                // 不可丢失的方向安全面）。scope 过滤与 transcript 级判重
+                // 同面：跨 owner 同 source 同 body 的合法条目不误杀
+                if existing
+                    .iter()
+                    .any(|e| e.body == m.body && (e.scope == scope || e.scope.starts_with(&subtree_prefix)))
+                {
+                    report.skipped_dup_item += 1;
+                    continue;
+                }
+                let mem = match lt.add(m).await {
+                    Ok(mem) => mem,
+                    Err(e) => {
+                        // add 失败不 bail（批 15b B2 洞③）：计数继续落
+                        // 后续条目；本轮有损 → fail 计数 +1 不推水位
+                        tracing::warn!(transcript_id = %t.id, owner, error = %e,
+                            "dream encode: add failed for item; continue with rest");
+                        add_failed += 1;
+                        continue;
+                    }
+                };
+                created += 1;
                 // 自动批准审计事件（spec §B1）——每条新记忆逐条照落
                 // memories.approved（actor=dream，payload 带 pipeline/
                 // reason `auto:` 前缀，additive 区分人工批准）。事件失败
@@ -700,10 +783,37 @@ async fn encode_owner(
                 }
             }
             report.memories_created += created;
-            // 编码成功（含空数组产出）：推进该会话"最近已编码"哈希水位
-            // ——下次同内容（换行 id 的重捕获）在此整条 NOOP
-            lt.store.set_dream_state(&enc_key, &hash).await?;
-            last_processed = Some(t.id.as_str());
+            report.skipped_bad_item += parse_bad;
+            report.add_failed += add_failed;
+            let lost = parse_bad + add_failed;
+            if lost == 0 {
+                // 全成（含空数组产出）：推进该会话"最近已编码"哈希水位
+                // ——下次同内容（换行 id 的重捕获）在此整条 NOOP；清
+                // 行级 fail 计数（有损史收敛）
+                lt.store.set_dream_state(&enc_key, &hash).await?;
+                if fail_n > 0 {
+                    lt.store.delete_dream_state(&fail_key).await?;
+                }
+                last_processed = Some(t.id.as_str());
+            } else {
+                // 有损轮：fail 计数 +1、不推行水位不写哈希水位——下轮
+                // 重扫同 transcript（好条 body 判重 skip，损失条目重试）；
+                // 达封顶推水位放弃（防坏 transcript 永久阻塞队列烧 LLM）
+                let n = fail_n + 1;
+                if n >= ENCODE_FAIL_CAP {
+                    lt.store.set_dream_state(&enc_key, &hash).await?;
+                    lt.store.delete_dream_state(&fail_key).await?;
+                    tracing::error!(transcript_id = %t.id, owner, fails = n,
+                        lost,
+                        "dream encode: row fail cap reached; abandon transcript");
+                    report.fail_capped += 1;
+                    last_processed = Some(t.id.as_str());
+                } else {
+                    lt.store
+                        .set_dream_state(&fail_key, &n.to_string())
+                        .await?;
+                }
+            }
         }
     }
 
@@ -728,13 +838,25 @@ async fn encode_owner(
             "on_write_superseded": report.on_write_superseded,
             "on_write_flagged": report.on_write_flagged,
             "on_write_errors": report.on_write_errors,
+            // 行级 fail 计数三键（批 15b B2，additive）
+            "skipped_bad_item": report.skipped_bad_item,
+            "add_failed": report.add_failed,
+            "fail_capped": report.fail_capped,
+            "skipped_dup_item": report.skipped_dup_item,
         });
-        lt.append_event(NewEvent {
-            kind: crate::EVENT_DREAM_ENCODE.into(),
-            actor: "dream".into(),
-            payload,
-        })
-        .await?;
+        // 事件 append 非阻断（批 15b B2 洞④）：失败 warn 继续——`?` bail
+        // 会令调度层日志 "watermark unchanged" 与实际状态相反
+        if let Err(e) = lt
+            .append_event(NewEvent {
+                kind: crate::EVENT_DREAM_ENCODE.into(),
+                actor: "dream".into(),
+                payload,
+            })
+            .await
+        {
+            tracing::warn!(owner, error = %e,
+                "dream encode: append dream.encode event failed; encode round complete");
+        }
     } else if let Some(last) = transcripts.last() {
         // 本窗零本人行：游标推进到窗尾（防饥饿，见函数文档）。稳态安静：
         // 不落事件、不计报告。
@@ -796,38 +918,59 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// [`ENCODE_PROSPECTIVE_ADDENDUM`] 指引）原样透传进 NewMemory——
 /// 「解析后校验」分层（brief 步骤 3）：归一与 fail-open（非法字段丢弃、
 /// 行保留、计数）在 encode_owner 消费面（[`normalize_or_drop_trigger_at`]）。
+///
+/// 逐条容错（批 15b B2 洞②）：数组体内**逐条**反序列化与校验——坏条
+/// （缺 body/字段类型错/validate 失败）跳过并计入返回的坏条数，好条
+/// 照常构造（沿 entity.rs 逐条容错模式；改前 `Vec<RawItem>` 整体
+/// all-or-nothing——1 条坏 9 条好陪葬）。顶层既非数组亦非包裹对象仍
+/// 整体 Err（结构坏走 parse-fail 重试路径，与条目级坏分流）。空数组
+/// （合法成功）与全坏（bad>0 且零好条）都走 Ok 返回——有损与否由
+/// 调用方按 bad 数裁决水位。
+///
+/// 返回 `(好条目, 坏条数)`。
+#[allow(clippy::type_complexity)]
 fn parse_items(
     raw: &str,
     scope: &str,
     source: &str,
     dir_project: Option<&str>,
-) -> anyhow::Result<Vec<NewMemory>> {
+) -> anyhow::Result<(Vec<NewMemory>, usize)> {
     let v: serde_json::Value = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a JSON array of memory items")?;
-    let (items, wrapped_project): (Vec<RawItem>, Option<&str>) = if v.is_array() {
-        (
-            serde_json::from_value(v).context("LLM output is not a JSON array of memory items")?,
-            None,
-        )
+    // 数组体先取裸 Value 列表（数组/包裹两形态），条目构造逐条容错
+    let (raw_values, wrapped_project): (Vec<serde_json::Value>, Option<&str>) = if v.is_array() {
+        (v.as_array().unwrap().clone(), None)
     } else if let serde_json::Value::Object(map) = &v {
         let data = map.get("data").context(
             "LLM output is a JSON object without a \"data\" array \
              (wrapped shape must be {\"project\"?, \"data\": [...]})",
         )?;
-        let items = serde_json::from_value(data.clone())
-            .context("LLM output \"data\" is not a JSON array of memory items")?;
+        let values = data
+            .as_array()
+            .context("LLM output \"data\" is not a JSON array of memory items")?
+            .clone();
         // 顶层 project 防呆同元素级（valid_project：trim/无冒号/≤64），
         // 非法忽略不落段
         let wp = map
             .get("project")
             .and_then(serde_json::Value::as_str)
             .and_then(valid_project);
-        (items, wp)
+        (values, wp)
     } else {
         anyhow::bail!("LLM output is neither a JSON array nor a wrapped {{\"data\"}} object");
     };
-    let mut out = Vec::with_capacity(items.len());
-    for (i, it) in items.into_iter().enumerate() {
+    let mut out = Vec::with_capacity(raw_values.len());
+    let mut bad = 0usize;
+    for (i, rv) in raw_values.into_iter().enumerate() {
+        let it: RawItem = match serde_json::from_value(rv) {
+            Ok(it) => it,
+            Err(e) => {
+                bad += 1;
+                tracing::warn!(item = i, error = %e,
+                    "dream encode: bad memory item skipped (row-level tolerance)");
+                continue;
+            }
+        };
         let title = it
             .title
             .map(|s| s.trim().to_string())
@@ -868,11 +1011,16 @@ fn parse_items(
             trigger_at: it.trigger_at,
             fired_at: None,
         };
-        m.validate()
-            .with_context(|| format!("LLM memory item #{i} failed validation"))?;
+        if let Err(e) = m.validate() {
+            // 逐条容错：validate 失败按坏条跳过计（不再拖垮整批）
+            bad += 1;
+            tracing::warn!(item = i, error = %e,
+                "dream encode: memory item failed validation; skipped");
+            continue;
+        }
         out.push(m);
     }
-    Ok(out)
+    Ok((out, bad))
 }
 
 #[cfg(test)]
@@ -989,9 +1137,11 @@ mod tests {
     fn parse_items_accepts_optional_fields_and_empty_array() {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
-        let none = parse_items("[]", scope, source, None).unwrap();
+        let (none, bad) = parse_items("[]", scope, source, None).unwrap();
         assert!(none.is_empty());
-        let one = parse_items(r#"[{"body":"统一用 pnpm。"}]"#, scope, source, None).unwrap();
+        assert_eq!(bad, 0);
+        let (one, bad) = parse_items(r#"[{"body":"统一用 pnpm。"}]"#, scope, source, None).unwrap();
+        assert_eq!(bad, 0);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].title, None);
         assert!(one[0].tags.is_empty());
@@ -1008,19 +1158,22 @@ mod tests {
         // ```json 围栏 + 尾随 ```：正常解析入库
         let fenced =
             "```json\n[{\"title\":\"选型\",\"body\":\"统一用 pnpm。\",\"tags\":[\"工程\"]}]\n```";
-        let items = parse_items(fenced, scope, source, None).unwrap();
+        let (items, bad) = parse_items(fenced, scope, source, None).unwrap();
         assert_eq!(items.len(), 1);
+        assert_eq!(bad, 0);
         assert_eq!(items[0].title.as_deref(), Some("选型"));
         // 无语言标注的围栏 + 前后空白
         assert!(
             parse_items("  ```\n[]\n```  ", scope, source, None)
                 .unwrap()
+                .0
                 .is_empty()
         );
         // 缺尾栏（截断输出）：剥前导行后照常解析
         assert_eq!(
             parse_items("```json\n[{\"body\":\"内容。\"}]", scope, source, None)
                 .unwrap()
+                .0
                 .len(),
             1
         );
@@ -1035,24 +1188,39 @@ mod tests {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
         let chatty = "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊\",\"body\":\"围栏前后有闲聊文本也要能入库。\"}]\n```\n希望对你有帮助。";
-        let items = parse_items(chatty, scope, source, None).unwrap();
+        let (items, bad) = parse_items(chatty, scope, source, None).unwrap();
         assert_eq!(items.len(), 1);
+        assert_eq!(bad, 0);
         assert_eq!(items[0].title.as_deref(), Some("闲聊"));
 
         // 无围栏、纯前后闲聊同样提取
         let chatty2 = "提炼结果如下：[{\"body\":\"裸 JSON 前后带闲聊文本。\"}] 以上。";
-        assert_eq!(parse_items(chatty2, scope, source, None).unwrap().len(), 1);
+        assert_eq!(parse_items(chatty2, scope, source, None).unwrap().0.len(), 1);
 
         // 纯闲聊无任何 JSON 定界符 → 仍是解析失败（坏输出分类不变）
         assert!(parse_items("这段输出里没有任何 JSON 载荷", scope, source, None).is_err());
     }
 
     #[test]
-    fn parse_items_rejects_bad_json_and_empty_body() {
+    fn parse_items_rejects_bad_json_and_counts_bad_items() {
         let e = parse_items("not json", "personal:hjx", "s", None).unwrap_err();
         assert!(e.to_string().contains("not a JSON array"), "{e:#}");
-        let e = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s", None).unwrap_err();
-        assert!(e.to_string().contains("validation"), "{e:#}");
+        // 逐条容错（批 15b B2）：空 body 校验失败按坏条跳过计——不再
+        // 拖垮整批
+        let (items, bad) = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s", None)
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(bad, 1, "validate 失败计坏条");
+        // 坏条不丢好条：缺 body 坏条 + 好条共存
+        let (items, bad) = parse_items(
+            r#"[{"title":"坏"},{"body":"好条。"}]"#,
+            "personal:hjx",
+            "s",
+            None,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1, "好条照常构造");
+        assert_eq!(bad, 1);
     }
 
     // ---- M35（T2 评审第二刀）：包裹 {project,data} 形态容错 ----
@@ -1067,15 +1235,16 @@ mod tests {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
         let raw = r#"{"project": "lingtai", "data": [{"title": "选型", "body": "统一用 pnpm。"}]}"#;
-        let items = parse_items(raw, scope, source, None).unwrap();
+        let (items, bad) = parse_items(raw, scope, source, None).unwrap();
         assert_eq!(items.len(), 1);
+        assert_eq!(bad, 0);
         assert_eq!(
             items[0].scope, "personal:hjx:lingtai",
             "顶层合法 project 作缺省应用"
         );
         // 顶层非法 project（含冒号 → 伪造第四段）→ 忽略，元素落 base
         let raw_bad = r#"{"project": "a:b", "data": [{"body": "内容。"}]}"#;
-        let items = parse_items(raw_bad, scope, source, None).unwrap();
+        let (items, _) = parse_items(raw_bad, scope, source, None).unwrap();
         assert_eq!(
             items[0].scope, "personal:hjx",
             "顶层非法 project 忽略不落段"
@@ -1084,6 +1253,7 @@ mod tests {
         assert!(
             parse_items(r#"{"project": "lingtai", "data": []}"#, scope, source, None)
                 .unwrap()
+                .0
                 .is_empty()
         );
     }
@@ -1098,7 +1268,7 @@ mod tests {
             {"body": "无元素级，吃顶层缺省。"},
             {"body": "元素级非法（含冒号），退顶层缺省。", "project": "x:y"}
         ]}"#;
-        let items = parse_items(raw, scope, source, None).unwrap();
+        let (items, _) = parse_items(raw, scope, source, None).unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].scope, "personal:hjx:mcp-gateway", "元素级优先");
         assert_eq!(items[1].scope, "personal:hjx:lingtai", "无元素级吃顶层缺省");
@@ -1142,7 +1312,7 @@ mod tests {
         let base = "personal:hjx";
         let source = "lt:t:mac-1:s-1:01jd";
         // M32: 项目打标（spec §A1-2）
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body":"统一用 pnpm。","project":"lingtai"}]"#,
             base,
             source,
@@ -1155,7 +1325,7 @@ mod tests {
             "project 非空合法 → base:project 三段子 scope"
         );
         // 首尾空白 trim 后仍生效（slug 形态归一）
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body":"统一用 pnpm。","project":"  lingtai  "}]"#,
             base,
             source,
@@ -1175,7 +1345,7 @@ mod tests {
             r#"[{"body":"统一用 pnpm。"}]"#,
             r#"[{"body":"统一用 pnpm。","project":""}]"#,
         ] {
-            let items = parse_items(raw, base, source, None).unwrap();
+            let (items, _) = parse_items(raw, base, source, None).unwrap();
             // M32: 项目打标（spec §A1-2）
             assert_eq!(items[0].scope, base, "无/空 project → 两段 base 不漂移");
         }
@@ -1197,14 +1367,14 @@ mod tests {
             (overlong_raw.as_str(), "超长 >64 chars"),
             (r#"[{"body":"统一用 pnpm。","project":"   "}]"#, "纯空白"),
         ] {
-            let items = parse_items(raw, base, source, None).unwrap();
+            let (items, _) = parse_items(raw, base, source, None).unwrap();
             // M32: 项目打标（spec §A1-2）
             assert_eq!(items[0].scope, base, "非法 project（{why}）按空处理");
         }
         // 64 chars 边界恰好放行（≤64 含边界）
         let edge = "p".repeat(64);
         let edge_raw = format!(r#"[{{"body":"统一用 pnpm。","project":"{edge}"}}]"#);
-        let items = parse_items(&edge_raw, base, source, None).unwrap();
+        let (items, _) = parse_items(&edge_raw, base, source, None).unwrap();
         assert_eq!(items[0].scope, format!("{base}:{edge}"));
     }
 
@@ -1215,7 +1385,7 @@ mod tests {
     fn parse_items_tolerates_explicit_null_project() {
         let base = "personal:hjx";
         let source = "lt:t:mac-1:s-1:01jd";
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body":"统一用 pnpm。","project":null}]"#,
             base,
             source,
@@ -1226,7 +1396,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].scope, base);
         // null 与其它条目混排同样整批容忍
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body":"统一用 pnpm。","project":null},{"body":"统一用 pnpm。","project":"lingtai"}]"#,
             base,
             source,
@@ -1273,7 +1443,7 @@ mod tests {
     fn parse_items_maps_wire_type_to_user_and_feedback() {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:s-1:01jd";
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[
             {"body":"用户表达偏好：统一用 pnpm。","type":"user"},
             {"body":"用户反馈：周报太长，要精简。","type":"feedback"},
@@ -1306,7 +1476,7 @@ mod tests {
             r#"[{"body":"统一用 pnpm。"}]"#,
             r#"[{"body":"统一用 pnpm。","type":null}]"#,
         ] {
-            let items = parse_items(raw, scope, source, None).unwrap();
+            let (items, _) = parse_items(raw, scope, source, None).unwrap();
             assert_eq!(
                 items[0].type_,
                 MemoryType::Episodic,
@@ -1323,7 +1493,7 @@ mod tests {
     /// （零漂移锚——空/非法 project 列的 transcript 行为与改前一致）。
     #[test]
     fn parse_items_dir_project_fallback_applies_when_llm_silent() {
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body": "PG 备份须 pg_dump -Fc"}]"#,
             "personal:alice",
             "s",
@@ -1335,7 +1505,7 @@ mod tests {
 
     #[test]
     fn parse_items_dir_project_ignored_when_llm_wins() {
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body": "x", "project": "mcp-gateway"}]"#,
             "personal:alice",
             "s",
@@ -1348,12 +1518,14 @@ mod tests {
     #[test]
     fn parse_items_dir_project_invalid_falls_to_base() {
         assert_eq!(
-            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", Some("bad:slug")).unwrap()[0]
+            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", Some("bad:slug"))
+                .unwrap()
+                .0[0]
                 .scope,
             "personal:alice"
         );
         assert_eq!(
-            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None).unwrap()[0].scope,
+            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None).unwrap().0[0].scope,
             "personal:alice" // 既有测试 3 参改 4 参后 None 恒 base——零漂移锚
         );
     }
@@ -1368,7 +1540,7 @@ mod tests {
     fn parse_items_accepts_trigger_at_wire_field() {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:s-1:01jd";
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body":"周五记得和小王复盘。","trigger_at":"2026-12-05T00:00:00Z"}]"#,
             scope,
             source,
@@ -1380,7 +1552,7 @@ mod tests {
             Some("2026-12-05T00:00:00Z"),
             "wire 值原样透传（归一在消费面）"
         );
-        let items = parse_items(
+        let (items, _) = parse_items(
             r#"[{"body":"周五记得和小王复盘。","trigger_at":null}]"#,
             scope,
             source,
@@ -1388,7 +1560,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(items[0].trigger_at, None, "显式 null 容忍为缺省");
-        let items = parse_items(r#"[{"body":"普通记忆。"}]"#, scope, source, None).unwrap();
+        let (items, _) = parse_items(r#"[{"body":"普通记忆。"}]"#, scope, source, None).unwrap();
         assert_eq!(items[0].trigger_at, None, "缺失零漂移");
     }
 

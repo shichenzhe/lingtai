@@ -146,6 +146,10 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
             on_write_superseded: 0,
             on_write_flagged: 0,
             on_write_errors: 0,
+            skipped_bad_item: 0,
+            add_failed: 0,
+            fail_capped: 0,
+            skipped_dup_item: 0,
         }
     );
 
@@ -457,6 +461,10 @@ async fn encode_is_idempotent_by_transcript_source() {
             on_write_superseded: 0,
             on_write_flagged: 0,
             on_write_errors: 0,
+            skipped_bad_item: 0,
+            add_failed: 0,
+            fail_capped: 0,
+            skipped_dup_item: 0,
         }
     );
     let n = lt
@@ -474,7 +482,7 @@ async fn encode_is_idempotent_by_transcript_source() {
 }
 
 #[tokio::test]
-async fn bad_json_counts_parse_fail_and_advances() {
+async fn bad_json_counts_parse_fail_and_holds_watermark() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let t = upsert(&lt, "s-1", "内容").await;
@@ -496,9 +504,14 @@ async fn bad_json_counts_parse_fail_and_advances() {
     assert_eq!(rep.skipped_parse_fail, 1);
     assert_eq!(rep.memories_created, 0);
     assert_eq!(
-        watermark(&lt).await.as_deref(),
-        Some(t.id.as_str()),
-        "坏 JSON 也推进水位（不重试坏条）"
+        watermark(&lt).await,
+        None,
+        "parse 失败不推水位（fail 计数 +1 下轮重试；3 次封顶放弃）"
+    );
+    assert_eq!(
+        fail_count(&lt, &t.id).await.as_deref(),
+        Some("1"),
+        "fail 计数落键"
     );
     assert!(
         lt.store
@@ -2171,10 +2184,13 @@ async fn parse_fail_retry_exhausted_skips_and_advances() {
     assert_eq!(rep.skipped_parse_fail, 1);
     assert_eq!(rep.parse_retried, 1, "重试发生过（终局仍败）");
     assert_eq!(rep.memories_created, 0);
+    // 行级 fail 计数（批 15b B2）：两次全坏不推水位——fail=1 下轮
+    // 重扫再试，3 次封顶才放弃
+    assert_eq!(watermark(&lt).await, None, "终局败不推水位（fail 计数）");
     assert_eq!(
-        watermark(&lt).await.as_deref(),
-        Some(t.id.as_str()),
-        "两次全坏照推水位（现状语义）"
+        fail_count(&lt, &t.id).await.as_deref(),
+        Some("1"),
+        "fail 计数落键"
     );
     assert!(
         lt.store
@@ -3118,4 +3134,171 @@ async fn encode_absent_trigger_at_zero_drift() {
     assert_eq!(mems.len(), 1);
     assert_eq!(mems[0].trigger_at, None, "无字段零漂移（普通记忆）");
     assert_eq!(mems[0].fired_at, None);
+}
+
+// ---- 行级 fail 计数（批 15b B2）：逐条容错 + 水位收严 + 3 次封顶 ----
+
+/// fail 计数键读取助手：`enc:fail:<owner>:<rowid>`。
+async fn fail_count(lt: &Lingtai, rowid: &str) -> Option<String> {
+    lt.store
+        .get_dream_state(&format!("enc:fail:default:{rowid}"))
+        .await
+        .unwrap()
+}
+
+/// 部分坏条不丢好条：LLM 输出数组中 1 条坏（缺 body）——好 2 条照常
+/// 入库，坏条计 `skipped_bad_item`；存在损失 → fail 计数 +1 且行水位
+/// 不推（下轮重扫：好条判重 skip、坏条重试）。
+#[tokio::test]
+async fn partial_bad_item_keeps_good_ones_and_holds_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "内容").await;
+
+    let (_s, chat) = chat_returning(
+        r#"[
+        {"title":"好条一","body":"甲条目","tags":[],"type":"episodic"},
+        {"title":"坏条缺 body","tags":[]},
+        {"title":"好条二","body":"乙条目","tags":[],"type":"episodic"}
+    ]"#,
+    )
+    .await;
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.memories_created, 2, "好条照常入库");
+    assert_eq!(rep.skipped_bad_item, 1, "坏条计数不静默");
+    assert_eq!(watermark(&lt).await, None, "有损失不推行水位");
+    assert_eq!(
+        fail_count(&lt, &t.id).await.as_deref(),
+        Some("1"),
+        "fail 计数 +1"
+    );
+}
+
+/// 有损下轮重试恢复：第一轮整体 parse 失败（fail=1、水位不动）→
+/// 第二轮好输出 → 条目入库 + 行水位推进 + fail 键清零。
+#[tokio::test]
+async fn partial_failure_retries_next_round_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "内容").await;
+
+    let (_s, bad_chat) = chat_returning("这不是 JSON 数组").await;
+    let rep1 = encode_pass(
+        Arc::clone(&lt),
+        &bad_chat,
+        &bad_chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep1.skipped_parse_fail, 1);
+    assert_eq!(watermark(&lt).await, None, "失败轮不推水位");
+    assert_eq!(fail_count(&lt, &t.id).await.as_deref(), Some("1"));
+
+    let (_s, good_chat) = chat_returning(
+        r#"[{"title":"恢复","body":"重试恢复条目。","tags":[],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep2 = encode_pass(
+        Arc::clone(&lt),
+        &good_chat,
+        &good_chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2.memories_created, 1);
+    assert_eq!(
+        watermark(&lt).await.as_deref(),
+        Some(t.id.as_str()),
+        "全成轮推进水位"
+    );
+    assert_eq!(fail_count(&lt, &t.id).await, None, "全成清零 fail 键");
+}
+
+/// 3 次封顶放弃：恒坏输出三轮——第 1/2 轮 fail 递增水位不动，第 3 轮
+/// 封顶推水位 + 写哈希水位 + 清 fail 键；第 4 轮重扫（重置行水位）同
+/// 哈希 NOOP（不再烧 LLM）。
+#[tokio::test]
+async fn fail_caps_at_three_and_abandons_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let t = upsert(&lt, "s-1", "内容").await;
+
+    let (_s, bad_chat) = chat_returning("恒坏输出演示").await;
+    for round in 1..=3u32 {
+        let rep = encode_pass(
+            Arc::clone(&lt),
+            &bad_chat,
+            &bad_chat,
+            "default",
+            20,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.skipped_parse_fail, 1, "第 {round} 轮 parse 失败");
+        match round {
+            1 | 2 => {
+                assert_eq!(watermark(&lt).await, None, "第 {round} 轮不推水位");
+                assert_eq!(
+                    fail_count(&lt, &t.id).await.as_deref(),
+                    Some(round.to_string().as_str())
+                );
+            }
+            _ => {
+                assert_eq!(
+                    watermark(&lt).await.as_deref(),
+                    Some(t.id.as_str()),
+                    "第 3 轮封顶推水位放弃"
+                );
+                assert_eq!(fail_count(&lt, &t.id).await, None, "封顶清零 fail 键");
+            }
+        }
+    }
+
+    // 重置行水位强制重扫：哈希水位在位 → 同哈希 NOOP
+    lt.store
+        .set_dream_state("enc:o:default", "")
+        .await
+        .unwrap();
+    lt.store
+        .delete_dream_state("enc:o:default")
+        .await
+        .unwrap();
+    let rep4 = encode_pass(
+        Arc::clone(&lt),
+        &bad_chat,
+        &bad_chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep4.skipped_dup, 1, "封顶后同哈希 NOOP");
+    assert_eq!(rep4.memories_created, 0);
 }
