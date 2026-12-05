@@ -5,6 +5,11 @@ rust-version.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+# 测试面专用工具（pg truncate/串行锁）对跨 crate 测试的编译期门：
+# 消费方以 dev-dependencies 启用；release 构建恒关（生产二进制不含测试面）。
+test-util = []
+
 [dependencies]
 lingtai-types.workspace = true
 serde.workspace = true

@@ -22,3 +22,6 @@ tempfile.workspace = true
 # 签名含 serde_json::Value（批 13b T5 实测所需——plan「graph Cargo 零改」
 # 漏记此面，记档偏离）
 serde_json.workspace = true
+# graph_tests 取 lingtai_store::pg::tests_pg_guard（测试串行锁）——test-util
+# feature 经 dev-dep 生效（编译期门：release 恒关）
+lingtai-store = { path = "../lingtai-store", features = ["test-util"] }

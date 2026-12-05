@@ -67,3 +67,6 @@ sha2.workspace = true
 # /api/index）后 /mcp 三步会话打 session_capture/memory_add 的 HTTP 客户端
 # （local.rs 同款流；仅测试消费）
 reqwest.workspace = true
+# config/tests.rs 等测试面消费 store 测试夹具面（T5 迁 pg_test_ctx 同源；
+# test-util feature 经 dev-dep 生效——编译期门：release 恒关）
+lingtai-store = { path = "../lingtai-store", features = ["test-util"] }
