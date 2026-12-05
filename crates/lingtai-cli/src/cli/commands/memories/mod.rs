@@ -25,5 +25,7 @@ pub(crate) fn backend(settings_path: Option<&Path>) -> Result<RestBackend> {
     Ok(RestBackend {
         base,
         auth_token: client.effective_auth_token().map(str::to_string),
+
+        timeout: None,
     })
 }

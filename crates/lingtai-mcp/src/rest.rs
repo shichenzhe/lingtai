@@ -42,6 +42,9 @@ pub struct RestBackend {
     /// serve 鉴权 token：`None`/空 = 不注入（鉴权关闭态零变化）；
     /// 配置后每次调用都带 [`auth_headers`] 双凭证头。
     pub auth_token: Option<String>,
+    /// 请求总超时（批 15 C1）：None = 无超时（CLI/eval 既有语义）；
+    /// local 网关注入 [`LOCAL_FORWARD_TIMEOUT`]——serve 挂死有界失败。
+    pub timeout: Option<std::time::Duration>,
 }
 
 /// `/api/search` 的响应形状（serve 端固定 `{"hits": [...]}`；
@@ -179,7 +182,7 @@ impl From<SearchError> for anyhow::Error {
 
 /// 转发总超时（批 15 C1）：对齐 lingtai-llm 缺省口径——serve 挂死
 /// （进程在、不响应）时 MCP 调用 60s 内失败返回，而非无限期吊死。
-pub(crate) const LOCAL_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const LOCAL_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 每次调用新建短生命周期客户端（CLI 用量下无须连接池配置）；
 /// token 配置时经 `default_headers` 统一注入；恒 no_proxy——
@@ -187,12 +190,12 @@ pub(crate) const LOCAL_FORWARD_TIMEOUT: std::time::Duration = std::time::Duratio
 /// `lingtai_llm::http::lingtai_client`），系统代理劫持回环只会带来
 /// 启动停顿与断链面；总超时 [`LOCAL_FORWARD_TIMEOUT`]（连接拒绝/
 /// 网络黑洞/挂死三分形态都有界）。
-fn client_for(token: Option<&str>) -> reqwest::Client {
-    lingtai_llm::http::lingtai_client()
-        .default_headers(auth_headers(token))
-        .timeout(LOCAL_FORWARD_TIMEOUT)
-        .build()
-        .expect("reqwest client build")
+fn client_for(token: Option<&str>, timeout: Option<std::time::Duration>) -> reqwest::Client {
+    let mut b = lingtai_llm::http::lingtai_client().default_headers(auth_headers(token));
+    if let Some(t) = timeout {
+        b = b.timeout(t);
+    }
+    b.build().expect("reqwest client build")
 }
 
 /// 失败响应读出 (状态码, 响应体)，供错误消息透出上游细节。
@@ -261,7 +264,7 @@ fn encode_path_segment(s: &str) -> String {
 
 impl RestBackend {
     fn http(&self) -> reqwest::Client {
-        client_for(self.auth_token.as_deref())
+        client_for(self.auth_token.as_deref(), self.timeout)
     }
 
     /// （spec §A4-2）单指针回溯：GET `/api/transcripts/{urlencoded
@@ -976,6 +979,7 @@ mod tests {
         RestBackend {
             base: reqwest::Url::parse(&server.uri()).unwrap(),
             auth_token: None,
+            timeout: None,
         }
     }
 

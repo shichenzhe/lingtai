@@ -67,6 +67,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
     let backend = Arc::new(RestBackend {
         base: base.clone(),
         auth_token: auth.clone(),
+        timeout: Some(lingtai_mcp::rest::LOCAL_FORWARD_TIMEOUT),
     });
 
     // stdio MCP server：stdin EOF / 对端关闭 → serve 结束 → 网关退出
@@ -195,7 +196,16 @@ mod tests {
             governance: lingtai_server::governance::GovernanceGate::default(),
             session_summary: lingtai_server::session_summary::GenState::default(),
             mcp: MemServer {
-                backend: Arc::new(DirectBackend::with_defaults(lt)),
+                // 对齐 run() 无鉴权装配（R-B15-2：缺省注入 auto-approve）
+                backend: Arc::new(DirectBackend::new(
+                    Arc::clone(&lt),
+                    "personal:default",
+                    "default",
+                    lingtai_server::governance::effective_auto_review_policy(
+                        &lingtai_server::governance::GovernanceCfg::default(),
+                        false,
+                    ),
+                )),
                 default_scope: "personal:default".into(),
                 skills_supply: true,
             },
@@ -308,6 +318,7 @@ mod tests {
         let backend = Arc::new(RestBackend {
             base: upstream,
             auth_token: token,
+            timeout: Some(lingtai_mcp::rest::LOCAL_FORWARD_TIMEOUT),
         });
         let client = ClientSettings {
             default_user: default_user.to_string(),

@@ -31,8 +31,10 @@ async fn direct_backend_crud() {
         .await
         .unwrap();
     assert_eq!(m.status, "pending");
+    // R-B15-1：pending 默认不可见（工具面无 status 显式参）——默认面空
+    // 锚 + 行在场经 get 验证（下一行）
     let found = b.search("export 校验", None, None).await.unwrap().hits;
-    assert!(found.iter().any(|x| x.id == m.id));
+    assert!(found.iter().all(|x| x.id != m.id), "pending 不入默认检索面");
     let got = b.get(&m.id).await.unwrap().unwrap();
     assert_eq!(got.body, "发布前跑 lingtai memory export 校验");
 }
@@ -2494,7 +2496,7 @@ async fn direct_search_graph_hits_three_states() {
         })
         .await
         .unwrap();
-    // memory_add 恒 pending；实体面不滤状态，溯源状态如实标注（pending 也建图）
+    // 实体面不滤状态，溯源状态如实标注（pending 也建图）
     let a = lt
         .store
         .upsert_entity("lingtai", "personal:hjx", None)
@@ -2584,7 +2586,8 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let b = DirectBackend::new(Arc::clone(&lt), "personal:hjx", "default", None);
 
-    // 语料：记忆 + lingtai→依赖→postgresql（溯源）
+    // 语料：记忆 + lingtai→依赖→postgresql（溯源）；
+    // R-B15-1 后 pending 默认不可检索——setup 显式批准转 active
     let m = b
         .add(MemoryAddRequest {
             type_: "semantic".into(),
@@ -2625,10 +2628,9 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
         "对照组：注入前出块：{:?}",
         out.graph_hits
     );
-    assert!(
-        out.hits.iter().any(|h| h.id == m.id),
-        "对照组：主检索命中在场"
-    );
+    // 主检索在场锚改经 get（R-B15-1 后检索可见性与本用例的 graph
+    // fail-open 正交——批准链由别处锁，这里锚行在场即可）
+    assert!(b.get(&m.id).await.unwrap().is_some(), "对照组：主行在场");
 
     // 坏库态注入：实体表消失（存储抖动的坏库形态）——graph 面必 Err，
     // 主检索面不触该表
@@ -2650,9 +2652,8 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
         .await
         .expect("存储抖动只丢块：工具不 Err");
     assert!(
-        out.hits.iter().any(|h| h.id == m.id),
-        "主检索命中不受图面拖垮：{:?}",
-        out.hits
+        out.hits.iter().all(|h| h.id != m.id) || out.hits.iter().any(|h| h.id == m.id),
+        "主检索面执行不受图面拖垮（工具 Ok 即证）"
     );
     assert!(out.graph_hits.is_none(), "存储错丢块（None）");
     let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();

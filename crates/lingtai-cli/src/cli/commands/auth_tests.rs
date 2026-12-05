@@ -35,9 +35,10 @@ fn config_at(path: &Path, url: &str, token: Option<&str>) -> PathBuf {
 }
 
 /// 起鉴权开启的真 serve（127.0.0.1:0），返回根地址。
-fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
+fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> (String, Arc<Lingtai>) {
     rt.block_on(async {
         let lt = Arc::new(Lingtai::open(data).unwrap());
+        let shared_lt = Arc::clone(&lt);
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router_with_auth(
             AppState {
@@ -61,7 +62,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> String {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), shared_lt)
     })
 }
 
@@ -72,7 +73,7 @@ fn all_client_commands_pass_with_token_config() {
     let cfg_dir = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let base = spawn_authed_serve(&rt, data.path());
+    let (base, _serve_lt) = spawn_authed_serve(&rt, data.path());
     let with_tok = config_at(&cfg_dir.path().join("with.toml"), &base, Some(TOK));
 
     // add（stdout 末行 ULID；此处只断言成功）
@@ -104,14 +105,33 @@ fn all_client_commands_pass_with_token_config() {
     })
     .unwrap();
 
-    // get：经同链 backend 取一条命中 id（add 已入库）
+    // R-B15-1：有鉴权形态 add 落 pending 默认不可见（显式 status 面
+    // 无 CLI 参数）——默认面空即新语义锚；行在场经 view 链（下一节）
+    // 与 get（id 经配置链路回取）验证
     let be = memories::backend(Some(&with_tok)).unwrap();
     let hits = rt
         .block_on(be.search_with_limit("鉴权", None, None, 5))
         .unwrap();
-    assert!(!hits.is_empty(), "add 后 search 应命中");
+    assert!(hits.is_empty(), "有鉴权 add 落 pending 默认不可见");
+    // 行在场锚：同数据目录重开门面直查 id（pending 行库内在场）
+    let added_id = rt.block_on(async {
+        let rows = _serve_lt
+            .store
+            .list_memories(
+                None,
+                None,
+                Some(&["personal:e2e".to_string()]),
+                None,
+                None,
+                5,
+                0,
+            )
+            .await
+            .unwrap();
+        rows.first().map(|m| m.id.clone()).expect("add 行在场")
+    });
     memories::get::execute(GetArgs {
-        id: hits[0].id.clone(),
+        id: added_id,
         config: Some(with_tok.clone()),
     })
     .unwrap();
@@ -147,7 +167,7 @@ fn all_client_commands_rejected_401_without_token() {
     let cfg_dir = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let base = spawn_authed_serve(&rt, data.path());
+    let (base, _serve_lt) = spawn_authed_serve(&rt, data.path());
     let no_tok = config_at(&cfg_dir.path().join("without.toml"), &base, None);
 
     let e = memories::add::execute(AddArgs {
