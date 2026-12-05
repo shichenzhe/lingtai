@@ -423,8 +423,8 @@ async fn graph_hits_alias_resolution_dedup_and_wire() {
     );
 }
 
-/// M57 Part A：长度门沿既有 [`MIN_MATCH_CHARS`] = 2 扩到别名条目——
-/// 单字符别名不参与互含（与既有单字实体名同口径：宽匹配噪声主源）。
+/// 实体别名条目的长度门沿既有 `MIN_MATCH_CHARS` = 2（单字符别名不参与
+/// 互含——与既有单字实体名同口径：宽匹配噪声主源）。
 /// canonical 实体挂边保证断言区分度：空图结论只能来自门，不可能来自
 /// 「锚定实体无邻接」的合法空态。
 #[tokio::test]

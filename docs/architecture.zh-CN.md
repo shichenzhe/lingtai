@@ -1373,6 +1373,13 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
   - v1 不做联动清理——边界如实记档，不静默吸收；
   - 唯一由 purge 主动改写而非容忍的面：幸存交接单指向被抹除父单的 `parent_handoff_id` 在 DELETE 前置空（parent 是审计元数据，置空同属悬空容忍家族；他人交接单不因别人的 purge 被 FK 卡死）；
   - 另一接受边界：匿名化白名单外的 events payload 键（`memory.feedback` 的 `query`、登录对的 `machine` 标签）原样保留——actor 链路已被 `human:purged:<sha8>` 改写切断，且这些 payload 无 DB 之外的读面。
+- **DDD 重构终态豁免面**（批 14 收官裁定记档 EX-1~12——裁定豁免口径，逐条有出处，改动需先翻对应裁定）：
+  - `Lingtai` 门面 struct 名保留不改（95+ 消费面纯 churn 零收益，EX-1）；门面 sync `search()` 保留（生产 0 消费，但 hybrid 等价锁 sync 臂 ~15 断言依赖，EX-2）；门面三便捷口 snapshot/index_view/export_md 维持一行委托归属（物理已 store/search，组合根合理形态，EX-3）；
+  - MCP wire 两处工具描述串保留旧命令名 `lingtai gen --target skill-md` 词位（改即 schema 漂移违 wire 冻结红线，EX-4）；
+  - 生产串面编号字面量（tracing/error/context 串内 ~31 处）非注释面，行为零改铁则下不动（EX-5）；types model.rs 的 rustdoc 结构化列表 run 维持既有豁免（EX-6）；
+  - LDAP 37/38 计数基准差（EX-7）与 architecture.zh-CN 超清单（EX-8）维持 informational 记录；agent-memory-hub spec §12.20 孤悬属过程档案历史不回改（EX-9）；
+  - 测试文件编号面（~1807 处，EX-10）不在「生产代码无编号注释残留」验收射程内，仅触碰区就地清；store `redact_dsn` 保持 pub（生产消费实证 >0，EX-11）；examples/generate_devqa.rs 2077 行非生产 crate 代码（EX-12）；
+  - 文本截断原语单源 `lingtai_types::text`（`truncate_chars`/`truncate_chars_ellipsis` 两语义族）；lingtai-llm 与 lingtai-ingest 各保留一处本地镜像（零 workspace 依赖/独立叶两依赖红线，注释留单源指针）。
 
 **远期候选**：
 

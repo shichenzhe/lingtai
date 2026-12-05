@@ -1,4 +1,4 @@
-// 审核队列（AntD 风格静态前端）：待审/矛盾两段 + 人工裁决队列（M86 A3）
+// 审核队列（AntD 风格静态前端）：待审/矛盾两段 + 人工裁决队列
 // 记忆行点击进独立详情页（/app/memories/detail——版本链/编辑/回滚在彼处）；
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；

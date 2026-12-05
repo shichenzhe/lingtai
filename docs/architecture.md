@@ -1483,6 +1483,13 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
   - no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed;
   - the one face the purge rewrites instead of tolerating: a surviving handoff note's `parent_handoff_id` pointing at a purged note is nulled before the DELETE (parent is audit metadata, nulling belongs to this same dangling-tolerance family; a third party's note is never FK-blocked by someone else's purge);
   - also an accepted boundary: event payload keys outside the anonymization whitelist (`memory.feedback`'s `query`, the login pair's `machine` label) are retained as-is — the actor link is already severed by the `human:purged:<sha8>` rewrite and these payloads have no read face beyond the DB itself.
+- **DDD restructure final-state exemption face** (batch-14 closing rulings recorded as EX-1..12 — exemption-by-ruling wording, each with its provenance; changing any of these requires overturning the corresponding ruling first):
+  - the `Lingtai` facade struct name stays (95+ consumer sites, pure churn for zero gain — EX-1); the facade's sync `search()` stays (zero production consumers, but the hybrid equivalence lock's sync arm carries ~15 assertions — EX-2); the facade's three convenience ports snapshot/index_view/export_md stay as one-line delegations (physically store/search, the composition-root shape — EX-3);
+  - two MCP wire tool-description strings keep the legacy command wording `lingtai gen --target skill-md` (changing them is schema drift against the wire freeze — EX-4);
+  - production string literals carrying milestone numbers (~31 sites in tracing/error/context strings) are not the comment surface and stay under the zero-behavior-change rule (EX-5); the rustdoc structured-list runs in types model.rs keep the standing exemption (EX-6);
+  - the LDAP 37/38 count baseline delta (EX-7) and the zh-CN over-listing (EX-8) stay as informational records; the agent-memory-hub spec §12.20 orphans are process-archive history, not rewritten (EX-9);
+  - the test-file numbering surface (~1807 sites, EX-10) is outside the "no milestone-number comment residue in production code" acceptance scope, cleaned in place only where touched; store's `redact_dsn` stays pub (production consumers verified — EX-11); examples/generate_devqa.rs (2077 lines) is not production crate code (EX-12);
+  - the text-truncation primitives are single-sourced in `lingtai_types::text` (`truncate_chars`/`truncate_chars_ellipsis`, two semantic families); lingtai-llm and lingtai-ingest each keep one local mirror (the zero-workspace-dep / independent-leaf dependency red lines, with a single-source pointer in the doc comment).
 
 **Long-term candidates**:
 

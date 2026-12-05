@@ -188,7 +188,9 @@ impl std::fmt::Display for IngestStats {
     }
 }
 
-/// 按字符边界截断（chars 计数，对齐 dream encode 的 truncate_chars 语义）。
+/// 按字符边界截断（chars 计数，无省略号——与
+/// `lingtai_types::text::truncate_chars` 同语义镜像：ingest 独立叶零
+/// lingtai 依赖红线，不引 types）。
 pub fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }

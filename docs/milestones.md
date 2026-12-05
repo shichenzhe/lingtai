@@ -1,0 +1,168 @@
+# Milestone Index (M1–M97 + DDD restructure batches 0–14)
+
+> Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
+> facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
+> decisions), `.superpowers/sdd/` (implementation ledgers), and git history; on conflict,
+> the code and the live docs/ panels are authoritative. Chinese counterpart:
+> [milestones.zh-CN.md](milestones.zh-CN.md).
+
+## 1. Product milestones (M1–M97)
+
+| Milestone | Theme | Landing |
+|---|---|---|
+| M1 | Personal loop: core/serve/CLI/local gateway + full Claude Code integration (two-machine shared-memory acceptance) | spec §10 (agent-memory-hub-design) |
+| M2 | Dream distillation pipeline + full tool integrations + UI edit/review/rollback + watch two-way sync + vectors & reranker | spec §10 |
+| M3 | Team phase-in + storage-backend abstraction (the SQLite/PG dual-backend contract takes shape) | spec §12.1 |
+| M4 | KNN pre-filter dual track (pgvector SQL pushdown / sqlite-vec window expansion) + doctor backend probe header | sdd 2026-11-16-m4-followup |
+| M5 | Third distillation tier + merge proposals + retrieval weighting | spec §12.2 |
+| M6 | Memoization unified onto dream_state keys + backup snapshot atomicity (temp+rename) | sdd 2026-11-17-m6 |
+| M7 | Memory lifecycle + light operations + pre-compression injection | spec §12.3 |
+| M8 | API auth (bootstrap token) + decay-scan governance | spec §12.4 |
+| M9 | L4 governance minimum: multi-user identity + scope ACL | spec §12.5 |
+| M10 | Cross-ledger read filtering + gateway semantics cured | spec §12.6 |
+| M11 | Evaluation infrastructure + memory safety + retrieval enhancements | spec §12.7 |
+| M12 | Retrieval parameter calibration + write gating + profile induction | spec §12.8 |
+| M13 | Time filtering + the L0 session-summary layer | spec §12.9 |
+| M14 | Session-rewind soft invalidation linkage (paradigm A: rewrite flags old-source memories conflict) | spec §12.10 |
+| M15 | Accounts into the DB + unified admin management (users-table credential primitives) | spec §12.11 |
+| M16 | PG BM25 built in — pg_search (ParadeDB) | spec §12.12 |
+| M17 | Query rewriting (BM25-side LLM keywordization) + the `--adopt` adoption track | spec §12.13 |
+| M18 | Transcripts tenant isolation: owner column + capture identity injection + four consumer chains owner-scoped | spec §12.14 |
+| M19 | Public-benchmark alignment: eval external-dataset loaders and offline conversion | spec §12.15 |
+| M20 | PG single-writer serve guard (session advisory lock) | spec §12.16 |
+| M21 | Graph phase: memory-edge model + link pass + retrieval-road fusion (the retrieval road later removed, R-GRAPH-AB negative) | spec §12.17/§12.44 |
+| M22 | Hardening: same-scope clustering gate + edge weight threshold + test reinforcement | spec §12.18 |
+| M23 | Graph visual search: AGE engine adapter and neighborhood query face | spec §12.19 |
+| M24 | Neo4j GraphBackend — first dedicated graph DB | spec §12.20 |
+| M25 | Guard-connection split-brain liveness probing | spec §12.21 |
+| M26 | Reranker dual form (tei/cohere) + configurable rerank window | spec §12.22 |
+| M27 | Retrieval calibration wave two: RRF road weights / rerank context / dual rewrite / recall window | spec §12.23 |
+| M28 | Eval execution efficiency: thinking passthrough / warmup store / seeding concurrency | spec §12.24 |
+| M29 | The QA-judge evaluation layer | spec §12.25 |
+| M30 | Four-pipeline auto-approval + audit three-branch arbitration (manual QC narrowed to DELETE-class) | spec §12.26 |
+| M31 | T0 look-through: pointer-resolution primitives + REST dual-semantics endpoint + MCP source suite | spec §12.27 |
+| M32 | Organization: project sub-scope tagging on the production side + team profiles | spec §12.28 |
+| M33 | Temporal QA enhancement — low-cost patch judged negative | spec §12.29 |
+| M34 | `lt:e:` pointer cluster — layered drill-down chain completed | spec §12.30 |
+| M35 | Real-corpus benchmark + time semantics (M33's negative overturned) | spec §12.31 |
+| M36 | Type-routing A/B final evidence experiment — four-layer spec cleared | spec §12.32 |
+| M37 | Closing batch of three: degraded-road type factor / eval per_query / encode warn output | spec §12.33 |
+| M38 | per_query narrowing + encode parse-fail single retry | spec §12.34 |
+| M39 | Encode type expansion: pure-AI pipeline T3 entry completed | spec §12.35 |
+| M40 | Observability micro-batch: explain type_w dual road + sched parse_retried logging | spec §12.36 |
+| M41 | MCP robustness trio: poison-pointer isolation / default_user propagation / direct identity | spec §12.37 |
+| M42 | Small-pool quartet: run() anchor / constructor slimming / archived pinning / verification hardening | spec §12.38 |
+| M43 | On-write cross-check: contradiction discovery at write time | spec §12.39 |
+| M44 | Parallel double line: project-promotion pipeline (personal→project→team) + MMR diversity rerank | spec §12.40/§12.41 |
+| M45 | Deferred-pool trio: vectors_for batch port / BM25 token safety / run() anchor | spec §12.42 |
+| M46 | Memory handoff (cross-session / cross-person knowledge transfer ledger) | spec 2026-11-24-m46 |
+| M47 | Entity graph — the Mem0 consumption shape, LingTai implementation (graph-2.0 criterion-A user reversal) | spec 2026-11-24-m47 |
+| M48 | Team visibility tiers (substr byte order / four ceiling closeouts) | merge 8e5d6a2 |
+| M49 | Cluster roles | merge (incl. watch root-cause fix 51bd9dd) |
+| M50 | LDAP login (four forms / multi-token v16 / login three faces) | merge d566cb7 |
+| M51 | Agent self-edit proposals (gated proposal → human-approved single-transaction apply) | merge 3bc1e37 |
+| M52 | Feedback signals (binary signal onto events + two-pass aggregation) | merge a6e77e3 |
+| M53 | Transcript search (transcripts query face + summary projection) | merge 44a2d58 |
+| M54 | Security hardening (TTL v17 / startup warnings / cookie Secure / nginx $uri) | merge bf7f4ce |
+| M55 | Skill artifacts (gen skill-md third target) | merge 15ef8cb |
+| M56 | User export / layered erasure (GDPR dual formats) | merge da26a8e |
+| M57 | Entity aliases + as-of snapshot reads (alias table v18 / three-level same-judgment) | merge e9a023c |
+| M58 | Public evaluation benchmarks (LoCoMo/LongMemEval direct read + token metering) | merge 2195e18 |
+| M59 | Third-party import (ingest renamed + import five formats) | merge 424f909 |
+| M60 | NL time parsing (rewriter dual product / TIME: line fail-open) | merge 6acbd81 |
+| M61 | Guard retry (M20 half-open residue false-red cured) | merge f7178eb |
+| M62 | Composite filtering (/api/search type/scope multi-value + MemFilter Vec) | merge 8703c90 line |
+| M63 | install expansion (targets 3→5: gemini-cli + opencode) | merge 3a5b367 |
+| M64 | Webhook egress (v19 table + pull-cursor delivery + HMAC) | merge 5f27f57 |
+| M65 | pgsearch drop-order closeout (fields drop in declaration order) | merge (M62 IMP-1) |
+| M66 | Harness field-order fix (M65 same-direction 3 lines) | merge |
+| M67 | Embedding prefix (query_prefix applies to the query side only) | merge 9da929f |
+| M68 | Per-user rate limiting (fixed window / token fingerprint key / 429) | merge b018aa0 |
+| M69 | Webhook backoff + dead-letter (exponential backoff / skip-streak disablement) | merge 7084530 |
+| M70 | Image-reference placeholders (fingerprint reference lines, payloads left in source) | merge 87e6e6a |
+| M71 | Encryption at rest — deferred by ruling + deployment.md documentation fallback | deployment.md §5 |
+| M72 | Webhook replay (replay cursor rewind for history) | merge 3ddd2b3 |
+| M73 | MCP OAuth (built-in lightweight AS + PKCE + JWT fifth channel) | merge 20d6e17 |
+| M74 | Docs ingestion (docs adapter, md) | merge 064bb1f |
+| M75 | Ingest roots (`[ingest.roots]` three-state override cures the silent no-op) | merge 75ce57e |
+| M76 | Tool-layer identity (MemIdentity clamping / eight-tool closure) | merge 2f348ee |
+| M77 | Fine-tune data pipeline (finetune-data official-contract JSONL) | merge 805de97 |
+| M78 | Operator gate cured (non-super-admin usable on own ledger write faces) | merge a8fce1f (M79 reversal d7aea5e / M80 actor linkage ee81226 on the same line) |
+| M79 | Bootstrap-token OAuth "broken chain" reversal documented (authorize URL + token issuance flow) | d7aea5e |
+| M80 | events quadruple actor linkage | ee81226 |
+| M81 | refresh_token (OAuth authorization-code flow complete + rotate-on-use replay protection) | merge a697993 |
+| M82 | LLM config expansion (chat_small discriminate routing + vision VLM) | merge 30e8082 |
+| M83 | Transcripts retention (tombstone / hard default 30 days / two-tier exemptions) | merge 4b1b399 |
+| M84 | Public-benchmark readings closeout (LoCoMo/lme six-class stratification + r@20 three-corpus cross-confirmation) | docs/testing.md §1.1 |
+| M85 | Memory TTL (expires_at read-side dynamic invisibility + partial-index gate) | merge f0b9101 |
+| M86 | Group-A governance pack (A2/A3/A4/A6/A7 seven tasks) | merge ee63ea0 |
+| M87 | PDF ingestion (pdf-extract multi-segment chunking) | merge 7b0ef50 |
+| M88 | Encoding two-way write-back (claude-md fifth target + marker-segment merged writes) | merge 62fbe52 |
+| M89 | Entity-graph REST (seed+hops+in-subgraph degree, route 54) | merge 5904aa8 |
+| M90 | One-command install distribution (install.sh/ps1 + release 5-target pipeline + vision hardening) | merge 8aa569f |
+| M91 | Ablation-matrix finale (four mechanisms all negative / dual-track stable-positive on two corpora / distillation −37pp) | merge 819a8a9 |
+| M92 | In-library skills direct read (skill_list/skill_read channel + renderer single-source) | sdd m92-skill-read-channel |
+| M93 | Debt pack (five-line Minors cleared + M85 real defect fixed) | merge 6f9dd49 |
+| M94 | rmcp upgrade (0.6.4→3.12, four zero-drift repairs) | merge e325361 |
+| M95 | Skills supply face (skills/resources four methods direct-fed + subscription notifications) | merge ab79fcc |
+| M96 | Prospective memory (trigger_at/fired_at + REST ack/due + mem_ack) | merge 8feca11 |
+| M97 | Bilingual i18n (Web UI + CLI dual-language + core primitives + rust-i18n) | merge 78a1ba5 |
+
+## 2. The DDD restructure (batches 0–14, 2026-12-02 → 2026-12-05)
+
+Authoritative spec: [2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
+(rulings D1–D5: balanced comment cleanup / full contract unfreezing / true-redundancy +
+parameterized tests / industry-granularity crate re-partition / plan-A domain-by-domain moves).
+
+| Batch | Theme | Landing (merge) |
+|---|---|---|
+| b0 | Contract unfreezing kickoff: archive 12 scripts retired + frozen-contracts rewritten to the restructure-era wording + CLAUDE.md three sections planted | 46720d9 |
+| b1 | lingtai-types crate (model/query/pointer moved in) | 5b3eff1 |
+| b2 | lingtai-store crate (backend/sqlite/pg + 13 narrow views + contract culling) | f1c8be1 |
+| b3 | Store dialect IR (query_ir/purge_ir) + sqlite migration two-phase fold | 04b6f0c |
+| b4 | lingtai-llm crate (chat/embed/rerank/config four ports, zero workspace deps) | 8775572 |
+| b5 | lingtai-memory crate (events 12 constants + MemoryService/LedgerService + hooks ports) | 506b8b4 |
+| b6 | lingtai-search crate (SearchEngine seven stages + SearchTuning 13-slot convergence) | f208686 |
+| b7 | Dream tidied (common seven-item single-source + PASS_ORDER master table + four renames) | 021111a |
+| b8 | lingtai-graph crate (GraphBackend three impls + GraphService + hits) | bfad1b0 |
+| b9 | lingtai-identity crate (AuthStep chain + login_core + OAuth AS + LDAP) | e8d9f48 |
+| b10 | lingtai-ingest D1 comment cleanup (66 sites, all cleared) | be77410 |
+| b11 | MCP tool renames (nine-suite new names onto the wire + dual-form coverage tests) | 124cf2d |
+| b12 | Server domain split (src/api ten domains) + scheduler skeletonization (spawn_tick_loop) | — |
+| b13 | CLI noun-verb tree (16 vertices + args structs + eval axis split) | 3750c59 |
+| b13b | core retired — the 12-crate end state reached (facade moved to memory + shims cleared) | 73db354 |
+| b12b | Store large-file split (sqlite/ 17 + pg/ 16 two-layer + dual_tests 140 lifted) | 6bb4798 |
+| b14 | Closing cleanup batch (see the closeout narrative below) | this batch |
+
+### Batch-14 closeout narrative (2026-12-05)
+
+Batch 14 = the restructure's closing cleanup batch, seven tasks in series (T6→T1→T2→T3→T4→T5→T7):
+
+1. **Old command-name tail cleanup** (25 sites: 21 rewritten + 4 blind-spot expansions + 2
+   MCP-wire freeze exemptions);
+2. **Full production comment-surface milestone-number cleanup**, 2724 sites (7 crates,
+   80 files; 31 string-literal sites exempted and recorded);
+3. **Event-constant prefix closeout** (two store constants renamed `EVENT_MEMORY_DUE/ACK` +
+   the ten dream pass kinds const-ified, values byte-frozen + dual value locks);
+4. **Naming and facade finale** (`stage_assemble_and_touch` renamed + engine.rs micro-extract
+   holding the line-count limit + three exemptions recorded);
+5. **Store governance pack** (backend.rs 3290 → the `backend/` seven-file vertical split +
+   purge segment interlock + test-util feature gate + mcp/engine line-count gap-fill —
+   **all production files across the repo now < 2000 lines**);
+6. **Test slimming** (seven families table-driven under the assertion-set-equivalence lock +
+   three structural items; **ruling D3's −15~25% estimate was corrected by measurement to
+   the −0.7% true value as the end state** — criteria over numbers: zero literal-duplicate
+   test bodies repo-wide + per-family assertion-equivalence mappings + llvm-cov six-domain
+   non-decrease, a triple proof; readings in [testing.md](testing.md) §3.6);
+7. **Docs finalization** (this milestones pair + CLAUDE.md final calibration +
+   architecture/testing panels rolled + the EX-1..12 exemption face recorded + the
+   `truncate_chars` text primitives unified into types::text).
+
+The restructure ran with zero behavioral drift throughout (structural batches 1–13) plus a
+controlled closeout (batch 14); every batch merged to main independently under the full
+gate (test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 green).
+
+---
+
+*Maintenance convention: this table rolls forward as new milestones/batches complete; one
+line per entry, no narrative expansion — detail belongs to specs and the SDD ledgers.*

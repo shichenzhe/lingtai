@@ -1,6 +1,6 @@
 // 灵台静态前端 · REST 封装（试点基建）
 // 鉴权：same-origin fetch 默认携带 lingtai_auth cookie（REST 三通道等价，
-// auth.rs R-M8-2）——已登录无缝；401 跳 /login。
+// 三通道等价——已登录无缝；401 跳 /login。
 import { t } from "./i18n.js";
 
 export async function api(path, opts = {}) {

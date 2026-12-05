@@ -1,4 +1,4 @@
-# M97 serve 侧 UI 双语字典（rust-i18n `_version: 2`：每键 zh/en 并列，
+# serve 侧 UI 双语字典（rust-i18n `_version: 2`：每键 zh/en 并列，
 # zh = 现状原文逐字——zh 渲染路径字节级零漂移的字典面保证）。
 # 分工：壳页 <title> 与 ui.rs 服务端渲染段走本表；页面内容文案走
 # static/js/i18n.js（两套字典互不重叠）。
@@ -216,8 +216,8 @@ graph.prompt.entities_h2:
   zh: '实体图谱'
   en: 'Entity graph'
 graph.prompt.entities_p:
-  zh: 'M89：实体清单与实体邻域（subject → predicate → object 有向三元组）另有独立面——<a href="/graph/entities">实体清单 →</a>'
-  en: 'M89: the entity list and entity neighborhood (subject → predicate → object directed triples) live on a separate page — <a href="/graph/entities">entity list →</a>'
+  zh: '实体清单与实体邻域（subject → predicate → object 有向三元组）另有独立面——<a href="/graph/entities">实体清单 →</a>'
+  en: 'the entity list and entity neighborhood (subject → predicate → object directed triples) live on a separate page — <a href="/graph/entities">entity list →</a>'
 
 # ---- UI 导出页 /ui/export ----
 export.title:
@@ -242,7 +242,7 @@ export.submit:
   zh: '导出下载'
   en: 'Download export'
 
-# ---- 登录三面（M97 Task 5）：/app/login 静态表单服务端标记替换 +
+# ---- 登录三面：/app/login 静态表单服务端标记替换 +
 # POST /login 拒绝文案（Location err= 参数载体）+ Rust 提示页 title
 # （title 复用上方 shell.title.login，不在本节重复）。swap 五键的值是
 # **含锚定标签的整段标记**（zh = login.html 原文标记逐字，en = 换译

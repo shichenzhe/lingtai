@@ -39,6 +39,7 @@ use std::sync::Arc;
 use lingtai_store::Store;
 use lingtai_store::backend::StoreBackend;
 use lingtai_types::model::NewEvent;
+use lingtai_types::text::truncate_chars;
 
 use crate::credentials::{generate_user_token, sha256_hex};
 use crate::identities::{SUPER_USER, valid_username};
@@ -60,16 +61,6 @@ const TTL_MIN_SECS: u64 = 60;
 /// TTL 上界（秒）：365 天（31_536_000）——超过钳到此（防手滑签出
 /// 「名义 TTL、事实长寿命」的令牌）。
 const TTL_MAX_SECS: u64 = 31_536_000;
-
-/// 截断到前 `n` 个字符（按字符边界，不切碎 UTF-8）——与
-/// `lingtai_dream::common::truncate_chars` 同一截断语义（identity 不
-/// 依赖 dream——依赖红线；镜像实现，双向指针）。
-fn truncate_chars(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
-}
 
 /// 请求 TTL（秒）→ 生效 TTL：**0 = 永久（None）**；非 0 钳
 /// [`TTL_MIN_SECS`]..[`TTL_MAX_SECS`]。钳制发生在换算到期串之前——

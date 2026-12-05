@@ -1,4 +1,4 @@
-// 灵台静态前端 · i18n（M97 中英双语）
+// 灵台静态前端 · i18n（中英双语）
 // 语言链：cookie lt-lang → navigator.language → zh；键集守卫见 static_ui.rs
 // 排版约定：每键独占一行（tests/static_ui.rs 键集守卫按行提取首个引号对，
 // 同行多键会逃过 zh/en 漂移检测）。

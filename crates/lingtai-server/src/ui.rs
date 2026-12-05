@@ -48,6 +48,7 @@ use lingtai_graph::{GraphEdge, GraphNode, SubGraph};
 use lingtai_store::backend::Role;
 use lingtai_types::i18n::Lang;
 use lingtai_types::model::Memory;
+use lingtai_types::text::truncate_chars_ellipsis;
 use serde::Deserialize;
 
 use crate::AppState;
@@ -264,7 +265,7 @@ async fn entities_page(
         let src_mem = format!(
             "<a href=\"/memories/{}\">{}</a>",
             urlencode(&e.source_memory_id),
-            html_escape(&truncate_chars(&e.source_memory_id, 12))
+            html_escape(&truncate_chars_ellipsis(&e.source_memory_id, 12))
         );
         edges_t.push_str(&format!(
             "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{src_mem}</td></tr>\n",
@@ -800,16 +801,6 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-/// 标题截断（按字符，防 UTF-8 边界 panic）：超限取前 `max` 字符 + `…`。
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let cut: String = s.chars().take(max).collect();
-        format!("{cut}…")
-    }
-}
-
 #[derive(Deserialize)]
 struct GraphPageQuery {
     seed: Option<String>,
@@ -1075,7 +1066,7 @@ fn svg_node(
     scope_param: Option<&str>,
 ) -> String {
     let full_title = n.title.as_deref().unwrap_or(&n.id);
-    let label = truncate_chars(full_title, GRAPH_TITLE_MAX);
+    let label = truncate_chars_ellipsis(full_title, GRAPH_TITLE_MAX);
     let (sw, so) = node_style(hop);
     let mut href = format!("/graph?seed={}&hops={hops}", urlencode(&n.id));
     if let Some(s) = scope_param {
@@ -1462,12 +1453,15 @@ mod tests {
 
     #[test]
     fn graph_title_truncates_on_char_boundary() {
-        assert_eq!(truncate_chars("短标题", 12), "短标题");
+        assert_eq!(truncate_chars_ellipsis("短标题", 12), "短标题");
         let long = "乙邻居超长标题需要截断处理才行";
         // take(9)：乙邻居超长标题需要（9 字符）+ …
-        assert_eq!(truncate_chars(long, 9), "乙邻居超长标题需要…");
-        assert_eq!(truncate_chars(long, 12), "乙邻居超长标题需要截断处…");
-        assert_eq!(truncate_chars("", 12), "");
+        assert_eq!(truncate_chars_ellipsis(long, 9), "乙邻居超长标题需要…");
+        assert_eq!(
+            truncate_chars_ellipsis(long, 12),
+            "乙邻居超长标题需要截断处…"
+        );
+        assert_eq!(truncate_chars_ellipsis("", 12), "");
     }
 
     #[test]

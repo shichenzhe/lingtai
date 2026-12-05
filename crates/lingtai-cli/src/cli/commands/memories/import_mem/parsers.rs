@@ -29,6 +29,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use lingtai_ingest::extract::Redactor;
+use lingtai_types::text::truncate_chars_ellipsis;
 
 // ---- 公共面（T3 编排消费） ----
 
@@ -539,21 +540,11 @@ fn stem_of(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-/// 字符计截断（chars 边界，超长加省略号——generate display_title 同款计数
-/// 口径）。
-fn truncate_chars(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().take(max).collect();
-    if s.chars().count() > max {
-        out.push('…');
-    }
-    out
-}
-
 /// cursor/windsurf 共用 title：首 `# ` 标题 > description 截断 > 文件名
 /// stem（spec §2：description 仅作 body 无 `# ` 标题时的 title 参考）。
 fn rule_title(body: &str, description: Option<&str>, path: &Path) -> String {
     first_h1(body)
-        .or_else(|| description.map(|d| truncate_chars(d, DESCRIPTION_TITLE_MAX_CHARS)))
+        .or_else(|| description.map(|d| truncate_chars_ellipsis(d, DESCRIPTION_TITLE_MAX_CHARS)))
         .unwrap_or_else(|| stem_of(path))
 }
 

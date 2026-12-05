@@ -1,6 +1,6 @@
 // Webhooks 订阅管理（AntD 风格静态前端）：工具栏搜索 + 模态建订 + 启停/回放/删除
 // 数据面：GET+POST /api/webhooks；PATCH+DELETE /api/webhooks/{id}；
-//        POST /api/webhooks/{id}/replay {after?}（M72 游标回拨重投）
+//        POST /api/webhooks/{id}/replay {after?}（游标回拨重投）
 import { $, api, esc, init, message, confirmAction, busy, modalForm, showSecret } from "./common.js";
 import { t } from "./i18n.js";
 
