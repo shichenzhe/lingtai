@@ -1,21 +1,21 @@
 //! `DirectBackend`：serve 端直连 Lingtai 门面（lingtai-memory）的 [`MemoryBackend`] 实现。
 //!
-//! M3-1 起 core 的 store 数据面经 async trait（阻塞池桥接在 SQLite 实现
+//! core 的 store 数据面经 async trait（阻塞池桥接在 SQLite 实现
 //! 内部），本层直接 await；`search` 走 `Lingtai::hybrid_search`
-//! （M2-9：向量召回 + RRF + 条件 rerank；未配置 embedder 时门面内部等价
-//! BM25，wire 不变）、`add` 成功后内联 await 嵌入（M2-9 R-M2-7：嵌入失败
+//! （向量召回 + RRF + 条件 rerank；未配置 embedder 时门面内部等价
+//! BM25，wire 不变）、`add` 成功后内联 await 嵌入（嵌入失败
 //! 仅 warn，绝不阻断）。
 //!
-//! M31 起（spec §A4-2）：`source`（source_view）进程内回溯——记忆行经
+//! （spec §A4-2）：`source`（source_view）进程内回溯——记忆行经
 //! `get_memory` 后逐 `lt:t:` 指针 `resolve_pointer`（两代指针分径在 core
 //! 单点），行级 owner 门自查（T2 修复的同款门：direct 面无 HTTP 层守卫
-//! 必须自带）。M34 起扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
-//! （archived 亦可——R-M34-2）聚合概要条目，不递归（R-M34-3）。M44 起
-//! （R-M44-8）记忆指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→
-//! 个人库原件 / L2 泛化件→项目库原件），按 id 回表同径。M41 起
-//! （R-M41-1）单指针底账读失败折 kind=error entry 按指针隔离（一条坏
+//! 必须自带）。扩 `lt:e:` 簇指针：`get_memory` 按 id 取关联记忆行
+//! （archived 亦可）聚合概要条目，不递归。
+//! 记忆指针族扩 `lt:promote:`/`lt:generalize:`（L1 晋升件→
+//! 个人库原件 / L2 泛化件→项目库原件），按 id 回表同径。
+//! 单指针底账读失败折 kind=error entry 按指针隔离（一条坏
 //! 指针不炸整聚合；direct 面无 HTTP 越权信号，Err 恒基础设施类）。
-//! capture 的 transcript owner 自 M41 Task 3 起取构造 `owner` 字段
+//! capture 的 transcript owner 取构造 `owner` 字段
 //! （配置声明的操作者身份，缺省 "default" 现状零漂移；actor 位不动）。
 
 use std::sync::Arc;
@@ -38,7 +38,7 @@ use crate::{
 
 /// 直连 core 的后端。
 ///
-/// M42（M41 终审 F-3 减面）起构造单点：[`DirectBackend::new`]（全参
+/// 构造单点：[`DirectBackend::new`]（全参
 /// ——serve `run()` 的 /mcp 生产接线形态）与 [`DirectBackend::with_defaults`]
 /// （缺省便利——未配 `[dream] default_user` 的部署恒等形态，测试缺省点
 /// 同值）。`default_scope`/`owner` 字段随之私有（外部仅 `lt` 可读——集成
@@ -50,13 +50,13 @@ pub struct DirectBackend {
     /// `memory_add` 未传 scope 时的回填缺省（serve 侧经 `dream_default_scope`
     /// 同源注入）。
     default_scope: String,
-    /// direct 面操作者身份（M41 Task 3，R-M41-3）：`session_capture` 的
+    /// direct 面操作者身份：`session_capture` 的
     /// transcript **owner 位**——配置声明的 trusted-operator（部署声明的
     /// 操作者，非 HTTP 身份传播；该面工具调用不携带 AuthContext 的现状
-    /// 不变）。缺省 `"default"` 现状零漂移（M18 起恒 `"default"`）；serve
+    /// 不变）。缺省 `"default"` 现状零漂移（恒 `"default"`）；serve
     /// 侧接线 `[dream] default_user`（与 `default_scope` 同键同源——owner
     /// 语义与 rest 面 token 解析对齐，跨租户对称性恢复）。**actor 位不动**
-    /// （恒 `"agent"`，owner 与 actor 正交——R-M18-1）。
+    /// （恒 `"agent"`，owner 与 actor 正交）。
     owner: String,
     /// 用户写入面自动审策略（governance auto_approve，serve 从
     /// `[governance]` 配置注入；None = 关——恒 pending 零漂移）。
@@ -83,18 +83,18 @@ impl DirectBackend {
 
     /// 缺省便利构造：`default_scope="personal:default"` / `owner="default"`
     /// ——未配 `[dream] default_user` 的部署恒等形态（与 serve 缺省接线
-    /// 同值零漂移）；测试缺省点用（M42：字面量手填收口）。
+    /// 同值零漂移）；测试缺省点用（字面量手填收口）。
     pub fn with_defaults(lt: Arc<Lingtai>) -> Self {
         Self::new(lt, "personal:default", "default", None)
     }
 
-    /// owner 自查门（R-M51-7，镜像 source_view T2 门）：personal:* 目标
-    /// owner 段须等于 effective owner——M78（R-M78-2）起 `identity_owner`
+    /// owner 自查门（镜像 source_view T2 门）：personal:* 目标
+    /// owner 段须等于 effective owner——M78起 `identity_owner`
     /// 在场时身份优先（非超管会话身份，工具层经 `*_as` 覆写传递——
     /// effective_owner = `identity_owner.unwrap_or(self.owner)`，F-1 缺口
     /// 闭合），缺省回落配置 owner（现状零漂移）；team/project 放行
     /// （trusted-operator——direct 面操作者身份来自部署配置/会话身份，
-    /// M41 同源语义）。拒绝经 [`CoreError::Invalid`]（err_data 映射
+    /// 同源语义）。拒绝经 [`CoreError::Invalid`]（err_data 映射
     /// invalid_params——对 agent 是入参问题），不区分在场性不泄漏行
     /// 内容。
     fn ensure_operator_scope(
@@ -129,7 +129,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
         expires_at: m.expires_at.clone(),
-        // M96（T5，R-M96-T4a）：prospective 两读键投影（skip None——
+        // prospective 两读键投影（skip None——
         // 普通记忆 wire 形状零漂移；挂账行「何时到期」读回呈现）
         trigger_at: m.trigger_at.clone(),
         fired_at: m.fired_at.clone(),
@@ -144,7 +144,7 @@ struct TranscriptPayload {
     session_id: String,
     agent: String,
     content: String,
-    /// （M35，devpipeline Task 2）可选事件时间（RFC3339）——自举回填路径的
+    /// （devpipeline Task 2）可选事件时间（RFC3339）——自举回填路径的
     /// 时间保真透传（窗首消息 timestamp；transcripts.at 是检索时间上下文与
     /// `lt:t:` 指针日期面的事实源，不得取墙钟）。缺键 = None = 服务端墙钟
     /// （既有调用面 wire 形状与行为零漂移）；非法值由门面单点拒绝。
@@ -152,13 +152,13 @@ struct TranscriptPayload {
     /// 信任边界（T2 评审 F3）：at 是**只有客户端知道的事实**（事件发生的
     /// 时刻服务端无从得知——墙钟只知捕获时刻），与 content 同级信任锚：
     /// 能写 content 的调用方本就能写任意正文，at 不扩大攻击面；当前部署
-    /// 形态 = 单用户 localhost 自举（capture 门 = 本人 personal writer，
-    /// M9-T3），client == owner，无伪造动机面。**多租户开放前应钳制**
+    /// 形态 = 单用户 localhost 自举（capture 门 = 本人 personal writer
+    /// ），client == owner，无伪造动机面。**多租户开放前应钳制**
     /// （如拒绝远未来 at 防时间线投毒——近过去允许，历史回填是本特性的
-    /// 存在理由）——递延记档，不在 M35 范围。
+    /// 存在理由）——递延记档。
     #[serde(default)]
     at: Option<String>,
-    /// （M86 A6，spec 2026-11-28）外部上下文标记（additive 键）：true =
+    /// （spec 2026-11-28）外部上下文标记（additive 键）：true =
     /// 不可信会话（粘贴的网文/他源材料）——行照常落库（`lt:t:` 溯源与
     /// 读面不受影响），encode 门下推排除（不进提炼——污染隔离在源头）。
     /// 缺键 = false（既有调用面 wire 形状与行为零漂移）。REST `/api/capture`
@@ -168,23 +168,23 @@ struct TranscriptPayload {
     untrusted: bool,
 }
 
-/// capture 本体（M9-T3 起 actor 参数化）：REST `/api/capture`（有身份模式
+/// capture 本体（actor 参数化）：REST `/api/capture`（有身份模式
 /// 记 `human:<user>`，无鉴权态沿用 "agent"）与 [`DirectBackend::capture`]
 /// （MCP session_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
 ///
 /// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
-///   content，按 (owner, machine, session_id) upsert（M2-2 服务端去重，
-///   M18 起 upsert 键含 owner）；M14（spec §12.10，Task B 接线）起走
+///   content，按 (owner, machine, session_id) upsert（服务端去重，
+///   upsert 键含 owner）；（spec §12.10 接线）走
 ///   [`Lingtai::capture_transcript`] 单点——三态判定 + Rewrite 且开关开时
-///   旧 source 记忆软失效联动（M18：联动按 owner 归属过滤，见门面文档；
+///   旧 source 记忆软失效联动（联动按 owner 归属过滤，见门面文档；
 ///   开关随 `Lingtai` 门面走：serve 启动按 `[dream] invalidate_on_rewrite`
 ///   注入，缺省 true，direct 面同语义）；
-///   M35（devpipeline Task 2）起 payload 可选 `at`（RFC3339）= 事件时间
+///   payload 可选 `at`（RFC3339）= 事件时间
 ///   透传（自举回填时间保真；缺省墙钟零漂移——见 [`TranscriptPayload`]
 ///   与 [`Lingtai::capture_transcript_timed`]）；
-///   `owner`（M18，spec §12.14，R-M18-1）是**显式入参**（不反解 actor
+///   `owner`（spec §12.14）是**显式入参**（不反解 actor
 ///   字符串——两概念正交）：REST 面传呈递 token 解析出的用户名（未鉴权
-///   `"default"`），MCP direct 面取 `DirectBackend::owner`（M41 起可配的
+///   `"default"`），MCP direct 面取 `DirectBackend::owner`（可配的
 ///   操作者身份，缺省 `"default"` 现状零漂移——配置声明而非会话传播）；
 ///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
 ///   天然忽略（客户端不可声明租户）；
@@ -199,10 +199,10 @@ pub async fn capture_event(
         let t: TranscriptPayload = serde_json::from_value(ev.payload).map_err(|e| {
             CoreError::Invalid(format!("transcript payload missing/invalid fields: {e}"))
         })?;
-        // M35：可选事件时间先取出（部分移动前借用收口）
+        // 可选事件时间先取出（部分移动前借用收口）
         let at = t.at.clone();
         let nt = NewTranscript {
-            // M18（R-M18-1）：owner 只取调用方身份解析结果（显式入参）；
+            // owner 只取调用方身份解析结果（显式入参）；
             // 空串由门面 capture_transcript 单点拒绝
             owner: owner.to_string(),
             machine: t.machine,
@@ -210,10 +210,10 @@ pub async fn capture_event(
             session_id: t.session_id,
             agent: t.agent,
             content: t.content,
-            // M86（A6）：外部上下文标记透传（缺省 false 零漂移）
+            // 外部上下文标记透传（缺省 false 零漂移）
             untrusted: t.untrusted,
         };
-        // 服务端去重（M2-2）+ M14 软失效联动（Rewrite 时，capture 两面同径）
+        // 服务端去重+软失效联动（Rewrite 时，capture 两面同径）
         lt.capture_transcript_timed(&nt, at.as_deref()).await?;
     } else {
         let ne = NewEvent {
@@ -234,13 +234,13 @@ impl MemoryBackend for DirectBackend {
         type_: Option<String>,
         scope: Option<String>,
     ) -> Result<MemorySearchResponse> {
-        // M91 T4：DRY 委托 [`Self::search_as`] 的 None 形态（配置 owner
+        // DRY 委托 [`Self::search_as`] 的 None 形态（配置 owner
         // 现状语义单点收口在 search_as 覆写，两法不异化——
         // propose_edit → propose_edit_as 同款先例）
         self.search_as(query, type_, scope, None).await
     }
 
-    /// （M91 T4）direct 面覆写：双通道检索——memories（hybrid）+
+    /// direct 面覆写：双通道检索——memories（hybrid）+
     /// transcripts（transcript_search）两独立上下文块。**单次 LLM 改写
     /// 双消费**（控制器裁定「双改写调用收口」）：
     /// [`Lingtai::hybrid_search_outcome`] 带外产出改写产物，喂
@@ -257,27 +257,27 @@ impl MemoryBackend for DirectBackend {
         owner: Option<&str>,
     ) -> Result<MemorySearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
-        // M62（R-M62-5）：MemFilter type_/scope 列表化——MCP wire 冻结单值，
+        // MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
         // graph_hits 锚定仍吃原始 scope 参数（单值 raw 串）。
         let filter = MemFilter {
             type_: type_.map(|t| vec![t]),
             status: None,
             scope: scope.clone().map(|s| vec![s]),
-            // M86 A7：MCP wire 冻结——memory_search 不加 not 参数（REST-only，
+            // MCP wire 冻结——memory_search 不加 not 参数（REST-only，
             // 沿 explain/since 先例），恒 None
             not_type: None,
             not_scope: None,
-            // MCP wire 冻结（M13，沿 explain 的 REST-only 先例）：
+            // MCP wire 冻结（沿 explain 的 REST-only 先例）：
             // memory_search 不加时间参数，恒 None
             time: None,
-            // M85（R-M85-2）：TTL 过期行检索面缺省隐身（false——与 REST
+            // TTL 过期行检索面缺省隐身（false——与 REST
             // /api/search 缺省同口径；wire 不加开关键，治理面走 REST）
             include_expired: false,
         };
-        // M2-9：memory_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
+        // memory_search 切 hybrid（向量召回 + RRF + 条件 rerank；未配置
         // embedder 时等价 BM25）。门面内部的同步短调用按 brief 约定内联。
-        // M91 T4：取数口换 [`Lingtai::hybrid_search_outcome`]——同管线
+        // 取数口换 [`Lingtai::hybrid_search_outcome`]——同管线
         // 同行为（view=None / explain=false），仅多带出改写产物供双通道
         // 共享。
         let outcome = self
@@ -292,11 +292,11 @@ impl MemoryBackend for DirectBackend {
                 out.push(dto);
             }
         }
-        // M47 T3（spec 2026-11-24）：graph_hits additive 块——scope 锚定
+        // （spec 2026-11-24）graph_hits additive 块——scope 锚定
         // （精确 personal，[`lingtai_graph::graph_hits_anchor`] 单点，与
         // REST `/api/search` 同口径）→ 门面 `search_graph_hits`（enabled
         // 门 + personal 门 + hops 在门面内收口；配置槽 serve 启动注入，
-        // 本面不持副本）。独立上下文块，不融合不重排（R-M47-2）。
+        // 本面不持副本）。独立上下文块，不融合不重排。
         let graph_hits: Vec<GraphHitDto> = match lingtai_graph::graph_hits_anchor(scope.as_deref())
         {
             Some(scope) => match self
@@ -305,7 +305,7 @@ impl MemoryBackend for DirectBackend {
                 .await
             {
                 Ok(gh) => gh.iter().map(GraphHitDto::from).collect(),
-                // M47 终审 A-1 fail-open：存储抖动只丢块（None）不上
+                // 存储抖动只丢块（None）不上
                 // 抛——工具不因独立上下文块的存储错而整错（主检索
                 // 照常）；warn 可 grep 计数（`{e:#}` 因果链，与 REST
                 // /api/search 同文——单点 grep 双面）
@@ -319,13 +319,13 @@ impl MemoryBackend for DirectBackend {
             },
             None => Vec::new(),
         };
-        // M91 T4（spec 2026-11-29 §1.2）：transcript_hits additive 块——
-        // transcripts 段检索独立上下文块（原文证据层，不融合不重排，
-        // R-M91-2）。改写产物双消费（上取 outcome）；owner = 会话身份
+        // （spec 2026-11-29 §1.2）transcript_hits additive 块——
+        // transcripts 段检索独立上下文块（原文证据层，不融合不重排
+        // ）。改写产物双消费（上取 outcome）；owner = 会话身份
         // 钳制产物回落配置 trusted-operator；渲染走 timeannot 单点
-        // （`transcript_hit_dtos`——与 REST 面同源；M91 T8c 起按
+        // （`transcript_hit_dtos`——与 REST 面同源；按
         // `transcript_render` 配置槽分派 full/plain）。存储错 fail-open
-        // 丢块（M47 A-1 同款：独立块的抖动不拖垮主检索，warn 单点
+        // 丢块（独立块的抖动不拖垮主检索，warn 单点
         // grep 双面同文）。
         let pre_rewrite: Option<lingtai_search::engine::RewriteProduct> = outcome
             .rewritten_query
@@ -353,7 +353,7 @@ impl MemoryBackend for DirectBackend {
                 Vec::new()
             }
         };
-        // 空 → None（M47 T3 review Med）：键缺席实例与 outputSchema 的
+        // 空 → None（键缺席实例与 outputSchema 的
         // 非 required 声明一致（Option 形态，见 MemorySearchResponse 注）
         Ok(MemorySearchResponse {
             hits: out,
@@ -367,8 +367,8 @@ impl MemoryBackend for DirectBackend {
         Ok(m.as_ref().map(to_dto))
     }
 
-    /// M92：与 serve REST 列表端点同口径（`list_memories_ranged` 全参
-    /// 形态，view/range 恒 None——direct 面可见性由工具层 M76 钳制承担，
+    /// 与 serve REST 列表端点同口径（`list_memories_ranged` 全参
+    /// 形态，view/range 恒 None——direct 面可见性由工具层钳制承担，
     /// 与 memory_search 自由路径一致）；exclude_expired=true：skill 语义 =
     /// 可用能力，TTL 过期即不可用（与目录面缺省隐身互为镜像）。
     async fn list_skills(&self, scope: Option<&str>, limit: u32) -> Result<Vec<MemoryDto>> {
@@ -392,7 +392,7 @@ impl MemoryBackend for DirectBackend {
         Ok(mems.iter().map(to_dto).collect())
     }
 
-    /// （M96 T7，spec §六）到期目录：core [`StoreBackend::
+    /// （spec §六）到期目录：core [`StoreBackend::
     /// list_fired_triggers`] 直取（窗口/ack/排序谓词在存储层单点；now
     /// 服务端墙钟——due_sched tick 同形态；批上限 [`DUE_CATALOG_LIMIT`]
     /// 单源）。scope 段语法透传（None = 全库——可见性执法在 serve
@@ -413,10 +413,10 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn add(&self, req: MemoryAddRequest) -> Result<MemoryDto> {
-        // M85（R-M85-3，快审 F4）：expires_at 归一收口在 Lingtai::add
+        // expires_at 归一收口在 Lingtai::add
         // 单点（core 层——direct/rest/dream/未来 import 全调用方统一
         // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
-        // M96（T4，R-M96-T1a）：trigger_at 同款——归一在 Lingtai::add
+        // trigger_at 同款——归一在 Lingtai::add
         // 单点，本面透传原始键（非法形态 Invalid → REST 400/MCP 工具错）。
         let new = NewMemory {
             type_: MemoryType::from_str(&req.type_)?,
@@ -436,7 +436,7 @@ impl MemoryBackend for DirectBackend {
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending
         // +added 介入事件）；None = add 直通零漂移。
         let m = self.lt.add_reviewed(new, self.auto_review.as_ref()).await?;
-        // R-M2-7 落点：add 成功后内联 await 嵌入（REST save 与 MCP memory_add
+        // add 成功后内联 await 嵌入（REST save 与 MCP memory_add
         // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
         // （缺向量行由 `lingtai embed` backfill 补齐）。
         if let Err(e) = self.lt.embed_memory(&m.id).await {
@@ -447,45 +447,45 @@ impl MemoryBackend for DirectBackend {
     }
 
     async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
-        // MCP session_capture 面（/mcp 直连）：actor 沿 "agent"（M1 起现状，
-        // owner 与 actor 正交）；owner 取构造身份（M41 Task 3：缺省
+        // MCP session_capture 面（/mcp 直连）：actor 沿 "agent"（现状，
+        // owner 与 actor 正交）；owner 取构造身份（缺省
         // "default" 零漂移——serve 侧接 [dream] default_user，配置声明式
         // trusted-operator，跨租户对称性恢复；鉴权门在 HTTP 层、身份不进
         // MCP 会话的现状不变，操作者身份来自部署配置而非会话传播）。
         capture_event(&self.lt, ev, "agent", &self.owner).await
     }
 
-    /// （M76 D 分面，R-M76-5）direct 面覆写：非超管会话身份强制
+    /// direct 面覆写：非超管会话身份强制
     /// transcript **owner 位**（`Some(sub)` 覆盖配置声明的
-    /// trusted-operator——M41 配置身份是部署级单值，会话身份更细粒度
-    /// 且不可由客户端声明〔M18 铁则：payload 携带的外来 owner 字段仍被
-    /// `TranscriptPayload` 天然忽略〕；审计记原值递延 R-M76-7，本线只
+    /// trusted-operator——配置身份是部署级单值，会话身份更细粒度
+    /// 且不可由客户端声明〔铁则：payload 携带的外来 owner 字段仍被
+    /// `TranscriptPayload` 天然忽略〕；审计记原值递延，本线只
     /// 钳制不审计）；`None`/超管 → 配置 owner 现状零漂移。actor 位不动
-    /// （恒 "agent"，owner 与 actor 正交——R-M18-1）。
+    /// （恒 "agent"，owner 与 actor 正交）。
     async fn capture_with_owner(&self, ev: SessionCaptureEvent, owner: Option<&str>) -> Result<()> {
         let effective = owner.unwrap_or(&self.owner);
-        // M80：actor 身份联动——operator 在场（非超管直连会话）记会话
+        // actor 身份联动——operator 在场（非超管直连会话）记会话
         // 用户名（审计可追，与 REST 面 human:<user> 口径对齐）；缺省
-        // "agent"（无身份/网关现状，M1 起语义不变）
+        // "agent"（无身份/网关现状，语义不变）
         capture_event(&self.lt, ev, owner.unwrap_or("agent"), effective).await
     }
 
-    /// （M51）edit 提案：先取目标行（缺失 → Invalid not found——
+    /// edit 提案：先取目标行（缺失 → Invalid not found——
     /// invalid_params，对 agent 是入参问题）→ owner 自查门 → 门面
     /// [`Lingtai::propose_edit`] 单点落提案行（actor="agent"，reason 固定
     /// ——提案动因由 MCP 工具语义自明）。目标行校验链（active / 非提案行
-    /// / 单开互斥）在 store 层单事务内。M78 起 DRY 委托
+    /// / 单开互斥）在 store 层单事务内。DRY 委托
     /// [`Self::propose_edit_as`] 的 `None` 形态——配置 owner 现状语义
     /// 单点收口在 `*_as` 覆写，两法不异化。
     async fn propose_edit(&self, target_id: &str, patch: ProposalPatch) -> Result<MemoryDto> {
         self.propose_edit_as(target_id, patch, None).await
     }
 
-    /// （M78 R-M78-2）身份感知 edit 提案覆写：`operator = Some(会话
+    /// 身份感知 edit 提案覆写：`operator = Some(会话
     /// 身份)` 时 owner 门按会话身份判（effective_owner——非超管本人库
-    /// 提案可用，F-1 缺口闭合）；`None` = 配置 owner 现状。门序同 M51
+    /// 提案可用，F-1 缺口闭合）；`None` = 配置 owner 现状。门序同提案自查门
     /// （取目标 → not found → owner 门）→ 门面 [`Lingtai::propose_edit`]
-    /// （actor 恒 "agent"——身份联动递延 R-M76-7，本线只动门判定不动
+    /// （actor 恒 "agent"——身份联动递延，本线只动门判定不动
     /// 审计链）。
     async fn propose_edit_as(
         &self,
@@ -497,8 +497,8 @@ impl MemoryBackend for DirectBackend {
         let target =
             target.ok_or_else(|| CoreError::Invalid(format!("memory {target_id} not found")))?;
         self.ensure_operator_scope(target_id, &target.scope, operator)?;
-        // M80：actor 身份联动——operator 在场记会话用户名（提案审计可追），
-        // 缺省 "agent"（现状；R-M76-7 该项收口）
+        // actor 身份联动——operator 在场记会话用户名（提案审计可追），
+        // 缺省 "agent"（现状；该项递延收口）
         let m = self
             .lt
             .propose_edit(
@@ -511,15 +511,15 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    /// （M51）deprecate 提案：同 [`MemoryBackend::propose_edit`] 的门序
+    /// deprecate 提案：同 [`MemoryBackend::propose_edit`] 的门序
     /// （取目标 → not found → owner 门）→ 门面
-    /// [`Lingtai::propose_deprecate`]——reason 兼提案 body。M78 起 DRY
+    /// [`Lingtai::propose_deprecate`]——reason 兼提案 body。DRY
     /// 委托 [`Self::propose_deprecate_as`] 的 `None` 形态（同 edit 收口）。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> Result<MemoryDto> {
         self.propose_deprecate_as(target_id, reason, None).await
     }
 
-    /// （M78 R-M78-2）身份感知 deprecate 提案覆写：operator 语义同
+    /// 身份感知 deprecate 提案覆写：operator 语义同
     /// [`Self::propose_edit_as`]（effective_owner 门；actor 恒 "agent"）。
     async fn propose_deprecate_as(
         &self,
@@ -538,17 +538,17 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    /// （M52）检索反馈信号：门序同提案两件（取目标 → not found → owner
+    /// 检索反馈信号：门序同提案两件（取目标 → not found → owner
     /// 门——复用 [`Self::ensure_operator_scope`]，feedback 是信号非内容写
     /// 但同照 owner 门防跨库探测）→ 门面 [`Lingtai::feedback`] 单点落
     /// events（actor="agent"——MCP 面 actor 恒 agent；枚举校验/在场兜底
-    /// 在门面）。M78 起 DRY 委托 [`Self::feedback_as`] 的 `None` 形态
+    /// 在门面）。DRY 委托 [`Self::feedback_as`] 的 `None` 形态
     /// （同 edit 收口）。
     async fn feedback(&self, memory_id: &str, signal: &str, query: Option<&str>) -> Result<()> {
         self.feedback_as(memory_id, signal, query, None).await
     }
 
-    /// （M78 R-M78-2）身份感知检索反馈覆写：operator 语义同
+    /// 身份感知检索反馈覆写：operator 语义同
     /// [`Self::propose_edit_as`]（effective_owner 门——非超管本人库反馈
     /// 可用，F-1 缺口闭合含 memory_feedback；actor 恒 "agent"）。
     async fn feedback_as(
@@ -566,11 +566,11 @@ impl MemoryBackend for DirectBackend {
             .await
     }
 
-    /// （M96 T5，spec §六）ack 消费确认：门序同提案/反馈族（取目标 →
+    /// （spec §六）ack 消费确认：门序同提案/反馈族（取目标 →
     /// not found → owner 门 [`Self::ensure_operator_scope`]）→ store
     /// [`StoreBackend::ack_trigger`] 单事务（双字段归零 + `memory.ack`
-    /// 事件，actor = `operator.unwrap_or("agent")`——M80 联动同款，
-    /// R-M96-T4b「谁 ack 的」审计可辨；fire 的 actor 恒 "prospective"
+    /// 事件，actor = `operator.unwrap_or("agent")`——联动同款，
+    /// 「谁 ack 的」审计可辨；fire 的 actor 恒 "prospective"
     /// 系统常量，两口径分流）。**未知 id → Invalid not found**
     /// （memory_deprecate 既有口径——ack_trigger 对未知 id 静默 0，区分由
     /// 本预取收口；幂等 no-op 只对行在场成立）。预取走
@@ -586,9 +586,9 @@ impl MemoryBackend for DirectBackend {
             .await
     }
 
-    /// （M95-T3）事件游标增量读：core `list_events_since` 直通（webhook
+    /// 事件游标增量读：core `list_events_since` 直通（webhook
     /// 投递面同一原语）——`None` 归一空串（该原语空串 = 从头，trait 文档
-    /// 同口径）。M95 终审 F-2b：core 原语全 kind 无过滤 → scan 位恒 =
+    /// 同口径）。core 原语全 kind 无过滤 → scan 位恒 =
     /// rows 批尾（与旧行为逐字节同）。
     async fn list_events_since(
         &self,
@@ -604,12 +604,12 @@ impl MemoryBackend for DirectBackend {
         Ok((rows, scan))
     }
 
-    /// （M31 spec §A4-2；M34 扩 lt:e:；M44 扩 lt:promote:/lt:generalize:；
-    /// M41 毒指针隔离）source_view 进程内解析：`get_memory` → 逐指针分径
+    /// （spec §A4-2；扩 lt:e:；扩 lt:promote:/lt:generalize:；
+    /// 毒指针隔离）source_view 进程内解析：`get_memory` → 逐指针分径
     /// ——`lt:t:` 走 [`resolve_pointer`]（两代指针分径在 core 单点）；
-    /// 记忆指针族（`lt:e:`/`lt:promote:`/`lt:generalize:`——M44 起三前缀，
-    /// R-M44-8）走 `get_memory` 按 id 取关联记忆行（M34 语义原样延展：
-    /// archived 亦可——R-M34-2 溯源语义；不递归——R-M34-3 概要；scope
+    /// 记忆指针族（`lt:e:`/`lt:promote:`/`lt:generalize:`——三前缀
+    /// ）走 `get_memory` 按 id 取关联记忆行（语义原样延展：
+    /// archived 亦可——溯源语义；不递归——概要；scope
     /// 无关——记忆行无 owner 分区，与 lt:t: 的 owner 门不同构）；无行 →
     /// missing + note。
     ///
@@ -618,11 +618,11 @@ impl MemoryBackend for DirectBackend {
     /// owner——resolve_pointer 的旧格式/残形回落按行 id 回表不做 owner
     /// 过滤（T1 audit 级合同），不过 → missing 且与解析无行**同文案**
     /// （不区分在场性、不泄漏内容——T2 的 404 统一口径在 direct 面的
-    /// 同构）。team 等非个人 scope 无 owner（R-M31-5 递延）→ missing +
+    /// 同构）。team 等非个人 scope 无 owner（递延）→ missing +
     /// 说明文案，不出回表查询。非 `lt:t:`/记忆指针族（`lt:e:`/
     /// `lt:promote:`/`lt:generalize:`）source 不进聚合。
     ///
-    /// **M41（R-M41-1）毒指针隔离**：两分径的底账读失败（resolve_pointer
+    /// **M41毒指针隔离**：两分径的底账读失败（resolve_pointer
     /// / get_memory 透传的 store Err——进程内回溯的「基础设施失败」）折
     /// kind=error entry 按指针隔离，不炸整聚合。direct 面无 Infra/Fatal
     /// 二分面：无 HTTP 越权信号（行级门在上折 missing），`Err` 恒基础设施
@@ -638,7 +638,7 @@ impl MemoryBackend for DirectBackend {
                 match owner {
                     Some(owner) => match resolve_pointer(&*self.lt.store, ptr, owner).await {
                         Ok(PointerResolution::Exact(row)) if row.owner == owner => {
-                            // M83（R-M83-6）：tombstone 行 → purged 占位
+                            // tombstone 行 → purged 占位
                             //（指针链有效、原文已清——与 missing 分层）
                             if let Some(p) = &row.purged_at {
                                 SourceEntry::purged(ptr, p)
@@ -650,7 +650,7 @@ impl MemoryBackend for DirectBackend {
                             current,
                             pointer_hash,
                         }) if current.owner == owner => {
-                            // M83：Changed 分支同样可能命中 tombstone 当前行
+                            // Changed 分支同样可能命中 tombstone 当前行
                             if let Some(p) = &current.purged_at {
                                 SourceEntry::purged(ptr, p)
                             } else {
@@ -663,7 +663,7 @@ impl MemoryBackend for DirectBackend {
                             SourceEntry::missing(ptr, NOTE_MISSING)
                         }
                         Ok(PointerResolution::Missing) => SourceEntry::missing(ptr, NOTE_MISSING),
-                        // M41：底账读失败 = 进程内回溯的基础设施失败 →
+                        // 底账读失败 = 进程内回溯的基础设施失败 →
                         // error entry 按指针隔离（Err 恒基础设施类——
                         // resolve_pointer 契约，无越权信号面）；{e:#}
                         // 全链透传（T1 评审 Med——rusqlite 根因进 entry）
@@ -672,18 +672,18 @@ impl MemoryBackend for DirectBackend {
                     None => SourceEntry::missing(ptr, non_personal_note(&m.scope)),
                 }
             } else if let Some(tid) = memory_pointer_id(ptr) {
-                // M34：lt:e: 簇指针——空 id 残形被 filter 拦下、走下方
+                // lt:e: 簇指针——空 id 残形被 filter 拦下、走下方
                 // continue 跳过不进聚合（dream reconcile 同款跳过口径，
                 // 非条目也非查询）。get_memory 本就不管 status（archived
                 // 放行），无需额外改动。
-                // M44（R-M44-8）：族扩 lt:promote:/lt:generalize:（L1 晋升件
+                // 族扩 lt:promote:/lt:generalize:（L1 晋升件
                 // →个人库原件 / L2 泛化件→项目库原件）——按 id 回表同径
                 // 同语义，三前缀共用本分径链（剥离收口 lib
                 // memory_pointer_id 单点）。
                 match self.lt.get(tid).await {
                     Ok(Some(row)) => SourceEntry::memory(ptr, &to_dto(&row)),
                     Ok(None) => SourceEntry::memory_missing(ptr, NOTE_MEMORY_MISSING),
-                    // M41：底账读失败 → error entry 按指针隔离（同上，
+                    // 底账读失败 → error entry 按指针隔离（同上，
                     // {e:#} 全链透传）
                     Err(e) => SourceEntry::trace_error(ptr, &format!("{e:#}")),
                 }
