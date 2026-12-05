@@ -1169,15 +1169,26 @@ pub trait StoreBackend: Send + Sync {
     /// 矛盾记录列表（审阅队列的读取口）：`owner = None` =
     /// 全量（**门在 serve 层做**——本人库 owner 过滤 / 超管全量，沿
     /// transcripts 列表门形态；DAO 不判权限）；`statuses` 为状态
-    /// 过滤集（空切片 = 不过滤）；至多 `limit` 条。确定性排序
-    /// `created_at DESC, id ASC`（最新在前，同 `list_recent_events` 序
-    /// ——PG 侧 `COLLATE "C"` 与 SQLite BINARY 序对齐）。
+    /// 过滤集（空切片 = 不过滤）；至多 `limit` 条、跳过前 `offset` 行
+    /// （批 15b A4b 分页窗口，与 `list_memories` 的 limit/offset 同形）。
+    /// 确定性排序 `created_at DESC, id ASC`（最新在前，同
+    /// `list_recent_events` 序——PG 侧 `COLLATE "C"` 与 SQLite BINARY
+    /// 序对齐）。
     async fn list_conflicts(
         &self,
         owner: Option<&str>,
         statuses: &[ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>>;
+
+    /// 目标记忆的在席提案行 id（pending 且 sources 含
+    /// `lt:edit:<target>` / `lt:deprecate:<target>` 双前缀任一——与
+    /// `propose_memory_edit` 单开互斥检查同判据）；无在席提案 → None。
+    /// 批 15b A4b：提案互斥 409 body 的 `existing_proposal_id` 数据源
+    /// （proposal 已归档/批准 → None）。
+    async fn open_proposal_for(&self, target_id: &str)
+    -> anyhow::Result<Option<String>>;
 
     /// 按 id 原样读矛盾记录；未命中 → `None`。kind/status 坏值（外部
     /// 手工改库绕过 CHECK 的理论残态）→ 数据损坏 `CoreError::Invalid`

@@ -329,8 +329,29 @@ pub(super) async fn edit_proposal(
         .await
     {
         Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
-        Err(e) => error_response(e),
+        Err(e) => proposal_conflict_response(&st, &id, e).await,
     }
+}
+
+/// 提案互斥冲突响应（批 15b A4b）：store 单开检查判负的 Invalid 升
+/// **409**（资源状态冲突——目标已有在席提案，非调用方输入错误），
+/// body 加 `existing_proposal_id`（前端可跳转该提案行）；其余错误走
+/// 通用 [`error_response`]（400/404/500 语义不变）。
+async fn proposal_conflict_response(
+    st: &Arc<AppState>,
+    target_id: &str,
+    e: anyhow::Error,
+) -> Response {
+    let is_mutex = e.to_string().contains("an open proposal already exists");
+    if !is_mutex {
+        return error_response(e);
+    }
+    let existing = st.lt.store.open_proposal_for(target_id).await.ok().flatten();
+    let mut body = serde_json::json!({ "error": e.to_string() });
+    if let Some(pid) = existing {
+        body["existing_proposal_id"] = serde_json::json!(pid);
+    }
+    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 /// POST /api/memories/{id}/deprecate-proposal：{reason} 必填。
@@ -375,7 +396,7 @@ pub(super) async fn deprecate_proposal(
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     match lt.propose_deprecate(&id, &reason, &actor).await {
         Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
-        Err(e) => error_response(e),
+        Err(e) => proposal_conflict_response(&st, &id, e).await,
     }
 }
 

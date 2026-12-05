@@ -966,11 +966,21 @@ impl StoreBackend for SqliteStore {
         owner: Option<&str>,
         statuses: &[ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>> {
         let store = self.clone();
         let owner = owner.map(str::to_string);
         let statuses = statuses.to_vec();
-        on_blocking_pool(move || store.list_conflicts(owner.as_deref(), &statuses, limit)).await
+        on_blocking_pool(move || {
+            store.list_conflicts(owner.as_deref(), &statuses, limit, offset)
+        })
+        .await
+    }
+
+    async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
+        let store = self.clone();
+        let id = target_id.to_string();
+        on_blocking_pool(move || store.open_proposal_for(&id)).await
     }
 
     async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>> {

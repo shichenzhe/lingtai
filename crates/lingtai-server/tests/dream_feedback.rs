@@ -72,6 +72,7 @@ async fn feedback_pass_quarantines_on_threshold() {
             Some("hjx"),
             &[lingtai_types::model::ConflictStatus::Open],
             10,
+            0,
         )
         .await
         .unwrap();
@@ -137,7 +138,7 @@ async fn feedback_pass_disabled_zero_floor_zero_drift() {
     assert!(cursor.is_none(), "游标不动");
     let rows = lt
         .store
-        .list_conflicts(None, &[lingtai_types::model::ConflictStatus::Open], 10)
+        .list_conflicts(None, &[lingtai_types::model::ConflictStatus::Open], 10, 0)
         .await
         .unwrap();
     assert!(rows.is_empty());

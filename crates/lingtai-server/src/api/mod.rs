@@ -529,5 +529,9 @@ fn to_dto(m: &Memory) -> MemoryDto {
         // 普通记忆 wire 形状零漂移；挂账行「何时到期」读回呈现）
         trigger_at: m.trigger_at.clone(),
         fired_at: m.fired_at.clone(),
+        proposal_kind: lingtai_types::model::proposal_kind_of(&m.sources)
+            .map(|(k, _)| k.as_str().to_string()),
+        proposal_target: lingtai_types::model::proposal_kind_of(&m.sources)
+            .map(|(_, t)| t),
     }
 }

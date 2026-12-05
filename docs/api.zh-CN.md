@@ -99,7 +99,8 @@
 - edit：`POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}`（至少一项内容字段）；deprecate：`POST /api/memories/{id}/deprecate-proposal` body `{reason}`（必填）。两者都返回 200 与提案行 DTO。
 - 提案的 `sources` 携带 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期间目标行照常提供检索服务；
 - 门 = 目标 scope 的 writer（get→denied 顺序同 PATCH）；actor = guard 身份，缺失时回退到 `x-lingtai-actor` 头；
-- 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 目标已有 open 提案 / 提案嵌套提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
+- 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 提案嵌套提案）、**409** 单开提案互斥（批 15b A4b——body 带 `existing_proposal_id`，即目标上已在席的 pending 提案行 id，前端可跳转该提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
+- 提案行在记忆 DTO 中显式标注（批 15b A4b）：`proposal_kind`（"edit" | "deprecate"）+ `proposal_target`（目标记忆 id）自 sources 指针派生——审阅面渲染「⚠ 提案：批准将改写目标 #<id>」；普通行两键缺席（wire 形状零漂移）；
 - 批准与驳回**不新增端点**：上方的 status 面经 core 门面分支自动获得 apply 语义。批准 edit 提案 = 单事务改写目标行（先做版本链快照）；批准 deprecate 提案 = 目标置 conflict；驳回只归档提案行，目标不动。
 
 **capture**（`POST /api/capture`）——transcripts 归档在请求者名下（未鉴权与单 token 形态下恒为 `"default"`，payload 中的 owner 字段被忽略）：
@@ -219,9 +220,9 @@
 | `/api/dream/runs` | GET | 已认证 | dream run 聚合列表 |
 | `/api/dream/runs/{id}` | GET | 已认证 | 单 run 全明细 |
 
-**审阅队列**（`GET /api/conflicts?status=&owner=&limit=`）：
+**审阅队列**（`GET /api/conflicts?status=&owner=&limit=&offset=`）：
 
-- `?status=` 取 `open`（缺省）/ `resolved` / `dismissed` / `all`（两个终态各自可筛，`all` 全量兜底；未知取值与空串/纯空白串 → 400）；`?limit=` 钳制 1..=100、缺省 20；
+- `?status=` 取 `open`（缺省）/ `resolved` / `dismissed` / `all`（两个终态各自可筛，`all` 全量兜底；未知取值与空串/纯空白串 → 400）；`?limit=` 钳制 1..=100、缺省 20；`?offset=` 缺省 0（批 15b A4b 分页窗口——与 `/api/memories` 同形）；
 - **owner 门**沿 transcripts 列表形态，外加一处有意收紧：超管/无鉴权可用 owner 入参（缺省全量）；普通用户硬门本人库——显式 `owner=他人` → **403**（裁决面上显式索取他人队列属越权意图，不是拼错的过滤参数）；
 - 裸数组响应，`created_at DESC`；行透出全字段（id/owner/kind/left_id/right_id/status/evidence/resolution/resolved_by/resolved_at/created_at——治理审计面；evidence 已是 redact 通道产物）；
 - 队列来源 = dream 两分支：cross_check new_suspect 与 audit unverifiable 落行时各追加一条 `conflicts.opened` 审计事件（payload conflict_id/left/right/kind，单侧形态 right 显式 null）。

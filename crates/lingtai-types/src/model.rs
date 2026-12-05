@@ -267,6 +267,16 @@ pub enum ProposalKind {
     Deprecate,
 }
 
+impl ProposalKind {
+    /// wire 投影（DTO 纯字符串风格）：`"edit"` / `"deprecate"`。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Deprecate => "deprecate",
+        }
+    }
+}
+
 /// 提案内容字段（memory_edit PATCH 式四字段；全 Option，至少一项由
 /// store 层 `is_empty` 校验拒全空）。
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]

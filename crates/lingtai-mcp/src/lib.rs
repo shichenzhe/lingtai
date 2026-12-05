@@ -74,6 +74,15 @@ pub struct MemoryDto {
     /// ——fire 由存储层扫描循环独占落账，[`MemoryAddRequest`] 无此键）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub fired_at: Option<String>,
+    /// 提案行标注（批 15b A4b——**仅提案行序列化**，普通行两键缺席
+    /// 零漂移）：`"edit"` / `"deprecate"`，派生自 sources 指针前缀
+    /// （[`lingtai_types::model::proposal_kind_of`] 单点）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proposal_kind: Option<String>,
+    /// 提案目标记忆 id（与 `proposal_kind` 成对呈现——review 面渲染
+    /// "批准将改写目标 #<id>"）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub proposal_target: Option<String>,
 }
 
 // ---- skill 投影渲染（自 lingtai-cli gen.rs 迁入——gen 落盘与
