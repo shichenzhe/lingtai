@@ -18,6 +18,16 @@
 //!   `X-RateLimit-Limit` 与 `X-RateLimit-Remaining: 0` 三头；未超限 →
 //!   恒加 Limit/Remaining 两头（可观测性）；关闭（`rate_limit_per_min
 //!   = 0` 不挂层）→ 零头零行为（零漂移铁则）。
+//!
+//! M101 C5 扩展（同文件同族——认证失败节流与 anon IP 限流同属传输
+//! 防护面）：
+//! - [`RateLimitStack`]：per-token 与 anon-IP 双限流器的挂载单元
+//!   （任一启用即挂层，双关不挂——零漂移铁则不变）；
+//! - 无凭据请求走 per-IP 键（`rate_limit_anon_per_min`，peer addr 取
+//!   ConnectInfo extension——无 extension fail-open）；
+//! - [`AuthFailThrottle`] + [`auth_fail_audit_mw`]：带凭据 401 的
+//!   `user.login_failed` 节流事件（同指纹 5 分钟窗最多 1 条——防爆破
+//!   事件洪水，Auth0 聚合审计口径）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -150,6 +160,53 @@ pub(crate) fn rate_limit_key(token: &str) -> String {
     crate::auth::sha256_hex(token)[..KEY_HEX_LEN].to_string()
 }
 
+/// 三通道凭证提取（rate_limit_mw 与 auth_fail_audit_mw 共用——取首个
+/// 非空呈递，与 auth_mw 的 Bearer > X-Lingtai-Token > cookie 呈递序一致）。
+fn extract_token(headers: &axum::http::HeaderMap) -> String {
+    let bearer = crate::auth::bearer_token(headers);
+    if !bearer.is_empty() {
+        return bearer.to_string();
+    }
+    let x = crate::auth::x_lingtai_token(headers);
+    if !x.is_empty() {
+        return x.to_string();
+    }
+    crate::auth::cookie_token(headers).to_string()
+}
+
+/// 双限流器挂载单元（M101 C5）：per-token 与 anon-IP 任一启用即挂层
+/// （`run()` 装配门），双关不挂（`None` 态两面零层零行为——零漂移铁则
+/// 不变）。`anon_throttled` 是 anon 429 累计（stats `auth.anon_throttled`
+/// 直读，进程内原子量零写放大）。
+pub struct RateLimitStack {
+    /// per-token 限流器（`rate_limit_per_min > 0` 时 Some）。
+    pub(crate) per_token: Option<Arc<RateLimiter>>,
+    /// anon IP 限流器（`rate_limit_anon_per_min > 0` 时 Some）。
+    pub(crate) anon: Option<Arc<RateLimiter>>,
+    /// anon 429 累计（进程生命周期，重启清零）。
+    pub anon_throttled: std::sync::atomic::AtomicU64,
+}
+
+impl RateLimitStack {
+    /// 装配（两器独立开关联动，`run()` 消费）。
+    pub fn new(per_token: Option<Arc<RateLimiter>>, anon: Option<Arc<RateLimiter>>) -> Self {
+        Self {
+            per_token,
+            anon,
+            anon_throttled: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+/// peer IP 提取（anon 键）：ConnectInfo extension（`into_make_service_
+/// with_connect_info` 注入）→ 不带端口的 IP 串；无 extension（oneshot
+/// 测试形态）→ None（调用侧 fail-open 放行）。
+fn peer_ip(req: &Request) -> Option<String> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+}
+
 /// 窗剩余秒（Denied 分支专用：`elapsed < WINDOW` 恒成立——出窗已在
 /// check_at 翻转——故结果域 1..=60）。向上取整（subsec 进位）：宁让
 /// 客户端晚半秒重试，不让 Retry-After 短于真实窗尾吃一次必 429。
@@ -159,40 +216,26 @@ fn window_remaining_secs(elapsed: Duration) -> u64 {
 }
 
 /// 限流中间件本体（`from_fn_with_state` 挂载，state =
-/// 限流器 Arc——api `/api/*` 尾层与 lib.rs `/mcp` 同层两处消费）。
+/// [`RateLimitStack`]——api `/api/*` 尾层与 lib.rs `/mcp`/oauth 同层
+/// 三处消费）。
 ///
-/// token 提取与 [`crate::auth::auth_mw`] 同源三通道（Bearer >
-/// X-Lingtai-Token > cookie，复用 auth.rs 提取函数不复制口径），取首个
-/// 非空呈递；本中间件不查身份表（键是指纹不是身份——auth_mw 对混合
-/// 凭证请求可能判到低优先通道的有效 token，此处按呈递序取指纹即可，
-/// 常见单凭证请求两者一致）。无 token = 无键 = 纯透传（不计数
-/// 不挂头）。
+/// per-token 指纹键限流（M68 形态）：三通道提取与 auth_mw 同源；无
+/// token 请求**不在本层限流**——鉴权开启时 auth_mw 在外层 401 短路，
+/// 无凭据请求到不了本层（anon per-IP 面在 [`anon_limit_mw`]，auth_mw
+/// 外层挂载——见其注释）。
 pub(crate) async fn rate_limit_mw(
-    State(rl): State<Arc<RateLimiter>>,
+    State(stack): State<Arc<RateLimitStack>>,
     req: Request,
     next: Next,
 ) -> Response {
-    // 三通道同源提取，取首个非空呈递（与 auth_mw 的 Bearer >
-    // X-Lingtai-Token > cookie 呈递序一致）
-    let token = {
-        let headers = req.headers();
-        let bearer = crate::auth::bearer_token(headers);
-        if !bearer.is_empty() {
-            bearer
-        } else {
-            let x = crate::auth::x_lingtai_token(headers);
-            if !x.is_empty() {
-                x
-            } else {
-                crate::auth::cookie_token(headers)
-            }
-        }
+    let Some(rl) = stack.per_token.as_ref() else {
+        return next.run(req).await; // 仅 anon 启用：本层纯透传
     };
-    // 无 token = 无键：纯透传——不计数不挂头
+    let token = extract_token(req.headers());
     if token.is_empty() {
         return next.run(req).await;
     }
-    match rl.check(&rate_limit_key(token)) {
+    match rl.check(&rate_limit_key(&token)) {
         Decision::Denied { retry_after_secs } => too_many_requests(rl.per_min, retry_after_secs),
         Decision::Allow { remaining } => {
             let mut resp = next.run(req).await;
@@ -203,6 +246,153 @@ pub(crate) async fn rate_limit_mw(
             resp
         }
     }
+}
+
+/// anon per-IP 限流中间件（M101 C5）：挂 auth_mw **外层**——鉴权开启
+/// 时无凭据请求在外层即 401，内层限流面看不到它们；防爆破必须比认证
+/// 更早拦截。仅罩**程序化前缀**（`/api` `/mcp` `/oauth` `/.well-known`
+/// ——爆破目标 = token 认证的 API 面；UI 静态资源/`/login`/`/metrics`
+/// 无凭据加载属正常浏览行为，不得受限）。有凭据请求透传（交内层
+/// per-token 面）。state 为 `Option`：`None`（双关，恒挂层）或栈内
+/// `anon = None`（配置关）或无 ConnectInfo extension（oneshot 测试
+/// 形态）——三路均 fail-open 放行（传输防护不阻断服务）。
+pub(crate) async fn anon_limit_mw(
+    State(stack): State<Option<Arc<RateLimitStack>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(anon) = stack.as_ref().and_then(|s| s.anon.as_ref()) else {
+        return next.run(req).await;
+    };
+    if !extract_token(req.headers()).is_empty() {
+        return next.run(req).await; // 有凭据：交内层 per-token 面
+    }
+    let path = req.uri().path();
+    let in_scope = path.starts_with("/api")
+        || path.starts_with("/mcp")
+        || path.starts_with("/oauth")
+        || path.starts_with("/.well-known");
+    if !in_scope {
+        return next.run(req).await;
+    }
+    let Some(ip) = peer_ip(&req) else {
+        return next.run(req).await;
+    };
+    match anon.check(&ip) {
+        Decision::Denied { retry_after_secs } => {
+            stack
+                .as_ref()
+                .expect("anon 在场则栈在场")
+                .anon_throttled
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            too_many_requests(anon.per_min, retry_after_secs)
+        }
+        Decision::Allow { remaining } => {
+            let mut resp = next.run(req).await;
+            insert_rate_header(&mut resp, RATE_LIMIT_LIMIT, anon.per_min);
+            insert_rate_header(&mut resp, RATE_LIMIT_REMAINING, remaining);
+            resp
+        }
+    }
+}
+
+// ---- 认证失败节流事件（M101 C5）----
+
+/// 认证失败节流窗（5 分钟——Auth0 聚合审计量级：窗内同指纹只落 1 条，
+/// 余量走 count 累计）。
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(300);
+
+/// 认证失败节流器：同 token 指纹（[`rate_limit_key`] 同款）5 分钟窗
+/// 最多 1 条 `user.login_failed` 事件（防爆破事件洪水）；`window_total`
+/// 供 stats `auth.invalid_token_5m` 直读（不扫事件）。固定窗同
+/// [`RateLimiter`] 算法，复用 `Cell`（窗起点 + 计数）。
+pub struct AuthFailThrottle {
+    cells: RwLock<HashMap<String, Cell>>,
+}
+
+impl Default for AuthFailThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AuthFailThrottle {
+    pub fn new() -> Self {
+        Self {
+            cells: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// 判定 + 计数（写锁内原子）：窗内首见（或出窗翻转）→ `Some(count)`
+    /// （中间件落事件）；窗内复见 → `None`（只累计，不落事件）。
+    pub fn should_emit(&self, key: &str) -> Option<u64> {
+        let mut cells = match self.cells.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(), // fail-open 同族教义
+        };
+        let now = Instant::now();
+        let cell = cells.entry(key.to_string()).or_insert(Cell {
+            window_start: now,
+            count: 0,
+        });
+        if now.duration_since(cell.window_start) >= AUTH_FAIL_WINDOW {
+            cell.window_start = now;
+            cell.count = 0;
+        }
+        cell.count += 1;
+        (cell.count == 1).then_some(cell.count)
+    }
+
+    /// 当前 5 分钟窗内失败总数（含未落事件的重复失败——stats 段直读，
+    /// 键空间为无效指纹量级，全扫够用）。
+    pub fn window_total(&self) -> u64 {
+        let cells = match self.cells.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        cells
+            .values()
+            .filter(|c| now.duration_since(c.window_start) < AUTH_FAIL_WINDOW)
+            .map(|c| c.count)
+            .sum()
+    }
+}
+
+/// `user.login_failed` 事件 kind（沿 `user.*` 族字面量风格；payload 无
+/// username——无效 token 无身份可解析，不进 PURGE_PAYLOAD_KINDS 抹除
+/// 联动白名单合理）。
+const EVENT_USER_LOGIN_FAILED: &str = "user.login_failed";
+
+/// 认证失败审计中间件（M101 C5）：挂在 auth_mw **外层**（后 layer =
+/// 先进本层）——请求带凭据且响应 401 时经节流器落 `user.login_failed`
+/// （payload `{reason, count, token_fingerprint}`，指纹不可逆推）。
+/// 纯缺凭据（三通道全空）不落——无 actor 键可记，只归 anon 面。
+pub(crate) async fn auth_fail_audit_mw(
+    State((lt, throttle)): State<(Arc<lingtai_memory::Lingtai>, Arc<AuthFailThrottle>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let token = extract_token(req.headers());
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::UNAUTHORIZED && !token.is_empty() {
+        let key = rate_limit_key(&token);
+        if let Some(count) = throttle.should_emit(&key) {
+            let ev = lingtai_types::model::NewEvent {
+                kind: EVENT_USER_LOGIN_FAILED.to_string(),
+                actor: "anonymous".to_string(),
+                payload: serde_json::json!({
+                    "reason": "invalid_token",
+                    "count": count,
+                    "token_fingerprint": key,
+                }),
+            };
+            if let Err(e) = lt.store.append_event(&ev).await {
+                tracing::warn!(error = %e, "auth fail audit: append user.login_failed failed");
+            }
+        }
+    }
+    resp
 }
 
 /// 429 响应（契约）：`Retry-After: <窗剩余秒>` +
@@ -331,5 +521,35 @@ mod tests {
         // 同 token 恒同键 / 异 token 异键
         assert_eq!(k, rate_limit_key("m68-token-sample"));
         assert_ne!(k, rate_limit_key("m68-token-samplf"));
+    }
+
+    // ---- AuthFailThrottle（M101 C5）：窗内首见落/复见不落/总量含重复 ----
+
+    #[test]
+    fn auth_fail_throttle_emits_first_only_per_window() {
+        let t = AuthFailThrottle::new();
+        assert_eq!(t.should_emit("k"), Some(1), "窗内首见应落事件");
+        assert_eq!(t.should_emit("k"), None, "窗内复见不落");
+        assert_eq!(t.should_emit("k"), None);
+        // 异指纹独立
+        assert_eq!(t.should_emit("k2"), Some(1));
+        assert_eq!(t.should_emit("k"), None);
+        // 总量含未落事件的重复失败
+        assert_eq!(t.window_total(), 5);
+    }
+
+    // ---- peer_ip：无 ConnectInfo extension fail-open（None） ----
+
+    #[test]
+    fn anon_stack_missing_anon_is_transparent_shape() {
+        // 栈形态检查：仅 per_token 启用时 anon 槽为空（构造面契约）
+        let stack = RateLimitStack::new(Some(Arc::new(RateLimiter::new(1))), None);
+        assert!(stack.anon.is_none());
+        assert_eq!(
+            stack
+                .anon_throttled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

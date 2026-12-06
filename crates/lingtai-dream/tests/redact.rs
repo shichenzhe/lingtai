@@ -233,7 +233,7 @@ async fn audit_redacts_memory_and_transcript_input() {
         .unwrap();
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
-    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true)
+    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true, None)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
@@ -526,7 +526,7 @@ async fn audit_redacts_correction_in_new_entry_body() {
     )
     .await;
 
-    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true)
+    let rep = lingtai_dream::audit_pass(Arc::clone(&lt), &chat, "default", 10, true, None)
         .await
         .unwrap();
     assert_eq!(rep.superseded, 1, "{rep:?}");

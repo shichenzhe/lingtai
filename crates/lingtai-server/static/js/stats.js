@@ -78,6 +78,14 @@ function render() {
       <td class="text-body-3">${esc(e.actor)}</td>
     </tr>`).join("");
 
+  const inval = d.invalidation ?? null;
+  const invalRows = inval == null ? "" : [
+    ["by_decay", inval.by_decay], ["by_feedback", inval.by_feedback],
+    ["by_audit", inval.by_audit], ["vetoed", inval.vetoed],
+    ["conflict_open", inval.conflict_open],
+  ].map(([k, n]) => `<tr><td class="strong">${t(`stat.inval.${k}`)}</td>
+    <td class="text-body-3">${n ?? 0}</td></tr>`).join("");
+
   $("page-body").innerHTML = `
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:16px">
   ${statCard(t("stat.card.memories"), m.total ?? 0, statusRow)}
@@ -98,6 +106,13 @@ function render() {
   <div class="lt-card-body p0"><div class="lt-tablewrap"><table class="lt-table">
     <thead><tr><th style="width:180px">${t("stat.h.pass")}</th><th>${t("stat.h.last")}</th></tr></thead>
     <tbody>${dreamRows}</tbody></table></div></div>
+</div>
+<div class="lt-card" style="margin-bottom:16px">
+  <div class="lt-card-head"><span>${t("stat.inval.title")}</span>
+    <span class="extra text-body-3">${t("stat.inval.note")}</span></div>
+  <div class="lt-card-body p0"><div class="lt-tablewrap"><table class="lt-table">
+    <tbody>${invalRows || `<tr><td colspan="2" class="text-body-3" style="padding:12px 14px">${t("stat.inval.empty")}</td></tr>`}</tbody>
+  </table></div></div>
 </div>
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("stat.events.title")}</span></div>

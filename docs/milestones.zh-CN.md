@@ -1,10 +1,10 @@
-# 里程碑索引（M1→M100 + DDD 重构批 0-14）
+# 里程碑索引（M1→M101 + DDD 重构批 0-14）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
 > 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
 
-## 一、产品里程碑（M1→M100）
+## 一、产品里程碑（M1→M101）
 
 | 里程碑 | 主题 | 落点 |
 |---|---|---|
@@ -108,6 +108,7 @@
 | M98 | 可观测性基座（`/metrics` Prometheus 面 + LLM token 计量 + eval 延迟键 + 宽松 judge 臂） | branch m98-observability |
 | M99 | 检索过滤扩展（MCP `memory_search` since/until additive 时间键 + REST `tags=` 多值过滤——list SQL 下推 / search 候选后滤） | branch m99-retrieval-filters |
 | M100 | 实体管理面（R4-A3——REST entities-admin 四端点：清单/详情 + 人工别名补链/拆链含溯源；Role 三级门 + `entities.alias_*` 事件 + Web UI 实体页） | branch m100-entity-management |
+| M101 | 治理 UX 包（round3 §八 A5 四步：dream 全自动选单 `auto_invalidate` + audit contradictory 置信门槛 + 否决回路含 stats `invalidation` 段——外加 C 批：review 批量裁决 + `/api/me` 自助面 + 认证失败审计 `user.login_failed` + 匿名限流 `rate_limit_anon_per_min`） | branch m101-governance-ux |
 
 ## 二、DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 

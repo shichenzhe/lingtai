@@ -68,6 +68,7 @@ async fn seeded_state(dir: &Path) -> AppState {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     }
@@ -935,6 +936,7 @@ async fn matrix_m48_private_tightening_and_row_override() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     };
@@ -1352,6 +1354,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });

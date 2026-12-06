@@ -962,6 +962,7 @@ async fn login_ttl_full_chain_e2e() {
         }),
         ldap_verifier: Some(verifier as Arc<dyn LdapVerifier>),
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     };
@@ -1100,6 +1101,7 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });

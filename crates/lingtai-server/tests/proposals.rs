@@ -528,6 +528,7 @@ async fn no_auth_actor_falls_back_to_header() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     };

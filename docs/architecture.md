@@ -838,14 +838,14 @@ REST `POST /api/auth/login` / Web UI `/login` form / CLI `lingtai login` over RE
 - Pass → JIT creation (audited `user.created`) or continue; token 32-byte hex, sha256 into user_tokens, audited `user.ldap_login` + `user.token_issued`.
 - With `[auth.ldap]` configured, GET `/login` renders a username+password form (zero JS; success sets the auth cookie + 302 `/`); unconfigured, the page is the standing notice page, and POST is answered per caller — no credentials → the existing 401, valid credentials → 404 at the handler; the existing `?token=` exchange flow is unchanged (two UI login paths coexist).
 - CLI `lingtai login [--label]` reads the password hidden (or `LINGTAI_PASSWORD`), writes the token to `[client] auth_token`, prints only the last 4 digits.
-- Password handling (LDAP): never into logs, never into argv, never into audit payloads or error bodies (503 carries a generic message); **failed logins emit no audit event** — brute-force auditing belongs to the LDAP server's logs (an honestly recorded boundary); each login opens one fresh LDAP connection, used and dropped (no pool), timeout default 5s.
+- Password handling (LDAP): never into logs, never into argv, never into audit payloads or error bodies (503 carries a generic message); each login opens one fresh LDAP connection, used and dropped (no pool), timeout default 5s. **Failed-login audit posture (M101 revision)**: REST 401s to token-carrying requests now land a `user.login_failed` event — throttled to one per token fingerprint per 5-min window (payload `{reason:"invalid_token", count, token_fingerprint}` — a sha256 prefix, never the token; repeats ride `count`); the password-form flow's wrong-credential answer stays event-less (its telemetry remains the LDAP server's logs — the recorded boundary narrows to the programmatic faces).
 
 ### 4.3 The User Management Surface
 
 - The nine `/api/users` method endpoints (list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens list/token revoke) + the UI `/users` page, super-admin only.
 - Tokens from create/reset/login are returned or cookie-set once (plaintext never stored/logged/evented).
 - Disabling/deleting the last super-admin row is rejected by a single conditional statement (409; enable is the exception and is always allowed; PATCH demoting the last super-admin including oneself → 409, same single-statement lock).
-- Nine `user.*` audit event kinds — created/token_reset/disabled/enabled/deleted/role_changed/token_revoked carry the target username (+ role_changed adds is_admin, token_revoked adds the row id); the login pair ldap_login/token_issued carries username + machine label (never a password), and token_issued additionally carries `expires_in_secs` (the clamped effective value) when a login TTL was requested (absent for permanent tokens).
+- Eleven `user.*` audit event kinds — created/token_reset/disabled/enabled/deleted/role_changed/token_revoked carry the target username (+ role_changed adds is_admin, token_revoked adds the row id); the login pair ldap_login/token_issued carries username + machine label (never a password), and token_issued additionally carries `expires_in_secs` (the clamped effective value) when a login TTL was requested (absent for permanent tokens). M101 adds two: `user.profile_updated` (the self-service `/api/me` PATCH and the super-admin face share the kind — the `actor` field distinguishes who acted; payload mirrors the request) and `user.login_failed` (the throttled auth-fail audit, posture above).
 
 ### 4.4 /mcp Direct Connection and Tool-Layer Identity Clamping
 
@@ -1187,7 +1187,7 @@ The four pipelines' outputs take effect **with zero human touch**:
 
 - encode/upgrade/profile produce new entries directly active + per-entry `memories.approved` audit events (the payload carries the pipeline / an `auto:`-prefixed reason; the `/review` page's "Auto-approved (dream)" section replays the latest 20);
 - merge merges on equivalence (the earlier entry is soft-deleted to archive, no new approval produced); audit arbitrates via three branches;
-- human quality control narrows to DELETE-class (decay hard proposals), the unverifiable fallback, and feedback-quarantined rows (the feedback pass's trigger=feedback conflicts); the `/review` queue = decay hard proposals + unverifiable + feedback quarantines + legacy unadjudicated rows;
+- human quality control narrows to DELETE-class (decay hard proposals), the unverifiable fallback, and feedback-quarantined rows (the feedback pass's trigger=feedback conflicts); the `/review` queue = decay hard proposals + unverifiable + feedback quarantines + legacy unadjudicated rows. **M101 adds the full-auto opt-in**: `[governance] auto_invalidate = true` routes the two DELETE-class flags straight to Archived (endorsement prefixes unchanged — see §7.4). The veto loop: restoring such a row to active is a human veto (the review page signs it `veto:review`); suppression is keyed on the **endorsement prefix** — a version chain already carrying a `decay candidate: ` / `feedback quarantine: ` entry means "proposed once", and the pass skips the row entirely (pre-existing `already_proposed` semantics, extended to the feedback pass in M101), so the veto sticks even though the restored row re-enters the active scan pool with its rejection signals intact; the veto counter and per-source split stay observable in stats `invalidation`;
 - confidence becomes a telemetry field; REST save / MCP memory_add stay always-pending, unchanged.
 
 ### 7.4 The Pass Catalog
@@ -1197,12 +1197,11 @@ Summary first; per-pass detail after. All watermarks/memos live in the dream_sta
 | pass | one-line role | idempotency instrument |
 |---|---|---|
 | encode (+ cross_check hook) | transcripts → active episodic memories, per owner | `enc:o:` cursors + content-addressed hashes |
-| audit | random-sample cross-check against the ledger | none (independent sampling) |
-| upgrade | episodic → semantic distillation | `lt:e:` pointers + `ug:` memo |
+| audit | random-sample cross-check against the ledger | none (independent sampling) || upgrade | episodic → semantic distillation | `lt:e:` pointers + `ug:` memo |
 | merge | equivalent-pair merge | `nm:`/`mj:` memos + generation watermark |
 | profile | per-owner (∪ team) portrait summarization | `pf:o:` watermark |
-| decay | confidence soft decay + hard proposals | `decay_cursor` |
-| feedback | retrieval-rejection quarantine: distinct-actor rejected signals within the window reach the floor → set conflict, land in the human adjudication queue (retrieval-hidden; resolve dismiss restores) | `feedback_cursor` + status filter (conflict rows leave the Active set) |
+| decay | confidence soft decay + hard proposals (`[governance] auto_invalidate` → straight to Archived; default conflict for review) | `decay_cursor` + already-proposed chain scan |
+| feedback | retrieval-rejection quarantine: distinct-actor rejected signals within the window reach the floor → set conflict (auto_invalidate → Archived, no conflicts row), land in the human adjudication queue (retrieval-hidden; resolve dismiss restores; a chain-signed veto sticks) | `feedback_cursor` + status filter (conflict rows leave the Active set) + already-proposed chain scan |
 | link | memory↔memory edge production | `lk:o:` watermark + no-vector barrier |
 | entity | triple extraction + three-level same-judgment | `ent:o:` watermark + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memos + triple dedup |
@@ -1253,6 +1252,7 @@ Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
   - the owner is reverse-derived from the memory's scope, the latest row of that owner's session is taken, and the cross-check happens only when the row content hash == the pointer's hash16 (the original text present byte-for-byte);
   - on mismatch or a missing row it skips gracefully and counts `skipped_no_transcript` (guarding against fabricated contradictions); new-format pointers on non-personal scopes count `skipped_non_personal`.
 - **Three-branch arbitration**: contradictory+correction → the new replaces the old; contradictory without correction → void the old entry (no new entry produced); coexist → both stay active untouched; unverifiable → conflict fallback into /review. The `conflicts` counter splits into the three keys `superseded`/`coexist`/`unverifiable`.
+- **Contradictory confidence floor** (M101 A5-2): with `[governance] audit_auto_confidence = θ` set, an LLM verdict of contradictory whose `confidence` is missing or `< θ` degrades to the unverifiable path (human review) instead of auto-applying — the safety valve fires before auto-archival (missing-field tolerance = degrade to review, the conservative direction); unset = verdicts taken at face value, byte-for-byte zero drift. The verdict parse carries the additive `confidence` key.
 - No watermark: each round `random_active_episodic` (`ORDER BY RANDOM()`) samples independently (entries whose state changed naturally exit the sampling pool).
 
 **upgrade** — episodic → semantic distillation.
@@ -1274,7 +1274,8 @@ Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
 
 **decay** — confidence aging.
 
-- Soft decay: `decay_soft_days=90` unvisited → confidence ×0.9 (floor 0.1); hard proposal: `decay_hard_days=180` and confidence<0.2 → a conflict proposal for human adjudication (**never auto-archives** — the system-wide sole DELETE-class human-review gate); user/feedback types exempt.
+- Soft decay: `decay_soft_days=90` unvisited → confidence ×0.9 (floor 0.1); hard proposal: `decay_hard_days=180` and confidence<0.2 → a conflict proposal for human adjudication (**never auto-archives** — the system-wide sole DELETE-class human-review gate; `[governance] auto_invalidate = true` lifts the gate: the hard tier goes straight to Archived with the endorsement prefix unchanged, M101 A5-1); user/feedback types exempt.
+- Suppression: a version chain already carrying a `decay candidate: ` entry is skipped whole (`already_proposed` — proposed once, never re-proposed; this is what makes a human veto stick).
 - Idempotency: `decay_cursor` watermark; the event payload carries the soft_decayed/hard_proposed detail lists (each truncated at 100 + an overflow count).
 
 **link** — memory-edge production.
@@ -1330,10 +1331,12 @@ On the devqa dataset (218 queries; entity library 2978 entities / 2695 relations
 - The dream segment of `/api/stats` always carries exactly five keys (encode/audit/upgrade/merge/decay — frozen), each taking the **latest** event payload of that kind — once encode-level per-owner events multiply, the segment shows the report of the **most recently processed owner** (only the scheduling layer consumes the aggregated report; the payload's additive `owner` key marks attribution; the full set is replayable via events_tail/the events table).
 - `dream.profile`, `dream.link`, `dream.entity`, `dream.promote` are visible via events_tail (outside the frozen stats five keys).
 - M96 adds the additive top-level `prospective` segment `{pending, fired_24h}` (semantics in §7.8) — outside the frozen dream segment, the auto_review/feedback additive-segment precedent.
+- M101 adds two more additive segments: top-level `invalidation` — the dream auto-invalidation quality loop: the most recent 2000 scan events with `actor=="dream"` split by endorsement prefix (`by_decay` / `by_feedback` / `by_audit`, `auto_invalidated` = the sum) + `vetoed` (human vetoes, scanned off the `veto:`-prefixed restore reasons) + `conflict_open` (reused from `memories_by_status`); top-level `auth` — `{invalid_token_5m, anon_throttled}`, in-memory process-lifetime counters read off the auth-fail throttle and the anonymous rate limiter (§4.1/§8.1).
 - Kill switches:
   - `[dream] profile = false` skips the profile stage; `audit_sample`/`upgrade_scan`/`merge_scan` at 0 disables the corresponding stage;
   - `[dream.link] top_n = 0` disables the link stage; `promote = false` or `promote_scan = 0` disables the promote stage;
   - `[dream.entity_graph] enabled = false` (the default) short-circuits the whole stage — re-enabling resumes from the last watermark without losing stock;
+  - governance knobs (M101): `[governance] auto_invalidate` (default false) and `audit_auto_confidence` (default unset) keep every pass in its pre-M101 human-review posture — off = zero drift;
   - the three float keys (promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim) clamp to [0,1] at consumption; NaN fails startup validation with an error.
 
 ### 7.8 Retention, TTL, Untrusted Isolation, and Prospective Triggers
@@ -1381,9 +1384,10 @@ Governance stacks on the write paths: the append-only events audit with its feed
 
 The events table is append-only: dream passes, review actions, ACL changes, gate interceptions, user lifecycle and login events — all fully recorded (kind/actor/payload/at); consumed by `/api/stats` and the UI `/stats`, `/review`.
 
-- The user face carries the nine `user.*` kinds (enumerated with their payload keys in §4.3; **failed logins emit nothing** — brute-force auditing belongs to the LDAP server, see §4.2); tokens themselves never appear in any payload.
+- The user face carries the eleven `user.*` kinds (enumerated with their payload keys in §4.3; tokens themselves never appear in any payload). **M101 revises the failed-login posture**: a 401 answer to a request that *did* carry a token now lands a `user.login_failed` audit event — throttled to at most one per token fingerprint per 5-min window (`payload {reason:"invalid_token", count, token_fingerprint}`; the fingerprint is sha256-prefix, never the token; repeats ride the `count` field, the live window total reads out in stats `auth.invalid_token_5m`) — brute-force *visibility* without brute-force event flood; deep inspection still belongs to the LDAP server (§4.2).
+- **The single-point status events**: `memories.approved` / `memories.invalidated` are emitted by `Lingtai::set_status` alone — whatever the caller (REST status face, the UI buttons, dream's conflict/arbitration flips), the audit row lands at one choke point with `{memory_id, reason, confidence}`; the stats invalidation breakdown keys off the `actor` ("dream" vs human) and the reason's endorsement prefixes rather than separate event kinds.
 - The one recorded UPDATE exception: the purge path's anonymization rewrite (§8.3) — idempotent, other kinds' payloads untouched; everywhere else the append-only contract holds untouched.
-- The tenth kind `user.purged` is the purge tombstone (§8.3).
+- The tenth kind `user.purged` is the purge tombstone (§8.3); the eleventh/twelfth (M101) are `user.profile_updated` / `user.login_failed` (§4.3).
 
 **The feedback signal flow.**
 
@@ -1399,6 +1403,7 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 
 - Sources: the dream side's two suspicion branches land rows — the on-write hook's new_suspect (`on_write_suspect`, old-left/new-right pair) and the audit_pass's unverifiable fallback (`audit_unverifiable`, left = the memory id, right null) — each setting the target(s) to conflict **and** appending a `conflicts.opened` audit event as the conflicts row lands.
 - The queue = `GET /api/conflicts` (owner-gated, with the explicit-other-owner 403 tightening); human adjudication is the terminal single point `Lingtai::resolve_conflict` (REST `POST /api/conflicts/{id}/resolve`), a four-branch state machine: two-sided confirm keeps one side (conflict→active restored) and archives the other through the version-chain snapshot (reason-signed, rollback-able); one-sided confirm restores the target; dismiss restores both present sides as a false positive; the row goes resolved/dismissed one-shot (re-adjudication 409).
+- **The veto signature (M101 A5-3)**: the other restore road — the status face flipping a conflict row back to active (`POST /{id}/status`) — is the human-veto channel for dream auto-invalidations: the review page signs it `reason = "veto:review"`, and the reason lands verbatim in the `memories.approved` event and the version-chain snapshot. The stats `invalidation.vetoed` counter scans exactly this prefix; dream-side suppression (§7.3) reads the endorsement prefix already on the chain, so a vetoed row is never re-proposed.
 - Memory migration + row terminal state commit in one DAO transaction, the search index syncs per migrated row (conflict/archived immediately invisible to retrieval), and `conflicts.resolved` audits the terminal (warn-not-fail).
 - The version chain is the safety net throughout — every abandon is a snapshot, every restore is a flip, nothing is ever deleted.
 

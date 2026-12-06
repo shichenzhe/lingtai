@@ -208,6 +208,7 @@ const MENU = [
   ["/app/review", "review", t("nav.review")],
   ["/app/handoffs", "doc", t("nav.handoffs")],
   ["/app/stats", "chart", t("nav.stats")],
+  ["/app/profile", "user", t("nav.profile")],
   ["group", t("nav.group.admin")],
   ["/app/acl", "shield", t("nav.acl")],
   ["/app/users", "user", t("nav.users")],

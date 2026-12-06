@@ -55,6 +55,7 @@
 | `server.role` | `all` | 集群角色：`all`（缺省）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 `all`）。`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖；未知值启动报错）。集群角色仅 PG 形态可用；`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7 形态 C |
 | `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
+| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流（M101）：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为 peer IP。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
 | `server.metrics_enabled` | true | Prometheus `/metrics` 端点（M98）：`true` 安装全局 metrics recorder 并挂载 `GET /metrics`（Prometheus 文本格式；鉴权开时无凭据 401，与 `/api/*` 同款）；`false` 不安装、路由不挂载（404 形态）。指标族与基数守卫见 [docs/api.md](api.zh-CN.md) §1.7。计数器进程生命周期——重启 reset 由抓取端 `rate()` 处理 |
 
 最小定制示例（完整注释键字典见 `config.example.toml`）：
@@ -72,6 +73,15 @@ bind = "0.0.0.0:8420"
 - 超限 → `429` + `Retry-After: <窗剩余秒>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`；启用期间每个被计数的响应都附带 Limit/Remaining 两个响应头。
 - **0 = 关**——不挂中间件、零响应头、零行为漂移。无 token 的请求恒透传（无键可计数，也不挂头）。
 - hooks/watch 轮询形态推荐 ≥ 300/min。
+
+### 1.2 匿名限流（`server.rate_limit_anon_per_min`，M101）
+
+- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
+- 覆盖面：挂在 auth 中间件**更外层**（内层看不到无凭据请求——外层 401 已先行淘汰），只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`；UI 静态面原样透传（浏览器取 css/js 不带凭据）。
+- 响应形态与响应头与 per-user 限流一致；每次 429 递增 stats `auth.anon_throttled` 计数。
+- **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。
+
+认证失败可观测性同栈搭载（无配置键）：鉴权开启时，对**确实携带** token 的请求答 401 会落一条节流的 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`，重复计入 `count`，token 本体永不出现）；活窗总数在 stats `auth.invalid_token_5m` 浮现。
 
 ## 2. 认证（[auth] / [auth.ldap] / [auth.oauth]）
 
@@ -229,6 +239,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值 |
 | `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若 `confidence >= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（经 M92 投影 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
 | `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-1（排除自命中、仅 active 行），分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流 |
+| `governance.auto_invalidate` | false = 关 | dream 全自动失效（M101 A5-1）：`true` 时 decay 硬级提议与 feedback 隔离翻转**直通 Archived**（缺省 `false` = 落 **Conflict** 进 `/review` 冲突段人审）。两种取值下版本链落款前缀（`decay candidate: ` / `feedback quarantine: `）不变——否决抑制（人工恢复带 `veto:` reason 即不再重复提案）与 stats `invalidation` 分列都按前缀判定、与终态无关；feedback 全自动轮额外不开 conflicts 行、不发 `conflicts.opened`（`memories.invalidated` 单点事件保 stats `quarantined` 计数口径不变）。启用前经 `/api/stats` `invalidation.by_*` + `vetoed` 校准 |
+| `governance.audit_auto_confidence` | 未设 = 关 | audit pass 的 contradictory 置信门槛（M101 A5-2，仅在 audit pass 运行时生效——需 `[llm.*]`）：LLM 裁决 `contradictory` 但 `confidence` 缺失或 `< θ` 时**降级走 `unverifiable` 路径**进人审，不自动 apply 纠正——安全阀优先于自动归档，M86 阈值模式镜像。未设 = 裁决按面值采信，逐字节零漂移 |
 
 ## 8. 生成物（[gen]）
 
@@ -390,6 +402,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `[auth.oauth]` | OAuth 端点不挂载（404）；JWT 通道不激活 |
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
 | `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
+| `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
+| `governance.auto_invalidate` 未设/false | decay/feedback 提议落 Conflict 交人审（M101 前行为） |
+| `governance.audit_auto_confidence` 未设 | audit 裁决按面值采信（M101 前行为） |
 | `ingest.agents = []` | 不起采集调度 |
 | `[webhook]` 段缺席 | 调度器仍按缺省跑（订阅在表侧） |
 | `[transcripts]` 段缺席 | **缺省生效——保留开（30 天）**；`retention_days = 0` 才是显式关闭 |

@@ -180,7 +180,7 @@ async fn soft_decay_multiplies_confidence_with_floor_short_circuit() {
     backdate(dir.path(), &proc.id, 100, None);
     let modified_before = mem_by_id(&lt, &m.id).await.modified_at;
 
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(
         rep,
         DecayReport {
@@ -208,7 +208,7 @@ async fn soft_decay_multiplies_confidence_with_floor_short_circuit() {
     );
 
     // 第二轮：0.45 → 0.405；地板条持续短路计数（事件因有实际动作照落）
-    let rep2 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep2 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep2.soft_decayed, 3);
     assert_eq!(rep2.skipped_floor, 1);
     approx(mem_by_id(&lt, &m.id).await.confidence, 0.405);
@@ -261,7 +261,7 @@ async fn decay_payload_detail_truncated_at_100_with_overflow_count() {
     }
     backdate_all(dir.path(), &ids, 100, None);
 
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep.soft_decayed, 120, "计数不受明细截断影响");
     let payload = dream_decay_payload(dir.path()).unwrap();
     assert_eq!(payload["soft_decayed"], 120);
@@ -290,7 +290,7 @@ async fn user_and_feedback_types_never_decay() {
     backdate(dir.path(), &user.id, 400, None);
     backdate(dir.path(), &feedback.id, 400, None);
 
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep, DecayReport::default(), "user/feedback 不进窗口");
     approx(mem_by_id(&lt, &user.id).await.confidence, 0.9);
     approx(mem_by_id(&lt, &feedback.id).await.confidence, 0.8);
@@ -313,7 +313,7 @@ async fn null_last_accessed_falls_back_to_created_at() {
     backdate(dir.path(), &never_accessed.id, 100, None);
     backdate(dir.path(), &recently_accessed.id, 400, Some(10));
 
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep.soft_decayed, 1, "只有从未访问的按 created_at 衰减");
     approx(mem_by_id(&lt, &never_accessed.id).await.confidence, 0.45);
     // 近期访问过（10d < 90d）不衰减，哪怕 created 400d 前
@@ -334,7 +334,7 @@ async fn hard_proposal_conflict_reason_and_idempotency() {
 
     // 软硬同轮串行：0.15×0.9=0.135（soft_decayed）后 <0.2 且 250d>180d
     // → conflict（hard_proposed）
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(
         rep,
         DecayReport {
@@ -368,7 +368,7 @@ async fn hard_proposal_conflict_reason_and_idempotency() {
     );
 
     // 幂等其一：conflict 置位 → 非 active 退出窗口，重跑全零、不重复置位
-    let rep2 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep2 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep2, DecayReport::default());
     assert_eq!(versions_of(dir.path(), &m.id).len(), 1);
 
@@ -378,7 +378,7 @@ async fn hard_proposal_conflict_reason_and_idempotency() {
         .await
         .unwrap();
     let conf_at_rejection = mem_by_id(&lt, &m.id).await.confidence;
-    let rep3 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep3 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(
         rep3,
         DecayReport::default(),
@@ -394,6 +394,38 @@ async fn hard_proposal_conflict_reason_and_idempotency() {
     assert_eq!(versions_of(dir.path(), &m.id).len(), 2, "不得追加快照");
 }
 
+/// 全自动硬级（M101 A5-1）：auto_invalidate=true → 硬提议直 Archived
+///（跳过 Conflict 人审态）；reason 落款前缀不变（否决抑制判定扫版本链
+/// 前缀，与终态无关）；单点事件落 memories.invalidated（reason 同落款，
+/// actor=dream——stats invalidation 段扫描底座）。
+#[tokio::test]
+async fn auto_invalidate_archives_hard_candidates_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let m = add_active(&lt, MemoryType::Episodic, "全自动硬级正文", 0.15).await;
+    backdate(dir.path(), &m.id, 250, None);
+
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, true).await.unwrap();
+    assert_eq!(rep.hard_proposed, 1);
+    assert_eq!(rep.soft_decayed, 1);
+    // 直 Archived（不再走 Conflict 人审态）
+    assert_eq!(mem_by_id(&lt, &m.id).await.status, MemoryStatus::Archived);
+
+    // 单点事件：memories.invalidated + reason 落款前缀 + actor=dream
+    let evs = lt
+        .store
+        .list_events_by_kind("memories.invalidated", 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].actor, "dream");
+    assert_eq!(
+        evs[0].payload["reason"].as_str().unwrap(),
+        "decay candidate: 250d unaccessed, confidence <0.2"
+    );
+    assert_eq!(evs[0].payload["memory_id"], m.id.as_str());
+}
+
 /// 地板条跨硬阈：conf=0.1（地板短路）但 <0.2 且超硬窗口 → 照样硬提议
 /// （skipped_floor 与 hard_proposed 各计一次——软级地板只挡数值下降，
 /// 不挡归档提议）。
@@ -404,7 +436,7 @@ async fn floor_sitting_memory_can_still_be_hard_proposed() {
     let m = add_active(&lt, MemoryType::Episodic, "地板硬提议正文", 0.1).await;
     backdate(dir.path(), &m.id, 250, None);
 
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(
         rep,
         DecayReport {
@@ -427,7 +459,7 @@ async fn soft_off_skips_soft_level_and_both_off_skips_pass() {
     backdate(dir.path(), &m.id, 250, None);
 
     // soft_days=0：不软降（0.15 原样），硬级照跑（0.15 < 0.2 且 >180d）
-    let rep = decay_pass(Arc::clone(&lt), 0, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 0, 180, false).await.unwrap();
     assert_eq!(
         rep,
         DecayReport {
@@ -448,7 +480,7 @@ async fn soft_off_skips_soft_level_and_both_off_skips_pass() {
     let lt2 = Arc::new(Lingtai::open(dir2.path()).unwrap());
     let fresh = add_active(&lt2, MemoryType::Episodic, "整级关闭正文", 0.05).await;
     backdate(dir2.path(), &fresh.id, 400, None);
-    let rep2 = decay_pass(Arc::clone(&lt2), 0, 0).await.unwrap();
+    let rep2 = decay_pass(Arc::clone(&lt2), 0, 0, false).await.unwrap();
     assert_eq!(rep2, DecayReport::default(), "两参全 0 → 全零报告");
     approx(mem_by_id(&lt2, &fresh.id).await.confidence, 0.05);
     assert_eq!(
@@ -500,7 +532,7 @@ async fn non_active_statuses_do_not_participate() {
     backdate(dir.path(), &conflict.id, 400, None);
     backdate(dir.path(), &archived.id, 400, None);
 
-    let rep = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep, DecayReport::default(), "非 active 一律不进窗口");
     for m in [&pending, &conflict, &archived] {
         approx(mem_by_id(&lt, &m.id).await.confidence, 0.05);
@@ -532,7 +564,7 @@ async fn cursor_clamps_batch_advances_and_wraps_after_sweep() {
     ids.sort(); // 窗口按 id（ULID 字典序）分页——断言口径同序
 
     // 轮 1：钳 500——id 升序前 500 条软降、后 100 条原样；游标推进到首页末条
-    let rep1 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep1 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep1.soft_decayed, 500, "每轮钳 500（R-M8-4）");
     assert_eq!(rep1.hard_proposed, 0);
     assert_eq!(cursor_of(&lt).await, ids[499], "游标推进到本批末条 id");
@@ -543,7 +575,7 @@ async fn cursor_clamps_batch_advances_and_wraps_after_sweep() {
     }
 
     // 轮 2：余 100 条消化 → 全库 0.45；窗口扫尽 → 游标回卷到头（空串）
-    let rep2 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep2 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep2.soft_decayed, 100, "600 条两轮消化殆尽");
     assert_eq!(cursor_of(&lt).await, "", "窗口扫尽回卷到头");
     for (_, _, c) in all_rows(dir.path()) {
@@ -556,7 +588,7 @@ async fn cursor_clamps_batch_advances_and_wraps_after_sweep() {
         .into_iter()
         .map(|(id, st, _)| (id, st))
         .collect();
-    let rep3 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep3 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep3.soft_decayed, 500, "回卷即从头开新纪元");
     let after_rows = all_rows(dir.path());
     assert_eq!(
@@ -622,7 +654,7 @@ async fn rejected_candidate_skipped_in_its_page_and_stays_intact() {
     assert_eq!(versions_before, 2, "人造否决态：提议 + 否决两条快照");
 
     // 纪元一轮 1：首页 500 条（否决条在其中则软降计数少 1）
-    let rep1 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep1 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(
         rep1.soft_decayed,
         500 - in_first_page as usize,
@@ -632,7 +664,7 @@ async fn rejected_candidate_skipped_in_its_page_and_stays_intact() {
     assert_eq!(cursor_of(&lt).await, all[499]);
 
     // 轮 2：余 101 条（否决条在其中则软降计数少 1）→ 扫尽回卷
-    let rep2 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep2 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep2.soft_decayed, 101 - (!in_first_page) as usize);
     assert_eq!(cursor_of(&lt).await, "");
     // 600 条常批全部 0.45；否决条 0.15 原样
@@ -641,7 +673,7 @@ async fn rejected_candidate_skipped_in_its_page_and_stays_intact() {
     }
 
     // 纪元二（回卷后再遇）：仍整条跳过——confidence 原样、版本链不再增长
-    let rep3 = decay_pass(Arc::clone(&lt), 90, 180).await.unwrap();
+    let rep3 = decay_pass(Arc::clone(&lt), 90, 180, false).await.unwrap();
     assert_eq!(rep3.soft_decayed, 500 - in_first_page as usize);
     assert_eq!(
         versions_of(dir.path(), &rejected.id).len(),

@@ -12,21 +12,21 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 66 route entries / 79 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance, users, webhooks, auth/OAuth, prospective due/ack |
+| REST | `http://<host>:8420/api/...` | 69 route entries / 83 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance, users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face (M95) | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
-| Web UI | `http://<host>:8420/` | 29 routes | zero-JS browser console: review, stats, admin faces |
+| Web UI | `http://<host>:8420/` | 30 routes + the `/app` workbench (16 pages) | two faces: zero-JS server-rendered console (review, stats, admin faces) + the `/app` static workbench (M97): search / review batch+veto (M101) / stats invalidation / entities (M100) / profile self-service (M101) |
 | CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (66 route entries / 79 method handlers)
+## 1. REST (69 route entries / 83 method handlers)
 
-Count provenance (code-verified): `api/mod.rs` 55 route entries / 65 handlers (M96 adds the ack + due routes; M100 adds the entities admin four) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + M98 `/metrics` from `lib.rs`: 1 / 1. `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10).
+Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 58 route entries / 69 handlers (M96 adds the ack + due routes; M100 adds the entities admin four; M101 adds the `/api/me` self-service pair) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + M98 `/metrics` from `lib.rs`: 1 / 1. `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: the M100-era count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
 
 Conventions that hold across the whole `/api` surface:
 
 - **Permission shorthand**: `reader+ / writer+ / admin+` = the named ACL role or above on the effective scope (scope ACL table, default policy per visibility tier); **super admin** = the super-admin identity gate; **authenticated** = any valid credential passes (the middleware's 401 has already rejected the rest). With auth off, the trusted no-auth state leaves the management faces open — the single-machine intranet posture.
 - **404 means no existence leak**: on gated faces an unknown id and an out-of-scope id answer the same 404 — the 403/404 split never reveals whether a row exists.
 - **`x-lingtai-storage` response header**: every `/api/*` response (errors included) carries `sqlite|postgres` (backend probe). The UI and `/mcp` do not.
-- **Rate limiting**: when `[server] rate_limit_per_min > 0` (default 0 = off, zero drift), `/api`, `/mcp`, and the OAuth group run a per-user fixed-window limiter answering **429** with `X-RateLimit-Limit` / `X-RateLimit-Remaining` (+ `Retry-After`); authentication (401) is judged before the limiter.
+- **Rate limiting**: when `[server] rate_limit_per_min > 0` (default 0 = off, zero drift), `/api`, `/mcp`, and the OAuth group run a per-user fixed-window limiter answering **429** with `X-RateLimit-Limit` / `X-RateLimit-Remaining` (+ `Retry-After`); authentication (401) is judged before the limiter. M101 adds a second, **anonymous** window: `[server] rate_limit_anon_per_min > 0` (default 0 = off) throttles only credential-less requests on the programmatic prefixes (`/api`, `/mcp`, `/oauth`, `/.well-known` — the static UI face stays passthrough so a browser loading css/js is never throttled), answering 429 with the same headers; the hit count surfaces in stats as `auth.anon_throttled`. Requires the peer-address extension (the real serve always mounts it); without it the limiter fails open.
 
 ### 1.1 memories: write, review, versions
 
@@ -78,6 +78,7 @@ Conventions that hold across the whole `/api` surface:
 **Status adjudication** (`POST /api/memories/{id}/status`) — body `{status, reason?}` (`reason` defaults to `"status change via REST"`; empty strings never enter the version chain). Simplified state machine: only `archived → anything` is rejected (revival goes through rollback — 422); every other transition is legal:
 
 - pending→active = approval; →archived = rejection; active→conflict = flagging; conflict→active = resolution;
+- **veto convention** (M101 A5-3): restoring a conflict row to active with `reason` carrying the `veto:` prefix (the Web UI review page always sends `veto:review`) marks a **human veto of a dream auto-invalidation** — the reason lands verbatim in the `memories.approved` event and the version-chain snapshot, and the stats `invalidation.vetoed` counter scans exactly this prefix; a plain restore without the prefix is an ordinary resolution and is not counted as a veto;
 - the archived guard is a single-transaction conditional update — a get→act race cannot revive an archived row.
 
 **Due-reminder ack** (`POST /api/memories/{id}/ack`, M96) — the consumption face of prospective memory; no request body (the fire's `fired_at` bookkeeping belongs exclusively to the store's scan loop — no wire input):
@@ -277,7 +278,7 @@ Gate order and outcomes:
 | `/api/entities/{id}/aliases` | POST | writer+ | manual alias link (the mis-merge correction face) |
 | `/api/entities/{id}/aliases/{alias}` | DELETE | admin+ | manual alias unlink |
 | `/api/events` | GET | authenticated | event-cursor incremental read (`{events, next}`; memory-change + due/ack kinds only + id-key payload projection) |
-| `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys); additive `auto_review` segment: user-face auto-approval quality (`auto_approved` / `conflict_opened_after` / `feedback_rejected` over the most recent 2000 events per kind — reason prefix `auto:confidence` only, dream pipeline approvals not mixed in); additive `feedback` segment: feedback-quarantine loop (`quarantined` — conflicts.opened with the `trigger:"feedback"` marker, deduped by memory; `resolved_confirm` / `resolved_dismiss` — their adjudication outcomes, dismiss share ≈ mis-quarantine rate; `rejected_queries` — distinct queries carrying rejected signals, the zero-wire query-level observability); additive `prospective` segment (M96): `pending` (armed not yet fired: `trigger_at` set, `fired_at` null) + `fired_24h` (fired not yet acked within 24h) — the "configured but nothing happens" triage: `pending` stuck = never entered the scan surface (still pending review), `fired_24h` counting up = fired but unconsumed; additive `llm_usage` segment (M98): process-lifetime LLM meter totals `{approximate: true, reset: "process", calls, prompt_tokens, completion_tokens}` — never lands in events/DB, resets on restart, `complete_with_usage` is the sole write point (usage-missing endpoints tally the call as 0-token) |
+| `/api/stats` | GET | authenticated | read-only statistics (dream segment frozen at five keys); additive `auto_review` segment: user-face auto-approval quality (`auto_approved` / `conflict_opened_after` / `feedback_rejected` over the most recent 2000 events per kind — reason prefix `auto:confidence` only, dream pipeline approvals not mixed in); additive `feedback` segment: feedback-quarantine loop (`quarantined` — conflicts.opened with the `trigger:"feedback"` marker, deduped by memory; `resolved_confirm` / `resolved_dismiss` — their adjudication outcomes, dismiss share ≈ mis-quarantine rate; `rejected_queries` — distinct queries carrying rejected signals, the zero-wire query-level observability); additive `prospective` segment (M96): `pending` (armed not yet fired: `trigger_at` set, `fired_at` null) + `fired_24h` (fired not yet acked within 24h) — the "configured but nothing happens" triage: `pending` stuck = never entered the scan surface (still pending review), `fired_24h` counting up = fired but unconsumed; additive `llm_usage` segment (M98): process-lifetime LLM meter totals `{approximate: true, reset: "process", calls, prompt_tokens, completion_tokens}` — never lands in events/DB, resets on restart, `complete_with_usage` is the sole write point (usage-missing endpoints tally the call as 0-token); additive `invalidation` segment (M101): dream auto-invalidation quality — the most recent 2000 invalidation-scan events with `actor=="dream"` split by the version-chain endorsement prefix (`by_decay` = `decay candidate: `, `by_feedback` = `feedback quarantine: `, `by_audit` = `audit: unverifiable`, `auto_invalidated` = their sum), plus `vetoed` (human vetoes of auto-invalidation — `memories.approved` events whose `reason` carries the `veto:` prefix, the review page's restore convention) and `conflict_open` (open conflict rows, reused from `memories_by_status` — no second scan); additive `auth` segment (M101): `{invalid_token_5m, anon_throttled}` — in-memory process-lifetime counters read straight off the auth-fail throttle (failed Bearer-token authentications inside the 5-min window, repeats included) and the anonymous rate limiter (429'd credential-less requests); both read 0 with auth limiting off, reset on restart, never land in events |
 | `/api/l0` | GET | authenticated | L0 session digest (`[gen] l0=false` → 404) |
 | `/metrics` | GET | authenticated (401 shape, no UI 302) | Prometheus text exposition (M98): `text/plain; version=0.0.4`; gate = `[server] metrics_enabled` (default true; false → not mounted, 404) |
 
@@ -341,6 +342,8 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 | `/api/users/{username}/tokens/{id}` | DELETE | super admin | revoke one token, idempotent 204 |
 | `/api/users/{username}/export` | GET | super admin or the user themselves | GDPR data export (jsonl / md) |
 | `/api/users/{username}/purge` | POST | super admin | layered erasure (memories / full) |
+| `/api/me/tokens` | GET | authenticated (self) | own token metadata `[{id, label, created_at}]` — no hash, no plaintext (M101) |
+| `/api/me/profile` | GET/PATCH | authenticated (self) | own profile read / self-edit `{display_name?, email?}` (M101) |
 | `/api/webhooks` | GET/POST | super admin | subscription list / create |
 | `/api/webhooks/{id}` | PATCH/DELETE | super admin | partial update / remove a subscription |
 | `/api/webhooks/{id}/replay` | POST | super admin | rewind the delivery cursor for replay |
@@ -353,6 +356,13 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - `GET …/tokens` lists ascending — no token hash exists in the store to leak;
 - `DELETE …/tokens/{id}` — audited `user.token_revoked` only when a row was actually deleted;
 - `reset-token` revokes all the user's tokens and issues one new **permanent** one (reset bypasses any TTL).
+
+**Self-service `/api/me`** (M101) — the token-holder's own face; identity comes from the auth state (path carries **zero parameters** — there is no "someone else's id" to probe), and super admins consume the same face (the management face `PATCH /api/users/{u}` stays; the audit `actor` field distinguishes who acted):
+
+- `GET /api/me/tokens` — the caller's own token metadata `[{id, label, created_at}]`, the same `TokenDto` contract as the super-admin listing (no hash, no plaintext — the credential-equivalent never leaves the store);
+- `GET /api/me/profile` — `{username, display_name, email, created_at, disabled_at}` (the profile form's initial-value source);
+- `PATCH /api/me/profile` body `{display_name?, email?}` — per-field PATCH semantics: an **absent key keeps** the old value, a present string overwrites (an empty string clears the column); the response is 200 + the server-authoritative final state; audited `user.profile_updated` (payload mirrors the request; `actor = human:<self>` — the same kind the super-admin face emits, operator distinguished by actor). LDAP users may edit the local columns; the password face stays upstream doctrine;
+- **auth off = always 401**: unlike the stats "authenticated global gate" (which opens in the trusted no-auth state), the `/api/me` face is identity-bound — with no identity there is no "me", so the face answers 401 even on unauthenticated deployments.
 
 **Export** (`GET /api/users/{u}/export?format=jsonl|md`, default jsonl) — the data subject's data (Art.20 portability):
 
@@ -568,7 +578,12 @@ The current inventory (names are the wire literals):
 3. **No default trait implementations** — trait methods are declared without default impls, so the compiler forces both forms to be covered.
 4. **Docs rolling** — this checklist, the tool table above, and the en/zh bilingual pair move together.
 
-## 4. Web UI (zero JS, html_escape full coverage, 29 routes)
+## 4. Web UI (two faces: server-rendered zero-JS 30 routes + the `/app` static workbench)
+
+The Web UI is **two faces**:
+
+- **The server-rendered zero-JS face** — the 30-route table below (html_escape full coverage; POST action routes are 303-PRG forms). Historical core, still live and unchanged in shape (M100 adds the entity pages to this face).
+- **The static workbench at `/app/*`** (M97 i18n) — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (16): search, memories, memory detail, entities (M100 — entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (M101: pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (M101: the auto-invalidation quality segment), profile (M101 — own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks — mirrors the management faces and is super-admin-gated.
 
 GET pages (12):
 
@@ -584,11 +599,12 @@ GET pages (12):
 | `/teams` | super admin | team management — roster + visibility-tier forms + ceiling-409 detail display (303 PRG) |
 | `/memories/{id}` | — | memory detail |
 | `/graph` | reader (seed-gated) | SVG neighborhood page — seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds |
+| `/graph/entities` | reader (M100) | entity list + neighborhood pages (canonical/alias resolution, directed triples with provenance; the admin link/unlink forms live on the workbench entities page) |
 | `/ui/export` `/ui/export/download` | super admin | export face; per-item semantics same source as the CLI |
 
 POST action routes (17): `edit` / `status` / `rollback` (per-memory), `acl-set` / `acl-delete`, `users-create` / `users-reset-token` / `users-set-admin` / `users-token-revoke` / `users-disable` / `users-enable` / `users-delete`, `project-team-set` / `project-team-delete`, `teams-set` / `teams-delete` / `teams-meta`.
 
-`/login` enters routing only when auth is enabled and is **not** counted in the 29:
+`/login` enters routing only when auth is enabled and is **not** counted in the 30:
 
 - with `[auth.ldap]` configured it renders a username+password form walking the same login pipeline as REST — success sets the cookie + 302 `/`, failure re-renders with an error and no password refill;
 - unconfigured it stays the byte-for-byte notice page, and POST is answered per caller — no credentials → the middleware's 401, valid credentials → 404 at the handler (capability not exposed);

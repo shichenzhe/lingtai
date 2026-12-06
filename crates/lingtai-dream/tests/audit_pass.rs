@@ -177,7 +177,7 @@ async fn contradictory_without_correction_archives_old_no_successor() {
     )
     .await;
 
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -187,6 +187,7 @@ async fn contradictory_without_correction_archives_old_no_successor() {
             superseded: 1,
             coexist: 0,
             unverifiable: 0,
+            degraded: 0,
             skipped_no_transcript: 0,
             skipped_non_personal: 0,
             skipped_parse_fail: 0,
@@ -298,7 +299,7 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
     )
     .await;
 
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -371,7 +372,7 @@ async fn coexist_leaves_both_active_no_action() {
 
     let (_s, chat) =
         chat_returning(r#"{"verdict":"coexist","reason":"短期原型与长期选型并存皆真"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -403,7 +404,7 @@ async fn unverifiable_marks_conflict_for_human_review() {
 
     let (_s, chat) =
         chat_returning(r#"{"verdict":"unverifiable","reason":"流水中找不到依据"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -490,7 +491,7 @@ async fn rollback_after_supersede_restores_old_active() {
         r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm","correction":"本仓库统一用 npm 管理依赖。"}"#,
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.superseded, 1);
@@ -535,7 +536,7 @@ async fn consistent_leaves_memory_untouched() {
 
     // consistent：不动（三分支里的"现状保留"分支）
     let (_s, chat) = chat_returning(r#"{"verdict":"consistent","reason":"流水支持"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
@@ -562,7 +563,7 @@ async fn unverifiable_evidence_redacted_when_redact_on() {
         r#"{"verdict":"unverifiable","reason":"流水无依据，回显 token ghp_abcdefghijklmnopqrst 无从对照"}"#,
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, true)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, true, None)
         .await
         .unwrap();
     assert_eq!(rep.unverifiable, 1);
@@ -606,7 +607,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
         .unwrap();
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 10, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 10, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -616,6 +617,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
             superseded: 0,
             coexist: 0,
             unverifiable: 0,
+            degraded: 0,
             skipped_no_transcript: 2,
             skipped_non_personal: 0,
             skipped_parse_fail: 0,
@@ -649,7 +651,7 @@ async fn fenced_verdict_json_is_parsed_not_skipped() {
         "```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆陈述相反\"}\n```",
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
@@ -675,7 +677,7 @@ async fn chitchat_wrapped_verdict_json_is_parsed() {
         "裁决如下：\n```json\n{\"verdict\":\"contradictory\",\"reason\":\"流水与记忆陈述相反\"}\n```\n请参考原文。",
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
@@ -697,7 +699,7 @@ async fn bad_json_counts_parse_fail_and_memory_untouched() {
     let m = active_memory(&lt, "坏输出", "LLM 输出坏 JSON 时该条跳过。", Some(&t)).await;
 
     let (_s, chat) = chat_returning("这不是 JSON 对象（坏输出演示）").await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.skipped_parse_fail, 1);
@@ -723,7 +725,7 @@ async fn llm_5xx_counts_error_but_unreachable_errs_round() {
         .mount(&server)
         .await;
     let chat = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.errors, 1);
@@ -735,7 +737,7 @@ async fn llm_5xx_counts_error_but_unreachable_errs_round() {
 
     // ChatClient 整轮不可达（连接被拒）→ Err
     let dead = dead_chat();
-    let err = audit_pass(Arc::clone(&lt), &dead, "default", 5, false)
+    let err = audit_pass(Arc::clone(&lt), &dead, "default", 5, false, None)
         .await
         .unwrap_err();
     assert!(
@@ -752,7 +754,7 @@ async fn sample_zero_returns_empty_report_without_llm_or_event() {
     active_memory(&lt, "抽零", "sample=0 时不得抽样也不得调用 LLM。", Some(&t)).await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 0, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 0, false, None)
         .await
         .unwrap();
     assert_eq!(rep, AuditReport::default(), "sample=0 → 全零报告");
@@ -783,7 +785,7 @@ async fn long_transcript_truncated_to_24k_chars_in_request() {
     .await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"ok"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(rep.checked, 1);
@@ -879,7 +881,7 @@ async fn new_format_same_hash_compares_against_latest_row() {
         r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm 而非 pnpm"}"#,
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -926,7 +928,7 @@ async fn new_format_hash_mismatch_skips_and_legacy_unaffected() {
     let legacy = active_memory(&lt, "旧格式", "旧格式指针照常对照。", Some(&legacy_t)).await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"支持"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -981,7 +983,7 @@ async fn new_format_missing_session_row_skips() {
     .await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!((rep.checked, rep.skipped_no_transcript), (0, 1));
@@ -1018,7 +1020,7 @@ async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
         .unwrap();
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1124,7 +1126,7 @@ async fn new_format_pointer_owner_resolves_from_personal_scope() {
     let (server, chat) =
         chat_returning(r#"{"verdict":"contradictory","reason":"流水显示 alice 敲定的是 npm"}"#)
             .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1173,7 +1175,7 @@ async fn non_personal_scope_new_pointer_skips_with_counter() {
     .await;
 
     let (server, chat) = chat_returning(r#"{"verdict":"consistent","reason":"不该被调用"}"#).await;
-    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat, "default", 5, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -1266,7 +1268,7 @@ async fn audit_resolves_configured_default_user_scope_to_default_owner() {
         r#"{"verdict":"contradictory","reason":"流水显示实际敲定的是 npm 而非 pnpm"}"#,
     )
     .await;
-    let rep = audit_pass(Arc::clone(&lt), &chat_a, "accept", 5, false)
+    let rep = audit_pass(Arc::clone(&lt), &chat_a, "accept", 5, false, None)
         .await
         .unwrap();
     assert_eq!(

@@ -32,6 +32,9 @@ role = "all"                # 集群角色："all"（缺省，单实例全功能
 rate_limit_per_min = 0     # per-user 固定窗限流：60s 内每 token 指纹的最大
                             # 请求数（/api/* 与 /mcp 一层覆盖；超限 429 +
                             # Retry-After + X-RateLimit-Limit/Remaining 头）
+rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101）：60s 内
+                            # 每 peer IP 最大请求数（仅计三通道均无凭据的
+                            # 请求；0 = 关）；生效依赖 serve 注入 peer addr
 metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不挂载，
                             # 404 形态；指标族见 docs/api.md §1.7）；
                             # 0 = 关（缺省不挂限流层）；无鉴权部署无 token
@@ -285,6 +288,14 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
 #                          # top-1 分数 ≥ 此值 → 留人审（分数未归一，校准走
 #                          # /api/stats auto_review 质量三键回流）
+# dream 全自动失效（M101，缺省 false = decay 硬提议/feedback 隔离落
+# conflict 进人审——现状零漂移）：true 时直通 Archived（落款前缀不变，
+# 否决抑制照常生效），校准走 /api/stats invalidation 段（by_* + vetoed）
+# auto_invalidate = false
+# audit pass contradictory 置信门槛（M101，缺省不写 = 裁决按面值采信）：
+# LLM 裁决 contradictory 但 confidence 缺失或 < θ → 降级 unverifiable
+# 进人审（安全阀优先于自动归档；需 [llm.*] 在场）
+# audit_auto_confidence = 0.6
 
 [gen]
 l0 = true                   # 会话摘要端点开关（GET /api/l0）：false = 404

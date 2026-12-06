@@ -1,4 +1,4 @@
-# Milestone Index (M1–M100 + DDD restructure batches 0–15b)
+# Milestone Index (M1–M101 + DDD restructure batches 0–15b)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
@@ -6,7 +6,7 @@
 > the code and the live docs/ panels are authoritative. Chinese counterpart:
 > [milestones.zh-CN.md](milestones.zh-CN.md).
 
-## 1. Product milestones (M1–M100)
+## 1. Product milestones (M1–M101)
 
 | Milestone | Theme | Landing |
 |---|---|---|
@@ -110,6 +110,7 @@
 | M98 | Observability base (`/metrics` Prometheus face + LLM token meters + eval latency keys + lenient judge arm) | branch m98-observability |
 | M99 | Retrieval filters (MCP `memory_search` since/until additive keys + REST `tags=` multi-value — list SQL push-down / search candidate-side filtering) | branch m99-retrieval-filters |
 | M100 | Entity management face (R4-A3 — REST entities-admin four: listing/detail + manual alias link/unlink with provenance; role-tiered gates + `entities.alias_*` events + Web UI entities page) | branch m100-entity-management |
+| M101 | Governance UX pack (round3 §八 A5 four-step: dream full-auto opt-in `auto_invalidate` + audit contradictory confidence floor + veto loop with stats `invalidation` segment — plus C-batch: status-batch UI + `/api/me` self-service face + auth-fail audit `user.login_failed` + anonymous rate limit `rate_limit_anon_per_min`) | branch m101-governance-ux |
 
 ## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 

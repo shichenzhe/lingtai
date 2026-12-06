@@ -477,16 +477,33 @@ fn wire(
     // choke point `auth::set_auth_cookie`，配置随身份表走）。缺省
     // false = cookie 串逐字节不变（零漂移）。
     let identities = identities.map(|ids| ids.with_cookie_secure(cfg.server.cookie_secure));
-    // [server] rate_limit_per_min > 0 → 构造 per-user 固定窗
-    // 限流器挂 AppState（api /api/* 与 /mcp 两面中间件消费）；缺省 0 =
-    // None——两面都不挂层，零头零行为（零漂移铁则）
-    let rate_limiter = (cfg.server.rate_limit_per_min > 0).then(|| {
-        tracing::info!(
-            per_min = cfg.server.rate_limit_per_min,
-            "rate limit enabled (per-user fixed window)"
-        );
-        Arc::new(rate_limit::RateLimiter::new(cfg.server.rate_limit_per_min))
-    });
+    // [server] rate_limit_per_min / rate_limit_anon_per_min 任一 > 0 →
+    // 构造双限流器挂载栈挂 AppState（api /api/* 与 /mcp 两面中间件
+    // 消费，per-token 与 anon-IP 分流在中间件内做）；双 0 = None——
+    // 两面都不挂层，零头零行为（零漂移铁则）
+    let rate_limiter =
+        (cfg.server.rate_limit_per_min > 0 || cfg.server.rate_limit_anon_per_min > 0).then(|| {
+            let per_token = (cfg.server.rate_limit_per_min > 0).then(|| {
+                tracing::info!(
+                    per_min = cfg.server.rate_limit_per_min,
+                    "rate limit enabled (per-token fixed window)"
+                );
+                Arc::new(rate_limit::RateLimiter::new(cfg.server.rate_limit_per_min))
+            });
+            let anon = (cfg.server.rate_limit_anon_per_min > 0).then(|| {
+                tracing::info!(
+                    per_min = cfg.server.rate_limit_anon_per_min,
+                    "rate limit enabled (anon per-IP fixed window)"
+                );
+                Arc::new(rate_limit::RateLimiter::new(
+                    cfg.server.rate_limit_anon_per_min,
+                ))
+            });
+            Arc::new(rate_limit::RateLimitStack::new(per_token, anon))
+        });
+    // 认证失败节流器（M101 C5）：恒有实例（审计中间件挂载与否由
+    // identities 决定，stats auth 段恒直读）
+    let auth_fail = Arc::new(rate_limit::AuthFailThrottle::new());
     // [auth.oauth] 在场 → OAuthState 运行态挂 AppState（端点
     // 组装在 build_router_with_identities 按 oauth 在场性并入）。身份表
     // 经 clone 后 Arc 化共享：AuthIdentities 是浅 Clone（store/Lingtai
@@ -524,6 +541,7 @@ fn wire(
         ldap: ldap_cfg,
         ldap_verifier,
         rate_limiter,
+        auth_fail,
         oauth: oauth_state,
         metrics: if cfg.server.metrics_enabled {
             Some(crate::metrics::install())
@@ -594,11 +612,17 @@ async fn serve_loop(
     tokio::spawn(shutdown_sequence(shutdown_tx));
     let shutdown_seen = shutdown_rx.clone();
     // axum 的 WithGracefulShutdown 是 IntoFuture：先转 Future 再 pin，
-    // 才能在 select 与排空超时两处以 &mut 复用同一 future
+    // 才能在 select 与排空超时两处以 &mut 复用同一 future。
+    // into_make_service_with_connect_info：注入 ConnectInfo<SocketAddr>
+    // extension（anon IP 限流的 peer addr 数据源，M101 C5；additive——
+    // 路由零变化，既有 handler 不读该 extension 零影响）
     let mut server = std::pin::pin!(
-        axum::serve(listener, app)
-            .with_graceful_shutdown(flag_when(shutdown_rx))
-            .into_future()
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(flag_when(shutdown_rx))
+        .into_future()
     );
     let drained = tokio::select! {
         // serve 自行结束（未收信号：listener 报错等罕见路径）

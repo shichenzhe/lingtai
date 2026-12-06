@@ -16,8 +16,8 @@ use lingtai_types::reasons;
 
 use crate::events::{
     EVENT_CONFLICT_RESOLVED, EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED,
-    EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED, EVENT_MEMORY_EDIT_APPLIED,
-    EVENT_MEMORY_EDIT_PROPOSED, EVENT_MEMORY_FEEDBACK,
+    EVENT_MEMORIES_INVALIDATED, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED,
+    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED, EVENT_MEMORY_FEEDBACK,
 };
 use crate::hooks::WriteHooks;
 
@@ -137,20 +137,12 @@ impl<'a> MemoryService<'a> {
                 }
             }
             let reason = format!("auto:confidence>={}", p.min_confidence);
-            let active = self
+            // set_status 单点已落 memories.approved（同 payload 三键，
+            // M101 去双发——原显式 audit_event 移除）。
+            let _active = self
                 .set_status(&mem.id, MemoryStatus::Active, "auto", &reason)
                 .await?;
-            self.audit_event(
-                EVENT_MEMORIES_APPROVED,
-                "auto",
-                serde_json::json!({
-                    "memory_id": mem.id,
-                    "reason": reason,
-                    "confidence": mem.confidence,
-                }),
-            )
-            .await;
-            return Ok(active);
+            return Ok(_active);
         }
         self.audit_memory_added(&mem).await;
         Ok(mem)
@@ -252,6 +244,30 @@ impl<'a> MemoryService<'a> {
             .set_status(id, status, actor, reason)
             .await?;
         self.hooks.sync_index(&mem);
+        // 状态变更事件单点（M101）：所有经门面的 status 翻转落白名单流
+        // kind（→Active=approved / →Conflict|Archived=invalidated）——
+        // 人工否决（veto:* reason）与 dream 自动失效（actor="dream" +
+        // 落款前缀 reason）由此进 /api/events 与 webhook 订阅面，stats
+        // invalidation 段的扫描底座。失败仅 warn（审计旁路，同提案惯例）。
+        // Rewrite 聚合联动不走此处（ledger 直调 store + 自有聚合事件，
+        // 天然无双发）；pending 提案 apply 分支上方提前 return，同不受影响。
+        let kind = match mem.status {
+            MemoryStatus::Active => Some(EVENT_MEMORIES_APPROVED),
+            MemoryStatus::Conflict | MemoryStatus::Archived => Some(EVENT_MEMORIES_INVALIDATED),
+            MemoryStatus::Pending => None,
+        };
+        if let Some(kind) = kind {
+            self.audit_event(
+                kind,
+                actor,
+                serde_json::json!({
+                    "memory_id": mem.id,
+                    "reason": reason,
+                    "confidence": mem.confidence,
+                }),
+            )
+            .await;
+        }
         Ok(mem)
     }
 

@@ -13,6 +13,7 @@ fn cfg(floor: u32, actors: u32, window: u64) -> FeedbackCfg {
         actors_floor: actors,
         window_days: window,
         default_user: "default".into(),
+        auto_invalidate: false,
     }
 }
 

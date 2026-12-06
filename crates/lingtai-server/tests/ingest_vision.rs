@@ -43,6 +43,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     }
