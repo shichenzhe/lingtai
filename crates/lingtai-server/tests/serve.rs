@@ -1000,6 +1000,71 @@ async fn add_memory_id(app: &axum::Router, body: &str) -> String {
     json_body(resp).await["id"].as_str().unwrap().to_string()
 }
 
+/// M109/R7-E：search offset 翻页窗（融合排序完成后裁窗）——
+/// 页间不重叠、并集 = 全集；零 offset 幂等（truncate 幂等）。
+#[tokio::test]
+async fn search_endpoint_offset_pages_deterministically() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let id = add_memory_id(
+            &app,
+            &format!("{{\"type\":\"episodic\",\"body\":\"翻页检索锚 正文第{i}条互异尾巴词\"}}"),
+        )
+        .await;
+        let resp = req_json(
+            &app,
+            "POST",
+            &format!("/api/memories/{id}/status"),
+            r#"{"status":"active","reason":"seed"}"#,
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        ids.push(id);
+    }
+    let ids_of = |v: serde_json::Value| -> Vec<String> {
+        v["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let sorted = |mut v: Vec<String>| -> Vec<String> {
+        v.sort();
+        v
+    };
+
+    // 第一页（limit=2）：命中 2 条
+    let resp = get(&app, "/api/search?q=%E6%A3%80%E7%B4%A2&limit=2").await; // q=检索
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page1 = ids_of(json_body(resp).await);
+    assert_eq!(page1.len(), 2);
+
+    // 第二页（offset=2）：恰为剩余 1 条，与第一页不重叠
+    let resp = get(&app, "/api/search?q=%E6%A3%80%E7%B4%A2&limit=2&offset=2").await;
+    let page2 = ids_of(json_body(resp).await);
+    assert_eq!(page2.len(), 1);
+    assert!(
+        !page1.contains(&page2[0]),
+        "页间不重叠: page1={page1:?} page2={page2:?}"
+    );
+    // 并集 = 全集
+    let mut all = page1.clone();
+    all.extend(page2);
+    assert_eq!(sorted(all), sorted(ids.clone()), "并集 = 全集");
+
+    // offset 超界 → 空集
+    let resp = get(&app, "/api/search?q=%E6%A3%80%E7%B4%A2&limit=2&offset=99").await;
+    assert_eq!(ids_of(json_body(resp).await).len(), 0);
+
+    // 零 offset 幂等：与无参数同形（3 条全量）
+    let resp = get(&app, "/api/search?q=%E6%A3%80%E7%B4%A2&offset=0").await;
+    assert_eq!(ids_of(json_body(resp).await).len(), 3);
+}
+
 async fn versions_of(app: &axum::Router, id: &str) -> serde_json::Value {
     let resp = get(app, &format!("/api/memories/{id}/versions")).await;
     assert_eq!(resp.status(), StatusCode::OK);

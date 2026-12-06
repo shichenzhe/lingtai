@@ -29,8 +29,29 @@ const STATUS_TAG = {
 };
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
+// R7-D URL-as-state：载入时 URLSearchParams 初始化，reload 时
+// replaceState 同步（页内筛选动作不产生历史条目；分享/刷新不丢）
+function loadUrl() {
+  const p = new URLSearchParams(location.search);
+  filters.scope = p.get("scope") ?? "";
+  filters.type = p.get("type") ?? "";
+  filters.status = p.get("status") ?? "";
+  filters.include_expired = p.get("include_expired") === "1";
+  state.offset = Math.max(0, parseInt(p.get("offset") ?? "0", 10) || 0);
+}
+function syncUrl() {
+  const qs = new URLSearchParams();
+  if (filters.scope) qs.set("scope", filters.scope);
+  if (filters.type) qs.set("type", filters.type);
+  if (filters.status) qs.set("status", filters.status);
+  if (filters.include_expired) qs.set("include_expired", "1");
+  if (state.offset) qs.set("offset", String(state.offset));
+  history.replaceState(null, "", qs.toString() ? `?${qs}` : location.pathname);
+}
+
 async function reload() {
   state.loading = true;
+  syncUrl();
   render();
   await guard(async () => {
     const qs = new URLSearchParams();
@@ -149,4 +170,5 @@ ${pager}`;
   }
 }
 
+loadUrl();
 reload();

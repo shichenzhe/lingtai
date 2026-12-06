@@ -137,6 +137,7 @@
 | `not_scope` 与 ACL | `not_scope` 段**有意不进 ACL 判定**：排除只收窄结果集、不引入新检索锚——无 `scope=` 参数时，普通用户的行级可见谓词照常叠加，排除面无越权通道 |
 | `tags` | 逗号分段多值 tag 过滤（M99；REST-only——MCP wire 冻结，同 `not_*` 先例）；字段内 OR（行的 `tags` 数组含**任一**所列 tag 即命中，精确区分大小写全等）、与正面过滤跨字段 AND；同套切分规则（空段 → 400、超 64 段 → 400）；检索面在门面候选级过滤（与 NOT 同模型——被滤项占召回位不重拉，3× 超取 + CAP 窗）；`GET /api/memories` 同款 `tags=`（SQL 下推，分页窗口取在过滤后行集） |
 | `limit` | 缺省 20，钳 ≥1 |
+| `offset` | 缺省 0（M109/R7-E，REST-only——MCP wire 冻结）：翻页窗在融合排序**完成后**取（召回 `limit + offset` 条再 skip——融合序确定性：BM25/向量两路 tie 均按 id 升序定序；跨写入抖动为业界检索翻页通例）。`graph_hits`/transcript 通道不裁窗（页码只作用于 hits 主列） |
 | `since` / `until` | RFC3339 **必带时区**，闭区间作用于 `created_at`；非法/缺时区/空串 → 400 |
 | `explain` | 取 `1` 或 `true`（大小写不敏感），其余取值 → 400。附带每条命中的融合分路贡献分解，以及带外的 `rewritten_query`（改写器关键词产物，仅在注入改写器时出现）与 `rewritten_time`（改写器解析的时间窗 `{since, until}`，归一 UTC 形态；无时间意图时缺席。**呈现 ≠ 生效**：显式 `since`/`until` 优先） |
 | `include_expired` | 缺省 false——TTL 过期行检索面隐身；`true` 显式含过期（与列表端点同参数名同语义） |

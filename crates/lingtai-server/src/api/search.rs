@@ -36,6 +36,12 @@ pub(super) struct SearchQuery {
     /// KnnFilter——与 NOT 同款后滤口径）。
     tags: Option<String>,
     limit: Option<usize>,
+    /// `offset` 翻页窗（M109/R7-E，REST-only——MCP wire 冻结）：融合
+    /// 排序**完成后**裁窗（召回 `limit + offset` 条再 skip——融合序
+    /// 确定性：BM25/向量两路 tie 均有 id 升序定序；跨写入抖动为业界
+    /// 翻页通例）。graph_hits/transcript 通道不裁（页码只作用于
+    /// hits 主列）。
+    offset: Option<usize>,
     /// `?explain=1`（或 `true`）附每条命中的分路贡献分解
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
     explain: Option<String>,
@@ -287,6 +293,7 @@ pub(super) async fn search(
         include_expired: p.include_expired.unwrap_or(false),
     };
     let limit = p.limit.unwrap_or(20).max(1); // 缺省 20，钳 ≥1
+    let offset = p.offset.unwrap_or(0); // 翻页窗缺省 0（M109/R7-E）
     let lt = Arc::clone(&st.lt);
     let q = p.q.clone();
     // 混合检索：向量召回 + RRF 融合 + 条件 rerank；未配置 embedder
@@ -301,15 +308,20 @@ pub(super) async fn search(
     // 透出）。两分支的 Err 统一单点走 error_response（查询语法错误 →
     // 400 语义同源）
     let searched = if explain {
-        lt.hybrid_search_explain(&q, &filter, guard.scope_view().as_ref(), limit)
-            .await
-            .map(|outcome| {
-                (
-                    outcome.hits,
-                    outcome.rewritten_query,
-                    outcome.rewritten_time,
-                )
-            })
+        lt.hybrid_search_explain(
+            &q,
+            &filter,
+            guard.scope_view().as_ref(),
+            limit.saturating_add(offset),
+        )
+        .await
+        .map(|outcome| {
+            (
+                outcome.hits,
+                outcome.rewritten_query,
+                outcome.rewritten_time,
+            )
+        })
     } else {
         // 双改写调用收口：非 explain 路改走
         // [`Lingtai::hybrid_search_outcome`]——与 hybrid_search /
@@ -317,15 +329,26 @@ pub(super) async fn search(
         // 仅多带出改写产物供 transcript 通道双消费（同请求单次 LLM
         // 改写，见下方 transcript_hits 块）。
         let h = match guard.scope_view() {
-            Some(v) => lt.hybrid_search_outcome(&q, &filter, Some(&v), limit).await,
-            None => lt.hybrid_search_outcome(&q, &filter, None, limit).await,
+            Some(v) => {
+                lt.hybrid_search_outcome(&q, &filter, Some(&v), limit.saturating_add(offset))
+                    .await
+            }
+            None => {
+                lt.hybrid_search_outcome(&q, &filter, None, limit.saturating_add(offset))
+                    .await
+            }
         };
         h.map(|o| (o.hits, o.rewritten_query, o.rewritten_time))
     };
-    let (hits, rewritten_query, rewritten_time) = match searched {
+    let (mut hits, rewritten_query, rewritten_time) = match searched {
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
+    // offset 翻页窗（M109/R7-E）：融合排序完成后裁窗（召回
+    // limit+offset 再 skip——两路 tie 均有 id 升序定序，同库同数据
+    // 确定序；跨写入抖动为业界翻页通例）；truncate 对零 offset 幂等
+    hits = hits.into_iter().skip(offset).collect();
+    hits.truncate(limit);
     // （spec 2026-11-24）graph_hits additive 块——`[dream.entity_graph]
     // enabled` 且 scope 可锚定（**精确 personal**——[`graph_hits_anchor`]
     // 单点：前缀星/无 scope 无锚；team/project 由门面 personal 门收口
