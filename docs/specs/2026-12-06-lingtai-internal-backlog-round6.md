@@ -33,6 +33,7 @@
 | 事实源 | testing.md §2.1：①「The LongMemEval wide-window arm was not completed — local endpoint instability」——宽窗曲线只有 LoCoMo 单语料读数；② supersession 臂 honest limits：「judge recall ~0.33……a stronger judge (two-stage subject extraction, larger model) is pure follow-up headroom」 |
 | 形态 | ① LongMemEval 宽窗臂重跑（端点已就绪——omlx bge-m3/Qwen3.6 活，M104 追加跑次同环境）；② supersession judge 两阶段主体抽取臂（StaleBench driver 脚本侧改动，不入仓库）。**领取裁定后侦察（2026-12-06）**：②的 StaleBench 外围环境（数据集 + driver 脚本）已不在本机（/tmp 与 home 无命中，driver 当时在仓库外现无存档）——重做需重建 clone + 数据 + driver 脚本，成本不成比例于「headroom 量化」性质，**②记档押后**；本轮只收① |
 | **跑次处置（2026-12-06 夜）** | top-200 配方首发被用户裁定废弃（与 LoCoMo 宽窗臂配方不可对照）→ 已杀；**23:2X 按对齐配方重发**（`--k 5,20 --qa-judge --qa-context-top 10 --qa-transcript-ctx-budget 28000`，EXTRA_TOML=omlx embedding+chat(Qwen3.6,thinking off)+transcript_enabled；nohup 落 /tmp/lingtai-eval/lme-wide-x2.json）——跑完回填 testing.md |
+| **落地（①收口，2026-12-07）** | ✅ 宽窗重发 57min 完成：**QA 0.4714（较 16k 窗 T 基线 0.3857 = +8.6pp）**、r@5 0.4981 / r@20 0.7202 / MRR 0.5152（n=420/500，80 无锚跳过）——宽上下文正增益第二语料复现，同向 LoCoMo ×2 臂且更陡；testing.md 双语回填（§2.1 缺口句收口 + M91 LME ×2 表 + 检索面不逐位可比注记 + `mode` 标签瑕疵记档）。**②维持押后**（环境重建成本不成比例） |
 | 风险 | 零-低（①纯评测跑次；②押后） |
 
 ### R6-D：工程效能包——验证环节三类机械税（30 天 PR 慢度分析落产）
