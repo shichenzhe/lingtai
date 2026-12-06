@@ -21,12 +21,15 @@ curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh 
 | 目标机依赖 | Linux：glibc ≥ 2.35 + libssl3（构建容器锁 ubuntu:22.04 基线）；macOS/Windows 无额外依赖 |
 | 版本控制 | 缺省 latest（GitHub API）；`--version` / `$LINGTAI_VERSION` 指定；镜像 `$LINGTAI_DOWNLOAD_BASE` |
 | 发布管线 | `.github/workflows/release.yml`：tag `v*` push 触发构建+冒烟+建 Release；`workflow_dispatch` 为 dry-run（不上传）；tag ↔ Cargo.toml version 强校验 |
+| Docker 镜像（M103） | `ghcr.io/shichenzhe/lingtai:<tag>` + `:latest`——多 arch linux amd64/arm64，由同一发布管线的 `docker` job 推送（独立于二进制 Release 依赖图） |
 
 发布 runbook：改 `[workspace.package] version` → commit →（可选）Actions 手动 dry-run 验矩阵 → `git tag vX.Y.Z && git push origin vX.Y.Z` → Release 6 资产（5 产物 + checksums.txt）。
 
 install.sh 本地测试法：`python3 -m http.server` 起目录服务模拟 release 布局（`v0.1.0/lingtai-v0.1.0-<target>.tar.gz` + `checksums.txt`），`LINGTAI_DOWNLOAD_BASE=http://127.0.0.1:<port> LINGTAI_VERSION=v0.1.0 sh install.sh --install-dir <tmp>` 全流程真跑（HOME 重定向防污染真实 rc）。
 
 已知边界：musl 静态产物未做（后备路径）；Windows 兼容性靠 CI 冒烟兜底（SQLite 本地形态为支持面）；GitHub API 匿名限流影响 latest 解析时报错指路 `--version` 绕行。
+
+Docker / compose（M103）：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = ParadeDB 官方镜像（pg_search + pgvector 内置，零自建），图引擎缺省走关系 CTE（需要 AGE 时自建镜像——见 §3.4——或独立 Neo4j；`environments/pg17-all/` 是测试容器非生产模板）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
 
 ## 1. 形态速览
 
@@ -114,6 +117,10 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ### 3.7 多团队 runbook（按序）
 
 建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 配置 ACL → project-team 映射。
+
+### 3.8 进程守护与 fail-closed 拉起（M103）
+
+PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**（fail-closed，退出码非 0）——这是**特性不是崩溃**：重启后重新竞争 session advisory lock，旧持锁进程真死则新进程安全接管；半开代理连接滞留锁则新进程启动失败、`RestartSec` 后再试。守护回路 = systemd `Restart=on-failure` + 固定 `RestartSec=5s`（样例单元 [deploy/systemd/lingtai.service](../deploy/systemd/lingtai.service)）；compose `restart: unless-stopped` 与 k8s restart policy 同构——任意外部监督器皆可，lingtai 自身不 fork watcher。
 
 ## 4. 备份、灾备与 schema 迁移
 

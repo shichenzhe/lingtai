@@ -1,4 +1,13 @@
+# 构建上下文瘦身——COPY . . 前排除面。注意收窄边界（R-M103-10）：
+# integrations/claude-code/ 下四个文件（CLAUDE-memory.md + hooks/*.sh）
+# 被 lingtai-cli include_str! 内嵌为编译必需——**不可排除**；
+# docs/ 与 *.md 全局排除同样因此不安全。
 target/
 .git/
-data/
-environments/pg17-all/build/
+.github/
+.superpowers/
+environments/
+docs/
+deploy/
+*.tar.gz
+*.zip

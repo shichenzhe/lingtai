@@ -87,6 +87,14 @@ irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
 
 Installs to `~/.local/bin` by default (`%LOCALAPPDATA%\lingtai\bin` on Windows); on Unix, appends to your shell rc automatically when not on PATH (Windows: user PATH via the registry); re-running upgrades in place. Pin a version with `--version vX.Y.Z` / `$LINGTAI_VERSION`; mirror base via `$LINGTAI_DOWNLOAD_BASE`; custom directory via `--install-dir`. Linux binaries require glibc ≥ 2.35 + libssl3 — mainstream distros since 2022 qualify, but RHEL/Alma/Rocky 9 (glibc 2.34) do not; more in docs/deployment.md "Distribution and installation".
 
+Or via Docker (M103; image `ghcr.io/shichenzhe/lingtai` — multi-arch linux amd64/arm64, published by the release pipeline):
+
+```bash
+docker pull ghcr.io/shichenzhe/lingtai:latest
+docker run -p 8420:8420 ghcr.io/shichenzhe/lingtai:latest          # zero-config SQLite serve
+# team PostgreSQL one-shot compose: deploy/compose/ (ParadeDB image, pg_search + pgvector built in)
+```
+
 Building from source (the fallback): `cargo build --release` (Rust 1.85+, binary at `./target/release/lingtai`).
 
 ### 2. Run (zero-config with SQLite)

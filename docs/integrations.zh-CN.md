@@ -187,7 +187,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 ## 7. 他牌记忆/rules 导入（`lingtai memory import`）
 
-`lingtai memory import` 把他牌记忆/rules 文件导入灵台——`generate` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 `auto`：
+`lingtai memory import` 把他牌记忆/rules 文件导入灵台——`generate` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 mem0/OpenMemory 两 JSON 导出格式（M103），外加 `auto`：
 
 | 格式 | 源形态 | 解析 |
 |---|---|---|
@@ -196,10 +196,12 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags；body 即 content |
 | `clinerules` | `.clinerules` 与自由 markdown（`CLAUDE.md` 式） | 每个 `## ` 二级标题一条（title = 标题文本）；`### ` 三级子节归并入父条（不单独拆）；无 `## ` 的文件整文件一条（title = 文件名 stem） |
 | `agents-md` | 灵台 generate 产物 `AGENTS.md`（往返） | 头部 `> scope: <s>｜共 N 条` 行 → scope 缺省；`## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` 节 → type/scope 映射（项目节条目 scope=`project:<p>`、type 沿所在父节）；节内 `### <title>` 逐条；`> 来源: <ULID>` 尾注行剥离出 body；L0 摘要节与交接单节跳过（非记忆条目） |
+| `mem0`（M103） | mem0 平台导出（JSON 数组） | 无冻结官方 schema——宽容矩阵：body = `memory` str 字段（缺失/非串/空白 → 丢弃该条）；`user_id`（非空且安全段）→ scope `personal:<uid>`、`run_id` 兜底、均空落服务端缺省；`metadata.type` 仅五型枚举内才认（否则 → 缺省 `semantic`）；`metadata.tags` str 数组宽容；title = body 截 300 字符；`created_at` 不消费（导入不伪造时间保真） |
+| `openmemory`（M103） | OpenMemory UI 导出（mem0 形态超集——`memory_id`/`event` 等冗余键被宽容解析吸收） | **与 `mem0` 同一解析器**——仅 source 键前缀不同（`import:openmemory:<rel>#<n>`） |
 
 ### 7.1 自动探测与参数
 
-- `--format auto`（缺省）**逐文件**嗅探（混合目录合法），序：`.mdc` 扩展名 → cursor-rules；路径含 `.windsurf/` → windsurf；路径含 `.clinerules` → clinerules；正文含 agents-md 节头（`## 规则（semantic）` 或 `## 流程（procedural）`）→ agents-md；frontmatter `type:` 值为合法记忆类型 → mirror；其余 → clinerules（自由拆条兜底）。
+- `--format auto`（缺省）**逐文件**嗅探（混合目录合法），序：`.mdc` 扩展名 → cursor-rules；路径含 `.windsurf/` → windsurf；路径含 `.clinerules` → clinerules；正文含 agents-md 节头（`## 规则（semantic）` 或 `## 流程（procedural）`）→ agents-md；frontmatter `type:` 值为合法记忆类型 → mirror；JSON 数组且首元素含 str 型 `memory` 键 → mem0（M103 尾步，兜底前不抢判）；其余 → clinerules（自由拆条兜底）。
 - `--path`（缺省 `.`）吃目录（递归收集 `.md`/`.mdc`）或单文件。
 - `--scope` / `--type` 为批级覆盖（连各格式解析值一并覆盖；type 缺省 `semantic`）。
 - `--dry-run` 只解析 + 报告零网络；`--limit N` 至多导入条数（防误指大目录）。

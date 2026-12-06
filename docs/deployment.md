@@ -21,12 +21,15 @@ curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh 
 | Target-machine deps | Linux: glibc ≥ 2.35 + libssl3 (the build container pins the ubuntu:22.04 baseline); macOS/Windows: no extra deps |
 | Version control | latest by default (GitHub API); pin with `--version` / `$LINGTAI_VERSION`; mirror via `$LINGTAI_DOWNLOAD_BASE` |
 | Release pipeline | `.github/workflows/release.yml`: pushing a `v*` tag triggers build + smoke test + Release creation; `workflow_dispatch` is a dry-run (no upload); tag ↔ Cargo.toml version strictly validated |
+| Docker image (M103) | `ghcr.io/shichenzhe/lingtai:<tag>` + `:latest` — multi-arch linux amd64/arm64, pushed by the same release pipeline's `docker` job (independent of the binary Release dependency graph) |
 
 Release runbook: bump `[workspace.package] version` → commit → (optionally) a manual Actions dry-run to verify the matrix → `git tag vX.Y.Z && git push origin vX.Y.Z` → the Release carries 6 assets (5 binaries + checksums.txt).
 
 Local testing of install.sh: serve the directory with `python3 -m http.server` to mimic the release layout (`v0.1.0/lingtai-v0.1.0-<target>.tar.gz` + `checksums.txt`), then run `LINGTAI_DOWNLOAD_BASE=http://127.0.0.1:<port> LINGTAI_VERSION=v0.1.0 sh install.sh --install-dir <tmp>` for a full real pass (redirect HOME to keep the real rc clean).
 
 Known boundaries: no musl static binaries yet (the fallback path); Windows compatibility is backstopped by CI smoke tests (the SQLite local form is the supported surface); when anonymous GitHub API rate limiting breaks latest resolution, the error points at `--version` as the way around.
+
+Docker / compose (M103): the repo-root `Dockerfile` builds the single-binary image (multi-stage; debian-slim runtime with CA certs, non-root uid 1000 — the single-binary philosophy stays, docker is a supplementary delivery); the team PostgreSQL one-shot lives at [deploy/compose/](../deploy/compose/) — the `db` service is the official ParadeDB image (pg_search + pgvector built in, zero self-build), and the graph engine defaults to the relational CTE (AGE needs a self-built image — see §3.4 — or a separate Neo4j; `environments/pg17-all/` is the test container, not a production template). Local verify: `docker build -t lingtai . && docker run --rm lingtai --version`.
 
 ## 1. Topologies at a glance
 
@@ -114,6 +117,10 @@ Each member configures `~/.lingtai/config.toml` (`server_url` + token) and runs 
 ### 3.7 Multi-team runbook (in order)
 
 create accounts → members use their own token through the local gateway → enable the write gate (`[governance] require_approval`) → apply ACLs → project-team mapping.
+
+### 3.8 Process supervision and fail-closed restart (M103)
+
+The PG single-writer guard kills serve on guard-lock loss / guard-connection loss (fail-closed, non-zero exit) — that is a **feature, not a crash**: a restart re-contends the session advisory lock, so if the old holder is truly dead the new process takes over safely; if a half-open proxy connection keeps the lock held, the new process fails startup and retries after `RestartSec`. The supervision loop = systemd `Restart=on-failure` + fixed `RestartSec=5s` (sample unit at [deploy/systemd/lingtai.service](../deploy/systemd/lingtai.service)); compose `restart: unless-stopped` and k8s restart policies are isomorphic — any external supervisor works, lingtai itself never forks watchers.
 
 ## 4. Backup, disaster recovery, and schema migrations
 

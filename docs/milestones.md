@@ -1,4 +1,4 @@
-# Milestone Index (M1–M102 + DDD restructure batches 0–15b)
+# Milestone Index (M1–M103 + DDD restructure batches 0–15b)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
@@ -6,7 +6,7 @@
 > the code and the live docs/ panels are authoritative. Chinese counterpart:
 > [milestones.zh-CN.md](milestones.zh-CN.md).
 
-## 1. Product milestones (M1–M102)
+## 1. Product milestones (M1–M103)
 
 | Milestone | Theme | Landing |
 |---|---|---|
@@ -112,6 +112,7 @@
 | M100 | Entity management face (R4-A3 — REST entities-admin four: listing/detail + manual alias link/unlink with provenance; role-tiered gates + `entities.alias_*` events + Web UI entities page) | branch m100-entity-management |
 | M101 | Governance UX pack (round3 §八 A5 four-step: dream full-auto opt-in `auto_invalidate` + audit contradictory confidence floor + veto loop with stats `invalidation` segment — plus C-batch: status-batch UI + `/api/me` self-service face + auth-fail audit `user.login_failed` + anonymous rate limit `rate_limit_anon_per_min`) | branch m101-governance-ux |
 | M102 | Write-surface atomic extraction (R4-D1: `extract_on_add` splits long bodies into N self-contained facts via LLM, all through the pending gates, raw body not stored, additive `extracted_ids`; fail-open fallback) + R4-D2 session image backfill (claude-code JSONL inline images ride `RawSegment.images`, raw bytes under `<data_dir>/imgraw`, shared describer+cache appends onto the M70-frozen placeholder lines — multimodal three-step closes) | branch m102-atomic-extract |
+| M103 | Deployment ecosystem (R4-E1..E4: multi-arch Docker image on ghcr.io via the release pipeline + team ParadeDB compose sample + systemd unit with the fail-closed restart runbook + S3 offsite-backup and IM-webhook recipes + `memory import` mem0/openmemory formats) | branch m103-deploy-ecosystem |
 
 ## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 

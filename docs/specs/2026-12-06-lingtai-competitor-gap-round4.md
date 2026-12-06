@@ -64,10 +64,10 @@
 
 | # | 项 | 实质 | 落点线索 |
 |---|---|---|---|
-| R4-E1 | Dockerfile + 官方镜像 + PG 团队 compose 生产样例 | 团队用户第一触点；业界自托管同类均 docker-compose 一键。单二进制哲学保留，docker 是补充交付物 | M90 release 管线挂构建步；`environments/pg17-all/` 是测试容器非生产模板——生产 compose 新写 |
-| R4-E2 | systemd unit 样例 + worker fail-closed 拉起 runbook 补笔 | 部署文档补笔（HA 本体维持 round3 伪差距剔除，不立项） | deployment.md 增量 |
-| R4-E3 | 备份推送 S3 recipe + handoff IM webhook recipe | webhook 消费端配方（飞书/Slack 收 HMAC 事件→IM 卡片）；S3 异地备份循环 recipe——均 recipe 文档，零新代码 | `docs/recipes/` 家族（现有 llm-tiered/finetune-bge-m3 两件） |
-| R4-E4 | mem0/OpenMemory 导出格式导入 | `memory import` 新 format 两枚（M59 家族增量：`--format mem0\|openmemory`，auto 嗅探扩展） | M59 五格式解析器族直接扩 |
+| R4-E1 ✅ b22/M103 已落地 | Dockerfile + 官方镜像 + PG 团队 compose 生产样例 | 多阶段 Dockerfile（rust:1-slim → debian-slim 非 root）+ ghcr.io 多 arch 镜像挂 release 管线 docker job + deploy/compose/（ParadeDB 官方镜像零自建）；单二进制哲学保留 | `environments/pg17-all/` 测试容器未复用——生产模板新写 |
+| R4-E2 ✅ b22/M103 已落地 | systemd unit 样例 + worker fail-closed 拉起 runbook 补笔 | deploy/systemd/lingtai.service（Restart=on-failure + 5s 固定间隔）+ deployment.md §3.8 小节（fail-closed 是特性 + 外部监督器同构适用） | HA 本体维持 round3 伪差距剔除，不立项 |
+| R4-E3 ✅ b22/M103 已落地 | 备份推送 S3 recipe + handoff IM webhook recipe | docs/recipes/ 两件：rclone 异地循环推送（cron/systemd timer 双形态）+ stdlib-only Python 接收器验 HMAC 签名转飞书/Slack 卡片 | 均零 lingtai 新代码，只消费现行协议事实 |
+| R4-E4 ✅ b22/M103 已落地 | mem0/OpenMemory 导出格式导入 | `--format mem0\|openmemory` 两枚（同解析器两名字，宽容矩阵解析）+ auto 嗅探尾步 + 单测 | M59 五格式解析器族直接扩 |
 
 ---
 
@@ -87,7 +87,7 @@
 | b19（M100）✅ 已落地 | 实体管理面 | R4-A3 | REST+UI 一体收口；§10 deferred 转正 |
 | b20（M101）✅ 已落地 | 治理 UX 包 | R4-C1..C5 + round3 §八 A5 四步（裁定 2 并线收口） | UI 面集中一批；E3 按裁定 3 延后 |
 | b21（M102）✅ 已落地 | 写入原子化抽取 | R4-D1 + R4-D2（裁定 4：D2 捆绑收官，多模态三步走闭合） | `extract_on_add` 缺省关零漂移；拆分行全走 pending 门；D2 原料落盘与描述解耦（无 describer 也可后补） |
-| b22（M103） | 部署交付物与生态 | R4-E1..E4 | 零代码风险；可随时插队提前 |
+| b22（M103）✅ 已落地 | 部署交付物与生态 | R4-E1..E4 | 零 lingtai 代码风险（唯一代码面 = E4 import 两格式薄增）；docker 冒烟经 release dry-run 验 |
 | b23（可选） | 余项 | round3 pending（A5 余步/E3）+ 届时新出现的差距 | 按届裁定 |
 
 **推进规约**（沿仓库现行门槛）：每批独立分支 → spec（`docs/specs/2026-12-XX-lingtai-mNN-<主题>-design.md`）→ SDD 账本（`.superpowers/sdd/2026-12-XX-lingtai-mNN-<主题>/progress.md`）→ 实现（快审→修复回合→整分支终审）→ test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿 → 合并 main → docs/ 板块滚动（含 milestones.md 记档一行）→ 本 backlog 对应行回标勾销。

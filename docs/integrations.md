@@ -198,7 +198,7 @@ Two mechanisms, one principle — the image payload never enters the store; a fi
 
 ## 7. Third-party memory/rules import (`lingtai memory import`)
 
-`lingtai memory import` ingests third-party memory/rules files into the store — the reverse direction of generate (industry reference points: Claude `/import`, Codex `/import`, and `/init` absorbing `.cursor/rules` / `.windsurf` / `.clinerules`). Five formats, plus `auto`:
+`lingtai memory import` ingests third-party memory/rules files into the store — the reverse direction of generate (industry reference points: Claude `/import`, Codex `/import`, and `/init` absorbing `.cursor/rules` / `.windsurf` / `.clinerules`). Five formats, plus the mem0/OpenMemory JSON-export pair (M103), plus `auto`:
 
 | Format | Source shape | Parsing |
 |---|---|---|
@@ -207,10 +207,12 @@ Two mechanisms, one principle — the image payload never enters the store; a fi
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags; body = content |
 | `clinerules` | `.clinerules` and free markdown (`CLAUDE.md` style) | one entry per `## ` second-level heading (title = the heading text); `### ` third-level subsections merge into the parent entry (not split separately); a file without any `## ` = one whole-file entry (title = the file-name stem) |
 | `agents-md` | lingtai generate's `AGENTS.md` output (round-trip) | header `> scope: <s>｜共 N 条` line → scope default; `## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` sections → type/scope mapping (project-section entries scope=`project:<p>`, type inherited from the parent section); `### <title>` one entry each; `> 来源: <ULID>` footer lines stripped out of the body; the L0-summary and handoff-note sections are skipped (not memory entries) |
+| `mem0` (M103) | mem0 platform export (JSON array) | no frozen official schema — tolerant matrix: body = the `memory` str field (missing/non-str/blank → entry dropped); `user_id` (non-empty, safe segment) → scope `personal:<uid>`, `run_id` fallback, else the server default; `metadata.type` accepted only within the five-type enum (else → default `semantic`); `metadata.tags` str-array tolerant; title = body truncated at 300 chars; `created_at` not consumed (imports never fake time fidelity) |
+| `openmemory` (M103) | OpenMemory UI export (a superset of the mem0 shape — extra keys like `memory_id`/`event` absorbed by the tolerant parser) | **the same parser as `mem0`** — only the source-key prefix differs (`import:openmemory:<rel>#<n>`) |
 
 ### 7.1 Auto-detection and flags
 
-- `--format auto` (the default) sniffs **per file** (a mixed directory is legal), in order: `.mdc` extension → cursor-rules; path contains `.windsurf/` → windsurf; path contains `.clinerules` → clinerules; body contains an agents-md section header (`## 规则（semantic）` or `## 流程（procedural）`) → agents-md; frontmatter `type:` whose value is a legal memory type → mirror; anything else → clinerules (the free-split fallback).
+- `--format auto` (the default) sniffs **per file** (a mixed directory is legal), in order: `.mdc` extension → cursor-rules; path contains `.windsurf/` → windsurf; path contains `.clinerules` → clinerules; body contains an agents-md section header (`## 规则（semantic）` or `## 流程（procedural）`) → agents-md; frontmatter `type:` whose value is a legal memory type → mirror; a JSON array whose first element carries a str `memory` key → mem0 (M103 tail step, before the fallback); anything else → clinerules (the free-split fallback).
 - `--path` (default `.`) takes a directory (recursive `.md`/`.mdc` collection) or a single file.
 - `--scope` / `--type` are batch-level overrides that also override the per-format parsed values (type defaults to `semantic`).
 - `--dry-run` parses and reports with zero network; `--limit N` caps imported entries (guarding against a mistyped large directory).
