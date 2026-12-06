@@ -49,7 +49,11 @@ fn gold_kind_distribution_matches_spec() {
         ("sensitive", 2),
     ];
     for (kind, n) in expect {
-        assert_eq!(counts.get(kind), Some(&n), "kind {kind} 应 {n} 条，实际 {counts:?}");
+        assert_eq!(
+            counts.get(kind),
+            Some(&n),
+            "kind {kind} 应 {n} 条，实际 {counts:?}"
+        );
     }
     assert_eq!(counts.len(), 7, "不出现分布表外的 kind：{counts:?}");
     assert_eq!(empty_gold, 3, "空 gold case 恰 3（全在 smalltalk）");
