@@ -1450,6 +1450,21 @@ Connection strings (postgres/mysql/redis etc. user:pass@), the api_key assignmen
 - UI html_escape covers everything; SQL is parameterized throughout (including the time-filter boundary-normalized strings).
 - transcripts raw text is not redacted; tenant isolation (the owner gate + the handoff-note narrow-release invariant owner==from_user) is its security boundary.
 
+### 9.4 Observability (`/metrics`)
+
+M98: the serve process exposes runtime metrics as a Prometheus text endpoint — `GET /metrics`, gated by `[server] metrics_enabled` (default true; `false` skips the global recorder install and leaves the route unmounted, 404 shape). Implementation is the `metrics` + `metrics-exporter-prometheus` crate pair (the 2026-12-06 user ruling — the standard Rust pull-export path; OTel is the traces/logs direction and is not blocked: the exposition stays the Prometheus wire this stack scrapes). The push-gateway future is never started — the recorder installs via `build_recorder()` with a self-managed upkeep task, so the process binds no extra port (no 9299 exporter, no multi-process conflicts in test matrices).
+
+Metric families (all process-lifetime counters/histograms; scrape-side `rate()` handles restart resets):
+
+- `lingtai_http_requests_total` (`method`/`route`/`status`) + `lingtai_http_request_duration_seconds` (`route`) — the outermost middleware observes every response including 401/404; the `route` label is the **route template** (`/api/memories/{id}`), never a concrete id (cardinality guard; unmatched/fallback reads `unmatched`);
+- `lingtai_dream_llm_tokens_total` (`pass`/`direction`) — prompt/completion token tally per pass, recorded at the `complete_metered` call sites (all dream passes + `cross_check` + `l0` + `query_rewrite`);
+- `lingtai_dream_pass_duration_seconds` (`pass`) — per-pass wall time in the dream scheduler loop;
+- `lingtai_search_duration_seconds` — the hybrid retrieval inner path;
+- `lingtai_scheduler_ticks_total` (`scheduler`) — the shared tick-loop skeleton (`spawn_tick_loop`) counts each scheduler's wake;
+- `lingtai_webhook_deliveries_total` (`result`) — delivery outcomes `ok`/`retry`/`skip`/`disable`.
+
+The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an in-process AtomicU64 ledger whose sole write point is `complete_with_usage` — the macro face (dimensioned, `/metrics`) and the snapshot face (dimensionless, `llm_usage` with `approximate`/`reset` declarations) complement each other; neither lands in events/DB.
+
 ## 10. Known Boundaries and Long-Term Roadmap
 
 **Known boundaries** (each locked by tests or documentation; changes must clear the corresponding threshold):

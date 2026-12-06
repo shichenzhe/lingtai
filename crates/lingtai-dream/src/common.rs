@@ -56,6 +56,32 @@ pub(crate) fn is_unreachable(e: &anyhow::Error) -> bool {
     })
 }
 
+/// pass 计量的 complete 统一入口：切 `complete_with_usage` 并按
+/// `(pass, direction)` 记 token counter（进程内总账在 llm 层
+/// complete_with_usage 内自动记账，无需本层重复）；返回 content——与
+/// `complete` 同形态，调用点下游零改动；usage 缺失端 0 计（容错内建）。
+/// `pass` 值 = `PASS_ORDER` 常量族（含 `cross_check`）。
+pub async fn complete_metered(
+    chat: &lingtai_llm::ChatClient,
+    pass: &'static str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> anyhow::Result<String> {
+    let out = chat.complete_with_usage(system, user, max_tokens).await;
+    if let Ok(c) = &out {
+        metrics::counter!("lingtai_dream_llm_tokens_total", "pass" => pass, "direction" => "prompt")
+            .increment(c.prompt_tokens);
+        metrics::counter!(
+            "lingtai_dream_llm_tokens_total",
+            "pass" => pass,
+            "direction" => "completion"
+        )
+        .increment(c.completion_tokens);
+    }
+    out.map(|c| c.content)
+}
+
 /// 截断到前 `n` 个字符（按字符边界，不切碎 UTF-8）——单源
 /// [`lingtai_types::text::truncate_chars`]（crate 内 8 文件与 encode
 /// re-export、serve L0 跨 crate 消费沿本 pub 面零改）。

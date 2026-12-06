@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 61 route 项 / 74 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、events、治理、users、webhooks、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 62 route 项 / 75 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、events、stats/metrics、治理、users、webhooks、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 11 个工具 + skills 供给面（M95） | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认；另有 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | 29 条路由 | 零 JS 浏览器控制台：审核、统计、管理面 |
 | CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（61 route 项 / 74 个 method handler）
+## 1. REST（62 route 项 / 75 个 method handler）
 
-计数说明（与代码实核一致）：`api/mod.rs` 51 项 / 61 handler（M96 增 ack + due 两路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
+计数说明（与代码实核一致）：`api/mod.rs` 51 项 / 61 handler（M96 增 ack + due 两路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）+ M98 `lib.rs` 挂载的 `/metrics` 1 / 1。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。
 
 整个 `/api` 面通用的约定：
 
@@ -271,8 +271,9 @@
 | `/api/graph` | GET | reader（+ 行级 fail-closed） | 记忆图谱邻域查询 |
 | `/api/graph/entities` | GET | reader（+ 行级 fail-closed） | 实体图谱邻域查询 |
 | `/api/events` | GET | 已认证 | 事件游标增量读（`{events, next}`；仅记忆变更 + due/ack 类 kind + payload 白名单投影） |
-| `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结）；additive `auto_review` 段：用户面自动批质量三键（`auto_approved` / `conflict_opened_after` / `feedback_rejected`，每 kind 最近 2000 条事件扫描窗——只计 reason `auto:confidence` 前缀，dream 管道批准不混入）；additive `feedback` 段：反馈隔离回流四键（`quarantined`——带 `trigger:"feedback"` 标记的 conflicts.opened 按记忆去重；`resolved_confirm`/`resolved_dismiss`——裁决去向，dismiss 占比≈误隔离率；`rejected_queries`——带 rejected 信号的 distinct query 数，query 级零 wire 观测面）；additive `prospective` 段（M96）：`pending`（挂账未触发：`trigger_at` 在场、`fired_at` 为 null）+ `fired_24h`（24h 窗内已触发未 ack）——「配了没反应」排障定位：`pending` 不动 = 没进扫描面（还在待审），`fired_24h` 有数 = fire 了没消费 |
+| `/api/stats` | GET | 已认证 | 只读统计（dream 段恒五键冻结）；additive `auto_review` 段：用户面自动批质量三键（`auto_approved` / `conflict_opened_after` / `feedback_rejected`，每 kind 最近 2000 条事件扫描窗——只计 reason `auto:confidence` 前缀，dream 管道批准不混入）；additive `feedback` 段：反馈隔离回流四键（`quarantined`——带 `trigger:"feedback"` 标记的 conflicts.opened 按记忆去重；`resolved_confirm`/`resolved_dismiss`——裁决去向，dismiss 占比≈误隔离率；`rejected_queries`——带 rejected 信号的 distinct query 数，query 级零 wire 观测面）；additive `prospective` 段（M96）：`pending`（挂账未触发：`trigger_at` 在场、`fired_at` 为 null）+ `fired_24h`（24h 窗内已触发未 ack）——「配了没反应」排障定位：`pending` 不动 = 没进扫描面（还在待审），`fired_24h` 有数 = fire 了没消费；additive `llm_usage` 段（M98）：进程生命周期 LLM 用量总账 `{approximate: true, reset: "process", calls, prompt_tokens, completion_tokens}`——不落 events/DB、重启清零，`complete_with_usage` 是唯一写点（usage 缺失端按 0 值计调用事实） |
 | `/api/l0` | GET | 已认证 | L0 会话摘要（`[gen] l0=false` → 404） |
+| `/metrics` | GET | 已认证（401 形态，无 UI 302） | Prometheus 文本暴露（M98）：`text/plain; version=0.0.4`；门 = `[server] metrics_enabled`（缺省 true；false = 不挂载，404） |
 
 - `GET /api/graph?seed=&hops=1|2&scope=`——记忆图谱邻域：ACL 同索引视图**再加**行级 fail-closed 谓词（两道门）；seed 悬空 → 404；hops 越界或非数字 → 400。TTL 隐身：边所连端点记忆的 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——任一端过期该边不返回、过期端点不成节点，全部邻边过期时答 200 空态而非 404（seed 存在性走 get 直取，TTL = 检索不可见而非不存在）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。REST-only、additive。
 - `GET /api/graph/entities?seed=<名>&hops=1|2&scope=`——实体图谱邻域：seed 是实体名，归一化后先精确匹配 canonical 名、再查别名表，两处都未命中 → 404。TTL 隐身：边的源记忆 `expires_at` 已过期（含 ≤ now 边界）即从图查询隐身——源记忆过期的三元组不返回，全部邻边均隐身时 seed 以 degree=0 单节点形态 200 返回（与「无关系的 hit」同形态）；`expires_at` 解析失败 fail-open 不过滤；底账行保留不删。
@@ -285,6 +286,7 @@
   - `next` = **原始批**批末 id（空批 null）——kind 过滤不回退游标（webhook 投递面同款口径：被滤 kind 照推游标），回填为 `after` 即向后翻页，不漏行不重读；
   - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）。
 - `/api/l0` 服务 L0 会话摘要，`[gen] l0 = false` 时返回 404（能力不暴露）。
+- `/metrics`（M98）——Prometheus 文本暴露，标准 pull 采集端直接抓。响应 `Content-Type: text/plain; version=0.0.4; charset=utf-8`；只有 `# TYPE` 行（宏记录不带 description，无 `# HELP`）。指标族：`lingtai_http_requests_total`（标签 `method`/`route`/`status`）、`lingtai_http_request_duration_seconds`（标签 `route`）、`lingtai_dream_llm_tokens_total`（标签 `pass`/`direction`——逐 dream pass 的 prompt/completion token 计量，含 `l0` / `query_rewrite`）、`lingtai_dream_pass_duration_seconds`（标签 `pass`）、`lingtai_search_duration_seconds`、`lingtai_scheduler_ticks_total`（标签 `scheduler`）、`lingtai_webhook_deliveries_total`（标签 `result`）。基数守卫：`route` 标签恒为**路由模板**（`/api/memories/{id}`——具体 id 值不入标签；未匹配与 404 fallback 读 `unmatched`）。HTTP 计数层是最外层中间件——401/404 响应同样被观测。计数器进程生命周期（Prometheus 抓取约定：重启 reset 由抓取端 `rate()` 处理）。鉴权开时无凭据答 **401** 带 `WWW-Authenticate: Bearer`（机器面形态——302 到登录页会让抓取端拿到 HTML）。
 
 ### 1.8 治理：ACL、project-team、teams、scope-meta
 

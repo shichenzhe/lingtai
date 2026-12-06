@@ -1240,6 +1240,7 @@ fn reference_config_effective_keys() -> Vec<String> {
         "server.cookie_secure",
         "server.role",
         "server.rate_limit_per_min",
+        "server.metrics_enabled",
         // [storage] / [storage.postgres]（sqlite 形态下不生效，值=缺省）
         "storage.backend",
         "storage.data_dir",
@@ -1347,7 +1348,7 @@ fn assert_capability_sections_documented(raw: &str) {
 }
 
 /// 参考配置件锁（本地件）：「全部文档化键可解析 + 缺省值与代码缺省
-/// 一致」——生效键集 = 全键清单（67 具名键），整件解析值与
+/// 一致」——生效键集 = 全键清单（68 具名键），整件解析值与
 /// [`ServeConfig::default`] **全等**（复制本件为 config.toml 即得缺省
 /// 行为）。
 #[test]
@@ -1401,7 +1402,7 @@ model = "vlm"
 }
 
 /// 参考配置件锁（PG 模板件）：生效键集 = 全键清单 + `storage.postgres.dsn`
-/// 占位（68 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
+/// 占位（69 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
 ///（"postgres"）与 dsn 两处），其余键生效值与代码缺省全等。
 #[test]
 fn server_example_template_parses() {
@@ -1615,6 +1616,7 @@ async fn factory_pg_backend_integration_env_gated() {
             ldap_verifier: None,
             rate_limiter: None,
             oauth: None,
+            metrics: None,
         });
         let resp = app
             .oneshot(

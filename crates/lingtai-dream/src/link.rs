@@ -309,9 +309,14 @@ async fn link_owner(
     let mut verdicts: Vec<Option<Verdict>> = vec![None; cands.len()];
     if let Some(chat) = chat {
         for (start, end, payload) in chunk_payloads(&cands) {
-            match chat
-                .complete(LINK_SYSTEM_PROMPT, &payload, LINK_MAX_TOKENS)
-                .await
+            match crate::common::complete_metered(
+                chat,
+                "link",
+                LINK_SYSTEM_PROMPT,
+                &payload,
+                LINK_MAX_TOKENS,
+            )
+            .await
             {
                 Ok(raw) => match parse_verdicts(&raw, cands.len()) {
                     Ok(vs) => {

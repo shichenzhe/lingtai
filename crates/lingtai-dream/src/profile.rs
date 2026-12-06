@@ -357,9 +357,14 @@ async fn profile_owner(
     let user = serde_json::json!({ "memories": members }).to_string();
     let user = truncate_chars(&user, MAX_INPUT_CHARS).to_string();
 
-    let raw = match chat
-        .complete(PROFILE_SYSTEM_PROMPT, &user, PROFILE_MAX_TOKENS)
-        .await
+    let raw = match crate::common::complete_metered(
+        chat,
+        "profile",
+        PROFILE_SYSTEM_PROMPT,
+        &user,
+        PROFILE_MAX_TOKENS,
+    )
+    .await
     {
         Ok(raw) => raw,
         Err(e) => {

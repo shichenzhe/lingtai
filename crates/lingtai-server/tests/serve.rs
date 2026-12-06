@@ -46,6 +46,7 @@ fn test_state(dir: &Path) -> AppState {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     }
 }
 
@@ -1904,6 +1905,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     });
     (lt, app)
 }
@@ -2693,6 +2695,7 @@ async fn patch_and_status_guard_archived_atomically() {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     });
 
     let resp = post_json(
@@ -4948,6 +4951,7 @@ async fn search_graph_hits_wire_three_states() {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     });
 
     // 态一：disabled（缺省）——图在库中键也不出现（响应形状零漂移）
@@ -5108,6 +5112,7 @@ async fn search_transcript_hits_wire_three_states() {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     });
 
     // 态一：disabled（缺省）——语料在场键也不出现（响应形状零漂移）
@@ -5271,6 +5276,7 @@ async fn search_graph_hits_storage_error_fails_open() {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     });
 
     // 对照组：库完好时键在场（锚定 setup 真出块）
@@ -5349,6 +5355,7 @@ fn rate_limited_app(
         rate_limiter: (per_min > 0)
             .then(|| Arc::new(lingtai_server::rate_limit::RateLimiter::new(per_min))),
         oauth: None,
+        metrics: None,
     };
     match bootstrap {
         Some(t) => {

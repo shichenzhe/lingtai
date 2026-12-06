@@ -108,6 +108,7 @@ pub(super) fn qa_chat_opts(
     QaChat {
         client: lingtai_llm::ChatClient::new(&cfg).unwrap(),
         judge_model: cfg.model.clone(),
+        judge_form: crate::cli::args::JudgeForm::Strict,
         context_date,
         bootstrap_context: bootstrap,
         per_query,
@@ -544,11 +545,14 @@ fn qa_pure_helpers_locks() {
     );
 
     // parse_judge 三态：严格 "0"/"1"（trim 后），其余按 0 + fail
-    assert_eq!(parse_judge("1"), (1.0, true));
-    assert_eq!(parse_judge(" 0\n"), (0.0, true));
-    assert_eq!(parse_judge("垃圾"), (0.0, false));
-    assert_eq!(parse_judge("1."), (0.0, false));
-    assert_eq!(parse_judge("maybe correct"), (0.0, false));
+    assert_eq!(parse_judge_form("1", false), (1.0, true));
+    assert_eq!(parse_judge_form("0.8", true), (1.0, true));
+    assert_eq!(parse_judge_form("0.3", true), (0.0, true));
+    assert_eq!(parse_judge_form("垃圾", true), (0.0, false));
+    assert_eq!(parse_judge_form(" 0\n", false), (0.0, true));
+    assert_eq!(parse_judge_form("垃圾", false), (0.0, false));
+    assert_eq!(parse_judge_form("1.", false), (0.0, false));
+    assert_eq!(parse_judge_form("maybe correct", false), (0.0, false));
 
     // qa_context：前 QA_CONTEXT_TOP 条 title+body 拼接（title 缺省仅 body）
     let mk = |id: &str, title: Option<&str>, body: &str| MemoryDto {
@@ -1552,6 +1556,7 @@ fn qa_per_query_opt_in_off_report_json_has_no_key() {
 #[test]
 fn qa_per_query_without_qa_judge_errors() {
     let err = execute(EvalArgs {
+        judge_form: crate::cli::args::JudgeForm::Strict,
         suite: "synth-zh-100".to_string(),
         dataset_file: None,
         dataset_format: EvalDatasetFormat::Auto,

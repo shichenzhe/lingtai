@@ -277,6 +277,7 @@ fn replay_app(dir: &std::path::Path) -> (axum::Router, AppState, Arc<Lingtai>) {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     };
     let ids = AuthIdentities::db_backed(Some(BOOTSTRAP.into()), lt.clone());
     (

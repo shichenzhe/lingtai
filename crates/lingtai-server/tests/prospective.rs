@@ -49,6 +49,7 @@ fn state_with(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     };
     (lt, build_router(st))
 }

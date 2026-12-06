@@ -54,6 +54,9 @@ pub(super) struct QaChat {
     pub(super) client: lingtai_llm::ChatClient,
     /// 报告溯源用模型名（ChatCfg.model 的快照）。
     pub(super) judge_model: String,
+    /// `--judge-form`：判分口径（strict = 严格 0/1 自家回归护栏；
+    /// lenient = 数值 ≥0.5 计对——Mem0 公开基准口径对照臂）。
+    pub(super) judge_form: crate::cli::args::JudgeForm,
     /// `--qa-context-date`：开 = 生成上下文每条命中前缀
     /// `[YYYY-MM-DD] `（日期源 = 事件时间——[`hit_event_dates`]
     /// 回溯 transcript `at`；by_subset 分层不挂此旗标——随
@@ -164,12 +167,25 @@ pub(super) fn qa_skip_line(n: usize) -> String {
 /// judge 输出解析：trim 后严格 "1" 记 1 分、"0" 记 0 分，其它按 0 计且
 /// 返回 `false`（调用方 judge_parse_fail += 1）——宽解析（"1."、"yes"）
 /// 会把模型发挥当读数，宁计 fail 不猜分。
-pub(super) fn parse_judge(out: &str) -> (f64, bool) {
+/// judge 输出解析（带形态）：strict = 严格 "1"/"0"（其余 parse fail
+/// 按同语义计 0）；lenient（M98 对照臂，Mem0 基准口径）= 输出中抽首个
+/// 数值，≥0.5 记 1 分（否则记 0 分），无数值 → parse fail。宽解析仅在
+/// lenient 臂生效——严格臂是自家回归护栏，零漂移。
+pub(super) fn parse_judge_form(out: &str, lenient: bool) -> (f64, bool) {
     match out.trim() {
-        "1" => (1.0, true),
-        "0" => (0.0, true),
-        _ => (0.0, false),
+        "1" => return (1.0, true),
+        "0" => return (0.0, true),
+        _ => {}
     }
+    if lenient {
+        if let Some(v) = out
+            .split_whitespace()
+            .find_map(|w| w.trim_end_matches(['.', ',']).parse::<f64>().ok())
+        {
+            return (if v >= 0.5 { 1.0 } else { 0.0 }, true);
+        }
+    }
+    (0.0, false)
 }
 
 /// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body

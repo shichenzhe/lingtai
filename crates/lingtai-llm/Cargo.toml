@@ -10,6 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
+metrics = "0.25.1"
 
 [dev-dependencies]
 tokio.workspace = true

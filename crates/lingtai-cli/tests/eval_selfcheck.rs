@@ -70,6 +70,21 @@ fn eval_small_suite_bm25_baseline() {
         v["probe_hits"].as_u64().unwrap() >= 1,
         "synth 路径 team:* 探针应有命中（非空断言面）"
     );
+
+    // M98 latency additive 键（R-M98-2）：恒出 + 形态锁——分位读数
+    // 非负、samples = 实跑查询数（400 skip 不计）
+    assert_eq!(v["latency"]["samples"], 10, "samples = 实跑查询数");
+    for key in [
+        "search_p50_ms",
+        "search_p95_ms",
+        "search_p99_ms",
+        "total_p50_ms",
+    ] {
+        assert!(
+            v["latency"][key].as_f64().unwrap_or(-1.0) >= 0.0,
+            "latency.{key} 应为非负数字"
+        );
+    }
 }
 
 /// 确定性冒烟：同 seed 两轮指标逐字节一致（R-M11-5——数据集 seeded，
@@ -96,5 +111,18 @@ fn eval_same_seed_reproduces_metrics() {
     assert!(a.status.success() && b.status.success());
     // 指标段（剥离 suite 无关的计数后仍应全等；此处直接全串对比——
     // 同 seed 同查询/同语料，指标确定）
-    assert_eq!(a.stdout, b.stdout, "同 seed 两轮 JSON 应逐字节一致");
+    // latency 键豁免（R-M98-2）：检索/总耗时是宿主实时噪声，天然非确定，
+    // 不属「同 seed 可复现」守护面（打分/检索指标）；剥键后其余仍逐字节一致。
+    let strip_latency = |raw: &[u8]| -> serde_json::Value {
+        let mut v: serde_json::Value = serde_json::from_slice(raw).expect("stdout 是合法 JSON");
+        v.as_object_mut()
+            .expect("eval JSON 顶层是对象")
+            .remove("latency");
+        v
+    };
+    assert_eq!(
+        strip_latency(&a.stdout),
+        strip_latency(&b.stdout),
+        "同 seed 两轮 JSON 除 latency 外应逐字节一致"
+    );
 }

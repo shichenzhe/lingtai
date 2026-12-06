@@ -25,6 +25,7 @@ reqwest.workspace = true
 regex.workspace = true
 tokio.workspace = true
 chrono.workspace = true
+metrics = "0.25.1"
 
 [dev-dependencies]
 tempfile.workspace = true

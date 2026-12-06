@@ -297,6 +297,8 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
     .await;
     match combined {
         Ok((v, auto_review, feedback, pending, fired_24h)) => {
+            // （M98）LLM 用量进程内快照——additive 段消费
+            let (llm_calls, llm_prompt, llm_completion) = lingtai_llm::LlmMeter::snapshot();
             let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
                 serde_json::Value::Object(serde_json::Map::from_iter(
                     pairs.iter().map(|(k, n)| (k.clone(), serde_json::json!(n))),
@@ -337,6 +339,17 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "prospective": {
                         "pending": pending,
                         "fired_24h": fired_24h,
+                    },
+                    // （M98）additive LLM 用量段：进程内总账
+                    // （complete_with_usage 唯一写点），进程生命周期累计、
+                    // 重启清零；usage 缺失端 tokens 按 0 计——调用事实本身
+                    // 计量（approximate: true 如实声明）。
+                    "llm_usage": {
+                        "approximate": true,
+                        "reset": "process",
+                        "calls": llm_calls,
+                        "prompt_tokens": llm_prompt,
+                        "completion_tokens": llm_completion,
                     },
                 })),
             )

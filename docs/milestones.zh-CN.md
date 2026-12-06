@@ -1,10 +1,10 @@
-# 里程碑索引（M1→M97 + DDD 重构批 0-14）
+# 里程碑索引（M1→M98 + DDD 重构批 0-14）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
 > 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
 
-## 一、产品里程碑（M1→M97）
+## 一、产品里程碑（M1→M98）
 
 | 里程碑 | 主题 | 落点 |
 |---|---|---|
@@ -105,6 +105,7 @@
 | M95 | skills 供给面（skills/resources 四方法直供 + 订阅通知） | merge ab79fcc |
 | M96 | prospective memory（trigger_at/fired_at + REST ack/due + mem_ack） | merge 8feca11 |
 | M97 | 中英双语 i18n（Web UI + CLI 双语 + core 原语 + rust-i18n） | merge 78a1ba5 |
+| M98 | 可观测性基座（`/metrics` Prometheus 面 + LLM token 计量 + eval 延迟键 + 宽松 judge 臂） | branch m98-observability |
 
 ## 二、DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 

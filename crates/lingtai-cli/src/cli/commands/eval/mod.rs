@@ -45,13 +45,13 @@ use pipeline::{
 use qa::{
     JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT, QA_CONTEXT_TOP, QA_PROGRESS_EVERY,
     QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers,
-    hit_event_dates, judge_user, merge_bootstrap_hits, parse_judge, qa_answer_of, qa_chat_cfg,
+    hit_event_dates, judge_user, merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg,
     qa_context, qa_context_date_skip_line, qa_context_narrowed_note, qa_context_transcripts,
     qa_gen_empty_skip_line, qa_generate, qa_progress_line, qa_skip_line,
 };
 use report::{
-    DatasetInfo, EvalReport, PerQueryScore, PipelineInfo, QaJudgeMetrics, SubsetQa, Subsets,
-    TokenUsage, print_table,
+    DatasetInfo, EvalReport, LatencyMetrics, PerQueryScore, PipelineInfo, QaJudgeMetrics, SubsetQa,
+    Subsets, TokenUsage, percentile, print_table,
 };
 use seeding::{
     adopt_pipeline_note, adopt_skip_note, fetch_vectors, heterogenize_corpus, load_seed_map,
@@ -78,6 +78,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         warmup_secs,
         pg_dsn,
         qa_judge,
+        judge_form,
         qa_context_date,
         qa_bootstrap_context,
         qa_per_query,
@@ -173,6 +174,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         Some(QaChat {
             client,
             judge_model: cfg.model,
+            judge_form,
             // --qa-context-date：随 QA 链携带（qa 关时旗标闲置无效）
             context_date: qa_context_date,
             // --qa-bootstrap-context：同族随 QA 链携带（qa 关时闲置）
@@ -581,12 +583,16 @@ async fn eval_body_sow(
     // 段打分轨（通道开）恒 0/0
     let mut pointer_resolved = 0usize;
     let mut pointer_total = 0usize;
+    let mut search_ms: Vec<f64> = Vec::new();
+    let mut total_ms: Vec<f64> = Vec::new();
     for (i, c) in dataset.cases.iter().enumerate() {
+        let q_start = std::time::Instant::now();
         // pipeline 臂取数换 `/api/search` 完整响应（hits +
         // additive transcript_hits 两键一并；ranked = transcript_hits 段
         // session_id）；memory 臂沿 [`search_with_limit_graded`]（丢弃
         // transcript_hits——serve 端即使经 EXTRA_TOML 开了通道也不进
         // memory 打分，现行行为零漂移）。400 降级 / 其余硬失败两臂同口径。
+        let search_start = std::time::Instant::now();
         let (hits, transcript_hits): (Vec<MemoryDto>, Vec<TranscriptHitDto>) = match sow {
             SowMode::Pipeline => {
                 match backend
@@ -625,6 +631,7 @@ async fn eval_body_sow(
                 }
             }
         };
+        search_ms.push(search_start.elapsed().as_secs_f64() * 1000.0);
         pipeline_hits += transcript_hits.len();
         // QA-judge 链（--qa-judge）：嵌在逐查询循环内**串行**执行
         // （与打分循环同序——recency 回写时序不受 QA 流量扰动）。两类
@@ -707,7 +714,7 @@ async fn eval_body_sow(
                         )
                         .await
                         .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
-                    let (s, parsed) = parse_judge(&verdict);
+                    let (s, parsed) = parse_judge_form(&verdict, chat.judge_form.lenient());
                     qa_sum += s;
                     qa_n += 1;
                     if !parsed {
@@ -788,6 +795,7 @@ async fn eval_body_sow(
             gold,
             ranked,
         });
+        total_ms.push(q_start.elapsed().as_secs_f64() * 1000.0);
     }
     if !skipped_idx.is_empty() {
         eprintln!(
@@ -922,6 +930,21 @@ async fn eval_body_sow(
             subsets: subset_names(dataset),
             skipped_queries: skipped_idx.len() as u32,
         },
+        // （M98）延迟摘要：samples = 进打分的查询数（400 skip 不计）；
+        // 零样本（全 skip）→ None → 键不出现
+        latency: (!search_ms.is_empty()).then(|| {
+            let mut s = search_ms.clone();
+            s.sort_by(f64::total_cmp);
+            let mut t = total_ms.clone();
+            t.sort_by(f64::total_cmp);
+            LatencyMetrics {
+                search_p50_ms: percentile(&s, 0.50),
+                search_p95_ms: percentile(&s, 0.95),
+                search_p99_ms: percentile(&s, 0.99),
+                total_p50_ms: percentile(&t, 0.50),
+                samples: s.len(),
+            }
+        }),
         // QA-judge 读数：旗标关 → None → 键不出现；n=0（qa 开而
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
         // by_subset：随 --qa-judge 恒出（qa 开即 Some——
@@ -956,7 +979,7 @@ async fn eval_body_sow(
             // 两 additive 键：judge_form 恒 strict_0_1（qa 开即出——
             // 判分形态溯源）；token_usage = answerer 生成累计（judge 判分
             // 沿 complete 不计量）
-            judge_form: qa.map(|_| "strict_0_1"),
+            judge_form: qa.map(|q| q.judge_form.report_key()),
             token_usage: qa.map(|_| TokenUsage {
                 prompt_tokens: qa_prompt_tokens,
                 completion_tokens: qa_completion_tokens,

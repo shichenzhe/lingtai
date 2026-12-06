@@ -31,7 +31,9 @@ role = "all"                # 集群角色："all"（缺省，单实例全功能
                             # 本键（env > toml）；未知取值启动报错
 rate_limit_per_min = 0     # per-user 固定窗限流：60s 内每 token 指纹的最大
                             # 请求数（/api/* 与 /mcp 一层覆盖；超限 429 +
-                            # Retry-After + X-RateLimit-Limit/Remaining 头）；
+                            # Retry-After + X-RateLimit-Limit/Remaining 头）
+metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不挂载，
+                            # 404 形态；指标族见 docs/api.md §1.7）；
                             # 0 = 关（缺省不挂限流层）；无鉴权部署无 token
                             # 可分恒放行。hooks/watch 轮询形态建议 ≥300
 

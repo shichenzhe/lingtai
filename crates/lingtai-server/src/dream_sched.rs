@@ -197,6 +197,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     // 启动 info 日志字段（additive）：chat_small 是否显式配置
     let chat_small_configured = cfg.llm.chat_small.is_some();
     sched::spawn_tick_loop(
+        "dream",
         schedule_secs,
         "dream scheduler: tick 外层失败（不可达——pass 级错误已在轮内逐臂消化，不外抛）",
         move || {
@@ -334,6 +335,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     //（缺省/无效已 fallback 主模型 clone）——双参门与原单参门行为
     // 恒等；门内 small = 判别/抽取客户端（判别面路由表）
     for &pass in lingtai_dream::PASS_ORDER {
+        let pass_start = std::time::Instant::now();
         match pass {
             "encode" => {
                 // 编码级（逐 owner）：owners 集 = transcripts DISTINCT
@@ -678,6 +680,10 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 "dream 分派面外 pass：{pass}（PASS_ORDER 与 serve 分派臂失锁——dream 加/改 pass 须同步 serve 臂与 dispatch_lock 互锁测试）"
             ),
         }
+        // M98:pass 耗时直方图(含安静/跳过臂——每轮每 pass 都有观测,
+        // 空转值近 0 如实呈现)
+        metrics::histogram!("lingtai_dream_pass_duration_seconds", "pass" => pass)
+            .record(pass_start.elapsed().as_secs_f64());
     }
     // 轮尾清 run 上下文——tick 间隙与调度器外（REST/MCP
     // 用户面、login/ingest 等）无 run 语义；下一 tick 生成新

@@ -55,6 +55,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `server.role` | `all` | Cluster role: `all` (default) / `api` (stateless read-scaling replica — holds no guard lock, spawns no schedulers) / `worker` (scheduler holder; behaviorally identical to `all` today). The `LINGTAI_ROLE` env var overrides (env > toml; unset/empty = no override; unknown value fails startup). Cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
 | `server.cookie_secure` | false | Login-cookie Secure flag: `true` appends `Secure` to the login cookie (both the `?token=` exchange and the `/login` form flows) — for HTTPS (TLS-terminated / reverse-proxied) deployments. Plain HTTP must not enable it (browsers reject Secure cookies and login breaks). See [docs/deployment.md](deployment.md) §5 |
 | `server.rate_limit_per_min` | 0 (off) | Per-user rate limit — mechanics in §1.1 |
+| `server.metrics_enabled` | true | Prometheus `/metrics` endpoint (M98): `true` installs the global metrics recorder and mounts `GET /metrics` (Prometheus text format; auth on → 401 without credentials, same as `/api/*`); `false` skips installation and the route is not mounted (404 shape). Metric families and the cardinality guard are in [docs/api.md](api.md) §1.7. Counters are process-lifetime — scrape-side `rate()` handles restarts |
 
 Minimal customization example (the full annotated key reference is `config.example.toml`):
 

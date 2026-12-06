@@ -13,7 +13,7 @@ pub mod embed;
 pub mod http;
 pub mod rerank;
 
-pub use chat::{ChatClient, ChatCompletion};
+pub use chat::{ChatClient, ChatCompletion, LlmMeter};
 pub use config::{ChatCfg, EmbedCfg};
 pub use embed::EmbedClient;
 pub use rerank::{RerankFormat, Reranker, RerankerCfg};

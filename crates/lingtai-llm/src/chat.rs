@@ -1,5 +1,7 @@
 //! OpenAI 兼容 chat 客户端（非流式）与 usage 携带形态。
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -24,6 +26,45 @@ pub struct ChatCompletion {
     pub content: String,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+}
+
+/// 进程内 LLM 用量总账：进程生命周期累计、重启清零——与 metrics 全局
+/// recorder 同哲学（不落 events/DB；消费面 = `/api/stats` 的 `llm_usage`
+/// additive 段）。[`ChatClient::complete_with_usage`] 是唯一写点：Ok 即计
+/// （usage 缺失端按 0 值 tokens 计——调用事实本身计量）。
+pub struct LlmMeter {
+    calls: AtomicU64,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+}
+
+impl LlmMeter {
+    fn global() -> &'static Self {
+        static GLOBAL: OnceLock<LlmMeter> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self {
+            calls: AtomicU64::new(0),
+            prompt_tokens: AtomicU64::new(0),
+            completion_tokens: AtomicU64::new(0),
+        })
+    }
+
+    fn record(&self, prompt_tokens: u64, completion_tokens: u64) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        self.completion_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+    }
+
+    /// 读侧快照：`(calls, prompt_tokens, completion_tokens)`。
+    pub fn snapshot() -> (u64, u64, u64) {
+        let m = Self::global();
+        (
+            m.calls.load(Ordering::Relaxed),
+            m.prompt_tokens.load(Ordering::Relaxed),
+            m.completion_tokens.load(Ordering::Relaxed),
+        )
+    }
 }
 
 impl ChatClient {
@@ -209,6 +250,7 @@ impl ChatClient {
                  reasoning_content 而非 content"
             ),
         };
+        LlmMeter::global().record(prompt_tokens, completion_tokens);
         Ok(ChatCompletion {
             content,
             prompt_tokens,
@@ -569,6 +611,42 @@ mod tests {
             .unwrap();
         assert_eq!(out.prompt_tokens, 9);
         assert_eq!(out.completion_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn llm_meter_accumulates_usage_across_calls() {
+        // LlmMeter 进程级总账：非降断言（全局单例，并发的
+        // complete_with_usage 测试同写一本账——delta 精确值不稳定，但
+        // 各测试只增不减，本测试的两轮至少贡献 calls+1、prompt+42、
+        // completion+17）。
+        let (c0, p0, k0) = LlmMeter::snapshot();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "带用量"}}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 17}
+            })))
+            .mount(&server)
+            .await;
+        let server_no_usage = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "无用量"}}]
+            })))
+            .mount(&server_no_usage)
+            .await;
+        let client = ChatClient::new(&chat_cfg(&server.uri())).unwrap();
+        client.complete_with_usage("s", "u", 8).await.unwrap();
+        let client2 = ChatClient::new(&chat_cfg(&server_no_usage.uri())).unwrap();
+        client2.complete_with_usage("s", "u", 8).await.unwrap();
+
+        let (c1, p1, k1) = LlmMeter::snapshot();
+        assert!(c1 > c0, "calls 至少 +2（本测试两轮）：{c0} → {c1}");
+        assert!(p1 >= p0 + 42, "prompt_tokens 至少 +42：{p0} → {p1}");
+        assert!(k1 >= k0 + 17, "completion_tokens 至少 +17：{k0} → {k1}");
     }
 
     #[tokio::test]

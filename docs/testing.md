@@ -46,7 +46,7 @@ The command spins up its own **temporary serve** (tempdir + random port + subpro
 
 No feature hit → an error listing the three formats plus acquisition pointers; an explicit value skips detection. The lingtai format is zero-drift: an auto hit or an explicit `lingtai` walks the original `parse_dataset_file` full validation. LongMemEval's `answer` field is passed through as the reference-answer anchor for the QA-judge chain; numeric answers are normalized to strings (`de_answer_string`, shared with the LoCoMo path), and questions without an answer are counted as-is, not skipped — a missing gold is the skip cause.
 
-Report keys on this face: `dataset.format` ("lingtai"/"locomo"/"longmemeval"), `qa_judge.judge_form` (always `"strict_0_1"`), `qa_judge.token_usage` (per-question prompt/completion accumulated for the answerer; judge scoring is not metered).
+Report keys on this face: `dataset.format` ("lingtai"/"locomo"/"longmemeval"), `qa_judge.judge_form` (default `"strict_0_1"`; the lenient arm reads `"lenient_num_0_5"` — §1.3), `qa_judge.token_usage` (per-question prompt/completion accumulated for the answerer; judge scoring is not metered). Every report also carries an additive `latency` block (M98): `search_p50_ms`/`search_p95_ms`/`search_p99_ms` + `total_p50_ms` + `samples` (400 skip-queries excluded; empty runs answer null) — the D1 comparable-latency caliber, auto-present from this point on (pre-M98 archived runs have no latency data). Latency is host-realtime noise: the same-seed reproducibility self-check strips the `latency` key before its byte-compare (R-M98-2).
 
 **Acquisition pointers** — datasets are neither bundled nor downloaded; the default path stays zero-network, fully local, deterministic. Check licenses before use:
 
@@ -70,7 +70,7 @@ The QA face rides the same flags and injection (§1.3).
 
 1. The top-5 retrieval hits serve as context.
 2. The chat endpoint generates a short answer.
-3. The judge scores it strictly 0/1.
+3. The judge scores the answer (default strict 0/1; `--judge-form lenient` = any numeric ≥ 0.5 counts correct — §1.3 refinement below).
 
 Semantics:
 
@@ -83,6 +83,7 @@ Semantics:
 
 Refinement flags (all effective only while `--qa-judge` is on; default off = zero drift):
 
+- `--judge-form strict|lenient` (M98, default `strict` = zero drift) — the **comparability arm**: `strict` keeps the binary 0/1 judge (our own regression guardrail, deliberately harsher than the public numbers); `lenient` scores any numeric ≥ 0.5 in the judge output as correct (first numeric token extracted, trailing punctuation stripped) — the Mem0/Zep public-leaderboard caliber, so a lenient-arm reading is directly comparable against their published numbers while a strict reading is not (README's "not directly comparable" note). Parse-fail semantics unchanged: no numeric found → 0 + `judge_parse_fail`. The report's `qa_judge.judge_form` key names the arm (`"strict_0_1"` / `"lenient_num_0_5"`) — never compare across forms.
 - `--qa-context-date` — prefixes the generation context with a date. The date source is the first `lt:t:` pointer among hit sources, traced back to the transcript timestamp; with no pointer, no date is guessed.
 - `--qa-bootstrap-context` — pre-seeds QA context with tiered reads: after main retrieval it appends top-3 each of type=user/semantic as two channels, simulating session-startup tiered reading. Retrieval scoring is unaffected.
 - `--qa-per-query` — adds a per_query array to the report (must be given together with `--qa-judge`).
@@ -285,6 +286,18 @@ Verdicts:
 - **Reading-structure note**: under the pipeline arm the R@k/MRR metrics score the transcript channel (R-M91-11 track switch), which MMR does not touch — the four arms' identical retrieval-layer rows are that semantics, not MMR failing to activate. The QA face (main-road top-5 into the context window) is the only MMR-sensitive surface here, and it moved on every arm.
 - **Structural dilution applies to any selection-face method**: the QA context is dominated by transcript segments (~17 per query) with the main road contributing top-5; ordering changes on the main-road selection face are diluted by the dual-track shape. PaiMem's +5.73pp was measured as Evidence Recall@100 on a single-track system — LingTai's r@20 0.9638 (segment gold) is already near coverage saturation, and its actual shortfall is the narrow-window consumption face (M91: wide window +3.8pp), not retrieval-layer coverage.
 - **Second step not taken (protocol followed)**: the agreed branch rule was "MMR negative → the residual form (MemPursuit NNLS query-reconstruction selection) is recorded as not-worth-implementing, item closed". MemPursuit is confirmed to be a pure-numerics NNLS method (zero LLM calls — implementation cost would have been modest), sharing MMR's slot and signal source; the falsified premise (diversity at this slot helps) and the dual-track dilution both carry over. This joins the ranking-signal family record: fusion-window widening negative ×2, graph third road negative, M91 four mechanisms negative, starwingMem's rerank-coverage discard (+1.6 retrieval, flat end-to-end) as an external cross-confirmation.
+
+#### Latency and cost caliber (M98 D1 — the comparable-operations table)
+
+M98 wires the latency keys into every eval report (`latency.search_p50_ms` / `search_p95_ms` / `search_p99_ms` / `total_p50_ms`, §1.2) and the LLM token meters into `/metrics` + `/api/stats llm_usage` — the missing halves of the round3 D1 ask ("p50/p95 + per-1k-search token cost, same caliber, one table"). Competitor reference points (their published self-reported calibers, not measured here): Supermemory claims **~187 ms** end-to-end retrieval; Mem0 claims **+1 ms** overhead over raw retrieval.
+
+The table below accumulates real readings from this point on (each row = one eval run's auto-presented latency keys, host-local caliber — localhost serve, no network hop; **not** comparable to internet-path S latencies; the 187 ms class includes the network and multi-tenant queueing):
+
+| Run (corpus / backend) | search P50 / P95 (ms) | total P50 (ms) | note |
+|---|---|---|---|
+| *(awaiting the next public-benchmark rerun — M98 keys auto-present; pre-M98 archived runs carry no latency data)* | — | — | — |
+
+Token cost per 1k searches reads from `/api/stats llm_usage` deltas around a run (calls × prompt/completion tokens ÷ 1k; query-rewrite is the only per-search LLM call when rerank is off; rerank tokens flow through the same meter — with rerank on, add the rerank calls' usage). The strict-vs-lenient judge split (§1.3) is the QA-number comparable half of the same caliber story: strict readings are regression guardrails, lenient-arm readings (`--judge-form lenient`) are the public-comparable ones.
 
 ### 2.2 Comparability and ceiling caveats
 
