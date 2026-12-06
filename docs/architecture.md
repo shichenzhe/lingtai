@@ -1245,6 +1245,7 @@ Tunable parameters and defaults of the eleven passes (kill switches in §7.7):
 **cross_check (on-write audit hook, inside encode).**
 
 - After each new memory from encode lands: same-scope near neighbors + LLM contradiction adjudication — supersede → the new replaces the old (new entry active + old entry archived) / new_suspect → conflict into /review; failures skip without blocking the encode main road.
+- **Same-slot supersession doctrine (M105)**: the supersede verdict carries two hard constraints — the prompt's same-slot doctrine (supersession only when the same subject's **same attribute slot** gets its old value replaced; same subject across different slots → coexist) plus a code-level **temporal inversion guard** (both `event_date`s present and the old later than the new → downgrade to new_suspect for human review; single-direction block — missing/ordered dates pass; the productionized equivalent of StaleBench's earlier-year filter). `event_date` = the date face of the transcript row resolved from the first `lt:t:` pointer in sources (missing pointer / unresolvable owner / Missing / read failure → null, never falling back to row time); it rides the existing payload (`new_memory.event_date` + `neighbors[].event_date`) at zero extra LLM cost.
 - No watermark; `[dream] audit_on_write` defaults on.
 
 **audit** — the sampling cross-check.

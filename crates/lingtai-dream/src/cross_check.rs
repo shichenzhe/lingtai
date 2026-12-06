@@ -37,6 +37,9 @@
 //!      `memories.approved` 事件（§B1 自动批准通道：actor=dream、
 //!      pipeline=audit_on_write、reason 带 successor id；memory_id=旧条
 //!      ——被治理对象，详情页版本历史即回滚导航）；新条不动；
+//!      M105 强化判定面 = prompt 同槽教义 + 代码级时间倒挂硬守卫
+//!      （[`supersede_time_blocked`]，StaleBench 两保守判据落地——
+//!      语义见 docs/architecture.md 对账段）；
 //!    - **new_suspect**（新疑）：新条照常在场但置 conflict 进 `/review`
 //!      （安全阀保持人工可见；落款指向矛盾旧条——/review 的矛盾原因行）；
 //!    - **consistent / coexist / unverifiable**：不动作（unverifiable 是
@@ -72,7 +75,9 @@ use anyhow::Context as _;
 use lingtai_llm::ChatClient;
 use lingtai_memory::Lingtai;
 use lingtai_store::backend::KnnFilter;
+use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{ConflictKind, Memory, MemoryStatus, NewConflict, NewEvent};
+use lingtai_types::pointer::{PointerResolution, owner_of_scope, rfc3339_date_face};
 
 use lingtai_memory::events::{EVENT_CONFLICT_OPENED, EVENT_MEMORIES_APPROVED};
 
@@ -82,7 +87,8 @@ use crate::common::strip_code_fence;
 /// 形状改造：对象 = 新记忆 vs 同库近邻逐对，输出 JSON verdict + 理由 +
 /// 矛盾对象序号）。
 pub const CROSS_CHECK_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆对账员。一条新记忆刚入库，给你这条新记忆和从同库检出的若干条既有记忆，判断新旧之间是否存在事实矛盾（同一主题上陈述相反或互斥，而非等价重复或视角差异）。
-verdict 取值：consistent（既有记忆与新记忆不冲突）/ coexist（相关但皆真：视角或时间尺度不同，不构成矛盾）/ supersede（新记忆正确而某条既有记忆陈述过时或有误，已被新记忆取代）/ new_suspect（新记忆可疑：与更可信的既有记忆矛盾）/ unverifiable（依据不足无法判定）。
+verdict 取值：consistent（既有记忆与新记忆不冲突）/ coexist（相关但皆真：视角或时间尺度不同，不构成矛盾）/ supersede（同槽取代：同一主体同一属性的新值替换旧值，新记忆正确而既有记忆陈述的是被替换的过时值）/ new_suspect（新记忆可疑：与更可信的既有记忆矛盾）/ unverifiable（依据不足无法判定）。
+supersede 有两条硬约束：(a) 同主体同槽位——只适用于同一实体的同一属性上旧值被新值替换（如「X 的雇主从 A 换成 B」）；同一主体但不同属性（如雇主 vs 职位）不构成取代，相关则 coexist。(b) 时间先后——每条记忆附 event_date（事实发生时间的日期面，可能为 null）：旧条 event_date 晚于新条时不得判 supersede；任一侧为 null 时不得以时间作判据，须凭文本中明确的被替换证据。
 supersede 时必须附 old 字段：被取代的既有记忆的序号（neighbors 数组的 1 起序号）；new_suspect 时可附 old 字段指明矛盾对象。
 输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\", \"old\": 序号（supersede 必附，new_suspect 可附，其余省略）}，无其他文字。";
 
@@ -247,6 +253,15 @@ pub async fn cross_check(
         return Outcome::Gated;
     }
 
+    // 事件时间日期面（M105）：新旧条与近邻逐条回溯 sources 首个 lt:t:
+    // 指针——供 prompt 判据（event_date）与 supersede 硬时间守卫双面
+    // 使用；None = 未知（守卫放行）
+    let new_event_date = event_date_of(lt, new).await;
+    let mut neighbor_dates = Vec::with_capacity(neighbors.len());
+    for m in &neighbors {
+        neighbor_dates.push(event_date_of(lt, m).await);
+    }
+
     // 输入侧脱敏：新条与近邻的 title/body 送 LLM 前过滤
     let mut rn = 0usize;
     let new_title = redact_opt(&new.title, redact, &mut rn);
@@ -261,6 +276,7 @@ pub async fn cross_check(
                 "body": redact_str(&m.body, redact, &mut rn),
                 "type": m.type_.as_str(),
                 "created_at": m.created_at,
+                "event_date": &neighbor_dates[i],
             })
         })
         .collect();
@@ -270,6 +286,7 @@ pub async fn cross_check(
             "title": new_title,
             "body": new_body,
             "type": new.type_.as_str(),
+            "event_date": &new_event_date,
         },
         "neighbors": neighbor_payload,
     });
@@ -309,6 +326,25 @@ pub async fn cross_check(
 
     match &parsed.verdict {
         Verdict::SupersedeOld { old_id } => {
+            // 时间倒挂硬守卫（M105）：旧条事件日期晚于新条 → 取代不成立
+            // （取代要求旧事实早于新事实）——降级 NewSuspect 人审，旧条
+            // 不动。单方向硬拦：只拦双在场且可证明倒挂，缺失/正序/同时
+            // 放行（沿既有判定——precision 上抬不付 recall 断崖）
+            let old_date = neighbors
+                .iter()
+                .position(|m| m.id == *old_id)
+                .and_then(|i| neighbor_dates.get(i))
+                .and_then(|d| d.as_deref());
+            if supersede_time_blocked(old_date, new_event_date.as_deref()) {
+                let evidence = format!(
+                    "{llm_reason} [downgraded: old event date {} is not earlier \
+                     than new event date {}; supersession requires the old fact \
+                     to precede the new one]",
+                    old_date.unwrap_or("unknown"),
+                    new_event_date.as_deref().unwrap_or("unknown")
+                );
+                return act_new_suspect(lt, new, owner, &evidence, Some(old_id.clone())).await;
+            }
             // 来源不对称门（批 15 B1）：dream 新条不得直接淘汰人写/人审
             // 旧条——降级为 NewSuspect 动作（新条 conflict 进人审，旧条
             // 不动）。旧条 dream 判据 = sources 指针前缀（伪造 `lt:` 前缀
@@ -391,6 +427,35 @@ fn is_dream_sourced(sources: &[String]) -> bool {
     sources
         .iter()
         .any(|s| PREFIXES.iter().any(|p| s.starts_with(p)))
+}
+
+/// supersede 的硬时间守卫（M105，StaleBench earlier-year 过滤的产品化
+/// 等价）：仅当新旧事件日期**双在场**且旧晚于新（YYYY-MM-DD 字典序 =
+/// 时间序，形状门保证同形）→ true 拦截。单方向硬拦——缺失/正序/同时
+/// 放行（只拦可证明倒挂：precision 上抬不付 recall 断崖）。
+fn supersede_time_blocked(old_date: Option<&str>, new_date: Option<&str>) -> bool {
+    matches!((old_date, new_date), (Some(o), Some(n)) if o > n)
+}
+
+/// 记忆的事件时间日期面（M105）：sources 首个 `lt:t:` 指针经
+/// [`resolve_pointer`] 回溯 transcript 行 `at` 的日期面。降级口径沿
+/// search rerank 日期源：无指针 / scope 反解不出 owner / Missing（含
+/// 残形指针）/ 回读失败 → `None` 不回落行时间（语义诚实；回读失败
+/// warn 留 grep，不阻断对账）。
+async fn event_date_of(lt: &Lingtai, m: &Memory) -> Option<String> {
+    let pointer = m.sources.iter().find(|s| s.starts_with("lt:t:"))?;
+    let owner = owner_of_scope(&m.scope)?;
+    match resolve_pointer(&*lt.store, pointer, owner).await {
+        Ok(PointerResolution::Exact(row)) | Ok(PointerResolution::Changed { current: row, .. }) => {
+            rfc3339_date_face(&row.at).map(str::to_string)
+        }
+        Ok(PointerResolution::Missing) => None,
+        Err(e) => {
+            tracing::warn!(memory_id = %m.id, error = %e,
+                "dream audit_write: event date resolve failed; treat as unknown");
+            None
+        }
+    }
 }
 
 /// NewSuspect 动作单点（NewSuspect 裁决与 supersede 不对称降级共用）：
@@ -582,12 +647,15 @@ mod tests {
         );
         assert!(
             CROSS_CHECK_SYSTEM_PROMPT
-                .contains("supersede（新记忆正确而某条既有记忆陈述过时或有误，已被新记忆取代）")
+                .contains("supersede（同槽取代：同一主体同一属性的新值替换旧值，新记忆正确而既有记忆陈述的是被替换的过时值）")
         );
         assert!(
             CROSS_CHECK_SYSTEM_PROMPT.contains("new_suspect（新记忆可疑：与更可信的既有记忆矛盾）")
         );
         assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("unverifiable（依据不足无法判定）"));
+        // M105 同槽教义与 event_date 判据在位（prompt 即判定本体）
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("同主体同槽位"));
+        assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("event_date"));
         assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("neighbors 数组的 1 起序号"));
         assert!(CROSS_CHECK_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
         assert!(CROSS_CHECK_SYSTEM_PROMPT.contains(
@@ -703,5 +771,32 @@ mod tests {
         }
         // verdict 非字符串（类型错）同样解析失败
         assert!(parse_verdict(r#"{"verdict":1}"#, &neighbors).is_err());
+    }
+
+    /// M105 硬时间守卫三分支：仅「双在场且旧晚于新」拦——缺失/正序/
+    /// 同时放行（单方向硬拦，recall 不付断崖）。
+    #[test]
+    fn supersede_time_blocked_only_on_provable_inversion() {
+        assert!(
+            supersede_time_blocked(Some("2025-06-01"), Some("2024-01-01")),
+            "倒挂（旧晚于新）拦"
+        );
+        assert!(
+            !supersede_time_blocked(Some("2024-01-01"), Some("2025-06-01")),
+            "正序（旧早于新）放"
+        );
+        assert!(
+            !supersede_time_blocked(Some("2024-01-01"), Some("2024-01-01")),
+            "同时放"
+        );
+        assert!(
+            !supersede_time_blocked(None, Some("2024-01-01")),
+            "旧缺失放"
+        );
+        assert!(
+            !supersede_time_blocked(Some("2025-06-01"), None),
+            "新缺失放"
+        );
+        assert!(!supersede_time_blocked(None, None), "双缺失放");
     }
 }

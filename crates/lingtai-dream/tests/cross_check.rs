@@ -17,13 +17,17 @@
 //! 行（kind=on_write_suspect / 左旧右新 / open / evidence 脱敏摘要）+
 //! `conflicts.opened` 事件（payload conflict_id/left/right/kind additive）
 //! ；非触发分支（supersede/coexist/consistent/unverifiable）零落行。
+//! M105 扩展——supersede 时间倒挂硬守卫（降级 NewSuspect）/ 时间正序
+//! 放行照常归档 / event_date payload 双面契约（null 形态零漂移锚）。
 
 use lingtai_dream::cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
 use lingtai_llm::{ChatCfg, ChatClient, EmbedCfg};
 use lingtai_memory::Lingtai;
 use lingtai_memory::events::EVENT_CONFLICT_OPENED;
 use lingtai_search::vector::Embedder;
-use lingtai_types::model::{ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory};
+use lingtai_types::model::{
+    ConflictKind, ConflictStatus, MemoryStatus, MemoryType, NewMemory, NewTranscript,
+};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -120,6 +124,24 @@ async fn active_memory(
     title: &str,
     body: &str,
 ) -> lingtai_types::model::Memory {
+    active_memory_with_sources(
+        lt,
+        scope,
+        title,
+        body,
+        vec!["lt:t:mac-1:s-x:0123456789abcdef".into()],
+    )
+    .await
+}
+
+/// 一条 active 记忆，sources 显式给定（M105 指针族用例——事件时间守卫）。
+async fn active_memory_with_sources(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+    sources: Vec<String>,
+) -> lingtai_types::model::Memory {
     lt.add(NewMemory {
         type_: MemoryType::Episodic,
         scope: scope.into(),
@@ -128,13 +150,51 @@ async fn active_memory(
         confidence: 0.8,
         status: MemoryStatus::Active,
         tags: vec![],
-        sources: vec!["lt:t:mac-1:s-x:0123456789abcdef".into()],
+        sources,
         expires_at: None,
         trigger_at: None,
         fired_at: None,
     })
     .await
     .unwrap()
+}
+
+/// 定 `at` upsert 一条 transcript（事件时间可控——M105 时间守卫用例）。
+/// session_id 显式给定：transcripts 按 (owner, machine, session_id)
+/// upsert，同会话二次 upsert 整体替换——两造必须异会话才共存。
+async fn upsert_transcript_at(
+    lt: &Lingtai,
+    session_id: &str,
+    at: &str,
+    content: &str,
+) -> lingtai_types::model::TranscriptRecord {
+    lt.store
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: OWNER.into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: session_id.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            Some(at),
+        )
+        .await
+        .unwrap()
+        .record
+}
+
+/// 旧格式指针（`lt:t:<machine>:<date>:<rowid>`——resolve_pointer 旧格式
+/// 路径按行 id 回表，事件时间即行 `at`）。
+fn legacy_pointer(t: &lingtai_types::model::TranscriptRecord) -> String {
+    format!(
+        "lt:t:{}:{}:{}",
+        t.machine,
+        t.at.split('T').next().unwrap_or(""),
+        t.id
+    )
 }
 
 /// 直查 memory_versions（version_no, actor, reason）：archived/conflict
@@ -297,6 +357,14 @@ async fn contradiction_supersedes_old_archives_and_appends_event() {
         user["neighbors"][0]["body"],
         json!("本仓库统一用 pnpm 管理依赖。")
     );
+    // M105 event_date 面：夹具指针反解不出（库内无该会话行）→ null
+    // ——时间守卫放行（零漂移锚）+ null 形态契约锁定
+    assert_eq!(
+        user["new_memory"]["event_date"],
+        serde_json::Value::Null,
+        "无事件日期 → null（守卫放行）"
+    );
+    assert_eq!(user["neighbors"][0]["event_date"], serde_json::Value::Null);
 
     // supersede 非触发面——零 conflicts 行、零 opened 事件
     assert_conflicts_empty(&lt, "supersede 正常路不落矛盾行").await;
@@ -1005,4 +1073,140 @@ async fn supersede_source_asymmetry_gates_dream_new_over_human_old() {
             "旧径归档生效"
         );
     }
+}
+
+/// M105 时间倒挂硬守卫：旧条事件 2025-06-01、新条事件 2024-01-01
+/// （旧晚于新），LLM 仍裁 supersede → 代码级守卫拦下降级 NewSuspect：
+/// 旧条不动（Active、零版本、零 approved 事件）、新条 conflict、
+/// conflicts 行 evidence 带降级标注（双日期在场可 grep）。
+#[tokio::test]
+async fn supersede_inverted_event_time_downgrades_to_new_suspect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let told = upsert_transcript_at(
+        &lt,
+        "s-old",
+        "2025-06-01T09:00:00Z",
+        "旧会话：统一用 pnpm。",
+    )
+    .await;
+    let old = active_memory_with_sources(
+        &lt,
+        SCOPE,
+        "选型 pnpm",
+        "本仓库统一用 pnpm 管理依赖。",
+        vec![legacy_pointer(&told)],
+    )
+    .await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let tnew =
+        upsert_transcript_at(&lt, "s-new", "2024-01-01T09:00:00Z", "新会话：统一用 npm。").await;
+    let new = active_memory_with_sources(
+        &lt,
+        SCOPE,
+        "选型 npm",
+        "本仓库统一用 npm 管理依赖。",
+        vec![legacy_pointer(&tnew)],
+    )
+    .await;
+
+    let (_s, chat) =
+        chat_returning(r#"{"verdict":"supersede","reason":"pnpm 被 npm 取代","old":1}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::NewSuspect {
+            old_id: Some(old.id.clone())
+        }),
+        "时间倒挂 → supersede 降级 NewSuspect"
+    );
+    // 旧条不动（守卫拦下归档动作）
+    assert_eq!(
+        lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+        MemoryStatus::Active
+    );
+    assert!(versions_of(dir.path(), &old.id).is_empty());
+    assert!(approved_payloads(dir.path()).is_empty());
+    // 新条 conflict 进人审 + evidence 带降级标注与双日期
+    assert_eq!(
+        lt.store.get_memory(&new.id).await.unwrap().unwrap().status,
+        MemoryStatus::Conflict
+    );
+    let rows = lt.store.list_conflicts(None, &[], 10, 0).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let evidence = rows[0].evidence.as_deref().unwrap_or_default();
+    assert!(evidence.contains("downgraded"), "降级标注在案：{evidence}");
+    assert!(
+        evidence.contains("2025-06-01"),
+        "旧条日期入 evidence：{evidence}"
+    );
+    assert!(
+        evidence.contains("2024-01-01"),
+        "新条日期入 evidence：{evidence}"
+    );
+}
+
+/// M105 时间正序放行 + event_date payload 面：旧条事件 2024-01-01 早于
+/// 新条 2025-06-01 → supersede 照旧归档；user JSON 新条面与近邻面各带
+/// 事件日期（T1 交付物——prompt 判据数据源契约锁定）。
+#[tokio::test]
+async fn supersede_ordered_event_time_archives_and_payload_carries_event_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lt, _embed_server) = knn_harness(dir.path(), Q).await;
+    let told = upsert_transcript_at(
+        &lt,
+        "s-old",
+        "2024-01-01T09:00:00Z",
+        "旧会话：统一用 pnpm。",
+    )
+    .await;
+    let old = active_memory_with_sources(
+        &lt,
+        SCOPE,
+        "选型 pnpm",
+        "本仓库统一用 pnpm 管理依赖。",
+        vec![legacy_pointer(&told)],
+    )
+    .await;
+    seed_vector(&lt, &old.id, NEAR).await;
+    let tnew =
+        upsert_transcript_at(&lt, "s-new", "2025-06-01T09:00:00Z", "新会话：统一用 npm。").await;
+    let new = active_memory_with_sources(
+        &lt,
+        SCOPE,
+        "选型 npm",
+        "本仓库统一用 npm 管理依赖。",
+        vec![legacy_pointer(&tnew)],
+    )
+    .await;
+
+    let (server, chat) =
+        chat_returning(r#"{"verdict":"supersede","reason":"pnpm 被 npm 取代","old":1}"#).await;
+    let outcome = cross_check(&lt, &chat, &new, OWNER, false, true, &mut 0).await;
+    assert_eq!(
+        outcome,
+        Outcome::Decided(Verdict::SupersedeOld {
+            old_id: old.id.clone()
+        }),
+        "时间正序 → supersede 照常成立"
+    );
+    assert_eq!(
+        lt.store.get_memory(&old.id).await.unwrap().unwrap().status,
+        MemoryStatus::Archived
+    );
+    assert_eq!(approved_payloads(dir.path()).len(), 1);
+
+    // payload event_date 双面在场：新条面 = 新条事件日期、近邻面 = 旧条
+    let reqs = server.received_requests().await.expect("captured requests");
+    let user = user_json_of(&reqs[0]);
+    assert_eq!(
+        user["new_memory"]["event_date"],
+        json!("2025-06-01"),
+        "新条面 event_date = 事件时间日期面"
+    );
+    assert_eq!(
+        user["neighbors"][0]["event_date"],
+        json!("2024-01-01"),
+        "近邻面 event_date = 事件时间日期面"
+    );
 }
