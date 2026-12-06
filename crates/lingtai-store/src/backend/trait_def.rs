@@ -90,9 +90,12 @@ pub trait StoreBackend: Send + Sync {
     /// `DateTime<Utc>` 原生时刻比较），分页窗口在全部谓词过滤后的行集上
     /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
     /// None 时与 [`Self::list_memories`] 同语义（零漂移）。
-    /// 11 参（含 self）为既有过滤栈 + NOT 排除（`not_type`/
+    /// 13 参（含 self）为既有过滤栈 + NOT 排除（`not_type`/
     /// `not_scope` 同栈 AND 组合下推，语义见 [`Self::list_memories`] 注记）
-    /// + view + range + TTL 全参数化的诚实形态，聚参 struct 反而模糊调用点
+    /// + `tags` 多值过滤（列表内 OR 行 `tags` 数组任一命中，精确等值；
+    /// 经双方言 IR `json` 遍历 + IN 下推进 SQL WHERE——M99 REST
+    /// `tags=` 面）+ view + range + TTL 全参数化的诚实形态，聚参 struct
+    /// 反而模糊调用点
     /// （allow 有意）。exclude_expired：true = 滤
     /// `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；缺省
     /// 调用面（dream/watch/gen 全量拉取）传 false 零漂移——仅 REST 列表/
@@ -105,6 +108,7 @@ pub trait StoreBackend: Send + Sync {
         scope: Option<&[String]>,
         not_type: Option<&[MemoryType]>,
         not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,

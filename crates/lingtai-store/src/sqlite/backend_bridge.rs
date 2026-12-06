@@ -84,7 +84,7 @@ impl StoreBackend for SqliteStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         StoreBackend::list_memories_ranged(
-            self, type_, status, scope, not_type, not_scope, None, None, false, limit, offset,
+            self, type_, status, scope, not_type, not_scope, None, None, None, false, limit, offset,
         )
         .await
     }
@@ -101,6 +101,7 @@ impl StoreBackend for SqliteStore {
         scope: Option<&[String]>,
         not_type: Option<&[MemoryType]>,
         not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
@@ -113,6 +114,7 @@ impl StoreBackend for SqliteStore {
         let scope = scope.map(|s| s.to_vec());
         let not_type = not_type.map(|t| t.to_vec());
         let not_scope = not_scope.map(|s| s.to_vec());
+        let tags = tags.map(|t| t.to_vec());
         let view = view.cloned();
         let range = range.cloned();
         on_blocking_pool(move || {
@@ -122,6 +124,7 @@ impl StoreBackend for SqliteStore {
                 scope.as_deref(),
                 not_type.as_deref(),
                 not_scope.as_deref(),
+                tags.as_deref(),
                 view.as_ref(),
                 range.as_ref(),
                 exclude_expired,

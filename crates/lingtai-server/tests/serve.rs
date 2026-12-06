@@ -5590,3 +5590,166 @@ async fn rate_limit_covers_mcp_endpoint() {
         Some("0")
     );
 }
+
+// ---- M99（R4-B2）：tags 多值过滤 ----
+
+/// M99 tags seed：三行锚点正文同串（BM25 必命中），tags 两行 rust
+/// 一行 python、type 两 semantic 一 episodic（AND 组合用）。
+async fn seed_m99_tags(lt: &Arc<Lingtai>) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (i, tags, type_) in [
+        (0, vec!["rust".to_string()], MemoryType::Semantic),
+        (
+            1,
+            vec!["rust".to_string(), "lingtai".to_string()],
+            MemoryType::Semantic,
+        ),
+        (2, vec!["python".to_string()], MemoryType::Episodic),
+    ]
+    .into_iter()
+    {
+        let m = lt
+            .add(NewMemory {
+                type_,
+                scope: "team:a".to_string(),
+                title: Some(format!("tags 标题{i}")),
+                body: "tags 过滤锚 正文互异编号".to_string(),
+                confidence: 0.9,
+                status: MemoryStatus::Active,
+                tags,
+                sources: vec![],
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+            })
+            .await
+            .unwrap();
+        ids.push(m.id);
+    }
+    ids
+}
+
+/// M99（R4-B2）：`/api/search?tags=` 多值过滤——列表内 OR（行 tags
+/// 数组任一命中，精确等值）、跨字段 AND（tags × type）、空段 400、
+/// 超 64 段 400、无参数零漂移。
+#[tokio::test]
+async fn search_tags_multi_value_filter() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m99_tags(&st.lt).await;
+    let app = build_router(st);
+
+    // 基线锚（无 tags 参数零漂移）：3 条全命中
+    let resp = get(&app, "/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 3, "{body:?}");
+
+    // 单值：tags=rust → 2 条
+    let resp = get(
+        &app,
+        "/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A&tags=rust",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 2, "{body:?}");
+
+    // 多值 OR：tags=rust,python → 3 条（任一命中）
+    let resp = get(
+        &app,
+        "/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A&tags=rust%2Cpython",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 3, "{body:?}");
+
+    // 无命中空集
+    let resp = get(
+        &app,
+        "/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A&tags=missing",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 0, "{body:?}");
+
+    // 跨字段 AND：tags=python × type=semantic → 0（python 行是 episodic）
+    let resp = get(
+        &app,
+        "/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A&tags=python&type=semantic",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["hits"].as_array().unwrap().len(), 0, "{body:?}");
+
+    // 空段 400（严格式——沿 type 同款）
+    let resp = get(
+        &app,
+        "/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A&tags=rust%2C",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 超 64 段 400
+    let many = (0..65)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let resp = get(
+        &app,
+        &format!("/api/search?q=tags%20%E8%BF%87%E6%BB%A4%E9%94%9A&tags={many}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// M99（R4-B2）：`/api/memories?tags=` 列表过滤——同参数同语义
+///（SQL 下推），分页窗口在过滤后行集上取。
+#[tokio::test]
+async fn list_tags_multi_value_filter() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    seed_m99_tags(&st.lt).await;
+    let app = build_router(st);
+
+    // 单值：tags=rust → 2 条
+    let resp = get(&app, "/api/memories?tags=rust").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body.as_array().unwrap().len(), 2, "{body:?}");
+
+    // 多值 OR → 3 条
+    let resp = get(&app, "/api/memories?tags=rust%2Cpython").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body.as_array().unwrap().len(), 3, "{body:?}");
+
+    // 跨字段 AND：tags=rust × type=episodic → 0
+    let resp = get(&app, "/api/memories?tags=rust&type=episodic").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body.as_array().unwrap().len(), 0, "{body:?}");
+
+    // 空段 400
+    let resp = get(&app, "/api/memories?tags=%2Crust").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 分页正确性：tags=rust 过滤集 2 条，limit=1 offset=1 → 恰 1 条
+    // 且 ≠ 第一页行（过滤后窗口取，不是全量集窗口）
+    let resp = get(&app, "/api/memories?tags=rust&limit=1&offset=0").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = json_body(resp).await;
+    assert_eq!(first.as_array().unwrap().len(), 1, "{first:?}");
+    let resp = get(&app, "/api/memories?tags=rust&limit=1&offset=1").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let second = json_body(resp).await;
+    assert_eq!(second.as_array().unwrap().len(), 1, "{second:?}");
+    assert_ne!(
+        first.as_array().unwrap()[0]["id"],
+        second.as_array().unwrap()[0]["id"],
+        "分页窗口在过滤后行集上取"
+    );
+}

@@ -39,8 +39,8 @@
 
 | # | 项 | 实质 | 落点线索 |
 |---|---|---|---|
-| R4-B1 | MCP `memory_search` additive 时间键 | `since`/`until` 两个 optional additive 键（wire additive 授权面，M60/M62 先例）——Agent 高频场景「上周我们决定了什么？」目前只能靠查询词 + recency；REST 面 `TimeRange` 归一化语义直接复用 | MCP wire 政策：additive keys 是显式授权扩展面；`TimeRange::from_rewrite_pair`/SQL 下推全在 |
-| R4-B2 | REST tags 多值过滤 | list/search 加 `tags=` 逗号分段过滤（M62 同套切分规则：空段 400/≤64 段）；现状 tags 只能写不能查，「找所有带 postgres 标签的记忆」无路径 | M62 复合过滤的 MemFilter/KnnFilter Vec 化管道直接扩一列 |
+| R4-B1 ✅ b18/M99 已落地 | MCP `memory_search` additive 时间键 | `since`/`until` 两个 optional additive 键（wire additive 授权面，M60/M62 先例）——Agent 高频场景「上周我们决定了什么？」目前只能靠查询词 + recency；REST 面 `TimeRange` 归一化语义直接复用 | MCP wire 政策：additive keys 是显式授权扩展面；`TimeRange::from_rewrite_pair`/SQL 下推全在 |
+| R4-B2 ✅ b18/M99 已落地（list 走 query_ir SQL 下推，search 走候选过滤——与原线索的 KnnFilter 扩列不同，见 M99 spec R-M99-3） | REST tags 多值过滤 | list/search 加 `tags=` 逗号分段过滤（M62 同套切分规则：空段 400/≤64 段）；现状 tags 只能写不能查，「找所有带 postgres 标签的记忆」无路径 | M62 复合过滤的 MemFilter/KnnFilter Vec 化管道直接扩一列 |
 
 ### C 档：治理 UX 包（Web UI 零 JS 路线内可实现）
 
@@ -82,7 +82,7 @@
 | 批 | 主题 | 条目 | 理由 |
 |---|---|---|---|
 | b17（M98）✅ 已落地 | 可观测性基座 | R4-A1 + R4-A2 | 先建度量——后续所有批次的评测/成本验证都吃这个基座；低风险纯增量 |
-| b18（M99） | 检索过滤小项 | R4-B1 + R4-B2 | 快兑现；M60/M62 管道直接扩 |
+| b18（M99）✅ 已落地 | 检索过滤小项 | R4-B1 + R4-B2 | 快兑现；M60/M62 管道直接扩 |
 | b19（M100） | 实体管理面 | R4-A3 | REST+UI 一体收口；§10 deferred 转正 |
 | b20（M101） | 治理 UX 包 | R4-C1..C5（A5 并线与否见裁定） | UI 面集中一批；E3 目标矩阵联动 |
 | b21（M102） | 写入原子化抽取 | R4-D1（+D2 可选） | LLM 管线改动风险最高；b16 评测臂 + b17 成本基座前置 |

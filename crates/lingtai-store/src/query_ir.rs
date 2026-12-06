@@ -42,6 +42,13 @@ pub trait Dialect {
     fn since_arg(&self, r: &TimeRange) -> Option<BoundArg>;
     /// created_at 上界绑定形态（不取整：floor 对上界是收紧，两后端同向）。
     fn until_arg(&self, r: &TimeRange) -> Option<BoundArg>;
+    /// tags 数组遍历的 FROM 形态（sqlite `json_each` + json_valid CASE
+    /// 防御 / PG `jsonb_array_elements_text` + 别名）——M99 tags 谓词
+    /// 的方言差异面。
+    fn tags_source(&self, col: &str) -> String;
+    /// tags 遍历元素在 IN 侧的引用（sqlite `json_each.value` /
+    /// PG `t.tag`）。
+    fn tags_elem(&self) -> &'static str;
 }
 
 /// SQLite 方言：`?n` 占位符、无类型消解（动态类型）、时间走库内规范 TEXT
@@ -78,6 +85,12 @@ impl Dialect for SqliteDialect {
     }
     fn until_arg(&self, r: &TimeRange) -> Option<BoundArg> {
         r.until.clone().map(BoundArg::Text)
+    }
+    fn tags_source(&self, col: &str) -> String {
+        format!("json_each(CASE WHEN json_valid({col}) THEN {col} ELSE '[]' END)")
+    }
+    fn tags_elem(&self) -> &'static str {
+        "json_each.value"
     }
 }
 
@@ -116,6 +129,12 @@ impl Dialect for PgDialect {
     fn until_arg(&self, r: &TimeRange) -> Option<BoundArg> {
         r.until_dt().map(BoundArg::DateTime)
     }
+    fn tags_source(&self, col: &str) -> String {
+        format!("jsonb_array_elements_text({col}) AS t(tag)")
+    }
+    fn tags_elem(&self) -> &'static str {
+        "t.tag"
+    }
 }
 
 /// list_memories 过滤面：None = 不参与；`Some(空)` 语义按子句族分
@@ -128,6 +147,9 @@ pub struct MemQuery<'a> {
     pub status: Option<&'a MemoryStatus>,
     pub scopes: Option<&'a [ScopeSel]>,
     pub not_scopes: Option<&'a [ScopeSel]>,
+    /// tags 多值过滤（列表内 OR 任一命中；跨字段 AND）——M99
+    /// REST `tags=` 面；None = 不过滤。
+    pub tags: Option<&'a [String]>,
     pub view: Option<&'a ScopeView>,
     pub range: Option<&'a TimeRange>,
     pub exclude_expired: bool,
@@ -190,6 +212,28 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
     match q.scopes {
         Some([]) => parts.push(d.bool_lit(false).to_string()),
         Some(segs) => parts.push(format!("({})", seg_frags(segs, d, &mut n, &mut binds))),
+        None => {}
+    }
+    // —— tags 多值 OR（列表内任一命中）：json 遍历 + IN 两后端
+    //    对称形态（tags 列 sqlite TEXT 存 JSON 数组 / PG JSONB）；
+    //    空列表 = 恒假（正面空集镜像）。M99 ——
+    match q.tags {
+        Some([]) => parts.push(d.bool_lit(false).to_string()),
+        Some(want) => {
+            let mut phs = Vec::with_capacity(want.len());
+            for _ in want {
+                phs.push(d.text_cast(&ph!()));
+            }
+            // sqlite `json_valid` CASE 防御非 JSON 文本行（写入面恒
+            // serde_json 序列化，防御无害）
+            parts.push(format!(
+                "EXISTS (SELECT 1 FROM {} WHERE {} IN ({}))",
+                d.tags_source("tags"),
+                d.tags_elem(),
+                phs.join(", ")
+            ));
+            binds.extend(want.iter().map(|t| BoundArg::Text(t.clone())));
+        }
         None => {}
     }
     // —— TTL 谓词：exclude_expired = true 时滤过期行（NULL = 永续恒过）；
@@ -312,12 +356,14 @@ mod tests {
             ScopeSel::Prefix("team:eng".to_string()),
         ];
         let not_scopes = [ScopeSel::Prefix("personal".to_string())];
+        let tags = ["rust".to_string(), "lingtai".to_string()];
         let q = MemQuery {
             types: Some(&types),
             not_types: Some(&not_types),
             status: Some(&MemoryStatus::Active),
             scopes: Some(&scopes),
             not_scopes: Some(&not_scopes),
+            tags: Some(&tags),
             view: Some(&view),
             range: Some(&range),
             exclude_expired: true,
@@ -325,21 +371,23 @@ mod tests {
         let vis_tail = " AND scope IN (SELECT scope FROM v_scope_visible v \
 WHERE v.owner = {u} OR v.owner IS NULL)";
         let (frag, binds) = build_memories_where(&q, &SqliteDialect);
-        let vis = vis_tail.replace("{u}", "?11");
+        let vis = vis_tail.replace("{u}", "?13");
         assert_eq!(
             frag,
             format!(
                 " WHERE type IN (?1, ?2) AND type NOT IN (?3) AND status = ?4 \
 AND (scope = ?5 OR substr(scope, 1, ?6) = ?7) \
-AND (expires_at IS NULL OR expires_at > ?8) \
-AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?12 AND created_at <= ?13"
+AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) \
+WHERE json_each.value IN (?8, ?9)) \
+AND (expires_at IS NULL OR expires_at > ?10) \
+AND NOT (substr(scope, 1, ?11) = ?12){vis} AND created_at >= ?14 AND created_at <= ?15"
             )
         );
         assert_eq!(
             kinds(&binds),
             [
-                "text", "text", "text", "text", "text", "int", "text", "text", "int", "text",
-                "text", "text", "text"
+                "text", "text", "text", "text", "text", "int", "text", "text", "text", "text",
+                "int", "text", "text", "text", "text"
             ]
         );
         assert_eq!(
@@ -354,8 +402,17 @@ AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?12 AND created_at <
                 BoundArg::Text("team:eng".into()),
             ]
         );
+        // tags 两段绑定；TTL now（位 9）为非确定值只锁 kind（上方
+        // kinds 断言已覆盖）；not_scope/view/range 段逐值锁定
         assert_eq!(
-            binds[8..],
+            binds[7..9],
+            [
+                BoundArg::Text("rust".into()),
+                BoundArg::Text("lingtai".into())
+            ]
+        );
+        assert_eq!(
+            binds[10..],
             [
                 BoundArg::Int(8),
                 BoundArg::Text("personal".into()),
@@ -366,27 +423,29 @@ AND NOT (substr(scope, 1, ?9) = ?10){vis} AND created_at >= ?12 AND created_at <
         );
 
         let (frag, binds) = build_memories_where(&q, &PgDialect);
-        let vis = vis_tail.replace("{u}", "$11::text");
+        let vis = vis_tail.replace("{u}", "$13::text");
         assert_eq!(
             frag,
             format!(
                 " WHERE type IN ($1::text, $2::text) AND type NOT IN ($3::text) \
 AND status = $4::text AND (scope = $5::text OR substr(scope, 1, $6::int) = $7::text) \
-AND (expires_at IS NULL OR expires_at > $8::timestamptz) \
-AND NOT (substr(scope, 1, $9::int) = $10::text){vis} \
-AND created_at >= $12::timestamptz AND created_at <= $13::timestamptz"
+AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag) \
+WHERE t.tag IN ($8::text, $9::text)) \
+AND (expires_at IS NULL OR expires_at > $10::timestamptz) \
+AND NOT (substr(scope, 1, $11::int) = $12::text){vis} \
+AND created_at >= $14::timestamptz AND created_at <= $15::timestamptz"
             )
         );
         assert_eq!(
             kinds(&binds),
             [
-                "text", "text", "text", "text", "text", "int", "text", "dt", "int", "text", "text",
-                "dt", "dt"
+                "text", "text", "text", "text", "text", "int", "text", "text", "text", "dt", "int",
+                "text", "text", "dt", "dt"
             ]
         );
         // PG 时间绑定：µs 对齐界值取整幂等（.000000000Z → 同时刻）
         assert_eq!(
-            binds[11],
+            binds[13],
             BoundArg::DateTime(
                 chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
                     .unwrap()
@@ -394,7 +453,7 @@ AND created_at >= $12::timestamptz AND created_at <= $13::timestamptz"
             )
         );
         assert_eq!(
-            binds[12],
+            binds[14],
             BoundArg::DateTime(
                 chrono::DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
                     .unwrap()
@@ -414,6 +473,7 @@ AND created_at >= $12::timestamptz AND created_at <= $13::timestamptz"
             status: None,
             scopes: Some(&scopes),
             not_scopes: None,
+            tags: None,
             view: None,
             range: None,
             exclude_expired: false,
@@ -425,12 +485,33 @@ AND created_at >= $12::timestamptz AND created_at <= $13::timestamptz"
         assert_eq!(frag, " WHERE false AND false");
         assert!(binds.is_empty());
 
+        // tags 空列表恒假（正面空集镜像，与 type/scopes 同族）
+        let empty_tags: [String; 0] = [];
+        let q = MemQuery {
+            types: None,
+            not_types: None,
+            status: None,
+            scopes: None,
+            not_scopes: None,
+            tags: Some(&empty_tags),
+            view: None,
+            range: None,
+            exclude_expired: false,
+        };
+        let (frag, binds) = build_memories_where(&q, &SqliteDialect);
+        assert_eq!(frag, " WHERE 0");
+        assert!(binds.is_empty());
+        let (frag, binds) = build_memories_where(&q, &PgDialect);
+        assert_eq!(frag, " WHERE false");
+        assert!(binds.is_empty());
+
         let empty = MemQuery {
             types: None,
             not_types: None,
             status: None,
             scopes: None,
             not_scopes: None,
+            tags: None,
             view: None,
             range: None,
             exclude_expired: false,
@@ -454,6 +535,7 @@ AND created_at >= $12::timestamptz AND created_at <= $13::timestamptz"
             status: None,
             scopes: None,
             not_scopes: None,
+            tags: None,
             view: Some(&view),
             range: Some(&range),
             exclude_expired: false,

@@ -1217,6 +1217,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         status: Option<&lingtai_types::model::MemoryStatus>,
         scope: Option<&[String]>,
         not_type: Option<&[lingtai_types::model::MemoryType]>,
+        tags: Option<&[String]>,
         not_scope: Option<&[String]>,
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
@@ -1230,6 +1231,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
             status,
             scope,
             not_type,
+            tags,
             not_scope,
             view,
             range,
@@ -3451,7 +3453,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 会话身份 alice：只命中 alice 段
     let out = b
-        .search_as("蓝绿发布", None, None, Some("alice"))
+        .search_as("蓝绿发布", None, None, Some("alice"), None, None)
         .await
         .unwrap();
     let th = out.transcript_hits.as_ref().expect("alice 段应命中");
@@ -3460,7 +3462,7 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
 
     // 他人段域（bob）：零命中键缺席（owner 等值隔离）
     let out = b
-        .search_as("蓝绿发布", None, None, Some("bob"))
+        .search_as("蓝绿发布", None, None, Some("bob"), None, None)
         .await
         .unwrap();
     assert!(
@@ -3469,7 +3471,10 @@ async fn direct_search_as_owner_scopes_transcript_channel() {
     );
 
     // 缺省 None：回落配置 trusted-operator（default）
-    let out = b.search_as("蓝绿发布", None, None, None).await.unwrap();
+    let out = b
+        .search_as("蓝绿发布", None, None, None, None, None)
+        .await
+        .unwrap();
     let th = out.transcript_hits.as_ref().expect("配置 owner 段应命中");
     assert_eq!(th[0].session_id, "d-w001");
 }

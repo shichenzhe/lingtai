@@ -250,6 +250,7 @@ async fn m48_visible_ids(
             None,
             None,
             None,
+            None,
             Some(view),
             None,
             false,
@@ -995,6 +996,7 @@ async fn search_not_type_exclusion_equivalent_across_backends() {
                 None,
                 None,
                 None,
+                None,
                 false,
                 100,
                 0,
@@ -1086,6 +1088,7 @@ async fn search_not_scope_star_segment_exclusion_equivalent_across_backends() {
                 Some(&star_segs[..]),
                 None,
                 None,
+                None,
                 false,
                 100,
                 0,
@@ -1163,6 +1166,7 @@ async fn search_positive_and_not_filters_combined_across_backends() {
                 None,
                 None,
                 Some(&not_scope_segs[..]),
+                None,
                 None,
                 None,
                 false,
@@ -1278,7 +1282,7 @@ async fn search_not_filter_excluding_all_yields_empty_across_backends() {
         ] {
             let rows = b
                 .list_memories_ranged(
-                    None, None, None, not_types, not_scopes, None, None, false, 100, 0,
+                    None, None, None, not_types, not_scopes, None, None, None, false, 100, 0,
                 )
                 .await
                 .unwrap();

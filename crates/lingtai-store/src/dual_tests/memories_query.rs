@@ -61,6 +61,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                 None,
                 None,
                 None,
+                None,
                 Some(&view),
                 None,
                 false,
@@ -113,6 +114,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                     None,
                     None,
                     None,
+                    None,
                     Some(&view),
                     None,
                     false,
@@ -153,6 +155,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                 Some(&["team:x".to_string()][..]),
                 None,
                 None,
+                None,
                 Some(&view),
                 None,
                 false,
@@ -170,6 +173,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
             ScopeView::new("alice", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
         let a_all = b
             .list_memories_ranged(
+                None,
                 None,
                 None,
                 None,
@@ -203,6 +207,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
             .list_memories_ranged(
                 None,
                 Some(&MemoryStatus::Pending),
+                None,
                 None,
                 None,
                 None,
@@ -583,6 +588,7 @@ async fn scope_prefix_equivalent_across_backends() {
                 Some(&["personal:*".to_string()][..]),
                 None,
                 None,
+                None,
                 Some(&view),
                 None,
                 false,
@@ -710,7 +716,19 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
             .unwrap()
             .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 100, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                100,
+                0,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -725,6 +743,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
             .unwrap();
         let got = b
             .list_memories_ranged(
+                None,
                 None,
                 None,
                 None,
@@ -761,6 +780,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 None,
                 None,
+                None,
                 Some(&r_cst),
                 false,
                 100,
@@ -769,7 +789,19 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
             .await
             .unwrap();
         let got_z = b
-            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 100, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                100,
+                0,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -781,7 +813,19 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
         // 分页精确：since=b 行集按 modified_at DESC = [e,d,c,b]，
         // limit=2 offset=1 → {c,d}
         let got = b
-            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 2, 1)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                2,
+                1,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -796,6 +840,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 None,
                 Some(&["team:eng*".to_string()][..]),
+                None,
                 None,
                 None,
                 None,
@@ -816,6 +861,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 None,
                 None,
+                None,
                 Some(&r),
                 false,
                 100,
@@ -828,6 +874,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
         let view = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
         let got = b
             .list_memories_ranged(
+                None,
                 None,
                 None,
                 None,
@@ -898,7 +945,19 @@ async fn time_range_strict_same_data_same_params() {
         .unwrap()
         .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                10,
+                0,
+            )
             .await
             .unwrap();
         let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
@@ -942,7 +1001,19 @@ async fn time_range_strict_same_data_same_params() {
         .unwrap()
         .unwrap();
         let got = b
-            .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&r),
+                false,
+                10,
+                0,
+            )
             .await
             .unwrap();
         let seq: Vec<String> = got.iter().map(|m| m.id.clone()).collect();
@@ -961,6 +1032,7 @@ async fn time_range_strict_same_data_same_params() {
         .unwrap();
         let got_cst = b
             .list_memories_ranged(
+                None,
                 None,
                 None,
                 None,
@@ -1001,7 +1073,19 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
         .unwrap()
         .unwrap();
     let got = b
-        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&r),
+            false,
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert!(got.is_empty(), "[{name}] since=行+789ns 应排除：{got:?}");
@@ -1011,7 +1095,19 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
         .unwrap()
         .unwrap();
     let got = b
-        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&r),
+            false,
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert!(got.is_empty(), "[{name}] +08:00 形态同判排除");
@@ -1019,7 +1115,19 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
     // 对照：since = 行原值（µs 对齐）→ 闭区间恰好命中
     let r = TimeRange::parse_opt(Some(PIN), None).unwrap().unwrap();
     let got = b
-        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&r),
+            false,
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert_eq!(got.len(), 1, "[{name}] µs 对齐闭下界恰好命中");
@@ -1053,7 +1161,19 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
         .unwrap()
         .unwrap();
     let got = b
-        .list_memories_ranged(None, None, None, None, None, None, Some(&r), false, 10, 0)
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&r),
+            false,
+            10,
+            0,
+        )
         .await
         .unwrap();
     assert!(got.is_empty(), "[{name}] until=行-789ns 同判排除");
@@ -1140,6 +1260,7 @@ async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             None,
             None,
             None,
+            None,
             Some(&view),
             None,
             false,
@@ -1179,6 +1300,7 @@ async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             None,
             None,
             None,
+            None,
             Some(&alice),
             None,
             false,
@@ -1188,4 +1310,155 @@ async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
         .await
         .unwrap();
     assert!(a_vis.iter().any(|m| m.id == lower.id), "本人 personal 可见");
+}
+
+/// tags 多值过滤双后端等价（M99）：列表内 OR（行 `tags` 数组任一
+/// 命中即过，精确等值）、跨字段 AND（与 type 组合）、无命中空集、
+/// None 不过滤；分页窗口在过滤后行集上取。
+#[tokio::test]
+async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        // 三行语料：tags 两行 + type 组合一行（tags+type AND 用）
+        let mut ids: Vec<(char, String)> = Vec::new();
+        for (tag, tags, type_) in [
+            (
+                'a',
+                vec!["rust".to_string()],
+                lingtai_types::model::MemoryType::Semantic,
+            ),
+            (
+                'b',
+                vec!["rust".to_string(), "lingtai".to_string()],
+                lingtai_types::model::MemoryType::Semantic,
+            ),
+            (
+                'c',
+                vec!["python".to_string()],
+                lingtai_types::model::MemoryType::Episodic,
+            ),
+        ] {
+            let mut m = nm(&format!("tags 等价正文{tag}"));
+            m.tags = tags;
+            m.type_ = type_;
+            let mem = b.add_memory(&m).await.unwrap();
+            ids.push((tag, mem.id));
+        }
+        let id_of =
+            |tag: char| -> String { ids.iter().find(|(t, _)| *t == tag).unwrap().1.clone() };
+        let seq_of = |ms: &[Memory]| -> Vec<String> {
+            let mut v: Vec<String> = ms.iter().map(|m| m.id.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // 单值命中：tags=rust → {a,b}（插入序 = modified_at 同值 → id ASC）
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&["rust".to_string()][..]),
+                None,
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seq_of(&got),
+            {
+                let mut v = vec![id_of('a'), id_of('b')];
+                v.sort();
+                v
+            },
+            "[{name}] 单值 tags=rust 命中两行"
+        );
+
+        // 多值 OR：tags=rust,python → 全部三行（任一命中）
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&["rust".to_string(), "python".to_string()][..]),
+                None,
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seq_of(&got),
+            {
+                let mut v = vec![id_of('a'), id_of('b'), id_of('c')];
+                v.sort();
+                v
+            },
+            "[{name}] 多值 OR 任一命中"
+        );
+
+        // 无命中空集
+        let got = b
+            .list_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&["missing".to_string()][..]),
+                None,
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] 无命中空集");
+
+        // 跨字段 AND：type=semantic + tags=rust → {a,b}（c 虽有 python 但 episodic）
+        let got = b
+            .list_memories_ranged(
+                Some(&[lingtai_types::model::MemoryType::Semantic][..]),
+                None,
+                None,
+                None,
+                None,
+                Some(&["rust".to_string(), "python".to_string()][..]),
+                None,
+                None,
+                false,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seq_of(&got),
+            {
+                let mut v = vec![id_of('a'), id_of('b')];
+                v.sort();
+                v
+            },
+            "[{name}] tags 与 type AND 组合"
+        );
+
+        // None 不过滤（全量三行）
+        let got = b
+            .list_memories_ranged(
+                None, None, None, None, None, None, None, None, false, 100, 0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 3, "[{name}] None 不过滤全量");
+    }
 }

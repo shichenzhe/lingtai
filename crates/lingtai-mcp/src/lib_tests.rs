@@ -543,6 +543,8 @@ mod m76_direct_clamp_tests {
                 query: "clampstar".into(),
                 type_: None,
                 scope: scope.map(Into::into),
+                since: None,
+                until: None,
             })
         };
         // 缺省 → personal:bob 精确（项目库不计——缺省回填语义）
@@ -569,6 +571,63 @@ mod m76_direct_clamp_tests {
             srv.memory_search(search(Some("team:x")), bob).await,
             "team scope",
         );
+    }
+
+    /// M99（R4-B1）：memory_search additive 时间键——since/until 作用
+    /// created_at 闭区间（与 REST `/api/search` 同名参数同语义）；
+    /// 非法值 → invalid_params（err_data 对 CoreError::Invalid 的
+    /// 映射）；不传零漂移（既有行为不回归）。
+    #[tokio::test]
+    async fn memory_search_since_until_time_filter() {
+        let (srv, lt, _dir) = server().await;
+        seed(&lt, "personal:default", "时间键过滤样本甲", vec![]).await;
+        seed(&lt, "personal:default", "时间键过滤样本乙", vec![]).await;
+        let free = id("default", true);
+        let search = |since: Option<&str>, until: Option<&str>| {
+            Parameters(MemorySearchParams {
+                query: "时间键过滤样本".into(),
+                type_: None,
+                scope: None,
+                since: since.map(Into::into),
+                until: until.map(Into::into),
+            })
+        };
+        // 零漂移锚：不传 → 全量 2 行
+        let out = srv
+            .memory_search(search(None, None), free.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(out.hits.len(), 2, "不传时间键零漂移");
+        // 宽窗（过去 → 现在）→ 全量命中
+        let out = srv
+            .memory_search(search(Some("2000-01-01T00:00:00Z"), None), free.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(out.hits.len(), 2, "宽窗全量命中");
+        // 上界在过去 → 0 命中（过滤生效实证）
+        let out = srv
+            .memory_search(search(None, Some("2000-01-01T00:00:00Z")), free.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(out.hits.len(), 0, "过去上界过滤生效");
+        // 下界在未来 → 0 命中
+        let out = srv
+            .memory_search(search(Some("2999-01-01T00:00:00Z"), None), free.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(out.hits.len(), 0, "未来下界过滤生效");
+        // 非法值（缺时区）→ invalid_params（与 REST 400 同源）
+        let err = srv
+            .memory_search(search(Some("2026-01-01T00:00:00"), None), free)
+            .await
+            .err()
+            .expect("非法时间值须 invalid_params 拒绝");
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "invalid_params 语义");
+        assert!(err.message.contains("since/until"), "文案：{}", err.message);
     }
 
     /// 矩阵 2（D 分面，R-M76-5）：session_capture 非超管身份 → transcripts

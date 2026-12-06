@@ -50,11 +50,12 @@ Conventions that hold across the whole `/api` surface:
 | `/api/due` | GET | reader per `scope=` + row-level view | due catalog — fired-not-yet-acked rows (24h window default) for the hooks session-start injection |
 | `/api/admin/embed-backfill` | POST | super admin | vector backfill — idempotent |
 
-**List** (`GET /api/memories`) parameters — `type` / `status` / `scope` / `limit` / `offset` / `since` / `until` / `include_expired`:
+**List** (`GET /api/memories`) parameters — `type` / `status` / `scope` / `tags` / `limit` / `offset` / `since` / `until` / `include_expired`:
 
 - `type` (memory-type enum), `status`, `scope` (single value, trailing-star prefix allowed; pure star → 400); `limit` clamped ≥1, default 100; `offset` default 0 — the paging window is taken on the fully filtered row set.
 - `since`/`until` (RFC3339 **with timezone**, closed interval, acts on `created_at`; illegal → 400).
-- **Empty-string guard**: any of the five string parameters (`type`/`status`/`scope`/`since`/`until`) explicitly passed empty or whitespace-only → 400 — "omit = no filter" is the only filter-free form.
+- `tags` (M99, comma-separated multi-value): within-list **OR** (a row matches when its tags array contains any listed value — exact, case-sensitive equality), across-filter **AND** with the other parameters; SQL-pushed-down via the shared query IR on both backends (the paging window is taken on the filtered row set); empty segment or more than 64 segments → 400.
+- **Empty-string guard**: any of the six string parameters (`type`/`status`/`scope`/`since`/`until`/`tags`) explicitly passed empty or whitespace-only → 400 — "omit = no filter" is the only filter-free form.
 - `include_expired` (default false): TTL-expired rows are hidden from listings by default; `true` surfaces them for governance.
 - Gate: with `scope=` the reader role is judged on the star-stripped base; without it, an authenticated listing under the row-level visibility predicate for normal users (super admin / no-auth see everything).
 
@@ -132,6 +133,7 @@ Conventions that hold across the whole `/api` surface:
 | `scope` | multi-value like `type`; each segment is exact or trailing-star prefix (`scope=team:a,project:*`; pure star segment → 400); the reader gate judges **every** star-stripped base — any denied segment → **403**, no silent segment pruning |
 | `not_type` / `not_scope` | boolean NOT exclusion, fully symmetric with `type`/`scope` (same split rules: empty segment → 400, >64 → 400, trailing-star syntax kept); semantics `NOT (matches any excluded value)`, AND-combined with the positive filters across fields; REST-only — the MCP wire stays frozen |
 | `not_scope` vs ACL | `not_scope` segments deliberately stay **out of ACL judging**: exclusion only narrows the result set and introduces no new retrieval anchor — without `scope=` the normal user's row-level visibility predicate still stacks on top, so the exclusion face opens no privilege channel |
+| `tags` | comma-separated multi-value tag filter (M99; REST-only — the MCP wire stays frozen, same precedent as `not_*`); within-field OR (a row's `tags` array matches **any** requested tag, exact case-sensitive string equality), AND-combined with the positive filters across fields; same split rules (empty segment → 400, >64 → 400); retrieval face is filtered at the facade candidate stage (same model as NOT — filtered items occupy recall slots without re-pull, 3× over-fetch + CAP window); `GET /api/memories` accepts the same `tags=` (SQL-pushed-down, pagination window taken on the filtered row set) |
 | `limit` | default 20, clamped ≥1 |
 | `since` / `until` | RFC3339 **with timezone**, closed interval on `created_at`; illegal / timezone-less / empty → 400 |
 | `explain` | `1` or `true` (case-insensitive); any other value → 400. Adds the per-hit fusion-contribution breakdown, plus out-of-band `rewritten_query` (rewriter keyword output — present only when a rewriter is injected) and `rewritten_time` (the rewriter-parsed window `{since, until}` in normalized UTC, skip-None when no time intent; **present ≠ effective** — explicit `since`/`until` take precedence) |
@@ -537,7 +539,7 @@ The current inventory (names are the wire literals):
 
 | Tool | One-liner duty | Input essentials |
 |---|---|---|
-| `memory_search` | hybrid retrieval; the envelope `{hits, graph_hits?, transcript_hits?}` | `query, type?, scope?` |
+| `memory_search` | hybrid retrieval; the envelope `{hits, graph_hits?, transcript_hits?}` | `query, type?, scope?, since?, until?` (since/until M99 — RFC3339 with timezone, closed interval on created_at; illegal → invalid_params; tags stay REST-only, wire frozen) |
 | `memory_get` | read one memory | `id` |
 | `memory_add` | write — lands pending (auto-review above the confidence threshold) | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
 | `session_capture` | archive a session stream | `kind, payload?` |
