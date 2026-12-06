@@ -1462,3 +1462,120 @@ async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
         assert_eq!(got.len(), 3, "[{name}] None 不过滤全量");
     }
 }
+
+/// sources 前缀过滤双后端等价（M108 transcript 反查）：逐字节字符窗
+/// substr(1, len(prefix)) = prefix（非 LIKE，无通配语义）；数组内任一
+/// 元素命中即过（EXISTS json 遍历）；与 status/view/分页正交组合；
+/// session 同名前缀边界（s-1 vs s-1-else）不命中。
+#[tokio::test]
+async fn list_memories_by_source_equivalent_across_backends() {
+    let h = harness().await;
+    use crate::backend::ScopeView;
+    for (name, b) in &h.cases {
+        // 四行语料（hash16 段 16 字符，沿真实指针形态）：
+        // a 命中 + 干扰指针（多元素数组）、b 同前缀异 hash、
+        // c session 边界（s-1-else 前十四字符是 `lt:t:mac1:s-1-`，尾字符非 `:`）、
+        // d 异机不命中
+        let corpus: [(char, Vec<String>); 4] = [
+            (
+                'a',
+                vec![
+                    "lt:t:mac1:s-1:aaaaaaaaaaaaaaaa".to_string(),
+                    "lt:e:zzzcluster".to_string(),
+                ],
+            ),
+            ('b', vec!["lt:t:mac1:s-1:bbbbbbbbbbbbbbbb".to_string()]),
+            ('c', vec!["lt:t:mac1:s-1-else:cccccccccccccccc".to_string()]),
+            ('d', vec!["lt:t:mac9:s-9:dddddddddddddddd".to_string()]),
+        ];
+        let mut ids: Vec<(char, String)> = Vec::new();
+        for (tag, sources) in corpus {
+            let mut m = nm(&format!("by_source 等价正文{tag}"));
+            m.sources = sources;
+            let mem = b.add_memory(&m).await.unwrap();
+            ids.push((tag, mem.id));
+        }
+        let id_of =
+            |tag: char| -> String { ids.iter().find(|(t, _)| *t == tag).unwrap().1.clone() };
+        let sorted2 = |x: String, y: String| -> Vec<String> {
+            let mut v = vec![x, y];
+            v.sort();
+            v
+        };
+
+        // 前缀命中：lt:t:mac1:s-1: → {a,b}，返回序 = id ASC（窄方法契约序）
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", None, None, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            got.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            sorted2(id_of('a'), id_of('b')),
+            "[{name}] 前缀命中 a、b 两行且 id ASC"
+        );
+
+        // session 边界：s-1- 前缀仅命中 c（a/b 第 14 字符是 `:` 非 `-`）——
+        // 逐字节等值窗不因 `s-1` 是 `s-1-else` 的前缀而连带
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1-", None, None, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "[{name}] s-1- 仅命中 c");
+        assert_eq!(got[0].id, id_of('c'), "[{name}] 命中行是 c");
+
+        // 数组任一元素命中（EXISTS 语义）：lt:e: → 仅 a
+        let got = b
+            .list_memories_by_source("lt:e:", None, None, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "[{name}] lt:e: 仅 a");
+        assert_eq!(got[0].id, id_of('a'), "[{name}] 数组任一元素命中");
+
+        // 无命中空集
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-none:", None, None, 100, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] 无命中空集");
+
+        // status 组合：nm 默认 Pending——Active 臂空、Pending 臂命中
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", None, Some(&MemoryStatus::Active), 100, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] status=Active 空");
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", None, Some(&MemoryStatus::Pending), 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2, "[{name}] status=Pending 命中两行");
+
+        // view 门正反例：本人 hjx（scope=personal:hjx）命中、他人 bob 空集
+        let me = ScopeView::new("hjx", Vec::new(), Vec::new(), Vec::new());
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", Some(&me), None, 100, 0)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2, "[{name}] 本人 view 命中");
+        let other = ScopeView::new("bob", Vec::new(), Vec::new(), Vec::new());
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", Some(&other), None, 100, 0)
+            .await
+            .unwrap();
+        assert!(got.is_empty(), "[{name}] 他人 view 空集");
+
+        // 分页窗在过滤后行集上取：limit=1 取窗
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", None, None, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "[{name}] limit=1 单行");
+        let first = got[0].id.clone();
+        let got = b
+            .list_memories_by_source("lt:t:mac1:s-1:", None, None, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1, "[{name}] offset=1 单行");
+        assert_ne!(got[0].id, first, "[{name}] 分页窗口推进");
+    }
+}

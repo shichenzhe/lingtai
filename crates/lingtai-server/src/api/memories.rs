@@ -659,17 +659,22 @@ pub(super) async fn rollback(
     }
 }
 
-/// GET /api/memories?type=&status=&scope=&since=&until=&limit=&offset=：
+/// GET /api/memories?type=&status=&scope=&source=&since=&until=&limit=&offset=：
 /// 审核列表（generate 消费；不按检索可见性过滤——archived/
 /// conflict 也要能列出），按 modified_at DESC, id ASC（确定性）；limit
 /// 默认 100、钳制 ≥1；offset 可选（缺省 0，T-B1 分页窗口——与 limit 组合
 /// 翻页）。（spec §12.9-1）可选 `since`/`until`
 /// （RFC3339 **带时区**、闭区间、作用 created_at）与既有过滤栈 AND——
-/// SQL 下推、分页窗口在全部谓词过滤后的行集上取。
+/// SQL 下推、分页窗口在全部谓词过滤后的行集上取；`source=` 形态
+/// 按 id ASC（窄路径契约序）。
 ///
 /// 空串参数语义统一（严格式）：`type`/`status`/`scope`/
-/// `since`/`until` 出现但为空串（或纯空白）一律 400——过滤参数只有
-/// "省略 = 不过滤"一种免过滤形态，与未知枚举值同列调用方输入错误。
+/// `source`/`since`/`until` 出现但为空串（或纯空白）一律 400——
+/// 过滤参数只有"省略 = 不过滤"一种免过滤形态，与未知枚举值同列
+/// 调用方输入错误。`source`（M108）在时走窄路径
+/// [`StoreBackend::list_memories_by_source`]（前缀过滤，transcript
+/// 详情页反查提炼产出的唯一消费方），与除 `status` 外的过滤参数
+/// 不开放组合——组合出现一律 400（fail-closed，组合语义未定）。
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
     r#type: Option<String>,
@@ -677,6 +682,9 @@ pub(super) struct ListQuery {
     scope: Option<String>,
     /// tags 多值过滤（逗号分段，列表内 OR）——M99。
     tags: Option<String>,
+    /// sources 前缀过滤（M108 语义偏离：等值改前缀——`lt:t:` 指针
+    /// 尾段 content-addressed hash16 不可枚举，等值不可用）。
+    source: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     since: Option<String>,
@@ -697,11 +705,12 @@ pub(super) async fn list_memories(
         Err(resp) => return resp,
     };
     // 空串守卫先于枚举解析（type/status 空串本就会被 from_str 拒绝，
-    // 此处显式统一五参口径，错误消息直指空参数本身）
+    // 此处显式统一六参口径，错误消息直指空参数本身）
     for (name, v) in [
         ("type", &p.r#type),
         ("status", &p.status),
         ("scope", &p.scope),
+        ("source", &p.source),
         ("since", &p.since),
         ("until", &p.until),
     ] {
@@ -715,6 +724,30 @@ pub(super) async fn list_memories(
                 })),
             )
                 .into_response();
+        }
+    }
+    // source= 窄路径互斥守卫（M108）：与除 status 外的过滤参数
+    // 不开放组合——组合语义未定，fail-closed 400
+    if p.source.is_some() {
+        for (name, present) in [
+            ("type", p.r#type.is_some()),
+            ("scope", p.scope.is_some()),
+            ("tags", p.tags.is_some()),
+            ("since", p.since.is_some()),
+            ("until", p.until.is_some()),
+            ("include_expired", p.include_expired.is_some()),
+        ] {
+            if present {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "parameter `source` cannot be combined with `{name}`"
+                        )
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
     // 带 scope= 按该 scope 精确判 reader；无 scope 跨库列表 =
@@ -771,26 +804,33 @@ pub(super) async fn list_memories(
         // type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
         // Task 2 的事，本处机械适配形态）。list 面 wire 不扩
         // （只动 /api/search），not_* 恒 None（零漂移）。
-        let type_list = type_.map(|t| vec![t]);
-        let scope_list = p.scope.clone().map(|s| vec![s]);
-        let mems = lt
-            .store
-            .list_memories_ranged(
-                type_list.as_deref(),
-                status.as_ref(),
-                scope_list.as_deref(),
-                None,
-                None,
-                tags_list.as_deref(),
-                view.as_ref(),
-                range.as_ref(),
-                // 缺省滤 TTL 过期行；include_expired=true
-                // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
-                !p.include_expired.unwrap_or(false),
-                limit,
-                offset,
-            )
-            .await?;
+        // source= 走窄路径（M108）：前缀过滤 + view 行级谓词 + status
+        // 下推进 SQL，分页窗口同在过滤后行集上取。
+        let mems = if let Some(src) = p.source.as_deref() {
+            lt.store
+                .list_memories_by_source(src, view.as_ref(), status.as_ref(), limit, offset)
+                .await?
+        } else {
+            let type_list = type_.map(|t| vec![t]);
+            let scope_list = p.scope.clone().map(|s| vec![s]);
+            lt.store
+                .list_memories_ranged(
+                    type_list.as_deref(),
+                    status.as_ref(),
+                    scope_list.as_deref(),
+                    None,
+                    None,
+                    tags_list.as_deref(),
+                    view.as_ref(),
+                    range.as_ref(),
+                    // 缺省滤 TTL 过期行；include_expired=true
+                    // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
+                    !p.include_expired.unwrap_or(false),
+                    limit,
+                    offset,
+                )
+                .await?
+        };
         Ok(mems.iter().map(to_dto).collect())
     }
     .await;

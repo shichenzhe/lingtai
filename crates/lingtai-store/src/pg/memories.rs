@@ -878,6 +878,7 @@ impl PgStore {
             scopes: sels.as_deref(),
             not_scopes: not_sels.as_deref(),
             tags,
+            source_prefix: None,
             view,
             range,
             exclude_expired,
@@ -908,6 +909,57 @@ impl PgStore {
             .fetch_all(&self.pool)
             .await
             .context("list memories")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
+    /// `?source=` 窄查询（trait 面 [`StoreBackend::list_memories_by_source`]）：
+    /// MemQuery 只装 `source_prefix`/`view`/`status` 三谓词（其余 None——
+    /// 窄面不组合既有过滤栈），WHERE 构造单源 query_ir；`ORDER BY id ASC`
+    /// （[`PgStore::memories_by_source_prefix`] 同序——反查面 id 稳定序）
+    /// + SQL 分页窗口（过滤后行集取窗）。
+    pub(crate) async fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&ScopeView>,
+        status: Option<&MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let mq = crate::query_ir::MemQuery {
+            types: None,
+            not_types: None,
+            status,
+            scopes: None,
+            not_scopes: None,
+            tags: None,
+            source_prefix: Some(source_prefix),
+            view,
+            range: None,
+            exclude_expired: false,
+        };
+        let (where_clause, ir_binds) =
+            crate::query_ir::build_memories_where(&mq, &crate::query_ir::PgDialect);
+        let base = ir_binds.len();
+        let lim = crate::query_ir::PgDialect.placeholder(base + 1);
+        let off = crate::query_ir::PgDialect.placeholder(base + 2);
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories{where_clause}
+                     ORDER BY id ASC LIMIT {lim} OFFSET {off}"
+        );
+        let mut q = sqlx::query(&sql);
+        for a in &ir_binds {
+            q = match a {
+                crate::query_ir::BoundArg::Text(s) => q.bind(s.clone()),
+                crate::query_ir::BoundArg::Int(i) => q.bind(*i),
+                crate::query_ir::BoundArg::DateTime(dt) => q.bind(*dt),
+            };
+        }
+        let rows = q
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("list memories by source")?;
         rows.iter().map(row_to_memory).collect()
     }
 }

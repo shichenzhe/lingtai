@@ -32,6 +32,24 @@ const STATUS_TAG = {
 };
 const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
+// 溯源指针 → 落地页链接（M108）：`lt:t:` 三段族 → 会话详情页（UI 径
+// owner 恒取请求者身份，不收 owner 参数）；`lt:e:/lt:promote:/lt:generalize:/
+// lt:edit:/lt:deprecate:` 尾段即记忆 id → 记忆详情页；其余族（lt:file: 等
+// 无落地页形态）降级纯 code。personal: 反解不出 owner 的形态同降级。
+function sourceLink(s, scope) {
+  const code = `<code>${esc(s)}</code>`;
+  if (/^lt:t:[^:]+:[^:]+:/.test(s)) {
+    const owner = /^personal:([^:]+)/.exec(scope ?? "")?.[1];
+    return owner
+      ? `<a href="/app/transcripts/detail?id=${encodeURIComponent(s)}">${code}</a>`
+      : code;
+  }
+  const tail = /^lt:(e|promote|generalize|edit|deprecate):(.+)$/.exec(s)?.[2];
+  return tail
+    ? `<a href="/app/memories/detail?id=${encodeURIComponent(tail)}">${code}</a>`
+    : code;
+}
+
 async function reload() {
   if (!id) return;
   state.loading = true;
@@ -67,10 +85,10 @@ function render() {
       <div class="kv"><span class="k">${t("mem.k.id")}</span><span class="v"><code>${esc(m.id)}</code></span></div>
       <div class="kv"><span class="k">${t("mem.k.scope")}</span><span class="v"><code>${esc(m.scope)}</code></span></div>
       <div class="kv"><span class="k">${t("mem.k.conf")}</span><span class="v">${(m.confidence ?? 0).toFixed(2)}</span></div>
-      <div class="kv"><span class="k">${t("mem.k.created")}</span><span class="v">${esc(fmtAt(m.created_at))} · ${esc(fmtAt(m.modified_at))}</span></div>
+      <div class="kv"><span class="k">${t("mem.k.created")}</span><span class="v">${esc(fmtAt(m.modified_at))}</span></div>
       ${m.expires_at ? `<div class="kv"><span class="k">TTL</span><span class="v">${esc(fmtAt(m.expires_at))}</span></div>` : ""}
       ${(m.tags ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.tags")}</span><span class="v">${(m.tags ?? []).map((tg) => `<span class="lt-tag default no-dot">${esc(tg)}</span>`).join(" ")}</span></div>` : ""}
-      ${(m.sources ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.sources")}</span><span class="v">${(m.sources ?? []).map((s) => `<code>${esc(s)}</code>`).join(" ")}</span></div>` : ""}
+      ${(m.sources ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.sources")}</span><span class="v">${(m.sources ?? []).map((s) => sourceLink(s, m.scope)).join(" ")}</span></div>` : ""}
       <div class="kv"><span class="k">${t("mem.k.body")}</span><pre class="lt-pre">${esc(m.body)}</pre></div>
       <div class="actions-row">
         <button class="lt-btn primary sm" id="btn-edit">✎ ${t("mem.btn.edit")}</button>

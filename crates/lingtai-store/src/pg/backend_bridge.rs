@@ -635,6 +635,18 @@ impl StoreBackend for PgStore {
         self.memories_by_source_prefix(prefix).await
     }
 
+    async fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&ScopeView>,
+        status: Option<&MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.list_memories_by_source(source_prefix, view, status, limit, offset)
+            .await
+    }
+
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String> {
         self.append_event(e).await
     }

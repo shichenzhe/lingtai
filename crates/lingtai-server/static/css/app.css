@@ -87,6 +87,7 @@ code {
   border-radius: 4px; padding: .1em .4em;
   font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
+a code { color: inherit; } /* 链接内溯源指针继承 primary 色（M108 可辨识） */
 
 /* ---------- Layout：Sider + Header + Content ---------- */
 .lt-layout { display: flex; min-height: 100vh; }

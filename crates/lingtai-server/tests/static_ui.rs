@@ -334,3 +334,34 @@ fn i18n_js_lang_toggle_button() {
     assert!(common.contains("btn-lang"), "Header 语言切换按钮注入缺失");
     assert!(common.contains("setLang"), "切换动作接线缺失");
 }
+
+#[test]
+fn m108_provenance_links_ui_markers() {
+    // M108/R7-B 冒烟：溯源互链三件在磁盘源码在场（内容面不锁细节——
+    // 只锁消费点存在，防静态文件被误删键后静默失能）
+    let mem =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    for marker in [
+        "sourceLink",                  // 指针 → 落地页 helper
+        "/app/transcripts/detail?id=", // lt:t: 族落地页
+        "/app/memories/detail?id=",    // 已知记忆族落地页
+    ] {
+        assert!(
+            mem.contains(marker),
+            "memory-detail.js 缺 M108 标记 {marker:?}"
+        );
+    }
+    let tr = std::fs::read_to_string("static/js/transcript-detail.js")
+        .expect("transcript-detail.js readable");
+    for marker in [
+        "source=",      // ?source= 前缀反查（提炼产出卡）
+        "tr.rel.title", // 产出卡标题（i18n 键在场即双语齐）
+        "tr.rel.empty", // 空态
+        "lt:t:",        // 会话指针前缀拼接
+    ] {
+        assert!(
+            tr.contains(marker),
+            "transcript-detail.js 缺 M108 标记 {marker:?}"
+        );
+    }
+}

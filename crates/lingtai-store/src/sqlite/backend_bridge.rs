@@ -141,6 +141,32 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_versions(&id)).await
     }
 
+    /// `?source=` 窄查询（语义契约见 trait 面）：同步实现
+    /// [`SqliteStore::list_memories_by_source`]。
+    async fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&ScopeView>,
+        status: Option<&MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let source_prefix = source_prefix.to_string();
+        let view = view.cloned();
+        let status = status.cloned();
+        on_blocking_pool(move || {
+            store.list_memories_by_source(
+                &source_prefix,
+                view.as_ref(),
+                status.as_ref(),
+                limit,
+                offset,
+            )
+        })
+        .await
+    }
+
     /// TTL 门：EXISTS 走 v21 部分索引（O(1)）。
     async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
         let store = self.clone();
