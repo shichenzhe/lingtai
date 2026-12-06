@@ -112,6 +112,8 @@
 | ④ 相对时间 | 全站 `slice(0,19)` 绝对时间戳（`memories.js:30` 等） | 相对时间（「3 分钟前」）+ hover title 绝对值（GitHub/Linear 默认） | 列表与详情一致；`<60s`「刚刚」、`<1h` 分钟、`<24h` 小时、其余日期 |
 | ⑤ 空态 CTA | `memories.js:103` 等空态只有文案 | 空态带动作按钮/引导链接（AntD Empty 有 CTA 位；Mem0 空库引导接入） | memories 空态给出「如何写入第一条记忆」指引（integrations 入口）；search 无结果给出改写建议文案 |
 
+> **落地行（M113，2026-12-07）**：五子条全落地，偏离三处记档（详见 `.superpowers/sdd/2026-12-07-lingtai-m113-presentation-polish/plan.md`）——① scope 下拉数据源改道：账本参照的 `/api/scope-meta` 是超管门（普通用户 403 不可达），改新增 `GET /api/scope-facets`（store 契约新原语 `distinct_scopes`，从调用者可见行取 facet，行级可见叠加；失败静默退化手输 input）；② total 走 `X-Total-Count` **响应头**非包络键（两列表面是裸数组，包络化是破坏性改形；GitHub 分页惯例，头缺席降级 null 不渲染 total 段；memories 双路径 count 同栈 + transcripts `try_join!(list, count)`）；③ 列排序 = store 契约 `MemoryOrder` 五值白名单 enum（`sql_fragment()` 恒附 `id ASC` tie-break 防 ULID 同毫秒随机段乱序）+ serve `?order=` 五 wire 值（裸列名降序直觉缺省 / `_asc` 后缀升序，非法 400）+ 表头 `cycleSort` 点击循环进 URL（R7-D 协同），dual_tests 等价用例随动（语料行间 sleep 2ms）；④ 相对时间 `relTime`/`relAt` 双键（四档 + hover title 绝对值），memories/transcripts/transcript-detail/memory-detail 四页一致；⑤ memories 空态 CTA（curl 写入示例 pre）+ search 无结果改写建议。
+
 ### R7-J：stats 时序图
 
 | 维度 | 内容 |
@@ -121,6 +123,8 @@
 | 数据面 | 不确定点预答：`/api/stats` 现无 by-day 聚合——默认后端扩响应加 30 天按日序列键（扩键不破冻结断言）；SQLite/PG 日期聚合走 SqlDialect 双方言 IR，等价测试随动 |
 | 验收 | stats 页出现三组时序柱图；与列表页实况抽查一致；dark/light 两主题下可读 |
 
+> **落地行（M113，2026-12-07）**：数据面预答兑现——store 契约新原语 `event_daily_counts(kinds, days)`（kind×day 分组，一次下推两后端等价，dual_tests 用例随动）；stats 响应 additive `"daily"` 键 `{days, added, approved, opened}`（30 天，day 轴 = 今日往前含今日，YYYY-MM-DD；零日 Rust 侧补齐连续轴）；**偏离记档**：`approved` = `memories.approved` + `conflicts.resolved` 两 kind 合并（人工审核裁决审计面一列承载，不拆第四张图，归并单点在 `api/mod.rs` 分桶）；前端 `dailyChart` 纯 SVG 柱图（W=520/H=120、零新依赖、`<title>` hover 精确值、fill 走 CSS 变量 dark/light 自适应）；daily 键缺席 = 旧形态服务端整卡隐去（降级铁则）。
+
 ### R7-K：transcript 结构化渲染
 
 | 维度 | 内容 |
@@ -129,6 +133,8 @@
 | 业界参照与默认裁决 | Langfuse trace 输入输出分块 / ChatGPT 导出视图。默认：按角色分段渲染（user/assistant 视觉区分） |
 | 数据面 | **本轮最大不确定点，预答规约**：先核实存储形态（ingest 13 家适配器切段后的 content 是拼接文本还是带角色结构）——① 库里有结构 → 后端响应扩结构化字段，前端分段渲染；② 纯文本 → 前端轻解析（Claude Code JSONL 行 role 字段），**解析失败兜底保持现有 pre 全文**（降级铁则同构：解析不出不报错不丢内容） |
 | 验收 | 能解析出角色的 transcript 显示分段对话视图；解析不出的保持全文展示且无报错；内容零丢失 |
+
+> **落地行（M113，2026-12-07）**：数据面预答 ② 兑现——核实结论：ingest 公共层切段后的 content 是**行首带角色前缀的拼接文本**（`[U] ` 用户行 / `[A] ` Agent 行，逐行首），非结构化字段，零后端改动。前端 `parseSegments` 逐行归段三分支（角色段延续行 / 前置段 / 头部零前缀首段，role null 保留原文），≥1 角色段才切对话视图否则 null——pre 全文兜底无报错不丢内容（降级铁则同构）；分段气泡 `lt-seg user/agent/plain`（user 右靠 primary / agent 左靠 / plain 虚线弱化）+ toggle 两形态往返（tr.view.raw ⇄ tr.view.chat），前缀标记由气泡角色标签承载正文零丢失。
 
 ## 三、批次草案与编号
 
@@ -140,7 +146,7 @@
 | b33（M110） | 图谱可视化 | R7-F | ✅ **已落地（2026-12-07）**——vendored cytoscape + 实体只读一跳邻域图（数据面预答兑现：relations 既有零后端改动，降级三态），test-all rc=0 + accept-m3 ALL PASS |
 | b34（M111） | 版本 diff | R7-G | ✅ **已落地（2026-12-07）**——versions 响应 additive snapshot 快照键（VersionRow 五元组扩位）+ 手写词级 LCS 行内展开 diff + 回滚弹窗 diff 摘要，test-all rc=0 + accept-m3 ALL PASS |
 | b35（M112） | 命令面板 | R7-H | ✅ **已落地（2026-12-07）**——command-palette.js 零依赖（dialog 原生焦点托管 + MENU 单源 + 页面匹配/搜索直达 300ms 防抖 + 竞态门），纯前端零后端，test-all rc=0 + accept-m3 ALL PASS |
-| b36（M113） | 呈现打磨包 | R7-I + R7-J + R7-K | 后端面 = total/order/stats 序列/transcript 结构字段 |
+| b36（M113） | 呈现打磨包 | R7-I + R7-J + R7-K | ✅ **已落地（2026-12-07）**——store 契约五原语扩形（MemoryOrder 白名单/count 扩 source/distinct_scopes/count_transcripts/event_daily_counts）+ serve 面（scope-facets 新路由/X-Total-Count 双列表/order 白名单/stats daily 三组）+ 前端九文件零依赖（三偏离记档见各落地行），test-all rc=0（2052 过）+ accept-m3 ALL PASS——**round7 R7-A…K 全部落地，全局收官** |
 
 **编号占用**：批从 b30 起（b29 已收口）；M 从 M107 起（M105=b26 / M106=b27 已被 round6 占用）。
 
