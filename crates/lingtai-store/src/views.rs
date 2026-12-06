@@ -10,9 +10,9 @@ use lingtai_types::model::{
 };
 
 use crate::backend::{
-    AclRow, Edge, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter, NewEdge,
-    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView, SearchHit,
-    StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
+    AclRow, AliasRow, Edge, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter,
+    NewEdge, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView,
+    SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
     TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
 };
 
@@ -854,7 +854,7 @@ impl EntitiesRef<'_> {
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.inner
             .link_entity_alias(canonical_id, alias, scope, source)
             .await
@@ -874,6 +874,18 @@ impl EntitiesRef<'_> {
         names: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, String)>> {
         self.inner.list_entity_aliases(scope, names).await
+    }
+
+    pub async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+        self.inner.unlink_entity_alias(alias, scope).await
+    }
+
+    pub async fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<AliasRow>> {
+        self.inner.list_alias_rows(scope, canonical_id).await
     }
 }
 

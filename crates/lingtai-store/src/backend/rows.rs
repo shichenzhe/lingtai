@@ -399,6 +399,19 @@ pub struct Entity {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// `entity_aliases` 全列行（M100 管理面 provenance 读）——
+/// [`StoreBackend::list_entity_aliases`] 两元组形态的解析/判同消费面
+/// 零触碰，管理面清单/详情走本形态区分 `dream.entity` 自动链与
+/// `human:*` 人工链。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AliasRow {
+    pub alias: String,
+    pub canonical_id: String,
+    /// 写者标记（provenance）。
+    pub source: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// `entity_relations` 行：**有向**类型化三元组
 /// `subject → predicate → object`。**不做 canonical 方向折叠**（与
 /// [`Edge`] 的无向 canonical 存储序有意相左——关系语义携带方向载荷，

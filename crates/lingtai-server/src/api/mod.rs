@@ -58,6 +58,7 @@
 mod admin;
 mod conflicts;
 mod dream;
+mod entities;
 mod events;
 mod graph;
 mod handoffs;
@@ -74,7 +75,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lingtai_graph::SubGraph;
 use lingtai_mcp::MemoryDto;
@@ -92,6 +93,7 @@ use admin::{
 };
 use conflicts::{conflict_resolve, conflicts_list};
 use dream::{dream_run_detail, dream_runs_list, stats};
+use entities::{entity_alias_add, entity_alias_delete, entity_detail, entity_list};
 use events::events_list;
 use graph::{entity_graph_view, graph_view};
 use handoffs::{
@@ -153,6 +155,15 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // 实体图谱邻域查询面（REST-only——MCP wire 冻结不变；
         // seed=实体名 + degree 装配，spec 2026-11-28-lingtai-m89-entity-graph）
         .route("/api/graph/entities", get(entity_graph_view))
+        // 实体管理面（M100 / R4-A3——REST-only；Reader 读 / Writer
+        // 补链 / Admin 拆链三级 scope 门；事件 entities.alias_*）
+        .route("/api/entities", get(entity_list))
+        .route("/api/entities/{id}", get(entity_detail))
+        .route("/api/entities/{id}/aliases", post(entity_alias_add))
+        .route(
+            "/api/entities/{id}/aliases/{alias}",
+            delete(entity_alias_delete),
+        )
         // 只读统计端点（wire 唯一授权扩展，既有契约不动）
         .route("/api/stats", get(stats))
         // （O-4 裁定）事件游标读——仅记忆变更四类 kind，payload 投影

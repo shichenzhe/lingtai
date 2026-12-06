@@ -1153,7 +1153,7 @@ impl StoreBackend for SqliteStore {
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let store = self.clone();
         let canonical_id = canonical_id.to_string();
         let alias = alias.to_string();
@@ -1183,6 +1183,24 @@ impl StoreBackend for SqliteStore {
         let scope = scope.to_string();
         let names = names.map(<[String]>::to_vec);
         on_blocking_pool(move || store.list_entity_aliases(&scope, names.as_deref())).await
+    }
+
+    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let alias = alias.to_string();
+        let scope = scope.to_string();
+        on_blocking_pool(move || store.unlink_entity_alias(&alias, &scope)).await
+    }
+
+    async fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<AliasRow>> {
+        let store = self.clone();
+        let scope = scope.to_string();
+        let canonical_id = canonical_id.map(str::to_string);
+        on_blocking_pool(move || store.list_alias_rows(&scope, canonical_id.as_deref())).await
     }
 
     async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {

@@ -529,7 +529,7 @@ impl StoreBackend for PgStore {
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.link_entity_alias(canonical_id, alias, scope, source)
             .await
     }
@@ -548,6 +548,18 @@ impl StoreBackend for PgStore {
         names: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, String)>> {
         self.list_entity_aliases(scope, names).await
+    }
+
+    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+        self.unlink_entity_alias(alias, scope).await
+    }
+
+    async fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<AliasRow>> {
+        self.list_alias_rows(scope, canonical_id).await
     }
 
     async fn upsert_vector(&self, memory_id: &str, dim: usize, vec: &[f32]) -> anyhow::Result<()> {
