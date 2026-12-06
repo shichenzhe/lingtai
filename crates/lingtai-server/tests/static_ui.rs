@@ -299,6 +299,36 @@ fn i18n_js_dict_keys_parity() {
 }
 
 #[test]
+fn m107_review_loop_ui_markers() {
+    // M107/R7-A+C 冒烟：审核闭环三件在磁盘源码在场（内容面不锁细节——
+    // 只锁消费点存在，防静态文件被误删键后静默失能）
+    let review = std::fs::read_to_string("static/js/review.js").expect("review.js readable");
+    for marker in [
+        "left_memory", // 后端冲突行内联快照键消费
+        "right_memory",
+        "conflict-compare", // 双栏对比卡类
+        "data-qexp",        // 展开按钮
+        "rev.queue.kbd",    // 键盘流提示（i18n 键在场即双语齐）
+        "rev.queue.remain", // 剩余计数
+    ] {
+        assert!(review.contains(marker), "review.js 缺 M107 标记 {marker:?}");
+    }
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    for marker in [
+        "nav-badge-review", // R7-C badge 元素
+        "conflict_open",    // stats 键消费
+        "by_status",        // stats 键消费
+        "visibilityState",  // 可见门轮询
+    ] {
+        assert!(common.contains(marker), "common.js 缺 R7-C 标记 {marker:?}");
+    }
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    for marker in [".lt-badge", ".conflict-compare", ".kbd-selected"] {
+        assert!(css.contains(marker), "app.css 缺 M107 类 {marker:?}");
+    }
+}
+
+#[test]
 fn i18n_js_lang_toggle_button() {
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     assert!(common.contains("btn-lang"), "Header 语言切换按钮注入缺失");
