@@ -10,6 +10,11 @@
 # 日志双落；SIGINT/SIGTERM 也打标记后退出）——日志尾无 EXIT 行 = 进程
 # 被静默终止（SIGKILL / OOM），须排查而不是当成功。
 #
+# 计时与启动守卫（R6-D-②）：每段结束打用时行、EXIT 标记行前打 total 行
+# （EXIT 行格式不变，仍是完成标记）；启动时宿主 load1>4 打 WARN——IO 饥饿
+# 会令慢用例假死、表象同代码挂死（批 15b 实证），错峰重跑优于排查代码。
+# WARN 非硬失败，不改变任何退出语义。
+#
 # 口径钉死（T2 评审 Info-1，本脚本选 --all-targets）：段 1 用
 # `cargo test --workspace --all-targets`（993/0/34 基线，M42-T2 评审实测
 # ——example 单测 36 个一并执行）；plain `cargo test --workspace`
@@ -64,14 +69,18 @@ mark() {
   echo "== test-all $* ==" | tee -a "$LOG"
 }
 
-# 段执行器：命令输出 tee 进日志（pipefail 传播失败 → fail-fast 带段名）
+# 段执行器：命令输出 tee 进日志（pipefail 传播失败 → fail-fast 带段名）；
+# 段末打用时行（R6-D-② 计时埋点）
 seg() { # $1=段名 $2..=命令
-  local name=$1; shift
+  local name=$1 t0; shift
+  t0=$(date +%s)
   "$@" 2>&1 | tee -a "$LOG" \
     || { mark "FAIL($name) —— 完整输出见 $LOG"; exit 1; }
+  mark "段 $name 用时 $(( $(date +%s) - t0 ))s"
 }
 
-trap 'rc=$?; mark "EXIT rc=$rc (log: $LOG)"' EXIT
+T0=$(date +%s)
+trap 'rc=$?; mark "总计用时 $(( $(date +%s) - T0 ))s"; mark "EXIT rc=$rc (log: $LOG)"' EXIT
 trap 'mark "INTERRUPTED (SIGINT)"; exit 130' INT
 trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 
@@ -84,6 +93,17 @@ trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 # （要跑真库矩阵：LINGTAI_TEST_NEO4J_URI=neo4j://neo4j:…@127.0.0.1:17687）。
 : "${LINGTAI_TEST_LDAP_URL:=ldap://127.0.0.1:1389}"
 export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_LDAP_URL
+
+# 启动守卫（R6-D-②）：宿主 load1>4 时慢用例（tantivy 串行写等）会 IO 饥饿
+# 假死、表象同代码挂死（批 15b 实证）——WARN 建议错峰，非硬失败
+LOAD1=$(uptime | sed -E 's/.*load averages?: //' | awk '{print $1}' | tr -d ',')
+case "${LOAD1:-}" in
+  '' | *[!0-9.]*) ;; # 解析失败（异形平台）静默放过
+  *)
+    if awk -v l="$LOAD1" 'BEGIN { exit (l > 4) ? 0 : 1 }'; then
+      mark "WARN: 宿主 load1=${LOAD1} > 4——慢用例可能 IO 饥饿假死，先看负载错峰而非排查代码回归；继续执行"
+    fi ;;
+esac
 
 echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / LDAP 1389（非常驻，未起即静默降级）；NEO4J 按 R-PERF-1 缺省不注入（显式设 URI 才跑）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output

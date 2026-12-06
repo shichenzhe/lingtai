@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# pre-commit：暂存 .rs 文件过 rustfmt——落码即归一，终审 fmt 门禁零回合（round6 R6-D-①）。
+# 静默通过：merge 场景 / 无暂存 .rs / cargo 缺失。逃生口：git commit --no-verify。
+# 激活（每台机器一次）：git config core.hooksPath .githooks
+set -u
+command -v cargo >/dev/null 2>&1 || exit 0
+[ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] && exit 0
+cd "$(git rev-parse --show-toplevel)" || exit 0
+
+# 仓内路径无空格（Rust 布局），按词展开安全
+for f in $(git diff --cached --name-only --diff-filter=ACMR -- '*.rs'); do
+  # 暂存与工作树不一致时跳过：格式化工作树副本会把未暂存改动卷进提交
+  if ! git diff --quiet -- "$f"; then
+    echo "pre-commit: 跳过 ${f}（暂存/工作树不一致，请手动 cargo fmt）" >&2
+    continue
+  fi
+  # cargo fmt 自带 workspace edition（2024）注入——重复给 --edition 会报
+  # 「Option 'edition' given more than once」，显式传参反而不可用
+  cargo fmt -- "$f" || exit 1
+  if ! git diff --quiet -- "$f"; then
+    git add -- "$f"
+    echo "pre-commit: rustfmt 归一 ${f}（已重新暂存）"
+  fi
+done
+exit 0
