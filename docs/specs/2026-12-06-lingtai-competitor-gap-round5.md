@@ -78,7 +78,7 @@
 ## 五、本轮侦察来源
 
 - [MemU（NevaMind-AI/memU）](https://github.com/NevaMind-AI/memU) / [memu.pro](https://www.memu.pro)——README 直读核实
-- [Cognee](https://github.com/topoteretes/cognee) / ~~[cognee-eval](https://github.com/topoteretes/cognee-eval)~~——**勘误（M104 落地时 GitHub API 核实）**：cognee-eval 仓库不存在（搜索面讹传）；真实公开面 = cognee 主仓库 `evals/` 目录（LoCoMo ~91% 与 BEAM 0.79 两份自评报告，工件公开）
+- [Cognee](https://github.com/topoteretes/cognee) / ~~[cognee-eval](https://github.com/topoteretes/cognee-eval)~~——**勘误（M104 落地时 GitHub API 核实）**：cognee-eval 仓库不存在（搜索面讹传）；真实公开面 = cognee 主仓库 `evals/` 目录（LoCoMo ~91% 与 BEAM 0.79 两份自评报告，工件公开）。**终审补核实（同日）**：公网搜索 "Cognee Eval"/"cognee-eval" 亦零索引痕迹——讹传源头为侦察搜索面自身的误生成（非改名/删除残留），**AI 侦察的二手转述必须源头核实后才能进 docs**
 - [Supermemory](https://github.com/supermemoryai/supermemory) / [supermemory.ai](https://supermemory.ai)
 - Mem0 Lucid Dreams / OpenMemory——[mem0.ai](https://mem0.ai/blog) 搜索面
 - 记忆投毒研究面——2025 末 arXiv/综述搜索面（Frost & Sullivan 等）
