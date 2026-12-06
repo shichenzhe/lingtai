@@ -23,7 +23,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use lingtai_memory::Lingtai;
 use lingtai_search::index::MemFilter;
-use lingtai_store::backend::Event;
+use lingtai_store::backend::{Event, MemoryOrder};
 use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
@@ -488,6 +488,7 @@ impl MemoryBackend for DirectBackend {
                 None,
                 None,
                 true,
+                MemoryOrder::ModifiedAtDesc,
                 limit,
                 0,
             )

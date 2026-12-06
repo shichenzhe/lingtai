@@ -74,6 +74,7 @@ impl StoreBackend for PgStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -87,6 +88,7 @@ impl StoreBackend for PgStore {
             view,
             range,
             exclude_expired,
+            order,
             limit,
             offset,
         )
@@ -660,6 +662,62 @@ impl StoreBackend for PgStore {
 
     async fn stats_counts(&self) -> anyhow::Result<StatsCounts> {
         self.stats_counts().await
+    }
+
+    /// 行数计数（trait 面 [`StoreBackend::count_memories_ranged`]，M113/
+    /// R7-I② `X-Total-Count` 面）——纯转发。
+    async fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        self.count_memories_ranged(
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            tags,
+            view,
+            range,
+            exclude_expired,
+            source,
+        )
+        .await
+    }
+
+    /// 可见 scope facet（trait 面 [`StoreBackend::distinct_scopes`]，
+    /// M113/R7-I① 下拉源）——纯转发。
+    async fn distinct_scopes(
+        &self,
+        view: Option<&ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        self.distinct_scopes(view, limit).await
+    }
+
+    /// transcripts 行数计数（trait 面 [`StoreBackend::count_transcripts`]，
+    /// M113/R7-I②）——纯转发。
+    async fn count_transcripts(&self, filter: &TranscriptFilter) -> anyhow::Result<u64> {
+        self.count_transcripts(filter).await
+    }
+
+    /// 事件按日计数（trait 面 [`StoreBackend::event_daily_counts`]，
+    /// M113/R7-J 时序图数据源）——纯转发。
+    async fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        self.event_daily_counts(kinds, days).await
     }
 
     async fn latest_event_payloads(

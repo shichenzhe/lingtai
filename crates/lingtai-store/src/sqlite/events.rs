@@ -72,6 +72,49 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 事件按日计数（trait 面 [`StoreBackend::event_daily_counts`]，
+    /// M113/R7-J）：`at` TEXT 列字典序即时间序（库内归一形态），日期
+    /// 取 `substr(at,1,10)`（RFC3339 前 10 字符 = UTC 日期）；窗口下界
+    /// 绑定 RFC3339 TEXT 等值比较。
+    pub(crate) fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        if kinds.is_empty() {
+            return Ok(vec![]);
+        }
+        let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(days)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let in_ph = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT kind, substr(at, 1, 10) AS d, COUNT(*) FROM events
+             WHERE kind IN ({in_ph}) AND at >= ?{} GROUP BY kind, d ORDER BY kind ASC, d ASC",
+            kinds.len() + 1
+        );
+        let mut params_vec: Vec<String> = kinds.to_vec();
+        params_vec.push(since);
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        Ok(rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|(k, d, c)| (k, d, c.max(0) as u64))
+            .collect())
+    }
+
     /// 按 kind 的最近事件：完整事件行（payload TEXT 解码回 JSON
     /// 值），`at DESC, id ASC` 确定性次序（同 [`Self::list_recent_events`]），
     /// 至多 `limit` 条；无该 kind 事件 → 空集。

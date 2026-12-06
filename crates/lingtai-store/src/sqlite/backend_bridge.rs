@@ -84,7 +84,19 @@ impl StoreBackend for SqliteStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         StoreBackend::list_memories_ranged(
-            self, type_, status, scope, not_type, not_scope, None, None, None, false, limit, offset,
+            self,
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            None,
+            None,
+            None,
+            false,
+            MemoryOrder::ModifiedAtDesc,
+            limit,
+            offset,
         )
         .await
     }
@@ -93,7 +105,8 @@ impl StoreBackend for SqliteStore {
     /// AND 组合下推进 WHERE（同步实现 [`SqliteStore::list_memories_ranged`]
     /// 的语义契约）；view/range 为 None 时对应谓词不参与；exclude_expired
     /// true = 滤 TTL 过期行（缺省调用面传 false 零漂移）。
-    /// not_type/not_scope NOT 排除同栈下推。
+    /// not_type/not_scope NOT 排除同栈下推。order 排序键白名单闭集
+    /// （M113/R7-I③，缺省 ModifiedAtDesc 零漂移）。
     async fn list_memories_ranged(
         &self,
         type_: Option<&[MemoryType]>,
@@ -105,6 +118,7 @@ impl StoreBackend for SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -128,6 +142,7 @@ impl StoreBackend for SqliteStore {
                 view.as_ref(),
                 range.as_ref(),
                 exclude_expired,
+                order,
                 limit,
                 offset,
             )
@@ -899,6 +914,80 @@ impl StoreBackend for SqliteStore {
     async fn stats_counts(&self) -> anyhow::Result<StatsCounts> {
         let store = self.clone();
         on_blocking_pool(move || store.stats_counts()).await
+    }
+
+    /// 行数计数（trait 面 [`StoreBackend::count_memories_ranged`]，M113/
+    /// R7-I② `X-Total-Count` 面）：同步实现进 blocking 池。
+    async fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let type_ = type_.map(|t| t.to_vec());
+        let status = status.cloned();
+        let scope = scope.map(|s| s.to_vec());
+        let not_type = not_type.map(|t| t.to_vec());
+        let not_scope = not_scope.map(|s| s.to_vec());
+        let tags = tags.map(|t| t.to_vec());
+        let view = view.cloned();
+        let range = range.cloned();
+        let source = source.map(str::to_string);
+        on_blocking_pool(move || {
+            store.count_memories_ranged(
+                type_.as_deref(),
+                status.as_ref(),
+                scope.as_deref(),
+                not_type.as_deref(),
+                not_scope.as_deref(),
+                tags.as_deref(),
+                view.as_ref(),
+                range.as_ref(),
+                exclude_expired,
+                source.as_deref(),
+            )
+        })
+        .await
+    }
+
+    /// 可见 scope facet（trait 面 [`StoreBackend::distinct_scopes`]，
+    /// M113/R7-I① 下拉源）：同步实现进 blocking 池。
+    async fn distinct_scopes(
+        &self,
+        view: Option<&ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        let view = view.cloned();
+        on_blocking_pool(move || store.distinct_scopes(view.as_ref(), limit)).await
+    }
+
+    /// transcripts 行数计数（trait 面 [`StoreBackend::count_transcripts`]，
+    /// M113/R7-I②）：同步实现进 blocking 池。
+    async fn count_transcripts(&self, filter: &TranscriptFilter) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let filter = filter.clone();
+        on_blocking_pool(move || store.count_transcripts(&filter)).await
+    }
+
+    /// 事件按日计数（trait 面 [`StoreBackend::event_daily_counts`]，
+    /// M113/R7-J 时序图数据源）：同步实现进 blocking 池。
+    async fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        let store = self.clone();
+        let kinds = kinds.to_vec();
+        on_blocking_pool(move || store.event_daily_counts(&kinds, days)).await
     }
 
     async fn latest_event_payloads(

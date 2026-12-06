@@ -327,3 +327,26 @@ export function init(opts = {}) {
 }
 
 export { $, api, esc };
+
+/* ---------- 相对时间（M113/R7-I④）：列表与详情统一形态 ---------- */
+/* <60s 刚刚 / <1h N 分钟前 / <24h N 小时前 / <30d N 天前 / 其余日期；
+   未来时刻（trigger_at 等）直接日期。relAt 包一层 hover title =
+   绝对值（相对形态可读性 + 精确时刻可溯两全）。 */
+export function relTime(s) {
+  if (!s) return "—";
+  const raw = String(s);
+  const at = new Date(raw);
+  if (Number.isNaN(at.getTime())) return raw;
+  const diff = Date.now() - at.getTime();
+  if (diff < 0) return raw.slice(0, 10);
+  if (diff < 60_000) return t("common.rel.now");
+  if (diff < 3_600_000) return t("common.rel.min", { n: Math.floor(diff / 60_000) });
+  if (diff < 86_400_000) return t("common.rel.hour", { n: Math.floor(diff / 3_600_000) });
+  if (diff < 30 * 86_400_000) return t("common.rel.day", { n: Math.floor(diff / 86_400_000) });
+  return raw.slice(0, 10);
+}
+
+export function relAt(s) {
+  const abs = s ? String(s).slice(0, 19).replace("T", " ") : "";
+  return `<span title="${esc(abs)}">${esc(relTime(s))}</span>`;
+}

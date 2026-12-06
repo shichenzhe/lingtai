@@ -512,3 +512,32 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
   .lt-menu .lt-menu-group { width: 100%; }
   .lt-sider .lt-brand { padding: 12px 16px; }
 }
+
+/* ---------- M113/R7-I…K 呈现打磨 ---------- */
+/* R7-I③ 可排序表头：hover 提示可点、当前排序列主色 */
+.lt-table th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+.lt-table th.sortable:hover { color: var(--ant-primary); }
+/* R7-I④⑤ 空态 CTA：指引文案 + 命令示例块 */
+.lt-empty .cta { margin-top: 10px; font-size: 13px; color: var(--ant-text-3, inherit); max-width: 560px; }
+.lt-empty .cta pre {
+  margin: 8px 0 0; padding: 8px 10px; text-align: left; white-space: pre-wrap;
+  word-break: break-all; font-family: var(--mono, monospace); font-size: 12px;
+  background: var(--ant-bg-spotlight, var(--bg-inset)); border-radius: 6px;
+}
+/* R7-J 时序柱图：柱体主色（dark/light 语义变量自适应），hover 提亮 */
+.lt-daily { width: 100%; height: auto; display: block; }
+.lt-daily-bar { fill: var(--ant-primary, #4f46e5); }
+.lt-daily-bar:hover { fill: var(--ant-primary-hover, var(--accent-hover)); }
+/* R7-K 分段对话：用户右靠主色底、Agent 左靠中性底、前置段弱化 */
+.lt-chat { display: flex; flex-direction: column; gap: 10px; }
+.lt-seg { display: flex; flex-direction: column; max-width: 86%; }
+.lt-seg.user { align-self: flex-end; align-items: flex-end; }
+.lt-seg.agent, .lt-seg.plain { align-self: flex-start; align-items: flex-start; }
+.lt-seg .who { font-size: 12px; color: var(--ant-text-3, var(--fg-muted)); margin-bottom: 2px; }
+.lt-seg .bubble {
+  padding: 8px 12px; border-radius: 10px; white-space: pre-wrap; word-break: break-word;
+  font-size: 13px; line-height: 1.55; border: 1px solid var(--ant-border, var(--border));
+}
+.lt-seg.user .bubble { background: var(--ant-primary-bg, var(--bg-inset)); }
+.lt-seg.agent .bubble { background: var(--ant-bg-raised, var(--bg-raised)); }
+.lt-seg.plain .bubble { background: transparent; border-style: dashed; color: var(--ant-text-3, var(--fg-muted)); }

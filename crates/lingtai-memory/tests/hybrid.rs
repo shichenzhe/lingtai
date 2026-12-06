@@ -4503,6 +4503,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         view: Option<&lingtai_store::backend::ScopeView>,
         range: Option<&lingtai_store::backend::TimeRange>,
         exclude_expired: bool,
+        order: lingtai_store::backend::MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -4520,6 +4521,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
             view,
             range,
             exclude_expired,
+            order,
             limit,
             offset,
         )
@@ -5494,6 +5496,59 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     }
     async fn touch_accessed(&self, _ids: &[String]) -> anyhow::Result<()> {
         anyhow::bail!("touch boom (injected failure)")
+    }
+    // M113 契约扩口四原语（编译期强制补齐）——纯转发（本 mock 只注
+    // 入 touch/list 两类失败，新面零注入）。
+    #[allow(clippy::too_many_arguments)]
+    async fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&lingtai_store::backend::ScopeView>,
+        range: Option<&lingtai_store::backend::TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        lingtai_store::backend::StoreBackend::count_memories_ranged(
+            self.inner.as_ref(),
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            tags,
+            view,
+            range,
+            exclude_expired,
+            source,
+        )
+        .await
+    }
+    async fn distinct_scopes(
+        &self,
+        view: Option<&lingtai_store::backend::ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::distinct_scopes(self.inner.as_ref(), view, limit)
+            .await
+    }
+    async fn count_transcripts(
+        &self,
+        filter: &lingtai_store::backend::TranscriptFilter,
+    ) -> anyhow::Result<u64> {
+        lingtai_store::backend::StoreBackend::count_transcripts(self.inner.as_ref(), filter).await
+    }
+    async fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        lingtai_store::backend::StoreBackend::event_daily_counts(self.inner.as_ref(), kinds, days)
+            .await
     }
 }
 

@@ -11,9 +11,10 @@ use lingtai_types::model::{
 
 use crate::backend::{
     AclRow, AliasRow, Edge, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter,
-    NewEdge, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView,
-    SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
-    TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
+    MemoryOrder, NewEdge, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow,
+    ScopeView, SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord,
+    TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility,
+    WebhookRecord,
 };
 
 /// Clone = 共享同一后端 Arc 的廉价句柄（检索域 fire-and-forget 任务
@@ -212,6 +213,7 @@ impl MemoriesRef<'_> {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -226,10 +228,69 @@ impl MemoriesRef<'_> {
                 view,
                 range,
                 exclude_expired,
+                order,
                 limit,
                 offset,
             )
             .await
+    }
+
+    /// 行数计数（trait 面 [`StoreBackend::count_memories_ranged`]，M113/
+    /// R7-I② `X-Total-Count` 面）——纯转发，类型透传。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        self.inner
+            .count_memories_ranged(
+                type_,
+                status,
+                scope,
+                not_type,
+                not_scope,
+                tags,
+                view,
+                range,
+                exclude_expired,
+                source,
+            )
+            .await
+    }
+
+    /// 可见 scope facet（trait 面 [`StoreBackend::distinct_scopes`]，
+    /// M113/R7-I① 下拉源）——纯转发，类型透传。
+    pub async fn distinct_scopes(
+        &self,
+        view: Option<&ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.distinct_scopes(view, limit).await
+    }
+
+    /// transcripts 行数计数（trait 面 [`StoreBackend::count_transcripts`]，
+    /// M113/R7-I②）——纯转发，类型透传。
+    pub async fn count_transcripts(&self, filter: &TranscriptFilter) -> anyhow::Result<u64> {
+        self.inner.count_transcripts(filter).await
+    }
+
+    /// 事件按日计数（trait 面 [`StoreBackend::event_daily_counts`]，
+    /// M113/R7-J 时序图数据源）——纯转发，类型透传。
+    pub async fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        self.inner.event_daily_counts(kinds, days).await
     }
 
     pub async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {

@@ -254,6 +254,7 @@ async fn m48_visible_ids(
             Some(view),
             None,
             false,
+            lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -998,6 +999,7 @@ async fn search_not_type_exclusion_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1090,6 +1092,7 @@ async fn search_not_scope_star_segment_exclusion_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1170,6 +1173,7 @@ async fn search_positive_and_not_filters_combined_across_backends() {
                 None,
                 None,
                 false,
+                lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1282,7 +1286,18 @@ async fn search_not_filter_excluding_all_yields_empty_across_backends() {
         ] {
             let rows = b
                 .list_memories_ranged(
-                    None, None, None, not_types, not_scopes, None, None, None, false, 100, 0,
+                    None,
+                    None,
+                    None,
+                    not_types,
+                    not_scopes,
+                    None,
+                    None,
+                    None,
+                    false,
+                    lingtai_store::backend::MemoryOrder::ModifiedAtDesc,
+                    100,
+                    0,
                 )
                 .await
                 .unwrap();

@@ -6296,3 +6296,118 @@ async fn list_tags_multi_value_filter() {
         "分页窗口在过滤后行集上取"
     );
 }
+
+/// M113/R7-I②③ 列表分页元数据与排序键：X-Total-Count 恒回（窗口
+/// 元数据 = 过滤后行集大小，与页内行数解耦——limit 小于 total 时头
+/// 值不变）；`?order=` 白名单五序生效（confidence 阶梯序断言；缺省
+/// modified_at 零漂移）；非法值 400（与 type/status 同款严格式）。
+#[tokio::test]
+async fn list_memories_endpoint_order_and_total_count_header() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    // 置信度阶梯三行（REST add 缺省 confidence 走什么？显式带参定阶梯）
+    for (i, conf) in ["0.1", "0.9", "0.5"].into_iter().enumerate() {
+        let resp = post_json(
+            &app,
+            "/api/memories",
+            &format!(r#"{{"type":"episodic","body":"排序演示{i}","confidence":{conf}}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    // X-Total-Count 恒回 = 3；limit=1 窗口行数 1 但头值仍 3
+    let resp = get(&app, "/api/memories").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let total = resp
+        .headers()
+        .get("x-total-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    assert_eq!(total, Some(3), "X-Total-Count = 过滤后行集大小");
+    let resp = get(&app, "/api/memories?limit=1").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 1);
+    let resp = get(&app, "/api/memories?limit=1");
+    let resp = resp.await;
+    assert_eq!(
+        resp.headers()
+            .get("x-total-count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok()),
+        Some(3),
+        "头值与窗口行数解耦"
+    );
+
+    // order 白名单：confidence 降序首行 0.9、升序首行 0.1；缺省面可用
+    for (q, expect_first) in [("confidence", "0.9"), ("confidence_asc", "0.1")] {
+        let resp = get(&app, &format!("/api/memories?order={q}")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(
+            v.as_array().unwrap()[0]["confidence"]
+                .as_f64()
+                .unwrap()
+                .to_string(),
+            expect_first,
+            "order={q} 首行"
+        );
+    }
+    // created_at_asc / created_at / 缺省均 200（阶梯语料时序断言由
+    // store 双后端用例承担——serve 面只锁白名单通路与形状）
+    for q in ["created_at", "created_at_asc", "modified_at"] {
+        let resp = get(&app, &format!("/api/memories?order={q}")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(json_body(resp).await.as_array().unwrap().len(), 3);
+    }
+    // 非法值 400
+    let resp = get(&app, "/api/memories?order=bogus").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// M113/R7-I① scope 筛选 facet：从可见数据取 facet（超管/无鉴权
+/// 全可见面 = 库内全部去重 scope 字典序）；空库诚实空集。
+#[tokio::test]
+async fn scope_facets_endpoint_dedup_sorted() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    // 空库 → 空清单（下拉首帧形态）
+    let resp = get(&app, "/api/scope-facets").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        json_body(resp).await["scopes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // 三 scope 语料（同 scope 重复行验证去重）
+    for (body, scope) in [
+        ("facet 甲", "personal:hjx"),
+        ("facet 乙", "team:eng"),
+        ("facet 丙", "team:eng"),
+        ("facet 丁", "team:ops"),
+    ] {
+        let resp = post_json(
+            &app,
+            "/api/memories",
+            &format!(r#"{{"type":"episodic","body":"{body}","scope":"{scope}"}}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let resp = get(&app, "/api/scope-facets").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let scopes: Vec<String> = json_body(resp).await["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![
+            "personal:hjx".to_string(),
+            "team:eng".to_string(),
+            "team:ops".to_string()
+        ],
+        "去重 + 字典序"
+    );
+}

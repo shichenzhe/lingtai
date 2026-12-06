@@ -495,3 +495,87 @@ fn m112_command_palette_ui_markers() {
         assert!(i18n.contains(key), "i18n 缺 M112 键 {key:?}");
     }
 }
+
+#[test]
+fn m113_presentation_polish_ui_markers() {
+    // M113/R7-I…K 冒烟：呈现打磨八件在磁盘源码在场（内容面不锁细节）
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    for marker in ["relTime", "relAt"] {
+        assert!(common.contains(marker), "common.js 缺 M113 标记 {marker:?}");
+    }
+    let api_js = std::fs::read_to_string("static/js/api.js").expect("api.js readable");
+    assert!(api_js.contains("apiMeta"), "api.js 缺 M113 apiMeta");
+    let memories = std::fs::read_to_string("static/js/memories.js").expect("memories.js readable");
+    for marker in [
+        "api/scope-facets", // R7-I① scope 下拉单源
+        "x-total-count",    // R7-I② 共 N 条
+        "cycleSort",        // R7-I③ 表头排序循环
+        "relAt",            // R7-I④ 相对时间
+        "mem.empty.cta",    // R7-I⑤ 空态 CTA
+    ] {
+        assert!(
+            memories.contains(marker),
+            "memories.js 缺 M113 标记 {marker:?}"
+        );
+    }
+    let transcripts =
+        std::fs::read_to_string("static/js/transcripts.js").expect("transcripts.js readable");
+    for marker in ["x-total-count", "relAt"] {
+        assert!(
+            transcripts.contains(marker),
+            "transcripts.js 缺 M113 标记 {marker:?}"
+        );
+    }
+    let search = std::fs::read_to_string("static/js/search.js").expect("search.js readable");
+    assert!(
+        search.contains("search.rewrite.hint"),
+        "search.js 缺 R7-I⑤ 改写建议"
+    );
+    let stats = std::fs::read_to_string("static/js/stats.js").expect("stats.js readable");
+    for marker in ["dailyChart", "lt-daily-bar", "stat.daily.title"] {
+        assert!(
+            stats.contains(marker),
+            "stats.js 缺 R7-J 柱图标记 {marker:?}"
+        );
+    }
+    let tr_detail = std::fs::read_to_string("static/js/transcript-detail.js")
+        .expect("transcript-detail.js readable");
+    for marker in [
+        "parseSegments", // R7-K 分段解析
+        "lt-seg",        // 分段气泡类
+        "tr.view.raw",   // 原文兜底 toggle
+        "tr.view.chat",  // 对话视图切回
+    ] {
+        assert!(
+            tr_detail.contains(marker),
+            "transcript-detail.js 缺 R7-K 标记 {marker:?}"
+        );
+    }
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    for marker in [
+        "th.sortable",     // 排序表头
+        ".lt-empty .cta",  // 空态 CTA
+        ".lt-daily-bar",   // 柱图柱体
+        ".lt-seg .bubble", // 分段气泡
+    ] {
+        assert!(css.contains(marker), "app.css 缺 M113 样式 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "common.rel.now", // R7-I④ 相对时间四键
+        "common.rel.min",
+        "common.rel.hour",
+        "common.rel.day",
+        "mem.total", // R7-I② 两页共 N 条
+        "tr.total",
+        "mem.h.created",       // 排序新增列
+        "search.rewrite.hint", // R7-I⑤
+        "stat.daily.added",    // R7-J 三组键
+        "stat.daily.approved",
+        "stat.daily.opened",
+        "tr.seg.user", // R7-K 角色与视图键
+        "tr.seg.agent",
+    ] {
+        assert!(i18n.contains(key), "i18n 缺 M113 键 {key:?}");
+    }
+}

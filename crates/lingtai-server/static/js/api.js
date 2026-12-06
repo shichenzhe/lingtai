@@ -38,3 +38,27 @@ export function showErr(el, e) {
 export function hideErr(el) {
   el.style.display = "none";
 }
+
+/* 响应头伴取（M113/R7-I② X-Total-Count「共 N 条」）：body + headers
+   一起回（api() 只回 body——401/非 2XX 分流语义同源不复制） */
+export async function apiMeta(path, opts = {}) {
+  const resp = await fetch(path, {
+    credentials: "same-origin",
+    headers: opts.body ? { "content-type": "application/json" } : {},
+    ...opts,
+  });
+  if (resp.status === 401) {
+    location.href = "/login";
+    throw new Error(t("api.unauth"));
+  }
+  if (!resp.ok) {
+    let detail = "";
+    try {
+      const j = await resp.json();
+      detail = j.error || JSON.stringify(j);
+    } catch { /* 非 JSON 错误体 */ }
+    throw new Error(`HTTP ${resp.status} ${detail}`);
+  }
+  const data = resp.status === 204 ? null : await resp.json();
+  return { data, headers: resp.headers };
+}

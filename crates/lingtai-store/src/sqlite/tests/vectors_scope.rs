@@ -172,6 +172,7 @@ fn list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             Some(&view),
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -210,6 +211,7 @@ fn list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             Some(&alice),
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -449,6 +451,7 @@ fn list_scope_prefix_and_visible_combination() {
             Some(&view),
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -468,6 +471,7 @@ fn list_scope_prefix_and_visible_combination() {
             Some(&view),
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -572,6 +576,7 @@ fn list_time_range_closed_boundaries_pagination_and_tz_equivalence() {
             None,
             Some(r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             limit,
             offset,
         )
@@ -623,7 +628,18 @@ fn list_time_range_closed_boundaries_pagination_and_tz_equivalence() {
     // None 区间 = 原语义零漂移（全量 5 条）
     let got = s
         .list_memories_ranged(
-            None, None, None, None, None, None, None, None, false, 100, 0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            MemoryOrder::ModifiedAtDesc,
+            100,
+            0,
         )
         .unwrap();
     assert_eq!(got.len(), 5);
@@ -661,6 +677,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -679,6 +696,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -697,6 +715,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -716,6 +735,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             Some(&view),
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )
@@ -766,7 +786,18 @@ fn list_not_filter_type_scope_and_combination() {
                 not_types: Option<&[MemoryType]>,
                 not_scopes: Option<&[String]>| {
         s.list_memories_ranged(
-            types, None, scopes, not_types, not_scopes, None, None, None, false, 100, 0,
+            types,
+            None,
+            scopes,
+            not_types,
+            not_scopes,
+            None,
+            None,
+            None,
+            false,
+            MemoryOrder::ModifiedAtDesc,
+            100,
+            0,
         )
         .unwrap()
     };
@@ -835,6 +866,7 @@ fn list_not_filter_type_scope_and_combination() {
             None,
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             100,
             0,
         )

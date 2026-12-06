@@ -90,16 +90,17 @@ pub trait StoreBackend: Send + Sync {
     /// `DateTime<Utc>` 原生时刻比较），分页窗口在全部谓词过滤后的行集上
     /// 取（分页精确）。`view`/`range` 为 None 时对应谓词不参与——两参均
     /// None 时与 [`Self::list_memories`] 同语义（零漂移）。
-    /// 13 参（含 self）为既有过滤栈 + NOT 排除（`not_type`/
+    /// 14 参（含 self）为既有过滤栈 + NOT 排除（`not_type`/
     /// `not_scope` 同栈 AND 组合下推，语义见 [`Self::list_memories`] 注记）
     /// + `tags` 多值过滤（列表内 OR 行 `tags` 数组任一命中，精确等值；
     /// 经双方言 IR `json` 遍历 + IN 下推进 SQL WHERE——M99 REST
-    /// `tags=` 面）+ view + range + TTL 全参数化的诚实形态，聚参 struct
-    /// 反而模糊调用点
+    /// `tags=` 面）+ view + range + TTL 全参数化 + 排序键（M113/R7-I③
+    /// `?order=` 面——[`MemoryOrder`] 白名单闭集，SQL 片段硬编码）的
+    /// 诚实形态，聚参 struct 反而模糊调用点
     /// （allow 有意）。exclude_expired：true = 滤
     /// `expires_at` 过期行（SQL 下推，分页窗口在过滤后行集上取）；缺省
-    /// 调用面（dream/watch/gen 全量拉取）传 false 零漂移——仅 REST 列表/
-    /// 检索端点经查询参数显式开启。
+    /// 调用面（dream/watch/gen 全量拉取）传 `MemoryOrder::ModifiedAtDesc`
+    /// 零漂移——仅 REST 列表端点经查询参数显式传其他序。
     #[allow(clippy::too_many_arguments)]
     async fn list_memories_ranged(
         &self,
@@ -112,9 +113,42 @@ pub trait StoreBackend: Send + Sync {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>>;
+
+    /// 同 [`Self::list_memories_ranged`] 过滤栈的行数计数（M113/R7-I②
+    /// REST 列表 `X-Total-Count` 面）：同 WHERE 下推（双方言 IR 单源），
+    /// `SELECT COUNT(*)`——分页窗口元数据（业界分页 total 标准）。
+    /// 无 limit/offset/order 参数（计数与排序/窗口正交）。`source` 前缀
+    /// 谓词与 [`Self::list_memories_by_source`] 同栈（source 窄路径 total
+    /// 复用本方法，免增第五契约方法）。
+    #[allow(clippy::too_many_arguments)]
+    async fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64>;
+
+    /// 用户可见 scope 的去重清单（M113/R7-I① REST 列表 scope 筛选
+    /// facet 面——业界 filter dropdown 从可见数据取 facet）：同
+    /// [`Self::list_memories_ranged`] 的 view 行级可见谓词下推，
+    /// `SELECT DISTINCT scope` 按字典序升序截 `limit` 行（防病态
+    /// 多 scope 面撑爆下拉）。`view` 为 None = 全可见（超管/无鉴权）。
+    async fn distinct_scopes(
+        &self,
+        view: Option<&ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>>;
 
     /// 版本链（version_no, actor, reason, at），按 version_no 升序；
     /// 该记忆尚无快照时返回空（不报 NotFound）。
@@ -534,6 +568,22 @@ pub trait StoreBackend: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<TranscriptSummary>>;
+
+    /// 同 [`Self::list_transcripts`] 过滤栈的行数计数（M113/R7-I②
+    /// transcripts 列表 `X-Total-Count` 面）：同 WHERE 下推，无窗口参数。
+    async fn count_transcripts(&self, filter: &TranscriptFilter) -> anyhow::Result<u64>;
+
+    /// 事件按日计数序列（M113/R7-J `/api/stats` 时序图数据源）：`kinds`
+    /// 中各 kind 在近 `days` 天窗口内的 `(kind, day, count)` 行集——
+    /// `day` = UTC 日期 `YYYY-MM-DD`（sqlite `substr(at,1,10)` TEXT 字典序 /
+    /// PG `to_char(at,'YYYY-MM-DD')` TIMESTAMPTZ 原生格式化，双方言各取
+    /// 原生写法）；只含窗口内有事件的 (kind, day)（零日补齐由调用方
+    /// Rust 侧完成），行序 `(kind, day)` 字典序升序。
+    async fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>>;
 
     /// 读 `gen_cache` 行（v7 表）：按 `cache_key` 精确读；缺行 =
     /// `None`（缓存未命中）。行是纯缓存（表缺失/行丢失由调用方重算兜底）。

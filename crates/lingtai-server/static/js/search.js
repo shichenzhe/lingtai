@@ -109,7 +109,9 @@ function render() {
       <circle cx="27" cy="21" r="13"/><path d="M37 31 50 44"/></svg>
       ${t("search.empty.hint")}</div>`;
   } else if (!state.hits.length) {
-    results = `<div class="lt-empty">${t("search.empty.nohit")}</div>`;
+    // R7-I⑤ 无结果改写建议：给出可操作的检索改写方向（而非裸「无命中」）
+    results = `<div class="lt-empty">${t("search.empty.nohit")}
+      <div class="cta">${t("search.rewrite.hint")}</div></div>`;
   } else {
     results = `
 <div class="lt-card"><div class="lt-card-head"><span>${t("search.hit.count", { n: esc(state.hits.length) })}</span></div>

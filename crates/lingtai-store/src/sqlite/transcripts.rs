@@ -278,43 +278,7 @@ impl SqliteStore {
              FROM transcripts WHERE 1=1",
         );
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        fn eq(
-            sql: &mut String,
-            args: &mut Vec<Box<dyn rusqlite::ToSql>>,
-            col: &str,
-            v: &Option<String>,
-        ) {
-            if let Some(v) = v {
-                sql.push_str(" AND ");
-                sql.push_str(col);
-                sql.push_str(" = ?");
-                args.push(Box::new(v.clone()));
-            }
-        }
-        eq(&mut sql, &mut args, "owner", &f.owner);
-        eq(&mut sql, &mut args, "machine", &f.machine);
-        eq(&mut sql, &mut args, "session_id", &f.session_id);
-        eq(&mut sql, &mut args, "project", &f.project);
-        // tombstone 行默认缺席（列表是会话浏览面，purged
-        // 行无信息量）；`include_purged` 显式开启才可见（治理巡检面）。
-        if !f.include_purged {
-            sql.push_str(" AND purged_at IS NULL");
-        }
-        // 空串 query 视同缺省（不参与过滤）
-        if let Some(q) = f.query.as_deref().filter(|q| !q.is_empty()) {
-            sql.push_str(" AND content LIKE ? ESCAPE '\\'");
-            args.push(Box::new(format!("%{}%", escape_like(q))));
-        }
-        if let Some(r) = &f.range {
-            if let Some(s) = &r.since {
-                sql.push_str(" AND at >= ?");
-                args.push(Box::new(s.clone()));
-            }
-            if let Some(u) = &r.until {
-                sql.push_str(" AND at <= ?");
-                args.push(Box::new(u.clone()));
-            }
-        }
+        transcripts_where(&mut sql, &mut args, f);
         sql.push_str(" ORDER BY at DESC, id ASC LIMIT ? OFFSET ?");
         args.push(Box::new(limit));
         args.push(Box::new(offset));
@@ -339,6 +303,69 @@ impl SqliteStore {
             },
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 同过滤栈行数计数（trait 面 [`StoreBackend::count_transcripts`]，
+    /// M113/R7-I②）：WHERE 构造单源 [`transcripts_where`]（与列表完全
+    /// 同栈），`SELECT COUNT(*)`。
+    pub(crate) fn count_transcripts(&self, f: &TranscriptFilter) -> anyhow::Result<u64> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut sql = String::from("SELECT COUNT(*) FROM transcripts WHERE 1=1");
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        transcripts_where(&mut sql, &mut args, f);
+        let n: i64 = conn.query_row(
+            &sql,
+            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+}
+
+/// transcripts 过滤栈 WHERE 构造（列表/计数两消费面单源）：在场谓词
+/// 才进场（占位与绑定序严格同构）；tombstone 缺席 + 空串 query 视同
+/// 缺省 + 时间界 TEXT 字典序（语义记档见 trait 文档）。
+fn transcripts_where(
+    sql: &mut String,
+    args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    f: &TranscriptFilter,
+) {
+    fn eq(
+        sql: &mut String,
+        args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+        col: &str,
+        v: &Option<String>,
+    ) {
+        if let Some(v) = v {
+            sql.push_str(" AND ");
+            sql.push_str(col);
+            sql.push_str(" = ?");
+            args.push(Box::new(v.clone()));
+        }
+    }
+    eq(sql, args, "owner", &f.owner);
+    eq(sql, args, "machine", &f.machine);
+    eq(sql, args, "session_id", &f.session_id);
+    eq(sql, args, "project", &f.project);
+    // tombstone 行默认缺席（列表是会话浏览面，purged
+    // 行无信息量）；`include_purged` 显式开启才可见（治理巡检面）。
+    if !f.include_purged {
+        sql.push_str(" AND purged_at IS NULL");
+    }
+    // 空串 query 视同缺省（不参与过滤）
+    if let Some(q) = f.query.as_deref().filter(|q| !q.is_empty()) {
+        sql.push_str(" AND content LIKE ? ESCAPE '\\'");
+        args.push(Box::new(format!("%{}%", escape_like(q))));
+    }
+    if let Some(r) = &f.range {
+        if let Some(s) = &r.since {
+            sql.push_str(" AND at >= ?");
+            args.push(Box::new(s.clone()));
+        }
+        if let Some(u) = &r.until {
+            sql.push_str(" AND at <= ?");
+            args.push(Box::new(u.clone()));
+        }
     }
 }
 

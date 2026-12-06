@@ -421,6 +421,15 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     },
                     "transcripts": v.counts.transcripts,
                     "vectors": v.counts.vectors,
+                    // （M113/R7-J）additive 三组时序段：30 天零日补齐
+                    // （approved = memories.approved + conflicts.resolved
+                    // 合并——人工审核裁决审计面一列承载）
+                    "daily": {
+                        "days": v.daily.days,
+                        "added": v.daily.added,
+                        "approved": v.daily.approved,
+                        "opened": v.daily.opened,
+                    },
                     "dream": dream,
                     "events_tail": tail,
                     "auto_review": auto_review,

@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-import { $, api, esc, init, message, confirmAction, busy, modalForm } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, relAt } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -174,7 +174,7 @@ function render() {
       <div class="kv"><span class="k">${t("mem.k.id")}</span><span class="v"><code>${esc(m.id)}</code></span></div>
       <div class="kv"><span class="k">${t("mem.k.scope")}</span><span class="v"><code>${esc(m.scope)}</code></span></div>
       <div class="kv"><span class="k">${t("mem.k.conf")}</span><span class="v">${(m.confidence ?? 0).toFixed(2)}</span></div>
-      <div class="kv"><span class="k">${t("mem.k.created")}</span><span class="v">${esc(fmtAt(m.modified_at))}</span></div>
+      <div class="kv"><span class="k">${t("mem.k.created")}</span><span class="v">${relAt(m.modified_at)}</span></div>
       ${m.expires_at ? `<div class="kv"><span class="k">TTL</span><span class="v">${esc(fmtAt(m.expires_at))}</span></div>` : ""}
       ${(m.tags ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.tags")}</span><span class="v">${(m.tags ?? []).map((tg) => `<span class="lt-tag default no-dot">${esc(tg)}</span>`).join(" ")}</span></div>` : ""}
       ${(m.sources ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.sources")}</span><span class="v">${(m.sources ?? []).map((s) => sourceLink(s, m.scope)).join(" ")}</span></div>` : ""}

@@ -1,10 +1,10 @@
-// 会话详情页（独立路由 /app/transcripts/detail?id=）：全文 + 元信息 + 提炼产出
+// 会话详情页（独立路由 /app/transcripts/detail?id=）：全文/分段对话 + 元信息 + 提炼产出
 // 数据面：GET /api/transcripts/{id}；GET /api/memories?source=lt:t:<machine>:<session>:
-import { $, api, esc, init } from "./common.js";
+import { $, api, esc, init, relAt } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
-const state = { d: null, rels: null, loading: true };
+const state = { d: null, rels: null, loading: true, chat: true };
 
 const app = init({
   active: "/app/transcripts", area: t("common.area.default"), crumb: t("tr.detail"),
@@ -13,6 +13,29 @@ const app = init({
 });
 const { guard } = app;
 const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
+
+/* R7-K transcript 分段对话：ingest 前缀形态 = 每行首 [U]（用户）/
+   [A]（Agent），行分组切段；角色段前的零前缀行归前置段（role null
+   ——内容零丢失）；无任何角色段 → null（保持全文展示，无报错）。
+   前缀标记本身由气泡角色标签承载，正文零丢失。 */
+function parseSegments(content) {
+  const segs = [];
+  let cur = null;
+  for (const line of content.split("\n")) {
+    const m = line.match(/^\s*\[(U|A)\]\s?/);
+    if (m) {
+      cur = { role: m[1] === "U" ? "user" : "agent", text: line.slice(m[0].length) };
+      segs.push(cur);
+    } else if (cur) {
+      cur.text += "\n" + line; // 角色段延续行（含空行——逐行归段零丢失）
+    } else if (segs.length) {
+      segs[segs.length - 1].text += "\n" + line; // 前置段延续
+    } else {
+      segs.push({ role: null, text: line }); // 头部零前缀首段
+    }
+  }
+  return segs.some((s) => s.role !== null) ? segs : null;
+}
 
 const TYPE_TAG = {
   episodic: `<span class="lt-tag blue">${t("mem.type.episodic")}</span>`,
@@ -67,6 +90,25 @@ function render() {
   if (!d) { $("page-body").innerHTML = `<div class="lt-empty">${t("tr.notfound")}</div>`; return; }
   const content = d.content ?? "";
   const rels = state.rels;
+  // R7-K：分段对话视图（解析出角色段才可用；toggle 在两形态间往返，
+  // 原文形态按钮「分段对话」切回——任何形态下全文可查且可返回）
+  const segs = parseSegments(content);
+  const chatable = segs != null && state.chat;
+  const contentHtml = chatable
+    ? segs.map((s) => {
+        if (s.role === "user") return `<div class="lt-seg user"><div class="who">${t("tr.seg.user")}</div><div class="bubble">${esc(s.text)}</div></div>`;
+        if (s.role === "agent") return `<div class="lt-seg agent"><div class="who">${t("tr.seg.agent")}</div><div class="bubble">${esc(s.text)}</div></div>`;
+        return `<div class="lt-seg plain"><div class="bubble">${esc(s.text)}</div></div>`;
+      }).join("")
+    : `<pre class="lt-pre">${esc(content)}</pre>`;
+  const toggleLabel = chatable ? t("tr.view.raw") : t("tr.view.chat");
+  const contentKv = segs != null
+    ? `<div class="kv"><span class="k">${t("tr.k.content")}</span>
+        <div style="flex:1;min-width:0">
+          <button class="lt-btn sm" id="btn-view-toggle" style="margin-bottom:8px">${toggleLabel}</button>
+          ${contentHtml}
+        </div></div>`
+    : `<div class="kv"><span class="k">${t("tr.k.content")}</span><pre class="lt-pre">${esc(content)}</pre></div>`;
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${esc(content.trim().slice(0, 48)) || t("tr.emptycell")}</span>
@@ -80,9 +122,9 @@ function render() {
       <div class="kv"><span class="k">${t("tr.k.machineagent")}</span><span class="v">${esc(d.machine ?? "—")} · ${esc(d.agent ?? "—")}</span></div>
       <div class="kv"><span class="k">${t("tr.k.session")}</span><span class="v"><code>${esc(d.session_id ?? "—")}</code></span></div>
       ${d.project ? `<div class="kv"><span class="k">${t("tr.k.project")}</span><span class="v"><code>${esc(d.project)}</code></span></div>` : ""}
-      <div class="kv"><span class="k">${t("tr.k.at")}</span><span class="v">${esc(fmtAt(d.at))}${d.purged_at ? ` · ${t("tr.purgedat", { at: esc(fmtAt(d.purged_at)) })}` : ""}</span></div>
+      <div class="kv"><span class="k">${t("tr.k.at")}</span><span class="v">${relAt(d.at)}${d.purged_at ? ` · ${t("tr.purgedat", { at: esc(fmtAt(d.purged_at)) })}` : ""}</span></div>
       <div class="kv"><span class="k">${t("tr.k.meta")}</span><span class="v">${t("tr.chars", { n: content.length })}${d.truncated ? ` · ${t("tr.truncated")}` : ""}</span></div>
-      <div class="kv"><span class="k">${t("tr.k.content")}</span><pre class="lt-pre">${esc(content)}</pre></div>
+      ${contentKv}
     </div>
   </div>
 </div>
@@ -96,13 +138,17 @@ function render() {
           <td><a href="/app/memories/detail?id=${encodeURIComponent(m.id)}">${esc(m.title?.trim()) || esc(m.body.slice(0, 40)) || t("mem.untitled")}</a></td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
           <td>${STATUS_TAG[m.status] ?? esc(m.status)}</td>
-          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(m.modified_at))}</td>
+          <td class="text-body-3" style="white-space:nowrap">${relAt(m.modified_at)}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : rels ? `<div class="lt-empty">${t("tr.rel.empty")}</div>` : `<div class="lt-empty">${t("tr.rel.loading")}</div>`}
   </div>
 </div>`;
   $("btn-back").onclick = () => { location.href = "/app/transcripts"; };
+  const tog = $("btn-view-toggle");
+  if (tog) tog.onclick = () => {
+    state.chat = !state.chat;
+    render();
+  };
 }
-
 reload();
