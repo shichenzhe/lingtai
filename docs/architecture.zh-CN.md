@@ -1344,6 +1344,21 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - UI html_escape 全覆盖；SQL 全程参数化绑定（含时间过滤边界归一串）。
 - transcripts 原文未脱敏，租户隔离（owner 门 + 交接单窄放行不变式 owner==from_user）是其安全边界。
 
+### 9.4 可观测性（`/metrics`）
+
+M98：serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，门 = `[server] metrics_enabled`（缺省 true；`false` 不装全局 recorder、路由不挂载，404 形态）。实现是 `metrics` + `metrics-exporter-prometheus` crate 对（2026-12-06 用户裁定——Rust pull 导出标准路；OTel 是 traces/logs 方向且不被挡：暴露面仍是本栈抓取的 Prometheus wire）。push-gateway future 恒不启动——recorder 经 `build_recorder()` 安装并自管 upkeep 任务，进程不多绑端口（无 9299 exporter，无测试矩阵多进程冲突）。
+
+指标族（全部进程生命周期 counter/histogram；重启 reset 由抓取端 `rate()` 处理）：
+
+- `lingtai_http_requests_total`（`method`/`route`/`status`）+ `lingtai_http_request_duration_seconds`（`route`）——最外层中间件全量观测（含 401/404）；`route` 标签恒为**路由模板**（`/api/memories/{id}`），具体 id 值不入标签（基数守卫；未匹配/fallback 读 `unmatched`）；
+- `lingtai_dream_llm_tokens_total`（`pass`/`direction`）——逐 pass 的 prompt/completion token 计量，记录点 = `complete_metered` 调用点（全部 dream pass + `cross_check` + `l0` + `query_rewrite`）；
+- `lingtai_dream_pass_duration_seconds`（`pass`）——dream 调度循环的逐 pass 耗时；
+- `lingtai_search_duration_seconds`——混合检索内芯路径；
+- `lingtai_scheduler_ticks_total`（`scheduler`）——共享 tick 循环骨架（`spawn_tick_loop`）计各调度器醒次；
+- `lingtai_webhook_deliveries_total`（`result`）——投递去向 `ok`/`retry`/`skip`/`disable`。
+
+`/api/stats` 的结构化（无维度）总账来自 `LlmMeter`——进程内 AtomicU64 账本，唯一写点 `complete_with_usage`；宏面（带维度，`/metrics`）与快照面（无维度，`llm_usage` 段带 `approximate`/`reset` 声明）互补，都不落 events/DB。
+
 ## 10. 已知边界与远期路线
 
 **已知边界**（均有测试或文档锁定，改动需过对应门槛）：

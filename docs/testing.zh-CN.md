@@ -48,7 +48,7 @@ lingtai eval
 
 lingtai 格式零漂移：auto 命中或显式 `lingtai` 都走原 `parse_dataset_file` 全套校验。LongMemEval 的 `answer` 字段透传，作 QA judge 链的参考答案锚；答案为数字时经 `de_answer_string` 归一为字符串（与 LoCoMo 路径共用）。无 answer 的题如实计入、不跳过——gold 缺失才是跳过原因。
 
-本面报告 additive 键：`dataset.format`（"lingtai"/"locomo"/"longmemeval"）、`qa_judge.judge_form`（恒 `"strict_0_1"`）、`qa_judge.token_usage`（answerer 逐题累计 prompt/completion——judge 判分不计量）。
+本面报告 additive 键：`dataset.format`（"lingtai"/"locomo"/"longmemeval"）、`qa_judge.judge_form`（缺省 `"strict_0_1"`；宽松臂读 `"lenient_num_0_5"`——§1.3）、`qa_judge.token_usage`（answerer 逐题累计 prompt/completion——judge 判分不计量）。每份报告还带 additive `latency` 块（M98）：`search_p50_ms`/`search_p95_ms`/`search_p99_ms` + `total_p50_ms` + `samples`（400 skip 查询不计样本；零样本答 null）——D1 同口径延迟面，自此每轮自动带出（M98 前的历史跑次无 latency 数据）。latency 是宿主实时噪声：同 seed 可复现自检在字节对比前剥离 `latency` 键（R-M98-2）。
 
 **获取指引**——数据集不内置不下载：缺省路径零网络、全本地、确定性。使用前自查许可证：
 
@@ -72,7 +72,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 
 1. 检索 top-5 命中作上下文。
 2. chat 端点生成简答。
-3. judge 严格 0/1 判分。
+3. judge 判分（缺省严格 0/1；`--judge-form lenient` = 数值 ≥0.5 计对——细化旗标见下）。
 
 语义：
 
@@ -85,6 +85,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 
 细化旗标（均仅 `--qa-judge` 开时生效，缺省关 = 零漂移）：
 
+- `--judge-form strict|lenient`（M98，缺省 `strict` = 零漂移）——**可比口径臂**：`strict` 保持二元 0/1 judge（自家回归护栏，刻意比公开数字苛刻）；`lenient` 把 judge 输出中数值 ≥ 0.5 判对（抽首个数值 token、去尾标点）——Mem0/Zep 公开 leaderboard 口径，宽松臂读数可直接对照其公开数字，严格臂读数不可比（README「not directly comparable」声明）。判分失败语义不变：无数值 → 0 + `judge_parse_fail`。报告 `qa_judge.judge_form` 键标明臂形态（`"strict_0_1"` / `"lenient_num_0_5"`）——跨形态不可比。
 - `--qa-context-date`——生成上下文日期前缀。日期源 = 命中 sources 首个 `lt:t:` 指针回溯 transcript 时间戳；无指针不猜日期。
 - `--qa-bootstrap-context`——QA 上下文分层前置：主检索后追加 type=user/semantic 两路 top-3，模拟会话启动分层读取；检索打分不受影响。
 - `--qa-per-query`——报告加 per_query 数组（需与 --qa-judge 同给）。
@@ -287,6 +288,18 @@ round3 backlog C1 提议检索面「查询条件化互补性选择」（PaiMem�
 - **读数结构注记**：pipeline 臂下 R@k/MRR 量的是 transcript 通道（R-M91-11 打分换轨），MMR 不触及——四臂检索层逐位恒等是该语义而非 MMR 未生效；QA 面（主路 top-5 进上下文窗）是本实验唯一 MMR 敏感面，每臂都动了。
 - **结构稀释对一切选择面方法成立**：QA 上下文以 transcript 段为主（约每查询 17 段）+ 主路贡献 top-5；主路选择面的排序改动被双路形态稀释。PaiMem 的 +5.73pp 是单路系统上的 Evidence Recall@100 读数——灵台 r@20 0.9638（段 gold）已近覆盖饱和，真实短板在窄窗消费面（M91：宽窗 +3.8pp），不在检索层覆盖。
 - **第二步不执行（按协议）**：约定分流规则「MMR 负 → 残差形态（MemPursuit NNLS 查询重构建选择）记档不值得实现、条目收口」。MemPursuit 已核实为纯数值 NNLS 方法（零 LLM 调用——实现成本本不大），与 MMR 同插槽同信号源；被证伪的前提（该插槽的多样性有益）与双路稀释对残差法同样成立。并入排序信号家族战绩：召回窗扩负 ×2、图路第三路负、M91 四机制全负、starwingMem 弃用 rerank 覆盖（检索层 +1.6、端到端持平）外部互证。
+
+#### 延迟与成本同口径（M98 D1——可比运营表）
+
+M98 把延迟键接进每份 eval 报告（`latency.search_p50_ms` / `search_p95_ms` / `search_p99_ms` / `total_p50_ms`，§1.2），LLM token 计量接进 `/metrics` + `/api/stats llm_usage`——round3 D1 诉求（「p50/p95 + 每千次检索 token 成本，同口径，一张表」）的缺失两半补齐。竞品参照点（其公开自报口径，非本文实测）：Supermemory 声称端到端检索 **~187 ms**；Mem0 声称对裸检索 **+1 ms** 开销。
+
+下表自此累积真实读数（每行 = 一轮 eval 自动带出的延迟键，宿主本机口径——localhost serve 无网络跳；**不可比**公网路径的 S 级延迟——187 ms 量级含网络与多租户排队）：
+
+| 跑次（语料 / 后端） | search P50 / P95（ms） | total P50（ms） | 备注 |
+|---|---|---|---|
+| *（待下一轮公开基准重跑回填——M98 键自动带出；M98 前存档跑次无 latency 数据）* | — | — | — |
+
+每千次检索 token 成本从 `/api/stats llm_usage` 跑次前后差值读（calls × prompt/completion tokens ÷ 1k；rerank 关时 query-rewrite 是唯一逐检索 LLM 调用；rerank token 走同一计量——rerank 开时加上 rerank 调用用量）。strict-vs-lenient judge 拆分（§1.3）是同口径故事的 QA 数字可比半边：严格读数是回归护栏，宽松臂读数（`--judge-form lenient`）才是公开可比的。
 
 ### 2.2 可比性与天花板警示
 
