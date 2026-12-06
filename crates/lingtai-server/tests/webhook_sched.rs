@@ -263,6 +263,82 @@ async fn delivers_matching_events_with_hmac_and_advances_cursor() {
     assert!(env["at"].as_str().is_some());
 }
 
+/// M100 搭车：`entities.*` 通配订阅吃两 alias 事件、不吃记忆流 kind——
+/// `entities.alias_*` 不进 /api/events 白名单，webhook 是其唯一订阅通道。
+#[tokio::test]
+async fn delivers_entities_alias_kinds_via_wildcard() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = test_state(dir.path());
+    let lt = st.lt.clone();
+    let server = MockServer::start().await;
+
+    // 历史锚点（记忆流 kind——订阅不吃的形态）
+    let _pre = lt
+        .store
+        .append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "u0".into(),
+            payload: serde_json::json!({"pre": true}),
+        })
+        .await
+        .unwrap();
+    let w = lt
+        .store
+        .create_webhook(&server.uri(), SECRET, &["entities.*".into()])
+        .await
+        .unwrap();
+
+    let e1 = lt
+        .store
+        .append_event(&NewEvent {
+            kind: "entities.alias_linked".into(),
+            actor: "human:alice".into(),
+            payload: serde_json::json!({
+                "entity_id": "01ENTITY", "alias": "postgres", "source": "human:alice"
+            }),
+        })
+        .await
+        .unwrap();
+    let e2 = lt
+        .store
+        .append_event(&NewEvent {
+            kind: "entities.alias_unlinked".into(),
+            actor: "human:alice".into(),
+            payload: serde_json::json!({
+                "entity_id": "01ENTITY", "canonical_id": "01ENTITY",
+                "alias": "postgres", "scope": "personal:default"
+            }),
+        })
+        .await
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let h = spawn_with_client(st, &cfg(3), Some(no_proxy_client()));
+    wait_for_cursor(&lt, &w.id, &e2, "游标推进至批末").await;
+    h.abort();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "恰两投（记忆流 kind 零投）");
+    let kinds: Vec<&str> = requests
+        .iter()
+        .map(|r| std::str::from_utf8(r.headers.get("x-lingtai-event").unwrap().as_bytes()).unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["entities.alias_linked", "entities.alias_unlinked"]
+    );
+    let env: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(env["id"], e1.as_str());
+    assert_eq!(env["kind"], "entities.alias_linked");
+    assert_eq!(env["payload"]["alias"], "postgres");
+    assert!(env["at"].as_str().is_some());
+}
+
 /// async 游标轮询。
 async fn wait_for_cursor(lt: &Arc<Lingtai>, id: &str, target: &str, what: &str) {
     for _ in 0..40 {

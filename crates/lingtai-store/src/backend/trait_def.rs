@@ -1112,27 +1112,29 @@ pub trait StoreBackend: Send + Sync {
         hops: u32,
     ) -> anyhow::Result<Vec<Relation>>;
 
-    // ---- entity_aliases v18 三法（写入/单点解析/清单） ----
+    // ---- entity_aliases v18 四法（写入/单点解析/清单/拆链） ----
 
-    /// 实体别名链接：`alias` 经
+    /// 别名链接：`alias` 经
     /// [`normalize_entity_name`] 归一后落库（存储即归一形态——与 canonical
     /// 名同口径，写入与查询两侧共用判定源防漂移）；`source` 为写者标记
-    /// （provenance 惯例，v1 唯一写者 dream.entity）。四步**单事务**
+    ///（provenance 惯例：`dream.entity` 自动链 / `human:*` 人工链——
+    /// M100 管理面 provenance 读靠它区分）。四步**单事务**
     ///（sqlite conn 锁天然覆盖 / PG 事务块——校验不过零写入）：
     /// ① canonical 存在性（同 scope——跨 scope 实体不可作别名目标）；
     /// ② alias 归一后不撞该 scope 任何 canonical 名（**别名与 canonical 名
     /// 不相交**——别名指到两个实体的歧义消不掉；含自身目标名，自指同拒）；
-    /// ③ 幂等：同 `(scope, alias)` 已链**同目标** → no-op（不报错不重复
-    /// 行），已链**异目标** → Invalid；④ INSERT（小写 ULID id +
-    /// `now` 时间戳）。`UNIQUE(scope, alias)` 为库级兜底（跨 scope 同名
-    /// 别名是不同行）。入参校验 [`ensure_alias_input`]（四参非空白）。
+    /// ③ 幂等：同 `(scope, alias)` 已链**同目标** → no-op 返回 `false`
+    ///（不报错不重复行——调用方按返回值决定审计事件是否落，no-op 不落），
+    /// 已链**异目标** → Invalid；④ INSERT 返回 `true`。`UNIQUE(scope,
+    /// alias)` 为库级兜底（跨 scope 同名别名是不同行）。入参校验
+    /// [`ensure_alias_input`]（四参非空白）。
     async fn link_entity_alias(
         &self,
         canonical_id: &str,
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<bool>;
 
     /// 别名解析：`alias` 归一后单点查
     /// `(scope, alias)` → 命中返回 canonical_id，未命中 None（消费面：
@@ -1156,6 +1158,29 @@ pub trait StoreBackend: Send + Sync {
         scope: &str,
         names: Option<&[String]>,
     ) -> anyhow::Result<Vec<(String, String)>>;
+
+    /// 别名拆链（M100 人工纠错面）：`alias` 归一后删
+    /// `(scope, alias)` 别名行——拆误合并只动旁表，entities 本体与
+    /// entity_relations 不动（删边不动节点）。返回是否删除了行
+    ///（false = 别名不存在，REST 层映射 404；bool 而非错误形态，避免
+    /// 双后端错误语义分歧）。归一口径与写入同源
+    ///（[`normalize_entity_name`]）；他 scope 别名不可删。空白入参
+    /// Invalid（[`ensure_alias_name`] / [`ensure_scope_input`]）。
+    /// 拆出后该 alias 文本再现时由 dream 下一轮判同重新评估（正常管线
+    /// 输入，非残留）。
+    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool>;
+
+    /// 别名全列清单（M100 管理面 provenance 读）：`canonical_id = None`
+    /// → scope 全量；`Some(id)` → 单实体别名。按 `(alias, canonical_id)`
+    /// 升序确定性（同 [`Self::list_entity_aliases`] 序）；他 scope 别名
+    /// 不可见；空白 scope Invalid。全列含 source 写者标记与 created_at
+    /// ——管理面要区分 dream 自动链与人工链；解析/判同消费面继续走
+    /// [`Self::list_entity_aliases`] 两元组（零触碰）。
+    async fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<AliasRow>>;
 
     // ---- conflicts 矛盾裁决表三法（v22 表；写入/单点/清单） ----
 

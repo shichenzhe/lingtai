@@ -595,11 +595,13 @@ async fn disambiguate_step(
         };
         match lt
             .store
-            // alias source 与事件 kind 同值同源（entity pass 标识）
+            // alias source 与事件 kind 同值同源（entity pass 标识）；
+            // bool = 是否真插（幂等 no-op false——重放轮不重复计数）
             .link_entity_alias(cid, alias, scope, crate::EVENT_DREAM_ENTITY)
             .await
         {
-            Ok(()) => report.aliases_linked += 1,
+            Ok(true) => report.aliases_linked += 1,
+            Ok(false) => {}
             Err(e) => {
                 // link 失败（如并发写撞校验）：计数外的保守降级——该别名走
                 // 新建（数据不丢），warn 可观测

@@ -203,6 +203,7 @@ const MENU = [
   ["group", t("nav.group.work")],
   ["/app/search", "search", t("nav.search")],
   ["/app/memories", "db", t("nav.memories")],
+  ["/app/entities", "tag", t("nav.entities")],
   ["/app/transcripts", "chat", t("nav.transcripts")],
   ["/app/review", "review", t("nav.review")],
   ["/app/handoffs", "doc", t("nav.handoffs")],
@@ -216,6 +217,7 @@ const MENU = [
 
 const ICONS = {
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/>',
+  tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.83 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.83z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
   db: '<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/><path d="M4 11.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>',
   chat: '<path d="M21 12a8 8 0 0 1-8 8H4l2.5-2.5A8 8 0 1 1 21 12z"/>',
   review: '<path d="M4 6h16M4 12l2 2 3-4M4 19h16M13 15l2 2 3-4"/>',

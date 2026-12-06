@@ -390,7 +390,8 @@ async fn entities_list_page(
     );
     let body = format!(
         "<h1>{}</h1>\n{scope_views}\n{scope_form}\n\
-         <p class=\"meta\">{}</p>\n{list_html}\n",
+         <p class=\"meta\">{}</p>\n\
+         <p><a href=\"/app/entities?scope={}\">{}</a></p>\n{list_html}\n",
         crate::i18n::ui_t(lang, "graph.entity.list.h1"),
         crate::i18n::ui_tf(
             lang,
@@ -400,6 +401,8 @@ async fn entities_list_page(
                 ("count", &entities.len().to_string())
             ]
         ),
+        urlencode(scope),
+        crate::i18n::ui_t(lang, "graph.entity.admin_link"),
     );
     Html(page_named(
         lang,

@@ -51,6 +51,7 @@
 | R4-C3 | 普通用户自助面 | 现状：token 管理/profile 编辑全在超管 `/users`；多用户模式下普通用户无法自助（看自己 token 列表/label、编辑 display_name/email）。LDAP 模式密码面维持上游职责 | v24 `display_name`/`email` 列已落；`GET /api/users/{u}/tokens` 仅超管可调——自助面需新门（本人 token 只读 + 本人 profile PATCH） |
 | R4-C4 | 失效可发现性摘要 | stats 面加「自动失效质量」段（本周自动失效 N 条/误判申诉 M 条/conflict 积压数）——round3 §八 A5 第 4 步的 UI 落地面；「审 100 条没人干，看一条异常率摘要有人干」 | `/api/stats` additive 段先例（auto_review/feedback/prospective）；conflicts 计数键已有底 |
 | R4-C5 | 认证失败审计 + 无凭据限流选项 | users 表模式（非 LDAP）的认证失败事件（现完全无事件、爆破零可见性）+ 无凭据请求 IP 级限流选项（现无 token 请求直接放行限流器）。LDAP 模式维持「失败审计属上游」现边界 | `user.login_failed` 事件族（九 user.* 族增量）；M68 限流器加无凭据键模式（配置键 additive） |
+| R4-A3 | 实体/别名管理面（REST+UI）——**b19（M100）✅ 已落地** | 消歧误合并的人工纠错面（architecture §10 deferred 转正）：实体清单/详情浏览 + 别名增删 + 误合并拆分（alias unlink）；现状实体只能 dream entity pass 自动产出，人工零干预面（§10：「no manual correction surface at v1」） | Graphiti/Zep 的实体管理 UI 先例；三表 DAO 已有（`entities_for`/`entities_by_ids`/`relations_from_entities`）；`/api/graph` 显式查询面已有——缺管理写面与浏览 UI。定义补记：本行系落盘遗漏补全（编号沿用当轮讨论序），完整设计见 b19 spec。落地记录：REST 四端点（Reader 读/Writer 补链/Admin 拆链三级 scope 门）+ store `unlink_entity_alias`/`list_alias_rows` 契约 + `entities.alias_linked`/`alias_unlinked` 事件 + Web UI 实体页；实体本体删除与跨实体合并仍列非目标 |
 
 ### D 档：写入质量（风险最高放后；评测依赖 R4-A1 基座）
 
@@ -83,7 +84,7 @@
 |---|---|---|---|
 | b17（M98）✅ 已落地 | 可观测性基座 | R4-A1 + R4-A2 | 先建度量——后续所有批次的评测/成本验证都吃这个基座；低风险纯增量 |
 | b18（M99）✅ 已落地 | 检索过滤小项 | R4-B1 + R4-B2 | 快兑现；M60/M62 管道直接扩 |
-| b19（M100） | 实体管理面 | R4-A3 | REST+UI 一体收口；§10 deferred 转正 |
+| b19（M100）✅ 已落地 | 实体管理面 | R4-A3 | REST+UI 一体收口；§10 deferred 转正 |
 | b20（M101） | 治理 UX 包 | R4-C1..C5（A5 并线与否见裁定） | UI 面集中一批；E3 目标矩阵联动 |
 | b21（M102） | 写入原子化抽取 | R4-D1（+D2 可选） | LLM 管线改动风险最高；b16 评测臂 + b17 成本基座前置 |
 | b22（M103） | 部署交付物与生态 | R4-E1..E4 | 零代码风险；可随时插队提前 |

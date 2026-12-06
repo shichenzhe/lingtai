@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backend::{
-    AclRow, EVENT_USER_PURGED, Edge, Entity, ExportBundle, GenCacheRow, NewEdge,
+    AclRow, AliasRow, EVENT_USER_PURGED, Edge, Entity, ExportBundle, GenCacheRow, NewEdge,
     PURGE_PAYLOAD_KINDS, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, ReplaceKind, Role,
     ScopeMetaRow, ScopeSel, ScopeView, StatsCounts, StoreBackend, TeamMemberRow, TimeRange,
     TokenRecord, TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow,

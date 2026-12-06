@@ -1965,7 +1965,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         lingtai_store::backend::StoreBackend::link_entity_alias(
             self.inner.as_ref(),
             canonical_id,
@@ -1984,6 +1984,22 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
             self.inner.as_ref(),
             alias,
             scope,
+        )
+        .await
+    }
+    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::unlink_entity_alias(self.inner.as_ref(), alias, scope)
+            .await
+    }
+    async fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<lingtai_store::backend::AliasRow>> {
+        lingtai_store::backend::StoreBackend::list_alias_rows(
+            self.inner.as_ref(),
+            scope,
+            canonical_id,
         )
         .await
     }

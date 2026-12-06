@@ -349,7 +349,7 @@ impl PgStore {
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let alias = normalize_entity_name(alias);
         ensure_alias_input(canonical_id, &alias, scope, source).map_err(anyhow::Error::new)?;
         let mut tx = self
@@ -417,7 +417,7 @@ impl PgStore {
                 tx.commit()
                     .await
                     .context("commit link_entity_alias (idempotent no-op)")?;
-                return Ok(());
+                return Ok(false);
             }
             Some(c) => {
                 return Err(CoreError::Invalid(format!(
@@ -443,7 +443,7 @@ impl PgStore {
         .await
         .context("insert entity alias")?;
         tx.commit().await.context("commit link_entity_alias")?;
-        Ok(())
+        Ok(true)
     }
 
     /// 别名单点解析：入参归一后 `(scope, alias)` 单点查 →
@@ -511,6 +511,68 @@ impl PgStore {
                 r.try_get::<String, _>(1)
                     .context("decode alias canonical_id")?,
             ));
+        }
+        Ok(out)
+    }
+
+    /// 别名拆链（M100）：归一后删 `(scope, alias)` 行——只动旁表，
+    /// entities 本体与 relations 不动。返回是否删除了行（false = 不存在）。
+    pub(crate) async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+    ) -> anyhow::Result<bool> {
+        let alias = normalize_entity_name(alias);
+        ensure_alias_name(&alias).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let result = sqlx::query("DELETE FROM entity_aliases WHERE scope = $1 AND alias = $2")
+            .bind(scope)
+            .bind(&alias)
+            .execute(&self.pool)
+            .await
+            .context("unlink entity alias")?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 别名全列清单（M100）：`canonical_id = None` → scope 全量；
+    /// `Some` → 单实体别名。`alias COLLATE "C"` 升序（与 SQLite BINARY
+    /// 序对齐，[`Self::list_entity_aliases`] 同先例）；created_at
+    /// TIMESTAMPTZ 原生 `DateTime<Utc>`。
+    pub(crate) async fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<AliasRow>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let rows = match canonical_id {
+            Some(cid) => sqlx::query(
+                "SELECT alias, canonical_id, source, created_at FROM entity_aliases
+                     WHERE scope = $1 AND canonical_id = $2
+                     ORDER BY alias COLLATE \"C\" ASC, canonical_id ASC",
+            )
+            .bind(scope)
+            .bind(cid)
+            .fetch_all(&self.pool)
+            .await
+            .context("list alias rows (by canonical)")?,
+            None => sqlx::query(
+                "SELECT alias, canonical_id, source, created_at FROM entity_aliases
+                     WHERE scope = $1
+                     ORDER BY alias COLLATE \"C\" ASC, canonical_id ASC",
+            )
+            .bind(scope)
+            .fetch_all(&self.pool)
+            .await
+            .context("list alias rows (all)")?,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            out.push(AliasRow {
+                alias: r.try_get(0).context("decode alias")?,
+                canonical_id: r.try_get(1).context("decode alias canonical_id")?,
+                source: r.try_get(2).context("decode alias source")?,
+                created_at: r.try_get(3).context("decode alias created_at")?,
+            });
         }
         Ok(out)
     }

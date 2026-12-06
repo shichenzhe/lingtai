@@ -1064,3 +1064,138 @@ async fn entity_aliases_link_resolve_list_equivalent_across_backends() {
         );
     }
 }
+
+/// ⑤ 别名拆链（M100 人工纠错面）双后端等价：命中 true / 重复删
+/// false（幂等）/ resolve 失效 / list 少一行 / link-unlink-link 往返
+///（拆出可重链——误合并纠错闭环）/ 他 scope 别名不可删（本 scope 行
+/// 不受影响）/ 大小写入参归一命中 / entities 本体不动（删边不动节点）/
+/// 空白入参 Invalid（ensure 口径）。
+#[tokio::test]
+async fn entity_alias_unlink_equivalent_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let pg = b
+            .upsert_entity("PostgreSQL", "personal:hjx", None)
+            .await
+            .unwrap();
+        b.link_entity_alias(&pg, "Postgres", "personal:hjx", "dream.entity")
+            .await
+            .unwrap();
+
+        // 命中：true + resolve 失效 + list 少一行
+        assert!(
+            b.unlink_entity_alias("Postgres", "personal:hjx")
+                .await
+                .unwrap(),
+            "[{name}] 命中拆链 true（大小写入参归一）"
+        );
+        assert_eq!(
+            b.resolve_entity_alias("postgres", "personal:hjx")
+                .await
+                .unwrap(),
+            None,
+            "[{name}] 拆后不可解析"
+        );
+        assert!(
+            b.list_entity_aliases("personal:hjx", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 拆后清单空"
+        );
+
+        // 重复删 / 未存在删 → false（幂等无错误）
+        assert!(
+            !b.unlink_entity_alias("postgres", "personal:hjx")
+                .await
+                .unwrap(),
+            "[{name}] 重复拆链 false"
+        );
+        assert!(
+            !b.unlink_entity_alias("nope", "personal:hjx").await.unwrap(),
+            "[{name}] 未存在别名 false"
+        );
+
+        // 他 scope 同名不可删：本 scope 行不受影响
+        b.link_entity_alias(&pg, "pg-alias", "personal:hjx", "dream.entity")
+            .await
+            .unwrap();
+        assert!(
+            !b.unlink_entity_alias("pg-alias", "team:eng").await.unwrap(),
+            "[{name}] 他 scope 不可删"
+        );
+        assert_eq!(
+            b.resolve_entity_alias("pg-alias", "personal:hjx")
+                .await
+                .unwrap(),
+            Some(pg.clone()),
+            "[{name}] 他 scope 删不影响本 scope"
+        );
+
+        // link-unlink-link 往返（拆出可重链——误合并纠错闭环；
+        // source 换人工标记不影响解析）
+        assert!(
+            b.unlink_entity_alias("pg-alias", "personal:hjx")
+                .await
+                .unwrap()
+        );
+        b.link_entity_alias(&pg, "PG-ALIAS", "personal:hjx", "human:hjx")
+            .await
+            .unwrap();
+        assert_eq!(
+            b.resolve_entity_alias("pg-alias", "personal:hjx")
+                .await
+                .unwrap(),
+            Some(pg.clone()),
+            "[{name}] 往返重链"
+        );
+
+        // entities 本体不动（删边不动节点）
+        assert_eq!(
+            b.entities_for("personal:hjx", None).await.unwrap().len(),
+            1,
+            "[{name}] 拆链不动 entities 本体"
+        );
+
+        // list_alias_rows（M100 provenance 面）：全列（source/created_at）
+        // / canonical 过滤 / 与 list_entity_aliases 同序同集合
+        let rows = b.list_alias_rows("personal:hjx", None).await.unwrap();
+        assert_eq!(rows.len(), 1, "[{name}] 全量一行");
+        assert_eq!(
+            (rows[0].alias.as_str(), rows[0].canonical_id.as_str()),
+            ("pg-alias", pg.as_str()),
+            "[{name}] 全列形态"
+        );
+        assert_eq!(
+            rows[0].source, "human:hjx",
+            "[{name}] source 写者标记（人工链）"
+        );
+        let one = b
+            .list_alias_rows("personal:hjx", Some(pg.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(one, rows, "[{name}] canonical 过滤同集合");
+        assert!(
+            b.list_alias_rows("team:eng", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] scope 过滤"
+        );
+
+        // 空白入参 Invalid
+        let err = b
+            .unlink_entity_alias("  ", "personal:hjx")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("alias"),
+            "[{name}] 空 alias 拒绝：{err:#}"
+        );
+        let err = b.unlink_entity_alias("x", "  ").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("scope"),
+            "[{name}] 空 scope 拒绝：{err:#}"
+        );
+    }
+}

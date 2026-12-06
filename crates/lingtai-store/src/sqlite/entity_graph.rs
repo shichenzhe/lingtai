@@ -299,7 +299,7 @@ impl SqliteStore {
         alias: &str,
         scope: &str,
         source: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let alias = normalize_entity_name(alias);
         ensure_alias_input(canonical_id, &alias, scope, source).map_err(anyhow::Error::new)?;
         let mut conn = self.inner.conn.lock().unwrap();
@@ -359,7 +359,7 @@ impl SqliteStore {
             Some(c) if c == canonical_id => {
                 tx.commit()
                     .context("commit link_entity_alias (idempotent no-op)")?;
-                return Ok(());
+                return Ok(false);
             }
             Some(c) => {
                 return Err(CoreError::Invalid(format!(
@@ -385,7 +385,7 @@ impl SqliteStore {
         )
         .context("insert entity alias")?;
         tx.commit().context("commit link_entity_alias")?;
-        Ok(())
+        Ok(true)
     }
 
     /// 别名单点解析：入参归一后 `(scope, alias)` 单点查 → canonical_id；
@@ -450,6 +450,73 @@ impl SqliteStore {
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             }
         }
+    }
+
+    /// 别名拆链（M100）：归一后删 `(scope, alias)` 行——只动旁表，
+    /// entities 本体与 relations 不动。返回是否删除了行（false = 不存在）。
+    pub(crate) fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+        let alias = normalize_entity_name(alias);
+        ensure_alias_name(&alias).map_err(anyhow::Error::new)?;
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM entity_aliases WHERE scope = ?1 AND alias = ?2",
+            params![scope, alias],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 别名全列清单（M100）：`canonical_id = None` → scope 全量；
+    /// `Some` → 单实体别名。`(alias, canonical_id)` 升序（BINARY，
+    /// 与 PG `COLLATE "C"` 对齐）；created_at TEXT RFC3339 →
+    /// `DateTime<Utc>`（fail-closed，[`row_to_edge`] 同口径）。
+    pub(crate) fn list_alias_rows(
+        &self,
+        scope: &str,
+        canonical_id: Option<&str>,
+    ) -> anyhow::Result<Vec<AliasRow>> {
+        ensure_scope_input(scope).map_err(anyhow::Error::new)?;
+        let conn = self.inner.conn.lock().unwrap();
+        let (sql, extra): (String, Option<&str>) = match canonical_id {
+            Some(_) => (
+                "SELECT alias, canonical_id, source, created_at FROM entity_aliases
+                 WHERE scope = ?1 AND canonical_id = ?2
+                 ORDER BY alias ASC, canonical_id ASC"
+                    .into(),
+                canonical_id,
+            ),
+            None => (
+                "SELECT alias, canonical_id, source, created_at FROM entity_aliases
+                 WHERE scope = ?1
+                 ORDER BY alias ASC, canonical_id ASC"
+                    .into(),
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let bind: Vec<&str> = match extra {
+            Some(cid) => vec![scope, cid],
+            None => vec![scope],
+        };
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), |r| {
+            let created: String = r.get(3)?;
+            let created_at = chrono::DateTime::parse_from_rfc3339(&created)
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?
+                .with_timezone(&chrono::Utc);
+            Ok(AliasRow {
+                alias: r.get(0)?,
+                canonical_id: r.get(1)?,
+                source: r.get(2)?,
+                created_at,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 

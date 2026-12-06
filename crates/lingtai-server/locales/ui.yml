@@ -124,6 +124,9 @@ graph.entity.notfound.p:
 graph.entity.back_list:
   zh: '← 返回清单'
   en: '← Back to the list'
+graph.entity.admin_link:
+  zh: '补链 / 拆链管理操作已迁至实体管理页 →'
+  en: 'Link / unlink management moved to the entities admin page →'
 graph.entity.empty:
   zh: '该 scope 暂无实体（dream entity pass 抽取产出）。'
   en: 'No entities in this scope yet (produced by the dream entity pass).'
