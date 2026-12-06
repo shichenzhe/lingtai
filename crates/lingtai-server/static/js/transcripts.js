@@ -1,11 +1,12 @@
 // 会话底账（AntD 风格静态前端）：筛选 + 分页；行点击进独立详情页
 // 数据面：GET /api/transcripts?q&machine&session_id&project&owner&limit&offset
+//        + X-Total-Count（M113/R7-I②「共 N 条」）
 //        全文 → /app/transcripts/detail?id=（独立路由页）
-import { $, api, esc, init } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
-const state = { rows: [], offset: 0, hasNext: false, loading: false };
+const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
 const filters = { q: "", machine: "", session_id: "", project: "", owner: "" };
 
 const app = init({
@@ -14,7 +15,6 @@ const app = init({
   });
 const { guard } = app;
 
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 // R7-D URL-as-state：载入时 URLSearchParams 初始化，reload 时
 // replaceState 同步（页内筛选动作不产生历史条目；分享/刷新不丢）
@@ -39,7 +39,10 @@ async function reload() {
     for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
     qs.set("limit", String(PAGE + 1));
     qs.set("offset", String(state.offset));
-    const rows = await api(`/api/transcripts?${qs}`);
+    const { data: rows, headers } = await apiMeta(`/api/transcripts?${qs}`);
+    // R7-I② 头值 = 过滤后行集大小；缺席（旧形态）降级 null
+    const total = parseInt(headers.get("x-total-count") ?? "", 10);
+    state.total = Number.isNaN(total) ? null : total;
     state.hasNext = rows.length > PAGE;
     state.rows = rows.slice(0, PAGE);
     state.loading = false;
@@ -75,7 +78,7 @@ function render() {
         <th>${t("tr.h.session")}</th><th>${t("tr.h.agent")}</th><th>${t("tr.h.summary")}</th></tr></thead>
       <tbody>${state.rows.map((r) => `
         <tr class="rowlink" data-x="${esc(r.id)}" title="${t("tr.rowdetail")}">
-          <td style="white-space:nowrap">${esc(fmtAt(r.at))}</td>
+          <td style="white-space:nowrap">${relAt(r.at)}</td>
           <td>${esc(r.owner)}</td>
           <td>${esc(r.machine)}</td>
           <td><code>${esc((r.session_id ?? "").slice(0, 18))}</code></td>
@@ -90,9 +93,12 @@ function render() {
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
        <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("tr.empty")}</div>`;
 
+  const range = state.total != null
+    ? t("tr.total", { n: state.total }) + " · " + t("tr.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) })
+    : t("tr.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) });
   const pager = `
 <div class="lt-pager">
-  <span class="lt-tag default no-dot">${t("tr.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) })}</span>
+  <span class="lt-tag default no-dot">${range}</span>
   <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>${t("tr.prev")}</button>
   <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("tr.next")}</button>
 </div>`;

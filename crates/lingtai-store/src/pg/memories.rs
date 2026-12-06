@@ -261,7 +261,18 @@ impl PgStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         self.list_memories_ranged(
-            type_, status, scope, not_type, not_scope, None, None, None, false, limit, offset,
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            None,
+            None,
+            None,
+            false,
+            MemoryOrder::ModifiedAtDesc,
+            limit,
+            offset,
         )
         .await
     }
@@ -282,6 +293,7 @@ impl PgStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
@@ -295,10 +307,80 @@ impl PgStore {
             view,
             range,
             exclude_expired,
+            order,
             limit,
             offset,
         )
         .await
+    }
+
+    /// 同过滤栈行数计数（trait 面 [`StoreBackend::count_memories_ranged`]，
+    /// M113/R7-I②）：WHERE 构造单源 [`pg_where_clause`]（与列表完全同栈，
+    /// 零 limit/offset/order——计数与窗口/排序正交）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let (where_clause, ir_binds) = pg_where_clause(
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            tags,
+            source,
+            view,
+            range,
+            exclude_expired,
+        )?;
+        let sql = format!("SELECT COUNT(*) FROM memories{where_clause}");
+        let mut q = sqlx::query_scalar::<_, i64>(&sql);
+        for a in &ir_binds {
+            q = match a {
+                crate::query_ir::BoundArg::Text(s) => q.bind(s.clone()),
+                crate::query_ir::BoundArg::Int(i) => q.bind(*i),
+                crate::query_ir::BoundArg::DateTime(dt) => q.bind(*dt),
+            };
+        }
+        let n: i64 = q.fetch_one(&self.pool).await.context("count memories")?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// 可见 scope 去重清单（trait 面 [`StoreBackend::distinct_scopes`]，
+    /// M113/R7-I①）：MemQuery 只装 view 谓词（行级可见性是 facet 的正确
+    /// 边界——不可见 scope 不入候选），DISTINCT 字典序截 limit。
+    pub(crate) async fn distinct_scopes(
+        &self,
+        view: Option<&ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let (where_clause, ir_binds) =
+            pg_where_clause(None, None, None, None, None, None, None, view, None, false)?;
+        let base = ir_binds.len();
+        let lim = crate::query_ir::PgDialect.placeholder(base + 1);
+        let sql = format!(
+            "SELECT DISTINCT scope FROM memories{where_clause} ORDER BY scope ASC LIMIT {lim}"
+        );
+        let mut q = sqlx::query(&sql);
+        q = pg_bind_args(q, &ir_binds);
+        let rows = q
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("distinct scopes")?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).context("decode scope"))
+            .collect()
     }
 
     /// 版本链（version_no, actor, reason, at, snapshot），按 version_no 升序。
@@ -859,51 +941,35 @@ impl PgStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        // scope 段逐段归一（尾星语法；列表化——任一段纯星 Invalid；
-        // A7 not_scope 同归一）
-        let sels: Option<Vec<ScopeSel>> = match scope {
-            Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
-            None => None,
-        };
-        let not_sels: Option<Vec<ScopeSel>> = match not_scope {
-            Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
-            None => None,
-        };
-        let mq = crate::query_ir::MemQuery {
-            types: type_,
-            not_types: not_type,
+        let (where_clause, ir_binds) = pg_where_clause(
+            type_,
             status,
-            scopes: sels.as_deref(),
-            not_scopes: not_sels.as_deref(),
+            scope,
+            not_type,
+            not_scope,
             tags,
-            source_prefix: None,
+            None,
             view,
             range,
             exclude_expired,
-        };
-        let (where_clause, ir_binds) =
-            crate::query_ir::build_memories_where(&mq, &crate::query_ir::PgDialect);
+        )?;
         // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
         let base = ir_binds.len();
         let lim = crate::query_ir::PgDialect.placeholder(base + 1);
         let off = crate::query_ir::PgDialect.placeholder(base + 2);
         let sql = format!(
             "SELECT {MEMORY_COLS} FROM memories{where_clause}
-                     ORDER BY modified_at DESC, id ASC LIMIT {lim} OFFSET {off}"
+                     ORDER BY {} LIMIT {lim} OFFSET {off}",
+            order.sql_fragment()
         );
         // 绑定序 = 占位编号序（type → not_type → status → scope 段 →
         // TTL → not_scope 段 → 可见性/时间）+ 尾部分页两参
         let mut q = sqlx::query(&sql);
-        for a in &ir_binds {
-            q = match a {
-                crate::query_ir::BoundArg::Text(s) => q.bind(s.clone()),
-                crate::query_ir::BoundArg::Int(i) => q.bind(*i),
-                crate::query_ir::BoundArg::DateTime(dt) => q.bind(*dt),
-            };
-        }
+        q = pg_bind_args(q, &ir_binds);
         let rows = q
             .bind(limit as i64)
             .bind(offset as i64)
@@ -926,20 +992,18 @@ impl PgStore {
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
-        let mq = crate::query_ir::MemQuery {
-            types: None,
-            not_types: None,
+        let (where_clause, ir_binds) = pg_where_clause(
+            None,
             status,
-            scopes: None,
-            not_scopes: None,
-            tags: None,
-            source_prefix: Some(source_prefix),
+            None,
+            None,
+            None,
+            None,
+            Some(source_prefix),
             view,
-            range: None,
-            exclude_expired: false,
-        };
-        let (where_clause, ir_binds) =
-            crate::query_ir::build_memories_where(&mq, &crate::query_ir::PgDialect);
+            None,
+            false,
+        )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::PgDialect.placeholder(base + 1);
         let off = crate::query_ir::PgDialect.placeholder(base + 2);
@@ -948,13 +1012,7 @@ impl PgStore {
                      ORDER BY id ASC LIMIT {lim} OFFSET {off}"
         );
         let mut q = sqlx::query(&sql);
-        for a in &ir_binds {
-            q = match a {
-                crate::query_ir::BoundArg::Text(s) => q.bind(s.clone()),
-                crate::query_ir::BoundArg::Int(i) => q.bind(*i),
-                crate::query_ir::BoundArg::DateTime(dt) => q.bind(*dt),
-            };
-        }
+        q = pg_bind_args(q, &ir_binds);
         let rows = q
             .bind(limit as i64)
             .bind(offset as i64)
@@ -1107,6 +1165,66 @@ pub(super) async fn snapshot_old_version(
     .await
     .context("insert version snapshot")?;
     Ok(())
+}
+
+/// 列表/计数/facet 共用的 MemQuery 装配 + WHERE 构造（单源
+/// [`query_ir::build_memories_where`] PgDialect——谓词栈三消费面完全
+/// 同栈）。`source_prefix` 由窄查询调用方传入（宽栈恒 None）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pg_where_clause<'a>(
+    type_: Option<&'a [MemoryType]>,
+    status: Option<&'a MemoryStatus>,
+    scope: Option<&'a [String]>,
+    not_type: Option<&'a [MemoryType]>,
+    not_scope: Option<&'a [String]>,
+    tags: Option<&'a [String]>,
+    source_prefix: Option<&'a str>,
+    view: Option<&'a ScopeView>,
+    range: Option<&'a TimeRange>,
+    exclude_expired: bool,
+) -> anyhow::Result<(String, Vec<crate::query_ir::BoundArg>)> {
+    // scope 段逐段归一（尾星语法；列表化——任一段纯星 Invalid；
+    // A7 not_scope 同归一）
+    let sels: Option<Vec<ScopeSel>> = match scope {
+        Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
+        None => None,
+    };
+    let not_sels: Option<Vec<ScopeSel>> = match not_scope {
+        Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
+        None => None,
+    };
+    let mq = crate::query_ir::MemQuery {
+        types: type_,
+        not_types: not_type,
+        status,
+        scopes: sels.as_deref(),
+        not_scopes: not_sels.as_deref(),
+        tags,
+        source_prefix,
+        view,
+        range,
+        exclude_expired,
+    };
+    Ok(crate::query_ir::build_memories_where(
+        &mq,
+        &crate::query_ir::PgDialect,
+    ))
+}
+
+/// IR 绑定参数 → sqlx 查询（列表/计数/facet 三面共用映射——绑定序 =
+/// 占位编号序）。
+pub(super) fn pg_bind_args<'q>(
+    mut q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ir_binds: &'q [crate::query_ir::BoundArg],
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    for a in ir_binds {
+        q = match a {
+            crate::query_ir::BoundArg::Text(s) => q.bind(s.clone()),
+            crate::query_ir::BoundArg::Int(i) => q.bind(*i),
+            crate::query_ir::BoundArg::DateTime(dt) => q.bind(*dt),
+        };
+    }
+    q
 }
 
 /// 行 → Memory（tags/sources 为 JSONB；type/status 坏值 → CoreError::Invalid，

@@ -368,6 +368,45 @@ impl PgStore {
             })
             .collect()
     }
+
+    /// 同过滤栈行数计数（trait 面 [`StoreBackend::count_transcripts`]，
+    /// M113/R7-I②）：WHERE 与列表完全同栈（NULL 哨兵形态一致），
+    /// `SELECT COUNT(*)`——无窗口参数。
+    pub(crate) async fn count_transcripts(&self, filter: &TranscriptFilter) -> anyhow::Result<u64> {
+        // 空串 query 视同缺省（不参与过滤）
+        let query_v: Option<String> = filter
+            .query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{}%", escape_like(q)));
+        let (since_v, until_v) = match &filter.range {
+            Some(r) => (r.since_dt(), r.until_dt()),
+            None => (None, None),
+        };
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM transcripts
+             WHERE ($1::text IS NULL OR owner = $1::text)
+               AND ($2::text IS NULL OR machine = $2::text)
+               AND ($3::text IS NULL OR session_id = $3::text)
+               AND ($4::text IS NULL OR project = $4::text)
+               AND ($5::text IS NULL OR content ILIKE $5::text ESCAPE '\\')
+               AND ($6::timestamptz IS NULL OR at >= $6::timestamptz)
+               AND ($7::timestamptz IS NULL OR at <= $7::timestamptz)
+               AND ($8::bool OR purged_at IS NULL)",
+        )
+        .bind(filter.owner.clone())
+        .bind(filter.machine.clone())
+        .bind(filter.session_id.clone())
+        .bind(filter.project.clone())
+        .bind(query_v)
+        .bind(since_v)
+        .bind(until_v)
+        .bind(filter.include_purged)
+        .fetch_one(&self.pool)
+        .await
+        .context("count transcripts")?;
+        Ok(n.max(0) as u64)
+    }
 }
 
 /// 行 → TranscriptRecord（owner 列 v10 起所有 transcripts SELECT

@@ -214,3 +214,80 @@ async fn events_append_and_list() {
 }
 
 // ---- 版本链 / 状态机 / 守卫 ----
+
+/// 事件按日计数双后端等价（M113/R7-J）：今日窗内计数按 kind 分组
+/// （approved 组 = memories.approved + conflicts.resolved **合并**在
+/// 调用方按 kinds 列表完成——store 面只做 IN 分组）；`days` 窗口下
+/// 界外事件不计；空 kinds 诚实空集（`IN ()` 不得拼非法 SQL）；day
+/// 形态两后端同 `YYYY-MM-DD`（stats 面零日补齐的轴对齐前提）。
+#[tokio::test]
+async fn event_daily_counts_kind_day_grouping_equivalent() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let ev = |kind: &str| NewEvent {
+            kind: kind.into(),
+            actor: "human:hjx".into(),
+            payload: serde_json::json!({"x": 1}),
+        };
+        for _ in 0..2 {
+            b.append_event(&ev("memories.added")).await.unwrap();
+        }
+        b.append_event(&ev("memories.approved")).await.unwrap();
+        b.append_event(&ev("conflicts.resolved")).await.unwrap();
+        b.append_event(&ev("conflicts.opened")).await.unwrap();
+
+        // 全 kind 面今日计数（宽窗 30 天覆盖跨日写点）
+        let kinds = vec![
+            "memories.added".to_string(),
+            "memories.approved".to_string(),
+            "conflicts.resolved".to_string(),
+            "conflicts.opened".to_string(),
+        ];
+        let rows = b.event_daily_counts(&kinds, 30).await.unwrap();
+        let sum_of = |kind: &str| -> u64 {
+            rows.iter()
+                .filter(|(k, _, _)| k == kind)
+                .map(|(_, _, c)| *c)
+                .sum()
+        };
+        assert_eq!(sum_of("memories.added"), 2, "[{name}] added 计 2");
+        assert_eq!(sum_of("memories.approved"), 1, "[{name}] approved 计 1");
+        assert_eq!(sum_of("conflicts.resolved"), 1, "[{name}] resolved 计 1");
+        assert_eq!(sum_of("conflicts.opened"), 1, "[{name}] opened 计 1");
+        // day 形态：每行日期 = YYYY-MM-DD 且全部落在今日
+        let today = chrono::Utc::now().date_naive().to_string();
+        for (_, d, _) in &rows {
+            assert_eq!(d.len(), 10, "[{name}] day 形态 YYYY-MM-DD");
+            assert_eq!(d, &today, "[{name}] 今日窗内全部落今日");
+        }
+        // 合并组调用（stats approved 组同款）：两 kind 一查，计数可分桶
+        let merged = b
+            .event_daily_counts(
+                &[
+                    "memories.approved".to_string(),
+                    "conflicts.resolved".to_string(),
+                ],
+                30,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.iter().map(|(_, _, c)| c).sum::<u64>(),
+            2,
+            "[{name}] 合并组总数 = 2（裁决两 kind）"
+        );
+        // days=0 窗口：窗界 = now，今日早些时刻写的事件是否入窗不承诺
+        //（语义只锁「窗界外不计」）——空 kinds 诚实空集断言
+        let empty = b.event_daily_counts(&[], 30).await.unwrap();
+        assert!(empty.is_empty(), "[{name}] 空 kinds 诚实空集");
+        // 未请求的 kind 不出现
+        let only = b
+            .event_daily_counts(&["memories.added".to_string()], 30)
+            .await
+            .unwrap();
+        assert!(
+            only.iter().all(|(k, _, _)| k == "memories.added"),
+            "[{name}] 未请求 kind 不出现"
+        );
+    }
+}

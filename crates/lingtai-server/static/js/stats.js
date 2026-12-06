@@ -21,6 +21,22 @@ const PASS_NAME = { encode: t("stat.pass.encode"), audit: t("stat.pass.audit"),
   upgrade: t("stat.pass.upgrade"), merge: t("stat.pass.merge"), decay: t("stat.pass.decay") };
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
+// M113/R7-J 三组时序柱图（纯 SVG 零依赖）：30 天日粒度柱、hover
+// title = 精确值；fill 走 CSS 变量（dark/light 两主题自适应——
+// .lt-daily-bar 类由 app.css 承载主题色）。
+function dailyChart(days, values) {
+  const W = 520, H = 120, pad = 14;
+  const max = Math.max(...values, 1);
+  const bw = (W - pad * 2) / Math.max(days.length, 1);
+  const bars = values.map((v, i) => {
+    const h = v > 0 ? Math.max(2, (v / max) * (H - pad * 2)) : 0;
+    const x = pad + i * bw + bw * 0.15;
+    const y = H - pad - h;
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw * 0.7).toFixed(1)}" height="${h.toFixed(1)}" rx="2" class="lt-daily-bar"><title>${esc(days[i])} · ${v}</title></rect>`;
+  }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" class="lt-daily" role="img">${bars}</svg>`;
+}
+
 async function reload() {
   state.loading = true;
   render();
@@ -71,6 +87,18 @@ function render() {
     return `<tr><td class="strong">${name}</td><td>${body}</td></tr>`;
   }).join("");
 
+  // M113/R7-J：三组时序柱图（daily 段缺席 = 旧形态服务端，整卡隐去）
+  const daily = d.daily ?? null;
+  const dailyCards = daily ? [
+    ["added", t("stat.daily.added")],
+    ["approved", t("stat.daily.approved")],
+    ["opened", t("stat.daily.opened")],
+  ].map(([k, label]) => `
+<div class="lt-card"><div class="lt-card-head"><span>${esc(label)}</span>
+    <span class="extra text-body-3">${t("stat.daily.window")}</span></div>
+  <div class="lt-card-body">${dailyChart(daily.days ?? [], daily[k] ?? [])}</div>
+</div>`).join("") : "";
+
   const events = (d.events_tail ?? []).map((e) => `
     <tr>
       <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(e.at))}</td>
@@ -100,6 +128,13 @@ function render() {
     <div style="display:flex;gap:8px;flex-wrap:wrap">${typeRow || `<span class="text-body-3">${t("stat.dist.empty")}</span>`}</div>
   </div>
 </div>
+${dailyCards ? `<div class="lt-card" style="margin-bottom:16px">
+  <div class="lt-card-head"><span>${t("stat.daily.title")}</span>
+    <span class="extra text-body-3">${t("stat.daily.note")}</span></div>
+  <div class="lt-card-body">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px">${dailyCards}</div>
+  </div>
+</div>` : ""}
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("stat.dream.title")}</span>
     <span class="extra text-body-3">${t("stat.dream.note")}</span></div>

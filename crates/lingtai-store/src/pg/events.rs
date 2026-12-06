@@ -45,6 +45,35 @@ impl PgStore {
             .collect()
     }
 
+    /// 事件按日计数（trait 面 [`StoreBackend::event_daily_counts`]，
+    /// M113/R7-J）：`at` TIMESTAMPTZ 原生格式化 `to_char(at,'YYYY-MM-DD')`
+    /// （UTC 日期，与 sqlite `substr(at,1,10)` 同形——sqlite TEXT 列字典序
+    /// 即时间序，PG 原生时刻取日）；窗口下界绑 chrono DateTime（原生
+    /// 时刻比较，list_transcripts 时间界同口径）。`ANY($1)` kind 列表。
+    pub(crate) async fn event_daily_counts(
+        &self,
+        kinds: &[String],
+        days: u32,
+    ) -> anyhow::Result<Vec<(String, String, u64)>> {
+        if kinds.is_empty() {
+            return Ok(vec![]);
+        }
+        let since = Utc::now() - chrono::Duration::days(i64::from(days));
+        let rows = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT kind, to_char(at, 'YYYY-MM-DD') AS d, COUNT(*) FROM events
+             WHERE kind = ANY($1) AND at >= $2 GROUP BY kind, d ORDER BY kind ASC, d ASC",
+        )
+        .bind(kinds)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
+        .context("event daily counts")?;
+        Ok(rows
+            .into_iter()
+            .map(|(k, d, c)| (k, d, c.max(0) as u64))
+            .collect())
+    }
+
     /// `/api/stats` 的 dream 段回放：`DISTINCT ON (kind)` 一条
     /// 语句取每个请求 kind 的最新 payload（次序 `kind, at DESC, id ASC`
     /// 同 `list_recent_events` 的确定性口径），按输入序组装。

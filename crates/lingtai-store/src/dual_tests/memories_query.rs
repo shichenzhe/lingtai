@@ -1,8 +1,8 @@
 //! memories 查询面双后端等价用例（ranged 视图/scope 前缀/时间窗）。
 
 use super::harness::*;
-use crate::backend::Role;
 use crate::backend::StoreBackend;
+use crate::backend::{MemoryOrder, Role};
 use crate::sqlite::SqliteStore;
 use lingtai_types::model::{CoreError, Memory, MemoryStatus};
 use sqlx::Row;
@@ -65,6 +65,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                 Some(&view),
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -118,6 +119,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                     Some(&view),
                     None,
                     false,
+                    MemoryOrder::ModifiedAtDesc,
                     2,
                     off,
                 )
@@ -159,6 +161,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                 Some(&view),
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 10,
                 0,
             )
@@ -182,6 +185,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                 Some(&alice_view),
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -214,6 +218,7 @@ async fn list_memories_ranged_view_equivalent_across_backends() {
                 Some(&view),
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -592,6 +597,7 @@ async fn scope_prefix_equivalent_across_backends() {
                 Some(&view),
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -726,6 +732,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -752,6 +759,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r_until),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -783,6 +791,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r_cst),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -799,6 +808,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -823,6 +833,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 2,
                 1,
             )
@@ -846,6 +857,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -864,6 +876,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -883,6 +896,7 @@ async fn time_range_closed_boundaries_combinations_across_backends() {
                 Some(&view),
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -955,6 +969,7 @@ async fn time_range_strict_same_data_same_params() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 10,
                 0,
             )
@@ -1011,6 +1026,7 @@ async fn time_range_strict_same_data_same_params() {
                 None,
                 Some(&r),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 10,
                 0,
             )
@@ -1041,6 +1057,7 @@ async fn time_range_strict_same_data_same_params() {
                 None,
                 Some(&r_cst),
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 10,
                 0,
             )
@@ -1083,6 +1100,7 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -1105,6 +1123,7 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -1125,6 +1144,7 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -1171,6 +1191,7 @@ async fn sub_us_checks(b: &Arc<dyn StoreBackend>, row_id: &str, name: &str) {
             None,
             Some(&r),
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -1264,6 +1285,7 @@ async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             Some(&view),
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -1304,6 +1326,7 @@ async fn pg_list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             Some(&alice),
             None,
             false,
+            MemoryOrder::ModifiedAtDesc,
             10,
             0,
         )
@@ -1364,6 +1387,7 @@ async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1391,6 +1415,7 @@ async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1418,6 +1443,7 @@ async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1437,6 +1463,7 @@ async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
                 None,
                 None,
                 false,
+                MemoryOrder::ModifiedAtDesc,
                 100,
                 0,
             )
@@ -1455,7 +1482,18 @@ async fn list_memories_ranged_tags_filter_equivalent_across_backends() {
         // None 不过滤（全量三行）
         let got = b
             .list_memories_ranged(
-                None, None, None, None, None, None, None, None, false, 100, 0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                MemoryOrder::ModifiedAtDesc,
+                100,
+                0,
             )
             .await
             .unwrap();
@@ -1577,5 +1615,184 @@ async fn list_memories_by_source_equivalent_across_backends() {
             .unwrap();
         assert_eq!(got.len(), 1, "[{name}] offset=1 单行");
         assert_ne!(got[0].id, first, "[{name}] 分页窗口推进");
+    }
+}
+
+/// 排序键与行数计数双后端等价（M113/R7-I②③）：五序白名单行序两
+/// 后端逐位相等（恒附 `id ASC` tie-break；同刻毫秒差语料下 created_at
+/// 序 = 写入序，CreatedDesc/Asc 互为镜像互锁）；count 同过滤栈与
+/// list 同参长度一致（分页 total = 过滤后行集大小——窗口元数据不
+/// 漂移）；TTL 过期滤行 / source 前缀 / view 行级谓词 / scope 前缀星
+/// 语法全部同栈进 count。
+#[tokio::test]
+async fn memory_order_and_count_equivalent_across_backends() {
+    let h = harness().await;
+    use crate::backend::ScopeView;
+    for (name, b) in &h.cases {
+        // 三行置信度阶梯（scope 个人库）+ 一行显式分享 + 一行过期。
+        // 行间 sleep 2ms 保证 created_at 严格递增（同毫秒 ULID 随机段
+        // 不单调——时间序断言不可依赖 id 序）
+        let mut write_order: Vec<String> = Vec::new();
+        for (i, conf) in [0.1f64, 0.5, 0.9].into_iter().enumerate() {
+            let mut m = nm(&format!("排序语料{i:02}"));
+            m.confidence = conf;
+            write_order.push(b.add_memory(&m).await.unwrap().id);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let shared = nm_scope("排序语料共享行", "team:eng");
+        write_order.push(b.add_memory(&shared).await.unwrap().id);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut ttl = nm("排序语料过期行");
+        ttl.expires_at =
+            Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
+        b.add_memory(&ttl).await.unwrap();
+
+        let list =
+            |o: MemoryOrder, view: Option<ScopeView>, scopes: Option<Vec<String>>, excl: bool| {
+                let b = Arc::clone(b);
+                async move {
+                    b.list_memories_ranged(
+                        None,
+                        None,
+                        scopes.as_deref(),
+                        None,
+                        None,
+                        None,
+                        view.as_ref(),
+                        None,
+                        excl,
+                        o,
+                        100,
+                        0,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+        // confidence 阶梯：降序首行 = 0.9、升序首行 = 0.1，且互为镜像
+        let desc = list(MemoryOrder::ConfidenceDesc, None, None, true).await;
+        let asc = list(MemoryOrder::ConfidenceAsc, None, None, true).await;
+        assert_eq!(desc.len(), 4, "[{name}] exclude 过期行后 4 行");
+        assert_eq!(desc[0].confidence, 0.9, "[{name}] 降序首行最可信");
+        assert_eq!(asc[0].confidence, 0.1, "[{name}] 升序首行最弱");
+        let mut rev = desc.clone();
+        rev.reverse();
+        assert_eq!(
+            asc.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            rev.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            "[{name}] 升降序互为镜像（tie-break 不破阶梯）"
+        );
+        // created_at 严格递增语料：CreatedDesc = 写入序倒排（4 行——
+        // shared 在阶梯后写入，exclude 面含它、只滤过期行）
+        let write_rev: Vec<String> = write_order.iter().rev().cloned().collect();
+        let cad = list(MemoryOrder::CreatedAtDesc, None, None, true).await;
+        assert_eq!(
+            cad.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            write_rev,
+            "[{name}] created_at 降序 = 写入序倒排"
+        );
+        // ModifiedAtDesc 缺省序与 CreatedDesc 同向（add 时两列同源）
+        let mad = list(MemoryOrder::ModifiedAtDesc, None, None, true).await;
+        assert_eq!(
+            mad.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            cad.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            "[{name}] modified 缺省序与 created 序同向"
+        );
+
+        // count 与 list 同参长度一致（全量面 4 行；过期滤行 3 行）
+        let cnt = b
+            .count_memories_ranged(None, None, None, None, None, None, None, None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(cnt, 4, "[{name}] count 全量面（含过期）= 行数");
+        let cnt_vis = b
+            .count_memories_ranged(None, None, None, None, None, None, None, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(cnt_vis, 5, "[{name}] count 全量面（excl=false 不滤）= 5 行");
+        // scope 前缀星语法同栈：personal:hjx* → 3
+        let cnt_scope = b
+            .count_memories_ranged(
+                None,
+                None,
+                Some(&["personal:hjx*".to_string()][..]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cnt_scope, 4, "[{name}] scope 前缀星 count 同栈（含过期行）");
+        // view 行级谓词同栈：bob（无 ACL 行）只见 team 行
+        let bob = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
+        let cnt_bob = b
+            .count_memories_ranged(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&bob),
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cnt_bob, 1, "[{name}] bob view count = team 1 行");
+        let list_bob = list(MemoryOrder::ModifiedAtDesc, Some(bob), None, false).await;
+        assert_eq!(
+            u64::try_from(list_bob.len()).unwrap(),
+            cnt_bob,
+            "[{name}] list len == count（窗口元数据一致性）"
+        );
+    }
+}
+
+/// `distinct_scopes` 可见性双后端等价（M113/R7-I①）：view None =
+/// 全可见字典序升序；普通用户 view 门下不可见 personal 不入候选
+/// （facet = 可见数据边界）；limit 截断保序。
+#[tokio::test]
+async fn distinct_scopes_visibility_equivalent_across_backends() {
+    let h = harness().await;
+    use crate::backend::ScopeView;
+    for (name, b) in &h.cases {
+        for sc in ["personal:hjx", "team:eng", "team:ops", "personal:carol"] {
+            b.add_memory(&nm_scope("facet 语料行", sc)).await.unwrap();
+        }
+        // 重复 scope 去重：同 scope 再落一行
+        b.add_memory(&nm_scope("facet 语料重复行", "team:eng"))
+            .await
+            .unwrap();
+
+        // 全可见面：字典序升序去重
+        let all = b.distinct_scopes(None, 100).await.unwrap();
+        assert_eq!(
+            all,
+            vec![
+                "personal:carol".to_string(),
+                "personal:hjx".to_string(),
+                "team:eng".to_string(),
+                "team:ops".to_string(),
+            ],
+            "[{name}] 全可见面字典序去重"
+        );
+        // bob（无 ACL 行）：非 personal 全可见、他人 personal 不可见
+        let bob = ScopeView::new("bob", b.list_acl().await.unwrap(), Vec::new(), Vec::new());
+        let vis = b.distinct_scopes(Some(&bob), 100).await.unwrap();
+        assert_eq!(
+            vis,
+            vec!["team:eng".to_string(), "team:ops".to_string()],
+            "[{name}] view 门 facet = 可见数据边界"
+        );
+        // limit 截断保序
+        let capped = b.distinct_scopes(None, 2).await.unwrap();
+        assert_eq!(capped.len(), 2, "[{name}] limit 截断");
+        assert_eq!(capped, all[..2].to_vec(), "[{name}] 截断保字典序头");
     }
 }

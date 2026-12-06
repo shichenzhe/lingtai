@@ -103,8 +103,8 @@ use handoffs::{
 };
 use memories::{
     ack_memory, add_memory, capture, deprecate_proposal, due_list, edit_proposal, get_memory,
-    index_view, list_memories, patch_memory, rollback, set_status, status_batch, upsert_by_source,
-    versions,
+    index_view, list_memories, patch_memory, rollback, scope_facets, set_status, status_batch,
+    upsert_by_source, versions,
 };
 use search::search;
 use transcripts::{add_transcript, list_transcripts, transcript_view};
@@ -124,6 +124,8 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
     let routes = Router::new()
         .route("/api/search", get(search))
         .route("/api/memories", post(add_memory).get(list_memories))
+        // scope 筛选 facet（M113/R7-I①）：列表 scope 下拉单源
+        .route("/api/scope-facets", get(scope_facets))
         .route("/api/memories/upsert-by-source", post(upsert_by_source))
         .route("/api/memories/{id}", get(get_memory).patch(patch_memory))
         .route("/api/memories/{id}/status", post(set_status))
@@ -470,10 +472,25 @@ pub(crate) struct StatsView {
     pub counts: lingtai_store::backend::StatsCounts,
     pub dream: Vec<(&'static str, Option<serde_json::Value>)>,
     pub tail: Vec<(String, String, String, String)>,
+    /// 三组时序（M113/R7-J 柱图数据源）：30 天零日补齐、days 轴共享。
+    pub daily: DailyCounts,
 }
 
+/// 时序柱图三组（R7-J）：`added` = memories.added；`approved` =
+/// memories.approved + conflicts.resolved **合并**（两 kind 同为人工
+/// 审核裁决的审计面，柱图一列承载）；`opened` = conflicts.opened。
+pub(crate) struct DailyCounts {
+    pub days: Vec<String>,
+    pub added: Vec<u64>,
+    pub approved: Vec<u64>,
+    pub opened: Vec<u64>,
+}
+
+/// daily 窗宽（R7-J）：30 天零日补齐，days 轴 = 今日往前含今日。
+const DAILY_DAYS: u32 = 30;
+
 /// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 五级最新 payload
-/// 回放 + 最近 20 条事件。
+/// 回放 + 最近 20 条事件 + 三组按日计数（30 天零日补齐）。
 pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
     let counts = lt.store.stats_counts().await?;
     let kinds: Vec<String> = DREAM_EVENT_KINDS.iter().map(|s| s.to_string()).collect();
@@ -484,10 +501,59 @@ pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
         .map(|(kind, (_, payload))| (&kind["dream.".len()..], payload))
         .collect();
     let tail = lt.store.list_recent_events(EVENTS_TAIL).await?;
+    // R7-J 三组：kind 清单单次下推（event_daily_counts 一次 IN 查询
+    // 承载三组），行按 kind 分桶后沿 days 轴补齐
+    let added_kinds = [lingtai_memory::events::EVENT_MEMORIES_ADDED];
+    let approved_kinds = [
+        lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+        lingtai_memory::events::EVENT_CONFLICT_RESOLVED,
+    ];
+    let opened_kinds = [lingtai_memory::events::EVENT_CONFLICT_OPENED];
+    let mut all_kinds: Vec<String> = Vec::new();
+    all_kinds.extend(
+        added_kinds
+            .iter()
+            .chain(approved_kinds.iter())
+            .chain(opened_kinds.iter())
+            .map(|s| s.to_string()),
+    );
+    let rows = lt.store.event_daily_counts(&all_kinds, DAILY_DAYS).await?;
+    let mut by_kind: std::collections::HashMap<&str, std::collections::HashMap<String, u64>> =
+        std::collections::HashMap::new();
+    for (kind, day, n) in &rows {
+        *by_kind
+            .entry(kind.as_str())
+            .or_default()
+            .entry(day.clone())
+            .or_insert(0) += n;
+    }
+    // days 轴：今日往前 30 天含今日（YYYY-MM-DD；两后端 day 形态同此）
+    let today = chrono::Utc::now().date_naive();
+    let days: Vec<String> = (0..i64::from(DAILY_DAYS))
+        .rev()
+        .map(|i| (today - chrono::Duration::days(i)).to_string())
+        .collect();
+    let take = |kinds: &[&str], days: &[String]| -> Vec<u64> {
+        days.iter()
+            .map(|d| {
+                kinds
+                    .iter()
+                    .filter_map(|k| by_kind.get(*k).and_then(|m| m.get(d)))
+                    .sum()
+            })
+            .collect()
+    };
+    let daily = DailyCounts {
+        added: take(&added_kinds, &days),
+        approved: take(&approved_kinds, &days),
+        opened: take(&opened_kinds, &days),
+        days,
+    };
     Ok(StatsView {
         counts,
         dream,
         tail,
+        daily,
     })
 }
 

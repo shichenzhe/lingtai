@@ -114,8 +114,19 @@ pub(super) async fn list_transcripts(
     };
     let limit = p.limit.unwrap_or(20).clamp(1, 100);
     let offset = p.offset.unwrap_or(0);
-    match st.lt.store.list_transcripts(&filter, limit, offset).await {
-        Ok(rows) => (StatusCode::OK, Json(rows)).into_response(),
+    // X-Total-Count（M113/R7-I②）：同过滤栈 COUNT——分页窗口元数据
+    // （与 /api/memories 列表同款响应头形态，前端「共 N 条」共用读法）
+    let res = tokio::try_join!(
+        st.lt.store.list_transcripts(&filter, limit, offset),
+        st.lt.store.count_transcripts(&filter),
+    );
+    match res {
+        Ok((rows, total)) => {
+            let mut resp = (StatusCode::OK, Json(rows)).into_response();
+            resp.headers_mut()
+                .insert("X-Total-Count", axum::http::HeaderValue::from(total));
+            resp
+        }
         Err(e) => error_response(e),
     }
 }

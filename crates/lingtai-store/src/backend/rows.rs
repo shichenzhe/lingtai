@@ -164,6 +164,38 @@ impl KnnFilter {
     }
 }
 
+/// 列表排序键（M113/R7-I③ REST `?order=` 面）：变体 = 列 + 方向的
+/// 白名单闭集——store 层映射硬编码 ORDER BY 片段（零字符串拼接注入面），
+/// 恒附 `, id ASC` tie-break（分页确定性）。缺省语义 = `ModifiedAtDesc`
+/// （既有固定序零漂移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryOrder {
+    /// 修改时间降序（既有缺省序）。
+    ModifiedAtDesc,
+    /// 创建时间降序。
+    CreatedAtDesc,
+    /// 创建时间升序。
+    CreatedAtAsc,
+    /// 置信度降序。
+    ConfidenceDesc,
+    /// 置信度升序。
+    ConfidenceAsc,
+}
+
+impl MemoryOrder {
+    /// ORDER BY 片段（硬编码白名单——调用方不可注入任意列名）；
+    /// 恒附 id 升序 tie-break。
+    pub fn sql_fragment(self) -> &'static str {
+        match self {
+            Self::ModifiedAtDesc => "modified_at DESC, id ASC",
+            Self::CreatedAtDesc => "created_at DESC, id ASC",
+            Self::CreatedAtAsc => "created_at ASC, id ASC",
+            Self::ConfidenceDesc => "confidence DESC, id ASC",
+            Self::ConfidenceAsc => "confidence ASC, id ASC",
+        }
+    }
+}
+
 /// `/api/stats` 的计数聚合：单条聚合查询（GROUP BY/COUNT 下推，
 /// 不逐行拉回 Rust 计数）的读侧产物。`memories_by_type` / `by_status`
 /// 只含**在场取值**（GROUP BY 语义，零计数取值不出现），按 key 升序

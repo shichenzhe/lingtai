@@ -17,7 +17,9 @@ use lingtai_search::engine::{
 use lingtai_search::index::{MemFilter, SearchHit, TranscriptIndexer};
 use lingtai_search::timeannot;
 use lingtai_search::vector::{Embedder, Reranker};
-use lingtai_store::backend::{NewEdge, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
+use lingtai_store::backend::{
+    MemoryOrder, NewEdge, ScopeView, StoreBackend, TranscriptUpsert, VersionRow,
+};
 use lingtai_store::export;
 use lingtai_store::sqlite::SqliteStore;
 use lingtai_types::model::{
@@ -728,6 +730,7 @@ impl Lingtai {
                 None,
                 None,
                 true,
+                MemoryOrder::ModifiedAtDesc,
                 limit,
                 0,
             )

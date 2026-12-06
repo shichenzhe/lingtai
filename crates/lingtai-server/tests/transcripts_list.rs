@@ -638,3 +638,70 @@ async fn row_id_drilldown_zero_regression() {
     assert_eq!(body["content"], content, "下钻全文：{body}");
     assert_eq!(body["owner"], "default", "下钻 owner：{body}");
 }
+
+/// M113/R7-I② transcripts 列表 X-Total-Count：同过滤栈 COUNT——
+/// limit 小于 total 时头值不变（窗口元数据与页内行数解耦）；
+/// 普通用户 owner 硬门同步生效于计数（只数本人行）。
+#[tokio::test]
+async fn total_count_header_window_decoupled() {
+    let data = DataDir::new();
+    let (app, lt) = common::authed_test_app(data.path(), BOOTSTRAP);
+    seed_at(
+        &lt,
+        "default",
+        "m1",
+        "pA",
+        "s1",
+        "甲正文",
+        "2026-03-01T10:00:00Z",
+    )
+    .await;
+    seed_at(
+        &lt,
+        "default",
+        "m2",
+        "pA",
+        "s2",
+        "乙正文",
+        "2026-03-02T10:00:00Z",
+    )
+    .await;
+    seed_at(
+        &lt,
+        "alice",
+        "m3",
+        "pA",
+        "s3",
+        "丙正文（他人行）",
+        "2026-03-03T10:00:00Z",
+    )
+    .await;
+
+    let total_of = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {BOOTSTRAP}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.headers()
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .expect("X-Total-Count 在场")
+        }
+    };
+    // 超管全量 = 3；limit=1 窗口头值仍 3（解耦）
+    assert_eq!(total_of("/api/transcripts").await, 3);
+    assert_eq!(total_of("/api/transcripts?limit=1").await, 3);
+    // 过滤栈同步进计数
+    assert_eq!(total_of("/api/transcripts?project=pA").await, 3);
+    assert_eq!(total_of("/api/transcripts?owner=alice").await, 1);
+}

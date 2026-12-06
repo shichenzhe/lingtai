@@ -1,7 +1,7 @@
 //! memories 域双后端等价用例（CRUD/提案状态机/版本回滚/as-of）。
 
 use super::harness::*;
-use crate::backend::StoreBackend;
+use crate::backend::{MemoryOrder, StoreBackend};
 use chrono::{DateTime, Utc};
 use lingtai_types::model::{
     CoreError, EDIT_PROPOSAL_POINTER_PREFIX, Memory, MemoryStatus, MemoryType, NewMemory,
@@ -43,7 +43,20 @@ async fn memory_ttl_semantics_pg() {
     );
     // 列表 exclude 面隐身 / 全量面可见
     let vis = s
-        .list_memories_ranged(None, None, None, None, None, None, None, None, true, 100, 0)
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            MemoryOrder::ModifiedAtDesc,
+            100,
+            0,
+        )
         .await
         .unwrap();
     let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
@@ -51,7 +64,18 @@ async fn memory_ttl_semantics_pg() {
     assert!(ids.contains(&l.id.as_str()) && ids.contains(&f.id.as_str()));
     let all = s
         .list_memories_ranged(
-            None, None, None, None, None, None, None, None, false, 100, 0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            MemoryOrder::ModifiedAtDesc,
+            100,
+            0,
         )
         .await
         .unwrap();

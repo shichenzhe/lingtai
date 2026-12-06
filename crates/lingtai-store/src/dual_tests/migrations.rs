@@ -1,7 +1,7 @@
 //! PG 迁移自愈与版本门用例（重连探针重放）。
 
 use super::harness::*;
-use crate::backend::{KnnFilter, Role, Visibility, canonical_edge};
+use crate::backend::{KnnFilter, MemoryOrder, Role, Visibility, canonical_edge};
 use crate::pg::{Bm25Backend, PG_GUARD, PG_SCHEMA_VERSION, PgStore};
 use lingtai_types::model::{HandoffStatus, NewHandoff};
 use sqlx::Row;
@@ -1188,7 +1188,20 @@ async fn pg_memories_ttl_self_heal() {
     gone.expires_at = Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
     let g = s2.add_memory(&gone).await.unwrap();
     let vis = s2
-        .list_memories_ranged(None, None, None, None, None, None, None, None, true, 100, 0)
+        .list_memories_ranged(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            MemoryOrder::ModifiedAtDesc,
+            100,
+            0,
+        )
         .await
         .unwrap();
     let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();

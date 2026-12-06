@@ -159,7 +159,18 @@ impl SqliteStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         self.list_memories_ranged(
-            type_, status, scope, not_type, not_scope, None, None, None, false, limit, offset,
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            None,
+            None,
+            None,
+            false,
+            MemoryOrder::ModifiedAtDesc,
+            limit,
+            offset,
         )
     }
 
@@ -234,34 +245,25 @@ impl SqliteStore {
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
+        order: MemoryOrder,
         limit: u32,
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         use rusqlite::types::Value as Sv;
         // scope 段逐段归一（尾星语法；列表化——任一段纯星 Invalid；
-        // A7 not_scope 同归一）
-        let sels: Option<Vec<ScopeSel>> = match scope {
-            Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
-            None => None,
-        };
-        let not_sels: Option<Vec<ScopeSel>> = match not_scope {
-            Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
-            None => None,
-        };
-        let mq = crate::query_ir::MemQuery {
-            types: type_,
-            not_types: not_type,
+        // A7 not_scope 同归一）与 WHERE 构造单源 mem_where_clause
+        let (where_clause, ir_binds) = mem_where_clause(
+            type_,
             status,
-            scopes: sels.as_deref(),
-            not_scopes: not_sels.as_deref(),
+            scope,
+            not_type,
+            not_scope,
             tags,
-            source_prefix: None,
+            None,
             view,
             range,
             exclude_expired,
-        };
-        let (where_clause, ir_binds) =
-            crate::query_ir::build_memories_where(&mq, &crate::query_ir::SqliteDialect);
+        )?;
         // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
         let base = ir_binds.len();
         let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
@@ -270,21 +272,11 @@ impl SqliteStore {
         // 在场时以 `WHERE 1=1` 承接（语义不变，纯承接形态）
         let sql = format!(
             "SELECT {MEMORY_COLS} FROM memories{where_clause}
-             ORDER BY modified_at DESC, id ASC LIMIT {lim} OFFSET {off}"
+             ORDER BY {} LIMIT {lim} OFFSET {off}",
+            order.sql_fragment()
         );
         // 绑定序 = 占位编号序 + 尾部分页两参（u32 与 i64 同 INTEGER 存储）
-        let mut binds: Vec<Sv> = ir_binds
-            .iter()
-            .map(|a| match a {
-                crate::query_ir::BoundArg::Text(s) => Sv::Text(s.clone()),
-                crate::query_ir::BoundArg::Int(i) => Sv::Integer(*i),
-                // SqliteDialect 时间绑定恒 TEXT；本臂为穷尽性而在——映射回
-                // 库内规范纳秒形态（诚实不可达路径）
-                crate::query_ir::BoundArg::DateTime(dt) => {
-                    Sv::Text(dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-                }
-            })
-            .collect();
+        let mut binds: Vec<Sv> = sv_binds(&ir_binds);
         binds.push(Sv::Integer(i64::from(limit)));
         binds.push(Sv::Integer(i64::from(offset)));
         let refs: Vec<&dyn rusqlite::ToSql> =
@@ -297,11 +289,73 @@ impl SqliteStore {
         Ok(rows)
     }
 
-    /// `?source=` 窄查询（trait 面 [`StoreBackend::list_memories_by_source`]）：
-    /// MemQuery 只装 `source_prefix`/`view`/`status` 三谓词（其余 None——
-    /// 窄面不组合既有过滤栈），WHERE 构造单源 query_ir；`ORDER BY id ASC`
-    /// （[`SqliteStore::memories_by_source_prefix`] 同序——反查面 id 稳定序）
-    /// + SQL 分页窗口（过滤后行集取窗）。
+    /// 同过滤栈行数计数（trait 面 [`StoreBackend::count_memories_ranged`]）：
+    /// WHERE 构造单源 [`query_ir::build_memories_where`]（与列表完全同栈，
+    /// 零 limit/offset/order——计数与窗口/排序正交）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn count_memories_ranged(
+        &self,
+        type_: Option<&[MemoryType]>,
+        status: Option<&MemoryStatus>,
+        scope: Option<&[String]>,
+        not_type: Option<&[MemoryType]>,
+        not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
+        view: Option<&ScopeView>,
+        range: Option<&TimeRange>,
+        exclude_expired: bool,
+        source: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        use rusqlite::types::Value as Sv;
+        let (where_clause, ir_binds) = mem_where_clause(
+            type_,
+            status,
+            scope,
+            not_type,
+            not_scope,
+            tags,
+            source,
+            view,
+            range,
+            exclude_expired,
+        )?;
+        let sql = format!("SELECT COUNT(*) FROM memories{where_clause}");
+        let binds: Vec<Sv> = sv_binds(&ir_binds);
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let conn = self.inner.conn.lock().unwrap();
+        let n: i64 = conn.query_row(&sql, refs.as_slice(), |r| r.get(0))?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// 可见 scope 去重清单（trait 面 [`StoreBackend::distinct_scopes`]）：
+    /// MemQuery 只装 view 谓词（行级可见性是 facet 的正确边界——不可见
+    /// scope 不入候选），`SELECT DISTINCT scope` 字典序截 limit。
+    pub(crate) fn distinct_scopes(
+        &self,
+        view: Option<&ScopeView>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        use rusqlite::types::Value as Sv;
+        let (where_clause, ir_binds) =
+            mem_where_clause(None, None, None, None, None, None, None, view, None, false)?;
+        let base = ir_binds.len();
+        let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
+        let sql = format!(
+            "SELECT DISTINCT scope FROM memories{where_clause} ORDER BY scope ASC LIMIT {lim}"
+        );
+        let mut binds: Vec<Sv> = sv_binds(&ir_binds);
+        binds.push(Sv::Integer(i64::from(limit)));
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub(crate) fn list_memories_by_source(
         &self,
         source_prefix: &str,
@@ -311,20 +365,18 @@ impl SqliteStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         use rusqlite::types::Value as Sv;
-        let mq = crate::query_ir::MemQuery {
-            types: None,
-            not_types: None,
+        let (where_clause, ir_binds) = mem_where_clause(
+            None,
             status,
-            scopes: None,
-            not_scopes: None,
-            tags: None,
-            source_prefix: Some(source_prefix),
+            None,
+            None,
+            None,
+            None,
+            Some(source_prefix),
             view,
-            range: None,
-            exclude_expired: false,
-        };
-        let (where_clause, ir_binds) =
-            crate::query_ir::build_memories_where(&mq, &crate::query_ir::SqliteDialect);
+            None,
+            false,
+        )?;
         let base = ir_binds.len();
         let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
         let off = crate::query_ir::SqliteDialect.placeholder(base + 2);
@@ -332,16 +384,7 @@ impl SqliteStore {
             "SELECT {MEMORY_COLS} FROM memories{where_clause}
              ORDER BY id ASC LIMIT {lim} OFFSET {off}"
         );
-        let mut binds: Vec<Sv> = ir_binds
-            .iter()
-            .map(|a| match a {
-                crate::query_ir::BoundArg::Text(s) => Sv::Text(s.clone()),
-                crate::query_ir::BoundArg::Int(i) => Sv::Integer(*i),
-                crate::query_ir::BoundArg::DateTime(dt) => {
-                    Sv::Text(dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-                }
-            })
-            .collect();
+        let mut binds: Vec<Sv> = sv_binds(&ir_binds);
         binds.push(Sv::Integer(i64::from(limit)));
         binds.push(Sv::Integer(i64::from(offset)));
         let refs: Vec<&dyn rusqlite::ToSql> =
@@ -839,6 +882,65 @@ impl SqliteStore {
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
                            trigger_at, fired_at";
+
+/// 列表/计数/facet 共用的 MemQuery 装配 + WHERE 构造（单源
+/// [`query_ir::build_memories_where`]——谓词栈三消费面完全同栈）。
+/// `source_prefix` 由窄查询调用方传入（宽栈恒 None）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mem_where_clause<'a>(
+    type_: Option<&'a [MemoryType]>,
+    status: Option<&'a MemoryStatus>,
+    scope: Option<&'a [String]>,
+    not_type: Option<&'a [MemoryType]>,
+    not_scope: Option<&'a [String]>,
+    tags: Option<&'a [String]>,
+    source_prefix: Option<&'a str>,
+    view: Option<&'a ScopeView>,
+    range: Option<&'a TimeRange>,
+    exclude_expired: bool,
+) -> anyhow::Result<(String, Vec<crate::query_ir::BoundArg>)> {
+    let sels: Option<Vec<ScopeSel>> = match scope {
+        Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
+        None => None,
+    };
+    let not_sels: Option<Vec<ScopeSel>> = match not_scope {
+        Some(segs) => Some(crate::query_ir::parse_scope_sels(segs)?),
+        None => None,
+    };
+    let mq = crate::query_ir::MemQuery {
+        types: type_,
+        not_types: not_type,
+        status,
+        scopes: sels.as_deref(),
+        not_scopes: not_sels.as_deref(),
+        tags,
+        source_prefix,
+        view,
+        range,
+        exclude_expired,
+    };
+    Ok(crate::query_ir::build_memories_where(
+        &mq,
+        &crate::query_ir::SqliteDialect,
+    ))
+}
+
+/// IR 绑定参数 → rusqlite 值（列表/计数/facet 三面共用映射）。
+pub(super) fn sv_binds(ir_binds: &[crate::query_ir::BoundArg]) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value as Sv;
+    ir_binds
+        .iter()
+        .map(|a| match a {
+            crate::query_ir::BoundArg::Text(s) => Sv::Text(s.clone()),
+            crate::query_ir::BoundArg::Int(i) => Sv::Integer(*i),
+            // SqliteDialect 时间绑定恒 TEXT；本臂为穷尽性而在——映射回
+            // 库内规范纳秒形态（诚实不可达路径）
+            crate::query_ir::BoundArg::DateTime(dt) => {
+                Sv::Text(dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+            }
+        })
+        .collect()
+}
 
 /// INSERT 一行记忆并返回带 id/时间戳的 Memory（自 add_memory 抽出
 /// 供提案行复用；调用方持锁形态自由——`&Connection` 对 `&Transaction`

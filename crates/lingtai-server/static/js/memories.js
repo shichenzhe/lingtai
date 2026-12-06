@@ -1,12 +1,13 @@
-// 记忆库浏览（AntD 风格静态前端）：筛选 + 分页；行点击进独立详情页
-// 数据面：GET /api/memories?type&status&scope&limit&offset&include_expired
+// 记忆库浏览（AntD 风格静态前端）：筛选 + 排序 + 分页；行点击进独立详情页
+// 数据面：GET /api/memories?type&status&scope&order&limit&offset&include_expired
+//        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
-import { $, api, esc, init } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
 const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
-const filters = { scope: "", type: "", status: "", include_expired: false };
+const filters = { scope: "", type: "", status: "", include_expired: false, order: "" };
 
 const app = init({
   active: "/app/memories", area: t("common.area.default"), crumb: t("nav.memories"),
@@ -27,16 +28,17 @@ const STATUS_TAG = {
   conflict: `<span class="lt-tag red">${t("mem.status.conflict")}</span>`,
   archived: `<span class="lt-tag default">${t("mem.status.archived")}</span>`,
 };
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 // R7-D URL-as-state：载入时 URLSearchParams 初始化，reload 时
-// replaceState 同步（页内筛选动作不产生历史条目；分享/刷新不丢）
+// replaceState 同步（页内筛选动作不产生历史条目；分享/刷新不丢）。
+// R7-I③ 排序同进 URL（order 白名单 wire 值直存）。
 function loadUrl() {
   const p = new URLSearchParams(location.search);
   filters.scope = p.get("scope") ?? "";
   filters.type = p.get("type") ?? "";
   filters.status = p.get("status") ?? "";
   filters.include_expired = p.get("include_expired") === "1";
+  filters.order = p.get("order") ?? "";
   state.offset = Math.max(0, parseInt(p.get("offset") ?? "0", 10) || 0);
 }
 function syncUrl() {
@@ -45,8 +47,18 @@ function syncUrl() {
   if (filters.type) qs.set("type", filters.type);
   if (filters.status) qs.set("status", filters.status);
   if (filters.include_expired) qs.set("include_expired", "1");
+  if (filters.order) qs.set("order", filters.order);
   if (state.offset) qs.set("offset", String(state.offset));
   history.replaceState(null, "", qs.toString() ? `?${qs}` : location.pathname);
+}
+
+// R7-I① scope facet 清单（/api/scope-facets 从可见数据取 facet——
+// 下拉零手输）；失败静默 []（下拉退化手输 input——见 render 分支）
+async function loadScopeFacets() {
+  try {
+    const j = await api("/api/scope-facets");
+    state.facets = Array.isArray(j?.scopes) ? j.scopes : [];
+  } catch { state.facets = null; }
 }
 
 async function reload() {
@@ -59,10 +71,14 @@ async function reload() {
     if (filters.type) qs.set("type", filters.type);
     if (filters.status) qs.set("status", filters.status);
     if (filters.include_expired) qs.set("include_expired", "true");
+    if (filters.order) qs.set("order", filters.order);
     qs.set("limit", String(PAGE + 1));
     qs.set("offset", String(state.offset));
-    const rows = await api(`/api/memories?${qs}`);
-    state.total = state.offset + rows.length;
+    const { data: rows, headers } = await apiMeta(`/api/memories?${qs}`);
+    // R7-I②「共 N 条」：头值 = 过滤后行集大小（与窗口行数解耦）；
+    // 头缺席（旧形态响应）降级 null——pager 不渲染 total 段
+    const total = parseInt(headers.get("x-total-count") ?? "", 10);
+    state.total = Number.isNaN(total) ? null : total;
     state.hasNext = rows.length > PAGE;
     state.rows = rows.slice(0, PAGE);
     state.loading = false;
@@ -71,13 +87,44 @@ async function reload() {
   if (state.loading) state.loading = false;
 }
 
+// R7-I③ 表头排序点击循环：modified_at（单态）→；created_at ⇄
+// created_at_asc；confidence ⇄ confidence_asc。同列再点反向。
+function cycleSort(col) {
+  const order = filters.order;
+  if (col === "modified_at") return order === "modified_at" ? "" : "modified_at";
+  if (col === "created_at") {
+    return order === "created_at" ? "created_at_asc"
+      : order === "created_at_asc" ? "" : "created_at";
+  }
+  return order === "confidence" ? "confidence_asc"
+    : order === "confidence_asc" ? "" : "confidence";
+}
+function sortMark(col) {
+  const o = filters.order;
+  if (o === col) return " ▼";
+  if (col === "created_at" && o === "created_at_asc") return " ▲";
+  if (col === "confidence" && o === "confidence_asc") return " ▲";
+  return "";
+}
+
 function render() {
+  // scope 控件：facets 在场 = 下拉（零手输；URL scope 不在清单时
+  // append 临时 option 保状态）；facets 缺席（接口失败）= 退化 input
+  const scopes = state.facets ?? [];
+  const scopeCtl = state.facets
+    ? `<select class="lt-select" name="scope">
+        <option value="">${t("mem.opt.all")}</option>
+        ${scopes.map((s) => `<option value="${esc(s)}"${filters.scope === s ? " selected" : ""}>${esc(s)}</option>`).join("")}
+        ${filters.scope && !scopes.includes(filters.scope)
+          ? `<option value="${esc(filters.scope)}" selected>${esc(filters.scope)}</option>` : ""}
+      </select>`
+    : `<input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="personal:default">`;
+
   const filterBar = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-body" style="padding:14px 20px">
     <form id="filter-form" class="lt-form" style="grid-template-columns: repeat(auto-fit,minmax(150px,1fr))">
-      <div class="lt-field"><label>${t("mem.f.scope")}</label>
-        <input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="personal:default"></div>
+      <div class="lt-field"><label>${t("mem.f.scope")}</label>${scopeCtl}</div>
       <div class="lt-field"><label>${t("mem.f.type")}</label>
         <select class="lt-select" name="type">
           <option value="">${t("mem.opt.all")}</option>
@@ -106,10 +153,13 @@ function render() {
   </div>
 </div>`;
 
+  const sortable = (col, label) =>
+    `<th class="sortable" data-sort="${col}" title="${t("mem.sort.hint")}">${label}${sortMark(col)}</th>`;
   const table = state.rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("mem.h.title")}</th><th>${t("mem.h.type")}</th><th>${t("mem.h.scope")}</th>
-        <th>${t("mem.h.status")}</th><th>${t("mem.h.conf")}</th><th>${t("mem.h.modified")}</th></tr></thead>
+        <th>${t("mem.h.status")}</th>${sortable("confidence", t("mem.h.conf"))}
+        ${sortable("created_at", t("mem.h.created"))}${sortable("modified_at", t("mem.h.modified"))}</tr></thead>
       <tbody>${state.rows.map((m) => `
         <tr class="rowlink" data-x="${esc(m.id)}" title="${t("mem.rowdetail")}">
           <td class="strong" style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
@@ -118,15 +168,21 @@ function render() {
           <td><code>${esc(m.scope)}</code></td>
           <td>${STATUS_TAG[m.status] ?? esc(m.status)}</td>
           <td>${(m.confidence ?? 0).toFixed(2)}</td>
-          <td class="text-body-3">${esc(fmtAt(m.modified_at))}</td>
+          <td class="text-body-3" style="white-space:nowrap">${relAt(m.created_at)}</td>
+          <td class="text-body-3" style="white-space:nowrap">${relAt(m.modified_at)}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
-       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("mem.empty")}</div>`;
+       <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("mem.empty")}
+       <div class="cta">${t("mem.empty.cta")}<pre>${t("mem.empty.cmd")}</pre></div></div>`;
 
+  // R7-I② pager：total 在场 = 「共 N 条 · 第 from–to 条」；缺席沿用区间
+  const range = state.total != null
+    ? t("mem.total", { n: state.total }) + " · " + t("mem.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) })
+    : t("mem.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) });
   const pager = `
 <div class="lt-pager">
-  <span class="lt-tag default no-dot">${t("mem.range", { from: esc(state.offset + 1), to: esc(state.offset + state.rows.length) })}</span>
+  <span class="lt-tag default no-dot">${range}</span>
   <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>${t("mem.prev")}</button>
   <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("mem.next")}</button>
 </div>`;
@@ -143,7 +199,8 @@ ${pager}`;
 
   const rst = $("btn-reset");
   if (rst) rst.onclick = () => {
-    filters.scope = ""; filters.type = ""; filters.status = ""; filters.include_expired = false;
+    filters.scope = ""; filters.type = ""; filters.status = "";
+    filters.include_expired = false; filters.order = "";
     state.offset = 0;
     reload();
   };
@@ -158,6 +215,13 @@ ${pager}`;
     state.offset = 0;
     reload();
   };
+  for (const th of document.querySelectorAll("th.sortable")) {
+    th.onclick = () => {
+      filters.order = cycleSort(th.dataset.sort);
+      state.offset = 0;
+      reload();
+    };
+  }
   for (const b of document.querySelectorAll("[data-pg]")) {
     b.onclick = () => {
       if (b.dataset.pg === "prev") state.offset = Math.max(0, state.offset - PAGE);
@@ -171,4 +235,4 @@ ${pager}`;
 }
 
 loadUrl();
-reload();
+loadScopeFacets().then(reload);

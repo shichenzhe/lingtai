@@ -6,7 +6,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use lingtai_mcp::{MemoryAddRequest, MemoryDto, SessionCaptureEvent, capture_event};
-use lingtai_store::backend::{Role, ScopeSel, TimeRange, normalize_bound};
+use lingtai_store::backend::{MemoryOrder, Role, ScopeSel, TimeRange, normalize_bound};
 use lingtai_types::model::{CoreError, Memory, MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use serde::Deserialize;
 
@@ -700,6 +700,30 @@ pub(super) struct ListQuery {
     /// true 显式含过期（治理/巡检面）；与 transcripts `include_purged`
     /// 同款语义形态。
     include_expired: Option<bool>,
+    /// 排序键（M113/R7-I③，白名单闭集）：`modified_at`（缺省，
+    /// ModifiedAtDesc 零漂移）/`created_at`（新→旧）/`created_at_asc`
+    /// （旧→新）/`confidence`（高→低）/`confidence_asc`（低→高）。
+    /// 恒附 `id ASC` tie-break（同刻确定性次序）。非法值 400。
+    order: Option<String>,
+}
+
+/// `?order=` 白名单闭集解析（R7-I③）：裸列名 = 降序（时间降序
+/// 「最新在前」/ 置信度降序「最可信在前」直觉缺省），`_asc` 后缀 =
+/// 升序。未知值 `CoreError::Invalid` → 400（与 type/status 同款严格式）。
+fn parse_order(s: Option<&str>) -> anyhow::Result<MemoryOrder> {
+    Ok(match s {
+        None | Some("modified_at") => MemoryOrder::ModifiedAtDesc,
+        Some("created_at") => MemoryOrder::CreatedAtDesc,
+        Some("created_at_asc") => MemoryOrder::CreatedAtAsc,
+        Some("confidence") => MemoryOrder::ConfidenceDesc,
+        Some("confidence_asc") => MemoryOrder::ConfidenceAsc,
+        Some(other) => {
+            return Err(anyhow::Error::new(CoreError::Invalid(format!(
+                "invalid `order` value `{other}`; allowed: \
+                 modified_at, created_at, created_at_asc, confidence, confidence_asc"
+            ))));
+        }
+    })
 }
 
 pub(super) async fn list_memories(
@@ -790,6 +814,11 @@ pub(super) async fn list_memories(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // 排序键（R7-I③ 白名单闭集；缺省 modified_at 降序零漂移）
+    let order = match parse_order(p.order.as_deref()) {
+        Ok(o) => o,
+        Err(e) => return error_response(e),
+    };
     let limit = u32::try_from(p.limit.unwrap_or(100).max(1)).unwrap_or(u32::MAX);
     let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
     let lt = Arc::clone(&st.lt);
@@ -807,20 +836,57 @@ pub(super) async fn list_memories(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-    let res: anyhow::Result<Vec<MemoryDto>> = async {
+    let res: anyhow::Result<(Vec<MemoryDto>, u64)> = async {
         // type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
         // Task 2 的事，本处机械适配形态）。list 面 wire 不扩
         // （只动 /api/search），not_* 恒 None（零漂移）。
         // source= 走窄路径（M108）：前缀过滤 + view 行级谓词 + status
         // 下推进 SQL，分页窗口同在过滤后行集上取。
-        let mems = if let Some(src) = p.source.as_deref() {
-            lt.store
+        // X-Total-Count（M113/R7-I②）：同过滤栈 COUNT（窗口/排序正交
+        // ——source 窄路径也复用 count_memories_ranged 的 source 谓词）。
+        let (mems, total) = if let Some(src) = p.source.as_deref() {
+            let total = lt
+                .store
+                .count_memories_ranged(
+                    None,
+                    status.as_ref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    view.as_ref(),
+                    None,
+                    false,
+                    Some(src),
+                )
+                .await?;
+            let mems = lt
+                .store
                 .list_memories_by_source(src, view.as_ref(), status.as_ref(), limit, offset)
-                .await?
+                .await?;
+            (mems, total)
         } else {
             let type_list = type_.map(|t| vec![t]);
             let scope_list = p.scope.clone().map(|s| vec![s]);
-            lt.store
+            let total = lt
+                .store
+                .count_memories_ranged(
+                    type_list.as_deref(),
+                    status.as_ref(),
+                    scope_list.as_deref(),
+                    None,
+                    None,
+                    tags_list.as_deref(),
+                    view.as_ref(),
+                    range.as_ref(),
+                    // 缺省滤 TTL 过期行；include_expired=true
+                    // 显式含过期（SQL 下推——与列表同栈）
+                    !p.include_expired.unwrap_or(false),
+                    None,
+                )
+                .await?;
+            let mems = lt
+                .store
                 .list_memories_ranged(
                     type_list.as_deref(),
                     status.as_ref(),
@@ -833,16 +899,23 @@ pub(super) async fn list_memories(
                     // 缺省滤 TTL 过期行；include_expired=true
                     // 显式含过期（SQL 下推——分页窗口在过滤后行集上取）
                     !p.include_expired.unwrap_or(false),
+                    order,
                     limit,
                     offset,
                 )
-                .await?
+                .await?;
+            (mems, total)
         };
-        Ok(mems.iter().map(to_dto).collect())
+        Ok((mems.iter().map(to_dto).collect(), total))
     }
     .await;
     match res {
-        Ok(dtos) => (StatusCode::OK, Json(dtos)).into_response(),
+        Ok((dtos, total)) => {
+            let mut resp = (StatusCode::OK, Json(dtos)).into_response();
+            resp.headers_mut()
+                .insert("X-Total-Count", axum::http::HeaderValue::from(total));
+            resp
+        }
         Err(e) => error_response(e),
     }
 }
@@ -1285,6 +1358,40 @@ pub(super) async fn due_list(
             )
                 .into_response()
         }
+        Err(e) => error_response(e),
+    }
+}
+
+/// scope facet 窗宽上限（M113/R7-I①）：防病态多 scope 面撑爆
+/// 下拉（facet 源从可见数据取，超管全库面即上限兜底）。
+const SCOPE_FACET_LIMIT: u32 = 200;
+
+/// GET /api/scope-facets：用户可见 scope 去重清单（M113/R7-I① 列表
+/// scope 筛选 facet——业界 filter dropdown 从**可见数据**取 facet，而非
+/// 超管门的全库 scope_meta）。门 = 已认证（同 GET /api/memories 无
+/// scope 面）：超管/无鉴权 `scope_view()` None = 全可见；普通用户 =
+/// 行级可见谓词下推（不可见 scope 不入候选）。字典序升序截
+/// [`SCOPE_FACET_LIMIT`] 行。
+pub(super) async fn scope_facets(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    let guard = match guard_of(&st, auth).await {
+        Ok(g) => g,
+        Err(resp) => return resp,
+    };
+    let view = guard.scope_view();
+    match st
+        .lt
+        .store
+        .distinct_scopes(view.as_ref(), SCOPE_FACET_LIMIT)
+        .await
+    {
+        Ok(scopes) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "scopes": scopes })),
+        )
+            .into_response(),
         Err(e) => error_response(e),
     }
 }
