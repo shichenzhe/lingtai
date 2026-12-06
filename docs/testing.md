@@ -509,6 +509,9 @@ On the colima dev profile:
 - Do not configure `LINGTAI_TEST_PG_RESTORE_DSN` with a read-only user (the snapshot restore cases go red with 42501).
 - The two lingtai-cli watch daemon deadline cases are load-sensitive (occasional timeouts under heavy load).
 - Serve multi-user fixtures all create accounts via the DB (same path as production).
+- A test-all "hang" under host load > 4 is actually IO starvation of the slow cases (serial tantivy writes), not a code regression — check `uptime` first and re-run in a low-load window (batch-15b empirically confirmed); test-all prints a startup WARN above load1 4.
+- The pre-commit hook (`.githooks/pre-commit`) rustfmt-normalizes staged `.rs` files so the fmt gate never burns a review round — activate per machine with `git config core.hooksPath .githooks` (escape hatch `--no-verify`; files diverging between index and worktree are skipped with a warning, never swept into the commit).
+- The host has no psql/pg_dump: accept-m3 segments B/C run through a container shim — the DSN rewrite happens inside the shim (`127.0.0.1:15436` → `localhost:5432`, serve keeps using the host DSN), psql executes via `docker --context colima-dev exec -i lingtai-pg17-all psql`, then `PATH=/tmp/lingtai-accept-bin:$PATH LINGTAI_ACCEPT_PG_DSN=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test scripts/accept-m3.sh`. pg_dump/pg_restore stay unshimmed (the two snapshot assertions SKIP by design).
 
 ## 6. Process records
 

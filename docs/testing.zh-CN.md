@@ -505,6 +505,9 @@ colima dev profile 上：
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 - lingtai-cli watch daemon deadline 两例为负载敏感用例（高压下偶发超时）。
 - serve 多用户夹具全部走 DB 建号（生产同链路）。
+- 宿主 load>4 时全量「挂死」实为慢用例（tantivy 串行写）IO 饥饿，非代码回归——先 `uptime` 看负载、低峰窗错峰重跑（批 15b 实证）；test-all 启动时 load1>4 会打 WARN。
+- pre-commit hook（`.githooks/pre-commit`）对暂存 .rs 过 rustfmt——落码即归一，终审 fmt 门禁零回合；每台机器激活一次：`git config core.hooksPath .githooks`（逃生口 `--no-verify`；暂存/工作树不一致的文件跳过并告警，不会卷入提交）。
+- 宿主无 psql/pg_dump：accept-m3 段 B/C 走容器垫片——DSN 重写在垫片内（`127.0.0.1:15436` → `localhost:5432`，serve 侧仍用宿主 DSN），psql 经 `docker --context colima-dev exec -i lingtai-pg17-all psql` 执行，再 `PATH=/tmp/lingtai-accept-bin:$PATH LINGTAI_ACCEPT_PG_DSN=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test scripts/accept-m3.sh`；pg_dump/pg_restore 不垫（两断言按设计 SKIP）。
 
 ## 6. 过程记录
 
