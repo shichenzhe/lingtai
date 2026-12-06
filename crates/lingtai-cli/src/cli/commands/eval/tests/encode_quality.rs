@@ -8,15 +8,56 @@ use crate::cli::commands::eval::encode_quality::{
 
 // ---- 装载与校验（spec §3.1 / §7-1） ----
 
-/// 内嵌金标可装载且结构合法（首批 3 条种子，Task 6 扩到 19）。
+/// 内嵌金标可装载且结构合法（建库批 19 条，七类分布按 spec §3.2）。
 #[test]
 fn gold_embedded_loads_and_is_valid() {
     let c = parse_gold(ENCODE_GOLD_JSON).unwrap();
     assert!(c.version >= 1);
-    assert!(c.cases.len() >= 3, "首批种子至少 3 条");
+    assert_eq!(c.cases.len(), 19, "建库定稿 19 条（spec §3.2）");
     // transcript 非空且含会话轮次标记（hooks 上报形态）
     for case in &c.cases {
         assert!(!case.transcript.trim().is_empty(), "{}", case.id);
+        assert!(
+            case.transcript.contains("[user]") && case.transcript.contains("[assistant]"),
+            "{} transcript 应为 [user]/[assistant] 会话形态",
+            case.id
+        );
+    }
+}
+
+/// 七类分布锁（spec §3.2）：engineering 4 / preference 3 / schedule 2 /
+/// multi-topic 3 / smalltalk 3 / revoked 2 / sensitive 2；空 gold 恰 3
+/// （= 闲聊噪声抑制面）。
+#[test]
+fn gold_kind_distribution_matches_spec() {
+    let c = parse_gold(ENCODE_GOLD_JSON).unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    let mut empty_gold = 0usize;
+    for case in &c.cases {
+        *counts.entry(case.kind.clone()).or_insert(0usize) += 1;
+        if case.gold.is_empty() {
+            empty_gold += 1;
+        }
+    }
+    let expect = [
+        ("engineering", 4),
+        ("preference", 3),
+        ("schedule", 2),
+        ("multi-topic", 3),
+        ("smalltalk", 3),
+        ("revoked", 2),
+        ("sensitive", 2),
+    ];
+    for (kind, n) in expect {
+        assert_eq!(counts.get(kind), Some(&n), "kind {kind} 应 {n} 条，实际 {counts:?}");
+    }
+    assert_eq!(counts.len(), 7, "不出现分布表外的 kind：{counts:?}");
+    assert_eq!(empty_gold, 3, "空 gold case 恰 3（全在 smalltalk）");
+    // 空 gold 只允许出现在 smalltalk（噪声期望是闲聊类的专属语义）
+    for case in &c.cases {
+        if case.gold.is_empty() {
+            assert_eq!(case.kind, "smalltalk", "{} 空 gold 但非 smalltalk", case.id);
+        }
     }
 }
 
