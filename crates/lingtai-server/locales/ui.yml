@@ -25,6 +25,9 @@ shell.title.review:
 shell.title.stats:
   zh: '统计 · 灵台'
   en: 'Stats · LingTai'
+shell.title.profile:
+  zh: '个人设置 · 灵台'
+  en: 'Profile · LingTai'
 shell.title.users:
   zh: '用户 · 灵台'
   en: 'Users · LingTai'

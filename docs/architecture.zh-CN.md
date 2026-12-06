@@ -736,14 +736,14 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 通过 → JIT 建号（审计 `user.created`）或继续；token 32 字节 hex、sha256 入 user_tokens，审计 `user.ldap_login` + `user.token_issued`。
 - 配置了 `[auth.ldap]` 时 GET `/login` 渲染用户名+密码表单（零 JS；成功 Set-Cookie + 302 `/`）；未配置时该页为既有提示页，POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变（两条 UI 登录路径并存）。
 - CLI `lingtai login [--label]` 隐藏读密码（或 `LINGTAI_PASSWORD` env），token 写 `[client] auth_token`，stdout 只打尾 4 位。
-- 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）。**失败登录不记审计事件**——暴力破解审计归 LDAP 服务器日志（边界如实记录）。每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。
+- 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）。每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。**失败登录审计姿态（M101 修订）**：REST 面对携带 token 的请求答 401 现在落 `user.login_failed` 事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`——sha256 前缀，绝不含 token 本体；重复计入 `count`）；密码表单流的错凭据应答维持不落事件（其可观测性仍在 LDAP 服务器日志——记录边界收窄至程序化面）。
 
 ### 4.3 用户管理面
 
 - `/api/users` 九个 method 端点（list/create/reset-token/disable/enable/delete/PATCH is_admin/tokens 列表/单枚吊销）+ UI `/users` 页，仅超管。
 - 建/重置/login 的 token 一次性返回或经 cookie 下发（明文不落库/日志/事件）。
 - 最后超管行 disable/delete 单语句条件拒绝（409，enable 例外恒放行；PATCH 把含自己在内的最后超管降级 → 409，同款单语句锁）。
-- 九类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id）；登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值；永久 token 不带该键）。
+- 十一类 `user.*` 审计事件——created/token_reset/disabled/enabled/deleted/role_changed/token_revoked 携目标 username（role_changed 附 is_admin、token_revoked 附行 id）；登录对 ldap_login/token_issued 携 username + 机器 label（绝不含密码），token_issued 在登录带 TTL 时另携 `expires_in_secs`（钳后生效值；永久 token 不带该键）。M101 加两类：`user.profile_updated`（自助 `/api/me` PATCH 与超管面共用同 kind——`actor` 字段区分操作方；payload 镜像请求）与 `user.login_failed`（节流的认证失败审计，姿态见上）。
 
 ### 4.4 /mcp 直连与工具层身份钳制
 
@@ -1077,7 +1077,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 
 - encode/upgrade/profile 产新条直接 active + 逐条 `memories.approved` 审计事件（payload 带 pipeline / `auto:` 前缀 reason；`/review` 页「自动批准（dream）」段回放最近 20 条）；
 - merge 等价即并（早入者软删归档、不产新批准）；audit 三分支仲裁；
-- 人工质控收窄至 DELETE 类（decay 硬提议）、unverifiable 兜底与反馈隔离行（feedback pass 的 trigger=feedback 矛盾行）；`/review` 队列 = decay 硬提议 + unverifiable + 反馈隔离 + 存量未裁行；
+- 人工质控收窄至 DELETE 类（decay 硬提议）、unverifiable 兜底与反馈隔离行（feedback pass 的 trigger=feedback 矛盾行）；`/review` 队列 = decay 硬提议 + unverifiable + 反馈隔离 + 存量未裁行。**M101 增全自动选单**：`[governance] auto_invalidate = true` 把两类 DELETE 旗标直通 Archived（落款前缀不变——见 §7.4）。否决回路：恢复此类行回 active 即人工否决（审核页落款 `veto:review`）；抑制按**落款前缀**判定——版本链已有 `decay candidate: ` / `feedback quarantine: ` 条目即「提案过一次」，pass 整条跳过（decay 既有 already_proposed 语义，M101 延伸至 feedback pass），故恢复行虽带原信号计数回到 active 扫描池，否决仍然持久生效；否决计数与分源分列在 stats `invalidation` 持续可观测；
 - confidence 降为遥测字段；REST save / MCP memory_add 恒 pending 不动。
 
 ### 7.4 pass 目录
@@ -1091,8 +1091,8 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 | upgrade | episodic → semantic 蒸馏 | `lt:e:` 指针 + `ug:` memo |
 | merge | 等价对归并 | `nm:`/`mj:` memo + generation 水位 |
 | profile | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 |
-| decay | confidence 软衰减 + 硬提议 | `decay_cursor` |
-| feedback | 检索负反馈隔离：窗口内 distinct-actor 的 rejected 达阈 → 置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复） | `feedback_cursor` + 状态过滤（conflict 行退出 Active 集） |
+| decay | confidence 软衰减 + 硬提议（`[governance] auto_invalidate` → 直通 Archived；缺省 conflict 人审） | `decay_cursor` + already-proposed 链扫描 |
+| feedback | 检索负反馈隔离：窗口内 distinct-actor 的 rejected 达阈 → 置 conflict 入人审队列（auto_invalidate → 直通 Archived、不开 conflicts 行；检索即隐；resolve dismiss 即恢复；链上落款签署的否决持久生效） | `feedback_cursor` + 状态过滤（conflict 行退出 Active 集）+ already-proposed 链扫描 |
 | link | memory↔memory 连边 | `lk:o:` 水位 + 无向量屏障 |
 | entity | 三元组抽取 + 三级判同 | `ent:o:` 水位 + `ea:` memo |
 | promote | L1 personal→project + L2 project→team | `pv:`/`gv:` memo + 三路防重 |
@@ -1143,6 +1143,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
   - owner 从记忆 scope 反解，取该 owner 会话最新行，行内容哈希 == 指针 hash16（原文逐字节在场）才对照；
   - 不等或查无行时优雅跳过，计 `skipped_no_transcript`（防伪矛盾）；非 personal scope 的新格式指针计 `skipped_non_personal`。
 - **三分支仲裁**：contradictory+correction → 新代旧；contradictory 无 correction → 作废旧条（不产新条）；coexist → 双 active 不动；unverifiable → conflict 兜底进 /review。`conflicts` 计数拆 `superseded`/`coexist`/`unverifiable` 三键。
+- **contradictory 置信门槛**（M101 A5-2）：设 `[governance] audit_auto_confidence = θ` 时，LLM 裁决 contradictory 但 `confidence` 缺失或 `< θ` → 降级走 unverifiable 路径进人审、不自动 apply——安全阀优先于自动归档（缺字段容错 = 降级人审，保守方向）；未设 = 裁决按面值采信，逐字节零漂移。verdict 解析携带 additive `confidence` 键。
 - 无水位：每轮 `random_active_episodic`（`ORDER BY RANDOM()`）独立抽样（状态改变后自然退出抽样池）。
 
 **upgrade**——episodic → semantic 蒸馏。
@@ -1164,7 +1165,8 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：十一 pa
 
 **decay**——confidence 衰减。
 
-- 软衰减：`decay_soft_days=90` 天未访问 → confidence ×0.9（地板 0.1）。硬提议：`decay_hard_days=180` 天且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**——全系统唯一 DELETE 类人审口）。user/feedback 型豁免。
+- 软衰减：`decay_soft_days=90` 天未访问 → confidence ×0.9（地板 0.1）。硬提议：`decay_hard_days=180` 天且 confidence<0.2 → conflict 提议人工裁决（**永不自动归档**——全系统唯一 DELETE 类人审口；`[governance] auto_invalidate = true` 解除该口：硬级直通 Archived 且落款前缀不变，M101 A5-1）。user/feedback 型豁免。
+- 抑制：版本链已有 `decay candidate: ` 条目即整条跳过（`already_proposed`——提案过一次不再二提；这正是人工否决得以持久生效的机制）。
 - 幂等：`decay_cursor` 水位；事件 payload 附 soft_decayed/hard_proposed 明细列表（各截断 100 + 溢出计数）。
 
 **link**——记忆边生产。
@@ -1220,10 +1222,12 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 - `/api/stats` 的 dream 段恒五键（encode/audit/upgrade/merge/decay——冻结），各取该 kind **最新一条**事件 payload。encode 级逐 owner 落多条事件后，该段显示**最近处理 owner** 的报告（调度层才消费聚合报告；payload additive `owner` 键标识归属，全量经 events_tail/events 表回放可见）。
 - `dream.profile`、`dream.link`、`dream.entity`、`dream.promote` 经 events_tail 可见（stats 五键冻结不含）。
 - M96 增 additive 顶层 `prospective` 段 `{pending, fired_24h}`（语义见 §7.8）——dream 冻结段之外，沿 auto_review/feedback additive 段先例。
+- M101 增两个 additive 段：顶层 `invalidation`——dream 自动失效质量回路：最近 2000 条 `actor=="dream"` 扫描事件按落款前缀分列（`by_decay` / `by_feedback` / `by_audit`，`auto_invalidated` = 三者之和）+ `vetoed`（人工否决——扫 `veto:` 前缀恢复 reason）+ `conflict_open`（复用 `memories_by_status`）；顶层 `auth`——`{invalid_token_5m, anon_throttled}`，认证失败节流器与匿名限流器的进程生命周期内存计数直读（§4.1/§8.1）。
 - 关停开关：
   - `[dream] profile = false` 跳过画像级；`audit_sample`/`upgrade_scan`/`merge_scan` 为 0 时对应级关闭；
   - `[dream.link] top_n = 0` 关闭链接级；`promote = false` 或 `promote_scan = 0` 关闭晋升级；
   - `[dream.entity_graph] enabled = false`（缺省）整体短路——重新启用从上次水位续扫，不丢存量；
+  - 治理旋钮（M101）：`[governance] auto_invalidate`（缺省 false）与 `audit_auto_confidence`（缺省未设）保持各 pass 的 M101 前人审姿态——关 = 零漂移；
   - 三浮点键（promote_confidence_floor/generalize_confidence_floor/promote_dedup_sim）消费时钳 [0,1]，NaN 启动校验报错。
 
 ### 7.8 保留、TTL、不可信隔离与到期触发
@@ -1271,9 +1275,10 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 
 events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦截、用户生命周期与登录事件等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/stats`、`/review` 消费。
 
-- 用户面九类 `user.*`（枚举与 payload 键见 §4.3；**失败登录不落事件**——暴力破解审计归 LDAP 服务器，见 §4.2）；token 本身任何 payload 不出现。
+- 用户面十一类 `user.*`（枚举与 payload 键见 §4.3；token 本身任何 payload 不出现）。**M101 修订失败登录姿态**：对确实携带 token 的请求答 401 现在落 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`；指纹为 sha256 前缀，绝不含 token 本体；重复计入 `count` 字段，活窗总数经 stats `auth.invalid_token_5m` 读出）——暴力破解**可见性**而不产生事件洪水；深度稽查仍归 LDAP 服务器（§4.2）。
 - 唯一记档的 UPDATE 例外是 purge 匿名化改写（§8.3）——幂等、其余 kind 的 payload 不动；除此以外 append-only 契约逐字保持。
-- 第十类 kind `user.purged` 即 purge 的 tombstone（§8.3）。
+- 第十类 kind `user.purged` 即 purge 的 tombstone（§8.3）；第十一/十二类（M101）为 `user.profile_updated` / `user.login_failed`（§4.3）。
+- **状态单点事件**：`memories.approved` / `memories.invalidated` 由 `Lingtai::set_status` 单点落——无论调用方（REST status 面、UI 按钮、dream 的矛盾/仲裁翻转），审计行都经同一咽喉落定，payload `{memory_id, reason, confidence}`；stats invalidation 分列按 `actor`（"dream" vs 人工）与 reason 落款前缀推导，不靠另立事件 kind。
 
 **反馈信号流。**
 
@@ -1289,6 +1294,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 - 两源：dream 侧两个嫌疑分支落表——on-write 钩子的 new_suspect（`on_write_suspect`，左旧右新对）与 audit_pass 的 unverifiable 兜底（`audit_unverifiable`，左 = 记忆 id、右 NULL）——置目标 Conflict 态**并**在 conflicts 行落表时追加 `conflicts.opened` 审计事件。
 - 队列 = `GET /api/conflicts`（owner 门；显式他人 owner 403）；人工裁决是终态单点 `Lingtai::resolve_conflict`（REST `POST /api/conflicts/{id}/resolve`），四分支状态机：双侧 confirm 择留（kept 侧 Conflict→active 恢复，被弃侧走版本链快照归档，reason 签名可回滚）；单侧 confirm 恢复裁决对象；dismiss 按误报恢复在场两侧；行一次性转 resolved/dismissed（再裁 409）。
+- **否决落款（M101 A5-3）**：另一条恢复路——status 面把 conflict 行翻回 active（`POST /{id}/status`）——是 dream 自动失效的人工否决通道：审核页落款 `reason = "veto:review"`，reason 原样进 `memories.approved` 事件与版本链快照。stats `invalidation.vetoed` 恰好扫描该前缀；dream 侧抑制（§7.3）读链上已有落款前缀，被否决行不再二提。
 - 记忆迁移 + 行终态 DAO 单事务落定、逐迁移行同步检索索引（Conflict/Archived 即时对检索不可见）、`conflicts.resolved` 审计终态（warn-not-fail）。
 - 版本链全程是安全网——弃置皆快照、恢复皆翻转、永不物理删。
 

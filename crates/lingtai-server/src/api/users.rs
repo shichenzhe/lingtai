@@ -91,7 +91,7 @@ pub(crate) struct TokenDto {
 }
 
 impl TokenDto {
-    fn of(t: &lingtai_store::backend::TokenRecord) -> Self {
+    pub(crate) fn of(t: &lingtai_store::backend::TokenRecord) -> Self {
         Self {
             id: t.id,
             label: t.label.clone(),

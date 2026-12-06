@@ -117,11 +117,13 @@ struct DreamLoop {
     chat_small: Option<Arc<ChatClient>>,
     default_user: String,
     audit_sample: usize,
+    audit_auto_confidence: Option<f64>,
     audit_on_write: bool,
     upgrade_scan: usize,
     merge_scan: usize,
     decay_soft_days: u64,
     decay_hard_days: u64,
+    auto_invalidate: bool,
     feedback_cfg: DreamFeedbackCfg,
     redact: bool,
     profile: bool,
@@ -158,11 +160,15 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let lt = Arc::clone(&state.lt);
     let default_user = cfg.dream.default_user.clone();
     let audit_sample = cfg.dream.audit_sample;
+    // audit contradictory 置信门槛（M101 A5-2，None = 关零漂移）
+    let audit_auto_confidence = cfg.governance.audit_auto_confidence;
     let audit_on_write = cfg.dream.audit_on_write;
     let upgrade_scan = cfg.dream.upgrade_scan;
     let merge_scan = cfg.dream.merge_scan;
     let decay_soft_days = cfg.dream.decay_soft_days;
     let decay_hard_days = cfg.dream.decay_hard_days;
+    // 软失效全自动（M101 A5-1，governance 段——spawn 外捕获同款纪律）
+    let auto_invalidate = cfg.governance.auto_invalidate;
     // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——decay
     // 同款纪律）
     let feedback_cfg = cfg.dream.feedback.clone();
@@ -226,44 +232,47 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 }
             };
             tracing::info!(
-                schedule_secs,
-                default_user = %default_user,
-                audit_sample,
-                audit_on_write,
-                upgrade_scan,
-                merge_scan,
-                decay_soft_days,
-                decay_hard_days,
-                redact,
-                profile,
-                link_top_n,
-                link_sim_floor,
-                entity_graph_enabled,
-                entity_graph_hops,
-                promote,
-                promote_scan,
-                promote_confidence_floor,
-                generalize_confidence_floor,
-                promote_dedup_sim,
-                // 判别小模型是否显式配置（additive；在场即六 pass
-                // 走 chat_small，缺省 fallback 主模型）
-                chat_small = chat_small_configured,
-                // encode prompt 覆盖是否配置（additive）
-                //（消融 D/H 域适配臂的 serve.log 溯源锚；值不落日志）
-                encode_prompt = encode_prompt_configured,
-                "dream scheduler started"
-            );
+                    schedule_secs,
+                    default_user = %default_user,
+                    audit_sample,
+            audit_auto_confidence,
+                    audit_on_write,
+                    upgrade_scan,
+                    merge_scan,
+                    decay_soft_days,
+                    decay_hard_days,
+                    redact,
+                    profile,
+                    link_top_n,
+                    link_sim_floor,
+                    entity_graph_enabled,
+                    entity_graph_hops,
+                    promote,
+                    promote_scan,
+                    promote_confidence_floor,
+                    generalize_confidence_floor,
+                    promote_dedup_sim,
+                    // 判别小模型是否显式配置（additive；在场即六 pass
+                    // 走 chat_small，缺省 fallback 主模型）
+                    chat_small = chat_small_configured,
+                    // encode prompt 覆盖是否配置（additive）
+                    //（消融 D/H 域适配臂的 serve.log 溯源锚；值不落日志）
+                    encode_prompt = encode_prompt_configured,
+                    "dream scheduler started"
+                );
             Some(DreamLoop {
                 lt,
                 chat_main,
                 chat_small,
                 default_user,
                 audit_sample,
+                audit_auto_confidence,
                 audit_on_write,
                 upgrade_scan,
                 merge_scan,
                 decay_soft_days,
                 decay_hard_days,
+                auto_invalidate,
                 feedback_cfg,
                 redact,
                 profile,
@@ -295,11 +304,13 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         chat_small,
         default_user,
         audit_sample,
+        audit_auto_confidence,
         audit_on_write,
         upgrade_scan,
         merge_scan,
         decay_soft_days,
         decay_hard_days,
+        auto_invalidate,
         feedback_cfg,
         redact,
         profile,
@@ -399,6 +410,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                         &default_user,
                         audit_sample,
                         redact,
+                        audit_auto_confidence,
                     )
                     .await
                     {
@@ -519,8 +531,13 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 // 与 LLM 五级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
                 #[cfg(test)]
                 dispatch_lock::note_dispatched(pass);
-                match lingtai_dream::decay_pass(Arc::clone(&lt), decay_soft_days, decay_hard_days)
-                    .await
+                match lingtai_dream::decay_pass(
+                    Arc::clone(&lt),
+                    decay_soft_days,
+                    decay_hard_days,
+                    auto_invalidate,
+                )
+                .await
                 {
                     Ok(rep) if decay_touched(rep) => tracing::info!(
                         soft_decayed = rep.soft_decayed,
@@ -548,6 +565,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                         actors_floor: feedback_cfg.actors_floor,
                         window_days: feedback_cfg.window_days,
                         default_user: default_user.clone(),
+                        auto_invalidate,
                     };
                     match lingtai_dream::feedback::feedback_pass(Arc::clone(&lt), &fb).await {
                         Ok(rep) if rep.quarantined > 0 => tracing::info!(
@@ -994,6 +1012,8 @@ mod dispatch_lock_tests {
             generalize_confidence_floor: 0.0,
             generalize_require_approval: false,
             promote_dedup_sim: 0.0,
+            auto_invalidate: false,
+            audit_auto_confidence: None,
         };
         super::dispatch_lock::DISPATCH_SEQ.with(|seq| seq.borrow_mut().clear());
         dream_tick(st).await.unwrap();

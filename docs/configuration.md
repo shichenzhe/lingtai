@@ -55,6 +55,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `server.role` | `all` | Cluster role: `all` (default) / `api` (stateless read-scaling replica — holds no guard lock, spawns no schedulers) / `worker` (scheduler holder; behaviorally identical to `all` today). The `LINGTAI_ROLE` env var overrides (env > toml; unset/empty = no override; unknown value fails startup). Cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
 | `server.cookie_secure` | false | Login-cookie Secure flag: `true` appends `Secure` to the login cookie (both the `?token=` exchange and the `/login` form flows) — for HTTPS (TLS-terminated / reverse-proxied) deployments. Plain HTTP must not enable it (browsers reject Secure cookies and login breaks). See [docs/deployment.md](deployment.md) §5 |
 | `server.rate_limit_per_min` | 0 (off) | Per-user rate limit — mechanics in §1.1 |
+| `server.rate_limit_anon_per_min` | 0 (off) | Anonymous rate limit (M101): throttles only requests whose all three credential channels are empty, on the programmatic prefixes `/api` `/mcp` `/oauth` `/.well-known` (the static UI face stays passthrough — a browser loading css/js is never throttled); same 60s fixed-window / 429 + headers mechanics as the per-user limiter, keyed by peer IP. Needs the peer-address extension — the real serve always mounts it; in-process tests without it fail open. The 429 hit count surfaces in stats `auth.anon_throttled` |
 | `server.metrics_enabled` | true | Prometheus `/metrics` endpoint (M98): `true` installs the global metrics recorder and mounts `GET /metrics` (Prometheus text format; auth on → 401 without credentials, same as `/api/*`); `false` skips installation and the route is not mounted (404 shape). Metric families and the cardinality guard are in [docs/api.md](api.md) §1.7. Counters are process-lifetime — scrape-side `rate()` handles restarts |
 
 Minimal customization example (the full annotated key reference is `config.example.toml`):
@@ -72,6 +73,15 @@ bind = "0.0.0.0:8420"
 - Over quota → `429` + `Retry-After: <seconds to window end>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`; while enabled, the Limit/Remaining pair is attached to every counted response.
 - **0 = off** — no middleware mounted, zero headers, zero behavior drift. Requests carrying no token always pass through (no key to count, no headers).
 - Recommended ≥ 300/min for hooks/watch polling shapes.
+
+### 1.2 Anonymous rate limiting (`server.rate_limit_anon_per_min`, M101)
+
+- Second window on the same `RateLimitStack`, keyed by **peer IP** (from the axum `ConnectInfo` extension; absent → pass through, fail open). Requests carrying any credential (Bearer / `X-Lingtai-Token` / cookie) are exempt — this window only counts fully anonymous traffic.
+- Scope: mounted **outside** the auth middleware (the inner layer never sees credential-less requests — the outer 401 has already retired them), covering only the programmatic prefixes `/api` / `/mcp` / `/oauth` / `/.well-known`; the static UI face passes through untouched (a browser fetching css/js sends no credentials).
+- Response shape and headers identical to the per-user limiter; every 429 increments the stats `auth.anon_throttled` counter.
+- **0 = off** (default) — the anon limiter is not even constructed, zero drift.
+
+Auth-failure observability rides the same stack (no config key): with auth on, a 401 answer to a request that **did** carry a token lands a throttled `user.login_failed` audit event — at most one per token fingerprint per 5-min window (payload `{reason:"invalid_token", count, token_fingerprint}`, repeats counted in `count`, never the token itself); the live window total surfaces in stats `auth.invalid_token_5m`.
 
 ## 2. Authentication ([auth] / [auth.ldap] / [auth.oauth])
 
@@ -227,6 +237,8 @@ Link-tier degradation: no `[llm.chat]` → candidates degrade to rule edges (wei
 | `governance.require_approval` | `[]` = pass-through | Scope gate list — writes landing on a matching scope require approval. Matching is prefix-style: a trailing-star entry (`team:*`) matches all its children (`team:eng`); an entry without a star matches exactly |
 | `governance.auto_approve_min_confidence` | unset = off | Confidence threshold for user-face auto-review. When set, REST save / MCP memory_add rows that land pending are auto-approved to active if `confidence >= x` (actor `auto`, audit event `memories.approved` with reason `auto:confidence>=x`, version-chain snapshot for rollback). Procedural memories are always exempt (they project to SKILL.md and reach agent execution). Unset = current behavior, always pending. |
 | `governance.auto_approve_conflict_floor` | unset = off | Conflict pre-check floor (takes effect only together with `auto_approve_min_confidence`): before auto-approval, the top BM25 hit within the same scope (self-hit excluded, active rows only) with score `>= x` keeps the row pending for human review. BM25 scores are not normalized — calibrate `x` via the `/api/stats` `auto_review` quality metrics. |
+| `governance.auto_invalidate` | false = off | Dream full-auto invalidation (M101 A5-1): `true` routes the decay hard-tier proposals and the feedback-quarantine flips straight to **Archived** (default `false` = they land in **Conflict** for human review on the `/review` conflict segment). The version-chain endorsement prefixes (`decay candidate: ` / `feedback quarantine: `) are unchanged either way — veto suppression (a human restore with a `veto:` reason stops future re-proposals) and the stats `invalidation` breakdown key off the prefix, not the terminal status; the feedback auto round additionally skips opening a conflicts row / emitting `conflicts.opened` (the `memories.invalidated` single-point event keeps the stats `quarantined` count intact). Calibrate via `/api/stats` `invalidation.by_*` + `vetoed` before enabling. |
+| `governance.audit_auto_confidence` | unset = off | Audit-pass contradictory confidence floor (M101 A5-2, takes effect only while the audit pass runs — needs `[llm.*]`): an LLM verdict of `contradictory` whose `confidence` is missing or `< θ` is **degraded to the `unverifiable` path** (human review) instead of auto-applying the correction — the safety valve fires before auto-archival, mirroring the M86 threshold pattern. Unset = the verdict is taken at face value, byte-for-byte zero drift. |
 
 ## 8. Generated artifacts ([gen])
 
@@ -388,6 +400,9 @@ Not config-file keys — the output language of the two human faces is a runtime
 | `[auth.oauth]` | OAuth endpoints unmounted (404); JWT channel inert |
 | `dream.entity_graph.enabled = false` | pass skipped without consuming the watermark |
 | `server.rate_limit_per_min = 0` | no rate-limit middleware, zero headers |
+| `server.rate_limit_anon_per_min = 0` | no anonymous limiter (not even constructed) |
+| `governance.auto_invalidate` unset/false | decay/feedback proposals land in Conflict for human review (pre-M101 behavior) |
+| `governance.audit_auto_confidence` unset | audit verdicts taken at face value (pre-M101 behavior) |
 | `ingest.agents = []` | no ingestion scheduler |
 | `[webhook]` absent | scheduler still runs on defaults (subscriptions are table-side) |
 | `[transcripts]` absent | **defaults apply — retention is ON (30 days)**; `retention_days = 0` is the explicit off |

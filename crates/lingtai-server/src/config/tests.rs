@@ -1240,6 +1240,7 @@ fn reference_config_effective_keys() -> Vec<String> {
         "server.cookie_secure",
         "server.role",
         "server.rate_limit_per_min",
+        "server.rate_limit_anon_per_min",
         "server.metrics_enabled",
         // [storage] / [storage.postgres]（sqlite 形态下不生效，值=缺省）
         "storage.backend",
@@ -1615,6 +1616,7 @@ async fn factory_pg_backend_integration_env_gated() {
             ldap: None,
             ldap_verifier: None,
             rate_limiter: None,
+            auth_fail: std::sync::Arc::new(crate::rate_limit::AuthFailThrottle::new()),
             oauth: None,
             metrics: None,
         });

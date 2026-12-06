@@ -525,6 +525,12 @@ pub struct ServerCfg {
     /// 铁则）；`>0` 启用（超限 429 + Retry-After + X-RateLimit-* 头，
     /// `/api/*` 与 `/mcp` 一层覆盖）。
     pub rate_limit_per_min: u64,
+    /// 无凭据请求的 per-IP 固定窗限流配额（M101 C5）：60s 窗内每
+    /// peer IP 的最大请求数（仅计三通道均无凭据的请求——有 token 走
+    /// `rate_limit_per_min` 的指纹键）。缺省 `0` = 关（零漂移）；生效
+    /// 依赖 `into_make_service_with_connect_info` 注入的 peer addr
+    /// （无 extension 时中间件 fail-open 放行——oneshot 测试零漂移）。
+    pub rate_limit_anon_per_min: u64,
     /// `/metrics` 指标端点开关(M98):缺省 `true`——新面无 previous
     /// world,给 kill switch 不做漂移规避(`[mcp] skills_supply` 先例);
     /// false = 路由不挂载(404 形态,`[gen] l0=false` 先例)。计数采集
@@ -971,6 +977,8 @@ impl Default for ServerCfg {
             role: ServerRole::All,
             // 0 = 限流关（零漂移缺省）
             rate_limit_per_min: 0,
+            // 0 = anon IP 限流关（零漂移缺省，M101 C5）
+            rate_limit_anon_per_min: 0,
             // /metrics 缺省开(M98;kill switch = metrics_enabled)
             metrics_enabled: true,
         }

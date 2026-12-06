@@ -15,6 +15,8 @@ const seg = () => ({ rows: [], offset: 0, page: 1, hasMore: false });
 const state = {
   loading: false,
   pending: seg(), conflicts: seg(), queue: seg(),
+  // pending 段批量选择集（M101 C2——checkbox 批量批准/驳回）
+  selected: new Set(),
 };
 
 const app = init({
@@ -70,9 +72,15 @@ const proposalTag = (m) => m.proposal_kind
   ? `<span class="lt-tag gold" title="${esc(t("rev.proposal.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">⚠ ${t("rev.proposal.tag")}</span> `
   : "";
 
-// 记忆段卡片（分页化：seg = {rows, page, hasMore}）
-function memCard(title, sg, key, page, extraNote) {
+// 记忆段卡片（分页化：seg = {rows, page, hasMore}）；selectable =
+// 行首 checkbox 批量列（仅 pending 段——M101 C2）
+function memCard(title, sg, key, page, extraNote, selectable) {
   const rows = sg.rows;
+  const allChecked = selectable && rows.length && rows.every((m) => state.selected.has(m.id));
+  const headCell = selectable
+    ? `<th style="width:32px"><input type="checkbox" data-sel-all ${allChecked ? "checked" : ""
+        } ${rows.length ? "" : "disabled"} title="${t("rev.batch.all")}"></th>`
+    : "";
   const pager = `
   <div style="display:flex; justify-content:flex-end; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
     <button class="lt-btn sm" data-seg="${key}" data-dir="-1" data-page="${page}" ${sg.page <= 1 ? "disabled" : ""}>${t("rev.page.prev")}</button>
@@ -84,12 +92,16 @@ function memCard(title, sg, key, page, extraNote) {
   <div class="lt-card-head"><span>${title}</span><span class="extra lt-tag default no-dot">${t("rev.count", { n: esc(rows.length) })}</span></div>
   <div class="lt-card-body p0">${rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>${t("rev.h.title")}</th><th>${t("rev.h.type")}</th><th>${t("rev.h.scope")}</th>
+      <thead><tr>${headCell}<th>${t("rev.h.title")}</th><th>${t("rev.h.type")}</th><th>${t("rev.h.scope")}</th>
         <th>${t("rev.h.source")}</th><th>${t("rev.h.at")}</th><th style="text-align:right">${t("rev.h.op")}</th></tr></thead>
       <tbody>${rows.map((m) => {
         const head = m.title?.trim() || (m.body ?? "").slice(0, 46) || t("rev.untitled");
+        const selCell = selectable
+          ? `<td><input type="checkbox" data-sel="${esc(m.id)}" ${state.selected.has(m.id) ? "checked" : ""}></td>`
+          : "";
         return `
         <tr>
+          ${selCell}
           <td class="strong rowlink" data-x="${esc(m.id)}" style="cursor:pointer;max-width:360px;
             overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${t("rev.rowdetail")}">${proposalTag(m)}${esc(head)}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
@@ -104,6 +116,12 @@ function memCard(title, sg, key, page, extraNote) {
       }).join("")}</tbody></table></div>`
     : `<div class="lt-empty">${extraNote ?? t("rev.empty.short")}</div>`}${rows.length || sg.page > 1 ? pager : ""}
   </div>
+  ${selectable ? `
+  <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
+    <span class="text-body-3">${t("rev.batch.selected", { n: state.selected.size })}</span>
+    <button class="lt-btn sm primary" data-batch="active" ${state.selected.size ? "" : "disabled"}>${t("rev.batch.approve")}</button>
+    <button class="lt-btn sm danger" data-batch="archived" ${state.selected.size ? "" : "disabled"}>${t("rev.batch.archive")}</button>
+  </div>` : ""}
 </div>`;
 }
 
@@ -163,29 +181,85 @@ function render() {
         <div class="skeleton" style="width:74%"></div>
       </div><span class="lt-spin"></span></div>`
     : `
-${memCard(t("rev.sec.pending"), state.pending, "pending", PAGE, t("rev.empty.pending"))}
-${memCard(t("rev.sec.conflict"), state.conflicts, "conflict", PAGE, t("rev.empty.conflict"))}
+${memCard(t("rev.sec.pending"), state.pending, "pending", PAGE, t("rev.empty.pending"), true)}
+${memCard(t("rev.sec.conflict"), state.conflicts, "conflicts", PAGE, t("rev.empty.conflict"))}
 ${queueCard(state.queue)}
 `;
 
   for (const td of document.querySelectorAll("td.rowlink")) {
     td.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(td.dataset.x)}`; };
   }
+  // pending 段 checkbox（M101 C2）：单选 + 表头全选——选择态进
+  // state.selected，整页重渲染保 checkbox 状态
+  for (const cb of document.querySelectorAll("input[data-sel]")) {
+    cb.onchange = () => {
+      if (cb.checked) state.selected.add(cb.dataset.sel);
+      else state.selected.delete(cb.dataset.sel);
+      render();
+    };
+  }
+  const selAll = document.querySelector("input[data-sel-all]");
+  if (selAll) selAll.onchange = () => {
+    if (selAll.checked) state.pending.rows.forEach((m) => state.selected.add(m.id));
+    else state.pending.rows.forEach((m) => state.selected.delete(m.id));
+    render();
+  };
 }
 
 /* ---------- 操作 ---------- */
 
 async function setStatus(id, status) {
+  // conflict 段的批准 = 人工否决 dream 自动失效（恢复 active）——
+  // reason 落 `veto:` 前缀（M101 A5-3/T3 联动：事件 reason + 版本链
+  // 快照 + stats vetoed 扫描三处同源）；pending 段照旧不带 reason
+  //（入库审核非否决）。段落判定按行归属（两段 id 集不相交）。
+  const fromConflict = state.conflicts.rows.some((m) => m.id === id);
   const conf = {
     active: { title: t("rev.st.approve.title"), body: t("rev.st.approve.body", { id: esc(id.slice(0, 12)) }), okText: t("rev.st.approve.ok") },
     archived: { title: t("rev.st.archive.title"), body: t("rev.st.archive.body", { id: esc(id.slice(0, 12)) }), danger: true, okText: t("rev.st.archive.ok") },
   }[status];
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
+    const body = { status };
+    if (fromConflict && status === "active") body.reason = "veto:review";
     await api(`/api/memories/${encodeURIComponent(id)}/status`, {
-      method: "POST", body: JSON.stringify({ status }),
+      method: "POST", body: JSON.stringify(body),
     });
     message(status === "active" ? t("rev.st.done.active") : t("rev.st.done.archived"));
+    await reload();
+  });
+}
+
+// pending 段批量批准/驳回（M101 C2）：status-batch 恒 200 语义——
+// 部分失败逐条上报（fail 计数 + 前若干条 error 文案）；一页最多
+// PAGE=100 行恰为服务端 BATCH_LIMIT=100，选中超限防御性截断。
+async function batchSetStatus(status) {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  if (ids.length > 100) {
+    message(t("rev.batch.toomany", { n: ids.length }));
+    return;
+  }
+  const conf = status === "active"
+    ? { title: t("rev.batch.approve.title"), body: t("rev.batch.approve.body", { n: ids.length }), okText: t("rev.batch.approve.ok") }
+    : { title: t("rev.batch.archive.title"), body: t("rev.batch.archive.body", { n: ids.length }), danger: true, okText: t("rev.batch.archive.ok") };
+  if (!(await confirmAction(conf))) return;
+  await guard(async () => {
+    const r = await api("/api/memories/status-batch", {
+      method: "POST",
+      body: JSON.stringify({ ids, status, reason: "review batch" }),
+    });
+    const fails = (r.results ?? []).filter((x) => !x.ok);
+    if (fails.length) {
+      message(t("rev.batch.fail", {
+        ok: ids.length - fails.length,
+        fail: fails.length,
+        first: fails[0]?.error ?? "",
+      }));
+    } else {
+      message(t("rev.batch.done", { n: ids.length }));
+    }
+    state.selected.clear();
     await reload();
   });
 }
@@ -227,6 +301,8 @@ $("page-body").addEventListener("click", (ev) => {
   }
   const sb = ev.target.closest("[data-status]");
   if (sb) { ev.stopPropagation(); setStatus(sb.dataset.id, sb.dataset.status); return; }
+  const bb = ev.target.closest("[data-batch]");
+  if (bb && !bb.disabled) { ev.stopPropagation(); batchSetStatus(bb.dataset.batch); return; }
   const rb = ev.target.closest("[data-res]");
   if (rb) {
     ev.stopPropagation();

@@ -100,6 +100,7 @@ fn build_app(
             Arc::new(MockVerifier::new()) as Arc<dyn lingtai_server::ldap::LdapVerifier>
         ),
         rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: oauth.clone(),
         metrics: None,
     };

@@ -204,6 +204,64 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
 /// 反馈隔离回流段扫描窗（与 [`AUTO_REVIEW_SCAN`] 同口径独立常量）。
 const FEEDBACK_SCAN: u32 = 2000;
 
+/// 失效摘要段扫描窗（同口径独立常量）。
+const INVALIDATION_SCAN: u32 = 2000;
+
+/// 失效摘要段（`/api/stats` additive `invalidation` 段，M101 A5-4/C4
+/// 「审 100 条没人干，看一条异常率摘要有人干」）：扫 dream 自动失效的
+/// 质量观测面——分列计数 = `memories.invalidated` 且 actor=="dream" 按
+/// reason 落款前缀归类（前缀与版本链抑制判定同源单点）；`vetoed` =
+/// `memories.approved` reason `veto:` 前缀（人工否决恢复可观测——
+/// 异常率的分母校正项）。
+async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
+    let (mut by_decay, mut by_feedback, mut by_audit) = (0u64, 0u64, 0u64);
+    for ev in lt
+        .store
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
+            INVALIDATION_SCAN,
+        )
+        .await?
+    {
+        if ev.actor != "dream" {
+            continue;
+        }
+        let Some(r) = ev.payload.get("reason").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if r.starts_with("decay candidate: ") {
+            by_decay += 1;
+        } else if r.starts_with("feedback quarantine: ") {
+            by_feedback += 1;
+        } else if r.starts_with("audit: unverifiable") {
+            by_audit += 1;
+        }
+    }
+    let mut vetoed = 0u64;
+    for ev in lt
+        .store
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+            INVALIDATION_SCAN,
+        )
+        .await?
+    {
+        let hit = ev
+            .payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.starts_with("veto:"));
+        vetoed += hit as u64;
+    }
+    Ok(serde_json::json!({
+        "auto_invalidated": by_decay + by_feedback + by_audit,
+        "by_decay": by_decay,
+        "by_feedback": by_feedback,
+        "by_audit": by_audit,
+        "vetoed": vetoed,
+    }))
+}
+
 /// 反馈隔离回流段（`/api/stats` additive `feedback` 段，反馈隔离级的
 /// 精度回流面）：扫描窗内——
 /// - `quarantined`：`conflicts.opened` 带 `trigger:"feedback"` additive
@@ -232,6 +290,30 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
         }
         if let Some(l) = ev.payload.get("left").and_then(|v| v.as_str()) {
             quarantined_ids.insert(l.to_string());
+        }
+    }
+    // 全自动轮（M101 A5-1）不发 opened 事件——经 memories.invalidated
+    // 单点事件按 reason 落款并入（两源合计，memory_id 去重防双计）。
+    for ev in lt
+        .store
+        .list_events_by_kind(
+            lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
+            FEEDBACK_SCAN,
+        )
+        .await?
+    {
+        if ev.actor != "dream" {
+            continue;
+        }
+        let is_fb = ev
+            .payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.starts_with("feedback quarantine: "));
+        if is_fb {
+            if let Some(id) = ev.payload.get("memory_id").and_then(|v| v.as_str()) {
+                quarantined_ids.insert(id.to_string());
+            }
         }
     }
     let (mut confirm, mut dismiss) = (0u64, 0u64);
@@ -286,17 +368,27 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
         let v = stats_view(&st.lt).await?;
         let auto_review = auto_review_segment(&st.lt).await?;
         let feedback = feedback_segment(&st.lt).await?;
+        let mut invalidation = invalidation_segment(&st.lt).await?;
+        // conflict_open 直接取现成 by_status 分布键（零扫描）
+        let conflict_open = v
+            .counts
+            .memories_by_status
+            .iter()
+            .find(|(k, _)| k == "conflict")
+            .map(|(_, n)| *n)
+            .unwrap_or(0);
+        invalidation["conflict_open"] = serde_json::json!(conflict_open);
         // （spec §七）：prospective 两键——pending（挂账未触发，
         // 无状态门——「配了没反应」排障面）+ fired_24h（24h 窗口内已
         // 触发未 ack）。now 服务端取（due_sched tick 同款形态）；dream
         // 五键不动（accept-m7 冻结断言）。
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let (pending, fired_24h) = st.lt.store.prospective_stats(&now).await?;
-        anyhow::Ok((v, auto_review, feedback, pending, fired_24h))
+        anyhow::Ok((v, auto_review, feedback, invalidation, pending, fired_24h))
     }
     .await;
     match combined {
-        Ok((v, auto_review, feedback, pending, fired_24h)) => {
+        Ok((v, auto_review, feedback, invalidation, pending, fired_24h)) => {
             // （M98）LLM 用量进程内快照——additive 段消费
             let (llm_calls, llm_prompt, llm_completion) = lingtai_llm::LlmMeter::snapshot();
             let dist = |pairs: &[(String, u64)]| -> serde_json::Value {
@@ -333,6 +425,22 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
                     "events_tail": tail,
                     "auto_review": auto_review,
                     "feedback": feedback,
+                    // （M101 A5-4/C4）additive 失效摘要段：dream 自动失效
+                    // 分列 + 人工否决计数；conflict_open = 现成 by_status 键
+                    "invalidation": invalidation,
+                    // （M101 C5）additive 认证安全段：节流器/限流器内存
+                    // 计数直读（不扫事件；双限流器关 = 0）
+                    "auth": {
+                        "invalid_token_5m": st.auth_fail.window_total(),
+                        "anon_throttled": st
+                            .rate_limiter
+                            .as_ref()
+                            .map(|s| {
+                                s.anon_throttled
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            })
+                            .unwrap_or(0),
+                    },
                     // （spec §七）：additive 顶层段——排障定位
                     // 「配了没反应」：pending 不动 = 没进扫描面（pending
                     // 待审），fired_24h 有数 = fire 了没消费。

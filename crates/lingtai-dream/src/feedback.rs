@@ -53,6 +53,10 @@ pub struct FeedbackCfg {
     pub window_days: u64,
     /// owner=="default" 的归属映射（同键同源，audit 反解同款）。
     pub default_user: String,
+    /// 软失效全自动（M101 A5-1，缺省 false 零漂移）：true 时达阈行跳过
+    /// conflict 行与人审直接 Archived（reason 落款不变——否决抑制判定
+    /// 扫版本链前缀）；false 保持现行为（conflict 行 + opened 事件）。
+    pub auto_invalidate: bool,
 }
 
 impl Default for FeedbackCfg {
@@ -62,6 +66,7 @@ impl Default for FeedbackCfg {
             actors_floor: 2,
             window_days: 7,
             default_user: "default".to_string(),
+            auto_invalidate: false,
         }
     }
 }
@@ -148,23 +153,44 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
         if m.status != lingtai_types::model::MemoryStatus::Active {
             continue; // pending 待审面/conflict 已隔离/archived 已退场
         }
+        // 否决抑制（M101 A5-3）：版本链已有 `feedback quarantine: ` 落款 =
+        // 曾隔离且被人工否决恢复（恢复后信号计数不变，无抑制则下轮立即
+        // 再隔离、否决无效）——整条跳过（decay already_proposed 同款）。
+        if lt
+            .versions_of(&m.id)
+            .await?
+            .iter()
+            .any(|(_, _, reason, _)| {
+                reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(FEEDBACK_REASON_PREFIX))
+            })
+        {
+            tracing::debug!(memory_id = %m.id,
+                "dream feedback: quarantine previously vetoed by human; skip");
+            continue;
+        }
         let reason = format!(
             "{FEEDBACK_REASON_PREFIX}{} rejected by {} actors (window {}d)",
             actors.len(),
             actors.len(),
             cfg.window_days
         );
-        if let Err(e) = lt
-            .set_status(
-                &m.id,
-                lingtai_types::model::MemoryStatus::Conflict,
-                "dream",
-                &reason,
-            )
-            .await
-        {
+        // 全自动轮（M101 A5-1）：Archived 直通，不开 conflict 行、不发
+        // opened 事件（stats quarantined 口径经 memories.invalidated
+        // 单点事件仍可计——见 api/dream.rs feedback_segment）。
+        let target = if cfg.auto_invalidate {
+            lingtai_types::model::MemoryStatus::Archived
+        } else {
+            lingtai_types::model::MemoryStatus::Conflict
+        };
+        if let Err(e) = lt.set_status(&m.id, target, "dream", &reason).await {
             tracing::warn!(memory_id = %m.id, error = %e,
-                "dream feedback: set conflict failed; skip row");
+                "dream feedback: quarantine status flip failed; skip row");
+            continue;
+        }
+        if cfg.auto_invalidate {
+            report.quarantined += 1;
             continue;
         }
         let owner = lingtai_dream_owner_of(&m, &cfg.default_user);
@@ -250,6 +276,7 @@ mod tests {
             actors_floor: actors,
             window_days: window,
             default_user: "default".into(),
+            auto_invalidate: false,
         }
     }
 

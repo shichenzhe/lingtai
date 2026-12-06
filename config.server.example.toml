@@ -41,6 +41,9 @@ role = "all"                # 集群角色：缺省 "all" = 单实例全功能�
                             # postgres 存储
 rate_limit_per_min = 0     # per-user 固定窗限流（60s 内每 token 指纹最大
                             # 请求数，/api/* 与 /mcp 一层覆盖；0 = 关）。
+rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101；仅计
+                            # 三通道均无凭据的请求，0 = 关）。公网暴露
+                            # 建议开启（爆破面收敛）。
 metrics_enabled = true     # Prometheus /metrics 端点（false = 不挂载 404）。
                             # 反代/TLS 面建议只对内网抓取端开放。
                             # 团队多用户部署的目标场景：hooks/watch 轮询
@@ -159,6 +162,13 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-1 分数
 #                          # ≥ 此值 → 留人审；分数未归一，校准走 stats
 #                          # auto_review 质量三键回流）
+# dream 全自动失效（M101，缺省 false = 落 conflict 进人审）：true 时
+# decay 硬提议/feedback 隔离直通 Archived（落款前缀不变，否决抑制照常；
+# 校准走 /api/stats invalidation 段 by_* + vetoed）
+# auto_invalidate = false
+# audit pass contradictory 置信门槛（M101，缺省不写 = 面值采信）：
+# contradictory 但 confidence 缺失或 < θ → 降级 unverifiable 进人审
+# audit_auto_confidence = 0.6
 
 [gen]
 l0 = true                   # 会话摘要端点开关（false = GET /api/l0 404）

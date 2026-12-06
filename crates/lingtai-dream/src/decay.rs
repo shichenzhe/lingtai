@@ -85,11 +85,13 @@ pub struct DecayReport {
 /// 同轮串行）→ 推进/回卷游标。返回 `Err` 仅当底账读写失败——游标不动
 /// （下轮重扫同批，与 encode 水位同口径）。`soft_days=0` 跳过软级、
 /// `hard_days=0` 跳过硬级、两参全 0 整级关闭（全零报告，不落事件、不动
-/// 游标）。
+/// 游标）。`auto_invalidate`（M101 A5-1）：true 时硬提议跳过人审直接
+/// Archived（reason 落款不变——否决抑制判定扫版本链前缀，与终态无关）。
 pub async fn decay_pass(
     lt: Arc<Lingtai>,
     soft_days: u64,
     hard_days: u64,
+    auto_invalidate: bool,
 ) -> anyhow::Result<DecayReport> {
     let mut report = DecayReport::default();
     // 审计明细：软降/硬提议的 memory_id 逐条收集，事件 payload
@@ -163,17 +165,26 @@ pub async fn decay_pass(
             None => {}
         }
 
-        // 硬级落点：门面 set_status（含索引同步，conflict 即时对检索不可见；
-        // 旧行快照进版本链，/review 冲突段终审——dream 绝不自动归档）
+        // 硬级落点：门面 set_status（含索引同步；旧行快照进版本链）。
+        // 缺省 Conflict 进 /review 冲突段终审（dream 绝不自动归档）；
+        // auto_invalidate（M101 A5-1）直通 Archived——reason 落款前缀
+        // 不变（否决抑制判定扫版本链前缀，与终态无关），conflict 即时
+        // 对检索不可见的性质 Archived 同样具备。
         if hard_candidate {
             let reason = format!(
                 "{DECAY_REASON_PREFIX}{}d unaccessed, confidence <0.2",
                 days.floor() as u64
             );
-            lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
-                .await?;
+            let target = if auto_invalidate {
+                MemoryStatus::Archived
+            } else {
+                MemoryStatus::Conflict
+            };
+            lt.set_status(&m.id, target, "dream", &reason).await?;
             tracing::debug!(memory_id = %m.id, days = days.floor() as u64,
-                "dream decay: hard proposal flagged for review");
+                auto = auto_invalidate,
+                "dream decay: hard proposal ({})",
+                if auto_invalidate { "auto-archived" } else { "flagged for review" });
             report.hard_proposed += 1;
             hard_ids.push(m.id.clone());
         }

@@ -45,6 +45,7 @@ fn test_state(dir: &Path) -> AppState {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     }
@@ -1904,6 +1905,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });
@@ -2694,6 +2696,7 @@ async fn patch_and_status_guard_archived_atomically() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });
@@ -3041,6 +3044,62 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         })
         .await
         .unwrap();
+    // 失效摘要语料（additive invalidation 段，M101 A5-4/C4）：dream 三落款
+    // 前缀各一 + 非 dream actor 同前缀不混入 + veto 否决恢复一；
+    // 01FB2 同时是 feedback 段 quarantined 扩口径（invalidated 两源合计）的
+    // 第二源语料
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.invalidated".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "memory_id": "01DECAY",
+                "reason": "decay candidate: 90d unaccessed, confidence <0.2",
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.invalidated".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "memory_id": "01FB2",
+                "reason": "feedback quarantine: 2 rejected by 2 actors (window 7d)",
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.invalidated".into(),
+            actor: "dream".into(),
+            payload: serde_json::json!({
+                "memory_id": "01AUDIT2", "reason": "audit: unverifiable",
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.invalidated".into(),
+            actor: "human:hjx".into(),
+            payload: serde_json::json!({
+                "memory_id": "01HUMAN", "reason": "decay candidate: 人工不计",
+            }),
+        })
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&NewEvent {
+            kind: "memories.approved".into(),
+            actor: "human:hjx".into(),
+            payload: serde_json::json!({
+                "memory_id": "01FB", "reason": "veto:decay", "confidence": null,
+            }),
+        })
+        .await
+        .unwrap();
 
     // events_tail 截断语料：25 条探针事件（晚于全部 dream 事件）
     for i in 0..25 {
@@ -3111,17 +3170,32 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
             "feedback_rejected": 1,
         })
     );
-    // feedback 段（additive）：反馈隔离回流四键——quarantined 只计
-    // trigger=feedback 的 opened（audit 面不计）；resolved_confirm/dismiss
-    // 按 conflict_id 关联；rejected_queries 为 rejected 信号的 distinct
-    // query 数（null 不计，同 query 去重）
+    // feedback 段（additive）：反馈隔离回流四键——quarantined 两源合计
+    // （trigger=feedback 的 opened 01FB ∪ invalidated actor=dream 落款
+    // 前缀的 01FB2；audit 面 opened 与人工 actor 均不计）；
+    // resolved_confirm/dismiss 按 conflict_id 关联；rejected_queries 为
+    // rejected 信号的 distinct query 数（null 不计，同 query 去重）
     assert_eq!(
         v["feedback"],
         serde_json::json!({
-            "quarantined": 1,
+            "quarantined": 2,
             "resolved_confirm": 1,
             "resolved_dismiss": 0,
             "rejected_queries": 1,
+        })
+    );
+    // invalidation 段（additive，M101 A5-4/C4）：dream 三落款分列各 1
+    // （人工 actor 同前缀不混入）；vetoed = approved veto: 前缀 1；
+    // conflict_open = 现成 by_status.conflict = 1
+    assert_eq!(
+        v["invalidation"],
+        serde_json::json!({
+            "auto_invalidated": 3,
+            "by_decay": 1,
+            "by_feedback": 1,
+            "by_audit": 1,
+            "vetoed": 1,
+            "conflict_open": 1,
         })
     );
 }
@@ -4950,6 +5024,7 @@ async fn search_graph_hits_wire_three_states() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });
@@ -5111,6 +5186,7 @@ async fn search_transcript_hits_wire_three_states() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });
@@ -5275,6 +5351,7 @@ async fn search_graph_hits_storage_error_fails_open() {
         ldap: None,
         ldap_verifier: None,
         rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     });
@@ -5341,6 +5418,14 @@ fn rate_limited_app(
 ) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let stack = (per_min > 0).then(|| {
+        Arc::new(lingtai_server::rate_limit::RateLimitStack::new(
+            Some(Arc::new(lingtai_server::rate_limit::RateLimiter::new(
+                per_min,
+            ))),
+            None,
+        ))
+    });
     let state = AppState {
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
@@ -5352,8 +5437,8 @@ fn rate_limited_app(
         },
         ldap: None,
         ldap_verifier: None,
-        rate_limiter: (per_min > 0)
-            .then(|| Arc::new(lingtai_server::rate_limit::RateLimiter::new(per_min))),
+        rate_limiter: stack,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
     };
@@ -5589,6 +5674,317 @@ async fn rate_limit_covers_mcp_endpoint() {
             .and_then(|v| v.to_str().ok()),
         Some("0")
     );
+}
+
+// ---- M101 C5：认证失败节流事件 + anon per-IP 限流 ----
+
+/// anon 限流夹具（`per_token` 恒关）：仅 anon per-IP 启用的鉴权 app。
+fn anon_limited_app(
+    dir: &Path,
+    anon_per_min: u64,
+    bootstrap: &str,
+) -> (axum::Router, Arc<Lingtai>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let stack = (anon_per_min > 0).then(|| {
+        Arc::new(lingtai_server::rate_limit::RateLimitStack::new(
+            None,
+            Some(Arc::new(lingtai_server::rate_limit::RateLimiter::new(
+                anon_per_min,
+            ))),
+        ))
+    });
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: stack,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    let ids = lingtai_server::auth::AuthIdentities::db_backed(
+        Some(bootstrap.to_string()),
+        Arc::clone(&lt),
+    );
+    (
+        lingtai_server::build_router_with_identities(state, Some(ids)),
+        lt,
+    )
+}
+
+/// 注入 ConnectInfo extension 的无凭据 GET（anon IP 键数据源——生产
+/// `into_make_service_with_connect_info` 注入同款 extension）。
+async fn get_anon_ip(app: &axum::Router, uri: &str, ip: [u8; 4]) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    ip, 40000,
+                ))))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// 认证失败节流事件（M101 C5）：同无效 token 连打 3 次——窗内恰 1 条
+/// `user.login_failed`（count=1、actor=anonymous、指纹不可逆推）；
+/// stats `auth.invalid_token_5m` = 3（含未落事件的重复）；纯缺凭据
+/// 401 不落事件。
+#[tokio::test]
+async fn invalid_token_401_throttles_login_failed_event() {
+    let dir = DataDir::new();
+    let (app, lt) = rate_limited_app(dir.path(), 0, Some("m101-bootstrap"));
+    for _ in 0..3 {
+        let resp = get_bearer(&app, "/api/stats", "totally-wrong-token").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let evs = lt
+        .store
+        .list_events_by_kind("user.login_failed", 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "5 分钟窗内同指纹最多 1 条事件");
+    assert_eq!(evs[0].actor, "anonymous");
+    assert_eq!(evs[0].payload["reason"], "invalid_token");
+    assert_eq!(evs[0].payload["count"], 1);
+    let fp = evs[0].payload["token_fingerprint"].as_str().unwrap();
+    assert_eq!(fp.len(), 16, "指纹 = sha256 前 16 hex");
+    assert!(!fp.contains("totally-wrong-token"), "不可逆推原文");
+    // stats auth 段直读（节流器内存计数——含未落事件的重复失败）
+    let resp = get_bearer(&app, "/api/stats", "m101-bootstrap").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["auth"]["invalid_token_5m"], 3);
+    assert_eq!(v["auth"]["anon_throttled"], 0);
+    // 纯缺凭据 401 不落事件（无 actor 键可记，只归 anon 面）
+    let resp = get(&app, "/api/stats").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let evs = lt
+        .store
+        .list_events_by_kind("user.login_failed", 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "缺凭据 401 不落事件");
+}
+
+/// anon per-IP 限流（M101 C5）：无凭据 /api 连打——第 1 个过（401 认证
+/// 拒，anon 配额已计）、第 2 个 429 + Retry-After（防爆破比认证更早）；
+/// 有凭据请求不受 anon 影响（per-token 关）；UI 静态面无凭据透传不
+/// 429；stats `auth.anon_throttled` 计数。
+#[tokio::test]
+async fn anon_ip_rate_limit_429_token_exempt_and_ui_passthrough() {
+    let dir = DataDir::new();
+    let (app, _lt) = anon_limited_app(dir.path(), 1, "m101-bootstrap");
+    // 第 1 个无凭据 /api 请求：anon 配额 1 消费，auth_mw 401
+    let resp = get_anon_ip(&app, "/api/stats", [10, 0, 0, 7]).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    // 第 2 个同 IP：anon 429（比认证更早拦）
+    let resp = get_anon_ip(&app, "/api/stats", [10, 0, 0, 7]).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+    // 异 IP 独立计数
+    let resp = get_anon_ip(&app, "/api/stats", [10, 0, 0, 8]).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "异 IP 新配额");
+    // 有凭据请求透传 anon 面（401 是认证失败，不是 429——per-token 关）
+    let resp = get_bearer(&app, "/api/stats", "m101-bootstrap").await;
+    assert_eq!(resp.status(), StatusCode::OK, "有效 token 不受 anon 限流");
+    // UI 静态面前缀不在 anon 范围（无凭据透传——正常浏览行为）
+    let resp = get_anon_ip(&app, "/login", [10, 0, 0, 7]).await;
+    assert_ne!(
+        resp.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "/login 不在 anon 限流范围"
+    );
+    // stats auth.anon_throttled = 1
+    let resp = get_bearer(&app, "/api/stats", "m101-bootstrap").await;
+    let v = json_body(resp).await;
+    assert_eq!(v["auth"]["anon_throttled"], 1);
+}
+
+/// anon 限流缺省关零漂移（M101 C5）：anon_per_min = 0 → 无凭据连打全
+/// 401（认证拒）零 429。
+#[tokio::test]
+async fn anon_rate_limit_default_off_zero_drift() {
+    let dir = DataDir::new();
+    let (app, _lt) = anon_limited_app(dir.path(), 0, "m101-bootstrap");
+    for _ in 0..3 {
+        let resp = get_anon_ip(&app, "/api/stats", [10, 0, 0, 9]).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "缺省关：恒 401");
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+    }
+}
+
+/// Bearer token 的 PATCH（JSON body）。
+async fn patch_bearer_json(
+    app: &axum::Router,
+    token: &str,
+    uri: &str,
+    body: &str,
+) -> axum::http::Response<Body> {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+/// /api/me 自助面（M101 C3）：本人 token 元数据（无 token 值面）+
+/// 档案自编辑（终态回读 + 审计 actor=本人）+ 鉴权关闭态 401（身份
+/// 绑定面无身份即无语义）。
+#[tokio::test]
+async fn me_endpoints_serve_token_owner_only() {
+    let dir = DataDir::new();
+    let (app, lt) = rate_limited_app(dir.path(), 0, Some("m101-bootstrap"));
+    // 超管建号（一次性明文 token）
+    let resp = bearer_json(
+        &app,
+        "m101-bootstrap",
+        "/api/users",
+        r#"{"username": "alice", "is_admin": false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let alice_token = json_body(resp).await["token"].as_str().unwrap().to_string();
+
+    // PATCH 本人档案：200 + 终态回读
+    let resp = patch_bearer_json(
+        &app,
+        &alice_token,
+        "/api/me/profile",
+        r#"{"display_name": "Alice", "email": "alice@example.io"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["display_name"], "Alice");
+    assert_eq!(v["email"], "alice@example.io");
+    // GET 回读现值一致
+    let resp = bearer_get(&app, &alice_token, "/api/me/profile").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["username"], "alice");
+    assert_eq!(v["display_name"], "Alice");
+    // token 元数据：本人 200、无 token 值/hash 键
+    let resp = bearer_get(&app, &alice_token, "/api/me/tokens").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = body_string(resp.into_body()).await;
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(v.as_array().unwrap().iter().all(|row| row["id"].is_i64()
+        && row["label"].is_string()
+        && row["created_at"].is_string()
+        && row.get("token_hash").is_none()));
+    assert!(!raw.contains(&alice_token), "明文 token 不出现在元数据面");
+    // 审计：user.profile_updated 一条、actor = human:alice（本人 vs
+    // 超管面 actor 字段天然区分）
+    let evs = lt
+        .store
+        .list_events_by_kind("user.profile_updated", 10)
+        .await
+        .unwrap();
+    let mine: Vec<_> = evs
+        .iter()
+        .filter(|e| e.payload["username"] == "alice")
+        .collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].actor, "human:alice");
+    // 鉴权关闭（build_router 无 identities）：无身份可解析 → 401
+    let bare = lingtai_server::build_router(AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend: Arc::new(DirectBackend::with_defaults(Arc::clone(&lt))),
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    });
+    let resp = get(&bare, "/api/me/tokens").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = req_json(
+        &bare,
+        "PATCH",
+        "/api/me/profile",
+        r#"{"display_name": "X"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// veto 落款链路 e2e（M101 A5-3/T3 联动）：conflict 行经 REST status
+/// 恢复（reason="veto:review"）——单点事件 memories.approved reason 带
+/// veto: 前缀 → stats invalidation.vetoed 可扫；版本链快照同款落款。
+#[tokio::test]
+async fn conflict_restore_with_veto_reason_feeds_stats_vetoed() {
+    let dir = DataDir::new();
+    let lt_state = test_state(dir.path());
+    let lt = Arc::clone(&lt_state.lt);
+    let app = build_router(lt_state);
+    let m = lt
+        .add(NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "personal:hjx".into(),
+            title: None,
+            body: "veto 链路锚正文（超语义最短长度）".into(),
+            confidence: 0.6,
+            status: MemoryStatus::Conflict,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        })
+        .await
+        .unwrap();
+    let resp = req_json(
+        &app,
+        "POST",
+        &format!("/api/memories/{}/status", m.id),
+        r#"{"status": "active", "reason": "veto:review"}"#,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // 事件面：memories.approved 一条、reason veto: 前缀
+    let evs = lt
+        .store
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORIES_APPROVED, 10)
+        .await
+        .unwrap();
+    let hit: Vec<_> = evs
+        .iter()
+        .filter(|e| e.payload["memory_id"] == m.id)
+        .collect();
+    assert_eq!(hit.len(), 1, "set_status 单点事件恰一条");
+    assert_eq!(hit[0].payload["reason"], "veto:review");
+    // stats 面：invalidation.vetoed = 1
+    let resp = get(&app, "/api/stats").await;
+    let v = json_body(resp).await;
+    assert_eq!(v["invalidation"]["vetoed"], 1);
 }
 
 // ---- M99（R4-B2）：tags 多值过滤 ----

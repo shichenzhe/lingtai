@@ -62,7 +62,8 @@ use crate::common::{is_unreachable, strip_code_fence, truncate_chars};
 pub const AUDIT_SYSTEM_PROMPT: &str = "你是 LingTai 灵台的记忆审计员。给你一条从会话流水提炼出的记忆和该流水的原文，判断记忆陈述是否与流水事实矛盾。
 verdict 取值：consistent（流水支持该记忆）/ contradictory（流水显示记忆陈述有误）/ coexist（两者皆真：视角或时间尺度不同，不构成矛盾）/ unverifiable（流水中找不到依据）。
 contradictory 时可附 correction 字段：从流水原文提取的正确事实表述（一句话、自含、可直接作记忆正文）；给不出则省略该字段。
-输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\", \"correction\": \"正确事实表述（仅 contradictory 且给得出时附）\"}，无其他文字。";
+verdict 为 contradictory 时附 confidence 字段（0-1 小数，该矛盾判定的置信度）；其余 verdict 省略该字段。
+输出：仅一个 JSON 对象 {\"verdict\": \"...\", \"reason\": \"一句话依据\", \"correction\": \"正确事实表述（仅 contradictory 且给得出时附）\", \"confidence\": 0.0}，无其他文字。";
 
 /// 送 LLM 前的 transcript content 截断上限（chars，按字符边界，与编码级同额）。
 const MAX_TRANSCRIPT_CHARS: usize = 24_000;
@@ -76,6 +77,11 @@ const AUDIT_MAX_TOKENS: u32 = 1024;
 /// `unverifiable, needs human review`，LLM 依据不再拼入版本链）。
 const REASON_PREFIX: &str = "audit: ";
 
+/// 否决抑制扫描前缀（M101 A5-3）：版本链 reason 以此开头 = unverifiable
+/// 曾入人审且被人工恢复——重复抽样不再入队（前缀比 REASON_PREFIX 精确，
+/// 不误伤 superseded/contradicted 落款——后者已 Archived 不在抽样窗）。
+const VETO_SCAN_PREFIX: &str = "audit: unverifiable";
+
 /// 纠错级一轮报告。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AuditReport {
@@ -87,6 +93,10 @@ pub struct AuditReport {
     pub coexist: usize,
     /// unverifiable——conflict 兜底进 /review 数。
     pub unverifiable: usize,
+    /// contradictory 置信门槛降级数（M101 A5-2）：verdict=contradictory
+    /// 但 confidence < θ（或缺失）→ 按 unverifiable 路径进人审——既计
+    /// 入 unverifiable（行为口径），另立本明细键（additive，门槛开才非零）。
+    pub degraded: usize,
     pub skipped_no_transcript: usize,
     /// 非 personal scope 的新格式指针跳过数：记忆不归属
     /// 任何捕获者（team:/global 等），lt:t 指针无从按 owner 反解——独立
@@ -117,6 +127,7 @@ pub async fn audit_pass(
     default_user: &str,
     sample: usize,
     redact: bool,
+    audit_auto_confidence: Option<f64>,
 ) -> anyhow::Result<AuditReport> {
     let mut report = AuditReport::default();
     if sample == 0 {
@@ -213,6 +224,19 @@ pub async fn audit_pass(
         match parse_verdict(&raw) {
             Ok(v) => {
                 report.checked += 1;
+                // M101 A5-2：contradictory 置信门槛——Some(θ) 且 confidence
+                // 缺失或 < θ → 降级 unverifiable 路径进人审（安全阀优先于
+                // 自动归档；M86 阈值模式镜像）。None（门槛关）原行为零漂移。
+                let v = match (audit_auto_confidence, v.kind, v.confidence) {
+                    (Some(t), VerdictKind::Contradictory, c) if c.is_none_or(|x| x < t) => {
+                        report.degraded += 1;
+                        Verdict {
+                            kind: VerdictKind::Unverifiable,
+                            ..v
+                        }
+                    }
+                    _ => v,
+                };
                 // 政策——audit 三分支仲裁（spec §B2，推翻
                 // 「contradictory → conflict 人工终审」）：contradictory
                 // 新代旧 / coexist 并存不裁 / unverifiable 兜底进人审；
@@ -326,8 +350,22 @@ pub async fn audit_pass(
                     VerdictKind::Unverifiable => {
                         // 分支④（兜底人审，B2-3）：证据链断裂不硬裁——
                         // conflict 进 /review（conflict 状态保留给本分支与
-                        // decay 硬提议）
+                        // decay 硬提议）。
+                        // 否决抑制（M101 A5-3）：版本链已有 unverifiable
+                        // 落款 = 曾入人审且被人工恢复——audit 无水位每轮
+                        // 独立重抽，无抑制则恢复过的行会反复再入队（decay
+                        // already_proposed 同款）。
                         let reason = format!("{REASON_PREFIX}unverifiable, needs human review");
+                        let vetoed = lt.versions_of(&m.id).await?.iter().any(|(_, _, vr, _)| {
+                            vr.as_deref()
+                                .is_some_and(|r| r.starts_with(VETO_SCAN_PREFIX))
+                        });
+                        if vetoed {
+                            tracing::debug!(memory_id = %m.id,
+                                "dream audit: unverifiable previously vetoed by human; skip");
+                            report.unverifiable += 1;
+                            continue;
+                        }
                         lt.set_status(&m.id, MemoryStatus::Conflict, "dream", &reason)
                             .await?;
                         // 追加落 conflicts 行
@@ -406,6 +444,7 @@ pub async fn audit_pass(
         "superseded": report.superseded,
         "coexist": report.coexist,
         "unverifiable": report.unverifiable,
+        "degraded": report.degraded,
         "skipped_no_transcript": report.skipped_no_transcript,
         "skipped_non_personal": report.skipped_non_personal,
         "skipped_parse_fail": report.skipped_parse_fail,
@@ -421,7 +460,9 @@ pub async fn audit_pass(
     Ok(report)
 }
 
-/// LLM 裁决输出的形状（reason/correction 缺省容忍为空串）。
+/// LLM 裁决输出的形状（reason/correction 缺省容忍为空串；confidence
+/// 仅 contradictory 要求——缺字段/其余 verdict 省略均为 None，M101
+/// A5-2 门槛分支将 None 视为低置信降级，保守方向）。
 #[derive(serde::Deserialize)]
 struct RawVerdict {
     verdict: String,
@@ -431,6 +472,9 @@ struct RawVerdict {
     /// 原文提取，可直接作新条正文；给不出则缺省空串 → 分支②）。
     #[serde(default)]
     correction: String,
+    /// （M101 A5-2）：contradictory 时的判定置信（0-1）——门槛分流输入。
+    #[serde(default)]
+    confidence: Option<f64>,
 }
 
 /// verdict 取值（四值，spec §B2；其余按解析失败计）。
@@ -448,6 +492,8 @@ struct Verdict {
     kind: VerdictKind,
     reason: String,
     correction: String,
+    /// contradictory 置信（M101 A5-2）；缺省 None。
+    confidence: Option<f64>,
 }
 
 /// 从 sources 的首个 `lt:t:` 指针**直取** session_id（新格式专用）：
@@ -547,6 +593,7 @@ fn parse_verdict(raw: &str) -> anyhow::Result<Verdict> {
         kind,
         reason: v.reason,
         correction: v.correction,
+        confidence: v.confidence,
     })
 }
 
@@ -590,8 +637,10 @@ mod tests {
         assert!(AUDIT_SYSTEM_PROMPT.contains("给不出则省略该字段"));
         assert!(AUDIT_SYSTEM_PROMPT.contains("仅一个 JSON 对象"));
         assert!(AUDIT_SYSTEM_PROMPT.contains(
-            r#"{"verdict": "...", "reason": "一句话依据", "correction": "正确事实表述（仅 contradictory 且给得出时附）"}"#
+            r#"{"verdict": "...", "reason": "一句话依据", "correction": "正确事实表述（仅 contradictory 且给得出时附）", "confidence": 0.0}"#
         ));
+        // M101 A5-2：confidence 输出契约在位（门槛分流输入）
+        assert!(AUDIT_SYSTEM_PROMPT.contains("confidence 字段（0-1 小数"));
     }
 
     /// session 直取只对新格式（末段 hash16）生效；
@@ -705,6 +754,13 @@ mod tests {
         let bare = parse_verdict("  ```\n{\"verdict\":\"unverifiable\"}\n```  ").unwrap();
         assert_eq!(bare.kind, VerdictKind::Unverifiable);
         assert_eq!(bare.reason, "");
+
+        // M101 A5-2：confidence 透传 + 缺字段容错 None（门槛降级保守方向）
+        let v = parse_verdict(r#"{"verdict":"contradictory","reason":"矛盾","confidence":0.42}"#)
+            .unwrap();
+        assert_eq!(v.confidence, Some(0.42));
+        let v = parse_verdict(r#"{"verdict":"contradictory","reason":"矛盾"}"#).unwrap();
+        assert_eq!(v.confidence, None, "缺 confidence 容错为 None");
     }
 
     #[test]

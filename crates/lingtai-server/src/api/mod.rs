@@ -62,6 +62,7 @@ mod entities;
 mod events;
 mod graph;
 mod handoffs;
+mod me;
 mod memories;
 mod search;
 mod transcripts;
@@ -115,11 +116,11 @@ use users::{
 /// `/api/*` 响应头名：`x-lingtai-storage: sqlite|postgres`。
 pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
 
-/// `/api/*` 路由树。`rate_limiter`：
-/// `Some` → 尾层挂 per-user 限流中间件（一层覆盖本树全部路由；token
-/// 提取在中间件内独立做，不依赖 handler 的 guard）；`None`（缺省
-/// `rate_limit_per_min = 0`）→ 短路不挂——零头零行为零漂移。
-pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Router<Arc<AppState>> {
+/// `/api/*` 路由树。`rate_stack`：
+/// `Some` → 尾层挂限流中间件（一层覆盖本树全部路由；per-token 与
+/// anon-IP 分流在中间件内做，token 提取不依赖 handler 的 guard）；
+/// `None`（缺省两键 = 0）→ 短路不挂——零头零行为零漂移。
+pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Router<Arc<AppState>> {
     let routes = Router::new()
         .route("/api/search", get(search))
         .route("/api/memories", post(add_memory).get(list_memories))
@@ -267,6 +268,13 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
         // 分层抹除编排（core purge 单事务 + tantivy 索引清理，crate::purge）
         .route("/api/users/{username}/export", get(users_export))
         .route("/api/users/{username}/purge", post(users_purge))
+        // （M101 C3）/api/me 自助面——身份取认证态，路径零参数无越权
+        // 面；token 元数据只读 + 档案自编辑（超管管理面保留不动）
+        .route("/api/me/tokens", get(crate::api::me::me_tokens))
+        .route(
+            "/api/me/profile",
+            get(crate::api::me::me_profile_get).patch(crate::api::me::me_profile_patch),
+        )
         // LDAP login 免鉴权公开端点——管道在 [`crate::login`]
         // 一处实现（REST 本壳 / UI 表单 Task 7 / CLI Task 8 经 REST 三面
         // 共用）；未配置 [auth.ldap] 恒 404（中间件放行位与 handler 双面
@@ -285,7 +293,7 @@ pub fn router(rate_limiter: Option<Arc<crate::rate_limit::RateLimiter>>) -> Rout
     // 尾层挂限流（None 态短路不挂——挂载面见函数文档；
     // lib.rs 的 storage 头层叠在本层之外，429 响应同样携带
     // x-lingtai-storage，与该层「错误响应同样携带」语义一致）
-    match rate_limiter {
+    match rate_stack {
         Some(rl) => routes.layer(axum::middleware::from_fn_with_state(
             rl,
             crate::rate_limit::rate_limit_mw,

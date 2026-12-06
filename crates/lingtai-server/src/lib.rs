@@ -78,10 +78,15 @@ pub struct AppState {
     /// 构造；测试注入口子——Task 4 认证管道单测填
     /// [`ldap::MockVerifier`]）。`None` = 未配 `[auth.ldap]`。
     pub ldap_verifier: Option<Arc<dyn ldap::LdapVerifier>>,
-    /// per-user 限流器：`[server] rate_limit_per_min > 0` 时
-    /// `run()` 装配；`None` = 关——api `/api/*` 与 `/mcp` 两面都不挂
-    /// 限流层（零头零行为，零漂移铁则）。见 [`rate_limit`]。
-    pub rate_limiter: Option<Arc<rate_limit::RateLimiter>>,
+    /// 双限流器挂载栈：`rate_limit_per_min` / `rate_limit_anon_per_min`
+    /// 任一 `> 0` 时 `run()` 装配；`None` = 双关——api `/api/*` 与
+    /// `/mcp` 两面都不挂限流层（零头零行为，零漂移铁则）。见
+    /// [`rate_limit`]。
+    pub rate_limiter: Option<Arc<rate_limit::RateLimitStack>>,
+    /// 认证失败节流器（M101 C5）：进程内恒有实例（构造零成本）；
+    /// 审计中间件仅在鉴权开启时挂载（`auth_fail_audit_mw`，auth_mw
+    /// 外层）。stats `auth.invalid_token_5m` 直读面。
+    pub auth_fail: Arc<rate_limit::AuthFailThrottle>,
     /// OAuth 运行态：`[auth.oauth]` 在场时 `run()` 装配
     /// （配置快照 + 身份表共享 + 授权码内存态，见 [`oauth::OAuthState`]）；
     /// `None` = 段缺席——AS 端点组整体不挂载（零漂移）。
@@ -106,6 +111,7 @@ impl Clone for AppState {
             ldap: self.ldap.clone(),
             ldap_verifier: self.ldap_verifier.clone(),
             rate_limiter: self.rate_limiter.clone(),
+            auth_fail: Arc::clone(&self.auth_fail),
             oauth: self.oauth.clone(),
             metrics: self.metrics.clone(),
         }
@@ -261,7 +267,7 @@ pub fn build_router_with_identities(
     } else {
         axum::Router::new()
     };
-    let router = api::router(rate_limiter)
+    let router = api::router(rate_limiter.clone())
         // /api/* 统一注入只读响应头 x-lingtai-storage
         // （sqlite|postgres，doctor 后端探测）；只挂 api 子路由——UI 与
         // /mcp 不带，只增不改向后兼容
@@ -307,6 +313,23 @@ pub fn build_router_with_identities(
                 .layer(axum::middleware::from_fn_with_state(
                     ids.identity_core(),
                     auth::auth_mw,
+                ))
+                // 认证失败审计（M101 C5）：auth_mw **外层**（后 layer =
+                // 先进本层）——带凭据 401 经节流器落 user.login_failed；
+                // state = (门面, 节流器) tuple。鉴权关闭（None 分支）
+                // 不挂——无认证面即无失败可审计
+                .layer(axum::middleware::from_fn_with_state(
+                    (Arc::clone(&st.lt), Arc::clone(&st.auth_fail)),
+                    rate_limit::auth_fail_audit_mw,
+                ))
+                // anon per-IP 限流（M101 C5）：auth_mw 更外层——无凭据
+                // 请求在认证层即 401，防爆破须更早拦截；仅罩程序化前缀
+                //（/api /mcp /oauth /.well-known，UI 静态面透传）；
+                // stack 与内层 per-token 面共享（anon_throttled 计数
+                // 同源）；None（双关）恒挂层纯透传零漂移
+                .layer(axum::middleware::from_fn_with_state(
+                    rate_limiter.clone(),
+                    rate_limit::anon_limit_mw,
                 ))
         }
         None => router,
