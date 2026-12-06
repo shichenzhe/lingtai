@@ -83,17 +83,7 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 
 **「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。
 
-## 重构期规约（2026-12-02 起；权威 = docs/specs/2026-12-02-lingtai-ddd-restructure-design.md）
-
-- **原冻结契约已全面解除**（裁定 D2：未发布、无外部兼容负担）。现行门槛：
-  test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿，每批独立合并 main。
-- 批 1-13 结构批行为零漂移（CLI 更名/MCP 改名为预告性破坏，非漂移）；其后
-  批 14（收尾清洗）/ 批 15·15b（语义修复三裁决+递延三项）/ 批 16（encode
-  质量评测臂）均已收官——各批裁决、读数与细节见 docs/milestones.md §2、
-  `docs/specs/` 各 spec 与 `.superpowers/sdd/` 账本。
-- 历史裁决考古：`.superpowers/sdd/` 账本与 git 历史（archive 脚本已删）。
-
-### 设计原则
+## 设计原则
 
 - 限界上下文 = crate 边界。依赖红线：identity 不依赖 search/dream；dream 不依赖
   server/mcp/cli；除 server/cli 外任何 crate 不得依赖 mcp/server；lingtai-types 零 IO。
@@ -101,7 +91,7 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
   收归 lingtai-store 内部）。
 - 组合根唯一（server/cli）；新增能力先定归属域再动代码。
 
-### 设计模式（本仓既定用法）
+## 设计模式（本仓既定用法）
 
 - Repository 视图：消费方经 `store.memories()` 等窄视图访问，禁止传递整 Store。
 - Strategy：SqlDialect（lingtai-store::query_ir——两后端 WHERE 方言差异面）、AuthStep 链（批 9）。
@@ -109,7 +99,7 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 - Schema 单源：MCP `#[tool]`+schemars 单源生成，direct/rest 只实现不重复声明。
 - 双后端等价测试 = 参数化矩阵（case 单份 × 两后端）。
 
-### 代码规范
+## 代码规范
 
 - 注释：rustdoc ≤3 行（是什么+非显然为什么）；禁止里程碑编号考古注释；深语义进
   docs/architecture.md，代码留一行指针。
