@@ -87,3 +87,51 @@ fn gold_corpus_struct_shape() {
     assert_eq!(c.cases.len(), 1);
     assert_eq!(c.cases[0].gold[0].r#type, "semantic");
 }
+
+// ---- 四态 → 三读数聚合（spec §4.5 / §7-2） ----
+
+use crate::cli::commands::eval::encode_quality::{CaseVerdict, QualityMetrics, aggregate};
+
+#[test]
+fn aggregate_computes_macro_metrics_with_denominator_rules() {
+    let vs = vec![
+        // 常规 case：recall 分子 2+0.5，分母 4；precision 分子 2.5，分母 3
+        CaseVerdict { gold: 4, produced: 3, covered: 2, partial: 1, missed: 1, spurious: 0, expect_empty: false, judge_error: false },
+        // 期望空 case 零产出：不进两分母，empty 计 1
+        CaseVerdict { gold: 0, produced: 0, covered: 0, partial: 0, missed: 0, spurious: 0, expect_empty: true, judge_error: false },
+        // 期望空 case 但产出 2 条（全 spurious）：empty 分母计、precision 吃 spurious
+        CaseVerdict { gold: 0, produced: 2, covered: 0, partial: 0, missed: 0, spurious: 2, expect_empty: true, judge_error: false },
+        // judge 失败：全剔除单列（gold/produced/covered 都不进任何分母分子）
+        CaseVerdict { gold: 5, produced: 5, covered: 5, partial: 0, missed: 0, spurious: 0, expect_empty: false, judge_error: true },
+    ];
+    let m = aggregate(&vs);
+    assert!((m.gold_recall.unwrap() - 0.625).abs() < 1e-9, "recall = 2.5/4");
+    assert!((m.precision.unwrap() - 0.5).abs() < 1e-9, "precision = 2.5/5");
+    assert_eq!(m.empty_case_pass, Some((1, 2)), "空 case 通过 1/2");
+    assert_eq!(m.judge_errors, 1);
+}
+
+#[test]
+fn aggregate_all_empty_or_all_judge_error_yields_none() {
+    let m = aggregate(&[]);
+    assert!(m.gold_recall.is_none() && m.precision.is_none());
+    assert_eq!(m.empty_case_pass, None);
+    let m = aggregate(&[CaseVerdict { gold: 3, produced: 2, covered: 2, partial: 0, missed: 1, spurious: 0, expect_empty: false, judge_error: true }]);
+    assert!(m.gold_recall.is_none() && m.precision.is_none());
+    assert_eq!(m.judge_errors, 1);
+}
+
+/// produced=0 的非空 case 不进 precision 分母（零除防护——spec §4.5）。
+#[test]
+fn aggregate_zero_produced_nonempty_case_skips_precision_denominator() {
+    let m = aggregate(&[CaseVerdict { gold: 2, produced: 0, covered: 0, partial: 0, missed: 2, spurious: 0, expect_empty: false, judge_error: false }]);
+    assert!(m.gold_recall.is_some(), "recall 分母照进（gold>0）");
+    assert!(m.precision.is_none(), "produced=0 不进 precision 分母");
+    assert_eq!(m.empty_case_pass, None, "非空 case 不进 empty 读数");
+}
+
+#[test]
+fn quality_metrics_struct_shape() {
+    let m = QualityMetrics { gold_recall: Some(0.5), precision: None, empty_case_pass: Some((2, 3)), judge_errors: 0 };
+    assert_eq!(m.empty_case_pass, Some((2, 3)));
+}

@@ -79,3 +79,66 @@ pub(crate) fn parse_gold(raw: &str) -> anyhow::Result<GoldCorpus> {
 }
 
 use anyhow::Context as _;
+
+// ---- 四态 → 三读数（spec §4.5） ----
+
+/// 单 case 判分结果（judge 输出 + case 元数据的归一形态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaseVerdict {
+    pub(crate) gold: usize,
+    pub(crate) produced: usize,
+    pub(crate) covered: usize,
+    pub(crate) partial: usize,
+    pub(crate) missed: usize,
+    pub(crate) spurious: usize,
+    /// 金标为空数组的噪声 case（empty_case_pass 的分母成员）。
+    pub(crate) expect_empty: bool,
+    /// judge 调用/解析失败（fail-open：剔出三指标、单列计数）。
+    pub(crate) judge_error: bool,
+}
+
+/// 三读数汇总（宏平均口径）：None = 分母为零（读数缺席而非 0——
+/// 「没有可评的」与「评出 0」语义不同）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct QualityMetrics {
+    /// Σ(covered + 0.5·partial) / Σgold（judge_error case 剔除）。
+    pub(crate) gold_recall: Option<f64>,
+    /// Σ(covered + 0.5·partial) / Σproduced（produced=0 的 case 剔除）。
+    pub(crate) precision: Option<f64>,
+    /// 期望空 case 中实际零产出的 (通过数, 总数)。
+    pub(crate) empty_case_pass: Option<(usize, usize)>,
+    /// judge 失败 case 数（单列不进任何分母）。
+    pub(crate) judge_errors: usize,
+}
+
+/// 聚合（纯函数，测试锁 spec §4.5 全部分母规则）。
+pub(crate) fn aggregate(vs: &[CaseVerdict]) -> QualityMetrics {
+    let mut num = 0.0f64;
+    let mut gold_n = 0usize;
+    let mut prec_num = 0.0f64;
+    let mut produced_n = 0usize;
+    let mut empty_pass = 0usize;
+    let mut empty_total = 0usize;
+    for v in vs.iter().filter(|v| !v.judge_error) {
+        num += v.covered as f64 + 0.5 * v.partial as f64;
+        gold_n += v.gold;
+        // produced=0（无论是否期望空）不进 precision 分母——零除防护
+        if v.produced > 0 {
+            prec_num += v.covered as f64 + 0.5 * v.partial as f64;
+            produced_n += v.produced;
+        }
+        if v.expect_empty {
+            empty_total += 1;
+            if v.produced == 0 {
+                empty_pass += 1;
+            }
+        }
+    }
+    let judge_errors = vs.iter().filter(|v| v.judge_error).count();
+    QualityMetrics {
+        gold_recall: (gold_n > 0).then(|| num / gold_n as f64),
+        precision: (produced_n > 0).then(|| prec_num / produced_n as f64),
+        empty_case_pass: (empty_total > 0).then_some((empty_pass, empty_total)),
+        judge_errors,
+    }
+}
