@@ -301,6 +301,18 @@ M98 把延迟键接进每份 eval 报告（`latency.search_p50_ms` / `search_p95
 
 每千次检索 token 成本从 `/api/stats llm_usage` 跑次前后差值读（calls × prompt/completion tokens ÷ 1k；rerank 关时 query-rewrite 是唯一逐检索 LLM 调用；rerank token 走同一计量——rerank 开时加上 rerank 调用用量）。strict-vs-lenient judge 拆分（§1.3）是同口径故事的 QA 数字可比半边：严格读数是回归护栏，宽松臂读数（`--judge-form lenient`）才是公开可比的。
 
+#### 业界公开读数对照（M104——可比性上下文）
+
+R4-A2-③ 的业界参照半边在此收口——附一条存在性勘误：二手信源流传的「Cognee Eval」第三方 harness（topoteretes/cognee-eval，15 框架 × 12 指标）经 2026-12-06 GitHub API 核实**不存在**（repo API 404；topoteretes org 全 15 仓库列表查无 eval/benchmark 对应物）。Cognee 的真实公开面是主仓库 `evals/` 目录——两份带公开工件的自评报告。这个发现本身就是可比性故事的正文：**截至本日，业界公开的 LoCoMo 数字全部是自报；生态中不存在第三方同构 harness。**
+
+| 框架 | 公开 LoCoMo 读数 | 口径（各自声明） | 工件 |
+|---|---|---|---|
+| Cognee | **~91%**（两跑 90.7% / 91.3%，1,762 评估题；全题不排除口径 85.2% / 85.6%） | LLM judge gpt-5.1 判 gpt-5-mini 的答案；排除 224 题（96 open-domain + 审计标记题）且排除清单公开；列表题半数计对规则 | judge prompt、排除清单、复现命令、跑次工件全公开（`evals/locomo/REPORT.md`，2026-11-19 修订版）——本表透明度最高，但仍是自评 |
+| Mem0 | ~87%（自报） | top-200 上下文窗；数值分 ≥0.5 计对（宽松口径） | 博客口径；无跑次工件 |
+| MemU | 92.09%（自报） | 口径细节未公开 | 无公开 |
+
+三家口径互不可比——窗口、judge 宽严、排除面全不同——这正是本文可比性姿态的由来：自建 harness + 显式口径声明（`strict_0_1` + `--judge-form lenient` 双臂，§1.3）+ 实测窗口曲线（上文 §2.1）+ 天花板披露（§2.2）+ README「不可直接比」自认。M98 延迟键（上表）把同一姿态补到运营轴。读任何厂商数字——包括我们的——先看口径。
+
 ### 2.2 可比性与天花板警示
 
 - **judge 判分规则声明（跨系统数字不可直接比）**：灵台 QA judge 是严格 0/1（报告 `qa_judge.judge_form: "strict_0_1"` 键自证）；Mem0 memory-benchmarks 是数值分 ≥0.5 计对——两套规则的数字**不可直接比**。

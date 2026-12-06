@@ -1269,7 +1269,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 
 ## 8. 治理（怎么管）
 
-治理叠在写入路径之上：append-only events 审计与反馈信号（§8.1）、两条人工裁决流——矛盾裁决与 agent 提案门（§8.2，由下图承载）、per-user 导出/抹除生命周期（§8.3）。
+治理叠在写入路径之上：append-only events 审计与反馈信号（§8.1）、两条人工裁决流——矛盾裁决与 agent 提案门（§8.2，由下图承载）、per-user 导出/抹除生命周期（§8.3）——§8.4 把同一栈收拢为记忆投毒防御矩阵。
 
 ![治理流：矛盾裁决与提案门](images/governance-flows.zh-CN.svg)
 
@@ -1318,6 +1318,20 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十一键 counts + username_purged）——「抹除发生过」的自证。
 - purge 幂等（空集重跑 = 全 0 计数 + 再落一条 tombstone）且**与删号正交**（不动 users/user_tokens 行——「重置」语义；离职终态 = purge + 既有 `DELETE /api/users/{u}`；runbook 见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §6）。
 - 已知边界：幸存行指针在 purge 后可能悬空——容忍规则记档在 §10。
+
+### 8.4 记忆投毒防御矩阵
+
+记忆投毒——对抗性内容经文档、抓取上下文或 agent 会话入库、日后左右检索——是长期 agent 记忆公认的独立攻击面；业界共识防御方向 = human-in-the-loop checkpoints、对记忆写入的异常检测、provenance 验证、加密签名。灵台治理栈前三行全覆盖并自加第四行；本小节是唯一对照图（各机制语义留在各自主场小节）。
+
+| 防御方向（业界） | 灵台机制 | 位置 |
+|---|---|---|
+| Human-in-the-loop checkpoints | 写门：REST save / MCP `memory_add` 恒落 **pending**；watch 的 team-scope 同步写入同样不再豁免人审；agent 自编辑走提案门。缺省可见集 = Active-only，pending 行对检索不可见——未经人审的投毒内容无法从读面外溢。 | §5.2, §8.2 |
+| 对写入的异常检测 | on-write 对账五裁决——新条与更可信既有记忆矛盾时判 `new_suspect`：落 **conflict** 进 `/review`，不进可见集。audit pass 置信门槛自动压住弱置信行不越阈值，否决落款抑制 dream 对人工否决失效的再提案。 | §8.2, §7 |
+| Provenance 验证 | 每条提炼记忆携指针族回指来源（`lt:t:`/`lt:e:`）；events 审计 append-only（谁 / 哪条管线 / 何时——purge 只匿名化不删除）；scope ACL 在读时过滤行，租户身份由服务端从 token 解析、客户端不可声明。 | §8.1, §7, §4.7 |
+| 不受信来源隔离（灵台独有） | 采集面可选 `untrusted` payload 键：行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除 `untrusted = 1` 行，抓取/粘贴的外部上下文永不进提炼层。 | §7.8 |
+| 加密签名 | **裁定不实现**——已知边界。威胁模型不支持应用层签名：能篡改库的攻击者同样能窃取/篡改同库存放的应用层签名密钥；真解法属外部密钥域（KMS / 全盘加密），与静态加密同一裁定逻辑（deployment §5）。events 审计 + 版本链仍是篡改**取证**层：任何改写可重构、可回滚。 | §10 |
+
+防御是复合命题：没有单一机制独立成防——pending 门让未审内容不可见、对账标记它进人审、provenance 保它可归因、版本链保它可回滚。攻击者须击穿四层独立防线，而非攻破一个库。
 
 ## 9. 运行与运维（怎么跑）
 

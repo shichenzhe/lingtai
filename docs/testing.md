@@ -299,6 +299,18 @@ The table below accumulates real readings from this point on (each row = one eva
 
 Token cost per 1k searches reads from `/api/stats llm_usage` deltas around a run (calls × prompt/completion tokens ÷ 1k; query-rewrite is the only per-search LLM call when rerank is off; rerank tokens flow through the same meter — with rerank on, add the rerank calls' usage). The strict-vs-lenient judge split (§1.3) is the QA-number comparable half of the same caliber story: strict readings are regression guardrails, lenient-arm readings (`--judge-form lenient`) are the public-comparable ones.
 
+#### Industry public readings cross-reference (M104 — the comparability context)
+
+R4-A2-③'s industry-reference half closes here — with an existence correction: the "Cognee Eval" third-party harness (topoteretes/cognee-eval, 15 frameworks × 12 metrics) circulated in secondary sources was verified **nonexistent** on 2026-12-06 (GitHub repo API 404; no eval/benchmark repository anywhere in the topoteretes org's full 15-repo list). Cognee's real public face is the `evals/` directory inside the main repo — two self-evaluation reports with the artifacts published. That finding is itself the comparability story: **every public LoCoMo number is a self-report; no third-party same-shape harness exists in the ecosystem as of this date.**
+
+| Framework | Published LoCoMo reading | Caliber (as declared by each) | Artifacts |
+|---|---|---|---|
+| Cognee | **~91%** (90.7% / 91.3% two runs, 1,762 evaluated questions; 85.2% / 85.6% with nothing excluded) | LLM judge gpt-5.1 grading gpt-5-mini answers; 224 questions excluded (96 open-domain + audit-flagged) with the exclusion list published; half-credit rule for list questions | judge prompt, exclusion list, rerun commands, run artifacts all public (`evals/locomo/REPORT.md`, rev. 2026-11-19) — highest transparency in the set, still a self-evaluation |
+| Mem0 | ~87% (self-reported) | top-200 context window; numeric ≥0.5 counts correct (the lenient caliber) | blog-post caliber; no run artifacts |
+| MemU | 92.09% (self-reported) | caliber details unpublished | none public |
+
+The three calibers are mutually incomparable — window, judge strictness, and exclusion surface all differ — which is why this document's comparability posture is what it is: own harness, declared judge form (`strict_0_1` + `--judge-form lenient`, §1.3), a measured window curve (§2.1 above), a disclosed ceiling (§2.2), and the README's "not directly comparable" statement. M98's latency keys (table above) complete the same posture on the operations axis. When reading any vendor number — including ours — check the caliber first.
+
 ### 2.2 Comparability and ceiling caveats
 
 - **Judge-methodology declaration (cross-system numbers are not directly comparable)**: LingTai's QA judge is strictly 0/1 (self-evidenced by the report's `qa_judge.judge_form: "strict_0_1"` key); Mem0's memory-benchmarks count a numeric score ≥0.5 as correct — the two methodologies' numbers **must not be compared directly**.

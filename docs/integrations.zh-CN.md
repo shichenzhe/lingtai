@@ -148,6 +148,14 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 所有 adapter 汇入公共层：30 分钟窗 / 20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。
 
+**不受信采集防线。** 摄取的会话是机器采集内容——文档、导出件、第三方 transcript——并不天然可信。防线有三档：
+
+- **凭据脱敏**（上文）对每段强制过滤。
+- **`untrusted` 采集键**：transcript payload 接受可选 `untrusted` 布尔（capture 请求参数，非配置键）。标记行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除它，抓取页面、粘贴邮件、第三方导出等外部上下文永不进提炼记忆层。
+- **提炼产物仍过审计门**：dream 派生记忆走四条自动批准管道或 pending 待人审——on-write 矛盾对账、append-only 事件留痕、版本链可回滚兜底，不受信来源对 active 集的任何贡献都留有痕迹。
+
+复合对照图（写门 / on-write 对账 / provenance / 不受信隔离）见 [architecture.zh-CN.md](architecture.zh-CN.md) §8.4。
+
 ### 6.3 三个消费面，同一幂等键
 
 三面同键 `(owner, machine, session_id)` 幂等收敛：

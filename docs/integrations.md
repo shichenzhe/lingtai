@@ -159,6 +159,14 @@ Default-root semantics: whichever of an adapter's measured `default_roots()` exi
 
 Every adapter funnels into the shared layer: segmentation at 30-minute windows / 20 messages, 24k truncation, credential redaction as a mandatory filter, at-timestamp fidelity, machine = `hostname -s`.
 
+**The untrusted-capture defense line.** Ingested sessions are machine-collected content — documents, exports, third-party transcripts — and are not automatically trustworthy. The defense line has three rungs:
+
+- **Credential redaction** (above) runs as a mandatory filter on every segment.
+- **The `untrusted` capture key**: the transcript payload accepts an optional `untrusted` boolean (a capture request parameter, not a config key). A marked row lands, reads, and keeps its `lt:t:` provenance exactly as normal — but the dream encode gate excludes it in SQL pushdown, so external context (scraped pages, pasted mail, third-party dumps) never enters the distilled memory layer.
+- **Distilled output still passes the audited gate**: dream-derived memories land through the four auto-approval pipelines or pending for human review — with the on-write contradiction checks, the append-only event trail, and version-chain rollback as the safety net, nothing an untrusted source contributes reaches the active set without leaving a trail.
+
+The composite map (write gates / on-write cross-checks / provenance / untrusted isolation) is [architecture.md](architecture.md) §8.4.
+
 ### 6.3 Three consumption surfaces, one idempotent key
 
 All three surfaces converge idempotently on the same transcript key `(owner, machine, session_id)`:
