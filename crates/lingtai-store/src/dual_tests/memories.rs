@@ -1328,3 +1328,63 @@ async fn get_memory_as_of_equivalent_across_backends() {
 }
 
 // ---- dream_state / 向量 ----
+
+// ---- 批 15b A4b：open_proposal_for 查询 + list_conflicts 分页 ----
+
+/// `open_proposal_for`：目标有在席 pending 提案（edit/deprecate 双前缀）
+/// → Some(提案行 id)；无 → None；提案归档/批准后 → None。
+#[tokio::test]
+async fn open_proposal_for_resolves_pending_and_clears_after_archive() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let t = active_memory(b.as_ref(), "personal:u1").await;
+        assert!(
+            b.open_proposal_for(&t.id).await.unwrap().is_none(),
+            "[{name}] 无提案 → None"
+        );
+        let p = b
+            .propose_memory_edit(&t.id, &patch_of("提案正文至少十个字符"))
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] propose: {e}"));
+        assert_eq!(
+            b.open_proposal_for(&t.id).await.unwrap().as_deref(),
+            Some(p.id.as_str()),
+            "[{name}] 在席 pending 提案 → 提案行 id"
+        );
+        // 提案归档（拒绝路径）→ 无在席提案
+        b.set_status(&p.id, MemoryStatus::Archived, "test", "reject")
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] archive: {e}"));
+        assert!(
+            b.open_proposal_for(&t.id).await.unwrap().is_none(),
+            "[{name}] 提案归档后 → None"
+        );
+    }
+}
+
+/// `list_conflicts` offset 分页：同过滤栈第二页 = 全集去首页。
+#[tokio::test]
+async fn list_conflicts_offset_pages_deterministically() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        // 落三条 conflicts（created_at 严格递增——insert 序 = DESC 逆序）
+        for i in 0..3u32 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            b.insert_conflict(&lingtai_types::model::NewConflict {
+                owner: "alice".into(),
+                kind: lingtai_types::model::ConflictKind::OnWriteSuspect,
+                left_id: format!("01row{i}"),
+                right_id: None,
+                evidence: Some(format!("分页证据{i}")),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("[{name}] insert: {e}"));
+        }
+        let all = b.list_conflicts(None, &[], 10, 0).await.unwrap();
+        assert_eq!(all.len(), 3, "[{name}] 全集 3");
+        let page = b.list_conflicts(None, &[], 2, 1).await.unwrap();
+        assert_eq!(page.len(), 2, "[{name}] limit=2 offset=1 取两行");
+        assert_eq!(page[0].id, all[1].id, "[{name}] 第二页首行 = 全集第 2 行");
+        assert_eq!(page[1].id, all[2].id, "[{name}] 第二页次行 = 全集第 3 行");
+    }
+}

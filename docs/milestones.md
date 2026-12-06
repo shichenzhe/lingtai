@@ -1,4 +1,4 @@
-# Milestone Index (M1–M97 + DDD restructure batches 0–14)
+# Milestone Index (M1–M97 + DDD restructure batches 0–15b)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
@@ -108,7 +108,7 @@
 | M96 | Prospective memory (trigger_at/fired_at + REST ack/due + mem_ack) | merge 8feca11 |
 | M97 | Bilingual i18n (Web UI + CLI dual-language + core primitives + rust-i18n) | merge 78a1ba5 |
 
-## 2. The DDD restructure (batches 0–14, 2026-12-02 → 2026-12-05)
+## 2. The DDD restructure (batches 0–15b, 2026-12-02 → 2026-12-06)
 
 Authoritative spec: [2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
 (rulings D1–D5: balanced comment cleanup / full contract unfreezing / true-redundancy +
@@ -133,6 +133,8 @@ parameterized tests / industry-granularity crate re-partition / plan-A domain-by
 | b13b | core retired — the 12-crate end state reached (facade moved to memory + shims cleared) | 73db354 |
 | b12b | Store large-file split (sqlite/ 17 + pg/ 16 two-layer + dual_tests 140 lifted) | 6bb4798 |
 | b14 | Closing cleanup batch (see the closeout narrative below) | this batch |
+| b15 | Semantic correctness batch — rulings R-B15-1/2/3: default-visible set Active-only / no-auth auto-review floor 0.5 / L2 team generalize human gate (+ batch approve, outbox, 60s local gateway) | fa560a6 |
+| b15b | Deferred trio closeout — A4b review pagination + proposal badges + 409 existing_proposal_id / B2 encode per-row fail watermark (3-strike cap) / C2 dims-drift startup warn + periodic embed backfill | this batch |
 
 ### Batch-14 closeout narrative (2026-12-05)
 

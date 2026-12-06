@@ -101,9 +101,12 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
   team 泛化默认人审（`[dream.promote] l2_require_approval` 缺省 true）；另含
   promote 送判/共享同源化、cross_check 来源不对称门、link 裁决 idx 锚定、
   `POST /api/memories/status-batch` 批量审批、local 网关 60s 转发超时、hooks
-  session-end outbox。**递延批 15b**：A4b（review 分页/提案标注 UI + 409 增强）、
-  B2（encode 行级 fail 计数）、C2（dims 漂移 warn + backfill 调度）——spec 规则
-  已定稿可直接执行。
+  session-end outbox。**批 15b（递延三项收口，2026-12-06）已收官**：A4b review
+  分页（list_conflicts offset/total + 提案行 proposal_kind/target 标注 + 409 body
+  existing_proposal_id）、B2 encode 行级 fail 计数（逐条容错+水位收严+3 次封顶）、
+  C2 dims 漂移启动 warn + 嵌入回填周期调度（`[search] backfill_secs` 缺省 300）；
+  四段门禁全绿（test-all rc=0/clippy/fmt/accept-m3，错峰重跑解宿主 IO 饥饿），
+  账本见 `.superpowers/sdd/2026-12-05-lingtai-b15-semantic-fixes/progress.md`。
 - 历史裁决考古：`.superpowers/sdd/` 账本与 git 历史（archive 脚本已删）。
 
 ### 设计原则

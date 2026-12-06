@@ -13,6 +13,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod backfill_sched;
 pub mod backup;
 pub mod dream_sched;
 pub mod due_sched;

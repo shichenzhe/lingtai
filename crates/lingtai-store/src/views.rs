@@ -654,8 +654,16 @@ impl ConflictsRef<'_> {
         owner: Option<&str>,
         statuses: &[ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>> {
-        self.inner.list_conflicts(owner, statuses, limit).await
+        self.inner
+            .list_conflicts(owner, statuses, limit, offset)
+            .await
+    }
+
+    /// 目标记忆的在席提案行 id（批 15b A4b：提案互斥 409 数据源）。
+    pub async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.open_proposal_for(target_id).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,7 +1057,7 @@ mod tests {
         store.events().list_recent_events(1).await.unwrap();
         store
             .conflicts()
-            .list_conflicts(None, &[], 1)
+            .list_conflicts(None, &[], 1, 0)
             .await
             .unwrap();
         store

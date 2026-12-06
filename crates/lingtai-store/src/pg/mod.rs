@@ -289,6 +289,27 @@ impl PgStore {
             );
         }
         migrate(&pool, dims, bm25).await?;
+        // dims 漂移启动 warn（批 15b C2，与 sqlite `resolve_vec_dims`
+        // 对称）：既有 memory_vectors 表 embedding 列维度（pgvector
+        // typmod 直接存维度）与配置不符 → warn 一次不阻断（新写入将缺
+        // 向量、检索将报维度错——需人工对齐）。新库（migrate 刚按 dims
+        // 建）恒一致，零噪音。
+        let store_dims: Option<i32> = sqlx::query_scalar(
+            "SELECT atttypmod FROM pg_attribute \
+             WHERE attrelid = 'memory_vectors'::regclass \
+               AND attname = 'embedding' AND NOT attisdropped",
+        )
+        .fetch_optional(&pool)
+        .await
+        .context("read memory_vectors embedding dims")?;
+        if let Some(store_dims) = store_dims.filter(|d| *d > 0 && *d as usize != dims) {
+            tracing::warn!(
+                configured = dims,
+                store = store_dims,
+                "vector dims mismatch: 库内维度是事实源；新写入将缺向量、\
+                 检索将报维度错——需人工对齐 [llm.embedding] dims"
+            );
+        }
         // 先自愈后锁——自愈是 migrate 内的只读
         // 诊断 + 修复，锁语义纯 serve 实例面）：自愈完成后、返回句柄前，
         // 从池取专用守卫连接执行 session 级 `pg_try_advisory_lock`。

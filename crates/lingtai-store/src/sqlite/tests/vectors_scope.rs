@@ -949,3 +949,70 @@ async fn backend_trait_object_transcript_and_snapshot() {
     backend.snapshot_to(&snap).await.unwrap();
     assert!(snap.is_file(), "快照文件应落盘");
 }
+
+// ---- dims 漂移启动 warn（批 15b C2）----
+
+/// tracing 缓冲 writer（dream tests 同款手法）：set_default 线程局部
+/// subscriber，同线程 test 下 open 期 warn 照进缓冲。
+#[derive(Clone)]
+struct WarnBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarnBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for WarnBuf {
+    type Writer = WarnBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 配置 dims 与库内 vec0 表维度不一致 → open 时 warn 一次（不阻断，
+/// 库内维度照旧是事实源）；一致时 silent。
+#[test]
+fn reopen_with_different_dims_warns_once_and_keeps_store_dims() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lingtai.db");
+    // 建库：dims=2
+    {
+        let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+        assert_eq!(s.inner.dims, 2);
+    }
+    // 漂移重开：配置 8、库内 2 → warn + 事实源仍是 2
+    let buf = WarnBuf(Default::default());
+    let sub = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(sub);
+    let s = SqliteStore::open_with_dims(&path, 8).unwrap();
+    drop(_guard);
+    assert_eq!(s.inner.dims, 2, "库内维度仍是事实源（既有行为零漂移）");
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("dims mismatch") && log.contains("store=2"),
+        "漂移 open 应 warn 且带库内维度：{log}"
+    );
+
+    // 一致重开：silent（无 warn）
+    let buf2 = WarnBuf(Default::default());
+    let sub2 = tracing_subscriber::fmt()
+        .with_writer(buf2.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard2 = tracing::subscriber::set_default(sub2);
+    let _s = SqliteStore::open_with_dims(&path, 2).unwrap();
+    drop(_guard2);
+    let log2 = String::from_utf8(buf2.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log2.contains("dims mismatch"),
+        "一致 open 不得刷漂移 warn：{log2}"
+    );
+}

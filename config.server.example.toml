@@ -193,6 +193,8 @@ adjacent_w = 0              # 邻段扩展窗（0 = 不扩；入选每段随附�
                             # ±w 相邻段，不占 top_k 名额）
 transcript_render = "full"  # snippet 渲染模式："full"（缺省）| "plain"
                             #（裸 snippet 三剥）；未知值解析即拒
+backfill_secs = 300         # 嵌入回填调度间隔（秒；钳 ≥60）：周期收敛缺向量
+                            # 行；embedder 未配置时空转；0 = 关闭
 
 # [search.type_weights]     # type 路由权重（缺省不写 = identity 全 1；
 #                          # ≤0/NaN/inf 解析即拒）：

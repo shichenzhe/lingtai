@@ -20,7 +20,8 @@ use super::{error_response, guard_of, user_mgmt_actor};
 /// `GET /api/conflicts` 查询参数：`status`（open 缺省 | resolved |
 /// dismissed | all——brief 三值外补 dismissed：终态两支各自可筛，all
 /// 全量兜底）+ `owner`（超管/无鉴权可用；普通用户硬门）+ `limit`（钳
-/// [1,100] 缺省 20，列表惯例）。
+/// [1,100] 缺省 20，列表惯例）+ `offset`（缺省 0，批 15b A4b 分页窗口
+/// ——与 `/api/memories` 的 limit/offset 同形）。
 #[derive(Deserialize)]
 pub(super) struct ConflictListQuery {
     #[serde(default)]
@@ -29,6 +30,8 @@ pub(super) struct ConflictListQuery {
     owner: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    offset: Option<u32>,
 }
 
 /// 队列/裁决响应行投影（`HandoffDto` 同款 serve 侧 DTO——core 行不带
@@ -115,10 +118,11 @@ pub(super) async fn conflicts_list(
         None => p.owner,
     };
     let limit = p.limit.unwrap_or(20).clamp(1, 100);
+    let offset = p.offset.unwrap_or(0);
     match st
         .lt
         .store
-        .list_conflicts(owner.as_deref(), &statuses, limit)
+        .list_conflicts(owner.as_deref(), &statuses, limit, offset)
         .await
     {
         Ok(rows) => (

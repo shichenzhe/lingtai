@@ -773,8 +773,13 @@ impl StoreBackend for PgStore {
         owner: Option<&str>,
         statuses: &[ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>> {
-        self.list_conflicts(owner, statuses, limit).await
+        self.list_conflicts(owner, statuses, limit, offset).await
+    }
+
+    async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
+        self.open_proposal_for(target_id).await
     }
 
     async fn get_conflict(&self, id: &str) -> anyhow::Result<Option<ConflictRecord>> {

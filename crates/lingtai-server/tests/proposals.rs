@@ -174,18 +174,33 @@ async fn edit_proposal_happy_validation_and_mutex() {
     );
     let pid = p["id"].as_str().unwrap().to_string();
     assert_ne!(pid, t, "提案行是新行，非原地改写");
+    // 批 15b A4b：提案行 DTO 派生标注（review 面渲染依据）
+    assert_eq!(p["proposal_kind"], "edit", "提案行带 proposal_kind");
+    assert_eq!(p["proposal_target"], t.as_str(), "提案行带目标 id");
 
     // 断言 3：单开互斥——同目标已有 pending 提案（edit 或 deprecate 任一
-    // kind 的指针命中）→ 第二次提案 400 "an open proposal already exists"
+    // kind 的指针命中）→ 第二次提案 **409**（批 15b A4b：资源状态冲突升
+    // 409，body 带 existing_proposal_id 供前端跳转在席提案）
     let resp = propose_edit(&app, &t, "另一份提案内容，长度足够通过校验").await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "二次提案应被互斥拒");
-    assert!(
-        body_string(resp)
-            .await
-            .contains("an open proposal already exists"),
-        "互斥文案逐字命中"
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "二次提案应被互斥拒（409）"
     );
-    // 跨 kind 同源互斥：edit 提案在场 → deprecate 提案同拒
+    let dup = json_body(resp).await;
+    assert!(
+        dup["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("an open proposal already exists"),
+        "互斥文案逐字命中：{dup}"
+    );
+    assert_eq!(
+        dup["existing_proposal_id"].as_str(),
+        Some(pid.as_str()),
+        "409 body 带在席提案 id"
+    );
+    // 跨 kind 同源互斥：edit 提案在场 → deprecate 提案同拒（409 同款）
     let resp = bearer(
         &app,
         BOOTSTRAP,
@@ -194,11 +209,16 @@ async fn edit_proposal_happy_validation_and_mutex() {
         r#"{"reason":"内容过时应废弃"}"#,
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "跨 kind 互斥同拒");
-    assert!(
-        body_string(resp)
-            .await
-            .contains("an open proposal already exists")
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "跨 kind 互斥同拒（409）"
+    );
+    let dup2 = json_body(resp).await;
+    assert_eq!(
+        dup2["existing_proposal_id"].as_str(),
+        Some(pid.as_str()),
+        "跨 kind 409 同带在席提案 id"
     );
 
     // 收尾：批准该提案（断言 3 的互斥对象真实可走完生命周期，无悬挂 pending）

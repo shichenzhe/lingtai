@@ -352,6 +352,9 @@ transcript_render = "full"  # snippet 渲染模式："full"（缺省）= 三件�
                             # "plain" = 裸 snippet 三剥（无包裹/无前缀/无
                             # 标注，content 前 200 字符口径不变）；未知值
                             # 解析即拒
+backfill_secs = 300         # 嵌入回填调度间隔（秒；钳 ≥60）：周期收敛缺向量
+                            # 行（dims 漂移/embed 宕机窗口的缺行；embedder
+                            # 未配置时空转，无缺行零嵌入调用）；0 = 关闭
 
 # [search.type_weights]     # type 路由权重（能力子表——缺省不写 = 无子表 =
 #                          # identity 全 1，检索行为零漂移；评测臂经

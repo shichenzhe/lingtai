@@ -56,11 +56,13 @@ impl PgStore {
         owner: Option<&str>,
         statuses: &[ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>> {
         let (where_sql, limit_k) = conflict_list_sql(owner, statuses);
         let sql = format!(
             "SELECT {CONFLICT_COLS} FROM conflicts{where_sql} \
-             ORDER BY created_at DESC, id COLLATE \"C\" ASC LIMIT ${limit_k}"
+             ORDER BY created_at DESC, id COLLATE \"C\" ASC LIMIT ${limit_k} OFFSET ${}",
+            limit_k + 1
         );
         let mut q = sqlx::query(&sql);
         if let Some(o) = owner {
@@ -70,8 +72,30 @@ impl PgStore {
             q = q.bind(s.as_str());
         }
         q = q.bind(limit as i64);
+        q = q.bind(offset as i64);
         let rows = q.fetch_all(&self.pool).await.context("list conflicts")?;
         rows.iter().map(row_to_conflict).collect()
+    }
+
+    /// 目标记忆的在席提案行 id（sqlite 同形——jsonb 存在性双前缀判据，
+    /// 与 propose 单开互斥检查同源）。
+    pub(crate) async fn open_proposal_for(
+        &self,
+        target_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT m.id FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.sources) AS je(val) \
+               WHERE je.val IN ($1, $2)) LIMIT 1",
+        )
+        .bind(&edit_ptr)
+        .bind(&dep_ptr)
+        .fetch_optional(&self.pool)
+        .await
+        .context("open proposal for")?;
+        Ok(id)
     }
 
     /// PG 按 id 原样读矛盾记录（sqlite 同形）：kind/status 坏值 → 数据

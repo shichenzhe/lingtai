@@ -5365,14 +5365,21 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         owner: Option<&str>,
         statuses: &[lingtai_types::model::ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<lingtai_types::model::ConflictRecord>> {
         lingtai_store::backend::StoreBackend::list_conflicts(
             self.inner.as_ref(),
             owner,
             statuses,
             limit,
+            offset,
         )
         .await
+    }
+
+    async fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
+        lingtai_store::backend::StoreBackend::open_proposal_for(self.inner.as_ref(), target_id)
+            .await
     }
     async fn get_conflict(
         &self,

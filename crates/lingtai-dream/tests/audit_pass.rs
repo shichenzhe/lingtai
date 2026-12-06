@@ -142,7 +142,7 @@ fn approved_payloads(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
 async fn assert_conflicts_empty(lt: &Lingtai) {
     assert!(
         lt.store
-            .list_conflicts(None, &[], 10)
+            .list_conflicts(None, &[], 10, 0)
             .await
             .unwrap()
             .is_empty(),
@@ -424,7 +424,7 @@ async fn unverifiable_marks_conflict_for_human_review() {
     );
 
     // conflicts 行（单侧——right NULL，裁决对象即 left）
-    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    let rows = lt.store.list_conflicts(None, &[], 10, 0).await.unwrap();
     assert_eq!(rows.len(), 1, "unverifiable 恰落一行矛盾记录");
     let row = &rows[0];
     assert_eq!(row.kind, ConflictKind::AuditUnverifiable, "两源枚举之二");
@@ -567,7 +567,7 @@ async fn unverifiable_evidence_redacted_when_redact_on() {
         .unwrap();
     assert_eq!(rep.unverifiable, 1);
     assert!(rep.redacted >= 1, "命中计入报告（实测 {}）", rep.redacted);
-    let rows = lt.store.list_conflicts(None, &[], 10).await.unwrap();
+    let rows = lt.store.list_conflicts(None, &[], 10, 0).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].left_id, m.id, "单侧行指向被标记记忆");
     let evidence = rows[0].evidence.as_deref().unwrap_or_default();

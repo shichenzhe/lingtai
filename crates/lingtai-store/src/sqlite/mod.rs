@@ -142,7 +142,7 @@ impl SqliteStore {
     /// 同 [`SqliteStore::open`]，但显式指定向量维度（vec0 表按
     /// 此建；由 serve 的 `[llm.embedding] dims` 接线，缺省
     /// [`DEFAULT_DIMS`]）。既有 vec0 表的维度优先于本参数。
-    pub fn open_with_dims(path: &Path, dims: usize) -> anyhow::Result<SqliteStore> {
+    pub fn open_with_dims(path: &Path, open_dims: usize) -> anyhow::Result<SqliteStore> {
         // 先注册扩展再开连接（auto extension 只对之后打开的连接生效）
         register_sqlite_vec()?;
         let conn = Connection::open(path)
@@ -156,7 +156,19 @@ impl SqliteStore {
         let _: String = conn
             .query_row("SELECT vec_version()", [], |r| r.get(0))
             .context("sqlite-vec 扩展不可用：vec_version 探针失败")?;
-        let dims = SqliteStore::init_schema(&conn, dims)?;
+        let dims = SqliteStore::init_schema(&conn, open_dims)?;
+        // dims 漂移启动 warn（批 15b C2）：配置 dims ≠ 库内 vec0 表维度
+        // ——库内维度是事实源（零漂移），静默按库内用会让新写入 embed
+        // 维度不符被拒（记忆照存但缺向量）、查询向量维度不符 knn 报错。
+        // warn 一次不阻断，需人工对齐 `[llm.embedding] dims`（或重建库）。
+        if dims != open_dims {
+            tracing::warn!(
+                configured = open_dims,
+                store = dims,
+                "vector dims mismatch: 库内维度是事实源；新写入将缺向量、\
+                 检索将报维度错——需人工对齐 [llm.embedding] dims"
+            );
+        }
         Ok(SqliteStore {
             inner: Arc::new(StoreInner {
                 conn: std::sync::Mutex::new(conn),

@@ -92,11 +92,12 @@ impl SqliteStore {
         owner: Option<&str>,
         statuses: &[ConflictStatus],
         limit: u32,
+        offset: u32,
     ) -> anyhow::Result<Vec<ConflictRecord>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut sql = format!("SELECT {} FROM conflicts", Self::CONFLICT_COLS);
-        // 异质参数（TEXT 过滤值 + INTEGER limit）——Value 形态统一承载，
-        // limit 以真整数绑定（不依赖 SQLite 对 TEXT 占位的数值语境转换）
+        // 异质参数（TEXT 过滤值 + INTEGER limit/offset）——Value 形态统一
+        // 承载，数值以真整数绑定（不依赖 SQLite 对 TEXT 占位的数值语境转换）
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         let mut clauses: Vec<String> = Vec::new();
         if let Some(o) = owner {
@@ -119,11 +120,30 @@ impl SqliteStore {
             sql.push_str(" WHERE ");
             sql.push_str(&clauses.join(" AND "));
         }
-        sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT ?");
+        sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?");
         args.push(rusqlite::types::Value::from(limit as i64));
+        args.push(rusqlite::types::Value::from(offset as i64));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(args), Self::row_to_conflict)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 目标记忆的在席提案行 id（pending + sources 含
+    /// `lt:edit:`/`lt:deprecate:` 指针）——与 propose 单开互斥检查同
+    /// 判据（json_each 双前缀 IN）。
+    pub(crate) fn open_proposal_for(&self, target_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let edit_ptr = format!("{EDIT_PROPOSAL_POINTER_PREFIX}{target_id}");
+        let dep_ptr = format!("{DEPRECATE_PROPOSAL_POINTER_PREFIX}{target_id}");
+        conn.query_row(
+            "SELECT m.id FROM memories m WHERE m.status = 'pending' \
+             AND EXISTS (SELECT 1 FROM json_each(m.sources) je \
+               WHERE je.value IN (?1, ?2)) LIMIT 1",
+            params![edit_ptr, dep_ptr],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
     }
 
     /// 按 id 原样读矛盾记录；未命中 → None。

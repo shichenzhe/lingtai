@@ -6,8 +6,16 @@
 import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
 import { t } from "./i18n.js";
 
-const LIMIT = 100;
-const state = { loading: false, pending: [], conflicts: [], queue: [] };
+// 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
+//（多取 1 条判 hasMore，无 total 计数查询——后端 offset 分页窗口在
+// 过滤后行集上取，前端只消费 hasMore）
+const PAGE = 100;
+const QPAGE = 50;
+const seg = () => ({ rows: [], offset: 0, page: 1, hasMore: false });
+const state = {
+  loading: false,
+  pending: seg(), conflicts: seg(), queue: seg(),
+};
 
 const app = init({
   active: "/app/review", area: t("common.area.default"), crumb: t("rev.crumb"),
@@ -28,21 +36,49 @@ async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    const [pending, conflicts, queue] = await Promise.all([
-      api(`/api/memories?status=pending&limit=${LIMIT}`),
-      api(`/api/memories?status=conflict&limit=${LIMIT}`),
-      api(`/api/conflicts?status=all&limit=50`),
+    await Promise.all([
+      loadSeg("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE),
+      loadSeg("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE),
+      loadSeg("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE),
     ]);
-    state.pending = pending;
-    state.conflicts = conflicts;
-    state.queue = queue;
     state.loading = false;
     render();
   });
   if (state.loading) state.loading = false;
 }
 
-function memCard(title, rows, extraNote) {
+// 单段按当前 offset 取页（limit+1 探测 hasMore 后裁回页宽）
+async function loadSeg(key, base, page) {
+  const rows = await api(`${base}&offset=${state[key].offset}`);
+  state[key].hasMore = rows.length > page;
+  state[key].rows = rows.slice(0, page);
+}
+
+// 翻页：dir ∈ {-1, +1}；越界（第 1 页向前 / 无下一页）不动作
+async function turn(key, base, page, dir) {
+  const sg = state[key];
+  const next = sg.page + dir;
+  if (next < 1 || (dir > 0 && !sg.hasMore)) return;
+  sg.page = next;
+  sg.offset = (next - 1) * page;
+  await guard(async () => { await loadSeg(key, base, page); render(); });
+}
+
+// 提案行标注（批 15b A4b）：proposal_kind 在场 = 提案行——⚠ 标签 +
+// 悬停提示"批准将改写目标 #<id>"（M51 提案在审核面显式可见）
+const proposalTag = (m) => m.proposal_kind
+  ? `<span class="lt-tag gold" title="${esc(t("rev.proposal.tip", { id: m.proposal_target?.slice(0, 8) ?? "?" }))}">⚠ ${t("rev.proposal.tag")}</span> `
+  : "";
+
+// 记忆段卡片（分页化：seg = {rows, page, hasMore}）
+function memCard(title, sg, key, page, extraNote) {
+  const rows = sg.rows;
+  const pager = `
+  <div style="display:flex; justify-content:flex-end; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
+    <button class="lt-btn sm" data-seg="${key}" data-dir="-1" data-page="${page}" ${sg.page <= 1 ? "disabled" : ""}>${t("rev.page.prev")}</button>
+    <span class="text-body-3" style="align-self:center">${t("rev.page.info", { page: esc(sg.page) })}</span>
+    <button class="lt-btn sm" data-seg="${key}" data-dir="1" data-page="${page}" ${sg.hasMore ? "" : "disabled"}>${t("rev.page.next")}</button>
+  </div>`;
   return `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${title}</span><span class="extra lt-tag default no-dot">${t("rev.count", { n: esc(rows.length) })}</span></div>
@@ -55,7 +91,7 @@ function memCard(title, rows, extraNote) {
         return `
         <tr>
           <td class="strong rowlink" data-x="${esc(m.id)}" style="cursor:pointer;max-width:360px;
-            overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${t("rev.rowdetail")}">${esc(head)}</td>
+            overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${t("rev.rowdetail")}">${proposalTag(m)}${esc(head)}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
           <td><code>${esc(m.scope)}</code></td>
           <td class="text-body-3">${(m.sources ?? []).length}</td>
@@ -66,7 +102,7 @@ function memCard(title, rows, extraNote) {
           </td>
         </tr>`;
       }).join("")}</tbody></table></div>`
-    : `<div class="lt-empty">${extraNote ?? t("rev.empty.short")}</div>`}
+    : `<div class="lt-empty">${extraNote ?? t("rev.empty.short")}</div>`}${rows.length || sg.page > 1 ? pager : ""}
   </div>
 </div>`;
 }
@@ -81,7 +117,8 @@ const CQ_STATUS = {
   dismissed: `<span class="lt-tag default">${t("rev.cq.dismissed")}</span>`,
 };
 
-function queueCard(rows) {
+function queueCard(sg) {
+  const rows = sg.rows;
   const openN = rows.filter((c) => c.status === "open").length;
   const sorted = [...rows].sort((a, b) => (a.status === "open" ? -1 : 1) - (b.status === "open" ? -1 : 1));
   return `
@@ -108,7 +145,12 @@ function queueCard(rows) {
             : `<span class="text-body-3">—</span>`}</td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : `<div class="lt-empty">${t("rev.queue.empty")}</div>`}
+    : `<div class="lt-empty">${t("rev.queue.empty")}</div>`}${rows.length || sg.page > 1 ? `
+  <div style="display:flex; justify-content:flex-end; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
+    <button class="lt-btn sm" data-seg="queue" data-dir="-1" ${sg.page <= 1 ? "disabled" : ""}>${t("rev.page.prev")}</button>
+    <span class="text-body-3" style="align-self:center">${t("rev.page.info", { page: esc(sg.page) })}</span>
+    <button class="lt-btn sm" data-seg="queue" data-dir="1" ${sg.hasMore ? "" : "disabled"}>${t("rev.page.next")}</button>
+  </div>` : ""}
   </div>
 </div>`;
 }
@@ -121,8 +163,8 @@ function render() {
         <div class="skeleton" style="width:74%"></div>
       </div><span class="lt-spin"></span></div>`
     : `
-${memCard(t("rev.sec.pending"), state.pending, t("rev.empty.pending"))}
-${memCard(t("rev.sec.conflict"), state.conflicts, t("rev.empty.conflict"))}
+${memCard(t("rev.sec.pending"), state.pending, "pending", PAGE, t("rev.empty.pending"))}
+${memCard(t("rev.sec.conflict"), state.conflicts, "conflict", PAGE, t("rev.empty.conflict"))}
 ${queueCard(state.queue)}
 `;
 
@@ -171,6 +213,18 @@ async function resolve(cid, action, keep, btn) {
 }
 
 $("page-body").addEventListener("click", (ev) => {
+  const pb = ev.target.closest("[data-seg]");
+  if (pb && !pb.disabled) {
+    ev.stopPropagation();
+    const dir = Number(pb.dataset.dir);
+    const map = {
+      pending: () => turn("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE, dir),
+      conflicts: () => turn("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE, dir),
+      queue: () => turn("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE, dir),
+    };
+    map[pb.dataset.seg]?.();
+    return;
+  }
   const sb = ev.target.closest("[data-status]");
   if (sb) { ev.stopPropagation(); setStatus(sb.dataset.id, sb.dataset.status); return; }
   const rb = ev.target.closest("[data-res]");

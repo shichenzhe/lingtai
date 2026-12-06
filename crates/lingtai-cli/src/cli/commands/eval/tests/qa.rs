@@ -565,6 +565,8 @@ fn qa_pure_helpers_locks() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        proposal_kind: None,
+        proposal_target: None,
     };
     let two = vec![mk("a", Some("T"), "B1"), mk("b", None, "B2")];
     assert_eq!(

@@ -99,7 +99,8 @@ Conventions that hold across the whole `/api` surface:
 - edit: `POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}` (at least one content field); deprecate: `POST /api/memories/{id}/deprecate-proposal` body `{reason}` (required). Both answer 200 with the proposal-row DTO.
 - the proposal carries a provenance pointer `lt:edit:<target id>` / `lt:deprecate:<target id>` in `sources`, so the target keeps serving retrieval unchanged during review;
 - gate = writer on the target's scope (same get→denied order as PATCH); actor = the guard identity, falling back to the `x-lingtai-actor` header;
-- error mapping: 400 invalid request (empty patch / missing reason / an open proposal already exists on the target / proposal-on-proposal), 403 denied, 404 unknown id, 422 illegal transition (target not active / proposal not pending);
+- error mapping: 400 invalid request (empty patch / missing reason / proposal-on-proposal), **409** single-open-proposal mutex (batch 15b A4b — body carries `existing_proposal_id`, the pending proposal row already open on the target, so the client can link to it), 403 denied, 404 unknown id, 422 illegal transition (target not active / proposal not pending);
+- proposal rows are explicitly annotated in the memory DTO (batch 15b A4b): `proposal_kind` ("edit" | "deprecate") + `proposal_target` (target memory id) derived from the sources pointer — the review face renders "⚠ proposal: approving rewrites target #<id>"; ordinary rows omit both keys (zero wire drift);
 - approval and rejection add **no new endpoint**: the status face above acquires the apply semantics through the core-facade branch — approving an edit rewrites the target in one transaction (version-chain snapshot first); approving a deprecation moves the target to conflict; rejecting archives the proposal row only.
 
 **Capture** (`POST /api/capture`) — transcripts land under the requester's owner (unauthenticated/single-token is always `"default"`; a payload owner field is ignored):
@@ -219,9 +220,9 @@ Response shape:
 | `/api/dream/runs` | GET | authenticated | dream-run aggregation list |
 | `/api/dream/runs/{id}` | GET | authenticated | single-run full detail |
 
-**Review queue** (`GET /api/conflicts?status=&owner=&limit=`):
+**Review queue** (`GET /api/conflicts?status=&owner=&limit=&offset=`):
 
-- `?status=` takes `open` (default) / `resolved` / `dismissed` / `all` (the terminal states filter separately, `all` is the full fallback; an unknown value or an empty/whitespace string → 400); `?limit=` clamps 1..=100, default 20;
+- `?status=` takes `open` (default) / `resolved` / `dismissed` / `all` (the terminal states filter separately, `all` is the full fallback; an unknown value or an empty/whitespace string → 400); `?limit=` clamps 1..=100, default 20; `?offset=` defaults 0 (batch 15b A4b pagination window — same form as `/api/memories`);
 - **owner gate** follows the transcripts-list form with one deliberate tightening: super admin / no-auth may use the owner param (absent = all rows); a normal user is hard-gated to their own library — and an explicit `owner=<someone else>` → **403** (explicitly requesting another's queue on an adjudication face is overreach intent, not a mistyped filter);
 - bare-array response, `created_at DESC`; rows expose the full field set (id / owner / kind / left_id / right_id / status / evidence / resolution / resolved_by / resolved_at / created_at — an audit face; evidence is already a redact-channel product);
 - the queue is populated by the dream landing branches — cross-check new-suspect and audit-unverifiable each append a `conflicts.opened` audit event (payload conflict_id/left/right/kind, right explicitly null in the one-sided form) as they land the row.

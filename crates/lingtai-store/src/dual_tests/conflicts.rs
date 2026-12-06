@@ -80,7 +80,7 @@ async fn conflicts_dao_three_methods_dual() {
         assert!(bb.created_at > a.created_at, "[{name}] 时间戳推进");
 
         // 全量：两行俱在、确定性序 created_at DESC（后插入在前）
-        let all = b.list_conflicts(None, &[], 10).await.unwrap();
+        let all = b.list_conflicts(None, &[], 10, 0).await.unwrap();
         assert_eq!(all.len(), 2, "[{name}] 全量");
         assert_eq!(all[0].id, bb.id, "[{name}] 最新在前（created_at DESC）");
         assert_eq!(all[1].id, a.id, "[{name}]");
@@ -89,11 +89,11 @@ async fn conflicts_dao_three_methods_dual() {
         assert_eq!(&all[0], &bb, "[{name}]");
 
         // owner 过滤：本人库可见 / 他人库不可见
-        let mine = b.list_conflicts(Some("alice"), &[], 10).await.unwrap();
+        let mine = b.list_conflicts(Some("alice"), &[], 10, 0).await.unwrap();
         assert_eq!(mine.len(), 1, "[{name}] owner 过滤");
         assert_eq!(mine[0].owner, "alice");
         assert!(
-            b.list_conflicts(Some("carol"), &[], 10)
+            b.list_conflicts(Some("carol"), &[], 10, 0)
                 .await
                 .unwrap()
                 .is_empty(),
@@ -102,7 +102,7 @@ async fn conflicts_dao_three_methods_dual() {
 
         // status 过滤：open 全量 / 终态（resolved|dismissed）空集
         assert_eq!(
-            b.list_conflicts(None, &[ConflictStatus::Open], 10)
+            b.list_conflicts(None, &[ConflictStatus::Open], 10, 0)
                 .await
                 .unwrap()
                 .len(),
@@ -113,7 +113,8 @@ async fn conflicts_dao_three_methods_dual() {
             b.list_conflicts(
                 None,
                 &[ConflictStatus::Resolved, ConflictStatus::Dismissed],
-                10
+                10,
+                0
             )
             .await
             .unwrap()
@@ -122,7 +123,7 @@ async fn conflicts_dao_three_methods_dual() {
         );
 
         // limit 截断（最新在前——截掉旧行）
-        let top1 = b.list_conflicts(None, &[], 1).await.unwrap();
+        let top1 = b.list_conflicts(None, &[], 1, 0).await.unwrap();
         assert_eq!(top1.len(), 1, "[{name}] limit 截断");
         assert_eq!(top1[0].id, bb.id, "[{name}] 截窗保最新");
 
