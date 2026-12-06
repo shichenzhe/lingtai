@@ -295,7 +295,7 @@ The table below accumulates real readings from this point on (each row = one eva
 
 | Run (corpus / backend) | search P50 / P95 (ms) | total P50 (ms) | note |
 |---|---|---|---|
-| *(awaiting the next public-benchmark rerun — M98 keys auto-present; pre-M98 archived runs carry no latency data)* | — | — | — |
+| LoCoMo hybrid arm (sqlite, 5882-memory corpus, n=1650) | **38.4 / 46.1** (P99 90.3) | 38.4 | 2026-12-06 first reading — host-local omlx `bge-m3-mlx-8bit`; the same run reproduces the 2026-11-28 retrieval arm (R@5/R@20/MRR 0.5183/0.7163/0.4277 vs 0.5193/0.7172/0.4287, ≤0.1pp seed noise) |
 
 Token cost per 1k searches reads from `/api/stats llm_usage` deltas around a run (calls × prompt/completion tokens ÷ 1k; query-rewrite is the only per-search LLM call when rerank is off; rerank tokens flow through the same meter — with rerank on, add the rerank calls' usage). The strict-vs-lenient judge split (§1.3) is the QA-number comparable half of the same caliber story: strict readings are regression guardrails, lenient-arm readings (`--judge-form lenient`) are the public-comparable ones.
 

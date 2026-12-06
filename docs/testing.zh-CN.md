@@ -297,7 +297,7 @@ M98 把延迟键接进每份 eval 报告（`latency.search_p50_ms` / `search_p95
 
 | 跑次（语料 / 后端） | search P50 / P95（ms） | total P50（ms） | 备注 |
 |---|---|---|---|
-| *（待下一轮公开基准重跑回填——M98 键自动带出；M98 前存档跑次无 latency 数据）* | — | — | — |
+| LoCoMo 混合臂（sqlite，5882 记忆语料，n=1650） | **38.4 / 46.1**（P99 90.3） | 38.4 | 2026-12-06 首读数——本机 omlx `bge-m3-mlx-8bit`；同跑复现 2026-11-28 检索臂（R@5/R@20/MRR 0.5183/0.7163/0.4277 vs 0.5193/0.7172/0.4287，≤0.1pp 种子噪声） |
 
 每千次检索 token 成本从 `/api/stats llm_usage` 跑次前后差值读（calls × prompt/completion tokens ÷ 1k；rerank 关时 query-rewrite 是唯一逐检索 LLM 调用；rerank token 走同一计量——rerank 开时加上 rerank 调用用量）。strict-vs-lenient judge 拆分（§1.3）是同口径故事的 QA 数字可比半边：严格读数是回归护栏，宽松臂读数（`--judge-form lenient`）才是公开可比的。
 
