@@ -385,7 +385,7 @@ async fn resolve_confirm_keep_left_archives_right() {
 
     // 版本链：被弃侧最后一条快照 reason/actor（可回滚锚点）
     let vs = lt.versions_of(&new_id).await.unwrap();
-    let (vno, actor, reason, _at) = vs.last().expect("被弃侧应落归档快照");
+    let (vno, actor, reason, _at, _snap) = vs.last().expect("被弃侧应落归档快照");
     assert!(*vno >= 1);
     assert_eq!(actor, "human:bob");
     assert_eq!(
@@ -440,13 +440,13 @@ async fn resolve_confirm_keep_right_archives_left() {
     // 双侧各自落一条裁决快照：left 归档快照 + right 恢复快照，reason 同款
     let vs_old = lt.versions_of(&old_id).await.unwrap();
     assert_eq!(
-        vs_old.last().and_then(|(_, _, r, _)| r.clone()),
+        vs_old.last().and_then(|(_, _, r, _, _)| r.clone()),
         Some(format!("conflict resolved by human:bob: keep {new_id}")),
         "{vs_old:?}"
     );
     let vs_new = lt.versions_of(&new_id).await.unwrap();
     assert_eq!(
-        vs_new.last().and_then(|(_, _, r, _)| r.clone()),
+        vs_new.last().and_then(|(_, _, r, _, _)| r.clone()),
         Some(format!("conflict resolved by human:bob: keep {new_id}")),
         "{vs_new:?}"
     );
@@ -485,7 +485,7 @@ async fn resolve_confirm_single_sided_restores_active() {
     // 恢复快照 reason（统一式 kept=left）
     let vs = lt.versions_of(&m.id).await.unwrap();
     assert_eq!(
-        vs.last().and_then(|(_, _, r, _)| r.clone()),
+        vs.last().and_then(|(_, _, r, _, _)| r.clone()),
         Some(format!("conflict resolved by human:bob: keep {}", m.id)),
         "{vs:?}"
     );
@@ -531,7 +531,7 @@ async fn resolve_dismiss_restores_and_rejects_keep() {
     );
     let vs = lt.versions_of(&new_id).await.unwrap();
     assert_eq!(
-        vs.last().and_then(|(_, _, r, _)| r.clone()),
+        vs.last().and_then(|(_, _, r, _, _)| r.clone()),
         Some("conflict dismissed by human:bob: false positive".to_string()),
         "{vs:?}"
     );

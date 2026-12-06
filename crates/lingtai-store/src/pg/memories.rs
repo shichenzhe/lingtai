@@ -301,10 +301,10 @@ impl PgStore {
         .await
     }
 
-    /// 版本链（version_no, actor, reason, at），按 version_no 升序。
+    /// 版本链（version_no, actor, reason, at, snapshot），按 version_no 升序。
     pub(crate) async fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
         let rows = sqlx::query(
-            "SELECT version_no, actor, reason, at FROM memory_versions
+            "SELECT version_no, actor, reason, at, snapshot FROM memory_versions
              WHERE memory_id = $1 ORDER BY version_no ASC",
         )
         .bind(id)
@@ -318,6 +318,7 @@ impl PgStore {
                     r.try_get::<String, _>(1).context("decode actor")?,
                     r.try_get::<Option<String>, _>(2).context("decode reason")?,
                     ts_str(&r.try_get::<DateTime<Utc>, _>(3).context("decode at")?),
+                    r.try_get::<String, _>(4).context("decode snapshot")?,
                 ))
             })
             .collect()

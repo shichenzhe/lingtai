@@ -95,7 +95,7 @@
 - 门沿 `GET /api/memories`：带 `scope=` 时逐段判去星基名 reader；**行级可见视图在场即无条件叠加**（ACL 精确行授根不因前缀段查询放宽子树可见性——与列表/检索面同款两层正交形态）；`now` 取服务端墙钟；
 - 目录上限 200 行、保最老（`DUE_CATALOG_LIMIT` 单源，与 MCP 面共用）；LIMIT 截断发生在行过滤前（不可见行病态堆积可挤占可见行——已记档边界）；逐行渲染（`lingtai-<id>：<body 首行>（due <trigger_at>）`）单源于 MCP 侧 `render_due_catalog`，`lingtai due` 消费。
 
-**版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。
+**版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（M111/R7-G，additive）：改动前记忆全文 JSON，供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。
 
 **门禁提案**——创建独立的 **pending 提案行**，不直接改动目标：
 

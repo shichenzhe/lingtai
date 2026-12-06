@@ -132,7 +132,7 @@ fn chain_marker_count(
 ) -> u64 {
     chain
         .iter()
-        .filter(|(_, _, reason, _)| {
+        .filter(|(_, _, reason, _, _)| {
             reason.as_deref().and_then(|r| r.strip_prefix(prefix)) == Some(pair_id)
         })
         .count() as u64
@@ -776,27 +776,36 @@ mod tests {
         assert_eq!(MERGE_REASON_PREFIX, "merge candidate: ~");
 
         // 代数 = 早入者链中指向该晚者的 superseded 落款条数（VersionRow =
-        // version_no/actor/reason/at）——同对两次落款 = 两代归并（翻案
-        // 后再归并各 +1）
+        // version_no/actor/reason/at/snapshot）——同对两次落款 = 两代归并
+        // （翻案后再归并各 +1）
         let e_chain: Vec<lingtai_store::backend::VersionRow> = vec![
             (
                 1,
                 "dream".into(),
                 Some("merge: superseded by 01b".into()),
                 "t1".into(),
+                String::new(),
             ),
-            (2, "human:ui".into(), Some("翻案".into()), "t2".into()),
+            (
+                2,
+                "human:ui".into(),
+                Some("翻案".into()),
+                "t2".into(),
+                String::new(),
+            ),
             (
                 3,
                 "dream".into(),
                 Some("merge: superseded by 01b".into()),
                 "t3".into(),
+                String::new(),
             ),
             (
                 4,
                 "dream".into(),
                 Some("merge: superseded by 01z".into()),
                 "t4".into(),
+                String::new(),
             ),
         ];
         assert_eq!(
@@ -822,8 +831,15 @@ mod tests {
                 "dream".into(),
                 Some("merge candidate: ~01a".into()),
                 "t1".into(),
+                String::new(),
             ),
-            (2, "human".into(), Some("误判".into()), "t2".into()),
+            (
+                2,
+                "human".into(),
+                Some("误判".into()),
+                "t2".into(),
+                String::new(),
+            ),
         ];
         assert_eq!(
             chain_marker_count(&l_chain, MERGE_REASON_PREFIX, "01a"),

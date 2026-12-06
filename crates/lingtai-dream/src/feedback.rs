@@ -160,7 +160,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
             .versions_of(&m.id)
             .await?
             .iter()
-            .any(|(_, _, reason, _)| {
+            .any(|(_, _, reason, _, _)| {
                 reason
                     .as_deref()
                     .is_some_and(|r| r.starts_with(FEEDBACK_REASON_PREFIX))

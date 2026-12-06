@@ -356,7 +356,7 @@ pub async fn audit_pass(
                         // 独立重抽，无抑制则恢复过的行会反复再入队（decay
                         // already_proposed 同款）。
                         let reason = format!("{REASON_PREFIX}unverifiable, needs human review");
-                        let vetoed = lt.versions_of(&m.id).await?.iter().any(|(_, _, vr, _)| {
+                        let vetoed = lt.versions_of(&m.id).await?.iter().any(|(_, _, vr, _, _)| {
                             vr.as_deref()
                                 .is_some_and(|r| r.starts_with(VETO_SCAN_PREFIX))
                         });

@@ -1133,7 +1133,7 @@ mod tests {
         assert_eq!(vs[0].1, "human:hjx");
         assert_eq!(vs[0].2.as_deref(), Some("改写"));
         assert_eq!(vs[1].1, "dream");
-        assert!(vs.iter().all(|(_, _, _, at)| !at.is_empty()));
+        assert!(vs.iter().all(|(_, _, _, at, _)| !at.is_empty()));
         assert!(lt.versions_of("nope").await.unwrap().is_empty());
 
         // rollback 到 v1：内容与状态整体还原（active）、版本链 +1、搜索命中还原内容

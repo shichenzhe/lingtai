@@ -365,6 +365,17 @@ async fn edit_proposal_approval_rest_applies_to_target() {
         versions[1]["actor"], "human:default",
         "bootstrap 身份 actor = human:default"
     );
+    // snapshot 结构化键（M111/R7-G additive）：各版本带改前全文 JSON，
+    // 解析失败才降级 null——正常链恒为对象
+    assert!(
+        versions[0]["snapshot"].is_object(),
+        "快照行带旧态全文对象：{}",
+        versions[0]
+    );
+    assert!(
+        versions[1]["snapshot"].is_object(),
+        "apply 快照同样带全文对象"
+    );
 }
 
 // ---- 断言 6：驳回零副作用——提案归档、目标不动 ----

@@ -434,6 +434,15 @@ pre.lt-pre {
 }
 .text-body-3 { color: var(--ant-text-3); }
 
+/* ---------- 版本 diff（M111/R7-G）：词级 LCS 增删高亮 ---------- */
+.diff-row > td { background: var(--ant-bg-spotlight); }
+.diff-wrap { padding: 4px 0; }
+.diff-field { margin: 6px 0; }
+.diff-field .diff-k { display: inline-block; font-size: 12px; color: var(--ant-text-3); margin-bottom: 2px; }
+.diff-field pre.lt-pre { max-height: 200px; }
+.diff-add { background: var(--ant-success-bg); color: var(--ant-success); border-radius: 2px; }
+.diff-del { background: var(--ant-error-bg); color: var(--ant-error); border-radius: 2px; }
+
 /* ---------- 审核 MENU badge（M107/R7-C） ---------- */
 .lt-badge {
   margin-left: auto; min-width: 18px; height: 18px; padding: 0 6px;

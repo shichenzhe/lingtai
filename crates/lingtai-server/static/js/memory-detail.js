@@ -6,7 +6,7 @@ import { $, api, esc, init, message, confirmAction, busy, modalForm } from "./co
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
-const state = { m: null, vers: [], loading: true };
+const state = { m: null, vers: [], loading: true, openDiff: null };
 
 const app = init({
   active: "/app/memories", area: t("common.area.default"), crumb: t("mem.detail"),
@@ -32,6 +32,94 @@ const STATUS_TAG = {
 };
 const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
+// ---- 版本 diff（M111/R7-G）：前端手写词级 LCS，零依赖 ----
+// 词元化：连续字母/数字/下划线折叠成词（英文不逐字符），其余（CJK/
+// 标点/空白/换行）逐字符——中英混合文本通用。
+function tokenize(s) {
+  const out = [];
+  for (const m of String(s ?? "").matchAll(/\w+|./gs)) out.push(m[0]);
+  return out;
+}
+// 词元数上限防护：超限不再跑 O(n×m) LCS，退化整段替换高亮。
+const DIFF_TOKEN_CAP = 1500;
+
+// LCS → 合并连续同型的 op 序列 [{t: "="|"-"|"+", s}]；超限返回 null。
+function diffOps(a, b) {
+  const n = a.length, m = b.length;
+  if (n > DIFF_TOKEN_CAP || m > DIFF_TOKEN_CAP) return null;
+  const w = m + 1;
+  const dp = new Uint32Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      dp[i * w + j] = a[i] === b[j]
+        ? dp[(i + 1) * w + j + 1] + 1
+        : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+  const ops = [];
+  const push = (t, s) => {
+    const last = ops[ops.length - 1];
+    if (last && last.t === t) last.s += s; else ops.push({ t, s });
+  };
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { push("=", a[i]); i++; j++; }
+    else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { push("-", a[i]); i++; }
+    else { push("+", b[j]); j++; }
+  }
+  while (i < n) { push("-", a[i++]); }
+  while (j < m) { push("+", b[j++]); }
+  return ops;
+}
+
+// diff → HTML：esc 后包 diff-del/diff-add 高亮；超限（null）→ 整段替换。
+function diffHtml(oldStr, newStr) {
+  const ops = diffOps(tokenize(oldStr), tokenize(newStr));
+  if (!ops) return `<span class="diff-del">${esc(oldStr)}</span><span class="diff-add">${esc(newStr)}</span>`;
+  return ops.map((o) => o.t === "="
+    ? esc(o.s)
+    : `<span class="diff-${o.t === "-" ? "del" : "add"}">${esc(o.s)}</span>`).join("");
+}
+
+// diff 摘要（回滚弹窗用，纯文本）：变化字段 + 各字段增删词元量；
+// 超限字段只列名（量记 "?"）。无变化返回空数组。
+const DIFF_FIELDS = [
+  ["title", (o) => o.title ?? ""],
+  ["body", (o) => o.body ?? ""],
+  ["tags", (o) => (o.tags ?? []).join(", ")],
+];
+function diffSummary(oldObj, newObj) {
+  return DIFF_FIELDS.map(([k, get]) => {
+    if (get(oldObj) === get(newObj)) return null;
+    const ops = diffOps(tokenize(get(oldObj)), tokenize(get(newObj)));
+    if (!ops) return { k, n: "?" };
+    let add = 0, del = 0;
+    for (const o of ops) { if (o.t === "+") add += o.s.length; else if (o.t === "-") del += o.s.length; }
+    return add + del > 0 ? { k, n: `+${add}/−${del}` } : null;
+  }).filter(Boolean);
+}
+
+// 版本行快照取值：serve 已解析为对象，null/缺失 → null（对比降级）。
+const snapOf = (v) => (v.snapshot && typeof v.snapshot === "object" ? v.snapshot : null);
+
+// 更近一态：链中下一号快照；链尾（最新快照）→ 当前行全文。
+function newerOf(v, vers, m) {
+  const next = vers.find((x) => x.version_no === v.version_no + 1);
+  return next ? snapOf(next) : m;
+}
+const FIELD_LABEL = () => ({ title: t("mem.f.title"), body: t("mem.f.body"), tags: t("mem.f.tags") });
+
+// 版本行 diff 块 HTML：三字段逐段（仅变化的字段）；无变化/快照缺失降级文案。
+function diffBlockHtml(v, vers, m) {
+  const oldObj = snapOf(v);
+  const newer = newerOf(v, vers, m);
+  if (!oldObj || !newer) return `<div class="lt-empty">${t("mem.diff.unavailable")}</div>`;
+  const labels = FIELD_LABEL();
+  const changed = DIFF_FIELDS.filter(([k, get]) => get(oldObj) !== get(newer));
+  if (!changed.length) return `<div class="lt-empty">${t("mem.diff.none")}</div>`;
+  return changed.map(([k, get]) =>
+    `<div class="diff-field"><span class="diff-k">${labels[k]}</span><pre class="lt-pre">${diffHtml(get(oldObj), get(newer))}</pre></div>`
+  ).join("");
+}
+
 // 溯源指针 → 落地页链接（M108）：`lt:t:` 三段族 → 会话详情页（UI 径
 // owner 恒取请求者身份，不收 owner 参数）；`lt:e:/lt:promote:/lt:generalize:/
 // lt:edit:/lt:deprecate:` 尾段即记忆 id → 记忆详情页；其余族（lt:file: 等
@@ -53,6 +141,7 @@ function sourceLink(s, scope) {
 async function reload() {
   if (!id) return;
   state.loading = true;
+  state.openDiff = null; // 版本链刷新后旧行可能已变，展开态收起
   render();
   await guard(async () => {
     [state.m, state.vers] = await Promise.all([
@@ -110,8 +199,14 @@ function render() {
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(v.at))}</td>
           <td class="text-body-3">${esc(v.actor)}</td>
           <td class="text-body-3">${esc(v.reason ?? "—")}</td>
-          <td style="text-align:right"><button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button></td>
-        </tr>`).join("")}
+          <td style="text-align:right">
+            <button class="lt-btn sm" data-diff="${v.version_no}">${t("mem.versions.diff")}</button>
+            <button class="lt-btn sm danger-ghost" data-rb="${v.version_no}">${t("mem.versions.rollback")}</button>
+          </td>
+        </tr>
+        ${state.openDiff === v.version_no
+          ? `<tr class="diff-row"><td colspan="5">${diffBlockHtml(v, vers, m)}</td></tr>`
+          : ""}`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty">${t("mem.versions.empty")}</div>`}
   </div>
@@ -122,11 +217,28 @@ function render() {
   const ar = $("btn-archive"); if (ar) ar.onclick = () => setStatus("archived");
   const en = $("btn-enable"); if (en) en.onclick = () => setStatus("active");
   $("btn-back").onclick = () => { location.href = "/app/memories"; };
+  for (const b of document.querySelectorAll("[data-diff]")) {
+    b.onclick = () => {
+      const vno = Number(b.dataset.diff);
+      // 单开铁则：切行收旧行，再点同行收起
+      state.openDiff = state.openDiff === vno ? null : vno;
+      render();
+    };
+  }
   for (const b of document.querySelectorAll("[data-rb]")) {
     b.onclick = async () => {
+      // 回滚摘要（R7-G）：目标版本快照 vs 当前的变化字段 + 增删量
+      // （纯文本——confirmAction body 不吃 HTML）；快照缺失降级基础文案
+      const vno = Number(b.dataset.rb);
+      const tgt = snapOf(state.vers.find((x) => x.version_no === vno) ?? {});
+      let body = t("mem.rb.body", { v: esc(b.dataset.rb) });
+      if (tgt && state.m) {
+        const parts = diffSummary(tgt, state.m).map((c) => `${FIELD_LABEL()[c.k]} ${c.n}`);
+        if (parts.length) body = `${t("mem.rb.summary")}: ${parts.join("; ")}\n${body}`;
+      }
       if (!(await confirmAction({
         title: t("mem.rb.title"),
-        body: t("mem.rb.body", { v: esc(b.dataset.rb) }),
+        body,
         danger: true, okText: t("mem.rb.ok"),
       }))) return;
       const restore = busy(b);

@@ -95,7 +95,7 @@ Conventions that hold across the whole `/api` surface:
 - gate follows `GET /api/memories`: with `scope=` the reader role is judged per star-stripped segment base; the **row-level visibility view stacks unconditionally whenever present** (the ACL exact-row grant never widens subtree visibility via a prefix query — same orthogonal-layer form as the list/search faces); `now` is the server wall clock;
 - catalog cap = 200 rows oldest-first (the `DUE_CATALOG_LIMIT` single source shared with the MCP face); the LIMIT truncates before the row filter (a pathological pile of invisible rows can starve visible ones — recorded boundary); the per-row rendering (`lingtai-<id>：<body first line>（due <trigger_at>）`) is single-sourced in the MCP crate's `render_due_catalog`, consumed by `lingtai due`.
 
-**Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`).
+**Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`). Each row carries `version_no`/`actor`/`reason`/`at` plus a structured `snapshot` object (M111/R7-G, additive): the full pre-change memory JSON for content diffing (Web UI "diff vs adjacent version" and rollback summary consume it); row parsed server-side — a corrupt snapshot degrades to `null` rather than failing the listing.
 
 **Gated proposals** — create an independent **pending proposal row** instead of touching the target:
 
