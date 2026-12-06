@@ -79,6 +79,7 @@
 | 业界参照与默认裁决 | Zep graph view / Neo4j Browser 力导向 / Mem0 entity graph。默认：entities 页新增**只读邻域子图**（点实体展开一跳邻居，力导向布局）；库 = **vendored cytoscape.js 单文件静态引入**（业界自托管标准做法，不算编译，符合零构建哲学） |
 | 数据面 | 不确定点预答：执行时核实 `/api/entities` 是否已回关系边（entities.js 有「关系」展示——大概率已有邻接数据）；缺邻居查询则补 REST 端点（GraphService 已有管线，加只读查询）。若 vendored cytoscape 被裁定违背哲学，兜底形态 = 缩进树（零新依赖），但默认取业界标准 |
 | 验收 | 实体详情可看到一跳邻居关系图；节点可点击跳转对应实体；无邻居时降级为现有列表形态（降级铁则同构） |
+| **落地（b33/M110，2026-12-07）** | ✅ **数据面预答兑现：零后端改动**——`GET /api/entities/{id}` 详情已回 `relations`（predicate/src/dst/source_memory）邻接数据，GraphService 邻居查询不缺。前端：vendored cytoscape 3.30.4 UMD 单文件（365KB，vendor/ 子目录——静态路由 `{*path}` 逐段白名单已兼容，零构建哲学沿账本默认裁决）+ entities 详情展开新增只读一跳邻域图（点=本实体高亮+一跳邻居、边=predicate 指向箭头、cose 力导向内置零扩展；邻居名从列表行解析落回 id 零超查；边去重）+ 节点点击导航对应实体（scrollIntoView + 行内展开——实体无独立详情页沿现有交互范式）+ 降级三态（无 relations 不渲染图区现有表格形态保持 / cytoscape 缺席静默降级 / `typeof window.cytoscape` 函数门）。i18n 双语 + static_ui M110 冒烟（vendor 完整性断言）。test-all rc=0（2043 过，678s）+ accept-m3 ALL PASS |
 
 ### R7-G：版本链 diff
 
@@ -132,7 +133,7 @@
 | b30（M107） | 审核闭环包 | R7-A + R7-C | ✅ **已落地（2026-12-07）**——conflicts 行内联双侧快照（stats 键侦察反转：现响应已含，零后端 badge 改动）；双栏对比 + 键盘流 + badge 落码，test-all rc=0 + accept-m3 ALL PASS |
 | b31（M108） | 溯源互链包 | R7-B | ✅ **已落地（2026-12-07）**——指针可点 + 会话产出反查（?source= 前缀过滤窄路径，三偏离记档见 R7-B 落地行），test-all rc=0 + accept-m3 ALL PASS |
 | b32（M109） | 检索体验包 | R7-D + R7-E | ✅ **已落地（2026-12-07）**——三页 URL-as-state（replaceState 铁则形态，零后端）+ 搜索高亮/过滤组合/offset 翻页（后端 offset 融合后裁窗，REST-only wire 冻结），test-all rc=0 + accept-m3 ALL PASS |
-| b33（M110） | 图谱可视化 | R7-F | vendored cytoscape；后端面 = 邻居查询（若缺） |
+| b33（M110） | 图谱可视化 | R7-F | ✅ **已落地（2026-12-07）**——vendored cytoscape + 实体只读一跳邻域图（数据面预答兑现：relations 既有零后端改动，降级三态），test-all rc=0 + accept-m3 ALL PASS |
 | b34（M111） | 版本 diff | R7-G | 后端面 = versions 响应扩快照 |
 | b35（M112） | 命令面板 | R7-H | 纯前端 |
 | b36（M113） | 呈现打磨包 | R7-I + R7-J + R7-K | 后端面 = total/order/stats 序列/transcript 结构字段 |
