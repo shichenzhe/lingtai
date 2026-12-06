@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lingtai_dream::encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT};
+use lingtai_dream::encode::{
+    ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_REDACT_AWARE_ADDENDUM, ENCODE_SYSTEM_PROMPT,
+};
 use lingtai_dream::{EncodeReport, encode_pass};
 use lingtai_llm::{ChatCfg, ChatClient};
 use lingtai_memory::Lingtai;
@@ -2976,6 +2978,93 @@ async fn encode_system_prompt_carries_addendum_and_today_anchor() {
         ["一", "二", "三", "四", "五", "六", "日"].contains(&wd),
         "周几为中文单字：{anchor}"
     );
+}
+
+// ---- M106（b27，round6 R6-B 口径①）：redact 认知增补段门控 ----
+
+/// 实际发送的 system prompt 随 `redact` 门：true = 脱敏认知增补段在位
+/// （prospective 之后、今日锚之前）+ user 内容带 `[REDACTED:*]` 替换标记
+/// （凭据不得原文出境）；false = 增补段不在场（与 M106 前 prompt 逐字节
+/// 同）+ user 内容原文直通。b16 sensitive 零产出根修的认知面：LLM 靠
+/// 这段知道标记是系统替换、不因标记放弃整段——标记在位而段缺席即回归。
+/// 两分支各开独立 Lingtai（同实例多 transcript 会被单轮 batch 吃光，
+/// 拿不到两轮请求形状）。
+#[tokio::test]
+async fn encode_redact_aware_addendum_gated_on_flag() {
+    let content = "会话内容：API key 是 sk-abcdef1234567890abcd，限流 120 次/分。";
+    let lt_on = {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        upsert(&lt, "s-redact-on", content).await;
+        (dir, lt)
+    };
+    let lt_off = {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        upsert(&lt, "s-redact-off", content).await;
+        (dir, lt)
+    };
+
+    let (server, chat) = chat_returning("[]").await;
+    encode_pass(
+        Arc::clone(&lt_on.1),
+        &chat,
+        &chat,
+        "default",
+        20,
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    encode_pass(
+        Arc::clone(&lt_off.1),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let reqs = server.received_requests().await.expect("captured requests");
+    assert_eq!(reqs.len(), 2, "两实例各一轮");
+    for (i, redact) in [(0usize, true), (1usize, false)] {
+        let body: serde_json::Value = reqs[i].body_json().expect("json body");
+        let sys = body["messages"][0]["content"].as_str().unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(
+            sys.contains(ENCODE_REDACT_AWARE_ADDENDUM),
+            redact,
+            "第{i}轮 redact={redact} 脱敏段门控失准：{sys}"
+        );
+        if redact {
+            let p = sys.find(ENCODE_PROSPECTIVE_ADDENDUM).unwrap();
+            let r = sys.find(ENCODE_REDACT_AWARE_ADDENDUM).unwrap();
+            let anchor = sys.rfind("今天是 ").unwrap();
+            assert!(
+                p < r && r < anchor,
+                "顺序锁：prospective < 脱敏段 < 今日锚：{sys}"
+            );
+            assert!(
+                user.contains("[REDACTED:"),
+                "redact=true 输入侧替换标记在位：{user}"
+            );
+            assert!(
+                !user.contains("sk-abcdef1234567890abcd"),
+                "凭据不得原文出境：{user}"
+            );
+        } else {
+            assert!(
+                user.contains("sk-abcdef1234567890abcd"),
+                "redact=false 直通原文：{user}"
+            );
+        }
+    }
 }
 
 /// ①（M96 T6）合法 trigger_at 落库归一：wiremock 回带 RFC3339 trigger_at
