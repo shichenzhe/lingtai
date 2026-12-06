@@ -10,6 +10,7 @@
 //! eval_datasets=公共基准三格式探测/装载（convert_bench 薄壳源）。
 
 mod dataset;
+pub(crate) mod encode_quality;
 pub mod eval_datasets;
 mod metrics;
 mod pipeline;

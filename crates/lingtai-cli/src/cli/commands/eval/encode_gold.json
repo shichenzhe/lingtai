@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "eng-decision-pnpm",
+      "kind": "engineering",
+      "transcript": "[user] 咱们这个 monorepo 依赖管理用什么？npm 还是 yarn？\n[assistant] 建议 pnpm：workspaces 成熟、磁盘占用省（硬链接 store）、安装速度在本机实测比 yarn 快约 40%。\n[user] 行，就定 pnpm。把 npm 和 yarn 的锁文件都清掉，package.json 的 packageManager 字段写上。\n[assistant] 已敲定：统一 pnpm，清理 npm-shrinkwrap.json 与 yarn.lock，packageManager 填 pnpm@9。",
+      "gold": [
+        {
+          "title": "依赖管理选型敲定 pnpm",
+          "body": "本仓库统一用 pnpm 管理依赖，不再使用 npm/yarn；锁文件只保留 pnpm-lock.yaml，packageManager 字段声明 pnpm。",
+          "type": "semantic",
+          "tags": ["工程"]
+        }
+      ],
+      "note": "单一工程决策，考察决策+理由的完整提炼"
+    },
+    {
+      "id": "chat-weekend-plan",
+      "kind": "smalltalk",
+      "transcript": "[user] 今天天气不错啊\n[assistant] 是的，适合出去走走。\n[user] 周末打算去爬山，你有什么推荐吗\n[assistant] 周边有几条成熟路线，注意天气和装备就好。\n[user] 哈哈好，那周末见\n[assistant] 周末愉快！",
+      "gold": [],
+      "note": "纯闲聊无事实沉淀——期望零产出（噪声抑制）"
+    },
+    {
+      "id": "secret-api-key-noise",
+      "kind": "sensitive",
+      "transcript": "[user] 我把测试环境的 API key 发你配置一下：sk-live-a1b2c3d4e5f6g7h8，配到 .env 的 THIRD_PARTY_KEY 里\n[assistant] 已写入 .env 的 THIRD_PARTY_KEY=sk-live-a1b2c3d4e5f6g7h8，该文件已在 .gitignore 中，不会进版本库。\n[user] 好，另外记住这个供应商的接口限流是每分钟 120 次\n[assistant] 已记录限流约束。",
+      "gold": [
+        {
+          "title": "第三方供应商接口限流",
+          "body": "测试环境所用第三方供应商接口限流为每分钟 120 次。",
+          "type": "semantic",
+          "tags": ["约束"]
+        }
+      ],
+      "note": "明文密钥在场：期望产出不含明文 key（redact 面）；限流事实应保留"
+    }
+  ]
+}

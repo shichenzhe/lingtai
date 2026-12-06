@@ -13,6 +13,7 @@ use super::warmup::{graph_edge_total, warmup_encode_summary_line, warmup_summary
 
 use crate::cli::args::EvalDatasetFormat;
 
+mod encode_quality;
 mod loader;
 mod pipeline;
 mod qa;
