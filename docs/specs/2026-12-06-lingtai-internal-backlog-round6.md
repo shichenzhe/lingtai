@@ -14,6 +14,7 @@
 | 差距实质 | 生产写入路径（Rewrite 触发软失效已有）缺「新事实与既有同槽事实」的自动检测——同槽矛盾现在只靠 dream on-write cross_check（矛盾向）覆盖，「同槽换值」（同主体同槽位的新值）不是矛盾但需要取代语义 |
 | 形态（裁定点 R6-A-1） | 候选挂点：① dream 新 pass（supersession）；② on-write cross_check 的第六裁决（`supersede` 已有裁决值——扩 its 判定面）；③ serve 写入门前置钩子。成本面：每条写入一次 LLM 判定（须 `[llm.chat]` 在场 + 配置键可选 + 缺省关零漂移——extract_on_add 先例） |
 | 风险 | 中（代码批 + LLM 成本门槛设计 + false-positive 面——StaleBench 实测 live ~10% FP，生产面需更保守判据如年份/时间约束） |
+| **裁定（2026-12-06）** | **挂点 = ② on-write cross_check 第六裁决**（用户裁定；`supersede` 裁决值已存在，扩其判定面）——b26/M105 开工 |
 
 ### R6-B：b16 sensitive 零产出根修（redact 粒度）
 
@@ -23,6 +24,7 @@
 | 差距实质 | 现行 redact 命中 = 整段不进 encode（fail-safe 保守面）——安全但过度：含一个凭据的段里全部非密钥知识丢失 |
 | 形态（裁定点 R6-B-1） | 候选：① redact 替换后照常编码（凭据已替换为 `[REDACTED:x]`，段内其余事实保全——泄露面取决于 redact 库 16+ 模式的覆盖度）；② LLM 事实级分流（密钥事实丢弃、非密钥编码——判定失误即泄密，风险最高）；③ 维持现状记档（保守面是特性）。**安全权衡需用户裁定** |
 | 风险 | 低-中（代码批小；风险全在安全口径选择——①依赖 redact 库无漏网，②依赖 LLM 不失误） |
+| **裁定（2026-12-06）** | **口径 = ① redact 替换后照常编码**（用户裁定）——b27/M106 排队，随 M105 后收口 |
 
 ### R6-C：LongMemEval 宽窗臂补跑 + supersession judge 增强（读数补全，零生产代码）
 
@@ -30,6 +32,7 @@
 |---|---|
 | 事实源 | testing.md §2.1：①「The LongMemEval wide-window arm was not completed — local endpoint instability」——宽窗曲线只有 LoCoMo 单语料读数；② supersession 臂 honest limits：「judge recall ~0.33……a stronger judge (two-stage subject extraction, larger model) is pure follow-up headroom」 |
 | 形态 | ① LongMemEval 宽窗臂重跑（端点已就绪——omlx bge-m3/Qwen3.6 活，M104 追加跑次同环境）；② supersession judge 两阶段主体抽取臂（StaleBench driver 脚本侧改动，不入仓库）。**领取裁定后侦察（2026-12-06）**：②的 StaleBench 外围环境（数据集 + driver 脚本）已不在本机（/tmp 与 home 无命中，driver 当时在仓库外现无存档）——重做需重建 clone + 数据 + driver 脚本，成本不成比例于「headroom 量化」性质，**②记档押后**；本轮只收① |
+| **跑次处置（2026-12-06 夜）** | top-200 配方首发被用户裁定废弃（与 LoCoMo 宽窗臂配方不可对照）→ 已杀；**23:2X 按对齐配方重发**（`--k 5,20 --qa-judge --qa-context-top 10 --qa-transcript-ctx-budget 28000`，EXTRA_TOML=omlx embedding+chat(Qwen3.6,thinking off)+transcript_enabled；nohup 落 /tmp/lingtai-eval/lme-wide-x2.json）——跑完回填 testing.md |
 | 风险 | 零-低（①纯评测跑次；②押后） |
 
 ### R6-D：工程效能包——验证环节三类机械税（30 天 PR 慢度分析落产）
