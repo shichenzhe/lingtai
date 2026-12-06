@@ -59,6 +59,7 @@
 | 现状 | `search.js`/`memories.js`/`transcripts.js` 的关键词与筛选条件全在内存 state：刷新即丢、无法分享「某 scope 的 conflict 记忆」视图、浏览器后退失效 |
 | 业界参照与默认裁决 | URL-as-state 是成熟管理面铁律（Langfuse/Grafana/Supabase/Linear 全部如此）。默认：筛选/关键词/页码同步进 querystring（`history.replaceState`，载入时 `URLSearchParams` 初始化 state），纯前端零后端改动 |
 | 验收 | 带筛选条件的页面 URL 复制到新标签页打开状态还原；刷新不丢；浏览器前进后退可用 |
+| **落地（b32/M109，2026-12-07）** | ✅ search/memories/transcripts 三页各 `loadUrl`（`URLSearchParams` 初始化）+ `syncUrl`（`history.replaceState`——账本默认裁决铁则形态）；「前进后退可用」在该裁决下的语义 = 页内筛选动作不产生历史条目（后退回到来源页），分享/刷新不丢是主验收（记档备查）。零后端改动 |
 
 ### R7-E：搜索页增强——高亮 + 过滤组合 + 翻页
 
@@ -68,6 +69,7 @@
 | 业界参照与默认裁决 | 搜索结果高亮是业界标配（Elastic/pg_search/tantivy 高亮、Algolia instantsearch 纯前端高亮）。默认：① 命中词**前端高亮**（按查询词子串匹配 `<mark>`，中文不做分词级还原——业界纯前端高亮默认做法）；② 过滤组合（type/scope 下拉）+ offset 翻页 |
 | 数据面 | 不确定点预答：执行时核实 `/api/search` 现有参数面（docs/api.md）；若不支持过滤/翻页参数则后端加可选参数（业界标准），支持则纯前端 |
 | 验收 | 命中词在结果中可见高亮；type+scope 组合过滤生效；结果可翻页且页码进 URL（与 R7-D 协同） |
+| **落地（b32/M109，2026-12-07）** | ✅ **数据面核实**：过滤参数 type/scope 全支持（既有），翻页缺 → `/api/search` 加可选 `offset`（REST-only，MCP wire 冻结——沿 explain 先例；**落点裁决 = serve 面融合排序完成后裁窗**：召回 `limit+offset` 再 skip，零引擎改动零 wire 影响；融合序确定性核实过——向量路 tie id ASC / BM25 双形态 pg_search `score DESC, id ASC` 与 tantivy 同索引态确定序，同库同数据翻页稳定，跨写入抖动为业界通例；graph_hits/transcript 通道不裁窗）。前端：命中词前端高亮（esc 后按查询词 split/join 包 `<mark>`——先 esc 再包防嵌套击穿；中文按原文子串不做分词级还原，沿预答）+ type/scope 过滤组合 + prev/next 翻页 + 页码进 URL（R7-D 协同）+ URL 带 q 自动检索（分享直达结果）。api.md §2 双语 offset 行 + 集成用例四臂。test-all rc=0（2042 过，860s）+ accept-m3 ALL PASS |
 
 ### R7-F：图谱可视化——有引擎无脸面补齐
 
@@ -129,7 +131,7 @@
 |---|---|---|---|
 | b30（M107） | 审核闭环包 | R7-A + R7-C | ✅ **已落地（2026-12-07）**——conflicts 行内联双侧快照（stats 键侦察反转：现响应已含，零后端 badge 改动）；双栏对比 + 键盘流 + badge 落码，test-all rc=0 + accept-m3 ALL PASS |
 | b31（M108） | 溯源互链包 | R7-B | ✅ **已落地（2026-12-07）**——指针可点 + 会话产出反查（?source= 前缀过滤窄路径，三偏离记档见 R7-B 落地行），test-all rc=0 + accept-m3 ALL PASS |
-| b32（M109） | 检索体验包 | R7-D + R7-E | 多数纯前端；后端面 = search 过滤/翻页参数（若缺） |
+| b32（M109） | 检索体验包 | R7-D + R7-E | ✅ **已落地（2026-12-07）**——三页 URL-as-state（replaceState 铁则形态，零后端）+ 搜索高亮/过滤组合/offset 翻页（后端 offset 融合后裁窗，REST-only wire 冻结），test-all rc=0 + accept-m3 ALL PASS |
 | b33（M110） | 图谱可视化 | R7-F | vendored cytoscape；后端面 = 邻居查询（若缺） |
 | b34（M111） | 版本 diff | R7-G | 后端面 = versions 响应扩快照 |
 | b35（M112） | 命令面板 | R7-H | 纯前端 |
