@@ -461,6 +461,8 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
 
 /* ---------- 分页器（AntD 简易形态） ---------- */
 .lt-pager { display: flex; align-items: center; gap: 8px; margin-top: 12px; justify-content: flex-end; }
+/* 搜索命中词高亮（R7-E）——金底深字，沿 AntD 高亮形态 */
+.lt-hit mark { background: var(--ant-warning-bg, #fff1b8); color: inherit; padding: 0 1px; border-radius: 2px; }
 
 /* ---------- 响应式：小屏 Sider 折叠为顶栏 ---------- */
 @media (max-width: 768px) {

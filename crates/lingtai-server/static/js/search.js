@@ -1,9 +1,12 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
-// 数据面：GET /api/search?q=&limit=20（响应包络 {hits, graph_hits?}）
+// 数据面：GET /api/search?q=&type=&scope=&limit=20&offset=（响应包络 {hits, graph_hits?}）
+// R7-E：命中词前端高亮 + type/scope 过滤组合 + offset 翻页；R7-D：URL-as-state
 import { $, api, esc, init } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { q: "", hits: [], graphHits: [], searched: false, loading: false };
+const PAGE = 20;
+const state = { q: "", hits: [], graphHits: [], searched: false, loading: false, offset: 0, hasNext: false };
+const filters = { type: "", scope: "" };
 
 const app = init({
   active: "/app/search", area: t("common.area.default"), crumb: t("nav.search"),
@@ -20,15 +23,39 @@ const TYPE_TAG = {
 };
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
+// R7-D URL-as-state：载入时 URLSearchParams 初始化 state，变更时
+// replaceState 同步（页内筛选动作不产生历史条目——后退回到来源页，
+// 分享/刷新不丢；账本默认裁决 replaceState）
+function loadUrl() {
+  const p = new URLSearchParams(location.search);
+  state.q = p.get("q") ?? "";
+  filters.type = p.get("type") ?? "";
+  filters.scope = p.get("scope") ?? "";
+  state.offset = Math.max(0, parseInt(p.get("offset") ?? "0", 10) || 0);
+}
+function syncUrl() {
+  const qs = new URLSearchParams();
+  if (state.q.trim()) qs.set("q", state.q.trim());
+  if (filters.type) qs.set("type", filters.type);
+  if (filters.scope) qs.set("scope", filters.scope);
+  if (state.offset) qs.set("offset", String(state.offset));
+  history.replaceState(null, "", qs.toString() ? `?${qs}` : location.pathname);
+}
+
 async function run() {
   const q = state.q.trim();
   if (!q) return;
   state.loading = true;
   state.searched = true;
+  syncUrl();
   render();
   await guard(async () => {
-    const d = await api(`/api/search?q=${encodeURIComponent(q)}&limit=20`);
-    state.hits = d.hits ?? [];
+    const qs = new URLSearchParams({ q, limit: String(PAGE + 1), offset: String(state.offset) });
+    if (filters.type) qs.set("type", filters.type);
+    if (filters.scope) qs.set("scope", filters.scope);
+    const d = await api(`/api/search?${qs}`);
+    state.hasNext = (d.hits ?? []).length > PAGE;
+    state.hits = (d.hits ?? []).slice(0, PAGE);
     state.graphHits = d.graph_hits ?? [];
     state.loading = false;
     render();
@@ -36,13 +63,35 @@ async function run() {
   if (state.loading) state.loading = false;
 }
 
+// R7-E ① 命中词前端高亮：esc 后按查询词逐个包 <mark>（split/join 防
+// 嵌套替换击穿已生成标签；中文按原文子串——不做分词级还原，业界纯
+// 前端高亮默认做法）
+function highlight(text, q) {
+  let s = esc(String(text ?? ""));
+  for (const term of q.split(/\s+/).filter(Boolean)) {
+    const te = esc(term);
+    if (te) s = s.split(te).join(`<mark>${te}</mark>`);
+  }
+  return s;
+}
+
 function render() {
   const searchBox = `
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-body" style="padding:18px 20px">
-    <form id="search-form" style="display:flex;gap:10px">
+    <form id="search-form" style="display:flex;gap:10px;flex-wrap:wrap">
       <input class="lt-input" id="q" name="q" value="${esc(state.q)}" placeholder="${t("search.placeholder")}"
-        autocomplete="off" style="flex:1; height:38px; font-size:15px">
+        autocomplete="off" style="flex:1; min-width:220px; height:38px; font-size:15px">
+      <select class="lt-select" name="type" style="width:130px; height:38px">
+        <option value="">${t("search.f.type.all")}</option>
+        <option value="episodic"${filters.type === "episodic" ? " selected" : ""}>${t("search.type.episodic")}</option>
+        <option value="semantic"${filters.type === "semantic" ? " selected" : ""}>${t("search.type.semantic")}</option>
+        <option value="procedural"${filters.type === "procedural" ? " selected" : ""}>${t("search.type.procedural")}</option>
+        <option value="feedback"${filters.type === "feedback" ? " selected" : ""}>${t("search.type.feedback")}</option>
+        <option value="user"${filters.type === "user" ? " selected" : ""}>${t("search.type.profile")}</option>
+      </select>
+      <input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="${t("search.f.scope.ph")}"
+        style="width:170px; height:38px">
       <button class="lt-btn primary" type="submit" style="height:38px; padding:0 22px">${t("search.submit")}</button>
     </form>
   </div>
@@ -68,14 +117,18 @@ function render() {
     ${state.hits.map((m) => `
     <div class="lt-hit rowclick" data-x="${esc(m.id)}" title="${t("search.rowdetail")}">
       <div class="hit-head">
-        <span class="title">${esc(m.title?.trim() || (m.body ?? "").replace(/\s+/g, " ").slice(0, 40)) || t("search.untitled")}</span>
+        <span class="title">${highlight(m.title?.trim() || (m.body ?? "").replace(/\s+/g, " ").slice(0, 40), state.q) || t("search.untitled")}</span>
         ${TYPE_TAG[m.type] ?? esc(m.type)}
         <code>${esc(m.scope)}</code>
         <span class="text-body-3" style="margin-left:auto">${esc(fmtAt(m.modified_at))} · ${t("search.conf", { v: esc((m.confidence ?? 0).toFixed(2)) })}</span>
       </div>
-      <div class="hit-body">${esc(snippet(m.body))}</div>
+      <div class="hit-body">${highlight(snippet(m.body), state.q)}</div>
     </div>`).join("")}
   </div>
+</div>
+<div class="lt-pager">
+  <button class="lt-btn sm" data-pg="prev" ${state.offset === 0 ? "disabled" : ""}>${t("search.prev")}</button>
+  <button class="lt-btn sm" data-pg="next" ${!state.hasNext ? "disabled" : ""}>${t("search.next")}</button>
 </div>`;
     if (state.graphHits.length) {
       results += `
@@ -90,10 +143,21 @@ function render() {
   const form = $("search-form");
   if (form) form.onsubmit = (ev) => {
     ev.preventDefault();
-    state.q = $("q").value;
+    const f = new FormData(ev.target);
+    state.q = String(f.get("q") ?? "");
+    filters.type = String(f.get("type") ?? "");
+    filters.scope = String(f.get("scope") ?? "").trim();
+    state.offset = 0;
     run();
   };
   if ($("q") && !state.searched) $("q").focus();
+  for (const b of document.querySelectorAll("[data-pg]")) {
+    b.onclick = () => {
+      if (b.dataset.pg === "prev") state.offset = Math.max(0, state.offset - PAGE);
+      else state.offset += PAGE;
+      run();
+    };
+  }
   for (const hit of document.querySelectorAll(".lt-hit.rowclick")) {
     hit.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(hit.dataset.x)}`; };
   }
@@ -104,4 +168,6 @@ const snippet = (body) => {
   return s.length > 180 ? s.slice(0, 180) + "…" : s || t("search.empty.body");
 };
 
-render();
+loadUrl();
+if (state.q.trim()) run();
+else render();

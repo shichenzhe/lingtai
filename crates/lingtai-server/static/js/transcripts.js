@@ -16,8 +16,23 @@ const { guard } = app;
 
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
+// R7-D URL-as-state：载入时 URLSearchParams 初始化，reload 时
+// replaceState 同步（页内筛选动作不产生历史条目；分享/刷新不丢）
+function loadUrl() {
+  const p = new URLSearchParams(location.search);
+  for (const k of Object.keys(filters)) filters[k] = p.get(k) ?? "";
+  state.offset = Math.max(0, parseInt(p.get("offset") ?? "0", 10) || 0);
+}
+function syncUrl() {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
+  if (state.offset) qs.set("offset", String(state.offset));
+  history.replaceState(null, "", qs.toString() ? `?${qs}` : location.pathname);
+}
+
 async function reload() {
   state.loading = true;
+  syncUrl();
   render();
   await guard(async () => {
     const qs = new URLSearchParams();
@@ -122,4 +137,5 @@ ${pager}`;
   }
 }
 
+loadUrl();
 reload();

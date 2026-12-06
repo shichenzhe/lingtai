@@ -365,3 +365,29 @@ fn m108_provenance_links_ui_markers() {
         );
     }
 }
+
+#[test]
+fn m109_search_ux_ui_markers() {
+    // M109/R7-D+E 冒烟：检索体验三件在磁盘源码在场（内容面不锁细节——
+    // 只锁消费点存在，防静态文件被误删键后静默失能）
+    let search = std::fs::read_to_string("static/js/search.js").expect("search.js readable");
+    for marker in [
+        "highlight",            // 命中词前端高亮 helper
+        "<mark>",               // 高亮标签
+        "loadUrl",              // R7-D URL 初始化
+        "syncUrl",              // R7-D URL 同步
+        "history.replaceState", // R7-D 铁则形态
+        "data-pg",              // 翻页按钮
+        "offset",               // 翻页窗参数
+    ] {
+        assert!(search.contains(marker), "search.js 缺 M109 标记 {marker:?}");
+    }
+    for name in ["static/js/memories.js", "static/js/transcripts.js"] {
+        let src = std::fs::read_to_string(name).unwrap_or_else(|e| panic!("{name} readable: {e}"));
+        for marker in ["loadUrl", "syncUrl", "history.replaceState"] {
+            assert!(src.contains(marker), "{name} 缺 R7-D 标记 {marker:?}");
+        }
+    }
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    assert!(css.contains("mark"), "app.css 缺 M109 高亮样式");
+}
