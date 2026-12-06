@@ -433,6 +433,31 @@ pre.lt-pre {
 }
 .text-body-3 { color: var(--ant-text-3); }
 
+/* ---------- 审核 MENU badge（M107/R7-C） ---------- */
+.lt-badge {
+  margin-left: auto; min-width: 18px; height: 18px; padding: 0 6px;
+  border-radius: 9px; background: var(--ant-error); color: #fff;
+  font-size: 11px; line-height: 18px; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.lt-menu a.active .lt-badge { background: #fff; color: var(--ant-error); }
+
+/* ---------- 矛盾双栏对比卡 + 键盘选中行（M107/R7-A） ---------- */
+.conflict-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 900px) { .conflict-compare { grid-template-columns: 1fr; } }
+.conflict-side {
+  border: 1px solid var(--ant-split); border-radius: var(--ant-radius);
+  background: var(--ant-bg-container); padding: 10px 12px; min-width: 0;
+}
+.conflict-side .side-h {
+  display: flex; gap: 8px; align-items: center;
+  font-weight: 600; margin-bottom: 8px;
+}
+.conflict-side .side-title { margin: 8px 0 4px; font-size: 13.5px; }
+.kvline { display: flex; gap: 8px; align-items: baseline; font-size: 13px; padding: 2px 0; }
+.kvline .k { flex: none; color: var(--ant-text-3); }
+tr.kbd-selected td { background: var(--ant-primary-bg); }
+
 /* ---------- 分页器（AntD 简易形态） ---------- */
 .lt-pager { display: flex; align-items: center; gap: 8px; margin-top: 12px; justify-content: flex-end; }
 

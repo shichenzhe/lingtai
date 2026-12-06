@@ -72,6 +72,7 @@ export function confirmAction({ title, body, danger = false, okText = t("common.
     dlg.querySelector("[data-cancel]").onclick = () => { dlg.returnValue = ""; dlg.close(); };
     dlg.addEventListener("close", onClose);
     dlg.showModal();
+    okBtn.focus(); // 确认键默认聚焦（AntD Modal 同款）——键盘 Enter 即确认
   });
 }
 
@@ -197,6 +198,30 @@ export function alertHost() {
   return (msg) => { el.querySelector("[data-text]").textContent = msg; el.style.display = "flex"; };
 }
 
+/* ---------- 审核 MENU badge（M107/R7-C） ---------- */
+/* 数据源 = /api/stats 现有键（memories.by_status.pending +
+   invalidation.conflict_open，零后端改动）；30s 轮询 + 页面可见门
+   （不可见跳 fetch——业界默认）；失败静默（badge 保持旧值不刷错）。 */
+async function refreshReviewBadge() {
+  if (document.visibilityState !== "visible") return;
+  try {
+    const s = await api("/api/stats");
+    const pending = s?.memories?.by_status?.pending ?? 0;
+    const conflict = s?.invalidation?.conflict_open ?? 0;
+    const n = pending + conflict;
+    const el = document.getElementById("nav-badge-review");
+    if (!el) return;
+    el.textContent = n > 99 ? "99+" : (n > 0 ? String(n) : "");
+    el.hidden = n <= 0;
+    el.title = t("common.badge.review.title", { pending, conflict });
+  } catch { /* 静默降级 */ }
+}
+
+function startReviewBadge() {
+  refreshReviewBadge();
+  setInterval(refreshReviewBadge, 30000);
+}
+
 /* ---------- Layout 注入（Sider + Header） ---------- */
 
 const MENU = [
@@ -240,7 +265,9 @@ export function init(opts = {}) {
       ? `<div class="lt-menu-group">${esc(m[1])}</div>`
       : `<a href="${m[0]}"${m[0] === active ? ' class="active"' : ""}>${
           m[1] ? `<svg viewBox="0 0 24 24" class="mi">${ICONS[m[1]] ?? ""}</svg>` : ""
-        }${esc(m[2])}</a>`).join("")
+        }${esc(m[2])}${m[0] === "/app/review"
+          ? '<span class="lt-badge" id="nav-badge-review" hidden></span>'
+          : ""}</a>`).join("")
   }</nav>`;
   const main = document.createElement("div");
   main.className = "lt-main";
@@ -276,6 +303,7 @@ export function init(opts = {}) {
     if (m === "auto") applyTheme("auto");
   });
   initI18n();
+  startReviewBadge();
 
   // 错误横幅助手
   const banner = (msg) => {

@@ -30,6 +30,7 @@
 | 数据面 | 不确定点预答：业界 merge API（Zep/CRM）均**内联两侧记录快照**避免前端 N+1——默认扩 `GET /api/conflicts` 响应带 left/right 记忆体（后端一处改）；前端逐条拉 `/api/memories/{id}` 为兜底形态 |
 | 键盘流 | j/k 或 ↑↓ 选行、`1`=留左 `2`=留右 `d`=驳回、Enter 确认、Esc 关闭——参照 Linear；页头常驻「本段剩余 N 条」进度 |
 | 验收 | 任一 open 冲突不展开即可见两侧内容摘要；展开即见全文对照；键盘可完成一次完整裁决不碰鼠标；剩余计数随裁决递减 |
+| **落地（b30/M107，2026-12-07）** | ✅ 后端：`GET /api/conflicts` 行附 additive 可空 `left_memory`/`right_memory` 内联快照（MemoryDto 投影；null = purged/缺行显式「已不在」；单侧矛盾右键 null；逐 id 点查避免前端 N+1——docs/api.md §1.5 双语随动）。前端 review.js：裁决行 expandable（caret + kind/id 摘要行内，按钮组移入展开区）+ 双栏对比卡（标题/正文全文/type/confidence/状态/时间并排）+ evidence 全文；键盘流 j/k/↑↓ 选行、1/2/d 预选（行内标记）、Enter 执行（confirmAction okBtn 默认聚焦——弹窗内 Enter 即确认）、o/Enter 展开、Esc 取消，短路三态（弹窗开着/输入元素聚焦/无 open 行）；页头「本段剩余 N 条」随裁决递减。实现坑记档：行 onclick + page-body 委托双绑定会双 toggle 抵消——改单点分发（委托内 qexp 按钮优先于行）。test-all rc=0（2036 过）+ accept-m3 ALL PASS |
 
 ### R7-B：指针族可导航 + 底账↔记忆双向互链
 
@@ -48,6 +49,7 @@
 | 业界参照与默认裁决 | GitHub PR 徽标 / Linear 未读计数 / Langfuse SSE 实时。默认：① Sider「审核」项常驻 count badge（open 冲突数 + pending 数，超 99 显示 `99+`）；② 30s 轮询 + `document.visibilityState` 不可见时暂停（业界默认形态）；③ SSE 记档不做（轮询已达标，SSE 属升级项非缺口） |
 | 数据面 | 不确定点预答：现无 count 端点（列表用 limit+1 探测，批 15b A4b 决定）——badge 计数默认扩 `GET /api/stats` 响应加 pending/conflict 计数键（stats 已是聚合端点，扩键不破 accept-m7 冻结断言：加键不删旧键），badge 数据源单一 |
 | 验收 | 造一条 pending 后 30s 内 Sider 出现 badge；切后台标签页无轮询请求；数字与 review 页实况一致 |
+| **落地（b30/M107，2026-12-07）** | ✅ **侦察反转：零后端改动**——stats 现响应已含 `memories.by_status.pending`（M101 invalidation 段同源）与 `invalidation.conflict_open` 两键，账本预答「扩 stats 键」不必要（accept-m7 冻结面零触碰）。common.js：「审核」MENU 项常驻 `lt-badge`（两键合计，>99 显示 `99+`，title 拆分两数；active 反白配色）；30s `setInterval` + `document.visibilityState` 可见门（不可见跳 fetch）；失败静默（badge 保持旧值不刷错）。SSE 沿预答不做（轮询达标，升级项非缺口） |
 
 ### R7-D：列表查询状态 URL 持久化
 
@@ -124,7 +126,7 @@
 
 | 批 | 主题 | 条目 | 说明 |
 |---|---|---|---|
-| b30（M107） | 审核闭环包 | R7-A + R7-C | 同属 review 工作流；后端面 = conflicts 响应扩快照 + stats 扩计数键 |
+| b30（M107） | 审核闭环包 | R7-A + R7-C | ✅ **已落地（2026-12-07）**——conflicts 行内联双侧快照（stats 键侦察反转：现响应已含，零后端 badge 改动）；双栏对比 + 键盘流 + badge 落码，test-all rc=0 + accept-m3 ALL PASS |
 | b31（M108） | 溯源互链包 | R7-B | 后端面 = memories `?source=` 过滤 |
 | b32（M109） | 检索体验包 | R7-D + R7-E | 多数纯前端；后端面 = search 过滤/翻页参数（若缺） |
 | b33（M110） | 图谱可视化 | R7-F | vendored cytoscape；后端面 = 邻居查询（若缺） |

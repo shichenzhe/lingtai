@@ -17,6 +17,11 @@ const state = {
   pending: seg(), conflicts: seg(), queue: seg(),
   // pending 段批量选择集（M101 C2——checkbox 批量批准/驳回）
   selected: new Set(),
+  // M107/R7-A 键盘流：qexp = 展开对比的 conflict id；kbd = 键盘选中
+  // open 行 id；pre = 预选动作 {cid, action, keep}（1/2/d 预选、Enter 执行）
+  qexp: null,
+  kbd: null,
+  pre: null,
 };
 
 const app = init({
@@ -134,6 +139,53 @@ const CQ_STATUS = {
   resolved: `<span class="lt-tag green">${t("rev.cq.resolved")}</span>`,
   dismissed: `<span class="lt-tag default">${t("rev.cq.dismissed")}</span>`,
 };
+// 预选动作标记（R7-A 键盘流 1/2/d——Enter 执行前行内可见）
+const PRESET_TAG = {
+  "confirm:left": `<span class="lt-tag gold">${t("rev.queue.preset.left")}</span>`,
+  "confirm:right": `<span class="lt-tag gold">${t("rev.queue.preset.right")}</span>`,
+  "dismiss:": `<span class="lt-tag default">${t("rev.queue.preset.dismiss")}</span>`,
+};
+
+// 双栏对比单侧卡（R7-A 裁决去盲盒核心）：m = left_memory/right_memory
+// 快照（MemoryDto 同形）；null = purged/缺行——显式「已不在」不隐藏
+// 证据链断裂。id 缺失（单侧矛盾右栏）显示「无对侧」。
+function sideCard(label, id, m) {
+  if (!id) return `<div class="conflict-side"><div class="side-h">${label}</div>
+    <div class="lt-empty" style="padding:12px">${t("rev.queue.noside")}</div></div>`;
+  const head = `<div class="side-h">${label} <code>${esc(id.slice(0, 12))}</code></div>`;
+  if (!m) return `<div class="conflict-side">${head}
+    <div class="lt-empty" style="padding:12px">${t("rev.queue.gone")}</div></div>`;
+  return `
+<div class="conflict-side">
+  ${head}
+  <div class="kvline"><span class="k">${t("rev.cmp.type")}</span><span>${TYPE_TAG[m.type] ?? esc(m.type)}</span>
+    <span class="k" style="margin-left:12px">${t("rev.cmp.status")}</span><span>${esc(m.status)}</span></div>
+  <div class="kvline"><span class="k">${t("rev.cmp.confidence")}</span><span>${esc(m.confidence ?? "—")}</span>
+    <span class="k" style="margin-left:12px">${t("rev.cmp.created")}</span><span class="text-body-3">${esc(fmtAt(m.created_at))}</span></div>
+  <div class="side-title strong">${esc(m.title?.trim() || t("rev.untitled"))}</div>
+  <pre class="lt-pre">${esc(m.body ?? "")}</pre>
+</div>`;
+}
+
+// 展开区：双栏对比 + evidence 全文 + 裁决按钮组（行内只留摘要——
+// 按钮移入展开区，误触面随展开动作收敛）
+function queueDetail(c) {
+  return `
+<div class="queue-detail">
+  <div class="conflict-compare">
+    ${sideCard(t("rev.cmp.left"), c.left_id, c.left_memory)}
+    ${sideCard(t("rev.cmp.right"), c.right_id, c.right_memory)}
+  </div>
+  <div class="kvline" style="margin-top:10px"><span class="k">${t("rev.cmp.evidence")}</span>
+    <span>${esc(c.evidence ?? "—")}</span></div>
+  ${c.status === "open" ? `
+  <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap">
+    <button class="lt-btn sm danger" data-res="confirm" data-keep="left" data-cid="${esc(c.id)}">${t("rev.btn.left")}</button>
+    <button class="lt-btn sm danger" data-res="confirm" data-keep="right" data-cid="${esc(c.id)}">${t("rev.btn.right")}</button>
+    <button class="lt-btn sm" data-res="dismiss" data-cid="${esc(c.id)}">${t("rev.btn.dismiss")}</button>
+  </div>` : ""}
+</div>`;
+}
 
 function queueCard(sg) {
   const rows = sg.rows;
@@ -142,13 +194,20 @@ function queueCard(sg) {
   return `
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("rev.queue.title")}</span>
-    <span class="extra lt-tag gold">${t("rev.queue.count", { open: esc(openN), total: esc(rows.length) })}</span></div>
+    <span class="extra lt-tag gold">${t("rev.queue.count", { open: esc(openN), total: esc(rows.length) })}</span>
+    <span class="extra text-body-3">${t("rev.queue.remain", { n: esc(openN) })}</span></div>
   <div class="lt-card-body p0">${rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>${t("rev.qh.kind")}</th><th>${t("rev.qh.lr")}</th><th>${t("rev.qh.status")}</th>
+      <thead><tr><th style="width:28px"></th><th>${t("rev.qh.kind")}</th><th>${t("rev.qh.lr")}</th><th>${t("rev.qh.status")}</th>
         <th>${t("rev.qh.evidence")}</th><th style="text-align:right">${t("rev.qh.op")}</th></tr></thead>
-      <tbody>${sorted.map((c) => `
-        <tr>
+      <tbody>${sorted.map((c) => {
+        const open = c.status === "open";
+        const expandedRow = state.qexp === c.id;
+        const preset = open && state.pre?.cid === c.id
+          ? PRESET_TAG[`${state.pre.action}:${state.pre.keep ?? ""}`] : "";
+        return `
+        <tr${open ? ` class="expandable${state.kbd === c.id ? " kbd-selected" : ""}" data-cid="${esc(c.id)}" title="${t("rev.queue.expand")}"` : ""}>
+          <td>${open ? `<span class="caret${expandedRow ? " open" : ""}">▶</span>` : ""}</td>
           <td>${KIND_TAG[c.kind] ?? esc(c.kind)}</td>
           <td><code>${esc(c.left_id.slice(0, 12))}</code>${
             c.right_id ? ` <span class="text-body-3">/</span> <code>${esc(c.right_id.slice(0, 12))}</code>` : ""}</td>
@@ -156,14 +215,15 @@ function queueCard(sg) {
             c.resolution ? `<div class="text-body-3" style="margin-top:2px">${esc(c.resolution)}</div>` : ""}</td>
           <td style="max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${esc(c.evidence ?? "")}">
             ${esc((c.evidence ?? "").slice(0, 46) || "—")}</td>
-          <td style="white-space:nowrap; text-align:right">${c.status === "open"
-            ? `<button class="lt-btn sm danger" data-res="confirm" data-keep="left" data-cid="${esc(c.id)}">${t("rev.btn.left")}</button>
-               <button class="lt-btn sm danger" data-res="confirm" data-keep="right" data-cid="${esc(c.id)}">${t("rev.btn.right")}</button>
-               <button class="lt-btn sm" data-res="dismiss" data-cid="${esc(c.id)}">${t("rev.btn.dismiss")}</button>`
+          <td style="white-space:nowrap; text-align:right">${preset}${open
+            ? `<button class="lt-btn sm" data-qexp="${esc(c.id)}" aria-label="${expandedRow ? t("rev.queue.collapse") : t("rev.queue.expand")}">${expandedRow ? "▴" : "▾"}</button>`
             : `<span class="text-body-3">—</span>`}</td>
-        </tr>`).join("")}
+        </tr>
+        ${expandedRow ? `<tr data-detail="${esc(c.id)}"><td colspan="6" class="detail-cell">${queueDetail(c)}</td></tr>` : ""}`;
+      }).join("")}
       </tbody></table></div>`
-    : `<div class="lt-empty">${t("rev.queue.empty")}</div>`}${rows.length || sg.page > 1 ? `
+    : `<div class="lt-empty">${t("rev.queue.empty")}</div>`}${rows.length
+    ? `<div class="text-body-3" style="padding:6px 16px; border-top:1px solid rgba(128,128,128,.15)">${t("rev.queue.kbd")}</div>` : ""}${rows.length || sg.page > 1 ? `
   <div style="display:flex; justify-content:flex-end; gap:8px; padding:8px 16px; border-top:1px solid rgba(128,128,128,.15)">
     <button class="lt-btn sm" data-seg="queue" data-dir="-1" ${sg.page <= 1 ? "disabled" : ""}>${t("rev.page.prev")}</button>
     <span class="text-body-3" style="align-self:center">${t("rev.page.info", { page: esc(sg.page) })}</span>
@@ -204,6 +264,9 @@ ${queueCard(state.queue)}
     else state.pending.rows.forEach((m) => state.selected.delete(m.id));
     render();
   };
+  // M107/R7-A：queue open 行展开/收起改走 page-body click 委托（行 onclick
+  // + 按钮委托双绑定会双 toggle 抵消——事件先过 tr 再冒泡 page-body 两处
+  // 都触发；统一单点分发见文件末尾委托段）
 }
 
 /* ---------- 操作 ---------- */
@@ -274,16 +337,17 @@ async function resolve(cid, action, keep, btn) {
     dismiss: { title: t("rev.rs.dismiss.title"), body: t("rev.rs.dismiss.body"), okText: t("rev.rs.dismiss.ok") },
   }[action];
   if (!(await confirmAction(conf))) return;
-  const restore = busy(btn);
+  const restore = btn ? busy(btn) : null; // 键盘流（R7-A）无按钮上下文
   await guard(async () => {
     await api(`/api/conflicts/${encodeURIComponent(cid)}/resolve`, {
       method: "POST",
       body: JSON.stringify(keep ? { action, keep } : { action }),
     });
     message(action === "confirm" ? t("rev.rs.done.confirm") : t("rev.rs.done.dismiss"));
+    state.pre = null; // 裁决落地清预选（行已转终态，标记不再有意义）
     await reload();
   });
-  restore();
+  restore?.();
 }
 
 $("page-body").addEventListener("click", (ev) => {
@@ -303,10 +367,73 @@ $("page-body").addEventListener("click", (ev) => {
   if (sb) { ev.stopPropagation(); setStatus(sb.dataset.id, sb.dataset.status); return; }
   const bb = ev.target.closest("[data-batch]");
   if (bb && !bb.disabled) { ev.stopPropagation(); batchSetStatus(bb.dataset.batch); return; }
+  // 展开/收起（R7-A）：▾ 按钮与 open 行点击同一动作——单点分发防双 toggle
+  //（qexp 按钮命中优先于行，否则按钮点击会再走一遍行分支）
+  const cid = ev.target.closest("[data-qexp]")?.dataset.qexp
+    ?? ev.target.closest("tr[data-cid]")?.dataset.cid;
+  if (cid) {
+    ev.stopPropagation();
+    state.qexp = state.qexp === cid ? null : cid;
+    render();
+    return;
+  }
   const rb = ev.target.closest("[data-res]");
   if (rb) {
     ev.stopPropagation();
     resolve(rb.dataset.cid, rb.dataset.res, rb.dataset.keep, rb);
+  }
+});
+
+/* ---------- 键盘流（R7-A，Linear 范式） ---------- */
+/* j/k/↓/↑ 选行；1/2/d 预选动作（Enter 执行）；Enter/o 展开；Esc 取消。
+   短路三态：confirmAction 弹窗开着（Esc 归弹窗）/ 输入元素聚焦（不劫持
+   打字）/ queue 无 open 行（无事可做）。 */
+const KEY_NEXT = new Set(["j", "ArrowDown"]);
+const KEY_PREV = new Set(["k", "ArrowUp"]);
+
+function openQueueRows() {
+  return state.queue.rows.filter((c) => c.status === "open");
+}
+
+function moveKbd(dir) {
+  const rows = openQueueRows();
+  if (!rows.length) return;
+  const idx = rows.findIndex((c) => c.id === state.kbd);
+  const ni = idx < 0 ? (dir > 0 ? 0 : rows.length - 1)
+    : Math.max(0, Math.min(rows.length - 1, idx + dir));
+  state.kbd = rows[ni].id;
+  render();
+  document.querySelector(`tr[data-cid="${CSS.escape(state.kbd)}"]`)
+    ?.scrollIntoView({ block: "nearest" });
+}
+
+document.addEventListener("keydown", (ev) => {
+  if (document.querySelector("dialog[open]")) return; // 弹窗自有键位
+  const ae = document.activeElement;
+  if (ae && (["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName) || ae.isContentEditable)) return;
+  const rows = openQueueRows();
+  if (!rows.length) return;
+  const hasKbd = rows.some((c) => c.id === state.kbd);
+  if (KEY_NEXT.has(ev.key)) { ev.preventDefault(); moveKbd(1); return; }
+  if (KEY_PREV.has(ev.key)) { ev.preventDefault(); moveKbd(-1); return; }
+  if (!hasKbd) return; // 1/2/d/Enter/o/Esc 均以选中行为前提
+  const pre = (action, keep) => { state.pre = { cid: state.kbd, action, keep }; render(); };
+  if (ev.key === "1") { pre("confirm", "left"); return; }
+  if (ev.key === "2") { pre("confirm", "right"); return; }
+  if (ev.key === "d" || ev.key === "D") { pre("dismiss", undefined); return; }
+  if (ev.key === "o" || ev.key === "O") {
+    state.qexp = state.qexp === state.kbd ? null : state.kbd;
+    render();
+    return;
+  }
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    if (state.pre?.cid === state.kbd) resolve(state.pre.cid, state.pre.action, state.pre.keep);
+    else { state.qexp = state.qexp === state.kbd ? null : state.kbd; render(); }
+    return;
+  }
+  if (ev.key === "Escape") {
+    if (state.pre || state.qexp) { state.pre = null; state.qexp = null; render(); }
   }
 });
 
