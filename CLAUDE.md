@@ -107,6 +107,16 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
   C2 dims 漂移启动 warn + 嵌入回填周期调度（`[search] backfill_secs` 缺省 300）；
   四段门禁全绿（test-all rc=0/clippy/fmt/accept-m3，错峰重跑解宿主 IO 饥饿），
   账本见 `.superpowers/sdd/2026-12-05-lingtai-b15-semantic-fixes/progress.md`。
+- **批 16（encode 产出质量评测臂，2026-12-06）已收官**：评审解法五挂账项
+  收口（spec `docs/specs/2026-12-06-lingtai-encode-quality-eval-design.md`，
+  三裁决 R-Q1 只 encode / R-Q2 金标=LLM 草标+人工终审 / R-Q3 双轨门禁）——
+  `lingtai eval --encode-quality` 评测臂（临时 serve + dream 调度调短 → 逐 case
+  播种 → warmup 收敛 → `lt:t:eval-q:` 前缀取产出 → LLM-judge 四态 → 三读数
+  gold_recall/precision/empty_case_pass）+ 19 条七类金标（`encode_gold.json`
+  include_str! 内嵌、分布测试锁、维护只走人工 PR）+ `--draft-gold` 建库模式；
+  首跑 0.889/0.667/3/3，读数不进 CI；观察项：sensitive 类零产出（明文凭据
+  transcript 整段丢弃连带非密钥事实——encode redact 粒度，留待后续批）。
+  四段门禁全绿，账本见 `.superpowers/sdd/2026-12-06-lingtai-encode-quality-eval/`。
 - 历史裁决考古：`.superpowers/sdd/` 账本与 git 历史（archive 脚本已删）。
 
 ### 设计原则

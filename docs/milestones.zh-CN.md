@@ -106,7 +106,7 @@
 | M96 | prospective memory（trigger_at/fired_at + REST ack/due + mem_ack） | merge 8feca11 |
 | M97 | 中英双语 i18n（Web UI + CLI 双语 + core 原语 + rust-i18n） | merge 78a1ba5 |
 
-## 二、DDD 重构（批 0-14，2026-12-02 → 2026-12-05）
+## 二、DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 
 权威 spec：[2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
 （裁定 D1-D5：平衡清洗注释/全面解冻契约/真冗余+参数化测试/业界粒度 crate 重划/方案甲逐域搬家）。
@@ -130,6 +130,9 @@
 | 批 13b | core 退役——12-crate 终态达成（门面迁 memory + shim 清退） | 73db354 |
 | 批 12b | store 大文件拆分（sqlite/ 17 + pg/ 16 双层化 + dual_tests 140 上提） | 6bb4798 |
 | 批 14 | 收尾清洗批（见下节收官叙事） | 本批 |
+| 批 15 | 语义正确性批——三裁决 R-B15-1/2/3：默认可见集仅 Active / 无鉴权自动批下限 0.5 / L2 team 泛化人审（另含批量审批、outbox、local 网关 60s） | fa560a6 |
+| 批 15b | 递延三项收口——A4b review 分页+提案标注+409 existing_proposal_id / B2 encode 行级 fail 水位（3 次封顶）/ C2 dims 漂移启动 warn + 嵌入回填周期调度 | c65dfa7 |
+| 批 16 | encode 产出质量评测臂——`lingtai eval --encode-quality`：金标对照 LLM-judge 四态判分 → 三读数（gold_recall/precision/empty_case_pass），19 条七类金标（R-Q2 人工 PR 维护）+ `--draft-gold` 建库模式，读数不进 CI（R-Q3）；首跑 0.889/0.667/3/3 | aa207ce |
 
 ### 批 14 收官叙事（2026-12-05）
 

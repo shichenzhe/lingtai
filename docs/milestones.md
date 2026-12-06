@@ -108,7 +108,7 @@
 | M96 | Prospective memory (trigger_at/fired_at + REST ack/due + mem_ack) | merge 8feca11 |
 | M97 | Bilingual i18n (Web UI + CLI dual-language + core primitives + rust-i18n) | merge 78a1ba5 |
 
-## 2. The DDD restructure (batches 0–15b, 2026-12-02 → 2026-12-06)
+## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 
 Authoritative spec: [2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
 (rulings D1–D5: balanced comment cleanup / full contract unfreezing / true-redundancy +
@@ -134,7 +134,8 @@ parameterized tests / industry-granularity crate re-partition / plan-A domain-by
 | b12b | Store large-file split (sqlite/ 17 + pg/ 16 two-layer + dual_tests 140 lifted) | 6bb4798 |
 | b14 | Closing cleanup batch (see the closeout narrative below) | this batch |
 | b15 | Semantic correctness batch — rulings R-B15-1/2/3: default-visible set Active-only / no-auth auto-review floor 0.5 / L2 team generalize human gate (+ batch approve, outbox, 60s local gateway) | fa560a6 |
-| b15b | Deferred trio closeout — A4b review pagination + proposal badges + 409 existing_proposal_id / B2 encode per-row fail watermark (3-strike cap) / C2 dims-drift startup warn + periodic embed backfill | this batch |
+| b15b | Deferred trio closeout — A4b review pagination + proposal badges + 409 existing_proposal_id / B2 encode per-row fail watermark (3-strike cap) / C2 dims-drift startup warn + periodic embed backfill | c65dfa7 |
+| b16 | Encode output-quality eval arm — `lingtai eval --encode-quality`: gold-corpus LLM-judge four-state scoring → three readings (gold_recall/precision/empty_case_pass), 19-case seven-kind gold (R-Q2 human-PR maintenance), `--draft-gold` drafting mode, readings never in CI (R-Q3); first reading 0.889/0.667/3/3 | aa207ce |
 
 ### Batch-14 closeout narrative (2026-12-05)
 
