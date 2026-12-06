@@ -100,6 +100,8 @@
 | 业界参照与默认裁决 | Linear/GitHub/Grafana command palette 是成熟管理面标配。默认：全局 Cmd+K（Windows Ctrl+K）浮层，来源 = 13 页静态路由模糊匹配 + `/api/search` 前 5 条记忆直达（300ms 防抖）；键盘 ↑↓ Enter Esc；纯前端 |
 | 验收 | 任意页面 Cmd+K 唤起；键入页面名可跳转；键入记忆关键词可选搜索结果直达详情；Esc 关闭不残留焦点问题 |
 
+> **落地行（M112，2026-12-07）**：纯前端零后端兑现。`command-palette.js` 零依赖——`<dialog>`+showModal 原生焦点托管承担「Esc 关闭不残留焦点」（关闭后浏览器还原调用处焦点，零自研陷阱代码）；common.js `init()` 尾部挂载 13 页自动覆盖，`MENU` 单源 export（与 Sider 共一份数据，过滤 group 行）；两级结果源 = 页面子串模糊匹配（标题/路径，即时）+ `/api/search?limit=5` 记忆直达（300ms 防抖、body 首行副行、seq 竞态门、失败静默降级）；↑↓ Enter Esc 键盘流；i18n 六键双语 + css AntD 语义变量暗色自适应 + static_ui m112 冒烟。test-all rc=0（2045 过）+ accept-m3 ALL PASS。
+
 ### R7-I：表格与呈现打磨包（五子条）
 
 | 子条 | 现状 | 业界默认裁决 | 验收 |
@@ -137,7 +139,7 @@
 | b32（M109） | 检索体验包 | R7-D + R7-E | ✅ **已落地（2026-12-07）**——三页 URL-as-state（replaceState 铁则形态，零后端）+ 搜索高亮/过滤组合/offset 翻页（后端 offset 融合后裁窗，REST-only wire 冻结），test-all rc=0 + accept-m3 ALL PASS |
 | b33（M110） | 图谱可视化 | R7-F | ✅ **已落地（2026-12-07）**——vendored cytoscape + 实体只读一跳邻域图（数据面预答兑现：relations 既有零后端改动，降级三态），test-all rc=0 + accept-m3 ALL PASS |
 | b34（M111） | 版本 diff | R7-G | ✅ **已落地（2026-12-07）**——versions 响应 additive snapshot 快照键（VersionRow 五元组扩位）+ 手写词级 LCS 行内展开 diff + 回滚弹窗 diff 摘要，test-all rc=0 + accept-m3 ALL PASS |
-| b35（M112） | 命令面板 | R7-H | 纯前端 |
+| b35（M112） | 命令面板 | R7-H | ✅ **已落地（2026-12-07）**——command-palette.js 零依赖（dialog 原生焦点托管 + MENU 单源 + 页面匹配/搜索直达 300ms 防抖 + 竞态门），纯前端零后端，test-all rc=0 + accept-m3 ALL PASS |
 | b36（M113） | 呈现打磨包 | R7-I + R7-J + R7-K | 后端面 = total/order/stats 序列/transcript 结构字段 |
 
 **编号占用**：批从 b30 起（b29 已收口）；M 从 M107 起（M105=b26 / M106=b27 已被 round6 占用）。
