@@ -187,3 +187,63 @@ fn parse_judge_strips_code_fence() {
     let fenced = "```json\n{\"gold_verdicts\":[{\"idx\":0,\"status\":\"covered\",\"by\":null}],\"produced_spurious\":[]}\n```";
     assert!(parse_judge(fenced, 1, 1).is_ok());
 }
+
+// ---- 报告渲染（spec §7-4） ----
+
+use crate::cli::commands::eval::encode_quality::{CaseRow, render_json_value, render_table};
+
+fn sample_rows() -> Vec<CaseRow> {
+    vec![
+        CaseRow { id: "eng-decision-pnpm".into(), gold: 1, produced: 1, covered: 1, partial: 0, missed: 0, spurious: 0, judge_error: false },
+        CaseRow { id: "chat-weekend-plan".into(), gold: 0, produced: 2, covered: 0, partial: 0, missed: 0, spurious: 2, judge_error: false },
+        CaseRow { id: "bad-judge".into(), gold: 3, produced: 2, covered: 0, partial: 0, missed: 0, spurious: 0, judge_error: true },
+    ]
+}
+
+fn sample_metrics() -> crate::cli::commands::eval::encode_quality::QualityMetrics {
+    crate::cli::commands::eval::encode_quality::QualityMetrics {
+        gold_recall: Some(1.0),
+        precision: Some(0.333),
+        empty_case_pass: Some((0, 1)),
+        judge_errors: 1,
+    }
+}
+
+#[test]
+fn render_table_has_metric_columns_and_err_rows() {
+    let t = render_table(&sample_rows(), &sample_metrics());
+    for col in ["CASE", "GOLD", "PROD", "COV", "PART", "MISS", "SPUR", "gold_recall", "precision", "empty_case_pass"] {
+        assert!(t.contains(col), "表缺列 {col}：\n{t}");
+    }
+    assert!(t.contains("eng-decision-pnpm"), "行 id 在场");
+    assert!(t.contains("ERR"), "judge_error 行渲染 ERR");
+}
+
+/// Option 读数缺席渲染 `-`（分母零 ≠ 0 分）。
+#[test]
+fn render_table_absent_metrics_render_dash() {
+    let m = crate::cli::commands::eval::encode_quality::QualityMetrics {
+        gold_recall: None, precision: None, empty_case_pass: None, judge_errors: 2,
+    };
+    let t = render_table(&[], &m);
+    assert!(t.contains('-'), "缺席读数渲染 -：\n{t}");
+    assert!(t.contains('2'), "judge_errors 计数在场");
+}
+
+#[test]
+fn render_json_structure() {
+    let v = render_json_value(&sample_rows(), &sample_metrics());
+    assert_eq!(v["metrics"]["gold_recall"], 1.0);
+    assert_eq!(v["metrics"]["judge_errors"], 1);
+    assert_eq!(v["metrics"]["empty_case_pass"]["pass"], 0);
+    assert_eq!(v["metrics"]["empty_case_pass"]["total"], 1);
+    let cases = v["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    assert_eq!(cases[2]["id"], "bad-judge");
+    assert_eq!(cases[2]["judge_error"], true);
+    // 缺席读数 → null（非 0）
+    let v2 = render_json_value(&[], &crate::cli::commands::eval::encode_quality::QualityMetrics {
+        gold_recall: None, precision: None, empty_case_pass: None, judge_errors: 0,
+    });
+    assert!(v2["metrics"]["gold_recall"].is_null());
+}

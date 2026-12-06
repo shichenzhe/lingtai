@@ -260,3 +260,88 @@ pub(crate) const JUDGE_SYSTEM_PROMPT: &str = "你是记忆提炼质量的评审�
 只输出一个 JSON 对象，不要输出任何其他文字：\n\
 {\"gold_verdicts\":[{\"idx\":0,\"status\":\"covered\",\"by\":0}],\
 \"produced_spurious\":[{\"idx\":1,\"reason\":\"一句话理由\"}]}";
+
+// ---- 报告渲染（spec §4.6 双形态：stdout 表格 + JSON） ----
+
+/// 报告行（逐 case 明细）。
+#[derive(Debug, Clone)]
+pub(crate) struct CaseRow {
+    pub(crate) id: String,
+    pub(crate) gold: usize,
+    pub(crate) produced: usize,
+    pub(crate) covered: usize,
+    pub(crate) partial: usize,
+    pub(crate) missed: usize,
+    pub(crate) spurious: usize,
+    pub(crate) judge_error: bool,
+}
+
+fn opt_metric(v: Option<f64>) -> String {
+    v.map(|x| format!("{:.3}", x)).unwrap_or_else(|| "-".into())
+}
+
+fn opt_pair(v: Option<(usize, usize)>) -> String {
+    v.map(|(p, t)| format!("{p}/{t}")).unwrap_or_else(|| "-".into())
+}
+
+/// 表格形态（eval report.rs 同款 `format_table` 惯例；judge_error 行
+/// 计数列渲染 ERR）。
+pub(crate) fn render_table(rows: &[CaseRow], m: &QualityMetrics) -> String {
+    let headers = [
+        "CASE", "GOLD", "PROD", "COV", "PART", "MISS", "SPUR", "JUDGE",
+    ];
+    let body: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            if r.judge_error {
+                vec![
+                    r.id.clone(),
+                    r.gold.to_string(),
+                    r.produced.to_string(),
+                    "ERR".into(),
+                    "ERR".into(),
+                    "ERR".into(),
+                    "ERR".into(),
+                    "ERR".into(),
+                ]
+            } else {
+                vec![
+                    r.id.clone(),
+                    r.gold.to_string(),
+                    r.produced.to_string(),
+                    r.covered.to_string(),
+                    r.partial.to_string(),
+                    r.missed.to_string(),
+                    r.spurious.to_string(),
+                    "ok".into(),
+                ]
+            }
+        })
+        .collect();
+    let mut out = crate::output::formatter::format_table(&headers, &body);
+    out.push_str(&format!(
+        "\ngold_recall={} precision={} empty_case_pass={} judge_errors={}\n",
+        opt_metric(m.gold_recall),
+        opt_metric(m.precision),
+        opt_pair(m.empty_case_pass),
+        m.judge_errors
+    ));
+    out
+}
+
+/// JSON 形态（`{"metrics": {...}, "cases": [...]}`；缺席读数 = null）。
+pub(crate) fn render_json_value(rows: &[CaseRow], m: &QualityMetrics) -> serde_json::Value {
+    serde_json::json!({
+        "metrics": {
+            "gold_recall": m.gold_recall,
+            "precision": m.precision,
+            "empty_case_pass": m.empty_case_pass.map(|(p, t)| serde_json::json!({"pass": p, "total": t})),
+            "judge_errors": m.judge_errors,
+        },
+        "cases": rows.iter().map(|r| serde_json::json!({
+            "id": r.id, "gold": r.gold, "produced": r.produced,
+            "covered": r.covered, "partial": r.partial, "missed": r.missed,
+            "spurious": r.spurious, "judge_error": r.judge_error,
+        })).collect::<Vec<_>>(),
+    })
+}
