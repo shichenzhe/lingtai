@@ -73,6 +73,8 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
 pub(crate) struct VisionCtx<'a> {
     pub cfg: &'a lingtai_llm::ChatCfg,
     pub cache_dir: Option<&'a Path>,
+    /// session 图像原料落盘目录（M102；缺省 `~/.lingtai/imgraw`）。
+    pub raw_dir: Option<&'a Path>,
 }
 
 /// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
@@ -104,6 +106,7 @@ pub fn execute(args: IngestArgs) -> Result<()> {
         vision.as_ref().map(|cfg| VisionCtx {
             cfg,
             cache_dir: None,
+            raw_dir: None,
         }),
     ))?;
     let red: Vec<String> = rep
@@ -213,32 +216,38 @@ pub(crate) async fn run_import_with(
             + std::time::Duration::from_secs(t.timestamp().max(0) as u64)
     });
 
-    // docs agent 的本地图片描述器——仅 docs agent、仅
-    // 配置 `llm.vision` 时在场（其他 agent / 未配置 → None，行为零漂移）；
-    // 配置无效（base_url 不可解析等）warn 后跳过不阻断。缓存缺省
-    // ~/.lingtai/imgcache（原图 sha256 键）。
-    let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> =
-        if ad.agent() == "docs" {
-            vision.and_then(|v| match lingtai_llm::ChatClient::new(v.cfg) {
-                Ok(c) => {
-                    let dir = v.cache_dir.map(Path::to_path_buf).unwrap_or_else(|| {
-                        dirs::home_dir()
-                            .map(|h| h.join(".lingtai").join("imgcache"))
-                            .unwrap_or_else(|| PathBuf::from(".lingtai/imgcache"))
-                    });
-                    Some((
-                        VisionChatClient(c),
-                        lingtai_ingest::vision::ImgDescCache::new(dir),
-                    ))
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
-                    None
-                }
-            })
-        } else {
-            None
-        };
+    // 本地图片描述器（docs 内嵌 md 图 M93 + session JSONL 占位行 M102
+    // 两面共用）——仅配置 `llm.vision` 时在场（未配置 → None，行为
+    // 零漂移）；配置无效（base_url 不可解析等）warn 后跳过不阻断。
+    // 描述缓存缺省 ~/.lingtai/imgcache（原图 sha256 键）；session 原料
+    // 缺省 ~/.lingtai/imgraw。
+    let imgraw_dir: PathBuf = vision
+        .as_ref()
+        .and_then(|v| v.raw_dir)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .map(|h| h.join(".lingtai").join("imgraw"))
+                .unwrap_or_else(|| PathBuf::from(".lingtai/imgraw"))
+        });
+    let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> = vision
+        .and_then(|v| match lingtai_llm::ChatClient::new(v.cfg) {
+            Ok(c) => {
+                let dir = v.cache_dir.map(Path::to_path_buf).unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .map(|h| h.join(".lingtai").join("imgcache"))
+                        .unwrap_or_else(|| PathBuf::from(".lingtai/imgcache"))
+                });
+                Some((
+                    VisionChatClient(c),
+                    lingtai_ingest::vision::ImgDescCache::new(dir),
+                ))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
+                None
+            }
+        });
 
     // 发现 + 解析 + 切段（文件级失败计 skipped 不阻断整轮）
     let mut files: Vec<SessionFile> = Vec::new();
@@ -253,8 +262,24 @@ pub(crate) async fn run_import_with(
     let mut all_segments: Vec<IngestSegment> = Vec::new();
     for f in &files {
         match ad.parse(f) {
-            Ok(raws) => {
+            Ok(mut raws) => {
                 st.files += 1;
+                // session JSONL 占位行回填（M102 R4-D2，非 docs agent：
+                // 原料经 RawSegment.images 回流）——与 docs 同位（脱敏
+                // 切段前），全链 fail-open
+                if ad.agent() != "docs" {
+                    if let Some((vc, cache)) = &docs_vision {
+                        let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
+                            &mut raws,
+                            &imgraw_dir,
+                            Some(vc),
+                            Some(cache),
+                        )
+                        .await;
+                        st.images_described += ok;
+                        st.images_failed += fail;
+                    }
+                }
                 for mut raw in raws {
                     // docs 消息先过图片描述（占位行替换，fail-open 计数），
                     // 再进时间过滤/脱敏/切段——描述文本与原文走同一条后续链
@@ -521,6 +546,7 @@ mod tests {
         vision: &MockServer,
     ) -> (ImportReport, String) {
         let cache = tempfile::tempdir().unwrap();
+        let raw = cache.path().join("raw");
         let vcfg = lingtai_llm::ChatCfg {
             base_url: vision.uri(),
             model: "test-vlm".to_string(),
@@ -537,6 +563,7 @@ mod tests {
             Some(VisionCtx {
                 cfg: &vcfg,
                 cache_dir: Some(cache.path()),
+                raw_dir: Some(&raw),
             }),
         )
         .await

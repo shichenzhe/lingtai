@@ -1,5 +1,8 @@
-//! serve_toml 生成面（形态表驱动 / EXTRA 逃生舱 / env 守卫 panic 语义）。
+//! serve_toml 生成面（形态表驱动 / EXTRA 注入矩阵 / env 壳 / 守卫 panic 语义）。
 use super::*;
+
+// inner 只被测试消费——不入 mod.rs 生产 use 列表（避免非测试构建 unused import）。
+use super::serve_infra::serve_toml_inner;
 
 /// serve_toml 形态表驱动（批 14 T5 表驱动化：旧双测断言并集逐行迁移）。
 /// 四形态：裸 sqlite / 带嵌入 / PG（--pg-dsn：storage 段切 postgres、
@@ -61,7 +64,15 @@ fn serve_toml_shapes_table_driven() {
         },
     ];
     for case in &cases {
-        let s = serve_toml(Path::new("/tmp/d"), case.port, case.embedding, case.pg_dsn);
+        // R-M102-18：走纯函数内核（extra=""）——裸调 env 壳会与下方
+        // env 壳用例的写窗并行重叠（libtest 同进程共享 env），假红先例。
+        let s = serve_toml_inner(
+            "",
+            Path::new("/tmp/d"),
+            case.port,
+            case.embedding,
+            case.pg_dsn,
+        );
         for p in case.present {
             assert!(s.contains(p), "{}：应含 {p:?}：{s}", case.label);
         }
@@ -71,41 +82,37 @@ fn serve_toml_shapes_table_driven() {
     }
 }
 
+/// EXTRA 注入矩阵（R-M102-18 根修自 escape_hatch：原用例在同一函数体
+/// 内多形态 set_var LINGTAI_EVAL_EXTRA_TOML，写窗与 table_driven 的裸
+/// env 读并行重叠即假红——qa.rs「纯函数注入不写 env」先例同款）。
+/// 矩阵全走 serve_toml_inner，env 路径由 serve_toml_env_appends_extra
+/// 独占守卫。
 #[test]
-fn serve_toml_extra_env_escape_hatch() {
+fn serve_toml_extra_injection_matrix() {
     use std::path::Path;
-    // env 卫生（M12 文档批）：守卫捕获进入时的值，Drop 兜底还原——
-    // 断言失败（panic 展开）同样不污染进程 env。本用例独占
-    // LINGTAI_EVAL_EXTRA_TOML（serve_toml 只读此键）——R2 教训：
-    // libtest 默认并行下同键双写是竞态，守卫 panic 语义用例
-    // （env_restore_guard_survives_panic）因此改用独立探针键，
-    // 后续新增用例对本键写与敏感读（读值参与断言）均不得
-    // ——要读先接管守卫或改用探针键
-    let _guard = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
-    unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
-    let s = serve_toml(Path::new("/tmp/d"), 2, None, None);
+    // search 段 → 原样追加
+    let s = serve_toml_inner(
+        "[search]\nrecency_weight = 0\n",
+        Path::new("/tmp/d"),
+        2,
+        None,
+        None,
+    );
     assert!(
         s.contains("[search]\nrecency_weight = 0"),
-        "env 段原样追加：{s}"
+        "extra 段原样追加：{s}"
     );
-    // 未设 → 不追加
-    unsafe { std::env::remove_var("LINGTAI_EVAL_EXTRA_TOML") };
-    let bare = serve_toml(Path::new("/tmp/d"), 3, None, None);
+    // 空串 → 不追加
+    let bare = serve_toml_inner("", Path::new("/tmp/d"), 3, None, None);
     assert_eq!(bare.matches("[search]").count(), 0);
     // 纯空白 → 不追加
-    unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "   ") };
-    let blank = serve_toml(Path::new("/tmp/d"), 4, None, None);
+    let blank = serve_toml_inner("   ", Path::new("/tmp/d"), 4, None, None);
     assert_eq!(blank.matches("[search]").count(), 0, "纯空白不追加");
     // GAP-9 二轮（M74 段）：EXTRA 含 [llm.embedding] 时参数段让位——
     // 文本拼接下重复表头是 TOML 非法（duplicate key），EXTRA 面携带
     // dims/query_prefix 等参数面没有的键，须由 EXTRA 全量接管。
-    unsafe {
-        std::env::set_var(
-            "LINGTAI_EVAL_EXTRA_TOML",
-            "[llm.embedding]\nbase_url = \"http://127.0.0.1:8002/v1\"\nmodel = \"q8b\"\ndims = 4096\nquery_prefix = \"Instruct: x\\nQuery: \"\n",
-        )
-    };
-    let extra_wins = serve_toml(
+    let extra_wins = serve_toml_inner(
+        "[llm.embedding]\nbase_url = \"http://127.0.0.1:8002/v1\"\nmodel = \"q8b\"\ndims = 4096\nquery_prefix = \"Instruct: x\\nQuery: \"\n",
         Path::new("/tmp/d"),
         5,
         Some(("http://127.0.0.1:9999/v1", "bge-m3")),
@@ -121,6 +128,22 @@ fn serve_toml_extra_env_escape_hatch() {
         "参数段（url 形态）让位"
     );
     assert!(extra_wins.contains("dims = 4096"), "EXTRA 段完整保留");
+}
+
+/// env 壳路径（唯一 env 写者 + 守卫）：LINGTAI_EVAL_EXTRA_TOML 真被
+/// serve_toml 读取并追加——矩阵用例全走 inner 不碰此键，无并行重叠面。
+#[test]
+fn serve_toml_env_appends_extra() {
+    use std::path::Path;
+    // env 卫生（M12 文档批）：守卫捕获进入时的值，Drop 兜底还原——
+    // 断言失败（panic 展开）同样不污染进程 env。
+    let _guard = EnvRestore::new("LINGTAI_EVAL_EXTRA_TOML");
+    unsafe { std::env::set_var("LINGTAI_EVAL_EXTRA_TOML", "[search]\nrecency_weight = 0\n") };
+    let s = serve_toml(Path::new("/tmp/d"), 2, None, None);
+    assert!(
+        s.contains("[search]\nrecency_weight = 0"),
+        "env 段原样追加：{s}"
+    );
 }
 
 /// 守卫的 panic 语义（M12）：用例中途断言炸掉（catch_unwind 模拟），

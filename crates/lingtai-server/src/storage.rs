@@ -322,6 +322,46 @@ fn pg_dump_available() -> bool {
 /// 不因改写慢而拖住。
 const QUERY_REWRITE_TIMEOUT_SECS: u64 = 10;
 
+/// 写入面原子化抽取装配（M102 R4-D1；`run()` 消费——query_rewriter
+/// 双重闸先例同构）：`extract_on_add` 开且 `[llm.chat]` 在场才注入
+/// [`lingtai_mcp::AddExtractor`]；chat 缺失/构造失败单次 warn（降级铁则
+/// 不报错不阻断）。缺省 false = None 零漂移。超时收紧 30s（写入面
+/// 交互容忍度低于 dream 离线面、高于检索改写面）。
+pub(crate) fn extractor_on_add(
+    cfg: &ServeConfig,
+) -> Option<std::sync::Arc<lingtai_mcp::AddExtractor>> {
+    const EXTRACT_TIMEOUT_SECS: u64 = 30;
+    if !cfg.governance.extract_on_add {
+        return None;
+    }
+    match &cfg.llm.chat {
+        Some(chat_cfg) => {
+            match ChatClient::new(chat_cfg).and_then(|c| c.with_timeout_secs(EXTRACT_TIMEOUT_SECS))
+            {
+                Ok(c) => {
+                    let ec = cfg.governance.extract_cfg();
+                    tracing::info!(
+                        min_chars = ec.min_chars,
+                        max_items = ec.max_items,
+                        "write-path atomic extraction enabled ([governance] extract_on_add)"
+                    );
+                    Some(Arc::new(lingtai_mcp::AddExtractor::new(c, ec)))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "写入面抽取关闭：llm.chat 配置无效");
+                    None
+                }
+            }
+        }
+        None => {
+            tracing::warn!(
+                "[governance] extract_on_add = true 但未配置 [llm.chat]；写入面抽取关闭（降级铁则）"
+            );
+            None
+        }
+    }
+}
+
 /// serve 侧 MCP/REST 缺省 scope（Task 2）：`personal:<[dream]
 /// default_user>`——`run()` 组装 `AppState` 时消费（直连 `/mcp` 的
 /// `MemServer.default_scope`；REST `/api/memories` 及 upsert-by-source 的

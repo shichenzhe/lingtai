@@ -208,6 +208,143 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// ---- session JSONL 占位行回填（M102 R4-D2：多模态三步走收官）----
+//
+// claude-code adapter 的 image part 落 `[图片 sha256=<64hex> mime=<m>
+// bytes=<n>]` 占位行（M70 冻结格式），原料字节经 RawSegment.images 旁路
+// 回流（adapter 零 IO 依赖不破）。本节：原料落 `<raw_dir>/<sha256>.bin`
+// 盘缓存 → 占位行扫替 →（缓存查）→ prep_image → describer → 占位行内
+// 追加描述 ` <desc>`（锚不变，docs 面 M93 产物同形态）。全链 fail-open。
+
+/// session 占位行扫描：`(start, end, sha256_hex)`。手写扫描（img_refs
+/// 同风格）；`sha256=?` 退化行（无指纹）不匹配——天然跳过。
+fn session_img_placeholders(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    let mut base = 0usize;
+    while let Some(i) = rest.find("[图片 sha256=") {
+        let start = base + i;
+        let after_prefix = &rest[i + "[图片 sha256=".len()..];
+        let Some(close) = after_prefix.find(']') else {
+            break;
+        };
+        let inner = &after_prefix[..close];
+        let end = start + "[图片 sha256=".len() + close + 1;
+        // hex 段 = ] 前首个空白前 token；64 位 hex 才认（？退化排除）
+        let hex = inner.split_whitespace().next().unwrap_or("");
+        if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            out.push((start, end, hex.to_string()));
+        }
+        rest = &text[end..];
+        base = end;
+    }
+    out
+}
+
+/// 原料落盘 `<raw_dir>/<sha256>.bin`（原子写 tmp+rename；已存在幂等跳过
+/// ——同图跨会话只写一次；写失败 false 降级为仅本轮内存可用，fail-open）。
+pub fn store_raw_image(raw_dir: &Path, sha256_hex: &str, data_b64: &str) -> bool {
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data_b64) else {
+        return false;
+    };
+    let final_p = raw_dir.join(format!("{sha256_hex}.bin"));
+    if final_p.exists() {
+        return true;
+    }
+    if std::fs::create_dir_all(raw_dir).is_err() {
+        return false;
+    }
+    let tmp_p = raw_dir.join(format!("{sha256_hex}.bin.tmp"));
+    std::fs::write(&tmp_p, &bytes).is_ok() && std::fs::rename(&tmp_p, &final_p).is_ok()
+}
+
+/// session 占位行回填主入口（serve ingest_sched 与 CLI session ingest
+/// 双点同构消费）：`segments` 原位改写。原料来源优先级：本批
+/// `RawSegment.images`（内存）→ `<raw_dir>/<sha256>.bin`（跨轮盘缓存）。
+/// describer = None 只落盘不描述（描述可后补——增益件分离）。返回
+/// (耗时, ok, fail)——describe_md_images 同返回形态。
+pub async fn backfill_session_images(
+    segments: &mut [crate::adapter::RawSegment],
+    raw_dir: &Path,
+    describer: Option<&dyn ImageDescriber>,
+    cache: Option<&ImgDescCache>,
+) -> (std::time::Duration, usize, usize) {
+    let t0 = std::time::Instant::now();
+    // 1) 原料落盘（与描述解耦——describer None 也可落）
+    let mut mem: std::collections::HashMap<String, String> = Default::default();
+    for seg in segments.iter() {
+        for img in &seg.images {
+            if store_raw_image(raw_dir, &img.sha256_hex, &img.data_b64) {
+                mem.insert(img.sha256_hex.clone(), img.data_b64.clone());
+            }
+        }
+    }
+    let Some(describer) = describer else {
+        return (t0.elapsed(), 0, 0);
+    };
+    // 2) 逐消息扫占位行 → 描述 → 原位追加
+    let mut ok = 0;
+    let mut fail = 0;
+    for seg in segments.iter_mut() {
+        for (_, text, _) in seg.messages.iter_mut() {
+            let refs = session_img_placeholders(text);
+            if refs.is_empty() {
+                continue;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut cursor = 0usize;
+            for (start, end, hex) in refs {
+                out.push_str(&text[cursor..start]);
+                cursor = end;
+                let attempt = async {
+                    if let Some(desc) = cache.and_then(|c| c.get(&hex)) {
+                        return Ok::<_, anyhow::Error>(desc);
+                    }
+                    // 字节：内存原料 → 盘缓存
+                    let bytes = if let Some(b64) = mem.get(&hex) {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| anyhow::anyhow!("decode mem b64: {e}"))?
+                    } else {
+                        let p = raw_dir.join(format!("{hex}.bin"));
+                        tokio::task::spawn_blocking(move || std::fs::read(&p))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("read join: {e}"))?
+                            .map_err(|e| anyhow::anyhow!("read raw: {e}"))?
+                    };
+                    let (b64, mime) = tokio::task::spawn_blocking(move || prep_image(&bytes))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("prep join: {e}"))??;
+                    let desc = describer.describe(&b64, &mime).await?;
+                    if let Some(c) = cache {
+                        c.put(&hex, &desc);
+                    }
+                    Ok(desc)
+                };
+                match attempt.await {
+                    Ok(desc) => {
+                        let desc = desc.replace('\n', " ");
+                        out.push_str(&text[start..end]);
+                        out.push(' ');
+                        out.push_str(&desc);
+                        ok += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!(sha256 = %hex, error = %e,
+                            "vision: session 图片描述失败保留原占位行");
+                        out.push_str(&text[start..end]);
+                        fail += 1;
+                    }
+                }
+            }
+            out.push_str(&text[cursor..]);
+            *text = out;
+        }
+    }
+    (t0.elapsed(), ok, fail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +502,142 @@ mod tests {
             d.hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "超限图不得达 describer"
+        );
+    }
+
+    // ---- session JSONL 占位行回填（M102 R4-D2）----
+
+    use crate::adapter::{RawImage, RawSegment, Role};
+
+    fn seg_with(messages: Vec<(&str, &str)>, images: Vec<RawImage>) -> RawSegment {
+        RawSegment {
+            session_key: "s".into(),
+            project: "p".into(),
+            messages: messages
+                .into_iter()
+                .map(|(role, text)| {
+                    (
+                        if role == "user" {
+                            Role::User
+                        } else {
+                            Role::Assistant
+                        },
+                        text.to_string(),
+                        "2026-12-06T00:00:00Z".to_string(),
+                    )
+                })
+                .collect(),
+            images,
+        }
+    }
+
+    fn png_img(png: &[u8]) -> RawImage {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let fp = Sha256::digest(png);
+        RawImage {
+            sha256_hex: format!("{fp:x}"),
+            mime: "image/png".into(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(png),
+        }
+    }
+
+    fn placeholder_for(img: &RawImage) -> String {
+        format!("[图片 sha256={} mime=image/png bytes=70]", img.sha256_hex)
+    }
+
+    /// 主臂：内存原料 → 落盘 + 描述行内追加；占位锚不变；
+    /// describer 恰调一次；缓存二轮命中零调用。
+    #[tokio::test]
+    async fn backfill_session_describes_and_appends() {
+        let png = png_bytes(4, 4);
+        let img = png_img(&png);
+        let ph = placeholder_for(&img);
+        let raw_dir = tempdir();
+        let cache_dir = tempdir();
+        let cache = ImgDescCache::new(&cache_dir);
+        let d = CountingDescriber {
+            hits: Default::default(),
+        };
+        let mut segs = vec![seg_with(
+            vec![("user", &format!("看这张图\n{ph}")), ("assistant", "收到")],
+            vec![img.clone()],
+        )];
+        let (dt, ok, fail) =
+            backfill_session_images(&mut segs, &raw_dir, Some(&d), Some(&cache)).await;
+        assert_eq!((ok, fail), (1, 0), "恰一回填（assistant 无图不计）");
+        assert!(dt.as_millis() < 10_000);
+        let text = &segs[0].messages[0].1;
+        assert!(
+            text.contains(&format!("{ph} 一张测试图")),
+            "描述行内追加锚不变：{text}"
+        );
+        assert_eq!(
+            d.hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "describer 恰调一次"
+        );
+        // 原料已落盘
+        assert!(raw_dir.join(format!("{}.bin", img.sha256_hex)).exists());
+        // 二轮：缓存命中零 describer 调用、盘上原料可回填（内存空）
+        let mut segs2 = vec![seg_with(vec![("user", &ph)], vec![])];
+        let (_t, ok2, fail2) =
+            backfill_session_images(&mut segs2, &raw_dir, Some(&d), Some(&cache)).await;
+        assert_eq!((ok2, fail2), (1, 0), "盘缓存路径回填");
+        assert_eq!(
+            d.hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "缓存命中零新增调用"
+        );
+        assert!(segs2[0].messages[0].1.contains("一张测试图"));
+    }
+
+    /// fail-open：内存/盘均无字节（placeholder 指纹无对应原料）→
+    /// 占位行原样保留 + fail 计数，不 panic。
+    #[tokio::test]
+    async fn backfill_session_missing_bytes_fail_open() {
+        let raw_dir = tempdir();
+        let d = CountingDescriber {
+            hits: Default::default(),
+        };
+        let ghost = "a".repeat(64);
+        let ph = format!("[图片 sha256={ghost} mime=image/png bytes=70]");
+        let mut segs = vec![seg_with(vec![("user", &ph)], vec![])];
+        let (_t, ok, fail) = backfill_session_images(&mut segs, &raw_dir, Some(&d), None).await;
+        assert_eq!((ok, fail), (0, 1));
+        assert_eq!(segs[0].messages[0].1, ph, "原行保留");
+    }
+
+    /// describer = None：只落盘零描述（占位行不动）。
+    #[tokio::test]
+    async fn backfill_session_none_describer_stores_only() {
+        let png = png_bytes(4, 4);
+        let img = png_img(&png);
+        let ph = placeholder_for(&img);
+        let raw_dir = tempdir();
+        let mut segs = vec![seg_with(vec![("user", &ph)], vec![img.clone()])];
+        let (_t, ok, fail) = backfill_session_images(&mut segs, &raw_dir, None, None).await;
+        assert_eq!((ok, fail), (0, 0));
+        assert_eq!(segs[0].messages[0].1, ph, "零描述原样");
+        assert!(
+            raw_dir.join(format!("{}.bin", img.sha256_hex)).exists(),
+            "落盘照做"
+        );
+    }
+
+    /// 扫描器边界：`sha256=?` 退化行不匹配；非 64 hex 不认；
+    /// 未闭合 `[` 安全终止。
+    #[test]
+    fn session_placeholder_scanner_edges() {
+        let t = "前文\n[图片 sha256=? mime=image/png]\n[图片 sha256=xyz]\n[图片 sha256=未闭合";
+        assert!(session_img_placeholders(t).is_empty(), "{t}");
+        let good =
+            "[图片 sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef mime=m]";
+        let refs = session_img_placeholders(&format!("a{good}b"));
+        assert_eq!(refs.len(), 1);
+        assert_eq!(
+            refs[0].2,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
     }
 }

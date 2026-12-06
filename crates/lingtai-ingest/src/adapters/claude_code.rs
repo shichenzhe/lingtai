@@ -52,6 +52,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .unwrap_or_else(|| "session".to_string());
         let raw = std::fs::read_to_string(&file.path)?;
         let mut messages = Vec::new();
+        let mut images = Vec::new();
         for line in raw.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -70,12 +71,16 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 continue; // 缺 timestamp：时间保真链断，跳过不猜
             };
             // 引用直传（快审 Minor-3）：免整行 content Value 克隆——图片重的
-            // 会话里 base64 串可达 MB 级，克隆按行翻倍纯浪费。
+            // 会话里 base64 串可达 MB 级，克隆按行翻倍纯浪费。images 旁路
+            // 收集（M102 R4-D2：解码字节随 RawSegment 回流编排层——占位行
+            // 文本形态 M70 冻结不变）。
+            let mut line_images = Vec::new();
             let text = v
                 .get("message")
                 .and_then(|m| m.get("content"))
-                .map(extract_text)
+                .map(|c| extract_parts(c, &mut line_images))
                 .unwrap_or_default();
+            images.extend(line_images);
             if text.trim().is_empty() {
                 continue;
             }
@@ -85,18 +90,23 @@ impl AgentAdapter for ClaudeCodeAdapter {
             session_key,
             project,
             messages,
+            images,
         }])
     }
 }
 
 /// `message.content` → 纯文本：string 直取；parts 数组按 part 形态取
-/// [`part_line`]（多 part 换行拼接）。
-fn extract_text(content: &serde_json::Value) -> String {
+/// [`part_line`]（多 part 换行拼接）；image part 解码成功时原料 push 进
+/// `images`（字节旁路——文本只落占位行）。
+fn extract_parts(
+    content: &serde_json::Value,
+    images: &mut Vec<crate::adapter::RawImage>,
+) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(parts) => parts
             .iter()
-            .filter_map(part_line)
+            .filter_map(|p| part_line(p, images))
             .collect::<Vec<String>>()
             .join("\n"),
         _ => String::new(),
@@ -107,13 +117,19 @@ fn extract_text(content: &serde_json::Value) -> String {
 /// （指纹 = 解码后字节的 sha256）；`tool_result` 的 content 为 parts 数组时
 /// 只扫其内 image（text 剥离）；其余（thinking/tool_use/mcp_*）
 /// 剥离。
-fn part_line(p: &serde_json::Value) -> Option<String> {
+fn part_line(p: &serde_json::Value, images: &mut Vec<crate::adapter::RawImage>) -> Option<String> {
     match p.get("type").and_then(serde_json::Value::as_str)? {
         "text" => p
             .get("text")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
-        "image" => Some(image_ref_line(p)),
+        "image" => {
+            let (line, img) = image_ref_line(p);
+            if let Some(img) = img {
+                images.push(img);
+            }
+            Some(line)
+        }
         "tool_result" => {
             let lines: Vec<String> = p
                 .get("content")
@@ -124,7 +140,13 @@ fn part_line(p: &serde_json::Value) -> Option<String> {
                         .filter(|ip| {
                             ip.get("type").and_then(serde_json::Value::as_str) == Some("image")
                         })
-                        .map(image_ref_line)
+                        .map(|ip| {
+                            let (line, img) = image_ref_line(ip);
+                            if let Some(img) = img {
+                                images.push(img);
+                            }
+                            line
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -138,11 +160,12 @@ fn part_line(p: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// image part → 引用占位行：`[图片 sha256=<64hex> mime=<m>
+/// image part → (引用占位行, 图像原料)：`[图片 sha256=<64hex> mime=<m>
 /// bytes=<n>]`。指纹对 base64 **解码后字节**算（内容指纹语义，跨源可比）；
 /// 解码失败或 source 非 base64 形态 → `sha256=?` 退化（记存在不记指纹，
-/// bytes 同省略）。检索面不解码图片本体（占位行即普通文本）。
-fn image_ref_line(p: &serde_json::Value) -> String {
+/// bytes 同省略；原料 None 不回流）。检索面不解码图片本体（占位行即
+/// 普通文本）；原料经 RawSegment.images 回流编排层做 VLM 回填（M102）。
+fn image_ref_line(p: &serde_json::Value) -> (String, Option<crate::adapter::RawImage>) {
     use base64::Engine;
     use sha2::{Digest, Sha256};
     let src = p.get("source");
@@ -156,25 +179,33 @@ fn image_ref_line(p: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_str)
         == Some("base64");
     if !is_b64 {
-        return format!("[图片 sha256=? mime={}]", mime());
+        return (format!("[图片 sha256=? mime={}]", mime()), None);
     }
     let Some(data) = src
         .and_then(|s| s.get("data"))
         .and_then(serde_json::Value::as_str)
     else {
-        return format!("[图片 sha256=? mime={}]", mime());
+        return (format!("[图片 sha256=? mime={}]", mime()), None);
     };
     match base64::engine::general_purpose::STANDARD.decode(data) {
         Ok(bytes) => {
             let fp = Sha256::digest(&bytes);
-            format!(
-                "[图片 sha256={:x} mime={} bytes={}]",
-                fp,
-                mime(),
-                bytes.len()
+            let img = crate::adapter::RawImage {
+                sha256_hex: format!("{fp:x}"),
+                mime: mime().to_string(),
+                data_b64: data.to_string(),
+            };
+            (
+                format!(
+                    "[图片 sha256={:x} mime={} bytes={}]",
+                    fp,
+                    mime(),
+                    bytes.len()
+                ),
+                Some(img),
             )
         }
-        Err(_) => format!("[图片 sha256=? mime={}]", mime()),
+        Err(_) => (format!("[图片 sha256=? mime={}]", mime()), None),
     }
 }
 
@@ -327,6 +358,47 @@ not-json-at-all
             segs[0].messages[2].1, "[图片 sha256=? mime=image/png]",
             "base64 形态但 data 缺失 → 同退化（不得产空输入摘要指纹）"
         );
+    }
+
+    /// images 旁路（M102 R4-D2）：解码成功的 image part 原料随 RawSegment
+    /// 回流（指纹 = 解码后字节 sha256）；退化行（坏 base64 / 非 b64 形态 /
+    /// data 缺失）不产原料；纯文本会话恒空 vec。
+    #[test]
+    fn image_parts_carry_raw_images_sideband() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj-sb");
+        std::fs::create_dir_all(&proj).unwrap();
+        let p = proj.join("sess-sb.jsonl");
+        std::fs::write(
+            &p,
+            format!(
+                r#"{{"type":"user","timestamp":"2026-12-06T01:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"图一"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}}}]}}}}
+{{"type":"user","timestamp":"2026-12-06T01:01:00.000Z","message":{{"role":"user","content":[{{"type":"tool_result","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}}}]}}]}}}}
+{{"type":"user","timestamp":"2026-12-06T01:02:00.000Z","message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"!!!"}}}}]}}}}
+{{"type":"user","timestamp":"2026-12-06T01:03:00.000Z","message":{{"role":"user","content":"纯文本行"}}}}"#
+            ),
+        )
+        .unwrap();
+        let ad: Arc<dyn AgentAdapter> = Arc::new(ClaudeCodeAdapter);
+        let files = ad.list_sessions(dir.path(), None).unwrap();
+        let segs = ad.parse(&files[0]).unwrap();
+        assert_eq!(segs[0].images.len(), 2, "两处解码成功各回流一次");
+        for img in &segs[0].images {
+            assert_eq!(img.sha256_hex, PNG_SHA);
+            assert_eq!(img.mime, "image/png");
+            assert_eq!(img.data_b64, PNG_B64, "原料原样（标准 base64）");
+        }
+        // 纯文本对照：无图会话恒空
+        let p2 = proj.join("sess-notext.jsonl");
+        std::fs::write(
+            &p2,
+            r#"{"type":"user","timestamp":"2026-12-06T02:00:00.000Z","message":{"role":"user","content":"无图"}}"#,
+        )
+        .unwrap();
+        let files2 = ad.list_sessions(dir.path(), None).unwrap();
+        let f2 = files2.iter().find(|f| f.path == p2).unwrap();
+        let segs2 = ad.parse(f2).unwrap();
+        assert!(segs2[0].images.is_empty(), "纯文本会话零原料");
     }
 
     #[test]

@@ -40,6 +40,20 @@ pub(super) fn serve_toml(
     embedding: Option<(&str, &str)>,
     pg_dsn: Option<&str>,
 ) -> String {
+    let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
+    serve_toml_inner(&extra, data_dir, port, embedding, pg_dsn)
+}
+
+/// 纯函数内核（extra 显式入参）——测试矩阵零 env 依赖（R-M102-18：
+/// table_driven 裸读进程 env 与 escape_hatch 写窗并行重叠即假红；
+/// qa.rs「纯函数注入不写 env」先例同款根修）。
+pub(super) fn serve_toml_inner(
+    extra: &str,
+    data_dir: &std::path::Path,
+    port: u16,
+    embedding: Option<(&str, &str)>,
+    pg_dsn: Option<&str>,
+) -> String {
     let storage = match pg_dsn {
         None => format!(
             "[storage]\nbackend = \"sqlite\"\ndata_dir = {}\n",
@@ -59,7 +73,6 @@ pub(super) fn serve_toml(
     // EXTRA 里的 [llm.embedding] 段全量接管时参数段让位（GAP-9 二轮修）：
     // 文本拼接下重复表头是 TOML 非法（duplicate key），而 EXTRA 面可携带
     // dims/query_prefix 等参数面没有的键——两源并给时以 EXTRA 为准。
-    let extra = std::env::var("LINGTAI_EVAL_EXTRA_TOML").unwrap_or_default();
     let extra_owns_embedding = extra.contains("[llm.embedding]");
     if let Some((url, model)) = embedding {
         if !extra_owns_embedding {

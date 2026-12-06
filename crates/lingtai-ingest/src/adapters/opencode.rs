@@ -143,6 +143,7 @@ impl AgentAdapter for OpencodeAdapter {
                     session_key: sid,
                     project,
                     messages,
+                    images: Vec::new(),
                 });
             }
         }

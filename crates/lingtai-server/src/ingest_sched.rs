@@ -28,7 +28,7 @@
 //! `ingest docs` 无增量语义不做清理，仅 serve 调度面。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,13 +60,18 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
     }
 }
 
-/// serve 侧 docs 图片描述注入（[`spawn_with_roots`] 参数形态）。
-/// `cfg` = `[llm.vision]`（`ChatCfg`）；`cache_dir` = 描述缓存目录
-/// （生产 = `<data_dir>/imgcache`，原图 sha256 键；测试注入
-/// tempdir 防真实家目录串扰）。None = 未配置 = 直通零漂移。
+/// serve 侧图片描述注入（[`spawn_with_roots`] 参数形态——docs 内嵌 md
+/// 图（M93）与 session JSONL 占位行（M102）两面共用）。`cfg` =
+/// `[llm.vision]`（`ChatCfg`）；`cache_dir` = 描述缓存目录（生产 =
+/// `<data_dir>/imgcache`，原图 sha256 键）；`raw_dir` = session 图像
+/// 原料落盘目录（M102，生产 = `<data_dir>/imgraw`）。测试注入
+/// tempdir 防真实家目录串扰。None = 未配置 = 两面直通零漂移。
 pub struct DocsVisionCfg {
     pub cfg: lingtai_llm::ChatCfg,
     pub cache_dir: PathBuf,
+    /// session 图像原料缓存（M102 R4-D2；`[llm.vision]` 同键同控——
+    /// 落盘与描述解耦：描述可后补，原料先存）。
+    pub raw_dir: PathBuf,
 }
 
 /// 启动增量采集循环（run() 挂点；返回句柄便于测试 abort）。`agents` 空 =
@@ -75,11 +80,13 @@ pub struct DocsVisionCfg {
 pub fn spawn_ingest_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     // [ingest.roots] 配置通道——键存在即完全取代该 agent 的
     // default_roots（空数组 = 显式不扫）；缺键 = 默认根原行为（零漂移）。
-    // [llm.vision] → docs 图片描述注入（缺省 None = 图片
-    // 行原样保留，零漂移）；缓存挂 <data_dir>/imgcache。
+    // [llm.vision] → 图片描述注入两面共用（docs 内嵌 md 图 M93 +
+    // session JSONL 占位行 M102；缺省 None = 占位/引用行原样保留，
+    // 零漂移）；描述缓存挂 <data_dir>/imgcache，原料挂 <data_dir>/imgraw。
     let vision = cfg.llm.vision.as_ref().map(|vc| DocsVisionCfg {
         cfg: vc.clone(),
         cache_dir: std::path::Path::new(&cfg.storage.data_dir).join("imgcache"),
+        raw_dir: std::path::Path::new(&cfg.storage.data_dir).join("imgraw"),
     });
     spawn_with_roots(
         state,
@@ -97,6 +104,8 @@ struct IngestLoop {
     roots: Arc<HashMap<String, Vec<PathBuf>>>,
     quiet: Duration,
     docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)>,
+    /// session 图像原料落盘目录（M102；`<data_dir>/imgraw`——DocsVisionCfg.raw_dir 透传）。
+    imgraw_dir: PathBuf,
 }
 
 /// [`spawn_ingest_scheduler`] 的 root 注入形态（集成测试面：tests/ 在
@@ -120,16 +129,20 @@ pub fn spawn_with_roots(
     let agents = cfg.agents.clone();
     let roots = Arc::new(roots);
     let state = Arc::new(state);
-    // docs 图片描述器——进程内建一次；配置无效
-    // （base_url 不可解析等）warn + None 跳过，不阻断调度（降级铁则
-    // 同 LlmCfg 段缺失）。仅 docs agent 消费（tick 内门控）。
+    // 图片描述器（docs md 内嵌图 + session 占位行两面共用）——进程内
+    // 建一次；配置无效（base_url 不可解析等）warn + None 跳过，不阻断
+    // 调度（降级铁则同 LlmCfg 段缺失）。tick 内 per-agent 门控。
+    let imgraw_dir = vision
+        .as_ref()
+        .map(|v| v.raw_dir.clone())
+        .unwrap_or_else(|| PathBuf::from("/nonexistent-lt-imgraw"));
     let docs_vision = vision.and_then(|v| match lingtai_llm::ChatClient::new(&v.cfg) {
         Ok(c) => Some((
             VisionChatClient(c),
             lingtai_ingest::vision::ImgDescCache::new(v.cache_dir),
         )),
         Err(e) => {
-            tracing::warn!(error = %e, "llm.vision 配置无效，docs 图片识别跳过");
+            tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
             None
         }
     });
@@ -149,6 +162,7 @@ pub fn spawn_with_roots(
                 roots,
                 quiet,
                 docs_vision,
+                imgraw_dir,
             })
         },
         |st: &mut IngestLoop, _first: bool| {
@@ -158,6 +172,7 @@ pub fn spawn_with_roots(
                 &st.roots,
                 st.quiet,
                 &st.docs_vision,
+                &st.imgraw_dir,
             ))
         },
     )
@@ -173,7 +188,15 @@ pub async fn tick_once(
     roots: &HashMap<String, Vec<PathBuf>>,
     quiet: Duration,
 ) -> anyhow::Result<()> {
-    tick(state, agents, roots, quiet, &None).await
+    tick(
+        state,
+        agents,
+        roots,
+        quiet,
+        &None,
+        std::path::Path::new("/nonexistent-lt-imgraw"),
+    )
+    .await
 }
 
 /// 单轮扫描：逐 agent 发现 → 水位/静默判定 → 解析（docs agent 先过
@@ -185,6 +208,7 @@ async fn tick(
     roots: &HashMap<String, Vec<PathBuf>>,
     quiet: Duration,
     docs_vision: &Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)>,
+    imgraw_dir: &Path,
 ) -> anyhow::Result<()> {
     let lt = &state.lt;
     let machine = machine_name();
@@ -274,9 +298,11 @@ async fn tick(
                         continue;
                     }
                 };
-                // 仅 docs agent 做内嵌图片描述（其他 agent
-                // 的 `![]()` 文本原样直通，零漂移）；parse 后、脱敏切段
-                // 前——描述文本与原文走同一条后续链。全链 fail-open
+                // docs 内嵌 md 图片描述（M93；其他 agent 的 `![]()` 文本
+                // 原样直通）——parse 后、脱敏切段前，描述文本与原文走
+                // 同一条后续链。session JSONL 占位行回填（M102 R4-D2，
+                // claude-code 等：原料经 RawSegment.images 回流）——
+                // 脱敏前的同位（截图敏感信息可被脱敏）。全链 fail-open
                 // （vision 模块内）：失败保留原行不阻断摄取。
                 if ad.agent() == "docs" {
                     if let Some((vc, cache)) = docs_vision {
@@ -292,6 +318,17 @@ async fn tick(
                                 *text = t2;
                             }
                         }
+                    }
+                } else if let Some((vc, cache)) = docs_vision {
+                    let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
+                        &mut raws,
+                        imgraw_dir,
+                        Some(vc),
+                        Some(cache),
+                    )
+                    .await;
+                    if ok + fail > 0 {
+                        tracing::info!(agent = %ad.agent(), ok, fail, "ingest: session 图片回填完成");
                     }
                 }
                 let mut redactor = Redactor::new();

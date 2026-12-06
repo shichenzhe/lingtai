@@ -42,6 +42,22 @@ pub struct RawSegment {
     pub session_key: String,
     pub project: String,
     pub messages: Vec<(Role, String, String)>,
+    /// 内嵌图像字节旁路（M102 R4-D2）：adapter 解码过的 image part 原料
+    /// （内容指纹 + base64 原样），供编排层落 `<data_dir>/imgraw` 缓存
+    /// 后做 VLM 描述回填；占位行文本不含字节（M70 冻结格式不变）。
+    /// 12 家无 image part 恒空 vec（仅 claude-code 填充）；零 lingtai
+    /// 依赖不破——纯数据无 IO。
+    pub images: Vec<RawImage>,
+}
+
+/// 内嵌图像原料（内容指纹语义：sha256 对**解码后字节**算——跨源可比，
+/// 与占位行指纹同源）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawImage {
+    pub sha256_hex: String,
+    pub mime: String,
+    /// 标准 base64（无 data 前缀）。
+    pub data_b64: String,
 }
 
 /// Agent 采集适配器（spec §5.2）。实现方只做格式解读；SQLite 源一律

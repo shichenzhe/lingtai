@@ -97,6 +97,7 @@ impl AgentAdapter for PiAdapter {
             session_key,
             project,
             messages,
+            images: Vec::new(),
         }])
     }
 }

@@ -124,6 +124,7 @@ impl AgentAdapter for WorkBuddyAdapter {
             session_key,
             project,
             messages,
+            images: Vec::new(),
         }])
     }
 }

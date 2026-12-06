@@ -62,6 +62,10 @@ pub struct DirectBackend {
     /// 用户写入面自动审策略（governance auto_approve，serve 从
     /// `[governance]` 配置注入；None = 关——恒 pending 零漂移）。
     auto_review: Option<lingtai_memory::AutoReviewPolicy>,
+    /// 写入面原子化抽取器（R4-D1：`memory_add` 长文本 → N 条原子事实，
+    /// 拆分非覆盖全走 pending 门；serve 从 `[governance] extract_on_add`
+    /// + `[llm.chat]` 双重闸注入；None = 关——原文单条直通零漂移）。
+    extractor: Option<std::sync::Arc<crate::extract::AddExtractor>>,
 }
 
 impl DirectBackend {
@@ -79,7 +83,19 @@ impl DirectBackend {
             default_scope: default_scope.into(),
             owner: owner.into(),
             auto_review,
+            extractor: None,
         }
+    }
+
+    /// builder：注入写入面原子化抽取器（M102 R4-D1；serve 组合根
+    /// `extract_on_add && [llm.chat]` 双重闸通过后调用——缺省 None =
+    /// 关闭零漂移，既有调用点零改动）。
+    pub fn with_extractor(
+        mut self,
+        extractor: Option<std::sync::Arc<crate::extract::AddExtractor>>,
+    ) -> Self {
+        self.extractor = extractor;
+        self
     }
 
     /// 缺省便利构造：`default_scope="personal:default"` / `owner="default"`
@@ -115,6 +131,73 @@ impl DirectBackend {
         }
         Ok(())
     }
+
+    /// 抽取产物落库（R4-D1 主臂——调用方保证 `facts.len() >= 2`）：
+    /// N 条逐条走 add_reviewed（恒 pending 门，auto-approve 照常生效），
+    /// 每条 sources 追加同批锚 `extract-on-add:<8hex>`（同次反查键）；
+    /// type 缺省回原 req.type_、tags 原值∪fact.tags 去重保序、
+    /// confidence 缺省 0.5 与现状同源；trigger_at/expires_at 不继承
+    /// （显式时间键绑定原文整体——逐条共享会误触发，裁决 R-M102-3）。
+    /// 返回首条 DTO + extracted_ids = 全部行 id。
+    async fn add_extracted(
+        &self,
+        req: &MemoryAddRequest,
+        fallback_type: MemoryType,
+        facts: &[crate::extract::ExtractedFact],
+    ) -> Result<MemoryDto> {
+        let anchor = crate::extract::extract_batch_anchor();
+        let scope = req
+            .scope
+            .clone()
+            .unwrap_or_else(|| self.default_scope.clone());
+        let mut ids = Vec::with_capacity(facts.len());
+        let mut first: Option<lingtai_types::model::Memory> = None;
+        for fact in facts {
+            let mut tags = req.tags.clone();
+            for t in &fact.tags {
+                if !tags.contains(t) {
+                    tags.push(t.clone());
+                }
+            }
+            let mut sources = req.sources.clone();
+            sources.push(anchor.clone());
+            let new = NewMemory {
+                type_: fact
+                    .type_
+                    .as_deref()
+                    .and_then(|s| MemoryType::from_str(s).ok())
+                    .unwrap_or_else(|| fallback_type.clone()),
+                scope: scope.clone(),
+                title: fact.title.clone(),
+                body: fact.body.clone(),
+                confidence: req.confidence.unwrap_or(0.5),
+                status: MemoryStatus::Pending,
+                tags,
+                sources,
+                trigger_at: None,
+                expires_at: None,
+                fired_at: None,
+            };
+            let m = self.lt.add_reviewed(new, self.auto_review.as_ref()).await?;
+            self.embed_memory_quiet(&m).await; // 嵌入失败 warn 不阻断（同现状单条臂）
+            if first.is_none() {
+                first = Some(m.clone());
+            }
+            ids.push(m.id);
+        }
+        let mut dto = to_dto(&first.expect("facts.len() >= 2 由调用方保证"));
+        dto.extracted_ids = Some(ids);
+        Ok(dto)
+    }
+
+    /// add 后内联 await 嵌入（失败仅 warn——save 永不因嵌入失败而失败，
+    /// 缺向量行由 `lingtai embed` backfill 补齐）。
+    async fn embed_memory_quiet(&self, m: &lingtai_types::model::Memory) {
+        if let Err(e) = self.lt.embed_memory(&m.id).await {
+            tracing::warn!(memory_id = %m.id, error = %e,
+                "embed after add failed; vector row missing until next backfill");
+        }
+    }
 }
 
 fn to_dto(m: &Memory) -> MemoryDto {
@@ -137,6 +220,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         proposal_kind: lingtai_types::model::proposal_kind_of(&m.sources)
             .map(|(k, _)| k.as_str().to_string()),
         proposal_target: lingtai_types::model::proposal_kind_of(&m.sources).map(|(_, t)| t),
+        extracted_ids: None,
     }
 }
 
@@ -437,8 +521,25 @@ impl MemoryBackend for DirectBackend {
         // 覆盖，双后端落库串同形铁则）；本面仅透传原始键。
         // trigger_at 同款——归一在 Lingtai::add
         // 单点，本面透传原始键（非法形态 Invalid → REST 400/MCP 工具错）。
+        // 抽取分支（M102 R4-D1）：extractor 在场 + body 达阈 → LLM 拆分；
+        // 产物 ≥2 条走 add_extracted（拆分非覆盖）；0/1 条（拆分无意义）
+        // 与 LLM 失败（fail-open）均落原文单条现状路径。req 字段借用作
+        // 式：type_ 已解析、其余在两臂各取所需（原文臂 move req 全字段）。
+        let type_ = MemoryType::from_str(&req.type_)?;
+        if let Some(ex) = &self.extractor {
+            if ex.should_extract(&req.body) {
+                match ex.extract(&req.body).await {
+                    Ok(facts) if facts.len() >= 2 => {
+                        return self.add_extracted(&req, type_, &facts).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e,
+                        "extract_on_add failed; fallback to raw single entry (fail-open)"),
+                }
+            }
+        }
         let new = NewMemory {
-            type_: MemoryType::from_str(&req.type_)?,
+            type_,
             scope: req.scope.unwrap_or_else(|| self.default_scope.clone()),
             title: req.title,
             body: req.body,
@@ -458,10 +559,7 @@ impl MemoryBackend for DirectBackend {
         // add 成功后内联 await 嵌入（REST save 与 MCP memory_add
         // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
         // （缺向量行由 `lingtai embed` backfill 补齐）。
-        if let Err(e) = self.lt.embed_memory(&m.id).await {
-            tracing::warn!(memory_id = %m.id, error = %e,
-                "embed after add failed; vector row missing until next backfill");
-        }
+        self.embed_memory_quiet(&m).await;
         Ok(to_dto(&m))
     }
 

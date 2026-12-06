@@ -170,6 +170,7 @@ impl AgentAdapter for DeepseekHarnessAdapter {
             session_key,
             project,
             messages,
+            images: Vec::new(),
         }])
     }
 }

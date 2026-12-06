@@ -169,6 +169,12 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # audit pass contradictory 置信门槛（M101，缺省不写 = 面值采信）：
 # contradictory 但 confidence 缺失或 < θ → 降级 unverifiable 进人审
 # audit_auto_confidence = 0.6
+# 写入面原子化抽取（M102，缺省 false = 零漂移）：true 且 [llm.chat]
+# 在场时 memory_add 长文本拆 N 条原子事实（全走 pending 门；失败回退
+# 原文单条）；下限字符数 / 上限条目（钳 [1,32]）见 config.example.toml
+# extract_on_add = false
+# extract_min_chars = 200
+# extract_max_items = 8
 
 [gen]
 l0 = true                   # 会话摘要端点开关（false = GET /api/l0 404）

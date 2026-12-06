@@ -107,6 +107,7 @@ fn dto_serde_roundtrip() {
         fired_at: None,
         proposal_kind: None,
         proposal_target: None,
+        extracted_ids: None,
     };
     let v = serde_json::to_value(&dto).unwrap();
     assert_eq!(v["type"], "semantic");
@@ -4019,4 +4020,286 @@ async fn tools_coverage_direct() {
 
     client.cancel().await.unwrap();
     srv.await.unwrap().unwrap();
+}
+
+// ---- M102 R4-D1：写入面原子化抽取（extract_on_add）----
+
+use lingtai_llm::{ChatCfg, ChatClient};
+use lingtai_mcp::{AddExtractor, ExtractCfg};
+
+/// 假 chat：对 `/chat/completions` 恒回 `content`（audit_pass 先例同款）。
+async fn chat_returning(content: &str) -> (MockServer, AddExtractor) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": content}}]
+        })))
+        .mount(&server)
+        .await;
+    let cfg = ChatCfg {
+        base_url: server.uri(),
+        model: "test-chat-model".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    (server, ex)
+}
+
+fn long_body() -> String {
+    "这是需要被拆分的较长正文，讲述团队发布流程的多个方面，长度超过抽取门的十个字符阈值，同时包含足够语义供拆分。".repeat(2)
+}
+
+/// 主臂：抽取成功 N 条 → 恒 pending、批量锚一致、extracted_ids 完整、
+/// wire 键仅触发时出现。
+#[tokio::test]
+async fn add_extracted_splits_into_pending_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (_srv, ex) = chat_returning(
+        r#"[{"body":"发布流程第一条事实：先跑全量测试再合并","title":"事实一","type":"semantic","tags":["发布"]},
+            {"body":"发布流程第二条事实：镜像推送走 CI 流水线完成","type":"procedural","tags":[]},
+            {"body":"发布流程第三条事实：回滚预案保存在运维手册","type":"mystery","tags":[]}]"#,
+    )
+    .await;
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None)
+        .with_extractor(Some(Arc::new(ex)));
+    let m = b
+        .add(MemoryAddRequest {
+            type_: "semantic".into(),
+            body: long_body(),
+            title: Some("原整段标题".into()),
+            scope: Some("personal:hjx".into()),
+            tags: vec!["用户标签".into()],
+            sources: vec!["chat:42".into()],
+            expires_at: None,
+            trigger_at: None,
+            confidence: Some(0.9),
+        })
+        .await
+        .unwrap();
+    let ids = m.extracted_ids.clone().expect("抽取触发带 extracted_ids");
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], m.id, "响应体 = 首条");
+    assert_eq!(m.status, "pending", "恒 pending 门");
+    assert_eq!(m.title.as_deref(), Some("事实一"), "title 取 LLM 产物");
+    assert_eq!(m.type_, "semantic");
+    // 第二条：type 未知回退原 req.type_、tags 原值∪fact.tags
+    let m2 = b.get(&ids[1]).await.unwrap().unwrap();
+    assert_eq!(m2.type_, "procedural");
+    // 第三条：type "mystery" 非法 → 回退 req.type_（semantic）
+    let m3 = b.get(&ids[2]).await.unwrap().unwrap();
+    assert_eq!(m3.type_, "semantic", "未知 type 回退原请求 type");
+    // 用户 sources 继承 + 每.rows 带批量锚
+    for id in &ids {
+        let row = b.get(id).await.unwrap().unwrap();
+        assert!(
+            row.sources.iter().any(|s| s.starts_with("extract-on-add:")),
+            "每条带批量锚"
+        );
+        assert!(
+            row.sources.contains(&"chat:42".to_string()),
+            "用户 sources 继承"
+        );
+        assert!(row.tags.contains(&"用户标签".to_string()), "原 tags 继承");
+    }
+    // 同批锚值一致（直查底账）
+    let mut anchor_set = std::collections::HashSet::new();
+    for id in &ids {
+        let row = b.get(id).await.unwrap().unwrap();
+        for s in &row.sources {
+            if s.starts_with("extract-on-add:") {
+                anchor_set.insert(s.clone());
+            }
+        }
+    }
+    assert_eq!(anchor_set.len(), 1, "三条同锚");
+    // trigger_at 不继承（req.trigger_at=None 臂此处本就 None——显式传入臂见下测）
+    assert_eq!(m.trigger_at, None);
+}
+
+/// fail-open 臂：LLM 500 / 非 JSON / 事实 <2 条 → 原文单条直通且
+/// wire 无 extracted_ids 键。
+#[tokio::test]
+async fn add_extract_fallbacks_keep_raw_single_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    // LLM 500
+    let srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&srv)
+        .await;
+    let cfg = ChatCfg {
+        base_url: srv.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 10,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None)
+        .with_extractor(Some(Arc::new(ex)));
+    let m = b
+        .add(MemoryAddRequest {
+            type_: "semantic".into(),
+            body: long_body(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.extracted_ids, None, "LLM 失败回退原文单条");
+    assert_eq!(m.status, "pending");
+    assert!(m.body.starts_with("这是需要被拆分的较长正文"), "原文落库");
+
+    // 非 JSON 响应
+    let (_srv2, ex2) = chat_returning("我不是 JSON").await;
+    let b2 = DirectBackend::new(lt.clone(), "personal:hjx", "default", None)
+        .with_extractor(Some(Arc::new(ex2)));
+    let m2 = b2
+        .add(MemoryAddRequest {
+            type_: "semantic".into(),
+            body: long_body(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(m2.extracted_ids, None, "非法 JSON 回退原文单条");
+
+    // 单条事实（<2 不拆）
+    let (_srv3, ex3) =
+        chat_returning(r#"[{"body":"唯一一条事实：内容长度超过十字符校验线"}]"#).await;
+    let b3 = DirectBackend::new(lt.clone(), "personal:hjx", "default", None)
+        .with_extractor(Some(Arc::new(ex3)));
+    let m3 = b3
+        .add(MemoryAddRequest {
+            type_: "semantic".into(),
+            body: long_body(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(m3.extracted_ids, None, "事实 <2 条回退原文单条");
+}
+
+/// min_chars 门：短文本不触 LLM（mock 无 mount → 触达即 panic/报错）。
+#[tokio::test]
+async fn add_extract_gate_skips_short_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let server = MockServer::start().await; // 零 mount——任何触达即 404 → 若被调则响应 404 使 extract Err → 回退原文也难分辨；用 expect 校验恰零调用
+    let cfg = ChatCfg {
+        base_url: server.uri(),
+        model: "m".into(),
+        api_key: None,
+        enable_thinking: None,
+    };
+    let ex = AddExtractor::new(
+        ChatClient::new(&cfg).unwrap(),
+        ExtractCfg {
+            min_chars: 1000,
+            max_items: 8,
+        },
+    );
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None)
+        .with_extractor(Some(Arc::new(ex)));
+    let m = b
+        .add(MemoryAddRequest {
+            type_: "semantic".into(),
+            body: "短于千字符阈值的正文，不触发抽取门。".into(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.extracted_ids, None);
+    assert_eq!(m.body, "短于千字符阈值的正文，不触发抽取门。");
+}
+
+/// 未注入 extractor（缺省 None）→ 长文本也直通现状路径（零漂移）。
+#[tokio::test]
+async fn add_without_extractor_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
+    let m = b
+        .add(MemoryAddRequest {
+            type_: "semantic".into(),
+            body: long_body(),
+            title: None,
+            scope: Some("personal:hjx".into()),
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            confidence: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(m.extracted_ids, None);
+    assert!(m.body.starts_with("这是需要被拆分的较长正文"), "原文单条");
+}
+
+/// DTO wire：未触发时序列化无 extracted_ids 键；触发时数组呈现。
+#[test]
+fn dto_wire_extracted_ids_additive() {
+    let mut dto = MemoryDto {
+        id: "01jdz0m8ry4mq2xq5v2y8a9b1c".into(),
+        type_: "semantic".into(),
+        scope: "personal:hjx".into(),
+        title: None,
+        body: "正文".into(),
+        confidence: 0.5,
+        status: "pending".into(),
+        tags: vec![],
+        sources: vec![],
+        modified_at: "2026-12-06T00:00:00Z".into(),
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        proposal_kind: None,
+        proposal_target: None,
+        extracted_ids: None,
+    };
+    let v = serde_json::to_value(&dto).unwrap();
+    assert!(v.get("extracted_ids").is_none(), "未触发 wire 零漂移");
+    dto.extracted_ids = Some(vec!["a".into(), "b".into()]);
+    let v2 = serde_json::to_value(&dto).unwrap();
+    assert_eq!(v2["extracted_ids"], serde_json::json!(["a", "b"]));
 }

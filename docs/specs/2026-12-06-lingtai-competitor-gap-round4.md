@@ -57,8 +57,8 @@
 
 | # | 项 | 实质 | 落点线索 |
 |---|---|---|---|
-| R4-D1 | `memory_add` 原子化抽取（默认关） | 可选 LLM 抽取分支：一段长文本 → N 条原子事实，**全部仍走 pending/auto-approve 门**（拆分非覆盖，不违反 round3「只 ADD」哲学）；配置键 additive（`[governance] extract_on_add`，缺省关零漂移）；诊断计数（`trigger_dropped` 先例：解析失败回退原文单条 fail-open） | dream encode 原子化提示词家族已有；b16 encode-quality 评测臂口径复用；与 R4-A1 token 计量联动验证成本 |
-| R4-D2 | session JSONL 图像 VLM 回填（可选） | M70 占位符行的 VLM 描述回填（docs 面 M93 形态移植：sha256 缓存 + fail-open）；多模态三步走收官 | `vision.rs` 公共层直接复用 |
+| R4-D1 ✅ b21/M102 已落地 | `memory_add` 原子化抽取（默认关） | 可选 LLM 抽取分支：一段长文本 → N 条原子事实，**全部仍走 pending/auto-approve 门**（拆分非覆盖，不违反 round3「只 ADD」哲学）；配置键 additive（`[governance] extract_on_add`，缺省关零漂移）；解析失败回退原文单条 fail-open（`trigger_dropped` 先例） | dream encode 原子化提示词家族已有；b16 encode-quality 评测臂口径复用；与 R4-A1 token 计量联动验证成本 |
+| R4-D2 ✅ b21/M102 已落地 | session JSONL 图像 VLM 回填（可选） | M70 占位符行的 VLM 描述回填（docs 面 M93 形态移植：sha256 缓存 + fail-open）；多模态三步走收官；`RawSegment.images` 旁路 + 原料落盘与描述解耦 | `vision.rs` 公共层直接复用 |
 
 ### E 档：部署交付物与生态（纯文档/CI 为主，零代码风险）
 
@@ -86,7 +86,7 @@
 | b18（M99）✅ 已落地 | 检索过滤小项 | R4-B1 + R4-B2 | 快兑现；M60/M62 管道直接扩 |
 | b19（M100）✅ 已落地 | 实体管理面 | R4-A3 | REST+UI 一体收口；§10 deferred 转正 |
 | b20（M101）✅ 已落地 | 治理 UX 包 | R4-C1..C5 + round3 §八 A5 四步（裁定 2 并线收口） | UI 面集中一批；E3 按裁定 3 延后 |
-| b21（M102） | 写入原子化抽取 | R4-D1（+D2 可选） | LLM 管线改动风险最高；b16 评测臂 + b17 成本基座前置 |
+| b21（M102）✅ 已落地 | 写入原子化抽取 | R4-D1 + R4-D2（裁定 4：D2 捆绑收官，多模态三步走闭合） | `extract_on_add` 缺省关零漂移；拆分行全走 pending 门；D2 原料落盘与描述解耦（无 describer 也可后补） |
 | b22（M103） | 部署交付物与生态 | R4-E1..E4 | 零代码风险；可随时插队提前 |
 | b23（可选） | 余项 | round3 pending（A5 余步/E3）+ 届时新出现的差距 | 按届裁定 |
 

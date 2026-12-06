@@ -48,6 +48,27 @@ pub struct GovernanceCfg {
     /// LLM 裁决 confidence < θ 的 contradictory 降级 unverifiable 进人审
     ///（M86 阈值模式镜像）。
     pub audit_auto_confidence: Option<f64>,
+    /// 写入面原子化抽取主开关（M102 R4-D1，缺省 false 零漂移）：true 且
+    /// `[llm.chat]` 在场时 DirectBackend 注入 [`lingtai_mcp::AddExtractor`]
+    /// ——memory_add 长文本 LLM 拆 N 条原子事实（拆分非覆盖，全走
+    /// pending/auto-approve 门；解析失败/事实 <2 条回退原文单条 fail-open）。
+    pub extract_on_add: bool,
+    /// 抽取触发下限（body 字符数；None = 200——短文本不值得一次 LLM 调用；
+    /// Option 形态避免 usize serde 缺键落 0 的歧义）。
+    pub extract_min_chars: Option<usize>,
+    /// 单次抽取条目上限（None = 8；生效值钳 [1,32]——LLM 话痨防御）。
+    pub extract_max_items: Option<usize>,
+}
+
+impl GovernanceCfg {
+    /// 抽取阈值投影（钳制单点）：min_chars 缺省 200、钳 ≥1；max_items
+    /// 缺省 8、钳 [1,32]。
+    pub fn extract_cfg(&self) -> lingtai_mcp::ExtractCfg {
+        lingtai_mcp::ExtractCfg {
+            min_chars: self.extract_min_chars.unwrap_or(200).max(1),
+            max_items: self.extract_max_items.unwrap_or(8).clamp(1, 32),
+        }
+    }
 }
 
 /// 自动审策略构建（serve 接线单点）：`auto_approve_min_confidence` 是
@@ -219,6 +240,37 @@ mod tests {
         );
         assert_eq!(cfg.auto_approve_min_confidence, Some(0.8));
         assert_eq!(cfg.auto_approve_conflict_floor, Some(1.5));
+    }
+
+    // ---- 写入面原子化抽取（M102 R4-D1）配置面 ----
+
+    /// 三键解析与缺省：全缺省 = 关 + None 两阈值（零漂移）；显式值
+    /// 透传；extract_cfg 钳制投影（min ≥1 / max [1,32]）。
+    #[test]
+    fn governance_extract_keys_parse_and_project() {
+        let d = parse_cfg("[governance]\n");
+        assert!(!d.extract_on_add, "缺省关");
+        let ec = d.extract_cfg();
+        assert_eq!(ec.min_chars, 200, "None → 200");
+        assert_eq!(ec.max_items, 8, "None → 8");
+        let cfg = parse_cfg(
+            "[governance]\nextract_on_add = true\nextract_min_chars = 50\nextract_max_items = 12\n",
+        );
+        assert!(cfg.extract_on_add);
+        let ec = cfg.extract_cfg();
+        assert_eq!(ec.min_chars, 50);
+        assert_eq!(ec.max_items, 12);
+    }
+
+    /// 钳制边界：min_chars 0 → 1；max_items 越界钳 [1,32]（话痨防御）。
+    #[test]
+    fn governance_extract_cfg_clamps() {
+        let cfg = parse_cfg("[governance]\nextract_min_chars = 0\nextract_max_items = 99\n");
+        let ec = cfg.extract_cfg();
+        assert_eq!(ec.min_chars, 1);
+        assert_eq!(ec.max_items, 32);
+        let cfg = parse_cfg("[governance]\nextract_max_items = 0\n");
+        assert_eq!(cfg.extract_cfg().max_items, 1);
     }
 
     /// 策略构建：min 是主开关（None → None；floor-only 不开门）；
