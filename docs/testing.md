@@ -103,6 +103,22 @@ Refinement flags (all effective only while `--qa-judge` is on; default off = zer
 - Seeding/heterogenization run at concurrency 8; **scoring stays serial** — recency write-back ordering is the precondition for cross-arm comparability.
 - For LLM-arm speedups see also `[llm.chat] enable_thinking`.
 
+### 1.6 The encode-quality arm (`--encode-quality`)
+
+Batch 16 added the second explicit-LLM arm: it scores **what encode produces** (not whether it can be retrieved — that is §1.1's layer). One command:
+
+```
+lingtai eval --encode-quality            # gold embedded in the binary
+lingtai eval --encode-quality --encode-gold-file ./my-gold.json   # override corpus (ablations)
+```
+
+- **Pipeline**: spins up its own temporary serve with the dream scheduler shortened (`schedule_secs = 1`; a `[dream]` section already present in `LINGTAI_EVAL_EXTRA_TOML` takes precedence), replays each gold case as a transcript (`machine = "eval-q"`, `session_id = case id`), waits for the `dream.encode` cumulative scan count to converge (same warmup as `--sow pipeline`), pulls the case's active memories by `lt:t:eval-q:<case>:` source prefix, and has an LLM judge them against the gold.
+- **Readings** (macro over cases; `None` = zero denominator, not a 0): `gold_recall` = Σ(covered + 0.5·partial)/Σgold; `precision` = Σ(covered + 0.5·partial)/Σproduced (cases with produced = 0 leave the denominator); `empty_case_pass` = share of expected-empty cases (pure smalltalk) that produced nothing. Judge failures fail open: the case is counted as `judge_error`, excluded from all three denominators, listed separately.
+- **Judge defenses**: duplicate gold indices are de-duplicated (no double counting); a produced item both referenced by a gold verdict and marked spurious is resolved in the gold's favor (conservative direction on precision).
+- **Gold corpus**: `crates/lingtai-cli/src/cli/commands/eval/encode_gold.json`, 19 cases in seven kinds (engineering / preference / schedule / multi-topic / smalltalk-empty / revoked-final-state / sensitive-redact). Distribution is test-locked. **Maintenance is human-PR only**: draft with `lingtai eval --draft-gold <transcript.txt>` (LLM draft to stdout), review by hand, then merge — the drafting LLM never enters the scoring chain (R-Q2).
+- **Not in CI**: same rule as the QA judge — real-LLM readings are recorded here by hand when taken, never gated.
+- **First reading** (2026-12-06, local Qwen3.6-35B-A3B-4bit as both encode and judge, `enable_thinking = false`): `gold_recall=0.889 precision=0.667 empty_case_pass=3/3 judge_errors=0` (19/19 judged). Findings: both sensitive-kind cases produced **zero** memories — encode drops credential-bearing transcripts wholesale, losing the non-secret facts alongside (rate limit, backup policy; observation item for a later encode batch); smalltalk noise suppression 3/3; spurious output (6/24) is mostly restatement-style splits in the multi-topic/decision kinds.
+
 ## 2. Readings and experimental conclusions
 
 This section is the readings archive — the empirical foundation for the calibration defaults and all later tuning (methodology as in §1; measurement dates sit in the tables' date columns, not in the prose). Historical full-run measurement ledgers live in the `.superpowers/sdd/` archives and the main spec §12 under `docs/specs/` (process-output records).
