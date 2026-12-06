@@ -47,6 +47,7 @@ async function toggleDetail(id, td) {
     const d = await api(`/api/entities/${encodeURIComponent(id)}?${params}`);
     holder.innerHTML = detailHtml(d);
     wireDetail(d);
+    wireGraph(d);
   } catch (e) {
     holder.innerHTML = `<div class="lt-empty">${esc(e.message)}</div>`;
   }
@@ -69,6 +70,13 @@ function detailHtml(d) {
         <td class="text-body-3">${r.source_memory ? `${t("ent.src")} ${esc(r.source_memory.title || r.source_memory.id)}（${esc(r.source_memory.status)}）` : "—"}</td>
       </tr>`).join("")
     : `<tr><td colspan="4"><div class="lt-empty">${t("ent.norel")}</div></td></tr>`;
+  // R7-F 邻域子图（只读一跳）：有 relations 才渲染图区——无邻居降级
+  // 现有列表形态（降级铁则同构）；cytoscape UMD 全局（vendor 单文件，
+  // 零构建哲学）
+  const graph = d.relations?.length
+    ? `<div class="lt-card-head"><span>${t("ent.graph.title")}</span></div>
+  <div id="ent-graph" style="height:320px; border:1px solid var(--ant-split); border-radius:8px; overflow:hidden"></div>`
+    : "";
   return `
 <div class="lt-card-body">
   <form class="lt-toolbar" data-add>
@@ -84,7 +92,67 @@ function detailHtml(d) {
   <div class="lt-tablewrap"><table class="lt-table"><thead>
     <tr><th>${t("ent.h.predicate")}</th><th>${t("ent.h.dir")}</th><th>${t("ent.h.peer")}</th><th>${t("ent.h.srcmem")}</th></tr>
   </thead><tbody>${rels}</tbody></table></div>
+  ${graph}
 </div>`;
+}
+
+// R7-F：只读邻域子图——点=本实体+一跳邻居，边=predicate（指向可见）；
+// 节点点击 = 展开对应实体行详情（实体无独立详情页，行内展开即导航）。
+// cytoscape 缺席（vendor 文件缺失/被剥离）静默降级：图区留白、表格仍在。
+function wireGraph(d) {
+  const el = document.getElementById("ent-graph");
+  if (!el || !d.relations?.length || typeof window.cytoscape !== "function") return;
+  const peers = new Map([[d.id, { name: d.name }]]);
+  for (const r of d.relations) {
+    for (const id of [r.src, r.dst]) {
+      if (!id) continue;
+      const rowName = state.rows.find((e) => e.id === id)?.name;
+      peers.set(id, { name: id === d.id ? d.name : (rowName ?? id) });
+    }
+  }
+  const nodes = [...peers.entries()].map(([id, p]) => ({
+    data: { id, label: p.name },
+    ...(id === d.id ? { classes: "self" } : {}),
+  }));
+  const seen = new Set();
+  const edges = d.relations
+    .filter((r) => {
+      const k = `${r.src}|${r.predicate}|${r.dst}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .map((r) => ({ data: { source: r.src, target: r.dst, label: r.predicate } }));
+  const cy = window.cytoscape({
+    container: el,
+    elements: [...nodes, ...edges],
+    style: [
+      { selector: "node", style: {
+        label: "data(label)", "background-color": "#6366f1", color: "#1f2329",
+        "font-size": 11, "text-valign": "bottom", "text-margin-y": 4,
+        padding: 8, shape: "round-rectangle", "border-width": 1,
+        "border-color": "#c9ccd4",
+      } },
+      { selector: "node.self", style: {
+        "background-color": "#1667ff", color: "#1667ff", "font-weight": "bold",
+      } },
+      { selector: "edge", style: {
+        label: "data(label)", "font-size": 9, color: "#8a8f99",
+        "curve-style": "bezier", "target-arrow-shape": "triangle",
+        "arrow-scale": 0.9, width: 1.4, "line-color": "#c9ccd4",
+        "target-arrow-color": "#c9ccd4", "text-background-color": "#fff",
+        "text-background-opacity": 1, "text-background-padding": 2,
+      } },
+    ],
+    layout: { name: "cose", animate: false, padding: 24, nodeOverlap: 12 },
+    wheelSensitivity: 0.2,
+  });
+  cy.nodes().on("tap", (ev) => {
+    const id = ev.target.id();
+    if (id === d.id) return;
+    const row = document.querySelector(`tr.rowlink[data-id="${CSS.escape(id)}"]`);
+    if (row) { row.scrollIntoView({ block: "center" }); toggleDetail(id); }
+  });
 }
 
 function wireDetail(d) {
