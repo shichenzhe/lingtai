@@ -630,7 +630,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 | `memory search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
 | `memory get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
 | `memory view` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200；即已退役 `index` 命令的主路径） |
-| `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：五格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
+| `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：五格式 + mem0/OpenMemory 两 JSON 导出格式（M103）+ `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属；`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——单叶命令 `ingest` 见下行 |
 | `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。更名史且不保留别名：`import` → `ingest`（M59）→ `session ingest`（批 13）——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
@@ -671,7 +671,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - 键每条唯一：`#<n>` 是文件内拆条序号（整文件条 `#0`）；`rel` 是相对 `--path` 根的路径、分隔符统一 `/`。幂等以「同根重跑」为前提：body 全同的重跑逐条计 `unchanged`、零请求发出；
 - title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）；
 - 元数据注意：body 未变时 upsert 即 no-op——只改已导入条目的 title/tags/scope/type，须先下线旧条目（source 前缀批量下线）再重导；
-- 五格式明细、`##` 拆条语义与 generate/pull 双向闭环见 [docs/integrations.md](integrations.zh-CN.md) §5。
+- 五格式与 mem0/OpenMemory（M103）明细、`##` 拆条语义与 generate/pull 双向闭环见 [docs/integrations.md](integrations.zh-CN.md) §5。
 
 **`lingtai login`**——交互读取用户名（可见）+ 密码（隐藏读，或 `LINGTAI_PASSWORD` env 供 CI——绝不进 argv）→ `POST /api/auth/login` → 换发的 token 落盘 `[client] auth_token`（复用 `config set` 写入路径；配置文件不存在时从骨架起步，首登机器无须先 `config init`）：
 

@@ -50,6 +50,14 @@ pub enum Format {
     /// 自家 generate 产物往返（AGENTS.md）
     #[value(name = "agents-md")]
     AgentsMd,
+    /// mem0 平台导出 JSON 数组（无冻结官方 schema——宽容矩阵见
+    /// [`parse_mem0`]；R-M103-8）
+    #[value(name = "mem0")]
+    Mem0,
+    /// OpenMemory UI 导出（mem0 格式超集——同走 [`parse_mem0`]，仅
+    /// source 键前缀区分）
+    #[value(name = "openmemory")]
+    OpenMemory,
 }
 
 /// 解析产物：一条待导入记忆（T3 编排消费）。`mtime` 与 source 键不在
@@ -92,7 +100,8 @@ pub struct ParsedEntry {
 /// cursor-rules；路径含 `.windsurf/` → windsurf；路径含 `.clinerules` →
 /// clinerules；正文含 `## 规则（semantic）` 或 `## 流程（procedural）`
 /// 节头 → agents-md；frontmatter `type:` 值为合法记忆类型 → mirror；
-/// 其余 → clinerules（自由拆条族兜底）。
+/// trim 后 JSON 数组且首元素含 str 型 `memory` 键 → mem0（M103 尾步，
+/// 兜底前不抢判）；其余 → clinerules（自由拆条族兜底）。
 pub fn sniff(path: &Path, content: &str) -> Format {
     // 嗅探序固定（spec §1），逐臂短路
     if path
@@ -120,7 +129,24 @@ pub fn sniff(path: &Path, content: &str) -> Format {
             return Format::Mirror;
         }
     }
+    if sniffs_as_mem0(content) {
+        return Format::Mem0;
+    }
     Format::Clinerules
+}
+
+/// mem0/OpenMemory 嗅探（M103）：trim 后 JSON 数组且首元素含 str 型
+/// `memory` 键——宽容判定（非 JSON / 非数组 / 键缺失即 false 不抢判）。
+fn sniffs_as_mem0(content: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content.trim()) else {
+        return false;
+    };
+    let Some(arr) = v.as_array() else {
+        return false;
+    };
+    arr.first()
+        .and_then(|e| e.get("memory"))
+        .is_some_and(serde_json::Value::is_string)
 }
 
 /// 读文件 + 按格式分派解析（Auto 先嗅探）；全族公共尾步 = body/title/tags
@@ -148,6 +174,9 @@ pub fn parse_file_with_format(path: &Path, fmt: Format) -> Result<(Format, Vec<P
         Format::Windsurf => parse_windsurf(path, &content)?,
         Format::Clinerules => parse_clinerules(path, &content)?,
         Format::AgentsMd => parse_agents_md(path, &content)?,
+        // OpenMemory 与 Mem0 同构超集——同走一个解析器（R-M103-8），
+        // source 键前缀由 fmt_key_name 区分
+        Format::Mem0 | Format::OpenMemory => parse_mem0(path, &content)?,
         // 上面已归一，不会到达
         Format::Auto => unreachable!("Auto 已嗅探归一"),
     };
@@ -168,9 +197,90 @@ pub fn fmt_key_name(f: Format) -> &'static str {
         Format::Windsurf => "windsurf",
         Format::Clinerules => "clinerules",
         Format::AgentsMd => "agents-md",
+        Format::Mem0 => "mem0",
+        Format::OpenMemory => "openmemory",
         // 键名只在嗅探归一后的实际格式上取用
         Format::Auto => "auto",
     }
+}
+
+// ---- mem0 / OpenMemory 导出（M103，R4-E4） ----
+
+/// mem0 平台 / OpenMemory UI 导出解析（无冻结官方 schema——宽容矩阵，
+/// agents-md 往返解析同哲学）：
+/// - 顶层须 JSON 数组（否则显式 format 时报错；嗅探已前置排除）；
+/// - body = `memory` str 字段（缺失/非串/空白 → 丢弃该条）；
+/// - scope：`user_id` 非空且安全段 → `personal:<uid>`（租户语义对齐
+///   transcripts owner 惯例）；`run_id` 兜底；均空/不安全 → None（落
+///   服务端缺省 personal:default）；
+/// - metadata.type 五型内才认（否则 None → T3 缺省 semantic）；
+///   metadata.tags str 数组宽容；
+/// - title = body 截断（description 截断同口径 300 chars——mem0 无标题
+///   概念）；created_at 不消费（M59 家族先例：导入不伪造时间保真）。
+fn parse_mem0(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
+    let v: serde_json::Value = serde_json::from_str(content.trim())
+        .with_context(|| format!("mem0/OpenMemory 导出须为 JSON：{}", path.display()))?;
+    let arr = v.as_array().ok_or_else(|| {
+        anyhow::anyhow!("mem0/OpenMemory 导出顶层须为 JSON 数组：{}", path.display())
+    })?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(body) = item
+            .get("memory")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let uid = ["user_id", "run_id"].iter().find_map(|k| {
+            item.get(*k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_safe_scope_segment(s))
+        });
+        let scope = uid.map(|u| format!("personal:{u}"));
+        let meta = item.get("metadata");
+        let mtype = meta
+            .and_then(|m| m.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .filter(|t| is_legal_memory_type(t));
+        let tags = meta
+            .and_then(|m| m.get("tags"))
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.push(ParsedEntry {
+            title: truncate_chars_ellipsis(&body, DESCRIPTION_TITLE_MAX_CHARS),
+            body,
+            scope,
+            mtype,
+            tags,
+            extra_sources: Vec::new(),
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        });
+    }
+    Ok(out)
+}
+
+/// scope 段安全性（mem0 uid 落 scope 前的保守过滤——非法字符不猜测
+/// 转义，直接降级缺省；服务端还有形状校验兜底）：非空、无空白/控制
+/// 字符、无路径分隔与 `..`。
+fn is_safe_scope_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !s.contains(['/', '\\'])
+        && s != ".."
+        && !s.contains("..")
 }
 
 // ---- frontmatter 简易解析 ----
@@ -1070,5 +1180,95 @@ no_colon_line\n";
     #[test]
     fn parse_file_missing_file_is_error() {
         assert!(parse_file(Path::new("/nonexistent/x.md"), Format::Auto).is_err());
+    }
+
+    // ---- mem0 / OpenMemory（M103 R4-E4） ----
+
+    /// mem0 导出产状样例（宽容矩阵覆盖面：user_id/metadata.type/tags/
+    /// 空白 memory/缺 uid）。
+    const MEM0_JSON: &str = r#"[
+        {"id":"m1","memory":"用户偏好暗色主题","user_id":"alice",
+         "metadata":{"type":"preference","tags":["ui","theme"]},
+         "created_at":"2026-01-01T00:00:00Z"},
+        {"id":"m2","memory":"部署流程：先跑全量测试再合并","user_id":"bob",
+         "metadata":null},
+        {"id":"m3","memory":"   ","user_id":"alice"},
+        {"memory":"无 id 条目（OpenMemory 超集冗余键吸收）","memory_id":"om1",
+         "event":"ADD"}
+    ]"#;
+
+    #[test]
+    fn mem0_happy_path_maps_fields_with_tolerant_fallbacks() {
+        let es = parse_mem0(Path::new("export/mem0.json"), MEM0_JSON).unwrap();
+        assert_eq!(es.len(), 3, "空白 memory 丢弃，其余三条保留");
+        let e = &es[0];
+        assert_eq!(e.body, "用户偏好暗色主题");
+        assert_eq!(e.scope.as_deref(), Some("personal:alice"));
+        // metadata.type "preference" 非五型 → None（T3 缺省 semantic）
+        assert_eq!(e.mtype, None);
+        assert_eq!(e.tags, vec!["ui", "theme"]);
+        // title = body 截断（无标题概念）
+        assert_eq!(e.title, "用户偏好暗色主题");
+        // metadata:null 宽容 → mtype/tags 缺省
+        assert_eq!(es[1].mtype, None);
+        assert!(es[1].tags.is_empty());
+        assert_eq!(es[1].scope.as_deref(), Some("personal:bob"));
+        // OpenMemory 超集条目（无 user_id/run_id）→ scope None 落服务端缺省
+        assert_eq!(es[2].scope, None);
+    }
+
+    #[test]
+    fn mem0_illegal_or_unsafe_uids_degrade_to_default() {
+        let raw = r#"[
+            {"memory":"a 条目正文","user_id":""},
+            {"memory":"b 条目正文","user_id":"../etc"},
+            {"memory":"c 条目正文","user_id":"has space"},
+            {"memory":"d 条目正文","run_id":"run-42"}
+        ]"#;
+        let es = parse_mem0(Path::new("m.json"), raw).unwrap();
+        assert_eq!(es.len(), 4);
+        assert_eq!(es[0].scope, None, "空 uid → 缺省");
+        assert_eq!(es[1].scope, None, "路径段 uid 不安全 → 缺省");
+        assert_eq!(es[2].scope, None, "含空白 uid 不安全 → 缺省");
+        assert_eq!(
+            es[3].scope.as_deref(),
+            Some("personal:run-42"),
+            "run_id 兜底"
+        );
+    }
+
+    #[test]
+    fn mem0_top_level_shape_errors() {
+        assert!(parse_mem0(Path::new("a.json"), "不是 JSON").is_err());
+        assert!(parse_mem0(Path::new("b.json"), r#"{"memory":"对象非数组"}"#).is_err());
+    }
+
+    #[test]
+    fn sniff_mem0_json_array_with_memory_key() {
+        assert_eq!(
+            sniff(Path::new("export/dump.json"), MEM0_JSON),
+            Format::Mem0,
+            "JSON 数组 + 首元素 str memory 键"
+        );
+        // 非 mem0 JSON 数组不抢判（无 memory 键 → 兜底 clinerules）
+        assert_eq!(
+            sniff(Path::new("x.json"), r#"[{"body":"别的格式"}]"#),
+            Format::Clinerules
+        );
+    }
+
+    #[test]
+    fn openmemory_dispatches_to_same_parser_with_distinct_key_prefix() {
+        let es = parse_file_with_format(Path::new("om.json"), Format::OpenMemory).unwrap_err();
+        // OpenMemory 与 mem0 同解析器——此处文件不存在即读盘错（分发臂可达即证）
+        let _ = es;
+        let tmp = std::env::temp_dir().join("lingtai-m103-openmemory-test.json");
+        std::fs::write(&tmp, MEM0_JSON).unwrap();
+        let (fmt, es) = parse_file_with_format(&tmp, Format::OpenMemory).unwrap();
+        assert_eq!(fmt, Format::OpenMemory);
+        assert_eq!(es.len(), 3);
+        assert_eq!(fmt_key_name(Format::OpenMemory), "openmemory");
+        assert_eq!(fmt_key_name(Format::Mem0), "mem0");
+        let _ = std::fs::remove_file(&tmp);
     }
 }

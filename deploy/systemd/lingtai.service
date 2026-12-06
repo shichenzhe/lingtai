@@ -1,0 +1,26 @@
+# M103（R4-E2）systemd 单元样例——单机裸金属部署形态。
+# 设计：docs/specs/2026-12-06-lingtai-m103-deploy-ecosystem-design.md §二。
+# 安装：cp 本文件 /etc/systemd/system/lingtai.service && systemctl daemon-reload
+#       && systemctl enable --now lingtai
+#
+# fail-closed 拉起语义（PG 单写者守卫）：serve 失联/失锁时**主动退出**（退出码
+# 非 0）是特性不是故障——Restart=on-failure 拉起后新进程经 session advisory
+# lock 竞争：旧持锁进程已死则安全接管；未死（半开连接滞留）则新进程启动失败、
+# 5s 后再试——外部编排（compose restart policy / k8s）同构适用。
+[Unit]
+Description=LingTai memory hub
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=lingtai
+Group=lingtai
+ExecStart=/usr/local/bin/lingtai serve --config /etc/lingtai/config.toml
+Restart=on-failure
+RestartSec=5s
+Environment=TZ=UTC
+# 优雅关停窗口：SIGTERM 后 serve 完成在途请求退出；超时 SIGKILL 兜底
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

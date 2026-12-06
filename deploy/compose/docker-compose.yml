@@ -1,0 +1,45 @@
+# M103（R4-E1）PG 团队部署生产样例——业界 docker-compose 一键形态。
+# 设计：docs/specs/2026-12-06-lingtai-m103-deploy-ecosystem-design.md §1.2。
+#
+# 用法：
+#   1. cp .env.example .env && 编辑 LINGTAI_PG_PASSWORD
+#   2. 按仓库根 config.server.example.toml 编辑本目录 config.toml
+#     （[storage.postgres] dsn 指向 db 服务：postgres://lingtai:<密码>@db:5432/lingtai）
+#   3. docker compose up -d
+#
+# 图引擎注记：缺省走关系 CTE（纯 SQL 零扩展，GraphBackend 缺省实现）。
+# ParadeDB 官方镜像内置 pg_search + pgvector（BM25 主路径 + 向量零额外引导）；
+# 需要 AGE 图引擎时自建镜像（参考 environments/pg17-all/ 测试容器，不可
+# 直接复用为生产）或改用独立 Neo4j（sqlite + Neo4j 组合同样合法）。
+services:
+  db:
+    image: paradedb/paradedb:latest
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: lingtai
+      POSTGRES_PASSWORD: ${LINGTAI_PG_PASSWORD:?LINGTAI_PG_PASSWORD required in .env}
+      POSTGRES_DB: lingtai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lingtai -d lingtai"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  lingtai:
+    image: ghcr.io/shichenzhe/lingtai:latest
+    restart: unless-stopped
+    command: ["serve", "--config", "/etc/lingtai/config.toml"]
+    volumes:
+      - ./config.toml:/etc/lingtai/config.toml:ro
+      - lingtai-data:/home/lingtai/data
+    ports:
+      - "8420:8420"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  lingtai-data:
