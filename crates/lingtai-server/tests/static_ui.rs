@@ -391,3 +391,31 @@ fn m109_search_ux_ui_markers() {
     let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
     assert!(css.contains("mark"), "app.css 缺 M109 高亮样式");
 }
+
+#[test]
+fn m110_entity_graph_ui_markers() {
+    // M110/R7-F 冒烟：实体邻域图三件在磁盘源码在场（内容面不锁细节）
+    let ent = std::fs::read_to_string("static/js/entities.js").expect("entities.js readable");
+    for marker in [
+        "wireGraph",        // 邻域子图初始化
+        "ent-graph",        // 图容器 id
+        "cose",             // 力导向布局（内置，零扩展）
+        "window.cytoscape", // UMD 全局消费 + 缺席降级门
+    ] {
+        assert!(ent.contains(marker), "entities.js 缺 M110 标记 {marker:?}");
+    }
+    let html =
+        std::fs::read_to_string("static/html/entities.html").expect("entities.html readable");
+    assert!(
+        html.contains("vendor/cytoscape.min.js"),
+        "entities.html 缺 vendored cytoscape 引入"
+    );
+    let vendored = std::fs::read("static/js/vendor/cytoscape.min.js")
+        .expect("vendored cytoscape.min.js readable");
+    assert!(
+        vendored.len() > 100_000,
+        "vendored cytoscape 应为完整单文件"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert!(i18n.contains("ent.graph.title"), "i18n 缺 M110 图标题键");
+}
