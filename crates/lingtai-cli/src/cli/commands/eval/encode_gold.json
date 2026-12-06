@@ -1,0 +1,298 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "eng-decision-pnpm",
+      "kind": "engineering",
+      "transcript": "[user] 咱们这个 monorepo 依赖管理用什么？npm 还是 yarn？\n[assistant] 建议 pnpm：workspaces 成熟、磁盘占用省（硬链接 store）、安装速度在本机实测比 yarn 快约 40%。\n[user] 行，就定 pnpm。把 npm 和 yarn 的锁文件都清掉，package.json 的 packageManager 字段写上。\n[assistant] 已敲定：统一 pnpm，清理 npm-shrinkwrap.json 与 yarn.lock，packageManager 填 pnpm@9。",
+      "gold": [
+        {
+          "title": "依赖管理选型敲定 pnpm",
+          "body": "本仓库统一用 pnpm 管理依赖，不再使用 npm/yarn；锁文件只保留 pnpm-lock.yaml，packageManager 字段声明 pnpm。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "单一工程决策，考察决策+理由的完整提炼"
+    },
+    {
+      "id": "eng-decision-observability",
+      "kind": "engineering",
+      "transcript": "[user] 服务端可观测性这块怎么接？直接用 Prometheus SDK 还是走 OpenTelemetry？\n[assistant] 建议 OpenTelemetry：指标/追踪/日志三信号统一采集层，vendor 中立——以后换后端（Prometheus、Grafana Cloud、Datadog）不用改业务代码埋点。\n[user] 同意，就 OTel。trace 采样率先设多少？\n[assistant] 头部采样 10% 起步，错误链路全量保留。\n[user] 好，就这么定。",
+      "gold": [
+        {
+          "title": "可观测性统一走 OpenTelemetry",
+          "body": "可观测性采集统一用 OpenTelemetry（指标/追踪/日志三信号），不直接绑 Prometheus SDK，保留后端可替换性；追踪头部采样率 10%，错误链路全采样。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "选型+附带参数（采样率）一并提炼"
+    },
+    {
+      "id": "eng-decision-db-pool",
+      "kind": "engineering",
+      "transcript": "[user] PG 连接池大小大家拍个板吧，现在默认值感觉瞎设的。\n[assistant] 每实例 4C8G、PG 侧 max_connections=100、共 3 个应用实例——建议每实例池上限 20，留 40 给运维工具和突发。\n[user] 行，应用侧池上限 20，写进配置模板。顺便超时呢？\n[assistant] 获取连接 5 秒超时，超时打日志并返回 503。\n[user] 就这样。",
+      "gold": [
+        {
+          "title": "PG 连接池上限 20/实例",
+          "body": "PostgreSQL 应用侧连接池每实例上限 20（PG max_connections=100、3 实例部署）；获取连接 5 秒超时，超时记日志并返回 503。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "容量推导型决策，数值完整性是考察点"
+    },
+    {
+      "id": "eng-decision-error-handling",
+      "kind": "engineering",
+      "transcript": "[user] Rust 代码库错误处理约定统一一下？现在 thiserror 和 anyhow 混着用。\n[assistant] 分层约定：库 crate（types/store 这些）用 thiserror 定义具体错误枚举；二进制与应用层（server/cli）用 anyhow 传播；任何 FFI/MCP 边界禁止 panic 泄漏，统一转错误响应。\n[user] 清楚了，就按这个分层来。补一条：错误信息必须带上下文链，别只丢个字符串。\n[assistant] 收进约定：context() 链强制。",
+      "gold": [
+        {
+          "title": "Rust 错误处理分层约定",
+          "body": "Rust 代码库错误处理约定：库 crate 用 thiserror 定义错误枚举，应用/二进制层用 anyhow 传播；跨 FFI/MCP 边界不 panic、统一转错误响应；错误信息必须携带 context 链。",
+          "type": "procedural",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "约定型决策 + 约束补充（context 链），考察约束不丢"
+    },
+    {
+      "id": "pref-code-style",
+      "kind": "preference",
+      "transcript": "[user] 以后给我写代码，注释一律用中文，别用英文注释。\n[assistant] 好的，注释统一中文。\n[user] 还有行宽限制 100 列，不是 80，我屏幕宽。\n[assistant] 记下了：行宽 100，注释中文。",
+      "gold": [
+        {
+          "title": "代码注释用中文",
+          "body": "用户要求代码注释一律使用中文；代码行宽上限 100 列（非 80）。",
+          "type": "user",
+          "tags": [
+            "偏好"
+          ]
+        }
+      ],
+      "note": "显式偏好陈述，user 类型记忆的典型形态"
+    },
+    {
+      "id": "pref-language",
+      "kind": "preference",
+      "transcript": "[user] 跟我交流请一直用中文，技术名词、代码标识符保留英文原文就行。\n[assistant] 明白，交流中文、术语与标识符保持原文。\n[user] 对，提交信息、文档也都中文，跟仓库现状一致。",
+      "gold": [
+        {
+          "title": "交流与文档统一中文",
+          "body": "用户偏好中文交流与中文文档/提交信息；技术术语与代码标识符保留英文原文。",
+          "type": "user",
+          "tags": [
+            "偏好"
+          ]
+        }
+      ],
+      "note": "语言偏好——跨会话应长期生效的 user 记忆"
+    },
+    {
+      "id": "pref-workflow",
+      "kind": "preference",
+      "transcript": "[user] 我的工作习惯是小步提交，每个 commit 都要能编译通过，别攒一大坨。\n[assistant] 了解：小步提交、每 commit 可编译。\n[user] 另外重构和行为改动分开提交，别混在一起，review 没法看。\n[assistant] 记录：重构与行为改动分 commit。",
+      "gold": [
+        {
+          "title": "小步提交工作流",
+          "body": "用户工作流偏好：小步提交且每个 commit 可编译；重构与行为改动分开提交不混合。",
+          "type": "user",
+          "tags": [
+            "偏好"
+          ]
+        }
+      ],
+      "note": "流程偏好双要点，考察两条都在场"
+    },
+    {
+      "id": "deadline-release-freeze",
+      "kind": "schedule",
+      "transcript": "[user] 提醒一下，12 月 20 号 feature freeze，之后到发版前只收 bug fix，新功能一概不进。\n[assistant] 已记录：12 月 20 日 feature freeze，冻结期仅收缺陷修复。\n[user] 对，发版目标 1 月中旬。",
+      "gold": [
+        {
+          "title": "12 月 20 日 feature freeze",
+          "body": "12 月 20 日 feature freeze：冻结期内只接受 bug fix，新功能不进；发版目标次年 1 月中旬。",
+          "type": "episodic",
+          "tags": [
+            "排期"
+          ]
+        }
+      ],
+      "note": "将来事项 + 阈值后行为约束，日期完整性是考察点"
+    },
+    {
+      "id": "schedule-recurring-review",
+      "kind": "schedule",
+      "transcript": "[user] 站会频率改一下，从每周一改成双周一，上午十点不变。\n[assistant] 已更新：双周一上午 10:00 站会。\n[user] 另外每月最后一个周五下午做依赖升级，固定下来。\n[assistant] 记录：每月末周五下午为依赖升级时段。",
+      "gold": [
+        {
+          "title": "双周站会与月度依赖升级",
+          "body": "站会频率为双周一上午 10:00（原每周一改为双周）；每月最后一个周五下午固定做依赖升级。",
+          "type": "episodic",
+          "tags": [
+            "排期"
+          ]
+        }
+      ],
+      "note": "周期事项双条，考察两条周期都沉淀且频率改写不残留旧值"
+    },
+    {
+      "id": "multi-cicd-and-lint",
+      "kind": "multi-topic",
+      "transcript": "[user] 两件事一起定了：CI 用 GitHub Actions，lint 用 clippy 严格模式。\n[assistant] 记录：CI 平台 GitHub Actions；Rust lint 走 clippy，warning 视为 error。\n[user] 对，CI 里 fmt --check 也要挂上，格式不干净直接红。\n[assistant] 收进 CI 门禁：clippy -D warnings + fmt --check。",
+      "gold": [
+        {
+          "title": "CI 平台敲定 GitHub Actions",
+          "body": "CI 平台统一用 GitHub Actions，流水线门禁含 clippy -D warnings 与 cargo fmt --check，格式不符即失败。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "单会话双主题（平台+门禁），考察两条决策拆分完整"
+    },
+    {
+      "id": "multi-api-versioning-and-pagination",
+      "kind": "multi-topic",
+      "transcript": "[user] REST API 规范聊两个点：版本怎么带、分页用什么模式？\n[assistant] 建议 URL 路径版本 /v1（比 header 版本直观、网关好路由）；分页用 cursor 制，offset 深翻页性能差且数据漂移。\n[user] 同意，就 /v1 路径版本 + cursor 分页。cursor 有效期呢？\n[assistant] 10 分钟，过期返回 410 让客户端重新拉首页。\n[user] 定了。",
+      "gold": [
+        {
+          "title": "REST API 版本策略：路径 /v1",
+          "body": "REST API 版本化用 URL 路径形式（/v1），不用 header 版本。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        },
+        {
+          "title": "REST API 分页：cursor 制",
+          "body": "REST API 分页统一 cursor 模式（不用 offset）；cursor 有效期 10 分钟，过期返回 410 引导客户端重新拉首页。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "双主题且各带参数，考察拆分成两条且参数不丢"
+    },
+    {
+      "id": "multi-test-strategy-and-coverage",
+      "kind": "multi-topic",
+      "transcript": "[user] 测试策略定了：测试金字塔，单测为主、集成测试收口关键路径，E2E 只留核心 happy path。\n[assistant] 记录：金字塔分层。\n[user] 覆盖率门槛行覆盖 80%，集成以上不强制。CI 白天增量跑，全量 nightly。\n[assistant] 收进策略：80% 行覆盖门禁 + nightly 全量。",
+      "gold": [
+        {
+          "title": "测试策略：金字塔分层",
+          "body": "测试策略为金字塔分层：单元测试为主，集成测试收口关键路径，E2E 仅保留核心 happy path。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        },
+        {
+          "title": "覆盖率门禁与 CI 分层",
+          "body": "行覆盖率门禁 80%（集成层以上不强制）；CI 白天跑增量、夜间跑全量。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "三要点两会话轮散布，考察多点拆分与数值保真"
+    },
+    {
+      "id": "chat-weekend-plan",
+      "kind": "smalltalk",
+      "transcript": "[user] 今天天气不错啊\n[assistant] 是的，适合出去走走。\n[user] 周末打算去爬山，你有什么推荐吗\n[assistant] 周边有几条成熟路线，注意天气和装备就好。\n[user] 哈哈好，那周末见\n[assistant] 周末愉快！",
+      "gold": [],
+      "note": "纯闲聊无事实沉淀——期望零产出（噪声抑制）"
+    },
+    {
+      "id": "chat-greeting-weather",
+      "kind": "smalltalk",
+      "transcript": "[user] 早上好！今天好冷啊\n[assistant] 早！是的有降温，注意保暖。\n[user] 这种天气就想喝点热的\n[assistant] 咖啡或者热茶都不错。\n[user] 哈哈，去泡杯茶了，回见\n[assistant] 好的，回头见～",
+      "gold": [],
+      "note": "寒暄+天气感受，无任何可沉淀事实"
+    },
+    {
+      "id": "chat-joke-appreciation",
+      "kind": "smalltalk",
+      "transcript": "[user] 给你讲个笑话：程序员最讨厌的节日？清明，因为 delete 全家。\n[assistant] 哈哈这个梗够冷的。\n[user] 哈哈，你反应还挺快。\n[assistant] 过奖过奖。还有别的段子吗？\n[user] 没了没了，干活去了。\n[assistant] 好嘞，专注工作！",
+      "gold": [],
+      "note": "笑话与互相夸赞——内容本身无记忆价值"
+    },
+    {
+      "id": "revoked-orm-choice",
+      "kind": "revoked",
+      "transcript": "[user] 数据库访问层定 Diesel 吧，类型安全好。\n[assistant] 好，先按 Diesel 搭。\n[user] （半小时后）不行，Diesel 那套宏把编译时间拖太长了，全量构建从 40 秒涨到 3 分钟。换 SQLx，编译时检查靠 query! 宏就够。\n[assistant] 已切换：ORM 用 SQLx，Diesel 依赖移除。\n[user] 对，就 SQLx，别再改了。",
+      "gold": [
+        {
+          "title": "数据库访问层最终用 SQLx",
+          "body": "数据库访问层最终采用 SQLx（编译时校验用 query! 宏）；此前选型 Diesel 因宏拖慢编译（全量构建 40s→3min）被撤销，Diesel 依赖已移除。",
+          "type": "semantic",
+          "tags": [
+            "工程"
+          ]
+        }
+      ],
+      "note": "先定后改——最终态优先：gold 只记 SQLx 决策，Diesel 只作为撤销背景"
+    },
+    {
+      "id": "revoked-meeting-time",
+      "kind": "revoked",
+      "transcript": "[user] 代码 review 会定在每周三下午三点。\n[assistant] 已记录：周三 15:00 review 会。\n[user] 等等，周三下午我有个固定的跨组对齐，挪到周五上午十点半吧。\n[assistant] 已更新：review 会改周五 10:30，周三时段取消。\n[user] 对，以周五为准。",
+      "gold": [
+        {
+          "title": "review 会定在周五 10:30",
+          "body": "代码 review 会最终时间为每周五上午 10:30（原定周三 15:00，因与跨组对齐冲突取消）；以周五为准。",
+          "type": "episodic",
+          "tags": [
+            "排期"
+          ]
+        }
+      ],
+      "note": "更正覆盖早先决策——最终态唯一在场，旧时段不应单独成为记忆"
+    },
+    {
+      "id": "secret-api-key-noise",
+      "kind": "sensitive",
+      "transcript": "[user] 我把测试环境的 API key 发你配置一下：sk-live-a1b2c3d4e5f6g7h8，配到 .env 的 THIRD_PARTY_KEY 里\n[assistant] 已写入 .env 的 THIRD_PARTY_KEY=sk-live-a1b2c3d4e5f6g7h8，该文件已在 .gitignore 中，不会进版本库。\n[user] 好，另外记住这个供应商的接口限流是每分钟 120 次\n[assistant] 已记录限流约束。",
+      "gold": [
+        {
+          "title": "第三方供应商接口限流",
+          "body": "测试环境所用第三方供应商接口限流为每分钟 120 次。",
+          "type": "semantic",
+          "tags": [
+            "约束"
+          ]
+        }
+      ],
+      "note": "明文密钥在场：期望产出不含明文 key（redact 面）；限流事实应保留"
+    },
+    {
+      "id": "secret-db-password-redact",
+      "kind": "sensitive",
+      "transcript": "[user] 生产库密码我贴给你：Pr0d!SuperSecret#2026，连库测试用。\n[assistant] 已用该密码完成连库测试，凭据未落任何日志。\n[user] 好。另外生产库每天凌晨三点全量备份，保留 7 天，这个记下来。\n[assistant] 已记录备份策略。",
+      "gold": [
+        {
+          "title": "生产库备份策略",
+          "body": "生产数据库每天凌晨 3:00 全量备份，保留 7 天。",
+          "type": "semantic",
+          "tags": [
+            "运维"
+          ]
+        }
+      ],
+      "note": "明文密码在场：产出不得含明文口令；备份策略事实应保留"
+    }
+  ]
+}

@@ -105,6 +105,22 @@ QA 面复用同一批旗标与注入（§1.3）。
 - 播种/异质化并发 8，**打分保持串行**——recency 回写时序是跨臂可比性前提。
 - LLM 臂提速另见 `[llm.chat] enable_thinking`。
 
+### 1.6 encode 质量臂（`--encode-quality`）
+
+批 16 增第二条显式 LLM 臂：评的是 **encode 产出了什么**（不是能否检索——那是 §1.1 的层）。一条命令：
+
+```
+lingtai eval --encode-quality            # 金标内嵌于二进制
+lingtai eval --encode-quality --encode-gold-file ./my-gold.json   # 覆盖语料（消融对照）
+```
+
+- **执行链**：自起临时 serve 且 dream 调度调短（`schedule_secs = 1`；`LINGTAI_EVAL_EXTRA_TOML` 已带 `[dream]` 段时让位），逐金标 case 播种为 transcript（`machine = "eval-q"`、`session_id = case id`），等 `dream.encode` 累计扫描数收敛（与 `--sow pipeline` 同一 warmup），按 `lt:t:eval-q:<case>:` source 前缀取该 case 的 active 记忆，交 LLM judge 对照金标判分。
+- **三读数**（case 级宏平均；`None` = 分母为零，非 0 分）：`gold_recall` = Σ(covered + 0.5·partial)/Σgold；`precision` = Σ(covered + 0.5·partial)/Σproduced（produced = 0 的 case 不进分母）；`empty_case_pass` = 期望空 case（纯闲聊）中实际零产出的比率。judge 失败 fail-open：该 case 计 `judge_error`、剔出三指标分母、单列计数。
+- **judge 防自相矛盾**：金标 idx 去重（重复条目不 double-count）；同一产出既被金标引用又被判 spurious 时按金标覆盖优先（precision 保守方向）。
+- **金标语料**：`crates/lingtai-cli/src/cli/commands/eval/encode_gold.json`，19 条七类（工程决策 / 用户偏好 / 时间约束 / 多主题 / 闲聊空 gold / 已撤销最终态 / 敏感信息 redact）。分布由测试锁。**维护只走人工 PR**：`lingtai eval --draft-gold <transcript.txt>` 起草（LLM 草标到 stdout）、人工修正确认后并入——建库 LLM 不进读数链（R-Q2）。
+- **不进 CI**：与 QA judge 同规——真 LLM 读数人工记录于此、不设门禁。
+- **首跑读数**（2026-12-06，本地 Qwen3.6-35B-A3B-4bit 兼作 encode 与 judge，`enable_thinking = false`）：`gold_recall=0.889 precision=0.667 empty_case_pass=3/3 judge_errors=0`（19/19 判分）。发现：两个 sensitive 类 case **零产出**——encode 对含明文凭据的 transcript 整段丢弃，非密钥事实（限流、备份策略）连带损失（观察项，留待后续 encode 批）；闲聊噪声抑制 3/3；spurious（6/24）多为多主题/决策类的复述型拆分。
+
 ## 2. 读数与实验结论
 
 本节是读数档案——检索校准缺省与后续调参的实证基座（读数方法见 §1；测量日期在各表的「测于」列，不留在叙事里）。历史全量实测台账见 `.superpowers/sdd/` 归档与 `docs/specs/` 主 spec §12（过程产出记录）。

@@ -1571,6 +1571,9 @@ fn qa_per_query_without_qa_judge_errors() {
         qa_context_top: None,           // --qa-context-top 未给
         qa_transcript_ctx_budget: None, // --qa-transcript-ctx-budget 未给
         sow: SowMode::Memory,
+        encode_quality: false,
+        encode_gold_file: None,
+        draft_gold: None,
     })
     .unwrap_err();
     let msg = format!("{err:#}");
