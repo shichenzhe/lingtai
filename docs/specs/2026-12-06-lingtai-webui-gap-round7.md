@@ -40,6 +40,7 @@
 | 业界参照与默认裁决 | Langfuse trace↔observation 互链、Obsidian 反向链接、Mem0 记忆详情可溯源 conversation。记忆产品的核心信任感 = 可溯源。默认：① 指针按 `<kind>:<id>` 解析渲染为链接——`lt:t:` → `/app/transcripts/detail?id=`，指向记忆的族（`lt:e:`/`lt:promote:`/`lt:generalize:`/`lt:edit:`）→ `/app/memories/detail?id=`；② transcript 详情页新增「提炼产出」卡片，反查列出含该 source 的记忆 |
 | 数据面 | 不确定点预答：`/api/memories` 现无 `source` 过滤参数（`memories.js:2` 只 type&status&scope&limit&offset&include_expired）——默认后端加可选 `?source=` 过滤（业界标准 query filter 形态），双后端等价测试随动 |
 | 验收 | 任一 dream 产出记忆的 sources 可一键跳到底账原文；任一 transcript 详情页可见其提炼产出的记忆清单并逐条可跳；指针渲染不再出现裸 code 文本 |
+| **落地（b31/M108，2026-12-07）** | ✅ **三偏离记档（对预答）**：① 等值 → **前缀**语义——`lt:t:` 尾段 content-addressed hash16 不可枚举，等值不可用，前缀 `lt:t:<machine>:<session>:` 是 transcript 反查硬约束；② owner 参 → **view 参**——memories 面无 owner 列（归属按 scope 反解），行级授权走 `scope_view()` 四通道谓词 SQL 下推（与 list_memories_ranged 同视图同语义）；③ 数据面走**新窄契约** `list_memories_by_source` 而非扩既有 `memories_by_source_prefix`（后者是软失效联动内部口——无可见性/分页，侦察补确认在档），query_ir 谓词单源、双后端等价用例（session 边界/数组任一元素/view 门/分页窗）、契约无缺省实现。serve `?source=`：仅可与 status 组合，其余过滤参数同现 400 fail-closed；空串六参守卫。前端：memory-detail `sourceLink`（`lt:t:` → 会话详情页 UI 径 owner 恒取请求者身份不收 owner 参数——ui.rs 2026-11-30 既有裁决；五记忆族尾段 → 记忆详情页；其余族降级纯 code =「无落地页族除外」条款）+ transcript-detail 提炼产出卡（反查逐条可跳，失败静默空态；覆盖边界记档：反查只命中直接源自行，链式产物经 sources 二跳）+ 死键四处清除（excerpt/untrusted/content_len/created_at 均非 DTO 键面）。`a code` 色继承可辨识。api.md §1.1 双语 + static_ui M108 冒烟。test-all rc=0（2040 过，854s）+ accept-m3 ALL PASS |
 
 ### R7-C：待审积压感知——Sider badge + 可见时轮询
 
@@ -127,7 +128,7 @@
 | 批 | 主题 | 条目 | 说明 |
 |---|---|---|---|
 | b30（M107） | 审核闭环包 | R7-A + R7-C | ✅ **已落地（2026-12-07）**——conflicts 行内联双侧快照（stats 键侦察反转：现响应已含，零后端 badge 改动）；双栏对比 + 键盘流 + badge 落码，test-all rc=0 + accept-m3 ALL PASS |
-| b31（M108） | 溯源互链包 | R7-B | 后端面 = memories `?source=` 过滤 |
+| b31（M108） | 溯源互链包 | R7-B | ✅ **已落地（2026-12-07）**——指针可点 + 会话产出反查（?source= 前缀过滤窄路径，三偏离记档见 R7-B 落地行），test-all rc=0 + accept-m3 ALL PASS |
 | b32（M109） | 检索体验包 | R7-D + R7-E | 多数纯前端；后端面 = search 过滤/翻页参数（若缺） |
 | b33（M110） | 图谱可视化 | R7-F | vendored cytoscape；后端面 = 邻居查询（若缺） |
 | b34（M111） | 版本 diff | R7-G | 后端面 = versions 响应扩快照 |
