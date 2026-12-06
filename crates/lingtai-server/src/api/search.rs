@@ -29,6 +29,12 @@ pub(super) struct SearchQuery {
     /// 过滤跨字段 AND。
     not_type: Option<String>,
     not_scope: Option<String>,
+    /// tags 多值过滤（M99，REST-only——MCP wire 冻结）：逗号分段
+    ///（复用 [`split_multi_param`] 全规则：空段 400 / >64 段 400），
+    /// 列表内 OR（行 `tags` 数组任一命中，精确等值），与正面过滤
+    /// 跨字段 AND；检索面走门面候选过滤（不进 BM25 通道 SQL /
+    /// KnnFilter——与 NOT 同款后滤口径）。
+    tags: Option<String>,
     limit: Option<usize>,
     /// `?explain=1`（或 `true`）附每条命中的分路贡献分解
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
@@ -69,7 +75,10 @@ const MULTI_PARAM_MAX_SEGMENTS: usize = 64;
 /// 同路径（切分出一段）——行为零漂移。Err 装箱：[`Response`] ≥128 字节
 /// 而 Ok 侧窄（clippy result_large_err；调用方 `*resp` 解箱即返）。
 /// 分段数超 [`MULTI_PARAM_MAX_SEGMENTS`]（64）→ 400。
-fn split_multi_param(raw: Option<&str>, name: &str) -> Result<Option<Vec<String>>, Box<Response>> {
+pub(super) fn split_multi_param(
+    raw: Option<&str>,
+    name: &str,
+) -> Result<Option<Vec<String>>, Box<Response>> {
     let Some(raw) = raw else { return Ok(None) };
     let mut segs = Vec::new();
     for seg in raw.split(',') {
@@ -239,6 +248,12 @@ pub(super) async fn search(
         Ok(r) => r,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
+    // tags 多值切分（M99）——纯字符串列表（无枚举校验，逐段 trim
+    // 沿 split_multi_param 全规则）；None = 不过滤
+    let tags_list = match split_multi_param(p.tags.as_deref(), "tags") {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     // MemFilter type_/scope 多值列表（字段内 OR——core
     // 三路 OR-of-list 消费，Task 1 产物）；scope 段透传 trim 后原形
     // （Exact 即基串、Prefix 回填尾星——三面同语义逐段解析）。graph_hits
@@ -265,6 +280,7 @@ pub(super) async fn search(
                 })
                 .collect()
         }),
+        tags: tags_list,
         time,
         // TTL 过期行检索面缺省隐身；include_expired=true
         // 显式含过期（治理/巡检——与列表端点同参数名同语义）

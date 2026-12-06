@@ -90,7 +90,10 @@ lingtai/
 │   │   │                #   guard + periodic probe
 │   │   ├── query_ir.rs  #   dialect IR (batch 3): Dialect (Sqlite/Pg) + MemQuery +
 │   │   │                #   build_memories_where — the list_memories WHERE clause is
-│   │   │                #   built once here, both backends consume it
+│   │   │                #   built once here, both backends consume it; M99: the tags
+│   │   │                #   multi-value OR predicate joins the clause chain (SQLite
+│   │   │                #   json_each / PG jsonb_array_elements_text symmetric forms,
+│   │   │                #   zero new BoundArg variants)
 │   │   ├── purge_ir.rs  #   purge cascade IR (batch 3): one FK-ordered shared table
 │   │   │                #   list + per-table DELETE text; both backends loop it
 │   │   ├── tpointer_store.rs  # display-semantics pointer resolver (couples
@@ -1046,6 +1049,7 @@ query ──┬─> BM25 road (single wiring point Lingtai::bm25_channel) ──
 - **over-fetch CAP** = `min(200, max(recall, 3×limit))` (recall = the two roads' recall slots, `[search] hybrid_recall` default 30; the unfiltered branch uses bare slots):
   - while scope/time filters are in flight both roads widen their windows, filtering happens before fusion, and truncation semantics stay consistent with the row-level-gate doctrine;
   - when **private roots are in flight** (scope_meta holds private rows) the visibility predicate counts as a filter in flight and both roads (the fusion road and the pure-BM25 degraded road) widen their windows by the same multiplier/cap — the smaller the visible subset's share, the wider the window, widening until `limit` fills (an identity merge into the existing view trigger — zero new behavior).
+- **tags multi-value filter (M99, REST-only)**: `MemFilter.tags` (comma-separated, within-list OR) joins the same closed loop as NOT/time — the candidate assembly retains only rows whose tags array contains any listed value (the candidate set is the filtered set), so the BM25 road flips to membership filtering and the vector road's by_id assembly drops misses automatically; `KnnFilter`/pg_search SQL/the tantivy query tree stay frozen, and tags in flight triggers the same over-fetch widening + fail-closed degradation split as the other candidate-side filters. The list face (`GET /api/memories?tags=`) takes a different road entirely — the predicate pushes down into the shared query IR on both backends.
 - **Deferred**: tantivy boolean-filter push-down (composing per-request boolean filters into the index query — symmetric to the pg_search SQL push-down, zero materialization); trigger condition: private deployments' coverage share grows past what widening can compensate.
 - Degradation: no `[llm.embedding]` → pure BM25; no reranker → no reranking; vector dims must match the model (`dims` default 1024).
 - **explain**: `/api/search?explain=1` attaches `{bm25_rank?, vec_rank?, rrf, recency_boost?, confidence_w, final}` to each hit (fields for missing roads are simply absent; identity tests lock this in). REST-only optional parameter.

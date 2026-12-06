@@ -1,4 +1,4 @@
-# Milestone Index (M1–M98 + DDD restructure batches 0–15b)
+# Milestone Index (M1–M99 + DDD restructure batches 0–15b)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
@@ -6,7 +6,7 @@
 > the code and the live docs/ panels are authoritative. Chinese counterpart:
 > [milestones.zh-CN.md](milestones.zh-CN.md).
 
-## 1. Product milestones (M1–M98)
+## 1. Product milestones (M1–M99)
 
 | Milestone | Theme | Landing |
 |---|---|---|
@@ -108,6 +108,7 @@
 | M96 | Prospective memory (trigger_at/fired_at + REST ack/due + mem_ack) | merge 8feca11 |
 | M97 | Bilingual i18n (Web UI + CLI dual-language + core primitives + rust-i18n) | merge 78a1ba5 |
 | M98 | Observability base (`/metrics` Prometheus face + LLM token meters + eval latency keys + lenient judge arm) | branch m98-observability |
+| M99 | Retrieval filters (MCP `memory_search` since/until additive keys + REST `tags=` multi-value — list SQL push-down / search candidate-side filtering) | branch m99-retrieval-filters |
 
 ## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 

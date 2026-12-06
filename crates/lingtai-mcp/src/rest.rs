@@ -518,7 +518,7 @@ impl RestBackend {
         limit: usize,
     ) -> std::result::Result<Vec<MemoryDto>, SearchError> {
         Ok(self
-            .search_fetch_graded(query, type_, scope, limit)
+            .search_fetch_graded(query, type_, scope, None, None, limit)
             .await?
             .hits)
     }
@@ -536,18 +536,23 @@ impl RestBackend {
         scope: Option<&str>,
         limit: usize,
     ) -> std::result::Result<(Vec<MemoryDto>, Vec<TranscriptHitDto>), SearchError> {
-        let resp = self.search_fetch_graded(query, type_, scope, limit).await?;
+        let resp = self
+            .search_fetch_graded(query, type_, scope, None, None, limit)
+            .await?;
         Ok((resp.hits, resp.transcript_hits))
     }
 
     /// `/api/search` 的取数本体（两 trait/CLI 口共用单点）：GET + 解码
     /// 完整响应（`hits` + additive `graph_hits`——键缺席解码为
-    /// 空集，旧服务端零破坏）。
+    /// 空集，旧服务端零破坏）。`since`/`until`（M99）非 None 时
+    /// append 到 query（serve 端校验——非法 400 原样上抛）。
     async fn search_fetch_graded(
         &self,
         query: &str,
         type_: Option<&str>,
         scope: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
         limit: usize,
     ) -> std::result::Result<SearchResponse, SearchError> {
         let mut url = self
@@ -563,6 +568,12 @@ impl RestBackend {
             }
             if let Some(s) = scope {
                 q.append_pair("scope", s);
+            }
+            if let Some(v) = since {
+                q.append_pair("since", v);
+            }
+            if let Some(v) = until {
+                q.append_pair("until", v);
             }
             q.append_pair("limit", &limit.max(1).to_string());
         }
@@ -622,7 +633,7 @@ impl MemoryBackend for RestBackend {
         // transcript_hits 同款中继（serve 已渲染——snippet 直通
         // 不重渲染；空集 → 键缺席）。
         let resp = self
-            .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), 20)
+            .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), None, None, 20)
             .await
             .map_err(Into::<anyhow::Error>::into)?;
         Ok(MemorySearchResponse {
@@ -634,16 +645,28 @@ impl MemoryBackend for RestBackend {
 
     /// 身份感知检索覆写：rest 形态身份在 serve 端按呈递
     /// token 解析（transcript 通道 owner 锚由服务端 guard 承担）——
-    /// 显式委托 [`Self::search`]。批 11 起 trait 零缺省实现
-    /// （spec §5.2——语义与原缺省体逐字节同）。
+    /// 显式委托 [`Self::search`]。`since`/`until`（M99）raw 串 append
+    /// 到 `/api/search` query——校验/归一在 serve 端（非法 400 →
+    /// `SearchError::Http` → 工具层 err_data）。批 11 起 trait 零缺省
+    /// 实现（spec §5.2——语义与原缺省体逐字节同）。
     async fn search_as(
         &self,
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
         _owner: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
     ) -> Result<MemorySearchResponse> {
-        self.search(query, type_, scope).await
+        let resp = self
+            .search_fetch_graded(query, type_.as_deref(), scope.as_deref(), since, until, 20)
+            .await
+            .map_err(Into::<anyhow::Error>::into)?;
+        Ok(MemorySearchResponse {
+            hits: resp.hits,
+            graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
+            transcript_hits: (!resp.transcript_hits.is_empty()).then_some(resp.transcript_hits),
+        })
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryDto>> {

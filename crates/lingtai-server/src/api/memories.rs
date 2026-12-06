@@ -675,6 +675,8 @@ pub(super) struct ListQuery {
     r#type: Option<String>,
     status: Option<String>,
     scope: Option<String>,
+    /// tags 多值过滤（逗号分段，列表内 OR）——M99。
+    tags: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     since: Option<String>,
@@ -758,6 +760,13 @@ pub(super) async fn list_memories(
     // 行为零漂移）。显式 ACL 行覆盖 personal 默认私有（行>默认
     // ——谓词 IN 子句即覆盖路径）。
     let view = guard.scope_view();
+    // tags 多值切分（逗号分段；空段/超 64 段 400——与
+    // /api/search 的 type 同款严格式，M99）。切分先于 async 块
+    // （块体类型是 Result，Response 早退须在外层）
+    let tags_list = match crate::api::search::split_multi_param(p.tags.as_deref(), "tags") {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let res: anyhow::Result<Vec<MemoryDto>> = async {
         // type/scope 列表形（单值 vec 同旧语义——REST 多值解析是
         // Task 2 的事，本处机械适配形态）。list 面 wire 不扩
@@ -772,6 +781,7 @@ pub(super) async fn list_memories(
                 scope_list.as_deref(),
                 None,
                 None,
+                tags_list.as_deref(),
                 view.as_ref(),
                 range.as_ref(),
                 // 缺省滤 TTL 过期行；include_expired=true

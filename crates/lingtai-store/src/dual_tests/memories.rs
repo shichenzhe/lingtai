@@ -43,14 +43,16 @@ async fn memory_ttl_semantics_pg() {
     );
     // 列表 exclude 面隐身 / 全量面可见
     let vis = s
-        .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+        .list_memories_ranged(None, None, None, None, None, None, None, None, true, 100, 0)
         .await
         .unwrap();
     let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
     assert!(!ids.contains(&e.id.as_str()), "过期行 exclude 面隐身");
     assert!(ids.contains(&l.id.as_str()) && ids.contains(&f.id.as_str()));
     let all = s
-        .list_memories_ranged(None, None, None, None, None, None, None, false, 100, 0)
+        .list_memories_ranged(
+            None, None, None, None, None, None, None, None, false, 100, 0,
+        )
         .await
         .unwrap();
     assert_eq!(all.len(), 3, "全量面不过滤");

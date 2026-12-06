@@ -58,14 +58,16 @@ async fn memory_ttl_semantics() {
     );
     // 列表：exclude_expired=true（REST 缺省）→ 过期行隐身
     let vis = s
-        .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+        .list_memories_ranged(None, None, None, None, None, None, None, None, true, 100, 0)
         .unwrap();
     let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
     assert!(!ids.contains(&e.id.as_str()), "过期行 exclude 面隐身");
     assert!(ids.contains(&l.id.as_str()) && ids.contains(&f.id.as_str()));
     // 列表：exclude_expired=false（dream/watch 全量面）→ 全可见（零漂移）
     let all = s
-        .list_memories_ranged(None, None, None, None, None, None, None, false, 100, 0)
+        .list_memories_ranged(
+            None, None, None, None, None, None, None, None, false, 100, 0,
+        )
         .unwrap();
     assert_eq!(all.len(), 3, "全量面不过滤");
     // 归一工具非法臂：非 RFC3339 → Invalid（写入面 fail-fast 400）
@@ -158,7 +160,7 @@ async fn memories_ttl_self_heal() {
     gone.expires_at = Some(crate::backend::normalize_expires_at("2020-01-01T00:00:00Z").unwrap());
     let g = s2.add_memory(&gone).unwrap();
     let vis = s2
-        .list_memories_ranged(None, None, None, None, None, None, None, true, 100, 0)
+        .list_memories_ranged(None, None, None, None, None, None, None, None, true, 100, 0)
         .unwrap();
     let ids: Vec<&str> = vis.iter().map(|m| m.id.as_str()).collect();
     assert!(

@@ -2567,3 +2567,60 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     server.verify().await;
     Ok(())
 }
+
+/// M99（R4-B1）：search_as 的 since/until raw 串透传——append 到
+/// `/api/search` query（serve 端校验/归一，本面纯转发）；均 None
+/// 时两键缺席（零漂移锚——既有请求 URL 不变）。
+#[tokio::test]
+async fn rest_backend_search_as_since_until_passthrough() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "x"))
+        .and(query_param("limit", "20"))
+        .and(query_param("since", "2026-01-01T00:00:00Z"))
+        .and(query_param("until", "2026-02-01T00:00:00Z"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "hits": [dto_json("01ARZ3NDEKTSV4RRFFQ69G5FAV")]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // None 形态：两键缺席（query_param 不匹配 absent——单独 mock 承接）
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .and(query_param("q", "x"))
+        .and(query_param("limit", "20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "hits": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let b = RestBackend {
+        base: reqwest::Url::parse(&server.uri()).unwrap(),
+        auth_token: None,
+
+        timeout: None,
+    };
+    // 双键透传（mock 精确匹配两 query_param——缺一即 404 由 wiremock 兜）
+    let out = b
+        .search_as(
+            "x",
+            None,
+            None,
+            None,
+            Some("2026-01-01T00:00:00Z"),
+            Some("2026-02-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.hits.len(), 1);
+    // None 形态两键缺席
+    let out = b
+        .search_as("x", None, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(out.hits.is_empty());
+}

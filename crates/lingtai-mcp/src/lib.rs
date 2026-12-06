@@ -422,7 +422,12 @@ pub trait MemoryBackend: Send + Sync {
     /// 写归属零漂移约束，读面新通道无此约束、以两面对齐优先）；
     /// `None` = 无身份（direct 面回落配置 trusted-operator / rest 面由
     /// serve 按 token 解析——rest 实现显式委托 [`MemoryBackend::search`]，
-    /// 身份在服务端解析本面无额外动作）。批 11 起 trait 方法零缺省实现
+    /// 身份在服务端解析本面无额外动作）。`since`/`until`（M99）：
+    /// raw RFC3339 串透传（与 REST `/api/search` 同名参数同语义——
+    /// `created_at` 闭区间；均 None = 不过滤零漂移）——direct 面
+    /// [`lingtai_types::query::TimeRange::parse_opt`] 归一（非法 → invalid_params），rest 面
+    /// append 到 query 串由 serve 端校验（错误语义两形态同源）。
+    /// 批 11 起 trait 方法零缺省实现
     /// （spec §5.2——编译期强制两形态覆盖）。
     async fn search_as(
         &self,
@@ -430,6 +435,8 @@ pub trait MemoryBackend: Send + Sync {
         type_: Option<String>,
         scope: Option<String>,
         owner: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
     ) -> anyhow::Result<MemorySearchResponse>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<MemoryDto>>;
     /// skill 目录面：active procedural 记忆专属列表——skill_list
@@ -864,6 +871,15 @@ struct MemorySearchParams {
     type_: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    /// created_at 检索下界（RFC3339 **带时区**，闭区间，M99）——省略
+    /// = 不过滤；非法/无时区 = invalid_params（与 REST `/api/search`
+    /// 同名参数同语义，两面对齐）。
+    #[serde(default)]
+    since: Option<String>,
+    /// created_at 检索上界（RFC3339 **带时区**，闭区间，M99）——省略
+    /// = 不过滤；非法/无时区 = invalid_params。
+    #[serde(default)]
+    until: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1008,7 +1024,9 @@ struct ReminderAckResponse {
 
 #[tool_router(router = tool_router)]
 impl MemServer {
-    /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope 过滤。
+    /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope
+    /// 过滤；`since`/`until`（M99，可选 RFC3339 带时区）按 created_at
+    /// 闭区间过滤。
     /// 响应为 `{hits, graph_hits?}` 包络（见 [`MemorySearchResponse`]）；
     /// 扩 `transcript_hits?`（transcripts 段检索独立上下文块，
     /// `[search] transcript_enabled` 开启的部署才出现——缺省键缺席）。
@@ -1017,7 +1035,7 @@ impl MemServer {
     /// 子树前缀搜索放行——resolve_scope 第 17 臂）。
     #[tool(
         name = "memory_search",
-        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters. Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with memory_get/source_view. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project, adjacent?} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation. adjacent (when the server sets adjacent_w > 0) attaches the surrounding ±w turns of the same session in chronological order (score 0 — context, not hits)."
+        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters; optional since/until (RFC3339 with timezone, closed interval on created_at). Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with memory_get/source_view. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project, adjacent?} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation. adjacent (when the server sets adjacent_w > 0) attaches the surrounding ±w turns of the same session in chronological order (score 0 — context, not hits)."
     )]
     async fn memory_search(
         &self,
@@ -1045,7 +1063,14 @@ impl MemServer {
         // 回落配置 trusted-operator，rest 面由 serve 按 token 解析）。
         let t_owner = identity.0.as_ref().map(|m| m.user.clone());
         self.backend
-            .search_as(&p.query, p.type_, scope, t_owner.as_deref())
+            .search_as(
+                &p.query,
+                p.type_,
+                scope,
+                t_owner.as_deref(),
+                p.since.as_deref(),
+                p.until.as_deref(),
+            )
             .await
             .map(Json)
             .map_err(err_data)

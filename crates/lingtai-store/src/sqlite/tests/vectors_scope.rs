@@ -168,6 +168,7 @@ fn list_memories_ranged_view_mixed_case_scope_is_not_personal() {
             None,
             None,
             None,
+            None,
             Some(&view),
             None,
             false,
@@ -200,6 +201,7 @@ fn list_memories_ranged_view_mixed_case_scope_is_not_personal() {
     let alice = ScopeView::new("alice", Vec::new(), Vec::new(), Vec::new());
     let a_vis = s
         .list_memories_ranged(
+            None,
             None,
             None,
             None,
@@ -443,6 +445,7 @@ fn list_scope_prefix_and_visible_combination() {
             Some(&["personal:*".to_string()][..]),
             None,
             None,
+            None,
             Some(&view),
             None,
             false,
@@ -459,6 +462,7 @@ fn list_scope_prefix_and_visible_combination() {
             None,
             None,
             Some(&["team:eng*".to_string()][..]),
+            None,
             None,
             None,
             Some(&view),
@@ -565,6 +569,7 @@ fn list_time_range_closed_boundaries_pagination_and_tz_equivalence() {
             None,
             None,
             None,
+            None,
             Some(r),
             false,
             limit,
@@ -617,7 +622,9 @@ fn list_time_range_closed_boundaries_pagination_and_tz_equivalence() {
 
     // None 区间 = 原语义零漂移（全量 5 条）
     let got = s
-        .list_memories_ranged(None, None, None, None, None, None, None, false, 100, 0)
+        .list_memories_ranged(
+            None, None, None, None, None, None, None, None, false, 100, 0,
+        )
         .unwrap();
     assert_eq!(got.len(), 5);
 }
@@ -651,6 +658,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             None,
             None,
             None,
+            None,
             Some(&r),
             false,
             100,
@@ -665,6 +673,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             None,
             Some(&MemoryStatus::Active),
             Some(&["team:eng*".to_string()][..]),
+            None,
             None,
             None,
             None,
@@ -685,6 +694,7 @@ fn list_time_range_combines_scope_status_and_acl() {
             None,
             None,
             None,
+            None,
             Some(&r),
             false,
             100,
@@ -697,6 +707,7 @@ fn list_time_range_combines_scope_status_and_acl() {
     let view = ScopeView::new("bob", vec![], Vec::new(), Vec::new());
     let got = s
         .list_memories_ranged(
+            None,
             None,
             None,
             None,
@@ -755,7 +766,7 @@ fn list_not_filter_type_scope_and_combination() {
                 not_types: Option<&[MemoryType]>,
                 not_scopes: Option<&[String]>| {
         s.list_memories_ranged(
-            types, None, scopes, not_types, not_scopes, None, None, false, 100, 0,
+            types, None, scopes, not_types, not_scopes, None, None, None, false, 100, 0,
         )
         .unwrap()
     };
@@ -820,6 +831,7 @@ fn list_not_filter_type_scope_and_combination() {
             None,
             None,
             Some(&["*".to_string()][..]),
+            None,
             None,
             None,
             false,

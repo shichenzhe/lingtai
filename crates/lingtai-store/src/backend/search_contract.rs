@@ -91,6 +91,14 @@ pub struct MemFilter {
     /// 完全一致，含段级星前缀）——`NOT (任一段命中)`；None/空列表 =
     /// 不排除。
     pub not_scope: Option<Vec<String>>,
+    /// tags 多值过滤（M99 REST `tags=` 面）——列表内 OR（行 `tags`
+    /// 数组含任一即命中，精确等值），跨字段 AND；None = 不过滤。
+    /// 消费面 = 门面候选过滤（load_candidates retain 收口——BM25
+    /// 路成员资格滤 + 向量路 by_id 成员滤随之生效）；KnnFilter /
+    /// pg_search SQL / tantivy 查询树**不扩展**（与 NOT 同款后滤
+    /// 口径——过滤项占召回槽位不补拉，3× over-fetch + CAP 钳制扩窗）。
+    /// REST-only 入参，MCP wire 不加。
+    pub tags: Option<Vec<String>>,
     /// created_at 闭区间：Some 自带至少一界（空区间由
     /// [`TimeRange::parse_opt`] 折叠为 None）。
     pub time: Option<crate::backend::TimeRange>,
@@ -108,10 +116,10 @@ impl MemFilter {
     /// conflict/archived → 空集（对任何检索不可见，与 [`Indexer::search`]
     /// 的状态规则同口径，归一在门面 hybrid_search 的 early-return 之后
     /// 属双保险）。type/scope 原样透传（列表形态，OR 语义由
-    /// 各后端下推消费）。`not_type`/`not_scope` **不进本
-    /// 面**（KnnFilter 维持现状）——向量候选的 NOT 排除由门面在融合
-    /// 管线候选面后滤承担（召回窗口固定，排除项占槽不补拉——利用率
-    /// 降记档于递延池）。
+    /// 各后端下推消费）。`not_type`/`not_scope`/`tags` **不进本
+    /// 面**（KnnFilter 维持现状）——向量候选的 NOT 排除与 tags
+    /// 过滤由门面在融合管线候选面后滤承担（召回窗口固定，排除/
+    /// 过滤项占槽不补拉——利用率降记档于递延池）。
     pub fn knn_filter(&self) -> crate::backend::KnnFilter {
         let statuses = match &self.status {
             Some(s @ (MemoryStatus::Active | MemoryStatus::Pending)) => vec![s.clone()],

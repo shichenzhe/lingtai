@@ -261,7 +261,7 @@ impl PgStore {
         offset: u32,
     ) -> anyhow::Result<Vec<Memory>> {
         self.list_memories_ranged(
-            type_, status, scope, not_type, not_scope, None, None, false, limit, offset,
+            type_, status, scope, not_type, not_scope, None, None, None, false, limit, offset,
         )
         .await
     }
@@ -278,6 +278,7 @@ impl PgStore {
         scope: Option<&[String]>,
         not_type: Option<&[MemoryType]>,
         not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
@@ -290,6 +291,7 @@ impl PgStore {
             scope,
             not_type,
             not_scope,
+            tags,
             view,
             range,
             exclude_expired,
@@ -852,6 +854,7 @@ impl PgStore {
         scope: Option<&[String]>,
         not_type: Option<&[MemoryType]>,
         not_scope: Option<&[String]>,
+        tags: Option<&[String]>,
         view: Option<&ScopeView>,
         range: Option<&TimeRange>,
         exclude_expired: bool,
@@ -874,6 +877,7 @@ impl PgStore {
             status,
             scopes: sels.as_deref(),
             not_scopes: not_sels.as_deref(),
+            tags,
             view,
             range,
             exclude_expired,

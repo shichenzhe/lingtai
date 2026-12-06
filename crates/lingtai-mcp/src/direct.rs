@@ -29,6 +29,7 @@ use lingtai_types::model::{
     CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
 };
 use lingtai_types::pointer::PointerResolution;
+use lingtai_types::query::TimeRange;
 
 use crate::{
     GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
@@ -239,8 +240,9 @@ impl MemoryBackend for DirectBackend {
     ) -> Result<MemorySearchResponse> {
         // DRY 委托 [`Self::search_as`] 的 None 形态（配置 owner
         // 现状语义单点收口在 search_as 覆写，两法不异化——
-        // propose_edit → propose_edit_as 同款先例）
-        self.search_as(query, type_, scope, None).await
+        // propose_edit → propose_edit_as 同款先例；时间键 M99
+        // 仅 memory_search 工具面，search 面 None 不过滤零漂移）
+        self.search_as(query, type_, scope, None, None, None).await
     }
 
     /// direct 面覆写：双通道检索——memories（hybrid）+
@@ -252,14 +254,24 @@ impl MemoryBackend for DirectBackend {
     /// 用户名)` 工具层身份钳制产物 / `None` 配置 trusted-operator）；
     /// top_k 取门面独立槽（`transcript_top_k`，不与 memories 的 20 共享
     /// ——spec §1.2）；disabled 门在门面内收口（恒空 → 键缺席）。
+    /// `since`/`until`（M99）：raw 串经 [`TimeRange::parse_opt`] 归一
+    /// 进 MemFilter.time——非法/空串 → invalid_params（与 REST 同名
+    /// 参数 400 语义同源；MCP wire 冻结就此解冻）。
     async fn search_as(
         &self,
         query: &str,
         type_: Option<String>,
         scope: Option<String>,
         owner: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
     ) -> Result<MemorySearchResponse> {
         let type_ = type_.map(|t| MemoryType::from_str(&t)).transpose()?;
+        let time = TimeRange::parse_opt(since, until).map_err(|e| {
+            anyhow::Error::new(CoreError::Invalid(format!(
+                "parameter since/until invalid: {e}"
+            )))
+        })?;
         // MemFilter type_/scope 列表化——MCP wire 冻结单值，
         // 构造点机械 vec 化（vec![单值] 与旧单值同语义，行为零漂移）。
         // graph_hits 锚定仍吃原始 scope 参数（单值 raw 串）。
@@ -268,12 +280,15 @@ impl MemoryBackend for DirectBackend {
             status: None,
             scope: scope.clone().map(|s| vec![s]),
             // MCP wire 冻结——memory_search 不加 not 参数（REST-only，
-            // 沿 explain/since 先例），恒 None
+            // 沿 explain 先例），恒 None
             not_type: None,
             not_scope: None,
-            // MCP wire 冻结（沿 explain 的 REST-only 先例）：
-            // memory_search 不加时间参数，恒 None
-            time: None,
+            // tags MCP wire 冻结（REST-only，M99 裁决——R4-B2 backlog
+            // 原文 REST 面；not_* 同口径），恒 None
+            tags: None,
+            // M99 解冻：since/until additive 时间键（非法 → 上方
+            // invalid_params；均 None = 不过滤零漂移）
+            time,
             // TTL 过期行检索面缺省隐身（false——与 REST
             // /api/search 缺省同口径；wire 不加开关键，治理面走 REST）
             include_expired: false,
@@ -383,6 +398,7 @@ impl MemoryBackend for DirectBackend {
                 Some(&[MemoryType::Procedural]),
                 Some(&MemoryStatus::Active),
                 scope_list.as_deref(),
+                None,
                 None,
                 None,
                 None,

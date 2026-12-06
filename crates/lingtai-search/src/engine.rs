@@ -185,7 +185,9 @@ struct SearchPlan<'a> {
     /// 最终返回共用。
     rewritten: Option<String>,
     /// 阶段 3（通道分派）产物：prefilter 判定基元、召回窗与部件快照
-    /// （tuning 读点位置与原序一致）。
+    /// （tuning 读点位置与原序一致）。not_filter = 候选面过滤
+    /// （NOT 排除 ∪ tags 过滤，M99）在场——BM25 命中须按 by_id
+    /// 成员资格滤除（候选集已收口）。
     time: Option<&'a TimeRange>,
     not_filter: bool,
     recall: usize,
@@ -982,7 +984,11 @@ impl SearchEngine {
         let private_in_flight = plan.view.is_some_and(|v| v.private_roots_in_flight());
         let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
             || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
-        let prefilter = plan.view.is_some() || private_in_flight || time.is_some() || not_filter;
+        // tags 过滤在场同触发面（M99——候选超采同款 3×/CAP：
+        // 过滤项占召回槽位不补拉，倍率为 limit 窗预留存活候选）
+        let tags_filter = f.tags.as_ref().is_some_and(|v| !v.is_empty());
+        let prefilter =
+            plan.view.is_some() || private_in_flight || time.is_some() || not_filter || tags_filter;
         let tuning = self.tuning();
         let hybrid_recall = tuning.hybrid_recall;
         let recall = if prefilter {
@@ -1013,7 +1019,9 @@ impl SearchEngine {
             return Ok(Some((hits, rewritten, plan.rewritten_time.clone())));
         };
         plan.time = time;
-        plan.not_filter = not_filter;
+        // NOT 排除与 tags 过滤（M99）同归候选面滤除触发——BM25 命中
+        // 按成员资格滤（load_candidates 已收口两族）
+        plan.not_filter = not_filter || tags_filter;
         plan.recall = recall;
         plan.tuning = tuning;
         plan.reranker = reranker;
@@ -1399,15 +1407,18 @@ impl SearchEngine {
         // 同款倍率/上限——view 在场本就覆盖（恒等子句，触发面自明）。
         // NOT 排除在场同触发面（候选超采记档倍率 = 同款 3×/CAP，
         // 与融合路 prefilter 对称——排除项占召回槽位不补拉）。
+        // tags 过滤（M99）同款（候选过滤收口，不进 BM25 通道 SQL）。
         let time = f.time.as_ref().filter(|t| !t.is_empty());
         let private_in_flight = view.is_some_and(|v| v.private_roots_in_flight());
         let not_filter = f.not_type.as_ref().is_some_and(|v| !v.is_empty())
             || f.not_scope.as_ref().is_some_and(|v| !v.is_empty());
-        let mult = if view.is_some() || private_in_flight || time.is_some() || not_filter {
-            3
-        } else {
-            1
-        };
+        let tags_filter = f.tags.as_ref().is_some_and(|v| !v.is_empty());
+        let mult =
+            if view.is_some() || private_in_flight || time.is_some() || not_filter || tags_filter {
+                3
+            } else {
+                1
+            };
         let hybrid_recall = self.tuning().hybrid_recall;
         let window = BM25_WEIGHT_WINDOW_CAP.min(limit.max(hybrid_recall).saturating_mul(mult));
         // 纯 BM25 降级路同经 [`Self::bm25_channel`] 分路（pg_search
@@ -1432,7 +1443,9 @@ impl SearchEngine {
         // 分流**：view/time 在场 → 上抛（fail-closed 原语义，权限/时间
         // 面不得放行未过滤结果）；NOT 在场 → 同上抛（rebase 裁定：
         // 排除语义要求候选集完整才能判「非排除」，放行未过滤结果=可能
-        // 泄漏被排除行——与 view/time 同为正确性面 fail-closed）；仅
+        // 泄漏被排除行——与 view/time 同为正确性面 fail-closed）；
+        // tags 过滤在场 → 同上抛（M99——过滤语义要求候选集完整才能
+        // 判「不含目标 tag」，与 NOT 同臂）；仅
         // TTL 面在场 → 降级不滤（元数据不可得 = 无法判过期，与缺项保活
         // 同款 fail-open——可用性面不阻断检索，TouchFail 注入面回归锁定）。
         let ttl_gate = !f.include_expired
@@ -1442,11 +1455,11 @@ impl SearchEngine {
                 .has_ttl_memories()
                 .await
                 .unwrap_or(true);
-        if view.is_some() || time.is_some() || ttl_gate || not_filter {
+        if view.is_some() || time.is_some() || ttl_gate || not_filter || tags_filter {
             let candidates = match self.load_candidates(f).await {
                 Ok(c) => c,
                 Err(e) => {
-                    if view.is_some() || time.is_some() || not_filter {
+                    if view.is_some() || time.is_some() || not_filter || tags_filter {
                         return Err(e);
                     }
                     tracing::warn!(
@@ -1482,10 +1495,11 @@ impl SearchEngine {
                     Some(m) => m.expires_at.as_deref().is_none_or(|e| e > now.as_str()),
                 });
             }
-            // NOT 排除——候选集（SQL NOT 下推）已不含排除行，
-            // 按成员资格滤除（BM25 面不感知 NOT，排除在此收口；缺项
+            // NOT 排除与 tags 过滤（M99）——候选集已收口两族
+            // （SQL NOT 下推 + Rust tags retain），按成员资格滤除
+            // （BM25 面不感知两族，排除在此收口；缺项
             // fail-closed 同判——与融合路同口径）
-            if not_filter {
+            if not_filter || tags_filter {
                 hits.retain(|h| by_id.contains_key(h.id.as_str()));
             }
         }
@@ -1943,6 +1957,13 @@ impl SearchEngine {
             .filter(|m| match &f.status {
                 Some(s) => m.status == *s,
                 None => matches!(m.status, MemoryStatus::Active | MemoryStatus::Pending),
+            })
+            // tags 多值过滤收口点（M99）：候选集即过滤集——BM25 路
+            // 成员资格滤与向量路 by_id 成员滤随本 retain 双双生效
+            // （KnnFilter/BM25 通道 SQL 不扩展，与 NOT 同款后滤口径）
+            .filter(|m| match &f.tags {
+                Some(want) => want.iter().any(|t| m.tags.iter().any(|h| h == t)),
+                None => true,
             })
             .collect())
     }

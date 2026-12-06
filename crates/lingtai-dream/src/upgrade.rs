@@ -483,6 +483,8 @@ async fn cluster_candidates(
             scope: None,
             not_type: None,
             not_scope: None,
+            // dream 相似检索语义固化（无 tags 过滤面）
+            tags: None,
             time: None,
             // （快审改口）：bm25_search 路径不消费 include_expired
             // （索引检索不载元数据——dream 面天然含过期行 = 治理全量，
