@@ -84,7 +84,21 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         qa_context_top,
         qa_transcript_ctx_budget,
         sow,
+        encode_quality,
+        encode_gold_file,
+        draft_gold,
     } = args;
+    // encode 质量臂 / 建库模式分派（批 16）：与检索评测主链互斥
+    // （clap conflicts 已拦组合；此处分派先于任何数据集/serve 动作，
+    // 自建 runtime——主链 rt 在其后才构造）。
+    if let Some(path) = draft_gold {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(encode_quality::run_draft(&path));
+    }
+    if encode_quality {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(encode_quality::run_eval(encode_gold_file.as_deref(), json));
+    }
     // 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
     // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/
     // 读 env；文案与 --embedding-* 成对校验同族）

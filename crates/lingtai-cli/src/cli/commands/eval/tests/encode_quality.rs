@@ -27,7 +27,9 @@ fn gold_item_optional_fields_default() {
         {"id":"a","kind":"k","transcript":"t",
          "gold":[{"body":"正文","type":"semantic"}]}]}"#;
     let c = parse_gold(raw).unwrap();
-    let GoldItem { title, body, tags, .. } = &c.cases[0].gold[0];
+    let GoldItem {
+        title, body, tags, ..
+    } = &c.cases[0].gold[0];
     assert_eq!(title, &None);
     assert_eq!(body, "正文");
     assert!(tags.is_empty(), "tags 缺席 = 空数组");
@@ -96,17 +98,59 @@ use crate::cli::commands::eval::encode_quality::{CaseVerdict, QualityMetrics, ag
 fn aggregate_computes_macro_metrics_with_denominator_rules() {
     let vs = vec![
         // 常规 case：recall 分子 2+0.5，分母 4；precision 分子 2.5，分母 3
-        CaseVerdict { gold: 4, produced: 3, covered: 2, partial: 1, missed: 1, spurious: 0, expect_empty: false, judge_error: false },
+        CaseVerdict {
+            gold: 4,
+            produced: 3,
+            covered: 2,
+            partial: 1,
+            missed: 1,
+            spurious: 0,
+            expect_empty: false,
+            judge_error: false,
+        },
         // 期望空 case 零产出：不进两分母，empty 计 1
-        CaseVerdict { gold: 0, produced: 0, covered: 0, partial: 0, missed: 0, spurious: 0, expect_empty: true, judge_error: false },
+        CaseVerdict {
+            gold: 0,
+            produced: 0,
+            covered: 0,
+            partial: 0,
+            missed: 0,
+            spurious: 0,
+            expect_empty: true,
+            judge_error: false,
+        },
         // 期望空 case 但产出 2 条（全 spurious）：empty 分母计、precision 吃 spurious
-        CaseVerdict { gold: 0, produced: 2, covered: 0, partial: 0, missed: 0, spurious: 2, expect_empty: true, judge_error: false },
+        CaseVerdict {
+            gold: 0,
+            produced: 2,
+            covered: 0,
+            partial: 0,
+            missed: 0,
+            spurious: 2,
+            expect_empty: true,
+            judge_error: false,
+        },
         // judge 失败：全剔除单列（gold/produced/covered 都不进任何分母分子）
-        CaseVerdict { gold: 5, produced: 5, covered: 5, partial: 0, missed: 0, spurious: 0, expect_empty: false, judge_error: true },
+        CaseVerdict {
+            gold: 5,
+            produced: 5,
+            covered: 5,
+            partial: 0,
+            missed: 0,
+            spurious: 0,
+            expect_empty: false,
+            judge_error: true,
+        },
     ];
     let m = aggregate(&vs);
-    assert!((m.gold_recall.unwrap() - 0.625).abs() < 1e-9, "recall = 2.5/4");
-    assert!((m.precision.unwrap() - 0.5).abs() < 1e-9, "precision = 2.5/5");
+    assert!(
+        (m.gold_recall.unwrap() - 0.625).abs() < 1e-9,
+        "recall = 2.5/4"
+    );
+    assert!(
+        (m.precision.unwrap() - 0.5).abs() < 1e-9,
+        "precision = 2.5/5"
+    );
     assert_eq!(m.empty_case_pass, Some((1, 2)), "空 case 通过 1/2");
     assert_eq!(m.judge_errors, 1);
 }
@@ -116,7 +160,16 @@ fn aggregate_all_empty_or_all_judge_error_yields_none() {
     let m = aggregate(&[]);
     assert!(m.gold_recall.is_none() && m.precision.is_none());
     assert_eq!(m.empty_case_pass, None);
-    let m = aggregate(&[CaseVerdict { gold: 3, produced: 2, covered: 2, partial: 0, missed: 1, spurious: 0, expect_empty: false, judge_error: true }]);
+    let m = aggregate(&[CaseVerdict {
+        gold: 3,
+        produced: 2,
+        covered: 2,
+        partial: 0,
+        missed: 1,
+        spurious: 0,
+        expect_empty: false,
+        judge_error: true,
+    }]);
     assert!(m.gold_recall.is_none() && m.precision.is_none());
     assert_eq!(m.judge_errors, 1);
 }
@@ -124,7 +177,16 @@ fn aggregate_all_empty_or_all_judge_error_yields_none() {
 /// produced=0 的非空 case 不进 precision 分母（零除防护——spec §4.5）。
 #[test]
 fn aggregate_zero_produced_nonempty_case_skips_precision_denominator() {
-    let m = aggregate(&[CaseVerdict { gold: 2, produced: 0, covered: 0, partial: 0, missed: 2, spurious: 0, expect_empty: false, judge_error: false }]);
+    let m = aggregate(&[CaseVerdict {
+        gold: 2,
+        produced: 0,
+        covered: 0,
+        partial: 0,
+        missed: 2,
+        spurious: 0,
+        expect_empty: false,
+        judge_error: false,
+    }]);
     assert!(m.gold_recall.is_some(), "recall 分母照进（gold>0）");
     assert!(m.precision.is_none(), "produced=0 不进 precision 分母");
     assert_eq!(m.empty_case_pass, None, "非空 case 不进 empty 读数");
@@ -132,7 +194,12 @@ fn aggregate_zero_produced_nonempty_case_skips_precision_denominator() {
 
 #[test]
 fn quality_metrics_struct_shape() {
-    let m = QualityMetrics { gold_recall: Some(0.5), precision: None, empty_case_pass: Some((2, 3)), judge_errors: 0 };
+    let m = QualityMetrics {
+        gold_recall: Some(0.5),
+        precision: None,
+        empty_case_pass: Some((2, 3)),
+        judge_errors: 0,
+    };
     assert_eq!(m.empty_case_pass, Some((2, 3)));
 }
 
@@ -159,25 +226,41 @@ fn parse_judge_rejects_malformed_shapes() {
     // 坏 JSON
     assert!(parse_judge("not json", 1, 1).is_err());
     // gold idx 越界
-    assert!(parse_judge(
-        r#"{"gold_verdicts":[{"idx":5,"status":"covered","by":null}],"produced_spurious":[]}"#,
-        2, 2
-    ).is_err());
+    assert!(
+        parse_judge(
+            r#"{"gold_verdicts":[{"idx":5,"status":"covered","by":null}],"produced_spurious":[]}"#,
+            2,
+            2
+        )
+        .is_err()
+    );
     // 未知 status
-    assert!(parse_judge(
-        r#"{"gold_verdicts":[{"idx":0,"status":"bogus"}],"produced_spurious":[]}"#,
-        1, 1
-    ).is_err());
+    assert!(
+        parse_judge(
+            r#"{"gold_verdicts":[{"idx":0,"status":"bogus"}],"produced_spurious":[]}"#,
+            1,
+            1
+        )
+        .is_err()
+    );
     // spurious idx 越界
-    assert!(parse_judge(
-        r#"{"gold_verdicts":[],"produced_spurious":[{"idx":9}]}"#,
-        0, 1
-    ).is_err());
+    assert!(
+        parse_judge(
+            r#"{"gold_verdicts":[],"produced_spurious":[{"idx":9}]}"#,
+            0,
+            1
+        )
+        .is_err()
+    );
     // by 越界（指向不存在的产出条）同样拒——judge 输出的引用完整性
-    assert!(parse_judge(
-        r#"{"gold_verdicts":[{"idx":0,"status":"covered","by":7}],"produced_spurious":[]}"#,
-        1, 2
-    ).is_err());
+    assert!(
+        parse_judge(
+            r#"{"gold_verdicts":[{"idx":0,"status":"covered","by":7}],"produced_spurious":[]}"#,
+            1,
+            2
+        )
+        .is_err()
+    );
 }
 
 /// 围栏容错：```json 围栏包裹的合法输出照常解析（沿 dream encode
@@ -194,9 +277,36 @@ use crate::cli::commands::eval::encode_quality::{CaseRow, render_json_value, ren
 
 fn sample_rows() -> Vec<CaseRow> {
     vec![
-        CaseRow { id: "eng-decision-pnpm".into(), gold: 1, produced: 1, covered: 1, partial: 0, missed: 0, spurious: 0, judge_error: false },
-        CaseRow { id: "chat-weekend-plan".into(), gold: 0, produced: 2, covered: 0, partial: 0, missed: 0, spurious: 2, judge_error: false },
-        CaseRow { id: "bad-judge".into(), gold: 3, produced: 2, covered: 0, partial: 0, missed: 0, spurious: 0, judge_error: true },
+        CaseRow {
+            id: "eng-decision-pnpm".into(),
+            gold: 1,
+            produced: 1,
+            covered: 1,
+            partial: 0,
+            missed: 0,
+            spurious: 0,
+            judge_error: false,
+        },
+        CaseRow {
+            id: "chat-weekend-plan".into(),
+            gold: 0,
+            produced: 2,
+            covered: 0,
+            partial: 0,
+            missed: 0,
+            spurious: 2,
+            judge_error: false,
+        },
+        CaseRow {
+            id: "bad-judge".into(),
+            gold: 3,
+            produced: 2,
+            covered: 0,
+            partial: 0,
+            missed: 0,
+            spurious: 0,
+            judge_error: true,
+        },
     ]
 }
 
@@ -212,7 +322,18 @@ fn sample_metrics() -> crate::cli::commands::eval::encode_quality::QualityMetric
 #[test]
 fn render_table_has_metric_columns_and_err_rows() {
     let t = render_table(&sample_rows(), &sample_metrics());
-    for col in ["CASE", "GOLD", "PROD", "COV", "PART", "MISS", "SPUR", "gold_recall", "precision", "empty_case_pass"] {
+    for col in [
+        "CASE",
+        "GOLD",
+        "PROD",
+        "COV",
+        "PART",
+        "MISS",
+        "SPUR",
+        "gold_recall",
+        "precision",
+        "empty_case_pass",
+    ] {
         assert!(t.contains(col), "表缺列 {col}：\n{t}");
     }
     assert!(t.contains("eng-decision-pnpm"), "行 id 在场");
@@ -223,7 +344,10 @@ fn render_table_has_metric_columns_and_err_rows() {
 #[test]
 fn render_table_absent_metrics_render_dash() {
     let m = crate::cli::commands::eval::encode_quality::QualityMetrics {
-        gold_recall: None, precision: None, empty_case_pass: None, judge_errors: 2,
+        gold_recall: None,
+        precision: None,
+        empty_case_pass: None,
+        judge_errors: 2,
     };
     let t = render_table(&[], &m);
     assert!(t.contains('-'), "缺席读数渲染 -：\n{t}");
@@ -242,8 +366,14 @@ fn render_json_structure() {
     assert_eq!(cases[2]["id"], "bad-judge");
     assert_eq!(cases[2]["judge_error"], true);
     // 缺席读数 → null（非 0）
-    let v2 = render_json_value(&[], &crate::cli::commands::eval::encode_quality::QualityMetrics {
-        gold_recall: None, precision: None, empty_case_pass: None, judge_errors: 0,
-    });
+    let v2 = render_json_value(
+        &[],
+        &crate::cli::commands::eval::encode_quality::QualityMetrics {
+            gold_recall: None,
+            precision: None,
+            empty_case_pass: None,
+            judge_errors: 0,
+        },
+    );
     assert!(v2["metrics"]["gold_recall"].is_null());
 }

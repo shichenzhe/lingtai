@@ -559,6 +559,19 @@ pub struct EvalArgs {
     /// 复用面跳过（段播种无 pending 语义）
     #[arg(long, value_enum, default_value = "memory")]
     pub sow: SowMode,
+    /// encode 产出质量评测臂（批 16）：金标对照 LLM-judge 四态判分 →
+    /// 三读数（gold_recall/precision/empty_case_pass）。真 LLM 显式跑
+    /// （读数不进 CI）；与 --suite/--dataset-file/--sow 互斥。
+    #[arg(long, conflicts_with_all = &["suite", "dataset_file", "sow"])]
+    pub encode_quality: bool,
+    /// 金标语料路径覆盖（缺省内嵌；需 --encode-quality）。
+    #[arg(long, requires = "encode_quality")]
+    pub encode_gold_file: Option<std::path::PathBuf>,
+    /// 建库模式：读 transcript 文本文件 → LLM 生成期望记忆草标 JSON 到
+    /// stdout（人工检查修正后并入 encode_gold.json——一次性建库工具）。
+    /// 与全部评测旗标互斥。
+    #[arg(long, conflicts_with_all = &["encode_quality", "suite", "dataset_file", "sow"])]
+    pub draft_gold: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, clap::ValueEnum, Clone)]
@@ -1100,6 +1113,80 @@ mod tests {
         assert!(Cli::try_parse_from(["lingtai", "eval", "--dataset-file"]).is_err());
     }
 
+    /// encode-quality 臂三旗标解析与互斥（批 16 T5）：独立解析、requires、
+    /// 与既有评测旗标互斥、--json 可组合。
+    #[test]
+    fn encode_quality_flags_parse_and_conflict() {
+        // 独立 + --json 组合：解析成功，三新旗标两缺省一真
+        let cli = Cli::try_parse_from(["lingtai", "eval", "--encode-quality", "--json"]).unwrap();
+        match cli.command {
+            Command::Eval(a) => {
+                assert!(a.encode_quality);
+                assert_eq!(a.encode_gold_file, None);
+                assert_eq!(a.draft_gold, None);
+                assert!(a.json, "--json 与 --encode-quality 可组合");
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // --encode-gold-file 覆盖路径 + requires --encode-quality 在场
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "eval",
+            "--encode-quality",
+            "--encode-gold-file",
+            "/tmp/g.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Eval(a) => {
+                assert!(a.encode_quality);
+                assert_eq!(
+                    a.encode_gold_file.unwrap().to_str(),
+                    Some("/tmp/g.json"),
+                    "金标路径覆盖解析"
+                );
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // --encode-gold-file 单独出现（无 --encode-quality）→ requires 拒
+        let err = Cli::try_parse_from(["lingtai", "eval", "--encode-gold-file", "/tmp/g.json"]);
+        assert!(err.is_err(), "--encode-gold-file requires --encode-quality");
+        // --encode-quality 与 --sow 互斥
+        let err = Cli::try_parse_from(["lingtai", "eval", "--encode-quality", "--sow", "pipeline"]);
+        assert!(err.is_err(), "--encode-quality 与 --sow 互斥");
+        // --encode-quality 与 --suite 互斥
+        let err = Cli::try_parse_from(["lingtai", "eval", "--encode-quality", "--suite", "x"]);
+        assert!(err.is_err(), "--encode-quality 与 --suite 互斥");
+        // --draft-gold 单独解析（建库模式）
+        let cli = Cli::try_parse_from(["lingtai", "eval", "--draft-gold", "/tmp/t.txt"]).unwrap();
+        match cli.command {
+            Command::Eval(a) => {
+                assert!(!a.encode_quality);
+                assert_eq!(a.draft_gold.unwrap().to_str(), Some("/tmp/t.txt"));
+            }
+            other => panic!("应解析为 Eval，实际 {other:?}"),
+        }
+        // --draft-gold 与 --encode-quality 互斥
+        let err = Cli::try_parse_from([
+            "lingtai",
+            "eval",
+            "--encode-quality",
+            "--draft-gold",
+            "/tmp/t.txt",
+        ]);
+        assert!(err.is_err(), "--draft-gold 与全部评测旗标互斥");
+        // --draft-gold 与 --sow 互斥
+        let err = Cli::try_parse_from([
+            "lingtai",
+            "eval",
+            "--draft-gold",
+            "/tmp/t.txt",
+            "--sow",
+            "pipeline",
+        ]);
+        assert!(err.is_err(), "--draft-gold 与 --sow 互斥");
+    }
+
     #[test]
     fn eval_flags_parse() {
         // 缺省：suite synth-zh-100 / k 5,20 / seed 42 / 纯 BM25 态 / adopt 关
@@ -1125,6 +1212,9 @@ mod tests {
                 qa_context_top,
                 qa_transcript_ctx_budget,
                 sow,
+                encode_quality: _,
+                encode_gold_file: _,
+                draft_gold: _,
             }) => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -1206,6 +1296,9 @@ mod tests {
                 qa_context_top,
                 qa_transcript_ctx_budget,
                 sow,
+                encode_quality: _,
+                encode_gold_file: _,
+                draft_gold: _,
             }) => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);
