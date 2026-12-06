@@ -90,6 +90,8 @@
 | 数据面 | 不确定点预答：versions 端点现响应无 body 快照（`memory-detail.js:88-95` 只消费四字段）——回滚 API 存在意味着库里有版本快照，默认后端扩响应带各版本内容快照（业界标准：版本 API 必带内容）；执行时核实双后端版本表 schema 后扩 |
 | 验收 | 任一有 ≥2 版本的记忆可见相邻版本 diff（增删高亮）；回滚确认弹窗引用目标版本 diff 摘要 |
 
+> **落地行（M111，2026-12-07）**：数据面预答兑现——`memory_versions.snapshot TEXT NOT NULL` 两后端 schema 均在（GET as-of 面既有消费），list_versions 扩列纯 additive 零迁移；`VersionRow` 四元组→五元组类型别名扩位，编译期强制 14 处消费点随动。serve versions 响应 additive 结构化 `snapshot` 键（解析失败 null 显式降级）。前端手写词级 LCS（`\w+` 折叠词 + 其余逐字符，中英通用零分词库；`DIFF_TOKEN_CAP=1500` 超限退化整段替换；dp 表 Uint32Array）——版本行「对比」按钮行内展开三字段 diff（快照语义 = 第 n 次变更前全文，故「v_n 对比更近一态」非链尾取 +1 快照、链尾取当前行，对比按钮恒有目标）；回滚弹窗摘要 = 变化字段 + `+n/−n` 纯文本（confirmAction body 走 textContent 不吃 HTML）。i18n 四键双语 + css diff 样式（暗色变量自适应）+ static_ui m111 冒烟。test-all rc=0（2044 过）+ accept-m3 ALL PASS。
+
 ### R7-H：全局命令面板（Cmd+K）
 
 | 维度 | 内容 |
@@ -134,7 +136,7 @@
 | b31（M108） | 溯源互链包 | R7-B | ✅ **已落地（2026-12-07）**——指针可点 + 会话产出反查（?source= 前缀过滤窄路径，三偏离记档见 R7-B 落地行），test-all rc=0 + accept-m3 ALL PASS |
 | b32（M109） | 检索体验包 | R7-D + R7-E | ✅ **已落地（2026-12-07）**——三页 URL-as-state（replaceState 铁则形态，零后端）+ 搜索高亮/过滤组合/offset 翻页（后端 offset 融合后裁窗，REST-only wire 冻结），test-all rc=0 + accept-m3 ALL PASS |
 | b33（M110） | 图谱可视化 | R7-F | ✅ **已落地（2026-12-07）**——vendored cytoscape + 实体只读一跳邻域图（数据面预答兑现：relations 既有零后端改动，降级三态），test-all rc=0 + accept-m3 ALL PASS |
-| b34（M111） | 版本 diff | R7-G | 后端面 = versions 响应扩快照 |
+| b34（M111） | 版本 diff | R7-G | ✅ **已落地（2026-12-07）**——versions 响应 additive snapshot 快照键（VersionRow 五元组扩位）+ 手写词级 LCS 行内展开 diff + 回滚弹窗 diff 摘要，test-all rc=0 + accept-m3 ALL PASS |
 | b35（M112） | 命令面板 | R7-H | 纯前端 |
 | b36（M113） | 呈现打磨包 | R7-I + R7-J + R7-K | 后端面 = total/order/stats 序列/transcript 结构字段 |
 
