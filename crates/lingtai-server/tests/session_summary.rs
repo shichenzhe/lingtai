@@ -162,7 +162,7 @@ async fn l0_fresh_compute_redacts_input_and_caches_until_recapture() {
     );
 
     // 请求形状：恰 1 次 LLM 调用；system = 常量（行数注入后）；user 载荷
-    // 输入侧已脱敏（只见 [REDACTED:api_key]，无原始密钥）
+    // 输入侧已脱敏（只见 [REDACTED:api_key，无原始密钥）
     let reqs = server.received_requests().await.expect("captured requests");
     assert_eq!(reqs.len(), 1, "首次计算恰一次 LLM 调用");
     let rb: serde_json::Value = reqs[0].body_json().expect("json body");
@@ -181,7 +181,7 @@ async fn l0_fresh_compute_redacts_input_and_caches_until_recapture() {
     .expect("user 载荷应为 {\"sessions\":[...]} JSON");
     let user_str = user.to_string();
     assert!(
-        user_str.contains("[REDACTED:api_key]"),
+        user_str.contains("[REDACTED:api_key"),
         "输入侧必过滤：{user_str}"
     );
     assert!(
@@ -394,7 +394,7 @@ async fn l0_output_redacted_and_clamped_to_lines() {
     let line_count = summary.lines().count();
     assert_eq!(line_count, 15, "20 行产出钳到 l0_lines=15：{summary}");
     assert!(
-        summary.contains("[REDACTED:api_key]"),
+        summary.contains("[REDACTED:api_key"),
         "产出侧第二道网：{summary}"
     );
     assert!(

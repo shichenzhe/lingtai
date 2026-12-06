@@ -110,12 +110,9 @@ async fn encode_redacts_input_and_output_and_counts() {
         "请求体不得含连接串原文"
     );
     assert!(!body.contains("hunter2"), "请求体不得含 password 原文");
-    assert!(
-        body.contains("[REDACTED:api_key]"),
-        "请求体应含标记：{body}"
-    );
-    assert!(body.contains("[REDACTED:conn_string]"));
-    assert!(body.contains("[REDACTED:password]"));
+    assert!(body.contains("[REDACTED:api_key"), "请求体应含标记：{body}");
+    assert!(body.contains("[REDACTED:conn_string"));
+    assert!(body.contains("[REDACTED:password"));
 
     let mems = lt
         .store
@@ -124,7 +121,7 @@ async fn encode_redacts_input_and_output_and_counts() {
         .unwrap();
     assert_eq!(mems.len(), 1);
     assert!(
-        mems[0].body.contains("[REDACTED:aws_key]"),
+        mems[0].body.contains("[REDACTED:aws_key"),
         "产出 body 须脱敏：{}",
         mems[0].body
     );
@@ -247,8 +244,8 @@ async fn audit_redacts_memory_and_transcript_input() {
         !body.contains("sk-abcdefghijklmnop1234"),
         "memory body 凭据不得进请求"
     );
-    assert!(body.contains("[REDACTED:github_token]"));
-    assert!(body.contains("[REDACTED:conn_string]"));
+    assert!(body.contains("[REDACTED:github_token"));
+    assert!(body.contains("[REDACTED:conn_string"));
 }
 
 /// upgrade：簇成员 title/body 送 LLM 前脱敏；提议 body 产出侧脱敏。
@@ -308,7 +305,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
         !body.contains("sk-abcdefghijklmnop1234"),
         "簇成员凭据不得进请求"
     );
-    assert!(body.contains("[REDACTED:api_key]"));
+    assert!(body.contains("[REDACTED:api_key"));
 
     // 提议（semantic）body 已脱敏；原件 episodic 保持 2 条
     let all = lt
@@ -322,7 +319,7 @@ async fn upgrade_redacts_cluster_input_and_proposal_body() {
         .collect();
     assert_eq!(semantic.len(), 1);
     assert!(
-        semantic[0].body.contains("[REDACTED:gitlab_token]"),
+        semantic[0].body.contains("[REDACTED:gitlab_token"),
         "提议 body 须脱敏：{}",
         semantic[0].body
     );
@@ -366,8 +363,8 @@ async fn merge_redacts_pair_input() {
         !body.contains("postgres://lingtai:lingtai@"),
         "对成员凭据不得进请求"
     );
-    assert!(body.contains("[REDACTED:conn_string]"));
-    assert!(body.contains("[REDACTED:password]"));
+    assert!(body.contains("[REDACTED:conn_string"));
+    assert!(body.contains("[REDACTED:password"));
 }
 
 // ---- B 批收编：产出侧补漏（①title / ②reason 字符串） ----
@@ -406,7 +403,7 @@ async fn encode_redacts_output_title() {
     assert_eq!(mems.len(), 1);
     let title = mems[0].title.as_deref().expect("title 在场");
     assert!(
-        title.contains("[REDACTED:api_key]"),
+        title.contains("[REDACTED:api_key"),
         "产出 title 须脱敏：{title}"
     );
     assert!(!title.contains("sk-abcdefghijklmnop1234"));
@@ -479,7 +476,7 @@ async fn upgrade_redacts_proposal_title() {
     assert_eq!(semantic.len(), 1);
     let title = semantic[0].title.as_deref().expect("提议 title 在场");
     assert!(
-        title.contains("[REDACTED:slack_token]"),
+        title.contains("[REDACTED:slack_token"),
         "提议 title 须脱敏：{title}"
     );
     assert!(!title.contains("xoxb-1234567890abcdefABCDEF"));
@@ -544,7 +541,7 @@ async fn audit_redacts_correction_in_new_entry_body() {
     assert_eq!(active.len(), 1, "新代旧：新条是唯一 active");
     let new_body = &active[0].body;
     assert!(
-        new_body.contains("[REDACTED:github_token]"),
+        new_body.contains("[REDACTED:github_token"),
         "新条 body 须脱敏：{new_body}"
     );
     assert!(!new_body.contains("ghp_16C7e42F292c6912E7710c838347Ae178B4a"));
@@ -596,7 +593,7 @@ async fn merge_redacts_near_miss_reason_in_event() {
         .as_str()
         .expect("near_miss reason 在场");
     assert!(
-        reason.contains("[REDACTED:api_key]"),
+        reason.contains("[REDACTED:api_key"),
         "事件 reason 须脱敏：{reason}"
     );
     assert!(!reason.contains("sk-abcdefghijklmnop1234"));

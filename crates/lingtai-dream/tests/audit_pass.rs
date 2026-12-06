@@ -573,7 +573,7 @@ async fn unverifiable_evidence_redacted_when_redact_on() {
     assert_eq!(rows[0].left_id, m.id, "单侧行指向被标记记忆");
     let evidence = rows[0].evidence.as_deref().unwrap_or_default();
     assert!(
-        evidence.contains("[REDACTED:github_token]"),
+        evidence.contains("[REDACTED:github_token"),
         "凭据形态替换后入表：{evidence}"
     );
     assert!(

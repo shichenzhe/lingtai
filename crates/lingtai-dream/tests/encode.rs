@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lingtai_dream::encode::{
-    ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_REDACT_NOTE, ENCODE_SYSTEM_PROMPT,
+    ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_REDACT_AWARE_ADDENDUM, ENCODE_REDACT_NOTE,
+    ENCODE_SYSTEM_PROMPT,
 };
 use lingtai_dream::{EncodeReport, encode_pass};
 use lingtai_llm::{ChatCfg, ChatClient};
@@ -2980,13 +2981,14 @@ async fn encode_system_prompt_carries_addendum_and_today_anchor() {
     );
 }
 
-// ---- M106b（b27，round6 R6-B 口径①）：脱敏认知说明 user 面条件前缀 ----
+// ---- M106c（b27 定稿，round6 R6-B 口径①）：脱敏认知三件套门控 ----
 
-/// 脱敏说明随 `redact` 门走 **user 消息**（M106 首版挂 system 尾部，
-/// 真模型实证无效——见 SDD 账本 T4 转向）：含标记段 → user 以说明前缀
-/// 开头 + `[REDACTED:*]` 替换标记在位（凭据不原文出境）+ system **不含**
-/// 说明（冻结契约回归逐字原样）；无标记段 → 零前缀零成本；false →
-/// 原文直通。三实例各一轮（同实例多 transcript 会被单轮 batch 吃光）。
+/// 三件套随 `redact` 门：① 含标记段 → user 以说明前缀开头 +
+/// `[REDACTED:*]` 自解释标记在位（凭据不原文出境）+ system **含**增补段
+/// （M106 双路回归——M106c 实验链：单路 0/3、三件齐 3/3）；② 无标记段
+/// → user 零前缀（条件门，system 增补段随 redact 全局门仍在）；③
+/// false → 全部不在场原文直通。三实例各一轮（同实例多 transcript 会被
+/// 单轮 batch 吃光）。
 #[tokio::test]
 async fn encode_redact_note_gates_on_user_face() {
     let with_secret = "会话内容：API key 是 sk-abcdef1234567890abcd，限流 120 次/分。";
@@ -3037,12 +3039,12 @@ async fn encode_redact_note_gates_on_user_face() {
         .map(|r| r.body_json().expect("json body"))
         .collect();
 
-    // ① redact=true 含标记段：user 前缀 + 标记 + 凭据不出境；system 无说明
+    // ① redact=true 含标记段：user 前缀 + 标记 + 凭据不出境；system 含增补段
     let sys = bodies[0]["messages"][0]["content"].as_str().unwrap();
     let user = bodies[0]["messages"][1]["content"].as_str().unwrap();
     assert!(
-        !sys.contains(ENCODE_REDACT_NOTE),
-        "system 面无脱敏说明（M106b 冻结回归）：{sys}"
+        sys.contains(ENCODE_REDACT_AWARE_ADDENDUM),
+        "system 增补段随 redact=true 在场（双路）：{sys}"
     );
     assert!(
         user.starts_with(ENCODE_REDACT_NOTE),
@@ -3054,16 +3056,26 @@ async fn encode_redact_note_gates_on_user_face() {
         "凭据不得原文出境：{user}"
     );
 
-    // ② redact=true 无标记段：零前缀（条件门，零成本）
+    // ② redact=true 无标记段：user 零前缀（条件门，零成本）；system 同门
+    let sys2 = bodies[1]["messages"][0]["content"].as_str().unwrap();
     let user2 = bodies[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        sys2.contains(ENCODE_REDACT_AWARE_ADDENDUM),
+        "system 增补段随 redact 全局门（不随段含标记）：{sys2}"
+    );
     assert!(
         !user2.contains(ENCODE_REDACT_NOTE),
         "无标记段不加说明前缀：{user2}"
     );
     assert!(user2.contains("systemd"), "内容照常在位：{user2}");
 
-    // ③ redact=false：原文直通（无前缀、无标记）
+    // ③ redact=false：全不在场原文直通
+    let sys3 = bodies[2]["messages"][0]["content"].as_str().unwrap();
     let user3 = bodies[2]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !sys3.contains(ENCODE_REDACT_AWARE_ADDENDUM),
+        "off system 无增补段：{sys3}"
+    );
     assert!(!user3.contains(ENCODE_REDACT_NOTE), "off 无前缀：{user3}");
     assert!(
         user3.contains("sk-abcdef1234567890abcd"),

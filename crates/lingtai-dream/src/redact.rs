@@ -106,7 +106,17 @@ fn rules() -> &'static Vec<Rule> {
     })
 }
 
-/// 对文本做全模式脱敏：逐规则替换命中片段为 `[REDACTED:<类>]`，返回
+/// 替换标记模板（b27/M106c 自解释化）：`[REDACTED:<类>（此处原为敏感
+/// 信息，已由系统脱敏移除）]`——M106/M106b 实验链（SDD 账本）实证
+/// encode 模型对裸标记密集段会放弃整段（[]）；标记文本自带解释
+/// （数据自说明，指令贴数据）是三件套救活形态的必要成分（D 组 3/3
+/// vs 单路 0/3）。文案为通用版（不特化凭据类名）。注意：改格式须
+/// 同步扫荡全部断言与 [`ENCODE_REDACT_NOTE`] 文案。
+pub fn redacted_marker(class: &str) -> String {
+    format!("[REDACTED:{class}（此处原为敏感信息，已由系统脱敏移除）]")
+}
+
+/// 对文本做全模式脱敏：逐规则替换命中片段为 [`redacted_marker`]，返回
 /// （脱敏后文本, 总命中数）。无命中时原样返回（计数 0）。
 pub fn redact_text(input: &str) -> (String, usize) {
     let mut out = input.to_string();
@@ -116,7 +126,7 @@ pub fn redact_text(input: &str) -> (String, usize) {
         if hits > 0 {
             out = rule
                 .re
-                .replace_all(&out, format!("[REDACTED:{}]", rule.class))
+                .replace_all(&out, redacted_marker(rule.class))
                 .into_owned();
             total += hits;
         }
@@ -127,6 +137,11 @@ pub fn redact_text(input: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 标记单点（跟随 [`redacted_marker`] 模板——断言不逐字抄格式）。
+    fn m(class: &str) -> String {
+        redacted_marker(class)
+    }
 
     /// 每模式正例：命中即替换为对应标记、计数正确（测试矩阵 brief 指定）。
     #[test]
@@ -227,7 +242,7 @@ mod tests {
             let (out, n) = redact_text(sample);
             assert_eq!(n, 1, "「{sample}」应恰命中 1 次（{class}）");
             assert!(
-                out.contains(&format!("[REDACTED:{class}]")),
+                out.contains(&m(class)),
                 "「{sample}」→「{out}」应含 [{class}] 标记"
             );
             assert!(!out.contains(anchor), "「{out}」不得残留敏感原文锚点");
@@ -240,12 +255,12 @@ mod tests {
     fn password_assignment_stops_at_whitespace() {
         let (out, n) = redact_text("password: hunter2 said the admin");
         assert_eq!(n, 1);
-        assert_eq!(out, "[REDACTED:password] said the admin");
+        assert_eq!(out, format!("{} said the admin", m("password")));
         // 前缀形态（db_password= 等）与 JSON 引号形态同样命中
         let (out, _) = redact_text("db_password= hunter2");
-        assert_eq!(out, "db_[REDACTED:password]");
+        assert_eq!(out, format!("db_{}", m("password")));
         let (out, _) = redact_text(r#"{"passwd": "p@ssw0rd!"}"#);
-        assert_eq!(out, r#"{"[REDACTED:password]"}"#);
+        assert_eq!(out, format!("{{\"{}\"}}", m("password")));
     }
 
     /// 每模式负例：无害文本零命中（计数 0、原样直通）。
@@ -283,14 +298,14 @@ mod tests {
         // 仅头行（体全没了）
         let (out, n) = redact_text("残留 -----BEGIN PRIVATE KEY-----");
         assert_eq!(n, 1);
-        assert_eq!(out, "残留 [REDACTED:private_key]");
+        assert_eq!(out, format!("残留 {}", m("private_key")));
 
         // 尾行半截 base64（<20 字符）也吃；正文「被截断」保留
         let (out, n) = redact_text(
             "-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIIoVY1wGJ3ZLh2\nMHQCAQEEI\n后半正文还在",
         );
         assert_eq!(n, 1);
-        assert!(out.contains("[REDACTED:private_key]"));
+        assert!(out.contains(&m("private_key")));
         assert!(out.contains("后半正文还在"), "块后正文不误吃：{out}");
         assert!(!out.contains("MHQCAQEEIIoVY1wGJ3ZLh2"));
 
@@ -299,7 +314,7 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----\nMIIEowIJKOZyz\nmore\n-----END PRIVATE KEY-----",
         );
         assert_eq!(n, 1, "完整块整块一次，截断规则不得再计");
-        assert_eq!(out, "[REDACTED:private_key]");
+        assert_eq!(out, m("private_key"));
 
         // 先完整后截断：各一次、共两次
         let (out, n) = redact_text(
@@ -307,7 +322,7 @@ mod tests {
              -----BEGIN RSA PRIVATE KEY-----\nAAAAABBBBBCCCCCDDDDDEEEEE\n没了",
         );
         assert_eq!(n, 2, "完整块 + 截断块各一次：{out}");
-        assert_eq!(out.matches("[REDACTED:private_key]").count(), 2);
+        assert_eq!(out.matches(m("private_key").as_str()).count(), 2);
         assert!(!out.contains("AAAAABBBBB"));
     }
 
@@ -330,24 +345,24 @@ mod tests {
             !out.contains(&tail100[..40]),
             "超长尾行不得残留长段 base64：{out}"
         );
-        assert_eq!(out, "[REDACTED:private_key]");
+        assert_eq!(out, m("private_key"));
 
         // 2000 字符尾行（量级远超旧上限 76、仍在 4096 守卫内）：同零残留
         let tail2000 = "Q".repeat(2000);
         let (out, n) = redact_text(&format!("-----BEGIN EC PRIVATE KEY-----\n{tail2000}"));
         assert_eq!(n, 1);
         assert!(!out.contains('Q'), "2000 字符尾行全量脱敏：{out}");
-        assert_eq!(out, "[REDACTED:private_key]");
+        assert_eq!(out, m("private_key"));
 
         // 多条 <20 字符的连续短体行：全量吃掉（旧下限 20 会让匹配停在
         // 首条短行），尾行半截 ASCII 一并作 tail 吃掉，其后正文保留
         let (out, n) = redact_text("-----BEGIN PRIVATE KEY-----\nAB\nCD\nEFG\n正文从这里继续");
         assert_eq!(n, 1, "{out}");
-        assert_eq!(out, "[REDACTED:private_key]正文从这里继续");
+        assert_eq!(out, format!("{}正文从这里继续", m("private_key")));
 
         // 非 base64 行仍是停点：短体行后跟中文行，中文行不误吃
         let (out, _) = redact_text("-----BEGIN PRIVATE KEY-----\nAB\n中文短行不是密钥");
-        assert_eq!(out, "[REDACTED:private_key]中文短行不是密钥");
+        assert_eq!(out, format!("{}中文短行不是密钥", m("private_key")));
     }
 
     /// 无 scheme 凭据对（M12 扩族）边界：端口并入替换；时间样「12:30@」
@@ -358,7 +373,7 @@ mod tests {
         // 端口并入（host:port 整段消失）
         let (out, n) = redact_text("root:toor@10.0.0.8:5432 直连");
         assert_eq!(n, 1);
-        assert_eq!(out, "[REDACTED:cred_pair] 直连");
+        assert_eq!(out, format!("{} 直连", m("cred_pair")));
 
         // host 无点（裸词）不命中——时间/比例等「数字:数字@词」形态放过
         let (out, n) = redact_text("时刻 12:30@noon 记下");
@@ -369,7 +384,7 @@ mod tests {
         // 一并吃掉——既有行为，cred_pair 不重复计）
         let (out, n) = redact_text("postgres://lingtai:lingtai@127.0.0.1:15436/db");
         assert_eq!(n, 1, "scheme 形态只计 conn_string 一次：{out}");
-        assert_eq!(out, "[REDACTED:conn_string]");
+        assert_eq!(out, m("conn_string"));
 
         // 纯 email（无 user:pass 冒号对）不命中
         let (_, n) = redact_text("联系 hjx@example.com 即可");
@@ -386,7 +401,7 @@ mod tests {
         // ——过脱敏方向，与 mailto 同族，已声明）
         let (out, n) = redact_text("路径 C:\\Users\\foo@bar.com 备忘");
         assert_eq!(n, 1, "Windows 路径属已声明保守误吃面");
-        assert_eq!(out, "路径 [REDACTED:cred_pair] 备忘");
+        assert_eq!(out, format!("路径 {} 备忘", m("cred_pair")));
     }
 
     /// 多命中计数与全替换：一段文本多个不同类凭据全部替换、计数=总和。
@@ -396,9 +411,9 @@ mod tests {
                       and password=supersecret";
         let (out, n) = redact_text(sample);
         assert_eq!(n, 3, "三类各一次");
-        assert!(out.contains("[REDACTED:api_key]"));
-        assert!(out.contains("[REDACTED:github_token]"));
-        assert!(out.contains("[REDACTED:password]"));
+        assert!(out.contains(&m("api_key")));
+        assert!(out.contains(&m("github_token")));
+        assert!(out.contains(&m("password")));
         assert!(!out.contains("sk-abcdefghijklmnop1234"));
         assert!(!out.contains("ghp_16C7"));
         assert!(!out.contains("supersecret"));
@@ -438,6 +453,6 @@ mod tests {
             !truncated.contains("sk-abcdefghijklmnop1234"),
             "截断窗口内不得残留凭据原文"
         );
-        assert!(truncated.contains("[REDACTED:api_key]"));
+        assert!(truncated.contains(&m("api_key")));
     }
 }

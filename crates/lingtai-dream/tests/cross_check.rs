@@ -666,7 +666,7 @@ async fn new_suspect_evidence_redacted_when_redact_on() {
     assert_eq!(rows.len(), 1);
     let evidence = rows[0].evidence.as_deref().unwrap_or_default();
     assert!(
-        evidence.contains("[REDACTED:api_key]"),
+        evidence.contains("[REDACTED:api_key"),
         "凭据形态替换后入表：{evidence}"
     );
     assert!(
