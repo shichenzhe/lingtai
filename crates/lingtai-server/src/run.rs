@@ -448,12 +448,15 @@ fn wire(
             );
         }
     }
-    let backend = Arc::new(DirectBackend::new(
-        Arc::clone(&lt),
-        default_scope.clone(),
-        dream_owner(&cfg),
-        auto_review,
-    ));
+    let backend = Arc::new(
+        DirectBackend::new(
+            Arc::clone(&lt),
+            default_scope.clone(),
+            dream_owner(&cfg),
+            auto_review,
+        )
+        .with_extractor(crate::storage::extractor_on_add(&cfg)),
+    );
     // [auth.ldap] 验证器装配——配置已过 validate_ldap 六条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里
     // 构造生产 ldap3 验证器挂 AppState（Task 4 认证管道消费；测试经

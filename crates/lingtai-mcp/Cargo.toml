@@ -42,6 +42,9 @@ tracing.workspace = true
 # 依赖树底层既有——core/serve 同栈）。chrono 是 workspace 既有依赖
 # （core 全量在用），非新第三方。
 chrono.workspace = true
+# 写入面原子化抽取的批量锚熵源（extract-on-add:<8hex>；ulid 已在
+# workspace——store 层 id 生成同源，非新第三方）
+ulid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

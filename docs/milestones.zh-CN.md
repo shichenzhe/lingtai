@@ -1,10 +1,10 @@
-# 里程碑索引（M1→M101 + DDD 重构批 0-14）
+# 里程碑索引（M1→M102 + DDD 重构批 0-14）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
 > 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
 
-## 一、产品里程碑（M1→M101）
+## 一、产品里程碑（M1→M102）
 
 | 里程碑 | 主题 | 落点 |
 |---|---|---|
@@ -109,6 +109,7 @@
 | M99 | 检索过滤扩展（MCP `memory_search` since/until additive 时间键 + REST `tags=` 多值过滤——list SQL 下推 / search 候选后滤） | branch m99-retrieval-filters |
 | M100 | 实体管理面（R4-A3——REST entities-admin 四端点：清单/详情 + 人工别名补链/拆链含溯源；Role 三级门 + `entities.alias_*` 事件 + Web UI 实体页） | branch m100-entity-management |
 | M101 | 治理 UX 包（round3 §八 A5 四步：dream 全自动选单 `auto_invalidate` + audit contradictory 置信门槛 + 否决回路含 stats `invalidation` 段——外加 C 批：review 批量裁决 + `/api/me` 自助面 + 认证失败审计 `user.login_failed` + 匿名限流 `rate_limit_anon_per_min`） | branch m101-governance-ux |
+| M102 | 写入面原子化抽取（R4-D1：`extract_on_add` 经 LLM 把长正文拆为 N 条自包含事实、逐条走 pending 门、原文行不落库、additive `extracted_ids`；失败 fail-open 回退原文）+ R4-D2 session 图片回填（claude-code JSONL 内嵌图片经 `RawSegment.images` 旁路、原料落 `<data_dir>/imgraw`、共用 describer+缓存追加到 M70 冻结占位行——多模态三步走收官） | branch m102-atomic-extract |
 
 ## 二、DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 

@@ -171,6 +171,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 两套机制一个原则——图片本体不入库，入库的是带指纹的占位行：
 
 - **会话图片占位（claude-code adapter）**：message content 顶层与 tool_result 内的 image part 产占位行 `[图片 sha256=<64hex> mime=<m> bytes=<n>]`（指纹 = base64 解码后字节的 sha256；坏 base64/非 base64 形态退化 `sha256=?`）。图片本体留源 JSONL——`session_key` + 指纹可重扫定位；检索面不解码。`tool_result` 的 text 仍剥离（契约不变）。
+- **会话图片回填（M102，可选 `[llm.vision]`）**：claude-code adapter 现将解码字节随占位行经 `RawSegment.images` 旁路携带（其余 12 家恒空）；摄取时字节落 `<data_dir>/imgraw/<sha256>.bin`（CLI：`~/.lingtai/imgraw/`）——**无 describer 也先落盘**，原料与描述解耦、描述可后补；有 describer 时共用缓存 + VLM 把描述追加到占位行（尾部 ` <desc>`——M70 冻结格式不动；回填在脱敏前跑，截图与 docs 图片过同一套脱敏）。退化 `sha256=?` 行天然跳过（fail-open）。
 - **docs 内嵌图片描述（可选 `[llm.vision]`）**：给 docs 摄取配一个 VLM 端点，摄取时把 markdown 内嵌图片引用替换为带描述的占位行：
 
   ```markdown
@@ -178,8 +179,8 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
   [图片 alt="架构图" path="assets/arch.png" sha256="<16hex>"] 一张三层架构示意图，图中文字为……
   ```
 
-  - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`。
-  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai session ingest docs --path <目录>` 消费；缓存落 `~/.lingtai/imgcache/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
+  - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`、session 图片原料落 `<data_dir>/imgraw/`（M102）。两面（docs 占位描述 + session 回填）共用同一 describer 与缓存。
+  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai session ingest` 消费（docs 类 agent 推送前描述 markdown 内嵌图片；非 docs 类 agent 把内嵌 session 图片回填到占位行——M102）；缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
   - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过。预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）。缓存键 = **原图** sha256，图未变不再触发描述。思考模型须配 `enable_thinking = false`。
   - **全链 fail-open**：读取/解码/VLM 失败保留原行并计数（CLI 摘要行仅非零时附 `图片描述 X/失败 Y`）——文件摄取永不阻断。
   - **PDF 内嵌图暂不支持**（内嵌图 + OCR 无成熟 Rust 方案）——外部先转 markdown 再落 docs 根。

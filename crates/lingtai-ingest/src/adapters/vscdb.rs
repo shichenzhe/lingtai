@@ -145,6 +145,7 @@ impl AgentAdapter for VscdbAdapter {
                 session_key: format!("{ws}:{h:012x}"),
                 project: project.clone(),
                 messages,
+                images: Vec::new(),
             });
         }
         Ok(out)

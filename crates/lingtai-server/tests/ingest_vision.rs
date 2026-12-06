@@ -128,6 +128,7 @@ async fn ingest_sched_describes_docs_images_when_vision_configured() {
                 ..Default::default()
             },
             cache_dir: cache.path().to_path_buf(),
+            raw_dir: cache.path().join("raw"),
         }),
     );
     tokio::time::sleep(Duration::from_millis(1600)).await;
@@ -235,6 +236,7 @@ async fn ingest_sched_non_docs_agent_passes_refs_through_with_vision_configured(
                 ..Default::default()
             },
             cache_dir: cache.path().to_path_buf(),
+            raw_dir: cache.path().join("raw"),
         }),
     );
     tokio::time::sleep(Duration::from_millis(1600)).await;
@@ -251,5 +253,81 @@ async fn ingest_sched_non_docs_agent_passes_refs_through_with_vision_configured(
         "非 docs agent 原样落库：{content}"
     );
     assert!(!content.contains("[图片 alt="), "不得产占位行：{content}");
+    vision.verify().await;
+}
+
+/// M102 R4-D2：session JSONL 占位行回填——claude-code agent + vision
+/// 已配：占位行（M70 形态）经 mock 端点描述后**行内追加**（锚不变）落
+/// 库；原料落 `<raw_dir>/<sha256>.bin`；脱敏链照常（描述文本与原文同
+/// 走 scrub）；describer 恰一次（缓存命中）。
+#[tokio::test]
+async fn ingest_sched_backfills_session_image_placeholders() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let data = tempfile::tempdir().unwrap();
+    let st = test_state(data.path());
+    // claude-code fixture：JSONL 一行 user 消息带 image part（1×1 红 PNG）
+    let root = tempfile::tempdir().unwrap();
+    let proj = root.path().join("proj-sess");
+    std::fs::create_dir_all(&proj).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(RED_PNG_1X1);
+    let sha = format!("{:x}", Sha256::digest(RED_PNG_1X1));
+    let jsonl = format!(
+        r#"{{"type":"user","timestamp":"2026-12-06T01:00:00.000Z","message":{{"role":"user","content":[{{"type":"text","text":"看这张截图"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{b64}"}}}}]}}}}"#
+    );
+    let p = proj.join("sess-bf.jsonl");
+    std::fs::write(&p, jsonl).unwrap();
+    age_file(&p);
+
+    let vision = vision_mock(1).await;
+    let cache = tempfile::tempdir().unwrap();
+    let mut roots = HashMap::new();
+    roots.insert("claude-code".to_string(), vec![root.path().to_path_buf()]);
+    let cfg = IngestCfg {
+        agents: vec!["claude-code".into()],
+        interval_secs: 1,
+        quiet_secs: 0,
+        roots: Default::default(),
+    };
+    let raw_dir = cache.path().join("raw");
+    let h = spawn_with_roots(
+        st.clone(),
+        &cfg,
+        roots,
+        Some(DocsVisionCfg {
+            cfg: lingtai_llm::ChatCfg {
+                base_url: vision.uri(),
+                model: "test-vlm".to_string(),
+                ..Default::default()
+            },
+            cache_dir: cache.path().to_path_buf(),
+            raw_dir: raw_dir.clone(),
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    h.abort();
+
+    let rows = doc_rows(&st).await;
+    let hit = rows
+        .iter()
+        .find(|(sid, _)| sid.starts_with("sess-bf"))
+        .expect("sess-bf 段应已入库");
+    let content = &hit.1;
+    let ph = format!(
+        "[图片 sha256={sha} mime=image/png bytes={}]",
+        RED_PNG_1X1.len()
+    );
+    assert!(
+        content.contains(&format!("{ph} 一个红色方块")),
+        "描述行内追加且锚不变：{content}"
+    );
+    // 原料已落盘（raw_dir/<sha>.bin）
+    assert!(
+        raw_dir.join(format!("{sha}.bin")).exists(),
+        "原料应落盘 {:?}",
+        raw_dir
+    );
+    // 缓存描述文件已落（imgcache/<sha>.txt）
+    assert!(cache.path().join(format!("{sha}.txt")).exists());
     vision.verify().await;
 }

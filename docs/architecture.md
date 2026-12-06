@@ -244,9 +244,10 @@ lingtai/
 │   │                    #   names registered as stubs awaiting format samples) +
 │   │                    #   extract.rs common layer (segmentation / 24k truncation /
 │   │                    #   credential redaction / at fidelity) + vision.rs (VLM
-│   │                    #   description of docs inline images: placeholder-line swap,
-│   │                    #   sha256-keyed original-image cache / 1568 downscale + JPEG
-│   │                    #   q85 / fail-open throughout)
+│   │                    #   description of docs inline images + session-JSONL image
+│   │                    #   backfill (M102): placeholder-line append, sha256-keyed
+│   │                    #   original-image cache + raw-byte store / 1568 downscale +
+│   │                    #   JPEG q85 / fail-open throughout)
 │   ├── lingtai-dream    # L2 offline distillation, eleven passes: encode (with the built-in
 │   │                    #   cross_check on-write hook) / audit / upgrade / merge / profile /
 │   │                    #   decay / feedback / link / entity / promote (enc:o: ug: nm: mj: pf:o:
@@ -275,7 +276,8 @@ lingtai/
 │   │                    #   scheduling + dream_sched (eleven passes; discriminative/
 │   │                    #   generative dual-client routing via [llm.chat_small]) +
 │   │                    #   ingest_sched (incremental capture; [llm.vision] -> docs image
-│   │                    #   description, cache under <data_dir>/imgcache) + due_sched
+│   │                    #   description + session image backfill (M102), cache under
+│   │                    #   <data_dir>/imgcache, raw under <data_dir>/imgraw) + due_sched
 │   │                    #   (M96: prospective due-trigger scan, [prospective] scan_secs)
 │   │                    #   + governance
 │   │                    #   + session_summary (the L0 face — module renamed in
@@ -970,8 +972,8 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 
 | Entry | Landing |
 |---|---|
-| REST `POST /api/memories` (save) | Always **pending** (the review contract) |
-| MCP `memory_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs); **unauthenticated deployments** default-inject AutoReviewPolicy min=0.5 (self-reported confidence ≥0.5 auto-approves to active; explicit `[governance] auto_approve_min_confidence` wins; procedural is always exempt — R-B15-2) |
+| REST `POST /api/memories` (save) | Always **pending** (the review contract); with `[governance] extract_on_add` on (M102), a qualifying long body is first split into N atomic facts that land pending individually — the raw body row is not stored (the response's first row + additive `extracted_ids` represent the batch; failure/<2 facts falls back to the raw single entry) |
+| MCP `memory_add` (direct / gateway) | Always **pending** (hardcoded in direct.rs; same M102 extraction as the REST row above — one `DirectBackend::add` single point serves both faces); **unauthenticated deployments** default-inject AutoReviewPolicy min=0.5 (self-reported confidence ≥0.5 auto-approves to active; explicit `[governance] auto_approve_min_confidence` wins; procedural is always exempt — R-B15-2) |
 | dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
 | dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
 | The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review. **Source-asymmetry gate (R-B15)**: a dream-sourced new entry may not directly archive a human-curated old one (sources without dream pointers) — the supersede downgrades to new_suspect (human review); read failure of the old entry fails safe into review |
@@ -1520,7 +1522,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 **Long-term candidates**:
 
 - **Stronger embedding-model selection** — the deep-tail gap: gold sits outside each road's top-100, and even the wide fusion window (hybrid_recall=240) only reaches R@200 0.9103 — the r@20 ≈ 0.717 plateau is a fusion-window construction limit, not an embedding limit; the embedding-limited share is the tail beyond R@200. The public-benchmark runner is in place, with LoCoMo/LongMemEval readings feeding the selection directly — see [docs/testing.md](testing.md) §1.1 and the §2.1 window curve.
-- **Multimodal memory** — step one landed: claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §3); step two landed for the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §3; the remaining path is caption/vision backfill for the session-JSONL face.
+- **Multimodal memory** — all three steps landed (M70 → M93 → M102): step one claude-code session-image reference placeholders (fingerprint references with payloads left in the source, see [docs/integrations.md](integrations.md) §3); step two the **docs face**: `[llm.vision]` describes markdown inline images into placeholder lines at ingest time — see [docs/integrations.md](integrations.md) §3; step three the **session-JSONL face** (M102): inline base64 image bytes ride the `RawSegment.images` sideband to the backfill stage, raw bytes always land under `<data_dir>/imgraw/` (even without a describer — description can be backfilled later), and the shared describer + cache appends the description onto the existing placeholder line (the M70 frozen format is untouched).
 - **Domain fine-tuning** of the embedding model on LingTai's own corpus (the finetune-data pipeline feeds it; recipe in recipes/finetune-bge-m3.md).
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
 - Graph-engine mirroring (revisit after readings); typed `kind` memory edges; an entity REST management face (alias manual add/remove and mis-merge correction).

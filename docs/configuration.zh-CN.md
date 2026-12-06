@@ -189,13 +189,13 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝 |
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错 |
-| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取的 VLM 图片描述——详见下文 |
+| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取 + session 图片回填（M102）的 VLM 图片描述——详见下文 |
 
 **chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / cross_check（encode 内挂的 on-write 钩子）/ entity / link / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 
 **vision 详解**：
 
-- 端点形状：OpenAI 兼容**多模态**端点（图片走 user 消息的 `image_url` data URL 分量）。仅增量采集调度面的 `docs` agent 消费；配置无效时单次 warn 降级（图片原样保留，不阻断调度）。
+- 端点形状：OpenAI 兼容**多模态**端点（图片走 user 消息的 `image_url` data URL 分量）。两面共用同一 describer 与缓存（M102）：增量采集调度面的 `docs` agent 占位行描述 + **session 图片回填**——claude-code JSONL 内嵌 base64 图片重新挂回其 `[图片 sha256=…]` 占位行并描述（原料恒落 `<data_dir>/imgraw/`，无 describer 也先落盘、描述可后补）；配置无效时单次 warn 降级（图片原样保留，不阻断调度）。
 - 识别面：仅 markdown **内嵌相对路径**引用——`http(s)://` 与绝对路径原样跳过；PDF 文件只落抽取文本（内嵌图片不抽出）。
 - 预处理规则（常量硬编码、不可配）：长边 >1568 等比缩小 + JPEG q85 重编码；小图字节级透传；GIF 取首帧。
 - 思考模型须配 `enable_thinking = false`——否则正文留在 `reasoning_content`、该次调用按失败计（fail-open 保留原行）。
@@ -239,6 +239,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值 |
 | `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若 `confidence >= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（经 M92 投影 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
 | `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-1（排除自命中、仅 active 行），分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流 |
+| `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取（M102）。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
+| `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数）；低于此值原文直通，不调 LLM |
+| `governance.extract_max_items` | `8` | 单次抽取条目上限；LLM 产出超限截断前 N 条（钳制 [1,32]，话痨防御——不报错） |
 | `governance.auto_invalidate` | false = 关 | dream 全自动失效（M101 A5-1）：`true` 时 decay 硬级提议与 feedback 隔离翻转**直通 Archived**（缺省 `false` = 落 **Conflict** 进 `/review` 冲突段人审）。两种取值下版本链落款前缀（`decay candidate: ` / `feedback quarantine: `）不变——否决抑制（人工恢复带 `veto:` reason 即不再重复提案）与 stats `invalidation` 分列都按前缀判定、与终态无关；feedback 全自动轮额外不开 conflicts 行、不发 `conflicts.opened`（`memories.invalidated` 单点事件保 stats `quarantined` 计数口径不变）。启用前经 `/api/stats` `invalidation.by_*` + `vetoed` 校准 |
 | `governance.audit_auto_confidence` | 未设 = 关 | audit pass 的 contradictory 置信门槛（M101 A5-2，仅在 audit pass 运行时生效——需 `[llm.*]`）：LLM 裁决 `contradictory` 但 `confidence` 缺失或 `< θ` 时**降级走 `unverifiable` 路径**进人审，不自动 apply 纠正——安全阀优先于自动归档，M86 阈值模式镜像。未设 = 裁决按面值采信，逐字节零漂移 |
 
@@ -366,7 +369,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.watch_scope` | `personal:default` | `lingtai watch` 同步的 scope |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 memory_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
 | `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`；**非空时启用 watch 叠加刷新**） |
-| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——仅 `lingtai session ingest docs` 消费（推送前做本地 markdown 图片描述；占位行格式与预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`，键 = 原图 sha256（目录不可配） |
+| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——`lingtai session ingest` 消费（docs 类 agent 推送前做本地 markdown 图片描述；非 docs 类 agent 把内嵌 session 图片回填到占位行，M102——预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`，键 = 原图 sha256（目录不可配） |
 
 客户端 vision 编辑注记：**`lingtai config set` 没有此键的通道——须手编 TOML**（set 只覆盖上表七个 `[client]` 键；`config init` 的骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
 
@@ -405,6 +408,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
 | `governance.auto_invalidate` 未设/false | decay/feedback 提议落 Conflict 交人审（M101 前行为） |
 | `governance.audit_auto_confidence` 未设 | audit 裁决按面值采信（M101 前行为） |
+| `governance.extract_on_add` false/未设 | 每次 add 落原文单条，零 LLM 调用（M102 前行为） |
 | `ingest.agents = []` | 不起采集调度 |
 | `[webhook]` 段缺席 | 调度器仍按缺省跑（订阅在表侧） |
 | `[transcripts]` 段缺席 | **缺省生效——保留开（30 天）**；`retention_days = 0` 才是显式关闭 |

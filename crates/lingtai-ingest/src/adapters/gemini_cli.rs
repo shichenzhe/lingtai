@@ -130,6 +130,7 @@ impl AgentAdapter for GeminiCliAdapter {
                 .clone()
                 .unwrap_or_else(|| "gemini-cli".to_string()),
             messages,
+            images: Vec::new(),
         }])
     }
 }

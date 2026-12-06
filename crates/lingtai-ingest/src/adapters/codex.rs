@@ -155,6 +155,7 @@ impl AgentAdapter for CodexAdapter {
             session_key,
             project,
             messages,
+            images: Vec::new(),
         }])
     }
 }

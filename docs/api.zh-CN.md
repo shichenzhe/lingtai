@@ -34,7 +34,7 @@
 |---|---|---|---|
 | `/api/search` | GET | reader+ | 混合检索：BM25 + 向量召回 + RRF 融合 + 条件 rerank（§1.2） |
 | `/api/memories` | GET | 已认证（带 `scope=` 逐 scope 判 reader） | 带过滤栈与分页的记忆列表 |
-| `/api/memories` | POST | writer+ | 写入记忆——落 **pending** 待审（201）；配 `[governance] auto_approve_min_confidence` 且 `confidence >= x`（body additive 键，缺省 0.5）时同调用内自动批 active（procedural 恒豁免） |
+| `/api/memories` | POST | writer+ | 写入记忆——落 **pending** 待审（201）；配 `[governance] auto_approve_min_confidence` 且 `confidence >= x`（body additive 键，缺省 0.5）时同调用内自动批 active（procedural 恒豁免）；`[governance] extract_on_add` 开启时（M102），长正文（≥ `extract_min_chars` 字符，缺省 200）经 LLM 拆为 N 条自包含原子事实、逐条走同一 pending 门（原文行不落库）——201 DTO 带 additive `extracted_ids`（全部拆分行 id）；LLM 失败或 <2 条回退原文单条（fail-open） |
 | `/api/memories/upsert-by-source` | POST | writer+ | 机器 source 幂等写入，mtime 仲裁 |
 | `/api/memories/{id}` | GET | 行 scope 的 reader | 读单条；可选 `?at=` as-of 历史读 |
 | `/api/memories/{id}` | PATCH | writer+ | 编辑——先入版本链快照 |
@@ -477,7 +477,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `memory_search` | `(query, type?, scope?, since?, until?)` | 混合检索；返回包络 `{hits, graph_hits?, transcript_hits?}`；`since`/`until` additive 键（M99——RFC3339 必带时区，闭区间作用于 `created_at`；非法 → `invalid_params`；tags 维持 REST-only，wire 冻结） |
 | `memory_get` | `(id)` | 读单条；additive `sources_readable` 键 |
-| `memory_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | 写入——落 pending；高于 `[governance] auto_approve_min_confidence` 阈值自动批（`confidence` additive 键，缺省 0.5；procedural 豁免）；`trigger_at` additive 键（M96）= 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行仍落 pending——审批后进扫描面） |
+| `memory_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | 写入——落 pending；高于 `[governance] auto_approve_min_confidence` 阈值自动批（`confidence` additive 键，缺省 0.5；procedural 豁免）；`trigger_at` additive 键（M96）= 到期触发时刻（落库归一 UTC，非法 → `invalid_params`；过去时间合法 = 立即触发；行仍落 pending——审批后进扫描面）；M102 原子化抽取：`[governance] extract_on_add` 开 + body ≥ `extract_min_chars` 字符 → 正文经 LLM 拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行不落库；响应 = 首行 + additive `extracted_ids` 含全部 N 条 id）；失败或 <2 条回退原文单条（fail-open） |
 | `session_capture` | `(kind, payload?)` | 会话流水归档（core 门面单点） |
 | `source_view` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
 | `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 门禁编辑提案（批准前目标不动） |
@@ -562,7 +562,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `memory_search` | 混合检索；包络 `{hits, graph_hits?, transcript_hits?}` | `query, type?, scope?, since?, until?`（since/until M99——RFC3339 必带时区，闭区间作用于 created_at；非法 → invalid_params；tags 维持 REST-only，wire 冻结） |
 | `memory_get` | 读单条记忆 | `id` |
-| `memory_add` | 写入——落 pending（高于置信阈值自动审） | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
+| `memory_add` | 写入——落 pending（高于置信阈值自动审）；M102：`extract_on_add` 将长正文拆为 N 条原子事实（additive `extracted_ids`） | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
 | `session_capture` | 会话流水归档 | `kind, payload?` |
 | `source_view` | 聚合回溯——T0 原文 + 指针族 | `id` |
 | `memory_edit` | 门禁编辑提案（批准前目标不动） | `id, body?, title?, tags?, confidence?` |

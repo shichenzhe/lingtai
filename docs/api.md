@@ -34,7 +34,7 @@ Conventions that hold across the whole `/api` surface:
 |---|---|---|---|
 | `/api/search` | GET | reader+ | hybrid retrieval: BM25 + vector recall + RRF fusion + conditional rerank (§1.2) |
 | `/api/memories` | GET | authenticated (reader per `scope=`) | list memories with the filter stack and paging |
-| `/api/memories` | POST | writer+ | save a memory — lands **pending** review (201); with `[governance] auto_approve_min_confidence` set and `confidence >= x` (additive body key, default 0.5), the row auto-approves to active in the same call (procedural always exempt) |
+| `/api/memories` | POST | writer+ | save a memory — lands **pending** review (201); with `[governance] auto_approve_min_confidence` set and `confidence >= x` (additive body key, default 0.5), the row auto-approves to active in the same call (procedural always exempt); with `[governance] extract_on_add` on (M102), a long body (≥ `extract_min_chars` chars, default 200) is split by LLM into N self-contained atomic facts landing pending through the same gates (raw body not stored) — the 201 DTO carries additive `extracted_ids` (all split-row ids); LLM failure or <2 facts falls back to the raw single entry (fail-open) |
 | `/api/memories/upsert-by-source` | POST | writer+ | idempotent machine-source write with mtime arbitration |
 | `/api/memories/{id}` | GET | reader on row scope | read one memory; optional `?at=` as-of historical read |
 | `/api/memories/{id}` | PATCH | writer+ | edit — version-chain snapshot first |
@@ -476,7 +476,7 @@ EXISTS (SELECT 1 FROM handoffs h
 |---|---|---|
 | `memory_search` | `(query, type?, scope?)` | hybrid retrieval; returns the envelope `{hits, graph_hits?, transcript_hits?}` |
 | `memory_get` | `(id)` | read one memory; additive `sources_readable` key |
-| `memory_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt); `trigger_at` additive key (M96) = the prospective due trigger (normalized UTC on store, invalid → `invalid_params`; a past time is legal = immediate trigger; the row still lands pending — approval enters the scan surface) |
+| `memory_add` | `(type?, title?, body, scope?, tags?, confidence?, trigger_at?)` | write — lands pending; auto-approves above the `[governance] auto_approve_min_confidence` threshold (`confidence` additive key, default 0.5; procedural exempt); `trigger_at` additive key (M96) = the prospective due trigger (normalized UTC on store, invalid → `invalid_params`; a past time is legal = immediate trigger; the row still lands pending — approval enters the scan surface); M102 atomic extraction: `[governance] extract_on_add` on + body ≥ `extract_min_chars` chars → the body is split by LLM into N self-contained atomic facts, all landing pending under the same gates (raw body not stored; response = first row + additive `extracted_ids` with all N ids); failure or <2 facts → raw single entry (fail-open) |
 | `session_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
 | `source_view` | `(id)` | aggregated traceback: T0 raw transcript + memory pointer family |
 | `memory_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved) |
@@ -561,7 +561,7 @@ The current inventory (names are the wire literals):
 |---|---|---|
 | `memory_search` | hybrid retrieval; the envelope `{hits, graph_hits?, transcript_hits?}` | `query, type?, scope?, since?, until?` (since/until M99 — RFC3339 with timezone, closed interval on created_at; illegal → invalid_params; tags stay REST-only, wire frozen) |
 | `memory_get` | read one memory | `id` |
-| `memory_add` | write — lands pending (auto-review above the confidence threshold) | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
+| `memory_add` | write — lands pending (auto-review above the confidence threshold); M102: `extract_on_add` splits long bodies into N atomic facts (additive `extracted_ids`) | `type?, title?, body, scope?, tags?, confidence?, trigger_at?` |
 | `session_capture` | archive a session stream | `kind, payload?` |
 | `source_view` | aggregated traceback — T0 raw transcript + pointer family | `id` |
 | `memory_edit` | gated edit proposal (target untouched until approved) | `id, body?, title?, tags?, confidence?` |

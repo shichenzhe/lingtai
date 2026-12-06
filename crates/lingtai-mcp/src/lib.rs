@@ -14,9 +14,11 @@
 //!   [`resolve_scope`] 钳制单点（非超管 scope 恒 `personal:<sub>`）。
 
 pub mod direct;
+pub mod extract;
 pub mod rest;
 
 pub use direct::{DirectBackend, capture_event};
+pub use extract::{AddExtractor, ExtractCfg, ExtractedFact};
 mod source_view;
 pub use rest::{RestBackend, SearchError, auth_headers};
 
@@ -83,6 +85,11 @@ pub struct MemoryDto {
     /// "批准将改写目标 #<id>"）。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub proposal_target: Option<String>,
+    /// 写入面原子化抽取结果（M102 R4-D1——**仅抽取触发的 add 响应
+    /// 序列化**）：本次拆分落库的全部行 id（含响应体本行 = 首条）；
+    /// 未触发 = None = wire 形状零漂移（direct/rest 两形态同 schema）。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub extracted_ids: Option<Vec<String>>,
 }
 
 // ---- skill 投影渲染（自 lingtai-cli gen.rs 迁入——gen 落盘与

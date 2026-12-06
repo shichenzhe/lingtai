@@ -116,6 +116,7 @@ impl AgentAdapter for DocsAdapter {
                     session_key: key,
                     project: root_name,
                     messages: vec![(Role::User, text, ts)],
+                    images: Vec::new(),
                 }])
             }
             DocKind::Pdf => {
@@ -147,6 +148,7 @@ impl AgentAdapter for DocsAdapter {
                         },
                         project: root_name.clone(),
                         messages: vec![(Role::User, chunk, ts.clone())],
+                        images: Vec::new(),
                     })
                     .collect())
             }

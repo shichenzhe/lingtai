@@ -1389,6 +1389,7 @@ mod tests {
             fired_at: None,
             proposal_kind: None,
             proposal_target: None,
+            extracted_ids: None,
         }
     }
 

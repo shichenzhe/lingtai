@@ -206,8 +206,9 @@ lingtai/
 │   │                    #   trae/workbuddy/deepseek-harness/qoder/docs；另有
 │   │                    #   2 家名字已注册、等格式样本的 stub）+ extract.rs
 │   │                    #   公共层（切段/24k 截断/凭据脱敏/at 保真）+ vision.rs
-│   │                    #   （docs 内嵌图片 VLM 描述：占位行替换、原图 sha256
-│   │                    #   缓存/1568 缩放 + JPEG q85/全链 fail-open）
+│   │                    #   （docs 内嵌图片 VLM 描述 + session-JSONL 图片回填
+│   │                    #   〔M102〕：占位行追加、原图 sha256 缓存 + 原料落盘/
+│   │                    #   1568 缩放 + JPEG q85/全链 fail-open）
 │   ├── lingtai-dream    # L2 离线提炼十一 pass：encode（内挂 cross_check on-write
 │   │                    #   钩子）/audit/upgrade/merge/profile/decay/feedback/link/entity/
 │   │                    #   promote（enc:o: ug: nm: mj: pf:o: lk:o: ent:o: pv:
@@ -228,7 +229,8 @@ lingtai/
 │   │                    #   装配面 + REST/UI 登录传输壳）+
 │   │                    #   备份调度 + dream_sched（十一 pass；判别/生成双客户端
 │   │                    #   路由 [llm.chat_small]）/ ingest_sched（增量采集；
-│   │                    #   [llm.vision] → docs 图片描述，缓存 <data_dir>/imgcache）
+│   │                    #   [llm.vision] → docs 图片描述 + session 图片回填〔M102〕，
+│   │                    #   缓存 <data_dir>/imgcache、原料 <data_dir>/imgraw）
 │   │                    #   / due_sched（M96 到期触发扫描；[prospective] scan_secs）
 │   │                    #   + governance + session_summary（L0 面——模块批 12
 │   │                    #   更名；路由 /api/l0 与配置键零改）；批 12 结构：
@@ -868,8 +870,8 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 
 | 入口 | 落点 |
 |---|---|
-| REST `POST /api/memories`（save） | 恒 **pending**（审核契约） |
-| MCP `memory_add`（直连 / 网关） | 恒 **pending**（direct.rs 硬编码） |
+| REST `POST /api/memories`（save） | 恒 **pending**（审核契约）；`[governance] extract_on_add` 开启时（M102），达标长正文先拆为 N 条原子事实逐条落 pending——原文行不落库（响应首行 + additive `extracted_ids` 代表该批；失败/<2 条回退原文单条） |
+| MCP `memory_add`（直连 / 网关） | 恒 **pending**（direct.rs 硬编码；M102 抽取同上行 REST 面——`DirectBackend::add` 单点两面共用） |
 | dream encode/upgrade/profile/audit 产出 | **直接 active**（自动批准政策——四管道零人工生效 + `memories.approved` 事件；merge 等价即并归档早入者） |
 | dream entity pass | 产 **entities/entity_relations/entity_aliases 三表行**（非记忆写入；判同级另落别名行，source=`dream.entity`；实体面不滤记忆状态——关系是抽取面底账事实，archived/conflict 溯源记忆由消费方自行裁量） |
 | on-write audit 钩子（encode 内） | supersede → 新条 active + 旧条归档；new_suspect → conflict 进 /review |
@@ -1405,7 +1407,7 @@ M98：serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metri
 **远期候选**：
 
 - **更强嵌入模型选型**——深尾缺口：gold 在双路各自 top-100 外、且宽融合窗（hybrid_recall=240）R@200 也只到 0.9103——r@20 ≈ 0.717 平台是融合窗构造上限而非嵌入极限，嵌入的受限面在 R@200 之外的深尾；公共基准 runner 已实现，LoCoMo/LongMemEval 读数直接联动选型——见 [docs/testing.zh-CN.md](testing.zh-CN.md) §1.1 与 §2.1 窗口曲线。
-- **多模态记忆**——第一步已落：claude-code 会话图片引用占位行（指纹引用本体留源，见 [docs/integrations.zh-CN.md](integrations.zh-CN.md) §3）；第二步已落 **docs 面**：`[llm.vision]` 摄取时把 markdown 内嵌图片描述为占位行——见 [docs/integrations.zh-CN.md](integrations.zh-CN.md) §3；剩余路径是会话 JSONL 面的 caption/vision 后补。
+- **多模态记忆**——三步全落（M70 → M93 → M102）：第一步 claude-code 会话图片引用占位行（指纹引用本体留源，见 [docs/integrations.zh-CN.md](integrations.zh-CN.md) §3）；第二步 **docs 面**：`[llm.vision]` 摄取时把 markdown 内嵌图片描述为占位行——见 [docs/integrations.zh-CN.md](integrations.zh-CN.md) §3；第三步 **会话 JSONL 面**（M102）：内嵌 base64 图片字节经 `RawSegment.images` 旁路进回填段，原料恒落 `<data_dir>/imgraw/`（无 describer 也先落盘——描述可后补），共用 describer + 缓存把描述追加到既有占位行（M70 冻结格式不动）。
 - **领域微调**：用灵台自有语料微调嵌入模型（finetune-data 管线供数；配方 recipes/finetune-bge-m3.md）。
 - 交接单**主动推送 IM**（webhook 半边已实现——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 [docs/api.zh-CN.md](api.zh-CN.md) /api/webhooks）。
 - 图引擎镜像（读数后议）；typed `kind` 记忆边；实体 REST 管理面（别名手工增删与误合纠错）。
