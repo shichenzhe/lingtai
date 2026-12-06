@@ -273,13 +273,14 @@ pub async fn cross_check(
         },
         "neighbors": neighbor_payload,
     });
-    let raw = match chat
-        .complete(
-            CROSS_CHECK_SYSTEM_PROMPT,
-            &user.to_string(),
-            CROSS_CHECK_MAX_TOKENS,
-        )
-        .await
+    let raw = match crate::common::complete_metered(
+        chat,
+        "cross_check",
+        CROSS_CHECK_SYSTEM_PROMPT,
+        &user.to_string(),
+        CROSS_CHECK_MAX_TOKENS,
+    )
+    .await
     {
         Ok(raw) => raw,
         Err(e) => {

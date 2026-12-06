@@ -561,9 +561,14 @@ async fn encode_owner(
         report.redacted += n_red;
         let content = truncate_chars(&content_red, MAX_CONTENT_CHARS);
         // system prompt 经选择点注入（缺省=生产常量逐字）
-        let raw = match chat
-            .complete(system_prompt, content, ENCODE_MAX_TOKENS)
-            .await
+        let raw = match crate::common::complete_metered(
+            chat,
+            "encode",
+            system_prompt,
+            content,
+            ENCODE_MAX_TOKENS,
+        )
+        .await
         {
             Ok(raw) => raw,
             Err(e) => {

@@ -363,13 +363,14 @@ async fn judge(chat: &ChatClient, project: &str, m: &Memory, redact: bool) -> Ju
         "project": project,
         "memory": {"id": m.id, "title": title, "body": body},
     });
-    match chat
-        .complete(
-            PROMOTE_SYSTEM_PROMPT,
-            &payload.to_string(),
-            PROMOTE_MAX_TOKENS,
-        )
-        .await
+    match crate::common::complete_metered(
+        chat,
+        "promote",
+        PROMOTE_SYSTEM_PROMPT,
+        &payload.to_string(),
+        PROMOTE_MAX_TOKENS,
+    )
+    .await
     {
         Ok(raw) => match parse_judge(&raw) {
             Ok(j) => JudgeOutcome::Decided(j),
@@ -408,13 +409,14 @@ async fn judge_l2(
         "memory": {"id": m.id, "title": title, "body": body},
         "equivalents": equivalents,
     });
-    match chat
-        .complete(
-            GENERALIZE_SYSTEM_PROMPT,
-            &payload.to_string(),
-            PROMOTE_MAX_TOKENS,
-        )
-        .await
+    match crate::common::complete_metered(
+        chat,
+        "promote",
+        GENERALIZE_SYSTEM_PROMPT,
+        &payload.to_string(),
+        PROMOTE_MAX_TOKENS,
+    )
+    .await
     {
         Ok(raw) => match parse_judge_l2(&raw) {
             Ok(j) => JudgeOutcome::Decided(j),

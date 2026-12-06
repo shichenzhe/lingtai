@@ -298,6 +298,7 @@ async fn no_auth_actor_falls_back_to_header() {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     };
     let app = build_router(state);
 

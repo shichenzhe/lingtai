@@ -109,6 +109,7 @@ fn build_app(
         ),
         rate_limiter: None,
         oauth: oauth.clone(),
+        metrics: None,
     };
     (build_router_with_identities(state, Some(ids)), oauth)
 }

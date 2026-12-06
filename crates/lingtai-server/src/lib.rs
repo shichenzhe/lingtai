@@ -38,6 +38,7 @@ pub(crate) use i18n::_rust_i18n_t;
 pub(crate) use i18n::_rust_i18n_try_translate;
 
 mod config;
+pub mod metrics;
 mod run;
 mod sched;
 mod storage;
@@ -85,6 +86,10 @@ pub struct AppState {
     /// （配置快照 + 身份表共享 + 授权码内存态，见 [`oauth::OAuthState`]）；
     /// `None` = 段缺席——AS 端点组整体不挂载（零漂移）。
     pub oauth: Option<Arc<oauth::OAuthState>>,
+    /// `/metrics` 装配态（M98）：`[server] metrics_enabled`（缺省 true）
+    /// 时 `run()` 调 [`metrics::install`] 装填（路由随之挂载）；`None` =
+    /// 路由不挂载（404 形态）。
+    pub metrics: Option<metrics::MetricsState>,
 }
 
 impl Clone for AppState {
@@ -102,6 +107,7 @@ impl Clone for AppState {
             ldap_verifier: self.ldap_verifier.clone(),
             rate_limiter: self.rate_limiter.clone(),
             oauth: self.oauth.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -265,7 +271,12 @@ pub fn build_router_with_identities(
         ))
         .merge(oauth_router)
         .merge(ui::router())
-        .merge(mcp_router);
+        .merge(mcp_router)
+        // M98：/metrics 挂载在 auth layer **之前**——axum 的 layer 只
+        // 覆盖此前已注册路由，注册在后即逃逸鉴权（无凭据直达 handler
+        // 而非 401）。鉴权开时与 /api/* 同款 Bearer 挑战；关闭态由
+        // handler 的 None 臂 404。
+        .route("/metrics", axum::routing::get(crate::metrics::handler));
     match identities {
         Some(mut ids) => {
             // oauth 在场 → JWT 验签密钥随身份表走（**装配面
@@ -300,5 +311,10 @@ pub fn build_router_with_identities(
         }
         None => router,
     }
+    // HTTP 计数/延迟层最后添加 = 最外层——含 401/404 全量观测
+    //（auth 层在内侧短路返回的响应仍经本层计数），route 标签自
+    // request extensions 读 MatchedPath（Router::layer 逐 route 包裹，
+    // 注入先于本层——路由模板防基数爆炸）。
+    .layer(axum::middleware::from_fn(crate::metrics::metrics_mw))
     .with_state(st)
 }

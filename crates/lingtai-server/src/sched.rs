@@ -20,6 +20,8 @@ pub(crate) fn boxed<'a, F: Future<Output = anyhow::Result<()>> + Send + 'a>(
 
 /// 启动调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
 ///
+/// - `sched_name`：调度器名（`lingtai_scheduler_ticks_total` 的
+///   `scheduler` 标签值——每 tick 递增的心跳计数）；
 /// - `interval_secs`：**调用方钳后传入**（0 值短路与 ≥1/≥30/≥60 各件
 ///   钳制留在各 spawn_*——「0 = 关闭」是控制意图面，不属循环骨架）；
 /// - `prologue`：任务内一次性开场（started 日志等；返回 `None` =
@@ -31,6 +33,7 @@ pub(crate) fn boxed<'a, F: Future<Output = anyhow::Result<()>> + Send + 'a>(
 ///
 /// 首个 tick 立即触发（interval 语义）；慢轮不补跑（Skip）。
 pub(crate) fn spawn_tick_loop<T, P>(
+    sched_name: &'static str,
     interval_secs: u64,
     err_msg: &'static str,
     prologue: P,
@@ -47,6 +50,8 @@ where
         let mut first = true;
         loop {
             ticker.tick().await;
+            metrics::counter!("lingtai_scheduler_ticks_total", "scheduler" => sched_name)
+                .increment(1);
             if let Err(e) = tick(&mut state, first).await {
                 tracing::warn!(error = %e, "{}", err_msg);
             }

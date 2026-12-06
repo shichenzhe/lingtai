@@ -43,6 +43,7 @@ pub fn spawn_due_scheduler(state: AppState, cfg: &ProspectiveCfg) -> tokio::task
     let interval = clamp_scan_secs(cfg.scan_secs);
     let state = Arc::new(state);
     sched::spawn_tick_loop(
+        "due",
         interval,
         "prospective due: 本轮失败（下轮重试）",
         move || {

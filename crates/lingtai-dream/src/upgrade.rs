@@ -236,9 +236,14 @@ pub async fn upgrade_pass(
             .collect();
         report.redacted += red_n;
         let user = serde_json::json!({ "memories": members_json });
-        let raw = match chat
-            .complete(UPGRADE_SYSTEM_PROMPT, &user.to_string(), UPGRADE_MAX_TOKENS)
-            .await
+        let raw = match crate::common::complete_metered(
+            chat,
+            "upgrade",
+            UPGRADE_SYSTEM_PROMPT,
+            &user.to_string(),
+            UPGRADE_MAX_TOKENS,
+        )
+        .await
         {
             Ok(raw) => raw,
             Err(e) => {

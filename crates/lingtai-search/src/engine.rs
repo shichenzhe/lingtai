@@ -790,7 +790,24 @@ impl SearchEngine {
     async fn rewrite_for_bm25(&self, q: &str) -> Option<(String, Option<TimeRange>)> {
         let rewriter = self.query_rewriter.read().unwrap().clone()?;
         let now = chrono::Local::now().to_rfc3339();
-        match rewriter.complete(&rewriter_sys_prompt(&now), q, 96).await {
+        let out = rewriter
+            .complete_with_usage(&rewriter_sys_prompt(&now), q, 96)
+            .await;
+        if let Ok(c) = &out {
+            metrics::counter!(
+                "lingtai_dream_llm_tokens_total",
+                "pass" => "query_rewrite",
+                "direction" => "prompt"
+            )
+            .increment(c.prompt_tokens);
+            metrics::counter!(
+                "lingtai_dream_llm_tokens_total",
+                "pass" => "query_rewrite",
+                "direction" => "completion"
+            )
+            .increment(c.completion_tokens);
+        }
+        match out.map(|c| c.content) {
             Ok(raw) => {
                 // 先按首个换行拆两行再清洗首行——clean_rewrite 的空白
                 // 折叠会把换行并进关键词串，拆序不可颠倒；无次行 → 时间档
@@ -825,6 +842,23 @@ impl SearchEngine {
     /// 搬运、求值顺序零变化；阶段 1-4 可早退，早退值即最终返回值
     /// （逐字段同构，等价对照见 SDD task-4 报告）。
     async fn hybrid_search_inner(
+        &self,
+        q: &str,
+        f: &MemFilter,
+        view: Option<&ScopeView>,
+        limit: usize,
+        explain: bool,
+    ) -> Result<(Vec<SearchHit>, Option<String>, Option<TimeRange>)> {
+        let start = std::time::Instant::now();
+        let out = self
+            .hybrid_search_inner_measured(q, f, view, limit, explain)
+            .await;
+        metrics::histogram!("lingtai_search_duration_seconds")
+            .record(start.elapsed().as_secs_f64());
+        out
+    }
+
+    async fn hybrid_search_inner_measured(
         &self,
         q: &str,
         f: &MemFilter,

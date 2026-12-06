@@ -255,9 +255,14 @@ pub async fn merge_pass(
             "a": {"title": a_title, "body": a_body},
             "b": {"title": b_title, "body": b_body},
         });
-        let raw = match chat
-            .complete(MERGE_SYSTEM_PROMPT, &user.to_string(), MERGE_MAX_TOKENS)
-            .await
+        let raw = match crate::common::complete_metered(
+            chat,
+            "merge",
+            MERGE_SYSTEM_PROMPT,
+            &user.to_string(),
+            MERGE_MAX_TOKENS,
+        )
+        .await
         {
             Ok(raw) => raw,
             Err(e) => {

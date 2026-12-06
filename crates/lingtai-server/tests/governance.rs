@@ -55,6 +55,7 @@ fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     }
 }
 

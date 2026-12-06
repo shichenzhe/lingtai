@@ -54,6 +54,7 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     };
     let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt));
     (build_router_with_identities(state, Some(ids)), lt)
@@ -121,6 +122,7 @@ pub(crate) fn ldap_verifier_test_app_with(
         ldap_verifier: Some(verifier),
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     };
     let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt))
         .with_ldap_login()

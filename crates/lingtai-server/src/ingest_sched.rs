@@ -134,6 +134,7 @@ pub fn spawn_with_roots(
         }
     });
     sched::spawn_tick_loop(
+        "ingest",
         interval,
         "ingest: 本轮失败（水位不动，下轮重试）",
         move || {

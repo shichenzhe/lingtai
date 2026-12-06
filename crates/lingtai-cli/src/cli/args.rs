@@ -434,6 +434,29 @@ pub struct PullArgs {
     pub config: Option<PathBuf>,
 }
 
+/// judge 判分口径（M98 对照臂）：strict = 严格 0/1（自家回归护栏，
+/// 缺省零漂移）；lenient = judge 输出数值 ≥0.5 计对（Mem0 公开基准
+/// 口径——宽松对照臂，仅用于公开可比读数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum JudgeForm {
+    Strict,
+    Lenient,
+}
+
+impl JudgeForm {
+    /// 报告 `qa_judge.judge_form` 溯源值（strict_0_1 沿 M58 键值）。
+    pub fn report_key(self) -> &'static str {
+        match self {
+            Self::Strict => "strict_0_1",
+            Self::Lenient => "lenient_num_0_5",
+        }
+    }
+
+    pub fn lenient(self) -> bool {
+        matches!(self, Self::Lenient)
+    }
+}
+
 /// eval 子命令 payload（自起临时 serve，不读客户端配置）。
 #[derive(Debug, Args)]
 pub struct EvalArgs {
@@ -508,6 +531,13 @@ pub struct EvalArgs {
     /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
     #[arg(long)]
     pub qa_judge: bool,
+    /// judge 判分口径（M98 对照臂）：缺省 strict——严格 0/1 打分是自家
+    /// 回归护栏零漂移；lenient = 数值 ≥0.5 计对（Mem0 公开基准口径），
+    /// 公开可比读数专用，不替代严格臂作回归口径；仅 --qa-judge 开时
+    /// 生效；报告 qa_judge.judge_form 键相应取 strict_0_1 /
+    /// lenient_num_0_5
+    #[arg(long, default_value = "strict")]
+    pub judge_form: JudgeForm,
     /// QA 上下文日期前缀（日期源 = 事件时间）：--
     /// qa-judge 的生成上下文每条检索命中前缀 [YYYY-MM-DD]——顺命中
     /// sources 首个 lt:t: 指针经被测 serve 回溯 transcript at 的日期面；
@@ -1206,6 +1236,7 @@ mod tests {
                 warmup_secs,
                 pg_dsn: _,
                 qa_judge,
+                judge_form,
                 qa_context_date,
                 qa_bootstrap_context,
                 qa_per_query,
@@ -1231,6 +1262,8 @@ mod tests {
                 assert_eq!(warmup_secs, 0);
                 // M29：QA-judge 缺省关（报告零漂移）
                 assert!(!qa_judge);
+                // M98:judge_form 缺省 strict(回归护栏零漂移)
+                assert_eq!(judge_form, JudgeForm::Strict);
                 // M33：QA 上下文日期前缀缺省关（零漂移）
                 assert!(!qa_context_date);
                 // M36：QA 上下文分层前置缺省关（零漂移）
@@ -1290,6 +1323,7 @@ mod tests {
                 warmup_secs,
                 pg_dsn: _,
                 qa_judge,
+                judge_form: _,
                 qa_context_date,
                 qa_bootstrap_context,
                 qa_per_query,

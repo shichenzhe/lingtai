@@ -54,6 +54,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> (String, Arc
                 ldap_verifier: None,
                 rate_limiter: None,
                 oauth: None,
+                metrics: None,
             },
             Some(TOK.into()),
         );

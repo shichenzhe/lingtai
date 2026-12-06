@@ -36,6 +36,7 @@ pub fn spawn_backfill_scheduler(
     let interval = clamp_backfill_secs(backfill_secs);
     let state = Arc::new(state);
     crate::sched::spawn_tick_loop(
+        "backfill",
         interval,
         "embed backfill: 本轮失败（下轮重试）",
         move || {

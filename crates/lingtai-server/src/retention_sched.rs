@@ -59,6 +59,7 @@ pub fn spawn_retention_scheduler(
     let interval = cfg.interval_secs.max(60);
     let state = Arc::new(state);
     sched::spawn_tick_loop(
+        "retention",
         interval,
         "transcripts retention: 本轮失败（下轮重试）",
         move || {

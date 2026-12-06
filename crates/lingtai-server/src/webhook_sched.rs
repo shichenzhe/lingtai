@@ -76,6 +76,7 @@ pub fn spawn_with_client(
             .expect("reqwest client")
     });
     sched::spawn_tick_loop(
+        "webhook",
         interval,
         "webhook: 本轮失败（游标不动，下轮重试）",
         move || {
@@ -171,6 +172,8 @@ async fn deliver_one_sub(
         }
         match deliver(client, sub, ev).await {
             Ok(()) => {
+                metrics::counter!("lingtai_webhook_deliveries_total", "result" => "ok")
+                    .increment(1);
                 last_ok = Some(&ev.id);
                 // 重投成功后删 attempts/next 计数键（I-3：UPSERT 空串不
                 // 删行会随事件量×订阅数无界累积；删除才是真清理）+ 死信
@@ -210,6 +213,8 @@ async fn deliver_one_sub(
                             &(now + backoff_secs(base, cap, attempts)).to_string(),
                         )
                         .await?;
+                    metrics::counter!("lingtai_webhook_deliveries_total", "result" => "retry")
+                        .increment(1);
                     break; // 头阻塞——本订阅后续不投
                 }
                 // 毒丸跳过：可观测 + 删 kv + 游标推进过该条。I-4 自反馈
@@ -222,6 +227,8 @@ async fn deliver_one_sub(
                     attempts,
                     "webhook 重投轮数耗尽，跳过该事件（可观测落 webhook.skipped）"
                 );
+                metrics::counter!("lingtai_webhook_deliveries_total", "result" => "skip")
+                    .increment(1);
                 let _ = lt.store.delete_dream_state(&key).await;
                 let _ = lt
                     .store
@@ -260,6 +267,8 @@ async fn deliver_one_sub(
                         threshold,
                         "webhook 死信阈值达限，自动禁用订阅（webhook.disabled 审计；PATCH enabled=true 重启用重新计数）"
                     );
+                    metrics::counter!("lingtai_webhook_deliveries_total", "result" => "disable")
+                        .increment(1);
                     // set enabled=false（core 既有 CRUD 复用；行不存在
                     // = 并发删除，None 静默）→ 审计事件 → 清键
                     lt.store

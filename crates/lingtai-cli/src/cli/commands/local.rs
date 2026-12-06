@@ -213,6 +213,7 @@ mod tests {
             ldap_verifier: None,
             rate_limiter: None,
             oauth: None,
+            metrics: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -269,6 +270,7 @@ mod tests {
             ldap_verifier: None,
             rate_limiter: None,
             oauth: None,
+            metrics: None,
         };
         // db_backed 与 AppState 共享同一 Arc<Lingtai>——建号后即时可解析
         let ids_arc = Arc::clone(&state.lt);
@@ -588,6 +590,7 @@ mod tests {
             ldap_verifier: None,
             rate_limiter: None,
             oauth: None,
+            metrics: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -726,6 +729,7 @@ mod tests {
                 ldap_verifier: None,
                 rate_limiter: None,
                 oauth: None,
+                metrics: None,
             },
             Some("tok-gw-single".into()),
         );

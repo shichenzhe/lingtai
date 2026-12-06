@@ -245,7 +245,18 @@ pub(crate) async fn view(
     // 行数感知的输出预算：每行 128 tokens、下限 1024（15 行 → 1920）、
     // 上限 4096（与编码级同顶）
     let max_tokens: u32 = (g.lines.saturating_mul(128)).clamp(1024, 4096) as u32;
-    let raw = match chat.complete(&system, user, max_tokens).await {
+    let out = chat.complete_with_usage(&system, user, max_tokens).await;
+    if let Ok(c) = &out {
+        metrics::counter!("lingtai_dream_llm_tokens_total", "pass" => "l0", "direction" => "prompt")
+            .increment(c.prompt_tokens);
+        metrics::counter!(
+            "lingtai_dream_llm_tokens_total",
+            "pass" => "l0",
+            "direction" => "completion"
+        )
+        .increment(c.completion_tokens);
+    }
+    let raw = match out.map(|c| c.content) {
         Ok(raw) => raw,
         Err(e) => {
             tracing::warn!(error = %e, "l0: chat call failed; returning 503");

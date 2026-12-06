@@ -525,6 +525,11 @@ fn wire(
         ldap_verifier,
         rate_limiter,
         oauth: oauth_state,
+        metrics: if cfg.server.metrics_enabled {
+            Some(crate::metrics::install())
+        } else {
+            None
+        },
     };
     Ok((state, identities, cfg))
 }

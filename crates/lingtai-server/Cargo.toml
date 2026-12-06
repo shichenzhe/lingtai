@@ -46,6 +46,8 @@ ulid.workspace = true
 # serve 侧 UI 双语字典（locales/ui.yml 编译期嵌入；薄封装见
 # src/i18n.rs——per-request 显式 locale 传参，不用全局 set_locale）
 rust-i18n = "4"
+metrics = "0.25.1"
+metrics-exporter-prometheus = "0.19.0"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

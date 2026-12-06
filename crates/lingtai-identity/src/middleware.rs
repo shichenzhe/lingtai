@@ -412,8 +412,8 @@ impl AuthStep for LoginGet {
     }
 }
 
-/// 段⑧：未通过收口——`/api/*`、`/mcp` 与一切非 GET → 401（`/mcp` 无凭证
-/// 且 oauth 在场 → 401 带 resource_metadata 发现锚挑战头）。
+/// 段⑧：未通过收口——`/api/*`、`/mcp`、`/metrics` 与一切非 GET → 401
+///（`/mcp` 无凭证且 oauth 在场 → 401 带 resource_metadata 发现锚挑战头）。
 struct RequireAuth;
 
 #[async_trait::async_trait]
@@ -424,7 +424,13 @@ impl AuthStep for RequireAuth {
         ctx: &AuthChainCtx<'_>,
     ) -> StepOutcome {
         let path = parts.uri.path();
-        if path.starts_with("/api") || path == "/mcp" || parts.method != Method::GET {
+        // /metrics 是机器消费端点（Prometheus scrape）——无凭据 401 与
+        // /api/* 同形，302 到登录页会让抓取端拿到 HTML（M98）
+        if path.starts_with("/api")
+            || path == "/mcp"
+            || path == "/metrics"
+            || parts.method != Method::GET
+        {
             // /mcp 无凭证 + oauth 在场 → 401 带 resource_metadata 发现锚
             //（MCP client 经此取 RS 元数据 `/.well-known/oauth-protected-
             // resource` 找 AS）。三段 Bearer 形态已在段③收口（失败早退

@@ -35,6 +35,33 @@ pub(super) struct EvalReport {
     /// （memory 臂 None → 键不出现，缺省报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) pipeline: Option<PipelineInfo>,
+    /// 检索/全流程延迟摘要（M98；samples>0 恒出——wire 基准随本
+    /// 里程碑滚动）：读数落 testing.md 延迟/成本同口径表（D1）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) latency: Option<LatencyMetrics>,
+}
+
+/// 延迟摘要块（M98）：检索段（REST 往返）与全流程（检索 + QA 链）的
+/// P50/P95/P99（ms；HTTP 400 skip 查询不计样本）。
+#[derive(Debug, serde::Serialize)]
+pub(super) struct LatencyMetrics {
+    pub(super) search_p50_ms: f64,
+    pub(super) search_p95_ms: f64,
+    pub(super) search_p99_ms: f64,
+    pub(super) total_p50_ms: f64,
+    pub(super) samples: usize,
+}
+
+/// 最近邻秩分位（线性插值；输入须升序）。空切片 0.0（零样本臂
+/// latency 键整体缺席，不经此路）。
+pub(super) fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (sorted.len() as f64 - 1.0) * p;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo as f64)
 }
 
 /// pipeline 臂溯源块：13 臂消融账本的读数防混锚——

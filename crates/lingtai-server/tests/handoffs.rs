@@ -454,6 +454,7 @@ async fn handoff_trust_mode_no_auth() {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     };
     let no_auth = build_router(state);
 

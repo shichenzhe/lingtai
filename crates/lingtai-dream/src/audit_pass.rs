@@ -184,9 +184,14 @@ pub async fn audit_pass(
             "memory": { "title": title, "body": body },
             "transcript_content": content,
         });
-        let raw = match chat
-            .complete(AUDIT_SYSTEM_PROMPT, &user.to_string(), AUDIT_MAX_TOKENS)
-            .await
+        let raw = match crate::common::complete_metered(
+            chat,
+            "audit",
+            AUDIT_SYSTEM_PROMPT,
+            &user.to_string(),
+            AUDIT_MAX_TOKENS,
+        )
+        .await
         {
             Ok(raw) => raw,
             Err(e) => {

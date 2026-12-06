@@ -525,6 +525,11 @@ pub struct ServerCfg {
     /// 铁则）；`>0` 启用（超限 429 + Retry-After + X-RateLimit-* 头，
     /// `/api/*` 与 `/mcp` 一层覆盖）。
     pub rate_limit_per_min: u64,
+    /// `/metrics` 指标端点开关(M98):缺省 `true`——新面无 previous
+    /// world,给 kill switch 不做漂移规避(`[mcp] skills_supply` 先例);
+    /// false = 路由不挂载(404 形态,`[gen] l0=false` 先例)。计数采集
+    /// 不受此键控制(进程内原子量,零写放大)。
+    pub metrics_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -966,6 +971,8 @@ impl Default for ServerCfg {
             role: ServerRole::All,
             // 0 = 限流关（零漂移缺省）
             rate_limit_per_min: 0,
+            // /metrics 缺省开(M98;kill switch = metrics_enabled)
+            metrics_enabled: true,
         }
     }
 }

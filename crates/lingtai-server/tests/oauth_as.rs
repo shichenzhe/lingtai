@@ -80,6 +80,7 @@ fn build_app(lt: &Arc<Lingtai>, with_oauth: bool) -> (axum::Router, Option<Arc<O
         ),
         rate_limiter: None,
         oauth: oauth.clone(),
+        metrics: None,
     };
     (build_router_with_identities(state, Some(ids)), oauth)
 }

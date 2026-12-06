@@ -329,13 +329,14 @@ async fn entity_owner(
     for m in &seeds {
         report.memories_scanned += 1;
         // ---- 抽取（单调用）----
-        let raw = match chat
-            .complete(
-                ENTITY_SYSTEM_PROMPT,
-                &extraction_payload(m),
-                ENTITY_MAX_TOKENS,
-            )
-            .await
+        let raw = match crate::common::complete_metered(
+            chat,
+            "entity",
+            ENTITY_SYSTEM_PROMPT,
+            &extraction_payload(m),
+            ENTITY_MAX_TOKENS,
+        )
+        .await
         {
             Ok(raw) => raw,
             Err(e) => {
@@ -620,9 +621,14 @@ async fn disambiguate_names(
     existing_names: &[String],
 ) -> DisambigOutcome {
     let user = disambig_payload(pending, existing_names);
-    match chat
-        .complete(DISAMBIG_SYSTEM_PROMPT, &user, DISAMBIG_MAX_TOKENS)
-        .await
+    match crate::common::complete_metered(
+        chat,
+        "entity",
+        DISAMBIG_SYSTEM_PROMPT,
+        &user,
+        DISAMBIG_MAX_TOKENS,
+    )
+    .await
     {
         Err(e) => DisambigOutcome::LlmError(e),
         Ok(raw) => match parse_disambig(&raw, pending, existing_names) {

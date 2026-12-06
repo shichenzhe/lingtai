@@ -37,6 +37,7 @@ fn test_state_with_dims(dir: &std::path::Path, dims: usize) -> AppState {
         ldap_verifier: None,
         rate_limiter: None,
         oauth: None,
+        metrics: None,
     }
 }
 
