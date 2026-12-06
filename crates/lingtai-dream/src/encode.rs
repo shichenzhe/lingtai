@@ -95,14 +95,14 @@ pub const ENCODE_PROSPECTIVE_ADDENDUM: &str = r#"将来要做的事（约定/计
 绝对时间（依据上面的"今天是"锚换算）；相对时间无法可靠换算成绝对时间时
 省略 trigger_at 字段（只存记忆，不挂提醒——宁可漏提醒不可错日期）。"#;
 
-/// 脱敏认知增补段（b27/M106——b16 sensitive 零产出根修，round6 R6-B
-/// 口径①的模型认知面）：redact 开启时输入含 `[REDACTED:<类名>]` 系统
-/// 脱敏替换标记——凭据已被移除。三指引：不提炼/复述凭据本身；不虚构
-/// 被替换的值；**标记之外的其余事实照常提炼**（不因脱敏标记放弃整段
-/// ——b16 实证 encode 模型见标记密集段输出 `[]`，非密钥知识连带丢失）。
-/// 独立常量沿增补先例（拼接见 [`prospective_system_prompt`]，仅
-/// `redact = true` 在场——false 部署 prompt 逐字节零漂移）。
-pub const ENCODE_REDACT_AWARE_ADDENDUM: &str = r#"输入中形如 [REDACTED:xxx] 的标记是系统脱敏替换（凭据/密钥已被移除）：不要提炼或复述凭据本身，也不要虚构被替换的值；标记之外的其余事实（约束、流程、决策、踩坑等）照常提炼——不要因为段落里有脱敏标记就放弃整段。"#;
+/// 脱敏认知说明（b27/M106b——b16 sensitive 零产出根修，round6 R6-B
+/// 口径①的模型认知面）：redact 开启且**该段实际含标记**时作为 user
+/// 消息头部前缀（M106 首版挂 system prompt 尾部，真模型实证无效——
+/// Qwen3.6-35B-4bit 见标记密集段仍输出 `[]`；归因实验证实**指令位置
+/// 效应**：同一指令挪到贴数据的 user 头部即救活且产出正确。system
+/// prompt 因此回冻结原样）。三指引：标记=系统脱敏替换（凭据已被
+/// 移除）；不复述/不虚构凭据；标记之外照常提炼勿弃整段。
+pub const ENCODE_REDACT_NOTE: &str = "注意：下面会话中的 [REDACTED:xxx] 标记是系统脱敏替换（凭据已被移除）。请提炼标记之外的其余事实，不要因标记放弃整段。\n\n";
 
 /// 今日锚行——`\n今天是 {YYYY-MM-DD}（周X）。`（X ∈ 中文周几
 /// 「一二三四五六日」，周日 = 日）。日期/周几取入参 `now`（调用点传
@@ -124,26 +124,13 @@ fn today_anchor(now: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 /// 完整 encode system prompt = 基础段 + `\n` +
-/// [`ENCODE_PROSPECTIVE_ADDENDUM`] +（`redact` 开启时 +
-/// [`ENCODE_REDACT_AWARE_ADDENDUM`]）+ [`today_anchor`]（末位）。基础段 =
+/// [`ENCODE_PROSPECTIVE_ADDENDUM`] + [`today_anchor`]（末位）。基础段 =
 /// 生产常量 [`ENCODE_SYSTEM_PROMPT`] 或 encode_prompt 覆盖值（
 /// 选择点，trim 后）——**覆盖的只是基础段，锚/增补恒在**（脱敏认知
-/// 增补段仅 `redact = true` 在场：false 部署输入无标记，prompt 逐字节
-/// 零漂移；冻结契约文本不动、只 additive 插入锚前）。
-fn prospective_system_prompt(
-    base: &str,
-    now: chrono::DateTime<chrono::Utc>,
-    redact: bool,
-) -> String {
-    let redact_aware = if redact {
-        format!("\n{ENCODE_REDACT_AWARE_ADDENDUM}")
-    } else {
-        String::new()
-    };
-    format!(
-        "{base}\n{ENCODE_PROSPECTIVE_ADDENDUM}{redact_aware}{}",
-        today_anchor(now)
-    )
+/// 说明不在 system 面：M106b 实证 system 尾部指令对该模型无效，
+/// 改走 user 消息条件前缀，见 [`ENCODE_REDACT_NOTE`]）。
+fn prospective_system_prompt(base: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    format!("{base}\n{ENCODE_PROSPECTIVE_ADDENDUM}{}", today_anchor(now))
 }
 
 /// 旧全局编码水位键（**遗留**，迁移源）：活跃键为
@@ -402,7 +389,7 @@ pub async fn encode_pass(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .unwrap_or(ENCODE_SYSTEM_PROMPT);
-    let system_prompt = prospective_system_prompt(base_prompt, chrono::Utc::now(), redact);
+    let system_prompt = prospective_system_prompt(base_prompt, chrono::Utc::now());
     // 逐 owner 处理——owners 集来自 transcripts 行的 DISTINCT
     // owner。空 owner 行防御（NewTranscript 无校验面，DB 直写/上游缺陷
     // 可能落空串行）：空串派生 scope `personal:` 过不了 NewMemory 校验，
@@ -584,12 +571,20 @@ async fn encode_owner(
         };
         report.redacted += n_red;
         let content = truncate_chars(&content_red, MAX_CONTENT_CHARS);
+        // 脱敏认知说明随段条件前置（M106b——指令贴数据：system 尾部
+        // 版本真模型实证无效，user 头部前缀归因实验救活；仅含标记段
+        // 前置，无标记段零成本零漂移）
+        let content = if redact && content.contains("[REDACTED:") {
+            format!("{ENCODE_REDACT_NOTE}{content}")
+        } else {
+            content.to_string()
+        };
         // system prompt 经选择点注入（缺省=生产常量逐字）
         let raw = match crate::common::complete_metered(
             chat,
             "encode",
             system_prompt,
-            content,
+            &content,
             ENCODE_MAX_TOKENS,
         )
         .await
@@ -631,7 +626,7 @@ async fn encode_owner(
                     raw_head = %truncate_chars(&raw, RAW_HEAD_CHARS),
                     "dream encode: LLM output not a valid memory array; retrying once");
                 let raw = match chat
-                    .complete(system_prompt, content, ENCODE_MAX_TOKENS)
+                    .complete(system_prompt, &content, ENCODE_MAX_TOKENS)
                     .await
                 {
                     Ok(raw) => raw,
@@ -1132,51 +1127,33 @@ mod tests {
         );
     }
 
-    /// （M96 T6；M106 扩 redact 门）完整拼接形态：基础段（生产常量 /
-    /// encode_prompt 覆盖值——M91 R-M91-13 选择点产物）+ `\n` + 增补段
-    /// +（redact 开启时脱敏认知增补段）+ 今日锚（末位）。**覆盖的只是
-    /// 基础段，锚/增补恒在**；redact=false 与 M106 前 prompt 逐字节同。
+    /// （M96 T6；M106b 回归二参——脱敏说明移 user 面，system 恢复
+    /// 冻结契约逐字原样）完整拼接形态：基础段（生产常量 / encode_prompt
+    /// 覆盖值——M91 R-M91-13 选择点产物）+ `\n` + 增补段 + 今日锚（末位）。
+    /// **覆盖的只是基础段，锚/增补恒在**。
     #[test]
     fn prospective_system_prompt_appends_addendum_and_anchor() {
         use chrono::TimeZone as _;
         let now = chrono::Utc.with_ymd_and_hms(2026, 12, 2, 3, 0, 0).unwrap();
-        // redact=true：脱敏认知增补段在 prospective 之后、锚之前
         assert_eq!(
-            prospective_system_prompt(ENCODE_SYSTEM_PROMPT, now, true),
-            format!(
-                "{ENCODE_SYSTEM_PROMPT}\n{ENCODE_PROSPECTIVE_ADDENDUM}\n{ENCODE_REDACT_AWARE_ADDENDUM}\
-                 \n今天是 2026-12-02（周三）。"
-            )
-        );
-        // redact=false：与 M106 前逐字节同（无脱敏段——加法式门，存量零漂移）
-        assert_eq!(
-            prospective_system_prompt(ENCODE_SYSTEM_PROMPT, now, false),
+            prospective_system_prompt(ENCODE_SYSTEM_PROMPT, now),
             format!(
                 "{ENCODE_SYSTEM_PROMPT}\n{ENCODE_PROSPECTIVE_ADDENDUM}\
                  \n今天是 2026-12-02（周三）。"
             )
         );
-        // 覆盖基础段：锚/增补同样追加（不随覆盖消失）；脱敏段随 redact 门
+        // 覆盖基础段：锚/增补同样追加（不随覆盖消失）
         let custom = "你是个人事实提炼器（域适配口径）。输出仅一个 JSON 数组。";
-        let sys = prospective_system_prompt(custom, now, true);
+        let sys = prospective_system_prompt(custom, now);
         assert!(sys.starts_with(custom), "覆盖值逐字为前缀（基础段）");
         assert!(sys.contains(ENCODE_PROSPECTIVE_ADDENDUM), "增补段恒在");
         assert!(
-            sys.contains(ENCODE_REDACT_AWARE_ADDENDUM),
-            "脱敏认知增补段随 redact=true 在场"
+            !sys.contains(ENCODE_REDACT_NOTE),
+            "脱敏说明不在 system 面（M106b 冻结回归）"
         );
         assert!(
             sys.ends_with("今天是 2026-12-02（周三）。"),
             "锚恒在（末位）"
-        );
-        let sys_off = prospective_system_prompt(custom, now, false);
-        assert!(
-            !sys_off.contains(ENCODE_REDACT_AWARE_ADDENDUM),
-            "redact=false 覆盖路径同样无脱敏段"
-        );
-        assert!(
-            sys_off.ends_with("今天是 2026-12-02（周三）。"),
-            "redact=false 锚仍恒在"
         );
     }
 

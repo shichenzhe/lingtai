@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lingtai_dream::encode::{
-    ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_REDACT_AWARE_ADDENDUM, ENCODE_SYSTEM_PROMPT,
+    ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_REDACT_NOTE, ENCODE_SYSTEM_PROMPT,
 };
 use lingtai_dream::{EncodeReport, encode_pass};
 use lingtai_llm::{ChatCfg, ChatClient};
@@ -2980,91 +2980,95 @@ async fn encode_system_prompt_carries_addendum_and_today_anchor() {
     );
 }
 
-// ---- M106（b27，round6 R6-B 口径①）：redact 认知增补段门控 ----
+// ---- M106b（b27，round6 R6-B 口径①）：脱敏认知说明 user 面条件前缀 ----
 
-/// 实际发送的 system prompt 随 `redact` 门：true = 脱敏认知增补段在位
-/// （prospective 之后、今日锚之前）+ user 内容带 `[REDACTED:*]` 替换标记
-/// （凭据不得原文出境）；false = 增补段不在场（与 M106 前 prompt 逐字节
-/// 同）+ user 内容原文直通。b16 sensitive 零产出根修的认知面：LLM 靠
-/// 这段知道标记是系统替换、不因标记放弃整段——标记在位而段缺席即回归。
-/// 两分支各开独立 Lingtai（同实例多 transcript 会被单轮 batch 吃光，
-/// 拿不到两轮请求形状）。
+/// 脱敏说明随 `redact` 门走 **user 消息**（M106 首版挂 system 尾部，
+/// 真模型实证无效——见 SDD 账本 T4 转向）：含标记段 → user 以说明前缀
+/// 开头 + `[REDACTED:*]` 替换标记在位（凭据不原文出境）+ system **不含**
+/// 说明（冻结契约回归逐字原样）；无标记段 → 零前缀零成本；false →
+/// 原文直通。三实例各一轮（同实例多 transcript 会被单轮 batch 吃光）。
 #[tokio::test]
-async fn encode_redact_aware_addendum_gated_on_flag() {
-    let content = "会话内容：API key 是 sk-abcdef1234567890abcd，限流 120 次/分。";
-    let lt_on = {
+async fn encode_redact_note_gates_on_user_face() {
+    let with_secret = "会话内容：API key 是 sk-abcdef1234567890abcd，限流 120 次/分。";
+    let clean = "会话内容：敲定部署用 systemd。";
+    let lt_marked = {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        upsert(&lt, "s-redact-on", content).await;
+        upsert(&lt, "s-marked", with_secret).await;
+        (dir, lt)
+    };
+    let lt_clean = {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        upsert(&lt, "s-clean", clean).await;
         (dir, lt)
     };
     let lt_off = {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        upsert(&lt, "s-redact-off", content).await;
+        upsert(&lt, "s-off", with_secret).await;
         (dir, lt)
     };
 
     let (server, chat) = chat_returning("[]").await;
-    encode_pass(
-        Arc::clone(&lt_on.1),
-        &chat,
-        &chat,
-        "default",
-        20,
-        true,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
-    encode_pass(
-        Arc::clone(&lt_off.1),
-        &chat,
-        &chat,
-        "default",
-        20,
-        false,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    for (lt, redact) in [
+        (&lt_marked.1, true),
+        (&lt_clean.1, true),
+        (&lt_off.1, false),
+    ] {
+        encode_pass(
+            Arc::clone(lt),
+            &chat,
+            &chat,
+            "default",
+            20,
+            redact,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    }
 
     let reqs = server.received_requests().await.expect("captured requests");
-    assert_eq!(reqs.len(), 2, "两实例各一轮");
-    for (i, redact) in [(0usize, true), (1usize, false)] {
-        let body: serde_json::Value = reqs[i].body_json().expect("json body");
-        let sys = body["messages"][0]["content"].as_str().unwrap();
-        let user = body["messages"][1]["content"].as_str().unwrap();
-        assert_eq!(
-            sys.contains(ENCODE_REDACT_AWARE_ADDENDUM),
-            redact,
-            "第{i}轮 redact={redact} 脱敏段门控失准：{sys}"
-        );
-        if redact {
-            let p = sys.find(ENCODE_PROSPECTIVE_ADDENDUM).unwrap();
-            let r = sys.find(ENCODE_REDACT_AWARE_ADDENDUM).unwrap();
-            let anchor = sys.rfind("今天是 ").unwrap();
-            assert!(
-                p < r && r < anchor,
-                "顺序锁：prospective < 脱敏段 < 今日锚：{sys}"
-            );
-            assert!(
-                user.contains("[REDACTED:"),
-                "redact=true 输入侧替换标记在位：{user}"
-            );
-            assert!(
-                !user.contains("sk-abcdef1234567890abcd"),
-                "凭据不得原文出境：{user}"
-            );
-        } else {
-            assert!(
-                user.contains("sk-abcdef1234567890abcd"),
-                "redact=false 直通原文：{user}"
-            );
-        }
-    }
+    assert_eq!(reqs.len(), 3, "三实例各一轮");
+    let bodies: Vec<serde_json::Value> = reqs
+        .iter()
+        .map(|r| r.body_json().expect("json body"))
+        .collect();
+
+    // ① redact=true 含标记段：user 前缀 + 标记 + 凭据不出境；system 无说明
+    let sys = bodies[0]["messages"][0]["content"].as_str().unwrap();
+    let user = bodies[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !sys.contains(ENCODE_REDACT_NOTE),
+        "system 面无脱敏说明（M106b 冻结回归）：{sys}"
+    );
+    assert!(
+        user.starts_with(ENCODE_REDACT_NOTE),
+        "user 以脱敏说明前缀开头：{user}"
+    );
+    assert!(user.contains("[REDACTED:"), "替换标记在位：{user}");
+    assert!(
+        !user.contains("sk-abcdef1234567890abcd"),
+        "凭据不得原文出境：{user}"
+    );
+
+    // ② redact=true 无标记段：零前缀（条件门，零成本）
+    let user2 = bodies[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !user2.contains(ENCODE_REDACT_NOTE),
+        "无标记段不加说明前缀：{user2}"
+    );
+    assert!(user2.contains("systemd"), "内容照常在位：{user2}");
+
+    // ③ redact=false：原文直通（无前缀、无标记）
+    let user3 = bodies[2]["messages"][1]["content"].as_str().unwrap();
+    assert!(!user3.contains(ENCODE_REDACT_NOTE), "off 无前缀：{user3}");
+    assert!(
+        user3.contains("sk-abcdef1234567890abcd"),
+        "off 直通原文：{user3}"
+    );
 }
 
 /// ①（M96 T6）合法 trigger_at 落库归一：wiremock 回带 RFC3339 trigger_at
