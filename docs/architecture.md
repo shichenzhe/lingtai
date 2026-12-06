@@ -1378,7 +1378,7 @@ The lifecycle boundaries of what enters and leaves the ledger (the column-level 
 
 ## 8. Governance (How It Is Governed)
 
-Governance stacks on the write paths: the append-only events audit with its feedback signals (§8.1), the two human adjudication flows — conflict resolution and the agent proposal gate (§8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3).
+Governance stacks on the write paths: the append-only events audit with its feedback signals (§8.1), the two human adjudication flows — conflict resolution and the agent proposal gate (§8.2, carried by the figure) — and the per-user export/erasure lifecycle (§8.3) — with §8.4 collecting the same stack into a memory-poisoning defense matrix.
 
 ![Governance flows: conflict adjudication and the proposal gate](images/governance-flows.svg)
 
@@ -1427,6 +1427,20 @@ The figure carries the two flows; the text keeps the semantics and the boundarie
 - A `user.purged` **tombstone** event lands in the same transaction (actor = the operating super admin; payload = scope + ten counts + username_purged) — the erasure's own evidence.
 - purge is idempotent (empty-set rerun = all-zero counts + one more tombstone) and **orthogonal to account deletion** (it never touches users/user_tokens rows — "reset" semantics; offboarding end state = purge + the existing `DELETE /api/users/{u}`; runbook in [docs/deployment.md](deployment.md) §6).
 - Known boundary: pointers in surviving rows may dangle after a purge — the tolerance envelope is recorded in §10.
+
+### 8.4 The Memory-Poisoning Defense Matrix
+
+Memory poisoning — adversarial content entering the store through documents, scraped context, or agent sessions and later steering retrieval — is a recognized standalone attack surface for long-term agent memory; the industry's consensus defense directions are human-in-the-loop checkpoints, anomaly detection over memory writes, provenance verification, and cryptographic signing. LingTai's governance stack covers the first three in full and adds a fourth of its own; this subsection is the single map (each mechanism's semantics live in its home section).
+
+| Defense direction (industry) | LingTai mechanism | Where |
+|---|---|---|
+| Human-in-the-loop checkpoints | The write gate: REST save / MCP `memory_add` land **pending** unconditionally; watch's team-scope sync writes are likewise no longer review-exempt; agent self-edits ride the proposal gate. With the default-visible set Active-only, pending rows are invisible to retrieval — poisoned content cannot leak through the read face before a human passes it. | §5.2, §8.2 |
+| Anomaly detection over writes | On-write cross-check five-verdict adjudication — a new row contradicting better-trusted neighbors is `new_suspect`: it lands **conflict** and enters `/review`, not the visible set. The audit pass's confidence floor auto-holds weak rows below the review threshold, and the veto signature suppresses dream re-proposals of human-rejected invalidations. | §8.2, §7 |
+| Provenance verification | Every distilled memory carries the pointer family back to its source (`lt:t:`/`lt:e:`); the events audit is append-only (who / which pipeline / when — purge anonymizes rather than removes); scope ACL filters rows at read time, and tenant identity is server-resolved from the token, never client-claimed. | §8.1, §7, §4.7 |
+| Untrusted-source isolation (LingTai-specific) | The capture face's optional `untrusted` payload key: the row lands, reads, and keeps its `lt:t:` provenance exactly as normal — but the dream encode gate excludes `untrusted = 1` rows in SQL pushdown, so scraped/pasted external context can never enter the distilled layer. | §7.8 |
+| Cryptographic signing | **Not implemented, by ruling** — a known boundary. The threat model does not support application-layer signing here: an attacker able to tamper with the store can equally exfiltrate or tamper with any signing key stored alongside it; the real remedy belongs to the external-key domain (KMS / full-disk encryption), the same ruling logic as encryption-at-rest (deployment §5). The events audit + version chain remain the tamper-*evidence* layer: any mutation is reconstructible and rollback-able. | §10 |
+
+The composite claim is the defense: no single mechanism stands alone — pending gates keep unreviewed content invisible, cross-check marks it for human eyes, provenance keeps it attributable to a source, and the version chain keeps it reversible. An attacker must defeat four independent layers rather than one store.
 
 ## 9. Running and Operations (How It Runs)
 

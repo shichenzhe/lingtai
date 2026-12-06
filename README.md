@@ -23,7 +23,7 @@ English | [简体中文](README.zh-CN.md)
 
 - **Human gatekeeping**: agent edits and deprecations always await human review; pipeline output auto-lands but rolls back via version chains
 - **Conflict adjudication**: detected memory conflicts queue up for human resolution
-- **Poisoning defense**: suspicious sources store normally but skip distillation
+- **Poisoning defense**: four independent layers — unapproved writes stay invisible to retrieval, on-write contradiction checks flag suspect rows for human review, provenance pointers trace every memory to its source, and untrusted capture skips distillation entirely ([defense matrix](docs/architecture.md#84-the-memory-poisoning-defense-matrix))
 - **Data rights (GDPR)**: dual-format export, layered erasure
 - **Retrieval feedback**: per-hit adopted/rejected signals feed back into ranking
 
