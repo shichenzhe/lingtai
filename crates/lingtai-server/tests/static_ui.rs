@@ -453,3 +453,45 @@ fn m111_version_diff_ui_markers() {
         assert!(i18n.contains(key), "i18n 缺 M111 键 {key:?}");
     }
 }
+
+#[test]
+fn m112_command_palette_ui_markers() {
+    // M112/R7-H 冒烟：命令面板四件在磁盘源码在场（内容面不锁细节）
+    let pal = std::fs::read_to_string("static/js/command-palette.js")
+        .expect("command-palette.js readable");
+    for marker in [
+        "installPalette",     // 挂载入口（common.js init 消费）
+        "metaKey",            // Cmd/Ctrl+K 双平台门（Mac）
+        "ctrlKey",            // （Win/Linux）
+        "SEARCH_DEBOUNCE_MS", // 300ms 防抖常量
+        "/api/search",        // 记忆直达数据源
+        "ArrowDown",          // ↑↓ 键盘流
+        "ArrowUp",
+        "showModal", // dialog 原生焦点托管（Esc 还原）
+    ] {
+        assert!(
+            pal.contains(marker),
+            "command-palette.js 缺 M112 标记 {marker:?}"
+        );
+    }
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    for marker in ["installPalette", "MENU"] {
+        assert!(common.contains(marker), "common.js 缺 M112 标记 {marker:?}");
+    }
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    for marker in [".lt-palette", ".lt-palette-row.active", ".lt-palette-hint"] {
+        assert!(
+            css.contains(marker),
+            "app.css 缺 M112 palette 样式 {marker:?}"
+        );
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "palette.placeholder",
+        "palette.group.pages",
+        "palette.group.memories",
+        "palette.hint",
+    ] {
+        assert!(i18n.contains(key), "i18n 缺 M112 键 {key:?}");
+    }
+}

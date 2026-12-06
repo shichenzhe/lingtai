@@ -2,6 +2,7 @@
 // 每页 html 只写 <main> 结构与页面 js；Sider/Header 由 init() 注入。
 import { api, esc } from "./api.js";
 import { t, lang, setLang, initI18n } from "./i18n.js";
+import { installPalette } from "./command-palette.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -224,7 +225,8 @@ function startReviewBadge() {
 
 /* ---------- Layout 注入（Sider + Header） ---------- */
 
-const MENU = [
+// export 供命令面板（M112/R7-H）复用——页面路由清单单一事实源
+export const MENU = [
   ["group", t("nav.group.work")],
   ["/app/search", "search", t("nav.search")],
   ["/app/memories", "db", t("nav.memories")],
@@ -304,6 +306,7 @@ export function init(opts = {}) {
   });
   initI18n();
   startReviewBadge();
+  installPalette(); // 全局命令面板（M112/R7-H）：任意页面 Cmd/Ctrl+K 唤起
 
   // 错误横幅助手
   const banner = (msg) => {
