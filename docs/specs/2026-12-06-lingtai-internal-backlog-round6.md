@@ -14,7 +14,7 @@
 | 差距实质 | 生产写入路径（Rewrite 触发软失效已有）缺「新事实与既有同槽事实」的自动检测——同槽矛盾现在只靠 dream on-write cross_check（矛盾向）覆盖，「同槽换值」（同主体同槽位的新值）不是矛盾但需要取代语义 |
 | 形态（裁定点 R6-A-1） | 候选挂点：① dream 新 pass（supersession）；② on-write cross_check 的第六裁决（`supersede` 已有裁决值——扩 its 判定面）；③ serve 写入门前置钩子。成本面：每条写入一次 LLM 判定（须 `[llm.chat]` 在场 + 配置键可选 + 缺省关零漂移——extract_on_add 先例） |
 | 风险 | 中（代码批 + LLM 成本门槛设计 + false-positive 面——StaleBench 实测 live ~10% FP，生产面需更保守判据如年份/时间约束） |
-| **裁定（2026-12-06）** | **挂点 = ② on-write cross_check 第六裁决**（用户裁定；`supersede` 裁决值已存在，扩其判定面）——b26/M105 开工 |
+| **裁定（2026-12-06）** | **挂点 = ② on-write cross_check 第六裁决**（用户裁定；`supersede` 裁决值已存在，扩其判定面）——**落地（b26/M105，2026-12-07）** ✅：prompt v2 同槽教义（同主体同槽位+event_date 时间先后，JSON 契约不动）+ `event_date_of` 底账回溯（resolve_pointer，无指针/反解不出→null 不回落行时间）+ 时间倒挂硬守卫（双在场且旧晚于新→降级 new_suspect 人审；单方向硬拦）；骑 audit_on_write 零增量 LLM 成本；test-all rc=0 + accept-m3 全臂绿（PG 段真跑）。spec: docs/specs/2026-12-06-lingtai-m105-supersede-crosscheck-design.md |
 
 ### R6-B：b16 sensitive 零产出根修（redact 粒度）
 
@@ -65,7 +65,7 @@
 
 | 批 | 主题 | 条目 | 理由 |
 |---|---|---|---|
-| b26（M105） | 写入同槽取代产品化 | R6-A | StaleBench 实证机制的生产化——仓库内最大杠杆的 follow-up；配置缺省关 + chat 在场门槛 |
+| b26（M105） | 写入同槽取代产品化 | R6-A | ✅ **已落地（2026-12-07）**——StaleBench 实证机制生产化（同槽教义+时间倒挂硬守卫进 on-write cross_check，零增量 LLM 成本） |
 | b27（M106，可选） | encode 敏感段粒度根修 | R6-B | b16 观察项清偿；**安全口径必须用户先裁**（①/②/③） |
 | b28（可选，随手） | 读数补全 | R6-C | 零生产代码；可随任一批搭车或单独收口 |
 | b29（可选，随手×3） | 工程效能包 | R6-D | ✅ **已落地（2026-12-06）**——fmt hook / test-all 计时+load 守卫 / 垫片入档三件全收口，零产品代码（rust 源零改，四门免复跑论证沿批 13 先例） |
