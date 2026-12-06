@@ -272,11 +272,15 @@ fn unaccessed_days(m: &Memory, now: chrono::DateTime<chrono::Utc>) -> Option<f64
 
 /// 版本链中已有 `decay candidate:` 落款 = 该记忆曾硬提议且被人工否决。
 async fn already_proposed(lt: &Lingtai, id: &str) -> anyhow::Result<bool> {
-    Ok(lt.versions_of(id).await?.iter().any(|(_, _, reason, _)| {
-        reason
-            .as_deref()
-            .is_some_and(|r| r.starts_with(DECAY_REASON_PREFIX))
-    }))
+    Ok(lt
+        .versions_of(id)
+        .await?
+        .iter()
+        .any(|(_, _, reason, _, _)| {
+            reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(DECAY_REASON_PREFIX))
+        }))
 }
 
 #[cfg(test)]

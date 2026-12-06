@@ -582,7 +582,10 @@ pub(super) async fn ack_memory(
     }
 }
 
-/// GET /api/memories/{id}/versions：[{version_no, actor, reason, at}] 升序。
+/// GET /api/memories/{id}/versions：[{version_no, actor, reason, at,
+/// snapshot}] 升序。snapshot（M111/R7-G additive）= 该版本旧态全文的
+/// 结构化投影（title/body/type/scope/confidence/status/tags 解析自
+/// 版本表 snapshot JSON；解析失败 → null 显式降级，不炸整个列表）。
 /// reader 按条目 scope 精确判；未知 id → 200 []（现状保持——
 /// 角色检查只在条目在场时发生）。
 #[derive(serde::Serialize)]
@@ -591,6 +594,7 @@ struct VersionDto {
     actor: String,
     reason: Option<String>,
     at: String,
+    snapshot: serde_json::Value,
 }
 
 pub(super) async fn versions(
@@ -615,11 +619,14 @@ pub(super) async fn versions(
             .versions_of(&id)
             .await?
             .into_iter()
-            .map(|(version_no, actor, reason, at)| VersionDto {
+            .map(|(version_no, actor, reason, at, snapshot)| VersionDto {
                 version_no,
                 actor,
                 reason,
                 at,
+                // 快照 JSON → 结构化对象（前端 diff 免二次 parse）；
+                // 解析失败 null 显式降级（快照损坏不炸列表）
+                snapshot: serde_json::from_str(&snapshot).unwrap_or(serde_json::Value::Null),
             })
             .collect())
     }

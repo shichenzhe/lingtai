@@ -39,8 +39,10 @@ pub const DUE_CATALOG_LIMIT: u32 = 200;
 /// 保障。
 pub const MAX_DUE_WINDOW_SECS: i64 = 100_000_000_000;
 
-/// 版本链行：`(version_no, actor, reason, at)`（reason 可空）。
-pub type VersionRow = (i64, String, Option<String>, String);
+/// 版本链行：`(version_no, actor, reason, at, snapshot)`（reason 可空；
+/// snapshot = 旧态全文 JSON——M111/R7-G 版本 diff 面 additive 扩形，
+/// 历史四元组消费点编译期强制随动）。
+pub type VersionRow = (i64, String, Option<String>, String, String);
 
 /// 匿名化标识：`human:purged:<sha256(username) 前 8 hex>`
 /// ——同人多事件同标识（确定性幂等）、不可逆、可区分（不同用户不同短

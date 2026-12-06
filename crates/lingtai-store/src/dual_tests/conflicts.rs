@@ -239,7 +239,7 @@ async fn conflicts_resolve_state_machine_dual() {
         );
         let vs = b.list_versions(&new.id).await.unwrap();
         assert_eq!(
-            vs.last().and_then(|(_, _, r, _)| r.clone()),
+            vs.last().and_then(|(_, _, r, _, _)| r.clone()),
             Some(reason.clone()),
             "[{name}] 被弃侧版本链 reason：{vs:?}"
         );
@@ -371,7 +371,7 @@ async fn conflicts_resolve_state_machine_dual() {
         );
         let vs = b.list_versions(&new4.id).await.unwrap();
         assert_eq!(
-            vs.last().and_then(|(_, _, r, _)| r.clone()),
+            vs.last().and_then(|(_, _, r, _, _)| r.clone()),
             Some(dismiss_reason),
             "[{name}] dismiss 恢复快照 reason：{vs:?}"
         );

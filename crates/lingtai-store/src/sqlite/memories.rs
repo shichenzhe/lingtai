@@ -359,11 +359,11 @@ impl SqliteStore {
     pub(crate) fn list_versions(&self, id: &str) -> anyhow::Result<Vec<VersionRow>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT version_no, actor, reason, at FROM memory_versions
+            "SELECT version_no, actor, reason, at, snapshot FROM memory_versions
              WHERE memory_id = ?1 ORDER BY version_no ASC",
         )?;
         let rows = stmt.query_map(params![id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

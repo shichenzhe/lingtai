@@ -419,3 +419,37 @@ fn m110_entity_graph_ui_markers() {
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
     assert!(i18n.contains("ent.graph.title"), "i18n 缺 M110 图标题键");
 }
+
+#[test]
+fn m111_version_diff_ui_markers() {
+    // M111/R7-G 冒烟：版本 diff 五件在磁盘源码在场（内容面不锁细节）
+    let detail =
+        std::fs::read_to_string("static/js/memory-detail.js").expect("memory-detail.js readable");
+    for marker in [
+        "diffOps",        // 手写词级 LCS 核心
+        "DIFF_TOKEN_CAP", // 词元数上限防护（超限退化整段替换）
+        "diff-add",       // 增高亮
+        "diff-del",       // 删高亮
+        "data-diff",      // 版本行对比按钮
+        "snapshot",       // 版本响应快照键消费
+        "diffSummary",    // 回滚弹窗 diff 摘要
+    ] {
+        assert!(
+            detail.contains(marker),
+            "memory-detail.js 缺 M111 标记 {marker:?}"
+        );
+    }
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    for marker in [".diff-add", ".diff-del", ".diff-row"] {
+        assert!(css.contains(marker), "app.css 缺 M111 diff 样式 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "mem.versions.diff",
+        "mem.rb.summary",
+        "mem.diff.none",
+        "mem.diff.unavailable",
+    ] {
+        assert!(i18n.contains(key), "i18n 缺 M111 键 {key:?}");
+    }
+}

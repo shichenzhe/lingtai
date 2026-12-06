@@ -134,11 +134,13 @@ async fn update_writes_version_snapshot() {
             .await
             .unwrap();
         assert_eq!(m2.body, "v2", "[{name}]");
-        assert_eq!(
-            b.list_versions(&m.id).await.unwrap().len(),
-            1,
-            "[{name}] update 应落一条版本快照"
-        );
+        let vs = b.list_versions(&m.id).await.unwrap();
+        assert_eq!(vs.len(), 1, "[{name}] update 应落一条版本快照");
+        // snapshot 列 = 旧态全文 JSON（M111/R7-G 版本 diff 面数据源）：
+        // 快照可解析、body 为改前旧值
+        let snap: serde_json::Value = serde_json::from_str(&vs[0].4)
+            .unwrap_or_else(|e| panic!("[{name}] snapshot 应为 JSON 全文: {e}"));
+        assert_eq!(snap["body"], "v1", "[{name}] snapshot.body = 改前旧值");
     }
 }
 
@@ -1123,7 +1125,7 @@ async fn versions_and_rollback_restores() {
         assert_eq!(vs[0].1, "human:hjx", "[{name}]");
         assert_eq!(vs[0].2.as_deref(), Some("改写"), "[{name}]");
         assert_eq!(vs[1].1, "dream", "[{name}]");
-        assert!(vs.iter().all(|(_, _, _, at)| !at.is_empty()), "[{name}]");
+        assert!(vs.iter().all(|(_, _, _, at, _)| !at.is_empty()), "[{name}]");
         assert!(
             b.list_versions("nope").await.unwrap().is_empty(),
             "[{name}]"
