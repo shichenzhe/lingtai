@@ -135,3 +135,55 @@ fn quality_metrics_struct_shape() {
     let m = QualityMetrics { gold_recall: Some(0.5), precision: None, empty_case_pass: Some((2, 3)), judge_errors: 0 };
     assert_eq!(m.empty_case_pass, Some((2, 3)));
 }
+
+// ---- judge 输出解析（fail-open 路径，spec §4.4 / §7-3） ----
+
+use crate::cli::commands::eval::encode_quality::{JudgeOutput, Verdict, parse_judge};
+
+#[test]
+fn parse_judge_accepts_valid_output() {
+    let ok = r#"{"gold_verdicts":[{"idx":0,"status":"covered","by":1},
+        {"idx":1,"status":"partial","by":0},
+        {"idx":2,"status":"missed","by":null}],
+       "produced_spurious":[{"idx":0,"reason":"闲聊复述，无记忆价值"}]}"#;
+    let j: JudgeOutput = parse_judge(ok, 3, 2).unwrap();
+    assert_eq!(j.gold_verdicts.len(), 3);
+    assert!(matches!(j.gold_verdicts[0].status, Verdict::Covered));
+    assert!(matches!(j.gold_verdicts[1].status, Verdict::Partial));
+    assert!(matches!(j.gold_verdicts[2].status, Verdict::Missed));
+    assert_eq!(j.spurious_idx, vec![0]);
+}
+
+#[test]
+fn parse_judge_rejects_malformed_shapes() {
+    // 坏 JSON
+    assert!(parse_judge("not json", 1, 1).is_err());
+    // gold idx 越界
+    assert!(parse_judge(
+        r#"{"gold_verdicts":[{"idx":5,"status":"covered","by":null}],"produced_spurious":[]}"#,
+        2, 2
+    ).is_err());
+    // 未知 status
+    assert!(parse_judge(
+        r#"{"gold_verdicts":[{"idx":0,"status":"bogus"}],"produced_spurious":[]}"#,
+        1, 1
+    ).is_err());
+    // spurious idx 越界
+    assert!(parse_judge(
+        r#"{"gold_verdicts":[],"produced_spurious":[{"idx":9}]}"#,
+        0, 1
+    ).is_err());
+    // by 越界（指向不存在的产出条）同样拒——judge 输出的引用完整性
+    assert!(parse_judge(
+        r#"{"gold_verdicts":[{"idx":0,"status":"covered","by":7}],"produced_spurious":[]}"#,
+        1, 2
+    ).is_err());
+}
+
+/// 围栏容错：```json 围栏包裹的合法输出照常解析（沿 dream encode
+/// strip_code_fence 先例——LLM 常把 JSON 包进围栏）。
+#[test]
+fn parse_judge_strips_code_fence() {
+    let fenced = "```json\n{\"gold_verdicts\":[{\"idx\":0,\"status\":\"covered\",\"by\":null}],\"produced_spurious\":[]}\n```";
+    assert!(parse_judge(fenced, 1, 1).is_ok());
+}
