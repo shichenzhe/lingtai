@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目定位
 
-LingTai（灵台）是自托管的 Agent 记忆中枢服务（Rust workspace，12 crates〔12-crate 目标构成已达成——批 13b 原领域内核 crate 退役〕，edition 2024 / Rust 1.85）：以可插拔存储后端（缺省 SQLite 单机零配置；团队部署 PostgreSQL 三件套）为唯一事实源沉淀记忆与会话底账，经 MCP/REST 供 Claude Code、Codex、Cursor 等客户端检索写入。五层架构：L0 底账（存储）→ L1 服务（serve）→ L2 提炼（dream）→ L3 适配（MCP/hooks）→ L4 治理。
+LingTai（灵台）是自托管的 Agent 记忆中枢服务（Rust workspace，12 crates，edition 2024 / Rust 1.85）：以可插拔存储后端（缺省 SQLite 单机零配置；团队部署 PostgreSQL 三件套）为唯一事实源沉淀记忆与会话底账，经 MCP/REST 供 Claude Code、Codex、Cursor 等客户端检索写入。五层架构：L0 底账（存储）→ L1 服务（serve）→ L2 提炼（dream）→ L3 适配（MCP/hooks）→ L4 治理。
 
 **注意仓库边界**：本目录（`lingtai/`）是 git 仓库根，自持全部文档——docs/ 板块与 README 为现行事实权威（以代码为准），`docs/specs/` 与 `.superpowers/sdd/` 为过程产出记录；父目录 `../` 仅为本仓库的宿主目录，不放任何文档。
 
@@ -33,15 +33,13 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 
 ### 测试环境与陷阱
 
-- **PG/图引擎真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵（2026-11-24 起）**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器，**R-PERF-1 2026-12-02 起缺省不注入**——用户裁定「Neo4j 暂不需要，保留适配代码」，未设置即 skip-warn 跳过，要跑真库显式注入 URI）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/pg17-all/`。
+- **PG/图引擎真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器，**缺省不注入**——未设置即 skip-warn 跳过，要跑真库显式注入 URI）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/pg17-all/`。
 - **容器未起时用例静默降级**（skip-warn 只跑 sqlite，测试数不变）——全绿 ≠ 双后端真跑了。跑前用 `docker --context colima-dev ps` 确认容器活着。
-- **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另 M20 守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
-- **plain `cargo test --workspace` 不执行 example 单测**（只编译；M19 教训）——全量口径必须 `--all-targets`。
+- **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另单写者守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
+- **plain `cargo test --workspace` 不执行 example 单测**（只编译）——全量口径必须 `--all-targets`。
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 
 ## 架构
-
-> **12-crate 目标构成已达成（2026-12-04 批 13b：原领域内核 crate 退役）**：本表为终态描述；重构过程档案见 `docs/specs/` 与 `.superpowers/sdd/` 账本。
 
 ### Crate 拓扑（依赖方向：types/store/llm ← search/graph/identity ← memory ← dream/mcp ← server/cli；ingest 零 lingtai 依赖独立叶）
 
@@ -63,11 +61,11 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 
 ### 关键结构决策
 
-- **serve 是唯一写入点**；`lingtai local` 是每台机器的 stdio MCP 网关（默认 127.0.0.1:8421）反代 serve。REST save / MCP memory_add 恒落 pending 待审（M30 政策），dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
+- **serve 是唯一写入点**；`lingtai local` 是每台机器的 stdio MCP 网关（默认 127.0.0.1:8421）反代 serve。REST save / MCP memory_add 恒落 pending 待审，dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
 - **双后端等价铁则**：同一套行为语义在 SQLite 与 PG 上逐测试等价。PG 形态 BM25 缺省走 pg_search（内置），tantivy 是逃生舱；图谱面与存储面正交（sqlite + Neo4j 合法，sqlite + age 拒绝）。
-- **PG 单写者守卫**（M20/M25）：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
+- **PG 单写者守卫**：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
 - **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
-- **指针族**：`lt:t:`（transcript T0 原文）、`lt:e:`（encode 簇）、`lt:promote:`/`lt:generalize:`（M44 晋升/泛化）、`lt:edit:`/`lt:deprecate:`（M51 提案→目标原件），消费面 = REST `GET /api/transcripts/:id`（双语义）+ MCP `source_view`。
+- **指针族**：`lt:t:`（transcript T0 原文）、`lt:e:`（encode 簇）、`lt:promote:`/`lt:generalize:`（晋升/泛化）、`lt:edit:`/`lt:deprecate:`（提案→目标原件），消费面 = REST `GET /api/transcripts/:id`（双语义）+ MCP `source_view`。
 
 ### 运行时配置
 
@@ -77,9 +75,9 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十一 pass/安全/已知边界）/ api.md（61 路由 + MCP 十一件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案——D2 裁定已全面解禁，现行验收门槛以「重构期规约」节为准）/ milestones.md（M1→M97+批 0-16 里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十一 pass/安全/已知边界）/ api.md（61 路由 + MCP 十一件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
-3. `docs/specs/`（四件）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
+3. `docs/specs/` 与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 
 **「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。
 
@@ -94,8 +92,8 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 ## 设计模式（本仓既定用法）
 
 - Repository 视图：消费方经 `store.memories()` 等窄视图访问，禁止传递整 Store。
-- Strategy：SqlDialect（lingtai-store::query_ir——两后端 WHERE 方言差异面）、AuthStep 链（批 9）。
-- Template Method：调度器共享骨架（批 12 已落地——sched.rs spawn_tick_loop；五件 interval tick 循环同构化，backup sleep 形态不迁）。
+- Strategy：SqlDialect（lingtai-store::query_ir——两后端 WHERE 方言差异面）、AuthStep 链。
+- Template Method：调度器共享骨架（sched.rs spawn_tick_loop）。
 - Schema 单源：MCP `#[tool]`+schemars 单源生成，direct/rest 只实现不重复声明。
 - 双后端等价测试 = 参数化矩阵（case 单份 × 两后端）。
 
