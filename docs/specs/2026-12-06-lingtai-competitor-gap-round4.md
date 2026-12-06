@@ -88,7 +88,7 @@
 | b20（M101）✅ 已落地 | 治理 UX 包 | R4-C1..C5 + round3 §八 A5 四步（裁定 2 并线收口） | UI 面集中一批；E3 按裁定 3 延后 |
 | b21（M102）✅ 已落地 | 写入原子化抽取 | R4-D1 + R4-D2（裁定 4：D2 捆绑收官，多模态三步走闭合） | `extract_on_add` 缺省关零漂移；拆分行全走 pending 门；D2 原料落盘与描述解耦（无 describer 也可后补） |
 | b22（M103）✅ 已落地 | 部署交付物与生态 | R4-E1..E4 | 零 lingtai 代码风险（唯一代码面 = E4 import 两格式薄增）；docker 冒烟经 release dry-run 验 |
-| b23（可选） | 余项 | round3 pending（A5 余步/E3）+ 届时新出现的差距 | 按届裁定 |
+| b23 | **裁定关闭（2026-12-06）** | A5 余步 = 0（裁定 2 已随 b20/M101 四步全落地）；E3 前端 JS ES5 化裁定**不做**（2026 年 IE11 已 EOL 多年，老浏览器现实需求弱；日后真有需求再立项——三路线与目标矩阵问题记档于 round3 §八 E3 原文）；届时新差距 = 无 | 用户裁定「先盘点再定」→ 盘点后关闭 |
 
 **推进规约**（沿仓库现行门槛）：每批独立分支 → spec（`docs/specs/2026-12-XX-lingtai-mNN-<主题>-design.md`）→ SDD 账本（`.superpowers/sdd/2026-12-XX-lingtai-mNN-<主题>/progress.md`）→ 实现（快审→修复回合→整分支终审）→ test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿 → 合并 main → docs/ 板块滚动（含 milestones.md 记档一行）→ 本 backlog 对应行回标勾销。
 
