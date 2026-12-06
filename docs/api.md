@@ -50,12 +50,13 @@ Conventions that hold across the whole `/api` surface:
 | `/api/due` | GET | reader per `scope=` + row-level view | due catalog — fired-not-yet-acked rows (24h window default) for the hooks session-start injection |
 | `/api/admin/embed-backfill` | POST | super admin | vector backfill — idempotent |
 
-**List** (`GET /api/memories`) parameters — `type` / `status` / `scope` / `tags` / `limit` / `offset` / `since` / `until` / `include_expired`:
+**List** (`GET /api/memories`) parameters — `type` / `status` / `scope` / `source` / `tags` / `limit` / `offset` / `since` / `until` / `include_expired`:
 
 - `type` (memory-type enum), `status`, `scope` (single value, trailing-star prefix allowed; pure star → 400); `limit` clamped ≥1, default 100; `offset` default 0 — the paging window is taken on the fully filtered row set.
 - `since`/`until` (RFC3339 **with timezone**, closed interval, acts on `created_at`; illegal → 400).
 - `tags` (M99, comma-separated multi-value): within-list **OR** (a row matches when its tags array contains any listed value — exact, case-sensitive equality), across-filter **AND** with the other parameters; SQL-pushed-down via the shared query IR on both backends (the paging window is taken on the filtered row set); empty segment or more than 64 segments → 400.
-- **Empty-string guard**: any of the six string parameters (`type`/`status`/`scope`/`since`/`until`/`tags`) explicitly passed empty or whitespace-only → 400 — "omit = no filter" is the only filter-free form.
+- `source` (M108, prefix filter): a row matches when its sources array contains any element starting with the prefix (byte-exact character-window equality, no LIKE semantics — the `lt:t:` tail segment is a content-addressed hash16 and cannot be enumerated, so prefix is the hard constraint of transcript reverse lookup); narrow path (row-level visibility predicate + status + paging window all pushed down, returned in id ASC order); **combinable only with `status`** — present alongside any other filter parameter → 400 (combination semantics undefined, fail-closed); dedicated to the transcript detail page "distilled memories" reverse lookup.
+- **Empty-string guard**: any of the six string parameters (`type`/`status`/`scope`/`source`/`since`/`until`) explicitly passed empty or whitespace-only → 400 (`tags` empty string also 400s via the empty-segment check of the multi-param guard) — "omit = no filter" is the only filter-free form.
 - `include_expired` (default false): TTL-expired rows are hidden from listings by default; `true` surfaces them for governance.
 - Gate: with `scope=` the reader role is judged on the star-stripped base; without it, an authenticated listing under the row-level visibility predicate for normal users (super admin / no-auth see everything).
 

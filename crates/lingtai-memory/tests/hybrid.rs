@@ -4636,6 +4636,24 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         lingtai_store::backend::StoreBackend::memories_by_source_prefix(self.inner.as_ref(), prefix)
             .await
     }
+    async fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&lingtai_store::backend::ScopeView>,
+        status: Option<&MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        lingtai_store::backend::StoreBackend::list_memories_by_source(
+            self.inner.as_ref(),
+            source_prefix,
+            view,
+            status,
+            limit,
+            offset,
+        )
+        .await
+    }
     async fn get_transcript(&self, id: &str) -> anyhow::Result<Option<TranscriptRecord>> {
         lingtai_store::backend::StoreBackend::get_transcript(self.inner.as_ref(), id).await
     }

@@ -50,12 +50,13 @@
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省 24h 窗），hooks 会话启动注入的数据面 |
 | `/api/admin/embed-backfill` | POST | 超管 | 向量回填——幂等 |
 
-**列表**（`GET /api/memories`）参数——`type` / `status` / `scope` / `tags` / `limit` / `offset` / `since` / `until` / `include_expired`：
+**列表**（`GET /api/memories`）参数——`type` / `status` / `scope` / `source` / `tags` / `limit` / `offset` / `since` / `until` / `include_expired`：
 
 - `type`（记忆类型枚举）、`status`、`scope`（单值，允许尾星前缀；纯星 → 400）；`limit` 钳制 ≥1、缺省 100；`offset` 缺省 0。分页窗口取在全部谓词过滤后的行集上。
 - `since`/`until`（RFC3339 **必带时区**，闭区间，作用于 `created_at`；非法 → 400）。
 - `tags`（M99，逗号分段多值）：清单内 **OR**（行的 tags 数组含任一所列值即命中——精确、区分大小写的全等），跨过滤字段与其余参数 **AND**；经共享 query IR 双后端 SQL 下推（分页窗口取在过滤后行集上）；空段或超 64 段 → 400。
-- **空串守卫**：六个字符串参数（`type`/`status`/`scope`/`since`/`until`/`tags`）任一显式传空或纯空白 → 400。省略即不过滤，这是唯一的免过滤方式。
+- `source`（M108，前缀过滤）：行的 sources 数组存在以该前缀开头的元素即命中（逐字节等值字符窗，无 LIKE 语义——`lt:t:` 尾段 content-addressed hash16 不可枚举，前缀是 transcript 反查硬约束）；走窄路径（行级可见谓词 + status + 分页窗全下推，返回序 id ASC）；**仅可与 `status` 组合**，与其余任一过滤参数同现 → 400（组合语义未定 fail-closed）；会话详情页「提炼产出」反查专用。
+- **空串守卫**：六个字符串参数（`type`/`status`/`scope`/`source`/`since`/`until`）任一显式传空或纯空白 → 400（`tags` 空串经多值守卫的空段判定同样 400）。省略即不过滤，这是唯一的免过滤方式。
 - `include_expired`（缺省 false）：TTL 过期行默认从列表隐身；`true` 使其显式可见（治理巡检用）。
 - 门：带 `scope=` 时按去星后的基名判 reader；不带 `scope=` 时走已认证门，普通用户叠加行级可见谓词（超管/无鉴权可看全量）。
 

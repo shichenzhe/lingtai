@@ -255,6 +255,7 @@ impl SqliteStore {
             scopes: sels.as_deref(),
             not_scopes: not_sels.as_deref(),
             tags,
+            source_prefix: None,
             view,
             range,
             exclude_expired,
@@ -279,6 +280,63 @@ impl SqliteStore {
                 crate::query_ir::BoundArg::Int(i) => Sv::Integer(*i),
                 // SqliteDialect 时间绑定恒 TEXT；本臂为穷尽性而在——映射回
                 // 库内规范纳秒形态（诚实不可达路径）
+                crate::query_ir::BoundArg::DateTime(dt) => {
+                    Sv::Text(dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+                }
+            })
+            .collect();
+        binds.push(Sv::Integer(i64::from(limit)));
+        binds.push(Sv::Integer(i64::from(offset)));
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), row_to_memory)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// `?source=` 窄查询（trait 面 [`StoreBackend::list_memories_by_source`]）：
+    /// MemQuery 只装 `source_prefix`/`view`/`status` 三谓词（其余 None——
+    /// 窄面不组合既有过滤栈），WHERE 构造单源 query_ir；`ORDER BY id ASC`
+    /// （[`SqliteStore::memories_by_source_prefix`] 同序——反查面 id 稳定序）
+    /// + SQL 分页窗口（过滤后行集取窗）。
+    pub(crate) fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&ScopeView>,
+        status: Option<&MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        use rusqlite::types::Value as Sv;
+        let mq = crate::query_ir::MemQuery {
+            types: None,
+            not_types: None,
+            status,
+            scopes: None,
+            not_scopes: None,
+            tags: None,
+            source_prefix: Some(source_prefix),
+            view,
+            range: None,
+            exclude_expired: false,
+        };
+        let (where_clause, ir_binds) =
+            crate::query_ir::build_memories_where(&mq, &crate::query_ir::SqliteDialect);
+        let base = ir_binds.len();
+        let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
+        let off = crate::query_ir::SqliteDialect.placeholder(base + 2);
+        let sql = format!(
+            "SELECT {MEMORY_COLS} FROM memories{where_clause}
+             ORDER BY id ASC LIMIT {lim} OFFSET {off}"
+        );
+        let mut binds: Vec<Sv> = ir_binds
+            .iter()
+            .map(|a| match a {
+                crate::query_ir::BoundArg::Text(s) => Sv::Text(s.clone()),
+                crate::query_ir::BoundArg::Int(i) => Sv::Integer(*i),
                 crate::query_ir::BoundArg::DateTime(dt) => {
                     Sv::Text(dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
                 }

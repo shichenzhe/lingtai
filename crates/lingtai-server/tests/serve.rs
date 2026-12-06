@@ -1762,6 +1762,88 @@ async fn list_memories_endpoint_rejects_empty_filter_params() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
+/// M108 source= 前缀过滤（窄路径）：命中/无命中/status 组合/空串
+/// 400/与除 status 外过滤参数互斥 400。
+#[tokio::test]
+async fn list_memories_endpoint_source_prefix_filter() {
+    let dir = DataDir::new();
+    let st = test_state(dir.path());
+    // 三行语料（personal:hjx/pending）：
+    // row1/row2 同前缀异 hash（前缀命中），row3 异机不命中
+    let mut ids = Vec::new();
+    for (tag, sources) in [
+        ("甲", vec!["lt:t:mac1:s-1:hash111111111111"]),
+        ("乙", vec!["lt:t:mac1:s-1:hash222222222222"]),
+        ("丙", vec!["lt:t:mac9:s-9:hash333333333333"]),
+    ] {
+        let m = st
+            .lt
+            .add(NewMemory {
+                type_: MemoryType::Episodic,
+                scope: "personal:hjx".to_string(),
+                title: Some(format!("溯源标题{tag}")),
+                body: format!("溯源REST锚 正文{tag}"),
+                confidence: 0.6,
+                status: MemoryStatus::Pending,
+                tags: vec![],
+                sources: sources.iter().map(|s| s.to_string()).collect(),
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+            })
+            .await
+            .unwrap();
+        ids.push(m.id);
+    }
+    let app = build_router(st);
+
+    // 前缀命中两行
+    let resp = get(&app, "/api/memories?source=lt%3At%3Amac1%3As-1%3A").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got: Vec<String> = json_body(resp)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got.len(), 2);
+    assert!(got.contains(&ids[0]) && got.contains(&ids[1]), "甲/乙命中");
+
+    // 无命中空集
+    let resp = get(&app, "/api/memories?source=lt%3At%3Amac1%3As-none%3A").await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 0);
+
+    // status 可组合
+    let resp = get(
+        &app,
+        "/api/memories?source=lt%3At%3Amac1%3As-1%3A&status=pending",
+    )
+    .await;
+    assert_eq!(json_body(resp).await.as_array().unwrap().len(), 2);
+
+    // 空串 400（六参口径统一）
+    let resp = get(&app, "/api/memories?source=").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 与除 status 外的过滤参数互斥 → 400
+    for q in [
+        "type=episodic",
+        "scope=personal%3Ahjx",
+        "tags=x",
+        "since=2026-01-01T00%3A00%3A00Z",
+        "until=2026-12-31T00%3A00%3A00Z",
+        "include_expired=true",
+    ] {
+        let resp = get(&app, &format!("/api/memories?source=lt%3At%3A&{q}")).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "source 与 {q:?} 组合必须 400"
+        );
+    }
+}
+
 #[tokio::test]
 async fn list_memories_endpoint_offset_pages_deterministically() {
     // 可选 offset（缺省 0，向后兼容）：与 limit 组合做分页窗口，

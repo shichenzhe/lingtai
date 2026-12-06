@@ -150,6 +150,12 @@ pub struct MemQuery<'a> {
     /// tags 多值过滤（列表内 OR 任一命中；跨字段 AND）——M99
     /// REST `tags=` 面；None = 不过滤。
     pub tags: Option<&'a [String]>,
+    /// sources 数组前缀过滤（M108/R7-B `?source=` 面）：数组任一元素以
+    /// 该前缀开头即命中（substr 字符窗逐字节等值——seg_frags 前缀段
+    /// 同口径，LIKE 的 `%`/`_` 通配语义不适用）。前缀而非等值 = transcript
+    /// 反查面硬约束（`lt:t:` 指针尾段是 content-addressed hash16，调用方
+    /// 不可枚举）；None = 不过滤（既有装配零漂移）。
+    pub source_prefix: Option<&'a str>,
     pub view: Option<&'a ScopeView>,
     pub range: Option<&'a TimeRange>,
     pub exclude_expired: bool,
@@ -235,6 +241,22 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
             binds.extend(want.iter().map(|t| BoundArg::Text(t.clone())));
         }
         None => {}
+    }
+    // —— sources 前缀（M108 `?source=` 面）：数组任一元素 substr 字符窗
+    //    等值（seg_frags 前缀段同口径；json 遍历形态与 tags 谓词同构
+    //    ——sources 与 tags 同为 JSON 数组列）——
+    if let Some(pfx) = q.source_prefix {
+        let w = ph!();
+        let p = ph!();
+        parts.push(format!(
+            "EXISTS (SELECT 1 FROM {} WHERE substr({}, 1, {}) = {})",
+            d.tags_source("sources"),
+            d.tags_elem(),
+            d.int_cast(&w),
+            d.text_cast(&p),
+        ));
+        binds.push(BoundArg::Int(ScopeSel::prefix_window_chars(pfx)));
+        binds.push(BoundArg::Text(pfx.to_string()));
     }
     // —— TTL 谓词：exclude_expired = true 时滤过期行（NULL = 永续恒过）；
     //    缺省 false 零漂移（dream/watch/gen 全量拉取面）——
@@ -364,6 +386,7 @@ mod tests {
             scopes: Some(&scopes),
             not_scopes: Some(&not_scopes),
             tags: Some(&tags),
+            source_prefix: None,
             view: Some(&view),
             range: Some(&range),
             exclude_expired: true,
@@ -474,6 +497,7 @@ AND created_at >= $14::timestamptz AND created_at <= $15::timestamptz"
             scopes: Some(&scopes),
             not_scopes: None,
             tags: None,
+            source_prefix: None,
             view: None,
             range: None,
             exclude_expired: false,
@@ -494,6 +518,7 @@ AND created_at >= $14::timestamptz AND created_at <= $15::timestamptz"
             scopes: None,
             not_scopes: None,
             tags: Some(&empty_tags),
+            source_prefix: None,
             view: None,
             range: None,
             exclude_expired: false,
@@ -512,6 +537,7 @@ AND created_at >= $14::timestamptz AND created_at <= $15::timestamptz"
             scopes: None,
             not_scopes: None,
             tags: None,
+            source_prefix: None,
             view: None,
             range: None,
             exclude_expired: false,
@@ -536,6 +562,7 @@ AND created_at >= $14::timestamptz AND created_at <= $15::timestamptz"
             scopes: None,
             not_scopes: None,
             tags: None,
+            source_prefix: None,
             view: Some(&view),
             range: Some(&range),
             exclude_expired: false,
@@ -565,5 +592,41 @@ WHERE v.owner = {u} OR v.owner IS NULL)";
             )
         );
         assert_eq!(kinds(&binds), ["text", "dt", "dt"]);
+    }
+
+    /// sources 前缀谓词（M108 `?source=` 面）快照锁：json 遍历 + substr
+    /// 字符窗（窗宽 = 字符数）两后端对称形态；占位编号顺延、绑定序
+    /// [int 窗宽, text 前缀]。
+    #[test]
+    fn where_snapshot_source_prefix() {
+        let q = MemQuery {
+            types: None,
+            not_types: None,
+            status: None,
+            scopes: None,
+            not_scopes: None,
+            tags: None,
+            source_prefix: Some("lt:t:mac1:s-1:"),
+            view: None,
+            range: None,
+            exclude_expired: false,
+        };
+        let (frag, binds) = build_memories_where(&q, &SqliteDialect);
+        assert_eq!(
+            frag,
+            " WHERE EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(sources) \
+             THEN sources ELSE '[]' END) WHERE substr(json_each.value, 1, ?1) = ?2)"
+        );
+        assert_eq!(
+            binds,
+            vec![BoundArg::Int(14), BoundArg::Text("lt:t:mac1:s-1:".into()),]
+        );
+        let (frag, binds) = build_memories_where(&q, &PgDialect);
+        assert_eq!(
+            frag,
+            " WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(sources) AS t(tag) \
+             WHERE substr(t.tag, 1, $1::int) = $2::text)"
+        );
+        assert_eq!(kinds(&binds), ["int", "text"]);
     }
 }

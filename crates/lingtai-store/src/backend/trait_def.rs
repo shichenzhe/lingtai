@@ -668,6 +668,25 @@ pub trait StoreBackend: Send + Sync {
     /// 但返回整行（含 status）供调用方按状态过滤，免 N+1 回读。
     async fn memories_by_source_prefix(&self, prefix: &str) -> anyhow::Result<Vec<Memory>>;
 
+    /// sources 数组任一元素以 `source_prefix` 开头的记忆行——
+    /// M108/R7-B REST `?source=` 面的读取口（transcript 详情反查
+    /// 「提炼产出」）。与 [`Self::memories_by_source_prefix`]（软失效联动
+    /// 内部口：无可见性/分页）的差异面：① 同前缀语义（substr 字符窗
+    /// 逐字节等值，content-addressed hash16 不可枚举——前缀是 transcript
+    /// 反查硬约束）；② `view` 四通道可见性谓词 SQL 下推（行级租户收口，
+    /// 与 [`Self::list_memories_ranged`] 同视图同语义）；③ `status` 等值 +
+    /// `ORDER BY id ASC` + limit/offset 分页窗口（过滤后行集取窗，分页
+    /// 精确）。谓词单源 [`crate::query_ir::build_memories_where`]。
+    /// **无缺省实现**——sqlite/pg 双形态编译期强制覆盖。
+    async fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&ScopeView>,
+        status: Option<&MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<Memory>>;
+
     /// 追加事件（payload 序列化为 JSON 字符串），返回生成的 ULID id。
     async fn append_event(&self, e: &NewEvent) -> anyhow::Result<String>;
 

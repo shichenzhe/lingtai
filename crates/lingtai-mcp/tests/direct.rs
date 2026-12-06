@@ -1604,6 +1604,24 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         lingtai_store::backend::StoreBackend::memories_by_source_prefix(self.inner.as_ref(), prefix)
             .await
     }
+    async fn list_memories_by_source(
+        &self,
+        source_prefix: &str,
+        view: Option<&lingtai_store::backend::ScopeView>,
+        status: Option<&lingtai_types::model::MemoryStatus>,
+        limit: u32,
+        offset: u32,
+    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
+        lingtai_store::backend::StoreBackend::list_memories_by_source(
+            self.inner.as_ref(),
+            source_prefix,
+            view,
+            status,
+            limit,
+            offset,
+        )
+        .await
+    }
     async fn append_event(&self, e: &lingtai_types::model::NewEvent) -> anyhow::Result<String> {
         lingtai_store::backend::StoreBackend::append_event(self.inner.as_ref(), e).await
     }
