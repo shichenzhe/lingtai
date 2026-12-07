@@ -10,7 +10,7 @@
 
 | 接入面 | 命令 / 机制 | 作用 |
 |---|---|---|
-| MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有 skills 供给面（M95） |
+| MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有 skills 供给面 |
 | REST API | `http://<host>:8420/api/...` | 脚本/服务直连集成（[api.zh-CN.md](api.zh-CN.md)） |
 | Web UI | `http://<host>:8420/` | 零 JS 浏览器控制台（审核/统计/管理面） |
 | watch 同步 | `lingtai watch` | 本地 auto memory 目录与服务端双向同步 |
@@ -32,7 +32,7 @@
 
   可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态；bootstrap-token-only 部署在授权 URL 追加 `&token=<bootstrap>` 即可完成换发）。
 
-**协议代际（M94）**：serve 的 `/mcp` 面精确广告两个协议代际——`[2026-07-28, 2025-06-18]`。新代际客户端（Claude Code 2.1.331+ 等）协商 2026-07-28 走**无会话直连**——无 initialize 握手、无会话 id，逐请求经 `_meta` 自报代际。旧版客户端与既有配置**零改动兼容**：基于 initialize 的客户端保持 legacy 会话路径不变。一条知悉说明：声明比两个广告代际都老的版本（如 2025-03-26）的客户端，协商落点现为 **2025-06-18**（广告列表里带 legacy 握手的最新代际）——M94 前它看到的是原版本回显；wire 差异对此类客户端可见，但无任何测试断言钉住该值。两条路径工具语义一致（[api.zh-CN.md](api.zh-CN.md) §3）。
+**协议代际**：serve 的 `/mcp` 面精确广告两个协议代际——`[2026-07-28, 2025-06-18]`。新代际客户端（Claude Code 2.1.331+ 等）协商 2026-07-28 走**无会话直连**——无 initialize 握手、无会话 id，逐请求经 `_meta` 自报代际。旧版客户端与既有配置**零改动兼容**：基于 initialize 的客户端保持 legacy 会话路径不变。一条知悉说明：声明比两个广告代际都老的版本（如 2025-03-26）的客户端，协商落点现为 **2025-06-18**（广告列表里带 legacy 握手的最新代际）——此前它看到的是原版本回显；wire 差异对此类客户端可见，但无任何测试断言钉住该值。两条路径工具语义一致（[api.zh-CN.md](api.zh-CN.md) §3）。
 
 集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——watch 与 `lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
 
@@ -66,7 +66,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 M92 skill 目录段）之后追加 **M96 到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
+- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 skill 目录段）之后追加**到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
 - **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
 - **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。Claude Code PreCompact 契约：不支持 `additionalContext`，`{` 开头输出会被 JSON 解析且无回退——故恒明文；官方每 hook 注入上限 **10000 字符**（超限保留前 10k + 追加官方截断标记）。脚本自截断 120 行 / 9500 字符（留官方计法余量）。lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 
@@ -97,8 +97,8 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - **两种落盘形态**：项目级——缺省 `--out` 落项目 `./.claude/skills`；用户级——`--out ~/.claude/skills`（跨项目的个人 skill 池）。
 - **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 generate 即同步。
 - **暴露面提示**：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。
-- **运行时直读通道（M92）**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 generate；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
-- **MCP 供给通道（M95，SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 generate 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §14）。
+- **运行时直读通道**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 generate；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
+- **MCP 供给通道（SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 generate 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §14）。
 
 完整形态与边界见 [api.zh-CN.md](api.zh-CN.md) §5。
 
@@ -172,14 +172,14 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 - **md**：整文件一条消息。**pdf**：按字符边界分块 ≤20k 字符多段——多块时 `session_key` 带 `-pNNN` 块序后缀，块间不撞 transcripts upsert 键，长文档全量进库。
 - markdown 内图片/链接引用纯文本天然保留。
 - **serve 侧增量调度**走 `[ingest.roots]` 通道：`[ingest.roots] docs = ["<目录>"]` + `[ingest]` `agents` 含 `"docs"` 即增量摄取；键存在即完全取代默认根。
-- **孤儿清理（源文件删除，仅 serve 调度面，M93）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用 M83 保留清理零件）并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai session ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
+- **孤儿清理（源文件删除，仅 serve 调度面）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用保留清理零件）并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai session ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
 
 ### 6.5 图片引用
 
 两套机制一个原则——图片本体不入库，入库的是带指纹的占位行：
 
 - **会话图片占位（claude-code adapter）**：message content 顶层与 tool_result 内的 image part 产占位行 `[图片 sha256=<64hex> mime=<m> bytes=<n>]`（指纹 = base64 解码后字节的 sha256；坏 base64/非 base64 形态退化 `sha256=?`）。图片本体留源 JSONL——`session_key` + 指纹可重扫定位；检索面不解码。`tool_result` 的 text 仍剥离（契约不变）。
-- **会话图片回填（M102，可选 `[llm.vision]`）**：claude-code adapter 现将解码字节随占位行经 `RawSegment.images` 旁路携带（其余 12 家恒空）；摄取时字节落 `<data_dir>/imgraw/<sha256>.bin`（CLI：`~/.lingtai/imgraw/`）——**无 describer 也先落盘**，原料与描述解耦、描述可后补；有 describer 时共用缓存 + VLM 把描述追加到占位行（尾部 ` <desc>`——M70 冻结格式不动；回填在脱敏前跑，截图与 docs 图片过同一套脱敏）。退化 `sha256=?` 行天然跳过（fail-open）。
+- **会话图片回填（可选 `[llm.vision]`）**：claude-code adapter 现将解码字节随占位行经 `RawSegment.images` 旁路携带（其余 12 家恒空）；摄取时字节落 `<data_dir>/imgraw/<sha256>.bin`（CLI：`~/.lingtai/imgraw/`）——**无 describer 也先落盘**，原料与描述解耦、描述可后补；有 describer 时共用缓存 + VLM 把描述追加到占位行（尾部 ` <desc>`——冻结的占位格式不动；回填在脱敏前跑，截图与 docs 图片过同一套脱敏）。退化 `sha256=?` 行天然跳过（fail-open）。
 - **docs 内嵌图片描述（可选 `[llm.vision]`）**：给 docs 摄取配一个 VLM 端点，摄取时把 markdown 内嵌图片引用替换为带描述的占位行：
 
   ```markdown
@@ -187,15 +187,15 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
   [图片 alt="架构图" path="assets/arch.png" sha256="<16hex>"] 一张三层架构示意图，图中文字为……
   ```
 
-  - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`、session 图片原料落 `<data_dir>/imgraw/`（M102）。两面（docs 占位描述 + session 回填）共用同一 describer 与缓存。
-  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai session ingest` 消费（docs 类 agent 推送前描述 markdown 内嵌图片；非 docs 类 agent 把内嵌 session 图片回填到占位行——M102）；缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
+  - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`、session 图片原料落 `<data_dir>/imgraw/`。两面（docs 占位描述 + session 回填）共用同一 describer 与缓存。
+  - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai session ingest` 消费（docs 类 agent 推送前描述 markdown 内嵌图片；非 docs 类 agent 把内嵌 session 图片回填到占位行）；缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
   - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过。预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）。缓存键 = **原图** sha256，图未变不再触发描述。思考模型须配 `enable_thinking = false`。
   - **全链 fail-open**：读取/解码/VLM 失败保留原行并计数（CLI 摘要行仅非零时附 `图片描述 X/失败 Y`）——文件摄取永不阻断。
   - **PDF 内嵌图暂不支持**（内嵌图 + OCR 无成熟 Rust 方案）——外部先转 markdown 再落 docs 根。
 
 ## 7. 他牌记忆/rules 导入（`lingtai memory import`）
 
-`lingtai memory import` 把他牌记忆/rules 文件导入灵台——`generate` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 mem0/OpenMemory 两 JSON 导出格式（M103），外加 `auto`：
+`lingtai memory import` 把他牌记忆/rules 文件导入灵台——`generate` 的反向通道（业界参照：Claude `/import`、Codex `/import`、`/init` 吸收 `.cursor/rules` / `.windsurf` / `.clinerules`）。五格式，外加 mem0/OpenMemory 两 JSON 导出格式，外加 `auto`：
 
 | 格式 | 源形态 | 解析 |
 |---|---|---|
@@ -204,12 +204,12 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags；body 即 content |
 | `clinerules` | `.clinerules` 与自由 markdown（`CLAUDE.md` 式） | 每个 `## ` 二级标题一条（title = 标题文本）；`### ` 三级子节归并入父条（不单独拆）；无 `## ` 的文件整文件一条（title = 文件名 stem） |
 | `agents-md` | 灵台 generate 产物 `AGENTS.md`（往返） | 头部 `> scope: <s>｜共 N 条` 行 → scope 缺省；`## 规则（semantic）` / `## 流程（procedural）` / `## 项目：<p>` 节 → type/scope 映射（项目节条目 scope=`project:<p>`、type 沿所在父节）；节内 `### <title>` 逐条；`> 来源: <ULID>` 尾注行剥离出 body；L0 摘要节与交接单节跳过（非记忆条目） |
-| `mem0`（M103） | mem0 平台导出（JSON 数组） | 无冻结官方 schema——宽容矩阵：body = `memory` str 字段（缺失/非串/空白 → 丢弃该条）；`user_id`（非空且安全段）→ scope `personal:<uid>`、`run_id` 兜底、均空落服务端缺省；`metadata.type` 仅五型枚举内才认（否则 → 缺省 `semantic`）；`metadata.tags` str 数组宽容；title = body 截 300 字符；`created_at` 不消费（导入不伪造时间保真） |
-| `openmemory`（M103） | OpenMemory UI 导出（mem0 形态超集——`memory_id`/`event` 等冗余键被宽容解析吸收） | **与 `mem0` 同一解析器**——仅 source 键前缀不同（`import:openmemory:<rel>#<n>`） |
+| `mem0` | mem0 平台导出（JSON 数组） | 无冻结官方 schema——宽容矩阵：body = `memory` str 字段（缺失/非串/空白 → 丢弃该条）；`user_id`（非空且安全段）→ scope `personal:<uid>`、`run_id` 兜底、均空落服务端缺省；`metadata.type` 仅五型枚举内才认（否则 → 缺省 `semantic`）；`metadata.tags` str 数组宽容；title = body 截 300 字符；`created_at` 不消费（导入不伪造时间保真） |
+| `openmemory` | OpenMemory UI 导出（mem0 形态超集——`memory_id`/`event` 等冗余键被宽容解析吸收） | **与 `mem0` 同一解析器**——仅 source 键前缀不同（`import:openmemory:<rel>#<n>`） |
 
 ### 7.1 自动探测与参数
 
-- `--format auto`（缺省）**逐文件**嗅探（混合目录合法），序：`.mdc` 扩展名 → cursor-rules；路径含 `.windsurf/` → windsurf；路径含 `.clinerules` → clinerules；正文含 agents-md 节头（`## 规则（semantic）` 或 `## 流程（procedural）`）→ agents-md；frontmatter `type:` 值为合法记忆类型 → mirror；JSON 数组且首元素含 str 型 `memory` 键 → mem0（M103 尾步，兜底前不抢判）；其余 → clinerules（自由拆条兜底）。
+- `--format auto`（缺省）**逐文件**嗅探（混合目录合法），序：`.mdc` 扩展名 → cursor-rules；路径含 `.windsurf/` → windsurf；路径含 `.clinerules` → clinerules；正文含 agents-md 节头（`## 规则（semantic）` 或 `## 流程（procedural）`）→ agents-md；frontmatter `type:` 值为合法记忆类型 → mirror；JSON 数组且首元素含 str 型 `memory` 键 → mem0（尾步，兜底前不抢判）；其余 → clinerules（自由拆条兜底）。
 - `--path`（缺省 `.`）吃目录（递归收集 `.md`/`.mdc`）或单文件。
 - `--scope` / `--type` 为批级覆盖（连各格式解析值一并覆盖；type 缺省 `semantic`）。
 - `--dry-run` 只解析 + 报告零网络；`--limit N` 至多导入条数（防误指大目录）。

@@ -4,7 +4,7 @@
 
 > **本文档是什么**：把 LingTai 作为服务搭建并运维的参考——四种部署形态（单机/团队/集群/远程托管 MCP）、两套存储后端（SQLite 零配置与 PostgreSQL 三件套），以及运维面：备份与灾备、schema 迁移、单写者守卫、图引擎轴、凭证与日志卫生、transcripts 保留、per-user 导出/抹除。**给谁看**：安装并运行服务端的人。成员机接入（watch 同步、Claude Code hooks、`lingtai local` 网关）见 [integrations.md](integrations.zh-CN.md)；配置键全参考见 [configuration.md](configuration.zh-CN.md)；测试容器环境见 [testing.md](testing.zh-CN.md)。
 
-## 0. 分发与安装（M90）
+## 0. 分发与安装
 
 预编译产物经 GitHub Releases 分发，`curl | sh` / `irm | iex` 一键安装（脚本在仓库根 `install.sh` / `install.ps1`）：
 
@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh 
 | 目标机依赖 | Linux：glibc ≥ 2.35 + libssl3（构建容器锁 ubuntu:22.04 基线）；macOS/Windows 无额外依赖 |
 | 版本控制 | 缺省 latest（GitHub API）；`--version` / `$LINGTAI_VERSION` 指定；镜像 `$LINGTAI_DOWNLOAD_BASE` |
 | 发布管线 | `.github/workflows/release.yml`：tag `v*` push 触发构建+冒烟+建 Release；`workflow_dispatch` 为 dry-run（不上传）；tag ↔ Cargo.toml version 强校验 |
-| Docker 镜像（M103） | `ghcr.io/shichenzhe/lingtai:<tag>` + `:latest`——多 arch linux amd64/arm64，由同一发布管线的 `docker` job 推送（独立于二进制 Release 依赖图） |
+| Docker 镜像 | `ghcr.io/shichenzhe/lingtai:<tag>` + `:latest`——多 arch linux amd64/arm64，由同一发布管线的 `docker` job 推送（独立于二进制 Release 依赖图） |
 
 发布 runbook：改 `[workspace.package] version` → commit →（可选）Actions 手动 dry-run 验矩阵 → `git tag vX.Y.Z && git push origin vX.Y.Z` → Release 6 资产（5 产物 + checksums.txt）。
 
@@ -29,7 +29,7 @@ install.sh 本地测试法：`python3 -m http.server` 起目录服务模拟 rele
 
 已知边界：musl 静态产物未做（后备路径）；Windows 兼容性靠 CI 冒烟兜底（SQLite 本地形态为支持面）；GitHub API 匿名限流影响 latest 解析时报错指路 `--version` 绕行。
 
-Docker / compose（M103）：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = ParadeDB 官方镜像（pg_search + pgvector 内置，零自建），图引擎缺省走关系 CTE（需要 AGE 时自建镜像——见 §3.4——或独立 Neo4j；`environments/pg17-all/` 是测试容器非生产模板）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
+Docker / compose：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = ParadeDB 官方镜像（pg_search + pgvector 内置，零自建），图引擎缺省走关系 CTE（需要 AGE 时自建镜像——见 §3.4——或独立 Neo4j；`environments/pg17-all/` 是测试容器非生产模板）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
 
 ## 1. 形态速览
 
@@ -118,7 +118,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 建号 → 成员持本人 token 走 local 网关 → 开门禁（`[governance] require_approval`）→ 配置 ACL → project-team 映射。
 
-### 3.8 进程守护与 fail-closed 拉起（M103）
+### 3.8 进程守护与 fail-closed 拉起
 
 PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**（fail-closed，退出码非 0）——这是**特性不是崩溃**：重启后重新竞争 session advisory lock，旧持锁进程真死则新进程安全接管；半开代理连接滞留锁则新进程启动失败、`RestartSec` 后再试。守护回路 = systemd `Restart=on-failure` + 固定 `RestartSec=5s`（样例单元 [deploy/systemd/lingtai.service](../deploy/systemd/lingtai.service)）；compose `restart: unless-stopped` 与 k8s restart policy 同构——任意外部监督器皆可，lingtai 自身不 fork watcher。
 
@@ -175,7 +175,7 @@ TLS 终结在反代的部署设 `[server] cookie_secure = true`——登录 cook
 
 ### 5.7 Host 校验（rmcp 3.x DNS rebinding 防护——serve 缺省关闭）
 
-M94 升级 rmcp 3.12 起，streamable-http MCP 入口缺省校验请求 **Host** 头（DNS rebinding 防护）：仅放行 `localhost` / `127.0.0.1` / `::1`，其余 Host 一律 403 拒绝。灵台 serve 在装配面**显式关闭该防护**（`StreamableHttpServerConfig::disable_allowed_hosts()`）——零漂移裁定：serve 绑 `0.0.0.0`，合法流量经反向代理与容器网/局域网到达、Host 是非 loopback 名，升级前行为与 Host 无关；防护缺省开启会静默打断这些部署。
+rmcp 3.12 升级起，streamable-http MCP 入口缺省校验请求 **Host** 头（DNS rebinding 防护）：仅放行 `localhost` / `127.0.0.1` / `::1`，其余 Host 一律 403 拒绝。灵台 serve 在装配面**显式关闭该防护**（`StreamableHttpServerConfig::disable_allowed_hosts()`）——零漂移裁定：serve 绑 `0.0.0.0`，合法流量经反向代理与容器网/局域网到达、Host 是非 loopback 名，升级前行为与 Host 无关；防护缺省开启会静默打断这些部署。
 
 需要更紧姿态的部署（serve 暴露面上每个合法客户端都命中 loopback 或可枚举 Host 名）可在代码面重新启用——`StreamableHttpServerConfig` 的 `allowed_hosts`（刻意不设 config 键；wire 不可见，仅装配面）。注意与 §7.2 的交互：OAuth `issuer` 推导本就要求代理透传真实 Host——无论本防护开关与否，透传要求不变。
 

@@ -4,7 +4,7 @@ English | [简体中文](deployment.zh-CN.md)
 
 > **What this document is**: the reference for standing up and operating a LingTai service — the deployment topologies (single machine / team / cluster / remotely hosted MCP), the two storage backends (SQLite zero-config and the PostgreSQL trio), and the operations surface: backup and disaster recovery, schema migrations, the single-writer guard, the graph-engine axis, credential/log hygiene, transcripts retention, and per-user export/purge. **Who it is for**: whoever installs and runs the server side. Member-machine setup (watch sync, Claude Code hooks, the `lingtai local` gateway) is in [integrations.md](integrations.md); the full configuration-key reference is in [configuration.md](configuration.md); the test-container environment is in [testing.md](testing.md).
 
-## 0. Distribution and installation (M90)
+## 0. Distribution and installation
 
 Prebuilt binaries are distributed via GitHub Releases, installed one-line with `curl | sh` / `irm | iex` (the scripts live at the repo root: `install.sh` / `install.ps1`):
 
@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh 
 | Target-machine deps | Linux: glibc ≥ 2.35 + libssl3 (the build container pins the ubuntu:22.04 baseline); macOS/Windows: no extra deps |
 | Version control | latest by default (GitHub API); pin with `--version` / `$LINGTAI_VERSION`; mirror via `$LINGTAI_DOWNLOAD_BASE` |
 | Release pipeline | `.github/workflows/release.yml`: pushing a `v*` tag triggers build + smoke test + Release creation; `workflow_dispatch` is a dry-run (no upload); tag ↔ Cargo.toml version strictly validated |
-| Docker image (M103) | `ghcr.io/shichenzhe/lingtai:<tag>` + `:latest` — multi-arch linux amd64/arm64, pushed by the same release pipeline's `docker` job (independent of the binary Release dependency graph) |
+| Docker image | `ghcr.io/shichenzhe/lingtai:<tag>` + `:latest` — multi-arch linux amd64/arm64, pushed by the same release pipeline's `docker` job (independent of the binary Release dependency graph) |
 
 Release runbook: bump `[workspace.package] version` → commit → (optionally) a manual Actions dry-run to verify the matrix → `git tag vX.Y.Z && git push origin vX.Y.Z` → the Release carries 6 assets (5 binaries + checksums.txt).
 
@@ -29,7 +29,7 @@ Local testing of install.sh: serve the directory with `python3 -m http.server` t
 
 Known boundaries: no musl static binaries yet (the fallback path); Windows compatibility is backstopped by CI smoke tests (the SQLite local form is the supported surface); when anonymous GitHub API rate limiting breaks latest resolution, the error points at `--version` as the way around.
 
-Docker / compose (M103): the repo-root `Dockerfile` builds the single-binary image (multi-stage; debian-slim runtime with CA certs, non-root uid 1000 — the single-binary philosophy stays, docker is a supplementary delivery); the team PostgreSQL one-shot lives at [deploy/compose/](../deploy/compose/) — the `db` service is the official ParadeDB image (pg_search + pgvector built in, zero self-build), and the graph engine defaults to the relational CTE (AGE needs a self-built image — see §3.4 — or a separate Neo4j; `environments/pg17-all/` is the test container, not a production template). Local verify: `docker build -t lingtai . && docker run --rm lingtai --version`.
+Docker / compose: the repo-root `Dockerfile` builds the single-binary image (multi-stage; debian-slim runtime with CA certs, non-root uid 1000 — the single-binary philosophy stays, docker is a supplementary delivery); the team PostgreSQL one-shot lives at [deploy/compose/](../deploy/compose/) — the `db` service is the official ParadeDB image (pg_search + pgvector built in, zero self-build), and the graph engine defaults to the relational CTE (AGE needs a self-built image — see §3.4 — or a separate Neo4j; `environments/pg17-all/` is the test container, not a production template). Local verify: `docker build -t lingtai . && docker run --rm lingtai --version`.
 
 ## 1. Topologies at a glance
 
@@ -118,7 +118,7 @@ Each member configures `~/.lingtai/config.toml` (`server_url` + token) and runs 
 
 create accounts → members use their own token through the local gateway → enable the write gate (`[governance] require_approval`) → apply ACLs → project-team mapping.
 
-### 3.8 Process supervision and fail-closed restart (M103)
+### 3.8 Process supervision and fail-closed restart
 
 The PG single-writer guard kills serve on guard-lock loss / guard-connection loss (fail-closed, non-zero exit) — that is a **feature, not a crash**: a restart re-contends the session advisory lock, so if the old holder is truly dead the new process takes over safely; if a half-open proxy connection keeps the lock held, the new process fails startup and retries after `RestartSec`. The supervision loop = systemd `Restart=on-failure` + fixed `RestartSec=5s` (sample unit at [deploy/systemd/lingtai.service](../deploy/systemd/lingtai.service)); compose `restart: unless-stopped` and k8s restart policies are isomorphic — any external supervisor works, lingtai itself never forks watchers.
 
@@ -175,7 +175,7 @@ Self-hosted memory peers (open-source mem0/Zep) do not ship application-layer co
 
 ### 5.7 Host validation (rmcp 3.x DNS rebinding guard — disabled at serve by default)
 
-Since the M94 rmcp 3.12 upgrade, the streamable-http MCP entry validates the request **Host** header by default (DNS rebinding protection): only `localhost` / `127.0.0.1` / `::1` are accepted, anything else is rejected with 403. LingTai serve **explicitly disables this guard at assembly** (`StreamableHttpServerConfig::disable_allowed_hosts()`) — the zero-drift ruling: serve binds `0.0.0.0` and legitimate traffic arrives through reverse proxies and container/LAN networks whose Host is a non-loopback name, and the pre-upgrade behavior was Host-independent; a default-on guard would have silently broken those deployments.
+Since the rmcp 3.12 upgrade, the streamable-http MCP entry validates the request **Host** header by default (DNS rebinding protection): only `localhost` / `127.0.0.1` / `::1` are accepted, anything else is rejected with 403. LingTai serve **explicitly disables this guard at assembly** (`StreamableHttpServerConfig::disable_allowed_hosts()`) — the zero-drift ruling: serve binds `0.0.0.0` and legitimate traffic arrives through reverse proxies and container/LAN networks whose Host is a non-loopback name, and the pre-upgrade behavior was Host-independent; a default-on guard would have silently broken those deployments.
 
 Deployments that want the tighter posture (serve exposed where every legitimate client hits a loopback or an allow-listed Host) re-enable it in code — `StreamableHttpServerConfig` `allowed_hosts` (a config key is deliberately not exposed; wire-invisible, assembly-face only). Note the interaction with §7.2: the OAuth `issuer` derivation already requires the proxy to pass the real Host through — that passthrough stays mandatory regardless of this guard.
 
