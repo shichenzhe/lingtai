@@ -81,6 +81,52 @@ pub struct DecayReport {
     pub skipped_floor: usize,
 }
 
+/// 单 type 的衰减阈值对（`[dream.decay_type_days.<type>]`，spec
+/// 2026-12-09-decay-type-days）；`0 = 该级关`（与全局两键同语义）。
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Deserialize)]
+pub struct TypeDecayDays {
+    pub soft_days: u64,
+    pub hard_days: u64,
+}
+
+/// 衰减阈值集：全局两键 + per-type 覆盖表（缺省空 = 零漂移）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DecayThresholds {
+    pub global: TypeDecayDays,
+    pub per_type: std::collections::BTreeMap<String, TypeDecayDays>,
+}
+
+impl DecayThresholds {
+    /// 全局两键形态（旧签名转发用）。
+    pub fn global(soft_days: u64, hard_days: u64) -> Self {
+        Self {
+            global: TypeDecayDays {
+                soft_days,
+                hard_days,
+            },
+            per_type: Default::default(),
+        }
+    }
+
+    /// 逐条生效阈值：type 覆盖表命中优先，否则全局。
+    pub fn of(&self, type_: &str) -> TypeDecayDays {
+        self.per_type.get(type_).copied().unwrap_or(self.global)
+    }
+
+    /// 扫描窗下界：全局与各 type 的**全部启用值**取最小（窗口只宽不窄，
+    /// 逐条判据再按生效值细分）；全零 → 0 = 整级关。
+    pub fn window_min(&self) -> u64 {
+        let mut mins: Vec<u64> = [self.global.soft_days, self.global.hard_days]
+            .into_iter()
+            .filter(|&d| d > 0)
+            .collect();
+        for t in self.per_type.values() {
+            mins.extend([t.soft_days, t.hard_days].into_iter().filter(|&d| d > 0));
+        }
+        mins.into_iter().min().unwrap_or(0)
+    }
+}
+
 /// 单轮衰减：水位扫描（钳 [`DECAY_BATCH`]）→ 逐条软降 + 硬提议（软硬
 /// 同轮串行）→ 推进/回卷游标。返回 `Err` 仅当底账读写失败——游标不动
 /// （下轮重扫同批，与 encode 水位同口径）。`soft_days=0` 跳过软级、
@@ -93,21 +139,32 @@ pub async fn decay_pass(
     hard_days: u64,
     auto_invalidate: bool,
 ) -> anyhow::Result<DecayReport> {
+    decay_pass_typed(
+        lt,
+        DecayThresholds::global(soft_days, hard_days),
+        auto_invalidate,
+    )
+    .await
+}
+
+/// 分层入口（spec 2026-12-09-decay-type-days）：逐条按其 type 的生效
+/// 阈值判级（覆盖表命中优先）；窗口下界 = [`DecayThresholds::window_min`]。
+pub async fn decay_pass_typed(
+    lt: Arc<Lingtai>,
+    thresholds: DecayThresholds,
+    auto_invalidate: bool,
+) -> anyhow::Result<DecayReport> {
     let mut report = DecayReport::default();
     // 审计明细：软降/硬提议的 memory_id 逐条收集，事件 payload
     // 附明细列表（各截断 [`DECAY_DETAIL_CAP`]，见 [`decay_payload`]）。
     let mut soft_ids: Vec<String> = Vec::new();
     let mut hard_ids: Vec<String> = Vec::new();
-    if soft_days == 0 && hard_days == 0 {
-        return Ok(report); // 整级关闭
+    if thresholds.window_min() == 0 {
+        return Ok(report); // 整级关闭（全部生效值 0）
     }
-    // 窗口取启用各级阈值的较小者：两级都开时软级（通常更小）覆盖硬级候选
-    let older_than = match (soft_days, hard_days) {
-        (s, h) if s > 0 && h > 0 => s.min(h),
-        (s, 0) => s,
-        (0, h) => h,
-        _ => unreachable!("两参全 0 已提前返回"),
-    };
+    // 窗口取全部生效阈值的较小者：分层下窗口只宽不窄，逐条判据按
+    // 生效值细分（覆盖表命中优先，否则全局）
+    let older_than = thresholds.window_min();
     // 水位游标：空串/缺省 = 从头扫
     let cursor_raw = lt.store.get_dream_state(DECAY_CURSOR_KEY).await?;
     let after = cursor_raw.as_deref().filter(|c| !c.is_empty());
@@ -122,10 +179,13 @@ pub async fn decay_pass(
             continue; // 时间戳不可解析（防御路径，store 生成值恒为 RFC3339）
         };
 
+        // 分层生效阈值（spec 2026-12-09：type 覆盖表优先，否则全局）
+        let th = thresholds.of(m.type_.as_str());
+
         // 软级预演：本条若衰减，confidence 落点是多少（地板钳制；已地板 →
         // None 即短路）。只算不写——硬级判据要取 ×0.9 后的值，而幂等判重
         // 必须发生在任何写之前。
-        let soft_eligible = soft_days > 0 && days > soft_days as f64;
+        let soft_eligible = th.soft_days > 0 && days > th.soft_days as f64;
         let target = if soft_eligible && m.confidence > CONFIDENCE_FLOOR {
             Some((m.confidence * DECAY_FACTOR).max(CONFIDENCE_FLOOR))
         } else {
@@ -135,8 +195,9 @@ pub async fn decay_pass(
         // 硬级候选（spec §12.3-1：confidence < 0.2 且未访问 > hard_days；
         // 判据取软级先行后的落点值 = 预演值）
         let post_confidence = target.unwrap_or(m.confidence);
-        let hard_candidate =
-            hard_days > 0 && days > hard_days as f64 && post_confidence < HARD_CONFIDENCE_THRESHOLD;
+        let hard_candidate = th.hard_days > 0
+            && days > th.hard_days as f64
+            && post_confidence < HARD_CONFIDENCE_THRESHOLD;
 
         // 幂等前半（前缀判重）：版本链已有 decay candidate: 落款 =
         // 曾硬提议且被人工否决（翻回 active）→ 整条跳过——不重提、不再

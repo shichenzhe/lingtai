@@ -15,8 +15,8 @@ use crate::auth;
 use crate::backfill_sched;
 use crate::backup;
 use crate::config::{
-    ServeConfig, apply_role_env_override, role_name, validate_dream_promote_floats,
-    validate_monitor_floats, validate_search_road_weights,
+    ServeConfig, apply_role_env_override, role_name, validate_decay_type_days,
+    validate_dream_promote_floats, validate_monitor_floats, validate_search_road_weights,
 };
 use crate::dream_sched;
 use crate::due_sched;
@@ -425,6 +425,7 @@ fn wire(
     // [monitor] 两浮点键（ewma_alpha / error_ratio_max）同形态启动校验
     //（spec 2026-12-07-monitor-sched；NaN/越界不得静默进遥测门）
     validate_monitor_floats(&cfg)?;
+    validate_decay_type_days(&cfg)?;
     if weights.all_disabled() {
         tracing::warn!("[search] 加权全 0：recency/confidence 因子关闭（原始 RRF/BM25 序）");
     } else {
