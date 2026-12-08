@@ -687,3 +687,126 @@ async fn rejected_candidate_skipped_in_its_page_and_stays_intact() {
         .2;
     approx(rejected_conf, 0.15);
 }
+
+/// 分层阈值纯函数（spec 2026-12-09）：of 覆盖优先/回落全局；
+/// window_min 全部启用值取最小（含 type 表）；全零 = 0 整级关。
+#[test]
+fn thresholds_of_and_window_min() {
+    use lingtai_dream::{DecayThresholds, TypeDecayDays};
+    let t = DecayThresholds {
+        global: TypeDecayDays {
+            soft_days: 90,
+            hard_days: 180,
+        },
+        per_type: [
+            (
+                "episodic",
+                TypeDecayDays {
+                    soft_days: 30,
+                    hard_days: 60,
+                },
+            ),
+            (
+                "semantic",
+                TypeDecayDays {
+                    soft_days: 0,
+                    hard_days: 0,
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+    };
+    assert_eq!(t.of("episodic").soft_days, 30, "覆盖优先");
+    assert_eq!(t.of("semantic").hard_days, 0, "显式关该型");
+    assert_eq!(t.of("procedural").soft_days, 90, "表外回落全局");
+    assert_eq!(t.window_min(), 30, "全部启用值最小（type 表 30 < 全局 90）");
+    let all_off = DecayThresholds {
+        global: TypeDecayDays {
+            soft_days: 0,
+            hard_days: 0,
+        },
+        per_type: [(
+            "episodic",
+            TypeDecayDays {
+                soft_days: 0,
+                hard_days: 40,
+            },
+        )]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+    };
+    assert_eq!(
+        all_off.window_min(),
+        40,
+        "全局全 0 但 type 启用 → 窗口取 type 值"
+    );
+    assert_eq!(DecayThresholds::default().window_min(), 0, "全零整级关");
+}
+
+/// 分层行为（spec 2026-12-09）：两型同 unaccessed、per_type 只给
+/// episodic 短窗 → episodic 软降、semantic（表外走全局 90）不动；
+/// 全局两键 0 + type 表启用 = 窗口按 type 值照跑。
+#[tokio::test]
+async fn typed_thresholds_split_strata() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let epi = add_active(&lt, MemoryType::Episodic, "分层短窗正文——足十字", 0.5).await;
+    let sem = add_active(&lt, MemoryType::Semantic, "分层长窗正文——足十字", 0.5).await;
+    backdate(dir.path(), &epi.id, 40, None);
+    backdate(dir.path(), &sem.id, 40, None);
+
+    let th = lingtai_dream::DecayThresholds {
+        global: lingtai_dream::TypeDecayDays {
+            soft_days: 90,
+            hard_days: 180,
+        },
+        per_type: [(
+            "episodic",
+            lingtai_dream::TypeDecayDays {
+                soft_days: 30,
+                hard_days: 60,
+            },
+        )]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+    };
+    let rep = lingtai_dream::decay_pass_typed(Arc::clone(&lt), th.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(rep.soft_decayed, 1, "episodic 命中短窗");
+    let epi_after = mem_by_id(&lt, &epi.id).await;
+    assert!((epi_after.confidence - 0.45).abs() < 1e-9, "软降 ×0.9");
+    assert!(
+        (mem_by_id(&lt, &sem.id).await.confidence - 0.5).abs() < 1e-9,
+        "semantic 表外走全局 90，40 天不动"
+    );
+
+    // 全局全 0 + type 表启用：窗口照 type 值跑（全局关不再是整级关）
+    let th2 = lingtai_dream::DecayThresholds {
+        global: lingtai_dream::TypeDecayDays {
+            soft_days: 0,
+            hard_days: 0,
+        },
+        per_type: [(
+            "semantic",
+            lingtai_dream::TypeDecayDays {
+                soft_days: 30,
+                hard_days: 60,
+            },
+        )]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect(),
+    };
+    let rep2 = lingtai_dream::decay_pass_typed(Arc::clone(&lt), th2, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        rep2.soft_decayed, 1,
+        "semantic 命中其专属窗（episodic 已地板不重降）"
+    );
+}

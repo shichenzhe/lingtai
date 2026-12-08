@@ -297,3 +297,11 @@ interval_secs = 86400       # 清理循环间隔（秒；钳 ≥600——治理�
 "memory.exposed" = 30       # 高频遥测类：检索曝光明细（分母聚合后价值衰减）
                             # → 30 天窗口；0 = 该 kind 不清。扩白名单加行即得
                             # （如 "memory.due" = 90——到期触发历史，审计价值低）
+
+# [dream.decay_type_days] type 分层衰减覆盖表（spec 2026-12-09）：
+# 衰减域三型各配 {soft_days, hard_days}——type 命中优先于全局两键，
+# 表外行为走全局；缺省不配 = 全局两键零漂移。user/feedback 恒不衰减
+# 是契约铁则（配键启动拒）。示例：
+# [dream.decay_type_days.episodic]
+# soft_days = 30
+# hard_days = 60

@@ -123,6 +123,7 @@ struct DreamLoop {
     merge_scan: usize,
     decay_soft_days: u64,
     decay_hard_days: u64,
+    decay_type_days: std::collections::BTreeMap<String, lingtai_dream::TypeDecayDays>,
     auto_invalidate: bool,
     feedback_cfg: DreamFeedbackCfg,
     redact: bool,
@@ -168,6 +169,8 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let merge_scan = cfg.dream.merge_scan;
     let decay_soft_days = cfg.dream.decay_soft_days;
     let decay_hard_days = cfg.dream.decay_hard_days;
+    // type 分层衰减覆盖表（spec 2026-12-09：缺省空 = 全局两键零漂移）
+    let decay_type_days = cfg.dream.decay_type_days.clone();
     // 软失效全自动（M101 A5-1，governance 段——spawn 外捕获同款纪律）
     let auto_invalidate = cfg.governance.auto_invalidate;
     // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——decay
@@ -277,6 +280,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 merge_scan,
                 decay_soft_days,
                 decay_hard_days,
+                decay_type_days,
                 auto_invalidate,
                 feedback_cfg,
                 redact,
@@ -316,6 +320,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         merge_scan,
         decay_soft_days,
         decay_hard_days,
+        decay_type_days,
         auto_invalidate,
         feedback_cfg,
         redact,
@@ -538,10 +543,15 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 // 与 LLM 五级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
                 #[cfg(test)]
                 dispatch_lock::note_dispatched(pass);
-                match lingtai_dream::decay_pass(
+                match lingtai_dream::decay_pass_typed(
                     Arc::clone(&lt),
-                    decay_soft_days,
-                    decay_hard_days,
+                    lingtai_dream::DecayThresholds {
+                        global: lingtai_dream::TypeDecayDays {
+                            soft_days: decay_soft_days,
+                            hard_days: decay_hard_days,
+                        },
+                        per_type: decay_type_days.clone(),
+                    },
                     auto_invalidate,
                 )
                 .await
@@ -1039,6 +1049,7 @@ mod dispatch_lock_tests {
             merge_scan: 0,
             decay_soft_days: 0,
             decay_hard_days: 0,
+            decay_type_days: Default::default(),
             feedback_cfg: crate::DreamFeedbackCfg::default(),
             redact: true,
             profile: false,

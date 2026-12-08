@@ -453,3 +453,4 @@ events 底账设计上只插不删——没有任何面删过行：自托管 SQL
 | `events_retention.enabled` | true | 总开关（false = 不 spawn 保留循环） |
 | `events_retention.interval_secs` | 86400 | 清理循环间隔（钳 ≥600——治理日批非紧急面） |
 | `events_retention.retire_days.<kind>` | `"memory.exposed" = 30` | 白名单：事件 kind → 保留天数（`at` 距今超窗即删）；**0 = 该 kind 不清**。加行即扩白名单（如 `"memory.due" = 90`——到期触发历史，审计价值低） |
+| `dream.decay_type_days.<type>.{soft_days,hard_days}` | （缺席） | type 分层衰减覆盖表（2026-12-09）：衰减域三型（episodic / semantic / procedural）各配 soft/hard 窗——表内 type 只覆盖该型的全局两键，表外型走全局。**缺省不配此表 = 纯全局语义零漂移**（未校准的隐式分层难审计——按读数配，业界共识如 episodic 短窗 / semantic 长窗）。`user`/`feedback` 恒不衰减是 store 契约铁则，配键启动拒（`validate_decay_type_days`） |

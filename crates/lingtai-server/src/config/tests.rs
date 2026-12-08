@@ -2232,3 +2232,33 @@ fn config_search_backfill_secs_default_and_override() {
     let cfg = parse_cfg("[search]\nbackfill_secs = 120\n");
     assert_eq!(cfg.search.backfill_secs, 120);
 }
+
+/// decay_type_days 白名单校验（spec 2026-12-09）：域内三型放行；
+/// user/feedback（store 契约恒不衰减）与拼错键启动拒。
+#[test]
+fn decay_type_days_whitelist() {
+    let mut cfg = ServeConfig::default();
+    assert!(
+        super::validate_decay_type_days(&cfg).is_ok(),
+        "缺省空表放行"
+    );
+    for ok in ["episodic", "semantic", "procedural"] {
+        cfg.dream
+            .decay_type_days
+            .insert(ok.to_string(), lingtai_dream::TypeDecayDays::default());
+        assert!(
+            super::validate_decay_type_days(&cfg).is_ok(),
+            "{ok} 域内放行"
+        );
+    }
+    for bad in ["user", "feedback", "skill", "semantc"] {
+        cfg.dream
+            .decay_type_days
+            .insert(bad.to_string(), lingtai_dream::TypeDecayDays::default());
+        assert!(
+            super::validate_decay_type_days(&cfg).is_err(),
+            "{bad} 越域/拼错拒"
+        );
+        cfg.dream.decay_type_days.remove(bad);
+    }
+}
