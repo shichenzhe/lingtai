@@ -39,6 +39,7 @@ pub(crate) use i18n::_rust_i18n_try_translate;
 
 mod config;
 pub mod metrics;
+pub mod monitor_sched;
 mod run;
 mod sched;
 mod storage;
@@ -52,9 +53,10 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 
 pub use config::{
     AuthSection, BackupCfg, DreamCfg, DreamFeedbackCfg, EntityGraphCfg, GenCfg, GraphCfg,
-    IngestCfg, LinkCfg, LlmCfg, McpCfg, Neo4jCfg, PostgresCfg, ProspectiveCfg, RerankContext,
-    RewriteRoads, SearchCfg, ServeConfig, ServerCfg, ServerRole, StorageCfg, TranscriptsCfg,
-    TypeWeightsCfg, WebhookCfg, ingest_cfg_roots, role_name,
+    IngestCfg, LinkCfg, LlmCfg, McpCfg, MonitorCfg, Neo4jCfg, PostgresCfg, ProspectiveCfg,
+    RerankContext, RewriteRoads, SearchCfg, ServeConfig, ServerCfg, ServerRole, StorageCfg,
+    TranscriptsCfg, TypeWeightsCfg, WebhookCfg, ingest_cfg_roots, role_name,
+    validate_monitor_floats,
 };
 pub use lingtai_identity::ldap::{self, LdapCfg};
 pub use run::{log_llm_capabilities, run};

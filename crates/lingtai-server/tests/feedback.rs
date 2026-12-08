@@ -156,10 +156,14 @@ async fn collect_happy_path_records_event() {
         ev[0].actor, "human:default",
         "有身份模式 actor 以 token 为准"
     );
-    assert_eq!(ev[0].payload.as_object().unwrap().len(), 3, "payload 三键");
+    // 五键（spec 2026-12-08-exposure-signals：rank/source 溯源键常驻，
+    // 缺省 null/"manual"）
+    assert_eq!(ev[0].payload.as_object().unwrap().len(), 5, "payload 五键");
     assert_eq!(ev[0].payload["memory_id"], t);
     assert_eq!(ev[0].payload["signal"], "adopted");
     assert_eq!(ev[0].payload["query"], "rust 异步检索");
+    assert_eq!(ev[0].payload["rank"], serde_json::Value::Null);
+    assert_eq!(ev[0].payload["source"], "manual");
 }
 
 // ---- 断言 2：校验矩阵——404 / 枚举 400 / serde 缺键 400（门序 400 先于 404） ----
@@ -561,4 +565,69 @@ async fn summary_zero_feedback() {
         serde_json::json!({"total": 0, "adopted": 0, "rejected": 0, "memories": []}),
         "零反馈体"
     );
+}
+
+// ---- 断言 5：检索曝光记档（spec 2026-12-08-exposure-signals）----
+
+/// /api/search 命中 → memory.exposed 落一条（rank = 序位、query 透传、
+/// 无鉴权 actor = "search"）——REST 采集点的行为锁。
+#[tokio::test]
+async fn search_records_exposure_event() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    let app = build_router(state);
+    let t = make_memory(&app, "", None).await;
+    // REST save 恒落 pending（铁则）——检索默认面只见 active，先翻状态
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{t}/status"),
+        &[("content-type".to_string(), "application/json".to_string())],
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "状态面应 200（无鉴权直通）");
+
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=%E7%9B%AE%E6%A0%87%E8%AE%B0%E5%BF%86",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "检索应 200");
+    let ev = lt
+        .store
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_EXPOSED, 10)
+        .await
+        .unwrap();
+    assert_eq!(ev.len(), 1, "一次检索恰一条曝光事件");
+    assert_eq!(ev[0].kind, "memory.exposed");
+    assert_eq!(ev[0].actor, "search", "无鉴权 actor = 面标记");
+    assert_eq!(ev[0].payload["query"], "目标记忆");
+    let hits = ev[0].payload["hits"].as_array().unwrap();
+    assert!(!hits.is_empty(), "默认治理直通 active，目标应可见");
+    assert!(
+        hits.iter().any(|h| h["memory_id"] == t),
+        "命中集应含目标记忆: {hits:?}"
+    );
+    assert_eq!(hits[0]["rank"], 1, "首命中序位 1");
 }

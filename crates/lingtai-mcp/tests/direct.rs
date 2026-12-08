@@ -3006,17 +3006,22 @@ async fn direct_feedback_owner_gate_and_event() {
     let mine = lt.add(mk_target("personal:op")).await.unwrap();
 
     // 1) personal:other 目标 → Err（owner 门拒绝——异主反馈不受理）
-    let refused = b.feedback(&other.id, "adopted", None).await.unwrap_err();
+    let refused = b
+        .feedback(&other.id, "adopted", None, None, None)
+        .await
+        .unwrap_err();
     assert!(
         refused.to_string().contains("outside operator scope"),
         "personal 异主目标须被 owner 门拒绝: {refused}"
     );
 
     // 2) team:eng 目标 → Ok（trusted-operator 放行）
-    b.feedback(&team.id, "rejected", None).await.unwrap();
+    b.feedback(&team.id, "rejected", None, None, None)
+        .await
+        .unwrap();
 
     // 3) personal:op 目标 → Ok（本主放行，带 query）
-    b.feedback(&mine.id, "adopted", Some("怎么部署 lingtai"))
+    b.feedback(&mine.id, "adopted", Some("怎么部署 lingtai"), None, None)
         .await
         .unwrap();
 
@@ -3050,7 +3055,10 @@ async fn direct_feedback_owner_gate_and_event() {
     );
 
     // 4) 目标缺失 → Err（not found——invalid_params，对 agent 是入参问题）
-    let missing = b.feedback("01NOPE", "adopted", None).await.unwrap_err();
+    let missing = b
+        .feedback("01NOPE", "adopted", None, None, None)
+        .await
+        .unwrap_err();
     assert!(
         missing.to_string().contains("not found"),
         "目标缺失须报 not found: {missing}"

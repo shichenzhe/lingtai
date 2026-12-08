@@ -936,6 +936,8 @@ mod m76_direct_clamp_tests {
                     memory_id: alice_mem.id.clone(),
                     signal: "adopted".into(),
                     query: None,
+                    rank: None,
+                    source: None,
                 }),
                 bob.clone(),
             )
@@ -965,6 +967,8 @@ mod m76_direct_clamp_tests {
                 memory_id: mine.id.clone(),
                 signal: "adopted".into(),
                 query: Some("钳制矩阵查询".into()),
+                rank: None,
+                source: None,
             }),
             bob,
         )
@@ -1142,6 +1146,8 @@ mod m78_operator_gate_tests {
                 memory_id: fb_row.id.clone(),
                 signal: "adopted".into(),
                 query: Some("m78 身份感知查询".into()),
+                rank: None,
+                source: None,
             }),
             bob.clone(),
         )
@@ -1185,6 +1191,8 @@ mod m78_operator_gate_tests {
                     memory_id: alice_row.id.clone(),
                     signal: "adopted".into(),
                     query: None,
+                    rank: None,
+                    source: None,
                 }),
                 bob,
             )

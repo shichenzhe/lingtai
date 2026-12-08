@@ -9,6 +9,7 @@
 //! 编排，seeding/warmup=播种与收敛等待，pipeline=管线播种；
 //! eval_datasets=公共基准三格式探测/装载（convert_bench 薄壳源）。
 
+mod adjudicate_replay;
 mod dataset;
 pub(crate) mod encode_quality;
 pub mod eval_datasets;
@@ -88,6 +89,9 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         encode_quality,
         encode_gold_file,
         draft_gold,
+        adjudicate_replay,
+        replay_floor,
+        replay_min,
     } = args;
     // encode 质量臂 / 建库模式分派（批 16）：与检索评测主链互斥
     // （clap conflicts 已拦组合；此处分派先于任何数据集/serve 动作，
@@ -99,6 +103,12 @@ pub fn execute(args: EvalArgs) -> Result<()> {
     if encode_quality {
         let rt = tokio::runtime::Runtime::new()?;
         return rt.block_on(encode_quality::run_eval(encode_gold_file.as_deref(), json));
+    }
+    // 裁决回放臂分派（spec 2026-12-08-adjudication-replay）：同早分派
+    // 形态——自建 runtime，先于数据集/serve 动作。
+    if adjudicate_replay {
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(adjudicate_replay::run_replay(replay_floor, replay_min));
     }
     // 旗标依赖声明：per_query 是 QA 链逐查询 judge 分数，
     // 无 --qa-judge 单独给 = 配置性错误早失败（先于数据集解析/起 serve/

@@ -158,7 +158,9 @@ Response shape:
 | `/api/feedback` | POST | reader on the target memory's scope | collect one retrieval-quality signal |
 | `/api/feedback/summary` | GET | authenticated (row-level visibility) | aggregate drill-down |
 
-`POST /api/feedback` body `{memory_id, signal, query?}`:
+Search-exposure ledger (spec 2026-12-08-exposure-signals): every user-facing search (REST `/api/search` and MCP `memory_search`) appends one `memory.exposed` event — `{query, hits: [{memory_id, rank}] (top 20 + overflow), total}` — the rank-carrying exposure denominator for debiasing/FSRS. Off via `[search] exposure_log = false`.
+
+`POST /api/feedback` body `{memory_id, signal, query?, rank?, source?}` (`rank` = the hit's 1-based position in the search response, ≥1; `source` = "manual"|"agent"|"hook", default manual — debiasing provenance keys):
 
 - `signal` is the binary enum `"adopted" | "rejected"` (anything else, a missing key, or malformed JSON → 400);
 - the gate is **reader on the target memory's scope** — feedback is a signal, not a content write, and without the scope check the endpoint would let anyone probe memory-id existence;

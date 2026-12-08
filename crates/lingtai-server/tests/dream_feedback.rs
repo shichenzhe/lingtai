@@ -38,7 +38,7 @@ async fn active_mem(lt: &Lingtai, body: &str, status: MemoryStatus) -> String {
 }
 
 async fn rejected(lt: &Lingtai, id: &str, actor: &str) {
-    lt.feedback(id, "rejected", Some("查询上下文样本"), actor)
+    lt.feedback(id, "rejected", Some("查询上下文样本"), None, None, actor)
         .await
         .unwrap();
 }
@@ -216,7 +216,7 @@ async fn feedback_pass_adopted_signals_ignored() {
         MemoryStatus::Active,
     )
     .await;
-    lt.feedback(&id, "adopted", Some("q"), "human:alice")
+    lt.feedback(&id, "adopted", Some("q"), None, None, "human:alice")
         .await
         .unwrap();
     rejected(&lt, &id, "human:bob").await;

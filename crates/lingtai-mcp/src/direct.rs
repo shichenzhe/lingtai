@@ -387,6 +387,13 @@ impl MemoryBackend for DirectBackend {
             .hybrid_search_outcome(query, &filter, None, 20)
             .await?;
         let hits = outcome.hits;
+        // 曝光记档（spec 2026-12-08-exposure-signals）：所见即曝光
+        // （rank = 序位；失败 warn 与 `[search] exposure_log=false` 的
+        // no-op 均在 record_exposure 内收口；actor = 会话身份或面标记）。
+        let exposed: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+        self.lt
+            .record_exposure(query, &exposed, owner.unwrap_or("mcp"))
+            .await;
         // 命中后逐 id 经 get 回填 Dto（顺带刷新 last_accessed_at）
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -662,8 +669,16 @@ impl MemoryBackend for DirectBackend {
     /// events（actor="agent"——MCP 面 actor 恒 agent；枚举校验/在场兜底
     /// 在门面）。DRY 委托 [`Self::feedback_as`] 的 `None` 形态
     /// （同 edit 收口）。
-    async fn feedback(&self, memory_id: &str, signal: &str, query: Option<&str>) -> Result<()> {
-        self.feedback_as(memory_id, signal, query, None).await
+    async fn feedback(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
+    ) -> Result<()> {
+        self.feedback_as(memory_id, signal, query, rank, source, None)
+            .await
     }
 
     /// 身份感知检索反馈覆写：operator 语义同
@@ -674,13 +689,22 @@ impl MemoryBackend for DirectBackend {
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
         operator: Option<&str>,
     ) -> Result<()> {
         let m = self.lt.get(memory_id).await?;
         let m = m.ok_or_else(|| CoreError::Invalid(format!("memory {memory_id} not found")))?;
         self.ensure_operator_scope(memory_id, &m.scope, operator)?;
         self.lt
-            .feedback(memory_id, signal, query, operator.unwrap_or("agent"))
+            .feedback(
+                memory_id,
+                signal,
+                query,
+                rank,
+                source,
+                operator.unwrap_or("agent"),
+            )
             .await
     }
 

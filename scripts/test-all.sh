@@ -12,7 +12,10 @@
 #
 # 计时与启动守卫（R6-D-②）：每段结束打用时行、EXIT 标记行前打 total 行
 # （EXIT 行格式不变，仍是完成标记）；启动时宿主 load1>4 打 WARN——IO 饥饿
-# 会令慢用例假死、表象同代码挂死（批 15b 实证），错峰重跑优于排查代码。
+# 会令慢用例假死、表象同代码挂死（批 15b 实证），错峰重跑优于排查代码；
+# 启动时另自检 PG 测试实例 lingtai% 库的残留外部连接（psql 缺席走容器垫
+# 片）——在跑的另一轮共存会互 truncate、中断残留半开连接会卡死单写者守
+# 卫，均为环境假象非代码回归。
 # WARN 非硬失败，不改变任何退出语义。
 #
 # 口径钉死（T2 评审 Info-1，本脚本选 --all-targets）：段 1 用
@@ -104,6 +107,31 @@ case "${LOAD1:-}" in
       mark "WARN: 宿主 load1=${LOAD1} > 4——慢用例可能 IO 饥饿假死，先看负载错峰而非排查代码回归；继续执行"
     fi ;;
 esac
+
+# PG 测试实例残留连接自检：上一轮测试进程被杀后的半开连接会令单写者守卫
+# 锁滞留（connect 即拒/计数翻倍假红），与在跑的另一轮全量共存则会互 truncate
+# 假失败——均为环境假象非代码回归（复盘沉淀）。WARN 非硬失败（沿 load 守卫
+# 口径）；psql 缺失走容器垫片，容器也没起则静默放过（PG 用例本就 skip-warn 降级）。
+pg_activity_check() {
+  local q="SELECT count(*) FROM pg_stat_activity WHERE datname LIKE 'lingtai%' AND pid <> pg_backend_pid()" out
+  if command -v psql >/dev/null 2>&1; then
+    out=$(psql "$LINGTAI_TEST_PGSEARCH_DSN" -tAc "$q" 2>/dev/null || true)
+  elif command -v docker >/dev/null 2>&1 \
+    && docker --context colima-dev inspect lingtai-pg17-all >/dev/null 2>&1; then
+    out=$(docker --context colima-dev exec lingtai-pg17-all psql \
+      "$(printf '%s' "$LINGTAI_TEST_PGSEARCH_DSN" | sed 's|127.0.0.1:15436|localhost:5432|')" \
+      -tAc "$q" 2>/dev/null || true)
+  else
+    return 0
+  fi
+  case "${out:-}" in
+    '' | *[!0-9]*) ;; # 查询失败/输出异形：静默放过，不阻塞全量
+    0) ;;
+    *)
+      mark "WARN: PG 测试实例 lingtai% 库残留 ${out} 条外部连接——在跑的另一轮全量共存会互 truncate 假红，中断残留半开连接会锁死单写者守卫（connect 即拒）；先排队或清连接（pg_terminate_backend）再跑更稳；继续执行" ;;
+  esac
+}
+pg_activity_check
 
 echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / LDAP 1389（非常驻，未起即静默降级）；NEO4J 按 R-PERF-1 缺省不注入（显式设 URI 才跑）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output

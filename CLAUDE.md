@@ -89,6 +89,14 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
   收归 lingtai-store 内部）。
 - 组合根唯一（server/cli）；新增能力先定归属域再动代码。
 
+## 防返工规约（成本复盘沉淀，全账见 docs/specs/2026-12-07-30day-retrospective.md）
+
+- **计划断言先验证**：spec/plan/brief 中的事实断言（文件/行号/符号名/现状描述/前提）落笔前逐一 grep/读码核过；未核的推断显式标注「推断」并列入开工复核清单——照错误断言实现 = 整轮返工。
+- **行为门**：LLM prompt / 解析语义 / 检索可见性 / 接线类改动，merge 前须附行为证据（真模型多采样矩阵、调用方核实）——四门全绿只证组装正确，不证行为有效。
+- **结构事实走原始命令**：git 拓扑/父指针/进程活性等结构事实验证一律 `rtk proxy` 原始命令（或 cat-file / ps 全量输出）；rtk 过滤后的显示层读数不得作为行动依据。
+- **全局变更附涟漪清单**：改名/默认值/契约扩位类批次 plan 必附消费面普查（src/tests/docs 双语/integrations/config/scripts/生成物显式枚举）与终扫 grep 面；测试种子夹具显式置所需状态，不依赖全局默认语义。
+- **SDD 账本兜底**：批次收官时把 progress.md 终态裁决段滚动进对应 docs/specs 记档（`.superpowers/` 不入库，损坏或换机即失——已有账本数字噪声损坏实例）。
+
 ## 设计模式（本仓既定用法）
 
 - Repository 视图：消费方经 `store.memories()` 等窄视图访问，禁止传递整 Store。

@@ -17,7 +17,8 @@ use lingtai_types::reasons;
 use crate::events::{
     EVENT_CONFLICT_RESOLVED, EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED,
     EVENT_MEMORIES_INVALIDATED, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED,
-    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED, EVENT_MEMORY_FEEDBACK,
+    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED, EVENT_MEMORY_EXPOSED,
+    EVENT_MEMORY_FEEDBACK,
 };
 use crate::hooks::WriteHooks;
 
@@ -333,18 +334,35 @@ impl<'a> MemoryService<'a> {
 
     /// 检索反馈信号：signal 枚举校验 → 目标在场兜底 → events 落库
     /// （kind=memory.feedback）。失败如实 Err——反馈是本操作主目的
-    /// （与审计 warn-not-fail 口径不同）。
+    /// （与审计 warn-not-fail 口径不同）。`rank`/`source`（spec
+    /// 2026-12-08-exposure-signals）为去偏溯源加性键：缺省 None/"manual"
+    /// ——payload 键沿 query 先例常驻（null = 未给）。
     pub async fn feedback(
         &self,
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
         actor: &str,
     ) -> Result<()> {
         if signal != "adopted" && signal != "rejected" {
             return Err(CoreError::Invalid(format!(
                 "signal must be \"adopted\" or \"rejected\", got {signal:?}"
             ))
+            .into());
+        }
+        let source = source.unwrap_or("manual");
+        if !matches!(source, "manual" | "agent" | "hook") {
+            return Err(CoreError::Invalid(format!(
+                "source must be \"manual\" | \"agent\" | \"hook\", got {source:?}"
+            ))
+            .into());
+        }
+        if matches!(rank, Some(0)) {
+            return Err(CoreError::Invalid(
+                "rank must be >= 1 (1-based position in the search response)".to_string(),
+            )
             .into());
         }
         if self
@@ -360,11 +378,52 @@ impl<'a> MemoryService<'a> {
             "memory_id": memory_id,
             "signal": signal,
             "query": query,
+            "rank": rank,
+            "source": source,
         });
         self.store
             .events()
             .append_event(&NewEvent {
                 kind: EVENT_MEMORY_FEEDBACK.to_string(),
+                actor: actor.to_string(),
+                payload,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// 检索曝光落库（spec 2026-12-08-exposure-signals）：用户面检索每次
+    /// 一条 `memory.exposed`（带 rank 的曝光分母——去偏/FSRS 燃料）。
+    /// hit_ids 顺序即序位（1 起）；截 20 + overflow 计数（沿
+    /// INVALIDATE_EVENT_IDS_MAX 形态）。曝光面不做权限复查——采集点在
+    /// 可见性过滤后的终点（所见即曝光）。
+    pub async fn record_exposure(
+        &self,
+        query: &str,
+        hit_ids: &[String],
+        actor: &str,
+    ) -> Result<()> {
+        const EXPOSED_HITS_MAX: usize = 20;
+        let total = hit_ids.len();
+        let hits: Vec<serde_json::Value> = hit_ids
+            .iter()
+            .take(EXPOSED_HITS_MAX)
+            .enumerate()
+            .map(|(i, id)| serde_json::json!({"memory_id": id, "rank": i + 1}))
+            .collect();
+        let overflow = total.saturating_sub(EXPOSED_HITS_MAX);
+        let mut payload = serde_json::json!({
+            "query": query,
+            "hits": hits,
+            "total": total,
+        });
+        if overflow > 0 {
+            payload["overflow"] = serde_json::json!(overflow);
+        }
+        self.store
+            .events()
+            .append_event(&NewEvent {
+                kind: EVENT_MEMORY_EXPOSED.to_string(),
                 actor: actor.to_string(),
                 payload,
             })

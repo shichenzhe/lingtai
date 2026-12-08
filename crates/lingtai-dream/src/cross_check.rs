@@ -170,6 +170,65 @@ fn warn_no_embedder_once() {
     }
 }
 
+/// 回放判定的结局（eval adjudicate-replay 消费面）：与 [`Outcome`]
+/// 的差异 = 无动作层变体（回放只判不落库）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairJudge {
+    /// 裁决落定（old 序号已解析到近邻 id——单近邻形态即 old 入参）。
+    Decided(Verdict),
+    /// LLM 调用失败（网络/端点）——调用方按基础设施故障排除分母。
+    LlmError,
+    /// 输出不可解析——调用方计 miss（输出形态劣化是行为回归信号）。
+    ParseFail,
+}
+
+/// 单对回放判定（spec 2026-12-08-adjudication-replay R-2）：与生产
+/// [`cross_check`] 同 system prompt / user 组装 / 解析路径，零落库零
+/// 事件；时间倒挂与来源不对称守卫属动作层策略，不适用（回放测判定层）。
+pub async fn judge_pair(
+    lt: &Lingtai,
+    chat: &ChatClient,
+    new: &Memory,
+    old: &Memory,
+    redact: bool,
+) -> PairJudge {
+    let new_event_date = event_date_of(lt, new).await;
+    let old_event_date = event_date_of(lt, old).await;
+    let mut rn = 0usize;
+    let user = serde_json::json!({
+        "new_memory": {
+            "title": redact_opt(&new.title, redact, &mut rn),
+            "body": redact_str(&new.body, redact, &mut rn),
+            "type": new.type_.as_str(),
+            "event_date": &new_event_date,
+        },
+        "neighbors": [{
+            "index": 1,
+            "title": redact_opt(&old.title, redact, &mut rn),
+            "body": redact_str(&old.body, redact, &mut rn),
+            "type": old.type_.as_str(),
+            "created_at": old.created_at,
+            "event_date": &old_event_date,
+        }],
+    });
+    let raw = match crate::common::complete_metered(
+        chat,
+        "cross_check",
+        CROSS_CHECK_SYSTEM_PROMPT,
+        &user.to_string(),
+        CROSS_CHECK_MAX_TOKENS,
+    )
+    .await
+    {
+        Ok(raw) => raw,
+        Err(_) => return PairJudge::LlmError,
+    };
+    match parse_verdict(&raw, std::slice::from_ref(old)) {
+        Ok(p) => PairJudge::Decided(p.verdict),
+        Err(_) => PairJudge::ParseFail,
+    }
+}
+
 /// 单条新记忆的横向对账（encode 钩子入口；直接可用作测试/工具面）。
 /// `redact`：true = 送 LLM 的新旧 title/body 与产出 reason 先
 /// 脱敏，命中数经 `redacted` 出参累计（调用方并入 encode 报告）；false

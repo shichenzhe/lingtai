@@ -602,6 +602,23 @@ pub struct EvalArgs {
     /// 与全部评测旗标互斥。
     #[arg(long, conflicts_with_all = &["encode_quality", "suite", "dataset_file", "sow"])]
     pub draft_gold: Option<std::path::PathBuf>,
+    /// 裁决回放臂（spec 2026-12-08-adjudication-replay）：conflicts 已裁决
+    /// on_write_suspect 双侧样本回放 cross_check 判定 → 粗/细一致率 +
+    /// 时间分层 + 分歧清单（prompt 改版判例遵循率回归门）。语料运行时
+    /// 构建（滚动补充）；真 LLM 显式跑——LINGTAI_EVAL_EXTRA_TOML 带
+    /// chat 端点 + [storage] 指目标库（建议生产库副本；内容送 LLM 前
+    /// 默认脱敏）；与全部评测旗标互斥。
+    #[arg(
+        long,
+        conflicts_with_all = &["suite", "dataset_file", "sow", "encode_quality", "draft_gold"]
+    )]
+    pub adjudicate_replay: bool,
+    /// 粗级一致率门限（矛盾 vs 无矛盾；低于 → 非零退出）。
+    #[arg(long, requires = "adjudicate_replay", default_value_t = 0.8)]
+    pub replay_floor: f64,
+    /// 最小样本量（不足 → 行为门降级为报告：exit 0 + WARN）。
+    #[arg(long, requires = "adjudicate_replay", default_value_t = 20)]
+    pub replay_min: usize,
 }
 
 #[derive(Debug, clap::ValueEnum, Clone)]
@@ -1246,6 +1263,9 @@ mod tests {
                 encode_quality: _,
                 encode_gold_file: _,
                 draft_gold: _,
+                adjudicate_replay: _,
+                replay_floor: _,
+                replay_min: _,
             }) => {
                 assert_eq!(suite, "synth-zh-100");
                 assert_eq!(dataset_file, None);
@@ -1333,6 +1353,9 @@ mod tests {
                 encode_quality: _,
                 encode_gold_file: _,
                 draft_gold: _,
+                adjudicate_replay: _,
+                replay_floor: _,
+                replay_min: _,
             }) => {
                 assert_eq!(suite, "synth-zh-10");
                 assert_eq!(dataset_file, None);

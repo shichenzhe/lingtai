@@ -268,34 +268,116 @@ async fn login_page_lang_swap() {
     );
 }
 
+// i18n.js 字典键提取（zh/en 两测试共用）：排版约定为每键独占一行，按行
+// 提取首个引号对即为键名（同行多键会逃过检测——i18n.js 头注释有约定）
+fn i18n_dict_keys(src: &str, table: &str) -> Vec<String> {
+    let start = src
+        .find(&format!("{table}: {{"))
+        .unwrap_or_else(|| panic!("{table} 缺表"));
+    let body = &src[start
+        ..src[start..]
+            .find("},\n")
+            .map(|i| start + i)
+            .unwrap_or(src.len())];
+    let mut ks: Vec<String> = vec![];
+    for line in body.lines() {
+        if let Some(q1) = line.find('"') {
+            if let Some(q2) = line[q1 + 1..].find('"') {
+                ks.push(line[q1 + 1..q1 + 1 + q2].to_string());
+            }
+        }
+    }
+    ks.sort();
+    ks
+}
+
 #[test]
 fn i18n_js_dict_keys_parity() {
     // M97 键集守卫：zh/en 两表键集合相等（防漏译/漂移）
     let src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
-    fn keys_of(src: &str, table: &str) -> Vec<String> {
-        let start = src
-            .find(&format!("{table}: {{"))
-            .unwrap_or_else(|| panic!("{table} 缺表"));
-        let body = &src[start
-            ..src[start..]
-                .find("},\n")
-                .map(|i| start + i)
-                .unwrap_or(src.len())];
-        let mut ks: Vec<String> = vec![];
-        for line in body.lines() {
-            if let Some(q1) = line.find('"') {
-                if let Some(q2) = line[q1 + 1..].find('"') {
-                    ks.push(line[q1 + 1..q1 + 1 + q2].to_string());
+    let zh = i18n_dict_keys(&src, "zh");
+    let en = i18n_dict_keys(&src, "en");
+    assert!(!zh.is_empty(), "zh 表非空");
+    assert_eq!(zh, en, "zh/en 键集不一致");
+}
+
+#[test]
+fn i18n_js_keys_bidirectional_guard() {
+    // 双向键集守卫（复盘沉淀——M97 改造清单遗漏 / M108 四死键两次踩同向缺口）：
+    // ① 缺键方向：JS t() 静态引用 ⊆ 字典键（引用不存在键 = 运行时裸串上屏）
+    // ② 死键方向：字典键 − 消费面 = 空（删 UI 不遗留死键）
+    // 消费面 = 静态 t("…") 引用 ∪ 动态模板前缀（t(`前缀${k}`) 形态须在
+    // DYNAMIC_PREFIXES 显式登记）。扫描面 = static/js 递归（vendor/ 与字典
+    // 文件自身除外）。提取失败方向安全：非词边界/异形调用宁漏报不误报。
+    const DYNAMIC_PREFIXES: [&str; 1] = ["stat.inval."];
+    let dict_src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    let dict: std::collections::BTreeSet<String> =
+        i18n_dict_keys(&dict_src, "zh").into_iter().collect();
+    assert!(!dict.is_empty(), "zh 表非空");
+
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut refs: std::collections::BTreeSet<String> = Default::default();
+    let mut stack = vec![std::path::PathBuf::from("static/js")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{dir:?} 不可读: {e}"))
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("vendor") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("js")
+                || path.file_name().and_then(|n| n.to_str()) == Some("i18n.js")
+            {
+                continue;
+            }
+            let txt =
+                std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?} 不可读: {e}"));
+            let bytes = txt.as_bytes();
+            let mut i = 0;
+            while let Some(rel) = txt[i..].find("t(") {
+                let at = i + rel;
+                i = at + 2;
+                // 词边界：sort(/insert( 等含 t( 子串的调用不算引用
+                if at > 0 && is_word(bytes[at - 1]) {
+                    continue;
+                }
+                match bytes.get(i) {
+                    Some(b'"') => {
+                        if let Some(end) = txt[i + 1..].find('"') {
+                            refs.insert(txt[i + 1..i + 1 + end].to_string());
+                        }
+                    }
+                    Some(b'`') => {
+                        // 动态模板键：静态前缀必须已登记（防新增动态键绕过死键检测）
+                        if let Some(end) = txt[i + 1..].find("${") {
+                            let prefix = &txt[i + 1..i + 1 + end];
+                            assert!(
+                                DYNAMIC_PREFIXES.contains(&prefix),
+                                "{path:?} 出现未登记的动态 i18n 键前缀 {prefix:?}——补进 DYNAMIC_PREFIXES"
+                            );
+                        }
+                    }
+                    _ => {} // 变量传参等异形调用：漏报安全（守卫口径宁漏不误）
                 }
             }
         }
-        ks.sort();
-        ks
     }
-    let zh = keys_of(&src, "zh");
-    let en = keys_of(&src, "en");
-    assert!(!zh.is_empty(), "zh 表非空");
-    assert_eq!(zh, en, "zh/en 键集不一致");
+
+    let missing: Vec<&String> = refs.difference(&dict).collect();
+    assert!(
+        missing.is_empty(),
+        "JS 引用了字典不存在的 i18n 键（运行时裸串上屏）：{missing:?}"
+    );
+    let dead: Vec<&String> = dict
+        .iter()
+        .filter(|k| !refs.contains(*k) && !DYNAMIC_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .collect();
+    assert!(dead.is_empty(), "字典死键（零消费面）应清理：{dead:?}");
 }
 
 #[test]

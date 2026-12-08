@@ -42,6 +42,9 @@ pub struct ServeConfig {
     /// 2026-12-01；整段可缺省 = 缺省 60 开——无到期行零事件零日志，
     /// 事实零漂移）。
     pub prospective: ProspectiveCfg,
+    /// dream 产出遥测门（`[monitor]`，spec 2026-12-07-monitor-sched；
+    /// 整段可缺省 = 缺省开——无越界零事件零日志，事实零漂移）。
+    pub monitor: MonitorCfg,
 }
 
 /// transcripts 保留策略配置（`[transcripts]`，spec 2026-11-28）：
@@ -90,6 +93,59 @@ pub struct ProspectiveCfg {
 impl Default for ProspectiveCfg {
     fn default() -> Self {
         Self { scan_secs: 60 }
+    }
+}
+
+/// dream 产出遥测门配置（`[monitor]`，spec 2026-12-07-monitor-sched）：
+/// 消费 events 表 `dream.encode` 事件的 SPC 收窄版——单 EWMA + 固定
+/// 阈值，**无自动调参**（跨域借鉴 A 桶裁决：复杂异常检测 = 告警疲劳）。
+///
+/// **缺省开**（due/retention 先例）：无越界零事件零日志 = 事实零漂移；
+/// `enabled = false` 或 `scan_secs = 0` = 显式关闭（不进循环）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct MonitorCfg {
+    /// 总开关（false = 不 spawn 遥测循环）。
+    pub enabled: bool,
+    /// 评估间隔（秒）；钳 ≥60（遥测非紧急面）。
+    pub scan_secs: u64,
+    /// Rule A：per-owner 连续零产出轮数阈值（≥1，消费侧钳）。
+    pub zero_rounds: u32,
+    /// Rule B：EWMA 平滑系数；(0,1]，NaN/±inf 启动校验拒。
+    pub ewma_alpha: f64,
+    /// Rule B：llm 错误率 EWMA 告警上限；[0,1]，NaN/±inf 启动校验拒。
+    pub error_ratio_max: f64,
+    /// 同 (rule, owner) 告警冷却（小时）；进程内存，重启重置。
+    pub cooldown_hours: u64,
+}
+
+impl Default for MonitorCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scan_secs: 600,
+            zero_rounds: 2,
+            ewma_alpha: 0.3,
+            error_ratio_max: 0.8,
+            cooldown_hours: 24,
+        }
+    }
+}
+
+/// `[monitor]` 浮点键启动校验（`validate_dream_promote_floats` 同形态）：
+/// `ewma_alpha` ∈ (0,1]、`error_ratio_max` ∈ [0,1]；NaN/±inf 一并拒
+/// （is_finite 前置判——NaN 比较语义不可靠，不能只写区间包含）。
+pub fn validate_monitor_floats(cfg: &ServeConfig) -> anyhow::Result<()> {
+    let m = &cfg.monitor;
+    let ok = m.ewma_alpha.is_finite()
+        && m.ewma_alpha > 0.0
+        && m.ewma_alpha <= 1.0
+        && m.error_ratio_max.is_finite()
+        && (0.0..=1.0).contains(&m.error_ratio_max);
+    if ok {
+        Ok(())
+    } else {
+        anyhow::bail!("[monitor] ewma_alpha 须在 (0,1]、error_ratio_max 须在 [0,1]（NaN/inf 拒）")
     }
 }
 
@@ -731,6 +787,11 @@ pub struct TypeWeightsCfg {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
+    /// 检索曝光记档开关（spec 2026-12-08-exposure-signals）：true =
+    /// 用户面检索（REST /api/search 与 MCP memory_search）每次落一条
+    /// `memory.exposed` 事件（带 rank 的曝光分母——去偏/FSRS 燃料）；
+    /// **缺省 true**，false = no-op（events 增速的运维逃生舱）。
+    pub exposure_log: bool,
     /// recency 加权强度 w_r（0 = 关 recency 因子）。
     pub recency_weight: f64,
     /// confidence 加权强度 w_c（0 = 关 confidence 因子）。
@@ -830,6 +891,7 @@ pub struct SearchCfg {
 impl Default for SearchCfg {
     fn default() -> Self {
         Self {
+            exposure_log: true,
             recency_weight: 0.1,
             confidence_weight: 0.0,
             recency_tau_days: 30.0,

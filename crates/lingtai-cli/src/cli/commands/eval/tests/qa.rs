@@ -1578,6 +1578,9 @@ fn qa_per_query_without_qa_judge_errors() {
         qa_transcript_ctx_budget: None, // --qa-transcript-ctx-budget 未给
         sow: SowMode::Memory,
         encode_quality: false,
+        adjudicate_replay: false,
+        replay_floor: 0.8,
+        replay_min: 20,
         encode_gold_file: None,
         draft_gold: None,
     })
