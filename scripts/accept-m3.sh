@@ -119,10 +119,35 @@ if [ "$PG_RESTORE_OK" = 0 ]; then
   echo "（提示：pg_restore 不在 PATH——段 B 灾备冒烟断言将 SKIP（仅它依赖 pg_restore））"
 fi
 if [ -n "$PG_DSN" ]; then
-  command -v psql >/dev/null 2>&1 \
-    || { echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 已设但缺 psql（段 B 自建/自清独立库依赖）"; exit 1; }
   command -v python3 >/dev/null 2>&1 \
     || { echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 已设但缺 python3（段 C 逐字段 diff 依赖）"; exit 1; }
+  if ! command -v psql >/dev/null 2>&1; then
+    # 宿主无 psql：DSN 指向本机缺省容器布局（lingtai-pg17-all @15436）时自动落
+    # 容器垫片（批 15b 实证方案固化，垫片目录随 WORK 收尾自清）。DSN 重写必须在
+    # 垫片内部做——serve 与 psql 共用同一宿主视角 DSN，不能改环境变量本身。
+    # pg_dump/pg_restore 不垫：快照/灾备冒烟两断言按脚本设计 SKIP 不 FAIL。
+    case "$PG_DSN" in
+      *127.0.0.1:15436/*)
+        if command -v docker >/dev/null 2>&1; then
+          mkdir -p "$WORK/accept-bin"
+          cat > "$WORK/accept-bin/psql" <<EOS
+#!/usr/bin/env bash
+args=()
+for a in "\$@"; do
+  args+=("\${a//127.0.0.1:15436/localhost:5432}")
+done
+exec docker --context ${LINGTAI_ACCEPT_DOCKER_CTX:-colima-dev} exec -i ${LINGTAI_ACCEPT_PG_CONTAINER:-lingtai-pg17-all} psql "\${args[@]}"
+EOS
+          chmod +x "$WORK/accept-bin/psql"
+          PATH="$WORK/accept-bin:$PATH"; export PATH
+          echo "（提示：宿主无 psql——已自动落容器垫片（docker exec ${LINGTAI_ACCEPT_PG_CONTAINER:-lingtai-pg17-all}，DSN 进容器前重写 15436→5432））"
+        else
+          echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 已设但缺 psql 且无 docker 可落容器垫片（段 B 自建/自清独立库依赖）"; exit 1
+        fi ;;
+      *)
+        echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 已设但缺 psql（DSN 非缺省容器布局 127.0.0.1:15436，无法自动垫片）"; exit 1 ;;
+    esac
+  fi
   case "$PG_DSN" in
     *"://"*) ;;
     *) echo "FAIL(准备): LINGTAI_ACCEPT_PG_DSN 需 URL 形 DSN（postgres://user:pass@host:port/db）"; exit 1 ;;

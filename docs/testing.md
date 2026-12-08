@@ -121,6 +121,33 @@ lingtai eval --encode-quality --encode-gold-file ./my-gold.json   # override cor
 - **First reading** (2026-12-06, local Qwen3.6-35B-A3B-4bit as both encode and judge, `enable_thinking = false`): `gold_recall=0.889 precision=0.667 empty_case_pass=3/3 judge_errors=0` (19/19 judged). Findings: both sensitive-kind cases produced **zero** memories — encode drops credential-bearing transcripts wholesale, losing the non-secret facts alongside (rate limit, backup policy; observation item for a later encode batch); smalltalk noise suppression 3/3; spurious output (6/24) is mostly restatement-style splits in the multi-topic/decision kinds.
 - **Redact-aware encoding (the 2026-12-07 refinement)**: root-cause review reversed the earlier mechanism wording — the pipeline was **already replace-then-encode** end to end (ingest scrub / input-side redact-before-truncate / output-side replace); the real cause was the encode **model abandoning the whole segment** on seeing `[REDACTED:*]` markers. Fix converged on a **three-piece set** after a controlled experiment matrix (same case, same model, 3 samples each): system-only addendum 0, user-note-prefix-only 0/3, both notes 2/3, user-note + inline-self-explaining markers 2/3, **all three 3/3**. Final form: (1) markers self-explain — `[REDACTED:<class>（此处原为敏感信息，已由系统脱敏移除）]` via the single `redacted_marker` template; (2) a redact addendum on the system face (gated on the redact flag); (3) a conditional user-message note prefix (only when the segment actually contains markers). Verification (fourth run): `gold_recall=0.944` (+5.5pp — first sensitive-kind hit, `secret-api-key-noise` PROD=2/COV=1/MISS=0), `precision=0.607`, `empty_case_pass=3/3`; the second sensitive case (`secret-db-password-redact`) stays PROD=0 (probabilistic residue — the model more readily abandons password-class segments; recorded as a known boundary). Security face double-checked: zero credential echo, zero marker restatement in produced memories.
 
+### 1.7 Run-ops playbook (local machine, empirical)
+
+Procedures distilled from repeated run incidents — apply before and during long LLM-arm runs:
+
+- **Environment**: local omlx at `127.0.0.1:8002` (api_key in `~/.omlx/settings.json`; models bge-m3-mlx-8bit + Qwen3.6-35B-A3B-4bit). Before a run, confirm `target/release/lingtai` mtime is newer than the latest merged feat commit — a stale binary produces stale readings.
+- **`LINGTAI_EVAL_EXTRA_TOML` carries inline TOML content, not a file path**: `LINGTAI_EVAL_EXTRA_TOML="$(cat …toml)"`.
+- **QA progress goes to stderr** (`qa-judge: N/500 done`) — an empty stderr is the anomaly, not a quiet stdout.
+- **Hang verdict**: silent half-open connections (CPU 0 + zero nettop byte growth for >45 min; the reqwest 300s timeout never fires on a dead connection). After verdict, kill the process tree, then **probe with 5 questions first** (a small smoke corpus, 30–90 s end to end) to confirm the pipeline before relaunching the full run.
+- **Duration calibers**: a full 500-question QA ≈ seeding 40 min + QA 1.5 h (seconds per question). LongMemEval permanently skips 80 questions (HTTP 400 syntax class = the oracle-unanchored batch; n=420 caliber).
+- `usage.sqlite3` read-only access fails intermittently with "unable to open" — transient, not worth chasing.
+- For prompt/annotation behavior diagnosis, capture the real request through a forwarding proxy — the method behind §1.6's redact refinement.
+
+### 1.8 The adjudicate-replay arm (`--adjudicate-replay`)
+
+The third explicit-LLM arm and the mechanized **behavior gate** for prompt changes (rework-rule R3): it replays human-adjudicated conflict pairs through the cross_check judgment and reports how consistent the current prompt is with past rulings — the "precedent-following rate".
+
+```
+lingtai eval --adjudicate-replay [--replay-floor 0.8] [--replay-min 20]
+```
+
+- **Corpus is built at run time** (rolling replenish — no frozen golden file to rot): every `on_write_suspect` **two-sided** conflict in `resolved|dismissed` state; the expected class comes from the `resolution` column (`keep <right_id>` → supersede, `keep <left_id>` → new_suspect, `dismiss false positive` → no-conflict). `audit_unverifiable` and single-sided rows are counted as uncovered (v1 scope — their confirm/dismiss direction semantics need archaeology before mapping).
+- **The judgment path is the production one** (`lingtai_dream::cross_check::judge_pair`: same system prompt / user assembly / verdict parser, zero store writes). The time-inversion and asymmetric-source guards are action-layer policies and deliberately do not apply — replay measures the judgment layer.
+- **Scoring**: coarse (contradiction vs no-contradiction) is the gate metric; fine (direction, supersede must point at the left/old memory) is report-only. `Unverifiable` and `ParseFail` count as misses (a judge that refuses to rule against a settled human ruling, or stops parsing, is a regression signal — the M106 family); `LlmError` leaves the denominator. Time-stratified 70/30 old/new buckets (teaching-to-the-test defense — overfitting old rulings shows in the new bucket first).
+- **Gate semantics**: coarse consistency < `--replay-floor` → non-zero exit; sample count < `--replay-min` → report-only with a loud WARN (20 samples cannot carry a hard gate — no pretending).
+- **Ops**: `LINGTAI_EVAL_EXTRA_TOML` carries the chat endpoint (`[llm.chat_small]` preferred, `[llm.chat]` fallback — an invalid small config fails loud instead of silently falling back) **and** `[storage]` pointing at the target store — run against a **copy** of the production store (the replay itself is read-only, but content goes to the LLM; redact is on by default). Not in CI, same rule as the other LLM arms.
+- Design and ruling chain: [docs/specs/2026-12-08-adjudication-replay-design.md](specs/2026-12-08-adjudication-replay-design.md).
+
 ## 2. Readings and experimental conclusions
 
 This section is the readings archive — the empirical foundation for the calibration defaults and all later tuning (methodology as in §1; measurement dates sit in the tables' date columns, not in the prose). Historical full-run measurement ledgers live in the `.superpowers/sdd/` archives and the main spec §12 under `docs/specs/` (process-output records).
@@ -520,9 +547,9 @@ On the colima dev profile:
 - Do not configure `LINGTAI_TEST_PG_RESTORE_DSN` with a read-only user (the snapshot restore cases go red with 42501).
 - The two lingtai-cli watch daemon deadline cases are load-sensitive (occasional timeouts under heavy load).
 - Serve multi-user fixtures all create accounts via the DB (same path as production).
-- A test-all "hang" under host load > 4 is actually IO starvation of the slow cases (serial tantivy writes), not a code regression — check `uptime` first and re-run in a low-load window (empirically confirmed); test-all prints a startup WARN above load1 4.
+- A test-all "hang" under host load > 4 is actually IO starvation of the slow cases (serial tantivy writes), not a code regression — check `uptime` first and re-run in a low-load window (empirically confirmed); test-all prints a startup WARN above load1 4. Startup also self-checks residual external connections on the `lingtai%` databases (WARN with the count — another full suite in flight cross-truncates; killed-run leftovers jam the single-writer guard), via psql or the container when psql is absent.
 - The pre-commit hook (`.githooks/pre-commit`) rustfmt-normalizes staged `.rs` files so the fmt gate never burns a review round — activate per machine with `git config core.hooksPath .githooks` (escape hatch `--no-verify`; files diverging between index and worktree are skipped with a warning, never swept into the commit).
-- The host has no psql/pg_dump: accept-m3 segments B/C run through a container shim — the DSN rewrite happens inside the shim (`127.0.0.1:15436` → `localhost:5432`, serve keeps using the host DSN), psql executes via `docker --context colima-dev exec -i lingtai-pg17-all psql`, then `PATH=/tmp/lingtai-accept-bin:$PATH LINGTAI_ACCEPT_PG_DSN=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test scripts/accept-m3.sh`. pg_dump/pg_restore stay unshimmed (the two snapshot assertions SKIP by design).
+- The host has no psql/pg_dump: accept-m3 **shims psql automatically** when `LINGTAI_ACCEPT_PG_DSN` points at the default `127.0.0.1:15436` container layout — the DSN rewrite happens inside the shim (`127.0.0.1:15436` → `localhost:5432`, serve keeps using the host DSN), psql executes via `docker --context colima-dev exec -i lingtai-pg17-all psql`; context/container are overridable via `LINGTAI_ACCEPT_DOCKER_CTX` / `LINGTAI_ACCEPT_PG_CONTAINER`. pg_dump/pg_restore stay unshimmed (the two snapshot assertions SKIP by design).
 
 ## 6. Process records
 

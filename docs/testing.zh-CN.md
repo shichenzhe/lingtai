@@ -123,6 +123,33 @@ lingtai eval --encode-quality --encode-gold-file ./my-gold.json   # 覆盖语料
 - **首跑读数**（2026-12-06，本地 Qwen3.6-35B-A3B-4bit 兼作 encode 与 judge，`enable_thinking = false`）：`gold_recall=0.889 precision=0.667 empty_case_pass=3/3 judge_errors=0`（19/19 判分）。发现：两个 sensitive 类 case **零产出**——encode 对含明文凭据的 transcript 整段丢弃，非密钥事实（限流、备份策略）连带损失（观察项，留待后续 encode 批）；闲聊噪声抑制 3/3；spurious（6/24）多为多主题/决策类的复述型拆分。
 - **脱敏认知编码（2026-12-07 修订）**：根因复核反转了先前的机制表述——管线**早已全链替换式**（ingest scrub / 输入侧先脱敏后截断 / 产出侧替换），真因是 encode **模型见到 `[REDACTED:*]` 标记放弃整段**。修复经控制实验矩阵收敛为**三件套**（同 case 同模型各 3 采样）：仅 system 增补段 0、仅 user 说明前缀 0/3、双路说明 2/3、user 说明 + 标记内联自解释 2/3、**三件齐 3/3**。终形态：(1) 标记自解释——`[REDACTED:<类>（此处原为敏感信息，已由系统脱敏移除）]`（`redacted_marker` 单点模板）；(2) system 面脱敏增补段（随 redact 旗标门）；(3) user 消息条件说明前缀（仅段内实际含标记时）。终验（四发）：`gold_recall=0.944`（+5.5pp——sensitive 首次出活，`secret-api-key-noise` PROD=2/COV=1/MISS=0）、`precision=0.607`、`empty_case_pass=3/3`；另一 sensitive case（`secret-db-password-redact`）仍 PROD=0（概率残留——模型对密码类段更易放弃；已知边界记档）。安全面双核：产出记忆零凭据回显、零标记复述。
 
+### 1.7 跑次运维守则（本机实证）
+
+从反复跑次事故中沉淀的作业守则——长跑 LLM 臂之前与期间照此执行：
+
+- **环境**：本地 omlx @`127.0.0.1:8002`（api_key 在 `~/.omlx/settings.json`；模型 bge-m3-mlx-8bit + Qwen3.6-35B-A3B-4bit）。跑前确认 `target/release/lingtai` mtime 晚于最近 feat 合并——旧二进制出旧读数。
+- **`LINGTAI_EVAL_EXTRA_TOML` 要内联 TOML 内容而非文件路径**：`LINGTAI_EVAL_EXTRA_TOML="$(cat …toml)"`。
+- **QA 进度在 stderr**（`qa-judge: N/500 done`）——err 全空才是异常，stdout 静默不是。
+- **挂死判定**：静默半开连接（CPU 0 + nettop 字节零增量 >45 分钟；reqwest 300s 超时对死连接不触发）。判定后杀进程树，重启前**先 5 题试探**（小语料冒烟，30–90 秒端到端）确认管道再发全量。
+- **时长口径**：全量 500 题 ≈ 播种 40 分钟 + QA 1.5 小时（QA 秒级/题）。LongMemEval 恒 skip 80 题（HTTP 400 语法类 = oracle 无锚同批；n=420 口径）。
+- `usage.sqlite3` ro 读取偶发 "unable to open"——transient，不深究。
+- prompt/标记类行为诊断用转发代理抓真实请求——§1.6 脱敏修订即此法的战果。
+
+### 1.8 裁决回放臂（`--adjudicate-replay`）
+
+第三个显式 LLM 臂，也是 prompt 改版的机械化**行为门**（防返工规约 R3）：把人工裁决过的矛盾对回放 cross_check 判定，报告现行 prompt 对历史判例的遵循率。
+
+```
+lingtai eval --adjudicate-replay [--replay-floor 0.8] [--replay-min 20]
+```
+
+- **语料运行时构建**（滚动补充——无冻结金标文件可腐化）：全部 `on_write_suspect` **双侧**且 `resolved|dismissed` 终态的 conflicts 行；期望类来自 `resolution` 列（`keep <right_id>` → 取代、`keep <left_id>` → 新疑、`dismiss false positive` → 无矛盾）。`audit_unverifiable` 与单侧行计未覆盖（v1 范围——其 confirm/dismiss 方向语义须先考古再映射）。
+- **判定路径即生产路径**（`lingtai_dream::cross_check::judge_pair`：同一 system prompt / user 组装 / verdict 解析器，零落库）。时间倒挂与来源不对称守卫属动作层策略，刻意不适用——回放测判定层。
+- **评分**：粗级（矛盾 vs 无矛盾）是主门指标；细级（方向，supersede 须指对左/旧条）只报告。`Unverifiable` 与 `ParseFail` 计 miss（对已定人工判例拒绝裁决、或输出不再可解析，都是回归信号——M106 族）；`LlmError` 出分母。时间分层 70/30 旧新桶（teaching-to-the-test 对策——过拟合旧判例先在新桶暴露）。
+- **门禁语义**：粗级一致率 < `--replay-floor` → 非零退出；样本量 < `--replay-min` → 醒目 WARN 降级为报告（20 条样本撑不起硬门，不装门）。
+- **运维**：`LINGTAI_EVAL_EXTRA_TOML` 带 chat 端点（`[llm.chat_small]` 优先、`[llm.chat]` 回落——small 配置无效时 fail-loud 不静默回落）**并**带 `[storage]` 指目标库——对生产库**副本**跑（回放本身纯读，但内容送 LLM；redact 缺省开）。不进 CI，与其余 LLM 臂同规则。
+- 设计与裁决链：[docs/specs/2026-12-08-adjudication-replay-design.md](specs/2026-12-08-adjudication-replay-design.md)。
+
 ## 2. 读数与实验结论
 
 本节是读数档案——检索校准缺省与后续调参的实证基座（读数方法见 §1；测量日期在各表的「测于」列，不留在叙事里）。历史全量实测台账见 `.superpowers/sdd/` 归档与 `docs/specs/` 主 spec §12（过程产出记录）。
@@ -516,9 +543,9 @@ colima dev profile 上：
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 - lingtai-cli watch daemon deadline 两例为负载敏感用例（高压下偶发超时）。
 - serve 多用户夹具全部走 DB 建号（生产同链路）。
-- 宿主 load>4 时全量「挂死」实为慢用例（tantivy 串行写）IO 饥饿，非代码回归——先 `uptime` 看负载、低峰窗错峰重跑（实证）；test-all 启动时 load1>4 会打 WARN。
+- 宿主 load>4 时全量「挂死」实为慢用例（tantivy 串行写）IO 饥饿，非代码回归——先 `uptime` 看负载、低峰窗错峰重跑（实证）；test-all 启动时 load1>4 会打 WARN。启动时还会自检 `lingtai%` 库的残留外部连接（按数 WARN——在跑的另一轮全量会互 truncate，被杀进程的残留会卡死单写者守卫），psql 缺席时自动走容器。
 - pre-commit hook（`.githooks/pre-commit`）对暂存 .rs 过 rustfmt——落码即归一，终审 fmt 门禁零回合；每台机器激活一次：`git config core.hooksPath .githooks`（逃生口 `--no-verify`；暂存/工作树不一致的文件跳过并告警，不会卷入提交）。
-- 宿主无 psql/pg_dump：accept-m3 段 B/C 走容器垫片——DSN 重写在垫片内（`127.0.0.1:15436` → `localhost:5432`，serve 侧仍用宿主 DSN），psql 经 `docker --context colima-dev exec -i lingtai-pg17-all psql` 执行，再 `PATH=/tmp/lingtai-accept-bin:$PATH LINGTAI_ACCEPT_PG_DSN=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test scripts/accept-m3.sh`；pg_dump/pg_restore 不垫（两断言按设计 SKIP）。
+- 宿主无 psql/pg_dump：accept-m3 在 `LINGTAI_ACCEPT_PG_DSN` 指向缺省 `127.0.0.1:15436` 容器布局时**自动落 psql 容器垫片**——DSN 重写在垫片内（`127.0.0.1:15436` → `localhost:5432`，serve 侧仍用宿主 DSN），psql 经 `docker --context colima-dev exec -i lingtai-pg17-all psql` 执行；context/容器名可用 `LINGTAI_ACCEPT_DOCKER_CTX` / `LINGTAI_ACCEPT_PG_CONTAINER` 覆盖。pg_dump/pg_restore 不垫（两断言按设计 SKIP）。
 
 ## 6. 过程记录
 
