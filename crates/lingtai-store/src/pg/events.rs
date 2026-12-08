@@ -152,6 +152,24 @@ impl PgStore {
             .collect()
     }
 
+    /// 分级保留删除口（trait 面 [`StoreBackend::prune_events`]，spec
+    /// 2026-12-08-events-retention；sqlite 同形）：删该 kind 中
+    /// `at < before` 的行，返回删除数；`before` 为 RFC3339 串（本侧
+    /// at 是 TIMESTAMPTZ，解析后 bind——sqlite 侧 TEXT 字典序同语义）。
+    pub(crate) async fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64> {
+        let ts = chrono::DateTime::parse_from_rfc3339(before)
+            .with_context(|| format!("parse before cutoff {before}"))?
+            .with_timezone(&chrono::Utc);
+        let n = sqlx::query("DELETE FROM events WHERE kind = $1 AND at < $2")
+            .bind(kind)
+            .bind(ts)
+            .execute(&self.pool)
+            .await
+            .context("prune events")?
+            .rows_affected();
+        Ok(n as u64)
+    }
+
     /// dream runs 读取口（契约源 = backend.rs trait 文档；sqlite
     /// 同形）：前缀 `starts_with` + 可选 `payload->>'run_id'`
     /// 过滤（条件 bind 免 `$1::text` 空值定型，`list_conflicts` 同款）；

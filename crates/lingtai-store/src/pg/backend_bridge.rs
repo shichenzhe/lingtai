@@ -735,6 +735,10 @@ impl StoreBackend for PgStore {
         self.list_events_by_kind(kind, limit).await
     }
 
+    async fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64> {
+        self.prune_events(kind, before).await
+    }
+
     async fn list_dream_run_events(
         &self,
         run_id: Option<&str>,

@@ -45,6 +45,9 @@ pub struct ServeConfig {
     /// dream 产出遥测门（`[monitor]`，spec 2026-12-07-monitor-sched；
     /// 整段可缺省 = 缺省开——无越界零事件零日志，事实零漂移）。
     pub monitor: MonitorCfg,
+    /// events 分级保留（`[events_retention]`，spec 2026-12-08-events-retention；
+    /// 整段可缺省 = 缺省开——白名单制，稳态零清理零事件零日志）。
+    pub events_retention: EventsRetentionCfg,
 }
 
 /// transcripts 保留策略配置（`[transcripts]`，spec 2026-11-28）：
@@ -128,6 +131,34 @@ impl Default for MonitorCfg {
             ewma_alpha: 0.3,
             error_ratio_max: 0.8,
             cooldown_hours: 24,
+        }
+    }
+}
+
+/// events 分级保留配置（`[events_retention]`，spec
+/// 2026-12-08-events-retention；Kafka log compaction / S3 lifecycle
+/// 同构）：**白名单制**——仅清 `retire_days` 显式列入的 kind（未列入
+/// 含未来新增事件常量默认永久，审计底账安全边）；`retire_days` 值 0 =
+/// 该 kind 不清。**缺省开**：零配置单机 SQLite 文件无界增长是缺省痛点，
+/// 缺省白名单 `{"memory.exposed": 30}`（exposed 明细在分母聚合后价值
+/// 衰减）；`enabled = false` = 显式关闭（不进循环）。
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct EventsRetentionCfg {
+    /// 总开关（false = 不 spawn 保留循环）。
+    pub enabled: bool,
+    /// 清理循环间隔（秒）；钳 ≥600（治理日批非紧急面）。
+    pub interval_secs: u64,
+    /// 白名单：事件 kind → 保留天数（at 距今超此值 → 删）；0 = 不清。
+    pub retire_days: std::collections::HashMap<String, u64>,
+}
+
+impl Default for EventsRetentionCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 86400,
+            retire_days: std::collections::HashMap::from([("memory.exposed".to_string(), 30)]),
         }
     }
 }

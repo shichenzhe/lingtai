@@ -774,6 +774,12 @@ pub trait StoreBackend: Send + Sync {
     /// payload 解码失败（历史脏行）按错误上抛（fail-closed，不静默截断）。
     async fn list_events_by_kind(&self, kind: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
+    /// 分级保留删除口（spec 2026-12-08-events-retention，白名单制）：
+    /// 删该 kind 中 `at < before` 的行，返回删除数；`before` 为
+    /// RFC3339 UTC 串（sqlite TEXT 字典序 / PG TIMESTAMPTZ 解析 bind，
+    /// 两后端同语义）。仅治理调度器调用，白名单外 kind 调用方不传。
+    async fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64>;
+
     /// dream runs 观测面的读取口：`dream.`
     /// 前缀事件的最近行（完整 [`Event`] 含 payload），确定性次序
     /// `at DESC, id ASC`（同 [`Self::list_events_by_kind`]），至多

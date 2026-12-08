@@ -1010,6 +1010,14 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_events_by_kind(&kind, limit)).await
     }
 
+    /// 分级保留删除口桥接（治理调度器专用）。
+    async fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64> {
+        let store = self.clone();
+        let kind = kind.to_string();
+        let before = before.to_string();
+        on_blocking_pool(move || store.prune_events(&kind, &before)).await
+    }
+
     /// dream runs 读取口桥接（`GET /api/dream/runs` 两路由）。
     async fn list_dream_run_events(
         &self,

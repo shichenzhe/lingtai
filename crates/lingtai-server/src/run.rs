@@ -20,6 +20,7 @@ use crate::config::{
 };
 use crate::dream_sched;
 use crate::due_sched;
+use crate::events_retention_sched;
 use crate::governance;
 use crate::ingest_sched;
 use crate::ldap;
@@ -590,6 +591,13 @@ async fn serve_loop(
         // events 表 encode 事件，零产出签名 + llm 错误率 EWMA →
         // monitor.alert；enabled=false/scan_secs=0 在 spawn 内自短路）
         monitor_sched::spawn_monitor_scheduler(state.clone(), &cfg.monitor);
+        // events 分级保留调度器同块（spec 2026-12-08-events-retention：
+        // 白名单 kind 窗口外清理 + events.pruned 自审计；enabled=false
+        // 在 spawn 内自短路；缺省白名单 memory.exposed 30d 开）
+        events_retention_sched::spawn_events_retention_scheduler(
+            state.clone(),
+            &cfg.events_retention,
+        );
         // 嵌入回填调度器同块（backfill_secs=0 在 spawn 内自短路；
         // 缺省 300 开——embedder 未配置空转、无缺行零嵌入调用）
         backfill_sched::spawn_backfill_scheduler(state.clone(), cfg.search.backfill_secs);

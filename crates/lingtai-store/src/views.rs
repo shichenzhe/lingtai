@@ -667,6 +667,11 @@ impl EventsRef<'_> {
         self.inner.list_events_by_kind(kind, limit).await
     }
 
+    /// 分级保留删除口（治理调度器专用，spec 2026-12-08-events-retention）。
+    pub async fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64> {
+        self.inner.prune_events(kind, before).await
+    }
+
     pub async fn list_events_since(
         &self,
         after_id: &str,

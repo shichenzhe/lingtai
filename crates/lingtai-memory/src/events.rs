@@ -45,6 +45,12 @@ pub const EVENT_CONFLICT_RESOLVED: &str = "conflicts.resolved";
 /// rule（encode_zero_yield / encode_llm_error_ewma）与触发读数；
 /// actor = "monitor"。
 pub const EVENT_MONITOR_ALERT: &str = "monitor.alert";
+/// events 分级保留自审计事件 kind（events_retention 调度器单点落，
+/// spec 2026-12-08-events-retention）：payload 带 kind/deleted/before；
+/// 仅本轮删除数 > 0 才落（稳态安静）；actor = "retention"。
+pub const EVENT_EVENTS_PRUNED: &str = "events.pruned";
+/// events 分级保留调度器的系统身份（沿 human:/dream/monitor 惯例）。
+pub const RETENTION_ACTOR: &str = "retention";
 
 /// 联动失效的系统身份：沿 human:/dream/sync: 惯例的 actor 常量——
 /// 重捕获是 capture 子系统的机器行为，非人工编辑。

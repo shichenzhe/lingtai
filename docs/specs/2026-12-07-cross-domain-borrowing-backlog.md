@@ -53,9 +53,10 @@ Agent 记忆系统的根本问题：把信息从「产生它的时刻」搬运�
 | 2 | 裁决回放集（原 #2） | conflicts 四分支 + 审批事件 → prompt 改版回归门（判例遵循率） | 滚动补充 + 留出集纪律入 spec | 已落地（2026-12-08 批次，spec 2026-12-08-adjudication-replay-design.md；`lingtai eval --adjudicate-replay`，cli 377 + dream 310 测试全绿；真 LLM 读数待积累判例后跑） |
 | 3 | 信号采集与去偏（原 #1+#12 合并） | 隐式 adopted 采集、位置去偏、低权重起步；FSRS 形态等信号存量读数 | 信号存量与去偏效果读数 | 采集半边已落地（2026-12-08 批次，spec 2026-12-08-exposure-signals-design.md：`memory.exposed` 曝光分母 + feedback rank/source 溯源键；服务端采集反转免 hook）；消费半边（FSRS/feedback_net）等存量读数 |
 | 4 | QPP 后半（原 #9 降级） | 低置信元信号返回 agent（建议换问法/走 /api/graph） | — | 已落地（2026-12-08，spec 2026-12-08-confidence-hint-design.md：thin + rerank 分数门；no-consensus 经用户裁决出局，rerank_score_min 缺省 0.0=门关） |
-| 5 | transactive/KM 面（原 #19） | 「谁知道什么」元记忆画像 | IM push 注意力面落地 | 工单已下待记档搁置（前置未满足；见 2026-12-08-cross-domain-iteration-directive.md 工单 2） |
-| 池 | MMR 打包（#5）/ 记忆 bisect（#3）/ 分层抽样审计 / 会话预取 / 按类期限表 / 硬负例微调闭环 / 干扰收益实证 / taint 分层 / events 压缩 / IRT 加权评测 / rate-distortion 预算 / type 分层衰减率 | 约束见 B/C 桶对应行 | — | 候选 |
+| 5 | transactive/KM 面（原 #19） | 「谁知道什么」元记忆画像 | IM push 注意力面落地 | 搁置（前置 IM push 注意力面未落地，2026-12-08 记档搁置；业界惯例：只建沉淀面无注意力面 = ghost town，B 桶同款裁决；前置落地后重开） |
+| 池 | MMR 打包（#5）/ 记忆 bisect（#3）/ 分层抽样审计 / 会话预取 / 硬负例微调闭环 / 干扰收益实证 / taint 分层 / IRT 加权评测 / rate-distortion 预算 / type 分层衰减率 | 约束见 B/C 桶对应行 | — | 候选（events 压缩 + 按类期限表两项已落地 2026-12-08，spec 2026-12-08-events-retention-design.md：白名单制 + events.pruned 自审计） |
 
 ## 四、变更记档
 
 - 2026-12-07：初版（第一性原理跨域盘点对话 → 用户裁决「按优先级记录待办，先做第一条」；A/B/C 分桶为当轮过滤结论，业界证据标注见 §二）。
+- 2026-12-08：优先级表 1–4 项全数落地回标（monitor 门 / 裁决回放臂 / 曝光信号采集半边 / confidence hint，两次 --no-ff 合入 main）；第 5 项记档搁置（前置 IM push 未落地）。§三 定稿，迭代工单三件全部完成（工单档见 2026-12-08-cross-domain-iteration-directive.md）。

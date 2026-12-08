@@ -86,9 +86,10 @@ use migrations::*;
 /// （SQLite user_version 不经过 9；v10 transcripts owner 列起与 SQLite
 /// 重新对齐）；本侧 v24 = 段 BM25 索引（SQLite 链的 24 是用户档案列——
 /// 同号不同义）、v25 = 用户档案列（老库经此步补列）、v26 = prospective
-/// 两列（与 SQLite `migrate_v25` 语义等价——其 24/25 已被档案面占用）。
+/// 两列（与 SQLite `migrate_v25` 语义等价——其 24/25 已被档案面占用）、
+/// v27 = events (kind,at) 复合索引（与 SQLite `migrate_v26` 语义等价）。
 /// 各步建表/加列语义见对应 MIGRATE_VN / migrate_vN 文档。
-pub const PG_SCHEMA_VERSION: i64 = 26;
+pub const PG_SCHEMA_VERSION: i64 = 27;
 
 /// serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用

@@ -291,3 +291,84 @@ async fn event_daily_counts_kind_day_grouping_equivalent() {
         );
     }
 }
+
+/// `prune_events` 双后端等价（spec 2026-12-08-events-retention）：窗口内
+/// 留/窗外删（`at < before` 严格小于）、kind 隔离（白名单外 kind 不动）、
+/// 返回删除数、无候选零删。cutoff 取读回的中间事件 `at`（隔 2ms 保证
+/// at 严格递增——期望不依赖平手次序）。
+#[tokio::test]
+async fn prune_events_window_kind_isolation_equivalent() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let ev = |kind: &str| NewEvent {
+            kind: kind.into(),
+            actor: "human:hjx".into(),
+            payload: serde_json::json!({"x": 1}),
+        };
+        // 语料：exposed×3（老→新）+ 白名单外 kind 一条（与中间 exposed
+        // 同刻——kind 隔离不受 at 影响）
+        b.append_event(&ev("memory.exposed")).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mid_id = b.append_event(&ev("memory.exposed")).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let new_id = b.append_event(&ev("memory.exposed")).await.unwrap();
+        let other_id = b.append_event(&ev("memories.approved")).await.unwrap();
+        // cutoff = 中间事件 at（读回归一串——sqlite TEXT 字典序 / PG
+        // TIMESTAMPTZ 解析 bind 两形态同语义）
+        let mid_at = b
+            .list_events_by_kind("memory.exposed", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == mid_id)
+            .unwrap()
+            .at;
+        // 无候选（cutoff = 最老行 at，严格小于不命中）→ 0 删
+        let oldest_at = b
+            .list_events_by_kind("memory.exposed", 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.at)
+            .min()
+            .unwrap();
+        assert_eq!(
+            b.prune_events("memory.exposed", &oldest_at).await.unwrap(),
+            0,
+            "[{name}] at < before 严格小于——最老行自身不删"
+        );
+        // 窗口清理：老于 cutoff 的 1 条删、中间/新留、异 kind 不动
+        assert_eq!(
+            b.prune_events("memory.exposed", &mid_at).await.unwrap(),
+            1,
+            "[{name}] 窗外恰 1 条"
+        );
+        let left = b.list_events_by_kind("memory.exposed", 10).await.unwrap();
+        assert_eq!(left.len(), 2, "[{name}] 窗内 2 条留驻");
+        assert!(left.iter().all(|e| e.id == mid_id || e.id == new_id));
+        let other = b
+            .list_events_by_kind("memories.approved", 10)
+            .await
+            .unwrap();
+        assert_eq!(other.len(), 1, "[{name}] 白名单外 kind 不动");
+        assert_eq!(other[0].id, other_id);
+        // 远未来 cutoff：该 kind 全清（含恰等 mid_at 行——严格小于成立）
+        assert_eq!(
+            b.prune_events(
+                "memory.exposed",
+                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            )
+            .await
+            .unwrap(),
+            2,
+            "[{name}] 全窗清空"
+        );
+        assert!(
+            b.list_events_by_kind("memory.exposed", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 清后空集"
+        );
+    }
+}
