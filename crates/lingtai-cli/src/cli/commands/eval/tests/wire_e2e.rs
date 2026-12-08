@@ -32,6 +32,7 @@ fn bench_fixture_end_to_end_temp_serve_bm25_hits() {
             None,
             SowMode::Memory,
             false, // M91 T8：通道旗标（memory 臂不消费）
+            &[],
         ))
         .unwrap();
     // M19 正式化：外部路径 suite 置 "external"（回归 synth 语义——
@@ -172,6 +173,7 @@ fn colon_time_query_skipped_with_counter_rest_scored() {
             None,
             SowMode::Memory,
             false, // M91 T8：通道旗标（memory 臂不消费）
+            &[],
         ))
         .unwrap();
     // skip+计数：恰 1 条（首条冒号问句），queries 口径仍为数据集总数
@@ -235,6 +237,7 @@ fn locomo_dataset_reports_format_key_end_to_end() {
             None,
             SowMode::Memory,
             false, // M91 T8：通道旗标（memory 臂不消费）
+            &[],
         ))
         .unwrap();
     assert_eq!(report.dataset.format.as_deref(), Some("locomo"));
@@ -277,6 +280,7 @@ fn lingtai_dataset_reports_format_key_end_to_end() {
             None,
             SowMode::Memory,
             false, // M91 T8：通道旗标（memory 臂不消费）
+            &[],
         ))
         .unwrap();
     assert_eq!(report.dataset.format.as_deref(), Some("lingtai"));

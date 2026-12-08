@@ -54,9 +54,10 @@ Agent 记忆系统的根本问题：把信息从「产生它的时刻」搬运�
 | 3 | 信号采集与去偏（原 #1+#12 合并） | 隐式 adopted 采集、位置去偏、低权重起步；FSRS 形态等信号存量读数 | 信号存量与去偏效果读数 | 采集半边已落地（2026-12-08 批次，spec 2026-12-08-exposure-signals-design.md：`memory.exposed` 曝光分母 + feedback rank/source 溯源键；服务端采集反转免 hook）；消费半边（FSRS/feedback_net）等存量读数 |
 | 4 | QPP 后半（原 #9 降级） | 低置信元信号返回 agent（建议换问法/走 /api/graph） | — | 已落地（2026-12-08，spec 2026-12-08-confidence-hint-design.md：thin + rerank 分数门；no-consensus 经用户裁决出局，rerank_score_min 缺省 0.0=门关） |
 | 5 | transactive/KM 面（原 #19） | 「谁知道什么」元记忆画像 | IM push 注意力面落地 | 搁置（前置 IM push 注意力面未落地，2026-12-08 记档搁置；业界惯例：只建沉淀面无注意力面 = ghost town，B 桶同款裁决；前置落地后重开） |
-| 池 | MMR 打包（#5）/ 记忆 bisect（#3）/ 会话预取 / 硬负例微调闭环 / 干扰收益实证（已落地 2026-12-08，spec 2026-12-08-context-sweep-design.md：k-sweep 臂，真模型曲线后补） / taint 分层 / IRT 加权评测 / rate-distortion 预算 / type 分层衰减率 | 约束见 B/C 桶对应行 | — | 候选（events 压缩 + 按类期限表两项已落地 2026-12-08，spec 2026-12-08-events-retention-design.md：白名单制 + events.pruned 自审计；分层抽样审计已落地 2026-12-08，spec 2026-12-08-quality-audit-design.md：dream 第十一 pass 五层三布尔纯读数，缺省关） |
+| 池 | —（原池 12 项终态：6 落地 + 1 已覆盖 + 1 前置未满足 + 1 域外 + 1 数据前置 + 1 重叠不成立 + 2 合流） | 约束见 B/C 桶对应行 | — | **池清空（2026-12-09 终态）**：events 压缩+按类期限表 / 分层抽样审计 / 干扰收益实证 / 会话预取 / type 分层衰减率 / 记忆 bisect 六项已落地（各 spec 记档）；taint 分层 = untrusted 隔离已覆盖（architecture.md §7.8，无增量）；MMR 打包 = 等 k-sweep 真模型读数（B 桶「不默认开、按任务面 A/B」——无读数不装门）；硬负例微调闭环 = 域外（BGE finetune 离线训练基建，非服务仓面）；IRT 加权评测 = 数据前置（synth-zh-100 规模不足以估计题目难度，等大题库）；rate-distortion 预算 = 与既有 LSM 体积触发压实重叠，增量不成立 |
 
 ## 四、变更记档
 
 - 2026-12-07：初版（第一性原理跨域盘点对话 → 用户裁决「按优先级记录待办，先做第一条」；A/B/C 分桶为当轮过滤结论，业界证据标注见 §二）。
 - 2026-12-08：优先级表 1–4 项全数落地回标（monitor 门 / 裁决回放臂 / 曝光信号采集半边 / confidence hint，两次 --no-ff 合入 main）；第 5 项记档搁置（前置 IM push 未落地）。§三 定稿，迭代工单三件全部完成（工单档见 2026-12-08-cross-domain-iteration-directive.md）。
+- 2026-12-09：池终态清空（自动推进模式收官）——6 项落地（events 保留/分层质量审计/干扰收益 k-sweep/会话预取/type 分层衰减率/记忆 bisect，各 spec 记档）+ 5 项裁决出池（taint 已覆盖 / MMR 等 k-sweep 读数 / 硬负例域外 / IRT 数据前置 / rate-distortion 重叠不成立）+ 1 项保持搁置（KM 面，等 IM push 注意力面）；优先级表 1-4 已落地、第 3 项消费半边（feedback_net/FSRS）与两处真模型行为门读数（quality audit / k-sweep 曲线）为部署侧后补挂账。

@@ -39,7 +39,33 @@ pub(super) struct EvalReport {
     /// 里程碑滚动）：读数落 testing.md 延迟/成本同口径表（D1）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) latency: Option<LatencyMetrics>,
+    /// 记忆 bisect 读数段（spec 2026-12-09-memory-bisect）：per as-of
+    /// 点检索指标 + 相邻 delta + 噪声带标注；旗标关 = 键不出现。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bisect: Option<Vec<BisectPoint>>,
 }
+
+/// bisect 单点读数（as-of 检索指标 + 归因警示面）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(super) struct BisectPoint {
+    pub(super) until: String,
+    pub(super) mrr: f64,
+    /// 最大 k 档 recall（单值摘要——逐 k 全档走主指标面）。
+    pub(super) recall_at_max_k: f64,
+    pub(super) n: usize,
+    /// 相邻点 MRR 差（首点 = 0）。
+    pub(super) delta_prev_mrr: f64,
+    /// 噪声带标注：|delta| < [`BISECT_NOISE_BAND`]——带内差异不构成
+    /// 归因证据（B 桶约束 + 本仓 0.94σ 自有读数）。
+    pub(super) noise: bool,
+}
+
+/// 噪声带：本仓自有读数 +3.2pp ≈ 0.94σ——单跑差异落带内视为噪声
+/// （多 seed 复跑才能收窄；git bisect 同构警告：自信的假箭头比没箭头糟）。
+/// 聚合消费点在 [`crate::cli::commands::eval::metrics::bisect_points`]
+///（同值内联——BisectPoint 类型面在此，聚合纯函数在 metrics）。
+#[allow(dead_code)]
+pub(super) const BISECT_NOISE_BAND: f64 = 0.032;
 
 /// 延迟摘要块（M98）：检索段（REST 往返）与全流程（检索 + QA 链）的
 /// P50/P95/P99（ms；HTTP 400 skip 查询不计样本）。

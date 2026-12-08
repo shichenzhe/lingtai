@@ -1577,6 +1577,7 @@ fn qa_per_query_without_qa_judge_errors() {
         qa_per_query: true,             // 仅 --qa-per-query
         qa_context_top: None,           // --qa-context-top 未给
         qa_context_sweep: None,         // --qa-context-sweep 未给
+        bisect: None,                   // --bisect 未给
         qa_transcript_ctx_budget: None, // --qa-transcript-ctx-budget 未给
         sow: SowMode::Memory,
         encode_quality: false,
