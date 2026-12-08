@@ -113,6 +113,7 @@ pub(super) fn qa_chat_opts(
         bootstrap_context: bootstrap,
         per_query,
         context_top: QA_CONTEXT_TOP,
+        context_sweep: None,
         // M91 T8d：测试缺省 full（plain 臂用例就地覆盖本字段）
         transcript_render: TranscriptRender::Full,
         // M91 AML 契约臂：测试缺省 16k（宽预算用例就地覆盖本字段）
@@ -1575,6 +1576,7 @@ fn qa_per_query_without_qa_judge_errors() {
         qa_bootstrap_context: false,
         qa_per_query: true,             // 仅 --qa-per-query
         qa_context_top: None,           // --qa-context-top 未给
+        qa_context_sweep: None,         // --qa-context-sweep 未给
         qa_transcript_ctx_budget: None, // --qa-transcript-ctx-budget 未给
         sow: SowMode::Memory,
         encode_quality: false,

@@ -572,6 +572,19 @@ pub struct EvalArgs {
     /// 检索打分（r@k/MRR）不受影响
     #[arg(long)]
     pub qa_context_top: Option<usize>,
+    /// QA 干扰收益实证（k-sweep 臂，spec 2026-12-08-context-sweep）：同一
+    /// 检索命中集只变进上下文条数——逐 k 值重跑 gen+judge，报告
+    /// qa_judge.context_sweep 段（per-k accuracy + delta_vs_first，非单调
+    /// = 干扰在场证据；供上下文打包决策供数）。逗号列表 free-form
+    /// （如 --qa-context-sweep 1,3,5,10）；仅 --qa-judge 开时生效；与
+    /// --qa-context-top 互斥；缺省关 = 既有行为零漂移
+    #[arg(
+        long,
+        requires = "qa_judge",
+        conflicts_with = "qa_context_top",
+        value_delimiter = ','
+    )]
+    pub qa_context_sweep: Option<Vec<usize>>,
     /// QA 上下文 transcript 段全文预算 tokens（AML 契约对照臂）：
     /// 缺省 16_000（16k token 尾裁），宽预算臂覆盖
     /// （AML 契约 top_k=100+117k 的段形态等价：--qa-transcript-ctx-budget
@@ -1258,6 +1271,7 @@ mod tests {
                 qa_bootstrap_context,
                 qa_per_query,
                 qa_context_top,
+                qa_context_sweep: _,
                 qa_transcript_ctx_budget,
                 sow,
                 encode_quality: _,
@@ -1348,6 +1362,7 @@ mod tests {
                 qa_bootstrap_context,
                 qa_per_query,
                 qa_context_top,
+                qa_context_sweep: _,
                 qa_transcript_ctx_budget,
                 sow,
                 encode_quality: _,
