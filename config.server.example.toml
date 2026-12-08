@@ -105,6 +105,9 @@ default_user = "default"    # owner=="default" 的 dream 落库映射用户
                             #（personal:<default_user> 三处同源；具名 owner
                             # 恒落 personal:<owner> 不受本键影响）
 audit_sample = 20           # 纠错级每轮随机抽查条数（0 = 关闭）
+quality_sample = 0          # 质量分层审计每层配额（type 五层 × LLM 三布尔
+                            # 纯读数，dream.quality 事件 + stats quality 键，
+                            # 零动作；0 = 整级关——成本闸门按需开）
 upgrade_scan = 2000         # 升级级每轮扫描窗口条数（0 = 关闭，含批准对账）
 merge_scan = 1000           # 归并级每轮扫描窗口条数（0 = 关闭）
 decay_soft_days = 90        # 衰减软降阈值（天；unaccessed 超此 →

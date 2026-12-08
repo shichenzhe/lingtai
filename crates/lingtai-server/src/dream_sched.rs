@@ -137,6 +137,7 @@ struct DreamLoop {
     generalize_confidence_floor: f64,
     generalize_require_approval: bool,
     promote_dedup_sim: f64,
+    quality_sample: usize,
 }
 
 /// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
@@ -193,6 +194,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     let (promote_confidence_floor, generalize_confidence_floor, promote_dedup_sim) =
         cfg.dream.promote_floors();
     let generalize_require_approval = cfg.dream.generalize_require_approval;
+    // 质量分层审计配额（第十一位 pass；0 = 整级关——纯 LLM 成本闸门，
+    // entity_graph 缺省关同款）
+    let quality_sample = cfg.dream.quality_sample;
     // 0 已在函数首分流为 off；此钳制对非 0 值仅防御性保留（u64 无分数
     // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
@@ -252,6 +256,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                     promote_confidence_floor,
                     generalize_confidence_floor,
                     promote_dedup_sim,
+                    quality_sample,
                     // 判别小模型是否显式配置（additive；在场即六 pass
                     // 走 chat_small，缺省 fallback 主模型）
                     chat_small = chat_small_configured,
@@ -286,6 +291,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 generalize_confidence_floor,
                 generalize_require_approval,
                 promote_dedup_sim,
+                quality_sample,
             })
         },
         |st: &mut DreamLoop, _first: bool| sched::boxed(dream_tick(st.clone())),
@@ -324,6 +330,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         generalize_confidence_floor,
         generalize_require_approval,
         promote_dedup_sim,
+        quality_sample,
     } = st;
     // 轮首生成 run_id（小写 ULID）并 set run 上下文——
     // 整轮 encode→…→promote 经 Lingtai::append_event 门面写入的
@@ -691,6 +698,39 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                     }
                 }
             }
+            "quality" => {
+                // 质量分层审计（第十一位，spec 2026-12-08-quality-audit）：
+                // promote 收尾后同轮（纯读数不消费其他 pass 产物，尾位 =
+                // 对读数面延迟最小）；五层抽样三布尔评估 → dream.quality
+                // 聚合事件（有样本才落）。判别面走 chat_small；
+                // quality_sample=0 时 quality_pass 直接空转返回。
+                #[cfg(test)]
+                dispatch_lock::note_dispatched(pass);
+                if let (Some(_chat), Some(small)) = (chat_main.as_ref(), chat_small.as_ref()) {
+                    match lingtai_dream::quality_pass(
+                        Arc::clone(&lt),
+                        small,
+                        quality_sample,
+                        redact,
+                    )
+                    .await
+                    {
+                        Ok(rep) if rep.total_sampled() > 0 => tracing::info!(
+                            sampled = rep.total_sampled(),
+                            stale = rep.strata.iter().map(|(_, c)| c.stale).sum::<usize>(),
+                            misleading =
+                                rep.strata.iter().map(|(_, c)| c.misleading).sum::<usize>(),
+                            trivial = rep.strata.iter().map(|(_, c)| c.trivial).sum::<usize>(),
+                            "dream quality pass done"
+                        ),
+                        Ok(_) => {} // 无样本（或 quality_sample=0）：安静
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "dream quality pass failed; stateless — resample next tick"
+                        ),
+                    }
+                }
+            }
             // 分派面外名（dream 加/改 pass 未同步 serve 分派臂）
             // ——互锁哨：宁可 tick 任务死也不静默漂移（R-B7-F1 缺口
             // 本体：调度序漂移必须可见）
@@ -1012,6 +1052,7 @@ mod dispatch_lock_tests {
             generalize_confidence_floor: 0.0,
             generalize_require_approval: false,
             promote_dedup_sim: 0.0,
+            quality_sample: 0,
             auto_invalidate: false,
             audit_auto_confidence: None,
         };

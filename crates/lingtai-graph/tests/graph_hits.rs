@@ -1149,6 +1149,14 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
         lingtai_store::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
     }
+    async fn random_active_by_type(&self, mem_type: &str, n: u32) -> anyhow::Result<Vec<Memory>> {
+        lingtai_store::backend::StoreBackend::random_active_by_type(
+            self.inner.as_ref(),
+            mem_type,
+            n,
+        )
+        .await
+    }
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         lingtai_store::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit)
             .await

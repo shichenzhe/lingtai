@@ -747,6 +747,26 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 随机抽取 `n` 条指定 type 的 active 记忆（`random_active_episodic`
+    /// 的分层泛化——质量分层审计四层抽样入口；无水位独立抽样）。
+    pub(crate) fn random_active_by_type(
+        &self,
+        mem_type: &str,
+        n: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = ?1 AND status = ?2
+             ORDER BY RANDOM() LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![mem_type, MemoryStatus::Active.as_str(), n],
+            row_to_memory,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 list_memories 同确定性排序）。升级级
     /// （dream upgrade）的扫描窗口：无水位、每轮取最近窗口。

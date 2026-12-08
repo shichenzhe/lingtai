@@ -760,6 +760,27 @@ impl PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
+    /// 随机抽取 `n` 条指定 type 的 active 记忆（`random_active_episodic`
+    /// 的分层泛化——质量分层审计四层抽样入口；无水位独立抽样）。
+    pub(crate) async fn random_active_by_type(
+        &self,
+        mem_type: &str,
+        n: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLS} FROM memories
+             WHERE type = $1 AND status = $2
+             ORDER BY RANDOM() LIMIT $3"
+        ))
+        .bind(mem_type)
+        .bind(MemoryStatus::Active.as_str())
+        .bind(n as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("random active by type")?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 SQLite 版同口径）。升级级扫描窗口。
     pub(crate) async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {

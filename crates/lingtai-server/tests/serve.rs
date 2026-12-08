@@ -3347,10 +3347,11 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
     );
 }
 /// （M21 冻结面）`dream.link` 事件进事件流但不进 stats 聚合：/api/stats
-/// 的 dream 段恒五键（encode/audit/upgrade/merge/decay）——link 报告经
+/// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——quality
+/// 为 2026-12-08 分层质量审计 additive 键）——link 报告经
 /// events_tail/事件查询面可见，stats 面零触碰（R-M21-4 冻结铁则）。
 #[tokio::test]
-async fn stats_dream_section_stays_five_keys_with_link_events() {
+async fn stats_dream_section_stays_six_keys_with_link_events() {
     let dir = DataDir::new();
     let (lt, app) = state_with_embedder(dir.path(), None);
 
@@ -3385,11 +3386,11 @@ async fn stats_dream_section_stays_five_keys_with_link_events() {
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json_body(resp).await;
     let dream = v["dream"].as_object().unwrap();
-    assert_eq!(dream.len(), 5, "dream 段恒五键（M21 link 不进 stats 聚合）");
+    assert_eq!(dream.len(), 6, "dream 段恒六键（M21 link 不进 stats 聚合）");
     assert!(
-        dream
-            .keys()
-            .all(|k| ["encode", "audit", "upgrade", "merge", "decay"].contains(&k.as_str())),
+        dream.keys().all(
+            |k| ["encode", "audit", "upgrade", "merge", "decay", "quality"].contains(&k.as_str())
+        ),
         "键集冻结：{dream:?}"
     );
     assert!(dream.get("link").is_none(), "link 键不得出现");

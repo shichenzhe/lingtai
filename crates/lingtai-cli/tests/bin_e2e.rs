@@ -704,8 +704,8 @@ async fn cluster_roles_two_process_e2e() {
     dream_keys.sort_unstable();
     assert_eq!(
         dream_keys,
-        vec!["audit", "decay", "encode", "merge", "upgrade"],
-        "dream 段恒五键（accept-m7 冻结口径）：{stats}"
+        vec!["audit", "decay", "encode", "merge", "quality", "upgrade"],
+        "dream 段恒六键（accept-m7 冻结口径 + 2026-12-08 quality additive 键）：{stats}"
     );
 
     // 清理：api 进程 + 连接池 + 临时库（DROP FORCE 掐断残余连接；临时目录

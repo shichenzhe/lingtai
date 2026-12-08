@@ -449,13 +449,13 @@ async fn rest_stats_prospective_segment_and_dream_five_keys() {
 
     let (s, v) = req(&app, "GET", "/api/stats", None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    // dream 五键冻结（accept-m7）：恰五键、键集不变
+    // dream 六键冻结（accept-m7 五键 + 2026-12-08 quality additive 键）
     let dream = v["dream"].as_object().unwrap();
-    assert_eq!(dream.len(), 5, "dream 段恒五键：{dream:?}");
+    assert_eq!(dream.len(), 6, "dream 段恒六键：{dream:?}");
     assert!(
-        dream
-            .keys()
-            .all(|k| ["encode", "audit", "upgrade", "merge", "decay"].contains(&k.as_str())),
+        dream.keys().all(
+            |k| ["encode", "audit", "upgrade", "merge", "decay", "quality"].contains(&k.as_str())
+        ),
         "键集冻结：{dream:?}"
     );
     // prospective 两键段：pending=2（挂账未触发，无状态门）+ fired_24h=1
