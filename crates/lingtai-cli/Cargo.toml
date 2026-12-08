@@ -27,6 +27,8 @@ chrono.workspace = true
 notify.workspace = true
 notify-debouncer-full.workspace = true
 lingtai-server.workspace = true
+# 裁决回放臂（eval --adjudicate-replay）消费 cross_check 判定面导出
+lingtai-dream.workspace = true
 lingtai-mcp.workspace = true
 lingtai-llm.workspace = true
 lingtai-ingest.workspace = true

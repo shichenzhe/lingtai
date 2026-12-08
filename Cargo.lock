@@ -2188,6 +2188,7 @@ dependencies = [
  "clap",
  "csv",
  "dirs",
+ "lingtai-dream",
  "lingtai-ingest",
  "lingtai-llm",
  "lingtai-mcp",
