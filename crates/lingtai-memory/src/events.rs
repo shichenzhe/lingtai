@@ -31,12 +31,20 @@ pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
 /// 检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
 pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
+/// 检索曝光事件 kind（spec 2026-12-08-exposure-signals：用户面检索
+/// 每次一条，带 rank 的曝光分母——去偏/FSRS 的燃料）：payload 带
+/// query 与 hits [{memory_id, rank}]（截 20 + overflow）。
+pub const EVENT_MEMORY_EXPOSED: &str = "memory.exposed";
 /// 矛盾记录落表（conflicts 行追加）时照落的事件 kind：payload 带
 /// conflict_id/left/right/kind（right 单侧形态显式 null）。
 pub const EVENT_CONFLICT_OPENED: &str = "conflicts.opened";
 /// 矛盾裁决终态事件 kind（门面 `Lingtai::resolve_conflict` 单点落）：
 /// payload 带 conflict_id/action/keep/actor；失败仅 warn 不炸响应。
 pub const EVENT_CONFLICT_RESOLVED: &str = "conflicts.resolved";
+/// dream 产出遥测门告警事件 kind（monitor 调度器单点落）：payload 带
+/// rule（encode_zero_yield / encode_llm_error_ewma）与触发读数；
+/// actor = "monitor"。
+pub const EVENT_MONITOR_ALERT: &str = "monitor.alert";
 
 /// 联动失效的系统身份：沿 human:/dream/sync: 惯例的 actor 常量——
 /// 重捕获是 capture 子系统的机器行为，非人工编辑。

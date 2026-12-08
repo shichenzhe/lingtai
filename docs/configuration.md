@@ -40,6 +40,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[webhook]` | event-delivery pacing and guardrails | scheduler always runs on defaults |
 | `[transcripts]` | raw-transcript retention | **on by default, 30 days** |
 | `[prospective]` | prospective-memory due-trigger scan | **on by default, 60s** |
+| `[monitor]` | dream output telemetry gate (SPC narrowed form) | **on by default, 600s** |
 | `[search]` / `[search.type_weights]` | retrieval ranking parameters | tuned defaults, no LLM required |
 | `[mcp]` | MCP skills supply face (SEP-2640) | on (`skills_supply = true`) |
 | `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, watch/pull | built-in defaults |
@@ -318,6 +319,7 @@ These shape hybrid ranking (and the transcript retrieval channel's own mechanics
 
 | Section.key | Default | Description |
 |---|---|---|
+| `search.exposure_log` | true | search-exposure ledger (spec 2026-12-08-exposure-signals): every user-facing search (REST `/api/search`, MCP `memory_search`) appends one `memory.exposed` event `{query, hits: [{memory_id, rank}] top-20 + overflow, total}` — the rank-carrying exposure denominator for debiasing/FSRS; **false = no-op** (the ops escape hatch for events-table growth) |
 | `search.recency_weight` | 0.1 | w_r — recency boost in the fused score (`1 + w_r·exp(-days_ago/τ) + w_c·confidence`); recency signal = `last_accessed_at` (refreshed asynchronously on hits and on single get). 0/absent effect = factor off; negatives clamp to 0 |
 | `search.confidence_weight` | 0.0 | w_c — measured to be a harmful factor (left at 0; nonzero combinations depress lexical R@5/MRR) |
 | `search.recency_tau_days` | 30 | τ — recency time constant in days (effective only when w_r>0 and τ>0) |
@@ -411,6 +413,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 | `[webhook]` absent | scheduler still runs on defaults (subscriptions are table-side) |
 | `[transcripts]` absent | **defaults apply — retention is ON (30 days)**; `retention_days = 0` is the explicit off |
 | `[prospective]` absent | **defaults apply — the due-trigger scan is ON (60s)**; `scan_secs = 0` is the explicit off |
+| `[monitor]` absent | **defaults apply — the telemetry gate is ON (600s)**; `enabled = false` / `scan_secs = 0` is the explicit off |
 | `[mcp]` absent | skills supply face **on** (default true — the SEP-2640 capabilities are advertised); `skills_supply = false` is the explicit off |
 
 **Deliberately absent keys** (design notes, not oversights): there is **no global token-TTL default** — expiry is per login (`expires_in_secs` / `--ttl-secs`) so long-lived credentials like the watch daemon's stay permanent unless explicitly issued otherwise; vision preprocessing constants (1568/q85) and the imgcache directories are fixed, not configurable.
@@ -420,3 +423,18 @@ Not config-file keys — the output language of the two human faces is a runtime
 ---
 
 The **team deployment template is `config.server.example.toml`** (PG trio prerequisites: the server has pgvector installed + pg_search in the default schema (≥ 0.25 + `shared_preload_libraries`; the three deployment forms are in [docs/deployment.md](deployment.md) / README) — missing → startup error; the deployment machine's PATH has pg_dump — missing → warn).
+
+---
+
+## 17. Dream output telemetry gate ([monitor])
+
+The four quality gates prove assembly, not yield — the M106 lesson (an encode prompt change produced zero memories while every gate stayed green; the full account is in the 30-day retrospective). This gate is pure consumption of the events table: an independent tick scans recent `dream.encode` events and evaluates two fixed-threshold rules; a breach appends a `monitor.alert` event (actor `monitor`) plus one warn log line. **SPC narrowed form** — a single EWMA with fixed thresholds, no auto-tuning (the AIOps retreat lesson: anomaly detection on non-stationary traffic fatigues alerts). Silent in steady state (zero events, zero logs, the due/retention doctrine); webhook subscribers (empty kinds or `monitor.*`) receive alerts with zero fan-out change.
+
+| Section.key | Default | Description |
+|---|---|---|
+| `monitor.enabled` | true | master switch (`false` = the loop is not spawned) |
+| `monitor.scan_secs` | 600 | evaluation interval (clamped ≥60 — telemetry is minute-level, encode events are hour-level); **0 = explicit off** |
+| `monitor.zero_rounds` | 2 | Rule A: per-owner consecutive zero-yield rounds — `transcripts_scanned>0 && memories_created==0 && skipped_dup<transcripts_scanned` (the all-dup re-capture round is benign and excluded; the M106 signature allows `llm_error = 0`, so no error count is required) |
+| `monitor.ewma_alpha` | 0.3 | Rule B: EWMA smoothing coefficient over the most recent 20 encode events, folded oldest→newest ((0,1]; NaN/out-of-range rejected at startup via `validate_monitor_floats`) |
+| `monitor.error_ratio_max` | 0.8 | Rule B: alert ceiling for the EWMA of `skipped_llm_error / transcripts_scanned` ([0,1]; minimum sample 3 rounds) |
+| `monitor.cooldown_hours` | 24 | per-(rule, owner) alert cooldown (in-process map; a restart may repeat one alert — accepted and documented) |

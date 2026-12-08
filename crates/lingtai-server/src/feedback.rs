@@ -40,6 +40,13 @@ struct FeedbackRequest {
     signal: String,
     #[serde(default)]
     query: Option<String>,
+    /// 去偏溯源加性键（spec 2026-12-08-exposure-signals）：该命中在
+    /// 检索结果的 1 起序位（≥1；缺省 = 未给）。
+    #[serde(default)]
+    rank: Option<u32>,
+    /// 信号来源 "manual"|"agent"|"hook"（缺省 manual；枚举校验在门面）。
+    #[serde(default)]
+    source: Option<String>,
 }
 
 /// 采集 body 解析（沿 api/handoffs.rs `handoff_body_json` 先例——不走 Json 提取器）：
@@ -88,7 +95,14 @@ async fn post_feedback(
     }
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
     match lt
-        .feedback(&req.memory_id, &req.signal, req.query.as_deref(), &actor)
+        .feedback(
+            &req.memory_id,
+            &req.signal,
+            req.query.as_deref(),
+            req.rank,
+            req.source.as_deref(),
+            &actor,
+        )
         .await
     {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"recorded": true}))).into_response(),

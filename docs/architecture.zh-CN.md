@@ -1207,6 +1207,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 - 检索质量闭环落在 events 流上——采集面 = `POST /api/feedback` / MCP `memory_feedback`，**additive** 落 `memory.feedback` 事件行（payload `{memory_id, signal: adopted|rejected, query?}`——零迁移，`/api/stats` 五键冻结不动）。
 - 下钻面 = `GET /api/feedback/summary`（per-memory 净负优先聚合）。
 - 消费侧刻意递延二期：decay/merge 暂不读反馈权重——采集零数据时联动无意义（先攒数）；二期草图是在 `last_accessed_at`/`confidence` 旁加 `feedback_net = adopted − rejected` 衰减因子输入。
+- **曝光底账 + 溯源键（spec 2026-12-08-exposure-signals）**：每次用户面检索（REST `/api/search`、MCP `memory_search`；dream 的 knn 路径不动）落一条 `memory.exposed` 事件 `{query, hits: [{memory_id, rank}] 前 20 + overflow, total}`——位置去偏所需的带 rank 曝光**分母**（`last_accessed_at` 只有量没有位置）。反馈事件 additive 加 `rank`/`source`（"manual"|"agent"|"hook"）两键——分子溯源，为后续按源分权预留。自动化边界是刻意裁决（引用忠实性）：自动面只记曝光，采纳恒走显式。`[search] exposure_log = false` 是运维逃生舱。
 
 ### 8.2 矛盾裁决与提案流
 
@@ -1300,6 +1301,8 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - `lingtai_webhook_deliveries_total`（`result`）——投递去向 `ok`/`retry`/`skip`/`disable`。
 
 `/api/stats` 的结构化（无维度）总账来自 `LlmMeter`——进程内 AtomicU64 账本，唯一写点 `complete_with_usage`；宏面（带维度，`/metrics`）与快照面（无维度，`llm_usage` 段带 `approximate`/`reset` 声明）互补，都不落 events/DB。
+
+**dream 产出遥测门（`[monitor]`）**：独立调度器纯消费 events 表（非 metric 族）：每 tick 对最近的 `dream.encode` 事件按两固定阈值规则评估——per-owner 零产出 streak（`scanned>0 && created==0 && dup<scanned`；M106 签名 = LLM「成功」返回空产出）与全局 llm 错误率 EWMA（窗 20、最小样本 3）——越限落 `monitor.alert` 事件（actor `monitor`），同 (rule, owner) 冷却 24h；稳态安静；webhook 订阅方（空 kinds 或 `monitor.*`）经既有 kind 匹配即收到。刻意不进 `/metrics` 族也不进 stats 段：告警是审计事实（events 表可回放），不是计数器。键与缺省见 [configuration.zh-CN.md](configuration.zh-CN.md) §17。
 
 ## 10. 已知边界与远期路线
 

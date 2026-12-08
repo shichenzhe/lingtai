@@ -41,6 +41,11 @@ pub struct Lingtai {
     /// （REST `/api/capture` 与 MCP `session_capture` 直连）同经
     /// [`Lingtai::capture_transcript`] 消费——false = Rewrite 只判定不联动。
     invalidate_on_rewrite: std::sync::atomic::AtomicBool,
+    /// 检索曝光记档开关（spec 2026-12-08-exposure-signals），缺省
+    /// **true**（serve `[search] exposure_log` 注入；false = 用户面检索
+    /// 不落 `memory.exposed`——events 增速的运维逃生舱）。REST `/api/search`
+    /// 与 MCP `memory_search` 两采集点经 [`Self::record_exposure`] 单点消费。
+    exposure_log: std::sync::atomic::AtomicBool,
     /// 图谱域服务（查询后端/边镜像/实体图谱参数三槽 + 消费面方法族
     /// ——领域实现在 lingtai-graph；门面方法一行委托，setter 转发服务
     /// RwLock 槽）。
@@ -186,6 +191,7 @@ impl Lingtai {
             search,
             data_dir: data_dir.to_path_buf(),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
+            exposure_log: std::sync::atomic::AtomicBool::new(true),
             // 图谱域服务缺省装配（RelationalGraph 挂本 store / 边镜像
             // None / 实体图谱查询面关——三槽缺省态见 GraphService::new）
             graph: GraphService::new(store.clone()),
@@ -297,11 +303,38 @@ impl Lingtai {
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
         actor: &str,
     ) -> Result<()> {
         self.mem_svc()
-            .feedback(memory_id, signal, query, actor)
+            .feedback(memory_id, signal, query, rank, source, actor)
             .await
+    }
+
+    /// 用户面检索曝光落库（spec 2026-12-08-exposure-signals）：每次
+    /// 检索一条 `memory.exposed`（带 rank 分母）。开关自查——
+    /// `exposure_log = false` 即 no-op（采集点无须条件包裹）。
+    pub async fn record_exposure(&self, query: &str, hit_ids: &[String], actor: &str) {
+        if !self.exposure_log.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let Err(e) = self.mem_svc().record_exposure(query, hit_ids, actor).await {
+            // 曝光是统计信号非底账：失败 warn 不炸检索主路（与
+            // encode 容错口径同族——分母可容忍单点缺失，检索不可因
+            // 记档失败而失败）
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "exposure record failed; search continues"
+            );
+        }
+    }
+
+    /// 曝光记档开关注入（serve 启动按 `[search] exposure_log` 注入；
+    /// 缺省 true——set_invalidate_on_rewrite 同款先例）。
+    pub fn set_exposure_log(&self, on: bool) {
+        self.exposure_log
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 设置 dream run 上下文（scheduler 轮首）：此后经 [`Self::append_event`]

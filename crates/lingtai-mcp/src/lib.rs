@@ -508,11 +508,14 @@ pub trait MemoryBackend: Send + Sync {
     /// deprecate 提案：reason 兼提案 body；批准后目标置 conflict。
     async fn propose_deprecate(&self, target_id: &str, reason: &str) -> anyhow::Result<MemoryDto>;
     /// 检索反馈信号：events additive 落库（agent 高频反馈源）。
+    /// rank/source 为去偏溯源加性键（spec 2026-12-08-exposure-signals）。
     async fn feedback(
         &self,
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
     ) -> anyhow::Result<()>;
     /// 身份感知 edit 提案：`operator = Some(会话用户名)`
     /// = 非超管会话身份（owner 自查门按会话身份判——本人库可用，
@@ -543,6 +546,8 @@ pub trait MemoryBackend: Send + Sync {
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
         operator: Option<&str>,
     ) -> anyhow::Result<()>;
     /// （O-4 裁定）事件游标增量读：`after`（事件 ULID）之后的
@@ -955,13 +960,19 @@ struct MemoryDeprecateParams {
     reason: String,
 }
 
-/// memory_feedback 入参：signal 二元枚举。
+/// memory_feedback 入参：signal 二元枚举；rank/source 为去偏溯源
+/// 加性键（spec 2026-12-08-exposure-signals：rank = 该命中在检索结果的
+/// 1 起序位；source = manual/agent/hook，agent 报反馈即为 "agent"）。
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct MemoryFeedbackParams {
     memory_id: String,
     signal: String,
     #[serde(default)]
     query: Option<String>,
+    #[serde(default)]
+    rank: Option<u32>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 /// reminder_ack 入参（spec §六）：`{id: string}`——记忆 id
@@ -1319,7 +1330,14 @@ impl MemServer {
             .filter(|m| !m.is_super)
             .map(|m| m.user.as_str());
         self.backend
-            .feedback_as(&p.memory_id, &p.signal, p.query.as_deref(), operator)
+            .feedback_as(
+                &p.memory_id,
+                &p.signal,
+                p.query.as_deref(),
+                p.rank,
+                p.source.as_deref().or(Some("agent")),
+                operator,
+            )
             .await
             .map(|()| "ok".to_string())
             .map_err(err_data)

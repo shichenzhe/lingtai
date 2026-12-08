@@ -158,7 +158,9 @@
 | `/api/feedback` | POST | 目标记忆 scope 的 reader | 采集一条检索质量信号 |
 | `/api/feedback/summary` | GET | 已认证（行级可见性） | 聚合下钻 |
 
-`POST /api/feedback` body `{memory_id, signal, query?}`：
+检索曝光底账（spec 2026-12-08-exposure-signals）：每次用户面检索（REST `/api/search` 与 MCP `memory_search`）落一条 `memory.exposed` 事件——`{query, hits: [{memory_id, rank}]（前 20 + overflow）, total}`——带 rank 的曝光分母（去偏/FSRS 燃料）。`[search] exposure_log = false` 关闭。
+
+`POST /api/feedback` body `{memory_id, signal, query?, rank?, source?}`（`rank` = 该命中在检索结果的 1 起序位，≥1；`source` = "manual"|"agent"|"hook"，缺省 manual——去偏溯源键）：
 
 - `signal` 二元枚举 `"adopted" | "rejected"`（他值/缺键/坏 JSON 一律 400）；
 - 门 = **目标记忆 scope 的 reader**——反馈是信号而不是内容写入，若不做 scope 校验，任何人都能借此探测 memory_id 的存在性；

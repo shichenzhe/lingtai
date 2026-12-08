@@ -835,10 +835,18 @@ impl MemoryBackend for RestBackend {
     }
 
     /// 反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
-    /// "signal", "query"}` 三键（Option→null 键在场——serve 端同 schema）。
-    /// 非 2xx 处置同 add（Err 消息携带上游状态码与响应体）；200 体不
-    /// 消费（中继只看状态码）。
-    async fn feedback(&self, memory_id: &str, signal: &str, query: Option<&str>) -> Result<()> {
+    /// "signal", "query", "rank", "source"}` 五键（Option→null 键在场
+    /// ——serve 端同 schema；rank/source 为去偏溯源加性键，spec
+    /// 2026-12-08-exposure-signals）。非 2xx 处置同 add（Err 消息携带
+    /// 上游状态码与响应体）；200 体不消费（中继只看状态码）。
+    async fn feedback(
+        &self,
+        memory_id: &str,
+        signal: &str,
+        query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
+    ) -> Result<()> {
         let url = self
             .base
             .join("/api/feedback")
@@ -846,7 +854,13 @@ impl MemoryBackend for RestBackend {
         let resp = self
             .http()
             .post(url)
-            .json(&serde_json::json!({ "memory_id": memory_id, "signal": signal, "query": query }))
+            .json(&serde_json::json!({
+                "memory_id": memory_id,
+                "signal": signal,
+                "query": query,
+                "rank": rank,
+                "source": source,
+            }))
             .send()
             .await
             .context("POST /api/feedback")?;
@@ -866,9 +880,11 @@ impl MemoryBackend for RestBackend {
         memory_id: &str,
         signal: &str,
         query: Option<&str>,
+        rank: Option<u32>,
+        source: Option<&str>,
         _operator: Option<&str>,
     ) -> Result<()> {
-        self.feedback(memory_id, signal, query).await
+        self.feedback(memory_id, signal, query, rank, source).await
     }
 
     /// ack 中继：POST `/api/memories/{id}/ack`（无请求体——

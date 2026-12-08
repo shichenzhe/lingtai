@@ -40,6 +40,7 @@
 | `[webhook]` | 事件外发节奏与护栏 | 调度器恒起、走缺省 |
 | `[transcripts]` | 原始会话保留 | **缺省启用，30 天** |
 | `[prospective]` | 到期触发记忆扫描 | **缺省启用，60 秒** |
+| `[monitor]` | dream 产出遥测门（SPC 收窄版） | **缺省启用，600 秒** |
 | `[search]` / `[search.type_weights]` | 检索排序参数 | 校准缺省，无须 LLM |
 | `[mcp]` | MCP skills 供给面（SEP-2640） | 开（`skills_supply = true`） |
 | `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关、watch/pull | 内置默认 |
@@ -320,6 +321,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
+| `search.exposure_log` | true | 检索曝光底账（spec 2026-12-08-exposure-signals）：每次用户面检索（REST `/api/search`、MCP `memory_search`）落一条 `memory.exposed` 事件 `{query, hits: [{memory_id, rank}] 前 20 + overflow, total}`——去偏/FSRS 所需的带 rank 曝光分母；**false = no-op**（events 表增速的运维逃生舱） |
 | `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = `last_accessed_at`（命中异步回写 + get 单条刷新同源）。0 = 该因子关；负值钳 0 |
 | `search.confidence_weight` | 0.0 | w_c——实测有害因子（保持 0；非零组合压低词法 R@5/MRR） |
 | `search.recency_tau_days` | 30 | τ——recency 时间常数天（w_r>0 且 τ>0 才生效） |
@@ -413,6 +415,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `[webhook]` 段缺席 | 调度器仍按缺省跑（订阅在表侧） |
 | `[transcripts]` 段缺席 | **缺省生效——保留开（30 天）**；`retention_days = 0` 才是显式关闭 |
 | `[prospective]` 段缺席 | **缺省生效——到期扫描开（60 秒）**；`scan_secs = 0` 才是显式关闭 |
+| `[monitor]` 段缺席 | **缺省生效——遥测门开（600 秒）**；`enabled = false` / `scan_secs = 0` 才是显式关闭 |
 | `[mcp]` 段缺席 | skills 供给面**开**（缺省 true——SEP-2640 capability 照广告）；`skills_supply = false` 才是显式关闭 |
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），watch 守护进程这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
@@ -422,3 +425,18 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 ---
 
 **团队部署模板是 `config.server.example.toml`**。PG 部署的三个前提：服务端安装 pgvector；缺省模式下安装 pg_search（≥ 0.25 + `shared_preload_libraries` 预加载；三种部署形态见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) / README）——缺失则启动报错；部署机 PATH 里有 pg_dump——缺失则 warn。
+
+---
+
+## 17. dream 产出遥测门（[monitor]）
+
+四段门禁证明组装正确，不证产出有效——M106 教训（encode prompt 改动产出归零而四门全绿；全账见 30 天复盘档）。本门是纯消费 events 表：独立 tick 扫描最近的 `dream.encode` 事件并按两固定阈值规则评估，越限落 `monitor.alert` 告警事件（actor `monitor`）+ 一行 warn 日志。**SPC 收窄版**——单 EWMA + 固定阈值、无自动调参（AIOps 退潮教训：非平稳流量上的异常检测 = 告警疲劳）。稳态安静（零事件零日志，due/retention 同口径）；webhook 订阅方（空 kinds 或 `monitor.*`）零扇出面改动即收到告警。
+
+| Section.key | 缺省 | 说明 |
+|---|---|---|
+| `monitor.enabled` | true | 总开关（false = 不 spawn 遥测循环） |
+| `monitor.scan_secs` | 600 | 评估间隔（钳 ≥60——遥测是分钟级需求，encode 事件本身小时级产出）；**0 = 显式关闭** |
+| `monitor.zero_rounds` | 2 | Rule A：per-owner 连续零产出轮阈值——`transcripts_scanned>0 && memories_created==0 && skipped_dup<transcripts_scanned`（全 dup 重复捕获轮为良性排除；M106 签名允许 `llm_error = 0`，故不要求错误计数） |
+| `monitor.ewma_alpha` | 0.3 | Rule B：最近 20 条 encode 事件按 oldest→newest 折叠的 EWMA 平滑系数（(0,1]；NaN/越界经 `validate_monitor_floats` 启动拒） |
+| `monitor.error_ratio_max` | 0.8 | Rule B：`skipped_llm_error / transcripts_scanned` 的 EWMA 告警上限（[0,1]；最小样本 3 轮） |
+| `monitor.cooldown_hours` | 24 | 同 (rule, owner) 告警冷却（进程内存；重启可能重复一条——记档接受） |

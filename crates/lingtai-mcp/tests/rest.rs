@@ -1835,7 +1835,7 @@ async fn rest_backend_feedback_forwards_endpoint() {
     Mock::given(method("POST"))
         .and(path("/api/feedback"))
         .and(body_json(serde_json::json!({
-            "memory_id": "01TARGETX", "signal": "adopted", "query": null
+            "memory_id": "01TARGETX", "signal": "adopted", "query": null, "rank": null, "source": null
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "recorded": true
@@ -1847,7 +1847,7 @@ async fn rest_backend_feedback_forwards_endpoint() {
     Mock::given(method("POST"))
         .and(path("/api/feedback"))
         .and(body_json(serde_json::json!({
-            "memory_id": "01NOPE", "signal": "adopted", "query": null
+            "memory_id": "01NOPE", "signal": "adopted", "query": null, "rank": null, "source": null
         })))
         .respond_with(
             ResponseTemplate::new(404)
@@ -1864,10 +1864,15 @@ async fn rest_backend_feedback_forwards_endpoint() {
         timeout: None,
     };
     // 成功中继：缺省 query → null 键在场（精确体匹配已锁）
-    b.feedback("01TARGETX", "adopted", None).await.unwrap();
+    b.feedback("01TARGETX", "adopted", None, None, None)
+        .await
+        .unwrap();
 
     // 404 → Err 携带上游状态码
-    let err = b.feedback("01NOPE", "adopted", None).await.unwrap_err();
+    let err = b
+        .feedback("01NOPE", "adopted", None, None, None)
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("404"),
         "错误应携带上游状态码: {err}"

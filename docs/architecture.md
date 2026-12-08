@@ -1286,6 +1286,7 @@ The events table is append-only: dream passes, review actions, ACL changes, gate
 - Retrieval quality closes its loop on the events stream — collection is `POST /api/feedback` / MCP `memory_feedback`, landing **additively** as `memory.feedback` event rows (payload `{memory_id, signal: adopted|rejected, query?}` — zero migrations, the `/api/stats` five-key freeze untouched).
 - The drill-down is `GET /api/feedback/summary` (per-memory net-negative-first aggregation).
 - The consumption side is deliberately deferred to phase two: decay/merge do not read feedback weights yet — with zero collected signal stock, wiring decay to feedback is meaningless (accumulate first); the phase-two sketch is a `feedback_net = adopted − rejected` decay-factor input alongside `last_accessed_at`/`confidence`.
+- **Exposure ledger + provenance keys (spec 2026-12-08-exposure-signals)**: every user-facing search (REST `/api/search`, MCP `memory_search`; dream's knn paths untouched) appends one `memory.exposed` event `{query, hits: [{memory_id, rank}] top-20 + overflow, total}` — the rank-carrying exposure **denominator** that position-bias debiasing needs (`last_accessed_at` carries volume but no position). Feedback events gained additive `rank`/`source` ("manual"|"agent"|"hook") keys — the **numerator** provenance for later per-source weighting. The automation boundary is deliberate (the citation-faithfulness ruling): the automatic face records exposure only; adoption stays explicit. `[search] exposure_log = false` is the ops escape hatch.
 
 ### 8.2 Conflict Adjudication and the Proposal Flow
 
@@ -1379,6 +1380,8 @@ Metric families (all process-lifetime counters/histograms; scrape-side `rate()` 
 - `lingtai_webhook_deliveries_total` (`result`) — delivery outcomes `ok`/`retry`/`skip`/`disable`.
 
 The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an in-process AtomicU64 ledger whose sole write point is `complete_with_usage` — the macro face (dimensioned, `/metrics`) and the snapshot face (dimensionless, `llm_usage` with `approximate`/`reset` declarations) complement each other; neither lands in events/DB.
+
+**Dream output telemetry gate (`[monitor]`)**: an independent scheduler consuming the events table (not a metric family): each tick evaluates recent `dream.encode` events against two fixed-threshold rules — the per-owner zero-yield streak (`scanned>0 && created==0 && dup<scanned`; the M106 signature where the LLM "succeeds" with empty output) and a global EWMA of the llm-error ratio (window 20, min sample 3) — appending `monitor.alert` events (actor `monitor`) with a 24h per-(rule, owner) cooldown; silent in steady state; webhook subscribers receive alerts through the existing kind matching (empty kinds or `monitor.*`). Deliberately not a `/metrics` family nor a stats segment: an alert is an audit fact (events-table replay), not a counter. Keys and defaults in [configuration.md](configuration.md) §17.
 
 ## 10. Known Boundaries and Long-Term Roadmap
 

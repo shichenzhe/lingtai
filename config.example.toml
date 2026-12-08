@@ -316,6 +316,11 @@ l0_lines = 15               # 产出行数上限（system prompt 约束 + 服务
                             # 钳制）
 
 [search]
+exposure_log = true           # 检索曝光记档（spec 2026-12-08-exposure-signals）：
+                             # 用户面检索（REST /api/search 与 MCP
+                             # memory_search）每次落一条 memory.exposed 事件
+                             #（带 rank 的曝光分母——去偏/FSRS 燃料）；false =
+                             # no-op（events 增速的运维逃生舱）
 recency_weight = 0.1        # recency 加权强度 w_r：融合分（及纯 BM25 降级
                             # 路径分）乘 1 + w_r·exp(-days_ago/τ) + w_c·
                             # confidence 后重排（只改相对序，不改召回集）；
@@ -442,3 +447,15 @@ scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：tr
                             # 的 active 记忆行周期 fire memory.due 事件
                             #（webhook/listen/REST events 消费）；缺省 60 开
                             #（无到期行零事件零日志）；0 = 显式关闭
+
+[monitor]
+enabled = true              # dream 产出遥测门（SPC 收窄版）：纯消费 events 表
+                            # dream.encode 事件，两固定阈值规则越限 →
+                            # monitor.alert 告警事件 + warn 日志（webhook 订阅
+                            # 空 kinds 或 monitor.* 自动收到）；稳态零事件零日志
+scan_secs = 600             # 评估间隔（秒；钳 ≥60）；0 = 显式关闭
+zero_rounds = 2             # Rule A：per-owner 连续零产出轮阈值（有输入、零
+                            # 产出、非全 dup 跳过——M106 形态签名）
+ewma_alpha = 0.3            # Rule B：EWMA 平滑系数（(0,1]；NaN/越界启动拒）
+error_ratio_max = 0.8       # Rule B：llm 错误率 EWMA 告警上限（[0,1]）
+cooldown_hours = 24         # 同 (rule, owner) 告警冷却（进程内存，重启重置）

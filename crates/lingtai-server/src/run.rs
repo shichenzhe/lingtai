@@ -16,13 +16,14 @@ use crate::backfill_sched;
 use crate::backup;
 use crate::config::{
     ServeConfig, apply_role_env_override, role_name, validate_dream_promote_floats,
-    validate_search_road_weights,
+    validate_monitor_floats, validate_search_road_weights,
 };
 use crate::dream_sched;
 use crate::due_sched;
 use crate::governance;
 use crate::ingest_sched;
 use crate::ldap;
+use crate::monitor_sched;
 use crate::oauth;
 use crate::rate_limit;
 use crate::retention_sched;
@@ -403,6 +404,10 @@ fn wire(
     // 两面（REST /api/capture 与 MCP session_capture 直连）同经
     // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
     lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
+    // 检索曝光记档开关注入（spec 2026-12-08-exposure-signals）：两
+    // 采集点（REST /api/search 与 MCP memory_search）经门面单点消费；
+    // 缺省 true（零注入即缺省开）
+    lt.set_exposure_log(cfg.search.exposure_log);
     if !cfg.dream.invalidate_on_rewrite {
         tracing::info!(
             "M14 rewrite soft-invalidation disabled ([dream] invalidate_on_rewrite = false): \
@@ -414,6 +419,9 @@ fn wire(
     //（配置错误不得静默）；越界由消费点钳 [0,1]（dream_sched 启动捕获经
     // [`DreamCfg::promote_floors`]）
     validate_dream_promote_floats(&cfg)?;
+    // [monitor] 两浮点键（ewma_alpha / error_ratio_max）同形态启动校验
+    //（spec 2026-12-07-monitor-sched；NaN/越界不得静默进遥测门）
+    validate_monitor_floats(&cfg)?;
     if weights.all_disabled() {
         tracing::warn!("[search] 加权全 0：recency/confidence 因子关闭（原始 RRF/BM25 序）");
     } else {
@@ -576,6 +584,10 @@ async fn serve_loop(
         // prospective 到期触发扫描调度器同块（scan_secs=0 在
         // spawn 内自短路；缺省 60 开——无到期行零事件零日志）
         due_sched::spawn_due_scheduler(state.clone(), &cfg.prospective);
+        // dream 产出遥测门同块（spec 2026-12-07-monitor-sched：纯消费
+        // events 表 encode 事件，零产出签名 + llm 错误率 EWMA →
+        // monitor.alert；enabled=false/scan_secs=0 在 spawn 内自短路）
+        monitor_sched::spawn_monitor_scheduler(state.clone(), &cfg.monitor);
         // 嵌入回填调度器同块（backfill_secs=0 在 spawn 内自短路；
         // 缺省 300 开——embedder 未配置空转、无缺行零嵌入调用）
         backfill_sched::spawn_backfill_scheduler(state.clone(), cfg.search.backfill_secs);

@@ -1,4 +1,4 @@
-//! 调度器共享 tick 循环骨架（spec §6.1 Template Method）：五件
+//! 调度器共享 tick 循环骨架（spec §6.1 Template Method）：全部
 //! spawn_* 的「ticker + MissedTickBehavior::Skip + loop + 错误日志」
 //! 形态单点收编；各调度器差异面（轮状态/一次性开场/首轮标志/错误
 //! 文案）全经参数承载，语义逐件保形。

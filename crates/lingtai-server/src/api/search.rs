@@ -349,6 +349,13 @@ pub(super) async fn search(
     // 确定序；跨写入抖动为业界翻页通例）；truncate 对零 offset 幂等
     hits = hits.into_iter().skip(offset).collect();
     hits.truncate(limit);
+    // 曝光记档（spec 2026-12-08-exposure-signals）：翻页裁窗后的最终
+    // 命中集 = 客户端所见（所见即曝光；rank = 序位）。失败 warn 不炸
+    // 检索主路（record_exposure 内收口）；`[search] exposure_log = false`
+    // 即 no-op。
+    let exposed_actor = guard.actor().unwrap_or_else(|| "search".to_string());
+    let exposed_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+    lt.record_exposure(&q, &exposed_ids, &exposed_actor).await;
     // （spec 2026-11-24）graph_hits additive 块——`[dream.entity_graph]
     // enabled` 且 scope 可锚定（**精确 personal**——[`graph_hits_anchor`]
     // 单点：前缀星/无 scope 无锚；team/project 由门面 personal 门收口
