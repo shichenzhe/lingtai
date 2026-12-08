@@ -638,6 +638,7 @@ Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped: memory-do
 | `memory search <QUERY>` | retrieval (`--type` / `--scope` / `--limit` default 20 / `--csv` / `--json`; default table output includes the id column) |
 | `memory get <ID>` | reads one memory by ULID, prints JSON; a miss exits with code 1 |
 | `memory view` | prints the scope index view (MEMORY.md list text; `--scope` default `personal:default`, `--max-lines` default 200; the retired `index` command's main path) |
+| `memory profile` | profile-body preload (2026-12-09): compact rendering of `type=user` active memories — title(date):body with a 300-char truncation pointer; `--scope` default `personal:default`, `--limit` default 5. Consumed by the session-start hook to inject the profile body (the index view only lists directory lines; the agent would otherwise need memory_get for every fact) |
 | `memory import` | third-party memory/rules import (the reverse direction of `generate`): five formats + the mem0/OpenMemory JSON-export pair + `auto` per-file sniffing; lands direct-active over `POST /api/memories/upsert-by-source` — the source-key discipline and six flags in the import paragraph below; format details in [docs/integrations.md](integrations.md) §5 |
 | `memory export` | Markdown escape hatch: direct data-directory export, bypassing REST (sqlite only — the PG escape hatch is pg_dump; `--with-transcripts`, `--owner <u>` — see the export paragraph below) |
 | `session` | session-ledger noun group — the single leaf `ingest` in the row below |

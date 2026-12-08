@@ -148,6 +148,15 @@ lingtai eval --adjudicate-replay [--replay-floor 0.8] [--replay-min 20]
 - **Ops**: `LINGTAI_EVAL_EXTRA_TOML` carries the chat endpoint (`[llm.chat_small]` preferred, `[llm.chat]` fallback — an invalid small config fails loud instead of silently falling back) **and** `[storage]` pointing at the target store — run against a **copy** of the production store (the replay itself is read-only, but content goes to the LLM; redact is on by default). Not in CI, same rule as the other LLM arms.
 - Design and ruling chain: [docs/specs/2026-12-08-adjudication-replay-design.md](specs/2026-12-08-adjudication-replay-design.md).
 
+### 1.9 The context-sweep and bisect arms (`--qa-context-sweep`, `--bisect`)
+
+Two deterministic-collection arms added 2026-12-08/09 (both need a real chat endpoint via `LINGTAI_EVAL_EXTRA_TOML`; neither is in CI):
+
+- **`--qa-context-sweep 1,3,5,10`** — interference/benefit measurement: same retrieval hits, only the number entering the answerer's context varies (per-query nested k loop, zero re-retrieval; the main-line score reflects only the first/baseline k). The report's `qa_judge.context_sweep` segment is the gain curve `{k, accuracy, n, delta_vs_first}` — a non-monotonic curve is direct evidence of distraction (B-bucket: wide-recall benefit vs pinpoint loss is task-conditional; lost-in-the-middle). This readout is the decision input the MMR-packing pool item is gated on (do not fit a door without readings).
+- **`--bisect ts1,ts2`** — memory bisect (as-of attribution): per RFC3339 point, retrieval reruns with `until=<ts>` (closed interval over `created_at` — the set of memories that existed at that moment; memory arm only, pipeline sowing has no as-of semantics). The report's `bisect` segment is `{until, mrr, recall_at_max_k, n, delta_prev_mrr, noise}` where `noise: true` marks |Δ| < 3.2pp — the repo's own +3.2pp ≈ 0.94σ reading: within-band deltas are not attribution evidence, and the first point (no predecessor) is always `noise` so an absolute is never misread as a delta. Confirming an attribution requires multi-`--seed` runs (B-bucket discipline, encoded in the segment semantics).
+
+Design: [docs/specs/2026-12-08-context-sweep-design.md](specs/2026-12-08-context-sweep-design.md), [docs/specs/2026-12-09-memory-bisect-design.md](specs/2026-12-09-memory-bisect-design.md).
+
 ## 2. Readings and experimental conclusions
 
 This section is the readings archive — the empirical foundation for the calibration defaults and all later tuning (methodology as in §1; measurement dates sit in the tables' date columns, not in the prose). Historical full-run measurement ledgers live in the `.superpowers/sdd/` archives and the main spec §12 under `docs/specs/` (process-output records).
