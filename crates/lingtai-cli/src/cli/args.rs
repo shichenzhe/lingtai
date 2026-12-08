@@ -602,6 +602,14 @@ pub struct EvalArgs {
         value_delimiter = ','
     )]
     pub qa_context_sweep: Option<Vec<usize>>,
+    /// 记忆 bisect（as-of 逐点归因，spec 2026-12-09-memory-bisect）：
+    /// RFC3339 逗号列表（如 --bisect 2026-11-01T00:00:00Z,2026-12-01T00:00:00Z）
+    /// ——逐点以 until=ts 过滤 created_at 重跑检索打分，报告 bisect 段
+    /// （per-ts MRR/recall + 相邻 delta + 噪声带标注——|Δ| < 3.2pp 记
+    /// noise：本仓自有读数 +3.2pp ≈ 0.94σ，带内差异不构成归因证据）。
+    /// memory 臂专用（pipeline 段播种无 as-of 语义）；缺省关零漂移
+    #[arg(long, value_delimiter = ',')]
+    pub bisect: Option<Vec<String>>,
     /// QA 上下文 transcript 段全文预算 tokens（AML 契约对照臂）：
     /// 缺省 16_000（16k token 尾裁），宽预算臂覆盖
     /// （AML 契约 top_k=100+117k 的段形态等价：--qa-transcript-ctx-budget
@@ -1289,6 +1297,7 @@ mod tests {
                 qa_per_query,
                 qa_context_top,
                 qa_context_sweep: _,
+                bisect: _,
                 qa_transcript_ctx_budget,
                 sow,
                 encode_quality: _,
@@ -1380,6 +1389,7 @@ mod tests {
                 qa_per_query,
                 qa_context_top,
                 qa_context_sweep: _,
+                bisect: _,
                 qa_transcript_ctx_budget,
                 sow,
                 encode_quality: _,

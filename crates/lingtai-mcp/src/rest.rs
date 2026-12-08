@@ -523,6 +523,21 @@ impl RestBackend {
             .hits)
     }
 
+    /// as-of 检索（eval bisect 臂，spec 2026-12-09-memory-bisect）：
+    /// `until` 闭区间过滤 created_at——「该时刻已存在」的记忆集；
+    /// 失败分级同 [`Self::search_with_limit_graded`]。
+    pub async fn search_until_graded(
+        &self,
+        query: &str,
+        limit: usize,
+        until: &str,
+    ) -> std::result::Result<Vec<MemoryDto>, SearchError> {
+        Ok(self
+            .search_fetch_graded(query, None, None, None, Some(until), limit)
+            .await?
+            .hits)
+    }
+
     /// （eval 管线化播种臂）`/api/search` 完整响应的失败分级
     /// 取数——hits 与 additive `transcript_hits` 两键一并透出（serve 端
     /// 已渲染的 DTO 直通；transcript 通道关 / 旧服务端 / 无匹配 → 空集，

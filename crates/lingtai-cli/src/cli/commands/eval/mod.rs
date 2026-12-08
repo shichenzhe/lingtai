@@ -85,6 +85,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         qa_per_query,
         qa_context_top,
         qa_context_sweep,
+        bisect,
         qa_transcript_ctx_budget,
         sow,
         encode_quality,
@@ -130,6 +131,17 @@ pub fn execute(args: EvalArgs) -> Result<()> {
     if let Some(vals) = qa_context_sweep.as_ref() {
         if vals.is_empty() || vals.contains(&0) {
             bail!("--qa-context-sweep 需非空且全为正整数（如 --qa-context-sweep 1,3,5,10）");
+        }
+    }
+    // --bisect 防御门：空表早失败；pipeline 臂拒（段播种无 as-of 语义）
+    if let Some(pts) = bisect.as_ref() {
+        if pts.is_empty() {
+            bail!(
+                "--bisect 需非空 RFC3339 逗号列表（如 --bisect 2026-11-01T00:00:00Z,2026-12-01T00:00:00Z）"
+            );
+        }
+        if sow == SowMode::Pipeline {
+            bail!("--bisect 仅 memory 臂可用（pipeline 段播种无 as-of 语义）");
         }
     }
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
@@ -237,6 +249,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         qa.as_ref(),
         sow,
         transcript_channel_on,
+        bisect.as_deref().unwrap_or(&[]),
     ))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -352,6 +365,7 @@ async fn eval_body(
         SowMode::Memory,
         // memory 臂不消费通道旗标（打分恒 ids 映射）——占位 false
         false,
+        &[],
     )
     .await
 }
@@ -378,6 +392,7 @@ async fn eval_body_sow(
     qa: Option<&QaChat>,
     sow: SowMode,
     transcript_channel_on: bool,
+    bisect: &[String],
 ) -> Result<EvalReport> {
     // QA-judge 前置守卫：有效 answer 为 0 才拒（不进管线——
     // execute 层同款早失败，此处兜底测试/直调路径）；部分缺失放行，
@@ -568,6 +583,10 @@ async fn eval_body_sow(
         eprintln!("{}", qa_context_narrowed_note(max_k));
     }
     let mut scored: Vec<ScoredCase> = Vec::with_capacity(dataset.cases.len());
+    // bisect 累计器（spec 2026-12-09-memory-bisect）：per as-of 点的
+    // ScoredCase 集——循环后经 subset_metrics 聚合进报告 bisect 段
+    let mut bisect_cases: Vec<(String, Vec<ScoredCase>)> =
+        bisect.iter().map(|ts| (ts.clone(), Vec::new())).collect();
     let mut skipped_idx: Vec<usize> = Vec::new();
     // QA-judge 累计器：qa=None 时全零不动（零漂移）；qa_no_answer
     // = 缺 answer 查询数（T1 fix：skip 计数，不进 QA 分母）
@@ -838,9 +857,37 @@ async fn eval_body_sow(
         };
         scored.push(ScoredCase {
             subset: c.subset.clone(),
-            gold,
+            gold: gold.clone(),
             ranked,
         });
+        // bisect 追检（spec 2026-12-09-memory-bisect）：memory 臂专用——
+        // 逐 as-of 点重跑检索（until=ts 过滤 created_at），ranked/gold 同
+        // 主跑口径；400 skip 同款降级（bisect 点 ts 非法时该点该问跳过）
+        if sow == SowMode::Memory && !bisect.is_empty() {
+            for (bi, ts) in bisect.iter().enumerate() {
+                match backend.search_until_graded(&c.query, max_k, ts).await {
+                    Ok(h) => {
+                        let ranked: Vec<String> = h.into_iter().map(|m| m.id).collect();
+                        bisect_cases[bi].1.push(ScoredCase {
+                            subset: c.subset.clone(),
+                            gold: gold.clone(),
+                            ranked,
+                        });
+                    }
+                    Err(SearchError::Http { status, .. })
+                        if status == reqwest::StatusCode::BAD_REQUEST =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e).context(format!(
+                            "bisect 检索失败（query {:?}，until {ts}）",
+                            c.query
+                        )));
+                    }
+                }
+            }
+        }
         total_ms.push(q_start.elapsed().as_secs_f64() * 1000.0);
     }
     if !skipped_idx.is_empty() {
@@ -991,6 +1038,9 @@ async fn eval_body_sow(
                 samples: s.len(),
             }
         }),
+        // bisect 读数段（spec 2026-12-09-memory-bisect）：旗标关 None；
+        // per as-of 点 subset_metrics 聚合 + 相邻 delta + 噪声带标注
+        bisect: (!bisect.is_empty()).then(|| metrics::bisect_points(&bisect_cases, ks)),
         // QA-judge 读数：旗标关 → None → 键不出现；n=0（qa 开而
         // 全部查询 skip/缺 answer）不除零，score 0.0 + n=0 如实呈现。
         // by_subset：随 --qa-judge 恒出（qa 开即 Some——
@@ -1081,6 +1131,7 @@ async fn run_eval(
     qa: Option<&QaChat>,
     sow: SowMode,
     transcript_channel_on: bool,
+    bisect: &[String],
 ) -> Result<EvalReport> {
     let bin: PathBuf = std::env::current_exe().context("定位 lingtai 二进制")?;
     run_eval_with_bin(
@@ -1096,6 +1147,7 @@ async fn run_eval(
         qa,
         sow,
         transcript_channel_on,
+        bisect,
     )
     .await
 }
@@ -1117,6 +1169,7 @@ async fn run_eval_with_bin(
     qa: Option<&QaChat>,
     sow: SowMode,
     transcript_channel_on: bool,
+    bisect: &[String],
 ) -> Result<EvalReport> {
     let work = tempfile::tempdir()?;
     // --data-dir 分派：给出时数据目录 = 该路径（不存在先建；跑完不删
@@ -1183,6 +1236,7 @@ async fn run_eval_with_bin(
         qa,
         sow,
         transcript_channel_on,
+        bisect,
     )
     .await;
     shutdown_child(&mut child).await;

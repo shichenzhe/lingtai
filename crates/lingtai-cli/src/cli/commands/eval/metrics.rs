@@ -63,3 +63,91 @@ pub(super) fn subset_metrics(cases: &[ScoredCase], ks: &[usize]) -> SubsetMetric
         mrr: if n > 0 { mrr_sum / n as f64 } else { 0.0 },
     }
 }
+
+/// bisect 聚合（spec 2026-12-09-memory-bisect，纯函数测试锁）：per-ts
+/// subset_metrics → 点序列；delta 基线 = 前一点 MRR；噪声带
+/// |delta| < 0.032（本仓 0.94σ 读数——带内差异不构成归因证据）。
+pub(super) fn bisect_points(
+    cases: &[(String, Vec<ScoredCase>)],
+    ks: &[usize],
+) -> Vec<crate::cli::commands::eval::report::BisectPoint> {
+    const NOISE_BAND: f64 = 0.032;
+    let max_k = ks.last().copied().unwrap_or(1);
+    let mut prev_mrr: Option<f64> = None;
+    cases
+        .iter()
+        .map(|(until, cs)| {
+            let m = subset_metrics(cs, ks);
+            let recall = m
+                .recall_by_k
+                .iter()
+                .find(|r| r.k == max_k)
+                .map(|r| r.recall)
+                .unwrap_or(0.0);
+            let delta = prev_mrr.map_or(0.0, |p| m.mrr - p);
+            // 首点无前值 = 无归因基线，恒标 noise（防把绝对值当 delta 读）
+            let noise = prev_mrr.is_none_or(|p| (m.mrr - p).abs() < NOISE_BAND);
+            prev_mrr = Some(m.mrr);
+            crate::cli::commands::eval::report::BisectPoint {
+                until: until.clone(),
+                mrr: m.mrr,
+                recall_at_max_k: recall,
+                n: m.n,
+                delta_prev_mrr: delta,
+                noise,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod bisect_tests {
+    use super::*;
+
+    fn case(gold: &[&str], ranked: &[&str]) -> ScoredCase {
+        ScoredCase {
+            subset: "s".into(),
+            gold: gold.iter().map(|s| s.to_string()).collect(),
+            ranked: ranked.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 聚合锁：per-ts 指标、相邻 delta、噪声带边界（3.2pp 内 = noise）。
+    #[test]
+    fn bisect_points_delta_and_noise_band() {
+        let ks = &[5usize];
+        let cases = vec![
+            (
+                "2026-11-01T00:00:00Z".to_string(),
+                vec![case(&["a"], &["a"])],
+            ),
+            (
+                "2026-11-15T00:00:00Z".to_string(),
+                vec![case(&["a"], &["b", "a"])],
+            ),
+            (
+                "2026-12-01T00:00:00Z".to_string(),
+                vec![case(&["a"], &["a"])],
+            ),
+        ];
+        let pts = bisect_points(&cases, ks);
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].mrr - 1.0).abs() < 1e-12, "首点全命中");
+        assert!((pts[1].mrr - 0.5).abs() < 1e-12, "次点 rank2");
+        assert!((pts[1].delta_prev_mrr + 0.5).abs() < 1e-12);
+        assert!(!pts[1].noise, "50pp 落带外");
+        assert!(pts[0].noise, "首点恒 noise（无前值不构成归因）");
+        assert_eq!(pts[0].delta_prev_mrr, 0.0);
+        // 带外大差异（50pp）后再验带内边界：完全同分点 delta=0 < 3.2pp
+        let tiny = vec![
+            ("t1".to_string(), vec![case(&["a"], &["a"])]),
+            (
+                "t2".to_string(),
+                vec![case(&["a"], &["a"]), case(&["x"], &["x"])],
+            ),
+        ];
+        let pts = bisect_points(&tiny, ks);
+        assert_eq!(pts[1].delta_prev_mrr, 0.0);
+        assert!(pts[1].noise, "带内差异标 noise（|delta| < 3.2pp）");
+    }
+}
