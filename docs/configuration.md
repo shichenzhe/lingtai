@@ -320,6 +320,8 @@ These shape hybrid ranking (and the transcript retrieval channel's own mechanics
 | Section.key | Default | Description |
 |---|---|---|
 | `search.exposure_log` | true | search-exposure ledger (spec 2026-12-08-exposure-signals): every user-facing search (REST `/api/search`, MCP `memory_search`) appends one `memory.exposed` event `{query, hits: [{memory_id, rank}] top-20 + overflow, total}` — the rank-carrying exposure denominator for debiasing/FSRS; **false = no-op** (the ops escape hatch for events-table growth) |
+| `search.confidence_hint` | true | low-confidence meta-signal master switch (spec 2026-12-08-confidence-hint): when `thin` (returned hits < 3, non-blank query) the response carries an additive `retrieval` key `{hint:"low", reasons, suggestion:"rephrase-or-graph"}`; **false = key always absent** |
+| `search.rerank_score_min` | 0.0 | rerank score gate: when the reranker ran and its top score < this value, `rerank_score` joins the reasons. **0 = gate off** — tei/cohere score domains differ; calibrate to your configured reranker before enabling (an uncalibrated gate is worse than none) |
 | `search.recency_weight` | 0.1 | w_r — recency boost in the fused score (`1 + w_r·exp(-days_ago/τ) + w_c·confidence`); recency signal = `last_accessed_at` (refreshed asynchronously on hits and on single get). 0/absent effect = factor off; negatives clamp to 0 |
 | `search.confidence_weight` | 0.0 | w_c — measured to be a harmful factor (left at 0; nonzero combinations depress lexical R@5/MRR) |
 | `search.recency_tau_days` | 30 | τ — recency time constant in days (effective only when w_r>0 and τ>0) |

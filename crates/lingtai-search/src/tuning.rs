@@ -89,6 +89,15 @@ pub struct SearchTuning {
     /// 渲染（框架标签 + 日期前缀 + 相对标注——零漂移）；plain = 裸
     /// snippet 三剥（消融跑数分离渲染增益）。
     pub transcript_render: TranscriptRender,
+    /// 检索低置信元信号总开关（`[search] confidence_hint`，spec
+    /// 2026-12-08-confidence-hint）：缺省 true——thin 判据开；false =
+    /// hint 恒 None（wire 键缺席）。
+    pub confidence_hint: bool,
+    /// rerank 分数门阈值（`[search] rerank_score_min`）：精排跑过且
+    /// top 分 < 此值 → hint reason `rerank_score`。**缺省 0.0 = 门关**
+    /// （tei/cohere 分数域不同，未校准的阈值不装门——部署方按自配
+    /// 格式校准后开）。
+    pub rerank_score_min: f64,
 }
 
 impl Default for SearchTuning {
@@ -114,6 +123,10 @@ impl Default for SearchTuning {
             // 渲染模式缺省 full = 现行三件套渲染（[search]
             // transcript_render 缺省一致的零漂移态）
             transcript_render: TranscriptRender::default(),
+            // 低置信元信号缺省开（thin 判据）+ 分数门缺省关（阈值 0 =
+            // 未校准不装门，spec 2026-12-08-confidence-hint R-3）
+            confidence_hint: true,
+            rerank_score_min: 0.0,
         }
     }
 }

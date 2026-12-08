@@ -792,6 +792,14 @@ pub struct SearchCfg {
     /// `memory.exposed` 事件（带 rank 的曝光分母——去偏/FSRS 燃料）；
     /// **缺省 true**，false = no-op（events 增速的运维逃生舱）。
     pub exposure_log: bool,
+    /// 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：
+    /// true = thin（返回 < 3）时响应附 `retrieval` additive 键；false =
+    /// 恒缺席。缺省 true。
+    pub confidence_hint: bool,
+    /// rerank 分数门阈值：精排跑过且 top 分 < 此值 → hint reason
+    /// `rerank_score`。**缺省 0.0 = 门关**——tei/cohere 分数域不同，
+    /// 部署方按自配 reranker 格式校准后开（未校准的阈值不装门）。
+    pub rerank_score_min: f64,
     /// recency 加权强度 w_r（0 = 关 recency 因子）。
     pub recency_weight: f64,
     /// confidence 加权强度 w_c（0 = 关 confidence 因子）。
@@ -892,6 +900,8 @@ impl Default for SearchCfg {
     fn default() -> Self {
         Self {
             exposure_log: true,
+            confidence_hint: true,
+            rerank_score_min: 0.0,
             recency_weight: 0.1,
             confidence_weight: 0.0,
             recency_tau_days: 30.0,

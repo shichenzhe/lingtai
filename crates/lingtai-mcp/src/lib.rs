@@ -278,6 +278,10 @@ pub struct MemorySearchResponse {
     /// 实例键缺席两态一致（review Med 先例）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_hits: Option<Vec<TranscriptHitDto>>,
+    /// 检索低置信元信号（spec 2026-12-08-confidence-hint）：confident →
+    /// 键缺席；Option 形态同 graph_hits（outputSchema 非 required）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<lingtai_search::engine::LowConfidenceHint>,
 }
 
 // ---- （spec 2026-11-29 §1.2/§1.3）memory_search 的 transcript_hits 块 ----

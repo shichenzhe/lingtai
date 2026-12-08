@@ -322,6 +322,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `search.exposure_log` | true | 检索曝光底账（spec 2026-12-08-exposure-signals）：每次用户面检索（REST `/api/search`、MCP `memory_search`）落一条 `memory.exposed` 事件 `{query, hits: [{memory_id, rank}] 前 20 + overflow, total}`——去偏/FSRS 所需的带 rank 曝光分母；**false = no-op**（events 表增速的运维逃生舱） |
+| `search.confidence_hint` | true | 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：thin（返回 < 3 且查询非空）时响应附 additive `retrieval` 键 `{hint:"low", reasons, suggestion:"rephrase-or-graph"}`；**false = 恒缺席** |
+| `search.rerank_score_min` | 0.0 | rerank 分数门阈值：精排跑过且 top 分 < 此值 → reasons 加 `rerank_score`。**0 = 门关**——tei/cohere 分数域不同，按自配格式校准后开（未校准的门不如没有） |
 | `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = `last_accessed_at`（命中异步回写 + get 单条刷新同源）。0 = 该因子关；负值钳 0 |
 | `search.confidence_weight` | 0.0 | w_c——实测有害因子（保持 0；非零组合压低词法 R@5/MRR） |
 | `search.recency_tau_days` | 30 | τ——recency 时间常数天（w_r>0 且 τ>0 才生效） |
