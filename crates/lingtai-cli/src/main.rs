@@ -68,6 +68,9 @@ fn main() -> anyhow::Result<()> {
             command: MemoryCommand::View(args),
         } => cli::commands::memories::view::execute(args)?,
         Command::Memory {
+            command: MemoryCommand::Profile(args),
+        } => cli::commands::memories::profile::execute(args)?,
+        Command::Memory {
             command: MemoryCommand::Import(args),
         } => cli::commands::memories::import_mem::run(args)?,
         Command::Memory {

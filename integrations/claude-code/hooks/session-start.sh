@@ -6,10 +6,19 @@ command -v lingtai >/dev/null 2>&1 || exit 0
 echo "【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。"
 echo "需要详情时调用 MCP 工具 memory_search / memory_get；用户要求记住某条时调用 memory_add。"
 lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --max-lines 200 2>/dev/null || exit 0
+# 画像正文预载（spec 2026-12-08-profile-preload，确定性预取——画像恒
+# 相关非投机）：user 型记忆紧凑正文直接进上下文（目录行只是索引，
+# agent 需 memory_get 深读是旧态）；非空才输出零噪音，CLI 失败静默回退。
+profile="$(lingtai memory profile --scope "personal:${LINGTAI_USER:-default}" --limit 5 2>/dev/null || true)"
+if [ -n "$profile" ]; then
+  echo ""
+  echo "【LingTai 用户画像】以下是已沉淀的用户画像（user 型记忆正文，协作时遵循）："
+  echo "$profile"
+  echo "画像过时时可经 memory_add 提出修正（会进 dream 对账）。"
+fi
 # skill 目录注入（会话启动推送——agent 不会自发发现工具）：active
 # procedural 记忆的 skill 投影目录，与 .claude/skills 落盘
-# 同源但库内直读（改即生效）；截 30 行控注入体积，完整目录/全文走 MCP。
-skill_catalog="$(lingtai skills --scope "personal:${LINGTAI_USER:-default}" --max-lines 30 2>/dev/null || true)"
+# 同源但库内直读（改即生效）；截 30 行控注入体积，完整目录/全文走 MCP。skill_catalog="$(lingtai skills --scope "personal:${LINGTAI_USER:-default}" --max-lines 30 2>/dev/null || true)"
 if [ -n "$skill_catalog" ]; then
   echo ""
   echo "【LingTai Skill 目录】以下为可复用技能（active procedural 记忆投影，执行任务前可对照选用）："

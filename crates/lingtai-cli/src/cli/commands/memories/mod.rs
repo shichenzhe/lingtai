@@ -6,6 +6,7 @@ pub mod add;
 pub mod export;
 pub mod get;
 pub mod import_mem;
+pub mod profile;
 pub mod search;
 pub mod view;
 

@@ -82,6 +82,9 @@ pub enum MemoryCommand {
     Get(GetArgs),
     /// 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀）
     View(ViewArgs),
+    /// 画像正文预载（user 型记忆紧凑渲染——session-start hook 注入面，
+    /// spec 2026-12-08-profile-preload：确定性预取，画像恒相关）
+    Profile(ProfileArgs),
     /// 他牌记忆/rules 导入（mirror/cursor-rules/windsurf/clinerules/
     ///   agents-md 五格式 + auto 嗅探；入库走 upsert-by-source 直 active；
     ///   transcripts 采集在 `session ingest`）
@@ -246,6 +249,20 @@ pub struct ViewArgs {
     /// 至多行数
     #[arg(long, default_value_t = 200)]
     pub max_lines: usize,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// memory profile 子命令 payload。
+#[derive(Debug, Clone, Args)]
+pub struct ProfileArgs {
+    /// scope（缺省 personal:default）
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// 至多条数（画像面小，缺省 5）
+    #[arg(long, default_value_t = 5)]
+    pub limit: usize,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,

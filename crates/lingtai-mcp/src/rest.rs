@@ -594,6 +594,42 @@ impl RestBackend {
             .map_err(SearchError::Transport)
     }
 
+    /// 画像正文预载（spec 2026-12-08-profile-preload）：GET
+    /// `/api/memories?type=user&status=active`——复用既有列表面（type
+    /// 过滤 + TTL 隐身缺省口径），serve 侧零改动。
+    pub async fn profile_fetch(
+        &self,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::MemoryDto>> {
+        let mut url = self
+            .base
+            .join("/api/memories")
+            .context("join /api/memories")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("type", "user");
+            q.append_pair("status", "active");
+            if let Some(s) = scope {
+                q.append_pair("scope", s);
+            }
+            q.append_pair("limit", &limit.max(1).to_string());
+        }
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/memories (profile)")?;
+        if !resp.status().is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/memories (profile) failed: {status}: {body}");
+        }
+        resp.json()
+            .await
+            .context("decode /api/memories (profile) body")
+    }
+
     /// scope 索引视图（MEMORY.md 列表文本）。GET `/api/index?scope=&max_lines=`。
     pub async fn index_view(&self, scope: Option<&str>, max_lines: usize) -> Result<String> {
         let mut url = self.base.join("/api/index").context("join /api/index")?;
