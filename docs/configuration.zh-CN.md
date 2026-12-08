@@ -442,3 +442,13 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `monitor.ewma_alpha` | 0.3 | Rule B：最近 20 条 encode 事件按 oldest→newest 折叠的 EWMA 平滑系数（(0,1]；NaN/越界经 `validate_monitor_floats` 启动拒） |
 | `monitor.error_ratio_max` | 0.8 | Rule B：`skipped_llm_error / transcripts_scanned` 的 EWMA 告警上限（[0,1]；最小样本 3 轮） |
 | `monitor.cooldown_hours` | 24 | 同 (rule, owner) 告警冷却（进程内存；重启可能重复一条——记档接受） |
+
+## `[events_retention]` —— events 分级保留
+
+events 底账设计上只插不删——没有任何面删过行：自托管 SQLite 文件无界增长，高频主力是 `memory.exposed`（每次用户面检索一条，payload 内嵌至多 20 条 hits）。本调度器是 Kafka log compaction / S3 lifecycle 的同构物：事件 kind 的**白名单**，各配保留窗口。未列入的 kind——包括未来新增的一切事件常量——默认永久保留（审计底账安全边）。零删除的轮不落任何事件（`events.pruned` 仅在该 kind 真丢了行时才写——稳态安静，due/retention 同口径；actor `retention`，与 transcripts 保留调度器共用保留治理域身份）。与 `[transcripts]` 保留正交：对象、节奏、开关各自独立。两后端 schema 均随批补了 `(kind, at)` 索引，DELETE 永不全表扫。
+
+| 键 | 缺省 | 含义 |
+|---|---|---|
+| `events_retention.enabled` | true | 总开关（false = 不 spawn 保留循环） |
+| `events_retention.interval_secs` | 86400 | 清理循环间隔（钳 ≥600——治理日批非紧急面） |
+| `events_retention.retire_days.<kind>` | `"memory.exposed" = 30` | 白名单：事件 kind → 保留天数（`at` 距今超窗即删）；**0 = 该 kind 不清**。加行即扩白名单（如 `"memory.due" = 90`——到期触发历史，审计价值低） |

@@ -530,6 +530,15 @@ const MIGRATE_V26: &[&str] = &[
      WHERE trigger_at IS NOT NULL AND fired_at IS NULL",
 ];
 
+/// v27（与 SQLite `migrate_v26` 语义等价）：events 审计表补
+/// `(kind, at)` 复合索引 `idx_events_kind_at`（spec
+/// 2026-12-08-events-retention——分级保留 DELETE 的 kind 等值 + at
+/// 范围谓词走索引）。幂等（`IF NOT EXISTS`）、纯加索引零行触变零回填。
+/// **让号**：24/25/26 已被段 BM25 索引/用户档案/prospective 占用，
+/// 本步落 27。
+const MIGRATE_V27: &[&str] =
+    &["CREATE INDEX IF NOT EXISTS idx_events_kind_at ON events (kind, at)"];
+
 /// 四通道可见性视图（与 SQLite 版 [`crate::sqlite`] 的
 /// `VIEW_SCOPE_VISIBLE` 逐通道语义等价）：`v_scope_visible(owner, scope)`
 /// = 「视角用户 owner 可见 scope 行」对的全集——① personal 本人：scope
@@ -635,6 +644,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     baseline.push("ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name TEXT".to_string());
     baseline.push("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT".to_string());
     baseline.extend(collect(MIGRATE_V26)); // memories.trigger_at/fired_at + idx_due
+    baseline.extend(collect(MIGRATE_V27)); // events idx_events_kind_at
     // —— 索引段（列归一之后——索引引用的列此时必在：旧形态表先补列
     // 再建索引；v1 内不置任何索引，全部索引集中于此，旧版本链的
     // MIGRATE_V10_INDEXES 换代终态两条 + v1 原两条 memories 部分索引）。

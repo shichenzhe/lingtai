@@ -629,6 +629,18 @@ fn migrate_v25(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// v26 迁移：events 审计表补 `(kind, at)` 复合索引 `idx_events_kind_at`
+/// （spec 2026-12-08-events-retention——分级保留 DELETE 的 kind 等值 +
+/// at 范围谓词走索引，免全表扫）。沿 v21 房式：`IF NOT EXISTS` 幂等、
+/// 索引唯一创建点在迁移步（基线 DDL 不建）、纯加索引零行触变零回填，
+/// 单语句原子无须事务包裹。与 PG `MIGRATE_V27` 语义等价；满版本库
+/// 「索引单缺失」不自愈（v21 同口径——索引由迁移/新建路径保证存在）。
+fn migrate_v26(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_events_kind_at ON events(kind, at)")
+        .context("create idx_events_kind_at (v26)")?;
+    Ok(())
+}
+
 /// v5（迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
 /// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
@@ -769,6 +781,7 @@ impl SqliteStore {
             migrate_v23(&conn, dims).context("migrate to v23 (transcript_vec)")?;
             migrate_v24(&conn).context("migrate to v24 (users.display_name/email)")?;
             migrate_v25(&conn).context("migrate to v25 (memories.trigger_at/fired_at)")?;
+            migrate_v26(&conn).context("migrate to v26 (idx_events_kind_at)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本

@@ -156,6 +156,19 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// 分级保留删除口（trait 面 [`StoreBackend::prune_events`]，spec
+    /// 2026-12-08-events-retention）：删该 kind 中 `at < before` 的行，
+    /// 返回删除数；`before` 由调用方按 RFC3339 UTC 归一生成（at TEXT
+    /// 字典序 = 时间序，同 [`Self::list_events_by_kind`] 排序语义）。
+    pub(crate) fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64> {
+        let conn = self.inner.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM events WHERE kind = ?1 AND at < ?2",
+            params![kind, before],
+        )?;
+        Ok(n as u64)
+    }
+
     /// dream runs 读取口（契约源 = backend.rs trait 文档）：
     /// `dream.` 前缀 + 可选 payload `run_id` 过滤（`?1 IS NULL` 短路
     /// 全前缀；`json_extract` 对无键 / 非 JSON 对象 / NULL payload 恒

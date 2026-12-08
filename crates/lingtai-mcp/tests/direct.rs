@@ -1651,6 +1651,9 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         lingtai_store::backend::StoreBackend::list_events_by_kind(self.inner.as_ref(), kind, limit)
             .await
     }
+    async fn prune_events(&self, kind: &str, before: &str) -> anyhow::Result<u64> {
+        lingtai_store::backend::StoreBackend::prune_events(self.inner.as_ref(), kind, before).await
+    }
     // M86 A4：trait 扩口（编译期强制补齐）——转发即可
     async fn list_dream_run_events(
         &self,

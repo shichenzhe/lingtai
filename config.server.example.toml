@@ -283,3 +283,14 @@ zero_rounds = 2             # Rule A：per-owner 连续零产出轮阈值（有�
 ewma_alpha = 0.3            # Rule B：EWMA 平滑系数（(0,1]；NaN/越界启动拒）
 error_ratio_max = 0.8       # Rule B：llm 错误率 EWMA 告警上限（[0,1]）
 cooldown_hours = 24         # 同 (rule, owner) 告警冷却（进程内存，重启重置）
+[events_retention]
+enabled = true              # events 分级保留（白名单制）：仅清 retire_days
+                            # 显式列入的 kind——未列入（含新增事件常量）默认
+                            # 永久（审计底账安全边）；有清理才落 events.pruned
+                            # 自审计事件（稳态零清理零事件零日志）
+interval_secs = 86400       # 清理循环间隔（秒；钳 ≥600——治理日批非紧急面）
+
+[events_retention.retire_days]
+"memory.exposed" = 30       # 高频遥测类：检索曝光明细（分母聚合后价值衰减）
+                            # → 30 天窗口；0 = 该 kind 不清。扩白名单加行即得
+                            # （如 "memory.due" = 90——到期触发历史，审计价值低）

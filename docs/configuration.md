@@ -440,3 +440,13 @@ The four quality gates prove assembly, not yield — the M106 lesson (an encode 
 | `monitor.ewma_alpha` | 0.3 | Rule B: EWMA smoothing coefficient over the most recent 20 encode events, folded oldest→newest ((0,1]; NaN/out-of-range rejected at startup via `validate_monitor_floats`) |
 | `monitor.error_ratio_max` | 0.8 | Rule B: alert ceiling for the EWMA of `skipped_llm_error / transcripts_scanned` ([0,1]; minimum sample 3 rounds) |
 | `monitor.cooldown_hours` | 24 | per-(rule, owner) alert cooldown (in-process map; a restart may repeat one alert — accepted and documented) |
+
+## `[events_retention]` — events tiered retention
+
+The events ledger is append-only by design; nothing ever deleted rows — on a self-hosted SQLite box the file grows without bound, and the dominant writer is `memory.exposed` (one row per user-facing search; its payload embeds up to 20 hits). This scheduler is the Kafka-log-compaction / S3-lifecycle analogue: a **whitelist** of event kinds, each with its own retention window. Kinds not listed — including every event constant added in the future — are retained forever by default (the audit-ledger safety edge). A round that deletes nothing appends nothing (`events.pruned` is only written when a kind actually lost rows — steady-state silence, the due/retention doctrine; actor `retention`, shared with the transcripts retention scheduler as the retention-governance domain identity). Orthogonal to `[transcripts]` retention: different object, different cadence, independent switch. Both schema versions gained an `(kind, at)` index so the DELETE never scans the table.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `events_retention.enabled` | true | master switch (`false` = the loop is not spawned) |
+| `events_retention.interval_secs` | 86400 | cleanup loop interval (clamped ≥600 — a governance daily batch, not urgent) |
+| `events_retention.retire_days.<kind>` | `"memory.exposed" = 30` | whitelist: event kind → retention days (rows with `at` older than now − days are deleted); **0 = this kind is not cleaned**. Add lines to widen the whitelist (e.g. `"memory.due" = 90` — fired-reminder history, low audit value) |

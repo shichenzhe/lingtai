@@ -17,6 +17,7 @@ pub mod backfill_sched;
 pub mod backup;
 pub mod dream_sched;
 pub mod due_sched;
+pub mod events_retention_sched;
 pub mod feedback;
 pub mod governance;
 pub mod i18n;
@@ -52,10 +53,10 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
 pub use config::{
-    AuthSection, BackupCfg, DreamCfg, DreamFeedbackCfg, EntityGraphCfg, GenCfg, GraphCfg,
-    IngestCfg, LinkCfg, LlmCfg, McpCfg, MonitorCfg, Neo4jCfg, PostgresCfg, ProspectiveCfg,
-    RerankContext, RewriteRoads, SearchCfg, ServeConfig, ServerCfg, ServerRole, StorageCfg,
-    TranscriptsCfg, TypeWeightsCfg, WebhookCfg, ingest_cfg_roots, role_name,
+    AuthSection, BackupCfg, DreamCfg, DreamFeedbackCfg, EntityGraphCfg, EventsRetentionCfg, GenCfg,
+    GraphCfg, IngestCfg, LinkCfg, LlmCfg, McpCfg, MonitorCfg, Neo4jCfg, PostgresCfg,
+    ProspectiveCfg, RerankContext, RewriteRoads, SearchCfg, ServeConfig, ServerCfg, ServerRole,
+    StorageCfg, TranscriptsCfg, TypeWeightsCfg, WebhookCfg, ingest_cfg_roots, role_name,
     validate_monitor_floats,
 };
 pub use lingtai_identity::ldap::{self, LdapCfg};
