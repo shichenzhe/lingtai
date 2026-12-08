@@ -209,6 +209,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关** |
 | `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射三处消费：encode 落点 / audit 反解 / profile 聚合；具名 owner 恒落 `personal:<owner>`，不受此键影响） |
 | `dream.audit_sample` | 20 | 每轮随机抽查的 active episodic 条数；0 = 纠错级关 |
+| `dream.quality_sample` | 0 | 分层质量审计每层配额（第十一位 pass，2026-12-08）：五型记忆各随机抽这么多条 active 行，LLM 评三布尔（stale 过时 / misleading 误导 / trivial 琐碎），每轮聚合一条 `dream.quality` 事件 + `/api/stats` dream 段 `quality` 键。**纯读数零动作**——估计面校准前不产动作。0 = 整级关（缺省；纯 LLM 成本闸门，按需开——entity_graph 同款） |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
 | `dream.decay_soft_days` | 90 | 未访问超此天数 → confidence ×0.9（地板 0.1；user/feedback 永不衰减）；0 = 软级关 |

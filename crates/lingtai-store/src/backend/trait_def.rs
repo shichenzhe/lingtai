@@ -494,6 +494,11 @@ pub trait StoreBackend: Send + Sync {
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;
 
+    /// 随机抽取 `n` 条指定 type 的 active 记忆（`random_active_episodic`
+    /// 的分层泛化，spec 2026-12-08-quality-audit：质量分层审计四层
+    /// 抽样入口；无水位每轮独立抽样）。
+    async fn random_active_by_type(&self, mem_type: &str, n: u32) -> anyhow::Result<Vec<Memory>>;
+
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 `list_memories` 同确定性排序）——升级级（dream
     /// upgrade）的扫描窗口：无水位、每轮取最近窗口，无指针/已被

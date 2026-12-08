@@ -418,6 +418,12 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.random_active_episodic(n)).await
     }
 
+    async fn random_active_by_type(&self, mem_type: &str, n: u32) -> anyhow::Result<Vec<Memory>> {
+        let store = self.clone();
+        let mem_type = mem_type.to_string();
+        on_blocking_pool(move || store.random_active_by_type(&mem_type, n)).await
+    }
+
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         on_blocking_pool(move || store.recent_active_episodic(limit)).await

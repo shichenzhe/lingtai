@@ -313,6 +313,15 @@ impl MemoriesRef<'_> {
         self.inner.random_active_episodic(n).await
     }
 
+    /// 分层抽样（质量审计四层入口，spec 2026-12-08-quality-audit）。
+    pub async fn random_active_by_type(
+        &self,
+        mem_type: &str,
+        n: u32,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.inner.random_active_by_type(mem_type, n).await
+    }
+
     pub async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         self.inner.recent_active_episodic(limit).await
     }

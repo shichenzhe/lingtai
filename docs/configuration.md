@@ -207,6 +207,7 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `dream.schedule_secs` | 3600 | Scheduling interval (clamped ≥1); **0 = dream scheduler off** |
 | `dream.default_user` | `default` | The user that dream rows with owner=="default" map to (one same-source mapping consumed in three places: encode landing / audit reverse-resolution / profile aggregation; named owners always land on `personal:<owner>` and are unaffected) |
 | `dream.audit_sample` | 20 | Random active-episodic sample audited per round; 0 = audit pass off |
+| `dream.quality_sample` | 0 | Stratified quality audit (eleventh pass, 2026-12-08): per-stratum quota — each of the five memory types gets this many random active rows judged by the LLM on three booleans (stale / misleading / trivial), aggregated into one `dream.quality` event per round and the `/api/stats` dream-section `quality` key. **Pure readout, zero action** — the estimate face stays unarmed until calibrated. 0 = pass off (default; it is a pure LLM cost gate, opened explicitly like `entity_graph`) |
 | `dream.upgrade_scan` | 2000 | Recent-active episodic window scanned per round; 0 = upgrade pass off (includes approval reconciliation) |
 | `dream.merge_scan` | 1000 | Recent-active memory window scanned per round; 0 = merge pass off |
 | `dream.decay_soft_days` | 90 | Beyond this unaccessed age → confidence ×0.9 (floor 0.1; user/feedback types never decay); 0 = soft tier off |

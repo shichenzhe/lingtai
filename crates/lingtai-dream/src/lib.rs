@@ -20,7 +20,7 @@
 /// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；cross_check 为 encode 内挂不在序）
 pub const PASS_ORDER: &[&str] = &[
     "encode", "audit", "upgrade", "merge", "profile", "decay", "feedback", "link", "entity",
-    "promote",
+    "promote", "quality",
 ];
 
 /// dream 十 pass 的落库事件 kind（与 [`PASS_ORDER`] 十项按名一一对应，
@@ -37,13 +37,14 @@ pub const EVENT_DREAM_LINK: &str = "dream.link";
 pub const EVENT_DREAM_ENTITY: &str = "dream.entity";
 pub const EVENT_DREAM_FEEDBACK: &str = "dream.feedback";
 pub const EVENT_DREAM_PROMOTE: &str = "dream.promote";
+pub const EVENT_DREAM_QUALITY: &str = "dream.quality";
 
 #[cfg(test)]
 mod event_kind_locks {
     use crate::{
         EVENT_DREAM_AUDIT, EVENT_DREAM_DECAY, EVENT_DREAM_ENCODE, EVENT_DREAM_ENTITY,
         EVENT_DREAM_FEEDBACK, EVENT_DREAM_LINK, EVENT_DREAM_MERGE, EVENT_DREAM_PROFILE,
-        EVENT_DREAM_PROMOTE, EVENT_DREAM_UPGRADE,
+        EVENT_DREAM_PROMOTE, EVENT_DREAM_QUALITY, EVENT_DREAM_UPGRADE,
     };
 
     /// 值锁：字面量常量化不改值——events 表存量与 serve 回放/聚合
@@ -66,6 +67,7 @@ mod event_kind_locks {
         assert_eq!(EVENT_DREAM_ENTITY, "dream.entity");
         assert_eq!(EVENT_DREAM_FEEDBACK, "dream.feedback");
         assert_eq!(EVENT_DREAM_PROMOTE, "dream.promote");
+        assert_eq!(EVENT_DREAM_QUALITY, "dream.quality");
     }
 }
 
@@ -80,6 +82,7 @@ pub mod link;
 pub mod merge;
 pub mod profile;
 pub mod promote;
+pub mod quality;
 pub mod redact;
 pub mod upgrade;
 
@@ -94,6 +97,9 @@ pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
 pub use promote::{
     GENERALIZE_SYSTEM_PROMPT, L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass,
 };
+pub use quality::{
+    QUALITY_STRATA, QUALITY_SYSTEM_PROMPT, QualityReport, StratumCounters, quality_pass,
+};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};
 
 #[cfg(test)]
@@ -105,7 +111,7 @@ mod pass_order_tests {
             crate::PASS_ORDER,
             &[
                 "encode", "audit", "upgrade", "merge", "profile", "decay", "feedback", "link",
-                "entity", "promote",
+                "entity", "promote", "quality",
             ]
         );
     }

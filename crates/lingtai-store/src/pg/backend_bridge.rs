@@ -267,6 +267,10 @@ impl StoreBackend for PgStore {
         self.random_active_episodic(n).await
     }
 
+    async fn random_active_by_type(&self, mem_type: &str, n: u32) -> anyhow::Result<Vec<Memory>> {
+        self.random_active_by_type(mem_type, n).await
+    }
+
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         self.recent_active_episodic(limit).await
     }

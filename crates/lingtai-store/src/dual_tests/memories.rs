@@ -1416,3 +1416,54 @@ async fn list_conflicts_offset_pages_deterministically() {
         assert_eq!(page[1].id, all[2].id, "[{name}] 第二页次行 = 全集第 3 行");
     }
 }
+
+/// `random_active_by_type` 双后端等价（spec 2026-12-08-quality-audit）：
+/// 分层泛化面——type 等值过滤（异 type 不串）、active 过滤（pending/
+/// conflict 排除）、n=0 空集、n 上限截断；`random_active_episodic` 的
+/// 分层轴扩展（五型各自可抽）。
+#[tokio::test]
+async fn random_active_by_type_filters_type_status_and_limit() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut sem1 = nm("active semantic 甲层语义记忆");
+        sem1.type_ = MemoryType::Semantic;
+        sem1.status = MemoryStatus::Active;
+        let sem1 = b.add_memory(&sem1).await.unwrap();
+        let mut sem2 = nm("active semantic 乙层语义记忆");
+        sem2.type_ = MemoryType::Semantic;
+        sem2.status = MemoryStatus::Active;
+        let sem2 = b.add_memory(&sem2).await.unwrap();
+        let mut sem_pending = nm("pending semantic（不可抽中）");
+        sem_pending.type_ = MemoryType::Semantic;
+        b.add_memory(&sem_pending).await.unwrap();
+        let mut proc = nm("active procedural 程序记忆至少十字");
+        proc.type_ = MemoryType::Procedural;
+        proc.status = MemoryStatus::Active;
+        let proc = b.add_memory(&proc).await.unwrap();
+
+        assert!(
+            b.random_active_by_type("semantic", 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] n=0 → 空"
+        );
+        let one = b.random_active_by_type("semantic", 1).await.unwrap();
+        assert_eq!(one.len(), 1, "[{name}] LIMIT n 生效");
+        let eligible = [sem1.id.clone(), sem2.id.clone()];
+        assert!(
+            eligible.contains(&one[0].id),
+            "[{name}] 只抽 active semantic"
+        );
+        let all = b.random_active_by_type("semantic", 10).await.unwrap();
+        assert_eq!(all.len(), 2, "[{name}] pending 不串入");
+        let procs = b.random_active_by_type("procedural", 10).await.unwrap();
+        assert_eq!(procs.len(), 1, "[{name}] 异 type 不串");
+        assert_eq!(procs[0].id, proc.id, "[{name}]");
+        // 空层诚实空集（无该 type 行）
+        assert!(
+            b.random_active_by_type("user", 5).await.unwrap().is_empty(),
+            "[{name}] 空层 → 空集"
+        );
+    }
+}

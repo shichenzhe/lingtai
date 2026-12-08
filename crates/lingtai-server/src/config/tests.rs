@@ -1260,6 +1260,7 @@ fn reference_config_effective_keys() -> Vec<String> {
         "dream.schedule_secs",
         "dream.default_user",
         "dream.audit_sample",
+        "dream.quality_sample",
         "dream.upgrade_scan",
         "dream.merge_scan",
         "dream.decay_soft_days",
@@ -1364,7 +1365,7 @@ fn assert_capability_sections_documented(raw: &str) {
 }
 
 /// 参考配置件锁（本地件）：「全部文档化键可解析 + 缺省值与代码缺省
-/// 一致」——生效键集 = 全键清单（79 具名键），整件解析值与
+/// 一致」——生效键集 = 全键清单（80 具名键），整件解析值与
 /// [`ServeConfig::default`] **全等**（复制本件为 config.toml 即得缺省
 /// 行为）。
 #[test]
@@ -1418,7 +1419,7 @@ model = "vlm"
 }
 
 /// 参考配置件锁（PG 模板件）：生效键集 = 全键清单 + `storage.postgres.dsn`
-/// 占位（80 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
+/// 占位（81 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
 ///（"postgres"）与 dsn 两处），其余键生效值与代码缺省全等。
 #[test]
 fn server_example_template_parses() {

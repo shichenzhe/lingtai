@@ -397,6 +397,11 @@ pub struct DreamCfg {
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
+    /// 质量分层审计每层配额（第十一位 pass，spec
+    /// 2026-12-08-quality-audit：type 五层随机抽样 × LLM 三布尔评估，
+    /// 纯读数落 `dream.quality` 聚合事件；0 = 整级关——纯 LLM 成本
+    /// 闸门须显式开启，entity_graph 同款）。
+    pub quality_sample: usize,
     /// 升级级每轮扫描的最近 active episodic 窗口条数（无水位；0 = 关闭
     /// 升级级，含批准对账）。
     pub upgrade_scan: usize,
@@ -1135,6 +1140,7 @@ impl Default for DreamCfg {
             schedule_secs: 3600,
             default_user: "default".into(),
             audit_sample: 20,
+            quality_sample: 0,
             upgrade_scan: 2000,
             merge_scan: 1000,
             decay_soft_days: 90,
