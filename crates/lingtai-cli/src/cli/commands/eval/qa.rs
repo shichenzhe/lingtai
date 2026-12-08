@@ -62,6 +62,10 @@ pub(super) struct QaChat {
     /// 回溯 transcript `at`；by_subset 分层不挂此旗标——随
     /// --qa-judge 恒出）；关 = 前缀零漂移（零回溯调用）。
     pub(super) context_date: bool,
+    /// `--qa-context-sweep`：k-sweep 臂（spec 2026-12-08-context-sweep）
+    /// ——Some = 逐 k 值重跑 gen+judge（主链读数只反映首值基线，全曲线
+    /// 进报告 context_sweep 段）；None = 单值 context_top（零漂移）。
+    pub(super) context_sweep: Option<Vec<usize>>,
     /// `--qa-bootstrap-context`：开 = QA 生成上下文前置两路 type
     /// 过滤命中（A3-1 消费层分层模拟，[`bootstrap_context_hits`] /
     /// [`merge_bootstrap_hits`]）；关 = 上下文 = 主路命中原样（零新增

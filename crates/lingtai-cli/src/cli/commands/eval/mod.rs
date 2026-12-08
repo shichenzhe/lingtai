@@ -84,6 +84,7 @@ pub fn execute(args: EvalArgs) -> Result<()> {
         qa_bootstrap_context,
         qa_per_query,
         qa_context_top,
+        qa_context_sweep,
         qa_transcript_ctx_budget,
         sow,
         encode_quality,
@@ -123,6 +124,13 @@ pub fn execute(args: EvalArgs) -> Result<()> {
     // --qa-transcript-ctx-budget 同族依赖声明（AML 契约对照臂）
     if qa_transcript_ctx_budget.is_some() && !qa_judge {
         bail!("--qa-transcript-ctx-budget 需要 --qa-judge（只动 QA 生成上下文预算）");
+    }
+    // --qa-context-sweep 防御门：空列表 / 含 0 值早失败（k=0 = 空上下文
+    // 生成臂无意义；clap value_delimiter 对空串产空表）
+    if let Some(vals) = qa_context_sweep.as_ref() {
+        if vals.is_empty() || vals.contains(&0) {
+            bail!("--qa-context-sweep 需非空且全为正整数（如 --qa-context-sweep 1,3,5,10）");
+        }
     }
     // --dataset-file 时跳过 gen_dataset（suite 定为 clap 缺省值，不解析）；
     // 都不给 → suite 缺省 synth-zh-100，行为零漂移。报告溯源：
@@ -194,6 +202,8 @@ pub fn execute(args: EvalArgs) -> Result<()> {
             per_query: qa_per_query,
             // --qa-context-top：缺省 QA_CONTEXT_TOP（零漂移），对照臂覆盖
             context_top: qa_context_top.unwrap_or(QA_CONTEXT_TOP),
+            // --qa-context-sweep：k-sweep 臂（与 context_top 互斥经 clap）
+            context_sweep: qa_context_sweep,
             // --qa-transcript-ctx-budget：缺省 16k（零漂移），宽预算
             // 对照臂（AML 契约）覆盖
             transcript_ctx_budget: qa_transcript_ctx_budget
@@ -577,6 +587,10 @@ async fn eval_body_sow(
     //（--qa-judge 开即 Some：分层是报告面 additive 键，base/rerank 臂无
     // 日期前缀也拿得到 cat2 对照；日期前缀才归 --qa-context-date 控）
     let mut qa_by_subset: Option<BTreeMap<String, (f64, usize)>> = qa.map(|_| BTreeMap::new());
+    // --qa-context-sweep 的 per-k 累计器（(sum, n)）——旗标关恒 None
+    // 零漂移；开 = 主链读数只反映首值（基线 k），sweep 段承载全曲线
+    let mut qa_sweep: Option<BTreeMap<usize, (f64, usize)>> =
+        qa.and_then(|c| c.context_sweep.as_ref().map(|_| BTreeMap::new()));
     // 逐查询 QA 分数收集（与 by_subset 聚合同点——QA
     // 循环内逐查询 push；qa=None 时零 push，不进报告）
     let mut qa_per_query: Vec<PerQueryScore> = Vec::new();
@@ -668,97 +682,119 @@ async fn eval_body_sow(
                     None
                 };
                 let window: &[MemoryDto] = merged.as_deref().unwrap_or(&hits);
-                // 日期源事件时间化——context_date 开时逐命中
-                // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
-                // 循环后；旗标关零回溯调用零漂移）
-                let dates = if chat.context_date {
-                    let ds = hit_event_dates(backend, window, &mut qa_date_cache, chat.context_top)
-                        .await?;
-                    qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
-                    ds
-                } else {
-                    Vec::new()
-                };
-                // QA 上下文在 hits 窗后并入 transcript 块（原文
-                // 证据层与提炼层并列）。**段全文渲染模式下
-                // pipeline 臂正文换段全文**：按 hit 的
-                // session_id 从 PipelineSeed::content_of join（serve
-                // snippet 的 200 字符截断不再进上下文），渲染 eval 侧
-                // 构造（render 与 serve 同 EXTRA_TOML 同 mode，逐字一致）
-                // + 预算尾裁；memory 臂 pipe 恒 None → snippet 原样
-                // 中继（transcript_hits 恒空，路径不可达，零漂移）。
-                let mem_ctx = qa_context(window, chat.context_date, &dates, chat.context_top);
-                let tr_ctx = qa_context_transcripts(
-                    &transcript_hits,
-                    chat.context_top,
-                    pipe.as_ref(),
-                    chat.transcript_render,
-                    chrono::Utc::now(),
-                    chat.transcript_ctx_budget,
-                );
-                let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
-                    (true, true) => String::new(),
-                    (true, false) => tr_ctx,
-                    (false, true) => mem_ctx,
-                    (false, false) => format!("{mem_ctx}\n---\n{tr_ctx}"),
-                };
-                // 生成切 complete_with_usage（judge 沿
-                // complete——8-token 判分不进计量口径）；usage 逐题累计进
-                // 报告 qa_judge.token_usage。生成经
-                // [`qa_generate`]（空 content 单问重试一次；重试仍空 →
-                // 该问跳过 QA 链——qa_gen_empty 计数、检索打分照常，
-                // 不炸整评测；非空 content 失败仍硬中断）
-                if let Some(completion) = qa_generate(&chat.client, &ctx, &c.query)
-                    .await
-                    .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?
-                {
-                    qa_prompt_tokens += completion.prompt_tokens;
-                    qa_completion_tokens += completion.completion_tokens;
-                    let generated = completion.content;
-                    let verdict = chat
-                        .client
-                        .complete(
-                            JUDGE_SYSTEM_PROMPT,
-                            &judge_user(&c.query, gold, &generated),
-                            JUDGE_MAX_TOKENS,
-                        )
+                // k-sweep 臂（spec 2026-12-08-context-sweep）：同一命中集
+                // 只变进上下文条数——sweep 关 = 单值 [context_top] 循环体
+                // 恰为原行为（零漂移）；开 = 主链读数（score/per_query/
+                // by_subset）只反映首值基线，全曲线在报告 context_sweep 段
+                let sweep_vals: Vec<usize> = chat
+                    .context_sweep
+                    .clone()
+                    .unwrap_or_else(|| vec![chat.context_top]);
+                for &k in &sweep_vals {
+                    let is_base = k == sweep_vals[0];
+                    // 日期源事件时间化——context_date 开时逐命中
+                    // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
+                    // 循环后；旗标关零回溯调用零漂移）
+                    let dates = if chat.context_date {
+                        let ds = hit_event_dates(backend, window, &mut qa_date_cache, k).await?;
+                        qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
+                        ds
+                    } else {
+                        Vec::new()
+                    };
+                    // QA 上下文在 hits 窗后并入 transcript 块（原文
+                    // 证据层与提炼层并列）。**段全文渲染模式下
+                    // pipeline 臂正文换段全文**：按 hit 的
+                    // session_id 从 PipelineSeed::content_of join（serve
+                    // snippet 的 200 字符截断不再进上下文），渲染 eval 侧
+                    // 构造（render 与 serve 同 EXTRA_TOML 同 mode，逐字一致）
+                    // + 预算尾裁；memory 臂 pipe 恒 None → snippet 原样
+                    // 中继（transcript_hits 恒空，路径不可达，零漂移）。
+                    let mem_ctx = qa_context(window, chat.context_date, &dates, k);
+                    let tr_ctx = qa_context_transcripts(
+                        &transcript_hits,
+                        k,
+                        pipe.as_ref(),
+                        chat.transcript_render,
+                        chrono::Utc::now(),
+                        chat.transcript_ctx_budget,
+                    );
+                    let ctx = match (mem_ctx.is_empty(), tr_ctx.is_empty()) {
+                        (true, true) => String::new(),
+                        (true, false) => tr_ctx,
+                        (false, true) => mem_ctx,
+                        (false, false) => format!("{mem_ctx}\n---\n{tr_ctx}"),
+                    };
+                    // 生成切 complete_with_usage（judge 沿
+                    // complete——8-token 判分不进计量口径）；usage 逐题累计进
+                    // 报告 qa_judge.token_usage。生成经
+                    // [`qa_generate`]（空 content 单问重试一次；重试仍空 →
+                    // 该问跳过 QA 链——qa_gen_empty 计数、检索打分照常，
+                    // 不炸整评测；非空 content 失败仍硬中断）
+                    if let Some(completion) = qa_generate(&chat.client, &ctx, &c.query)
                         .await
-                        .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
-                    let (s, parsed) = parse_judge_form(&verdict, chat.judge_form.lenient());
-                    qa_sum += s;
-                    qa_n += 1;
-                    if !parsed {
-                        qa_fail += 1;
-                    }
-                    // 与 by_subset 同点收集——idx =
-                    // dataset.queries 下标（400-skip 在上方 continue，下标
-                    // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
-                    // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
-                    // join 自行按 subset 值拆）
-                    qa_per_query.push(PerQueryScore {
-                        idx: i,
-                        subset: c.subset.clone(),
-                        score: s,
-                    });
-                    // by_subset 分桶（随 qa 恒出）；无 subset 查询
-                    //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
-                    // 照常含（分层是切面，不是替代读数）
-                    if let Some(buckets) = qa_by_subset.as_mut() {
-                        if c.subset != SUBSET_DEFAULT {
-                            let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
+                        .with_context(|| format!("QA 生成失败（query {:?}）", c.query))?
+                    {
+                        qa_prompt_tokens += completion.prompt_tokens;
+                        qa_completion_tokens += completion.completion_tokens;
+                        let generated = completion.content;
+                        let verdict = chat
+                            .client
+                            .complete(
+                                JUDGE_SYSTEM_PROMPT,
+                                &judge_user(&c.query, gold, &generated),
+                                JUDGE_MAX_TOKENS,
+                            )
+                            .await
+                            .with_context(|| format!("judge 打分失败（query {:?}）", c.query))?;
+                        let (s, parsed) = parse_judge_form(&verdict, chat.judge_form.lenient());
+                        // sweep per-k 累计（开才 Some；parse fail 计 0.0 与
+                        // 主口径一致——读数不掺假即不删样本）
+                        if let Some(m) = qa_sweep.as_mut() {
+                            let e = m.entry(k).or_insert((0.0, 0usize));
                             e.0 += s;
                             e.1 += 1;
                         }
+                        if is_base {
+                            qa_sum += s;
+                            qa_n += 1;
+                            if !parsed {
+                                qa_fail += 1;
+                            }
+                        }
+                        // 与 by_subset 同点收集——idx =
+                        // dataset.queries 下标（400-skip 在上方 continue，下标
+                        // 缺席；parse fail 的 s 本就是 0.0——与总分同口径）；
+                        // subset 原样记录（哨兵不滤——分母与 n 同口径，事后
+                        // join 自行按 subset 值拆）
+                        if is_base {
+                            qa_per_query.push(PerQueryScore {
+                                idx: i,
+                                subset: c.subset.clone(),
+                                score: s,
+                            });
+                        }
+                        // by_subset 分桶（随 qa 恒出）；无 subset 查询
+                        //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
+                        // 照常含（分层是切面，不是替代读数）
+                        if let Some(buckets) = qa_by_subset.as_mut() {
+                            if is_base && c.subset != SUBSET_DEFAULT {
+                                let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
+                                e.0 += s;
+                                e.1 += 1;
+                            }
+                        }
+                        if is_base && qa_n % QA_PROGRESS_EVERY == 0 {
+                            eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
+                        }
+                    } else {
+                        // 重试后仍空 content：跳过该问该 k 的 QA 链（judge 不
+                        // 调用、usage 不累计、分母不含）——循环后 stderr 计数行
+                        if is_base {
+                            qa_gen_empty += 1;
+                        }
                     }
-                    if qa_n % QA_PROGRESS_EVERY == 0 {
-                        eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
-                    }
-                } else {
-                    // 重试后仍空 content：跳过该问 QA 链（judge 不调用、
-                    // usage 不累计、n/per_query/by_subset 均不含）——循环后
-                    // stderr 计数行；下方检索打分照常执行
-                    qa_gen_empty += 1;
-                }
+                } // k-sweep 循环尾
             } else {
                 qa_no_answer += 1;
             }
@@ -986,6 +1022,10 @@ async fn eval_body_sow(
                     .collect()
             }),
             bootstrap_context: chat.bootstrap_context.then_some(true),
+            // k-sweep 曲线（旗标开才 Some；主链 score 上面只反映首值基线）
+            context_sweep: chat.context_sweep.as_ref().map(|_| {
+                report::context_sweep_points(qa_sweep.as_ref().unwrap_or(&Default::default()))
+            }),
             // 两 additive 键：judge_form 恒 strict_0_1（qa 开即出——
             // 判分形态溯源）；token_usage = answerer 生成累计（judge 判分
             // 沿 complete 不计量）

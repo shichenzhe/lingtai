@@ -112,6 +112,34 @@ pub(super) struct Subsets {
 
 // ---- QA-judge 链（--qa-judge：检索 top-k → chat 生成 → judge 0/1） ----
 
+/// k-sweep 单点读数（`--qa-context-sweep` 的曲线点）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(super) struct ContextSweepPoint {
+    pub(super) k: usize,
+    pub(super) accuracy: f64,
+    pub(super) n: usize,
+    /// 相对首值（最小 k 基线）的准确率差——干扰净效应曲线。
+    pub(super) delta_vs_first: f64,
+}
+
+/// sweep 累计 map → 曲线点（k 升序，BTreeMap 天然有序；delta 基线 =
+/// 首点 accuracy；零分母点 accuracy 0.0 如实呈现）。
+pub(super) fn context_sweep_points(sums: &BTreeMap<usize, (f64, usize)>) -> Vec<ContextSweepPoint> {
+    let raw: Vec<(usize, f64, usize)> = sums
+        .iter()
+        .map(|(&k, &(s, n))| (k, if n > 0 { s / n as f64 } else { 0.0 }, n))
+        .collect();
+    let base = raw.first().map(|(_, a, _)| *a).unwrap_or(0.0);
+    raw.into_iter()
+        .map(|(k, accuracy, n)| ContextSweepPoint {
+            k,
+            accuracy,
+            n,
+            delta_vs_first: accuracy - base,
+        })
+        .collect()
+}
+
 /// QA-judge 指标块（报告顶层 `qa_judge` 键；旗标关 = [`Option::is_none`]
 /// → 键不出现，缺省报告逐字节零漂移）。`n` = 进 QA 链的查询数（HTTP 400
 /// skip、缺 answer 与生成空 content〔重试一次后仍空〕的查询
@@ -148,6 +176,11 @@ pub(super) struct QaJudgeMetrics {
     /// 旗标关 = [`Option::is_none`] → 键不出现（报告逐字节零漂移）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) bootstrap_context: Option<bool>,
+    /// `--qa-context-sweep` 读数段（spec 2026-12-08-context-sweep）：per-k
+    /// `{k, accuracy, n, delta_vs_first}`——干扰收益曲线（非单调 = 干扰
+    /// 在场证据）；旗标关 = 键不出现（缺省报告逐字节零漂移）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) context_sweep: Option<Vec<ContextSweepPoint>>,
     /// 判分形态溯源：恒 "strict_0_1"（judge 严格 0/1 打分口径——qa
     /// 开即出；后续引入其他判分形态时在此区分）；qa 关 = 随 qa_judge 键
     /// 整体缺席。
@@ -246,5 +279,38 @@ pub(super) fn print_table(report: &EvalReport) {
             "qa-judge: score {:.3} | n {} | judge_parse_fail {} | judge {}",
             q.score, q.n, q.judge_parse_fail, q.judge_model
         );
+    }
+}
+
+#[cfg(test)]
+mod context_sweep_tests {
+    use super::*;
+
+    fn m(pairs: &[(usize, f64, usize)]) -> BTreeMap<usize, (f64, usize)> {
+        pairs.iter().map(|&(k, s, n)| (k, (s, n))).collect()
+    }
+
+    /// 曲线序（k 升序）、accuracy 归一、delta 基线 = 首点、非单调如实呈现。
+    #[test]
+    fn sweep_points_order_accuracy_and_delta() {
+        // k=1 全对、k=3 一半、k=10 全错——干扰单调劣化曲线
+        let pts = context_sweep_points(&m(&[(10, 0.0, 4), (1, 4.0, 4), (3, 2.0, 4)]));
+        assert_eq!(pts.iter().map(|p| p.k).collect::<Vec<_>>(), vec![1, 3, 10]);
+        let acc: Vec<f64> = pts.iter().map(|p| p.accuracy).collect();
+        assert!((acc[0] - 1.0).abs() < 1e-12 && (acc[1] - 0.5).abs() < 1e-12 && acc[2] == 0.0);
+        assert_eq!(pts[0].delta_vs_first, 0.0, "基线点 delta 恒 0");
+        assert!((pts[1].delta_vs_first + 0.5).abs() < 1e-12);
+        assert_eq!(pts[1].n, 4);
+    }
+
+    /// 峰值在中段（宽召回益后损）与零分母点如实呈现。
+    #[test]
+    fn sweep_points_peak_and_zero_denominator() {
+        let pts = context_sweep_points(&m(&[(1, 1.0, 2), (3, 2.0, 2), (5, 1.0, 2)]));
+        assert!(pts[1].delta_vs_first > 0.0, "中段峰 = 宽召回增益");
+        assert!(pts[2].delta_vs_first < pts[1].delta_vs_first, "增益回落");
+        let pts = context_sweep_points(&m(&[(1, 1.0, 0), (3, 1.0, 2)]));
+        assert_eq!(pts[0].accuracy, 0.0, "零分母点 accuracy 0.0 如实呈现");
+        assert_eq!(pts[0].n, 0);
     }
 }
