@@ -52,8 +52,8 @@ Agent 记忆系统的根本问题：把信息从「产生它的时刻」搬运�
 | 1 | SPC 收窄版（原 #4） | dream 产出计数器零产出规则 + 单 EWMA + 固定阈值 + 告警事件 | 无（纯消费侧，契约零变更） | 已落地（2026-12-07 批次，spec 2026-12-07-monitor-sched-design.md；server 568 测试全绿，test-all 待跑） |
 | 2 | 裁决回放集（原 #2） | conflicts 四分支 + 审批事件 → prompt 改版回归门（判例遵循率） | 滚动补充 + 留出集纪律入 spec | 已落地（2026-12-08 批次，spec 2026-12-08-adjudication-replay-design.md；`lingtai eval --adjudicate-replay`，cli 377 + dream 310 测试全绿；真 LLM 读数待积累判例后跑） |
 | 3 | 信号采集与去偏（原 #1+#12 合并） | 隐式 adopted 采集、位置去偏、低权重起步；FSRS 形态等信号存量读数 | 信号存量与去偏效果读数 | 采集半边已落地（2026-12-08 批次，spec 2026-12-08-exposure-signals-design.md：`memory.exposed` 曝光分母 + feedback rank/source 溯源键；服务端采集反转免 hook）；消费半边（FSRS/feedback_net）等存量读数 |
-| 4 | QPP 后半（原 #9 降级） | 低置信元信号返回 agent（建议换问法/走 /api/graph） | — | 候选 |
-| 5 | transactive/KM 面（原 #19） | 「谁知道什么」元记忆画像 | IM push 注意力面落地 | 候选 |
+| 4 | QPP 后半（原 #9 降级） | 低置信元信号返回 agent（建议换问法/走 /api/graph） | — | 已落地（2026-12-08，spec 2026-12-08-confidence-hint-design.md：thin + rerank 分数门；no-consensus 经用户裁决出局，rerank_score_min 缺省 0.0=门关） |
+| 5 | transactive/KM 面（原 #19） | 「谁知道什么」元记忆画像 | IM push 注意力面落地 | 工单已下待记档搁置（前置未满足；见 2026-12-08-cross-domain-iteration-directive.md 工单 2） |
 | 池 | MMR 打包（#5）/ 记忆 bisect（#3）/ 分层抽样审计 / 会话预取 / 按类期限表 / 硬负例微调闭环 / 干扰收益实证 / taint 分层 / events 压缩 / IRT 加权评测 / rate-distortion 预算 / type 分层衰减率 | 约束见 B/C 桶对应行 | — | 候选 |
 
 ## 四、变更记档

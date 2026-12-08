@@ -86,6 +86,8 @@ pub struct ExplainOutcome {
     pub hits: Vec<SearchHit>,
     pub rewritten_query: Option<String>,
     pub rewritten_time: Option<TimeRange>,
+    /// 低置信元信号（additive；confident → None，wire 键缺席）。
+    pub hint: Option<LowConfidenceHint>,
 }
 
 /// transcript 通道命中（spec §1.2 返回面包络的核心侧形态）：
@@ -164,7 +166,59 @@ fn llm_rewrite_salvage(rewritten: &Option<String>, original: &str) -> bool {
 /// [`SearchEngine::hybrid_search_inner`] 的 Ok 产物形态（命中 + 带外
 /// 改写双产物）——三早退路在子函数内即组好同形值，经 `Some` 信号由
 /// 编排层直接透传返回。
-type SearchOutcome = (Vec<SearchHit>, Option<String>, Option<TimeRange>);
+type SearchOutcome = (
+    Vec<SearchHit>,
+    Option<String>,
+    Option<TimeRange>,
+    Option<LowConfidenceHint>,
+);
+
+/// 检索低置信元信号（spec 2026-12-08-confidence-hint，backlog 第 4 项
+/// QPP 降级保留半边）：confident 时 None（wire 键缺席零漂移）。
+/// reasons：`thin`（返回命中 < 3，Google "no great matches" 先例）/
+/// `rerank_score`（精排跑过且 top 分 < 阈值——RAG 生产成熟形态；精排分
+/// 跨后端可比）。suggestion 固定引导换问法或走 /api/graph（关系类问题
+/// graph_hits +3.2pp 已证）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
+pub struct LowConfidenceHint {
+    pub hint: String,
+    pub reasons: Vec<String>,
+    pub suggestion: String,
+}
+
+/// thin 判据常量（返回命中数下限；非配置面——记档于 spec §二）。
+const THIN_HITS: usize = 3;
+
+/// 低置信判定（纯函数）：`confidence_hint = false` 全关；查询空白不判
+/// thin（无判据）；分数门仅在 `rerank_score_min > 0`（缺省 0 = 门关——
+/// tei/cohere 分数域不同，未校准的阈值不装门）。
+fn low_confidence_hint(
+    q: &str,
+    hits_n: usize,
+    rerank_applied: bool,
+    rerank_top: Option<f32>,
+    t: &SearchTuning,
+) -> Option<LowConfidenceHint> {
+    if !t.confidence_hint {
+        return None;
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    if !q.trim().is_empty() && hits_n < THIN_HITS {
+        reasons.push("thin".into());
+    }
+    if rerank_applied && t.rerank_score_min > 0.0 {
+        if let Some(s) = rerank_top {
+            if f64::from(s) < t.rerank_score_min {
+                reasons.push("rerank_score".into());
+            }
+        }
+    }
+    (!reasons.is_empty()).then(|| LowConfidenceHint {
+        hint: "low".into(),
+        reasons,
+        suggestion: "rephrase-or-graph".into(),
+    })
+}
 
 /// 七阶段检索管线的显式传递载体（spec §4.2）：字段 = 原
 /// `hybrid_search_inner` 单函数内**跨阶段**传递的既有局部变量（命名
@@ -204,6 +258,11 @@ struct SearchPlan<'a> {
     explain_parts: HashMap<String, (Option<f32>, f32, Option<f32>)>,
     score_by_id: HashMap<String, f32>,
     order: Vec<String>,
+    /// 阶段 6 产物（spec 2026-12-08-confidence-hint）：精排实际跑过 +
+    /// 其 top 分（rerank 返回对的分数当前仅用于排序，此处随行捕获
+    /// 供低置信分数门）。
+    rerank_applied: bool,
+    rerank_top_score: Option<f32>,
 }
 
 impl<'a> SearchPlan<'a> {
@@ -232,6 +291,8 @@ impl<'a> SearchPlan<'a> {
             explain_parts: HashMap::new(),
             score_by_id: HashMap::new(),
             order: Vec::new(),
+            rerank_applied: false,
+            rerank_top_score: None,
         }
     }
 }
@@ -714,12 +775,13 @@ impl SearchEngine {
         view: Option<&ScopeView>,
         limit: usize,
     ) -> Result<ExplainOutcome> {
-        let (hits, rewritten_query, rewritten_time) =
+        let (hits, rewritten_query, rewritten_time, hint) =
             self.hybrid_search_inner(q, f, view, limit, true).await?;
         Ok(ExplainOutcome {
             hits,
             rewritten_query,
             rewritten_time,
+            hint,
         })
     }
 
@@ -740,12 +802,13 @@ impl SearchEngine {
         view: Option<&ScopeView>,
         limit: usize,
     ) -> Result<ExplainOutcome> {
-        let (hits, rewritten_query, rewritten_time) =
+        let (hits, rewritten_query, rewritten_time, hint) =
             self.hybrid_search_inner(q, f, view, limit, false).await?;
         Ok(ExplainOutcome {
             hits,
             rewritten_query,
             rewritten_time,
+            hint,
         })
     }
 
@@ -850,7 +913,12 @@ impl SearchEngine {
         view: Option<&ScopeView>,
         limit: usize,
         explain: bool,
-    ) -> Result<(Vec<SearchHit>, Option<String>, Option<TimeRange>)> {
+    ) -> Result<(
+        Vec<SearchHit>,
+        Option<String>,
+        Option<TimeRange>,
+        Option<LowConfidenceHint>,
+    )> {
         let start = std::time::Instant::now();
         let out = self
             .hybrid_search_inner_measured(q, f, view, limit, explain)
@@ -867,7 +935,12 @@ impl SearchEngine {
         view: Option<&ScopeView>,
         limit: usize,
         explain: bool,
-    ) -> Result<(Vec<SearchHit>, Option<String>, Option<TimeRange>)> {
+    ) -> Result<(
+        Vec<SearchHit>,
+        Option<String>,
+        Option<TimeRange>,
+        Option<LowConfidenceHint>,
+    )> {
         let mut plan = SearchPlan::new(q, view, limit, explain);
         // 阶段 1：改写（limit 钳制 + conflict/archived 早退 + 单次 LLM 改写）
         if let Some(early) = self.stage_rewrite(&mut plan, f).await? {
@@ -898,7 +971,14 @@ impl SearchEngine {
         self.stage_rerank(&mut plan, f, &by_id).await;
         // 阶段 7：命中组装 + touch 回写
         let hits = self.stage_assemble_and_touch(&plan, &by_id);
-        Ok((hits, plan.rewritten, plan.rewritten_time))
+        let hint = low_confidence_hint(
+            plan.q,
+            hits.len(),
+            plan.rerank_applied,
+            plan.rerank_top_score,
+            &plan.tuning,
+        );
+        Ok((hits, plan.rewritten, plan.rewritten_time, hint))
     }
 
     /// 阶段 1（改写）：limit 钳制 + conflict/archived 显式过滤早退 +
@@ -920,7 +1000,7 @@ impl SearchEngine {
             f.status,
             Some(MemoryStatus::Conflict) | Some(MemoryStatus::Archived)
         ) {
-            return Ok(Some((Vec::new(), None, None)));
+            return Ok(Some((Vec::new(), None, None, None)));
         }
         // 带外 rewritten_query 的 Some/None 判据与实际执行同源
         //（[`Self::rewrite_for_bm25`] 返回 None = 改写器缺席；Some = 改写
@@ -1016,7 +1096,8 @@ impl SearchEngine {
                     llm_rewrite_salvage(&rewritten, plan.q),
                 )
                 .await?;
-            return Ok(Some((hits, rewritten, plan.rewritten_time.clone())));
+            let hint = low_confidence_hint(plan.q, hits.len(), false, None, &plan.tuning);
+            return Ok(Some((hits, rewritten, plan.rewritten_time.clone(), hint)));
         };
         plan.time = time;
         // NOT 排除与 tags 过滤（M99）同归候选面滤除触发——BM25 命中
@@ -1097,8 +1178,14 @@ impl SearchEngine {
                         bm25_salvage,
                     )
                     .await?;
+                let hint = low_confidence_hint(plan.q, hits.len(), false, None, &plan.tuning);
                 return Ok((
-                    Some((hits, plan.rewritten.clone(), plan.rewritten_time.clone())),
+                    Some((
+                        hits,
+                        plan.rewritten.clone(),
+                        plan.rewritten_time.clone(),
+                        hint,
+                    )),
                     Vec::new(),
                 ));
             }
@@ -1343,6 +1430,16 @@ impl SearchEngine {
                     .collect();
                 match rr.rerank(plan.q, &texts).await {
                     Ok(pairs) => {
+                        // 分数随行捕获（spec 2026-12-08-confidence-hint）：
+                        // rerank 返回对当前仅用于排序，top 分在此捕获供
+                        // 低置信分数门（零额外调用）。
+                        plan.rerank_applied = true;
+                        plan.rerank_top_score = Some(
+                            pairs
+                                .iter()
+                                .map(|(_, s)| *s)
+                                .fold(f32::NEG_INFINITY, f32::max),
+                        );
                         // 重复 index 去重：服务端畸形返回同一 index
                         // 多次时只收首个，防 reordered 出现重复 id 挤掉尾部候选
                         let mut seen = std::collections::HashSet::new();
@@ -2151,5 +2248,58 @@ mod tests {
         assert!(p.contains("你是中文全文检索的查询改写器。把用户的自然语言问题改写为最适合 BM25 检索的关键词查询：提炼实体、术语与同义关键词，用空格分隔；保留专有名词原文；不解释、不回答问题；至多 20 个词。"));
         assert!(p.contains("当前时刻：2026-11-27T12:00:00+08:00"));
         assert!(p.contains("TIME:"));
+    }
+}
+
+#[cfg(test)]
+mod confidence_hint_tests {
+    use super::*;
+    use crate::tuning::SearchTuning;
+
+    /// 纯函数矩阵：thin（< 3 且查询非空）/ 查询空白不判 / 分数门
+    /// （阈值 0 = 关；精排未跑不判）/ 总开关关 = None / confident = None。
+    #[test]
+    fn low_confidence_hint_matrix() {
+        let t = SearchTuning::default(); // confidence_hint=true, rerank_score_min=0.0
+        let thin = low_confidence_hint("怎么部署", 2, false, None, &t).unwrap();
+        assert_eq!(thin.reasons, vec!["thin".to_string()]);
+        // 充足命中 → confident（None）
+        assert!(low_confidence_hint("怎么部署", 3, false, None, &t).is_none());
+        // 查询空白 → 无判据
+        assert!(low_confidence_hint("   ", 1, false, None, &t).is_none());
+        // 分数门：缺省 0 = 关（未校准不装门）
+        assert!(
+            low_confidence_hint("q", 2, true, Some(0.01), &t)
+                .unwrap()
+                .reasons
+                .len()
+                == 1
+        );
+        // 校准后开门：top 分低于阈值 → rerank_score
+        let mut t2 = t;
+        t2.rerank_score_min = 0.5;
+        let both = low_confidence_hint("q", 2, true, Some(0.3), &t2).unwrap();
+        assert!(
+            both.reasons.contains(&"thin".to_string())
+                && both.reasons.contains(&"rerank_score".to_string())
+        );
+        // 精排高分 → 仅 thin
+        assert_eq!(
+            low_confidence_hint("q", 2, true, Some(0.9), &t2)
+                .unwrap()
+                .reasons,
+            vec!["thin".to_string()]
+        );
+        // 精排未跑 → 分数门不判（无裁判不裁）
+        assert_eq!(
+            low_confidence_hint("q", 2, false, Some(0.3), &t2)
+                .unwrap()
+                .reasons,
+            vec!["thin".to_string()]
+        );
+        // 总开关关 = None
+        let mut t3 = t;
+        t3.confidence_hint = false;
+        assert!(low_confidence_hint("q", 0, true, Some(0.1), &t3).is_none());
     }
 }

@@ -640,6 +640,7 @@ impl MemoryBackend for RestBackend {
             hits: resp.hits,
             graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
             transcript_hits: (!resp.transcript_hits.is_empty()).then_some(resp.transcript_hits),
+            retrieval: None, // v1 边界：rest 网关不解析 serve 的 additive 键（旧 serve 兼容）
         })
     }
 
@@ -666,6 +667,7 @@ impl MemoryBackend for RestBackend {
             hits: resp.hits,
             graph_hits: (!resp.graph_hits.is_empty()).then_some(resp.graph_hits),
             transcript_hits: (!resp.transcript_hits.is_empty()).then_some(resp.transcript_hits),
+            retrieval: None, // v1 边界：rest 网关不解析 serve 的 additive 键（旧 serve 兼容）
         })
     }
 

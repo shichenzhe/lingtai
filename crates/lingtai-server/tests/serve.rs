@@ -4464,11 +4464,18 @@ async fn api_search_explain_rewritten_query_top_level_and_default_shape() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(hits[0].get("explain").is_some(), "explain=1 每条附分解");
 
-    // 无 explain：顶层形状零变化（仅 hits 键）——改写照常发生但不可见
+    // 无 explain：改写产物不可见（rewritten_* 缺席；retrieval 为 additive
+    // 低置信键，thin 场景可在场）
     let resp = get(&app, &format!("/api/search?q={q}")).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
-    assert_eq!(body.as_object().unwrap().len(), 1, "顶层仅 hits：{body:?}");
+    assert!(
+        body.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k == "hits" || k == "retrieval"),
+        "非 explain 仅 hits/retrieval：{body:?}"
+    );
     assert_eq!(body["hits"].as_array().unwrap().len(), 1);
 
     assert_eq!(
@@ -4616,11 +4623,18 @@ async fn api_search_explain_rewritten_time_top_level_and_skip_none() {
         "时间窗在语料 created_at 之前 → 命中被时间档滤空：{body:?}"
     );
 
-    // 非 explain：带外归一丢——顶层仅 hits 键（形状零变化）
+    // 非 explain：带外归一丢（rewritten_* 缺席；retrieval 为 additive
+    // 低置信键，thin 场景可在场）
     let resp = get(&app, &format!("/api/search?q={q}")).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = json_body(resp).await;
-    assert_eq!(body.as_object().unwrap().len(), 1, "顶层仅 hits：{body:?}");
+    assert!(
+        body.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k == "hits" || k == "retrieval"),
+        "非 explain 仅 hits/retrieval：{body:?}"
+    );
     assert!(body["hits"].as_array().unwrap().is_empty());
 
     // 单行产物（无 TIME: 次行）→ skip-None：rewritten_query 照在、

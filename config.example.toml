@@ -320,6 +320,11 @@ exposure_log = true           # 检索曝光记档（spec 2026-12-08-exposure-si
                              # 用户面检索（REST /api/search 与 MCP
                              # memory_search）每次落一条 memory.exposed 事件
                              #（带 rank 的曝光分母——去偏/FSRS 燃料）；false =
+confidence_hint = true       # 检索低置信元信号（spec 2026-12-08-confidence-hint）：
+                             # thin（返回 < 3）时响应附 retrieval 键；false = 恒缺席
+rerank_score_min = 0.0        # rerank 分数门阈值：精排 top 分 < 此值 → hint 加
+                             # rerank_score；缺省 0 = 门关（tei/cohere 分数域
+                             # 不同，校准后开——未校准不装门）
                              # no-op（events 增速的运维逃生舱）
 recency_weight = 0.1        # recency 加权强度 w_r：融合分（及纯 BM25 降级
                             # 路径分）乘 1 + w_r·exp(-days_ago/τ) + w_c·

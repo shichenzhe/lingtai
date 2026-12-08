@@ -353,6 +353,8 @@ fn wire(
         transcript_budget_tokens: cfg.search.transcript_budget_tokens,
         adjacent_w: cfg.search.adjacent_w,
         transcript_render: cfg.search.transcript_render,
+        confidence_hint: cfg.search.confidence_hint,
+        rerank_score_min: cfg.search.rerank_score_min,
     };
     lt.apply_search_tuning(tuning);
     if !type_weights.is_identity() {

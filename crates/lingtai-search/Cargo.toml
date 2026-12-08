@@ -16,6 +16,8 @@ lingtai-llm.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 serde.workspace = true
+# LowConfidenceHint 进 MCP outputSchema（rmcp 从返回类型生成）
+schemars.workspace = true
 metrics = "0.25.1"
 
 [dev-dependencies]

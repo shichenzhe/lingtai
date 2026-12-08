@@ -320,6 +320,7 @@ pub(super) async fn search(
                 outcome.hits,
                 outcome.rewritten_query,
                 outcome.rewritten_time,
+                outcome.hint,
             )
         })
     } else {
@@ -338,9 +339,9 @@ pub(super) async fn search(
                     .await
             }
         };
-        h.map(|o| (o.hits, o.rewritten_query, o.rewritten_time))
+        h.map(|o| (o.hits, o.rewritten_query, o.rewritten_time, o.hint))
     };
-    let (mut hits, rewritten_query, rewritten_time) = match searched {
+    let (mut hits, rewritten_query, rewritten_time, hint) = match searched {
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
@@ -460,6 +461,13 @@ pub(super) async fn search(
                         .unwrap()
                         .insert("transcript_hits".into(), v);
                 }
+                // 低置信元信号（spec 2026-12-08-confidence-hint）：
+                // confident → 键缺席（additive 零漂移）
+                if let Some(h) = &hint {
+                    if let Ok(v) = serde_json::to_value(h) {
+                        body.as_object_mut().unwrap().insert("retrieval".into(), v);
+                    }
+                }
                 (StatusCode::OK, Json(body)).into_response()
             }
             Err(e) => error_response(e),
@@ -488,6 +496,13 @@ pub(super) async fn search(
             // rewritten_query 仅改写发生时出现在顶层（缺省不出现
             // ——explain=0 / 无改写两路响应形状零漂移）
             let mut body = serde_json::json!({ "hits": dtos });
+            // 低置信元信号（spec 2026-12-08-confidence-hint）：confident →
+            // 键缺席（additive 零漂移）；explain 口同面
+            if let Some(h) = &hint {
+                if let Ok(v) = serde_json::to_value(h) {
+                    body.as_object_mut().unwrap().insert("retrieval".into(), v);
+                }
+            }
             if let Some(rq) = &rewritten_query {
                 body.as_object_mut().unwrap().insert(
                     "rewritten_query".into(),

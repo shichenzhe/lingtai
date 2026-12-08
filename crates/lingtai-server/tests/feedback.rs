@@ -631,3 +631,54 @@ async fn search_records_exposure_event() {
     );
     assert_eq!(hits[0]["rank"], 1, "首命中序位 1");
 }
+
+/// 低置信元信号（spec 2026-12-08-confidence-hint）：thin 判据（返回
+/// < 3）→ 响应 retrieval additive 键在场；与曝光事件同请求双断言。
+#[tokio::test]
+async fn search_thin_hits_carry_retrieval_hint() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
+    let state = AppState {
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    let app = build_router(state);
+    let t = make_memory(&app, "", None).await;
+    let resp = req(
+        &app,
+        "POST",
+        &format!("/api/memories/{t}/status"),
+        &[("content-type".to_string(), "application/json".to_string())],
+        r#"{"status":"active"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // 冷僻查询：零/极少命中 → thin
+    let resp = req(
+        &app,
+        "GET",
+        "/api/search?q=%E9%9D%9E%E5%B8%B8%E8%A7%81zzzqq",
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    let r = v["retrieval"].as_object().expect("thin → retrieval 键在场");
+    assert_eq!(r["hint"], "low");
+    assert_eq!(r["reasons"][0], "thin");
+    assert_eq!(r["suggestion"], "rephrase-or-graph");
+}

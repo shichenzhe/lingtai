@@ -468,6 +468,7 @@ impl MemoryBackend for DirectBackend {
             hits: out,
             graph_hits: (!graph_hits.is_empty()).then_some(graph_hits),
             transcript_hits: (!transcript_hits.is_empty()).then_some(transcript_hits),
+            retrieval: outcome.hint,
         })
     }
 
