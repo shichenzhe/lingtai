@@ -1945,4 +1945,19 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         lingtai_store::backend::StoreBackend::event_daily_counts(self.inner.as_ref(), kinds, days)
             .await
     }
+    // R8-C 契约扩口（编译期强制补齐）——纯转发
+    async fn list_events_filtered(
+        &self,
+        q: &lingtai_store::query_ir::EventQuery<'_>,
+        offset: u32,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<lingtai_store::backend::Event>, u64)> {
+        lingtai_store::backend::StoreBackend::list_events_filtered(
+            self.inner.as_ref(),
+            q,
+            offset,
+            limit,
+        )
+        .await
+    }
 }

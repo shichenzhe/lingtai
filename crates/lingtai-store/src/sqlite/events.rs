@@ -244,4 +244,54 @@ impl SqliteStore {
         }
         Ok(out)
     }
+
+    /// 审计浏览窗口（trait 面 [`StoreBackend::list_events_filtered`]）：
+    /// WHERE 单源 query_ir::build_events_where，行查询与 COUNT 两消费面
+    /// 同栈；at TEXT 字典序即时间序（event_daily_counts 同口径）。
+    pub(crate) fn list_events_filtered(
+        &self,
+        q: &crate::query_ir::EventQuery<'_>,
+        offset: u32,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<crate::backend::Event>, u64)> {
+        use super::memories::sv_binds;
+        use rusqlite::types::Value as Sv;
+        let (where_clause, ir_binds) =
+            crate::query_ir::build_events_where(q, &crate::query_ir::SqliteDialect);
+        let base = ir_binds.len();
+        let lim = crate::query_ir::SqliteDialect.placeholder(base + 1);
+        let off = crate::query_ir::SqliteDialect.placeholder(base + 2);
+        let sql = format!(
+            "SELECT id, kind, actor, payload, at FROM events{where_clause}
+             ORDER BY at DESC, id ASC LIMIT {lim} OFFSET {off}"
+        );
+        let csql = format!("SELECT COUNT(*) FROM events{where_clause}");
+        let mut binds: Vec<Sv> = sv_binds(&ir_binds);
+        binds.push(Sv::Integer(i64::from(limit)));
+        binds.push(Sv::Integer(i64::from(offset)));
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| {
+                let payload: Option<String> = r.get(3)?;
+                Ok(crate::backend::Event {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    actor: r.get(2)?,
+                    payload: payload
+                        .and_then(|p| serde_json::from_str(&p).ok())
+                        .unwrap_or(serde_json::Value::Null),
+                    at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // COUNT 不带分页两参（同 WHERE 栈，独立构造绑定）
+        let cbinds: Vec<Sv> = sv_binds(&ir_binds);
+        let crefs: Vec<&dyn rusqlite::ToSql> =
+            cbinds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let total: u64 = conn.query_row(&csql, crefs.as_slice(), |r| r.get::<_, i64>(0))? as u64;
+        Ok((rows, total))
+    }
 }

@@ -312,6 +312,61 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
     (where_clause, binds)
 }
 
+/// 审计浏览过滤面（R8-C/M115）：kinds 空切片 = 全 kind（省子句，与
+/// MemQuery.types 的 Option 语义区分——无「正面空集恒假」态）；actor
+/// 精确等值；range 绑 at 列（TimeRange [since, until) 语义随源）。
+pub struct EventQuery<'a> {
+    pub kinds: &'a [String],
+    pub actor: Option<&'a str>,
+    pub range: Option<&'a TimeRange>,
+}
+
+/// WHERE 片段构造：kind IN → actor 等值 → at 区间。返回 where 子句与
+/// 绑定参数（绑定序 = 占位编号序；不含 limit/offset——与行查询/COUNT
+/// 两消费面同栈单源）。
+pub fn build_events_where(q: &EventQuery, d: &dyn Dialect) -> (String, Vec<BoundArg>) {
+    let mut n = 0usize;
+    macro_rules! ph {
+        () => {{
+            n += 1;
+            d.placeholder(n)
+        }};
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut binds: Vec<BoundArg> = Vec::new();
+    if !q.kinds.is_empty() {
+        let mut phs = Vec::with_capacity(q.kinds.len());
+        for _ in q.kinds {
+            phs.push(d.text_cast(&ph!()));
+        }
+        parts.push(format!("kind IN ({})", phs.join(", ")));
+        binds.extend(q.kinds.iter().map(|k| BoundArg::Text(k.clone())));
+    }
+    if let Some(a) = q.actor {
+        let p = ph!();
+        parts.push(format!("actor = {}", d.text_cast(&p)));
+        binds.push(BoundArg::Text(a.to_string()));
+    }
+    if let Some(r) = q.range {
+        if let Some(b) = d.since_arg(r) {
+            let p = ph!();
+            parts.push(format!("at >= {}", d.ts_cast(&p)));
+            binds.push(b);
+        }
+        if let Some(b) = d.until_arg(r) {
+            let p = ph!();
+            parts.push(format!("at < {}", d.ts_cast(&p)));
+            binds.push(b);
+        }
+    }
+    let clause = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", parts.join(" AND "))
+    };
+    (clause, binds)
+}
+
 /// scope 段列表的 OR 组合内段（正面/否定外裹共用）：精确段等值、前缀段
 /// substr 字符窗等值（窗宽 = 字符数）。
 fn seg_frags(

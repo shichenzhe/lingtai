@@ -751,6 +751,17 @@ impl StoreBackend for PgStore {
         self.list_dream_run_events(run_id, limit).await
     }
 
+    /// 审计浏览窗口（trait 面 [`StoreBackend::list_events_filtered`]，
+    /// R8-C/M115）——纯转发。
+    async fn list_events_filtered(
+        &self,
+        q: &crate::query_ir::EventQuery<'_>,
+        offset: u32,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<crate::backend::Event>, u64)> {
+        self.list_events_filtered(q, offset, limit).await
+    }
+
     // ---- webhooks 六法（v19）——与 SQLite 逐语义
     // 等价（kinds JSONB ↔ TEXT JSON 串；enabled BOOLEAN ↔ INTEGER；行
     // 解码 kinds 损坏 fail-open 空集同款） ----

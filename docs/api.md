@@ -12,14 +12,14 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 70 route entries / 84 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance, users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
+| REST | `http://<host>:8420/api/...` | 71 route entries / 85 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
-| Web UI | `http://<host>:8420/` | 30 routes + the `/app` workbench (16 pages) | two faces: zero-JS server-rendered console (review, stats, admin faces) + the `/app` static workbench: search / review batch+veto / stats invalidation / entities / profile self-service |
+| Web UI | `http://<host>:8420/` | 30 routes + the `/app` workbench (17 pages) | two faces: zero-JS server-rendered console (review, stats, admin faces) + the `/app` static workbench: search / review batch+veto / stats invalidation / entities / profile self-service |
 | CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (70 route entries / 84 method handlers)
+## 1. REST (71 route entries / 85 method handlers)
 
-Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 59 route entries / 70 handlers (the ack + due routes; the entities admin four; the `/api/me` self-service pair; the `/api/scope-facets` route) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + `/metrics` from `lib.rs`: 1 / 1. `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: an earlier count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
+Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 60 route entries / 71 handlers (the ack + due routes; the entities admin four; the `/api/me` self-service pair; the `/api/scope-facets` route; the `/api/audit` governance browser) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + `/metrics` from `lib.rs`: 1 / 1. `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: an earlier count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
 
 Conventions that hold across the whole `/api` surface:
 
@@ -305,11 +305,12 @@ Gate order and outcomes:
   - `after` = an events ULID cursor (absent/empty = from the head — same gauge as the core primitive; an opaque cursor, no format validation); `limit` defaults to 100, clamped [1,500] (a non-numeric/negative value is rejected 400 by the Query extractor);
   - rows are `{id, kind, actor, payload, at}` ascending from the cursor (`Event` carries no serde derive → hand-assembled `json!`, the stats-handler precedent);
   - `next` = the **raw batch's** last id (null on an empty batch) — kind filtering does not roll the cursor back (the webhook face's gauge: filtered kinds still advance the cursor), so feeding it back as `after` pages forward with no loss and no re-read;
-  - the authenticated global gate (the stats posture — the tree's auth_mw 401-retires early, no per-scope judgment).
+  - the authenticated global gate (the stats posture — the tree's auth_mw 401-retires early, no per-scope judgment);
+  - audit browsing (super admin, full payload, all kinds, time-windowed) → `/api/audit` (§1.8).
 - `/api/l0` serves the L0 session digest and answers 404 when `[gen] l0 = false` (capability not exposed).
 - `/metrics` — Prometheus text exposition scraped by standard pull collectors. The response carries `Content-Type: text/plain; version=0.0.4; charset=utf-8`; `# TYPE` lines only (macro-recorded metrics carry no descriptions, so no `# HELP`). Families: `lingtai_http_requests_total` (labels `method`/`route`/`status`), `lingtai_http_request_duration_seconds` (label `route`), `lingtai_dream_llm_tokens_total` (labels `pass`/`direction` — prompt/completion token tally per dream pass, plus `l0` / `query_rewrite`), `lingtai_dream_pass_duration_seconds` (label `pass`), `lingtai_search_duration_seconds`, `lingtai_scheduler_ticks_total` (label `scheduler`), `lingtai_webhook_deliveries_total` (label `result`). Cardinality guard: the `route` label is the **route template** (`/api/memories/{id}` — never the concrete id; unmatched requests and the 404 fallback read `unmatched`). The HTTP counting layer is the outermost middleware — 401/404 responses are observed too. Counters are process-lifetime (Prometheus scrape convention: `rate()` handles restart resets). With auth on, the unauthenticated gate answers **401** with `WWW-Authenticate: Bearer` (machine-face shape — a 302 to the login page would feed scrapers HTML).
 
-### 1.8 governance: ACL, project-team, teams, scope-meta
+### 1.8 governance: ACL, project-team, teams, scope-meta, audit browser
 
 | Route | Method | Permission | Summary |
 |---|---|---|---|
@@ -322,10 +323,14 @@ Gate order and outcomes:
 | `/api/teams/{team}/members/{user}` | PUT/DELETE | super admin | role upsert (first member creates the team) / idempotent remove |
 | `/api/scope-meta` | GET | super admin | visibility-tier rows ascending |
 | `/api/scope-meta/{scope}` | PUT/DELETE | super admin | tier upsert (ceiling-validated) / fall back to internal |
+| `/api/audit` | GET | super admin | audit event browser — full-payload rows `{events, total, kinds}`; filters kind×N (comma-separated, closed whitelist, unknown → 400), actor, since/until (RFC3339) |
 
 - **project-team** — the target-resolution table for promote L2: `PUT` body `{team}` upserts and returns the row DTO; `DELETE` is idempotent 204. `PUT` carries the GitLab-style ceiling validation (a private target team with a more open project tier → **409**, shape below).
 - **teams** — the member roster is authorization data (it decides who can see a `team:<name>` subtree): a missing tier row reads `internal`; member rows `{team, user, role, created_at, modified_at}` ascending; `PUT` body `{role}` upserts and returns the row DTO; `DELETE` idempotent 204. Audited `team.member_added` / `team.member_role_changed` / `team.member_removed`.
 - **scope-meta** — the visibility-tier write face: `PUT` body `{visibility}` upserts and returns `{scope, visibility}` — ceiling-validated, violations 409 with details; `DELETE` drops the row = back to the default `internal` (the project side validated as a tier-change to internal), idempotent 204. Audited `scope_meta.visibility_changed`.
+- **`/api/audit` kind whitelist** — the audit browser's `kind` filter is a **closed whitelist** (`AUDIT_KINDS`, 57 kinds): the composition root aggregates every domain's event constants (memories / memory proposals-feedback-due / conflicts / monitor-retention / user account incl. `user.login_failed` and `user.purged` / dream's eleven passes / webhook incl. `webhook.skipped`+`webhook.disabled` / entities / team+scope-meta / handoffs / `transcripts.purged`); an unknown kind → **400**, never a silent empty set. Kinds the table misses stay fully visible unfiltered (whitelist gaps cost filtering only, not visibility), and a new event kind landing in the ledger must be added here in the same change.
+- **`/api/audit` envelope and time bounds** — rows carry the **full payload** (no projection — the Langfuse audit-log posture; contrast `/api/events`, whose authed stream stays id-key projected), envelope `{events, total, kinds}` where `kinds` echoes the whitelist as the front-end dropdown's single source. `since`/`until` are RFC3339 with a timezone offset and form the **half-open interval `[since, until)`** bound to the `at` column — **not** the closed `[since, until]` of the memories face (which bounds `created_at`): a row whose `at` equals the `until` value exactly is **excluded**, so passing an event's own timestamp as `until` drops that row.
+- **`/api/audit` paging and order** — `total` is decoupled from the paging window; `limit` defaults to 50 clamped [1,200], `offset` windows the filtered set; rows sort `at DESC, id ASC` (newest first, ULID breaking ties). Gates: unauthenticated → 401, authenticated non-super-admin → 403, auth-off trusted state open (the users-family gate posture).
 
 **Tier-ceiling 409 shape** — shared by all four ceiling write points (`PUT /api/scope-meta/{project:…}` tier change / `PUT /api/scope-meta/{team:…}` tightening / `PUT /api/project-team/{project}` attach / `DELETE /api/scope-meta/{project:…}` falling back to internal; the team side's DELETE is exempt — falling back to internal can never violate):
 
@@ -592,7 +597,7 @@ The current inventory (names are the wire literals):
 The Web UI is **two faces**:
 
 - **The server-rendered zero-JS face** — the 30-route table below (html_escape full coverage; POST action routes are 303-PRG forms). Historical core, still live and unchanged in shape.
-- **The static workbench at `/app/*`** — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (16): search, memories, memory detail, entities (entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (the auto-invalidation quality segment), profile (own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks — mirrors the management faces and is super-admin-gated.
+- **The static workbench at `/app/*`** — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (17): search, memories, memory detail, entities (entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (the auto-invalidation quality segment), profile (own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks, audit — mirrors the management faces and is super-admin-gated.
 
 GET pages (12):
 

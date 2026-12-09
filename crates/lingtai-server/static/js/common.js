@@ -242,6 +242,7 @@ export const MENU = [
   ["/app/users", "user", t("nav.users")],
   ["/app/teams", "team", t("nav.teams")],
   ["/app/webhooks", "hook", t("nav.webhooks")],
+  ["/app/audit", "doc", t("nav.audit")],
 ];
 
 const ICONS = {

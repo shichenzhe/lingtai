@@ -251,4 +251,69 @@ impl PgStore {
             })
             .collect()
     }
+
+    /// 审计浏览窗口（trait 面 [`StoreBackend::list_events_filtered`]，
+    /// R8-C/M115）：WHERE 单源 query_ir::build_events_where（PgDialect），
+    /// 行查询与 COUNT 同 WHERE 栈一次返回；`at DESC, id ASC` 确定性次序
+    /// （同 [`Self::list_recent_events`]）；payload 读出同
+    /// [`Self::list_events_since`]（`payload::text` → JSON 值，NULL → Null）。
+    pub(crate) async fn list_events_filtered(
+        &self,
+        q: &crate::query_ir::EventQuery<'_>,
+        offset: u32,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<crate::backend::Event>, u64)> {
+        let (where_clause, ir_binds) =
+            crate::query_ir::build_events_where(q, &crate::query_ir::PgDialect);
+        // 分页窗口（恒在场）：占位编号顺延绑定数（绑定序 = 编号序）
+        let base = ir_binds.len();
+        let lim = crate::query_ir::PgDialect.placeholder(base + 1);
+        let off = crate::query_ir::PgDialect.placeholder(base + 2);
+        let sql = format!(
+            "SELECT id, kind, actor, payload::text, at FROM events{where_clause}
+             ORDER BY at DESC, id ASC LIMIT {lim} OFFSET {off}"
+        );
+        let mut qr = sqlx::query(&sql);
+        qr = super::memories::pg_bind_args(qr, &ir_binds);
+        let rows = qr
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(&self.pool)
+            .await
+            .context("list events filtered")?;
+        let events = rows
+            .iter()
+            .map(|r| {
+                let id: String = r.try_get(0).context("decode id")?;
+                let payload_text: Option<String> = r.try_get(3).context("decode payload")?;
+                let payload = match payload_text {
+                    Some(s) => serde_json::from_str(&s)
+                        .with_context(|| format!("decode event payload for id {id}"))?,
+                    None => serde_json::Value::Null,
+                };
+                Ok(crate::backend::Event {
+                    id,
+                    kind: r.try_get(1).context("decode kind")?,
+                    actor: r.try_get(2).context("decode actor")?,
+                    payload,
+                    at: ts_str(&r.try_get::<DateTime<Utc>, _>(4).context("decode at")?),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // COUNT 同 WHERE 栈（不带分页两参；绑定映射照 count_memories_ranged）
+        let csql = format!("SELECT COUNT(*) FROM events{where_clause}");
+        let mut qc = sqlx::query_scalar::<_, i64>(&csql);
+        for a in &ir_binds {
+            qc = match a {
+                crate::query_ir::BoundArg::Text(s) => qc.bind(s.clone()),
+                crate::query_ir::BoundArg::Int(i) => qc.bind(*i),
+                crate::query_ir::BoundArg::DateTime(dt) => qc.bind(*dt),
+            };
+        }
+        let total: i64 = qc
+            .fetch_one(&self.pool)
+            .await
+            .context("count events filtered")?;
+        Ok((events, total.max(0) as u64))
+    }
 }

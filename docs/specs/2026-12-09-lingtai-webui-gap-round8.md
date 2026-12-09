@@ -51,6 +51,7 @@
 | 业界参照与默认裁决 | Langfuse audit log = 管理员专用 + kind/actor/时间过滤 + 分页；GitHub audit log 同形态。默认：① 新超管门 `GET /api/audit?kind=&actor=&since=&until=&limit=&offset=`——全 kind 审计浏览（含 id-key 投影之外的完整 payload：审计是治理面，actor/payload 原文对超管可见，Langfuse 同态）；kind 白名单枚举校验非法 400（沿 parse_order 白名单铁则）；② 新页 `/app/audit` 入 Administration 组——kind/actor 下拉（从返回行集 facet 或全 kind 常量单源）+ 时间范围 + 分页 + 相对时间 + payload 行展开 JSON 美化 |
 | 数据面 | 新 store 契约方法 `list_events_filtered`（kind 多值/actor/since/until/offset 窗）——**无缺省实现**，query_ir 谓词单源，双方言等价测试随动（沿 M108/M113 先例）；超管门（管理面 `management_denied` 形态，审计是治理呈现面非数据面）；X-Total-Count 响应头沿 M113 形态（COUNT 同栈 join） |
 | 验收 | 超管在 /app/audit 可过滤出某 kind/actor 的事件流并翻页；非超管 403；与 stats events_tail / audit 页抽查同一事件三方读数一致；非法 kind 400 |
+| **落地（b38/M115，2026-12-09）** | ✅ store 契约 `list_events_filtered`（无缺省实现；query_ir `EventQuery`+`build_events_where` 谓词单源；行查询与 COUNT 同 WHERE 栈单方法返回 `(Vec<Event>, u64)`——沿 M113 双方法是裸数组冻结面所迫，本端点无此约束故单方法；mock 桥三处纯转发）+ sqlite/pg 双实现（at TEXT 字典序=时间序 / TIMESTAMPTZ DateTime 绑定）+ 六臂等价测试双后端真跑；serve 新超管门 `GET /api/audit`（guard `audit_management_denied` + **AUDIT_KINDS 57 项白名单** serve 组合根聚合跨域事件常量，复核 grep 抓 3 遗漏域补齐；非法 kind/RFC3339 → CoreError::Invalid 400）+ 包络 `{events,total,kinds}`（kinds facet = 前端下拉全 kind 常量单源——对账本「X-Total-Count 沿 M113」的记档偏离：新端点无裸数组冻结面且 kinds 必须进包络，total 随包络返回）；**kind 多值 = 逗号分段**（复用 split_multi_param——plan 原裁决「重复键聚合」在 serde_urlencoded 下无可用路径，单值必 400，实现者实测复现后纠正，审查者三证据支持）；前端 /app/audit 页（kind 下拉包络单源 + actor datalist 行集聚合 + since/until datetime-local + payload 行内 lt-pre JSON 展开 + total 分页解耦）+ MENU Administration 组入导航（命令面板自动收录）+ i18n 14 键双语 + ui.rs shell_title_key + ui.yml + static_ui m115 冒烟；docs 双语四处（计数 71 / §1.8 表行含半开区间显式声明 / bullets / §1.7 指针）。行为证据：临时 serve curl 十臂（total=5 过滤/白名单 400/半开未来窗 0 行/403/逗号多值并集/分页 total 解耦/payload 含非投影 scope 键）。**Minor 挂账（终审判定记档随行）**：① events payload 解码不对称（sqlite fail-open vs pg fail-closed——沿 list_events_since 族既有不对称，后续批次整族统一，单点修会造第三种口径）② tie-break `id ASC` 无同 at 双行测试臂（排序子句两后端逐字同栈无方言差异面，低风险）③ actor×kind×range 组合谓词零测试臂（子句 AND 组合路径未锁定，后续测试补强批）。 |
 
 ### R8-D：dream runs 观测——离线管道 run 历史呈现
 
@@ -84,7 +85,7 @@
 | 批 | 主题 | 条目 | 后端改动 |
 |---|---|---|---|
 | b37（M114） | 写入与反馈闭环包 | R8-A + R8-B | 零——✅ **已落地（2026-12-09）**——新建表单（openCompose + html_type 透传 + 空态 CTA 按钮化）+ 检索反馈（行内 👍/👎 + rank 全结果集位次）；i18n 21 键双语守卫随动 + static_ui 两测试；行为证据 = 临时 serve 全链 curl + events payload 核 |
-| b38（M115） | 审计浏览页 | R8-C | store 契约 + serve 新端点 |
+| b38（M115） | 审计浏览页 | R8-C | store 契约 + serve 新端点——✅ **已落地（2026-12-09）**：`list_events_filtered` 谓词单源（query_ir）+ AUDIT_KINDS 57 项白名单 + `/api/audit` 超管门（包络 {events,total,kinds}，kind 逗号分段）+ /app/audit 页 + i18n 14 键 + 双后端六臂等价测试；行为证据 curl 十臂 |
 | b39（M116） | dream runs 观测 | R8-D | 零 |
 | b40（M117） | 导航与可发现性包 | R8-E | profile additive is_super 键 |
 | b41（M118） | 系统观测包 | R8-F | 两个新只读端点 |
