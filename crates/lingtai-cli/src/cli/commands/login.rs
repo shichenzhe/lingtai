@@ -544,6 +544,7 @@ mod tests {
             let lt_for_ids = Arc::clone(&lt);
             let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt_for_ids)));
             let state = AppState {
+                system_config: Default::default(),
                 lt,
                 governance: lingtai_server::governance::GovernanceGate::default(),
                 session_summary: lingtai_server::session_summary::GenState::default(),

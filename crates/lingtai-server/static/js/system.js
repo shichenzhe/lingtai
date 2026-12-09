@@ -1,0 +1,143 @@
+// 系统观测（M118/R8-F，超管门）：能力开关卡（GET /api/system/config
+// 白名单脱敏视图——六组分组小表）+ 备份快照卡（GET /api/system/backup
+// 清单 + 保留上限 + 最近成功）。非超管 403 走 guard 横幅既有形态（audit.js 口径）。
+import { $, api, esc, init, relAt } from "./common.js";
+import { t } from "./i18n.js";
+
+const state = { loading: false, cfg: null, backup: null };
+
+const app = init({
+  active: "/app/system", area: t("nav.group.admin"), crumb: t("nav.system"),
+  title: t("system.title"),
+});
+const { guard } = app;
+
+// 布尔点标（brief 定形：green/default 两态——能力与 secrets 各一套词）
+const onOff = (b) => b
+  ? `<span class="lt-tag green">${t("system.on")}</span>`
+  : `<span class="lt-tag default">${t("system.off")}</span>`;
+const secretTag = (b) => b
+  ? `<span class="lt-tag green">${t("system.secret.on")}</span>`
+  : `<span class="lt-tag default">${t("system.secret.off")}</span>`;
+
+// 字节人类可读（B 起，KiB 以上一位小数）
+const fmtBytes = (n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  let x = v;
+  while (x >= 1024 && i < units.length - 1) { x /= 1024; i += 1; }
+  return `${i === 0 ? x : x.toFixed(1)} ${units[i]}`;
+};
+
+const row = (label, value) =>
+  `<tr><td class="strong">${label}</td><td>${value}</td></tr>`;
+
+// 分组小节：小标题 + 两列小表（runs kinddist 同款无框形态）+ 可选脚注
+const group = (title, rows, note) => `
+<div><div class="text-body-3" style="margin-bottom:6px">${title}</div>
+  <table class="lt-table"><tbody>${rows}</tbody></table>
+  ${note ? `<div class="text-body-3" style="margin-top:6px">${note}</div>` : ""}</div>`;
+
+// 能力开关键序（capability 组 + metrics 位；标识符原文呈 code）
+const CAP_KEYS = ["llm_chat", "llm_chat_small", "llm_embedding", "llm_reranker",
+  "llm_vision", "metrics_enabled"];
+// secrets 九位布尔键序（值永不下发，仅「已配置」位）
+const SECRET_KEYS = ["llm_chat_api_key", "llm_embedding_api_key", "llm_reranker_api_key",
+  "llm_vision_api_key", "ldap_service_password", "postgres_dsn", "neo4j_password",
+  "oauth_signing_key", "auth_token"];
+
+function configCard() {
+  const c = state.cfg;
+  if (!c) return "";
+  const cap = c.capability ?? {};
+  const auth = c.auth ?? {};
+  const secrets = auth.secrets ?? {};
+  const rt = c.runtime ?? {};
+  const gov = c.governance ?? {};
+  const bk = c.backup ?? {};
+  const ing = c.ingest ?? {};
+  const gateList = gov.require_approval ?? [];
+  const gate = gateList.length
+    ? gateList.map((s) => `<span class="lt-tag blue no-dot">${esc(s)}</span>`).join(" ")
+    : `<span class="text-body-3">${t("system.gov.none")}</span>`;
+  return `
+<div class="lt-card" style="margin-bottom:16px">
+  <div class="lt-card-head"><span>${t("system.capability")}</span>
+    <span class="extra text-body-3">${t("system.capability.note")}</span></div>
+  <div class="lt-card-body" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px">
+    ${group(t("system.grp.capability"),
+      CAP_KEYS.map((k) => row(`<code>${esc(k)}</code>`, onOff(cap[k]))).join(""))}
+    ${group(t("system.grp.auth"),
+      row(t("system.auth.mode"), `<code>${esc(auth.mode ?? "—")}</code>`))}
+    ${group(t("system.secrets"),
+      SECRET_KEYS.map((k) => row(`<code>${esc(k)}</code>`, secretTag(secrets[k]))).join(""))}
+    ${group(t("system.grp.runtime"),
+      row(t("system.runtime.rate_limit"), rt.rate_limit_per_min ?? 0)
+      + row(t("system.runtime.retention"), rt.transcript_retention_days ?? 0))}
+    ${group(t("system.grp.governance"),
+      row(t("system.gov.require_approval"), gate)
+      + row(t("system.gov.min_confidence"), gov.auto_approve_min_confidence ?? "—"))}
+    ${group(t("system.grp.backup"),
+      row(t("system.backup.strategy"), `<code>${esc(bk.strategy ?? "—")}</code>`)
+      + row(t("system.backup.interval"), bk.interval_secs ?? 0)
+      + row(t("system.backup.keep.label"), bk.keep ?? 0))}
+    ${group(t("system.grp.ingest"),
+      row(t("system.ingest.roots_agents"), ing.roots_agents ?? 0)
+      + row(t("system.ingest.roots_total"), ing.roots_total ?? 0),
+      t("system.ingest.note"))}
+  </div>
+</div>`;
+}
+
+function backupCard() {
+  const b = state.backup;
+  if (!b) return "";
+  const snaps = b.snapshots ?? [];
+  const table = snaps.length
+    ? `<div class="lt-tablewrap"><table class="lt-table">
+      <thead><tr><th>${t("system.backup.h.name")}</th><th>${t("system.backup.h.size")}</th>
+        <th>${t("stat.h.at")}</th></tr></thead>
+      <tbody>${snaps.map((s) => `
+        <tr><td><code>${esc(s.name)}</code></td>
+          <td class="text-body-3">${fmtBytes(s.size_bytes)}</td>
+          <td style="white-space:nowrap">${relAt(s.modified)}</td></tr>`).join("")}
+      </tbody></table></div>`
+    : `<div class="lt-empty">${t("system.backup.empty")}</div>`;
+  return `
+<div class="lt-card">
+  <div class="lt-card-head"><span>${t("system.backup")}</span>
+    <span class="extra text-body-3">${t("system.backup.keep", { n: esc(b.keep ?? 0) })}
+      · ${t("system.backup.latest")}: ${b.latest_success ? relAt(b.latest_success) : "—"}</span></div>
+  <div class="lt-card-body p0">${table}</div>
+</div>`;
+}
+
+function render() {
+  $("page-body").innerHTML = state.loading
+    ? `<div class="lt-card lt-spinmask"><div class="lt-card-body">
+        <div class="skeleton" style="width:60%"></div>
+        <div class="skeleton" style="width:92%"></div>
+      </div><span class="lt-spin"></span></div>`
+    : `${configCard()}${backupCard()}`;
+}
+
+async function reload() {
+  state.loading = true;
+  render();
+  await guard(async () => {
+    // 两端点同超管门，失败高度相关——all 任一失败统一横幅（audit.js 口径）
+    const [cfg, backup] = await Promise.all([
+      api("/api/system/config"),
+      api("/api/system/backup"),
+    ]);
+    state.cfg = cfg;
+    state.backup = backup;
+    state.loading = false;
+    render();
+  });
+  if (state.loading) state.loading = false;
+}
+
+reload();

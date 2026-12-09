@@ -442,6 +442,7 @@ async fn handoff_trust_mode_no_auth() {
 
     // 无鉴权 router（同一 state 摘身份中间件——build_router 直通形态）
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

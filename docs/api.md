@@ -12,14 +12,14 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 71 route entries / 85 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
+| REST | `http://<host>:8420/api/...` | 73 route entries / 87 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
-| Web UI | `http://<host>:8420/` | 30 routes + the `/app` workbench (17 pages) | two faces: zero-JS server-rendered console (review, stats, admin faces) + the `/app` static workbench: search / review batch+veto / stats invalidation / entities / profile self-service |
+| Web UI | `http://<host>:8420/` | 30 routes + the `/app` workbench (18 pages) | two faces: zero-JS server-rendered console (review, stats, admin faces) + the `/app` static workbench: search / review batch+veto / stats invalidation / entities / profile self-service |
 | CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (71 route entries / 85 method handlers)
+## 1. REST (73 route entries / 87 method handlers)
 
-Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 60 route entries / 71 handlers (the ack + due routes; the entities admin four; the `/api/me` self-service pair; the `/api/scope-facets` route; the `/api/audit` governance browser) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + `/metrics` from `lib.rs`: 1 / 1. `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: an earlier count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
+Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 62 route entries / 73 handlers (the ack + due routes; the entities admin four; the `/api/me` self-service pair; the `/api/scope-facets` route; the `/api/audit` governance browser) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + `/metrics` from `lib.rs`: 1 / 1. (`/api/system/*` handlers live in `api/system.rs`, routes mounted in `api/mod.rs`.) `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: an earlier count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
 
 Conventions that hold across the whole `/api` surface:
 
@@ -324,6 +324,8 @@ Gate order and outcomes:
 | `/api/scope-meta` | GET | super admin | visibility-tier rows ascending |
 | `/api/scope-meta/{scope}` | PUT/DELETE | super admin | tier upsert (ceiling-validated) / fall back to internal |
 | `/api/audit` | GET | super admin | audit event browser — full-payload rows `{events, total, kinds}`; filters kind×N (comma-separated, closed whitelist, unknown → 400), actor, since/until (RFC3339) |
+| `/api/system/config` | GET | super admin | config whitelist envelope, six groups `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`; the six secret classes (api_key / service_password / postgres DSN / neo4j password / oauth signing_key / auth_token) are never output — configured booleans only |
+| `/api/system/backup` | GET | super admin | backup snapshot listing `{snapshots: [{name, size_bytes, modified(RFC3339 Z)}], keep, latest_success}`; filenames carry UTC timestamps, so lexicographic reverse = newest-first; `.tmp` intermediates excluded; missing/unreadable dir = empty list + null (degrades, no 500) |
 
 - **project-team** — the target-resolution table for promote L2: `PUT` body `{team}` upserts and returns the row DTO; `DELETE` is idempotent 204. `PUT` carries the GitLab-style ceiling validation (a private target team with a more open project tier → **409**, shape below).
 - **teams** — the member roster is authorization data (it decides who can see a `team:<name>` subtree): a missing tier row reads `internal`; member rows `{team, user, role, created_at, modified_at}` ascending; `PUT` body `{role}` upserts and returns the row DTO; `DELETE` idempotent 204. Audited `team.member_added` / `team.member_role_changed` / `team.member_removed`.
@@ -597,7 +599,7 @@ The current inventory (names are the wire literals):
 The Web UI is **two faces**:
 
 - **The server-rendered zero-JS face** — the 30-route table below (html_escape full coverage; POST action routes are 303-PRG forms). Historical core, still live and unchanged in shape. Its three preserved pages — `/graph` and `/graph/entities` (reader-gated) plus `/ui/export` (super admin) — are now linked from the `/app` workbench sider menu (no longer entry-less orphan pages).
-- **The static workbench at `/app/*`** — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (17): search, memories, memory detail, entities (entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (the auto-invalidation quality segment), profile (own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks, audit — mirrors the management faces and is super-admin-gated.
+- **The static workbench at `/app/*`** — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (18): search, memories, memory detail, entities (entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (the auto-invalidation quality segment), profile (own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks, audit, system — mirrors the management faces and is super-admin-gated.
 
 GET pages (12):
 
@@ -624,7 +626,7 @@ POST action routes (17): `edit` / `status` / `rollback` (per-memory), `acl-set` 
 - unconfigured it stays the byte-for-byte notice page, and POST is answered per caller — no credentials → the middleware's 401, valid credentials → 404 at the handler (capability not exposed);
 - with auth off entirely, `/login` is not mounted at all; the `?token=` cookie-exchange flow is unchanged;
 - the Rust shell's top-nav admin entry points are visible to super admins only (with auth off, the trusted state shows them on the same screen);
-- the /app static workbench sider's admin group (acl / users / teams / webhooks / audit / export — six entries) is trimmed client-side per the profile's `is_super` (auth off / request failure = trusted state, all shown — the degradation iron rule); the two graph pages are visible to all logged-in users.
+- the /app static workbench sider's admin group (acl / users / teams / webhooks / audit / export / system — seven entries) is trimmed client-side per the profile's `is_super` (auth off / request failure = trusted state, all shown — the degradation iron rule); the two graph pages are visible to all logged-in users.
 
 ## 5. CLI (16 top-level subcommands + 3 config subcommands)
 

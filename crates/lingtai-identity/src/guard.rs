@@ -124,6 +124,14 @@ pub fn audit_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
     management_denied(auth, "audit")
 }
 
+/// 系统观测权限门（R8-F/M118）：`/api/system/*` 配置脱敏视图与
+/// 备份快照清单的读门——**仅超管**可读（敏感面：配置拓扑虽经白名单
+/// 投影，泄漏面仍按超管口径收口）；无鉴权模式 = 信任态放行；其余
+/// 403（face="system"）。
+pub fn system_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "system")
+}
+
 /// 管理面权限门公共底座：无身份（无鉴权信任态）放行；超管放行；其余 403
 /// （`{"error":"forbidden for scope <面> as admin"}`——与 scope ACL 的
 /// 403 形状同源）。

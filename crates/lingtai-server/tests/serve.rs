@@ -34,6 +34,7 @@ fn test_state(dir: &Path) -> AppState {
         None,
     ));
     AppState {
+        system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -2041,6 +2042,7 @@ fn state_with_embedder(dir: &Path, embedder: Option<Embedder>) -> (Arc<Lingtai>,
         None,
     ));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt: lt.clone(),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -2832,6 +2834,7 @@ async fn patch_and_status_guard_archived_atomically() {
         None,
     ));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt: lt.clone(),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -5175,6 +5178,7 @@ async fn search_graph_hits_wire_three_states() {
         None,
     ));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -5337,6 +5341,7 @@ async fn search_transcript_hits_wire_three_states() {
         None,
     ));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -5502,6 +5507,7 @@ async fn search_graph_hits_storage_error_fails_open() {
         None,
     ));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -5589,6 +5595,7 @@ fn rate_limited_app(
         ))
     });
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -5857,6 +5864,7 @@ fn anon_limited_app(
         ))
     });
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -6085,6 +6093,7 @@ async fn me_endpoints_serve_token_owner_only() {
     assert_eq!(mine[0].actor, "human:alice");
     // 鉴权关闭（build_router 无 identities）：无身份可解析 → 401
     let bare = lingtai_server::build_router(AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

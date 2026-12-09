@@ -947,6 +947,7 @@ async fn login_ttl_full_chain_e2e() {
     let lt = Arc::new(Lingtai::open(data.path()).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -1090,6 +1091,7 @@ async fn import_spawn_serve() -> (std::sync::Arc<Lingtai>, String, tempfile::Tem
     let lt = Arc::new(Lingtai::open(data.path()).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

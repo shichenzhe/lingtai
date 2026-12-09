@@ -2,6 +2,8 @@
 // M116/R8-D：dream 卡扩「近期 runs」段——GET /api/dream/runs 列表（与
 // /api/stats 并行 allSettled，失败整段隐去不拖垮主面）+ 行点展开
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
+// M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」五段
+// （auto_review/feedback/auth/prospective/llm_usage——additive 逐节隐去）。
 import { $, api, esc, init, relAt } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -222,6 +224,48 @@ function render() {
   ].map(([k, n]) => `<tr><td class="strong">${t(`stat.inval.${k}`)}</td>
     <td class="text-body-3">${n ?? 0}</td></tr>`).join("");
 
+  // M118/R8-F：运行面观测五段（/api/stats additive——旧服务端键缺席
+  // 整节隐去；五节全 absent 外卡不渲染；照 dailyCards 外卡+内 grid 形态）
+  const obsRow = (label, v) => `<tr><td class="strong">${label}</td><td class="text-body-3">${v}</td></tr>`;
+  const obsTable = (title, rows) => `
+<div class="lt-card"><div class="lt-card-head"><span>${title}</span></div>
+  <div class="lt-card-body p0"><div class="lt-tablewrap"><table class="lt-table"><tbody>${rows}</tbody></table></div></div></div>`;
+  const obsParts = [];
+  if (d.auto_review != null) obsParts.push(obsTable(t("stat.obs.auto_review"),
+    obsRow(t("stat.obs.auto_approved"), d.auto_review.auto_approved ?? 0)
+    + obsRow(t("stat.obs.conflict_opened_after"), d.auto_review.conflict_opened_after ?? 0)
+    + obsRow(t("stat.obs.feedback_rejected"), d.auto_review.feedback_rejected ?? 0)));
+  if (d.feedback != null) obsParts.push(obsTable(t("stat.obs.feedback"),
+    obsRow(t("stat.obs.quarantined"), d.feedback.quarantined ?? 0)
+    + obsRow(t("stat.obs.resolved_confirm"), d.feedback.resolved_confirm ?? 0)
+    + obsRow(t("stat.obs.resolved_dismiss"), d.feedback.resolved_dismiss ?? 0)
+    + obsRow(t("stat.obs.rejected_queries"), d.feedback.rejected_queries ?? 0)));
+  if (d.auth != null) obsParts.push(obsTable(t("stat.obs.auth"),
+    obsRow(t("stat.obs.invalid_token_5m"), d.auth.invalid_token_5m ?? 0)
+    + obsRow(t("stat.obs.anon_throttled"), d.auth.anon_throttled ?? 0)));
+  if (d.prospective != null) obsParts.push(obsTable(t("stat.obs.prospective"),
+    obsRow(t("stat.obs.pending"), d.prospective.pending ?? 0)
+    + obsRow(t("stat.obs.fired_24h"), d.prospective.fired_24h ?? 0)));
+  if (d.llm_usage != null) {
+    // approximate:true → 值旁「约计」标注（usage 缺失端 tokens 按 0 计）
+    const apx = d.llm_usage.approximate === true;
+    const num = (n) => apx ? `${n ?? 0} <span class="lt-tag gold no-dot">${t("stat.obs.approx")}</span>` : `${n ?? 0}`;
+    const reset = d.llm_usage.reset === "process"
+      ? t("stat.obs.reset.process") : esc(String(d.llm_usage.reset ?? "—"));
+    obsParts.push(obsTable(t("stat.obs.llm"),
+      obsRow(t("stat.obs.calls"), num(d.llm_usage.calls))
+      + obsRow(t("stat.obs.prompt_tokens"), num(d.llm_usage.prompt_tokens))
+      + obsRow(t("stat.obs.completion_tokens"), num(d.llm_usage.completion_tokens))
+      + obsRow(t("stat.obs.reset"), reset)));
+  }
+  const obsHtml = obsParts.length ? `
+<div class="lt-card" style="margin-bottom:16px">
+  <div class="lt-card-head"><span>${t("stat.obs.title")}</span></div>
+  <div class="lt-card-body">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px">${obsParts.join("")}</div>
+  </div>
+</div>` : "";
+
   $("page-body").innerHTML = `
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:16px">
   ${statCard(t("stat.card.memories"), m.total ?? 0, statusRow)}
@@ -257,6 +301,7 @@ ${dailyCards ? `<div class="lt-card" style="margin-bottom:16px">
     <tbody>${invalRows || `<tr><td colspan="2" class="text-body-3" style="padding:12px 14px">${t("stat.inval.empty")}</td></tr>`}</tbody>
   </table></div></div>
 </div>
+${obsHtml}
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("stat.events.title")}</span></div>
   <div class="lt-card-body p0"><div class="lt-tablewrap"><table class="lt-table">

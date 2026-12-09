@@ -37,6 +37,7 @@ fn state_with(dir: &Path, gen_state: GenState) -> AppState {
         None,
     ));
     AppState {
+        system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: gen_state,

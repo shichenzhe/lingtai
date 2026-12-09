@@ -39,6 +39,7 @@ const BOOTSTRAP: &str = "tok-m56-t4-bootstrap";
 /// 同一 `Arc<Lingtai>`，鉴权形态独立——不挂中间件 = ScopeGuard 信任态）。
 fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: GenState::default(),
@@ -464,6 +465,7 @@ async fn export_single_token_trusted_full_library() {
     let _t = seed_transcript(&lt, "default", "s-st", "单 token 原文").await;
 
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: GenState::default(),

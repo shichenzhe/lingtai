@@ -81,6 +81,7 @@
 | 业界参照与默认裁决 | Grafana `/api/admin/settings` 白名单式输出 / Supabase backups 页 / Langfuse settings 页。默认：① 新超管门 `GET /api/system/config`——**显式字段白名单**输出（非反射全量，密文面零外泄）：能力开关位（llm.chat/embed/rerank 配置态、metrics_enabled、auth 形态三选一、rate_limit_per_min、transcript_retention_days、memory TTL 缺省、governance.require_approval 列表、auto_approve_min_confidence、backup interval/keep、ingest roots 计数）——敏感值（api_key/bind_password/DSN）零输出只回「已配置/未配置」布尔；② 新超管门 `GET /api/system/backup`——扫 `<data_dir>/backups/` 快照清单（文件名/大小/mtime 字典序倒序）+ keep 上限 + 最近成功时间；目录缺席 = 空态（未启用备份的部署呈现「未启用」）；③ 新页 `/app/system` 入 Administration 组渲染 ①②（两张卡）+ ④ stats.js 补五 additive 段呈现（各一小卡/表，absent 键整卡隐去） |
 | 数据面 | ①② 两个新只读端点（超管门；**零 schema 变更**——config 从 AppState 装配态直读、backups 从文件系统扫）；serve 集成测试随动；③ 零后端 |
 | 验收 | 超管在 /app/system 可见能力开关全景与备份健康（快照数/最近成功）；敏感值（token/key/password/DSN 密文）页面与端点响应均零出现（响应体 grep 断言随动）；非超管 403；stats 五新段与 API 响应抽查一致 |
+| **落地（b41/M118，2026-12-09）** | ✅ `GET /api/system/config`（超管门 system_management_denied face="system"；**SystemConfigView 显式白名单结构非反射**——run() 装填一次性提取，六类敏感值（api_key×4/service_password/postgres dsn/neo4j password/oauth signing_key/auth_token——**spec 原文 bind_password 勘误为 service_password**）类型层零进入只存九布尔位；包络六组 capability/auth(mode+secrets)/runtime/governance/backup/ingest）+ `GET /api/system/backup`（**Lingtai 加 pub data_dir() 访问器**零 AppState 改动；快照文件名字典序倒序（UTC 时间戳名 = 时间序）、.tmp 排除、keep 从 view 取、**「最近成功时间」= 最新快照 mtime RFC3339 Z——零新状态零新事件 kind（偏离 spec events 通道设想，prune keep≥1 保底重启保真）；目录缺席 = snapshots 空数组 + latest_success null**）+ /app/system 双卡页入 Administration 组第七条（trimMenuForRole 两处清单同步；gauge 图标新键；shell.title.system 双语）+ stats.js「运行面观测」外卡五小节（auto_review/feedback/auth/prospective/llm_usage，absent 整节隐去全 absent 外卡不渲染，llm_usage 约计标注）。**对 spec 偏离记档**：① memory TTL 缺省字段不输出（实核无全局 TTL 配置键——逐行 expires_at，输出假字段不如不输出）；② auth_mode 四值 ldap>oauth>token>off；③ 能力位含全五级（chat_small/vision 补入）；④ ingest_roots_total 口径 = 配置扫描根（计入 agents 名单外键）。**涟漪**：AppState 加 system_config 字段 49 处构造点机械补 Default（brief 预估 1 处失实）。docs 双语：计数 73 route entries/87 handlers（溯源段三轮收敛：62/73 实数化+归属说明句 /api/system/*）、§1.8 两表行、Pages 18、管理组七条。i18n 56 键/侧。行为证据 = 临时 serve 十臂（无 token 401×2 / alice 403×2 / root config 200 六组全键+token 值零出现 / backup 200 混合排序+tmp 排除+latest_success / /app/system 壳页与 js 200 / MENU 第七条 ×3 处 / stats 五段在场 / auth off 信任态 200×2）；集成测试三态门+脱敏 grep（sk-test-secret-123 与 BOOTSTRAP token 值零出现断言）+快照倒序/.tmp/缺席空态 |
 
 ## 三、批次草案与编号
 
@@ -90,7 +91,7 @@
 | b38（M115） | 审计浏览页 | R8-C | store 契约 + serve 新端点——✅ **已落地（2026-12-09）**：`list_events_filtered` 谓词单源（query_ir）+ AUDIT_KINDS 57 项白名单 + `/api/audit` 超管门（包络 {events,total,kinds}，kind 逗号分段）+ /app/audit 页 + i18n 14 键 + 双后端六臂等价测试；行为证据 curl 十臂 |
 | b39（M116） | dream runs 观测 | R8-D | 零——✅ **已落地（2026-12-09）**：stats 页 dream 卡「近期 runs」段（列表 + 展开拉 detail 全明细 + 错误计数键顶层/嵌套扫描 + 降级铁则）；i18n 10 键 + m116 冒烟 |
 | b40（M117） | 导航与可发现性包 | R8-E | profile additive is_super 键——✅ **已落地（2026-12-09）**：is_super additive + MENU 渲染后裁剪（原生 fetch 降级铁则）+ 三保留页入导航 + api.md §4 双语改写；行为证据 curl 十二臂 |
-| b41（M118） | 系统观测包 | R8-F | 两个新只读端点 |
+| b41（M118） | 系统观测包 | R8-F | 两个新只读端点——✅ **已落地（2026-12-09）**：/api/system/config 白名单脱敏（六组包络六类敏感值布尔位）+ /api/system/backup 快照清单（mtime=最近成功，零新状态）+ /app/system 页 + stats 五段；行为证据 curl 十臂 |
 
 **编号占用**：批从 b37 起（b36 已收口）；M 从 M114 起（M113 已收口；M114–M129 全库 grep 未占用，2026-12-09 核实）。每批分支命名沿 `m114-*` 惯例。
 

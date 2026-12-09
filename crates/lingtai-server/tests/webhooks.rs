@@ -265,6 +265,7 @@ fn replay_app(dir: &std::path::Path) -> (axum::Router, AppState, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
     let state = AppState {
+        system_config: Default::default(),
         lt: lt.clone(),
         mcp: MemServer {
             backend,

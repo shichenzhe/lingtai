@@ -42,6 +42,7 @@ fn spawn_authed_serve(rt: &tokio::runtime::Runtime, data: &Path) -> (String, Arc
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router_with_auth(
             AppState {
+                system_config: Default::default(),
                 lt,
                 governance: lingtai_server::governance::GovernanceGate::default(),
                 session_summary: lingtai_server::session_summary::GenState::default(),

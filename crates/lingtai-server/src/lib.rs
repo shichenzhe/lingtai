@@ -98,6 +98,10 @@ pub struct AppState {
     /// 时 `run()` 调 [`metrics::install`] 装填（路由随之挂载）；`None` =
     /// 路由不挂载（404 形态）。
     pub metrics: Option<metrics::MetricsState>,
+    /// 系统配置白名单视图（R8-F/M118）：`run()` 从 `ServeConfig`
+    /// 一次性装填（`GET /api/system/config` 消费，见
+    /// [`api::system::SystemConfigView`]——secrets 只存已配置布尔）。
+    pub system_config: api::system::SystemConfigView,
 }
 
 impl Clone for AppState {
@@ -117,6 +121,7 @@ impl Clone for AppState {
             auth_fail: Arc::clone(&self.auth_fail),
             oauth: self.oauth.clone(),
             metrics: self.metrics.clone(),
+            system_config: self.system_config.clone(),
         }
     }
 }

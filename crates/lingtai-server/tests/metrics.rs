@@ -24,6 +24,7 @@ const TOKEN: &str = "sekret-token-m98";
 fn state(lt: Arc<Lingtai>, metrics: bool) -> AppState {
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

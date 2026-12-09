@@ -36,6 +36,7 @@ const RUN_B: &str = "01jdreamrunbbbbbbbbbbbbbbbb0";
 /// 无鉴权模式 router（conflicts.rs 同款）。
 fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: GenState::default(),

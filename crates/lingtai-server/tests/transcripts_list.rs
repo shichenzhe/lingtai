@@ -34,6 +34,7 @@ const BOOTSTRAP: &str = "tok-m53-t2-bootstrap";
 /// 鉴权形态独立：不挂中间件 = ScopeGuard 信任态）。
 fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: GenState::default(),
