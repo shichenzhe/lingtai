@@ -775,3 +775,36 @@ fn m115_audit_ui_markers() {
         );
     }
 }
+
+#[test]
+fn m116_dream_runs_ui_markers() {
+    // M116/R8-D 冒烟：stats 页近期 runs 段在磁盘源码在场（内容面不锁细节）
+    let stats = std::fs::read_to_string("static/js/stats.js").expect("stats.js readable");
+    for marker in [
+        "/api/dream/runs",    // 两端点消费（列表 + 明细同前缀）
+        "data-run",           // 行点击展开标记
+        "lt-pre",             // 错误事件原文段
+        "Promise.allSettled", // 与 stats 主 GET 的并行形态（失败不拖垮主面）
+    ] {
+        assert!(stats.contains(marker), "stats.js 缺 M116 标记 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "stat.runs.title",
+        "stat.runs.empty",
+        "stat.runs.run",
+        "stat.runs.started",
+        "stat.runs.passes",
+        "stat.runs.errors",
+        "stat.runs.kinddist",
+        "stat.runs.errhead",
+        "stat.runs.noerr",
+        "stat.runs.gone",
+    ] {
+        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+        assert!(
+            i18n.matches(key).count() >= 2,
+            "i18n 缺 M116 双侧键 {key:?}"
+        );
+    }
+}

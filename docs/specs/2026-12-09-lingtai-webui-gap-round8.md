@@ -61,6 +61,7 @@
 | 业界参照与默认裁决 | Langfuse ingestion runs / Mem0 dream 后台。默认：stats 页 dream 卡扩「近期 runs」段——最近 10 条（run_id 短码/开始时间/事件数/错误 kind 计数）+ 行点行内展开 detail 摘要（kind 分布表 + error 事件原文，**不渲染全部 512 条**——折叠呈现）；零后端 |
 | 数据面 | 已核实（api.md）：`/api/dream/runs?limit=` 默认 20 clamp 1..100；`/{id}` 单 run 全明细 ≤512 events。authenticated 门（非 admin）——与 stats 同门，UI 挂 stats 页零新门 |
 | 验收 | stats 页可见近期 run 列表；任一 run 可展开看到 kind 分布与错误事件；absent 键/空 runs 整段隐去（降级铁则） |
+| **落地（b39/M116，2026-12-09）** | ✅ 零后端兑现——stats.js dream 卡扩「近期 runs」段（`GET /api/dream/runs?limit=10` allSettled 并行不拖垮 stats 主面，失败/absent 整段隐去、空态文案；列表行 = run_id 短码/relAt 开始/事件数/错误列；行点展开拉 `/{id}` 全明细（512 上限无截断歧义）渲染 kind 分布 + 错误事件原文 + 行内缓存防重拉 + 404 历史提示）。**错误事件形态实核**：无独立 error kind（pass 失败 warn 不落库），错误以计数键散布——ERR_PAYLOAD_KEYS 八键清单（encode 六键/audit errors/entity skipped_invalid/merge·upgrade·profile 族）顶层 + promote l1/l2 / quality strata 嵌套子对象同清单扫描（审查修复轮补嵌套面）；`skipped_parse_fail` 计入错误面（观测宽口径裁决，审查者独立支持）；门 = stats 同款 authenticated 零新门。i18n 10 键双语 + static_ui m116 冒烟。**Minor 挂账（记档随行）**：dream 源侧 promote `cross_check_errors` 只走 tracing::warn 不落事件 payload——stats 错误列对 promote 轮 on-write cross-check 失败恒不可见（源侧可观测性缺口，encode 侧对应物 on_write_errors 有落 payload；后续源侧批次收口） |
 
 ### R8-E：导航角色裁剪 + 保留页入导航 + api.md §4 退役段清理
 
@@ -86,7 +87,7 @@
 |---|---|---|---|
 | b37（M114） | 写入与反馈闭环包 | R8-A + R8-B | 零——✅ **已落地（2026-12-09）**——新建表单（openCompose + html_type 透传 + 空态 CTA 按钮化）+ 检索反馈（行内 👍/👎 + rank 全结果集位次）；i18n 21 键双语守卫随动 + static_ui 两测试；行为证据 = 临时 serve 全链 curl + events payload 核 |
 | b38（M115） | 审计浏览页 | R8-C | store 契约 + serve 新端点——✅ **已落地（2026-12-09）**：`list_events_filtered` 谓词单源（query_ir）+ AUDIT_KINDS 57 项白名单 + `/api/audit` 超管门（包络 {events,total,kinds}，kind 逗号分段）+ /app/audit 页 + i18n 14 键 + 双后端六臂等价测试；行为证据 curl 十臂 |
-| b39（M116） | dream runs 观测 | R8-D | 零 |
+| b39（M116） | dream runs 观测 | R8-D | 零——✅ **已落地（2026-12-09）**：stats 页 dream 卡「近期 runs」段（列表 + 展开拉 detail 全明细 + 错误计数键顶层/嵌套扫描 + 降级铁则）；i18n 10 键 + m116 冒烟 |
 | b40（M117） | 导航与可发现性包 | R8-E | profile additive is_super 键 |
 | b41（M118） | 系统观测包 | R8-F | 两个新只读端点 |
 
