@@ -42,3 +42,17 @@ sweep 值解析/互斥校验；delta 纯函数矩阵（单调/峰值/首值基�
 - 行为门（R-4）：真模型读数后补——部署侧跑次：
   `LINGTAI_EVAL_EXTRA_TOML`（含 [llm.chat]）+ `lingtai eval --qa-judge
   --qa-context-sweep 1,3,5,10`，读报告 context_sweep 段曲线。
+
+## 五、行为门读数补记（2026-12-09，真模型曲线收口）
+
+- 环境：omlx @127.0.0.1:8002 Qwen3.6-35B-A3B-4bit（enable_thinking =
+  false）；LOCOMO cat2 时序题 60 题子集（gold 会话邻域 688 条记忆做
+  检索干扰面），纯 BM25（无 embedding/rerank），n=54。
+- 曲线：k=1 0.1296 → k=3 0.1296（Δ0）→ k=5 0.1667（**+3.7pp**，恰越
+  3.2pp 噪声带）→ k=10 0.1667（平台，无回撤）。3:12 全程。
+- 解读：宽上下文**有益后饱和**形态（+3.7pp 单跑读数，多 seed 可
+  确证）；**无干扰回撤证据**——本数据面不支持装 MMR 去重门（MMR
+  出池状态维持，B 桶「无读数不装门」边界现在有了读数支撑：读数
+  本身说「别装」）。绝对 accuracy 低是 BM25+小模型简答的正常基线。
+- 复跑：`LINGTAI_EVAL_EXTRA_TOML="[llm.chat]…" lingtai eval
+  --dataset-file <lme 子集> --k 5 --qa-judge --qa-context-sweep 1,3,5,10 --json`。

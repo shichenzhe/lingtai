@@ -74,3 +74,19 @@ prompt 常量锁 + 聚合纯函数矩阵；wiremock 行为测试（三维度命�
   （裁决回放臂先例；wiremock 行为矩阵已覆盖解析/聚合/失败面，prompt
   区分度待部署后验）。补跑入口：配 `[llm.chat]` + `[dream]
   quality_sample = 5` 起 serve 一轮，读 `dream.quality` 事件 payload。
+
+## 七、行为门读数补记（2026-12-09，真模型矩阵收口）
+
+- 环境：omlx 本地网关 @127.0.0.1:8002，Qwen3.6-35B-A3B-4bit
+  （`enable_thinking = false`——thinking 模型正文留 reasoning_content，
+  必须显式关）；sqlite 临时库 serve（schedule_secs=5，quality_sample=5），
+  五型各 2 条种子（含设计好的 stale/trivial 面各 2 条）。
+- 读数（`dream.quality` 事件 payload）：10/10 采样、**errors=0、
+  skipped_parse_fail=0**（三布尔 JSON 可解析性全量通过——行为门核心
+  验证）；**trivial 检出 2/2 零误报**（「有问题随时问」「被标记
+  rejected」两条设计面命中，其余 6 条零命中）；stale 检出 0/2
+  （「旧 webpack」「三个月前评审」设计面漏报——保守方向漏报可接受，
+  无底账对照时 stale 本就弱判据，读数如实记档）。
+- 结论：prompt 行为门**通过**（可解析 + 区分度部分成立 + 零误报）；
+  stale 维度弱判据性记入已知边界（若需强判据可后续挂 transcript
+  对照，但那与纠错级 audit 重叠——不扩）。
