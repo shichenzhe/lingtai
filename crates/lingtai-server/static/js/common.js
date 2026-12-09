@@ -115,7 +115,7 @@ export function showSecret(title, secret) {
 }
 
 /* ---------- 通用表单模态：fields 声明式渲染，onSubmit(values, h) ---------- */
-/* h = { close(), setBusy(bool), setError(msg|null) }；type: text|select|textarea|checkbox */
+/* h = { close(), setBusy(bool), setError(msg|null) }；type: text|select|textarea|checkbox（text 分支可选 html_type 透传 input type 属性） */
 export function modalForm({ title, icon = "✎", fields = [], okText = t("common.save"), onSubmit }) {
   let dlg = $("lt-modal-form");
   if (dlg) dlg.remove(); // 前一个实例按新参重建（字段每次不同）
@@ -146,7 +146,8 @@ export function modalForm({ title, icon = "✎", fields = [], okText = t("common
       ctl = `<textarea class="lt-input" name="${esc(f.name)}" rows="${f.rows ?? 3}"
         placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}>${esc(f.value ?? "")}</textarea>`;
     } else {
-      ctl = `<input class="lt-input" name="${esc(f.name)}" value="${esc(f.value ?? "")}"
+      const itype = f.html_type ? ` type="${esc(f.html_type)}"` : "";
+      ctl = `<input class="lt-input"${itype} name="${esc(f.name)}" value="${esc(f.value ?? "")}"
         placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}>`;
     }
     return `<div class="lt-field${span}"><label>${esc(f.label)}${req}</label>${ctl}</div>`;

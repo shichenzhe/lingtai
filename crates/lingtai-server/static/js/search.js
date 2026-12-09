@@ -1,7 +1,7 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
 // 数据面：GET /api/search?q=&type=&scope=&limit=20&offset=（响应包络 {hits, graph_hits?}）
 // R7-E：命中词前端高亮 + type/scope 过滤组合 + offset 翻页；R7-D：URL-as-state
-import { $, api, esc, init } from "./common.js";
+import { $, api, esc, init, message } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 20;
@@ -116,13 +116,19 @@ function render() {
     results = `
 <div class="lt-card"><div class="lt-card-head"><span>${t("search.hit.count", { n: esc(state.hits.length) })}</span></div>
   <div class="lt-card-body" style="display:flex;flex-direction:column;gap:2px">
-    ${state.hits.map((m) => `
+    ${state.hits.map((m, i) => `
     <div class="lt-hit rowclick" data-x="${esc(m.id)}" title="${t("search.rowdetail")}">
       <div class="hit-head">
         <span class="title">${highlight(m.title?.trim() || (m.body ?? "").replace(/\s+/g, " ").slice(0, 40), state.q) || t("search.untitled")}</span>
         ${TYPE_TAG[m.type] ?? esc(m.type)}
         <code>${esc(m.scope)}</code>
         <span class="text-body-3" style="margin-left:auto">${esc(fmtAt(m.modified_at))} · ${t("search.conf", { v: esc((m.confidence ?? 0).toFixed(2)) })}</span>
+        <span class="fb" style="display:inline-flex;gap:4px;margin-left:10px">
+          <button class="lt-btn sm" data-fb="adopted" data-id="${esc(m.id)}"
+            aria-label="${t("search.fb.useful")}" title="${t("search.fb.useful")}">👍</button>
+          <button class="lt-btn sm" data-fb="rejected" data-id="${esc(m.id)}"
+            aria-label="${t("search.fb.useless")}" title="${t("search.fb.useless")}">👎</button>
+        </span>
       </div>
       <div class="hit-body">${highlight(snippet(m.body), state.q)}</div>
     </div>`).join("")}
@@ -162,6 +168,36 @@ function render() {
   }
   for (const hit of document.querySelectorAll(".lt-hit.rowclick")) {
     hit.onclick = () => { location.href = `/app/memories/detail?id=${encodeURIComponent(hit.dataset.x)}`; };
+  }
+  for (const b of document.querySelectorAll("[data-fb]")) {
+    b.onclick = (ev) => {
+      ev.stopPropagation(); // 行点击 = 详情导航——按钮不冒泡
+      const id = b.dataset.id;
+      const idx = state.hits.findIndex((h) => h.id === id);
+      if (idx >= 0) postFeedback(b, state.hits[idx], idx);
+    };
+  }
+}
+
+// R8-B 检索反馈：POST /api/feedback（reader-on-scope 门后端既有；signal
+// 字面量 adopted/rejected）；rank = 命中在全结果集的 1 起序位（offset
+// 页内索引换算）；行内单票（点击后双按钮禁用——会话内防重复）；失败
+// toast 不阻断结果浏览。
+async function postFeedback(btn, m, i) {
+  btn.closest("span.fb").querySelectorAll("button").forEach((b) => (b.disabled = true));
+  try {
+    await api("/api/feedback", { method: "POST", body: JSON.stringify({
+      memory_id: m.id,
+      signal: btn.dataset.fb,
+      ...(state.q.trim() ? { query: state.q.trim() } : {}),
+      rank: state.offset + i + 1,
+      source: "manual",
+    }) });
+    message(t("search.fb.done"));
+    btn.textContent += " ✓";
+  } catch (e) {
+    btn.closest("span.fb").querySelectorAll("button").forEach((b) => (b.disabled = false));
+    message(t("search.fb.err", { msg: e.message }), false);
   }
 }
 
