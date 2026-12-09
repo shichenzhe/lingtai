@@ -1,9 +1,11 @@
 // 统计（AntD 风格静态前端）：指标卡 + 记忆分布 + dream 五管道 + 审计事件流
-// 数据面：GET /api/stats（dream 五键恒在，accept-m7 冻结断言）
-import { $, api, esc, init } from "./common.js";
+// M116/R8-D：dream 卡扩「近期 runs」段——GET /api/dream/runs 列表（与
+// /api/stats 并行 allSettled，失败整段隐去不拖垮主面）+ 行点展开
+// GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
+import { $, api, esc, init, relAt } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { loading: false, data: null };
+const state = { loading: false, data: null, runs: null };
 
 const app = init({
   active: "/app/stats", area: t("common.area.default"), crumb: t("nav.stats"),
@@ -41,11 +43,117 @@ async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    state.data = await api("/api/stats");
+    // stats 主面与 runs 并行（allSettled——runs 失败只隐去本段，主面照常）
+    const [statsRes, runsRes] = await Promise.allSettled([
+      api("/api/stats"),
+      api("/api/dream/runs?limit=10"),
+    ]);
+    state.runs = runsRes.status === "fulfilled" && Array.isArray(runsRes.value)
+      ? runsRes.value
+      : null; // 请求失败/响应异常 → 整段不渲染
+    expandedRun = null; // 刷新即弃展开态与 detail 缓存（重拉可接受）
+    runDetail.clear();
+    if (statsRes.status === "rejected") throw statsRes.reason;
+    state.data = statsRes.value;
     state.loading = false;
     render();
   });
   if (state.loading) state.loading = false;
+}
+
+/* ---------- M116/R8-D 近期 runs 段 ---------- */
+
+// 错误事件判定（实核 lingtai-dream 落库面）：无独立 error kind、payload
+// 无 error 字段——错误以计数键散布在 dream.* 报告事件 payload（encode 六键
+// encode.rs:858-877、audit errors audit_pass.rs:451、entity skipped_invalid
+// entity.rs:460、merge/upgrade/profile 族 skipped_llm_error 等）：错误计数键
+// 顶层 + promote l1/l2 / quality strata 嵌套子对象。任一键值 > 0 即计为
+// 错误事件；errorCount = 该 filter 的 length。
+const ERR_PAYLOAD_KEYS = [
+  "errors", "skipped_llm_error", "skipped_parse_fail", "on_write_errors",
+  "skipped_bad_item", "add_failed", "fail_capped", "skipped_invalid",
+];
+// 错误事件判定：顶层计数键（encode/audit/entity 族）+ 嵌套子对象
+// （promote l1/l2 / quality strata——嵌套键同清单扫描）
+const payloadErrCount = (p) => {
+  if (!p || typeof p !== "object") return 0;
+  let n = 0;
+  const scan = (o) => { for (const k of ERR_PAYLOAD_KEYS) { const v = o?.[k]; if (typeof v === "number") n += v; } };
+  scan(p);
+  for (const sub of [p.l1, p.l2]) scan(sub);
+  if (p.strata && typeof p.strata === "object") for (const s of Object.values(p.strata)) scan(s);
+  return n;
+};
+const errPasses = (r) => (r?.passes ?? []).filter((p) => payloadErrCount(p?.payload) > 0);
+
+let expandedRun = null; // 展开态 run_id（再点同一行收起）
+const runDetail = new Map(); // run_id → {status:"loading"|"ok"|"gone"|"err", data}（行内缓存防重拉）
+
+async function loadRunDetail(rid) {
+  try {
+    const d = await api(`/api/dream/runs/${encodeURIComponent(rid)}`);
+    runDetail.set(rid, { status: "ok", data: Array.isArray(d?.passes) ? d : { ...d, passes: [] } });
+  } catch (e) {
+    // 404 = 历史 run_id 缺失/未知（api() 统一抛 HTTP <status> 形态）
+    runDetail.set(rid, { status: e.message.startsWith("HTTP 404") ? "gone" : "err", msg: e.message });
+  }
+  if (expandedRun === rid) render(); // 已收起则只静默进缓存
+}
+
+// 展开行：kind 分布两列小表 + 错误事件原文（无则空态文案）
+function runDetailRow(rid) {
+  const ent = runDetail.get(rid);
+  let inner;
+  if (!ent || ent.status === "loading") {
+    inner = `<div class="lt-spinmask"><span class="lt-spin"></span></div>`;
+  } else if (ent.status === "gone") {
+    inner = `<div class="text-body-3">${t("stat.runs.gone")}</div>`;
+  } else if (ent.status === "err") {
+    inner = `<div class="lt-alert" style="display:flex"><span>⚠</span><span>${esc(ent.msg ?? "")}</span></div>`;
+  } else {
+    const dist = {};
+    for (const p of ent.data.passes) dist[p.kind] = (dist[p.kind] ?? 0) + 1;
+    const kindRows = Object.entries(dist).map(([k, n]) =>
+      `<tr><td><code>${esc(k)}</code></td><td class="text-body-3">${n}</td></tr>`).join("");
+    const errs = errPasses(ent.data);
+    const errHtml = errs.length
+      ? errs.map((p) => `<div class="text-body-3" style="margin:6px 0 2px"><code>${esc(p.kind)}</code> · ${relAt(p.at)}</div>
+        <pre class="lt-pre">${esc(JSON.stringify(p.payload ?? {}, null, 2))}</pre>`).join("")
+      : `<div class="text-body-3">${t("stat.runs.noerr")}</div>`;
+    inner = `
+<div style="display:flex;gap:24px;flex-wrap:wrap;align-items:flex-start">
+  <div style="min-width:180px"><div class="text-body-3" style="margin-bottom:6px">${t("stat.runs.kinddist")}</div>
+    <table class="lt-table"><tbody>${kindRows || `<tr><td class="text-body-3">—</td></tr>`}</tbody></table></div>
+  <div style="flex:1;min-width:260px"><div class="text-body-3" style="margin-bottom:6px">${t("stat.runs.errhead")}</div>${errHtml}</div>
+</div>`;
+  }
+  return `<tr data-detail="${esc(rid)}"><td colspan="4" class="detail-cell" style="padding:12px 14px">${inner}</td></tr>`;
+}
+
+function runRows() {
+  if (state.runs === null) return ""; // 请求失败/absent：整段不渲染
+  if (!state.runs.length) {
+    return `<div class="lt-runs" style="padding:12px 14px;border-top:1px solid var(--ant-split)">
+      <div class="text-body-3">${t("stat.runs.empty")}</div></div>`;
+  }
+  const rows = state.runs.map((r) => {
+    const errs = errPasses(r);
+    const open = expandedRun === r.run_id;
+    return `<tr class="lt-hit rowclick" data-run="${esc(r.run_id)}">
+      <td><code>${esc(String(r.run_id ?? "").slice(0, 8))}</code></td>
+      <td>${relAt(r.started_at)}</td>
+      <td class="text-body-3">${esc(r.pass_count ?? (r.passes ?? []).length)}</td>
+      <td>${errs.length
+        ? `<span class="lt-tag red no-dot">${errs.length}</span>`
+        : `<span class="text-body-3">0</span>`}</td>
+    </tr>${open ? runDetailRow(r.run_id) : ""}`;
+  }).join("");
+  return `<div class="lt-runs" style="border-top:1px solid var(--ant-split)">
+  <div class="lt-card-head"><span>${t("stat.runs.title")}</span></div>
+  <div class="lt-tablewrap"><table class="lt-table">
+    <thead><tr><th style="width:120px">${t("stat.runs.run")}</th><th>${t("stat.runs.started")}</th>
+      <th>${t("stat.runs.passes")}</th><th>${t("stat.runs.errors")}</th></tr></thead>
+    <tbody>${rows}</tbody></table></div></div>`;
 }
 
 const statCard = (label, value, sub) => `
@@ -140,7 +248,7 @@ ${dailyCards ? `<div class="lt-card" style="margin-bottom:16px">
     <span class="extra text-body-3">${t("stat.dream.note")}</span></div>
   <div class="lt-card-body p0"><div class="lt-tablewrap"><table class="lt-table">
     <thead><tr><th style="width:180px">${t("stat.h.pass")}</th><th>${t("stat.h.last")}</th></tr></thead>
-    <tbody>${dreamRows}</tbody></table></div></div>
+    <tbody>${dreamRows}</tbody></table></div>${runRows()}</div>
 </div>
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("stat.inval.title")}</span>
@@ -156,6 +264,23 @@ ${dailyCards ? `<div class="lt-card" style="margin-bottom:16px">
     <tbody>${events || `<tr><td colspan="3" class="text-body-3" style="padding:12px 14px">${t("stat.events.empty")}</td></tr>`}</tbody>
   </table></div></div>
 </div>`;
+
+  // M116：runs 行点击展开/收起；detail 缓存缺席才拉（重复点不重拉）
+  for (const tr of document.querySelectorAll("tr[data-run]")) {
+    tr.onclick = () => {
+      const rid = tr.dataset.run;
+      if (expandedRun === rid) {
+        expandedRun = null;
+      } else {
+        expandedRun = rid;
+        if (!runDetail.has(rid)) {
+          runDetail.set(rid, { status: "loading" });
+          loadRunDetail(rid);
+        }
+      }
+      render();
+    };
+  }
 }
 
 function dreamSummary(pass, p) {
