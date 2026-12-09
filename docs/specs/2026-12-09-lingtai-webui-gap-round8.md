@@ -111,6 +111,26 @@
 5. 收口回标：逐项在本文件表格内补「落地（bXX，日期）」行（沿 round7 先例）；对业界默认的偏离逐条记档理由；
 6. 完成判定自证：收口前跑 `docker --context colima-dev ps` 确认容器存活，全绿 ≠ 双后端真跑过（testing.md §5.3 陷阱）。
 
+## 六、round8 收口记档（2026-12-10）
+
+**收口判定：R8-A…F 六项全落地（b37–b41 五批），无半收口。**
+
+| 批 | 分支 | merge | 内容一句 |
+|---|---|---|---|
+| b37/M114 | m114-compose-feedback | 91dee02 | R8-A 记忆新建表单 + R8-B 检索反馈打分（零后端） |
+| b38/M115 | m115-audit-browser | 7a2fca6 | R8-C 审计浏览页（store 契约 list_events_filtered + /api/audit 超管门 + /app/audit） |
+| b39/M116 | m116-dream-runs | 5532f23 | R8-D dream runs 观测（stats 页近期 runs 段 + 错误计数扫描，零后端） |
+| b40/M117 | m117-nav-discoverability | 7c14d55 | R8-E 导航角色裁剪 + 三保留页入导航 + api.md §4 清理（profile additive is_super） |
+| b41/M118 | m118-system-observability | 7c5ec94 | R8-F 系统观测包（/api/system/config 白名单脱敏 + /api/system/backup + /app/system 页 + stats 五段） |
+
+**DoD 六项自证（2026-12-10）**：① 六项全落地逐项验收通过（本文件 §二 落地行）；② test-all 四段全绿（M118 收官 2782s rc=0）+ clippy + fmt 零告警；③ 双后端等价随动（M115 store 契约六臂等价测试；M118 system 面 AppState/文件系统无 store 契约新增——audit/等价由既有 dual_tests 矩阵覆盖；locales 键集守卫随动全双语）；④ docs 滚动（api.md/zh 73 route entries + audit/system 两路由 + profile is_super + §4 现行化 + Pages 18；architecture.md 呈现面语义未变零触碰；testing.md 无新增验证面）；⑤ 五批落地行 + 偏离记档全补；⑥ 容器存活核验（lingtai-pg17-all Up 2 weeks healthy——test-all PG 三路真跑 + accept-m3 段 B/C 真跑）。
+
+**收官链每批四门证据**：fmt/clippy 零告警 + test-all rc=0（M114 1178s / M115 / M116 / M118 2782s，PG 三路真跑 Neo4j 缺省 skip-warn）+ accept-m3 ALL PASS（段 B PG 独立库 + 段 C 双后端逐字段一致；pg_dump/pg_restore 两断言按设计 SKIP）+ 每批行为自证 curl 矩阵（M114 全链 curl + M115 十臂 + M116 空库空态与展开链 + M117 十二臂 + M118 十臂）。
+
+**沿沿革挂账（不阻塞收口，后续批次候选）**：M115 payload 解码不对称/tie-break 无测试臂/组合谓词臂；M116 dream 源侧 promote cross_check_errors 不落 payload（源侧可观测性缺口）；M117 bootstrap 身份无 users 表行 → profile 恒 401（单 token 部署信任态全显 = 设计行为，如需显式 is_super 需行为门改动另立项）；M118 profile/entities 壳页 title 不在 shell_title_key 表（en 壳 title 不换译）+ 脱敏 grep 引子仅两类（其余七 secrets 位靠结构层保证）+ F3 pub mod system 风格不一（tests 可见性所需）。
+
+**终态裁决滚动（SDD 防返工规约第五条）**：五批 progress.md 终态已随各自落地行滚动至 §二（R-M114-1..4 / M115 三 Minor 挂账 + 逗号分段裁决 / M116 嵌套扫描与 skipped_parse_fail 宽口径 / M117 bootstrap 臂勘误与原生 fetch 修复 / M118 四偏离 + auth_mode 判定序终态 oauth>ldap>token>off）——`.superpowers/` 不入库，本文件为权威终态账本。
+
 ## 五、来源
 
 - 2026-12-09 会话「Web 端功能齐全度对照」分析：16 页 + 3 Rust 保留页逐面盘点（探索报告）+ round1/2/7 三份账本考古 + `governance.rs`/`backup.rs`/`metrics.rs`/api.md 逐项契约核实
