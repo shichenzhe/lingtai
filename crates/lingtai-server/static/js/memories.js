@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories?type&status&scope&order&limit&offset&include_expired
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
-import { $, api, apiMeta, esc, init, relAt } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, modalForm, message } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -14,6 +14,10 @@ const app = init({
   title: t("mem.title"),
   });
 const { guard } = app;
+
+// R8-A 新建记忆入口：页头 actions 槽（handoffs/users/webhooks 同款惯例）
+app.actions.innerHTML = `<button class="lt-btn primary" id="btn-new">✚ ${t("mem.new.btn")}</button>`;
+$("btn-new").onclick = openCompose;
 
 const TYPE_TAG = {
   episodic: `<span class="lt-tag blue">${t("mem.type.episodic")}</span>`,
@@ -85,6 +89,64 @@ async function reload() {
     render();
   });
   if (state.loading) state.loading = false;
+}
+
+// R8-A 新建记忆：POST /api/memories 恒落 pending（writer+ 门）——403
+// 等错误走模态内 setError 横幅（与编辑模态 memory-detail 同款既有形态）；
+// scope 下拉沿 M113 facets 单源（facets 失败退化手输 input——与筛选栏同构）；
+// expires_at/trigger_at 走 datetime-local → toISOString 归一 UTC（RFC3339 后端契约）。
+function openCompose() {
+  const facets = state.facets ?? null;
+  const fields = [
+    { name: "title", label: t("mem.new.f.title"), span: 2, placeholder: t("mem.new.ph.title") },
+    { name: "body", label: t("mem.new.f.body"), type: "textarea", rows: 5, required: true, span: 2 },
+    { name: "type", label: t("mem.new.f.type"), type: "select", options: [
+      ["semantic", t("mem.opt.semantic")], ["episodic", t("mem.opt.episodic")],
+      ["procedural", t("mem.opt.procedural")], ["feedback", t("mem.opt.feedback")],
+      ["user", t("mem.opt.profile")]] },
+    facets
+      ? { name: "scope", label: t("mem.new.f.scope"), type: "select",
+          options: [["", t("mem.new.scope.default")], ...facets.map((s) => [s, s])] }
+      : { name: "scope", label: t("mem.new.f.scope"), placeholder: "personal:default" },
+    { name: "tags", label: t("mem.new.f.tags"), placeholder: "tag1, tag2" },
+    { name: "confidence", label: t("mem.new.f.conf"), placeholder: "0.8" },
+    { name: "expires_at", label: t("mem.new.f.exp"), html_type: "datetime-local" },
+    { name: "trigger_at", label: t("mem.new.f.trig"), html_type: "datetime-local" },
+  ];
+  modalForm({
+    title: t("mem.new.title"), icon: "✚", okText: t("mem.new.ok"),
+    fields,
+    onSubmit: async (v, h) => {
+      if (!v.body.trim()) { h.setError(t("mem.new.err.body")); return; }
+      const body = {};
+      if (v.title.trim()) body.title = v.title.trim();
+      body.body = v.body.trim();
+      if (v.type) body.type = v.type;
+      if (v.scope.trim()) body.scope = v.scope.trim();
+      const tags = v.tags.split(",").map((s) => s.trim()).filter(Boolean);
+      if (tags.length) body.tags = tags;
+      const conf = parseFloat(v.confidence);
+      if (v.confidence.trim() && Number.isFinite(conf)) body.confidence = conf;
+      for (const k of ["expires_at", "trigger_at"]) {
+        if (v[k].trim()) {
+          const d = new Date(v[k].trim());
+          if (Number.isNaN(d.getTime())) {
+            h.setError(t("mem.new.err.time", { f: k === "expires_at" ? t("mem.new.f.exp") : t("mem.new.f.trig") }));
+            return;
+          }
+          body[k] = d.toISOString();
+        }
+      }
+      try {
+        const dto = await api("/api/memories", { method: "POST", body: JSON.stringify(body) });
+        h.close();
+        const n = (dto?.extracted_ids ?? []).length;
+        message(n ? t("mem.new.done.extracted", { n }) : t("mem.new.done"));
+        state.offset = 0;
+        reload();
+      } catch (e) { h.setError(e.message); }
+    },
+  });
 }
 
 // R7-I③ 表头排序点击循环：modified_at（单态）→；created_at ⇄
@@ -174,7 +236,8 @@ function render() {
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
        <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("mem.empty")}
-       <div class="cta">${t("mem.empty.cta")}<pre>${t("mem.empty.cmd")}</pre></div></div>`;
+       <div class="cta">${t("mem.empty.cta")}<button class="lt-btn primary" id="btn-empty-new">✚ ${t("mem.new.btn")}</button>
+       <pre>${t("mem.empty.cmd")}</pre></div></div>`;
 
   // R7-I② pager：total 在场 = 「共 N 条 · 第 from–to 条」；缺席沿用区间
   const range = state.total != null
@@ -197,6 +260,8 @@ function render() {
 <div class="lt-card"><div class="lt-card-body p0">${table}</div></div>
 ${pager}`;
 
+  const en = $("btn-empty-new");
+  if (en) en.onclick = openCompose;
   const rst = $("btn-reset");
   if (rst) rst.onclick = () => {
     filters.scope = ""; filters.type = ""; filters.status = "";
