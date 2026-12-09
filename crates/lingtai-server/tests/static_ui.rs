@@ -808,3 +808,28 @@ fn m116_dream_runs_ui_markers() {
         );
     }
 }
+
+#[test]
+fn m117_nav_role_menu_markers() {
+    // M117/R8-E 冒烟：三保留页入导航 + 按角色裁管理组（内容面不锁细节）
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    for marker in [
+        "/graph",          // 记忆图谱入口（工作台组）
+        "/graph/entities", // 实体图谱入口（工作台组）
+        "/ui/export",      // 导出入口（管理组，超管裁剪面）
+        "trimMenuForRole", // 角色裁剪函数
+        "is_super",        // profile 键消费
+        "graph:",          // ICONS 图标键（防漏加静默降级）
+        "export:",         // ICONS 图标键（防漏加静默降级）
+    ] {
+        assert!(common.contains(marker), "common.js 缺 M117 标记 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in ["nav.graph", "nav.entityGraph", "nav.export"] {
+        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+        assert!(
+            i18n.matches(key).count() >= 2,
+            "i18n 缺 M117 双侧键 {key:?}"
+        );
+    }
+}

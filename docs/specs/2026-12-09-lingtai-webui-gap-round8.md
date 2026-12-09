@@ -71,6 +71,7 @@
 | 业界参照与默认裁决 | GitHub/Langfuse/Supabase 均按角色裁剪导航。默认：① `GET /api/me/profile` 响应 additive `is_super` 键（服务端每请求现算身份零缓存面；缺席 = 旧形态服务端 → MENU 保持现状全渲染，降级铁则）；common.js init 时取 profile 一次按 is_super 裁剪管理组；② 「记忆图谱」(/graph) + 「实体图谱」(/graph/entities) 入 Workbench 组、「导出」(/ui/export) 入 Administration 组（绝对 href；nav active 高亮判定对非 /app 域跳过——执行时按 common.js 既有 active 逻辑顺手处理）；③ api.md §4 改写为现行三保留页文档（双语随动） |
 | 数据面 | ① profile 响应 additive 键（零新端点；`/api/me` identity-bound 门既有——auth off 401 形态不变，MENU 裁剪在 auth off 信任态按现状全渲染处理：无 profile 响应即不裁剪）；② ③ 零后端 |
 | 验收 | 非超管登录侧边栏无管理组四入口；超管可见全组；三保留页可从导航直达；api.md §4 与现行一致 |
+| **落地（b40/M117，2026-12-09）** | ✅ profile additive `is_super`（me.rs json! 追加一键，auth off 401 形态不变；serve 双臂断言：普通用户 false / 建 root(is_admin=true) true——bootstrap 臂勘误：bootstrap "default" 无 users 表行 profile 恒 401，改 root 真臂）+ common.js 裁剪：init 渲染后原生 fetch profile（**api() 401 分支跳 /login 会踢离 auth off 部署——审查 Critical 修复，原生 fetch + credentials same-origin 绕开**），200 且 is_super===false 才裁（DOM a 移除 + MENU.splice 双同步，palette 重读数组自动跟随；401/失败/缺席键 = 信任态全显降级铁则，与 ui.rs nav_admin_links unwrap_or(true) 同构）+ 三保留页入导航（/graph /graph/entities 入工作台组 entities 后、/ui/export 入管理组第六条；ICONS graph/export 两键；active 高亮全等匹配自然跳过零改动）+ api.md §4 双语改写（两面描述/表行入口标注/导航可见性两 bullet/§1 profile 条目补 is_super；en 12 表行 vs zh 13 路由计数不对称为既有账沿现状）+ i18n 三键双语 + m117 冒烟七断言。行为证据 = 临时 serve 十二臂 curl（单 token profile 401 / root true / alice false / 无 token 401 / graph·entities 200 / export root 200·alice 403 / common.js 接线标记 / auth off profile 401·export 200·graph 200）。管理组按现行五入口+export 共六条裁剪（spec 立项时点「四入口」已过时） |
 
 ### R8-F：系统观测包——config 只读摘要 + backup 状态 + stats additive 段呈现补齐
 
@@ -88,7 +89,7 @@
 | b37（M114） | 写入与反馈闭环包 | R8-A + R8-B | 零——✅ **已落地（2026-12-09）**——新建表单（openCompose + html_type 透传 + 空态 CTA 按钮化）+ 检索反馈（行内 👍/👎 + rank 全结果集位次）；i18n 21 键双语守卫随动 + static_ui 两测试；行为证据 = 临时 serve 全链 curl + events payload 核 |
 | b38（M115） | 审计浏览页 | R8-C | store 契约 + serve 新端点——✅ **已落地（2026-12-09）**：`list_events_filtered` 谓词单源（query_ir）+ AUDIT_KINDS 57 项白名单 + `/api/audit` 超管门（包络 {events,total,kinds}，kind 逗号分段）+ /app/audit 页 + i18n 14 键 + 双后端六臂等价测试；行为证据 curl 十臂 |
 | b39（M116） | dream runs 观测 | R8-D | 零——✅ **已落地（2026-12-09）**：stats 页 dream 卡「近期 runs」段（列表 + 展开拉 detail 全明细 + 错误计数键顶层/嵌套扫描 + 降级铁则）；i18n 10 键 + m116 冒烟 |
-| b40（M117） | 导航与可发现性包 | R8-E | profile additive is_super 键 |
+| b40（M117） | 导航与可发现性包 | R8-E | profile additive is_super 键——✅ **已落地（2026-12-09）**：is_super additive + MENU 渲染后裁剪（原生 fetch 降级铁则）+ 三保留页入导航 + api.md §4 双语改写；行为证据 curl 十二臂 |
 | b41（M118） | 系统观测包 | R8-F | 两个新只读端点 |
 
 **编号占用**：批从 b37 起（b36 已收口）；M 从 M114 起（M113 已收口；M114–M129 全库 grep 未占用，2026-12-09 核实）。每批分支命名沿 `m114-*` 惯例。

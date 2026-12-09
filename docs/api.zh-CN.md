@@ -375,7 +375,7 @@ HTTP/1.1 409 Conflict
 **自助面 `/api/me`**——token 持有者本人的面；身份取认证态（路径**零参数**——不存在「探测别人 id」的面），超管同样走此面（管理面 `PATCH /api/users/{u}` 保留不动；审计 `actor` 字段区分操作方）：
 
 - `GET /api/me/tokens` ——调用者本人 token 元数据 `[{id, label, created_at}]`，与超管列表同一 `TokenDto` 契约（无 hash 无明文——凭证等价物不出存储）；
-- `GET /api/me/profile` ——`{username, display_name, email, created_at, disabled_at}`（档案表单初值数据源）；
+- `GET /api/me/profile` ——`{username, display_name, email, created_at, disabled_at}` + additive `is_super`（取认证态而非档案列；/app 工作台侧边栏消费它裁剪管理组）——档案表单初值数据源；
 - `PATCH /api/me/profile` body `{display_name?, email?}` ——逐字段 PATCH 语义：**缺键保旧**，传字符串即覆盖（空串清列）；响应 200 + 服务端权威终态；审计 `user.profile_updated`（payload 镜像请求；`actor = human:<本人>`——与超管面同 kind 事件，经 actor 区分操作方）。LDAP 用户可编辑本地列；密码面维持上游教义；
 - **鉴权关 = 恒 401**：与 stats 的「已认证全局门」（信任态开放）不同，`/api/me` 面是身份绑定面——无身份即无「本人」，无鉴权部署同样答 401。
 
@@ -597,7 +597,7 @@ EXISTS (SELECT 1 FROM handoffs h
 
 Web UI 是**两个面**：
 
-- **服务端渲染零 JS 面**——下表 30 路由（html_escape 全覆盖；POST 动作路由皆 303-PRG 表单）。历史核心，形态至今未变。
+- **服务端渲染零 JS 面**——下表 30 路由（html_escape 全覆盖；POST 动作路由皆 303-PRG 表单）。历史核心，形态至今未变。其三保留页——`/graph`、`/graph/entities`（reader 门）与 `/ui/export`（超管）——现已从 `/app` 工作台侧边栏菜单直达（不再是无入口孤儿页）。
 - **`/app/*` 静态工作台**——JS 模块化应用，AntD 风格壳（侧栏菜单 / 主题 / 中英切换，由 `ui.rs` 的 `/app/{*path}` catch-all 服务；每页 JS 模块消费 REST 面）。页面（17）：search、memories、memory detail、entities（实体清单 + 邻域 + 补链/拆链管理表单）、transcripts、transcript detail、review（pending 段 checkbox 批量批准/驳回走 `status-batch`、conflict 段批准落款 `veto:review`、三段全翻页）、handoffs、handoff detail、stats（自动失效质量段）、profile（本人 token 元数据 + 档案自编辑，消费 `/api/me/*`）；管理组 acl、users、user detail、teams、webhooks、audit 镜像管理面，仅超管可见。
 
 GET 页（13）：
@@ -613,9 +613,9 @@ GET 页（13）：
 | `/project-team` | 超管 | 项目归属管理（303 PRG） |
 | `/teams` | 超管 | 团队管理——名册 + 档位表单 + 天花板 409 明细展示（303 PRG） |
 | `/memories/{id}` | — | 记忆详情 |
-| `/graph` | reader（种子门） | SVG 邻域页——种子居中两环辐射、边深浅映射 weight、节点点击换种子 |
-| `/graph/entities` | reader | 实体清单 + 邻域页（canonical/别名解析、带溯源有向三元组；补链/拆链管理表单在工作台实体页） |
-| `/ui/export` `/ui/export/download` | 超管 | 导出面；逐条语义与 CLI 同源 |
+| `/graph` | reader（种子门） | SVG 邻域页——种子居中两环辐射、边深浅映射 weight、节点点击换种子；侧边栏入口在 /app 工作台菜单（所有登录用户可见） |
+| `/graph/entities` | reader | 实体清单 + 邻域页（canonical/别名解析、带溯源有向三元组；补链/拆链管理表单在工作台实体页）；侧边栏入口在 /app 工作台菜单（所有登录用户可见） |
+| `/ui/export` `/ui/export/download` | 超管 | 导出面；逐条语义与 CLI 同源；侧边栏入口在 /app 工作台管理组 |
 
 POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl-set` / `acl-delete`、`users-create` / `users-reset-token` / `users-set-admin` / `users-token-revoke` / `users-disable` / `users-enable` / `users-delete`、`project-team-set` / `project-team-delete`、`teams-set` / `teams-delete` / `teams-meta`。
 
@@ -624,7 +624,8 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - 配置了 `[auth.ldap]` 时渲染用户名+密码表单，走与 REST 同一的 login 管道——成功 Set-Cookie + 302 `/`，失败重渲染带错误消息、不回填密码；
 - 未配置时逐字节保持提示页，POST 按提交内容分岔——无凭证落中间件 401、带有效凭证穿到 handler 404（能力不暴露）；
 - 无鉴权态 `/login` 整个不挂载；既有 `?token=` 换 cookie 流不变；
-- 管理入口顶部导航仅超管可见（无鉴权信任态同屏可见）。
+- Rust 壳顶部导航管理入口仅超管可见（无鉴权信任态同屏可见）；
+- /app 静态工作台侧边栏管理组（acl / users / teams / webhooks / audit / export 六条）按 profile 的 `is_super` 客户端裁剪（auth off / 请求失败 = 信任态全显——降级铁则）；图谱两页所有登录用户可见。
 
 ## 5. CLI（16 顶层子命令 + config 3 子命令）
 
