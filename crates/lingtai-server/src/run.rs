@@ -544,6 +544,24 @@ fn wire(
                 ),
             ))
         });
+    // 系统观测视图装填（R8-F/M118）：auth_mode 判定序 oauth > ldap >
+    // token > off——oauth 段在场即鉴权开（互锁保证，不需 token 包裹）；
+    // ldap 包进 token 在场判定（ldap-only + auth_token 缺席时
+    // effective_auth_identities 静默 Ok(None) 跑信任态，读数如实给
+    // "off"）；token 位直接读 cfg——空串已在 prepare 段被
+    // effective_auth_token 拒，到达此处 Some 即有效。
+    let auth_mode = if cfg.auth.as_ref().and_then(|a| a.oauth.as_ref()).is_some() {
+        "oauth"
+    } else if cfg.server.auth_token.is_some()
+        && cfg.auth.as_ref().and_then(|a| a.ldap.as_ref()).is_some()
+    {
+        "ldap"
+    } else if cfg.server.auth_token.is_some() {
+        "token"
+    } else {
+        "off"
+    }
+    .to_string();
     let state = AppState {
         lt,
         governance,
@@ -563,6 +581,7 @@ fn wire(
         } else {
             None
         },
+        system_config: crate::api::system::SystemConfigView::from_cfg(&cfg, auth_mode),
     };
     Ok((state, identities, cfg))
 }

@@ -728,6 +728,12 @@ impl Lingtai {
         export::export_all(self.store.as_ref(), out).await
     }
 
+    /// 数据目录只读引用（快照/索引缓存根——serve 系统 observational
+    /// 面消费，R8-F/M118）。
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     /// 库快照：`<data_dir>/backups/lingtai-<yyyyMMddTHHmmss><后端后缀>`
     /// （sqlite `.db` / pg 的 pg_dump 产物 `.dump`——后缀按后端取，T2
     /// Minor-2 收编；备份 prune 对两种后缀统一轮转）。

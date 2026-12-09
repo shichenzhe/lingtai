@@ -17,6 +17,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
     let lt = Arc::new(Lingtai::open_with_dims(dir, lingtai_store::sqlite::DEFAULT_DIMS).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
     AppState {
+        system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

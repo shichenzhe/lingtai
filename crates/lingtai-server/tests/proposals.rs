@@ -527,6 +527,7 @@ async fn no_auth_actor_falls_back_to_header() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

@@ -192,6 +192,7 @@ mod tests {
             .unwrap();
         std::mem::forget(dir); // 测试进程内保活数据目录
         let app = build_router(AppState {
+            system_config: Default::default(),
             lt: Arc::clone(&lt),
             governance: lingtai_server::governance::GovernanceGate::default(),
             session_summary: lingtai_server::session_summary::GenState::default(),
@@ -259,6 +260,7 @@ mod tests {
         let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
         let bootstrap = "tok-gw-bootstrap".to_string();
         let state = AppState {
+            system_config: Default::default(),
             lt,
             governance: lingtai_server::governance::GovernanceGate::default(),
             session_summary: lingtai_server::session_summary::GenState::default(),
@@ -580,6 +582,7 @@ mod tests {
             None,
         ));
         let app = build_router(AppState {
+            system_config: Default::default(),
             lt: Arc::clone(&lt),
             governance: lingtai_server::governance::GovernanceGate::default(),
             session_summary: lingtai_server::session_summary::GenState::default(),
@@ -720,6 +723,7 @@ mod tests {
         std::mem::forget(dir);
         let app = build_router_with_auth(
             AppState {
+                system_config: Default::default(),
                 lt: Arc::clone(&lt),
                 governance: lingtai_server::governance::GovernanceGate::default(),
                 session_summary: lingtai_server::session_summary::GenState::default(),

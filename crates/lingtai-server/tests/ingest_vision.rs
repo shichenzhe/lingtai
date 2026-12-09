@@ -32,6 +32,7 @@ fn test_state(dir: &std::path::Path) -> AppState {
     let lt = Arc::new(Lingtai::open_with_dims(dir, 2).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
     AppState {
+        system_config: Default::default(),
         lt,
         mcp: MemServer {
             backend,

@@ -66,6 +66,7 @@ mod handoffs;
 mod me;
 mod memories;
 mod search;
+pub mod system;
 mod transcripts;
 mod users;
 
@@ -109,6 +110,7 @@ use memories::{
     upsert_by_source, versions,
 };
 use search::search;
+use system::{system_backup_get, system_config_get};
 use transcripts::{add_transcript, list_transcripts, transcript_view};
 use users::{
     users_create, users_delete, users_disable, users_enable, users_export, users_list, users_purge,
@@ -252,6 +254,10 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // （/api/events 白名单投影流的超管补充面；kinds 过滤走白名单
         // 闭集，非法 kind / 非法 RFC3339 → 400）
         .route("/api/audit", get(audit_list))
+        // （R8-F/M118）系统观测两端点——超管门：config 白名单脱敏包络
+        // （secrets 只出已配置布尔）+ backups 快照清单与最近成功时间
+        .route("/api/system/config", get(system_config_get))
+        .route("/api/system/backup", get(system_backup_get))
         // （spec §12.11-3）用户账号管理端点（仅超管；无鉴权模式同
         // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
         // 返回，明文永不落库/日志/事件。

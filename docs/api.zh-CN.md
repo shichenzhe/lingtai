@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 71 route 项 / 85 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、users、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 73 route 项 / 87 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、users、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 11 个工具 + skills 供给面 | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认；另有 SEP-2640 skills/resources 供给面 |
-| Web UI | `http://<host>:8420/` | 30 路由 + `/app` 工作台（17 页） | 双面：零 JS 服务端渲染控制台（审核、统计、管理面）+ `/app` 静态工作台：search / review 批量+veto / stats 失效段 / entities / profile 自助 |
+| Web UI | `http://<host>:8420/` | 30 路由 + `/app` 工作台（18 页） | 双面：零 JS 服务端渲染控制台（审核、统计、管理面）+ `/app` 静态工作台：search / review 批量+veto / stats 失效段 / entities / profile 自助 |
 | CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（71 route 项 / 85 个 method handler）
+## 1. REST（73 route 项 / 87 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 60 项 / 71 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助两路由、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）+ `lib.rs` 挂载的 `/metrics` 1 / 1。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：早期计数（66 / 79）漏计了 `api/mod.rs` 里条件路径的 `/api/auth/login` 一项——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 62 项 / 73 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助两路由、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：早期计数（66 / 79）漏计了 `api/mod.rs` 里条件路径的 `/api/auth/login` 一项——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
 
 整个 `/api` 面通用的约定：
 
@@ -325,6 +325,8 @@
 | `/api/scope-meta` | GET | 仅超管 | 档位行升序 |
 | `/api/scope-meta/{scope}` | PUT/DELETE | 仅超管 | 档位 UPSERT（天花板校验）/ 回退 internal |
 | `/api/audit` | GET | 仅超管 | 审计事件浏览——全量 payload 行 `{events, total, kinds}`；过滤 kind×N（逗号分段，闭集白名单，未知 400）/ actor / since-until（RFC3339） |
+| `/api/system/config` | GET | 仅超管 | 配置白名单包络，六组 `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`；六类敏感值（api_key / service_password / postgres DSN / neo4j password / oauth signing_key / auth_token）零输出，只回已配置布尔 |
+| `/api/system/backup` | GET | 仅超管 | 备份快照清单 `{snapshots: [{name, size_bytes, modified(RFC3339 Z)}], keep, latest_success}`；文件名含 UTC 时间戳，字典序倒序即新→旧；`.tmp` 中间产物不进；目录缺席/读失败 = 空清单 + null（观测面降级不 500） |
 
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
 - **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
@@ -598,7 +600,7 @@ EXISTS (SELECT 1 FROM handoffs h
 Web UI 是**两个面**：
 
 - **服务端渲染零 JS 面**——下表 30 路由（html_escape 全覆盖；POST 动作路由皆 303-PRG 表单）。历史核心，形态至今未变。其三保留页——`/graph`、`/graph/entities`（reader 门）与 `/ui/export`（超管）——现已从 `/app` 工作台侧边栏菜单直达（不再是无入口孤儿页）。
-- **`/app/*` 静态工作台**——JS 模块化应用，AntD 风格壳（侧栏菜单 / 主题 / 中英切换，由 `ui.rs` 的 `/app/{*path}` catch-all 服务；每页 JS 模块消费 REST 面）。页面（17）：search、memories、memory detail、entities（实体清单 + 邻域 + 补链/拆链管理表单）、transcripts、transcript detail、review（pending 段 checkbox 批量批准/驳回走 `status-batch`、conflict 段批准落款 `veto:review`、三段全翻页）、handoffs、handoff detail、stats（自动失效质量段）、profile（本人 token 元数据 + 档案自编辑，消费 `/api/me/*`）；管理组 acl、users、user detail、teams、webhooks、audit 镜像管理面，仅超管可见。
+- **`/app/*` 静态工作台**——JS 模块化应用，AntD 风格壳（侧栏菜单 / 主题 / 中英切换，由 `ui.rs` 的 `/app/{*path}` catch-all 服务；每页 JS 模块消费 REST 面）。页面（18）：search、memories、memory detail、entities（实体清单 + 邻域 + 补链/拆链管理表单）、transcripts、transcript detail、review（pending 段 checkbox 批量批准/驳回走 `status-batch`、conflict 段批准落款 `veto:review`、三段全翻页）、handoffs、handoff detail、stats（自动失效质量段）、profile（本人 token 元数据 + 档案自编辑，消费 `/api/me/*`）；管理组 acl、users、user detail、teams、webhooks、audit、system 镜像管理面，仅超管可见。
 
 GET 页（13）：
 
@@ -625,7 +627,7 @@ POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl
 - 未配置时逐字节保持提示页，POST 按提交内容分岔——无凭证落中间件 401、带有效凭证穿到 handler 404（能力不暴露）；
 - 无鉴权态 `/login` 整个不挂载；既有 `?token=` 换 cookie 流不变；
 - Rust 壳顶部导航管理入口仅超管可见（无鉴权信任态同屏可见）；
-- /app 静态工作台侧边栏管理组（acl / users / teams / webhooks / audit / export 六条）按 profile 的 `is_super` 客户端裁剪（auth off / 请求失败 = 信任态全显——降级铁则）；图谱两页所有登录用户可见。
+- /app 静态工作台侧边栏管理组（acl / users / teams / webhooks / audit / export / system 七条）按 profile 的 `is_super` 客户端裁剪（auth off / 请求失败 = 信任态全显——降级铁则）；图谱两页所有登录用户可见。
 
 ## 5. CLI（16 顶层子命令 + config 3 子命令）
 

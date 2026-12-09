@@ -693,6 +693,7 @@ mod tests {
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
+            system_config: Default::default(),
             lt,
             governance: lingtai_server::governance::GovernanceGate::default(),
             session_summary: lingtai_server::session_summary::GenState::default(),
@@ -797,6 +798,7 @@ mod tests {
         let backend = Arc::new(DirectBackend::new(Arc::clone(&lt), SCOPE, "default", None));
         let app = build_router_with_auth(
             AppState {
+                system_config: Default::default(),
                 lt,
                 governance: lingtai_server::governance::GovernanceGate::default(),
                 session_summary: lingtai_server::session_summary::GenState::default(),

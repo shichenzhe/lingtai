@@ -1635,6 +1635,10 @@ async fn factory_pg_backend_integration_env_gated() {
             auth_fail: std::sync::Arc::new(crate::rate_limit::AuthFailThrottle::new()),
             oauth: None,
             metrics: None,
+            system_config: crate::api::system::SystemConfigView::from_cfg(
+                &crate::config::ServeConfig::default(),
+                "token".into(),
+            ),
         });
         let resp = app
             .oneshot(

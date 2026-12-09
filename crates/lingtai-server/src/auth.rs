@@ -29,7 +29,7 @@ use serde::Deserialize;
 pub use lingtai_identity::{
     AuthContext, Denial, SUPER_USER, acl_management_denied, audit_management_denied,
     constant_time_eq, forbidden, generate_user_token, role_for, scope_meta_management_denied,
-    sha256_hex, team_management_denied, user_management_denied,
+    sha256_hex, system_management_denied, team_management_denied, user_management_denied,
 };
 // 中间件面（lingtai-identity）：auth_mw 挂载（lib 装配经
 // identity_core 适配）、放行表取径（oauth/login 路由挂载与放行判定

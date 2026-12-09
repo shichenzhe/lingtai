@@ -45,6 +45,7 @@ const BOOTSTRAP: &str = "tok-m86-t4-bootstrap";
 /// ScopeGuard 信任态，与 authed 夹具共享同一 `Arc<Lingtai>`）。
 fn noauth_router(lt: &Arc<Lingtai>) -> axum::Router {
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: GenState::default(),

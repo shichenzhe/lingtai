@@ -335,6 +335,7 @@ mod tests {
         let lt = Arc::new(Lingtai::open(dir).unwrap());
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router(AppState {
+            system_config: Default::default(),
             lt,
             governance: lingtai_server::governance::GovernanceGate::default(),
             session_summary: lingtai_server::session_summary::GenState::default(),
@@ -479,6 +480,7 @@ mod tests {
         let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
         let app = build_router_with_auth(
             AppState {
+                system_config: Default::default(),
                 lt,
                 governance: lingtai_server::governance::GovernanceGate::default(),
                 session_summary: lingtai_server::session_summary::GenState::default(),

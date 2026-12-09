@@ -246,6 +246,7 @@ export const MENU = [
   ["/app/webhooks", "hook", t("nav.webhooks")],
   ["/app/audit", "doc", t("nav.audit")],
   ["/ui/export", "export", t("nav.export")],
+  ["/app/system", "gauge", t("nav.system")],
 ];
 
 const ICONS = {
@@ -262,6 +263,7 @@ const ICONS = {
   hook: '<path d="M18 16.98h-5.99c-1.66 0-3.01-1.34-3.01-3s1.34-3 3-3h.01"/><path d="M16 8l4-4M20 8l-4-4"/>',
   graph: '<circle cx="5" cy="6" r="2.2"/><circle cx="19" cy="6" r="2.2"/><circle cx="12" cy="18" r="2.2"/><path d="M7 7l4 9M17 7l-4 9M7.2 6h9.6"/>',
   export: '<path d="M12 3v10M8 9l4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
+  gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
 };
 
 // R8-E：按 is_super 裁管理组——profile 200 且 is_super=false 才裁；
@@ -272,7 +274,8 @@ function trimMenuForRole(isSuper) {
   const superPaths = MENU.filter((m) => m[0] !== "group").map((m) => m[0])
     .filter((p) => p.startsWith("/app/acl") || p.startsWith("/app/users")
       || p.startsWith("/app/teams") || p.startsWith("/app/webhooks")
-      || p.startsWith("/app/audit") || p.startsWith("/ui/export"));
+      || p.startsWith("/app/audit") || p.startsWith("/ui/export")
+      || p.startsWith("/app/system"));
   if (!superPaths.length) return;
   for (const p of superPaths) {
     document.querySelector(`.lt-sider nav a[href="${p}"]`)?.remove();
@@ -283,7 +286,7 @@ function trimMenuForRole(isSuper) {
   if (!MENU.some((m) => m[0] !== "group" && (m[0].startsWith("/app/acl")
     || m[0].startsWith("/app/users") || m[0].startsWith("/app/teams")
     || m[0].startsWith("/app/webhooks") || m[0].startsWith("/app/audit")
-    || m[0].startsWith("/ui/export")))) {
+    || m[0].startsWith("/ui/export") || m[0].startsWith("/app/system")))) {
     document.querySelectorAll(".lt-menu-group").forEach((el, _i, all) => {
       if (el === all[all.length - 1]) el.remove();
     });

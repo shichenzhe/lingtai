@@ -57,6 +57,7 @@ async fn seeded_state(dir: &Path) -> AppState {
         .unwrap();
     let backend = Arc::new(DirectBackend::new(lt.clone(), "team:x", "default", None));
     AppState {
+        system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -925,6 +926,7 @@ async fn matrix_m48_private_tightening_and_row_override() {
 
     // 无鉴权态全可见（零漂移）：同一数据面挂无鉴权 router（视图不构造）
     let state = AppState {
+        system_config: Default::default(),
         lt: Arc::clone(&lt),
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),
@@ -1343,6 +1345,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
         None,
     ));
     let app = build_router(AppState {
+        system_config: Default::default(),
         lt,
         governance: lingtai_server::governance::GovernanceGate::default(),
         session_summary: lingtai_server::session_summary::GenState::default(),

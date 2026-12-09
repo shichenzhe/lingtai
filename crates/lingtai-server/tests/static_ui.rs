@@ -64,6 +64,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/stats.js", "text/javascript; charset=utf-8"),
         ("/static/js/search.js", "text/javascript; charset=utf-8"),
         ("/static/js/audit.js", "text/javascript; charset=utf-8"),
+        ("/static/js/system.js", "text/javascript; charset=utf-8"),
         (
             "/static/js/memory-detail.js",
             "text/javascript; charset=utf-8",
@@ -88,6 +89,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/app/stats", "text/html; charset=utf-8"),
         ("/app/search", "text/html; charset=utf-8"),
         ("/app/audit", "text/html; charset=utf-8"),
+        ("/app/system", "text/html; charset=utf-8"),
         ("/app/memories/detail", "text/html; charset=utf-8"),
         ("/app/transcripts/detail", "text/html; charset=utf-8"),
         ("/app/handoffs/detail", "text/html; charset=utf-8"),
@@ -830,6 +832,45 @@ fn m117_nav_role_menu_markers() {
         assert!(
             i18n.matches(key).count() >= 2,
             "i18n 缺 M117 双侧键 {key:?}"
+        );
+    }
+}
+
+#[test]
+fn m118_system_ui_markers() {
+    // M118/R8-F 冒烟：系统观测页 + stats 五段在磁盘源码在场（内容面不锁细节）
+    let html = std::fs::read_to_string("static/html/system.html").expect("system.html readable");
+    assert!(
+        html.contains("/static/js/system.js"),
+        "system.html 应引 system.js"
+    );
+    let js = std::fs::read_to_string("static/js/system.js").expect("system.js readable");
+    for marker in [
+        "/api/system/config", // 能力开关卡端点
+        "/api/system/backup", // 备份快照卡端点
+        "lt-empty",           // 快照空态
+    ] {
+        assert!(js.contains(marker), "system.js 缺 M118 标记 {marker:?}");
+    }
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    // MENU 行 + trimMenuForRole 两处裁剪清单（superPaths 过滤 + 组标注守卫）
+    assert!(
+        common.matches("/app/system").count() >= 3,
+        "common.js /app/system 应 ≥3 处（MENU 行 + 裁剪两处清单）"
+    );
+    let stats = std::fs::read_to_string("static/js/stats.js").expect("stats.js readable");
+    for marker in [
+        "auto_review", // 运行面观测五段键一
+        "llm_usage",   // 运行面观测五段键五
+    ] {
+        assert!(stats.contains(marker), "stats.js 缺 M118 标记 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in ["nav.system", "system.title"] {
+        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+        assert!(
+            i18n.matches(key).count() >= 2,
+            "i18n 缺 M118 双侧键 {key:?}"
         );
     }
 }

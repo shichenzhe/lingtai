@@ -39,6 +39,25 @@ use tower::ServiceExt;
 /// [`ldap_test_app`] 的既有豁免理由。
 #[allow(dead_code)]
 pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Router, Arc<Lingtai>) {
+    authed_test_app_with_system(
+        dir,
+        bootstrap_token,
+        lingtai_server::api::system::SystemConfigView::from_cfg(
+            &lingtai_server::ServeConfig::default(),
+            "token".into(),
+        ),
+    )
+}
+
+/// [`authed_test_app`] 的 system_config 注入变体（R8-F/M118）：
+/// AppState 的系统观测视图由调用方显式构造（tests/system.rs 造带
+/// secrets 的配置断言脱敏面）。
+#[allow(dead_code)]
+pub(crate) fn authed_test_app_with_system(
+    dir: &Path,
+    bootstrap_token: &str,
+    system_config: lingtai_server::api::system::SystemConfigView,
+) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let state = AppState {
@@ -56,6 +75,7 @@ pub(crate) fn authed_test_app(dir: &Path, bootstrap_token: &str) -> (axum::Route
         auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
+        system_config,
     };
     let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt));
     (build_router_with_identities(state, Some(ids)), lt)
@@ -125,6 +145,10 @@ pub(crate) fn ldap_verifier_test_app_with(
         auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
         oauth: None,
         metrics: None,
+        system_config: lingtai_server::api::system::SystemConfigView::from_cfg(
+            &lingtai_server::ServeConfig::default(),
+            "token".into(),
+        ),
     };
     let ids = AuthIdentities::db_backed(Some(bootstrap_token.into()), Arc::clone(&lt))
         .with_ldap_login()

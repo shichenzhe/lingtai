@@ -43,6 +43,7 @@ fn state_with_gate(dir: &Path, patterns: &[&str]) -> AppState {
         ..Default::default()
     };
     AppState {
+        system_config: Default::default(),
         lt,
         governance: GovernanceGate::build(&cfg).unwrap(),
         session_summary: lingtai_server::session_summary::GenState::default(),
