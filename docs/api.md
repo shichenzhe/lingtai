@@ -374,7 +374,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 **Self-service `/api/me`** — the token-holder's own face; identity comes from the auth state (path carries **zero parameters** — there is no "someone else's id" to probe), and super admins consume the same face (the management face `PATCH /api/users/{u}` stays; the audit `actor` field distinguishes who acted):
 
 - `GET /api/me/tokens` — the caller's own token metadata `[{id, label, created_at}]`, the same `TokenDto` contract as the super-admin listing (no hash, no plaintext — the credential-equivalent never leaves the store);
-- `GET /api/me/profile` — `{username, display_name, email, created_at, disabled_at}` (the profile form's initial-value source);
+- `GET /api/me/profile` — `{username, display_name, email, created_at, disabled_at}` + additive `is_super` (auth-state-derived, not a profile column; consumed by the /app workbench sider for the admin-group trim) — the profile form's initial-value source;
 - `PATCH /api/me/profile` body `{display_name?, email?}` — per-field PATCH semantics: an **absent key keeps** the old value, a present string overwrites (an empty string clears the column); the response is 200 + the server-authoritative final state; audited `user.profile_updated` (payload mirrors the request; `actor = human:<self>` — the same kind the super-admin face emits, operator distinguished by actor). LDAP users may edit the local columns; the password face stays upstream doctrine;
 - **auth off = always 401**: unlike the stats "authenticated global gate" (which opens in the trusted no-auth state), the `/api/me` face is identity-bound — with no identity there is no "me", so the face answers 401 even on unauthenticated deployments.
 
@@ -596,7 +596,7 @@ The current inventory (names are the wire literals):
 
 The Web UI is **two faces**:
 
-- **The server-rendered zero-JS face** — the 30-route table below (html_escape full coverage; POST action routes are 303-PRG forms). Historical core, still live and unchanged in shape.
+- **The server-rendered zero-JS face** — the 30-route table below (html_escape full coverage; POST action routes are 303-PRG forms). Historical core, still live and unchanged in shape. Its three preserved pages — `/graph` and `/graph/entities` (reader-gated) plus `/ui/export` (super admin) — are now linked from the `/app` workbench sider menu (no longer entry-less orphan pages).
 - **The static workbench at `/app/*`** — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (17): search, memories, memory detail, entities (entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (the auto-invalidation quality segment), profile (own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks, audit — mirrors the management faces and is super-admin-gated.
 
 GET pages (12):
@@ -612,9 +612,9 @@ GET pages (12):
 | `/project-team` | super admin | project-ownership management (303 PRG) |
 | `/teams` | super admin | team management — roster + visibility-tier forms + ceiling-409 detail display (303 PRG) |
 | `/memories/{id}` | — | memory detail |
-| `/graph` | reader (seed-gated) | SVG neighborhood page — seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds |
-| `/graph/entities` | reader | entity list + neighborhood pages (canonical/alias resolution, directed triples with provenance; the admin link/unlink forms live on the workbench entities page) |
-| `/ui/export` `/ui/export/download` | super admin | export face; per-item semantics same source as the CLI |
+| `/graph` | reader (seed-gated) | SVG neighborhood page — seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds; sider entry in the /app workbench menu (all logged-in users) |
+| `/graph/entities` | reader | entity list + neighborhood pages (canonical/alias resolution, directed triples with provenance; the admin link/unlink forms live on the workbench entities page); sider entry in the /app workbench menu (all logged-in users) |
+| `/ui/export` `/ui/export/download` | super admin | export face; per-item semantics same source as the CLI; sider entry in the /app workbench admin group |
 
 POST action routes (17): `edit` / `status` / `rollback` (per-memory), `acl-set` / `acl-delete`, `users-create` / `users-reset-token` / `users-set-admin` / `users-token-revoke` / `users-disable` / `users-enable` / `users-delete`, `project-team-set` / `project-team-delete`, `teams-set` / `teams-delete` / `teams-meta`.
 
@@ -623,7 +623,8 @@ POST action routes (17): `edit` / `status` / `rollback` (per-memory), `acl-set` 
 - with `[auth.ldap]` configured it renders a username+password form walking the same login pipeline as REST — success sets the cookie + 302 `/`, failure re-renders with an error and no password refill;
 - unconfigured it stays the byte-for-byte notice page, and POST is answered per caller — no credentials → the middleware's 401, valid credentials → 404 at the handler (capability not exposed);
 - with auth off entirely, `/login` is not mounted at all; the `?token=` cookie-exchange flow is unchanged;
-- the top navigation of the admin entry points is visible to super admins only (with no auth, the trusted state is on the same screen).
+- the Rust shell's top-nav admin entry points are visible to super admins only (with auth off, the trusted state shows them on the same screen);
+- the /app static workbench sider's admin group (acl / users / teams / webhooks / audit / export — six entries) is trimmed client-side per the profile's `is_super` (auth off / request failure = trusted state, all shown — the degradation iron rule); the two graph pages are visible to all logged-in users.
 
 ## 5. CLI (16 top-level subcommands + 3 config subcommands)
 

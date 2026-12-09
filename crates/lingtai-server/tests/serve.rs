@@ -6044,6 +6044,22 @@ async fn me_endpoints_serve_token_owner_only() {
     let v = json_body(resp).await;
     assert_eq!(v["username"], "alice");
     assert_eq!(v["display_name"], "Alice");
+    // additive is_super：普通用户 false（is_admin=false）
+    assert_eq!(v["is_super"], false);
+    // 超管 true 臂：bootstrap 身份是 users 表外配置身份（无档案行 →
+    // GET profile 401，user_row_precheck 注释在案），真臂用 DB 超管
+    let resp = bearer_json(
+        &app,
+        "m101-bootstrap",
+        "/api/users",
+        r#"{"username": "root", "is_admin": true}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let root_token = json_body(resp).await["token"].as_str().unwrap().to_string();
+    let resp = bearer_get(&app, &root_token, "/api/me/profile").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["is_super"], true);
     // token 元数据：本人 200、无 token 值/hash 键
     let resp = bearer_get(&app, &alice_token, "/api/me/tokens").await;
     assert_eq!(resp.status(), StatusCode::OK);

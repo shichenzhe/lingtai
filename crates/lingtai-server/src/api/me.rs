@@ -63,7 +63,8 @@ pub(crate) struct MeProfilePatch {
 }
 
 /// GET /api/me/profile：本人档案现值（表单初值数据源——PATCH 终态
-/// 只在提交后可见，刷新即丢；读自己 = 自助面自然组成）。
+/// 只在提交后可见，刷新即丢；读自己 = 自助面自然组成；is_super 取
+/// 认证态而非档案行）。
 pub(super) async fn me_profile_get(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -80,6 +81,7 @@ pub(super) async fn me_profile_get(
                 "email": row.email,
                 "created_at": row.created_at,
                 "disabled_at": row.disabled_at,
+                "is_super": ctx.is_super,
             })),
         )
             .into_response(),
