@@ -56,6 +56,7 @@
 //! JSON 反序列化失败由 axum 提取器给 4xx。
 
 mod admin;
+mod audit;
 mod conflicts;
 mod dream;
 mod entities;
@@ -92,6 +93,7 @@ use admin::{
     project_team_put, scope_meta_delete, scope_meta_list, scope_meta_put, team_member_delete,
     team_member_put, team_members_list, teams_list,
 };
+use audit::audit_list;
 use conflicts::{conflict_resolve, conflicts_list};
 use dream::{dream_run_detail, dream_runs_list, stats};
 use entities::{entity_alias_add, entity_alias_delete, entity_detail, entity_list};
@@ -246,6 +248,10 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
             "/api/scope-meta/{scope}",
             axum::routing::put(scope_meta_put).delete(scope_meta_delete),
         )
+        // （R8-C/M115）审计事件浏览——超管门全量 payload 的治理呈现面
+        // （/api/events 白名单投影流的超管补充面；kinds 过滤走白名单
+        // 闭集，非法 kind / 非法 RFC3339 → 400）
+        .route("/api/audit", get(audit_list))
         // （spec §12.11-3）用户账号管理端点（仅超管；无鉴权模式同
         // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
         // 返回，明文永不落库/日志/事件。

@@ -63,6 +63,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/webhooks.js", "text/javascript; charset=utf-8"),
         ("/static/js/stats.js", "text/javascript; charset=utf-8"),
         ("/static/js/search.js", "text/javascript; charset=utf-8"),
+        ("/static/js/audit.js", "text/javascript; charset=utf-8"),
         (
             "/static/js/memory-detail.js",
             "text/javascript; charset=utf-8",
@@ -86,6 +87,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/app/webhooks", "text/html; charset=utf-8"),
         ("/app/stats", "text/html; charset=utf-8"),
         ("/app/search", "text/html; charset=utf-8"),
+        ("/app/audit", "text/html; charset=utf-8"),
         ("/app/memories/detail", "text/html; charset=utf-8"),
         ("/app/transcripts/detail", "text/html; charset=utf-8"),
         ("/app/handoffs/detail", "text/html; charset=utf-8"),
@@ -720,5 +722,56 @@ fn m114_feedback_ui_markers() {
         "search.fb.err",
     ] {
         assert!(i18n.contains(key), "i18n 缺 M114 键 {key:?}");
+    }
+}
+
+#[test]
+fn m115_audit_ui_markers() {
+    // M115/R8-C 冒烟：审计浏览页在磁盘源码在场（内容面不锁细节）
+    let html = std::fs::read_to_string("static/html/audit.html").expect("audit.html readable");
+    assert!(
+        html.contains("/static/js/audit.js"),
+        "audit.html 应引 audit.js"
+    );
+    let js = std::fs::read_to_string("static/js/audit.js").expect("audit.js readable");
+    for marker in [
+        "/api/audit", // 端点消费
+        "kinds",      // 响应包络 kind 白名单（下拉单源）
+        "lt-pre",     // payload 行内展开段
+    ] {
+        assert!(js.contains(marker), "audit.js 缺 M115 标记 {marker:?}");
+    }
+    // total 走响应包络（{events,total,kinds}），不走 X-Total-Count 头
+    assert!(
+        !js.contains("X-Total-Count") && !js.contains("x-total-count"),
+        "audit.js 不该消费 X-Total-Count 头（total 在包络）"
+    );
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    assert!(
+        common.contains("/app/audit"),
+        "common.js MENU 缺 /app/audit 行"
+    );
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "nav.audit",
+        "audit.title",
+        "audit.kind.all",
+        "audit.kind.ph",
+        "audit.actor.ph",
+        "audit.since",
+        "audit.until",
+        "audit.query",
+        "audit.reset",
+        "audit.total",
+        "audit.empty",
+        "audit.expand",
+        "audit.page.prev",
+        "audit.page.next",
+    ] {
+        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+        assert!(
+            i18n.matches(key).count() >= 2,
+            "i18n 缺 M115 双侧键 {key:?}"
+        );
     }
 }

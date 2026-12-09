@@ -117,6 +117,13 @@ pub fn scope_meta_management_denied(auth: Option<&AuthContext>) -> Option<Respon
     management_denied(auth, "scope-meta")
 }
 
+/// 审计浏览权限门（R8-C/M115）：治理呈现面全量 payload 的读门
+/// ——**仅超管**可读（Langfuse audit log 同态）；无鉴权模式 = 信任态
+/// 放行；其余 403（face="audit"）。
+pub fn audit_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "audit")
+}
+
 /// 管理面权限门公共底座：无身份（无鉴权信任态）放行；超管放行；其余 403
 /// （`{"error":"forbidden for scope <面> as admin"}`——与 scope ACL 的
 /// 403 形状同源）。

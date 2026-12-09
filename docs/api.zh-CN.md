@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 70 route 项 / 84 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理、users、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 71 route 项 / 85 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、users、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 11 个工具 + skills 供给面 | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认；另有 SEP-2640 skills/resources 供给面 |
-| Web UI | `http://<host>:8420/` | 30 路由 + `/app` 工作台（16 页） | 双面：零 JS 服务端渲染控制台（审核、统计、管理面）+ `/app` 静态工作台：search / review 批量+veto / stats 失效段 / entities / profile 自助 |
+| Web UI | `http://<host>:8420/` | 30 路由 + `/app` 工作台（17 页） | 双面：零 JS 服务端渲染控制台（审核、统计、管理面）+ `/app` 静态工作台：search / review 批量+veto / stats 失效段 / entities / profile 自助 |
 | CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（70 route 项 / 84 个 method handler）
+## 1. REST（71 route 项 / 85 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 59 项 / 70 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助两路由、`/api/scope-facets` 路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）+ `lib.rs` 挂载的 `/metrics` 1 / 1。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：早期计数（66 / 79）漏计了 `api/mod.rs` 里条件路径的 `/api/auth/login` 一项——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 60 项 / 71 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助两路由、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）+ `lib.rs` 挂载的 `/metrics` 1 / 1。`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：早期计数（66 / 79）漏计了 `api/mod.rs` 里条件路径的 `/api/auth/login` 一项——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
 
 整个 `/api` 面通用的约定：
 
@@ -306,11 +306,12 @@
   - `after` = 事件 ULID 游标（缺省/空 = 从头——core 原语同口径；不透明游标，不校验字形）；`limit` 缺省 100、钳 [1,500]（非数字/负值由 Query 提取器 400 拒收）；
   - 行 = `{id, kind, actor, payload, at}` 自游标升序（`Event` 无 serde derive → `json!` 手拼，stats handler 先例）；
   - `next` = **原始批**批末 id（空批 null）——kind 过滤不回退游标（webhook 投递面同款口径：被滤 kind 照推游标），回填为 `after` 即向后翻页，不漏行不重读；
-  - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）。
+  - 已认证全局门（stats 同款——本树 auth_mw 统一 401 早退，不做逐 scope 判定）；
+  - 审计浏览（超管、全量 payload、全 kind、时间窗）→ `/api/audit`（§1.8）。
 - `/api/l0` 服务 L0 会话摘要，`[gen] l0 = false` 时返回 404（能力不暴露）。
 - `/metrics`——Prometheus 文本暴露，标准 pull 采集端直接抓。响应 `Content-Type: text/plain; version=0.0.4; charset=utf-8`；只有 `# TYPE` 行（宏记录不带 description，无 `# HELP`）。指标族：`lingtai_http_requests_total`（标签 `method`/`route`/`status`）、`lingtai_http_request_duration_seconds`（标签 `route`）、`lingtai_dream_llm_tokens_total`（标签 `pass`/`direction`——逐 dream pass 的 prompt/completion token 计量，含 `l0` / `query_rewrite`）、`lingtai_dream_pass_duration_seconds`（标签 `pass`）、`lingtai_search_duration_seconds`、`lingtai_scheduler_ticks_total`（标签 `scheduler`）、`lingtai_webhook_deliveries_total`（标签 `result`）。基数守卫：`route` 标签恒为**路由模板**（`/api/memories/{id}`——具体 id 值不入标签；未匹配与 404 fallback 读 `unmatched`）。HTTP 计数层是最外层中间件——401/404 响应同样被观测。计数器进程生命周期（Prometheus 抓取约定：重启 reset 由抓取端 `rate()` 处理）。鉴权开时无凭据答 **401** 带 `WWW-Authenticate: Bearer`（机器面形态——302 到登录页会让抓取端拿到 HTML）。
 
-### 1.8 治理：ACL、project-team、teams、scope-meta
+### 1.8 治理：ACL、project-team、teams、scope-meta、审计浏览
 
 | 路由 | 方法 | 权限 | 概要 |
 |---|---|---|---|
@@ -323,10 +324,14 @@
 | `/api/teams/{team}/members/{user}` | PUT/DELETE | 仅超管 | 角色 UPSERT（首成员隐式建团）/ 幂等删除 |
 | `/api/scope-meta` | GET | 仅超管 | 档位行升序 |
 | `/api/scope-meta/{scope}` | PUT/DELETE | 仅超管 | 档位 UPSERT（天花板校验）/ 回退 internal |
+| `/api/audit` | GET | 仅超管 | 审计事件浏览——全量 payload 行 `{events, total, kinds}`；过滤 kind×N（逗号分段，闭集白名单，未知 400）/ actor / since-until（RFC3339） |
 
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
 - **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
 - **scope-meta**——档位写入面：`PUT` body `{visibility}` 做 UPSERT 并返回 `{scope, visibility}`，天花板校验、违例 409 列明细；`DELETE` 删行 = 回退缺省 `internal`（project 侧视同调档 internal 校验），幂等 204。审计 `scope_meta.visibility_changed`。
+- **`/api/audit` kind 白名单**——审计浏览的 `kind` 过滤是**闭集白名单**（`AUDIT_KINDS`，57 项）：组合根聚合各域事件常量（memories / memory 提案-反馈-到期 / conflicts / monitor-retention / user 账号族含 `user.login_failed` 与 `user.purged` / dream 十一 pass / webhook 族含 `webhook.skipped`+`webhook.disabled` / entities / team+scope-meta / handoffs / `transcripts.purged`）；未知 kind → **400**，绝不静默空集。白名单漏列的 kind 仍全量可见（漏 = 损失过滤面不损失可见性）；新增事件 kind 落库须同批同步本表。
+- **`/api/audit` 包络与时间界**——行携带**全量 payload**（无投影——Langfuse audit log 同态；对照 `/api/events`：那条 authed 流保持 id 键投影），包络 `{events, total, kinds}`，其中 `kinds` 回显白名单全集 = 前端下拉单源。`since`/`until` 为带时区 RFC3339，作用 `at` 列成**半开区间 `[since, until)`**——**不是** memories 面作用 `created_at` 的闭区间 `[since, until]`：`at` 恰等于 `until` 值的行**被排除**，拿某事件自身时间戳当 `until` 传会差掉那一行。
+- **`/api/audit` 排序与分页**——`total` 与分页窗口解耦；`limit` 缺省 50 钳 [1,200]，`offset` 在过滤后行集上取窗；行序 `at DESC, id ASC`（最新在前，ULID 定平局）。门：未鉴权 401、已认证非超管 403、鉴权关信任态开放（users 族门口径）。
 
 **档位天花板 409 形状**——四个天花板写入点共用（`PUT /api/scope-meta/{project:…}` 调档 / `PUT /api/scope-meta/{team:…}` 收紧 / `PUT /api/project-team/{project}` 挂映射 / `DELETE /api/scope-meta/{project:…}` 回退 internal；team 侧 DELETE 豁免——回退 internal 恒不违例）：
 
@@ -593,7 +598,7 @@ EXISTS (SELECT 1 FROM handoffs h
 Web UI 是**两个面**：
 
 - **服务端渲染零 JS 面**——下表 30 路由（html_escape 全覆盖；POST 动作路由皆 303-PRG 表单）。历史核心，形态至今未变。
-- **`/app/*` 静态工作台**——JS 模块化应用，AntD 风格壳（侧栏菜单 / 主题 / 中英切换，由 `ui.rs` 的 `/app/{*path}` catch-all 服务；每页 JS 模块消费 REST 面）。页面（16）：search、memories、memory detail、entities（实体清单 + 邻域 + 补链/拆链管理表单）、transcripts、transcript detail、review（pending 段 checkbox 批量批准/驳回走 `status-batch`、conflict 段批准落款 `veto:review`、三段全翻页）、handoffs、handoff detail、stats（自动失效质量段）、profile（本人 token 元数据 + 档案自编辑，消费 `/api/me/*`）；管理组 acl、users、user detail、teams、webhooks 镜像管理面，仅超管可见。
+- **`/app/*` 静态工作台**——JS 模块化应用，AntD 风格壳（侧栏菜单 / 主题 / 中英切换，由 `ui.rs` 的 `/app/{*path}` catch-all 服务；每页 JS 模块消费 REST 面）。页面（17）：search、memories、memory detail、entities（实体清单 + 邻域 + 补链/拆链管理表单）、transcripts、transcript detail、review（pending 段 checkbox 批量批准/驳回走 `status-batch`、conflict 段批准落款 `veto:review`、三段全翻页）、handoffs、handoff detail、stats（自动失效质量段）、profile（本人 token 元数据 + 档案自编辑，消费 `/api/me/*`）；管理组 acl、users、user detail、teams、webhooks、audit 镜像管理面，仅超管可见。
 
 GET 页（13）：
 

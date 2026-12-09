@@ -1,4 +1,4 @@
-//! backend 契约本体：StoreBackend trait（119 法签名，方法族分档注释随体）。
+//! backend 契约本体：StoreBackend trait（120 法签名，方法族分档注释随体）。
 
 use super::*;
 
@@ -800,6 +800,16 @@ pub trait StoreBackend: Send + Sync {
         run_id: Option<&str>,
         limit: u32,
     ) -> anyhow::Result<Vec<Event>>;
+
+    /// 审计浏览窗口（R8-C/M115）：过滤谓词单源 query_ir::build_events_where，
+    /// 行查询与 COUNT 同 WHERE 栈一次返回；排序 `at DESC, id ASC`（审计
+    /// 时序，list_recent_events 同款 tie-break）。
+    async fn list_events_filtered(
+        &self,
+        q: &crate::query_ir::EventQuery<'_>,
+        offset: u32,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<Event>, u64)>;
 
     // ---- handoffs 交接单 DAO（跨用户会话交接通道；两后端同形） ----
 

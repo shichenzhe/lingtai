@@ -6,7 +6,7 @@
 # 需编译期字面量，动态 vars 在封装层收口）。
 _version: 2
 
-# ---- 壳页 title（15 条：11 入口页 + 4 detail 页；app_page 服务端换译） ----
+# ---- 壳页 title（16 条：12 入口页 + 4 detail 页；app_page 服务端换译） ----
 shell.title.search:
   zh: '搜索 · 灵台'
   en: 'Search · LingTai'
@@ -40,6 +40,9 @@ shell.title.teams:
 shell.title.webhooks:
   zh: 'Webhooks · 灵台'
   en: 'Webhooks · LingTai'
+shell.title.audit:
+  zh: '审计事件 · 灵台'
+  en: 'Audit Events · LingTai'
 shell.title.login:
   zh: '登录 · 灵台'
   en: 'Sign in · LingTai'

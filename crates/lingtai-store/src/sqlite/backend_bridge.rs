@@ -1035,6 +1035,30 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_dream_run_events(run_id.as_deref(), limit)).await
     }
 
+    /// 审计浏览窗口桥接（trait 面
+    /// [`StoreBackend::list_events_filtered`]，R8-C/M115）：过滤参数取
+    /// owned 后进 blocking 池（借用面不入池，同桥内既有形态）。
+    async fn list_events_filtered(
+        &self,
+        q: &crate::query_ir::EventQuery<'_>,
+        offset: u32,
+        limit: u32,
+    ) -> anyhow::Result<(Vec<crate::backend::Event>, u64)> {
+        let store = self.clone();
+        let kinds = q.kinds.to_vec();
+        let actor = q.actor.map(str::to_string);
+        let range = q.range.cloned();
+        on_blocking_pool(move || {
+            let q = crate::query_ir::EventQuery {
+                kinds: &kinds,
+                actor: actor.as_deref(),
+                range: range.as_ref(),
+            };
+            store.list_events_filtered(&q, offset, limit)
+        })
+        .await
+    }
+
     // ---- webhooks 六法桥接（v19）----
 
     async fn create_webhook(

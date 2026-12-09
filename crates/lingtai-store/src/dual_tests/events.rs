@@ -372,3 +372,174 @@ async fn prune_events_window_kind_isolation_equivalent() {
         );
     }
 }
+
+/// 审计浏览窗口等价（R8-C/M115）：kinds 单值/多值/空（全 kind）、
+/// actor 精确、at 区间闭开（[since, until)——since 含界 until 不含）、
+/// offset 窗口位移、total 与窗口解耦、`at DESC, id ASC` 排序——双后端
+/// 逐臂同读数。播种沿 time_range_strict 手法：append_event 播 6 行后
+/// 原生 SQL 把 at 钉到同一定值序列（同数据同参数同结果集的严格等价
+/// 形态；显式 at 非库内 now，无需行间 sleep）。
+#[tokio::test]
+async fn events_filtered_audit_window_equivalent() {
+    use crate::backend::{StoreBackend, TimeRange};
+    use crate::query_ir::EventQuery;
+    use crate::sqlite::SqliteStore;
+    use std::sync::Arc;
+
+    // 语料：3 kind × 2 actor × at 交错（钉值定宽 ns、µs 对齐；i 兼作
+    // payload 标记——断言集按 payload["i"] 读行序）
+    let corpus = [
+        ("memories.added", "human:amy"),
+        ("memories.approved", "dream"),
+        ("memories.added", "dream"),
+        ("conflicts.opened", "human:amy"),
+        ("memories.approved", "human:amy"),
+        ("conflicts.opened", "dream"),
+    ];
+    let pin_at = |i: usize| format!("2026-12-09T00:00:0{i}.000000000Z");
+
+    // 六臂断言集（两后端同调用同读数；行序按 payload["i"] 钉值读）
+    async fn arms(name: &str, b: &dyn StoreBackend) {
+        let at = |i: usize| format!("2026-12-09T00:00:0{i}.000000000Z");
+        let seq = |evs: &[crate::backend::Event]| {
+            evs.iter()
+                .map(|e| e.payload["i"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        // 臂1 全量：q 全空（kinds 空切片 = 全 kind）→ total=6、行序 at DESC
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: None,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
+        assert_eq!(total, 6, "[{name}] 臂1 全量 total");
+        assert_eq!(
+            seq(&rows),
+            vec![5, 4, 3, 2, 1, 0],
+            "[{name}] 臂1 行序 at DESC"
+        );
+        assert_eq!(rows[0].kind, "conflicts.opened", "[{name}] 行带 kind");
+        assert_eq!(rows[0].actor, "dream", "[{name}] 行带 actor");
+        assert_eq!(
+            rows[0].at,
+            at(5),
+            "[{name}] at 读回钉值（定宽 ns 两后端同形）"
+        );
+        // 臂2 kinds 单值 → total 与行集均只该 kind
+        let added = vec!["memories.added".to_string()];
+        let q = EventQuery {
+            kinds: &added,
+            actor: None,
+            range: None,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
+        assert_eq!(total, 2, "[{name}] 臂2 单 kind total");
+        assert_eq!(seq(&rows), vec![2, 0], "[{name}] 臂2 行集只该 kind");
+        // 臂3 kinds 双值 → 并集
+        let two = vec!["memories.added".to_string(), "conflicts.opened".to_string()];
+        let q = EventQuery {
+            kinds: &two,
+            actor: None,
+            range: None,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
+        assert_eq!(total, 4, "[{name}] 臂3 双 kind 并集 total");
+        assert_eq!(seq(&rows), vec![5, 3, 2, 0], "[{name}] 臂3 并集行集");
+        // 臂4 actor 精确等值 → 单 actor
+        let q = EventQuery {
+            kinds: &[],
+            actor: Some("dream"),
+            range: None,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
+        assert_eq!(total, 3, "[{name}] 臂4 单 actor total");
+        assert_eq!(seq(&rows), vec![5, 2, 1], "[{name}] 臂4 actor 精确");
+        // 臂5 range（since = 最早第二条起，until = 最新行 at）→ 半开
+        // 区间收窄：最老行（at(0)）被 since 排除、最新行（at(5)）被
+        // until 不含排除，首行 = 第二新事件
+        let range = TimeRange {
+            since: Some(at(1)),
+            until: Some(at(5)),
+        };
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: Some(&range),
+        };
+        let (rows, total) = b.list_events_filtered(&q, 0, 10).await.unwrap();
+        assert_eq!(total, 4, "[{name}] 臂5 区间收窄 total");
+        assert_eq!(
+            seq(&rows),
+            vec![4, 3, 2, 1],
+            "[{name}] 臂5 半开区间 [at1, at5)"
+        );
+        assert_eq!(rows[0].at, at(4), "[{name}] 臂5 首行 = 第二新事件");
+        // 臂6 limit=2 offset=2（q 全空）→ 窗口位移，total 恒 6（与窗口解耦）
+        let q = EventQuery {
+            kinds: &[],
+            actor: None,
+            range: None,
+        };
+        let (rows, total) = b.list_events_filtered(&q, 2, 2).await.unwrap();
+        assert_eq!(seq(&rows), vec![3, 2], "[{name}] 臂6 offset 窗口位移");
+        assert_eq!(total, 6, "[{name}] 臂6 total 与窗口解耦");
+    }
+
+    // sqlite：自建库播种 + 旁路连接钉 at（WAL 多连接写合法，
+    // time_range_strict 同手法）
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SqliteStore::open_with_dims(&dir.path().join("l.db"), 2).unwrap();
+        let mut ids = Vec::new();
+        for (i, (kind, actor)) in corpus.iter().enumerate() {
+            ids.push(
+                s.append_event(&NewEvent {
+                    kind: (*kind).into(),
+                    actor: (*actor).into(),
+                    payload: serde_json::json!({ "i": i }),
+                })
+                .unwrap(),
+            );
+        }
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                conn.execute(
+                    "UPDATE events SET at = ?1 WHERE id = ?2",
+                    rusqlite::params![pin_at(i), id],
+                )
+                .unwrap();
+            }
+        }
+        let b = Arc::new(s) as Arc<dyn StoreBackend>;
+        arms("sqlite", b.as_ref()).await;
+    }
+
+    // pg：pg_only（未设 DSN → 跳过 PG 侧，sqlite 侧已断言）
+    if let Some(case) = pg_only().await {
+        let pg = &case.store;
+        let mut ids = Vec::new();
+        for (i, (kind, actor)) in corpus.iter().enumerate() {
+            ids.push(
+                pg.append_event(&NewEvent {
+                    kind: (*kind).into(),
+                    actor: (*actor).into(),
+                    payload: serde_json::json!({ "i": i }),
+                })
+                .await
+                .unwrap(),
+            );
+        }
+        for (i, id) in ids.iter().enumerate() {
+            sqlx::query("UPDATE events SET at = $1::timestamptz WHERE id = $2")
+                .bind(pin_at(i))
+                .bind(id)
+                .execute(&pg.pool)
+                .await
+                .unwrap();
+        }
+        let b = Arc::new(pg.clone()) as Arc<dyn StoreBackend>;
+        arms("pg", b.as_ref()).await;
+    }
+}

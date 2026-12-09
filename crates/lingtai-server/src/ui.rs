@@ -576,7 +576,7 @@ const LOGIN_SWAP: &[(&str, &str)] = &[
     (">登 录</button>", "login.submit"),
 ];
 
-/// 壳页 `<title>` zh 原文 → 字典键（15 条：11 入口页 + 4 detail 页；
+/// 壳页 `<title>` zh 原文 → 字典键（16 条：12 入口页 + 4 detail 页；
 /// grep static/html 实际清单枚举——新增壳页须同步补行）。
 fn shell_title_key(zh_title: &str) -> Option<&'static str> {
     Some(match zh_title {
@@ -590,6 +590,7 @@ fn shell_title_key(zh_title: &str) -> Option<&'static str> {
         "scope ACL · 灵台" => "shell.title.acl",
         "团队·项目 · 灵台" => "shell.title.teams",
         "Webhooks · 灵台" => "shell.title.webhooks",
+        "审计事件 · 灵台" => "shell.title.audit",
         "登录 · 灵台" => "shell.title.login",
         "记忆详情 · 灵台" => "shell.title.memories_detail",
         "会话详情 · 灵台" => "shell.title.transcripts_detail",
