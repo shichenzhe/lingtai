@@ -6054,8 +6054,10 @@ async fn me_endpoints_serve_token_owner_only() {
     assert_eq!(v["display_name"], "Alice");
     // additive is_super：普通用户 false（is_admin=false）
     assert_eq!(v["is_super"], false);
-    // 超管 true 臂：bootstrap 身份是 users 表外配置身份（无档案行 →
-    // GET profile 401，user_row_precheck 注释在案），真臂用 DB 超管
+    // 有档案行的账号：has_profile 键恒在且为 true
+    assert_eq!(v["has_profile"], true);
+    // 超管 true 臂用 DB 超管（bootstrap 身份无档案行，其 has_profile=false
+    // 形态由 me_profile_answers_rowless_identity_without_auth_failure 锁）
     let resp = bearer_json(
         &app,
         "m101-bootstrap",
@@ -6067,7 +6069,9 @@ async fn me_endpoints_serve_token_owner_only() {
     let root_token = json_body(resp).await["token"].as_str().unwrap().to_string();
     let resp = bearer_get(&app, &root_token, "/api/me/profile").await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(json_body(resp).await["is_super"], true);
+    let v = json_body(resp).await;
+    assert_eq!(v["is_super"], true);
+    assert_eq!(v["has_profile"], true);
     // token 元数据：本人 200、无 token 值/hash 键
     let resp = bearer_get(&app, &alice_token, "/api/me/tokens").await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -6120,6 +6124,65 @@ async fn me_endpoints_serve_token_owner_only() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = get(&bare, "/api/me/profile").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "无身份 → 恒 401（无档案行的 200 不外溢到无身份）"
+    );
+}
+
+/// `/api/me/profile` 自省语义：有效凭据恒 200——bootstrap 超管是 users 表外
+/// 的配置身份（保留名 `default` 恒无档案行），答 `has_profile: false`；PATCH
+/// 无档案行 → 404 零审计；整段往返不落 `user.login_failed`。
+#[tokio::test]
+async fn me_profile_answers_rowless_identity_without_auth_failure() {
+    let dir = DataDir::new();
+    let (app, lt) = rate_limited_app(dir.path(), 0, Some("m101-bootstrap"));
+
+    // bootstrap：200 + has_profile=false（档案列全 null，is_super 取认证态）
+    let resp = bearer_get(&app, "m101-bootstrap", "/api/me/profile").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["has_profile"], false);
+    assert_eq!(v["username"], "default");
+    assert_eq!(v["is_super"], true);
+    for k in ["display_name", "email", "created_at", "disabled_at"] {
+        assert!(v[k].is_null(), "{k} 应为 null：{}", v[k]);
+    }
+
+    // PATCH：没有档案行 → 404（不是 401——身份有效，只是无可编辑对象）
+    let resp = patch_bearer_json(
+        &app,
+        "m101-bootstrap",
+        "/api/me/profile",
+        r#"{"display_name": "X"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 零审计：profile_updated（写入没发生）与 login_failed（token 有效）都不落
+    for kind in ["user.profile_updated", "user.login_failed"] {
+        let evs = lt.store.list_events_by_kind(kind, 10).await.unwrap();
+        assert!(evs.is_empty(), "{kind} 不应落事件，实得 {} 条", evs.len());
+    }
+    // stats auth 段同步为零（节流器内存计数）
+    let resp = bearer_get(&app, "m101-bootstrap", "/api/stats").await;
+    assert_eq!(json_body(resp).await["auth"]["invalid_token_5m"], 0);
+
+    // 有 users 行的账号：同一键恒在且为 true
+    let resp = bearer_json(
+        &app,
+        "m101-bootstrap",
+        "/api/users",
+        r#"{"username": "alice", "is_admin": false}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let alice_token = json_body(resp).await["token"].as_str().unwrap().to_string();
+    let resp = bearer_get(&app, &alice_token, "/api/me/profile").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["has_profile"], true);
 }
 
 /// veto 落款链路 e2e（M101 A5-3/T3 联动）：conflict 行经 REST status

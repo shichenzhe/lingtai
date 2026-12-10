@@ -913,6 +913,43 @@ fn graph_and_export_pages_wired() {
     }
 }
 
+/// 个人设置页的无档案形态：bootstrap 超管（配置身份，无 users 行）打开
+/// `/app/profile` 须停在原页看说明、不出编辑表单，说明文案键双语在场
+/// （行为面由 scripts/ui-verify 页面套件锁）。
+#[test]
+fn profile_page_handles_rowless_identity() {
+    let profile = std::fs::read_to_string("static/js/profile.js").expect("profile.js readable");
+    for marker in ["has_profile", "profile-noprofile", "prof.noprofile"] {
+        assert!(profile.contains(marker), "profile.js 缺标记 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    assert!(
+        i18n.matches("prof.noprofile").count() >= 2,
+        "i18n 缺双语键 prof.noprofile"
+    );
+}
+
+/// 鉴权关闭形态（无登录身份，`/api/me/*` 恒 401）的个人设置面：工作台摘掉
+/// 「个人设置」入口；直开 `/app/profile` 显示说明，而不是被 401 分流踢去
+/// `/login`（该形态下是 404）。文案键双语在场（行为面由页面套件锁）。
+#[test]
+fn profile_page_handles_auth_off_state() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    let common = read("static/js/common.js");
+    for marker in ["hideProfileEntry", "selfFace"] {
+        assert!(common.contains(marker), "common.js 缺标记 {marker:?}");
+    }
+    let profile = read("static/js/profile.js");
+    for marker in ["selfFace", "prof.authoff"] {
+        assert!(profile.contains(marker), "profile.js 缺标记 {marker:?}");
+    }
+    let i18n = read("static/js/i18n.js");
+    assert!(
+        i18n.matches("prof.authoff").count() >= 2,
+        "i18n 缺双语键 prof.authoff"
+    );
+}
+
 /// 图谱页同心环的分层参数须显式钉死：cytoscape concentric 只在「与本层
 /// 首节点的值差 ≥ levelWidth」时开新层，levelWidth 缺省 = 最大度数/4——
 /// 不覆写则 1/2 跳塌进同一环，高度数枢纽下 1 跳还会塌进种子层。

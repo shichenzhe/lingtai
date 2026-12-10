@@ -1,10 +1,12 @@
-//! `/api/me` 自助面（M101 C3）：本人 token 元数据只读 + 档案自编辑——
-//! 身份取 [`AuthContext`]（auth_mw 注入），**路径零参数**（无越权面，
-//! 「本人」语义由认证态单点解析）；超管也走同面（管理面
-//! `PATCH /api/users/{u}` 保留不动，actor 字段天然区分操作方）。
+//! `/api/me` 自助面：本人 token 元数据只读 + 档案自编辑——身份取
+//! [`AuthContext`]（auth_mw 注入），**路径零参数**（无越权面，「本人」
+//! 语义由认证态单点解析）；超管也走同面（管理面 `PATCH /api/users/{u}`
+//! 保留不动，actor 字段天然区分操作方）。
 //!
-//! 鉴权关闭部署（auth_mw 不挂载）无身份可解析 → 恒 401（「me」无定义，
-//! 与 stats 的「已认证全局门」不同——本面是身份绑定面，无身份即无语义）。
+//! 401 只表示「无身份」（鉴权关闭 / 中间件缺位形态——「me」无定义，与
+//! stats 的「已认证全局门」不同，本面无身份即无语义）。有身份但无 users
+//! 行（bootstrap 超管是 users 表外的配置身份）读答 200 + `has_profile:
+//! false`、写答 404——自省面对有效凭据恒成功（docs/api.md §1 自助面）。
 
 use std::sync::Arc;
 
@@ -27,6 +29,18 @@ fn me_unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(serde_json::json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+/// 有身份但无档案行（配置身份不入 users 表）→ 404：凭据有效，只是没有
+/// 可编辑的档案——不答 401，免得有效凭据被记成认证失败。
+fn me_no_profile() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": "当前身份没有个人档案（来自配置而非用户表），无法编辑",
+        })),
     )
         .into_response()
 }
@@ -62,9 +76,9 @@ pub(crate) struct MeProfilePatch {
     email: Option<String>,
 }
 
-/// GET /api/me/profile：本人档案现值（表单初值数据源——PATCH 终态
-/// 只在提交后可见，刷新即丢；读自己 = 自助面自然组成；is_super 取
-/// 认证态而非档案行）。
+/// GET /api/me/profile：本人档案现值（表单初值数据源；is_super 取认证态
+/// 而非档案行）。有效凭据恒 200——无 users 行的身份答 `has_profile: false`
+/// 且档案列全 null（键集与有行形态一致，消费方按这一个键分流）。
 pub(super) async fn me_profile_get(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -72,22 +86,32 @@ pub(super) async fn me_profile_get(
     let Some(Extension(ctx)) = auth else {
         return me_unauthorized();
     };
-    match st.lt.store.get_user(&ctx.user).await {
-        Ok(Some(row)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "username": row.username,
-                "display_name": row.display_name,
-                "email": row.email,
-                "created_at": row.created_at,
-                "disabled_at": row.disabled_at,
-                "is_super": ctx.is_super,
-            })),
-        )
-            .into_response(),
-        Ok(None) => me_unauthorized(),
-        Err(e) => error_response(e),
-    }
+    let row = match st.lt.store.get_user(&ctx.user).await {
+        Ok(row) => row,
+        Err(e) => return error_response(e),
+    };
+    let (display_name, email, created_at, disabled_at) =
+        row.as_ref().map_or((None, None, None, None), |r| {
+            (
+                r.display_name.clone(),
+                r.email.clone(),
+                Some(r.created_at.clone()),
+                r.disabled_at.clone(),
+            )
+        });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "username": row.as_ref().map_or(ctx.user.as_str(), |r| r.username.as_str()),
+            "display_name": display_name,
+            "email": email,
+            "created_at": created_at,
+            "disabled_at": disabled_at,
+            "is_super": ctx.is_super,
+            "has_profile": row.is_some(),
+        })),
+    )
+        .into_response()
 }
 
 /// PATCH /api/me/profile：本人档案编辑——200 + 档案终态回读（服务端
@@ -102,13 +126,16 @@ pub(super) async fn me_profile_patch(
         return me_unauthorized();
     };
     let user = ctx.user.clone();
-    if let Err(e) = st
+    match st
         .lt
         .store
         .update_user_profile(&user, req.display_name.as_deref(), req.email.as_deref())
         .await
     {
-        return error_response(e);
+        Ok(true) => {}
+        // 无档案行：零写入，也不落审计（记一条没发生的修改是假账）
+        Ok(false) => return me_no_profile(),
+        Err(e) => return error_response(e),
     }
     super::audit_user_event_payload(
         &st,

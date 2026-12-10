@@ -2,22 +2,37 @@
 // token 元数据表（无 token 值/hash——凭证等价物不出面）。
 // 数据面：GET/PATCH /api/me/profile + GET /api/me/tokens（身份取
 // 认证态，路径零参数；超管也走同面——管理面 /app/users 保留不动）。
+// 无档案身份（has_profile=false：配置里的 bootstrap 超管，没有 users 行）
+// 只出说明不出表单；鉴权关闭形态（没有登录身份，/api/me/* 恒 401）同样只出
+// 说明——不走 api() 取数，免得被它的 401 分流踢去 /login（该形态下是 404）。
 import { $, api, esc, init, message, busy } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { profile: null, tokens: [], loading: false };
+const state = { profile: null, tokens: [], loading: false, authOff: false };
 
 const app = init({
   active: "/app/profile", area: t("nav.group.work"), crumb: t("nav.profile"),
   title: t("nav.profile"),
 });
-const { guard } = app;
+const { guard, selfFace } = app;
 
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 async function reload() {
   state.loading = true;
   render();
+  // 自助面可用性先于取数（init() 已探过一次，这里只等它的结论）
+  const face = await selfFace;
+  if (face === "gone") {
+    location.href = "/login"; // 会话已失效：与 api() 的 401 分流同去向
+    return;
+  }
+  if (face === "off") {
+    state.loading = false;
+    state.authOff = true;
+    render();
+    return;
+  }
   await guard(async () => {
     const [profile, tokens] = await Promise.all([
       api("/api/me/profile"),
@@ -32,6 +47,14 @@ async function reload() {
 }
 
 function render() {
+  if (state.authOff) {
+    $("page-body").innerHTML = `<div class="lt-card">
+  <div class="lt-card-head"><span>${t("prof.profile.title")}</span></div>
+  <div class="lt-card-body" id="profile-noprofile">
+    <div class="lt-empty">${esc(t("prof.authoff"))}</div></div>
+</div>`;
+    return;
+  }
   if (state.loading || !state.profile) {
     $("page-body").innerHTML = `
 <div class="lt-card lt-spinmask"><div class="lt-card-body">
@@ -50,8 +73,15 @@ function render() {
       </tr>`).join("")
     : `<tr><td colspan="3"><div class="lt-empty">${t("prof.tokens.empty")}</div></td></tr>`;
 
-  $("page-body").innerHTML = `
-<div class="lt-card" style="margin-bottom:16px">
+  // 无档案身份：只给说明，不出编辑表单（服务端对这类身份的 PATCH 答 404）
+  const profileCard = p.has_profile === false
+    ? `<div class="lt-card" style="margin-bottom:16px">
+  <div class="lt-card-head"><span>${t("prof.profile.title")}</span>
+    <span class="extra text-body-3">${esc(p.username ?? "")}</span></div>
+  <div class="lt-card-body" id="profile-noprofile">
+    <div class="lt-empty">${esc(t("prof.noprofile"))}</div></div>
+</div>`
+    : `<div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("prof.profile.title")}</span>
     <span class="extra text-body-3">${esc(p.username ?? "")}</span></div>
   <form id="profile-form" class="lt-card-body" style="display:flex;flex-direction:column;gap:12px;max-width:480px">
@@ -64,7 +94,9 @@ function render() {
     <div><button class="lt-btn primary" type="submit">${t("prof.save")}</button></div>
     <div class="text-body-3">${t("prof.profile.note")}</div>
   </form>
-</div>
+</div>`;
+
+  $("page-body").innerHTML = `${profileCard}
 <div class="lt-card">
   <div class="lt-card-head"><span>${t("prof.tokens.title")}</span>
     <span class="extra lt-tag default no-dot">${t("prof.count", { n: state.tokens.length })}</span></div>
@@ -75,6 +107,7 @@ function render() {
 </div>`;
 
   const form = $("profile-form");
+  if (!form) return;
   form.onsubmit = async (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);

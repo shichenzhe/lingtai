@@ -292,6 +292,14 @@ function trimMenuForRole(isSuper) {
   }
 }
 
+// 无自助面形态（鉴权关闭的信任态）：摘掉「个人设置」入口——没有登录身份
+// 就没有「本人」，该页只剩说明。DOM 与 MENU 数组双同步（palette 重读数组）。
+function hideProfileEntry() {
+  document.querySelector('.lt-sider nav a[href="/app/profile"]')?.remove();
+  const i = MENU.findIndex((m) => m[0] === "/app/profile");
+  if (i >= 0) MENU.splice(i, 1);
+}
+
 export function init(opts = {}) {
   const active = opts.active ?? "";
   const area = opts.area ?? t("common.area.default");
@@ -342,15 +350,28 @@ export function init(opts = {}) {
   initI18n();
   startReviewBadge();
   installPalette(); // 全局命令面板（M112/R7-H）：任意页面 Cmd/Ctrl+K 唤起
-  // R8-E：profile 取一次裁管理组（异步不阻塞骨架）。原生 fetch 而非 api()——
-  // api() 401 分支跳 /login，auth off 信任态（本端点恒 401）会被踢离页面；
-  // 此处 401/失败/缺席键一律静默 = 信任态全显（降级铁则）。
-  fetch("/api/me/profile", { credentials: "same-origin" })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((p) => {
-      if (typeof p?.is_super === "boolean") trimMenuForRole(p.is_super);
+  // 自助面可用性（异步不阻塞骨架；profile 取一次裁管理组）。原生 fetch 而非
+  // api()——api() 的 401 分支跳 /login，而 401 在这里有正常形态：鉴权关闭的
+  // 信任态无身份（本端点恒 401，且该形态下 /login 是 404）。401 时再探
+  // /api/stats（身份无关的已认证全局门）：匿名可读 = 鉴权关闭 → 摘「个人
+  // 设置」入口；401 = 会话已失效 → 静默（后续 api() 调用自会分流）。其余
+  // 失败 / 缺席键一律静默 = 信任态全显（降级铁则）。
+  const selfFace = fetch("/api/me/profile", { credentials: "same-origin" })
+    .then(async (r) => {
+      if (r.ok) {
+        const p = await r.json();
+        if (typeof p?.is_super === "boolean") trimMenuForRole(p.is_super);
+        return "on";
+      }
+      if (r.status !== 401) return "unknown";
+      const s = await fetch("/api/stats", { credentials: "same-origin" });
+      if (s.ok) {
+        hideProfileEntry();
+        return "off";
+      }
+      return s.status === 401 ? "gone" : "unknown";
     })
-    .catch(() => {});
+    .catch(() => "unknown");
 
   // 错误横幅助手
   const banner = (msg) => {
@@ -367,7 +388,9 @@ export function init(opts = {}) {
       banner(e.message);
     }
   };
-  return { banner, guard, actions: $("page-actions"), body: $("page-body") };
+  // selfFace：自助面可用性，resolve 为 "on"（已登录）/ "off"（鉴权关闭，无
+  // 身份）/ "gone"（会话已失效）/ "unknown"（探测失败，交页面按常规取数）
+  return { banner, guard, actions: $("page-actions"), body: $("page-body"), selfFace };
 }
 
 export { $, api, esc };
