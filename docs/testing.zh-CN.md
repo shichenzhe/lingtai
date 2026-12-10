@@ -522,8 +522,8 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 ```
 
 - **两种交付形态，缺省都跑**：*源码树形态*——二进制从源码树读 `static/`；*发布形态替身*——同一二进制套 `sandbox-exec`，把源码树 `static/` 设为不可读，于是每个页面与资产只能来自构建期内嵌的副本。脚本先证明沙箱屏蔽生效（否则「发布形态」会静默退化成源码树形态）。替身依赖 macOS；其他平台只跑源码树形态。改过 `static/` 后要带 `--build`——替身验证的是内嵌副本，二进制过期会在字节比对上失败并给出提示。
-- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归。
-- **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方。
+- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行）。
+- **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方（同样不设 4xx 白名单：有效凭据的 `/api/me/profile` 必须答 200）。
 - **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
 - **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插图谱边）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 

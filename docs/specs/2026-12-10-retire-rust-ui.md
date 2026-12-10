@@ -1,6 +1,6 @@
 # Rust 版 UI 退役：记忆图谱 / 导出两页移植与 SSR 面收口（2026-12-10）
 
-> **后续批次索引**：§四 = 静态资源编译期内嵌 + 两处小修；§六 = OAuth 同意页迁入静态工作台（服务端自此不渲染任何 HTML）；§八 = 字典重复键清理 + 浏览器级验证脚本入库；§七 = 全量门读数。
+> **后续批次索引**：§四 = 静态资源编译期内嵌 + 两处小修；§六 = OAuth 同意页迁入静态工作台（服务端自此不渲染任何 HTML）；§八 = 字典重复键清理 + 浏览器级验证脚本入库；§七 = 全量门读数；§九 = 个人设置面的两种非正常身份形态（bootstrap 无档案 + 鉴权关闭）。
 
 **性质**：2026-12-10 会话产出——先做 Web 端二阶/三阶影响推演（结论：Rust SSR 页面与静态工作台双栈并存是最大的长期维护成本来源之一），随后按用户指令清理 Rust 版 UI。**分支** `retire-rust-ui`（本地）。**裁定链**：①「Rust 自身的 UI 版本已经废弃了，清理掉」②「先移植再删」（无静态替代的两页先移植后删）③其余取设计默认，偏离逐条记在 §二。
 
@@ -25,7 +25,7 @@
 - **管理组路由前缀单源**（`ADMIN_PATH_PREFIXES`）：菜单裁剪两处重复的字面前缀清单合并。
 - **浏览器级回归发现的既有缺陷（非本批引入，已修）**：`memories.js` 与 `transcripts.js` 从 `./common.js` 导入 `apiMeta`，但 `common.js` 从未 re-export 它（bbdd889 引入）——ES 模块链接期整模块报错，**记忆列表页与会话底账页自 2026-12-07 起在运行时整页挂掉**，而源码标记式测试全绿。修法：补一行 re-export；新增守卫 `js_named_imports_resolve`（静态核查全部前端模块的具名导入都有对应导出）。
 - **既有观察（未改，待裁定）**：
-  - bootstrap 超管无 users 表行，`/api/me/profile` 恒 401（round8 已记档勘误）——副作用是 bootstrap 打开 `/app/profile` 会被 `api()` 的 401 分流踢到登录提示页。
+  - bootstrap 超管无 users 表行，`/api/me/profile` 恒 401（round8 已记档勘误）——副作用是 bootstrap 打开 `/app/profile` 会被 `api()` 的 401 分流踢到登录提示页。（→ 同日修复，见 §九）
   - 浅色主题下侧栏分组标题（「工作台」「管理」）不可见：`.lt-menu-group` 取 `--ant-text-4`，在深色 sider 上与底色同化（深色主题正常）。
 
 ## 三、验证证据
@@ -47,7 +47,7 @@
 
 - **前端运行时测试：浏览器级脚本已入库但不进全量门**（§八）：`scripts/ui-verify.sh` 覆盖本批的布局、竞态、注入与授权流等行为断言；`test-all.sh` 仍不执行任何 JS，何时跑见 `CLAUDE.md` 测试陷阱与 `docs/testing.md` §4.3。入仓的 cargo 守卫仍以源码级为主。
 - ~~OAuth 同意页是最后一张 Rust 渲染页面……待迁移时一并收口。~~ → 已迁移（§六）。迁移带来的新边界：**同意页依赖 JS**（无 JS 时壳页只给双语提示、不出表单），浏览器授权流自此要求浏览器启用 JavaScript。
-- bootstrap 超管无 users 表行，`/api/me/profile` 恒 401——打开 `/app/profile` 会被 `api()` 的 401 分流踢到登录提示页（未修）。
+- bootstrap 超管无 users 表行，`/api/me/profile` 恒 401——打开 `/app/profile` 会被 `api()` 的 401 分流踢到登录提示页（未修）。→ 已修，见 §九。
 
 ## 六、后续批次（同日）：OAuth 同意页迁入静态工作台
 
@@ -88,5 +88,37 @@
   - 何时跑：动过 `static/`、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由或 OAuth 授权流之后（`CLAUDE.md` 测试陷阱、`docs/testing.md` §4.3）。
   - **读数**：源码树形态 页面 71/71 + OAuth 59/59；发布形态替身 沙箱自检 1/1 + 页面 71/71 + OAuth 59/59；合计 261/261，退出码 0。
   - 移植过程中脚本自身的三处问题（共享夹具漏传 `check`、成功路径退出码常量漏定义、通过时误带「内嵌副本过期」提示）都是靠跑脚本本身抓到并修掉的。
-- **bootstrap 超管与 `/app/profile`（实测补记，未改）**：bootstrap 身份（`auth_token`，无 users 行）下 `GET /api/me/profile` 回 401（handler 要求 users 行在；`/api/me/tokens` 则是 200 `[]`）。后果两处：① `/app/profile` 被 `api()` 的 401 分流踢到 `/app/login?notice=token`，页面文案是「请向管理员获取 token」——对管理员本人有误导；② `init()` 每次导航都请求 `/api/me/profile`，bootstrap 开任何一页都产生一次带凭据的 401，被 `auth_fail_audit_mw` 记成 `user.login_failed`（`reason=invalid_token`，同指纹 5 分钟窗落 1 条）并计入 `stats.auth.invalid_token_5m`——审计与统计面出现「有效 token 的无效 token 失败」噪声。无封禁后果（节流器只限事件落库频率）。根因同一处：`/api/me/profile` 把「无身份」与「有身份但无 users 行」都答成 401。
+- **bootstrap 超管与 `/app/profile`（实测补记，当时未改 → 同日修复见 §九）**：bootstrap 身份（`auth_token`，无 users 行）下 `GET /api/me/profile` 回 401（handler 要求 users 行在；`/api/me/tokens` 则是 200 `[]`）。后果两处：① `/app/profile` 被 `api()` 的 401 分流踢到 `/app/login?notice=token`，页面文案是「请向管理员获取 token」——对管理员本人有误导；② `init()` 每次导航都请求 `/api/me/profile`，bootstrap 开任何一页都产生一次带凭据的 401，被 `auth_fail_audit_mw` 记成 `user.login_failed`（`reason=invalid_token`，同指纹 5 分钟窗落 1 条）并计入 `stats.auth.invalid_token_5m`——审计与统计面出现「有效 token 的无效 token 失败」噪声。无封禁后果（节流器只限事件落库频率）。根因同一处：`/api/me/profile` 把「无身份」与「有身份但无 users 行」都答成 401。
 
+## 九、后续批次（同日）：个人设置面的两种「非正常身份」形态
+
+**分支** `fix-me-profile`（本地）。两个成因不同的死胡同落在同一张页面（`/app/profile`），分别裁定、一并交付。
+
+**① bootstrap 超管——有身份、无档案**（§八记档的问题）。裁定走最小修：自助档案接口对任何已登录身份恒 200，无 users 行的带「无档案」标记；页面显示说明而不是跳转；这类请求不再记成认证失败。未走的路线是「管理员账号化」（首次启动把 bootstrap 落成 `users` 表真实账号）——要改账号模型，留到多用户 / 团队部署需要时再议。
+
+业界参照（官方文档逐条核对）：GitLab 的出厂管理员 `root` 与 Grafana 的 `admin` 都是用户表里的真实账号行；GitHub `GET /user` 对任何有效 token 成功（细粒度 token 连权限都不需要），AWS `sts:GetCallerIdentity` 不需要任何权限；Kubernetes 的 bootstrap token 则是限用途、会过期的引导凭据。两种模型下都不存在「有效凭据问『我是谁』却被告知未登录」——灵台此前恰在这点上破例。
+
+**② 鉴权关闭形态——缺省的零配置本地形态，根本没有登录身份**。核实 ① 的相邻情形时实测发现：`/api/me/*` 按既有契约答 401，而页面的 401 分流统一跳 `/login`，该形态下没有这条路由——打开 `/app/profile` 落到**空白 404 页**。用户裁定「一并修」，范围限页面层：鉴权关闭时工作台摘掉侧栏「个人设置」入口，直开 `/app/profile` 显示说明；`/api/me/*` 仍答 401（文档契约不动）。
+
+**改动**：
+
+- `GET /api/me/profile`：无 users 行的身份答 **200 + `has_profile: false`**（档案列全 `null`，`is_super` 取认证态）；有行形态 additive `has_profile: true`（键集两种形态一致，消费方按这一个键分流）。401 只表示「无身份」——鉴权关闭形态的恒 401 不变。
+- `PATCH /api/me/profile`：无档案行 → **404**。**顺带修掉一个既有缺陷**：此前对这类身份 PATCH，`update_user_profile` 回的 `Ok(false)` 被忽略，先落一条 `user.profile_updated` 审计（写入其实没发生），再因回读无行答 401——一次请求落两条假账。现在写入成功才落审计。
+- `/app/profile`（`profile.js`）：无档案形态只出说明（文案键 `prof.noprofile`）不出编辑表单，令牌表照常渲染；鉴权关闭形态只出说明（文案键 `prof.authoff`）。两条文案均双语，字典每语言 897 → 899 键。
+- 工作台公共层（`common.js` 的 `init()`）：原有的「取一次 profile 裁管理组」探询升级为自助面可用性判定 `selfFace`——`/api/me/profile` 200 → `on`；401 时再探 `/api/stats`（身份无关的已认证全局门），匿名可读 → `off`（鉴权关闭，摘掉侧栏「个人设置」入口，命令面板同步消失），401 → `gone`（会话已失效）；其余 → `unknown`。`init()` 把它交给页面模块；个人设置页据此决定取数 / 出说明 / 走登录。会话有效时的行为与此前一致。
+- 浏览器级套件：页面套件新增 F 段（bootstrap 开个人设置页——停在原页 / 说明替代表单 / 令牌空态 / 英文）与 G 段（鉴权关闭形态——服务重启为不写 `auth_token`；`/api/me/profile` 仍 401 / 侧栏摘入口 / 停在原页 / 说明 / 英文）；OAuth 套件两处 bootstrap 臂撤掉 `/api/me/profile` 的 4xx 白名单——此后该端点对有效凭据回 401 即套件转红。夹具 `Serve` 加 `authOff` 开关。
+- 验证脚本夹具修正：`run.cjs` 生成的配置把 `data_dir` 写在了 TOML 顶层——它其实属于 `[storage]` 段，顶层键被静默忽略，服务一直回落到相对 cwd 的 `./data`，只是因为 `cwd` 恰好是工作目录才没出事（探针把 `cwd` 放在仓库根时直接撞上了仓库里的旧库，被程序以 schema 过旧拒绝打开，库文件未改动）。已改到正确的段。
+- 消费面普查：全仓按「当前身份」查档案行的只有 `me.rs` 一处（`users.rs` 的 `get_user` 是管理面对目标用户名的 404 前置查询，语义不同）；`has_profile` 是 additive 键，旧页面模块对新服务端不读该键、行为同旧。
+- **契约变化**（有意，additive 为主）：① `GET /api/me/profile` 对无档案行身份 401 → 200；② 响应多 `has_profile` 键；③ `PATCH` 对无档案行身份 401 → 404。鉴权关闭形态的接口契约不变，变化只在页面：侧栏不再出现「个人设置」入口，直开该页不再跳走。
+- **文档随动**（双语）：api.md §1 自助面三条、architecture.md 鉴权语义两条与字典键数、testing.md §4.3 两个套件的覆盖面。
+
+**验证**（均先红后绿）：
+
+- 红（①）：服务端 `me_profile_answers_rowless_identity_without_auth_failure` 断言 401 ≠ 200、既有用例 `has_profile` 为 Null；源码守卫 `profile_page_handles_rowless_identity` 缺标记；浏览器级对未修的二进制——bootstrap 开 `/app/profile` 落到 `/app/login?notice=token`，`boot-profile` / `bootstrap` / `booturl` 三处记到 `http 401 /api/me/profile`（128/134）。
+- 红（②）：源码守卫 `profile_page_handles_auth_off_state` 缺标记；浏览器级（三个前端文件回退到旧版复跑）——鉴权关闭时侧栏入口仍在、`/app/profile` 落到 `/login`、两处 `http 404 /login`（75/82）。
+
+- **浏览器级读数**（`scripts/ui-verify.sh --build`，源码树形态 + 发布形态替身 × 页面套件 + OAuth 套件）：**283/283，退出码 0**——每形态页面套件 82 + OAuth 套件 59，另加替身的沙箱自检 1 项（此前 261；每形态新增 11 项 = F 段 4 条 + G 段 5 条 + 两段各一条「控制台无报错」）。bootstrap 三处不再出现 401。截图目检：无档案形态与鉴权关闭形态都停在原页，「我的档案」卡片只出说明。
+- **全量门读数**（`scripts/test-all.sh`，四段，单容器三库矩阵）：**`ALL PASS`，`EXIT rc=0`**，90 个测试目标 **2117 通过 / 0 失败 / 0 忽略**，用时 2603 秒（workspace 测试 2512s / examples 20s / clippy 70s / fmt 1s）。较 §七 末的 2114 多出的 3 个用例即本批新增：`serve.rs` 91 → 92、`static_ui` 30 → 32；identity 单测 27、server 单测 137、`oauth_as` 16、`retired_ui` 1、`export` 3 不变，均 0 失败。降级信号仅为环境性缺省（Neo4j 未注入、本机无 pg_dump/pg_restore、未配真 rerank 端点、pg_search 缺失分支不可复现）；PG 三库矩阵与 LDAP 真库均实跑。启动时两条告警同 §七（load1=7.28 > 4；`lingtai%` 库 2 条 pg_search 后台连接，跑后复核仍为 2 条）。跑门前的预检另抓到 `me.rs` 一处 rustfmt 换行，已先行修正。门内不含任何 JS 执行——前端行为的证据是上面的浏览器级读数。
+
+**合并**（用户裁定「合并，不推送」）：分支上三笔提交（修复 / 验证脚本 / 文档）以 `--no-ff` 合入本地 `main`，分支随后删除。合并提交的树与跑过全量门的分支末端一致（tree 哈希相同），读数沿用、未重跑。
+- **未复现的一次异常**：② 的红跑在前台执行时，脚本打印完全部结果后进程没有按期退出（被后台时限杀掉才返回，退出码 1）。随后用旧版文件做了三次忠实复现（后台两次、前台一次），失败路径都在打印汇总后立即退出、无残留进程；`serve` 进程在两种鉴权形态下收到 SIGTERM 均十几毫秒退出（单独实验）。原因未查明，脚本未为此改动；经验是这套脚本放后台跑。

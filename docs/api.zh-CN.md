@@ -378,9 +378,9 @@ HTTP/1.1 409 Conflict
 **自助面 `/api/me`**——token 持有者本人的面；身份取认证态（路径**零参数**——不存在「探测别人 id」的面），超管同样走此面（管理面 `PATCH /api/users/{u}` 保留不动；审计 `actor` 字段区分操作方）：
 
 - `GET /api/me/tokens` ——调用者本人 token 元数据 `[{id, label, created_at}]`，与超管列表同一 `TokenDto` 契约（无 hash 无明文——凭证等价物不出存储）；
-- `GET /api/me/profile` ——`{username, display_name, email, created_at, disabled_at}` + additive `is_super`（取认证态而非档案列；/app 工作台侧边栏消费它裁剪管理组）——档案表单初值数据源；
-- `PATCH /api/me/profile` body `{display_name?, email?}` ——逐字段 PATCH 语义：**缺键保旧**，传字符串即覆盖（空串清列）；响应 200 + 服务端权威终态；审计 `user.profile_updated`（payload 镜像请求；`actor = human:<本人>`——与超管面同 kind 事件，经 actor 区分操作方）。LDAP 用户可编辑本地列；密码面维持上游教义；
-- **鉴权关 = 恒 401**：与 stats 的「已认证全局门」（信任态开放）不同，`/api/me` 面是身份绑定面——无身份即无「本人」，无鉴权部署同样答 401。
+- `GET /api/me/profile` ——`{username, display_name, email, created_at, disabled_at}` + additive `is_super`（取认证态而非档案列；/app 工作台侧边栏消费它裁剪管理组）+ `has_profile`——档案表单初值数据源。**有效凭据恒 200**：bootstrap 超管（`[server] auth_token`）是不入 `users` 表的配置身份（保留名 `default` 不可建），答 `has_profile: false`、档案列全 `null`、`is_super` 取认证态——本面上 401 只表示「无身份」；
+- `PATCH /api/me/profile` body `{display_name?, email?}` ——逐字段 PATCH 语义：**缺键保旧**，传字符串即覆盖（空串清列）；响应 200 + 服务端权威终态；审计 `user.profile_updated`（payload 镜像请求；`actor = human:<本人>`——与超管面同 kind 事件，经 actor 区分操作方）。LDAP 用户可编辑本地列；密码面维持上游教义。没有档案行的身份（bootstrap 超管）答 **404**——零写入、零审计；
+- **鉴权关 = 恒 401**：与 stats 的「已认证全局门」（信任态开放）不同，`/api/me` 面是身份绑定面——无身份即无「本人」，无鉴权部署同样答 401。（这种形态由工作台自行处理：侧栏摘掉「个人设置」入口，直开 `/app/profile` 显示说明而不是跳走。）
 
 **导出**（`GET /api/users/{u}/export?format=jsonl|md`，缺省 jsonl）——数据主体本人的数据（Art.20 可携带权）：
 
