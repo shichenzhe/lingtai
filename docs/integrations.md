@@ -12,7 +12,7 @@ English | [简体中文](integrations.zh-CN.md)
 |---|---|---|
 | MCP access | `lingtai install <target>`, or a manual `mcpServers.lingtai` entry | Agent clients search/write memories over the MCP toolset, plus the skills supply face |
 | REST API | `http://<host>:8420/api/...` | direct integration for scripts and services ([api.md](api.md)) |
-| Web UI | `http://<host>:8420/` | zero-JS browser console (review, stats, admin faces) |
+| Web UI | `http://<host>:8420/` | the `/app` static workbench (search, review, admin faces) |
 | watch sync | `lingtai watch` | two-way sync between the local auto-memory directory and the server |
 | Offline shared cache | `lingtai pull` | snapshot the shared-memory OKF tree into `shared_cache_dir` for offline retrieval |
 | Session / document ingestion | `lingtai session ingest <agent>` (+ serve scheduler) | import session history from 11 Agent sources and local `.md`/`.pdf` documents |

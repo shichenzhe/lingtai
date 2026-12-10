@@ -113,7 +113,7 @@ lingtai memory search "config preference"   # memory add always lands pending; S
 lingtai memory get <ULID>                   # ULID from memory add's last line / the search table's id column
 ```
 
-Open `http://127.0.0.1:8420/` for the Web UI (`/` search, `/review`, `/stats`, `/acl`, `/users`, `/graph` — all zero-JS). Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.
+Open `http://127.0.0.1:8420/` for the Web UI — `/` redirects to the `/app` static workbench (search, memories, review, stats, graph, admin pages; vanilla JS over REST, no build step). The workbench ships inside the binary: its static assets are embedded at build time, and a `static/` directory in the working directory (or the source tree) takes precedence at runtime. Persist client addressing to skip the per-shell export: `lingtai config set server_url http://127.0.0.1:8420`. Full REST / MCP / CLI reference → **docs/api.md**; configuration → **docs/configuration.md**; the team PG template and deployment topologies → **docs/deployment.md**.
 
 ### 3. Connect Claude Code
 
@@ -133,7 +133,7 @@ Authority order: the docs/ section (code prevails) > this README; `docs/specs/` 
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 61 routes / MCP 11 tools + skills supply face / Web UI 29 routes / CLI 16 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 75 route entries / MCP 11 tools + skills supply face / Web UI: the `/app` workbench (21 pages) / CLI 16 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
 | docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
 | docs/integrations.md | Client access + 13-adapter ingestion matrix + third-party import + Claude Code deep integration + watch / pull |

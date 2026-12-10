@@ -105,7 +105,7 @@ lingtai memory search "配置偏好"   # memory add 恒落 pending，结果 STAT
 lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表格 id 列
 ```
 
-浏览器打开 `http://127.0.0.1:8420/` 即 Web UI（`/` 搜索、`/review` 审核、`/stats`、`/acl`、`/users`、`/graph`，全部零 JS）。客户端寻址可落盘免每次 export：`lingtai config set server_url http://127.0.0.1:8420`。REST / MCP / CLI 全参考见 **docs/api.zh-CN.md**，配置全参考见 **docs/configuration.zh-CN.md**，团队 PG 模板与部署形态见 **docs/deployment.zh-CN.md**。
+浏览器打开 `http://127.0.0.1:8420/` 即 Web UI——`/` 跳转 `/app` 静态工作台（检索、记忆、审核、统计、图谱与管理页；原生 JS 走 REST，无构建步骤）。工作台随二进制一起交付：静态资源在构建期内嵌，运行时若工作目录（或源码树）下有 `static/` 则磁盘文件优先。客户端寻址可落盘免每次 export：`lingtai config set server_url http://127.0.0.1:8420`。REST / MCP / CLI 全参考见 **docs/api.zh-CN.md**，配置全参考见 **docs/configuration.zh-CN.md**，团队 PG 模板与部署形态见 **docs/deployment.zh-CN.md**。
 
 ### 3. 接入 Claude Code
 
@@ -125,7 +125,7 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
 | docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十一 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
-| docs/api.zh-CN.md | 接口全景：REST 61 路由 / MCP 11 工具 + skills 供给面 / Web UI 29 路由 / CLI 16 顶层子命令 + 溯源指针族 |
+| docs/api.zh-CN.md | 接口全景：REST 75 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（21 页）/ CLI 16 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
 | docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端接入 + 13 适配器采集矩阵 + 他牌导入 + Claude Code 深度集成 + watch / pull |

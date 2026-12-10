@@ -530,56 +530,50 @@ async fn login_middleware_gates_post_login_route() {
     );
 }
 
-// ---- M50 Task 7：UI /login 面（条件表单 + POST 管道 + 未配置零漂移） ----
+// ---- UI /login 面（条件分流 + POST 管道） ----
 
-/// 未配置态 GET /login：响应体与 M8 起的静态提示页**逐字节相等**（零漂移
-/// 断言——golden 快照钉死整页字节；后续任何触碰 /login 渲染路径的改动
-/// 若影响未配置态，本用例即红）。
+/// 未配置态 GET /login：303 分流到静态登录页的提示模式（Rust 渲染的
+/// 提示页已退役，提示内容由静态页经 i18n 承载）。提示态没有表单，
+/// `next` 无处回传，一律不带；语言 cookie 不改变分流目标（静态页自行
+/// 取词）。
 #[tokio::test]
-async fn unconfigured_login_page_bytes_unchanged() {
+async fn unconfigured_login_redirects_to_static_notice() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
     let resp = req(&app, "GET", "/login", &[], "").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_string(resp).await;
-    if body != GOLDEN_LOGIN_PAGE {
-        // 排障面：实际字节落盘比对（golden 更新须走有意识的快照修订）
-        std::fs::write("/tmp/lingtai-login-actual.html", &body).ok();
-    }
     assert_eq!(
-        body, GOLDEN_LOGIN_PAGE,
-        "未配置态 /login 逐字节零漂移（实际体已落 /tmp/lingtai-login-actual.html）"
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "未配置态应分流而非渲染页面"
+    );
+    assert_eq!(
+        location_of(&resp),
+        "/app/login?notice=token",
+        "分流目标 = 静态登录页提示模式"
+    );
+
+    let resp = req(
+        &app,
+        "GET",
+        "/login",
+        &[("cookie".to_string(), "lt-lang=en".to_string())],
+        "",
+    )
+    .await;
+    assert_eq!(
+        location_of(&resp),
+        "/app/login?notice=token",
+        "语言 cookie 不改变分流目标"
+    );
+
+    let resp = req(&app, "GET", "/login?next=%2Fapp%2Fsearch", &[], "").await;
+    assert_eq!(
+        location_of(&resp),
+        "/app/login?notice=token",
+        "提示态无表单：next 不透传"
     );
 }
-
-/// golden 快照（捕获于 Task 7 落地前的未配置态响应）。
-const GOLDEN_LOGIN_PAGE: &str = r##"<!doctype html>
-<html lang="zh">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>登录 · 灵台</title>
-<link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-<header class="site-header"><nav class="top"><a class="brand" href="/app/search">灵台</a><a href="/app/search">搜索</a><a href="/app/memories">记忆</a><a href="/app/transcripts">会话</a><a href="/app/review">审核队列</a><a href="/app/handoffs">交接单</a><a href="/app/stats">统计</a></nav></header>
-<main>
-<h1>登录 · 灵台</h1>
-<p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 <code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时一次性分发的个人 token），请向管理员获取。</p>
-<h2>浏览器（Web UI）</h2>
-<p>在任意页面地址后追加 <code>?token=&lt;token&gt;</code> 访问（如 <code>/?token=&lt;token&gt;</code>）：验证通过即换取登录 cookie（HttpOnly）并自动跳回原页面，本会话内无需再带。</p>
-<h2>程序化访问（REST / MCP）</h2>
-<p>请求头携带以下任一：</p>
-<ul>
-<li><code>Authorization: Bearer &lt;token&gt;</code></li>
-<li><code>X-Lingtai-Token: &lt;token&gt;</code></li>
-</ul>
-
-</main>
-</body>
-</html>
-"##;
 
 /// ldap 配置态：GET /login 渲染表单（零 JS 纯 form）；POST 正确凭证 →
 /// 302 `/` + Set-Cookie（HttpOnly/SameSite=Lax/Path=/；label="web" 入
@@ -725,41 +719,7 @@ async fn login_form_flow_success_wrong_creds_and_unconfigured_404() {
     );
 }
 
-// ---- M97 Task 5：登录三面双语（POST 拒绝文案 + Rust 提示页 title） ----
-
-/// 未配置态 GET /login + lt-lang=en：Rust 提示页 title/壳随语言换译
-/// （title 键化 `shell.title.login`；导航组走 page_named 既有键）。正文
-/// 提示内容保持 zh——Task 5 范围是 title（brief 列表仅 auth.rs:288）。
-/// zh 缺省形态由上方 golden 用例钉死（零漂移）。
-#[tokio::test]
-async fn unconfigured_login_page_en_shell() {
-    let dir = DataDir::new();
-    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-
-    let resp = req(
-        &app,
-        "GET",
-        "/login",
-        &[("cookie".to_string(), "lt-lang=en".to_string())],
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_string(resp).await;
-    assert!(
-        body.contains("<title>Sign in · LingTai</title>"),
-        "title 应随语言键化：{body}"
-    );
-    assert!(
-        body.contains("<html lang=\"en\""),
-        "lang 属性应切 en：{body}"
-    );
-    // 壳导航组随 page_named 既有键换译（brand/nav）
-    assert!(body.contains(">LingTai</a>"), "brand 应换译：{body}");
-    assert!(body.contains(">Memories</a>"), "nav 应换译：{body}");
-    // 正文提示内容 zh 不动（范围外——键化面仅 title）
-    assert!(body.contains("<h1>登录 · 灵台</h1>"), "正文保持 zh：{body}");
-}
+// ---- 登录拒绝文案双语 ----
 
 /// POST /login 拒绝文案双语（M97 Task 5）：语言取自 POST 请求头
 /// （cookie lt-lang=en → Location `err=` 参数编码英文文案；缺省 zh 原文

@@ -180,10 +180,9 @@ async fn auth_on_unauthenticated_rejected() {
     .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // UI GET 无凭证 → 302 /login，且引导响应不下发 cookie（2026-12-01
-    // 旧 Rust 版页面退役，样本取保留的 Rust 页；/app/* 静态面公开
-    // 放行不参与本断言）
-    for uri in ["/", "/ui/export", "/graph"] {
+    // UI GET 无凭证 → 302 /login，且引导响应不下发 cookie（Rust 版页面
+    // 已全数退役，样本取入口重定向；/app/* 静态面公开放行不参与本断言）
+    for uri in ["/", "/no-such-page"] {
         let resp = req(&app, "GET", uri, &[], "").await;
         assert_eq!(resp.status(), StatusCode::FOUND, "{uri}");
         assert_eq!(
@@ -213,11 +212,23 @@ async fn auth_on_unauthenticated_rejected() {
         StatusCode::UNAUTHORIZED
     );
 
-    // /login 提示页公开（零数据）：200 且含 ?token= 用法说明
+    // /login 公开（零数据）：303 分流到静态登录页的 token 提示模式，
+    // 落点静态壳公开可达（提示内容由静态页经 i18n 承载）
     let resp = req(&app, "GET", "/login", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        resp.headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/app/login?notice=token")
+    );
+    let resp = req(&app, "GET", "/app/login?notice=token", &[], "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp.into_body()).await;
-    assert!(body.contains("?token="), "提示页应含 ?token= 用法：{body}");
+    assert!(
+        body.contains("id=\"notice\""),
+        "登录壳页应带提示容器：{body}"
+    );
 }
 
 // ---- ② 三通道各自通过（R-M8-2：并列无短路） ----
@@ -336,20 +347,14 @@ async fn auth_on_token_query_exchange() {
     let (app, id) = authed_app_with_memory(dir.path()).await;
 
     // 详情页带有效 ?token= → 302 回原路径（token 剥离）+ Set-Cookie 全属性
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/memories/{id}?token={TOKEN}"),
-        &[],
-        "",
-    )
-    .await;
+    let detail = format!("/app/memories/detail?id={id}");
+    let resp = req(&app, "GET", &format!("{detail}&token={TOKEN}"), &[], "").await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("/memories/{id}").as_str()),
+        Some(detail.as_str()),
         "回跳应剥离 token 参数"
     );
     assert_eq!(
@@ -390,14 +395,14 @@ async fn auth_on_token_query_exchange() {
         Some("/?q=%E7%81%B5")
     );
 
-    // token-only 查询串：换发 302 回原 URL 无尾随 ?（样本取保留的导出页）
-    let resp = req(&app, "GET", &format!("/ui/export?token={TOKEN}"), &[], "").await;
+    // token-only 查询串：换发 302 回原 URL 无尾随 ?（样本取静态导出页）
+    let resp = req(&app, "GET", &format!("/app/export?token={TOKEN}"), &[], "").await;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(
         resp.headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/ui/export")
+        Some("/app/export")
     );
     assert!(
         resp.headers().get(header::SET_COOKIE).is_some(),

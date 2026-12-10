@@ -75,7 +75,7 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十一 pass/安全/已知边界）/ api.md（61 路由 + MCP 十一件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十一 pass/安全/已知边界）/ api.md（75 路由条目 + MCP 十一件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
 3. `docs/specs/` 与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 

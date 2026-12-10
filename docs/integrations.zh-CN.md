@@ -12,7 +12,7 @@
 |---|---|---|
 | MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有 skills 供给面 |
 | REST API | `http://<host>:8420/api/...` | 脚本/服务直连集成（[api.zh-CN.md](api.zh-CN.md)） |
-| Web UI | `http://<host>:8420/` | 零 JS 浏览器控制台（审核/统计/管理面） |
+| Web UI | `http://<host>:8420/` | `/app` 静态工作台（检索/审核/管理面） |
 | watch 同步 | `lingtai watch` | 本地 auto memory 目录与服务端双向同步 |
 | 离线共享缓存 | `lingtai pull` | 共享记忆 OKF 树快照落 `shared_cache_dir`，断网兜底检索 |
 | 会话/文档采集 | `lingtai session ingest <agent>`（+ serve 调度） | 11 家 Agent 会话源 + 本地 `.md`/`.pdf` 文档导入 |

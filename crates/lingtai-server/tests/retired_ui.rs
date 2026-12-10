@@ -1,13 +1,14 @@
-//! Rust 版旧 UI 页面退役锁（2026-12-01 静态前端全量铺开后收口）。
+//! Rust 版旧 UI 页面退役锁（静态前端全量铺开后收口——Rust 服务端不再
+//! 渲染任何页面，页面一律走 `/app` 静态工作台；OAuth 同意页的迁移由
+//! oauth_as.rs 的同意页段锁定）。
 //!
 //! 静态版（static/html + static/js，REST 数据面）已覆盖的旧 Rust 版
 //! 页面路由与 /ui/* 表单面全数摘线。本文件带超管凭证逐一断言 404
 //!（排除 401 干扰，锁死「路由不存在」本身）防复活；行为等价面由各
 //! REST 测试（memories / transcripts / handoffs / webhooks / users /
-//! teams / acl / acl_matrix）+ static_ui 冒烟（静态资产在位）承载。
-//!
-//! 保留面（静态版未覆盖）：/graph、/graph/entities、/ui/export、
-//! /ui/export/download——由 graph.rs / serve.rs 对应测试锁。
+//! teams / acl / acl_matrix / export）+ static_ui 冒烟（静态资产在位）
+//! 承载：图谱两页对应 `/app/graph` 与 `/app/entities`，导出页对应
+//! `/app/export`（数据面 `GET /api/export`）。
 
 mod common;
 
@@ -37,6 +38,11 @@ async fn retired_ui_routes_are_404_with_credential() {
         "/handoffs",
         "/handoffs/01AAAAAAAAAAAAAAAAAAAAAAAA",
         "/webhooks",
+        "/graph",
+        "/graph?seed=01AAAAAAAAAAAAAAAAAAAAAAAA",
+        "/graph/entities",
+        "/ui/export",
+        "/ui/export/download",
         "/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/edit",
         "/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/status",
         "/ui/memories/01AAAAAAAAAAAAAAAAAAAAAAAA/rollback",
@@ -77,23 +83,4 @@ async fn retired_ui_routes_are_404_with_credential() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "退役路由：{path}");
     }
-}
-
-#[tokio::test]
-async fn retained_export_page_still_alive() {
-    // /ui/export 静态版未覆盖，Rust 版保留（超管凭证 → 200）
-    let dir = DataDir::new();
-    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    let resp = app
-        .oneshot(
-            axum::http::Request::builder()
-                .method("GET")
-                .uri("/ui/export")
-                .header("authorization", format!("Bearer {BOOTSTRAP}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "导出页保留");
 }

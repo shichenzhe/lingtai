@@ -102,7 +102,7 @@ Removed legacy surface:
 
 ### 2.1 LDAP identity source ([auth.ldap])
 
-The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `/login` stays the notice page — POST gets 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -242,7 +242,7 @@ Link-tier degradation: no `[llm.chat]` → candidates degrade to rule edges (wei
 | `governance.extract_on_add` | `false` = off | Write-face atomic extraction. When true, REST save / MCP `memory_add` bodies ≥ `extract_min_chars` chars are split by one LLM chat call into N self-contained atomic facts, each landing pending through the same gates (the raw body is **not** stored); the response returns the first split row plus additive `extracted_ids` (all N ids, batch anchor `extract-on-add:<8hex>` in every row's `sources`). LLM failure or <2 facts falls back to the raw single entry (fail-open, `trigger_dropped` precedent). Requires `[llm.chat]` — absent chat = capability off with a single startup warn |
 | `governance.extract_min_chars` | `200` | Minimum body length (chars) for extraction to trigger; shorter bodies pass through untouched without an LLM call |
 | `governance.extract_max_items` | `8` | Cap on facts per extraction; LLM output beyond the cap is truncated to the first N (clamped to [1,32], chatter defense — never an error) |
-| `governance.auto_invalidate` | false = off | Dream full-auto invalidation: `true` routes the decay hard-tier proposals and the feedback-quarantine flips straight to **Archived** (default `false` = they land in **Conflict** for human review on the `/review` conflict segment). The version-chain endorsement prefixes (`decay candidate: ` / `feedback quarantine: `) are unchanged either way — veto suppression (a human restore with a `veto:` reason stops future re-proposals) and the stats `invalidation` breakdown key off the prefix, not the terminal status; the feedback auto round additionally skips opening a conflicts row / emitting `conflicts.opened` (the `memories.invalidated` single-point event keeps the stats `quarantined` count intact). Calibrate via `/api/stats` `invalidation.by_*` + `vetoed` before enabling. |
+| `governance.auto_invalidate` | false = off | Dream full-auto invalidation: `true` routes the decay hard-tier proposals and the feedback-quarantine flips straight to **Archived** (default `false` = they land in **Conflict** for human review on the `/app/review` conflict segment). The version-chain endorsement prefixes (`decay candidate: ` / `feedback quarantine: `) are unchanged either way — veto suppression (a human restore with a `veto:` reason stops future re-proposals) and the stats `invalidation` breakdown key off the prefix, not the terminal status; the feedback auto round additionally skips opening a conflicts row / emitting `conflicts.opened` (the `memories.invalidated` single-point event keeps the stats `quarantined` count intact). Calibrate via `/api/stats` `invalidation.by_*` + `vetoed` before enabling. |
 | `governance.audit_auto_confidence` | unset = off | Audit-pass contradictory confidence floor (takes effect only while the audit pass runs — needs `[llm.*]`): an LLM verdict of `contradictory` whose `confidence` is missing or `< θ` is **degraded to the `unverifiable` path** (human review) instead of auto-applying the correction — the safety valve fires before auto-archival, mirroring the feedback-quarantine threshold pattern. Unset = the verdict is taken at face value, byte-for-byte zero drift. |
 
 ## 8. Generated artifacts ([gen])
@@ -404,7 +404,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 | `[llm.reranker]` | no re-ranking stage |
 | `[llm.vision]` | image references kept verbatim |
 | `server.auth_token` | auth off |
-| `[auth.ldap]` | LDAP login off (`/api/auth/login` 404; `/login` notice page) |
+| `[auth.ldap]` | LDAP login off (`/api/auth/login` 404; `GET /login` → static notice page) |
 | `[auth.oauth]` | OAuth endpoints unmounted (404); JWT channel inert |
 | `dream.entity_graph.enabled = false` | pass skipped without consuming the watermark |
 | `server.rate_limit_per_min = 0` | no rate-limit middleware, zero headers |

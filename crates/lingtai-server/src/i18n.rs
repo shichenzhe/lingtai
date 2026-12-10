@@ -64,7 +64,10 @@ mod tests {
             assert!(m.contains_key("en"), "{key} 缺 en");
             count += 1;
         }
-        assert!(count >= 14, "壳 title 14 条至少在列，实际 {count}");
+        assert!(
+            count >= 31,
+            "ui.yml 键数异常（22 条壳页 title + 9 条登录文案 = 31），实际 {count}"
+        );
     }
 
     /// miss 回落链：未知键不 panic、返回键本身（t! 无匹配的回落语义）。
@@ -84,15 +87,15 @@ mod tests {
         assert_eq!(
             ui_tf(
                 Lang::En,
-                "graph.entity.list.meta",
-                &[("scope", "personal:u1"), ("count", "3")]
+                "login.err.form_parse",
+                &[("rej", "missing field `username`")]
             ),
-            "Scope <code>personal:u1</code> · 3 entities (from the dream entity pass; click an entity to view its neighborhood and directed relations)."
+            "Failed to parse the login form: missing field `username`"
         );
         // 未提供的占位符保持字面（不 panic 不吞）
         assert_eq!(
-            ui_tf(Lang::Zh, "graph.entity.nbr.nodes_h2", &[]),
-            "节点（%{hops} 跳）"
+            ui_tf(Lang::Zh, "login.err.form_parse", &[]),
+            "表单解析失败：%{rej}"
         );
     }
 

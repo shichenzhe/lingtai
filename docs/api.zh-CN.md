@@ -12,14 +12,14 @@
 
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 73 route 项 / 87 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、users、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
+| REST | `http://<host>:8420/api/...` | 75 route 项 / 89 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
 | MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 11 个工具 + skills 供给面 | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认；另有 SEP-2640 skills/resources 供给面 |
-| Web UI | `http://<host>:8420/` | 30 路由 + `/app` 工作台（18 页） | 双面：零 JS 服务端渲染控制台（审核、统计、管理面）+ `/app` 静态工作台：search / review 批量+veto / stats 失效段 / entities / profile 自助 |
+| Web UI | `http://<host>:8420/` | `/app` 工作台（21 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / graph / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export） |
 | CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
-## 1. REST（73 route 项 / 87 个 method handler）
+## 1. REST（75 route 项 / 89 个 method handler）
 
-计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 62 项 / 73 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助两路由、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 5 项 / 6 handler（`/oauth/authorize` 带 GET+POST）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：早期计数（66 / 79）漏计了 `api/mod.rs` 里条件路径的 `/api/auth/login` 一项——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
+计数说明（脚本实核——对 `.route(` 链做括号配对计数）：`api/mod.rs` 63 项 / 74 handler（含 ack + due 两路由、实体管理四端点、`/api/me` 自助两路由、`/api/scope-facets` 路由、`/api/audit` 审计浏览路由、`/api/export` 导出下载）+ `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + 配置 `[auth.oauth]` 时由 `lib.rs` 挂载的 OAuth AS 组 6 项 / 7 handler（`/oauth/authorize` 带 GET+POST；须登录的同意页展示信息路由 `/api/oauth/consent` 归本组）+ `lib.rs` 挂载的 `/metrics` 1 / 1。（`/api/system/*` 两 handler 位于 `api/system.rs`，路由挂载在 `api/mod.rs`。）`/mcp` 经 `route_service` 挂载，**不计入**（见 §1.10 末行）。修正注记：早期计数（66 / 79）漏计了 `api/mod.rs` 里条件路径的 `/api/auth/login` 一项——现在全部计入，本节 provenance 可按上述括号配对口径从源码复算。
 
 整个 `/api` 面通用的约定：
 
@@ -327,6 +327,7 @@
 | `/api/audit` | GET | 仅超管 | 审计事件浏览——全量 payload 行 `{events, total, kinds}`；过滤 kind×N（逗号分段，闭集白名单，未知 400）/ actor / since-until（RFC3339） |
 | `/api/system/config` | GET | 仅超管 | 配置白名单包络，六组 `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`；六类敏感值（api_key / service_password / postgres DSN / neo4j password / oauth signing_key / auth_token）零输出，只回已配置布尔 |
 | `/api/system/backup` | GET | 仅超管 | 备份快照清单 `{snapshots: [{name, size_bytes, modified(RFC3339 Z)}], keep, latest_success}`；文件名含 UTC 时间戳，字典序倒序即新→旧；`.tmp` 中间产物不进；目录缺席/读失败 = 空清单 + null（观测面降级不 500） |
+| `/api/export` | GET | 仅超管 | 库级 Markdown 导出附件（`text/markdown`）：全状态记忆逐条；可选 `scope` 前缀过滤、`with_transcripts=1` 追加 T0 原文、`max_chars` 截断上限（缺省 24000，0 = 不截断；截断如实标注，不静默）；逐条 frontmatter 与 `lingtai memory export` 同口径——`/app/export` 页的数据面 |
 
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
 - **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
@@ -426,7 +427,8 @@ HTTP/1.1 409 Conflict
 | `/.well-known/oauth-authorization-server` | GET | 公开 | OAuth AS 元数据（`[auth.oauth]` 在场才挂载） |
 | `/.well-known/oauth-protected-resource` | GET | 公开 | RS 元数据——`/mcp` 挑战头的发现锚 |
 | `/oauth/register` | POST | 公开 | RFC 7591 动态 client 注册 |
-| `/oauth/authorize` | GET/POST | 公开 | 授权码同意面（PKCE S256） |
+| `/oauth/authorize` | GET/POST | 公开 | 授权码入口（PKCE S256）：GET 校验后 303 转静态同意页；POST 接收决定 |
+| `/api/oauth/consent` | GET | 须登录（cookie 会话） | 同意页展示信息——重跑 authorize 校验链；`[auth.oauth]` 在场才挂载 |
 | `/oauth/token` | POST | 公开 | code+PKCE 交换 / refresh 旋转 |
 | `/mcp` | POST | 见 §3 | streamable-http MCP——不计入 `/api` 计数 |
 
@@ -450,7 +452,7 @@ HTTP/1.1 409 Conflict
 - `/.well-known/oauth-authorization-server`——200 JSON 七键：`issuer`（从请求 Host 头推导）/ `authorization_endpoint` / `token_endpoint` / `registration_endpoint` / `grant_types=["authorization_code","refresh_token"]` / `response_types=["code"]` / `code_challenge_methods=["S256"]`；
 - `/.well-known/oauth-protected-resource`——200 `{authorization_servers:[<自指>]}`——是 `/mcp` `WWW-Authenticate` 挑战头指向的发现锚；
 - `/oauth/register`——body `{redirect_uris:[...], client_name?}` → 201 `{client_id, redirect_uris, client_name?}`；持久化在 dream_state kv 的 `oauth:client:{id}`（无新表）；
-- `/oauth/authorize`——GET 跑校验链后判登录态：匿名 302 `/login?next=`（LDAP 表单登录是浏览器流的完整支持面；bootstrap-token-only 部署无表单，该断链是已知的递延边界）→ 复用 /login 会话的零 JS 同意页；
+- `/oauth/authorize`——GET 跑校验链后判登录态：匿名 302 `/login?next=`（LDAP 表单登录是浏览器流的完整支持面；bootstrap-token-only 部署无表单，该断链是已知的递延边界）→ 已登录：**303 到静态同意页** `/app/oauth/consent`，查询串原样带过去。页面从 `GET /api/oauth/consent` 取展示信息（同一校验链：匿名 401 JSON、参数非法回与 authorize 相同的 400 JSON；`is_super` 与 POST 同一处登录判定，警示横幅的级别即发码时落 claim 的级别），再以隐藏域回传、表单 POST 决定——服务端在 POST 上全量重校；
   - POST（表单）重跑 GET 的全部校验（CSRF 姿态 = 同源表单 + 登录会话）；同意 → 302 `redirect_uri?code&iss&state`、拒绝 → 302 带 `error=access_denied&iss`（`iss` = RFC 9207 授权响应必带参数——与 metadata 端点同源 issuer）；
   - code 一次性（用后即删）+ 60s TTL；**PKCE S256 强制**（plain 拒绝）；`redirect_uri` 与预注册清单严格匹配（防开放重定向）；
 - `/oauth/token`——form-urlencoded、双 grant：
@@ -595,39 +597,25 @@ EXISTS (SELECT 1 FROM handoffs h
 3. **trait 方法不写缺省实现**——trait 方法声明不带缺省实现，编译期强制两形态覆盖。
 4. **docs 滚动**——本检查单、上方工具表、en/zh 双语对位同步滚动。
 
-## 4. Web UI（双面：服务端渲染零 JS 30 路由 + `/app` 静态工作台）
+## 4. Web UI（`/app` 静态工作台）
 
-Web UI 是**两个面**：
+Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无 npm）由 `ui.rs` 的 `/app/{*path}` 与 `/static/{*path}` 泛型入口服务，数据面走 REST（cookie 通道承载身份；401 跳 `/login`）。Rust 不渲染任何页面——服务端只出静态壳页、JSON 与重定向（OAuth 同意页也是工作台页面，见 §1.10）。
 
-- **服务端渲染零 JS 面**——下表 30 路由（html_escape 全覆盖；POST 动作路由皆 303-PRG 表单）。历史核心，形态至今未变。其三保留页——`/graph`、`/graph/entities`（reader 门）与 `/ui/export`（超管）——现已从 `/app` 工作台侧边栏菜单直达（不再是无入口孤儿页）。
-- **`/app/*` 静态工作台**——JS 模块化应用，AntD 风格壳（侧栏菜单 / 主题 / 中英切换，由 `ui.rs` 的 `/app/{*path}` catch-all 服务；每页 JS 模块消费 REST 面）。页面（18）：search、memories、memory detail、entities（实体清单 + 邻域 + 补链/拆链管理表单）、transcripts、transcript detail、review（pending 段 checkbox 批量批准/驳回走 `status-batch`、conflict 段批准落款 `veto:review`、三段全翻页）、handoffs、handoff detail、stats（自动失效质量段）、profile（本人 token 元数据 + 档案自编辑，消费 `/api/me/*`）；管理组 acl、users、user detail、teams、webhooks、audit、system 镜像管理面，仅超管可见。
+页面（21 页）：
 
-GET 页（13）：
+- **工作台组**——search、memories、记忆详情（编辑 / 状态 / 版本 / 词级 diff / 回滚）、entities（实体清单 + 邻域，含管理员的补链/拆链表单）、graph（记忆图谱：种子居中、跳数成环、边粗细深浅映射 weight、点击节点换种子；入口在记忆详情页，或直接输入记忆 id）、transcripts、会话详情（分段对话视图）、review（待审段 checkbox 批量批准/归档走 `status-batch`，冲突段批准签 `veto:review`，键盘流）、handoffs、交接单详情、stats（自动失效质量段、dream runs）、profile（本人令牌元数据 + 档案自助，走 `/api/me/*`）。
+- **流程页**——OAuth 授权同意（`/app/oauth/consent`，已登录时由 `GET /oauth/authorize` 303 进入：展示 client 名、请求访问的 resource、授权范围与超管警示，同意/拒绝经表单回传；client 名来自开放注册面，只以纯文本渲染；页面依赖 JS——无 JS 时壳页只给双语提示、不出表单）。
+- **管理组（仅超管）**——acl、users、用户详情、teams、webhooks、audit、system、export（库级 Markdown 下载，数据面 `GET /api/export`）。侧栏按 profile 的 `is_super` 在客户端裁掉本组（auth off / 请求失败 = 信任态全显——降级铁则）；权限门本体在 REST 面。
 
-| 路由 | 门 | 概要 |
-|---|---|---|
-| `/` | — | 首页 / 搜索 |
-| `/review` | — | 审核队列——含 promote 低置信 pending 提议 + 「自动批准（dream）」观测段 |
-| `/stats` | — | 统计视图 |
-| `/acl` | 超管 | scope ACL 管理 |
-| `/users` | 超管 | 账号管理——token 一次性显示；每行带设/撤超管表单 |
-| `/users/{username}/tokens` | 超管 | per-user 令牌子页——label/created_at/到期（`—` = 永久）列表 + 行级吊销 + 重置换发 |
-| `/project-team` | 超管 | 项目归属管理（303 PRG） |
-| `/teams` | 超管 | 团队管理——名册 + 档位表单 + 天花板 409 明细展示（303 PRG） |
-| `/memories/{id}` | — | 记忆详情 |
-| `/graph` | reader（种子门） | SVG 邻域页——种子居中两环辐射、边深浅映射 weight、节点点击换种子；侧边栏入口在 /app 工作台菜单（所有登录用户可见） |
-| `/graph/entities` | reader | 实体清单 + 邻域页（canonical/别名解析、带溯源有向三元组；补链/拆链管理表单在工作台实体页）；侧边栏入口在 /app 工作台菜单（所有登录用户可见） |
-| `/ui/export` `/ui/export/download` | 超管 | 导出面；逐条语义与 CLI 同源；侧边栏入口在 /app 工作台管理组 |
+`/` 跳转 `/app/search`。已退役的 Rust 渲染路由（`/review`、`/stats`、`/acl`、`/users`、`/teams`、`/memories/{id}`、`/graph`、`/graph/entities`、`/ui/*` 等）一律 404，由 `tests/retired_ui.rs` 锁为退役态。
 
-POST 动作路由（17）：`edit` / `status` / `rollback`（逐记忆）、`acl-set` / `acl-delete`、`users-create` / `users-reset-token` / `users-set-admin` / `users-token-revoke` / `users-disable` / `users-enable` / `users-delete`、`project-team-set` / `project-team-delete`、`teams-set` / `teams-delete` / `teams-meta`。
+`/login` 仅在开启鉴权时进入路由：
 
-`/login` 仅鉴权开启时入路由、**不计入** 30 项：
+- 恒 **303 到静态登录页** `/app/login`：配置了 `[auth.ldap]` 即用户名+密码表单（POST 回 `/login`，走与 REST 同一条登录管道——成功 Set-Cookie + 302 `/`；`next` 过白名单后回传）；未配置即 token 提示模式（`?notice=token`：token 获取途径、`?token=` 换 cookie、程序化通道）；
+- POST 按呈递分岔——无凭证落中间件 401，带有效凭证穿到 handler 404（能力未开放）；
+- 鉴权全关时 `/login` 不挂载；既有 `?token=` 换 cookie 流不变。
 
-- 配置了 `[auth.ldap]` 时渲染用户名+密码表单，走与 REST 同一的 login 管道——成功 Set-Cookie + 302 `/`，失败重渲染带错误消息、不回填密码；
-- 未配置时逐字节保持提示页，POST 按提交内容分岔——无凭证落中间件 401、带有效凭证穿到 handler 404（能力不暴露）；
-- 无鉴权态 `/login` 整个不挂载；既有 `?token=` 换 cookie 流不变；
-- Rust 壳顶部导航管理入口仅超管可见（无鉴权信任态同屏可见）；
-- /app 静态工作台侧边栏管理组（acl / users / teams / webhooks / audit / export / system 七条）按 profile 的 `is_super` 客户端裁剪（auth off / 请求失败 = 信任态全显——降级铁则）；图谱两页所有登录用户可见。
+壳页本地化：`/app/*` 的 HTML 壳由服务端替换 `<html lang>` 与 `<title>`（非 zh 语言，字典 `locales/ui.yml`）；页面正文由 `static/js/i18n.js` 在客户端本地化。**资产交付**：`static/` 下全部文件在构建期内嵌（`build.rs` 生成的 `include_bytes!` 表，守卫测试锁全覆盖）；运行时磁盘文件优先——先源码树路径、其次 `./static`——源码树内改静态文件免重编，发布二进制与镜像则由内嵌副本服务整个工作台。
 
 ## 5. CLI（16 顶层子命令 + config 3 子命令）
 

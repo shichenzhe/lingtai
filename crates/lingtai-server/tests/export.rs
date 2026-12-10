@@ -1,5 +1,5 @@
-//! UI 导出集成测试（`/ui/export` 页 + `/ui/export/download` 流式下载）：
-//! admin 门（超管 cookie 通、无认证拒、普通账号 403——users 页同款门）、
+//! 导出集成测试（`GET /api/export` Markdown 附件下载——`/app/export` 静态
+//! 页的数据面）：超管门（无认证 401、普通账号 403——users 面同款门）、
 //! 缺省记忆层单文件 Markdown、`with_transcripts` 追加 T0 节（截断标注
 //! 不静默）、`scope` 前缀过滤。响应为 attachment（Content-Disposition），
 //! 逐条内容与 CLI 导出同款 frontmatter 口径（core `memory_md` /
@@ -49,7 +49,7 @@ async fn body_string(resp: axum::response::Response) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
 
-/// UI cookie 通道头（bootstrap 超管）。
+/// 浏览器 cookie 通道头（bootstrap 超管）。
 fn ui_root() -> Vec<(String, String)> {
     vec![("cookie".to_string(), format!("lingtai_auth={BOOTSTRAP}"))]
 }
@@ -58,7 +58,7 @@ fn nm(body: &str, scope: &str) -> lingtai_types::model::NewMemory {
     lingtai_types::model::NewMemory {
         type_: lingtai_types::model::MemoryType::Semantic,
         scope: scope.into(),
-        title: Some("UI 导出验证条".into()),
+        title: Some("导出验证条".into()),
         body: body.into(),
         confidence: 0.9,
         status: lingtai_types::model::MemoryStatus::Active,
@@ -98,82 +98,17 @@ async fn seed_transcript(lt: &lingtai_memory::Lingtai) {
     .unwrap();
 }
 
-/// 页面门：无认证拒之门外；超管可见表单。
+/// 下载门：无认证 401；普通账号 403（面名指认 users）。
 #[tokio::test]
-async fn ui_export_page_admin_gate() {
+async fn export_download_gate() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     seed_memories(&lt).await;
 
-    let resp = req(&app, "GET", "/ui/export", &[], "").await;
-    assert_ne!(resp.status(), StatusCode::OK, "无认证不得进导出页");
+    let resp = req(&app, "GET", "/api/export", &[], "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "无认证不得下载");
 
-    let resp = req(&app, "GET", "/ui/export", &ui_root(), "").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("action=\"/ui/export/download\""),
-        "表单指向下载端点：{html:.200}"
-    );
-    assert!(html.contains("name=\"with_transcripts\""), "T0 开关在表单");
-}
-
-/// M97 终审 F-1：导出页壳语言随请求（原 page() 硬编码 zh 壳嵌英文正文；
-/// 现 page_named 直传 lang）——en cookie 下壳/表单全 en；zh 缺省零漂移。
-#[tokio::test]
-async fn ui_export_page_en_shell() {
-    let dir = DataDir::new();
-    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    seed_memories(&lt).await;
-
-    // 超管 cookie + lt-lang=en（双 cookie 单头——分号分隔）
-    let headers = vec![(
-        "cookie".to_string(),
-        format!("lingtai_auth={BOOTSTRAP}; lt-lang=en"),
-    )];
-    let resp = req(&app, "GET", "/ui/export", &headers, "").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("<html lang=\"en\">"),
-        "壳 lang en：{html:.300}"
-    );
-    assert!(
-        html.contains("Data export · LingTai"),
-        "页题 en：{html:.300}"
-    );
-    assert!(html.contains(">Memories</a>"), "导航 en：{html:.300}");
-    assert!(
-        html.contains("Download export"),
-        "表单提交按钮 en：{html:.300}"
-    );
-    // zh 壳不残留（导航组与页题）
-    for zh in ["<html lang=\"zh\"", ">记忆</a>", "数据导出 · 灵台"] {
-        assert!(!html.contains(zh), "zh 壳 {zh:?} 不应残留：{html:.300}");
-    }
-
-    // zh 缺省零漂移：同一超管不带 lt-lang → zh 壳
-    let resp = req(&app, "GET", "/ui/export", &ui_root(), "").await;
-    let html = body_string(resp).await;
-    assert!(
-        html.contains("<html lang=\"zh\""),
-        "缺省应保持 zh：{html:.300}"
-    );
-    assert!(html.contains("数据导出 · 灵台"), "缺省页题 zh：{html:.300}");
-}
-
-/// 下载门：无认证拒、普通账号 403。
-#[tokio::test]
-async fn ui_export_download_gate() {
-    let dir = DataDir::new();
-    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
-    seed_memories(&lt).await;
-
-    let resp = req(&app, "GET", "/ui/export/download", &[], "").await;
-    assert_ne!(resp.status(), StatusCode::OK, "无认证不得下载");
-
-    // 建普通账号（REST——/ui/users/create 已随 Rust 版 UI 退役）→
-    // 响应 JSON 直取 token → cookie → 403
+    // 建普通账号（REST）→ 响应 JSON 直取 token → cookie → 403
     let resp = req(
         &app,
         "POST",
@@ -195,7 +130,7 @@ async fn ui_export_download_gate() {
     let resp = req(
         &app,
         "GET",
-        "/ui/export/download",
+        "/api/export",
         &[("cookie".to_string(), format!("lingtai_auth={tok}"))],
         "",
     )
@@ -203,19 +138,24 @@ async fn ui_export_download_gate() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "普通账号 403");
 }
 
-/// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节、scope 过滤生效。
+/// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节、scope 过滤生效；
+/// 端点在 `/api` 树内（响应带 `x-lingtai-storage` 只读头）。
 #[tokio::test]
-async fn ui_export_download_defaults_and_scope_filter() {
+async fn export_defaults_and_scope_filter() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     seed_memories(&lt).await;
     seed_transcript(&lt).await;
 
-    let resp = req(&app, "GET", "/ui/export/download", &ui_root(), "").await;
+    let resp = req(&app, "GET", "/api/export", &ui_root(), "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "text/markdown; charset=utf-8"
+    );
+    assert!(
+        resp.headers().get("x-lingtai-storage").is_some(),
+        "导出端点应在 /api 树内（带 x-lingtai-storage 头）"
     );
     let cd = resp
         .headers()
@@ -239,7 +179,7 @@ async fn ui_export_download_defaults_and_scope_filter() {
     let resp = req(
         &app,
         "GET",
-        "/ui/export/download?scope=personal%3Aalice",
+        "/api/export?scope=personal%3Aalice",
         &ui_root(),
         "",
     )
@@ -255,7 +195,7 @@ async fn ui_export_download_defaults_and_scope_filter() {
 
 /// with_transcripts：T0 节在场 + max_chars 截断标注不静默。
 #[tokio::test]
-async fn ui_export_download_with_transcripts_truncation() {
+async fn export_with_transcripts_truncation() {
     let dir = DataDir::new();
     let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
     seed_memories(&lt).await;
@@ -264,7 +204,7 @@ async fn ui_export_download_with_transcripts_truncation() {
     let resp = req(
         &app,
         "GET",
-        "/ui/export/download?with_transcripts=1&max_chars=50",
+        "/api/export?with_transcripts=1&max_chars=50",
         &ui_root(),
         "",
     )

@@ -104,8 +104,10 @@ a code { color: inherit; } /* 链接内溯源指针继承 primary 色（M108 可
 }
 .lt-sider .lt-brand::before { content: "◆"; color: var(--ant-primary-hover); font-size: 12px; }
 .lt-menu { padding: 0 8px 16px; flex: 1; }
+/* sider 恒为深色底：取色走 sider 变量而非页面文字变量（后者随主题翻色） */
 .lt-menu .lt-menu-group {
-  color: var(--ant-text-4); font-size: 12px; padding: 12px 8px 4px;
+  color: var(--ant-sider-text); opacity: .75;
+  font-size: 12px; padding: 12px 8px 4px;
 }
 .lt-menu a {
   display: flex; align-items: center; gap: 10px;
@@ -541,3 +543,30 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
 .lt-seg.user .bubble { background: var(--ant-primary-bg, var(--bg-inset)); }
 .lt-seg.agent .bubble { background: var(--ant-bg-raised, var(--bg-raised)); }
 .lt-seg.plain .bubble { background: transparent; border-style: dashed; color: var(--ant-text-3, var(--fg-muted)); }
+/* 记忆图谱：悬停浮层（节点元数据 / 边 reason） */
+.gph-tip {
+  position: absolute; z-index: 5; display: none; pointer-events: none;
+  max-width: 320px; padding: 5px 8px; font-size: 12px; line-height: 1.5;
+  color: var(--ant-text); background: var(--ant-bg-elevated);
+  border: 1px solid var(--ant-border); border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .12); overflow-wrap: anywhere;
+}
+/* 登录提示态（未配 LDAP：/login 303 落 /app/login?notice=token）——指引
+   多段，卡片放宽 */
+.lt-login.lt-notice-mode { max-width: 560px; }
+.lt-notice { font-size: 13.5px; line-height: 1.7; }
+.lt-notice h2 { font-size: 15px; font-weight: 600; margin: 14px 0 4px; }
+.lt-notice p { margin: 0 0 8px; }
+.lt-notice ul { margin: 0 0 8px; padding-left: 18px; }
+
+/* ---------- OAuth 同意页（/app/oauth/consent） ---------- */
+.oac-card { max-width: 680px; }
+.oac-card p { margin: 0 0 12px; line-height: 1.7; }
+/* client 名来自开放注册面，长度不受限——超长无空白的名字不得撑破布局 */
+.oac-card .oac-request { overflow-wrap: anywhere; }
+.oac-card .oac-scope { color: var(--ant-text-3); font-size: 13.5px; }
+.oac-card .oac-detail { color: var(--ant-text-3); font-size: 13px; word-break: break-all; }
+.oac-card .lt-alert, .oac-card form { margin-top: 16px; }
+.oac-card form { display: flex; gap: 12px; }
+/* 无脚本提示：壳页静态内联（JS 关闭时页面模块不执行，文案只能写死双语） */
+.oac-noscript { max-width: 680px; margin: 48px auto; padding: 0 16px; line-height: 1.7; }

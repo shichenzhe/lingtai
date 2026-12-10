@@ -1,4 +1,4 @@
-//! OAuth AS 适配壳：内芯（状态机 + 五端点组 + 配置段）整体在
+//! OAuth AS 适配壳：内芯（状态机 + 端点组 + 配置段）整体在
 //! lingtai-identity::oauth，本模块驻留三件：
 //!
 //! **适配壳 [`OAuthState`]**：门面构造签名保持 `Arc<AuthIdentities>`
@@ -10,7 +10,7 @@
 //! 自 serve AppState 派生——identity 不依赖 server，状态面在组合根
 //! 侧接线（lib.rs 装配面经子路由 `with_state` 装填）。
 //!
-//! **re-export**：`OAuthCfg`/`validate_oauth` 与五端点 handler——lib.rs
+//! **re-export**：`OAuthCfg`/`validate_oauth` 与端点组 handler——lib.rs
 //! 装配/挂载面与 tests/ 的 `serve::oauth` 路径零改。
 
 use std::sync::Arc;
@@ -18,8 +18,8 @@ use std::sync::Arc;
 use crate::AppState;
 
 pub use lingtai_identity::oauth::{
-    OAuthCfg, authorize_get, authorize_post, register, token, validate_oauth, well_known_as,
-    well_known_rs,
+    OAuthCfg, authorize_get, authorize_post, consent_info, register, token, validate_oauth,
+    well_known_as, well_known_rs,
 };
 
 /// OAuth 运行态适配壳：构造签名保持（identities = serve auth 壳类型，

@@ -27,7 +27,8 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
     let dir = DataDir::new();
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
 
-    // app.css：200 + text/css（内嵌兜底恒在场——include_str!）
+    // 根路径旧样式表只服务过服务端渲染的 OAuth 同意页——同意页迁入静态
+    // 工作台后一并摘线：404，防复活
     let resp = app
         .clone()
         .oneshot(
@@ -38,12 +39,24 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         )
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "旧 app.css 应已摘线");
+
+    // vendored 资产（体积最大的一件）：同样原样服务
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/static/js/vendor/cytoscape.min.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        resp.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok()),
-        Some("text/css; charset=utf-8")
+        body_string(resp).await,
+        std::fs::read_to_string("static/js/vendor/cytoscape.min.js").unwrap(),
+        "cytoscape 应原样服务"
     );
 
     // js / html：磁盘直读形态（源码树在场即 200 + 对应 content-type）
@@ -78,6 +91,13 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
             "text/javascript; charset=utf-8",
         ),
         ("/static/html/teams.html", "text/html; charset=utf-8"),
+        ("/app/graph", "text/html; charset=utf-8"),
+        ("/app/export", "text/html; charset=utf-8"),
+        ("/app/oauth/consent", "text/html; charset=utf-8"),
+        (
+            "/static/js/oauth-consent.js",
+            "text/javascript; charset=utf-8",
+        ),
         ("/app/teams", "text/html; charset=utf-8"),
         ("/app/memories", "text/html; charset=utf-8"),
         ("/app/transcripts", "text/html; charset=utf-8"),
@@ -812,28 +832,295 @@ fn m116_dream_runs_ui_markers() {
 }
 
 #[test]
-fn m117_nav_role_menu_markers() {
-    // M117/R8-E 冒烟：三保留页入导航 + 按角色裁管理组（内容面不锁细节）
+fn nav_menu_entries_and_role_trim_markers() {
+    // 侧栏：记忆图谱 / 导出两入口指向静态页（Rust 版 /graph、
+    // /graph/entities、/ui/export 已退役——不得残留死链）；管理组按
+    // is_super 裁剪；实体图谱入口并入 /app/entities（键随之清理）
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     for marker in [
-        "/graph",          // 记忆图谱入口（工作台组）
-        "/graph/entities", // 实体图谱入口（工作台组）
-        "/ui/export",      // 导出入口（管理组，超管裁剪面）
+        "/app/graph",      // 记忆图谱入口（工作台组）
+        "/app/export",     // 导出入口（管理组，超管裁剪面）
         "trimMenuForRole", // 角色裁剪函数
         "is_super",        // profile 键消费
         "graph:",          // ICONS 图标键（防漏加静默降级）
         "export:",         // ICONS 图标键（防漏加静默降级）
     ] {
-        assert!(common.contains(marker), "common.js 缺 M117 标记 {marker:?}");
+        assert!(common.contains(marker), "common.js 缺侧栏标记 {marker:?}");
     }
-    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
-    for key in ["nav.graph", "nav.entityGraph", "nav.export"] {
-        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+    for legacy in ["/graph/entities", "/ui/export", "[\"/graph\""] {
         assert!(
-            i18n.matches(key).count() >= 2,
-            "i18n 缺 M117 双侧键 {key:?}"
+            !common.contains(legacy),
+            "common.js 残留已退役 Rust 页入口 {legacy:?}"
         );
     }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in ["nav.graph", "nav.export"] {
+        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 记忆图谱 / 导出两页的静态移植面：壳页各引自己的模块（图谱页另引
+/// vendored cytoscape），模块消费对应数据面端点，文案键双语在场。
+#[test]
+fn graph_and_export_pages_wired() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    let graph_html = read("static/html/graph.html");
+    assert!(
+        graph_html.contains("/static/js/graph.js"),
+        "graph.html 应引 graph.js"
+    );
+    assert!(
+        graph_html.contains("vendor/cytoscape.min.js"),
+        "graph.html 应引 vendored cytoscape"
+    );
+    let graph = read("static/js/graph.js");
+    for marker in ["/api/graph?", "/api/memories/", "window.cytoscape"] {
+        assert!(graph.contains(marker), "graph.js 缺标记 {marker:?}");
+    }
+    let export_html = read("static/html/export.html");
+    assert!(
+        export_html.contains("/static/js/export.js"),
+        "export.html 应引 export.js"
+    );
+    let export_js = read("static/js/export.js");
+    for marker in ["/api/export?", "with_transcripts", "max_chars"] {
+        assert!(export_js.contains(marker), "export.js 缺标记 {marker:?}");
+    }
+    let i18n = read("static/js/i18n.js");
+    for key in ["gph.nbr.h1", "gph.empty", "exp.title", "exp.t0"] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 图谱页同心环的分层参数须显式钉死：cytoscape concentric 只在「与本层
+/// 首节点的值差 ≥ levelWidth」时开新层，levelWidth 缺省 = 最大度数/4——
+/// 不覆写则 1/2 跳塌进同一环，高度数枢纽下 1 跳还会塌进种子层。
+#[test]
+fn graph_layout_keeps_hop_rings() {
+    let graph = std::fs::read_to_string("static/js/graph.js").expect("graph.js readable");
+    let layout = graph
+        .split("layout: {")
+        .nth(1)
+        .and_then(|s| s.split("},").next())
+        .unwrap_or_else(|| panic!("graph.js 应有 layout 配置块"));
+    assert!(
+        layout.contains("name: \"concentric\""),
+        "图谱页应走 concentric 布局：{layout}"
+    );
+    let concentric = layout
+        .split("concentric: (n) =>")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .unwrap_or_default();
+    assert!(
+        concentric.contains("data(\"hop\")") && concentric.contains("100 -"),
+        "concentric 值应随跳数递减（100 − hop），不能只区分种子/非种子：{concentric:?}"
+    );
+    assert!(
+        layout.contains("levelWidth: () => 1"),
+        "levelWidth 须显式钉为 1（缺省随最大度数浮动会让跳数环塌层）：{layout}"
+    );
+}
+
+/// 图谱页两处渲染卫生：节点标签按上限截断（长标题不撑破节点框——原版
+/// 规格 12 字加省略号，完整标题在悬停浮层）；重渲染前销毁旧 cytoscape
+/// 实例（渲染循环与监听随实例释放——反复换种子不累积）。
+#[test]
+fn graph_labels_truncated_and_old_canvas_freed() {
+    let graph = std::fs::read_to_string("static/js/graph.js").expect("graph.js readable");
+    assert!(
+        graph.contains("const LABEL_MAX = 12;") && graph.contains("slice(0, LABEL_MAX - 1)"),
+        "graph.js 节点标签应按 LABEL_MAX 截断加省略号"
+    );
+    assert!(
+        graph.contains("queueMicrotask(() => oldCy.destroy())"),
+        "graph.js 重渲染前应销毁旧 cytoscape 实例，且延迟到事件分发栈之外（换种子由 tap 回调触发）"
+    );
+}
+
+/// 图谱页查询带请求序号：连续换种子/改条件时，晚到的旧响应（含其错误）
+/// 不得落地——否则页面会呈现「新种子标题 + 旧邻域图」或旧错误盖新结果。
+#[test]
+fn graph_stale_responses_do_not_land() {
+    let graph = std::fs::read_to_string("static/js/graph.js").expect("graph.js readable");
+    assert!(
+        graph.contains("const my = ++seq;") && graph.contains("const stale = () => my !== seq;"),
+        "graph.js load() 应领取请求序号并以此判定过期"
+    );
+    assert!(
+        graph.matches("stale()").count() >= 3,
+        "graph.js 每次响应落地前与失败收尾处都应判定序号已过期（至少 3 处）"
+    );
+}
+
+/// 导出表单关掉浏览器原生校验（novalidate）：越界值的提示走页内横幅
+/// （i18n 双语 `exp.max.invalid`），不落跟随浏览器 UI 语言的系统气泡。
+#[test]
+fn export_form_validation_is_page_owned() {
+    let export_js = std::fs::read_to_string("static/js/export.js").expect("export.js readable");
+    let form = export_js
+        .split("<form ")
+        .nth(1)
+        .and_then(|s| s.split(">").next())
+        .unwrap_or_default();
+    assert!(
+        form.contains("novalidate"),
+        "导出表单应声明 novalidate：{form}"
+    );
+    assert!(
+        export_js.contains("exp.max.invalid"),
+        "页内校验文案键应在场"
+    );
+}
+
+/// 前端模块导入/导出一致性守卫：`static/js/*.js` 每条具名导入都须被目标
+/// 模块导出——ES 模块链接期对缺失的具名导出整模块报错，页面停在骨架态
+/// （源码标记断言抓不到这一类；import 行须保持单行，否则本守卫解析不到）。
+#[test]
+fn js_named_imports_resolve() {
+    use std::collections::BTreeMap;
+    let mut sources = BTreeMap::new();
+    for entry in std::fs::read_dir("static/js")
+        .expect("static/js readable")
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("js") {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            sources.insert(name, std::fs::read_to_string(&path).expect("js readable"));
+        }
+    }
+    assert!(sources.len() >= 20, "前端模块数异常：{}", sources.len());
+    // 行首标识符（按非标识符字符切第一段）
+    fn ident(s: &str) -> &str {
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .next()
+            .unwrap_or("")
+    }
+    let exports_of = |src: &str| -> Vec<String> {
+        let mut names = Vec::new();
+        for line in src.lines().map(str::trim_start) {
+            let Some(rest) = line.strip_prefix("export ") else {
+                continue;
+            };
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            for kw in ["function ", "const ", "let ", "class "] {
+                if let Some(r) = rest.strip_prefix(kw) {
+                    names.push(ident(r).to_string());
+                }
+            }
+            if let Some(list) = rest.strip_prefix('{').and_then(|l| l.split('}').next()) {
+                names.extend(list.split(',').filter_map(|i| {
+                    i.trim()
+                        .rsplit(" as ")
+                        .next()
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string)
+                }));
+            }
+        }
+        names
+    };
+    let exports: BTreeMap<&str, Vec<String>> = sources
+        .iter()
+        .map(|(n, s)| (n.as_str(), exports_of(s)))
+        .collect();
+    let mut missing = Vec::new();
+    for (file, src) in &sources {
+        for line in src
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with("import "))
+        {
+            let Some((names, from)) = line
+                .strip_prefix("import ")
+                .and_then(|rest| rest.rsplit_once(" from "))
+            else {
+                panic!("{file} 的 import 须单行书写：{line}");
+            };
+            let target = from
+                .trim()
+                .trim_end_matches(';')
+                .trim_matches(|c| c == '"' || c == '\'');
+            let Some(list) = names.strip_prefix('{').and_then(|n| n.split('}').next()) else {
+                panic!("{file} 出现非具名导入（default/星号），本守卫须扩展：{line}");
+            };
+            let target_file = target.rsplit('/').next().unwrap_or_default();
+            let Some(exported) = exports.get(target_file) else {
+                panic!("{file} 导入的模块 {target:?} 不在 static/js 下");
+            };
+            for name in list
+                .split(',')
+                .map(|i| i.trim().split(" as ").next().unwrap_or("").trim())
+                .filter(|n| !n.is_empty())
+            {
+                if !exported.contains(&name.to_string()) {
+                    missing.push(format!("{file}: {name} ← {target}"));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "具名导入未被目标模块导出（页面会整模块挂掉）：{missing:#?}"
+    );
+}
+
+/// 登录提示模式（未配 LDAP 时 /login 303 的落点）：壳页带提示容器，
+/// login.js 按 `?notice=token` 切提示态并收起表单；提示文案双语键在场。
+#[tokio::test]
+async fn login_notice_mode_wired() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/app/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("id=\"notice\""),
+        "登录壳页应带提示容器：{body}"
+    );
+
+    let js = std::fs::read_to_string("static/js/login.js").expect("login.js readable");
+    for marker in ["notice", "login.notice.intro"] {
+        assert!(js.contains(marker), "login.js 缺提示模式标记 {marker:?}");
+    }
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "login.notice.intro",
+        "login.notice.browser.p",
+        "login.notice.api.p",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 侧栏恒为深色底：分组标题须取 sider 专用变量——`--ant-text-4` 在浅色
+/// 主题下是「白底上的浅灰」，落到深色 sider 上不可见。
+#[test]
+fn sider_group_label_uses_sider_palette() {
+    let css = std::fs::read_to_string("static/css/app.css").expect("app.css readable");
+    let rule = css
+        .split(".lt-menu .lt-menu-group {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .unwrap_or_default();
+    assert!(
+        rule.contains("--ant-sider-text"),
+        "分组标题应取 --ant-sider-text：{rule}"
+    );
+    assert!(
+        !rule.contains("--ant-text-4"),
+        "分组标题不得取 --ant-text-4（浅色主题下不可见）：{rule}"
+    );
 }
 
 #[test]
@@ -853,10 +1140,15 @@ fn m118_system_ui_markers() {
         assert!(js.contains(marker), "system.js 缺 M118 标记 {marker:?}");
     }
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
-    // MENU 行 + trimMenuForRole 两处裁剪清单（superPaths 过滤 + 组标注守卫）
+    // MENU 行 + 管理组前缀单源（ADMIN_PATH_PREFIXES：角色裁剪与组标注
+    // 守卫共用一份清单，不再各写一遍）
     assert!(
-        common.matches("/app/system").count() >= 3,
-        "common.js /app/system 应 ≥3 处（MENU 行 + 裁剪两处清单）"
+        common.contains("ADMIN_PATH_PREFIXES"),
+        "common.js 管理组前缀应单源声明"
+    );
+    assert!(
+        common.matches("/app/system").count() >= 2,
+        "common.js /app/system 应 ≥2 处（MENU 行 + 管理组前缀）"
     );
     let stats = std::fs::read_to_string("static/js/stats.js").expect("stats.js readable");
     for marker in [
@@ -872,5 +1164,100 @@ fn m118_system_ui_markers() {
             i18n.matches(key).count() >= 2,
             "i18n 缺 M118 双侧键 {key:?}"
         );
+    }
+}
+
+/// OAuth 同意页（静态工作台）：壳页引页面模块并带无脚本提示；页面模块
+/// 向 `/api/oauth/consent` 取展示信息（服务端重跑 authorize 校验序——
+/// 参数失效即出错不出表单），决定经表单 POST `/oauth/authorize` 提交。
+/// 隐藏域只回传白名单键；client 名经开放注册面可被任意第三方写入、
+/// resource 由发起方自填，都是不可信文案——模块不得使用 innerHTML。
+#[tokio::test]
+async fn oauth_consent_page_wired() {
+    let html =
+        std::fs::read_to_string("static/html/oauth/consent.html").expect("consent.html readable");
+    assert!(
+        html.contains("/static/js/oauth-consent.js"),
+        "同意页壳页应引页面模块"
+    );
+    assert!(
+        html.contains("<noscript>"),
+        "同意页依赖 JS——壳页须带无脚本提示"
+    );
+
+    let js =
+        std::fs::read_to_string("static/js/oauth-consent.js").expect("oauth-consent.js readable");
+    for marker in ["/api/oauth/consent", "/oauth/authorize"] {
+        assert!(
+            js.contains(marker),
+            "oauth-consent.js 缺接线标记 {marker:?}"
+        );
+    }
+    assert!(
+        !js.contains("innerHTML"),
+        "oauth-consent.js 不得使用 innerHTML（client 名与 resource 是不可信文案）"
+    );
+    // 隐藏域键集 = authorize 回传面全量（漏一键 = POST 重跑校验必 400）
+    let list = js
+        .split("const PARAM_KEYS = [")
+        .nth(1)
+        .and_then(|s| s.split("];").next())
+        .unwrap_or_else(|| panic!("oauth-consent.js 应有 PARAM_KEYS 白名单：{js}"));
+    for key in [
+        "client_id",
+        "redirect_uri",
+        "response_type",
+        "code_challenge",
+        "code_challenge_method",
+        "state",
+        "resource",
+    ] {
+        assert!(
+            list.contains(&format!("\"{key}\"")),
+            "隐藏域白名单缺 {key:?}"
+        );
+    }
+    assert!(
+        !list.contains("\"decision\""),
+        "decision 只由提交按钮携带，不在隐藏域白名单"
+    );
+
+    // 壳页 en 换译：title 入 ui.yml（漏行 = en 下标题不换译）
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    for (lang, title) in [("zh", "授权 · 灵台"), ("en", "Authorize · LingTai")] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app/oauth/consent")
+                    .header("cookie", format!("lt-lang={lang}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(
+            body.contains(&format!("<title>{title}</title>")),
+            "{lang} 下同意页 title 应为 {title:?}：{body}"
+        );
+    }
+
+    // 页面文案双语键在场（成对性另由键集守卫锁定）
+    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for key in [
+        "oac.title",
+        "oac.request.before",
+        "oac.request.middle",
+        "oac.request.after",
+        "oac.scope",
+        "oac.super.warn",
+        "oac.approve",
+        "oac.deny",
+        "oac.err.invalid",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
     }
 }

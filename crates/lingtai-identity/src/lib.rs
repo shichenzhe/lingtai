@@ -42,3 +42,44 @@ pub use middleware::{
     cookie_token, default_chain, found_redirect, inject_identity, public_path, set_auth_cookie,
     x_lingtai_token,
 };
+
+#[cfg(test)]
+mod tests {
+    /// 本 crate 不渲染 HTML：同意页迁入静态工作台后，服务端最后一处 HTML
+    /// 拼接已摘线——identity 只出 JSON 与重定向。针逐段拼接，防守卫自身
+    /// 的字面量命中自己。
+    #[test]
+    fn crate_renders_no_html() {
+        let needles = [
+            concat!("response::H", "tml"),
+            concat!("H", "tml("),
+            concat!("text/", "html"),
+            concat!("<!do", "ctype"),
+            concat!("<ht", "ml"),
+        ];
+        let mut stack = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut scanned = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("src 可读").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                scanned += 1;
+                let src = std::fs::read_to_string(&path).expect("源文件应为 UTF-8");
+                for needle in needles {
+                    assert!(
+                        !src.contains(needle),
+                        "{} 仍在拼 HTML：{needle:?}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(scanned >= 10, "扫描面异常：仅 {scanned} 个源文件");
+    }
+}

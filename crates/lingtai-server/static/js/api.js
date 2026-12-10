@@ -25,6 +25,25 @@ export async function api(path, opts = {}) {
   return resp.json();
 }
 
+/* 原始响应（非 JSON 体消费方——附件下载）：401/非 2XX 分流与 api() 同源，
+   回 Response 本体由调用方处置 */
+export async function apiRaw(path) {
+  const resp = await fetch(path, { credentials: "same-origin" });
+  if (resp.status === 401) {
+    location.href = "/login";
+    throw new Error(t("api.unauth"));
+  }
+  if (!resp.ok) {
+    let detail = "";
+    try {
+      const j = await resp.json();
+      detail = j.error || JSON.stringify(j);
+    } catch { /* 非 JSON 错误体 */ }
+    throw new Error(`HTTP ${resp.status} ${detail}`);
+  }
+  return resp;
+}
+
 export const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
