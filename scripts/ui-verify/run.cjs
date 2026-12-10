@@ -94,10 +94,14 @@ function walk(dir, rel = "") {
   return out.sort();
 }
 
-/** 一个 serve 进程：临时数据目录 + 指定端口；oauth=true 时开 `[auth.oauth]`。 */
+/**
+ * 一个 serve 进程：临时数据目录 + 指定端口；oauth=true 时开 `[auth.oauth]`；
+ * authOff=true 时不写 auth_token（鉴权关闭形态——可在 stop() 后改再 start()）。
+ */
 class Serve {
   constructor({ bin, work, port, sandbox, oauth }) {
     Object.assign(this, { bin, work, port, sandbox, oauth });
+    this.authOff = false;
     this.base = `http://127.0.0.1:${port}`;
     this.dataDir = path.join(work, "data");
     this.proc = null;
@@ -110,10 +114,13 @@ class Serve {
     fs.writeFileSync(
       toml,
       [
+        // data_dir 属于 [storage] 段——写在顶层会被静默忽略并回落到
+        // 相对 cwd 的 ./data
+        "[storage]",
         `data_dir = "${this.dataDir}"`,
         "[server]",
         `bind = "127.0.0.1:${this.port}"`,
-        `auth_token = "${BOOT}"`,
+        ...(this.authOff ? [] : [`auth_token = "${BOOT}"`]),
         ...(this.oauth
           ? [
               "[auth.oauth]",

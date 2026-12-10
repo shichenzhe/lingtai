@@ -1,5 +1,6 @@
 // 页面套件：登录提示态 / 退役路由 / 侧栏与角色裁剪 / 记忆图谱页 / 导出页 /
-// 既有页面回归。每条 check 都是一句行为断言——改页面前先读懂它锁的是什么。
+// 既有页面回归 / bootstrap 超管的个人设置页 / 鉴权关闭形态的个人设置面。
+// 每条 check 都是一句行为断言——改页面前先读懂它锁的是什么。
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
@@ -32,7 +33,7 @@ const cyState = (page) =>
   });
 
 module.exports = async (ctx) => {
-  const { browser, base, work, shots, check, newPage, api, allow4xx, serve } = ctx;
+  const { browser, base, boot, work, shots, check, newPage, api, allow4xx, serve } = ctx;
 
   // ---- A. 未登录面 ----
   const r0 = await fetch(base + "/login", { redirect: "manual" });
@@ -91,8 +92,8 @@ module.exports = async (ctx) => {
   }
 
   // ---- 建数据：S–A–B 链 + 孤点 X；bob 普通账号、root 超管账号 ----
-  // 账号用 POST /api/users 建（有 users 表行）——bootstrap 超管的
-  // /api/me/profile 恒 401，是与本套件无关的已知现象
+  // 两个账号都用 POST /api/users 建（有 users 表行）；bootstrap 身份没有
+  // users 行，另由 F 段单独验（个人设置页的无档案形态）
   const mk = async (title, scope = "team:demo") => {
     const r = await api("/api/memories", {
       method: "POST",
@@ -460,5 +461,81 @@ module.exports = async (ctx) => {
     await page.waitForSelector("#export-form");
     check("en：导出页 title 换译", (await page.title()) === "Export · LingTai", await page.title());
     await page.context().close();
+  }
+
+  // ---- F. bootstrap 超管（auth_token，无 users 行）开个人设置页 ----
+  // 有效凭据的「我是谁」必须成功：停在原页看说明，不被 401 分流踢去登录
+  // 提示页。本段不设 4xx 白名单——/api/me/profile 回 401 即套件转红。
+  {
+    const page = await newPage(browser, "boot-profile");
+    await page.goto(base + `/?token=${boot}`);
+    await page.waitForSelector(".lt-sider nav");
+    await page.goto(base + "/app/profile");
+    await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
+    const note = async () =>
+      (await page.$("#profile-noprofile")) ? (await page.textContent("#profile-noprofile")) : "";
+    const body = async () => ((await page.$("#page-body")) ? page.textContent("#page-body") : "");
+    check(
+      "bootstrap 超管：/app/profile 停在原页",
+      new URL(page.url()).pathname === "/app/profile",
+      page.url(),
+    );
+    const zh = await note();
+    check(
+      "bootstrap 超管：显示无档案说明、不出编辑表单",
+      /没有个人档案/.test(zh) && (await page.$("#profile-form")) === null,
+      zh.slice(0, 80),
+    );
+    check("bootstrap 超管：令牌表照常渲染（空态）", /（无令牌）/.test(await body()));
+    await page.screenshot({ path: path.join(shots, "profile-noprofile.png"), fullPage: true });
+    await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+    await page.goto(base + "/app/profile");
+    await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
+    const en = await note();
+    check("en：无档案说明英文", /no profile/.test(en) && !/档案|账号/.test(en), en.slice(0, 80));
+    await page.context().close();
+  }
+
+  // ---- G. 鉴权关闭形态（没配 auth_token）：无登录身份，也就没有自助面 ----
+  // /api/me/* 恒 401 是既有契约（本段只对它放行 4xx）；页面须显示说明而不是
+  // 被 401 分流踢去 /login——该形态下 /login 是 404，用户会落到空白页。
+  {
+    await serve.stop();
+    serve.authOff = true;
+    await serve.start();
+    check(
+      "鉴权关闭：/api/me/profile 仍 401（契约不变）",
+      (await fetch(base + "/api/me/profile")).status === 401,
+    );
+    allow4xx.add("/api/me/profile");
+    const page = await newPage(browser, "authoff");
+    await page.goto(base + "/app/search");
+    await page.waitForSelector(".lt-sider nav");
+    await page
+      .waitForFunction(() => !document.querySelector('.lt-sider nav a[href="/app/profile"]'), null, { timeout: 10000 })
+      .catch(() => {});
+    check(
+      "鉴权关闭：侧栏摘掉「个人设置」入口",
+      (await page.$('.lt-sider nav a[href="/app/profile"]')) === null,
+    );
+    const note = async () =>
+      (await page.$("#profile-noprofile")) ? (await page.textContent("#profile-noprofile")) : "";
+    await page.goto(base + "/app/profile");
+    await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
+    check("鉴权关闭：/app/profile 停在原页", new URL(page.url()).pathname === "/app/profile", page.url());
+    const zh = await note();
+    check("鉴权关闭：显示未开启鉴权的说明", /未开启鉴权/.test(zh), zh.slice(0, 80));
+    await page.screenshot({ path: path.join(shots, "profile-authoff.png"), fullPage: true });
+    await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+    await page.goto(base + "/app/profile");
+    await page.waitForSelector("#profile-noprofile", { timeout: 15000 }).catch(() => {});
+    const en = await note();
+    check(
+      "en：未开启鉴权说明英文",
+      /Authentication is off/.test(en) && !/鉴权|登录/.test(en),
+      en.slice(0, 80),
+    );
+    await page.context().close();
+    allow4xx.delete("/api/me/profile");
   }
 };

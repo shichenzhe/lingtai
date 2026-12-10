@@ -135,8 +135,7 @@ module.exports = async (ctx) => {
       r.status === 302 && /^\/login\?next=%2Foauth%2Fauthorize%3F/.test(r.location || ""),
       `${r.status} ${r.location}`,
     );
-    // bootstrap cookie 直接经 ?token= 换发拿（不开浏览器页——bootstrap 的
-    // /api/me/profile 401 是与本套件无关的已知现象）
+    // bootstrap cookie 直接经 ?token= 换发拿（HTTP 面不开浏览器页）
     const ex = await fetch(base + `/?token=${boot}`, { redirect: "manual" });
     const superCookie = `lingtai_auth=${/lingtai_auth=([^;]+)/.exec(ex.headers.get("set-cookie") || "")?.[1]}`;
     check("bootstrap ?token= 换 cookie", ex.status === 302 && !superCookie.endsWith("=undefined"), `${ex.status}`);
@@ -413,10 +412,9 @@ module.exports = async (ctx) => {
     }
 
     // ---- H. bootstrap 超管（auth_token，无 users 行）：同意页同样走得通 ----
-    // /api/me/profile 对 bootstrap 恒 401 是与本套件无关的已知现象，此处放行
+    // 全程不设 4xx 白名单：有效凭据的 /api/me/profile 须 200（回 401 即转红）
     {
       const page = await newPage(browser, "bootstrap");
-      allow4xx.add("/api/me/profile");
       await page.goto(base + `/?token=${boot}`);
       await page.waitForSelector(".lt-sider nav");
       await page.goto(`${base}/oauth/authorize?${authQuery(plain)}`);
