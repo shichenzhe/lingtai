@@ -325,6 +325,26 @@ fn i18n_js_dict_keys_parity() {
     assert_eq!(zh, en, "zh/en 键集不一致");
 }
 
+/// 字典键唯一性守卫：zh / en 两表各自不得有重复键——JS 对象字面量后者
+/// 覆盖前者，重复定义会让改前一处文案不生效，而排序后的键集守卫看不出
+/// 重复。
+#[test]
+fn i18n_js_dict_keys_unique() {
+    let src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    for table in ["zh", "en"] {
+        let keys = i18n_dict_keys(&src, table);
+        let dups: Vec<&String> = keys
+            .windows(2)
+            .filter(|w| w[0] == w[1])
+            .map(|w| &w[0])
+            .collect();
+        assert!(
+            dups.is_empty(),
+            "{table} 表存在重复键（后者覆盖前者）：{dups:?}"
+        );
+    }
+}
+
 #[test]
 fn i18n_js_keys_bidirectional_guard() {
     // 双向键集守卫（复盘沉淀——M97 改造清单遗漏 / M108 四死键两次踩同向缺口）：

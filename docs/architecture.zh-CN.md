@@ -299,7 +299,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 
 
 - 两缺省都等于既有现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 898 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（31 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 897 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（31 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（74 键）。三张字典均有键集守卫锁 zh/en 对齐。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-types::i18n`——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
