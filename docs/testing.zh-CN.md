@@ -492,6 +492,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **`scripts/accept-m3.sh`**——双后端存储抽象 serve 端到端；挂 `LINGTAI_ACCEPT_PG_DSN` 指向 15436；段 B 含灾备冒烟；段 C 另做 transcript 通道集合级 diff（同输入段序列 → `transcript_hits` session_id 集合两后端一致，不比跨后端顺序——集合级口径）。PG serve 面是 cargo e2e 唯一补不上的缺口：cargo 的 serve e2e 全是 sqlite、`dual_tests` 只到 store 层。
 - **`scripts/test-all.sh`**——全量四段（§3）。
 - **`scripts/devlog-bootstrap.sh`**——自举链。
+- **`scripts/ui-verify.sh`**——Web UI 浏览器级行为验证（可选工具链，不进 `test-all`；见 §4.3）。
 
 ### 4.2 归档面
 
@@ -508,6 +509,23 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 **已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——归档脚本已删（解冻裁定），复跑考古靠 git 历史。
 
 分发面验证（CI 5-target 构建 + serve 冒烟、`install.sh` 本地模拟测试法）在 [deployment.md](deployment.zh-CN.md)「分发与安装」节。
+
+### 4.3 Web UI 浏览器级行为验证（`scripts/ui-verify.sh`）
+
+`test-all` 不执行任何 JS：cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。
+
+```bash
+scripts/ui-verify.sh                     # 两种交付形态 × 两个套件
+scripts/ui-verify.sh --form dev          # 只跑源码树形态
+scripts/ui-verify.sh --suite oauth       # 只跑一个套件
+scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截图）
+```
+
+- **两种交付形态，缺省都跑**：*源码树形态*——二进制从源码树读 `static/`；*发布形态替身*——同一二进制套 `sandbox-exec`，把源码树 `static/` 设为不可读，于是每个页面与资产只能来自构建期内嵌的副本。脚本先证明沙箱屏蔽生效（否则「发布形态」会静默退化成源码树形态）。替身依赖 macOS；其他平台只跑源码树形态。改过 `static/` 后要带 `--build`——替身验证的是内嵌副本，二进制过期会在字节比对上失败并给出提示。
+- **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归。
+- **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方。
+- **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
+- **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插图谱边）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 
 ## 5. 测试容器矩阵与环境陷阱
 

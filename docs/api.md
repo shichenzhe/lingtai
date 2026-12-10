@@ -12,14 +12,14 @@ English | [简体中文](api.zh-CN.md)
 
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
-| REST | `http://<host>:8420/api/...` | 73 route entries / 87 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
+| REST | `http://<host>:8420/api/...` | 75 route entries / 89 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), library export, users, webhooks, self-service `/api/me`, auth/OAuth, prospective due/ack |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
-| Web UI | `http://<host>:8420/` | 30 routes + the `/app` workbench (18 pages) | two faces: zero-JS server-rendered console (review, stats, admin faces) + the `/app` static workbench: search / review batch+veto / stats invalidation / entities / profile self-service |
+| Web UI | `http://<host>:8420/` | the `/app` workbench (21 pages) + `/login` | the `/app` static workbench (vanilla JS modules over REST, no build chain): search / memories / entities / graph / transcripts / review batch+veto / handoffs / stats / profile self-service / OAuth consent + the super-admin group (acl / users / teams / webhooks / audit / system / export) |
 | CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
-## 1. REST (73 route entries / 87 method handlers)
+## 1. REST (75 route entries / 89 method handlers)
 
-Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 62 route entries / 73 handlers (the ack + due routes; the entities admin four; the `/api/me` self-service pair; the `/api/scope-facets` route; the `/api/audit` governance browser) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 5 entries / 6 handlers (`/oauth/authorize` carries GET+POST) + `/metrics` from `lib.rs`: 1 / 1. (`/api/system/*` handlers live in `api/system.rs`, routes mounted in `api/mod.rs`.) `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: an earlier count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
+Count provenance (script-verified against the `.route(` chains): `api/mod.rs` 63 route entries / 74 handlers (the ack + due routes; the entities admin four; the `/api/me` self-service pair; the `/api/scope-facets` route; the `/api/audit` governance browser; the `/api/export` download) + `feedback.rs` 2 / 2 + `webhooks.rs` 3 / 5 + the OAuth AS group mounted from `lib.rs` when `[auth.oauth]` is present: 6 entries / 7 handlers (`/oauth/authorize` carries GET+POST; the login-required consent-info route `/api/oauth/consent` belongs to this group) + `/metrics` from `lib.rs`: 1 / 1. (`/api/system/*` handlers live in `api/system.rs`, routes mounted in `api/mod.rs`.) `/mcp` is mounted via `route_service` and is **not** counted (see its row at the end of §1.10). Correction note: an earlier count (66 / 79) had missed the conditional-path `/api/auth/login` entry in `api/mod.rs` — every entry is now counted, and the provenance here is regenerable from the source by the bracket-matching count above.
 
 Conventions that hold across the whole `/api` surface:
 
@@ -326,6 +326,7 @@ Gate order and outcomes:
 | `/api/audit` | GET | super admin | audit event browser — full-payload rows `{events, total, kinds}`; filters kind×N (comma-separated, closed whitelist, unknown → 400), actor, since/until (RFC3339) |
 | `/api/system/config` | GET | super admin | config whitelist envelope, six groups `capability` / `auth` / `runtime` / `governance` / `backup` / `ingest`; the six secret classes (api_key / service_password / postgres DSN / neo4j password / oauth signing_key / auth_token) are never output — configured booleans only |
 | `/api/system/backup` | GET | super admin | backup snapshot listing `{snapshots: [{name, size_bytes, modified(RFC3339 Z)}], keep, latest_success}`; filenames carry UTC timestamps, so lexicographic reverse = newest-first; `.tmp` intermediates excluded; missing/unreadable dir = empty list + null (degrades, no 500) |
+| `/api/export` | GET | super admin | library-level Markdown export as an attachment (`text/markdown`): every memory row in every status; optional `scope` prefix filter, `with_transcripts=1` appends the T0 originals, `max_chars` truncation limit (default 24000, 0 = no truncation; truncation is labelled, never silent); per-row frontmatter matches `lingtai memory export` — the data face of the `/app/export` page |
 
 - **project-team** — the target-resolution table for promote L2: `PUT` body `{team}` upserts and returns the row DTO; `DELETE` is idempotent 204. `PUT` carries the GitLab-style ceiling validation (a private target team with a more open project tier → **409**, shape below).
 - **teams** — the member roster is authorization data (it decides who can see a `team:<name>` subtree): a missing tier row reads `internal`; member rows `{team, user, role, created_at, modified_at}` ascending; `PUT` body `{role}` upserts and returns the row DTO; `DELETE` idempotent 204. Audited `team.member_added` / `team.member_role_changed` / `team.member_removed`.
@@ -425,7 +426,8 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 | `/.well-known/oauth-authorization-server` | GET | public | OAuth AS metadata (mounted iff `[auth.oauth]` present) |
 | `/.well-known/oauth-protected-resource` | GET | public | RS metadata — the `/mcp` challenge's discovery anchor |
 | `/oauth/register` | POST | public | RFC 7591 dynamic client registration |
-| `/oauth/authorize` | GET/POST | public | authorization-code consent face (PKCE S256) |
+| `/oauth/authorize` | GET/POST | public | authorization-code entry (PKCE S256): GET validates, then 303s to the static consent page; POST takes the decision |
+| `/api/oauth/consent` | GET | login (cookie session) | display info for the consent page — re-runs the authorize validation chain; mounted iff `[auth.oauth]` present |
 | `/oauth/token` | POST | public | code+PKCE exchange / refresh-token rotation |
 | `/mcp` | POST | see §3 | streamable-http MCP — not part of the `/api` count |
 
@@ -449,7 +451,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 - `/.well-known/oauth-authorization-server` — 200 JSON with seven keys: `issuer` (derived from the request Host header) / `authorization_endpoint` / `token_endpoint` / `registration_endpoint` / `grant_types=["authorization_code","refresh_token"]` / `response_types=["code"]` / `code_challenge_methods=["S256"]`;
 - `/.well-known/oauth-protected-resource` — 200 `{authorization_servers:[<self>]}` — the discovery anchor the `/mcp` `WWW-Authenticate` challenge points at;
 - `/oauth/register` — body `{redirect_uris:[...], client_name?}` → 201 `{client_id, redirect_uris, client_name?}`; persisted in the dream_state kv under `oauth:client:{id}` (no new tables);
-- `/oauth/authorize` — GET runs the validation chain then judges login state: anonymous → 302 `/login?next=` (the LDAP form login is the browser flow's full support face; a bootstrap-token-only deployment has no form — that broken link is a known deferred boundary) → the zero-JS consent page reusing the `/login` session;
+- `/oauth/authorize` — GET runs the validation chain then judges login state: anonymous → 302 `/login?next=` (the LDAP form login is the browser flow's full support face; a bootstrap-token-only deployment has no form — that broken link is a known deferred boundary) → logged in: **303 to the static consent page** `/app/oauth/consent` with the query string carried verbatim. The page fetches its display info from `GET /api/oauth/consent` (same validation chain: anonymous → 401 JSON, invalid params → the same 400 JSON as authorize; the `is_super` flag is judged by the same login resolution as the POST, so the warning banner matches the level the code will carry) and posts allow/deny back as hidden fields — the server re-validates everything on POST;
   - POST (form) re-runs every GET validation (CSRF posture = same-origin form + login session); approve → 302 `redirect_uri?code&iss&state`, deny → 302 with `error=access_denied&iss` (`iss` = the RFC 9207 authorization-response parameter — derived from the same issuer source as the metadata endpoints);
   - the code is one-time (consumed on use) with a 60s TTL; **PKCE S256 is mandatory** (plain rejected); `redirect_uri` is strictly matched against the pre-registered list (open-redirect defense);
 - `/oauth/token` — form-urlencoded, two grants:
@@ -594,39 +596,25 @@ The current inventory (names are the wire literals):
 3. **No default trait implementations** — trait methods are declared without default impls, so the compiler forces both forms to be covered.
 4. **Docs rolling** — this checklist, the tool table above, and the en/zh bilingual pair move together.
 
-## 4. Web UI (two faces: server-rendered zero-JS 30 routes + the `/app` static workbench)
+## 4. Web UI (the `/app` static workbench)
 
-The Web UI is **two faces**:
+The Web UI is a static multi-page workbench under `/app/*`: JS modules (no build chain, no npm) served by `ui.rs`'s `/app/{*path}` and `/static/{*path}` catch-alls, fetching the REST face (the cookie channel carries identity; a 401 redirects to `/login`). Rust renders no page at all — the server answers with static shells, JSON and redirects only (the OAuth consent page is a workbench page too, §1.10).
 
-- **The server-rendered zero-JS face** — the 30-route table below (html_escape full coverage; POST action routes are 303-PRG forms). Historical core, still live and unchanged in shape. Its three preserved pages — `/graph` and `/graph/entities` (reader-gated) plus `/ui/export` (super admin) — are now linked from the `/app` workbench sider menu (no longer entry-less orphan pages).
-- **The static workbench at `/app/*`** — a JS module app with an AntD-style shell (sider menu / theme / zh-en toggle served by `ui.rs`'s `/app/{*path}` catch-all; per-page JS modules fetch the REST face). Pages (18): search, memories, memory detail, entities (entity list + neighborhood with the admin link/unlink forms), transcripts, transcript detail, review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, pagination across all three segments), handoffs, handoff detail, stats (the auto-invalidation quality segment), profile (own token metadata + profile self-edit against `/api/me/*`); the admin group — acl, users, user detail, teams, webhooks, audit, system — mirrors the management faces and is super-admin-gated.
+Pages (21):
 
-GET pages (12):
+- **Workbench group** — search, memories, memory detail (edit / status / versions / word-level diff / rollback), entities (entity list + neighborhood with the admin link/unlink forms), graph (memory-seeded neighborhood: the seed at the centre, hop rings, edge weight → thickness and darkness, click a node to re-seed; entered from the memory detail page or by memory id), transcripts, transcript detail (segmented chat view), review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, keyboard flow), handoffs, handoff detail, stats (the auto-invalidation quality segment, dream runs), profile (own token metadata + profile self-edit against `/api/me/*`).
+- **Flow page** — OAuth consent (`/app/oauth/consent`, reached by 303 from `GET /oauth/authorize` when logged in: client name, requested resource, scope and the super-admin warning, then allow/deny posted back; the client name comes from the open registration surface and is rendered as text only; the page needs JS — without it the shell shows a bilingual hint and no form).
+- **Admin group (super admin)** — acl, users, user detail, teams, webhooks, audit, system, export (library-level Markdown download via `GET /api/export`). The sider trims this group client-side per the profile's `is_super` (auth off / request failure = trusted state, all shown — the degradation iron rule); the gate itself is on the REST face.
 
-| Route | Gate | One-liner |
-|---|---|---|
-| `/` | — | home / search |
-| `/review` | — | review queue — promote low-confidence pending proposals + an "auto-approval (dream)" observation section |
-| `/stats` | — | statistics view |
-| `/acl` | super admin | scope ACL management |
-| `/users` | super admin | account management — token shown once; per-row set/unset-super-admin forms |
-| `/users/{username}/tokens` | super admin | per-user token subpage — label/created_at/expiry (`—` = permanent) list + per-row revoke + reset-and-reissue |
-| `/project-team` | super admin | project-ownership management (303 PRG) |
-| `/teams` | super admin | team management — roster + visibility-tier forms + ceiling-409 detail display (303 PRG) |
-| `/memories/{id}` | — | memory detail |
-| `/graph` | reader (seed-gated) | SVG neighborhood page — seed centered with two rings radiating out, edge shading maps weight, clicking a node re-seeds; sider entry in the /app workbench menu (all logged-in users) |
-| `/graph/entities` | reader | entity list + neighborhood pages (canonical/alias resolution, directed triples with provenance; the admin link/unlink forms live on the workbench entities page); sider entry in the /app workbench menu (all logged-in users) |
-| `/ui/export` `/ui/export/download` | super admin | export face; per-item semantics same source as the CLI; sider entry in the /app workbench admin group |
+`/` redirects to `/app/search`. The retired Rust-rendered routes (`/review`, `/stats`, `/acl`, `/users`, `/teams`, `/memories/{id}`, `/graph`, `/graph/entities`, `/ui/*`, …) answer 404 and are locked as retired by `tests/retired_ui.rs`.
 
-POST action routes (17): `edit` / `status` / `rollback` (per-memory), `acl-set` / `acl-delete`, `users-create` / `users-reset-token` / `users-set-admin` / `users-token-revoke` / `users-disable` / `users-enable` / `users-delete`, `project-team-set` / `project-team-delete`, `teams-set` / `teams-delete` / `teams-meta`.
+`/login` enters routing only when auth is enabled:
 
-`/login` enters routing only when auth is enabled and is **not** counted in the 30:
+- it always answers **303 to the static login page** `/app/login`: with `[auth.ldap]` configured the page is the username+password form (POST back to `/login`, walking the same login pipeline as REST — success sets the cookie + 302 `/`; `next` is whitelisted and echoed back); unconfigured the page is the token notice mode (`?notice=token`: how to obtain a token, the `?token=` cookie exchange, the programmatic channels);
+- POST is answered per caller — no credentials → the middleware's 401, valid credentials → 404 at the handler (capability not exposed);
+- with auth off entirely, `/login` is not mounted at all; the `?token=` cookie-exchange flow is unchanged.
 
-- with `[auth.ldap]` configured it renders a username+password form walking the same login pipeline as REST — success sets the cookie + 302 `/`, failure re-renders with an error and no password refill;
-- unconfigured it stays the byte-for-byte notice page, and POST is answered per caller — no credentials → the middleware's 401, valid credentials → 404 at the handler (capability not exposed);
-- with auth off entirely, `/login` is not mounted at all; the `?token=` cookie-exchange flow is unchanged;
-- the Rust shell's top-nav admin entry points are visible to super admins only (with auth off, the trusted state shows them on the same screen);
-- the /app static workbench sider's admin group (acl / users / teams / webhooks / audit / export / system — seven entries) is trimmed client-side per the profile's `is_super` (auth off / request failure = trusted state, all shown — the degradation iron rule); the two graph pages are visible to all logged-in users.
+Shell localization: `/app/*` HTML shells get a server-side `<html lang>` + `<title>` swap for non-zh languages (`locales/ui.yml`); page content is localized client-side by `static/js/i18n.js`. Asset delivery: every file under `static/` is embedded at build time (a generated `include_bytes!` table, guarded to cover the whole tree); at runtime a file on disk wins — the source-tree path first, then `./static` — so editing static files in the source tree needs no rebuild, and release binaries and images serve the whole workbench from the embedded copy.
 
 ## 5. CLI (16 top-level subcommands + 3 config subcommands)
 

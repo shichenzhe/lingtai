@@ -583,32 +583,12 @@ async fn login_next_rejects_open_redirect() {
     }
 }
 
-// ---- 9. 同意页 ----
+// ---- 9. 同意页（静态工作台：登录态 authorize 303 → /app/oauth/consent） ----
 
-/// 登录 cookie GET authorize → 200 同意页：client 名 + 两按钮；超管
-/// cookie 额外含警示横幅；普通用户 cookie 无横幅。
-#[tokio::test]
-async fn consent_page_renders() {
-    let fxt = oauth_fixture();
-    let client_id = register_client(&fxt.app, Some("测试客户端"), &[REDIRECT_URI]).await;
-    let uri = format!(
-        "/oauth/authorize?{}",
-        authorize_query(&client_id, REDIRECT_URI)
-    );
-
-    // 超管 cookie：client 名 + 两按钮 + 警示横幅
-    let resp = get(&fxt.app, &uri, &[admin_cookie()]).await;
-    assert_eq!(resp.status(), StatusCode::OK, "超管应见同意页");
-    let body = body_string(resp).await;
-    assert!(body.contains("测试客户端"), "应显示 client 名");
-    assert!(body.contains("value=\"approve\""), "应有同意按钮");
-    assert!(body.contains("value=\"deny\""), "应有拒绝按钮");
-    assert!(body.contains("管理员级权限"), "超管应见管理员警示横幅");
-    assert!(!body.contains("<script"), "零 JS 铁则");
-
-    // 普通用户 cookie（表单登录 alice → Set-Cookie 换发）：无警示横幅
+/// 普通用户登录 cookie（表单登录 alice → Set-Cookie 换发；Mock 默认放行）。
+async fn alice_cookie(app: &axum::Router) -> (String, String) {
     let resp = req(
-        &fxt.app,
+        app,
         "POST",
         "/login",
         &[(
@@ -618,8 +598,8 @@ async fn consent_page_renders() {
         &qs(&[("username", "alice"), ("password", "pw-hush-1")]),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    let cookie = resp
+    assert_eq!(resp.status(), StatusCode::FOUND, "登录应成功");
+    let value = resp
         .headers()
         .get(header::SET_COOKIE)
         .expect("登录应下发 cookie")
@@ -629,11 +609,175 @@ async fn consent_page_renders() {
         .next()
         .unwrap()
         .to_string();
-    let resp = get(&fxt.app, &uri, &[("cookie".to_string(), cookie)]).await;
-    assert_eq!(resp.status(), StatusCode::OK, "普通用户应见同意页");
+    ("cookie".to_string(), value)
+}
+
+/// 登录 cookie GET authorize → 303 静态同意页 `/app/oauth/consent`，查询串
+/// 原样透传（页面据此取展示信息并以隐藏域回传）；服务端不再渲染 HTML。
+#[tokio::test]
+async fn authorize_get_redirects_logged_in_to_static_consent_page() {
+    let fxt = oauth_fixture();
+    let client_id = register_client(&fxt.app, Some("测试客户端"), &[REDIRECT_URI]).await;
+    let query = authorize_query(&client_id, REDIRECT_URI);
+
+    for cookie in [admin_cookie(), alice_cookie(&fxt.app).await] {
+        let resp = get(&fxt.app, &format!("/oauth/authorize?{query}"), &[cookie]).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "已登录应转静态同意页");
+        assert_eq!(
+            location(&resp),
+            format!("/app/oauth/consent?{query}"),
+            "authorize 参数原样带给同意页"
+        );
+        let body = body_string(resp).await;
+        assert!(!body.contains('<'), "不再有服务端渲染的 HTML：{body}");
+    }
+}
+
+/// 静态同意页壳页公开可达（`/app/` 前缀放行——未登录也 200），引页面
+/// 模块并带无脚本提示（同意页依赖 JS）。
+#[tokio::test]
+async fn consent_static_page_is_public_shell() {
+    let fxt = oauth_fixture();
+    let resp = get(&fxt.app, "/app/oauth/consent", &[]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
     let body = body_string(resp).await;
-    assert!(body.contains("测试客户端"));
-    assert!(!body.contains("管理员级权限"), "普通用户不应见超管警示");
+    assert!(
+        body.contains("/static/js/oauth-consent.js"),
+        "壳页应引页面模块"
+    );
+    assert!(body.contains("<noscript>"), "同意页依赖 JS，须带无脚本提示");
+}
+
+/// `GET /api/oauth/consent`：重跑 authorize 校验序后回同意页展示信息——
+/// client 展示名（未命名回退 client_id 前 8 字符）、resource indicator
+/// （缺省 null，缺省文案归页面本地化）、授权者超管位。
+#[tokio::test]
+async fn consent_info_reports_client_and_grantor_role() {
+    let fxt = oauth_fixture();
+    let client_id = register_client(&fxt.app, Some("测试客户端"), &[REDIRECT_URI]).await;
+    let query = authorize_query(&client_id, REDIRECT_URI);
+
+    // 超管 cookie：client 名在场、resource 未带、is_super=true
+    let resp = get(
+        &fxt.app,
+        &format!("/api/oauth/consent?{query}"),
+        &[admin_cookie()],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "超管应取到同意信息");
+    let v = json_body(resp).await;
+    assert_eq!(v["client_name"], "测试客户端");
+    assert!(v["resource"].is_null(), "未带 resource indicator 应为 null");
+    assert_eq!(v["is_super"], true, "授权者是超管");
+
+    // resource indicator（RFC 8707）在场 → 原样回显
+    let with_res = format!(
+        "{query}&{}",
+        qs(&[("resource", "https://lingtai.test/mcp")])
+    );
+    let resp = get(
+        &fxt.app,
+        &format!("/api/oauth/consent?{with_res}"),
+        &[admin_cookie()],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(resp).await["resource"],
+        "https://lingtai.test/mcp"
+    );
+
+    // 普通用户 cookie：is_super=false（同意页不出管理员警示）
+    let resp = get(
+        &fxt.app,
+        &format!("/api/oauth/consent?{query}"),
+        &[alice_cookie(&fxt.app).await],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "普通用户应取到同意信息");
+    let v = json_body(resp).await;
+    assert_eq!(v["client_name"], "测试客户端");
+    assert_eq!(v["is_super"], false, "普通用户不是超管");
+
+    // 未命名 client：展示名回退 client_id 前 8 字符
+    let unnamed = register_client(&fxt.app, None, &[REDIRECT_URI]).await;
+    let resp = get(
+        &fxt.app,
+        &format!(
+            "/api/oauth/consent?{}",
+            authorize_query(&unnamed, REDIRECT_URI)
+        ),
+        &[admin_cookie()],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(resp).await["client_name"],
+        unnamed.chars().take(8).collect::<String>()
+    );
+}
+
+/// `GET /api/oauth/consent` 拒绝面：匿名 401 JSON（不跳登录页）；凭据非
+/// cookie 登录态（Bearer）同样 401——同意页展示的授权者与发码端点的登录
+/// 判定同源；参数非法 400 中文错误 JSON（与 authorize 同一校验序、同
+/// 文案）；oauth 缺席 404。
+#[tokio::test]
+async fn consent_info_guards() {
+    let fxt = oauth_fixture();
+    let client_id = register_client(&fxt.app, Some("测试客户端"), &[REDIRECT_URI]).await;
+    let query = authorize_query(&client_id, REDIRECT_URI);
+    let uri = format!("/api/oauth/consent?{query}");
+
+    // 匿名：401 JSON，无 Location（不是 302 /login）
+    let resp = get(&fxt.app, &uri, &[]).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "匿名应 401");
+    assert!(resp.headers().get(header::LOCATION).is_none());
+    assert_eq!(json_body(resp).await["error"], "unauthorized");
+
+    // Bearer 凭据过了中间件，但没有 cookie 登录态：与发码端点同判 401
+    let resp = get(
+        &fxt.app,
+        &uri,
+        &[("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}"))],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "非 cookie 登录态应 401"
+    );
+    assert_eq!(json_body(resp).await["error"], "未登录或登录态已失效");
+
+    // 未注册 client_id：400，与 GET /oauth/authorize 同文案
+    let bad = format!(
+        "/api/oauth/consent?{}",
+        authorize_query("01AAAAAAAAAAAAAAAAAAAAAAAA", REDIRECT_URI)
+    );
+    let resp = get(&fxt.app, &bad, &[admin_cookie()]).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(resp).await["error"], "client_id 未知或未注册");
+
+    // 白名单外 redirect_uri：400
+    let bad = format!(
+        "/api/oauth/consent?{}",
+        authorize_query(&client_id, "http://127.0.0.1:9999/evil")
+    );
+    let resp = get(&fxt.app, &bad, &[admin_cookie()]).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(resp).await["error"],
+        "redirect_uri 未在客户端注册白名单内"
+    );
+
+    // oauth 缺席：端点不挂载 → 404
+    let (app, _dir) = plain_fixture();
+    let resp = get(
+        &app,
+        &uri,
+        &[("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}"))],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "oauth 缺席不应挂载");
 }
 
 // ---- 10. approve 发码 ----

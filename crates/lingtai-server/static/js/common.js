@@ -232,8 +232,7 @@ export const MENU = [
   ["/app/search", "search", t("nav.search")],
   ["/app/memories", "db", t("nav.memories")],
   ["/app/entities", "tag", t("nav.entities")],
-  ["/graph", "graph", t("nav.graph")],
-  ["/graph/entities", "graph", t("nav.entityGraph")],
+  ["/app/graph", "graph", t("nav.graph")],
   ["/app/transcripts", "chat", t("nav.transcripts")],
   ["/app/review", "review", t("nav.review")],
   ["/app/handoffs", "doc", t("nav.handoffs")],
@@ -245,7 +244,7 @@ export const MENU = [
   ["/app/teams", "team", t("nav.teams")],
   ["/app/webhooks", "hook", t("nav.webhooks")],
   ["/app/audit", "doc", t("nav.audit")],
-  ["/ui/export", "export", t("nav.export")],
+  ["/app/export", "export", t("nav.export")],
   ["/app/system", "gauge", t("nav.system")],
 ];
 
@@ -266,16 +265,19 @@ const ICONS = {
   gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
 };
 
-// R8-E：按 is_super 裁管理组——profile 200 且 is_super=false 才裁；
-// 401（auth off 信任态）/失败/缺席键一律不裁（与 ui.rs nav_admin_links
-// unwrap_or(true) 同构）。DOM 与 MENU 数组双同步（palette 重读数组）。
+// 管理组路由前缀（超管专属页）：按角色裁剪的单源清单（与管理组 MENU 条目同步）
+const ADMIN_PATH_PREFIXES = [
+  "/app/acl", "/app/users", "/app/teams", "/app/webhooks",
+  "/app/audit", "/app/export", "/app/system",
+];
+const isAdminPath = (p) => ADMIN_PATH_PREFIXES.some((x) => p.startsWith(x));
+
+// 按 is_super 裁管理组——profile 200 且 is_super=false 才裁；401（auth off
+// 信任态）/失败/缺席键一律不裁（信任态全显）。DOM 与 MENU 数组双同步
+// （palette 重读数组）。
 function trimMenuForRole(isSuper) {
   if (isSuper) return;
-  const superPaths = MENU.filter((m) => m[0] !== "group").map((m) => m[0])
-    .filter((p) => p.startsWith("/app/acl") || p.startsWith("/app/users")
-      || p.startsWith("/app/teams") || p.startsWith("/app/webhooks")
-      || p.startsWith("/app/audit") || p.startsWith("/ui/export")
-      || p.startsWith("/app/system"));
+  const superPaths = MENU.filter((m) => m[0] !== "group").map((m) => m[0]).filter(isAdminPath);
   if (!superPaths.length) return;
   for (const p of superPaths) {
     document.querySelector(`.lt-sider nav a[href="${p}"]`)?.remove();
@@ -283,10 +285,7 @@ function trimMenuForRole(isSuper) {
     if (i >= 0) MENU.splice(i, 1);
   }
   // 管理组条目清空后移除组标注（页面上最后一个 .lt-menu-group）
-  if (!MENU.some((m) => m[0] !== "group" && (m[0].startsWith("/app/acl")
-    || m[0].startsWith("/app/users") || m[0].startsWith("/app/teams")
-    || m[0].startsWith("/app/webhooks") || m[0].startsWith("/app/audit")
-    || m[0].startsWith("/ui/export") || m[0].startsWith("/app/system")))) {
+  if (!MENU.some((m) => m[0] !== "group" && isAdminPath(m[0]))) {
     document.querySelectorAll(".lt-menu-group").forEach((el, _i, all) => {
       if (el === all[all.length - 1]) el.remove();
     });
@@ -372,6 +371,7 @@ export function init(opts = {}) {
 }
 
 export { $, api, esc };
+export { apiMeta } from "./api.js"; // 页面模块统一从 common.js 取数据面助手
 
 /* ---------- 相对时间（M113/R7-I④）：列表与详情统一形态 ---------- */
 /* <60s 刚刚 / <1h N 分钟前 / <24h N 小时前 / <30d N 天前 / 其余日期；

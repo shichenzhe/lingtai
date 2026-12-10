@@ -17,6 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh 
 |---|---|
 | Artifact matrix | darwin arm64/x64, linux x86_64/aarch64 (glibc), windows x86_64 (msvc) — 5 targets |
 | Artifact naming | `lingtai-v{tag}-{target}.tar.gz` (`.zip` on Windows) + `checksums.txt` (sha256) |
+| Web UI | inside every artifact: the `/app` workbench's static files are embedded at build time; a `static/` directory in the working directory overrides them |
 | Install directory | `~/.local/bin` / `%LOCALAPPDATA%\lingtai\bin` (user-level, no sudo; override with `--install-dir`) |
 | Target-machine deps | Linux: glibc ≥ 2.35 + libssl3 (the build container pins the ubuntu:22.04 baseline); macOS/Windows: no extra deps |
 | Version control | latest by default (GitHub API); pin with `--version` / `$LINGTAI_VERSION`; mirror via `$LINGTAI_DOWNLOAD_BASE` |
@@ -111,8 +112,8 @@ Each member configures `~/.lingtai/config.toml` (`server_url` + token) and runs 
 
 ### 3.6 Authentication — token accounts, or LDAP self-service
 
-- **Token accounts** (the bootstrap form): admins create accounts and hand out tokens. Tokens are multi-instance — one per machine, revocable individually from the `/users` page. Login accepts an optional TTL — REST body key `expires_in_secs` / CLI `lingtai login --ttl-secs` — issuing short-lived tokens (server-side clamp 60s..365d; default = permanent, zero drift). See [configuration.md](configuration.md) §1a.
-- **Enterprise LDAP/AD**: add an `[auth.ldap]` block to the server config (key table and the six startup validation rules in [configuration.md](configuration.md) §1a; direct-bind `dn_template` or service-account search — ask the directory admins which form the directory allows), and the account flow inverts — members onboard **self-service**: each machine runs `lingtai login` (username+password → JIT account creation, never super-admin, token written to that machine's `[client] auth_token`), replacing the admin's "create account → hand out token" loop. Super-admin rights are granted only by an existing super-admin on the `/users` page (PATCH is_admin) — the LDAP login path itself never elevates. Disabled accounts (403 at login) and revocations take effect immediately.
+- **Token accounts** (the bootstrap form): admins create accounts and hand out tokens. Tokens are multi-instance — one per machine, revocable individually from the `/app/users` page. Login accepts an optional TTL — REST body key `expires_in_secs` / CLI `lingtai login --ttl-secs` — issuing short-lived tokens (server-side clamp 60s..365d; default = permanent, zero drift). See [configuration.md](configuration.md) §1a.
+- **Enterprise LDAP/AD**: add an `[auth.ldap]` block to the server config (key table and the six startup validation rules in [configuration.md](configuration.md) §1a; direct-bind `dn_template` or service-account search — ask the directory admins which form the directory allows), and the account flow inverts — members onboard **self-service**: each machine runs `lingtai login` (username+password → JIT account creation, never super-admin, token written to that machine's `[client] auth_token`), replacing the admin's "create account → hand out token" loop. Super-admin rights are granted only by an existing super-admin on the `/app/users` page (PATCH is_admin) — the LDAP login path itself never elevates. Disabled accounts (403 at login) and revocations take effect immediately.
 
 ### 3.7 Multi-team runbook (in order)
 
@@ -183,7 +184,7 @@ Deployments that want the tighter posture (serve exposed where every legitimate 
 
 ### 6.1 export — the Markdown escape hatch
 
-`lingtai memory export` exports the memory tier by scope/status. `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut. `--owner <u>` filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization. UI side: the `/ui/export` page + `/ui/export/download` single-file download (per-item semantics shared with the CLI).
+`lingtai memory export` exports the memory tier by scope/status. `--with-transcripts` opts in to appending T0 originals — `--transcript-max-chars` defaults to 24000 following the dream 24k convention, 0 means no truncation, and truncated lines are marked with `truncated`/`chars_total` rather than silently cut. `--owner <u>` filters the export to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint; local direct read = filesystem permission is the authorization. UI side: the super-admin `/app/export` page issues `GET /api/export` and downloads a single Markdown file (per-item semantics shared with the CLI).
 
 ### 6.2 Residue cleanup
 
@@ -241,7 +242,7 @@ Exposing `/mcp` to MCP clients outside the trusted perimeter (agents on other ma
 - `[auth.ldap]` — form login, the browser flow's full support face. A bootstrap-token-only deployment has no form, but the token-exchange path is verified working: append `&token=<bootstrap>` to the authorization URL in the browser — the `?token=` exchange branch 302s back to authorize with the token stripped + sets the auth cookie, establishing the login state (the form UX remains LDAP-only);
 - `[auth.oauth]` — key table in [configuration.md](configuration.md) §1b; the whole section absent = every OAuth face 404, zero drift.
 
-MCP-client onboarding (Claude Code direct-connection form) walks the seven-step flow of [architecture.md](architecture.md) §4.5: client discovery (credential-less /mcp → 401 challenge header → protected-resource metadata → AS metadata) → dynamic registration → browser authorization (consent page) → token → `Bearer <JWT>` on /mcp.
+MCP-client onboarding (Claude Code direct-connection form) walks the seven-step flow of [architecture.md](architecture.md) §4.5: client discovery (credential-less /mcp → 401 challenge header → protected-resource metadata → AS metadata) → dynamic registration → browser authorization (the consent page is a page of the `/app` static workbench and needs JavaScript in that browser) → token → `Bearer <JWT>` on /mcp.
 
 **Authorizing as a super admin = a super-admin-permission client** (the consent page carries a warning banner for admin identities) — least-privilege practice: a dedicated normal account for MCP purposes keeps the client's permissions limited, and its /mcp direct connection is usable under tool-layer identity clamping (scope locked to `personal:<account>`, capture owner forced, row-level gate; [architecture.md](architecture.md) §4.4) — shared-library (team/project) work remains routed through the local gateway / REST (the JWT still rides the full REST ACL).
 

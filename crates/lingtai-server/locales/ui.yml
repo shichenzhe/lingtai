@@ -1,12 +1,12 @@
-# serve 侧 UI 双语字典（rust-i18n `_version: 2`：每键 zh/en 并列，
-# zh = 现状原文逐字——zh 渲染路径字节级零漂移的字典面保证）。
-# 分工：壳页 <title> 与 ui.rs 服务端渲染段走本表；页面内容文案走
-# static/js/i18n.js（两套字典互不重叠）。
+# serve 侧 UI 双语字典（rust-i18n `_version: 2`：每键 zh/en 并列）。
+# 分工：静态壳页的 <title>（app_page 服务端换译）与登录流程文案走本表；
+# 页面内容文案走 static/js/i18n.js（两套字典互不重叠）。
 # 带插值的条目用 %{name} 占位（ui_tf 手动替换——rust-i18n t! 具名参数
 # 需编译期字面量，动态 vars 在封装层收口）。
 _version: 2
 
-# ---- 壳页 title（17 条：13 入口页 + 4 detail 页；app_page 服务端换译） ----
+# ---- 壳页 title（静态工作台每页一条；app_page 按 zh 原文匹配换译——
+# 新增壳页须同步 ui.rs 的 shell_title_key 表，守卫测试锁全覆盖） ----
 shell.title.search:
   zh: '搜索 · 灵台'
   en: 'Search · LingTai'
@@ -61,205 +61,23 @@ shell.title.handoffs_detail:
 shell.title.users_detail:
   zh: '用户详情 · 灵台'
   en: 'User detail · LingTai'
-
-# ---- Rust 保留页壳（page_named：品牌/导航/admin 组；ACL、Webhooks 无中文不动） ----
-nav.brand:
-  zh: '灵台'
-  en: 'LingTai'
-nav.search:
-  zh: '搜索'
-  en: 'Search'
-nav.memories:
-  zh: '记忆'
-  en: 'Memories'
-nav.transcripts:
-  zh: '会话'
-  en: 'Sessions'
-nav.review:
-  zh: '审核队列'
-  en: 'Review queue'
-nav.handoffs:
-  zh: '交接单'
-  en: 'Handoffs'
-nav.stats:
-  zh: '统计'
-  en: 'Stats'
-nav.users:
-  zh: '用户'
-  en: 'Users'
-nav.teams_projects:
-  zh: '团队·项目'
-  en: 'Teams · projects'
-nav.back_search:
-  zh: '← 返回搜索'
-  en: '← Back to search'
-
-# ---- 错误页（403/404/400） ----
-err.forbidden.title:
-  zh: '无权限 · 灵台'
-  en: 'Forbidden · LingTai'
-err.forbidden.h1:
-  zh: '403 · 需要 %{role} 权限'
-  en: '403 · %{role} permission required'
-err.forbidden.p:
-  zh: 'scope <code>%{scope}</code> 的该操作需要 <code>%{role}</code> 及以上角色（当前身份不足；角色由 scope ACL 或默认策略决定）。'
-  en: 'This operation on scope <code>%{scope}</code> requires <code>%{role}</code> or above (the current identity is insufficient; roles come from the scope ACL or the default policy).'
-err.notfound.title:
-  zh: '未找到 · 灵台'
-  en: 'Not found · LingTai'
-err.notfound.mem_h1:
-  zh: '未找到该记忆'
-  en: 'Memory not found'
-err.badrequest.title:
-  zh: '参数错误 · 灵台'
-  en: 'Bad request · LingTai'
-err.badrequest.h1:
-  zh: '400 · 参数错误'
-  en: '400 · Bad request'
-err.export.denied_h1:
-  zh: '403 · 需要管理员权限'
-  en: '403 · Administrator access required'
-err.export.denied_p:
-  zh: "数据导出仅限超管（users 表 <code>is_admin</code> 账号，\n             或 bootstrap token 持有者）。自助导出可用 <code>lingtai memory export</code> CLI。"
-  en: 'Data export is restricted to superadmins (users-table <code>is_admin</code> accounts, or the bootstrap-token holder). For self-service export use the <code>lingtai memory export</code> CLI.'
-
-# ---- 实体清单/邻域页 /graph/entities ----
-graph.entity.notfound.h1:
-  zh: '未找到该实体'
-  en: 'Entity not found'
-graph.entity.notfound.p:
-  zh: '范围 <code>%{scope}</code> 下无实体 <code>%{seed}</code>（canonical 与别名均未命中）。'
-  en: 'No entity <code>%{seed}</code> under scope <code>%{scope}</code> (neither the canonical name nor an alias matched).'
-graph.entity.back_list:
-  zh: '← 返回清单'
-  en: '← Back to the list'
-graph.entity.admin_link:
-  zh: '补链 / 拆链管理操作已迁至实体管理页 →'
-  en: 'Link / unlink management moved to the entities admin page →'
-graph.entity.empty:
-  zh: '该 scope 暂无实体（dream entity pass 抽取产出）。'
-  en: 'No entities in this scope yet (produced by the dream entity pass).'
-graph.entity.th.entity:
-  zh: '实体'
-  en: 'Entity'
-graph.entity.th.type:
-  zh: '类型'
-  en: 'Type'
-graph.entity.th.degree:
-  zh: '度数'
-  en: 'Degree'
-graph.entity.th.name:
-  zh: '实体名'
-  en: 'Entity name'
-graph.entity.th.created:
-  zh: '创建时间'
-  en: 'Created at'
-graph.entity.th.src:
-  zh: '源实体'
-  en: 'Source entity'
-graph.entity.th.predicate:
-  zh: '关系谓词'
-  en: 'Predicate'
-graph.entity.th.dst:
-  zh: '目标实体'
-  en: 'Target entity'
-graph.entity.th.srcmem:
-  zh: '溯源记忆'
-  en: 'Source memory'
-graph.entity.nbr.h1:
-  zh: '实体邻域'
-  en: 'Entity neighborhood'
-graph.entity.nbr.meta:
-  zh: '种子 <code>%{seed}</code> · 范围 <code>%{scope}</code> · <a href="%{other_href}">%{other} 跳</a> · <a href="%{list_href}">← 返回清单</a>'
-  en: 'Seed <code>%{seed}</code> · scope <code>%{scope}</code> · <a href="%{other_href}">%{other} hops</a> · <a href="%{list_href}">← Back to the list</a>'
-graph.entity.nbr.nodes_h2:
-  zh: '节点（%{hops} 跳）'
-  en: 'Nodes (%{hops} hops)'
-graph.entity.nbr.edges_h2:
-  zh: '关系（有向三元组，不折叠）'
-  en: 'Relations (directed triples, not folded)'
-graph.entity.nbr.title:
-  zh: '实体邻域 · 灵台'
-  en: 'Entity neighborhood · LingTai'
-graph.entity.list.h1:
-  zh: '实体清单'
-  en: 'Entities'
-graph.entity.list.meta:
-  zh: '范围 <code>%{scope}</code> · %{count} 个实体（dream entity pass 抽取；点击实体查看邻域与有向关系）。'
-  en: 'Scope <code>%{scope}</code> · %{count} entities (from the dream entity pass; click an entity to view its neighborhood and directed relations).'
-graph.entity.list.title:
-  zh: '实体清单 · 灵台'
+shell.title.entities:
+  zh: '实体 · 灵台'
   en: 'Entities · LingTai'
-graph.entity.scope_label:
-  zh: '范围'
-  en: 'Scope'
-graph.entity.switch:
-  zh: '切换'
-  en: 'Switch'
+shell.title.graph:
+  zh: '记忆图谱 · 灵台'
+  en: 'Memory graph · LingTai'
+shell.title.export:
+  zh: '导出 · 灵台'
+  en: 'Export · LingTai'
+shell.title.oauth_consent:
+  zh: '授权 · 灵台'
+  en: 'Authorize · LingTai'
 
-# ---- 记忆邻域页 /graph ----
-graph.nbr.h1:
-  zh: '图谱邻域'
-  en: 'Graph neighborhood'
-graph.nbr.meta:
-  zh: '种子：<a href="%{mem_href}">%{title}</a> · 范围 <code>%{scope}</code> · <a href="%{l1}">%{hops} 跳</a> / <a href="%{l2}">%{other} 跳</a>'
-  en: 'Seed: <a href="%{mem_href}">%{title}</a> · scope <code>%{scope}</code> · <a href="%{l1}">%{hops} hops</a> / <a href="%{l2}">%{other} hops</a>'
-graph.nbr.title:
-  zh: '图谱邻域 · 灵台'
-  en: 'Graph neighborhood · LingTai'
-graph.nbr.empty:
-  zh: '该记忆在此 scope 下暂无关联边。'
-  en: 'This memory has no related edges in this scope.'
-graph.svg.aria:
-  zh: '记忆邻域图'
-  en: 'Memory neighborhood graph'
-
-# ---- /graph 引导页 ----
-graph.prompt.p:
-  zh: '指定种子记忆 id 查看邻域图：种子居中，1 跳邻居内环、2 跳外环；边深浅映射权重；点击节点即以该节点为新种子展开。'
-  en: 'Enter a seed memory id to view its neighborhood: the seed sits at the center, 1-hop neighbors on the inner ring and 2-hop on the outer; edge shading maps to weight; clicking a node expands the graph around that node as the new seed.'
-graph.prompt.placeholder:
-  zh: '记忆 id（如 01J…）'
-  en: 'memory id (e.g. 01J…)'
-graph.prompt.submit:
-  zh: '查看邻域'
-  en: 'View neighborhood'
-graph.prompt.entities_h2:
-  zh: '实体图谱'
-  en: 'Entity graph'
-graph.prompt.entities_p:
-  zh: '实体清单与实体邻域（subject → predicate → object 有向三元组）另有独立面——<a href="/graph/entities">实体清单 →</a>'
-  en: 'the entity list and entity neighborhood (subject → predicate → object directed triples) live on a separate page — <a href="/graph/entities">entity list →</a>'
-
-# ---- UI 导出页 /ui/export ----
-export.title:
-  zh: '数据导出 · 灵台'
-  en: 'Data export · LingTai'
-export.h1:
-  zh: '数据导出'
-  en: 'Data export'
-export.intro:
-  zh: "导出为单文件 Markdown（记忆层全状态逐条 + 可选 transcripts 原文，\n逐条 frontmatter 口径与 <code>lingtai memory export</code> CLI 一致）。"
-  en: 'Export as a single Markdown file (every memory row in every status + optional raw transcripts; per-row frontmatter matches the <code>lingtai memory export</code> CLI).'
-export.scope_label:
-  zh: 'scope 前缀过滤（缺省全部，如 <code>personal:alice</code>）'
-  en: 'scope prefix filter (default: all, e.g. <code>personal:alice</code>)'
-export.t0_label:
-  zh: '追加 transcripts 原文（T0）'
-  en: 'Append raw transcripts (T0)'
-export.max_label:
-  zh: 'transcripts 截断上限（chars，0 = 不截断）'
-  en: 'transcripts truncation limit (chars, 0 = no truncation)'
-export.submit:
-  zh: '导出下载'
-  en: 'Download export'
-
-# ---- 登录三面：/app/login 静态表单服务端标记替换 +
-# POST /login 拒绝文案（Location err= 参数载体）+ Rust 提示页 title
-# （title 复用上方 shell.title.login，不在本节重复）。swap 五键的值是
-# **含锚定标签的整段标记**（zh = login.html 原文标记逐字，en = 换译
-# 标记）——表与字典 zh 一致性由 ui.rs 单测 login_swap_table_dict_
-# consistency 锁。 ----
+# ---- 登录流程：/app/login 静态表单服务端标记替换 + POST /login 拒绝
+# 文案（Location err= 参数载体）。swap 五键的值是**含锚定标签的整段
+# 标记**（zh = login.html 原文标记逐字，en = 换译标记）——表与字典 zh
+# 一致性由 ui.rs 单测 login_swap_table_dict_consistency 锁。 ----
 login.brand:
   zh: '</svg>灵台</div>'
   en: '</svg>LingTai</div>'

@@ -19,7 +19,8 @@
       <div class="lt-alert" id="err" style="display:none">
         <span>⚠</span><span id="err-text"></span>
       </div>
-      <form method="post" action="/login" class="lt-form" style="grid-template-columns:1fr">
+      <div id="notice" class="lt-notice" style="display:none"></div>
+      <form id="login-form" method="post" action="/login" class="lt-form" style="grid-template-columns:1fr">
         <div class="lt-field"><label>用户名</label>
           <input class="lt-input" type="text" name="username" required
             autocomplete="username" autofocus placeholder="username"></div>

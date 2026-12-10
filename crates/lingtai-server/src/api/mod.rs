@@ -61,6 +61,7 @@ mod conflicts;
 mod dream;
 mod entities;
 mod events;
+mod export;
 mod graph;
 mod handoffs;
 mod me;
@@ -99,6 +100,7 @@ use conflicts::{conflict_resolve, conflicts_list};
 use dream::{dream_run_detail, dream_runs_list, stats};
 use entities::{entity_alias_add, entity_alias_delete, entity_detail, entity_list};
 use events::events_list;
+use export::export_download;
 use graph::{entity_graph_view, graph_view};
 use handoffs::{
     handoff_accept, handoff_cancel, handoff_create, handoff_decline, handoff_detail, handoff_done,
@@ -157,7 +159,7 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         .route("/api/due", get(due_list))
         .route("/api/admin/embed-backfill", post(embed_backfill))
         // （spec §12.19）图谱邻域查询面（additive——既有路由
-        // 与 MCP wire 零触碰；UI 的 /graph SVG 页见 ui.rs）
+        // 与 MCP wire 零触碰；消费方 /app/graph 静态页）
         .route("/api/graph", get(graph_view))
         // 实体图谱邻域查询面（REST-only——MCP wire 冻结不变；
         // seed=实体名 + degree 装配，spec 2026-11-28-lingtai-m89-entity-graph）
@@ -258,6 +260,8 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // （secrets 只出已配置布尔）+ backups 快照清单与最近成功时间
         .route("/api/system/config", get(system_config_get))
         .route("/api/system/backup", get(system_backup_get))
+        // 库级 Markdown 导出下载（仅超管；/app/export 静态页的数据面）
+        .route("/api/export", get(export_download))
         // （spec §12.11-3）用户账号管理端点（仅超管；无鉴权模式同
         // 既有管理面口径开放——信任态）。create/reset 的 token **一次性**
         // 返回，明文永不落库/日志/事件。

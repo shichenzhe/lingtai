@@ -17,6 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.sh 
 |---|---|
 | 产物矩阵 | darwin arm64/x64、linux x86_64/aarch64（glibc）、windows x86_64（msvc）——5 target |
 | 产物命名 | `lingtai-v{tag}-{target}.tar.gz`（Windows `.zip`）+ `checksums.txt`（sha256） |
+| Web UI | 随每个产物交付：`/app` 工作台的静态文件构建期内嵌；工作目录下放 `static/` 可覆盖 |
 | 安装目录 | `~/.local/bin` / `%LOCALAPPDATA%\lingtai\bin`（用户级无 sudo；`--install-dir` 可覆盖） |
 | 目标机依赖 | Linux：glibc ≥ 2.35 + libssl3（构建容器锁 ubuntu:22.04 基线）；macOS/Windows 无额外依赖 |
 | 版本控制 | 缺省 latest（GitHub API）；`--version` / `$LINGTAI_VERSION` 指定；镜像 `$LINGTAI_DOWNLOAD_BASE` |
@@ -111,8 +112,8 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 
 ### 3.6 鉴权——token 账号，或 LDAP 自助
 
-- **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §1a。
-- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §1a；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。
+- **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/app/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §1a。
+- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §1a；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。
 
 ### 3.7 多团队 runbook（按序）
 
@@ -183,7 +184,7 @@ rmcp 3.12 升级起，streamable-http MCP 入口缺省校验请求 **Host** 头�
 
 ### 6.1 export——Markdown 逃生舱
 
-`lingtai memory export` 按 scope/status 导出记忆层。`--with-transcripts` 选择追加 T0 原文：`--transcript-max-chars` 缺省 24000（沿 dream 24k 惯例），0 表示不截断；截断行标 `truncated`/`chars_total`，不静默截断。`--owner <u>` 把导出过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO；本地直读的授权就是文件系统权限。UI 侧 `/ui/export` 页 + `/ui/export/download` 单文件下载（逐条语义与 CLI 同源复用）。
+`lingtai memory export` 按 scope/status 导出记忆层。`--with-transcripts` 选择追加 T0 原文：`--transcript-max-chars` 缺省 24000（沿 dream 24k 惯例），0 表示不截断；截断行标 `truncated`/`chars_total`，不静默截断。`--owner <u>` 把导出过滤为该用户的 `personal:<u>` 全 status 记忆 + owner=u transcripts——与 REST 导出端点同款投影 DAO；本地直读的授权就是文件系统权限。UI 侧超管 `/app/export` 页走 `GET /api/export` 单文件下载（逐条语义与 CLI 同源复用）。
 
 ### 6.2 残留清理
 
@@ -240,7 +241,7 @@ db（paradedb 镜像——PG 三件套自包含）+ neo4j（可选服务，--pro
 - `[auth.ldap]`——表单登录，浏览器流的完整支持面。bootstrap-token-only 部署无表单，但换发流通路实测可用：浏览器打开授权 URL 时直接附 `&token=<bootstrap>`——`?token=` 换发分支 302 剥 token 回 authorize + Set-Cookie，登录态即成（表单 UX 仍限 LDAP 形态）；
 - `[auth.oauth]`——键表见 [configuration.md](configuration.zh-CN.md) §1b；整段缺席 = 全部 OAuth 面 404 零漂移。
 
-MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §4.5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页）→ token → `Bearer <JWT>` 连 /mcp。
+MCP client 接入（Claude Code 直连形态）走 [architecture.md](architecture.zh-CN.md) §4.5 的七步流：client 发现（无凭证 /mcp → 401 挑战头 → protected-resource 元数据 → AS 元数据）→ 动态注册 → 浏览器授权（同意页是 `/app` 静态工作台的一页，浏览器须启用 JavaScript）→ token → `Bearer <JWT>` 连 /mcp。
 
 **超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §4.4）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
 

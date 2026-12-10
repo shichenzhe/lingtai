@@ -533,7 +533,7 @@ fn wire(
         .map(|oauth_cfg| {
             tracing::info!(
                 token_ttl_secs = oauth_cfg.token_ttl_secs,
-                "oauth AS enabled (M73): well-known x2 + /oauth/register + /oauth/authorize + /oauth/token mounted"
+                "oauth AS enabled (M73): well-known x2 + /oauth/register + /oauth/authorize + /oauth/token + /api/oauth/consent mounted"
             );
             Arc::new(oauth::OAuthState::new(
                 oauth_cfg.clone(),

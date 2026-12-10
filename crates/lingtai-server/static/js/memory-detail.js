@@ -184,6 +184,7 @@ function render() {
         ${m.status === "pending" ? `<button class="lt-btn primary sm" id="btn-approve">${t("mem.btn.approve")}</button>` : ""}
         ${m.status === "active" ? `<button class="lt-btn danger sm" id="btn-archive">${t("mem.btn.archive")}</button>` : ""}
         ${m.status === "archived" ? `<button class="lt-btn primary sm" id="btn-enable">${t("mem.btn.enable")}</button>` : ""}
+        <a class="lt-btn sm" href="/app/graph?seed=${encodeURIComponent(m.id)}">${t("mem.graph.link")}</a>
       </div>
     </div>
   </div>

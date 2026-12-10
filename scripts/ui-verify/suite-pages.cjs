@@ -1,0 +1,464 @@
+// 页面套件：登录提示态 / 退役路由 / 侧栏与角色裁剪 / 记忆图谱页 / 导出页 /
+// 既有页面回归。每条 check 都是一句行为断言——改页面前先读懂它锁的是什么。
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 最近一个 cytoscape 实例的布局与样式快照
+const cyState = (page) =>
+  page.evaluate(() => {
+    const cy = window.__cys[window.__cys.length - 1];
+    if (!cy) return null;
+    const r = (n) => n.renderedPosition();
+    return {
+      nodes: cy.nodes().map((n) => ({
+        id: n.id(),
+        cls: n.classes(),
+        p: n.position(),
+        rp: r(n),
+        label: n.data("label"),
+        title: n.data("title"),
+        w: n.width(),
+        h: n.height(),
+        bw: n.style("border-width"),
+        bo: n.style("border-opacity"),
+      })),
+      edges: cy
+        .edges()
+        .map((e) => ({ src: e.source().id(), dst: e.target().id(), rp: e.renderedMidpoint() })),
+    };
+  });
+
+module.exports = async (ctx) => {
+  const { browser, base, work, shots, check, newPage, api, allow4xx, serve } = ctx;
+
+  // ---- A. 未登录面 ----
+  const r0 = await fetch(base + "/login", { redirect: "manual" });
+  check(
+    "GET /login 未配置 LDAP → 303",
+    r0.status === 303,
+    `status=${r0.status} location=${r0.headers.get("location")}`,
+  );
+  check(
+    "GET /login 分流目标 = /app/login?notice=token",
+    r0.headers.get("location") === "/app/login?notice=token",
+  );
+  for (const p of ["/graph", "/graph/entities", "/ui/export", "/ui/export/download", "/review", "/memories/01AAAA"]) {
+    const r = await api(p);
+    check(`退役路由 ${p} → 404`, r.status === 404, `status=${r.status}`);
+  }
+  for (const p of ["/app/graph", "/app/export"]) {
+    const r = await fetch(base + p);
+    check(
+      `静态页 ${p} → 200 html`,
+      r.status === 200 && (r.headers.get("content-type") || "").includes("text/html"),
+    );
+  }
+  {
+    const page = await newPage(browser, "login");
+    await page.goto(base + "/login");
+    await page.waitForSelector("#notice", { state: "visible" });
+    const zh = await page.textContent("#notice");
+    check(
+      "登录提示态（zh）：URL 落 /app/login?notice=token",
+      page.url().endsWith("/app/login?notice=token"),
+      page.url(),
+    );
+    check(
+      "登录提示态（zh）：含 Token 鉴权指引 / ?token= / 两种请求头",
+      /Token 鉴权/.test(zh) &&
+        zh.includes("?token=<token>") &&
+        zh.includes("Authorization: Bearer <token>") &&
+        zh.includes("X-Lingtai-Token: <token>"),
+      JSON.stringify(zh).slice(0, 500),
+    );
+    check("登录提示态：表单收起", !(await page.isVisible("#login-form")));
+    await page.screenshot({ path: path.join(shots, "login-notice-zh.png"), fullPage: true });
+    await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+    await page.reload();
+    await page.waitForSelector("#notice", { state: "visible" });
+    const en = await page.textContent("#notice");
+    check(
+      "登录提示态（en）：英文文案",
+      /token authentication/.test(en) && en.includes("Browser (Web UI)"),
+      en.slice(0, 60),
+    );
+    check("登录提示态（en）：无 zh 残留", !/鉴权|浏览器|请求头/.test(en));
+    await page.screenshot({ path: path.join(shots, "login-notice-en.png"), fullPage: true });
+    await page.context().close();
+  }
+
+  // ---- 建数据：S–A–B 链 + 孤点 X；bob 普通账号、root 超管账号 ----
+  // 账号用 POST /api/users 建（有 users 表行）——bootstrap 超管的
+  // /api/me/profile 恒 401，是与本套件无关的已知现象
+  const mk = async (title, scope = "team:demo") => {
+    const r = await api("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({ type: "semantic", title, body: `${title} 的正文，用于浏览器级验证。`, scope }),
+    });
+    if (r.status >= 300) throw new Error("seed failed " + r.status + " " + r.text);
+    return r.json.id;
+  };
+  const S = await mk("链头 · <b>含标记</b> 的标题"); // 标题含 HTML 字符——核 XSS 转义
+  const A = await mk("链中");
+  const B = await mk("链尾");
+  const X = await mk("孤点");
+  const bobTok = (
+    await api("/api/users", { method: "POST", body: JSON.stringify({ username: "bob", is_admin: false }) })
+  ).json.token;
+  const rootTok = (
+    await api("/api/users", { method: "POST", body: JSON.stringify({ username: "root", is_admin: true }) })
+  ).json.token;
+  // 图谱边没有 REST 写入口：停服后直插 sqlite，再起服
+  await serve.stop();
+  const db = path.join(serve.dataDir, "lingtai.db");
+  const sq = (v) => String(v).replace(/'/g, "''"); // SQL 字面量转义
+  const edge = (a, b, w, reason) =>
+    execFileSync(
+      "sqlite3",
+      [
+        db,
+        `INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) VALUES ('${sq(a)}','${sq(b)}',${w},'${sq(reason)}','2026-01-01T00:00:00Z');`,
+      ],
+    );
+  edge(S, A, 0.95, "rule:knn");
+  edge(A, B, 0.5, "dream:link <i>&'注'入</i>");
+  await serve.start();
+
+  // ---- B. 超管：侧栏 / 图谱页 ----
+  {
+    const page = await newPage(browser, "super");
+    await page.goto(base + `/?token=${rootTok}`);
+    await page.waitForSelector(".lt-sider nav");
+    check("?token= 换 cookie 后落静态工作台", page.url().startsWith(base + "/app/search"), page.url());
+    await sleep(300);
+    const hrefs = await page.$$eval(".lt-sider nav a", (as) => as.map((a) => a.getAttribute("href")));
+    check(
+      "侧栏含 /app/graph 与 /app/export",
+      hrefs.includes("/app/graph") && hrefs.includes("/app/export"),
+      hrefs.join(" "),
+    );
+    check(
+      "侧栏无已退役 Rust 页入口",
+      !hrefs.some((h) => h === "/graph" || h === "/graph/entities" || h === "/ui/export"),
+    );
+    // 侧栏分组标题：sider 恒为深色底，两个主题下都须取浅色文字
+    //（浅色主题曾因取 --ant-text-4 而不可见）
+    const groupStyle = () =>
+      page.evaluate(() => {
+        const el = document.querySelector(".lt-menu-group");
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return {
+          color: cs.color,
+          opacity: cs.opacity,
+          siderBg: getComputedStyle(document.querySelector(".lt-sider")).backgroundColor,
+          text: el.textContent,
+        };
+      });
+    const gsLight = await groupStyle();
+    check(
+      "浅色主题：侧栏分组标题取浅色文字（在深色 sider 上可见）",
+      !!gsLight && /rgba\(255, 255, 255/.test(gsLight.color) && parseFloat(gsLight.opacity) >= 0.5,
+      JSON.stringify(gsLight),
+    );
+    await page.screenshot({ path: path.join(shots, "sider-light.png"), clip: { x: 0, y: 0, width: 420, height: 520 } });
+    await page.evaluate(() => localStorage.setItem("lt-theme", "dark"));
+    await page.reload();
+    await page.waitForSelector(".lt-menu-group");
+    const gsDark = await groupStyle();
+    check(
+      "深色主题：侧栏分组标题取浅色文字",
+      !!gsDark && /rgba\(255, 255, 255/.test(gsDark.color),
+      JSON.stringify(gsDark),
+    );
+    await page.evaluate(() => localStorage.setItem("lt-theme", "auto"));
+    await page.reload();
+    await page.waitForSelector(".lt-sider nav");
+
+    await page.goto(base + "/app/graph");
+    await page.waitForSelector("#gph-form");
+    const prompt = await page.textContent("#page-body");
+    check(
+      "图谱页无 seed：引导文案 + 实体页链接",
+      /指定种子记忆 id/.test(prompt) && !!(await page.$('a[href="/app/entities"]')),
+    );
+
+    await page.goto(base + `/app/graph?seed=${S}&hops=2`);
+    await page.waitForSelector("#gph-canvas canvas", { timeout: 15000 });
+    await sleep(300);
+    const st = await cyState(page);
+    check(
+      "图谱页：3 节点 2 边渲染",
+      st && st.nodes.length === 3 && st.edges.length === 2,
+      st ? `${st.nodes.length}n ${st.edges.length}e` : "no cy",
+    );
+    const c = st.nodes.find((n) => n.id === S).p; // 布局中心 = 种子位置
+    const dist = (n) => Math.hypot(n.p.x - c.x, n.p.y - c.y);
+    const seed = st.nodes.find((n) => n.id === S);
+    const hop1 = st.nodes.find((n) => n.id === A);
+    const hop2 = st.nodes.find((n) => n.id === B);
+    check(
+      "布局：节点位置有限（渲染成功）",
+      st.nodes.every((n) => Number.isFinite(n.p.x) && Number.isFinite(n.p.y)),
+      JSON.stringify(st.nodes.map((n) => [n.id.slice(-4), Math.round(n.p.x), Math.round(n.p.y), n.cls])),
+    );
+    check(
+      "布局：跳数成环（种子 < 1 跳 < 2 跳）",
+      seed && hop1 && hop2 && dist(seed) < dist(hop1) && dist(hop1) < dist(hop2),
+      [seed, hop1, hop2].map((n) => n && dist(n).toFixed(1)).join(" < "),
+    );
+    check(
+      "样式类：seed / hop1 / hop2",
+      seed.cls.includes("seed") && hop1.cls.includes("hop1") && hop2.cls.includes("hop2"),
+    );
+    check(
+      "节点框固定 132×40",
+      st.nodes.every((n) => n.w === 132 && n.h === 40),
+      JSON.stringify(st.nodes.map((n) => [n.w, n.h])),
+    );
+    check(
+      "标签按 12 码点截断加省略号（完整标题另存 title 供悬停）",
+      st.nodes.every((n) => [...n.label].length <= 12 && (n.title.length <= 12 || n.label.endsWith("…"))) &&
+        [...seed.title].length > 12 &&
+        seed.title.includes("<b>含标记</b>"),
+      JSON.stringify(st.nodes.map((n) => [n.label, n.title])),
+    );
+    check(
+      "描边按跳数强调：种子 2.0/1.0、1 跳 1.5/0.8、2 跳 1.2/0.55",
+      parseFloat(seed.bw) === 2 &&
+        parseFloat(seed.bo) === 1 &&
+        parseFloat(hop1.bw) === 1.5 &&
+        parseFloat(hop1.bo) === 0.8 &&
+        parseFloat(hop2.bw) === 1.2 &&
+        parseFloat(hop2.bo) === 0.55,
+      JSON.stringify([seed, hop1, hop2].map((n) => [n.bw, n.bo])),
+    );
+    const ew = await page.evaluate(() => {
+      const cy = window.__cys[window.__cys.length - 1];
+      return cy.edges().map((e) => ({ w: e.style("width"), o: e.style("line-opacity") }));
+    });
+    const heavy = ew.filter((e) => parseFloat(e.w) > 3.5 && e.o > 0.8).length;
+    const light = ew.filter((e) => parseFloat(e.w) < 3 && e.o < 0.7).length;
+    check(
+      "边样式：weight → 线宽/不透明度（重边粗且深、轻边细且浅）",
+      ew.length === 2 && heavy === 1 && light === 1,
+      JSON.stringify(ew),
+    );
+    const meta = await page.textContent(".mem-detail");
+    check(
+      "元信息行：种子标题经转义（不出现 <b> 元素）、scope、跳数",
+      !(await page.$(".mem-detail b")) && meta.includes("<b>含标记</b>") && meta.includes("team:demo") && meta.includes("2 跳"),
+    );
+    // 悬停边 → reason 浮层（reason 含 HTML 字符，须以文本呈现）
+    const box = await (await page.$("#gph-canvas")).boundingBox();
+    const e0 = st.edges[0].rp;
+    if (!e0) check("边中点可取（renderedMidpoint）", false, JSON.stringify(st));
+    await page.mouse.move(box.x + e0.x, box.y + e0.y);
+    await sleep(200);
+    const tipVisible = await page.isVisible(".gph-tip");
+    const tipText = tipVisible ? await page.textContent(".gph-tip") : "";
+    check("悬停边 → reason 浮层", tipVisible && /weight/.test(tipText), tipText.slice(0, 50));
+    check("浮层内无注入元素", !(await page.$(".gph-tip i")));
+    await page.screenshot({ path: path.join(shots, "graph-light.png"), fullPage: true });
+    // 点击节点 = 换种子
+    const nA = hop1.rp;
+    const nCy = await page.evaluate(() => window.__cys.length);
+    await page.mouse.click(box.x + nA.x, box.y + nA.y);
+    await page.waitForFunction((n) => window.__cys.length > n, nCy, { timeout: 15000 });
+    check("点击节点 → 以该节点为新种子（URL 同步）", page.url().includes(`seed=${A}`), page.url());
+    const st2 = await cyState(page);
+    const seed2 = st2.nodes.find((n) => n.id === A);
+    check(
+      "换种子后布局重算：A 为 seed 类且其余节点为 hop1（A 的直接邻居）",
+      !!seed2?.cls.includes("seed") &&
+        st2.nodes.filter((n) => n.id !== A).every((n) => n.cls.includes("hop1")),
+      JSON.stringify(st2?.nodes.map((n) => [n.id.slice(-4), n.cls])),
+    );
+    const inst = await page.evaluate(() => window.__cys.map((c) => c.destroyed()));
+    check(
+      "换种子后旧实例已销毁（共 2 个实例，旧者 destroyed=true）",
+      inst.length === 2 && inst[0] === true && inst[1] === false,
+      JSON.stringify(inst),
+    );
+
+    await page.reload();
+    await page.waitForSelector("#gph-canvas canvas", { timeout: 15000 });
+    check("刷新后仍以 A 为种子", (await cyState(page)).nodes.find((n) => n.id === A)?.cls.includes("seed"));
+    // 深色主题
+    await page.evaluate(() => {
+      localStorage.setItem("lt-theme", "dark");
+    });
+    await page.reload();
+    await page.waitForSelector("#gph-canvas canvas", { timeout: 15000 });
+    await sleep(300);
+    await page.screenshot({ path: path.join(shots, "graph-dark.png"), fullPage: true });
+    // 空态 / 缺失种子
+    await page.goto(base + `/app/graph?seed=${X}`);
+    await page.waitForSelector(".lt-empty");
+    check("无关联边 → 空态文案", /暂无关联边/.test(await page.textContent("#page-body")));
+    allow4xx.add("/api/memories/01NOPE");
+    await page.goto(base + "/app/graph?seed=01NOPE");
+    await page.waitForSelector("#lt-alert", { state: "visible" });
+    allow4xx.clear();
+    const alert = await page.textContent("#lt-alert");
+    check(
+      "种子不存在 → 横幅 404 且离开骨架态",
+      /404/.test(alert) && !!(await page.$("#gph-form")) && !(await page.$(".lt-spinmask")),
+    );
+    // 工具栏提交
+    await page.fill('#gph-form input[name="seed"]', S);
+    await page.selectOption('#gph-form select[name="hops"]', "1");
+    await page.click('#gph-form button[type="submit"]');
+    await page.waitForSelector("#gph-canvas canvas", { timeout: 15000 });
+    check("工具栏提交 → 查询生效（1 跳 = 2 节点）", (await cyState(page)).nodes.length === 2);
+    // 竞态：旧请求晚到不得覆盖新种子的结果（扣住 S 的邻域响应，期间改查孤点 X）
+    {
+      let release;
+      const held = new Promise((r) => {
+        release = r;
+      });
+      const pattern = "**/api/graph?*";
+      await page.route(pattern, async (route) => {
+        if (route.request().url().includes(`seed=${S}&`)) await held;
+        await route.continue();
+      });
+      await page.goto(base + `/app/graph?seed=${S}&hops=2`);
+      await page.waitForSelector(".lt-spinmask");
+      await page.fill('#gph-form input[name="seed"]', X);
+      await page.click('#gph-form button[type="submit"]');
+      await page.waitForSelector(".lt-empty", { timeout: 10000 });
+      release();
+      await sleep(800);
+      const after = await page.evaluate(() => ({
+        empty: !!document.querySelector(".lt-empty"),
+        canvas: !!document.querySelector("#gph-canvas"),
+        meta: document.querySelector(".mem-detail .v")?.textContent ?? "",
+      }));
+      check("竞态：旧请求晚到不覆盖新结果（X 的空态保持）", after.empty && !after.canvas, JSON.stringify(after));
+      await page.unroute(pattern);
+    }
+    // 详情页入口
+    await page.goto(base + `/app/memories/detail?id=${S}`);
+    await page.waitForSelector(".actions-row");
+    const glink = await page.$eval(".actions-row", (el) => {
+      const a = el.querySelector('a[href^="/app/graph"]');
+      return a ? a.getAttribute("href") : null;
+    });
+    check("记忆详情页有图谱入口", glink === `/app/graph?seed=${S}`, glink);
+
+    // ---- C. 导出页（超管）----
+    await page.goto(base + "/app/export");
+    await page.waitForSelector("#export-form");
+    const [dl] = await Promise.all([
+      page.waitForEvent("download", { timeout: 20000 }),
+      page.click('#export-form button[type="submit"]'),
+    ]);
+    const name = dl.suggestedFilename();
+    const file = path.join(work, "dl-default.md");
+    await dl.saveAs(file);
+    const md = fs.readFileSync(file, "utf8");
+    check("导出（缺省）：附件名 lingtai-export-*.md", /^lingtai-export-\d{8}-\d{6}\.md$/.test(name), name);
+    check(
+      "导出（缺省）：文档头 + 记忆节 + 4 条记忆、无 transcripts 节",
+      md.includes("# lingtai memory export") &&
+        md.includes("## memories") &&
+        ["链头", "链中", "链尾", "孤点"].every((k) => md.includes(k)) &&
+        !md.includes("## transcripts"),
+    );
+    check(
+      "导出后留在本页且出成功提示",
+      page.url().endsWith("/app/export") && /导出已开始下载/.test(await page.textContent("body")),
+    );
+    await page.fill('#export-form input[name="max_chars"]', "-1");
+    await page.click('#export-form button[type="submit"]');
+    await page.waitForSelector("#lt-alert", { state: "visible" });
+    check("非法 max_chars → 页内横幅、不发请求", /非负整数/.test(await page.textContent("#lt-alert")));
+    await page.screenshot({ path: path.join(shots, "export.png"), fullPage: true });
+    await page.context().close();
+  }
+
+  // ---- D. 普通用户 bob ----
+  {
+    const page = await newPage(browser, "bob");
+    await page.goto(base + `/?token=${bobTok}`);
+    await page.waitForSelector(".lt-sider nav");
+    await page
+      .waitForFunction(() => !document.querySelector('.lt-sider nav a[href="/app/export"]'), null, { timeout: 10000 })
+      .catch(() => {});
+    const hrefs = await page.$$eval(".lt-sider nav a", (as) => as.map((a) => a.getAttribute("href")));
+    check(
+      "普通用户：管理组（含 export）整组被裁",
+      !hrefs.some((h) =>
+        ["/app/acl", "/app/users", "/app/teams", "/app/webhooks", "/app/audit", "/app/export", "/app/system"].includes(h),
+      ),
+      hrefs.join(" "),
+    );
+    check("普通用户：工作台组保留图谱入口", hrefs.includes("/app/graph"));
+    await page.goto(base + "/app/export");
+    await page.waitForSelector("#export-form");
+    allow4xx.add("/api/export");
+    await page.click('#export-form button[type="submit"]');
+    await page.waitForSelector("#lt-alert", { state: "visible" });
+    allow4xx.clear();
+    check(
+      "普通用户直连导出页：提交 → 403 横幅、留在本页",
+      /403/.test(await page.textContent("#lt-alert")) && page.url().endsWith("/app/export"),
+    );
+    await page.context().close();
+  }
+
+  // ---- E. 回归：既有页面无 JS 报错且离开骨架态 ----
+  {
+    const page = await newPage(browser, "regress");
+    await page.goto(base + `/?token=${rootTok}`);
+    await page.waitForSelector(".lt-sider nav");
+    for (const p of [
+      "/app/search",
+      "/app/memories",
+      "/app/entities",
+      "/app/transcripts",
+      "/app/review",
+      "/app/handoffs",
+      "/app/stats",
+      "/app/profile",
+      "/app/audit",
+      "/app/system",
+      "/app/acl",
+      "/app/users",
+      "/app/teams",
+      "/app/webhooks",
+    ]) {
+      await page.goto(base + p);
+      await page
+        .waitForFunction(
+          () => {
+            const b = document.getElementById("page-body");
+            return b && b.children.length > 0 && !b.querySelector(".lt-spinmask");
+          },
+          null,
+          { timeout: 15000 },
+        )
+        .catch(() => {});
+      const ready = await page.evaluate(() => {
+        const b = document.getElementById("page-body");
+        return !!b && b.children.length > 0 && !b.querySelector(".lt-spinmask");
+      });
+      check(`回归 ${p} 渲染完成`, ready);
+    }
+    // 语言切换（en）下图谱页文案
+    await page.context().addCookies([{ name: "lt-lang", value: "en", url: base }]);
+    await page.goto(base + `/app/graph?seed=${S}`);
+    await page.waitForSelector("#gph-canvas canvas", { timeout: 15000 });
+    const enTitle = await page.title();
+    const enBody = await page.textContent("#page-body");
+    check("en：图谱页 title 服务端换译", enTitle === "Memory graph · LingTai", enTitle);
+    check("en：图谱页正文英文", /Graph neighborhood/.test(enBody) && /nodes/.test(enBody));
+    await page.goto(base + "/app/export");
+    await page.waitForSelector("#export-form");
+    check("en：导出页 title 换译", (await page.title()) === "Export · LingTai", await page.title());
+    await page.context().close();
+  }
+};

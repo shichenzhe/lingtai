@@ -624,6 +624,14 @@ pub fn found_redirect(location: &str) -> Response {
     resp
 }
 
+/// 303 重定向（[`found_redirect`] 同形，仅状态码不同——「换一张页面」
+/// 语义：请求方法与体不带到目标）。
+pub fn see_other(location: &str) -> Response {
+    let mut resp = found_redirect(location);
+    *resp.status_mut() = StatusCode::SEE_OTHER;
+    resp
+}
+
 /// `?token=` 有效命中：Set-Cookie（HttpOnly/SameSite=Lax/Path=/，
 /// cookie_secure 开时尾追 Secure）+ 302 回原路径（token 剥离；
 /// `/login` 命中则回首页——已登录不再停提示页）。

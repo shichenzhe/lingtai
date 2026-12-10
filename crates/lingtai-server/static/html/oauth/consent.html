@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh" data-bs-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>授权 · 灵台</title>
+<link rel="stylesheet" href="/static/css/app.css">
+<script>
+  document.documentElement.dataset.bsTheme =
+    matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+</script>
+</head>
+<body>
+<noscript>
+  <p class="oac-noscript">需要启用 JavaScript 才能显示授权确认，启用后请刷新本页。
+    JavaScript is required to show the authorization prompt. Enable it and reload this page.</p>
+</noscript>
+<script type="module" src="/static/js/oauth-consent.js"></script>
+</body>
+</html>

@@ -186,10 +186,10 @@ async fn multi_token_each_identity_passes_three_channels() {
         StatusCode::UNAUTHORIZED
     );
 
-    // /login 提示页公开（多用户模式同样零数据公开）
+    // /login 公开（多用户模式同样零数据公开）：303 分流到静态登录页
     assert_eq!(
         req(&app, "GET", "/login", &[], "").await.status(),
-        StatusCode::OK
+        StatusCode::SEE_OTHER
     );
 }
 

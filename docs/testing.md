@@ -505,6 +505,7 @@ Milestone acceptance locks end-to-end behavior; the contract clauses themselves 
 - **`scripts/accept-m3.sh`** — dual-backend storage abstraction serve end-to-end; hooks `LINGTAI_ACCEPT_PG_DSN` pointing at 15436; stage B includes a disaster-recovery smoke; stage C also diffs the transcript channel set-level (same segment sequence → `transcript_hits` session-id sets equal across backends, no cross-backend ordering compared — the set-level doctrine). The PG serve surface is the one gap cargo e2e cannot cover: cargo's serve e2e are all sqlite, and `dual_tests` only reaches the store layer.
 - **`scripts/test-all.sh`** — the full four stages (§3).
 - **`scripts/devlog-bootstrap.sh`** — the bootstrap chain.
+- **`scripts/ui-verify.sh`** — Web UI browser-level behavior verification (optional toolchain, outside `test-all`; §4.3).
 
 ### 4.2 Archived surface
 
@@ -521,6 +522,23 @@ Cargo coverage that had backed the archived surface:
 **Known gap**: the full-chain orchestration view (true serve + scheduler + stub LLM bash end-to-end, e.g. /review observation e2e, the admin UI) has left the daily verification surface — the archived scripts are deleted under the unfreeze ruling; re-run archaeology lives in git history.
 
 The distribution-face verification (CI 5-target builds + serve smoke, the local `install.sh` mock test method) lives in the "Distribution & installation" section of [deployment.md](deployment.md).
+
+### 4.3 Web UI browser-level verification (`scripts/ui-verify.sh`)
+
+`test-all` executes no JavaScript: the cargo guards over `static/` are source-marker assertions (routes, markers, dictionary key sets). `scripts/ui-verify.sh` closes that gap with a real browser against a real `serve` process. It is **not** part of `test-all` — the toolchain is optional, and when it is missing the script prints install guidance and exits with code 3 (skipped, not failed).
+
+```bash
+scripts/ui-verify.sh                     # both delivery forms × both suites
+scripts/ui-verify.sh --form dev          # source-tree form only
+scripts/ui-verify.sh --suite oauth       # one suite
+scripts/ui-verify.sh --build --keep      # rebuild first; keep the work dir (screenshots)
+```
+
+- **Two delivery forms, both by default**: *dev* — the binary reads `static/` from the source tree; *shipped stand-in* — the same binary under `sandbox-exec` with the source-tree `static/` made unreadable, so every page and asset has to come from the copy embedded at build time. The script first proves the sandbox is effective (otherwise the "shipped" run would silently degrade into the dev one). The stand-in needs macOS; elsewhere only the dev form runs. After editing `static/`, pass `--build` — the stand-in verifies the embedded copy, and a stale binary fails the byte comparison with a hint.
+- **Pages suite** (`scripts/ui-verify/suite-pages.cjs`): login notice mode (zh/en), retired routes 404, every static asset and shell byte-identical to the source tree, sider entries and role trimming, the memory-graph page (hop rings, label truncation, emphasis by hop, edge tooltip, re-seed, stale-response race, empty and 404 states), the export page (attachment, 403 banner, page-owned validation), a render sweep of the existing pages.
+- **OAuth suite** (`scripts/ui-verify/suite-oauth.cjs`): the consent flow end to end — 303 from `/oauth/authorize`, the consent-info endpoint's rejection surface, a client name carrying an injection payload rendered as text only, allow → callback `code` → token exchange, deny → `access_denied`, a normal user without the admin warning, invalid or missing parameters (error, no form), English, the no-JS hint, both bootstrap recipes.
+- **When to run**: after touching anything under `static/`, the `/app`, `/static`, `/login` routes in `ui.rs` / `auth.rs`, or the OAuth authorize flow. Exit codes: 0 all passed / 1 failing checks / 2 script error / 3 prerequisites missing.
+- **Prerequisites** — machine-level, not repo dependencies (the workbench stays build-chain-free; there is no `package.json`): Node ≥ 18, `sqlite3` (the pages suite inserts graph edges directly), `playwright-core` with Chromium — `npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`; point `PLAYWRIGHT_NODE_PATH` at another install location, or `LINGTAI_UI_CHROMIUM` at a browser executable. Ports are allocated dynamically; every run uses a fresh temp data directory (removed on success, kept and printed on failure).
 
 ## 5. Test container matrix and environment pitfalls
 

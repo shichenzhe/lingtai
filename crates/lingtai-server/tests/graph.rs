@@ -1,20 +1,18 @@
-//! M23（spec §12.19）T3 集成测试：`GET /api/graph` 邻域查询面 + `GET /graph`
-//! SVG 邻域页（TDD Step 1，先于实现；oneshot 驱动真实 router）。
+//! `GET /api/graph` 邻域查询面集成测试（oneshot 驱动真实 router）。
 //!
-//! 计划七项：①正常邻域（含缺省 hops=1 与 hops=2）②hops 越界/非数字
-//! 400（非数字 = T4 携带补测，axum 提取器拒绝）③seed
-//! 悬空 404（R-M23-9：handler 查表判定，与图后端解耦）④ACL——scope 级
-//! denied 403 + 行级 fail-closed（**绕过写入校验直插跨 scope 边**构造
-//! 「漂移数据」：不可见节点与其边逐边断言不外泄；UI 面另有种子本体的
-//! reader 门——本页渲染种子标题，越权 403）⑤scope 过滤参数⑥SVG 页
-//! （两环布局节点数、边深浅/线宽映射 weight、href 形态、**SVG escape**
-//! ——title 含 `<script>` 的记忆不外泄原文）⑦缺省 relational 配置全功能。
+//! 六项：①正常邻域（含缺省 hops=1 与 hops=2）②hops 越界/非数字 400
+//! （非数字 = axum 提取器拒绝）③seed 悬空 404（handler 查表判定，与图
+//! 后端解耦）④ACL——scope 级 denied 403 + 行级 fail-closed（**绕过写入
+//! 校验直插跨 scope 边**构造「漂移数据」：不可见节点与其边逐边断言不
+//! 外泄；`/app/graph` 页的种子本体可见性门由 `GET /api/memories/{id}`
+//! 承担——越权 403）⑤scope 过滤参数 ⑥缺省 relational 配置下换种子
+//! 回游。
 //!
 //! 全文件跑在**缺省 relational 配置**（`Lingtai::open` SQLite + 门面缺省
-//! 挂 RelationalGraph）：测试项⑦的等价口径——R-M23-7 三环境
-//! （sqlite / PG+relational / PG+age）中 serve 侧形态即此；PG/AGE 两路
-//! 的后端等价由 core T2 双容器用例锁定，handler 经
-//! [`lingtai_memory::Lingtai::graph_neighborhood`] 门面与图后端解耦。
+//! 挂 RelationalGraph）：测试项⑥的等价口径——三环境（sqlite / PG+relational
+//! / PG+age）中 serve 侧形态即此；PG/AGE 两路的后端等价由 core 的双容器
+//! 用例锁定，handler 经 [`lingtai_memory::Lingtai::graph_neighborhood`]
+//! 门面与图后端解耦。
 
 mod common;
 
@@ -266,9 +264,6 @@ async fn graph_api_hops_out_of_range_rejected() {
         let resp = get(&app, &format!("/api/graph?seed={s}&hops={bad}")).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "hops={bad} 应 400");
     }
-    // UI 面同款（/graph 页 hops 非数字 → 400 HTML 页路径之前的提取器拒绝）
-    let resp = get(&app, &format!("/graph?seed={s}&hops=abc")).await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     // 缺 seed 参数：axum 提取器 400（seed 为必填）
     let resp = get(&app, "/api/graph").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -363,11 +358,14 @@ async fn graph_api_acl_denied_and_row_level_fail_closed() {
         assert!(src != p && dst != p, "不可见节点的边不外泄：{src}–{dst}");
     }
 
-    // UI 种子门（本页渲染种子本体——bob 对 P 的 scope 无 reader → 403 页）
-    let resp = get_bearer(&app, &format!("/graph?seed={p}"), &bob).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let page = body_string(resp).await;
-    assert!(page.contains("403"), "UI 403 页：{page}");
+    // 种子本体门（/app/graph 页先取种子元数据再查邻域——bob 对 P 的
+    // scope 无 reader，元数据端点 403，标题不外泄）
+    let resp = get_bearer(&app, &format!("/api/memories/{p}"), &bob).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "不可见种子：元数据 403"
+    );
 
     // 超管旁路：同查询全通（P 经显式 scope 可见）
     let resp = get_bearer(
@@ -430,118 +428,18 @@ async fn graph_api_scope_filter_parameter() {
     );
 }
 
-// ---- ⑥SVG 邻域页：两环布局 / weight 映射 / href / escape ----
+// ---- ⑥缺省 relational 配置：换种子回游 ----
 
+/// 缺省配置（无 graph_backend 键 = relational）下建图后 API 可用；以邻居
+/// 为新种子再查即得下一跳邻域（`/app/graph` 页的点击展开走这条路径）。
 #[tokio::test]
-async fn graph_svg_page_rings_weight_href_and_escape() {
+async fn graph_default_config_api_roundtrip() {
     let dir = DataDir::new();
     let state = graph_state(dir.path());
     let lt = Arc::clone(&state.lt);
     let app = build_router(state);
 
-    // 恶意标题：SVG 注入面（<script> 与引号）
-    let evil = "种子<script>alert(\"x\")</script>";
-    let s = add_mem(&lt, "personal:default", evil, MemoryStatus::Active).await;
-    let a = add_mem(&lt, "personal:default", "甲邻居", MemoryStatus::Active).await;
-    let b = add_mem(
-        &lt,
-        "personal:default",
-        "乙邻居超长标题需要截断处理才行",
-        MemoryStatus::Active,
-    )
-    .await;
-    let d = add_mem(&lt, "personal:default", "二跳点", MemoryStatus::Active).await;
-    set_edges(
-        &lt,
-        &s,
-        &[(&a, 1.0, "rule:knn"), (&b, 0.25, "dream:link <b>&'注入'")],
-    )
-    .await;
-    set_edges(
-        &lt,
-        &a,
-        &[
-            (&s, 1.0, "rule:knn"),
-            (&b, 0.6, "dream:merge"),
-            (&d, 0.5, "rule:knn"),
-        ],
-    )
-    .await;
-
-    let resp = get(&app, &format!("/graph?seed={s}&hops=2")).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        resp.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .starts_with("text/html")
-    );
-    let page = body_string(resp).await;
-
-    // SVG 骨架与两环节点数：hop0=种子 1、hop1=2、hop2=1
-    assert!(page.contains("<svg"), "页面内嵌 SVG：{page}");
-    assert_eq!(page.matches("data-hop=\"0\"").count(), 1, "种子唯一");
-    assert_eq!(page.matches("data-hop=\"1\"").count(), 2, "1 跳内环 2 节点");
-    assert_eq!(page.matches("data-hop=\"2\"").count(), 1, "2 跳外环 1 节点");
-    // 种子居中（布局原点）
-    assert!(page.contains("data-hop=\"0\" transform=\"translate(0.0,0.0)\""));
-    // 4 节点 4 边
-    assert_eq!(page.matches("class=\"node\"").count(), 4);
-    assert_eq!(page.matches("<line ").count(), 4);
-
-    // M97 fix I-1 回归锚：meta 种子链接保留 /memories/ 前缀（zh 字节级
-    // 零漂移——键化时前缀曾随字面量迁移丢失成相对 href）
-    assert!(
-        page.contains(&format!("href=\"/memories/{s}\"")),
-        "种子 meta 链接带 /memories/ 前缀：{page}"
-    );
-
-    // 边深浅/线宽映射 weight（纯函数确定性形态）：w=1.0 → 4.00/0.90；
-    // w=0.25 → 1.75/0.41（重边更粗更深）
-    assert!(page.contains("stroke-width=\"4.00\""));
-    assert!(page.contains("stroke-opacity=\"0.90\""));
-    assert!(page.contains("stroke-width=\"1.75\""));
-    assert!(page.contains("stroke-opacity=\"0.41\""));
-
-    // href 形态：点击=该节点为新种子（& 经属性转义为 &amp;）
-    for id in [&a, &b, &d] {
-        assert!(
-            page.contains(&format!("href=\"/graph?seed={id}&amp;hops=2\"")),
-            "节点 {id} 的 href 为新种子链接"
-        );
-    }
-    assert!(page.contains(&format!("href=\"/graph?seed={s}&amp;hops=2\"")));
-
-    // SVG escape：恶意标题不外泄原文（& < > " ' 全转义）；页面零 JS
-    assert!(!page.contains("<script"), "零 JS 且无注入原文");
-    assert!(page.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"));
-    // reason 悬停 <title> 同样转义
-    assert!(page.contains("dream:link &lt;b&gt;&amp;&#39;注入&#39;"));
-
-    // 截断：超长标题的可见 label 按字符截断 + 省略号（GRAPH_TITLE_MAX=12）；
-    // 完整标题只进 <title> 悬停提示（后随 scope 元数据，不作元素文本）
-    assert!(
-        page.contains("乙邻居超长标题需要截断处…"),
-        "长标题截断：{page}"
-    );
-    assert!(
-        !page.contains(">乙邻居超长标题需要截断处理才行<"),
-        "完整标题不作可见元素文本（只在 <title> 提示里）"
-    );
-    assert!(page.contains("乙邻居超长标题需要截断处理才行 · personal:default"));
-}
-
-// ---- ⑦缺省 relational 配置：API→UI 全功能（点击式回游）----
-
-#[tokio::test]
-async fn graph_default_config_api_ui_roundtrip() {
-    let dir = DataDir::new();
-    let state = graph_state(dir.path());
-    let lt = Arc::clone(&state.lt);
-    let app = build_router(state);
-
-    // 缺省配置（无 graph_backend 键 = relational）下建图：S–A–B 链
+    // S–A–B 链
     let s = add_mem(&lt, "personal:default", "链头", MemoryStatus::Active).await;
     let a = add_mem(&lt, "personal:default", "链中", MemoryStatus::Active).await;
     let b = add_mem(&lt, "personal:default", "链尾", MemoryStatus::Active).await;
@@ -554,17 +452,13 @@ async fn graph_default_config_api_ui_roundtrip() {
     let v = json_body(resp).await;
     assert_eq!(nodes_by_id(&v).len(), 2);
 
-    // 模拟点击 href：以邻居 A 为新种子打开 SVG 页——A 居中（hop0）
-    let resp = get(&app, &format!("/graph?seed={a}&hops=2")).await;
+    // 换种子：以邻居 A 为新种子查 2 跳——S/B 都在邻域内
+    let resp = get(&app, &format!("/api/graph?seed={a}&hops=2")).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let page = body_string(resp).await;
-    assert!(page.contains("data-hop=\"0\""), "A 为种子居中");
-    assert!(page.contains("data-hop=\"1\""), "S/B 内环");
-    assert!(page.contains("链中"));
-
-    // 缺 seed 的引导页（200 + 零 JS GET 表单）
-    let resp = get(&app, "/graph").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let page = body_string(resp).await;
-    assert!(page.contains("name=\"seed\""), "引导页给 seed 输入表单");
+    let v = json_body(resp).await;
+    let nodes = nodes_by_id(&v);
+    assert!(
+        nodes.contains_key(&s) && nodes.contains_key(&b),
+        "以 A 为种子：{v}"
+    );
 }

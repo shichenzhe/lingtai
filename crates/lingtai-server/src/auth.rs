@@ -1,4 +1,4 @@
-//! `/login` 提示页与表单壳（传输面驻留件）。身份域逻辑核心（AuthContext
+//! `/login` 分流与表单壳（传输面驻留件）。身份域逻辑核心（AuthContext
 //! / AuthIdentities / 凭证原语 / role_for / ScopeGuard / 管理面权限门）
 //! 已迁 lingtai-identity，本模块驻留：
 //!
@@ -7,9 +7,9 @@
 //!   [`AuthIdentities::identity_core`] 取 identity 内芯）与
 //!   [`ScopeGuard`]（`for_identity` 保持 `&Lingtai`——api/ui 消费面
 //!   零改）；store 访问在壳内经 lingtai-store 窄视图派生。
-//! - **login UI 面**：GET `/login` 提示页/表单分流、POST `/login`
-//!   表单壳（管道在 [`crate::login::login_core`]）、`?token=` 换发流与
-//!   登录 cookie 下发、302 组装。
+//! - **login UI 面**：GET `/login` 分流到静态登录页（表单态 / token 提示
+//!   态）、POST `/login` 表单壳（管道在 [`crate::login::login_core`]）、
+//!   `?token=` 换发流与登录 cookie 下发、302 组装。
 //! - **re-export**：lingtai-identity 的鉴权中间件（`auth_mw`，lib 装配
 //!   面挂载）与三通道提取/302 组装原语（限流中间件、oauth 跳转的既有
 //!   `crate::auth::` 路径零改）。
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use lingtai_memory::Lingtai;
 use serde::Deserialize;
 
@@ -138,77 +138,30 @@ impl ScopeGuard {
     }
 }
 
-/// `/login` 提示页正文（静态无数据：鉴权开启、?token= 用法、程序化通道；
-/// token 正确来源 = bootstrap 超管的 `[server] auth_token` 或管理员经
-/// `/api/users` 分发的用户 token，页面不回显任何配置）。正文保持 zh
-/// （提示内容键化范围外），title 经 `shell.title.login` 键化（en 渲染
-/// 见 [`login_page`]）。
-const LOGIN_BODY: &str = "\
-<h1>登录 · 灵台</h1>\n\
-<p>本服务已开启 Token 鉴权。token 由管理员分配（部署配置 <code>[server]</code> 段 \
-<code>auth_token</code> 的 bootstrap 超管，或管理员经用户管理接口创建账号时\
-一次性分发的个人 token），请向管理员获取。</p>\n\
-<h2>浏览器（Web UI）</h2>\n\
-<p>在任意页面地址后追加 <code>?token=&lt;token&gt;</code> 访问（如 \
-<code>/?token=&lt;token&gt;</code>）：验证通过即换取登录 cookie（HttpOnly）\
-并自动跳回原页面，本会话内无需再带。</p>\n\
-<h2>程序化访问（REST / MCP）</h2>\n\
-<p>请求头携带以下任一：</p>\n\
-<ul>\n\
-<li><code>Authorization: Bearer &lt;token&gt;</code></li>\n\
-<li><code>X-Lingtai-Token: &lt;token&gt;</code></li>\n\
-</ul>\n";
-
-/// `GET /login`（公开——中间件对 GET /login 放行）：未配置 LDAP →
-/// 静态 [`LOGIN_BODY`] 提示页（zh **逐字节零漂移**——golden 快照在
-/// tests/ldap_login.rs 钉死；title 经 `shell.title.login` 键化 + 壳导航
-/// 组随 [`crate::ui::page_named`] 既有键换译——zh 取值与原常量逐字
-/// 相等，golden 不动）；已配置 → 登录表单（303 静态页 `/app/login`，
-/// POST 回 `/login`，见 [`login_submit`]）。
-///
-/// GET 查询可选 `next`：过 [`sanitize_next`] 白名单 → 表单加 hidden
-/// 域回传（登录成功后回跳——OAuth authorize 的 302 回跳链）；无 next /
-/// 白名单拒 / 静态提示页形态 → 表单零 next 域（现状逐字节不变）。
-/// 查询串解析失败按无 next 处理（畸形 query 不改变既有 200 行为——
-/// 零漂移）。
+/// `GET /login`（公开——中间件对 GET /login 放行）：303 分流到静态登录页
+/// `/app/login`——已配 LDAP 走表单态（`next` 过 [`sanitize_next`] 白名单
+/// 透传，管道见 [`login_submit`]），未配走 token 提示态（无表单，不带 next）。
 pub(crate) async fn login_page(
     State(st): State<Arc<crate::AppState>>,
-    headers: HeaderMap,
     query: Result<axum::extract::Query<LoginPageQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let raw_next = match query {
+    let next = match query {
         Ok(axum::extract::Query(q)) => q.next,
         Err(_) => None,
     };
-    let next = raw_next.as_deref().and_then(sanitize_next);
-    // 静态前端形态：已配置 LDAP → 303 静态登录页 /app/login（表单 POST
-    // 回 /login 原管道；next 白名单值透传，静态页 hidden 域回传）。
-    // 未配置 → LOGIN_BODY 提示页逐字节零漂移（golden 契约不动——程序
-    // 化访问指引形态与登录表单是两个世界）。
     if st.ldap_verifier.is_some() {
         let mut loc = "/app/login".to_string();
-        if let Some(n) = next {
+        if let Some(n) = next.as_deref().and_then(sanitize_next) {
             loc.push_str("?next=");
             loc.push_str(&urlencode(n));
         }
         return Redirect::to(&loc).into_response();
     }
-    // 语言取请求头（cookie/Accept-Language），title 键化 + 壳导航组换译；
-    // zh 路径与旧 `page(LOGIN_TITLE, LOGIN_BODY)` 输出逐字节等值（zh
-    // 字典值即原文）。
-    let lang = crate::i18n::header_lang(&headers);
-    Html(crate::ui::page_named(
-        lang,
-        &crate::i18n::ui_t(lang, "shell.title.login"),
-        "",
-        LOGIN_BODY,
-        false,
-    ))
-    .into_response()
+    Redirect::to("/app/login?notice=token").into_response()
 }
 
-/// Location 查询值百分号编码（ui.rs `urlencode` 同形：非保留字符直通、
-/// 其余 `%XX` 大写——auth.rs 自持副本避免跨模块 pub 化）。
+/// Location 查询值百分号编码（非保留字符直通、其余 `%XX` 大写——auth.rs
+/// 自持小函数，不跨模块 pub 化）。
 fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

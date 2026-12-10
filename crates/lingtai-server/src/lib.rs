@@ -236,7 +236,8 @@ pub fn build_router_with_identities(
     // 零路由零漂移；路由路径字面量与 auth_mw 放行表同源
     //（PUBLIC_PATHS 单一权威，经 `auth::public_path` 取径——挂载与
     // 放行两处不会漂移；路由不在场时判定落空无害，404 由 router
-    // 自然出）。端点组内芯在 lingtai-identity::oauth（handler 状态面
+    // 自然出；例外一处——同意页展示信息 `/api/oauth/consent` 须登录，
+    // 字面量直挂不进放行表）。端点组内芯在 lingtai-identity::oauth（handler 状态面
     // = 其 OAuthCtx——store 窄视图 + 运行态同实例共享），子路由自持
     // 状态经 `with_state` 装填（泛型返回并入主 router，状态面不依赖
     // AppState）。
@@ -262,6 +263,12 @@ pub fn build_router_with_identities(
             .route(
                 auth::public_path("/oauth/authorize"),
                 axum::routing::get(oauth::authorize_get).post(oauth::authorize_post),
+            )
+            // 同意页展示信息：须登录——不进 PUBLIC_PATHS，`/api` 前缀的匿名
+            // 401 由鉴权中间件出；仅随 oauth 端点组挂载（缺席即 404）
+            .route(
+                "/api/oauth/consent",
+                axum::routing::get(oauth::consent_info),
             );
         match rate_limiter.clone() {
             Some(rl) => routes

@@ -1,8 +1,10 @@
 //! 内置轻量 OAuth AS（`[auth.oauth]` 配置段）：授权码 + PKCE S256
 //! 强制 + JWT HS256 签发（refresh_token 旋转）与端点组——well-known×2
 //! （AS/RS 元数据发现）、`/oauth/register`（public client 动态注册，kv
-//! 持久）、`/oauth/authorize`（GET 同意页 / POST 发码——校验序 + 登录
-//! 态自判）、`/oauth/token`（授权码 + PKCE 换 JWT / refresh 旋转）。
+//! 持久）、`/oauth/authorize`（GET 校验后登录态转静态同意页 / POST 发码
+//! ——校验序 + 登录态自判）、`/oauth/token`（授权码 + PKCE 换 JWT /
+//! refresh 旋转）与同意页展示信息端点（须登录，组合根挂 `/api` 下）。
+//! 本 crate 只出 JSON 与重定向，不渲染 HTML。
 //! `[auth.oauth]` 缺席 = 端点组整体不挂载（缺席零漂移——serve 装配面
 //! 按在场性并入路由）。
 //!
@@ -25,7 +27,7 @@ use axum::Json;
 use axum::extract::rejection::{FormRejection, JsonRejection, QueryRejection};
 use axum::extract::{Form, OriginalUri, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use lingtai_store::Store;
 use serde::Deserialize;
 
@@ -513,94 +515,49 @@ fn client_display(client_name: Option<&str>, client_id: &str) -> String {
         .unwrap_or_else(|| client_id.chars().take(8).collect())
 }
 
-/// HTML 转义：`& < > " '` 五字符，其余原样（serve::ui::html_escape 同
-/// 形——auth.rs urlencode 自持副本同款先例：小纯函数不跨模块 pub 化）。
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// 同意页壳（zh 固定形态）：站点导航骨架 + 转义标题 + 正文段。输出与
-/// serve::ui::page_named 的 zh 路径逐字节同形（nav 六值 = locales/ui.yml
-/// `nav.*` zh 字面——本 crate 不依赖 serve/i18n，改壳须双侧同步）。
-fn page(title: &str, body: &str) -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>{}</title>\n<link rel=\"stylesheet\" href=\"/static/app.css\">\n</head>\n<body>\n\
-<header class=\"site-header\"><nav class=\"top\"><a class=\"brand\" href=\"/app/search\">灵台</a>\
-<a href=\"/app/search\">搜索</a><a href=\"/app/memories\">记忆</a><a href=\"/app/transcripts\">会话</a><a href=\"/app/review\">审核队列</a><a href=\"/app/handoffs\">交接单</a><a href=\"/app/stats\">统计</a></nav></header>\n\
-<main>\n{}\n</main>\n</body>\n</html>\n",
-        html_escape(title),
-        body
-    )
-}
-
-/// 同意页正文（零 JS，沿 login_form_body 模板风格）：client 名 + 请求
-/// 资源 + 授权范围说明 + 超管警示横幅（ctx.is_super 时）+ 表单 POST 回
-/// `/oauth/authorize`（hidden 域回传全部校验过的参数 + decision 两枚
-/// submit 按钮）。
-fn consent_body(client_name: Option<&str>, p: &AuthorizeRequest, is_super: bool) -> String {
-    let banner = if is_super {
-        "<p class=\"error\">注意：你的账号是管理员——同意将授予该应用管理员级权限</p>\n"
-    } else {
-        ""
-    };
-    let name = client_display(client_name, &p.client_id);
-    let resource = p
-        .resource
-        .as_deref()
-        .filter(|r| !r.is_empty())
-        .unwrap_or("灵台记忆服务");
-    // 隐藏域回传全部校验过的参数（防 GET 校验后表单缺参）
-    let mut hidden = String::new();
-    for (k, v) in [
-        ("client_id", Some(p.client_id.as_str())),
-        ("redirect_uri", Some(p.redirect_uri.as_str())),
-        ("response_type", Some(p.response_type.as_str())),
-        ("code_challenge", p.code_challenge.as_deref()),
-        ("code_challenge_method", p.code_challenge_method.as_deref()),
-        ("state", p.state.as_deref()),
-        ("resource", p.resource.as_deref()),
-    ] {
-        if let Some(v) = v {
-            hidden.push_str(&format!(
-                "<input type=\"hidden\" name=\"{k}\" value=\"{}\">\n",
-                html_escape(v)
-            ));
-        }
-    }
-    format!(
-        "{banner}\
-         <h1>授权 · 灵台</h1>\n\
-         <p>应用 <b>{}</b> 请求访问 <b>{}</b>。</p>\n\
-         <p>授权范围：读写该账号可访问的记忆（检索、写入、编辑与来源回溯）。</p>\n\
-         <form class=\"edit\" method=\"post\" action=\"/oauth/authorize\">\n\
-         {hidden}\
-         <button type=\"submit\" name=\"decision\" value=\"approve\">同意</button>\n\
-         <button type=\"submit\" name=\"decision\" value=\"deny\">拒绝</button>\n\
-         </form>\n",
-        html_escape(&name),
-        html_escape(resource),
-    )
-}
-
 /// `GET /oauth/authorize`：校验序 → 判登录态——匿名 302
-/// `/login?next=<authorize 完整 URL>`（复用既有登录面——三通道全通）；
-/// 已登录 200 同意页。
+/// `/login?next=<authorize 完整 URL>`；已登录 303 静态同意页
+/// `/app/oauth/consent`（查询串原样透传，页面据此取展示信息并回传）。
 pub async fn authorize_get(
     State(st): State<OAuthCtx>,
     uri: OriginalUri,
+    headers: HeaderMap,
+    query: Result<Query<AuthorizeRequest>, QueryRejection>,
+) -> Response {
+    let Some(oa) = st.oauth.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(Query(p)) = query else {
+        return oauth_error(StatusCode::BAD_REQUEST, "authorize 查询参数解析失败");
+    };
+    if let Err(resp) = validate_authorize(&st.store, &p).await {
+        return resp;
+    }
+    if resolve_login(&oa, &headers).await.is_none() {
+        // 完整 URL 取原始 URI（查询串原样——next 回跳后 authorize
+        // 重放同参数）
+        let target = match uri.query() {
+            Some(q) => format!("/oauth/authorize?{q}"),
+            None => "/oauth/authorize".to_string(),
+        };
+        return crate::middleware::found_redirect(&format!(
+            "/login?{}",
+            form_pair("next", &target)
+        ));
+    }
+    // 已登录：转静态同意页，查询串原样透传
+    let target = match uri.query() {
+        Some(q) => format!("/app/oauth/consent?{q}"),
+        None => "/app/oauth/consent".to_string(),
+    };
+    crate::middleware::see_other(&target)
+}
+
+/// 同意页展示信息（`GET /api/oauth/consent`，须登录）：重跑 authorize
+/// 校验序，回 client 展示名 / resource（未带为 null）/ 授权者超管位。
+/// 登录态与 authorize 同判（[`resolve_login`]）——警示级别即发码级别。
+pub async fn consent_info(
+    State(st): State<OAuthCtx>,
     headers: HeaderMap,
     query: Result<Query<AuthorizeRequest>, QueryRejection>,
 ) -> Response {
@@ -614,22 +571,15 @@ pub async fn authorize_get(
         Ok(name) => name,
         Err(resp) => return resp,
     };
-    match resolve_login(&oa, &headers).await {
-        None => {
-            // 完整 URL 取原始 URI（查询串原样——next 回跳后 authorize
-            // 重放同参数）
-            let target = match uri.query() {
-                Some(q) => format!("/oauth/authorize?{q}"),
-                None => "/oauth/authorize".to_string(),
-            };
-            crate::middleware::found_redirect(&format!("/login?{}", form_pair("next", &target)))
-        }
-        Some(ctx) => Html(page(
-            "授权 · 灵台",
-            &consent_body(client_name.as_deref(), &p, ctx.is_super),
-        ))
-        .into_response(),
-    }
+    let Some(ctx) = resolve_login(&oa, &headers).await else {
+        return oauth_error(StatusCode::UNAUTHORIZED, "未登录或登录态已失效");
+    };
+    Json(serde_json::json!({
+        "client_name": client_display(client_name.as_deref(), &p.client_id),
+        "resource": p.resource.as_deref().filter(|r| !r.is_empty()),
+        "is_super": ctx.is_super,
+    }))
+    .into_response()
 }
 
 /// 授权重定向组装：`{redirect_uri}?{pairs…}&state=`（已含 query 的
