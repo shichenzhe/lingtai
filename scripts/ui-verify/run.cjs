@@ -1,0 +1,448 @@
+#!/usr/bin/env node
+// Web UI 浏览器级行为验证：对真实 serve 进程跑无头 Chromium。入口是
+// scripts/ui-verify.sh（负责定位 playwright-core），用法与前置见
+// docs/testing.md §4.3。
+//
+// 两种交付形态各跑一遍——源码树形态（static/ 走磁盘）与发布形态替身
+// （沙箱屏蔽源码树 static/，只靠二进制内嵌副本）：只验前者会漏掉发布
+// 形态的回归。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn, spawnSync, execFileSync } = require("node:child_process");
+
+const EXIT_OK = 0;
+const EXIT_FAIL = 1;
+const EXIT_ERROR = 2;
+const EXIT_SKIP = 3;
+/** 夹具用的 bootstrap 超管 token——任意十六进制串，不是真实凭据。 */
+const BOOT = "0123456789abcdef0123456789abcdef";
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const FORM_LABEL = { dev: "源码树形态", shipped: "发布形态替身" };
+const SUITE_LABEL = { pages: "页面套件", oauth: "OAuth 授权流套件" };
+
+const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|all]
+                       [--bin <二进制>] [--build] [--keep]
+  --form    跑哪种交付形态（缺省 macOS 上 both，其余平台 dev——替身依赖 sandbox-exec）
+  --suite   pages / oauth / all（缺省 all）
+  --bin     lingtai 二进制（缺省 <仓库>/target/debug/lingtai）
+  --build   先跑 cargo build -p lingtai-cli（改过 Rust 或 static/ 后用：
+            发布形态替身验证的是二进制里的内嵌副本）
+  --keep    成功时也保留工作目录（截图与数据；失败时一律保留并打印路径）`;
+
+function usageExit(msg) {
+  console.error(`${msg}\n\n${USAGE}`);
+  process.exit(EXIT_ERROR);
+}
+
+function parseArgs(argv) {
+  const opt = {
+    form: process.platform === "darwin" ? "both" : "dev",
+    suite: "all",
+    bin: null,
+    build: false,
+    keep: false,
+    root: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => {
+      if (i + 1 >= argv.length) usageExit(`${a} 缺参数值`);
+      return argv[++i];
+    };
+    if (a === "--form") opt.form = val();
+    else if (a === "--suite") opt.suite = val();
+    else if (a === "--bin") opt.bin = val();
+    else if (a === "--build") opt.build = true;
+    else if (a === "--keep") opt.keep = true;
+    else if (a === "--root") opt.root = val(); // 供 ui-verify.sh 传入
+    else usageExit(`未知参数 ${a}`);
+  }
+  if (!["dev", "shipped", "both"].includes(opt.form)) usageExit(`--form 取值非法：${opt.form}`);
+  if (!["pages", "oauth", "all"].includes(opt.suite)) usageExit(`--suite 取值非法：${opt.suite}`);
+  return opt;
+}
+
+/** 前置缺失：打印安装指引后以「跳过」退出（与 test-all 的 skip-warn 同精神）。 */
+function skip(msg) {
+  console.log(`\n== 前置缺失，跳过（退出码 ${EXIT_SKIP}）==\n${msg}`);
+  process.exit(EXIT_SKIP);
+}
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function walk(dir, rel = "") {
+  const out = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const r = rel ? `${rel}/${ent.name}` : ent.name;
+    if (ent.isDirectory()) out.push(...walk(path.join(dir, ent.name), r));
+    else out.push(r);
+  }
+  return out.sort();
+}
+
+/** 一个 serve 进程：临时数据目录 + 指定端口；oauth=true 时开 `[auth.oauth]`。 */
+class Serve {
+  constructor({ bin, work, port, sandbox, oauth }) {
+    Object.assign(this, { bin, work, port, sandbox, oauth });
+    this.base = `http://127.0.0.1:${port}`;
+    this.dataDir = path.join(work, "data");
+    this.proc = null;
+  }
+
+  async start() {
+    if (this.proc) return;
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    const toml = path.join(this.work, "probe.toml");
+    fs.writeFileSync(
+      toml,
+      [
+        `data_dir = "${this.dataDir}"`,
+        "[server]",
+        `bind = "127.0.0.1:${this.port}"`,
+        `auth_token = "${BOOT}"`,
+        ...(this.oauth
+          ? [
+              "[auth.oauth]",
+              'signing_key = "ui-verify-signing-key-0123456789abcdef"',
+              "token_ttl_secs = 3600",
+            ]
+          : []),
+        "[backup]",
+        "interval_secs = 3600",
+        "[dream]",
+        "schedule_secs = 0",
+        "",
+      ].join("\n"),
+    );
+    const argv = this.sandbox
+      ? [SANDBOX_EXEC, "-f", this.sandbox, this.bin]
+      : [this.bin];
+    this.proc = spawn(argv[0], [...argv.slice(1), "serve", "--config", toml], {
+      cwd: this.work,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    this.proc.stderr.on("data", () => {});
+    for (let i = 0; i < 120; i++) {
+      try {
+        const r = await fetch(`${this.base}/login`, { redirect: "manual" });
+        if (r.status) return;
+      } catch {
+        /* 尚未监听 */
+      }
+      if (this.proc.exitCode !== null) {
+        throw new Error(`serve 进程提前退出（exit ${this.proc.exitCode}）`);
+      }
+      await sleep(150);
+    }
+    throw new Error("serve 在 18 秒内未就绪");
+  }
+
+  async stop() {
+    if (!this.proc) return;
+    const p = this.proc;
+    await new Promise((resolve) => {
+      p.on("exit", resolve);
+      p.kill("SIGTERM");
+      setTimeout(resolve, 5000);
+    });
+    this.proc = null;
+  }
+}
+
+/**
+ * 发布形态替身用的沙箱配置：屏蔽源码树 static/ 的读访问。返回配置路径；
+ * 并先验证屏蔽确实生效——没生效的话「发布形态」会静默退化成源码树形态。
+ */
+function makeSandbox(work, staticDir) {
+  const sb = path.join(work, "no-static.sb");
+  fs.writeFileSync(
+    sb,
+    `(version 1)(allow default)(deny file-read* (subpath "${staticDir}"))\n`,
+  );
+  const probe = spawnSync(
+    SANDBOX_EXEC,
+    ["-f", sb, "/bin/cat", path.join(staticDir, "js", "api.js")],
+    { encoding: "utf8" },
+  );
+  const effective = probe.status !== 0 && /Operation not permitted/.test(probe.stderr || "");
+  return { sb, effective, probeErr: (probe.stderr || "").trim().split("\n")[0] };
+}
+
+/** 静态资产与壳页全量比对：每个文件可达、且与源码树字节一致。 */
+async function sweepStatic({ base, check, staticDir, form }) {
+  const files = walk(staticDir);
+  const stale = form === "shipped" ? "（内嵌副本与源码树不一致：加 --build 重建二进制）" : "";
+  const bad = [];
+  for (const rel of files) {
+    const url = `${base}/static/${rel.split("/").map(encodeURIComponent).join("/")}`;
+    const r = await fetch(url);
+    if (r.status !== 200) {
+      bad.push(`${rel} → ${r.status}`);
+      continue;
+    }
+    const served = Buffer.from(await r.arrayBuffer());
+    if (Buffer.compare(served, fs.readFileSync(path.join(staticDir, rel))) !== 0) {
+      bad.push(`${rel} 字节不一致`);
+    }
+  }
+  check(
+    `静态资产全部可达且与源码树字节一致（${files.length} 个文件）`,
+    bad.length === 0,
+    bad.length ? bad.slice(0, 8).join(" | ") + stale : "",
+  );
+
+  const shells = files.filter((f) => f.startsWith("html/") && f.endsWith(".html"));
+  const badShell = [];
+  for (const rel of shells) {
+    const page = `/app/${rel.slice("html/".length, -".html".length)}`;
+    const r = await fetch(base + page);
+    const type = r.headers.get("content-type") || "";
+    if (r.status !== 200 || !type.includes("text/html")) {
+      badShell.push(`${page} → ${r.status} ${type}`);
+      continue;
+    }
+    const served = Buffer.from(await r.arrayBuffer());
+    if (Buffer.compare(served, fs.readFileSync(path.join(staticDir, rel))) !== 0) {
+      badShell.push(`${page} zh 壳页字节不一致`);
+    }
+  }
+  check(
+    `壳页全部可达、zh 形态与源码树字节一致（${shells.length} 页）`,
+    badShell.length === 0,
+    badShell.length ? badShell.slice(0, 8).join(" | ") + stale : "",
+  );
+}
+
+/** 浏览器夹具：建上下文（zh-CN + 记录报错 + 捕获 cytoscape 实例）与 REST 助手。 */
+function makeHarness({ browser, base, check }) {
+  const errors = {};
+  /** 脚本故意触发的负向用例（期望 4xx）路径——不计入「无 4xx」。 */
+  const allow4xx = new Set();
+
+  function watch(page, bag) {
+    page.on("console", (m) => {
+      if (m.type() === "error" && !/^Failed to load resource/.test(m.text())) {
+        bag.push("console: " + m.text());
+      }
+    });
+    page.on("pageerror", (e) => bag.push("pageerror: " + e.message));
+    page.on("response", (r) => {
+      const u = new URL(r.url());
+      if (r.status() >= 400 && !allow4xx.has(u.pathname)) {
+        bag.push(`http ${r.status()} ${u.pathname}`);
+      }
+    });
+    page.on("requestfailed", (r) =>
+      bag.push(`reqfail ${new URL(r.url()).pathname} ${r.failure()?.errorText ?? ""}`),
+    );
+  }
+
+  /** 新建页面；报错落在 errors[key]（套件收尾时统一断言为空）。 */
+  async function newPage(browser_, key, ctxOpts = {}) {
+    const ctx = await browser_.newContext({
+      acceptDownloads: true,
+      viewport: { width: 1280, height: 900 },
+      locale: "zh-CN",
+      ...ctxOpts,
+    });
+    // 捕获 cytoscape 实例（包裹 window.cytoscape 的赋值——不改生产代码）
+    await ctx.addInitScript(() => {
+      let real;
+      window.__cys = [];
+      Object.defineProperty(window, "cytoscape", {
+        configurable: true,
+        get() {
+          return real;
+        },
+        set(v) {
+          real =
+            typeof v === "function"
+              ? function (...a) {
+                  const cy = v(...a);
+                  window.__cys.push(cy);
+                  return cy;
+                }
+              : v;
+        },
+      });
+    });
+    const page = await ctx.newPage();
+    watch(page, (errors[key] = []));
+    return page;
+  }
+
+  /** REST 调用（Bearer 夹具超管；token 传空串即匿名）。 */
+  async function api(p, opts = {}, token = BOOT) {
+    const headers = {
+      ...(opts.body ? { "content-type": "application/json" } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    };
+    const r = await fetch(base + p, { ...opts, headers });
+    const text = await r.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* 非 JSON 体 */
+    }
+    return { status: r.status, json, text };
+  }
+
+  return { errors, allow4xx, newPage, api, check };
+}
+
+async function main() {
+  const opt = parseArgs(process.argv.slice(2));
+  const root = opt.root || process.cwd();
+  const staticDir = path.join(root, "crates", "lingtai-server", "static");
+  if (!fs.existsSync(staticDir)) usageExit(`不在仓库内运行：找不到 ${staticDir}`);
+
+  if (Number.parseInt(process.versions.node, 10) < 18) {
+    skip(`需要 Node ≥ 18（用到内置 fetch），当前 ${process.versions.node}`);
+  }
+  let chromium;
+  try {
+    ({ chromium } = require("playwright-core"));
+  } catch {
+    skip(
+      "未找到 playwright-core。安装：\n" +
+        '  npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium\n' +
+        "装在别处时用环境变量 PLAYWRIGHT_NODE_PATH 指向它所在的 node_modules。",
+    );
+  }
+
+  const bin = path.resolve(opt.bin || path.join(root, "target", "debug", "lingtai"));
+  if (opt.build) {
+    const r = spawnSync("cargo", ["build", "-p", "lingtai-cli"], { cwd: root, stdio: "inherit" });
+    if (r.error) skip(`--build 需要 cargo 在 PATH 上（${r.error.code}）`);
+    if (r.status !== 0) usageExit(`cargo build 失败（exit ${r.status}）`);
+  }
+  if (!fs.existsSync(bin)) {
+    skip(`找不到二进制 ${bin}——加 --build 现场构建，或用 --bin 指定`);
+  }
+  const suites = opt.suite === "all" ? ["pages", "oauth"] : [opt.suite];
+  if (suites.includes("pages") && spawnSync("sqlite3", ["--version"]).status !== 0) {
+    skip("页面套件要用 sqlite3 命令直插图谱边——请先安装 sqlite3");
+  }
+
+  let browser;
+  try {
+    browser = await chromium.launch(
+      process.env.LINGTAI_UI_CHROMIUM ? { executablePath: process.env.LINGTAI_UI_CHROMIUM } : {},
+    );
+  } catch (e) {
+    skip(
+      "Chromium 起不来。按上面 playwright-core 的安装指引补浏览器，" +
+        "或用环境变量 LINGTAI_UI_CHROMIUM 指定可执行文件。\n" +
+        String(e && e.message || e).slice(0, 300),
+    );
+  }
+
+  const forms =
+    opt.form === "both" ? ["dev", "shipped"] : [opt.form];
+  if (forms.includes("shipped") && process.platform !== "darwin") {
+    console.log("== 提示：发布形态替身依赖 macOS sandbox-exec，本平台只跑源码树形态 ==");
+    forms.splice(forms.indexOf("shipped"), 1);
+  }
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "lingtai-ui-verify-"));
+  console.log(`工作目录：${work}`);
+  const results = [];
+  const check = (name, ok, detail = "") => {
+    results.push({ name, ok });
+    console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
+  };
+
+  let sandboxInfo = null;
+  try {
+    for (const form of forms) {
+      if (form === "shipped") {
+        sandboxInfo = makeSandbox(work, staticDir);
+        console.log(`\n== [${FORM_LABEL[form]}] 沙箱自检 ==`);
+        check(
+          "发布形态替身：沙箱确实屏蔽了源码树 static/",
+          sandboxInfo.effective,
+          sandboxInfo.probeErr,
+        );
+        if (!sandboxInfo.effective) {
+          throw new Error("沙箱未生效——「发布形态」会静默退化成源码树形态，中止");
+        }
+      }
+      for (const suite of suites) {
+        console.log(`\n== [${FORM_LABEL[form]}] ${SUITE_LABEL[suite]} ==`);
+        const suiteWork = path.join(work, `${form}-${suite}`);
+        const shots = path.join(suiteWork, "shots");
+        fs.mkdirSync(shots, { recursive: true });
+        const port = await freePort();
+        const base = `http://127.0.0.1:${port}`;
+        const serve = new Serve({
+          bin,
+          work: suiteWork,
+          port,
+          sandbox: form === "shipped" ? sandboxInfo.sb : null,
+          oauth: suite === "oauth",
+        });
+        const harness = makeHarness({ browser, base, check });
+        try {
+          await serve.start();
+          if (suite === "pages") await sweepStatic({ base, check, staticDir, form });
+          await require(`./suite-${suite}.cjs`)({
+            ...harness,
+            browser,
+            base,
+            boot: BOOT,
+            work: suiteWork,
+            shots,
+            serve,
+            staticDir,
+            form,
+          });
+        } catch (e) {
+          check("脚本执行未抛异常", false, String(e && e.stack || e).slice(0, 400));
+        } finally {
+          await serve.stop();
+        }
+        for (const [k, v] of Object.entries(harness.errors)) {
+          check(`控制台无报错/无 4xx-5xx（${k}）`, v.length === 0, v.slice(0, 6).join(" | ").slice(0, 600));
+        }
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  const skipped = ["both", "shipped"].includes(opt.form) && !forms.includes("shipped");
+  if (skipped) console.log("\n提示：发布形态替身未跑（非 macOS）。");
+  console.log(`\n== ${results.length - failed.length}/${results.length} passed ==`);
+  if (failed.length) {
+    console.log(`失败项（工作目录保留：${work}）：`);
+    for (const f of failed) console.log(`  - ${f.name}`);
+    process.exit(EXIT_FAIL);
+  }
+  if (opt.keep) {
+    console.log(`工作目录已保留：${work}`);
+  } else {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+  process.exit(EXIT_OK);
+}
+
+main().catch((e) => {
+  console.error(`脚本自身异常：${e && e.stack || e}`);
+  process.exit(EXIT_ERROR);
+});

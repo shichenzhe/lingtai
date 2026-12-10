@@ -29,6 +29,7 @@ cargo fmt --all -- --check
 
 # 验收（端到端；契约见 docs/frozen-contracts.md）
 scripts/accept-m3.sh                           # PG serve 端到端验收（cargo 补不上的面）
+scripts/ui-verify.sh                          # Web UI 浏览器级行为验证（可选工具链，不进 test-all；见 docs/testing.md §4.3）
 ```
 
 ### 测试环境与陷阱
@@ -37,6 +38,7 @@ scripts/accept-m3.sh                           # PG serve 端到端验收（carg
 - **容器未起时用例静默降级**（skip-warn 只跑 sqlite，测试数不变）——全绿 ≠ 双后端真跑了。跑前用 `docker --context colima-dev ps` 确认容器活着。
 - **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另单写者守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
 - **plain `cargo test --workspace` 不执行 example 单测**（只编译）——全量口径必须 `--all-targets`。
+- **全量门不执行任何 JS**——cargo 对 `static/` 的守卫是源码标记断言。改 `static/`、`ui.rs`/`auth.rs` 的 `/app`、`/static`、`/login` 路由或 OAuth 授权流后须另跑 `scripts/ui-verify.sh`（真浏览器对真 serve，源码树形态与发布形态替身各一遍；工具链缺失退出码 3 = 跳过，改过 static/ 带 `--build`）。
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 
 ## 架构
