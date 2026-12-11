@@ -254,7 +254,7 @@ pub(crate) fn write_tree_atomic(
     // 1) 全量写 tmp（任何失败 → 清 tmp 返回 Err，root 未动）。
     //    包含性检查：rel 的每个路径组件必须是 Normal——CurDir（`.`）、
     //    ParentDir（`..`）、RootDir（绝对路径）、Prefix（Windows 盘符）一并
-    //    拒（防上游脏数据越出缓存根写文件，与 watch is_safe_rel 同教义）。
+    //    拒（防上游脏数据越出缓存根写文件，与导入面路径守门同教义）。
     //    不用 canonicalize+starts_with：Path::starts_with 逐组件字面比较、
     //    不归一化 `..`，拦不住 `../x`。
     let write_all = || -> anyhow::Result<()> {
@@ -304,14 +304,14 @@ pub(crate) fn write_tree_atomic(
     Ok(())
 }
 
-/// 拉全量 → 过滤组装 → 原子落盘（watch 叠加与 CLI execute 共用）。
+/// 拉全量 → 过滤组装 → 原子落盘（CLI execute 与测试共用）。
 pub(crate) async fn refresh_shared_cache(
     client: &reqwest::Client,
     base: &reqwest::Url,
     root: &std::path::Path,
     meta: &PullMeta,
 ) -> anyhow::Result<usize> {
-    let all = crate::cli::commands::watch::list_all_active(client, base, None).await?;
+    let all = crate::cli::commands::list_active::list_all_active(client, base, None).await?;
     let shared: Vec<lingtai_mcp::MemoryDto> = all
         .into_iter()
         .filter(|m| is_shared_scope(&m.scope))
@@ -350,7 +350,7 @@ pub fn execute(args: PullArgs) -> anyhow::Result<()> {
     let base = reqwest::Url::parse(&c.server_url)
         .with_context(|| format!("invalid server_url {:?}", c.server_url))?;
     let client = lingtai_llm::http::lingtai_client()
-        .timeout(crate::cli::commands::watch::HTTP_TIMEOUT)
+        .timeout(crate::cli::commands::list_active::HTTP_TIMEOUT)
         .default_headers(lingtai_mcp::auth_headers(c.effective_auth_token()))
         .build()
         .context("构造 HTTP 客户端失败")?;
@@ -663,7 +663,7 @@ mod tests {
         assert!(c.contains("画像正文乙"), "文件仍后写覆盖：{c}");
     }
 
-    // ---- 集成：refresh_shared_cache（真 serve，watch tests 同款基建）----
+    // ---- 集成：refresh_shared_cache（真 serve）----
 
     async fn spawn_serve(lt: Arc<Lingtai>) -> reqwest::Url {
         use lingtai_mcp::{DirectBackend, MemServer};
@@ -844,52 +844,6 @@ mod tests {
             root.join(format!("team/eng/procedural/{_new}.md"))
                 .is_file()
         );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// Task 5：watch 叠加周期刷共享缓存（shared_cache_dir 非空启用）——
-    /// daemon 起真 serve，短 pull 周期，等两轮断言缓存树出现。
-    #[tokio::test]
-    async fn watch_daemon_refreshes_shared_cache_when_configured() {
-        use crate::cli::commands::watch::{SharedCacheRefresher, run_daemon_with};
-        let data = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
-        let memdir = tempfile::tempdir().unwrap();
-        seed(&lt, MemoryType::Semantic, "team:eng", "1").await;
-        let base = spawn_serve(Arc::clone(&lt)).await;
-        let root = tmp_root("watch");
-        // tokio::spawn 要求 'static：dir/shared 先 owned 再 async move 进块
-        // （watch.rs daemon 测试同款；断言与 brief 逐字一致）
-        let dir_buf = memdir.path().to_path_buf();
-        let shared = SharedCacheRefresher {
-            root: root.clone(),
-            meta: meta(),
-        };
-        let handle = tokio::spawn(async move {
-            run_daemon_with(
-                lingtai_llm::http::lingtai_client().build().unwrap(),
-                base,
-                &dir_buf,
-                "personal:hjx",
-                60_000, // push 防抖拉长：本测试只关心 pull 面
-                1,      // 1s pull 周期 → 启动对齐即刷一轮
-                Some(shared),
-            )
-            .await
-        });
-        // 启动对齐后即有第一轮；轮询最多 5s 等树出现（CI 慢机容忍）
-        for _ in 0..50 {
-            if root.join("team/eng/semantic").is_dir() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        handle.abort();
-        assert!(
-            root.join("team/eng/semantic").is_dir(),
-            "watch 叠加刷出共享缓存树"
-        );
-        assert!(root.join("manifest.toml").is_file());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

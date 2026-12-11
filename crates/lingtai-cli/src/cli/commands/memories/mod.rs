@@ -19,7 +19,7 @@ use crate::config::settings::resolve_client;
 use lingtai_mcp::RestBackend;
 
 /// 快读面请求总超时（目录/画像/skill/到期/单条/写入——纯库读写无
-/// LLM）：10s，与 CLI 其它只读客户端（doctor/generate/watch）同口径。
+/// LLM）：10s，与 CLI 其它只读客户端（doctor/generate）同口径。
 /// hooks 在会话启动/压缩前调用这些命令，serve 挂死须有界失败。
 const QUICK_READ_TIMEOUT: Duration = Duration::from_secs(10);
 

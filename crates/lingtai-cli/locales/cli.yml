@@ -233,17 +233,6 @@ gen.handoff_detail_fail:
   zh: '提示：交接单 %{id} 详情不可用（%{e}），本单省略'
   en: 'note: handoff %{id} details unavailable (%{e}); omitted'
 
-# ---- watch ----
-watch.banner:
-  zh: 'watch：%{dir} ↔ %{base}（scope %{scope}；push 防抖 %{debounce}ms，pull 间隔 %{pull}s；ctrl-c 退出）（共享缓存：%{shared}）'
-  en: 'watch: %{dir} ↔ %{base} (scope %{scope}; push debounce %{debounce}ms, pull interval %{pull}s; ctrl-c to exit) (shared cache: %{shared})'
-watch.shared_on:
-  zh: '开'
-  en: 'on'
-watch.shared_off:
-  zh: '关'
-  en: 'off'
-
 # ---- eval（stdout 报告行；stderr 进度/诊断英文现状面不键化）----
 eval.note_no_vectors:
   zh: '# 注意：embedding 态但向量行数为 0——嵌入端点可能未生效，改写子集读数无混合增益意义'

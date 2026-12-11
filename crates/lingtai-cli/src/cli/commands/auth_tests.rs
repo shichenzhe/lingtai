@@ -3,9 +3,9 @@
 //! CLI 全命令带 token 通过 / 不带 token → 401。
 //!
 //! 分工：env 优先链在 settings.rs 单测（避免测试改全局 env）；doctor 三态在
-//! doctor.rs；local 反代在 local.rs；watch 在 watch.rs；RestBackend 双头在
+//! doctor.rs；local 网关在 local.rs；RestBackend 双头在
 //! lingtai-mcp/tests/rest.rs。此处收敛「全命令」面：memory add / search / get / view、due /
-//! generate / embed（export 本地直连不涉 REST；watch/local/doctor 见上）。
+//! generate / embed（export 本地直连不涉 REST；local/doctor 见上）。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -5,6 +5,7 @@ pub mod embed;
 pub mod eval;
 pub mod generate;
 pub mod install;
+pub mod list_active;
 pub mod local;
 pub mod login;
 pub mod memories;
@@ -12,7 +13,6 @@ pub mod pull;
 pub mod serve;
 pub mod session;
 pub mod skills;
-pub mod watch;
 
 // 公共基准（locomo/longmemeval）转换/探测/装载——convert_bench
 // example 提库（example 不可被库代码 import；eval/ 拆轴后不再增厚）；

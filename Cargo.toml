@@ -44,8 +44,6 @@ base64 = "0.22"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 csv = "1.4"
-notify = "8"
-notify-debouncer-full = "0.5"
 async-trait = "0.1"
 # Neo4j bolt 驱动——GraphBackend 第三实现
 # Neo4jGraph 的连接面（原生参数绑定，无转义拼接注入面）
