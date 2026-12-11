@@ -63,3 +63,29 @@
 
 - **MSRV 抬到 1.91**：新代码一律写 let 链（嵌套 `if` / `if let` 会被 clippy 拦）；`x % k == 0` 写 `is_multiple_of`。
 - 每次 schema 版本抬升都会让开发库被最低版本拒绝门拒掉（未发版迁移截断的既定裁定）——首发前必须换成真增量迁移。
+
+## 六、推荐批次收口（2026-12-12 合入 main，236b95f）
+
+七条裁定合入后的推荐批次四项，全部收口：
+
+1. **同事姓名 `/api/me/peers`**（977be83）——非超管可见本人 + 所在团队全部成员的
+   `{username, display_name}`（排序、未登记为 null、界面回落用户名）；不开全量用户目录
+   （他队与陌生用户不出面）。工作台姓名表第四来源；console 套件 107→109 项。
+2. **`session ingest --follow`**（103581f）——持续采集：每轮完成后把本轮开始时刻
+   （RFC3339 纳秒）作下一轮 `--since` 水位线；四家适配器 mtime 过滤改全精度（原两侧
+   截秒 = 同秒文件永远重发）；与 `--dry-run` 互斥，`--follow-interval` 缺省 30s。
+   watch 移除后的常驻替代路径。
+3. **模型接入设置热加载**（3c2d33a）——`PUT/DELETE /api/system/settings/llm` 保存成功后
+   按「文件基线 + 库内文档」逐槽重建运行客户端（检索 embedder/reranker/查询改写、L0
+   chat、写入面 extractor/judge、dream 双模型、采集 vision）；槽挂 llm_settings 进程级
+   全局态（`HotAttach::attach`），AppState 零新字段；`restart_required` 热刷新后恒 false
+   （未装配面回落重启旧语义）；GET `running` 改读生效快照。行为证据 tests/hot_reload.rs
+   （wiremock A/B 端点全链）+ 变异核验；console 套件「系统设置」条目随动热加载语义。
+4. **错误文案本地化评估**（裁定不动代码）——协议层英文错误串是面向 Agent 的稳定契约；
+   Web UI 已有本地化管道（ApiError 挂 code/field、showErr 中文模板）；两个窄收口点
+   （HTTP 前缀、q 语法错误）收益有限不做；日后若做只加 additive `code` 不改 error 原文。
+
+验证读数：全量门 `ALL PASS`（2552s，96 目标零失败）；浏览器级 501 项全过（页面 82×2 +
+OAuth 59×2 + console 109×2 + 沙箱 1，console「系统设置」条目按热加载语义随动后重跑
+219/219）；clippy `-D warnings` 零告警；密钥扫描 0 命中。推送待授权（origin/main 仍
+e762470）。
