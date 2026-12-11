@@ -1,8 +1,12 @@
 # spec 过程产出记录（历史档案）
 
-> **地位（2026-11-25 起重定义）**：本目录文档是**过程中的产出记录**（历史档案），**不再是现行事实源**——现行方案全景以仓库内 [architecture.md](../architecture.md) 等七板块为准（以代码为准），使用面以 [README](../../README.md) 为入口，冻结契约条款权威在 [frozen-contracts.md](../frozen-contracts.md)，逐项裁决史在 `.superpowers/sdd/<plan>/progress.md`（SDD 账本）。新文档不再引用本目录作为权威。
+> **地位（2026-11-25 起重定义）**：本目录文档是**过程中的产出记录**（历史档案），**不再是现行事实源**——现行方案全景以仓库内 [architecture.md](../architecture.md) 等 docs/ 板块为准（以代码为准），使用面以 [README](../../README.md) 为入口，重构期的契约面与凭价值存续的设计裁定在 [frozen-contracts.md](../frozen-contracts.md)，逐项裁决史在 `.superpowers/sdd/<plan>/progress.md`（SDD 账本）。新文档不再引用本目录作为权威。
 
-## 存档清单（五件）
+## 规模与命名
+
+截至 2026-12-11，本目录共 87 份设计/计划文档（另有本 README；最新两份是 2026-12-11 的历史包袱修复批次与管理控制台整批记档）。文件名前缀是落档日期，其后是批次标识（`lingtai-m<编号>-…` 对应里程碑编号，其余以批次名直接命名）；每个编号对应的主题与落点见 [milestones.md](../milestones.md) 的逐条索引，批次的优先级与回标状态以各 backlog 文档为准。
+
+## 首批存档（五件，2026-11-25 重定义时点）
 
 | 文件 | 主题 | 时期 |
 |---|---|---|

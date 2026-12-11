@@ -66,7 +66,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。索引（与非空时的 skill 目录段）之后追加**到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
+- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。CLI 的 REST 请求自带时限：hooks 调用的快读命令（`memory view` / `memory profile` / `skills` / `due`——纯库读，无 LLM）10s 超时，serve 挂死在时限内失败返回，不会把 hook 吊住；只有 `memory search`（embed + 可选 rerank）走 60s 档。索引之后是**画像正文段**（确定性预取——画像恒相关，非投机）：`lingtai memory profile` 把 `type=user` 的 active 记忆紧凑渲染（标题(日期):正文，300 字符截断指引，上限 5 条），标题为【LingTai 用户画像】——索引视图只列目录行，否则 agent 每条事实都要 `memory_get`；画像为空或 CLI 失败均静默，零噪音契约不变。其后（与非空时的 skill 目录段）追加**到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。
 - **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
 - **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。Claude Code PreCompact 契约：不支持 `additionalContext`，`{` 开头输出会被 JSON 解析且无回退——故恒明文；官方每 hook 注入上限 **10000 字符**（超限保留前 10k + 追加官方截断标记）。脚本自截断 120 行 / 9500 字符（留官方计法余量）。lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 

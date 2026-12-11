@@ -1,4 +1,4 @@
-# Milestone Index (M1–M104 + DDD restructure batches 0–15b)
+# Milestone Index (M1–M118 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-10)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
@@ -6,7 +6,7 @@
 > the code and the live docs/ panels are authoritative. Chinese counterpart:
 > [milestones.zh-CN.md](milestones.zh-CN.md).
 
-## 1. Product milestones (M1–M104)
+## 1. Product milestones (M1–M118)
 
 | Milestone | Theme | Landing |
 |---|---|---|
@@ -114,6 +114,20 @@
 | M102 | Write-surface atomic extraction (R4-D1: `extract_on_add` splits long bodies into N self-contained facts via LLM, all through the pending gates, raw body not stored, additive `extracted_ids`; fail-open fallback) + R4-D2 session image backfill (claude-code JSONL inline images ride `RawSegment.images`, raw bytes under `<data_dir>/imgraw`, shared describer+cache appends onto the M70-frozen placeholder lines — multimodal three-step closes) | branch m102-atomic-extract |
 | M103 | Deployment ecosystem (R4-E1..E4: multi-arch Docker image on ghcr.io via the release pipeline + team ParadeDB compose sample + systemd unit with the fail-closed restart runbook + S3 offsite-backup and IM-webhook recipes + `memory import` mem0/openmemory formats) | branch m103-deploy-ecosystem |
 | M104 | Memory-security narrative + public-caliber cross-reference (round5 b24, zero code: architecture §8.4 poisoning-defense matrix — the industry's four defense directions mapped to LingTai mechanisms plus the LingTai-specific untrusted-source row, signing ruled out by threat model; testing §2.1 industry public-readings table with the cognee-eval existence correction — every public LoCoMo number is a self-report; README/integrations poisoning lines) | branch m104-memory-security-narrative |
+| M105 | On-write cross-check supersede ruling hardened: same-slot doctrine + time-inversion guard in the sixth ruling (StaleBench's two conservative criteria productized; prompt v2 — same subject/same slot + event_date precedence, JSON contract byte-identical) | merge fa0b859 |
+| M106 | encode redact awareness addendum — the root fix for the sensitive-zero-yield gap (the model-cognition side; final form M106c: self-explaining markers + system addendum + user-note prefix, 3/3 revived) | merge 6507be1 (+ a6a5966) |
+| M107 | Review-loop pack — adjudication out of the black box (round7 R7-A/C: conflicts inline both-side snapshots + review dual-column compare card and keyboard flow + backlog badge) | merge 2fe979b |
+| M108 | Provenance cross-links — clickable pointers + session-output reverse lookup (round7 R7-B) | merge 482c7d1 |
+| M109 | Search-experience pack — URL-as-state + hit highlighting + filter paging (round7 R7-D/E) | merge 75b13d2 |
+| M110 | Graph visualization — entity one-hop neighborhood subgraph (round7 R7-F; vendored cytoscape) | merge c8e31e7 |
+| M111 | Version diff — adjacent-version comparison in the version chain + rollback summary (round7 R7-G) | merge ec2c05a |
+| M112 | Global command palette — Cmd/Ctrl+K on any page (round7 R7-H, pure frontend) | merge a3317fa |
+| M113 | Presentation polish pack — scope dropdown single-source + true totals + column sorting + relative time + empty-state CTA + stats daily bars + transcript segmentation (round7 R7-I+J+K) | merge 0cab951 |
+| M114 | Write & feedback loop pack — memory creation form + search feedback scoring (round8 R8-A/B) | merge 91dee02 |
+| M115 | Audit event browser — `GET /api/audit` + `/app/audit` (round8 R8-C) | merge 7a2fca6 |
+| M116 | dream runs observability — the stats page's recent-runs segment (round8 R8-D) | merge 5532f23 |
+| M117 | Navigation role pruning and discoverability — profile `is_super` + MENU pruned by role + the three retained pages in the nav (round8 R8-E) | merge 7c14d55 |
+| M118 | System observability pack — system config/backup endpoints + `/app/system` page + stats five segments (round8 R8-F) | merge 7c5ec94 |
 
 ## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 
@@ -171,6 +185,26 @@ Batch 14 = the restructure's closing cleanup batch, seven tasks in series (T6→
 The restructure ran with zero behavioral drift throughout (structural batches 1–13) plus a
 controlled closeout (batch 14); every batch merged to main independently under the full
 gate (test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 green).
+
+## 3. The unnumbered batches (2026-12-07 → 2026-12-10)
+
+Milestone numbering continued inside round6/7/8 (§1); the batches below landed in the
+same window without an M-number.
+
+| Batch | Theme | Landing (merge) |
+|---|---|---|
+| cross-domain borrowing, first wave | 30-day retrospective (the five anti-rework rules) + the adjudication-replay eval arm (`eval --adjudicate-replay`, a behavior gate for prompt-revision precedent adherence) + the monitor output telemetry gate | e0401dc |
+| confidence hint | low-confidence retrieval meta-signal — thin + rerank score gates + the additive `retrieval` key on REST/MCP direct (default gate off) | 123b788 |
+| events retention | tiered events retention — whitelist windows + the `(kind, at)` index on both backends (schema v26 / PG v27) + the `events.pruned` self-audit; default `memory.exposed` 30d | 107aca6 |
+| quality audit | stratified-sampling quality audit — dream's eleventh pass (five strata × three booleans, read-only) + the `dream.quality` aggregate event + the stats sixth key (default off) | f2fd65f |
+| context sweep | interference-yield k-sweep arm — the QA chain rerun per k over the same hit set + the `context_sweep` gain-curve segment | 1bd47f8 |
+| profile preload | session prefetch — the `memory profile` subcommand + the hook's profile-body block (serve untouched) | 3a38127 |
+| decay type days | per-type decay rates — the `decay_type_days` override table + the typed decay pass (default zero drift) | ab30e73 |
+| memory bisect | as-of point-by-point attribution arm + the 3.2pp noise band | d6801af |
+| docs rollups | cross-domain batch docs panel rollup; behavior-gate real-model readings closed out (quality matrix + k-sweep curve) | 07c72dd, 7a2c0cf |
+| retire-rust-ui | the Rust-side UI retired — graph/export ported to the static workbench, the OAuth consent page moved in, `static/` embedded at build time, the browser-level verification script | d6311ee |
+| fix-me-profile | the profile page explains instead of bouncing under the no-profile and auth-off identities | b98ff9e |
+| legacy-baggage + round9 webui | legacy-baggage fixes (OAuth refresh re-checks the account state, unknown config keys rejected, cluster stack, watch sync, MSRV claim) + the management-console pack — system-judged confidence with no client-supplied score (`[governance] judge_confidence`), friendly scope labels on every surface, the standard dialog shell on all form modals, team & project entities (fixed prefix, required unique name, batch members, one team per project), a searchable kind picker for subscriptions, localized audit titles, an export scope picker, model access settings stored in the DB behind `/app/settings`, and no mixed-language copy | unmerged (branch `fix-legacy-baggage`) |
 
 ---
 

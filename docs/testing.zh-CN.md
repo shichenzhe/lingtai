@@ -150,6 +150,15 @@ lingtai eval --adjudicate-replay [--replay-floor 0.8] [--replay-min 20]
 - **运维**：`LINGTAI_EVAL_EXTRA_TOML` 带 chat 端点（`[llm.chat_small]` 优先、`[llm.chat]` 回落——small 配置无效时 fail-loud 不静默回落）**并**带 `[storage]` 指目标库——对生产库**副本**跑（回放本身纯读，但内容送 LLM；redact 缺省开）。不进 CI，与其余 LLM 臂同规则。
 - 设计与裁决链：[docs/specs/2026-12-08-adjudication-replay-design.md](specs/2026-12-08-adjudication-replay-design.md)。
 
+### 1.9 context-sweep 与 bisect 两臂（`--qa-context-sweep`、`--bisect`）
+
+2026-12-08/09 新增的两条确定性采集臂（都需经 `LINGTAI_EVAL_EXTRA_TOML` 带真 chat 端点；均不进 CI）：
+
+- **`--qa-context-sweep 1,3,5,10`**——干扰/收益度量：检索命中集不变，只变进入答题器上下文的条数（逐查询内嵌 k 循环，零重检索；主线得分只反映首个/基线 k）。报告的 `qa_judge.context_sweep` 段是增益曲线 `{k, accuracy, n, delta_vs_first}`——曲线非单调即干扰在场的直接证据（B 桶：宽召回收益 vs 精准损失依任务而定；lost-in-the-middle）。该读数是 MMR 打包池项的决策输入（没有读数不拟合门）。
+- **`--bisect ts1,ts2`**——记忆 bisect（as-of 归因）：逐 RFC3339 时间点以 `until=<ts>` 重跑检索（`created_at` 闭区间——该时刻已存在的记忆集；仅 memory 臂，pipeline 播种无 as-of 语义）。报告的 `bisect` 段为 `{until, mrr, recall_at_max_k, n, delta_prev_mrr, noise}`，`noise: true` 标注 |Δ| < 3.2pp——本仓自有读数 +3.2pp ≈ 0.94σ：带内差异不构成归因证据；首点无前驱恒 `noise`，绝对值不会被误读为差值。确认一处归因需多 `--seed` 跑次（B 桶纪律，编码在段语义里）。
+
+设计：[context-sweep](specs/2026-12-08-context-sweep-design.md)、[memory-bisect](specs/2026-12-09-memory-bisect-design.md)。
+
 ## 2. 读数与实验结论
 
 本节是读数档案——检索校准缺省与后续调参的实证基座（读数方法见 §1；测量日期在各表的「测于」列，不留在叙事里）。历史全量实测台账见 `.superpowers/sdd/` 归档与 `docs/specs/` 主 spec §12（过程产出记录）。
@@ -425,6 +434,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - 双后端（SQLite 与 PG）逐测试等价。
 - 恒等式锁定（explain/recall）。
 - 行为级断言：wiremock 请求体/计数、库行级检查、版本链行数、逐字节输出比对。
+- 仓库级守卫。声明的 `rust-version` 不得低于锁定依赖的地板（lingtai-cli 的 `declared_msrv_covers_locked_dependencies`——取 `Cargo.lock` 中 registry 包里最高的 `rust-version`，读本地 registry 源码目录；当前平台构建不到的包是守卫盲区）。2026-12-10 实编验证过：`cargo +1.91 check --workspace --all-targets --locked`，328 个 crate，零错误。lingtai-cli 另有两道：lingtai-mcp 里每处 `lingtai <子命令>` 提示都指向真实的 clap 子命令；全命令树的 `--help` 不含内部里程碑/批次/spec 标签。交付物在 lingtai-server 的 config 测试里静态锁定：集群镜像缺省 `serve` 命令与 classic builder 可构建性、集群 db 镜像与 nginx 故障转移超时及健康门控启动、生产样例的 PG18+ 卷布局、nginx access log 配方。
 
 ### 3.3 特性族清单
 
@@ -455,7 +465,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 其后里程碑的代表族（概要粒度；断言细节见 SDD 账本）：
 
 - **webhook 族**——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放；后续增补 `GET /api/events` REST 面（游标翻页 + `next`、[1,500] 上限钳制以 505 行播种真锁、已认证门臂）与 lingtai-mcp 对同一游标原语的 rest 中继。
-- **MCP OAuth 族**——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放。
+- **MCP OAuth 族**（`tests/oauth_flow.rs`，18 例）——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放，以及刷新时的账号现态回查（禁用 / 删除账号被拒且 token 焚毁、续签 `super` 跟随当前角色、users 表读失败 fail-closed 且凭证保留）。
 - **记忆 TTL 族**——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
 - **stateless MCP 族**（`tests/mcp_stateless.rs`，14 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack。后续扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管钳 `personal:<sub>`、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
 
@@ -512,10 +522,10 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 ### 4.3 Web UI 浏览器级行为验证（`scripts/ui-verify.sh`）
 
-`test-all` 不执行任何 JS：cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。
+`test-all` 不执行任何 JS：cargo 对 `static/` 的守卫都是源码标记断言（路由、标记串、字典键集）。`scripts/ui-verify.sh` 用真浏览器对真 `serve` 进程补上这一面。它**不在** `test-all` 里——工具链是可选依赖，缺失时脚本打印安装指引并以退出码 3 退出（跳过，不算失败）。`--suite all`（缺省）展开为磁盘上的**全部**套件——源码守卫 `ui_verify_all_runs_every_suite_on_disk` 逐个对账，新增套件没登记进 `all` 会红，而不是在 `all` 下被静默少跑。
 
 ```bash
-scripts/ui-verify.sh                     # 两种交付形态 × 两个套件
+scripts/ui-verify.sh                     # 两种交付形态 × 三个套件
 scripts/ui-verify.sh --form dev          # 只跑源码树形态
 scripts/ui-verify.sh --suite oauth       # 只跑一个套件
 scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截图）
@@ -524,6 +534,8 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 - **两种交付形态，缺省都跑**：*源码树形态*——二进制从源码树读 `static/`；*发布形态替身*——同一二进制套 `sandbox-exec`，把源码树 `static/` 设为不可读，于是每个页面与资产只能来自构建期内嵌的副本。脚本先证明沙箱屏蔽生效（否则「发布形态」会静默退化成源码树形态）。替身依赖 macOS；其他平台只跑源码树形态。改过 `static/` 后要带 `--build`——替身验证的是内嵌副本，二进制过期会在字节比对上失败并给出提示。
 - **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行）。
 - **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方（同样不设 4xx 白名单：有效凭据的 `/api/me/profile` 必须答 200）。
+- **管理控制台套件**（`scripts/ui-verify/suite-console.cjs`，`--suite console`）——对真 `serve` 验管理控制台：每个表单弹框走标准壳（表单 520 px / 确认框 416 px、标题左上无图标、关闭按钮右上、底栏「关闭 / 保存」、行内校验一次标出**全部**未过字段、点过确定后重开按 Esc 不得误确认），各处范围标签友好显示（`personal:default` → 用户姓名、`team:x` → 团队名称），会话底账的所有者列与交接单的收发人显示姓名而非用户名（用户名进悬停提示；姓名只取本人档案、超管的在册用户清单与调用者本来可见的范围名，不新增暴露），清单里他人的底账行不是链接（原文仅所有者本人可读——标「仅本人可读」而不是点进去 404），记忆详情页的溯源指针链接能打开会话详情（指针径自带 owner），记忆写入面（无置信度输入；落库置信度由系统判定），团队与项目（`team:` / `project:` 前缀定死、名称必填且唯一，重名行内报错 + 服务端 409 `field`、成员批量添加 / 移除、编辑信息时代码不可改、项目一对一归属与未归属入口、删除守卫点名阻塞项），事件订阅（事件类型为 `/api/events/kinds` 上的可搜索多选），审计浏览（类型中文标题、分类 + 类型两级筛选、条件不中英混排），导出的范围勾选，模型接入设置页（`/app/settings`：密钥脱敏、留空即沿用、对不可达端点的测试连接、清除覆盖回配置文件），以及交接单新建弹框。
+- **证据欠账——置信度判定提示词**：写入面判定器（`[governance] judge_confidence`）目前只有接线测试覆盖（判定器在场 / 缺席 / 失败 → 缺省分与不自动批准）。**提示词与给分语义未经真模型验证**——依赖自动批准之前，须在目标模型上跑多采样矩阵并回填于此（CLAUDE.md 的行为门）。
 - **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
 - **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插图谱边）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 

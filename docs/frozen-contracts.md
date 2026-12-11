@@ -22,6 +22,10 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    config and renamed the serve crate (lingtai-serve → lingtai-server — three startup log lines
    changed with it; REST paths, MCP wire, config keys, and persisted keys byte-identical); CLI
    command names remain batch 13's face.
+4. **Announced wire corrections** (description text only — tool names and parameter
+   shapes untouched): 2026-12-10 — `skill_list` / `skill_read` descriptions name the
+   real CLI command `lingtai generate --target skill-md`, replacing the retired
+   `lingtai gen` wording that exemption EX-4 had kept (architecture.md §10).
 
 ## Design rulings that survive on merit (do not undo casually)
 
@@ -40,8 +44,7 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    The edge layer stays shared infrastructure (`memory_edges` table, dream link
    pass, `GET /api/graph`, AGE/Neo4j projections, entity graph).
    `graph_hits` deliberately consumes the graph **outside** ranking.
-2. **`/api/stats` dream segment carries exactly five keys** (kept as a stable
-   consumer surface; the former accept-m7 lock now lives here).
+2. **`/api/stats` dream segment carries exactly six keys** (encode / audit / upgrade / merge / decay / quality — kept as a stable consumer surface; the former accept-m7 five-key lock lives here, extended by the additive `quality` key on 2026-12-08).
 3. **Baseline semantics** (former accept-m1): save returns a ULID (last stdout
    line); writes land pending-review by default; dream's four auto-approve
    pipelines go straight to active with version-chain rollback + event audit

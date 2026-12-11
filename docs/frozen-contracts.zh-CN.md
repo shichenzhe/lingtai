@@ -18,6 +18,9 @@
    绝不静默漂移：批 11 已落地 MCP 工具更名；批 12 将配置示例件转为全键参考配置、
    并将 serve crate 更名（lingtai-serve → lingtai-server——三处启动日志行随之
    变更；REST 路径/MCP wire/配置键/持久键逐字节不变）；CLI 命令名留待批 13。
+4. **预告性 wire 更正**（仅描述文本——工具名与参数形状不动）：2026-12-10——
+   `skill_list` / `skill_read` 描述指向真实 CLI 命令 `lingtai generate --target
+   skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）。
 
 ## 凭价值存续的设计裁定（勿轻易推翻）
 
@@ -35,8 +38,7 @@
    `rrf_add_road` 均不存在。边层保留为共享设施（`memory_edges` 表、dream
    link pass、`GET /api/graph`、AGE/Neo4j 投影、实体图谱）。
    `graph_hits` 刻意在**排序之外**消费图。
-2. **`/api/stats` dream 段恒五键**（保留为稳定消费面；原 accept-m7 锁自此
-   承接）。
+2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。
 3. **基线语义**（原 accept-m1）：save 返回 ULID（stdout 末行）；写入缺省落
    pending 待审；dream 四条自动批准管道直落 active，安全网 = 版本链回滚 +
    事件审计。
