@@ -307,6 +307,7 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // （M101 C3）/api/me 自助面——身份取认证态，路径零参数无越权
         // 面；token 元数据只读 + 档案自编辑（超管管理面保留不动）
         .route("/api/me/tokens", get(crate::api::me::me_tokens))
+        .route("/api/me/peers", get(crate::api::me::me_peers))
         .route(
             "/api/me/profile",
             get(crate::api::me::me_profile_get).patch(crate::api::me::me_profile_patch),

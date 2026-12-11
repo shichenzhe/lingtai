@@ -76,6 +76,51 @@ pub(crate) struct MeProfilePatch {
     email: Option<String>,
 }
 
+/// GET /api/me/peers：本人的同事姓名表——本人 + 所在团队的全部成员
+/// （`{peers: [{username, display_name}]}`，display_name 未登记为 null，
+/// 界面回落用户名）。团队成员关系对成员本就可见（团队页即成员清单），
+/// 不开全量用户目录：他队成员与陌生用户不出面。
+pub(super) async fn me_peers(
+    State(st): State<Arc<AppState>>,
+    auth: Option<Extension<AuthContext>>,
+) -> Response {
+    let Some(Extension(ctx)) = auth else {
+        return me_unauthorized();
+    };
+    let me = ctx.user.as_str();
+    let members = match st.lt.store.list_team_members().await {
+        Ok(m) => m,
+        Err(e) => return error_response(e),
+    };
+    let my_teams: std::collections::HashSet<&str> = members
+        .iter()
+        .filter(|m| m.user == me)
+        .map(|m| m.team.as_str())
+        .collect();
+    // BTreeSet：按用户名排序（响应确定性）
+    let mut usernames: std::collections::BTreeSet<&str> = members
+        .iter()
+        .filter(|m| my_teams.contains(m.team.as_str()))
+        .map(|m| m.user.as_str())
+        .collect();
+    usernames.insert(me);
+    let users = match st.lt.store.list_users().await {
+        Ok(u) => u,
+        Err(e) => return error_response(e),
+    };
+    let peers: Vec<_> = usernames
+        .into_iter()
+        .map(|u| {
+            let display_name = users
+                .iter()
+                .find(|r| r.username == u)
+                .and_then(|r| r.display_name.clone());
+            serde_json::json!({ "username": u, "display_name": display_name })
+        })
+        .collect();
+    (StatusCode::OK, Json(serde_json::json!({ "peers": peers }))).into_response()
+}
+
 /// GET /api/me/profile：本人档案现值（表单初值数据源；is_super 取认证态
 /// 而非档案行）。有效凭据恒 200——无 users 行的身份答 `has_profile: false`
 /// 且档案列全 null（键集与有行形态一致，消费方按这一个键分流）。

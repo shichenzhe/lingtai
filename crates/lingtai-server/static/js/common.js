@@ -514,10 +514,19 @@ export function init(opts = {}) {
     }
     return face === "off" ? "default" : null;
   };
-  // 姓名表取齐（所有者 / 收发人列）：本人档案 + 超管的在册用户清单 + 可见范围名
+  // 姓名表取齐（所有者 / 收发人列）：本人档案 + 超管的在册用户清单 +
+  // 同事姓名（/api/me/peers = 本人 + 同团队成员，非超管也可见）+ 可见范围名
   const people = async () => {
-    const [, users] = await Promise.all([whoami(), adminUsers(), loadScopeNames()]);
+    const [, users, peers] = await Promise.all([
+      whoami(),
+      adminUsers(),
+      api("/api/me/peers")
+        .then((r) => (Array.isArray(r?.peers) ? r.peers : []))
+        .catch(() => []),
+      loadScopeNames(),
+    ]);
     rememberUsers(users);
+    rememberUsers(peers);
   };
   // selfFace：自助面可用性，resolve 为 "on"（已登录）/ "off"（鉴权关闭，无
   // 身份）/ "gone"（会话已失效）/ "unknown"（探测失败，交页面按常规取数）

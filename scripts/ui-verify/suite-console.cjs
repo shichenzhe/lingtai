@@ -1182,6 +1182,33 @@ module.exports = async (ctx) => {
     const to = await who(".kv [data-user='dana']");
     check("交接单详情：受赠人显示姓名", to?.text === "达娜", JSON.stringify(to));
     await page.context().close();
+
+    // 非超管视角的同事姓名：同队成员经 /api/me/peers 进入姓名表
+    await seed("/api/users", { method: "POST", body: JSON.stringify({ username: "fay", display_name: "费伊" }) });
+    const fay = (await seed("/api/users/fay/reset-token", { method: "POST" })).json.token;
+    await seed("/api/teams", { method: "POST", body: JSON.stringify({ code: "peers", name: "同侪团队" }) });
+    for (const u of ["dana", "fay"]) {
+      await seed(`/api/teams/team%3Apeers/members/${u}`, {
+        method: "PUT", body: JSON.stringify({ role: "writer" }),
+      });
+    }
+    const h2 = await seed("/api/handoffs", {
+      method: "POST",
+      body: JSON.stringify({
+        to_user: "dana", from_machine: "mac-9", from_agent: "claude-code",
+        note: { state: "s", decisions: "d", next_steps: "n", pitfalls: "p" },
+        docs: [], memory_snapshots: [], session_refs: [],
+      }),
+    }, fay);
+    const danaPage = await openApp("console-peers", "/app/handoffs", `.lt-table tbody tr[data-x="${h2.json.id}"]`);
+    const fromName = await danaPage.evaluate((id) =>
+      document.querySelector(`.lt-table tbody tr[data-x="${id}"] td:nth-child(2) [data-user="fay"]`)?.textContent.trim() ?? null, h2.json.id);
+    check(
+      "交接单：非超管看得到同队同事的姓名（/api/me/peers 进姓名表）",
+      fromName === "费伊",
+      JSON.stringify(fromName),
+    );
+    await danaPage.context().close();
   }
   // ---- K. 溯源指针链接：记忆详情页 → 会话详情页（指针径带 owner=范围所有者） ----
   {
