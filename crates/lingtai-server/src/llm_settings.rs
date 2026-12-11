@@ -3,9 +3,11 @@
 //! `dream_state` kv（`settings:llm`），启动时叠加到文件配置之上（文件
 //! 是基线，库内设置整槽覆盖；清空即回基线）。
 //!
-//! - 生效时机：**重启后生效**（各消费点在启动期按配置建客户端）。写
-//!   接口回 `restart_required`，读接口据「启动时套用的指纹 vs 当前库内
-//!   指纹」给出同一标志。
+//! - 生效时机：**保存后即时生效**（`run()` 装配热刷新面——各消费槽
+//!   共享句柄，PUT/DELETE 成功后按新文档逐槽重建运行客户端；飞行中的
+//!   调用持旧值自然跑完）。未装配热刷新面的形态（无槽注入的测试 app）
+//!   写接口回 `restart_required = true`（重启生效旧语义），读接口据
+//!   「上次套用的指纹 vs 当前库内指纹」给出同一标志。
 //! - 机密：整份文档 AES-256-GCM 加密落库；主密钥 `[security] secrets_key`
 //!   → 缺省 `<data_dir>/secrets.key`（首次保存时自动生成，0600）。读
 //!   接口只回「已设置」布尔与尾 4 位。
@@ -189,13 +191,150 @@ pub enum KeySource {
 
 // ---- 进程级运行态 ----
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct Runtime {
     secrets: Option<Arc<SecretBox>>,
     key_source: Option<KeySource>,
     key_path: Option<PathBuf>,
-    /// 启动时套用的库内文档指纹（空串 = 启动时库内文档不可读）。
+    /// 上次套用的库内文档指纹（空串 = 套用时库内文档不可读；启动
+    /// init_and_apply 与每次热刷新时更新）。
     applied: String,
+    /// 文件基线 `[llm.*]`（库内设置叠加**前**的值；热刷新重算生效
+    /// 配置的起点）。
+    base: LlmCfg,
+    /// 开库向量维度（embedding 覆盖的 dims 锁定值）。
+    dims: usize,
+    /// 热刷新面（run() 装配；None = 未装配 = 写接口维持重启生效旧
+    /// 语义——生产恒装配）。
+    hot: Option<Arc<HotSlots>>,
+}
+
+// ---- 热刷新面（保存后即时生效） ----
+
+/// 写入面双槽（`wire()` 穿段：DirectBackend 装配产物句柄 → serve_loop
+/// 收集进热刷新面）。
+pub(crate) type WriteSlots = (
+    lingtai_mcp::direct::ExtractorSlot,
+    lingtai_mcp::direct::JudgeSlot,
+);
+
+/// 热刷新装配参数（[`HotAttach::attach`] 入参——槽句柄全部为共享
+/// Arc；run() 组合根构造）。
+pub(crate) struct HotAttach {
+    /// governance 开关快照（extract_on_add / judge_confidence——文件
+    /// 配置，进程内不变；刷新时按开关 + 新 chat 重建写入面）。
+    pub gov: crate::governance::GovernanceCfg,
+    /// `[search] query_rewrite` 开关快照（同上）。
+    pub query_rewrite: bool,
+    /// l0 生成 chat 槽（GenState 持有的同一条）。
+    pub gen_chat: crate::session_summary::ChatSlot,
+    /// 写入面 extractor/judge 双槽（DirectBackend 持有的同一条）。
+    pub write: WriteSlots,
+    /// dream 双客户端槽（调度器持有的同一条）。
+    pub dream: crate::dream_sched::DreamChatsSlot,
+    /// vision 客户端槽（采集调度器持有的同一条）。
+    pub vision: crate::ingest_sched::VisionSlot,
+    /// 启动生效值（文件基线 + 启动时库内文档叠加后——GET running
+    /// 视图的初值）。
+    pub effective0: LlmCfg,
+}
+
+/// 热刷新面：共享槽句柄 + 基线/开关快照。[`HotAttach::attach`] 登记
+/// 进进程级 Runtime；PUT/DELETE 保存成功后 [`HotSlots::reapply`] 按
+/// 「文件基线 + 新库内文档」重算生效配置并逐槽重建运行客户端。
+pub struct HotSlots {
+    base: LlmCfg,
+    dims: usize,
+    gov: crate::governance::GovernanceCfg,
+    query_rewrite: bool,
+    gen_chat: crate::session_summary::ChatSlot,
+    write: WriteSlots,
+    dream: crate::dream_sched::DreamChatsSlot,
+    vision: crate::ingest_sched::VisionSlot,
+    /// 当前生效 LlmCfg（GET running 视图单源；启动初值 + 每次刷新更新）。
+    effective: std::sync::RwLock<LlmCfg>,
+}
+
+impl HotAttach {
+    /// 登记进进程级 Runtime（后登记者持刷新权——生产单次；测试可
+    /// 覆盖）。文件基线与维度取自启动时 `init_and_apply` 存量。
+    pub(crate) fn attach(self) {
+        let (base, dims) = {
+            let rt = snapshot();
+            (rt.base.clone(), rt.dims)
+        };
+        update(|r| {
+            r.hot = Some(Arc::new(HotSlots {
+                base,
+                dims,
+                gov: self.gov,
+                query_rewrite: self.query_rewrite,
+                gen_chat: self.gen_chat,
+                write: self.write,
+                dream: self.dream,
+                vision: self.vision,
+                effective: std::sync::RwLock::new(self.effective0),
+            }));
+        });
+    }
+}
+
+impl HotSlots {
+    /// 按新库内文档逐槽重建运行客户端（构造失败 = 能力关闭单次 warn
+    /// ——与启动装配同口径的降级铁则）；同步生效快照与套用指纹。
+    pub(crate) fn reapply(&self, lt: &lingtai_memory::Lingtai, next: &SavedLlm) {
+        let mut llm = self.base.clone();
+        next.apply_to(&mut llm, self.dims);
+        crate::storage::apply_embedder_reranker(lt, &llm);
+        lt.set_query_rewriter(crate::storage::build_query_rewriter(
+            self.query_rewrite,
+            &llm,
+        ));
+        *self.gen_chat.write().unwrap_or_else(|e| e.into_inner()) =
+            crate::session_summary::build_chat(&llm);
+        *self.dream.write().unwrap_or_else(|e| e.into_inner()) =
+            crate::dream_sched::DreamChats::build(&llm);
+        *self.write.0.write().unwrap_or_else(|e| e.into_inner()) =
+            crate::storage::build_extractor(&self.gov, &llm);
+        *self.write.1.write().unwrap_or_else(|e| e.into_inner()) =
+            crate::storage::build_judge(&self.gov, &llm);
+        *self.vision.write().unwrap_or_else(|e| e.into_inner()) = llm
+            .vision
+            .as_ref()
+            .and_then(crate::ingest_sched::build_vision_client);
+        *self.effective.write().unwrap_or_else(|e| e.into_inner()) = llm;
+        update(|r| r.applied = next.fingerprint());
+    }
+
+    /// 当前生效快照（GET running 视图）。
+    pub(crate) fn effective(&self) -> LlmCfg {
+        self.effective
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// 测试装配便利：本 app 的 l0 chat 槽 + 哑写入面/dream/vision 槽
+///（governance 关闭时写入面刷新恒 None，哑槽等价）；文件基线取存量
+///（`init_with_ephemeral_key` 后 = 空基线）。
+pub fn attach_hot_for_test(st: &AppState) {
+    HotAttach {
+        gov: crate::governance::GovernanceCfg::default(),
+        query_rewrite: false,
+        gen_chat: st.session_summary.chat.clone(),
+        write: (
+            Arc::new(std::sync::RwLock::new(None)),
+            Arc::new(std::sync::RwLock::new(None)),
+        ),
+        dream: Arc::new(std::sync::RwLock::new(crate::dream_sched::DreamChats {
+            main: None,
+            small: None,
+        })),
+        vision: Arc::new(std::sync::RwLock::new(None)),
+        effective0: snapshot().base.clone(),
+    }
+    .attach();
 }
 
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
@@ -235,12 +374,15 @@ pub(crate) async fn init_and_apply(cfg: &mut ServeConfig, lt: &lingtai_memory::L
             "llm settings loaded from store (overrides [llm.*]; takes effect at startup)"
         );
     }
+    let llm_base = cfg.llm.clone();
     doc.apply_to(&mut cfg.llm, store_dims);
     update(|r| {
         r.secrets = secrets;
         r.key_source = Some(key_source);
         r.key_path = key_path;
         r.applied = applied;
+        r.base = llm_base;
+        r.dims = store_dims;
     });
 }
 
@@ -552,11 +694,16 @@ async fn get_settings(
         Ok(d) => (d, false),
         Err(_) => (SavedLlm::default(), true),
     };
+    let running = snapshot()
+        .hot
+        .as_ref()
+        .map(|h| running_view(&h.effective()))
+        .unwrap_or_else(|| st.system_config.llm_running.clone());
     (
         StatusCode::OK,
         Json(json!({
             "saved": saved_view(&doc),
-            "running": st.system_config.llm_running,
+            "running": running,
             "restart_required": restart_required(&rt, &doc),
             "vector_dims": st.system_config.vector_dims,
             "secrets_ready": rt.secrets.is_some(),
@@ -747,12 +894,17 @@ async fn put_settings(
             json!({ "slots": edit.slots, "cleared": edit.cleared }),
         )
         .await;
+        // 热刷新：按新文档重建运行槽位（未装配 = no-op，维持重启生效
+        // 旧语义）
+        if let Some(hot) = snapshot().hot.clone() {
+            hot.reapply(&st.lt, &next);
+        }
     }
     (
         StatusCode::OK,
         Json(json!({
             "saved": saved_view(&next),
-            "restart_required": restart_required(&rt, &next),
+            "restart_required": restart_required(&snapshot(), &next),
             "slots": edit.slots,
             "cleared": edit.cleared,
         })),
@@ -792,6 +944,10 @@ async fn delete_settings(
     }
     if let Err(e) = st.lt.store.delete_dream_state(KV_KEY).await {
         return crate::api::error_response(e);
+    }
+    // 热刷新：清空覆盖 → 全部槽位回文件基线（未装配 = no-op）
+    if let Some(hot) = snapshot().hot.clone() {
+        hot.reapply(&st.lt, &SavedLlm::default());
     }
     crate::api::audit_domain_event(
         &st,

@@ -169,7 +169,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # judge_confidence = true # 写入面置信度判定（缺省开）：配了 [llm.chat] 时由
 #                          # 模型在写入当次给分；关掉或无主模型 = 缺省 0.5。
 #                          # Web UI「系统设置」（/app/settings）保存的模型接入
-#                          # 设置存库并按槽覆盖 [llm.*]，重启后生效
+#                          # 设置存库并按槽覆盖 [llm.*]，保存后即时热加载生效
 #                          # procedural 恒豁免）
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-1 分数
 #                          # ≥ 此值 → 留人审；分数未归一，校准走 stats

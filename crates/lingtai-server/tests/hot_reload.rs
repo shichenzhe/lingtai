@@ -1,0 +1,228 @@
+//! 模型接入设置热加载行为测试：`PUT /api/system/settings/llm` 保存后
+//! 运行中的 LLM 槽位即时换新——不再要求重启。
+//!
+//! 全链单函数：热刷新槽挂 `llm_settings` 进程级全局态，同进程并行用例
+//! 互相覆盖会假红——503 起点 → 保存 chat 即时生效 → 换端点 → 清空回
+//! 基线的全链放在一个测试函数内串行完成。
+//!
+//! 消费面取证用 `GET /api/l0`（GenState.chat 槽——无 chat 且有
+//! transcripts 时 503、有 chat 时打真端点）；换端点与清空步骤前先播种
+//! 新行变缓存指纹（l0 缓存键于行内容指纹——指纹不变直接命中缓存不触
+//! LLM，证不了槽已换）。
+
+mod common;
+
+use common::DataDir;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
+use lingtai_server::auth::AuthIdentities;
+use lingtai_server::llm_settings;
+use lingtai_server::session_summary::GenState;
+use lingtai_server::{AppState, build_router_with_identities};
+use lingtai_types::model::NewTranscript;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const BOOTSTRAP: &str = "tok-hot-reload-bootstrap";
+
+/// 起组装态：文件基线无 [llm.*]（GenState 无 chat——生产「未配置
+/// chat」形态），governance 缺省关（写入面 extractor/judge 不注入）。
+fn state_with(dir: &Path) -> AppState {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:default",
+        "default",
+        None,
+    ));
+    AppState {
+        system_config: Default::default(),
+        lt,
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    }
+}
+
+/// 假 chat 端点：`/chat/completions` 恒回 `content`。
+async fn chat_server(content: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": content}}]
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// 播种本人（"default" = bootstrap 超管固定身份）transcripts。
+async fn upsert(lt: &Lingtai, machine: &str, session: &str, content: &str) {
+    lt.store
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: machine.into(),
+                project: "lingtai".into(),
+                session_id: session.into(),
+                agent: "claude-code".into(),
+                content: content.into(),
+                untrusted: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// 带超管 token 的请求（GET/PUT/DELETE 通用）。
+async fn call(
+    app: &axum::Router,
+    method_: &str,
+    uri: &str,
+    body: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder().method(method_).uri(uri);
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            b.header("authorization", format!("Bearer {BOOTSTRAP}"))
+                .body(Body::from(body.unwrap_or_default().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, v)
+}
+
+/// 热加载全链：保存 → 运行槽即时换新（l0 503→200）、换端点生效、
+/// 设置面 running/restart_required 反映热态、清空回基线。
+#[tokio::test]
+async fn settings_llm_hot_reload_updates_running_slots() {
+    llm_settings::init_with_ephemeral_key();
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let app = build_router_with_identities(
+        st.clone(),
+        Some(AuthIdentities::db_backed(
+            Some(BOOTSTRAP.into()),
+            lt.clone(),
+        )),
+    );
+    // 热刷新面装配（生产在 run()；此处登记本 app 的槽与文件基线）
+    llm_settings::attach_hot_for_test(&st);
+
+    upsert(&lt, "mac-1", "s-1", "第一行：迁移方案敲定。").await;
+
+    // 起点：无 chat 配置 + transcripts 在场 → l0 能力缺失 503
+    let (status, body) = call(&app, "GET", "/api/l0", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    // 保存 chat = 端点 A → 即时生效：l0 200 且请求打到 A
+    let a = chat_server("来自端点A的摘要。").await;
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/api/system/settings/llm",
+        Some(
+            &json!({"chat": {"base_url": a.uri(), "model": "gpt-x",
+            "api_key": "sk-hot-1111111111"}})
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["restart_required"], false,
+        "热加载后不应再要求重启：{body}"
+    );
+    let (status, body) = call(&app, "GET", "/api/l0", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["summary"], "来自端点A的摘要。", "{body}");
+    assert_eq!(
+        a.received_requests().await.unwrap().len(),
+        1,
+        "首次计算恰一次 LLM 调用（打到端点 A）"
+    );
+
+    // 换端点 B：先变缓存指纹（新行），保存后摘要来自 B
+    upsert(&lt, "mac-1", "s-2", "第二行：回滚脚本就绪。").await;
+    let b = chat_server("来自端点B的摘要。").await;
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/api/system/settings/llm",
+        Some(
+            &json!({"chat": {"base_url": b.uri(), "model": "gpt-x",
+            "api_key": "sk-hot-2222222222"}})
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "GET", "/api/l0", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["summary"], "来自端点B的摘要。",
+        "槽已换到端点 B（A 不再被调用）：{body}"
+    );
+    assert_eq!(
+        a.received_requests().await.unwrap().len(),
+        1,
+        "换端点后 A 不再有新请求"
+    );
+
+    // 设置面读数：running 反映端点 B（热态，非启动冻结值）、无待重启项
+    let (status, body) = call(&app, "GET", "/api/system/settings/llm", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restart_required"], false, "{body}");
+    assert_eq!(
+        body["running"]["chat"]["base_url"].as_str(),
+        Some(b.uri().as_str()),
+        "running 视图应反映热刷新后的生效值：{body}"
+    );
+
+    // 清空库内覆盖 → 回文件基线（无 chat）：变指纹后 l0 回 503
+    upsert(&lt, "mac-1", "s-3", "第三行：监控接好。").await;
+    let (status, body) = call(&app, "DELETE", "/api/system/settings/llm", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(&app, "GET", "/api/l0", None).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "清空后回文件基线（无 chat）→ 能力缺失 503：{body}"
+    );
+}

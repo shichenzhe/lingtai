@@ -1,7 +1,8 @@
 // 系统设置 · 模型接入（超管）：五个槽位（主模型 / 轻量模型 / 向量 / 重排 /
 // 视觉）各一张卡片——服务地址、模型名、访问密钥 + 测试连接 + 保存 /
 // 清除本项设置。配置文件的 [llm.*] 是基线，这里保存的整项覆盖，清除即回
-// 基线；保存写库内加密文档，重启后生效（页头提示待重启）。
+// 基线；保存写库内加密文档并热刷新运行中的客户端槽位——即时生效
+//（页头仅在热刷新面未装配的罕见形态提示待重启）。
 // 数据面：GET/PUT/DELETE /api/system/settings/llm、POST …/test（探测不落库，
 // 恒 200，结果内联）。密钥只在保存请求里明文出现一次，读接口只回「是否
 // 已设置」与尾 4 位；留空 = 沿用，「清除」= 显式清空。
@@ -38,7 +39,8 @@ const { banner } = app;
 
 const slotCfg = (slot) => state.view?.saved?.[slot] ?? state.view?.running?.[slot] ?? {};
 const hasOverride = (slot) => state.view?.saved?.[slot] != null;
-// 库内文档与本次进程生效值不一致 = 该槽有改动待重启
+// 库内文档与本次进程生效值不一致 = 该槽有改动待生效（热加载后
+// 恒一致——仅热刷新面未装配的罕见形态可见）
 const isPending = (slot) => JSON.stringify(state.view?.saved?.[slot] ?? null)
   !== JSON.stringify(state.view?.running?.[slot] ?? null);
 

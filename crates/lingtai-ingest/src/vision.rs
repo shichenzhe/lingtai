@@ -29,6 +29,7 @@ pub trait ImageDescriber: Send + Sync {
 }
 
 /// 原图 sha256 → 描述文本的目录缓存（键 = 原图指纹）。
+#[derive(Clone)]
 pub struct ImgDescCache {
     dir: std::path::PathBuf,
 }

@@ -65,9 +65,38 @@ pub struct GenState {
     pub sessions: usize,
     /// 产出行数上限（system prompt 注入 + 服务端钳制）。
     pub lines: usize,
-    /// chat 客户端（`[llm.chat]` 装配；None = 能力缺失 → 有 transcripts
-    /// 时 503，零 transcripts 的空响应不受影响）。
-    pub chat: Option<Arc<ChatClient>>,
+    /// chat 客户端槽（`[llm.chat]` 装配；槽内 None = 能力缺失 → 有
+    /// transcripts 时 503，零 transcripts 的空响应不受影响）。共享槽：
+    /// 模型接入设置保存后热刷新原地换新，飞行中的请求持旧值自然用完。
+    pub chat: ChatSlot,
+}
+
+/// l0 chat 共享槽（GenState 持有；serve 组合根收集句柄进热刷新面）。
+pub type ChatSlot = Arc<std::sync::RwLock<Option<Arc<ChatClient>>>>;
+
+/// 空槽。
+pub(crate) fn empty_chat_slot() -> ChatSlot {
+    Arc::new(std::sync::RwLock::new(None))
+}
+
+/// 按生效 `[llm.chat]` 建客户端（启动装配与热刷新共用单源）：建不出按
+/// "能力缺失"处理（单次 warn；端点届时 503）——与 dream 调度器同口径。
+pub(crate) fn build_chat(llm: &crate::LlmCfg) -> Option<Arc<ChatClient>> {
+    llm.chat.as_ref().and_then(|c| match ChatClient::new(c) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(e) => {
+            tracing::warn!(error = %e, "GET /api/l0 将 503：llm.chat 配置无效（单次提示）");
+            None
+        }
+    })
+}
+
+impl GenState {
+    /// 给定客户端建槽（测试直构注入 wiremock 客户端用；生产装配走
+    /// [`GenState::build`]）。
+    pub fn chat_slot(chat: Option<Arc<ChatClient>>) -> ChatSlot {
+        Arc::new(std::sync::RwLock::new(chat))
+    }
 }
 
 impl Default for GenState {
@@ -76,7 +105,7 @@ impl Default for GenState {
             enabled: true,
             sessions: 8,
             lines: 15,
-            chat: None,
+            chat: empty_chat_slot(),
         }
     }
 }
@@ -85,18 +114,11 @@ impl GenState {
     /// 从 `[gen]` + `[llm]` 配置装配（`run()` 启动消费）。chat 建不出按
     /// "能力缺失"处理（单次 warn；端点届时 503）——与 dream 调度器同口径。
     pub fn build(cfg: &crate::GenCfg, llm: &crate::LlmCfg) -> Self {
-        let chat = llm.chat.as_ref().and_then(|c| match ChatClient::new(c) {
-            Ok(client) => Some(Arc::new(client)),
-            Err(e) => {
-                tracing::warn!(error = %e, "GET /api/l0 将 503：llm.chat 配置无效（单次提示）");
-                None
-            }
-        });
         Self {
             enabled: cfg.l0,
             sessions: cfg.l0_sessions,
             lines: cfg.l0_lines,
-            chat,
+            chat: Arc::new(std::sync::RwLock::new(build_chat(llm))),
         }
     }
 }
@@ -225,7 +247,7 @@ pub(crate) async fn view(
     }
 
     // LLM 路径：chat 缺失 / 调用失败 / 空产出 → 如实 503
-    let Some(chat) = g.chat.as_ref() else {
+    let Some(chat) = g.chat.read().unwrap_or_else(|e| e.into_inner()).clone() else {
         return unavailable("llm.chat not configured");
     };
     // 输入侧脱敏（必过滤，无开关）→ 序列化 → 截断（先脱敏后截断，A1 同款）

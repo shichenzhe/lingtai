@@ -954,17 +954,19 @@ module.exports = async (ctx) => {
     await page.click(`${chat} button[type="submit"]`);
     await page.waitForFunction((sel) => {
       const c = document.querySelector(sel);
-      return c?.querySelector("[data-source]")?.textContent.includes("系统设置") && !c.querySelector("[data-pending]").hidden;
+      return c?.querySelector("[data-source]")?.textContent.includes("系统设置");
     }, chat, { timeout: 10000 });
     const afterSave = (await api("/api/system/settings/llm")).json;
     const dom = await page.content();
     check(
-      "系统设置：保存后存库（读接口只回「已设置」与尾号）、卡片标「来自系统设置 / 待重启生效」、页面出重启提示",
+      "系统设置：保存后存库（读接口只回「已设置」与尾号）、卡片标「来自系统设置」、热加载即时生效（无重启提示）",
       puts.length === 1 && puts[0].chat?.model === "probe-model" && puts[0].chat?.api_key === "sk-test-1234567890"
         && afterSave.saved.chat?.api_key_set === true && afterSave.saved.chat?.api_key_hint === "…7890"
-        && afterSave.restart_required === true
-        && !dom.includes("sk-test-1234567890"),
-      JSON.stringify([puts[0], afterSave.saved.chat, afterSave.restart_required]),
+        && afterSave.restart_required === false
+        && afterSave.running?.chat?.model === "probe-model"
+        && !dom.includes("sk-test-1234567890")
+        && !dom.includes("data-restart"),
+      JSON.stringify([puts[0], afterSave.saved.chat, afterSave.restart_required, afterSave.running?.chat?.model]),
     );
 
     // 密钥留空再保存 = 沿用已存密钥；测试连接不带已存密钥明文、结果页内可见
@@ -1182,6 +1184,33 @@ module.exports = async (ctx) => {
     const to = await who(".kv [data-user='dana']");
     check("交接单详情：受赠人显示姓名", to?.text === "达娜", JSON.stringify(to));
     await page.context().close();
+
+    // 非超管视角的同事姓名：同队成员经 /api/me/peers 进入姓名表
+    await seed("/api/users", { method: "POST", body: JSON.stringify({ username: "fay", display_name: "费伊" }) });
+    const fay = (await seed("/api/users/fay/reset-token", { method: "POST" })).json.token;
+    await seed("/api/teams", { method: "POST", body: JSON.stringify({ code: "peers", name: "同侪团队" }) });
+    for (const u of ["dana", "fay"]) {
+      await seed(`/api/teams/team%3Apeers/members/${u}`, {
+        method: "PUT", body: JSON.stringify({ role: "writer" }),
+      });
+    }
+    const h2 = await seed("/api/handoffs", {
+      method: "POST",
+      body: JSON.stringify({
+        to_user: "dana", from_machine: "mac-9", from_agent: "claude-code",
+        note: { state: "s", decisions: "d", next_steps: "n", pitfalls: "p" },
+        docs: [], memory_snapshots: [], session_refs: [],
+      }),
+    }, fay);
+    const danaPage = await openApp("console-peers", "/app/handoffs", `.lt-table tbody tr[data-x="${h2.json.id}"]`);
+    const fromName = await danaPage.evaluate((id) =>
+      document.querySelector(`.lt-table tbody tr[data-x="${id}"] td:nth-child(2) [data-user="fay"]`)?.textContent.trim() ?? null, h2.json.id);
+    check(
+      "交接单：非超管看得到同队同事的姓名（/api/me/peers 进姓名表）",
+      fromName === "费伊",
+      JSON.stringify(fromName),
+    );
+    await danaPage.context().close();
   }
   // ---- K. 溯源指针链接：记忆详情页 → 会话详情页（指针径带 owner=范围所有者） ----
   {

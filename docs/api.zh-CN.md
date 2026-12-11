@@ -339,7 +339,7 @@
 
 - **project-team**——promote L2 的目标解析表：`PUT` body `{team}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。`PUT` 挂 GitLab 式天花板校验（目标 team 为 private 且 project 档位更开放 → **409**，形状见下）。
 - **teams / projects（实体）**——团队即 `team:<代码>`、项目即 `project:<代码>`：代码在建时录入（校验 + 唯一，重名 409 带 `field: "code"`，界面据此落到代码字段）且不可改；**名称必填**（清单与范围标签靠它显示），可与备注、可见性一起编辑（「编辑团队信息」/「编辑项目信息」）。项目至多归属一个团队（映射表以项目为主键），也可暂不归属——界面有「未归属项目」入口，重新挂回走编辑。天花板：项目不得比所属团队更开放（改归属时相对新团队判）。删除有守卫：团队仍被项目引用 → 409 `{projects}`，项目范围下仍有记忆 → 409 `{memories}`；两种行都带 `modified_at`。
-- **模型接入设置**——五个槽位作为覆盖文档存库，**重启后生效**（`restart_required` = 库内文档指纹与启动时套用的指纹不一致；设置页对待生效的槽位打标）。嵌入模型的 `dims` 锁定为库内向量维度。主密钥取 `[security] secrets_key`，缺省 `<data_dir>/secrets.key`（自动生成，0600）——须随数据库一起备份，多节点部署须显式配置同一把；主密钥不可用时设置页只读（`secrets_ready: false`）。`/app/settings` 页的数据面。
+- **模型接入设置**——五个槽位作为覆盖文档存库，**保存后即时生效**（热刷新：运行中的客户端槽位——检索 embedder/reranker/查询改写、L0 chat、写入面 extractor/judge、dream 双模型、采集 vision——原地重建；飞行中的请求持旧客户端跑完）。`restart_required` 仅在热刷新面未装配的罕见形态（如测试 app）保持 `true`（库内文档指纹与上次套用指纹不一致）。嵌入模型的 `dims` 锁定为库内向量维度。主密钥取 `[security] secrets_key`，缺省 `<data_dir>/secrets.key`（自动生成，0600）——须随数据库一起备份，多节点部署须显式配置同一把；主密钥不可用时设置页只读（`secrets_ready: false`）。`/app/settings` 页的数据面。
 - **teams**——成员名册是授权数据（决定 `team:<name>` 子树的可见主体）：档位缺行时读 `internal`；成员行 `{team, user, role, created_at, modified_at}` 升序；`PUT` body `{role}` 做 UPSERT 并返回行 DTO；`DELETE` 幂等 204。审计 `team.member_added` / `team.member_role_changed` / `team.member_removed`。
 - **scope-meta**——档位写入面：`PUT` body `{visibility}` 做 UPSERT 并返回 `{scope, visibility}`，天花板校验、违例 409 列明细；`DELETE` 删行 = 回退缺省 `internal`（project 侧视同调档 internal 校验），幂等 204。审计 `scope_meta.visibility_changed`。
 - **`/api/audit` kind 白名单**——审计浏览的 `kind` 过滤是**闭集白名单**（`AUDIT_KINDS`，66 项）：组合根聚合各域事件常量（memories / memory 提案-反馈-到期 / conflicts / monitor-retention / user 账号族含 `user.login_failed` 与 `user.purged` / dream 十一 pass / webhook 族含 `webhook.skipped`+`webhook.disabled` / entities / team+scope-meta / handoffs / `transcripts.purged`）；未知 kind → **400**，绝不静默空集。白名单漏列的 kind 仍全量可见（漏 = 损失过滤面不损失可见性）；新增事件 kind 落库须同批同步本表。
@@ -388,6 +388,7 @@ HTTP/1.1 409 Conflict
 **自助面 `/api/me`**——token 持有者本人的面；身份取认证态（路径**零参数**——不存在「探测别人 id」的面），超管同样走此面（管理面 `PATCH /api/users/{u}` 保留不动；审计 `actor` 字段区分操作方）：
 
 - `GET /api/me/tokens` ——调用者本人 token 元数据 `[{id, label, created_at}]`，与超管列表同一 `TokenDto` 契约（无 hash 无明文——凭证等价物不出存储）；
+- `GET /api/me/peers` ——本人的同事姓名表：`{peers: [{username, display_name}]}`，覆盖**本人 + 所在团队的全部成员**，按用户名排序（`display_name` 未登记为 `null`，工作台回落用户名）。团队成员关系对成员本就可见（团队页即成员清单），不开全量用户目录：他队成员与陌生用户不出面。
 - `GET /api/me/profile` ——`{username, display_name, email, created_at, disabled_at}` + additive `is_super`（取认证态而非档案列；/app 工作台侧边栏消费它裁剪管理组）+ `has_profile`——档案表单初值数据源。**有效凭据恒 200**：bootstrap 超管（`[server] auth_token`）是不入 `users` 表的配置身份（保留名 `default` 不可建），答 `has_profile: false`、档案列全 `null`、`is_super` 取认证态——本面上 401 只表示「无身份」；
 - `PATCH /api/me/profile` body `{display_name?, email?}` ——逐字段 PATCH 语义：**缺键保旧**，传字符串即覆盖（空串清列）；响应 200 + 服务端权威终态；审计 `user.profile_updated`（payload 镜像请求；`actor = human:<本人>`——与超管面同 kind 事件，经 actor 区分操作方）。LDAP 用户可编辑本地列；密码面维持上游教义。没有档案行的身份（bootstrap 超管）答 **404**——零写入、零审计；
 - **鉴权关 = 恒 401**：与 stats 的「已认证全局门」（信任态开放）不同，`/api/me` 面是身份绑定面——无身份即无「本人」，无鉴权部署同样答 401。（这种形态由工作台自行处理：侧栏摘掉「个人设置」入口，直开 `/app/profile` 显示说明而不是跳走。）
@@ -648,7 +649,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：五格式 + mem0/OpenMemory 两 JSON 导出格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属；`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——单叶命令 `ingest` 见下行 |
-| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
+| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。`--follow` 持续采集：每轮完成把本轮开始时刻作为下一轮增量水位线（mtime 全精度比较），`--follow-interval` 轮询间隔缺省 30 秒，Ctrl-C 退出。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `lingtai-<id>：description`（`--scope` / `--max-lines` 缺省 200、钳 1..200；hooks 会话注入源，与 `skill_list` 工具同源） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省 86400；原文直出、空结果零输出——hook 零噪音契约） |

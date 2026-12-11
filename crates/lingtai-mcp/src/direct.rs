@@ -64,12 +64,27 @@ pub struct DirectBackend {
     auto_review: Option<lingtai_memory::AutoReviewPolicy>,
     /// 写入面原子化抽取器（R4-D1：`memory_add` 长文本 → N 条原子事实，
     /// 拆分非覆盖全走 pending 门；serve 从 `[governance] extract_on_add`
-    /// + `[llm.chat]` 双重闸注入；None = 关——原文单条直通零漂移）。
-    extractor: Option<std::sync::Arc<crate::extract::AddExtractor>>,
+    /// + `[llm.chat]` 双重闸注入；槽内 None = 关——原文单条直通零漂移）。
+    ///
+    /// 共享槽：模型接入设置保存后热刷新换新，飞行中的请求持旧值自然用完释放。
+    extractor: ExtractorSlot,
     /// 置信度判定器（`[governance] judge_confidence` + `[llm.chat]` 注入；
-    /// None = 无判定——写入面置信度取缺省分）。客户端自报的
+    /// 槽内 None = 无判定——写入面置信度取缺省分）。客户端自报的
     /// `confidence` 恒不采信，见 [`Self::resolve_confidence`]。
-    judge: Option<std::sync::Arc<dyn crate::judge::ConfidenceJudge>>,
+    judge: JudgeSlot,
+}
+
+/// 写入面抽取器共享槽（serve 装配建槽注入；热刷新写槽）。
+pub type ExtractorSlot =
+    std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<crate::extract::AddExtractor>>>>;
+
+/// 写入面置信度判定器共享槽（同 [`ExtractorSlot`]）。
+pub type JudgeSlot =
+    std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn crate::judge::ConfidenceJudge>>>>;
+
+/// 读槽瞬像：读锁内 clone（不跨 await 持锁）。
+pub(crate) fn slot_take<T: Clone>(slot: &std::sync::RwLock<Option<T>>) -> Option<T> {
+    slot.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 impl DirectBackend {
@@ -87,30 +102,40 @@ impl DirectBackend {
             default_scope: default_scope.into(),
             owner: owner.into(),
             auto_review,
-            extractor: None,
-            judge: None,
+            extractor: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            judge: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
     /// builder：注入写入面置信度判定器（serve 组合根消费——缺省 None =
     /// 无判定零调用，既有调用点零改动）。
     pub fn with_judge(
-        mut self,
+        self,
         judge: Option<std::sync::Arc<dyn crate::judge::ConfidenceJudge>>,
     ) -> Self {
-        self.judge = judge;
+        *self.judge.write().unwrap_or_else(|e| e.into_inner()) = judge;
         self
+    }
+
+    /// 判定器槽句柄（serve 组合根收集进热刷新面用；builder 后值不变）。
+    pub fn judge_slot(&self) -> JudgeSlot {
+        std::sync::Arc::clone(&self.judge)
     }
 
     /// builder：注入写入面原子化抽取器（M102 R4-D1；serve 组合根
     /// `extract_on_add && [llm.chat]` 双重闸通过后调用——缺省 None =
     /// 关闭零漂移，既有调用点零改动）。
     pub fn with_extractor(
-        mut self,
+        self,
         extractor: Option<std::sync::Arc<crate::extract::AddExtractor>>,
     ) -> Self {
-        self.extractor = extractor;
+        *self.extractor.write().unwrap_or_else(|e| e.into_inner()) = extractor;
         self
+    }
+
+    /// 抽取器槽句柄（同 [`Self::judge_slot`]）。
+    pub fn extractor_slot(&self) -> ExtractorSlot {
+        std::sync::Arc::clone(&self.extractor)
     }
 
     /// 缺省便利构造：`default_scope="personal:default"` / `owner="default"`
@@ -222,7 +247,7 @@ impl DirectBackend {
         title: Option<&str>,
         body: &str,
     ) -> (f64, bool) {
-        let Some(judge) = &self.judge else {
+        let Some(judge) = slot_take(&self.judge) else {
             return (crate::judge::DEFAULT_ADD_CONFIDENCE, true);
         };
         match judge
@@ -594,7 +619,8 @@ impl MemoryBackend for DirectBackend {
         // 与 LLM 失败（fail-open）均落原文单条现状路径。req 字段借用作
         // 式：type_ 已解析、其余在两臂各取所需（原文臂 move req 全字段）。
         let type_ = MemoryType::from_str(&req.type_)?;
-        if let Some(ex) = &self.extractor
+        let ex = slot_take(&self.extractor);
+        if let Some(ex) = ex
             && ex.should_extract(&req.body)
         {
             match ex.extract(&req.body).await {

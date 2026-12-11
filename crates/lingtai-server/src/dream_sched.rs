@@ -62,16 +62,26 @@ pub const ENCODE_BATCH: usize = 20;
 /// dream 双客户端。路由表（对齐 Graphiti 口径）：
 /// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
-struct DreamChats {
-    main: Option<Arc<ChatClient>>,
-    small: Option<Arc<ChatClient>>,
+#[derive(Clone)]
+pub(crate) struct DreamChats {
+    pub(crate) main: Option<Arc<ChatClient>>,
+    pub(crate) small: Option<Arc<ChatClient>>,
+}
+
+/// dream 双客户端共享槽（spawn 建槽；模型接入设置保存后热刷新按新
+/// 配置重建——tick 轮首读瞬像，飞行中的轮持旧值跑完）。
+pub(crate) type DreamChatsSlot = std::sync::Arc<std::sync::RwLock<DreamChats>>;
+
+/// 槽瞬像（读锁内 clone，不跨 await 持锁）。
+fn chats_now(slot: &DreamChatsSlot) -> DreamChats {
+    slot.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 impl DreamChats {
     /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
     /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = 无
     /// dream）。
-    fn build(llm: &crate::LlmCfg) -> Self {
+    pub(crate) fn build(llm: &crate::LlmCfg) -> Self {
         let main: Option<Arc<ChatClient>> = llm.chat.as_ref().and_then(|c| {
             match ChatClient::new(c) {
                 Ok(client) => Some(Arc::new(client)),
@@ -113,8 +123,7 @@ impl DreamChats {
 #[derive(Clone)]
 struct DreamLoop {
     lt: Arc<lingtai_memory::Lingtai>,
-    chat_main: Option<Arc<ChatClient>>,
-    chat_small: Option<Arc<ChatClient>>,
+    chats: DreamChatsSlot,
     default_user: String,
     audit_sample: usize,
     audit_auto_confidence: Option<f64>,
@@ -150,6 +159,18 @@ struct DreamLoop {
 /// link → entity → promote 同轮）。
 /// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
+    let slot: DreamChatsSlot =
+        std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
+    spawn_dream_scheduler_with_chat_slot(state, cfg, slot)
+}
+
+/// [`spawn_dream_scheduler`] 的槽注入形态（serve 组合根用：槽句柄同时
+/// 收集进模型接入热刷新面；其余调用面走旧签名——行为零漂移）。
+pub(crate) fn spawn_dream_scheduler_with_chat_slot(
+    state: AppState,
+    cfg: &ServeConfig,
+    chats: DreamChatsSlot,
+) -> tokio::task::JoinHandle<()> {
     // 0 = off：返回 trivial 任务保 JoinHandle 签名（同
     // 下文「两级全 0」分支的返回值手法——单次日志后即完成，测试 abort
     // 已完成任务是 no-op）。置于 ChatClient 构建之前：调度整体关闭时
@@ -203,10 +224,9 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
     // 0 已在函数首分流为 off；此钳制对非 0 值仅防御性保留（u64 无分数
     // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
-    // 配置在进程生命周期内不变：客户端建一次复用；建不出来按"能力关闭"处理
-    // （单客户端 → DreamChats 双客户端——判别/抽取面走
-    // chat_small，缺省/无效 fallback 主模型同一 Arc 实例，零漂移）
-    let chats = DreamChats::build(&cfg.llm);
+    // 客户端槽化：热刷新按新配置重建槽（轮首读瞬像）；建不出来按
+    // "能力关闭"处理（判别/抽取面走 chat_small，缺省/无效 fallback
+    // 主模型同一 Arc 实例，零漂移）
     // 启动 info 日志字段（additive）：chat_small 是否显式配置
     let chat_small_configured = cfg.llm.chat_small.is_some();
     sched::spawn_tick_loop(
@@ -214,30 +234,23 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
         schedule_secs,
         "dream scheduler: tick 外层失败（不可达——pass 级错误已在轮内逐臂消化，不外抛）",
         move || {
-            // 解构双客户端——None 分支沿用原逻辑仅判 main（build
-            // 恒等式：small 与 main 同 Some 同 None，无主模型 = 双 None）
-            let DreamChats {
-                main: chat_main,
-                small: chat_small,
-            } = chats;
-            let chat_main = match chat_main {
-                Some(chat) => Some(chat),
-                None => {
-                    if decay_soft_days == 0 && decay_hard_days == 0 {
-                        tracing::warn!(
-                            schedule_secs,
-                            "dream 跳过：未配置 llm.chat 且衰减级关闭（单次提示；配置后重启生效）"
-                        );
-                        return None;
-                    }
+            // 槽瞬像判主模型在场（build 恒等式：small 与 main 同 Some 同
+            // None，无主模型 = 双 None）——warn 分支与原逻辑逐字同形
+            let chat_present = chats_now(&chats).main.is_some();
+            if !chat_present {
+                if decay_soft_days == 0 && decay_hard_days == 0 {
                     tracing::warn!(
                         schedule_secs,
-                        "dream LLM 五级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
-                         （单次提示；配置后重启生效）"
+                        "dream 跳过：未配置 llm.chat 且衰减级关闭（单次提示；配置后保存模型接入设置即生效）"
                     );
-                    None
+                    return None;
                 }
-            };
+                tracing::warn!(
+                    schedule_secs,
+                    "dream LLM 五级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
+                     （单次提示；配置后保存模型接入设置即生效）"
+                );
+            }
             tracing::info!(
                     schedule_secs,
                     default_user = %default_user,
@@ -270,8 +283,7 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
                 );
             Some(DreamLoop {
                 lt,
-                chat_main,
-                chat_small,
+                chats,
                 default_user,
                 audit_sample,
                 audit_auto_confidence,
@@ -308,10 +320,15 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
 /// clear（run_id 与十 pass 语义注释随臂原文平移）；pass 级错误逐臂
 /// warn 消化在轮内——恒 Ok，不外抛到循环层。
 async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
+    // 轮首槽瞬像：本轮整轮持有（热刷新换槽不打断进行中的轮——下一轮
+    // 取新值）；chat_main/chat_small 与原轮体 owned 局部同形，后续零漂移
+    let DreamChats {
+        main: chat_main,
+        small: chat_small,
+    } = chats_now(&st.chats);
     let DreamLoop {
         lt,
-        chat_main,
-        chat_small,
+        chats: _,
         default_user,
         audit_sample,
         audit_auto_confidence,
@@ -1035,8 +1052,10 @@ mod dispatch_lock_tests {
         // false）——十臂逐名入臂即返回，零事件零写入零 LLM。
         let st = DreamLoop {
             lt: Arc::clone(&lt),
-            chat_main: None,
-            chat_small: None,
+            chats: std::sync::Arc::new(std::sync::RwLock::new(super::DreamChats {
+                main: None,
+                small: None,
+            })),
             default_user: "default".into(),
             audit_sample: 0,
             audit_on_write: true,

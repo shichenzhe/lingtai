@@ -295,3 +295,82 @@ async fn user_create_duplicate_username_409_with_code() {
         "人读消息点名冲突用户名：{v}"
     );
 }
+
+// ---- /api/me/peers：普通用户的同事姓名表 ----
+
+/// 建号（可选姓名）并取回 token（唯一一次可见）。
+async fn create_named(app: &axum::Router, boot: &str, u: &str, name: Option<&str>) -> String {
+    let payload = match name {
+        Some(n) => format!(r#"{{"username":"{u}","display_name":"{n}"}}"#),
+        None => format!(r#"{{"username":"{u}"}}"#),
+    };
+    let resp = bearer(app, boot, "POST", "/api/users", &payload).await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "建号 {u} 应 201");
+    json_body(resp).await["token"]
+        .as_str()
+        .expect("建号响应应含 token")
+        .to_string()
+}
+
+/// 非超管的可见姓名 = 本人 + 所在团队成员（成员关系对成员本就可见——团队页
+/// 就是成员清单，不开全量用户目录）；姓名未登记回 null（界面回落用户名）；
+/// 他队成员与陌生用户不在列。无身份 401。
+#[tokio::test]
+async fn me_peers_lists_teammates_and_self_only() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+
+    let dana = create_named(&app, BOOTSTRAP, "dana", Some("达娜")).await;
+    let erin = create_named(&app, BOOTSTRAP, "erin", None).await;
+    let _frank = create_named(&app, BOOTSTRAP, "frank", Some("弗兰克")).await;
+
+    use lingtai_store::backend::Role;
+    for (team, user) in [
+        ("team:alpha", "dana"),
+        ("team:alpha", "erin"),
+        ("team:beta", "frank"),
+    ] {
+        lt.store
+            .upsert_team_member(team, user, Role::Writer)
+            .await
+            .unwrap();
+    }
+
+    async fn peers(app: &axum::Router, token: &str) -> Vec<serde_json::Value> {
+        let resp = bearer(app, token, "GET", "/api/me/peers", "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "有身份应 200");
+        json_body(resp).await["peers"].as_array().unwrap().clone()
+    }
+
+    // dana 视角：本人 + 同队 erin；他队 frank 不在列
+    let mut got: Vec<(String, Option<String>)> = peers(&app, &dana)
+        .await
+        .into_iter()
+        .map(|v| {
+            (
+                v["username"].as_str().unwrap().to_string(),
+                v["display_name"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![("dana".into(), Some("达娜".into())), ("erin".into(), None),],
+        "同事姓名表 = 本人 + 同团队成员（未登记者回 null）：{got:?}"
+    );
+
+    // erin 视角同队（对称可见）
+    let names: Vec<String> = peers(&app, &erin)
+        .await
+        .into_iter()
+        .map(|v| v["username"].as_str().unwrap().to_string())
+        .collect();
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, vec!["dana".to_string(), "erin".to_string()]);
+
+    // 无身份 401
+    let resp = bearer(&app, "", "GET", "/api/me/peers", "").await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

@@ -134,7 +134,7 @@ async fn l0_fresh_compute_redacts_input_and_caches_until_recapture() {
     let data = DataDir::new();
     let (server, chat) = chat_returning("第一行：迁移方案敲定。\n第二行：回滚脚本就绪。").await;
     let gen_state = GenState {
-        chat: Some(chat),
+        chat: GenState::chat_slot(Some(chat)),
         ..GenState::default()
     };
     let st = state_with(data.path(), gen_state);
@@ -248,7 +248,7 @@ async fn l0_empty_transcripts_returns_empty_form_without_llm() {
     let data = DataDir::new();
     let (server, chat) = chat_returning("不应被调用").await;
     let gen_state = GenState {
-        chat: Some(chat),
+        chat: GenState::chat_slot(Some(chat)),
         ..GenState::default()
     };
     let st = state_with(data.path(), gen_state);
@@ -290,7 +290,7 @@ async fn l0_insufficient_sessions_returns_all_present() {
     let data = DataDir::new();
     let (server, chat) = chat_returning("三会话摘要。").await;
     let gen_state = GenState {
-        chat: Some(chat),
+        chat: GenState::chat_slot(Some(chat)),
         ..GenState::default()
     };
     let st = state_with(data.path(), gen_state);
@@ -347,7 +347,7 @@ async fn l0_llm_failure_returns_503() {
         .mount(&server)
         .await;
     let gen_state = GenState {
-        chat: Some(Arc::new(
+        chat: GenState::chat_slot(Some(Arc::new(
             ChatClient::new(&ChatCfg {
                 base_url: server.uri(),
                 model: "test-chat-model".into(),
@@ -355,7 +355,7 @@ async fn l0_llm_failure_returns_503() {
                 enable_thinking: None,
             })
             .unwrap(),
-        )),
+        ))),
         ..GenState::default()
     };
     let st2 = state_with(data.path(), gen_state);
@@ -383,7 +383,7 @@ async fn l0_output_redacted_and_clamped_to_lines() {
     let raw = format!("回显密钥 sk-ant-api03-zzzzzzzzzzzzzzzz9999\n{twenty}");
     let (server, chat) = chat_returning(raw.trim_end()).await;
     let gen_state = GenState {
-        chat: Some(chat),
+        chat: GenState::chat_slot(Some(chat)),
         ..GenState::default()
     };
     let st = state_with(data.path(), gen_state);
@@ -468,7 +468,7 @@ async fn l0_owner_scoped_window_and_cache_isolated_per_user() {
     let data = DataDir::new();
     let (server, chat) = chat_returning("本人的会话摘要。").await;
     let gen_state = GenState {
-        chat: Some(chat),
+        chat: GenState::chat_slot(Some(chat)),
         ..GenState::default()
     };
     let st = state_with(data.path(), gen_state);

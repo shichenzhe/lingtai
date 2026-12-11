@@ -1433,6 +1433,9 @@ fn scope_values_render_through_scope_module() {
             ][..],
         ),
         ("static/js/memories.js", &["scopeHtml", "scopeOptions"][..]),
+        // 同事姓名是姓名表的第四来源——非超管也取得到；标记锁定调用
+        // 形态（裸路径串会被注释里的同名提及骗过——变异核验发现）
+        ("static/js/common.js", &[r#"api("/api/me/peers")"#][..]),
         (
             "static/js/search.js",
             &["scopeHtml", "list=\"scope-options\""][..],
