@@ -382,7 +382,7 @@ fn wire(
     }
     // 检索图路已废弃（A/B 判负 MRR -19.4%
     // 且与权重无关）——[search] graph_weight / edge_weight_floor 两键
-    // 随之移除。[search] 不拒未知键：残留两键被静默忽略、无任何效果。
+    // 随之移除；配置结构体拒未知键，残留两键在配置解析层即报错指名。
     // RRF 两路权重：NaN 属配置错误，启动明确报错（负值不拦——
     // 钳 0 = 该路零贡献，语义明确）
     validate_search_road_weights(&cfg)?;

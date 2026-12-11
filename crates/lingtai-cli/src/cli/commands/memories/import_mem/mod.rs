@@ -6,12 +6,11 @@
 //! mtime（epoch 秒）→ source 键 `import:<fmt>:<rel>#<n>`（跨文件唯一，
 //! n 为文件内拆条序号）→ 逐条 `POST /api/memories/upsert-by-source`。
 //!
-//! **body 形态以 watch.rs 消费方为准逐字段对齐**（source/title/body/type/
+//! **body 形态按端点契约逐字段对齐**（source/title/body/type/
 //! scope/tags/mtime）：直 active、confidence 0.6、source 键幂等；`mtime` 是
-//! f64 epoch 秒（端点契约与 watch 推送同形——spec §2 的「mtime RFC3339」
-//! 措辞在通道契约前让位，见任务报告）。
+//! f64 epoch 秒（spec §2 的「mtime RFC3339」措辞在通道契约前让位）。
 //!
-//! 计数语义（客户端先行内容比对守门，watch push 同款）：预检拉全量
+//! 计数语义（客户端先行内容比对守门）：预检拉全量
 //! active 条目建 source→body 映射；同 source 且 body 相同 → 不发请求计
 //! 「unchanged」（服务端内容比对守门的客户端镜像——发了也是 no-op）；
 //! 否则 POST，按响应分计：`created` → imported、`skipped_stale` → skipped、
@@ -38,11 +37,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::cli::args::ImportArgs;
-use crate::cli::commands::watch;
+use crate::cli::commands::list_active;
 use crate::cli::i18n::{ct, ctf};
 use parsers::{Format, ParsedEntry, parse_file, parse_file_with_format};
 
-/// 单请求整体超时（watch/ingest 同额）。
+/// 单请求整体超时（与 ingest 同额）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// source 键前缀（非 `lt:` 前缀合法惰性；服务端
 /// `memories_by_source_prefix("import:")` 现成认领口）。
@@ -50,7 +49,7 @@ const SOURCE_PREFIX: &str = "import:";
 /// `--type` 缺省（spec §1）。
 const DEFAULT_TYPE: &str = "semantic";
 
-/// upsert-by-source 端点响应（watch.rs `UpsertResponse` 同款；`status` 键
+/// upsert-by-source 端点响应（`status` 键
 /// 不消费——governance 门禁落 pending 的如实透出对导入方不可操作）。
 #[derive(Debug, Deserialize)]
 struct UpsertResponse {
@@ -95,7 +94,7 @@ struct FileStat {
     failed: Option<String>,
 }
 
-/// 子命令入口：服务端定位同 ingest/watch 链（`LINGTAI_URL`/`LINGTAI_TOKEN`
+/// 子命令入口：服务端定位同 ingest 链（`LINGTAI_URL`/`LINGTAI_TOKEN`
 /// env > `~/.lingtai/config.toml` > 默认/不发送），编排走 [`run_with`]。
 pub fn run(args: ImportArgs) -> Result<()> {
     let ImportArgs {
@@ -240,9 +239,9 @@ pub(crate) async fn run_with(
             .build()
             .context("构造 HTTP 客户端失败")?;
         // 预检：拉全量 active 条目（跨 scope）建 import: source → body 映射
-        // ——内容比对守门（watch push 同款；列表窗 = watch 分页上限，窗外
+        // ——内容比对守门；列表窗 = 分页上限，窗外
         // 条目照常 POST，仅计数归 updated 而非 unchanged——写正确性不受影响）
-        let existing: HashMap<String, String> = watch::list_all_active(&client, base, None)
+        let existing: HashMap<String, String> = list_active::list_all_active(&client, base, None)
             .await
             .context("import 预检拉取 /api/memories 失败")?
             .into_iter()
@@ -420,7 +419,7 @@ fn collect_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// 文件相对根的 POSIX 形路径（目录根 strip_prefix；单文件根取文件名——
-/// 绝不把绝对路径带进 source 键；分隔符统一 `/`，watch `lt:file:` 键同口径）。
+/// 绝不把绝对路径带进 source 键；分隔符统一 `/`，`lt:file:` 键同口径）。
 fn rel_of(root: &Path, file: &Path) -> String {
     let rel = match file.strip_prefix(root) {
         Ok(p) if !p.as_os_str().is_empty() => p,
@@ -430,7 +429,7 @@ fn rel_of(root: &Path, file: &Path) -> String {
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-/// 文件 mtime → epoch 秒（watch::file_mtime 同形；本模块私有——watch 零改动）。
+/// 文件 mtime → epoch 秒（与历史同步实现的 file_mtime 同形；本模块私有）。
 fn file_mtime(path: &Path) -> Result<f64> {
     let t = std::fs::metadata(path)
         .with_context(|| format!("stat {}", path.display()))?

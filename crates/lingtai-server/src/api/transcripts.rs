@@ -8,12 +8,13 @@ use axum::response::{IntoResponse, Response};
 use lingtai_dream::encode::{DEFAULT_OWNER, truncate_chars};
 use lingtai_store::backend::{TimeRange, TranscriptFilter};
 use lingtai_store::tpointer_store::resolve_pointer;
+use lingtai_types::model::CoreError;
 use lingtai_types::model::TranscriptRecord;
 use lingtai_types::pointer::PointerResolution;
 use serde::Deserialize;
 
 use crate::AppState;
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, ScopeGuard, is_privileged, valid_username};
 
 use super::{error_response, guard_of, system_write_denied};
 
@@ -135,9 +136,8 @@ pub(super) async fn list_transcripts(
 
 /// `POST /api/transcripts` 请求体：machine/project/
 /// session_id/agent/content 必填 + 可选 `at`（RFC3339 事件时间——时间
-/// 保真透传，缺键 = 服务端墙钟）。**owner 不可客户端声明**（
-/// 恒取呈递 token 解析出的用户名，未鉴权 `"default"`——body
-/// 携带的外来 owner 字段被本结构反序列化天然忽略）。
+/// 保真透传，缺键 = 服务端墙钟）+ 可选 `owner`（只有超管 / 无鉴权
+/// 信任态的声明生效，见 [`transcript_write_owner`]）。
 #[derive(Deserialize)]
 pub(super) struct NewTranscriptReq {
     machine: String,
@@ -147,6 +147,33 @@ pub(super) struct NewTranscriptReq {
     content: String,
     #[serde(default)]
     at: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+/// 底账写入面的 owner 裁定（`POST /api/transcripts` 与 `POST /api/capture`
+/// 的 transcript 分支共用）：超管 / 无鉴权信任态可代他人写入——显式声明
+/// 的 `owner` 生效；其余请求的声明被忽略、恒落本人（「租户不可客户端
+/// 声明」）。声明的用户名不合法 → 400 指名，零写入。Err 装箱：
+/// [`Response`] ≥128 字节而 Ok 侧窄（clippy result_large_err）。
+pub(crate) fn transcript_write_owner(
+    guard: &ScopeGuard,
+    declared: Option<&str>,
+) -> Result<String, Box<Response>> {
+    if guard.is_privileged()
+        && let Some(owner) = declared.map(str::trim).filter(|o| !o.is_empty())
+    {
+        if !valid_username(owner) {
+            return Err(Box::new(error_response(
+                CoreError::Invalid(format!(
+                    "owner {owner:?} 不是合法用户名（小写字母或数字开头，可含 - 与 _，至多 32 字符）"
+                ))
+                .into(),
+            )));
+        }
+        return Ok(owner.to_string());
+    }
+    Ok(guard.user().unwrap_or("default").to_string())
 }
 
 /// `POST /api/transcripts`：段直写端点——写入语义
@@ -159,7 +186,7 @@ pub(super) struct NewTranscriptReq {
 /// 形态）。权限沿 transcripts 写面口径：本人 `personal:<user>` 的
 /// writer（[`system_write_denied`]——capture 同门：owner/admin 缺省可
 /// 写，显式降权行可封禁；普通用户恒写本人行——owner 由身份解析强制，
-/// 「超管或 owner 本人」的读面口径在写面由构造保证）。
+/// 超管可带 `owner` 代他人补录，见 [`transcript_write_owner`]）。
 pub(super) async fn add_transcript(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -172,7 +199,10 @@ pub(super) async fn add_transcript(
     if let Some(d) = system_write_denied(&guard) {
         return d.rest();
     }
-    let owner = guard.user().unwrap_or("default").to_string();
+    let owner = match transcript_write_owner(&guard, req.owner.as_deref()) {
+        Ok(o) => o,
+        Err(resp) => return *resp,
+    };
     let nt = lingtai_types::model::NewTranscript {
         owner,
         machine: req.machine,
@@ -212,8 +242,8 @@ pub(crate) fn clamp_transcript_max_chars(raw: Option<usize>) -> usize {
 
 #[derive(Deserialize)]
 pub(super) struct TranscriptQuery {
-    /// `lt:t:` 指针路径必带（缺/空串 → 400 带指引文案）；行 id 路径
-    /// 不需要（行 owner 由行自身携带判定）。
+    /// `lt:t:` 指针路径必带（缺/空串 → 400 带指引文案）——指针串不带
+    /// owner，它是解析提示；行 id 路径不需要（行 owner 由行自身携带）。
     owner: Option<String>,
     /// content 截断上限（钳制见 [`clamp_transcript_max_chars`]）。
     max_chars: Option<usize>,
@@ -347,7 +377,7 @@ pub(crate) async fn handoff_grants_transcript(
 ///   同义）；
 /// - **`lt:t:` 指针串**（URL 编码进路径段，前缀判别后走
 ///   [`resolve_pointer`] 展示语义解析）：**`?owner=` 必带**（缺/空 → 400
-///   指引文案）且必须 == 请求者本人（他人 owner → 404 防探测）；解析三态
+///   指引文案）；普通用户必须 == 本人（他人 owner → 404 防探测）；解析三态
 ///   ——Exact → 200 exact / Changed → 200 changed（当前内容 +
 ///   `pointer_hash`，不静默对照）/ Missing → **200 + status=missing +
 ///   内容键 null**（端点可达、内容缺席，与 404 分层）。三态之上
@@ -372,6 +402,10 @@ pub(crate) async fn handoff_grants_transcript(
 /// - 行级守卫以行实值为准：旧格式指针 owner 参数失配但行
 ///   owner==请求者 → 仍 200（参数是解析提示非授权原语）。
 ///
+/// 超管通道：超管与无鉴权信任态对行 id 径、指针径三态一律放行
+/// （可携任意 `owner` 解析指针——他人 owner 的 missing 同样回 200，
+/// 探测限制只对普通用户成立）。
+///
 /// 授权面 = 已认证全局门（`/api/l0` 同款：中间件 401 已拒未认证；无鉴权
 /// 模式直通）。owner 口径沿身份链（token 用户名；未鉴权/无鉴权模式
 /// 恒 [`DEFAULT_OWNER`]，与 capture 的 owner 注入同源）。`?max_chars=`
@@ -386,20 +420,22 @@ pub(super) async fn transcript_view(
 ) -> Response {
     // 身份链 owner（l0 view 同源：token 用户名；无鉴权态恒 "default"
     // ——读路径无 scope 判定，不建 ScopeGuard）
+    // 超管 / 无鉴权信任态：跨用户读写底账的放行位（先借用判定，再取用户名）
+    let privileged = is_privileged(auth.as_deref());
     let me = auth
         .map(|e| e.0.user)
         .unwrap_or_else(|| DEFAULT_OWNER.to_string());
     let max_chars = clamp_transcript_max_chars(p.max_chars);
     if id.starts_with("lt:t:") {
-        // 指针路径：owner 参数必带（缺/空 → 400 指引）且 == 本人（他人
-        // owner → 404，与无行同义——防探测）
+        // 指针路径：owner 参数必带（缺/空 → 400 指引）
         let Some(ptr_owner) = p.owner.as_deref().map(str::trim).filter(|o| !o.is_empty()) else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": "query parameter `owner` is required when :id is an `lt:t:` \
                      pointer (URL-encoded): GET /api/transcripts/<pointer>?owner=<username> \
-                     — pointer lookup is tenant-scoped; owner must equal the requesting user"
+                     — pointer lookup is tenant-scoped; owner names the user the session \
+                     belongs to and must be the requesting user (super admins may name any user)"
                 })),
             )
                 .into_response();
@@ -412,7 +448,8 @@ pub(super) async fn transcript_view(
             // （row_owner 实参 = 行的 owner：交接单 from_user 必须对位
             // 行主）——不过 → 404 与无行同文案同码
             Ok(PointerResolution::Exact(row)) => {
-                if row.owner == me
+                if privileged
+                    || row.owner == me
                     || handoff_grants_transcript(
                         &st,
                         &me,
@@ -435,7 +472,8 @@ pub(super) async fn transcript_view(
                 current,
                 pointer_hash,
             }) => {
-                if current.owner == me
+                if privileged
+                    || current.owner == me
                     || handoff_grants_transcript(
                         &st,
                         &me,
@@ -456,7 +494,7 @@ pub(super) async fn transcript_view(
             // **missing 分层仅限本人 owner**（语义零漂移）：非本人
             // owner 落 404 同义（防探测——解析无行即无 machine/session_id
             // 可探针，无单者不得凭 missing/404 差异探测他人会话）
-            Ok(PointerResolution::Missing) if ptr_owner == me => {
+            Ok(PointerResolution::Missing) if privileged || ptr_owner == me => {
                 (StatusCode::OK, Json(TranscriptDto::missing())).into_response()
             }
             // 他人 owner + 解析无行 / 探针不通过的跨租户行：同 404
@@ -468,7 +506,8 @@ pub(super) async fn transcript_view(
     // ——guard 不过 → 落 404 分支：他人行与无行同文案同码，不区分不泄漏）
     match st.lt.store.get_transcript(&id).await {
         Ok(Some(row)) => {
-            if row.owner == me
+            if privileged
+                || row.owner == me
                 || handoff_grants_transcript(&st, &me, &row.owner, &row.machine, &row.session_id)
                     .await
             {

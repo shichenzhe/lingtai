@@ -56,9 +56,11 @@ async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    // 指针径（lt:t:）是租户作用域的：必须带 owner=本人，缺它服务端答 400；
-    // 行 id 径不收 owner 参数（判权按行自身）
-    const me = await app.whoami();
+    // 指针径（lt:t:）必须带 owner，缺它服务端答 400：优先取链接带来的
+    // owner（记忆详情页的溯源链接带范围所有者），没有才回落本人；行 id 径
+    // 不收 owner 参数（判权按行自身）
+    const me = new URLSearchParams(location.search).get("owner")
+      || (id.startsWith("lt:t:") ? await app.whoami() : null);
     const owner = id.startsWith("lt:t:") && me ? `?owner=${encodeURIComponent(me)}` : "";
     const [d] = await Promise.all([
       api(`/api/transcripts/${encodeURIComponent(id)}${owner}`), app.people(),

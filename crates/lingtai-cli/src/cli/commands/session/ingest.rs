@@ -2,7 +2,7 @@
 //! session 历史导入一等命令。CLI 是远程消费方——REST 调 serve 的
 //! `POST /api/capture`
 //! （kind=transcript，payload 带 `at` 时间保真），绝不直连 Store（铁则同
-//! embed/watch）。幂等可重放：同键 (owner, machine, session_id) DELETE+
+//! embed）。幂等可重放：同键 (owner, machine, session_id) DELETE+
 //! INSERT，内容一致判 exact 无版本污染（重复导入安全，不做前置去重查询）。
 //!
 //! 服务端定位与凭证同 embed/generate 链：`resolve_client`
@@ -25,7 +25,7 @@ use crate::cli::args::IngestArgs;
 use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::{resolve_client, resolve_vision};
 
-/// 单请求整体超时（与 watch 同额；transcript 单段 ≤24k chars，够用）。
+/// 单请求整体超时（transcript 单段 ≤24k chars，够用）。
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 导入报告（stdout 一行摘要的数据面；`requests` = 实际 POST 数）。

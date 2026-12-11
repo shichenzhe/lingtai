@@ -1284,6 +1284,50 @@ mod tests {
         }
     }
 
+    /// session-start 第二段（skill 目录注入）的行为：桩 `lingtai` 对
+    /// `skills` 回目录文本时，脚本须输出【LingTai Skill 目录】段并把 scope
+    /// 透传给 CLI。赋值语句一旦被并进上一行注释，变量恒空、整段静默缺失
+    /// ——内容断言抓不到这种形态，只有真跑脚本才行。
+    #[cfg(unix)]
+    #[test]
+    fn session_start_hook_emits_skill_catalog_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // PATH 桩：`skills` 回显收到的参数（既当目录文本，也验 scope 透传）；
+        // 其余子命令一律静默成功（零噪音）
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("lingtai");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = skills ]; then echo \"stub-skills:$*\"; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.path().join("session-start.sh");
+        fs::write(&script, HOOK_SESSION_START).unwrap();
+
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LINGTAI_USER", "u7")
+            .output();
+        let Ok(out) = out else {
+            return; // bash 缺席：跳过（非 unix 形态）
+        };
+        assert!(out.status.success(), "hook 恒退出 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("【LingTai Skill 目录】"),
+            "skill 目录段须输出：{stdout}"
+        );
+        assert!(
+            stdout.contains("stub-skills:skills --scope personal:u7 --max-lines 30"),
+            "目录文本来自 `lingtai skills` 且 scope 透传：{stdout}"
+        );
+        assert!(stdout.contains("skill_read"), "读全文指引须在场：{stdout}");
+    }
+
     #[test]
     fn claude_code_install_merges_into_existing_user_config() {
         let (_d, home) = td();

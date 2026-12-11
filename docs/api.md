@@ -15,7 +15,7 @@ English | [简体中文](api.zh-CN.md)
 | REST | `http://<host>:8420/api/...` | 80 route entries / 100 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), library export, users, team & project entities, webhooks, model access settings, self-service `/api/me`, auth/OAuth, prospective due/ack |
 | MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
 | Web UI | `http://<host>:8420/` | the `/app` workbench (22 pages) + `/login` | the `/app` static workbench (vanilla JS modules over REST, no build chain): search / memories / entities / graph / transcripts / review batch+veto / handoffs / stats / profile self-service / OAuth consent + the super-admin group (acl / users / teams / webhooks / audit / system / export / settings) |
-| CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
+| CLI | `lingtai <subcommand>` | 15 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
 ## 1. REST (80 route entries / 100 method handlers)
 
@@ -74,7 +74,7 @@ Conventions that hold across the whole `/api` surface:
 - `trigger_at` (optional, prospective memory): absolute RFC3339 due-trigger moment, normalized to UTC at the same single point as `expires_at` — invalid → 400; **no must-be-future check** (a past time is legal = fires on the next scan); absent = an ordinary memory. The row still lands **pending** — pending rows do not fire; approval (→ active) enters the scan surface. The DTO carries `trigger_at` / `fired_at` skip-None (ordinary rows grow no null keys; after ack both keys are absent again). Mirror of TTL: `expires_at` to-point = vanishing, `trigger_at` to-point = surfacing (a `memory.due` event + the session-start due catalog).
 - **PATCH edit face**: passing `trigger_at` re-arms the trigger — `fired_at` is force-reset to null (a new trigger cycle); omitting the key keeps both fields as-is. The **upsert update branch** takes the same three-state semantics as its other keys: passed → normalized set, absent → keeps old, empty string → treated as absent (a bare `""` must never land — lexicographically it would compare as permanently due).
 
-**Upsert-by-source** (`POST /api/memories/upsert-by-source`) — the watch/import machine-source write face, keyed by the `source` string:
+**Upsert-by-source** (`POST /api/memories/upsert-by-source`) — the import machine-source write face, keyed by the `source` string:
 
 - identical body → `unchanged` (zero side effects);
 - server copy newer than the pushed `mtime` → `skipped_stale` (server version kept, response reports it);
@@ -111,7 +111,7 @@ Conventions that hold across the whole `/api` surface:
 - proposal rows are explicitly annotated in the memory DTO: `proposal_kind` ("edit" | "deprecate") + `proposal_target` (target memory id) derived from the sources pointer — the review face renders "⚠ proposal: approving rewrites target #<id>"; ordinary rows omit both keys (zero wire drift);
 - approval and rejection add **no new endpoint**: the status face above acquires the apply semantics through the core-facade branch — approving an edit rewrites the target in one transaction (version-chain snapshot first); approving a deprecation moves the target to conflict; rejecting archives the proposal row only.
 
-**Capture** (`POST /api/capture`) — transcripts land under the requester's owner (unauthenticated/single-token is always `"default"`; a payload owner field is ignored):
+**Capture** (`POST /api/capture`) — transcripts land under the requester's owner (unauthenticated/single-token is always `"default"`; a payload owner field is ignored unless the requester is a super admin — the *super-admin channel* under transcript detail below):
 
 - the transcript payload takes an optional `untrusted` boolean (default false): the external-context marker — landing, reading, and `lt:t:` provenance are unaffected; the dream encode gate excludes it (anti-poisoning);
 - a request-body parameter, not a config key.
@@ -182,8 +182,8 @@ Search-exposure ledger (spec 2026-12-08-exposure-signals): every user-facing sea
 | Route | Method | Permission | Summary |
 |---|---|---|---|
 | `/api/transcripts` | GET | authenticated (owner hard gate) | session-ledger list / search, bare-array summary projection |
-| `/api/transcripts` | POST | writer on own `personal:<user>` (the `/api/capture` gate — stricter than the read faces) | segment direct-write: upsert one transcript segment with explicit event time (200 + landed-row echo) |
-| `/api/transcripts/{id}` | GET | authenticated (row owner gate + handoff allowance) | T0 raw-transcript traceback by row id or `lt:t:` pointer |
+| `/api/transcripts` | POST | writer on own `personal:<user>` (the `/api/capture` gate — stricter than the read faces); an optional `owner` lands for super admins only | segment direct-write: upsert one transcript segment with explicit event time (200 + landed-row echo) |
+| `/api/transcripts/{id}` | GET | authenticated (row owner gate + handoff allowance + super-admin channel) | T0 raw-transcript traceback by row id or `lt:t:` pointer |
 
 **List** — `GET /api/transcripts?owner=&machine=&session_id=&project=&q=&since=&until=&limit=&offset=&include_purged=` (ten optional parameters):
 
@@ -194,11 +194,11 @@ Search-exposure ledger (spec 2026-12-08-exposure-signals): every user-facing sea
 - the response is a **bare array** of summary rows `{id, owner, machine, project, session_id, agent, at, excerpt, content_len}` — `excerpt` = the first 200 characters, `content_len` = the character count (both backends count characters, not bytes — Chinese included); **content never leaves the store on this face**, full text drills down through the detail route. Ordering `at DESC, id ASC`. **`X-Total-Count` response header** carries the filtered-row-set total decoupled from the paging window (same convention as `GET /api/memories`; the Web UI pager renders "N total").
 - known boundaries: LIKE substring carries no relevance ranking; no content index (each `q` query is a full scan — acceptable at single-machine ledger scale; the FTS upgrade is deferred).
 
-**Segment write** (`POST /api/transcripts`) — body `{machine, project, session_id, agent, content, at?}` (first five required; `at` = RFC3339 event time, absent = server wall clock):
+**Segment write** (`POST /api/transcripts`) — body `{machine, project, session_id, agent, content, at?, owner?}` (first five required; `at` = RFC3339 event time, absent = server wall clock):
 
 - write semantics = the **capture single point**: `(owner, machine, session_id)` upsert rotation + the ReplaceKind tristate + Rewrite soft-invalidation of derived memories + the segment index/vector linkage — the same path as `POST /api/capture`'s transcript branch; the difference is only the response face (200 + the landed `TranscriptDto` echo with `status = "exact"`, the `GET /{id}` wire shape, vs capture's 204).
 - a malformed `at` → 400 with zero writes — the facade rejects fail-closed rather than silently falling back to the wall clock (event-time fidelity).
-- **owner is never client-declared**: always the token-resolved username, `"default"` unauthenticated; a foreign `owner` field in the body is ignored by deserialization.
+- **owner is not client-declared by normal users**: always the token-resolved username, `"default"` unauthenticated; a foreign `owner` field in the body is ignored. Super admins (and the no-auth trust mode) may carry `owner` to write on another user's behalf — an invalid username → 400 naming it, zero writes. The capture branch takes the same key inside its transcript payload.
 - **Write gate, explicitly recorded**: writer on one's own `personal:<user>` scope via `system_write_denied` — the `/api/capture` gate, **stricter than the read faces** (owner/admin default-writable, explicit demotion rows can block a write; a normal user writes only their own rows by construction, since owner is identity-resolved). The eval pipeline (`--sow pipeline`) and bootstrap forms are the intended callers; day-to-day session capture keeps going through capture/ingest.
 
 **Transcript search face** — with `[search] transcript_enabled = true` (default **false** — key absent, zero drift), `GET /api/search` gains the additive `transcript_hits` block (see §1.2):
@@ -210,10 +210,11 @@ Search-exposure ledger (spec 2026-12-08-exposure-signals): every user-facing sea
 
 **Detail** (`GET /api/transcripts/{id}`) — dual semantics: `:id` is either a ULID row id (direct read under the row-owner gate) or a URL-encoded `lt:t:` pointer:
 
-- the pointer form requires `?owner=` == the requester (missing/empty → 400); the two pointer generations take separate paths — the new format is hash-gated exact/changed, the old format resolves back to the row id; a missing row answers 200+`missing` vs 404 in tiered form;
+- the pointer form requires `?owner=` (missing/empty → 400), which must equal the requester for normal users; the two pointer generations take separate paths — the new format is hash-gated exact/changed, the old format resolves back to the row id; a missing row answers 200+`missing` vs 404 in tiered form;
 - `?max_chars=` clamps to [1,24000], default 24000;
 - a purged (tombstoned) row answers **200 + status=purged** carrying `purged_at` with no content — the pointer chain never breaks;
-- the **handoff-note narrow allowance** (§2) extends the row-level guard; raw transcripts are not redacted — the own-tenant restriction is the security boundary.
+- the **handoff-note narrow allowance** (§2) extends the row-level guard; raw transcripts are not redacted — the own-tenant restriction is the security boundary for normal users;
+- the **super-admin channel**: super admins (and the no-auth trust mode) read any owner's rows on both paths — another owner's pointer resolves to the same three states, `200+missing` included, so the anti-probing restriction (another owner's missing → 404) holds for normal users only. The search faces do not widen: `/api/search` transcript hits and `/api/l0` keep the requester as the owner anchor.
 
 **Retention** — the raw-session layer auto-expires (raw layer short, distilled layer long):
 
@@ -571,7 +572,7 @@ The configured-owner self-check gate behind `memory_edit`/`memory_deprecate`/`me
 |---|---|---|
 | `lt:t:<machine>:<session_id>:<hash16>` | transcript raw-text row (T0; content-addressed) | capture upload |
 | `lt:e:<id>` | the episodic originals of an upgraded cluster | dream upgrade |
-| `lt:file:<relative path>` | source files synced by watch | watch push |
+| `lt:file:<relative path>` | source files of a memory import (`lingtai memory import`; also produced by the retired `watch` sync on existing rows) | `memory import` |
 | `lt:profile:<user>` | the aggregation input corpus of profile artifacts | dream profile |
 | `lt:promote:<original id>` / `lt:generalize:<original id>` | the originals of promotion/generalization | dream promote |
 | `lt:edit:<id>` / `lt:deprecate:<id>` | the target originals of edit / deprecation proposals | agent proposals (memory_edit / memory_deprecate) |
@@ -611,7 +612,7 @@ The Web UI is a static multi-page workbench under `/app/*`: JS modules (no build
 
 Pages (22):
 
-- **Workbench group** — search, memories, memory detail (edit / status / versions / word-level diff / rollback), entities (entity list + neighborhood with the admin link/unlink forms), graph (memory-seeded neighborhood: the seed at the centre, hop rings, edge weight → thickness and darkness, click a node to re-seed; entered from the memory detail page or by memory id), transcripts (owner column shows people's names; rows of other owners are not links — the raw text is readable by its owner only — and carry an *Owner only* tag), transcript detail (segmented chat view; opened by row id or by an `lt:t:` provenance pointer from the memory detail page, which carries `owner`), review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, keyboard flow), handoffs, handoff detail (from/to shown as people's names), stats (the auto-invalidation quality segment, dream runs), profile (own token metadata + profile self-edit against `/api/me/*`).
+- **Workbench group** — search, memories, memory detail (edit / status / versions / word-level diff / rollback), entities (entity list + neighborhood with the admin link/unlink forms), graph (memory-seeded neighborhood: the seed at the centre, hop rings, edge weight → thickness and darkness, click a node to re-seed; entered from the memory detail page or by memory id), transcripts (owner column shows people's names; every row is a link — a super admin reads other owners' raw text), transcript detail (segmented chat view; opened by row id or by an `lt:t:` provenance pointer from the memory detail page, which carries `owner`), review (pending-segment checkbox batch approve/archive riding `status-batch`, conflict-segment approve signs `veto:review`, keyboard flow), handoffs, handoff detail (from/to shown as people's names), stats (the auto-invalidation quality segment, dream runs), profile (own token metadata + profile self-edit against `/api/me/*`).
 - **Flow page** — OAuth consent (`/app/oauth/consent`, reached by 303 from `GET /oauth/authorize` when logged in: client name, requested resource, scope and the super-admin warning, then allow/deny posted back; the client name comes from the open registration surface and is rendered as text only; the page needs JS — without it the shell shows a bilingual hint and no form).
 - **Admin group (super admin)** — acl, users, user detail, teams (team + project entities: create / edit / delete, batch add & remove members, project-to-team assignment), webhooks (event types as a searchable multi-select over the kind catalog), audit (localized kind titles, category + type filter), system, settings (model access per slot — test / save / reset), export (library-level Markdown download via `GET /api/export` with a scope picker). The sider trims this group client-side per the profile's `is_super` (auth off / request failure = trusted state, all shown — the degradation iron rule); the gate itself is on the REST face.
 
@@ -625,14 +626,14 @@ Pages (22):
 
 Shell localization: `/app/*` HTML shells get a server-side `<html lang>` + `<title>` swap for non-zh languages (`locales/ui.yml`); page content is localized client-side by `static/js/i18n.js`. Asset delivery: every file under `static/` is embedded at build time (a generated `include_bytes!` table, guarded to cover the whole tree); at runtime a file on disk wins — the source-tree path first, then `./static` — so editing static files in the source tree needs no rebuild, and release binaries and images serve the whole workbench from the embedded copy.
 
-## 5. CLI (16 top-level subcommands + 3 config subcommands)
+## 5. CLI (15 top-level subcommands + 3 config subcommands)
 
 Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped: memory-domain verbs group under `memory`, session-ledger ingestion under `session`; renames keep no aliases. Global option: `-l/--log-level <error|warn|info|debug|trace>` (default warn — logs go to stderr, stdout is the data channel). `--config <PATH>` is no longer global — each config-reading subcommand carries it as its own flag (client config path override; absent → `~/.lingtai/config.toml`); `serve`/`local` keep a same-named `--config` with different semantics (serve's is the server-side TOML, local's is the gateway client config), while `install`/`uninstall`/`memory export`/`eval` read no client config and carry no such flag.
 
 | Subcommand | Duty / key flags |
 |---|---|
 | `serve` | starts the REST / MCP(http) / Web UI server (`--config` is the server-side TOML; defaults bind `0.0.0.0:8420`, `./data`) |
-| `local` | per-machine stdio MCP gateway + `/mcp` http reverse proxy (default `127.0.0.1:8421`), forwarding uniformly to serve |
+| `local` | per-machine stdio MCP gateway plus a locally mounted streamable-http MCP face (default `127.0.0.1:8421`); both faces share one upstream REST path to serve — if the http bind is taken it degrades to stdio only |
 | `login` | LDAP credential exchange — see the login paragraph below |
 | `config` | client config management: `init` creates the skeleton / `show` displays it / `set <KEY> <VALUE>` (auth_token shows only the last 4 digits, redacted); `--config <PATH>` sits at the group level |
 | `doctor` | connectivity self-check: REST `/api/index` + MCP `/mcp` initialize handshake; any failure exits with code 1 |
@@ -651,12 +652,11 @@ Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped: memory-do
 | `embed` | vector backfill (calls `POST /api/admin/embed-backfill` over REST, the server holds the embedder; idempotent; `--batch` default 32) |
 | `skills` | the skill catalog face (split out of the retired `index` as its own command): one `lingtai-<id>：description` line per active procedural memory (`--scope` / `--max-lines` default 200, clamped 1..200; hooks session-start injection source, same source as the `skill_list` tool) |
 | `due` | the due-catalog face (split out of the retired `index` as its own command): one `lingtai-<id>：<body first line>（due <trigger_at>）` line per fired-not-yet-acked reminder (`--scope` / `--due-window-secs` default 86400; raw output, empty result prints nothing — the hook's zero-noise contract) |
-| `watch` | cross-machine bidirectional sync of the auto memory directory (`--dir` / `--debounce-ms` default 2000 / `--pull-secs` default 30; on startup pull first, then push) |
 | `pull` | pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
 | `generate` | generated artifacts: `--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` required; `--out` overrides the per-target default path; `--project` / `--machine` / `--agent` injection routing — details in the generate paragraph below |
 | `eval` | retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; `--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval` — public-benchmark pointers and the full flag set in [docs/testing.md](testing.md) §1.1) |
 
-`--type` takes five values: `episodic | semantic | procedural | feedback | user`. The three `config` subcommands are in the table row above. Client config lives at `~/.lingtai/config.toml` (`[client]` seven keys: server_url/gateway_bind/auth_token/memory_dir/shared_cache_dir/watch_scope/default_user — key table in [docs/configuration.md](configuration.md)).
+`--type` takes five values: `episodic | semantic | procedural | feedback | user`. The three `config` subcommands are in the table row above. Client config lives at `~/.lingtai/config.toml` (`[client]` five keys: server_url/gateway_bind/auth_token/shared_cache_dir/default_user — key table in [docs/configuration.md](configuration.md)). The former `watch` subcommand (two-way sync of the auto-memory directory) is gone: it only ever matched a `memories/**.md` subdirectory, so it synced nothing against the current Claude Code memory layout; session-ledger capture goes through the session-end hook, the `[ingest]` scheduler, or `session ingest` ([docs/integrations.md](integrations.md) §4), and local Markdown memory is imported with `memory import`.
 
 **`lingtai memory export`** — `--with-transcripts` appends the T0 raw transcripts; `--owner <u>` filters to that user's `personal:<u>` memories in all statuses + owner=u transcripts — the same projection DAO as the REST export endpoint, the local twin of `GET /api/users/{u}/export`.
 
@@ -680,7 +680,7 @@ Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped: memory-do
 - `--scope` / `--type` (batch-level overrides that also override per-format parsed values; type defaults to `semantic`);
 - `--dry-run` (parse + report, zero network); `--limit N` (imported-entry cap, guarding against a mistyped large directory).
 
-Landing semantics — every entry lands **direct active** (watch-family machine-source semantics, confidence 0.6) under the source key `import:<fmt>:<rel>#<n>`:
+Landing semantics — every entry lands **direct active** (machine-source semantics, confidence 0.6) under the source key `import:<fmt>:<rel>#<n>`:
 
 - the key is unique per entry: `#<n>` is the split index inside the file (whole-file entries `#0`); `rel` is the path relative to the `--path` root with `/` separators, so idempotence is premised on re-running from the same root — a rerun with identical bodies counts every entry `unchanged` and sends zero requests;
 - title/body/tags pass the ten-rule credential Redactor (third-party files may carry secrets);

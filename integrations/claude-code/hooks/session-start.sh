@@ -18,7 +18,8 @@ if [ -n "$profile" ]; then
 fi
 # skill 目录注入（会话启动推送——agent 不会自发发现工具）：active
 # procedural 记忆的 skill 投影目录，与 .claude/skills 落盘
-# 同源但库内直读（改即生效）；截 30 行控注入体积，完整目录/全文走 MCP。skill_catalog="$(lingtai skills --scope "personal:${LINGTAI_USER:-default}" --max-lines 30 2>/dev/null || true)"
+# 同源但库内直读（改即生效）；截 30 行控注入体积，完整目录/全文走 MCP。
+skill_catalog="$(lingtai skills --scope "personal:${LINGTAI_USER:-default}" --max-lines 30 2>/dev/null || true)"
 if [ -n "$skill_catalog" ]; then
   echo ""
   echo "【LingTai Skill 目录】以下为可复用技能（active procedural 记忆投影，执行任务前可对照选用）："

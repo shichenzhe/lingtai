@@ -1,6 +1,6 @@
 //! REST API（前缀 `/api`）：search / memories get+add+list+patch / 审核
 //! （status 翻转 / versions / rollback）/ capture / index / embed-backfill /
-//! upsert-by-source（watch 同步；服务端 mtime 终审仲裁）。
+//! upsert-by-source（`memory import` 落点；服务端 mtime 终审仲裁）。
 //!
 //! 写路径（add/capture）复用 `AppState.mcp.backend`（DirectBackend，
 //! 与 MCP 工具同一行为：默认 scope 回填、校验；add 成功后内联嵌入，
@@ -440,7 +440,7 @@ fn require_scope_reader(guard: &ScopeGuard, scopes: &[String]) -> Option<crate::
 
 /// 系统级写（capture / embed-backfill）的门：无 scope 参数
 /// 的写以**本人 `personal:<user>`** 判 writer——"以本人身份向系统写入"；
-/// owner 对 personal:<user> 默认 admin（全员可采集/回填，hooks/watch 等
+/// owner 对 personal:<user> 默认 admin（全员可采集/回填，hooks/ingest 等
 /// agent 链路零配置可用），显式降权行（personal:<user> → reader）可封禁
 /// 受损 token。无鉴权态由 [`ScopeGuard`] 恒放行。
 fn system_write_denied(guard: &ScopeGuard) -> Option<crate::auth::Denial> {

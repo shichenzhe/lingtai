@@ -1416,7 +1416,8 @@ fn zh_dict_has_no_spaced_cjk_labels() {
 
 /// 范围友好显示：凡展示范围的位置（下拉 / 表格列 / 详情 / 检索命中 / 建议
 /// 清单）统一经 scope.js 出人读标签，线值只进悬停提示与详情 code 位；用户名
-/// 同理（所有者 / 收发人列），且不是本人的底账行不做链接（原文仅本人可读）。
+/// 同理（所有者 / 收发人列）；底账清单的每一行都是进详情的链接（超管可读
+/// 他人底账，行权判在服务端）。
 #[test]
 fn scope_values_render_through_scope_module() {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
@@ -1453,19 +1454,24 @@ fn scope_values_render_through_scope_module() {
             &[
                 "userHtml(r.owner)",
                 "people",
-                "whoami",
-                "row-locked",
-                "tr.tag.locked",
+                "class=\"rowlink\" data-x=\"${esc(r.id)}\"",
             ][..],
         ),
         (
             "static/js/transcript-detail.js",
-            // 指针径自带 owner=本人（租户门：缺它服务端答 400）
+            // 指针径必须带 owner（缺它服务端答 400）：优先取链接带来的
+            // owner（记忆详情页的溯源链接带范围所有者），否则回落本人
             &[
                 "userHtml(d.owner)",
                 "people",
+                "get(\"owner\")",
                 "?owner=${encodeURIComponent(me)}",
             ][..],
+        ),
+        // 记忆详情页的溯源链接把范围所有者带过去
+        (
+            "static/js/memory-detail.js",
+            &["&owner=${encodeURIComponent(owner)}"][..],
         ),
         (
             "static/js/handoffs.js",
@@ -1499,7 +1505,20 @@ fn scope_values_render_through_scope_module() {
             "{file} 仍在直出用户名（应走 userHtml）"
         );
     }
-    // 姓名表来源与「当前用户名」由公共层单点提供（本人档案 + 超管的在册用户 + 可见范围名）
+    // 「不是本人的行不做链接」那套已随超管读他人底账的口径退场：清单不得
+    // 再出现锁行样式或「仅本人可读」标，词典不得留死键
+    let transcripts = read("static/js/transcripts.js");
+    for gone in ["row-locked", "tr.tag.locked", "tr.row.locked", "state.me"] {
+        assert!(
+            !transcripts.contains(gone),
+            "transcripts.js 仍在按所有者锁行（{gone}）：超管可读他人底账，行一律可点"
+        );
+    }
+    let i18n_all = read("static/js/i18n.js");
+    for gone in ["tr.tag.locked", "tr.row.locked"] {
+        assert!(!i18n_all.contains(gone), "i18n 留有死键 {gone}");
+    }
+    // 姓名表来源由公共层单点提供（本人档案 + 超管的在册用户 + 可见范围名）
     for marker in ["adminUsers", "whoami", "people"] {
         assert!(
             read("static/js/common.js").contains(marker),
@@ -1516,7 +1535,6 @@ fn scope_values_render_through_scope_module() {
         "scope.label",
         "scope.wild",
         "scope.default.owner",
-        "tr.tag.locked",
     ] {
         assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
     }
@@ -1869,4 +1887,25 @@ fn ui_verify_all_runs_every_suite_on_disk() {
             "`--suite all` 漏了套件 {s:?}（新增套件须登记进 all 与 SUITE_LABEL）"
         );
     }
+}
+
+/// 浏览器级验证开跑前先过脚本语法门，且排在 `--build` 之前：坏脚本到了
+/// 浏览器里是整页空白，等构建完、套件跑到一半才暴露（全量门不执行任何
+/// JS，拦不住）。
+#[test]
+fn ui_verify_checks_script_syntax_before_build() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    let gate = run
+        .find("checkScriptSyntax([path.join(staticDir, \"js\"), __dirname])")
+        .expect("run.cjs 须对 static/js 与套件脚本调用语法门");
+    let build = run
+        .find("if (opt.build)")
+        .expect("run.cjs 须有 --build 分支");
+    assert!(gate < build, "语法门须排在 --build 之前");
+    let syntax = std::fs::read_to_string("../../scripts/ui-verify/syntax-check.cjs")
+        .expect("syntax-check.cjs readable");
+    assert!(
+        syntax.contains("+ \".mjs\""),
+        "带 import 的 .js 须复制成 .mjs 再查——裸 node --check 对它恒回 0"
+    );
 }

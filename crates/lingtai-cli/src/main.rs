@@ -85,7 +85,6 @@ fn main() -> anyhow::Result<()> {
         Command::Embed(args) => cli::commands::embed::execute(args)?,
         Command::Skills(args) => cli::commands::skills::execute(args)?,
         Command::Due(args) => cli::commands::due::execute(args)?,
-        Command::Watch(args) => cli::commands::watch::execute(args)?,
         Command::Pull(args) => cli::commands::pull::execute(args)?,
         Command::Generate(args) => cli::commands::generate::execute(args)?,
         Command::Eval(args) => cli::commands::eval::execute(args)?,

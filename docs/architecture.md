@@ -36,7 +36,7 @@ The architecture rests on four principles (established at kickoff, derived from 
 | REST | 61 route entries (74 method handlers) |
 | Web UI | the `/app` static workbench (22 pages; JS modules over REST, no build chain) |
 | MCP | 11 tools (wire frozen) + skills supply face (SEP-2640) |
-| CLI | 16 top-level subcommands (`memory`/`session` noun groups; `config` carries 3 subcommands of its own) |
+| CLI | 15 top-level subcommands (`memory`/`session` noun groups; `config` carries 3 subcommands of its own) |
 | Dream pipeline | eleven passes (10 pass functions + the audit hook built into encode) |
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
@@ -282,7 +282,7 @@ lingtai/
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
-│   └── lingtai-cli      # the lingtai binary (16 top-level subcommands + 3 config
+│   └── lingtai-cli      # the lingtai binary (15 top-level subcommands + 3 config
 │                        #   subcommands)
 ├── integrations/claude-code/   # hooks: session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
@@ -320,9 +320,8 @@ lingtai/
 | Standalone serve | `lingtai serve` | default SQLite (`data_dir`) | Full-featured, runs on one machine |
 | Team serve | `lingtai serve --config server.toml` | `[storage] backend="postgres"` | The trio: fact tables + pgvector + pg_search BM25; pg_dump backups |
 | Local gateway | `lingtai local` | pure REST client | **8421** serves streamable-http MCP (RestBackend, same surface as stdio); the local MCP access point for Agent clients; performs no storage |
-| Two-machine sync | `lingtai watch` | local SQLite ↔ serve | Scheduled pull+push reconciliation sync |
 
-serve defaults to port **8420**; the local gateway to **8421**. watch's `interval_secs` is client-side configuration.
+serve defaults to port **8420**; the local gateway to **8421**.
 
 ### 2.4 Technology Choices (Why)
 
@@ -873,7 +872,7 @@ Three entry paths govern how anything becomes effective, and the figure carries 
 | dream encode/upgrade/profile/audit output | **Directly active** (the auto-approval policy — the four pipelines take effect with zero human touch + `memories.approved` events; merge archives the earlier entry on equivalence-merge) |
 | dream entity pass | Produces **entities/entity_relations/entity_aliases three-table rows** (not memory writes; the disambiguation step additionally lands alias rows, source=`dream.entity`; the entity surface does not filter memory status — relations are ledger facts of the extraction surface, and archived/conflict provenance memories are weighed by the consumer) |
 | The on-write audit hook (inside encode) | supersede → the new entry active + the old entry archived; new_suspect → conflict into /review. **Source-asymmetry gate**: a dream-sourced new entry may not directly archive a human-curated old one (sources without dream pointers) — the supersede downgrades to new_suspect (human review); read failure of the old entry fails safe into review |
-| REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (required by watch sync's mtime arbitration semantics) — gated by require_approval (see below) |
+| REST `POST /api/memories/upsert-by-source` **new-source branch** | **The only write surface that may land active directly** (machine-source mtime arbitration for imports) — gated by require_approval (see below) |
 | The same endpoint's update branch / `PATCH` (edit existing) | Keeps the old state (edits are rollback-able via the version chain, no gate) |
 | MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | Creates an independent **pending proposal row** (full-content snapshot; `sources` carries `lt:edit:` / `lt:deprecate:` pointers to the target) — the target row is untouched while the proposal is open; proposal rows are not retrievable (the pending filter covers them), same as any pending write |
 | `POST /{id}/status` / rollback | Human adjudication actions themselves |
@@ -890,9 +889,8 @@ require_approval = ["team:*"]   # scope prefix list; default empty = status-quo 
 ```
 
 - Prefix semantics match retrieval's trailing star (`team:*` matches `team:eng`); empty-string/pure-star entries **fail startup**.
-- Matched **new writes** (functional landing spots = upsert-by-source new-source / watch push) land **pending** for human review — anti-poisoning: team-scope sync writes are no longer review-exempt.
+- Matched **new writes** (functional landing spots = upsert-by-source new-source) land **pending** for human review — anti-poisoning: team-scope sync writes are no longer review-exempt.
 - **The super-admin is equally gated** (governance switches do not discriminate by identity); for the always-pending faces the gate is semantically redundant.
-- watch hitting the gate: push lands pending, pull only pulls active → no sync before approval (the expected governance behavior).
 - Bypass matrix (13 entries verified one by one): no bypass and no over-reach — the only `MemoryStatus::Active` creation point in all production code is the gated upsert branch; dream system writes bypass REST and are untouched by user gates, and users have no path to borrow dream as a bypass.
 
 ## 6. Retrieval (How It Is Read)
@@ -1332,7 +1330,7 @@ Memory poisoning — adversarial content entering the store through documents, s
 
 | Defense direction (industry) | LingTai mechanism | Where |
 |---|---|---|
-| Human-in-the-loop checkpoints | The write gate: REST save / MCP `memory_add` land **pending** unconditionally; watch's team-scope sync writes are likewise no longer review-exempt; agent self-edits ride the proposal gate. With the default-visible set Active-only, pending rows are invisible to retrieval — poisoned content cannot leak through the read face before a human passes it. | §5.2, §8.2 |
+| Human-in-the-loop checkpoints | The write gate: REST save / MCP `memory_add` land **pending** unconditionally; agent self-edits ride the proposal gate. With the default-visible set Active-only, pending rows are invisible to retrieval — poisoned content cannot leak through the read face before a human passes it. | §5.2, §8.2 |
 | Anomaly detection over writes | On-write cross-check five-verdict adjudication — a new row contradicting better-trusted neighbors is `new_suspect`: it lands **conflict** and enters `/app/review`, not the visible set. The audit pass's confidence floor auto-holds weak rows below the review threshold, and the veto signature suppresses dream re-proposals of human-rejected invalidations. | §8.2, §7 |
 | Provenance verification | Every distilled memory carries the pointer family back to its source (`lt:t:`/`lt:e:`); the events audit is append-only (who / which pipeline / when — purge anonymizes rather than removes); scope ACL filters rows at read time, and tenant identity is server-resolved from the token, never client-claimed. | §8.1, §7, §4.7 |
 | Untrusted-source isolation (LingTai-specific) | The capture face's optional `untrusted` payload key: the row lands, reads, and keeps its `lt:t:` provenance exactly as normal — but the dream encode gate excludes `untrusted = 1` rows in SQL pushdown, so scraped/pasted external context can never enter the distilled layer. | §7.8 |
@@ -1344,7 +1342,7 @@ The composite claim is the defense: no single mechanism stands alone — pending
 
 ### 9.1 Deployment Forms
 
-Two serve forms plus the per-machine gateway and sync (modes and ports in §2.3; the full matrix with provisioning, runbooks, and the graph-engine axis is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway; `lingtai watch` as the two-machine reconciliation sync.
+Two serve forms plus the per-machine gateway (modes and ports in §2.3; the full matrix with provisioning, runbooks, and the graph-engine axis is [docs/deployment.md](deployment.md)): standalone `lingtai serve` on default SQLite; team serve on the PostgreSQL trio (fact tables + pgvector + pg_search BM25) with cluster roles — stateless `role=api` replicas ×N plus the single lock-holding `worker` (one scheduler holder per database); `lingtai local` as the per-machine MCP gateway.
 
 ![Deployment topologies](images/deployment-topologies.svg)
 
@@ -1403,9 +1401,8 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 - **pg_search mode**:
   - TopK two-column (score,id) push-down is unsupported at 0.27.0 (tiebreak on the Rust side); pdb.jieba treats spaces as tokens (the query side must use pre-tokenized arrays — internalized);
   - paradedb allows a single bm25 index per table (adding columns requires DROP+CREATE); the extversion ≥ 0.25 generational gate;
-  - concurrent first-connect migration/self-heal CREATE INDEX races fail-closed and are retryable (eradication deferred to a pg_advisory_lock candidate) — the same family covers `CREATE EXTENSION` on a fresh database: a cluster's first boot has two of its three starters exit once with a misleading "extension unavailable" error and recover via the restart policy (the 2026-12-10 cluster smoke, [deployment.md](deployment.md) §7.1);
+  - first-connect bootstrap (`CREATE EXTENSION` plus migration on a fresh database) is serialized behind a database-level advisory lock since 2026-12-11 — three containers booting against a fresh database no longer have losing starters, and AGE graph creation takes the same lock ([deployment.md](deployment.md) §4.3, the bootstrap lock); what remains is the concurrent self-heal rebuild window on a database already at the current version (a DBA drops an object, several instances restart at once), fail-closed and retryable;
   - cross-backend BM25 scores/ordering are not bit-comparable (the set-level criterion — tantivy's title×2 boost / pdb.jieba's subword recall surface / no snippet highlighting, three differences; the README's "cross-backend known differences" section).
-- **Config parsing ignores unknown keys**: only `[auth]` and `[search.type_weights]` reject unrecognized keys; every other section accepts a misspelled or removed key silently — no error, no log line, the default stays in effect (the four removed `search.*` keys included — the "Unknown keys" note in [configuration.md](configuration.md));
 - **Memory-edge graph** (the `memory_edges` table and graph-engine adapter surface):
   - scaling edge contributions by `weight` has no consumption surface (§6.1 carries no graph ranking road — the real-corpus A/B measured negative); typed edges (a `kind` column) deferred;
   - during the link pass's no-vector barrier period, processed rows are rescanned every round (ops: run the embed backfill first);

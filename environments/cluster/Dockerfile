@@ -1,6 +1,7 @@
 # lingtai 应用镜像(builder + 运行层两段)——集群栈 environments/cluster/ 用
-# 基础镜像钉 rust:1.95-slim:锁定依赖集的 rustc 地板是 1.91
-# (notify-types 2.3.1),rust:1.85-slim 编译必红
+# 基础镜像钉 rust:1.95-slim:工程 MSRV 声明是 1.91(代码已用 let 链等
+# 1.88+ 语法;守卫 declared_msrv_covers_locked_dependencies 另查依赖地板),
+# rust:1.85-slim 编译必红
 FROM rust:1.95-slim AS build
 # 构建依赖:workspace reqwest 走 native-tls → openssl-sys,slim 镜像
 # 无 openssl 头文件——pkg-config + libssl-dev 必装

@@ -629,7 +629,7 @@ fn split_md_sections(body: &str, prefix: &str) -> Vec<(String, String)> {
     out
 }
 
-/// 文件首个 `# ` 标题行（去前缀去空白）；无/空 → None（watch::title_of
+/// 文件首个 `# ` 标题行（去前缀去空白）；无/空 → None（与 import 的 title 提取
 /// 同款口径）。
 fn first_h1(body: &str) -> Option<String> {
     body.lines()

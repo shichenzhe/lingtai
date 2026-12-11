@@ -2,7 +2,7 @@
 
 English | [简体中文](integrations.zh-CN.md)
 
-> **What this document is**: the authoritative reference for LingTai's integration surface — connecting Agent clients (MCP, plus REST and the Web UI), keeping local memory in sync (`lingtai watch` / `lingtai pull`), ingesting sessions and documents (`lingtai session ingest`), importing third-party memory/rules (`lingtai memory import`), and distributing memories back out (`lingtai generate`).
+> **What this document is**: the authoritative reference for LingTai's integration surface — connecting Agent clients (MCP, plus REST and the Web UI), auto-capturing the session ledger and keeping an offline shared cache (`lingtai pull`), ingesting sessions and documents (`lingtai session ingest`), importing third-party memory/rules (`lingtai memory import`), and distributing memories back out (`lingtai generate`).
 >
 > **Who it's for**: anyone pointing an Agent client (Claude Code, Codex CLI, Cursor, OpenCode, Gemini CLI, …) at a LingTai server, or feeding session history, local documents, or third-party rules into one. Server operation: [deployment.md](deployment.md); routes and MCP tools: [api.md](api.md); configuration: [configuration.md](configuration.md).
 
@@ -13,7 +13,7 @@ English | [简体中文](integrations.zh-CN.md)
 | MCP access | `lingtai install <target>`, or a manual `mcpServers.lingtai` entry | Agent clients search/write memories over the MCP toolset, plus the skills supply face |
 | REST API | `http://<host>:8420/api/...` | direct integration for scripts and services ([api.md](api.md)) |
 | Web UI | `http://<host>:8420/` | the `/app` static workbench (search, review, admin faces) |
-| watch sync | `lingtai watch` | two-way sync between the local auto-memory directory and the server |
+| session-ledger auto-capture | Claude Code session-end hook / serve `[ingest]` scheduler / `lingtai session ingest` | session text lands automatically, by event or on a schedule (§4) |
 | Offline shared cache | `lingtai pull` | snapshot the shared-memory OKF tree into `shared_cache_dir` for offline retrieval |
 | Session / document ingestion | `lingtai session ingest <agent>` (+ serve scheduler) | import session history from 11 Agent sources and local `.md`/`.pdf` documents |
 | Third-party memory/rules import | `lingtai memory import` | ingest `.cursor/rules`, `.windsurf/rules`, `.clinerules`, `CLAUDE.md`-style markdown into the store |
@@ -34,7 +34,7 @@ Two forms cover every MCP client — pick whichever matches the client's config 
 
 **Protocol generations**: the serve `/mcp` face advertises exactly two protocol generations — `[2026-07-28, 2025-06-18]`. A new-generation client (Claude Code 2.1.331+ and peers) negotiates 2026-07-28 and connects **sessionlessly** — no `initialize` handshake, no session id, each request self-declaring via `_meta`. Existing clients and existing configs are **zero-change compatible**: an `initialize`-based client keeps the legacy session path unchanged. One behavior note for awareness: a client declaring an older version than both advertised generations (e.g. 2025-03-26) now negotiates to **2025-06-18** (the newest advertised generation carrying the legacy handshake) — where previously it saw its requested version echoed back; the wire difference is visible to such clients but no shipped assertion pins it. Tool semantics are identical on both paths ([api.md](api.md) §3).
 
-In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — watch and the `lingtai local` gateway work unchanged (see the cluster topology in [deployment.md](deployment.md)).
+In a cluster deployment, the member-side `server_url` / `LINGTAI_URL` simply points at the nginx load-balancer address — the `lingtai local` gateway works unchanged (see the cluster topology in [deployment.md](deployment.md)).
 
 ### 2.2 One-shot setup: `lingtai install` / `lingtai uninstall`
 
@@ -113,16 +113,17 @@ Compiles active procedural memories into agentskills.io-compatible `lingtai-<id>
 
 Full form and boundaries in [api.md](api.md) §5.
 
-## 4. watch sync
+## 4. Session-ledger auto-capture
 
-`lingtai watch` keeps the local auto-memory directory and the server in two-way sync:
+Three paths land session transcripts automatically; pick by deployment form:
 
-- **Pull** (on a timer): `GET /api/memories?status=active`, paginated.
-- **Push** (auto-memory directory file events, debounced): upsert-by-source with mtime arbitration — when the server copy is newer, the push is skipped as `skipped_stale`.
-- **Initial alignment is pull-then-push** — prevents an older local copy from overwriting newer server state.
-- **Deletes do not propagate**: Remove events are skipped; file deletion only ever happens locally.
-- When a `require_approval` governance hit occurs, the push lands as pending (write governance: [architecture.md](architecture.md)).
-- When `shared_cache_dir` is configured, the OKF shared tree is refreshed along the way (see §5).
+| Path | Trigger | Fits |
+|---|---|---|
+| Claude Code hook `session-end.sh` | Event-driven at session end, `POST /api/capture`; failures queue in `~/.lingtai/outbox/` and replay at the next session end or start | Any form with the Claude Code hooks installed (remote serve included) |
+| serve's `[ingest]` scheduler | Periodic scan of local session files; `agents` empty by default = off | serve on the same machine as the agents (single machine, or session directories mounted into the serve container) |
+| `lingtai session ingest <agent>` | Manual / script / cron, one scan | Any form; all 13 adapters (§6) |
+
+Memories are written over MCP (`memory_add`) and read through hook injection and MCP search — **there is no "sync the local Markdown memory files" mechanism**: the former `lingtai watch` only ever matched a `memories/**.md` subdirectory and synced nothing against the current Claude Code memory layout (root `MEMORY.md` plus sibling topic files), so it was removed. To import local Markdown memory use `lingtai memory import` (§7). Where hooks do not reach and continuous client-side capture is wanted, run `session ingest` on a schedule (idempotent and replayable).
 
 ## 5. Offline shared cache (`lingtai pull`)
 
@@ -228,14 +229,14 @@ Two mechanisms, one principle — the image payload never enters the store; a fi
 
 ### 7.2 Source key and idempotence
 
-Every entry lands through `POST /api/memories/upsert-by-source` **directly active** (watch-family machine-source semantics — not the pending path of REST save / memory_add; confidence 0.6) under the source key `import:<fmt>:<rel>#<n>` — unique per entry (`#<n>` = the split index inside the file, whole-file entries `#0`; `rel` = the path relative to the `--path` root with `/` separators).
+Every entry lands through `POST /api/memories/upsert-by-source` **directly active** (machine-source semantics — not the pending path of REST save / memory_add; confidence 0.6) under the source key `import:<fmt>:<rel>#<n>` — unique per entry (`#<n>` = the split index inside the file, whole-file entries `#0`; `rel` = the path relative to the `--path` root with `/` separators).
 
 - **Idempotence**: rerunning from the same root — identical bodies count `unchanged` (the client content-compare gate sends zero requests); changed bodies take the server's update branch (`updated`). The report tallies imported / updated / unchanged / skipped per run.
 - The `import:` prefix is deliberately not an `lt:` pointer — `memories_by_source_prefix("import:")` is the bulk-claim face for retirement/cleanup.
 
 ### 7.3 Boundaries and safety net
 
-- (a) The `mtime` sent is the file's epoch seconds as f64 (the endpoint contract, same form as watch pushes — it feeds the stale arbitration).
+- (a) The `mtime` sent is the file's epoch seconds as f64 (the endpoint contract — it feeds the stale arbitration).
 - (b) With the body unchanged the upsert is a no-op — **editing only title/tags/scope/type metadata on an already-imported entry requires retiring the old entries first (source-prefix bulk deprecation) and re-importing**.
 - (c) `extra_sources` (a mirror entry's original `sources`, an agents-md entry's source ULIDs) are **not** sent — the frozen channel takes a single source; provenance stays resident in the source file, so round-trip traceability is preserved on the file side.
 - (d) title/body/tags pass the ten-rule credential Redactor on import (third-party files may carry secrets).

@@ -6,7 +6,7 @@ import { $, api, apiMeta, esc, init, relAt, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
-const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false, me: null };
+const state = { rows: [], total: null, offset: 0, hasNext: false, loading: false };
 const filters = { q: "", machine: "", session_id: "", project: "", owner: "" };
 
 const app = init({
@@ -42,7 +42,6 @@ async function reload() {
     const [{ data: rows, headers }] = await Promise.all([
       apiMeta(`/api/transcripts?${qs}`), app.people(),
     ]);
-    state.me = await app.whoami();
     // R7-I② 头值 = 过滤后行集大小；缺席（旧形态）降级 null
     const total = parseInt(headers.get("x-total-count") ?? "", 10);
     state.total = Number.isNaN(total) ? null : total;
@@ -79,16 +78,10 @@ function render() {
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("tr.h.at")}</th><th>${t("tr.h.owner")}</th><th>${t("tr.h.machine")}</th>
         <th>${t("tr.h.session")}</th><th>${t("tr.h.agent")}</th><th>${t("tr.h.summary")}</th></tr></thead>
-      <tbody>${state.rows.map((r) => {
-        // 原文只有所有者本人可读（或经活跃交接单授权）——不是本人的行不做
-        // 链接，免得点进去落到 404；判权在服务端，界面不猜交接单授权
-        const own = state.me == null || r.owner === state.me;
-        return `
-        <tr class="${own ? "rowlink" : "row-locked"}"${own
-          ? ` data-x="${esc(r.id)}" title="${t("tr.rowdetail")}"`
-          : ` title="${t("tr.row.locked")}"`}>
+      <tbody>${state.rows.map((r) => `
+        <tr class="rowlink" data-x="${esc(r.id)}" title="${t("tr.rowdetail")}">
           <td style="white-space:nowrap">${relAt(r.at)}</td>
-          <td>${userHtml(r.owner)}${own ? "" : ` <span class="lt-tag default">${t("tr.tag.locked")}</span>`}</td>
+          <td>${userHtml(r.owner)}</td>
           <td>${esc(r.machine)}</td>
           <td><code>${esc((r.session_id ?? "").slice(0, 18))}</code></td>
           <td>${esc(r.agent)}</td>
@@ -97,8 +90,7 @@ function render() {
             ${r.untrusted ? ` <span class="lt-tag gold">${t("tr.tag.external")}</span>` : ""}
             ${r.purged_at ? ` <span class="lt-tag red">${t("tr.tag.purged")}</span>` : ""}
           </td>
-        </tr>`;
-      }).join("")}
+        </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
        <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${t("tr.empty")}</div>`;

@@ -931,3 +931,141 @@ async fn pg_dims_mismatch_warns_on_connect() {
         "漂移 connect 应 warn 且带库内维度：{log}"
     );
 }
+
+// ---- 首启引导锁：全新库上的并发首连 ----
+
+/// 新建一个空库（template0——不带任何预装对象），返回指向它的 DSN。
+/// 调用方负责收尾 DROP。
+async fn fresh_db(admin: &sqlx::PgPool, base_dsn: &str, tag: &str) -> (String, String) {
+    let db = format!("lingtai_test_boot_{tag}_{}", std::process::id());
+    sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .execute(admin)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE DATABASE {db} TEMPLATE template0"))
+        .execute(admin)
+        .await
+        .unwrap();
+    let dsn = base_dsn
+        .rsplit_once('/')
+        .map(|(prefix, _)| format!("{prefix}/{db}"))
+        .expect("DSN 非 URL 形");
+    (db, dsn)
+}
+
+/// 集群首启形态：多个实例同时对一个全新库首连。引导 DDL（建扩展 /
+/// 迁移 / 自愈）必须全部成功——任何一方撞并发 DDL 的唯一约束都是
+/// 首启竞态的回归（症状是启动即退出、报「扩展不可用」）。两轮全新库
+/// 提高竞态窗口的命中面。
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pg_concurrent_first_connects_on_fresh_database_all_succeed() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，并发首连用例跳过");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&dsn).await.unwrap();
+    for round in ["a", "b"] {
+        let (db, fresh) = fresh_db(&admin, &dsn, round).await;
+        let mut handles = Vec::new();
+        // 清一色不持守卫锁的形态：首启引导先于守卫段，与守卫锁无涉；
+        // 守卫 key 是实例级的，这里取锁会与并行用例互斥造成假红。
+        for _ in 0..8usize {
+            let fresh = fresh.clone();
+            handles.push(tokio::spawn(async move {
+                PgStore::connect_with_pool_unguarded(&fresh, 2, 4, Bm25Backend::PgSearch)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            }));
+        }
+        let mut failures = Vec::new();
+        for h in handles {
+            if let Err(e) = h.await.unwrap() {
+                failures.push(e);
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "第 {round} 轮：并发首连全新库有 {n} 方失败：{failures:?}",
+            n = failures.len()
+        );
+        // 引导恰完成一次：版本账单行、两扩展在场、bm25 索引在场
+        let pool = sqlx::PgPool::connect(&fresh).await.unwrap();
+        let versions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM schema_migrations WHERE version > 0")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(versions, 1, "版本账恰一行（基线单行）");
+        let exts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_extension WHERE extname IN ('vector', 'pg_search')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(exts, 2, "两扩展在场");
+        let idx: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes WHERE indexname IN \
+             ('idx_memories_bm25', 'idx_transcripts_bm25')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(idx, 2, "两 bm25 索引在场");
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+}
+
+/// 引导锁被占时的行为：等锁窗口耗尽 → 明确报错并点名持锁会话的 pid
+/// （运维据此区分「别的实例正在初始化」与「持锁连接滞留」）；释放后
+/// 同一把锁可再取。
+#[tokio::test]
+async fn pg_boot_lock_wait_times_out_naming_holder() {
+    use crate::pg::{BootLock, boot_lock_key};
+    use sqlx::Connection;
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，引导锁用例跳过");
+        return;
+    };
+    let mut holder = sqlx::PgConnection::connect(&dsn).await.unwrap();
+    let oid: i32 =
+        sqlx::query_scalar("SELECT oid::int FROM pg_database WHERE datname = current_database()")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+    let key = boot_lock_key(oid);
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut holder)
+        .await
+        .unwrap();
+
+    let err = BootLock::acquire_with_wait(&dsn, 300)
+        .await
+        .err()
+        .expect("锁被占时等锁窗口耗尽须报错，不得放行");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("首启引导锁等待超时"), "{msg}");
+    assert!(
+        msg.contains(&format!("pid {holder_pid}@")),
+        "报错须点名持锁会话：{msg}"
+    );
+
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(key)
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    drop(holder);
+    let _lock = BootLock::acquire_with_wait(&dsn, 3_000)
+        .await
+        .expect("持锁会话释放后应可取锁");
+}

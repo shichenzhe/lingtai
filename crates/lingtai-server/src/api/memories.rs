@@ -920,12 +920,13 @@ pub(super) async fn list_memories(
 
 /// POST /api/capture：采集事件/transcript。无 scope 的系统级写，
 /// 门 = 本人 `personal:<user>` 的 writer（[`system_write_denied`]——owner
-/// 默认 admin 即通，hooks/watch 等 agent 链路零配置可用，显式降权行可
+/// 默认 admin 即通，hooks/ingest 等 agent 链路零配置可用，显式降权行可
 /// 封禁）；actor：有身份 `human:<user>`（events 审计），无鉴权 "agent"
 /// （现状）。（spec §12.14）transcript 的 owner = 呈递
 /// token 解析出的用户名（单 token 超管恒 "default"），未鉴权 `"default"`
-/// （现状零漂移）；请求体任何 owner 字段被 direct.rs 的 payload 反序列化
-/// 忽略（客户端不可声明租户）。transcript
+/// （现状零漂移）；超管 / 无鉴权信任态可在 transcript payload 带 `owner`
+/// 代他人写入（裁定见 [`super::transcripts::transcript_write_owner`]），
+/// 其余请求的 owner 声明被忽略（客户端不可声明租户）。transcript
 /// payload 可选 `at`（RFC3339）= 事件时间透传（自举回填时间保真——
 /// 缺键仍服务端墙钟，既有调用面零漂移）。信任边界（T2 评审 F3）：at 与
 /// content 同级信任锚（事件时刻只有客户端知道，墙钟只知捕获时刻）；当前
@@ -947,17 +948,25 @@ pub(super) async fn capture(
         return d.rest();
     }
     let actor = guard.actor().unwrap_or_else(|| "agent".into());
-    let owner = guard.user().unwrap_or("default").to_string();
+    // owner 声明只对 transcript 载荷有意义（events 的 payload 键不参与）
+    let declared = (ev.kind == "transcript")
+        .then(|| ev.payload.get("owner"))
+        .flatten()
+        .and_then(|v| v.as_str());
+    let owner = match super::transcripts::transcript_write_owner(&guard, declared) {
+        Ok(o) => o,
+        Err(resp) => return *resp,
+    };
     match capture_event(&st.lt, ev, &actor, &owner).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
 }
 
-// ---- watch 跨机同步的 upsert 端点（服务端 mtime 终审仲裁） ----
+// ---- 按 source 幂等落记忆的 upsert 端点（服务端 mtime 终审仲裁） ----
 
 /// POST /api/memories/upsert-by-source：按 source 幂等落一条记忆
-/// （`lingtai watch` push 的服务端落点）。
+/// （`lingtai memory import` 的服务端落点）。
 /// - sources 含该 source → 门面 `update`（保旧 status/confidence；title
 ///   缺省或空串同样保旧——T-B2，不得抹空；sources 并入；**tags 整体替换**
 ///   （请求给什么就是什么，缺省 = []）；旧行快照入版本链）——但先过两道
@@ -971,7 +980,8 @@ pub(super) async fn capture(
 ///
 /// add/update 两条路径成功后内联 `embed_memory`（失败仅 warn 不阻断响应，
 /// PATCH 同款；守卫跳过的两分支不重嵌）；actor：有身份 `human:<user>`
-///，无鉴权态固定 "watch"（现状）。
+///，无鉴权态固定 "watch"（沿用历史线值——端点原由已移除的 watch 同步
+/// 使用，线值不随命令移除而改，审计与版本链里同一来源只有一个名字）。
 /// `mtime` 除参与仲裁外透传进版本链 reason 供溯源。
 #[derive(Deserialize)]
 pub(super) struct UpsertBySourceRequest {
@@ -979,7 +989,7 @@ pub(super) struct UpsertBySourceRequest {
     #[serde(default)]
     title: Option<String>,
     body: String,
-    /// 缺省 episodic（watch 映射规则下客户端恒发 episodic）
+    /// 缺省 episodic
     #[serde(default, rename = "type")]
     type_: Option<String>,
     #[serde(default)]
@@ -1044,7 +1054,7 @@ pub(super) async fn upsert_by_source(
         .clone()
         .or_else(|| guard.personal_default())
         .unwrap_or_else(|| st.mcp.default_scope.clone());
-    // watch push = writer——目标 scope（body scope 或 default 回填）
+    // 导入写入 = writer——目标 scope（body scope 或 default 回填）
     // 精确判（mtime 仲裁之外先过权限门：reader 探测 no-op/内容相同性
     // 也算越权——fail-closed）
     if let Some(d) = guard.denied(&scope, Role::Writer) {

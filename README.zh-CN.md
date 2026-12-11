@@ -125,10 +125,10 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
 | docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十一 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
-| docs/api.zh-CN.md | 接口全景：REST 80 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 16 顶层子命令 + 溯源指针族 |
+| docs/api.zh-CN.md | 接口全景：REST 80 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 15 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
 | docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
-| docs/integrations.zh-CN.md | 客户端接入 + 13 适配器采集矩阵 + 他牌导入 + Claude Code 深度集成 + watch / pull |
+| docs/integrations.zh-CN.md | 客户端接入 + 13 适配器采集矩阵 + 他牌导入 + Claude Code 深度集成 + 离线缓存 |
 | docs/testing.zh-CN.md | 测试体系 / 容器矩阵 / 测试陷阱 / 验收 / 评测全貌与完整读数 |
 | docs/frozen-contracts.zh-CN.md | 冻结契约条款全文 |
 | `docs/specs/`（四件） | 过程档案：主 spec 汇总 / 记忆分层 / 交接通道 / 实体图谱 |

@@ -131,9 +131,10 @@ function diffBlockHtml(v, vers, m) {
 function sourceLink(s, scope) {
   const code = `<code>${esc(s)}</code>`;
   if (/^lt:t:[^:]+:[^:]+:/.test(s)) {
+    // 链接带上范围所有者：指针串本身不带 owner，缺它会话详情页答 400
     const owner = /^personal:([^:]+)/.exec(scope ?? "")?.[1];
     return owner
-      ? `<a href="/app/transcripts/detail?id=${encodeURIComponent(s)}">${code}</a>`
+      ? `<a href="/app/transcripts/detail?id=${encodeURIComponent(s)}&owner=${encodeURIComponent(owner)}">${code}</a>`
       : code;
   }
   const tail = /^lt:(e|promote|generalize|edit|deprecate):(.+)$/.exec(s)?.[2];

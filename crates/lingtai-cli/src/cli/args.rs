@@ -58,8 +58,6 @@ pub enum Command {
     /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
     /// 会话注入用；空结果零输出——hook 契约零噪音）。
     Due(DueArgs),
-    /// auto memory 目录跨机双向同步（push 文件变更 / pull 服务端更新）
-    Watch(WatchArgs),
     /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
     ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
     Pull(PullArgs),
@@ -418,23 +416,6 @@ pub struct EmbedArgs {
     /// 每批嵌入的记忆条数
     #[arg(long, default_value_t = 32)]
     pub batch: usize,
-    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-}
-
-/// watch 子命令 payload。
-#[derive(Debug, Args)]
-pub struct WatchArgs {
-    /// 同步目录（缺省取 [client] memory_dir；两者皆空报错）
-    #[arg(long)]
-    pub dir: Option<PathBuf>,
-    /// 文件变更 push 的防抖毫秒数
-    #[arg(long, default_value_t = 2000)]
-    pub debounce_ms: u64,
-    /// pull 服务端的间隔秒数
-    #[arg(long, default_value_t = 30)]
-    pub pull_secs: u64,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -1232,50 +1213,15 @@ mod tests {
         assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
     }
 
+    /// 已移除的 `watch` 子命令不可解析（更名/移除不保留别名——旧脚本
+    /// 应当场失败，而不是落到别的命令上）。
     #[test]
-    fn watch_flags_parse() {
-        // 缺省 debounce 2000ms / pull 30s / dir 可省
-        let cli = Cli::try_parse_from(["lingtai", "watch"]).unwrap();
-        match cli.command {
-            Command::Watch(WatchArgs {
-                dir,
-                debounce_ms,
-                pull_secs,
-                ..
-            }) => {
-                assert_eq!(dir, None);
-                assert_eq!(debounce_ms, 2000);
-                assert_eq!(pull_secs, 30);
-            }
-            other => panic!("应解析为 Watch，实际 {other:?}"),
-        }
-        // 显式 flag
-        let cli = Cli::try_parse_from([
-            "lingtai",
-            "watch",
-            "--dir",
-            "/tmp/mem",
-            "--debounce-ms",
-            "300",
-            "--pull-secs",
-            "1",
-        ])
-        .unwrap();
-        match cli.command {
-            Command::Watch(WatchArgs {
-                dir,
-                debounce_ms,
-                pull_secs,
-                ..
-            }) => {
-                assert_eq!(dir, Some(PathBuf::from("/tmp/mem")));
-                assert_eq!(debounce_ms, 300);
-                assert_eq!(pull_secs, 1);
-            }
-            other => panic!("应解析为 Watch，实际 {other:?}"),
-        }
-        // 负数/非数字毫秒 → 解析失败
-        assert!(Cli::try_parse_from(["lingtai", "watch", "--debounce-ms", "abc"]).is_err());
+    fn removed_watch_subcommand_no_longer_parses() {
+        let err = Cli::try_parse_from(["lingtai", "watch"]).unwrap_err();
+        assert!(
+            err.to_string().contains("unrecognized subcommand"),
+            "应报未知子命令：{err}"
+        );
     }
 
     #[test]

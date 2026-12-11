@@ -2,7 +2,7 @@
 //! config/settings.rs（load/load_from/save/init/set/display/skeleton + 0600 权限）。
 //!
 //! 服务端定位与鉴权凭证的解析优先级（memory add/search/get/view、skills/due、
-//! generate、embed、watch、local/doctor 共用同一函数 [`resolve_client`]）：`LINGTAI_URL` /
+//! generate、embed、local/doctor 共用同一函数 [`resolve_client`]）：`LINGTAI_URL` /
 //! `LINGTAI_TOKEN` env > 配置文件（`server_url` / `auth_token`）> 内置默认 /
 //! 不发送。
 
@@ -20,6 +20,7 @@ pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 
 /// 应用配置（`~/.lingtai/config.toml`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default)]
     pub client: ClientSettings,
@@ -33,6 +34,7 @@ pub struct Settings {
 
 /// `[llm]`（客户端段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct CliLlm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<lingtai_llm::ChatCfg>,
@@ -47,6 +49,7 @@ impl CliLlm {
 
 /// `[client]` 段：服务端定位与本地网关监听。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientSettings {
     /// serve 根地址（REST `/api` 与 MCP `/mcp` 同源）
     #[serde(default = "default_server_url")]
@@ -54,13 +57,6 @@ pub struct ClientSettings {
     /// `lingtai local` 的 http 反代监听地址
     #[serde(default = "default_gateway_bind")]
     pub gateway_bind: String,
-    /// `lingtai watch` 的 auto memory 同步根目录（空 = 未启用；
-    /// 与 Claude Code 的 autoMemoryDirectory 指向同一目录）
-    #[serde(default)]
-    pub memory_dir: String,
-    /// `lingtai watch` 同步的 scope
-    #[serde(default = "default_watch_scope")]
-    pub watch_scope: String,
     /// MCP 缺省落点的用户段：`lingtai local` 网关的 memory_add 无
     /// scope 时落 `personal:<default_user>`——与上游 serve `[dream]
     /// default_user` 的 encode 落点对齐（owner 链；上游配置过非
@@ -74,8 +70,7 @@ pub struct ClientSettings {
     #[serde(default)]
     pub auth_token: String,
     /// `lingtai pull` 的共享缓存根目录（空 = 未显式配置——pull 落缺省
-    /// ~/.lingtai/shared-cache；**非空时 watch 叠加刷新启用**，spec
-    /// 2026-11-24 Part C）
+    /// ~/.lingtai/shared-cache）
     #[serde(default)]
     pub shared_cache_dir: String,
 }
@@ -85,8 +80,6 @@ impl Default for ClientSettings {
         Self {
             server_url: default_server_url(),
             gateway_bind: default_gateway_bind(),
-            memory_dir: String::new(),
-            watch_scope: default_watch_scope(),
             default_user: default_default_user(),
             auth_token: String::new(),
             shared_cache_dir: String::new(),
@@ -116,10 +109,6 @@ fn default_server_url() -> String {
 
 fn default_gateway_bind() -> String {
     "127.0.0.1:8421".to_string()
-}
-
-fn default_watch_scope() -> String {
-    "personal:default".to_string()
 }
 
 /// `[client] default_user` 缺省：与 `DreamCfg.default_user` 同值
@@ -200,7 +189,7 @@ impl Settings {
             env!("CARGO_BIN_NAME")
         );
         println!(
-            "  {} config set gateway_bind <local 反代监听地址>",
+            "  {} config set gateway_bind <local 的 http 面监听地址>",
             env!("CARGO_BIN_NAME")
         );
         Ok(())
@@ -211,13 +200,11 @@ impl Settings {
         match (section, key) {
             ("client", "server_url") => self.client.server_url = value.to_string(),
             ("client", "gateway_bind") => self.client.gateway_bind = value.to_string(),
-            ("client", "memory_dir") => self.client.memory_dir = value.to_string(),
-            ("client", "watch_scope") => self.client.watch_scope = value.to_string(),
             ("client", "default_user") => self.client.default_user = value.to_string(),
             ("client", "auth_token") => self.client.auth_token = value.to_string(),
             ("client", "shared_cache_dir") => self.client.shared_cache_dir = value.to_string(),
             _ => anyhow::bail!(
-                "未知配置项: {}.{}, 可选: server_url, gateway_bind, memory_dir, watch_scope, default_user, auth_token, shared_cache_dir",
+                "未知配置项: {}.{}, 可选: server_url, gateway_bind, default_user, auth_token, shared_cache_dir",
                 section,
                 key
             ),
@@ -230,15 +217,9 @@ impl Settings {
     pub fn display(&self, section: &str) -> String {
         match section {
             "client" => format!(
-                "[client]\n  server_url = {}\n  gateway_bind = {}\n  memory_dir = {}\n  watch_scope = {}\n  default_user = {}\n  auth_token = {}\n  shared_cache_dir = {}",
+                "[client]\n  server_url = {}\n  gateway_bind = {}\n  default_user = {}\n  auth_token = {}\n  shared_cache_dir = {}",
                 self.client.server_url,
                 self.client.gateway_bind,
-                if self.client.memory_dir.is_empty() {
-                    "(未设置)"
-                } else {
-                    &self.client.memory_dir
-                },
-                self.client.watch_scope,
                 self.client.default_user,
                 if self.client.auth_token.trim().is_empty() {
                     "(未设置)".to_string()
@@ -359,25 +340,22 @@ mod tests {
         assert!(s.set("demo", "server_url", "x").is_err());
     }
 
+    /// 已随 `watch` 一并移除的两个客户端键：残留行解析即拒并指名键
+    /// （用户按提示删掉即可，不会被静默忽略）。
     #[test]
-    fn watch_fields_default_off_and_optional() {
-        // 缺省：memory_dir 空（= 未启用）、watch_scope personal:default
-        let c = ClientSettings::default();
-        assert_eq!(c.memory_dir, "");
-        assert_eq!(c.watch_scope, "personal:default");
-        // 旧式配置文件（无这两键）可解析，字段级 default 兜底
-        let s: Settings = toml::from_str("[client]\nserver_url = \"http://x:1\"\n").unwrap();
-        assert_eq!(s.client.memory_dir, "");
-        assert_eq!(s.client.watch_scope, "personal:default");
-        // set + roundtrip
-        let mut s2 = Settings::skeleton();
-        s2.set("client", "memory_dir", "/home/u/.claude/memories/proj")
-            .unwrap();
-        s2.set("client", "watch_scope", "personal:hjx").unwrap();
-        let text = toml::to_string_pretty(&s2).unwrap();
-        let back: Settings = toml::from_str(&text).unwrap();
-        assert_eq!(back.client.memory_dir, "/home/u/.claude/memories/proj");
-        assert_eq!(back.client.watch_scope, "personal:hjx");
+    fn removed_watch_keys_are_rejected_naming_the_key() {
+        for key in ["memory_dir", "watch_scope"] {
+            let err =
+                toml::from_str::<Settings>(&format!("[client]\n{key} = \"x\"\n")).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("unknown field `{key}`")),
+                "{key} 应被拒并指名：{err}"
+            );
+        }
+        // `config set` 同样不再接受这两个键
+        let mut s = Settings::skeleton();
+        assert!(s.set("client", "memory_dir", "/tmp/x").is_err());
+        assert!(s.set("client", "watch_scope", "personal:x").is_err());
     }
 
     #[test]
@@ -641,5 +619,23 @@ enable_thinking = false
             out.contains("default_user") && out.contains("accept"),
             "应展示 default_user 项：{out}"
         );
+    }
+
+    /// 客户端配置同样拒未知键并指名键（顶层 / [client] / [llm] /
+    /// [llm.vision] 逐段）。
+    #[test]
+    fn client_config_rejects_unknown_keys_naming_the_key() {
+        for src in [
+            "bogus_key = 1\n",
+            "[client]\nbogus_key = 1\n",
+            "[llm]\nbogus_key = 1\n",
+            "[llm.vision]\nbogus_key = 1\n",
+        ] {
+            let err = toml::from_str::<Settings>(src)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("unknown field `bogus_key`"), "{src:?}：{err}");
+        }
     }
 }

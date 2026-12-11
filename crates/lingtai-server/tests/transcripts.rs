@@ -228,15 +228,17 @@ async fn transcript_owner_gate_own_ok_foreign_404() {
     assert_eq!(body["status"], "missing", "{body}");
     assert_eq!(body["content"], serde_json::Value::Null, "{body}");
 
-    // bootstrap 超管（身份 "default"）读 bob 行 → 同 404（原文直读面从严：
-    // 行级租户门不因 is_super 放行，跨租户读递延显式 ACL——spec §A4 边界）
+    // bootstrap 超管（身份 "default"）读 bob 行 → 200 exact（超管可读写
+    // 他人底账——行级租户门对超管放行；审计面上超管操作本身留痕）
     let (status, body) = get(
         &app,
         &format!("/api/transcripts/{}", bob_row.id),
         Some("tok-tr-bootstrap"),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["owner"], "bob", "{body}");
+    assert_eq!(body["content"], "bob 的私有会话原文。", "{body}");
 
     // 未认证 → 401（中间件全局门，不进处理器）
     let (status, _) = get(&app, &format!("/api/transcripts/{}", bob_row.id), None).await;
@@ -1209,4 +1211,234 @@ async fn post_transcripts_owner_from_identity_not_body() {
     let rows = list.as_array().unwrap();
     assert_eq!(rows.len(), 1, "{list}");
     assert_eq!(rows[0]["owner"], "u91", "{list}");
+}
+
+// ---- 超管读写他人底账 ----
+
+/// 带身份的 JSON POST（返回状态码 + JSON 体；空体回 Null）。
+async fn post_json(
+    app: &axum::Router,
+    uri: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(t) = bearer {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+/// 超管读他人底账的指针径：行 id 径之外的第二条读路径——携他人
+/// owner 解析指针，三态与本人同款（exact / changed / missing 均 200，
+/// 不落 404）；普通用户携他人 owner 仍 404（防探测口径不变）。
+#[tokio::test]
+async fn superuser_resolves_foreign_owner_pointer_three_states() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    upsert_owner(&lt, "bob", "mac-1", "bob-s9", "bob 的第一版会话原文。").await;
+    let ptr = format!(
+        "lt:t:mac-1:bob-s9:{}",
+        content_hash16("bob 的第一版会话原文。")
+    );
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-s9".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_alice = create_user_token(&app, "tok-tr-s9", "alice").await;
+    let super_tok = "tok-tr-s9";
+
+    // exact：指针哈希 == 当前行内容
+    let uri = format!("/api/transcripts/{}?owner=bob", enc(&ptr));
+    let (status, body) = get(&app, &uri, Some(super_tok)).await;
+    assert_eq!(status, StatusCode::OK, "超管携他人 owner：{body}");
+    assert_eq!(body["status"], "exact", "{body}");
+    assert_eq!(body["owner"], "bob", "{body}");
+    assert_eq!(body["content"], "bob 的第一版会话原文。", "{body}");
+
+    // 普通用户同请求 → 404（防探测口径不变）
+    let (status, _) = get(&app, &uri, Some(&tok_alice)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // changed：同键轮换后指针哈希失配 → 当前内容 + pointer_hash
+    upsert_owner(&lt, "bob", "mac-1", "bob-s9", "bob 的第二版会话原文。").await;
+    let (status, body) = get(&app, &uri, Some(super_tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "changed", "{body}");
+    assert_eq!(body["owner"], "bob", "{body}");
+    assert_eq!(body["content"], "bob 的第二版会话原文。", "{body}");
+    assert!(
+        body["pointer_hash"]
+            .as_str()
+            .is_some_and(|h| h == content_hash16("bob 的第一版会话原文。")),
+        "changed 回指针哈希：{body}"
+    );
+
+    // missing：他人 owner 下查无会话 → 200 missing（超管可探测，与本人同层）
+    let ghost = "lt:t:mac-9:no-such-session:0123456789abcdef";
+    let (status, body) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=bob", enc(ghost)),
+        Some(super_tok),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "missing", "{body}");
+    assert_eq!(body["content"], serde_json::Value::Null, "{body}");
+
+    // 普通用户携他人 owner 解析无行指针 → 404（missing 分层仍仅限本人）
+    let (status, _) = get(
+        &app,
+        &format!("/api/transcripts/{}?owner=bob", enc(ghost)),
+        Some(&tok_alice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// 超管写他人底账：`POST /api/transcripts` 与 `POST /api/capture` 的
+/// transcript 载荷带 `owner` → 行落到该用户名下（缺键仍落本人）；非法
+/// 用户名 400 零写入；非超管携带他人 owner 被忽略、仍落本人（租户不可
+/// 客户端声明——现状不变）。
+#[tokio::test]
+async fn superuser_writes_transcripts_for_another_owner() {
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = Arc::clone(&st.lt);
+    let app = build_router_with_identities(
+        st,
+        Some(AuthIdentities::db_backed(
+            Some("tok-tr-w9".into()),
+            lt.clone(),
+        )),
+    );
+    let tok_alice = create_user_token(&app, "tok-tr-w9", "alice").await;
+    let super_tok = "tok-tr-w9";
+
+    // POST /api/transcripts：超管指定 owner=bob
+    let (status, body) = post_json(
+        &app,
+        "/api/transcripts",
+        Some(super_tok),
+        r#"{"owner":"bob","machine":"mac-1","project":"p","session_id":"s-bob-1","agent":"claude-code","content":"替 bob 补录的会话段"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["owner"], "bob", "超管指定的 owner 生效：{body}");
+
+    // POST /api/capture：transcript 载荷带 owner=bob
+    let (status, _) = post_json(
+        &app,
+        "/api/capture",
+        Some(super_tok),
+        r#"{"kind":"transcript","payload":{"owner":"bob","machine":"mac-1","project":"p","session_id":"s-bob-2","agent":"claude-code","content":"经 capture 替 bob 补录"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // 缺键 → 仍落超管本人（身份 "default"）
+    let (status, body) = post_json(
+        &app,
+        "/api/transcripts",
+        Some(super_tok),
+        r#"{"machine":"mac-1","project":"p","session_id":"s-super-1","agent":"claude-code","content":"超管自己的会话段"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["owner"], "default", "缺键落本人：{body}");
+
+    // 非法用户名（大写）→ 400 零写入
+    let (status, body) = post_json(
+        &app,
+        "/api/transcripts",
+        Some(super_tok),
+        r#"{"owner":"Not-Legal","machine":"mac-1","project":"p","session_id":"s-bad-1","agent":"claude-code","content":"x"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = get(&app, "/api/transcripts?session_id=s-bad-1", Some(super_tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.as_array().unwrap().is_empty(),
+        "拒绝路径零写入：{body}"
+    );
+
+    // capture 面同款：非法 owner → 400 零写入
+    let (status, _) = post_json(
+        &app,
+        "/api/capture",
+        Some(super_tok),
+        r#"{"kind":"transcript","payload":{"owner":"bad owner","machine":"mac-1","project":"p","session_id":"s-bad-2","agent":"claude-code","content":"x"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 非超管携带他人 owner → 忽略，落本人
+    let (status, body) = post_json(
+        &app,
+        "/api/transcripts",
+        Some(&tok_alice),
+        r#"{"owner":"bob","machine":"mac-1","project":"p","session_id":"s-alice-1","agent":"claude-code","content":"alice 的会话段"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["owner"], "alice", "非超管的 owner 声明被忽略：{body}");
+    let (status, _) = post_json(
+        &app,
+        "/api/capture",
+        Some(&tok_alice),
+        r#"{"kind":"transcript","payload":{"owner":"bob","machine":"mac-1","project":"p","session_id":"s-alice-2","agent":"claude-code","content":"alice 的会话段"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // 终态：按 owner 分账
+    let (status, body) = get(&app, "/api/transcripts?owner=bob", Some(super_tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut sessions: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["session_id"].as_str())
+        .collect();
+    sessions.sort_unstable();
+    assert_eq!(sessions, ["s-bob-1", "s-bob-2"], "bob 名下两行：{body}");
+    let (status, body) = get(&app, "/api/transcripts", Some(&tok_alice)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut sessions: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["session_id"].as_str())
+        .collect();
+    sessions.sort_unstable();
+    assert_eq!(
+        sessions,
+        ["s-alice-1", "s-alice-2"],
+        "alice 名下两行：{body}"
+    );
+    let (status, body) = get(&app, "/api/transcripts?owner=default", Some(super_tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 1, "超管本人一行：{body}");
 }

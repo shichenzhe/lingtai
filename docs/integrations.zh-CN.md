@@ -2,7 +2,7 @@
 
 [English](integrations.md) | 简体中文
 
-> **本文件是什么**：灵台集成面的权威参考——Agent 客户端接入（MCP，外加 REST 与 Web UI）、本地记忆同步（`lingtai watch` / `lingtai pull`）、会话与文档采集（`lingtai session ingest`）、他牌记忆/rules 导入（`lingtai memory import`）、记忆反向分发（`lingtai generate`）。
+> **本文件是什么**：灵台集成面的权威参考——Agent 客户端接入（MCP，外加 REST 与 Web UI）、会话底账自动同步与离线共享缓存（`lingtai pull`）、会话与文档采集（`lingtai session ingest`）、他牌记忆/rules 导入（`lingtai memory import`）、记忆反向分发（`lingtai generate`）。
 >
 > **给谁看**：把 Agent 客户端（Claude Code、Codex CLI、Cursor、OpenCode、Gemini CLI 等）接到灵台服务端的人，或把会话历史/本地文档/他牌规则喂进灵台的人。服务端运维见 [deployment.zh-CN.md](deployment.zh-CN.md)；路由与 MCP 工具见 [api.zh-CN.md](api.zh-CN.md)；配置见 [configuration.zh-CN.md](configuration.zh-CN.md)。
 
@@ -13,7 +13,7 @@
 | MCP 接入 | `lingtai install <target>`，或手写 `mcpServers.lingtai` 条目 | Agent 客户端经 MCP 工具集检索/写入记忆，另有 skills 供给面 |
 | REST API | `http://<host>:8420/api/...` | 脚本/服务直连集成（[api.zh-CN.md](api.zh-CN.md)） |
 | Web UI | `http://<host>:8420/` | `/app` 静态工作台（检索/审核/管理面） |
-| watch 同步 | `lingtai watch` | 本地 auto memory 目录与服务端双向同步 |
+| 会话底账自动同步 | Claude Code session-end hook / serve `[ingest]` 调度器 / `lingtai session ingest` | 会话原文按事件或周期自动入库（§4） |
 | 离线共享缓存 | `lingtai pull` | 共享记忆 OKF 树快照落 `shared_cache_dir`，断网兜底检索 |
 | 会话/文档采集 | `lingtai session ingest <agent>`（+ serve 调度） | 11 家 Agent 会话源 + 本地 `.md`/`.pdf` 文档导入 |
 | 他牌记忆/rules 导入 | `lingtai memory import` | `.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 式 markdown 入库 |
@@ -34,7 +34,7 @@
 
 **协议代际**：serve 的 `/mcp` 面精确广告两个协议代际——`[2026-07-28, 2025-06-18]`。新代际客户端（Claude Code 2.1.331+ 等）协商 2026-07-28 走**无会话直连**——无 initialize 握手、无会话 id，逐请求经 `_meta` 自报代际。旧版客户端与既有配置**零改动兼容**：基于 initialize 的客户端保持 legacy 会话路径不变。一条知悉说明：声明比两个广告代际都老的版本（如 2025-03-26）的客户端，协商落点现为 **2025-06-18**（广告列表里带 legacy 握手的最新代际）——此前它看到的是原版本回显；wire 差异对此类客户端可见，但无任何测试断言钉住该值。两条路径工具语义一致（[api.zh-CN.md](api.zh-CN.md) §3）。
 
-集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——watch 与 `lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
+集群部署时，成员侧 `server_url` / `LINGTAI_URL` 指 nginx 负载均衡地址即可——`lingtai local` 网关照旧（见 [deployment.zh-CN.md](deployment.zh-CN.md) 集群形态）。
 
 ### 2.2 一键接入：`lingtai install` / `lingtai uninstall`
 
@@ -102,16 +102,17 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 完整形态与边界见 [api.zh-CN.md](api.zh-CN.md) §5。
 
-## 4. watch 同步
+## 4. 会话底账自动同步
 
-`lingtai watch` 维持本地 auto memory 目录与服务端的双向同步：
+会话底账（transcripts）的自动入库有三条路径，按部署形态选用：
 
-- **pull**（定时）：`GET /api/memories?status=active`，分页。
-- **push**（auto memory 目录文件事件，防抖）：upsert-by-source + mtime 仲裁——服务器较新时该次推送跳过（`skipped_stale`）。
-- **初始对齐 pull-then-push**——防旧本地副本覆盖新服务器状态。
-- **删除不传播**：Remove 事件跳过——文件删除只发生在本地。
-- 命中 `require_approval` 治理规则时 push 落 pending（写入治理见 [architecture.zh-CN.md](architecture.zh-CN.md)）。
-- 配置 `shared_cache_dir` 后顺带刷 OKF 共享树（见 §5）。
+| 路径 | 触发方式 | 适用 |
+|---|---|---|
+| Claude Code hook `session-end.sh` | 会话结束时事件触发，`POST /api/capture`；失败落 `~/.lingtai/outbox/`，下次会话结束或启动时重放 | 装了 Claude Code hooks 的任何形态（含远程 serve） |
+| serve 的 `[ingest]` 调度器 | 周期扫描本机会话文件；`agents` 缺省为空 = 关 | serve 与 Agent 同机（单机形态，或把会话目录挂进 serve 容器） |
+| `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描 | 任何形态；13 家适配器全覆盖（§6） |
+
+记忆的写入走 MCP（`memory_add`），读取走 hooks 注入与 MCP 检索——**没有「同步本地 Markdown 记忆文件」的机制**：原 `lingtai watch` 只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局（根 `MEMORY.md` + 同层主题文件）零同步，已移除。要把本地 Markdown 记忆入库用 `lingtai memory import`（§7）。需要客户端持续采集而 hooks 覆盖不到的场景，用定时任务反复跑 `session ingest`（幂等可重放）。
 
 ## 5. 离线共享缓存（`lingtai pull`）
 
@@ -217,14 +218,14 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 ### 7.2 source 键与幂等
 
-逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（watch 同族机器 source 语义，不走 REST save / memory_add 的 pending 通道；confidence 0.6）。source 键 `import:<fmt>:<rel>#<n>` 每条唯一：`#<n>` 为文件内拆条序号（整文件条 `#0`），`rel` 为相对 `--path` 根的路径（分隔符统一 `/`）。
+逐条经 `POST /api/memories/upsert-by-source` **直 active** 入库（机器 source 语义，不走 REST save / memory_add 的 pending 通道；confidence 0.6）。source 键 `import:<fmt>:<rel>#<n>` 每条唯一：`#<n>` 为文件内拆条序号（整文件条 `#0`），`rel` 为相对 `--path` 根的路径（分隔符统一 `/`）。
 
 - **幂等**：同根重跑——body 全同逐条计 `unchanged`（客户端内容比对守门零请求发出）、body 有变走服务端 update 分支（计 `updated`）；报告逐跑汇总 imported / updated / unchanged / skipped。
 - `import:` 前缀刻意非 `lt:` 指针——`memories_by_source_prefix("import:")` 即批量认领口（下线/清理面）。
 
 ### 7.3 边界与安全网
 
-- (a) 上送的 `mtime` 为文件 epoch 秒（f64，端点契约、与 watch 推送同形——参与 stale 仲裁）。
+- (a) 上送的 `mtime` 为文件 epoch 秒（f64，端点契约——参与 stale 仲裁）。
 - (b) body 未变时 upsert 即 no-op——**只改已导入条目的 title/tags/scope/type 元数据，须先下线旧条目（source 前缀批量下线）再重导**。
 - (c) `extra_sources`（mirror 条目原 `sources`、agents-md 条目来源 ULID）**不上送**——冻结通道单 source 语义；溯源留驻源文件，往返溯源在文件侧保真。
 - (d) title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）。

@@ -143,7 +143,8 @@ impl Bm25Backend {
 }
 
 /// PG 底账（[`StoreBackend`] 实现）。`connect` 即迁移（extension 预检 +
-/// schema_migrations 逐版推进）；PgPool 天然 Clone/共享，连接由池管理。
+/// schema_migrations 逐版推进；全新库 / 待引导库上的并发首连由
+/// [`BootLock`] 排队）；PgPool 天然 Clone/共享，连接由池管理。
 /// connect 成功同时取 session 级 advisory lock（serve 单写者守卫，
 /// 见 [`SERVE_GUARD_ADVISORY_KEY`]）——锁绑下方专用守卫连接，随句柄
 /// 生命周期存续。守卫语义 = 「一库一调度器持有者」
@@ -186,6 +187,203 @@ pub struct PgStore {
     /// 零同步零开销（逐字节零漂移）。Arc<RwLock> 使 PgStore 各 Clone
     /// 共享同一槽位（与 `_guard` 同共享语义）。
     pub(crate) edge_sync: Arc<std::sync::RwLock<Option<Arc<dyn EdgeSyncHook>>>>,
+}
+
+/// 首启引导锁的键高位（`"LING"` ASCII，advisory lock 64 位键的高 32 位）；
+/// 低 32 位取库 OID——advisory lock 的键空间是实例级的，按库派生键
+/// 才能让同实例上它库的首启引导互不阻塞、锁滞留的波及面止于本库。
+/// 与 serve 守卫锁（[`SERVE_GUARD_ADVISORY_KEY`]）同族不同键，互不干涉。
+const BOOT_ADVISORY_CLASS: i64 = 0x4C49_4E47;
+
+/// 首启引导锁：池外专用连接持 session 级 advisory lock，drop 关闭
+/// 连接即释放（不占业务池配额；不显式 UNLOCK）。消费方 =
+/// [`PgStore`] 的首连引导与 AGE 建图。
+pub struct BootLock {
+    /// 持锁连接：只为随句柄 drop 关闭（= 释放锁）而持有，不执行查询。
+    _conn: sqlx::PgConnection,
+}
+
+impl BootLock {
+    /// 取锁：阻塞等锁，[`boot_lock_wait`] 窗口耗尽即明确报错并点名
+    /// 持锁会话（best-effort 诊断，取不到不影响主错误文案）——持锁方
+    /// 崩溃后连接滞留时不无限等。
+    pub async fn acquire(dsn: &str) -> anyhow::Result<Self> {
+        Self::acquire_with_wait(dsn, boot_lock_wait()).await
+    }
+
+    /// 显式等锁窗口（毫秒）的取锁——测试与运维脚本用；生产走
+    /// [`Self::acquire`]。
+    pub async fn acquire_with_wait(dsn: &str, wait_ms: u64) -> anyhow::Result<Self> {
+        let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(dsn)
+            .await
+            .with_context(|| format!("connect boot lock at {}", redact_dsn(dsn)))?;
+        let oid: i32 = sqlx::query_scalar(
+            "SELECT oid::int FROM pg_database WHERE datname = current_database()",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .context("read database oid for boot lock")?;
+        let key = boot_lock_key(oid);
+        sqlx::query("SELECT set_config('lock_timeout', $1, false)")
+            .bind(format!("{wait_ms}ms"))
+            .execute(&mut conn)
+            .await
+            .context("set lock_timeout for boot lock")?;
+        if let Err(e) = sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(key)
+            .execute(&mut conn)
+            .await
+        {
+            let timed_out = e
+                .as_database_error()
+                .is_some_and(|d| d.code().as_deref() == Some("55P03"));
+            if !timed_out {
+                return Err(e).context("pg_advisory_lock 执行失败（首启引导）");
+            }
+            let holders = advisory_holders(&mut conn, key).await;
+            let diag = if holders.is_empty() {
+                String::new()
+            } else {
+                format!("（持锁会话 {holders}）")
+            };
+            anyhow::bail!(
+                "首启引导锁等待超时（{wait_ms}ms）：另一个实例正在初始化此库\
+                 （建扩展 / 迁移 / 建图），或其持锁连接已滞留{diag}——\
+                 前者稍后重启即可，后者清掉该会话后重启"
+            );
+        }
+        Ok(Self { _conn: conn })
+    }
+}
+
+/// 引导锁键：高 32 位应用指纹 + 低 32 位库 OID。
+pub fn boot_lock_key(db_oid: i32) -> i64 {
+    (BOOT_ADVISORY_CLASS << 32) | i64::from(db_oid)
+}
+
+/// 等锁窗口（毫秒）：缺省 120000，env `LINGTAI_TEST_BOOT_LOCK_WAIT_MS`
+/// 仅供测试缩短。
+fn boot_lock_wait() -> u64 {
+    std::env::var("LINGTAI_TEST_BOOT_LOCK_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120_000)
+}
+
+/// 稳态库判定（只读）：版本账记到当前版本，且本通道依赖的扩展都在场。
+/// 版本账缺席 / 版本不等 / 扩展缺席 → false（按待引导处理）。读失败的
+/// 错误原样上抛。
+async fn boot_complete(pool: &PgPool, bm25: Bm25Backend) -> anyhow::Result<bool> {
+    let table: Option<String> = sqlx::query("SELECT to_regclass('schema_migrations')::text")
+        .fetch_one(pool)
+        .await
+        .context("probe schema_migrations")?
+        .try_get(0)
+        .context("probe schema_migrations")?;
+    if table.is_none() {
+        return Ok(false);
+    }
+    let version: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+            .fetch_one(pool)
+            .await
+            .context("read schema_migrations max version")?;
+    if version != PG_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let names: Vec<String> = if bm25 == Bm25Backend::PgSearch {
+        vec!["vector".into(), "pg_search".into()]
+    } else {
+        vec!["vector".into()]
+    };
+    let want = names.len() as i64;
+    let have: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_extension WHERE extname::text = ANY($1)")
+            .bind(names)
+            .fetch_one(pool)
+            .await
+            .context("probe installed extensions")?;
+    Ok(have == want)
+}
+
+/// 扩展预建：预建则空转；服务端缺扩展 → 明确报错（pg_search 另带
+/// 代际门）。
+async fn create_extensions(pool: &PgPool, bm25: Bm25Backend) -> anyhow::Result<()> {
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(pool)
+        .await
+        .context(
+            "vector 扩展不可用：请在 PG 服务端安装 pgvector，\
+             并对该库授予 CREATE EXTENSION 权限或由 DBA 预建",
+        )?;
+    if bm25 == Bm25Backend::PgSearch {
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_search")
+            .execute(pool)
+            .await
+            .context(
+                "pg_search 扩展不可用：部署三形态——\
+                 ① 带 pg_search 的 PG 镜像（仓库样例 deploy/compose 用\
+                 lingtai-pg17-all，自带 pg_search + pgvector + AGE；用\
+                 paradedb/paradedb 须钉明确版本，latest 已漂到 PG19）；\
+                 ② 既有 PG 安装 deb/rpm/pgk 包（PG15+）并设置\
+                 shared_preload_libraries = 'pg_search'（必需；pgvector 为\
+                 pg_search 自身依赖）；③ 托管 PG 无法 preload 时设\
+                 [storage.postgres] bm25_backend = \"tantivy\" 逃生舱\
+                 （沿用本地 tantivy）",
+            )?;
+        check_pg_search_generation(pool, bm25).await?;
+    }
+    Ok(())
+}
+
+/// pg_search 代际门（只读）：extversion < 0.25 的旧 API 代际不支持。
+async fn check_pg_search_generation(pool: &PgPool, bm25: Bm25Backend) -> anyhow::Result<()> {
+    if bm25 != Bm25Backend::PgSearch {
+        return Ok(());
+    }
+    let ver: String =
+        sqlx::query("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'")
+            .fetch_one(pool)
+            .await
+            .context("read pg_search extversion")?
+            .try_get(0)
+            .context("read pg_search extversion")?;
+    anyhow::ensure!(
+        extversion_at_least(&ver, 0, 25),
+        "pg_search 版本过旧：extversion = {ver}，需 ≥ 0.25 的新 API 代际\
+         （USING bm25 索引 + |||/&&& 操作符 + pdb.score()；0.17 旧 API\
+         @@@+JSON 配置不支持——不为旧 API 写双路径，请升级）"
+    );
+    Ok(())
+}
+
+/// advisory lock 持锁会话诊断（best-effort）：`pg_stat_activity` 可见性
+/// 受角色权限限制，取不到回空串；库过滤（`a.datname`）——`pg_locks` 是
+/// 实例级视图。
+async fn advisory_holders(conn: &mut sqlx::PgConnection, key: i64) -> String {
+    let Ok(rows) = sqlx::query(
+        "SELECT a.pid, coalesce(a.client_addr::text, '?') \
+         FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
+           AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
+           AND a.datname = current_database()",
+    )
+    .bind(key)
+    .fetch_all(conn)
+    .await
+    else {
+        return String::new();
+    };
+    rows.iter()
+        .map(|r| {
+            // pg_locks.pid / pg_stat_activity.pid 列类型为 int4
+            // （i32）：以 i64 解码必失败被 unwrap_or 吞成 0
+            let pid: i32 = r.try_get(0).unwrap_or(0);
+            let addr: String = r.try_get(1).unwrap_or_else(|_| "?".into());
+            format!("pid {pid}@{addr}")
+        })
+        .collect::<Vec<_>>()
+        .join("，")
 }
 
 impl PgStore {
@@ -251,46 +449,22 @@ impl PgStore {
             // 错误链只含脱敏 DSN——密码不随 anyhow 链
             // 进日志/告警（redact 保留 scheme/user/host/port/dbname 定位信息）
             .with_context(|| format!("connect postgres store at {}", redact_dsn(dsn)))?;
-        // extension 预检：预建则空转；服务端缺 pgvector → 明确报错。
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
-            .execute(&pool)
-            .await
-            .context(
-                "vector 扩展不可用：请在 PG 服务端安装 pgvector，\
-                 并对该库授予 CREATE EXTENSION 权限或由 DBA 预建",
-            )?;
-        // pg_search 教义：缺省模式预建扩展（同 vector
-        // 教义——失败 → 明确错误附三形态部署指引，不静默回退 tantivy）+
-        // 代际门（extversion < 0.25 的旧 API @@@+JSON 不支持，
-        // 报错指引用新版，不为旧 API 写双路径）。tantivy 逃生舱不探测不建。
-        if bm25 == Bm25Backend::PgSearch {
-            sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_search")
-                .execute(&pool)
-                .await
-                .context(
-                    "pg_search 扩展不可用：部署三形态——\
-                     ① paradedb/paradedb 官方镜像（自带 pg_search + pgvector）；\
-                     ② 既有 PG 安装 deb/rpm/pgk 包（PG15+）并设置\
-                     shared_preload_libraries = 'pg_search'（必需；pgvector 为\
-                     pg_search 自身依赖）；③ 托管 PG 无法 preload 时设\
-                     [storage.postgres] bm25_backend = \"tantivy\" 逃生舱\
-                     （沿用本地 tantivy）",
-                )?;
-            let ver: String =
-                sqlx::query("SELECT extversion FROM pg_extension WHERE extname = 'pg_search'")
-                    .fetch_one(&pool)
-                    .await
-                    .context("read pg_search extversion")?
-                    .try_get(0)
-                    .context("read pg_search extversion")?;
-            anyhow::ensure!(
-                extversion_at_least(&ver, 0, 25),
-                "pg_search 版本过旧：extversion = {ver}，需 ≥ 0.25 的新 API 代际\
-                 （USING bm25 索引 + |||/&&& 操作符 + pdb.score()；0.17 旧 API\
-                 @@@+JSON 配置不支持——不为旧 API 写双路径，请升级）"
-            );
+        // 首连引导的并发防护：全新库 / 待引导库上多实例同时首连，会并发
+        // 跑同一批 `CREATE … IF NOT EXISTS`——IF NOT EXISTS 挡不住并发
+        // （互相看不见未提交的行，输家撞唯一约束）。稳态库（版本最新且
+        // 扩展齐）无 DDL 待做，不取锁直接走；否则先取库级引导锁再建
+        // 扩展，把并发的引导排成一队（持锁方跑完，后到者进锁时一切已在
+        // 位，幂等空转）。
+        // 迁移必须留在锁的作用域内：锁连接随 `_boot` 在 else 块末释放，
+        // 写在块外等于迁移仍无锁并发（建表同样撞唯一约束）。
+        if boot_complete(&pool, bm25).await? {
+            check_pg_search_generation(&pool, bm25).await?;
+            migrate(&pool, dims, bm25).await?;
+        } else {
+            let _boot = BootLock::acquire(dsn).await?;
+            create_extensions(&pool, bm25).await?;
+            migrate(&pool, dims, bm25).await?;
         }
-        migrate(&pool, dims, bm25).await?;
         // dims 漂移启动 warn（批 15b C2，与 sqlite `resolve_vec_dims`
         // 对称）：既有 memory_vectors 表 embedding 列维度（pgvector
         // typmod 直接存维度）与配置不符 → warn 一次不阻断（新写入将缺
@@ -356,31 +530,7 @@ impl PgStore {
                 // 库过滤（a.datname）：pg_locks 实例级视图，单容器三库矩阵
                 // 下它库同键守卫行同样可见——不过滤会把非阻塞方的它库
                 // 持锁会话误列进诊断文案。
-                let holders = sqlx::query(
-                    "SELECT a.pid, coalesce(a.client_addr::text, '?') \
-                     FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
-                     WHERE l.locktype = 'advisory' AND l.objsubid = 1 \
-                   AND (l.classid::bigint << 32 | l.objid::bigint) = $1 \
-                   AND a.datname = current_database()",
-                )
-                .bind(SERVE_GUARD_ADVISORY_KEY)
-                .fetch_all(&mut *guard)
-                .await
-                .ok()
-                .map(|rows| {
-                    rows.iter()
-                        .map(|r| {
-                            // pg_locks.pid / pg_stat_activity.pid 列类型为 int4
-                            // （i32）：以 i64 解码必失败被 unwrap_or 吞成 0，诊断
-                            // 恒失真——回归锁见守卫测试的 pid 非 0 断言
-                            let pid: i32 = r.try_get(0).unwrap_or(0);
-                            let addr: String = r.try_get(1).unwrap_or_else(|_| "?".into());
-                            format!("pid {pid}@{addr}")
-                        })
-                        .collect::<Vec<_>>()
-                        .join("，")
-                })
-                .unwrap_or_default();
+                let holders = advisory_holders(&mut guard, SERVE_GUARD_ADVISORY_KEY).await;
                 let diag = if holders.is_empty() {
                     String::new()
                 } else {

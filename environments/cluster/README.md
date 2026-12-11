@@ -72,9 +72,11 @@ docker compose -f environments/cluster/docker-compose.yml down -v
 
 ## 已知行为
 
-- **全新库首启会有一两个容器重启一次**：三个容器并发建 `vector` / `pg_search`
-  扩展，输家报「扩展不可用」退出（实际是唯一约束冲突），`restart: always` 约一秒
-  内自愈。根除需把首连引导串行化，见 docs/deployment.md §7.1。
+- **全新库首启零退出**（2026-12-11 起）：首连引导（建扩展 / 迁移）在待引导库上由
+  库级 advisory lock 串行化，三个容器对全新库同时首启全部正常起来——
+  `docker compose ps` 里三个 lingtai 服务都是 running，`docker inspect -f
+  '{{.RestartCount}}' <容器>` 都是 0。此前这一步会有一两个容器退出一次再被
+  `restart: always` 拉起（见 docs/deployment.md §4.3 首连引导锁）。
 - **nginx 在 api 缺席时起不来**：nginx 启动时解析 upstream 主机名，某台 api 容器
   不在就报 `host not found in upstream` 进重启循环，直到该 api 回来。compose 已让
   nginx 等两台 api 健康再启动，拉起顺序这条路径不会撞；宿主重启时 docker 自行

@@ -111,7 +111,7 @@ mod tests {
             count += 1;
         }
         // 精确计数（fix round I-1 收紧：防漏译过半仍绿；加键须同步改此数）
-        assert_eq!(count, 74, "cli.yml 键数应为 74，实际 {count}");
+        assert_eq!(count, 71, "cli.yml 键数应为 71，实际 {count}");
     }
 
     /// miss 回落链：未知键不 panic、返回键本身（t! 无匹配的回落语义）。

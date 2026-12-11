@@ -56,7 +56,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 | `lingtai-dream` | L2 离线提炼十一 pass（encode→entity→promote 等；PASS_ORDER 执行序单点），transcripts 沉淀为记忆并挂矛盾审计。 |
 | `lingtai-mcp` | MCP 工具十一件套（memory_*/session_*/source_*/skill_*/reminder_* 前缀）；direct（进程内直调门面）与 rest（网关转发）双形态同 schema。 |
 | `lingtai-server` | axum 组合根：REST `/api` + MCP `/mcp` + Web UI + 五形态鉴权装配 + dream/备份/ingest 调度 + 治理审计。 |
-| `lingtai-cli` | 唯一二进制 `lingtai`：名词-动词树 16 顶层子命令（serve/local/memory/session/eval 等）。 |
+| `lingtai-cli` | 唯一二进制 `lingtai`：名词-动词树 15 顶层子命令（serve/local/memory/session/eval 等）。 |
 | `lingtai-ingest` | 多 Agent 会话采集适配层：13 家适配器（claude-code/codex/docs 等）+ 切段/脱敏/时间保真公共层；零 lingtai 依赖独立叶。 |
 
 各 crate 内部文件结构、迁移史与裁决考古见 docs/architecture.md；里程碑时间线见 docs/milestones.md。
