@@ -144,11 +144,17 @@ pub fn system_management_denied(auth: Option<&AuthContext>) -> Option<Response> 
 /// （`{"error":"forbidden for scope <面> as admin"}`——与 scope ACL 的
 /// 403 形状同源）。
 fn management_denied(auth: Option<&AuthContext>, face: &str) -> Option<Response> {
-    match auth {
-        None => None,
-        Some(ctx) if ctx.is_super => None,
-        Some(_) => Some(forbidden(face, "admin")),
+    if is_privileged(auth) {
+        None
+    } else {
+        Some(forbidden(face, "admin"))
     }
+}
+
+/// 信任态判定（管理面与底账跨用户读写面共用的口径）：无身份（无鉴权
+/// 信任态）或超管 → true；普通用户 → false。
+pub fn is_privileged(auth: Option<&AuthContext>) -> bool {
+    auth.is_none_or(|ctx| ctx.is_super)
 }
 
 /// 越权事实：scope + 所需角色——REST 面 [`Denial::rest`] JSON 403，
@@ -276,6 +282,12 @@ impl ScopeGuard {
     /// 无鉴权态 → None（调用方回退既有显示名来源）。
     pub fn actor(&self) -> Option<String> {
         self.auth.as_ref().map(|c| format!("human:{}", c.user))
+    }
+
+    /// 信任态（无鉴权）或超管——跨用户读写底账的放行口径，与
+    /// [`is_privileged`] 同源。
+    pub fn is_privileged(&self) -> bool {
+        is_privileged(self.auth.as_ref())
     }
 
     /// 身份用户名（无鉴权态 None）——capture/embed-backfill 等无 scope

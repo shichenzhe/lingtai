@@ -1047,7 +1047,7 @@ module.exports = async (ctx) => {
     await page.waitForFunction(() => !document.querySelector("#lt-modal-form[open]"));
     await page.context().close();
   }
-  // ---- J. 人读姓名与原文可读性：所有者 / 收发人显示姓名；不是本人的底账行不做链接 ----
+  // ---- J. 人读姓名与原文可读性：所有者 / 收发人显示姓名；超管可读他人底账行 ----
   {
     // 建号（带姓名）→ 以其身份落一条底账 → 超管自己落一条、发给 TA 一张交接单
     const seed = async (path, opts, token) => {
@@ -1082,7 +1082,7 @@ module.exports = async (ctx) => {
       }),
     });
 
-    // 超管视角的清单：他人的行显示姓名并标「仅本人可读」、不是链接；本人的行照常可点进详情
+    // 超管视角的清单：他人的行显示姓名、是可点进详情的链接、不再带「仅本人可读」标
     const page = await openApp("console-people", "/app/transcripts", ".lt-table tbody tr");
     const rows = await page.evaluate((sids) =>
       [...document.querySelectorAll(".lt-table tbody tr")]
@@ -1096,23 +1096,52 @@ module.exports = async (ctx) => {
             title: who?.getAttribute("title") ?? null,
             link: tr.classList.contains("rowlink"),
             x: tr.dataset.x ?? null,
-            locked: tr.querySelector("td:nth-child(2) .lt-tag")?.textContent.trim() ?? null,
+            tag: tr.querySelector("td:nth-child(2) .lt-tag")?.textContent.trim() ?? null,
           };
         }), ["sess-dana-1", "sess-admin-1"]);
     const otherRow = rows.find((r) => r.sid === "sess-dana-1") ?? null;
     const ownRow = rows.find((r) => r.sid === "sess-admin-1") ?? null;
     check(
-      "会话底账：他人的行显示姓名并标「仅本人可读」，不是链接（原文只有本人可读）",
-      otherRow?.name === "达娜" && otherRow.title === "dana" && otherRow.locked === "仅本人可读"
-        && !otherRow.link && otherRow.x === null,
+      "会话底账：他人的行显示姓名，是可点进详情的链接、不带任何不可读标记（超管可读他人底账）",
+      otherRow?.name === "达娜" && otherRow.title === "dana" && otherRow.tag === null
+        && otherRow.link === true && typeof otherRow.x === "string" && otherRow.x.length > 0,
       JSON.stringify(otherRow),
     );
     check(
-      "会话底账：本人的行照常是可点进详情的链接、不带「仅本人可读」标",
-      ownRow?.link === true && typeof ownRow.x === "string" && ownRow.x.length > 0 && ownRow.locked === null,
+      "会话底账：本人的行照常是可点进详情的链接",
+      ownRow?.link === true && typeof ownRow.x === "string" && ownRow.x.length > 0,
       JSON.stringify(ownRow),
     );
     await page.screenshot({ path: path.join(shots, "console-people-transcripts.png"), fullPage: true });
+
+    // 超管点他人的行 → 详情页读到原文（界面不再落 404）
+    await page.click(`.lt-table tbody tr[data-x="${cap.json.id}"]`);
+    await page.waitForSelector(".kv", { timeout: 8000 }).catch(() => {});
+    const superReadsOther = await page.evaluate(() => ({
+      path: location.pathname,
+      body: document.body.innerText,
+      owner: document.querySelector(".kv [data-user]")?.dataset.user ?? null,
+    }));
+    check(
+      "会话详情：超管点他人的行能读到原文与所有者姓名",
+      superReadsOther.path === "/app/transcripts/detail"
+        && superReadsOther.body.includes("达娜的一次会话记录。") && superReadsOther.owner === "dana",
+      JSON.stringify({ path: superReadsOther.path, owner: superReadsOther.owner }),
+    );
+    await page.screenshot({ path: path.join(shots, "console-people-transcript-other.png"), fullPage: true });
+
+    // 服务端口到端：超管读他人行 200；普通用户读他人行仍是 404（租户门不因超管通道而松）
+    const superGet = await api(`/api/transcripts/${cap.json.id}`);
+    const ownerGet = await api(`/api/transcripts/${cap.json.id}`, {}, dana);
+    await api("/api/users", { method: "POST", body: JSON.stringify({ username: "erin", display_name: "艾琳" }) });
+    const erin = (await api("/api/users/erin/reset-token", { method: "POST" })).json.token;
+    const thirdGet = await api(`/api/transcripts/${cap.json.id}`, {}, erin);
+    check(
+      "底账读门：超管读他人行 200；本人读本人行 200；第三方读他人行 404",
+      superGet.status === 200 && superGet.json.content === "达娜的一次会话记录。"
+        && ownerGet.status === 200 && thirdGet.status === 404,
+      JSON.stringify({ super: superGet.status, owner: ownerGet.status, third: thirdGet.status }),
+    );
 
     // 详情页：所有者本人视角
     const own = await newPage(browser, "console-people-owner");
@@ -1154,7 +1183,7 @@ module.exports = async (ctx) => {
     check("交接单详情：受赠人显示姓名", to?.text === "达娜", JSON.stringify(to));
     await page.context().close();
   }
-  // ---- K. 溯源指针链接：记忆详情页 → 会话详情页（指针径带 owner=本人） ----
+  // ---- K. 溯源指针链接：记忆详情页 → 会话详情页（指针径带 owner=范围所有者） ----
   {
     const me = (await api("/api/me/profile")).json.username;
     const pointer = `lt:t:mac-1:sess-admin-1:${"a".repeat(16)}`;
@@ -1171,6 +1200,13 @@ module.exports = async (ctx) => {
       `/app/memories/detail?id=${mem.json.id}`,
       'a[href*="/app/transcripts/detail"]',
     );
+    const href = await page.evaluate(() =>
+      document.querySelector('a[href*="/app/transcripts/detail"]')?.getAttribute("href") ?? "");
+    check(
+      "记忆详情：本人范围的溯源链接带 owner=本人",
+      href.includes(`owner=${me}`),
+      JSON.stringify({ href, me }),
+    );
     await page.click('a[href*="/app/transcripts/detail"]');
     await page.waitForSelector(".kv", { timeout: 8000 }).catch(() => {});
     const shown = await page.evaluate(() => ({
@@ -1179,11 +1215,44 @@ module.exports = async (ctx) => {
       kv: [...document.querySelectorAll(".kv")].map((e) => e.textContent.replace(/\s+/g, " ").trim()).join(" | "),
     }));
     check(
-      "记忆详情：溯源指针链接能打开会话详情（指针径自带 owner=本人，不再 400）",
+      "记忆详情：溯源指针链接能打开会话详情（指针径自带 owner，不再 400）",
       shown.path === "/app/transcripts/detail" && !!shown.kv && shown.kv.includes("sess-admin-1"),
       JSON.stringify(shown),
     );
     await page.screenshot({ path: path.join(shots, "console-pointer-transcript.png"), fullPage: true });
     await page.context().close();
+
+    // 他人个人范围的记忆：链接带范围所有者，超管顺着读得到那条会话的当前原文
+    const danaMem = await api("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({
+        type: "semantic", title: "他人会话的记忆", body: "来自达娜会话的一条记忆。",
+        scope: "personal:dana",
+        sources: [`lt:t:mac-9:sess-dana-1:${"b".repeat(16)}`],
+      }),
+    });
+    if (danaMem.status >= 300) throw new Error("seed dana memory failed " + danaMem.status + " " + danaMem.text);
+    const page2 = await openApp(
+      "console-pointer-other",
+      `/app/memories/detail?id=${danaMem.json.id}`,
+      'a[href*="/app/transcripts/detail"]',
+    );
+    const href2 = await page2.evaluate(() =>
+      document.querySelector('a[href*="/app/transcripts/detail"]')?.getAttribute("href") ?? "");
+    check("记忆详情：他人范围的溯源链接带 owner=范围所有者", href2.includes("owner=dana"), JSON.stringify({ href2 }));
+    await page2.click('a[href*="/app/transcripts/detail"]');
+    await page2.waitForSelector(".kv", { timeout: 8000 }).catch(() => {});
+    const shown2 = await page2.evaluate(() => ({
+      path: location.pathname,
+      body: document.body.innerText,
+      owner: document.querySelector(".kv [data-user]")?.dataset.user ?? null,
+    }));
+    check(
+      "会话详情：超管顺着他人范围的溯源链接读到那条会话的原文",
+      shown2.path === "/app/transcripts/detail"
+        && shown2.body.includes("达娜的一次会话记录。") && shown2.owner === "dana",
+      JSON.stringify({ path: shown2.path, owner: shown2.owner }),
+    );
+    await page2.context().close();
   }
 };

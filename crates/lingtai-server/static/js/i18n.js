@@ -1014,8 +1014,6 @@ const dicts = {
     "system.authmode.oauth": "第三方授权",
     "system.backup.snapshot": "快照",
     "hdo.ph.touser": "对方的用户名",
-    "tr.tag.locked": "仅本人可读",
-    "tr.row.locked": "原文只有所有者本人可读（或经活跃交接单授权），这里只展示摘要",
   },
   en: {
     "nav.group.work": "Workbench",
@@ -2026,8 +2024,6 @@ const dicts = {
     "system.authmode.oauth": "OAuth",
     "system.backup.snapshot": "Snapshot",
     "hdo.ph.touser": "The recipient's username",
-    "tr.tag.locked": "Owner only",
-    "tr.row.locked": "The raw transcript is readable by its owner only (or through an active handoff); only the summary is shown here",
   },
 };
 
