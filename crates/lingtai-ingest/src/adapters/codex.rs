@@ -55,18 +55,18 @@ impl AgentAdapter for CodexAdapter {
                     let Ok(md) = std::fs::metadata(&p) else {
                         continue;
                     };
-                    let mtime = md
-                        .modified()
-                        .ok()
+                    let modified = md.modified().ok();
+                    // since 与 mtime 全精度比较（--follow 水位线是亚秒级；整秒
+                    // --since 的行为与旧的秒级截断等价）
+                    if let (Some(s), Some(m)) = (since, modified)
+                        && m < s
+                    {
+                        continue;
+                    }
+                    let mtime = modified
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    if let Some(s) = since {
-                        let m = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime);
-                        if m < s {
-                            continue;
-                        }
-                    }
                     out.push(SessionFile {
                         rel_path: None,
                         path: p,

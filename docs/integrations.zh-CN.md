@@ -110,9 +110,9 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 |---|---|---|
 | Claude Code hook `session-end.sh` | 会话结束时事件触发，`POST /api/capture`；失败落 `~/.lingtai/outbox/`，下次会话结束或启动时重放 | 装了 Claude Code hooks 的任何形态（含远程 serve） |
 | serve 的 `[ingest]` 调度器 | 周期扫描本机会话文件；`agents` 缺省为空 = 关 | serve 与 Agent 同机（单机形态，或把会话目录挂进 serve 容器） |
-| `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描 | 任何形态；13 家适配器全覆盖（§6） |
+| `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描；`--follow` 持续采集（mtime 增量水位线，间隔缺省 30 秒，Ctrl-C 退出） | 任何形态；13 家适配器全覆盖（§6） |
 
-记忆的写入走 MCP（`memory_add`），读取走 hooks 注入与 MCP 检索——**没有「同步本地 Markdown 记忆文件」的机制**：原 `lingtai watch` 只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局（根 `MEMORY.md` + 同层主题文件）零同步，已移除。要把本地 Markdown 记忆入库用 `lingtai memory import`（§7）。需要客户端持续采集而 hooks 覆盖不到的场景，用定时任务反复跑 `session ingest`（幂等可重放）。
+记忆的写入走 MCP（`memory_add`），读取走 hooks 注入与 MCP 检索——**没有「同步本地 Markdown 记忆文件」的机制**：原 `lingtai watch` 只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局（根 `MEMORY.md` + 同层主题文件）零同步，已移除。要把本地 Markdown 记忆入库用 `lingtai memory import`（§7）。需要客户端持续采集而 hooks 覆盖不到的场景，`session ingest --follow` 常驻即可（增量水位线 + 幂等上传），或用定时任务反复跑单次模式。
 
 ## 5. 离线共享缓存（`lingtai pull`）
 

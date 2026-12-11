@@ -88,6 +88,9 @@ embed.done:
   en: 'embed backfill done: %{n} vectors added, %{m} failed'
 
 # ---- ingest ----
+ingest.follow.hint:
+  zh: '已开启持续采集：每 %{interval} 秒一轮，Ctrl-C 退出；增量 = 文件改动晚于上一轮开始时刻'
+  en: 'continuous ingest armed: one round every %{interval}s, Ctrl-C to stop; increments are files modified after the previous round started'
 ingest.summary:
   zh: '导入%{dry}完成：agent %{agent} | 会话 %{sessions} | 段 %{segments} | 请求 %{requests} | 跳过文件 %{skipped} | 时间 %{first} .. %{last} | redacted: %{red}'
   en: 'import%{dry} done: agent %{agent} | sessions %{sessions} | segments %{segments} | requests %{requests} | skipped files %{skipped} | time %{first} .. %{last} | redacted: %{red}'

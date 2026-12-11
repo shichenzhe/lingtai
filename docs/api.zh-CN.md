@@ -649,7 +649,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：五格式 + mem0/OpenMemory 两 JSON 导出格式 + `auto` 逐文件嗅探；经 `POST /api/memories/upsert-by-source` 直 active 入库——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §5 |
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属；`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——单叶命令 `ingest` 见下行 |
-| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
+| `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §3）。`--follow` 持续采集：每轮完成把本轮开始时刻作为下一轮增量水位线（mtime 全精度比较），`--follow-interval` 轮询间隔缺省 30 秒，Ctrl-C 退出。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `lingtai-<id>：description`（`--scope` / `--max-lines` 缺省 200、钳 1..200；hooks 会话注入源，与 `skill_list` 工具同源） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省 86400；原文直出、空结果零输出——hook 零噪音契约） |

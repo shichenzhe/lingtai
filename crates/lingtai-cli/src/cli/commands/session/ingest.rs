@@ -70,6 +70,7 @@ impl lingtai_ingest::vision::ImageDescriber for VisionChatClient {
 /// （原图 sha256 键，跨轮去重）。独立参数而非函数内读配置：
 /// 测试注入 mock 端点 + tempdir 缓存（防真实家目录串扰），execute 侧
 /// 经 [`crate::config::settings::resolve_vision`] 解析后传入。
+#[derive(Clone, Copy)]
 pub(crate) struct VisionCtx<'a> {
     pub cfg: &'a lingtai_llm::ChatCfg,
     pub cache_dir: Option<&'a Path>,
@@ -85,9 +86,10 @@ pub fn execute(args: IngestArgs) -> Result<()> {
         since,
         limit,
         dry_run,
+        follow,
+        follow_interval,
         config,
     } = args;
-    let ad = registry(&agent)?;
     let client = resolve_client(config.as_deref())?;
     let base = reqwest::Url::parse(&client.server_url)
         .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
@@ -95,6 +97,35 @@ pub fn execute(args: IngestArgs) -> Result<()> {
     // [llm.vision]（文件不存在/无段 → None = 不做图片识别，零漂移）
     let vision = resolve_vision(config.as_deref())?;
     let rt = tokio::runtime::Runtime::new()?;
+    if follow {
+        // 持续采集：每轮开始时刻即下一轮的 --since 水位线
+        println!(
+            "{}",
+            ctf(
+                "ingest.follow.hint",
+                &[("interval", &follow_interval.to_string())],
+            )
+        );
+        let vision_ctx = vision.as_ref().map(|cfg| VisionCtx {
+            cfg,
+            cache_dir: None,
+            raw_dir: None,
+        });
+        let agent_line = agent;
+        return rt.block_on(follow_loop(
+            &agent_line,
+            path,
+            since,
+            limit,
+            &base,
+            auth.as_deref(),
+            vision_ctx,
+            std::time::Duration::from_secs(follow_interval),
+            None,
+            |rep| println!("{}", summary_line(rep, &agent_line, false)),
+        ));
+    }
+    let ad = registry(&agent)?;
     let rep = rt.block_on(run_import_with(
         ad,
         path,
@@ -109,6 +140,12 @@ pub fn execute(args: IngestArgs) -> Result<()> {
             raw_dir: None,
         }),
     ))?;
+    println!("{}", summary_line(&rep, &agent, dry_run));
+    Ok(())
+}
+
+/// 一行摘要（单次与 --follow 每轮共用）。`dry` 前缀只作用于单次模式。
+fn summary_line(rep: &ImportReport, agent: &str, dry_run: bool) -> String {
     let red: Vec<String> = rep
         .redacted
         .iter()
@@ -123,7 +160,7 @@ pub fn execute(args: IngestArgs) -> Result<()> {
         "ingest.summary",
         &[
             ("dry", &dry),
-            ("agent", &agent),
+            ("agent", agent),
             ("sessions", &rep.sessions.to_string()),
             ("segments", &rep.segments.to_string()),
             ("requests", &rep.requests.to_string()),
@@ -143,8 +180,54 @@ pub fn execute(args: IngestArgs) -> Result<()> {
             ],
         ));
     }
-    println!("{summary}");
-    Ok(())
+    summary
+}
+
+/// `--follow` 的持续采集循环：每轮 [`run_import_with`] 后把**本轮开始
+/// 时刻**（RFC3339）作为下一轮的 `--since` 水位线——增量 = mtime 晚于
+/// 上一轮开始时刻的文件；轮间休眠 `interval`，Ctrl-C 即退（休眠期打断，
+/// 已完成轮次的写入幂等）。`rounds`：测试注入有限轮（None = 直到
+/// Ctrl-C）。`on_report`：每轮摘要回调（execute 打 stdout，测试收集）。
+#[allow(clippy::too_many_arguments)] // 与 run_import_with 同口径豁免
+pub(crate) async fn follow_loop(
+    agent: &str,
+    path: Option<PathBuf>,
+    since: Option<String>,
+    limit: Option<usize>,
+    base: &reqwest::Url,
+    auth: Option<&str>,
+    vision: Option<VisionCtx<'_>>,
+    interval: std::time::Duration,
+    rounds: Option<usize>,
+    mut on_report: impl FnMut(&ImportReport),
+) -> Result<()> {
+    let ad = registry(agent)?;
+    let mut watermark = since;
+    let mut done = 0usize;
+    loop {
+        let round_start = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let rep = run_import_with(
+            ad.clone(),
+            path.clone(),
+            watermark.clone(),
+            limit,
+            false,
+            base,
+            auth,
+            vision,
+        )
+        .await?;
+        on_report(&rep);
+        watermark = Some(round_start);
+        done += 1;
+        if rounds.is_some_and(|r| done >= r) {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::signal::ctrl_c() => { return Ok(()); }
+        }
+    }
 }
 
 /// 导入本体（execute 与测试共用）。`base` 为 serve 根；`auth` 可选鉴权
@@ -211,10 +294,9 @@ pub(crate) async fn run_import_with(
         ),
         None => None,
     };
-    let since_sys = since_ts.map(|t| {
-        std::time::SystemTime::UNIX_EPOCH
-            + std::time::Duration::from_secs(t.timestamp().max(0) as u64)
-    });
+    // 全精度（亚秒）：适配器的 since 过滤按文件 mtime 全量比较——
+    // --follow 的水位线是纳秒级时刻
+    let since_sys = since_ts.map(std::time::SystemTime::from);
 
     // 本地图片描述器（docs 内嵌 md 图 M93 + session JSONL 占位行 M102
     // 两面共用）——仅配置 `llm.vision` 时在场（未配置 → None，行为
@@ -442,6 +524,66 @@ mod tests {
         assert_eq!(rep.segments, 1);
         assert_eq!(rep.requests, 0, "dry-run 零请求");
         assert_eq!(rep.at_first.as_deref(), Some("2026-11-15T02:10:05.100Z"));
+    }
+
+    /// 第二个会话文件（与 MINI 同形、内容不同——mtime 是增量判据）。
+    const MINI_B: &str = r#"{"type":"queue-operation","timestamp":"2026-11-15T03:10:05.016Z"}
+{"type":"user","timestamp":"2026-11-15T03:10:05.100Z","message":{"role":"user","content":"第二轮的问题？"}}
+{"type":"assistant","timestamp":"2026-11-15T03:10:09.500Z","message":{"role":"assistant","content":[{"type":"text","text":"第二轮的回答。"}]}}
+"#;
+
+    /// --follow 的增量水位线：下一轮只看 mtime 晚于上一轮开始时刻的文件
+    /// ——轮间新落的文件进下一轮，已导过的不再重发（幂等之外再省流量）。
+    #[tokio::test]
+    async fn follow_loop_imports_only_new_files_each_round() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(
+                json!({"payload": {"session_id": "sess-a-w001"}}),
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // 第二轮的新文件（宽松匹配：非 sess-a 的 capture 恰一次）
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let proj = root.path().join("proj-x");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sess-a.jsonl"), MINI).unwrap();
+        let proj_path = proj.clone();
+        let mut rounds = Vec::new();
+        follow_loop(
+            "claude-code",
+            Some(root.path().to_path_buf()),
+            None,
+            None,
+            &reqwest::Url::parse(&server.uri()).unwrap(),
+            None,
+            None,
+            std::time::Duration::ZERO,
+            Some(2),
+            |rep| {
+                rounds.push((rep.sessions, rep.requests));
+                // 第一轮结束后落新文件：mtime 晚于第一轮开始时刻
+                if rounds.len() == 1 {
+                    std::fs::write(proj_path.join("sess-b.jsonl"), MINI_B).unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rounds,
+            vec![(1, 1), (1, 1)],
+            "每轮恰一条新会话、一次请求——第二轮不得重发第一轮的文件：{rounds:?}"
+        );
     }
 
     #[tokio::test]

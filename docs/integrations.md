@@ -123,7 +123,7 @@ Three paths land session transcripts automatically; pick by deployment form:
 | serve's `[ingest]` scheduler | Periodic scan of local session files; `agents` empty by default = off | serve on the same machine as the agents (single machine, or session directories mounted into the serve container) |
 | `lingtai session ingest <agent>` | Manual / script / cron, one scan | Any form; all 13 adapters (§6) |
 
-Memories are written over MCP (`memory_add`) and read through hook injection and MCP search — **there is no "sync the local Markdown memory files" mechanism**: the former `lingtai watch` only ever matched a `memories/**.md` subdirectory and synced nothing against the current Claude Code memory layout (root `MEMORY.md` plus sibling topic files), so it was removed. To import local Markdown memory use `lingtai memory import` (§7). Where hooks do not reach and continuous client-side capture is wanted, run `session ingest` on a schedule (idempotent and replayable).
+Memories are written over MCP (`memory_add`) and read through hook injection and MCP search — **there is no "sync the local Markdown memory files" mechanism**: the former `lingtai watch` only ever matched a `memories/**.md` subdirectory and synced nothing against the current Claude Code memory layout (root `MEMORY.md` plus sibling topic files), so it was removed. To import local Markdown memory use `lingtai memory import` (§7). Where hooks do not reach and continuous client-side capture is wanted, either keep `session ingest --follow` running (incremental watermark + idempotent upload) or run one-shot scans on a schedule.
 
 ## 5. Offline shared cache (`lingtai pull`)
 

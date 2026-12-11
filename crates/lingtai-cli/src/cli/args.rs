@@ -333,6 +333,13 @@ pub struct IngestArgs {
     /// 只打印摘要，不发送任何请求
     #[arg(long)]
     pub dry_run: bool,
+    /// 持续采集：一轮完成后等待间隔再扫增量（mtime 晚于上一轮开始时刻的
+    /// 文件），Ctrl-C 退出
+    #[arg(long, conflicts_with = "dry_run")]
+    pub follow: bool,
+    /// --follow 的轮询间隔秒数
+    #[arg(long, default_value_t = 30, requires = "follow")]
+    pub follow_interval: u64,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -1211,6 +1218,68 @@ mod tests {
         }
         // 缺 batch 值 → 解析失败
         assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
+    }
+
+    /// 已移除的 `watch` 子命令不可解析（更名/移除不保留别名——旧脚本
+    /// 应当场失败，而不是落到别的命令上）。
+    /// --follow / --follow-interval 解析；interval 单独给、follow 配 dry-run
+    /// 都当场报错（不落到缺省行为）。
+    #[test]
+    fn follow_flags_parse_and_reject_bad_combinations() {
+        use clap::error::ErrorKind;
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "session",
+            "ingest",
+            "docs",
+            "--follow",
+            "--follow-interval",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Session {
+                command: SessionCommand::Ingest(a),
+            } => {
+                assert!(a.follow);
+                assert_eq!(a.follow_interval, 5);
+            }
+            other => panic!("应解析为 Ingest，实际 {other:?}"),
+        }
+        // 缺省 30
+        let cli =
+            Cli::try_parse_from(["lingtai", "session", "ingest", "docs", "--follow"]).unwrap();
+        match cli.command {
+            Command::Session {
+                command: SessionCommand::Ingest(a),
+            } => assert_eq!(a.follow_interval, 30),
+            other => panic!("应解析为 Ingest，实际 {other:?}"),
+        }
+        // interval 依赖 follow
+        let err = Cli::try_parse_from([
+            "lingtai",
+            "session",
+            "ingest",
+            "docs",
+            "--follow-interval",
+            "5",
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::MissingRequiredArgument),
+            "{err}"
+        );
+        // follow 与 dry-run 互斥
+        let err = Cli::try_parse_from([
+            "lingtai",
+            "session",
+            "ingest",
+            "docs",
+            "--follow",
+            "--dry-run",
+        ])
+        .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ArgumentConflict), "{err}");
     }
 
     /// 已移除的 `watch` 子命令不可解析（更名/移除不保留别名——旧脚本
