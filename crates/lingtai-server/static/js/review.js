@@ -3,7 +3,7 @@
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
 //        POST /api/memories/{id}/status（批准/归档快操作）
-import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, loadScopeNames, scopeHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -37,6 +37,10 @@ const TYPE_TAG = {
   feedback: `<span class="lt-tag gold">${t("rev.type.feedback")}</span>`,
   user: `<span class="lt-tag default">${t("rev.type.profile")}</span>`,
 };
+const STATUS_NAME = {
+  active: t("mem.status.active"), pending: t("mem.status.pending"),
+  conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
+};
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 async function reload() {
@@ -47,6 +51,7 @@ async function reload() {
       loadSeg("pending", `/api/memories?status=pending&limit=${PAGE + 1}`, PAGE),
       loadSeg("conflicts", `/api/memories?status=conflict&limit=${PAGE + 1}`, PAGE),
       loadSeg("queue", `/api/conflicts?status=all&limit=${QPAGE + 1}`, QPAGE),
+      loadScopeNames(),
     ]);
     state.loading = false;
     render();
@@ -110,7 +115,7 @@ function memCard(title, sg, key, page, extraNote, selectable) {
           <td class="strong rowlink" data-x="${esc(m.id)}" style="cursor:pointer;max-width:360px;
             overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${t("rev.rowdetail")}">${proposalTag(m)}${esc(head)}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
-          <td><code>${esc(m.scope)}</code></td>
+          <td>${scopeHtml(m.scope)}</td>
           <td class="text-body-3">${(m.sources ?? []).length}</td>
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(m.modified_at))}</td>
           <td style="white-space:nowrap; text-align:right">
@@ -159,7 +164,7 @@ function sideCard(label, id, m) {
 <div class="conflict-side">
   ${head}
   <div class="kvline"><span class="k">${t("rev.cmp.type")}</span><span>${TYPE_TAG[m.type] ?? esc(m.type)}</span>
-    <span class="k" style="margin-left:12px">${t("rev.cmp.status")}</span><span>${esc(m.status)}</span></div>
+    <span class="k" style="margin-left:12px">${t("rev.cmp.status")}</span><span>${STATUS_NAME[m.status] ?? esc(m.status)}</span></div>
   <div class="kvline"><span class="k">${t("rev.cmp.confidence")}</span><span>${esc(m.confidence ?? "—")}</span>
     <span class="k" style="margin-left:12px">${t("rev.cmp.created")}</span><span class="text-body-3">${esc(fmtAt(m.created_at))}</span></div>
   <div class="side-title strong">${esc(m.title?.trim() || t("rev.untitled"))}</div>

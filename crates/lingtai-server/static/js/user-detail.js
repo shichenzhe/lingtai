@@ -53,7 +53,7 @@ function render() {
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">${t("usr.k.username")}</span><span class="v"><b>${esc(u.username)}</b></span></div>
-      <div class="kv"><span class="k">${t("usr.k.displayname")}</span><span class="v">${esc(u.display_name || "—")}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.displayname")}</span><span class="v">${esc(u.display_name || u.username)}</span></div>
       <div class="kv"><span class="k">${t("usr.k.email")}</span><span class="v">${esc(u.email || "—")}</span></div>
       <div class="kv"><span class="k">${t("usr.k.role")}</span><span class="v">${u.is_admin ? t("usr.admin.label") : t("usr.role.user")}</span></div>
       <div class="kv"><span class="k">${t("usr.k.status")}</span><span class="v">${disabled ? t("usr.status.disabled", { at: esc(fmtAt(u.disabled_at)) }) : t("usr.status.enabled")}</span></div>
@@ -64,7 +64,7 @@ function render() {
         <button class="lt-btn sm" id="btn-reset">${t("usr.btn.reset")}</button>
         <button class="lt-btn sm ${disabled ? "" : "danger-ghost"}" id="btn-disable">${disabled ? t("usr.btn.enable") : t("usr.btn.disable")}</button>
         <a class="lt-btn sm link" href="/api/users/${enc}/export?format=md" target="_blank">${t("usr.btn.export.md")}</a>
-        <a class="lt-btn sm link" href="/api/users/${enc}/export?format=jsonl" target="_blank">JSONL</a>
+        <a class="lt-btn sm link" href="/api/users/${enc}/export?format=jsonl" target="_blank">${t("usr.btn.export.jsonl")}</a>
       </div>
       <div class="actions-row">
         <span class="text-body-3">${t("usr.danger.label")}</span>
@@ -95,25 +95,24 @@ function render() {
   $("btn-back").onclick = () => { location.href = "/app/users"; };
   $("btn-edit").onclick = () => {
     modalForm({
-      title: t("usr.edit.title", { user: esc(u.username) }), icon: "✎", okText: t("common.save"),
+      title: t("usr.edit.title", { user: esc(u.username) }),
       fields: [
-        { name: "display_name", label: t("usr.k.displayname"), value: u.display_name ?? "", placeholder: t("usr.ph.displayname2") },
-        { name: "email", label: t("usr.k.email"), value: u.email ?? "", placeholder: t("usr.ph.email") },
-        { name: "is_admin", label: t("usr.admin.label"), type: "checkbox", value: u.is_admin, span: 2 },
+        { name: "display_name", label: t("usr.f.displayname"), required: true, value: u.display_name ?? "", placeholder: t("usr.ph.displayname") },
+        { name: "email", label: t("usr.f.email"), value: u.email ?? "", html_type: "email", placeholder: t("usr.ph.email"),
+          invalid: t("usr.err.email") },
+        { name: "is_admin", label: t("usr.admin.label"), type: "checkbox", value: u.is_admin },
       ],
       onSubmit: async (v, h) => {
         // is_admin 必填（wire 契约）恒带现值；档案字段仅在变化时携带
         const body = { is_admin: v.is_admin };
         if (v.display_name.trim() !== (u.display_name ?? "")) body.display_name = v.display_name.trim();
         if (v.email.trim() !== (u.email ?? "")) body.email = v.email.trim();
-        try {
-          await api(`/api/users/${encodeURIComponent(u.username)}`, {
-            method: "PATCH", body: JSON.stringify(body),
-          });
-          message(t("usr.edit.done"));
-          h.close();
-          await reload();
-        } catch (e) { h.setError(e.message); }
+        await api(`/api/users/${encodeURIComponent(u.username)}`, {
+          method: "PATCH", body: JSON.stringify(body),
+        });
+        message(t("usr.edit.done"));
+        h.close();
+        await reload();
       },
     });
   };

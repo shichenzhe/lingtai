@@ -3,6 +3,8 @@
 import { api, esc } from "./api.js";
 import { t, lang, setLang, initI18n } from "./i18n.js";
 import { installPalette } from "./command-palette.js";
+import { multiFieldHtml, multiValue, wireMulti } from "./pick.js";
+import { loadScopeNames, rememberUsers } from "./scope.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,33 +49,22 @@ export function message(msg, ok = true) {
 
 export function confirmAction({ title, body, danger = false, okText = t("common.ok") }) {
   return new Promise((resolve) => {
-    let dlg = $("lt-confirm");
-    if (!dlg) {
-      dlg = document.createElement("dialog");
-      dlg.id = "lt-confirm";
-      dlg.className = "lt-modal";
-      dlg.innerHTML = `
-        <div class="lt-modal-head"><span class="icon" data-icon>!</span><span data-title></span></div>
-        <div class="lt-modal-body" data-body></div>
-        <div class="lt-modal-foot">
-          <button class="lt-btn" data-cancel>${t("common.cancel")}</button>
-          <button class="lt-btn primary" data-ok>${t("common.ok")}</button>
-        </div>`;
-      document.body.appendChild(dlg);
-    }
-    dlg.querySelector("[data-title]").textContent = title;
-    dlg.querySelector("[data-body]").textContent = body;
-    const icon = dlg.querySelector("[data-icon]");
-    icon.className = `icon${danger ? " danger" : ""}`;
-    const okBtn = dlg.querySelector("[data-ok]");
-    okBtn.textContent = okText;
-    okBtn.className = `lt-btn ${danger ? "danger" : "primary"}`;
+    const dlg = modalShell({
+      id: "lt-confirm",
+      size: "confirm",
+      maskClose: true,
+      headIcon: danger ? "!" : "?",
+      title,
+      body: `<p class="lt-confirm-text">${esc(body)}</p>`,
+      foot: `<button class="lt-btn" data-cancel>${t("common.cancel")}</button>
+        <button class="lt-btn ${danger ? "danger" : "primary"}" data-ok>${esc(okText)}</button>`,
+    });
+    dlg.querySelector("[data-icon]")?.classList.toggle("danger", danger);
     const onClose = () => { dlg.removeEventListener("close", onClose); resolve(dlg.returnValue === "ok"); };
-    okBtn.onclick = () => { dlg.returnValue = "ok"; dlg.close(); };
-    dlg.querySelector("[data-cancel]").onclick = () => { dlg.returnValue = ""; dlg.close(); };
+    dlg.querySelector("[data-ok]").onclick = () => { dlg.returnValue = "ok"; dlg.close(); };
+    dlg.querySelector("[data-cancel]").onclick = () => dlg.close();
     dlg.addEventListener("close", onClose);
-    dlg.showModal();
-    okBtn.focus(); // 确认键默认聚焦（AntD Modal 同款）——键盘 Enter 即确认
+    openModal(dlg, dlg.querySelector("[data-ok]")); // 确认键默认聚焦（AntD 同款）——Enter 即确认
   });
 }
 
@@ -84,115 +75,225 @@ export function busy(btn) {
   return () => { btn.disabled = false; btn.innerHTML = prev; };
 }
 
-/* 密钥一次可见模态（用户 token / webhook secret 共用）：明文仅此一次展示 */
+/* 密钥一次可见模态（用户令牌 / 订阅签名密钥共用）：明文仅此一次展示 */
 export function showSecret(title, secret) {
-  let dlg = $("lt-secret");
+  const dlg = modalShell({
+    id: "lt-secret",
+    maskClose: true,
+    title,
+    body: `<p class="text-body-3" style="margin:0 0 10px">${t("common.secret.once")}</p>
+      <div style="display:flex;gap:8px;align-items:center">
+        <code data-secret style="flex:1; word-break:break-all; padding:8px 10px;
+          background:var(--ant-bg-spotlight); border-radius:6px"></code>
+        <button class="lt-btn sm" id="secret-copy">${t("common.secret.copy")}</button>
+      </div>`,
+    foot: `<button class="lt-btn primary" id="secret-done" data-close>${t("common.close")}</button>`,
+  });
+  dlg.querySelector("[data-secret]").textContent = secret;
+  dlg.querySelector("#secret-copy").onclick = async () => {
+    try { await navigator.clipboard.writeText(secret); message(t("common.copied")); }
+    catch { message(t("common.copy.fail"), false); }
+  };
+  openModal(dlg, dlg.querySelector("#secret-done"));
+}
+
+/* ---------- 模态壳（AntD Modal 标准形态） ---------- */
+/* 表单 / 确认 / 密钥三类模态共用一套壳：标题左上 + 关闭按钮右上 + 内容区
+   + 底栏右对齐。同一 id 复用同一个 <dialog>，内容每次重建。
+   maskClose：点遮罩是否关闭——确认 / 密钥开，表单关（未保存的输入不该
+   被误触丢掉）；关闭按钮与 Esc 恒可关。 */
+function modalShell({ id, title, body, foot, size = "default", maskClose = false, headIcon = null }) {
+  let dlg = $(id);
   if (!dlg) {
     dlg = document.createElement("dialog");
-    dlg.id = "lt-secret";
+    dlg.id = id;
     dlg.className = "lt-modal";
-    dlg.innerHTML = `
-      <div class="lt-modal-head"><span class="icon">🔑</span><span data-title></span></div>
-      <div class="lt-modal-body">
-        <p class="text-body-3" style="margin:0 0 10px">${t("common.secret.once")}</p>
-        <div style="display:flex;gap:8px;align-items:center">
-          <code data-secret style="flex:1; word-break:break-all; padding:8px 10px;
-            background:var(--ant-bg-spotlight); border-radius:6px"></code>
-          <button class="lt-btn sm" id="secret-copy">${t("common.secret.copy")}</button>
-        </div>
-      </div>
-      <div class="lt-modal-foot"><button class="lt-btn primary" id="secret-close">${t("common.secret.saved")}</button></div>`;
     document.body.appendChild(dlg);
-    $("secret-copy").onclick = async () => {
-      try { await navigator.clipboard.writeText(dlg.querySelector("[data-secret]").textContent); message(t("common.copied")); }
-      catch { message(t("common.copy.fail"), false); }
-    };
-    $("secret-close").onclick = () => dlg.close();
+    // 遮罩点击：事件目标是 <dialog> 自身（内容区 padding 为 0）
+    dlg.addEventListener("click", (ev) => {
+      if (ev.target === dlg && dlg.__ltMaskClose) dlg.close();
+    });
+    dlg.addEventListener("click", (ev) => {
+      if (ev.target.closest("[data-close]")) dlg.close();
+    });
   }
+  dlg.__ltMaskClose = maskClose;
+  dlg.dataset.size = size;
+  dlg.innerHTML = `
+    <div class="lt-modal-head">${headIcon ? `<span class="icon" data-icon></span>` : ""}
+      <span class="lt-modal-title" data-title></span>
+      <button type="button" class="lt-modal-close" data-close aria-label="${t("common.close")}">✕</button></div>
+    <div class="lt-modal-body" data-body></div>
+    ${foot ? `<div class="lt-modal-foot">${foot}</div>` : ""}`;
   dlg.querySelector("[data-title]").textContent = title;
-  dlg.querySelector("[data-secret]").textContent = secret;
+  if (headIcon) dlg.querySelector("[data-icon]").textContent = headIcon;
+  const bodyEl = dlg.querySelector("[data-body]");
+  if (typeof body === "string") bodyEl.innerHTML = body;
+  else { bodyEl.remove(); dlg.querySelector(".lt-modal-head").after(body); }
+  return dlg;
+}
+
+/* 打开模态：重置 returnValue——关闭方式只认本次点击，否则上一次的
+   「确定」会残留，之后按 Esc 关闭也会被判成确认。 */
+function openModal(dlg, focusEl) {
+  dlg.returnValue = "";
   dlg.showModal();
+  (focusEl ?? dlg.querySelector(".lt-modal-close"))?.focus();
 }
 
 /* ---------- 通用表单模态：fields 声明式渲染，onSubmit(values, h) ---------- */
-/* h = { close(), setBusy(bool), setError(msg|null) }；type: text|select|textarea|checkbox（text 分支可选 html_type 透传 input type 属性） */
-export function modalForm({ title, icon = "✎", fields = [], okText = t("common.save"), onSubmit }) {
-  let dlg = $("lt-modal-form");
-  if (dlg) dlg.remove(); // 前一个实例按新参重建（字段每次不同）
-  dlg = document.createElement("dialog");
-  dlg.id = "lt-modal-form";
-  dlg.className = "lt-modal";
-  const fieldHtml = fields.map((f) => {
-    const req = f.required ? '<span class="req"></span>' : "";
-    const span = f.span === 2 ? " grow-2" : "";
-    if (f.type === "checkbox") {
-      return `<div class="lt-field${span}"><label>&nbsp;</label>
-        <label style="display:flex;gap:6px;align-items:center;padding-top:6px">
-          <input type="checkbox" name="${esc(f.name)}"${f.value ? " checked" : ""}> ${esc(f.label)}</label></div>`;
-    }
-    let ctl;
-    if (f.type === "checks") {
-      // 多选组：一个 field 内 flex wrap 复选（值 = 勾选项数组）——避免
-      // 逐复选各占一行把模态撑高
-      const sel = new Set(f.value ?? []);
-      ctl = `<div data-checks="${esc(f.name)}" style="display:flex;gap:12px;flex-wrap:wrap;padding-top:6px">
-        ${(f.options ?? []).map(([v, l]) => `<label style="display:flex;gap:4px;align-items:center;white-space:nowrap">
-          <input type="checkbox" data-v="${esc(v)}"${sel.has(v) ? " checked" : ""}> ${esc(l)}</label>`).join("")}
-      </div>`;
-    } else if (f.type === "select") {
-      ctl = `<select class="lt-select" name="${esc(f.name)}">${(f.options ?? [])
-        .map(([v, l]) => `<option value="${esc(v)}"${f.value === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
-    } else if (f.type === "textarea") {
-      ctl = `<textarea class="lt-input" name="${esc(f.name)}" rows="${f.rows ?? 3}"
-        placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}>${esc(f.value ?? "")}</textarea>`;
-    } else {
-      const itype = f.html_type ? ` type="${esc(f.html_type)}"` : "";
-      ctl = `<input class="lt-input"${itype} name="${esc(f.name)}" value="${esc(f.value ?? "")}"
-        placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}>`;
-    }
-    return `<div class="lt-field${span}"><label>${esc(f.label)}${req}</label>${ctl}</div>`;
-  }).join("");
-  dlg.innerHTML = `
-    <div class="lt-modal-head"><span class="icon">${icon}</span><span>${esc(title)}</span></div>
-    <form id="modal-form" class="lt-modal-body"><div class="lt-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">
-      ${fieldHtml}
-    </div><div class="lt-alert" data-err style="display:none;margin-top:12px">
-      <span>⚠</span><span data-text></span></div></form>
-    <div class="lt-modal-foot">
-      <button class="lt-btn" id="modal-cancel">${t("common.cancel")}</button>
-      <button class="lt-btn primary" id="modal-ok" type="submit" form="modal-form">${esc(okText)}</button>
-    </div>`;
-  document.body.appendChild(dlg);
+/* h = { close(), setError(msg|null), setFieldError(name, msg|null) }；
+   type: text|select|textarea|checkbox|multiselect（text 分支可选 html_type
+   透传 input type 属性）。校验归页内：必填 / 自定义 validate 出字段下行内
+   红字（AntD 形态），不落跟随浏览器 UI 语言的系统气泡；onSubmit 抛出的
+   错误带 field 的落对应字段下，其余落表单级横幅。note = 表单顶部的
+   说明条（如「置信度由系统判定」这类填写须知）。
+   字段项：name label type value placeholder required hint disabled
+   options[[value,label]] invalid html_type rows half validate(v, values)
+   addon_before（前置定冠）；multiselect 另支持 placeholder / groups */
+export function modalForm({ title, fields = [], okText = t("common.save"), onSubmit, note = "" }) {
+  const form = document.createElement("form");
+  form.id = "modal-form";
+  form.className = "lt-modal-body lt-modal-form";
+  form.noValidate = true;
+  form.innerHTML = `${note ? `<div class="lt-form-note" data-note>${esc(note)}</div>` : ""}
+    <div class="lt-modal-grid">${fields.map((f) => fieldHtml(f)).join("")}</div>
+    <div class="lt-alert" data-err style="display:none"><span>⚠</span><span data-text></span></div>`;
+  for (const f of fields.filter((x) => x.type === "multiselect")) {
+    wireMulti(form.querySelector(`[data-multi="${CSS.escape(f.name)}"]`), {
+      options: f.options ?? [], groups: f.groups ?? [], value: f.value ?? [],
+    });
+  }
+  const dlg = modalShell({
+    id: "lt-modal-form",
+    title,
+    body: form,
+    foot: `<button class="lt-btn" id="modal-cancel" data-close>${t("common.close")}</button>
+      <button class="lt-btn primary" id="modal-ok" type="submit" form="modal-form">${esc(okText)}</button>`,
+  });
   const okBtn = $("modal-ok");
   const errBox = dlg.querySelector("[data-err]");
-  $("modal-cancel").onclick = () => dlg.close();
-  $("modal-form").onsubmit = async (ev) => {
+  const setFieldError = (name, msg) => {
+    const box = form.querySelector(`[data-field="${CSS.escape(name)}"]`);
+    if (!box) return;
+    box.classList.toggle("has-error", !!msg);
+    const el = box.querySelector(".lt-field-error");
+    el.textContent = msg ?? "";
+    el.style.display = msg ? "" : "none";
+  };
+  const h = {
+    close: () => dlg.close(),
+    setError: (msg) => {
+      errBox.querySelector("[data-text]").textContent = msg ?? "";
+      errBox.style.display = msg ? "flex" : "none";
+    },
+    setFieldError,
+  };
+  // 出过错后一输入即清该字段的错（AntD validateTrigger 同款）
+  const clearFieldError = (ev) => {
+    const box = ev.target.closest("[data-field]");
+    if (box?.classList.contains("has-error")) setFieldError(box.dataset.field, null);
+  };
+  form.addEventListener("input", clearFieldError);
+  form.addEventListener("change", clearFieldError);
+  form.onsubmit = async (ev) => {
     ev.preventDefault();
     const values = {};
     for (const f of fields) {
-      if (f.type === "checks") {
-        values[f.name] = [...dlg.querySelectorAll(`[data-checks="${f.name}"] input:checked`)]
-          .map((c) => c.dataset.v);
-      } else {
-        const el = ev.target.elements[f.name];
-        values[f.name] = f.type === "checkbox" ? el.checked : el.value;
-      }
+      if (f.type === "multiselect") values[f.name] = multiValue(form, f.name);
+      else values[f.name] = f.type === "checkbox" ? form.elements[f.name].checked : form.elements[f.name].value;
+    }
+    const bad = validate(fields, values, form);
+    if (bad.length) {
+      for (const b of bad) setFieldError(b.name, b.msg);
+      form.elements[bad[0].name]?.focus();
+      return;
     }
     okBtn.disabled = true;
     okBtn.innerHTML = `<span class="spin"></span>${t("common.submitting")}`;
-    errBox.style.display = "none";
+    h.setError(null);
     try {
-      await onSubmit(values, {
-        close: () => dlg.close(),
-        setError: (msg) => { errBox.querySelector("[data-text]").textContent = msg; errBox.style.display = "flex"; },
-      });
-    } catch (e) { /* onSubmit 自管错误展示 */ }
+      await onSubmit(values, h);
+    } catch (e) {
+      const label = fields.find((f) => f.name === e.field)?.label;
+      if (label) {
+        setFieldError(e.field, e.code === "conflict" ? fieldTaken(label) : e.message);
+        form.elements[e.field]?.focus();
+      } else if (e.code === "conflict") {
+        h.setError(t("common.form.conflict", { msg: e.message }));
+      } else {
+        h.setError(e.message);
+      }
+    }
     okBtn.disabled = false;
     okBtn.textContent = okText;
   };
-  dlg.showModal();
-  return dlg;
+  openModal(dlg, form.querySelector("input:not([type=checkbox]), select, textarea"));
 }
+
+function fieldHtml(f) {
+  const req = f.required ? '<span class="req" aria-hidden="true">*</span>' : "";
+  const hint = f.hint ? `<div class="lt-field-hint">${esc(f.hint)}</div>` : "";
+  const err = '<div class="lt-field-error" style="display:none" aria-live="polite"></div>';
+  const dis = f.disabled ? " disabled" : "";
+  const common = `placeholder="${esc(f.placeholder ?? "")}"${f.required ? " required" : ""}${dis}`;
+  let ctl;
+  if (f.type === "checkbox") {
+    return `<div class="lt-field${f.half ? " half" : ""}" data-field="${esc(f.name)}"><label>&nbsp;</label>
+      <label class="lt-check">${req}<input type="checkbox" name="${esc(f.name)}"${f.value ? " checked" : ""}${dis}>
+      ${esc(f.label)}</label>${hint}${err}</div>`;
+  }
+  if (f.type === "multiselect") {
+    ctl = multiFieldHtml(f.name, f.placeholder);
+  } else if (f.type === "select") {
+    ctl = `<select class="lt-select" name="${esc(f.name)}"${f.required ? " required" : ""}${dis}>${(f.options ?? [])
+      .map(([v, l]) => `<option value="${esc(v)}"${String(f.value ?? "") === String(v) ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+  } else if (f.type === "textarea") {
+    ctl = `<textarea class="lt-input" name="${esc(f.name)}" rows="${f.rows ?? 3}"${common}>${esc(f.value ?? "")}</textarea>`;
+  } else {
+    // html_type 透传 input type（datetime-local 等）；addon_before = 前置
+    // 定冠（如 team: 前缀定死、只录 id）
+    const itype = ` type="${esc(f.html_type ?? "text")}"`;
+    const input = `<input class="lt-input"${itype} name="${esc(f.name)}" value="${esc(f.value ?? "")}"${common}>`;
+    ctl = f.addon_before
+      ? `<div class="lt-input-group"><span class="lt-input-addon">${esc(f.addon_before)}</span>${input}</div>`
+      : input;
+  }
+  return `<div class="lt-field${f.half ? " half" : ""}" data-field="${esc(f.name)}">
+    <label>${req}${esc(f.label)}</label>${ctl}${hint}${err}</div>`;
+}
+
+/* 未通过的字段清单（提交时一次全标，焦点落第一个）：必填 → 「请输入 /
+   请选择 {label}」；原生约束（type / min 等）→ 字段自带的 invalid 文案；
+   validate → 页面自定义。 */
+function validate(fields, values, form) {
+  const bad = [];
+  for (const f of fields) {
+    if (f.type === "checkbox" || form.elements[f.name]?.disabled) continue;
+    if (f.type === "multiselect") {
+      if (f.required && !values[f.name].length) bad.push({ name: f.name, msg: t("common.form.select", { label: f.label }) });
+      continue;
+    }
+    const empty = !String(values[f.name] ?? "").trim();
+    if (f.required && empty) {
+      const msg = f.type === "select"
+        ? t("common.form.select", { label: f.label })
+        : t("common.form.required", { label: f.label });
+      bad.push({ name: f.name, msg });
+      continue;
+    }
+    if (!empty && !form.elements[f.name].checkValidity()) {
+      bad.push({ name: f.name, msg: f.invalid ?? form.elements[f.name].validationMessage });
+      continue;
+    }
+    const custom = f.validate?.(values[f.name], values, form);
+    if (custom) bad.push({ name: f.name, msg: custom });
+  }
+  return bad;
+}
+
+/** 「已存在」行内文案（唯一性预检与服务端 409 共用一句话）。 */
+export const fieldTaken = (label) => t("common.form.taken", { label });
 
 export function alertHost() {
   const el = $("lt-alert");
@@ -246,6 +347,7 @@ export const MENU = [
   ["/app/audit", "doc", t("nav.audit")],
   ["/app/export", "export", t("nav.export")],
   ["/app/system", "gauge", t("nav.system")],
+  ["/app/settings", "gear", t("nav.settings")],
 ];
 
 const ICONS = {
@@ -263,12 +365,13 @@ const ICONS = {
   graph: '<circle cx="5" cy="6" r="2.2"/><circle cx="19" cy="6" r="2.2"/><circle cx="12" cy="18" r="2.2"/><path d="M7 7l4 9M17 7l-4 9M7.2 6h9.6"/>',
   export: '<path d="M12 3v10M8 9l4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>',
   gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.511.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.36.44.65.81.81H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>',
 };
 
 // 管理组路由前缀（超管专属页）：按角色裁剪的单源清单（与管理组 MENU 条目同步）
 const ADMIN_PATH_PREFIXES = [
   "/app/acl", "/app/users", "/app/teams", "/app/webhooks",
-  "/app/audit", "/app/export", "/app/system",
+  "/app/audit", "/app/export", "/app/system", "/app/settings",
 ];
 const isAdminPath = (p) => ADMIN_PATH_PREFIXES.some((x) => p.startsWith(x));
 
@@ -356,10 +459,12 @@ export function init(opts = {}) {
   // /api/stats（身份无关的已认证全局门）：匿名可读 = 鉴权关闭 → 摘「个人
   // 设置」入口；401 = 会话已失效 → 静默（后续 api() 调用自会分流）。其余
   // 失败 / 缺席键一律静默 = 信任态全显（降级铁则）。
+  let profile = null; // /api/me/profile 的档案（已登录身份才有）
   const selfFace = fetch("/api/me/profile", { credentials: "same-origin" })
     .then(async (r) => {
       if (r.ok) {
         const p = await r.json();
+        profile = p;
         if (typeof p?.is_super === "boolean") trimMenuForRole(p.is_super);
         return "on";
       }
@@ -388,13 +493,42 @@ export function init(opts = {}) {
       banner(e.message);
     }
   };
+  // 超管专属清单（团队 / 项目）：身份已确定不是超管就不取——这两个端点对
+  // 非超管恒 403，先问再取，免得每次加载都打出一串 403
+  const adminLists = async () => {
+    if ((await selfFace) === "on" && profile?.is_super === false) return [[], []];
+    const soft = (u) => api(u).catch(() => []);
+    return Promise.all([soft("/api/teams"), soft("/api/projects")]);
+  };
+  // 在册用户清单（姓名表来源）：同样先问身份——对非超管恒 403
+  const adminUsers = async () =>
+    ((await selfFace) === "on" && profile?.is_super === false) ? [] : api("/api/users").catch(() => []);
+  // 当前用户名（「是不是本人的行」的判据）：已登录取档案（顺带把本人姓名
+  // 记入姓名表）、鉴权关闭为内置 default 身份；探测不出回 null——页面按
+  // 「都是本人的」处理，判权交给服务端
+  const whoami = async () => {
+    const face = await selfFace;
+    if (face === "on" && profile) {
+      if (profile.display_name?.trim()) rememberUsers([profile]);
+      return profile.username;
+    }
+    return face === "off" ? "default" : null;
+  };
+  // 姓名表取齐（所有者 / 收发人列）：本人档案 + 超管的在册用户清单 + 可见范围名
+  const people = async () => {
+    const [, users] = await Promise.all([whoami(), adminUsers(), loadScopeNames()]);
+    rememberUsers(users);
+  };
   // selfFace：自助面可用性，resolve 为 "on"（已登录）/ "off"（鉴权关闭，无
   // 身份）/ "gone"（会话已失效）/ "unknown"（探测失败，交页面按常规取数）
-  return { banner, guard, actions: $("page-actions"), body: $("page-body"), selfFace };
+  return { banner, guard, actions: $("page-actions"), body: $("page-body"), selfFace, adminLists, adminUsers, whoami, people };
 }
 
 export { $, api, esc };
 export { apiMeta } from "./api.js"; // 页面模块统一从 common.js 取数据面助手
+export { loadScopeNames, scopeChoices, scopeDatalistHtml, scopeHtml, scopeLabel, scopeOptions, rememberProjects, rememberScopeNames, rememberTeams, rememberUsers, userLabel, userHtml } from "./scope.js";
+export { loadKindCatalog, kindTitle, kindHtml, kindPicker, kindGroups, domainLabel, actorTitle } from "./kinds.js";
+export { multiFieldHtml, multiValue, wireMulti } from "./pick.js";
 
 /* ---------- 相对时间（M113/R7-I④）：列表与详情统一形态 ---------- */
 /* <60s 刚刚 / <1h N 分钟前 / <24h N 小时前 / <30d N 天前 / 其余日期；

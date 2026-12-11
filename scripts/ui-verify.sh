@@ -3,7 +3,7 @@
 # 无头 Chromium 走关键路径，源码树形态与发布形态替身各跑一遍。
 # 用法与前置见 docs/testing.md §4.3。
 #
-#   scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|all]
+#   scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|console|all]
 #                        [--bin <二进制>] [--build] [--keep]
 #
 # 退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失（跳过，不算失败）。

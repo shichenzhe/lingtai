@@ -22,12 +22,16 @@ const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const FORM_LABEL = { dev: "源码树形态", shipped: "发布形态替身" };
-const SUITE_LABEL = { pages: "页面套件", oauth: "OAuth 授权流套件" };
+const SUITE_LABEL = {
+  pages: "页面套件",
+  oauth: "OAuth 授权流套件",
+  console: "管理控制台套件",
+};
 
-const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|all]
+const USAGE = `用法：scripts/ui-verify.sh [--form dev|shipped|both] [--suite pages|oauth|console|all]
                        [--bin <二进制>] [--build] [--keep]
   --form    跑哪种交付形态（缺省 macOS 上 both，其余平台 dev——替身依赖 sandbox-exec）
-  --suite   pages / oauth / all（缺省 all）
+  --suite   pages / oauth / console / all（缺省 all）
   --bin     lingtai 二进制（缺省 <仓库>/target/debug/lingtai）
   --build   先跑 cargo build -p lingtai-cli（改过 Rust 或 static/ 后用：
             发布形态替身验证的是二进制里的内嵌副本）
@@ -62,7 +66,7 @@ function parseArgs(argv) {
     else usageExit(`未知参数 ${a}`);
   }
   if (!["dev", "shipped", "both"].includes(opt.form)) usageExit(`--form 取值非法：${opt.form}`);
-  if (!["pages", "oauth", "all"].includes(opt.suite)) usageExit(`--suite 取值非法：${opt.suite}`);
+  if (!Object.keys(SUITE_LABEL).concat("all").includes(opt.suite)) usageExit(`--suite 取值非法：${opt.suite}`);
   return opt;
 }
 
@@ -341,7 +345,8 @@ async function main() {
   if (!fs.existsSync(bin)) {
     skip(`找不到二进制 ${bin}——加 --build 现场构建，或用 --bin 指定`);
   }
-  const suites = opt.suite === "all" ? ["pages", "oauth"] : [opt.suite];
+  // all = 磁盘上的全部套件（漏登记会静默少跑——static_ui 守卫逐个对账）
+  const suites = opt.suite === "all" ? ["pages", "oauth", "console"] : [opt.suite];
   if (suites.includes("pages") && spawnSync("sqlite3", ["--version"]).status !== 0) {
     skip("页面套件要用 sqlite3 命令直插图谱边——请先安装 sqlite3");
   }

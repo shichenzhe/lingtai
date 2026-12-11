@@ -1,7 +1,7 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
 // 数据面：GET /api/search?q=&type=&scope=&limit=20&offset=（响应包络 {hits, graph_hits?}）
 // R7-E：命中词前端高亮 + type/scope 过滤组合 + offset 翻页；R7-D：URL-as-state
-import { $, api, esc, init, message } from "./common.js";
+import { $, api, esc, init, message, loadScopeNames, scopeDatalistHtml, scopeHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 20;
@@ -53,7 +53,7 @@ async function run() {
     const qs = new URLSearchParams({ q, limit: String(PAGE + 1), offset: String(state.offset) });
     if (filters.type) qs.set("type", filters.type);
     if (filters.scope) qs.set("scope", filters.scope);
-    const d = await api(`/api/search?${qs}`);
+    const [d] = await Promise.all([api(`/api/search?${qs}`), loadScopeNames()]);
     state.hasNext = (d.hits ?? []).length > PAGE;
     state.hits = (d.hits ?? []).slice(0, PAGE);
     state.graphHits = d.graph_hits ?? [];
@@ -91,7 +91,8 @@ function render() {
         <option value="user"${filters.type === "user" ? " selected" : ""}>${t("search.type.profile")}</option>
       </select>
       <input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="${t("search.f.scope.ph")}"
-        style="width:170px; height:38px">
+        list="scope-options" autocomplete="off" style="width:170px; height:38px">
+      ${scopeDatalistHtml("scope-options")}
       <button class="lt-btn primary" type="submit" style="height:38px; padding:0 22px">${t("search.submit")}</button>
     </form>
   </div>
@@ -121,7 +122,7 @@ function render() {
       <div class="hit-head">
         <span class="title">${highlight(m.title?.trim() || (m.body ?? "").replace(/\s+/g, " ").slice(0, 40), state.q) || t("search.untitled")}</span>
         ${TYPE_TAG[m.type] ?? esc(m.type)}
-        <code>${esc(m.scope)}</code>
+        ${scopeHtml(m.scope)}
         <span class="text-body-3" style="margin-left:auto">${esc(fmtAt(m.modified_at))} · ${t("search.conf", { v: esc((m.confidence ?? 0).toFixed(2)) })}</span>
         <span class="fb" style="display:inline-flex;gap:4px;margin-left:10px">
           <button class="lt-btn sm" data-fb="adopted" data-id="${esc(m.id)}"
@@ -208,4 +209,7 @@ const snippet = (body) => {
 
 loadUrl();
 if (state.q.trim()) run();
-else render();
+else {
+  render();
+  loadScopeNames().then(render); // 建议清单就位后重绘（未检索时只补范围建议）
+}

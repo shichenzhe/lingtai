@@ -1,8 +1,9 @@
-// 数据导出页（超管）：库级 Markdown 导出。表单语义经 fetch 走
+// 数据导出页（超管）：库级 Markdown 导出。范围用可搜索勾选（可见范围 +
+// 在册团队 / 项目，显示友好名称），不再手敲线值。表单语义经 fetch 走
 // GET /api/export——附件流落 blob 触发浏览器下载；非 2xx 留在本页出横幅
 // （不把 JSON 错误体顶到地址栏）。表单关原生校验：越界提示统一走页内
 // 双语横幅，不落浏览器 UI 语言的系统气泡。
-import { $, init, message, busy } from "./common.js";
+import { $, init, message, busy, loadScopeNames, scopeChoices, scopeOptions, multiFieldHtml, wireMulti, multiValue, rememberProjects, rememberTeams } from "./common.js";
 import { apiRaw } from "./api.js";
 import { t } from "./i18n.js";
 
@@ -18,8 +19,7 @@ const { guard, banner } = app;
 $("page-body").innerHTML = `
 <div class="lt-card">
   <form id="export-form" class="lt-card-body lt-form" style="max-width:760px" novalidate>
-    <div class="lt-field grow-2"><label>${t("exp.scope")}</label>
-      <input class="lt-input" name="scope" placeholder="${t("exp.ph.scope")}" autocomplete="off"></div>
+    <div class="lt-field grow-2"><label>${t("exp.f.scopes")}</label>${multiFieldHtml("scope", t("exp.ph.scopes"))}</div>
     <div class="lt-field"><label>${t("exp.max")}</label>
       <input class="lt-input" name="max_chars" type="number" min="0" step="1" value="${DEFAULT_MAX_CHARS}"></div>
     <div class="lt-field grow-2"><label>&nbsp;</label>
@@ -29,6 +29,15 @@ $("page-body").innerHTML = `
   </form>
 </div>`;
 
+// 候选范围 = 有数据的可见范围 ∪ 在册团队 / 项目；不勾 = 导出全部
+(async () => {
+  const [teams, projects] = await app.adminLists();
+  rememberTeams(teams);
+  rememberProjects(projects);
+  await loadScopeNames();
+  wireMulti($("export-form").querySelector('[data-multi="scope"]'), { options: scopeOptions(scopeChoices()) });
+})();
+
 $("export-form").onsubmit = async (ev) => {
   ev.preventDefault();
   const f = new FormData(ev.target);
@@ -37,9 +46,9 @@ $("export-form").onsubmit = async (ev) => {
     banner(t("exp.max.invalid"));
     return;
   }
-  const scope = String(f.get("scope") ?? "").trim();
+  const scopes = multiValue(ev.target, "scope");
   const qs = new URLSearchParams({ max_chars: maxChars });
-  if (scope) qs.set("scope", scope);
+  if (scopes.length) qs.set("scope", scopes.join(","));
   if (f.get("with_transcripts")) qs.set("with_transcripts", "1");
 
   const btn = ev.target.querySelector('button[type="submit"]');

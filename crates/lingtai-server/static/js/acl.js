@@ -1,17 +1,17 @@
-// scope ACL 治理（AntD 风格静态前端）：工具栏搜索 + 授权表 + 模态新增/更新
+// 范围授权（访问控制）：工具栏筛选 + 授权清单 + 新增 / 编辑弹框
 // 数据面：GET /api/acl；PUT /api/acl/{scope} {user, role}；DELETE /api/acl/{scope}?user=
-// 下拉源：users（personal:* / 用户名）、teams（team:*）、project-team（project:*）、
-//        scope-meta 与既有 ACL 行并集——全新 scope 请先建实体（团队/项目/用户）。
-import { $, api, esc, init, message, confirmAction, busy, modalForm } from "./common.js";
+// 下拉源：在册团队 / 项目 / 用户 ∪ 既有授权行——全新范围请先建实体（团队 / 项目 / 用户）。
+// 新增与更新是同一张表单（PUT 幂等覆盖），入口分两处：页头「新增授权」、行内「编辑」。
+import { $, api, esc, init, message, confirmAction, busy, modalForm, loadScopeNames, rememberProjects, rememberTeams, rememberUsers, scopeHtml, scopeLabel, scopeOptions, userLabel } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], users: [], teams: [], projects: [], loading: false };
+const state = { rows: [], users: [], scopes: [], loading: false };
 const filters = { scope: "", user: "", role: "" };
 
 const app = init({
   active: "/app/acl", area: t("nav.group.admin"), crumb: t("nav.acl"),
-  title: "scope ACL",
-  });
+  title: t("acl.title"),
+});
 const { guard } = app;
 
 const ROLE_TAG = {
@@ -24,11 +24,6 @@ const ROLE_OPTIONS = [
   ["writer", t("acl.roleopt.writer")],
   ["admin", t("acl.roleopt.admin")],
 ];
-const ROLE_SHORT = {
-  reader: t("acl.role.short.reader"),
-  writer: t("acl.role.short.writer"),
-  admin: t("acl.role.short.admin"),
-};
 
 async function reload() {
   state.loading = true;
@@ -36,31 +31,31 @@ async function reload() {
   await guard(async () => {
     const [rows, users, teams, projects] = await Promise.all([
       api("/api/acl"),
-      api("/api/users").catch(() => []),       // 普通用户 403 → 下拉退空（可手输）
+      api("/api/users").catch(() => []), // 普通用户 403 → 用户下拉退空（可手输）
       api("/api/teams").catch(() => []),
-      api("/api/project-team").catch(() => []),
+      api("/api/projects").catch(() => []),
+      loadScopeNames(),
     ]);
     state.rows = rows;
-    state.users = users.map((u) => u.username);
-    state.teams = (teams ?? []).map((tm) => tm.scope ?? tm.team).filter(Boolean);
-    state.projects = (projects ?? []).map((p) => `project:${p.project}`);
+    state.users = users;
+    rememberUsers(users);
+    rememberTeams(teams);
+    rememberProjects(projects);
+    state.scopes = [...new Set([
+      ...(teams ?? []).map((tm) => tm.team).filter(Boolean),
+      ...(projects ?? []).map((p) => `project:${p.project}`),
+      ...users.map((u) => `personal:${u.username}`),
+      ...rows.map((r) => r.scope),
+    ])].sort();
     state.loading = false;
     render();
   });
   if (state.loading) state.loading = false;
 }
 
-/* scope 候选全集：实体域并集（新 scope 须先建实体） */
-function scopeOptions(withBlank = true) {
-  const set = new Set([
-    ...state.teams,
-    ...state.projects,
-    ...state.users.map((u) => `personal:${u}`),
-    ...state.rows.map((r) => r.scope),
-  ]);
-  const opts = [...set].sort().map((s) => [s, s]);
-  return withBlank ? [["", t("acl.opt.scope")], ...opts] : opts;
-}
+const userCell = (u) => (userLabel(u) === u
+  ? `<span class="strong">${esc(u)}</span>`
+  : `<span class="strong" title="${esc(u)}">${esc(userLabel(u))}</span>`);
 
 function render() {
   $("page-body").innerHTML = state.loading
@@ -74,14 +69,14 @@ function render() {
     <span class="extra"><button class="lt-btn sm primary" id="btn-new">✚ ${t("acl.btn.new")}</button></span></div>
   <form id="toolbar" class="lt-toolbar">
     <div class="lt-field"><label>${t("acl.f.scope")}</label>
-      <select class="lt-select" name="scope">${scopeOptions().map(([v, l]) =>
+      <select class="lt-select" name="scope">${[["", t("acl.opt.scope")], ...scopeOptions(state.scopes)].map(([v, l]) =>
         `<option value="${esc(v)}"${filters.scope === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
     <div class="lt-field"><label>${t("acl.f.user")}</label>
       <select class="lt-select" name="user"><option value="">${t("acl.opt.user")}</option>${
-        state.users.map((u) => `<option value="${esc(u)}"${filters.user === u ? " selected" : ""}>${esc(u)}</option>`).join("")}</select></div>
+        state.users.map((u) => `<option value="${esc(u.username)}"${filters.user === u.username ? " selected" : ""}>${esc(userLabel(u.username))}</option>`).join("")}</select></div>
     <div class="lt-field"><label>${t("acl.f.role")}</label>
       <select class="lt-select" name="role"><option value="">${t("acl.opt.role")}</option>${
-        ROLE_OPTIONS.map(([v]) => `<option value="${v}"${filters.role === v ? " selected" : ""}>${esc(ROLE_SHORT[v])}</option>`).join("")}</select></div>
+        ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${filters.role === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
     <button class="lt-btn primary" type="submit">${t("acl.search")}</button>
     <button class="lt-btn" type="button" id="btn-reset">${t("acl.reset")}</button>
   </form>
@@ -90,11 +85,11 @@ function render() {
       <thead><tr><th>${t("acl.col.scope")}</th><th>${t("acl.col.user")}</th><th>${t("acl.col.role")}</th><th style="text-align:right">${t("acl.col.op")}</th></tr></thead>
       <tbody>${filtered().map((r) => `
         <tr>
-          <td><code>${esc(r.scope)}</code></td>
-          <td class="strong">${esc(r.user)}</td>
-          <td>${ROLE_TAG[r.role] ?? esc(r.role)}</td>
+          <td>${scopeHtml(r.scope, { code: true })}</td>
+          <td>${userCell(r.user)}</td>
+          <td>${ROLE_TAG[r.role] ?? `<span class="lt-tag default">${esc(r.role)}</span>`}</td>
           <td style="white-space:nowrap; text-align:right">
-            <button class="lt-btn sm" data-edit data-scope="${esc(r.scope)}" data-user="${esc(r.user)}" data-role="${esc(r.role)}">${t("acl.btn.edit")}</button>
+            <button class="lt-btn sm" data-edit data-scope="${esc(r.scope)}" data-user="${esc(r.user)}">${t("acl.btn.edit")}</button>
             <button class="lt-btn sm danger-ghost" data-del data-scope="${esc(r.scope)}" data-user="${esc(r.user)}">${t("acl.btn.delete")}</button>
           </td>
         </tr>`).join("")}
@@ -120,14 +115,14 @@ function render() {
   for (const b of document.querySelectorAll("[data-edit]")) {
     b.onclick = () => {
       const r = state.rows.find((x) => x.scope === b.dataset.scope && x.user === b.dataset.user);
-      openForm(r);
+      if (r) openForm(r);
     };
   }
   for (const b of document.querySelectorAll("[data-del]")) {
     b.onclick = async () => {
       if (!(await confirmAction({
         title: t("acl.del.title"),
-        body: t("acl.del.body", { scope: esc(b.dataset.scope), user: esc(b.dataset.user) }),
+        body: t("acl.del.body", { scope: esc(scopeLabel(b.dataset.scope)), user: esc(userLabel(b.dataset.user)) }),
         danger: true, okText: t("acl.del.ok"),
       }))) return;
       const restore = busy(b);
@@ -151,26 +146,26 @@ function filtered() {
 }
 
 function openForm(row) {
-  const scopes = scopeOptions(false);
+  // 既有行的范围不在候选内（通配 / 已下线实体）时补进下拉，免得静默换成首项
+  const scopes = row && !state.scopes.includes(row.scope) ? [...state.scopes, row.scope].sort() : state.scopes;
   modalForm({
-    title: row ? t("acl.edit.title", { scope: esc(row.scope), user: esc(row.user) }) : t("acl.btn.new"),
-    icon: "🛡", okText: t("common.save"),
+    title: row
+      ? t("acl.edit.title", { scope: esc(scopeLabel(row.scope)), user: esc(userLabel(row.user)) })
+      : t("acl.btn.new"),
     fields: [
       { name: "scope", label: t("acl.col.scope"), type: "select", required: true, value: row?.scope,
-        options: scopes },
+        options: scopeOptions(scopes) },
       { name: "user", label: t("acl.col.user"), type: state.users.length ? "select" : "text", required: true,
-        value: row?.user, options: state.users.map((u) => [u, u]), placeholder: "username" },
-      { name: "role", label: t("acl.col.role"), type: "select", value: row?.role ?? "reader", options: ROLE_OPTIONS, span: 2 },
+        value: row?.user, options: state.users.map((u) => [u.username, userLabel(u.username)]), placeholder: "username" },
+      { name: "role", label: t("acl.col.role"), type: "select", value: row?.role ?? "reader", options: ROLE_OPTIONS },
     ],
     onSubmit: async (v, h) => {
-      try {
-        await api(`/api/acl/${encodeURIComponent(v.scope)}`, {
-          method: "PUT", body: JSON.stringify({ user: v.user, role: v.role }),
-        });
-        message(t("acl.edit.done"));
-        h.close();
-        await reload();
-      } catch (e) { h.setError(e.message); }
+      await api(`/api/acl/${encodeURIComponent(v.scope)}`, {
+        method: "PUT", body: JSON.stringify({ user: v.user, role: v.role }),
+      });
+      message(t("acl.edit.done"));
+      h.close();
+      await reload();
     },
   });
 }

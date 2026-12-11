@@ -1,15 +1,15 @@
-// 审计事件浏览（M115/R8-C，超管门）：kind 下拉（响应包络 kinds 单源）+
-// actor 补全（行集聚合 datalist）+ since/until 时间窗 + offset 分页；
-// 行点击行内展开 payload 全文（handoff-detail.js lt-pre 先例）。
+// 审计事件浏览（超管门）：分类 + 类型两级下拉（类型按分类分组，全是中文
+// 名称，线值在悬停提示）+ 操作者补全 + 时间窗 + 分页；行点击展开载荷。
 // 数据面：GET /api/audit?kind&actor&since&until&limit&offset——包络
-// {events,total,kinds}（total 在包络、不在响应头）；非超管 403 走
-// guard 横幅既有形态（users.js 口径）。
-import { $, api, esc, init, relAt } from "./common.js";
+// {events,total,kinds}（kinds = 审计白名单回显：类型下拉只列其中条目）；
+// 名称单源 GET /api/events/kinds。只选分类不带类型时，把该分类下的审计
+// 白名单类型整组作为 kind 多值下发（端点接受逗号多值）。
+import { $, api, esc, init, relAt, actorTitle, kindGroups, kindTitle, loadKindCatalog } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
 const state = {
-  kinds: [], kind: "", actor: "", since: "", until: "",
+  audited: new Set(), groups: [], domain: "", kind: "", actor: "", since: "", until: "",
   offset: 0, total: 0, hits: [], loading: false,
 };
 let expanded = null; // 展开行的事件 id
@@ -32,9 +32,18 @@ const brief = (p) => {
   return s.length > 60 ? `${s.slice(0, 60)}…` : s;
 };
 
+// 分类下拉只列「审计白名单里有类型」的分类；类型选项 = 目录 ∩ 审计白名单
+function syncGroups() {
+  state.groups = kindGroups()
+    .map((g) => ({ ...g, kinds: g.kinds.filter(([k]) => state.audited.has(k)) }))
+    .filter((g) => g.kinds.length);
+}
+
 async function fetchPage() {
   const qs = new URLSearchParams();
-  if (state.kind) qs.set("kind", state.kind);
+  const group = state.domain ? state.groups.find((g) => g.domain === state.domain) : null;
+  const kinds = state.kind ? [state.kind] : group ? group.kinds.map(([k]) => k) : [];
+  if (kinds.length) qs.set("kind", kinds.join(","));
   if (state.actor.trim()) qs.set("actor", state.actor.trim());
   const since = toIso(state.since), until = toIso(state.until);
   if (since) qs.set("since", since);
@@ -42,7 +51,8 @@ async function fetchPage() {
   qs.set("limit", String(PAGE));
   qs.set("offset", String(state.offset));
   const r = await api(`/api/audit?${qs}`);
-  state.kinds = r.kinds ?? [];
+  state.audited = new Set(r.kinds ?? []);
+  syncGroups();
   state.total = r.total ?? 0;
   state.hits = r.events ?? [];
 }
@@ -52,7 +62,8 @@ async function reload() {
   expanded = null;
   render();
   await guard(async () => {
-    await fetchPage();
+    await Promise.all([fetchPage(), loadKindCatalog()]);
+    syncGroups();
     // offset 越界（窗口空但全量非空——筛选收紧/数据淘汰后）回 0 重查
     if (state.offset > 0 && state.hits.length === 0 && state.total > 0) {
       state.offset = 0;
@@ -64,26 +75,38 @@ async function reload() {
   if (state.loading) state.loading = false;
 }
 
+// 类型下拉：不带分类 = 全部分组；带分类 = 只列该分类（不再重复「全部类型」
+// 之外的空组）。每项只有中文名称，线值在 value。
+function kindOptions() {
+  const scope = state.domain ? state.groups.filter((g) => g.domain === state.domain) : state.groups;
+  return `<option value="">${t("audit.kind.all")}</option>${scope.map((g) => `
+    <optgroup label="${esc(g.label)}" data-domain="${esc(g.domain)}">${g.kinds.map(([k, label]) =>
+      `<option value="${esc(k)}"${state.kind === k ? " selected" : ""}>${esc(label)}</option>`).join("")}</optgroup>`).join("")}`;
+}
+
 function render() {
-  // actor 补全：当前行集 distinct（翻页/筛选后随 reload 刷新）
+  // 操作者补全：当前行集去重（值 = 线值，供筛选；显示 = 人读名称）
   const actors = [...new Set(state.hits.map((e) => e.actor).filter(Boolean))].sort();
-  const datalist = `<datalist id="audit-actors">${
-    actors.map((a) => `<option value="${esc(a)}">`).join("")}</datalist>`;
+  const datalist = `<datalist id="audit-actors">${actors
+    .map((a) => `<option value="${esc(a)}">${esc(actorTitle(a))}</option>`).join("")}</datalist>`;
 
   const table = state.hits.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("stat.h.at")}</th><th>${t("stat.h.kind")}</th>
-        <th>${t("stat.h.actor")}</th><th>payload</th></tr></thead>
+        <th>${t("stat.h.actor")}</th><th>${t("audit.h.payload")}</th></tr></thead>
       <tbody>${state.hits.map((e) => `
         <tr class="rowlink" data-x="${esc(e.id)}" title="${t("audit.expand")}">
           <td style="white-space:nowrap">${relAt(e.at)}</td>
-          <td><code>${esc(e.kind)}</code></td>
-          <td>${esc(e.actor || "—")}</td>
+          <td><span data-kind="${esc(e.kind)}" title="${esc(e.kind)}">${esc(kindTitle(e.kind))}</span></td>
+          <td title="${esc(e.actor || "")}">${esc(actorTitle(e.actor)) || "—"}</td>
           <td style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
             ${esc(brief(e.payload))}</td>
         </tr>
         ${expanded === e.id
-          ? `<tr data-detail="${esc(e.id)}"><td colspan="4">
+          ? `<tr data-detail="${esc(e.id)}"><td colspan="4" class="detail-cell">
+              <div class="lt-hint">${t("audit.detail.line", {
+                kind: esc(kindTitle(e.kind)), actor: esc(actorTitle(e.actor)),
+              })}</div>
               <pre class="lt-pre">${esc(JSON.stringify(e.payload ?? {}, null, 2))}</pre></td></tr>`
           : ""}`).join("")}
       </tbody></table></div>`
@@ -106,14 +129,13 @@ function render() {
   <div class="lt-card-head"><span>${t("audit.title")}</span>
     <span class="extra lt-tag default no-dot">${t("audit.total", { n: esc(state.total) })}</span></div>
   <form id="toolbar" class="lt-toolbar">${datalist}
+    <div class="lt-field"><label>${t("audit.f.domain")}</label>
+      <select class="lt-select" name="domain" id="audit-domain"><option value="">${t("audit.domain.all")}</option>${
+        state.groups.map((g) => `<option value="${esc(g.domain)}"${state.domain === g.domain ? " selected" : ""}>${esc(g.label)}</option>`).join("")}</select></div>
     <div class="lt-field"><label>${t("audit.kind.ph")}</label>
-      <select class="lt-select" name="kind">
-        <option value="">${t("audit.kind.all")}</option>
-        ${state.kinds.map((k) =>
-          `<option value="${esc(k)}"${state.kind === k ? " selected" : ""}>${esc(k)}</option>`).join("")}
-      </select></div>
-    <div class="lt-field"><label>${t("audit.actor.ph")}</label>
-      <input class="lt-input" name="actor" list="audit-actors" value="${esc(state.actor)}" placeholder="human:alice"></div>
+      <select class="lt-select" name="kind" id="audit-kind">${kindOptions()}</select></div>
+    <div class="lt-field"><label>${t("audit.f.actor")}</label>
+      <input class="lt-input" name="actor" list="audit-actors" value="${esc(state.actor)}" placeholder="${t("audit.actor.ph")}" autocomplete="off"></div>
     <div class="lt-field"><label>${t("audit.since")}</label>
       <input class="lt-input" name="since" type="datetime-local" value="${esc(state.since)}"></div>
     <div class="lt-field"><label>${t("audit.until")}</label>
@@ -125,10 +147,21 @@ function render() {
 </div>
 ${pager}`;
 
+  if (state.loading) return; // 骨架态没有工具栏可绑
+  // 换分类：只重排类型下拉的选项（不动其它输入框里未提交的值）；当前类型
+  // 不在新分类下则清空
+  $("audit-domain").onchange = (ev) => {
+    state.domain = ev.target.value;
+    if (state.kind && !state.groups.some((g) => g.domain === state.domain && g.kinds.some(([k]) => k === state.kind))) {
+      state.kind = "";
+    }
+    $("audit-kind").innerHTML = kindOptions();
+  };
   const tb = $("toolbar");
-  if (tb) tb.onsubmit = (ev) => {
+  tb.onsubmit = (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);
+    state.domain = f.get("domain") ?? "";
     state.kind = f.get("kind") ?? "";
     state.actor = String(f.get("actor") ?? "");
     state.since = f.get("since") ?? "";
@@ -136,9 +169,8 @@ ${pager}`;
     state.offset = 0;
     reload();
   };
-  const rb = $("btn-reset");
-  if (rb) rb.onclick = () => {
-    state.kind = ""; state.actor = ""; state.since = ""; state.until = "";
+  $("btn-reset").onclick = () => {
+    state.domain = ""; state.kind = ""; state.actor = ""; state.since = ""; state.until = "";
     state.offset = 0;
     reload();
   };

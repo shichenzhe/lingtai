@@ -1,7 +1,7 @@
 // 用户管理（AntD 风格静态前端）：工具栏搜索 + 清单；行点击进独立详情页
 // 数据面：GET+POST /api/users（建号模态 → secret 一次可见）
 // 详情/令牌族/操作 → /app/users/detail?username=（独立路由页）
-import { $, api, esc, init, message, modalForm, showSecret } from "./common.js";
+import { $, api, esc, init, modalForm, fieldTaken, showSecret } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false };
@@ -47,7 +47,7 @@ function render() {
       <tbody>${rows.map((u) => `
         <tr class="rowlink" data-x="${esc(u.username)}" title="${t("usr.rowdetail")}">
           <td class="strong">${esc(u.username)}</td>
-          <td>${esc(u.display_name || "—")}</td>
+          <td>${esc(u.display_name || u.username)}</td>
           <td>${u.is_admin
             ? `<span class="lt-tag purple">${t("usr.tag.admin")}</span>`
             : `<span class="lt-tag default">${t("usr.tag.user")}</span>`}</td>
@@ -110,28 +110,27 @@ function render() {
 
 function openCreate() {
   modalForm({
-    title: t("usr.new.title"), icon: "✚", okText: t("usr.new.ok"),
+    title: t("usr.new.title"),
     fields: [
-      { name: "username", label: t("usr.f.username"), required: true,
-        placeholder: t("usr.ph.username.rule") },
-      { name: "display_name", label: t("usr.f.displayname"), placeholder: t("usr.ph.displayname") },
-      { name: "email", label: t("usr.f.email"), placeholder: "name@example.com" },
-      { name: "is_admin", label: t("usr.admin.label"), type: "checkbox", span: 2 },
+      { name: "username", label: t("usr.f.username"), required: true, hint: t("usr.ph.username.rule"),
+        validate: (v) => state.rows.some((u) => u.username === v.trim()) ? fieldTaken(t("usr.f.username")) : "" },
+      { name: "display_name", label: t("usr.f.displayname"), required: true, placeholder: t("usr.ph.displayname") },
+      { name: "email", label: t("usr.f.email"), html_type: "email", placeholder: t("usr.ph.email"),
+        invalid: t("usr.err.email") },
+      { name: "is_admin", label: t("usr.admin.label"), type: "checkbox" },
     ],
     onSubmit: async (v, h) => {
-      try {
-        const r = await api("/api/users", {
-          method: "POST",
-          body: JSON.stringify({
-            username: v.username.trim(), is_admin: v.is_admin,
-            display_name: v.display_name.trim() || null,
-            email: v.email.trim() || null,
-          }),
-        });
-        h.close();
-        showSecret(t("usr.new.done", { user: esc(r.username) }), r.token);
-        await reload();
-      } catch (e) { h.setError(e.message); }
+      const r = await api("/api/users", {
+        method: "POST",
+        body: JSON.stringify({
+          username: v.username.trim(), is_admin: v.is_admin,
+          display_name: v.display_name.trim(),
+          email: v.email.trim() || null,
+        }),
+      });
+      h.close();
+      showSecret(t("usr.new.done", { user: esc(r.username) }), r.token);
+      await reload();
     },
   });
 }

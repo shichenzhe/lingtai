@@ -1,6 +1,6 @@
 // 会话详情页（独立路由 /app/transcripts/detail?id=）：全文/分段对话 + 元信息 + 提炼产出
 // 数据面：GET /api/transcripts/{id}；GET /api/memories?source=lt:t:<machine>:<session>:
-import { $, api, esc, init, relAt } from "./common.js";
+import { $, api, esc, init, relAt, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -56,7 +56,14 @@ async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    state.d = await api(`/api/transcripts/${encodeURIComponent(id)}`);
+    // 指针径（lt:t:）是租户作用域的：必须带 owner=本人，缺它服务端答 400；
+    // 行 id 径不收 owner 参数（判权按行自身）
+    const me = await app.whoami();
+    const owner = id.startsWith("lt:t:") && me ? `?owner=${encodeURIComponent(me)}` : "";
+    const [d] = await Promise.all([
+      api(`/api/transcripts/${encodeURIComponent(id)}${owner}`), app.people(),
+    ]);
+    state.d = d;
     state.loading = false;
     render();
     await loadRels();
@@ -118,7 +125,7 @@ function render() {
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">${t("tr.k.row")}</span><span class="v"><code>${esc(d.id ?? id)}</code></span></div>
-      <div class="kv"><span class="k">${t("tr.k.owner")}</span><span class="v"><b>${esc(d.owner ?? "—")}</b></span></div>
+      <div class="kv"><span class="k">${t("tr.k.owner")}</span><span class="v">${userHtml(d.owner)}</span></div>
       <div class="kv"><span class="k">${t("tr.k.machineagent")}</span><span class="v">${esc(d.machine ?? "—")} · ${esc(d.agent ?? "—")}</span></div>
       <div class="kv"><span class="k">${t("tr.k.session")}</span><span class="v"><code>${esc(d.session_id ?? "—")}</code></span></div>
       ${d.project ? `<div class="kv"><span class="k">${t("tr.k.project")}</span><span class="v"><code>${esc(d.project)}</code></span></div>` : ""}

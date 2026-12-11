@@ -1,7 +1,7 @@
 // 实体管理面（M100）：scope/q 清单 + 行展开详情（别名 provenance/关系）
 // + 人工补链 / 拆链（误合并纠错）。数据面：/api/entities 四端点
 //（Reader 读 / Writer 补链 / Admin 拆链——门在服务端，UI 按响应呈现）。
-import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, loadScopeNames, scopeDatalistHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], total: 0, loading: false };
@@ -26,7 +26,7 @@ async function reload() {
   if (filters.scope.trim()) params.set("scope", filters.scope.trim());
   if (filters.q.trim()) params.set("q", filters.q.trim());
   await guard(async () => {
-    const r = await api(`/api/entities?${params}`);
+    const [r] = await Promise.all([api(`/api/entities?${params}`), loadScopeNames()]);
     state.rows = r.items ?? [];
     state.total = r.total ?? 0;
     state.loading = false;
@@ -226,7 +226,8 @@ function render() {
     <span class="extra lt-tag default no-dot">${t("ent.count", { n: esc(state.total) })}</span></div>
   <form id="toolbar" class="lt-toolbar">
     <div class="lt-field"><label>${t("ent.f.scope")}</label>
-      <input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="${t("ent.ph.scope")}"></div>
+      <input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="${t("ent.ph.scope")}"
+        list="scope-options" autocomplete="off">${scopeDatalistHtml("scope-options")}</div>
     <div class="lt-field grow"><label>${t("ent.f.q")}</label>
       <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="${t("ent.ph.q")}"></div>
     <button class="lt-btn primary" type="submit">${t("ent.search")}</button>

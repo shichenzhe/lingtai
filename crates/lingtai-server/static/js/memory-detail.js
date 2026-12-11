@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-import { $, api, esc, init, message, confirmAction, busy, modalForm, relAt } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -29,6 +29,10 @@ const STATUS_TAG = {
   pending: `<span class="lt-tag gold">${t("mem.status.pending")}</span>`,
   conflict: `<span class="lt-tag red">${t("mem.status.conflict")}</span>`,
   archived: `<span class="lt-tag default">${t("mem.status.archived")}</span>`,
+};
+const STATUS_NAME = {
+  active: t("mem.status.active"), pending: t("mem.status.pending"),
+  conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
 };
 const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
@@ -120,8 +124,8 @@ function diffBlockHtml(v, vers, m) {
   ).join("");
 }
 
-// 溯源指针 → 落地页链接（M108）：`lt:t:` 三段族 → 会话详情页（UI 径
-// owner 恒取请求者身份，不收 owner 参数）；`lt:e:/lt:promote:/lt:generalize:/
+// 溯源指针 → 落地页链接：`lt:t:` 三段族 → 会话详情页（指针径的 owner
+// 由落地页按当前身份自带）；`lt:e:/lt:promote:/lt:generalize:/
 // lt:edit:/lt:deprecate:` 尾段即记忆 id → 记忆详情页；其余族（lt:file: 等
 // 无落地页形态）降级纯 code。personal: 反解不出 owner 的形态同降级。
 function sourceLink(s, scope) {
@@ -147,6 +151,7 @@ async function reload() {
     [state.m, state.vers] = await Promise.all([
       api(`/api/memories/${encodeURIComponent(id)}`),
       api(`/api/memories/${encodeURIComponent(id)}/versions`).catch(() => []),
+      loadScopeNames(),
     ]);
     state.loading = false;
     render();
@@ -172,10 +177,10 @@ function render() {
   <div class="lt-card-body">
     <div class="mem-detail">
       <div class="kv"><span class="k">${t("mem.k.id")}</span><span class="v"><code>${esc(m.id)}</code></span></div>
-      <div class="kv"><span class="k">${t("mem.k.scope")}</span><span class="v"><code>${esc(m.scope)}</code></span></div>
+      <div class="kv"><span class="k">${t("mem.k.scope")}</span><span class="v">${scopeHtml(m.scope, { code: true })}</span></div>
       <div class="kv"><span class="k">${t("mem.k.conf")}</span><span class="v">${(m.confidence ?? 0).toFixed(2)}</span></div>
       <div class="kv"><span class="k">${t("mem.k.created")}</span><span class="v">${relAt(m.modified_at)}</span></div>
-      ${m.expires_at ? `<div class="kv"><span class="k">TTL</span><span class="v">${esc(fmtAt(m.expires_at))}</span></div>` : ""}
+      ${m.expires_at ? `<div class="kv"><span class="k">${t("mem.k.expires")}</span><span class="v">${esc(fmtAt(m.expires_at))}</span></div>` : ""}
       ${(m.tags ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.tags")}</span><span class="v">${(m.tags ?? []).map((tg) => `<span class="lt-tag default no-dot">${esc(tg)}</span>`).join(" ")}</span></div>` : ""}
       ${(m.sources ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.sources")}</span><span class="v">${(m.sources ?? []).map((s) => sourceLink(s, m.scope)).join(" ")}</span></div>` : ""}
       <div class="kv"><span class="k">${t("mem.k.body")}</span><pre class="lt-pre">${esc(m.body)}</pre></div>
@@ -198,7 +203,7 @@ function render() {
         <tr>
           <td><code>v${v.version_no}</code></td>
           <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(v.at))}</td>
-          <td class="text-body-3">${esc(v.actor)}</td>
+          <td class="text-body-3" title="${esc(v.actor)}">${esc(actorTitle(v.actor))}</td>
           <td class="text-body-3">${esc(v.reason ?? "—")}</td>
           <td style="text-align:right">
             <button class="lt-btn sm" data-diff="${v.version_no}">${t("mem.versions.diff")}</button>
@@ -256,33 +261,30 @@ function render() {
 function openEdit() {
   const m = state.m;
   modalForm({
-    title: t("mem.edit.title"), icon: "✎", okText: t("common.save"),
+    title: t("mem.edit.title"),
     fields: [
       { name: "title", label: t("mem.f.title"), value: m.title ?? "", placeholder: t("mem.ph.title") },
       { name: "type", label: t("mem.f.type"), type: "select", value: m.type,
         options: Object.entries(TYPE_NAME).map(([v, l]) => [v, l]) },
-      { name: "confidence", label: t("mem.f.conf"), value: String(m.confidence ?? 0.5) },
       { name: "expires_at", label: t("mem.f.ttl"), value: m.expires_at ?? "", placeholder: t("mem.ph.ttl") },
-      { name: "tags", label: t("mem.f.tags"), value: (m.tags ?? []).join(","), span: 2 },
-      { name: "body", label: t("mem.f.body"), type: "textarea", value: m.body, required: true, rows: 8, span: 2 },
+      { name: "tags", label: t("mem.f.tags"), value: (m.tags ?? []).join(",") },
+      // 置信度是服务端判定值，编辑面不改（与新建面一致，不给手填）
+      { name: "body", label: t("mem.f.body"), type: "textarea", value: m.body, required: true, rows: 8 },
     ],
     onSubmit: async (v, h) => {
-      try {
-        await api(`/api/memories/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            title: v.title.trim() || null,
-            type: v.type,
-            confidence: Number(v.confidence) || 0,
-            expires_at: v.expires_at.trim() || undefined,
-            tags: v.tags.split(",").map((s) => s.trim()).filter(Boolean),
-            body: v.body,
-          }),
-        });
-        message(t("mem.edit.done"));
-        h.close();
-        await reload();
-      } catch (e) { h.setError(e.message); }
+      await api(`/api/memories/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: v.title.trim() || null,
+          type: v.type,
+          expires_at: v.expires_at.trim() || undefined,
+          tags: v.tags.split(",").map((s) => s.trim()).filter(Boolean),
+          body: v.body,
+        }),
+      });
+      message(t("mem.edit.done"));
+      h.close();
+      await reload();
     },
   });
 }
@@ -295,7 +297,7 @@ async function setStatus(status) {
       okText: t("common.ok"),
     },
     archived: { title: t("mem.st.disable.title"), body: t("mem.st.archived.body"), danger: true, okText: t("mem.ok.disable") },
-  }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: esc(status) }), okText: t("common.ok") };
+  }[status] ?? { title: t("mem.st.fallback.title"), body: t("mem.st.fallback.body", { status: STATUS_NAME[status] ?? esc(status) }), okText: t("common.ok") };
   if (!(await confirmAction(conf))) return;
   await guard(async () => {
     await api(`/api/memories/${encodeURIComponent(id)}/status`, {
