@@ -74,24 +74,57 @@ pub struct DocsVisionCfg {
     pub raw_dir: PathBuf,
 }
 
+/// vision 客户端共享槽（spawn 建槽；模型接入设置保存后热刷新重建——
+/// tick 轮首瞬像，进行中的轮持旧值跑完）。槽内 None = 未配置/无效。
+pub type VisionSlot = Arc<std::sync::RwLock<Option<lingtai_llm::ChatClient>>>;
+
+/// 按生效 `[llm.vision]` 建客户端（spawn 与热刷新共用单源）：配置无效
+/// 单次 warn + None 跳过，不阻断调度（降级铁则同段缺失）。
+pub(crate) fn build_vision_client(cfg: &lingtai_llm::ChatCfg) -> Option<lingtai_llm::ChatClient> {
+    match lingtai_llm::ChatClient::new(cfg) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
+            None
+        }
+    }
+}
+
+/// 建槽（初值 = 按配置建客户端）。
+pub fn vision_slot_of(cfg: Option<&lingtai_llm::ChatCfg>) -> VisionSlot {
+    Arc::new(std::sync::RwLock::new(cfg.and_then(build_vision_client)))
+}
+
 /// 启动增量采集循环（run() 挂点；返回句柄便于测试 abort）。`agents` 空 =
 /// 不 spawn（控制意图明确，单次 info 后返回——同 dream `schedule_secs=0`
 /// 语义）；非 0 值钳 ≥1；首个 tick 立即（interval 语义）。
 pub fn spawn_ingest_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
+    spawn_ingest_scheduler_with_slot(state, cfg, vision_slot_of(cfg.llm.vision.as_ref()))
+}
+
+/// [`spawn_ingest_scheduler`] 的槽注入形态（serve 组合根用：槽句柄
+/// 同时收集进模型接入热刷新面）。
+pub fn spawn_ingest_scheduler_with_slot(
+    state: AppState,
+    cfg: &ServeConfig,
+    vision: VisionSlot,
+) -> tokio::task::JoinHandle<()> {
     // [ingest.roots] 配置通道——键存在即完全取代该 agent 的
     // default_roots（空数组 = 显式不扫）；缺键 = 默认根原行为（零漂移）。
     // [llm.vision] → 图片描述注入两面共用（docs 内嵌 md 图 M93 +
     // session JSONL 占位行 M102；缺省 None = 占位/引用行原样保留，
     // 零漂移）；描述缓存挂 <data_dir>/imgcache，原料挂 <data_dir>/imgraw。
-    let vision = cfg.llm.vision.as_ref().map(|vc| DocsVisionCfg {
+    // 客户端在共享槽（热刷新面持有同一句柄）——cfg 只派生目录。
+    let dirs = cfg.llm.vision.as_ref().map(|vc| DocsVisionCfg {
         cfg: vc.clone(),
         cache_dir: std::path::Path::new(&cfg.storage.data_dir).join("imgcache"),
         raw_dir: std::path::Path::new(&cfg.storage.data_dir).join("imgraw"),
     });
-    spawn_with_roots(
+    spawn_with_roots_and_slot(
         state,
         &cfg.ingest,
         crate::ingest_cfg_roots(&cfg.ingest),
+        dirs,
         vision,
     )
 }
@@ -103,9 +136,27 @@ struct IngestLoop {
     agents: Vec<String>,
     roots: Arc<HashMap<String, Vec<PathBuf>>>,
     quiet: Duration,
+    vision: VisionSlot,
+    /// 描述缓存（目录不随模型接入设置变动——构造一次全程复用）。
+    img_cache: lingtai_ingest::vision::ImgDescCache,
+    /// 本轮 vision 瞬像（tick 闭包轮首覆写——future 借轮状态字段而非
+    /// 闭包局部，生命周期同轮状态）。
     docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)>,
     /// session 图像原料落盘目录（M102；`<data_dir>/imgraw`——DocsVisionCfg.raw_dir 透传）。
     imgraw_dir: PathBuf,
+}
+
+/// 轮首槽瞬像：`(VisionChatClient, ImgDescCache)`——`tick` 签名不动
+///（`tick_once` 直调面零改）；ImgDescCache 是纯目录包装，clone 便宜。
+fn vision_now(
+    slot: &VisionSlot,
+    cache: &lingtai_ingest::vision::ImgDescCache,
+) -> Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> {
+    slot.read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .map(VisionChatClient)
+        .map(|c| (c, lingtai_ingest::vision::ImgDescCache::clone(cache)))
 }
 
 /// [`spawn_ingest_scheduler`] 的 root 注入形态（集成测试面：tests/ 在
@@ -119,6 +170,19 @@ pub fn spawn_with_roots(
     roots: HashMap<String, Vec<PathBuf>>,
     vision: Option<DocsVisionCfg>,
 ) -> tokio::task::JoinHandle<()> {
+    let slot = vision_slot_of(vision.as_ref().map(|v| &v.cfg));
+    spawn_with_roots_and_slot(state, cfg, roots, vision, slot)
+}
+
+/// [`spawn_with_roots`] 的槽注入形态（serve 组合根与
+/// [`spawn_ingest_scheduler_with_slot`] 转发用）。
+pub fn spawn_with_roots_and_slot(
+    state: AppState,
+    cfg: &crate::IngestCfg,
+    roots: HashMap<String, Vec<PathBuf>>,
+    vision: Option<DocsVisionCfg>,
+    vision_slot: VisionSlot,
+) -> tokio::task::JoinHandle<()> {
     if cfg.agents.is_empty() {
         return tokio::spawn(async {
             tracing::info!("ingest 调度关闭：agents 为空（不进入循环；配置后重启生效）");
@@ -129,23 +193,18 @@ pub fn spawn_with_roots(
     let agents = cfg.agents.clone();
     let roots = Arc::new(roots);
     let state = Arc::new(state);
-    // 图片描述器（docs md 内嵌图 + session 占位行两面共用）——进程内
-    // 建一次；配置无效（base_url 不可解析等）warn + None 跳过，不阻断
-    // 调度（降级铁则同 LlmCfg 段缺失）。tick 内 per-agent 门控。
+    // 图片描述器（docs md 内嵌图 + session 占位行两面共用）——客户端
+    // 在共享槽（槽初值已按配置建；配置无效的 warn 在建槽单源）；缓存
+    // 目录构造一次。tick 内 per-agent 门控。
     let imgraw_dir = vision
         .as_ref()
         .map(|v| v.raw_dir.clone())
         .unwrap_or_else(|| PathBuf::from("/nonexistent-lt-imgraw"));
-    let docs_vision = vision.and_then(|v| match lingtai_llm::ChatClient::new(&v.cfg) {
-        Ok(c) => Some((
-            VisionChatClient(c),
-            lingtai_ingest::vision::ImgDescCache::new(v.cache_dir),
-        )),
-        Err(e) => {
-            tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
-            None
-        }
-    });
+    let img_cache = lingtai_ingest::vision::ImgDescCache::new(
+        vision
+            .map(|v| v.cache_dir)
+            .unwrap_or_else(|| PathBuf::from("/nonexistent-lt-imgcache")),
+    );
     sched::spawn_tick_loop(
         "ingest",
         interval,
@@ -161,11 +220,16 @@ pub fn spawn_with_roots(
                 agents,
                 roots,
                 quiet,
-                docs_vision,
+                vision: vision_slot,
+                img_cache,
+                docs_vision: None,
                 imgraw_dir,
             })
         },
         |st: &mut IngestLoop, _first: bool| {
+            // 轮首槽瞬像（热刷新换客户端不打断进行中的轮）——写入轮
+            // 状态字段再借（future 生命周期同轮状态）
+            st.docs_vision = vision_now(&st.vision, &st.img_cache);
             sched::boxed(tick(
                 &st.state,
                 &st.agents,

@@ -954,17 +954,19 @@ module.exports = async (ctx) => {
     await page.click(`${chat} button[type="submit"]`);
     await page.waitForFunction((sel) => {
       const c = document.querySelector(sel);
-      return c?.querySelector("[data-source]")?.textContent.includes("系统设置") && !c.querySelector("[data-pending]").hidden;
+      return c?.querySelector("[data-source]")?.textContent.includes("系统设置");
     }, chat, { timeout: 10000 });
     const afterSave = (await api("/api/system/settings/llm")).json;
     const dom = await page.content();
     check(
-      "系统设置：保存后存库（读接口只回「已设置」与尾号）、卡片标「来自系统设置 / 待重启生效」、页面出重启提示",
+      "系统设置：保存后存库（读接口只回「已设置」与尾号）、卡片标「来自系统设置」、热加载即时生效（无重启提示）",
       puts.length === 1 && puts[0].chat?.model === "probe-model" && puts[0].chat?.api_key === "sk-test-1234567890"
         && afterSave.saved.chat?.api_key_set === true && afterSave.saved.chat?.api_key_hint === "…7890"
-        && afterSave.restart_required === true
-        && !dom.includes("sk-test-1234567890"),
-      JSON.stringify([puts[0], afterSave.saved.chat, afterSave.restart_required]),
+        && afterSave.restart_required === false
+        && afterSave.running?.chat?.model === "probe-model"
+        && !dom.includes("sk-test-1234567890")
+        && !dom.includes("data-restart"),
+      JSON.stringify([puts[0], afterSave.saved.chat, afterSave.restart_required, afterSave.running?.chat?.model]),
     );
 
     // 密钥留空再保存 = 沿用已存密钥；测试连接不带已存密钥明文、结果页内可见

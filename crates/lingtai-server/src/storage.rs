@@ -322,11 +322,22 @@ fn pg_dump_available() -> bool {
 /// 缺失 / 构造失败单次 warn（降级铁则——无判定取缺省分）。超时收紧
 /// 15s（写入面交互容忍度；判定失败 fail-closed 留待审）。
 pub(crate) fn judge_on_add(cfg: &ServeConfig) -> Option<Arc<dyn lingtai_mcp::ConfidenceJudge>> {
+    build_judge(&cfg.governance, &cfg.llm)
+}
+
+/// 写入面置信度判定构造（启动装配与模型接入热刷新共用单源）：
+/// `judge_confidence` 开且 `[llm.chat]` 在场才建；chat 缺失 / 构造失败
+/// 单次 warn（降级铁则——无判定取缺省分）。超时收紧 15s（写入面交互
+/// 容忍度；判定失败 fail-closed 留待审）。
+pub(crate) fn build_judge(
+    gov: &crate::governance::GovernanceCfg,
+    llm: &crate::LlmCfg,
+) -> Option<Arc<dyn lingtai_mcp::ConfidenceJudge>> {
     const JUDGE_TIMEOUT_SECS: u64 = 15;
-    if !cfg.governance.judge_confidence_enabled() {
+    if !gov.judge_confidence_enabled() {
         return None;
     }
-    let chat_cfg: &ChatCfg = cfg.llm.chat.as_ref()?;
+    let chat_cfg: &ChatCfg = llm.chat.as_ref()?;
     match ChatClient::new(chat_cfg).and_then(|c| c.with_timeout_secs(JUDGE_TIMEOUT_SECS)) {
         Ok(c) => {
             tracing::info!("write-path confidence judge enabled ([governance] judge_confidence)");
@@ -352,16 +363,26 @@ const QUERY_REWRITE_TIMEOUT_SECS: u64 = 10;
 pub(crate) fn extractor_on_add(
     cfg: &ServeConfig,
 ) -> Option<std::sync::Arc<lingtai_mcp::AddExtractor>> {
+    build_extractor(&cfg.governance, &cfg.llm)
+}
+
+/// 写入面原子化抽取构造（启动装配与热刷新共用单源；双重闸 =
+/// `extract_on_add` 开且 `[llm.chat]` 在场）：chat 缺失/构造失败单次
+/// warn（降级铁则不报错不阻断）；超时收紧 30s（写入面交互容忍度）。
+pub(crate) fn build_extractor(
+    gov: &crate::governance::GovernanceCfg,
+    llm: &crate::LlmCfg,
+) -> Option<std::sync::Arc<lingtai_mcp::AddExtractor>> {
     const EXTRACT_TIMEOUT_SECS: u64 = 30;
-    if !cfg.governance.extract_on_add {
+    if !gov.extract_on_add {
         return None;
     }
-    match &cfg.llm.chat {
+    match &llm.chat {
         Some(chat_cfg) => {
             match ChatClient::new(chat_cfg).and_then(|c| c.with_timeout_secs(EXTRACT_TIMEOUT_SECS))
             {
                 Ok(c) => {
-                    let ec = cfg.governance.extract_cfg();
+                    let ec = gov.extract_cfg();
                     tracing::info!(
                         min_chars = ec.min_chars,
                         max_items = ec.max_items,
@@ -415,20 +436,65 @@ pub(crate) fn dream_owner(cfg: &ServeConfig) -> String {
 /// 到 [`QUERY_REWRITE_TIMEOUT_SECS`]（构造失败含超时 client 建立失败，
 /// 同款单次 warn）。
 pub(crate) fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
-    if cfg.search.query_rewrite {
-        match &cfg.llm.chat {
-            Some(chat_cfg) => {
-                match ChatClient::new(chat_cfg)
-                    .and_then(|c| c.with_timeout_secs(QUERY_REWRITE_TIMEOUT_SECS))
-                {
-                    Ok(c) => lt.set_query_rewriter(Some(c)),
-                    Err(e) => tracing::warn!(error = %e, "查询改写关闭：llm.chat 配置无效"),
+    lt.set_query_rewriter(build_query_rewriter(cfg.search.query_rewrite, &cfg.llm));
+}
+
+/// 查询改写客户端构造（启动装配与热刷新共用单源；`query_rewrite` +
+/// `[llm.chat]` 双重闸）：chat 缺失单次 warn（配置意图未满足——降级
+/// 铁则不报错不阻断），构造失败同款；超时收紧
+/// [`QUERY_REWRITE_TIMEOUT_SECS`]（改写在交互检索关键路径上）。
+pub(crate) fn build_query_rewriter(query_rewrite: bool, llm: &crate::LlmCfg) -> Option<ChatClient> {
+    if !query_rewrite {
+        return None;
+    }
+    match &llm.chat {
+        Some(chat_cfg) => {
+            match ChatClient::new(chat_cfg)
+                .and_then(|c| c.with_timeout_secs(QUERY_REWRITE_TIMEOUT_SECS))
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "查询改写关闭：llm.chat 配置无效");
+                    None
                 }
             }
-            None => tracing::warn!(
-                "[search] query_rewrite = true 但未配置 [llm.chat]；查询改写关闭（降级铁则）"
-            ),
         }
+        None => {
+            tracing::warn!(
+                "[search] query_rewrite = true 但未配置 [llm.chat]；查询改写关闭（降级铁则）"
+            );
+            None
+        }
+    }
+}
+
+/// 检索面向量/精排槽应用（启动装配 run() 与热刷新共用单源）：段在
+/// 且构造成功注入门面；段缺失 / 构造失败 = 能力关闭（单次 warn 降级
+/// 铁则）——热刷新路径显式 set None（清空覆盖回基线即关）。
+pub(crate) fn apply_embedder_reranker(lt: &Lingtai, llm: &crate::LlmCfg) {
+    match llm
+        .embedding
+        .as_ref()
+        .map(lingtai_search::vector::Embedder::new)
+    {
+        Some(Ok(e)) => lt.set_embedder(Some(e)),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "向量召回关闭：llm.embedding 配置无效");
+            lt.set_embedder(None);
+        }
+        None => lt.set_embedder(None),
+    }
+    match llm
+        .reranker
+        .as_ref()
+        .map(lingtai_search::vector::Reranker::new)
+    {
+        Some(Ok(r)) => lt.set_reranker(Some(r)),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效");
+            lt.set_reranker(None);
+        }
+        None => lt.set_reranker(None),
     }
 }
 

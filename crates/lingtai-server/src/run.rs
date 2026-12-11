@@ -9,7 +9,6 @@ use lingtai_identity::ldap::validate_ldap;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_search::engine::SearchTuning;
-use lingtai_search::vector::{Embedder, Reranker};
 
 use crate::auth;
 use crate::backfill_sched;
@@ -243,8 +242,25 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         identities,
         governance,
     } = prepare(cfg).await?;
-    let (state, identities, cfg) = wire(cfg, lt, identities, governance)?;
-    serve_loop(cfg, state, identities).await
+    let (state, identities, cfg, write_slots) = wire(cfg, lt, identities, governance)?;
+    // 热刷新面装配（模型接入设置保存后即时生效）：dream/ingest 槽在此
+    // 建、serve_loop 的 with_slot spawn 收同一句柄（非调度角色槽无
+    // 消费者 = 哑槽无害）
+    let dream_slot: dream_sched::DreamChatsSlot = std::sync::Arc::new(std::sync::RwLock::new(
+        dream_sched::DreamChats::build(&cfg.llm),
+    ));
+    let vision_slot = ingest_sched::vision_slot_of(cfg.llm.vision.as_ref());
+    crate::llm_settings::HotAttach {
+        gov: cfg.governance.clone(),
+        query_rewrite: cfg.search.query_rewrite,
+        gen_chat: state.session_summary.chat.clone(),
+        write: write_slots,
+        dream: std::sync::Arc::clone(&dream_slot),
+        vision: std::sync::Arc::clone(&vision_slot),
+        effective0: cfg.llm.clone(),
+    }
+    .attach();
+    serve_loop(cfg, state, identities, dream_slot, vision_slot).await
 }
 
 /// prepare 段产物（段间传递面：归一后配置 + 开库门面 + 身份表 +
@@ -317,21 +333,16 @@ fn wire(
     lt: Arc<Lingtai>,
     identities: Option<auth::AuthIdentities>,
     governance: governance::GovernanceGate,
-) -> anyhow::Result<(AppState, Option<auth::AuthIdentities>, ServeConfig)> {
-    // 向量召回 / 精排：按配置注入门面。降级铁则：段缺失=能力关闭；
-    // 配置非法（如坏 URL）按能力关闭处理（单次 warn，不阻断启动）。
-    if let Some(c) = &cfg.llm.embedding {
-        match Embedder::new(c) {
-            Ok(e) => lt.set_embedder(Some(e)),
-            Err(e) => tracing::warn!(error = %e, "向量召回关闭：llm.embedding 配置无效"),
-        }
-    }
-    if let Some(c) = &cfg.llm.reranker {
-        match Reranker::new(c) {
-            Ok(r) => lt.set_reranker(Some(r)),
-            Err(e) => tracing::warn!(error = %e, "精排关闭：llm.reranker 配置无效"),
-        }
-    }
+) -> anyhow::Result<(
+    AppState,
+    Option<auth::AuthIdentities>,
+    ServeConfig,
+    crate::llm_settings::WriteSlots,
+)> {
+    // 向量召回 / 精排：按配置注入门面（storage 单源——启动装配与模型
+    // 接入热刷新共用）。降级铁则：段缺失=能力关闭；配置非法（如坏
+    // URL）按能力关闭处理（单次 warn，不阻断启动）。
+    crate::storage::apply_embedder_reranker(&lt, &cfg.llm);
     // 检索调参一次赋值（原 13 个 set_* 的收敛）：字段值逐项对照原 setter
     // 实参——加权（校准缺省 0.1/0/τ30）/ type 路由（
     // 缺省 identity 全 1 零漂移）/ RRF 常数 k（缺省 60）/ RRF 两路
@@ -462,16 +473,19 @@ fn wire(
             "auth disabled: auto-approve default on（[governance] auto_approve_min_confidence 可覆盖）"
         );
     }
-    let backend = Arc::new(
-        DirectBackend::new(
-            Arc::clone(&lt),
-            default_scope.clone(),
-            dream_owner(&cfg),
-            auto_review,
-        )
-        .with_extractor(crate::storage::extractor_on_add(&cfg))
-        .with_judge(crate::storage::judge_on_add(&cfg)),
-    );
+    let direct = DirectBackend::new(
+        Arc::clone(&lt),
+        default_scope.clone(),
+        dream_owner(&cfg),
+        auto_review,
+    )
+    .with_extractor(crate::storage::extractor_on_add(&cfg))
+    .with_judge(crate::storage::judge_on_add(&cfg));
+    // 写入面双槽句柄（热刷新面持有同一条 Arc——保存后重建 extractor/
+    // judge 原地生效）
+    let write_slots: crate::llm_settings::WriteSlots =
+        (direct.extractor_slot(), direct.judge_slot());
+    let backend = Arc::new(direct);
     // [auth.ldap] 验证器装配——配置已过 validate_ldap 六条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里
     // 构造生产 ldap3 验证器挂 AppState（Task 4 认证管道消费；测试经
@@ -586,7 +600,7 @@ fn wire(
         },
         system_config: crate::api::system::SystemConfigView::from_cfg(&cfg, auth_mode),
     };
-    Ok((state, identities, cfg))
+    Ok((state, identities, cfg, write_slots))
 }
 
 /// 启动段三：后台任务 spawn（角色门）→ router 组装 → bind → 优雅
@@ -595,12 +609,14 @@ async fn serve_loop(
     cfg: ServeConfig,
     state: AppState,
     identities: Option<auth::AuthIdentities>,
+    dream_slot: dream_sched::DreamChatsSlot,
+    vision_slot: ingest_sched::VisionSlot,
 ) -> anyhow::Result<()> {
     // 三调度器归调度器持有者(all/worker)；api 副本零后台
     // 任务(真·无状态,dream/ingest/backup 全收口 worker)
     if cfg.server.role.runs_schedulers() {
-        dream_sched::spawn_dream_scheduler(state.clone(), &cfg);
-        ingest_sched::spawn_ingest_scheduler(state.clone(), &cfg);
+        dream_sched::spawn_dream_scheduler_with_chat_slot(state.clone(), &cfg, dream_slot);
+        ingest_sched::spawn_ingest_scheduler_with_slot(state.clone(), &cfg, vision_slot);
         // webhook 投递调度器同块（订阅动态增删——恒 spawn，零订阅
         // tick 首查短路）
         webhook_sched::spawn_webhook_scheduler(state.clone(), &cfg);

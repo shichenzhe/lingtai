@@ -1284,7 +1284,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 **其它加固。**
 
 - 密钥不进日志/argv（pg_dump、DSN 见 docs/deployment.zh-CN.md）；LLM api_key 仅进客户端构造。
-- Web UI「系统设置」（`/app/settings`）保存的模型接入设置在落库前经 AES-256-GCM 密封，加密密钥由 `[security] secrets_key` 主密钥经 HKDF（域分离）派生；读接口只回「是否已设置」布尔与尾 4 位，审计 payload 只含槽位名，探测端点不落库。覆盖在启动时套用——**密钥文件须随数据库一起备份**（见 docs/deployment.zh-CN.md §4）。
+- Web UI「系统设置」（`/app/settings`）保存的模型接入设置在落库前经 AES-256-GCM 密封，加密密钥由 `[security] secrets_key` 主密钥经 HKDF（域分离）派生；读接口只回「是否已设置」布尔与尾 4 位，审计 payload 只含槽位名，探测端点不落库。覆盖在启动时套用；保存后经热刷新面即时生效（运行中的检索/生成/写入面/dream/采集客户端槽原地重建，构造失败按能力关闭单次 warn——降级铁则；未装配热刷新面的测试形态回落重启生效旧语义）——**密钥文件须随数据库一起备份**（见 docs/deployment.zh-CN.md §4）。
 - per-user 限流：`[server] rate_limit_per_min > 0` 时挂 60s 固定窗计数器，键 = **token 指纹**（sha256(token) 前 16 hex；提取与鉴权三通道同源，不查身份表；不豁免超管），一层中间件覆盖 `/api/*` + `/mcp`。
   - 超限答 HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining`（传输层防护，MCP wire 零变化）；缺省 0 = 不挂（零漂移）；无 token 请求不计数透传。
   - 键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §1。

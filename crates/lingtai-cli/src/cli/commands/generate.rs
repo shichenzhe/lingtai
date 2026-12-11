@@ -2416,7 +2416,7 @@ mod tests {
             .mount(&server)
             .await;
         GenState {
-            chat: Some(std::sync::Arc::new(
+            chat: GenState::chat_slot(Some(std::sync::Arc::new(
                 ChatClient::new(&ChatCfg {
                     base_url: server.uri(),
                     model: "test-chat-model".into(),
@@ -2424,7 +2424,7 @@ mod tests {
                     enable_thinking: None,
                 })
                 .unwrap(),
-            )),
+            ))),
             ..GenState::default()
         }
     }
@@ -2517,7 +2517,7 @@ mod tests {
             .mount(&server)
             .await;
         let gen_503 = GenState {
-            chat: Some(Arc::new(
+            chat: GenState::chat_slot(Some(Arc::new(
                 ChatClient::new(&ChatCfg {
                     base_url: server.uri(),
                     model: "test-chat-model".into(),
@@ -2525,7 +2525,7 @@ mod tests {
                     enable_thinking: None,
                 })
                 .unwrap(),
-            )),
+            ))),
             ..GenState::default()
         };
         let base = spawn_serve_with_gen(Arc::clone(&lt), gen_503).await;
