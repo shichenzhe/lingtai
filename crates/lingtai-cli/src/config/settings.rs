@@ -20,6 +20,7 @@ pub const ENV_AUTH_TOKEN: &str = "LINGTAI_TOKEN";
 
 /// 应用配置（`~/.lingtai/config.toml`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default)]
     pub client: ClientSettings,
@@ -33,6 +34,7 @@ pub struct Settings {
 
 /// `[llm]`（客户端段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct CliLlm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<lingtai_llm::ChatCfg>,
@@ -47,6 +49,7 @@ impl CliLlm {
 
 /// `[client]` 段：服务端定位与本地网关监听。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientSettings {
     /// serve 根地址（REST `/api` 与 MCP `/mcp` 同源）
     #[serde(default = "default_server_url")]
@@ -641,5 +644,23 @@ enable_thinking = false
             out.contains("default_user") && out.contains("accept"),
             "应展示 default_user 项：{out}"
         );
+    }
+
+    /// 客户端配置同样拒未知键并指名键（顶层 / [client] / [llm] /
+    /// [llm.vision] 逐段）。
+    #[test]
+    fn client_config_rejects_unknown_keys_naming_the_key() {
+        for src in [
+            "bogus_key = 1\n",
+            "[client]\nbogus_key = 1\n",
+            "[llm]\nbogus_key = 1\n",
+            "[llm.vision]\nbogus_key = 1\n",
+        ] {
+            let err = toml::from_str::<Settings>(src)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("unknown field `bogus_key`"), "{src:?}：{err}");
+        }
     }
 }

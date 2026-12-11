@@ -3,8 +3,8 @@
 //! 模式的轻量实现）；缺省空列表 = 现状直通（零漂移铁则）。
 //!
 //! 收口裁决：门禁在**服务端写路径**收口——
-//! - `POST /api/memories/upsert-by-source` 的**新 source 分支**（watch push
-//!   的服务端落点）：命中 → pending（本门禁唯一改变落点状态的面——该
+//! - `POST /api/memories/upsert-by-source` 的**新 source 分支**
+//!   （`lingtai memory import` 的服务端落点）：命中 → pending（本门禁唯一改变落点状态的面——该
 //!   路径现状直落 active，是唯一绕过审核队列的写入面）；未命中 → active
 //!   （现状）。update 分支与 PATCH 同属"编辑既有"——版本链可回滚，不设门。
 //! - REST save（`POST /api/memories`）与 MCP `memory_add`：经
@@ -13,9 +13,6 @@
 //!   对这两面天然满足，无行为变化（`api_roundtrip` 测试与冻结
 //!   accept-m5 §1 锁定该现状）。
 //! - UI 无新建表单（只有编辑/裁决/回滚，均为"编辑既有"面）。
-//! - watch push 经 REST 上行（`lingtai watch` 只走
-//!   `/api/memories/upsert-by-source`，见 CLI watch.rs），服务端收口自然
-//!   覆盖——实现者已核实。
 //! - **超管同受门**：门禁在身份/ACL 判定之后的写路径上，不区分角色
 //!   （治理开关不分身份）；缺省空列表时所有写入与现状逐位一致。
 
@@ -23,7 +20,7 @@ use lingtai_store::backend::ScopeSel;
 
 /// 写入门禁配置（`[governance]` 段，整段可缺省）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GovernanceCfg {
     /// 要求审批的 scope 模式列表（前缀匹配语义与检索的 scope 尾星
     /// 一致：`team:*` 命中 `team:eng`；无尾星条目按精确等值）。缺省空 =

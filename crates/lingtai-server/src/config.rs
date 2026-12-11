@@ -10,7 +10,7 @@ use crate::oauth;
 
 /// 服务配置（TOML 反序列化；全部字段可缺省，见 [`ServeConfig::default`]）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServeConfig {
     pub server: ServerCfg,
     /// `[auth]` 段（由 `[auth.ldap]` 复活，窄结构）：
@@ -58,7 +58,7 @@ pub struct ServeConfig {
 /// 0600，须随数据库一并备份）；容器 / 多节点部署数据目录不持久时须
 /// 显式配置，否则重启后已存设置无法解密。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityCfg {
     /// 32 字节主密钥：64 位 hex 或 base64。
     pub secrets_key: Option<String>,
@@ -74,7 +74,7 @@ pub struct SecurityCfg {
 /// 后首轮清理即清 30 天前存量（首轮前启动日志打存量预警；export
 /// 是逃生舱）。`retention_days = 0` = 显式关闭（不 spawn 清理循环）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TranscriptsCfg {
     /// 保留天数（at 距今超此值且过两档豁免 → 清理）；0 = 关闭。
     pub retention_days: u32,
@@ -100,7 +100,7 @@ impl Default for TranscriptsCfg {
 /// 无到期行零查询零事件零日志 = 事实零漂移；`scan_secs = 0` = 显式
 /// 关闭（不进循环，同 dream `schedule_secs=0` 语义）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProspectiveCfg {
     /// 扫描间隔（秒）；钳 ≥30（due 是分钟级提醒需求，比 retention
     /// 清理面的 ≥60 更细一档）。
@@ -120,7 +120,7 @@ impl Default for ProspectiveCfg {
 /// **缺省开**（due/retention 先例）：无越界零事件零日志 = 事实零漂移；
 /// `enabled = false` 或 `scan_secs = 0` = 显式关闭（不进循环）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MonitorCfg {
     /// 总开关（false = 不 spawn 遥测循环）。
     pub enabled: bool,
@@ -157,7 +157,7 @@ impl Default for MonitorCfg {
 /// 缺省白名单 `{"memory.exposed": 30}`（exposed 明细在分母聚合后价值
 /// 衰减）；`enabled = false` = 显式关闭（不进循环）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EventsRetentionCfg {
     /// 总开关（false = 不 spawn 保留循环）。
     pub enabled: bool,
@@ -215,7 +215,7 @@ pub fn validate_monitor_floats(cfg: &ServeConfig) -> anyhow::Result<()> {
 /// session 存储，静默后捕获新会话（ingest_sched 消费）。`agents` 空 =
 /// 不 spawn 调度（控制意图明确——与 dream `schedule_secs=0` 同语义）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct IngestCfg {
     /// 启用的 adapter 名（agent wire 值；registry 按名解析，未知名 warn 跳过）。
     pub agents: Vec<String>,
@@ -268,7 +268,7 @@ pub fn ingest_cfg_roots(
 /// 护栏；`interval_secs` 钳 ≥1、`batch`/`max_attempts` 钳 ≥1、
 /// `backoff_base_secs` 钳 ≥1。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WebhookCfg {
     /// 投递轮询间隔（秒）；缺省 10。
     pub interval_secs: u64,
@@ -305,7 +305,7 @@ impl Default for WebhookCfg {
 
 /// MCP 面配置（`[mcp]`，spec §3.3；整段可缺省 = 缺省值）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpCfg {
     /// skills 供给开关：false 关闭 capabilities 广告（企业自审场景）。
     pub skills_supply: bool,
@@ -339,7 +339,7 @@ pub struct AuthSection {
 
 /// LLM 能力配置（可选；降级铁则：段缺失=能力关闭，不报错）。
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LlmCfg {
     pub chat: Option<ChatCfg>,
     /// 判别/抽取小模型：缺省 None → 判别 pass 走主
@@ -359,7 +359,7 @@ pub struct LlmCfg {
 /// 见 [`GenCfg::default`]）。当前消费方是会话摘要端点
 /// `GET /api/l0`（运行态装配见 [`session_summary::GenState`]）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GenCfg {
     /// L0 会话摘要端点开关：false = `GET /api/l0` 404（配置性
     /// 关停 = 能力不存在——端点不撒谎，`lingtai generate` 侧降级省段）。
@@ -413,7 +413,7 @@ impl Default for GenCfg {
 /// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——link 之后同轮的
 /// 三元组抽取 pass；**缺省关**：逐记忆 LLM 调用的成本闸门须显式开启）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DreamCfg {
     /// 调度间隔（秒）；钳 ≥1。
     pub schedule_secs: u64,
@@ -536,7 +536,7 @@ pub struct DreamCfg {
 /// 0 = 整级关闭；distinct actors 去重计数防单点围剿；新鲜窗防陈年
 /// 信号翻案。语义详见 `lingtai_dream::feedback`。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DreamFeedbackCfg {
     /// 窗口内 rejected 的 distinct actors 达阈计数（去重后）。
     /// **0 = 整级关闭**（缺省）。
@@ -564,7 +564,7 @@ impl Default for DreamFeedbackCfg {
 /// 零写入零报错）；`top_n = 0` → 关闭链接级（零漂移面与
 /// `audit_sample = 0` 同语义）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LinkCfg {
     /// 每条水位后新记忆取的 knn 候选邻居数（自身命中占一槽后取前 N）。
     /// **缺省 8**；0 = 关闭链接级。
@@ -589,7 +589,7 @@ impl Default for LinkCfg {
 /// active 记忆收费，故成本闸门须显式开启；开启后无 `[llm.chat]` 时
 /// pass 内部自 skip（`skipped_reason = "no chat"`，单次 warn 稳态安静）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EntityGraphCfg {
     /// 实体图谱总开关：true = link 之后同轮跑
     /// [`lingtai_dream::entity_pass`]（水位后新 active 记忆的 LLM 三元组
@@ -634,7 +634,7 @@ impl ServerRole {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerCfg {
     pub bind: String,
     /// Token 鉴权：缺省 `None` = 关闭（内网信任期零迁移
@@ -669,7 +669,7 @@ pub struct ServerCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageCfg {
     /// 存储后端：`"sqlite"`（缺省，单机零配置）|
     /// `"postgres"`（团队部署）。未知取值启动报错，不回退缺省。
@@ -691,7 +691,7 @@ pub struct StorageCfg {
 /// `"relational"` | `"age"`（仅 postgres 存储——同库同事务前提）|
 /// `"neo4j"`（任意存储；连接参数见 [`Neo4jCfg`]）。
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GraphCfg {
     pub graph_backend: Option<String>,
     pub neo4j: Neo4jCfg,
@@ -703,7 +703,7 @@ pub struct GraphCfg {
 /// uri 形态 `neo4j://host:port`（bolt 端口缺省 7687；userinfo 里的
 /// 凭据不被解析——认证走 user/password 两键）。
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Neo4jCfg {
     pub uri: Option<String>,
     pub user: Option<String>,
@@ -712,7 +712,7 @@ pub struct Neo4jCfg {
 
 /// PG 部署参数（`[storage.postgres]`；模板见 config.server.example.toml）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PostgresCfg {
     /// PG 连接 DSN；`backend = "postgres"` 必填——缺失或连不上启动即
     /// 明确报错退出（不静默回退 sqlite）。
@@ -747,7 +747,7 @@ pub struct PostgresCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BackupCfg {
     /// 仅支持 `"snapshot"`。
     pub strategy: String,
@@ -859,7 +859,7 @@ pub struct TypeWeightsCfg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SearchCfg {
     /// 检索曝光记档开关（spec 2026-12-08-exposure-signals）：true =
     /// 用户面检索（REST /api/search 与 MCP memory_search）每次落一条

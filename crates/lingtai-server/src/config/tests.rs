@@ -2435,3 +2435,82 @@ fn decay_type_days_whitelist() {
         cfg.dream.decay_type_days.remove(bad);
     }
 }
+
+/// 配置语义明确铁则：任何一段里的未知键都在解析层被拒并指名键——逐段
+/// 验到（漏掉的结构体会静默吞下拼写错误与已删除的键，如 [search] 的
+/// graph_weight / edge_weight_floor）。
+#[test]
+fn unknown_keys_are_rejected_in_every_section() {
+    let sections = [
+        "",
+        "[server]",
+        "[auth]",
+        "[auth.ldap]",
+        "[auth.oauth]",
+        "[storage]",
+        "[storage.postgres]",
+        "[storage.graph]",
+        "[storage.graph.neo4j]",
+        "[backup]",
+        "[llm]",
+        "[llm.chat]",
+        "[llm.chat_small]",
+        "[llm.embedding]",
+        "[llm.reranker]",
+        "[llm.vision]",
+        "[gen]",
+        "[dream]",
+        "[dream.link]",
+        "[dream.entity_graph]",
+        "[dream.feedback]",
+        "[search]",
+        "[search.type_weights]",
+        "[governance]",
+        "[ingest]",
+        "[webhook]",
+        "[transcripts]",
+        "[mcp]",
+        "[prospective]",
+        "[monitor]",
+        "[events_retention]",
+        "[security]",
+    ];
+    let mut accepted = Vec::new();
+    for section in sections {
+        let src = if section.is_empty() {
+            "bogus_key = 1\n".to_string()
+        } else {
+            format!("{section}\nbogus_key = 1\n")
+        };
+        let err = toml::from_str::<ServeConfig>(&src)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        if !err.contains("unknown field `bogus_key`") {
+            accepted.push(section);
+        }
+    }
+    assert!(accepted.is_empty(), "未拒未知键的段：{accepted:?}");
+    // 已删除的两键：报错指名，用户照报错删除即可
+    let err = toml::from_str::<ServeConfig>("[search]\ngraph_weight = 0.5\n")
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("unknown field `graph_weight`"), "{err}");
+}
+
+/// 仓库里的配置样例必须被严格结构体接受（样例键名与代码对得上）。
+#[test]
+fn repo_config_samples_parse_strictly() {
+    for rel in [
+        "../../config.example.toml",
+        "../../config.server.example.toml",
+        "../../environments/cluster/server-config.toml",
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} readable: {e}", path.display()));
+        toml::from_str::<ServeConfig>(&src)
+            .unwrap_or_else(|e| panic!("{} 解析失败：{e}", path.display()));
+    }
+}

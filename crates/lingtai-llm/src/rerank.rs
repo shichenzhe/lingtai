@@ -33,6 +33,7 @@ pub enum RerankFormat {
 /// 明确报错，不自动探测）。`model` 仅 Cohere 形态消费（请求透传；未配
 /// 则省略字段）——TEI 形态无 model 概念。
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RerankerCfg {
     pub base_url: String,
     #[serde(default)]

@@ -7,6 +7,7 @@
 /// 两 Option 键 `skip_serializing_if`（toml 不支持 None 值，缺键
 /// 序列化省略——deserialize 侧 `default` 兜底，roundtrip 无损）。
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ChatCfg {
     pub base_url: String,
     pub model: String,
@@ -22,6 +23,7 @@ pub struct ChatCfg {
 
 /// embedding 配置（`[llm.embedding]`），形状同 [`ChatCfg`]。
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EmbedCfg {
     pub base_url: String,
     pub model: String,
