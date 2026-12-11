@@ -36,7 +36,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | `/app` 静态工作台（22 页；JS 模块走 REST，无构建链） |
 | MCP | 11 个工具（wire 冻结）+ skills 供给面（SEP-2640） |
-| CLI | 16 个顶层子命令（`memory`/`session` 名词组；`config` 另含 3 个子命令） |
+| CLI | 15 个顶层子命令（`memory`/`session` 名词组；`config` 另含 3 个子命令） |
 | Dream 管道 | 十一 pass（10 个 pass 函数 + encode 内挂的审计钩子） |
 | 图引擎 | 3 实现（Relational / AGE / Neo4j） |
 | 采集 | 11 家已实现 + 2 家注册 stub（已知 agent 名 13 个） |
@@ -236,7 +236,7 @@ lingtai/
 │   │                    #   集群角色分派：role=api 无状态副本
 │   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
 │   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
-│   └── lingtai-cli      # lingtai 二进制（16 顶层子命令 + config 3 子命令）
+│   └── lingtai-cli      # lingtai 二进制（15 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # 测试容器 compose（PG17 三合一 age+pg_search+vector）
@@ -266,9 +266,8 @@ lingtai/
 | 单机 serve | `lingtai serve` | 缺省 SQLite（`data_dir`） | 全功能本机跑 |
 | 团队 serve | `lingtai serve --config server.toml` | `[storage] backend="postgres"` | 三件套：事实表 + pgvector + pg_search BM25；pg_dump 备份 |
 | 本地网关 | `lingtai local` | 纯 REST 客户端 | **8421** 挂 streamable-http MCP（RestBackend 同 stdio 面），Agent 客户端本机 MCP 接入点；不做存储 |
-| 双机同步 | `lingtai watch` | 本地 SQLite ↔ serve | 定时 pull+push 对账同步 |
 
-serve 缺省端口 **8420**；local 网关 **8421**。watch 的 `interval_secs` 客户端配置。
+serve 缺省端口 **8420**；local 网关 **8421**。
 
 ### 2.4 技术选型（为什么）
 
@@ -801,7 +800,7 @@ OAuth **不是第五登录形态**——是叠在既有形态之上的授权层�
 | dream encode/upgrade/profile/audit 产出 | **直接 active**（自动批准政策——四管道零人工生效 + `memories.approved` 事件；merge 等价即并归档早入者） |
 | dream entity pass | 产 **entities/entity_relations/entity_aliases 三表行**（非记忆写入；判同级另落别名行，source=`dream.entity`；实体面不滤记忆状态——关系是抽取面底账事实，archived/conflict 溯源记忆由消费方自行裁量） |
 | on-write audit 钩子（encode 内） | supersede → 新条 active + 旧条归档；new_suspect → conflict 进 /review |
-| REST `POST /api/memories/upsert-by-source` **新 source 分支** | **唯一可直落 active 的写入面**（watch 同步的 mtime 仲裁语义所需）——统一受 require_approval 门禁管理（见下） |
+| REST `POST /api/memories/upsert-by-source` **新 source 分支** | **唯一可直落 active 的写入面**（导入面机器源的 mtime 仲裁语义所需）——统一受 require_approval 门禁管理（见下） |
 | 同端点 update 分支 / `PATCH`（编辑既有） | 保持旧状态（编辑走版本链可回滚，不设门） |
 | MCP `memory_edit` / `memory_deprecate` + REST edit-proposal / deprecate-proposal | 创建独立 **pending 提案行**（全内容快照；`sources` 携指向目标的 `lt:edit:` / `lt:deprecate:` 指针）——提案 open 期间目标行零改动；提案行不可检索（pending 过滤既有覆盖），与一切 pending 写入同一规则 |
 | `POST /{id}/status` / rollback | 人工裁决动作本身 |
@@ -816,9 +815,8 @@ require_approval = ["team:*"]   # scope 前缀列表；缺省空 = 现状直通�
 ```
 
 - 前缀语义与检索尾星一致（`team:*` 命中 `team:eng`）；空串/纯星条目**启动报错**。
-- 命中的**新写入**（功能落点 = upsert-by-source 新 source / watch push）落 **pending** 进人工审核——防投毒：团队 scope 的同步写入不再绕过审核。
+- 命中的**新写入**（功能落点 = upsert-by-source 新 source）落 **pending** 进人工审核——防投毒：团队 scope 的同步写入不再绕过审核。
 - **超管同受门**（治理开关不分身份）；对本就恒 pending 的写入面语义冗余。
-- watch 命中门禁：push 落 pending，pull 只拉 active → 批准前暂不同步（治理预期行为）。
 - 旁路矩阵（13 入口逐一验证）：无旁路、无过度——全库生产代码唯一 `MemoryStatus::Active` 新建点就是被门的 upsert 分支；dream 系统写入不经 REST、不受用户门禁波及，用户也无路径借 dream 绕过。
 
 ## 6. 检索（怎么读）
@@ -1253,7 +1251,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 | 防御方向（业界） | 灵台机制 | 位置 |
 |---|---|---|
-| Human-in-the-loop checkpoints | 写门：REST save / MCP `memory_add` 恒落 **pending**；watch 的 team-scope 同步写入同样不再豁免人审；agent 自编辑走提案门。缺省可见集 = Active-only，pending 行对检索不可见——未经人审的投毒内容无法从读面外溢。 | §5.2, §8.2 |
+| Human-in-the-loop checkpoints | 写门：REST save / MCP `memory_add` 恒落 **pending**；agent 自编辑走提案门。缺省可见集 = Active-only，pending 行对检索不可见——未经人审的投毒内容无法从读面外溢。 | §5.2, §8.2 |
 | 对写入的异常检测 | on-write 对账五裁决——新条与更可信既有记忆矛盾时判 `new_suspect`：落 **conflict** 进 `/app/review`，不进可见集。audit pass 置信门槛自动压住弱置信行不越阈值，否决落款抑制 dream 对人工否决失效的再提案。 | §8.2, §7 |
 | Provenance 验证 | 每条提炼记忆携指针族回指来源（`lt:t:`/`lt:e:`）；events 审计 append-only（谁 / 哪条管线 / 何时——purge 只匿名化不删除）；scope ACL 在读时过滤行，租户身份由服务端从 token 解析、客户端不可声明。 | §8.1, §7, §4.7 |
 | 不受信来源隔离（灵台独有） | 采集面可选 `untrusted` payload 键：行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除 `untrusted = 1` 行，抓取/粘贴的外部上下文永不进提炼层。 | §7.8 |
@@ -1265,7 +1263,7 @@ events 表 append-only：dream 各 pass、审核动作、ACL 变更、门禁拦�
 
 ### 9.1 部署形态
 
-两种 serve 形态加每机网关与同步（模式与端口见 §2.3；完整矩阵含置备、runbook 与图引擎轴见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)）：单机 `lingtai serve` 缺省 SQLite；团队 serve 走 PostgreSQL 三件套（事实表 + pgvector + pg_search BM25）与集群角色——无状态 `role=api` 副本 ×N + 持锁单 `worker`（一库一调度器持有者）；`lingtai local` 每机 MCP 网关；`lingtai watch` 双机对账同步。
+两种 serve 形态加每机网关（模式与端口见 §2.3；完整矩阵含置备、runbook 与图引擎轴见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)）：单机 `lingtai serve` 缺省 SQLite；团队 serve 走 PostgreSQL 三件套（事实表 + pgvector + pg_search BM25）与集群角色——无状态 `role=api` 副本 ×N + 持锁单 `worker`（一库一调度器持有者）；`lingtai local` 每机 MCP 网关。
 
 ![部署形态](images/deployment-topologies.zh-CN.svg)
 
@@ -1324,9 +1322,8 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **pg_search 形态**：
   - TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；
   - paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；
-  - 并发首连迁移/自愈 CREATE INDEX 竞态 fail-closed 可重试（根除留 pg_advisory_lock 候选）——同族还包括全新库上的 `CREATE EXTENSION`：集群首启时三个启动者里有两个会退出一次、报误导性的「扩展不可用」，靠重启策略自愈（2026-12-10 集群冒烟，见 [deployment.zh-CN.md](deployment.zh-CN.md) §7.1）；
+  - 首连引导（全新库上的 `CREATE EXTENSION` + 迁移）自 2026-12-11 起由库级 advisory lock 串行化——集群首启三个容器同时连全新库不再有输家退出，AGE 建图同锁（[deployment.zh-CN.md](deployment.zh-CN.md) §4.3 首连引导锁）；残余的是已到当前版本的库上自愈重建的并发窗口（DBA 手动 DROP 对象后多实例同时重启），fail-closed 可重试；
   - 跨后端 BM25 分数/排序不逐位可比（集合级语义——tantivy title×2 boost / pdb.jieba 子词召回面 / snippet 无高亮三项差异，README「跨后端已知差异」节）。
-- **配置解析不拒未知键**：只有 `[auth]` 与 `[search.type_weights]` 拒收未识别键；其余各段对拼错或已移除的键静默接受——不报错、不打日志、缺省值照常生效（已移除的四个 `search.*` 键亦然——见 [configuration.zh-CN.md](configuration.zh-CN.md)「未知键」）；
 - **记忆边图谱**（memory_edges 表 + 图引擎适配层面）：边 `weight` 缩放贡献当前无消费面（§6.1 不设图排序路——真实语料 A/B 实测为负）；类型化边（`kind` 列）递延；link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill）；检索融合路不做结果注入的边界保持（显式图查询走 `/api/graph` 独立面）。
 - **as-of 读**：confidence 的 decay 软级直写不进版本链（既有裁定——as-of 重建的 confidence = 上次入链变更时的值，审计补偿在 `dream.decay` events）；last_accessed_at 排除出 as-of 语义（不入链——快照值是偶然值，如实返回）；时钟回拨可致链上 `at` 与 version_no 不同序（库内无守卫——as-of 以 `at` 为权威序）；system-time 单轴、非 business-time（Graphiti 语义对齐段见 §3.3）。
 - **实体图谱**：

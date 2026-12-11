@@ -43,7 +43,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[monitor]` | dream output telemetry gate (SPC narrowed form) | **on by default, 600s** |
 | `[search]` / `[search.type_weights]` | retrieval ranking parameters | tuned defaults, no LLM required |
 | `[mcp]` | MCP skills supply face (SEP-2640) | on (`skills_supply = true`) |
-| `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, watch/pull | built-in defaults |
+| `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, offline cache | built-in defaults |
 
 > Recommended ready-to-copy pairings live in `docs/recipes/`: **llm-tiered-config.md** (tiered posture — main model for generation, small model for discrimination/extraction, VLM for docs images) and **finetune-bge-m3.md** (embedding fine-tuning data recipe, GAP-9 follow-on).
 
@@ -73,7 +73,7 @@ bind = "0.0.0.0:8420"
 - Scope: one middleware layer covers `/api/*` + `/mcp` (an HTTP-level 429 transport guard — the MCP wire itself is unchanged).
 - Over quota → `429` + `Retry-After: <seconds to window end>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`; while enabled, the Limit/Remaining pair is attached to every counted response.
 - **0 = off** — no middleware mounted, zero headers, zero behavior drift. Requests carrying no token always pass through (no key to count, no headers).
-- Recommended ≥ 300/min for hooks/watch polling shapes.
+- Recommended ≥ 300/min for hooks polling shapes.
 
 ### 1.2 Anonymous rate limiting (`server.rate_limit_anon_per_min`)
 
@@ -350,8 +350,8 @@ These shape hybrid ranking (and the transcript retrieval channel's own mechanics
 | `search.transcript_render` | `full` | transcript snippet render mode: `full` (default) = the current three-piece render (`<past_conversation index>` frame + natural-date prefix + relative-time annotation — zero drift); `plain` = bare snippet with all three stripped (no frame, no date prefix, no ` [i.e. …]` annotation; the content-first-200-chars truncation upstream is unchanged) — ablation runs use it to isolate the rendering gain; unknown values fail TOML parse. **Ablation reading: full is −0.92pp on QA (negative) — `plain` is the QA-optimal shape (full's retention basis is render zero-drift, not retrieval gain)** |
 | `search.backfill_secs` | 300 | Embedding backfill scheduler interval in seconds (clamped ≥60): periodically drives `Lingtai::backfill_embeddings` to converge missing-vector rows left behind by dims drift or embed-service downtime windows. No-op while no embedder is configured; zero embed calls when no rows are missing; 0 = off |
 | `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys (`episodic`/`semantic`/`procedural`/`feedback`/`user`; unknown type names fail TOML parse), the hybrid ranking segment multiplies each row by its w_type; unset slots = 1 (identity); values must be positive finite floats — ≤0/NaN/inf fail TOML parse (0 is not a legal "off" here; the off state is simply not giving the key) |
-| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **Removed**: the MMR selection stage and the transcript channel's session-level two-stage rerank were repealed after real-corpus ablations came back negative (C1: negative on every λ, monotonically worse on multi-hop; session rerank −0.38pp — zero adoption across 7 mature memory products). A deployment that still sets these keys gets **no error**: `[search]` does not reject unknown keys, so the leftover lines are accepted silently and simply have no effect — delete them. Readings archived: testing.md §3.2/§C1 |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). A deployment that still sets these keys gets **no error**: `[search]` does not reject unknown keys, so the leftover lines are accepted silently and simply have no effect — delete them. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
+| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **Removed**: the MMR selection stage and the transcript channel's session-level two-stage rerank were repealed after real-corpus ablations came back negative (C1: negative on every λ, monotonically worse on multi-hop; session rerank −0.38pp — zero adoption across 7 mature memory products). A deployment that still sets these keys **fails at startup**: `[search]` rejects unknown keys and the error names the key — delete the leftover lines as prompted. Readings archived: testing.md §3.2/§C1 |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). A deployment that still sets these keys **fails at startup**: `[search]` rejects unknown keys and the error names the key — delete the leftover lines as prompted. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
 
 ## 14. MCP face ([mcp])
 
@@ -375,15 +375,13 @@ Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables 
 | Section.key | Default | Description |
 |---|---|---|
 | `client.server_url` | `http://127.0.0.1:8420` | serve root address (REST `/api` and MCP `/mcp` same origin); `LINGTAI_URL` env overrides |
-| `client.gateway_bind` | `127.0.0.1:8421` | The HTTP reverse-proxy listen address for `lingtai local` (the stdio MCP gateway) |
+| `client.gateway_bind` | `127.0.0.1:8421` | Listen address of `lingtai local`'s locally mounted streamable-http MCP face (the stdio gateway's companion face) |
 | `client.auth_token` | empty = not sent | The serve auth token (effective precedence `LINGTAI_TOKEN` env > this key; blank/whitespace = unset) |
-| `client.memory_dir` | empty = not enabled | The auto-memory sync root directory for `lingtai watch` (points at the same directory as Claude Code's autoMemoryDirectory) |
-| `client.watch_scope` | `personal:default` | The scope `lingtai watch` syncs |
 | `client.default_user` | `default` | The user segment of the MCP default landing: when the `lingtai local` gateway's memory_add carries no scope it lands on `personal:<default_user>` — keep aligned with the upstream serve `[dream] default_user` |
-| `client.shared_cache_dir` | empty = default path | The shared-cache root directory for `lingtai pull` (empty = `~/.lingtai/shared-cache`; **when non-empty, watch overlay refresh is enabled**) |
+| `client.shared_cache_dir` | empty = default path | The shared-cache root directory for `lingtai pull` (empty = `~/.lingtai/shared-cache`) |
 | `llm.vision.*` (`base_url/model/api_key/enable_thinking`) | section absent = no image recognition | The **client-side** `[llm.vision]` face — consumed by `lingtai session ingest` (docs agents do local markdown image description before the push; non-docs agents backfill inline session images onto their placeholder lines — same preprocessing as the serve face, see §5). Cache lands at `~/.lingtai/imgcache/`, raw bytes at `~/.lingtai/imgraw/`, keyed by the original image's sha256 (directories not configurable) |
 
-Client-vision editing notes: **`lingtai config set` has no channel for this key — hand-edit the TOML** (set covers only the seven `[client]` keys above; `config init`'s skeleton output stays byte-identical, the section serializes only when present). No env override for this section.
+Client-vision editing notes: **`lingtai config set` has no channel for this key — hand-edit the TOML** (set covers only the five `[client]` keys above; `config init`'s skeleton output stays byte-identical, the section serializes only when present). No env override for this section.
 
 Client HTTP behaviour: requests to lingtai's own face (serve / `lingtai local` gateway / REST — addresses are always loopback or LAN) always connect directly, bypassing the system proxy (a system proxy such as Clash hijacking loopback traffic only adds start-up stalls and link breakage). User-configured external LLM/embedding/reranker endpoints (`[llm.*]`) keep the system proxy (a corporate network may depend on it for outbound access).
 
@@ -428,11 +426,11 @@ Not config-file keys — the output language of the two human faces is a runtime
 | `[monitor]` absent | **defaults apply — the telemetry gate is ON (600s)**; `enabled = false` / `scan_secs = 0` is the explicit off |
 | `[mcp]` absent | skills supply face **on** (default true — the SEP-2640 capabilities are advertised); `skills_supply = false` is the explicit off |
 
-**Deliberately absent keys** (design notes, not oversights): there is **no global token-TTL default** — expiry is per login (`expires_in_secs` / `--ttl-secs`) so long-lived credentials like the watch daemon's stay permanent unless explicitly issued otherwise; vision preprocessing constants (1568/q85) and the imgcache directories are fixed, not configurable.
+**Deliberately absent keys** (design notes, not oversights): there is **no global token-TTL default** — expiry is per login (`expires_in_secs` / `--ttl-secs`) so long-lived credentials like those of a scheduled ingest job stay permanent unless explicitly issued otherwise; vision preprocessing constants (1568/q85) and the imgcache directories are fixed, not configurable.
 
-**Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13); `search.mmr_lambda` / `search.session_weight` (§13). The `[auth]` cases fail fast — a TOML parse error or a startup error, never silent acceptance. The four `search.*` keys do not: `[search]` ignores unknown keys, so a leftover line is accepted silently and has no effect.
+**Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13); `search.mmr_lambda` / `search.session_weight` (§13). The `[auth]` cases fail fast — a TOML parse error or a startup error, never silent acceptance. The four `search.*` keys fail the same way: a leftover line fails the TOML parse and the error names the key.
 
-**Unknown keys**: only `[auth]` and `[search.type_weights]` reject unrecognized keys (`deny_unknown_fields` — a typo there fails the TOML parse). Every other section ignores them: a misspelled or obsolete key parses cleanly, no error and no log line is raised, and the default stays in effect. After editing a config file, check the key names against the tables in this document rather than waiting for a startup error to catch them.
+**Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section accepts a key silently while the default stays in effect. The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
 
 ---
 

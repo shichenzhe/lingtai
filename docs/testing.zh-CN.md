@@ -514,7 +514,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - dream 十 pass 专测 13 文件；
 - MCP wire 三件（direct/rest/smoke_stdio）；
 - `tests/{handoffs,project_team}.rs`；
-- cli real-serve e2e——auth_tests/doctor/embed/pull/watch/local 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；依赖 PG 容器，容器未起 skip-warn 降级。
+- cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；依赖 PG 容器，容器未起 skip-warn 降级。
 
 **已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e、管理面 UI）退出日常验证面——归档脚本已删（解冻裁定），复跑考古靠 git 历史。
 
@@ -534,8 +534,9 @@ scripts/ui-verify.sh --build --keep      # 先重建；保留工作目录（截�
 - **两种交付形态，缺省都跑**：*源码树形态*——二进制从源码树读 `static/`；*发布形态替身*——同一二进制套 `sandbox-exec`，把源码树 `static/` 设为不可读，于是每个页面与资产只能来自构建期内嵌的副本。脚本先证明沙箱屏蔽生效（否则「发布形态」会静默退化成源码树形态）。替身依赖 macOS；其他平台只跑源码树形态。改过 `static/` 后要带 `--build`——替身验证的是内嵌副本，二进制过期会在字节比对上失败并给出提示。
 - **页面套件**（`scripts/ui-verify/suite-pages.cjs`）：登录提示态（zh/en）、退役路由 404、全部静态资产与壳页同源码树字节一致、侧栏入口与角色裁剪、记忆图谱页（跳数成环、标签截断、按跳数强调、边悬停浮层、换种子、旧响应竞态、空态与 404 态）、导出页（附件、403 横幅、页内校验）、既有页面渲染回归、bootstrap 超管的个人设置页（无档案形态：停在原页、说明替代表单、令牌空表、英文——不设 4xx 白名单）、鉴权关闭形态（服务重启为不写 `auth_token`：侧栏摘掉「个人设置」入口，直开 `/app/profile` 停在原页显示说明——`/api/me/profile` 按契约仍答 401，仅在这一段放行）。
 - **OAuth 套件**（`scripts/ui-verify/suite-oauth.cjs`）：授权流端到端——`/oauth/authorize` 的 303、同意页展示信息端点的拒绝面、带注入载荷的 client 名只以文本渲染、同意 → 回调 `code` → 换令牌、拒绝 → `access_denied`、普通用户无超管警示、失效或缺失参数（出错不出表单）、英文、无 JS 提示、bootstrap 两条配方（同样不设 4xx 白名单：有效凭据的 `/api/me/profile` 必须答 200）。
-- **管理控制台套件**（`scripts/ui-verify/suite-console.cjs`，`--suite console`）——对真 `serve` 验管理控制台：每个表单弹框走标准壳（表单 520 px / 确认框 416 px、标题左上无图标、关闭按钮右上、底栏「关闭 / 保存」、行内校验一次标出**全部**未过字段、点过确定后重开按 Esc 不得误确认），各处范围标签友好显示（`personal:default` → 用户姓名、`team:x` → 团队名称），会话底账的所有者列与交接单的收发人显示姓名而非用户名（用户名进悬停提示；姓名只取本人档案、超管的在册用户清单与调用者本来可见的范围名，不新增暴露），清单里他人的底账行不是链接（原文仅所有者本人可读——标「仅本人可读」而不是点进去 404），记忆详情页的溯源指针链接能打开会话详情（指针径自带 owner），记忆写入面（无置信度输入；落库置信度由系统判定），团队与项目（`team:` / `project:` 前缀定死、名称必填且唯一，重名行内报错 + 服务端 409 `field`、成员批量添加 / 移除、编辑信息时代码不可改、项目一对一归属与未归属入口、删除守卫点名阻塞项），事件订阅（事件类型为 `/api/events/kinds` 上的可搜索多选），审计浏览（类型中文标题、分类 + 类型两级筛选、条件不中英混排），导出的范围勾选，模型接入设置页（`/app/settings`：密钥脱敏、留空即沿用、对不可达端点的测试连接、清除覆盖回配置文件），以及交接单新建弹框。
+- **管理控制台套件**（`scripts/ui-verify/suite-console.cjs`，`--suite console`）——对真 `serve` 验管理控制台：每个表单弹框走标准壳（表单 520 px / 确认框 416 px、标题左上无图标、关闭按钮右上、底栏「关闭 / 保存」、行内校验一次标出**全部**未过字段、点过确定后重开按 Esc 不得误确认），各处范围标签友好显示（`personal:default` → 用户姓名、`team:x` → 团队名称），会话底账的所有者列与交接单的收发人显示姓名而非用户名（用户名进悬停提示；姓名只取本人档案、超管的在册用户清单与调用者本来可见的范围名，不新增暴露），会话底账的清单行一律可点：超管点他人的行能读到原文，读门三态（超管读他人行 200、本人读本人行 200、第三方读他人行 404），记忆详情页的溯源指针链接带范围所有者并能打开会话详情（本人范围与他人的个人范围各一条），记忆写入面（无置信度输入；落库置信度由系统判定），团队与项目（`team:` / `project:` 前缀定死、名称必填且唯一，重名行内报错 + 服务端 409 `field`、成员批量添加 / 移除、编辑信息时代码不可改、项目一对一归属与未归属入口、删除守卫点名阻塞项），事件订阅（事件类型为 `/api/events/kinds` 上的可搜索多选），审计浏览（类型中文标题、分类 + 类型两级筛选、条件不中英混排），导出的范围勾选，模型接入设置页（`/app/settings`：密钥脱敏、留空即沿用、对不可达端点的测试连接、清除覆盖回配置文件），以及交接单新建弹框。
 - **证据欠账——置信度判定提示词**：写入面判定器（`[governance] judge_confidence`）目前只有接线测试覆盖（判定器在场 / 缺席 / 失败 → 缺省分与不自动批准）。**提示词与给分语义未经真模型验证**——依赖自动批准之前，须在目标模型上跑多采样矩阵并回填于此（CLAUDE.md 的行为门）。
+- **开跑前先做脚本语法门**（`scripts/ui-verify/syntax-check.cjs`）：`static/js` 与套件脚本逐个 `node --check`，有语法错误直接退出码 2 并点名文件与出错行，不进构建。带 `import` 的 `.js` 是复制成 `.mjs` 再查的——`node --check` 对这类文件不报错（恒回 0），直接查等于没查。
 - **何时跑**：动过 `static/` 下任何文件、`ui.rs` / `auth.rs` 的 `/app`、`/static`、`/login` 路由，或 OAuth 授权流之后。退出码：0 全过 / 1 有失败项 / 2 脚本自身异常 / 3 前置缺失。
 - **前置**——机器级而非仓库依赖（工作台保持零构建链，不引入 `package.json`）：Node ≥ 18、`sqlite3`（页面套件直插图谱边）、`playwright-core` 与 Chromium——`npm i -g playwright-core && node "$(npm root -g)/playwright-core/cli.js" install chromium`；装在别处时用 `PLAYWRIGHT_NODE_PATH` 指向其所在目录，或用 `LINGTAI_UI_CHROMIUM` 指定浏览器可执行文件。端口动态分配；每次用全新的临时数据目录（成功即删，失败保留并打印路径）。
 
@@ -568,10 +569,10 @@ colima dev profile 上：
 - **全量红但失败用例单跑绿 → 环境态假红，按序查两个根因**：① **并行线 schema 撞库**（最常见）——共享测试库被并行开发线的更新 schema 升级，报错形态为 connect 即拒 + 「库由更新版本的 LingTai 创建（schema_migrations 最大版本=N），当前程序仅支持 schema v<N」；对策 = **建专用副本库 + DSN env 覆盖跑**（AGE 副本须 `CREATE EXTENSION age` + `create_graph`），勿降级共享库——并行线在用。② 守卫锁滞留窗（40+ 分钟）——清 `lingtai%` 库 idle 后端（`pg_terminate_backend`）后等窗或重跑。
 - 本机 8420 已有 serve 在跑时，doctor / auth 类 serve e2e 用例假红（401 形态）——跑全量前先停本机 serve。
 - 中断重跑前先清 `lingtai%` 库的 idle 客户端后端（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。
+- 首连引导锁的三条真库用例（lingtai-store `dual_tests/pg_connect.rs`、lingtai-graph 的 AGE 并发建图）各建**独立临时库**（`lingtai_test_boot_*` / `lingtai_test_ageboot_*`，带进程号，跑完 `DROP DATABASE … WITH (FORCE)`），不碰共享测试库；并发用例清一色走不持守卫锁的连接形态（守卫键是实例级的，取锁会与并行用例互斥）。引导锁等锁窗口在用例里显式传参，不要用 `LINGTAI_TEST_BOOT_LOCK_WAIT_MS` 全局改——它会连带缩小并行用例的窗口。
 - PG 单写者守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
 - plain `cargo test --workspace` 不执行 example 单测（只编译）——全量标准必须 `--all-targets`。
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
-- lingtai-cli watch daemon deadline 两例为负载敏感用例（高压下偶发超时）。
 - serve 多用户夹具全部走 DB 建号（生产同链路）。
 - 宿主 load>4 时全量「挂死」实为慢用例（tantivy 串行写）IO 饥饿，非代码回归——先 `uptime` 看负载、低峰窗错峰重跑（实证）；test-all 启动时 load1>4 会打 WARN。启动时还会自检 `lingtai%` 库的残留外部连接（按数 WARN——在跑的另一轮全量会互 truncate，被杀进程的残留会卡死单写者守卫），psql 缺席时自动走容器。
 - pre-commit hook（`.githooks/pre-commit`）对暂存 .rs 过 rustfmt——落码即归一，终审 fmt 门禁零回合；每台机器激活一次：`git config core.hooksPath .githooks`（逃生口 `--no-verify`；暂存/工作树不一致的文件跳过并告警，不会卷入提交）。
