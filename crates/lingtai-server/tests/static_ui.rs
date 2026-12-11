@@ -1870,3 +1870,24 @@ fn ui_verify_all_runs_every_suite_on_disk() {
         );
     }
 }
+
+/// 浏览器级验证开跑前先过脚本语法门，且排在 `--build` 之前：坏脚本到了
+/// 浏览器里是整页空白，等构建完、套件跑到一半才暴露（全量门不执行任何
+/// JS，拦不住）。
+#[test]
+fn ui_verify_checks_script_syntax_before_build() {
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    let gate = run
+        .find("checkScriptSyntax([path.join(staticDir, \"js\"), __dirname])")
+        .expect("run.cjs 须对 static/js 与套件脚本调用语法门");
+    let build = run
+        .find("if (opt.build)")
+        .expect("run.cjs 须有 --build 分支");
+    assert!(gate < build, "语法门须排在 --build 之前");
+    let syntax = std::fs::read_to_string("../../scripts/ui-verify/syntax-check.cjs")
+        .expect("syntax-check.cjs readable");
+    assert!(
+        syntax.contains("+ \".mjs\""),
+        "带 import 的 .js 须复制成 .mjs 再查——裸 node --check 对它恒回 0"
+    );
+}

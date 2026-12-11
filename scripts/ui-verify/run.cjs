@@ -11,6 +11,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync, execFileSync } = require("node:child_process");
+const { checkScriptSyntax } = require("./syntax-check.cjs");
 
 const EXIT_OK = 0;
 const EXIT_FAIL = 1;
@@ -335,6 +336,10 @@ async function main() {
         "装在别处时用环境变量 PLAYWRIGHT_NODE_PATH 指向它所在的 node_modules。",
     );
   }
+
+  // 语法门排在构建之前：坏脚本没必要等 cargo build 跑完再发现
+  const broken = checkScriptSyntax([path.join(staticDir, "js"), __dirname]);
+  if (broken.length) usageExit(`脚本有语法错误（改完再跑）：\n  ${broken.join("\n  ")}`);
 
   const bin = path.resolve(opt.bin || path.join(root, "target", "debug", "lingtai"));
   if (opt.build) {
