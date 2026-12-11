@@ -11,6 +11,12 @@
 # ParadeDB 官方镜像内置 pg_search + pgvector（BM25 主路径 + 向量零额外引导）；
 # 需要 AGE 图引擎时自建镜像（参考 environments/pg17-all/ 测试容器，不可
 # 直接复用为生产）或改用独立 Neo4j（sqlite + Neo4j 组合同样合法）。
+#
+# db 镜像与数据卷：`paradedb/paradedb:latest` 是浮动 tag——PG18+ 的镜像把
+# 数据放在 /var/lib/postgresql/<大版本>/docker，入口脚本拒收挂在
+# /var/lib/postgresql/data 的卷（旧写法会让 db 起不来）。卷因此挂在
+# /var/lib/postgresql。2026-12-10 实测 latest（PostgreSQL 19 + pg_search
+# 0.28）可跑 lingtai；生产部署建议把 tag 钉到具体版本。
 services:
   db:
     image: paradedb/paradedb:latest
@@ -20,7 +26,7 @@ services:
       POSTGRES_PASSWORD: ${LINGTAI_PG_PASSWORD:?LINGTAI_PG_PASSWORD required in .env}
       POSTGRES_DB: lingtai
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lingtai -d lingtai"]
       interval: 5s

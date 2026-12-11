@@ -245,10 +245,10 @@ pub(crate) fn write_tree_atomic(
     let tmp = parent.join(format!(".lingtai-pull-tmp-{tag}-{unique}"));
     let old = parent.join(format!(".lingtai-pull-old-{tag}-{unique}"));
     let cleanup = |d: &std::path::Path| {
-        if d.exists() {
-            if let Err(e) = std::fs::remove_dir_all(d) {
-                tracing::warn!(path = %d.display(), error = %e, "pull: 清理目录失败，残留待人工清理");
-            }
+        if d.exists()
+            && let Err(e) = std::fs::remove_dir_all(d)
+        {
+            tracing::warn!(path = %d.display(), error = %e, "pull: 清理目录失败，残留待人工清理");
         }
     };
     // 1) 全量写 tmp（任何失败 → 清 tmp 返回 Err，root 未动）。
@@ -281,12 +281,9 @@ pub(crate) fn write_tree_atomic(
     }
     // 2) 换入：root → old，tmp → root；第二步失败回滚 old → root
     let had_old = root.exists();
-    if had_old {
-        if let Err(e) = std::fs::rename(root, &old) {
-            cleanup(&tmp);
-            return Err(e)
-                .with_context(|| format!("rename {} → {}", root.display(), old.display()));
-        }
+    if had_old && let Err(e) = std::fs::rename(root, &old) {
+        cleanup(&tmp);
+        return Err(e).with_context(|| format!("rename {} → {}", root.display(), old.display()));
     }
     if let Err(e) = std::fs::rename(&tmp, root) {
         if had_old {

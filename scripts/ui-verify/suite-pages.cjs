@@ -68,8 +68,8 @@ module.exports = async (ctx) => {
       page.url(),
     );
     check(
-      "登录提示态（zh）：含 Token 鉴权指引 / ?token= / 两种请求头",
-      /Token 鉴权/.test(zh) &&
+      "登录提示态（zh）：含令牌鉴权指引 / ?token= / 两种请求头",
+      /令牌鉴权/.test(zh) &&
         zh.includes("?token=<token>") &&
         zh.includes("Authorization: Bearer <token>") &&
         zh.includes("X-Lingtai-Token: <token>"),
@@ -184,7 +184,7 @@ module.exports = async (ctx) => {
     const prompt = await page.textContent("#page-body");
     check(
       "图谱页无 seed：引导文案 + 实体页链接",
-      /指定种子记忆 id/.test(prompt) && !!(await page.$('a[href="/app/entities"]')),
+      /指定一条种子记忆/.test(prompt) && !!(await page.$('a[href="/app/entities"]')),
     );
 
     await page.goto(base + `/app/graph?seed=${S}&hops=2`);
@@ -261,7 +261,7 @@ module.exports = async (ctx) => {
     await sleep(200);
     const tipVisible = await page.isVisible(".gph-tip");
     const tipText = tipVisible ? await page.textContent(".gph-tip") : "";
-    check("悬停边 → reason 浮层", tipVisible && /weight/.test(tipText), tipText.slice(0, 50));
+    check("悬停边 → reason 浮层", tipVisible && /权重/.test(tipText), tipText.slice(0, 50));
     check("浮层内无注入元素", !(await page.$(".gph-tip i")));
     await page.screenshot({ path: path.join(shots, "graph-light.png"), fullPage: true });
     // 点击节点 = 换种子

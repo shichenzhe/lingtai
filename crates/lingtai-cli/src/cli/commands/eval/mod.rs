@@ -128,10 +128,10 @@ pub fn execute(args: EvalArgs) -> Result<()> {
     }
     // --qa-context-sweep 防御门：空列表 / 含 0 值早失败（k=0 = 空上下文
     // 生成臂无意义；clap value_delimiter 对空串产空表）
-    if let Some(vals) = qa_context_sweep.as_ref() {
-        if vals.is_empty() || vals.contains(&0) {
-            bail!("--qa-context-sweep 需非空且全为正整数（如 --qa-context-sweep 1,3,5,10）");
-        }
+    if let Some(vals) = qa_context_sweep.as_ref()
+        && (vals.is_empty() || vals.contains(&0))
+    {
+        bail!("--qa-context-sweep 需非空且全为正整数（如 --qa-context-sweep 1,3,5,10）");
     }
     // --bisect 防御门：空表早失败；pipeline 臂拒（段播种无 as-of 语义）
     if let Some(pts) = bisect.as_ref() {
@@ -410,25 +410,24 @@ async fn eval_body_sow(
     // pipeline 臂的污染面是 transcripts（段直写不打 memory 行）
     // ——memory 面读数恒 0 会让守卫静默空转，段计数一并门。
     if pg_dsn.is_some() {
-        if let Some(n) = memory_count(backend).await {
-            if n > 0 {
-                bail!(
-                    "PG 评测库非空（{n} 条记忆）——评测需空库起步：多臂对比每臂独立\
+        if let Some(n) = memory_count(backend).await
+            && n > 0
+        {
+            bail!(
+                "PG 评测库非空（{n} 条记忆）——评测需空库起步：多臂对比每臂独立\
                      database（DROP/CREATE 或换新库名），共享库会叠加语料且 recency\
                      回写互污（同 sqlite 的 cp -r 铁律）"
-                );
-            }
+            );
         }
-        if sow == SowMode::Pipeline {
-            if let Some(n) = transcript_count(backend).await {
-                if n > 0 {
-                    bail!(
-                        "PG 评测库非空（{n} 条 transcripts 段）——--sow pipeline 需空库\
+        if sow == SowMode::Pipeline
+            && let Some(n) = transcript_count(backend).await
+            && n > 0
+        {
+            bail!(
+                "PG 评测库非空（{n} 条 transcripts 段）——--sow pipeline 需空库\
                          起步：换新 database 重跑（段 upsert 键域按数据集会话键变化，\
                          换数据集重播会残留旧段污染检索面）"
-                    );
-                }
-            }
+            );
         }
     }
     // 播种分派（--sow）：pipeline = 管线化播种（切段 → POST
@@ -477,14 +476,14 @@ async fn eval_body_sow(
                     // 库实况校验：map 在而库不在/变小 = 删库留
                     // map 或库损坏——复用会拿空库打全零报告，拒（stats 不可读时
                     // 跳过，与空库守卫同款尽力而为）
-                    if let Some(n) = memory_count(backend).await {
-                        if n as usize != map.memories {
-                            bail!(
-                                "库实况与 seed-map 不符：目录含 {n} 条记忆，seed-map 记录 {} 条\
+                    if let Some(n) = memory_count(backend).await
+                        && n as usize != map.memories
+                    {
+                        bail!(
+                            "库实况与 seed-map 不符：目录含 {n} 条记忆，seed-map 记录 {} 条\
                          ——库文件缺失/损坏？请删目录重建",
-                                map.memories
-                            );
-                        }
+                            map.memories
+                        );
                     }
                     eprintln!(
                         "reusing prebuilt store at {} ({} memories)",
@@ -505,15 +504,14 @@ async fn eval_body_sow(
                     // 首跑崩溃残留（seed-map 末写）或 map 格式不符——重播会叠加语料，
                     // 拒并给重建指引。仅 --data-dir 路径（缺省临时库恒新，零漂移）；
                     // stats 不可读时放行（守卫尽力而为，真 serve 恒有 /api/stats）。
-                    if data_dir.is_some() {
-                        if let Some(n) = memory_count(backend).await {
-                            if n > 0 {
-                                bail!(
-                                    "目录已含 {n} 条记忆——首跑崩溃残留？（seed-map 未写或格式不符）\
+                    if data_dir.is_some()
+                        && let Some(n) = memory_count(backend).await
+                        && n > 0
+                    {
+                        bail!(
+                            "目录已含 {n} 条记忆——首跑崩溃残留？（seed-map 未写或格式不符）\
                              请删目录重建或换空目录"
-                                );
-                            }
-                        }
+                        );
                     }
                     let ids = seed_store(backend, dataset).await?;
 
@@ -796,14 +794,15 @@ async fn eval_body_sow(
                         // by_subset 分桶（随 qa 恒出）；无 subset 查询
                         //（外部数据集缺省 = SUBSET_DEFAULT 哨兵）不进桶——总分母
                         // 照常含（分层是切面，不是替代读数）
-                        if let Some(buckets) = qa_by_subset.as_mut() {
-                            if is_base && c.subset != SUBSET_DEFAULT {
-                                let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
-                                e.0 += s;
-                                e.1 += 1;
-                            }
+                        if let Some(buckets) = qa_by_subset.as_mut()
+                            && is_base
+                            && c.subset != SUBSET_DEFAULT
+                        {
+                            let e = buckets.entry(c.subset.clone()).or_insert((0.0, 0usize));
+                            e.0 += s;
+                            e.1 += 1;
                         }
-                        if is_base && qa_n % QA_PROGRESS_EVERY == 0 {
+                        if is_base && qa_n.is_multiple_of(QA_PROGRESS_EVERY) {
                             eprintln!("{}", qa_progress_line(qa_n, dataset.cases.len()));
                         }
                     } else {

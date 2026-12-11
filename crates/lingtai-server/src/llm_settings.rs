@@ -1,0 +1,1119 @@
+//! 模型接入设置（系统设置面）：`[llm.*]` 五个槽位（chat / chat_small /
+//! embedding / reranker / vision）的库内覆盖——管理员在界面填写，存
+//! `dream_state` kv（`settings:llm`），启动时叠加到文件配置之上（文件
+//! 是基线，库内设置整槽覆盖；清空即回基线）。
+//!
+//! - 生效时机：**重启后生效**（各消费点在启动期按配置建客户端）。写
+//!   接口回 `restart_required`，读接口据「启动时套用的指纹 vs 当前库内
+//!   指纹」给出同一标志。
+//! - 机密：整份文档 AES-256-GCM 加密落库；主密钥 `[security] secrets_key`
+//!   → 缺省 `<data_dir>/secrets.key`（首次保存时自动生成，0600）。读
+//!   接口只回「已设置」布尔与尾 4 位。
+//! - 向量维度：embedding 的 `dims` 锁定为开库维度（库内向量表维度在
+//!   首次开库时定死；换维度需重建索引，不走本设置面）。
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use lingtai_llm::{ChatCfg, EmbedCfg, RerankerCfg};
+use lingtai_store::backend::StoreBackend;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
+
+use crate::AppState;
+use crate::config::{LlmCfg, ServeConfig};
+
+pub(crate) const SETTINGS_EVENT_UPDATED: &str = "settings.updated";
+
+/// kv 键（`dream_state` 通用 kv，零契约扩形）。
+pub const KV_KEY: &str = "settings:llm";
+
+/// 探测调用的超时（秒）——管理面交互容忍度。
+const PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// 五个槽位名（wire 键 = `[llm.*]` 段名；顺序即响应里的顺序）。
+pub const SLOTS: [&str; 5] = ["chat", "chat_small", "embedding", "reranker", "vision"];
+
+// ---- 库内文档 ----
+
+/// 库内设置文档：每槽「整份生效配置」；None = 未覆盖（文件基线生效）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedLlm {
+    #[serde(default)]
+    pub chat: Option<ChatCfg>,
+    #[serde(default)]
+    pub chat_small: Option<ChatCfg>,
+    #[serde(default)]
+    pub embedding: Option<EmbedCfg>,
+    #[serde(default)]
+    pub reranker: Option<RerankerCfg>,
+    #[serde(default)]
+    pub vision: Option<ChatCfg>,
+}
+
+impl SavedLlm {
+    /// 叠加到文件配置之上（启动单点）：在库的槽整槽覆盖；embedding 的
+    /// `dims` 恒取 `store_dims`（开库维度）——声明值与之不符时以库为准，
+    /// 避免设置面把嵌入模型配到与向量表相悖的维度。
+    pub fn apply_to(&self, llm: &mut LlmCfg, store_dims: usize) {
+        if let Some(c) = &self.chat {
+            llm.chat = Some(c.clone());
+        }
+        if let Some(c) = &self.chat_small {
+            llm.chat_small = Some(c.clone());
+        }
+        if let Some(e) = &self.embedding {
+            let mut e = e.clone();
+            e.dims = Some(store_dims);
+            llm.embedding = Some(e);
+        }
+        if let Some(r) = &self.reranker {
+            llm.reranker = Some(r.clone());
+        }
+        if let Some(c) = &self.vision {
+            llm.vision = Some(c.clone());
+        }
+    }
+
+    /// 指纹（sha256 of 规范 JSON）：判定「库内文档 vs 启动时套用的
+    /// 文档」是否一致的单源。
+    fn fingerprint(&self) -> String {
+        lingtai_identity::sha256_hex(&serde_json::to_string(self).unwrap_or_default())
+    }
+
+    fn chat_slot(&self, slot: &str) -> Option<&ChatCfg> {
+        match slot {
+            "chat" => self.chat.as_ref(),
+            "chat_small" => self.chat_small.as_ref(),
+            "vision" => self.vision.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+// ---- 加密 ----
+
+/// HKDF 输出长度标记（AES-256 密钥 = 32 字节）。
+struct KeyLen32;
+
+impl ring::hkdf::KeyType for KeyLen32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+/// AES-256-GCM 密封盒：主密钥经 HKDF 派生出加密密钥（域分离，同一主
+/// 密钥日后可服务其它机密面而不复用密钥流）。
+pub struct SecretBox {
+    key: ring::aead::LessSafeKey,
+}
+
+impl std::fmt::Debug for SecretBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretBox(..)")
+    }
+}
+
+impl SecretBox {
+    /// 由 32 字节主密钥构造。
+    pub fn new(master: &[u8; 32]) -> Result<Self, ring::error::Unspecified> {
+        let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"lingtai.settings.llm.v1");
+        let prk = salt.extract(master);
+        let okm = prk.expand(&[b"aead-key"], KeyLen32)?;
+        let mut derived = [0u8; 32];
+        okm.fill(&mut derived)?;
+        let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &derived)?;
+        Ok(Self {
+            key: ring::aead::LessSafeKey::new(unbound),
+        })
+    }
+
+    /// 密封：输出 base64(nonce ‖ ciphertext ‖ tag)；AAD 绑定 kv 键名
+    /// （密文挪到别的键下即解不开）。
+    pub fn seal(&self, plaintext: &[u8]) -> Result<String, ring::error::Unspecified> {
+        use base64::Engine as _;
+        use ring::rand::SecureRandom;
+        let rng = ring::rand::SystemRandom::new();
+        let mut nonce = [0u8; ring::aead::NONCE_LEN];
+        rng.fill(&mut nonce)?;
+        let mut sealed = plaintext.to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(KV_KEY.as_bytes()),
+                &mut sealed,
+            )
+            .map_err(|_| ring::error::Unspecified)?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&sealed);
+        Ok(base64::engine::general_purpose::STANDARD.encode(out))
+    }
+
+    /// 开封（[`Self::seal`] 的逆）；密钥不符 / 密文损坏 → Err。
+    pub fn open(&self, sealed: &str) -> Result<Vec<u8>, ring::error::Unspecified> {
+        use base64::Engine as _;
+        let in_out = base64::engine::general_purpose::STANDARD
+            .decode(sealed)
+            .map_err(|_| ring::error::Unspecified)?;
+        if in_out.len() <= ring::aead::NONCE_LEN {
+            return Err(ring::error::Unspecified);
+        }
+        let (nonce, body) = in_out.split_at(ring::aead::NONCE_LEN);
+        let mut body = body.to_vec();
+        self.key
+            .open_in_place(
+                ring::aead::Nonce::assume_unique_for_key(nonce.try_into().expect("12 字节 nonce")),
+                ring::aead::Aad::from(KV_KEY.as_bytes()),
+                &mut body,
+            )
+            .map(|plain| plain.to_vec())
+    }
+}
+
+/// 主密钥来源（读接口回显给设置页：自动生成的密钥文件须随库备份）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    /// `[security] secrets_key`。
+    Config,
+    /// `<data_dir>/secrets.key`（自动生成）。
+    File,
+    /// 密钥不可用（目录不可写 / 配置非法）——机密无法加解密。
+    Unavailable,
+}
+
+// ---- 进程级运行态 ----
+
+#[derive(Debug, Clone, Default)]
+struct Runtime {
+    secrets: Option<Arc<SecretBox>>,
+    key_source: Option<KeySource>,
+    key_path: Option<PathBuf>,
+    /// 启动时套用的库内文档指纹（空串 = 启动时库内文档不可读）。
+    applied: String,
+}
+
+static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
+
+fn runtime() -> &'static Mutex<Runtime> {
+    RUNTIME.get_or_init(|| Mutex::new(Runtime::default()))
+}
+
+fn snapshot() -> Runtime {
+    runtime().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn update<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
+    f(&mut runtime().lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// 启动装配（`prepare()` 在开库之后、任何 LLM 消费点建客户端之前
+/// 调用）：①解析主密钥（配置 → 密钥文件自动生成 → 不可用）；②读库内
+/// 设置叠加到 `cfg.llm`；③记下套用指纹。任一步失败都不阻断启动
+/// （降级铁则）：密钥不可用 = 设置面只读；文档不可解密 = 沿用文件配置。
+pub(crate) async fn init_and_apply(cfg: &mut ServeConfig, lt: &lingtai_memory::Lingtai) {
+    let store_dims = crate::storage::embedding_dims(cfg);
+    let (secrets, key_source, key_path) = resolve_secret_box(cfg);
+    let (doc, applied) = match load(&*lt.store, secrets.as_deref()).await {
+        Ok(doc) => {
+            let fp = doc.fingerprint();
+            (doc, fp)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "库内模型接入设置不可读：沿用配置文件的 [llm.*]（在系统设置重新保存可恢复）");
+            (SavedLlm::default(), String::new())
+        }
+    };
+    if doc != SavedLlm::default() {
+        tracing::info!(
+            slots = ?SLOTS.iter().filter(|s| slot_is_set(&doc, s)).collect::<Vec<_>>(),
+            "llm settings loaded from store (overrides [llm.*]; takes effect at startup)"
+        );
+    }
+    doc.apply_to(&mut cfg.llm, store_dims);
+    update(|r| {
+        r.secrets = secrets;
+        r.key_source = Some(key_source);
+        r.key_path = key_path;
+        r.applied = applied;
+    });
+}
+
+/// 测试 / 内嵌装配用：进程级一次性密钥（不落文件），套用指纹取空文档
+/// （=「启动时无库内设置」）。重复调用 no-op。
+pub fn init_with_ephemeral_key() {
+    if snapshot().key_source.is_some() {
+        return;
+    }
+    let mut master = [0u8; 32];
+    use ring::rand::SecureRandom;
+    ring::rand::SystemRandom::new()
+        .fill(&mut master)
+        .expect("system rng");
+    let secrets = Arc::new(SecretBox::new(&master).expect("valid key"));
+    update(|r| {
+        r.secrets = Some(secrets);
+        r.key_source = Some(KeySource::Unavailable);
+        r.applied = SavedLlm::default().fingerprint();
+    });
+}
+
+fn slot_is_set(doc: &SavedLlm, slot: &str) -> bool {
+    match slot {
+        "chat" => doc.chat.is_some(),
+        "chat_small" => doc.chat_small.is_some(),
+        "embedding" => doc.embedding.is_some(),
+        "reranker" => doc.reranker.is_some(),
+        "vision" => doc.vision.is_some(),
+        _ => false,
+    }
+}
+
+/// 主密钥解析：`[security] secrets_key`（64 位 hex 或 base64 的 32 字节）
+/// → `<data_dir>/secrets.key`（缺则自动生成）→ 不可用。
+fn resolve_secret_box(cfg: &ServeConfig) -> (Option<Arc<SecretBox>>, KeySource, Option<PathBuf>) {
+    if let Some(raw) = cfg
+        .security
+        .secrets_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+    {
+        return match parse_master_key(raw.trim()) {
+            Ok(master) => (
+                SecretBox::new(&master).ok().map(Arc::new),
+                KeySource::Config,
+                None,
+            ),
+            Err(e) => {
+                tracing::error!(error = %e, "[security] secrets_key 非法：须为 64 位 hex 或 base64 的 32 字节");
+                (None, KeySource::Unavailable, None)
+            }
+        };
+    }
+    let path = Path::new(&cfg.storage.data_dir).join("secrets.key");
+    match load_or_create_key_file(&path) {
+        Ok(master) => (
+            SecretBox::new(&master).ok().map(Arc::new),
+            KeySource::File,
+            Some(path),
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, path = %path.display(), "主密钥文件不可用：系统设置将无法保存模型接入配置（可配置 [security] secrets_key）");
+            (None, KeySource::Unavailable, Some(path))
+        }
+    }
+}
+
+/// 主密钥文件：存在则读；不存在则生成（0600，`create_new` 防并发覆盖）。
+fn load_or_create_key_file(path: &Path) -> anyhow::Result<[u8; 32]> {
+    use base64::Engine as _;
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        return parse_master_key(raw.trim())
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()));
+    }
+    let mut master = [0u8; 32];
+    use ring::rand::SecureRandom;
+    ring::rand::SystemRandom::new()
+        .fill(&mut master)
+        .map_err(|_| anyhow::anyhow!("system rng unavailable"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(master);
+    match opts.open(path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(encoded.as_bytes())?;
+        }
+        // 并发首启对手已建：读回即同一把
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return parse_master_key(std::fs::read_to_string(path)?.trim());
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(master)
+}
+
+fn parse_master_key(raw: &str) -> anyhow::Result<[u8; 32]> {
+    use base64::Engine as _;
+    let bytes = if raw.len() == 64 && raw.is_ascii() {
+        let mut out = [0u8; 32];
+        for (i, pair) in raw.as_bytes().chunks(2).enumerate() {
+            let hi = (pair[0] as char).to_digit(16);
+            let lo = (pair[1] as char).to_digit(16);
+            out[i] = ((hi.ok_or_else(|| anyhow::anyhow!("非 hex"))? << 4)
+                | lo.ok_or_else(|| anyhow::anyhow!("非 hex"))?) as u8;
+        }
+        out
+    } else {
+        let v = base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .map_err(|e| anyhow::anyhow!("非 base64：{e}"))?;
+        <[u8; 32]>::try_from(v.as_slice()).map_err(|_| anyhow::anyhow!("须为 32 字节"))?
+    };
+    Ok(bytes)
+}
+
+// ---- kv 读写 ----
+
+/// 读库内文档；无行 = 空文档。密钥不可用而库内有密文 → Err。
+pub(crate) async fn load(
+    store: &dyn StoreBackend,
+    secrets: Option<&SecretBox>,
+) -> anyhow::Result<SavedLlm> {
+    let Some(raw) = store.get_dream_state(KV_KEY).await? else {
+        return Ok(SavedLlm::default());
+    };
+    let Some(box_) = secrets else {
+        anyhow::bail!("secrets key unavailable");
+    };
+    let plain = box_
+        .open(&raw)
+        .map_err(|_| anyhow::anyhow!("settings:llm 解密失败（主密钥变更？）"))?;
+    Ok(serde_json::from_slice(&plain)?)
+}
+
+async fn save(store: &dyn StoreBackend, secrets: &SecretBox, doc: &SavedLlm) -> anyhow::Result<()> {
+    let sealed = secrets
+        .seal(serde_json::to_string(doc)?.as_bytes())
+        .map_err(|_| anyhow::anyhow!("settings:llm 加密失败"))?;
+    store.set_dream_state(KV_KEY, &sealed).await
+}
+
+// ---- 脱敏视图 ----
+
+/// 槽位脱敏：`api_key` 换成 `api_key_set` 布尔与 `api_key_hint`（尾 4
+/// 位；短于 8 字符的密钥不出提示——短密钥尾 4 位等于泄大半）。
+fn masked<T: Serialize>(cfg: &T) -> serde_json::Value {
+    let mut v = serde_json::to_value(cfg).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        let key = obj
+            .remove("api_key")
+            .and_then(|k| k.as_str().map(str::to_string));
+        obj.insert(
+            "api_key_set".into(),
+            json!(key.as_deref().is_some_and(|k| !k.is_empty())),
+        );
+        if let Some(hint) = key
+            .as_deref()
+            .filter(|k| k.chars().count() >= 8)
+            .map(key_hint)
+        {
+            obj.insert("api_key_hint".into(), json!(hint));
+        }
+    }
+    v
+}
+
+fn key_hint(key: &str) -> String {
+    let tail: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+fn saved_view(doc: &SavedLlm) -> serde_json::Value {
+    json!({
+        "chat": doc.chat.as_ref().map(masked).unwrap_or(serde_json::Value::Null),
+        "chat_small": doc.chat_small.as_ref().map(masked).unwrap_or(serde_json::Value::Null),
+        "embedding": doc.embedding.as_ref().map(masked).unwrap_or(serde_json::Value::Null),
+        "reranker": doc.reranker.as_ref().map(masked).unwrap_or(serde_json::Value::Null),
+        "vision": doc.vision.as_ref().map(masked).unwrap_or(serde_json::Value::Null),
+    })
+}
+
+/// 当前运行态的脱敏槽位视图（[`crate::api::system::SystemConfigView::from_cfg`]
+/// 装填——启动套用库内设置**之后**的 `[llm.*]` 生效值）。
+pub(crate) fn running_view(llm: &LlmCfg) -> serde_json::Value {
+    let n = serde_json::Value::Null;
+    json!({
+        "chat": llm.chat.as_ref().map(masked).unwrap_or(n.clone()),
+        "chat_small": llm.chat_small.as_ref().map(masked).unwrap_or(n.clone()),
+        "embedding": llm.embedding.as_ref().map(masked).unwrap_or(n.clone()),
+        "reranker": llm.reranker.as_ref().map(masked).unwrap_or(n.clone()),
+        "vision": llm.vision.as_ref().map(masked).unwrap_or(n),
+    })
+}
+
+// ---- 校验 ----
+
+fn is_http_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+type FieldErr = (&'static str, String);
+
+/// 密钥三态合并：键不在（None）= 沿用已存密钥；显式空串 = 清空；
+/// 非空 = 覆盖。
+fn merge_key(incoming: Option<String>, prev: Option<String>) -> Option<String> {
+    match incoming {
+        None => prev.filter(|k| !k.is_empty()),
+        Some(k) if k.is_empty() => None,
+        Some(k) => Some(k),
+    }
+}
+
+fn validate_chat(slot: &'static str, c: &ChatCfg) -> Result<(), FieldErr> {
+    let base = match slot {
+        "chat" => "chat",
+        "chat_small" => "chat_small",
+        _ => "vision",
+    };
+    if !is_http_url(&c.base_url) {
+        return Err((field(base, "base_url"), "地址须为 http(s) URL".into()));
+    }
+    if c.model.trim().is_empty() {
+        return Err((field(base, "model"), "模型名不能为空".into()));
+    }
+    Ok(())
+}
+
+fn field(slot: &'static str, name: &'static str) -> &'static str {
+    match (slot, name) {
+        ("chat", "base_url") => "chat.base_url",
+        ("chat", "model") => "chat.model",
+        ("chat_small", "base_url") => "chat_small.base_url",
+        ("chat_small", "model") => "chat_small.model",
+        ("vision", "base_url") => "vision.base_url",
+        ("vision", "model") => "vision.model",
+        ("embedding", "base_url") => "embedding.base_url",
+        ("embedding", "model") => "embedding.model",
+        ("embedding", "dims") => "embedding.dims",
+        ("reranker", "base_url") => "reranker.base_url",
+        _ => slot,
+    }
+}
+
+fn invalid(field: &'static str, msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": msg.into(), "code": "invalid", "field": field })),
+    )
+        .into_response()
+}
+
+/// 请求体不是合法 JSON / 字段类型不符：400（提取器默认的 422 纯文本
+/// 改为带机器码的 JSON，前端可本地化）。
+fn bad_body(detail: String) -> Response {
+    invalid("body", format!("请求体不是合法的设置文档：{detail}"))
+}
+
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": "主密钥不可用，无法加解密模型接入设置（配置 [security] secrets_key 或确保数据目录可写后重启）",
+            "code": "unavailable"
+        })),
+    )
+        .into_response()
+}
+
+// ---- 端点 ----
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/api/system/settings/llm",
+            get(get_settings).put(put_settings).delete(delete_settings),
+        )
+        .route("/api/system/settings/llm/test", post(test_settings))
+}
+
+/// `GET /api/system/settings/llm`：`{saved, running, restart_required,
+/// vector_dims, secrets_ready, key_source, key_path, unreadable}`——
+/// `saved` = 库内覆盖（脱敏），`running` = 本次进程实际生效值（脱敏）。
+async fn get_settings(
+    State(st): State<Arc<AppState>>,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
+) -> Response {
+    if let Some(denied) = crate::auth::system_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let rt = snapshot();
+    let (doc, unreadable) = match load(&*st.lt.store, rt.secrets.as_deref()).await {
+        Ok(d) => (d, false),
+        Err(_) => (SavedLlm::default(), true),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "saved": saved_view(&doc),
+            "running": st.system_config.llm_running,
+            "restart_required": restart_required(&rt, &doc),
+            "vector_dims": st.system_config.vector_dims,
+            "secrets_ready": rt.secrets.is_some(),
+            "key_source": rt.key_source,
+            "key_path": rt.key_path.map(|p| p.display().to_string()),
+            "unreadable": unreadable,
+        })),
+    )
+        .into_response()
+}
+
+/// 库内文档与启动时套用的不一致 = 有待重启生效的改动（指纹单源）。
+fn restart_required(rt: &Runtime, doc: &SavedLlm) -> bool {
+    rt.secrets.is_some() && doc.fingerprint() != rt.applied
+}
+
+/// PUT 入参：每槽三态——键不在 = 不动；`null` = 清除覆盖（回文件
+/// 基线）；对象 = 覆盖（`api_key` 缺省 / 空白沿用已存密钥，显式空串
+/// 清空）。
+#[derive(Deserialize, Default)]
+struct PutRequest {
+    #[serde(default, deserialize_with = "double_option")]
+    chat: Option<Option<ChatCfg>>,
+    #[serde(default, deserialize_with = "double_option")]
+    chat_small: Option<Option<ChatCfg>>,
+    #[serde(default, deserialize_with = "double_option")]
+    embedding: Option<Option<EmbedCfg>>,
+    #[serde(default, deserialize_with = "double_option")]
+    reranker: Option<Option<RerankerCfg>>,
+    #[serde(default, deserialize_with = "double_option")]
+    vision: Option<Option<ChatCfg>>,
+}
+
+fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(de)?))
+}
+
+/// 一次写入涉及的槽位（审计 payload 与响应回显）。
+#[derive(Default)]
+struct Edit {
+    slots: Vec<&'static str>,
+    cleared: Vec<&'static str>,
+}
+
+/// chat 形态三槽（chat / chat_small / vision）的合并：`incoming` 为 None
+/// = 键不在（不动）；校验失败回 [`FieldErr`]（端点层落 400）；`api_key` 缺省
+/// / 空白沿用已存密钥（`prev` = 写前文档）。
+fn merge_chat(
+    slot: &'static str,
+    incoming: Option<Option<ChatCfg>>,
+    prev: &SavedLlm,
+    next: &mut SavedLlm,
+    edit: &mut Edit,
+) -> Result<(), FieldErr> {
+    let Some(incoming) = incoming else {
+        return Ok(());
+    };
+    let cur = match slot {
+        "chat_small" => &mut next.chat_small,
+        "vision" => &mut next.vision,
+        _ => &mut next.chat,
+    };
+    match incoming {
+        None => {
+            if cur.take().is_some() {
+                edit.cleared.push(slot);
+            }
+        }
+        Some(mut c) => {
+            validate_chat(slot, &c)?;
+            c.api_key = merge_key(
+                c.api_key,
+                prev.chat_slot(slot).and_then(|p| p.api_key.clone()),
+            );
+            *cur = Some(c);
+            edit.slots.push(slot);
+        }
+    }
+    Ok(())
+}
+
+/// `PUT /api/system/settings/llm`：写库内覆盖文档（按槽三态）；200 回
+/// `{saved, restart_required, slots, cleared}`；审计 `settings.updated`
+/// （payload 只含槽位名——密钥与地址都不进事件）。任一槽校验失败
+/// 整次不写（无部分生效）。
+async fn put_settings(
+    State(st): State<Arc<AppState>>,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
+    headers: axum::http::HeaderMap,
+    result: Result<Json<PutRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(denied) = crate::auth::system_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let Ok(Json(req)) = result else {
+        return bad_body(result.err().map(|e| e.body_text()).unwrap_or_default());
+    };
+    let rt = snapshot();
+    let Some(secrets) = rt.secrets.clone() else {
+        return unavailable();
+    };
+    let prev = match load(&*st.lt.store, Some(secrets.as_ref())).await {
+        Ok(d) => d,
+        // 旧文档不可解密（密钥变更）：按空文档起步，本次保存即覆盖恢复
+        Err(e) => {
+            tracing::warn!(error = %e, "settings:llm 旧文档不可读，按空文档覆盖");
+            SavedLlm::default()
+        }
+    };
+    let dims = st.system_config.vector_dims;
+    let mut next = prev.clone();
+    let mut edit = Edit::default();
+    for (slot, incoming) in [
+        ("chat", req.chat),
+        ("chat_small", req.chat_small),
+        ("vision", req.vision),
+    ] {
+        if let Err((f, m)) = merge_chat(slot, incoming, &prev, &mut next, &mut edit) {
+            return invalid(f, m);
+        }
+    }
+    if let Some(incoming) = req.embedding {
+        match incoming {
+            None => {
+                if next.embedding.take().is_some() {
+                    edit.cleared.push("embedding");
+                }
+            }
+            Some(mut e) => {
+                if !is_http_url(&e.base_url) {
+                    return invalid("embedding.base_url", "地址须为 http(s) URL");
+                }
+                if e.model.trim().is_empty() {
+                    return invalid("embedding.model", "模型名不能为空");
+                }
+                if e.dims.is_some_and(|d| d != dims) {
+                    return invalid(
+                        "embedding.dims",
+                        format!(
+                            "向量维度须为 {dims}（库内向量表的维度；更换维度需重建索引，\
+                             不能经设置面修改）"
+                        ),
+                    );
+                }
+                e.api_key = merge_key(
+                    e.api_key,
+                    prev.embedding.as_ref().and_then(|p| p.api_key.clone()),
+                );
+                e.dims = Some(dims);
+                next.embedding = Some(e);
+                edit.slots.push("embedding");
+            }
+        }
+    }
+    if let Some(incoming) = req.reranker {
+        match incoming {
+            None => {
+                if next.reranker.take().is_some() {
+                    edit.cleared.push("reranker");
+                }
+            }
+            Some(mut r) => {
+                if !is_http_url(&r.base_url) {
+                    return invalid("reranker.base_url", "地址须为 http(s) URL");
+                }
+                r.api_key = merge_key(
+                    r.api_key,
+                    prev.reranker.as_ref().and_then(|p| p.api_key.clone()),
+                );
+                next.reranker = Some(r);
+                edit.slots.push("reranker");
+            }
+        }
+    }
+    // 无变化：不写库、不落审计（幂等空转）
+    if !edit.slots.is_empty() || !edit.cleared.is_empty() {
+        if let Err(e) = save(&*st.lt.store, &secrets, &next).await {
+            return crate::api::error_response(e);
+        }
+        crate::api::audit_domain_event(
+            &st,
+            SETTINGS_EVENT_UPDATED,
+            &crate::api::user_mgmt_actor(&auth, &headers),
+            json!({ "slots": edit.slots, "cleared": edit.cleared }),
+        )
+        .await;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "saved": saved_view(&next),
+            "restart_required": restart_required(&rt, &next),
+            "slots": edit.slots,
+            "cleared": edit.cleared,
+        })),
+    )
+        .into_response()
+}
+
+/// `DELETE /api/system/settings/llm`：清空库内覆盖（全部回文件基线）；
+/// 无覆盖时幂等 200、不落审计。
+async fn delete_settings(
+    State(st): State<Arc<AppState>>,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(denied) = crate::auth::system_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let rt = snapshot();
+    let Some(secrets) = rt.secrets.clone() else {
+        return unavailable();
+    };
+    let doc = load(&*st.lt.store, Some(secrets.as_ref()))
+        .await
+        .unwrap_or_default();
+    let cleared: Vec<&str> = SLOTS
+        .iter()
+        .copied()
+        .filter(|s| slot_is_set(&doc, s))
+        .collect();
+    if cleared.is_empty() {
+        let empty = SavedLlm::default();
+        return (
+            StatusCode::OK,
+            Json(json!({ "restart_required": restart_required(&rt, &empty) })),
+        )
+            .into_response();
+    }
+    if let Err(e) = st.lt.store.delete_dream_state(KV_KEY).await {
+        return crate::api::error_response(e);
+    }
+    crate::api::audit_domain_event(
+        &st,
+        SETTINGS_EVENT_UPDATED,
+        &crate::api::user_mgmt_actor(&auth, &headers),
+        json!({ "slots": [], "cleared": cleared }),
+    )
+    .await;
+    let empty = SavedLlm::default();
+    (
+        StatusCode::OK,
+        Json(json!({ "restart_required": restart_required(&rt, &empty) })),
+    )
+        .into_response()
+}
+
+/// 探测入参：`{slot, config}`——`config` 是该槽的配置（未带 `api_key`
+/// 时用已存密钥，便于对已保存配置做探测）；探测**不落库**。
+#[derive(Deserialize)]
+struct TestRequest {
+    slot: String,
+    #[serde(default)]
+    config: serde_json::Value,
+}
+
+/// `POST /api/system/settings/llm/test`：对给定配置发一次最小真实请求
+/// ——恒 200，结果内联 `{ok, latency_ms, detail[, dims]}`（端点故障 /
+/// 鉴权失败 / 维度不符都是「结果」，不是本接口的错误）；入参不合法
+/// 才 400。
+async fn test_settings(
+    State(st): State<Arc<AppState>>,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
+    result: Result<Json<TestRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(denied) = crate::auth::system_management_denied(auth.as_deref()) {
+        return denied;
+    }
+    let Ok(Json(req)) = result else {
+        return bad_body(result.err().map(|e| e.body_text()).unwrap_or_default());
+    };
+    let started = std::time::Instant::now();
+    let rt = snapshot();
+    let saved = load(&*st.lt.store, rt.secrets.as_deref())
+        .await
+        .unwrap_or_default();
+    let dims = st.system_config.vector_dims;
+    // 嵌入探测拿到的模型实际维度（维度不符时也回报，便于对账）
+    let mut probed_dims: Option<usize> = None;
+    let outcome: Result<Option<usize>, String> = match req.slot.as_str() {
+        // 图片识别不实测图片：端点可达 + 鉴权通过即可（文本探测）
+        "chat" | "chat_small" | "vision" => {
+            let mut c: ChatCfg = match serde_json::from_value(req.config) {
+                Ok(c) => c,
+                Err(e) => return invalid("chat", format!("配置字段不合法：{e}")),
+            };
+            if !is_http_url(&c.base_url) {
+                return invalid("chat.base_url", "地址须为 http(s) URL");
+            }
+            if c.api_key.is_none()
+                && let Some(k) = saved.chat_slot(&req.slot).and_then(|p| p.api_key.clone())
+            {
+                c.api_key = Some(k);
+            }
+            probe_chat(&c).await.map(|_| None)
+        }
+        "embedding" => {
+            let mut e: EmbedCfg = match serde_json::from_value(req.config) {
+                Ok(e) => e,
+                Err(e) => return invalid("embedding", format!("配置字段不合法：{e}")),
+            };
+            if !is_http_url(&e.base_url) {
+                return invalid("embedding.base_url", "地址须为 http(s) URL");
+            }
+            if e.api_key.is_none()
+                && let Some(k) = saved.embedding.as_ref().and_then(|p| p.api_key.clone())
+            {
+                e.api_key = Some(k);
+            }
+            match probe_embedding(&e).await {
+                Err(msg) => Err(msg),
+                Ok(actual) => {
+                    probed_dims = Some(actual);
+                    if actual == dims {
+                        Ok(Some(actual))
+                    } else {
+                        Err(format!(
+                            "模型输出 {actual} 维，与库内向量表 {dims} 维不一致：该模型不能用于本库"
+                        ))
+                    }
+                }
+            }
+        }
+        "reranker" => {
+            let mut r: RerankerCfg = match serde_json::from_value(req.config) {
+                Ok(r) => r,
+                Err(e) => return invalid("reranker", format!("配置字段不合法：{e}")),
+            };
+            if !is_http_url(&r.base_url) {
+                return invalid("reranker.base_url", "地址须为 http(s) URL");
+            }
+            if r.api_key.is_none()
+                && let Some(k) = saved.reranker.as_ref().and_then(|p| p.api_key.clone())
+            {
+                r.api_key = Some(k);
+            }
+            probe_reranker(&r).await.map(|_| None)
+        }
+        other => {
+            return invalid(
+                "slot",
+                format!("未知槽位 {other:?}（chat | chat_small | embedding | reranker | vision）"),
+            );
+        }
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let mut body = json!({ "ok": outcome.is_ok(), "latency_ms": latency_ms });
+    if let Some(d) = probed_dims {
+        body["dims"] = json!(d);
+    }
+    match outcome {
+        Ok(_) => body["detail"] = json!("连接成功"),
+        Err(detail) => body["detail"] = json!(detail),
+    }
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+fn err_text(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+/// 一次文本探测。
+async fn probe_chat(c: &ChatCfg) -> Result<(), String> {
+    lingtai_llm::ChatClient::new(c)
+        .and_then(|c| c.with_timeout_secs(PROBE_TIMEOUT_SECS))
+        .map_err(err_text)?
+        .complete("你是连通性探测器，只回复 ok。", "ping", 16)
+        .await
+        .map(|_| ())
+        .map_err(err_text)
+}
+
+/// 嵌入探测：返回模型实际输出维度。
+async fn probe_embedding(e: &EmbedCfg) -> Result<usize, String> {
+    let vectors = lingtai_llm::EmbedClient::new(e)
+        .and_then(|e| e.with_timeout_secs(PROBE_TIMEOUT_SECS))
+        .map_err(err_text)?
+        .embed(&["lingtai 连通性探测"])
+        .await
+        .map_err(err_text)?;
+    vectors
+        .first()
+        .map(Vec::len)
+        .ok_or_else(|| "模型未返回向量".to_string())
+}
+
+/// 精排探测（最小一次 rerank）。
+async fn probe_reranker(r: &RerankerCfg) -> Result<(), String> {
+    lingtai_llm::Reranker::new(r)
+        .and_then(|r| r.with_timeout_secs(PROBE_TIMEOUT_SECS))
+        .map_err(err_text)?
+        .rerank(
+            "lingtai 连通性探测",
+            &["记忆条目甲".to_string(), "记忆条目乙".to_string()],
+        )
+        .await
+        .map(|_| ())
+        .map_err(err_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn master() -> [u8; 32] {
+        [7u8; 32]
+    }
+
+    #[test]
+    fn secret_box_roundtrip_and_tamper_detection() {
+        let b = SecretBox::new(&master()).unwrap();
+        let sealed = b.seal(b"api_key=sk-secret").unwrap();
+        assert_ne!(sealed, "api_key=sk-secret");
+        assert!(!sealed.contains("sk-secret"), "密文不含明文");
+        assert_eq!(b.open(&sealed).unwrap(), b"api_key=sk-secret");
+        // 换主密钥 / 密文篡改 → 解不开
+        assert!(SecretBox::new(&[8u8; 32]).unwrap().open(&sealed).is_err());
+        let mut tampered = sealed.clone();
+        tampered.replace_range(4..5, if &sealed[4..5] == "A" { "B" } else { "A" });
+        assert!(b.open(&tampered).is_err(), "密文被改即拒");
+        assert!(b.open("not-base64!!").is_err());
+    }
+
+    #[test]
+    fn master_key_parses_hex_and_base64() {
+        let hex = "00".repeat(32);
+        assert_eq!(parse_master_key(&hex).unwrap(), [0u8; 32]);
+        let b64 = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode([9u8; 32])
+        };
+        assert_eq!(parse_master_key(&b64).unwrap(), [9u8; 32]);
+        assert!(parse_master_key("zz").is_err());
+        assert!(
+            parse_master_key(&"0".repeat(63)).is_err(),
+            "长度不是 32 字节"
+        );
+    }
+
+    #[test]
+    fn masking_hides_key_keeps_hint() {
+        let v = masked(&ChatCfg {
+            base_url: "http://x".into(),
+            model: "m".into(),
+            api_key: Some("sk-abcdef123456".into()),
+            enable_thinking: None,
+        });
+        assert!(v.get("api_key").is_none(), "密钥不出现：{v}");
+        assert_eq!(v["api_key_set"], true);
+        assert_eq!(v["api_key_hint"], "…3456");
+        let short = masked(&ChatCfg {
+            base_url: "http://x".into(),
+            model: "m".into(),
+            api_key: Some("abc".into()),
+            enable_thinking: None,
+        });
+        assert!(short.get("api_key_hint").is_none(), "短密钥不出尾位提示");
+        let none = masked(&ChatCfg {
+            base_url: "http://x".into(),
+            model: "m".into(),
+            api_key: None,
+            enable_thinking: None,
+        });
+        assert_eq!(none["api_key_set"], false);
+    }
+
+    #[test]
+    fn apply_to_overrides_only_saved_slots_and_locks_dims() {
+        let file_chat = ChatCfg {
+            base_url: "http://file".into(),
+            model: "file-model".into(),
+            api_key: None,
+            enable_thinking: None,
+        };
+        let mut llm = LlmCfg {
+            chat: Some(file_chat.clone()),
+            chat_small: None,
+            embedding: None,
+            reranker: None,
+            vision: None,
+        };
+        // 空文档：文件基线原样
+        SavedLlm::default().apply_to(&mut llm, 1024);
+        assert_eq!(llm.chat.as_ref().unwrap().model, "file-model");
+
+        let doc = SavedLlm {
+            chat: Some(ChatCfg {
+                base_url: "http://db".into(),
+                model: "db-model".into(),
+                api_key: Some("k".into()),
+                enable_thinking: None,
+            }),
+            embedding: Some(EmbedCfg {
+                base_url: "http://db".into(),
+                model: "bge".into(),
+                api_key: None,
+                dims: Some(768),
+                query_prefix: None,
+            }),
+            ..Default::default()
+        };
+        doc.apply_to(&mut llm, 1024);
+        assert_eq!(
+            llm.chat.as_ref().unwrap().model,
+            "db-model",
+            "在库的槽覆盖文件"
+        );
+        assert_eq!(
+            llm.embedding.as_ref().unwrap().dims,
+            Some(1024),
+            "维度锁定为开库维度"
+        );
+        assert!(llm.reranker.is_none(), "未覆盖的槽保持文件基线");
+    }
+
+    #[test]
+    fn put_request_slot_tristate_parses() {
+        let r: PutRequest = serde_json::from_str(r#"{"chat":null}"#).unwrap();
+        assert_eq!(r.chat, Some(None), "null = 清除");
+        assert_eq!(r.vision, None, "键不在 = 不动");
+        let r: PutRequest =
+            serde_json::from_str(r#"{"chat":{"base_url":"http://a","model":"m"}}"#).unwrap();
+        assert_eq!(r.chat.unwrap().unwrap().model, "m");
+        assert!(r.embedding.is_none());
+    }
+
+    #[test]
+    fn key_file_is_created_private_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("secrets.key");
+        let first = load_or_create_key_file(&path).unwrap();
+        assert!(path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            load_or_create_key_file(&path).unwrap(),
+            first,
+            "再次读回同一把"
+        );
+        assert_ne!(first, [0u8; 32]);
+    }
+
+    #[test]
+    fn url_check_accepts_http_only() {
+        assert!(is_http_url("http://127.0.0.1:9/v1"));
+        assert!(is_http_url("https://api.example.com/v1"));
+        assert!(!is_http_url("ftp://x"));
+        assert!(!is_http_url("not-a-url"));
+    }
+}

@@ -64,10 +64,12 @@ mod events;
 mod export;
 mod graph;
 mod handoffs;
+mod kind_catalog;
 mod me;
 mod memories;
 mod search;
 pub mod system;
+mod team_project;
 mod transcripts;
 mod users;
 
@@ -79,7 +81,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use lingtai_graph::SubGraph;
 use lingtai_mcp::MemoryDto;
@@ -181,6 +183,7 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 数据面。authed 恒可读（stats 同款已认证全局门，本树 auth_mw
         // 统一早退，不做逐 scope 判定）。
         .route("/api/events", get(events_list))
+        .route("/api/events/kinds", get(audit::event_kinds_list))
         // 会话摘要端点（已认证全局门——stats
         // 同款 reader+；`[gen] l0 = false` 时处理器内出 404）
         .route("/api/l0", get(crate::session_summary::view))
@@ -238,7 +241,22 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         )
         // （spec §5）团队成员管理端点（仅超管，/api/acl 同款门——
         // team_members 名单是授权数据，决定 team:<name> 子树的可见主体）
-        .route("/api/teams", get(teams_list))
+        .route(
+            "/api/teams",
+            get(teams_list).post(team_project::team_create),
+        )
+        .route(
+            "/api/teams/{team}",
+            put(team_project::team_update).delete(team_project::team_delete),
+        )
+        .route(
+            "/api/projects",
+            get(team_project::project_list).post(team_project::project_create),
+        )
+        .route(
+            "/api/projects/{project}",
+            put(team_project::project_update).delete(team_project::project_delete),
+        )
         .route("/api/teams/{team}/members", get(team_members_list))
         .route(
             "/api/teams/{team}/members/{user}",
@@ -307,7 +325,8 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         .merge(crate::feedback::routes())
         // （spec §3）webhook 订阅管理面四路由（users 族管理门）——
         // 同覆盖 storage 头；第五路由 replay（游标回拨补历史）
-        .merge(crate::webhooks::routes());
+        .merge(crate::webhooks::routes())
+        .merge(crate::llm_settings::routes());
     // 尾层挂限流（None 态短路不挂——挂载面见函数文档；
     // lib.rs 的 storage 头层叠在本层之外，429 响应同样携带
     // x-lingtai-storage，与该层「错误响应同样携带」语义一致）
@@ -483,7 +502,7 @@ const DREAM_EVENT_KINDS: [&str; 6] = [
 ];
 
 /// 统计视图（`GET /api/stats` 与 UI `/stats` 共用一次读侧组装，只读不写）。
-/// `dream` 固定五级序（级名 = kind 前缀剥离）；`tail` 为
+/// `dream` 固定六级序（级名 = kind 前缀剥离，键集单源 `DREAM_EVENT_KINDS`）；`tail` 为
 /// `(id, kind, actor, at)` 最新在前（UI 侧不渲染 id）。
 pub(crate) struct StatsView {
     pub counts: lingtai_store::backend::StatsCounts,
@@ -583,6 +602,24 @@ pub(crate) fn user_mgmt_actor(
     auth.as_ref()
         .map(|Extension(ctx)| format!("human:{}", ctx.user))
         .unwrap_or_else(|| actor_of(headers))
+}
+
+/// 实体面（团队 / 项目等）审计事件落库：失败仅 warn 不阻断管理操作
+/// ——事件是审计旁路，主写已提交（[`audit_user_event_payload`] 同款）。
+pub(crate) async fn audit_domain_event(
+    st: &Arc<AppState>,
+    kind: &str,
+    actor: &str,
+    payload: serde_json::Value,
+) {
+    let e = lingtai_types::model::NewEvent {
+        kind: kind.to_string(),
+        actor: actor.to_string(),
+        payload,
+    };
+    if let Err(err) = lingtai_store::backend::StoreBackend::append_event(&*st.lt.store, &e).await {
+        tracing::warn!(kind, error = %err, "审计事件落库失败（主操作已提交）");
+    }
 }
 
 /// 用户审计事件落库（payload 只含目标 username——token 明文永不进事件，

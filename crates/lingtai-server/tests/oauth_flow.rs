@@ -1312,3 +1312,174 @@ async fn refresh_token_not_accepted_by_auth_mw() {
         "refresh 不得过 auth_mw（只进 token 端点换 JWT）"
     );
 }
+
+// ---- 11. refresh 回查账号态（撤销面） ----
+
+/// 普通用户授权链：超管建号（is_admin 显式）→ 用户 token 设 cookie →
+/// register → approve → token，返回 (client_id, refresh_token)。
+async fn user_refresh_grant(
+    app: &axum::Router,
+    username: &str,
+    is_admin: bool,
+) -> (String, String) {
+    let resp = req(
+        app,
+        "POST",
+        "/api/users",
+        &[
+            ("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        &format!(r#"{{"username":"{username}","is_admin":{is_admin}}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "建号应 201");
+    let user_token = json_body(resp).await["token"]
+        .as_str()
+        .expect("建号响应应含 token")
+        .to_string();
+    let client_id = register_client(app, None, &[REDIRECT_URI]).await;
+    let code = approve_code(app, &format!("lingtai_auth={user_token}"), &client_id, None).await;
+    let resp = token_exchange_raw(
+        app,
+        None,
+        &code,
+        VERIFIER,
+        &client_id,
+        REDIRECT_URI,
+        "authorization_code",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "token 交换应 200");
+    let refresh = json_body(resp).await["refresh_token"]
+        .as_str()
+        .expect("authorization_code 200 应含 refresh_token")
+        .to_string();
+    (client_id, refresh)
+}
+
+/// 超管管理面调用（bootstrap token；body 非空带 JSON 头）→ 状态码。
+async fn admin_status(app: &axum::Router, method: &str, uri: &str, body: &str) -> StatusCode {
+    let mut headers = vec![("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}"))];
+    if !body.is_empty() {
+        headers.push(("content-type".to_string(), "application/json".to_string()));
+    }
+    req(app, method, uri, &headers, body).await.status()
+}
+
+/// 断言 refresh grant 被拒：400 + `invalid_grant`。
+async fn assert_refresh_denied(app: &axum::Router, refresh: &str, client_id: &str) {
+    let resp = refresh_exchange_raw(app, refresh, client_id, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "被撤销账号的 refresh 应 400"
+    );
+    assert_eq!(
+        json_body(resp).await["error"],
+        serde_json::json!("invalid_grant")
+    );
+}
+
+/// 账号软禁用后 refresh 被拒：授权时账号在位（refresh 记录已落 kv）→
+/// 超管 `POST /api/users/{u}/disable` → 同一 refresh 换发 400
+/// `invalid_grant`；**拒绝即焚毁**——重新 enable 后同一 refresh 不复活。
+#[tokio::test]
+async fn refresh_denied_for_disabled_account() {
+    let fxt = oauth_fixture();
+    let (client_id, refresh) = user_refresh_grant(&fxt.app, "bob", false).await;
+    let status = admin_status(&fxt.app, "POST", "/api/users/bob/disable", "").await;
+    assert_eq!(status, StatusCode::OK, "禁用应 200");
+    assert_refresh_denied(&fxt.app, &refresh, &client_id).await;
+
+    let status = admin_status(&fxt.app, "POST", "/api/users/bob/enable", "").await;
+    assert_eq!(status, StatusCode::OK, "启用应 200");
+    assert_refresh_denied(&fxt.app, &refresh, &client_id).await;
+}
+
+/// 账号物理删除后 refresh 被拒：`DELETE /api/users/{u}` → 同一 refresh
+/// 换发 400 `invalid_grant`。
+#[tokio::test]
+async fn refresh_denied_for_deleted_account() {
+    let fxt = oauth_fixture();
+    let (client_id, refresh) = user_refresh_grant(&fxt.app, "carol", false).await;
+    let status = admin_status(&fxt.app, "DELETE", "/api/users/carol", "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "删除应 204");
+    assert_refresh_denied(&fxt.app, &refresh, &client_id).await;
+}
+
+/// 刷新出的 JWT 超管位跟随账号**现态**，不沿用授权时的快照：超管行
+/// 被降级后刷新 → 200 且 `super=false`；普通行授权后被提为超管 →
+/// 刷新出的 JWT `super=true`。
+#[tokio::test]
+async fn refresh_follows_current_admin_role() {
+    let fxt = oauth_fixture();
+    // 两个超管行（末超管锁死：降级需存在其他超管行）
+    let (_root_client, _root_refresh) = user_refresh_grant(&fxt.app, "root", true).await;
+    let (client_id, refresh) = user_refresh_grant(&fxt.app, "carol", true).await;
+    let status = admin_status(
+        &fxt.app,
+        "PATCH",
+        "/api/users/carol",
+        r#"{"is_admin":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "降级应 200");
+    let resp = refresh_exchange_raw(&fxt.app, &refresh, &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::OK, "降级账号照常可刷新");
+    let access = json_body(resp).await["access_token"]
+        .as_str()
+        .expect("应含 access_token")
+        .to_string();
+    assert_eq!(
+        jwt_claims(&access)["super"],
+        serde_json::json!(false),
+        "降级后刷新出的 JWT 不得再带超管位"
+    );
+
+    let (client_id, refresh) = user_refresh_grant(&fxt.app, "dave", false).await;
+    let status = admin_status(&fxt.app, "PATCH", "/api/users/dave", r#"{"is_admin":true}"#).await;
+    assert_eq!(status, StatusCode::OK, "升级应 200");
+    let resp = refresh_exchange_raw(&fxt.app, &refresh, &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::OK, "升级账号照常可刷新");
+    let access = json_body(resp).await["access_token"]
+        .as_str()
+        .expect("应含 access_token")
+        .to_string();
+    assert_eq!(
+        jwt_claims(&access)["super"],
+        serde_json::json!(true),
+        "升级后刷新出的 JWT 带超管位"
+    );
+}
+
+/// 账号回查读库失败 **fail-closed**：users 表不可读（裸连把表改名
+/// 模拟存储故障——DROP 会撞外键）→ refresh 500 `server_error`（不放
+/// 行）；refresh 记录不焚毁（瞬时故障不销毁客户端凭证，恢复后可重试）。
+#[tokio::test]
+async fn refresh_fail_closed_when_account_lookup_fails() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, true);
+    let (client_id, refresh) = user_refresh_grant(&app, "bob", false).await;
+    let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+    conn.execute_batch("ALTER TABLE users RENAME TO users_unreadable")
+        .unwrap();
+
+    let resp = refresh_exchange_raw(&app, &refresh, &client_id, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "账号回查失败不得放行"
+    );
+    assert_eq!(
+        json_body(resp).await["error"],
+        serde_json::json!("server_error")
+    );
+    let kept = lt
+        .store
+        .get_dream_state(&format!("oauth:refresh:{refresh}"))
+        .await
+        .unwrap();
+    assert!(kept.is_some(), "读失败不焚毁 refresh 记录");
+}

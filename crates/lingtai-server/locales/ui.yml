@@ -32,13 +32,13 @@ shell.title.users:
   zh: '用户 · 灵台'
   en: 'Users · LingTai'
 shell.title.acl:
-  zh: 'scope ACL · 灵台'
+  zh: '访问控制 · 灵台'
   en: 'Scope ACL · LingTai'
 shell.title.teams:
   zh: '团队·项目 · 灵台'
   en: 'Teams · projects · LingTai'
 shell.title.webhooks:
-  zh: 'Webhooks · 灵台'
+  zh: '事件订阅 · 灵台'
   en: 'Webhooks · LingTai'
 shell.title.audit:
   zh: '审计事件 · 灵台'
@@ -46,6 +46,9 @@ shell.title.audit:
 shell.title.system:
   zh: '系统观测 · 灵台'
   en: 'System · LingTai'
+shell.title.settings:
+  zh: '系统设置 · 灵台'
+  en: 'Settings · LingTai'
 shell.title.login:
   zh: '登录 · 灵台'
   en: 'Sign in · LingTai'

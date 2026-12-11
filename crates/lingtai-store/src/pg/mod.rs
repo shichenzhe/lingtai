@@ -87,9 +87,10 @@ use migrations::*;
 /// 重新对齐）；本侧 v24 = 段 BM25 索引（SQLite 链的 24 是用户档案列——
 /// 同号不同义）、v25 = 用户档案列（老库经此步补列）、v26 = prospective
 /// 两列（与 SQLite `migrate_v25` 语义等价——其 24/25 已被档案面占用）、
-/// v27 = events (kind,at) 复合索引（与 SQLite `migrate_v26` 语义等价）。
+/// v27 = events (kind,at) 复合索引（与 SQLite `migrate_v26` 语义等价）、
+/// v28 = scope_meta 显示名列（与 SQLite `migrate_v27` 语义等价）。
 /// 各步建表/加列语义见对应 MIGRATE_VN / migrate_vN 文档。
-pub const PG_SCHEMA_VERSION: i64 = 27;
+pub const PG_SCHEMA_VERSION: i64 = 28;
 
 /// serve 单写者守卫的 session advisory lock key。
 /// 取值理由：高 48 位 = `"LINGTA"` ASCII（0x4C 49 4E 47 54 41）——应用
@@ -570,11 +571,11 @@ impl PgStore {
     /// 经 `PGPASSWORD` env 递给子进程（argv 对 ps 全员可见，env 只对本机
     /// 同 uid 进程可见）。
     pub(crate) async fn snapshot_to(&self, dst: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = dst.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create snapshot dir {}", parent.display()))?;
-            }
+        if let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create snapshot dir {}", parent.display()))?;
         }
         let tmp = crate::backend::snapshot_tmp_path(dst);
         let bin = std::env::var("PG_DUMP_BIN").unwrap_or_else(|_| "pg_dump".to_string());
@@ -735,12 +736,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

@@ -1433,9 +1433,10 @@ mod m92_skill_clamp_tests {
 
     // ---- 用户写入面自动审：DirectBackend 接线（governance auto_approve）----
 
-    /// DirectBackend 注入 policy 后 add 走自动审：过阈值（additive
-    /// confidence 键）→ Active + memories.approved（actor=auto）；对照臂
-    /// with_defaults（无策略）→ 恒 pending 零漂移（confidence 0.99 也不批）。
+    /// DirectBackend 注入 policy 后 add 走自动审：缺省置信度 0.5 过阈
+    /// → Active + memories.approved（actor=auto）；客户端自报 confidence
+    /// 不采信（judge 同款用例见 tests/judge.rs）；对照臂 with_defaults
+    /// （无策略）→ 恒 pending 零漂移。
     #[tokio::test]
     async fn direct_backend_add_applies_auto_review_policy() {
         let dir = tempfile::tempdir().unwrap();

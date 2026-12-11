@@ -853,10 +853,10 @@ async fn fetch_handoff_digests(
         ) {
             continue;
         }
-        if let Some(me) = trust_me {
-            if row.to_user != me {
-                continue;
-            }
+        if let Some(me) = trust_me
+            && row.to_user != me
+        {
+            continue;
         }
         let docs = match fetch_handoff_docs(http, base, &row.id).await {
             Ok(d) => d,

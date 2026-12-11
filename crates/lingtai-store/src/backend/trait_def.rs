@@ -929,13 +929,14 @@ pub trait StoreBackend: Send + Sync {
     /// scope_meta 全量:档位快照 + 管理面清单共用;scope 升序。
     async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>>;
 
-    /// 档位行 UPSERT:同 scope 覆盖 visibility + note(v23 全行覆盖
+    /// 档位行 UPSERT:同 scope 覆盖 visibility + name + note(全行覆盖
     /// ——serve 面保留语义由 handler 读旧行补值实现)。天花板校验在
     /// serve 写入面收口(spec §4 三收口点),DAO 不判。
     async fn upsert_scope_meta(
         &self,
         scope: &str,
         visibility: Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()>;
 

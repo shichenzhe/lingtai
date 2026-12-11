@@ -161,10 +161,12 @@ impl SqliteStore {
             match row {
                 Ok(r) => {
                     if let Some((k2, w2)) = crate::backend::parse_segment_session_id(&r.session_id)
+                        && k2 == key
+                        && w2 != w
+                        && w2 >= lo
+                        && w2 <= hi
                     {
-                        if k2 == key && w2 != w && w2 >= lo && w2 <= hi {
-                            picked.push((w2, r));
-                        }
+                        picked.push((w2, r));
                     }
                 }
                 Err(e) => tracing::warn!(

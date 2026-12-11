@@ -1,7 +1,7 @@
 // 交接单（AntD 风格静态前端）：筛选 + 分页；行点击进独立详情页（流转操作在详情页）
 // 数据面：GET /api/handoffs?direction&status；POST /api/handoffs（建单模态）
 // 详情/流转 → /app/handoffs/detail?id=（独立路由页）
-import { $, api, esc, init, message, modalForm } from "./common.js";
+import { $, api, esc, init, message, modalForm, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false };
@@ -27,7 +27,8 @@ async function reload() {
   await guard(async () => {
     const qs = new URLSearchParams({ direction: filters.direction });
     if (filters.status.size) qs.set("status", [...filters.status].join(","));
-    state.rows = await api(`/api/handoffs?${qs}`);
+    const [rows] = await Promise.all([api(`/api/handoffs?${qs}`), app.people()]);
+    state.rows = rows;
     state.loading = false;
     render();
   });
@@ -65,7 +66,7 @@ function render() {
       <tbody>${state.rows.map((h) => `
         <tr class="rowlink" data-x="${esc(h.id)}" title="${t("hdo.rowdetail")}">
           <td><code>${esc(h.id.slice(0, 16))}</code></td>
-          <td style="white-space:nowrap">${esc(h.from_user)} <span class="text-body-3">→</span> <b>${esc(h.to_user)}</b></td>
+          <td style="white-space:nowrap">${userHtml(h.from_user)} <span class="text-body-3">→</span> <b>${userHtml(h.to_user)}</b></td>
           <td>${STATUS_TAG[h.status] ?? esc(h.status)}</td>
           <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
             ${esc(firstLine(h.note?.state)) || t("hdo.emptycell")}</td>
@@ -114,38 +115,36 @@ const firstLine = (v) => {
 
 function openCreate() {
   modalForm({
-    title: t("hdo.new.title"), icon: "✚", okText: t("hdo.new.ok"),
+    title: t("hdo.new.title"),
     fields: [
-      { name: "to_user", label: t("hdo.f.to_user"), required: true, placeholder: "username" },
+      { name: "to_user", label: t("hdo.f.to_user"), required: true, placeholder: t("hdo.ph.touser") },
       { name: "to_machine", label: t("hdo.f.to_machine"), placeholder: t("hdo.ph.optional") },
       { name: "to_agent", label: t("hdo.f.to_agent"), placeholder: t("hdo.ph.optional") },
       { name: "parent", label: t("hdo.f.parent"), placeholder: t("hdo.ph.parent") },
-      { name: "state", label: t("hdo.f.state"), type: "textarea", required: true, rows: 2, span: 2 },
-      { name: "decisions", label: t("hdo.f.decisions"), type: "textarea", required: true, rows: 2, span: 2 },
-      { name: "next_steps", label: t("hdo.f.next"), type: "textarea", required: true, rows: 2, span: 2 },
-      { name: "pitfalls", label: t("hdo.f.pitfalls"), type: "textarea", required: true, rows: 2, span: 2 },
+      { name: "state", label: t("hdo.f.state"), type: "textarea", required: true, rows: 2 },
+      { name: "decisions", label: t("hdo.f.decisions"), type: "textarea", required: true, rows: 2 },
+      { name: "next_steps", label: t("hdo.f.next"), type: "textarea", required: true, rows: 2 },
+      { name: "pitfalls", label: t("hdo.f.pitfalls"), type: "textarea", required: true, rows: 2 },
     ],
     onSubmit: async (v, h) => {
       const lines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
-      try {
-        const r = await api("/api/handoffs", {
-          method: "POST",
-          body: JSON.stringify({
-            to_user: v.to_user.trim(),
-            to_machine: v.to_machine.trim() || null,
-            to_agent: v.to_agent.trim() || null,
-            parent_handoff_id: v.parent.trim() || null,
-            note: {
-              state: lines(v.state), decisions: lines(v.decisions),
-              next_steps: lines(v.next_steps), pitfalls: lines(v.pitfalls),
-            },
-            docs: [], memory_snapshots: [], session_refs: [],
-          }),
-        });
-        message(t("hdo.new.done", { id: esc(r.id.slice(0, 12)) }));
-        h.close();
-        await reload();
-      } catch (e) { h.setError(e.message); }
+      const r = await api("/api/handoffs", {
+        method: "POST",
+        body: JSON.stringify({
+          to_user: v.to_user.trim(),
+          to_machine: v.to_machine.trim() || null,
+          to_agent: v.to_agent.trim() || null,
+          parent_handoff_id: v.parent.trim() || null,
+          note: {
+            state: lines(v.state), decisions: lines(v.decisions),
+            next_steps: lines(v.next_steps), pitfalls: lines(v.pitfalls),
+          },
+          docs: [], memory_snapshots: [], session_refs: [],
+        }),
+      });
+      message(t("hdo.new.done", { id: esc(r.id.slice(0, 12)) }));
+      h.close();
+      await reload();
     },
   });
 }

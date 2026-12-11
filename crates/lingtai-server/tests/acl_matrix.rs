@@ -537,7 +537,7 @@ async fn matrix_m48_member_subtree_inheritance() {
         .await
         .unwrap();
     lt.store
-        .upsert_scope_meta("team:eng", Visibility::Private, None)
+        .upsert_scope_meta("team:eng", Visibility::Private, None, None)
         .await
         .unwrap();
     let root_id = seed_mem(
@@ -740,7 +740,7 @@ async fn matrix_m48_private_tightening_and_row_override() {
 
     // 造数：档位行 + 显式行（行 > 档位——开缝）
     lt.store
-        .upsert_scope_meta("project:x", Visibility::Private, None)
+        .upsert_scope_meta("project:x", Visibility::Private, None, None)
         .await
         .unwrap();
     lt.store

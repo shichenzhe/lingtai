@@ -1,5 +1,6 @@
-# M49(spec §4):集群栈——nginx + api ×2 + worker ×1 + paradedb
-# (自带 pg_search + pgvector;Neo4j 可选 profile)
+# 集群栈——nginx + api ×2 + worker ×1 + PG17 三合一
+# (pg_search + vector + AGE;与测试矩阵同镜像 lingtai-pg17-all——
+#  第三方浮动 tag 会随上游换代断栈;Neo4j 可选 profile)
 x-lingtai-base: &lingtai-base      # YAML 扩展字段(x- 前缀顶层键不被当服务拉起):同镜像同配置,role 是唯一分叉
   build:
     context: ../..
@@ -11,9 +12,21 @@ x-lingtai-base: &lingtai-base      # YAML 扩展字段(x- 前缀顶层键不被�
     db:
       condition: service_healthy
 
+# api 就绪探针(TCP 层,与鉴权配置无关):nginx 启动时解析 upstream 主机名,
+# 任一 api 未就绪即 [emerg] host not found in upstream 起不来——故 nginx
+# 等两台 api 都健康再启动
+x-lingtai-api-health: &lingtai-api-health
+  test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8420'"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
 services:
   db:
-    image: paradedb/paradedb:latest
+    # 测试矩阵同镜像(本地构建,见 environments/pg17-all/):PG17 + pg_search
+    # 0.27 + AGE + vector。勿换 paradedb/paradedb:latest——2026-12 起
+    # 是 PG19 镜像,入口脚本拒收挂在 /var/lib/postgresql/data 的卷
+    image: lingtai-pg17-all:latest
     environment:
       POSTGRES_USER: lingtai
       POSTGRES_PASSWORD: lingtai
@@ -32,6 +45,7 @@ services:
     environment:
       LINGTAI_ROLE: api
     restart: always
+    healthcheck: *lingtai-api-health
     volumes:                         # YAML merge 显式键整体覆盖锚 volumes,config 挂载须重新声明;
       - ./server-config.toml:/app/config.toml:ro
       - /data                        # 匿名卷兜底:PG 形态 /data 仅快照用途,api 不跑 backup,保目录存在
@@ -40,6 +54,7 @@ services:
     environment:
       LINGTAI_ROLE: api
     restart: always
+    healthcheck: *lingtai-api-health
     volumes:                         # 同 api-1
       - ./server-config.toml:/app/config.toml:ro
       - /data
@@ -61,8 +76,10 @@ services:
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
-      - lingtai-api-1
-      - lingtai-api-2
+      lingtai-api-1:
+        condition: service_healthy
+      lingtai-api-2:
+        condition: service_healthy
     restart: always
 
   neo4j:                            # 可选:图引擎镜像(--profile graph)

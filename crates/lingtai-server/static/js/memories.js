@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories?type&status&scope&order&limit&offset&include_expired
 //        + /api/scope-facets（R7-I① scope 下拉单源）+ X-Total-Count（R7-I②）
 //        详情/编辑/版本链 → /app/memories/detail?id=（独立路由页）
-import { $, api, apiMeta, esc, init, relAt, modalForm, message } from "./common.js";
+import { $, api, apiMeta, esc, init, relAt, modalForm, message, rememberProjects, rememberScopeNames, rememberTeams, scopeChoices, scopeDatalistHtml, scopeHtml, scopeOptions } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
@@ -62,7 +62,13 @@ async function loadScopeFacets() {
   try {
     const j = await api("/api/scope-facets");
     state.facets = Array.isArray(j?.scopes) ? j.scopes : [];
+    rememberScopeNames(j?.meta);
   } catch { state.facets = null; }
+  // 在册但还没有数据的团队 / 项目也要能选——新建团队后即可往里写记忆
+  // （超管专属清单：非超管身份不取，名称只来自有数据的范围）
+  const [teams, projects] = await app.adminLists();
+  rememberTeams(teams);
+  rememberProjects(projects);
 }
 
 async function reload() {
@@ -98,26 +104,26 @@ async function reload() {
 function openCompose() {
   const facets = state.facets ?? null;
   const fields = [
-    { name: "title", label: t("mem.new.f.title"), span: 2, placeholder: t("mem.new.ph.title") },
-    { name: "body", label: t("mem.new.f.body"), type: "textarea", rows: 5, required: true, span: 2 },
+    { name: "title", label: t("mem.new.f.title"), placeholder: t("mem.new.ph.title") },
+    { name: "body", label: t("mem.new.f.body"), type: "textarea", rows: 5,
+      validate: (v) => (v.trim() ? "" : t("mem.new.err.body")) },
     { name: "type", label: t("mem.new.f.type"), type: "select", options: [
       ["semantic", t("mem.opt.semantic")], ["episodic", t("mem.opt.episodic")],
       ["procedural", t("mem.opt.procedural")], ["feedback", t("mem.opt.feedback")],
       ["user", t("mem.opt.profile")]] },
     facets
       ? { name: "scope", label: t("mem.new.f.scope"), type: "select",
-          options: [["", t("mem.new.scope.default")], ...facets.map((s) => [s, s])] }
+          options: [["", t("mem.new.scope.default")], ...scopeOptions(scopeChoices())] }
       : { name: "scope", label: t("mem.new.f.scope"), placeholder: "personal:default" },
     { name: "tags", label: t("mem.new.f.tags"), placeholder: "tag1, tag2" },
-    { name: "confidence", label: t("mem.new.f.conf"), placeholder: "0.8" },
     { name: "expires_at", label: t("mem.new.f.exp"), html_type: "datetime-local" },
     { name: "trigger_at", label: t("mem.new.f.trig"), html_type: "datetime-local" },
   ];
   modalForm({
-    title: t("mem.new.title"), icon: "✚", okText: t("mem.new.ok"),
+    // 置信度由服务端判定（配置了模型走判定器，否则取缺省值），界面不给手填
+    title: t("mem.new.title"), note: t("mem.new.judge.hint"),
     fields,
     onSubmit: async (v, h) => {
-      if (!v.body.trim()) { h.setError(t("mem.new.err.body")); return; }
       const body = {};
       if (v.title.trim()) body.title = v.title.trim();
       body.body = v.body.trim();
@@ -125,13 +131,11 @@ function openCompose() {
       if (v.scope.trim()) body.scope = v.scope.trim();
       const tags = v.tags.split(",").map((s) => s.trim()).filter(Boolean);
       if (tags.length) body.tags = tags;
-      const conf = parseFloat(v.confidence);
-      if (v.confidence.trim() && Number.isFinite(conf)) body.confidence = conf;
       for (const k of ["expires_at", "trigger_at"]) {
         if (v[k].trim()) {
           const d = new Date(v[k].trim());
           if (Number.isNaN(d.getTime())) {
-            h.setError(t("mem.new.err.time", { f: k === "expires_at" ? t("mem.new.f.exp") : t("mem.new.f.trig") }));
+            h.setFieldError(k, t("mem.new.err.time", { f: k === "expires_at" ? t("mem.new.f.exp") : t("mem.new.f.trig") }));
             return;
           }
           body[k] = d.toISOString();
@@ -176,11 +180,11 @@ function render() {
   const scopeCtl = state.facets
     ? `<select class="lt-select" name="scope">
         <option value="">${t("mem.opt.all")}</option>
-        ${scopes.map((s) => `<option value="${esc(s)}"${filters.scope === s ? " selected" : ""}>${esc(s)}</option>`).join("")}
+        ${scopeOptions(scopes).map(([v, l]) => `<option value="${esc(v)}"${filters.scope === v ? " selected" : ""}>${esc(l)}</option>`).join("")}
         ${filters.scope && !scopes.includes(filters.scope)
-          ? `<option value="${esc(filters.scope)}" selected>${esc(filters.scope)}</option>` : ""}
+          ? `<option value="${esc(filters.scope)}" selected>${esc(scopeLabel(filters.scope))}</option>` : ""}
       </select>`
-    : `<input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="personal:default">`;
+    : `<input class="lt-input" name="scope" value="${esc(filters.scope)}" placeholder="${t("mem.ph.scope")}" autocomplete="off" list="scope-options">${scopeDatalistHtml("scope-options")}`;
 
   const filterBar = `
 <div class="lt-card" style="margin-bottom:16px">
@@ -227,7 +231,7 @@ function render() {
           <td class="strong" style="max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
             ${esc(m.title?.trim() || (m.body ?? "").slice(0, 46)) || t("mem.untitled")}</td>
           <td>${TYPE_TAG[m.type] ?? esc(m.type)}</td>
-          <td><code>${esc(m.scope)}</code></td>
+          <td>${scopeHtml(m.scope)}</td>
           <td>${STATUS_TAG[m.status] ?? esc(m.status)}</td>
           <td>${(m.confidence ?? 0).toFixed(2)}</td>
           <td class="text-body-3" style="white-space:nowrap">${relAt(m.created_at)}</td>

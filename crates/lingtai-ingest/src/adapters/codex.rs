@@ -130,10 +130,10 @@ impl AgentAdapter for CodexAdapter {
                     if let Some(serde_json::Value::Array(parts)) = payload.get("content") {
                         for p in parts {
                             let pt = p.get("type").and_then(serde_json::Value::as_str);
-                            if matches!(pt, Some("input_text") | Some("output_text")) {
-                                if let Some(t) = p.get("text").and_then(serde_json::Value::as_str) {
-                                    texts.push(t.to_string());
-                                }
+                            if matches!(pt, Some("input_text") | Some("output_text"))
+                                && let Some(t) = p.get("text").and_then(serde_json::Value::as_str)
+                            {
+                                texts.push(t.to_string());
                             }
                         }
                     }

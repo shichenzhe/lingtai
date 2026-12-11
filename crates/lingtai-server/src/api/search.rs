@@ -463,10 +463,10 @@ pub(super) async fn search(
                 }
                 // 低置信元信号（spec 2026-12-08-confidence-hint）：
                 // confident → 键缺席（additive 零漂移）
-                if let Some(h) = &hint {
-                    if let Ok(v) = serde_json::to_value(h) {
-                        body.as_object_mut().unwrap().insert("retrieval".into(), v);
-                    }
+                if let Some(h) = &hint
+                    && let Ok(v) = serde_json::to_value(h)
+                {
+                    body.as_object_mut().unwrap().insert("retrieval".into(), v);
                 }
                 (StatusCode::OK, Json(body)).into_response()
             }
@@ -498,10 +498,10 @@ pub(super) async fn search(
             let mut body = serde_json::json!({ "hits": dtos });
             // 低置信元信号（spec 2026-12-08-confidence-hint）：confident →
             // 键缺席（additive 零漂移）；explain 口同面
-            if let Some(h) = &hint {
-                if let Ok(v) = serde_json::to_value(h) {
-                    body.as_object_mut().unwrap().insert("retrieval".into(), v);
-                }
+            if let Some(h) = &hint
+                && let Ok(v) = serde_json::to_value(h)
+            {
+                body.as_object_mut().unwrap().insert("retrieval".into(), v);
             }
             if let Some(rq) = &rewritten_query {
                 body.as_object_mut().unwrap().insert(

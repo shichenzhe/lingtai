@@ -1,5 +1,6 @@
 # M103（R4-E1）生产镜像——单二进制哲学的补充交付物。
-# 构建级滚动 rust:1-slim-bookworm（锁死 1.85 会随依赖演进断构建）；
+# 构建级滚动 rust:1-slim-bookworm（Cargo.toml 的 rust-version 是锁定依赖集的
+# 地板，由 CLI 守卫测试校验；钉旧版本会随依赖演进断构建）；
 # glibc 承诺面在运行时层（bookworm-slim 2.36 ≥ M90 二进制的 2.35 基线）。
 # 设计：docs/specs/2026-12-06-lingtai-m103-deploy-ecosystem-design.md §一。
 # 取舍注记：不做依赖分层缓存（cargo-chef 类工具）——镜像构建频率低

@@ -648,9 +648,12 @@ impl AclRef<'_> {
         &self,
         scope: &str,
         visibility: Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.inner.upsert_scope_meta(scope, visibility, note).await
+        self.inner
+            .upsert_scope_meta(scope, visibility, name, note)
+            .await
     }
 
     pub async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {

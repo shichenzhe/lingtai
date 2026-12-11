@@ -348,7 +348,7 @@ async fn visible_predicate_m48_equivalent_across_backends_and_expressions() {
         b.upsert_team_member("team:eng", "bob", Role::Reader)
             .await
             .unwrap();
-        b.upsert_scope_meta("project:x", Visibility::Private, None)
+        b.upsert_scope_meta("project:x", Visibility::Private, None, None)
             .await
             .unwrap();
         b.set_acl("project:x", "carol", Role::Reader).await.unwrap();
@@ -456,7 +456,7 @@ async fn visible_predicate_underscore_root_isolation() {
         b.upsert_team_member("team:foo_bar", "bob", Role::Reader)
             .await
             .unwrap();
-        b.upsert_scope_meta("team:fooXbar", Visibility::Private, None)
+        b.upsert_scope_meta("team:fooXbar", Visibility::Private, None, None)
             .await
             .unwrap();
 

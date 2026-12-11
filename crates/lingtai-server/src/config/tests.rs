@@ -1497,6 +1497,175 @@ fn cluster_nginx_log_format_omits_query_string() {
     }
 }
 
+/// 集群栈故障转移时效：api 容器挂掉后其 IP 被回收，nginx 对该 peer
+/// 的 connect 是黑洞而非拒绝——缺省 `proxy_connect_timeout`（60s）下，
+/// 轮到该 peer 的请求要吊到 nginx 放弃才换台重试（实机冒烟：缺省下
+/// 10 次请求 2 次在客户端超时）。须显式设不超过 3s 的连接超时。
+#[test]
+fn cluster_nginx_connect_timeout_is_bounded() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/nginx.conf"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    let secs = raw
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("proxy_connect_timeout "))
+        .find_map(|v| v.trim_end_matches(';').trim().strip_suffix('s'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .expect("environments/cluster/nginx.conf 须显式设 proxy_connect_timeout（故障转移时效）");
+    assert!(
+        secs <= 3,
+        "proxy_connect_timeout 须 ≤3s（api 挂掉后及时换台）：{secs}s"
+    );
+}
+
+/// nginx 启动时解析 upstream 主机名：任一 api 容器不在（未起 / 正在重启）
+/// 即 `[emerg] host not found in upstream` 起不来（实机冒烟复现：停掉
+/// api-1 后重启 nginx 进重启循环）。故 api 须带 healthcheck，nginx 须等
+/// 两台 api 都健康再启动——把「拉起顺序」这条常见路径堵住；nginx 自身
+/// 重启撞上 api 缺席仍是开源 nginx 的已知边界（文档记档）。
+#[test]
+fn cluster_nginx_waits_for_healthy_apis() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/docker-compose.yml"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    let block = |name: &str| {
+        raw.split(&format!("\n  {name}:\n"))
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap_or_else(|| panic!("compose 须有 {name} 服务块"))
+            .to_string()
+    };
+    for api in ["lingtai-api-1", "lingtai-api-2"] {
+        assert!(
+            block(api).contains("healthcheck:"),
+            "{api} 须带 healthcheck：\n{}",
+            block(api)
+        );
+    }
+    let nginx = block("nginx");
+    assert_eq!(
+        nginx.matches("condition: service_healthy").count(),
+        2,
+        "nginx 须等两台 api 都健康再启动：\n{nginx}"
+    );
+}
+
+/// 生产样例的 db 卷挂载须匹配 ParadeDB 官方镜像的数据目录布局：PG18+ 的
+/// 镜像把数据放在 `/var/lib/postgresql/<major>/docker`，入口脚本拒收挂在
+/// `/var/lib/postgresql/data` 的卷（`paradedb/paradedb:latest` 在 2026-12
+/// 已是 PG19）——旧挂载路径下 db 起不来、整份样例不可用。
+#[test]
+fn production_sample_db_volume_uses_the_pg18_layout() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/compose/docker-compose.yml"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    let db = raw
+        .split("\n  db:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .expect("样例须有 db 服务块");
+    assert!(
+        db.contains(":/var/lib/postgresql\n"),
+        "db 卷须挂在 /var/lib/postgresql（PG18+ 布局，数据落在其下的版本子目录）：\n{db}"
+    );
+}
+
+/// 集群镜像零参启动契约：compose 不写 `command`，容器入口 = 镜像的
+/// ENTRYPOINT + CMD——镜像必须自带 `CMD ["serve", "--config", …]`，
+/// 否则起的是裸 `lingtai`（打印 help 退出码 2，`restart: always` 下成
+/// 重启循环）；配置文件由 compose 挂到 `/app/config.toml`，CMD 须显式
+/// 指向它（serve 无配置路径环境变量，缺省会退回 sqlite）。
+#[test]
+fn cluster_image_defaults_to_serve() {
+    let dockerfile = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/Dockerfile"
+    );
+    let raw = std::fs::read_to_string(dockerfile).unwrap();
+    let cmd = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("CMD "))
+        .expect(
+            "environments/cluster/Dockerfile 须有 CMD（compose 不写 command——零参启动即 serve）",
+        );
+    // JSON 数组形态的引号内片段（split 后奇数位）
+    let args: Vec<&str> = cmd.split('"').skip(1).step_by(2).collect();
+    assert_eq!(
+        args.first().copied(),
+        Some("serve"),
+        "CMD 须启动 serve 子命令：{cmd}"
+    );
+    let compose = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/docker-compose.yml"
+    );
+    let compose = std::fs::read_to_string(compose).unwrap();
+    assert!(
+        compose.contains(":/app/config.toml:ro"),
+        "compose 须把共享配置挂到 /app/config.toml"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--config", "/app/config.toml"]),
+        "CMD 须经 --config 指向 compose 挂载点 /app/config.toml：{cmd}"
+    );
+}
+
+/// 集群镜像须能用 classic builder 构建：参考开发机的 docker CLI 不带
+/// buildx 组件，BuildKit 不可用——`RUN --mount=type=cache` 这类
+/// BuildKit 专用语法会让 README 的构建命令直接失败（与根 Dockerfile
+/// 「不做依赖分层缓存」的取舍同口径）。
+#[test]
+fn cluster_image_builds_without_buildkit() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/Dockerfile"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    for (i, line) in raw.lines().enumerate() {
+        let code = line.split('#').next().unwrap_or("");
+        assert!(
+            !code.contains("--mount=") && !code.contains("# syntax="),
+            "第 {} 行用了 BuildKit 专用语法（classic builder 构建失败）：{line}",
+            i + 1
+        );
+    }
+}
+
+/// 集群栈的 db 与测试矩阵同镜像：`lingtai-pg17-all`（PG17 + pg_search
+/// 0.27 + AGE + vector，经典数据目录布局）。第三方浮动 tag 会随上游
+/// 换代断栈——`paradedb/paradedb:latest` 在 2026-12 已是 PG19 镜像，
+/// 入口脚本拒收挂在 `/var/lib/postgresql/data` 的卷，db 起不来、整栈
+/// 不可用。
+#[test]
+fn cluster_db_uses_the_tested_pg_image() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/docker-compose.yml"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    let db = raw
+        .split("\n  db:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .expect("compose 须有 db 服务块");
+    assert!(
+        db.contains("image: lingtai-pg17-all:latest"),
+        "db 须用测试矩阵同镜像 lingtai-pg17-all：\n{db}"
+    );
+    assert!(
+        db.contains("shared_preload_libraries=pg_search"),
+        "pg_search 须预加载：\n{db}"
+    );
+}
+
 // ---- 工厂：backend 分流与报错文案（R-M3-1：明确报错，不静默回退） ----
 
 /// 三态其三：backend=postgres 而 dsn 缺失 → 明确报错（不碰 PG 即可断言）。

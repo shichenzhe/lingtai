@@ -15,10 +15,12 @@
 
 pub mod direct;
 pub mod extract;
+pub mod judge;
 pub mod rest;
 
 pub use direct::{DirectBackend, capture_event};
 pub use extract::{AddExtractor, ExtractCfg, ExtractedFact};
+pub use judge::{ConfidenceJudge, DEFAULT_ADD_CONFIDENCE, JudgeInput, LlmConfidenceJudge};
 mod source_view;
 pub use rest::{RestBackend, SearchError, auth_headers};
 
@@ -372,9 +374,9 @@ pub struct MemoryAddRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
-    /// 用户写入面自动审（governance auto_approve）：可选置信度——
-    /// additive 键（expires_at 同款先例；不传 = 0.5 既有行为
-    /// 零漂移）。DirectBackend 注入 policy 时作为阈值判定输入。
+    /// **已忽略**（保留键兼容既有调用方）：写入面的置信度不采信客户端
+    /// 自报值——由服务端判定器给分，无判定器取缺省 0.5（见
+    /// [`crate::judge`]）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
     /// （spec §三）可选到期触发时刻（RFC3339）——
@@ -689,16 +691,16 @@ fn scope_is_own(scope: &str, user: &str) -> bool {
 /// 锁定（MCP 面 team ACL 递延，共享库读写走 REST 面
 /// reader/writer 门）。超管/无身份 → Ok（现状自由）。
 fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<(), ErrorData> {
-    if let Some(m) = identity.0.as_ref().filter(|m| !m.is_super) {
-        if !scope_is_own(scope, &m.user) {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，记忆 {id}（scope {scope}）不在可访问范围",
-                    sub = m.user
-                ),
-                None,
-            ));
-        }
+    if let Some(m) = identity.0.as_ref().filter(|m| !m.is_super)
+        && !scope_is_own(scope, &m.user)
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，记忆 {id}（scope {scope}）不在可访问范围",
+                sub = m.user
+            ),
+            None,
+        ));
     }
     Ok(())
 }
@@ -868,10 +870,10 @@ impl MemServer {
         identity: &IdentityPart,
         id: &str,
     ) -> Result<(), ErrorData> {
-        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            if let Some(row) = self.backend.get(id).await.map_err(err_data)? {
-                ensure_row_scope(identity, id, &row.scope)?;
-            }
+        if identity.0.as_ref().is_some_and(|m| !m.is_super)
+            && let Some(row) = self.backend.get(id).await.map_err(err_data)?
+        {
+            ensure_row_scope(identity, id, &row.scope)?;
         }
         Ok(())
     }
@@ -923,8 +925,8 @@ struct MemoryAddParams {
     tags: Option<Vec<String>>,
     #[serde(default)]
     sources: Option<Vec<String>>,
-    /// 用户写入面自动审：可选置信度（additive 键，不传 = 0.5 既有行为
-    /// 零漂移）——DirectBackend 注入 policy 时作阈值判定输入。
+    /// 已忽略——置信度由服务端判定（配了模型则模型判定，否则取 0.5），
+    /// 不要自报。保留此参数只为兼容旧调用方。
     #[serde(default)]
     confidence: Option<f64>,
     /// 记忆级 TTL 的可选绝对过期时刻（RFC3339）——
@@ -1163,29 +1165,31 @@ impl MemServer {
         // 逐条核行 scope（防 memory_add sources 手工植入他人指针后经聚合
         // 下钻泄漏；rest 面由 serve reader ACL 403 硬 Err 同构）。超管/
         // 无身份零额外回表（现状零漂移）。
-        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            if let Some(r) = resp.0.as_ref() {
-                for e in &r.sources {
-                    if e.kind != "memory" {
-                        continue;
-                    }
-                    if let Some(tid) = e.id.as_deref() {
-                        if let Some(row) = self.backend.get(tid).await.map_err(err_data)? {
-                            ensure_row_scope(&identity, tid, &row.scope)?;
-                        }
-                    }
+        if identity.0.as_ref().is_some_and(|m| !m.is_super)
+            && let Some(r) = resp.0.as_ref()
+        {
+            for e in &r.sources {
+                if e.kind != "memory" {
+                    continue;
+                }
+                if let Some(tid) = e.id.as_deref()
+                    && let Some(row) = self.backend.get(tid).await.map_err(err_data)?
+                {
+                    ensure_row_scope(&identity, tid, &row.scope)?;
                 }
             }
         }
         Ok(resp)
     }
 
-    /// 新增记忆：status=pending、confidence=0.5；scope 缺省用服务器默认 scope。
+    /// 新增记忆：status=pending；confidence 由服务端判定（配了模型则模型
+    /// 判定，否则取 0.5——客户端自报值不采信）；scope 缺省用服务器默认
+    /// scope。
     /// 非超管身份下 scope 被 [`resolve_scope`] 单点钳制
     /// （缺省回填 `personal:<sub>`、显式越界 invalid_params——不静默改写）。
     #[tool(
         name = "memory_add",
-        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending)."
+        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it."
     )]
     async fn memory_add(
         &self,
@@ -1354,7 +1358,7 @@ impl MemServer {
     /// 对齐）。
     #[tool(
         name = "skill_list",
-        description = "List available skills projected from your active procedural memories — the same catalog `lingtai gen --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
+        description = "List available skills projected from your active procedural memories — the same catalog `lingtai generate --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
     )]
     async fn skill_list(
         &self,
@@ -1400,7 +1404,7 @@ impl MemServer {
     /// 同款）。
     #[tool(
         name = "skill_read",
-        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai gen --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
+        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai generate --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
     )]
     async fn skill_read(
         &self,
@@ -1867,11 +1871,10 @@ impl ServerHandler for MemServer {
                     // 敛，重订阅重置游标，漏推无累积）。Minor-4：未承诺
                     // resourcesListChanged 的订阅（per-URI-only）预闸跳过
                     // ——sink 必拒（NotificationNotAccepted），省帧省 warn。
-                    if list_changed && list_changed_promised {
-                        if let Err(e) = context.sink().notify_resource_list_changed().await {
+                    if list_changed && list_changed_promised
+                        && let Err(e) = context.sink().notify_resource_list_changed().await {
                             tracing::warn!(error = %e, "resource_list_changed 推送失败：本跳跳过");
                         }
-                    }
                     for uri in &updated {
                         if let Err(e) = context.sink().notify_resource_updated(uri).await {
                             tracing::warn!(error = %e, uri = %uri,

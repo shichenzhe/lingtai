@@ -156,6 +156,12 @@ signing_key = "<openssl rand -base64 48>" # 强制 ≥32 字节
 token_ttl_secs = 3600                   # 可选（本即缺省值）
 ```
 
+### 2.3 机密主密钥（[security]）
+
+| Section.key | 缺省 | 说明 |
+|---|---|---|
+| `security.secrets_key` | 未设 = `<data_dir>/secrets.key` | 加密**存库机密**的主密钥——目前是 Web UI（`/app/settings`，见 [docs/api.zh-CN.md](api.zh-CN.md) §1.8）保存的模型接入设置。取值为 64 位 hex，或 base64 的 32 字节。未设 = 首次使用时在数据目录自动生成密钥文件（0600）。**密钥文件须随数据库一起备份**——换了密钥，库内设置无法解密（服务回退配置文件基线并提示文档不可读，重新保存即可覆盖恢复）。多节点部署须在每个节点显式配置同一把密钥：密钥文件按主机各管各的，数据库是共享的 |
+
 ## 3. 存储（[storage] / [storage.postgres] / [storage.graph]）
 
 | 节.键 | 缺省 | 说明 |
@@ -191,6 +197,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错 |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取 + session 图片回填的 VLM 图片描述——详见下文 |
+
+**在界面上覆盖**——五个槽位也可以不写配置文件，改在 `/app/settings` 页填写：取值存库（用 `[security] secrets_key` 主密钥加密，见 §2.3），**按槽整份覆盖**配置文件的对应段；配置文件仍是基线，清除某槽的覆盖即回到基线。保存后**重启服务才生效**（页面会标出待生效的槽位）；嵌入模型的 `dims` 锁定为库内向量维度。每个槽位带「测试连接」——发一次最小真实请求，不落库。
 
 **chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / cross_check（encode 内挂的 on-write 钩子）/ entity / link / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 
@@ -239,7 +247,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值 |
-| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若 `confidence >= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（投影为 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
+| `governance.judge_confidence` | `true` = 开 | 写入面置信度判定。REST save / MCP memory_add **不采信客户端自报的 `confidence`**：开关开且配了 `[llm.chat]` 时，写入当次由模型给分并落库（该分再参与 `auto_approve_min_confidence` 自动审）；开关关或没有主模型时取缺省 0.5。判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。Web UI 不提供置信度输入 |
+| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（投影为 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
 | `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-1（排除自命中、仅 active 行），分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流 |
 | `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
 | `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数）；低于此值原文直通，不调 LLM |
@@ -343,8 +352,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.transcript_render` | `full` | transcript snippet 渲染模式：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益；未知值解析即拒。**消融读数：full 对 QA 为 −0.92pp 判负——QA 最优位形配 `plain`（full 的保留立场是渲染零漂移，非检索增益）** |
 | `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点——≤0/NaN/inf 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
-| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。读数存档：testing.zh-CN.md §3.2/§C1 |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署重启时 TOML 报 unknown key——删除该两行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
+| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署**不会报错**：`[search]` 不拒未知键，残留行被静默接受、无任何效果——删除即可。读数存档：testing.zh-CN.md §3.2/§C1 |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**不会报错**：`[search]` 不拒未知键，残留行被静默接受、无任何效果——删除即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
 
 ## 14. MCP 面（[mcp]）
 
@@ -423,7 +432,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），watch 守护进程这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
-**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）。全部快速失败——TOML unknown-key 或启动报错，绝不静默接受。
+**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键则不然：`[search]` 忽略未知键，残留行被静默接受、无任何效果。
+
+**未知键**：只有 `[auth]` 与 `[search.type_weights]` 拒收未识别键（`deny_unknown_fields`——在这两处拼错键会让 TOML 解析失败）。其余各段一律忽略：拼错或已废弃的键照常解析通过，不报错、不打日志，缺省值照常生效。改完配置文件后请对照本文各表核对键名，不要指望启动报错来兜底。
 
 ---
 

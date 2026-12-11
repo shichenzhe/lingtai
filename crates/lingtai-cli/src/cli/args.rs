@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::cli::commands::memories::import_mem::parsers::Format;
 
 #[derive(Debug, Parser)]
-#[command(name = "lingtai", version, about = "LingTai M1 记忆服务 CLI", long_about = None)]
+#[command(name = "lingtai", version, about = "LingTai 记忆服务 CLI", long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -82,8 +82,8 @@ pub enum MemoryCommand {
     Get(GetArgs),
     /// 打印 scope 索引视图（MEMORY.md 列表文本，原文无前后缀）
     View(ViewArgs),
-    /// 画像正文预载（user 型记忆紧凑渲染——session-start hook 注入面，
-    /// spec 2026-12-08-profile-preload：确定性预取，画像恒相关）
+    /// 画像正文预载（user 型记忆紧凑渲染——session-start hook 注入面：
+    /// 确定性预取，画像恒相关）
     Profile(ProfileArgs),
     /// 他牌记忆/rules 导入（mirror/cursor-rules/windsurf/clinerules/
     ///   agents-md 五格式 + auto 嗅探；入库走 upsert-by-source 直 active；
@@ -96,7 +96,7 @@ pub enum MemoryCommand {
 /// 底账域子命令（transcripts 会话采集导入）。
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
-    /// Agent session 历史导入（多 Agent 采集，spec 2026-11-23；--dry-run 只打印摘要）
+    /// Agent session 历史导入（多 Agent 采集；--dry-run 只打印摘要）
     Ingest(IngestArgs),
 }
 
@@ -451,7 +451,7 @@ pub struct PullArgs {
     pub config: Option<PathBuf>,
 }
 
-/// judge 判分口径（M98 对照臂）：strict = 严格 0/1（自家回归护栏，
+/// judge 判分口径：strict = 严格 0/1（自家回归护栏，
 /// 缺省零漂移）；lenient = judge 输出数值 ≥0.5 计对（Mem0 公开基准
 /// 口径——宽松对照臂，仅用于公开可比读数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -461,7 +461,7 @@ pub enum JudgeForm {
 }
 
 impl JudgeForm {
-    /// 报告 `qa_judge.judge_form` 溯源值（strict_0_1 沿 M58 键值）。
+    /// 报告 `qa_judge.judge_form` 溯源值。
     pub fn report_key(self) -> &'static str {
         match self {
             Self::Strict => "strict_0_1",
@@ -532,7 +532,7 @@ pub struct EvalArgs {
     /// 收敛；0=不等待）
     #[arg(long, default_value_t = 0)]
     pub warmup_secs: u64,
-    /// PG 评测库 DSN（2026-11-25 PG 形态评测）：eval 临时 serve 起在
+    /// PG 评测库 DSN：eval 临时 serve 起在
     /// postgres 后端（[storage.postgres] dsn=此值，bm25 缺省 pg_search、
     /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
     /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
@@ -548,7 +548,7 @@ pub struct EvalArgs {
     /// LOCOMO temporal 类单列；无 subset 查询不进桶）——随本旗标恒出
     #[arg(long)]
     pub qa_judge: bool,
-    /// judge 判分口径（M98 对照臂）：缺省 strict——严格 0/1 打分是自家
+    /// judge 判分口径：缺省 strict——严格 0/1 打分是自家
     /// 回归护栏零漂移；lenient = 数值 ≥0.5 计对（Mem0 公开基准口径），
     /// 公开可比读数专用，不替代严格臂作回归口径；仅 --qa-judge 开时
     /// 生效；报告 qa_judge.judge_form 键相应取 strict_0_1 /
@@ -589,7 +589,7 @@ pub struct EvalArgs {
     /// 检索打分（r@k/MRR）不受影响
     #[arg(long)]
     pub qa_context_top: Option<usize>,
-    /// QA 干扰收益实证（k-sweep 臂，spec 2026-12-08-context-sweep）：同一
+    /// QA 干扰收益实证（k-sweep 臂）：同一
     /// 检索命中集只变进上下文条数——逐 k 值重跑 gen+judge，报告
     /// qa_judge.context_sweep 段（per-k accuracy + delta_vs_first，非单调
     /// = 干扰在场证据；供上下文打包决策供数）。逗号列表 free-form
@@ -602,7 +602,7 @@ pub struct EvalArgs {
         value_delimiter = ','
     )]
     pub qa_context_sweep: Option<Vec<usize>>,
-    /// 记忆 bisect（as-of 逐点归因，spec 2026-12-09-memory-bisect）：
+    /// 记忆 bisect（as-of 逐点归因）：
     /// RFC3339 逗号列表（如 --bisect 2026-11-01T00:00:00Z,2026-12-01T00:00:00Z）
     /// ——逐点以 until=ts 过滤 created_at 重跑检索打分，报告 bisect 段
     /// （per-ts MRR/recall + 相邻 delta + 噪声带标注——|Δ| < 3.2pp 记
@@ -627,7 +627,7 @@ pub struct EvalArgs {
     /// 复用面跳过（段播种无 pending 语义）
     #[arg(long, value_enum, default_value = "memory")]
     pub sow: SowMode,
-    /// encode 产出质量评测臂（批 16）：金标对照 LLM-judge 四态判分 →
+    /// encode 产出质量评测臂：金标对照 LLM-judge 四态判分 →
     /// 三读数（gold_recall/precision/empty_case_pass）。真 LLM 显式跑
     /// （读数不进 CI）；与 --suite/--dataset-file/--sow 互斥。
     #[arg(long, conflicts_with_all = &["suite", "dataset_file", "sow"])]
@@ -640,7 +640,7 @@ pub struct EvalArgs {
     /// 与全部评测旗标互斥。
     #[arg(long, conflicts_with_all = &["encode_quality", "suite", "dataset_file", "sow"])]
     pub draft_gold: Option<std::path::PathBuf>,
-    /// 裁决回放臂（spec 2026-12-08-adjudication-replay）：conflicts 已裁决
+    /// 裁决回放臂：conflicts 已裁决
     /// on_write_suspect 双侧样本回放 cross_check 判定 → 粗/细一致率 +
     /// 时间分层 + 分歧清单（prompt 改版判例遵循率回归门）。语料运行时
     /// 构建（滚动补充）；真 LLM 显式跑——LINGTAI_EVAL_EXTRA_TOML 带
@@ -780,6 +780,120 @@ impl From<LogLevel> for tracing::Level {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// 内部标签识别：里程碑编号（M1 / M98）、批次（批 16）、spec 名
+    /// （spec 2026-12-08-…）、裁决编号（R-M76-4）。`BM25` 这类字母前缀
+    /// 的 M+数字不算。
+    fn internal_label(line: &str) -> Option<&'static str> {
+        for (needle, kind) in [
+            ("spec 20", "spec 名"),
+            ("批 ", "批次编号"),
+            ("R-M", "裁决编号"),
+        ] {
+            if line.contains(needle) {
+                return Some(kind);
+            }
+        }
+        let b = line.as_bytes();
+        for (i, &c) in b.iter().enumerate() {
+            if c != b'M' || i == 0 || b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' {
+                continue;
+            }
+            let digits = b[i + 1..]
+                .iter()
+                .take_while(|&&d| d.is_ascii_digit())
+                .count();
+            let after = b.get(i + 1 + digits).copied();
+            if (1..=3).contains(&digits)
+                && after.is_none_or(|a| !(a.is_ascii_alphanumeric() && a != b'_'))
+            {
+                return Some("里程碑编号");
+            }
+        }
+        None
+    }
+
+    /// `--help` 是用户面：不得出现内部里程碑 / 批次 / spec 标签——读者
+    /// 无从解读，且随版本演进变成错误线索。全命令树（短帮助 + 长帮助）。
+    #[test]
+    fn help_text_carries_no_internal_milestone_labels() {
+        use clap::CommandFactory as _;
+        fn check(cmd: &mut clap::Command, offenders: &mut Vec<String>) {
+            for help in [cmd.render_help(), cmd.render_long_help()] {
+                for line in help.to_string().lines() {
+                    if let Some(kind) = internal_label(line) {
+                        offenders.push(format!(
+                            "`lingtai … {}` 的 --help 含{kind}：{line}",
+                            cmd.get_name()
+                        ));
+                    }
+                }
+            }
+            for sub in cmd.get_subcommands_mut() {
+                check(sub, offenders);
+            }
+        }
+        let mut offenders = Vec::new();
+        check(&mut Cli::command(), &mut offenders);
+        assert!(offenders.is_empty(), "\n{}", offenders.join("\n"));
+    }
+
+    /// lingtai-mcp 源码串（工具描述、目录渲染提示）里以 `lingtai <子命令>`
+    /// 指路的命令必须真实存在——agent 会照描述去跑，指向不存在的命令
+    /// 等于指路失效（clap 命令树是命令名的唯一事实源）。
+    #[test]
+    fn mcp_cli_hints_name_real_subcommands() {
+        use clap::CommandFactory as _;
+        let known: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        let mut stack = vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("lingtai-mcp")
+                .join("src"),
+        ];
+        let mut checked = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)
+                .expect("lingtai-mcp/src 可读")
+                .flatten()
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).expect("源文件应为 UTF-8");
+                for (i, line) in src.lines().enumerate() {
+                    let mut rest = line;
+                    while let Some(pos) = rest.find("`lingtai ") {
+                        let after = &rest[pos + "`lingtai ".len()..];
+                        let word: String = after
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .collect();
+                        checked += 1;
+                        assert!(
+                            known.contains(&word),
+                            "{}:{} 指向不存在的 CLI 命令 `lingtai {word}`（现有：{known:?}）",
+                            path.display(),
+                            i + 1
+                        );
+                        rest = after;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 4,
+            "扫描面异常：只找到 {checked} 处 `lingtai <cmd>` 提示"
+        );
+    }
 
     #[test]
     fn log_level_defaults_to_warn() {

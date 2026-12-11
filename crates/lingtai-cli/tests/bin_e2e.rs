@@ -235,11 +235,10 @@ async fn serve_sigterm_graceful_shutdown_drains_inflight_request() {
             reqwest::get(format!("http://127.0.0.1:{port}/api/index")).await
         })
         .await
+            && r.status().as_u16() == 200
         {
-            if r.status().as_u16() == 200 {
-                ready = true;
-                break;
-            }
+            ready = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -363,11 +362,10 @@ async fn serve_second_signal_exits_immediately_during_drain() {
             reqwest::get(format!("http://127.0.0.1:{port}/api/index")).await
         })
         .await
+            && r.status().as_u16() == 200
         {
-            if r.status().as_u16() == 200 {
-                ready = true;
-                break;
-            }
+            ready = true;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -448,10 +446,9 @@ async fn wait_serve_ready(port: u16) -> bool {
             reqwest::get(format!("http://127.0.0.1:{port}/api/index")).await
         })
         .await
+            && r.status().as_u16() == 200
         {
-            if r.status().as_u16() == 200 {
-                return true;
-            }
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -733,10 +730,9 @@ async fn wait_login_page_ready(port: u16) -> bool {
             reqwest::get(format!("http://127.0.0.1:{port}/login")).await
         })
         .await
+            && r.status().as_u16() == 200
         {
-            if r.status().as_u16() == 200 {
-                return true;
-            }
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

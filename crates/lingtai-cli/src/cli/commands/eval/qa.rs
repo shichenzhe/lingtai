@@ -181,13 +181,12 @@ pub(super) fn parse_judge_form(out: &str, lenient: bool) -> (f64, bool) {
         "0" => return (0.0, true),
         _ => {}
     }
-    if lenient {
-        if let Some(v) = out
+    if lenient
+        && let Some(v) = out
             .split_whitespace()
             .find_map(|w| w.trim_end_matches(['.', ',']).parse::<f64>().ok())
-        {
-            return (if v >= 0.5 { 1.0 } else { 0.0 }, true);
-        }
+    {
+        return (if v >= 0.5 { 1.0 } else { 0.0 }, true);
     }
     (0.0, false)
 }

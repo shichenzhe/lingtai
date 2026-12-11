@@ -1,58 +1,58 @@
-// Webhooks 订阅管理（AntD 风格静态前端）：工具栏搜索 + 模态建订 + 启停/回放/删除
+// Webhook 订阅管理（AntD 风格静态前端）：工具栏筛选 + 订阅清单 + 建订 / 编辑
+// 标准弹框 + 启停 / 回放 / 删除。
 // 数据面：GET+POST /api/webhooks；PATCH+DELETE /api/webhooks/{id}；
-//        POST /api/webhooks/{id}/replay {after?}（游标回拨重投）
-import { $, api, esc, init, message, confirmAction, busy, modalForm, showSecret } from "./common.js";
+//        POST /api/webhooks/{id}/replay（游标回拨重投）；
+//        GET /api/events/kinds（事件类型目录：多选项与中文名称的单源）。
+// 事件类型是可搜索多选：各分类一组（组首是「全部…事件」通配），中文名称
+// 在前、线值在后；目录外的自定义类型走「其它类型」输入。
+import { $, api, esc, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle } from "./common.js";
 import { t } from "./i18n.js";
 
-const state = { rows: [], loading: false };
-const filters = { q: "", kind: "", status: "" };
+const state = { rows: [], domains: [], loading: false };
+const filters = { q: "", domain: "", status: "" };
 
 const app = init({
   active: "/app/webhooks", area: t("nav.group.admin"), crumb: t("nav.webhooks"),
   title: t("nav.webhooks"),
-  });
+});
 const { guard } = app;
 
-const KIND_FAMILIES = [
-  ["memories.*", t("wh.fam.memories")],
-  ["memory.*", t("wh.fam.memory")],
-  ["dream.*", t("wh.fam.dream")],
-  ["handoff.*", t("wh.fam.handoff")],
-  ["conflicts.*", t("wh.fam.conflicts")],
-  ["user.*", t("wh.fam.user")],
-  ["team.*", t("wh.fam.team")],
-];
 const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
+// 线值首段 = 分类（域）
+const domainOf = (kind) => String(kind ?? "").split(".")[0];
 
 async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    state.rows = await api("/api/webhooks");
+    const [rows] = await Promise.all([api("/api/webhooks"), loadKindCatalog()]);
+    state.rows = rows;
+    state.domains = [...new Set(rows.flatMap((w) => (w.kinds ?? []).map(domainOf)))];
     state.loading = false;
     render();
   });
   if (state.loading) state.loading = false;
 }
 
-function filtered() {
-  return state.rows.filter((w) =>
-    (!filters.q || w.url.includes(filters.q.trim())) &&
-    (!filters.kind || (w.kinds ?? []).includes(filters.kind)) &&
-    (!filters.status || (filters.status === "enabled" ? w.enabled : !w.enabled)));
-}
+// 订阅落在某分类下：勾了该分类的通配或任一精确类型；订阅全部事件的
+// 订阅（kinds 为空）在按分类筛选时不出现
+const inDomain = (w, d) => (w.kinds ?? []).some((k) => domainOf(k) === d);
+const matches = (w) =>
+  (!filters.q || w.url.includes(filters.q.trim()))
+  && (!filters.domain || inDomain(w, filters.domain))
+  && (!filters.status || (filters.status === "enabled" ? w.enabled : !w.enabled));
 
 function render() {
-  const rows = filtered();
+  const rows = state.rows.filter(matches);
   const table = rows.length
     ? `<div class="lt-tablewrap"><table class="lt-table">
       <thead><tr><th>${t("wh.h.url")}</th><th>${t("wh.h.kinds")}</th><th>${t("wh.h.status")}</th><th>${t("wh.h.secret")}</th>
         <th>${t("wh.h.cursor")}</th><th>${t("wh.h.created")}</th><th style="text-align:right">${t("wh.h.op")}</th></tr></thead>
       <tbody>${rows.map((w) => `
-        <tr>
+        <tr data-id="${esc(w.id)}">
           <td class="strong" style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${esc(w.url)}">${esc(w.url)}</td>
           <td>${w.kinds?.length
-            ? w.kinds.map((k) => `<span class="lt-tag blue no-dot">${esc(k)}</span>`).join(" ")
+            ? w.kinds.map((k) => kindHtml(k)).join(" ")
             : `<span class="text-body-3">${t("wh.all.events")}</span>`}</td>
           <td>${w.enabled
             ? `<span class="lt-tag green">${t("wh.tag.enabled")}</span>`
@@ -83,8 +83,8 @@ function render() {
     <div class="lt-field grow"><label>${t("wh.f.url")}</label>
       <input class="lt-input" name="q" value="${esc(filters.q)}" placeholder="${t("wh.ph.url")}"></div>
     <div class="lt-field"><label>${t("wh.f.kind")}</label>
-      <select class="lt-select" name="kind"><option value="">${t("wh.opt.all")}</option>${
-        KIND_FAMILIES.map(([v, l]) => `<option value="${v}"${filters.kind === v ? " selected" : ""}>${t("wh.fam.opt", { label: esc(l), value: esc(v) })}</option>`).join("")}</select></div>
+      <select class="lt-select" name="domain"><option value="">${t("wh.opt.all")}</option>${
+        state.domains.map((d) => `<option value="${esc(d)}"${filters.domain === d ? " selected" : ""}>${esc(kindTitle(`${d}.*`))}</option>`).join("")}</select></div>
     <div class="lt-field"><label>${t("wh.f.status")}</label>
       <select class="lt-select" name="status">
         <option value="">${t("wh.opt.all")}</option>
@@ -99,59 +99,54 @@ function render() {
 `;
 
   const rst = $("btn-reset");
-  if (rst) rst.onclick = () => { filters.q = ""; filters.kind = ""; filters.status = ""; render(); };
+  if (rst) rst.onclick = () => { filters.q = ""; filters.domain = ""; filters.status = ""; render(); };
   const tb = $("toolbar");
   if (tb) tb.onsubmit = (ev) => {
     ev.preventDefault();
     const f = new FormData(ev.target);
     filters.q = String(f.get("q") ?? "");
-    filters.kind = f.get("kind") ?? "";
+    filters.domain = f.get("domain") ?? "";
     filters.status = f.get("status") ?? "";
     render();
   };
 }
 
-/* ---------- 建订 / 编辑模态 ---------- */
+/* ---------- 建订 / 编辑弹框 ---------- */
 
 function openForm(w) {
+  const { options, groups } = kindPicker();
   modalForm({
     title: w ? t("wh.edit.title", { url: esc(w.url.slice(0, 36)) }) : t("wh.new.title"),
-    icon: w ? "✎" : "✚",
-    okText: w ? t("common.save") : t("wh.new.ok"),
     fields: [
-      { name: "url", label: t("wh.f.url.full"), required: true, value: w?.url, span: 2,
-        placeholder: "https://example.invalid/hook" },
-      { name: "kinds", label: t("wh.f.kinds.full"), type: "checks",
-        options: KIND_FAMILIES.map(([v, l]) => [v, t("wh.fam.opt", { label: esc(l), value: esc(v) })]),
-        value: w ? (w.kinds ?? []).filter((k) => k.endsWith(".*")) : [], span: 2 },
-      { name: "extra", label: t("wh.f.extra"), value: w
-        ? (w.kinds ?? []).filter((k) => !k.endsWith(".*")).join(",") : "", span: 2,
-        placeholder: "memories.approved" },
-      ...(w ? [] : [{ name: "secret", label: t("wh.f.secret"), span: 2,
-        placeholder: t("wh.ph.secret") }]),
+      { name: "url", label: t("wh.f.url.full"), required: true, value: w?.url, html_type: "url",
+        placeholder: "https://example.invalid/hook", invalid: t("wh.err.url") },
+      { name: "kinds", label: t("wh.f.kinds"), type: "multiselect", options, groups,
+        value: w?.kinds ?? [], placeholder: t("wh.ph.kinds"), hint: t("wh.hint.kinds") },
+      { name: "extra", label: t("wh.f.extra"), value: "", placeholder: "custom.thing",
+        hint: t("wh.hint.extra") },
+      ...(w ? [] : [{ name: "secret", label: t("wh.f.secret"), placeholder: t("wh.ph.secret") }]),
     ],
     onSubmit: async (v, h) => {
+      // 勾选项 + 自定义类型合并去重
       const kinds = [...new Set([
-        ...(v.kinds ?? []),
+        ...v.kinds,
         ...String(v.extra ?? "").split(",").map((s) => s.trim()).filter(Boolean),
       ])];
-      try {
-        if (w) {
-          await api(`/api/webhooks/${encodeURIComponent(w.id)}`, {
-            method: "PATCH", body: JSON.stringify({ url: v.url.trim(), kinds }),
-          });
-          message(t("wh.edit.done"));
-        } else {
-          const secretRaw = String(v.secret ?? "").trim();
-          const r = await api("/api/webhooks", {
-            method: "POST",
-            body: JSON.stringify({ url: v.url.trim(), kinds, secret: secretRaw || undefined }),
-          });
-          showSecret(t("wh.secret", { url: esc(r.url.slice(0, 40)) }), r.secret);
-        }
-        h.close();
-        await reload();
-      } catch (e) { h.setError(e.message); }
+      if (w) {
+        await api(`/api/webhooks/${encodeURIComponent(w.id)}`, {
+          method: "PATCH", body: JSON.stringify({ url: v.url.trim(), kinds }),
+        });
+        message(t("wh.edit.done"));
+      } else {
+        const secretRaw = String(v.secret ?? "").trim();
+        const r = await api("/api/webhooks", {
+          method: "POST",
+          body: JSON.stringify({ url: v.url.trim(), kinds, secret: secretRaw || undefined }),
+        });
+        showSecret(t("wh.secret", { url: esc(r.url.slice(0, 40)) }), r.secret);
+      }
+      h.close();
+      await reload();
     },
   });
 }

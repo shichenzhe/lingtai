@@ -4,7 +4,7 @@
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
 // M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」五段
 // （auto_review/feedback/auth/prospective/llm_usage——additive 逐节隐去）。
-import { $, api, esc, init, relAt } from "./common.js";
+import { $, api, esc, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, scopeLabel } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { loading: false, data: null, runs: null };
@@ -46,9 +46,12 @@ async function reload() {
   render();
   await guard(async () => {
     // stats 主面与 runs 并行（allSettled——runs 失败只隐去本段，主面照常）
+    // 名称表（范围 / 事件类型）一并预取：失败不拖垮主面（名称回落线值）
     const [statsRes, runsRes] = await Promise.allSettled([
       api("/api/stats"),
       api("/api/dream/runs?limit=10"),
+      loadScopeNames(),
+      loadKindCatalog(),
     ]);
     state.runs = runsRes.status === "fulfilled" && Array.isArray(runsRes.value)
       ? runsRes.value
@@ -116,10 +119,10 @@ function runDetailRow(rid) {
     const dist = {};
     for (const p of ent.data.passes) dist[p.kind] = (dist[p.kind] ?? 0) + 1;
     const kindRows = Object.entries(dist).map(([k, n]) =>
-      `<tr><td><code>${esc(k)}</code></td><td class="text-body-3">${n}</td></tr>`).join("");
+      `<tr><td><span data-kind="${esc(k)}" title="${esc(k)}">${esc(kindTitle(k))}</span></td><td class="text-body-3">${n}</td></tr>`).join("");
     const errs = errPasses(ent.data);
     const errHtml = errs.length
-      ? errs.map((p) => `<div class="text-body-3" style="margin:6px 0 2px"><code>${esc(p.kind)}</code> · ${relAt(p.at)}</div>
+      ? errs.map((p) => `<div class="text-body-3" style="margin:6px 0 2px"><span data-kind="${esc(p.kind)}" title="${esc(p.kind)}">${esc(kindTitle(p.kind))}</span> · ${relAt(p.at)}</div>
         <pre class="lt-pre">${esc(JSON.stringify(p.payload ?? {}, null, 2))}</pre>`).join("")
       : `<div class="text-body-3">${t("stat.runs.noerr")}</div>`;
     inner = `
@@ -192,7 +195,7 @@ function render() {
     const p = d.dream?.[k];
     const body = p == null
       ? `<span class="lt-tag default no-dot">${t("stat.pass.notrun")}</span>`
-      : `<span class="lt-tag green no-dot">owner ${esc(p.owner ?? "—")}</span>
+      : `<span class="lt-tag green no-dot" title="${esc(p.owner ?? "")}">${esc(scopeLabel(p.owner ?? "—"))}</span>
          <span class="text-body-3">${dreamSummary(k, p)}</span>`;
     return `<tr><td class="strong">${name}</td><td>${body}</td></tr>`;
   }).join("");
@@ -212,8 +215,8 @@ function render() {
   const events = (d.events_tail ?? []).map((e) => `
     <tr>
       <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(e.at))}</td>
-      <td><code>${esc(e.kind)}</code></td>
-      <td class="text-body-3">${esc(e.actor)}</td>
+      <td><span data-kind="${esc(e.kind)}" title="${esc(e.kind)}">${esc(kindTitle(e.kind))}</span></td>
+      <td class="text-body-3" title="${esc(e.actor)}">${esc(actorTitle(e.actor))}</td>
     </tr>`).join("");
 
   const inval = d.invalidation ?? null;

@@ -42,8 +42,8 @@ pub struct RestBackend {
     /// serve 鉴权 token：`None`/空 = 不注入（鉴权关闭态零变化）；
     /// 配置后每次调用都带 [`auth_headers`] 双凭证头。
     pub auth_token: Option<String>,
-    /// 请求总超时（批 15 C1）：None = 无超时（CLI/eval 既有语义）；
-    /// local 网关注入 [`LOCAL_FORWARD_TIMEOUT`]——serve 挂死有界失败。
+    /// 请求总超时：None = 无超时（eval 批处理面——长跑自管时限）；
+    /// local 网关与 CLI 注入有限值——serve 挂死有界失败。
     pub timeout: Option<std::time::Duration>,
 }
 

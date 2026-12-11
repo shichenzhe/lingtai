@@ -933,10 +933,9 @@ async fn spawn_serve(dir: DataDir) -> (String, DataDir) {
             .header("authorization", format!("Bearer {BOOTSTRAP}"))
             .send()
             .await
+            && r.status().as_u16() == 200
         {
-            if r.status().as_u16() == 200 {
-                return (base, dir);
-            }
+            return (base, dir);
         }
         if let Ok(msg) = err_rx.try_recv() {
             panic!("run() 提前退出（未就绪即返回）：{msg:?}");

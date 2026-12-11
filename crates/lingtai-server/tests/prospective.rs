@@ -4,7 +4,7 @@
 //! 保旧）、ack 路由（owner 门 403 / 双字段归零 / 幂等 200 acked=0 /
 //! 未知 404）、events 路由白名单投影（memory.due/memory.ack 进、payload
 //! 只放 memory_id/trigger_at——body/scope 永不出）、stats 顶层
-//! `prospective` 两键段（dream 五键冻结不动）。
+//! `prospective` 两键段（dream 六键冻结不动）。
 //!
 //! 顺带锁 R-M96-T2c（T2 审查 Minor-2）：upsert-by-source 两键
 //! 「传入即设/不传保旧/空串视同缺席」三态语义 + 非法形态 400（归一收口
@@ -397,7 +397,7 @@ async fn rest_ack_owner_gate_reset_idempotent_and_404() {
     assert_eq!(resp.status(), StatusCode::OK, "超管旁路通");
 }
 
-/// ⑤：GET /api/stats——dream 五键原样（accept-m7 冻结）+ 顶层 prospective
+/// ⑤：GET /api/stats——dream 六键原样（accept-m7 冻结 + quality additive 键）+ 顶层 prospective
 /// {pending, fired_24h} 两键段计数正确；ack 后两键均回落。
 #[tokio::test]
 async fn rest_stats_prospective_segment_and_dream_five_keys() {

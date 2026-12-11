@@ -428,13 +428,12 @@ pub(crate) async fn run_daemon_with(
 
     // Task 5：共享缓存首轮（启动对齐之后、select 循环之前）——失败仅 warn，
     // 周期轮照常重试
-    if let Some(sh) = shared.as_ref() {
-        if let Err(e) =
+    if let Some(sh) = shared.as_ref()
+        && let Err(e) =
             crate::cli::commands::pull::refresh_shared_cache(&client, &base, &sh.root, &sh.meta)
                 .await
-        {
-            tracing::warn!(error = %e, "watch shared-cache refresh failed; retry next cycle");
-        }
+    {
+        tracing::warn!(error = %e, "watch shared-cache refresh failed; retry next cycle");
     }
 
     tracing::info!(dir = %dir.display(), scope = %scope,
@@ -456,12 +455,11 @@ pub(crate) async fn run_daemon_with(
                     Err(e) => tracing::warn!(error = %e, "watch pull failed; retry next cycle"),
                 }
                 // Task 5：pull 周期轮之后同款刷共享缓存（失败仅 warn 不阻塞）
-                if let Some(sh) = shared.as_ref() {
-                    if let Err(e) = crate::cli::commands::pull::refresh_shared_cache(
+                if let Some(sh) = shared.as_ref()
+                    && let Err(e) = crate::cli::commands::pull::refresh_shared_cache(
                         &client, &base, &sh.root, &sh.meta).await {
                         tracing::warn!(error = %e, "watch shared-cache refresh failed; retry next cycle");
                     }
-                }
             }
             Some(events) = rx.recv() => {
                 for ev in events {

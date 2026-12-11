@@ -78,17 +78,17 @@ pub(crate) fn detect_dataset_format(v: &serde_json::Value) -> Result<DatasetForm
     if v.get("samples").is_some() {
         return Ok(DatasetFormat::Locomo);
     }
-    if let Some(arr) = v.as_array() {
-        if let Some(first) = arr.first() {
-            // question_id 是 LmeItem 必填字段、question_type 为可选项——
-            // 两者任一在场即 LongMemEval 实例形态
-            if first.get("question_type").is_some() || first.get("question_id").is_some() {
-                return Ok(DatasetFormat::LongMemEval);
-            }
-            // conversation 是 LocomoSample 必填字段、sample_id 为可选项
-            if first.get("conversation").is_some() || first.get("sample_id").is_some() {
-                return Ok(DatasetFormat::Locomo);
-            }
+    if let Some(arr) = v.as_array()
+        && let Some(first) = arr.first()
+    {
+        // question_id 是 LmeItem 必填字段、question_type 为可选项——
+        // 两者任一在场即 LongMemEval 实例形态
+        if first.get("question_type").is_some() || first.get("question_id").is_some() {
+            return Ok(DatasetFormat::LongMemEval);
+        }
+        // conversation 是 LocomoSample 必填字段、sample_id 为可选项
+        if first.get("conversation").is_some() || first.get("sample_id").is_some() {
+            return Ok(DatasetFormat::Locomo);
         }
     }
     bail!(

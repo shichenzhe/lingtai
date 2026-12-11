@@ -1,6 +1,6 @@
 // 交接单详情页（独立路由 /app/handoffs/detail?id=）：note 四键 + 附件 + 状态流转
 // 数据面：GET /api/handoffs/{id}；POST .../accept|done|cancel|redirect|decline
-import { $, api, esc, init, message, confirmAction, busy, modalForm } from "./common.js";
+import { $, api, esc, init, message, confirmAction, busy, modalForm, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -26,7 +26,10 @@ async function reload() {
   state.loading = true;
   render();
   await guard(async () => {
-    state.d = await api(`/api/handoffs/${encodeURIComponent(id)}`);
+    const [d] = await Promise.all([
+      api(`/api/handoffs/${encodeURIComponent(id)}`), app.people(),
+    ]);
+    state.d = d;
     state.loading = false;
     render();
   });
@@ -55,7 +58,7 @@ function render() {
   const d = state.d;
   if (!d) { $("page-body").innerHTML = `<div class="lt-empty">${t("hdo.notfound")}</div>`; return; }
   const note = d.note ?? {};
-  const who = (u, m, a) => `<b>${esc(u)}</b>${m || a
+  const who = (u, m, a) => `${userHtml(u)}${m || a
     ? ` <span class="text-body-3">（${esc(m || "—")} · ${esc(a || "—")}）</span>` : ""}`;
   $("page-body").innerHTML = `
 <div class="lt-card" style="margin-bottom:16px">
@@ -121,21 +124,19 @@ async function runAction(act, btn) {
     const isRedirect = act === "redirect";
     await modalForm({
       title: isRedirect ? t("hdo.rd.title") : t("hdo.decline.title"),
-      icon: isRedirect ? "⇄" : "✋",
+      // 输入型动作：确认键用具体动词（改派 / 婉拒），不是「保存」
       okText: isRedirect ? t("hdo.rd.ok") : t("hdo.decline.ok"),
       fields: isRedirect
-        ? [{ name: "to_user", label: t("hdo.rd.f.to"), required: true, placeholder: "username" }]
-        : [{ name: "reason", label: t("hdo.decline.f.reason"), span: 2 }],
+        ? [{ name: "to_user", label: t("hdo.rd.f.to"), required: true, placeholder: t("hdo.ph.touser") }]
+        : [{ name: "reason", label: t("hdo.decline.f.reason") }],
       onSubmit: async (v, h) => {
-        try {
-          await api(`/api/handoffs/${encodeURIComponent(id)}/${act}`, {
-            method: "POST",
-            body: JSON.stringify(isRedirect ? { to_user: v.to_user.trim() } : { reason: v.reason.trim() || null }),
-          });
-          message(isRedirect ? t("hdo.rd.done") : t("hdo.decline.done"));
-          h.close();
-          await reload();
-        } catch (e) { h.setError(e.message); }
+        await api(`/api/handoffs/${encodeURIComponent(id)}/${act}`, {
+          method: "POST",
+          body: JSON.stringify(isRedirect ? { to_user: v.to_user.trim() } : { reason: v.reason.trim() || null }),
+        });
+        message(isRedirect ? t("hdo.rd.done") : t("hdo.decline.done"));
+        h.close();
+        await reload();
       },
     });
     return;

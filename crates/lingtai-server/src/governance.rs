@@ -58,9 +58,21 @@ pub struct GovernanceCfg {
     pub extract_min_chars: Option<usize>,
     /// 单次抽取条目上限（None = 8；生效值钳 [1,32]——LLM 话痨防御）。
     pub extract_max_items: Option<usize>,
+    /// 写入面置信度判定（缺省 **开** = None）：true 且 `[llm.chat]` 在场时
+    /// DirectBackend 注入 [`lingtai_mcp::ConfidenceJudge`]——REST save /
+    /// MCP memory_add 的置信度由模型判定（客户端自报的 `confidence` 恒不
+    /// 采信；判定失败留待审不自动批）。无模型或显式 false：置信度取缺省
+    /// 0.5。Option 形态避免 bool 缺键落 false 的歧义（extract_min_chars
+    /// 同款）。
+    pub judge_confidence: Option<bool>,
 }
 
 impl GovernanceCfg {
+    /// 置信度判定开关的生效值：未配置 = 开。
+    pub fn judge_confidence_enabled(&self) -> bool {
+        self.judge_confidence.unwrap_or(true)
+    }
+
     /// 抽取阈值投影（钳制单点）：min_chars 缺省 200、钳 ≥1；max_items
     /// 缺省 8、钳 [1,32]。
     pub fn extract_cfg(&self) -> lingtai_mcp::ExtractCfg {
@@ -260,6 +272,16 @@ mod tests {
         let ec = cfg.extract_cfg();
         assert_eq!(ec.min_chars, 50);
         assert_eq!(ec.max_items, 12);
+    }
+
+    /// 写入面置信度判定开关：缺省开（未配置 = 开，需 `[llm.chat]` 在场
+    /// 才真正生效）；显式 false 关（回到只取缺省分）。
+    #[test]
+    fn governance_judge_confidence_defaults_on() {
+        let d = parse_cfg("[governance]\n");
+        assert!(d.judge_confidence_enabled(), "缺省开");
+        let off = parse_cfg("[governance]\njudge_confidence = false\n");
+        assert!(!off.judge_confidence_enabled(), "显式 false 关");
     }
 
     /// 钳制边界：min_chars 0 → 1；max_items 越界钳 [1,32]（话痨防御）。

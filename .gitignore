@@ -4,3 +4,12 @@
 *.db-wal
 *.db-shm
 .superpowers/
+# 仓库级否定规则优先于宿主全局 ignore：开发机全局配置里的 `.*` 会把点文件
+# 挡在库外（deploy/compose/.env.example 曾因此从未入库）
+!.env.example
+!.github/
+!.githooks/
+# compose 生产样例的本地实例文件（含 PG 密码）——样例件是 .env.example
+# 与仓库根的 config.server.example.toml
+.env
+deploy/compose/config.toml

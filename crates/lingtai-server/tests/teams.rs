@@ -329,10 +329,10 @@ async fn teams_list_aggregate_union_distinct_and_internal_default() {
     StoreBackend::upsert_team_member(&*lt.store, "team:beta", "carol", Role::Admin)
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "team:beta", Visibility::Private, None)
+    StoreBackend::upsert_scope_meta(&*lt.store, "team:beta", Visibility::Private, None, None)
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:demo", Visibility::Internal, None)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:demo", Visibility::Internal, None, None)
         .await
         .unwrap();
 
@@ -435,7 +435,7 @@ async fn scope_meta_project_ceiling_409_and_tighten_ok() {
     StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None, None)
         .await
         .unwrap();
 
@@ -510,7 +510,7 @@ async fn scope_meta_team_ceiling_409_and_project_team_put_pass() {
     StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None, None)
         .await
         .unwrap();
     let resp = bearer(
@@ -696,7 +696,7 @@ async fn scope_meta_delete_ceiling_project_side_and_team_side_free() {
     StoreBackend::set_project_team(&*lt.store, "x", "team:eng")
         .await
         .unwrap();
-    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None)
+    StoreBackend::upsert_scope_meta(&*lt.store, "project:x", Visibility::Private, None, None)
         .await
         .unwrap();
     let resp = bearer(

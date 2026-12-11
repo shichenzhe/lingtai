@@ -266,8 +266,11 @@ async fn prepare(mut cfg: ServeConfig) -> anyhow::Result<Prepared> {
             "unknown backup strategy; M1 supports only \"snapshot\""
         );
     }
-    log_llm_capabilities(&cfg);
     let (lt, kind) = open_lingtai(&cfg).await?;
+    // 库内模型接入设置叠加到 [llm.*]（文件是基线）——必须在任何 LLM
+    // 消费点建客户端之前；随后打能力日志反映生效配置
+    crate::llm_settings::init_and_apply(&mut cfg, &lt).await;
+    log_llm_capabilities(&cfg);
     // 守卫日志行按角色分派（api 无守卫行）
     log_storage_capabilities(kind, cfg.server.role);
     // Token 鉴权：开 → 能力日志一行（info）；关 → 不打
@@ -378,9 +381,8 @@ fn wire(
         );
     }
     // 检索图路已废弃（A/B 判负 MRR -19.4%
-    // 且与权重无关；spec §12.17/12.18 废止）——[search] graph_weight /
-    // edge_weight_floor 两键随之移除（曾配该两键的部署重启时 TOML 将
-    // 报 unknown key，按报错文案删除即可）。
+    // 且与权重无关）——[search] graph_weight / edge_weight_floor 两键
+    // 随之移除。[search] 不拒未知键：残留两键被静默忽略、无任何效果。
     // RRF 两路权重：NaN 属配置错误，启动明确报错（负值不拦——
     // 钳 0 = 该路零贡献，语义明确）
     validate_search_road_weights(&cfg)?;
@@ -452,13 +454,13 @@ fn wire(
     let auth_enabled = identities.is_some();
     let auto_review =
         crate::governance::effective_auto_review_policy(&cfg.governance, auth_enabled);
-    if let Some(p) = &auto_review {
-        if cfg.governance.auto_approve_min_confidence.is_none() {
-            tracing::info!(
-                min_confidence = p.min_confidence,
-                "auth disabled: auto-approve default on（[governance] auto_approve_min_confidence 可覆盖）"
-            );
-        }
+    if let Some(p) = &auto_review
+        && cfg.governance.auto_approve_min_confidence.is_none()
+    {
+        tracing::info!(
+            min_confidence = p.min_confidence,
+            "auth disabled: auto-approve default on（[governance] auto_approve_min_confidence 可覆盖）"
+        );
     }
     let backend = Arc::new(
         DirectBackend::new(
@@ -467,7 +469,8 @@ fn wire(
             dream_owner(&cfg),
             auto_review,
         )
-        .with_extractor(crate::storage::extractor_on_add(&cfg)),
+        .with_extractor(crate::storage::extractor_on_add(&cfg))
+        .with_judge(crate::storage::judge_on_add(&cfg)),
     );
     // [auth.ldap] 验证器装配——配置已过 validate_ldap 六条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里

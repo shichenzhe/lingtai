@@ -287,7 +287,7 @@ async fn pg_v15_self_heal_recreates_dropped_tables() {
     s2.upsert_team_member("team:heal", "alice", Role::Admin)
         .await
         .unwrap();
-    s2.upsert_scope_meta("team:heal", Visibility::Internal, None)
+    s2.upsert_scope_meta("team:heal", Visibility::Internal, None, None)
         .await
         .unwrap();
     let members = s2.list_team_members().await.unwrap();
@@ -1282,6 +1282,63 @@ async fn pg_prospective_v26_self_heal() {
     let got = s2.get_memory(&old_id).await.unwrap().unwrap();
     assert_eq!(got.trigger_at, None, "触发位随列去、补列恒 NULL");
     assert_eq!(got.fired_at, None);
+    drop(s2);
+}
+
+/// v28 结构自愈（PG 臂，`pg_prospective_v26_self_heal` 同房式）——版本账
+/// 已记 28 但 `scope_meta.name` 被 DROP（DBA 残态）→ 重连探针重放
+/// MIGRATE_V28 补列；版本账不动、行数据不动（显示名随列去，管理面可
+/// 重填）。
+#[tokio::test]
+async fn pg_scope_meta_name_v28_self_heal() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v28 自愈 PG 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    {
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        s.upsert_scope_meta(
+            "team:eng",
+            Visibility::Internal,
+            Some("平台工程"),
+            Some("备注"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("ALTER TABLE scope_meta DROP COLUMN name")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+        .await
+        .expect("v28 残态库重连应走探针自愈而非报错");
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('scope_meta') AND attname = 'name')",
+    )
+    .fetch_one(&s2.pool)
+    .await
+    .unwrap();
+    assert!(has, "自愈补回 scope_meta.name 列");
+    let rows = s2.list_scope_meta().await.unwrap();
+    assert_eq!(rows.len(), 1, "自愈行数据不动");
+    assert_eq!(rows[0].name, None, "显示名随列去（补列恒 NULL）");
+    assert_eq!(rows[0].note.as_deref(), Some("备注"));
+    let ver_row = sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ver_row.try_get::<i64, _>(0).unwrap(),
+        PG_SCHEMA_VERSION,
+        "自愈不动版本账（max）"
+    );
+    assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
     drop(s2);
 }
 

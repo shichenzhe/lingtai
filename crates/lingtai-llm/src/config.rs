@@ -21,7 +21,7 @@ pub struct ChatCfg {
 }
 
 /// embedding 配置（`[llm.embedding]`），形状同 [`ChatCfg`]。
-#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq)]
 pub struct EmbedCfg {
     pub base_url: String,
     pub model: String,

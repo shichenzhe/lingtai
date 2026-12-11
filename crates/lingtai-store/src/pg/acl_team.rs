@@ -191,7 +191,7 @@ impl PgStore {
     /// `COLLATE "C"` 显式字节序（`list_team_members` 同先例）。
     pub(crate) async fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         let rows = sqlx::query(
-            "SELECT scope, visibility, note, created_at, modified_at FROM scope_meta \
+            "SELECT scope, visibility, name, note, created_at, modified_at FROM scope_meta \
              ORDER BY scope COLLATE \"C\" ASC",
         )
         .fetch_all(&self.pool)
@@ -201,15 +201,17 @@ impl PgStore {
         for r in &rows {
             let scope: String = r.try_get(0).context("decode scope_meta scope")?;
             let visibility: String = r.try_get(1).context("decode scope_meta visibility")?;
-            let note: Option<String> = r.try_get(2).context("decode scope_meta note")?;
-            let created_at: String = r.try_get(3).context("decode scope_meta created_at")?;
-            let modified_at: String = r.try_get(4).context("decode scope_meta modified_at")?;
+            let name: Option<String> = r.try_get(2).context("decode scope_meta name")?;
+            let note: Option<String> = r.try_get(3).context("decode scope_meta note")?;
+            let created_at: String = r.try_get(4).context("decode scope_meta created_at")?;
+            let modified_at: String = r.try_get(5).context("decode scope_meta modified_at")?;
             // CHECK 约束保证取值合法；此处失败即库被绕过直写——明确报错
             let visibility = Visibility::parse(&visibility)
                 .map_err(|e| anyhow::anyhow!("scope_meta 行 ({scope}) 档位非法：{e}"))?;
             out.push(ScopeMetaRow {
                 scope,
                 visibility,
+                name,
                 note,
                 created_at,
                 modified_at,
@@ -218,26 +220,29 @@ impl PgStore {
         Ok(out)
     }
 
-    /// 档位行 UPSERT：同 `scope` 覆盖 visibility；`created_at`
+    /// 档位行 UPSERT：同 `scope` 覆盖 visibility + name + note；`created_at`
     /// 首插定、`modified_at` 每写刷新（`upsert_team_member` 同先例）。
     /// 天花板校验不在 DAO（serve 写入面收口，spec §4 三收口点）。
     pub(crate) async fn upsert_scope_meta(
         &self,
         scope: &str,
         visibility: Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         sqlx::query(
-            "INSERT INTO scope_meta (scope, visibility, note, created_at, modified_at)
-             VALUES ($1, $2, $3, $4, $4)
+            "INSERT INTO scope_meta (scope, visibility, name, note, created_at, modified_at)
+             VALUES ($1, $2, $3, $4, $5, $5)
              ON CONFLICT (scope) DO UPDATE SET
                visibility = excluded.visibility,
+               name = excluded.name,
                note = excluded.note,
                modified_at = excluded.modified_at",
         )
         .bind(scope)
         .bind(visibility.as_str())
+        .bind(name)
         .bind(note)
         .bind(&now)
         .execute(&self.pool)

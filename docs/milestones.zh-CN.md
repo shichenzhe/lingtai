@@ -1,10 +1,10 @@
-# 里程碑索引（M1→M104 + DDD 重构批 0-14）
+# 里程碑索引（M1→M118 + DDD 重构批 0-16 + 截至 2026-12-10 的未编号批次）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
 > 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
 
-## 一、产品里程碑（M1→M104）
+## 一、产品里程碑（M1→M118）
 
 | 里程碑 | 主题 | 落点 |
 |---|---|---|
@@ -112,6 +112,20 @@
 | M102 | 写入面原子化抽取（R4-D1：`extract_on_add` 经 LLM 把长正文拆为 N 条自包含事实、逐条走 pending 门、原文行不落库、additive `extracted_ids`；失败 fail-open 回退原文）+ R4-D2 session 图片回填（claude-code JSONL 内嵌图片经 `RawSegment.images` 旁路、原料落 `<data_dir>/imgraw`、共用 describer+缓存追加到 M70 冻结占位行——多模态三步走收官） | branch m102-atomic-extract |
 | M103 | 部署生态（R4-E1..E4：ghcr.io 多 arch 镜像挂发布管线 + 团队 ParadeDB compose 样例 + systemd 单元与 fail-closed 拉起 runbook + S3 异地备份与 IM webhook 两 recipe + `memory import` mem0/openmemory 两格式） | branch m103-deploy-ecosystem |
 | M104 | 记忆安全叙事 + 公开口径对照（round5 b24，零代码：architecture §8.4 投毒防御矩阵——业界四防御方向 × 灵台机制对照 + 灵台独有不受信来源隔离行，signing 按威胁模型裁定不立项；testing §2.1 业界公开读数对照表附 cognee-eval 存在性勘误——业界公开 LoCoMo 数字全部是自报；README/integrations 投毒叙事行） | branch m104-memory-security-narrative |
+| M105 | on-write cross_check 取代裁决面强化：第六裁决补同槽教义 + 时间倒挂守卫（StaleBench 两条保守判据产品化；prompt v2——同主体同槽位 + event_date 时间先后，JSON 契约逐字节不动） | merge fa0b859 |
+| M106 | encode redact 认知增补段——sensitive 零产出根修（修的是模型认知面；终形态 M106c：标记自解释 + system 增补段 + user note 前缀，3/3 救活） | merge 6507be1（+ a6a5966） |
+| M107 | 审核闭环包——裁决去盲盒（round7 R7-A/C：conflicts 行内联双侧快照 + review 双栏对比卡与键盘流 + 积压 badge） | merge 2fe979b |
+| M108 | 溯源互链包——指针可点 + 会话产出反查（round7 R7-B） | merge 482c7d1 |
+| M109 | 检索体验包——URL-as-state + 命中高亮 + 过滤翻页（round7 R7-D/E） | merge 75b13d2 |
+| M110 | 图谱可视化——实体一跳邻域子图（round7 R7-F；vendored cytoscape） | merge c8e31e7 |
+| M111 | 版本 diff——版本链相邻版本对比 + 回滚摘要（round7 R7-G） | merge ec2c05a |
+| M112 | 全局命令面板——任意页 Cmd/Ctrl+K（round7 R7-H，纯前端） | merge a3317fa |
+| M113 | 呈现打磨包——scope 下拉单源 + 真实总数 + 列排序 + 相对时间 + 空态 CTA + stats 时序柱图 + transcript 分段对话（round7 R7-I+J+K） | merge 0cab951 |
+| M114 | 写入与反馈闭环包——记忆新建表单 + 检索反馈打分（round8 R8-A/B） | merge 91dee02 |
+| M115 | 审计事件浏览页——`GET /api/audit` + `/app/audit`（round8 R8-C） | merge 7a2fca6 |
+| M116 | dream runs 观测——stats 页近期 runs 段（round8 R8-D） | merge 5532f23 |
+| M117 | 导航角色裁剪与可发现性——profile `is_super` + MENU 按角色裁剪 + 三个保留页入导航（round8 R8-E） | merge 7c14d55 |
+| M118 | 系统观测包——system config/backup 两端点 + `/app/system` 页 + stats 五段（round8 R8-F） | merge 7c5ec94 |
 
 ## 二、DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 
@@ -162,6 +176,25 @@
 
 重构全程行为零漂移（结构批 1-13）+ 受控收尾（批 14）；每批独立合并 main、全量门槛
 （test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿）。
+
+## 三、未编号批次（2026-12-07 → 2026-12-10）
+
+里程碑编号在 round6/7/8 内延续（见一）；下列批次在同一窗口落地，未占 M 编号。
+
+| 批次 | 主题 | 落点（merge） |
+|---|---|---|
+| 跨域借鉴首批 | 30 天复盘（防返工规约五条）+ 裁决回放臂（`eval --adjudicate-replay`，prompt 改版判例遵循率行为门）+ monitor 产出遥测门 | e0401dc |
+| confidence hint | 检索低置信元信号——thin + rerank 分数门 + REST/MCP direct 的 additive `retrieval` 键（缺省门关） | 123b788 |
+| events 分级保留 | 白名单窗口清理 + 双后端 `(kind, at)` 索引（schema v26 / PG v27）+ `events.pruned` 自审计；缺省 `memory.exposed` 30d | 107aca6 |
+| quality audit | 分层抽样质量审计——dream 第十一 pass（五层 × 三布尔，纯读数）+ `dream.quality` 聚合事件 + stats 第六键（缺省关） | f2fd65f |
+| context sweep | 干扰收益实证 k-sweep 臂——同命中集逐 k 重跑 QA 链 + `context_sweep` 增益曲线段 | 1bd47f8 |
+| profile preload | 会话预取——`memory profile` 子命令 + hook 的画像正文段（serve 零改动） | 3a38127 |
+| decay type days | type 分层衰减率——`decay_type_days` 覆盖表 + 分型衰减 pass（缺省零漂移） | ab30e73 |
+| memory bisect | as-of 逐点归因臂 + 3.2pp 噪声带 | d6801af |
+| docs 滚动 | 跨域批次文档板块滚动补账；两处行为门真模型读数收口（quality 矩阵 + k-sweep 曲线） | 07c72dd, 7a2c0cf |
+| retire-rust-ui | Rust 版 UI 退役——图谱/导出移植进静态工作台、OAuth 同意页迁入、`static/` 编译期内嵌、浏览器级验证脚本入库 | d6311ee |
+| fix-me-profile | 个人设置页在无档案与鉴权关闭身份下显示说明而不跳走 | b98ff9e |
+| 历史包袱 + round9 WebUI | 历史包袱修复（OAuth refresh 回查账号态、未知配置键拒绝、集群栈、watch 同步、MSRV 声明）+ 管理控制台整批——置信度由系统判定、不采信客户端自报（`[governance] judge_confidence`），各处范围标签友好显示，全部表单弹框走标准壳，团队与项目实体（前缀定死、名称必填且唯一、成员批量操作、项目一对一归属），订阅的事件类型可搜索多选，审计标题中文化，导出范围勾选，模型接入设置存库并经 `/app/settings` 配置，界面文案不中英混排 | 未合并（分支 `fix-legacy-baggage`） |
 
 ---
 

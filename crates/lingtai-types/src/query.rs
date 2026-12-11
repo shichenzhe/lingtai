@@ -88,10 +88,10 @@ impl TimeRange {
         if since.is_none() && until.is_none() {
             return None;
         }
-        if let (Some(s), Some(u)) = (&since, &until) {
-            if s > u {
-                return None;
-            }
+        if let (Some(s), Some(u)) = (&since, &until)
+            && s > u
+        {
+            return None;
         }
         Some(Self { since, until })
     }
@@ -106,15 +106,15 @@ impl TimeRange {
     /// 缺项/非规范形态按字符串序如实比较（fail-closed 由调用方缺项剔除
     /// 承担，本口只判值）。
     pub fn contains_created(&self, created_at: &str) -> bool {
-        if let Some(s) = &self.since {
-            if created_at < s.as_str() {
-                return false;
-            }
+        if let Some(s) = &self.since
+            && created_at < s.as_str()
+        {
+            return false;
         }
-        if let Some(u) = &self.until {
-            if created_at > u.as_str() {
-                return false;
-            }
+        if let Some(u) = &self.until
+            && created_at > u.as_str()
+        {
+            return false;
         }
         true
     }

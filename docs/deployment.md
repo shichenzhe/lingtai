@@ -30,7 +30,7 @@ Local testing of install.sh: serve the directory with `python3 -m http.server` t
 
 Known boundaries: no musl static binaries yet (the fallback path); Windows compatibility is backstopped by CI smoke tests (the SQLite local form is the supported surface); when anonymous GitHub API rate limiting breaks latest resolution, the error points at `--version` as the way around.
 
-Docker / compose: the repo-root `Dockerfile` builds the single-binary image (multi-stage; debian-slim runtime with CA certs, non-root uid 1000 — the single-binary philosophy stays, docker is a supplementary delivery); the team PostgreSQL one-shot lives at [deploy/compose/](../deploy/compose/) — the `db` service is the official ParadeDB image (pg_search + pgvector built in, zero self-build), and the graph engine defaults to the relational CTE (AGE needs a self-built image — see §3.4 — or a separate Neo4j; `environments/pg17-all/` is the test container, not a production template). Local verify: `docker build -t lingtai . && docker run --rm lingtai --version`.
+Docker / compose: the repo-root `Dockerfile` builds the single-binary image (multi-stage; debian-slim runtime with CA certs, non-root uid 1000 — the single-binary philosophy stays, docker is a supplementary delivery); the team PostgreSQL one-shot lives at [deploy/compose/](../deploy/compose/) — the `db` service is the official ParadeDB image (pg_search + pgvector built in, zero self-build; its data volume mounts at `/var/lib/postgresql` — the PG18+ image generation keeps data in a version subdirectory there and refuses a volume at the legacy `/var/lib/postgresql/data`; the sample was brought up for real on 2026-12-10 against that day's `latest`, PostgreSQL 19 + pg_search 0.28 — migrate, write, activate, and a BM25 search all passed, with the lingtai service running a locally built image from the root Dockerfile on a loopback port), and the graph engine defaults to the relational CTE (AGE needs a self-built image — see §3.4 — or a separate Neo4j; `environments/pg17-all/` is the test container, not a production template). Local verify: `docker build -t lingtai . && docker run --rm lingtai --version`.
 
 ## 1. Topologies at a glance
 
@@ -132,6 +132,7 @@ The PG single-writer guard kills serve on guard-lock loss / guard-connection los
 - **SQLite**: file snapshots kept on a rolling basis.
 - **PG**: `pg_dump -Fc` — the password travels via the **PGPASSWORD env**, never argv; the pg_dump path can be overridden with `PG_DUMP_BIN`; a missing binary logs a startup warning.
 - Snapshots on both backends use a **temp name + atomic rename write** — a hard kill/power cut leaves at most a `.tmp` residue; the final name is either fully written or absent.
+- **The secrets key file is part of the backup set** — `<data_dir>/secrets.key` (auto-created on first use, 0600; or the value of `[security] secrets_key`) is the master key for secrets stored **in the database** (today: the model access settings saved from `/app/settings`). A restored database without the same key cannot decrypt them: the service falls back to the config file, flags the stored settings as unreadable, and re-saving each slot overwrites them. On multi-node deployments set the same explicit key on every node.
 
 ### 4.2 Disaster recovery and restore
 
@@ -140,8 +141,8 @@ The PG single-writer guard kills serve on guard-lock loss / guard-connection los
 
 ### 4.3 Schema migrations (automatic on every startup)
 
-- **SQLite** books its version in `PRAGMA user_version`; **PG** in a `schema_migrations` table (one row per applied version). The current schema version on both backends is **22**.
-- Migrations are part of connect/startup: each unapplied version applies together with its version booking (PG: one transaction per version), and already-applied versions are skipped. **Upgrading lingtai = replacing the binary and restarting** — there is no manual migration step.
+- **SQLite** books its version in `PRAGMA user_version`; **PG** in a `schema_migrations` table (one row per applied version). The current schema version is **27 on SQLite / 28 on PG**.
+- Migrations are built into connect/startup, and **the historical chain is truncated** (the project has never shipped a release): a fresh database is built to the full current shape in one step; a library left at an intermediate version is **refused — rebuild it** (there is no upgrade path for it); a library at the current version gets structural self-heal. **Upgrading lingtai = replacing the binary and restarting** — there is no manual migration step (ledger in [architecture.md](architecture.md) §3.2).
 - **Downgrade guard**: a database created by a newer LingTai (booked version above this binary's) is rejected at connect with an explicit error, and the version is never rewritten downward — do not point an older binary at a newer database.
 
 ## 5. Credentials, logs, and transport security
@@ -223,7 +224,8 @@ nginx (:8420 public entry; round-robin upstream over the two api services, no st
                                                                        worker-exclusive, zero snapshot contention on api)
                                                                        + ingestion-source mounts as needed (ingest adapters
                                                                        read session files, so the sources must reach the worker)
-db (paradedb image — the PG trio self-contained) + neo4j (optional service, --profile graph)
+db (lingtai-pg17-all — the same PG17 + pg_search + AGE + vector image as the test matrix,
+   built locally from environments/pg17-all/) + neo4j (optional service, --profile graph)
 ```
 
 Deployment rulings:
@@ -233,6 +235,8 @@ Deployment rulings:
 - **Rolling upgrade order**: api replicas one by one first, the worker last (an interrupted dream round is acceptable — the watermark keys resume on the next run).
 - **Member onboarding is zero-change**: `server_url` points at the nginx address; watch and the `lingtai local` gateway are unchanged (see [integrations.md](integrations.md)).
 - nginx hardening note: MCP streamable-http long connections (SSE) — if idle connections drop at the nginx default of 60s, set `proxy_read_timeout` as needed; the shipped `environments/cluster/nginx.conf` also carries the access-log recipe (query strings kept out of logs — §5.1).
+- **Live smoke (2026-12-10 — the stack's first real boot)**: `docker build` with the classic builder, then `docker compose up -d` from an empty database. `lingtai doctor` through the nginx entry passes (REST + MCP handshake, storage `postgres`); both api containers log zero scheduler lines; the worker alone holds the guard advisory lock (`pg_locks` shows exactly one holder — the worker's address); a second worker started against the same database fails fast with the explicit guard error; with one api stopped, 40/40 requests were served at a worst latency of 2.0s (the shipped `proxy_connect_timeout 2s` — before it, a stopped api's recycled IP black-holed the connect and 2 of 10 probe requests timed out client-side). Four fixes came out of that boot, each locked by a guard test in `crates/lingtai-server/src/config/tests.rs`: the image had no `CMD` (compose sets no `command`, so containers ran the bare CLI, printed help and restart-looped); the Dockerfile used BuildKit-only syntax (`RUN --mount`) that the reference machine's docker CLI — no buildx component — cannot build; the db service's `paradedb/paradedb:latest` had floated to a PostgreSQL 19 image whose entrypoint refuses a volume mounted at `/var/lib/postgresql/data`; and nginx had no connect timeout.
+- **Two known behaviors of the stack** (recorded, not fixed): (1) on a fresh database the three lingtai containers create the `vector` / `pg_search` extensions concurrently — the losers exit once with a misleading "extension unavailable" error (a unique violation on `pg_extension_name_index` / `pg_namespace_nspname_index`) and recover within about a second through `restart: always`; eradicating it means serializing first-connect bootstrap behind an advisory lock. (2) Open-source nginx resolves upstream hostnames at startup: if nginx restarts while an api container is absent it crash-loops (`host not found in upstream`) until that api returns — compose now gates nginx on both api healthchecks at bring-up, but daemon-level restart ordering (a host reboot) can still hit it, and it self-heals.
 
 ### 7.2 Topology D — remotely hosted MCP (OAuth authorization layer)
 
@@ -246,7 +250,7 @@ MCP-client onboarding (Claude Code direct-connection form) walks the seven-step 
 
 **Authorizing as a super admin = a super-admin-permission client** (the consent page carries a warning banner for admin identities) — least-privilege practice: a dedicated normal account for MCP purposes keeps the client's permissions limited, and its /mcp direct connection is usable under tool-layer identity clamping (scope locked to `personal:<account>`, capture owner forced, row-level gate; [architecture.md](architecture.md) §4.4) — shared-library (team/project) work remains routed through the local gateway / REST (the JWT still rides the full REST ACL).
 
-**Refresh tokens**: the token endpoint's second grant branch `refresh_token` (RFC 6749 §6; `grant_types` in the AS metadata advertises both `authorization_code` and `refresh_token`) — the authorization-code response ships a `refresh_token` (persisted server-side, fixed 30-day TTL), and refresh is rotate-on-use (the old token is deleted as the new one is issued — replay-resistant) with client-binding validation. A 60-minute access-token expiry therefore does not force the client back through the browser authorization flow.
+**Refresh tokens**: the token endpoint's second grant branch `refresh_token` (RFC 6749 §6; `grant_types` in the AS metadata advertises both `authorization_code` and `refresh_token`) — the authorization-code response ships a `refresh_token` (persisted server-side, fixed 30-day TTL), and refresh is rotate-on-use (the old token is deleted as the new one is issued — replay-resistant) with client-binding validation. A 60-minute access-token expiry therefore does not force the client back through the browser authorization flow. Refresh is also where account revocation reaches OAuth clients: a disabled or deleted account is refused at refresh (400 `invalid_grant`, token burned) and the rotated token's `super` follows the account's current role — while an access token already issued stays valid until it expires, and `reset-token` does not touch OAuth refresh records (disable the account to cut a client off).
 
 Reverse-proxy note: `issuer` is derived from the request **Host** header — the proxy must pass Host through (`X-Forwarded-Host` is not supported; v1 expects the proxy configured against the real Host). **Anonymous-registration rate-limit boundary**: `POST /oauth/register` is open and unauthenticated (RFC 7591), and the built-in rate-limit middleware no-ops on anonymous traffic (no token = no key) — a public-facing deployment must cap the registration face with a reverse-proxy `limit_req` (lingtai is positioned for the intranet-trust period; anonymous rate limiting is not built in).
 
@@ -268,7 +272,7 @@ The raw-session layer auto-expires **on by default** (`[transcripts] retention_d
 - Two-machine watch sync;
 - Claude Code full chain (SessionEnd→transcripts→dream→review→generate + the three PreCompact items);
 - Real PG server deployment (including one of the three pg_search forms + a pg_dump backup/restore drill — the restore target database must have pg_search + preload);
-- Cluster compose live smoke (`environments/cluster/`: stack up → `lingtai doctor` through the nginx entry; both api containers' logs show zero scheduler lines; the worker log shows the guard lock line plus `role=worker`; killing one api container leaves the other still serving);
+- Cluster compose live smoke — **done 2026-12-10** (results and the two known behaviors in §7.1). Not yet exercised on the real stack: the `--profile graph` Neo4j path and a rolling upgrade across image versions;
 - Multi-user three-role walkthrough;
 - Real enterprise LDAP/AD integration: one live login through all three faces — REST `POST /api/auth/login`, the `/login` web form, and CLI `lingtai login` (the container matrix covers osixia/openldap only; group mapping/SCIM/OIDC are recorded non-goals);
 - On-prem vLLM/Embedding/Reranker live probing (reranker shape probing determines the `format` value — the tei/cohere dual forms are managed; other shapes still stay out of the pipeline);

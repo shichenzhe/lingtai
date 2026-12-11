@@ -87,7 +87,7 @@ irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
 
 缺省装 `~/.local/bin`（Windows `%LOCALAPPDATA%\lingtai\bin`）；unix 下不在 PATH 时自动追加 shell rc（Windows 经注册表写用户 PATH）；重跑即升级。指定版本 `--version vX.Y.Z` / `$LINGTAI_VERSION`；镜像基座 `$LINGTAI_DOWNLOAD_BASE`；自定目录 `--install-dir`。Linux 产物要求 glibc ≥ 2.35 + libssl3——2022 后主流发行版满足，但 RHEL/Alma/Rocky 9（glibc 2.34）不满足；更多见 docs/deployment.zh-CN.md「分发与安装」。
 
-源码构建（备选）：`cargo build --release`（Rust 1.85+，产物 `./target/release/lingtai`）。
+源码构建（备选）：`cargo build --release`（Rust 1.91+，产物 `./target/release/lingtai`）。
 
 ### 2. 起（SQLite 零配置即用）
 
@@ -125,7 +125,7 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
 | docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十一 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
-| docs/api.zh-CN.md | 接口全景：REST 75 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（21 页）/ CLI 16 顶层子命令 + 溯源指针族 |
+| docs/api.zh-CN.md | 接口全景：REST 80 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 16 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
 | docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端接入 + 13 适配器采集矩阵 + 他牌导入 + Claude Code 深度集成 + watch / pull |

@@ -110,14 +110,16 @@ fn img_refs(text: &str) -> Vec<(usize, usize, String, String)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < b.len() {
-        if b[i] == b'!' && b[i + 1] == b'[' {
-            if let Some(close) = text[i + 2..].find("](") {
-                let alt_end = i + 2 + close;
-                if let Some(pclose) = text[alt_end + 2..].find(')') {
-                    let path_end = alt_end + 2 + pclose;
-                    let alt = &text[i + 2..alt_end];
-                    let path = &text[alt_end + 2..path_end];
-                    if !path.is_empty()
+        if b[i] == b'!'
+            && b[i + 1] == b'['
+            && let Some(close) = text[i + 2..].find("](")
+        {
+            let alt_end = i + 2 + close;
+            if let Some(pclose) = text[alt_end + 2..].find(')') {
+                let path_end = alt_end + 2 + pclose;
+                let alt = &text[i + 2..alt_end];
+                let path = &text[alt_end + 2..path_end];
+                if !path.is_empty()
                         && !path.chars().any(|c| c.is_whitespace())
                         && !path.starts_with("http://")
                         && !path.starts_with("https://")
@@ -126,12 +128,11 @@ fn img_refs(text: &str) -> Vec<(usize, usize, String, String)> {
                         // `![](../..)` 逃出 md_dir 的遍历面归零；与 URL/
                         // 绝对路径同款静默直通
                         && !path.split(['/', '\\']).any(|seg| seg == "..")
-                    {
-                        out.push((i, path_end + 1, alt.to_string(), path.to_string()));
-                    }
-                    i = path_end + 1;
-                    continue;
+                {
+                    out.push((i, path_end + 1, alt.to_string(), path.to_string()));
                 }
+                i = path_end + 1;
+                continue;
             }
         }
         i += 1;

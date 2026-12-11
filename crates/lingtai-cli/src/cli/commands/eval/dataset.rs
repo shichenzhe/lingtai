@@ -248,7 +248,7 @@ pub(super) fn subset_names(dataset: &Dataset) -> Vec<String> {
 /// n 项按每桶至多 `per` 个分桶（桶大小和恰为 n，各桶 1..=per）。
 pub(super) fn split_sizes(n: usize, per: usize) -> Vec<usize> {
     let mut sizes = vec![per; n / per];
-    if n % per > 0 {
+    if !n.is_multiple_of(per) {
         sizes.push(n % per);
     }
     sizes

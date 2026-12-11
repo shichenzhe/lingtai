@@ -247,7 +247,71 @@ table.lt-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .lt-field label {
   display: block; font-size: 14px; color: var(--ant-text-2); margin-bottom: 6px;
 }
-.lt-field label .req::before { content: " *"; color: var(--ant-error); }
+/* 必填星号在标签文字之前（AntD required mark） */
+.lt-field label .req { color: var(--ant-error); margin-right: 4px; }
+.lt-field-hint { color: var(--ant-text-3); font-size: 12.5px; margin: 4px 0 0; }
+.lt-field-error { color: var(--ant-error); font-size: 12.5px; margin: 4px 0 0; }
+.lt-field.has-error > .lt-input, .lt-field.has-error > .lt-select,
+.lt-field.has-error .lt-input-group .lt-input { border-color: var(--ant-error); }
+.lt-field .lt-check { display: flex; gap: 8px; align-items: center; min-height: 32px; color: var(--ant-text); cursor: pointer; }
+/* 前置定冠输入组（AntD Input.Group + addon）：前缀定死、只录后半段 */
+.lt-input-group { display: flex; align-items: stretch; }
+.lt-input-addon {
+  flex: none; display: inline-flex; align-items: center; padding: 0 11px;
+  border: 1px solid var(--ant-border); border-right: none;
+  border-radius: var(--ant-radius) 0 0 var(--ant-radius);
+  background: var(--ant-bg-spotlight); color: var(--ant-text-2);
+  font-size: 14px; white-space: nowrap;
+}
+.lt-input-group .lt-input { border-radius: 0 var(--ant-radius) var(--ant-radius) 0; }
+/* 表单模态内部局：单列（AntD vertical 布局），half 两个字段并作一行 */
+.lt-modal-form { display: flex; flex-direction: column; gap: 16px; padding-top: 4px; }
+.lt-modal-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.lt-modal-grid .lt-field { grid-column: span 2; min-width: 0; }
+.lt-modal-grid .lt-field.half { grid-column: span 1; }
+.lt-modal-form .lt-alert { margin: 0; }
+/* 表单顶部说明条（AntD Alert info 形态）：填写须知 */
+.lt-form-note {
+  padding: 9px 12px; border-radius: var(--ant-radius); font-size: 13px; line-height: 1.6;
+  color: var(--ant-text-2); background: var(--ant-primary-bg);
+  border: 1px solid var(--ant-primary-bg-hover);
+}
+
+/* ---------- 可搜索多选（lt-multi）：搜索条 + 可滚选项列表 + 已选标签 ---------- */
+.lt-multi {
+  border: 1px solid var(--ant-border); border-radius: var(--ant-radius);
+  background: var(--ant-bg-container); transition: border-color .2s, box-shadow .2s;
+}
+.lt-multi:focus-within { border-color: var(--ant-primary); box-shadow: var(--ant-focus-ring); }
+.lt-multi-bar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--ant-split); }
+.lt-multi .lt-multi-search {
+  flex: 1; min-width: 0; height: 26px; padding: 0 4px; border: none;
+  background: transparent; box-shadow: none;
+}
+.lt-multi-list { max-height: 216px; overflow-y: auto; padding: 4px 0; }
+.lt-multi-group { padding: 6px 12px 2px; font-size: 12px; color: var(--ant-text-3); }
+.lt-multi-opt {
+  display: flex; align-items: center; gap: 8px; margin: 0; padding: 5px 12px;
+  cursor: pointer; color: var(--ant-text); font-size: 13.5px;
+}
+.lt-multi-opt:hover { background: var(--ant-bg-spotlight); }
+.lt-multi-opt.on .lb { color: var(--ant-primary); }
+.lt-multi-opt .lb { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lt-multi-opt .code { margin-left: auto; font-size: 11.5px; color: var(--ant-text-4); }
+.lt-multi-opt.on .code { color: var(--ant-primary); }
+.lt-multi-empty { padding: 12px; color: var(--ant-text-3); font-size: 13px; text-align: center; }
+.lt-multi-tags { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 8px; border-top: 1px solid var(--ant-split); }
+.lt-multi-tags:empty { display: none; }
+.lt-multi-tag {
+  display: inline-flex; align-items: center; gap: 2px; max-width: 100%;
+  font-size: 12px; line-height: 20px; padding: 0 2px 0 7px; border-radius: 4px;
+  color: var(--ant-primary); background: var(--ant-primary-bg);
+}
+.lt-multi-tag button {
+  border: none; background: none; color: inherit; cursor: pointer;
+  font-size: 11px; line-height: 20px; padding: 0 4px; border-radius: 4px;
+}
+.lt-multi-tag button:hover { background: var(--ant-primary-bg-hover); }
 .lt-input, .lt-select {
   width: 100%; height: 32px; padding: 0 11px;
   border: 1px solid var(--ant-border); border-radius: var(--ant-radius);
@@ -303,6 +367,20 @@ tr.rowlink:hover > td { background: var(--ant-bg-spotlight); }
 .lt-login .sub { color: var(--ant-text-3); font-size: 13px; margin: 0 0 18px; line-height: 1.6; }
 .lt-login .lt-alert { margin-bottom: 16px; }
 
+/* ---------- 范围标签：类型色块 + 名称（线值在 title） ---------- */
+.lt-scope {
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: 100%; vertical-align: middle; white-space: nowrap;
+}
+.lt-scope .k {
+  flex: none; font-size: 12px; line-height: 20px; padding: 0 7px;
+  border-radius: 4px; color: var(--ant-text-2); background: var(--ant-bg-spotlight);
+}
+.lt-scope.k-personal .k { color: var(--ant-purple); background: var(--ant-purple-bg); }
+.lt-scope.k-team .k { color: var(--ant-primary); background: var(--ant-primary-bg); }
+.lt-scope.k-project .k { color: var(--ant-success); background: var(--ant-success-bg); }
+.lt-scope .n { overflow: hidden; text-overflow: ellipsis; color: var(--ant-text); }
+
 /* ---------- Tabs（AntD 下条式） ---------- */
 .lt-tabs { display: flex; gap: 32px; border-bottom: 1px solid var(--ant-split); margin-bottom: 16px; }
 .lt-tabs button {
@@ -322,31 +400,61 @@ tr.rowlink:hover > td { background: var(--ant-bg-spotlight); }
 
 /* ---------- 侧栏团队清单（AntD Menu 内嵌选中形态） ---------- */
 .lt-teamlist { display: flex; flex-direction: column; gap: 2px; }
+/* 清单项两行：名称 + 代码（成员数在右） */
 .lt-teamlist button {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   background: none; border: none; cursor: pointer; font: inherit;
   color: var(--ant-text-2); text-align: left;
-  height: 36px; padding: 0 12px; border-radius: var(--ant-radius);
+  min-height: 44px; padding: 6px 12px; border-radius: var(--ant-radius);
   transition: color .2s, background .2s;
 }
-.lt-teamlist button:hover { color: var(--ant-primary); }
-.lt-teamlist button.active {
-  color: var(--ant-primary); background: var(--ant-primary-bg); font-weight: 500;
-}
-.lt-teamlist .tname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lt-teamlist button:hover { background: var(--ant-bg-spotlight); }
+.lt-teamlist button.active { background: var(--ant-primary-bg); }
+.lt-teamlist button.active .tname b { color: var(--ant-primary); }
+.lt-teamlist .tname { display: flex; flex-direction: column; min-width: 0; }
+.lt-teamlist .tname b { font-weight: 500; color: var(--ant-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lt-teamlist .lt-teamlist-sep { height: 8px; border-top: 1px solid var(--ant-split); margin: 6px 4px; }
+.lt-teamlist .tname small { font-size: 12px; color: var(--ant-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 团队页两栏：左清单 + 右面板（窄屏折成上下） */
+.team-grid { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 900px) { .team-grid { grid-template-columns: 1fr; } }
+/* 团队信息条：名称 / 代码 / 可见性 + 概要 + 操作 */
+.team-info { display: flex; align-items: flex-start; gap: 16px; }
+.team-info .team-main { flex: 1; min-width: 0; }
+.team-info .team-name { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 16px; font-weight: 600; }
+.team-info .team-sub { margin-top: 4px; font-size: 13px; }
+.team-info .team-note { margin-top: 6px; color: var(--ant-text-2); white-space: pre-wrap; word-break: break-word; }
+.team-info .team-acts { display: flex; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+.lt-table td .cell-main { color: var(--ant-text); }
+.lt-table td .cell-sub { display: block; font-size: 12px; color: var(--ant-text-3); }
 
-/* ---------- Modal（原生 <dialog>，AntD Modal.confirm 形态） ---------- */
+/* ---------- Modal（原生 <dialog>，AntD Modal 标准形态） ---------- */
+/* 表单 / 确认 / 密钥三类模态共用一套壳：标题左上 + 关闭按钮右上 + 内容区 +
+   底栏右对齐。宽度取 AntD 缺省：表单 520、确认框 416；内容超高时体区滚动。 */
 dialog.lt-modal {
   border: none; border-radius: var(--ant-radius-lg); padding: 0;
   background: var(--ant-bg-elevated); color: var(--ant-text);
   box-shadow: var(--ant-shadow);
-  width: min(400px, calc(100vw - 32px));
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
 }
+dialog.lt-modal[data-size="confirm"] { width: min(416px, calc(100vw - 32px)); }
+dialog.lt-modal:not([open]) { display: none; }
+dialog.lt-modal[open] { display: flex; flex-direction: column; }
 dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
 .lt-modal .lt-modal-head {
-  padding: 16px 24px 8px; font-size: 16px; font-weight: 600;
-  display: flex; align-items: center; gap: 8px;
+  padding: 16px 24px; font-size: 16px; font-weight: 600; line-height: 24px;
+  display: flex; align-items: center; gap: 12px; flex: none;
 }
+.lt-modal .lt-modal-title { flex: 1; min-width: 0; }
+.lt-modal .lt-modal-close {
+  flex: none; width: 24px; height: 24px; padding: 0; margin-right: -6px;
+  border: none; border-radius: 4px; background: none; cursor: pointer;
+  color: var(--ant-text-3); font-size: 16px; line-height: 24px; text-align: center;
+  transition: color .2s, background .2s;
+}
+.lt-modal .lt-modal-close:hover { color: var(--ant-text); background: var(--ant-bg-spotlight); }
+/* 确认框语义图标（Modal.confirm 形态）：标题前置 */
 .lt-modal .lt-modal-head .icon {
   width: 22px; height: 22px; border-radius: 50%; flex: none;
   background: var(--ant-warning-bg); color: var(--ant-warning);
@@ -354,9 +462,13 @@ dialog.lt-modal::backdrop { background: rgba(0, 0, 0, .45); }
   font-style: normal; font-weight: 700; font-size: 14px;
 }
 .lt-modal .lt-modal-head .icon.danger { background: var(--ant-error-bg); color: var(--ant-error); }
-.lt-modal .lt-modal-body { padding: 8px 24px 16px; color: var(--ant-text-2); font-size: 14px; }
+.lt-modal .lt-modal-body {
+  padding: 0 24px 24px; color: var(--ant-text-2); font-size: 14px;
+  overflow-y: auto; min-height: 0;
+}
+.lt-modal .lt-modal-body p { margin: 0; }
 .lt-modal .lt-modal-foot {
-  padding: 10px 16px; border-top: 1px solid var(--ant-split);
+  padding: 12px 24px; border-top: 1px solid var(--ant-split); flex: none;
   display: flex; justify-content: flex-end; gap: 8px;
 }
 
@@ -570,3 +682,20 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
 .oac-card form { display: flex; gap: 12px; }
 /* 无脚本提示：壳页静态内联（JS 关闭时页面模块不执行，文案只能写死双语） */
 .oac-noscript { max-width: 680px; margin: 48px auto; padding: 0 16px; line-height: 1.7; }
+
+/* ---- 系统设置：提示条 + 槽位卡片网格 ---- */
+.lt-notes { display: grid; gap: 8px; margin-bottom: 16px; }
+.lt-note {
+  padding: 9px 12px; border-radius: var(--ant-radius); font-size: 13px; line-height: 1.6;
+  color: var(--ant-text-2); background: var(--ant-bg-container);
+  border: 1px solid var(--ant-border); word-break: break-all;
+}
+.lt-note.warn { color: var(--ant-warning); background: var(--ant-warning-bg); border-color: var(--ant-warning); }
+.lt-note.error { color: var(--ant-error); background: var(--ant-error-bg); border-color: var(--ant-error); }
+.set-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.set-card .set-note { color: var(--ant-text-3); font-size: 12.5px; line-height: 1.6; margin-bottom: 14px; }
+.set-form { display: grid; gap: 12px; }
+.set-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.set-result { font-size: 13px; line-height: 1.5; color: var(--ant-error); word-break: break-all; }
+.set-result.ok { color: var(--ant-success); }
+@media (max-width: 960px) { .set-grid { grid-template-columns: 1fr; } }

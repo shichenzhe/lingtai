@@ -22,6 +22,7 @@ pub mod feedback;
 pub mod governance;
 pub mod i18n;
 pub mod ingest_sched;
+pub mod llm_settings;
 pub mod login;
 pub mod oauth;
 pub mod purge;

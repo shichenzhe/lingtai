@@ -135,33 +135,34 @@ pub async fn monitor_round(
     }
 
     // Rule B：全局 llm 错误率 EWMA 漂移（LLM 端健康面）
-    if let Some((ratio, n)) = ewma_error_ratio(&evs, cfg.ewma_alpha) {
-        if n >= EWMA_MIN_SAMPLE && ratio > cfg.error_ratio_max {
-            let key = "encode_llm_error_ewma|*".to_string();
-            if cd.ready(&key, now) {
-                state
-                    .lt
-                    .append_event(NewEvent {
-                        kind: EVENT_MONITOR_ALERT.to_string(),
-                        actor: ACTOR.to_string(),
-                        payload: serde_json::json!({
-                            "rule": "encode_llm_error_ewma",
-                            "value": ratio,
-                            "threshold": cfg.error_ratio_max,
-                            "window": n,
-                            "alpha": cfg.ewma_alpha,
-                        }),
-                    })
-                    .await?;
-                cd.stamp(key, now, cooldown);
-                fired += 1;
-                tracing::warn!(
-                    ratio,
-                    window = n,
-                    "monitor: encode llm 错误率 EWMA 越限（阈值 {}）——LLM 端健康疑似劣化，已落 monitor.alert",
-                    cfg.error_ratio_max
-                );
-            }
+    if let Some((ratio, n)) = ewma_error_ratio(&evs, cfg.ewma_alpha)
+        && n >= EWMA_MIN_SAMPLE
+        && ratio > cfg.error_ratio_max
+    {
+        let key = "encode_llm_error_ewma|*".to_string();
+        if cd.ready(&key, now) {
+            state
+                .lt
+                .append_event(NewEvent {
+                    kind: EVENT_MONITOR_ALERT.to_string(),
+                    actor: ACTOR.to_string(),
+                    payload: serde_json::json!({
+                        "rule": "encode_llm_error_ewma",
+                        "value": ratio,
+                        "threshold": cfg.error_ratio_max,
+                        "window": n,
+                        "alpha": cfg.ewma_alpha,
+                    }),
+                })
+                .await?;
+            cd.stamp(key, now, cooldown);
+            fired += 1;
+            tracing::warn!(
+                ratio,
+                window = n,
+                "monitor: encode llm 错误率 EWMA 越限（阈值 {}）——LLM 端健康疑似劣化，已落 monitor.alert",
+                cfg.error_ratio_max
+            );
         }
     }
     Ok(fired)

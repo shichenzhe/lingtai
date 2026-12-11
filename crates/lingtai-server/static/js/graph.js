@@ -3,11 +3,20 @@
 // 即 403/404，标题不外泄）；GET /api/graph（邻域子图，行级可见第二道）。
 // 渲染：cytoscape 同心环布局（种子居中、跳数成环），边粗细/深浅映射
 // weight；vendor 缺席降级为关系列表（信息不丢）。
-import { $, api, esc, init } from "./common.js";
+import { $, api, esc, init, loadScopeNames, scopeDatalistHtml, scopeHtml, scopeLabel } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { seed: "", hops: 1, scope: "", effective: "", mem: null, sub: null, loading: false };
 const form = { seed: "", hops: "1", scope: "" }; // 工具栏输入态（独立于已生效的查询态）
+// 节点悬停浮层用本地化名称（类型 / 状态线值不出界面）
+const TYPE_TEXT = {
+  episodic: t("search.type.episodic"), semantic: t("search.type.semantic"),
+  procedural: t("search.type.procedural"), feedback: t("search.type.feedback"), user: t("search.type.profile"),
+};
+const STATUS_TEXT = {
+  active: t("mem.status.active"), pending: t("mem.status.pending"),
+  conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
+};
 
 // 节点标签上限（码点数）：超长截断加省略号，完整标题留给悬停浮层
 const LABEL_MAX = 12;
@@ -49,6 +58,7 @@ async function load() {
   state.sub = null;
   if (!state.seed) {
     syncUrl();
+    await loadScopeNames(); // 工具栏的范围建议清单就位后再出
     render();
     return;
   }
@@ -64,7 +74,7 @@ async function load() {
       // 所在范围内展开；服务端仍按该 scope 做 Reader 门与行级可见过滤）
       state.effective = state.scope || mem.scope;
       const qs = new URLSearchParams({ seed: state.seed, hops: String(state.hops), scope: state.effective });
-      const sub = await api(`/api/graph?${qs}`);
+      const [sub] = await Promise.all([api(`/api/graph?${qs}`), loadScopeNames()]);
       if (stale()) return;
       state.sub = sub;
       state.loading = false;
@@ -218,7 +228,7 @@ function wireGraph() {
   })));
   cy.on("mouseover", "node", (ev) => {
     const d = ev.target.data();
-    show(ev, `${d.title} · ${d.scope} · ${d.type} · ${d.status}`);
+    show(ev, `${d.title} · ${scopeLabel(d.scope)} · ${TYPE_TEXT[d.type] ?? d.type} · ${STATUS_TEXT[d.status] ?? d.status}`);
   });
   cy.on("mouseout", "edge node", hide);
   cy.nodes().on("tap", (ev) => {
@@ -244,7 +254,8 @@ function render() {
     <div class="lt-field grow"><label>${t("gph.f.seed")}</label>
       <input class="lt-input" name="seed" value="${esc(form.seed)}" placeholder="${t("gph.ph.seed")}" autocomplete="off"></div>
     <div class="lt-field"><label>${t("gph.f.scope")}</label>
-      <input class="lt-input" name="scope" value="${esc(form.scope)}" placeholder="${t("gph.ph.scope")}" autocomplete="off"></div>
+      <input class="lt-input" name="scope" value="${esc(form.scope)}" placeholder="${t("gph.ph.scope")}" autocomplete="off"
+        list="scope-options">${scopeDatalistHtml("scope-options")}</div>
     <div class="lt-field"><label>${t("gph.f.hops")}</label>
       <select class="lt-select" name="hops">
         <option value="1"${form.hops === "1" ? " selected" : ""}>${t("gph.hops1")}</option>
@@ -277,7 +288,7 @@ function render() {
     <div class="mem-detail">
       <div class="kv"><span class="k">${t("gph.seed")}</span><span class="v">
         <a href="/app/memories/detail?id=${encodeURIComponent(m.id)}">${esc(title)}</a>
-        · <code>${esc(state.effective)}</code> · ${state.hops === 2 ? t("gph.hops2") : t("gph.hops1")}</span></div>
+        · ${scopeHtml(state.effective, { code: true })} · ${state.hops === 2 ? t("gph.hops2") : t("gph.hops1")}</span></div>
     </div>
     ${edges.length
       ? `<p class="lt-hint">${t("gph.legend")}</p>

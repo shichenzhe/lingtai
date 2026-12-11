@@ -640,10 +640,11 @@ async fn backup_loop_keeps_most_recent() {
     loop {
         if let Ok(rd) = std::fs::read_dir(&backups) {
             for e in rd.flatten() {
-                if let Some(n) = e.file_name().to_str() {
-                    if n.starts_with("lingtai-") && n.ends_with(".db") {
-                        seen.insert(n.to_string());
-                    }
+                if let Some(n) = e.file_name().to_str()
+                    && n.starts_with("lingtai-")
+                    && n.ends_with(".db")
+                {
+                    seen.insert(n.to_string());
                 }
             }
         }
@@ -4726,11 +4727,10 @@ async fn spawn_run_serve_cfg(mut cfg: ServeConfig, dir: DataDir) -> (String, Dat
             reqwest::get(format!("{base}/api/index")),
         )
         .await
+            && r.status().as_u16() == 200
         {
-            if r.status().as_u16() == 200 {
-                ready = true;
-                break;
-            }
+            ready = true;
+            break;
         }
         if let Ok(msg) = err_rx.try_recv() {
             panic!("run() 提前退出（未就绪即返回）：{msg:?}");
@@ -6400,6 +6400,26 @@ async fn list_tags_multi_value_filter() {
     );
 }
 
+/// 写入面置信度不采信客户端自报值：REST add 带 `confidence=0.99` 落库
+/// 仍取缺省 0.5（无判定器形态；判定器行为见 lingtai-mcp tests/judge.rs）。
+#[tokio::test]
+async fn rest_add_ignores_client_confidence() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        r#"{"type":"episodic","body":"自报置信度的写入面演示","confidence":0.99}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(
+        json_body(resp).await["confidence"].as_f64(),
+        Some(0.5),
+        "客户端自报置信度不采信"
+    );
+}
+
 /// M113/R7-I②③ 列表分页元数据与排序键：X-Total-Count 恒回（窗口
 /// 元数据 = 过滤后行集大小，与页内行数解耦——limit 小于 total 时头
 /// 值不变）；`?order=` 白名单五序生效（confidence 阶梯序断言；缺省
@@ -6407,16 +6427,28 @@ async fn list_tags_multi_value_filter() {
 #[tokio::test]
 async fn list_memories_endpoint_order_and_total_count_header() {
     let dir = DataDir::new();
-    let app = build_router(test_state(dir.path()));
-    // 置信度阶梯三行（REST add 缺省 confidence 走什么？显式带参定阶梯）
-    for (i, conf) in ["0.1", "0.9", "0.5"].into_iter().enumerate() {
-        let resp = post_json(
-            &app,
-            "/api/memories",
-            &format!(r#"{{"type":"episodic","body":"排序演示{i}","confidence":{conf}}}"#),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+    let state = test_state(dir.path());
+    let lt = std::sync::Arc::clone(&state.lt);
+    let app = build_router(state);
+    // 置信度阶梯三行：经底账直落（写入面的置信度由服务端判定——客户端
+    // 自报值不采信，REST add 无法再定阶梯；下面单独锁定这一点）
+    for (i, conf) in [0.1, 0.9, 0.5].into_iter().enumerate() {
+        lt.store
+            .add_memory(&lingtai_types::model::NewMemory {
+                type_: lingtai_types::model::MemoryType::Episodic,
+                scope: "personal:hjx".into(),
+                title: None,
+                body: format!("排序演示{i}"),
+                confidence: conf,
+                status: lingtai_types::model::MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+            })
+            .await
+            .unwrap();
     }
     // X-Total-Count 恒回 = 3；limit=1 窗口行数 1 但头值仍 3
     let resp = get(&app, "/api/memories").await;

@@ -204,10 +204,10 @@ fn walk_docs(
         // symlink 仍按目标读（读不坏口径同既有文件级失败）。
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             walk_docs(root, &p, project, since, out);
-        } else if let Some((_, keep_ext)) = doc_kind(&p) {
-            if let Some(f) = doc_entry(root, &p, project, since, keep_ext) {
-                out.push(f);
-            }
+        } else if let Some((_, keep_ext)) = doc_kind(&p)
+            && let Some(f) = doc_entry(root, &p, project, since, keep_ext)
+        {
+            out.push(f);
         }
     }
 }

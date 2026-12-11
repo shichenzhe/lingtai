@@ -204,7 +204,8 @@ const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
 /// refresh token 持久记录（kv `oauth:refresh:{token}` 的 JSON 值形态）：
 /// `{sub, is_super, client_id, resource, exp}`——刷新时按此重签同身份
 /// access 并校验 client 绑定；resource 记入沿用（刷新请求不带
-/// resource——绑定不变）。
+/// resource——绑定不变）；`is_super` 是签发时快照，刷新时以账号现态
+/// 为准（[`subject_state`]）。
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RefreshRecord {
     sub: String,
@@ -807,7 +808,9 @@ async fn issue_tokens(
 ///    [`verify_jwt`] 同界）；
 /// 3. client 绑定：`rec.client_id != p.client_id` → `invalid_grant`
 ///    （防跨 client 盗用；resource 沿用记录值——刷新请求不带 resource）；
-/// 4. rotate-on-use：旧 refresh 即删（复用自然落 kv 查无——防重放；
+/// 4. 账号现态回查（[`subject_state`]，撤销面）：授权者已禁用/已删除
+///    → 焚毁旧 refresh 后 `invalid_grant`；读库失败 → 500 且不动凭证；
+/// 5. rotate-on-use：旧 refresh 即删（复用自然落 kv 查无——防重放；
 ///    删除先于签发，fail-closed：签发失败旧凭证已焚毁，不放大重放窗）
 ///    → [`issue_tokens`] 发新 access+新 refresh → 200。
 ///
@@ -816,9 +819,8 @@ async fn issue_tokens(
 /// 带上（resource 或缺省 "lingtai-mcp"）备未来多 RS 形态。
 /// 多 audience 严格校验递延（届时 token 端点带 aud 白名单 + 验签比对）。
 ///
-/// **refresh 记录清退递延**：过期未再刷的 refresh 行滞留 kv 至 30d
-/// 过期后成死行（正常旋转每次删旧，累积仅限弃用会话——低频面）；
-/// 撤销 API/清退与可配 TTL 同递延线。
+/// **仍递延**：过期未再刷的 refresh 行滞留 kv 成死行（正常旋转每次删
+/// 旧，累积仅限弃用会话）；记录清退、显式撤销 API 与可配 TTL 同线。
 pub async fn token(
     State(st): State<OAuthCtx>,
     headers: HeaderMap,
@@ -890,8 +892,47 @@ async fn token_authorization_code(
     }
 }
 
-/// refresh_token grant 分支：kv 验在场 + 未过期 +
-/// client 绑定 → rotate（旧删新发）→ 200。
+/// refresh 前的授权者账号现态（撤销面）。
+enum SubjectState {
+    /// 配置身份 bootstrap 超管（[`crate::identities::SUPER_USER`]——无
+    /// users 行，不随账号面撤销；super 沿用记录值）。
+    Bootstrap,
+    /// users 行在位且启用；超管位取现值（签发时快照不作数）。
+    Active { is_super: bool },
+}
+
+/// 回查授权者账号现态：`Err(None)` = 已禁用或已删除（拒）；
+/// `Err(Some(e))` = 读库失败（调用侧 fail-closed，不动凭证）。
+async fn subject_state(store: &Store, sub: &str) -> Result<SubjectState, Option<anyhow::Error>> {
+    if sub == crate::identities::SUPER_USER {
+        return Ok(SubjectState::Bootstrap);
+    }
+    match store.users().get_user(sub).await {
+        Ok(Some(u)) if u.disabled_at.is_none() => Ok(SubjectState::Active {
+            is_super: u.is_admin,
+        }),
+        Ok(_) => Err(None),
+        Err(e) => Err(Some(e)),
+    }
+}
+
+/// 焚毁 refresh 记录（rotate 的旧值删除与撤销拒绝共用）：删除失败 →
+/// 500 `server_error`（fail-closed：删不掉就不发新）。
+async fn burn_refresh(st: &OAuthCtx, token: &str) -> Result<(), Response> {
+    if let Err(e) = st
+        .store
+        .dream_state()
+        .delete_dream_state(&refresh_key(token))
+        .await
+    {
+        tracing::error!(error = %e, "oauth refresh 旧值删除失败");
+        return Err(token_server_error());
+    }
+    Ok(())
+}
+
+/// refresh_token grant 分支：kv 验在场 + 未过期 + client 绑定 + 账号
+/// 现态回查 → rotate（旧删新发）→ 200。
 async fn token_refresh(
     st: &OAuthCtx,
     oa: &OAuthState,
@@ -923,23 +964,34 @@ async fn token_refresh(
     if rec.client_id != p.client_id {
         return token_error("invalid_grant");
     }
-    // 4. rotate：旧 refresh 即删（防重放）→ 发新（身份/sub/super/resource
-    //    全沿用记录——刷新不改授权语义）
-    if let Err(e) = st
-        .store
-        .dream_state()
-        .delete_dream_state(&refresh_key(&p.refresh_token))
-        .await
-    {
-        tracing::error!(error = %e, "oauth refresh 旧值删除失败");
-        return token_server_error();
+    // 4. 账号现态回查（撤销面）：已禁用/已删除 → 焚毁旧凭证后拒（重新
+    //    启用也不复活被拒时刻的凭证）；读库失败 fail-closed——500 且
+    //    不动凭证（瞬时故障不销毁客户端的 refresh）
+    let is_super = match subject_state(&st.store, &rec.sub).await {
+        Ok(SubjectState::Bootstrap) => rec.is_super,
+        Ok(SubjectState::Active { is_super }) => is_super,
+        Err(None) => {
+            return match burn_refresh(st, &p.refresh_token).await {
+                Ok(()) => token_error("invalid_grant"),
+                Err(resp) => resp,
+            };
+        }
+        Err(Some(e)) => {
+            tracing::error!(error = %e, "oauth refresh 账号回查失败：fail-closed");
+            return token_server_error();
+        }
+    };
+    // 5. rotate：旧 refresh 即删（防重放）→ 发新（sub/resource 沿用
+    //    记录；超管位取账号现态）
+    if let Err(resp) = burn_refresh(st, &p.refresh_token).await {
+        return resp;
     }
     match issue_tokens(
         &st.store,
         oa,
         headers,
         &rec.sub,
-        rec.is_super,
+        is_super,
         &rec.client_id,
         rec.resource.as_deref(),
     )

@@ -135,6 +135,15 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 
 # ---- LLM 能力（能力段——降级铁则：段缺失 = 能力关闭不报错：检索退化纯
 # BM25、dream/生成物 LLM 级自动跳过〔启动单次 warn 不刷屏〕） ----
+# 五个槽位也可不写在这里、改在 Web UI「系统设置」（/app/settings）填写：
+# 存库加密、按槽整份覆盖下面的配置段，保存后重启生效（见
+# docs/api.md §1.8）。单机自托管也可先不配——需要模型能力时再在界面上填。
+
+# [security]             # 机密主密钥（可选）——加密「存库机密」，目前是上面
+# secrets_key = "<64 位 hex 或 base64 的 32 字节>"
+#                        # 界面里保存的模型接入设置。不写 = 数据目录下自动生成
+#                        # secrets.key（0600）；该文件须随数据库一起备份，多节点
+#                        # 部署须各节点显式配同一把（密钥文件按主机，数据库共享）
 
 # [llm.chat]               # 主模型（对话、encode 总结、upgrade/profile 归纳）
 # base_url = "http://127.0.0.1:11434/v1"   # OpenAI 兼容根（含 /v1 前缀，
@@ -289,7 +298,11 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_min_confidence = 0.8    # 主开关：落 pending 后
 #                          # confidence ≥ 阈值自动批 active（procedural 恒
 #                          # 豁免——SKILL.md 投影直达执行面；版本链可回滚 +
-#                          # memories.approved 审计）
+#                          # memories.approved 审计）。阈值比较的是系统判定
+#                          # 的置信度——请求里自报的 confidence 不采信
+# judge_confidence = true # 写入面置信度判定（缺省开）：配了 [llm.chat] 时由模型
+#                          # 在写入当次给分；关掉或没有主模型 = 取缺省 0.5。
+#                          # 判定失败不自动批准（留在待审）
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
 #                          # top-1 分数 ≥ 此值 → 留人审（分数未归一，校准走
 #                          # /api/stats auto_review 质量三键回流）

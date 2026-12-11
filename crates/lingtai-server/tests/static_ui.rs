@@ -78,6 +78,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/static/js/search.js", "text/javascript; charset=utf-8"),
         ("/static/js/audit.js", "text/javascript; charset=utf-8"),
         ("/static/js/system.js", "text/javascript; charset=utf-8"),
+        ("/static/js/settings.js", "text/javascript; charset=utf-8"),
         (
             "/static/js/memory-detail.js",
             "text/javascript; charset=utf-8",
@@ -107,6 +108,7 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
         ("/app/acl", "text/html; charset=utf-8"),
         ("/app/webhooks", "text/html; charset=utf-8"),
         ("/app/stats", "text/html; charset=utf-8"),
+        ("/app/settings", "text/html; charset=utf-8"),
         ("/app/search", "text/html; charset=utf-8"),
         ("/app/audit", "text/html; charset=utf-8"),
         ("/app/system", "text/html; charset=utf-8"),
@@ -305,10 +307,10 @@ fn i18n_dict_keys(src: &str, table: &str) -> Vec<String> {
             .unwrap_or(src.len())];
     let mut ks: Vec<String> = vec![];
     for line in body.lines() {
-        if let Some(q1) = line.find('"') {
-            if let Some(q2) = line[q1 + 1..].find('"') {
-                ks.push(line[q1 + 1..q1 + 1 + q2].to_string());
-            }
+        if let Some(q1) = line.find('"')
+            && let Some(q2) = line[q1 + 1..].find('"')
+        {
+            ks.push(line[q1 + 1..q1 + 1 + q2].to_string());
         }
     }
     ks.sort();
@@ -1316,5 +1318,555 @@ async fn oauth_consent_page_wired() {
         "oac.err.invalid",
     ] {
         assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 标准弹框壳：表单 / 确认 / 密钥三类模态共用一套形态（标题左上 +
+/// 关闭按钮右上 + 底栏右对齐），不各写各的头部图标；确认框每次打开须
+/// 重置 `returnValue`——否则上一次「确定」之后重开按 Esc 关闭会被判成
+/// 确认（危险操作被 Esc 误触）。行为面由页面套件锁，这里只锁消费点在场。
+#[test]
+fn modal_shell_is_shared_and_resets_return_value() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    let common = read("static/js/common.js");
+    for marker in [
+        "modalShell",     // 三类模态共用的壳
+        "lt-modal-close", // 右上关闭按钮
+        "lt-modal-title", // 标题位
+        "setFieldError",  // 字段级行内校验
+    ] {
+        assert!(
+            common.contains(marker),
+            "common.js 缺标准弹框标记 {marker:?}"
+        );
+    }
+    for gone in ["icon = \"✎\"", "type: \"checks\""] {
+        assert!(
+            !common.contains(gone),
+            "common.js 残留旧弹框形态 {gone:?}（标题图标 / 旧多选组）"
+        );
+    }
+    // 三处模态（确认 / 密钥 / 表单）都经 openModal 打开：重置与 showModal 同体
+    let opener = common
+        .split("function openModal(")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .unwrap_or_default();
+    assert!(
+        opener.contains("returnValue = \"\"") && opener.contains("showModal()"),
+        "openModal 应先重置 returnValue 再 showModal：{opener}"
+    );
+    // 定义本身也匹配 "openModal(dlg"——扣除后才是调用点数（少一处即红）
+    let callers = common.matches("openModal(dlg").count() - 1;
+    assert!(
+        callers >= 3,
+        "确认 / 密钥 / 表单三处模态都应经 openModal 打开：{callers} 处"
+    );
+    let css = read("static/css/app.css");
+    for marker in [".lt-modal-close", ".lt-modal-form", ".lt-field-error"] {
+        assert!(css.contains(marker), "app.css 缺标准弹框样式 {marker:?}");
+    }
+    assert!(
+        css.contains("width: min(520px") && css.contains("width: min(416px"),
+        "弹框宽度应取 AntD 缺省：表单 520px、确认框 416px"
+    );
+    // 按钮文案不带汉字间空格（AntD 5.17 起不再自动插空格，文案自身也不再手写）
+    let i18n = read("static/js/i18n.js");
+    for key in [
+        "common.close",
+        "common.ok",
+        "common.save",
+        "common.cancel",
+        "common.form.required",
+        "common.form.select",
+        "common.form.taken",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+    for spaced in ["\"确 定\"", "\"保 存\"", "\"取 消\""] {
+        assert!(
+            !i18n.contains(spaced),
+            "按钮文案不应手写汉字间空格：{spaced}"
+        );
+    }
+}
+
+/// 按钮文案不手写汉字间空格：AntD 5.17 起不再给两字按钮自动插空格，
+/// 文案自身也不该再手写（否则与标准弹框的「关闭 / 保存」等新文案两套写法）。
+#[test]
+fn zh_dict_has_no_spaced_cjk_labels() {
+    let src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+    let start = src.find("zh: {").expect("zh 表");
+    let zh = &src[start
+        ..src[start..]
+            .find("},\n")
+            .map(|i| start + i)
+            .expect("zh 表尾")];
+    let cjk = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+    let spaced: Vec<&str> = zh
+        .lines()
+        .filter(|l| {
+            let (_, v) = l.split_once(": \"").unwrap_or(("", ""));
+            let cs: Vec<char> = v.chars().collect();
+            cs.windows(3).any(|w| cjk(w[0]) && w[1] == ' ' && cjk(w[2]))
+        })
+        .collect();
+    assert!(spaced.is_empty(), "zh 文案含汉字间空格：{spaced:#?}");
+}
+
+/// 范围友好显示：凡展示范围的位置（下拉 / 表格列 / 详情 / 检索命中 / 建议
+/// 清单）统一经 scope.js 出人读标签，线值只进悬停提示与详情 code 位；用户名
+/// 同理（所有者 / 收发人列），且不是本人的底账行不做链接（原文仅本人可读）。
+#[test]
+fn scope_values_render_through_scope_module() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    for (file, markers) in [
+        (
+            "static/js/scope.js",
+            &[
+                "scopeLabel",
+                "scopeHtml",
+                "scopeDatalistHtml",
+                "/api/scope-facets",
+                "rememberUsers",
+            ][..],
+        ),
+        ("static/js/memories.js", &["scopeHtml", "scopeOptions"][..]),
+        (
+            "static/js/search.js",
+            &["scopeHtml", "list=\"scope-options\""][..],
+        ),
+        ("static/js/memory-detail.js", &["scopeHtml"][..]),
+        ("static/js/review.js", &["scopeHtml"][..]),
+        (
+            "static/js/graph.js",
+            &["scopeHtml", "list=\"scope-options\""][..],
+        ),
+        ("static/js/entities.js", &["list=\"scope-options\""][..]),
+        ("static/js/acl.js", &["scopeHtml"][..]),
+        ("static/js/stats.js", &["scopeLabel"][..]),
+        ("static/js/system.js", &["scopeHtml"][..]),
+        // 所有者 / 收发人同理：经 scope.js 的 userHtml 出姓名——锁调用点而不
+        // 只是引入行（只留引入、单元格改回直出一样是回退）
+        (
+            "static/js/transcripts.js",
+            &[
+                "userHtml(r.owner)",
+                "people",
+                "whoami",
+                "row-locked",
+                "tr.tag.locked",
+            ][..],
+        ),
+        (
+            "static/js/transcript-detail.js",
+            // 指针径自带 owner=本人（租户门：缺它服务端答 400）
+            &[
+                "userHtml(d.owner)",
+                "people",
+                "?owner=${encodeURIComponent(me)}",
+            ][..],
+        ),
+        (
+            "static/js/handoffs.js",
+            &["userHtml(h.from_user)", "userHtml(h.to_user)", "people"][..],
+        ),
+        (
+            "static/js/handoff-detail.js",
+            &["userHtml(u)", "people"][..],
+        ),
+    ] {
+        let src = read(file);
+        for marker in markers {
+            assert!(src.contains(marker), "{file} 缺范围标签标记 {marker:?}");
+        }
+        // 范围列不得再把线值包 <code> 直出
+        assert!(
+            !src.contains("<code>${esc(m.scope)}</code>"),
+            "{file} 仍在直出范围线值（应走 scopeHtml）"
+        );
+    }
+    // 用户名线值不得再直出到单元格（应走 userHtml）
+    for (file, raw) in [
+        ("static/js/transcripts.js", "${esc(r.owner)}"),
+        ("static/js/transcript-detail.js", "${esc(d.owner"),
+        ("static/js/handoffs.js", "${esc(h.to_user)}"),
+        ("static/js/handoffs.js", "${esc(h.from_user)}"),
+        ("static/js/handoff-detail.js", "${esc(u)}"),
+    ] {
+        assert!(
+            !read(file).contains(raw),
+            "{file} 仍在直出用户名（应走 userHtml）"
+        );
+    }
+    // 姓名表来源与「当前用户名」由公共层单点提供（本人档案 + 超管的在册用户 + 可见范围名）
+    for marker in ["adminUsers", "whoami", "people"] {
+        assert!(
+            read("static/js/common.js").contains(marker),
+            "common.js 缺人读姓名支撑 {marker:?}"
+        );
+    }
+    let css = read("static/css/app.css");
+    assert!(css.contains(".lt-scope"), "app.css 缺范围标签样式");
+    let i18n = read("static/js/i18n.js");
+    for key in [
+        "scope.kind.personal",
+        "scope.kind.team",
+        "scope.kind.project",
+        "scope.label",
+        "scope.wild",
+        "scope.default.owner",
+        "tr.tag.locked",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 记忆写入面不给手填置信度（新建 / 编辑表单都没有 confidence 字段，新建
+/// 表单顶部注明由系统判定）；批量添加成员等项目走可搜索多选；团队 / 项目
+/// 的代码输入前置定冠（只录代码）；项目与团队一对一（单选归属）。
+#[test]
+fn compose_has_no_manual_confidence_and_multiselect_is_wired() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    for file in ["static/js/memories.js", "static/js/memory-detail.js"] {
+        let src = read(file);
+        assert!(
+            !src.contains("name: \"confidence\""),
+            "{file} 的表单不该再提供置信度输入"
+        );
+    }
+    assert!(
+        read("static/js/memories.js").contains("mem.new.judge.hint"),
+        "新建记忆表单应注明置信度由系统判定"
+    );
+    let pick = read("static/js/pick.js");
+    for marker in ["multiFieldHtml", "wireMulti", "multiValue"] {
+        assert!(pick.contains(marker), "pick.js 缺多选接口 {marker:?}");
+    }
+    let common = read("static/js/common.js");
+    for marker in [
+        r#"type === "multiselect""#,
+        "addon_before",
+        "multiFieldHtml",
+        "data-note",
+    ] {
+        assert!(
+            common.contains(marker),
+            "common.js 缺表单模态标记 {marker:?}"
+        );
+    }
+    let teams = read("static/js/teams.js");
+    for marker in [
+        r#"addon_before: "team:""#,
+        r#"addon_before: "project:""#,
+        r#"type: "multiselect""#, // 批量添加成员
+        r#"name: "team", label: t("team.project.f.teams"), type: "select""#, // 归属单选
+    ] {
+        assert!(teams.contains(marker), "teams.js 缺标记 {marker:?}");
+    }
+    let css = read("static/css/app.css");
+    for marker in [
+        ".lt-multi",
+        ".lt-input-addon",
+        ".lt-form-note",
+        ".lt-input-group",
+    ] {
+        assert!(css.contains(marker), "app.css 缺样式 {marker:?}");
+    }
+    let i18n = read("static/js/i18n.js");
+    for key in [
+        "mem.new.judge.hint",
+        "common.pick.search",
+        "common.pick.all",
+        "common.pick.none",
+        "common.pick.nomatch",
+        "team.unassigned",
+        "team.btn.delete.team",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 订阅 / 审计 / 导出三页的人读面：事件类型与操作者名称走 kinds.js 单源
+/// （界面显示本地化名称，线值只进悬停提示与请求），订阅的事件类型与
+/// 导出的范围走可搜索多选，两组助手经 common.js 再导出给页面模块。
+#[test]
+fn console_pages_use_shared_catalog_and_pickers() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    let common = read("static/js/common.js");
+    for marker in [r#"from "./kinds.js";"#, r#"from "./pick.js";"#] {
+        assert!(
+            common.contains(marker),
+            "common.js 应再导出 {marker:?} 的助手"
+        );
+    }
+    let webhooks = read("static/js/webhooks.js");
+    for marker in [
+        "loadKindCatalog",
+        "kindPicker()",
+        "kindHtml(",
+        r#"name: "kinds", label: t("wh.f.kinds"), type: "multiselect""#,
+    ] {
+        assert!(webhooks.contains(marker), "webhooks.js 缺标记 {marker:?}");
+    }
+    let audit = read("static/js/audit.js");
+    for marker in [
+        "loadKindCatalog",
+        "kindTitle(e.kind)",
+        "actorTitle(e.actor)",
+        "data-kind=",
+        "data-domain=",
+        r#"name="domain" id="audit-domain""#,
+        "kinds.join(\",\")",
+    ] {
+        assert!(audit.contains(marker), "audit.js 缺标记 {marker:?}");
+    }
+    let export = read("static/js/export.js");
+    for marker in [
+        "multiFieldHtml(\"scope\"",
+        "wireMulti(",
+        "multiValue(",
+        "scopes.join(\",\")",
+    ] {
+        assert!(export.contains(marker), "export.js 缺标记 {marker:?}");
+    }
+    let i18n = read("static/js/i18n.js");
+    for key in [
+        "kind.wild",
+        "wh.hint.kinds",
+        "audit.f.domain",
+        "exp.f.scopes",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 系统设置页（模型接入在界面配置）：管理菜单有入口且随角色裁剪（管理组
+/// 前缀单源含该路径），壳页引页面脚本；读写只经设置端点，密钥输入恒空
+/// （已存密钥不回填，读接口只回尾号），待重启提示与行内校验在场。
+#[test]
+fn settings_page_is_wired_as_admin_page() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    let common = read("static/js/common.js");
+    assert!(
+        common.matches("\"/app/settings\"").count() >= 2,
+        "common.js /app/settings 应 ≥2 处（MENU 行 + 管理组前缀）"
+    );
+    let shell = read("static/html/settings.html");
+    assert!(
+        shell.contains("/static/js/settings.js")
+            && shell.contains("<title>系统设置 · 灵台</title>"),
+        "settings.html 应引 settings.js 且标题在壳标题表"
+    );
+    let js = read("static/js/settings.js");
+    for marker in [
+        "/api/system/settings/llm",
+        "/api/system/settings/llm/test",
+        "data-restart",
+        "data-keyhint",
+        "data-source",
+        "set.err.url",
+        r#"type="password" name="api_key" value="""#,
+        "restart_required",
+    ] {
+        assert!(js.contains(marker), "settings.js 缺标记 {marker:?}");
+    }
+    let i18n = read("static/js/i18n.js");
+    for key in [
+        "nav.settings",
+        "set.restart",
+        "set.key.file",
+        "set.key.clearing",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+    let css = read("static/css/app.css");
+    for marker in [".set-grid", ".lt-note.warn", ".lt-note.error"] {
+        assert!(css.contains(marker), "app.css 缺样式 {marker:?}");
+    }
+}
+
+/// 中英混排清账：zh 字典值去掉 `{占位符}` 后不得含拉丁字母——界面按语言
+/// 只显示一种；没有通用译名的专有名词、配置键、命令与请求头字面量按键
+/// 登记例外（每条附理由，死例外即红）。en 字典值不得含汉字。
+#[test]
+fn dict_does_not_mix_languages() {
+    /// 允许中文值含拉丁字母的键与理由（新增须同样写明理由）。
+    const ZH_LATIN_EXEMPT: &[(&str, &str)] = &[
+        ("palette.hint", "键盘键名"),
+        ("login.notice.intro", "配置键"),
+        ("login.notice.api.h", "REST / MCP 专有名词"),
+        ("login.notice.bearer", "请求头字面量"),
+        ("login.notice.header", "请求头字面量"),
+        ("prof.authoff", "配置键"),
+        ("prof.noprofile", "配置键"),
+        ("mem.empty.cta", "CLI / MCP 专有名词"),
+        ("mem.empty.cmd", "命令示例"),
+        ("mem.f.ttl", "RFC3339 格式名"),
+        ("usr.ph.email", "邮箱示例"),
+        ("team.ph.pcode", "示例代码"),
+        ("wh.hint.extra", "示例通配值"),
+        ("wh.err.url", "协议名"),
+        ("set.err.url", "协议名"),
+        ("set.nokey", "配置键"),
+        ("set.key.config", "配置键"),
+        ("rev.queue.kbd", "键盘键名"),
+        ("exp.intro", "Markdown 专有名词"),
+    ];
+    // 语言切换按钮显示目标语言的本名（zh 界面显示 EN、en 界面显示
+    // 「中」）——两个方向都不算混排
+    const LANG_TOGGLE: &str = "common.lang.toggle";
+    let src = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
+
+    // 表内条目：(键, 值)——每键独占一行（键集守卫同口径）
+    let entries = |table: &str| -> Vec<(String, String)> {
+        let start = src.find(&format!("\n  {table}: {{")).expect("字典表在场");
+        let end = start + src[start..].find("\n  },").expect("表尾");
+        src[start..end]
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let rest = l.strip_prefix('"')?;
+                let (k, v) = rest.split_once("\": \"")?;
+                Some((
+                    k.to_string(),
+                    v.strip_suffix("\",").unwrap_or(v).to_string(),
+                ))
+            })
+            .collect()
+    };
+
+    let zh = entries("zh");
+    let keys: Vec<&str> = zh.iter().map(|(k, _)| k.as_str()).collect();
+    let stale: Vec<&str> = ZH_LATIN_EXEMPT
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| !keys.contains(k))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "例外表里的键已不存在（清理死例外）：{stale:?}"
+    );
+
+    let mixed: Vec<(&str, &str)> = zh
+        .iter()
+        .filter(|(k, v)| {
+            k != LANG_TOGGLE
+                && !ZH_LATIN_EXEMPT.iter().any(|(x, _)| x == k)
+                && strip_placeholders(v)
+                    .chars()
+                    .any(|c| c.is_ascii_alphabetic())
+        })
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert!(
+        mixed.is_empty(),
+        "中文文案中英混排（改成纯中文；确无译名的专有名词登记例外）：{mixed:?}"
+    );
+
+    let cjk = entries("en")
+        .into_iter()
+        .filter(|(k, v)| {
+            k != LANG_TOGGLE && v.chars().any(|c| ('\u{4E00}'..='\u{9fff}').contains(&c))
+        })
+        .map(|(k, _)| k)
+        .collect::<Vec<_>>();
+    assert!(cjk.is_empty(), "英文文案含汉字：{cjk:?}");
+}
+
+/// 去掉 `{占位符}` 段（占位符名不是文案）。
+fn strip_placeholders(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut depth = 0usize;
+    for c in v.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 表单弹框规范全站统一：页面模块只经 common.js 的标准壳开弹框（不手搓
+/// <dialog>——命令面板是检索浮层，另算），不再传标准壳已不认的旧参数
+/// （标题图标 / 栅格跨度）；底栏文案由标准壳统一给：取消键「关闭」、
+/// 表单确认键缺省「保存」，页面只在输入型动作上覆盖成具体动词。
+#[test]
+fn form_modals_use_the_shared_shell() {
+    // 只看代码行（整行注释不算）
+    let code = |src: &str| {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for entry in std::fs::read_dir("static/js")
+        .expect("static/js readable")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".js")
+            || matches!(
+                name.as_str(),
+                "common.js" | "i18n.js" | "command-palette.js"
+            )
+        {
+            continue;
+        }
+        let src = code(&std::fs::read_to_string(entry.path()).unwrap());
+        assert!(
+            !src.contains("<dialog"),
+            "{name} 不该手搓弹框——走 common.js 的标准壳"
+        );
+        assert!(
+            !src.contains("icon:"),
+            "{name} 的弹框不该再传标题图标（标准壳无图标）"
+        );
+        assert!(
+            !src.contains("span: "),
+            "{name} 的弹框字段不该再传栅格跨度（标准壳单列）"
+        );
+    }
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    for marker in [
+        r#"okText = t("common.save")"#,
+        r#"id="modal-cancel" data-close>${t("common.close")}"#,
+    ] {
+        assert!(
+            common.contains(marker),
+            "common.js 标准壳缺底栏标记 {marker:?}"
+        );
+    }
+}
+
+/// 浏览器级验证入口的套件清单：`--suite all` 必须展开成磁盘上的**全部**套件
+/// ——新增套件漏登记时 `all` 会静默少跑（管理控制台套件接入时漏过一次）。
+#[test]
+fn ui_verify_all_runs_every_suite_on_disk() {
+    let dir = std::fs::read_dir("../../scripts/ui-verify").expect("scripts/ui-verify readable");
+    let mut suites: Vec<String> = dir
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter_map(|n| {
+            n.strip_prefix("suite-")?
+                .strip_suffix(".cjs")
+                .map(str::to_owned)
+        })
+        .collect();
+    suites.sort();
+    assert!(suites.len() >= 3, "套件清单异常：{suites:?}");
+    let run = std::fs::read_to_string("../../scripts/ui-verify/run.cjs").expect("run.cjs readable");
+    let all = run
+        .split("opt.suite === \"all\" ? [")
+        .nth(1)
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_default();
+    for s in &suites {
+        assert!(
+            all.contains(&format!("\"{s}\"")),
+            "`--suite all` 漏了套件 {s:?}（新增套件须登记进 all 与 SUITE_LABEL）"
+        );
     }
 }

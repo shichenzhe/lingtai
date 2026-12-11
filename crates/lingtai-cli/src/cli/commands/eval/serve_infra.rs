@@ -74,14 +74,14 @@ pub(super) fn serve_toml_inner(
     // 文本拼接下重复表头是 TOML 非法（duplicate key），而 EXTRA 面可携带
     // dims/query_prefix 等参数面没有的键——两源并给时以 EXTRA 为准。
     let extra_owns_embedding = extra.contains("[llm.embedding]");
-    if let Some((url, model)) = embedding {
-        if !extra_owns_embedding {
-            s.push_str(&format!(
-                "\n[llm.embedding]\nbase_url = {}\nmodel = {}\n",
-                toml_str(url),
-                toml_str(model)
-            ));
-        }
+    if let Some((url, model)) = embedding
+        && !extra_owns_embedding
+    {
+        s.push_str(&format!(
+            "\n[llm.embedding]\nbase_url = {}\nmodel = {}\n",
+            toml_str(url),
+            toml_str(model)
+        ));
     }
     if !extra.trim().is_empty() {
         s.push_str(&format!("\n{extra}\n"));

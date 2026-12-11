@@ -138,10 +138,10 @@ pub(super) async fn add_memory(
     // 判定与落库同源：回填进 req 再经 backend（与 MCP memory_add 的
     // default_scope 回填同属"缺省落点"，此处仅多用户分流）。
     let mut req = req;
-    if req.scope.is_none() {
-        if let Some(mine) = guard.personal_default() {
-            req.scope = Some(mine);
-        }
+    if req.scope.is_none()
+        && let Some(mine) = guard.personal_default()
+    {
+        req.scope = Some(mine);
     }
     let effective = req
         .scope
@@ -265,11 +265,9 @@ pub(super) async fn patch_memory(
     match res {
         Ok((dto, reembed)) => {
             // 改 body/title 后内联重新嵌入；失败仅 warn 不阻断响应
-            if reembed {
-                if let Err(e) = st.lt.embed_memory(&dto.id).await {
-                    tracing::warn!(memory_id = %dto.id, error = %e,
+            if reembed && let Err(e) = st.lt.embed_memory(&dto.id).await {
+                tracing::warn!(memory_id = %dto.id, error = %e,
                         "re-embed after PATCH failed; vector stale until next backfill");
-                }
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
@@ -1061,11 +1059,11 @@ pub(super) async fn upsert_by_source(
             let ids = lt.store.memories_by_source(&req.source).await?;
             let mut found = None;
             for id in ids {
-                if let Some(m) = lt.get(&id).await.ok().flatten() {
-                    if m.sources.iter().any(|s| s == &req.source) {
-                        found = Some(m);
-                        break;
-                    }
+                if let Some(m) = lt.get(&id).await.ok().flatten()
+                    && m.sources.iter().any(|s| s == &req.source)
+                {
+                    found = Some(m);
+                    break;
                 }
             }
             Ok(found)
@@ -1079,12 +1077,11 @@ pub(super) async fn upsert_by_source(
     // 目标 scope 与条目所在 scope 不同时，旧 scope 也
     // 须 writer——防 writer@目标库 以同 source 把他人 personal 库条目"接走"
     //（改写 + 迁库一步完成）；同 scope 时目标门已覆盖
-    if let Some(old) = &existing {
-        if old.scope != scope {
-            if let Some(d) = guard.denied(&old.scope, Role::Writer) {
-                return d.rest();
-            }
-        }
+    if let Some(old) = &existing
+        && old.scope != scope
+        && let Some(d) = guard.denied(&old.scope, Role::Writer)
+    {
+        return d.rest();
     }
     let res: anyhow::Result<UpsertAction> = async {
         match existing {
@@ -1372,6 +1369,11 @@ const SCOPE_FACET_LIMIT: u32 = 200;
 /// scope 面）：超管/无鉴权 `scope_view()` None = 全可见；普通用户 =
 /// 行级可见谓词下推（不可见 scope 不入候选）。字典序升序截
 /// [`SCOPE_FACET_LIMIT`] 行。
+///
+/// `meta` 随清单带回**可见范围的显示名**（稀疏对象：scope → `{name}`）
+/// ——`personal:<user>` 取用户姓名、`team:` / `project:` 取档位行显示名；
+/// 未设名称的范围不入（界面回落代码段）。只覆盖调用者可见的 scope，
+/// 不可见范围的用户姓名不外泄。
 pub(super) async fn scope_facets(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -1381,19 +1383,66 @@ pub(super) async fn scope_facets(
         Err(resp) => return resp,
     };
     let view = guard.scope_view();
-    match st
+    let scopes = match st
         .lt
         .store
         .distinct_scopes(view.as_ref(), SCOPE_FACET_LIMIT)
         .await
     {
-        Ok(scopes) => (
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
+    match scope_display_names(&st, &scopes).await {
+        Ok(meta) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "scopes": scopes })),
+            Json(serde_json::json!({ "scopes": scopes, "meta": meta })),
         )
             .into_response(),
         Err(e) => error_response(e),
     }
+}
+
+/// 可见 scope 的显示名解析（[`scope_facets`] 的 `meta` 面）：只对入参
+/// scopes 解析——用户表 / 档位表各读一次全量（治理域规模），姓名 /
+/// 名称为空白的不入。范围名解析失败不该拖垮清单（名称是装饰），
+/// 故由调用方选择降级：此处回 Err，端点整体 500（与清单同源失败同
+/// 命运，避免「有清单没名字」的半残帧）。
+async fn scope_display_names(
+    st: &Arc<AppState>,
+    scopes: &[String],
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    use lingtai_store::backend::StoreBackend;
+    let needs_users = scopes.iter().any(|s| s.starts_with("personal:"));
+    let needs_meta = scopes
+        .iter()
+        .any(|s| s.starts_with("team:") || s.starts_with("project:"));
+    let mut out = serde_json::Map::new();
+    if needs_users {
+        for u in StoreBackend::list_users(&*st.lt.store).await? {
+            if let Some(name) = u
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                && scopes.contains(&format!("personal:{}", u.username))
+            {
+                out.insert(
+                    format!("personal:{}", u.username),
+                    serde_json::json!({ "name": name }),
+                );
+            }
+        }
+    }
+    if needs_meta {
+        for m in StoreBackend::list_scope_meta(&*st.lt.store).await? {
+            if let Some(name) = m.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                && scopes.contains(&m.scope)
+            {
+                out.insert(m.scope.clone(), serde_json::json!({ "name": name }));
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -267,18 +267,18 @@ pub(crate) async fn run_import_with(
                 // session JSONL 占位行回填（M102 R4-D2，非 docs agent：
                 // 原料经 RawSegment.images 回流）——与 docs 同位（脱敏
                 // 切段前），全链 fail-open
-                if ad.agent() != "docs" {
-                    if let Some((vc, cache)) = &docs_vision {
-                        let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
-                            &mut raws,
-                            &imgraw_dir,
-                            Some(vc),
-                            Some(cache),
-                        )
-                        .await;
-                        st.images_described += ok;
-                        st.images_failed += fail;
-                    }
+                if ad.agent() != "docs"
+                    && let Some((vc, cache)) = &docs_vision
+                {
+                    let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
+                        &mut raws,
+                        &imgraw_dir,
+                        Some(vc),
+                        Some(cache),
+                    )
+                    .await;
+                    st.images_described += ok;
+                    st.images_failed += fail;
                 }
                 for mut raw in raws {
                     // docs 消息先过图片描述（占位行替换，fail-open 计数），
