@@ -126,10 +126,10 @@ impl AgentAdapter for OpencodeAdapter {
                     let Ok(pv) = serde_json::from_str::<serde_json::Value>(&pd) else {
                         continue;
                     };
-                    if pv.get("type").and_then(serde_json::Value::as_str) == Some("text") {
-                        if let Some(t) = pv.get("text").and_then(serde_json::Value::as_str) {
-                            ptext.push(t.to_string());
-                        }
+                    if pv.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                        && let Some(t) = pv.get("text").and_then(serde_json::Value::as_str)
+                    {
+                        ptext.push(t.to_string());
                     }
                 }
                 let text = ptext.join("\n");

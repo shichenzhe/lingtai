@@ -1,49 +1,88 @@
-# environments/cluster —— 集群形态部署栈(M49)
+# environments/cluster —— 集群形态部署栈
 
-nginx + lingtai api ×2 + worker ×1 + paradedb(PG,自带 pg_search + pgvector)。
-同镜像同配置,`LINGTAI_ROLE` 环境变量是 api / worker 的唯一分叉
-(env > toml,见 docs/deployment.md §7 形态 C)。
+nginx + lingtai api ×2 + worker ×1 + PG17 三合一（`lingtai-pg17-all`：pg_search +
+vector + AGE，与测试矩阵同镜像）。同镜像同配置，`LINGTAI_ROLE` 环境变量是
+api / worker 的唯一分叉（env > toml，见 docs/deployment.md §7 形态 C）。
+
+2026-12-10 实机冒烟通过（起栈 → doctor → 守卫锁 → 故障转移），结论与两个
+已知行为记在 docs/deployment.md §7.1。
 
 ## 文件清单
 
 | 文件 | 用途 |
 |---|---|
-| `Dockerfile` | lingtai 应用镜像(builder + 运行层两段) |
-| `server-config.toml` | 集群共享配置模板(role 不写死,由各服务 env 注入) |
-| `nginx.conf` | 轮询 upstream,无粘性(token 无会话状态);log_format 记 `$uri` 不记 `$request`(M54 SEC-4:`?token=` 明文凭证不落 access log,见 docs/deployment.md §5) |
-| `docker-compose.yml` | 集群栈编排(worker 恒 1 副本;Neo4j 走 `--profile graph`) |
+| `Dockerfile` | lingtai 应用镜像（builder + 运行层两段）；`CMD` 缺省即 `serve --config /app/config.toml` |
+| `server-config.toml` | 集群共享配置模板（role 不写死，由各服务 env 注入） |
+| `nginx.conf` | 轮询 upstream，无粘性（token 无会话状态）；access log 记 `$uri` 不记 `$request`（`?token=` 明文凭证不落日志，见 docs/deployment.md §5）；`proxy_connect_timeout 2s`（api 挂掉后及时换台） |
+| `docker-compose.yml` | 集群栈编排（worker 恒 1 副本；api 带健康检查，nginx 等两台 api 就绪再启动；Neo4j 走 `--profile graph`） |
 
-## 起停 / doctor / 冒烟三步
+## 起停 / doctor / 冒烟
 
 ```bash
-# 前置:构建镜像(首次或代码变更后)
-docker compose -f environments/cluster/docker-compose.yml build
+# 前置 1：PG 镜像（与测试矩阵同一个；需先备好 environments/pg17-all/build/ 产物）
+docker compose -f environments/pg17-all/docker-compose.yml build
 
-# 1. 起栈
-docker compose -f environments/cluster/docker-compose.yml up -d
+# 前置 2：应用镜像——只构建一次。
+#   不要用 `docker compose -f ... build`：三个服务各带 build 段，会并行跑三遍
+#   完整 release 编译。镜像须能用 classic builder 构建（本机 docker CLI 无
+#   buildx 组件），故 Dockerfile 不用 RUN --mount 之类 BuildKit 专用语法。
+docker build -f environments/cluster/Dockerfile -t lingtai-cluster:latest .
 
-# 2. doctor 自检(经 nginx 负载均衡入口;doctor 无 --url 参数,
-#    URL 走 LINGTAI_URL env > 客户端配置,缺省即 http://127.0.0.1:8420)
+# 1. 起栈（--no-build：直接用上一步的镜像）
+docker compose -f environments/cluster/docker-compose.yml up -d --no-build
+
+# 2. doctor 自检（经 nginx 负载均衡入口；doctor 无 --url 参数，
+#    URL 走 LINGTAI_URL env > 客户端配置，缺省即 http://127.0.0.1:8420）
 LINGTAI_URL=http://127.0.0.1:8420 lingtai doctor
 #   或 curl http://127.0.0.1:8420/api/index
 
-# 3. 停栈
-docker compose -f environments/cluster/docker-compose.yml down
+# 3. 停栈（-v 连同数据库卷一起清）
+docker compose -f environments/cluster/docker-compose.yml down -v
 ```
+
+勿把 db 换成 `paradedb/paradedb:latest`：2026-12 起它是 PostgreSQL 19 镜像，
+入口脚本拒收挂在 `/var/lib/postgresql/data` 的卷，db 起不来、整栈不可用。
 
 ## 验收观察点
 
-- **两个 api 容器日志无调度行**:api 角色无守卫无调度器,
-  `docker compose logs lingtai-api-1 lingtai-api-2` 中**不得**出现
-  dream / ingest / backup 调度行。
-- **worker 日志有持锁行与角色标识**:`docker compose logs lingtai-worker`
-  有 `guard_lock_line` 持锁行与 `role=worker` 标识。
-- **worker 单实例**:`docker compose logs lingtai-worker` 只有一个实例
-  在跑(spec R-M49-3:双 worker = fail-fast 重启循环,恒 1 副本)。
+- **两个 api 容器日志无调度行**：`docker compose logs lingtai-api-1 lingtai-api-2`
+  中**不得**出现 dream / ingest / backup 调度行（缺省日志级别下，调度器的启动
+  提示 `dream_sched …` 只应出现在 worker 日志里）。
+- **守卫锁只由 worker 持有**（缺省日志级别为 warn，持锁细节不打日志——从库侧看）：
+
+  ```bash
+  docker compose -f environments/cluster/docker-compose.yml exec db \
+    psql -U lingtai -d lingtai -c \
+    "select a.client_addr, l.granted from pg_locks l join pg_stat_activity a on a.pid = l.pid
+     where l.locktype = 'advisory' and a.client_addr is not null"
+  ```
+
+  恰一行，`client_addr` 等于 worker 容器的 IP（api 角色走无守卫连接，不持锁）。
+- **worker 单实例**：对同库再起一个 worker 会被明确拒绝、退出码 1——
+
+  ```bash
+  docker compose -f environments/cluster/docker-compose.yml \
+    run --rm --no-deps -e LINGTAI_ROLE=worker lingtai-worker
+  # Error: serve 单写者守卫失败（语义 = 一库一调度器持有者）…
+  ```
+
+- **一台 api 挂掉另一台继续服务**：`docker compose stop lingtai-api-1` 后连续
+  `curl http://127.0.0.1:8420/api/stats` 应全部 200；nginx 每 ~10s 重探一次
+  已停的 peer，撞上时该次请求慢约 2s（`proxy_connect_timeout 2s`）。
+
+## 已知行为
+
+- **全新库首启会有一两个容器重启一次**：三个容器并发建 `vector` / `pg_search`
+  扩展，输家报「扩展不可用」退出（实际是唯一约束冲突），`restart: always` 约一秒
+  内自愈。根除需把首连引导串行化，见 docs/deployment.md §7.1。
+- **nginx 在 api 缺席时起不来**：nginx 启动时解析 upstream 主机名，某台 api 容器
+  不在就报 `host not found in upstream` 进重启循环，直到该 api 回来。compose 已让
+  nginx 等两台 api 健康再启动，拉起顺序这条路径不会撞；宿主重启时 docker 自行
+  恢复各容器的顺序不受 compose 约束，可能短暂撞上并自愈。
 
 ## 滚动升级顺序
 
-先 api 逐个替换,worker 最后:
+先 api 逐个替换，worker 最后：
 
 ```bash
 docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --build lingtai-api-1
@@ -51,7 +90,8 @@ docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --buil
 docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --build lingtai-worker
 ```
 
-worker 持单写者守卫锁,先动 api 保持读扩容面在线,worker 收尾换版。
+worker 持单写者守卫锁，先动 api 保持读扩容面在线，worker 收尾换版。
+（每条命令各触发一次镜像构建；跨版本的滚动升级尚未在真栈上演练。）
 
 ## 可选组件
 

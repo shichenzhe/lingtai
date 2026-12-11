@@ -71,10 +71,10 @@ pub fn negotiate(accept: &str, fallback: Lang) -> Lang {
 /// 区域/大小写变体直接命中；未识别 cookie 不吞，继续走协商链）→
 /// Accept-Language → 缺省 Zh。
 pub fn resolve_web_lang(cookie_val: Option<&str>, accept: Option<&str>) -> Lang {
-    if let Some(c) = cookie_val {
-        if let Some(l) = Lang::from_prefix(c) {
-            return l;
-        }
+    if let Some(c) = cookie_val
+        && let Some(l) = Lang::from_prefix(c)
+    {
+        return l;
     }
     if let Some(a) = accept {
         return negotiate(a, Lang::Zh);

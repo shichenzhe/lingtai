@@ -127,14 +127,13 @@ impl<'a> MemoryService<'a> {
                     status: Some(MemoryStatus::Active),
                     ..Default::default()
                 };
-                if let Ok(hits) = self.hooks.bm25_search(&mem.body, &f, 5).await {
-                    if hits
+                if let Ok(hits) = self.hooks.bm25_search(&mem.body, &f, 5).await
+                    && hits
                         .iter()
                         .any(|h| h.id != mem.id && (h.score as f64) >= floor)
-                    {
-                        self.audit_memory_added(&mem).await;
-                        return Ok(mem);
-                    }
+                {
+                    self.audit_memory_added(&mem).await;
+                    return Ok(mem);
                 }
             }
             let reason = format!("auto:confidence>={}", p.min_confidence);
@@ -196,48 +195,46 @@ impl<'a> MemoryService<'a> {
     ) -> Result<Memory> {
         // 提案批准流单点：pending 提案行 × target=Active → 单事务 apply
         // （返回目标行）；其余转换走既有路径。
-        if status == MemoryStatus::Active {
-            if let Some(p) = self.store.memories().get_memory_quiet(id).await? {
-                if p.status == MemoryStatus::Pending {
-                    if let Some((kind, _)) = proposal_kind_of(&p.sources) {
-                        let apply_reason = match kind {
-                            ProposalKind::Edit => reasons::EDIT_PROPOSAL_APPLY,
-                            ProposalKind::Deprecate => reasons::DEPRECATE_PROPOSAL_APPLY,
-                        };
-                        let mem = self
-                            .store
-                            .memories()
-                            .apply_memory_proposal(id, actor, apply_reason)
-                            .await?;
-                        if kind == ProposalKind::Edit {
-                            // 内容变更重嵌（对称落点），失败仅 warn
-                            if let Err(e) = self.hooks.embed_memory(&mem.id).await {
-                                tracing::warn!(memory_id = %mem.id, error = %e,
+        if status == MemoryStatus::Active
+            && let Some(p) = self.store.memories().get_memory_quiet(id).await?
+            && p.status == MemoryStatus::Pending
+            && let Some((kind, _)) = proposal_kind_of(&p.sources)
+        {
+            let apply_reason = match kind {
+                ProposalKind::Edit => reasons::EDIT_PROPOSAL_APPLY,
+                ProposalKind::Deprecate => reasons::DEPRECATE_PROPOSAL_APPLY,
+            };
+            let mem = self
+                .store
+                .memories()
+                .apply_memory_proposal(id, actor, apply_reason)
+                .await?;
+            if kind == ProposalKind::Edit {
+                // 内容变更重嵌（对称落点），失败仅 warn
+                if let Err(e) = self.hooks.embed_memory(&mem.id).await {
+                    tracing::warn!(memory_id = %mem.id, error = %e,
                                     "re-embed after proposal apply failed; vector stale until next backfill");
-                            }
-                            self.audit_event(
-                                EVENT_MEMORY_EDIT_APPLIED,
-                                actor,
-                                serde_json::json!({
-                                    "proposal_id": id, "target_id": mem.id, "actor": actor,
-                                }),
-                            )
-                            .await;
-                        } else {
-                            self.audit_event(
-                                EVENT_MEMORY_DEPRECATE_APPLIED,
-                                actor,
-                                serde_json::json!({
-                                    "proposal_id": id, "target_id": mem.id, "actor": actor,
-                                }),
-                            )
-                            .await;
-                        }
-                        self.hooks.sync_index(&mem);
-                        return Ok(mem);
-                    }
                 }
+                self.audit_event(
+                    EVENT_MEMORY_EDIT_APPLIED,
+                    actor,
+                    serde_json::json!({
+                        "proposal_id": id, "target_id": mem.id, "actor": actor,
+                    }),
+                )
+                .await;
+            } else {
+                self.audit_event(
+                    EVENT_MEMORY_DEPRECATE_APPLIED,
+                    actor,
+                    serde_json::json!({
+                        "proposal_id": id, "target_id": mem.id, "actor": actor,
+                    }),
+                )
+                .await;
             }
+            self.hooks.sync_index(&mem);
+            return Ok(mem);
         }
         let mem = self
             .store
@@ -453,10 +450,10 @@ impl<'a> MemoryService<'a> {
     /// 用户触发面（login/ingest/retention/webhook/memory_feedback）不经本方法。
     pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
         let mut ev = ev;
-        if let Some(run_id) = self.dream_run_context() {
-            if let Some(obj) = ev.payload.as_object_mut() {
-                obj.entry("run_id").or_insert(serde_json::json!(run_id));
-            }
+        if let Some(run_id) = self.dream_run_context()
+            && let Some(obj) = ev.payload.as_object_mut()
+        {
+            obj.entry("run_id").or_insert(serde_json::json!(run_id));
         }
         self.store.events().append_event(&ev).await
     }

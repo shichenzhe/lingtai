@@ -482,10 +482,10 @@ async fn profile_owner(
 /// REST upsert-by-source 端点同款手法）。取首见（探测序确定）。
 async fn probe_by_source(lt: &Lingtai, source: &str) -> anyhow::Result<Option<Memory>> {
     for id in lt.store.memories_by_source(source).await? {
-        if let Some(m) = lt.store.get_memory_quiet(&id).await? {
-            if m.sources.iter().any(|s| s == source) {
-                return Ok(Some(m));
-            }
+        if let Some(m) = lt.store.get_memory_quiet(&id).await?
+            && m.sources.iter().any(|s| s == source)
+        {
+            return Ok(Some(m));
         }
     }
     Ok(None)

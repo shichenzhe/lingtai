@@ -71,7 +71,7 @@ pub(super) async fn heterogenize_corpus(backend: &RestBackend, ids: &[String]) -
             let b = shallow_backend(backend);
             let id = ids[spawned].clone();
             let confidence = 0.4 + (spawned % 6) as f64 * 0.1;
-            let touch = spawned % 3 == 0;
+            let touch = spawned.is_multiple_of(3);
             set.spawn(async move {
                 patch_confidence(&b, &id, confidence).await?;
                 if touch {

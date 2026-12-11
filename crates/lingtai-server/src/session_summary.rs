@@ -209,19 +209,19 @@ pub(crate) async fn view(
         Ok(c) => c,
         Err(e) => return crate::api::error_response(e),
     };
-    if let Some(row) = cached {
-        if row.fingerprint == fingerprint {
-            if let Ok(payload) = serde_json::from_str::<CachedPayload>(&row.payload) {
-                tracing::debug!(cache_key = %key, "l0: cache hit; LLM untouched");
-                return l0_response(
-                    &payload.summary,
-                    payload.sessions,
-                    &payload.generated_at,
-                    true,
-                );
-            }
-            tracing::warn!(cache_key = %key, "l0: cached payload corrupt; recomputing");
+    if let Some(row) = cached
+        && row.fingerprint == fingerprint
+    {
+        if let Ok(payload) = serde_json::from_str::<CachedPayload>(&row.payload) {
+            tracing::debug!(cache_key = %key, "l0: cache hit; LLM untouched");
+            return l0_response(
+                &payload.summary,
+                payload.sessions,
+                &payload.generated_at,
+                true,
+            );
         }
+        tracing::warn!(cache_key = %key, "l0: cached payload corrupt; recomputing");
     }
 
     // LLM 路径：chat 缺失 / 调用失败 / 空产出 → 如实 503

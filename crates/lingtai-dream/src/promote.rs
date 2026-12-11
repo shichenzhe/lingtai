@@ -586,30 +586,26 @@ pub async fn promote_pass(
             continue;
         }
         // 防重③：目标库前置查重（候选有向量且配了 embedder 才比对）
-        if has_embedder {
-            if let Some(v) = vec_by_id.get(&m.id) {
-                if let Ok(hits) = lt
-                    .store
-                    .knn(
-                        v,
-                        1,
-                        &KnnFilter {
-                            type_: None,
-                            scope: Some(vec![target.clone()]),
-                            statuses: vec![MemoryStatus::Active],
-                        },
-                    )
-                    .await
-                {
-                    if hits
-                        .first()
-                        .is_some_and(|(_, s)| f64::from(*s) >= dedup_sim)
-                    {
-                        report.l1.deduped += 1;
-                        continue;
-                    }
-                }
-            }
+        if has_embedder
+            && let Some(v) = vec_by_id.get(&m.id)
+            && let Ok(hits) = lt
+                .store
+                .knn(
+                    v,
+                    1,
+                    &KnnFilter {
+                        type_: None,
+                        scope: Some(vec![target.clone()]),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                )
+                .await
+            && hits
+                .first()
+                .is_some_and(|(_, s)| f64::from(*s) >= dedup_sim)
+        {
+            report.l1.deduped += 1;
+            continue;
         }
         // LLM 判定（单条）
         owners.insert(owner.clone());
@@ -765,30 +761,26 @@ pub async fn promote_pass(
             continue;
         }
         // 防重③：目标 team 库前置查重（候选有向量且配了 embedder 才比对）
-        if has_embedder {
-            if let Some(v) = vec_by_id.get(&m.id) {
-                if let Ok(hits) = lt
-                    .store
-                    .knn(
-                        v,
-                        1,
-                        &KnnFilter {
-                            type_: None,
-                            scope: Some(vec![team.clone()]),
-                            statuses: vec![MemoryStatus::Active],
-                        },
-                    )
-                    .await
-                {
-                    if hits
-                        .first()
-                        .is_some_and(|(_, s)| f64::from(*s) >= dedup_sim)
-                    {
-                        report.l2.deduped += 1;
-                        continue;
-                    }
-                }
-            }
+        if has_embedder
+            && let Some(v) = vec_by_id.get(&m.id)
+            && let Ok(hits) = lt
+                .store
+                .knn(
+                    v,
+                    1,
+                    &KnnFilter {
+                        type_: None,
+                        scope: Some(vec![team.clone()]),
+                        statuses: vec![MemoryStatus::Active],
+                    },
+                )
+                .await
+            && hits
+                .first()
+                .is_some_and(|(_, s)| f64::from(*s) >= dedup_sim)
+        {
+            report.l2.deduped += 1;
+            continue;
         }
         // 等价簇（豁免）：其它 project scope 的近余弦记忆——仅作
         // 判定器输入信号，零写入（不动不标不归并；内存全量比对，link

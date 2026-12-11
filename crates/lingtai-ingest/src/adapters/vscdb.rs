@@ -187,17 +187,17 @@ fn collect_messages(v: &serde_json::Value, fallback: &str, out: &mut Vec<(Role, 
                         _ => None,
                     })
                 });
-            if let (Some(r), Some(t)) = (role, text) {
-                if !t.trim().is_empty() {
-                    let ts = m
-                        .get("timestamp")
-                        .or_else(|| m.get("createdAt"))
-                        .or_else(|| m.get("time"))
-                        .and_then(ts_of)
-                        .unwrap_or_else(|| fallback.to_string());
-                    out.push((r, t, ts));
-                    return; // 消息对象不再向内递归（parts 已被 text 吸收）
-                }
+            if let (Some(r), Some(t)) = (role, text)
+                && !t.trim().is_empty()
+            {
+                let ts = m
+                    .get("timestamp")
+                    .or_else(|| m.get("createdAt"))
+                    .or_else(|| m.get("time"))
+                    .and_then(ts_of)
+                    .unwrap_or_else(|| fallback.to_string());
+                out.push((r, t, ts));
+                return; // 消息对象不再向内递归（parts 已被 text 吸收）
             }
             for (_, child) in m {
                 collect_messages(child, fallback, out);

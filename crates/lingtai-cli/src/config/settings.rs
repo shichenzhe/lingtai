@@ -161,11 +161,11 @@ impl Settings {
 
     /// 写入指定路径（建父目录；0600 权限）。`save`/`init` 与测试共用。
     pub(crate) fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            if !dir.as_os_str().is_empty() {
-                fs::create_dir_all(dir)
-                    .with_context(|| format!("无法创建配置目录: {}", dir.display()))?;
-            }
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("无法创建配置目录: {}", dir.display()))?;
         }
         let content = toml::to_string_pretty(self).context("无法序列化配置")?;
         fs::write(path, content)

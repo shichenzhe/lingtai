@@ -246,10 +246,10 @@ fn toml_section_span(text: &str, header: &str) -> Option<(usize, usize)> {
     // split_inclusive 保留 '\n'：字节偏移逐行累加，CRLF 与无尾换行天然兼容
     for line in text.split_inclusive('\n') {
         if let Some(s) = start {
-            if let Some(name) = section_header_name(line) {
-                if !is_subtable_name(name, base) {
-                    return Some((s, offset));
-                }
+            if let Some(name) = section_header_name(line)
+                && !is_subtable_name(name, base)
+            {
+                return Some((s, offset));
             }
         } else if section_header_name(line) == Some(base) {
             start = Some(offset);

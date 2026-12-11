@@ -202,19 +202,19 @@ impl AuthStep for TokenExchange {
         ctx: &AuthChainCtx<'_>,
     ) -> StepOutcome {
         let path = parts.uri.path().to_string();
-        if parts.method == Method::GET {
-            if let Some(query) = parts.uri.query() {
-                let split = split_token_query(query);
-                if let Some(t) = split.token.as_deref() {
-                    if ctx.ids.resolve(t).await.is_some() {
-                        return StepOutcome::Early(exchange_response(
-                            &path,
-                            split.rest.as_deref(),
-                            t,
-                            ctx.ids.cookie_secure,
-                        ));
-                    }
-                }
+        if parts.method == Method::GET
+            && let Some(query) = parts.uri.query()
+        {
+            let split = split_token_query(query);
+            if let Some(t) = split.token.as_deref()
+                && ctx.ids.resolve(t).await.is_some()
+            {
+                return StepOutcome::Early(exchange_response(
+                    &path,
+                    split.rest.as_deref(),
+                    t,
+                    ctx.ids.cookie_secure,
+                ));
             }
         }
         StepOutcome::Continue

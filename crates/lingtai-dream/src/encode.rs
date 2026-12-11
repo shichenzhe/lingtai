@@ -506,11 +506,12 @@ async fn encode_owner(
     // 行水位读取 + default 迁移：新键缺而旧全局键在 → 沿用
     // 旧值并写新键（旧键不动，留痕无害）；其他 owner 无水位从头扫
     let mut wm = lt.store.get_dream_state(&wm_key).await?;
-    if wm.is_none() && owner == DEFAULT_OWNER {
-        if let Some(old) = lt.store.get_dream_state(WATERMARK_KEY).await? {
-            lt.store.set_dream_state(&wm_key, &old).await?;
-            wm = Some(old);
-        }
+    if wm.is_none()
+        && owner == DEFAULT_OWNER
+        && let Some(old) = lt.store.get_dream_state(WATERMARK_KEY).await?
+    {
+        lt.store.set_dream_state(&wm_key, &old).await?;
+        wm = Some(old);
     }
     // 全局扫描（store 经 async trait，阻塞池在实现内部）
     let transcripts = lt

@@ -55,15 +55,15 @@ pub(crate) async fn purge_and_reindex(
         .purge_user_data(username, scope, operator)
         .await?;
     // ③ tantivy 文档清理（空 id 集 no-op；pg_search 形态随表行删自动失效）
-    if !st.lt.store.bm25_native() {
-        if let Err(e) = st.lt.search.index_delete_memory_documents(&ids) {
-            tracing::warn!(
-                user = username,
-                ids = ids.len(),
-                error = %e,
-                "purge 后 tantivy 索引清理失败（DB 已提交；索引是可重建缓存，残留由重建/幂等重删补偿）"
-            );
-        }
+    if !st.lt.store.bm25_native()
+        && let Err(e) = st.lt.search.index_delete_memory_documents(&ids)
+    {
+        tracing::warn!(
+            user = username,
+            ids = ids.len(),
+            error = %e,
+            "purge 后 tantivy 索引清理失败（DB 已提交；索引是可重建缓存，残留由重建/幂等重删补偿）"
+        );
     }
     // ④ Full 档段出索引（段向量行 + tantivy 段文档；逐 id 失败仅
     // warn——与 ③ 同语义，幂等重跑同 id 集重删补偿）

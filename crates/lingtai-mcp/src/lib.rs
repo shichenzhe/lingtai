@@ -689,16 +689,16 @@ fn scope_is_own(scope: &str, user: &str) -> bool {
 /// 锁定（MCP 面 team ACL 递延，共享库读写走 REST 面
 /// reader/writer 门）。超管/无身份 → Ok（现状自由）。
 fn ensure_row_scope(identity: &IdentityPart, id: &str, scope: &str) -> Result<(), ErrorData> {
-    if let Some(m) = identity.0.as_ref().filter(|m| !m.is_super) {
-        if !scope_is_own(scope, &m.user) {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，记忆 {id}（scope {scope}）不在可访问范围",
-                    sub = m.user
-                ),
-                None,
-            ));
-        }
+    if let Some(m) = identity.0.as_ref().filter(|m| !m.is_super)
+        && !scope_is_own(scope, &m.user)
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "身份钳制：当前身份 {sub} 仅可访问 personal:{sub}，记忆 {id}（scope {scope}）不在可访问范围",
+                sub = m.user
+            ),
+            None,
+        ));
     }
     Ok(())
 }
@@ -868,10 +868,10 @@ impl MemServer {
         identity: &IdentityPart,
         id: &str,
     ) -> Result<(), ErrorData> {
-        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            if let Some(row) = self.backend.get(id).await.map_err(err_data)? {
-                ensure_row_scope(identity, id, &row.scope)?;
-            }
+        if identity.0.as_ref().is_some_and(|m| !m.is_super)
+            && let Some(row) = self.backend.get(id).await.map_err(err_data)?
+        {
+            ensure_row_scope(identity, id, &row.scope)?;
         }
         Ok(())
     }
@@ -1163,17 +1163,17 @@ impl MemServer {
         // 逐条核行 scope（防 memory_add sources 手工植入他人指针后经聚合
         // 下钻泄漏；rest 面由 serve reader ACL 403 硬 Err 同构）。超管/
         // 无身份零额外回表（现状零漂移）。
-        if identity.0.as_ref().is_some_and(|m| !m.is_super) {
-            if let Some(r) = resp.0.as_ref() {
-                for e in &r.sources {
-                    if e.kind != "memory" {
-                        continue;
-                    }
-                    if let Some(tid) = e.id.as_deref() {
-                        if let Some(row) = self.backend.get(tid).await.map_err(err_data)? {
-                            ensure_row_scope(&identity, tid, &row.scope)?;
-                        }
-                    }
+        if identity.0.as_ref().is_some_and(|m| !m.is_super)
+            && let Some(r) = resp.0.as_ref()
+        {
+            for e in &r.sources {
+                if e.kind != "memory" {
+                    continue;
+                }
+                if let Some(tid) = e.id.as_deref()
+                    && let Some(row) = self.backend.get(tid).await.map_err(err_data)?
+                {
+                    ensure_row_scope(&identity, tid, &row.scope)?;
                 }
             }
         }
@@ -1354,7 +1354,7 @@ impl MemServer {
     /// 对齐）。
     #[tool(
         name = "skill_list",
-        description = "List available skills projected from your active procedural memories — the same catalog `lingtai gen --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
+        description = "List available skills projected from your active procedural memories — the same catalog `lingtai generate --target skill-md` writes to .claude/skills, read live from the store (edits take effect immediately, no re-run needed). Returns {skills: [{name (lingtai-<id>), description, title, scope, modified_at}]}; name+description are the routing pair agents use to pick a skill. Optional limit (default 50, clamped to [1,200]) and scope filter (non-superuser sessions are clamped to their own personal scope). Drill into an entry with skill_read."
     )]
     async fn skill_list(
         &self,
@@ -1400,7 +1400,7 @@ impl MemServer {
     /// 同款）。
     #[tool(
         name = "skill_read",
-        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai gen --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
+        description = "Read a skill's full SKILL.md — byte-identical to what `lingtai generate --target skill-md` writes, served live from the store. Input name accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id. Returns {name, description, content}; null when the id is not an active procedural memory (pending/archived/conflict rows, TTL-expired rows, or unknown ids — not distinguishable, no existence leak)."
     )]
     async fn skill_read(
         &self,
@@ -1867,11 +1867,10 @@ impl ServerHandler for MemServer {
                     // 敛，重订阅重置游标，漏推无累积）。Minor-4：未承诺
                     // resourcesListChanged 的订阅（per-URI-only）预闸跳过
                     // ——sink 必拒（NotificationNotAccepted），省帧省 warn。
-                    if list_changed && list_changed_promised {
-                        if let Err(e) = context.sink().notify_resource_list_changed().await {
+                    if list_changed && list_changed_promised
+                        && let Err(e) = context.sink().notify_resource_list_changed().await {
                             tracing::warn!(error = %e, "resource_list_changed 推送失败：本跳跳过");
                         }
-                    }
                     for uri in &updated {
                         if let Err(e) = context.sink().notify_resource_updated(uri).await {
                             tracing::warn!(error = %e, uri = %uri,

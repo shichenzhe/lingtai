@@ -16,7 +16,7 @@ use crate::{default_timeout_secs, endpoint, err_detail, http_with_timeout};
 /// 两形态响应都归位为按 score 降序的 `(输入序号, score)`（同一归一
 /// 面）；路径拼接同走 `{base_url}/rerank`。未知值由 serde 在配置
 /// 解析层直接拒绝（配置语义明确，不自动探测）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RerankFormat {
     /// TEI `/rerank` 形状（缺省）。
@@ -32,7 +32,7 @@ pub enum RerankFormat {
 /// 见 [`RerankFormat`]）；未知值由 serde 在配置解析层直接拒绝（启动
 /// 明确报错，不自动探测）。`model` 仅 Cohere 形态消费（请求透传；未配
 /// 则省略字段）——TEI 形态无 model 概念。
-#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq)]
 pub struct RerankerCfg {
     pub base_url: String,
     #[serde(default)]
@@ -68,6 +68,14 @@ impl Reranker {
             api_key: cfg.api_key.clone(),
             format: cfg.format,
             model: cfg.model.clone(),
+        })
+    }
+
+    /// 覆盖默认总超时（设置面连通性探测收紧预算用；缺省值不受影响）。
+    pub fn with_timeout_secs(self, secs: u64) -> Result<Self> {
+        Ok(Self {
+            http: http_with_timeout(secs)?,
+            ..self
         })
     }
 

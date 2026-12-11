@@ -63,14 +63,14 @@ async fn scope_and_guard(
     scope: Option<String>,
     role: Role,
 ) -> Result<(ScopeGuard, String), Response> {
-    if let Some(s) = scope.as_deref() {
-        if s.trim().is_empty() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "scope must not be empty" })),
-            )
-                .into_response());
-        }
+    if let Some(s) = scope.as_deref()
+        && s.trim().is_empty()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "scope must not be empty" })),
+        )
+            .into_response());
     }
     let guard = guard_of(st, auth).await?;
     let scope = scope

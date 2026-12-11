@@ -231,10 +231,10 @@ pub(super) async fn conflict_resolve(
         }
         Err(e) => return error_response(e),
     };
-    if let Some(view) = guard.scope_view() {
-        if row.owner != view.user {
-            return conflict_forbidden(format!("conflict {id}: 普通用户仅可裁决本人库的矛盾记录"));
-        }
+    if let Some(view) = guard.scope_view()
+        && row.owner != view.user
+    {
+        return conflict_forbidden(format!("conflict {id}: 普通用户仅可裁决本人库的矛盾记录"));
     }
     let action = match ConflictAction::parse(&body.action) {
         Some(a) => a,

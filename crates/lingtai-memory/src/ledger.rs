@@ -147,33 +147,32 @@ impl<'a> LedgerService<'a> {
             )
             .into());
         }
-        if let Some(a) = at {
-            if chrono::DateTime::parse_from_rfc3339(a).is_err() {
-                return Err(CoreError::Invalid(format!(
-                    "transcript at must be RFC3339, got {a:?} \
+        if let Some(a) = at
+            && chrono::DateTime::parse_from_rfc3339(a).is_err()
+        {
+            return Err(CoreError::Invalid(format!(
+                "transcript at must be RFC3339, got {a:?} \
                      (event-time fidelity: reject instead of wall-clock fallback)"
-                ))
-                .into());
-            }
+            ))
+            .into());
         }
         let up = self
             .store
             .transcripts()
             .upsert_transcript_tristate_timed(t, at)
             .await?;
-        if let Some((old, ReplaceKind::Rewrite)) = &up.replaced {
-            if self
+        if let Some((old, ReplaceKind::Rewrite)) = &up.replaced
+            && self
                 .invalidate_on_rewrite
                 .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                let n = self.invalidate_transcript_memories(old).await?;
-                tracing::info!(
-                    machine = %old.machine,
-                    session = %old.session_id,
-                    invalidated = n,
-                    "capture: transcript rewritten; session memories soft-invalidated"
-                );
-            }
+        {
+            let n = self.invalidate_transcript_memories(old).await?;
+            tracing::info!(
+                machine = %old.machine,
+                session = %old.session_id,
+                invalidated = n,
+                "capture: transcript rewritten; session memories soft-invalidated"
+            );
         }
         // 写路径索引联动——单点收口在 capture（REST /api/capture、MCP
         // session_capture、ingest 调度、POST /api/transcripts 全部经此，等价
@@ -183,14 +182,14 @@ impl<'a> LedgerService<'a> {
         // rebuild 才收敛）都会以孤儿形态持续命中检索——先出索引再入新
         // 行。失败仅 warn 不阻断（向量/索引是可重建缓存，底账已提交是
         // 事实源——记忆面 sync_index 同哲学）。
-        if let Some((old, _)) = &up.replaced {
-            if let Err(e) = self.deindex_transcript(&old.id).await {
-                tracing::warn!(
-                    transcript_id = %old.id,
-                    error = %e,
-                    "capture: rotated-out segment deindex failed (rebuildable cache)"
-                );
-            }
+        if let Some((old, _)) = &up.replaced
+            && let Err(e) = self.deindex_transcript(&old.id).await
+        {
+            tracing::warn!(
+                transcript_id = %old.id,
+                error = %e,
+                "capture: rotated-out segment deindex failed (rebuildable cache)"
+            );
         }
         if let Err(e) = self.index_transcript(&up.record).await {
             tracing::warn!(
@@ -217,14 +216,14 @@ impl<'a> LedgerService<'a> {
                 .transcript_upsert_vec(&t.id, &vec)
                 .await?;
         }
-        if !self.store.vectors().bm25_native() {
-            if let Err(e) = self.hooks.transcript_index_add(t) {
-                tracing::warn!(
-                    transcript_id = %t.id,
-                    error = %e,
-                    "segment index doc add failed; index is a cache and will be rebuilt on next open"
-                );
-            }
+        if !self.store.vectors().bm25_native()
+            && let Err(e) = self.hooks.transcript_index_add(t)
+        {
+            tracing::warn!(
+                transcript_id = %t.id,
+                error = %e,
+                "segment index doc add failed; index is a cache and will be rebuilt on next open"
+            );
         }
         Ok(())
     }

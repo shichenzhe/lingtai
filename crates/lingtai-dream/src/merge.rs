@@ -601,12 +601,12 @@ async fn filter_near_missed(
     let mut out = Vec::with_capacity(pairs.len());
     for (earlier, later) in pairs {
         let key = near_miss_key(&earlier.id, &later.id);
-        if let Some(recorded) = lt.store.get_dream_state(&key).await? {
-            if recorded >= pair_watermark(&earlier, &later) {
-                tracing::debug!(earlier = %earlier.id, later = %later.id,
+        if let Some(recorded) = lt.store.get_dream_state(&key).await?
+            && recorded >= pair_watermark(&earlier, &later)
+        {
+            tracing::debug!(earlier = %earlier.id, later = %later.id,
                     "dream merge: near-miss pair memoized (members unmodified); skip");
-                continue;
-            }
+            continue;
         }
         out.push((earlier, later));
     }

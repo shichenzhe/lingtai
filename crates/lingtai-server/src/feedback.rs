@@ -190,10 +190,10 @@ async fn summary(
     // 与 created_at 同为 now_rfc3339/ts_str 归一形态，直接适用）
     let mut agg: HashMap<String, (u64, u64, String)> = HashMap::new();
     for ev in &events {
-        if let Some(r) = &range {
-            if !r.contains_created(&ev.at) {
-                continue;
-            }
+        if let Some(r) = &range
+            && !r.contains_created(&ev.at)
+        {
+            continue;
         }
         let Some(mid) = ev.payload.get("memory_id").and_then(|v| v.as_str()) else {
             continue;
@@ -226,15 +226,15 @@ async fn summary(
     let mut rejected = 0u64;
     let mut out: Vec<MemoryFeedbackRow> = Vec::new();
     for m in rows {
-        if let Some(s) = p.scope.as_deref() {
-            if !m.scope.starts_with(s) {
-                continue;
-            }
+        if let Some(s) = p.scope.as_deref()
+            && !m.scope.starts_with(s)
+        {
+            continue;
         }
-        if let Some(v) = view.as_ref() {
-            if !v.is_visible(&m.scope) {
-                continue;
-            }
+        if let Some(v) = view.as_ref()
+            && !v.is_visible(&m.scope)
+        {
+            continue;
         }
         let Some((a, r, last)) = agg.get(&m.id).map(|e| (e.0, e.1, &e.2)) else {
             continue;

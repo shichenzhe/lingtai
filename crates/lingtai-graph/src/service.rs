@@ -83,17 +83,17 @@ impl GraphService {
     pub async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> Result<()> {
         self.store.entities().replace_edges(src_id, edges).await?;
         let mirror = self.edge_mirror.read().unwrap().clone();
-        if let Some(mirror) = mirror {
-            if let Err(e) = mirror.after_edges_committed(src_id, edges).await {
-                // 防御面：Neo4jGraph 实现自消化（warn + 计数后返回 Ok，
-                // 见其 after_edges_committed）；外来实现漏消化时兜底 warn
-                //（表已提交，任何失败都不可也不需回滚）
-                tracing::warn!(
-                    error = %e,
-                    memory_id = %src_id,
-                    "边镜像钩子失败（表写已提交恒为源，不回滚）"
-                );
-            }
+        if let Some(mirror) = mirror
+            && let Err(e) = mirror.after_edges_committed(src_id, edges).await
+        {
+            // 防御面：Neo4jGraph 实现自消化（warn + 计数后返回 Ok，
+            // 见其 after_edges_committed）；外来实现漏消化时兜底 warn
+            //（表已提交，任何失败都不可也不需回滚）
+            tracing::warn!(
+                error = %e,
+                memory_id = %src_id,
+                "边镜像钩子失败（表写已提交恒为源，不回滚）"
+            );
         }
         Ok(())
     }

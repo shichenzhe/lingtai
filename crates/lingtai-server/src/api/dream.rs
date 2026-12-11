@@ -147,10 +147,10 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     {
         let pid = ev.payload.get("memory_id").and_then(|v| v.as_str());
         let reason = ev.payload.get("reason").and_then(|v| v.as_str());
-        if let (Some(id), Some(r)) = (pid, reason) {
-            if r.starts_with("auto:confidence") {
-                ids.insert(id.to_string());
-            }
+        if let (Some(id), Some(r)) = (pid, reason)
+            && r.starts_with("auto:confidence")
+        {
+            ids.insert(id.to_string());
         }
     }
     let mut conflict = 0u64;
@@ -310,10 +310,8 @@ async fn feedback_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
             .get("reason")
             .and_then(|v| v.as_str())
             .is_some_and(|r| r.starts_with("feedback quarantine: "));
-        if is_fb {
-            if let Some(id) = ev.payload.get("memory_id").and_then(|v| v.as_str()) {
-                quarantined_ids.insert(id.to_string());
-            }
+        if is_fb && let Some(id) = ev.payload.get("memory_id").and_then(|v| v.as_str()) {
+            quarantined_ids.insert(id.to_string());
         }
     }
     let (mut confirm, mut dismiss) = (0u64, 0u64);
@@ -381,7 +379,7 @@ pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
         // （spec §七）：prospective 两键——pending（挂账未触发，
         // 无状态门——「配了没反应」排障面）+ fired_24h（24h 窗口内已
         // 触发未 ack）。now 服务端取（due_sched tick 同款形态）；dream
-        // 五键不动（accept-m7 冻结断言）。
+        // 六键不动（accept-m7 冻结断言）。
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let (pending, fired_24h) = st.lt.store.prospective_stats(&now).await?;
         anyhow::Ok((v, auto_review, feedback, invalidation, pending, fired_24h))

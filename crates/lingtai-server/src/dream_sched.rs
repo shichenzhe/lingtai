@@ -508,33 +508,28 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 // 输入水位未动的稳态轮 pass 内部安静返回全零报告）
                 #[cfg(test)]
                 dispatch_lock::note_dispatched(pass);
-                if let (Some(chat), Some(_small)) = (chat_main.as_ref(), chat_small.as_ref()) {
-                    if profile {
-                        match lingtai_dream::profile_pass(
-                            Arc::clone(&lt),
-                            chat,
-                            &default_user,
-                            redact,
-                        )
+                if let (Some(chat), Some(_small)) = (chat_main.as_ref(), chat_small.as_ref())
+                    && profile
+                {
+                    match lingtai_dream::profile_pass(Arc::clone(&lt), chat, &default_user, redact)
                         .await
-                        {
-                            Ok(rep) if rep != lingtai_dream::ProfileReport::default() => {
-                                tracing::info!(
-                                    memories_scanned = rep.memories_scanned,
-                                    created = rep.created,
-                                    updated = rep.updated,
-                                    skipped_unchanged = rep.skipped_unchanged,
-                                    skipped_llm_error = rep.skipped_llm_error,
-                                    skipped_parse_fail = rep.skipped_parse_fail,
-                                    "dream profile pass done"
-                                )
-                            }
-                            Ok(_) => {} // 无素材/输入未动的稳态轮：安静
-                            Err(e) => tracing::warn!(
-                                error = %e,
-                                "dream profile pass failed; stateless — redistill next tick"
-                            ),
+                    {
+                        Ok(rep) if rep != lingtai_dream::ProfileReport::default() => {
+                            tracing::info!(
+                                memories_scanned = rep.memories_scanned,
+                                created = rep.created,
+                                updated = rep.updated,
+                                skipped_unchanged = rep.skipped_unchanged,
+                                skipped_llm_error = rep.skipped_llm_error,
+                                skipped_parse_fail = rep.skipped_parse_fail,
+                                "dream profile pass done"
+                            )
                         }
+                        Ok(_) => {} // 无素材/输入未动的稳态轮：安静
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "dream profile pass failed; stateless — redistill next tick"
+                        ),
                     }
                 }
             }

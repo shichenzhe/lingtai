@@ -264,16 +264,15 @@ pub async fn login_core(
     // 6. 发 token（既有用户与竞态败者；JIT 成功路径首枚已随建号落——
     // JIT 首枚同样带 TTL（create_user 镜像 issue_token 形态），
     // 两分支同一到期串）
-    if !token_in_db {
-        if let Err(e) = ctx
+    if !token_in_db
+        && let Err(e) = ctx
             .store
             .users()
             .issue_token(&username, &hash, label, expires_at.as_deref())
             .await
-        {
-            tracing::error!(error = %e, "login: token 签发失败（存储层，将 503）");
-            return Err(LoginDenied::Unreachable);
-        }
+    {
+        tracing::error!(error = %e, "login: token 签发失败（存储层，将 503）");
+        return Err(LoginDenied::Unreachable);
     }
     login_audit(ctx, USER_EVENT_LDAP_LOGIN, &username, label, None).await;
     // 审计 TTL 键记实际生效面（钳后值）——两分支（JIT/既有用户）的

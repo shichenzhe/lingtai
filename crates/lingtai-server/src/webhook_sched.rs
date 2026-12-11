@@ -159,16 +159,15 @@ async fn deliver_one_sub(
             .get_dream_state(&next_key(&sub.id, &ev.id))
             .await?
             .and_then(|v| v.parse::<u64>().ok())
+            && next > now
         {
-            if next > now {
-                tracing::debug!(
-                    webhook = %sub.id,
-                    event = %ev.id,
-                    next,
-                    "webhook 退避未到期，本轮不试（游标停）"
-                );
-                break;
-            }
+            tracing::debug!(
+                webhook = %sub.id,
+                event = %ev.id,
+                next,
+                "webhook 退避未到期，本轮不试（游标停）"
+            );
+            break;
         }
         match deliver(client, sub, ev).await {
             Ok(()) => {
@@ -295,10 +294,10 @@ async fn deliver_one_sub(
             }
         }
     }
-    if let Some(cursor) = last_ok {
-        if cursor != sub.last_delivered_id {
-            lt.store.set_webhook_cursor(&sub.id, cursor).await?;
-        }
+    if let Some(cursor) = last_ok
+        && cursor != sub.last_delivered_id
+    {
+        lt.store.set_webhook_cursor(&sub.id, cursor).await?;
     }
     Ok(())
 }

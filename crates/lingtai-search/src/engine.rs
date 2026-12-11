@@ -206,12 +206,12 @@ fn low_confidence_hint(
     if !q.trim().is_empty() && hits_n < THIN_HITS {
         reasons.push("thin".into());
     }
-    if rerank_applied && t.rerank_score_min > 0.0 {
-        if let Some(s) = rerank_top {
-            if f64::from(s) < t.rerank_score_min {
-                reasons.push("rerank_score".into());
-            }
-        }
+    if rerank_applied
+        && t.rerank_score_min > 0.0
+        && let Some(s) = rerank_top
+        && f64::from(s) < t.rerank_score_min
+    {
+        reasons.push("rerank_score".into());
     }
     (!reasons.is_empty()).then(|| LowConfidenceHint {
         hint: "low".into(),

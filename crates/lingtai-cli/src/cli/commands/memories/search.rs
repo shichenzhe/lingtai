@@ -7,7 +7,7 @@ use lingtai_mcp::MemoryDto;
 use crate::cli::args::SearchArgs;
 use crate::output::formatter::{format_csv, format_json, format_table};
 
-use super::backend;
+use super::search_backend;
 
 pub fn execute(args: SearchArgs) -> Result<()> {
     let SearchArgs {
@@ -20,7 +20,7 @@ pub fn execute(args: SearchArgs) -> Result<()> {
         config,
     } = args;
     let rt = tokio::runtime::Runtime::new()?;
-    let hits = rt.block_on(backend(config.as_deref())?.search_with_limit(
+    let hits = rt.block_on(search_backend(config.as_deref())?.search_with_limit(
         &q,
         r#type.as_deref(),
         scope.as_deref(),

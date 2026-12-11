@@ -33,10 +33,10 @@ use lingtai_types::text::truncate_chars_ellipsis;
 
 // ---- 公共面（T3 编排消费） ----
 
-/// 导入格式（`--format` 值；flag 名是对外契约，spec §1）。
+/// 导入格式（`--format` 值；flag 名是对外契约）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
-    /// 逐文件嗅探（spec §1 嗅探序；混合目录合法）
+    /// 逐文件嗅探（混合目录合法）
     Auto,
     /// 灵台 memory_md/OKF 条目（frontmatter type/scope/tags/sources）
     Mirror,
@@ -50,12 +50,10 @@ pub enum Format {
     /// 自家 generate 产物往返（AGENTS.md）
     #[value(name = "agents-md")]
     AgentsMd,
-    /// mem0 平台导出 JSON 数组（无冻结官方 schema——宽容矩阵见
-    /// [`parse_mem0`]；R-M103-8）
+    /// mem0 平台导出 JSON 数组（无冻结官方 schema，按宽容矩阵解析）
     #[value(name = "mem0")]
     Mem0,
-    /// OpenMemory UI 导出（mem0 格式超集——同走 [`parse_mem0`]，仅
-    /// source 键前缀区分）
+    /// OpenMemory UI 导出（mem0 格式超集，仅 source 键前缀区分）
     #[value(name = "openmemory")]
     OpenMemory,
 }
