@@ -1,4 +1,4 @@
-# Milestone Index (M1–M118 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-10)
+# Milestone Index (M1–M118 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-11)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
@@ -205,6 +205,7 @@ same window without an M-number.
 | retire-rust-ui | the Rust-side UI retired — graph/export ported to the static workbench, the OAuth consent page moved in, `static/` embedded at build time, the browser-level verification script | d6311ee |
 | fix-me-profile | the profile page explains instead of bouncing under the no-profile and auth-off identities | b98ff9e |
 | legacy-baggage + round9 webui | legacy-baggage fixes (OAuth refresh re-checks the account state, timeouts on the four hook commands, the cluster reference stack boots, MSRV raised to 1.91, `.env.example` tracked; the unknown-config-key and watch items were left open here and closed by the next row) + the management-console pack — system-judged confidence with no client-supplied score (`[governance] judge_confidence`), friendly scope labels on every surface, the standard dialog shell on all form modals, team & project entities (fixed prefix, required unique name, batch members, one team per project), a searchable kind picker for subscriptions, localized audit titles, an export scope picker, model access settings stored in the DB behind `/app/settings`, and no mixed-language copy | c88fa97 |
+| decisions follow-up (fix-followup-decisions) | the seven rulings closed out: every config struct rejects unknown keys (leftover keys fail startup by name); super admins read and write other users' transcripts (three-state read gate + a single write-side owner ruling); the cluster first-boot race fixed (a per-database boot lock, AGE graph creation under the same lock, the production sample moved to lingtai-pg17-all); `lingtai watch` removed (16 → 15 subcommands); a script-syntax gate before the browser suites start | 2a09ea3 |
 
 ---
 

@@ -20,7 +20,7 @@
 
 `encode_watermark` 迁移读、旧格式 `lt:t:` 回表、SQLite 全链初始化、PG v15 形态自愈——都是不可达分支，零行为影响，纯清债；doctor 握手常量靠协议回落恒成功；backup `interval_secs=0` 钳 1 秒与其它 interval 键同约定；memory 臂 warmup 缺省 0；零漂移缺省（`transcript_enabled=false` 等）文档已如实写明，属产品裁定。
 
-## 三、仍待用户裁定（默认没动）
+## 三、仍待用户裁定（默认没动）→ **2026-12-11 已裁定，逐项落地见 §六**
 
 - 约 21 个配置结构体是否加 `deny_unknown_fields`（本次只改文档表述）。
 - `lingtai watch` 去留。
@@ -33,6 +33,31 @@
 
 - 修复批次收官时的全量门 `scripts/test-all.sh`：`ALL PASS`，2132 通过 / 0 失败（双后端 + LDAP 真库实跑），用时约 55 分钟。
 - 其上叠加的 WebUI 批次见 [2026-12-11-webui-management-console.md](2026-12-11-webui-management-console.md)。
+
+## 六、2026-12-11 后续裁定与落地（fix-followup-decisions）
+
+§三 的待裁定项当日由用户一次给出七条决定（原话见下表「裁定」列）并全部落地：
+
+| 待裁定项（§三） | 裁定 | 落地 |
+|---|---|---|
+| 约 21 个配置结构体是否加 `deny_unknown_fields` | 加（「未知键……如果确定多余就去掉」） | 29 个结构体（服务端 23 / 模型接入 3 / 客户端 3）全部拒绝未知键——拼错或残留已废弃的键在解析层报错指名；逐段守卫（服务端 31 段 / 客户端 4 段）与仓库样例严格解析守卫 |
+| `lingtai watch` 去留 | 移除（「如果功能有问题或者和其它功能重复先确认下保留哪个好」——确认结果：它同步的是 Markdown 记忆文件而非底账，对现行 Claude Code 记忆布局零同步，与 hooks / `session ingest` / `pull` 重叠） | 独立提交（03336b4）可单独回退；顶层子命令 16 → 15；客户端配置 `memory_dir` / `watch_scope` 两键随之移除（残留行启动报错指名） |
+| LICENSE、README 一键安装 | 先不打 tag | 未动（一键安装在打 tag 前本就不可用——`/releases/latest` 404） |
+| `engine.rs` 超 2000 行 | 未裁定（不在本轮七条内） | 未动 |
+| 集群首启扩展竞态是否根治；生产样例是否钉 ParadeDB 版本 | 根治；样例走本机 `lingtai-pg17-all`，ParadeDB 版本没必要再钉 | 库级引导锁（键按库 OID 派生）串行化建扩展 + 迁移，AGE 建图同锁；`deploy/compose` 换 `lingtai-pg17-all` 与 PG17 卷布局，守卫从「卷用 PG18 布局」改为「库镜像与卷挂载匹配」 |
+| 是否提交 / 合并本分支 | 提交合并到 main | 按主题六笔提交（4b6a3b5…68b2da8），`--no-ff` 合并进本地 main（2a09ea3，未推送） |
+
+另有两条不在 §三 清单内的裁定：**超管可读、写他人底账**（读门三态对超管放行、写面 `owner` 裁定单点、工作台底账清单行链接化与溯源链接带所有者——浏览器套件 101 → 107 项）；**中文用词保留**（零改动）。
+
+顺带补的守卫盲区：浏览器套件开跑前先过**脚本语法门**（`scripts/ui-verify/syntax-check.cjs`，带 `import` 的 `.js` 复制成 `.mjs` 再查——裸 `node --check` 对它恒回 0），接线有源码守卫锁定「排在 `--build` 之前」。
+
+验证证据（最终树上一次跑全）：
+
+- 全量门 `scripts/test-all.sh`：`ALL PASS`——workspace 95 目标 2182 通过 / 0 失败（双后端 + LDAP 真库实跑；Neo4j 缺省不注入），examples / clippy（`-D warnings`）/ fmt 三段均过，总计 3189s。中途两轮失败各有处置：① 旧守卫 `production_sample_db_volume_uses_the_pg18_layout` 因样例库镜像换 pg17-all 而红——按新口径改写（镜像 / 卷挂载 / 预载三断言）并做 3 组变异核验；② 新守卫两处排版不合 rustfmt——fmt 归一后按最终树重跑全门。
+- 浏览器级 `scripts/ui-verify.sh --build --form both --suite all`：497/497（页面 82 + OAuth 59 + 管理控制台 107，两种交付形态；上轮 485 → 497）。
+- 端到端首启冒烟（生产样例库 + 宿主 serve ×4 同时首连）：读数记 docs/deployment §7.1。
+- `lingtai-cli` 全套（`--no-fail-fast` 逐二进制）：主二进制 353 + bin_e2e 10 + cli_e2e 1 + cli_lang_e2e 5 + eval_selfcheck 2，全过。
+- 六笔提交中的四个部分暂存点（4b6a3b5 / 079be43 / befc8d4 / 0865a37）逐点 `cargo check` 通过（bisect 友好）。
 
 ## 五、运维影响
 
