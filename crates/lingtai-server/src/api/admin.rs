@@ -13,6 +13,7 @@ use crate::auth::{
     AuthContext, acl_management_denied, scope_meta_management_denied, team_management_denied,
 };
 
+use super::team_project::{invalid_request, scope_name_validate, scope_note_validate};
 use super::{error_response, guard_of, system_write_denied, user_mgmt_actor};
 
 // ---- 向量回填端点（服务端持有 embedder；CLI `lingtai embed` 消费） ----
@@ -396,10 +397,37 @@ pub(crate) const TEAM_EVENT_MEMBER_ROLE_CHANGED: &str = "team.member_role_change
 
 /// 团队根 wire 形态（GET /api/teams 聚合行）。
 #[derive(serde::Serialize)]
-struct TeamSummaryDto {
-    team: String,
-    members: usize,
-    visibility: &'static str, // scope_meta 缺行 = internal（缺省档）
+pub(super) struct TeamSummaryDto {
+    pub(super) team: String,
+    /// 显示名（scope_meta.name；NULL = 未设，界面回落代码段）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) note: Option<String>,
+    pub(super) members: usize,
+    pub(super) visibility: &'static str, // scope_meta 缺行 = internal（缺省档）
+    /// 档位行的修改时间；只有成员行、没有档位行的团队为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) modified_at: Option<String>,
+}
+
+impl TeamSummaryDto {
+    /// 由三份快照行组装（根 + 档位行 + 本人根成员行）；缺档位行的
+    /// name/note 为 None、档位回 internal 缺省。
+    pub(super) fn new(
+        root: &str,
+        meta: Option<&lingtai_store::backend::ScopeMetaRow>,
+        member_count: usize,
+    ) -> Self {
+        Self {
+            team: root.to_string(),
+            name: meta.and_then(|m| m.name.clone()),
+            note: meta.and_then(|m| m.note.clone()),
+            members: member_count,
+            visibility: meta.map_or("internal", |m| m.visibility.as_str()),
+            modified_at: meta.map(|m| m.modified_at.clone()),
+        }
+    }
 }
 
 /// team_members 行 wire 形态（字段序 team/user/role/created_at/modified_at，
@@ -473,8 +501,9 @@ pub(crate) async fn audit_team_event(
 }
 
 /// GET /api/teams：团队根聚合（team_members 成员行 ∪ scope_meta 的 `team:`
-/// 根，distinct 升序）；members = 该根成员行数，visibility = scope_meta 档位
-/// （缺行 = internal 缺省档）。`project:` 根不属于团队面，不进本列表。
+/// 根，distinct 升序）；name/note/visibility 取 scope_meta 档位行（缺行 =
+/// 未设名称 / internal 缺省档），members = 该根成员行数。`project:` 根不
+/// 属于团队面，不进本列表。
 pub(super) async fn teams_list(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -500,14 +529,12 @@ pub(super) async fn teams_list(
             roots.dedup();
             let dtos: Vec<TeamSummaryDto> = roots
                 .iter()
-                .map(|root| TeamSummaryDto {
-                    team: root.clone(),
-                    members: members.iter().filter(|r| &r.team == root).count(),
-                    visibility: metas
-                        .iter()
-                        .find(|m| &m.scope == root)
-                        .map(|m| m.visibility.as_str())
-                        .unwrap_or("internal"), // scope_meta 缺行 = internal 缺省档
+                .map(|root| {
+                    TeamSummaryDto::new(
+                        root,
+                        metas.iter().find(|m| &m.scope == root),
+                        members.iter().filter(|r| &r.team == root).count(),
+                    )
                 })
                 .collect();
             (StatusCode::OK, Json(dtos)).into_response()
@@ -731,11 +758,12 @@ pub(crate) async fn ceiling_violations(
 
 /// 天花板 409 响应体（spec §4：违规 409 + 响应体列违例明细，不级联、
 /// 不静默改写——violations 逐项 {project, team}）。
-fn ceiling_too_open(violations: &[(String, String)]) -> Response {
+pub(super) fn ceiling_too_open(violations: &[(String, String)]) -> Response {
     (
         StatusCode::CONFLICT,
         Json(serde_json::json!({
             "error": "ceiling violation: project visibility must not exceed mapped team (spec §4)",
+            "code": "conflict",
             "violations": violations.iter().map(|(p, t)| serde_json::json!({"project": p, "team": t})).collect::<Vec<_>>(),
         })),
     )
@@ -748,7 +776,9 @@ fn ceiling_too_open(violations: &[(String, String)]) -> Response {
 struct ScopeMetaDto {
     scope: String,
     visibility: &'static str,
-    /// v23（2026-12-01）：scope 备注（项目/团队人读说明；NULL = 无）。
+    /// scope 显示名（项目/团队人读名称；NULL = 未设，界面回落代码段）。
+    name: Option<String>,
+    /// scope 备注（项目/团队人读说明；NULL = 无）。
     note: Option<String>,
 }
 
@@ -768,6 +798,7 @@ pub(super) async fn scope_meta_list(
                 .map(|r| ScopeMetaDto {
                     scope: r.scope.clone(),
                     visibility: r.visibility.as_str(),
+                    name: r.name.clone(),
                     note: r.note.clone(),
                 })
                 .collect();
@@ -777,16 +808,20 @@ pub(super) async fn scope_meta_list(
     }
 }
 
-/// PUT /api/scope-meta/{scope} body `{visibility}`：设档——spec §4 收口点 1
-/// （`project:*` 调档查映射 team）/ 收口点 2（`team:*` 收紧反查映射
-/// project），违例 409 列明细；通过 → UPSERT → 200 回 `{scope, visibility}`
+/// PUT /api/scope-meta/{scope} body `{visibility[, name][, note]}`：设档
+/// ——spec §4 收口点 1（`project:*` 调档查映射 team）/ 收口点 2
+/// （`team:*` 收紧反查映射 project），违例 409 列明细；通过 → UPSERT →
+/// 200 回 `{scope, visibility, name, note}`
 /// → 审计 `scope_meta.visibility_changed`。
 #[derive(Deserialize)]
 pub(super) struct PutScopeMetaRequest {
     visibility: String,
-    /// v23：备注——缺省（键不在）= 保留旧值；显式传串（含空串）= 覆盖。
+    /// 备注——缺省（键不在）= 保留旧值；显式传串（空白 = 清空）= 覆盖。
     #[serde(default)]
     note: Option<String>,
+    /// 显示名——保留语义同 note（缺键保留旧值；显式空串 = 清空）。
+    #[serde(default)]
+    name: Option<String>,
 }
 
 pub(super) async fn scope_meta_put(
@@ -822,23 +857,31 @@ pub(super) async fn scope_meta_put(
         Ok(_) => {}
         Err(e) => return error_response(e),
     }
-    // v23 note 保留语义：键不在（None）→ 沿用旧行备注（旧 UI / 旧脚本
-    // 只调档不丢备注）；显式 Some（含空串）→ 覆盖。旧值读 list 全量过
-    // 滤（档位表行数 = 治理域规模，量级可忽略）。
+    // 保留语义（name / note 同款）：键不在（None）→ 沿用旧行值（旧 UI /
+    // 旧脚本只调档不丢名称与备注）；显式 Some（含空串）→ 覆盖，空白即
+    // 清空。旧值读 list 全量过滤（档位表行数 = 治理域规模，量级可忽略）。
+    let old = match st.lt.store.list_scope_meta().await {
+        Ok(rows) => rows.into_iter().find(|r| r.scope == s),
+        Err(e) => return error_response(e),
+    };
+    let old_name = old.as_ref().and_then(|r| r.name.clone());
+    let old_note = old.and_then(|r| r.note);
+    let name_owned = match &req.name {
+        Some(x) => scope_name_validate(x),
+        None => Ok(old_name),
+    };
     let note_owned = match &req.note {
-        Some(n) => Some(n.clone()),
-        None => st
-            .lt
-            .store
-            .list_scope_meta()
-            .await
-            .ok()
-            .and_then(|rows| rows.into_iter().find(|r| r.scope == s).and_then(|r| r.note)),
+        Some(x) => scope_note_validate(x),
+        None => Ok(old_note),
+    };
+    let (name_owned, note_owned) = match (name_owned, note_owned) {
+        (Ok(n), Ok(t)) => (n, t),
+        (Err(msg), _) | (_, Err(msg)) => return invalid_request(msg),
     };
     match st
         .lt
         .store
-        .upsert_scope_meta(&s, v, note_owned.as_deref())
+        .upsert_scope_meta(&s, v, name_owned.as_deref(), note_owned.as_deref())
         .await
     {
         Ok(()) => {
@@ -857,6 +900,7 @@ pub(super) async fn scope_meta_put(
                 Json(serde_json::json!({
                     "scope": s,
                     "visibility": v.as_str(),
+                    "name": name_owned,
                     "note": note_owned,
                 })),
             )

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use lingtai_graph::GraphBackend;
-use lingtai_llm::ChatClient;
+use lingtai_llm::{ChatCfg, ChatClient};
 use lingtai_memory::Lingtai;
 use lingtai_store::pg::PgStore;
 use lingtai_store::sqlite::DEFAULT_DIMS;
@@ -44,7 +44,7 @@ impl StorageKind {
 
 /// 向量维度：`[llm.embedding] dims` 可选，缺省 1024
 /// （bge-m3 口径）。传给两后端建/校验向量表；须与嵌入模型输出一致。
-fn embedding_dims(cfg: &ServeConfig) -> usize {
+pub(crate) fn embedding_dims(cfg: &ServeConfig) -> usize {
     cfg.llm
         .embedding
         .as_ref()
@@ -317,6 +317,28 @@ fn pg_dump_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// 写入面置信度判定装配（extractor 同款双重闸）：`judge_confidence`
+/// 开且 `[llm.chat]` 在场才注入 [`lingtai_mcp::ConfidenceJudge`]；chat
+/// 缺失 / 构造失败单次 warn（降级铁则——无判定取缺省分）。超时收紧
+/// 15s（写入面交互容忍度；判定失败 fail-closed 留待审）。
+pub(crate) fn judge_on_add(cfg: &ServeConfig) -> Option<Arc<dyn lingtai_mcp::ConfidenceJudge>> {
+    const JUDGE_TIMEOUT_SECS: u64 = 15;
+    if !cfg.governance.judge_confidence_enabled() {
+        return None;
+    }
+    let chat_cfg: &ChatCfg = cfg.llm.chat.as_ref()?;
+    match ChatClient::new(chat_cfg).and_then(|c| c.with_timeout_secs(JUDGE_TIMEOUT_SECS)) {
+        Ok(c) => {
+            tracing::info!("write-path confidence judge enabled ([governance] judge_confidence)");
+            Some(Arc::new(lingtai_mcp::LlmConfidenceJudge::new(c)))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "写入面置信度判定关闭：llm.chat 配置无效");
+            None
+        }
+    }
+}
+
 /// 查询改写 chat 调用超时：改写在交互检索关键路径上，缺省 60s
 /// （LLM 长响应的 dream 口径）不可接受——超时即 warn 回落原查询，检索
 /// 不因改写慢而拖住。
@@ -407,5 +429,41 @@ pub(crate) fn wire_query_rewriter(lt: &Lingtai, cfg: &ServeConfig) {
                 "[search] query_rewrite = true 但未配置 [llm.chat]；查询改写关闭（降级铁则）"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod judge_wiring_tests {
+    use super::*;
+
+    fn cfg(chat: bool, judge_confidence: Option<bool>) -> ServeConfig {
+        let mut c = ServeConfig::default();
+        if chat {
+            c.llm.chat = Some(ChatCfg {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "test-chat-model".into(),
+                api_key: None,
+                enable_thinking: None,
+            });
+        }
+        c.governance.judge_confidence = judge_confidence;
+        c
+    }
+
+    /// 双重闸：开关开且 `[llm.chat]` 在场才注入判定器；缺省开关为开。
+    #[test]
+    fn judge_on_add_requires_switch_and_chat() {
+        assert!(
+            judge_on_add(&cfg(true, None)).is_some(),
+            "缺省开 + 有模型 → 注入"
+        );
+        assert!(
+            judge_on_add(&cfg(false, None)).is_none(),
+            "无模型 → 不注入（降级铁则）"
+        );
+        assert!(
+            judge_on_add(&cfg(true, Some(false))).is_none(),
+            "显式关 → 不注入"
+        );
     }
 }

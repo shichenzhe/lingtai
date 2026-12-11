@@ -376,9 +376,10 @@ impl StoreBackend for PgStore {
         &self,
         scope: &str,
         visibility: Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.upsert_scope_meta(scope, visibility, note).await
+        self.upsert_scope_meta(scope, visibility, name, note).await
     }
 
     async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {

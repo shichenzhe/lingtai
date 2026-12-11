@@ -15,10 +15,12 @@
 
 pub mod direct;
 pub mod extract;
+pub mod judge;
 pub mod rest;
 
 pub use direct::{DirectBackend, capture_event};
 pub use extract::{AddExtractor, ExtractCfg, ExtractedFact};
+pub use judge::{ConfidenceJudge, DEFAULT_ADD_CONFIDENCE, JudgeInput, LlmConfidenceJudge};
 mod source_view;
 pub use rest::{RestBackend, SearchError, auth_headers};
 
@@ -372,9 +374,9 @@ pub struct MemoryAddRequest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub sources: Vec<String>,
-    /// 用户写入面自动审（governance auto_approve）：可选置信度——
-    /// additive 键（expires_at 同款先例；不传 = 0.5 既有行为
-    /// 零漂移）。DirectBackend 注入 policy 时作为阈值判定输入。
+    /// **已忽略**（保留键兼容既有调用方）：写入面的置信度不采信客户端
+    /// 自报值——由服务端判定器给分，无判定器取缺省 0.5（见
+    /// [`crate::judge`]）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
     /// （spec §三）可选到期触发时刻（RFC3339）——
@@ -923,8 +925,8 @@ struct MemoryAddParams {
     tags: Option<Vec<String>>,
     #[serde(default)]
     sources: Option<Vec<String>>,
-    /// 用户写入面自动审：可选置信度（additive 键，不传 = 0.5 既有行为
-    /// 零漂移）——DirectBackend 注入 policy 时作阈值判定输入。
+    /// 已忽略——置信度由服务端判定（配了模型则模型判定，否则取 0.5），
+    /// 不要自报。保留此参数只为兼容旧调用方。
     #[serde(default)]
     confidence: Option<f64>,
     /// 记忆级 TTL 的可选绝对过期时刻（RFC3339）——
@@ -1180,12 +1182,14 @@ impl MemServer {
         Ok(resp)
     }
 
-    /// 新增记忆：status=pending、confidence=0.5；scope 缺省用服务器默认 scope。
+    /// 新增记忆：status=pending；confidence 由服务端判定（配了模型则模型
+    /// 判定，否则取 0.5——客户端自报值不采信）；scope 缺省用服务器默认
+    /// scope。
     /// 非超管身份下 scope 被 [`resolve_scope`] 单点钳制
     /// （缺省回填 `personal:<sub>`、显式越界 invalid_params——不静默改写）。
     #[tool(
         name = "memory_add",
-        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending)."
+        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it."
     )]
     async fn memory_add(
         &self,

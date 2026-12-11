@@ -117,6 +117,14 @@ pub fn scope_meta_management_denied(auth: Option<&AuthContext>) -> Option<Respon
     management_denied(auth, "scope-meta")
 }
 
+/// 项目实体管理权限门（**仅超管**可管项目——项目的档位与归属决定
+/// `project:<slug>` 子树的可见面，同 [`acl_management_denied`] 的 v1
+/// 简化口径）。无鉴权模式 = 信任态放行；鉴权模式非超管 → 403
+/// （face="projects"）。
+pub fn project_management_denied(auth: Option<&AuthContext>) -> Option<Response> {
+    management_denied(auth, "projects")
+}
+
 /// 审计浏览权限门（R8-C/M115）：治理呈现面全量 payload 的读门
 /// ——**仅超管**可读（Langfuse audit log 同态）；无鉴权模式 = 信任态
 /// 放行；其余 403（face="audit"）。

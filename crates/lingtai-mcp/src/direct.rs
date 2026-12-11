@@ -66,6 +66,10 @@ pub struct DirectBackend {
     /// 拆分非覆盖全走 pending 门；serve 从 `[governance] extract_on_add`
     /// + `[llm.chat]` 双重闸注入；None = 关——原文单条直通零漂移）。
     extractor: Option<std::sync::Arc<crate::extract::AddExtractor>>,
+    /// 置信度判定器（`[governance] judge_confidence` + `[llm.chat]` 注入；
+    /// None = 无判定——写入面置信度取缺省分）。客户端自报的
+    /// `confidence` 恒不采信，见 [`Self::resolve_confidence`]。
+    judge: Option<std::sync::Arc<dyn crate::judge::ConfidenceJudge>>,
 }
 
 impl DirectBackend {
@@ -84,7 +88,18 @@ impl DirectBackend {
             owner: owner.into(),
             auto_review,
             extractor: None,
+            judge: None,
         }
+    }
+
+    /// builder：注入写入面置信度判定器（serve 组合根消费——缺省 None =
+    /// 无判定零调用，既有调用点零改动）。
+    pub fn with_judge(
+        mut self,
+        judge: Option<std::sync::Arc<dyn crate::judge::ConfidenceJudge>>,
+    ) -> Self {
+        self.judge = judge;
+        self
     }
 
     /// builder：注入写入面原子化抽取器（M102 R4-D1；serve 组合根
@@ -121,13 +136,13 @@ impl DirectBackend {
         identity_owner: Option<&str>,
     ) -> Result<()> {
         let effective_owner = identity_owner.unwrap_or(&self.owner);
-        if let Some(scope_owner) = owner_of_scope(scope) {
-            if scope_owner != effective_owner {
-                return Err(CoreError::Invalid(format!(
-                    "memory {target_id} is outside operator scope"
-                ))
-                .into());
-            }
+        if let Some(scope_owner) = owner_of_scope(scope)
+            && scope_owner != effective_owner
+        {
+            return Err(CoreError::Invalid(format!(
+                "memory {target_id} is outside operator scope"
+            ))
+            .into());
         }
         Ok(())
     }
@@ -136,7 +151,7 @@ impl DirectBackend {
     /// N 条逐条走 add_reviewed（恒 pending 门，auto-approve 照常生效），
     /// 每条 sources 追加同批锚 `extract-on-add:<8hex>`（同次反查键）；
     /// type 缺省回原 req.type_、tags 原值∪fact.tags 去重保序、
-    /// confidence 缺省 0.5 与现状同源；trigger_at/expires_at 不继承
+    /// confidence 逐条判定（判定器缺席取缺省 0.5；客户端自报值不采信）；trigger_at/expires_at 不继承
     /// （显式时间键绑定原文整体——逐条共享会误触发，裁决 R-M102-3）。
     /// 返回首条 DTO + extracted_ids = 全部行 id。
     async fn add_extracted(
@@ -161,16 +176,20 @@ impl DirectBackend {
             }
             let mut sources = req.sources.clone();
             sources.push(anchor.clone());
+            let fact_type = fact
+                .type_
+                .as_deref()
+                .and_then(|s| MemoryType::from_str(s).ok())
+                .unwrap_or_else(|| fallback_type.clone());
+            let (confidence, judged) = self
+                .resolve_confidence(fact_type.as_str(), fact.title.as_deref(), &fact.body)
+                .await;
             let new = NewMemory {
-                type_: fact
-                    .type_
-                    .as_deref()
-                    .and_then(|s| MemoryType::from_str(s).ok())
-                    .unwrap_or_else(|| fallback_type.clone()),
+                type_: fact_type,
                 scope: scope.clone(),
                 title: fact.title.clone(),
                 body: fact.body.clone(),
-                confidence: req.confidence.unwrap_or(0.5),
+                confidence,
                 status: MemoryStatus::Pending,
                 tags,
                 sources,
@@ -178,7 +197,10 @@ impl DirectBackend {
                 expires_at: None,
                 fired_at: None,
             };
-            let m = self.lt.add_reviewed(new, self.auto_review.as_ref()).await?;
+            let m = self
+                .lt
+                .add_reviewed(new, self.auto_review_policy(judged))
+                .await?;
             self.embed_memory_quiet(&m).await; // 嵌入失败 warn 不阻断（同现状单条臂）
             if first.is_none() {
                 first = Some(m.clone());
@@ -188,6 +210,43 @@ impl DirectBackend {
         let mut dto = to_dto(&first.expect("facts.len() >= 2 由调用方保证"));
         dto.extracted_ids = Some(ids);
         Ok(dto)
+    }
+
+    /// 写入面置信度归一——**客户端自报的 confidence 不采信**：判定器
+    /// 在场取判定分；判定失败 / 判定器缺席取缺省分。返回 `(置信度,
+    /// 可否自动批)`：判定失败恒 `false`（fail-closed——判不出可靠性就不
+    /// 自动批，留人审），缺席 `true`（无判定器时走既有缺省分过阈语义）。
+    async fn resolve_confidence(
+        &self,
+        type_: &str,
+        title: Option<&str>,
+        body: &str,
+    ) -> (f64, bool) {
+        let Some(judge) = &self.judge else {
+            return (crate::judge::DEFAULT_ADD_CONFIDENCE, true);
+        };
+        match judge
+            .judge(&crate::judge::JudgeInput { type_, title, body })
+            .await
+        {
+            Ok(score) => (score, true),
+            Err(e) => {
+                tracing::warn!(error = %e,
+                    "confidence judge failed; memory keeps default confidence and stays pending \
+                     (fail-closed)");
+                (crate::judge::DEFAULT_ADD_CONFIDENCE, false)
+            }
+        }
+    }
+
+    /// 自动审策略取用：判定失败（`judged = false`）时置 None——记忆留
+    /// pending 并落 `memories.added` 介入事件。
+    fn auto_review_policy(&self, judged: bool) -> Option<&lingtai_memory::AutoReviewPolicy> {
+        if judged {
+            self.auto_review.as_ref()
+        } else {
+            None
+        }
     }
 
     /// add 后内联 await 嵌入（失败仅 warn——save 永不因嵌入失败而失败，
@@ -535,24 +594,28 @@ impl MemoryBackend for DirectBackend {
         // 与 LLM 失败（fail-open）均落原文单条现状路径。req 字段借用作
         // 式：type_ 已解析、其余在两臂各取所需（原文臂 move req 全字段）。
         let type_ = MemoryType::from_str(&req.type_)?;
-        if let Some(ex) = &self.extractor {
-            if ex.should_extract(&req.body) {
-                match ex.extract(&req.body).await {
-                    Ok(facts) if facts.len() >= 2 => {
-                        return self.add_extracted(&req, type_, &facts).await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(error = %e,
-                        "extract_on_add failed; fallback to raw single entry (fail-open)"),
+        if let Some(ex) = &self.extractor
+            && ex.should_extract(&req.body)
+        {
+            match ex.extract(&req.body).await {
+                Ok(facts) if facts.len() >= 2 => {
+                    return self.add_extracted(&req, type_, &facts).await;
                 }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e,
+                        "extract_on_add failed; fallback to raw single entry (fail-open)"),
             }
         }
+        let scope = req.scope.unwrap_or_else(|| self.default_scope.clone());
+        let (confidence, judged) = self
+            .resolve_confidence(type_.as_str(), req.title.as_deref(), &req.body)
+            .await;
         let new = NewMemory {
             type_,
-            scope: req.scope.unwrap_or_else(|| self.default_scope.clone()),
+            scope,
             title: req.title,
             body: req.body,
-            confidence: req.confidence.unwrap_or(0.5),
+            confidence,
             status: MemoryStatus::Pending,
             tags: req.tags,
             sources: req.sources,
@@ -563,8 +626,13 @@ impl MemoryBackend for DirectBackend {
         };
         // 用户写入面自动审（governance auto_approve）：policy 注入时走
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending
-        // +added 介入事件）；None = add 直通零漂移。
-        let m = self.lt.add_reviewed(new, self.auto_review.as_ref()).await?;
+        // +added 介入事件）；None = add 直通零漂移。置信度来自
+        // resolve_confidence（客户端自报值不采信）；判定失败时 policy
+        // 置 None（fail-closed）。
+        let m = self
+            .lt
+            .add_reviewed(new, self.auto_review_policy(judged))
+            .await?;
         // add 成功后内联 await 嵌入（REST save 与 MCP memory_add
         // 同经此处，单点覆盖）；失败仅 warn——save 永不因嵌入失败而失败
         // （缺向量行由 `lingtai embed` backfill 补齐）。

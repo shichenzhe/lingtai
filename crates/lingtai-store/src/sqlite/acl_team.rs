@@ -144,7 +144,7 @@ impl SqliteStore {
     pub(crate) fn list_scope_meta(&self) -> anyhow::Result<Vec<ScopeMetaRow>> {
         let conn = self.inner.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT scope, visibility, note, created_at, modified_at FROM scope_meta \
+            "SELECT scope, visibility, name, note, created_at, modified_at FROM scope_meta \
              ORDER BY scope ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -152,30 +152,33 @@ impl SqliteStore {
             Ok(ScopeMetaRow {
                 scope: r.get(0)?,
                 visibility: Visibility::parse(&visibility).map_err(|e| from_sql_conv(1, e))?,
-                note: r.get(2)?,
-                created_at: r.get(3)?,
-                modified_at: r.get(4)?,
+                name: r.get(2)?,
+                note: r.get(3)?,
+                created_at: r.get(4)?,
+                modified_at: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 档位行 UPSERT（visibility + note 全行覆盖）。
+    /// 档位行 UPSERT（visibility + name + note 全行覆盖）。
     pub(crate) fn upsert_scope_meta(
         &self,
         scope: &str,
         visibility: Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
         let conn = self.inner.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO scope_meta (scope, visibility, note, created_at, modified_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)
+            "INSERT INTO scope_meta (scope, visibility, name, note, created_at, modified_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(scope) DO UPDATE SET
                visibility = excluded.visibility,
+               name = excluded.name,
                note = excluded.note,
                modified_at = excluded.modified_at",
-            params![scope, visibility.as_str(), note, now_rfc3339()],
+            params![scope, visibility.as_str(), name, note, now_rfc3339()],
         )?;
         Ok(())
     }

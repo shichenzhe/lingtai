@@ -95,10 +95,10 @@ async fn team_members_scope_meta_equivalent_across_backends() {
         b.upsert_team_member("team:alpha", "alice", Role::Admin)
             .await
             .unwrap(); // UPSERT：同 (team,user) 覆盖 role
-        b.upsert_scope_meta("project:beta", Visibility::Internal, None)
+        b.upsert_scope_meta("project:beta", Visibility::Internal, None, None)
             .await
             .unwrap();
-        b.upsert_scope_meta("team:alpha", Visibility::Private, None)
+        b.upsert_scope_meta("team:alpha", Visibility::Private, None, None)
             .await
             .unwrap();
 
@@ -165,6 +165,37 @@ async fn team_members_scope_meta_equivalent_across_backends() {
             scope_keys2,
             vec!["team:alpha".to_string()],
             "[{name}] 删后档位行收缩"
+        );
+    }
+}
+
+/// scope_meta 名称列双后端等价：upsert 带 name → list 回读；再 upsert 为
+/// 全行覆盖（name / note 显式 None = 清空，visibility 同步改档）。
+#[tokio::test]
+async fn scope_meta_name_roundtrip_equivalent_across_backends() {
+    let h = harness().await;
+    use crate::backend::Visibility;
+    for (name, b) in &h.cases {
+        b.upsert_scope_meta(
+            "team:eng",
+            Visibility::Internal,
+            Some("平台工程"),
+            Some("后端团队"),
+        )
+        .await
+        .unwrap();
+        let row = b.list_scope_meta().await.unwrap().pop().unwrap();
+        assert_eq!(row.name.as_deref(), Some("平台工程"), "[{name}] name 往返");
+        assert_eq!(row.note.as_deref(), Some("后端团队"), "[{name}] note 往返");
+
+        b.upsert_scope_meta("team:eng", Visibility::Private, Some("平台部"), None)
+            .await
+            .unwrap();
+        let row = b.list_scope_meta().await.unwrap().pop().unwrap();
+        assert_eq!(
+            (row.visibility, row.name.as_deref(), row.note.as_deref()),
+            (Visibility::Private, Some("平台部"), None),
+            "[{name}] UPSERT 全行覆盖"
         );
     }
 }

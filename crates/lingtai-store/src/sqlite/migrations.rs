@@ -357,6 +357,7 @@ CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(\"user\");
 CREATE TABLE IF NOT EXISTS scope_meta (
   scope       TEXT PRIMARY KEY,
   visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+  name        TEXT,
   note        TEXT,
   created_at  TEXT NOT NULL,
   modified_at TEXT NOT NULL
@@ -641,6 +642,18 @@ fn migrate_v26(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// v27 迁移（与 PG `MIGRATE_V28` 语义等价）：scope_meta 加 `name TEXT`
+/// ——团队 / 项目 scope 的显示名（管理面维护，scope 人读标签的单源）。
+/// `column_exists` 守卫幂等（v24 同款）：新库建表已含该列，空转；纯加列
+/// 零回填，单语句原子无须事务包裹。
+fn migrate_v27(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "scope_meta", "name")? {
+        conn.execute("ALTER TABLE scope_meta ADD COLUMN name TEXT", [])
+            .context("add scope_meta.name (v27)")?;
+    }
+    Ok(())
+}
+
 /// v5（迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
 /// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
@@ -782,6 +795,7 @@ impl SqliteStore {
             migrate_v24(&conn).context("migrate to v24 (users.display_name/email)")?;
             migrate_v25(&conn).context("migrate to v25 (memories.trigger_at/fired_at)")?;
             migrate_v26(&conn).context("migrate to v26 (idx_events_kind_at)")?;
+            migrate_v27(&conn).context("migrate to v27 (scope_meta.name)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
@@ -993,6 +1007,13 @@ impl SqliteStore {
                      自愈补列,行数据不动"
                 );
                 migrate_v25(&conn).context("self-heal v25 (memories.trigger_at/fired_at)")?;
+            }
+            if !column_exists(&conn, "scope_meta", "name")? {
+                tracing::info!(
+                    "scope_meta.name 列缺失(user_version=27 已记账):\
+                     自愈补列,行数据不动"
+                );
+                migrate_v27(&conn).context("self-heal v27 (scope_meta.name)")?;
             }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨

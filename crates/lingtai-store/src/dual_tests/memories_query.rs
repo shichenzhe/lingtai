@@ -319,9 +319,9 @@ async fn v_scope_visible_view_matches_inline_template() {
             s.upsert_team_member("team:eng", "alice", Role::Writer)
                 .unwrap();
             // 通道④收紧：team:priv / project:x 落 private 档位
-            s.upsert_scope_meta("team:priv", Visibility::Private, None)
+            s.upsert_scope_meta("team:priv", Visibility::Private, None, None)
                 .unwrap();
-            s.upsert_scope_meta("project:x", Visibility::Private, None)
+            s.upsert_scope_meta("project:x", Visibility::Private, None, None)
                 .unwrap();
         }
         let raw = rusqlite::Connection::open(&db).unwrap();
@@ -450,10 +450,10 @@ async fn v_scope_visible_view_matches_inline_template() {
         StoreBackend::upsert_team_member(&case.store, "team:eng", "alice", Role::Writer)
             .await
             .unwrap();
-        StoreBackend::upsert_scope_meta(&case.store, "team:priv", Visibility::Private, None)
+        StoreBackend::upsert_scope_meta(&case.store, "team:priv", Visibility::Private, None, None)
             .await
             .unwrap();
-        StoreBackend::upsert_scope_meta(&case.store, "project:x", Visibility::Private, None)
+        StoreBackend::upsert_scope_meta(&case.store, "project:x", Visibility::Private, None, None)
             .await
             .unwrap();
         for owner in OWNERS {

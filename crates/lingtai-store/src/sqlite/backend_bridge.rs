@@ -573,12 +573,17 @@ impl StoreBackend for SqliteStore {
         &self,
         scope: &str,
         visibility: Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
         let store = self.clone();
         let scope = scope.to_string();
+        let name = name.map(str::to_string);
         let note = note.map(str::to_string);
-        on_blocking_pool(move || store.upsert_scope_meta(&scope, visibility, note.as_deref())).await
+        on_blocking_pool(move || {
+            store.upsert_scope_meta(&scope, visibility, name.as_deref(), note.as_deref())
+        })
+        .await
     }
 
     async fn delete_scope_meta(&self, scope: &str) -> anyhow::Result<()> {

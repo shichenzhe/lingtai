@@ -296,6 +296,7 @@ const MIGRATE_V15: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS scope_meta (
       scope       TEXT PRIMARY KEY,
       visibility  TEXT NOT NULL CHECK (visibility IN ('private','internal')),
+      name        TEXT,
       note        TEXT,
       created_at  TEXT NOT NULL,
       modified_at TEXT NOT NULL
@@ -539,6 +540,12 @@ const MIGRATE_V26: &[&str] = &[
 const MIGRATE_V27: &[&str] =
     &["CREATE INDEX IF NOT EXISTS idx_events_kind_at ON events (kind, at)"];
 
+/// v28（与 SQLite `migrate_v27` 语义等价）：scope_meta 加 `name TEXT`——
+/// 团队 / 项目 scope 的显示名（管理面维护，scope 人读标签的单源）。幂等
+/// （`ADD COLUMN IF NOT EXISTS`）、纯加列零回填零行触变；自愈列探针重放
+/// 见 [`migrate`]。
+const MIGRATE_V28: &[&str] = &["ALTER TABLE scope_meta ADD COLUMN IF NOT EXISTS name TEXT"];
+
 /// 四通道可见性视图（与 SQLite 版 [`crate::sqlite`] 的
 /// `VIEW_SCOPE_VISIBLE` 逐通道语义等价）：`v_scope_visible(owner, scope)`
 /// = 「视角用户 owner 可见 scope 行」对的全集——① personal 本人：scope
@@ -645,6 +652,7 @@ fn migration_steps(dims: usize, bm25: Bm25Backend) -> Vec<(i64, Vec<String>)> {
     baseline.push("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT".to_string());
     baseline.extend(collect(MIGRATE_V26)); // memories.trigger_at/fired_at + idx_due
     baseline.extend(collect(MIGRATE_V27)); // events idx_events_kind_at
+    baseline.extend(collect(MIGRATE_V28)); // scope_meta.name
     // —— 索引段（列归一之后——索引引用的列此时必在：旧形态表先补列
     // 再建索引；v1 内不置任何索引，全部索引集中于此，旧版本链的
     // MIGRATE_V10_INDEXES 换代终态两条 + v1 原两条 memories 部分索引）。
@@ -1327,7 +1335,31 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
                 .await
                 .context("commit self-heal v22 (transcripts.untrusted + conflicts)")?;
         }
-        // v23 自愈：scope_meta.note 列缺失（DBA DROP COLUMN 残态）→ 重放
+        // v28 自愈：scope_meta.name 列缺失（DBA DROP COLUMN 残态）→ 重放
+        // MIGRATE_V28 补列（语句本身幂等，探针只驱动日志）；显示名不恢复
+        // （界面回落代码段，管理面可重填）。纯结构自愈，行数据不动。
+        if current >= 28 {
+            let has_name: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                   SELECT 1 FROM pg_attribute
+                   WHERE attrelid = to_regclass('scope_meta') AND attname = 'name')",
+            )
+            .fetch_one(pool)
+            .await
+            .context("check scope_meta.name presence")?;
+            if !has_name {
+                tracing::info!(
+                    "scope_meta.name 列缺失（schema_migrations 已记 v28）：\
+                     自愈补列，行数据不动"
+                );
+                for stmt in MIGRATE_V28 {
+                    sqlx::query(stmt)
+                        .execute(pool)
+                        .await
+                        .context("self-heal scope_meta.name (v28)")?;
+                }
+            }
+        }
         // v26 自愈：已记账但 trigger_at/fired_at 任一列缺失（DBA DROP
         // COLUMN 残态；列在 idx_memories_due 的键位与 WHERE 里，PG 的 DROP
         // COLUMN 会连带回收该索引）→ 重放 MIGRATE_V26 补列补部分索引

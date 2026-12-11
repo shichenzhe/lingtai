@@ -105,6 +105,7 @@ fn open_v25_stamped_empty_db_heals_to_working_shape() {
             "SELECT expires_at FROM user_tokens LIMIT 0",
             "SELECT display_name, email FROM users LIMIT 0",
             "SELECT trigger_at, fired_at FROM memories LIMIT 0",
+            "SELECT name FROM scope_meta LIMIT 0",
         ] {
             conn.execute_batch(probe)
                 .expect("自愈后列应齐（探针序未破坏序贯收敛）");

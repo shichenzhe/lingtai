@@ -1320,12 +1320,14 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         &self,
         scope: &str,
         visibility: lingtai_store::backend::Visibility,
+        name: Option<&str>,
         note: Option<&str>,
     ) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::upsert_scope_meta(
             self.inner.as_ref(),
             scope,
             visibility,
+            name,
             note,
         )
         .await

@@ -138,8 +138,9 @@ fn parse_facts(raw: &str, max_items: usize) -> anyhow::Result<Vec<ExtractedFact>
     Ok(out)
 }
 
-/// 剥 ```json ... ``` / ``` ... ``` 围栏（无围栏原样返回）。
-fn strip_code_fence(s: &str) -> &str {
+/// 剥 ```json ... ``` / ``` ... ``` 围栏（无围栏原样返回；置信度
+/// 判定器同款复用）。
+pub(crate) fn strip_code_fence(s: &str) -> &str {
     let Some(rest) = s.strip_prefix("```") else {
         return s;
     };

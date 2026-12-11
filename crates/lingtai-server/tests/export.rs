@@ -193,6 +193,67 @@ async fn export_defaults_and_scope_filter() {
     );
 }
 
+/// 多范围导出：`scope` 逗号多值（split_multi_param 铁则——逐段 trim、
+/// 空段 400、超 64 段 400）；命中多个范围的记忆，文档头列出全部范围。
+/// 单值与缺参行为零漂移。
+#[tokio::test]
+async fn export_scope_accepts_multiple_values() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    for (body, scope) in [
+        ("alice 的导出内容样例足够长", "personal:alice"),
+        ("eng 团队的导出内容样例足够长", "team:eng"),
+        ("demo 项目的导出内容样例足够长", "project:demo"),
+    ] {
+        lt.add(nm(body, scope)).await.unwrap();
+    }
+
+    // 勾选两个范围（含首尾空白段）：并集命中
+    let resp = req(
+        &app,
+        "GET",
+        "/api/export?scope=personal%3Aalice%2C%20project%3Ademo",
+        &ui_root(),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let md = body_string(resp).await;
+    assert!(md.contains("alice 的导出内容样例足够长"));
+    assert!(md.contains("demo 项目的导出内容样例足够长"));
+    assert!(
+        !md.contains("eng 团队的导出内容样例足够长"),
+        "未勾选的范围不入导出"
+    );
+    assert!(
+        md.contains("scope filter: personal:alice, project:demo"),
+        "文档头列出全部勾选范围：{md}"
+    );
+
+    // 空段 400（拼错立即暴露）
+    let resp = req(
+        &app,
+        "GET",
+        "/api/export?scope=personal%3Aalice%2C",
+        &ui_root(),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "空段 → 400");
+
+    // 超 64 段 400
+    let many = vec!["personal:alice"; 65].join(",");
+    let resp = req(
+        &app,
+        "GET",
+        &format!("/api/export?scope={many}"),
+        &ui_root(),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "超 64 段 → 400");
+}
+
 /// with_transcripts：T0 节在场 + max_chars 截断标注不静默。
 #[tokio::test]
 async fn export_with_transcripts_truncation() {

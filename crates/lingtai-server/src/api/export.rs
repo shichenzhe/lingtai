@@ -14,7 +14,8 @@ use crate::auth::AuthContext;
 
 use super::error_response;
 
-/// 查询串：`scope` 前缀过滤（缺省全部）、`with_transcripts` 真值形
+/// 查询串：`scope` 过滤（缺省全部；逗号多值 = 勾选多个范围）、
+/// `with_transcripts` 真值形
 /// （"1"/"on"/"true"/"yes"）、`max_chars` 截断上限（缺省沿 core 24k
 /// 口径，0 = 不截断）。
 #[derive(Deserialize)]
@@ -34,7 +35,16 @@ pub(super) async fn export_download(
     if let Some(denied) = crate::auth::user_management_denied(auth.as_deref()) {
         return denied;
     }
-    let scope = q.scope.as_deref().filter(|s| !s.trim().is_empty());
+    // scope 逗号多值（界面勾选多个范围；split_multi_param 铁则：逐段
+    // trim、空段 / 超 64 段 400）
+    let scopes = match super::search::split_multi_param(
+        q.scope.as_deref().filter(|s| !s.trim().is_empty()),
+        "scope",
+    ) {
+        Ok(list) => list,
+        Err(resp) => return *resp,
+    };
+    let scope_label = scopes.as_ref().map(|l| l.join(", "));
     let with_t0 = q
         .with_transcripts
         .as_deref()
@@ -43,12 +53,10 @@ pub(super) async fn export_download(
         .max_chars
         .unwrap_or(lingtai_store::export::DEFAULT_TRANSCRIPT_MAX_CHARS);
 
-    // scope 过滤参数为列表形（本面只收单值）
-    let scope_list: Option<Vec<String>> = scope.map(|s| vec![s.to_string()]);
     let mems = match st
         .lt
         .store
-        .list_memories(None, None, scope_list.as_deref(), None, None, u32::MAX, 0)
+        .list_memories(None, None, scopes.as_deref(), None, None, u32::MAX, 0)
         .await
     {
         Ok(m) => m,
@@ -77,7 +85,7 @@ pub(super) async fn export_download(
          - transcripts: {} rows{}\n\n\
          ## memories\n\n",
         now.to_rfc3339(),
-        scope.unwrap_or("(all)"),
+        scope_label.as_deref().unwrap_or("(all)"),
         mems.len(),
         transcripts.len(),
         if with_t0 { "" } else { "（未含）" }

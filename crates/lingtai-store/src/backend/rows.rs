@@ -82,10 +82,13 @@ pub struct TeamMemberRow {
 /// `scope` 为两段根 `team:<name>` / `project:<slug>`(personal:* 拒绝)。
 /// `note`(v23):备注——项目/团队 scope 的人读说明(管理面维护,治理
 /// 语义不参与;NULL = 无备注)。
+/// `name`:显示名(管理面维护,scope 人读标签的单源;治理语义不参与;
+/// NULL = 未设,界面回落代码段)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeMetaRow {
     pub scope: String,
     pub visibility: Visibility,
+    pub name: Option<String>,
     pub note: Option<String>,
     pub created_at: String,
     pub modified_at: String,

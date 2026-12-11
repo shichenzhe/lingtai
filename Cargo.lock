@@ -2409,6 +2409,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "reqwest",
+ "ring",
  "rmcp",
  "rusqlite",
  "rust-i18n",

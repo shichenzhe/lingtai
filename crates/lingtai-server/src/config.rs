@@ -48,6 +48,20 @@ pub struct ServeConfig {
     /// events 分级保留（`[events_retention]`，spec 2026-12-08-events-retention；
     /// 整段可缺省 = 缺省开——白名单制，稳态零清理零事件零日志）。
     pub events_retention: EventsRetentionCfg,
+    /// 机密主密钥（`[security]`，整段可缺省——缺省落
+    /// `<data_dir>/secrets.key` 自动生成）。
+    pub security: SecurityCfg,
+}
+
+/// `[security]` 段：库内机密（系统设置保存的模型 API Key）的加密主
+/// 密钥。缺省不配 = `<data_dir>/secrets.key`（首次保存时自动生成，
+/// 0600，须随数据库一并备份）；容器 / 多节点部署数据目录不持久时须
+/// 显式配置，否则重启后已存设置无法解密。
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct SecurityCfg {
+    /// 32 字节主密钥：64 位 hex 或 base64。
+    pub secrets_key: Option<String>,
 }
 
 /// transcripts 保留策略配置（`[transcripts]`，spec 2026-11-28）：
@@ -1265,16 +1279,16 @@ pub(crate) fn validate_cluster_role(
             role_name(cfg.server.role),
         );
     }
-    if cfg.server.role == ServerRole::Api {
-        if let Some(Bm25Backend::Tantivy) = bm25 {
-            anyhow::bail!(
-                "server.role = \"api\" 与 bm25_backend = \"tantivy\" 互斥\
+    if cfg.server.role == ServerRole::Api
+        && let Some(Bm25Backend::Tantivy) = bm25
+    {
+        anyhow::bail!(
+            "server.role = \"api\" 与 bm25_backend = \"tantivy\" 互斥\
                  (本地文件索引多副本读写都漂移)——api 副本请用 pg_search\
                  (paradedb 镜像 / deb+rpm+pkg + preload,见 deployment §2);\
                  托管 PG 无法 preload 的 tantivy 逃生舱场景无读扩容能力,\
                  保持单实例 role = \"all\""
-            );
-        }
+        );
     }
     Ok(())
 }

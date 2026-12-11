@@ -105,6 +105,35 @@ impl TokenDto {
 /// 白名单 + "default" 保留名拒绝。
 use lingtai_identity::login::user_create_validate;
 
+/// 姓名长度上限（字符数）——范围标签「个人：<姓名>」与清单列的可读上限。
+pub(crate) const DISPLAY_NAME_MAX: usize = 64;
+
+/// 建号面的姓名校验：去首尾空白；显式空白 / 超长 400（姓名必填——
+/// 范围显示靠它）。缺键不入本校验（兼容既有调用方，显示回落用户名）。
+pub(crate) fn display_name_validate(raw: &str) -> Result<String, String> {
+    let n = raw.trim();
+    if n.is_empty() {
+        return Err("姓名不能为空".to_string());
+    }
+    if n.chars().count() > DISPLAY_NAME_MAX {
+        return Err(format!("姓名过长：最多 {DISPLAY_NAME_MAX} 个字符"));
+    }
+    Ok(n.to_string())
+}
+
+/// 同名冲突 409 响应体：`{error, code:"conflict"}`——前端按机器码出
+/// 本地化提示。
+fn user_conflict(username: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!("user {username:?} already exists"),
+            "code": "conflict"
+        })),
+    )
+        .into_response()
+}
+
 /// 最后超管锁死 409 响应：判定已下沉到 core 的**单语句条件
 /// disable/delete**（[`lingtai_store::backend::StoreBackend::disable_user_guard_last_admin`]
 /// / [`lingtai_store::backend::StoreBackend::delete_user_cascade_guard_last_admin`]，
@@ -165,7 +194,8 @@ pub(super) struct CreateUserRequest {
     username: String,
     #[serde(default)]
     is_admin: bool,
-    /// v24：建号可携档案（缺省未设；建号后编辑面可改）。
+    /// 建号可携档案：`display_name` 显式传入须非空且不超长（去首尾
+    /// 空白入库）；缺键 = 未设（显示回落用户名）。
     #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
@@ -191,17 +221,23 @@ pub(super) async fn users_create(
                 .into_response();
         }
     };
-    // 同名先查（409 指引）；库级 PK 为并发兜底
+    let display_name = match req.display_name.as_deref() {
+        Some(raw) => match display_name_validate(raw) {
+            Ok(n) => Some(n),
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": msg, "code": "invalid" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    // 用户名唯一（users.username 两后端均为主键）：同名先查出 409 指引；
+    // 库级 PK 为并发兜底
     match st.lt.store.get_user(&username).await {
-        Ok(Some(_)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": format!("user {username:?} already exists")
-                })),
-            )
-                .into_response();
-        }
+        Ok(Some(_)) => return user_conflict(&username),
         Ok(None) => {}
         Err(e) => return error_response(e),
     }
@@ -216,18 +252,22 @@ pub(super) async fn users_create(
         .create_user(&username, &hash, req.is_admin, None)
         .await
     {
+        // 并发撞主键（先查后建之间的竞态）：库级 PK 拒绝时对手行已
+        // 提交，回查命中即按同名 409 出；其余错误原样 500
+        if let Ok(Some(_)) = st.lt.store.get_user(&username).await {
+            return user_conflict(&username);
+        }
         return error_response(e);
     }
-    // v24：建号可携档案（可选步——失败仅响应该错，账号已建可编辑补档）
-    if req.display_name.is_some() || req.email.is_some() {
-        if let Err(e) = st
+    // 建号可携档案（可选步——失败仅响应该错，账号已建可编辑补档）
+    if (display_name.is_some() || req.email.is_some())
+        && let Err(e) = st
             .lt
             .store
-            .update_user_profile(&username, req.display_name.as_deref(), req.email.as_deref())
+            .update_user_profile(&username, display_name.as_deref(), req.email.as_deref())
             .await
-        {
-            return error_response(e);
-        }
+    {
+        return error_response(e);
     }
     let actor = user_mgmt_actor(&auth, &headers);
     audit_user_event(&st, USER_EVENT_CREATED, &actor, &username).await;
@@ -678,10 +718,10 @@ pub(super) async fn users_export(
     };
     // 普通用户（scope_view Some）：强制 u == 请求者——他人 404 与无行同
     // 文案（owner 硬门同款语义）；超管 scope_view None 旁路
-    if let Some(view) = guard.scope_view() {
-        if username != view.user {
-            return user_export_not_found(&username);
-        }
+    if let Some(view) = guard.scope_view()
+        && username != view.user
+    {
+        return user_export_not_found(&username);
     }
     // users 前置读：仅多用户形态 + 非 SUPER_USER——信任态
     // （无鉴权/单 token）无身份库，u 按谓词直取（default = 全库、

@@ -39,6 +39,11 @@ pub struct SystemConfigView {
     pub ingest_roots_agents: usize,
     pub ingest_roots_total: usize,
     pub secrets: SecretsConfigured,
+    /// 库内向量表维度（开库时定死；系统设置面的 embedding 维度上限）。
+    pub vector_dims: usize,
+    /// `[llm.*]` 生效值的脱敏视图（启动套用库内设置之后）——系统设置
+    /// 面的「当前运行值」。形态见 `llm_settings::running_view`。
+    pub llm_running: serde_json::Value,
 }
 
 /// 九类 secrets 的「已配置」布尔投影（值永不出视图）。
@@ -85,6 +90,8 @@ impl SystemConfigView {
             backup_keep: cfg.backup.keep,
             ingest_roots_agents: cfg.ingest.agents.len(),
             ingest_roots_total: cfg.ingest.roots.values().map(Vec::len).sum(),
+            vector_dims: crate::storage::embedding_dims(cfg),
+            llm_running: crate::llm_settings::running_view(&cfg.llm),
             secrets: SecretsConfigured {
                 llm_chat_api_key: cfg
                     .llm

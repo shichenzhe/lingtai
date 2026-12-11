@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::error_response;
+use super::kind_catalog::{DOMAINS, KIND_CATALOG};
 use crate::auth::audit_management_denied;
 use crate::{AppState, auth::AuthContext};
 
@@ -22,7 +23,7 @@ use crate::{AppState, auth::AuthContext};
 /// 常量（组合根唯一性合法）；新增事件 kind 落库面须同步此表（非法
 /// kind 400 走白名单铁则）。能引常量则引；模块私有常量处字面量直书
 /// （域注释标注来源），升级可见性时可替换。
-pub(super) const AUDIT_KINDS: [&str; 57] = [
+pub(super) const AUDIT_KINDS: [&str; 66] = [
     // memories 域（lingtai-memory::events 常量单源）
     lingtai_memory::events::EVENT_MEMORIES_ADDED,
     lingtai_memory::events::EVENT_MEMORIES_APPROVED,
@@ -53,6 +54,17 @@ pub(super) const AUDIT_KINDS: [&str; 57] = [
     super::users::USER_EVENT_ROLE_CHANGED,
     super::users::USER_EVENT_PROFILE_UPDATED,
     super::users::USER_EVENT_TOKEN_REVOKED,
+    // 团队 / 项目实体域（team_project 常量）
+    super::team_project::TEAM_EVENT_CREATED,
+    super::team_project::TEAM_EVENT_UPDATED,
+    super::team_project::TEAM_EVENT_DELETED,
+    super::team_project::PROJECT_EVENT_CREATED,
+    super::team_project::PROJECT_EVENT_UPDATED,
+    super::team_project::PROJECT_EVENT_DELETED,
+    super::admin::PROJECT_TEAM_EVENT_SET,
+    super::admin::PROJECT_TEAM_EVENT_DELETE,
+    // 系统设置域（llm_settings 常量）
+    crate::llm_settings::SETTINGS_EVENT_UPDATED,
     "user.ldap_login",
     "user.token_issued",
     "user.login_failed",
@@ -119,6 +131,27 @@ pub(super) struct AuditQuery {
     offset: Option<u32>,
 }
 
+/// `GET /api/events/kinds`：事件 kind 目录——审计页「类型」标题与
+/// Webhook 订阅选项的单源（`{kinds: [{kind, domain, zh, en}], domains:
+/// [{id, zh, en}]}`，字段见 [`super::kind_catalog`]）。静态目录无敏感
+/// 数据，不设超管门（审计 / 订阅本身的门在各自端点）。
+pub(super) async fn event_kinds_list() -> Response {
+    // 所属域按约定下发：域 = kind 线值首段
+    let kinds: Vec<serde_json::Value> = KIND_CATALOG
+        .iter()
+        .map(|k| json!({ "kind": k.kind, "domain": k.kind.split('.').next(), "zh": k.zh, "en": k.en }))
+        .collect();
+    let domains: Vec<serde_json::Value> = DOMAINS
+        .iter()
+        .map(|d| json!({ "id": d.id, "zh": d.zh, "en": d.en }))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "kinds": kinds, "domains": domains })),
+    )
+        .into_response()
+}
+
 /// `GET /api/audit`：超管门的审计事件浏览（`{events, total, kinds}`）。
 /// 行 = 全量 payload（无投影——治理呈现面语义锚，与 `/api/events`
 /// 的白名单投影分流）；`total` 与分页窗口解耦；`kinds` 回显白名单
@@ -137,7 +170,9 @@ pub(super) async fn audit_list(
         Ok(list) => list.unwrap_or_default(),
         Err(resp) => return *resp,
     };
-    // kind 白名单闭集（parse_order 铁则：非法 CoreError::Invalid → 400）
+    // kind 白名单闭集（parse_order 铁则：非法 CoreError::Invalid → 400；
+    // 目录单源——白名单 ⊆ 目录由 kind_catalog 单测锁定）
+
     for k in &kinds_owned {
         if !AUDIT_KINDS.contains(&k.as_str()) {
             return error_response(anyhow::Error::new(CoreError::Invalid(format!(

@@ -94,10 +94,10 @@ async fn v15_team_members_scope_meta_roundtrip_and_selfheal() {
     assert_ne!(rows[1].created_at, rows[1].modified_at); // 首插定 vs 每写刷新
     lt.delete_team_member("team:eng", "ghost").await.unwrap(); // 幂等空转
     // 档位 UPSERT 覆盖 + 删除（回缺省）
-    lt.upsert_scope_meta("team:eng", Visibility::Private, None)
+    lt.upsert_scope_meta("team:eng", Visibility::Private, None, None)
         .await
         .unwrap();
-    lt.upsert_scope_meta("team:eng", Visibility::Internal, None)
+    lt.upsert_scope_meta("team:eng", Visibility::Internal, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -107,7 +107,7 @@ async fn v15_team_members_scope_meta_roundtrip_and_selfheal() {
     lt.delete_scope_meta("team:eng").await.unwrap();
     assert!(lt.list_scope_meta().await.unwrap().is_empty());
     // 自愈：DROP 后重开补建空表
-    lt.upsert_scope_meta("project:x", Visibility::Private, None)
+    lt.upsert_scope_meta("project:x", Visibility::Private, None, None)
         .await
         .unwrap();
     drop(lt);
@@ -118,6 +118,57 @@ async fn v15_team_members_scope_meta_roundtrip_and_selfheal() {
     let lt2: std::sync::Arc<dyn StoreBackend> = Arc::new(SqliteStore::open(&path).unwrap());
     assert!(lt2.list_scope_meta().await.unwrap().is_empty());
     assert_eq!(lt2.list_team_members().await.unwrap().len(), 2);
+}
+
+/// v27 结构自愈：`scope_meta.name` 列被 DROP（DBA 残态，版本账不动）→
+/// 重开补列；既有档位行保留、显示名随列去（补列恒 NULL = 界面回落代码
+/// 段，管理面可重填）；版本账不重拨。
+#[tokio::test]
+async fn scope_meta_name_self_heal_readds_dropped_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.sqlite");
+    {
+        let lt: std::sync::Arc<dyn StoreBackend> = Arc::new(SqliteStore::open(&path).unwrap());
+        lt.upsert_scope_meta(
+            "team:eng",
+            Visibility::Internal,
+            Some("平台工程"),
+            Some("备注"),
+        )
+        .await
+        .unwrap();
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("ALTER TABLE scope_meta DROP COLUMN name", [])
+        .unwrap();
+    let before: i64 = raw
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    drop(raw);
+    let s2 = SqliteStore::open(&path).unwrap();
+    let rows = s2.list_scope_meta().unwrap();
+    assert_eq!(rows.len(), 1, "自愈行数据不动");
+    assert_eq!(rows[0].scope, "team:eng");
+    assert_eq!(rows[0].name, None, "显示名随列去（补列恒 NULL）");
+    assert_eq!(rows[0].note.as_deref(), Some("备注"));
+    let after: i64 = s2
+        .inner
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(after, before, "自愈不拨版本账");
+    // 补列后 DAO 可写显示名
+    s2.upsert_scope_meta(
+        "team:eng",
+        Visibility::Internal,
+        Some("平台部"),
+        Some("备注"),
+    )
+    .unwrap();
+    let rows = s2.list_scope_meta().unwrap();
+    assert_eq!(rows[0].name.as_deref(), Some("平台部"));
 }
 
 #[test]
