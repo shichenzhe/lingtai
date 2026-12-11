@@ -529,8 +529,9 @@ fn cypher_set_vertex(id: &str, meta: Option<&VertexMeta>) -> anyhow::Result<Opti
 /// ag_catalog——T1 探针：缺 LOAD → unhandled cypher(cstring)；缺
 /// search_path → AGE 内部操作符解析失败；专用池隔离，store 会话名称
 /// 解析零污染）；
-/// ③ 图 `'lingtai'` 在场性（幂等 check-then-create；单写者守卫下
-/// 无并发竞态）。
+/// ③ 图 `'lingtai'` 在场性（幂等 check-then-create）：缺席才取首启
+/// 引导锁，锁内复查后再建——api 角色不持守卫锁，并发首启的竞态由
+/// 这把库级锁串行化。
 pub(crate) async fn age_attach(dsn: &str) -> anyhow::Result<AgeGraph> {
     // ① 扩展预检：裸连接（不带 AGE 会话前置——扩展缺席时 LOAD 先炸，
     // 探针须在池建立前给出面向部署的明确文案）
@@ -584,23 +585,29 @@ pub(crate) async fn age_attach(dsn: &str) -> anyhow::Result<AgeGraph> {
                 lingtai_store::pg::redact_dsn(dsn)
             )
         })?;
-    // ③ 图在场性（幂等）
-    let graphs: Vec<String> = sqlx::query("SELECT name FROM ag_catalog.ag_graph")
-        .fetch_all(&pool)
-        .await
-        .context("list AGE graphs")?
-        .iter()
-        .map(|r| r.try_get::<String, _>(0).context("decode graph name"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    if !graphs.iter().any(|g| g == AGE_GRAPH_NAME) {
-        sqlx::query(&format!(
-            "SELECT ag_catalog.create_graph('{AGE_GRAPH_NAME}')"
-        ))
-        .execute(&pool)
-        .await
-        .with_context(|| format!("create AGE graph '{AGE_GRAPH_NAME}'"))?;
+    // ③ 图在场性：在场则零开销；缺席才取引导锁并复查后建图
+    if !graph_present(&pool).await? {
+        let _boot = lingtai_store::pg::BootLock::acquire(dsn).await?;
+        if !graph_present(&pool).await? {
+            sqlx::query(&format!(
+                "SELECT ag_catalog.create_graph('{AGE_GRAPH_NAME}')"
+            ))
+            .execute(&pool)
+            .await
+            .with_context(|| format!("create AGE graph '{AGE_GRAPH_NAME}'"))?;
+        }
     }
     Ok(AgeGraph::from_pool(pool))
+}
+
+/// 图 `'lingtai'` 在场性探针（幂等 check-then-create 的 check 半边）。
+async fn graph_present(pool: &sqlx::PgPool) -> anyhow::Result<bool> {
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ag_catalog.ag_graph WHERE name = $1")
+        .bind(AGE_GRAPH_NAME)
+        .fetch_one(pool)
+        .await
+        .context("list AGE graphs")?;
+    Ok(n > 0)
 }
 
 /// 表侧顶点元数据批查（id → (title, scope, type, status)；不在场缺席）。
@@ -1891,6 +1898,74 @@ mod graph_tests {
             "文案含建扩展指引：{msg}"
         );
         assert!(msg.contains("graph_backend"), "文案点名配置键：{msg}");
+    }
+
+    /// 集群首启形态下的 AGE 建图：多个实例同时对一个「有 AGE 扩展、尚无
+    /// 图」的库 attach，必须全部成功且图恰建一次——check-then-create 的
+    /// 并发竞态会让输家撞图名唯一约束。独立临时库（不动共享 AGE 库的图）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn age_attach_concurrent_on_fresh_database_creates_graph_once() {
+        let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
+            eprintln!("skip-warn: LINGTAI_TEST_AGE_DSN 未设置，AGE 并发建图用例跳过");
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&dsn).await.unwrap();
+        for round in ["a", "b"] {
+            let db = format!("lingtai_test_ageboot_{round}_{}", std::process::id());
+            sqlx::query(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            sqlx::query(&format!("CREATE DATABASE {db} TEMPLATE template0"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let fresh = dsn
+                .rsplit_once('/')
+                .map(|(prefix, _)| format!("{prefix}/{db}"))
+                .expect("DSN 非 URL 形");
+            let boot = sqlx::PgPool::connect(&fresh).await.unwrap();
+            sqlx::query("CREATE EXTENSION age")
+                .execute(&boot)
+                .await
+                .unwrap();
+            boot.close().await;
+
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let fresh = fresh.clone();
+                handles.push(tokio::spawn(async move {
+                    age_attach(&fresh)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:#}"))
+                }));
+            }
+            let mut failures = Vec::new();
+            for h in handles {
+                if let Err(e) = h.await.unwrap() {
+                    failures.push(e);
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "第 {round} 轮：并发 attach 有 {n} 方失败：{failures:?}",
+                n = failures.len()
+            );
+            let check = sqlx::PgPool::connect(&fresh).await.unwrap();
+            let graphs: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM ag_catalog.ag_graph WHERE name = 'lingtai'",
+            )
+            .fetch_one(&check)
+            .await
+            .unwrap();
+            assert_eq!(graphs, 1, "图恰建一次");
+            check.close().await;
+            sqlx::query(&format!("DROP DATABASE {db} WITH (FORCE)"))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
     }
 
     /// ⑥ 等价（集合级口径）：同数据两实现 SubGraph 等价

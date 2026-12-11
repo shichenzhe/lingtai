@@ -1,4 +1,4 @@
-# M103（R4-E1）PG 团队部署生产样例——业界 docker-compose 一键形态。
+# PG 团队部署生产样例——业界 docker-compose 一键形态。
 # 设计：docs/specs/2026-12-06-lingtai-m103-deploy-ecosystem-design.md §1.2。
 #
 # 用法：
@@ -7,26 +7,31 @@
 #     （[storage.postgres] dsn 指向 db 服务：postgres://lingtai:<密码>@db:5432/lingtai）
 #   3. docker compose up -d
 #
-# 图引擎注记：缺省走关系 CTE（纯 SQL 零扩展，GraphBackend 缺省实现）。
-# ParadeDB 官方镜像内置 pg_search + pgvector（BM25 主路径 + 向量零额外引导）；
-# 需要 AGE 图引擎时自建镜像（参考 environments/pg17-all/ 测试容器，不可
-# 直接复用为生产）或改用独立 Neo4j（sqlite + Neo4j 组合同样合法）。
+# 图引擎：缺省走关系 CTE（纯 SQL 零扩展，GraphBackend 缺省实现）；db 镜像
+# 自带 Apache AGE，需要图引擎时设 [storage.postgres] graph_backend = "age"；
+# 跨服务 Neo4j 另起容器（sqlite + Neo4j 组合同样合法）。
 #
-# db 镜像与数据卷：`paradedb/paradedb:latest` 是浮动 tag——PG18+ 的镜像把
-# 数据放在 /var/lib/postgresql/<大版本>/docker，入口脚本拒收挂在
-# /var/lib/postgresql/data 的卷（旧写法会让 db 起不来）。卷因此挂在
-# /var/lib/postgresql。2026-12-10 实测 latest（PostgreSQL 19 + pg_search
-# 0.28）可跑 lingtai；生产部署建议把 tag 钉到具体版本。
+# db 镜像：与测试矩阵、集群参考栈（environments/cluster/）同一个
+# lingtai-pg17-all——PostgreSQL 17 + pg_search（BM25 主路径）+ pgvector +
+# Apache AGE，AGE 与 pg_search 的版本钉在 environments/pg17-all/Dockerfile
+# 里（基础镜像跟 pgvector:pg17 的小版本）。它是本地构建的镜像（未发布
+# 到 registry，build/ 产物不入库）：部署前先按
+# environments/cluster/README.md 的「前置 1」构建，或在已构建的机器上
+# docker save / docker load 搬运。勿用 paradedb/paradedb:latest——浮动 tag，
+# PG 大版本随上游换代（2026-12 起是 PG19，数据目录换了位置，挂在
+# /var/lib/postgresql/data 的卷会让 db 起不来）。
 services:
   db:
-    image: paradedb/paradedb:latest
+    image: lingtai-pg17-all:latest
     restart: unless-stopped
     environment:
       POSTGRES_USER: lingtai
       POSTGRES_PASSWORD: ${LINGTAI_PG_PASSWORD:?LINGTAI_PG_PASSWORD required in .env}
       POSTGRES_DB: lingtai
+    # pg_search 需预载；AGE 由会话 LOAD
+    command: ["postgres", "-c", "shared_preload_libraries=pg_search"]
     volumes:
-      - pgdata:/var/lib/postgresql
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lingtai -d lingtai"]
       interval: 5s

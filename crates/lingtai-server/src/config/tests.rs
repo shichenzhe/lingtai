@@ -1554,12 +1554,13 @@ fn cluster_nginx_waits_for_healthy_apis() {
     );
 }
 
-/// 生产样例的 db 卷挂载须匹配 ParadeDB 官方镜像的数据目录布局：PG18+ 的
-/// 镜像把数据放在 `/var/lib/postgresql/<major>/docker`，入口脚本拒收挂在
-/// `/var/lib/postgresql/data` 的卷（`paradedb/paradedb:latest` 在 2026-12
-/// 已是 PG19）——旧挂载路径下 db 起不来、整份样例不可用。
+/// 生产样例的 db 与测试矩阵、集群参考栈同镜像：`lingtai-pg17-all`
+/// （PG17 + pg_search + AGE + vector），卷挂载匹配它的经典数据目录布局。
+/// 第三方浮动 tag 会随上游换代断样例——`paradedb/paradedb:latest` 在
+/// 2026-12 已是 PG19 镜像，数据目录换了位置，挂在
+/// `/var/lib/postgresql/data` 的卷会让 db 起不来、整份样例不可用。
 #[test]
-fn production_sample_db_volume_uses_the_pg18_layout() {
+fn production_sample_db_uses_the_tested_pg_image() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../deploy/compose/docker-compose.yml"
@@ -1571,8 +1572,16 @@ fn production_sample_db_volume_uses_the_pg18_layout() {
         .and_then(|rest| rest.split("\n\n").next())
         .expect("样例须有 db 服务块");
     assert!(
-        db.contains(":/var/lib/postgresql\n"),
-        "db 卷须挂在 /var/lib/postgresql（PG18+ 布局，数据落在其下的版本子目录）：\n{db}"
+        db.contains("image: lingtai-pg17-all:latest"),
+        "db 须用测试矩阵同镜像 lingtai-pg17-all：\n{db}"
+    );
+    assert!(
+        db.contains("pgdata:/var/lib/postgresql/data\n"),
+        "db 卷须挂在 /var/lib/postgresql/data（pg17-all 的数据目录布局）：\n{db}"
+    );
+    assert!(
+        db.contains("shared_preload_libraries=pg_search"),
+        "pg_search 须预加载：\n{db}"
     );
 }
 
