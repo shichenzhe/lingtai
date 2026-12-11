@@ -55,7 +55,7 @@
 
 - 全量门 `scripts/test-all.sh`：`ALL PASS`——workspace 95 目标 2182 通过 / 0 失败（双后端 + LDAP 真库实跑；Neo4j 缺省不注入），examples / clippy（`-D warnings`）/ fmt 三段均过，总计 3189s。中途两轮失败各有处置：① 旧守卫 `production_sample_db_volume_uses_the_pg18_layout` 因样例库镜像换 pg17-all 而红——按新口径改写（镜像 / 卷挂载 / 预载三断言）并做 3 组变异核验；② 新守卫两处排版不合 rustfmt——fmt 归一后按最终树重跑全门。
 - 浏览器级 `scripts/ui-verify.sh --build --form both --suite all`：497/497（页面 82 + OAuth 59 + 管理控制台 107，两种交付形态；上轮 485 → 497）。
-- 端到端首启冒烟（生产样例库 + 宿主 serve ×4 同时首连）：读数记 docs/deployment §7.1。
+- 端到端首启冒烟（生产样例库 + 宿主 serve ×4 同时首连）与集群参考栈整栈重跑（全新卷、三容器零重启）：读数记 docs/deployment §7.1。
 - `lingtai-cli` 全套（`--no-fail-fast` 逐二进制）：主二进制 353 + bin_e2e 10 + cli_e2e 1 + cli_lang_e2e 5 + eval_selfcheck 2，全过。
 - 六笔提交中的四个部分暂存点（4b6a3b5 / 079be43 / befc8d4 / 0865a37）逐点 `cargo check` 通过（bisect 友好）。
 

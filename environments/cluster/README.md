@@ -5,7 +5,9 @@ vector + AGE，与测试矩阵同镜像）。同镜像同配置，`LINGTAI_ROLE`
 api / worker 的唯一分叉（env > toml，见 docs/deployment.md §7 形态 C）。
 
 2026-12-10 实机冒烟通过（起栈 → doctor → 守卫锁 → 故障转移），结论与两个
-已知行为记在 docs/deployment.md §7.1。
+已知行为记在 docs/deployment.md §7.1。2026-12-11 首启竞态根治后整栈重跑：
+全新卷起栈三容器零重启、无竞态报错，doctor / 守卫锁 / worker 单实例拒绝 /
+故障转移全部复验通过（读数同处）。
 
 ## 文件清单
 
