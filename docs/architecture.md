@@ -332,7 +332,7 @@ serve defaults to port **8420**; the local gateway to **8421**.
   - queries use Rust-pre-tokenized token arrays + `|||` (OR) to sidestep the whitespace-token trap, TopK push-down + Rust-side (score, id) tiebreak;
   - tantivy is retained for the **sqlite full pipeline** (zero behavior change) and the **PG tantivy escape hatch** (`bm25_backend="tantivy"`, for managed PG that cannot preload); "BM25 always tantivy" is retired in PG mode (retained in SQLite mode);
   - the query-side tantivy **whitespace chunking** semantics stay as-is (dodging QueryParser phrase semantics — whole natural-language sentences would zero-hit).
-- **axum + static workbench**: the Web UI is vanilla JS modules over REST with no frontend build chain (one vendored library, cytoscape); Rust renders no workbench page — dynamic text is escaped at every interpolation client-side, and the permission gate lives on the REST face.
+- **axum + static workbench**: the Web UI is vanilla JS modules over REST with no frontend build chain (one vendored library, cytoscape); Rust renders no workbench page — dynamic text is escaped at every interpolation client-side, and the permission gate lives on the REST face. Absolute times are rendered in the browser's timezone through one shared `fmtAt` (server stamps are always UTC; a zone-less stamp is read as UTC).
 - **Graph-engine adapter**: the `GraphBackend` trait has three implementations —
   - default Relational (recursive CTE, zero dependencies on both backends);
   - Apache AGE (same-database, same-transaction strongly-consistent mirror on PG);
