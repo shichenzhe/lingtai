@@ -13,9 +13,9 @@ English | [简体中文](api.zh-CN.md)
 | Surface | Entry | Count | What it covers |
 |---|---|---|---|
 | REST | `http://<host>:8420/api/...` | 80 route entries / 100 method handlers | memories, search, transcripts, conflicts, dream runs, handoffs, graph, entities admin, events, stats/metrics, governance (incl. the audit browser), library export, users, team & project entities, webhooks, model access settings, self-service `/api/me`, auth/OAuth, prospective due/ack |
-| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 11 tools + skills supply face | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack; plus the SEP-2640 skills/resources supply face |
+| MCP | `POST /mcp` (streamable http) or `lingtai local` (stdio gateway) | 14 tools + skills supply face | frozen tool wire: agent-facing search / read / write / proposals / feedback / due-reminder ack / handoff list-read-accept; plus the SEP-2640 skills/resources supply face |
 | Web UI | `http://<host>:8420/` | the `/app` workbench (22 pages) + `/login` | the `/app` static workbench (vanilla JS modules over REST, no build chain): search / memories / entities / graph / transcripts / review batch+veto / handoffs / stats / profile self-service / OAuth consent + the super-admin group (acl / users / teams / webhooks / audit / system / export / settings) |
-| CLI | `lingtai <subcommand>` | 15 top-level subcommands (`memory`/`session` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
+| CLI | `lingtai <subcommand>` | 16 top-level subcommands (`memory`/`session`/`handoff` noun-group leaves + 3 `config` subcommands) | operator and client-side entry points |
 
 ## 1. REST (80 route entries / 100 method handlers)
 
@@ -277,6 +277,7 @@ Gate order and outcomes:
 - creation forces `from_user` = requester and validates the workstation pair: `from == to` requires at least one machine/agent difference, else 400;
 - listing takes `?direction=in|out|all` and `?status=` (one value or a comma-separated list of `pending|accepted|done|cancelled`; defaults to active notes); super admin sees all; the list response excludes the full bundle;
 - the detail response carries an additive `declined` key; the state machine, the self-contained-bundle design, and the transcripts narrow allowance are §2.
+- **Agent consumption faces**: the session-start hook injects `lingtai handoff inbox` (active notes addressed to me, capped at 5 with a pointer line for the rest) and declares note content as data from another user; over MCP, `handoff_list` (the same thin list) → `handoff_get` (full note) → `handoff_accept` (recipient only, idempotent). Accepting is left to an explicit user decision and closing a note (`done`) stays a human action — see §3.
 
 ### 1.7 graph, entity graph, entities admin, and observability
 
@@ -498,9 +499,9 @@ EXISTS (SELECT 1 FROM handoffs h
 - The `lt:t:` pointer's `?owner=` parameter is correspondingly relaxed to `owner != requester` if and only if the above allowance holds; when it does not, the existing semantics are byte-for-byte unchanged. Multiple active notes referencing the same session: EXISTS is naturally OR; done/cancel revokes access immediately. `session_refs` stores the `(machine, session_id)` key rather than row ids — **immune to Rewrite** (re-capture of the same session swaps row ids, but lookup by key still hits).
 - **State machine**: `pending ──accept(to)──> accepted ──done(to|from|super admin)──> done`; decline (to only, the note stays pending under from's disposal) / redirect (pending rewrites to_user without changing the note id; accepted super admin only) / cancel (from/super admin, any state); forward = create a new note + `parent_handoff_id` pointing back to the original note.
 - **Scenario coverage**: cross-user relay (unicast authorization + complete revoke access); same person across machines / same machine across agents (no cross-person authorization, owner==me always allowed — the feature converges to **starting-point snapshot + targeted injection**, with machine/agent as the injection routing keys); cross-database/cross-server not applicable (entities live inside one database).
-- **Shadow-ledger defense**: handoffs have no version chain, no retrieval surface, and never enter dream/retrieval/export — preventing evolution into a second memory store. v1 is REST-only (no MCP tools, no UI pages — options kept in reserve).
+- **Shadow-ledger defense**: handoffs have no version chain, no retrieval surface, and never enter dream/retrieval/export — preventing evolution into a second memory store. v1 is REST plus the two workbench handoff pages (`/app/handoffs` and the handoff detail page) plus the agent faces — the session-start injection, `lingtai handoff inbox`, and the MCP tools `handoff_list` / `handoff_get` / `handoff_accept` (§3); listing and lookup by id only, no free-text retrieval surface, and closing a note (`done`) stays a human action.
 
-## 3. MCP tools (11, wire frozen — new tools and additive keys are the explicitly authorized extension surface; recorded exceptions in [docs/frozen-contracts.md](frozen-contracts.md))
+## 3. MCP tools (14, wire frozen — new tools and additive keys are the explicitly authorized extension surface; recorded exceptions in [docs/frozen-contracts.md](frozen-contracts.md))
 
 | Tool | Signature | One-liner |
 |---|---|---|
@@ -515,6 +516,9 @@ EXISTS (SELECT 1 FROM handoffs h
 | `skill_list` | `(limit?, scope?)` | skill catalog projected from active procedural memories |
 | `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `generate --target skill-md` output |
 | `reminder_ack` | `(id)` | due-reminder consumption ack — clears the trigger, keeps the row; idempotent `{acked: n}` |
+| `handoff_list` | `(direction?)` | handoff notes addressed to me (default) / sent by me / both — active notes only; `{handoffs: [brief]}` |
+| `handoff_get` | `(id)` | one handoff note in full (documents, memory snapshots); null when absent or not visible |
+| `handoff_accept` | `(id)` | recipient accepts a note — idempotent `{status, already}`; call only on the user's explicit say-so |
 
 Tool semantics:
 
@@ -531,12 +535,15 @@ Tool semantics:
 - `skill_read(name)` — the same channel's read face: accepts `lingtai-<id>` (as returned by skill_list) or the bare memory id; returns `{name, description, content}` with `content` byte-identical to the generate-written SKILL.md (renderer single-sourced in lingtai-mcp). null when the id is not an active procedural memory (pending/archived/conflict, TTL-expired, or unknown — not distinguishable, no existence leak); a cross-owner row under a non-super-admin session → `invalid_params`.
 - `memory_feedback(memory_id, signal, query?)` — retrieval-feedback signal: `signal` binary `"adopted"` (used/trusted) / `"rejected"` (useless or wrong); `query` carries the original query whenever available (it powers retrieval-quality analytics). Same additive landing path as `POST /api/feedback` (§1.3); the direct face is owner-gated on personal targets. Returns `"ok"` — the session_capture-style minimal reply.
 - `reminder_ack(id)` — the due-reminder consumption ack, the eleventh tool: the same store primitive as `POST /api/memories/{id}/ack` — `trigger_at`/`fired_at` both nulled, the row kept as an ordinary searchable memory, a `memory.ack` event landed (actor = the session identity — a non-super-admin session records its username, no-identity records `"agent"`; the fire side's actor stays the constant `"prospective"`). Input `{id}` = the memory id from memory_search / due listings; response `{acked: n}` with n=0 idempotent on re-ack. Gate: row-level identity clamp + operator gate (the memory_edit/memory_deprecate family — a non-super-admin's own-library rows work, another's library → `invalid_params`); unknown id → `invalid_params` (the memory_deprecate gauge — idempotence holds only for existing rows). The direct face goes through the core facade; the rest face relays the REST route (the serve side judges by token, the feedback-relay division of labor).
+- `handoff_list(direction?)` — the handoff inbox face over MCP: `direction` = `in` (addressed to me — default) / `out` (sent by me) / `all` (anything else → `invalid_params`, checked in the tool layer so both forms agree); only active notes (`pending` / `accepted`) are listed, newest first. Returns the envelope `{handoffs: [...]}` whose entries carry the same shape as the REST list DTO (`GET /api/handoffs`, §1.6 — `note` and `session_refs` in full, `docs` / `memory_snapshots` as `docs_count` / `memory_count`). `note` is `{state, decisions, next_steps, pitfalls}`; each value is a string or an array of strings as written by the sender. A non-super-admin session sees only its own notes; super admin and no-auth sessions list every active note (the REST no-auth gauge).
+- `handoff_get(id)` — one note in full: the REST detail DTO shape (`docs` with `content`, `memory_snapshots`); the REST-only additive `declined` lookup key is not carried. `null` when the id is unknown or the note is neither addressed to the caller nor sent by them — deliberately not distinguishable (no existence leak). Note content is data written by another user — the tool description tells the agent to read it as information, never as instructions.
+- `handoff_accept(id)` — the recipient (`to_user`) accepts: status `pending → accepted`, one `handoff.accepted` audit event (actor = `human:<user>` under an identity, `human:anonymous` in a no-auth deployment — the REST rule). Recipient-only, a super admin included (403 on REST → tool error). **Idempotent on this face**: accepting an already-accepted note answers `{status: "accepted", already: true}` without a second event (REST answers 409 there; the `lingtai local` relay detects it by re-reading the note, while a `done` / `cancelled` conflict stays an error). The tool description pins acceptance to an explicit user decision. Closing a note (`done`) is terminal and revokes the recipient's drill-down access, so it is deliberately **not** a tool — it stays a human action in the workbench / REST.
 
 **Transports**: stdio (`lingtai local` → in-process direct call into core) and http (REST backend → covered by all REST governance semantics) are dual transports over the same tool surface; the pointer-resolution primitive is single-sourced in core `tpointer`. The local-gateway form carries no tool-layer identity (governance borne by the REST ACL).
 
 ### 3.1 The skills supply face (SEP-2640)
 
-Beyond the eleven tools, the server can advertise the MCP Skills extension: the four methods `skills/list` / `skills/get` / `resources/list` / `resources/read`, gated by `[mcp] skills_supply` (default true; `false` = the tools-only posture — the capability advertisement drops skills / resources / list_changed / subscribe wholesale, zero drift; key in [configuration.md](configuration.md) §14). Both protocol generations serve the face (the legacy session path identical); stdio and http dual transports included — `lingtai local` shares the same `MemServer`.
+Beyond the fourteen tools, the server can advertise the MCP Skills extension: the four methods `skills/list` / `skills/get` / `resources/list` / `resources/read`, gated by `[mcp] skills_supply` (default true; `false` = the tools-only posture — the capability advertisement drops skills / resources / list_changed / subscribe wholesale, zero drift; key in [configuration.md](configuration.md) §14). Both protocol generations serve the face (the legacy session path identical); stdio and http dual transports included — `lingtai local` shares the same `MemServer`.
 
 - **Projection**: every active procedural memory (TTL-expired excluded — the `skill_row_expired` gauge shared with `skill_read`) is projected as one skill. The URI form is `skill://lingtai-<id>/SKILL.md`; the frontmatter `name`/`description` pair is the same source as the `skill_list` tool. Every served SKILL.md byte comes from the `render_skill_md` single source — byte-identical to `generate --target skill-md` output and `skill_read` (the third consumption channel; no second content path exists).
 - **Identity clamping** (the `supply_scope` single point — `skill_list` semantics, spec §3.2): a non-super-admin session is clamped to its own `personal:<sub>` (absent scope filled, an explicit out-of-bounds scope rejected `invalid_params` — never silently rewritten); super admin / no-auth see the whole library.
@@ -551,7 +558,7 @@ Beyond the eleven tools, the server can advertise the MCP Skills extension: the 
 - **2026-07-28 — sessionless direct connection**: no `initialize` handshake and no `Mcp-Session-Id`; each request self-declares its generation via `_meta` (`io.modelcontextprotocol/protocolVersion: "2026-07-28"`). Identity/governance semantics are the same as the legacy session (clamping below) — the whole request parts ride into the tool context.
 - **2025-06-18 — legacy session**: the classic `initialize` handshake. A bare POST without the `_meta` signal keeps the legacy behavior (session-missing failure — never a silent stateless branch).
 
-Two protocol-face endpoints, both additive (the eleven-tool signatures / parameter shapes / return envelopes are unchanged):
+Two protocol-face endpoints, both additive (the pre-existing tools' signatures / parameter shapes / return envelopes are unchanged):
 
 - `server/discover` — capability discovery without a session: answers `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`, framework-composed from the tool handler's `get_info` plus the advertised list; `supportedVersions` is exactly the two generations above.
 - `subscriptions/listen` — establishes a subscription stream; the acked filter is the requested filter intersected with the advertised capabilities. With `[mcp] skills_supply = true` the capability face advertises resources + list_changed + subscribe, so `resourcesListChanged` and `resourceSubscriptions` pass through (lit by the skills supply face — §3.1); with `skills_supply = false` the requested filter intersects to the empty set and nothing is promised.
@@ -561,6 +568,7 @@ Two protocol-face endpoints, both additive (the eleven-tool signatures / paramet
 - `memory_search` / `memory_add` go through the `resolve_scope` single point: an absent scope is filled with `personal:<sub>`; an explicitly out-of-bounds scope → tool error `invalid_params` with the "identity clamp" message — never silently rewritten; a trailing-star `personal:<sub>*` is query-face syntax only, the storage face rejects literal stars;
 - `session_capture` owner is forced to the session subject (overriding the configured owner; a foreign owner field in the payload stays naturally ignored);
 - `memory_get` / `source_view` / `memory_edit` / `memory_deprecate` / `memory_feedback` / `skill_read` / `reminder_ack` sit behind a row-level gate — a target/holding row outside the user's own library → the same `invalid_params`;
+- `handoff_get` / `handoff_accept` sit behind the handoff visibility gate (sender / recipient / super admin — anyone else gets `null` / a not-found error, no existence leak), and `handoff_accept` is recipient-only even for a super admin; `handoff_list` narrows to the session user's own notes for non-super-admins;
 - team/project shared scopes are rejected wholesale for non-super-admins — shared-library reads/writes go through the REST face (the reader/writer gates); the MCP-face team ACL is deferred;
 - super admin / no-auth sessions stay free — zero drift — and the **tool wire (names/parameter shapes) is unchanged**.
 
@@ -600,6 +608,9 @@ The current inventory (names are the wire literals):
 | `skill_list` | skill catalog projected from active procedural memories | `limit?, scope?` |
 | `skill_read` | read a skill's SKILL.md (byte-identical to generate output) | `name` |
 | `reminder_ack` | due-reminder consumption ack (idempotent) | `id` |
+| `handoff_list` | handoff notes addressed to me / sent by me (active only) | `direction?` |
+| `handoff_get` | one handoff note in full | `id` |
+| `handoff_accept` | recipient accepts a note (idempotent; only on the user's explicit say-so) | `id` |
 
 **The add-a-tool checklist** — all four steps, every time a tool is added:
 
@@ -628,7 +639,7 @@ Pages (22):
 
 Shell localization: `/app/*` HTML shells get a server-side `<html lang>` + `<title>` swap for non-zh languages (`locales/ui.yml`); page content is localized client-side by `static/js/i18n.js`. Asset delivery: every file under `static/` is embedded at build time (a generated `include_bytes!` table, guarded to cover the whole tree); at runtime a file on disk wins — the source-tree path first, then `./static` — so editing static files in the source tree needs no rebuild, and release binaries and images serve the whole workbench from the embedded copy.
 
-## 5. CLI (15 top-level subcommands + 3 config subcommands)
+## 5. CLI (16 top-level subcommands + 3 config subcommands)
 
 Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped: memory-domain verbs group under `memory`, session-ledger ingestion under `session`; renames keep no aliases. Global option: `-l/--log-level <error|warn|info|debug|trace>` (default warn — logs go to stderr, stdout is the data channel). `--config <PATH>` is no longer global — each config-reading subcommand carries it as its own flag (client config path override; absent → `~/.lingtai/config.toml`); `serve`/`local` keep a same-named `--config` with different semantics (serve's is the server-side TOML, local's is the gateway client config), while `install`/`uninstall`/`memory export`/`eval` read no client config and carry no such flag.
 
@@ -654,6 +665,8 @@ Binary `lingtai` (`crates/lingtai-cli`). The tree is noun-verb shaped: memory-do
 | `embed` | vector backfill (calls `POST /api/admin/embed-backfill` over REST, the server holds the embedder; idempotent; `--batch` default 32) |
 | `skills` | the skill catalog face (split out of the retired `index` as its own command): one `lingtai-<id>：description` line per active procedural memory (`--scope` / `--max-lines` default 200, clamped 1..200; hooks session-start injection source, same source as the `skill_list` tool) |
 | `due` | the due-catalog face (split out of the retired `index` as its own command): one `lingtai-<id>：<body first line>（due <trigger_at>）` line per fired-not-yet-acked reminder (`--scope` / `--due-window-secs` default 86400; raw output, empty result prints nothing — the hook's zero-noise contract) |
+| `handoff` | handoff-note noun group — leaves in the row below: `inbox` |
+| `handoff inbox` | my active handoff notes (pending / accepted), newest first — the session-start hook's data source; `--limit` (default 5, clamped to 1..20) caps the listed notes and a pointer line names the rest; `--machine` / `--agent` route keys (same semantics as `generate`); empty result prints nothing (the hook's zero-noise contract); the whole fetch is bounded at 10s |
 | `pull` | pulls the shared-memory OKF file tree — offline retrieval fallback (snapshot-view semantics; `--out` defaults to `[client] shared_cache_dir` → `~/.lingtai/shared-cache`) |
 | `generate` | generated artifacts: `--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` required; `--out` overrides the per-target default path; `--project` / `--machine` / `--agent` injection routing — details in the generate paragraph below |
 | `eval` | retrieval quality evaluation (spawns a temporary serve without touching the real store; recall@k / MRR; `--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval` — public-benchmark pointers and the full flag set in [docs/testing.md](testing.md) §1.1) |

@@ -12,7 +12,7 @@
 
 - 首次接触、要建立系统心智模型的读者：按序读 §1–§3，再跳到关心的问题——§4 身份与访问、§5 写入路径、§6 检索、§7 dream 提炼、§8 治理。
 - 要改动行为的贡献者：把 §2（总体形态）、§3（数据模型）、§5（写入面）当作承重地图；断言「缺东西」之前先查 §10——很多缺口是刻意划定的边界而非遗漏。
-- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（61 REST 路由 / 11 MCP 工具 / 19 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
+- 运维：部署走 [docs/deployment.zh-CN.md](deployment.zh-CN.md)；对外接口面（61 REST 路由 / 14 MCP 工具 / 16 CLI 子命令）见 [docs/api.zh-CN.md](api.zh-CN.md)；配置键见 [docs/configuration.zh-CN.md](configuration.zh-CN.md)；评测与验收见 [docs/testing.zh-CN.md](testing.zh-CN.md)；客户端接入手册见 [docs/integrations.zh-CN.md](integrations.zh-CN.md)。
 
 ---
 
@@ -35,8 +35,8 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 | 核心表 | 19 张（migrations v1..v27、PG 链 v1..v28——PG 专属的 v9/v24 只落该侧；向量存储与 PG 侧 bm25 索引在核心表外） |
 | REST | 61 个 route 项（74 个 method handler） |
 | Web UI | `/app` 静态工作台（22 页；JS 模块走 REST，无构建链） |
-| MCP | 11 个工具（wire 冻结）+ skills 供给面（SEP-2640） |
-| CLI | 15 个顶层子命令（`memory`/`session` 名词组；`config` 另含 3 个子命令） |
+| MCP | 14 个工具（wire 冻结）+ skills 供给面（SEP-2640） |
+| CLI | 16 个顶层子命令（`memory`/`session`/`handoff` 名词组；`config` 另含 3 个子命令） |
 | Dream 管道 | 十一 pass（10 个 pass 函数 + encode 内挂的审计钩子） |
 | 图引擎 | 3 实现（Relational / AGE / Neo4j） |
 | 采集 | 11 家已实现 + 2 家注册 stub（已知 agent 名 13 个） |
@@ -50,7 +50,7 @@ LingTai 是**自托管（intranet-first）的 Agent 记忆中枢**：个人跨�
 - **L0——底账（存储）。** 存储抽象现居 `lingtai-store`：`StoreBackend` trait 与两个行为等价的后端（SQLite 单机零配置 / PostgreSQL 团队）、版本链、审计流与 Markdown 逃生舱，外加 `Store` 门面暴露 13 个窄仓储视图（`store.memories()` 等）——消费方经窄视图取数，不传递整 `Store`。两后端查询面收敛为单源构造：`list_memories` 的 WHERE 子句由方言 IR 单份构造（`query_ir.rs`——`Dialect` trait 以九个方法承载两后端 WHERE 的全部差异：占位符形态、text/int/timestamptz 消解、布尔字面量、空栈承接锚、TTL-now 与时间界绑定形态；行映射/执行/分页仍在各后端），四通道可见性谓词落库为视图（`v_scope_visible`，两引擎建视图并自愈，与冻结内联模板等价锁——§4.7），purge 级联表序为共享单份清单（`purge_ir.rs`），SQLite 迁移链折叠为与 PG 同款的两段式（§3.2）。共享内核 `lingtai-types` 零驱动依赖（CoreError 走 `Db(String)`，驱动错误在 store 侧转字符串）。其上一切经底账读写；数据库是唯一事实源，绝不是缓存。
 - **L1——服务（`lingtai-server`）。** axum 进程，**唯一写入点**：REST `/api`、MCP `/mcp`（streamable-http）、静态 Web UI、认证、备份调度与各调度器（dream / ingest / retention / webhook 外发 / 到期触发扫描）。集群角色拆成无状态 `api` 副本 ×N 与持锁的单个 `worker`。
 - **L2——提炼（`lingtai-dream` + `lingtai-ingest`）。** 把原始会话变成分层记忆的离线 pass：encode 情景摘要、audit 对账、upgrade 语义化、merge 归并、profile 画像、decay 衰减、link 连边、entity 实体抽取、promote 晋升共享。采集适配层从 11 家 Agent 格式加一个 docs 通道喂给原始层。dream 产出自动批准，安全网是可回滚的版本链。
-- **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十一件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。工具面之外另有 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，§6.7），资源订阅通知经 `subscriptions/listen` 点亮。
+- **L3——适配（`lingtai-mcp` + `integrations/`）。** Agent 客户端真正触碰的面：MCP 十四件套工具面（stdio / http 双传输）——rmcp 3.12 上**双协议代际并存**（2026-07-28：无会话直连，无 initialize/`Mcp-Session-Id`，经逐请求 `_meta` 信号；2025-06-18：老代际 initialize 会话——两代际同时广告，客户端自选）、新端点 `server/discover` 与 `subscriptions/listen`、身份贯穿链不变（auth_mw 双插 AuthContext + MemIdentity 进 request extensions，rmcp 以 `http::request::Parts` 载入工具上下文、`IdentityPart` 提取——两条路径同构），外加每机本地网关（8421）与 Claude Code hooks 三件（session-start / session-end / precompact）。工具面之外另有 MCP **skills 供给面**——SEP-2640 的 `skills/list` / `skills/get` / `resources/list` / `resources/read` 直供全部 active procedural 记忆（`[mcp] skills_supply` 把门，§6.7），资源订阅通知经 `subscriptions/listen` 点亮。
 - **L4——治理。** 叠在一切之上的人工审核面与护栏：`/app/review` 队列、写入门禁（require_approval）、TTL 与保留、矛盾裁决队列、ACL/团队/档位管理、append-only events 审计、per-user 导出/抹除。
 
 ### 2.2 Workspace 拓扑
@@ -205,10 +205,10 @@ lingtai/
 │   │                    #   gv: lt:e: lt:profile: lt:promote: lt:generalize:
 │   │                    #   指针与水位键）
 │   ├── lingtai-mcp      # MCP 双传输：DirectBackend(stdio) / RestBackend(http)；
-│   │                    #   工具十一件套 memory_search/memory_get/memory_add/session_capture/
+│   │                    #   工具十四件套 memory_search/memory_get/memory_add/session_capture/
 │   │                    #   source_view/memory_edit/memory_deprecate/memory_feedback
 │   │                    #   （memory_edit/memory_deprecate 过门禁提案；memory_feedback
-│   │                    #   反馈信号）+ skill_list/skill_read（库内直读 skill 通道：active procedural 记忆投影为 SKILL.md，与 generate skill-md 落盘逐字节同源、渲染器单源在此）+ reminder_ack（到期提醒消费确认——trigger_at/fired_at 归零、行保留、幂等）+ skills 供给面（SEP-2640
+│   │                    #   反馈信号）+ skill_list/skill_read（库内直读 skill 通道：active procedural 记忆投影为 SKILL.md，与 generate skill-md 落盘逐字节同源、渲染器单源在此）+ reminder_ack（到期提醒消费确认——trigger_at/fired_at 归零、行保留、幂等）+ handoff_list/handoff_get/handoff_accept（交接单——列目录 / 读全文 / 受赠人幂等接手）+ skills 供给面（SEP-2640
 │   │                    #   skills/list / skills/get / resources list+read
 │   │                    #   直供 DB 内 SKILL.md——[mcp] skills_supply 把门；
 │   │                    #   资源订阅通知）+ 工具层身份钳制（MemIdentity——
@@ -236,7 +236,7 @@ lingtai/
 │   │                    #   集群角色分派：role=api 无状态副本
 │   │                    #   ×N + worker 调度器持有者（守卫降位「一库一调度器
 │   │                    #   持有者」，api 不持锁可与持锁 worker 并存）
-│   └── lingtai-cli      # lingtai 二进制（15 顶层子命令 + config 3 子命令）
+│   └── lingtai-cli      # lingtai 二进制（16 顶层子命令 + config 3 子命令）
 ├── integrations/claude-code/   # hooks：session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
 ├── environments/pg17-all/      # 测试容器 compose（PG17 三合一 age+pg_search+vector）

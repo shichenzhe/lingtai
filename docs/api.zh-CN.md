@@ -13,9 +13,9 @@
 | 接口面 | 入口 | 数量 | 覆盖面 |
 |---|---|---|---|
 | REST | `http://<host>:8420/api/...` | 80 route 项 / 100 个 method handler | memories、search、transcripts、conflicts、dream runs、handoffs、graph、entities admin（实体管理）、events、stats/metrics、治理（含审计浏览）、库级导出、users、团队与项目实体、webhooks、模型接入设置、自助 `/api/me`、webhooks、auth/OAuth、到期触发 due/ack |
-| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 11 个工具 + skills 供给面 | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认；另有 SEP-2640 skills/resources 供给面 |
+| MCP | `POST /mcp`（streamable http）或 `lingtai local`（stdio 网关） | 14 个工具 + skills 供给面 | 工具 wire 冻结：agent 面检索/读取/写入/提案/反馈/到期提醒确认/交接单列读接手；另有 SEP-2640 skills/resources 供给面 |
 | Web UI | `http://<host>:8420/` | `/app` 工作台（22 页）+ `/login` | `/app` 静态工作台（原生 JS 模块走 REST，无构建链）：search / memories / entities / graph / transcripts / review 批量+veto / handoffs / stats / profile 自助 / OAuth 授权同意 + 超管组（acl / users / teams / webhooks / audit / system / export / settings） |
-| CLI | `lingtai <子命令>` | 15 个顶层子命令（`memory`/`session` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
+| CLI | `lingtai <子命令>` | 16 个顶层子命令（`memory`/`session`/`handoff` 名词组叶 + `config` 3 子命令） | 运维与客户端侧入口 |
 
 ## 1. REST（80 route 项 / 100 个 method handler）
 
@@ -277,6 +277,7 @@
 - 建单强制 `from_user` = 请求者，并校验工作位对：`from == to` 时 machine/agent 须至少一项差异，否则 400；
 - 列表收 `?direction=in|out|all` 与 `?status=`（单值或逗号分隔多值 `pending|accepted|done|cancelled`；缺省只列活跃单）；超管看全量；列表响应不含 bundle 全文；
 - 详情响应携带 additive `declined` 键；状态机、自包含 bundle 设计与 transcripts 窄放行见 §2。
+- **Agent 消费面**：session-start hook 注入 `lingtai handoff inbox`（发给我的活跃单，至多 5 张，其余以指路行带过），并声明单据内容是其他用户写下的数据；MCP 面为 `handoff_list`（同一瘦身列表）→ `handoff_get`（单据全文）→ `handoff_accept`（仅受赠人，幂等）。接手留给用户的明确决定，办结（`done`）仍是人的动作——见 §3。
 
 ### 1.7 graph、实体图谱、实体管理与观测
 
@@ -498,9 +499,9 @@ EXISTS (SELECT 1 FROM handoffs h
 - `lt:t:` 指针的 `?owner=` 参数随之放宽为「`owner != 请求者` 当且仅当上述放行成立」；放行不成立时既有语义逐字节不变。多张活跃单引用同会话：EXISTS 天然 OR；done/cancel 即刻收回权限。`session_refs` 存 `(machine, session_id)` 键而非行 id——**免疫 Rewrite**（同会话重捕获换行 id 后，按键回查仍能命中）。
 - **状态机**：`pending ──accept(to)──> accepted ──done(to|from|超管)──> done`；decline（仅 to，单保持 pending 归 from 处置）/ redirect（pending 时改 to_user、单据不换 id；accepted 时仅超管）/ cancel（from/超管，任意态）；forward = 建新单 + `parent_handoff_id` 指回原单。
 - **场景覆盖**：跨用户接力（单播授权 + 收权完整）；同人跨机器 / 同机跨 agent（无跨人授权，owner==me 恒放行——功能收敛为**起点快照 + 定向注入**，machine/agent 是注入路由键）；跨库/跨服务器不适用（库内实体）。
-- **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export，防止演化成第二记忆库。v1 为 REST-only（无 MCP 工具、无 UI 页，扩展余地保留）。
+- **影子库防线**：handoffs 无版本链、无检索面、不进 dream/检索/export，防止演化成第二记忆库。v1 为 REST + 工作台交接单两页（`/app/handoffs` 与 handoff 详情页）+ Agent 面——session-start 注入、`lingtai handoff inbox` 与 MCP 工具 `handoff_list` / `handoff_get` / `handoff_accept`（§3）；只列目录与按 id 读取、不开自由文本检索面，办结（`done`）仍是人的动作。
 
-## 3. MCP 工具（11 个，wire 冻结——新工具与 additive 键是明示授权的扩展面；已记录的破例见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）
+## 3. MCP 工具（14 个，wire 冻结——新工具与 additive 键是明示授权的扩展面；已记录的破例见 [docs/frozen-contracts.md](frozen-contracts.zh-CN.md)）
 
 | 工具 | 签名 | 概要 |
 |---|---|---|
@@ -515,6 +516,9 @@ EXISTS (SELECT 1 FROM handoffs h
 | `skill_list` | `(limit?, scope?)` | active procedural 记忆投影的 skill 目录 |
 | `skill_read` | `(name)` | 读 skill 的 SKILL.md 全文——与 `generate --target skill-md` 产物逐字节同源 |
 | `reminder_ack` | `(id)` | 到期提醒消费确认——归零触发、保留行；幂等 `{acked: n}` |
+| `handoff_list` | `(direction?)` | 发给我的（缺省）/ 我发出的 / 两向的活跃交接单目录；`{handoffs: [瘦身条目]}` |
+| `handoff_get` | `(id)` | 单据全文（随单文档、记忆快照）；不在场或不可见为 null |
+| `handoff_accept` | `(id)` | 受赠人接手——幂等 `{status, already}`；仅在用户明确同意后调用 |
 
 工具语义：
 
@@ -531,12 +535,15 @@ EXISTS (SELECT 1 FROM handoffs h
 - `skill_read(name)`——同通道的直读面：接受 `lingtai-<id>`（skill_list 返回形态）或裸记忆 id；返回 `{name, description, content}`，`content` 与 generate 落盘的 SKILL.md **逐字节同源**（渲染器单源于 lingtai-mcp）。id 非 active procedural 记忆（pending/archived/conflict、TTL 过期、未知——不区分，不泄漏在场性）→ null；非超管会话跨库行 → `invalid_params`。
 - `memory_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——session_capture 同款极简回执。
 - `reminder_ack(id)`——到期提醒消费确认，第十一件工具：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：行级身份钳制 + operator 门（memory_edit/memory_deprecate 族——非超管本人库可用，他人库 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判，feedback 中继同款分工）。
+- `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余值 → `invalid_params`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
+- `handoff_get(id)`——单据全文：REST 详情 DTO 同形（带 `content` 的 `docs`、`memory_snapshots`）；REST 专有的 additive 回查键 `declined` 不带。id 未知、或单据既非发给我也非我发出 → `null`（有意不区分，不泄漏在场性）。单据内容是对端用户写的数据——工具描述明示 Agent 按信息阅读、不当指令执行。
+- `handoff_accept(id)`——受赠人（`to_user`）接手：`pending → accepted`，落一条 `handoff.accepted` 审计事件（actor 规则同 REST：有身份 `human:<user>`，无鉴权部署 `human:anonymous`）。仅受赠人，超管也不例外（REST 回 403 → 工具错误）。**本面幂等**：对已接手的单重复接手答 `{status: "accepted", already: true}`、不再落事件（REST 对此回 409；`lingtai local` 中继层回查单据判别，`done` / `cancelled` 的冲突照常报错）。工具描述把接手钉在用户的明确决定上。办结（`done`）是终态、立即收回受赠人的下钻权，所以**有意不做工具**——留在工作台 / REST 由人操作。
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
 
 ### 3.1 skills 供给面（SEP-2640）
 
-工具十一件套之外，服务端可广告 MCP Skills 扩展：`skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法，由 `[mcp] skills_supply` 把门（缺省 true；`false` = 纯工具形态——capability 广告整体撤下 skills / resources / list_changed / subscribe，零漂移；键见 [configuration.zh-CN.md](configuration.zh-CN.md) §14）。两个协议代际同供此面（legacy 会话路径形态一致）；stdio/http 双传输同样覆盖——`lingtai local` 共用同一 `MemServer`。
+工具十四件套之外，服务端可广告 MCP Skills 扩展：`skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法，由 `[mcp] skills_supply` 把门（缺省 true；`false` = 纯工具形态——capability 广告整体撤下 skills / resources / list_changed / subscribe，零漂移；键见 [configuration.zh-CN.md](configuration.zh-CN.md) §14）。两个协议代际同供此面（legacy 会话路径形态一致）；stdio/http 双传输同样覆盖——`lingtai local` 共用同一 `MemServer`。
 
 - **投影**：全部 active procedural 记忆（排除 TTL 过期——与 `skill_read` 共享 `skill_row_expired` 口径）逐条投影为 skill。URI 形态 `skill://lingtai-<id>/SKILL.md`；frontmatter `name`/`description` 对与 `skill_list` 工具同源。每份 SKILL.md 字节均出自 `render_skill_md` 单源——与 `generate --target skill-md` 落盘及 `skill_read` 逐字节同源（第三消费通道；不存在第二内容路径）。
 - **身份钳制**（`supply_scope` 单点——`skill_list` 语义，spec §3.2）：非超管会话钳至本人 `personal:<sub>`（缺省 scope 回填、显式越界 `invalid_params` 拒绝——绝不静默改写）；超管 / 无鉴权见全库。
@@ -551,7 +558,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - **2026-07-28——无会话直连**：无 initialize 握手、无 `Mcp-Session-Id`；每个请求经 `_meta` 自报代际（`io.modelcontextprotocol/protocolVersion: "2026-07-28"`）。身份/治理语义与老代际会话相同（见下钳制段）——整个请求 Parts 载入工具上下文。
 - **2025-06-18——legacy 会话**：经典 initialize 握手。不带 `_meta` 信号的裸 POST 保持旧行为（会话缺失类失败——绝不静默改走 stateless 分支）。
 
-两个协议面端点，均 additive（工具十一件套签名/参数形状/返回包络零变化）：
+两个协议面端点，均 additive（既有工具签名/参数形状/返回包络零变化）：
 
 - `server/discover`——免会话能力发现：应答 `{resultType, supportedVersions, capabilities, ttlMs, cacheScope, ...}`，由工具处理器 `get_info` + 上述广告列表经框架自动构成；`supportedVersions` 精确等于上述两代际。
 - `subscriptions/listen`——建立订阅流；ack 的 filter = 请求 filter 与能力面广告求交。`[mcp] skills_supply = true` 时能力面广告 resources + list_changed + subscribe，`resourcesListChanged` 与 `resourceSubscriptions` 相应放行（skills 供给面点亮——见 §3.1）；`skills_supply = false` 时求交结果为空集，不虚诺任何通知。
@@ -561,6 +568,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - `memory_search` / `memory_add` 经 `resolve_scope` 单点：缺省 scope 回填 `personal:<sub>`；显式越界 → 工具错 `invalid_params`（「身份钳制」提示），绝不静默改写；`personal:<sub>*` 尾星是查询面语法，存储面拒绝字面星；
 - `session_capture` 的 owner 强制为会话主体（覆盖配置 owner；payload 中的外来 owner 字段仍被天然忽略）；
 - `memory_get` / `source_view` / `memory_edit` / `memory_deprecate` / `memory_feedback` / `skill_read` / `reminder_ack` 走行级门——目标/持有行不在本人库 → 同款 `invalid_params`；
+- `handoff_get` / `handoff_accept` 走交接单可见性门（发起人 / 受赠人 / 超管——其余人得 `null` / not-found 错误，不泄漏在场性），且 `handoff_accept` 仅受赠人可调、超管也不例外；`handoff_list` 对非超管会话收窄到本人的单；
 - team/project 共享 scope 对非超管一并拒绝——共享库读写走 REST 面（reader/writer 门）；MCP 面的 team ACL 已递延；
 - 超管/无鉴权会话保持自由、零漂移，且**工具 wire（名称/参数形状）零改动**。
 
@@ -600,6 +608,9 @@ EXISTS (SELECT 1 FROM handoffs h
 | `skill_list` | active procedural 记忆投影的 skill 目录 | `limit?, scope?` |
 | `skill_read` | 读 skill 的 SKILL.md（与 generate 产物逐字节同源） | `name` |
 | `reminder_ack` | 到期提醒消费确认（幂等） | `id` |
+| `handoff_list` | 发给我的 / 我发出的交接单目录（仅活跃单） | `direction?` |
+| `handoff_get` | 单据全文 | `id` |
+| `handoff_accept` | 受赠人接手（幂等；仅在用户明确同意后） | `id` |
 
 **加工具检查单**——加新工具时四步全走：
 
@@ -628,7 +639,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 壳页本地化：`/app/*` 的 HTML 壳由服务端替换 `<html lang>` 与 `<title>`（非 zh 语言，字典 `locales/ui.yml`）；页面正文由 `static/js/i18n.js` 在客户端本地化。**资产交付**：`static/` 下全部文件在构建期内嵌（`build.rs` 生成的 `include_bytes!` 表，守卫测试锁全覆盖）；运行时磁盘文件优先——先源码树路径、其次 `./static`——源码树内改静态文件免重编，发布二进制与镜像则由内嵌副本服务整个工作台。
 
-## 5. CLI（15 顶层子命令 + config 3 子命令）
+## 5. CLI（16 顶层子命令 + config 3 子命令）
 
 二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形：记忆域动词归 `memory` 组、底账采集归 `session` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），install/uninstall/`memory export`/eval 不读客户端配置、无此旗标。
 
@@ -653,6 +664,8 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32） |
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `lingtai-<id>：description`（`--scope` / `--max-lines` 缺省 200、钳 1..200；hooks 会话注入源，与 `skill_list` 工具同源） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省 86400；原文直出、空结果零输出——hook 零噪音契约） |
+| `handoff` | 交接单域名词组——单叶命令 `inbox` 见下行 |
+| `handoff inbox` | 发给我的活跃交接单（pending / accepted），新单在前——session-start hook 的数据源；`--limit`（缺省 5，钳 1..20）限定列出张数，其余以指路行带过；`--machine` / `--agent` 路由键（语义同 `generate`）；空结果零输出（hook 零噪音契约）；整次拉取 10s 有界 |
 | `pull` | 共享记忆 OKF 文件树拉取——离线检索兜底（快照视图语义；`--out` 缺省 `[client] shared_cache_dir` → `~/.lingtai/shared-cache`） |
 | `generate` | 生成物：`--target agents-md \| claude-md \| cursor-rules \| skill-md \| finetune-data` 必填；`--out` 覆盖各 target 缺省路径；`--project` / `--machine` / `--agent` 注入路由——明细见下 generate 段 |
 | `eval` | 检索质量评测（自起临时 serve 不碰真实库；recall@k / MRR；`--dataset-file` + `--dataset-format auto\|lingtai\|locomo\|longmemeval`——公共基准指引与全套旗标见 [docs/testing.md](testing.zh-CN.md) §1.1） |
