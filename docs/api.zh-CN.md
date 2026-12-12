@@ -45,7 +45,7 @@
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照 |
 | `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 门禁编辑提案——批准前目标不动 |
 | `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 门禁弃用提案 |
-| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner |
+| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽——session-end hook 上送原始 JSONL 整文件；其余 JSON 端点沿框架缺省 2 MiB） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省 24h 窗），hooks 会话启动注入的数据面 |
 | `/api/scope-facets` | GET | 已认证（可见性同列表面） | 去重 scope 清单 `{scopes, meta}`——`meta` 给每个 scope 带显示名（用户姓名 / 团队 / 项目名称），Web UI 各处据此显示友好的范围标签（零手输） |
