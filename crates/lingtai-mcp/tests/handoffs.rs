@@ -88,7 +88,7 @@ async fn direct_handoff_list_get_accept_roundtrip() {
     let other = seed_note(&lt, "bob").await;
     let client = start(Arc::clone(&lt)).await;
 
-    // 注册面与注解：三件在列；list/get 只读，accept 非只读、非破坏、幂等
+    // 注册面与注解：三件在列；list/get 只读，accept 非只读、destructive（改写既有单据状态且 Agent 面无反向转移）、幂等
     let tools = client.list_tools(Default::default()).await.unwrap();
     let tool = |n: &str| tools.tools.iter().find(|t| t.name == n).unwrap().clone();
     let mut handoff_tools: Vec<String> = tools
@@ -106,8 +106,11 @@ async fn direct_handoff_list_get_accept_roundtrip() {
     assert_eq!(ann("handoff_list").read_only_hint, Some(true));
     assert_eq!(ann("handoff_get").read_only_hint, Some(true));
     assert_eq!(ann("handoff_accept").read_only_hint, Some(false));
-    assert_eq!(ann("handoff_accept").destructive_hint, Some(false));
+    assert_eq!(ann("handoff_accept").destructive_hint, Some(true));
     assert_eq!(ann("handoff_accept").idempotent_hint, Some(true));
+    for n in ["handoff_list", "handoff_get", "handoff_accept"] {
+        assert_eq!(ann(n).open_world_hint, Some(false), "{n} 封闭世界");
+    }
 
     let listed = call(&client, "handoff_list", serde_json::json!({}))
         .await
