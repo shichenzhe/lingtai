@@ -535,6 +535,33 @@ module.exports = async (ctx) => {
       /Authentication is off/.test(en) && !/鉴权|登录/.test(en),
       en.slice(0, 80),
     );
+    // 同事姓名表消费页（会话 / 交接单的列表与详情）：/api/me/peers 属自助
+    // 面，本形态恒 401——页面不得经 api() 去取（401 分流会把页面踢去登录
+    // 提示页），须照常停在原页。详情页用不存在的行：数据面 404 是预期
+    check(
+      "鉴权关闭：/api/me/peers 仍 401（契约不变）",
+      (await fetch(base + "/api/me/peers")).status === 401,
+    );
+    for (const [p, data] of [
+      ["/app/transcripts", null],
+      ["/app/transcripts/detail?id=01NOPE", "/api/transcripts/01NOPE"],
+      ["/app/handoffs", null],
+      ["/app/handoffs/detail?id=01NOPE", "/api/handoffs/01NOPE"],
+    ]) {
+      if (data) allow4xx.add(data);
+      await page.goto(base + p);
+      await page
+        .waitForFunction(
+          () => {
+            const b = document.getElementById("page-body");
+            return b && b.children.length > 0 && !b.querySelector(".lt-spinmask");
+          },
+          null,
+          { timeout: 15000 },
+        )
+        .catch(() => {});
+      check(`鉴权关闭：${p} 停在原页`, page.url() === base + p, page.url());
+    }
     await page.context().close();
     allow4xx.delete("/api/me/profile");
   }

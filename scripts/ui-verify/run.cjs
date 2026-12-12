@@ -178,16 +178,19 @@ class Serve {
 /**
  * 发布形态替身用的沙箱配置：屏蔽源码树 static/ 的读访问。返回配置路径；
  * 并先验证屏蔽确实生效——没生效的话「发布形态」会静默退化成源码树形态。
+ * 规则里写真实路径：沙箱按真实路径匹配，仓库若在软链之下（如 /tmp 下的
+ * worktree），逻辑路径写进规则屏蔽不到。
  */
 function makeSandbox(work, staticDir) {
+  const real = fs.realpathSync(staticDir);
   const sb = path.join(work, "no-static.sb");
   fs.writeFileSync(
     sb,
-    `(version 1)(allow default)(deny file-read* (subpath "${staticDir}"))\n`,
+    `(version 1)(allow default)(deny file-read* (subpath "${real}"))\n`,
   );
   const probe = spawnSync(
     SANDBOX_EXEC,
-    ["-f", sb, "/bin/cat", path.join(staticDir, "js", "api.js")],
+    ["-f", sb, "/bin/cat", path.join(real, "js", "api.js")],
     { encoding: "utf8" },
   );
   const effective = probe.status !== 0 && /Operation not permitted/.test(probe.stderr || "");
