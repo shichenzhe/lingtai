@@ -1,7 +1,7 @@
 // 搜索首页（AntD 风格静态前端）：hybrid 检索（向量召回 + RRF 融合 + 条件 rerank）
 // 数据面：GET /api/search?q=&type=&scope=&limit=20&offset=（响应包络 {hits, graph_hits?}）
 // R7-E：命中词前端高亮 + type/scope 过滤组合 + offset 翻页；R7-D：URL-as-state
-import { $, api, esc, init, message, loadScopeNames, scopeDatalistHtml, scopeHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, loadScopeNames, scopeDatalistHtml, scopeHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const PAGE = 20;
@@ -21,7 +21,6 @@ const TYPE_TAG = {
   feedback: `<span class="lt-tag gold">${t("search.type.feedback")}</span>`,
   user: `<span class="lt-tag default">${t("search.type.profile")}</span>`,
 };
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 // R7-D URL-as-state：载入时 URLSearchParams 初始化 state，变更时
 // replaceState 同步（页内筛选动作不产生历史条目——后退回到来源页，

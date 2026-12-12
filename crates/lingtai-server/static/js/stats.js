@@ -4,7 +4,7 @@
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
 // M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」五段
 // （auto_review/feedback/auth/prospective/llm_usage——additive 逐节隐去）。
-import { $, api, esc, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, scopeLabel } from "./common.js";
+import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, scopeLabel } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { loading: false, data: null, runs: null };
@@ -23,7 +23,6 @@ const STATUS_TAG = {
 };
 const PASS_NAME = { encode: t("stat.pass.encode"), audit: t("stat.pass.audit"),
   upgrade: t("stat.pass.upgrade"), merge: t("stat.pass.merge"), decay: t("stat.pass.decay") };
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 // M113/R7-J 三组时序柱图（纯 SVG 零依赖）：30 天日粒度柱、hover
 // title = 精确值；fill 走 CSS 变量（dark/light 两主题自适应——
