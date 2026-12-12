@@ -3,7 +3,7 @@
 // 裁决操作（留左/留右/误报驳回）是队列快操作，保留行内。
 // 数据面：GET /api/memories?status=…；GET /api/conflicts + POST .../resolve；
 //        POST /api/memories/{id}/status（批准/归档快操作）
-import { $, api, esc, init, message, confirmAction, busy, loadScopeNames, scopeHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 // 三段分页（批 15b A4b）：每页条数 + limit+1 探测下一页存在性
@@ -41,7 +41,6 @@ const STATUS_NAME = {
   active: t("mem.status.active"), pending: t("mem.status.pending"),
   conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
 };
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 async function reload() {
   state.loading = true;

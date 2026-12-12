@@ -443,7 +443,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 
 **Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13); `search.mmr_lambda` / `search.session_weight` (§13). The `[auth]` cases fail fast — a TOML parse error or a startup error, never silent acceptance. The four `search.*` keys fail the same way: a leftover line fails the TOML parse and the error names the key. Client side (§15): `client.memory_dir` / `client.watch_scope`, removed together with `lingtai watch` — a leftover line fails the TOML parse with the key named, and `config set` no longer accepts them.
 
-**Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section accepts a key silently while the default stays in effect (known exception, pending a code fix: an unrecognized key inside a `[dream.decay_type_days.<type>]` sub-table is silently ignored). The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
+**Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section or sub-table accepts a key silently while the default stays in effect (the `[dream.decay_type_days.<type>]` sub-tables reject unknown keys too). The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
 
 ---
 

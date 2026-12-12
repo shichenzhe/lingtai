@@ -318,7 +318,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
   - 查询走 Rust 预分词 token 数组 + `|||`（OR）规避空格 token 陷阱，TopK 下推 + Rust 侧 (score, id) tiebreak；
   - tantivy 保留于 **sqlite 全链路**（行为零变化）与 **PG tantivy 逃生舱**（`bm25_backend="tantivy"`，无法 preload 的托管 PG）；"BM25 恒 tantivy"于 PG 形态退役（SQLite 形态保留）；
   - 查询侧 tantivy 的**空格分块**语义照旧（规避 QueryParser 短语语义——整句自然语言会零命中）。
-- **axum + 静态工作台**：Web UI 是走 REST 的原生 JS 模块，无前端构建链（唯一 vendored 库 cytoscape）；Rust 不渲染工作台页面——动态文本在客户端逐处转义，权限门在 REST 面。
+- **axum + 静态工作台**：Web UI 是走 REST 的原生 JS 模块，无前端构建链（唯一 vendored 库 cytoscape）；Rust 不渲染工作台页面——动态文本在客户端逐处转义，权限门在 REST 面。绝对时间统一经共享的 `fmtAt` 按浏览器时区显示（服务端时间戳恒 UTC；无时区标记的裸串按 UTC 读）。
 - **图引擎适配层**：`GraphBackend` trait 三实现——
   - 缺省 Relational（递归 CTE，双后端零依赖）；
   - Apache AGE（PG 同库同事务强一致镜像）；
@@ -340,7 +340,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 - 两缺省都等于既有现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 1011 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（32 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（72 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 1021 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（32 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（72 键）。三张字典均有键集守卫锁 zh/en 对齐。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-types::i18n`——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）

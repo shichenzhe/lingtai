@@ -2,7 +2,7 @@
 // 数据面：GET /api/memories/{id}；GET /api/memories/{id}/versions；
 //        PATCH /api/memories/{id}（type/title/body/tags/confidence/expires_at）；
 //        POST /api/memories/{id}/status；POST /api/memories/{id}/rollback/{version_no}
-import { $, api, esc, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, relAt, loadScopeNames, scopeHtml, actorTitle } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -34,7 +34,6 @@ const STATUS_NAME = {
   active: t("mem.status.active"), pending: t("mem.status.pending"),
   conflict: t("mem.status.conflict"), archived: t("mem.status.archived"),
 };
-const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
 // ---- 版本 diff（M111/R7-G）：前端手写词级 LCS，零依赖 ----
 // 词元化：连续字母/数字/下划线折叠成词（英文不逐字符），其余（CJK/
@@ -181,7 +180,7 @@ function render() {
       <div class="kv"><span class="k">${t("mem.k.scope")}</span><span class="v">${scopeHtml(m.scope, { code: true })}</span></div>
       <div class="kv"><span class="k">${t("mem.k.conf")}</span><span class="v">${(m.confidence ?? 0).toFixed(2)}</span></div>
       <div class="kv"><span class="k">${t("mem.k.created")}</span><span class="v">${relAt(m.modified_at)}</span></div>
-      ${m.expires_at ? `<div class="kv"><span class="k">${t("mem.k.expires")}</span><span class="v">${esc(fmtAt(m.expires_at))}</span></div>` : ""}
+      ${m.expires_at ? `<div class="kv"><span class="k">${t("mem.k.expires")}</span><span class="v">${esc(fmtAt(m.expires_at, "—"))}</span></div>` : ""}
       ${(m.tags ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.tags")}</span><span class="v">${(m.tags ?? []).map((tg) => `<span class="lt-tag default no-dot">${esc(tg)}</span>`).join(" ")}</span></div>` : ""}
       ${(m.sources ?? []).length ? `<div class="kv"><span class="k">${t("mem.k.sources")}</span><span class="v">${(m.sources ?? []).map((s) => sourceLink(s, m.scope)).join(" ")}</span></div>` : ""}
       <div class="kv"><span class="k">${t("mem.k.body")}</span><pre class="lt-pre">${esc(m.body)}</pre></div>
@@ -203,7 +202,7 @@ function render() {
       <tbody>${vers.map((v) => `
         <tr>
           <td><code>v${v.version_no}</code></td>
-          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(v.at))}</td>
+          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(v.at, "—"))}</td>
           <td class="text-body-3" title="${esc(v.actor)}">${esc(actorTitle(v.actor))}</td>
           <td class="text-body-3">${esc(v.reason ?? "—")}</td>
           <td style="text-align:right">

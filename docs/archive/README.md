@@ -17,4 +17,4 @@
 
 ## 生命周期
 
-在飞的 spec 与账本住 [`docs/specs/`](../specs/README.md)（现存两份仍在追加的账本），实施 plan 落 `docs/superpowers/plans/`。批次收口时把 progress.md 的终态裁决段滚进该批次的账本，并把存续事实滚进 docs/ 板块；下一次文档巡检把已收口的批次整体挪进本目录。
+在飞的 spec 与账本住 [`docs/specs/`](../specs/README.md)（现存清单见其 README，不在这里数份数），实施 plan 落 `docs/superpowers/plans/`。批次收口时把 progress.md 的终态裁决段滚进该批次的账本，并把存续事实滚进 docs/ 板块；下一次文档巡检把已收口的批次整体挪进本目录。

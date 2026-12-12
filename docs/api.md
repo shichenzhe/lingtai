@@ -45,7 +45,7 @@ Conventions that hold across the whole `/api` surface:
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | roll the row back to snapshot N |
 | `/api/memories/{id}/edit-proposal` | POST | writer on target scope | gated edit proposal — target untouched until approved |
 | `/api/memories/{id}/deprecate-proposal` | POST | writer on target scope | gated deprecation proposal |
-| `/api/capture` | POST | writer+ | archive a session transcript / event under the requester's owner |
+| `/api/capture` | POST | writer+ | archive a session transcript / event under the requester's owner; body limit 64 MiB (raised on this route only — the session-end hook uploads the raw JSONL file whole; other JSON endpoints keep the framework default of 2 MiB) |
 | `/api/index` | GET | reader | scope index view (MEMORY.md-style outline) |
 | `/api/due` | GET | reader per `scope=` + row-level view | due catalog — fired-not-yet-acked rows (24h window default) for the hooks session-start injection |
 | `/api/scope-facets` | GET | authenticated (same visibility as the list face) | distinct scope facet listing `{scopes, meta}` — `meta` carries a display name per scope (user profile / team / project name), so every Web UI surface shows friendly scope labels (no free-typed scope) |
@@ -267,7 +267,7 @@ Gate order and outcomes:
 **Dream runs** — `GET /api/dream/runs?limit=` (cap on run rows returned, default 20, clamp 1..=100):
 
 - events rows are grouped by payload `run_id` (dream.* descending) into run rows `{run_id, started_at, ended_at, pass_count, passes[]}` (`pass_count` = the number of events in the group — in-pass events such as `conflicts.opened` count, so it is not a number of passes; passes re-sorted `at ASC, id ASC` inside the group, payload passed through); bare array, newest run first;
-- `run_id` semantics: the scheduler generates a lowercase ULID at each round's head — every dream-pass event of that round (including in-pass `conflicts.opened` / `memories.approved`) carries the same additive `run_id` key; events outside a scheduler round (REST/MCP user faces, CLI direct runs, manual adjudication) carry none, and history without a run_id is omitted — no synthetic runs. One exception inside a round: the feedback pass writes its `conflicts.opened` / `dream.feedback` events straight to the store, so they carry no `run_id` and never show up in a run;
+- `run_id` semantics: the scheduler generates a lowercase ULID at each round's head — every dream-pass event of that round (including in-pass `conflicts.opened` / `memories.approved`) carries the same additive `run_id` key; events outside a scheduler round (REST/MCP user faces, CLI direct runs, manual adjudication) carry none, and history without a run_id is omitted — no synthetic runs. The feedback pass's in-pass events (`conflicts.opened` / `dream.feedback`) go through the same service entry, so inside a round they carry that round's `run_id` and count toward its run (a feedback pass run outside a round carries none, like every other out-of-round event);
 - **truncation boundary**: the fetch window = limit × 16 events; a run deeper than the window is tail-truncated inside it (grouping never splits a run — the tail passes are simply absent, a rare deep-run form);
 - `GET /api/dream/runs/{id}` — single-run full detail: run_id exact-filter direct fetch (SQL-side payload-key filtering, not bound by the list window's depth); a defensive cap of 512 events per run (run event counts are single-digit in practice); unknown id / history without run_id → 404.
 

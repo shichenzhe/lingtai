@@ -3,9 +3,12 @@
 # 鉴权：走 CLI（lingtai memory view 等），导出 LINGTAI_TOKEN 即由 CLI 自动注入
 # （env 优先于 ~/.lingtai/config.toml 的 [client] auth_token；缺省不发送）
 command -v lingtai >/dev/null 2>&1 || exit 0
+# 先取索引再出标题：取失败不留空标题（原先先打两行标题再取，CLI 失败时
+# 会话里只剩一段没有内容的提示）；取到时输出与直出逐字相同。
+index_view="$(lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --max-lines 200 2>/dev/null)" || exit 0
 echo "【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。"
 echo "需要详情时调用 MCP 工具 memory_search / memory_get；用户要求记住某条时调用 memory_add。"
-lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --max-lines 200 2>/dev/null || exit 0
+[ -n "$index_view" ] && echo "$index_view"
 # 画像正文预载（spec 2026-12-08-profile-preload，确定性预取——画像恒
 # 相关非投机）：user 型记忆紧凑正文直接进上下文（目录行只是索引，
 # agent 需 memory_get 深读是旧态）；非空才输出零噪音，CLI 失败静默回退。

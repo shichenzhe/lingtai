@@ -5,7 +5,7 @@
 //        GET /api/events/kinds（事件类型目录：多选项与中文名称的单源）。
 // 事件类型是可搜索多选：各分类一组（组首是「全部…事件」通配），中文名称
 // 在前、线值在后；目录外的自定义类型走「其它类型」输入。
-import { $, api, esc, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, showSecret, loadKindCatalog, kindHtml, kindPicker, kindTitle } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], domains: [], loading: false };
@@ -17,7 +17,6 @@ const app = init({
 });
 const { guard } = app;
 
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 // 线值首段 = 分类（域）
 const domainOf = (kind) => String(kind ?? "").split(".")[0];
 

@@ -47,7 +47,7 @@ export function wireMulti(el, { options = [], groups = [], value = [] } = {}) {
   const render = () => {
     const row = (v) => `<label class="lt-multi-opt${st.sel.has(v) ? " on" : ""}">
       <input type="checkbox" value="${esc(v)}"${st.sel.has(v) ? " checked" : ""}>
-      <span class="lb">${esc(label.get(v) ?? v)}</span><span class="code">${esc(v)}</span></label>`;
+      <span class="lb">${esc(label.get(v) ?? v)}</span>${label.get(v) === v ? "" : `<span class="code">${esc(v)}</span>`}</label>`;
     let html = grouped.map(([g, vals]) => {
       const vs = vals.filter(hit);
       return vs.length ? `<div class="lt-multi-group">${esc(g)}</div>${vs.map(row).join("")}` : "";

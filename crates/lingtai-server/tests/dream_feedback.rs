@@ -116,6 +116,69 @@ async fn feedback_pass_quarantines_on_threshold() {
     assert!(cursor.is_some() && !cursor.unwrap().is_empty());
 }
 
+/// 调度器轮内（run 上下文在位）：本 pass 的事件与同轮其它 pass 同口径
+/// 自动附 `run_id`（`/api/dream/runs` 按 run_id 聚合，漏附的行被省略）；
+/// 轮外直跑（上下文已清）不带。
+#[tokio::test]
+async fn feedback_pass_events_carry_run_id_within_round() {
+    const RUN: &str = "01jqround000000000000000000";
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open_with_dims(dir.path(), 2).unwrap());
+
+    let in_round = active_mem(
+        &lt,
+        "轮内隔离的事件须归入本轮 run 的记忆正文样本",
+        MemoryStatus::Active,
+    )
+    .await;
+    rejected(&lt, &in_round, "human:alice").await;
+    rejected(&lt, &in_round, "human:bob").await;
+    lt.set_dream_run_context(RUN);
+    let report = feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    lt.clear_dream_run_context();
+    assert_eq!(report.quarantined, 1);
+
+    let opened = lt
+        .store
+        .list_events_by_kind("conflicts.opened", 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        opened[0].payload["run_id"], RUN,
+        "conflicts.opened 须带本轮 run_id"
+    );
+    let rpt = lt
+        .store
+        .list_events_by_kind(lingtai_dream::EVENT_DREAM_FEEDBACK, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        rpt[0].payload["run_id"], RUN,
+        "dream.feedback 须带本轮 run_id"
+    );
+
+    // 对照：上下文已清（调度器轮外直跑）落的事件不带 run_id
+    let outside = active_mem(
+        &lt,
+        "轮外直跑隔离的事件不归属任何 run 的记忆正文样本",
+        MemoryStatus::Active,
+    )
+    .await;
+    rejected(&lt, &outside, "human:alice").await;
+    rejected(&lt, &outside, "human:bob").await;
+    feedback_pass(Arc::clone(&lt), &cfg(2, 2, 7)).await.unwrap();
+    let opened = lt
+        .store
+        .list_events_by_kind("conflicts.opened", 10)
+        .await
+        .unwrap();
+    let mine = opened
+        .iter()
+        .find(|e| e.payload["left"] == outside)
+        .expect("轮外隔离行在场");
+    assert!(mine.payload.get("run_id").is_none(), "轮外事件不带 run_id");
+}
+
 /// 整级关臂：floor=0 → 无隔离无事件无游标（缺省零漂移）。
 #[tokio::test]
 async fn feedback_pass_disabled_zero_floor_zero_drift() {

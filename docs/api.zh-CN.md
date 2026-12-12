@@ -45,7 +45,7 @@
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照 |
 | `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 门禁编辑提案——批准前目标不动 |
 | `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 门禁弃用提案 |
-| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner |
+| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽——session-end hook 上送原始 JSONL 整文件；其余 JSON 端点沿框架缺省 2 MiB） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省 24h 窗），hooks 会话启动注入的数据面 |
 | `/api/scope-facets` | GET | 已认证（可见性同列表面） | 去重 scope 清单 `{scopes, meta}`——`meta` 给每个 scope 带显示名（用户姓名 / 团队 / 项目名称），Web UI 各处据此显示友好的范围标签（零手输） |
@@ -267,7 +267,7 @@
 **dream runs**——`GET /api/dream/runs?limit=`（返回 run 行数上限，缺省 20，钳制 1..=100）：
 
 - events 行按 payload `run_id` 聚合（dream.* 倒序）为 run 行 `{run_id, started_at, ended_at, pass_count, passes[]}`（`pass_count` = 组内事件条数——`conflicts.opened` 等 pass 内事件计入，所以不是 pass 的个数；组内 passes 重排为 `at ASC, id ASC`，payload 全透出）；裸数组，最新 run 在前；
-- `run_id` 语义：scheduler 每轮开始时生成一个小写 ULID，整轮 dream pass 事件（含 pass 内 `conflicts.opened` / `memories.approved`）自动附同一 additive `run_id` 键。调度器轮外的事件（REST/MCP 用户面、CLI 直跑、人工裁决）不带 run_id；无 run_id 的历史事件被省略，不构造伪 run。轮内有一处例外：feedback pass 的 `conflicts.opened` / `dream.feedback` 事件直写存储层，不带 `run_id`，不会出现在任何 run 里；
+- `run_id` 语义：scheduler 每轮开始时生成一个小写 ULID，整轮 dream pass 事件（含 pass 内 `conflicts.opened` / `memories.approved`）自动附同一 additive `run_id` 键。调度器轮外的事件（REST/MCP 用户面、CLI 直跑、人工裁决）不带 run_id；无 run_id 的历史事件被省略，不构造伪 run。feedback pass 的 pass 内事件（`conflicts.opened` / `dream.feedback`）同样经服务层落库，轮内带本轮 `run_id`、计入该 run（轮外直跑时不带，与其余轮外事件同口径）；
 - **截尾边界**：取回窗口 = limit × 16 条事件；深于窗口的 run 在窗口内截尾（按 run_id 聚合不分裂，只是尾段 pass 缺席，属低频深 run 形态）；
 - `GET /api/dream/runs/{id}`——单 run 全明细：run_id 精确过滤直取（SQL 侧 payload 键过滤，不受列表窗口深度限制）；单 run 取回上限 512 条事件（防御性上限，实践中单 run 事件数为个位数量级）；未知 id / 无 run_id 历史 → 404。
 

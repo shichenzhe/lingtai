@@ -1742,6 +1742,148 @@ fn settings_page_is_wired_as_admin_page() {
     );
 }
 
+/// 团队·项目页的结构性收口：面板容器只有一个（多出的那个会变成一张永远
+/// 在转的骨架卡）、时间列走相对时间、成员清单按请求序号丢弃过期响应、
+/// 窄屏单列用 minmax(0, 1fr)、项目表定宽并钉住操作列。结构一旦回退，对应
+/// 缺陷就会回来；行为断言在浏览器级套件控制台套件的团队页回归段。
+#[test]
+fn teams_page_structural_markers() {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
+    let teams = read("static/js/teams.js");
+    assert_eq!(
+        teams.matches(r#"id="panel""#).count(),
+        1,
+        "teams.js 只应有一个面板容器"
+    );
+    assert!(
+        teams.contains("const seq = ++membersSeq;")
+            && teams.contains("if (seq !== membersSeq) return false;"),
+        "teams.js 成员清单应按请求序号丢弃过期响应"
+    );
+    for marker in [
+        "relAt(m.created_at)",
+        "relAt(p.modified_at)",
+        r#"RETRY("retry")"#,
+        r#"RETRY("retry-members")"#,
+        r#"data-act="toggle-note""#,
+        "writeHash",
+        "readHash",
+        r#"hidden>${t("team.filter.clear")}"#,
+    ] {
+        assert!(teams.contains(marker), "teams.js 缺标记 {marker:?}");
+    }
+    assert!(
+        !teams.contains("slice(0, 19)") && !teams.contains(r#"placeholder: "alice, bob""#),
+        "teams.js 不再直接截 ISO 串当本地时间、不留硬编码占位符"
+    );
+    let css = read("static/css/app.css");
+    for marker in [
+        "@media (max-width: 900px) { .team-grid { grid-template-columns: minmax(0, 1fr); } }",
+        ".lt-table.team-projects { table-layout: fixed; min-width: 680px; }",
+        ".team-projects th:last-child, .team-projects td:last-child",
+        ".team-info .team-note.clamped",
+        ".team-grid [hidden] { display: none; }",
+    ] {
+        assert!(css.contains(marker), "app.css 缺样式 {marker:?}");
+    }
+    let pick = read("static/js/pick.js");
+    assert!(
+        pick.contains(r#"label.get(v) === v ? "" : `<span class="code">"#),
+        "pick.js 标签与值相同时不重复显示"
+    );
+    let i18n = read("static/js/i18n.js");
+    for key in [
+        "team.first.title",
+        "team.first.text",
+        "team.unassigned.summary",
+        "team.unassigned.empty",
+        "team.load.forbidden",
+        "team.load.failed",
+        "team.members.loadfail",
+        "team.members.type.ph",
+        "team.filter.clear",
+        "team.note.expand",
+        "team.note.collapse",
+        "team.edit.ceiling",
+        "team.project.ceiling",
+        "common.retry",
+    ] {
+        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+}
+
+/// 工作台的绝对时间按浏览器时区显示：服务端时间戳恒 UTC（RFC3339），界面上一律
+/// 经 common.js 的 fmtAt 换算。「截 ISO 串」显示的是 UTC 墙钟（比本地慢一个时差），
+/// 任何模块都不得自带这种格式化——relAt 的悬停标题与 relTime 的远期日期同理。
+#[test]
+fn workbench_times_render_in_browser_timezone() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    assert!(
+        common.contains("export function fmtAt("),
+        "common.js 须导出按浏览器时区换算的 fmtAt"
+    );
+    assert!(
+        common.contains(r#"title="${esc(fmtAt(s))}""#),
+        "relAt 的悬停绝对时间须经 fmtAt 换算"
+    );
+    assert!(
+        !common.contains("raw.slice(0, 10)"),
+        "relTime 的远期日期须按浏览器时区取，不得截原始串"
+    );
+    // 渲染绝对时间的页面模块（消费面普查——新增消费点须登记在此）
+    let expected = [
+        "entities.js",
+        "handoff-detail.js",
+        "handoffs.js",
+        "memory-detail.js",
+        "profile.js",
+        "review.js",
+        "search.js",
+        "stats.js",
+        "transcript-detail.js",
+        "user-detail.js",
+        "users.js",
+        "webhooks.js",
+    ];
+    let mut offenders = Vec::new();
+    let mut consumers = Vec::new();
+    for entry in std::fs::read_dir("static/js")
+        .expect("static/js readable")
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("js") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(&path).expect("js readable");
+        if src.contains("slice(0, 19)") || src.contains("replace(\"T\", \" \")") {
+            offenders.push(name.clone());
+        }
+        if name == "common.js" || !src.contains("fmtAt(") {
+            continue;
+        }
+        consumers.push(name.clone());
+        let imported = src.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("import {") && l.ends_with("from \"./common.js\";") && l.contains("fmtAt")
+        });
+        assert!(
+            imported && !src.contains("const fmtAt"),
+            "{name} 的 fmtAt 须取自 common.js，不得自带"
+        );
+    }
+    consumers.sort();
+    assert_eq!(
+        consumers, expected,
+        "渲染绝对时间的模块清单变了——更新普查，并确认新模块同样走共享 fmtAt"
+    );
+    assert!(
+        offenders.is_empty(),
+        "这些模块仍在截 ISO 串当时间显示：{offenders:?}"
+    );
+}
+
 /// 中英混排清账：zh 字典值去掉 `{占位符}` 后不得含拉丁字母——界面按语言
 /// 只显示一种；没有通用译名的专有名词、配置键、命令与请求头字面量按键
 /// 登记例外（每条附理由，死例外即红）。en 字典值不得含汉字。

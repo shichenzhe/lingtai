@@ -1,6 +1,6 @@
 // 交接单详情页（独立路由 /app/handoffs/detail?id=）：note 四键 + 附件 + 状态流转
 // 数据面：GET /api/handoffs/{id}；POST .../accept|done|cancel|redirect|decline
-import { $, api, esc, init, message, confirmAction, busy, modalForm, userHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, modalForm, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -19,7 +19,6 @@ const STATUS_TAG = {
   done: `<span class="lt-tag green">${t("hdo.status.done")}</span>`,
   cancelled: `<span class="lt-tag default">${t("hdo.status.cancelled")}</span>`,
 };
-const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
 async function reload() {
   if (!id) return;
@@ -71,7 +70,7 @@ function render() {
         d.parent_handoff_id ? ` · ${t("hdo.k.parent")} <code>${esc(d.parent_handoff_id.slice(0, 16))}</code>` : ""}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.from")}</span><span class="v">${who(d.from_user, d.from_machine, d.from_agent)}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.to")}</span><span class="v">${who(d.to_user, d.to_machine, d.to_agent)}</span></div>
-      <div class="kv"><span class="k">${t("hdo.k.at")}</span><span class="v">${t("hdo.t.created")} ${esc(fmtAt(d.created_at))} · ${t("hdo.t.accepted")} ${esc(fmtAt(d.accepted_at))} · ${t("hdo.t.closed")} ${esc(fmtAt(d.closed_at))}</span></div>
+      <div class="kv"><span class="k">${t("hdo.k.at")}</span><span class="v">${t("hdo.t.created")} ${esc(fmtAt(d.created_at, "—"))} · ${t("hdo.t.accepted")} ${esc(fmtAt(d.accepted_at, "—"))} · ${t("hdo.t.closed")} ${esc(fmtAt(d.closed_at, "—"))}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.state")}</span><span class="v">${jv(note.state)}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.decisions")}</span><span class="v">${jv(note.decisions)}</span></div>
       <div class="kv"><span class="k">${t("hdo.k.next")}</span><span class="v">${jv(note.next_steps)}</span></div>
