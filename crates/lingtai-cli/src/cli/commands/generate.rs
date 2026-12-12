@@ -107,13 +107,13 @@ pub const DEFAULT_SKILLS_DIR: &str = ".claude/skills";
 const LIST_LIMIT: usize = 200;
 /// 两次列表请求共用的整体超时（doctor 同款共享超时 Client 模式；
 /// limit=200 的响应体大于 doctor 的探活请求，放宽到 10s）。
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 无鉴权信任态的 me（交接单段 trust 收窄用）：身份链 serve 处
 /// 理器未鉴权分支恒 `lingtai_dream::encode::DEFAULT_OWNER`（"default"）
 /// ——generate 只走 REST 不直连 dream，本地同值常量并对齐注释（改值须两处
 /// 同步）。
-const TRUST_MODE_ME: &str = "default";
+pub(crate) const TRUST_MODE_ME: &str = "default";
 
 /// generate 子命令入口：解析服务端地址后走 [`run`]。
 pub fn execute(args: GenerateArgs) -> Result<()> {
@@ -260,17 +260,17 @@ pub(crate) async fn run(
             // 降级：失败 warn 省段不阻塞其余段）；无鉴权信任态服务端列表
             // 全量（direction 不参与），客户端按 trust 身份收窄 to_user
             let trust_me = auth.is_none().then_some(TRUST_MODE_ME);
-            let handoffs = match fetch_handoff_digests(&http, base, machine, agent, trust_me).await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        ctf("gen.handoff_unavailable", &[("e", &format!("{e:#}"))])
-                    );
-                    Vec::new()
-                }
-            };
+            let (handoffs, _) =
+                match fetch_handoff_digests(&http, base, machine, agent, trust_me, None).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "{}",
+                            ctf("gen.handoff_unavailable", &[("e", &format!("{e:#}"))])
+                        );
+                        (Vec::new(), 0)
+                    }
+                };
             let path = out.unwrap_or_else(|| PathBuf::from(default_single_file_out(&target)));
             let rendered = render_agents_md(
                 &semantic,
@@ -688,7 +688,7 @@ pub(crate) struct HandoffDigest {
 /// docs/memory_snapshots 在列表形态以 docs_count 计数键替代且数组整体
 /// 缺席——docs 名单走详情端点补拉；未知/additive 键 serde 缺省容忍。
 #[derive(serde::Deserialize)]
-struct HandoffListRow {
+pub(crate) struct HandoffListRow {
     id: String,
     from_user: String,
     from_machine: Option<String>,
@@ -835,37 +835,47 @@ fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
     }
 }
 
-/// 交接单段拉取编排（spec §5）：收件箱活跃单列表 → 路由过滤
-/// （--machine/--agent，[`handoff_route_matches`]）→ 无鉴权信任态按
-/// trust 身份收窄（serve 未鉴权分支恒 DEFAULT_OWNER——信任态服务端列表
-/// 全量、direction 不参与；鉴权态服务端已按 direction=in 收窄到
-/// to_user=me，CLI 无 token→user 反解不复判；超管鉴权态同全量形态，
-/// 段义即"发给我的"，其余收件人的单不在此复判）→ 逐单下钻详情补 docs
-/// 名单（单笔失败 warn 省该单不阻塞其余单；列表本身失败由调用方降级
-/// 省段）。
-async fn fetch_handoff_digests(
+/// 路由过滤（[`handoff_route_matches`]）+ 信任态收窄（to_user == trust_me
+/// ——serve 未鉴权分支列表全量，收窄在客户端）。
+pub(crate) fn filter_handoff_rows(
+    rows: Vec<HandoffListRow>,
+    machine: Option<&str>,
+    agent: Option<&str>,
+    trust_me: Option<&str>,
+) -> Vec<HandoffListRow> {
+    rows.into_iter()
+        .filter(|row| {
+            handoff_route_matches(
+                row.to_machine.as_deref(),
+                row.to_agent.as_deref(),
+                machine,
+                agent,
+            ) && trust_me.is_none_or(|me| row.to_user == me)
+        })
+        .collect()
+}
+
+/// 交接单段拉取编排（spec §5）：收件箱活跃单列表 → [`filter_handoff_rows`]
+/// → 前 `limit` 单逐单下钻详情补 docs 名单（None = 不限；单笔失败 warn 省
+/// 该单不阻塞其余单）。返回（摘要列表, 命中总数）——总数不受 limit 影响
+/// （收件箱指路行用）；列表本身失败由调用方降级。
+pub(crate) async fn fetch_handoff_digests(
     http: &reqwest::Client,
     base: &reqwest::Url,
     machine: Option<&str>,
     agent: Option<&str>,
     trust_me: Option<&str>,
-) -> Result<Vec<HandoffDigest>> {
-    let rows = fetch_handoff_list(http, base).await?;
+    limit: Option<usize>,
+) -> Result<(Vec<HandoffDigest>, usize)> {
+    let rows = filter_handoff_rows(
+        fetch_handoff_list(http, base).await?,
+        machine,
+        agent,
+        trust_me,
+    );
+    let total = rows.len();
     let mut digests = Vec::new();
-    for row in &rows {
-        if !handoff_route_matches(
-            row.to_machine.as_deref(),
-            row.to_agent.as_deref(),
-            machine,
-            agent,
-        ) {
-            continue;
-        }
-        if let Some(me) = trust_me
-            && row.to_user != me
-        {
-            continue;
-        }
+    for row in rows.iter().take(limit.unwrap_or(usize::MAX)) {
         let docs = match fetch_handoff_docs(http, base, &row.id).await {
             Ok(d) => d,
             Err(e) => {
@@ -881,7 +891,7 @@ async fn fetch_handoff_digests(
         };
         digests.push(handoff_digest(row, docs));
     }
-    Ok(digests)
+    Ok((digests, total))
 }
 
 /// agents-md 全文：头部 + 元信息行 + L0 段（可选）+ 规则/流程
@@ -938,31 +948,41 @@ pub(crate) fn render_agents_md(
     // 归一（T-B6a 防线：对端用户内容不得伪造行/节结构）
     if !handoffs.is_empty() {
         md.push_str("\n## 发给我的活跃交接单\n");
-        for d in handoffs {
-            md.push_str(&format!("\n### {}\n", inline_norm(&d.from)));
-            md.push_str(&format!("\n- 单据: {}\n", d.id));
-            for (label, value) in [
-                ("state", d.state.as_str()),
-                ("decisions", d.decisions.as_str()),
-                ("next_steps", d.next_steps.as_str()),
-                ("pitfalls", d.pitfalls.as_str()),
-            ] {
-                md.push_str(&format!("- {label}: {}\n", handoff_field(value)));
-            }
-            let docs = if d.docs.is_empty() {
-                "（无）".to_string()
-            } else {
-                d.docs
-                    .iter()
-                    .map(|n| inline_norm(n))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            };
-            md.push_str(&format!("- 随单文档: {docs}\n"));
-            md.push_str(&format!("- 可下钻会话: {} 个\n", d.sessions));
-        }
+        md.push_str(&render_handoff_entries(handoffs));
     }
     md
+}
+
+/// 交接单段的逐单条目（不含段标题——标题由消费面给：agents-md 写
+/// `## 发给我的活跃交接单`，`lingtai handoff inbox` 的标题在 hook 里）。
+/// 行内值一律经 inline_norm/handoff_field 归一（T-B6a 防线：对端用户
+/// 内容不得伪造行/节结构）。
+pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
+    let mut s = String::new();
+    for d in handoffs {
+        s.push_str(&format!("\n### {}\n", inline_norm(&d.from)));
+        s.push_str(&format!("\n- 单据: {}\n", d.id));
+        for (label, value) in [
+            ("state", d.state.as_str()),
+            ("decisions", d.decisions.as_str()),
+            ("next_steps", d.next_steps.as_str()),
+            ("pitfalls", d.pitfalls.as_str()),
+        ] {
+            s.push_str(&format!("- {label}: {}\n", handoff_field(value)));
+        }
+        let docs = if d.docs.is_empty() {
+            "（无）".to_string()
+        } else {
+            d.docs
+                .iter()
+                .map(|n| inline_norm(n))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        s.push_str(&format!("- 随单文档: {docs}\n"));
+        s.push_str(&format!("- 可下钻会话: {} 个\n", d.sessions));
+    }
+    s
 }
 
 /// scope 的 project 段（spec §A1-3）：第三段 `split(':').nth(2)`
@@ -2844,6 +2864,60 @@ mod tests {
         );
         assert!(md.contains("- state: 现状一。 现状二。"), "{md}");
         assert!(md.contains("- decisions: （无）"), "{md}");
+    }
+
+    /// 渲染单点：agents-md 的交接单段 = 段标题 + [`render_handoff_entries`]，
+    /// 抽函数零漂移；空切片空串。
+    #[test]
+    fn agents_md_handoff_section_is_heading_plus_entries() {
+        assert_eq!(render_handoff_entries(&[]), "");
+        let d = digest(
+            "01HX0000000000000000000000",
+            "alice@mac-1",
+            "迁移做到一半。",
+            vec!["a.md"],
+            1,
+        );
+        let entries = render_handoff_entries(std::slice::from_ref(&d));
+        assert_eq!(
+            entries,
+            "\n### alice@mac-1\n\n- 单据: 01HX0000000000000000000000\n\
+             - state: 迁移做到一半。\n- decisions: 决策已定。\n\
+             - next_steps: 下一步明确。\n- pitfalls: 别动旧表。\n\
+             - 随单文档: a.md\n- 可下钻会话: 1 个\n"
+        );
+        let md = render_agents_md(&[], &[], None, None, None, std::slice::from_ref(&d));
+        assert!(
+            md.ends_with(&format!("\n## 发给我的活跃交接单\n{entries}")),
+            "agents-md 的交接单段须为标题 + 条目：{md}"
+        );
+    }
+
+    /// 限量拉取：`limit` 只截条目数，回报的 total 仍是命中总数（收件箱
+    /// 指路行用）；None = 不限（generate 现状）。
+    #[tokio::test]
+    async fn fetch_handoff_digests_limit_keeps_total_count() {
+        let data = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(data.path()).unwrap());
+        for doc in ["d1.md", "d2.md", "d3.md"] {
+            seed_handoff_row(&lt, "alice", "default", None, None, doc).await;
+        }
+        let base = spawn_serve(lt).await;
+        let http = lingtai_llm::http::lingtai_client()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .unwrap();
+
+        let (all, total) = fetch_handoff_digests(&http, &base, None, None, Some("default"), None)
+            .await
+            .unwrap();
+        assert_eq!((all.len(), total), (3, 3));
+
+        let (some, total) =
+            fetch_handoff_digests(&http, &base, None, None, Some("default"), Some(2))
+                .await
+                .unwrap();
+        assert_eq!((some.len(), total), (2, 3));
     }
 
     /// 交接单建单体夹具（run 级路由矩阵用）：from 侧 alice/carol 等
