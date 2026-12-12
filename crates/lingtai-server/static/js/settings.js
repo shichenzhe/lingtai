@@ -42,7 +42,7 @@ const tabFromHash = () => {
   const h = location.hash.slice(1);
   return SLOTS.includes(h) ? h : "chat";
 };
-const state = { view: null, clearing: new Set(), loading: true, tab: tabFromHash() };
+const state = { view: null, clearing: new Set(), loading: true, tab: tabFromHash(), reembedHint: false };
 
 const app = init({
   active: "/app/settings", area: t("nav.group.admin"), crumb: t("nav.settings"),
@@ -56,6 +56,12 @@ const hasOverride = (slot) => state.view?.saved?.[slot] != null;
 const sourceOf = (slot) =>
   hasOverride(slot) ? t("set.source.saved")
   : state.view?.running?.[slot] != null ? t("set.source.file") : t("set.source.none");
+// 向量模型的身份 = 服务地址 + 模型名（密钥、查询前缀不影响已存向量）；
+// 未配置 → null
+const modelOf = (slot) => {
+  const cfg = slotCfg(slot);
+  return cfg?.model ? `${String(cfg.base_url ?? "").replace(/\/+$/, "")}|${cfg.model}` : null;
+};
 async function refreshView() {
   state.view = await api("/api/system/settings/llm");
 }
@@ -171,6 +177,7 @@ function cardHtml(slot) {
     </span></div>
   <div class="lt-card-body">
     <div class="set-note" data-note>${esc(SLOT_NOTE[slot](state.view?.vector_dims ?? ""))}</div>
+${reembedHintHtml(slot)}
     <form class="set-form" novalidate>
       <div class="lt-field" data-field="${slot}.base_url"><label>${t("set.f.base_url")}</label>
         <input class="lt-input" name="base_url" value="${esc(cfg.base_url ?? "")}" placeholder="${t("set.ph.base_url")}" autocomplete="off"${dis}>${err}</div>
@@ -188,6 +195,13 @@ function cardHtml(slot) {
     </form>
   </div>
 </div>`;
+}
+
+// 更换向量模型后的提示：库里已有的向量仍是旧模型算的，缺行回填不重算它们
+// ——给出强制重嵌的命令（保存时模型身份变了才出，见 saveSlot）
+function reembedHintHtml(slot) {
+  if (slot !== "embedding" || !state.reembedHint) return "";
+  return `<div class="lt-note warn set-reembed" data-reembed-hint aria-live="polite">${esc(t("set.reembed.hint"))} <code>${esc(t("set.reembed.cmd"))}</code></div>`;
 }
 
 function bannersHtml() {
@@ -266,10 +280,15 @@ async function saveSlot(card) {
   const cfg = readForm(card);
   if (!cfg) return;
   const restore = busy(card.querySelector('button[type="submit"]'));
+  const prevModel = slot === "embedding" ? modelOf(slot) : null;
   try {
     await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: cfg }) });
     state.clearing.delete(slot);
     await refreshView(); // 运行态已随热刷新变了：读回再重画
+    // 换了向量模型才提示重嵌；首次配置时库里没有旧向量，不提示
+    if (slot === "embedding" && prevModel != null && modelOf(slot) !== prevModel) {
+      state.reembedHint = true;
+    }
     renderCard(slot);
     message(t("set.done.saved"));
   } catch (e) {
@@ -309,6 +328,7 @@ async function clearSlot(card) {
   try {
     await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: null }) });
     state.clearing.delete(slot);
+    if (slot === "embedding") state.reembedHint = false;
     await refreshView();
     renderCard(slot);
     message(t("set.done.cleared"));
