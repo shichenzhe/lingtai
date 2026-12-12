@@ -808,8 +808,8 @@ fn note_field(note: &serde_json::Value, key: &str) -> String {
 
 /// 列表行 + 详情 docs 名单 → 渲染视图。from 工作位标注按
 /// `user@machine/agent` 组装（缺省段省略；空白段视为缺省）；note 四字段
-/// 取字符串原值（缺键/非字符串 → 空串——建单面四键齐约束仅覆盖合法行，
-/// 脏行防御）；可下钻会话数 = session_refs 数组长度（非数组形态计 0）。
+/// 按「字符串或字符串数组」契约经 [`note_field`] 取值，其余形态 → 空串
+/// （脏行防御）；可下钻会话数 = session_refs 数组长度（非数组形态计 0）。
 fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
     fn seg(v: &Option<String>) -> Option<&str> {
         v.as_deref().map(str::trim).filter(|s| !s.is_empty())
