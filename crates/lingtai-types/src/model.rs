@@ -419,6 +419,18 @@ pub struct HandoffRecord {
     pub closed_at: Option<String>,
 }
 
+impl HandoffRecord {
+    /// handoff.* 审计事件的公共 payload 键（id/from_user/to_user 三件套）
+    /// ——serve 与 MCP direct 两面同引，防事件形状漂移。
+    pub fn event_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "from_user": self.from_user,
+            "to_user": self.to_user,
+        })
+    }
+}
+
 // ---- conflicts 矛盾裁决表 ----
 
 /// 矛盾来源两源枚举（表 `kind` CHECK 的 Rust 面）：

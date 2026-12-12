@@ -416,11 +416,7 @@ pub(crate) async fn audit_handoff_event(
 /// handoff 动作公共 payload 键：标识三件套（id/from_user/to_user）——
 /// redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
 pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
-    serde_json::json!({
-        "id": rec.id,
-        "from_user": rec.from_user,
-        "to_user": rec.to_user,
-    })
+    rec.event_payload()
 }
 
 /// `POST /api/handoffs/{id}/accept`：受赠人接手。**仅 to**（from/超管

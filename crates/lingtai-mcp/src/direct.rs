@@ -900,11 +900,7 @@ impl MemoryBackend for DirectBackend {
         let e = NewEvent {
             kind: lingtai_memory::events::EVENT_HANDOFF_ACCEPTED.to_string(),
             actor: actor.clone(),
-            payload: serde_json::json!({
-                "id": updated.id,
-                "from_user": updated.from_user,
-                "to_user": updated.to_user,
-            }),
+            payload: updated.event_payload(),
         };
         if let Err(err) =
             lingtai_store::backend::StoreBackend::append_event(&*self.lt.store, &e).await
