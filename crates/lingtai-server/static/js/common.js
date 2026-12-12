@@ -514,15 +514,22 @@ export function init(opts = {}) {
     }
     return face === "off" ? "default" : null;
   };
+  // 同事姓名表属 /api/me 自助面：鉴权关闭形态没有身份、该端点恒 401，而
+  // api() 的 401 分流会把页面踢去登录提示页——先问身份，无身份就不取
+  // （adminUsers 同法）
+  const peersNames = async () =>
+    (await selfFace) === "off"
+      ? []
+      : api("/api/me/peers")
+          .then((r) => (Array.isArray(r?.peers) ? r.peers : []))
+          .catch(() => []);
   // 姓名表取齐（所有者 / 收发人列）：本人档案 + 超管的在册用户清单 +
   // 同事姓名（/api/me/peers = 本人 + 同团队成员，非超管也可见）+ 可见范围名
   const people = async () => {
     const [, users, peers] = await Promise.all([
       whoami(),
       adminUsers(),
-      api("/api/me/peers")
-        .then((r) => (Array.isArray(r?.peers) ? r.peers : []))
-        .catch(() => []),
+      peersNames(),
       loadScopeNames(),
     ]);
     rememberUsers(users);
