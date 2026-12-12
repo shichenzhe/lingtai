@@ -415,18 +415,64 @@ tr.rowlink:hover > td { background: var(--ant-bg-spotlight); }
 .lt-teamlist .tname b { font-weight: 500; color: var(--ant-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lt-teamlist .lt-teamlist-sep { height: 8px; border-top: 1px solid var(--ant-split); margin: 6px 4px; }
 .lt-teamlist .tname small { font-size: 12px; color: var(--ant-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* 团队页两栏：左清单 + 右面板（窄屏折成上下） */
+/* 团队页两栏：左清单 + 右面板（窄屏折成上下）。单列同样写 minmax(0, 1fr)：
+   裸 1fr 等于 minmax(auto, 1fr)，会被右列内容的最小宽度撑出页面横向滚动 */
 .team-grid { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 16px; align-items: start; }
-@media (max-width: 900px) { .team-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .team-grid { grid-template-columns: minmax(0, 1fr); } }
+.team-grid [hidden] { display: none; }
 /* 团队信息条：名称 / 代码 / 可见性 + 概要 + 操作 */
 .team-info { display: flex; align-items: flex-start; gap: 16px; }
 .team-info .team-main { flex: 1; min-width: 0; }
 .team-info .team-name { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 16px; font-weight: 600; }
 .team-info .team-sub { margin-top: 4px; font-size: 13px; }
 .team-info .team-note { margin-top: 6px; color: var(--ant-text-2); white-space: pre-wrap; word-break: break-word; }
+/* 备注超过三行先折叠，旁边给「展开 / 收起」 */
+.team-info .team-note.clamped {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.team-info .team-note-toggle { margin-top: 2px; padding: 0; }
 .team-info .team-acts { display: flex; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+.team-info .team-acts-note { flex-direction: column; align-items: flex-end; max-width: 320px; }
 .lt-table td .cell-main { color: var(--ant-text); }
 .lt-table td .cell-sub { display: block; font-size: 12px; color: var(--ant-text-3); }
+/* 团队页表格：名称 + 代码（+ 备注）叠在一格；长代码 / 长名称可断行，
+   不撑宽表格 */
+.lt-table td.team-cell { overflow-wrap: anywhere; }
+.lt-table td .cell-note {
+  display: block; margin-top: 2px; font-size: 12.5px; color: var(--ant-text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 项目表：固定列宽——名称列吃剩余宽度，其余列定宽，表格最窄 680px；
+   操作列钉在右侧，窄窗口里表格横向滚动时也够得着 */
+.lt-table.team-projects { table-layout: fixed; min-width: 680px; }
+.team-projects th, .team-projects td { padding-left: 12px; padding-right: 12px; }
+.team-projects .c-vis { width: 104px; }
+.team-projects .c-count { width: 96px; }
+.team-projects .c-time { width: 112px; }
+.team-projects .c-ops { width: 176px; }
+.team-projects th:last-child, .team-projects td:last-child {
+  position: sticky; right: 0; background: var(--ant-bg-container);
+}
+.lt-tablewrap.is-scrollable td:last-child { box-shadow: -10px 0 10px -8px rgba(0, 0, 0, .3); }
+.team-projects th:last-child { background: var(--ant-bg-spotlight); }
+.team-projects tbody tr:hover td:last-child { background: var(--ant-bg-spotlight); }
+/* 成员表勾选行 */
+.lt-table.team-members tbody tr.selected { background: var(--ant-primary-bg); }
+/* 紧凑工具栏：不带字段标签（占位符已说明），输入即筛 */
+.lt-toolbar.compact { align-items: center; }
+.lt-toolbar.compact .lt-field.grow { flex: 1 1 240px; min-width: 0; }
+/* 整块空态（首次使用 / 无权访问 / 加载失败）：标题 + 说明 + 入口 */
+.team-block { padding: 64px 16px; }
+.team-block .tb-title { font-size: 16px; font-weight: 600; color: var(--ant-text); margin-bottom: 8px; }
+.team-block .tb-text { max-width: 460px; margin: 0 auto 16px; line-height: 1.7; }
+.team-block .lt-btn { margin-top: 4px; }
+/* 手机宽度：信息条的按钮换到下一行，卡头的操作区可折行 */
+@media (max-width: 600px) {
+  .team-info { flex-direction: column; gap: 12px; }
+  .team-info .team-acts { justify-content: flex-start; }
+  .team-grid .lt-card-head { flex-wrap: wrap; row-gap: 8px; }
+  .team-grid .lt-card-head .extra { flex-wrap: wrap; }
+}
 
 /* ---------- Modal（原生 <dialog>，AntD Modal 标准形态） ---------- */
 /* 表单 / 确认 / 密钥三类模态共用一套壳：标题左上 + 关闭按钮右上 + 内容区 +

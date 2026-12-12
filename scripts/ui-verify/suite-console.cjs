@@ -654,8 +654,8 @@ module.exports = async (ctx) => {
     allow4xx.delete("/api/teams/team%3Amobile");
     const teamDelMsg = await page.textContent("#lt-alert");
     check(
-      "删除团队：仍被项目引用 → 报错点名项目、团队保留",
-      /site/.test(teamDelMsg) && !!(await page.$('.lt-teamlist [data-team="team:mobile"]')),
+      "删除团队：仍被项目引用 → 报错点名项目名称、团队保留",
+      /站点项目/.test(teamDelMsg) && !!(await page.$('.lt-teamlist [data-team="team:mobile"]')),
       teamDelMsg,
     );
 
@@ -673,18 +673,21 @@ module.exports = async (ctx) => {
     await selectTeam("mobile");
     await page.click('.lt-tabs [data-tab="projects"]');
     await page.waitForSelector('tr[data-project="keep"]');
-    allow4xx.add("/api/projects/keep");
+    // 范围下有记忆：页面已知条数，点「删除」直接拒绝——不再先出确认框再报错
+    await page.waitForFunction(
+      () => [...document.querySelectorAll('tr[data-project="keep"] td')].some((td) => td.textContent.trim() === "1"),
+      null,
+      { timeout: 10000 },
+    );
     await page.click('tr[data-project="keep"] [data-delp]');
-    await confirmAndGo();
     await page.waitForFunction(() => {
       const a = document.getElementById("lt-alert");
       return a && a.style.display !== "none" && a.textContent.length > 10;
     }, null, { timeout: 10000 });
     const keepMsg = await page.textContent("#lt-alert");
-    allow4xx.delete("/api/projects/keep");
     check(
-      "删除项目：范围下仍有记忆 → 报错点名条数、项目保留",
-      /记忆/.test(keepMsg) && !!(await page.$('tr[data-project="keep"]')),
+      "删除项目：范围下仍有记忆 → 不出确认框、报错点名条数、项目保留",
+      !(await page.$("#lt-confirm[open]")) && /记忆/.test(keepMsg) && !!(await page.$('tr[data-project="keep"]')),
       keepMsg,
     );
 
@@ -700,6 +703,588 @@ module.exports = async (ctx) => {
     );
     await page.screenshot({ path: path.join(shots, "console-teams.png"), fullPage: true });
     await page.context().close();
+  }
+  // ---- D2. 团队页：结构 / 布局 / 交互回归 ----
+  // 这一节锁的是「功能能用、但呈现层坏掉」的那类缺陷：团队视图多出一张常驻
+  // 骨架卡、未归属视图有死按钮、项目表操作列被裁、窄屏溢出、勾选与搜索丢焦点、
+  // 时间列是 UTC、天花板 409 甩原始英文、网址不记状态——源码标记断言看不见。
+  {
+    const must = (r, what) => {
+      if (r.status >= 300) throw new Error(`seed failed ${what} ${r.status} ${r.text}`);
+    };
+    const LONG_NAME = "布局回归用的长名称团队（看左栏截断与悬停提示）";
+    const LONG_NOTE = "这是一段用来验证折叠的团队备注。".repeat(16);
+    const WIDE_NOTE = "这是一条很长的项目备注，用来确认备注列再宽也不会把操作列挤出卡片。" + "继续加长。".repeat(8);
+    for (const [u, name] of [["nobody", null], ["sam", "萨姆"], ["tall", "高个"], ["anonx", null]]) {
+      must(
+        await api("/api/users", {
+          method: "POST", body: JSON.stringify({ username: u, is_admin: false, ...(name ? { display_name: name } : {}) }),
+        }),
+        `user ${u}`,
+      );
+    }
+    for (const [code, name, visibility, note] of [
+      ["layout", LONG_NAME, "internal", LONG_NOTE],
+      ["vault", "保险库", "private", null],
+      ["later", "后手", "internal", null],
+    ]) {
+      must(
+        await api("/api/teams", {
+          method: "POST", body: JSON.stringify({ code, name, visibility, ...(note ? { note } : {}) }),
+        }),
+        `team ${code}`,
+      );
+    }
+    for (const user of ["nobody", "sam", "tall"]) {
+      must(
+        await api(`/api/teams/team%3Alayout/members/${user}`, { method: "PUT", body: JSON.stringify({ role: "reader" }) }),
+        `member ${user}`,
+      );
+    }
+    for (const [code, name, teams, note] of [
+      ["wide", "宽备注项目", ["team:layout"], WIDE_NOTE],
+      ["plain", "素项目", ["team:layout"], null],
+      ["free1", "散落项目", [], null],
+    ]) {
+      must(
+        await api("/api/projects", {
+          method: "POST", body: JSON.stringify({ code, name, teams, ...(note ? { note } : {}) }),
+        }),
+        `project ${code}`,
+      );
+    }
+    must(
+      await api("/api/memories", {
+        method: "POST",
+        body: JSON.stringify({ type: "semantic", title: "占位记忆", body: "这条记忆让项目范围非空，从而不能删除。", scope: "project:wide" }),
+      }),
+      "memory",
+    );
+
+    const page = await openApp("console-teams-2", "/app/teams", ".team-grid");
+    // 就位 = 面板已出且不再加载（没有面板的空态 / 失败态则看整页）。旧页面底部
+    // 那张常驻骨架卡不在此列——由下面的「不残留骨架卡」断言单独点名
+    const settled = () =>
+      page.waitForFunction(() => {
+        const p = document.getElementById("panel");
+        return p ? !p.querySelector(".lt-spinmask") : !document.querySelector("#page-body .lt-spinmask");
+      }, null, { timeout: 10000 });
+    const dupIds = () =>
+      page.evaluate(() => {
+        const seen = new Set();
+        const dup = [];
+        for (const el of document.querySelectorAll("#page-body [id]")) {
+          if (seen.has(el.id)) dup.push(el.id);
+          seen.add(el.id);
+        }
+        return dup;
+      });
+    const teamSel = (team) => `.lt-teamlist [data-team="${team.startsWith("__") ? team : `team:${team}`}"]`;
+    const goTeam = async (team, tab) => {
+      await page.click(teamSel(team));
+      await settled();
+      if (tab) await page.click(`.lt-tabs [data-tab="${tab}"]`);
+    };
+    const fieldError = (name) =>
+      page.evaluate((n) => {
+        const e = document.querySelector(`#lt-modal-form [data-field="${n}"] .lt-field-error`);
+        return e && e.getBoundingClientRect().height > 0 ? e.textContent.trim() : "";
+      }, name);
+    const waitClosed = () => page.waitForFunction(() => !document.querySelector("#lt-modal-form[open]"), null, { timeout: 10000 });
+    // 每行操作按钮是否整列落在卡片可视范围内
+    const opsInCard = () =>
+      page.evaluate(() => {
+        const card = document.querySelector("#panel .lt-card").getBoundingClientRect();
+        return [...document.querySelectorAll("#panel tbody tr")].map((tr) => {
+          const btns = [...tr.querySelectorAll("td:last-child button")];
+          const first = btns[0].getBoundingClientRect();
+          const last = btns[btns.length - 1].getBoundingClientRect();
+          return {
+            project: tr.dataset.project,
+            inside: first.left >= card.left - 1 && last.right <= card.right + 1,
+            actions: btns.map((b) => b.textContent.trim()).join("|"),
+          };
+        });
+      });
+
+    // 新建的团队当场按名称归位（排序用各行自己的名称，不查旧清单）
+    await page.click("#btn-new-team");
+    await page.waitForSelector("#lt-modal-form[open]");
+    await page.fill('#lt-modal-form [name="code"]', "zq");
+    await page.fill('#lt-modal-form [name="name"]', "阿队伍");
+    await page.click("#modal-ok");
+    await page.waitForFunction(() => !document.querySelector("#lt-modal-form[open]"), null, { timeout: 10000 });
+    await page.waitForSelector(teamSel("zq"));
+    check(
+      "新建团队：保存后清单立即按名称排序（不必等下次刷新）",
+      (await page.$eval(".lt-teamlist [data-team]", (b) => b.dataset.team)) === "team:zq",
+      await page.$$eval(".lt-teamlist [data-team]", (els) => els.map((b) => b.dataset.team).join(",")),
+    );
+
+    // 首次使用（零团队零项目）：主区该是「还没有团队」大空态 + 醒目的新建入口，
+    // 而不是落在「未归属项目」上让人先建项目
+    await page.route(/\/api\/(teams|projects)$/, (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
+    );
+    await page.reload();
+    await page.waitForSelector(".team-grid");
+    await settled();
+    const first = await page.evaluate(() => ({
+      text: document.getElementById("page-body").textContent.replace(/\s+/g, " "),
+      unassigned: document.querySelectorAll('.lt-teamlist [data-team="__unassigned__"]').length,
+      newProject: document.querySelectorAll("#btn-new-project").length,
+      spin: document.querySelectorAll("#page-body .lt-spinmask").length,
+    }));
+    await page.unroute(/\/api\/(teams|projects)$/);
+    check(
+      "团队页首次使用：主区是「还没有团队」大空态，不出现「未归属项目」与「新建项目」",
+      /还没有团队/.test(first.text) && first.unassigned === 0 && first.newProject === 0 && first.spin === 0,
+      JSON.stringify(first),
+    );
+
+    await page.reload();
+    await page.waitForSelector(".lt-teamlist [data-team]");
+    await settled();
+    await goTeam("layout");
+    await sleep(500); // 等记忆数补齐
+    const struct = await page.evaluate(() => ({
+      panels: document.querySelectorAll("#panel").length,
+      spin: document.querySelectorAll("#page-body .lt-spinmask").length,
+    }));
+    check(
+      "团队视图：只有一个面板、记忆数补齐后不残留骨架卡、无重复 id",
+      struct.panels === 1 && struct.spin === 0 && (await dupIds()).length === 0,
+      JSON.stringify([struct, await dupIds()]),
+    );
+    const tip = await page.getAttribute(teamSel("layout"), "title");
+    check("左栏团队名被截断时有完整名称的悬停提示", tip === LONG_NAME, String(tip));
+
+    // 未归属视图：只有一个「新建项目」入口，且点了能开弹框
+    await goTeam("__unassigned__");
+    const loose = await page.evaluate(() => ({
+      newProject: document.querySelectorAll("#btn-new-project").length,
+      dup: [...document.querySelectorAll("#page-body [id]")].map((e) => e.id).filter((id, i, a) => a.indexOf(id) !== i),
+    }));
+    await page.click("#btn-new-project");
+    await page.waitForSelector("#lt-modal-form[open]");
+    await page.keyboard.press("Escape");
+    await waitClosed();
+    check("未归属项目视图：只有一个「新建项目」入口且能打开弹框", loose.newProject === 1 && loose.dup.length === 0, JSON.stringify(loose));
+
+    // 项目表：备注再长、窗口再窄，每行操作按钮都整列可见
+    await goTeam("layout", "projects");
+    await page.waitForSelector('tr[data-project="wide"]');
+    const rows1280 = await opsInCard();
+    const scroll1280 = await page.$eval("#panel .lt-tablewrap", (w) => w.classList.contains("is-scrollable"));
+    const noteCell = await page.evaluate(() => {
+      const el = document.querySelector('tr[data-project="wide"] .cell-note');
+      return { has: !!el, title: el?.getAttribute("title") ?? "" };
+    });
+    check(
+      "项目表（1280）：备注随行显示并带完整悬停提示，操作按钮整列可见",
+      !scroll1280 && rows1280.length === 2 && rows1280.every((r) => r.inside && r.actions.split("|").length === 3)
+        && noteCell.has && noteCell.title === WIDE_NOTE,
+      JSON.stringify([rows1280, noteCell]),
+    );
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await sleep(250);
+    const rows1024 = await opsInCard();
+    const scroll1024 = await page.$eval("#panel .lt-tablewrap", (w) => w.classList.contains("is-scrollable"));
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await sleep(200);
+    const scrollBack = await page.$eval("#panel .lt-tablewrap", (w) => w.classList.contains("is-scrollable"));
+    check(
+      "项目表（1024 宽窗口）：操作列仍钉在可见范围，表格可横向滚动时给出投影提示",
+      rows1024.length === 2 && rows1024.every((r) => r.inside) && scroll1024 && !scrollBack,
+      JSON.stringify([rows1024, scroll1024, scrollBack]),
+    );
+    const modified = await page.evaluate(() => {
+      const cell = document.querySelector('tr[data-project="wide"] td:nth-child(4)');
+      return { text: cell.textContent.trim(), title: cell.querySelector("[title]")?.getAttribute("title") ?? "" };
+    });
+    check(
+      "项目表：修改时间是相对形态并带绝对时间悬停（不再是原始 UTC 串）",
+      !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(modified.text) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(modified.title),
+      JSON.stringify(modified),
+    );
+
+    // 窄窗口：整页不横向溢出，页头按钮留在视口内
+    for (const w of [900, 600, 390]) {
+      await page.setViewportSize({ width: w, height: 860 });
+      await sleep(250);
+      const narrow = await page.evaluate(() => ({
+        doc: document.documentElement.scrollWidth,
+        win: window.innerWidth,
+        right: Math.max(
+          document.querySelector("#btn-new-team")?.getBoundingClientRect().right ?? 0,
+          document.querySelector("#btn-delete-team")?.getBoundingClientRect().right ?? 0,
+          document.querySelector("#btn-new-project")?.getBoundingClientRect().right ?? 0,
+        ),
+      }));
+      check(
+        `团队页（${w}px 宽窗口）：无横向溢出，「新建 / 删除团队 / 新建项目」都在视口内`,
+        narrow.doc <= narrow.win && narrow.right <= narrow.win,
+        JSON.stringify(narrow),
+      );
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await sleep(200);
+
+    // 记忆数补齐只更新数字，不重画整页（标记法：计数回来前后卡片与左栏是同一批节点）
+    await page.route(/\/api\/memories\?scope=/, async (route) => {
+      await sleep(900);
+      await route.continue();
+    });
+    await page.reload(); // 同网址 goto 只会当锚点跳转，不会重载
+    await page.waitForSelector('tr[data-project="wide"]');
+    const before = await page.evaluate(() => {
+      document.querySelector("#panel .lt-card").dataset.mark = "old";
+      document.querySelector(".lt-teamlist").dataset.mark = "old";
+      return [...document.querySelectorAll('tr[data-project="wide"] td')].some((td) => td.textContent.trim() === "1");
+    });
+    await page.waitForFunction(
+      () => [...document.querySelectorAll('tr[data-project="wide"] td')].some((td) => td.textContent.trim() === "1"),
+      null,
+      { timeout: 10000 },
+    );
+    await page.unroute(/\/api\/memories\?scope=/);
+    const kept = await page.evaluate(() => ({
+      card: document.querySelector("#panel .lt-card")?.dataset.mark ?? "",
+      list: document.querySelector(".lt-teamlist")?.dataset.mark ?? "",
+    }));
+    check("记忆数补齐：只更新数字，不重画整页", !before && kept.card === "old" && kept.list === "old", JSON.stringify([before, kept]));
+
+    // 可见性天花板：下有内部项目的团队不能直接改私有——字段下点名项目，不发请求
+    let teamPuts = 0;
+    page.on("request", (r) => {
+      if (r.method() === "PUT" && new URL(r.url()).pathname.startsWith("/api/teams/")) teamPuts += 1;
+    });
+    await goTeam("layout");
+    await page.click("#btn-edit-team");
+    await page.waitForSelector("#lt-modal-form[open]");
+    await page.selectOption('#lt-modal-form [name="visibility"]', "private");
+    await page.click("#modal-ok");
+    await sleep(300);
+    const ceiling = {
+      err: await fieldError("visibility"),
+      puts: teamPuts,
+      open: await page.$eval("#lt-modal-form", (d) => d.open),
+    };
+    await page.keyboard.press("Escape");
+    await waitClosed();
+    check(
+      "编辑团队：下有内部项目时改成私有 → 可见性字段下点名项目、不发请求",
+      /宽备注项目/.test(ceiling.err) && ceiling.puts === 0 && ceiling.open,
+      JSON.stringify(ceiling),
+    );
+    // 页面不知道的内部项目（别处刚建）→ 服务端 409 的明细同样落成本地化提示
+    must(
+      await api("/api/projects", { method: "POST", body: JSON.stringify({ code: "late", name: "后到的项目", teams: ["team:later"] }) }),
+      "project late",
+    );
+    await goTeam("later");
+    await page.click("#btn-edit-team");
+    await page.waitForSelector("#lt-modal-form[open]");
+    await page.selectOption('#lt-modal-form [name="visibility"]', "private");
+    allow4xx.add("/api/teams/team%3Alater");
+    await page.click("#modal-ok");
+    await page.waitForFunction(() => {
+      const e = document.querySelector('#lt-modal-form [data-field="visibility"] .lt-field-error');
+      return e && e.getBoundingClientRect().height > 0;
+    });
+    allow4xx.delete("/api/teams/team%3Alater");
+    const fallback = await fieldError("visibility");
+    await page.keyboard.press("Escape");
+    await waitClosed();
+    check(
+      "编辑团队：服务端判天花板（409）→ 同样点名项目，不甩「HTTP 409 … (spec §4)」",
+      /后到的项目/.test(fallback) && !/HTTP|ceiling|spec/.test(fallback),
+      fallback,
+    );
+    // 私有团队下建项目：可见性自动落到私有；硬选内部 → 字段下点名团队、不发请求
+    let projectPosts = 0;
+    page.on("request", (r) => {
+      if (r.method() === "POST" && new URL(r.url()).pathname === "/api/projects") projectPosts += 1;
+    });
+    await goTeam("vault", "projects");
+    await page.click("#btn-new-project");
+    await page.waitForSelector("#lt-modal-form[open]");
+    const autoVis = await page.$eval('#lt-modal-form [name="visibility"]', (s) => s.value);
+    await page.fill('#lt-modal-form [name="code"]', "vp1");
+    await page.fill('#lt-modal-form [name="name"]', "越界项目");
+    await page.selectOption('#lt-modal-form [name="visibility"]', "internal");
+    await page.click("#modal-ok");
+    await sleep(300);
+    const pv = { err: await fieldError("visibility"), posts: projectPosts };
+    await page.keyboard.press("Escape");
+    await waitClosed();
+    check(
+      "私有团队下新建项目：可见性默认私有；硬选内部 → 字段下点名团队、不发请求",
+      autoVis === "private" && /保险库/.test(pv.err) && pv.posts === 0,
+      JSON.stringify([autoVis, pv]),
+    );
+
+    // 成员表：勾选不重建面板——焦点留在原复选框，Tab 顺延到同一行的下一个控件
+    await goTeam("layout", "members");
+    const joined = await page.evaluate(() => {
+      const cell = document.querySelector('tr[data-user="sam"] td:nth-child(4)');
+      return { text: cell.textContent.trim(), title: cell.querySelector("[title]")?.getAttribute("title") ?? "" };
+    });
+    check(
+      "成员表：加入时间是相对形态并带绝对时间悬停",
+      !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(joined.text) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(joined.title),
+      JSON.stringify(joined),
+    );
+    await page.focus('tr[data-user="sam"] input[data-sel]');
+    await page.keyboard.press("Space");
+    await sleep(150);
+    const tick = await page.evaluate(() => ({
+      same: document.activeElement === document.querySelector('tr[data-user="sam"] input[data-sel]'),
+      checked: document.querySelector('tr[data-user="sam"] input[data-sel]').checked,
+      remove: document.querySelector("#btn-remove-members")?.textContent.trim() ?? "",
+      disabled: document.querySelector("#btn-remove-members")?.disabled ?? null,
+    }));
+    await page.keyboard.press("Tab");
+    const next = await page.evaluate(() => ({
+      row: document.activeElement?.closest("tr")?.dataset.user ?? "",
+      edit: document.activeElement?.hasAttribute("data-edit") ?? false,
+    }));
+    check(
+      "成员表：勾选后焦点留在原复选框，Tab 顺延到同一行的「编辑」",
+      tick.same && tick.checked && !tick.disabled && /1/.test(tick.remove) && next.row === "sam" && next.edit,
+      JSON.stringify([tick, next]),
+    );
+    // 筛选：输入即筛、焦点始终在输入框；回车不跳转；无匹配给筛选空态并可一键清空
+    const url0 = page.url();
+    await page.click("#m-toolbar input[name=q]");
+    await page.keyboard.type("萨");
+    await page.waitForFunction(() => document.querySelectorAll("#panel tbody tr").length === 1);
+    const hit = await page.evaluate(() => ({
+      user: document.querySelector("#panel tbody tr")?.dataset.user ?? "",
+      focused: document.activeElement === document.querySelector("#m-toolbar input[name=q]"),
+    }));
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("克斯"); // 「萨克斯」谁也不匹配
+    await page.waitForFunction(() => document.querySelectorAll("#panel tbody tr").length === 0);
+    const miss = await page.evaluate(() => ({
+      focused: document.activeElement === document.querySelector("#m-toolbar input[name=q]"),
+      empty: document.querySelector("#panel .lt-empty")?.textContent.trim() ?? "",
+      toolbar: !!document.querySelector("#m-toolbar"),
+    }));
+    await page.click("#btn-m-reset");
+    const cleared = await page.evaluate(() => ({
+      rows: document.querySelectorAll("#panel tbody tr").length,
+      q: document.querySelector("#m-toolbar input[name=q]").value,
+    }));
+    check(
+      "成员筛选：输入即筛（不必点搜索）、焦点始终在输入框、回车不跳转、无匹配给筛选空态、一键清空",
+      hit.user === "sam" && hit.focused && miss.focused && /筛选/.test(miss.empty) && miss.toolbar
+        && cleared.rows === 3 && cleared.q === "" && page.url() === url0,
+      JSON.stringify([hit, miss, cleared]),
+    );
+    // 增删改后：其它勾选保留，焦点回到触发弹框的那一行
+    await page.check('tr[data-user="nobody"] input[data-sel]');
+    await page.check('tr[data-user="tall"] input[data-sel]');
+    await page.focus('tr[data-user="nobody"] [data-edit]');
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("#lt-modal-form[open]");
+    await page.selectOption('#lt-modal-form [name="role"]', "writer");
+    await page.click("#modal-ok");
+    await waitClosed();
+    await page.waitForFunction(
+      () => document.querySelector('tr[data-user="nobody"] td:nth-child(3)')?.textContent.trim() === "读写",
+      null,
+      { timeout: 10000 },
+    );
+    const afterEdit = await page.evaluate(() => ({
+      checked: [...document.querySelectorAll("input[data-sel]")].filter((c) => c.checked).map((c) => c.dataset.sel).sort().join(),
+      focus: document.activeElement?.closest("tr")?.dataset.user + ":" + (document.activeElement?.hasAttribute("data-edit") ? "edit" : "other"),
+    }));
+    check(
+      "改一个成员的角色后：其它勾选保留，焦点回到同一行的「编辑」",
+      afterEdit.checked === "nobody,sam,tall" && afterEdit.focus === "nobody:edit", // sam 是上一步勾上的
+      JSON.stringify(afterEdit),
+    );
+    // 空团队：没有成员就不摆筛选工具栏
+    await goTeam("vault");
+    const bare = await page.evaluate(() => {
+      const toolbar = document.querySelector("#m-toolbar");
+      return {
+        toolbar: !!toolbar && !toolbar.hidden,
+        text: document.querySelector("#panel")?.textContent.replace(/\s+/g, " ") ?? "",
+      };
+    });
+    check("空团队：成员为空时不显示筛选工具栏，直接给空态", !bare.toolbar && /还没有成员/.test(bare.text), JSON.stringify(bare));
+
+    // 快速连点两个团队：面板跟着最后点的团队走，不被先发后到的响应盖回去
+    await page.route(/\/api\/teams\/team%3Alayout\/members/, async (route) => {
+      await sleep(1500);
+      await route.continue();
+    });
+    await page.evaluate(([a, b]) => {
+      document.querySelector(a).click();
+      document.querySelector(b)?.click();
+    }, [teamSel("layout"), teamSel("vault")]);
+    await sleep(2600);
+    await page.unroute(/\/api\/teams\/team%3Alayout\/members/);
+    const race = await page.evaluate(() => ({
+      active: document.querySelector(".lt-teamlist button.active")?.dataset.team ?? "",
+      rows: document.querySelectorAll("#panel tbody tr").length,
+    }));
+    check("快速连点两个团队：面板跟着最后点的团队走", race.active === "team:vault" && race.rows === 0, JSON.stringify(race));
+
+    // 网址记当前团队与页签：切团队保持页签、刷新还原
+    await goTeam("layout", "projects");
+    const hash1 = await page.evaluate(() => location.hash);
+    await goTeam("vault");
+    const hash2 = await page.evaluate(() => ({ hash: location.hash, tab: document.querySelector(".lt-tabs .active")?.dataset.tab ?? "" }));
+    await page.reload();
+    await page.waitForSelector(".lt-teamlist [data-team]");
+    await settled();
+    const hash3 = await page.evaluate(() => ({
+      hash: location.hash,
+      active: document.querySelector(".lt-teamlist button.active")?.dataset.team ?? "",
+      tab: document.querySelector(".lt-tabs .active")?.dataset.tab ?? "",
+    }));
+    check(
+      "网址记当前团队与页签：切团队保持页签、刷新还原",
+      hash1 === "#team:layout/projects" && hash2.hash === "#team:vault/projects" && hash2.tab === "projects"
+        && hash3.hash === "#team:vault/projects" && hash3.active === "team:vault" && hash3.tab === "projects",
+      JSON.stringify([hash1, hash2, hash3]),
+    );
+
+    // 删除守卫：横幅点名项目名称；切到别的团队后旧横幅清掉
+    await goTeam("layout");
+    allow4xx.add("/api/teams/team%3Alayout");
+    await page.click("#btn-delete-team");
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm [data-ok]");
+    await page.waitForSelector("#lt-alert", { state: "visible" });
+    allow4xx.delete("/api/teams/team%3Alayout");
+    const refusedTeam = await page.textContent("#lt-alert");
+    await goTeam("vault");
+    const bannerGone = await page.evaluate(() => document.getElementById("lt-alert").style.display === "none");
+    check(
+      "删除团队被拒：横幅点名项目名称（不是代码）；切到别的团队后横幅清掉",
+      /宽备注项目/.test(refusedTeam) && !/HTTP/.test(refusedTeam) && bannerGone,
+      JSON.stringify([refusedTeam, bannerGone]),
+    );
+    await goTeam("layout", "projects");
+    await page.waitForFunction(
+      () => [...document.querySelectorAll('tr[data-project="wide"] td')].some((td) => td.textContent.trim() === "1"),
+      null,
+      { timeout: 10000 },
+    );
+    await page.click('tr[data-project="wide"] [data-delp]');
+    await sleep(400);
+    const refusedProject = await page.evaluate(() => ({
+      confirm: !!document.querySelector("#lt-confirm[open]"),
+      alert: document.getElementById("lt-alert").style.display !== "none" ? document.getElementById("lt-alert").textContent.trim() : "",
+      kept: !!document.querySelector('tr[data-project="wide"]'),
+    }));
+    check(
+      "删除项目：范围内有记忆时不再先出确认框，直接点名条数拒绝",
+      !refusedProject.confirm && /记忆/.test(refusedProject.alert) && /1/.test(refusedProject.alert) && refusedProject.kept,
+      JSON.stringify(refusedProject),
+    );
+    await page.click('tr[data-project="plain"] [data-detach]');
+    await page.waitForSelector("#lt-confirm[open]");
+    const detachBody = await page.textContent("#lt-confirm .lt-modal-body");
+    await page.click("#lt-confirm [data-cancel]");
+    await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    await page.click('tr[data-project="plain"] [data-delp]');
+    await page.waitForSelector("#lt-confirm[open]");
+    const deleteBody = await page.textContent("#lt-confirm .lt-modal-body");
+    await page.click("#lt-confirm [data-cancel]");
+    await page.waitForFunction(() => !document.querySelector("#lt-confirm[open]"));
+    check(
+      "确认框文案：「移出本团队」讲明后果（未归属、成员失去授权），删除项目讲明前提",
+      /未归属/.test(detachBody) && /授权/.test(detachBody) && /无记忆/.test(deleteBody),
+      JSON.stringify([detachBody, deleteBody]),
+    );
+
+    // 批量添加成员：没有显示名的用户只出现一次
+    await goTeam("layout", "members");
+    await page.click("#btn-add-members");
+    await page.waitForSelector("#lt-modal-form[open]");
+    const anon = await page.evaluate(() => {
+      const label = document.querySelector('#lt-modal-form [data-multi="users"] label:has(input[value="anonx"])');
+      return {
+        name: label?.querySelector(".lb")?.textContent.trim() ?? "",
+        code: label?.querySelector(".code")?.textContent.trim() ?? "",
+      };
+    });
+    await page.keyboard.press("Escape");
+    await waitClosed();
+    check("批量添加成员：没有显示名的用户只出现一次", anon.name === "anonx" && anon.code === "", JSON.stringify(anon));
+
+    // 团队备注：超过三行先折叠，可展开收起
+    const measureNote = () =>
+      page.evaluate(() => {
+        const n = document.querySelector("#team-info .team-note");
+        const btn = document.querySelector('#team-info [data-act="toggle-note"]');
+        const lh = parseFloat(getComputedStyle(n).lineHeight) || 20;
+        return { h: Math.round(n.getBoundingClientRect().height), three: Math.round(lh * 3), label: btn?.textContent.trim() ?? "", hidden: btn?.hidden ?? null };
+      });
+    await goTeam("layout");
+    const noteFolded = await measureNote();
+    await page.click('#team-info [data-act="toggle-note"]');
+    const noteOpen = await measureNote();
+    check(
+      "团队备注：超过三行先折叠，可展开收起",
+      noteFolded.h <= noteFolded.three + 2 && noteFolded.hidden === false && /展开/.test(noteFolded.label)
+        && noteOpen.h > noteOpen.three + 2 && /收起/.test(noteOpen.label),
+      JSON.stringify([noteFolded, noteOpen]),
+    );
+
+    // 首屏加载失败：出「加载失败」+ 重试，不再骨架常转
+    await page.route(/\/api\/teams$/, (route) =>
+      route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) }),
+    );
+    allow4xx.add("/api/teams");
+    await page.reload();
+    await page.waitForSelector(".team-block");
+    await settled();
+    const broke = await page.evaluate(() => ({
+      text: document.getElementById("page-body").textContent.replace(/\s+/g, " "),
+      retry: !!document.querySelector('#page-body [data-act="retry"]'),
+    }));
+    await page.unroute(/\/api\/teams$/);
+    await page.click('#page-body [data-act="retry"]');
+    await page.waitForSelector(".lt-teamlist [data-team]");
+    await settled();
+    allow4xx.delete("/api/teams");
+    check(
+      "首屏加载失败：出「加载失败」+ 重试（不再骨架常转），重试即恢复",
+      /加载失败/.test(broke.text) && broke.retry && !!(await page.$(teamSel("layout"))),
+      JSON.stringify(broke),
+    );
+    await page.screenshot({ path: path.join(shots, "console-teams-layout.png"), fullPage: true });
+    await page.context().close();
+
+    // 非超管直开：出「仅超级管理员」空态——不再骨架常转 + 原始英文横幅
+    const plain = await api("/api/users", {
+      method: "POST", body: JSON.stringify({ username: "plainx", is_admin: false, display_name: "普通人" }),
+    });
+    must(plain, "user plainx");
+    for (const p of ["/api/teams", "/api/projects", "/api/users"]) allow4xx.add(p);
+    const p2 = await newPage(browser, "console-teams-plain");
+    await p2.goto(base + `/?token=${plain.json.token}`);
+    await p2.waitForSelector(".lt-sider nav");
+    await p2.goto(base + "/app/teams");
+    await p2.waitForFunction(() => !document.querySelector("#page-body .lt-spinmask"), null, { timeout: 10000 });
+    await sleep(300);
+    const forbidden = await p2.evaluate(() => ({
+      text: document.getElementById("page-body").textContent.replace(/\s+/g, " "),
+      spin: document.querySelectorAll("#page-body .lt-spinmask").length,
+    }));
+    for (const p of ["/api/teams", "/api/projects", "/api/users"]) allow4xx.delete(p);
+    check(
+      "非超管直开团队页：出「仅超级管理员」空态，不再骨架常转 + 原始英文横幅",
+      /仅超级管理员/.test(forbidden.text) && !/HTTP|403/.test(forbidden.text) && forbidden.spin === 0,
+      JSON.stringify(forbidden),
+    );
+    await p2.context().close();
   }
   // ---- E. 订阅：事件类型是可搜索多选（服务端目录单源，带中文名称） ----
   {
