@@ -1,10 +1,10 @@
-# 里程碑索引（M1→M118 + DDD 重构批 0-16 + 截至 2026-12-12 的未编号批次）
+# 里程碑索引（M1→M119 + DDD 重构批 0-16 + 截至 2026-12-12 的未编号批次）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/archive/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
 > 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
 
-## 1. 产品里程碑（M1→M118）
+## 1. 产品里程碑（M1→M119）
 
 | 里程碑 | 主题 | 落点 |
 |---|---|---|
@@ -126,6 +126,7 @@
 | M116 | dream runs 观测——stats 页近期 runs 段（round8 R8-D） | merge 5532f23 |
 | M117 | 导航角色裁剪与可发现性——profile `is_super` + MENU 按角色裁剪 + 三个保留页入导航（round8 R8-E） | merge 7c14d55 |
 | M118 | 系统观测包——system config/backup 两端点 + `/app/system` 页 + stats 五段（round8 R8-F） | merge 7c5ec94 |
+| M119 | 交接单 Agent 消费面——note 数组形态摘要修复 + `lingtai handoff inbox` + session-start 交接单注入 + MCP `handoff_list` / `handoff_get` / `handoff_accept`（先读后写、接手幂等、`done` 留给人） | merge 9180aaa |
 
 ## 2. DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 

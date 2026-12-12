@@ -1,4 +1,4 @@
-# Milestone Index (M1–M118 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-12)
+# Milestone Index (M1–M119 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-12)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
 > facts, ruling chains, and process detail behind each line live in `docs/archive/specs/` (design
@@ -6,7 +6,7 @@
 > the code and the live docs/ panels are authoritative. Chinese counterpart:
 > [milestones.zh-CN.md](milestones.zh-CN.md).
 
-## 1. Product milestones (M1–M118)
+## 1. Product milestones (M1–M119)
 
 | Milestone | Theme | Landing |
 |---|---|---|
@@ -128,6 +128,7 @@
 | M116 | dream runs observability — the stats page's recent-runs segment (round8 R8-D) | merge 5532f23 |
 | M117 | Navigation role pruning and discoverability — profile `is_super` + MENU pruned by role + the three retained pages in the nav (round8 R8-E) | merge 7c14d55 |
 | M118 | System observability pack — system config/backup endpoints + `/app/system` page + stats five segments (round8 R8-F) | merge 7c5ec94 |
+| M119 | Handoff agent consumption — note array-shape digest fix + `lingtai handoff inbox` + session-start handoff injection + MCP `handoff_list` / `handoff_get` / `handoff_accept` (read-first, idempotent accept, `done` stays human) | merge 9180aaa |
 
 ## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 
