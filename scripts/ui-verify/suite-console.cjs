@@ -1821,6 +1821,50 @@ module.exports = async (ctx) => {
         && hintCount === 1 && hintAfterClear.length === 0 && puts.at(-1)?.embedding === null,
       JSON.stringify({ hint, hintCount, afterFirst: hintAfterFirst.length, afterClear: hintAfterClear.length }),
     );
+    // 清除覆盖后回落到配置文件里的另一个向量模型：同样是「换了向量模型」
+    // （库里的向量仍是覆盖那个模型算的）→ 提示照出。这一段要配置文件里有
+    // 向量模型基线：重启 serve 带上 [llm.embedding]
+    const hintShown = () => page.$eval(`${emb} [data-reembed-hint]`, (el) => el.getBoundingClientRect().height > 0).catch(() => false);
+    await ctx.serve.stop();
+    ctx.serve.extraToml = ["[llm.embedding]", 'base_url = "http://127.0.0.1:9/v1"', 'model = "baseline-embed"'];
+    await ctx.serve.start();
+    await page.reload();
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel)?.querySelector("[data-source]")?.textContent.includes("配置文件"),
+      emb, { timeout: 15000 },
+    );
+    const hintOnBaseline = await hintShown();
+    await page.fill(`${emb} [name="base_url"]`, "http://127.0.0.1:9/v1");
+    await page.fill(`${emb} [name="model"]`, "embed-override");
+    saved = putLlm();
+    await page.click(`${emb} button[type="submit"]`);
+    await saved;
+    await page.waitForFunction((sel) => {
+      const c = document.querySelector(sel);
+      return c?.querySelector('[name="model"]')?.value === "embed-override" && !c?.querySelector('button[type="submit"]')?.disabled;
+    }, emb, { timeout: 10000 });
+    const hintOnOverride = await hintShown();
+    await page.click(`${emb} [data-op="clear"]`);
+    await page.waitForSelector("#lt-confirm[open]");
+    const clearedToBaseline = putLlm();
+    await page.click("#lt-confirm .lt-modal-foot button.primary");
+    await clearedToBaseline;
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel)?.querySelector("[data-source]")?.textContent.includes("配置文件"),
+      emb, { timeout: 10000 },
+    );
+    await sleep(400);
+    const hintAfterClearToBaseline = await hintShown();
+    check(
+      "系统设置：清除向量模型覆盖、回落到配置文件里的另一个模型 → 同样提示强制重嵌",
+      hintOnBaseline === false && hintOnOverride && hintAfterClearToBaseline
+        && puts.at(-1)?.embedding === null,
+      JSON.stringify({ hintOnBaseline, hintOnOverride, hintAfterClearToBaseline, lastPut: puts.at(-1) }),
+    );
+    // 收尾：撤掉基线，后续段落回到没有模型基线的 serve
+    await ctx.serve.stop();
+    ctx.serve.extraToml = [];
+    await ctx.serve.start();
     await new Promise((r) => rerankFake.close(r));
     await page.screenshot({ path: path.join(shots, "console-settings.png"), fullPage: true });
     await page.context().close();
