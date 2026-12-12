@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace 6 crates（core/serve/mcp/cli/dream 改动五处）；tokio interval 调度；rmcp 3.12 宏工具。
 
-**Spec:** `docs/specs/2026-12-01-lingtai-m96-prospective-memory-design.md`（用户两轮裁定后的终稿——冲突时以 spec 为准）
+**Spec:** `docs/archive/specs/2026-12-01-lingtai-m96-prospective-memory-design.md`（用户两轮裁定后的终稿——冲突时以 spec 为准）
 
 ## Global Constraints
 

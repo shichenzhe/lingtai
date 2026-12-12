@@ -3,16 +3,19 @@
 English | [简体中文](frozen-contracts.zh-CN.md)
 
 > **Authority change**: LingTai is unpublished; per ruling D2 (2026-12-02, see
-> `docs/specs/2026-12-02-lingtai-ddd-restructure-design.md`) all former freeze
+> `docs/archive/specs/2026-12-02-lingtai-ddd-restructure-design.md`) all former freeze
 > clauses are lifted. This file now records the era's contract surface and the
 > design rulings that survive on their merits. The old freeze text lives in git
 > history.
 
 ## The gate (every batch)
 
-1. `scripts/test-all.sh` rc=0 (colima PG matrix up; 2h budget), `cargo clippy
+1. `scripts/test-all.sh` rc=0 (four stages — workspace tests / examples /
+   clippy / fmt; colima PG + LDAP matrix up; 2h budget), `cargo clippy
    --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`,
-   `scripts/accept-m3.sh` green.
+   `scripts/accept-m3.sh` green. Changes to `static/`, the `/app`, `/static`,
+   `/login` routes, or the OAuth authorization flow additionally run
+   `scripts/ui-verify.sh` (browser-level; not part of test-all).
 2. **Zero behavior drift for structural batches**: batches 1-13 move and
    reorganize code; observable behavior must stay byte-equivalent (existing
    tests green, unchanged in meaning). Test *reduction* happens only in batch 14
@@ -46,8 +49,30 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    `graph_hits` deliberately consumes the graph **outside** ranking.
 2. **`/api/stats` dream segment carries exactly six keys** (encode / audit / upgrade / merge / decay / quality — kept as a stable consumer surface; the former accept-m7 five-key lock lives here, extended by the additive `quality` key on 2026-12-08).
 3. **Baseline semantics** (former accept-m1): save returns a ULID (last stdout
-   line); writes land pending-review by default; dream's four auto-approve
-   pipelines go straight to active with version-chain rollback + event audit
-   as the safety net.
+   line); REST save / MCP `memory_add` land pending first and reach active
+   only by (a) human approval, (b) the auto-review policy — explicit
+   `[governance] auto_approve_min_confidence`, or a default-injected min=0.5
+   on unauthenticated deployments (auth chain not mounted) when the key is
+   unset; with no confidence judge available the confidence defaults to 0.5,
+   so there non-procedural writes auto-approve in the same call (procedural
+   writes are exempt; a failed judge call leaves the row pending) — or (c)
+   dream's four auto-approve pipelines, which go straight to active with
+   version-chain rollback + event audit as the safety net.
 4. **Dual-backend equivalence**: identical behavioral semantics on SQLite and
    PG, locked test-by-test. This is the refactoring safety net and stays.
+
+## Recorded MCP wire exceptions
+
+The MCP wire invariant is "tool signatures and parameter shapes do not
+change; new capabilities arrive as additive keys". These are the recorded
+deviations from it — the only ones sanctioned:
+
+- **`memory_search` return envelope**: the structured output used to be a bare
+  `Vec<MemoryDto>` array. An array cannot take additive keys, so the envelope
+  became an object — `{hits, graph_hits?, transcript_hits?, retrieval?}`
+  (absent keys rather than empty values). Tool name, parameter names, and the
+  hits-entry shape are untouched; legacy index-style consumers adapt via
+  `.hits`.
+- **`memory_search` parameters `since` / `until`** (optional, added with M99;
+  RFC3339 with timezone, closed interval on `created_at`, same semantics as
+  REST `/api/search`).

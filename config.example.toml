@@ -31,14 +31,14 @@ role = "all"                # 集群角色："all"（缺省，单实例全功能
                             # 本键（env > toml）；未知取值启动报错
 rate_limit_per_min = 0     # per-user 固定窗限流：60s 内每 token 指纹的最大
                             # 请求数（/api/* 与 /mcp 一层覆盖；超限 429 +
-                            # Retry-After + X-RateLimit-Limit/Remaining 头）
+                            # Retry-After + X-RateLimit-Limit/Remaining 头）；
+                            # 0 = 关（缺省不挂限流层）；无鉴权部署无 token
+                            # 可分恒放行。hooks 轮询形态建议 ≥300
 rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101）：60s 内
                             # 每 peer IP 最大请求数（仅计三通道均无凭据的
                             # 请求；0 = 关）；生效依赖 serve 注入 peer addr
 metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不挂载，
-                            # 404 形态；指标族见 docs/api.md §1.7）；
-                            # 0 = 关（缺省不挂限流层）；无鉴权部署无 token
-                            # 可分恒放行。hooks/watch 轮询形态建议 ≥300
+                            # 404 形态；指标族见 docs/api.md §1.7）
 
 # 多用户账号：历史 [auth] tokens/admins 配置段已移除——任何 [auth] 段
 # （含空段）启动即报错（段内仅允许 ldap/oauth 子键，其余键 TOML 解析
@@ -87,7 +87,9 @@ backend = "sqlite"          # 存储后端："sqlite"（缺省，单机零配置
                             # 不回退缺省
 data_dir = "./data"         # 本地数据根：sqlite 库文件 + backups/ 快照 +
                             # tantivy 逃生舱索引（PG 形态下库在远端，本目录
-                            # 只承载后两者）
+                            # 只承载后两者）；另承载 secrets.key（Web UI 保存的
+                            # 模型接入设置的加密主密钥，须随库备份）、
+                            # imgcache/ 与 imgraw/（会话图片缓存与原料）
 
 [storage.postgres]          # 仅 backend = "postgres" 时消费（sqlite 形态下
                             # 解析为缺省值，不生效）
@@ -136,8 +138,8 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 # ---- LLM 能力（能力段——降级铁则：段缺失 = 能力关闭不报错：检索退化纯
 # BM25、dream/生成物 LLM 级自动跳过〔启动单次 warn 不刷屏〕） ----
 # 五个槽位也可不写在这里、改在 Web UI「系统设置」（/app/settings）填写：
-# 存库加密、按槽整份覆盖下面的配置段，保存后即时热加载生效（见
-# docs/api.md §1.8）。单机自托管也可先不配——需要模型能力时再在界面上填。
+# 存库加密、按槽整份覆盖下面的配置段，保存后即时热加载生效——处理请求的
+# 进程立即换新，其余 serve 进程约 30 秒内收敛（见 docs/api.md §1.8）。单机自托管也可先不配——需要模型能力时再在界面上填。
 
 # [security]             # 机密主密钥（可选）——加密「存库机密」，目前是上面
 # secrets_key = "<64 位 hex 或 base64 的 32 字节>"
@@ -247,7 +249,11 @@ promote_confidence_floor = 0.7  # L1 晋升低置信人审阈值：LLM 判 worth
                             # 启动报错
 generalize_confidence_floor = 0.8  # L2 泛化低置信人审阈值（比 L1 严——
                             # team 广播面更宽，误泛化代价更高）；钳 [0,1]；
-                            # NaN 启动报错
+                            # NaN 启动报错。仅下一键 = false 时才决定 L2 落点
+# generalize_require_approval = true  # L2 泛化恒人审开关（缺省 true）：
+                            # 泛化产物恒落 team 库 pending 等人批；false 回
+                            # 旧径——confidence ≥ 上一键阈值直接 active，
+                            # 否则 pending
 promote_dedup_sim = 0.6    # 目标库前置查重相似度下限（L1/L2 共用）：目标库
                             # knn top-1 余弦 ≥ 此值 → deduped 跳过（不重写
                             # 等价内容）；钳 [0,1]；NaN 启动报错
@@ -289,22 +295,27 @@ window_days = 7             # 信号新鲜度窗（天，窗外不计——防�
 [governance]
 require_approval = []       # 要求审批的 scope 模式列表（前缀匹配语义与检索
                             # scope 尾星一致：team:* 命中 team:eng，无尾星
-                            # 按精确等值）：命中列表的新写入（watch push 的
-                            # 新 source 分支）落 pending 进人工审核；REST
-                            # save / MCP memory_add 恒 pending（审核队列
-                            # 语义，与本门禁无关）；超管同受门。空列表 =
-                            # 现状直通
-# 用户写入面自动审（可选键——缺省不写 = 关，恒 pending）：
+                            # 按精确等值）：本门禁的唯一消费点是
+                            # upsert-by-source 的新 source 分支（`lingtai
+                            # memory import` 的服务端落点）——命中落 pending
+                            # 进人工审核、未命中落 active；该路由的 update
+                            # 分支与 REST save / MCP memory_add 不经本列表
+                            # （后者走各自的 pending / 自动审门，见下）；
+                            # 超管同受门。空列表 = 现状直通
+# 用户写入面自动审（可选键）：缺省不写时——鉴权开启（auth_token 在场）=
+# 关，恒 pending；无鉴权部署缺省注入 min=0.5（系统判定置信度 ≥0.5 的
+# 非 procedural 写入自动批 active，显式配置优先）：
 # auto_approve_min_confidence = 0.8    # 主开关：落 pending 后
 #                          # confidence ≥ 阈值自动批 active（procedural 恒
 #                          # 豁免——SKILL.md 投影直达执行面；版本链可回滚 +
 #                          # memories.approved 审计）。阈值比较的是系统判定
-#                          # 的置信度——请求里自报的 confidence 不采信
+#                          # 的置信度——请求里自报的 confidence 不采信；
+#                          # 无判定器时置信度取缺省 0.5，判定失败留 pending
 # judge_confidence = true # 写入面置信度判定（缺省开）：配了 [llm.chat] 时由模型
 #                          # 在写入当次给分；关掉或没有主模型 = 取缺省 0.5。
 #                          # 判定失败不自动批准（留在待审）
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
-#                          # top-1 分数 ≥ 此值 → 留人审（分数未归一，校准走
+#                          # top-5 任一分数 ≥ 此值 → 留人审（分数未归一，校准走
 #                          # /api/stats auto_review 质量三键回流）
 # dream 全自动失效（M101，缺省 false = decay 硬提议/feedback 隔离落
 # conflict 进人审——现状零漂移）：true 时直通 Archived（落款前缀不变，
@@ -338,12 +349,12 @@ exposure_log = true           # 检索曝光记档（spec 2026-12-08-exposure-si
                              # 用户面检索（REST /api/search 与 MCP
                              # memory_search）每次落一条 memory.exposed 事件
                              #（带 rank 的曝光分母——去偏/FSRS 燃料）；false =
+                             # no-op（events 增速的运维逃生舱）
 confidence_hint = true       # 检索低置信元信号（spec 2026-12-08-confidence-hint）：
                              # thin（返回 < 3）时响应附 retrieval 键；false = 恒缺席
 rerank_score_min = 0.0        # rerank 分数门阈值：精排 top 分 < 此值 → hint 加
                              # rerank_score；缺省 0 = 门关（tei/cohere 分数域
                              # 不同，校准后开——未校准不装门）
-                             # no-op（events 增速的运维逃生舱）
 recency_weight = 0.1        # recency 加权强度 w_r：融合分（及纯 BM25 降级
                             # 路径分）乘 1 + w_r·exp(-days_ago/τ) + w_c·
                             # confidence 后重排（只改相对序，不改召回集）；
@@ -383,8 +394,8 @@ hybrid_recall = 30          # hybrid 两路召回条数（缺省 30 = 召回窗�
                             # 在场的 over-fetch 窗仍受 CAP 200 钳制；负值/
                             # 非整数解析即拒
 transcript_enabled = false  # transcripts 段检索通道总开关：true 时段通道
-                            #（BM25+向量独立融合 + 会话级两级重排 + token 预算
-                            # 尾裁）就绪，/api/search 与 memory_search 附
+                            #（BM25+向量独立融合 + token 预算尾裁）就绪，
+                            # /api/search 与 memory_search 附
                             # transcript_hits 原文证据层包络（不与 memory
                             # 通道跨层 RRF）；缺省关 = 通道整体关闭
 transcript_top_k = 20       # transcript 通道独立召回窗（transcript_hits 自带

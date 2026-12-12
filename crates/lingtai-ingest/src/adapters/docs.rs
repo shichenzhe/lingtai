@@ -1,7 +1,7 @@
 //! 本地目录文档摄取 adapter（spec
-//! docs/specs/2026-11-28-lingtai-m74-docs-ingest-design.md；
+//! docs/archive/specs/2026-11-28-lingtai-m74-docs-ingest-design.md；
 //! `.pdf` 扩展 spec
-//! docs/specs/2026-11-28-lingtai-m87-pdf-ingest.md）。
+//! docs/archive/specs/2026-11-28-lingtai-m87-pdf-ingest.md）。
 //!
 //! 递归吃 `.md` + `.pdf`（扩展名大小写不敏感——快审 F6：.PDF/
 //! .Md 常见于扫描件与跨平台）；`.md` 整文件一 RawSegment（一条

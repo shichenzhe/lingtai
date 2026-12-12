@@ -31,7 +31,7 @@
     <rect x="60" y="304" width="560" height="68" rx="10" fill="#E8F0FE" stroke="#4285F4" stroke-width="1.5"/>
     <rect x="78" y="320" width="92" height="36" rx="8" fill="#4285F4"/>
     <text x="124" y="344" font-size="14" font-weight="bold" fill="#FFFFFF" text-anchor="middle">L2 提炼</text>
-    <text x="188" y="343" font-size="13" fill="#202124">lingtai-dream：十级 pass 离线固化</text>
+    <text x="188" y="343" font-size="13" fill="#202124">lingtai-dream：十一 pass 离线固化</text>
   </g>
 
   <!-- L1 服务 -->

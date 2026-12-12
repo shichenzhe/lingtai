@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust（axum HeaderMap 手动解析、clap 全局 flag）、原生 ES module JS、既有 `static_ui.rs` 文本断言测试惯例。
 
-**Spec:** `docs/specs/2026-12-02-lingtai-m97-i18n-bilingual-design.md`
+**Spec:** `docs/archive/specs/2026-12-02-lingtai-m97-i18n-bilingual-design.md`
 
 ## Global Constraints
 

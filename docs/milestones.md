@@ -1,7 +1,7 @@
-# Milestone Index (M1–M118 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-11)
+# Milestone Index (M1–M118 + DDD restructure batches 0–16 + the unnumbered batches through 2026-12-12)
 
 > Nature: **a one-line-per-entry index** (theme + landing), not a narrative archive — the
-> facts, ruling chains, and process detail behind each line live in `docs/specs/` (design
+> facts, ruling chains, and process detail behind each line live in `docs/archive/specs/` (design
 > decisions), `.superpowers/sdd/` (implementation ledgers), and git history; on conflict,
 > the code and the live docs/ panels are authoritative. Chinese counterpart:
 > [milestones.zh-CN.md](milestones.zh-CN.md).
@@ -11,7 +11,7 @@
 | Milestone | Theme | Landing |
 |---|---|---|
 | M1 | Personal loop: core/serve/CLI/local gateway + full Claude Code integration (two-machine shared-memory acceptance) | spec §10 (agent-memory-hub-design) |
-| M2 | Dream distillation pipeline + full tool integrations + UI edit/review/rollback + watch two-way sync + vectors & reranker | spec §10 |
+| M2 | Dream distillation pipeline + full tool integrations + UI edit/review/rollback + watch two-way sync (later removed — `lingtai watch` retired 2026-12-11) + vectors & reranker | spec §10 |
 | M3 | Team phase-in + storage-backend abstraction (the SQLite/PG dual-backend contract takes shape) | spec §12.1 |
 | M4 | KNN pre-filter dual track (pgvector SQL pushdown / sqlite-vec window expansion) + doctor backend probe header | sdd 2026-11-16-m4-followup |
 | M5 | Third distillation tier + merge proposals + retrieval weighting | spec §12.2 |
@@ -53,17 +53,17 @@
 | M41 | MCP robustness trio: poison-pointer isolation / default_user propagation / direct identity | spec §12.37 |
 | M42 | Small-pool quartet: run() anchor / constructor slimming / archived pinning / verification hardening | spec §12.38 |
 | M43 | On-write cross-check: contradiction discovery at write time | spec §12.39 |
-| M44 | Parallel double line: project-promotion pipeline (personal→project→team) + MMR diversity rerank | spec §12.40/§12.41 |
+| M44 | Parallel double line: project-promotion pipeline (personal→project→team) + MMR diversity rerank (the MMR stage later removed, 2026-12-02 — judged negative on the real corpus) | spec §12.40/§12.41 |
 | M45 | Deferred-pool trio: vectors_for batch port / BM25 token safety / run() anchor | spec §12.42 |
 | M46 | Memory handoff (cross-session / cross-person knowledge transfer ledger) | spec 2026-11-24-m46 |
 | M47 | Entity graph — the Mem0 consumption shape, LingTai implementation (graph-2.0 criterion-A user reversal) | spec 2026-11-24-m47 |
 | M48 | Team visibility tiers (substr byte order / four ceiling closeouts) | merge 8e5d6a2 |
-| M49 | Cluster roles | merge (incl. watch root-cause fix 51bd9dd) |
+| M49 | Cluster roles | merge (incl. watch root-cause fix 51bd7dd) |
 | M50 | LDAP login (four forms / multi-token v16 / login three faces) | merge d566cb7 |
 | M51 | Agent self-edit proposals (gated proposal → human-approved single-transaction apply) | merge 3bc1e37 |
 | M52 | Feedback signals (binary signal onto events + two-pass aggregation) | merge a6e77e3 |
 | M53 | Transcript search (transcripts query face + summary projection) | merge 44a2d58 |
-| M54 | Security hardening (TTL v17 / startup warnings / cookie Secure / nginx $uri) | merge bf7f4ce |
+| M54 | Security hardening (TTL v17 / startup warnings / cookie Secure / nginx $uri) | merge bf7f4dc |
 | M55 | Skill artifacts (gen skill-md third target) | merge 15ef8cb |
 | M56 | User export / layered erasure (GDPR dual formats) | merge da26a8e |
 | M57 | Entity aliases + as-of snapshot reads (alias table v18 / three-level same-judgment) | merge e9a023c |
@@ -72,7 +72,7 @@
 | M60 | NL time parsing (rewriter dual product / TIME: line fail-open) | merge 6acbd81 |
 | M61 | Guard retry (M20 half-open residue false-red cured) | merge f7178eb |
 | M62 | Composite filtering (/api/search type/scope multi-value + MemFilter Vec) | merge 8703c90 line |
-| M63 | install expansion (targets 3→5: gemini-cli + opencode) | merge 3a5b367 |
+| M63 | install expansion (targets 3→5: gemini-cli + opencode) | merge 5a3b367 |
 | M64 | Webhook egress (v19 table + pull-cursor delivery + HMAC) | merge 5f27f57 |
 | M65 | pgsearch drop-order closeout (fields drop in declaration order) | merge (M62 IMP-1) |
 | M66 | Harness field-order fix (M65 same-direction 3 lines) | merge |
@@ -93,7 +93,7 @@
 | M81 | refresh_token (OAuth authorization-code flow complete + rotate-on-use replay protection) | merge a697993 |
 | M82 | LLM config expansion (chat_small discriminate routing + vision VLM) | merge 30e8082 |
 | M83 | Transcripts retention (tombstone / hard default 30 days / two-tier exemptions) | merge 4b1b399 |
-| M84 | Public-benchmark readings closeout (LoCoMo/lme six-class stratification + r@20 three-corpus cross-confirmation) | docs/testing.md §1.1 |
+| M84 | Public-benchmark readings closeout (LoCoMo/lme six-class stratification + r@20 three-corpus cross-confirmation) | docs/testing.md §2.1 |
 | M85 | Memory TTL (expires_at read-side dynamic invisibility + partial-index gate) | merge f0b9101 |
 | M86 | Group-A governance pack (A2/A3/A4/A6/A7 seven tasks) | merge ee63ea0 |
 | M87 | PDF ingestion (pdf-extract multi-segment chunking) | merge 7b0ef50 |
@@ -105,15 +105,15 @@
 | M93 | Debt pack (five-line Minors cleared + M85 real defect fixed) | merge 6f9dd49 |
 | M94 | rmcp upgrade (0.6.4→3.12, four zero-drift repairs) | merge e325361 |
 | M95 | Skills supply face (skills/resources four methods direct-fed + subscription notifications) | merge ab79fcc |
-| M96 | Prospective memory (trigger_at/fired_at + REST ack/due + mem_ack) | merge 8feca11 |
-| M97 | Bilingual i18n (Web UI + CLI dual-language + core primitives + rust-i18n) | merge 78a1ba5 |
-| M98 | Observability base (`/metrics` Prometheus face + LLM token meters + eval latency keys + lenient judge arm) | branch m98-observability |
-| M99 | Retrieval filters (MCP `memory_search` since/until additive keys + REST `tags=` multi-value — list SQL push-down / search candidate-side filtering) | branch m99-retrieval-filters |
-| M100 | Entity management face (R4-A3 — REST entities-admin four: listing/detail + manual alias link/unlink with provenance; role-tiered gates + `entities.alias_*` events + Web UI entities page) | branch m100-entity-management |
-| M101 | Governance UX pack (round3 §八 A5 four-step: dream full-auto opt-in `auto_invalidate` + audit contradictory confidence floor + veto loop with stats `invalidation` segment — plus C-batch: status-batch UI + `/api/me` self-service face + auth-fail audit `user.login_failed` + anonymous rate limit `rate_limit_anon_per_min`) | branch m101-governance-ux |
-| M102 | Write-surface atomic extraction (R4-D1: `extract_on_add` splits long bodies into N self-contained facts via LLM, all through the pending gates, raw body not stored, additive `extracted_ids`; fail-open fallback) + R4-D2 session image backfill (claude-code JSONL inline images ride `RawSegment.images`, raw bytes under `<data_dir>/imgraw`, shared describer+cache appends onto the M70-frozen placeholder lines — multimodal three-step closes) | branch m102-atomic-extract |
-| M103 | Deployment ecosystem (R4-E1..E4: multi-arch Docker image on ghcr.io via the release pipeline + team ParadeDB compose sample + systemd unit with the fail-closed restart runbook + S3 offsite-backup and IM-webhook recipes + `memory import` mem0/openmemory formats) | branch m103-deploy-ecosystem |
-| M104 | Memory-security narrative + public-caliber cross-reference (round5 b24, zero code: architecture §8.4 poisoning-defense matrix — the industry's four defense directions mapped to LingTai mechanisms plus the LingTai-specific untrusted-source row, signing ruled out by threat model; testing §2.1 industry public-readings table with the cognee-eval existence correction — every public LoCoMo number is a self-report; README/integrations poisoning lines) | branch m104-memory-security-narrative |
+| M96 | Prospective memory (trigger_at/fired_at + REST ack/due + reminder_ack) | merge 8feca11 |
+| M97 | Bilingual i18n (Web UI + CLI dual-language + `lingtai-types::i18n` primitives + rust-i18n) | c9daa71 (the series' last commit on main — the original merge became unreachable in the history rewrite) |
+| M98 | Observability base (`/metrics` Prometheus face + LLM token meters + eval latency keys + lenient judge arm) | merge 8155512 |
+| M99 | Retrieval filters (MCP `memory_search` since/until additive keys + REST `tags=` multi-value — list SQL push-down / search candidate-side filtering) | merge 68bc5fb |
+| M100 | Entity management face (R4-A3 — REST entities-admin four: listing/detail + manual alias link/unlink with provenance; role-tiered gates + `entities.alias_*` events + Web UI entities page) | merge d782391 |
+| M101 | Governance UX pack (round3 §八 A5 four-step: dream full-auto opt-in `auto_invalidate` + audit contradictory confidence floor + veto loop with stats `invalidation` segment — plus C-batch: status-batch UI + `/api/me` self-service face + auth-fail audit `user.login_failed` + anonymous rate limit `rate_limit_anon_per_min`) | merge 6e720a7 |
+| M102 | Write-surface atomic extraction (R4-D1: `extract_on_add` splits long bodies into N self-contained facts via LLM, all through the pending gates, raw body not stored, additive `extracted_ids`; fail-open fallback) + R4-D2 session image backfill (claude-code JSONL inline images ride `RawSegment.images`, raw bytes under `<data_dir>/imgraw`, shared describer+cache appends onto the M70-frozen placeholder lines — multimodal three-step closes) | merge a7db140 |
+| M103 | Deployment ecosystem (R4-E1..E4: multi-arch Docker image on ghcr.io via the release pipeline + team ParadeDB compose sample + systemd unit with the fail-closed restart runbook + S3 offsite-backup and IM-webhook recipes + `memory import` mem0/openmemory formats) | merge ad653b8 |
+| M104 | Memory-security narrative + public-caliber cross-reference (round5 b24, zero code: architecture §8.4 poisoning-defense matrix — the industry's four defense directions mapped to LingTai mechanisms plus the LingTai-specific untrusted-source row, signing ruled out by threat model; testing §2.1 industry public-readings table with the cognee-eval existence correction — every public LoCoMo number is a self-report; README/integrations poisoning lines) | merge 494700a |
 | M105 | On-write cross-check supersede ruling hardened: same-slot doctrine + time-inversion guard in the sixth ruling (StaleBench's two conservative criteria productized; prompt v2 — same subject/same slot + event_date precedence, JSON contract byte-identical) | merge fa0b859 |
 | M106 | encode redact awareness addendum — the root fix for the sensitive-zero-yield gap (the model-cognition side; final form M106c: self-explaining markers + system addendum + user-note prefix, 3/3 revived) | merge 6507be1 (+ a6a5966) |
 | M107 | Review-loop pack — adjudication out of the black box (round7 R7-A/C: conflicts inline both-side snapshots + review dual-column compare card and keyboard flow + backlog badge) | merge 2fe979b |
@@ -131,32 +131,34 @@
 
 ## 2. The DDD restructure and follow-up batches (batches 0–16, 2026-12-02 → 2026-12-06)
 
-Authoritative spec: [2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
+Authoritative spec: [2026-12-02-lingtai-ddd-restructure-design.md](archive/specs/2026-12-02-lingtai-ddd-restructure-design.md)
 (rulings D1–D5: balanced comment cleanup / full contract unfreezing / true-redundancy +
 parameterized tests / industry-granularity crate re-partition / plan-A domain-by-domain moves).
 
 | Batch | Theme | Landing (merge) |
 |---|---|---|
-| b0 | Contract unfreezing kickoff: archive 12 scripts retired + frozen-contracts rewritten to the restructure-era wording + CLAUDE.md three sections planted | 46720d9 |
-| b1 | lingtai-types crate (model/query/pointer moved in) | 5b3eff1 |
-| b2 | lingtai-store crate (backend/sqlite/pg + 13 narrow views + contract culling) | f1c8be1 |
-| b3 | Store dialect IR (query_ir/purge_ir) + sqlite migration two-phase fold | 04b6f0c |
-| b4 | lingtai-llm crate (chat/embed/rerank/config four ports, zero workspace deps) | 8775572 |
-| b5 | lingtai-memory crate (events 12 constants + MemoryService/LedgerService + hooks ports) | 506b8b4 |
-| b6 | lingtai-search crate (SearchEngine seven stages + SearchTuning 13-slot convergence) | f208686 |
+| b0 | Contract unfreezing kickoff: archive 12 scripts retired + frozen-contracts rewritten to the restructure-era wording + CLAUDE.md three sections planted | 6a128e0 |
+| b1 | lingtai-types crate (model/query/pointer moved in) | a7100ee |
+| b2 | lingtai-store crate (backend/sqlite/pg + 13 narrow views + contract culling) | a53a825 |
+| b3 | Store dialect IR (query_ir/purge_ir) + sqlite migration two-phase fold | e72137a |
+| b4 | lingtai-llm crate (chat/embed/rerank/config four ports, zero workspace deps) | 7e2df3d |
+| b5 | lingtai-memory crate (events 12 constants + MemoryService/LedgerService + hooks ports) | 95846d3 |
+| b6 | lingtai-search crate (SearchEngine seven stages + SearchTuning 13-slot convergence) | 44cede6 |
 | b7 | Dream tidied (common seven-item single-source + PASS_ORDER master table + four renames) | 021111a |
 | b8 | lingtai-graph crate (GraphBackend three impls + GraphService + hits) | bfad1b0 |
 | b9 | lingtai-identity crate (AuthStep chain + login_core + OAuth AS + LDAP) | e8d9f48 |
 | b10 | lingtai-ingest D1 comment cleanup (66 sites, all cleared) | be77410 |
 | b11 | MCP tool renames (nine-suite new names onto the wire + dual-form coverage tests) | 124cf2d |
-| b12 | Server domain split (src/api ten domains) + scheduler skeletonization (spawn_tick_loop) | — |
+| b12 | Server domain split (src/api ten domains) + scheduler skeletonization (spawn_tick_loop) | a18615f |
 | b13 | CLI noun-verb tree (16 vertices + args structs + eval axis split) | 3750c59 |
 | b13b | core retired — the 12-crate end state reached (facade moved to memory + shims cleared) | 73db354 |
 | b12b | Store large-file split (sqlite/ 17 + pg/ 16 two-layer + dual_tests 140 lifted) | 6bb4798 |
-| b14 | Closing cleanup batch (see the closeout narrative below) | this batch |
+| b14 | Closing cleanup batch (see the closeout narrative below) | a290491 |
 | b15 | Semantic correctness batch — rulings R-B15-1/2/3: default-visible set Active-only / no-auth auto-review floor 0.5 / L2 team generalize human gate (+ batch approve, outbox, 60s local gateway) | fa560a6 |
 | b15b | Deferred trio closeout — A4b review pagination + proposal badges + 409 existing_proposal_id / B2 encode per-row fail watermark (3-strike cap) / C2 dims-drift startup warn + periodic embed backfill | c65dfa7 |
 | b16 | Encode output-quality eval arm — `lingtai eval --encode-quality`: gold-corpus LLM-judge four-state scoring → three readings (gold_recall/precision/empty_case_pass), 19-case seven-kind gold (R-Q2 human-PR maintenance), `--draft-gold` drafting mode, readings never in CI (R-Q3); first reading 0.889/0.667/3/3 | aa207ce |
+
+Batches 0–6 cite their per-batch commits on main: the original merge commits became unreachable when that stretch of history was linearized (the cited commits carry the same trees).
 
 ### Batch-14 closeout narrative (2026-12-05)
 
@@ -186,14 +188,17 @@ The restructure ran with zero behavioral drift throughout (structural batches 1�
 controlled closeout (batch 14); every batch merged to main independently under the full
 gate (test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 green).
 
-## 3. The unnumbered batches (2026-12-07 → 2026-12-10)
+## 3. The unnumbered batches (2026-12-07 → 2026-12-12)
 
 Milestone numbering continued inside round6/7/8 (§1); the batches below landed in the
 same window without an M-number.
 
 | Batch | Theme | Landing (merge) |
 |---|---|---|
+| b29 engineering-efficiency pack | the 30-day PR-slowness analysis landed (zero product code): a pre-commit hook that rustfmt-normalizes staged `.rs` files (`.githooks/pre-commit`, activated per machine via `core.hooksPath`) + test-all per-stage timing lines with a total line and a startup WARN at host load1 > 4 (the IO-starvation false-hang form — a warning, never a failure) + the three ops notes rolled into testing.md §5.3 | 6408b9c |
+| b28 LME wide-window readings | readings completion (zero product code): the LongMemEval ×2-budget wide-window arm under the adjudicated aligned recipe — QA 0.3857 → 0.4714 (+8.6pp over the 16k-window T baseline; the wide-context gain reproduced on a second corpus) — plus the top-200 rung of the LME top-N curve (the Mem0-benchmark window form, QA 0.5095); rolled into testing.md §2.1 | 215485b, a478340 |
 | cross-domain borrowing, first wave | 30-day retrospective (the five anti-rework rules) + the adjudication-replay eval arm (`eval --adjudicate-replay`, a behavior gate for prompt-revision precedent adherence) + the monitor output telemetry gate | e0401dc |
+| exposure signals | search-exposure ledger + feedback provenance keys — every user-facing search (REST `/api/search`, MCP `memory_search`) appends one `memory.exposed` event carrying the per-hit rank (the denominator position-bias debiasing needs) and feedback events gain additive `rank` / `source` keys (the numerator provenance); the consumption half waits for signal volume; `[search] exposure_log = false` is the ops escape hatch | e0401dc (same merge as the cross-domain first wave) |
 | confidence hint | low-confidence retrieval meta-signal — thin + rerank score gates + the additive `retrieval` key on REST/MCP direct (default gate off) | 123b788 |
 | events retention | tiered events retention — whitelist windows + the `(kind, at)` index on both backends (schema v26 / PG v27) + the `events.pruned` self-audit; default `memory.exposed` 30d | 107aca6 |
 | quality audit | stratified-sampling quality audit — dream's eleventh pass (five strata × three booleans, read-only) + the `dream.quality` aggregate event + the stats sixth key (default off) | f2fd65f |
@@ -205,8 +210,8 @@ same window without an M-number.
 | retire-rust-ui | the Rust-side UI retired — graph/export ported to the static workbench, the OAuth consent page moved in, `static/` embedded at build time, the browser-level verification script | d6311ee |
 | fix-me-profile | the profile page explains instead of bouncing under the no-profile and auth-off identities | b98ff9e |
 | legacy-baggage + round9 webui | legacy-baggage fixes (OAuth refresh re-checks the account state, timeouts on the four hook commands, the cluster reference stack boots, MSRV raised to 1.91, `.env.example` tracked; the unknown-config-key and watch items were left open here and closed by the next row) + the management-console pack — system-judged confidence with no client-supplied score (`[governance] judge_confidence`), friendly scope labels on every surface, the standard dialog shell on all form modals, team & project entities (fixed prefix, required unique name, batch members, one team per project), a searchable kind picker for subscriptions, localized audit titles, an export scope picker, model access settings stored in the DB behind `/app/settings`, and no mixed-language copy | c88fa97 |
-| followup-decisions | the seven user rulings closed (unknown config keys fail fast, the bootstrap race root-caused behind the pg17-all sample image, the admin gate for reading/writing others' ledgers, syntax gate + node --check pitfall, `lingtai watch` removed) + the recommended pack: teammate names via `/api/me/peers`, `session ingest --follow` continuous capture with full-precision mtime watermarks, model-access settings hot-reload on save (all seven LLM client slots rebuilt in place, `restart_required` retired in production), and the error-message l10n verdict (protocol-layer English kept as the agent-facing contract) | 236b95f |
 | decisions follow-up (fix-followup-decisions) | the seven rulings closed out: every config struct rejects unknown keys (leftover keys fail startup by name); super admins read and write other users' transcripts (three-state read gate + a single write-side owner ruling); the cluster first-boot race fixed (a per-database boot lock, AGE graph creation under the same lock, the production sample moved to lingtai-pg17-all); `lingtai watch` removed (16 → 15 subcommands); a script-syntax gate before the browser suites start | 2a09ea3 |
+| recommended pack (second merge of the same branch) | the recommended pack: teammate names via `/api/me/peers`, `session ingest --follow` continuous capture with full-precision mtime watermarks, model-access settings hot-reload on save (the five settings slots — chat / chat_small / embedding / reranker / vision — take effect without a restart, every LLM client slot in the serving process rebuilt in place; the `restart_required` flag it kept was retired by the fix-llm-propagation batch below), and the error-message l10n verdict (protocol-layer English kept as the agent-facing contract) | 236b95f |
 | fix-peers-noauth | regression of the teammate-name directory fixed — `/api/me/peers` answers 401 without an identity by contract (the auth-off form), and the workbench fetched it through `api()`, so the sessions and handoffs pages (list and detail) bounced to `/login` (a 404 blank page in that form); the fetch now asks for the identity first, the pages suite's auth-off section covers the four consumer pages, and the ui-verify sandbox rule takes the real path so checkouts under a symlink work | 9f2a296 |
 | fix-llm-propagation | model-access settings propagate across processes — the hot reload only rebuilt slots in the process that handled the save, so the other api replicas and the worker kept the old config until restart; every serve process now re-reads the sealed DB document every 30 s (no decrypt or rebuild while it is unchanged, the settings GET syncs first), and `restart_required` is retired (the field is gone from GET/PUT/DELETE, DELETE answers `{}`, the restart banner and the pending badge are dropped) | 06e25e9 |
 | round10 webui | the settings page split into one tab per slot (source tags on the tabs, only the active card shown, the active tab kept in the URL, unsaved input kept across tab switches) and a request-shape dropdown on the reranker slot (TEI / Cohere, no model under TEI); saving no longer resets a stored `format` or drops a config-file key (absent keys inherit from the stored override, else the file baseline — the probe follows the same rule), and the system observability flags read the live state | 474583c |

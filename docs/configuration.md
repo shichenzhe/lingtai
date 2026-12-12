@@ -9,7 +9,7 @@ This document is the authoritative reference for every configuration **section /
 
 It is written for operators deploying or running a lingtai server and for anyone pointing the CLI at one.
 
-Reading order: the [surface overview](#configuration-surface-at-a-glance) is a one-table map of every section; §1–§15 are the per-section references (keys, defaults, semantics); §16 collects the degradation rules, deliberately-absent keys, and removals.
+Reading order: the [surface overview](#configuration-surface-at-a-glance) is a one-table map of every section; §1–§15 and §17–§18 are the per-section references (keys, defaults, semantics); §16 collects the degradation rules, deliberately-absent keys, and removals.
 
 ## Conventions
 
@@ -30,6 +30,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 |---|---|---|
 | `[server]` | listen address, bootstrap token, cluster role, cookie Secure flag, per-user rate limit | zero-config single node |
 | `[auth]` → `[auth.ldap]` / `[auth.oauth]` | identity sources: LDAP login, OAuth authorization server | both sub-sections absent = both off |
+| `[security]` | master key for secrets stored in the database (the model access settings) | unset = key file auto-created under the data directory at startup |
 | `[storage]` / `[storage.postgres]` / `[storage.graph]` | storage backend, BM25 channel, graph engine, guard probe | sqlite + local `./data` |
 | `[backup]` | rolling snapshots | on (300s interval, keep 24) |
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM capabilities | each section absent = that capability off |
@@ -41,6 +42,7 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | `[transcripts]` | raw-transcript retention | **on by default, 30 days** |
 | `[prospective]` | prospective-memory due-trigger scan | **on by default, 60s** |
 | `[monitor]` | dream output telemetry gate (SPC narrowed form) | **on by default, 600s** |
+| `[events_retention]` | events ledger tiered retention | **on by default, 86400s** |
 | `[search]` / `[search.type_weights]` | retrieval ranking parameters | tuned defaults, no LLM required |
 | `[mcp]` | MCP skills supply face (SEP-2640) | on (`skills_supply = true`) |
 | `[client]` (+ `[llm.vision]` in the client file) | CLI addressing, local gateway, offline cache | built-in defaults |
@@ -52,11 +54,11 @@ Reading order: the [surface overview](#configuration-surface-at-a-glance) is a o
 | Section.key | Default | Description |
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | Listen address |
-| `server.auth_token` | none | Bootstrap super-admin token (optional; doubles as the management channel for users-table multi-user mode). Omitted = auth off; a non-empty value = auth on for every surface (REST `/api`, MCP `/mcp`, Web UI); an **empty string fails startup**. Generate with `openssl rand -hex 32`; multi-user accounts are created by the super admin via `POST /api/users` |
+| `server.auth_token` | none | Bootstrap super-admin token (optional; doubles as the management channel for users-table multi-user mode). Omitted = auth off; a non-empty value = auth on for every surface (REST `/api`, MCP `/mcp`, Web UI); an **empty string fails startup**. Generate with `openssl rand -hex 32`; the value is charset-checked (ASCII letters/digits and `-._~+/=` only — anything else fails startup). With the key absent and a non-loopback bind (not `127.0.0.1` / `::1` / `localhost`) startup logs one warn: anyone who can reach the host reads and writes everything. Multi-user accounts are created by the super admin via `POST /api/users` |
 | `server.role` | `all` | Cluster role: `all` (default) / `api` (stateless read-scaling replica — holds no guard lock, spawns no schedulers) / `worker` (scheduler holder; behaviorally identical to `all` today). The `LINGTAI_ROLE` env var overrides (env > toml; unset/empty = no override; unknown value fails startup). Cluster roles are PG-only, and `api` rejects `bm25_backend="tantivy"`. See [docs/deployment.md](deployment.md) §7 Topology C |
 | `server.cookie_secure` | false | Login-cookie Secure flag: `true` appends `Secure` to the login cookie (both the `?token=` exchange and the `/login` form flows) — for HTTPS (TLS-terminated / reverse-proxied) deployments. Plain HTTP must not enable it (browsers reject Secure cookies and login breaks). See [docs/deployment.md](deployment.md) §5 |
 | `server.rate_limit_per_min` | 0 (off) | Per-user rate limit — mechanics in §1.1 |
-| `server.rate_limit_anon_per_min` | 0 (off) | Anonymous rate limit: throttles only requests whose all three credential channels are empty, on the programmatic prefixes `/api` `/mcp` `/oauth` `/.well-known` (the static UI face stays passthrough — a browser loading css/js is never throttled); same 60s fixed-window / 429 + headers mechanics as the per-user limiter, keyed by peer IP. Needs the peer-address extension — the real serve always mounts it; in-process tests without it fail open. The 429 hit count surfaces in stats `auth.anon_throttled` |
+| `server.rate_limit_anon_per_min` | 0 (off) | Anonymous rate limit: throttles only requests whose all three credential channels are empty, on the programmatic prefixes `/api` `/mcp` `/oauth` `/.well-known` (the static UI face stays passthrough — a browser loading css/js is never throttled); same 60s fixed-window / 429 + headers mechanics as the per-user limiter, keyed by the connection's peer IP (`X-Forwarded-For` is not read). Mounted only when auth is on (`server.auth_token` present) — it wraps the auth middleware, which a no-auth deployment does not have. Needs the peer-address extension — the real serve always mounts it; in-process tests without it fail open. The 429 hit count surfaces in stats `auth.anon_throttled` |
 | `server.metrics_enabled` | true | Prometheus `/metrics` endpoint: `true` installs the global metrics recorder and mounts `GET /metrics` (Prometheus text format; auth on → 401 without credentials, same as `/api/*`); `false` skips installation and the route is not mounted (404 shape). Metric families and the cardinality guard are in [docs/api.md](api.md) §1.7. Counters are process-lifetime — scrape-side `rate()` handles restarts |
 
 Minimal customization example (the full annotated key reference is `config.example.toml`):
@@ -70,17 +72,18 @@ bind = "0.0.0.0:8420"
 ### 1.1 Rate limiting in detail (`server.rate_limit_per_min`)
 
 - Quota model: max requests per **60s fixed window per token fingerprint** (key = first 16 hex of sha256(token)). Token extraction shares the auth channels (Bearer / `X-Lingtai-Token` / cookie) — no identity-table lookup; the super admin is not exempt.
-- Scope: one middleware layer covers `/api/*` + `/mcp` (an HTTP-level 429 transport guard — the MCP wire itself is unchanged).
+- Scope: one middleware layer covers `/api/*` + `/mcp` (an HTTP-level 429 transport guard — the MCP wire itself is unchanged); the OAuth endpoint group mounts the same layer on its own sub-router.
 - Over quota → `429` + `Retry-After: <seconds to window end>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`; while enabled, the Limit/Remaining pair is attached to every counted response.
 - **0 = off** — no middleware mounted, zero headers, zero behavior drift. Requests carrying no token always pass through (no key to count, no headers).
+- Counters are process-local state: in a cluster every replica keeps its own window, so a client spread over N replicas gets about N× the configured quota.
 - Recommended ≥ 300/min for hooks polling shapes.
 
 ### 1.2 Anonymous rate limiting (`server.rate_limit_anon_per_min`)
 
-- Second window on the same `RateLimitStack`, keyed by **peer IP** (from the axum `ConnectInfo` extension; absent → pass through, fail open). Requests carrying any credential (Bearer / `X-Lingtai-Token` / cookie) are exempt — this window only counts fully anonymous traffic.
+- Second window on the same `RateLimitStack`, keyed by **peer IP** (from the axum `ConnectInfo` extension; absent → pass through, fail open). The peer address is the TCP peer — `X-Forwarded-For` is not read, so behind a reverse proxy every anonymous request shares the proxy's single window. Requests carrying any credential (Bearer / `X-Lingtai-Token` / cookie) are exempt — this window only counts fully anonymous traffic.
 - Scope: mounted **outside** the auth middleware (the inner layer never sees credential-less requests — the outer 401 has already retired them), covering only the programmatic prefixes `/api` / `/mcp` / `/oauth` / `/.well-known`; the static UI face passes through untouched (a browser fetching css/js sends no credentials).
 - Response shape and headers identical to the per-user limiter; every 429 increments the stats `auth.anon_throttled` counter.
-- **0 = off** (default) — the anon limiter is not even constructed, zero drift.
+- **0 = off** (default) — the anon limiter is not even constructed, zero drift. With auth off (`server.auth_token` absent) it is not mounted either, whatever the value — the layer wraps the auth middleware.
 
 Auth-failure observability rides the same stack (no config key): with auth on, a 401 answer to a request that **did** carry a token lands a throttled `user.login_failed` audit event — at most one per token fingerprint per 5-min window (payload `{reason:"invalid_token", count, token_fingerprint}`, repeats counted in `count`, never the token itself); the live window total surfaces in stats `auth.invalid_token_5m`.
 
@@ -102,13 +105,13 @@ Removed legacy surface:
 
 ### 2.1 LDAP identity source ([auth.ldap])
 
-The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The section presupposes `server.auth_token` being present: without it the six rules below are still validated, but the server keeps running in no-auth mode — the auth chain is not mounted and the system config view reports auth mode `off`, with no warning about the section. The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
 | `auth.ldap.url` | `""` (empty) | LDAP server `ldap://host:389` or `ldaps://host:636` (TLS on connect); section present but url empty fails startup (rule 1) |
 | `auth.ldap.starttls` | false | STARTTLS negotiation on the plaintext port; mutually exclusive with `ldaps://` (rule 4) |
-| `auth.ldap.timeout_secs` | 5 | connect/bind/search timeout (a fresh connection per login, no pool) |
+| `auth.ldap.timeout_secs` | 5 | connect/bind/search timeout in seconds (clamped ≥1; a fresh connection per login, no pool) |
 | `auth.ldap.dn_template` | none | Direct-bind form: user DN template with the `{login}` placeholder (e.g. `uid={login},ou=people,dc=example,dc=com`) — no service account needed |
 | `auth.ldap.service_dn` | none | Search form: service account DN for the pre-bind; legal without `service_password` (anonymous service bind), pairs with it when set |
 | `auth.ldap.service_password` | none | Service account password; present without `service_dn` fails startup (rule 6 — an orphan key is a config leftover) |
@@ -124,7 +127,7 @@ The whole section is optional — absent = the LDAP login capability is off (`/a
 5. No binding form at all (only `url`) → error (every login would be Unreachable);
 6. Orphan `service_password` without `service_dn` → error (the password only pairs with a service account DN).
 
-LDAP login behavior (pipeline, JIT provisioning, multi-token) is in [docs/architecture.md](architecture.md) §5; the login surfaces are in [docs/api.md](api.md).
+LDAP login behavior (pipeline, JIT provisioning, multi-token) is in [docs/architecture.md](architecture.md) §4.1 / §4.2; the login surfaces are in [docs/api.md](api.md).
 
 **Token TTL — optional per login, no global default key (deliberate)**:
 
@@ -158,7 +161,7 @@ token_ttl_secs = 3600                   # optional (this is the default)
 
 | Section.key | Default | Description |
 |---|---|---|
-| `security.secrets_key` | unset = `<data_dir>/secrets.key` | Master key that encrypts secrets stored **in the database** — today the model access settings saved from the Web UI (`/app/settings`, see [docs/api.md](api.md) §1.8). Value: 64 hex chars, or base64 of exactly 32 bytes. Unset = a key file is auto-created under the data directory (0600) on first use. **Back the key file up together with the database** — without the same key the stored settings cannot be decrypted (the service falls back to the config file and flags the document unreadable until it is re-saved). On multi-node deployments set the same explicit key on every node: the key file is per host, the database is shared |
+| `security.secrets_key` | unset = `<data_dir>/secrets.key` | Master key that encrypts secrets stored **in the database** — today the model access settings saved from the Web UI (`/app/settings`, see [docs/api.md](api.md) §1.8). Value: 64 hex chars, or base64 of exactly 32 bytes. Unset = a key file is auto-created under the data directory (0600) at startup. **Back the key file up together with the database** — without the same key the stored settings cannot be decrypted (the service falls back to the config file and flags the document unreadable until it is re-saved). On multi-node deployments set the same explicit key on every node: the key file is per host, the database is shared. An invalid value (not 64 hex chars / 32-byte base64) does not block startup: it logs one error, the stored settings stay unreadable (the file's `[llm.*]` stays in effect) and the settings face turns read-only (saves answer 503) until the key is fixed and the service restarted — the same when the key file cannot be created or read |
 
 ## 3. Storage ([storage] / [storage.postgres] / [storage.graph])
 
@@ -178,9 +181,11 @@ token_ttl_secs = 3600                   # optional (this is the default)
 
 | Section.key | Default | Description |
 |---|---|---|
-| `backup.strategy` | `snapshot` | Only `snapshot` is supported |
-| `backup.interval_secs` | 300 | Rolling-snapshot interval (seconds) |
-| `backup.keep` | 24 | Retention count |
+| `backup.strategy` | `snapshot` | Only `snapshot` is implemented: any other value draws one startup warn and snapshots still run |
+| `backup.interval_secs` | 300 | Rolling-snapshot interval (seconds; clamped ≥1 — 0 is not an off switch but a 1-second loop) |
+| `backup.keep` | 24 | Retention count (clamped ≥1 — at least the newest snapshot is kept) |
+
+There is no off switch: on scheduler-holding roles (`all` / `worker`) the loop writes the first snapshot right at startup and then one per interval; the `api` role runs no backups. On PG the snapshot is a `pg_dump -Fc` dump — the binary is looked up on `PATH`, override with the `PG_DUMP_BIN` env var; missing → one startup warn and every round is skipped (reads/writes unaffected).
 
 ## 5. LLM capabilities ([llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision])
 
@@ -191,18 +196,18 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `llm.chat.base_url/model/api_key` | none = capability off | Main chat model; also consumed from the same source by eval `--qa-judge`. `api_key` may be omitted (unauthenticated service) |
 | `llm.chat.enable_thinking` | not sent | Thinking-mode switch passed through as `chat_template_kwargs.enable_thinking`; disabling thinking is measurably much faster (Qwen3-family thinking models need `false` — otherwise the reply text stays in `reasoning_content` and the call counts as failed). Absent key = the request body is byte-identical (zero drift) |
 | `llm.chat_small.*` (`base_url/model/api_key/enable_thinking`) | none = discriminative passes ride the main model (zero drift) | Discriminative/extraction **small model** (main/auxiliary tiering) — a full independent ChatCfg shape. Unconfigured, or configured but invalid (unparseable base_url etc.), degrades with a single startup warn to the main `[llm.chat]` client (the same Arc instance — byte-identical behavior). Routing detail below |
-| `llm.embedding.base_url/model/api_key/dims` | none = pure BM25 retrieval | `dims` defaults to 1024 and must match the model's actual output — otherwise embedding writes are rejected by the dimension guard |
+| `llm.embedding.base_url/model/api_key/dims` | none = pure BM25 retrieval | `dims` defaults to 1024 and must match the model's actual output — otherwise embedding writes are rejected by the dimension guard. On an existing store the stored vector dimension is the source of truth: a `dims` that differs from it only draws one startup warn (new writes then miss their vectors and retrieval reports a dimension error — align `dims` or rebuild the store) |
 | `llm.embedding.query_prefix` | none = both faces bare text (zero drift) | Query-side instruction prefix for instruction-aware embedders (e.g. Qwen3-Embedding `"Instruct: …\nQuery: "`) — applied only to retrieval/query embeddings (`embed_queries`); the document face (ingest/backfill) stays bare per the vendors' passage-side convention |
 | `llm.reranker.base_url/api_key/format/model` | none = no re-ranking stage | Dual forms: `format` defaults `"tei"` / `"cohere"`; `model` is passed through only in the cohere form (omitted from the request when unset — TEI has no model concept); an unknown format fails startup with an explicit error; the settings page has a matching request-shape dropdown |
 | `llm.vision.*` (`base_url/model/api_key/enable_thinking`) | none = image references kept verbatim (zero drift) | VLM image description for docs ingestion + session image backfill — detail below |
 
-**Runtime override from the Web UI** — the five slots can also be filled in on the `/app/settings` page instead of the config file: the values are stored in the database (encrypted with the `[security] secrets_key` master key, §2.3) and **override the file section per slot as a whole**; the file stays the baseline, and clearing a slot's override returns to it. Saves **take effect immediately** on the serving process and reach every other process (the other api replicas, the worker) within about 30 seconds — each process re-reads the stored document on a 30 s tick and rebuilds its clients only when it changed; no restart; the embedding `dims` is locked to the store's vector dimension. Each slot has a "test connection" probe that sends one minimal real request without saving. The page is one tab per slot (the active tab lives in the URL as `#<slot>`, so links go straight to it); the reranker slot picks its request shape (TEI / Cohere) on the page and asks for no model in the TEI shape. A key left blank on save is inherited — from the previous stored override, else the config file — so editing only the endpoint of a slot that already has a key in the config file never drops the key.
+**Runtime override from the Web UI** — the five slots can also be filled in on the `/app/settings` page instead of the config file: the values are stored in the database (encrypted with the `[security] secrets_key` master key, §2.3) and **override the file section per slot as a whole**; the file stays the baseline, and clearing a slot's override returns to it. Saves **take effect immediately** on the serving process and reach every other process (the other api replicas, the worker) within about 30 seconds — each process re-reads the stored document on a 30 s tick and rebuilds its clients only when it changed; no restart; the embedding `dims` is locked to the store's vector dimension. Saves are validated before anything is written: every slot needs an http(s) `base_url`, the chat-shaped slots and embedding need a non-empty `model`, and a supplied embedding `dims` must equal the store's dimension — one failing slot rejects the whole save (400 naming the field). Each slot has a "test connection" probe that sends one minimal real request without saving. The page is one tab per slot (the active tab lives in the URL as `#<slot>`, so links go straight to it); the reranker slot picks its request shape (TEI / Cohere) on the page and asks for no model in the TEI shape. A key left blank on save is inherited — from the previous stored override, else the config file — so editing only the endpoint of a slot that already has a key in the config file never drops the key.
 
 **chat_small routing** (see [docs/architecture.md](architecture.md) §7): the **small** model serves audit / cross_check (the on-write hook inside encode) / entity / link / merge / promote; the **main** model serves encode summarization / upgrade / profile. The `dream scheduler started` log line carries an additive `chat_small` field showing which form is active.
 
 **vision detail**:
 
-- Endpoint shape: an OpenAI-compatible **multimodal** endpoint (the image rides the `image_url` data-URL part of the user message). Two faces share the same describer and cache: the `docs` agent's placeholder-line description on the incremental-ingest scheduler, and **session image backfill** — claude-code JSONL inline base64 images are re-attached to their `[图片 sha256=…]` placeholder lines and described (raw bytes always land under `<data_dir>/imgraw/` even without a describer, so description can be backfilled later); invalid config degrades with a single warn (images stay verbatim, the scheduler is not blocked).
+- Endpoint shape: an OpenAI-compatible **multimodal** endpoint (the image rides the `image_url` data-URL part of the user message). Two faces share the same describer and cache: the `docs` agent's placeholder-line description on the incremental-ingest scheduler, and **session image backfill** — claude-code JSONL inline base64 images are re-attached to their `[图片 sha256=…]` placeholder lines and described (raw bytes land under `<data_dir>/imgraw/` keyed by the original sha256 — only while `[llm.vision]` is configured; with no describer the backfill is not invoked and nothing is written); invalid config degrades with a single warn (images stay verbatim, the scheduler is not blocked).
 - Scope: markdown **inline relative-path** references only — `http(s)://` and absolute paths are skipped as-is; PDF files land as extracted text only (embedded images are not extracted).
 - Preprocessing (constants, not configurable): proportional downscale when the long edge >1568 + JPEG q85 re-encode; small images pass through byte-identical; GIF takes the first frame.
 - Thinking models need `enable_thinking = false` — otherwise the reply text stays in `reasoning_content` and the call counts as failed (fail-open keeps the original line).
@@ -220,10 +225,11 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `dream.merge_scan` | 1000 | Recent-active memory window scanned per round; 0 = merge pass off |
 | `dream.decay_soft_days` | 90 | Beyond this unaccessed age → confidence ×0.9 (floor 0.1; user/feedback types never decay); 0 = soft tier off |
 | `dream.decay_hard_days` | 180 | Beyond this age **and** conf<0.2 → conflict proposal for human ruling (never auto-archive); both params 0 = the whole decay tier off (decay is pure rules — runs even without `[llm.chat]`) |
+| `dream.decay_type_days.<type>.{soft_days,hard_days}` | (absent) | Per-type decay override table (2026-12-09): the three in-domain types (episodic / semantic / procedural) each get their own soft/hard window; both keys are mandatory in a type's sub-table. Effect: each row is judged by its own type's pair when present, otherwise by the global pair; the candidate window is the minimum of every enabled threshold (global + table); a type whose pair is 0/0 is never decayed; all values 0 = the whole tier off. **Default: table absent = pure global semantics, zero drift** (an uncalibrated implicit stratification is unauditable — configure from readings, e.g. episodic short-window / semantic long-window per industry consensus). Any other type key fails startup (`validate_decay_type_days`) — `user`/`feedback` never decay by store-contract ironclad rule |
 | `dream.feedback.rejected_floor` | 0 = off | Feedback-quarantine tier (11th pass): when the count of rejected `memory.feedback` signals per memory — deduplicated to distinct actors within `window_days` — reaches this floor, the active row is set to conflict and lands in the human adjudication queue (retrieval-hidden; resolve dismiss restores; cursor hysteresis prevents tug-of-war). 0 = whole tier off (the zero-drift default — feedback stays observation-only) |
 | `dream.feedback.actors_floor` | 2 | Distinct-actor floor for the same judgement (anti-brigading: one actor alone can never quarantine, however many rejections) |
 | `dream.feedback.window_days` | 7 | Signal freshness window — rejected signals older than this don't count (stale signals can't reopen a case) |
-| `dream.redact` | true | LLM-pipeline double filtering (input side + produced body); false = pass-through |
+| `dream.redact` | true | LLM-pipeline double filtering (input side: transcript text is redacted before it is sent; output side: produced memory title/body are redacted before they are stored); false = pass-through — what is sent to the LLM and what lands in the store is then the unredacted full text |
 | `dream.audit_on_write` | true | On-write audit contradiction hook (per-new-memory same-scope adjudication inside encode); false = hook fully short-circuited |
 | `dream.profile` | true | Profile-tier switch (per-owner user/feedback aggregation) |
 | `dream.invalidate_on_rewrite` | true | Session-rollback soft-invalidation linkage — when Rewrite re-captures, old source memories are batch-set to conflict (soft invalidation never deletes; manual rollback possible); false = the three-state verdict is still returned but no linkage |
@@ -231,9 +237,10 @@ Every `[llm.*]` section is optional — unconfigured = that capability off, neve
 | `dream.promote` | true | Promotion-tier master switch (false = the whole tier short-circuits; the default zero-drift is guaranteed by the ACL eligibility gate — deployments without project ACL rows see zero promote actions) |
 | `dream.promote_scan` | 500 | Per-round candidate cap (recent-active window, no watermark); 0 = tier off |
 | `dream.promote_confidence_floor` | 0.7 | L1 promotion low-confidence human-review threshold (out-of-range values clamp to [0,1]; NaN fails startup) |
-| `dream.generalize_confidence_floor` | 0.8 | L2 generalization human-review threshold (stricter than L1 — team broadcast surface is wider, mis-generalization costs more) |
+| `dream.generalize_confidence_floor` | 0.8 | L2 generalization human-review threshold (stricter than L1 — team broadcast surface is wider, mis-generalization costs more). It decides the L2 landing only while `generalize_require_approval = false`: confidence ≥ floor → active, below → pending |
+| `dream.generalize_require_approval` | true | L2 generalization always needs human approval: every L2 product lands in the team store as pending, whatever its confidence (pending rows stay out of retrieval until approved). `false` restores the confidence path governed by `generalize_confidence_floor` |
 | `dream.promote_dedup_sim` | 0.6 | Pre-write dedup similarity floor against the target store (shared by L1/L2 — top-1 similarity ≥ this skips the write) |
-| `dream.entity_graph.enabled` | **false** | Entity-graph master switch (cost gate — extraction is one LLM call per memory and there is no ACL-style eligibility gate to lean on). false = skip entirely without consuming the watermark (re-enabling resumes scanning from the watermark); enabled but no `[llm.chat]` = the pass self-skips with a single warn |
+| `dream.entity_graph.enabled` | **false** | Entity-graph master switch (cost gate — extraction is one LLM call per memory and there is no ACL-style eligibility gate to lean on). false = skip entirely without consuming the watermark (re-enabling resumes scanning from the watermark); enabled but no `[llm.chat]` = the pass self-skips with a single warn. The switch also gates the search-side `graph_hits` context block (§13): while off the key never appears; when on, it still anchors on an exact `personal:` scope only (prefix-star or no scope → empty) |
 | `dream.entity_graph.hops` | 1 | Entity adjacency traversal hop cap (query-surface parameter; clamped to 1..=2 to prevent deep-chain explosion) |
 | `dream.link.top_n` | 8 | Link-tier knn candidate neighbor count; 0 = that tier off |
 | `dream.link.sim_floor` | 0.35 | Link-tier candidate cosine floor (pure rule threshold — candidates are cheap and deterministic) |
@@ -244,12 +251,12 @@ Link-tier degradation: no `[llm.chat]` → candidates degrade to rule edges (wei
 
 | Section.key | Default | Description |
 |---|---|---|
-| `governance.require_approval` | `[]` = pass-through | Scope gate list — writes landing on a matching scope require approval. Matching is prefix-style: a trailing-star entry (`team:*`) matches all its children (`team:eng`); an entry without a star matches exactly |
+| `governance.require_approval` | `[]` = pass-through | Scope gate list — writes landing on a matching scope require approval. Matching is prefix-style: a trailing-star entry (`team:*`) matches all its children (`team:eng`); an entry without a star matches exactly. Consumed at one point only: the **new-source branch** of `POST /api/memories/upsert-by-source` (the server-side landing of `lingtai memory import`) — a hit lands pending, a miss lands active; that route's update branch, REST save and MCP `memory_add` are unaffected by this list |
 | `governance.judge_confidence` | `true` = on | Write-face confidence judging. REST save / MCP memory_add **never trust a client-supplied `confidence`**: with this on and `[llm.chat]` configured, one LLM call scores the memory on write and that score is stored (it then feeds `auto_approve_min_confidence`); with the switch off, or no chat model, the default 0.5 applies. A failed judge call keeps the default score **and** withholds auto-approval for that row (fail-closed — it stays pending). The Web UI offers no confidence input |
-| `governance.auto_approve_min_confidence` | unset = off | Confidence threshold for user-face auto-review. When set, REST save / MCP memory_add rows that land pending are auto-approved to active if the **system-judged** confidence `>= x` (actor `auto`, audit event `memories.approved` with reason `auto:confidence>=x`, version-chain snapshot for rollback). Procedural memories are always exempt (they project to SKILL.md and reach agent execution). Unset = current behavior, always pending. |
-| `governance.auto_approve_conflict_floor` | unset = off | Conflict pre-check floor (takes effect only together with `auto_approve_min_confidence`): before auto-approval, the top BM25 hit within the same scope (self-hit excluded, active rows only) with score `>= x` keeps the row pending for human review. BM25 scores are not normalized — calibrate `x` via the `/api/stats` `auto_review` quality metrics. |
-| `governance.extract_on_add` | `false` = off | Write-face atomic extraction. When true, REST save / MCP `memory_add` bodies ≥ `extract_min_chars` chars are split by one LLM chat call into N self-contained atomic facts, each landing pending through the same gates (the raw body is **not** stored); the response returns the first split row plus additive `extracted_ids` (all N ids, batch anchor `extract-on-add:<8hex>` in every row's `sources`). LLM failure or <2 facts falls back to the raw single entry (fail-open, `trigger_dropped` precedent). Requires `[llm.chat]` — absent chat = capability off with a single startup warn |
-| `governance.extract_min_chars` | `200` | Minimum body length (chars) for extraction to trigger; shorter bodies pass through untouched without an LLM call |
+| `governance.auto_approve_min_confidence` | unset = off | Confidence threshold for user-face auto-review. When set, REST save / MCP memory_add rows that land pending are auto-approved to active if the **system-judged** confidence `>= x` (actor `auto`, audit event `memories.approved` with reason `auto:confidence>=x`, version-chain snapshot for rollback). Procedural memories are always exempt (they project to SKILL.md and reach agent execution). Unset = off when auth is on (`server.auth_token` present): rows stay pending. Unset with auth off: a default policy of `min = 0.5` is injected instead — non-procedural rows whose system-judged confidence is ≥ 0.5 land active (no judge configured → the default 0.5 qualifies; a failed judge call keeps the row pending; no conflict floor is injected); an explicit value always wins |
+| `governance.auto_approve_conflict_floor` | unset = off | Conflict pre-check floor (takes effect only together with `auto_approve_min_confidence`): before auto-approval, any of the top 5 BM25 hits within the same scope (self-hit excluded, active rows only) with score `>= x` keeps the row pending for human review. BM25 scores are not normalized — calibrate `x` via the three `/api/stats` `auto_review` quality counters (`auto_approved` / `conflict_opened_after` / `feedback_rejected`). |
+| `governance.extract_on_add` | `false` = off | Write-face atomic extraction. When true, REST save / MCP `memory_add` bodies ≥ `extract_min_chars` chars are split by one LLM chat call into N self-contained atomic facts, each landing pending through the same gates (the raw body is **not** stored); the response returns the first split row plus additive `extracted_ids` (all N ids, batch anchor `extract-on-add:<8hex>` in every row's `sources`). LLM failure or <2 facts falls back to the raw single entry (fail-open, `trigger_dropped` precedent). When extraction does trigger, the request's `trigger_at` / `expires_at` are not inherited by the split rows — the trigger time of a long-body reminder is dropped. Requires `[llm.chat]` — absent chat = capability off with a single startup warn |
+| `governance.extract_min_chars` | `200` | Minimum body length (chars) for extraction to trigger (clamped ≥1); shorter bodies pass through untouched without an LLM call |
 | `governance.extract_max_items` | `8` | Cap on facts per extraction; LLM output beyond the cap is truncated to the first N (clamped to [1,32], chatter defense — never an error) |
 | `governance.auto_invalidate` | false = off | Dream full-auto invalidation: `true` routes the decay hard-tier proposals and the feedback-quarantine flips straight to **Archived** (default `false` = they land in **Conflict** for human review on the `/app/review` conflict segment). The version-chain endorsement prefixes (`decay candidate: ` / `feedback quarantine: `) are unchanged either way — veto suppression (a human restore with a `veto:` reason stops future re-proposals) and the stats `invalidation` breakdown key off the prefix, not the terminal status; the feedback auto round additionally skips opening a conflicts row / emitting `conflicts.opened` (the `memories.invalidated` single-point event keeps the stats `quarantined` count intact). Calibrate via `/api/stats` `invalidation.by_*` + `vetoed` before enabling. |
 | `governance.audit_auto_confidence` | unset = off | Audit-pass contradictory confidence floor (takes effect only while the audit pass runs — needs `[llm.*]`): an LLM verdict of `contradictory` whose `confidence` is missing or `< θ` is **degraded to the `unverifiable` path** (human review) instead of auto-applying the correction — the safety valve fires before auto-archival, mirroring the feedback-quarantine threshold pattern. Unset = the verdict is taken at face value, byte-for-byte zero drift. |
@@ -267,9 +274,14 @@ Link-tier degradation: no `[llm.chat]` → candidates degrade to rule edges (wei
 | Section.key | Default | Description |
 |---|---|---|
 | `ingest.agents` | `[]` | Enabled adapter names (agent wire names; the registry resolves by name — an unknown name warns and is skipped). Empty = no ingestion scheduler spawned. The `docs` shape is local-directory document ingestion (recursive `.md` + `.pdf`, extension case-insensitive); on the CLI `--path` is mandatory (no default roots), on serve the roots come from `[ingest.roots]` |
-| `ingest.roots.<agent>` | _(absent)_ | Per-agent scan-root override (`[ingest.roots]` table: key = agent wire name, value = path array). Three states — a **present key (even an empty array) fully replaces** that agent's default roots (empty = deliberately scan nothing); an **absent key keeps** the default-roots behavior; a configured directory that does not exist warns once at startup and scans as empty (the tick face is tolerant — the directory appearing takes effect on a later round) |
+| `ingest.roots.<agent>` | _(absent)_ | Per-agent scan-root override (`[ingest.roots]` table: key = agent wire name, value = path array). Three states — a **present key (even an empty array) fully replaces** that agent's default roots (empty = deliberately scan nothing); an **absent key keeps** the default-roots behavior; a configured directory that does not exist warns once at startup and scans as empty (the tick face is tolerant — the directory appearing takes effect on a later round). Paths are used literally — `~` is not expanded, so write absolute paths |
 | `ingest.interval_secs` | 300 | Scan interval (clamped ≥1) |
 | `ingest.quiet_secs` | 120 | Session quiet-period determination (mtime must be this far in the past before a session counts as finished writing — in-progress sessions are not captured) |
+
+Two behaviors worth knowing:
+
+- **docs source-file removal**: when a scanned docs file disappears (its root still present and scannable this round), the transcripts rows of its session list are tombstoned (content blanked + `purged_at`, row and metadata kept — `lt:t:` pointers resolve to the purged placeholder) and its watermark is erased; derived memories are untouched, and putting the file back re-ingests. Not cleaned: roots dropped from the config or unreachable this round, and files ingested under the old v1 watermark (no session list).
+- **CLI path alongside the scheduler**: `lingtai session ingest` pushes over `POST /api/capture` independently of the serve scheduler above — one-shot by default; `--follow` keeps polling (`--follow-interval`, default 30 seconds) and imports the files whose mtime is later than the previous round's start; Ctrl-C stops.
 
 ## 10. Webhook delivery ([webhook])
 
@@ -284,8 +296,8 @@ Delivery model:
 | Section.key | Default | Description |
 |---|---|---|
 | `webhook.interval_secs` | 10 | Delivery polling interval (clamped ≥1) |
-| `webhook.batch` | 100 | Per-subscription per-tick fetch cap |
-| `webhook.max_attempts` | 5 | Retry rounds per event before it is skipped |
+| `webhook.batch` | 100 | Per-subscription per-tick fetch cap (clamped ≥1) |
+| `webhook.max_attempts` | 5 | Retry rounds per event before it is skipped (clamped ≥1) |
 | `webhook.backoff_base_secs` | 10 | Exponential-backoff base (clamped ≥1) |
 | `webhook.backoff_cap_secs` | 3600 | Exponential-backoff cap |
 | `webhook.disable_after_skips` | 3 | Consecutive-skip dead-letter threshold; **0 = auto-disable off** |
@@ -348,10 +360,10 @@ These shape hybrid ranking (and the transcript retrieval channel's own mechanics
 | `search.transcript_budget_tokens` | 16000 | `transcript_hits` token budget — snippet chars/4 accumulated per segment, tail-trimmed when exceeded (first segment guaranteed; adjacent segments trimmed first) |
 | `search.adjacent_w` | 0 | adjacent-segment expansion window: each returned segment rides along its same-session ±w neighbors (the `adjacent` key — not occupying top_k slots); 0 = off (key always absent) |
 | `search.transcript_render` | `full` | transcript snippet render mode: `full` (default) = the current three-piece render (`<past_conversation index>` frame + natural-date prefix + relative-time annotation — zero drift); `plain` = bare snippet with all three stripped (no frame, no date prefix, no ` [i.e. …]` annotation; the content-first-200-chars truncation upstream is unchanged) — ablation runs use it to isolate the rendering gain; unknown values fail TOML parse. **Ablation reading: full is −0.92pp on QA (negative) — `plain` is the QA-optimal shape (full's retention basis is render zero-drift, not retrieval gain)** |
-| `search.backfill_secs` | 300 | Embedding backfill scheduler interval in seconds (clamped ≥60): periodically drives `Lingtai::backfill_embeddings` to converge missing-vector rows left behind by dims drift or embed-service downtime windows. No-op while no embedder is configured; zero embed calls when no rows are missing; 0 = off |
-| `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys (`episodic`/`semantic`/`procedural`/`feedback`/`user`; unknown type names fail TOML parse), the hybrid ranking segment multiplies each row by its w_type; unset slots = 1 (identity); values must be positive finite floats — ≤0/NaN/inf fail TOML parse (0 is not a legal "off" here; the off state is simply not giving the key) |
-| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **Removed**: the MMR selection stage and the transcript channel's session-level two-stage rerank were repealed after real-corpus ablations came back negative (C1: negative on every λ, monotonically worse on multi-hop; session rerank −0.38pp — zero adoption across 7 mature memory products). A deployment that still sets these keys **fails at startup**: `[search]` rejects unknown keys and the error names the key — delete the leftover lines as prompted. Readings archived: testing.md §3.2/§C1 |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). A deployment that still sets these keys **fails at startup**: `[search]` rejects unknown keys and the error names the key — delete the leftover lines as prompted. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking |
+| `search.backfill_secs` | 300 | Embedding backfill scheduler interval in seconds (clamped ≥60): periodically drives `Lingtai::backfill_embeddings` to converge missing-vector rows left behind by dims drift or embed-service downtime windows (before this scheduler the only trigger was manual, `lingtai embed`). No-op while no embedder is configured; zero embed calls when no rows are missing; 0 = off |
+| `search.type_weights.<type>` | no sub-table = all 1 | Type routing weights: five explicit type keys (`episodic`/`semantic`/`procedural`/`feedback`/`user`; unknown type names fail TOML parse), the hybrid ranking segment multiplies each row by its w_type; unset slots = 1 (identity); values must be positive finite floats no greater than `f32::MAX` — ≤0/NaN/inf/above-`f32::MAX` fail TOML parse (0 is not a legal "off" here; the off state is simply not giving the key) |
+| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **Removed**: the MMR selection stage and the transcript channel's session-level two-stage rerank were repealed after real-corpus ablations came back negative (C1: negative on every λ, monotonically worse on multi-hop; session rerank −0.38pp — zero adoption across 7 mature memory products). A deployment that still sets these keys **fails at startup**: `[search]` rejects unknown keys and the error names the key — delete the leftover lines as prompted. Readings archived: testing.md §2.1 (the M91 and C1 blocks) |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **Removed**: the retrieval graph road was repealed after the real-corpus A/B measured a uniform negative gain (MRR −19.4%, weight-independent). A deployment that still sets these keys **fails at startup**: `[search]` rejects unknown keys and the error names the key — delete the leftover lines as prompted. The edge layer itself is untouched and the `graph_hits` context block still consumes the graph outside ranking — gated by `dream.entity_graph.enabled` (default off, §6) and anchored on an exact `personal:` scope only |
 
 ## 14. MCP face ([mcp])
 
@@ -370,7 +382,7 @@ Posture notes:
 
 ## 15. Client (~/.lingtai/config.toml, [client] + [llm.vision])
 
-Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables > `~/.lingtai/config.toml` > built-in defaults (blank env values count as unset). `lingtai config init` creates the skeleton, `config set` rewrites key by key; the file is written with 0600 permissions.
+Client config precedence: `LINGTAI_URL` / `LINGTAI_TOKEN` environment variables > `~/.lingtai/config.toml` > built-in defaults (blank env values count as unset). `lingtai config init` creates the skeleton, `config set` rewrites key by key; the file is written with 0600 permissions. `lingtai login` reads the LDAP password from the `LINGTAI_PASSWORD` env for non-interactive use (blank = unset, then the hidden prompt; never argv) and writes the issued token to `[client] auth_token`.
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -392,7 +404,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 | Face | Mechanism (precedence order) | Default |
 |---|---|---|
 | CLI output | `--lang <zh\|en>` global flag (available on every subcommand) → `LT_LANG` env | zh |
-| Web UI | `lt-lang` cookie → header language toggle (中/EN; sets the cookie, then reloads) → `Accept-Language` auto-detection when no cookie (zh* → zh, en* → en; no zh*/en* entry at all → the zh default) | zh |
+| Web UI | `lt-lang` cookie → header language toggle (中/EN; sets the cookie, then reloads) → auto-detection when no cookie — **two chains, two fallbacks**: the server chain (shell titles, login texts) negotiates on `Accept-Language` (zh* → zh, en* → en) and falls back to zh for anything else; the workbench JS follows `navigator.language` (zh* → zh) and falls back to en, so a non-zh browser gets en | zh (server chain) / browser language (workbench) |
 
 - Both defaults equal the pre-existing posture (zero drift); `RUST_LOG` diagnostic logging stays English.
 - Values are the lowercase strings `zh` / `en`, normalized before matching (`ZH`, `zh-CN` → zh); unknown values fall back silently to the default — never an error.
@@ -406,11 +418,12 @@ Not config-file keys — the output language of the two human faces is a runtime
 | Unconfigured | Behavior |
 |---|---|
 | `[llm.chat]` | encode/upgrade/profile passes skip their LLM steps; retrieval unaffected |
+| `[llm.chat]` absent and both `dream.decay_soft_days` / `dream.decay_hard_days` at 0 | the dream scheduler is not started at all (one warn, no loop) — the check reads the two global keys only |
 | `[llm.chat_small]` | discriminative passes ride the main `[llm.chat]` client (same Arc instance) |
 | `[llm.embedding]` | retrieval degrades to pure BM25 (no vector road) |
 | `[llm.reranker]` | no re-ranking stage |
 | `[llm.vision]` | image references kept verbatim |
-| `server.auth_token` | auth off |
+| `server.auth_token` | auth off — and with `governance.auto_approve_min_confidence` unset the write-face auto-review then defaults to min = 0.5 (REST save / MCP memory_add rows with system-judged confidence ≥ 0.5 land active, §7) |
 | `[auth.ldap]` | LDAP login off (`/api/auth/login` 404; `GET /login` → static notice page) |
 | `[auth.oauth]` | OAuth endpoints unmounted (404); JWT channel inert |
 | `dream.entity_graph.enabled = false` | pass skipped without consuming the watermark |
@@ -428,9 +441,9 @@ Not config-file keys — the output language of the two human faces is a runtime
 
 **Deliberately absent keys** (design notes, not oversights): there is **no global token-TTL default** — expiry is per login (`expires_in_secs` / `--ttl-secs`) so long-lived credentials like those of a scheduled ingest job stay permanent unless explicitly issued otherwise; vision preprocessing constants (1568/q85) and the imgcache directories are fixed, not configurable.
 
-**Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13); `search.mmr_lambda` / `search.session_weight` (§13). The `[auth]` cases fail fast — a TOML parse error or a startup error, never silent acceptance. The four `search.*` keys fail the same way: a leftover line fails the TOML parse and the error names the key.
+**Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13); `search.mmr_lambda` / `search.session_weight` (§13). The `[auth]` cases fail fast — a TOML parse error or a startup error, never silent acceptance. The four `search.*` keys fail the same way: a leftover line fails the TOML parse and the error names the key. Client side (§15): `client.memory_dir` / `client.watch_scope`, removed together with `lingtai watch` — a leftover line fails the TOML parse with the key named, and `config set` no longer accepts them.
 
-**Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section accepts a key silently while the default stays in effect. The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
+**Unknown keys**: every config struct on the server and the client rejects unrecognized keys (`deny_unknown_fields`) — a misspelled or obsolete key in any section fails the TOML parse and the error names the key; no section accepts a key silently while the default stays in effect (known exception, pending a code fix: an unrecognized key inside a `[dream.decay_type_days.<type>]` sub-table is silently ignored). The LLM settings face (Web UI and `PUT /api/system/settings/llm`) likewise accepts only the defined fields of each slot.
 
 ---
 
@@ -446,12 +459,12 @@ The four quality gates prove assembly, not yield — the M106 lesson (an encode 
 |---|---|---|
 | `monitor.enabled` | true | master switch (`false` = the loop is not spawned) |
 | `monitor.scan_secs` | 600 | evaluation interval (clamped ≥60 — telemetry is minute-level, encode events are hour-level); **0 = explicit off** |
-| `monitor.zero_rounds` | 2 | Rule A: per-owner consecutive zero-yield rounds — `transcripts_scanned>0 && memories_created==0 && skipped_dup<transcripts_scanned` (the all-dup re-capture round is benign and excluded; the M106 signature allows `llm_error = 0`, so no error count is required) |
+| `monitor.zero_rounds` | 2 | Rule A: per-owner consecutive zero-yield rounds (clamped ≥1) — `transcripts_scanned>0 && memories_created==0 && skipped_dup<transcripts_scanned` (the all-dup re-capture round is benign and excluded; the M106 signature allows `llm_error = 0`, so no error count is required) |
 | `monitor.ewma_alpha` | 0.3 | Rule B: EWMA smoothing coefficient over the most recent 20 encode events, folded oldest→newest ((0,1]; NaN/out-of-range rejected at startup via `validate_monitor_floats`) |
 | `monitor.error_ratio_max` | 0.8 | Rule B: alert ceiling for the EWMA of `skipped_llm_error / transcripts_scanned` ([0,1]; minimum sample 3 rounds) |
 | `monitor.cooldown_hours` | 24 | per-(rule, owner) alert cooldown (in-process map; a restart may repeat one alert — accepted and documented) |
 
-## `[events_retention]` — events tiered retention
+## 18. Events tiered retention (`[events_retention]`)
 
 The events ledger is append-only by design; nothing ever deleted rows — on a self-hosted SQLite box the file grows without bound, and the dominant writer is `memory.exposed` (one row per user-facing search; its payload embeds up to 20 hits). This scheduler is the Kafka-log-compaction / S3-lifecycle analogue: a **whitelist** of event kinds, each with its own retention window. Kinds not listed — including every event constant added in the future — are retained forever by default (the audit-ledger safety edge). A round that deletes nothing appends nothing (`events.pruned` is only written when a kind actually lost rows — steady-state silence, the due/retention doctrine; actor `retention`, shared with the transcripts retention scheduler as the retention-governance domain identity). Orthogonal to `[transcripts]` retention: different object, different cadence, independent switch. Both schema versions gained an `(kind, at)` index so the DELETE never scans the table.
 
@@ -460,4 +473,3 @@ The events ledger is append-only by design; nothing ever deleted rows — on a s
 | `events_retention.enabled` | true | master switch (`false` = the loop is not spawned) |
 | `events_retention.interval_secs` | 86400 | cleanup loop interval (clamped ≥600 — a governance daily batch, not urgent) |
 | `events_retention.retire_days.<kind>` | `"memory.exposed" = 30` | whitelist: event kind → retention days (rows with `at` older than now − days are deleted); **0 = this kind is not cleaned**. Add lines to widen the whitelist (e.g. `"memory.due" = 90` — fired-reminder history, low audit value) |
-| `dream.decay_type_days.<type>.{soft_days,hard_days}` | (absent) | Per-type decay override table (2026-12-09): the three in-domain types (episodic / semantic / procedural) each get their own soft/hard windows — a type present in the table overrides the two global keys for that type only; absent types follow the globals. **Default: table absent = pure global semantics, zero drift** (an uncalibrated implicit stratification is unauditable — configure from readings, e.g. episodic short-window / semantic long-window per industry consensus). `user`/`feedback` never decay by store-contract ironclad rule — keys for them are rejected at startup (`validate_decay_type_days`) |

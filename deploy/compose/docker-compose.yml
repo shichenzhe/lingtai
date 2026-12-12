@@ -1,5 +1,5 @@
 # PG 团队部署生产样例——业界 docker-compose 一键形态。
-# 设计：docs/specs/2026-12-06-lingtai-m103-deploy-ecosystem-design.md §1.2。
+# 设计：docs/archive/specs/2026-12-06-lingtai-m103-deploy-ecosystem-design.md §1.2。
 #
 # 用法：
 #   1. cp .env.example .env && 编辑 LINGTAI_PG_PASSWORD

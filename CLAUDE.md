@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 LingTai（灵台）是自托管的 Agent 记忆中枢服务（Rust workspace，12 crates，edition 2024 / Rust 1.91）：以可插拔存储后端（缺省 SQLite 单机零配置；团队部署 PostgreSQL 三件套）为唯一事实源沉淀记忆与会话底账，经 MCP/REST 供 Claude Code、Codex、Cursor 等客户端检索写入。五层架构：L0 底账（存储）→ L1 服务（serve）→ L2 提炼（dream）→ L3 适配（MCP/hooks）→ L4 治理。
 
-**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根，自持全部文档——docs/ 板块与 README 为现行事实权威（以代码为准），`docs/specs/` 与 `.superpowers/sdd/` 为过程产出记录；父目录 `../` 仅为本仓库的宿主目录，不放任何文档。
+**注意仓库边界**：本目录（`lingtai/`）是 git 仓库根，自持全部文档——docs/ 板块与 README 为现行事实权威（以代码为准），`docs/archive/`（已归档的 specs 与实施 plans）、`docs/specs/`（仍在修订的在飞账本）与 `.superpowers/sdd/` 为过程产出记录；父目录 `../` 仅为本仓库的宿主目录，不放任何文档。
 
 ## 常用命令
 
@@ -34,9 +34,9 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ### 测试环境与陷阱
 
-- **PG/图引擎真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器，**缺省不注入**——未设置即 skip-warn 跳过，要跑真库显式注入 URI）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/pg17-all/`。
-- **容器未起时用例静默降级**（skip-warn 只跑 sqlite，测试数不变）——全绿 ≠ 双后端真跑了。跑前用 `docker --context colima-dev ps` 确认容器活着。
-- **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另单写者守卫锁是**实例级**：任何 lingtai serve/评测与 test-all 同 15436 实例互斥（评测走 sqlite 副本不冲突，PG 多臂评测撞）。
+- **PG/图引擎/LDAP 真库测试**依赖容器（colima dev profile），DSN 缺省值已内置于 test-all.sh——**单容器三库矩阵**：`lingtai-pg17-all`（PG17 三合一 age+pg_search+vector）@15436 一个实例承载三路 database——`LINGTAI_TEST_PG_DSN`→`/lingtai_tantivy`（tantivy 逃生舱路径）、`LINGTAI_TEST_PGSEARCH_DSN`→`/lingtai_test`（pg_search 主路径）、`LINGTAI_TEST_AGE_DSN`→`/lingtai_age`（AGE 图引擎，库上已 `CREATE EXTENSION age` + `create_graph('lingtai')`）；LDAP 真库矩阵 = `lingtai-openldap-test`@1389（`LINGTAI_TEST_LDAP_URL`，**非常驻**——跑前起、跑完 down，起停见 `environments/ldap/README.md`）；`LINGTAI_TEST_NEO4J_URI`@17687（独立 Neo4j 容器，**缺省不注入**——未设置即 skip-warn 跳过，要跑真库显式注入 URI）。实例级引导（`lingtai_ro` 角色 / `lingtai_noext` / `lingtai_test_restore` 库）容器重建后须重做（机器级步骤见项目记忆 lingtai-pg-test-env）。容器环境定义在 `environments/`（`pg17-all/`、`ldap/`、`cluster/`）。
+- **经 test-all.sh 跑时容器未起是响亮红，不是降级**——脚本恒注入并 export 三路 PG DSN 与 LDAP URL，用例的「env 未设即跳过」门不触发（PG 报「已设但连接失败」）；静默跳过（skip-warn、测试数不变）只发生在裸 `cargo test` 且环境变量未设时。跑前用 `docker --context colima-dev ps` 确认容器活着。
+- **全量测试跨进程共享 PG 测试库会互 truncate 制造假失败**——全量应排队执行，勿并行。**中断重跑前先清 lingtai% 库的 idle 客户端后端**（`pg_terminate_backend`）——测试进程被杀后 colima 代理半开连接会让 PG 守卫锁滞留 40+ 分钟，残留即假红（connect 即拒 / 计数翻倍）。另全量跑时勿在同一 15436 实例上并行跑 PG 多臂评测（实证相撞；评测走 sqlite 副本不冲突）——守卫锁本身按 **database** 互斥（PG advisory lock 的键空间是库级的，PG17 实测同实例跨库不互斥），相撞的确切机理未定位。
 - **plain `cargo test --workspace` 不执行 example 单测**（只编译）——全量口径必须 `--all-targets`。
 - **全量门不执行任何 JS**——cargo 对 `static/` 的守卫是源码标记断言。改 `static/`、`ui.rs`/`auth.rs` 的 `/app`、`/static`、`/login` 路由或 OAuth 授权流后须另跑 `scripts/ui-verify.sh`（真浏览器对真 serve，源码树形态与发布形态替身各一遍；工具链缺失退出码 3 = 跳过，改过 static/ 带 `--build`）。
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
@@ -57,13 +57,13 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 | `lingtai-mcp` | MCP 工具十一件套（memory_*/session_*/source_*/skill_*/reminder_* 前缀）；direct（进程内直调门面）与 rest（网关转发）双形态同 schema。 |
 | `lingtai-server` | axum 组合根：REST `/api` + MCP `/mcp` + Web UI + 五形态鉴权装配 + dream/备份/ingest 调度 + 治理审计。 |
 | `lingtai-cli` | 唯一二进制 `lingtai`：名词-动词树 15 顶层子命令（serve/local/memory/session/eval 等）。 |
-| `lingtai-ingest` | 多 Agent 会话采集适配层：13 家适配器（claude-code/codex/docs 等）+ 切段/脱敏/时间保真公共层；零 lingtai 依赖独立叶。 |
+| `lingtai-ingest` | 多 Agent 会话采集适配层：13 个注册名（10 个 Agent 会话适配器 + `docs` 通道 + 2 个 stub：qwen-office / doubao-work）+ 切段/脱敏/时间保真公共层；零 lingtai 依赖独立叶。 |
 
 各 crate 内部文件结构、迁移史与裁决考古见 docs/architecture.md；里程碑时间线见 docs/milestones.md。
 
 ### 关键结构决策
 
-- **serve 是唯一写入点**；`lingtai local` 是每台机器的 stdio MCP 网关（默认 127.0.0.1:8421）反代 serve。REST save / MCP memory_add 恒落 pending 待审，dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
+- **serve 是唯一写入点**；`lingtai local` 是每台机器的 MCP 网关——单进程双监听（stdio + 本地挂载的 streamable-http 端点 127.0.0.1:8421），两面都经 REST `/api/*` 调 serve。REST save / MCP memory_add 先落 pending：有鉴权且未配阈值时留人审；无鉴权部署未配 `[governance] auto_approve_min_confidence` 时缺省注入自动审 min=0.5（置信度达标的非 procedural 写入同调用内自动批 active）；dream 四管道自动批准直 active（安全网 = 版本链可回滚 + events 审计）。
 - **双后端等价铁则**：同一套行为语义在 SQLite 与 PG 上逐测试等价。PG 形态 BM25 缺省走 pg_search（内置），tantivy 是逃生舱；图谱面与存储面正交（sqlite + Neo4j 合法，sqlite + age 拒绝）。
 - **PG 单写者守卫**：session advisory lock 启动强制 + 守卫连接周期探活，失联/失锁 fail-closed 退出。
 - **transcripts 按 `(owner, machine, session_id)` upsert**，Rewrite 触发旧 source 记忆软失效联动（置 conflict 不删除）；owner 由 token 解析，租户不可客户端声明。
@@ -77,9 +77,9 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十一 pass/安全/已知边界）/ api.md（80 路由条目 + MCP 十一件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/十一 pass/安全/已知边界）/ api.md（82 路由条目 + MCP 十一件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
-3. `docs/specs/` 与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
+3. `docs/archive/`（已收口的 specs 与实施 plans，2026-12-12 归档）、`docs/specs/`（仍在修订的在飞账本）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 
 **「为什么」的账本**在 `.superpowers/sdd/<plan>/progress.md`（SDD 流程：实现者→审查者→修复回合→整分支终审；裁决链 R-XX-N 全记录）。
 
@@ -91,13 +91,13 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
   收归 lingtai-store 内部）。
 - 组合根唯一（server/cli）；新增能力先定归属域再动代码。
 
-## 防返工规约（成本复盘沉淀，全账见 docs/specs/2026-12-07-30day-retrospective.md）
+## 防返工规约（成本复盘沉淀，全账见 docs/archive/specs/2026-12-07-30day-retrospective.md）
 
 - **计划断言先验证**：spec/plan/brief 中的事实断言（文件/行号/符号名/现状描述/前提）落笔前逐一 grep/读码核过；未核的推断显式标注「推断」并列入开工复核清单——照错误断言实现 = 整轮返工。
 - **行为门**：LLM prompt / 解析语义 / 检索可见性 / 接线类改动，merge 前须附行为证据（真模型多采样矩阵、调用方核实）——四门全绿只证组装正确，不证行为有效。
 - **结构事实走原始命令**：git 拓扑/父指针/进程活性等结构事实验证一律 `rtk proxy` 原始命令（或 cat-file / ps 全量输出）；rtk 过滤后的显示层读数不得作为行动依据。
 - **全局变更附涟漪清单**：改名/默认值/契约扩位类批次 plan 必附消费面普查（src/tests/docs 双语/integrations/config/scripts/生成物显式枚举）与终扫 grep 面；测试种子夹具显式置所需状态，不依赖全局默认语义。
-- **SDD 账本兜底**：批次收官时把 progress.md 终态裁决段滚动进对应 docs/specs 记档（`.superpowers/` 不入库，损坏或换机即失——已有账本数字噪声损坏实例）。
+- **SDD 账本兜底**：批次收官时把 progress.md 终态裁决段滚动进该批次的 spec 记档（`.superpowers/` 不入库，损坏或换机即失——已有账本数字噪声损坏实例），并把存续事实滚进 docs/ 板块。新 spec 仍落 `docs/specs/`、实施 plan 落 `docs/superpowers/plans/`；批次收口后的下一次文档巡检把它们整体挪进 `docs/archive/`（存量已于 2026-12-12 归档）。
 
 ## 设计模式（本仓既定用法）
 
