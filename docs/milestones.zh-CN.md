@@ -196,6 +196,7 @@
 | fix-me-profile | 个人设置页在无档案与鉴权关闭身份下显示说明而不跳走 | b98ff9e |
 | 历史包袱 + round9 WebUI | 历史包袱修复（OAuth refresh 回查账号态、hooks 四命令超时、集群参考栈可起、MSRV 抬到 1.91、`.env.example` 入库；未知配置键与 watch 两项本批未动，由下一行收口）+ 管理控制台整批——置信度由系统判定、不采信客户端自报（`[governance] judge_confidence`），各处范围标签友好显示，全部表单弹框走标准壳，团队与项目实体（前缀定死、名称必填且唯一、成员批量操作、项目一对一归属），订阅的事件类型可搜索多选，审计标题中文化，导出范围勾选，模型接入设置存库并经 `/app/settings` 配置，界面文案不中英混排 | c88fa97 |
 | 裁定落地（fix-followup-decisions） | 七条裁定收口：全部配置结构体拒未知键（残留键启动报错指名）；超管可读、写他人底账（读门三态 + 写面 owner 裁定单点）；集群首启竞态根治（库级引导锁 + AGE 建图同锁，生产样例换 lingtai-pg17-all）；移除 `lingtai watch`（16 → 15 子命令）；浏览器套件开跑前加脚本语法门 | 2a09ea3 |
+| 速修第一批（fix-audit-batch1） | docs 审计后代码侧复核的第一批速修：`POST /api/capture` 请求体上限 2MB → 64 MiB（仅本路由——session-end hook 整文件上送，超 2MB 的会话原先恒 413、outbox 永久重放；上限按「整文件当单文档建索引」的实测内存放大定）；`[dream.decay_type_days.<type>]` 拒未知键；dream feedback pass 的事件改走门面、带 `run_id` 进 `/api/dream/runs`；`devlog-bootstrap.sh` 超时分支不再崩溃；session-start hook 取索引失败不留空标题 | d5021dd |
 
 ---
 
