@@ -30,7 +30,7 @@ English | [简体中文](README.zh-CN.md)
 ### Graph & collaboration
 
 - **Entity graph**: entity relations extracted automatically; retrieval attaches graph context (outside ranking)
-- **Session handoff**: cross-user, cross-machine, cross-agent handoff notes
+- **Session handoff**: cross-user, cross-machine, cross-agent handoff notes; agents list and read them over MCP (`handoff_list` / `handoff_get`) and take one over only on the user's explicit say-so (`handoff_accept`); Claude Code sessions start with the active-note inbox injected
 - **Knowledge promotion**: personal → project → team, two-tier sharing
 
 ### Access
