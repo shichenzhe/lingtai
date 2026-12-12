@@ -186,7 +186,7 @@ token_ttl_secs = 3600                   # optional (this is the default)
 | `backup.interval_secs` | 300 | Rolling-snapshot interval (seconds; clamped ≥1 — 0 is not an off switch but a 1-second loop) |
 | `backup.keep` | 24 | Retention count (clamped ≥1 — at least the newest snapshot is kept) |
 
-There is no off switch: on scheduler-holding roles (`all` / `worker`) the loop writes the first snapshot right at startup and then one per interval; the `api` role runs no backups. On PG the snapshot is a `pg_dump -Fc` dump — the binary is looked up on `PATH`, override with the `PG_DUMP_BIN` env var; missing → one startup warn and every round is skipped (reads/writes unaffected).
+There is no off switch: on scheduler-holding roles (`all` / `worker`) the loop writes the first snapshot right at startup and then one per interval; the `api` role runs no backups. On PG the snapshot is a `pg_dump -Fc` dump — the binary is looked up on `PATH` (both shipped Docker images carry pg_dump 17), override with the `PG_DUMP_BIN` env var; missing → one startup warn and every round is skipped (reads/writes unaffected).
 
 ## 5. LLM capabilities ([llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision])
 

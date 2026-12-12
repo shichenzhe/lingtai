@@ -1667,6 +1667,70 @@ fn cluster_image_builds_without_buildkit() {
     }
 }
 
+/// 两个官方镜像须自带 PG17 的 pg_dump：PG 形态快照是 pg_dump -Fc 子进程，
+/// 镜像缺它则容器内快照逐轮失败（bookworm 自带的 Debian 客户端是 15，拒转储
+/// PG17 服务端）。断言面 = 取件的 postgres 阶段、二进制与 libpq 的拷贝行。
+#[test]
+fn shipped_images_bundle_pg_dump_17() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Dockerfile");
+    let cluster = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/Dockerfile"
+    );
+    for (path, stage) in [
+        (root, "FROM postgres:17-bookworm AS pgclient"),
+        (cluster, "FROM postgres:17-trixie AS pgclient"),
+    ] {
+        let raw = std::fs::read_to_string(path).unwrap();
+        // 续行拼成逻辑指令后剔注释——注释里提到 pg_dump 不算数
+        let code: Vec<String> = raw
+            .replace("\\\n", " ")
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(
+            code.iter().any(|l| l == stage),
+            "{path} 须有取 pg_dump 17 的阶段：{stage}"
+        );
+        assert!(
+            code.iter()
+                .any(|l| l.contains("/usr/lib/postgresql/17/bin/pg_dump")
+                    && l.contains("/usr/lib/postgresql/17/bin/pg_restore")),
+            "{path} 须从 postgres 阶段拷出 pg_dump 与 pg_restore"
+        );
+        assert!(
+            code.iter()
+                .any(|l| l.contains("cp -L") && l.contains("libpq.so.5")),
+            "{path} 须解引用符号链接拷出 libpq"
+        );
+        // 拷进指定目录的逻辑指令（去掉 COPY --from=pgclient 前缀后的正文）
+        let copied_to = |dir: &str| -> Vec<&str> {
+            code.iter()
+                .filter(|l| l.starts_with("COPY --from=pgclient ") && l.ends_with(dir))
+                .map(String::as_str)
+                .collect()
+        };
+        let into_path = copied_to("/usr/local/bin/").join("\n");
+        for tool in ["/opt/pgbin/pg_dump", "/opt/pgbin/pg_restore"] {
+            assert!(
+                into_path.contains(tool),
+                "{path} 须把 {tool} 落到 PATH（/usr/local/bin）"
+            );
+        }
+        assert!(
+            copied_to("/usr/local/lib/")
+                .iter()
+                .any(|l| l.contains("/opt/pglib/libpq.so.5")),
+            "{path} 须把 libpq 落进运行层"
+        );
+        assert!(
+            code.iter().any(|l| l == "RUN ldconfig"),
+            "{path} 须 ldconfig 登记 /usr/local/lib 的 libpq"
+        );
+    }
+}
+
 /// 集群栈的 db 与测试矩阵同镜像：`lingtai-pg17-all`（PG17 + pg_search
 /// 0.27 + AGE + vector，经典数据目录布局）。第三方浮动 tag 会随上游
 /// 换代断栈——`paradedb/paradedb:latest` 在 2026-12 已是 PG19 镜像，

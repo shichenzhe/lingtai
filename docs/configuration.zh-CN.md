@@ -186,7 +186,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `backup.interval_secs` | 300 | 快照滚动间隔（秒；钳 ≥1——0 不是关闭而是 1 秒一轮的热循环） |
 | `backup.keep` | 24 | 保留份数（钳 ≥1——至少保留最新一份） |
 
-没有关闭开关：持调度角色的实例（`all` / `worker`）启动即写第一份快照，之后每个间隔一份；`api` 角色不跑备份。PG 形态的快照是 `pg_dump -Fc` 产物——二进制在 `PATH` 上找，可用 `PG_DUMP_BIN` 环境变量指路；缺失时启动 warn 一次、每轮跳过（读写不受影响）。
+没有关闭开关：持调度角色的实例（`all` / `worker`）启动即写第一份快照，之后每个间隔一份；`api` 角色不跑备份。PG 形态的快照是 `pg_dump -Fc` 产物——二进制在 `PATH` 上找（随仓两个 Docker 镜像都带 17 版），可用 `PG_DUMP_BIN` 环境变量指路；缺失时启动 warn 一次、每轮跳过（读写不受影响）。
 
 ## 5. LLM 能力（[llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision]）
 
