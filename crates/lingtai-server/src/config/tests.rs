@@ -2343,6 +2343,76 @@ fn rate_limit_log_plan_truth_table() {
     assert_eq!(plan(0, 0, false), (false, false, false));
 }
 
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）。本测用 thread-local
+/// `with_default` 形态——被测函数在同一线程同步执行，不跨任务。
+#[derive(Clone)]
+struct CaptureBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureBuf {
+    type Writer = CaptureBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 限流器装配的启动日志按实际挂载面输出（接线测试，锁的是
+/// [`crate::run::build_rate_limiter`] 而不只是分流表）：鉴权关闭时不打
+/// 「rate limit enabled」、打一行 warn；鉴权开启时两条 enabled、无 warn；
+/// 装配本身两臂一致（日志分流不改挂载）。
+#[test]
+fn build_rate_limiter_logs_match_mount_surface() {
+    use crate::run::build_rate_limiter;
+    let capture = |auth_on: bool| -> (String, bool, bool) {
+        let buf = CaptureBuf(Default::default());
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let stack = tracing::subscriber::with_default(sub, || build_rate_limiter(31, 67, auth_on))
+            .expect("任一窗 > 0 → 栈在场");
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (text, stack.per_token.is_some(), stack.anon.is_some())
+    };
+
+    let (off, per_token, anon) = capture(false);
+    assert!(per_token && anon, "鉴权关闭不改装配：两窗都挂");
+    assert!(
+        off.contains("rate limit keys set but auth is off"),
+        "鉴权关闭打一行 warn：{off}"
+    );
+    assert!(
+        !off.contains("rate limit enabled"),
+        "鉴权关闭不得打 enabled：{off}"
+    );
+
+    let (on, per_token, anon) = capture(true);
+    assert!(per_token && anon);
+    assert!(
+        on.contains("rate limit enabled (per-token fixed window)"),
+        "{on}"
+    );
+    assert!(
+        on.contains("rate limit enabled (anon per-IP fixed window)"),
+        "{on}"
+    );
+    assert!(!on.contains("auth is off"), "{on}");
+
+    assert!(
+        build_rate_limiter(0, 0, false).is_none(),
+        "双 0 → 不挂栈、不打日志"
+    );
+}
+
 /// DB 双源身份装配（R-M15-2）：无 auth_token → None（无鉴权零漂移）；
 /// 有 → bootstrap 恒超管 "default"（常量时间比较）+ users 表 token
 /// 解析出对应用户（is_admin = 超管）；撞值不炸、bootstrap 优先。
