@@ -2378,8 +2378,8 @@ async fn rest_backend_list_due_relay() {
 /// 14 工具 × rest 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
 /// 无『未实现』bail」的 rest 半边；direct 半边 = tests/direct.rs
 /// `tools_coverage_direct`）。基础设施沿本文件 wiremock 中继形态：
-/// rest 形态是全端点真实现（11 工具各中继既定 `/api` 端点），最强断言
-/// ——tools/list 注册面 11 工具零缺 + 逐工具**最小入参**真调用全部成功
+/// rest 形态是全端点真实现（14 工具各中继既定 `/api` 端点），最强断言
+/// ——tools/list 注册面 14 工具零缺 + 逐工具**最小入参**真调用全部成功
 /// （每个端点 mock `.expect` 精确计数 + `server.verify` 锁「真实现了
 /// 而非缺」）。新增工具时矩阵与 mocks 两处同步扩展（docs/api.md §3.2
 /// 检查单第 2 步）。

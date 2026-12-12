@@ -3996,7 +3996,7 @@ async fn list_due_window_scope_ack_semantics() {
 
 /// 14 工具 × direct 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
 /// 无『未实现』bail」的 direct 半边；rest 半边 = tests/rest.rs
-/// `tools_coverage_rest`）。断言两层：tools/list 注册面 11 工具零缺
+/// `tools_coverage_rest`）。断言两层：tools/list 注册面 14 工具零缺
 /// （经 DirectBackend 面）+ 逐工具**最小入参**真调用全部非 bail——
 /// 「未实现」bail 在调用面炸为协议 Err 或 is_error（wire_text 两径归一），
 /// 任一工具未实现或不可分发即红。与上方逐工具行为断言互补（本测试 =

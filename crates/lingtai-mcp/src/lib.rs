@@ -867,11 +867,13 @@ impl MemServer {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十一个固定工具（含
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十四个固定工具（含
 /// source_view；含提案两件 memory_edit/memory_deprecate；含
 /// memory_feedback；含 skill 投影两件 skill_list/skill_read——
-/// 授权扩展面；含 reminder_ack 到期提醒消费确认——第十一件）。默认
-/// scope 由 `default_scope` 字段承担（memory_add 未传 scope 时在此回填）。
+/// 授权扩展面；含 reminder_ack 到期提醒消费确认——第十一件；含交接单
+/// 三件 handoff_list/handoff_get/handoff_accept——经 `all_tools` 并入
+/// 路由）。
+/// 默认 scope 由 `default_scope` 字段承担（memory_add 未传 scope 时在此回填）。
 pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
