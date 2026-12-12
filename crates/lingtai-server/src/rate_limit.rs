@@ -218,7 +218,9 @@ pub struct Cidr {
 
 impl Cidr {
     /// 解析 `a.b.c.d/n` / `x::y/n`；不带 `/` = 单地址（/32 或 /128）。
-    /// 主机位不要求为零（比较时两侧同掩）。
+    /// 主机位不要求为零（比较时两侧同掩）。IPv4 映射地址
+    /// （`::ffff:a.b.c.d`）归一成 IPv4、前缀减 96——对端地址已归一，
+    /// 不归一永远匹配不上。
     pub fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -228,18 +230,34 @@ impl Cidr {
             None => (raw, None),
             Some((a, p)) => (a, Some(p)),
         };
-        let net: IpAddr = addr
+        let parsed: IpAddr = addr
             .parse()
             .map_err(|_| format!("{addr:?} 不是合法 IP 地址"))?;
+        let mapped = matches!(parsed, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+        let net = parsed.to_canonical();
         let max = match net {
             IpAddr::V4(_) => 32,
             IpAddr::V6(_) => 128,
         };
+        // 映射地址不带前缀 = 单个 IPv4 地址（已归一，`max` 即 32）；带前缀
+        // 则按 IPv6 写法解析后减 96
         let prefix = match prefix {
             None => max,
-            Some(p) => p
-                .parse::<u8>()
-                .map_err(|_| format!("前缀长度 {p:?} 不是 0–128 的整数"))?,
+            Some(p) => {
+                let p = p
+                    .parse::<u8>()
+                    .map_err(|_| format!("前缀长度 {p:?} 不是 0–128 的整数"))?;
+                if mapped {
+                    if p < 96 {
+                        return Err(format!(
+                            "IPv4 映射地址 {addr} 的前缀长度 {p} 小于 96——盖不住 IPv4 部分"
+                        ));
+                    }
+                    p - 96
+                } else {
+                    p
+                }
+            }
         };
         if prefix > max {
             return Err(format!("前缀长度 {prefix} 超过该地址版本的上限 {max}"));
@@ -725,6 +743,24 @@ mod tests {
         ] {
             assert!(Cidr::parse(bad).is_err(), "{bad:?} 应拒绝");
         }
+    }
+
+    /// IPv4 映射地址（`::ffff:a.b.c.d`）归一成 IPv4：对端地址已经归一，
+    /// 名单里写成映射形态时不归一就永远匹配不上（静默退回按对端计）。
+    /// 前缀同步减 96；前缀小于 96 的映射网段覆盖不到 IPv4 部分，拒绝。
+    #[test]
+    fn cidr_parse_canonicalizes_ipv4_mapped_addresses() {
+        let ten = cidr("::ffff:10.0.0.0/104");
+        assert!(ten.contains(v4(10, 1, 2, 3)), "映射网段按 IPv4 匹配");
+        assert!(!ten.contains(v4(11, 0, 0, 1)));
+        assert!(
+            cidr("::ffff:192.0.2.7").contains(v4(192, 0, 2, 7)),
+            "裸映射地址 = /32"
+        );
+        assert!(
+            Cidr::parse("::ffff:10.0.0.0/64").is_err(),
+            "前缀小于 96 的映射网段拒绝"
+        );
     }
 
     /// 客户端地址判定：对端不受信 → 头一律不读；对端受信 → 自右向左
