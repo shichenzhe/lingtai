@@ -223,6 +223,48 @@ fn refresh_key(token: &str) -> String {
     format!("oauth:refresh:{}", crate::credentials::sha256_hex(token))
 }
 
+/// 旧版（明文）键：记录改按哈希存键之前签发的 refresh 还在这个键下。
+fn legacy_refresh_key(token: &str) -> String {
+    format!("oauth:refresh:{token}")
+}
+
+/// 读 refresh 记录：先按现行哈希键，查不到再按旧版明文键——两种键都是
+/// 64 位 hex 后缀，形状上分不出，只能两处都查；不补这一查，升级后全部
+/// OAuth 客户端会被迫重新授权。
+async fn get_refresh_record(st: &OAuthCtx, token: &str) -> anyhow::Result<Option<String>> {
+    if let Some(v) = st
+        .store
+        .dream_state()
+        .get_dream_state(&refresh_key(token))
+        .await?
+    {
+        return Ok(Some(v));
+    }
+    st.store
+        .dream_state()
+        .get_dream_state(&legacy_refresh_key(token))
+        .await
+}
+
+/// 取走 refresh 记录（两处键同口径，取走即删）：返回是否取到。
+async fn take_refresh_record(st: &OAuthCtx, token: &str) -> anyhow::Result<bool> {
+    if st
+        .store
+        .dream_state()
+        .take_dream_state(&refresh_key(token))
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    Ok(st
+        .store
+        .dream_state()
+        .take_dream_state(&legacy_refresh_key(token))
+        .await?
+        .is_some())
+}
+
 /// issuer 从请求 Host 头推导 `http://{host}`（Host 缺失/非法 →
 /// `http://lingtai` 字面量——测试确定性；Host 含端口原样保留）。
 ///
@@ -924,14 +966,11 @@ async fn subject_state(store: &Store, sub: &str) -> Result<SubjectState, Option<
 /// [`StoreBackend::take_dream_state`] 原子取走）：删除失败 → 500
 /// `server_error`（fail-closed）。
 async fn burn_refresh(st: &OAuthCtx, token: &str) -> Result<(), Response> {
-    if let Err(e) = st
-        .store
-        .dream_state()
-        .delete_dream_state(&refresh_key(token))
-        .await
-    {
-        tracing::error!(error = %e, "oauth refresh 旧值删除失败");
-        return Err(token_server_error());
+    for key in [refresh_key(token), legacy_refresh_key(token)] {
+        if let Err(e) = st.store.dream_state().delete_dream_state(&key).await {
+            tracing::error!(error = %e, "oauth refresh 旧值删除失败");
+            return Err(token_server_error());
+        }
     }
     Ok(())
 }
@@ -944,13 +983,9 @@ async fn token_refresh(
     headers: &HeaderMap,
     p: &TokenRequest,
 ) -> Response {
-    // 1. refresh 在场（kv 查；空值/未知/坏值同 invalid_grant 防探测）
-    let rec = match st
-        .store
-        .dream_state()
-        .get_dream_state(&refresh_key(&p.refresh_token))
-        .await
-    {
+    // 1. refresh 在场（kv 查，现行哈希键与旧版明文键两处；空值/未知/
+    //    坏值同 invalid_grant 防探测）
+    let rec = match get_refresh_record(st, &p.refresh_token).await {
         Ok(Some(v)) => match serde_json::from_str::<RefreshRecord>(&v) {
             Ok(rec) => rec,
             Err(_) => return token_error("invalid_grant"),
@@ -990,14 +1025,9 @@ async fn token_refresh(
     //    同一枚 refresh 时恰有一个请求拿到记录，其余 invalid_grant；
     //    读与删之间没有窗口）→ 发新（sub/resource 沿用记录；超管位
     //    取账号现态）
-    match st
-        .store
-        .dream_state()
-        .take_dream_state(&refresh_key(&p.refresh_token))
-        .await
-    {
-        Ok(Some(_)) => {}
-        Ok(None) => return token_error("invalid_grant"),
+    match take_refresh_record(st, &p.refresh_token).await {
+        Ok(true) => {}
+        Ok(false) => return token_error("invalid_grant"),
         Err(e) => {
             tracing::error!(error = %e, "oauth refresh 旧值取走失败");
             return token_server_error();

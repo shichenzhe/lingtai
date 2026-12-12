@@ -509,7 +509,7 @@ dream_state (                     -- v3: KV watermark/memo table (sqlite TEXT kv
   --   ingest:<agent>:<path> incremental-capture watermark (reused by ingest_sched),
   --   ingest:docs:<abs> docs-channel watermark,
   --   oauth:client:{id} OAuth dynamic-registration records,
-  --   oauth:refresh:{token} refresh-token records (30-day TTL),
+  --   oauth:refresh:<sha256> refresh-token records (keyed by the sha256 of the token; 30-day TTL),
   --   webhook:att:/next:/dead: delivery retry / backoff / dead-letter state,
   --   settings:llm the Web-UI model-access overrides document (§9.3);
   --   the legacy encode_watermark is read-only migration residue.

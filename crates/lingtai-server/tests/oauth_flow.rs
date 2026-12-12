@@ -1522,6 +1522,80 @@ async fn refresh_record_stored_under_hashed_key() {
     assert_eq!(resp.status(), StatusCode::OK, "哈希键下刷新照常可用");
 }
 
+/// 升级兼容：refresh 记录改按 token 的 SHA-256 存键之前签发的记录还在旧键
+/// （`oauth:refresh:<token>`）下——两种键都是 64 位 hex 后缀，形状上分不出，
+/// 只能查不到现行键时再查旧键。旧记录照常刷新：轮换时旧键被取走，新记录
+/// 落在哈希键下，旧 token 不再可用。
+#[tokio::test]
+async fn refresh_record_kept_under_legacy_plaintext_key_still_rotates() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, true);
+    let (client_id, _access, refresh) = admin_tokens(&app).await;
+
+    // 模拟升级：把记录挪回旧键
+    let value = lt
+        .store
+        .take_dream_state(&refresh_kv_key(&refresh))
+        .await
+        .unwrap()
+        .expect("授权后应有 refresh 记录");
+    let legacy = format!("oauth:refresh:{refresh}");
+    lt.store.set_dream_state(&legacy, &value).await.unwrap();
+
+    let resp = refresh_exchange_raw(&app, &refresh, &client_id, "refresh_token").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "升级前签发的 refresh 照常可用"
+    );
+    let next = json_body(resp).await["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(
+        lt.store.get_dream_state(&legacy).await.unwrap().is_none(),
+        "旧键随轮换取走"
+    );
+    assert!(
+        lt.store
+            .get_dream_state(&refresh_kv_key(&next))
+            .await
+            .unwrap()
+            .is_some(),
+        "新记录落在哈希键下"
+    );
+    let resp = refresh_exchange_raw(&app, &refresh, &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "旧 token 不再可用");
+}
+
+/// 旧键下的记录同样受账号撤销约束：账号被禁用后 refresh 被拒，**旧键上的
+/// 记录一并焚毁**——明文键不会因为「焚毁只删哈希键」而留在库里。
+#[tokio::test]
+async fn legacy_plaintext_refresh_record_is_burned_when_account_disabled() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, true);
+    let (client_id, refresh) = user_refresh_grant(&app, "dave", false).await;
+    let value = lt
+        .store
+        .take_dream_state(&refresh_kv_key(&refresh))
+        .await
+        .unwrap()
+        .expect("授权后应有 refresh 记录");
+    let legacy = format!("oauth:refresh:{refresh}");
+    lt.store.set_dream_state(&legacy, &value).await.unwrap();
+
+    let status = admin_status(&app, "POST", "/api/users/dave/disable", "").await;
+    assert_eq!(status, StatusCode::OK, "禁用应 200");
+    assert_refresh_denied(&app, &refresh, &client_id).await;
+    assert!(
+        lt.store.get_dream_state(&legacy).await.unwrap().is_none(),
+        "旧键上的记录被焚毁"
+    );
+}
+
 /// 同一枚 refresh 被并发使用时只有一个请求换发成功（rotate-on-use 的
 /// 「旧值即删」在并发下也成立）：其余全部 `invalid_grant`，赢家的新
 /// refresh 可续刷。
