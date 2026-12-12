@@ -321,23 +321,28 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        // 每张单的详情 250ms < 300ms 限时：单请求不超时，两单累计 500ms 超预算
+        // 每张单的详情 600ms < 700ms 限时：单请求不超时，两单累计 1200ms 超预算
         for id in ["01HXA", "01HXB"] {
             Mock::given(method("GET"))
                 .and(path(format!("/api/handoffs/{id}")))
-                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(250)))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(600)))
                 .mount(&server)
                 .await;
         }
         let base = reqwest::Url::parse(&server.uri()).unwrap();
         let started = std::time::Instant::now();
-        let e = run_inbox_with_timeout(&base, None, None, None, 5, Duration::from_millis(300))
+        let e = run_inbox_with_timeout(&base, None, None, None, 5, Duration::from_millis(700))
             .await
             .unwrap_err();
         assert!(e.to_string().contains("超时"), "{e}");
         assert!(
-            started.elapsed() < Duration::from_millis(450),
-            "整次拉取在总预算处返回，不等详情请求跑完：{:?}",
+            started.elapsed() >= Duration::from_millis(700),
+            "是总预算到点而非单请求超时（单请求限时 700ms > 单请求延迟 600ms）：{:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "整次拉取在总预算处返回，不等详情请求跑完（无整次限时须等两单详情跑完，至少 1200ms）：{:?}",
             started.elapsed()
         );
     }
