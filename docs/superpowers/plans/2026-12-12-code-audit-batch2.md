@@ -2156,7 +2156,10 @@ import io, re
 p = "crates/lingtai-search/src/engine.rs"
 q = "crates/lingtai-search/src/engine/engine_stages.rs"
 lines = io.open(p, encoding="utf-8").read().split("\n")
-start = next(i for i, l in enumerate(lines) if l.strip() == "/// 阶段 1（改写）")
+fn_stage = next(i for i, l in enumerate(lines) if l.startswith("    async fn stage_rewrite("))
+start = fn_stage
+while lines[start - 1].startswith("    ///"):
+    start -= 1
 fn_next = next(i for i, l in enumerate(lines) if l.startswith("    async fn pure_bm25_weighted("))
 d = fn_next
 while lines[d - 1].startswith("    ///"):
@@ -2193,7 +2196,10 @@ import io, re
 before = io.open("/tmp/docaudit4/engine_before.rs", encoding="utf-8").read().split("\n")
 after = io.open("crates/lingtai-search/src/engine.rs", encoding="utf-8").read().split("\n")
 stages = io.open("crates/lingtai-search/src/engine/engine_stages.rs", encoding="utf-8").read().split("\n")
-start = next(i for i, l in enumerate(before) if l.strip() == "/// 阶段 1（改写）")
+fn_stage = next(i for i, l in enumerate(before) if l.startswith("    async fn stage_rewrite("))
+start = fn_stage
+while before[start - 1].startswith("    ///"):
+    start -= 1
 fn_next = next(i for i, l in enumerate(before) if l.startswith("    async fn pure_bm25_weighted("))
 d = fn_next
 while before[d - 1].startswith("    ///"):
@@ -2201,13 +2207,13 @@ while before[d - 1].startswith("    ///"):
 n = d - 1 - start
 assert before[:start] + before[d:] == after, "engine.rs 在被搬走的块之外还有差异"
 plain = [re.sub(r"^    pub\(super\) ((?:async )?fn stage_)", r"    \1", l) for l in stages]
-i = next(i for i, l in enumerate(plain) if l.strip() == "/// 阶段 1（改写）")
+i = next(i for i, l in enumerate(plain) if l.strip().startswith("/// 阶段 1（改写）："))
 assert plain[i:i + n] == before[start:d - 1], "engine_stages.rs 里的块与原文不一致"
 print("MOVE-EQUIV ok:", n, "lines")
 PYCHECK
 ```
 
-Expected: `MOVE-EQUIV ok: 507 lines`（行数以实测为准）。
+Expected: `MOVE-EQUIV ok: 485 lines`（实测值；`cargo fmt` 会把 `stage_time_bounds` 的签名折成四行，是平移后唯一的格式差异）。
 
 - [ ] **Step 4: 格式化、编译、测试**
 
