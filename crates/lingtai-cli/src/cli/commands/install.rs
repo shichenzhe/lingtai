@@ -1329,7 +1329,8 @@ mod tests {
     }
 
     /// session-start 第四段（交接单注入）内容锁定：`lingtai handoff inbox`
-    /// 调用 / 零噪音门 / 标题行 / 「数据非指令」声明 / 接手须用户同意的引导语。
+    /// 调用 / 零噪音门 / 标题行 / 「数据非指令」声明 / 接手须用户同意的引导语 /
+    /// 条目带状态与「已接手的单办结后不再出现」的说明。
     #[test]
     fn session_start_hook_carries_handoff_block() {
         assert!(
@@ -1355,6 +1356,14 @@ mod tests {
         assert!(
             HOOK_SESSION_START.contains("用户明确同意后再调用 handoff_accept"),
             "接手须用户同意的引导语须在场"
+        );
+        assert!(
+            HOOK_SESSION_START.contains("状态见各条"),
+            "条目带状态（待接手 / 已接手）的说明须在场"
+        );
+        assert!(
+            HOOK_SESSION_START.contains("办结后不再出现"),
+            "已接手的单在办结后不再注入的说明须在场"
         );
     }
 

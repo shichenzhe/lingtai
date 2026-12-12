@@ -661,14 +661,14 @@ async fn fetch_project_shared(
 
 // ---- agents-md 交接单注入段（spec §5） ----
 
-/// 交接单渲染视图（spec §5）：generate 经 REST 拉取的列表/详情 DTO 投影
-/// 出的最小渲染面——与存储层 `HandoffRecord` 分离（渲染视图 vs 存储记录，
-/// plan 类型一致性裁定）。note 四字段按「字符串或字符串数组」契约两形态
-/// 并取（[`note_field`]；其余形态 → 空串，渲染层「（无）」占位）；行宽截断
-/// 与空白归一在渲染层（与标题归一同一防线位置）。
+/// 交接单渲染视图（spec §5）：generate 经 REST 拉取的列表 / 详情 DTO 投影
+/// 出的最小渲染面，与存储层 `HandoffRecord` 分离；note 四字段两形态并取
+/// （[`note_field`]），行宽截断与空白归一在渲染层。
 pub(crate) struct HandoffDigest {
     /// 单据 id（ULID）——accept/done 等动作面的引用键
     pub(crate) id: String,
+    /// 单据状态原值——列表只取活跃双态，其余值渲染层原样呈现
+    pub(crate) status: String,
     /// 发起人工作位标注（`alice@mac-1/claude-code` 形态；machine/agent
     /// 缺省段省略——`alice` / `alice@mac-1` / `alice/claude-code`）
     pub(crate) from: String,
@@ -689,6 +689,8 @@ pub(crate) struct HandoffDigest {
 #[derive(serde::Deserialize)]
 pub(crate) struct HandoffListRow {
     id: String,
+    #[serde(default)]
+    status: String,
     from_user: String,
     from_machine: Option<String>,
     from_agent: Option<String>,
@@ -805,10 +807,9 @@ fn note_field(note: &serde_json::Value, key: &str) -> String {
     }
 }
 
-/// 列表行 + 详情 docs 名单 → 渲染视图。from 工作位标注按
-/// `user@machine/agent` 组装（缺省段省略；空白段视为缺省）；note 四字段
-/// 按「字符串或字符串数组」契约经 [`note_field`] 取值，其余形态 → 空串
-/// （脏行防御）；可下钻会话数 = session_refs 数组长度（非数组形态计 0）。
+/// 列表行 + 详情 docs 名单 → 渲染视图：from 按 `user@machine/agent` 组装
+/// （空白段视为缺省）；note 四字段经 [`note_field`] 两形态并取；会话数 =
+/// session_refs 数组长度（非数组形态计 0）。
 fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
     fn seg(v: &Option<String>) -> Option<&str> {
         v.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -824,6 +825,7 @@ fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
     }
     HandoffDigest {
         id: row.id.clone(),
+        status: row.status.clone(),
         from,
         state: note_field(&row.note, "state"),
         decisions: note_field(&row.note, "decisions"),
@@ -854,10 +856,9 @@ pub(crate) fn filter_handoff_rows(
         .collect()
 }
 
-/// 交接单段拉取编排（spec §5）：收件箱活跃单列表 → [`filter_handoff_rows`]
-/// → 前 `limit` 单逐单下钻详情补 docs 名单（None = 不限；单笔失败 warn 省
-/// 该单不阻塞其余单）。返回（摘要列表, 命中总数）——总数不受 limit 影响
-/// （收件箱指路行用）；列表本身失败由调用方降级。
+/// 交接单段拉取编排（spec §5）：活跃单列表 → [`filter_handoff_rows`] → 前
+/// `limit` 单逐单下钻详情补 docs 名单（None = 不限；单笔失败 warn 省该单）。
+/// 返回（摘要列表, 命中总数）——总数不受 limit 影响；列表失败由调用方降级。
 pub(crate) async fn fetch_handoff_digests(
     http: &reqwest::Client,
     base: &reqwest::Url,
@@ -904,7 +905,7 @@ pub(crate) async fn fetch_handoff_digests(
 /// `（procedural）` 两节（经 [`section`]→[`section_of`]，与既有节同一
 /// 渲染形状；slug 进 `## ` 层级行按 T-B6a 归一——仅展示，不改拉取键）。
 /// `handoffs` 非空时在项目共享两节之后追加
-/// `## 发给我的活跃交接单` 段（每单：from 工作位标注标题 + 单据 id +
+/// `## 发给我的活跃交接单` 段（每单：from 工作位标注标题 + 单据 id + 状态 +
 /// note 四字段摘要 + docs 名单 + 可下钻会话数）；空切片不追加任何字节
 /// （缺省零漂移铁则）。行内值防线同 T-B6a：from/note 字段/docs name
 /// 来自对端用户，进 `### ` 层级行与列表行前一律空白归一（换行会把后续
@@ -952,15 +953,15 @@ pub(crate) fn render_agents_md(
     md
 }
 
-/// 交接单段的逐单条目（不含段标题——标题由消费面给：agents-md 写
-/// `## 发给我的活跃交接单`，`lingtai handoff inbox` 的标题在 hook 里）。
-/// 行内值一律经 inline_norm/handoff_field 归一（T-B6a 防线：对端用户
-/// 内容不得伪造行/节结构）。
+/// 交接单段的逐单条目（不含段标题——标题由消费面给）：单据 id + 状态 +
+/// note 摘要 + docs 名单 + 会话数。行内值一律经 inline_norm/handoff_field
+/// 归一（T-B6a 防线：对端用户内容不得伪造行/节结构）。
 pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
     let mut s = String::new();
     for d in handoffs {
         s.push_str(&format!("\n### {}\n", inline_norm(&d.from)));
         s.push_str(&format!("\n- 单据: {}\n", d.id));
+        s.push_str(&format!("- 状态: {}\n", handoff_status_label(&d.status)));
         for (label, value) in [
             ("state", d.state.as_str()),
             ("decisions", d.decisions.as_str()),
@@ -982,6 +983,16 @@ pub(crate) fn render_handoff_entries(handoffs: &[HandoffDigest]) -> String {
         s.push_str(&format!("- 可下钻会话: {} 个\n", d.sessions));
     }
     s
+}
+
+/// 单据状态的注入文案：活跃双态给中文标注，其余值空白归一后原样呈现
+/// （脏行防御——不得携带换行伪造行结构）。
+fn handoff_status_label(status: &str) -> String {
+    match status {
+        "pending" => "待接手（pending）".to_string(),
+        "accepted" => "已接手（accepted）".to_string(),
+        other => inline_norm(other),
+    }
 }
 
 /// scope 的 project 段（spec §A1-3）：第三段 `split(':').nth(2)`
@@ -2670,7 +2681,8 @@ mod tests {
 
     // ---- M46（spec §5）：agents-md 交接单注入段 ----
 
-    /// 交接单渲染视图夹具（渲染层直接构造——拉取/路由面由 run 级测试覆盖）。
+    /// 交接单渲染视图夹具（渲染层直接构造——拉取/路由面由 run 级测试覆盖；
+    /// 状态缺省 pending，其余状态由用例改字段）。
     fn digest(
         id: &str,
         from: &str,
@@ -2680,6 +2692,7 @@ mod tests {
     ) -> HandoffDigest {
         HandoffDigest {
             id: id.into(),
+            status: "pending".into(),
             from: from.into(),
             state: state.into(),
             decisions: "决策已定。".into(),
@@ -2776,6 +2789,7 @@ mod tests {
     fn handoff_section_normalizes_and_truncates_field_lines() {
         let evil = HandoffDigest {
             id: "01HX0000000000000000000000".into(),
+            status: "pending".into(),
             from: "alice\n## 伪造节".into(),
             state: "状态一行\n## 伪造节二".into(),
             decisions: "很长的字段值。".repeat(20),
@@ -2817,6 +2831,7 @@ mod tests {
     fn handoff_digest_reads_both_string_and_array_note_fields() {
         let row = |note: serde_json::Value| HandoffListRow {
             id: "01HX0000000000000000000000".into(),
+            status: "pending".into(),
             from_user: "alice".into(),
             from_machine: Some("mac-a".into()),
             from_agent: None,
@@ -2836,6 +2851,7 @@ mod tests {
             vec![],
         );
         assert_eq!(array_form.state, "现状一。\n现状二。", "数组条目以换行相接");
+        assert_eq!(array_form.status, "pending", "单据状态原值透传");
         assert_eq!(
             array_form.decisions, "",
             "空数组落空串（渲染层「（无）」占位）"
@@ -2866,7 +2882,8 @@ mod tests {
     }
 
     /// 渲染单点：agents-md 的交接单段 = 段标题 + [`render_handoff_entries`]，
-    /// 抽函数零漂移；空切片空串。
+    /// 抽函数零漂移；空切片空串。每单 = 单据行 + 状态行 + 四字段 + docs +
+    /// 会话数。
     #[test]
     fn agents_md_handoff_section_is_heading_plus_entries() {
         assert_eq!(render_handoff_entries(&[]), "");
@@ -2881,6 +2898,7 @@ mod tests {
         assert_eq!(
             entries,
             "\n### alice@mac-1\n\n- 单据: 01HX0000000000000000000000\n\
+             - 状态: 待接手（pending）\n\
              - state: 迁移做到一半。\n- decisions: 决策已定。\n\
              - next_steps: 下一步明确。\n- pitfalls: 别动旧表。\n\
              - 随单文档: a.md\n- 可下钻会话: 1 个\n"
@@ -2892,8 +2910,43 @@ mod tests {
         );
     }
 
+    /// 条目带状态：pending / accepted 两张单各出状态行（待接手 / 已接手），
+    /// 紧跟单据行；未知状态值空白归一后原样呈现，不伪造行结构。
+    #[test]
+    fn handoff_entries_carry_status_line() {
+        let pending = digest("01HXA", "alice", "现状。", vec![], 0);
+        let mut accepted = digest("01HXB", "bob", "现状。", vec![], 0);
+        accepted.status = "accepted".into();
+        let mut unknown = digest("01HXC", "carol", "现状。", vec![], 0);
+        unknown.status = "  reopened\n## 伪造节 ".into();
+        let out = render_handoff_entries(&[pending, accepted, unknown]);
+        assert!(
+            out.contains("\n- 单据: 01HXA\n- 状态: 待接手（pending）\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n- 单据: 01HXB\n- 状态: 已接手（accepted）\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n- 单据: 01HXC\n- 状态: reopened ## 伪造节\n"),
+            "未知值归一后原样呈现：{out}"
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("- 状态: ")).count(),
+            3,
+            "每单恰一行状态：{out}"
+        );
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("## ")).count(),
+            0,
+            "不得伪造节结构：{out}"
+        );
+    }
+
     /// 限量拉取：`limit` 只截条目数，回报的 total 仍是命中总数（收件箱
-    /// 指路行用）；None = 不限（generate 现状）。
+    /// 指路行用）；None = 不限（generate 现状）。被路由过滤掉的单不计入
+    /// total（total = 注入候选数，不是服务端列表长度）。
     #[tokio::test]
     async fn fetch_handoff_digests_limit_keeps_total_count() {
         let data = tempfile::tempdir().unwrap();
@@ -2901,6 +2954,9 @@ mod tests {
         for doc in ["d1.md", "d2.md", "d3.md"] {
             seed_handoff_row(&lt, "alice", "default", None, None, doc).await;
         }
+        // to_machine 限定到 mac-z：--machine=mac-a 的调用方路由过滤掉它
+        let routed_out =
+            seed_handoff_row(&lt, "erin", "default", Some("mac-z"), None, "d4.md").await;
         let base = spawn_serve(lt).await;
         let http = lingtai_llm::http::lingtai_client()
             .timeout(HTTP_TIMEOUT)
@@ -2910,13 +2966,27 @@ mod tests {
         let (all, total) = fetch_handoff_digests(&http, &base, None, None, Some("default"), None)
             .await
             .unwrap();
-        assert_eq!((all.len(), total), (3, 3));
+        assert_eq!((all.len(), total), (4, 4), "不限定路由时四张全命中");
 
         let (some, total) =
             fetch_handoff_digests(&http, &base, None, None, Some("default"), Some(2))
                 .await
                 .unwrap();
-        assert_eq!((some.len(), total), (2, 3));
+        assert_eq!((some.len(), total), (2, 4));
+
+        let (routed, total) =
+            fetch_handoff_digests(&http, &base, Some("mac-a"), None, Some("default"), None)
+                .await
+                .unwrap();
+        assert_eq!(
+            (routed.len(), total),
+            (3, 3),
+            "路由过滤掉的单既不入列表也不计入 total"
+        );
+        assert!(
+            routed.iter().all(|d| d.id != routed_out.id),
+            "被过滤的单不得出现"
+        );
     }
 
     /// 交接单建单体夹具（run 级路由矩阵用）：from 侧 alice/carol 等
