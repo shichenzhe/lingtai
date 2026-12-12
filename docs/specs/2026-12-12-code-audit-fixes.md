@@ -114,3 +114,25 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 合入 main 前在分支上跑 `scripts/test-all.sh`：**ALL PASS**，99 目标 2197 过 0 失败（上一批基线 2194 + 本批新增 3），四段用时 workspace 736s / examples 18s / clippy 21s / fmt 0s，总计 775s。
 
 与验收容器 `lingtai-ui-verify`（同一 PG 实例上的 `lingtai_ui` 库）并行跑，未出现假红。跳过项均为环境性的：Neo4j 未注入（缺省不进矩阵）、宿主未装 pg_dump（快照恢复断言）、真 rerank 端点未配；PG 与 LDAP 真库用例实际执行。
+
+## 七、第二批范围与开工前裁定（2026-12-12）
+
+范围 = §一「坐实、值得改」里标「第二批」的全部条目，**不含**「会话结束 hook 整文件上送」的根治（§五——须先出设计，另批）。实施计划：`docs/superpowers/plans/2026-12-12-code-audit-batch2.md`。
+
+开工前把计划里的事实断言逐条回码核了一遍（防返工规约第一条）。核实修正了三处认知：`skills/*` 其实已被 rmcp 的 capability 门拦下，要补的只有 `resources/*`；限流只该改日志、不该改挂载；`index.rs` 段索引守卫的说明注释是准确的，不动。其余照原判落，逐条落法：
+
+| # | 条目 | 复核结论 | 落法 |
+|---|---|---|---|
+| 1 | LDAP 单配 | 现状确为静默：`effective_auth_identities` 的 `bootstrap.is_none()` 分支只对 OAuth 报错，LDAP 段放行后跑无鉴权形态 | 与 OAuth 同一条规则——启动报错，指名 `[auth.ldap]` 与 `[server] auth_token` |
+| 2 | 限流启动日志 | anon 窗（`anon_limit_mw`）只在鉴权开启分支挂载；per-token 窗（`rate_limit_mw`）对无凭证请求直通。鉴权关闭时「anon enabled」恒假，「per-token enabled」名不副实 | 只改日志（纯函数分流），不动挂载行为 |
+| 3 | `skills_supply` 拦截 | **探针实证**：false 时 `resources/list`、`resources/read` 在无状态（2026-07-28）与会话（旧代际）两条路径上都 200 出数据。`skills/*` 是被 rmcp 的 capability 门拦下的（-32601），`resources/*` 不在那道门的范围 | 四个 handler 自读开关，统一答 `method_not_found` |
+| 4 | 别名拆链归属 | `entity_alias_delete` 只校验实体在 scope 内在场，就按 `(scope, alias)` 删 | 先解析别名归属，不等于路径 id 答 404，零删除零事件 |
+| 5 | 个人导出 jsonl | `memory_jsonl` 缺 `expires_at` / `trigger_at` / `fired_at` 三键，rustdoc 却写「全字段」 | 补三键 |
+| 6 | 导出面提示 | 导出页勾选框与文件头都没有「底账不受 scope 过滤」的提示 | 页内提示 + 文件头标注 + i18n 键 |
+| 7 | 档案清空 | 两后端 `COALESCE` 把 `""` 原样落库；没有任何测试钉住这个行为 | `CASE WHEN` 空串落 NULL；存量 `""` 行读回仍是空串，下次保存即归位，不做迁移 |
+| 8 | 事件 payload 解码失败 | SQLite fail-open 折成 `Null`；PG 列是 JSONB，不可能存坏值 | SQLite 同 PG 口径上抛。记档风险：脏行只在库被外部改写时出现，出现后投递游标停在该行并每轮报错——有意的响亮失败 |
+| 9 | `-p` 守卫 | `contains("-p")` / `NOT LIKE '%-p%'` 会误伤键名里「横线 + p」的普通会话（如 `my-plugin-w001`） | 只排除 `-p` + 恰三位数字 + 结尾或 `-`；PG 改正则。段索引启动时全量重建，重启后此前被误排除的段自动入索引 |
+| 10 | scope 含逗号 | 校验只查前缀与 unit 非空；仓内没有任何测试或写入方产出带逗号的 scope | `NewMemory::validate` 拒逗号并给专名文案；不动 MCP 工具描述（wire 冻结） |
+| 11 | `config set auth_token` | 回显原值，等于把凭据明文打回终端 | `auth_token` 走 `mask_secret`（与 `config show`、login 确认行同源） |
+| 12 | `engine.rs` 体量 | 生产代码 2121 行，逼近 2000 行上限 | 沿既有 `engine/engine_stages.rs` 先例，机械平移六个 `stage_*` 方法 |
+| 13 | 注释与 CLI help | `local`、`memory` 组、`config set` 的 help 滞后；三处 scope help 写「缺省 personal:default」而实际不传 = 不过滤；七处「advisory lock 实例级」与 PG17 实测（按 database 隔离）不符；`engine.rs` 两处状态可见集注释停在 R-B15-1 之前 | 逐处改文案，不动代码 |
