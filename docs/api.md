@@ -45,7 +45,7 @@ Conventions that hold across the whole `/api` surface:
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | roll the row back to snapshot N |
 | `/api/memories/{id}/edit-proposal` | POST | writer on target scope | gated edit proposal — target untouched until approved |
 | `/api/memories/{id}/deprecate-proposal` | POST | writer on target scope | gated deprecation proposal |
-| `/api/capture` | POST | writer+ | archive a session transcript / event under the requester's owner |
+| `/api/capture` | POST | writer+ | archive a session transcript / event under the requester's owner; body limit 64 MiB (raised on this route only — the session-end hook uploads the raw JSONL file whole; other JSON endpoints keep the framework default of 2 MiB) |
 | `/api/index` | GET | reader | scope index view (MEMORY.md-style outline) |
 | `/api/due` | GET | reader per `scope=` + row-level view | due catalog — fired-not-yet-acked rows (24h window default) for the hooks session-start injection |
 | `/api/scope-facets` | GET | authenticated (same visibility as the list face) | distinct scope facet listing `{scopes, meta}` — `meta` carries a display name per scope (user profile / team / project name), so every Web UI surface shows friendly scope labels (no free-typed scope) |

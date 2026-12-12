@@ -199,7 +199,7 @@ last_mem=-1
 while :; do
   now=$(date +%s)
   if [ $((now - start)) -ge "$TIMEOUT_SECS" ]; then
-    echo "WARN: 收敛超时（${TIMEOUT_SECS}s）——库快照按当前状态收下；续跑：scripts/devlog-bootstrap.sh --resume $DATASET $DATA_DIR ${PORT}（日志见 $DATA_DIR/serve.log）"
+    echo "WARN: 收敛超时（${TIMEOUT_SECS}s）——库快照按当前状态收下；续跑：scripts/devlog-bootstrap.sh --resume $JSONL_DIR $DATA_DIR ${PORT}（日志见 $DATA_DIR/serve.log）"
     break
   fi
   stats=$(curl -s "$URL/api/stats")

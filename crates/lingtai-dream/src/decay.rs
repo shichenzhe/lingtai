@@ -83,7 +83,9 @@ pub struct DecayReport {
 
 /// 单 type 的衰减阈值对（`[dream.decay_type_days.<type>]`，spec
 /// 2026-12-09-decay-type-days）；`0 = 该级关`（与全局两键同语义）。
+/// 未知键拒收（配置语义明确铁则——与其余配置结构体同口径）。
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypeDecayDays {
     pub soft_days: u64,
     pub hard_days: u64,

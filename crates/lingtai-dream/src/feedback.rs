@@ -223,7 +223,9 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
                         "trigger": "feedback",
                     }),
                 };
-                if let Err(e) = lt.store.append_event(&ev).await {
+                // 经门面落事件：与同轮其它 pass 同口径自动附 `run_id`
+                //（直写 store 会漏——`/api/dream/runs` 按 run_id 聚合）
+                if let Err(e) = lt.append_event(ev).await {
                     tracing::warn!(memory_id = %m.id, error = %e,
                         "dream feedback: append conflicts.opened failed; quarantine stands");
                 }
@@ -245,7 +247,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
                 "quarantined": report.quarantined,
             }),
         };
-        if let Err(e) = lt.store.append_event(&ev).await {
+        if let Err(e) = lt.append_event(ev).await {
             tracing::warn!(error = %e, "dream feedback: append dream.feedback failed");
         }
     }

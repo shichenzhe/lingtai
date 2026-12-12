@@ -280,6 +280,36 @@ async fn capture_transcript_upserts_per_session() {
     assert_eq!(count(dir.path(), "transcripts"), 2);
 }
 
+/// session-end hook 上送原始 JSONL 整文件（不切段）：`/api/capture` 须接得住
+/// 超过 axum 缺省 2MB 的请求体，否则长会话恒 413、hook 侧落 outbox 永远
+/// 重放失败；放宽只限本路由——其余 JSON 端点超限仍 413。
+#[tokio::test]
+async fn capture_accepts_transcript_larger_than_default_body_limit() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+
+    let over_default = 3 * 1024 * 1024;
+    let body = format!(
+        r#"{{"kind":"transcript","payload":{{"machine":"mac-1","project":"lingtai",
+            "session_id":"s-big","agent":"claude-code","content":"{}"}}}}"#,
+        "x".repeat(over_default)
+    );
+    let resp = post_json(&app, "/api/capture", &body).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(count(dir.path(), "transcripts"), 1);
+
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        &format!(
+            r#"{{"scope":"personal:default","body":"{}"}}"#,
+            "y".repeat(over_default)
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
 /// （M14，spec §12.10-2，Task B）REST `/api/capture` 的 Rewrite 软失效联动：
 /// 重捕获非前缀内容 → 旧 source 记忆（新格式前缀 `lt:t:<machine>:<session>:`
 /// 命中）置 conflict + `memories.invalidated` 审计事件；首次归档与 Growth
