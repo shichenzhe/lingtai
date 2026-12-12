@@ -161,10 +161,22 @@ impl NewMemory {
     /// - body 去除首尾空白后非空；
     /// - scope 形如 `personal:<非空>`、`team:<非空>` 或 `project:<非空>`
     ///   （project 与 team 同语义——promote 晋升的落点；三段子 scope
-    ///   由 split_once 天然放行）；
+    ///   由 split_once 天然放行），且不含逗号（查询面 `scope=` 按逗号
+    ///   切分，带逗号的行无法被单值过滤命中）；
     /// - confidence ∈ [0.0, 1.0]；
     /// - type_ 为 Semantic/Procedural 时 body（去空白）≥ 10 字符。
     pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_inner(false)
+    }
+
+    /// 更新路径的校验：规则同 [`Self::validate`]，唯一例外——scope 与行
+    /// 的现值相同（原样带过的存量值）时不查逗号禁令。禁令拦的是「新
+    /// 引入带逗号的 scope」，不让存量行从此改不了。
+    pub fn validate_on_update(&self, current_scope: Option<&str>) -> Result<(), CoreError> {
+        self.validate_inner(current_scope == Some(self.scope.as_str()))
+    }
+
+    fn validate_inner(&self, scope_carried: bool) -> Result<(), CoreError> {
         let body = self.body.trim();
         if body.is_empty() {
             return Err(CoreError::Invalid(
@@ -179,7 +191,7 @@ impl NewMemory {
         }
         // 逗号是查询面 `scope=` 的多值分隔符——带逗号的行落库后无法被
         // 单值过滤命中，落库即拒
-        if self.scope.contains(',') {
+        if !scope_carried && self.scope.contains(',') {
             return Err(CoreError::Invalid(format!(
                 "scope must not contain ',' (the scope= filter splits on commas), got {:?}",
                 self.scope
@@ -729,6 +741,43 @@ mod tests {
             ..m
         };
         assert!(ok.validate().is_ok());
+    }
+
+    /// 更新路径的豁免：scope 与行现值相同（存量带逗号的行原样带过）时
+    /// 不查逗号禁令——禁令拦的是新引入带逗号的 scope；换成别的带逗号
+    /// 的 scope、或行不存在（现值 None）时照拒。
+    #[test]
+    fn validate_on_update_exempts_carried_over_scope_only() {
+        let base = |scope: &str| NewMemory {
+            type_: MemoryType::Episodic,
+            scope: scope.into(),
+            title: None,
+            body: "正文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Pending,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        };
+        assert!(
+            base("team:eng,ops")
+                .validate_on_update(Some("team:eng,ops"))
+                .is_ok()
+        );
+        assert!(
+            base("team:eng,ops")
+                .validate_on_update(Some("team:eng"))
+                .is_err()
+        );
+        assert!(base("team:eng,ops").validate_on_update(None).is_err());
+        assert!(
+            base("team:eng")
+                .validate_on_update(Some("team:eng"))
+                .is_ok()
+        );
+        assert!(base("team:eng").validate_on_update(None).is_ok());
     }
 
     #[test]

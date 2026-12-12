@@ -1467,3 +1467,71 @@ async fn random_active_by_type_filters_type_status_and_limit() {
         );
     }
 }
+
+/// 存量带逗号 scope 的行（旧版写入）仍可更新：scope 原样带过时不触
+/// 逗号禁令；借更新把 scope 换成别的带逗号的值照拒（禁令拦的是新引入）。
+#[tokio::test]
+async fn update_memory_exempts_carried_over_comma_scope() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let row = b
+            .add_memory(&nm_scope("存量带逗号 scope 的行正文", "team:eng"))
+            .await
+            .unwrap();
+        // 直改库模拟旧版写入的存量行（校验拦不住的「历史」）
+        match b.backend_name() {
+            "sqlite" => {
+                let conn = rusqlite::Connection::open(h._dir.path().join("lingtai.db")).unwrap();
+                conn.execute(
+                    "UPDATE memories SET scope = 'team:eng,ops' WHERE id = ?1",
+                    rusqlite::params![row.id],
+                )
+                .unwrap();
+            }
+            "postgres" => {
+                let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+                let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+                sqlx::query("UPDATE memories SET scope = 'team:eng,ops' WHERE id = $1")
+                    .bind(&row.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            other => panic!("unknown backend {other}"),
+        }
+
+        // scope 原样带过 → 照常可更新
+        let carried = NewMemory {
+            status: row.status.clone(),
+            ..nm_scope("存量带逗号 scope 的行正文（已修订）", "team:eng,ops")
+        };
+        let updated = b
+            .update_memory(&row.id, &carried, "human:hjx", "修正正文")
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.scope, "team:eng,ops",
+            "[{name}] scope 原样带过可更新"
+        );
+        assert!(
+            updated.body.contains("已修订"),
+            "[{name}] 正文已改：{}",
+            updated.body
+        );
+
+        // 借更新换成别的带逗号 scope → 照拒
+        let swapped = NewMemory {
+            status: row.status.clone(),
+            ..nm_scope("再改一次的正文", "team:ops,eng")
+        };
+        let err = b
+            .update_memory(&row.id, &swapped, "human:hjx", "修正正文")
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("scope must not contain ','"),
+            "[{name}] 新引入带逗号的 scope 须拒：{msg}"
+        );
+    }
+}
