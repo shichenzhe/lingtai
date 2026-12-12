@@ -665,7 +665,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `memory search <QUERY>` | 检索（`--type` / `--scope` / `--limit` 缺省 20 / `--csv` / `--json`；默认表格输出含 id 列） |
 | `memory get <ID>` | 按 ULID 读单条记忆，打印 JSON；未命中退出码 1 |
 | `memory view` | 打印 scope 索引视图（MEMORY.md 列表文本；`--scope` 缺省 `personal:default`、`--max-lines` 缺省 200；即已退役 `index` 命令的主路径） |
-| `memory profile` | 画像正文预加载（2026-12-09）：`type=user` active 记忆的紧凑渲染——标题(日期):正文，超 300 字符处截断并给指针；`--limit` 缺省 5；`--scope` 省略 = 不过滤 scope（help 文案里的 `personal:default` 缺省并不生效）。供 session-start hook 注入画像正文（索引视图只列目录行，否则 agent 得逐条 memory_get） |
+| `memory profile` | 画像正文预加载（2026-12-09）：`type=user` active 记忆的紧凑渲染——标题(日期):正文，超 300 字符处截断并给指针；`--limit` 缺省 5；`--scope` 省略 = 不过滤 scope（help 文案 2026-12-12 已对齐）。供 session-start hook 注入画像正文（索引视图只列目录行，否则 agent 得逐条 memory_get） |
 | `memory import` | 他牌记忆/rules 导入（`generate` 的反向通道）：`--format` 取 `auto`（逐文件嗅探）或 `mirror\|cursor-rules\|windsurf\|clinerules\|agents-md\|mem0\|openmemory` 之一；经 `POST /api/memories/upsert-by-source` 入库——目标 scope 命中 `[governance] require_approval` 时落 pending、否则直 active——source 键纪律与六 flag 见下 import 段；格式明细见 [docs/integrations.md](integrations.zh-CN.md) §7 |
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属，PG 逃生舱是 pg_dump；`--out` 缺省 `./export`、`--data-dir` 缺省 `./data`、`--transcript-max-chars` 缺省 24000、0 = 不截断，`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——单叶命令 `ingest` 见下行 |

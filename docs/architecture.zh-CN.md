@@ -144,8 +144,9 @@ lingtai/
 │   │   │                #   index_delete_memory_documents /
 │   │   │                #   transcript_index_add / transcript_index_delete /
 │   │   │                #   transcript_index_search）为公开面
-│   │   ├── engine/      #   engine_stages.rs——阶段 7（命中装配 + touch
-│   │   │                #   回写）自 engine.rs 机械外提
+│   │   ├── engine/      #   engine_stages.rs——七阶段管线（改写 → 时间界 →
+│   │   │                #   通道分发 → 双路召回 → 融合 → 重排 → 命中装配 +
+│   │   │                #   touch 回写）自 engine.rs 机械外提
 │   │   ├── tuning.rs    #   SearchTuning——门面 15 调参槽位收敛单一结构一次
 │   │   │                #   赋值；钳制语义在 normalized() 单点收编
 │   │   ├── index.rs     #   Indexer + TranscriptIndexer（jieba + tantivy BM25；
@@ -340,7 +341,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 - 两缺省都等于既有现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 1021 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（32 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（72 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 1022 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（32 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（72 键）。三张字典均有键集守卫锁 zh/en 对齐。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-types::i18n`——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
@@ -1460,12 +1461,10 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - PATCH 的 `expires_at` 只能设值或保旧值——没有显式清空（改回永续）的通道；
   - CLI `lingtai memory export` 的目录树只映射 `personal:` / `team:` 两类 scope（`personal/<u>/…`、`team/<name>/…`）；`project:*` 等其余 scope 形态仅 warn 跳过、不导出；
   - transcript 保留的「被引用」豁免谓词两后端有微差——SQLite 对整列 `sources` TEXT 做 LIKE 匹配（理论上可跨相邻两个 JSON 元素误配，session_id 含 `_` 时再宽一档），PG 经 `jsonb_array_elements_text` 逐元素匹配；该差异是有意为之且偏保守（误配的后果只是多留一行）。
-- **未关闭挂账**（如实记档，均未收口）：
+- **未关闭挂账**（如实记档；其中事件 payload 解码不对称与 engine.rs 超行数两条已于 2026-12-12 收口——两个事件读面在两后端上一律 fail-closed，七阶段管线移入 `engine/engine_stages.rs`）：
   - 质量审计的 `stale` 维度判据偏弱（首次行为门读数：stale 命中 0/2，trivial 为 2/2）——没有可对照的底账时 stale 是弱判据，这也是该 pass 保持纯读数的原因；
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
-  - `list_events_filtered` 的 payload 解码两后端不对称：SQLite fail-open（解不出的 payload 变 JSON null），PG fail-closed（整查报错）——只在坏行上才显现的双后端等价缺口；
-  - `crates/lingtai-search/src/engine.rs` 生产段 2122 行，超单一职责硬上限 2000 行——尚无拆分裁定；
-  - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面。
+  - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）。
 - **DDD 重构终态豁免面**（收官裁定记档 EX-1~12——裁定豁免口径，逐条有出处，改动需先翻对应裁定）：
   - `Lingtai` 门面 struct 名保留不改（95+ 消费面纯 churn 零收益，EX-1）；门面 sync `search()` 保留（生产 0 消费，但 hybrid 等价锁 sync 臂 ~15 断言依赖，EX-2）；门面三便捷口 snapshot/index_view/export_md 维持一行委托归属（物理已 store/search，组合根合理形态，EX-3）；
   - EX-4（2026-12-10 翻案）：`skill_list` / `skill_read` 描述曾保留已退役的命令词位 `lingtai gen --target skill-md`——豁免依据 wire 冻结本身已被 D2 解除，且 agent 照描述会去跑一个不存在的命令；两处现指向真实命令 `lingtai generate --target skill-md`，CLI crate 的守卫测试把 lingtai-mcp 里每处 `lingtai <子命令>` 提示对照 clap 命令树核验；

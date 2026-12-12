@@ -159,7 +159,9 @@ lingtai/
 │   │   │                #   index_delete_memory_documents /
 │   │   │                #   transcript_index_add / transcript_index_delete /
 │   │   │                #   transcript_index_search) are the public face
-│   │   ├── engine/      #   engine_stages.rs — stage 7 (hit assembly + touch
+│   │   ├── engine/      #   engine_stages.rs — the seven pipeline stages
+│   │   │                #   (rewrite → time bounds → channel dispatch → dual
+│   │   │                #   recall → fuse → rerank → hit assembly + touch
 │   │   │                #   write-back) mechanically lifted out of engine.rs
 │   │   ├── tuning.rs    #   SearchTuning — the 15 facade tuning slots
 │   │   │                #   collapsed into one struct assigned at once;
@@ -395,7 +397,7 @@ The two human-facing surfaces are bilingual (Chinese/English); the Agent-facing 
 
 - Both defaults equal the previous posture, so the default paths are zero-drift (the Web UI was Chinese; CLI prose was mostly Chinese). `RUST_LOG` diagnostic logging stays English on both faces.
 - Everything on the wire is the lowercase string `zh` / `en`; inputs are normalized before matching (`ZH`, `zh-CN` → zh), and unknown values fall back silently to the face default — never an error. `Accept-Language` parsing honors q values (RFC 7231: bare entries weigh q=1.0, first entry wins ties). Pure-JS pages auto-detect from `navigator.language` (browser side) while the server-rendered entries read `Accept-Language` — same priority shape, different detection source.
-- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (1021 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (the shell `<title>` / `<html lang>` swap and the login form / error copy) live in `lingtai-server/locales/ui.yml` (32 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (72 keys). Key-set guards lock zh/en parity on all three dictionaries.
+- Dictionary layout: Web UI **page content** lives in `static/js/i18n.js` — a hand-written JS dictionary (1022 keys per language, zero new JS dependencies) with `t()` and `{name}` interpolation; the **server-rendered pieces** (the shell `<title>` / `<html lang>` swap and the login form / error copy) live in `lingtai-server/locales/ui.yml` (32 keys); CLI output lives in `lingtai-cli/locales/cli.yml` (72 keys). Key-set guards lock zh/en parity on all three dictionaries.
 - **rust-i18n 4** carries the two Rust-side YAML dictionaries — `_version: 2` one-file bilingual form, compile-time embedded, miss → zh fallback → the key itself; interpolation is `%{name}` (the JS side's `{name}` coexists, each documented at its call site). The two consumers differ in shape, each matching its concurrency model: serve is per-request multilingual, so every lookup passes the locale explicitly (`t!(key, locale = …)` — no global `set_locale`, which concurrent requests would trample); the CLI is process-level single-language, so the entry point resolves once (`--lang` / `LT_LANG` / default) and calls `rust_i18n::set_locale` globally. The `Lang` enum and the negotiation primitives (normalization, Accept-Language q parsing) are single-sourced in `lingtai-types::i18n` — rust-i18n itself does no negotiating.
 
 ## 3. Data Model (What Is Stored)
@@ -1547,12 +1549,10 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - PATCH's `expires_at` can only set a value or keep the old one — there is no explicit clear (back to permanent) channel;
   - the CLI `lingtai memory export` directory tree maps only `personal:` / `team:` scopes (`personal/<u>/…`, `team/<name>/…`); `project:*` and any other scope form are skipped with a warn, not exported;
   - the transcript-retention "referenced" exemption predicate differs slightly by backend — SQLite matches the whole `sources` TEXT column with LIKE (it can theoretically straddle two adjacent JSON elements, and a `_` inside a session_id widens one notch), PG matches element by element through `jsonb_array_elements_text`; the difference is intentional and conservative (a false match only keeps one more row).
-- **Open ledger items** (recorded, none closed yet):
+- **Open ledger items** (recorded as-is; the events-payload decode asymmetry and the engine.rs line-count overage were closed on 2026-12-12 — both event read faces now fail closed on both backends, and the seven pipeline stages live in `engine/engine_stages.rs`):
   - the quality audit's `stale` criterion reads weak (first behavior-gate reading: stale detected 0/2 while trivial was 2/2) — without a ledger to compare against, stale is a weak criterion, which is why the pass stays a pure readout;
   - the promote round's on-write cross-check failure count only goes to `tracing::warn`, not into the `dream.promote` payload — it is not replayable from events;
-  - `list_events_filtered`'s payload decode is asymmetric across backends: SQLite fails open (an undecodable payload becomes JSON null), PG fails closed (the whole query errors) — a dual-backend equivalence gap that only shows on corrupt rows;
-  - `crates/lingtai-search/src/engine.rs`'s production section is 2122 lines, past the 2000-line hard cap of the single-responsibility rule — no split ruling yet;
-  - `GET /api/export` with `with_transcripts=1` returns the transcript part (the raw ledger) unfiltered by `scope` — the memories part is filtered, the transcripts call takes no scope; super-admin only, which is what contains it.
+  - `GET /api/export` with `with_transcripts=1` returns the transcript part (the raw ledger) unfiltered by `scope` — the memories part is filtered, the transcripts call takes no scope; super-admin only, which is what contains it; the export page says so next to the checkbox and the file header marks the line (2026-12-12).
 - **DDD restructure final-state exemption face** (closing rulings recorded as EX-1..12 — exemption-by-ruling wording, each with its provenance; changing any of these requires overturning the corresponding ruling first):
   - the `Lingtai` facade struct name stays (95+ consumer sites, pure churn for zero gain — EX-1); the facade's sync `search()` stays (zero production consumers, but the hybrid equivalence lock's sync arm carries ~15 assertions — EX-2); the facade's three convenience ports snapshot/index_view/export_md stay as one-line delegations (physically store/search, the composition-root shape — EX-3);
   - EX-4 (overturned 2026-12-10): the `skill_list` / `skill_read` descriptions kept the retired command wording `lingtai gen --target skill-md` — the exemption's basis, the wire freeze, had itself been lifted by D2, and an agent following the description would run a command that does not exist; both now name the real command `lingtai generate --target skill-md`, and a guard in the CLI crate checks every `lingtai <subcommand>` hint in lingtai-mcp against the clap command tree;
