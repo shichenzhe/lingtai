@@ -9,7 +9,6 @@
 //! | upgrade | [`upgrade_pass`] | episodic → semantic 升格提炼 | `lt:e:` 指针 + `ug:` memo | main |
 //! | merge | [`merge_pass`] | 语义等价对自动归并（早入者归档、后入者保留） | `nm:`/`mj:` memo（含代际水位） | small |
 //! | profile | [`profile_pass`] | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 | main |
-//! | decay | [`decay_pass`] | 置信度软衰减 + 硬提议入人审 | `decay_cursor` 游标 | 无 LLM（纯规则） |
 //! | feedback | [`feedback::feedback_pass`] | 检索负反馈达阈 → conflict 隔离入人审队列 | `feedback_cursor` 游标 + status 过滤 | 无 LLM（纯规则） |
 //! | link | [`link_pass`] | memory↔memory 无向边生产（规则候选 + LLM 确认） | `lk:o:` 水位（无 embedder 整体 skip） | small（chat 缺席降规则边） |
 //! | entity | [`entity_pass`] | 三元组抽取 + 三级判同落实体图 | `ent:o:` 水位 + `ea:` memo | small |
@@ -19,8 +18,8 @@
 
 /// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；cross_check 为 encode 内挂不在序）
 pub const PASS_ORDER: &[&str] = &[
-    "encode", "audit", "upgrade", "merge", "profile", "decay", "feedback", "link", "entity",
-    "promote", "quality",
+    "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity", "promote",
+    "quality",
 ];
 
 /// dream 十 pass 的落库事件 kind（与 [`PASS_ORDER`] 十项按名一一对应，
@@ -74,7 +73,6 @@ mod event_kind_locks {
 pub mod audit_pass;
 pub mod common;
 pub mod cross_check;
-pub mod decay;
 pub mod encode;
 pub mod entity;
 pub mod feedback;
@@ -88,9 +86,6 @@ pub mod upgrade;
 
 pub use audit_pass::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
-pub use decay::{
-    DECAY_CURSOR_KEY, DecayReport, DecayThresholds, TypeDecayDays, decay_pass, decay_pass_typed,
-};
 pub use encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use entity::{ENTITY_SYSTEM_PROMPT, EntityReport, entity_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
@@ -112,8 +107,8 @@ mod pass_order_tests {
         assert_eq!(
             crate::PASS_ORDER,
             &[
-                "encode", "audit", "upgrade", "merge", "profile", "decay", "feedback", "link",
-                "entity", "promote", "quality",
+                "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity",
+                "promote", "quality",
             ]
         );
     }

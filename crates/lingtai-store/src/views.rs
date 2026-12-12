@@ -166,21 +166,6 @@ impl MemoriesRef<'_> {
         self.inner.touch_accessed(ids).await
     }
 
-    pub async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
-        self.inner.adjust_confidence(id, new_v).await
-    }
-
-    pub async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        self.inner
-            .stale_memories(older_than_days, after, limit)
-            .await
-    }
-
     pub async fn has_ttl_memories(&self) -> anyhow::Result<bool> {
         self.inner.has_ttl_memories().await
     }

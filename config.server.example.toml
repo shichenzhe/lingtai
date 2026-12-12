@@ -121,11 +121,6 @@ quality_sample = 0          # 质量分层审计每层配额（type 五层 × LL
                             # 零动作；0 = 整级关——成本闸门按需开）
 upgrade_scan = 2000         # 升级级每轮扫描窗口条数（0 = 关闭，含批准对账）
 merge_scan = 1000           # 归并级每轮扫描窗口条数（0 = 关闭）
-decay_soft_days = 90        # 衰减软降阈值（天；unaccessed 超此 →
-                            # confidence ×0.9 地板 0.1；user/feedback 永不
-                            # 衰减；0 = 关软级）
-decay_hard_days = 180      # 衰减硬提议阈值（天；confidence <0.2 → conflict
-                            # 提议人工裁决，永不自动归档；0 = 关硬级）
 redact = true              # LLM 管道敏感信息双重过滤（false = 直通；
                             # 缺省 true = 安全默认）
 profile = true             # 画像级开关（merge 后同轮归纳 lt:profile: 单键
@@ -316,11 +311,3 @@ interval_secs = 86400       # 清理循环间隔（秒；钳 ≥600——治理�
 "memory.exposed" = 30       # 高频遥测类：检索曝光明细（分母聚合后价值衰减）
                             # → 30 天窗口；0 = 该 kind 不清。扩白名单加行即得
                             # （如 "memory.due" = 90——到期触发历史，审计价值低）
-
-# [dream.decay_type_days] type 分层衰减覆盖表（spec 2026-12-09）：
-# 衰减域三型各配 {soft_days, hard_days}——type 命中优先于全局两键，
-# 表外行为走全局；缺省不配 = 全局两键零漂移。user/feedback 恒不衰减
-# 是契约铁则（配键启动拒）。示例：
-# [dream.decay_type_days.episodic]
-# soft_days = 30
-# hard_days = 60

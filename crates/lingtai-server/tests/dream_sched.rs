@@ -1,5 +1,5 @@
 //! dream 调度器与 `[dream]` 配置测试（M2-4）：schedule_secs=1 + 假 chat
-//! → tick 后 dream_state 水位落库；无 llm.chat → 单次跳过、不写水位。
+//! → tick 后 dream_state 水位落库；无 llm.chat 且无嵌入器 → 单次跳过、不写水位。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,15 +65,13 @@ async fn upsert_transcript(lt: &Lingtai) -> String {
 
 #[test]
 fn dream_config_defaults_and_parse() {
-    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000 / 1000 / 90 / 180
+    // 无 [dream] 段 → 默认 3600 / "default" / 20 / 2000 / 1000
     let cfg: ServeConfig = toml::from_str("").unwrap();
     assert_eq!(cfg.dream.schedule_secs, 3600);
     assert_eq!(cfg.dream.default_user, "default");
     assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
     assert_eq!(cfg.dream.merge_scan, 1000);
-    assert_eq!(cfg.dream.decay_soft_days, 90);
-    assert_eq!(cfg.dream.decay_hard_days, 180);
     assert!(cfg.dream.profile, "画像级缺省开（M12）");
     assert!(cfg.dream.redact);
 
@@ -85,8 +83,6 @@ fn dream_config_defaults_and_parse() {
     assert_eq!(cfg.dream.audit_sample, 20);
     assert_eq!(cfg.dream.upgrade_scan, 2000);
     assert_eq!(cfg.dream.merge_scan, 1000);
-    assert_eq!(cfg.dream.decay_soft_days, 90);
-    assert_eq!(cfg.dream.decay_hard_days, 180);
     assert!(cfg.dream.profile);
 
     // 升级级键（M5-T2）
@@ -96,17 +92,6 @@ fn dream_config_defaults_and_parse() {
     // 归并级键（M5-T3）
     let cfg: ServeConfig = toml::from_str("[dream]\nmerge_scan = 7\n").unwrap();
     assert_eq!(cfg.dream.merge_scan, 7);
-
-    // 衰减级键（M7）：单键 0 = 关该级；两参全 0 = 整级关闭
-    let cfg: ServeConfig = toml::from_str("[dream]\ndecay_soft_days = 30\n").unwrap();
-    assert_eq!(cfg.dream.decay_soft_days, 30);
-    assert_eq!(cfg.dream.decay_hard_days, 180);
-    let cfg: ServeConfig =
-        toml::from_str("[dream]\ndecay_soft_days = 0\ndecay_hard_days = 0\n").unwrap();
-    assert_eq!(
-        (cfg.dream.decay_soft_days, cfg.dream.decay_hard_days),
-        (0, 0)
-    );
 
     // 画像级开关（M12-TB）：profile = false 关第六级
     let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
@@ -645,72 +630,65 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
     task.abort();
 }
 
-/// M7：衰减级无 LLM 依赖——未配置 llm.chat 时调度器不再整体退出，衰减级
-/// 照常逐轮执行（软降 confidence），LLM 五级保持跳过（无水位写入）。
+/// 无 chat 且无嵌入器：调度器无事可做——开场单次提示后任务即完成，不进
+/// 循环（LLM 五级跳过，链接级离不开嵌入器）。
 #[tokio::test]
-async fn dream_scheduler_runs_decay_without_chat() {
-    use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
-
+async fn dream_scheduler_skips_without_chat_and_embedder() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
     let lt = &state.lt;
+    let _ = upsert_transcript(lt).await; // 有待编码内容：循环若启动，水位必动
 
-    // 一条超龄未访问的 active episodic（独立连接回拨 created_at 100 天前）
-    let m = lt
-        .add(NewMemory {
-            type_: MemoryType::Episodic,
-            scope: "personal:default".into(),
-            title: Some("无 chat 衰减".into()),
-            body: "未配置 llm.chat 也要衰减的正文。".into(),
-            confidence: 0.5,
-            status: MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-        })
-        .await
-        .unwrap();
-    {
-        let ts = (chrono::Utc::now() - chrono::TimeDelta::days(100))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
-        conn.execute(
-            "UPDATE memories SET created_at = ?1, last_accessed_at = NULL WHERE id = ?2",
-            rusqlite::params![ts, m.id],
-        )
-        .unwrap();
-    }
-
-    // 无 llm.chat + 缺省 decay（90/180）→ 衰减级照跑
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1;
     let task = spawn_dream_scheduler(state.clone(), &cfg);
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let conf = lt
-            .store
-            .list_memories(None, None, None, None, None, 10, 0)
+    while !task.is_finished() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(task.is_finished(), "10s 内调度任务应已完成（未进循环）");
+    assert!(
+        lt.store
+            .get_dream_state("enc:o:default")
             .await
             .unwrap()
-            .into_iter()
-            .find(|x| x.id == m.id)
-            .unwrap()
-            .confidence;
-        if conf < 0.5 {
-            break; // 0.5 → 0.45：衰减级已在本轮跑过
-        }
-        assert!(
-            Instant::now() < deadline,
-            "10s 内无 chat 配置下衰减级应软降 confidence（当前 {conf}）"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // LLM 五级仍跳过：无水位写入（有 transcript 也不编码）
+            .is_none(),
+        "未进循环：不写编码水位"
+    );
+}
+
+/// 无 chat 但嵌入器在场：循环照常启动（链接级的规则边需要产出），LLM
+/// 五级仍跳过（不写水位）。
+#[tokio::test]
+async fn dream_scheduler_runs_without_chat_when_embedder_present() {
+    use lingtai_llm::EmbedCfg;
+    use lingtai_search::vector::Embedder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = &state.lt;
     let _ = upsert_transcript(lt).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // presence-only：构造只解析 URL、不联网；本轮无候选，不会真的调用
+    lt.set_embedder(Some(
+        Embedder::new(&EmbedCfg {
+            base_url: "http://127.0.0.1:9".into(),
+            model: "test-embed-model".into(),
+            api_key: None,
+            dims: None,
+            query_prefix: None,
+        })
+        .unwrap(),
+    ));
+    assert!(lt.has_embedder());
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    let task = spawn_dream_scheduler(state.clone(), &cfg);
+
+    // 首个 tick 立即触发：1.2s 内循环至少跑过一轮而任务未完成
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!task.is_finished(), "嵌入器在场：循环应持续运行");
     assert!(
         lt.store
             .get_dream_state("enc:o:default")
@@ -911,9 +889,9 @@ async fn dream_scheduler_profile_off_skips() {
 
 /// M35 终审 F-1：`schedule_secs = 0` = 显式关闭调度——不得进入调度循环
 /// （此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的控制意图静默
-/// 失败，评测冻结库即踩此坑）。造齐全触发素材（待编码 transcript +
-/// 合法 chat + 超龄记忆）：2.5s 观察窗（> 2 个旧钳制 tick）内零 LLM
-/// 调用、零水位、零 dream 事件、confidence 不动。缺省/正数路径不回归由
+/// 失败，评测冻结库即踩此坑）。造齐触发素材（待编码 transcript +
+/// 合法 chat）：2.5s 观察窗（> 2 个旧钳制 tick）内零 LLM
+/// 调用、零水位、零 dream 事件。缺省/正数路径不回归由
 /// 既有 tick 测试锁（`dream_scheduler_tick_writes_watermark` 等）。
 #[tokio::test]
 async fn dream_scheduler_zero_secs_is_off() {
@@ -921,34 +899,6 @@ async fn dream_scheduler_zero_secs_is_off() {
     let state = test_state(dir.path());
     let lt = &state.lt;
     let _ = upsert_transcript(lt).await; // 有待编码内容 + 合法 chat：旧行为必触 LLM
-
-    // 一条超龄 active episodic（缺省 decay 90/180：衰减级若运行必软降）
-    let m = lt
-        .add(lingtai_types::model::NewMemory {
-            type_: lingtai_types::model::MemoryType::Episodic,
-            scope: "personal:default".into(),
-            title: Some("关闭调度".into()),
-            body: "调度关闭期间不得衰减的正文。".into(),
-            confidence: 0.5,
-            status: lingtai_types::model::MemoryStatus::Active,
-            tags: vec![],
-            sources: vec![],
-            expires_at: None,
-            trigger_at: None,
-            fired_at: None,
-        })
-        .await
-        .unwrap();
-    {
-        let ts = (chrono::Utc::now() - chrono::TimeDelta::days(100))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
-        conn.execute(
-            "UPDATE memories SET created_at = ?1, last_accessed_at = NULL WHERE id = ?2",
-            rusqlite::params![ts, m.id],
-        )
-        .unwrap();
-    }
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -982,16 +932,6 @@ async fn dream_scheduler_zero_secs_is_off() {
             .unwrap()
             .is_none(),
         "schedule_secs=0：不写编码水位"
-    );
-    assert_eq!(
-        lt.store
-            .get_memory(&m.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .confidence,
-        0.5,
-        "schedule_secs=0：衰减级不得运行"
     );
     let dream_events = lt
         .store
@@ -1065,13 +1005,11 @@ async fn dream_scheduler_encode_log_carries_parse_retried() {
 
     let mut cfg = ServeConfig::default();
     cfg.dream.schedule_secs = 1;
-    // 只开编码级（audit/upgrade/merge/decay/profile 全关——本测只锁
+    // 只开编码级（audit/upgrade/merge/profile 全关——本测只锁
     // encode 日志行，其余级每 tick 的空扫描只添并行负载）
     cfg.dream.audit_sample = 0;
     cfg.dream.upgrade_scan = 0;
     cfg.dream.merge_scan = 0;
-    cfg.dream.decay_soft_days = 0;
-    cfg.dream.decay_hard_days = 0;
     cfg.dream.profile = false;
     cfg.llm.chat = Some(ChatCfg {
         base_url: server.uri(),

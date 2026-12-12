@@ -505,29 +505,6 @@ pub trait StoreBackend: Send + Sync {
     /// semantic 引用的成员由调用方滤除。
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>>;
 
-    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
-    /// type ∈ {episodic, semantic, procedural} 且 status = active 且"距上次
-    /// 访问"超 `older_than_days` 天（`last_accessed_at < cutoff`；NULL 回落
-    /// `created_at` 同式）且 id > `after`，至多 `limit` 条。**user/feedback
-    /// 型永不衰减**（铁则）——窗口在 SQL 层即排除；conflict/pending/
-    /// archived 非 active 天然不参与。排序 `id ASC`（ULID 字典序 = 时间序
-    /// ——游标分页键，保证跨轮分页稳定；`after` 为 None 时从头扫）。
-    async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>>;
-
-    /// confidence 直写：衰减级高频数值微调的专用写点——
-    /// **不走版本链快照、不刷 modified_at**（进版本链会淹没人工编辑史；
-    /// 刷 modified_at 会把记忆浮回归并/升级窗口并解锁 `nm:`/`mj:` 记忆化
-    /// 水位，制造无谓 LLM 重判。审计由 `dream.decay` 事件聚合承担）。
-    /// confidence 不在 tantivy 索引 schema（索引只收 id/type/scope/status/
-    /// title/body 文本字段），无需索引同步。new_v 须 ∈ [0.0, 1.0]；id 不
-    /// 存在 → NotFound。
-    async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory>;
-
     /// 读取 dream 水位/状态键。
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>>;
 

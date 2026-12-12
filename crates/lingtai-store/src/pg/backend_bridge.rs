@@ -275,19 +275,6 @@ impl StoreBackend for PgStore {
         self.recent_active_episodic(limit).await
     }
 
-    async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        self.stale_memories(older_than_days, after, limit).await
-    }
-
-    async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
-        self.adjust_confidence(id, new_v).await
-    }
-
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         self.get_dream_state(key).await
     }

@@ -1461,28 +1461,6 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         lingtai_store::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit)
             .await
     }
-    async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
-        lingtai_store::backend::StoreBackend::stale_memories(
-            self.inner.as_ref(),
-            older_than_days,
-            after,
-            limit,
-        )
-        .await
-    }
-    async fn adjust_confidence(
-        &self,
-        id: &str,
-        new_v: f64,
-    ) -> anyhow::Result<lingtai_types::model::Memory> {
-        lingtai_store::backend::StoreBackend::adjust_confidence(self.inner.as_ref(), id, new_v)
-            .await
-    }
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         lingtai_store::backend::StoreBackend::get_dream_state(self.inner.as_ref(), key).await
     }

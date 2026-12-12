@@ -130,9 +130,6 @@ struct DreamLoop {
     audit_on_write: bool,
     upgrade_scan: usize,
     merge_scan: usize,
-    decay_soft_days: u64,
-    decay_hard_days: u64,
-    decay_type_days: std::collections::BTreeMap<String, lingtai_dream::TypeDecayDays>,
     auto_invalidate: bool,
     feedback_cfg: DreamFeedbackCfg,
     redact: bool,
@@ -188,14 +185,10 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
     let audit_on_write = cfg.dream.audit_on_write;
     let upgrade_scan = cfg.dream.upgrade_scan;
     let merge_scan = cfg.dream.merge_scan;
-    let decay_soft_days = cfg.dream.decay_soft_days;
-    let decay_hard_days = cfg.dream.decay_hard_days;
-    // type 分层衰减覆盖表（spec 2026-12-09：缺省空 = 全局两键零漂移）
-    let decay_type_days = cfg.dream.decay_type_days.clone();
     // 软失效全自动（M101 A5-1，governance 段——spawn 外捕获同款纪律）
     let auto_invalidate = cfg.governance.auto_invalidate;
-    // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——decay
-    // 同款纪律）
+    // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——
+    // `auto_invalidate` 同款纪律）
     let feedback_cfg = cfg.dream.feedback.clone();
     let redact = cfg.dream.redact;
     let profile = cfg.dream.profile;
@@ -238,16 +231,18 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
             // None，无主模型 = 双 None）——warn 分支与原逻辑逐字同形
             let chat_present = chats_now(&chats).main.is_some();
             if !chat_present {
-                if decay_soft_days == 0 && decay_hard_days == 0 {
+                // 无 chat 时只有链接级的规则边还需要产出，而它离不开嵌入器
+                // ——两者都不在场即无事可做，单次提示后不进循环
+                if !lt.has_embedder() {
                     tracing::warn!(
                         schedule_secs,
-                        "dream 跳过：未配置 llm.chat 且衰减级关闭（单次提示；配置后保存模型接入设置即生效）"
+                        "dream 跳过：未配置 llm.chat 且无嵌入器（单次提示；配置后保存模型接入设置即生效）"
                     );
                     return None;
                 }
                 tracing::warn!(
                     schedule_secs,
-                    "dream LLM 五级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
+                    "dream LLM 五级跳过：未配置 llm.chat；链接级降级纯规则边、照常运行\
                      （单次提示；配置后保存模型接入设置即生效）"
                 );
             }
@@ -259,8 +254,6 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
                     audit_on_write,
                     upgrade_scan,
                     merge_scan,
-                    decay_soft_days,
-                    decay_hard_days,
                     redact,
                     profile,
                     link_top_n,
@@ -290,9 +283,6 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
                 audit_on_write,
                 upgrade_scan,
                 merge_scan,
-                decay_soft_days,
-                decay_hard_days,
-                decay_type_days,
                 auto_invalidate,
                 feedback_cfg,
                 redact,
@@ -335,9 +325,6 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         audit_on_write,
         upgrade_scan,
         merge_scan,
-        decay_soft_days,
-        decay_hard_days,
-        decay_type_days,
         auto_invalidate,
         feedback_cfg,
         redact,
@@ -369,7 +356,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // upgrade/merge/profile），现降为五臂各自同式判定——chat_main/
     // chat_small 为轮内 owned 局部、不随 pass 变化，五次判定与原
     // 一次判定行为等价（chat 缺席 = LLM 五级安静跳过，原门语义保
-    // 形）；门外套跑五级（decay/feedback/link/entity/promote）无门，
+    // 形）；门外套跑四级（feedback/link/entity/promote）无门，
     // 各自内部 skip 语义原样；安静分支与 Err 文案逐臂保形。
     // 门恒等式：DreamChats 恒 small 与 main 同 Some 同 None
     //（缺省/无效已 fallback 主模型 clone）——双参门与原单参门行为
@@ -550,41 +537,9 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                     }
                 }
             }
-            "decay" => {
-                // 衰减级：merge 后同轮（纯规则无 LLM——未配置 chat 也照跑，
-                // 与 LLM 五级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
-                #[cfg(test)]
-                dispatch_lock::note_dispatched(pass);
-                match lingtai_dream::decay_pass_typed(
-                    Arc::clone(&lt),
-                    lingtai_dream::DecayThresholds {
-                        global: lingtai_dream::TypeDecayDays {
-                            soft_days: decay_soft_days,
-                            hard_days: decay_hard_days,
-                        },
-                        per_type: decay_type_days.clone(),
-                    },
-                    auto_invalidate,
-                )
-                .await
-                {
-                    Ok(rep) if decay_touched(rep) => tracing::info!(
-                        soft_decayed = rep.soft_decayed,
-                        hard_proposed = rep.hard_proposed,
-                        skipped_floor = rep.skipped_floor,
-                        "dream decay pass done"
-                    ),
-                    Ok(_) => {} // 无超龄记忆 / 地板短路稳态 / 两参全 0：安静
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        "dream decay pass failed; cursor unchanged; retry same batch next tick"
-                    ),
-                }
-            }
             "feedback" => {
-                // 反馈隔离级（第 11 pass）：decay 后同轮（纯规则无 LLM——与
-                // decay 同类；rejected_floor=0 缺省关时 feedback_pass 直接全零
-                // 返回，零成本）。消费端负反馈达阈 → conflict 隔离入
+                // 反馈隔离级：profile 后同轮（纯规则无 LLM；rejected_floor=0 缺省关时
+                // feedback_pass 直接全零返回，零成本）。消费端负反馈达阈 → conflict 隔离入
                 // 人审队列（详见 lingtai_dream::feedback 模块注）。
                 #[cfg(test)]
                 dispatch_lock::note_dispatched(pass);
@@ -611,7 +566,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 }
             }
             "link" => {
-                // 链接级（第七位）：decay 之后收尾（产边消费的是已编码稳定
+                // 链接级：feedback 之后收尾（产边消费的是已编码稳定
                 // 记忆集，不与 encode 竞争同轮新行；spec §12.17）。无 chat 也照跑
                 //（降级纯规则边）；无 embedder 整体 skip（pass 内单次 warn）；
                 // 稳态轮（水位后无新记忆）/ skip 态安静（skipped_reason 不出日志）
@@ -803,12 +758,6 @@ fn merge_touched(rep: lingtai_dream::MergeReport) -> bool {
         || rep.near_misses > 0
         || rep.skipped_llm_error > 0
         || rep.skipped_parse_fail > 0
-}
-
-/// 衰减级本轮是否实际做过事：有软降或硬提议才算（skipped_floor 纯计数
-/// 不算——常驻窗口的地板条不得让每 tick 出 info 日志/落事件，稳态安静）。
-fn decay_touched(rep: lingtai_dream::DecayReport) -> bool {
-    rep.soft_decayed > 0 || rep.hard_proposed > 0
 }
 
 /// 链接级本轮是否实际做过事：有候选对才算（candidates > 0 ⟺
@@ -1047,7 +996,7 @@ mod dispatch_lock_tests {
             .unwrap(),
         );
         // 安静轮参数面：chat 双 None（LLM 五级门静默跳过）+ 扫描/
-        // 开关全零（decay 两参 0 整级关、feedback floor 0 关、link
+        // 开关全零（feedback floor 0 关、link
         // top_n 0 关、entity disabled、promote=false、profile=
         // false）——十臂逐名入臂即返回，零事件零写入零 LLM。
         let st = DreamLoop {
@@ -1061,9 +1010,6 @@ mod dispatch_lock_tests {
             audit_on_write: true,
             upgrade_scan: 0,
             merge_scan: 0,
-            decay_soft_days: 0,
-            decay_hard_days: 0,
-            decay_type_days: Default::default(),
             feedback_cfg: crate::DreamFeedbackCfg::default(),
             redact: true,
             profile: false,
