@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.85 / edition 2024(axum + sqlx + tokio);docker-compose v2。
 
-**Spec:** `docs/specs/2026-11-25-lingtai-m49-cluster-roles-design.md`(main 86807c9;本计划一切需求以 spec 为准)
+**Spec:** `docs/archive/specs/2026-11-25-lingtai-m49-cluster-roles-design.md`(main 86807c9;本计划一切需求以 spec 为准)
 
 ## Global Constraints
 

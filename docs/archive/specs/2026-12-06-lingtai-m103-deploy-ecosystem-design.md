@@ -1,7 +1,7 @@
 # M103 部署交付物与生态（R4-E1..E4）——设计定案
 
 - 批次：b22（round4 backlog 顺序第 6 批）；分支 `m103-deploy-ecosystem`
-- 上游：docs/specs/2026-12-06-lingtai-competitor-gap-round4.md §四 b22 行
+- 上游：docs/archive/specs/2026-12-06-lingtai-competitor-gap-round4.md §四 b22 行
 - 性质：**交付物/文档为主 + 一处薄代码**（E4 import 两格式）——E1..E3 零 lingtai 代码改动，E4 是 M59 家族增量
 - 约束回顾：单二进制哲学保留（docker 是补充交付物非替代）；业界成熟方案优先，冲突先确认
 

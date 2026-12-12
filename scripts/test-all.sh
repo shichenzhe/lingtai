@@ -41,8 +41,13 @@
 #                              `LINGTAI_TEST_NEO4J_URI=neo4j://…` 即可，适配代码零改动。
 #   LINGTAI_TEST_LDAP_URL      缺省 openldap @1389（M50 LDAP 真库矩阵）
 # 注意：
-#   1. 容器未起时对应 PG/图/LDAP 用例**静默降级**（skip-warn 只跑 sqlite，
-#      测试数不变）——全段过 ≠ 双后端真跑了；跑前确认容器活着
+#   1. 本脚本恒注入并 export 三路 PG DSN 与 LDAP URL（下方 `:=` 段），用例的
+#      「env 未设即跳过」门恒不触发——**容器未起 = 响亮红**（PG 用例 panic
+#      于「已设但连接失败」，LDAP 真库用例对着死端口断言失败），不是降级。
+#      静默跳过（skip-warn、测试数不变）只发生在裸 `cargo test` 且环境
+#      变量未设时；Neo4j 不在缺省矩阵（未设 URI 即 skip-warn）。判读口径：
+#      本脚本全绿 = 双后端 + LDAP 真跑了；裸 cargo test 全绿 ≠ 真跑了。
+#      跑前确认容器活着
 #      （docker --context colima-dev ps——PG 面 = lingtai-pg17-all @15436
 #      一容器（Neo4j @17687 已随 R-PERF-1 退出常驻矩阵，显式注入 URI 才跑）；
 #      LDAP 面 = lingtai-openldap-test @1389，**非常驻**
@@ -111,7 +116,7 @@ esac
 # PG 测试实例残留连接自检：上一轮测试进程被杀后的半开连接会令单写者守卫
 # 锁滞留（connect 即拒/计数翻倍假红），与在跑的另一轮全量共存则会互 truncate
 # 假失败——均为环境假象非代码回归（复盘沉淀）。WARN 非硬失败（沿 load 守卫
-# 口径）；psql 缺失走容器垫片，容器也没起则静默放过（PG 用例本就 skip-warn 降级）。
+# 口径）；psql 缺失走容器垫片，容器也没起则静默放过（PG 用例此时本就连不上，会红）。
 pg_activity_check() {
   local q="SELECT count(*) FROM pg_stat_activity WHERE datname LIKE 'lingtai%' AND pid <> pg_backend_pid()" out
   if command -v psql >/dev/null 2>&1; then
@@ -133,7 +138,7 @@ pg_activity_check() {
 }
 pg_activity_check
 
-echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / LDAP 1389（非常驻，未起即静默降级）；NEO4J 按 R-PERF-1 缺省不注入（显式设 URI 才跑）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
+echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / LDAP 1389（非常驻，未起即红）；NEO4J 按 R-PERF-1 缺省不注入（显式设 URI 才跑）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output
 
 echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"

@@ -1,5 +1,5 @@
 //! M82：serve `ingest_sched` vision 接线集成测试（spec
-//! docs/specs/2026-11-28-lingtai-m82-llm-model-split-design.md §3.2）。
+//! docs/archive/specs/2026-11-28-lingtai-m82-llm-model-split-design.md §3.2）。
 //!
 //! docs agent 经 `[ingest.roots]` 增量调度摄取时，md 内嵌本地图片引用
 //! 经 mock vision 端点描述后落库（transcripts 原文含占位行、不含原引用，

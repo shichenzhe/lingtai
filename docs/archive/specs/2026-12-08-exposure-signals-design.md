@@ -1,6 +1,6 @@
 # 曝光信号与反馈溯源键设计（信号采集与去偏 v1）
 
-> 2026-12-08 批次 spec。来源：跨域借鉴待办第 3 项（docs/specs/2026-12-07-cross-domain-borrowing-backlog.md §三；#1+#12 合并工作包的采集半边）。
+> 2026-12-08 批次 spec。来源：跨域借鉴待办第 3 项（docs/archive/specs/2026-12-07-cross-domain-borrowing-backlog.md §三；#1+#12 合并工作包的采集半边）。
 > 裁决链与实现进度见 `.superpowers/sdd/2026-12-08-exposure-signals/`。
 
 ## 一、背景与目标

@@ -1,6 +1,6 @@
 //! per-user 固定窗限流——token 指纹键 + HTTP 层 429 传输防护。
 //!
-//! 设计裁定见 `docs/specs/2026-11-27-lingtai-m68-rate-limit-design.md`
+//! 设计裁定见 `docs/archive/specs/2026-11-27-lingtai-m68-rate-limit-design.md`
 //! （该文档为裁定权威）：
 //!
 //! - **算法 = 固定窗计数**：60s 窗 per-key 计数、周期翻转，

@@ -41,13 +41,15 @@ role = "all"                # 集群角色：缺省 "all" = 单实例全功能�
                             # postgres 存储
 rate_limit_per_min = 0     # per-user 固定窗限流（60s 内每 token 指纹最大
                             # 请求数，/api/* 与 /mcp 一层覆盖；0 = 关）。
+                            # 团队多用户部署的目标场景：hooks 轮询形态
+                            # 建议 ≥300
 rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101；仅计
                             # 三通道均无凭据的请求，0 = 关）。公网暴露
-                            # 建议开启（爆破面收敛）。
+                            # 建议开启（爆破面收敛）；键是 TCP 对端 IP、
+                            # 不读 X-Forwarded-For——反代之后全部匿名请求
+                            # 共用一个窗，全局封顶请配在反代上。
 metrics_enabled = true     # Prometheus /metrics 端点（false = 不挂载 404）。
                             # 反代/TLS 面建议只对内网抓取端开放。
-                            # 团队多用户部署的目标场景：hooks/watch 轮询
-                            # 形态建议 ≥300
 
 # LDAP 身份源 / MCP OAuth / [llm.*] 各能力段与 config.example.toml 的
 # 注释示例一致（放开即启用；完整键说明见该文件）：
@@ -59,6 +61,9 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不挂载 404�
 # [llm.embedding] base_url / model / api_key / dims / query_prefix
 # [llm.reranker]  base_url / api_key / format（缺省 "tei"）/ model
 # [llm.vision]    base_url / model / api_key / enable_thinking（docs 摄取图片识别）
+#   （[llm.*] 五槽共通）也可改在 Web UI「系统设置」（/app/settings）填写：
+#   存库并按槽覆盖 [llm.*]，保存后即时热加载生效（处理请求的进程立即
+#   换新，其余 api 副本与 worker 约 30 秒内收敛）
 # [security]      secrets_key（64 位 hex 或 base64 的 32 字节）——加密存库机密
 #              （Web UI「系统设置」保存的模型接入设置）。多副本部署**必须**
 #              各节点显式配同一把：缺省密钥文件按主机各管各的，而数据库共享；
@@ -68,7 +73,9 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不挂载 404�
 backend = "postgres"
 data_dir = "./data"        # 库在 PG；pg_search 模式下 data_dir 只承载快照
                            # 目录（BM25/向量全在库内；tantivy 逃生舱时仍
-                           # 承载本地 tantivy 索引缓存）
+                           # 承载本地 tantivy 索引缓存）。另承载未配
+                           # [security] secrets_key 时自动生成的 secrets.key，
+                           # 以及配置 [llm.vision] 后的 imgcache/ 与 imgraw/
 
 [storage.postgres]
 dsn = "postgresql://lingtai:CHANGE_ME@db.example.internal:5432/lingtai"
@@ -135,7 +142,11 @@ promote_scan = 500          # 晋升级每轮候选上限（无水位近窗；0 
 promote_confidence_floor = 0.7  # L1 低置信人审阈值（钳 [0,1]；NaN 启动
                             # 报错）
 generalize_confidence_floor = 0.8  # L2 泛化人审阈值（比 L1 严——team
-                            # 广播面更宽；钳 [0,1]；NaN 启动报错）
+                            # 广播面更宽；钳 [0,1]；NaN 启动报错）。仅下一键
+                            # = false 时才决定 L2 落点
+# generalize_require_approval = true  # L2 泛化恒人审开关（缺省 true）：
+                            # 泛化产物恒落 team 库 pending 等人批；false 回
+                            # 旧径——confidence ≥ 上一键阈值直接 active
 promote_dedup_sim = 0.6    # 目标库前置查重下限（L1/L2 共用；钳 [0,1]；
                             # NaN 启动报错）
 # encode_prompt = ""       # encode 级 system prompt 覆盖（缺省不写 = 生产
@@ -164,14 +175,13 @@ window_days = 7             # 信号新鲜度窗（天，窗外不计）
 require_approval = []       # 要求审批的 scope 模式列表（前缀匹配：team:*
                             # 命中 team:eng；空列表 = 现状直通；超管同受门）
 # auto_approve_min_confidence = 0.8    # 用户写入面自动审主开关（缺省不写 =
-#                          # 关，恒 pending；系统判定的置信度 ≥ 阈值自动批
-#                          # active（请求自报的 confidence 不采信），
+#                          # 关，恒 pending——鉴权开启形态，本模板即此形态；
+#                          # 无鉴权部署缺省注入 min=0.5，见 config.example.toml）；
+#                          # 系统判定的置信度 ≥ 阈值自动批 active（请求自报
+#                          # 的 confidence 不采信；procedural 恒豁免）
 # judge_confidence = true # 写入面置信度判定（缺省开）：配了 [llm.chat] 时由
 #                          # 模型在写入当次给分；关掉或无主模型 = 缺省 0.5。
-#                          # Web UI「系统设置」（/app/settings）保存的模型接入
-#                          # 设置存库并按槽覆盖 [llm.*]，保存后即时热加载生效
-#                          # procedural 恒豁免）
-# auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-1 分数
+# auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-5 任一分数
 #                          # ≥ 此值 → 留人审；分数未归一，校准走 stats
 #                          # auto_review 质量三键回流）
 # dream 全自动失效（M101，缺省 false = 落 conflict 进人审）：true 时

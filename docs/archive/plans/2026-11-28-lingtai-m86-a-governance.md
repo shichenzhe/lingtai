@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace（edition 2024），axum，rusqlite/tokio-postgres。
 
-**Spec:** `docs/specs/2026-11-28-lingtai-m86-a-governance-design.md`（本计划从 spec 论证；冲突时以 spec 为准）
+**Spec:** `docs/archive/specs/2026-11-28-lingtai-m86-a-governance-design.md`（本计划从 spec 论证；冲突时以 spec 为准）
 
 ## Global Constraints
 
@@ -121,7 +121,7 @@
 **Files:**
 - Modify: `crates/lingtai-core/src/index.rs:86-93`（+`pub sources: Vec<String>`，serde default + skip 空）
 - Modify: `crates/lingtai-core/src/lib.rs:1975`（组装点 `m.sources.clone()`）
-- Modify: `docs/specs/2026-11-28-lingtai-competitor-gap-round2.md`（§二防误报复核表补一行：消费面 MemoryDto 已含 sources）
+- Modify: `docs/archive/specs/2026-11-28-lingtai-competitor-gap-round2.md`（§二防误报复核表补一行：消费面 MemoryDto 已含 sources）
 - Test: core（填充+serde）
 
 **Interfaces:**
@@ -139,7 +139,7 @@
 - Modify: `docs/api.md` + `docs/api.zh-CN.md`（路由基数核现值 +4、capture 参数、事件 +2、NOT 参数）
 - Modify: `docs/architecture.md` + `.zh-CN.md`（治理面：conflicts 裁决流/untrusted 隔离/run_id）
 - Modify: `README.md` + `README.zh-CN.md`（特性速览一条 bullet）
-- Modify: `docs/specs/2026-11-28-lingtai-competitor-gap-round2.md`（A2/A3/A4/A6/A7 状态列回标 M86）
+- Modify: `docs/archive/specs/2026-11-28-lingtai-competitor-gap-round2.md`（A2/A3/A4/A6/A7 状态列回标 M86）
 - 核验: `docs/configuration.md`（capture 是请求参数非配置键——预期零触，核后记档）
 
 - [ ] 全库路由计数滚动核（M73 七处先例——grep 旧计数）

@@ -1,11 +1,11 @@
 # monitor 调度器设计（dream 产出遥测门，SPC 收窄版）
 
-> 2026-12-07 批次 spec。来源：跨域借鉴待办第 1 项（docs/specs/2026-12-07-cross-domain-borrowing-backlog.md §三）。
+> 2026-12-07 批次 spec。来源：跨域借鉴待办第 1 项（docs/archive/specs/2026-12-07-cross-domain-borrowing-backlog.md §三）。
 > 裁决链与实现进度见 `.superpowers/sdd/2026-12-07-monitor-sched/`。
 
 ## 一、背景与目标
 
-M106 教训（docs/specs/2026-12-07-30day-retrospective.md §二）：encode 行为断裂
+M106 教训（docs/archive/specs/2026-12-07-30day-retrospective.md §二）：encode 行为断裂
 （有输入零产出）四门全绿直进 main，merge + eval 复跑后才暴露。四门验组装正确，
 不验产出有效——缺一道**产出遥测门**。
 

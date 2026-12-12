@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust(edition 2024)/ rusqlite + sqlx(PG)/ axum / 零 JS UI。
 
-**Spec:** `docs/specs/2026-11-25-lingtai-m48-team-visibility-design.md`(裁定 R-M48-1..5 全在其中——执行者两份都读)。
+**Spec:** `docs/archive/specs/2026-11-25-lingtai-m48-team-visibility-design.md`(裁定 R-M48-1..5 全在其中——执行者两份都读)。
 
 ## Global Constraints(每任务隐含)
 

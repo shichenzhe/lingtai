@@ -92,7 +92,7 @@ Or via Docker (image `ghcr.io/shichenzhe/lingtai` — multi-arch linux amd64/arm
 ```bash
 docker pull ghcr.io/shichenzhe/lingtai:latest
 docker run -p 8420:8420 ghcr.io/shichenzhe/lingtai:latest          # zero-config SQLite serve
-# team PostgreSQL one-shot compose: deploy/compose/ (ParadeDB image, pg_search + pgvector built in)
+# team PostgreSQL one-shot compose: deploy/compose/ (db image lingtai-pg17-all: pg_search + pgvector + Apache AGE, built locally — environments/cluster/README.md)
 ```
 
 Building from source (the fallback): `cargo build --release` (Rust 1.91+, binary at `./target/release/lingtai`).
@@ -109,7 +109,7 @@ Smoke-test from another terminal:
 ```bash
 export LINGTAI_URL=http://127.0.0.1:8420
 lingtai memory add "User prefers TOML config over YAML" --type semantic --title "Config format preference" --tags prefs
-lingtai memory search "config preference"   # memory add always lands pending; STATUS=pending in results is normal
+lingtai memory search "config preference"   # zero-config serve auto-approves writes (STATUS=active); with auth on and no [governance] auto_approve_min_confidence set, new memories stay pending until approved
 lingtai memory get <ULID>                   # ULID from memory add's last line / the search table's id column
 ```
 
@@ -127,19 +127,21 @@ All three steps in one line: `lingtai install claude-code` (also `codex` / `curs
 
 ## Documentation
 
-Authority order: the docs/ section (code prevails) > this README; `docs/specs/` and `.superpowers/sdd/` are process archives, not current fact. Every document is bilingual (`X.md` English, `X.zh-CN.md` Chinese) with an intro header.
+Authority order: the docs/ section (code prevails) > this README; `docs/archive/` (closed-out specs and implementation plans, archived 2026-12-12) and `docs/specs/` (specs still in flight) and `.superpowers/sdd/` are process records, not current fact. Every document is bilingual (`X.md` English, `X.zh-CN.md` Chinese) with an intro header.
 
 | Document | Content |
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 80 route entries / MCP 11 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 15 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 82 route entries / MCP 11 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 15 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
 | docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
-| docs/integrations.md | Client access + 13-adapter ingestion matrix + third-party import + Claude Code deep integration + offline cache |
+| docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration + offline cache |
 | docs/testing.md | Testing system / container matrix / pitfalls / acceptance / full eval readings |
-| docs/frozen-contracts.md | Frozen contract clauses in full |
-| `docs/specs/` (four files) | Process archives: main spec / memory tiering / handoff / entity graph |
+| docs/frozen-contracts.md | Contract surface of the restructure era + design rulings that survive on merit |
+| docs/milestones.md | Milestone index: what landed per milestone / batch and where (commit, merge, spec) |
+| `docs/specs/` | Specs and ledgers still being revised — closed-out batches roll their durable facts into the board and move to the archive at the next doc sweep |
+| `docs/archive/` | Process records, frozen: 85 spec / design docs (`specs/`) + 8 implementation plans (`plans/`) — the "why" behind past batches; not current fact |
 
 The "why" ledger (adjudication chain): `.superpowers/sdd/<plan>/progress.md`.
 
@@ -150,7 +152,7 @@ scripts/test-all.sh   # standard entry, four fail-fast stages: workspace tests (
                       # log at target/test-all.log; the trailing `== test-all EXIT rc=N ==` line is the completion marker
 ```
 
-PG / graph-engine real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + Neo4j @17687); **with the containers down, cases silently degrade to sqlite only — all-green ≠ both backends actually ran**. Pitfalls and acceptance details → **docs/testing.md**.
+PG / LDAP real-database cases depend on the container matrix (`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389; Neo4j @17687 is opt-in via `LINGTAI_TEST_NEO4J_URI`). Through `scripts/test-all.sh` the DSNs are always injected, so **a container that is down fails loudly instead of degrading to sqlite** — grep the log for `skip-warn` to confirm nothing was skipped. Silent skipping (cases drop to sqlite, test count unchanged) happens only under bare `cargo test` with the variables unset. Pitfalls and acceptance details → **docs/testing.md**.
 
 ## License
 

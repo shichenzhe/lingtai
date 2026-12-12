@@ -3,21 +3,22 @@
 [English](frozen-contracts.md) | 简体中文
 
 > **权威变更**：灵台未发布；按裁定 D2（2026-12-02，见
-> `docs/specs/2026-12-02-lingtai-ddd-restructure-design.md`）原冻结条款全面
+> `docs/archive/specs/2026-12-02-lingtai-ddd-restructure-design.md`）原冻结条款全面
 > 解除。本文件自此记录重构期的契约面与凭自身价值存续的设计裁定。旧冻结
 > 文本见 git 历史。
 
 ## 门槛（每批）
 
-1. `scripts/test-all.sh` rc=0（colima PG 矩阵在位；2h 预算）、`cargo clippy
+1. `scripts/test-all.sh` rc=0（四段——workspace 测试 / examples / clippy / fmt；colima PG + LDAP 矩阵在位；2h 预算）、`cargo clippy
    --workspace --all-targets -- -D warnings`、`cargo fmt --all -- --check`、
-   `scripts/accept-m3.sh` 绿。
+   `scripts/accept-m3.sh` 绿。改动 `static/`、`/app`、`/static`、`/login` 路由或 OAuth 授权流时另跑
+   `scripts/ui-verify.sh`（浏览器级；不进 test-all）。
 2. **结构批行为零漂移**：批 1-13 搬移重组代码；可观测行为必须逐字节等价
    （既有测试照绿、语义不改）。测试**精简**只在批 14 按裁定 D3 进行。
 3. wire 面（CLI 命令名、MCP 工具名、config 示例）按 spec §5 表以**预告性破坏**变更、
    绝不静默漂移：批 11 已落地 MCP 工具更名；批 12 将配置示例件转为全键参考配置、
    并将 serve crate 更名（lingtai-serve → lingtai-server——三处启动日志行随之
-   变更；REST 路径/MCP wire/配置键/持久键逐字节不变）；CLI 命令名留待批 13。
+   变更；REST 路径/MCP wire/配置键/持久键逐字节不变）；CLI 命令名以批 13 落地的为准。
 4. **预告性 wire 更正**（仅描述文本——工具名与参数形状不动）：2026-12-10——
    `skill_list` / `skill_read` 描述指向真实 CLI 命令 `lingtai generate --target
    skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）。
@@ -39,8 +40,24 @@
    link pass、`GET /api/graph`、AGE/Neo4j 投影、实体图谱）。
    `graph_hits` 刻意在**排序之外**消费图。
 2. **`/api/stats` dream 段恒六键**（encode / audit / upgrade / merge / decay / quality——保留为稳定消费面；原 accept-m7 五键锁自此承接，2026-12-08 additive 扩入 `quality` 键）。
-3. **基线语义**（原 accept-m1）：save 返回 ULID（stdout 末行）；写入缺省落
-   pending 待审；dream 四条自动批准管道直落 active，安全网 = 版本链回滚 +
-   事件审计。
+3. **基线语义**（原 accept-m1）：save 返回 ULID（stdout 末行）；REST save /
+   MCP `memory_add` 先落 pending，到达 active 只有三条路：(a) 人工批准；
+   (b) 自动审政策——显式 `[governance] auto_approve_min_confidence`，或
+   鉴权链未挂载（无鉴权部署）且该键未设时缺省注入 min=0.5；无判定器时
+   置信度取缺省 0.5，故此形态下非 procedural 写入同调用内自动批
+   （procedural 豁免；判定调用失败则留审）；(c) dream 四条自动批准管道直落
+   active，安全网 = 版本链回滚 + 事件审计。
 4. **双后端等价**：SQLite 与 PG 行为语义逐测试等价锁定。这是重构的安全网，
    保留。
+
+## 已记录的 MCP wire 破例
+
+MCP wire 铁则是「工具签名与参数形状不变；新能力走 additive 键」。以下是
+对它的已记录偏离——仅此两处受认可：
+
+- **`memory_search` 返回包络**：结构化输出原为裸 `Vec<MemoryDto>` 数组。数组
+  顶层无法 additive 挂键，故包络对象化为 `{hits, graph_hits?,
+  transcript_hits?, retrieval?}`（空值时键缺席而非给空值）。工具名、参数名、
+  hits 条目形状不动；旧索引式消费者按 `.hits` 适配。
+- **`memory_search` 参数 `since` / `until`**（可选，M99 加入；RFC3339 带时区，
+  `created_at` 闭区间，与 REST `/api/search` 同语义）。

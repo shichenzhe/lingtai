@@ -9,7 +9,7 @@
 
 写给部署或运行 lingtai 服务端的运维者，以及任何把 CLI 指向一个服务端的用户。
 
-阅读顺序：[配置面速览](#配置面速览)是一张全节地图；§1–§15 是逐节参考（键/缺省/语义）；§16 汇总降级铁则、刻意不设的键与已移除键。
+阅读顺序：[配置面速览](#配置面速览)是一张全节地图；§1–§15 与 §17–§18 是逐节参考（键/缺省/语义）；§16 汇总降级铁则、刻意不设的键与已移除键。
 
 ## 约定
 
@@ -30,6 +30,7 @@
 |---|---|---|
 | `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 限流 | 零配置单机 |
 | `[auth]` → `[auth.ldap]` / `[auth.oauth]` | 身份源：LDAP 登录、OAuth 授权服务器 | 两子段皆缺 = 两者皆关 |
+| `[security]` | 存库机密（模型接入设置）的主密钥 | 未设 = 启动时在数据目录自动生成密钥文件 |
 | `[storage]` / `[storage.postgres]` / `[storage.graph]` | 存储后端、BM25 通道、图引擎、守卫探活 | sqlite + 本地 `./data` |
 | `[backup]` | 快照滚动 | 开（300s 间隔、留 24） |
 | `[llm.chat]` / `[llm.chat_small]` / `[llm.embedding]` / `[llm.reranker]` / `[llm.vision]` | LLM 能力 | 各段缺席 = 该能力关 |
@@ -41,6 +42,7 @@
 | `[transcripts]` | 原始会话保留 | **缺省启用，30 天** |
 | `[prospective]` | 到期触发记忆扫描 | **缺省启用，60 秒** |
 | `[monitor]` | dream 产出遥测门（SPC 收窄版） | **缺省启用，600 秒** |
+| `[events_retention]` | events 底账分级保留 | **缺省启用，86400 秒** |
 | `[search]` / `[search.type_weights]` | 检索排序参数 | 校准缺省，无须 LLM |
 | `[mcp]` | MCP skills 供给面（SEP-2640） | 开（`skills_supply = true`） |
 | `[client]`（+ 客户端文件内 `[llm.vision]`） | CLI 寻址、本地网关、离线缓存 | 内置默认 |
@@ -52,11 +54,11 @@
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `server.bind` | `0.0.0.0:8420` | 监听 |
-| `server.auth_token` | 无 | bootstrap 超管 token（可选；兼作 users 表多用户形态的管理通道）。不写 = 鉴权关；非空值 = 全端点鉴权（REST `/api`、MCP `/mcp`、Web UI）；**空串启动报错**。生成建议 `openssl rand -hex 32`；多用户账号由超管经 `POST /api/users` 建号入库 |
+| `server.auth_token` | 无 | bootstrap 超管 token（可选；兼作 users 表多用户形态的管理通道）。不写 = 鉴权关；非空值 = 全端点鉴权（REST `/api`、MCP `/mcp`、Web UI）；**空串启动报错**。生成建议 `openssl rand -hex 32`；取值过字符集校验（仅 ASCII 字母数字与 `-._~+/=`——含其它字符启动报错）。未配本键且监听非回环地址（非 `127.0.0.1` / `::1` / `localhost`）时启动打一行 warn：任何可达本机网络者均可读写全部记忆。多用户账号由超管经 `POST /api/users` 建号入库 |
 | `server.role` | `all` | 集群角色：`all`（缺省）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 `all`）。`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖；未知值启动报错）。集群角色仅 PG 形态可用；`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7 形态 C |
 | `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
-| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为 peer IP。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
+| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为连接的 peer IP（不读 `X-Forwarded-For`）。仅在鉴权开启（`server.auth_token` 在场）时挂载——该层包在鉴权中间件外层，无鉴权部署没有这层中间件。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
 | `server.metrics_enabled` | true | Prometheus `/metrics` 端点：`true` 安装全局 metrics recorder 并挂载 `GET /metrics`（Prometheus 文本格式；鉴权开时无凭据 401，与 `/api/*` 同款）；`false` 不安装、路由不挂载（404 形态）。指标族与基数守卫见 [docs/api.md](api.zh-CN.md) §1.7。计数器进程生命周期——重启 reset 由抓取端 `rate()` 处理 |
 
 最小定制示例（完整注释键字典见 `config.example.toml`）：
@@ -70,17 +72,18 @@ bind = "0.0.0.0:8420"
 ### 1.1 限流机制详解（`server.rate_limit_per_min`）
 
 - 配额模型：**60s 固定窗内每 token 指纹**的最大请求数（键 = sha256(token) 前 16 hex）。token 提取与鉴权通道同源（Bearer / `X-Lingtai-Token` / cookie），不查身份表，也不豁免超管。
-- 覆盖面：一层中间件覆盖 `/api/*` + `/mcp`（HTTP 层 429 传输防护，MCP wire 本身零变化）。
+- 覆盖面：一层中间件覆盖 `/api/*` + `/mcp`（HTTP 层 429 传输防护，MCP wire 本身零变化）；OAuth 端点组在自己的子 router 上另挂同一层。
 - 超限 → `429` + `Retry-After: <窗剩余秒>` + `X-RateLimit-Limit` / `X-RateLimit-Remaining: 0`；启用期间每个被计数的响应都附带 Limit/Remaining 两个响应头。
 - **0 = 关**——不挂中间件、零响应头、零行为漂移。无 token 的请求恒透传（无键可计数，也不挂头）。
+- 计数是进程内状态：集群形态下每个副本各计各的窗，被分摊到 N 个副本的客户端实际配额约为配置值的 N 倍。
 - hooks 轮询形态推荐 ≥ 300/min。
 
 ### 1.2 匿名限流（`server.rate_limit_anon_per_min`）
 
-- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
+- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。peer 地址取的是 TCP 对端——不读 `X-Forwarded-For`，反向代理之后全部匿名请求共用代理地址的那一个窗。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
 - 覆盖面：挂在 auth 中间件**更外层**（内层看不到无凭据请求——外层 401 已先行淘汰），只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`；UI 静态面原样透传（浏览器取 css/js 不带凭据）。
 - 响应形态与响应头与 per-user 限流一致；每次 429 递增 stats `auth.anon_throttled` 计数。
-- **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。
+- **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。鉴权关闭（`server.auth_token` 缺席）时无论取值都不挂载——该层包在鉴权中间件外层。
 
 认证失败可观测性同栈搭载（无配置键）：鉴权开启时，对**确实携带** token 的请求答 401 会落一条节流的 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`，重复计入 `count`，token 本体永不出现）；活窗总数在 stats `auth.invalid_token_5m` 浮现。
 
@@ -100,17 +103,15 @@ bind = "0.0.0.0:8420"
 | `[auth]` 旧键（tokens/admins 等） | TOML **解析层**即拒、报错指名键；账号走 users 表 |
 | `[auth]` 空段（ldap/oauth 两子键皆缺） | 唯一能走到启动检查的形态——启动报错附迁移指引 |
 
-`[auth]` 段内仅 `ldap` / `oauth` 合法，其余键解析层即拒。
-
 ### 2.1 LDAP 身份源（[auth.ldap]）
 
-整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`GET /login` 303 到静态提示页——POST 无凭证落 401、带有效凭证 404）。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`GET /login` 303 到静态提示页——POST 无凭证落 401、带有效凭证 404）。本段以 `server.auth_token` 在场为前提：缺席时下面六条校验照常执行，但服务端仍按无鉴权形态运行——鉴权链不挂载、系统配置视图的鉴权形态读数为 `off`，且没有任何针对本段的告警。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `auth.ldap.url` | `""`（空串） | LDAP 服务器 `ldap://host:389` 或 `ldaps://host:636`（连接即 TLS）；段已配置而 url 为空 → 启动报错（规则 1） |
 | `auth.ldap.starttls` | false | 明文端口上协商 STARTTLS；与 `ldaps://` 互斥（规则 4） |
-| `auth.ldap.timeout_secs` | 5 | 连接/绑定/搜索超时秒（每登录新建连接，无池化） |
+| `auth.ldap.timeout_secs` | 5 | 连接/绑定/搜索超时秒（钳 ≥1；每登录新建连接，无池化） |
 | `auth.ldap.dn_template` | 无 | 直绑形态：用户 DN 模板，`{login}` 占位（如 `uid={login},ou=people,dc=example,dc=com`）——免服务账号 |
 | `auth.ldap.service_dn` | 无 | 搜索形态：预绑定的服务账号 DN；无 `service_password` 也合法（匿名服务 bind），配置时与之成对 |
 | `auth.ldap.service_password` | 无 | 服务账号密码；已配置而无 `service_dn` 启动报错（规则 6——孤儿键属配置残留） |
@@ -126,7 +127,7 @@ bind = "0.0.0.0:8420"
 5. 绑定形态一个都没配（只配 `url`）→ 报错（每次登录恒 Unreachable）；
 6. 孤儿 `service_password`（无 `service_dn`）→ 报错（密码只与服务账号 DN 成对使用）。
 
-LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §5；登录三面见 [docs/api.zh-CN.md](api.zh-CN.md)。
+LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §4.1 / §4.2；登录三面见 [docs/api.zh-CN.md](api.zh-CN.md)。
 
 **token TTL——按次登录可选，刻意不设全局缺省键**：
 
@@ -160,7 +161,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | Section.key | 缺省 | 说明 |
 |---|---|---|
-| `security.secrets_key` | 未设 = `<data_dir>/secrets.key` | 加密**存库机密**的主密钥——目前是 Web UI（`/app/settings`，见 [docs/api.zh-CN.md](api.zh-CN.md) §1.8）保存的模型接入设置。取值为 64 位 hex，或 base64 的 32 字节。未设 = 首次使用时在数据目录自动生成密钥文件（0600）。**密钥文件须随数据库一起备份**——换了密钥，库内设置无法解密（服务回退配置文件基线并提示文档不可读，重新保存即可覆盖恢复）。多节点部署须在每个节点显式配置同一把密钥：密钥文件按主机各管各的，数据库是共享的 |
+| `security.secrets_key` | 未设 = `<data_dir>/secrets.key` | 加密**存库机密**的主密钥——目前是 Web UI（`/app/settings`，见 [docs/api.zh-CN.md](api.zh-CN.md) §1.8）保存的模型接入设置。取值为 64 位 hex，或 base64 的 32 字节。未设 = 启动时在数据目录自动生成密钥文件（0600）。**密钥文件须随数据库一起备份**——换了密钥，库内设置无法解密（服务回退配置文件基线并提示文档不可读，重新保存即可覆盖恢复）。多节点部署须在每个节点显式配置同一把密钥：密钥文件按主机各管各的，数据库是共享的。取值非法（不是 64 位 hex / 32 字节 base64）不阻断启动：打一条 error 日志，库内设置不可读（沿用配置文件的 `[llm.*]`），设置面转为只读（保存回 503），修正密钥并重启后才恢复——密钥文件建不出或读不出时同样如此 |
 
 ## 3. 存储（[storage] / [storage.postgres] / [storage.graph]）
 
@@ -180,9 +181,11 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `backup.strategy` | `snapshot` | 仅支持 `snapshot` |
-| `backup.interval_secs` | 300 | 快照滚动间隔（秒） |
-| `backup.keep` | 24 | 保留份数 |
+| `backup.strategy` | `snapshot` | 仅实现 `snapshot`：其它取值启动 warn 一次，快照照常执行 |
+| `backup.interval_secs` | 300 | 快照滚动间隔（秒；钳 ≥1——0 不是关闭而是 1 秒一轮的热循环） |
+| `backup.keep` | 24 | 保留份数（钳 ≥1——至少保留最新一份） |
+
+没有关闭开关：持调度角色的实例（`all` / `worker`）启动即写第一份快照，之后每个间隔一份；`api` 角色不跑备份。PG 形态的快照是 `pg_dump -Fc` 产物——二进制在 `PATH` 上找，可用 `PG_DUMP_BIN` 环境变量指路；缺失时启动 warn 一次、每轮跳过（读写不受影响）。
 
 ## 5. LLM 能力（[llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision]）
 
@@ -193,18 +196,18 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `llm.chat.base_url/model/api_key` | 无 = 能力关 | 主 chat 模型；eval `--qa-judge` 同源消费。`api_key` 可缺省（无鉴权服务） |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。缺键 = 请求体逐字节不变（零漂移） |
 | `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
-| `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝 |
+| `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库） |
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错；设置页有对应的「接口形态」下拉 |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取 + session 图片回填的 VLM 图片描述——详见下文 |
 
-**在界面上覆盖**——五个槽位也可以不写配置文件，改在 `/app/settings` 页填写：取值存库（用 `[security] secrets_key` 主密钥加密，见 §2.3），**按槽整份覆盖**配置文件的对应段；配置文件仍是基线，清除某槽的覆盖即回到基线。保存后**即时生效**（在处理请求的进程上原地热刷新；其余进程——别的 api 副本、worker——约 30 秒内收敛，各自每 30 秒从库里重读一次、变了才重建客户端；无须重启）；嵌入模型的 `dims` 锁定为库内向量维度。每个槽位带「测试连接」——发一次最小真实请求，不落库。设置页按槽位分页签（网址带 `#槽位`，可直达）；重排槽在页面上选「接口形态」（TEI / Cohere），TEI 形态不收模型名。保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件里的密钥（所以配置文件里已有密钥的槽位，在页面上只改地址不会把密钥弄丢）。
+**在界面上覆盖**——五个槽位也可以不写配置文件，改在 `/app/settings` 页填写：取值存库（用 `[security] secrets_key` 主密钥加密，见 §2.3），**按槽整份覆盖**配置文件的对应段；配置文件仍是基线，清除某槽的覆盖即回到基线。保存后**即时生效**（在处理请求的进程上原地热刷新；其余进程——别的 api 副本、worker——约 30 秒内收敛，各自每 30 秒从库里重读一次、变了才重建客户端；无须重启）；嵌入模型的 `dims` 锁定为库内向量维度。保存前先校验、校验不过不落库：每个槽位的 `base_url` 须为 http(s)，chat 形态各槽与嵌入槽的 `model` 须非空，嵌入槽若带 `dims` 则须等于库内维度——任一槽不过整次保存被拒（400 并指名字段）。每个槽位带「测试连接」——发一次最小真实请求，不落库。设置页按槽位分页签（网址带 `#槽位`，可直达）；重排槽在页面上选「接口形态」（TEI / Cohere），TEI 形态不收模型名。保存时留空的密钥沿用——先看上一份库内覆盖，没有则取配置文件里的密钥（所以配置文件里已有密钥的槽位，在页面上只改地址不会把密钥弄丢）。
 
 **chat_small 路由**（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §7）：**小**模型承接 audit / cross_check（encode 内挂的 on-write 钩子）/ entity / link / merge / promote；**主**模型承接 encode 总结 / upgrade / profile。`dream scheduler started` 日志带 additive `chat_small` 字段标示当前形态。
 
 **vision 详解**：
 
-- 端点形状：OpenAI 兼容**多模态**端点（图片走 user 消息的 `image_url` data URL 分量）。两面共用同一 describer 与缓存：增量采集调度面的 `docs` agent 占位行描述 + **session 图片回填**——claude-code JSONL 内嵌 base64 图片重新挂回其 `[图片 sha256=…]` 占位行并描述（原料恒落 `<data_dir>/imgraw/`，无 describer 也先落盘、描述可后补）；配置无效时单次 warn 降级（图片原样保留，不阻断调度）。
+- 端点形状：OpenAI 兼容**多模态**端点（图片走 user 消息的 `image_url` data URL 分量）。两面共用同一 describer 与缓存：增量采集调度面的 `docs` agent 占位行描述 + **session 图片回填**——claude-code JSONL 内嵌 base64 图片重新挂回其 `[图片 sha256=…]` 占位行并描述（原料按原图 sha256 落 `<data_dir>/imgraw/`——仅在配置了 `[llm.vision]` 时写入；无 describer 时回填不被调用、不落盘）；配置无效时单次 warn 降级（图片原样保留，不阻断调度）。
 - 识别面：仅 markdown **内嵌相对路径**引用——`http(s)://` 与绝对路径原样跳过；PDF 文件只落抽取文本（内嵌图片不抽出）。
 - 预处理规则（常量硬编码、不可配）：长边 >1568 等比缩小 + JPEG q85 重编码；小图字节级透传；GIF 取首帧。
 - 思考模型须配 `enable_thinking = false`——否则正文留在 `reasoning_content`、该次调用按失败计（fail-open 保留原行）。
@@ -222,10 +225,11 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
 | `dream.decay_soft_days` | 90 | 未访问超此天数 → confidence ×0.9（地板 0.1；user/feedback 永不衰减）；0 = 软级关 |
 | `dream.decay_hard_days` | 180 | 超此天数**且** conf<0.2 → conflict 提议人工裁决（永不自动归档）；两参全 0 = 整级关（衰减级纯规则——无 `[llm.chat]` 也照常运行） |
-| `dream.feedback.rejected_floor` | 0 = 关 | 反馈隔离级（第 11 pass）：窗口内同一记忆的 `memory.feedback` rejected 信号按 **distinct actors** 去重达此阈 → Active 行置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复；游标滞回防拉锯）。0 = 整级关（缺省零漂移——负反馈维持纯观测现状） |
+| `dream.decay_type_days.<type>.{soft_days,hard_days}` | （缺席） | type 分层衰减覆盖表（2026-12-09）：衰减域三型（episodic / semantic / procedural）各配自己的 soft/hard 窗；type 子表内两键都必填。生效语义：逐行按其 type 的阈值对判定，表内无该 type 则走全局两键；候选窗取全部生效阈值（全局 + 表内）的最小值；某 type 两键全 0 即该 type 永不衰减；全部为 0 = 整级关。**缺省不配此表 = 纯全局语义零漂移**（未校准的隐式分层难审计——按读数配，业界共识如 episodic 短窗 / semantic 长窗）。白名单外的 type 键启动拒（`validate_decay_type_days`）——`user`/`feedback` 恒不衰减是 store 契约铁则 |
+| `dream.feedback.rejected_floor` | 0 = 关 | 反馈隔离级（第 11 pass）：`window_days` 窗口内同一记忆的 `memory.feedback` rejected 信号按 **distinct actors** 去重达此阈 → Active 行置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复；游标滞回防拉锯）。0 = 整级关（缺省零漂移——负反馈维持纯观测现状） |
 | `dream.feedback.actors_floor` | 2 | 同判据的 distinct actor 下限（防围剿：单 actor 再多 rejected 也不隔离） |
 | `dream.feedback.window_days` | 7 | 信号新鲜度窗——窗外 rejected 不计（陈年信号不能翻案） |
-| `dream.redact` | true | LLM 管道双重过滤（输入侧 + 产出 body）；false = 直通 |
+| `dream.redact` | true | LLM 管道双重过滤（输入侧：transcript 文本先脱敏再送出；产出侧：产出的记忆 title/body 入库前再脱敏）；false = 直通——此时送 LLM 的与落库的都是未脱敏全文 |
 | `dream.audit_on_write` | true | on-write audit 矛盾钩子（encode 每条新记忆的同 scope 横向对账）；false = 钩子整体短路 |
 | `dream.profile` | true | 画像级开关（逐 owner 的 user/feedback 聚合） |
 | `dream.invalidate_on_rewrite` | true | 会话回退软失效联动——Rewrite 重捕获时旧 source 记忆批量置 conflict（软失效不删除，可人工回滚）；false = 三态判定仍返回但不联动 |
@@ -233,9 +237,10 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.promote` | true | 晋升级总开关（false = 整体短路；缺省零漂移由 ACL 资格门保证——无 project ACL 行的部署，晋升级全程零动作） |
 | `dream.promote_scan` | 500 | 每轮候选上限（近窗无水位）；0 = 该级关 |
 | `dream.promote_confidence_floor` | 0.7 | L1 晋升低置信人审阈（越界值消费时钳 [0,1]；NaN 启动报错） |
-| `dream.generalize_confidence_floor` | 0.8 | L2 泛化人审阈（比 L1 严——team 广播面更宽，误泛化代价更高） |
+| `dream.generalize_confidence_floor` | 0.8 | L2 泛化人审阈（比 L1 严——team 广播面更宽，误泛化代价更高）。仅当 `generalize_require_approval = false` 时才决定 L2 落点：confidence ≥ 阈值 → active，低于 → pending |
+| `dream.generalize_require_approval` | true | L2 泛化恒人审：不论置信度高低，泛化产物一律落 team 库 pending（批准前不进检索可见集）。`false` 回到由 `generalize_confidence_floor` 决定落点的置信度路径 |
 | `dream.promote_dedup_sim` | 0.6 | 目标库前置查重下限（L1/L2 共用——top-1 相似度 ≥ 此值即跳过重写） |
-| `dream.entity_graph.enabled` | **false** | 实体图谱总开关（成本闸门——抽取逐记忆一次 LLM 调用，且无 ACL 式资格门兜底）。false = 整体 skip 且不消费水位（重新启用后从水位续扫）；开启而无 `[llm.chat]` = pass 内部自 skip、单次 warn |
+| `dream.entity_graph.enabled` | **false** | 实体图谱总开关（成本闸门——抽取逐记忆一次 LLM 调用，且无 ACL 式资格门兜底）。false = 整体 skip 且不消费水位（重新启用后从水位续扫）；开启而无 `[llm.chat]` = pass 内部自 skip、单次 warn。本开关同时门控检索侧的 `graph_hits` 上下文块（§13）：关着时该键恒不出现；开着时也只在精确 `personal:` scope 上锚定（尾星前缀或无 scope → 恒空） |
 | `dream.entity_graph.hops` | 1 | 实体邻接遍历跳数上限（查询面参数；钳 1..=2 防深链爆炸） |
 | `dream.link.top_n` | 8 | 链接级 knn 候选邻居数；0 = 该级关 |
 | `dream.link.sim_floor` | 0.35 | 链接级候选余弦下限（纯规则分阈——候选便宜且确定） |
@@ -246,12 +251,12 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值 |
+| `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值。消费点只有一处：`POST /api/memories/upsert-by-source` 的**新 source 分支**（`lingtai memory import` 的服务端落点）——命中落 pending、未命中落 active；该路由的 update 分支、REST save 与 MCP `memory_add` 都不受本列表影响 |
 | `governance.judge_confidence` | `true` = 开 | 写入面置信度判定。REST save / MCP memory_add **不采信客户端自报的 `confidence`**：开关开且配了 `[llm.chat]` 时，写入当次由模型给分并落库（该分再参与 `auto_approve_min_confidence` 自动审）；开关关或没有主模型时取缺省 0.5。判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。Web UI 不提供置信度输入 |
-| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（投影为 SKILL.md 直达 agent 执行面）。未设 = 既有行为恒 pending |
-| `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-1（排除自命中、仅 active 行），分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流 |
-| `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
-| `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数）；低于此值原文直通，不调 LLM |
+| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（投影为 SKILL.md 直达 agent 执行面）。未设时：鉴权开启（`server.auth_token` 在场）= 关，行恒 pending；鉴权关闭则缺省注入 `min = 0.5` 的策略——系统判定置信度 ≥ 0.5 的非 procedural 行自动批 active（无判定器时缺省分 0.5 即达阈；判定失败留 pending；不注入矛盾预检 floor）；显式配置优先 |
+| `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-5（排除自命中、仅 active 行），任一命中分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流（`auto_approved` / `conflict_opened_after` / `feedback_rejected`） |
+| `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。抽取真的触发时，请求里的 `trigger_at` / `expires_at` 不下传给拆分行——长正文提醒的触发时间会被丢掉。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
+| `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数，钳 ≥1）；低于此值原文直通，不调 LLM |
 | `governance.extract_max_items` | `8` | 单次抽取条目上限；LLM 产出超限截断前 N 条（钳制 [1,32]，话痨防御——不报错） |
 | `governance.auto_invalidate` | false = 关 | dream 全自动失效：`true` 时 decay 硬级提议与 feedback 隔离翻转**直通 Archived**（缺省 `false` = 落 **Conflict** 进 `/app/review` 冲突段人审）。两种取值下版本链落款前缀（`decay candidate: ` / `feedback quarantine: `）不变——否决抑制（人工恢复带 `veto:` reason 即不再重复提案）与 stats `invalidation` 分列都按前缀判定、与终态无关；feedback 全自动轮额外不开 conflicts 行、不发 `conflicts.opened`（`memories.invalidated` 单点事件保 stats `quarantined` 计数口径不变）。启用前经 `/api/stats` `invalidation.by_*` + `vetoed` 校准 |
 | `governance.audit_auto_confidence` | 未设 = 关 | audit pass 的 contradictory 置信门槛（仅在 audit pass 运行时生效——需 `[llm.*]`）：LLM 裁决 `contradictory` 但 `confidence` 缺失或 `< θ` 时**降级走 `unverifiable` 路径**进人审，不自动 apply 纠正——安全阀优先于自动归档，反馈隔离阈值模式镜像。未设 = 裁决按面值采信，逐字节零漂移 |
@@ -269,9 +274,14 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `ingest.agents` | `[]` | 启用的 adapter 名（agent wire 名；registry 按名解析——未知名 warn 后跳过）。空 = 不 spawn 采集调度。`docs` 形态是本地目录文档摄取（递归 `.md` + `.pdf`，扩展名大小写不敏感）；CLI 面 `--path` 必填（无默认根），serve 面的根来自 `[ingest.roots]` |
-| `ingest.roots.<agent>` | _(缺省)_ | per-agent 扫描根覆盖（`[ingest.roots]` 表：键 = agent wire 名，值 = 路径数组）。三态：键**存在（含空数组）即完全取代**该 agent 的默认根（空 = 显式不扫）；**缺键 = 保持默认根**行为；配置目录不存在时启动 warn 一次、按空扫描（tick 面天然宽容——目录出现后下一轮自动生效） |
+| `ingest.roots.<agent>` | _(缺省)_ | per-agent 扫描根覆盖（`[ingest.roots]` 表：键 = agent wire 名，值 = 路径数组）。三态：键**存在（含空数组）即完全取代**该 agent 的默认根（空 = 显式不扫）；**缺键 = 保持默认根**行为；配置目录不存在时启动 warn 一次、按空扫描（tick 面天然宽容——目录出现后下一轮自动生效）。路径按字面量使用，不展开 `~`——请写绝对路径 |
 | `ingest.interval_secs` | 300 | 扫描间隔（钳 ≥1） |
 | `ingest.quiet_secs` | 120 | 会话静默判定（mtime 距今超过该秒数才算写完——进行中的会话不采集） |
+
+两件值得知道的行为：
+
+- **docs 源文件删除后的清理**：已扫描的 docs 文件消失（其 root 本轮仍在场且可扫）时，其会话清单对应的 transcripts 行 tombstone 化（content 置空 + `purged_at`，行与元数据留驻——`lt:t:` 指针解析为 purged 占位）并抹掉水位；派生记忆不动，文件放回即重新摄取。不清理的三类：配置里移走的 root 或本轮不可达的 root，以及按旧 v1 水位（无会话清单）摄取的文件。
+- **与调度器并列的 CLI 路径**：`lingtai session ingest` 经 `POST /api/capture` 推送，独立于上面的 serve 调度器——缺省一次性；`--follow` 持续轮询（`--follow-interval`，缺省 30 秒），每轮只导入 mtime 晚于上一轮开始时刻的文件；Ctrl-C 退出。
 
 ## 10. Webhook 事件外发（[webhook]）
 
@@ -286,8 +296,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `webhook.interval_secs` | 10 | 投递轮询间隔（钳 ≥1） |
-| `webhook.batch` | 100 | 单订阅单轮拉取上限 |
-| `webhook.max_attempts` | 5 | 单事件重投轮数上限，耗尽即跳过 |
+| `webhook.batch` | 100 | 单订阅单轮拉取上限（钳 ≥1） |
+| `webhook.max_attempts` | 5 | 单事件重投轮数上限，耗尽即跳过（钳 ≥1） |
 | `webhook.backoff_base_secs` | 10 | 指数退避基间隔（钳 ≥1） |
 | `webhook.backoff_cap_secs` | 3600 | 指数退避封顶 |
 | `webhook.disable_after_skips` | 3 | 连续 skip 死信阈值；**0 = 关自动禁用** |
@@ -350,10 +360,10 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.transcript_budget_tokens` | 16000 | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁（首段保底；裁剪先丢邻段） |
 | `search.adjacent_w` | 0 | 邻段扩展窗：入选每段随附同会话 ±w 邻段（`adjacent` 键——不占 top_k 名额）；0 = 关（键恒缺席） |
 | `search.transcript_render` | `full` | transcript snippet 渲染模式：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益；未知值解析即拒。**消融读数：full 对 QA 为 −0.92pp 判负——QA 最优位形配 `plain`（full 的保留立场是渲染零漂移，非检索增益）** |
-| `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
-| `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点——≤0/NaN/inf 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
-| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。读数存档：testing.zh-CN.md §3.2/§C1 |
-| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图 |
+| `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点，`lingtai embed`）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
+| `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点且不超过 `f32::MAX`——≤0/NaN/inf/超过 `f32::MAX` 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
+| ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。读数存档：testing.zh-CN.md §2.1（M91 与 C1 块） |
+| ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图——受 `dream.entity_graph.enabled` 门控（缺省关，§6），且只在精确 `personal:` scope 上锚定 |
 
 ## 14. MCP 面（[mcp]）
 
@@ -372,7 +382,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ## 15. 客户端（~/.lingtai/config.toml，[client] + [llm.vision]）
 
-客户端配置优先级：`LINGTAI_URL` / `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` > 内置默认（空白 env 视同未设）。`lingtai config init` 建骨架、`config set` 逐键改写；文件以 0600 权限落盘。
+客户端配置优先级：`LINGTAI_URL` / `LINGTAI_TOKEN` 环境变量 > `~/.lingtai/config.toml` > 内置默认（空白 env 视同未设）。`lingtai config init` 建骨架、`config set` 逐键改写；文件以 0600 权限落盘。`lingtai login` 的 LDAP 密码可由 `LINGTAI_PASSWORD` 环境变量非交互注入（空白视同未设，回落隐藏读；绝不进 argv），换发的 token 写入 `[client] auth_token`。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -394,7 +404,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 面 | 机制（优先级序） | 缺省 |
 |---|---|---|
 | CLI 输出 | `--lang <zh\|en>` 全局 flag（全部子命令可用）→ `LT_LANG` env | zh |
-| Web UI | `lt-lang` cookie → Header「中 / EN」切换按钮（写 cookie 后整页 reload）→ 无 cookie 时 `Accept-Language` 自动检测（zh* → zh、en* → en，两者皆无 → 落缺省 zh） | zh |
+| Web UI | `lt-lang` cookie → Header「中 / EN」切换按钮（写 cookie 后整页 reload）→ 无 cookie 时自动检测——**两条链、两种回落**：服务端链（壳页标题、登录文案）按 `Accept-Language` 协商（zh* → zh、en* → en），其余落 zh；工作台 JS 按 `navigator.language`（zh* → zh），其余落 en——非 zh 浏览器得到 en | zh（服务端链）/ 浏览器语言（工作台） |
 
 - 两缺省都等于此前现状（零漂移）；`RUST_LOG` 诊断日志保持英文。
 - 取值为小写字符串 `zh` / `en`，先归一再匹配（`ZH`、`zh-CN` → zh）；未知值静默回落缺省，绝不报错。
@@ -408,11 +418,12 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 未配置 | 行为 |
 |---|---|
 | `[llm.chat]` | encode/upgrade/profile 跳过 LLM 段；检索不受影响 |
+| `[llm.chat]` 缺席且 `dream.decay_soft_days` / `dream.decay_hard_days` 全为 0 | dream 调度器整体不启动（一条 warn、不进循环）——该判定只看全局两键 |
 | `[llm.chat_small]` | 判别 pass 走主 `[llm.chat]` 客户端（同一 Arc 实例） |
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |
 | `[llm.vision]` | 图片引用原样保留 |
-| `server.auth_token` | 鉴权关 |
+| `server.auth_token` | 鉴权关——且此时若未设 `governance.auto_approve_min_confidence`，写入面自动审缺省落到 min = 0.5（REST save / MCP memory_add 中系统判定置信度 ≥ 0.5 的行落 active，见 §7） |
 | `[auth.ldap]` | LDAP 登录关（`/api/auth/login` 404；`GET /login` → 静态提示页） |
 | `[auth.oauth]` | OAuth 端点不挂载（404）；JWT 通道不激活 |
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
@@ -430,9 +441,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），定时采集任务这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
-**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。
+**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
 
-**未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
+**未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[dream.decay_type_days.<type>]` 子表同样拒未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 
 ---
 
@@ -448,12 +459,12 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 |---|---|---|
 | `monitor.enabled` | true | 总开关（false = 不 spawn 遥测循环） |
 | `monitor.scan_secs` | 600 | 评估间隔（钳 ≥60——遥测是分钟级需求，encode 事件本身小时级产出）；**0 = 显式关闭** |
-| `monitor.zero_rounds` | 2 | Rule A：per-owner 连续零产出轮阈值——`transcripts_scanned>0 && memories_created==0 && skipped_dup<transcripts_scanned`（全 dup 重复捕获轮为良性排除；M106 签名允许 `llm_error = 0`，故不要求错误计数） |
+| `monitor.zero_rounds` | 2 | Rule A：per-owner 连续零产出轮阈值（钳 ≥1）——`transcripts_scanned>0 && memories_created==0 && skipped_dup<transcripts_scanned`（全 dup 重复捕获轮为良性排除；M106 签名允许 `llm_error = 0`，故不要求错误计数） |
 | `monitor.ewma_alpha` | 0.3 | Rule B：最近 20 条 encode 事件按 oldest→newest 折叠的 EWMA 平滑系数（(0,1]；NaN/越界经 `validate_monitor_floats` 启动拒） |
 | `monitor.error_ratio_max` | 0.8 | Rule B：`skipped_llm_error / transcripts_scanned` 的 EWMA 告警上限（[0,1]；最小样本 3 轮） |
 | `monitor.cooldown_hours` | 24 | 同 (rule, owner) 告警冷却（进程内存；重启可能重复一条——记档接受） |
 
-## `[events_retention]` —— events 分级保留
+## 18. events 分级保留（[events_retention]）
 
 events 底账设计上只插不删——没有任何面删过行：自托管 SQLite 文件无界增长，高频主力是 `memory.exposed`（每次用户面检索一条，payload 内嵌至多 20 条 hits）。本调度器是 Kafka log compaction / S3 lifecycle 的同构物：事件 kind 的**白名单**，各配保留窗口。未列入的 kind——包括未来新增的一切事件常量——默认永久保留（审计底账安全边）。零删除的轮不落任何事件（`events.pruned` 仅在该 kind 真丢了行时才写——稳态安静，due/retention 同口径；actor `retention`，与 transcripts 保留调度器共用保留治理域身份）。与 `[transcripts]` 保留正交：对象、节奏、开关各自独立。两后端 schema 均随批补了 `(kind, at)` 索引，DELETE 永不全表扫。
 
@@ -462,4 +473,3 @@ events 底账设计上只插不删——没有任何面删过行：自托管 SQL
 | `events_retention.enabled` | true | 总开关（false = 不 spawn 保留循环） |
 | `events_retention.interval_secs` | 86400 | 清理循环间隔（钳 ≥600——治理日批非紧急面） |
 | `events_retention.retire_days.<kind>` | `"memory.exposed" = 30` | 白名单：事件 kind → 保留天数（`at` 距今超窗即删）；**0 = 该 kind 不清**。加行即扩白名单（如 `"memory.due" = 90`——到期触发历史，审计价值低） |
-| `dream.decay_type_days.<type>.{soft_days,hard_days}` | （缺席） | type 分层衰减覆盖表（2026-12-09）：衰减域三型（episodic / semantic / procedural）各配 soft/hard 窗——表内 type 只覆盖该型的全局两键，表外型走全局。**缺省不配此表 = 纯全局语义零漂移**（未校准的隐式分层难审计——按读数配，业界共识如 episodic 短窗 / semantic 长窗）。`user`/`feedback` 恒不衰减是 store 契约铁则，配键启动拒（`validate_decay_type_days`） |

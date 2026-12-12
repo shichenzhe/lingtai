@@ -8,7 +8,7 @@
 
 **Tech Stack:** rmcp 0.6.4 既有（FromContextPart/ToolCallContext 已探明 pub）；零新依赖。
 
-**Spec:** `docs/specs/2026-11-28-lingtai-m76-mcp-identity-design.md`（R-M76-1..7 裁定权威）
+**Spec:** `docs/archive/specs/2026-11-28-lingtai-m76-mcp-identity-design.md`（R-M76-1..7 裁定权威）
 
 ## Global Constraints
 

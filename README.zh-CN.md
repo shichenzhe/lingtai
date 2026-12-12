@@ -12,7 +12,7 @@
 
 ### 记忆核心
 
-- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——十一级提炼，产出可回滚、全程审计
+- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——十一 pass 提炼，产出可回滚、全程审计
 - **混合检索**：关键词与语义双路融合，可选精排与查询改写（效果见下方评测结果）
 - **记忆 TTL**：每条可设过期时刻，过期自动隐去、数据可逆
 - **到期触发**：约定/待办可挂到期时刻，后台扫描到期提醒、会话启动注入（TTL 的镜像——到点浮现 vs 到点消失）
@@ -23,7 +23,7 @@
 
 - **人工把关**：agent 的编辑与废弃提案恒待人审；提炼产出自动生效但版本链可回滚
 - **矛盾裁决**：检测到记忆冲突自动进审阅队列，人工终态
-- **防投毒**：可疑来源标记后照常存储、跳过提炼
+- **防投毒**：四层相互独立的防线——未批准的写入对检索不可见、写入时矛盾预检把可疑行标记进人审、溯源指针把每条记忆追到来源、不可信采集整体跳过提炼（防御矩阵见 docs/architecture.zh-CN.md §8.4）
 - **数据权利（GDPR）**：双格式导出、分层抹除
 - **检索反馈**：逐条采纳/否决信号回流排序
 
@@ -87,6 +87,14 @@ irm https://raw.githubusercontent.com/shichenzhe/lingtai/main/install.ps1 | iex
 
 缺省装 `~/.local/bin`（Windows `%LOCALAPPDATA%\lingtai\bin`）；unix 下不在 PATH 时自动追加 shell rc（Windows 经注册表写用户 PATH）；重跑即升级。指定版本 `--version vX.Y.Z` / `$LINGTAI_VERSION`；镜像基座 `$LINGTAI_DOWNLOAD_BASE`；自定目录 `--install-dir`。Linux 产物要求 glibc ≥ 2.35 + libssl3——2022 后主流发行版满足，但 RHEL/Alma/Rocky 9（glibc 2.34）不满足；更多见 docs/deployment.zh-CN.md「分发与安装」。
 
+或用 Docker（镜像 `ghcr.io/shichenzhe/lingtai`——linux amd64/arm64 多架构，由发布管线发布）：
+
+```bash
+docker pull ghcr.io/shichenzhe/lingtai:latest
+docker run -p 8420:8420 ghcr.io/shichenzhe/lingtai:latest          # 零配置 SQLite serve
+# 团队 PostgreSQL 一键 compose：deploy/compose/（db 镜像 lingtai-pg17-all：pg_search + pgvector + Apache AGE，本地构建——environments/cluster/README.md）
+```
+
 源码构建（备选）：`cargo build --release`（Rust 1.91+，产物 `./target/release/lingtai`）。
 
 ### 2. 起（SQLite 零配置即用）
@@ -101,7 +109,7 @@ lingtai doctor   # 连通性自检，任一握手失败退出码 1
 ```bash
 export LINGTAI_URL=http://127.0.0.1:8420
 lingtai memory add "用户偏好 TOML 配置而非 YAML" --type semantic --title "配置格式偏好" --tags prefs
-lingtai memory search "配置偏好"   # memory add 恒落 pending，结果 STATUS=pending 属正常
+lingtai memory search "配置偏好"   # 零配置 serve 自动批准写入（STATUS=active）；开鉴权且未设 [governance] auto_approve_min_confidence 时新记忆留 pending 待审
 lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表格 id 列
 ```
 
@@ -119,19 +127,21 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 
 ## 文档
 
-文档权威序：docs/ 板块（以代码为准）> 本 README；`docs/specs/` 与 `.superpowers/sdd/` 为过程档案，不作现行事实源。各文档双语（`X.md` 英文、`X.zh-CN.md` 中文），开头均有导读。
+文档权威序：docs/ 板块（以代码为准）> 本 README；`docs/archive/`（已收口的 specs 与实施 plans，2026-12-12 归档）、`docs/specs/`（在飞的 spec）与 `.superpowers/sdd/` 为过程产出记录，不作现行事实源。各文档双语（`X.md` 英文、`X.zh-CN.md` 中文），开头均有导读。
 
 | 文档 | 内容 |
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
 | docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十一 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
-| docs/api.zh-CN.md | 接口全景：REST 80 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 15 顶层子命令 + 溯源指针族 |
+| docs/api.zh-CN.md | 接口全景：REST 82 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 15 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
 | docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
-| docs/integrations.zh-CN.md | 客户端接入 + 13 适配器采集矩阵 + 他牌导入 + Claude Code 深度集成 + 离线缓存 |
+| docs/integrations.zh-CN.md | 客户端接入 + 采集矩阵（13 个注册名：10 个 Agent 会话适配器 + docs 通道 + 2 个 stub）+ 他牌导入 + Claude Code 深度集成 + 离线缓存 |
 | docs/testing.zh-CN.md | 测试体系 / 容器矩阵 / 测试陷阱 / 验收 / 评测全貌与完整读数 |
-| docs/frozen-contracts.zh-CN.md | 冻结契约条款全文 |
-| `docs/specs/`（四件） | 过程档案：主 spec 汇总 / 记忆分层 / 交接通道 / 实体图谱 |
+| docs/frozen-contracts.zh-CN.md | 重构期契约面 + 凭价值存续的设计裁定 |
+| docs/milestones.zh-CN.md | 里程碑索引：逐里程碑 / 批次记落了什么、落在哪里（提交、合并、spec） |
+| `docs/specs/` | 仍在修订中的 spec 与账本——批次收口后把存续事实滚进板块，下一次文档巡检时挪进归档 |
+| `docs/archive/` | 过程产出记录（已冻结）：85 份 spec / 设计文档（`specs/`）+ 8 份实施 plan（`plans/`）——过往批次的「为什么」，不作现行事实源 |
 
 「为什么」的裁决账本：`.superpowers/sdd/<plan>/progress.md`。
 
@@ -142,7 +152,7 @@ scripts/test-all.sh   # 标准入口四段 fail-fast：workspace 测试（--all-
                       # 日志落 target/test-all.log，尾行 `== test-all EXIT rc=N ==` 是完成标记
 ```
 
-PG / 图引擎真库用例依赖容器矩阵（`lingtai-pg17-all` @15436 + Neo4j @17687）；**容器未起时静默降级只跑 sqlite——全绿 ≠ 双后端真跑了**。测试陷阱与验收细节 → **docs/testing.zh-CN.md**。
+PG / LDAP 真库用例依赖容器矩阵（`lingtai-pg17-all` @15436 + `lingtai-openldap-test` @1389；Neo4j @17687 经 `LINGTAI_TEST_NEO4J_URI` 显式开启）。经 `scripts/test-all.sh` 跑时 DSN 恒被注入，所以**容器未起是响亮红，不会降级只跑 sqlite**——在日志里 grep `skip-warn` 可确认没有用例被跳过。静默跳过（用例只跑 sqlite、测试数不变）只发生在裸 `cargo test` 且环境变量未设时。测试陷阱与验收细节 → **docs/testing.zh-CN.md**。
 
 ## 许可
 
