@@ -803,7 +803,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 审计浏览窗口（R8-C/M115）：过滤谓词单源 query_ir::build_events_where，
     /// 行查询与 COUNT 同 WHERE 栈一次返回；排序 `at DESC, id ASC`（审计
-    /// 时序，list_recent_events 同款 tie-break）。
+    /// 时序，list_recent_events 同款 tie-break）。payload 解码失败按错误
+    /// 上抛（fail-closed，同 [`Self::list_events_since`]）。
     async fn list_events_filtered(
         &self,
         q: &crate::query_ir::EventQuery<'_>,

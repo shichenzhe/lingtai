@@ -141,6 +141,45 @@ fn list_events_since_propagates_malformed_payload() {
     assert!(s.list_events_since(dirty, 10).unwrap().is_empty());
 }
 
+/// 审计浏览面同口径：`list_events_filtered` 的 payload 解码失败上抛
+/// （fail-closed，与 PG 侧同口径——两个事件读面在坏行上表现一致）。
+#[test]
+fn list_events_filtered_propagates_malformed_payload() {
+    let t = tmp_store();
+    let s = &t.store;
+    s.append_event(&NewEvent {
+        kind: "k.ok".into(),
+        actor: "u".into(),
+        payload: serde_json::json!({ "x": 1 }),
+    })
+    .unwrap();
+    let dirty = "01zzzzzzzzzzzzzzzzzzzzzzzz8";
+    {
+        let c = s.inner.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO events (id, kind, actor, payload, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                dirty,
+                "k.ok",
+                "u",
+                "{not json",
+                "2026-12-12T00:00:00.000000000Z"
+            ],
+        )
+        .unwrap();
+    }
+    let kinds = vec!["k.ok".to_string()];
+    let q = crate::query_ir::EventQuery {
+        kinds: &kinds,
+        actor: None,
+        range: None,
+    };
+    let err = s.list_events_filtered(&q, 0, 10).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("decode event payload"), "{msg}");
+    assert!(msg.contains(dirty), "报错须指名脏行 id：{msg}");
+}
+
 /// L0 输入窗口（sqlite 侧）——at 降序、limit 截断、零库空集
 /// （跨 machine 与 PG 的等价断言见 pg.rs 参数化用例）。
 /// 窗口按 owner 过滤（请求者本人最近 N 会话）。
