@@ -332,10 +332,9 @@ async fn direct_handoff_permission_matrix() {
     );
 }
 
-/// 信任态「我」与 REST 无鉴权分支同值：无身份（`me = None`）经 direct 面
-/// 恒取 `DEFAULT_OWNER`（"default"），**与配置 owner 无关**——配置 owner
-/// 为 alice 的部署里，发给 default 的单可经工具面接手，发给 alice 的单
-/// 不被信任态会话冒接；列表仍是同超管全量。
+/// 信任态「我」与 REST 无鉴权分支同值：无身份经 direct 面恒取 `DEFAULT_OWNER`，
+/// **与配置 owner 无关**——配置 owner = alice 时发给 default 的单可接、发给
+/// alice 的单不被信任态会话冒接；列表仍是同超管全量。
 #[tokio::test]
 async fn direct_trust_mode_identity_matches_rest_not_config_owner() {
     let dir = tempfile::tempdir().unwrap();
