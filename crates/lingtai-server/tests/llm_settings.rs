@@ -5,8 +5,8 @@
 //!
 //! 1. 往返：保存后读回脱敏（`api_key` 不回显、只回已设置布尔 + 尾 4
 //!    位）；kv 原文是密文（不含明文密钥 / 模型名）；未带密钥的再次保存
-//!    沿用已存密钥；`restart_required` 随库内文档与启动套用指纹的差异
-//!    给出；审计 `settings.updated` 的 payload 不含密钥；
+//!    沿用已存密钥；响应不再带 `restart_required`（热加载 + 跨进程传播
+//!    后无待重启语义）；审计 `settings.updated` 的 payload 不含密钥；
 //! 2. 校验：地址 / 模型名 / 向量维度非法 400（带 `code` 与 `field`），
 //!    且不落库；
 //! 3. 删除：整份清空回基线，审计 payload 点名被清槽位；
@@ -93,14 +93,20 @@ async fn llm_settings_roundtrip_is_encrypted_masked_and_audited() {
     let (status, v) = get(&app).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["saved"]["chat"], serde_json::Value::Null);
-    assert_eq!(v["restart_required"], false, "初始无待生效改动");
+    assert!(
+        v.get("restart_required").is_none(),
+        "响应不再带 restart_required：{v}"
+    );
     assert_eq!(v["secrets_ready"], true, "密钥可用");
     assert_eq!(v["vector_dims"], 1024, "缺省向量维度");
 
     // 保存 chat 槽
     let (status, v) = put(&app, &format!(r#"{{"chat":{CHAT}}}"#)).await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["restart_required"], true, "库内有未套用的改动");
+    assert!(
+        v.get("restart_required").is_none(),
+        "响应不再带 restart_required：{v}"
+    );
     assert_eq!(v["slots"], serde_json::json!(["chat"]));
     let chat = &v["saved"]["chat"];
     assert_eq!(chat["model"], "gpt-x");
@@ -121,7 +127,10 @@ async fn llm_settings_roundtrip_is_encrypted_masked_and_audited() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["saved"]["chat"]["model"], "gpt-x");
     assert_eq!(v["saved"]["chat"]["api_key_hint"], "…7890");
-    assert_eq!(v["restart_required"], true);
+    assert!(
+        v.get("restart_required").is_none(),
+        "响应不再带 restart_required：{v}"
+    );
 
     // 再次保存不带密钥 → 沿用已存密钥
     let (status, v) = put(
@@ -150,7 +159,10 @@ async fn llm_settings_roundtrip_is_encrypted_masked_and_audited() {
     let (status, v) = put(&app, r#"{"chat":null}"#).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["saved"]["chat"], serde_json::Value::Null);
-    assert_eq!(v["restart_required"], false, "清空后与启动态一致");
+    assert!(
+        v.get("restart_required").is_none(),
+        "响应不再带 restart_required：{v}"
+    );
 
     // 审计：四次有效写（保存 / 改模型 / 清密钥 / 清槽位）各一条，payload
     // 不含密钥
@@ -254,7 +266,10 @@ async fn llm_settings_delete_clears_everything() {
     let resp = bearer(&app, BOOTSTRAP, "DELETE", "/api/system/settings/llm", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let v = json(resp).await;
-    assert_eq!(v["restart_required"], false, "清空后回启动态");
+    assert!(
+        v.get("restart_required").is_none(),
+        "响应不再带 restart_required：{v}"
+    );
     let (status, v) = get(&app).await;
     assert_eq!(status, StatusCode::OK);
     for slot in ["chat", "chat_small", "embedding", "reranker", "vision"] {

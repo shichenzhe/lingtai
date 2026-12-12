@@ -1683,23 +1683,32 @@ fn settings_page_is_wired_as_admin_page() {
     for marker in [
         "/api/system/settings/llm",
         "/api/system/settings/llm/test",
-        "data-restart",
         "data-keyhint",
         "data-source",
         "set.err.url",
         r#"type="password" name="api_key" value="""#,
-        "restart_required",
     ] {
         assert!(js.contains(marker), "settings.js 缺标记 {marker:?}");
     }
-    let i18n = read("static/js/i18n.js");
-    for key in [
-        "nav.settings",
-        "set.restart",
-        "set.key.file",
-        "set.key.clearing",
+    // 热加载 + 跨进程传播后无「待重启生效」语义：重启提示条 / 待生效
+    // 标签及其数据位不得回潮
+    for retired in [
+        "data-restart",
+        "restart_required",
+        "data-pending",
+        "set.pending",
     ] {
+        assert!(
+            !js.contains(retired),
+            "settings.js 不应再含已退役标记 {retired:?}"
+        );
+    }
+    let i18n = read("static/js/i18n.js");
+    for key in ["nav.settings", "set.key.file", "set.key.clearing"] {
         assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    }
+    for retired in ["\"set.restart\"", "\"set.pending\""] {
+        assert!(!i18n.contains(retired), "i18n 不应再含已退役键 {retired:?}");
     }
     let css = read("static/css/app.css");
     for marker in [".set-grid", ".lt-note.warn", ".lt-note.error"] {

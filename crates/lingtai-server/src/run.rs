@@ -257,9 +257,14 @@ pub async fn run(cfg: ServeConfig) -> anyhow::Result<()> {
         write: write_slots,
         dream: std::sync::Arc::clone(&dream_slot),
         vision: std::sync::Arc::clone(&vision_slot),
+        lt: state.lt.clone(),
         effective0: cfg.llm.clone(),
     }
     .attach();
+    // 跨进程传播循环：所有角色都跑（api 副本不跑调度器，但持有检索/
+    // 生成/写入面槽位）——保存只刷新处理请求的进程，其余副本最迟一个
+    // 周期追上库内文档
+    crate::llm_settings::spawn_propagation();
     serve_loop(cfg, state, identities, dream_slot, vision_slot).await
 }
 

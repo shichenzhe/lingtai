@@ -962,11 +962,11 @@ module.exports = async (ctx) => {
       "系统设置：保存后存库（读接口只回「已设置」与尾号）、卡片标「来自系统设置」、热加载即时生效（无重启提示）",
       puts.length === 1 && puts[0].chat?.model === "probe-model" && puts[0].chat?.api_key === "sk-test-1234567890"
         && afterSave.saved.chat?.api_key_set === true && afterSave.saved.chat?.api_key_hint === "…7890"
-        && afterSave.restart_required === false
+        && !("restart_required" in afterSave)
         && afterSave.running?.chat?.model === "probe-model"
         && !dom.includes("sk-test-1234567890")
         && !dom.includes("data-restart"),
-      JSON.stringify([puts[0], afterSave.saved.chat, afterSave.restart_required, afterSave.running?.chat?.model]),
+      JSON.stringify([puts[0], afterSave.saved.chat, afterSave.running?.chat?.model]),
     );
 
     // 密钥留空再保存 = 沿用已存密钥；测试连接不带已存密钥明文、结果页内可见

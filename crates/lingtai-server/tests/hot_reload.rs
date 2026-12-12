@@ -128,7 +128,7 @@ async fn call(
 }
 
 /// 热加载全链：保存 → 运行槽即时换新（l0 503→200）、换端点生效、
-/// 设置面 running/restart_required 反映热态、清空回基线。
+/// 设置面 running 反映热态（响应不带 restart_required）、清空回基线。
 #[tokio::test]
 async fn settings_llm_hot_reload_updates_running_slots() {
     llm_settings::init_with_ephemeral_key();
@@ -165,9 +165,9 @@ async fn settings_llm_hot_reload_updates_running_slots() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body["restart_required"], false,
-        "热加载后不应再要求重启：{body}"
+    assert!(
+        body.get("restart_required").is_none(),
+        "响应不再带 restart_required：{body}"
     );
     let (status, body) = call(&app, "GET", "/api/l0", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -205,10 +205,13 @@ async fn settings_llm_hot_reload_updates_running_slots() {
         "换端点后 A 不再有新请求"
     );
 
-    // 设置面读数：running 反映端点 B（热态，非启动冻结值）、无待重启项
+    // 设置面读数：running 反映端点 B（热态，非启动冻结值）、响应不带 restart_required
     let (status, body) = call(&app, "GET", "/api/system/settings/llm", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["restart_required"], false, "{body}");
+    assert!(
+        body.get("restart_required").is_none(),
+        "响应不再带 restart_required：{body}"
+    );
     assert_eq!(
         body["running"]["chat"]["base_url"].as_str(),
         Some(b.uri().as_str()),
