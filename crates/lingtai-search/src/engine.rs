@@ -1192,7 +1192,8 @@ impl SearchEngine {
         };
 
         // 向量路（pre-filter 下推形态）：MemFilter 归一为
-        // KnnFilter（type/scope + active|pending 可见集）随 knn 下推到后端
+        // KnnFilter（type/scope + 可见状态集：显式 active/pending 取单状态、
+        // 缺省仅 active——pending 默认不可见）随 knn 下推到后端
         // 引擎——PG 侧 SQL JOIN memories 过滤（pgvector 0.8 迭代扫描），
         // sqlite-vec 侧 over-fetch 扩窗后窗内过滤；knn 返回的已是**过滤后**
         // 的 top-k，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
@@ -2026,8 +2027,9 @@ impl SearchEngine {
         });
     }
 
-    /// MemFilter → 向量路候选记忆（type/scope 过滤 + active|pending 可见性，
-    /// 与 [`Indexer::search`] 的状态语义一致）。type/scope 列表原样
+    /// MemFilter → 向量路候选记忆（type/scope 过滤 + 状态可见性：显式状态
+    /// 取该状态、缺省 active|pending 超集——比 knn 下推面〔缺省仅 active〕
+    /// 宽，候选是元数据面，最终可见集由下游过滤收口）。type/scope 列表原样
     /// 下推（SQL IN / 段列表 OR——字段内 OR 语义与 tantivy/knn 同口径）。
     /// not_type/not_scope 同随 SQL 下推——候选集（= 两路融合管线
     /// 的 by_id 元数据面）**不含排除行**：向量路候选在下方 knn 结果的

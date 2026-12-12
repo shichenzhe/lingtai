@@ -968,7 +968,8 @@ async fn pg_concurrent_first_connects_on_fresh_database_all_succeed() {
         let (db, fresh) = fresh_db(&admin, &dsn, round).await;
         let mut handles = Vec::new();
         // 清一色不持守卫锁的形态：首启引导先于守卫段，与守卫锁无涉；
-        // 守卫 key 是实例级的，这里取锁会与并行用例互斥造成假红。
+        // 守卫 key 按 database 互斥：同库的 8 路并发连接取锁仍会
+        // 互斥造成假红，这里不取。
         for _ in 0..8usize {
             let fresh = fresh.clone();
             handles.push(tokio::spawn(async move {

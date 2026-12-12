@@ -601,7 +601,7 @@ async fn search_type_multi_value_equivalent_across_backends() {
     }
     // pg_search 主路径（skip-if-missing）：同语料同过滤，命中集与
     // tantivy 面一致。R2 修复——harness 持 PG_GUARD 窗口内 unguarded
-    // 副本连接（不二次取锁不自死锁、不取实例级 advisory lock，与持锁
+    // 副本连接（不二次取锁不自死锁、不取 advisory 守卫锁，与持锁
     // harness store 同实例并存 = 单锁生命周期）；PG_DSN 未设的
     // pgsearch-only 形态本测试未持锁，回落自带锁的 pgsearch_only。
     let pgsearch: Option<(PgStore, Option<tokio::sync::MutexGuard<'static, ()>>)> =

@@ -24,7 +24,8 @@ pub struct Cli {
 pub enum Command {
     /// 启动 REST/UI/MCP 服务（lingtai-server）
     Serve(ServeArgs),
-    /// 本地网关：stdio MCP server + /mcp http 反代
+    /// 本地 MCP 网关：单进程双监听——stdio 与本地 streamable-http（缺省
+    ///   127.0.0.1:8421），两面都经 REST 调 serve
     Local(LocalArgs),
     /// LDAP 登录换发 token 并落盘客户端配置（交互读用户名
     ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
@@ -38,7 +39,7 @@ pub enum Command {
     Install(InstallArgs),
     /// 移除 install 写入的接入物（对称卸载；不动用户其他配置）
     Uninstall(UninstallArgs),
-    /// 记忆域命令组：add / search / get / view / import / export
+    /// 记忆域命令组：add / search / get / view / profile / import / export
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
@@ -105,7 +106,8 @@ pub enum ConfigCommands {
     Init,
     /// 查看当前配置
     Show,
-    /// 设置配置项（server_url | gateway_bind）
+    /// 设置配置项（server_url | gateway_bind | default_user | auth_token |
+    ///   shared_cache_dir）
     Set { key: String, value: String },
 }
 
@@ -255,7 +257,7 @@ pub struct ViewArgs {
 /// memory profile 子命令 payload。
 #[derive(Debug, Clone, Args)]
 pub struct ProfileArgs {
-    /// scope（缺省 personal:default）
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
     /// 至多条数（画像面小，缺省 5）
@@ -392,7 +394,7 @@ pub struct GenerateArgs {
 /// skills 子命令 payload。
 #[derive(Debug, Args)]
 pub struct SkillsArgs {
-    /// scope（缺省 personal:default）
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
     /// 至多行数（缺省 200，钳制 1..200）
@@ -406,7 +408,7 @@ pub struct SkillsArgs {
 /// due 子命令 payload。
 #[derive(Debug, Args)]
 pub struct DueArgs {
-    /// scope（缺省 personal:default）
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
     /// 到期窗口秒数（缺省 86400 = 24h——窗口外已触发行出局）
@@ -525,8 +527,9 @@ pub struct EvalArgs {
     /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
     /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
     /// 如 lingtai_eval_arm1/arm2）；播种/打分全走 REST 后端无关。
-    /// 注意 advisory lock 是实例级：评测期间该 PG 实例上不得有
-    /// 其他 lingtai serve（跨 database 也互斥 fail-fast）。
+    /// 守卫 advisory lock 按 database 互斥（同库再起一个 serve 即
+    /// fail-fast）；但同实例上并行跑其他全量测试/评测实证会相撞，
+    /// 评测期间该 PG 实例宜独占。
     #[arg(long, conflicts_with = "data_dir")]
     pub pg_dsn: Option<String>,
     /// LLM-as-judge QA 评测层（检索 top-5 上下文 → chat 生成 →
