@@ -110,10 +110,9 @@ const LIST_LIMIT: usize = 200;
 pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 无鉴权信任态的 me（交接单段 trust 收窄用）：身份链 serve 处
-/// 理器未鉴权分支恒 `lingtai_dream::encode::DEFAULT_OWNER`（"default"）
-/// ——generate 只走 REST 不直连 dream，本地同值常量并对齐注释（改值须两处
-/// 同步）。
-pub(crate) const TRUST_MODE_ME: &str = "default";
+/// 理器未鉴权分支恒 `lingtai_types::DEFAULT_OWNER`（"default"）
+/// ——generate 只走 REST 不直连 serve 处理器，经 lingtai-types 单源同引。
+pub(crate) const TRUST_MODE_ME: &str = lingtai_types::DEFAULT_OWNER;
 
 /// generate 子命令入口：解析服务端地址后走 [`run`]。
 pub fn execute(args: GenerateArgs) -> Result<()> {

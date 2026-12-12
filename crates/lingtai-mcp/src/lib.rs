@@ -593,8 +593,8 @@ pub trait MemoryBackend: Send + Sync {
     /// 批 11 起无缺省实现（spec §5.2——编译期强制两形态覆盖）。
     async fn ack(&self, id: &str, operator: Option<&str>) -> anyhow::Result<u64>;
     /// 交接单目录（仅活跃单 pending / accepted，新单在前）。`me` / `is_super`
-    /// 是工具层身份产物：无身份 = 信任态（me 回落配置 owner、同超管全量）；
-    /// 非超管由存储层按 user + direction 收窄。
+    /// 是工具层身份产物：无身份 = 信任态（direct 面取 `DEFAULT_OWNER`，与 REST
+    /// 无鉴权分支同值、非配置 owner；同超管全量）；非超管按 user + direction 收窄。
     async fn handoff_list(
         &self,
         direction: &str,

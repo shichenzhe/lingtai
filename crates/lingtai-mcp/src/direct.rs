@@ -826,13 +826,15 @@ impl MemoryBackend for DirectBackend {
     }
 
     /// 交接单目录：超管 / 信任态全量，非超管按会话身份收窄（存储层单点）。
+    /// 无身份 = 信任态，me 恒 `DEFAULT_OWNER`——与 REST 无鉴权分支同值，
+    /// **不是**配置 owner（`[dream] default_user` 不参与判定）。
     async fn handoff_list(
         &self,
         direction: &str,
         me: Option<&str>,
         is_super: bool,
     ) -> Result<Vec<HandoffBrief>> {
-        let user = me.unwrap_or(self.owner.as_str());
+        let user = me.unwrap_or(lingtai_types::DEFAULT_OWNER);
         let rows = if is_super {
             self.lt.store.list_handoffs_all(&HANDOFF_ACTIVE).await?
         } else {
@@ -844,13 +846,14 @@ impl MemoryBackend for DirectBackend {
         Ok(rows.iter().map(HandoffBrief::of_record).collect())
     }
 
+    /// 交接单详情；信任态 me 口径同 [`Self::handoff_list`]。
     async fn handoff_get(
         &self,
         id: &str,
         me: Option<&str>,
         is_super: bool,
     ) -> Result<Option<HandoffDetail>> {
-        let user = me.unwrap_or(self.owner.as_str());
+        let user = me.unwrap_or(lingtai_types::DEFAULT_OWNER);
         Ok(self
             .lt
             .store
@@ -863,13 +866,14 @@ impl MemoryBackend for DirectBackend {
 
     /// 接手：可见性门 → 受赠人门 → 幂等短路（已是 accepted）→ store 状态机
     /// → `handoff.accepted` 审计旁路（REST 同规则：失败仅 warn，主写已提交）。
+    /// 信任态 me 口径同 [`Self::handoff_list`]。
     async fn handoff_accept(
         &self,
         id: &str,
         me: Option<&str>,
         is_super: bool,
     ) -> Result<HandoffAcceptOutcome> {
-        let user = me.unwrap_or(self.owner.as_str());
+        let user = me.unwrap_or(lingtai_types::DEFAULT_OWNER);
         let rec = self
             .lt
             .store

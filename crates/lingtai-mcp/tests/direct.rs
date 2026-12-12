@@ -4056,7 +4056,7 @@ async fn tools_coverage_direct() {
         format!("lingtai-{}", skill_row.id),
     );
 
-    // handoff_accept 最小入参可成功：收件人 = 信任态身份（配置 owner default）
+    // handoff_accept 最小入参可成功：收件人 = 信任态身份（恒 DEFAULT_OWNER）
     let handoff_id = lt
         .store
         .create_handoff(&NewHandoff {

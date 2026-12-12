@@ -145,8 +145,9 @@ fn json_len(v: &serde_json::Value) -> usize {
 /// 交接单三件的路由（lib.rs `MemServer::all_tools` 与主 router 合并）。
 #[tool_router(router = handoff_router, vis = "pub(crate)")]
 impl MemServer {
-    /// 身份 → (me, 是否超管)：无身份 = 信任态（me 由 direct 面回落配置
-    /// owner；rest 面忽略，serve 按 token 判）。
+    /// 身份 → (me, 是否超管)：无身份 = 信任态（me 由 direct 面取
+    /// `DEFAULT_OWNER`——与 REST 无鉴权分支同值；rest 面忽略，serve 按
+    /// token 判）。
     fn handoff_identity(identity: &IdentityPart) -> (Option<String>, bool) {
         match &identity.0 {
             Some(m) => (Some(m.user.clone()), m.is_super),

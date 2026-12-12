@@ -83,7 +83,7 @@ fn ids(briefs: &[HandoffBrief]) -> Vec<&str> {
 async fn direct_handoff_list_get_accept_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    // 信任态身份 = 配置 owner "default"：收件人写 default
+    // 信任态身份恒 DEFAULT_OWNER（"default"，与配置 owner 无关）：收件人写 default
     let mine = seed_note(&lt, "default").await;
     let other = seed_note(&lt, "bob").await;
     let client = start(Arc::clone(&lt)).await;
@@ -323,6 +323,35 @@ async fn direct_handoff_permission_matrix() {
             .await
             .is_err()
     );
+}
+
+/// 信任态「我」与 REST 无鉴权分支同值：无身份（`me = None`）经 direct 面
+/// 恒取 `DEFAULT_OWNER`（"default"），**与配置 owner 无关**——配置 owner
+/// 为 alice 的部署里，发给 default 的单可经工具面接手，发给 alice 的单
+/// 不被信任态会话冒接；列表仍是同超管全量。
+#[tokio::test]
+async fn direct_trust_mode_identity_matches_rest_not_config_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let to_default = seed_note(&lt, "default").await;
+    let to_alice = seed_note(&lt, "alice").await;
+    // 配置 owner = alice（`[dream] default_user` 非 "default" 且未开鉴权的部署）
+    let b = DirectBackend::new(Arc::clone(&lt), "personal:alice", "alice", None);
+
+    let out = b.handoff_accept(&to_default.id, None, true).await.unwrap();
+    assert_eq!((out.status.as_str(), out.already), ("accepted", false));
+    let e = b
+        .handoff_accept(&to_alice.id, None, true)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("recipient-only"), "{e}");
+
+    let listed = b.handoff_list("in", None, true).await.unwrap();
+    let mut got = ids(&listed);
+    got.sort();
+    let mut want = vec![to_default.id.as_str(), to_alice.id.as_str()];
+    want.sort();
+    assert_eq!(got, want, "信任态列表同超管全量（不随配置 owner 收窄）");
 }
 
 /// rest 形态中继：list → GET /api/handoffs?direction=in&status=pending,accepted
