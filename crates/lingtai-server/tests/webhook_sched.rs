@@ -791,3 +791,75 @@ async fn backoff_kv_corrupt_value_falls_back_to_immediate_retry() {
     tick(&st, &client, &c, 110).await.unwrap();
     assert_eq!(reqs(), 2, "到期重试");
 }
+
+// ---- 轮次内按订阅隔离（事件读面 fail-closed 之后）----
+
+/// 改坏一条事件的 payload（模拟服务端之外改库——读面 fail-closed 的
+/// 触发条件）；`payload = None` 恢复为合法 JSON。
+fn rewrite_payload(dir: &std::path::Path, id: &str, payload: &str) {
+    let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE events SET payload = ?1 WHERE id = ?2",
+            rusqlite::params![payload, id],
+        )
+        .unwrap();
+    assert_eq!(n, 1, "恰好改到一行");
+}
+
+/// 轮次内按订阅隔离：A 的游标窗口里落了一条读不出的事件行时，本轮不得
+/// 在 A 处中止——排在后面的 B 照常投递；A 的游标不动、下轮重试；脏行
+/// 修好即自愈（补投脏行与其后的好行）。
+#[tokio::test]
+async fn tick_isolates_subscription_whose_event_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let lt = state.lt.clone();
+    let client = no_proxy_client();
+    let a_server = MockServer::start().await;
+    let b_server = MockServer::start().await;
+    for server in [&a_server, &b_server] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+    // A 先建（订阅按 id 升序遍历，A 排在前面），锚在它的 pre 之后
+    let (a, a_anchor) = anchored_sub(&lt, &a_server.uri()).await;
+    // 脏行落在 A 的窗口里；B 建在它之后，窗口里只有好行
+    let dirty = append_event(&lt, 1).await;
+    rewrite_payload(dir.path(), &dirty, "{not json");
+    let (b, _) = anchored_sub(&lt, &b_server.uri()).await;
+    let clean = append_event(&lt, 2).await;
+
+    // 第 1 轮：A 读到脏行报错——不中止本轮
+    tick(&state, &client, &cfg(3), 0)
+        .await
+        .expect("单订阅读错不拖垮整轮");
+    assert_eq!(
+        b_server.received_requests().await.unwrap().len(),
+        1,
+        "排在 A 后面的 B 照常投递"
+    );
+    assert_eq!(
+        a_server.received_requests().await.unwrap().len(),
+        0,
+        "A 本轮没有投递"
+    );
+    assert_eq!(
+        cursor_of(&lt, &a.id).await,
+        a_anchor,
+        "A 的游标不动（下轮重试）"
+    );
+    assert_eq!(cursor_of(&lt, &b.id).await, clean, "B 的游标推进到末位");
+
+    // 修好脏行 → 第 2 轮 A 自愈：脏行与其后的好行都补投
+    rewrite_payload(dir.path(), &dirty, r#"{"n":1}"#);
+    tick(&state, &client, &cfg(3), 0).await.unwrap();
+    assert_eq!(
+        a_server.received_requests().await.unwrap().len(),
+        2,
+        "A 补投脏行与其后的好行"
+    );
+    assert_eq!(cursor_of(&lt, &a.id).await, clean, "A 的游标推进到末位");
+}
