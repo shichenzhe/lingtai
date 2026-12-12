@@ -1,8 +1,10 @@
 //! 交接单三件工具（handoff_list / handoff_get / handoff_accept）的双形态行为：
 //! direct = 真实 Lingtai 门面往返；rest = wiremock 中继。direct 侧锁权限
 //! 矩阵与幂等面（工具层有身份映射的单测在 src/handoffs.rs——此处 wire
-//! 面与 backend 直调面均无身份注入点）；rest 侧只锁三端点中继的 happy
-//! path，错误面（404/403/非 2xx/坏 JSON）见后续任务。
+//! 面与 backend 直调面均无身份注入点）；rest 侧锁三端点中继的 happy
+//! path、accept 的幂等面（409 回查详情判别）与错误面（404/403/非 2xx/
+//! 坏 JSON）；对真 serve 的往返在 lingtai-cli 的 cli_e2e（lingtai-mcp
+//! 不依赖 lingtai-server）。
 
 use std::sync::Arc;
 
@@ -360,6 +362,129 @@ async fn rest_handoff_relays_three_endpoints() {
     assert_eq!(got.docs[0]["name"], "runbook.md");
     let out = b.handoff_accept("01HXA", None, false).await.unwrap();
     assert_eq!((out.status.as_str(), out.already), ("accepted", false));
+    server.verify().await;
+}
+
+/// rest 形态幂等面：REST 对重复 accept 回 409——中继层回查详情判别。已是
+/// accepted → already=true 成功；done / cancelled → 透传上游冲突。
+#[tokio::test]
+async fn rest_handoff_accept_is_idempotent_via_conflict_probe() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01HXA/accept"))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(serde_json::json!({"error": "handoff 01HXA: already accepted"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01HXA"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail_json("01HXA", "accepted")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let out = rest(&server)
+        .handoff_accept("01HXA", None, false)
+        .await
+        .unwrap();
+    assert_eq!((out.status.as_str(), out.already), ("accepted", true));
+    server.verify().await;
+
+    // 终态：409 + 详情 done → 透传上游冲突（不折成成功）
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01HXA/accept"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": "handoff 01HXA 状态机拒绝：done → accepted 非法转移"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01HXA"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(detail_json("01HXA", "done")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let e = rest(&server)
+        .handoff_accept("01HXA", None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("409") && e.to_string().contains("非法转移"),
+        "{e}"
+    );
+    server.verify().await;
+}
+
+/// rest 形态错误面：get 的 404 → None；越权（403，可见但非受赠人）与上游
+/// 拒绝 → Err 透传上游状态码。
+#[tokio::test]
+async fn rest_handoff_error_faces() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01HXA"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "handoff 01HXA not found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01HXA/accept"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "handoff 01HXA: accept 仅受赠人（to_user）可操作"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = rest(&server);
+    assert!(b.handoff_get("01HXA", None, false).await.unwrap().is_none());
+    let e = b.handoff_accept("01HXA", None, false).await.unwrap_err();
+    assert!(
+        e.to_string().contains("403") && e.to_string().contains("accept 仅受赠人"),
+        "{e}"
+    );
+    server.verify().await;
+}
+
+/// rest 形态错误面（上游失败透传）：accept 上游 404 → Err 带状态码；
+/// list 上游 5xx → Err 带状态码；get 上游 200 但 body 非 JSON → Err。
+#[tokio::test]
+async fn rest_handoff_error_faces_upstream_failures() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01HXA/accept"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "handoff 01HXA not found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "boom"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01HXA"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let b = rest(&server);
+    let e = b.handoff_accept("01HXA", None, false).await.unwrap_err();
+    assert!(e.to_string().contains("404"), "{e}");
+    let e = b.handoff_list("in", None, false).await.unwrap_err();
+    assert!(e.to_string().contains("500"), "{e}");
+    assert!(b.handoff_get("01HXA", None, false).await.is_err());
     server.verify().await;
 }
 
