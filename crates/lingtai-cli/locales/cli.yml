@@ -89,6 +89,15 @@ embed.done:
 embed.force_done:
   zh: '强制重嵌完成：记忆 %{n} 条、会话段 %{s} 条，失败 %{m} 条（共 %{k} 步）'
   en: 'forced re-embed done: %{n} memories, %{s} transcript segments, %{m} failed (%{k} steps)'
+embed.force_step:
+  zh: '强制重嵌第 %{k} 步完成，游标 %{c}'
+  en: 'forced re-embed step %{k} done, cursor %{c}'
+embed.force_resume:
+  zh: '强制重嵌中断；续跑：lingtai embed --force --cursor %{c}'
+  en: 'forced re-embed interrupted; resume with: lingtai embed --force --cursor %{c}'
+embed.force_resume_head:
+  zh: '强制重嵌中断；重跑（不加 --cursor）即从头续跑'
+  en: 'forced re-embed interrupted; rerun without --cursor to start over'
 
 # ---- ingest ----
 ingest.follow.hint:

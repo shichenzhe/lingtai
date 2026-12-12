@@ -197,7 +197,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `llm.chat.base_url/model/api_key` | 无 = 能力关 | 主 chat 模型；eval `--qa-judge` 同源消费。`api_key` 可缺省（无鉴权服务） |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。缺键 = 请求体逐字节不变（零漂移） |
 | `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
-| `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库）。换成 `dims` 相同的另一个嵌入模型时，库内已有向量仍是旧模型算的：保存后跑一次 `lingtai embed --force`，让全库按新模型重算 |
+| `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库）。换成 `dims` 相同的另一个嵌入模型时，库内已有向量仍是旧模型算的：保存后跑一次 `lingtai embed --force`，让全库按新模型重算（可续跑：中断时报错里给出游标，用 `--cursor` 回传接着跑） |
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错；设置页有对应的「接口形态」下拉 |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取 + session 图片回填的 VLM 图片描述——详见下文 |
@@ -361,7 +361,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.transcript_budget_tokens` | 16000 | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁（首段保底；裁剪先丢邻段） |
 | `search.adjacent_w` | 0 | 邻段扩展窗：入选每段随附同会话 ±w 邻段（`adjacent` 键——不占 top_k 名额）；0 = 关（键恒缺席） |
 | `search.transcript_render` | `full` | transcript snippet 渲染模式：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益；未知值解析即拒。**消融读数：full 对 QA 为 −0.92pp 判负——QA 最优位形配 `plain`（full 的保留立场是渲染零漂移，非检索增益）** |
-| `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点，`lingtai embed`）。记忆与会话段两面都收敛（采集时没有 embedder 的段在这里补上向量）。只补缺行，已有向量不重算：换嵌入模型后须手动 `lingtai embed --force`。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
+| `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点，`lingtai embed`）。记忆与会话段两面都收敛（采集时没有 embedder 的段在这里补上向量）。只补缺行，已有向量不重算：换嵌入模型后须手动 `lingtai embed --force`（中断后可用 `--cursor` 续跑）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点且不超过 `f32::MAX`——≤0/NaN/inf/超过 `f32::MAX` 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
 | ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。读数存档：testing.zh-CN.md §2.1（M91 与 C1 块） |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图——受 `dream.entity_graph.enabled` 门控（缺省关，§6），且只在精确 `personal:` scope 上锚定 |

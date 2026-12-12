@@ -31,7 +31,8 @@ pub struct BackfillReportDto {
     pub segments_embedded: usize,
     #[serde(default)]
     pub segment_errors: usize,
-    /// 强制重嵌下一步的游标（仅 `force=true` 的响应带）；`None` = 已到尾。
+    /// 强制重嵌下一步的游标；`None` = 已到尾。旧版服务端答不出这个键，
+    /// 缺省成 `None` 会被读成「一步就跑完」——`post` 对 `force` 先验键在场。
     #[serde(default)]
     pub cursor: Option<String>,
 }
@@ -41,6 +42,7 @@ pub fn execute(args: EmbedArgs) -> Result<()> {
     let EmbedArgs {
         batch,
         force,
+        cursor,
         config,
     } = args;
     let client = resolve_client(config.as_deref())?;
@@ -49,7 +51,8 @@ pub fn execute(args: EmbedArgs) -> Result<()> {
     let auth = client.effective_auth_token().map(str::to_string);
     let rt = tokio::runtime::Runtime::new()?;
     let summary = if force {
-        let (total, steps) = rt.block_on(run_force(batch, &base, auth.as_deref()))?;
+        let (total, steps) =
+            rt.block_on(run_force(batch, &base, auth.as_deref(), cursor.as_deref()))?;
         ctf(
             "embed.force_done",
             &[
@@ -74,20 +77,31 @@ pub fn execute(args: EmbedArgs) -> Result<()> {
     Ok(())
 }
 
-/// 强制重嵌的客户端驱动：逐步调 `force=true`，把上一步返回的游标原样
-/// 回传，直到服务端答 `cursor = null`；各步计数累加，返回 (合计, 步数)。
-/// 每步有界（至多 `batch` 次嵌入）——连接超时只丢当前步；重跑会从头再
-/// 来一遍（幂等，只多花嵌入调用）。
+/// 强制重嵌的客户端驱动：自 `start` 游标起（`None` 从头）逐步调
+/// `force=true`，把上一步返回的游标原样回传，直到服务端答
+/// `cursor = null`；各步计数累加，返回 (合计, 步数)。每步有界（至多
+/// `batch` 次嵌入）——连接超时只丢当前步。每步结束把下一游标打到
+/// stderr；某步失败时报错里带续跑点（失败这一步的起点），`--cursor`
+/// 接着跑，不必从头（本步内已嵌的行会再嵌一遍，幂等）。
 pub(crate) async fn run_force(
     batch: usize,
     base: &reqwest::Url,
     auth: Option<&str>,
+    start: Option<&str>,
 ) -> Result<(BackfillReportDto, usize)> {
     let mut total = BackfillReportDto::default();
-    let mut cursor: Option<String> = None;
+    let mut cursor: Option<String> = start.map(str::to_string);
     let mut steps = 0usize;
     loop {
-        let step = post(batch, base, auth, true, cursor.as_deref()).await?;
+        let step = match post(batch, base, auth, true, cursor.as_deref()).await {
+            Ok(step) => step,
+            Err(e) => {
+                return Err(match cursor.as_deref() {
+                    Some(c) => e.context(ctf("embed.force_resume", &[("c", c)])),
+                    None => e.context(ctf("embed.force_resume_head", &[])),
+                });
+            }
+        };
         steps += 1;
         total.embedded += step.embedded;
         total.errors += step.errors;
@@ -101,6 +115,13 @@ pub(crate) async fn run_force(
                 anyhow::ensure!(
                     cursor.as_deref() != Some(next.as_str()),
                     "server returned a non-advancing embed-backfill cursor: {next}"
+                );
+                eprintln!(
+                    "{}",
+                    ctf(
+                        "embed.force_step",
+                        &[("k", &steps.to_string()), ("c", &next)]
+                    )
                 );
                 cursor = Some(next);
             }
@@ -155,9 +176,19 @@ async fn post(
         let body = resp.text().await.unwrap_or_default();
         anyhow::bail!("POST /api/admin/embed-backfill failed: {status}: {body}");
     }
-    resp.json()
+    let value: serde_json::Value = resp
+        .json()
         .await
-        .context("decode /api/admin/embed-backfill response")
+        .context("decode /api/admin/embed-backfill response")?;
+    // 旧版服务端忽略 force、响应里没有 cursor 键——一步就答 null 会被当成
+    // 「已完成」。键在场才算支持（值可为 null = 已到尾）
+    if force && value.get("cursor").is_none() {
+        anyhow::bail!(
+            "POST /api/admin/embed-backfill: server does not support forced re-embed \
+             (no `cursor` key in the response) — upgrade serve"
+        );
+    }
+    serde_json::from_value(value).context("decode /api/admin/embed-backfill response")
 }
 
 #[cfg(test)]
@@ -314,7 +345,7 @@ mod tests {
         run(32, &base, None).await.unwrap();
         let before = server.received_requests().await.unwrap().len();
 
-        let (total, steps) = run_force(2, &base, None).await.unwrap();
+        let (total, steps) = run_force(2, &base, None, None).await.unwrap();
         assert_eq!(total.embedded, 3);
         assert_eq!(total.errors, 0);
         assert_eq!(total.cursor, None, "最后一步服务端答 null");
@@ -324,6 +355,66 @@ mod tests {
             server.received_requests().await.unwrap().len(),
             before + 3,
             "每行恰好重嵌一次"
+        );
+    }
+
+    /// 旧版服务端不认 `force`（响应里没有 `cursor` 键）：必须明确报错——
+    /// 不能「跑一步就报强制重嵌完成」的假成功。
+    #[tokio::test]
+    async fn embed_force_rejects_server_without_cursor_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/admin/embed-backfill"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"embedded": 1, "errors": 0})),
+            )
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let err = run_force(32, &base, None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cursor"), "{err}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "只调一次即报错"
+        );
+    }
+
+    /// 中断后可续跑：从 `--cursor` 给的游标开始；某步失败时报错里带续跑要
+    /// 用的游标（失败这一步的起点）。
+    #[tokio::test]
+    async fn embed_force_resumes_from_cursor_and_reports_resume_point() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        // 第一步（起点 t:01AAA）答下一游标 m:02BBB；其后的请求 500
+        Mock::given(method("POST"))
+            .and(path("/api/admin/embed-backfill"))
+            .and(query_param("cursor", "t:01AAA"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"embedded": 1, "errors": 0, "cursor": "m:02BBB"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/admin/embed-backfill"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let err = run_force(32, &base, None, Some("t:01AAA"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--cursor m:02BBB"), "{err}");
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2, "第一步成功、第二步失败即停");
+        assert!(
+            reqs[1].url.query().unwrap().contains("cursor=m%3A02BBB"),
+            "第二步带着第一步返回的游标"
         );
     }
 
