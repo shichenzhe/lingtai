@@ -1,4 +1,4 @@
-// 团队·项目（AntD 风格静态前端）：左栏团队清单 + 团队信息条 + Tab（成员 / 项目）
+// 团队·项目（AntD 风格静态前端）：左栏团队清单 + 团队信息卡 + 页签（成员 / 项目）
 // 数据面：GET+POST /api/teams；PUT+DELETE /api/teams/{team}；
 //        GET /api/teams/{team}/members、PUT/DELETE …/members/{user}；
 //        GET+POST /api/projects；PUT+DELETE /api/projects/{project}；
@@ -6,30 +6,44 @@
 // 团队 = 共享范围的根（team:<代码>）；项目与团队一对一归属（project:<代码>，
 // 可暂不归属——左栏「未归属项目」入口集中管理）。
 // 代码建后不可改，名称用于界面显示；成员增删按人逐条请求，批量 = 并发 + 汇总。
-import { $, api, apiMeta, esc, init, message, confirmAction, busy, modalForm, fieldTaken, loadScopeNames, rememberProjects, rememberTeams, rememberUsers, userLabel } from "./common.js";
-import { t } from "./i18n.js";
+// 渲染分区：左栏清单 / 右栏信息卡 / 面板各自重画，表格只换行——勾选、筛选、
+// 记忆数补齐都不重建正在操作的控件（焦点与未提交的输入不丢）。网址记当前
+// 团队与页签（#team:<代码>/<页签>），可直达、刷新不丢。
+import { $, api, apiMeta, esc, init, message, confirmAction, busy, modalForm, fieldTaken, loadScopeNames, rememberProjects, rememberTeams, rememberUsers, userLabel, relAt } from "./common.js";
+import { t, lang } from "./i18n.js";
 
 const state = {
   teams: [], projects: [], users: [], members: [], counts: {},
-  team: null, tab: "members", selected: new Set(), loading: true,
-  mFilter: { q: "", role: "" }, pFilter: { q: "" },
+  team: null, tab: "members", selected: new Set(),
+  loading: true, painted: false, loadError: null, membersReady: false, membersError: "",
+  mFilter: { q: "", role: "" }, pFilter: { q: "" }, noteOpen: false,
 };
 const app = init({
   active: "/app/teams", area: t("nav.group.admin"), crumb: t("nav.teams"),
   title: t("nav.teams"), sub: t("team.page.sub"),
 });
-const { guard } = app;
+const { banner, guard } = app;
+const hideBanner = () => { $("lt-alert").style.display = "none"; };
 
 const enc = encodeURIComponent;
-const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 const codeOf = (scope) => String(scope ?? "").replace(/^[a-z]+:/, "");
 const teamRow = (scope) => state.teams.find((x) => x.team === scope) ?? null;
 const teamName = (scope) => teamRow(scope)?.name || codeOf(scope);
-const projectName = (slug) => state.projects.find((p) => p.project === slug)?.name || slug;
+const memberRow = (user) => state.members.find((m) => m.user === user) ?? null;
+const projectRow = (slug) => state.projects.find((p) => p.project === slug) ?? null;
+const projectName = (slug) => projectRow(slug)?.name || slug;
 const projectsOf = (scope) => state.projects.filter((p) => (p.teams ?? []).includes(scope));
 const unassignedProjects = () => state.projects.filter((p) => !(p.teams ?? []).length);
-// 左栏「未归属项目」入口的哨兵（不是团队线值）
+// 左栏「未归属项目」入口的哨兵（不是团队线值）；网址片段里记作 unassigned
 const UNASSIGNED = "__unassigned__";
+const UNASSIGNED_KEY = "unassigned";
+const TABS = ["members", "projects"];
+const isUnassigned = () => state.team === UNASSIGNED;
+const curTeam = () => (isUnassigned() ? null : teamRow(state.team));
+const currentProjects = () => (isUnassigned() ? unassignedProjects() : projectsOf(state.team ?? ""));
+const filterActive = (f) => !!(f.q.trim() || f.role);
+// 并列项分隔：中文顿号、英文逗号
+const listSep = () => (lang() === "zh" ? "、" : ", ");
 // 代码线值规则与服务端一致（valid_username 白名单）；新建时代码先过格式、
 // 再过占用预检（服务端 409 兜底——页面不知道的占用同样落到代码字段下）
 const CODE_RULE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -53,69 +67,150 @@ const VIS_OPTIONS = [
 const visTag = (v) => (v === "private"
   ? `<span class="lt-tag red">${t("team.vis.private")}</span>`
   : `<span class="lt-tag default no-dot">${t("team.vis.internal")}</span>`);
+const isPrivateTeam = (scope) => !!scope && teamRow(scope)?.visibility === "private";
 
 const spinCard = () => `<div class="lt-card lt-spinmask"><div class="lt-card-body">
   <div class="skeleton" style="width:55%"></div><div class="skeleton" style="width:88%"></div>
 </div><span class="lt-spin"></span></div>`;
 const EMPTY = (text) => `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>
 <path d="M8 31c5-3 12-4.5 24-4.5S51 28 56 31"/></svg>${esc(text)}</div>`;
+// 整块空态（首次使用 / 无权访问 / 加载失败）：标题 + 说明 + 入口
+const BLOCK = (title, text = "", foot = "") => `<div class="lt-empty team-block">
+  <div class="tb-title">${esc(title)}</div>
+  ${text ? `<div class="tb-text">${esc(text)}</div>` : ""}${foot}</div>`;
+// 面板容器：团队视图与未归属视图共用（只此一处，避免出第二个同名容器）
+const PANEL = '<div id="panel"></div>';
+const RETRY = (act) => `<button class="lt-btn sm" data-act="${act}">${t("common.retry")}</button>`;
+
+/* ---------- 网址：当前团队与页签 ---------- */
+
+// #<团队键>/<页签>：团队键 = team:<代码> 或 unassigned；页签可省略
+function readHash() {
+  const m = location.hash.slice(1).match(/^(team:[a-z0-9][a-z0-9_-]{0,31}|unassigned)\/?(members|projects)?$/);
+  return m ? { team: m[1] === UNASSIGNED_KEY ? UNASSIGNED : m[1], tab: m[2] ?? "" } : null;
+}
+
+// 替换历史条目而不是新增——后退仍回到上一页；没有选中项时清掉过期片段
+function writeHash() {
+  if (!state.team) {
+    history.replaceState(null, "", location.pathname + location.search);
+    return;
+  }
+  const key = isUnassigned() ? UNASSIGNED_KEY : state.team;
+  history.replaceState(null, "", `#${key}/${state.tab}`);
+}
 
 /* ---------- 数据 ---------- */
 
-async function reload() {
-  await guard(async () => {
-    const [teams, projects, users] = await Promise.all([
-      api("/api/teams"), api("/api/projects"), api("/api/users").catch(() => []), loadScopeNames(),
-    ]);
-    state.teams = [...teams].sort((a, b) => teamName(a.team).localeCompare(teamName(b.team), "zh"));
-    state.projects = projects;
-    state.users = users;
-    rememberTeams(teams);
-    rememberProjects(projects);
-    rememberUsers(users);
-    if (state.team !== UNASSIGNED && !teamRow(state.team)) {
-      state.team = state.teams[0]?.team ?? UNASSIGNED;
-    }
-    await loadMembers();
-    state.loading = false;
-    render();
-    loadCounts();
-  });
-  if (state.loading) state.loading = false;
+async function fetchLists() {
+  const [teams, projects, users] = await Promise.all([
+    api("/api/teams"), api("/api/projects"), api("/api/users").catch(() => []), loadScopeNames(),
+  ]);
+  // 按显示名排序（缺名回落代码）——用各自行的名称，新建或改名后立即归位
+  state.teams = [...teams].sort((a, b) =>
+    (a.name || codeOf(a.team)).localeCompare(b.name || codeOf(b.team), "zh"));
+  state.projects = projects;
+  state.users = users;
+  rememberTeams(teams);
+  rememberProjects(projects);
+  rememberUsers(users);
 }
 
-async function loadMembers() {
-  state.members = state.team && state.team !== UNASSIGNED
-    ? await api(`/api/teams/${enc(state.team)}/members`).catch(() => [])
-    : [];
+// 成员清单：请求序号把关——快速连点团队时先发后到的响应直接丢弃。keep =
+// 留下仍在团队的勾选（增删改后不清空选集）
+let membersSeq = 0;
+async function loadMembers({ keep = false } = {}) {
+  const team = state.team;
+  const seq = ++membersSeq;
+  const prev = new Set(state.selected);
   state.selected.clear();
+  state.members = [];
+  state.membersError = "";
+  state.membersReady = false;
+  if (!team || isUnassigned()) return true;
+  try {
+    const rows = await api(`/api/teams/${enc(team)}/members`);
+    if (seq !== membersSeq) return false;
+    state.members = rows;
+  } catch (e) {
+    if (seq !== membersSeq) return false;
+    state.membersError = e.message;
+  }
+  state.membersReady = true;
+  if (keep) for (const m of state.members) if (prev.has(m.user)) state.selected.add(m.user);
+  return true;
 }
 
-const currentProjects = () => (state.team === UNASSIGNED ? unassignedProjects() : projectsOf(state.team ?? ""));
+// 首屏与增删改后的数据重取。fromUrl = 以网址片段为准选中（首屏与重试）；
+// 否则沿用当前选中，被删掉的团队回落到首个
+async function reload({ fromUrl = false } = {}) {
+  try {
+    await fetchLists();
+  } catch (e) {
+    state.loading = false;
+    if (state.painted) banner(e.message);
+    else { state.loadError = e; renderAll(); }
+    return false;
+  }
+  state.loadError = null;
+  const h = fromUrl ? readHash() : null;
+  if (h && (h.team === UNASSIGNED || teamRow(h.team))) {
+    state.team = h.team;
+    if (TABS.includes(h.tab)) state.tab = h.tab;
+  }
+  if (!isUnassigned() && !curTeam()) state.team = state.teams[0]?.team ?? UNASSIGNED;
+  if (isUnassigned()) state.tab = "projects";
+  state.loading = false;
+  await loadMembers({ keep: !fromUrl });
+  return true;
+}
 
-// 记忆数：团队范围 + 该团队各项目范围各取一次（X-Total-Count）；失败记「—」，
-// 异步补齐不阻塞首屏
+// 增删改后：数据重取 + 分区重画。again = 弹框关闭时焦点所在控件的选择器，
+// 重画后同一控件还在就重新聚焦（键盘操作不中断）
+async function refresh(again = "") {
+  if (!(await reload())) return;
+  hideBanner();
+  renderAll();
+  if (again) app.body.querySelector(again)?.focus();
+  return loadCounts(); // 新建的项目还没有读数
+}
+
+function focusOf() {
+  const el = document.activeElement;
+  if (!el || el === document.body || !el.isConnected) return "";
+  if (el.id) return `#${el.id}`;
+  const row = el.closest("tr");
+  const attr = ["data-edit", "data-del", "data-editp", "data-detach", "data-delp"].find((a) => el.hasAttribute(a));
+  if (!row || !attr) return "";
+  const key = row.dataset.user !== undefined ? "data-user" : "data-project";
+  return `tr[${key}="${CSS.escape(row.dataset[key.slice(5)])}"] [${attr}]`;
+}
+
+// 记忆数：团队范围 + 各项目范围各取一次（X-Total-Count）；异步补齐只更新
+// 数字，不重画——正在进行的输入与焦点不受影响
 async function loadCounts() {
   const team = state.team;
   if (!team) return;
   const scopes = [
-    ...(team === UNASSIGNED ? [] : [team]),
+    ...(isUnassigned() ? [] : [team]),
     ...currentProjects().map((p) => `project:${p.project}`),
   ];
   const settled = await Promise.allSettled(
     scopes.map((s) => apiMeta(`/api/memories?scope=${enc(s)}&limit=1`)),
   );
   if (team !== state.team) return; // 期间已切团队：旧读数丢弃
-  const counts = {};
   settled.forEach((r, i) => {
     if (r.status === "fulfilled") {
       const n = parseInt(r.value.headers.get("x-total-count") ?? "", 10);
-      counts[scopes[i]] = Number.isNaN(n) ? null : n;
+      state.counts[scopes[i]] = Number.isNaN(n) ? null : n;
     }
   });
-  state.counts = counts;
-  render();
+  for (const td of app.body.querySelectorAll("[data-count]")) {
+    const n = state.counts[td.dataset.count];
+    td.textContent = n == null ? "—" : String(n);
+  }
 }
+const countText = (scope) => (state.counts[scope] == null ? "—" : String(state.counts[scope]));
 
 // 逐人请求的汇总：全部成功 / 部分失败 / 全部失败 → 一句话提示
 function report(results, done, partial) {
@@ -130,106 +225,176 @@ function report(results, done, partial) {
 
 /* ---------- 骨架 ---------- */
 
-function render() {
+// 整页：骨架 / 加载失败空态 / 左栏 + 右栏。首次出骨架时先铺两栏的壳
+function renderAll() {
   if (state.loading) {
-    $("page-body").innerHTML = `<div class="team-grid"><div>${spinCard()}</div><div>${spinCard()}</div></div>`;
+    app.body.innerHTML = `<div class="team-grid"><div>${spinCard()}</div><div>${spinCard()}</div></div>`;
+    state.painted = false;
     return;
   }
-  const unassigned = state.team === UNASSIGNED;
-  const cur = unassigned ? null : teamRow(state.team);
+  if (state.loadError) {
+    const forbidden = state.loadError.status === 403;
+    app.body.innerHTML = `<div class="lt-card"><div class="lt-card-body">${BLOCK(
+      forbidden ? t("team.load.forbidden") : t("team.load.failed"),
+      forbidden ? "" : t("api.opfail", { msg: esc(state.loadError.message) }),
+      forbidden ? "" : RETRY("retry"),
+    )}</div></div>`;
+    state.painted = false;
+    return;
+  }
+  if (!state.painted) {
+    app.body.innerHTML = `<div class="team-grid">
+  <div class="lt-card team-side" id="team-side" style="margin-bottom:0"></div>
+  <div id="team-right"></div></div>`;
+    state.painted = true;
+  }
+  renderList();
+  renderRight();
+  writeHash();
+}
+
+function renderList() {
   const loose = unassignedProjects();
-  $("page-body").innerHTML = `
-<div class="team-grid">
-  <div class="lt-card" style="margin-bottom:0">
+  $("team-side").innerHTML = `
     <div class="lt-card-head" style="font-size:14px">${t("team.head")}
       <span class="extra"><button class="lt-btn sm primary" id="btn-new-team">✚ ${t("team.btn.new")}</button></span>
     </div>
-    <div class="lt-card-body" style="padding:8px">
+    ${state.teams.length || loose.length ? `<div class="lt-card-body" style="padding:8px">
       <div class="lt-teamlist">${state.teams.map((x) => `
-        <button type="button" class="${x.team === state.team ? "active" : ""}" data-team="${esc(x.team)}">
+        <button type="button" class="${x.team === state.team ? "active" : ""}" data-team="${esc(x.team)}" title="${esc(x.name || codeOf(x.team))}">
           <span class="tname"><b>${esc(x.name || codeOf(x.team))}</b><small>${esc(x.team)}</small></span>
-          <span class="lt-tag default no-dot">${x.members ?? 0}</span>
+          <span class="lt-tag default no-dot" title="${t("team.info.summary", {
+            members: esc(x.members ?? 0), projects: esc(projectsOf(x.team).length),
+          })}">${x.members ?? 0}</span>
         </button>`).join("")}
-        <div class="lt-teamlist-sep"></div>
-        <button type="button" class="${unassigned ? "active" : ""}" data-team="${UNASSIGNED}" title="${t("team.unassigned.tip")}">
+        ${state.teams.length ? '<div class="lt-teamlist-sep"></div>' : ""}
+        ${state.teams.length || loose.length ? `<button type="button" class="${isUnassigned() ? "active" : ""}" data-team="${UNASSIGNED}" title="${t("team.unassigned.tip")}">
           <span class="tname"><b>${t("team.unassigned")}</b></span>
           <span class="lt-tag default no-dot">${loose.length}</span>
-        </button></div>
-    </div>
-  </div>
-  <div>${unassigned ? unassignedCard(loose) : cur ? infoCard(cur, currentProjects()) : ""}
-    ${unassigned || cur ? `<div id="panel">${spinCard()}</div>`
-      : `<div class="lt-card"><div class="lt-card-body">${EMPTY(t("team.empty.panel"))}</div></div>`}</div>
-</div>`;
-  $("btn-new-team").onclick = () => openTeamForm(null);
-  for (const b of document.querySelectorAll(".lt-teamlist [data-team]")) {
-    b.onclick = async () => {
-      if (b.dataset.team === state.team) return;
-      state.team = b.dataset.team;
-      state.tab = "members";
-      $("page-body").innerHTML = `<div class="team-grid"><div class="lt-card" style="margin-bottom:0"><div class="lt-card-body">${
-        spinCard()}</div></div><div>${spinCard()}</div></div>`;
-      await loadMembers();
-      render();
-      loadCounts();
-    };
-  }
-  if (!unassigned && !cur) return;
-  if (unassigned) {
-    renderProjects();
-    return;
-  }
-  $("btn-edit-team").onclick = () => openTeamForm(cur);
-  $("btn-delete-team").onclick = () => deleteTeam(cur);
-  for (const b of document.querySelectorAll(".lt-tabs [data-tab]")) {
-    b.onclick = () => {
-      state.tab = b.dataset.tab;
-      b.parentElement.querySelectorAll("[data-tab]").forEach((x) => x.classList.toggle("active", x === b));
-      if (state.tab === "members") renderMembers();
-      else renderProjects();
-    };
-  }
-  if (state.tab === "members") renderMembers();
-  else renderProjects();
+        </button>` : ""}</div>
+    </div>` : ""}`;
 }
 
-function infoCard(cur, projs) {
-  return `
+// 右栏：首次使用空态 / 未归属视图 / 团队信息卡 + 页签，面板交给 renderPanel
+function renderRight() {
+  const right = $("team-right");
+  if (!state.teams.length && !unassignedProjects().length) {
+    right.innerHTML = `<div class="lt-card"><div class="lt-card-body">${BLOCK(
+      t("team.first.title"), t("team.first.text"),
+      `<button class="lt-btn primary" data-act="new-team">✚ ${t("team.new.title")}</button>`,
+    )}</div></div>`;
+    return;
+  }
+  if (isUnassigned()) {
+    const loose = unassignedProjects();
+    right.innerHTML = `
+<div class="lt-card">
+  <div class="lt-card-body team-info">
+    <div class="team-main">
+      <div class="team-name"><span>${t("team.unassigned")}</span></div>
+      <div class="team-sub text-body-3">${t("team.unassigned.summary", { n: esc(loose.length) })}</div>
+      <div class="team-note text-body-3">${t("team.unassigned.tip")}</div>
+    </div>
+    ${state.teams.length ? "" : `<div class="team-acts team-acts-note">
+      <span class="lt-form-note">${t("team.empty.side")}</span>
+      <button class="lt-btn primary" data-act="new-team">✚ ${t("team.new.title")}</button></div>`}
+  </div>
+</div>
+${PANEL}`;
+    renderPanel();
+    return;
+  }
+  const cur = curTeam();
+  const projs = currentProjects();
+  right.innerHTML = `
 <div class="lt-card" id="team-info">
   <div class="lt-card-body team-info">
     <div class="team-main">
       <div class="team-name"><span>${esc(cur.name || codeOf(cur.team))}</span><code>${esc(cur.team)}</code>${visTag(cur.visibility)}</div>
       <div class="team-sub text-body-3">${t("team.info.summary", {
-        members: esc(cur.members ?? 0), projects: esc(projs.length),
-      })}</div>
-      <div class="team-note${cur.note ? "" : " text-body-3"}">${esc(cur.note || t("team.info.nonote"))}</div>
+    members: esc(cur.members ?? 0), projects: esc(projs.length),
+  })}</div>
+      <div class="team-note${cur.note ? "" : " text-body-3"}" data-note>${esc(cur.note || t("team.info.nonote"))}</div>
+      ${cur.note ? `<button type="button" class="lt-btn link sm team-note-toggle" data-act="toggle-note" hidden></button>` : ""}
     </div>
     <div class="team-acts">
-      <button class="lt-btn" id="btn-edit-team">✎ ${t("team.btn.edit.info")}</button>
-      <button class="lt-btn danger-ghost" id="btn-delete-team">${t("team.btn.delete.team")}</button>
+      <button class="lt-btn" id="btn-edit-team" data-act="edit-team">✎ ${t("team.btn.edit.info")}</button>
+      <button class="lt-btn danger-ghost" id="btn-delete-team" data-act="delete-team">${t("team.btn.delete.team")}</button>
     </div>
   </div>
 </div>
-<div class="lt-tabs">
-  <button data-tab="members" class="${state.tab === "members" ? "active" : ""}">${t("team.tab.members")}
-    <span class="lt-tag default no-dot">${cur.members ?? 0}</span></button>
-  <button data-tab="projects" class="${state.tab === "projects" ? "active" : ""}">${t("team.tab.projects")}
-    <span class="lt-tag default no-dot">${projs.length}</span></button>
+<div class="lt-tabs" role="tablist">${[["members", t("team.tab.members"), cur.members ?? 0],
+    ["projects", t("team.tab.projects"), projs.length]].map(([key, label, n]) =>
+    `<button type="button" role="tab" data-tab="${key}" aria-selected="${state.tab === key}" class="${state.tab === key ? "active" : ""}">${esc(label)}
+      <span class="lt-tag default no-dot">${esc(n)}</span></button>`).join("")}
 </div>
-<div id="panel">${spinCard()}</div>`;
+${PANEL}`;
+  syncNoteClamp();
+  renderPanel();
 }
 
-// 未归属项目：没有团队的孤立项目集中在这里（可再挂回团队或删除）
-function unassignedCard(loose) {
-  return `
-<div class="lt-card">
-  <div class="lt-card-head">${t("team.unassigned")}
-    <span class="extra"><span class="lt-tag default no-dot">${t("team.projects.count", { n: esc(loose.length) })}</span>
-      <button class="lt-btn sm primary" id="btn-new-project">✚ ${t("team.projects.add")}</button></span></div>
-  ${state.teams.length ? "" : `<div class="lt-card-body" style="padding-bottom:0"><div class="lt-form-note">${t("team.empty.side")}</div></div>`}
-  <div class="lt-card-body" style="padding:12px 20px 0"><p class="lt-hint" style="margin:0">${t("team.unassigned.tip")}</p></div>
-</div>`;
+// 团队备注超过三行先折叠：按内容高度判断要不要给「展开 / 收起」
+function syncNoteClamp() {
+  const note = app.body.querySelector("#team-info [data-note]");
+  const btn = app.body.querySelector('#team-info [data-act="toggle-note"]');
+  if (!note || !btn) return;
+  const lineHeight = parseFloat(getComputedStyle(note).lineHeight) || 20;
+  btn.hidden = note.scrollHeight <= lineHeight * 3 + 2;
+  btn.textContent = state.noteOpen ? t("team.note.collapse") : t("team.note.expand");
+  note.classList.toggle("clamped", !state.noteOpen);
 }
+
+// 面板：成员页签要等成员清单到位（期间先出骨架）；项目数据随清单已在内存
+function renderPanel() {
+  const panel = $("panel");
+  if (!panel) return;
+  if (state.tab === "members" && !state.membersReady) {
+    panel.innerHTML = spinCard();
+    return;
+  }
+  if (state.tab === "members") renderMembers(panel);
+  else renderProjects(panel);
+}
+
+function switchTeam(team) {
+  if (team === state.team || state.loading || state.loadError) return Promise.resolve();
+  state.team = team;
+  if (isUnassigned()) state.tab = "projects";
+  state.noteOpen = false;
+  hideBanner();
+  return (async () => {
+    state.membersReady = false;
+    renderList();
+    renderRight();
+    writeHash();
+    if (!(await loadMembers())) return;
+    if (state.tab === "members") renderPanel();
+    loadCounts();
+  })();
+}
+
+function switchTab(tab) {
+  if (!TABS.includes(tab) || tab === state.tab) return;
+  state.tab = tab;
+  for (const b of app.body.querySelectorAll(".lt-tabs [data-tab]")) {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", String(on));
+  }
+  renderPanel();
+  writeHash();
+}
+
+// 手改网址锚点（或带着锚点回到本页）同样切换
+window.addEventListener("hashchange", () => {
+  const h = readHash();
+  if (!h) return;
+  const apply = () => { if (TABS.includes(h.tab)) switchTab(h.tab); };
+  if (h.team !== state.team) {
+    if (h.team !== UNASSIGNED && !teamRow(h.team)) return;
+    switchTeam(h.team).then(apply);
+  } else apply();
+});
 
 /* ---------- 成员 ---------- */
 
@@ -241,79 +406,68 @@ function filteredMembers() {
     && (!f.role || m.role === f.role));
 }
 
-function renderMembers() {
-  const panel = $("panel");
-  if (!panel) return;
-  const rows = filteredMembers();
-  const allSel = rows.length > 0 && rows.every((m) => state.selected.has(m.user));
-  const n = state.selected.size;
+// 面板壳（卡头 + 工具栏）只在切团队 / 切页签时建一次；行随选集与筛选更新
+function renderMembers(panel) {
   panel.innerHTML = `
 <div class="lt-card fade-in">
   <div class="lt-card-head">${t("team.tab.members")}
     <span class="extra">
       <span class="lt-tag default no-dot">${t("team.members.count", { n: esc(state.members.length) })}</span>
       <button class="lt-btn sm primary" id="btn-add-members">✚ ${t("team.btn.add.members")}</button>
-      <button class="lt-btn sm danger-ghost" id="btn-remove-members"${n ? "" : " disabled"}>${t("team.btn.remove.members")}${n ? ` (${esc(n)})` : ""}</button>
+      <button class="lt-btn sm danger-ghost" id="btn-remove-members">${t("team.btn.remove.members")}</button>
     </span></div>
-  <form id="m-toolbar" class="lt-toolbar">
-    <div class="lt-field grow"><label>${t("team.mf.user")}</label>
-      <input class="lt-input" name="q" value="${esc(state.mFilter.q)}" placeholder="${t("team.ph.user")}"></div>
-    <div class="lt-field"><label>${t("team.mf.role")}</label>
-      <select class="lt-select" name="role"><option value="">${t("team.opt.all")}</option>${
-        ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${state.mFilter.role === v ? " selected" : ""}>${l}</option>`).join("")}</select></div>
-    <button class="lt-btn primary" type="submit">${t("team.search")}</button>
-    <button class="lt-btn" type="button" id="btn-m-reset">${t("team.reset")}</button>
+  <form id="m-toolbar" class="lt-toolbar compact" hidden>
+    <div class="lt-field grow"><input class="lt-input" name="q" value="${esc(state.mFilter.q)}" placeholder="${t("team.ph.user")}" aria-label="${t("team.mf.user")}" autocomplete="off"></div>
+    <div class="lt-field"><select class="lt-select" name="role" aria-label="${t("team.mf.role")}"><option value="">${t("team.opt.all")}</option>${
+      ROLE_OPTIONS.map(([v, l]) => `<option value="${v}"${state.mFilter.role === v ? " selected" : ""}>${l}</option>`).join("")}</select></div>
+    <button class="lt-btn" type="button" id="btn-m-reset" hidden>${t("team.filter.clear")}</button>
   </form>
-  <div class="lt-card-body p0">${rows.length
-    ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th style="width:36px"><input type="checkbox" id="sel-all" aria-label="${t("team.sel.all")}"${allSel ? " checked" : ""}></th>
+  <div class="lt-card-body p0" data-rows></div>
+</div>`;
+  paintMemberRows();
+}
+
+function paintMemberRows() {
+  const host = app.body.querySelector("#panel [data-rows]");
+  if (!host) return;
+  const rows = filteredMembers();
+  host.innerHTML = state.membersError
+    ? `<div class="lt-empty">${esc(t("team.members.loadfail"))} ${RETRY("retry-members")}</div>`
+    : rows.length
+      ? `<div class="lt-tablewrap"><table class="lt-table team-members">
+      <thead><tr><th style="width:36px"><input type="checkbox" id="sel-all" aria-label="${t("team.sel.all")}"></th>
         <th>${t("team.mh.user")}</th><th>${t("team.mh.role")}</th><th>${t("team.mh.joined")}</th>
         <th class="right">${t("team.mh.op")}</th></tr></thead>
       <tbody>${rows.map((m) => `
-        <tr data-user="${esc(m.user)}">
+        <tr data-user="${esc(m.user)}"${state.selected.has(m.user) ? ' class="selected"' : ""}>
           <td><input type="checkbox" data-sel="${esc(m.user)}" aria-label="${t("team.sel.one")}"${state.selected.has(m.user) ? " checked" : ""}></td>
-          <td><span class="cell-main">${esc(userLabel(m.user))}</span>${userLabel(m.user) !== m.user
+          <td class="team-cell"><span class="cell-main">${esc(userLabel(m.user))}</span>${userLabel(m.user) !== m.user
             ? `<span class="cell-sub">${esc(m.user)}</span>` : ""}</td>
           <td>${roleTag(m.role)}</td>
-          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(m.created_at))}</td>
+          <td class="text-body-3" style="white-space:nowrap">${relAt(m.created_at)}</td>
           <td class="right" style="white-space:nowrap">
             <button class="lt-btn link" data-edit="${esc(m.user)}">${t("team.btn.edit")}</button>
             <button class="lt-btn link danger" data-del="${esc(m.user)}">${t("team.btn.remove")}</button></td>
         </tr>`).join("")}
       </tbody></table></div>`
-    : EMPTY(state.mFilter.q || state.mFilter.role ? t("team.members.empty.filtered") : t("team.members.empty"))}
-  </div>
-</div>`;
-  // 面板每次重建：先摘旧监听再挂，避免叠加
-  if (panel.__ltOnChange) panel.removeEventListener("change", panel.__ltOnChange);
-  panel.__ltOnChange = (ev) => {
-    const cb = ev.target.closest('input[type="checkbox"]');
-    if (!cb) return;
-    if (cb.id === "sel-all") filteredMembers().forEach((m) => (cb.checked ? state.selected.add(m.user) : state.selected.delete(m.user)));
-    else if (cb.checked) state.selected.add(cb.dataset.sel);
-    else state.selected.delete(cb.dataset.sel);
-    renderMembers();
-  };
-  panel.addEventListener("change", panel.__ltOnChange);
+      : EMPTY(filterActive(state.mFilter) ? t("team.members.empty.filtered") : t("team.members.empty"));
+  syncMemberHead();
+}
 
-  $("btn-add-members").onclick = openAddMembers;
-  $("btn-remove-members").onclick = () => removeMembers([...state.selected]);
-  $("btn-m-reset").onclick = () => { state.mFilter = { q: "", role: "" }; renderMembers(); };
-  $("m-toolbar").onsubmit = (ev) => {
-    ev.preventDefault();
-    const f = new FormData(ev.target);
-    state.mFilter = { q: String(f.get("q") ?? ""), role: f.get("role") ?? "" };
-    renderMembers();
-  };
-  for (const b of panel.querySelectorAll("[data-edit]")) {
-    b.onclick = () => {
-      const m = state.members.find((x) => x.user === b.dataset.edit);
-      if (m) openMemberForm(m);
-    };
-  }
-  for (const b of panel.querySelectorAll("[data-del]")) {
-    b.onclick = () => removeMembers([b.dataset.del]);
-  }
+// 卡头按钮、工具栏显隐与全选框随选集 / 筛选同步——工具栏本身不重建
+function syncMemberHead() {
+  const remove = $("btn-remove-members");
+  if (!remove) return;
+  const n = state.selected.size;
+  remove.disabled = n === 0;
+  remove.textContent = n ? `${t("team.btn.remove.members")} (${n})` : t("team.btn.remove.members");
+  $("m-toolbar").hidden = state.members.length === 0 && !filterActive(state.mFilter);
+  $("btn-m-reset").hidden = !filterActive(state.mFilter);
+  const all = $("sel-all");
+  if (!all) return;
+  const rows = filteredMembers();
+  all.checked = rows.length > 0 && rows.every((m) => state.selected.has(m.user));
+  all.indeterminate = n > 0 && !all.checked;
 }
 
 const memberApi = (team, method, user, role) =>
@@ -336,7 +490,7 @@ function openAddMembers() {
             options: state.users.filter((u) => !existing.has(u.username)).map((u) => [u.username, userLabel(u.username)]),
             placeholder: t("team.members.pick.ph") }
         : { name: "users", label: t("team.members.pick"), type: "textarea", required: true,
-            placeholder: "alice, bob", hint: t("team.members.pick.hint") },
+            placeholder: t("team.members.type.ph"), hint: t("team.members.pick.hint") },
       { name: "role", label: t("team.members.f.role"), type: "select", value: "reader", options: ROLE_OPTIONS },
     ],
     onSubmit: async (v, h) => {
@@ -345,7 +499,7 @@ function openAddMembers() {
       if (!list.length) { message(t("team.members.add.none"), false); h.close(); return; }
       const results = await Promise.allSettled(list.map((u) => memberApi(team, "PUT", u, v.role)));
       h.close();
-      await reload();
+      await refresh(focusOf());
       report(results,
         (ok) => t("team.members.add.done", { n: ok }),
         ({ ok, fail, first }) => t("team.members.add.partial", { ok, fail, first }));
@@ -364,7 +518,7 @@ function openMemberForm(m) {
       await memberApi(state.team, "PUT", m.user, v.role);
       message(t("team.member.done", { user: esc(userLabel(m.user)) }));
       h.close();
-      await reload();
+      await refresh(focusOf());
     },
   });
 }
@@ -381,7 +535,7 @@ async function removeMembers(users) {
     danger: true, okText: t("team.btn.remove"),
   }))) return;
   const results = await Promise.allSettled(users.map((u) => memberApi(team, "DELETE", u)));
-  await reload();
+  await refresh();
   report(results,
     (ok) => t("team.members.del.done", { n: ok }),
     ({ ok, fail, first }) => t("team.members.del.partial", { ok, fail, first }));
@@ -389,73 +543,67 @@ async function removeMembers(users) {
 
 /* ---------- 项目 ---------- */
 
-function renderProjects() {
-  const panel = $("panel");
-  if (!panel) return;
-  const unassigned = state.team === UNASSIGNED;
-  const all = currentProjects();
-  const q = state.pFilter.q.trim().toLowerCase();
-  const rows = all.filter((p) =>
-    !q || p.project.toLowerCase().includes(q) || projectName(p.project).toLowerCase().includes(q));
+function renderProjects(panel) {
   panel.innerHTML = `
 <div class="lt-card fade-in">
   <div class="lt-card-head">${t("team.tab.projects")}
-    <span class="extra"><span class="lt-tag default no-dot">${t("team.projects.count", { n: esc(all.length) })}</span>
+    <span class="extra"><span class="lt-tag default no-dot">${t("team.projects.count", { n: esc(currentProjects().length) })}</span>
       <button class="lt-btn sm primary" id="btn-new-project">✚ ${t("team.projects.add")}</button></span></div>
-  <form id="p-toolbar" class="lt-toolbar">
-    <div class="lt-field grow"><label>${t("team.pf.project")}</label>
-      <input class="lt-input" name="q" value="${esc(state.pFilter.q)}" placeholder="${t("team.ph.project")}"></div>
-    <button class="lt-btn primary" type="submit">${t("team.search")}</button>
-    <button class="lt-btn" type="button" id="btn-p-reset">${t("team.reset")}</button>
+  <form id="p-toolbar" class="lt-toolbar compact" hidden>
+    <div class="lt-field grow"><input class="lt-input" name="q" value="${esc(state.pFilter.q)}" placeholder="${t("team.ph.project")}" aria-label="${t("team.pf.project")}" autocomplete="off"></div>
+    <button class="lt-btn" type="button" id="btn-p-reset" hidden>${t("team.filter.clear")}</button>
   </form>
-  <div class="lt-card-body p0">${rows.length
-    ? `<div class="lt-tablewrap"><table class="lt-table">
-      <thead><tr><th>${t("team.pth.project")}</th><th>${t("team.pth.note")}</th><th>${t("team.pth.vis")}</th>
+  <div class="lt-card-body p0" data-rows></div>
+</div>`;
+  paintProjectRows();
+}
+
+function paintProjectRows() {
+  const host = app.body.querySelector("#panel [data-rows]");
+  if (!host) return;
+  const q = state.pFilter.q.trim().toLowerCase();
+  const all = currentProjects();
+  const rows = all.filter((p) =>
+    !q || p.project.toLowerCase().includes(q) || projectName(p.project).toLowerCase().includes(q));
+  host.innerHTML = rows.length
+    ? `<div class="lt-tablewrap"><table class="lt-table team-projects">
+      <colgroup><col><col class="c-vis"><col class="c-count"><col class="c-time"><col class="c-ops"></colgroup>
+      <thead><tr><th>${t("team.pth.project")}</th><th>${t("team.pth.vis")}</th>
         <th class="right">${t("team.pth.memories")}</th><th>${t("team.pth.modified")}</th>
         <th class="right">${t("team.pth.op")}</th></tr></thead>
-      <tbody>${rows.map((p) => {
-        const count = state.counts[`project:${p.project}`];
-        return `
+      <tbody>${rows.map((p) => `
         <tr data-project="${esc(p.project)}">
-          <td><span class="cell-main">${esc(projectName(p.project))}</span><span class="cell-sub">${esc(`project:${p.project}`)}</span></td>
-          <td style="max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap" title="${esc(p.note ?? "")}">${esc(p.note) || "—"}</td>
+          <td class="team-cell"><span class="cell-main">${esc(projectName(p.project))}</span><span class="cell-sub">${esc(`project:${p.project}`)}</span>${p.note
+            ? `<span class="cell-note" title="${esc(p.note)}">${esc(p.note)}</span>` : ""}</td>
           <td>${visTag(p.visibility)}</td>
-          <td class="right">${count == null ? "—" : esc(count)}</td>
-          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(p.modified_at))}</td>
+          <td class="right" data-count="project:${esc(p.project)}">${countText(`project:${p.project}`)}</td>
+          <td class="text-body-3" style="white-space:nowrap">${relAt(p.modified_at)}</td>
           <td class="right" style="white-space:nowrap">
             <button class="lt-btn link" data-editp="${esc(p.project)}">${t("team.btn.edit")}</button>
-            ${unassigned ? "" : `<button class="lt-btn link" data-detach="${esc(p.project)}">${t("team.btn.detach")}</button>`}
+            ${isUnassigned() ? "" : `<button class="lt-btn link" data-detach="${esc(p.project)}">${t("team.btn.detach")}</button>`}
             <button class="lt-btn link danger" data-delp="${esc(p.project)}">${t("team.btn.delete")}</button></td>
-        </tr>`;
-      }).join("")}
+        </tr>`).join("")}
       </tbody></table></div>`
-    : EMPTY(q ? t("team.projects.empty.filtered") : t("team.projects.empty"))}
-  </div>
-</div>`;
-  $("btn-new-project").onclick = () => openProjectForm(null);
-  $("btn-p-reset").onclick = () => { state.pFilter.q = ""; renderProjects(); };
-  $("p-toolbar").onsubmit = (ev) => {
-    ev.preventDefault();
-    state.pFilter.q = String(new FormData(ev.target).get("q") ?? "");
-    renderProjects();
-  };
-  for (const b of panel.querySelectorAll("[data-editp]")) {
-    b.onclick = () => {
-      const p = state.projects.find((x) => x.project === b.dataset.editp);
-      if (p) openProjectForm(p);
-    };
-  }
-  for (const b of panel.querySelectorAll("[data-detach]")) {
-    b.onclick = () => detachProject(b.dataset.detach, b);
-  }
-  for (const b of panel.querySelectorAll("[data-delp]")) {
-    b.onclick = () => deleteProject(b.dataset.delp, b);
+    : EMPTY(q ? t("team.projects.empty.filtered")
+      : isUnassigned() ? t("team.unassigned.empty") : t("team.projects.empty"));
+  $("p-toolbar").hidden = all.length === 0 && !q;
+  $("btn-p-reset").hidden = !q;
+  syncScrollHint();
+}
+
+// 表格横向可滚时给钉住的操作列加一道投影——提示底下还有列没露出来
+function syncScrollHint() {
+  for (const wrap of app.body.querySelectorAll("#panel .lt-tablewrap")) {
+    wrap.classList.toggle("is-scrollable", wrap.scrollWidth > wrap.clientWidth + 1);
   }
 }
+window.addEventListener("resize", syncScrollHint);
 
 function openProjectForm(p) {
   const taken = (code) => (state.projects.some((x) => x.project === code.trim())
     ? fieldTaken(t("team.project.f.code")) : "");
+  // 项目的可见性不得高于所属团队
+  const ceiling = (team) => t("team.project.ceiling", { team: esc(teamName(team)) });
   modalForm({
     title: p ? t("team.project.edit.title", { name: esc(projectName(p.project)) }) : t("team.project.new.title"),
     fields: [
@@ -465,9 +613,10 @@ function openProjectForm(p) {
       { name: "name", label: t("team.project.f.name"), required: true, value: p?.name ?? "", placeholder: t("team.ph.pname") },
       { name: "team", label: t("team.project.f.teams"), type: "select",
         options: [["", t("team.project.no.team")], ...state.teams.map((x) => [x.team, teamName(x.team)])],
-        value: p ? (p.teams ?? [])[0] ?? "" : state.team === UNASSIGNED ? "" : state.team ?? "" },
+        value: p ? (p.teams ?? [])[0] ?? "" : isUnassigned() ? "" : state.team ?? "" },
       { name: "visibility", label: t("team.project.f.visibility"), type: "select",
-        value: p?.visibility ?? "internal", options: VIS_OPTIONS, hint: t("team.project.hint.vis") },
+        value: p?.visibility ?? "internal", options: VIS_OPTIONS, hint: t("team.project.hint.vis"),
+        validate: (v, values) => (v === "internal" && isPrivateTeam(values.team) ? ceiling(values.team) : "") },
       { name: "note", label: t("team.project.f.note"), type: "textarea", rows: 3,
         value: p?.note ?? "", placeholder: t("team.ph.pnote") },
     ],
@@ -476,13 +625,28 @@ function openProjectForm(p) {
       const body = {
         name: v.name.trim(), teams: v.team ? [v.team] : [], visibility: v.visibility, note: v.note.trim(),
       };
-      if (p) await api(`/api/projects/${enc(p.project)}`, { method: "PUT", body: JSON.stringify(body) });
-      else await api("/api/projects", { method: "POST", body: JSON.stringify({ code: v.code.trim(), ...body }) });
+      try {
+        if (p) await api(`/api/projects/${enc(p.project)}`, { method: "PUT", body: JSON.stringify(body) });
+        else await api("/api/projects", { method: "POST", body: JSON.stringify({ code: v.code.trim(), ...body }) });
+      } catch (e) {
+        // 页面不知道的天花板违例（服务端 409 列明细）：同样落到可见性字段下
+        if (Array.isArray(e.body?.violations)) { h.setFieldError("visibility", ceiling(v.team)); return; }
+        throw e;
+      }
       message(t("team.project.done", { name: esc(v.name.trim()) }));
       h.close();
-      await reload();
+      await refresh(focusOf());
     },
   });
+  // 选了私有团队：可见性自动落到私有（仍可硬选内部，提交时字段下说明）
+  const form = $("modal-form");
+  const follow = () => {
+    if (isPrivateTeam(form.elements.team.value) && form.elements.visibility.value === "internal") {
+      form.elements.visibility.value = "private";
+    }
+  };
+  follow();
+  form.elements.team.addEventListener("change", follow);
 }
 
 // 移出本团队：归属一对一，移出即成为未归属项目（记忆留在原范围）
@@ -496,12 +660,15 @@ async function detachProject(slug, btn) {
   await guard(async () => {
     await api(`/api/projects/${enc(slug)}`, { method: "PUT", body: JSON.stringify({ teams: [] }) });
     message(t("team.detach.done"));
-    await reload();
+    await refresh();
   });
   restore();
 }
 
 async function deleteProject(slug, btn) {
+  const scope = `project:${slug}`;
+  // 页面已知范围下有记忆：直接拒绝，不必先确认再吃报错
+  if (state.counts[scope] > 0) return banner(t("team.project.del.refused", { n: state.counts[scope] }));
   if (!(await confirmAction({
     title: t("team.project.del.title"),
     body: t("team.project.del.body", { project: esc(projectName(slug)) }),
@@ -517,7 +684,7 @@ async function deleteProject(slug, btn) {
       throw e;
     }
     message(t("team.project.del.done"));
-    await reload();
+    await refresh();
   });
   restore();
 }
@@ -527,6 +694,10 @@ async function deleteProject(slug, btn) {
 function openTeamForm(row) {
   const taken = (code) => (state.teams.some((x) => codeOf(x.team) === code.trim())
     ? fieldTaken(t("team.f.code")) : "");
+  // 团队的可见性是旗下项目可见性的上限：仍有内部项目就不能改私有
+  const ceiling = (slugs) => t("team.edit.ceiling", {
+    projects: slugs.map((s) => esc(projectName(s))).join(listSep()),
+  });
   modalForm({
     title: row ? t("team.edit.title") : t("team.new.title"),
     fields: [
@@ -535,15 +706,29 @@ function openTeamForm(row) {
         validate: row ? undefined : (v) => codeCheck(v, taken) },
       { name: "name", label: t("team.f.name"), required: true, value: row?.name ?? "", placeholder: t("team.ph.name") },
       { name: "visibility", label: t("team.f.visibility"), type: "select",
-        value: row?.visibility ?? "internal", options: VIS_OPTIONS, hint: t("team.hint.vis") },
+        value: row?.visibility ?? "internal", options: VIS_OPTIONS, hint: t("team.hint.vis"),
+        validate: row ? (v) => {
+          if (v !== "private") return "";
+          const open = projectsOf(row.team).filter((p) => p.visibility !== "private").map((p) => p.project);
+          return open.length ? ceiling(open) : "";
+        } : undefined },
       { name: "note", label: t("team.f.note"), type: "textarea", rows: 3,
         value: row?.note ?? "", placeholder: t("team.ph.note") },
     ],
     onSubmit: async (v, h) => {
       if (row) {
-        await api(`/api/teams/${enc(row.team)}`, {
-          method: "PUT", body: JSON.stringify({ name: v.name.trim(), visibility: v.visibility, note: v.note.trim() }),
-        });
+        try {
+          await api(`/api/teams/${enc(row.team)}`, {
+            method: "PUT", body: JSON.stringify({ name: v.name.trim(), visibility: v.visibility, note: v.note.trim() }),
+          });
+        } catch (e) {
+          // 页面不知道的内部项目（别处刚建）：先把清单读回来才叫得出名字
+          if (!Array.isArray(e.body?.violations)) throw e;
+          await fetchLists().catch(() => {});
+          h.setFieldError("visibility", ceiling(e.body.violations.map((x) => x.project)));
+          renderAll();
+          return;
+        }
         message(t("team.edit.done"));
       } else {
         const r = await api("/api/teams", {
@@ -554,7 +739,7 @@ function openTeamForm(row) {
         message(t("team.new.done", { name: esc(v.name.trim()) }));
       }
       h.close();
-      await reload();
+      await refresh(focusOf());
     },
   });
 }
@@ -569,17 +754,118 @@ async function deleteTeam(row) {
     try {
       await api(`/api/teams/${enc(row.team)}`, { method: "DELETE" });
     } catch (e) {
-      // 仍被项目引用：服务端 409 带项目清单——点名项目
+      // 仍被项目引用：服务端 409 带项目清单——点名项目名称
       if (Array.isArray(e.body?.projects)) {
-        throw new Error(t("team.del.refused", { projects: esc(e.body.projects.join(", ")) }));
+        throw new Error(t("team.del.refused", { projects: e.body.projects.map((s) => esc(projectName(s))).join(listSep()) }));
       }
       throw e;
     }
     message(t("team.del.done"));
     state.team = null;
-    await reload();
+    await refresh();
   });
 }
 
-render(); // 先出骨架，数据到位后整体重绘
-reload();
+/* ---------- 事件（委托在页面上，重画后不用重新绑定） ---------- */
+
+async function run(b) {
+  if (b.id === "btn-new-team" || b.dataset.act === "new-team") return openTeamForm(null);
+  if (b.dataset.act === "edit-team") return openTeamForm(curTeam());
+  if (b.dataset.act === "delete-team") return deleteTeam(curTeam());
+  if (b.id === "btn-add-members") return openAddMembers();
+  if (b.id === "btn-remove-members") return removeMembers([...state.selected]);
+  if (b.id === "btn-m-reset" || b.id === "btn-p-reset") {
+    const member = b.id === "btn-m-reset";
+    if (member) state.mFilter = { q: "", role: "" };
+    else state.pFilter.q = "";
+    const form = $(member ? "m-toolbar" : "p-toolbar");
+    form.elements.q.value = "";
+    if (member) form.elements.role.value = "";
+    (member ? paintMemberRows : paintProjectRows)();
+    form.elements.q.focus();
+    return;
+  }
+  if (b.dataset.edit !== undefined) {
+    const m = memberRow(b.dataset.edit);
+    if (m) return openMemberForm(m);
+  }
+  if (b.dataset.del !== undefined) return removeMembers([b.dataset.del]);
+  if (b.id === "btn-new-project") return openProjectForm(null);
+  if (b.dataset.editp !== undefined) {
+    const p = projectRow(b.dataset.editp);
+    if (p) return openProjectForm(p);
+  }
+  if (b.dataset.detach !== undefined) return detachProject(b.dataset.detach, b);
+  if (b.dataset.delp !== undefined) return deleteProject(b.dataset.delp, b);
+  if (b.dataset.act === "retry") {
+    state.loading = true;
+    state.loadError = null;
+    renderAll();
+    if (await reload({ fromUrl: true })) renderAll();
+    return loadCounts();
+  }
+  if (b.dataset.act === "retry-members") {
+    if (await loadMembers({ keep: true })) renderPanel();
+    return;
+  }
+  if (b.dataset.act === "toggle-note") {
+    state.noteOpen = !state.noteOpen;
+    return syncNoteClamp();
+  }
+}
+
+app.body.addEventListener("click", async (ev) => {
+  const teamBtn = ev.target.closest(".lt-teamlist [data-team]");
+  if (teamBtn) return switchTeam(teamBtn.dataset.team);
+  const tabBtn = ev.target.closest(".lt-tabs [data-tab]");
+  if (tabBtn) return switchTab(tabBtn.dataset.tab);
+  const b = ev.target.closest("[data-act], [data-edit], [data-del], [data-editp], [data-detach], [data-delp], #btn-add-members, #btn-remove-members, #btn-new-team, #btn-new-project, #btn-m-reset, #btn-p-reset");
+  if (!b || b.disabled) return;
+  try {
+    await run(b);
+  } catch (e) {
+    banner(e.message);
+  }
+});
+
+app.body.addEventListener("change", (ev) => {
+  const el = ev.target;
+  const cb = el.closest?.('#panel input[type="checkbox"]');
+  if (cb) {
+    if (cb.id === "sel-all") filteredMembers().forEach((m) => (cb.checked ? state.selected.add(m.user) : state.selected.delete(m.user)));
+    else if (cb.dataset.sel) cb.checked ? state.selected.add(cb.dataset.sel) : state.selected.delete(cb.dataset.sel);
+    else return;
+    for (const tr of app.body.querySelectorAll("#panel tr[data-user]")) {
+      tr.classList.toggle("selected", state.selected.has(tr.dataset.user));
+    }
+    syncMemberHead();
+    return;
+  }
+  if (el.matches?.("#m-toolbar [name=role]")) {
+    state.mFilter.role = el.value;
+    paintMemberRows();
+  }
+});
+
+// 筛选输入即筛：数据都在内存里，不必再点搜索；只换行，输入框不重建
+app.body.addEventListener("input", (ev) => {
+  if (ev.target.matches?.("#m-toolbar [name=q]")) {
+    state.mFilter.q = ev.target.value;
+    paintMemberRows();
+  } else if (ev.target.matches?.("#p-toolbar [name=q]")) {
+    state.pFilter.q = ev.target.value;
+    paintProjectRows();
+  }
+});
+
+// 搜索框里回车：筛选已生效，只拦掉表单提交
+app.body.addEventListener("submit", (ev) => {
+  if (ev.target.matches?.("#m-toolbar, #p-toolbar")) ev.preventDefault();
+});
+
+async function start() {
+  if (await reload({ fromUrl: true })) renderAll();
+  return loadCounts();
+}
+renderAll(); // 先出骨架，数据到位后分区重画
+start();
