@@ -1,6 +1,7 @@
 // 管理控制台套件：标准弹框 / 范围标签 / 记忆写入面 / 团队与项目 / 订阅 /
 // 审计 / 导出 / 系统设置——对真实 serve 的浏览器级行为断言。
 // 每条 check 都是一句行为断言——改页面前先读懂它锁的是什么。
+const http = require("node:http");
 const path = require("node:path");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -897,7 +898,7 @@ module.exports = async (ctx) => {
     await page.context().close();
   }
 
-  // ---- H. 系统设置：模型接入在界面配置（存库、加密、脱敏、重启生效） ----
+  // ---- H. 系统设置：模型接入在界面配置（页签 / 存库、加密、脱敏、即时生效） ----
   {
     const page = await openApp("console-settings", "/app/settings", "#settings [data-slot]");
     const puts = [], tests = [];
@@ -906,8 +907,20 @@ module.exports = async (ctx) => {
       if (r.method() === "PUT" && u === "/api/system/settings/llm") puts.push(JSON.parse(r.postData() ?? "null"));
       if (r.method() === "POST" && u === "/api/system/settings/llm/test") tests.push(JSON.parse(r.postData() ?? "null"));
     });
+    /** 当前看得见的槽位卡片——页签切换只换显示，一次只有一张。 */
+    const visibleSlots = (p) =>
+      p.evaluate(() =>
+        [...document.querySelectorAll("#settings [data-slot]")]
+          .filter((c) => c.getBoundingClientRect().height > 0)
+          .map((c) => c.dataset.slot));
     const shape = await page.evaluate(() => ({
       menu: [...document.querySelectorAll(".lt-sider nav a")].map((a) => [a.getAttribute("href"), a.textContent.trim()]).filter(([h]) => h === "/app/settings"),
+      tabs: [...document.querySelectorAll("#settings [data-tab]")].map((b) => [
+        b.dataset.tab,
+        b.classList.contains("active"),
+        b.querySelector(".lt-tag")?.textContent.trim() ?? "",
+      ]),
+      hash: location.hash,
       slots: [...document.querySelectorAll("#settings [data-slot]")].map((c) => [
         c.dataset.slot,
         c.querySelector(".lt-card-head span")?.textContent.trim(),
@@ -915,17 +928,49 @@ module.exports = async (ctx) => {
         [...c.querySelectorAll("button")].map((b) => b.textContent.trim()),
         c.querySelector("[data-note]")?.textContent.trim() ?? "",
       ]),
-      latin: [...document.querySelectorAll("#settings label, #settings .lt-card-head span, #settings select option, #settings .lt-tag")]
+      // 接口形态的两个选项带专有名词（TEI / Cohere），单列出来单独核
+      format: (() => {
+        const sel = document.querySelector('#settings [data-slot="reranker"] select[name="format"]');
+        return sel ? [sel.value, [...sel.options].map((o) => o.textContent.trim())] : null;
+      })(),
+      modelHidden: document.querySelector('#settings [data-slot="reranker"] [data-field="reranker.model"]')?.hidden ?? null,
+      latin: [...document.querySelectorAll("#settings label, #settings .lt-card-head span, #settings select option, #settings .lt-tag, #settings [data-tab]")]
+        .filter((x) => !x.closest('[data-field="reranker.format"]'))
         .map((x) => x.textContent.trim()).filter((x) => /[A-Za-z]/.test(x)),
       banner: !!document.querySelector("#settings [data-restart]"),
     }));
     check(
-      "系统设置：管理菜单有「系统设置」，页面五个槽位各带名称、字段与操作",
+      "系统设置：五个页签各带来源标签，缺省落在主模型、网址记着页签",
+      shape.tabs.map((t) => t[0]).join() === "chat,chat_small,embedding,reranker,vision"
+        && shape.tabs.every((t) => t[2] === "未配置")
+        && shape.tabs.filter((t) => t[1]).map((t) => t[0]).join() === "chat"
+        && shape.hash === "#chat",
+      JSON.stringify([shape.tabs, shape.hash]),
+    );
+    check(
+      "系统设置：一次只显示当前页签的那张卡片",
+      (await visibleSlots(page)).join() === "chat" && shape.slots.length === 5,
+      JSON.stringify([await visibleSlots(page), shape.slots.length]),
+    );
+    check(
+      "系统设置：管理菜单有「系统设置」，每个槽位带名称、字段与操作",
       shape.menu.length === 1 && shape.menu[0][1] === "系统设置"
         && shape.slots.map((s) => s[0]).join() === "chat,chat_small,embedding,reranker,vision"
-        && shape.slots.every((s) => s[2].slice(0, 2).join("|") === "服务地址|模型名" && s[2].includes("访问密钥"))
+        && shape.slots.filter((s) => s[0] !== "reranker").every((s) => s[2].slice(0, 2).join("|") === "服务地址|模型名")
+        && shape.slots.every((s) => s[2][0] === "服务地址" && s[2].includes("访问密钥"))
         && shape.slots.every((s) => s[3].includes("测试连接") && s[3].includes("保存")),
       JSON.stringify(shape),
+    );
+    // 形态选项里的英文只许是登记过的专有名词（与字典例外表同口径）
+    const FORMAT_NAMES = ["TEI", "Hugging", "Face", "Cohere", "Jina", "Xinference", "omlx"];
+    const formatLatin = (shape.format?.[1] ?? []).join(" ").match(/[A-Za-z]+/g) ?? [];
+    check(
+      "系统设置：重排槽有接口形态下拉（TEI 缺省 / Cohere 两项），TEI 形态下不出模型名",
+      shape.format?.[0] === "tei" && shape.format[1].length === 2
+        && /^TEI/.test(shape.format[1][0]) && /^Cohere/.test(shape.format[1][1])
+        && formatLatin.every((w) => FORMAT_NAMES.includes(w))
+        && shape.modelHidden === true,
+      JSON.stringify(shape.format) + ` modelHidden=${shape.modelHidden} latin=${formatLatin.join(",")}`,
     );
     check(
       "系统设置：槽位名称、字段、选项、按钮纯中文（不中英混排）；未保存改动时无重启提示",
@@ -936,8 +981,20 @@ module.exports = async (ctx) => {
     const embedNote = await page.$eval('#settings [data-slot="embedding"]', (c) => c.textContent);
     check("系统设置：向量模型一栏注明本库锁定的向量维度", String(dims).length > 0 && embedNote.includes(`${dims}`), `${dims}`);
 
-    // 行内校验：地址留空提交 → 字段下报错，不发请求
+    // 切页签：显示对应卡片、网址同步；没保存的输入切走再切回还在
     const chat = '#settings [data-slot="chat"]';
+    await page.fill(`${chat} [name="model"]`, "draft-keep");
+    await page.click('#settings [data-tab="vision"]');
+    const switched = { hash: await page.evaluate(() => location.hash), visible: await visibleSlots(page) };
+    await page.click('#settings [data-tab="chat"]');
+    const draftKept = await page.$eval(`${chat} [name="model"]`, (el) => el.value);
+    check(
+      "系统设置：切页签 → 显示对应卡片、网址同步；没保存的输入切走再切回还在",
+      switched.hash === "#vision" && switched.visible.join() === "vision" && draftKept === "draft-keep",
+      JSON.stringify([switched, draftKept]),
+    );
+
+    // 行内校验：地址留空提交 → 字段下报错，不发请求
     await page.fill(`${chat} [name="base_url"]`, "");
     await page.fill(`${chat} [name="model"]`, "probe-model");
     await page.click(`${chat} button[type="submit"]`);
@@ -1008,6 +1065,135 @@ module.exports = async (ctx) => {
       puts.at(-1)?.chat === null && cleared.saved.chat === null,
       JSON.stringify([puts.at(-1), cleared.saved.chat]),
     );
+
+    // 重排槽：假端点两种形状——Cohere 形态收 documents、TEI 形态收 texts，
+    // 形状不符回 422（真服务就是这样拒的）
+    const rerankCalls = [];
+    const rerankFake = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        let body = null;
+        try { body = raw ? JSON.parse(raw) : {}; } catch { /* 非 JSON 体 */ }
+        rerankCalls.push({ url: req.url, body, auth: req.headers.authorization ?? null });
+        const reply = (code, payload) => {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+        if (req.url === "/v1/rerank" && Array.isArray(body?.documents)) {
+          reply(200, { results: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.1 }] });
+        } else if (req.url === "/rerank" && Array.isArray(body?.texts)) {
+          reply(200, [{ index: 0, score: 0.9 }, { index: 1, score: 0.1 }]);
+        } else {
+          reply(422, { detail: "shape mismatch" });
+        }
+      });
+    });
+    await new Promise((r) => rerankFake.listen(0, "127.0.0.1", r));
+    const rerankBase = `http://127.0.0.1:${rerankFake.address().port}`;
+    const waitResult = (sel) =>
+      page.waitForFunction((s) => /连接/.test(document.querySelector(`${s} [data-result]`)?.textContent ?? ""), sel, { timeout: 30000 });
+    const readResult = (sel) =>
+      page.$eval(`${sel} [data-result]`, (el) => ({ text: el.textContent.trim(), ok: el.classList.contains("ok") }));
+
+    // Cohere 形态：切形态出模型名；测试连接按该形态发请求并打通
+    await page.click('#settings [data-tab="reranker"]');
+    const rr = '#settings [data-slot="reranker"]';
+    await page.selectOption(`${rr} select[name="format"]`, "cohere");
+    const modelShown = await page.$eval(`${rr} [data-field="reranker.model"]`, (el) => !el.hidden);
+    await page.fill(`${rr} [name="base_url"]`, `${rerankBase}/v1`);
+    await page.fill(`${rr} [name="model"]`, "bge-reranker-v2-m3");
+    await page.fill(`${rr} [name="api_key"]`, "sk-rerank-1234567890");
+    await page.click(`${rr} [data-op="test"]`);
+    await waitResult(rr);
+    const rrTest = await readResult(rr);
+    const rrReq = rerankCalls.at(-1) ?? {};
+    check(
+      "系统设置：重排选 Cohere 形态 → 出模型名；测试连接按该形态发请求（带模型名与密钥）并打通",
+      modelShown && rrTest.ok && /连接成功/.test(rrTest.text)
+        && rrReq.url === "/v1/rerank" && Array.isArray(rrReq.body?.documents)
+        && rrReq.body?.model === "bge-reranker-v2-m3" && rrReq.auth === "Bearer sk-rerank-1234567890",
+      JSON.stringify([modelShown, rrTest, rrReq.url, rrReq.body, rrReq.auth]),
+    );
+
+    // 保存：形态随表单入库；页签标签随之变；带页签的网址刷新后表单回填已存形态
+    await page.click(`${rr} button[type="submit"]`);
+    await page.waitForFunction(() => document.querySelector('#settings [data-tab="reranker"] .lt-tag')?.textContent.includes("系统设置"), null, { timeout: 10000 });
+    const rrSaved = (await api("/api/system/settings/llm")).json.saved.reranker;
+    const rrPut = puts.at(-1)?.reranker ?? {};
+    check(
+      "系统设置：重排保存 → 形态入库、页签标签变「来自系统设置」",
+      rrPut.format === "cohere" && rrPut.model === "bge-reranker-v2-m3"
+        && rrSaved?.format === "cohere" && rrSaved?.model === "bge-reranker-v2-m3"
+        && rrSaved?.api_key_hint === "…7890",
+      JSON.stringify([rrPut, rrSaved]),
+    );
+    await page.reload();
+    await page.waitForSelector(`${rr} select[name="format"]`);
+    const afterReload = await page.evaluate((sel) => ({
+      hash: location.hash,
+      format: document.querySelector(`${sel} select[name="format"]`)?.value,
+      model: document.querySelector(`${sel} [name="model"]`)?.value,
+      keyHint: document.querySelector(`${sel} [data-keyhint]`)?.textContent.trim() ?? "",
+    }), rr);
+    check(
+      "系统设置：带页签的网址刷新后仍落在重排页签，已存形态 / 模型名 / 密钥提示回填",
+      afterReload.hash === "#reranker" && (await visibleSlots(page)).join() === "reranker"
+        && afterReload.format === "cohere" && afterReload.model === "bge-reranker-v2-m3"
+        && /尾号 …7890/.test(afterReload.keyHint) && /留空则保持不变/.test(afterReload.keyHint),
+      JSON.stringify(afterReload),
+    );
+
+    // 直达链接按网址落页签；页内只改锚点同样切换
+    await page.goto(`${base}/app/settings#vision`);
+    // 首页签的卡片此时是隐藏的（当前页签是视觉）——只等元素挂上
+    await page.waitForSelector("#settings [data-slot]", { state: "attached" });
+    const deep = { hash: await page.evaluate(() => location.hash), visible: await visibleSlots(page) };
+    await page.evaluate(() => { location.hash = "#reranker"; });
+    const deep2 = { hash: await page.evaluate(() => location.hash), visible: await visibleSlots(page) };
+    check(
+      "系统设置：直达链接按网址落页签；页内只改锚点同样切换",
+      deep.hash === "#vision" && deep.visible.join() === "vision"
+        && deep2.hash === "#reranker" && deep2.visible.join() === "reranker",
+      JSON.stringify([deep, deep2]),
+    );
+
+    // TEI 形态：没有模型名概念——字段收起、请求不带模型名，照样能测通
+    await page.selectOption(`${rr} select[name="format"]`, "tei");
+    const teiHidden = await page.$eval(`${rr} [data-field="reranker.model"]`, (el) => el.hidden);
+    await page.fill(`${rr} [name="base_url"]`, rerankBase);
+    await page.click(`${rr} [data-op="test"]`);
+    await waitResult(rr);
+    const teiTest = await readResult(rr);
+    const teiProbe = tests.at(-1) ?? {};
+    const teiReq = rerankCalls.at(-1) ?? {};
+    check(
+      "系统设置：重排切回 TEI 形态 → 模型名收起；表单与请求都不带模型名，测试连接照样打通",
+      teiHidden && !("model" in teiProbe.config) && teiProbe.config?.format === "tei"
+        && teiTest.ok && teiReq.url === "/rerank" && Array.isArray(teiReq.body?.texts)
+        && !("model" in (teiReq.body ?? {})),
+      JSON.stringify([teiHidden, teiProbe, teiTest, teiReq.url, teiReq.body]),
+    );
+    const teiPut = page.waitForResponse((r) => r.request().method() === "PUT" && new URL(r.url()).pathname === "/api/system/settings/llm");
+    await page.click(`${rr} button[type="submit"]`);
+    await teiPut;
+    await sleep(300); // 等卡片按保存结果重画
+    const teiSaved = (await api("/api/system/settings/llm")).json.saved.reranker;
+    check(
+      "系统设置：TEI 形态保存 → 不要求模型名，形态入库",
+      !("model" in (puts.at(-1)?.reranker ?? {})) && puts.at(-1)?.reranker?.format === "tei"
+        && teiSaved?.format === "tei",
+      JSON.stringify([puts.at(-1)?.reranker, teiSaved]),
+    );
+
+    // 清除重排覆盖：页签标签回「未配置」
+    await page.click(`${rr} [data-op="clear"]`);
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm .lt-modal-foot button.primary");
+    await page.waitForFunction(() => document.querySelector('#settings [data-tab="reranker"] .lt-tag')?.textContent.includes("未配置"), null, { timeout: 10000 });
+    const rrCleared = (await api("/api/system/settings/llm")).json.saved.reranker;
+    check("系统设置：清除重排覆盖（确认框）→ 页签标签回「未配置」", puts.at(-1)?.reranker === null && rrCleared === null, JSON.stringify([puts.at(-1), rrCleared]));
+    await new Promise((r) => rerankFake.close(r));
     await page.screenshot({ path: path.join(shots, "console-settings.png"), fullPage: true });
     await page.context().close();
   }

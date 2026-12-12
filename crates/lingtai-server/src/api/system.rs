@@ -136,6 +136,56 @@ impl SystemConfigView {
     }
 }
 
+/// 模型能力位（chat / chat_small / embedding / reranker / vision）与密钥位
+/// （chat / embedding / reranker / vision）：运行态在场取运行态——设置面
+/// 保存即生效，启动快照会过期；未装配热刷新面的形态回落启动快照。
+fn llm_live_flags(
+    live: Option<&crate::config::LlmCfg>,
+    v: &SystemConfigView,
+) -> ([bool; 5], [bool; 4]) {
+    let Some(l) = live else {
+        return (
+            [
+                v.llm_chat,
+                v.llm_chat_small,
+                v.llm_embedding,
+                v.llm_reranker,
+                v.llm_vision,
+            ],
+            [
+                v.secrets.llm_chat_api_key,
+                v.secrets.llm_embedding_api_key,
+                v.secrets.llm_reranker_api_key,
+                v.secrets.llm_vision_api_key,
+            ],
+        );
+    };
+    (
+        [
+            l.chat.is_some(),
+            l.chat_small.is_some(),
+            l.embedding.is_some(),
+            l.reranker.is_some(),
+            l.vision.is_some(),
+        ],
+        [
+            l.chat.as_ref().and_then(|c| c.api_key.as_deref()).is_some(),
+            l.embedding
+                .as_ref()
+                .and_then(|c| c.api_key.as_deref())
+                .is_some(),
+            l.reranker
+                .as_ref()
+                .and_then(|c| c.api_key.as_deref())
+                .is_some(),
+            l.vision
+                .as_ref()
+                .and_then(|c| c.api_key.as_deref())
+                .is_some(),
+        ],
+    )
+}
+
 /// `GET /api/system/config`：超管门的配置白名单包络（六组：capability /
 /// auth / runtime / governance / backup / ingest——包络形态 M118 一次
 /// 定死，前端按实渲染）。无鉴权模式 = 信任态放行。
@@ -148,24 +198,25 @@ pub(super) async fn system_config_get(
     }
     let v = &st.system_config;
     let s = &v.secrets;
+    let (cap, key) = llm_live_flags(crate::llm_settings::effective_llm().as_ref(), v);
     (
         StatusCode::OK,
         Json(json!({
             "capability": {
-                "llm_chat": v.llm_chat,
-                "llm_chat_small": v.llm_chat_small,
-                "llm_embedding": v.llm_embedding,
-                "llm_reranker": v.llm_reranker,
-                "llm_vision": v.llm_vision,
+                "llm_chat": cap[0],
+                "llm_chat_small": cap[1],
+                "llm_embedding": cap[2],
+                "llm_reranker": cap[3],
+                "llm_vision": cap[4],
                 "metrics_enabled": v.metrics_enabled,
             },
             "auth": {
                 "mode": v.auth_mode,
                 "secrets": {
-                    "llm_chat_api_key": s.llm_chat_api_key,
-                    "llm_embedding_api_key": s.llm_embedding_api_key,
-                    "llm_reranker_api_key": s.llm_reranker_api_key,
-                    "llm_vision_api_key": s.llm_vision_api_key,
+                    "llm_chat_api_key": key[0],
+                    "llm_embedding_api_key": key[1],
+                    "llm_reranker_api_key": key[2],
+                    "llm_vision_api_key": key[3],
                     "ldap_service_password": s.ldap_service_password,
                     "postgres_dsn": s.postgres_dsn,
                     "neo4j_password": s.neo4j_password,

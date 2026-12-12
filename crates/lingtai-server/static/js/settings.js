@@ -1,11 +1,15 @@
 // 系统设置 · 模型接入（超管）：五个槽位（主模型 / 轻量模型 / 向量 / 重排 /
-// 视觉）各一张卡片——服务地址、模型名、访问密钥 + 测试连接 + 保存 /
-// 清除本项设置。配置文件的 [llm.*] 是基线，这里保存的整项覆盖，清除即回
-// 基线；保存写库内加密文档并热刷新运行中的客户端槽位——即时生效；
-// 多副本部署下其它进程最迟约 30 秒从库里重取。
+// 视觉）按页签切换——页签标题带来源标签，本身就是「哪些已配置」的总览；
+// 当前页签记进网址（#槽位），可直达、刷新不丢。每个页签一张卡片：服务
+// 地址、模型名、访问密钥 + 测试连接 + 保存 / 清除本项设置。配置文件的
+// [llm.*] 是基线，这里保存的整项覆盖，清除即回基线；保存写库内加密文档
+// 并热刷新运行中的客户端槽位——即时生效；多副本部署下其它进程最迟约
+// 30 秒从库里重取。
 // 数据面：GET/PUT/DELETE /api/system/settings/llm、POST …/test（探测不落库，
 // 恒 200，结果内联）。密钥只在保存请求里明文出现一次，读接口只回「是否
-// 已设置」与尾 4 位；留空 = 沿用，「清除」= 显式清空。
+// 已设置」与尾 4 位；留空 = 沿用（已存的，或配置文件里的），「清除」=
+// 显式清空。
+// 重排槽有接口形态（TEI / Cohere）：TEI 没有模型名概念，该形态下不收模型名。
 import { $, api, esc, init, message, confirmAction, busy } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -28,8 +32,17 @@ const SLOT_NOTE = {
   reranker: () => t("set.note.reranker"),
   vision: () => t("set.note.vision"),
 };
+// 重排接口形态的选项名（静态引用同上）
+const FORMAT_NAME = {
+  tei: () => t("set.opt.format.tei"),
+  cohere: () => t("set.opt.format.cohere"),
+};
 
-const state = { view: null, clearing: new Set(), loading: true };
+const tabFromHash = () => {
+  const h = location.hash.slice(1);
+  return SLOTS.includes(h) ? h : "chat";
+};
+const state = { view: null, clearing: new Set(), loading: true, tab: tabFromHash() };
 
 const app = init({
   active: "/app/settings", area: t("nav.group.admin"), crumb: t("nav.settings"),
@@ -39,11 +52,18 @@ const { banner } = app;
 
 const slotCfg = (slot) => state.view?.saved?.[slot] ?? state.view?.running?.[slot] ?? {};
 const hasOverride = (slot) => state.view?.saved?.[slot] != null;
+// 来源标签：库内覆盖 → 配置文件 → 未配置（页签与卡头同源）
+const sourceOf = (slot) =>
+  hasOverride(slot) ? t("set.source.saved")
+  : state.view?.running?.[slot] != null ? t("set.source.file") : t("set.source.none");
+async function refreshView() {
+  state.view = await api("/api/system/settings/llm");
+}
 async function reload() {
   state.loading = true;
   render();
   try {
-    state.view = await api("/api/system/settings/llm");
+    await refreshView();
   } catch (e) {
     banner(e.message);
   }
@@ -72,14 +92,19 @@ function showSaveError(slot, e) {
 function readForm(card) {
   const slot = card.dataset.slot;
   const f = new FormData(card.querySelector("form"));
-  const cfg = { base_url: String(f.get("base_url") ?? "").trim(), model: String(f.get("model") ?? "").trim() };
+  const cfg = { base_url: String(f.get("base_url") ?? "").trim() };
   if (!/^https?:\/\/\S+$/i.test(cfg.base_url)) {
     fieldError(`${slot}.base_url`, t("set.err.url"));
     return null;
   }
-  if (!cfg.model) {
-    fieldError(`${slot}.model`, t("set.err.model"));
-    return null;
+  if (slot === "reranker") cfg.format = f.get("format") === "cohere" ? "cohere" : "tei";
+  // 重排的 TEI 形态没有模型名概念：不收也不发
+  if (slot !== "reranker" || cfg.format === "cohere") {
+    cfg.model = String(f.get("model") ?? "").trim();
+    if (!cfg.model) {
+      fieldError(`${slot}.model`, t("set.err.model"));
+      return null;
+    }
   }
   const key = String(f.get("api_key") ?? "").trim();
   if (state.clearing.has(slot)) cfg.api_key = "";
@@ -91,23 +116,40 @@ function readForm(card) {
   return cfg;
 }
 
-// 密钥提示：清除态 / 已保存（尾号 + 清除入口）/ 未保存
+// 密钥提示：清除态 / 已存（尾号 + 清除入口；配置文件里的密钥另起一句）/
+// 未保存
 function keyHintHtml(slot) {
   const cfg = slotCfg(slot);
   const link = (op, label) => ` <button type="button" class="lt-btn link sm" data-op="${op}">${esc(label)}</button>`;
   if (state.clearing.has(slot)) return esc(t("set.key.clearing")) + link("unclearkey", t("set.op.unclearkey"));
-  if (cfg.api_key_set) return esc(t("set.key.set", { hint: cfg.api_key_hint ?? "" })) + link("clearkey", t("set.op.clearkey"));
+  if (cfg.api_key_set) {
+    const text = hasOverride(slot)
+      ? t("set.key.set", { hint: cfg.api_key_hint ?? "" })
+      : t("set.key.baseline", { hint: cfg.api_key_hint ?? "" });
+    return esc(text) + link("clearkey", t("set.op.clearkey"));
+  }
   return esc(t("set.key.none"));
 }
 
 function cardHtml(slot) {
   const cfg = slotCfg(slot);
-  const source = hasOverride(slot) ? t("set.source.saved")
-    : state.view?.running?.[slot] != null ? t("set.source.file") : t("set.source.none");
+  const source = sourceOf(slot);
   const readonly = !state.view?.secrets_ready;
   const dis = readonly ? " disabled" : "";
   const clearable = hasOverride(slot) && !readonly;
   const keyHint = keyHintHtml(slot);
+  const err = '<div class="lt-field-error" style="display:none" aria-live="polite"></div>';
+  // 重排：接口形态下拉；TEI 形态下模型名收起（没有这个概念）
+  const cohere = slot === "reranker" && cfg.format === "cohere";
+  const format = slot === "reranker"
+    ? `<div class="lt-field" data-field="reranker.format"><label>${t("set.f.format")}</label>
+        <select class="lt-select" name="format"${dis}>
+          <option value="tei"${cohere ? "" : " selected"}>${FORMAT_NAME.tei()}</option>
+          <option value="cohere"${cohere ? " selected" : ""}>${FORMAT_NAME.cohere()}</option>
+        </select><div class="lt-field-hint">${t("set.hint.format")}</div></div>`
+    : "";
+  const model = `<div class="lt-field" data-field="${slot}.model"${slot === "reranker" && !cohere ? " hidden" : ""}><label>${t("set.f.model")}</label>
+        <input class="lt-input" name="model" value="${esc(cfg.model ?? "")}" placeholder="${t("set.ph.model")}" autocomplete="off"${dis}>${err}</div>`;
   const thinking = IS_CHAT(slot)
     ? `<div class="lt-field"><label>${t("set.f.thinking")}</label>
         <select class="lt-select" name="enable_thinking"${dis}>
@@ -121,7 +163,6 @@ function cardHtml(slot) {
         <input class="lt-input" name="query_prefix" value="${esc(cfg.query_prefix ?? "")}" autocomplete="off"${dis}>
         <div class="lt-field-hint">${t("set.hint.query_prefix")}</div></div>`
     : "";
-  const err = '<div class="lt-field-error" style="display:none" aria-live="polite"></div>';
   return `
 <div class="lt-card set-card" data-slot="${slot}">
   <div class="lt-card-head"><span>${esc(SLOT_NAME[slot]())}</span>
@@ -133,8 +174,7 @@ function cardHtml(slot) {
     <form class="set-form" novalidate>
       <div class="lt-field" data-field="${slot}.base_url"><label>${t("set.f.base_url")}</label>
         <input class="lt-input" name="base_url" value="${esc(cfg.base_url ?? "")}" placeholder="${t("set.ph.base_url")}" autocomplete="off"${dis}>${err}</div>
-      <div class="lt-field" data-field="${slot}.model"><label>${t("set.f.model")}</label>
-        <input class="lt-input" name="model" value="${esc(cfg.model ?? "")}" placeholder="${t("set.ph.model")}" autocomplete="off"${dis}>${err}</div>
+      ${format}${model}
       <div class="lt-field" data-field="${slot}.api_key"><label>${t("set.f.api_key")}</label>
         <input class="lt-input" type="password" name="api_key" value="" autocomplete="new-password"${dis}>
         <div class="lt-field-hint" data-keyhint>${keyHint}</div></div>
@@ -161,6 +201,34 @@ function bannersHtml() {
 </div>`;
 }
 
+// 页签条：标题 + 来源标签（哪些已配置、来自哪里一眼看完）
+function tabsHtml() {
+  const on = (slot) => slot === state.tab;
+  return `<div class="lt-tabs set-tabs" role="tablist">${SLOTS.map((slot) =>
+    `<button type="button" role="tab" data-tab="${slot}" aria-selected="${on(slot)}" class="${on(slot) ? "active" : ""}">${esc(SLOT_NAME[slot]())}<span class="lt-tag default no-dot">${esc(sourceOf(slot))}</span></button>`,
+  ).join("")}</div>`;
+}
+
+// 显示态与页签高亮同步（切页签、保存后重画页签条都走这里）
+function syncTabs() {
+  for (const b of document.querySelectorAll("#settings [data-tab]")) {
+    const on = b.dataset.tab === state.tab;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", String(on));
+  }
+  for (const p of document.querySelectorAll("#settings [data-panel]")) {
+    p.hidden = p.dataset.panel !== state.tab;
+  }
+}
+
+// 切页签只换显示（不重画）：别的页签里没保存的输入原样保留；网址记下
+// 当前页签（替换而不新增历史条目——后退仍回到上一页）
+function switchTab(slot) {
+  state.tab = slot;
+  history.replaceState(null, "", `#${slot}`);
+  syncTabs();
+}
+
 // 出错后一旦输入即清该字段的错
 function wireClearErrors(scope) {
   for (const inp of document.querySelectorAll(`${scope} input, ${scope} select`)) {
@@ -175,17 +243,21 @@ function render() {
       </div><span class="lt-spin"></span></div>`;
     return;
   }
+  // 五张卡片都在页面里，只显示当前页签的那张
   $("page-body").innerHTML = `<div id="settings">
   ${bannersHtml()}
-  <div class="set-grid">${SLOTS.map(cardHtml).join("")}</div>
+  ${tabsHtml()}
+  ${SLOTS.map((slot) => `<div class="set-panel" data-panel="${slot}"${slot === state.tab ? "" : " hidden"}>${cardHtml(slot)}</div>`).join("")}
 </div>`;
   wireClearErrors("#settings");
 }
 
-// 只重画一张卡片与提示条：其它卡片里未保存的输入不受影响
+// 只重画一张卡片、页签条与提示条：其它卡片里未保存的输入不受影响
 function renderCard(slot) {
   q(`#settings [data-slot="${slot}"]`).outerHTML = cardHtml(slot);
+  q("#settings .lt-tabs").outerHTML = tabsHtml();
   q("#settings .lt-notes").outerHTML = bannersHtml();
+  syncTabs();
   wireClearErrors(`#settings [data-slot="${slot}"]`);
 }
 
@@ -195,9 +267,9 @@ async function saveSlot(card) {
   if (!cfg) return;
   const restore = busy(card.querySelector('button[type="submit"]'));
   try {
-    const r = await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: cfg }) });
-    state.view.saved = r.saved;
+    await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: cfg }) });
     state.clearing.delete(slot);
+    await refreshView(); // 运行态已随热刷新变了：读回再重画
     renderCard(slot);
     message(t("set.done.saved"));
   } catch (e) {
@@ -235,9 +307,9 @@ async function clearSlot(card) {
   if (!ok) return;
   const restore = busy(card.querySelector('[data-op="clear"]'));
   try {
-    const r = await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: null }) });
-    state.view.saved = r.saved;
+    await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: null }) });
     state.clearing.delete(slot);
+    await refreshView();
     renderCard(slot);
     message(t("set.done.cleared"));
   } catch (e) {
@@ -247,6 +319,11 @@ async function clearSlot(card) {
 }
 
 $("page-body").addEventListener("click", async (ev) => {
+  const tab = ev.target.closest("#settings [data-tab]");
+  if (tab) {
+    switchTab(tab.dataset.tab);
+    return;
+  }
   const b = ev.target.closest("[data-op]");
   if (!b) return;
   const card = b.closest("[data-slot]");
@@ -264,6 +341,15 @@ $("page-body").addEventListener("click", async (ev) => {
   }
 });
 
+// 重排切接口形态：只换模型名的显示，卡片里其它输入不动
+$("page-body").addEventListener("change", (ev) => {
+  if (!ev.target.matches('#settings select[name="format"]')) return;
+  const card = ev.target.closest("[data-slot]");
+  const model = card.querySelector('[data-field="reranker.model"]');
+  model.hidden = ev.target.value !== "cohere";
+  fieldError("reranker.model", "");
+});
+
 $("page-body").addEventListener("submit", async (ev) => {
   const form = ev.target.closest("form.set-form");
   if (!form) return;
@@ -271,4 +357,8 @@ $("page-body").addEventListener("submit", async (ev) => {
   await saveSlot(form.closest("[data-slot]"));
 });
 
+// 手改网址锚点（或从别处带着锚点回到本页）同样切页签
+window.addEventListener("hashchange", () => switchTab(tabFromHash()));
+// 进页面即把当前页签记进网址：地址栏复制出去就能直达
+history.replaceState(null, "", `#${state.tab}`);
 reload();
