@@ -656,14 +656,24 @@ pub trait StoreBackend: Send + Sync {
     /// **占位段行**：transcripts 行缺席时补最小占位行（machine/session_id
     /// NULL、content 空、owner 走列缺省）——PG 侧 FK
     ///（`REFERENCES transcripts(id)`）强制行在场，SQLite 同构补齐保双
-    /// 后端等价。生产写入路径（索引联动）恒先落真实段行，占位分支只在
-    /// 直连 DAO 面出现；占位行随 [`Self::transcript_delete_vec`] 清理，
-    /// 生命周期封闭在 upsert/delete 对内。
+    /// 后端等价。生产写入路径一律走 [`Self::transcript_upsert_vec_live`]
+    /// （不建占位行），本口只剩直连 DAO 面在用；占位行随
+    /// [`Self::transcript_delete_vec`] 清理，生命周期封闭在 upsert/delete 对内。
     async fn transcript_upsert_vec(
         &self,
         transcript_id: &str,
         embedding: &[f32],
     ) -> anyhow::Result<()>;
+
+    /// 段向量写入的生产形态（采集联动 / 缺行回填 / 强制重嵌）：只对在场
+    /// 且未清理的段行写向量，**不建占位行**——段行缺席或已清理时返回
+    /// `Ok(false)` 且不落任何行。嵌入调用期间段行可能已被重采删除
+    /// （DELETE+INSERT 换 id），按旧 id 写会凭空造出占位行。
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool>;
 
     /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位
     /// 形态的段行（machine/session_id NULL——真实段行不动，purge/untrusted
@@ -725,12 +735,15 @@ pub trait StoreBackend: Send + Sync {
         limit: usize,
     ) -> anyhow::Result<Vec<String>>;
 
-    /// 无向量行的会话段**完整行**（按 id 升序、至多 `limit` 条）——段向量
-    /// 回填的扫描入口。只含可入索引的活行：`untrusted` 段、PDF 分块键段
-    /// （守卫与 [`Self::transcript_bm25_native`] 同义）与墓碑段不在结果里
-    /// ——回填写的是向量，写进去等于进向量召回。
+    /// 无向量行的会话段**完整行**（`after_id` 之后按 id 升序、至多 `limit`
+    /// 条；`None` 从头）——段向量回填的扫描入口，调用方按页取、顺着
+    /// 游标推进（完整行含正文，不整批进内存）。只含可入索引的活行：
+    /// `untrusted` 段、PDF 分块键段（键里带 `-p` 加三位数字、其后是结尾
+    /// 或 `-`——守卫与 [`Self::transcript_bm25_native`] 同义）与墓碑段不在
+    /// 结果里——回填写的是向量，写进去等于进向量召回。
     async fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>>;
 

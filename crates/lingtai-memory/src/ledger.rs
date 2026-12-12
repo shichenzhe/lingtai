@@ -211,9 +211,10 @@ impl<'a> LedgerService<'a> {
             return Ok(());
         }
         if let Some(vec) = self.hooks.embed_transcript(t).await? {
+            // 活行条件写：嵌入调用期间段行被并发重采删除时不建占位行
             self.store
                 .transcripts()
-                .transcript_upsert_vec(&t.id, &vec)
+                .transcript_upsert_vec_live(&t.id, &vec)
                 .await?;
         }
         if !self.store.vectors().bm25_native()

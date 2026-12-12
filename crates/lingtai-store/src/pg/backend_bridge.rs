@@ -596,9 +596,10 @@ impl StoreBackend for PgStore {
 
     async fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        self.transcripts_without_vector(limit).await
+        self.transcripts_without_vector(after_id, limit).await
     }
 
     async fn knn(
@@ -629,6 +630,15 @@ impl StoreBackend for PgStore {
         embedding: &[f32],
     ) -> anyhow::Result<()> {
         self.transcript_upsert_vec(transcript_id, embedding).await
+    }
+
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        self.transcript_upsert_vec_live(transcript_id, embedding)
+            .await
     }
 
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {

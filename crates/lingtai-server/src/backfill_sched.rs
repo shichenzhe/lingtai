@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use crate::AppState;
 
-/// 单轮回填批上限：逐条嵌入防长轮（`backfill_embeddings` 内部按此分批；
-/// 32 = admin REST 端点同款建议值）。
+/// 回填的批宽 / 页宽：`backfill_embeddings` 内部记忆按此分批、会话段按此
+/// 分页（每页至多这么多行完整行进内存——单轮不设上限，缺行全补）；
+/// 32 = admin REST 端点同款建议值。
 const BACKFILL_BATCH: usize = 32;
 
 /// 启动嵌入回填循环（run() 挂点）。`backfill_secs = 0` → 不 spawn

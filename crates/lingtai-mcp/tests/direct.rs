@@ -1588,6 +1588,19 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         )
         .await
     }
+
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::transcript_upsert_vec_live(
+            self.inner.as_ref(),
+            transcript_id,
+            embedding,
+        )
+        .await
+    }
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
     }
@@ -1621,10 +1634,15 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     }
     async fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
-        lingtai_store::backend::StoreBackend::transcripts_without_vector(self.inner.as_ref(), limit)
-            .await
+        lingtai_store::backend::StoreBackend::transcripts_without_vector(
+            self.inner.as_ref(),
+            after_id,
+            limit,
+        )
+        .await
     }
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await

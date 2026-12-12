@@ -31,18 +31,22 @@ impl SearchEngine {
     /// 会话段入向量：[`Self::embed_transcript_text`] → 段向量行（同段 id
     /// 整行覆盖）；embedder 缺席空转。**只写向量不写段文档**——文档在采集
     /// 时已入索引，而 `TranscriptIndexer::add` 是纯追加，再写一遍出重复文档。
-    pub async fn embed_transcript_vec(&self, t: &TranscriptRecord) -> Result<()> {
+    /// 只对在场的活段行写：嵌入期间段行被重采删除（换 id）或被清理时
+    /// 不落任何行，返回 `false`（按旧 id 写会凭空造出占位行）。
+    pub async fn embed_transcript_vec(&self, t: &TranscriptRecord) -> Result<bool> {
         if let Some(vec) = self.embed_transcript_text(t).await? {
-            self.store
+            return self
+                .store
                 .transcripts()
-                .transcript_upsert_vec(&t.id, &vec)
-                .await?;
+                .transcript_upsert_vec_live(&t.id, &vec)
+                .await;
         }
-        Ok(())
+        Ok(false)
     }
 
-    /// 补齐缺失向量：一次扫描全部无向量行（id 升序），按 `batch` 条一批
-    /// （缺省建议 32）逐条 [`Self::embed_memory`]。幂等（已有向量行不动）；
+    /// 补齐缺失向量：记忆一次扫描全部无向量 id（id 升序），按 `batch` 条
+    /// 一批（缺省建议 32）逐条 [`Self::embed_memory`]；会话段按 `batch`
+    /// 行一页顺着游标取全（见下）。幂等（已有向量行不动）；
     /// 单条失败计数后继续——失败行保持缺失，下次调用重扫重试
     /// （一次性扫描 + 游标推进，失败行不会占住批窗口卡死循环）。
     /// embedder 为 `None` 时 0/0 空转（能力关闭不报错）。
@@ -72,17 +76,23 @@ impl SearchEngine {
                 }
             }
         }
-        // 会话段同口径：只补可入索引且无向量的活段（守卫在扫描查询内单点
-        // ——与 BM25 段通道同一语义），只写向量不写段文档
-        let missing = self
-            .store
-            .transcripts()
-            .transcripts_without_vector(i64::MAX as usize)
-            .await?;
-        for chunk in missing.chunks(batch) {
-            for t in chunk {
+        // 会话段同口径：只补可入索引且无向量的活行（守卫在扫描查询内单点
+        // ——与 BM25 段通道同一语义），只写向量不写段文档。按页取：每页
+        // 至多 `batch` 行**完整行**（正文在内——不整批进内存），顺着 id
+        // 游标推进；失败的行保持缺失，靠游标越过而不是靠「退出缺行集」
+        let mut after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .transcripts()
+                .transcripts_without_vector(after.as_deref(), batch)
+                .await?;
+            let full = page.len() == batch;
+            for t in &page {
                 match self.embed_transcript_vec(t).await {
-                    Ok(()) => report.segments_embedded += 1,
+                    Ok(true) => report.segments_embedded += 1,
+                    // 段行在嵌入期间被重采或清理：不写也不计
+                    Ok(false) => {}
                     Err(e) => {
                         report.segment_errors += 1;
                         tracing::warn!(transcript_id = %t.id, error = %e,
@@ -90,6 +100,10 @@ impl SearchEngine {
                     }
                 }
             }
+            if !full {
+                break; // 不满页 = 已到尾
+            }
+            after = Some(page[page.len() - 1].id.clone());
         }
         Ok(report)
     }
@@ -143,7 +157,9 @@ impl SearchEngine {
             .await?;
         for t in rows.iter().filter(|t| TranscriptIndexer::indexable(t)) {
             match self.embed_transcript_vec(t).await {
-                Ok(()) => report.segments_embedded += 1,
+                Ok(true) => report.segments_embedded += 1,
+                // 段行在嵌入期间被重采或清理：不写也不计
+                Ok(false) => {}
                 Err(e) => {
                     report.segment_errors += 1;
                     tracing::warn!(transcript_id = %t.id, error = %e,

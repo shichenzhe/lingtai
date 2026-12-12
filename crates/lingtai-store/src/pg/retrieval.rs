@@ -110,6 +110,7 @@ impl PgStore {
     /// 同一正则）、墓碑段不在结果里。
     pub(crate) async fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let rows = sqlx::query(
@@ -117,12 +118,14 @@ impl PgStore {
              t.purged_at, t.untrusted
              FROM transcripts t
              LEFT JOIN transcript_vectors tv ON tv.transcript_id = t.id
-             WHERE tv.transcript_id IS NULL
+             WHERE ($1::text IS NULL OR t.id > $1)
+               AND tv.transcript_id IS NULL
                AND NOT t.untrusted
                AND t.purged_at IS NULL
                AND t.session_id !~ '-p[0-9]{3}(-|$)'
-             ORDER BY t.id ASC LIMIT $1",
+             ORDER BY t.id ASC LIMIT $2",
         )
+        .bind(after_id)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
@@ -374,6 +377,38 @@ impl PgStore {
         .await
         .context("upsert transcript vector")?;
         Ok(())
+    }
+
+    /// 段向量写入的生产形态（[`PgStore::transcript_upsert_vec`] 的活行
+    /// 条件版）：单语句「段行在场且未清理才写」，不落占位行；不满足时
+    /// 零行受影响 → `false`。
+    pub(crate) async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            embedding.len() == self.dims,
+            "embedding dim {} != configured dims {} (dims fixed at connect) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.dims
+        );
+        let n = sqlx::query(
+            "INSERT INTO transcript_vectors (transcript_id, embedding)
+             SELECT $1, $2::text::vector
+             WHERE EXISTS (
+                 SELECT 1 FROM transcripts t WHERE t.id = $1 AND t.purged_at IS NULL
+             )
+             ON CONFLICT (transcript_id) DO UPDATE
+             SET embedding = excluded.embedding",
+        )
+        .bind(transcript_id)
+        .bind(vec_to_pg_text(embedding))
+        .execute(&self.pool)
+        .await
+        .context("upsert transcript vector (live rows only)")?;
+        Ok(n.rows_affected() > 0)
     }
 
     /// 批量删段向量行（`ids` 空集不触库，`= ANY($1)` 文本数组）；顺带

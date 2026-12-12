@@ -843,6 +843,17 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.transcript_upsert_vec(&transcript_id, &embedding)).await
     }
 
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let transcript_id = transcript_id.to_string();
+        let embedding = embedding.to_vec();
+        on_blocking_pool(move || store.transcript_upsert_vec_live(&transcript_id, &embedding)).await
+    }
+
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
         let store = self.clone();
         let ids = ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -908,10 +919,12 @@ impl StoreBackend for SqliteStore {
 
     async fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let store = self.clone();
-        on_blocking_pool(move || store.transcripts_without_vector(limit)).await
+        let after_id = after_id.map(str::to_string);
+        on_blocking_pool(move || store.transcripts_without_vector(after_id.as_deref(), limit)).await
     }
 
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {

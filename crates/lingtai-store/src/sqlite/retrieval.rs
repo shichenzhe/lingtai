@@ -106,6 +106,7 @@ impl SqliteStore {
     /// （`-p` + 恰三位 ASCII 数字 + 结尾或 `-`；PG 侧 `!~` 同一语义）。
     pub(crate) fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
         let conn = self.inner.conn.lock().unwrap();
@@ -114,14 +115,18 @@ impl SqliteStore {
              t.purged_at, t.untrusted
              FROM transcripts t
              LEFT JOIN transcript_vec tv ON tv.transcript_id = t.id
-             WHERE tv.transcript_id IS NULL
+             WHERE (?1 IS NULL OR t.id > ?1)
+               AND tv.transcript_id IS NULL
                AND t.untrusted = 0
                AND t.purged_at IS NULL
                AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]'
                AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]-*'
-             ORDER BY t.id ASC LIMIT ?1",
+             ORDER BY t.id ASC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit], super::transcripts::row_to_transcript)?;
+        let rows = stmt.query_map(
+            params![after_id, limit],
+            super::transcripts::row_to_transcript,
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -376,6 +381,55 @@ impl SqliteStore {
             .context("insert transcript vector row")?;
         }
         Ok(())
+    }
+
+    /// 段向量写入的生产形态（[`SqliteStore::transcript_upsert_vec`] 的
+    /// 活行条件版）：段行缺席或已清理（`purged_at` 非空）返回 `false`
+    /// 且不落任何行——不补占位行。判定与写入同在连接锁内，对其它使用方
+    /// 原子（回填手里可能是重采前的旧记录）。
+    pub(crate) fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            embedding.len() == self.inner.dims,
+            "embedding dim {} != store dims {} (dims fixed at open) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(embedding.len() * 4);
+        for f in embedding {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let live = conn
+            .query_row(
+                "SELECT purged_at IS NULL FROM transcripts WHERE id = ?1",
+                params![transcript_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .context("check transcript row liveness")?
+            .unwrap_or(false);
+        if !live {
+            return Ok(false);
+        }
+        let updated = conn
+            .execute(
+                "UPDATE transcript_vec SET embedding = ?2 WHERE transcript_id = ?1",
+                params![transcript_id, blob],
+            )
+            .context("update transcript vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO transcript_vec (transcript_id, embedding) VALUES (?1, ?2)",
+                params![transcript_id, blob],
+            )
+            .context("insert transcript vector row")?;
+        }
+        Ok(true)
     }
 
     /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位形态的段行

@@ -491,13 +491,26 @@ impl TranscriptsRef<'_> {
             .await
     }
 
+    /// 段向量写入的生产形态（活行条件写、不建占位行；语义见
+    /// [`StoreBackend::transcript_upsert_vec_live`]）。
+    pub async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .transcript_upsert_vec_live(transcript_id, embedding)
+            .await
+    }
+
     /// 无向量行的会话段完整行（段向量回填的扫描入口；语义见
     /// [`StoreBackend::transcripts_without_vector`]）。
     pub async fn transcripts_without_vector(
         &self,
+        after_id: Option<&str>,
         limit: usize,
     ) -> anyhow::Result<Vec<TranscriptRecord>> {
-        self.inner.transcripts_without_vector(limit).await
+        self.inner.transcripts_without_vector(after_id, limit).await
     }
 
     pub async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
