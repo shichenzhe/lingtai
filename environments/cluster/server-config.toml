@@ -3,6 +3,13 @@
 [server]
 bind = "0.0.0.0:8420"
 # auth_token = "..."            # 集群务必开鉴权(成员 token 走 users 表)
+# 匿名限流经 nginx 按客户端分窗：nginx.conf 追加 X-Forwarded-For，api
+# 侧把 nginx 连过来的网段列为受信。网段这样查（项目名缺省取目录名
+# cluster；以查到的为准，勿照抄别处的值）：
+#   docker network inspect cluster_default -f '{{(index .IPAM.Config 0).Subnet}}'
+# 只写这一个网段——写成全部内网段时，内网客户端会落进受信集合，
+# 它自填的转发条目就会被采信。
+# trusted_proxies = ["<上面查到的网段>"]
 
 [storage]
 backend = "postgres"

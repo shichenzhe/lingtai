@@ -243,6 +243,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 - **PG 连接预算**：N × api `max_pool` + worker `max_pool` ≤ PG `max_connections`——守卫连接是 worker `max_pool` 里的一条，不额外占；`graph_backend = "age"` 时每进程另加至多 2 条 AGE 专用连接（§3.4）；按副本数在 server.toml 调整。
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
 - **限流按进程计**：`rate_limit_per_min` / `rate_limit_anon_per_min`（§7.2）背后的固定窗计数是进程内状态——每个 api 副本各计各的窗，有效配额约为配置值的 N 倍；分布式限流为递延项（全局上限交给反向代理）。
+- **匿名限流在反代之后**：per-IP 窗的键取连接到达的地址——经 nginx 时所有客户端看到的都是 nginx 容器那一个地址。随栈的 `environments/cluster/nginx.conf` 追加 `X-Forwarded-For`；把 nginx 连到 api 副本的那个网段写进 `[server] trusted_proxies`，各客户端才有各自的窗（`docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Subnet}}'`；compose 项目名缺省取目录名 `cluster`）。只写这一个网段——放宽成全部内网段时，内网客户端会落进受信集合，它自填的转发条目就会被采信。nginx 前面还有别的代理层时，每层的地址也要列入：漏列的那一层会成为键，经它来的客户端共用一个窗。键参考见 [configuration.md](configuration.zh-CN.md) §1。
 - **webhook 投递只在 worker 上跑**：订阅（`POST /api/webhooks`，超管）存在数据库里，但投递循环是后台调度器——接收端须对 worker 可达，而不是对 api 副本可达。配方：[recipes/handoff-im-webhook.md](recipes/handoff-im-webhook.md)（webhook 事件 → 飞书/Slack IM 卡片转发）。
 - **成员接入零变化**：`server_url` 指 nginx 地址，`lingtai local` 网关照旧（见 [integrations.md](integrations.zh-CN.md)）。
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 access log 配方（query string 不落日志——见 §5.1）。

@@ -1403,7 +1403,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - per-user 限流：`[server] rate_limit_per_min > 0` 时挂 60s 固定窗计数器，键 = **token 指纹**（sha256(token) 前 16 hex；提取与鉴权三通道同源，不查身份表；不豁免超管），一层中间件覆盖 `/api/*` + `/mcp`。
   - 超限答 HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining`（传输层防护，MCP wire 零变化）；缺省 0 = 不挂（零漂移）；无 token 请求不计数透传。
   - 键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §1。
-- 匿名限流：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）再挂一个 60s 固定窗计数器，键 = **客户端 IP**，叠在鉴权中间件外层，只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`——无凭据请求在认证之前即被拦（per-token 计数器看不到的暴力破解面）；带凭据的请求透传给 per-token 计数器，UI 静态资源 / `/login` / `/metrics` 不受罩，取不到对端地址时 fail-open。此处的 429 累计进 stats `auth.anon_throttled`。
+- 匿名限流：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）再挂一个 60s 固定窗计数器，键 = **客户端 IP**，叠在鉴权中间件外层，只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`——无凭据请求在认证之前即被拦（per-token 计数器看不到的暴力破解面）；带凭据的请求透传给 per-token 计数器，UI 静态资源 / `/login` / `/metrics` 不受罩，取不到对端地址时 fail-open。此处的 429 累计进 stats `auth.anon_throttled`。客户端 IP 缺省取 TCP 对端；`[server] trusted_proxies` 列入反代网段后改取 `X-Forwarded-For` 自右向左第一个非受信地址（名单缺省为空，直连客户端永远无法自选限流键）。
 - L0/dream 的 LLM 输入侧 redact 是底账链路的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 相同处理，非凭据类）。
 - rmcp 3.12 的 streamable-http 入口自带 **Host 头 DNS rebinding 防护**（缺省允许列表仅 loopback，非 loopback Host → 403）；serve 装配面**显式关闭**（`disable_allowed_hosts()`，零漂移裁定——serve 绑 0.0.0.0 且反代/容器网流量 Host 非 loopback，此前行为与 Host 无关）；需收紧的部署在代码面改 `allowed_hosts`（不设 config 键）。差异与收紧路径记档于 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5.7。
 - UI 动态文本在静态工作台的每处插值客户端转义。服务端不渲染 HTML；OAuth 同意页的 client 名任何人都能经开放注册面写入，只以 DOM 文本落页，且只在服务端重新校验通过后才建提交表单。SQL 全程参数化绑定（含时间过滤边界归一串）。

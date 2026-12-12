@@ -45,9 +45,18 @@ rate_limit_per_min = 0     # per-user 固定窗限流（60s 内每 token 指纹�
                             # 建议 ≥300
 rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101；仅计
                             # 三通道均无凭据的请求，0 = 关）。公网暴露
-                            # 建议开启（爆破面收敛）；键是 TCP 对端 IP、
-                            # 不读 X-Forwarded-For——反代之后全部匿名请求
-                            # 共用一个窗，全局封顶请配在反代上。
+                            # 建议开启（爆破面收敛）；键是客户端 IP——
+                            # 缺省取 TCP 对端，经反代部署时配下面的
+                            # trusted_proxies 才按真实客户端分窗；全局
+                            # 封顶仍请配在反代上。
+# trusted_proxies = ["127.0.0.1"]  # 受信反代网段（CIDR 或单个地址）：非
+                            # 空时来自这些网段的连接按 X-Forwarded-For
+                            # 取客户端地址（匿名限流的键）；缺省空 = 不
+                            # 读转发头。反代须追加该头（nginx：
+                            # proxy_set_header X-Forwarded-For
+                            # $proxy_add_x_forwarded_for;）。名单里只写链
+                            # 路上各代理的地址——名单内的地址可以自选限
+                            # 流键，不要写成全部内网段；写错的项启动报错
 metrics_enabled = true     # Prometheus /metrics 端点（false = 不挂载 404）。
                             # 反代/TLS 面建议只对内网抓取端开放。
 

@@ -30,6 +30,7 @@
 //!   事件洪水，Auth0 聚合审计口径）。
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -185,6 +186,9 @@ pub struct RateLimitStack {
     pub(crate) anon: Option<Arc<RateLimiter>>,
     /// anon 429 累计（进程生命周期，重启清零）。
     pub anon_throttled: std::sync::atomic::AtomicU64,
+    /// 受信代理网段（`[server] trusted_proxies`，启动时解析）：非空时
+    /// 来自这些网段的连接按 `X-Forwarded-For` 取客户端地址（[`client_ip`]）。
+    pub(crate) trusted_proxies: Arc<[Cidr]>,
 }
 
 impl RateLimitStack {
@@ -194,17 +198,145 @@ impl RateLimitStack {
             per_token,
             anon,
             anon_throttled: std::sync::atomic::AtomicU64::new(0),
+            trusted_proxies: Arc::from(Vec::new()),
+        }
+    }
+
+    /// 带受信代理网段的装配（缺省空 = 不读转发头，行为不变）。
+    pub fn with_trusted_proxies(mut self, trusted: Vec<Cidr>) -> Self {
+        self.trusted_proxies = Arc::from(trusted);
+        self
+    }
+}
+
+/// 受信代理网段（`[server] trusted_proxies` 的解析产物）：地址 + 前缀长。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    net: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    /// 解析 `a.b.c.d/n` / `x::y/n`；不带 `/` = 单地址（/32 或 /128）。
+    /// 主机位不要求为零（比较时两侧同掩）。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("空串".into());
+        }
+        let (addr, prefix) = match raw.split_once('/') {
+            None => (raw, None),
+            Some((a, p)) => (a, Some(p)),
+        };
+        let net: IpAddr = addr
+            .parse()
+            .map_err(|_| format!("{addr:?} 不是合法 IP 地址"))?;
+        let max = match net {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        let prefix = match prefix {
+            None => max,
+            Some(p) => p
+                .parse::<u8>()
+                .map_err(|_| format!("前缀长度 {p:?} 不是 0–128 的整数"))?,
+        };
+        if prefix > max {
+            return Err(format!("前缀长度 {prefix} 超过该地址版本的上限 {max}"));
+        }
+        Ok(Self { net, prefix })
+    }
+
+    /// 地址是否落在网段内（地址版本不同恒 false）。
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.net, ip) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let m = v4_mask(self.prefix);
+                u32::from(n) & m == u32::from(a) & m
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let (hi, lo) = v6_mask(self.prefix);
+                let (n_hi, n_lo) = v6_halves(n);
+                let (a_hi, a_lo) = v6_halves(a);
+                n_hi & hi == a_hi & hi && n_lo & lo == a_lo & lo
+            }
+            _ => false,
         }
     }
 }
 
-/// peer IP 提取（anon 键）：ConnectInfo extension（`into_make_service_
-/// with_connect_info` 注入）→ 不带端口的 IP 串；无 extension（oneshot
-/// 测试形态）→ None（调用侧 fail-open 放行）。
-fn peer_ip(req: &Request) -> Option<String> {
+/// IPv4 前缀掩码（`/0` → 0，`/32` → 全 1；移位量按 32 取模，`<< 32` 会溢出）。
+fn v4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+/// IPv6 前缀掩码（高 64 位、低 64 位两段）。
+fn v6_mask(prefix: u8) -> (u64, u64) {
+    let prefix = u32::from(prefix);
+    let hi = if prefix == 0 {
+        0
+    } else {
+        u64::MAX << (64 - prefix.min(64))
+    };
+    let lo = if prefix <= 64 {
+        0
+    } else {
+        u64::MAX << (128 - prefix)
+    };
+    (hi, lo)
+}
+
+fn v6_halves(a: Ipv6Addr) -> (u64, u64) {
+    let seg = a.segments();
+    let fold = |parts: &[u16]| {
+        parts
+            .iter()
+            .fold(0u64, |acc, s| (acc << 16) | u64::from(*s))
+    };
+    (fold(&seg[..4]), fold(&seg[4..]))
+}
+
+/// 客户端地址（anon 限流键）：对端不在受信网段 → 对端地址，转发头一律
+/// 不读（直连时头可随意伪造）；在受信网段 → `X-Forwarded-For` 自右向左
+/// 第一个非受信地址（多级代理 CDN → nginx → 本服务同样成立；左侧由
+/// 客户端自填的条目不采信）；头缺失、含无法解析的条目或整链皆受信
+/// → 对端地址。IPv4 映射的 IPv6 地址（双栈监听形态）归一为 IPv4。
+pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[Cidr]) -> IpAddr {
+    let peer = peer.to_canonical();
+    if !trusted.iter().any(|c| c.contains(peer)) {
+        return peer;
+    }
+    let Some(raw) = forwarded_for else {
+        return peer;
+    };
+    let parsed: Result<Vec<IpAddr>, _> = raw
+        .split(',')
+        .map(|s| s.trim().parse::<IpAddr>().map(|ip| ip.to_canonical()))
+        .collect();
+    let Ok(hops) = parsed else {
+        return peer;
+    };
+    if hops.is_empty() {
+        return peer;
+    }
+    hops.iter()
+        .rev()
+        .find(|ip| !trusted.iter().any(|c| c.contains(**ip)))
+        .copied()
+        .unwrap_or(peer)
+}
+
+/// 对端 IP 提取（anon 键数据源）：ConnectInfo extension
+///（`into_make_service_with_connect_info` 注入）→ IP；无 extension
+///（oneshot 测试形态）→ None（调用侧 fail-open 放行）。
+fn peer_ip(req: &Request) -> Option<IpAddr> {
     req.extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
+        .map(|ci| ci.0.ip())
 }
 
 /// 窗剩余秒（Denied 分支专用：`elapsed < WINDOW` 恒成立——出窗已在
@@ -275,9 +407,19 @@ pub(crate) async fn anon_limit_mw(
     if !in_scope {
         return next.run(req).await;
     }
-    let Some(ip) = peer_ip(&req) else {
+    let Some(peer) = peer_ip(&req) else {
         return next.run(req).await;
     };
+    // 反代后按真实客户端计：对端在受信代理网段内才读 X-Forwarded-For
+    let trusted = &stack.as_ref().expect("anon 在场则栈在场").trusted_proxies;
+    let ip = client_ip(
+        peer,
+        req.headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok()),
+        trusted,
+    )
+    .to_string();
     match anon.check(&ip) {
         Decision::Denied { retry_after_secs } => {
             stack
@@ -536,6 +678,97 @@ mod tests {
         assert_eq!(t.should_emit("k"), None);
         // 总量含未落事件的重复失败
         assert_eq!(t.window_total(), 5);
+    }
+
+    // ---- 受信代理网段（`[server] trusted_proxies`）----
+
+    fn cidr(raw: &str) -> Cidr {
+        Cidr::parse(raw).unwrap()
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
+    }
+
+    /// 网段解析：CIDR、裸地址（= /32 或 /128）、去首尾空白；主机位被
+    /// 掩掉；版本不同的地址恒不匹配。
+    #[test]
+    fn cidr_parse_and_contains() {
+        let ten = cidr("10.0.0.0/8");
+        assert!(ten.contains(v4(10, 1, 2, 3)));
+        assert!(!ten.contains(v4(11, 0, 0, 1)));
+        assert!(!ten.contains("::1".parse().unwrap()), "版本不同恒不匹配");
+        assert!(cidr("127.0.0.1").contains(v4(127, 0, 0, 1)));
+        assert!(!cidr("127.0.0.1").contains(v4(127, 0, 0, 2)));
+        assert!(
+            cidr(" 10.1.2.3/8 ").contains(v4(10, 9, 9, 9)),
+            "主机位被掩掉"
+        );
+        assert!(
+            cidr("0.0.0.0/0").contains(v4(203, 0, 113, 1)),
+            "全零段 = 全部 IPv4"
+        );
+        let v6 = cidr("fd00::/8");
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        assert!(!v6.contains("fc00::1".parse().unwrap()));
+        assert!(!v6.contains(v4(10, 0, 0, 1)));
+        for bad in [
+            "",
+            "abc",
+            "10.0.0.0/33",
+            "10.0.0.0/x",
+            "10.0.0.0/-1",
+            "fd00::/129",
+            "10.0.0.0/",
+            "/8",
+            "10.0.0.0/8/1",
+        ] {
+            assert!(Cidr::parse(bad).is_err(), "{bad:?} 应拒绝");
+        }
+    }
+
+    /// 客户端地址判定：对端不受信 → 头一律不读；对端受信 → 自右向左
+    /// 第一个非受信地址（左侧客户端自填条目不采信；多级代理同样成立）；
+    /// 头缺失 / 含坏条目 / 整链皆受信 → 对端地址。
+    #[test]
+    fn client_ip_trusts_forwarded_for_only_from_trusted_proxy() {
+        let trusted = [cidr("127.0.0.1"), cidr("10.0.0.0/8")];
+        let proxy = v4(127, 0, 0, 1);
+        let client = v4(198, 51, 100, 7);
+
+        // 受信代理 + 单跳：取 XFF 里的客户端
+        assert_eq!(client_ip(proxy, Some("198.51.100.7"), &trusted), client);
+        assert_eq!(
+            client_ip(proxy, Some("  198.51.100.7 , 198.51.100.8 "), &trusted),
+            v4(198, 51, 100, 8),
+            "多值取最右侧的非受信地址"
+        );
+        // 多级代理：客户端自填的左侧条目不采信
+        assert_eq!(
+            client_ip(proxy, Some("1.2.3.4, 198.51.100.7, 10.0.0.5"), &trusted),
+            client,
+            "跳过受信的内层代理，落在真实客户端"
+        );
+        // 头缺失 / 整链皆受信 → 对端
+        assert_eq!(client_ip(proxy, None, &trusted), proxy);
+        assert_eq!(client_ip(proxy, Some(""), &trusted), proxy);
+        assert_eq!(
+            client_ip(proxy, Some("10.0.0.5, 10.0.0.6"), &trusted),
+            proxy
+        );
+        // 含无法解析的条目 → 整个头不采信
+        assert_eq!(
+            client_ip(proxy, Some("198.51.100.7, unknown"), &trusted),
+            proxy
+        );
+        assert_eq!(client_ip(proxy, Some("garbage"), &trusted), proxy);
+
+        // 对端不受信：伪造的头一律不读
+        let direct = v4(203, 0, 113, 50);
+        assert_eq!(client_ip(direct, Some("198.51.100.7"), &trusted), direct);
+        assert_eq!(client_ip(direct, None, &trusted), direct);
+        // 未配受信网段 = 缺省形态：任何对端的头都不读
+        assert_eq!(client_ip(proxy, Some("198.51.100.7"), &[]), proxy);
     }
 
     // ---- peer_ip：无 ConnectInfo extension fail-open（None） ----

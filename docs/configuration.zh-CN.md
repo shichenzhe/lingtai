@@ -28,7 +28,7 @@
 
 | 节 | 管什么 | 缺省姿态 |
 |---|---|---|
-| `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 限流 | 零配置单机 |
+| `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 与匿名限流、受信反代网段 | 零配置单机 |
 | `[auth]` → `[auth.ldap]` / `[auth.oauth]` | 身份源：LDAP 登录、OAuth 授权服务器 | 两子段皆缺 = 两者皆关 |
 | `[security]` | 存库机密（模型接入设置）的主密钥 | 未设 = 启动时在数据目录自动生成密钥文件 |
 | `[storage]` / `[storage.postgres]` / `[storage.graph]` | 存储后端、BM25 通道、图引擎、守卫探活 | sqlite + 本地 `./data` |
@@ -58,7 +58,8 @@
 | `server.role` | `all` | 集群角色：`all`（缺省）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 `all`）。`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖；未知值启动报错）。集群角色仅 PG 形态可用；`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7 形态 C |
 | `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
-| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为连接的 peer IP（不读 `X-Forwarded-For`）。仅在鉴权开启（`server.auth_token` 在场）时挂载——该层包在鉴权中间件外层，无鉴权部署没有这层中间件。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
+| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为**客户端 IP**——缺省取连接的对端地址；反代网段列入 `server.trusted_proxies` 后取反代在 `X-Forwarded-For` 里转发的客户端地址（见下一行）。仅在鉴权开启（`server.auth_token` 在场）时挂载——该层包在鉴权中间件外层，无鉴权部署没有这层中间件。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
+| `server.trusted_proxies` | `[]`（关） | 受信反代网段——CIDR（如 `10.0.0.0/8`），或单个地址（仅该主机）。空（缺省）= 不读转发头，直连客户端无法自选限流键。对端地址落在列出的网段内时，匿名限流改按 `X-Forwarded-For` 取键：自右向左取第一个不在受信网段内的地址为客户端（多级代理 CDN → nginx → 灵台的链路同样成立，前提是每一级代理的地址都列入名单；客户端自填在左侧的条目不采信）。头缺失、含无法解析的条目或整条链皆受信时回落到对端地址。仅匿名限流消费该键（per-user 窗按 token 计）。反代须追加该头（nginx：`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`）。**名单里只写链路上各个代理的地址——落在名单内的地址可以任选限流键，切勿图省事写成全部内网段**（内网客户端会落进受信集合，它自填的条目会被采信）。多级代理漏列某一级时，那一级的地址就成了键：经它来的客户端共用一个窗。写错的项启动即报错，指名键与原值 |
 | `server.metrics_enabled` | true | Prometheus `/metrics` 端点：`true` 安装全局 metrics recorder 并挂载 `GET /metrics`（Prometheus 文本格式；鉴权开时无凭据 401，与 `/api/*` 同款）；`false` 不安装、路由不挂载（404 形态）。指标族与基数守卫见 [docs/api.md](api.zh-CN.md) §1.7。计数器进程生命周期——重启 reset 由抓取端 `rate()` 处理 |
 
 最小定制示例（完整注释键字典见 `config.example.toml`）：
@@ -80,7 +81,7 @@ bind = "0.0.0.0:8420"
 
 ### 1.2 匿名限流（`server.rate_limit_anon_per_min`）
 
-- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。peer 地址取的是 TCP 对端——不读 `X-Forwarded-For`，反向代理之后全部匿名请求共用代理地址的那一个窗。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
+- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。缺省取 TCP 对端——不读 `X-Forwarded-For`，反向代理之后全部匿名请求共用代理地址的那一个窗；把反代所在网段列入 `server.trusted_proxies`（§1 表）后，键切换为转发的客户端地址。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
 - 覆盖面：挂在 auth 中间件**更外层**（内层看不到无凭据请求——外层 401 已先行淘汰），只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`；UI 静态面原样透传（浏览器取 css/js 不带凭据）。
 - 响应形态与响应头与 per-user 限流一致；每次 429 递增 stats `auth.anon_throttled` 计数。
 - **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。鉴权关闭（`server.auth_token` 缺席）时无论取值都不挂载——该层包在鉴权中间件外层。
@@ -429,6 +430,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
 | `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
 | `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
+| `server.trusted_proxies = []` | 不读转发头；客户端 IP = TCP 对端（该键出现之前的既有行为） |
 | `governance.auto_invalidate` 未设/false | decay/feedback 提议落 Conflict 交人审（既有行为） |
 | `governance.audit_auto_confidence` 未设 | audit 裁决按面值采信（既有行为） |
 | `governance.extract_on_add` false/未设 | 每次 add 落原文单条，零 LLM 调用（既有行为） |

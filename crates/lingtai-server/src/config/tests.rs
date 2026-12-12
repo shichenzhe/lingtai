@@ -1229,7 +1229,8 @@ fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
 }
 
 /// 参考配置件全键清单：结构体族中**有具体缺省值**的键（67 具名——
-/// `ingest.agents`/`governance.require_approval` 缺省空数组，不产
+/// `ingest.agents`/`governance.require_approval`/`server.trusted_proxies`
+/// 缺省空数组，不产
 /// dotted path，值层由缺省全等断言覆盖）。缺省 = 不写的能力段
 /// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]`/
 /// `[storage.graph]` 族与可选键如 `server.auth_token`/
@@ -1518,6 +1519,23 @@ fn cluster_nginx_connect_timeout_is_bounded() {
     assert!(
         secs <= 3,
         "proxy_connect_timeout 须 ≤3s（api 挂掉后及时换台）：{secs}s"
+    );
+}
+
+/// 匿名限流经反代后按客户端分窗的前提：nginx 追加客户端地址（api 侧
+/// 配了 `[server] trusted_proxies` 才采信）。nginx 缺省不传该头——api
+/// 看到的只有 nginx 那一个对端地址，全部客户端共用一个窗。
+#[test]
+fn cluster_nginx_forwards_client_address() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/nginx.conf"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    assert!(
+        raw.lines()
+            .any(|l| l.trim() == "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"),
+        "environments/cluster/nginx.conf 须追加 X-Forwarded-For（匿名限流经反代后按客户端分窗）"
     );
 }
 
@@ -2343,6 +2361,32 @@ fn rate_limit_log_plan_truth_table() {
     assert_eq!(plan(0, 0, false), (false, false, false));
 }
 
+/// `[server] trusted_proxies` 启动即验：逐项解析成网段；任一项写错即
+/// 报错并指名键与原值——受信网段写错等于把限流键交给任何人伪造，不得
+/// 静默。缺省空 = 不读转发头。
+#[test]
+fn effective_trusted_proxies_parses_or_rejects_at_startup() {
+    use crate::run::effective_trusted_proxies;
+    let empty = parse_cfg("");
+    assert!(
+        effective_trusted_proxies(&empty).unwrap().is_empty(),
+        "缺省空 = 不读转发头"
+    );
+    let cfg =
+        parse_cfg("[server]\ntrusted_proxies = [\"127.0.0.1\", \"10.0.0.0/8\", \"fd00::/8\"]\n");
+    let parsed = effective_trusted_proxies(&cfg).unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed[1].contains("10.1.2.3".parse().unwrap()));
+    for bad in ["10.0.0.0/33", "not-an-ip", "10.0.0.0/"] {
+        let cfg = parse_cfg(&format!("[server]\ntrusted_proxies = [\"{bad}\"]\n"));
+        let err = effective_trusted_proxies(&cfg).unwrap_err().to_string();
+        assert!(
+            err.contains("trusted_proxies") && err.contains(bad),
+            "报错指名键与原值：{err}"
+        );
+    }
+}
+
 /// 捕获 tracing 输出的共享缓冲（MakeWriter）。本测用 thread-local
 /// `with_default` 形态——被测函数在同一线程同步执行，不跨任务。
 #[derive(Clone)]
@@ -2378,8 +2422,10 @@ fn build_rate_limiter_logs_match_mount_surface() {
             .with_writer(buf.clone())
             .with_ansi(false)
             .finish();
-        let stack = tracing::subscriber::with_default(sub, || build_rate_limiter(31, 67, auth_on))
-            .expect("任一窗 > 0 → 栈在场");
+        let stack = tracing::subscriber::with_default(sub, || {
+            build_rate_limiter(31, 67, auth_on, Vec::new())
+        })
+        .expect("任一窗 > 0 → 栈在场");
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         (text, stack.per_token.is_some(), stack.anon.is_some())
     };
@@ -2408,7 +2454,7 @@ fn build_rate_limiter_logs_match_mount_surface() {
     assert!(!on.contains("auth is off"), "{on}");
 
     assert!(
-        build_rate_limiter(0, 0, false).is_none(),
+        build_rate_limiter(0, 0, false, Vec::new()).is_none(),
         "双 0 → 不挂栈、不打日志"
     );
 }
