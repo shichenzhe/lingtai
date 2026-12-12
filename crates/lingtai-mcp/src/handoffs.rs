@@ -245,10 +245,9 @@ impl MemServer {
     }
 }
 
-/// 工具层身份映射锁：`handoff_identity` 的有身份分支（wire 真分发无
-/// HTTP 塔层恒无身份——直调工具方法消费面 + `IdentityPart` 手工构造，
-/// lib_tests.rs 钳制矩阵同款形态；serve `/mcp` 生产接线正是此形态）。
-/// 直调 backend 的权限矩阵与无身份 wire 全链路面见 tests/handoffs.rs。
+/// 工具层身份映射锁：`handoff_identity` 的有身份分支——本模块直调工具方法、
+/// 手工构造 `IdentityPart`（直调消费面的形态）；生产经 HTTP 塔层由提取器取
+/// 身份（wire 级覆盖在 lingtai-server tests/mcp_identity.rs、lingtai-cli cli_e2e）。
 #[cfg(test)]
 mod handoff_identity_tests {
     use super::*;

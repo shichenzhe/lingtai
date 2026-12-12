@@ -1038,9 +1038,9 @@ impl MemoryBackend for RestBackend {
         serde_json::from_str(&body).with_context(|| format!("decode {path} response (handoff_get)"))
     }
 
-    /// 接手中继：POST `/api/handoffs/{id}/accept`（200 体取 status）。
-    /// 幂等面：409（重复 accept / 终态冲突）回查详情——已是 accepted 折
-    /// `already=true` 成功，其余（done / cancelled / 回查 None）透传上游冲突。
+    /// 接手中继：POST `/api/handoffs/{id}/accept`（200 体取 status）。幂等面：
+    /// 409 回查详情——已是 accepted 折 `already=true` 成功，其余（done /
+    /// cancelled / 回查 None）透传上游冲突；回查报错则两侧信息一并上抛。
     async fn handoff_accept(
         &self,
         id: &str,
@@ -1062,14 +1062,17 @@ impl MemoryBackend for RestBackend {
         // 幂等面：REST 对重复 accept 回 409——回查详情判别「已是 accepted」
         if status == StatusCode::CONFLICT {
             let (status, body) = read_err(resp).await;
-            return match self.handoff_get(id, None, true).await? {
-                Some(d) if d.base.status == HandoffStatus::Accepted.as_str() => {
+            let conflict = format!("POST {path} failed: {status}: {body}");
+            return match self.handoff_get(id, None, true).await {
+                Ok(Some(d)) if d.base.status == HandoffStatus::Accepted.as_str() => {
                     Ok(HandoffAcceptOutcome {
                         status: d.base.status,
                         already: true,
                     })
                 }
-                _ => bail!("POST {path} failed: {status}: {body}"),
+                Ok(_) => bail!("{conflict}"),
+                // 回查报错不得吞掉上游冲突：两侧信息一并上抛
+                Err(e) => bail!("{conflict} (conflict probe failed: {e:#})"),
             };
         }
         if !status.is_success() {

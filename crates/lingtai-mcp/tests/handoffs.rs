@@ -321,10 +321,14 @@ async fn direct_handoff_permission_matrix() {
         .set_handoff_status(&to_default.id, HandoffStatus::Done, "t")
         .await
         .unwrap();
+    let e = b
+        .handoff_accept(&to_default.id, Some("default"), false)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
     assert!(
-        b.handoff_accept(&to_default.id, Some("default"), false)
-            .await
-            .is_err()
+        msg.contains("状态机拒绝") && msg.contains("非法转移"),
+        "终态不可接须是状态机拒绝：{msg}"
     );
 }
 
@@ -451,6 +455,77 @@ async fn rest_handoff_accept_is_idempotent_via_conflict_probe() {
     server.verify().await;
 }
 
+/// rest 形态 409 回查：回查详情不在场（404 → None）不得折成成功——上游
+/// 冲突的状态与响应体照常透传；回查本身报错时上游冲突与回查错误一并
+/// 上抛（回查错不得吞掉冲突）。
+#[tokio::test]
+async fn rest_handoff_accept_conflict_probe_404_relays_upstream_conflict() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01HXA/accept"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": "handoff 01HXA 状态机拒绝：done → accepted 非法转移"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01HXA"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "handoff 01HXA not found"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let e = rest(&server)
+        .handoff_accept("01HXA", None, false)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("409") && msg.contains("非法转移"),
+        "回查不在场须透传上游冲突：{msg}"
+    );
+    assert!(
+        !msg.contains("conflict probe failed"),
+        "回查未报错不得谎报回查失败：{msg}"
+    );
+    server.verify().await;
+
+    // 回查本身报错（上游 5xx）：上游冲突与回查错误一并上抛
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01HXA/accept"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "error": "handoff 01HXA: already accepted"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01HXA"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(serde_json::json!({"error": "probe boom"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let e = rest(&server)
+        .handoff_accept("01HXA", None, false)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("409")
+            && msg.contains("already accepted")
+            && msg.contains("conflict probe failed")
+            && msg.contains("probe boom"),
+        "回查报错须保住上游冲突：{msg}"
+    );
+    server.verify().await;
+}
+
 /// rest 形态错误面：get 的 404 → None；越权（403，可见但非受赠人）与上游
 /// 拒绝 → Err 透传上游状态码。
 #[tokio::test]
@@ -516,7 +591,11 @@ async fn rest_handoff_error_faces_upstream_failures() {
     assert!(e.to_string().contains("404"), "{e}");
     let e = b.handoff_list("in", None, false).await.unwrap_err();
     assert!(e.to_string().contains("500"), "{e}");
-    assert!(b.handoff_get("01HXA", None, false).await.is_err());
+    let e = b.handoff_get("01HXA", None, false).await.unwrap_err();
+    assert!(
+        e.to_string().contains("decode"),
+        "坏 JSON 须报 decode 而非静默：{e}"
+    );
     server.verify().await;
 }
 
