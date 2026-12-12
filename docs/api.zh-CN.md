@@ -409,7 +409,7 @@ HTTP/1.1 409 Conflict
 **导出**（`GET /api/users/{u}/export?format=jsonl|md`，缺省 jsonl）——数据主体本人的数据（Art.20 可携带权）：
 
 - 内容 = `personal:<u>` scope 的**全 status** 记忆（含 pending/conflict/archived——数据主体有权拿到全部）+ `owner=u` 的 transcripts 全字段（指针消费面所需的 id/machine/session_id 在列）；他人行与共享 scope 完全不混入；
-- **jsonl**（`application/x-ndjson`）：首行 `{"kind":"export.meta", username, generated_at, counts}`，随后每行一条——`{"kind":"memory", …}`（12 键——不含 `expires_at` / `trigger_at` / `fired_at`）/ `{"kind":"transcript", …}` 全字段含 content；
+- **jsonl**（`application/x-ndjson`）：首行 `{"kind":"export.meta", username, generated_at, counts}`，随后每行一条——`{"kind":"memory", …}`（16 键——`kind` + `Memory` 全字段，含 `expires_at` / `trigger_at` / `fired_at`）/ `{"kind":"transcript", …}` 全字段含 content；
 - **md**（`text/markdown; charset=utf-8`）：单流——头部（用户/时间/计数）+ 逐记忆 `memory_md` frontmatter 块 + 逐转录 `transcript_md` 块，**不截断**（导出是全量快照；UI 导出的 24k 截断只作用于浏览面，这是两处唯一的有意差异）；
 - 两种形态都返回 `Content-Disposition: attachment; filename="lingtai-export-<u>.<ext>"`（用户名经白名单折叠，无头注入面）。响应是**原文、不做 redact**（授权态访问，脱敏会破坏用途）；
 - 权限：超管放行；普通用户被服务端强制 `u == 请求者`——他人用户名答 404 且与无行同文案（存在性不泄露）；未认证 401；

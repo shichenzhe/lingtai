@@ -237,6 +237,13 @@ async fn export_jsonl_kinds_fields_and_headers() {
                 assert!(v["created_at"].as_str().is_some());
                 assert!(v["modified_at"].as_str().is_some());
                 assert!(v["last_accessed_at"].is_null());
+                // 时间三字段随行（普通行为 null）
+                for k in ["expires_at", "trigger_at", "fired_at"] {
+                    assert!(
+                        v.get(k).is_some_and(serde_json::Value::is_null),
+                        "memory 行应含 {k} 键（普通行为 null）：{v}"
+                    );
+                }
                 statuses.push(v["status"].as_str().unwrap().to_string());
                 ids.push(v["id"].as_str().unwrap().to_string());
             }
@@ -262,6 +269,65 @@ async fn export_jsonl_kinds_fields_and_headers() {
     assert!(!text.contains("团队共享约定"));
     assert!(!text.contains("他人记忆"));
     assert!(!text.contains("u2 的会话原文"));
+}
+
+/// 个人导出 jsonl 的 memory 行带全时间三字段（`expires_at` / `trigger_at`
+/// / `fired_at`）：设值的行原值随行（与库内读回一致），普通行键在场且
+/// 为 null。
+#[tokio::test]
+async fn export_jsonl_memory_rows_carry_time_fields() {
+    let dir = DataDir::new();
+    let (app, lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let _u1 = create_user_token(&app, BOOTSTRAP, "u1").await;
+    let _plain = seed_mem(&lt, "personal:u1", "普通行", MemoryStatus::Active).await;
+    let ttl = lt
+        .add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:u1".into(),
+            title: None,
+            body: "带到期与触发行的正文".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: Some("2027-01-01T00:00:00Z".into()),
+            trigger_at: Some("2026-12-20T09:00:00Z".into()),
+            fired_at: Some("2026-12-20T09:00:01Z".into()),
+        })
+        .await
+        .unwrap()
+        .id;
+    // 库内读回做基准（时间字段可能被归一化，不拿字面量比）
+    let stored = lt.get(&ttl).await.unwrap().expect("播种行应在库");
+
+    let (status, _headers, bytes) =
+        raw_req(&app, "GET", "/api/users/u1/export", Some(BOOTSTRAP), "").await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(bytes).unwrap();
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &serde_json::Value| v["kind"] == "memory")
+        .collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    for v in &rows {
+        for k in ["expires_at", "trigger_at", "fired_at"] {
+            assert!(v.get(k).is_some(), "memory 行应含 {k} 键：{v}");
+        }
+        if v["id"] == ttl.as_str() {
+            assert_eq!(v["expires_at"], serde_json::json!(stored.expires_at), "{v}");
+            assert_eq!(v["trigger_at"], serde_json::json!(stored.trigger_at), "{v}");
+            assert_eq!(v["fired_at"], serde_json::json!(stored.fired_at), "{v}");
+            assert!(!v["expires_at"].is_null(), "设值行不得被导成 null");
+        } else {
+            assert!(
+                ["expires_at", "trigger_at", "fired_at"]
+                    .iter()
+                    .all(|k| v[*k].is_null()),
+                "普通行时间三字段为 null：{v}"
+            );
+        }
+    }
 }
 
 /// md 形态：头部（用户名/时间/计数）+ memory_md/transcript_md 逐条拼接。
