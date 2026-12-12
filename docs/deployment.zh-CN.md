@@ -113,7 +113,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ### 3.6 鉴权——token 账号，或 LDAP 自助
 
 - **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/app/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §2.1。
-- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §2.1；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员；须同时配 `[server] auth_token`——LDAP 段只在它之上生效，单独配置时启动校验照过、但鉴权仍是关闭态且不打任何日志，§5.2 的警告照警）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。仓内 `environments/ldap/`（osixia/openldap，127.0.0.1:1389 明文，不常驻）是测试夹具，不是生产参考——矩阵见 [testing.md](testing.zh-CN.md) §5。
+- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §2.1；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员；须同时配 `[server] auth_token`——LDAP 登录以登录态为前提，鉴权关闭 + 本段在场**启动报错**并在报错里给指引，与 `[auth.oauth]` 同一条规则）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。仓内 `environments/ldap/`（osixia/openldap，127.0.0.1:1389 明文，不常驻）是测试夹具，不是生产参考——矩阵见 [testing.md](testing.zh-CN.md) §5。
 
 ### 3.7 多团队 runbook（按序）
 
@@ -163,7 +163,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 ### 5.2 无鉴权启动警告
 
-未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时启动打一行 warn 指路 `[server] auth_token`——无鉴权亮全网卡就该有提示。配 `[server] auth_token` 或改回环监听即静默——判定只看这一个键与 bind 地址，单配 `[auth.ldap]` 块不算（§3.6）；已鉴权形态恒不警。
+未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时启动打一行 warn 指路 `[server] auth_token`——无鉴权亮全网卡就该有提示。配 `[server] auth_token` 或改回环监听即静默——判定只看这一个键与 bind 地址（单配 `[auth.ldap]` 块走不到这里——启动已先行报错，§3.6）；已鉴权形态恒不警。
 
 ### 5.3 cookie Secure 标记
 

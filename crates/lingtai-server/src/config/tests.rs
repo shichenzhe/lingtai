@@ -2285,8 +2285,8 @@ fn config_auth_ldap_unknown_key_rejected() {
 
 /// 启动装配面接线（[`effective_auth_identities`]，挂
 /// `effective_auth_token` 先例旁）：`[auth.ldap]` 非法 → 启动明确报错
-/// （六条文案透传）；合法 `[auth.ldap]` → M15 检查放行、无 auth_token
-/// 时鉴权仍关（配置面与 token 身份装配正交——认证逻辑后续 task 接线）。
+/// （六条文案透传）；合法但鉴权关闭 → 同样报错（登录态以身份表为
+/// 前提，无 bootstrap token 即无身份表）；合法 + `auth_token` → 装配放行。
 #[tokio::test]
 async fn effective_auth_identities_validates_ldap_section_at_startup() {
     let dir = tempfile::tempdir().unwrap();
@@ -2296,17 +2296,33 @@ async fn effective_auth_identities_validates_ldap_section_at_startup() {
     let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("url"), "校验文案须透传到启动报错：{msg}");
-    // 合法 → 放行（无 auth_token → 鉴权关，现状兼容）
+    // 合法但鉴权关闭（无 auth_token）→ 启动明确报错，不静默
     let cfg = parse_cfg(
         "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
              dn_template = \"uid={login},dc=example,dc=com\"\n",
     );
+    let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("[auth.ldap] 需要鉴权开启"),
+        "单配 [auth.ldap] 启动须报错并指名本段：{msg}"
+    );
+    assert!(
+        msg.contains("[server] auth_token"),
+        "报错须指路 auth_token：{msg}"
+    );
+    // 配上 bootstrap token → 装配放行（身份表在场，LDAP 登录可工作）
+    let mut cfg = parse_cfg(
+        "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+    );
+    cfg.server.auth_token = Some("tok-boot".into());
     assert!(
         effective_auth_identities(&cfg, &lt)
             .await
             .unwrap()
-            .is_none(),
-        "合法 [auth.ldap] 不触发 M15 报错；鉴权开关仍由 auth_token 决定"
+            .is_some(),
+        "合法 [auth.ldap] + auth_token 装配出身份表"
     );
 }
 

@@ -160,9 +160,9 @@ pub(crate) fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<(
 ///   报错**（[`reject_removed_auth_section`]；含迁移指引，
 ///   不做自动导入）；旧 tokens/admins 等键 TOML 解析层即拒（
 ///   旧键即拒）；单配 `[auth.oauth]` 是合法形态，放行；
-/// - `[auth.ldap]` 在场 → [`validate_ldap`] 六条启动校验（挂
-///   `effective_auth_token` 先例旁——配置错误不得静默；认证逻辑后续
-///   task 接线，本面只收配置）；
+/// - `[auth.ldap]` 在场 → [`validate_ldap`] 六条启动校验 + **鉴权须
+///   开启**（登录态以身份表为前提，鉴权关闭即报错——与 oauth 同一条
+///   配置错误不得静默的规则）；
 /// - `[auth.oauth]` 在场 → [`oauth::validate_oauth`] 启动校验（
 ///   同位挂）+ **鉴权须开启**（oauth 授权流以登录态为前提，
 ///   鉴权关闭即报错——配置错误不得静默）；
@@ -198,6 +198,16 @@ pub(crate) async fn effective_auth_identities(
                  （bootstrap 超管，openssl rand -hex 32；LDAP 表单登录〔[auth.ldap]〕\
                  同样以该 token 在场为前提——可搭配使用供普通用户登录）后\
                  重启；不需要 OAuth 请删除 [auth.oauth] 段"
+            );
+        }
+        // ldap 在场却鉴权关闭——同 OAuth：表单登录要在身份表里落
+        // 账号、签发 token，没有 bootstrap token 就没有身份表
+        if cfg.auth.as_ref().is_some_and(|a| a.ldap.is_some()) {
+            anyhow::bail!(
+                "[auth.ldap] 需要鉴权开启：LDAP 表单登录以身份表为前提（登录态 \
+                 = users 表账号 + token，无 bootstrap token 即无身份表）。请配置 \
+                 [server] auth_token（bootstrap 超管，openssl rand -hex 32）后重启；\
+                 不需要 LDAP 请删除 [auth.ldap] 段"
             );
         }
         return Ok(None);
@@ -568,9 +578,9 @@ fn wire(
         });
     // 系统观测视图装填（R8-F/M118）：auth_mode 判定序 oauth > ldap >
     // token > off——oauth 段在场即鉴权开（互锁保证，不需 token 包裹）；
-    // ldap 包进 token 在场判定（ldap-only + auth_token 缺席时
-    // effective_auth_identities 静默 Ok(None) 跑信任态，读数如实给
-    // "off"）；token 位直接读 cfg——空串已在 prepare 段被
+    // ldap 包进 token 在场判定（ldap-only + auth_token 缺席已在
+    // effective_auth_identities 报错，到不了这里——token 位在场
+    // 即鉴权开）；token 位直接读 cfg——空串已在 prepare 段被
     // effective_auth_token 拒，到达此处 Some 即有效。
     let auth_mode = if cfg.auth.as_ref().and_then(|a| a.oauth.as_ref()).is_some() {
         "oauth"
