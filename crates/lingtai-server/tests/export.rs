@@ -138,7 +138,8 @@ async fn export_download_gate() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "普通账号 403");
 }
 
-/// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节、scope 过滤生效；
+/// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节（文件头标
+/// 「未含」）、scope 过滤生效；
 /// 端点在 `/api` 树内（响应带 `x-lingtai-storage` 只读头）。
 #[tokio::test]
 async fn export_defaults_and_scope_filter() {
@@ -173,6 +174,10 @@ async fn export_defaults_and_scope_filter() {
     assert!(md.contains("alice 的导出内容样例足够长"));
     assert!(md.contains("eng 团队的导出内容样例足够长"));
     assert!(!md.contains("## transcripts"), "缺省无 T0 节");
+    assert!(
+        md.contains("- transcripts: 0 rows（未含）"),
+        "缺省不带底账——文件头如实标注「未含」：{md}"
+    );
     assert!(md.contains("type: semantic"), "frontmatter 口径与 CLI 同款");
 
     // scope 前缀过滤：只 alice
