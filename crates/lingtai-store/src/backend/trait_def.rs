@@ -1059,7 +1059,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 游标增量读事件（投递面）：`id > after_id ORDER BY id ASC LIMIT n`
     /// ——ULID 时间有序走 PK 索引免新索引；`after_id` 空串 = 从头（游标
-    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。
+    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。payload 解码
+    /// 失败按错误上抛（fail-closed，同 [`Self::list_events_by_kind`]）。
     async fn list_events_since(&self, after_id: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
     /// 重置 token（替代已移除的 v15 单列 set_user_token_hash）：

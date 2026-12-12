@@ -21,7 +21,8 @@ impl SqliteStore {
 
     /// 游标增量读事件（投递面）：`id > after_id ORDER BY id ASC LIMIT n`
     /// ——ULID 时间有序走 PK 索引；空串 after_id = 从头。payload TEXT 解码
-    /// 回 JSON 值（同 [`Self::list_events_by_kind`]；NULL 行 fail-open 空对象）。
+    /// 回 JSON 值（同 [`Self::list_events_by_kind`]；NULL → Null；解码
+    /// 失败上抛——fail-closed，与 PG 侧同口径，脏行不静默混进投递面）。
     pub(crate) fn list_events_since(
         &self,
         after_id: &str,
@@ -44,9 +45,11 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let (id, kind, actor, payload, at) = row?;
-            let payload = payload
-                .and_then(|p| serde_json::from_str(&p).ok())
-                .unwrap_or(serde_json::Value::Null);
+            let payload = match payload {
+                Some(p) => serde_json::from_str(&p)
+                    .with_context(|| format!("decode event payload for id {id}"))?,
+                None => serde_json::Value::Null,
+            };
             out.push(crate::backend::Event {
                 id,
                 kind,
