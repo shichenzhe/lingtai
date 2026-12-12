@@ -163,13 +163,13 @@ Every adapter funnels into the shared layer: segmentation at 30-minute windows /
 
 The composite map (write gates / on-write cross-checks / provenance / untrusted isolation) is [architecture.md](architecture.md) §8.4.
 
-### 6.3 Three consumption surfaces, one idempotent key
+### 6.3 Three consumption surfaces, one upsert key
 
-All three surfaces converge idempotently on the same transcript key `(owner, machine, session_id)`:
+The upsert key is `(owner, machine, session_id)` on every surface:
 
 - `lingtai session ingest`: one-shot import of stock history (`--since` / `--limit` / `--dry-run`), or `--follow` for continuous capture — each round takes the previous round's start time as its `--since` watermark (only files with a later mtime), sleeps `--follow-interval` (default 30s, valid only with `--follow`), Ctrl-C to stop; `--follow` and `--dry-run` are mutually exclusive;
 - serve `ingest_sched`: incremental scheduling — `[ingest]` agents / `interval_secs = 300` / `quiet_secs = 120`; an empty `agents` list = no spawn; the watermark reuses the dream_state key `ingest:<agent>:<path>`; emits the `ingest.scan` event;
-- the session-end hook: reports when a Claude Code session ends (§3.1) — unlike the two surfaces above it posts the raw JSONL whole file (no Redactor, no segmentation, no 24k truncation, no `at`), and its `session_id` is the bare id from its stdin JSON, without the `-wNNN` window suffix the adapter path always appends.
+- the session-end hook: reports when a Claude Code session ends (§3.1) — unlike the two surfaces above it posts the raw JSONL whole file (no Redactor, no segmentation, no 24k truncation, no `at`), and its `session_id` is the bare id from its stdin JSON, without the `-wNNN` window suffix the adapter path always appends — so its row is a **separate row that coexists** with the adapter path's rows for the same session. The first two surfaces, given the same owner, write the same rows for the same file and converge idempotently.
 
 ### 6.4 The docs channel (local documents)
 
