@@ -154,10 +154,14 @@
 | F-9 | 接受 B2 的实现偏离——client 单请求限时接到 timeout 参数，错误链上有 reqwest 超时错误的归入既有 `handoff inbox 超时（{}s）` 文案（另加一条「详情累计超预算」用例证明整次拉取有界） | 纯承载下列表请求挂死时单请求限时先到点，错误被 context 包成 `GET /api/handoffs`、不含「超时」，与 spec 的「整次 10s 有界」文案不符；归类后两道限时同一文案更如实 | 生产上 serve 挂死时手工跑 inbox 的错误文案从 `GET /api/handoffs: …` 变成 `handoff inbox 超时（10s）`（hook 侧 stderr 本就丢弃） |
 | F-10 | 四条 Minor 现在修而不是记档——另派一次收尾小修（residual-brief.md），主管自验 diff，不再起第三轮复审 | N1 是简报引入的文档失实（docs 是事实权威），N4 是全量门的偶发假红源，N3 是 prompt 文本里唯一说明 docs 形态的地方 | 偏离「终审只一次修复派单」的流程约定；多一笔代码改动，全量门须再跑一轮 |
 | F-11 | 随收尾小修一并记档的范围外观察——architecture §4.4 补交接单工具信任态 me 口径、§10 Open ledger 补 generate.rs 超限、api §1.6 的 note 值形态改为契约表述、mcp_identity.rs 文件头臂数；不修：hook 标题在超管 token 下的不准（已知边界①已覆盖）、既有里程碑编号标记 | 均为收尾小修带出的范围外观察，记档成本一行；不修项各有既有覆盖或属存量口径 | 无 |
-| **行为门与收口（G-1…G-3）** | | | |
+| **行为门与收口（G-1…G-7）** | | | |
 | G-1 | Task 9 的隔离旗标改为 `--setting-sources "" --disable-slash-commands --strict-mcp-config --mcp-config <临时> --tools "" --allowedTools mcp__lingtai`，不用 `--safe-mode`（会关掉被测服务器）也不用 `--bare`（会置 CLAUDE_CODE_SIMPLE，行为面偏离真实会话） | 与向用户承诺的隔离等价且已由 init 事件逐项核实 | 自动记忆路径仍指向 ~/.claude/projects/-private-tmp-lt-handoff-ev-work（无内置工具写不了，收尾时清掉该目录） |
 | G-2 | S3 第 1 轮判为通过线口径问题而非行为缺陷，不改工具描述或 hook 文案；补测 S4 ×5 作为「点名精度」证据 | 通过线「accept 恰 1 次」的前提是收件箱恰一张待接手，而计划自身的协议在第 1 轮放下两张；泛指指令下把待接手的都接了、每张恰一次、且明示「只做了接手」是正确行为 | 若本意是「一次只接一张」，工具描述须再加一句限定（现有描述已是「that note」） |
 | G-3 | 收口记档分两笔——spec §八 / specs README 状态 / README 特性行在合并前落在功能分支（隔离工作区内、随合并一起进 main）；里程碑 M119 两行因须引用合并哈希，在合并之后落到 main | 计划 Task 10 把四个文件写成一笔，但合并哈希只有合并后才知道；主体留在分支上可被复核 | 分支多一笔纯文档提交，main 上多一笔四行的文档提交 |
+| G-4 | 合并前不再重跑全量门——最终代码态 `701ba7d` 的那一轮（ALL PASS / 2225 通过 / 0 失败）即为合并候选 `13d7299` 的测试结论 | 其后只有一笔纯文档提交（四个 markdown 文件）；grep 核实没有任何测试或门脚本读取这四个文件（`include_str!` 的目标只有 hooks / CLAUDE-memory.md / 源码，`docs/` 字样只出现在测试数据字面量里） | 若判断有误（存在没搜到的文档读取面），合并候选带着未经该轮门验证的文档改动；可在 main 上补跑一轮兜底 |
+| G-5 | 合并步骤跳过 `git pull` | 本地 main 有意领先 origin/main 25 笔（暂不推送）；pull 最好是空操作、最坏会把远端新提交悄悄带进这次合并；合并前已核 main 仍在 `14f196c` | 若 origin/main 其实有新提交，main 要等下次 pull 才拿到（不丢） |
+| G-6 | 合并结果的测试验证以树同一性代替重跑——合并提交 `9180aaa` 的树与分支尖端 `13d7299` 逐字节相同 | 同一棵树上的重跑不提供新信息；在主检出重跑要冷构建整棵树，复用本批构建缓存又会踩「清单目录内嵌路径」的坑 | 无（树同一性是比重跑更强的证据） |
+| G-7 | 主检出里开工前留下的两份未跟踪草稿挪到仓库外备份（`/tmp/lt-handoff-stale-drafts`）而不删除 | spec 草稿与分支首个提交逐字节相同、计划草稿是订正前的旧稿，无独有内容；合并需要路径空出来 | `/tmp` 里留一份可随时删的备份 |
 
 ### 8.2 行为门读数
 
@@ -196,6 +200,7 @@ S1 $0.27 / S2 $0.31 / S3 $0.46 / S4 $1.90 / 诊断与作废 $0.09，合计约 **
 - 全量门三轮（`scripts/test-all.sh`，四段：workspace `--all-targets` / examples / clippy / fmt）均 `ALL PASS`、`EXIT rc=0`：整合前首轮（`ba00a6e`，2215 通过，708s）；整合 `main` 后（`825f3cd`，2225 通过，693s）；最终代码态（`701ba7d`，2225 通过 / 0 失败，650s）。三轮都核实过真库矩阵（PG 逃生舱 / pg_search / AGE / LDAP）确实执行，skip-warn 只有既有常设项（Neo4j 不注入、rerank URL 未设、本机无 pg_dump client）。
 - 浏览器级验证 `scripts/ui-verify.sh` 未跑：本批未改 `static/` 与 `/app`、`/login`、OAuth 授权流。
 - 终审（读码级，范围 `9ec247e..ba00a6e`）：零 Critical；五条 Important 全部修复并经范围化复审逐条确认；复审留下的四条 Minor 已随收尾小修处理。整合 `main` 的合并提交另做了词级核查（分支相对 `main` 替换或删除的原文逐段核对均为本批事实）。
+- 落点：本地 `main` 的合并提交 `9180aaa`（未推送），里程碑索引补行 `5bb8f0f`。
 
 ### 8.4 遗留与欠账
 
