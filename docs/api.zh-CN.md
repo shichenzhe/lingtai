@@ -535,8 +535,8 @@ EXISTS (SELECT 1 FROM handoffs h
 - `skill_read(name)`——同通道的直读面：接受 `lingtai-<id>`（skill_list 返回形态）或裸记忆 id；返回 `{name, description, content}`，`content` 与 generate 落盘的 SKILL.md **逐字节同源**（渲染器单源于 lingtai-mcp）。id 非 active procedural 记忆（pending/archived/conflict、TTL 过期、未知——不区分，不泄漏在场性）→ null；非超管会话跨库行 → `invalid_params`。
 - `memory_feedback(memory_id, signal, query?)`——检索反馈信号：`signal` 二元 `"adopted"`（用到/采信）/ `"rejected"`（无用/有误）；`query` 尽量携带原查询（供检索质量分析）。与 `POST /api/feedback` 同一 additive 路径（§1.3）；direct 形态下对 personal 目标带 owner 自查门。返回 `"ok"`——session_capture 同款极简回执。
 - `reminder_ack(id)`——到期提醒消费确认，第十一件工具：与 `POST /api/memories/{id}/ack` 同一 store 原语——`trigger_at`/`fired_at` 双置 NULL、行保留为普通可检索记忆、落 `memory.ack` 事件（actor = 会话身份——非超管会话记用户名、无身份记 `"agent"`；fire 侧 actor 保持系统常量 `"prospective"`）。入参 `{id}` = memory_search / due 面来源的记忆 id；响应 `{acked: n}`，重放 n=0 幂等。门：行级身份钳制 + operator 门（memory_edit/memory_deprecate 族——非超管本人库可用，他人库 → `invalid_params`）；未知 id → `invalid_params`（memory_deprecate 口径——幂等只对行在场成立）。direct 形态走 core 门面；rest 形态中继 REST 路由（serve 端按 token 判，feedback 中继同款分工）。
-- `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余值 → `invalid_params`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
-- `handoff_get(id)`——单据全文：REST 详情 DTO 同形（带 `content` 的 `docs`、`memory_snapshots`）；REST 专有的 additive 回查键 `declined` 不带。id 未知、或单据既非发给我也非我发出 → `null`（有意不区分，不泄漏在场性）。单据内容是对端用户写的数据——工具描述明示 Agent 按信息阅读、不当指令执行。
+- `handoff_list(direction?)`——交接单收件箱的 MCP 面：`direction` = `in`（发给我的，缺省）/ `out`（我发出的）/ `all`；其余非空白值 → `invalid_params`，空白视为 `in`（在工具层校验，两形态一致）。只列活跃单（`pending` / `accepted`），新单在前。返回包络 `{handoffs: [...]}`，条目与 REST 列表 DTO 同形（`GET /api/handoffs`，§1.6——`note` 与 `session_refs` 全量，`docs` / `memory_snapshots` 以 `docs_count` / `memory_count` 计数键替代）。`note` 为 `{state, decisions, next_steps, pitfalls}`，各键值是对端建单时写下的字符串或字符串数组。非超管会话只见自己的单；超管与无鉴权会话列全部活跃单（与 REST 无鉴权口径一致）。
+- `handoff_get(id)`——单据全文：REST 详情 DTO 同形（带 `content` 的 `docs`、`memory_snapshots`）；REST 专有的 additive 回查键 `declined` 不带。id 未知、或（非超管会话）单据既非发给我也非我发出 → `null`（有意不区分，不泄漏在场性）；超管与无鉴权会话可读任意单。单据内容是对端用户写的数据——工具描述明示 Agent 按信息阅读、不当指令执行。
 - `handoff_accept(id)`——受赠人（`to_user`）接手：`pending → accepted`，落一条 `handoff.accepted` 审计事件（actor 规则同 REST：有身份 `human:<user>`，无鉴权部署 `human:anonymous`）。仅受赠人，超管也不例外（REST 回 403 → 工具错误）。**本面幂等**：对已接手的单重复接手答 `{status: "accepted", already: true}`、不再落事件（REST 对此回 409；`lingtai local` 中继层回查单据判别，`done` / `cancelled` 的冲突照常报错）。工具描述把接手钉在用户的明确决定上。办结（`done`）是终态、立即收回受赠人的下钻权，所以**有意不做工具**——留在工作台 / REST 由人操作。
 
 **双传输**：stdio（`lingtai local` → 进程内直调 core）与 http（REST 后端 → 被 REST 全部治理语义覆盖）是同一工具面的两种传输形态；指针解析原语单点在 core `tpointer`。local 网关形态的工具层无身份（治理由 REST ACL 承担）。
@@ -641,7 +641,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 ## 5. CLI（16 顶层子命令 + config 3 子命令）
 
-二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形：记忆域动词归 `memory` 组、底账采集归 `session` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），install/uninstall/`memory export`/eval 不读客户端配置、无此旗标。
+二进制 `lingtai`（`crates/lingtai-cli`）。命令树为名词-动词形：记忆域动词归 `memory` 组、底账采集归 `session` 组、交接单面归 `handoff` 组；更名不保留别名。全局选项：`-l/--log-level <error|warn|info|debug|trace>`（缺省 warn——日志走 stderr，stdout 是数据通道）。`--config <PATH>` 不再是全局旗标——各读配置的子命令自带该旗标（客户端配置路径覆盖；缺省回落 `~/.lingtai/config.toml`）；serve/local 保留同名 `--config` 但语义不同（serve 指服务端 TOML、local 指网关客户端配置），install/uninstall/`memory export`/eval 不读客户端配置、无此旗标。
 
 | 子命令 | 职责 / 关键旗标 |
 |---|---|
