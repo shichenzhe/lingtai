@@ -277,4 +277,23 @@ async fn export_with_transcripts_truncation() {
     assert!(md.contains("session_id: s1"));
     assert!(md.contains("truncated: true"), "截断如实标注");
     assert!(md.contains("chars_total: 120"), "原始长度标注");
+
+    // 带范围过滤 + 附带底账：文件头明示底账跨全部 owner、不受范围过滤
+    let resp = req(
+        &app,
+        "GET",
+        "/api/export?scope=personal%3Aalice&with_transcripts=1",
+        &ui_root(),
+        "",
+    )
+    .await;
+    let md = body_string(resp).await;
+    assert!(
+        md.contains("scope filter: personal:alice"),
+        "文档头列出范围：{md}"
+    );
+    assert!(
+        md.contains("transcripts: 1 rows（全部所有者，不受 scope 过滤）"),
+        "附带底账时文档头明示跨 owner：{md}"
+    );
 }
