@@ -371,7 +371,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `mcp.skills_supply` | true | MCP skills 供给面（SEP-2640）：全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe——客户端只见纯工具面形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变 |
+| `mcp.skills_supply` | true | MCP skills 供给面（SEP-2640）：全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe，四个供给方法直接请求也答 `method_not_found`（-32601）——客户端只见纯工具面形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变 |
 
 姿态注记：
 

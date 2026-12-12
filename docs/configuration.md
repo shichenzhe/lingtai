@@ -371,7 +371,7 @@ One key. The whole section is optional — absent = the default posture (zero dr
 
 | Section.key | Default | Description |
 |---|---|---|
-| `mcp.skills_supply` | true | The MCP skills supply face (SEP-2640): every active procedural memory (TTL-expired excluded) is projected as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read` (face semantics in [api.md](api.md) §3.1); supply-face changes light the `notifications/resources/list_changed` / `notifications/resources/updated` subscription notifications. `false` = the capability advertisement drops skills / resources / list_changed / subscribe wholesale — clients see the tools-only posture (the enterprise self-review scenario: supply-side content governance). The tool wire is unchanged either way |
+| `mcp.skills_supply` | true | The MCP skills supply face (SEP-2640): every active procedural memory (TTL-expired excluded) is projected as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read` (face semantics in [api.md](api.md) §3.1); supply-face changes light the `notifications/resources/list_changed` / `notifications/resources/updated` subscription notifications. `false` = the capability advertisement drops skills / resources / list_changed / subscribe wholesale, and all four supply methods answer `method_not_found` (-32601) even when asked directly — clients see the tools-only posture (the enterprise self-review scenario: supply-side content governance). The tool wire is unchanged either way |
 
 Posture notes:
 

@@ -130,9 +130,9 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 | 5 | 个人导出 jsonl | `memory_jsonl` 缺 `expires_at` / `trigger_at` / `fired_at` 三键，rustdoc 却写「全字段」 | 补三键 |
 | 6 | 导出面提示 | 导出页勾选框与文件头都没有「底账不受 scope 过滤」的提示 | 页内提示 + 文件头标注 + i18n 键 |
 | 7 | 档案清空 | 两后端 `COALESCE` 把 `""` 原样落库；没有任何测试钉住这个行为 | `CASE WHEN` 空串落 NULL；存量 `""` 行读回仍是空串，下次保存即归位，不做迁移 |
-| 8 | 事件 payload 解码失败 | SQLite fail-open 折成 `Null`；PG 列是 JSONB，不可能存坏值 | SQLite 同 PG 口径上抛。记档风险：脏行只在库被外部改写时出现，出现后投递游标停在该行并每轮报错——有意的响亮失败 |
-| 9 | `-p` 守卫 | `contains("-p")` / `NOT LIKE '%-p%'` 会误伤键名里「横线 + p」的普通会话（如 `my-plugin-w001`） | 只排除 `-p` + 恰三位数字 + 结尾或 `-`；PG 改正则。段索引启动时全量重建，重启后此前被误排除的段自动入索引 |
-| 10 | scope 含逗号 | 校验只查前缀与 unit 非空；仓内没有任何测试或写入方产出带逗号的 scope | `NewMemory::validate` 拒逗号并给专名文案；不动 MCP 工具描述（wire 冻结） |
+| 8 | 事件 payload 解码失败 | SQLite fail-open 折成 `Null`；PG 列是 JSONB，不可能存坏值 | SQLite 同 PG 口径上抛。记档风险：脏行只在库被外部改写时出现，出现后读到它的消费面都会卡住（影响面四条与取舍见 §八）——有意的响亮失败 |
+| 9 | `-p` 守卫 | `contains("-p")` / `NOT LIKE '%-p%'` 会误伤键名里「横线 + p」的普通会话（如 `my-plugin-w001`） | 只排除 `-p` + 恰三位数字 + 结尾或 `-`；PG 改正则。BM25 段索引启动时全量重建，重启后此前被误排除的段自动回到 BM25 召回；它们的段向量当初没写入、也没有回填通道，向量召回仍是空的（欠账，见 §八） |
+| 10 | scope 含逗号 | 校验只查前缀与 unit 非空；仓内没有任何测试或写入方产出带逗号的 scope | `NewMemory::validate` 拒逗号并给专名文案；不动 MCP 工具描述（wire 冻结）。实施中独立审查发现回归：存量带逗号的行因此永远改不了——补了豁免，scope 原样带过的更新照常放行 |
 | 11 | `config set auth_token` | 回显原值，等于把凭据明文打回终端 | `auth_token` 走 `mask_secret`（与 `config show`、login 确认行同源） |
 | 12 | `engine.rs` 体量 | 生产代码 2121 行，逼近 2000 行上限 | 沿既有 `engine/engine_stages.rs` 先例，机械平移六个 `stage_*` 方法 |
 | 13 | 注释与 CLI help | `local`、`memory` 组、`config set` 的 help 滞后；三处 scope help 写「缺省 personal:default」而实际不传 = 不过滤；七处「advisory lock 实例级」与 PG17 实测（按 database 隔离）不符；`engine.rs` 两处状态可见集注释停在 R-B15-1 之前 | 逐处改文案，不动代码 |

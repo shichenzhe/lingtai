@@ -474,8 +474,9 @@ interval_secs = 3600        # 清理循环间隔（秒；钳 ≥60——清理�
 [mcp]
 skills_supply = true        # skills 供给开关：active procedural 记忆投影为
                             # skills/resources 面供客户端发现加载；false =
-                            # 关闭 skills/resources capability 广告（企业
-                            # 自审场景的来源管控——客户端只见工具面）
+                            # 关闭 skills/resources capability 广告，四个供给
+                            # 方法直接请求也答 method_not_found（企业自审场景
+                            # 的来源管控——客户端只见工具面）
 
 [prospective]
 scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：trigger_at 到期
