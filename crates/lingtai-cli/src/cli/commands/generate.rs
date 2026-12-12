@@ -664,9 +664,9 @@ async fn fetch_project_shared(
 
 /// 交接单渲染视图（spec §5）：generate 经 REST 拉取的列表/详情 DTO 投影
 /// 出的最小渲染面——与存储层 `HandoffRecord` 分离（渲染视图 vs 存储记录，
-/// plan 类型一致性裁定）。note 四字段取字符串原值（缺键/非字符串 → 空串，
-/// 渲染层「（无）」占位）；行宽截断与空白归一在渲染层（与标题
-/// 归一同一防线位置）。
+/// plan 类型一致性裁定）。note 四字段按「字符串或字符串数组」契约两形态
+/// 并取（[`note_field`]；其余形态 → 空串，渲染层「（无）」占位）；行宽截断
+/// 与空白归一在渲染层（与标题归一同一防线位置）。
 pub(crate) struct HandoffDigest {
     /// 单据 id（ULID）——accept/done 等动作面的引用键
     pub(crate) id: String,
@@ -792,17 +792,25 @@ fn handoff_route_matches(
     dim(to_machine, machine) && dim(to_agent, agent)
 }
 
+/// note 键值契约 = 字符串或字符串数组（工作台建单写数组、REST 调用方多写
+/// 字符串）——两形态并取；其余形态 → 空串（渲染层「（无）」占位）。
+fn note_field(note: &serde_json::Value, key: &str) -> String {
+    match note.get(key) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// 列表行 + 详情 docs 名单 → 渲染视图。from 工作位标注按
 /// `user@machine/agent` 组装（缺省段省略；空白段视为缺省）；note 四字段
 /// 取字符串原值（缺键/非字符串 → 空串——建单面四键齐约束仅覆盖合法行，
 /// 脏行防御）；可下钻会话数 = session_refs 数组长度（非数组形态计 0）。
 fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
-    fn field(note: &serde_json::Value, key: &str) -> String {
-        note.get(key)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    }
     fn seg(v: &Option<String>) -> Option<&str> {
         v.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
@@ -818,10 +826,10 @@ fn handoff_digest(row: &HandoffListRow, docs: Vec<String>) -> HandoffDigest {
     HandoffDigest {
         id: row.id.clone(),
         from,
-        state: field(&row.note, "state"),
-        decisions: field(&row.note, "decisions"),
-        next_steps: field(&row.note, "next_steps"),
-        pitfalls: field(&row.note, "pitfalls"),
+        state: note_field(&row.note, "state"),
+        decisions: note_field(&row.note, "decisions"),
+        next_steps: note_field(&row.note, "next_steps"),
+        pitfalls: note_field(&row.note, "pitfalls"),
         docs,
         sessions: row.session_refs.as_array().map_or(0, Vec::len),
     }
@@ -2780,6 +2788,62 @@ mod tests {
         // docs name 换行归一 + 会话数 0 照实
         assert!(md.contains("- 随单文档: doc name"), "{md}");
         assert!(md.contains("- 可下钻会话: 0 个"), "{md}");
+    }
+
+    /// note 键值契约 = 字符串或字符串数组（工作台建单写数组、REST 调用方
+    /// 多写字符串）——摘要两形态并取：数组条目以换行相接进摘要原值，渲染层
+    /// 空白归一成单行。存量缺陷回归：此前数组一律落空串，工作台发的单在
+    /// 注入段四键全空。
+    #[test]
+    fn handoff_digest_reads_both_string_and_array_note_fields() {
+        let row = |note: serde_json::Value| HandoffListRow {
+            id: "01HX0000000000000000000000".into(),
+            from_user: "alice".into(),
+            from_machine: Some("mac-a".into()),
+            from_agent: None,
+            to_user: "default".into(),
+            to_machine: None,
+            to_agent: None,
+            note,
+            session_refs: serde_json::json!([]),
+        };
+        let array_form = handoff_digest(
+            &row(serde_json::json!({
+                "state": ["现状一。", "现状二。"],
+                "decisions": [],
+                "next_steps": "下一步明确。",
+                "pitfalls": [1, null],
+            })),
+            vec![],
+        );
+        assert_eq!(array_form.state, "现状一。\n现状二。", "数组条目以换行相接");
+        assert_eq!(
+            array_form.decisions, "",
+            "空数组落空串（渲染层「（无）」占位）"
+        );
+        assert_eq!(array_form.next_steps, "下一步明确。", "字符串形态原值不变");
+        assert_eq!(array_form.pitfalls, "", "非字符串条目跳过");
+
+        let string_form = handoff_digest(
+            &row(serde_json::json!({
+                "state": "现状。", "decisions": "决策。",
+                "next_steps": "下一步。", "pitfalls": "坑。"
+            })),
+            vec![],
+        );
+        assert_eq!(string_form.state, "现状。");
+
+        // 渲染面：数组条目归一成单行，不携带换行
+        let md = render_agents_md(
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            std::slice::from_ref(&array_form),
+        );
+        assert!(md.contains("- state: 现状一。 现状二。"), "{md}");
+        assert!(md.contains("- decisions: （无）"), "{md}");
     }
 
     /// 交接单建单体夹具（run 级路由矩阵用）：from 侧 alice/carol 等
