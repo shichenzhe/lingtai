@@ -199,6 +199,28 @@ async fn api_roundtrip() {
     assert!(resp.status().is_client_error());
 }
 
+/// scope 含逗号拒写：400 + 专名文案（查询面 `scope=` 按逗号切分，
+/// 带逗号的行无法被单值过滤命中）。
+#[tokio::test]
+async fn memory_scope_with_comma_rejected() {
+    let dir = DataDir::new();
+    let app = build_router(test_state(dir.path()));
+    let resp = post_json(
+        &app,
+        "/api/memories",
+        r#"{"type":"feedback","body":"回答一律用中文","scope":"team:eng,ops"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp.into_body()).await).unwrap();
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("scope must not contain ','")),
+        "400 文案须点明逗号：{v}"
+    );
+}
+
 #[tokio::test]
 async fn capture_transcript_lands_in_table() {
     let dir = DataDir::new();

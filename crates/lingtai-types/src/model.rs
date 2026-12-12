@@ -177,6 +177,14 @@ impl NewMemory {
                 self.scope
             )));
         }
+        // 逗号是查询面 `scope=` 的多值分隔符——带逗号的行落库后无法被
+        // 单值过滤命中，落库即拒
+        if self.scope.contains(',') {
+            return Err(CoreError::Invalid(format!(
+                "scope must not contain ',' (the scope= filter splits on commas), got {:?}",
+                self.scope
+            )));
+        }
         if !(0.0..=1.0).contains(&self.confidence) {
             return Err(CoreError::Invalid(format!(
                 "confidence must be within [0.0, 1.0], got {}",
@@ -690,6 +698,37 @@ mod tests {
         );
         assert!(base("project:").validate().is_err(), "空段仍拒");
         assert!(base("project").validate().is_err(), "无冒号仍拒");
+    }
+
+    /// scope 含逗号拒写：逗号是查询面 `scope=` 的多值分隔符，带逗号的
+    /// 行落库后无法被单值过滤命中——校验给专名文案（与「前缀不对」
+    /// 的文案区分开）。
+    #[test]
+    fn new_memory_rejects_scope_with_comma() {
+        let m = NewMemory {
+            type_: MemoryType::Semantic,
+            scope: "team:eng,ops".into(),
+            title: None,
+            body: "连接池耗尽用 pgbouncer 缓解。".into(),
+            confidence: 0.5,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        };
+        let err = m.validate().unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Invalid(s) if s.contains("scope must not contain ','")),
+            "{err:?}"
+        );
+        // 多段子 scope 的冒号分隔不受影响
+        let ok = NewMemory {
+            scope: "personal:alice:lingtai".into(),
+            ..m
+        };
+        assert!(ok.validate().is_ok());
     }
 
     #[test]
