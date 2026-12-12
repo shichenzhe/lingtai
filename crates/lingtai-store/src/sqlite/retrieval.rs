@@ -488,8 +488,9 @@ impl SqliteStore {
         }
         let conn = self.inner.conn.lock().unwrap();
         // 过滤判定：段行按 id 命中后——占位（machine/session NULL）直过，
-        // 真实行按 owner 等值 + at 闭区间（界在场才有子句，None = 无谓词；
-        // at 为 TEXT RFC3339 串比较，与时间区间谓词同口径）。
+        // 真实行按 owner 等值 + 未清理 + at 闭区间（界在场才有子句，None =
+        // 无谓词；at 为 TEXT RFC3339 串比较，与时间区间谓词同口径）。已清理
+        // 的段行向量行可能还在（摘索引失败 / 升级前存量），不得占名额。
         // prepare_cached 按最终 SQL 串缓存（四形态：无界/仅下/仅上/双界）。
         let (since_v, until_v) = match range {
             Some(r) => (r.since.clone(), r.until.clone()),
@@ -497,7 +498,8 @@ impl SqliteStore {
         };
         let mut check_sql = String::from(
             "SELECT 1 FROM transcripts WHERE id = ?1 \
-             AND ((machine IS NULL AND session_id IS NULL) OR (owner = ?2",
+             AND ((machine IS NULL AND session_id IS NULL) \
+                 OR (owner = ?2 AND purged_at IS NULL",
         );
         let mut n = 2usize;
         if since_v.is_some() {

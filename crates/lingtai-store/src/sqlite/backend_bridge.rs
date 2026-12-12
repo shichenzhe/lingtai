@@ -383,7 +383,7 @@ impl StoreBackend for SqliteStore {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         let (owner, machine) = (owner.to_string(), machine.to_string());
         let (sids, now) = (session_ids.to_vec(), now_rfc3339.to_string());

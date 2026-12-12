@@ -2155,6 +2155,66 @@ async fn backfill_embeds_missing_transcript_vectors_without_duplicating_docs() {
     assert_eq!((again.embedded, again.segments_embedded), (0, 0));
 }
 
+/// 段行已清理（正文清空）而索引里还留着它的文档或向量时——摘索引失败、
+/// 升级前孤儿清理留下的存量——段检索通道不出命中：出了就是片段为空的
+/// 命中，还占名额。在场段照常命中。
+#[tokio::test]
+async fn transcript_search_never_returns_purged_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let server = any_embedding_server().await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+    let nt = |session_id: &str, content: &str| NewTranscript {
+        owner: "o1".into(),
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: session_id.into(),
+        agent: "claude-code".into(),
+        content: content.into(),
+        untrusted: false,
+    };
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: true,
+        ..SearchTuning::default()
+    });
+    let gone = lt
+        .capture_transcript(&nt("s-gone", "已清理段正文，关键词松果"))
+        .await
+        .unwrap()
+        .record;
+    let live = lt
+        .capture_transcript(&nt("s-live", "在场段正文，关键词松果"))
+        .await
+        .unwrap()
+        .record;
+    // 只 tombstone、不摘索引（直调存储——模拟摘索引失败 / 升级前的存量）
+    lt.store
+        .tombstone_transcript_sessions(
+            "o1",
+            "mac1",
+            &["s-gone".to_string()],
+            "2026-12-13T00:00:00.000000000Z",
+        )
+        .await
+        .unwrap();
+    assert!(
+        lt.search
+            .transcript_index_search("松果", "o1", 10)
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == gone.id),
+        "前提：段索引文档还在"
+    );
+
+    let hits = lt.transcript_search("松果", "o1", 10, None).await.unwrap();
+    let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert!(ids.contains(&live.id.as_str()), "在场段照常命中：{ids:?}");
+    assert!(
+        !ids.contains(&gone.id.as_str()),
+        "已清理段不出命中：{ids:?}"
+    );
+}
+
 /// 段行在嵌入期间被重采删除（DELETE+INSERT 换 id）后，回填手里还攥着扫描
 /// 时读到的旧记录：按旧 id 写向量不得凭空造出占位行（machine/session_id
 /// NULL）——占位行会让底账整批解码失败，SQLite 形态重新开门面直接起不来。
@@ -5247,7 +5307,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::tombstone_transcript_sessions(
             self.inner.as_ref(),
             owner,

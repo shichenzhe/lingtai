@@ -428,14 +428,16 @@ pub trait StoreBackend: Send + Sync {
     /// 未提炼）不适用**——docs 摄取孤儿清理的触发是事实源消失（源文件已删，原文
     /// 客观不存在，tombstone 是诚实记录；派生记忆不动由调用方语义保证）。
     /// 仅触达 `purged_at IS NULL` 行（幂等：已 tombstone 行不重写、值稳定，
-    /// 口径同保留期候选谓词）；返回新 tombstone 行数（0 = 无命中或均已清）。
+    /// 口径同保留期候选谓词）；返回新 tombstone 的行 id（按 `session_ids`
+    /// 的给出顺序；空 = 无命中或均已清）。调用方须对返回的 id 做索引
+    /// 联动——走门面 `Lingtai::tombstone_transcript_sessions`，联动收在那里。
     async fn tombstone_transcript_sessions(
         &self,
         owner: &str,
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64>;
+    ) -> anyhow::Result<Vec<String>>;
 
     /// per-user 导出投影（GDPR Art.20 可携带权的数据面
     /// 底座，见 [`ExportBundle`]）：memories = `personal:<username>` 的

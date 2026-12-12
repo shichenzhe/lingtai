@@ -470,6 +470,21 @@ impl Lingtai {
         self.ledger_svc().deindex_transcript(id).await
     }
 
+    /// 按会话键 tombstone 段行并同步出索引（段向量行 + 段索引文档），
+    /// 返回被 tombstone 的行 id。docs 孤儿清理走这里——索引联动收在
+    /// 记忆域（[`LedgerService::tombstone_sessions`]），调用方漏不掉。
+    pub async fn tombstone_transcript_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.ledger_svc()
+            .tombstone_sessions(owner, machine, session_ids, now_rfc3339)
+            .await
+    }
+
     /// 按 id 读取记忆（命中时顺带刷新 last_accessed_at）。
     pub async fn get(&self, id: &str) -> Result<Option<Memory>> {
         self.mem_svc().get(id).await

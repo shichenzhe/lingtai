@@ -469,7 +469,7 @@ impl PgStore {
              FROM transcript_vectors v
              JOIN transcripts t ON t.id = v.transcript_id
              WHERE (t.machine IS NULL AND t.session_id IS NULL)
-                OR (t.owner = $2",
+                OR (t.owner = $2 AND t.purged_at IS NULL",
         );
         let (since_v, until_v) = match range {
             Some(r) => (r.since_dt(), r.until_dt()),

@@ -95,32 +95,34 @@ impl SqliteStore {
     /// （docs 孤儿清理是单文件数行的小批量面，非批量保留清理——
     /// 免 IN 占位符拼装）；`purged_at IS NULL` 门 = 幂等（已 tombstone 行
     /// 不重写、`purged_at` 值稳定）。行不存在（清理先于任何成功摄取的
-    /// 竞态）= 0 受影响行，非错误。
+    /// 竞态）= 不产出 id，非错误。
     pub(crate) fn tombstone_transcript_sessions(
         &self,
         owner: &str,
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         if session_ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let conn = self.inner.conn.lock().unwrap();
-        let mut n = 0u64;
+        let mut ids = Vec::new();
         for sid in session_ids {
-            n += u64::try_from(
-                conn.execute(
+            let id: Option<String> = conn
+                .query_row(
                     "UPDATE transcripts SET content = '', purged_at = ?4
                      WHERE owner = ?1 AND machine = ?2 AND session_id = ?3
-                       AND purged_at IS NULL",
+                       AND purged_at IS NULL
+                     RETURNING id",
                     params![owner, machine, sid, now_rfc3339],
+                    |r| r.get(0),
                 )
-                .context("tombstone transcript sessions")?,
-            )
-            .context("tombstone 行数计数溢出")?;
+                .optional()
+                .context("tombstone transcript sessions")?;
+            ids.extend(id);
         }
-        Ok(n)
+        Ok(ids)
     }
 
     /// per-user 导出投影（trait 文档同语义）：memories =

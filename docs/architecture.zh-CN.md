@@ -1030,6 +1030,7 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
 - **三机制**（AML 消融背书；日期标注与框架标签经 `transcript_render = "full"` 缺省开，只有邻段扩展以 `adjacent_w` 缺省 0 选择性开启）：日期标注（自然日期前缀 + 相对表达标注，确定性规则——`timeannot` 单点）、邻段扩展（`adjacent_w`，±w 邻段随附不占 top_k 名额）、框架标签（`<past_conversation index="k">` 包裹——对消费模型兼有注入防护红利）。消融读数与缺省去留裁定：testing.zh-CN.md §2.1。第四个机制——会话级两级重排（`session_weight`）——消融 −0.38pp 判负且业界七产品零采纳，已移除。
 - **双层按需机制**：服务端瀑布（「提炼层命中不足再查原文层」）否决——充分性判定不可靠（starwingMem 同场景 LLM 充分性判定的 72%/64% 假阴性一手证据），且高置信不完整的 silent miss 恰不触发降级。落地形态 = 服务端**并列返回 + 分层排序 + 独立预算**，叠加 agent 侧**指针下钻**（`memory_search` → `source_view` 走 `lt:t:` 指针族，MemGPT/ReFind 脉络）——两者记为一个互补的双层按需机制。
 - 写面：`POST /api/transcripts`（api.md §1.4）是 additive 的 REST 写入口（eval 管线/自举形态）；owner 由身份解析强制，不可客户端声明。
+- **已清理的段不出命中**：段行被 tombstone（保留期清理、docs 孤儿清理）时同步出索引——段向量行与段索引文档一起摘（门面 `deindex_transcript` / `tombstone_transcript_sessions`）。读侧另有一道兜底：摘索引失败、或修复前留下的存量向量行，`transcript_knn` 在两后端都按 `purged_at IS NULL` 过滤，通道回读到已清理的行直接丢弃，不出片段为空的命中。残留的向量行无害但不回收（没有自愈面）。
 
 ### 6.7 MCP skills 供给面
 
@@ -1437,7 +1438,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - **transcripts 租户隔离**：
   - **default_user 同名冲突**——配置为具名 owner 同名值时同落 `personal:alice`，audit 反解恒取 default、画像单键后写覆盖（版本链留痕可回滚）；
   - **/mcp 共享 default 租户**——经工具层钳制收窄：非超管直挂会话的采集 owner 被钳制为本人 sub 落本人账；恒落 default 的只剩超管/无鉴权直挂会话〔不带钳制身份〕，其 rewrite 联动跨库全量命中（撞键面 = 超管/无鉴权面）。
-- **docs 摄取孤儿清理**（仅 serve 调度面，语义见 [docs/integrations.md](integrations.zh-CN.md) §6.4）：diff 域收口在本轮成功扫描且目录在场的 root 内——root 移出配置、扫描失败、root 目录本身不在场（挂载抖动/网络盘/整体删除不可分辨）均为观测缺失非文件消失，不清（防「关掉 docs 扫描 = 抹全部 transcripts」与整域 tombstone 致全部行 id 翻新、既存 `lt:t:` 指针集体悬空）；升级前旧水位无会话清单容缺跳过（abs → session_id 不可逆，该文件重摄取一次后纳入）；保留两档豁免（被引用/未提炼）不适用——触发是事实源消失而非保留期，派生记忆不动、`lt:t:` 指针消费面回 purged 占位。
+- **docs 摄取孤儿清理**（仅 serve 调度面，语义见 [docs/integrations.md](integrations.zh-CN.md) §6.4）：diff 域收口在本轮成功扫描且目录在场的 root 内——root 移出配置、扫描失败、root 目录本身不在场（挂载抖动/网络盘/整体删除不可分辨）均为观测缺失非文件消失，不清（防「关掉 docs 扫描 = 抹全部 transcripts」与整域 tombstone 致全部行 id 翻新、既存 `lt:t:` 指针集体悬空）；升级前旧水位无会话清单容缺跳过（abs → session_id 不可逆，该文件重摄取一次后纳入）；保留两档豁免（被引用/未提炼）不适用——触发是事实源消失而非保留期，派生记忆不动、`lt:t:` 指针消费面回 purged 占位。被 tombstone 的段同步出索引（段向量行 + 段索引文档，走门面 `tombstone_transcript_sessions`）——只标记不摘索引，已删文档的段会继续占段检索两路的名额。
 - **pg_search 形态**：
   - TopK 两列 (score,id) 下推 0.27.0 不支持（tiebreak 在 Rust 侧）；pdb.jieba 把空格作 token（查询侧必须预分词数组，已内化）；
   - paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；

@@ -1080,7 +1080,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::tombstone_transcript_sessions(
             self.inner.as_ref(),
             owner,

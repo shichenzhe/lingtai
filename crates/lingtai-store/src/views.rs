@@ -454,7 +454,7 @@ impl TranscriptsRef<'_> {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         self.inner
             .tombstone_transcript_sessions(owner, machine, session_ids, now_rfc3339)
             .await

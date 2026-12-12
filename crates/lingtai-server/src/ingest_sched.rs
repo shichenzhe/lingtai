@@ -538,8 +538,9 @@ fn under_root(abs: &str, root: &str) -> bool {
 ///   会被判全域消失，全部行 id 翻新致既存 `lt:t:` 指针集体悬空）；
 /// - **v1 旧水位**（无会话清单，brief Step 1-① 容缺裁定）。
 ///
-/// tombstone 只发生在 root 在场可扫而文件消失时（放回可自愈）。返回
-/// 清理文件数。
+/// tombstone 只发生在 root 在场可扫而文件消失时（放回可自愈）；被
+/// tombstone 的段同步出索引（段向量行 + 段索引文档，同保留期清理）。
+/// 返回清理文件数。
 async fn cleanup_removed_docs_sources(
     lt: &lingtai_memory::Lingtai,
     machine: &str,
@@ -560,10 +561,13 @@ async fn cleanup_removed_docs_sources(
         let Some(sessions) = sessions else {
             continue; // v1 旧水位容缺：无清单不猜（abs → session 不可逆）
         };
+        // 走门面而不直调存储：tombstone 的索引联动（段向量行 + 段索引
+        // 文档）收在门面里，直调存储会漏——留着的话已删文档的段继续占
+        // 段检索两路的名额
         let tombstoned = lt
-            .store
             .tombstone_transcript_sessions("default", machine, &sessions, &now)
-            .await?;
+            .await?
+            .len();
         lt.store.delete_dream_state(&key).await?;
         cleaned += 1;
         tracing::warn!(
@@ -614,6 +618,110 @@ mod tests {
         assert!(
             under_root(&format!("/a{sep}"), &format!("/a{sep}")),
             "尾分隔 root"
+        );
+    }
+
+    /// docs 源文件被删 → 孤儿清理 tombstone 其段行，并同步摘掉段向量行与
+    /// 段索引文档。只 tombstone 不摘索引的话，已删文档的段继续占段检索
+    /// 两路的名额，命中后回读到的是正文已清空的行——片段为空的命中。
+    #[tokio::test]
+    async fn docs_orphan_cleanup_deindexes_tombstoned_segments() {
+        use lingtai_llm::EmbedCfg;
+        use lingtai_search::vector::Embedder;
+        use lingtai_types::model::NewTranscript;
+        use std::collections::HashSet;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lt = lingtai_memory::Lingtai::open_with_dims(dir.path(), 2).unwrap();
+        let emb = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": [0.9, 0.1]}]
+            })))
+            .mount(&emb)
+            .await;
+        lt.set_embedder(Some(
+            Embedder::new(&EmbedCfg {
+                base_url: emb.uri(),
+                model: "test-embed-model".into(),
+                api_key: None,
+                dims: None,
+                query_prefix: None,
+            })
+            .unwrap(),
+        ));
+        let seg = lt
+            .capture_transcript(&NewTranscript {
+                owner: "default".into(),
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: "docs/a-w001".into(),
+                agent: "docs".into(),
+                content: "孤儿清理取证段正文，关键词松果".into(),
+                untrusted: false,
+            })
+            .await
+            .unwrap()
+            .record;
+        let key = format!(r#"{DOCS_WM_PREFIX}{}/root/a.md"#, dir.path().display());
+        lt.store
+            .set_dream_state(&key, r#"1700000000:42;["docs/a-w001"]"#)
+            .await
+            .unwrap();
+        // 前提：两路都命中这一段
+        assert_eq!(
+            lt.search
+                .transcript_index_search("松果", "default", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            lt.store
+                .transcript_knn(&[0.9, 0.1], 10, "default", None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // root 在场可扫、文件不在扫描集 → 孤儿
+        let scanned = vec![(format!("{}/root", dir.path().display()), HashSet::new())];
+        assert_eq!(
+            cleanup_removed_docs_sources(&lt, "mac1", &scanned)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let rows = lt
+            .store
+            .get_transcripts_by_ids(std::slice::from_ref(&seg.id))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "行留驻");
+        assert!(rows[0].purged_at.is_some(), "段行已 tombstone");
+        assert!(
+            lt.store.get_dream_state(&key).await.unwrap().is_none(),
+            "水位键已抹"
+        );
+        assert!(
+            lt.search
+                .transcript_index_search("松果", "default", 10)
+                .unwrap()
+                .is_empty(),
+            "段索引文档摘掉"
+        );
+        assert!(
+            lt.store
+                .transcript_knn(&[0.9, 0.1], 10, "default", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "段向量行摘掉"
         );
     }
 }

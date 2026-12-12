@@ -1299,7 +1299,9 @@ impl SearchEngine {
             .await?;
         let by_id: HashMap<String, TranscriptRecord> =
             rows.into_iter().map(|r| (r.id.clone(), r)).collect();
-        fused.retain(|(id, _)| by_id.contains_key(id));
+        // 已清理的段不出命中：索引里若残留它的文档或向量（摘索引失败、
+        // 升级前孤儿清理留下的存量），回读到的是正文已清空的行
+        fused.retain(|(id, _)| by_id.get(id).is_some_and(|r| r.purged_at.is_none()));
         if fused.is_empty() {
             return Ok(Vec::new());
         }
