@@ -120,9 +120,25 @@
 - [x] 更正「三面同键幂等收敛」的不实说法（文档两语 + 一处模块头注释）
 - [ ] 裁定之后的实施——另写实施计划
 
+### Task 12: 独立审查处置（11 条）
+
+独立审查（只读）范围 `9818405..c3a3294a`。逐条回码核实后处置——没有照单全收的，也没有不核实就改的；明细（核实结论、变异读数、端到端读数）在账本 §十。
+
+**Files:** `crates/lingtai-store/src/backend/trait_def.rs`、`sqlite|pg/retrieval.rs`、两份 `backend_bridge.rs`、`views.rs`、三处测试替身、`crates/lingtai-search/src/engine/engine_backfill.rs`、`crates/lingtai-memory/src/ledger.rs`、`crates/lingtai-memory/tests/{hybrid.rs,backfill_matrix.rs}`、`crates/lingtai-store/src/dual_tests/retrieval.rs`、`crates/lingtai-identity/src/oauth.rs`、`crates/lingtai-server/tests/oauth_flow.rs`、`crates/lingtai-store/src/sqlite/{stats_cache.rs,tests/export_purge.rs}`、`crates/lingtai-server/src/rate_limit.rs`、`crates/lingtai-cli/src/cli/{args.rs,commands/embed.rs,commands/auth_tests.rs,i18n.rs}`、`crates/lingtai-cli/locales/cli.yml`、`crates/lingtai-server/static/js/settings.js`、`scripts/ui-verify/{run.cjs,suite-console.cjs}`、`docs/{api,architecture,configuration}*.md`
+
+- [x] F1（重要）段向量只对在场的活段行写——契约 `transcript_upsert_vec_live`，缺席或已清理返回 false 且不落行；采集联动与回填都走它。变异 N1 / N2 / N3 被杀，N7 证实后果（占位行让 SQLite 形态重新开门面失败）
+- [x] F4 段回填按页取、按游标推进（N4 被杀）；F9 键形守卫「`-pNNN` 结尾」补用例（N5 / N6 被杀）——与 F1 同在提交 `29233070`
+- [x] F2 旧版明文键的 refresh 记录兼容（O1–O3 被杀）；F6 取走 kv 时空值按不存在处理——提交 `8190ee5c`
+- [x] F7 网段解析认 IPv4 映射地址——提交 `96e60b62`
+- [x] F8 强制重嵌的续跑游标与旧服务端识别（C1–C4 被杀；真命令行端到端六个场景）；F3 / F10 的文档更正——提交 `32afc6e3`
+- [x] F11 清除覆盖、回落到另一个模型时保留重嵌提示（浏览器级先红 152/153 后绿 153/153）；「清除后另配一个模型」「刷新后不保留」记为已知局限——提交 `7283aa8a`
+- [x] F5 回填与重嵌的双后端矩阵用例 `backfill_matrix.rs`（N8：只改坏 PG 一侧即 pg 臂红）——提交 `90cf1fcd`
+- [ ] 账本 §十 的裁定项：重嵌提示做服务端记录、`--force` 收紧到超管、refresh 宽限窗、docs 孤儿清理后摘索引
+
 ### Task 11: 全量门、收口记档
 
-- [ ] `scripts/test-all.sh` 全量门（排队等机器上别的全量跑完）
-- [ ] `cargo build -p lingtai-cli` 后 `scripts/ui-verify.sh --form both --suite all`
-- [ ] 独立审查与处置
-- [ ] 账本 §十、`docs/testing.md` 用例数、里程碑索引
+- [x] `scripts/test-all.sh` 全量门：审查处置前在 `c3a3294a` 上 ALL PASS（99 目标，2235 / 0，726 秒）；审查处置后在代码头 `90cf1fcd` 上 ALL PASS（100 目标，2245 / 0，716 秒）
+- [x] `cargo build -p lingtai-cli` 后 `scripts/ui-verify.sh --form both --suite all`：`c3a3294a` 上 625/625；`90cf1fcd` 上 627/627
+- [x] 独立审查与处置：Task 12
+- [x] 账本 §十、`docs/testing.md` 用例数与向量回填用例族、配置与架构文档随动、`docs/specs/README.md` 状态
+- [ ] 里程碑索引两语补行——合并进 main 时再补（做法同第一、二批）

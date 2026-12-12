@@ -587,7 +587,7 @@ conflicts (                       -- v22：矛盾裁决队列
 
 - SQLite 侧：`mem_vec` vec0 虚表（v5 迁移建，维度 = open 时锁定的 DEFAULT_DIMS=1024，即 bge-m3 的维度）。
 - PG 侧：`memory_vectors`（v4）+ HNSW 索引。
-- 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。
+- 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。向量行只对在场且未清理的段行写——采集联动与回填共用同一个「只写活行」的写入口：手里的旧记录若按旧 id 写回会凭空造出占位行，SQLite 形态下整批底账解码随之失败。缺行回填按 id 游标分页、从不覆盖已有向量；覆盖是 `lingtai embed --force` 的事。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。段索引的对应物是 **PG 专属 v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)`——同款仅 pg_search 规则；sqlite 段 BM25 形态恒走门面 tantivy `TranscriptIndexer`。
 
 ### 3.2 迁移账 v1..v27（PG 链 v1..v28——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）

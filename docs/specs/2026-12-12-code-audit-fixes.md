@@ -224,8 +224,8 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 | 2 | webhook 轮次按订阅隔离 | 单个订阅读事件出错只记一条 error 并继续投递同轮其它订阅，出错订阅游标不动。此前 `?` 直接上抛，窗口里有一条坏行时排在后面的订阅本轮全不投递 | `tick_isolates_subscription_whose_event_read_fails`（外部改坏一条事件 payload）；恢复成整轮中止即红 |
 | 3 | 反代后的匿名限流（§一 #11） | 新配置 `[server] trusted_proxies`：对端地址在名单内才读 `X-Forwarded-For`，自右向左取第一个非受信地址；头缺失、含坏条目、整链皆受信都回落对端地址。缺省空名单 = 不读转发头。写错的项启动即报错并指名原值。集群栈的 `nginx.conf` 补 `X-Forwarded-For`（守卫测试锁住） | 真 serve + 真 nginx 容器 + 多个客户端容器，六个阶段：缺省时两个客户端共用一个窗（第二个客户端首个请求就 429）；名单列全后各算各的窗，客户端自填的转发头不采信；名单漏列一跳时全体共用那一跳的窗；名单放宽到客户端所在整段时不伪造的回落成一个窗、伪造的每次换键永不限流；名单内的地址直连可以自选键（文档写明的代价）。原始输出 `/tmp/docaudit4/xff-evidence.txt` |
 | 4 | 官方镜像缺 `pg_dump`（§一 #10） | 两份 Dockerfile 各加一级 `postgres:17-<同底>` 阶段，只拷 `pg_dump` / `pg_restore` 与配套 libpq。不直装 `postgresql-client`：会连带 perl，多约 85 MB；拷法实测只增 7–8 MB。守卫测试锁住取件与拷贝行；发布流水线对真构建产物跑一次 `pg_dump --version` | 两个镜像各自对一个 PG17 实例转储 → 恢复 → 读回 500 行；镜像内 serve 启动即写出第一份 `pg_dump -Fc` 快照（`pg_restore` 读同一份文件 105 条目录条目）。输出 `/tmp/docaudit4/pgdump-verify-final.txt` |
-| 5 | 段向量回填 + `lingtai embed --force`（§一 #9、§八） | 回填只覆盖记忆的缺口补上：存储契约新增 `transcripts_without_vector`，采集时没有 embedder 的会话段不再永远没有向量。换模型后库里的旧向量缺行回填管不到：新增 `reembed_step`（先记忆后会话段、各按 id 升序、一步有界、游标续跑）与契约 `memory_ids_after`；REST `/api/admin/embed-backfill` 增 `force` / `cursor`；CLI `lingtai embed --force` 逐步驱动到游标为空 | 双后端 `dual_tests/retrieval.rs` 新增回填与强制重嵌用例（含「旧向量被新模型覆盖、不缺行的也重算」）；CLI 端到端两条；变异核验 `mut_backfill_store.py` / `mut_reembed.py` / `mut_cli_force.py` |
-| 6 | 设置页换模型的重嵌提示 | 嵌入槽在已有配置上换了接口地址或模型名并保存 → 表单上方出提示，附要在服务器上执行的 `lingtai embed --force`。首次配置、没换模型再保存、清除槽配置都不出 | 管理控制台套件新增一条：实现前红（提示元素不存在，其后 21 项连带未执行，130/131），实现后 152/152 |
+| 5 | 段向量回填 + `lingtai embed --force`（§一 #9、§八） | 回填只覆盖记忆的缺口补上：存储契约新增 `transcripts_without_vector`，采集时没有 embedder 的会话段不再永远没有向量。换模型后库里的旧向量缺行回填管不到：新增 `reembed_step`（先记忆后会话段、各按 id 升序、一步有界、游标续跑）与契约 `memory_ids_after`；REST `/api/admin/embed-backfill` 增 `force` / `cursor`；CLI `lingtai embed --force` 逐步驱动到游标为空 | 契约面双后端：`dual_tests/retrieval.rs` 的 `transcripts_without_vector_returns_indexable_live_rows_only` / `memory_ids_after_pages_in_id_order`（审查后补 `transcript_upsert_vec_live_writes_only_for_live_rows`）。编排面起初只在 SQLite 上测，独立审查后补了矩阵用例 `backfill_matrix.rs`（两臂同跑，见 §十 F5）；细节用例在 `hybrid.rs`，REST 一条、CLI 五条。变异核验 `mut_backfill_store.py` / `mut_reembed.py` / `mut_cli_force.py` |
+| 6 | 设置页换模型的重嵌提示 | 嵌入槽在已有配置上换了接口地址或模型名并保存 → 表单上方出提示，附要在服务器上执行的 `lingtai embed --force`。首次配置、没换模型再保存不出；清除后回落到配置文件里的另一个模型 → 提示保留，回落到没有向量模型 → 收起（后半句是独立审查 F11 之后补的，原先无条件收起）。提示只在本页比对得出、不落库——刷新后不保留，「先清除、之后另配一个模型」也不出 | 管理控制台套件两条：实现前红（提示元素不存在，其后 21 项连带未执行，130/131），实现后 152/152；补「清除回落」那条时先红（152/153）后绿（153/153） |
 | 7 | `lingtai-mcp` 的 `lib.rs` 拆分（§八） | skill 渲染 → `skill_render.rs`，订阅轮询循环 → `subscription.rs`，对外路径不变 | 1945 行 → 1645 行；lingtai-mcp 全部测试与订阅流存量用例读数不变 |
 | 8 | 订阅流读失败退避（§八） | `subscriptions/listen` 读失败的那一跳不计，下一跳间隔逐跳翻倍到 60 秒封顶，读成功归位 1 秒；游标读与供给面读同口径；退避等待随时可被取消打断 | 真 HTTP 集成两条（上游恒 500 时 11 秒内只读 3–4 次，恢复后回到每秒一跳）；实现前读数 10 次 / 9 次。六个变异全被杀，其中「不封顶」只有纯状态机单测能抓——集成用例的观测窗太短，够不着 60 秒 |
 
@@ -235,7 +235,7 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 
 | 项 | 结论 | 处置 |
 |---|---|---|
-| `/login` 表单无 CSRF token | 属实。表单是零 JS 的普通 POST，浏览器会带上 `SameSite=Lax` 的 cookie，所以攻击者能用「让受害者在不知情时登进攻击者自己的账号」这一手（登录 CSRF）；REST 的 `/api/auth/login` 走不进这条路——它要求 JSON 内容类型且没有 CORS | **已修**：带 `Sec-Fetch-Site: cross-site` 的提交在解析表单前拒绝（403 回登录页错误横幅，不种 cookie）。不发这个头的浏览器与非浏览器客户端不受影响 |
+| `/login` 表单无 CSRF token | 属实。表单是零 JS 的普通 POST，浏览器会带上 `SameSite=Lax` 的 cookie，所以攻击者能用「让受害者在不知情时登进攻击者自己的账号」这一手（登录 CSRF）；REST 的 `/api/auth/login` 走不进这条路——它要求 JSON 内容类型且没有 CORS | **已修**：带 `Sec-Fetch-Site: cross-site` 的提交在解析表单前拒绝（303 落静态登录页的错误横幅，不种 cookie；提交 `464490fb` 的说明里写成 403，有误，见 §十）。不发这个头的浏览器与非浏览器客户端不受影响 |
 | `?token=` 可在任意 GET 换登录态 | 属实，低危。这是只有 token 的部署里文档写明的浏览器登录方式；`SameSite=Lax` 已经挡住了跨站子资源种 cookie，剩下的是「诱导点一个带攻击者 token 的链接」与 token 进浏览器历史 | **待裁定**，见下 |
 | refresh 轮换非原子 | 属实。「先读后删」两步之间有窗口，同一个 refresh token 并发使用时多个请求都能换到新 token（修复前实测 8 路并发 7 路得手） | **已修**：store 契约新增 `take_dream_state`（`DELETE … RETURNING` 单语句），轮换改成「取走即删」；记录同时改成按 token 的 SHA-256 存储，库导出与备份里不再有能直接用的长效凭证 |
 
@@ -279,3 +279,70 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 - OAuth refresh 重用检测（同一 token 被第二次使用时连带吊销它换出的那一族）——要有宽限窗的设计，另议。
 - `/api/capture` 的 64 MiB 上限：等老脚本换代后收回。
 - claude-code 适配器的 `project` 取值（设计稿 P10 / R3）：走调度器与命令行导入的会话落出 `personal:<owner>:-Users-…` 这样的项目子 scope。
+
+## 十、第三批收口记档（2026-12-13）
+
+**分支与头**：`fix-audit-batch3`，自第二批的 `9818405` 叠起（同一个工作树）。独立审查修复后的代码头 `90cf1fcd`，本节记档提交在其后。**未合入 main、未推送**——第二批同样还没合并。
+
+### 独立审查处置
+
+独立审查（只读，范围 `9818405..c3a3294a`）提了 11 条。逐条回码核实后处置如下。
+
+| 编号 | 意见 | 核实 | 处置与证据 |
+|---|---|---|---|
+| F1 | **重要**：段向量按扫描时读到的旧记录回写，行已被重采删除（DELETE+INSERT 换 id）时会凭空造出占位行 | 属实，后果比意见写的更重：占位行的 `machine` / `session_id` 为 NULL，`unprocessed_transcripts` 整批解码失败，SQLite 形态重新开门面直接起不来 | store 契约新增 `transcript_upsert_vec_live`——只对在场且未清理的行写，缺席即 `Ok(false)` 且不落行（PG 是一条带 `WHERE EXISTS` 的语句）；采集联动与回填都改走它。双后端 `transcript_upsert_vec_live_writes_only_for_live_rows`；`stale_segment_record_never_creates_placeholder_row`。变异 N1（sqlite 判定失效）、N2（PG 去掉 `WHERE EXISTS`）、N3（引擎退回旧写法）全被杀；N7 是信息性——明知有占位行时重新开门面确实失败（`Invalid column type Null … name: machine`）。`29233070` |
+| F2 | refresh 记录改按哈希存键后，升级前签发的记录失效 | 属实：两种键都是 64 位 hex 后缀，形状上分不出，只能两处都查 | 读记录与取走记录改成「先查哈希键、查不到再查旧版明文键」，焚毁两键同删。两条升级兼容用例；变异 O1–O3 被杀。`8190ee5c` |
+| F3 | 文档里的 refresh 记录键仍写成明文 token | 属实 | api / architecture 两语更正 |
+| F4 | 段回填一轮把全库缺行读进内存 | 属实 | `transcripts_without_vector` 带游标按页取。**单轮不设上限、缺行全补**是设计，注释更正。`segment_backfill_pages_past_failed_rows_without_looping`；N4 被杀（失败行计数 2 对 1）。`29233070` |
+| F5 | 回填与重嵌的编排行为没有 PG 臂；账本写「dual_tests 新增回填与强制重嵌用例」不实 | 属实 | 新增矩阵用例 `backfill_matrix.rs`（两臂同一断言集）；§九 #5 已改写。N8：只改坏 PG 的段向量覆盖语义 → pg 臂红（一步 2 条段错误对 0），sqlite 臂不受影响。`90cf1fcd` |
+| F6 | SQLite 取走 kv 行遇到 NULL 值按列类型报错，PG 答「不存在」 | 属实 | 改成同口径。`take_dream_state_treats_null_value_as_none`。`8190ee5c` |
+| F7 | 网段解析不认 IPv4 映射地址，名单里写了永远匹配不上 | 属实 | 映射地址归一成 IPv4、前缀减 96；前缀小于 96 的映射网段启动报错。`cidr_parse_canonicalizes_ipv4_mapped_addresses`。`96e60b62` |
+| F8 | `lingtai embed --force` 对旧版服务端误报成功；没有 `--cursor`，失败时不给游标 | 属实（红测试：对没有 `cursor` 键的应答答了 Ok） | `cursor` 键不在场即报错；新增 `--cursor`；某步失败时带续跑点；每步把下一游标打到 stderr。两条用例，变异 C1–C4 被杀；端到端读数见下。`32afc6e3` |
+| F9 | 键形守卫「`-pNNN` 结尾」那一条没有用例 | 属实 | 夹具补一行、用例补游标走查；N5 / N6 被杀。`29233070` |
+| F10 | 文档「见下文」指代落空；拒绝跨站提交的状态码写成 403 | 属实：`login_denied_page` 不看传入的状态码，恒 303；用例断言的也是 303 | 文档更正。**提交 `464490fb` 的说明里写了「403 回登录页」，是错的**——提交说明不改写，在此更正 |
+| F11 | 设置页重嵌提示漏两种情形：清除覆盖后回落到另一个模型；配置 → 清除 → 另配一个模型 | 属实 | 前一种已修：保存与清除共用一个判据（浏览器级先红 152/153、后绿 153/153）。后一种与「刷新后不保留」记为已知局限，根治方向见下。`7283aa8a` |
+
+`embed --force` 续跑的端到端读数（真命令行 → 真 serve → 假嵌入服务；脚本与原始输出在 `/tmp/docaudit4/embed-e2e.*`，未入库）：
+
+- 全程（3 条记忆、每步 1 条）：stderr 三行游标 + 汇总「记忆 3 条……（共 4 步）」，退出码 0。
+- 第 3 个回填请求被网关 502：退出码 1，报错 `强制重嵌中断；续跑：lingtai embed --force --cursor m:…`——给的是失败这一步的起点。
+- 带该游标续跑：重算失败那一步加收尾，共 2 步，退出码 0。
+- 服务端答旧版形状（没有 `cursor` 键）：退出码 1，`server does not support forced re-embed (no `cursor` key in the response) — upgrade serve`。
+- `--cursor` 不带 `--force`：参数层拒绝，退出码 2。
+
+### 读数
+
+- **全量门**（代码头 `90cf1fcd`，日志 `/tmp/docaudit4/test-all-batch3-final2.log`）：`== test-all ALL PASS ==`——100 个测试目标、2245 过 / 0 失败（比审查处置前多 1 个目标、10 条用例），workspace 696 秒 / examples 7 秒 / clippy 12 秒 / fmt 1 秒，合计 716 秒。唯一的 `panicked` 行来自 `env_restore_guard_survives_panic`，是用例故意触发的。
+- **浏览器级验证**（同一代码头的调试二进制，日志 `/tmp/docaudit4/ui-verify-batch3-final2.log`）：627/627——源码树形态与发布形态替身各三套件加沙箱自检，比审查处置前多 2 项（新增的「清除回落」检查在两种形态各一项）。
+- **文档检查**：中英对齐 96 个差异节，与基线一致；锚点失配 1 处、链接失配 8 处，都是存量。
+- 全量门跑完之后只动了文档（本节、实施记录、测试文档的用例族与两处用例数、配置与架构文档的随动）；仓库里没有读文档文件的测试。
+
+### 重嵌提示的已知局限与根治方向
+
+设置页的提示靠页面比对「保存前后生效的向量模型」得出，不落库，所以有三处管不到：页面刷新或换个人打开后不保留；先清除、之后另配一个模型（页面看到的是首次配置）；直接改配置文件里的 `[llm.embedding]` 再重启。这三处的后果一样——库里是旧模型算的向量、现行模型是另一个，检索静默混排。
+
+根治要服务端记住两件事：库内向量出自哪个模型（`embed:profile`），以及是否已经偏离（`embed:stale`）。每个 serve 进程在生效的向量模型发生变化时（启动、保存、清除回落、热刷新跟进）各观测一次：
+
+- 库里没有向量 → 记下现行模型，不置位。
+- 库里有向量、记录为空 → 记下现行模型，不置位（存量库升级后无从得知旧向量出自谁，按未偏离处理）。
+- 库里有向量、现行模型与记录不同 → 置位，并把记录更新为现行模型。
+- `--force` 全程零失败跑完 → 记录改成现行模型、清位；有失败或中断则不动。
+
+设置页读 `embed:stale` 出提示，不再自己比对。多进程下各进程在 30 秒内先后观测到同一次切换，判据是对记录而不是对「本进程上一次的值」，所以不会互相反复置位；只有 `--force` 在 30 秒收敛窗内就跑完时，迟到的切换观测可能再置一次位（多提示一次，无害）。要动 REST 应答形状与设置页，约一个小批次——**等裁定**。
+
+### 审查带出的观察项（存量问题，不在本批处理）
+
+1. **docs 孤儿清理只打 tombstone、不摘索引**（已核实）。`ingest_sched.rs` 里源文件被删后的清理调 `tombstone_transcript_sessions` 抹水位，但不删段向量行与段索引文档；保留期清理（`retention_sched.rs`）是删的。后果：这些段继续占段检索两路的名额，近邻一路还会给出片段为空的命中——`transcript_knn` 与 `get_transcripts_by_ids` 都没有 `purged_at IS NULL`。审查意见的原话是「近邻查询缺 `purged_at IS NULL`」，核实下来保留期那条路径有索引联动兜着，真正漏的是 docs 这条。修法是清理后按 id 摘索引（契约现在只回条数，要改成回 id）。
+2. refresh 轮换没有宽限窗：并发共用同一枚 refresh token 的客户端里，输家必须重新授权。业界对标（凭记忆，未重新核对产品文档）：Auth0 的重用间隔、Okta 的轮换宽限期缺省也都是 0，但可配。要加就得设计「宽限窗内旧 token 换出的新 token 归入同一族、重用时整族吊销」，另议。
+3. `--force` 是全库重算，门却与普通回填相同（本人 `personal:<user>` 的 writer）。任何 writer 都能触发全库的嵌入调用，反复调用就是反复计费。建议收紧到超管——**等裁定**。
+4. `/login` 表单 POST 不在匿名限流的覆盖前缀内（那一层只罩 `/api`、`/mcp`、`/oauth`、`/.well-known`），这一面没有按 IP 的窗；账号维度的失败节流是否罩到表单登录没有核实。
+5. 过期的 OAuth refresh 记录没有清理通道（§九 已记）。
+
+### 遗留与待裁定
+
+- 会话结束 hook 根治：设计稿 R1–R8（要不要跑行为门实验也在其中——要调真模型）。
+- `?token=` 收紧：T0 / T2。
+- `--force` 的门是否收紧到超管；重嵌提示要不要做服务端记录；refresh 宽限窗。
+- `/api/capture` 的 64 MiB 上限：等老脚本换代后收回。
+- claude-code 适配器的 `project` 取值（设计稿 P10 / R3）。
+- 上面五条观察项。
