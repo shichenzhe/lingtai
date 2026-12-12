@@ -830,6 +830,11 @@ impl StoreBackend for PgStore {
         self.delete_dream_state(key).await
     }
 
+    /// trait [`StoreBackend::take_dream_state`] 桥接。
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.take_dream_state(key).await
+    }
+
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         self.list_dream_state_prefix(prefix).await
     }

@@ -1210,6 +1210,13 @@ impl StoreBackend for SqliteStore {
         .await
     }
 
+    /// trait [`StoreBackend::take_dream_state`] 桥接。
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let store = self.clone();
+        let key = key.to_string();
+        on_blocking_pool(move || store.take_dream_state(&key)).await
+    }
+
     /// trait [`StoreBackend::list_dream_state_prefix`] 桥接。
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         let store = self.clone();

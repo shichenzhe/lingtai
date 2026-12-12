@@ -1087,9 +1087,15 @@ async fn refresh_exchange_raw(
     .await
 }
 
+/// refresh 记录的 kv 键（持久层断言用）：`oauth:refresh:<sha256(token)>`
+/// ——落库的是 token 的哈希，不是明文。
+fn refresh_kv_key(refresh: &str) -> String {
+    format!("oauth:refresh:{}", lingtai_identity::sha256_hex(refresh))
+}
+
 /// 组 1（签发，R-M81-1）：authorization_code 200 响应含 refresh_token
 /// ——64 字符小写 hex（32 字节 CSPRNG，同 user token 形态）；kv
-/// `oauth:refresh:{token}` 落盘 JSON `{sub, is_super, client_id, resource,
+/// `oauth:refresh:<sha256(token)>` 落盘 JSON `{sub, is_super, client_id, resource,
 /// exp}`（exp = now+30d 固定）；**另一 OAuthState 实例**（codes 内存态
 /// 全新——服务重启形态）同库 refresh 换发 200（持久证：refresh 态在 kv
 /// 不在内存，与授权码的内存态裁定相反）。
@@ -1132,7 +1138,7 @@ async fn refresh_issued_and_persisted() {
     // kv 落盘形状（直接读 store——持久层断言，非仅响应面）
     let raw = lt
         .store
-        .get_dream_state(&format!("oauth:refresh:{rt}"))
+        .get_dream_state(&refresh_kv_key(&rt))
         .await
         .unwrap()
         .expect("refresh 应落 kv（跨重启持久，R-M81-1）");
@@ -1478,8 +1484,80 @@ async fn refresh_fail_closed_when_account_lookup_fails() {
     );
     let kept = lt
         .store
-        .get_dream_state(&format!("oauth:refresh:{refresh}"))
+        .get_dream_state(&refresh_kv_key(&refresh))
         .await
         .unwrap();
     assert!(kept.is_some(), "读失败不焚毁 refresh 记录");
+}
+
+/// refresh 记录落库不含 token 明文：kv 键是 `oauth:refresh:<sha256(token)>`
+/// ——库转储或备份泄露拿不到可用的长期凭证（与 users 表静态 token 的
+/// sha256 存储同口径）；刷新照常可用。
+#[tokio::test]
+async fn refresh_record_stored_under_hashed_key() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, true);
+    let (client_id, _access, refresh) = admin_tokens(&app).await;
+
+    let plain = lt
+        .store
+        .get_dream_state(&format!("oauth:refresh:{refresh}"))
+        .await
+        .unwrap();
+    assert!(plain.is_none(), "kv 不得以 token 明文为键");
+    let rows = lt
+        .store
+        .list_dream_state_prefix("oauth:refresh:")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "应恰有一条 refresh 记录");
+    assert_eq!(rows[0].0, refresh_kv_key(&refresh), "键 = sha256(token)");
+    assert!(
+        !rows[0].0.contains(&refresh) && !rows[0].1.contains(&refresh),
+        "键值里都不得出现 token 明文"
+    );
+
+    let resp = refresh_exchange_raw(&app, &refresh, &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::OK, "哈希键下刷新照常可用");
+}
+
+/// 同一枚 refresh 被并发使用时只有一个请求换发成功（rotate-on-use 的
+/// 「旧值即删」在并发下也成立）：其余全部 `invalid_grant`，赢家的新
+/// refresh 可续刷。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_rotation_single_winner_under_concurrent_use() {
+    let fxt = oauth_fixture();
+    let (client_id, _access, refresh) = admin_tokens(&fxt.app).await;
+
+    const N: usize = 8;
+    let mut handles = Vec::new();
+    for _ in 0..N {
+        let app = fxt.app.clone();
+        let refresh = refresh.clone();
+        let client_id = client_id.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = refresh_exchange_raw(&app, &refresh, &client_id, "refresh_token").await;
+            (resp.status(), json_body(resp).await)
+        }));
+    }
+    let mut winners = Vec::new();
+    for h in handles {
+        let (status, v) = h.await.unwrap();
+        if status == StatusCode::OK {
+            winners.push(
+                v["refresh_token"]
+                    .as_str()
+                    .expect("赢家响应应含新 refresh_token")
+                    .to_string(),
+            );
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "输家应 400：{v}");
+            assert_eq!(v["error"], serde_json::json!("invalid_grant"));
+        }
+    }
+    assert_eq!(winners.len(), 1, "同一 refresh 并发使用只能有一个赢家");
+
+    let resp = refresh_exchange_raw(&fxt.app, &winners[0], &client_id, "refresh_token").await;
+    assert_eq!(resp.status(), StatusCode::OK, "赢家的新 refresh 可续刷");
 }

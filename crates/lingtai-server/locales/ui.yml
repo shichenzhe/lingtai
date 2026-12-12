@@ -108,3 +108,6 @@ login.err.unreachable:
 login.err.disabled:
   zh: '账号已被禁用，请联系管理员'
   en: 'This account has been disabled; please contact the administrator'
+login.err.cross_site:
+  zh: '登录请求来自其他站点，已拒绝——请在本站的登录页重新登录'
+  en: 'The login request came from another site and was rejected — sign in again from this site''s login page'

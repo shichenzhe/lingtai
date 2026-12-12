@@ -134,6 +134,19 @@ impl PgStore {
         Ok(())
     }
 
+    /// 取走 kv 行（DELETE … RETURNING 单语句原子；缺键 None）。
+    pub(crate) async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let value = sqlx::query("DELETE FROM dream_state WHERE key = $1 RETURNING value")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .context("take dream state")?
+            .map(|r| r.try_get::<Option<String>, _>(0))
+            .transpose()
+            .context("decode dream state value")?;
+        Ok(value.flatten())
+    }
+
     /// trait [`StoreBackend::list_dream_state_prefix`] 的 PG
     /// 实现：`left(key, length($1)) = $1` 定长截取等值（left 按字符计数
     /// ——UTF-8 边界唯一性下与字节前缀等价，同 SQLite substr 口径，

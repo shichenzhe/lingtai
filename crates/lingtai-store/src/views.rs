@@ -1044,6 +1044,10 @@ impl DreamStateRef<'_> {
         self.inner.delete_dream_state(key).await
     }
 
+    pub async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.inner.take_dream_state(key).await
+    }
+
     pub async fn list_dream_state_prefix(
         &self,
         prefix: &str,

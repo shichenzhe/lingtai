@@ -538,6 +538,10 @@ pub trait StoreBackend: Send + Sync {
     /// 哨兵会无界累积行，删除才是真清理）。键不存在 = 幂等无操作。
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()>;
 
+    /// 取走 kv 行（单语句原子：返回值的同时删除——并发取同一键恰有
+    /// 一个拿到值；缺键 None）。用于「用了即作废」的凭证轮换。
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>>;
+
     /// 前缀枚举 dream_state 键值对（`key ASC` 确定性序）——
     /// serve docs 孤儿清理的水位键集来源（`ingest:docs:` 前缀）。前缀匹配
     /// 是**定长截取等值**（substr/left 按**字符**计数——UTF-8 边界唯一

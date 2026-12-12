@@ -1189,6 +1189,9 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
     }
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        lingtai_store::backend::StoreBackend::take_dream_state(self.inner.as_ref(), key).await
+    }
     // M93 T10（trait 义务——纯转发，毒针面只覆盖 touch/list）
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         lingtai_store::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix)

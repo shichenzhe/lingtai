@@ -217,7 +217,9 @@ pub(crate) struct LoginForm {
 /// 管道在 [`crate::login::login_core`]（label = "web"，与 REST/CLI 三面
 /// 单一实现）。成功 Set-Cookie（HttpOnly/SameSite=Lax/Path=/，与
 /// `?token=` 换发流同参）+ 302 `/`；失败按态重渲染表单带错误横幅
-/// （不回填凭证）；**未配置 → 404**（先于表单解析判定——与
+/// （不回填凭证）；**跨站提交 → 303 登录页错误横幅**（浏览器带的
+/// `Sec-Fetch-Site: cross-site`，见 [`cross_site_submit`]——登录
+/// CSRF 防线）；**未配置 → 404**（先于表单解析判定——与
 /// `/api/auth/login` 同口径，能力不暴露；中间件已兜无凭证请求的 401）。
 /// 拒绝文案双语——语言取本 POST 请求头（cookie lt-lang →
 /// Accept-Language → 缺省 zh），经 `login.err.*` 键查译（zh 值 = 原文
@@ -237,6 +239,20 @@ pub(crate) async fn login_submit(
         return StatusCode::NOT_FOUND.into_response();
     }
     let lang = crate::i18n::header_lang(&headers);
+    // 2. 跨站提交拒绝（登录 CSRF 防线）：攻击页自动提交的表单会让
+    //    受害者登进攻击者账号。浏览器在跨站发起的请求上带
+    //    `Sec-Fetch-Site: cross-site`（本站登录页的表单提交恒为
+    //    same-origin）——带该头一律拒绝：不解析表单、不验证凭证、
+    //    不下发 cookie。该头由浏览器按发起方计算，不依赖 Host/协议
+    //    （反代终结 TLS 也准）；不带该头的客户端（curl / 旧浏览器）
+    //    不受影响。
+    if cross_site_submit(&headers) {
+        tracing::warn!("登录表单来自跨站提交：已拒绝");
+        return login_denied_page(
+            StatusCode::FORBIDDEN,
+            &crate::i18n::ui_t(lang, "login.err.cross_site"),
+        );
+    }
     let f = match form {
         Ok(Form(f)) => f,
         Err(rej) => {
@@ -282,6 +298,15 @@ pub(crate) async fn login_submit(
 /// 同形）。
 fn login_denied_page(_code: StatusCode, msg: &str) -> Response {
     Redirect::to(&format!("/app/login?err={}", urlencode(msg))).into_response()
+}
+
+/// 登录表单是否跨站提交：`Sec-Fetch-Site: cross-site`（值大小写不
+/// 敏感；头缺席 = 非浏览器或旧浏览器，不算跨站）。
+fn cross_site_submit(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
 }
 
 /// 登录成功：Set-Cookie + 302（`next` 过白名单回跳该值，否则 `/` 现状

@@ -26,6 +26,19 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 取走 kv 行（DELETE … RETURNING 单语句，连接锁内原子；缺键
+    /// None）。
+    pub(crate) fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        conn.query_row(
+            "DELETE FROM dream_state WHERE key = ?1 RETURNING value",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     // ---- L0 输入窗口 + gen_cache DAO（v7 表；与 PG 实现等价） ----
 
     /// 读 `gen_cache` 行（缺行 None）。

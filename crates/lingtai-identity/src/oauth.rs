@@ -201,7 +201,7 @@ async fn load_client(store: &Store, id: &str) -> anyhow::Result<Option<ClientRec
 /// 与授权码的 60s 内存态裁定相反——kv 持久 + 30d 窗口。
 const REFRESH_TTL_SECS: u64 = 30 * 24 * 3600;
 
-/// refresh token 持久记录（kv `oauth:refresh:{token}` 的 JSON 值形态）：
+/// refresh token 持久记录（kv `oauth:refresh:<sha256(token)>` 的 JSON 值形态）：
 /// `{sub, is_super, client_id, resource, exp}`——刷新时按此重签同身份
 /// access 并校验 client 绑定；resource 记入沿用（刷新请求不带
 /// resource——绑定不变）；`is_super` 是签发时快照，刷新时以账号现态
@@ -216,9 +216,11 @@ struct RefreshRecord {
     exp: u64,
 }
 
-/// refresh token kv 键。
+/// refresh token 的 kv 键：`oauth:refresh:<sha256(token)>`——落库的是
+/// token 的哈希而不是明文（库转储或备份泄露拿不到可用的长期凭证，
+/// 与 users 表静态 token 的 sha256 存储同口径）。
 fn refresh_key(token: &str) -> String {
-    format!("oauth:refresh:{token}")
+    format!("oauth:refresh:{}", crate::credentials::sha256_hex(token))
 }
 
 /// issuer 从请求 Host 头推导 `http://{host}`（Host 缺失/非法 →
@@ -802,7 +804,7 @@ async fn issue_tokens(
 /// 4. [`issue_tokens`] 签发（签发时记入 refresh）。
 ///
 /// **refresh_token 分支**（错误面同不区分细节防探测）：
-/// 1. refresh 在场：kv `oauth:refresh:{token}` 查（空值/未知/坏值同
+/// 1. refresh 在场：kv `oauth:refresh:<sha256(token)>` 查（空值/未知/坏值同
 ///    `invalid_grant`——坏值 fail-closed 沿 [`load_client`] 口径）；
 /// 2. `rec.exp <= now` → `invalid_grant`（严格大于，等于即过期——与
 ///    [`verify_jwt`] 同界）；
@@ -810,8 +812,10 @@ async fn issue_tokens(
 ///    （防跨 client 盗用；resource 沿用记录值——刷新请求不带 resource）；
 /// 4. 账号现态回查（[`subject_state`]，撤销面）：授权者已禁用/已删除
 ///    → 焚毁旧 refresh 后 `invalid_grant`；读库失败 → 500 且不动凭证；
-/// 5. rotate-on-use：旧 refresh 即删（复用自然落 kv 查无——防重放；
-///    删除先于签发，fail-closed：签发失败旧凭证已焚毁，不放大重放窗）
+/// 5. rotate-on-use：旧 refresh **原子取走**（[`take_dream_state`]——
+///    单语句取值即删；同一枚 refresh 并发使用时恰有一个请求拿到记录，
+///    其余落 `invalid_grant`；复用自然落 kv 查无——防重放；取走先于
+///    签发，fail-closed：签发失败旧凭证已焚毁，不放大重放窗）
 ///    → [`issue_tokens`] 发新 access+新 refresh → 200。
 ///
 /// **aud 校验裁定（递延记录）**：[`verify_jwt`] 验签面不校 aud（单
@@ -916,8 +920,9 @@ async fn subject_state(store: &Store, sub: &str) -> Result<SubjectState, Option<
     }
 }
 
-/// 焚毁 refresh 记录（rotate 的旧值删除与撤销拒绝共用）：删除失败 →
-/// 500 `server_error`（fail-closed：删不掉就不发新）。
+/// 焚毁 refresh 记录（账号已禁用/已删除时的撤销拒绝用；轮换走
+/// [`StoreBackend::take_dream_state`] 原子取走）：删除失败 → 500
+/// `server_error`（fail-closed）。
 async fn burn_refresh(st: &OAuthCtx, token: &str) -> Result<(), Response> {
     if let Err(e) = st
         .store
@@ -932,7 +937,7 @@ async fn burn_refresh(st: &OAuthCtx, token: &str) -> Result<(), Response> {
 }
 
 /// refresh_token grant 分支：kv 验在场 + 未过期 + client 绑定 + 账号
-/// 现态回查 → rotate（旧删新发）→ 200。
+/// 现态回查 → rotate（旧值原子取走后发新）→ 200。
 async fn token_refresh(
     st: &OAuthCtx,
     oa: &OAuthState,
@@ -981,10 +986,22 @@ async fn token_refresh(
             return token_server_error();
         }
     };
-    // 5. rotate：旧 refresh 即删（防重放）→ 发新（sub/resource 沿用
-    //    记录；超管位取账号现态）
-    if let Err(resp) = burn_refresh(st, &p.refresh_token).await {
-        return resp;
+    // 5. rotate：旧 refresh **原子取走**（单语句取值即删——并发使用
+    //    同一枚 refresh 时恰有一个请求拿到记录，其余 invalid_grant；
+    //    读与删之间没有窗口）→ 发新（sub/resource 沿用记录；超管位
+    //    取账号现态）
+    match st
+        .store
+        .dream_state()
+        .take_dream_state(&refresh_key(&p.refresh_token))
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return token_error("invalid_grant"),
+        Err(e) => {
+            tracing::error!(error = %e, "oauth refresh 旧值取走失败");
+            return token_server_error();
+        }
     }
     match issue_tokens(
         &st.store,
