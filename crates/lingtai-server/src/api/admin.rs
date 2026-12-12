@@ -91,8 +91,8 @@ pub(super) async fn acl_list(
 }
 
 /// ACL 写入入参归一校验（REST PUT 与 UI set 表单共用）：trim + 非空 +
-/// username 白名单 + role 解析；用户可读错误消息（REST 400 体 / UI 横幅
-/// 同源）。
+/// scope 不含逗号 + username 白名单 + role 解析；用户可读错误消息
+/// （REST 400 体 / UI 横幅同源）。
 pub(crate) fn acl_set_validate(
     scope: &str,
     user: &str,
@@ -102,6 +102,12 @@ pub(crate) fn acl_set_validate(
     let user = user.trim().to_string();
     if scope.is_empty() {
         return Err("acl scope 不能为空".to_string());
+    }
+    if scope.contains(',') {
+        return Err(format!(
+            "acl scope {scope:?} 非法：不得含逗号（scope= 过滤按逗号切分，\
+             带逗号的 scope 永远命中不了）"
+        ));
     }
     if user.is_empty() {
         return Err("acl user 不能为空".to_string());
@@ -204,19 +210,25 @@ struct ProjectTeamDto {
 }
 
 /// 归属写入入参归一校验（沿 [`acl_set_validate`] 形态）：project slug
-/// （非空/无冒号/≤64 chars）+ team 两段 `team:<name>`（name 非空 ≤64）；
-/// 用户可读错误消息（REST 400 体同源）。
+/// （非空/无冒号/无逗号/≤64 chars）+ team 两段 `team:<name>`（name 非空
+/// ≤64、无逗号）；用户可读错误消息（REST 400 体同源）。
 pub(crate) fn project_team_validate(project: &str, team: &str) -> Result<(String, String), String> {
     let p = project.trim().to_string();
-    if p.is_empty() || p.contains(':') || p.chars().count() > 64 {
+    if p.is_empty() || p.contains(':') || p.contains(',') || p.chars().count() > 64 {
         return Err(format!(
-            "project {project:?} 非法：非空/无冒号/≤64 chars（slug）"
+            "project {project:?} 非法：非空/无冒号/无逗号/≤64 chars（slug）"
         ));
     }
     let t = team.trim().to_string();
     let segs: Vec<&str> = t.split(':').collect();
     if segs.len() != 2 || segs[0] != "team" || segs[1].is_empty() || segs[1].chars().count() > 64 {
         return Err(format!("team {team:?} 非法：须为两段 team:<name> 形态"));
+    }
+    if t.contains(',') {
+        return Err(format!(
+            "team {team:?} 非法：name 不得含逗号（scope= 过滤按逗号切分，\
+             带逗号的 scope 永远命中不了）"
+        ));
     }
     Ok((p, t))
 }
