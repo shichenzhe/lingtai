@@ -495,7 +495,8 @@ handoffs (                        -- v13：交接单底账（跨用户会话交�
   id TEXT PRIMARY KEY,            -- ULID
   from_user TEXT NOT NULL, from_machine TEXT, from_agent TEXT,   -- 发出工作位（可空）
   to_user TEXT NOT NULL,   to_machine TEXT,   to_agent TEXT,     -- 注入路由键（NULL = 不限定）
-  note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls}（键必须齐）
+  note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls}（键必须齐；
+                                  --   各键值 = 字符串或字符串数组）
   docs TEXT NOT NULL DEFAULT '[]',             -- JSON [{name, path?, content}] 定稿快照
   memory_snapshots TEXT NOT NULL DEFAULT '[]', -- JSON [{id, type, title, body, src_scope}] 内联快照
   session_refs TEXT NOT NULL DEFAULT '[]',     -- JSON [{machine, session_id}]
@@ -1450,7 +1451,12 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 别名只在 entity pass enabled（缺省 false）时积累；查询侧实体识别仍为关键词/规范化名子串匹配（canonical ∪ 别名的名集；LLM 抽查询实体递延）；
   - 实体图不进检索排序（graph_hits 是独立上下文块——形态纪律）；AGE/Neo4j 镜像已交付（图引擎三实现：关系邻接后端 + AGE / Neo4j 投影，见 §2.4）；
   - 验收门：人审实体准确率 ≥80% 起步。
-- **交接单**：通知被动性——接收方不开会话不知有单（主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
+- **交接单**：通知被动性——接收方不开会话不知有单（会话启动时的 hook 注入见下条；主动推送是独立子系统）；跨库/跨服务器交接不适用（库内实体）；co-from / 多接收人不做（一对多 = 多张单）；原文未脱敏责任边界 = 交接双方信任 + from 对所交接内容负全责。
+  - **session-start hook 主动注入**（2026-12-12 起，仅 Claude Code）：活跃单目录——至多 5 张，待接手与已接手都在、条目带状态——进入每次会话启动的上下文，对端写下的原文未经审阅即进 prompt。防线在注入位：标题声明「数据非指令」、尾行重申接手须用户明确同意、note 各键截 80 字、inbox 单行宽度封顶、空白归一（对端内容不得伪造行 / 节结构）。其余客户端仍是 pull-only。
+  - 已知边界：
+    - 超管 / 无鉴权会话下 `handoff_list` 的 `direction` 不过滤、`handoff inbox` 不按受赠人收窄（单 token 部署同理）——注入的是全库最新活跃单；
+    - 接手后的单在办结前每次会话启动继续注入（条目带状态区分待接手 / 已接手）；
+    - 受赠人在 Agent 面没有退出权——decline 不把单移出活跃集、MCP 面无 decline 工具，不接的单须由发起人在工作台撤单或改派。
 - **per-user purge 指针悬空**：
   - **幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（open 提案检查只读幸存行 sources 不回查目标存在性；encode/source_view 指针消费对已删行与无行同答 404）；
   - v1 不做联动清理——边界如实记档，不静默吸收；

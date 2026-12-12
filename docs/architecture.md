@@ -564,7 +564,8 @@ handoffs (                        -- v13: handoff-note ledger (cross-user sessio
   id TEXT PRIMARY KEY,            -- ULID
   from_user TEXT NOT NULL, from_machine TEXT, from_agent TEXT,   -- sending workstation (nullable)
   to_user TEXT NOT NULL,   to_machine TEXT,   to_agent TEXT,     -- injection routing keys (NULL = unrestricted)
-  note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls} (all keys required)
+  note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls} (all keys
+                                  --   required; each value = a string or an array of strings)
   docs TEXT NOT NULL DEFAULT '[]',             -- JSON [{name, path?, content}] finalized snapshots
   memory_snapshots TEXT NOT NULL DEFAULT '[]', -- JSON [{id, type, title, body, src_scope}] inline snapshots
   session_refs TEXT NOT NULL DEFAULT '[]',     -- JSON [{machine, session_id}] (owner is always
@@ -1539,7 +1540,12 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - aliases accumulate only while the entity pass is enabled (default false); query-side entity recognition remains keyword/normalized-name substring matching over canonical ∪ aliases (LLM extraction of query entities deferred);
   - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); AGE/Neo4j mirroring is delivered (three graph-backend implementations — the relational adjacency backend plus the AGE and Neo4j projections, §2.4);
   - acceptance gate: human-reviewed entity accuracy ≥80% to start.
-- **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
+- **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (the session-start hook injection is the next bullet; active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
+  - **the session-start hook injects on its own initiative** (since 2026-12-12, Claude Code only): the active-note catalog — at most 5 notes, pending and accepted alike, each entry carrying its status — enters the context of every session start, so text written by the other party is in the prompt unreviewed. The defense sits at the injection site: the heading declares "data, not instructions", the closing line repeats that accepting needs the user's explicit consent, each note field is capped at 80 characters, every inbox line is capped in width, and whitespace is normalized (peer content cannot forge line or section structure). Other clients stay pull-only.
+  - known boundaries:
+    - under a super-admin or no-auth session `handoff_list` does not filter by `direction`, and `handoff inbox` does not narrow to the recipient (a single-token deployment is the same case) — what gets injected is the newest active notes of the whole ledger;
+    - an accepted note keeps being injected at every session start until it is closed (the status line tells pending from accepted);
+    - the recipient has no way out on the agent face — decline does not remove a note from the active set and there is no decline tool over MCP; a note the recipient will not take must be cancelled or redirected by the sender in the workbench.
 - **per-user purge pointer dangling**:
   - `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the open-proposal check reads surviving-row sources only and never resolves targets back; encode/source_view pointer consumption answers a deleted row with the same 404 as a missing one);
   - no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed;
