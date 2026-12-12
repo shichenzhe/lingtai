@@ -4,10 +4,11 @@
 //! 是基线，库内设置整槽覆盖；清空即回基线）。
 //!
 //! - 生效时机：**保存后即时生效**（`run()` 装配热刷新面——各消费槽
-//!   共享句柄，PUT/DELETE 成功后按新文档逐槽重建运行客户端；飞行中的
-//!   调用持旧值自然跑完）。未装配热刷新面的形态（无槽注入的测试 app）
-//!   写接口回 `restart_required = true`（重启生效旧语义），读接口据
-//!   「上次套用的指纹 vs 当前库内指纹」给出同一标志。
+//!   共享句柄，保存成功后按新文档逐槽重建运行客户端；飞行中的调用持
+//!   旧值自然跑完）。**跨进程传播**：热刷新只作用于处理请求的进程，
+//!   其余副本（含跑 dream/采集的 worker）由各自的传播循环按
+//!   [`PROPAGATE_INTERVAL_SECS`] 从库里重取拉平——进程内槽位即缓存，
+//!   密文不变不解密不重建。设置面 GET 读前先拉平，读数恒为库内现行值。
 //! - 机密：整份文档 AES-256-GCM 加密落库；主密钥 `[security] secrets_key`
 //!   → 缺省 `<data_dir>/secrets.key`（首次保存时自动生成，0600）。读
 //!   接口只回「已设置」布尔与尾 4 位。
@@ -80,12 +81,6 @@ impl SavedLlm {
         if let Some(c) = &self.vision {
             llm.vision = Some(c.clone());
         }
-    }
-
-    /// 指纹（sha256 of 规范 JSON）：判定「库内文档 vs 启动时套用的
-    /// 文档」是否一致的单源。
-    fn fingerprint(&self) -> String {
-        lingtai_identity::sha256_hex(&serde_json::to_string(self).unwrap_or_default())
     }
 
     fn chat_slot(&self, slot: &str) -> Option<&ChatCfg> {
@@ -196,16 +191,16 @@ struct Runtime {
     secrets: Option<Arc<SecretBox>>,
     key_source: Option<KeySource>,
     key_path: Option<PathBuf>,
-    /// 上次套用的库内文档指纹（空串 = 套用时库内文档不可读；启动
-    /// init_and_apply 与每次热刷新时更新）。
-    applied: String,
+    /// 上次读到的库内文档密文（空串 = 无文档）——变更探测的单源：
+    /// 保存接口与传播循环读回的密文与之相同即无事可做（不解密）。
+    seen: String,
     /// 文件基线 `[llm.*]`（库内设置叠加**前**的值；热刷新重算生效
     /// 配置的起点）。
     base: LlmCfg,
     /// 开库向量维度（embedding 覆盖的 dims 锁定值）。
     dims: usize,
-    /// 热刷新面（run() 装配；None = 未装配 = 写接口维持重启生效旧
-    /// 语义——生产恒装配）。
+    /// 热刷新面（run() 装配；None = 未装配——仅未经 run() 的测试 app，
+    /// 保存只落库不刷新；生产恒装配）。
     hot: Option<Arc<HotSlots>>,
 }
 
@@ -234,14 +229,17 @@ pub(crate) struct HotAttach {
     pub dream: crate::dream_sched::DreamChatsSlot,
     /// vision 客户端槽（采集调度器持有的同一条）。
     pub vision: crate::ingest_sched::VisionSlot,
+    /// 门面句柄（库访问 + 检索三槽 setter——传播循环据此从库里重取并
+    /// 重建）。
+    pub lt: Arc<lingtai_memory::Lingtai>,
     /// 启动生效值（文件基线 + 启动时库内文档叠加后——GET running
     /// 视图的初值）。
     pub effective0: LlmCfg,
 }
 
 /// 热刷新面：共享槽句柄 + 基线/开关快照。[`HotAttach::attach`] 登记
-/// 进进程级 Runtime；PUT/DELETE 保存成功后 [`HotSlots::reapply`] 按
-/// 「文件基线 + 新库内文档」重算生效配置并逐槽重建运行客户端。
+/// 进进程级 Runtime；[`HotSlots::sync`] 从库里重取库内文档，变了才按
+/// 「文件基线 + 新文档」重算生效配置并逐槽重建运行客户端。
 pub struct HotSlots {
     base: LlmCfg,
     dims: usize,
@@ -251,17 +249,22 @@ pub struct HotSlots {
     write: WriteSlots,
     dream: crate::dream_sched::DreamChatsSlot,
     vision: crate::ingest_sched::VisionSlot,
+    lt: Arc<lingtai_memory::Lingtai>,
     /// 当前生效 LlmCfg（GET running 视图单源；启动初值 + 每次刷新更新）。
     effective: std::sync::RwLock<LlmCfg>,
+    /// 本进程上次读到的库内文档密文（空串 = 无文档）；锁即「一次只做
+    /// 一轮拉平」的串行位。
+    seen: tokio::sync::Mutex<String>,
 }
 
 impl HotAttach {
     /// 登记进进程级 Runtime（后登记者持刷新权——生产单次；测试可
-    /// 覆盖）。文件基线与维度取自启动时 `init_and_apply` 存量。
+    /// 覆盖）。文件基线、维度与库内密文记录取自启动时 `init_and_apply`
+    /// 存量（首轮传播不重复套用启动文档）。
     pub(crate) fn attach(self) {
-        let (base, dims) = {
+        let (base, dims, seen) = {
             let rt = snapshot();
-            (rt.base.clone(), rt.dims)
+            (rt.base.clone(), rt.dims, rt.seen)
         };
         update(|r| {
             r.hot = Some(Arc::new(HotSlots {
@@ -273,7 +276,9 @@ impl HotAttach {
                 write: self.write,
                 dream: self.dream,
                 vision: self.vision,
+                lt: self.lt,
                 effective: std::sync::RwLock::new(self.effective0),
+                seen: tokio::sync::Mutex::new(seen),
             }));
         });
     }
@@ -281,15 +286,16 @@ impl HotAttach {
 
 impl HotSlots {
     /// 按新库内文档逐槽重建运行客户端（构造失败 = 能力关闭单次 warn
-    /// ——与启动装配同口径的降级铁则）；同步生效快照与套用指纹。
-    pub(crate) fn reapply(&self, lt: &lingtai_memory::Lingtai, next: &SavedLlm) {
+    /// ——与启动装配同口径的降级铁则）；同步生效快照。
+    fn reapply(&self, next: &SavedLlm) {
         let mut llm = self.base.clone();
         next.apply_to(&mut llm, self.dims);
-        crate::storage::apply_embedder_reranker(lt, &llm);
-        lt.set_query_rewriter(crate::storage::build_query_rewriter(
-            self.query_rewrite,
-            &llm,
-        ));
+        crate::storage::apply_embedder_reranker(&self.lt, &llm);
+        self.lt
+            .set_query_rewriter(crate::storage::build_query_rewriter(
+                self.query_rewrite,
+                &llm,
+            ));
         *self.gen_chat.write().unwrap_or_else(|e| e.into_inner()) =
             crate::session_summary::build_chat(&llm);
         *self.dream.write().unwrap_or_else(|e| e.into_inner()) =
@@ -303,7 +309,44 @@ impl HotSlots {
             .as_ref()
             .and_then(crate::ingest_sched::build_vision_client);
         *self.effective.write().unwrap_or_else(|e| e.into_inner()) = llm;
-        update(|r| r.applied = next.fingerprint());
+    }
+
+    /// 从库里重取库内文档并拉平运行槽位（保存接口与传播循环共用的
+    /// 单点）：读回的密文与上次相同 = 无事可做（不解密、不重建）；变了
+    /// 才解密并按「文件基线 + 新文档」逐槽重建，记下新密文。读库失败
+    /// 不动记录（下轮重试）；文档不可解密（主密钥变更）单次 warn、沿用
+    /// 当前运行配置——在设置面重新保存可恢复。返回本轮是否套用了新
+    /// 文档。
+    pub(crate) async fn sync(&self) -> anyhow::Result<bool> {
+        let mut seen = self.seen.lock().await;
+        let raw = self
+            .lt
+            .store
+            .get_dream_state(KV_KEY)
+            .await?
+            .unwrap_or_default();
+        if *seen == raw {
+            return Ok(false);
+        }
+        let secrets = snapshot().secrets;
+        let applied = match open_doc(secrets.as_deref(), &raw) {
+            Ok(doc) => {
+                self.reapply(&doc);
+                if doc != SavedLlm::default() {
+                    tracing::info!(
+                        slots = ?SLOTS.iter().filter(|s| slot_is_set(&doc, s)).collect::<Vec<_>>(),
+                        "llm settings applied（热刷新：运行槽位已按库内文档重建）"
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "库内模型接入设置不可读：沿用当前运行配置（在设置面重新保存可恢复）");
+                false
+            }
+        };
+        *seen = raw;
+        Ok(applied)
     }
 
     /// 当前生效快照（GET running 视图）。
@@ -332,9 +375,36 @@ pub fn attach_hot_for_test(st: &AppState) {
             small: None,
         })),
         vision: Arc::new(std::sync::RwLock::new(None)),
+        lt: Arc::clone(&st.lt),
         effective0: snapshot().base.clone(),
     }
     .attach();
+}
+
+/// 跨进程传播间隔（秒）：热刷新只作用于处理请求的进程，其余副本（含
+/// 跑 dream/采集调度器的 worker）由各自的传播循环按此间隔从库里重取
+/// ——进程内槽位即缓存，到期重取；密文不变不解密不重建。
+pub(crate) const PROPAGATE_INTERVAL_SECS: u64 = 30;
+
+/// 启动传播循环（`run()` 对所有角色调用一次——api 副本不跑调度器，
+/// 但持有检索/生成/写入面槽位）。未装配热刷新面 = 不启动。
+pub(crate) fn spawn_propagation() -> Option<tokio::task::JoinHandle<()>> {
+    spawn_propagation_every(PROPAGATE_INTERVAL_SECS)
+}
+
+/// [`spawn_propagation`] 的间隔注入形态（集成测试用 1 秒观察拉平）。
+pub fn spawn_propagation_every(interval_secs: u64) -> Option<tokio::task::JoinHandle<()>> {
+    let hot = snapshot().hot?;
+    Some(crate::sched::spawn_tick_loop(
+        "llm_settings",
+        interval_secs.max(1),
+        "llm settings propagation: 本轮失败（下轮重试）",
+        move || Some(hot),
+        |hot: &mut Arc<HotSlots>, _first: bool| {
+            let hot = Arc::clone(hot);
+            crate::sched::boxed(async move { hot.sync().await.map(|_| ()) })
+        },
+    ))
 }
 
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
@@ -358,10 +428,16 @@ fn update<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
 pub(crate) async fn init_and_apply(cfg: &mut ServeConfig, lt: &lingtai_memory::Lingtai) {
     let store_dims = crate::storage::embedding_dims(cfg);
     let (secrets, key_source, key_path) = resolve_secret_box(cfg);
-    let (doc, applied) = match load(&*lt.store, secrets.as_deref()).await {
-        Ok(doc) => {
-            let fp = doc.fingerprint();
-            (doc, fp)
+    let (doc, seen) = match read_raw(&*lt.store).await {
+        Ok(raw) => {
+            let seen = raw.unwrap_or_default();
+            match open_doc(secrets.as_deref(), &seen) {
+                Ok(doc) => (doc, seen),
+                Err(e) => {
+                    tracing::warn!(error = %e, "库内模型接入设置不可读：沿用配置文件的 [llm.*]（在系统设置重新保存可恢复）");
+                    (SavedLlm::default(), seen)
+                }
+            }
         }
         Err(e) => {
             tracing::warn!(error = %e, "库内模型接入设置不可读：沿用配置文件的 [llm.*]（在系统设置重新保存可恢复）");
@@ -380,14 +456,14 @@ pub(crate) async fn init_and_apply(cfg: &mut ServeConfig, lt: &lingtai_memory::L
         r.secrets = secrets;
         r.key_source = Some(key_source);
         r.key_path = key_path;
-        r.applied = applied;
+        r.seen = seen;
         r.base = llm_base;
         r.dims = store_dims;
     });
 }
 
-/// 测试 / 内嵌装配用：进程级一次性密钥（不落文件），套用指纹取空文档
-/// （=「启动时无库内设置」）。重复调用 no-op。
+/// 测试 / 内嵌装配用：进程级一次性密钥（不落文件），库内密文记录取
+/// 空（=「启动时无库内设置」）。重复调用 no-op。
 pub fn init_with_ephemeral_key() {
     if snapshot().key_source.is_some() {
         return;
@@ -401,7 +477,6 @@ pub fn init_with_ephemeral_key() {
     update(|r| {
         r.secrets = Some(secrets);
         r.key_source = Some(KeySource::Unavailable);
-        r.applied = SavedLlm::default().fingerprint();
     });
 }
 
@@ -510,21 +585,32 @@ fn parse_master_key(raw: &str) -> anyhow::Result<[u8; 32]> {
 
 // ---- kv 读写 ----
 
+/// 读库内文档密文；无行 = None。
+async fn read_raw(store: &dyn StoreBackend) -> anyhow::Result<Option<String>> {
+    store.get_dream_state(KV_KEY).await
+}
+
+/// 解密库内文档密文（空串 = 空文档）。密钥不可用而库内有密文 → Err。
+fn open_doc(secrets: Option<&SecretBox>, raw: &str) -> anyhow::Result<SavedLlm> {
+    if raw.is_empty() {
+        return Ok(SavedLlm::default());
+    }
+    let Some(box_) = secrets else {
+        anyhow::bail!("secrets key unavailable");
+    };
+    let plain = box_
+        .open(raw)
+        .map_err(|_| anyhow::anyhow!("settings:llm 解密失败（主密钥变更？）"))?;
+    Ok(serde_json::from_slice(&plain)?)
+}
+
 /// 读库内文档；无行 = 空文档。密钥不可用而库内有密文 → Err。
 pub(crate) async fn load(
     store: &dyn StoreBackend,
     secrets: Option<&SecretBox>,
 ) -> anyhow::Result<SavedLlm> {
-    let Some(raw) = store.get_dream_state(KV_KEY).await? else {
-        return Ok(SavedLlm::default());
-    };
-    let Some(box_) = secrets else {
-        anyhow::bail!("secrets key unavailable");
-    };
-    let plain = box_
-        .open(&raw)
-        .map_err(|_| anyhow::anyhow!("settings:llm 解密失败（主密钥变更？）"))?;
-    Ok(serde_json::from_slice(&plain)?)
+    let raw = read_raw(store).await?;
+    open_doc(secrets, raw.as_deref().unwrap_or(""))
 }
 
 async fn save(store: &dyn StoreBackend, secrets: &SecretBox, doc: &SavedLlm) -> anyhow::Result<()> {
@@ -679,8 +765,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/system/settings/llm/test", post(test_settings))
 }
 
-/// `GET /api/system/settings/llm`：`{saved, running, restart_required,
-/// vector_dims, secrets_ready, key_source, key_path, unreadable}`——
+/// `GET /api/system/settings/llm`：`{saved, running, vector_dims,
+/// secrets_ready, key_source, key_path, unreadable}`——
 /// `saved` = 库内覆盖（脱敏），`running` = 本次进程实际生效值（脱敏）。
 async fn get_settings(
     State(st): State<Arc<AppState>>,
@@ -690,11 +776,18 @@ async fn get_settings(
         return denied;
     }
     let rt = snapshot();
+    // 读前先拉平：多副本部署下本副本可能落后于库内文档（传播循环
+    // 30 秒一轮）——设置页读数恒反映库内现行值
+    if let Some(hot) = rt.hot.clone()
+        && let Err(e) = hot.sync().await
+    {
+        tracing::warn!(error = %e, "模型接入设置传播：读库失败（传播循环下轮重试）");
+    }
     let (doc, unreadable) = match load(&*st.lt.store, rt.secrets.as_deref()).await {
         Ok(d) => (d, false),
         Err(_) => (SavedLlm::default(), true),
     };
-    let running = snapshot()
+    let running = rt
         .hot
         .as_ref()
         .map(|h| running_view(&h.effective()))
@@ -704,7 +797,6 @@ async fn get_settings(
         Json(json!({
             "saved": saved_view(&doc),
             "running": running,
-            "restart_required": restart_required(&rt, &doc),
             "vector_dims": st.system_config.vector_dims,
             "secrets_ready": rt.secrets.is_some(),
             "key_source": rt.key_source,
@@ -713,11 +805,6 @@ async fn get_settings(
         })),
     )
         .into_response()
-}
-
-/// 库内文档与启动时套用的不一致 = 有待重启生效的改动（指纹单源）。
-fn restart_required(rt: &Runtime, doc: &SavedLlm) -> bool {
-    rt.secrets.is_some() && doc.fingerprint() != rt.applied
 }
 
 /// PUT 入参：每槽三态——键不在 = 不动；`null` = 清除覆盖（回文件
@@ -790,7 +877,7 @@ fn merge_chat(
 }
 
 /// `PUT /api/system/settings/llm`：写库内覆盖文档（按槽三态）；200 回
-/// `{saved, restart_required, slots, cleared}`；审计 `settings.updated`
+/// `{saved, slots, cleared}`；审计 `settings.updated`
 /// （payload 只含槽位名——密钥与地址都不进事件）。任一槽校验失败
 /// 整次不写（无部分生效）。
 async fn put_settings(
@@ -894,17 +981,18 @@ async fn put_settings(
             json!({ "slots": edit.slots, "cleared": edit.cleared }),
         )
         .await;
-        // 热刷新：按新文档重建运行槽位（未装配 = no-op，维持重启生效
-        // 旧语义）
-        if let Some(hot) = snapshot().hot.clone() {
-            hot.reapply(&st.lt, &next);
-        }
+    }
+    // 热刷新：从库里重取并重建运行槽位——本进程同步生效；其它副本由
+    // 各自的传播循环在一个周期内拉平（未装配 = no-op）
+    if let Some(hot) = snapshot().hot.clone()
+        && let Err(e) = hot.sync().await
+    {
+        tracing::warn!(error = %e, "模型接入设置已保存，但本进程热刷新读库失败（传播循环下轮重试）");
     }
     (
         StatusCode::OK,
         Json(json!({
             "saved": saved_view(&next),
-            "restart_required": restart_required(&snapshot(), &next),
             "slots": edit.slots,
             "cleared": edit.cleared,
         })),
@@ -935,19 +1023,16 @@ async fn delete_settings(
         .filter(|s| slot_is_set(&doc, s))
         .collect();
     if cleared.is_empty() {
-        let empty = SavedLlm::default();
-        return (
-            StatusCode::OK,
-            Json(json!({ "restart_required": restart_required(&rt, &empty) })),
-        )
-            .into_response();
+        // 幂等空转也拉平：库内已无覆盖而本副本仍按旧文档运行时回基线
+        if let Some(hot) = rt.hot.clone()
+            && let Err(e) = hot.sync().await
+        {
+            tracing::warn!(error = %e, "模型接入设置传播：读库失败（传播循环下轮重试）");
+        }
+        return (StatusCode::OK, Json(json!({}))).into_response();
     }
     if let Err(e) = st.lt.store.delete_dream_state(KV_KEY).await {
         return crate::api::error_response(e);
-    }
-    // 热刷新：清空覆盖 → 全部槽位回文件基线（未装配 = no-op）
-    if let Some(hot) = snapshot().hot.clone() {
-        hot.reapply(&st.lt, &SavedLlm::default());
     }
     crate::api::audit_domain_event(
         &st,
@@ -956,12 +1041,13 @@ async fn delete_settings(
         json!({ "slots": [], "cleared": cleared }),
     )
     .await;
-    let empty = SavedLlm::default();
-    (
-        StatusCode::OK,
-        Json(json!({ "restart_required": restart_required(&rt, &empty) })),
-    )
-        .into_response()
+    // 热刷新：清空覆盖 → 全部槽位回文件基线（未装配 = no-op）
+    if let Some(hot) = rt.hot.clone()
+        && let Err(e) = hot.sync().await
+    {
+        tracing::warn!(error = %e, "模型接入设置已清空，但本进程热刷新读库失败（传播循环下轮重试）");
+    }
+    (StatusCode::OK, Json(json!({}))).into_response()
 }
 
 /// 探测入参：`{slot, config}`——`config` 是该槽的配置（未带 `api_key`

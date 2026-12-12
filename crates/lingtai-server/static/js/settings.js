@@ -1,8 +1,8 @@
 // 系统设置 · 模型接入（超管）：五个槽位（主模型 / 轻量模型 / 向量 / 重排 /
 // 视觉）各一张卡片——服务地址、模型名、访问密钥 + 测试连接 + 保存 /
 // 清除本项设置。配置文件的 [llm.*] 是基线，这里保存的整项覆盖，清除即回
-// 基线；保存写库内加密文档并热刷新运行中的客户端槽位——即时生效
-//（页头仅在热刷新面未装配的罕见形态提示待重启）。
+// 基线；保存写库内加密文档并热刷新运行中的客户端槽位——即时生效；
+// 多副本部署下其它进程最迟约 30 秒从库里重取。
 // 数据面：GET/PUT/DELETE /api/system/settings/llm、POST …/test（探测不落库，
 // 恒 200，结果内联）。密钥只在保存请求里明文出现一次，读接口只回「是否
 // 已设置」与尾 4 位；留空 = 沿用，「清除」= 显式清空。
@@ -39,11 +39,6 @@ const { banner } = app;
 
 const slotCfg = (slot) => state.view?.saved?.[slot] ?? state.view?.running?.[slot] ?? {};
 const hasOverride = (slot) => state.view?.saved?.[slot] != null;
-// 库内文档与本次进程生效值不一致 = 该槽有改动待生效（热加载后
-// 恒一致——仅热刷新面未装配的罕见形态可见）
-const isPending = (slot) => JSON.stringify(state.view?.saved?.[slot] ?? null)
-  !== JSON.stringify(state.view?.running?.[slot] ?? null);
-
 async function reload() {
   state.loading = true;
   render();
@@ -107,7 +102,6 @@ function keyHintHtml(slot) {
 
 function cardHtml(slot) {
   const cfg = slotCfg(slot);
-  const pending = isPending(slot);
   const source = hasOverride(slot) ? t("set.source.saved")
     : state.view?.running?.[slot] != null ? t("set.source.file") : t("set.source.none");
   const readonly = !state.view?.secrets_ready;
@@ -133,7 +127,6 @@ function cardHtml(slot) {
   <div class="lt-card-head"><span>${esc(SLOT_NAME[slot]())}</span>
     <span class="extra">
       <span class="lt-tag default no-dot" data-source>${esc(source)}</span>
-      <span class="lt-tag gold no-dot" data-pending${pending ? "" : " hidden"}>${t("set.pending")}</span>
     </span></div>
   <div class="lt-card-body">
     <div class="set-note" data-note>${esc(SLOT_NOTE[slot](state.view?.vector_dims ?? ""))}</div>
@@ -164,7 +157,6 @@ function bannersHtml() {
   return `<div class="lt-notes">
   ${v.secrets_ready ? "" : `<div class="lt-note error" data-nokey>${esc(t("set.nokey"))}</div>`}
   ${v.unreadable ? `<div class="lt-note warn" data-unreadable>${esc(t("set.unreadable"))}</div>` : ""}
-  ${v.restart_required ? `<div class="lt-note warn" data-restart>${esc(t("set.restart"))}</div>` : ""}
   <div class="lt-note">${esc(keyNote)}</div>
 </div>`;
 }
@@ -205,7 +197,6 @@ async function saveSlot(card) {
   try {
     const r = await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: cfg }) });
     state.view.saved = r.saved;
-    state.view.restart_required = r.restart_required;
     state.clearing.delete(slot);
     renderCard(slot);
     message(t("set.done.saved"));
@@ -246,7 +237,6 @@ async function clearSlot(card) {
   try {
     const r = await api("/api/system/settings/llm", { method: "PUT", body: JSON.stringify({ [slot]: null }) });
     state.view.saved = r.saved;
-    state.view.restart_required = r.restart_required;
     state.clearing.delete(slot);
     renderCard(slot);
     message(t("set.done.cleared"));
