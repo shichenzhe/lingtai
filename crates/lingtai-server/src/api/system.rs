@@ -26,8 +26,9 @@ pub struct SystemConfigView {
     pub llm_vision: bool,
     pub metrics_enabled: bool,
     /// 鉴权形态："oauth" | "ldap" | "token" | "off"。判定序 oauth、
-    /// ldap、token、off（ldap 包进 token 在场判定——ldap-only 信任态
-    /// 如实 "off"）；由 run() 传入，tests 构造点显式给值。
+    /// ldap、token、off；`ldap` 须 `[auth.ldap]` 与 `[server] auth_token`
+    /// 同时在场（单配 ldap 在装配序报错，到不了这里）。由 run() 传入，
+    /// tests 构造点显式给值。
     pub auth_mode: String,
     pub rate_limit_per_min: u64,
     pub transcript_retention_days: u32,

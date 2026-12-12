@@ -568,8 +568,7 @@ async fn user_tokens_ttl_equivalent_across_backends() {
     }
 }
 
-// ---- memory_edges 三法双后端等价（迁移 v11 +
-// 递归 CTE；canonical 纯函数表测在 backend.rs） ----
+// ---- users 档案列（display_name / email）双后端等价 ----
 
 /// 档案清空语义双后端等价：`Some("")` = 清空落 NULL（读回 `None`，
 /// 不存空串）；`None` = 不改；`Some(v)` = 设值。

@@ -307,7 +307,8 @@ impl Default for WebhookCfg {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpCfg {
-    /// skills 供给开关：false 关闭 capabilities 广告（企业自审场景）。
+    /// skills 供给开关：false 关闭 capabilities 广告、四个供给方法答
+    /// method_not_found（企业自审场景）。
     pub skills_supply: bool,
 }
 

@@ -844,7 +844,8 @@ pub struct MemServer {
     pub backend: std::sync::Arc<dyn MemoryBackend>,
     pub default_scope: String,
     /// skills 供给开关——`true` 广告 skills/resources capability 并
-    /// 供给 skills 面；`false` 关闭（企业自审场景）。缺省 `true`（全量投影）。
+    /// 供给 skills 面；`false` 关闭：不广告，四个供给方法答 method_not_found
+    /// （企业自审场景）。缺省 `true`（全量投影）。
     pub skills_supply: bool,
 }
 

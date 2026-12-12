@@ -202,7 +202,7 @@ impl<'a> LedgerService<'a> {
     }
 
     /// 段入索引：embed content → 段向量行 + tantivy 段文档（可索引守卫
-    /// 内置——untrusted / docs `-p` 键域段向量与文档**双跳过**：段向量
+    /// 内置——untrusted / PDF 分块键（`…-pNNN`）段向量与文档**双跳过**：段向量
     /// 行同样会被召回，不能只挡文档；embedder 缺席 = 向量路空转）。
     /// 嵌入/向量写失败上抛（调用方 warn 降级）；段文档写失败仅 warn
     /// （可重建缓存；pg_search 形态整段跳过）。
