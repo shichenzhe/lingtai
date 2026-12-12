@@ -242,3 +242,201 @@ impl MemServer {
         Ok(Json(out))
     }
 }
+
+/// 工具层身份映射锁：`handoff_identity` 的有身份分支（wire 真分发无
+/// HTTP 塔层恒无身份——直调工具方法消费面 + `IdentityPart` 手工构造，
+/// lib_tests.rs 钳制矩阵同款形态；serve `/mcp` 生产接线正是此形态）。
+/// 直调 backend 的权限矩阵与无身份 wire 全链路面见 tests/handoffs.rs。
+#[cfg(test)]
+mod handoff_identity_tests {
+    use super::*;
+    use crate::{DirectBackend, MemIdentity};
+    use lingtai_memory::Lingtai;
+    use lingtai_types::model::NewHandoff;
+    use rmcp::model::ErrorCode;
+    use std::sync::Arc;
+
+    fn id(user: &str, is_super: bool) -> IdentityPart {
+        IdentityPart(Some(MemIdentity {
+            user: user.into(),
+            is_super,
+        }))
+    }
+
+    /// 装配（缺省形态）：MemServer + DirectBackend（配置 owner="default"，
+    /// serve 未配 `[dream] default_user` 的部署恒等形态）。
+    async fn server() -> (MemServer, Arc<Lingtai>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+        let srv = MemServer::new(
+            Arc::new(DirectBackend::with_defaults(lt.clone())),
+            "personal:default",
+        );
+        (srv, lt, dir)
+    }
+
+    /// 底账直造 alice → to_user 的活跃单（种子不经被测工具面）。
+    async fn seed(lt: &Lingtai, to_user: &str) -> HandoffRecord {
+        lt.store
+            .create_handoff(&NewHandoff {
+                from_user: "alice".into(),
+                from_machine: Some("mac-a".into()),
+                from_agent: None,
+                to_user: to_user.into(),
+                to_machine: Some("mac-b".into()),
+                to_agent: None,
+                note: serde_json::json!({
+                    "state": "现状。", "decisions": "决策。",
+                    "next_steps": "下一步。", "pitfalls": "坑。"
+                }),
+                docs: serde_json::json!([]),
+                memory_snapshots: serde_json::json!([]),
+                session_refs: serde_json::json!([]),
+                parent_handoff_id: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn list_params(direction: Option<&str>) -> Parameters<HandoffListParams> {
+        Parameters(HandoffListParams {
+            direction: direction.map(Into::into),
+        })
+    }
+
+    fn id_params(id: &str) -> Parameters<HandoffIdParams> {
+        Parameters(HandoffIdParams { id: id.into() })
+    }
+
+    /// 拒绝断言共用（m76 钳制矩阵同款形态）：invalid_params + 文案子串。
+    fn assert_invalid<T>(res: Result<T, ErrorData>, want: &str, ctx: &str) {
+        let err = res.err().unwrap_or_else(|| panic!("{ctx} 须被拒"));
+        assert_eq!(
+            err.code,
+            ErrorCode::INVALID_PARAMS,
+            "{ctx} 须 invalid_params"
+        );
+        assert!(err.message.contains(want), "{ctx} 文案：{}", err.message);
+    }
+
+    /// 有身份权限矩阵：非超管列表按身份收窄 + 无关人不可见与不在场同面 +
+    /// 超管接手仍仅受赠人 + 受赠人经工具层 accept 落 human:<user> 事件且
+    /// 幂等重放不落事件。
+    #[tokio::test]
+    async fn handoff_tools_identity_gates() {
+        let (srv, lt, _dir) = server().await;
+        let to_bob = seed(&lt, "bob").await;
+        let to_carol = seed(&lt, "carol").await;
+        let bob = id("bob", false);
+
+        // 非超管 bob：收件箱只见自己的单（他人的不泄入）；发件箱空
+        let listed = srv
+            .handoff_list(list_params(None), bob.clone())
+            .await
+            .unwrap()
+            .0;
+        let got: Vec<&str> = listed.handoffs.iter().map(|b| b.base.id.as_str()).collect();
+        assert_eq!(got, vec![to_bob.id.as_str()], "in 缺省只见发给自己的");
+        assert!(
+            srv.handoff_list(list_params(Some("out")), bob.clone())
+                .await
+                .unwrap()
+                .0
+                .handoffs
+                .is_empty(),
+            "单都是 alice 发的：bob 发件箱空"
+        );
+
+        // 无关人 carol：get 得 None、accept 是 not found（不可见=不在场）
+        assert!(
+            srv.handoff_get(id_params(&to_bob.id), id("carol", false))
+                .await
+                .unwrap()
+                .0
+                .is_none()
+        );
+        assert_invalid(
+            srv.handoff_accept(id_params(&to_bob.id), id("carol", false))
+                .await,
+            "not found",
+            "无关人 accept",
+        );
+
+        // 超管：接手仍仅受赠人（is_super 不放行 accept——可见≠可接）
+        assert_invalid(
+            srv.handoff_accept(id_params(&to_bob.id), id("root", true))
+                .await,
+            "recipient-only",
+            "超管接他人单",
+        );
+
+        // 受赠人 bob 经工具层 accept：事件 actor=human:bob；幂等重放
+        let out = srv
+            .handoff_accept(id_params(&to_bob.id), bob.clone())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!((out.status.as_str(), out.already), ("accepted", false));
+        let events = lt
+            .store
+            .list_events_by_kind(lingtai_memory::events::EVENT_HANDOFF_ACCEPTED, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, "human:bob", "事件 actor 记会话身份");
+        let again = srv
+            .handoff_accept(id_params(&to_bob.id), bob)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!((again.status.as_str(), again.already), ("accepted", true));
+        assert_eq!(
+            lt.store
+                .list_events_by_kind(lingtai_memory::events::EVENT_HANDOFF_ACCEPTED, 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "幂等重放不再落事件"
+        );
+        assert_eq!(
+            lt.store
+                .get_handoff(&to_carol.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            HandoffStatus::Pending,
+            "他人单未被旁动"
+        );
+    }
+
+    /// direction 归一：空串 / 带空白 → 当 `in`；非法值在工具层 invalid_params。
+    #[tokio::test]
+    async fn handoff_list_direction_blank_means_in() {
+        let (srv, lt, _dir) = server().await;
+        let to_bob = seed(&lt, "bob").await;
+        let bob = id("bob", false);
+        for d in ["", "   "] {
+            let listed = srv
+                .handoff_list(list_params(Some(d)), bob.clone())
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(
+                listed
+                    .handoffs
+                    .iter()
+                    .map(|b| b.base.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec![to_bob.id.as_str()],
+                "direction {d:?} 归一为 in"
+            );
+        }
+        assert_invalid(
+            srv.handoff_list(list_params(Some("sideways")), bob).await,
+            "in | out | all",
+            "非法 direction",
+        );
+    }
+}

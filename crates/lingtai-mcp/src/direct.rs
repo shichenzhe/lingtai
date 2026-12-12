@@ -879,7 +879,7 @@ impl MemoryBackend for DirectBackend {
             .ok_or_else(|| CoreError::Invalid(format!("handoff {id} not found")))?;
         if rec.to_user != user {
             return Err(CoreError::Invalid(format!(
-                "handoff {id}: accept 仅受赠人（to_user）可操作"
+                "handoff {id}: accept is recipient-only (to_user)"
             ))
             .into());
         }

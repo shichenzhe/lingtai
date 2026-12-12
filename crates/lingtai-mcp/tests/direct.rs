@@ -4090,7 +4090,7 @@ async fn tools_coverage_direct() {
     });
     let client = ().serve(cli_tx).await.unwrap();
 
-    // 1) 注册面：tools/list 全量（11 名 ASCII 升序硬锁——smoke_stdio 同款
+    // 1) 注册面：tools/list 全量（14 名 ASCII 升序硬锁——smoke_stdio 同款
     //    断言形态，经 DirectBackend 面锁「router 注册零缺」）
     let tools = client.list_tools(Default::default()).await.unwrap();
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();

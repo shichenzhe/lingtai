@@ -1,6 +1,8 @@
 //! 交接单三件工具（handoff_list / handoff_get / handoff_accept）的双形态行为：
-//! direct = 真实 Lingtai 门面往返；rest = wiremock 中继。权限矩阵与幂等面
-//! 两形态同断言（同 schema 同语义）。
+//! direct = 真实 Lingtai 门面往返；rest = wiremock 中继。direct 侧锁权限
+//! 矩阵与幂等面（工具层有身份映射的单测在 src/handoffs.rs——此处 wire
+//! 面与 backend 直调面均无身份注入点）；rest 侧只锁三端点中继的 happy
+//! path，错误面（404/403/非 2xx/坏 JSON）见后续任务。
 
 use std::sync::Arc;
 
@@ -199,7 +201,7 @@ async fn direct_handoff_list_get_accept_roundtrip() {
     )
     .await
     .unwrap_err();
-    assert!(err.to_string().contains("accept 仅受赠人"), "{err}");
+    assert!(err.to_string().contains("recipient-only"), "{err}");
 
     assert_eq!(
         call(&client, "handoff_get", serde_json::json!({"id": "01NOPE"}))
@@ -270,7 +272,7 @@ async fn direct_handoff_permission_matrix() {
         .handoff_accept(&to_bob.id, Some("alice"), false)
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("accept 仅受赠人"), "{e}");
+    assert!(e.to_string().contains("recipient-only"), "{e}");
 
     // 超管：全量可见、全量列表，但接手仍仅受赠人
     assert!(
@@ -290,7 +292,7 @@ async fn direct_handoff_permission_matrix() {
         .handoff_accept(&to_bob.id, Some("root"), true)
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("accept 仅受赠人"), "{e}");
+    assert!(e.to_string().contains("recipient-only"), "{e}");
 
     // bob 接手：事件 actor 记会话身份（REST `human:<user>` 同规则）
     let out = b

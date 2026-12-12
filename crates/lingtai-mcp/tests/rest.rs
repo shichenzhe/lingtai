@@ -2520,7 +2520,7 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 注册面：tools/list 全量（11 名 ASCII 升序硬锁——与 direct 形态同款
+    // 注册面：tools/list 全量（14 名 ASCII 升序硬锁——与 direct 形态同款
     // 断言，矩阵两半边同构）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
