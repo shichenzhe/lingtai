@@ -28,9 +28,9 @@ use rmcp::handler::server::common::{AsRequestContext, FromContextPart};
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ErrorData, GetSkillRequestParams, GetSkillResult,
-    Implementation, ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    CallToolRequestParams, CallToolResponse, ErrorCode, ErrorData, GetSkillRequestParams,
+    GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
     ResourceContents, ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource,
     SkillResources,
 };
@@ -860,6 +860,17 @@ impl MemServer {
         }
     }
 
+    /// 供给开关门（[`Self::list_skills`] 等四方法入口）：`skills_supply=false`
+    /// 时统一答 method_not_found——capability 已不广告，没广告就不得
+    /// 回答。rmcp 的 capability 门只认 skills/*，resources/* 靠这里。
+    fn require_supply(on: bool, method: &'static str) -> Result<(), ErrorData> {
+        if on {
+            Ok(())
+        } else {
+            Err(ErrorData::new(ErrorCode::METHOD_NOT_FOUND, method, None))
+        }
+    }
+
     /// 目标/持有行身份预检（行级门共用）：非超管身份下先经
     /// backend 取行核 scope（[`ensure_row_scope`]）；行不在场 → 直过
     /// （not-found 语义由 backend 既有契约承担：get → None / 提案 →
@@ -1542,6 +1553,8 @@ impl ServerHandler for MemServer {
     // supported_by 对 resourceSubscriptions 的放行门——model.rs:2387 实证
     // subscribe 未广告时 per-URI 订阅被整体削掉）；false 恒 tools 单面
     // （企业自审零漂移形态）。
+    // 关闭时四方法另在 handler 入口答 method_not_found（require_supply）
+    // ——rmcp 的 capability 门只拦 skills/*。
     fn get_info(&self) -> ServerConfig {
         // Implementation 3.12 起 #[non_exhaustive]（外部 crate 禁 struct
         // 字面量）→ 构造走 new(name, version)（title/description/icons/
@@ -1586,6 +1599,7 @@ impl ServerHandler for MemServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListSkillsResult, ErrorData> {
+        Self::require_supply(self.skills_supply, "skills/list")?;
         let identity = Self::identity_from_request(&context);
         // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
         let scope = self.supply_scope(&identity)?;
@@ -1617,6 +1631,7 @@ impl ServerHandler for MemServer {
         request: GetSkillRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetSkillResult, ErrorData> {
+        Self::require_supply(self.skills_supply, "skills/get")?;
         let identity = Self::identity_from_request(&context);
         // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
         let scope = self.supply_scope(&identity)?;
@@ -1653,6 +1668,7 @@ impl ServerHandler for MemServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        Self::require_supply(self.skills_supply, "resources/list")?;
         let identity = Self::identity_from_request(&context);
         // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
         let scope = self.supply_scope(&identity)?;
@@ -1680,6 +1696,7 @@ impl ServerHandler for MemServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        Self::require_supply(self.skills_supply, "resources/read")?;
         let identity = Self::identity_from_request(&context);
         // 钳制单点（supply_scope）：非超管缺省回填本人库/超管/无身份 None 透传
         let scope = self.supply_scope(&identity)?;

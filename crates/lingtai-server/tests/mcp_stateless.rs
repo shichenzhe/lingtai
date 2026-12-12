@@ -1134,6 +1134,119 @@ async fn skills_supply_false_hides_capabilities() {
     );
 }
 
+/// skills_supply=false：供给面四方法一律不回答。capability 已不广告，
+/// 直接请求也答 method_not_found（-32601；2026-07-28 代际映射 HTTP
+/// 404）——rmcp 的 capability 门只拦 skills/*，resources/* 须由
+/// handler 自读开关。老代际会话路径同口径（带内 error）。
+#[tokio::test]
+async fn skills_supply_false_answers_method_not_found_on_all_four_methods() {
+    let fx = authed_fixture_supply("default", false);
+    let id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "供给开关关闭臂样本：直接请求也不得回答（m95offkw）",
+        None,
+    )
+    .await;
+    let uri = format!("skill://lingtai-{id}/SKILL.md");
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let calls = [
+        ("skills/list", serde_json::json!({})),
+        ("skills/get", serde_json::json!({ "uri": uri.clone() })),
+        ("resources/list", serde_json::json!({})),
+        ("resources/read", serde_json::json!({ "uri": uri })),
+    ];
+    // 无状态路径（2026-07-28 代际）
+    for (method, params) in &calls {
+        let resp = stateless_rpc(&fx.app, Some(&auth), method, params.clone()).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{method}：method_not_found 映射 404"
+        );
+        let msg = rpc_message(resp).await;
+        assert_eq!(
+            msg["error"]["code"],
+            serde_json::json!(-32601),
+            "{method} 应答 method_not_found：{msg}"
+        );
+        assert_eq!(msg["error"]["message"], *method, "error 须指名方法：{msg}");
+        assert!(msg.get("result").is_none(), "{method} 不得带 result：{msg}");
+    }
+    // 老代际会话路径：initialize → initialized → 逐方法
+    let init = mcp_initialize(&fx.app, Some(&auth)).await;
+    let sid = init
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize 应下发会话 id")
+        .to_str()
+        .expect("会话 id 应为 ASCII")
+        .to_string();
+    let _ = text_body(init).await;
+    let headers: Vec<(String, String)> = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        (
+            "accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+        ("mcp-session-id".to_string(), sid),
+        ("authorization".to_string(), auth.clone()),
+    ];
+    let resp = req(
+        &fx.app,
+        "POST",
+        "/mcp",
+        &headers,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    let _ = text_body(resp).await;
+    for (method, params) in &calls {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": method, "params": params
+        })
+        .to_string();
+        let resp = req(&fx.app, "POST", "/mcp", &headers, &body).await;
+        let msg = rpc_message(resp).await;
+        assert_eq!(
+            msg["error"]["code"],
+            serde_json::json!(-32601),
+            "会话路径 {method} 应答 method_not_found：{msg}"
+        );
+        assert!(
+            msg.get("result").is_none(),
+            "会话路径 {method} 不得带 result：{msg}"
+        );
+    }
+    // 对照：开关打开时 resources/read 正常供给——拦截来自开关而非夹具
+    let fx_on = authed_fixture_supply("default", true);
+    let id_on = seed_row(
+        &fx_on.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "供给开关打开对照样本（m95onkw）",
+        None,
+    )
+    .await;
+    let resp = stateless_rpc(
+        &fx_on.app,
+        Some(&auth),
+        "resources/read",
+        serde_json::json!({ "uri": format!("skill://lingtai-{id_on}/SKILL.md") }),
+    )
+    .await;
+    let msg = rpc_message(resp).await;
+    assert!(
+        msg.get("error").is_none(),
+        "对照臂 resources/read 应成功：{msg}"
+    );
+    assert_eq!(
+        msg["result"]["contents"][0]["uri"],
+        format!("skill://lingtai-{id_on}/SKILL.md")
+    );
+}
+
 // ---- 6. 终审必带两臂（R-M94-final）：wire 闸负路径 / stateless 超管直通 ----
 
 /// 终审必带（R-M94-final）：wire 闸负路径——缺 SEP-2243 `Mcp-Method` 头的
