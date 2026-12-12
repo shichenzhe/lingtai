@@ -1,0 +1,205 @@
+# 奥卡姆程序批 J 一级：业务发生时间 `occurred_at`（2026-12-13）
+
+**性质**：奥卡姆退役程序的批 J（总账：[`2026-12-12-occam-program.md`](2026-12-12-occam-program.md) 第 14 项）。不是退役而是补齐：给记忆加一列业务发生时间，让 Agent 看得到「这件事什么时候发生」，时间过滤按它走。不动任何 prompt。**实施计划**：`docs/superpowers/plans/2026-12-13-occam-j-occurred-at.md`。本文件是记档位（范围、设计、涟漪清单、裁定；收口时把 SDD 账本的终态裁决段滚进 §八）。
+
+> **用户裁定**：as-of 不删，业务时间读取另立批 J（2026-12-12）；先做一级，字段名 `occurred_at`；时间过滤换轴取甲——现有 `since` / `until` 直接改成按发生时间过滤，不另加参数对（2026-12-13）。
+
+## 一、判定依据
+
+| 事实 | 读码与读数依据 |
+|---|---|
+| Agent 现在看不到任何时间 | `MemoryDto`（`crates/lingtai-mcp/src/lib.rs`）只有 `modified_at`，没有 `created_at`，更没有发生时间 |
+| 时间过滤压在 `created_at` | `since` / `until` 与查询改写的 `TIME:` 窗经 `TimeRange` 落在 `created_at` 闭区间，落点见 §3.5。回填的旧会话、导入的记录、upgrade 的产物因此被当成「写入那天发生的」 |
+| 这条路量过，有效 | 归档 spec `docs/archive/specs/2026-11-15-agent-memory-hub-design.md`：评测 `--qa-context-date` 臂给生成上下文每条命中前缀事件日期，真实时间分布语料上 temporal 分项 69.2% → 72.3%（n=65，带日期命中 98% 以上）；`modified_at` 全为播种日的语料上为 0。原文结论「temporal 修复需事件时间进记忆体」。但日期靠 `lt:t:` 指针逐条回溯会话（`crates/lingtai-cli/src/cli/commands/eval/qa.rs` 的 `hit_event_dates`，按其注释预算约 6500 次 REST 调用），只在 eval 里有 |
+| 一级不需要 LLM | encode 的调用点上会话行就在手里（`crates/lingtai-dream/src/encode.rs`，`parse_items(&raw, &scope, &source, …)` 的调用处持有 `t`），`t.at` 读出即规范形态（UTC Z 定宽串，两后端同形），与 `created_at` 同形 |
+| 没有就地存量行 | 两后端都拒绝打开旧版本库（`crates/lingtai-store/src/sqlite/migrations.rs`、`src/pg/migrations.rs` 的最低版本拒绝门）。缺值行只来自旧备份还原、旧导出导入、data-only 拷贝 |
+
+业界对标（产品做法 → 本仓现状 → 差距 → 修正）：
+
+| 产品 | 做法 | 来源档次 | 对本批的意义 |
+|---|---|---|---|
+| Zep / Graphiti | 双时态：业务时间（`valid_at` / `invalid_at`）与系统时间（`created_at` / `expired_at`）分列，检索可问「现在为真」或「某时刻为真」 | Graphiti README 已核实原文（本会话早先读取）；Zep 文档为检索摘要 | 一级 = 只做 `valid_at` 单边。没有失效边，这是二级的差距，按一级读数再定 |
+| mem0 | 写入时判 ADD / UPDATE / DELETE；记忆带创建、更新时间 | 检索摘要与知识面，未读原文 | 未见业务发生时间轴，一级不欠它什么 |
+| Claude Code 自动记忆 | 索引行加主题文件，无时间过滤 | 已核实原文 | 不构成对标要求 |
+
+结论：一级的做法（发生时间单列、可按它过滤）与成熟产品一致，没有多做的。
+
+## 二、目标与非目标
+
+**目标**
+
+1. 记忆带业务发生时间 `occurred_at`：encode 产出自动取会话段的事件时间，显式写入可选带。
+2. `MemoryDto` 带 `occurred_at`，`memory_search` 命中、`memory_get` 等读面都看得到。
+3. `since` / `until`（含查询改写的 `TIME:` 窗）改成按发生时间过滤。
+4. 评测 `--qa-context-date` 的日期源改为直接读列，指针回溯退役。
+
+**非目标**
+
+- 不动任何 prompt，不从正文抽显式日期（「上周上线了 X」记的是被告知的时间）。
+- 不做二级：有效期、失效边、`?at=` 的业务时间。as-of 的 `?at=` 原样保留——它答的是「系统在 T 时刻记了什么」，与业务时间正交。
+- 不回填存量缺值行。
+- 不动 WebUI、`memory view`、`memory profile` 的日期（注入面要单独过行为门）。
+- 不加排序键，不建索引，不加 CLI 旗标（`memory add` 现无 `--trigger-at`，`memory search` 现无 `--since`）。
+
+## 三、设计
+
+### 3.1 语义与不变量
+
+- **`occurred_at` = 这条记忆所述的事发生（或被得知）的时刻**，RFC3339 UTC Z 定宽串，与 `created_at` 同形。
+- `NewMemory.occurred_at: Option<String>`：`Some` = 设值（写入前归一）；`None` = 缺省——**插入取创建时刻，更新保留旧值**。
+- 读出面恒有值：库里为空时回落 `created_at`。
+- 时间谓词统一写成 `COALESCE(occurred_at, created_at)`，两种方言都支持，不新增方言分支。
+- 归一单点 `normalize_occurred_at`（`crates/lingtai-store/src/backend/validators.rs`，与 `normalize_trigger_at` 同族同形）。`MemoryService::add`（`crates/lingtai-memory/src/service.rs`）里与 `expires_at` / `trigger_at` 并列成第三个归一块，覆盖 direct、rest、dream、upsert 的 create 分支；编辑面（PATCH、upsert 的 update 分支）在 handler 归一，沿「update 路径 store 不再归一」的既有口径。非法形态 400 / Invalid，不校验必须未来或过去。
+
+### 3.2 存储与迁移
+
+| 项 | 内容 |
+|---|---|
+| 列 | `memories.occurred_at`：SQLite `TEXT`，PG `TIMESTAMPTZ`，可空 |
+| 版本 | SQLite v28（`migrate_v28`）、PG v29（`MIGRATE_V29`）；`column_exists` 守卫幂等；纯加列、零回填；建表全形同步带列 |
+| 插入 | 两后端 `add_memory` 的 INSERT 加一列，值 `COALESCE(?新值, ?created_at)` |
+| 更新 | 两后端 `update_memory` 的 UPDATE 加一段 `occurred_at = COALESCE(?新值, occurred_at)`。不新增 store 契约方法 |
+| 读出 | `MEMORY_COLS` 尾部加列（两后端各一个常量）；`row_to_memory` 缺值回落 `created_at` |
+| 版本快照 | `memory_snapshot_json` 加第 13 键；`SnapshotRow`（rollback 解析）加可空字段，rollback 的 UPDATE 写 `COALESCE(?快照值, occurred_at)`；`parse_snapshot_full`（as-of）缺键回落快照里的 `created_at` |
+| 索引 | 不建 |
+
+`Memory.occurred_at: String`，恒有值。
+
+### 3.3 写入面
+
+| 面 | `occurred_at` | 落点 |
+|---|---|---|
+| encode | 会话行的 `at`（`parse_items` 加一个入参） | `crates/lingtai-dream/src/encode.rs` |
+| upgrade | 簇成员里最早的一个 | `crates/lingtai-dream/src/upgrade.rs` 的 `build_proposal` |
+| promote（复制、泛化） | 继承原件 | `crates/lingtai-dream/src/promote.rs` 两处 |
+| audit 的更正条 | 继承被更正的旧条（讲的是同一件事） | `crates/lingtai-dream/src/audit_pass.rs` |
+| profile | 不设 | `crates/lingtai-dream/src/profile.rs` |
+| REST `POST /api/memories`、MCP `memory_add` | 可选键 `occurred_at`（additive）；`memory_add` 拆分抽取出的每一条继承请求值 | `MemoryAddRequest`、`MemoryAddParams`（`crates/lingtai-mcp/src/lib.rs`，两面单源）；`crates/lingtai-mcp/src/direct.rs` 两处 |
+| PATCH | 可选键；传 = 归一设值，不传 = 保留 | `PatchMemoryRequest`（`crates/lingtai-server/src/api/memories.rs`） |
+| upsert-by-source | 可选键；update 分支不传保旧，create 分支不争取创建时刻 | `UpsertBySourceRequest` |
+| 导出、镜像导入 | frontmatter 加 `occurred_at:` 键，**仅当发生时间 ≠ 创建时间时写**；镜像解析读回，经 upsert 请求透传；他牌导入格式不设 | `crates/lingtai-store/src/export.rs`；`crates/lingtai-cli/src/cli/commands/memories/import_mem/{parsers.rs,mod.rs}` |
+
+### 3.4 读出面
+
+`MemoryDto` 加 `occurred_at`（恒在，不 skip）。两处 `to_dto`（`crates/lingtai-mcp/src/direct.rs`、`crates/lingtai-server/src/api/mod.rs`）同步。`memory_search` 命中、`memory_get`、REST 列表与详情自动带上。交接单的 `memory_snapshots` 是客户端经读面组装后原样透传的 JSON，accept 不重建记忆行，不需改代码。
+
+### 3.5 时间过滤换轴（甲）
+
+| 落点 | 现状 | 改为 |
+|---|---|---|
+| `crates/lingtai-store/src/query_ir.rs`（列表下推，双方言共享 IR） | `created_at >= / <=` | `COALESCE(occurred_at, created_at) >= / <=` |
+| `crates/lingtai-store/src/sqlite/retrieval.rs`（`knn_ranged`） | 同上 | 同上 |
+| `crates/lingtai-store/src/pg/retrieval.rs`（`knn_ranged`、pg_search 下推） | `m.created_at` / `created_at` | 同上（带别名） |
+| `crates/lingtai-search/src/engine.rs` 两处内存后过滤 | `range.contains_created(&m.created_at)` | `range.contains(&m.occurred_at)` |
+| `crates/lingtai-types/src/query.rs` | `TimeRange::contains_created` | 改名 `contains`。实现本就是通用的定宽串比较；`crates/lingtai-server/src/feedback.rs` 两处对 `events.at` 的用法随改名，语义不变 |
+
+查询改写的 `TIME:` 窗走同一个 `TimeRange`，自动跟随。时间过滤不在场时谓词不参与，结果零变化。`GET /api/transcripts` 的 `since` / `until` 作用在会话的 `at` 上，不动。
+
+仓内唯一依赖创建时间语义的调用方是 eval bisect 的 memory 臂（`crates/lingtai-mcp/src/rest.rs` 的 `search_until_graded`）。它的播种走 REST save（`eval/seeding.rs`）、不带发生时间，回落后读数不变。
+
+### 3.6 评测的日期源
+
+`--qa-context-date` 臂的日期从命中的 `occurred_at` 取日期面。`hit_event_dates` 与 `RestBackend::transcript_at`（仓内仅此一处使用）连同其测试一并删除。覆盖率只升不降：upgrade、promote 的产物带 `lt:e:` / `lt:promote:` 指针，指针回溯取不到日期，列取得到。
+
+### 3.7 线协议与文档口径
+
+- additive 键：`MemoryDto.occurred_at`；`memory_add`、REST save、PATCH、upsert 的 `occurred_at`；版本快照第 13 键。
+- 语义变更（形状不变）：`since` / `until` 的口径由「`created_at` 闭区间」改为「发生时间闭区间，缺值回落创建时间」。`memory_add`、`memory_search` 的工具描述随改——面向模型的文本，过行为门 C。
+- 记入 `docs/frozen-contracts.md`：additive 键条目与这条语义变更条目。
+
+## 四、涟漪清单
+
+**生产代码**
+
+| crate | 文件 | 动作 |
+|---|---|---|
+| types | `src/model.rs` | `Memory.occurred_at: String`；`NewMemory.occurred_at: Option<String>` |
+| types | `src/query.rs` | `contains_created` → `contains`；`TimeRange` 文档 |
+| store | `src/sqlite/migrations.rs`、`src/sqlite/mod.rs` | `migrate_v28`、DDL 基线；`SQLITE_SCHEMA_VERSION` 27 → 28 |
+| store | `src/pg/migrations.rs`、`src/pg/mod.rs` | `MIGRATE_V29`、建表全形、自愈探针；`PG_SCHEMA_VERSION` 28 → 29 |
+| store | `src/sqlite/memories.rs`、`src/pg/memories.rs` | `MEMORY_COLS`、INSERT、UPDATE、rollback UPDATE、`row_to_memory`、`memory_snapshot_json`、`SnapshotRow`、`parse_snapshot_full` |
+| store | `src/query_ir.rs`、`src/sqlite/retrieval.rs`、`src/pg/retrieval.rs` | §3.5 谓词 |
+| store | `src/backend/validators.rs` | `normalize_occurred_at` |
+| store | `src/backend/{trait_def.rs,search_contract.rs}`、`src/sqlite/memories.rs` 的列表文档 | 注释口径 |
+| store | `src/export.rs` | frontmatter `occurred_at:` |
+| memory | `src/service.rs` | `add` 的第三个归一块 |
+| search | `src/engine.rs` | 两处后过滤换字段 |
+| dream | `src/{encode.rs,upgrade.rs,promote.rs,audit_pass.rs,profile.rs}` | §3.3 |
+| mcp | `src/lib.rs`、`src/direct.rs` | DTO 键；`MemoryAddRequest` / `MemoryAddParams` 键；`memory_add`、`memory_search` 描述；两处构造；`to_dto` |
+| mcp | `src/rest.rs` | 删 `transcript_at`；`search_until_graded` 注释 |
+| server | `src/api/mod.rs`、`src/api/memories.rs` | `to_dto`；PATCH、upsert 的请求体与合并段 |
+| server | `src/feedback.rs` | 改名随动 |
+| cli | `src/cli/commands/memories/import_mem/{parsers.rs,mod.rs}` | 镜像格式读回与透传 |
+| cli | `src/cli/commands/eval/{qa.rs,mod.rs}` | §3.6 |
+
+**测试**
+
+字面量构造点随编译器补字段：`Memory { … }` 约 55 处（store 5 / memory 2 / search 1 / graph 10 / dream 17 / mcp 1 / server 3 / cli 16）；`NewMemory { … }` 生产代码 17 处、测试与夹具约 34 处；`MemoryAddRequest { … }` 约 28 处（生产 2 处：`memory_add` 的请求组装、CLI `memory add`；其余是测试与 eval 播种）。专项：
+
+| 面 | 内容 |
+|---|---|
+| 双后端矩阵 | 插入缺省、显式设值、更新保留、更新设值、读回退；快照 13 键往返与旧 12 键快照回退；rollback 还原 |
+| 时间过滤 | `since` / `until` 命中「发生时间在窗内、创建时间在窗外」的行；缺值行按创建时间命中；列表与检索两条路 |
+| 派生 | encode 取 `at`；upgrade 取最早；promote、audit 继承 |
+| 写入面 | save、PATCH、upsert 的键：设值、非法 400、不传保留；两处 `to_dto` 键守卫 |
+| 导出导入 | `occurred_at:` 往返；发生时间 = 创建时间时不写该行 |
+| 改名与改写随动 | `crates/lingtai-store/src/sqlite/tests/schema_status.rs` 的「12 键全行往返」；`crates/lingtai-store/src/backend/tests.rs`；`crates/lingtai-search/src/engine.rs` 内嵌测试；eval 的 `qa_context_date_*` 三例；`crates/lingtai-mcp/src/rest.rs` 的 `transcript_at_maps_endpoint_states` |
+
+**文档**
+
+| 文件 | 动作 |
+|---|---|
+| `docs/api.md`、`docs/api.zh-CN.md` | DTO 键；save、PATCH、upsert 请求体键；`since` / `until` 口径（列表与检索两处）；as-of 快照键说明；`memory_add`、`memory_search` 条目 |
+| `docs/architecture.md`、`docs/architecture.zh-CN.md` | 数据模型列；迁移账 v28（PG v29）与头部版本区间；版本快照 13 键；自愈清单 |
+| `docs/frozen-contracts.md`、`docs/frozen-contracts.zh-CN.md` | additive 键条目；`since` / `until` 语义变更条目 |
+| `docs/testing.md`、`docs/testing.zh-CN.md` | `--qa-context-date` 日期源改列；本批行为门读数 |
+| `docs/milestones.md`、`docs/milestones.zh-CN.md` | 新增条目 |
+| `docs/specs/README.md`、总账 | 登记与状态 |
+
+**不在清单内**：`config*.toml`（无新配置键）、`integrations/`（无 `since` / `until` 与时间键的提及）、`static/`、`CLAUDE.md`、`README*.md`；`crates/lingtai-cli/src/cli/commands/pull.rs`（离线文件树的 frontmatter 只带 `modified_at`，该命令由批 H 退役）。
+
+## 五、验证与行为门
+
+- 四门与全量门 `scripts/test-all.sh`（串行）。不改 `static/`，不跑 `scripts/ui-verify.sh`。
+- **行为门 A（上下文带日期，真模型）**：LoCoMo `--sow pipeline` 臂（会话带显式事件时间，encode 后发生时间早于创建时间），同一库上 `--qa-context-date` 开与关各 3 次采样。通过线：temporal 分项均值增量 ≥ +2 点且 3 次同向；QA 总分均值不低于基线 −1 点。同时报带日期命中的占比。
+- **行为门 B（检索可见性）**：同一个 pipeline 播种库复制两份，一份把 `occurred_at` 置空（即换轴前的语义），各跑检索 3 次。通过线：时间过滤不在场的查询逐条结果相同；非时间限定查询的 r@5 / r@20 在噪声带内；查询改写出 `TIME:` 窗的查询召回不降。
+- **行为门 C（工具描述）**：无头 `claude -p` 接 MCP，各 5 次采样。(1) 用户口述一件过去的事，看 Agent 是否带 `occurred_at` 写入，通过线 ≥ 4/5 且日期正确；(2) 用户问某件事是什么时候，看回答里的日期，通过线 ≥ 4/5 与命中 `occurred_at` 一致。时间限定检索里 Agent 是否传 `since` / `until` 只记读数，不作通过线（查询改写在服务端兜底）。
+- 终扫 grep 面（生产代码与现行文档应为零命中，历史记档除外）：`contains_created`、`created_at 闭区间`、`closed interval on created_at`、`hit_event_dates`、`transcript_at`。
+
+## 六、裁定
+
+| 编号 | 裁定 |
+|---|---|
+| R-J-1 | 字段名 `occurred_at`（用户定） |
+| R-J-2 | 时间过滤换轴取甲：现有 `since` / `until` 改按发生时间，不另加参数对 |
+| R-J-3 | 缺值回落 `created_at`：插入缺省、读出回退、谓词 `COALESCE`；不回填 |
+| R-J-4 | `Some` 设值、`None` 缺省（插入取创建时刻、更新保留）；不新增 store 契约方法 |
+| R-J-5 | 派生规则：encode = 会话行 `at`；upgrade = 簇成员最早；promote、audit 继承；profile 不设 |
+| R-J-6 | `occurred_at` 进版本快照（第 13 键），rollback 随内容字段还原，as-of 从快照取 |
+| R-J-7 | 一级不动 prompt，不从正文抽日期 |
+| R-J-8 | as-of 的 `?at=` 保留不动 |
+| R-J-9 | 评测 `--qa-context-date` 日期源改列，指针回溯退役 |
+| R-J-10 | 导出仅在发生时间 ≠ 创建时间时写 `occurred_at:` |
+| R-J-11 | WebUI 与注入目录面的日期不在本批 |
+| R-J-12 | 日期面按 UTC（系统无用户时区） |
+
+## 七、已知边界与欠账
+
+**已知边界**
+
+- 旧版本库升级须重建（既有裁定）。经 data-only 拷贝、旧备份还原、旧导出导入进来的行没有发生时间，回落创建时间，日期 = 入库日。**eval 老库用拷贝手法带过来时，`--qa-context-date` 臂读到的是常数日期**，行为门必须用新二进制重新播种。
+- hook 整会话采集的行，`at` 是会话结束时刻（服务端墙钟）；长会话的发生时间偏晚。
+- 一级记的是「被告知的时间」。正文写了显式日期而与告知时间不同的，不在一级范围。
+- `COALESCE` 谓词不走单列索引。pg_search 路上的时间条件大概率不再下推进段扫描，改为取出后过滤（推断，未实测）；功能不变。
+- 带 `since` / `until` 的调用，对「带发生时间且与创建时间不同」的行，结果与换轴前不同。这是本批的目的，对调用方是语义变更。
+
+**欠账候选（各记触发条件）**
+
+- **正文事件时间抽取**：让 encode 或后置 pass 读出「上周上线了 X」里的真实日期。触发条件：行为门 A 的错例里「被告知时间 ≠ 事件时间」是主要错因。
+- **二级：有效期与失效边**（对标 Graphiti 的 `invalid_at`）。触发条件：一级读数达标，且 StaleBench 同槽位判定召回（现约 0.33）够用。
+- **WebUI 显示发生时间；`memory view` / `memory profile` 的日期换成发生时间**。触发条件：用户提出；注入面单独过行为门。
+- **cross_check、StaleBench 的事件日期解析改读列**（现在仍走指针回溯，prompt 邻接面）。触发条件：下一次动 encode 的 cross_check。
+
+## 八、收口记档
+
+（收官时把 `.superpowers/sdd/2026-12-13-occam-j-occurred-at/progress.md` 的终态裁决段滚动到此。）
