@@ -6,6 +6,8 @@ use rmcp::service::SubscriptionContext;
 
 use super::{MemServer, event_memory_ids, is_supply_relevant_kind, skill_uri};
 
+use std::time::Duration;
+
 /// subscriptions/listen 事件循环：每 1s `list_events_since`
 /// 游标增量拉取，supply-relevant kind 命中**且过供给面可见性门**（见
 /// 下方 F-2 块）→ `notify_resource_list_changed`；accepted filter 含
@@ -16,6 +18,12 @@ use super::{MemServer, event_memory_ids, is_supply_relevant_kind, skill_uri};
 /// 已订阅 URI 场景客户端先见列表变化再见内容更新）。退出 =
 /// `context.cancelled()`（select! 臂；客户端断连时 tower 层取消
 /// request ct / drop 本 future——DropGuard 收尾，两路同收敛）。
+///
+/// 读失败退避（[`PollBackoff`]）：游标读或供给面读失败的那一跳不计
+/// （游标不动），下一跳的间隔逐跳翻倍（1→2→4…→60 秒封顶），读成功
+/// 一跳即归位 1 秒——底账持续读不出（如事件表有坏行、读面
+/// fail-closed）时不再每秒重试、每秒一条 warn；退避等待随时被
+/// `cancelled()` 打断，断连不受影响。
 ///
 /// 身份链闭合 + 供给面可见性门：
 /// - 起手读请求身位走 [`MemServer::supply_scope`] 钳制单点（与 skills/list
@@ -103,10 +111,11 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
             break;
         }
     }
+    let mut backoff = PollBackoff::new();
     loop {
         tokio::select! {
             () = context.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+            _ = tokio::time::sleep(backoff.delay()) => {
                 let (evs, scan) = match srv
                     .backend
                     .list_events_since(cursor.as_deref(), 200)
@@ -114,7 +123,8 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                 {
                     Ok(pair) => pair,
                     Err(e) => {
-                        tracing::warn!(error = %e, "订阅游标读失败：本跳跳过");
+                        backoff.fail();
+                        tracing::warn!(error = %e, delay_secs = backoff.delay().as_secs(), "订阅游标读失败：本跳跳过");
                         continue;
                     }
                 };
@@ -138,7 +148,7 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                 // face 或全不可见批 = 零帧（list_changed 与 updated 同
                 // 门）；URI 只能来自 list_skills ≤100 面，face 外 id
                 // 不推自洽（>200 窗口外同理）。Err 降级 warn + 本跳
-                // 跳过（游标未动，下跳重试——与游标读失败同退化语义）。
+                // 跳过并退避（游标未动，下跳重试——与游标读失败同退化语义）。
                 let mut list_changed = false;
                 let mut updated: Vec<String> = Vec::new();
                 if !extracted.is_empty() {
@@ -146,7 +156,8 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                         match srv.supply_skills(scope.as_deref()).await {
                             Ok(supply) => supply.into_iter().map(|(m, _)| m.id).collect(),
                             Err(e) => {
-                                tracing::warn!(error = %e, "订阅批供给面读失败：本跳跳过");
+                                backoff.fail();
+                                tracing::warn!(error = %e, delay_secs = backoff.delay().as_secs(), "订阅批供给面读失败：本跳跳过");
                                 continue;
                             }
                         };
@@ -188,11 +199,43 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                 // 缺（空原始批）cursor 不动。推进置于通知判定之后——
                 // face 读失败 continue 路径游标未动、下跳重试（与本跳
                 // 跳过语义一致）；通知发送失败不影响推进（advisory 面
-                // 游标照推，原口径不变）。
+                // 游标照推，原口径不变）。读成功一跳——退避归位。
+                backoff.reset();
                 if let Some(c) = scan.or_else(|| evs.last().map(|e| e.id.clone())) {
                     cursor = Some(c);
                 }
             }
         }
+    }
+}
+
+/// 订阅轮询的失败退避：连续失败的跳间隔逐跳翻倍（1→2→4…秒，60 秒
+/// 封顶），成功一跳归位 1 秒——底账持续读不出时不再每秒重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollBackoff(Duration);
+
+impl PollBackoff {
+    /// 封顶间隔：底账持续不可读时每分钟探一次。
+    pub(crate) const CAP: Duration = Duration::from_secs(60);
+    /// 起始间隔，也是读成功后的归位点。
+    const BASE: Duration = Duration::from_secs(1);
+
+    pub(crate) fn new() -> Self {
+        Self(Self::BASE)
+    }
+
+    /// 当前跳间隔。
+    pub(crate) fn delay(&self) -> Duration {
+        self.0
+    }
+
+    /// 记一次失败：间隔翻倍，封顶 [`Self::CAP`]。
+    pub(crate) fn fail(&mut self) {
+        self.0 = Self::CAP.min(self.0.saturating_mul(2));
+    }
+
+    /// 记一次成功：间隔归位。
+    pub(crate) fn reset(&mut self) {
+        self.0 = Self::BASE;
     }
 }
