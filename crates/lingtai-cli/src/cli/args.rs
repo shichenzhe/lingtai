@@ -422,9 +422,12 @@ pub struct DueArgs {
 /// embed 子命令 payload。
 #[derive(Debug, Args)]
 pub struct EmbedArgs {
-    /// 每批嵌入的记忆条数
+    /// 每批嵌入的条数（--force 时是每步重嵌的条数）
     #[arg(long, default_value_t = 32)]
     pub batch: usize,
+    /// 强制重嵌全库向量（换嵌入模型后用；缺省只补缺向量的行）
+    #[arg(long)]
+    pub force: bool,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -1221,6 +1224,20 @@ mod tests {
         }
         // 缺 batch 值 → 解析失败
         assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
+        // --force 缺省关；显式给出即开
+        let cli = Cli::try_parse_from(["lingtai", "embed"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { force, .. }) => assert!(!force),
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["lingtai", "embed", "--force", "--batch", "4"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { force, batch, .. }) => {
+                assert!(force);
+                assert_eq!(batch, 4);
+            }
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
     }
 
     /// 已移除的 `watch` 子命令不可解析（更名/移除不保留别名——旧脚本

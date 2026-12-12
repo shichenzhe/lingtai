@@ -1749,6 +1749,21 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         lingtai_store::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit)
             .await
     }
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::memory_ids_after(self.inner.as_ref(), after_id, limit)
+            .await
+    }
+    async fn transcripts_without_vector(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::transcripts_without_vector(self.inner.as_ref(), limit)
+            .await
+    }
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await
     }

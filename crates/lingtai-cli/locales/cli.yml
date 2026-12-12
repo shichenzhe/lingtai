@@ -84,8 +84,11 @@ pull.done:
 
 # ---- embed ----
 embed.done:
-  zh: '嵌入回填完成：新增 %{n} 条向量，失败 %{m} 条'
-  en: 'embed backfill done: %{n} vectors added, %{m} failed'
+  zh: '嵌入回填完成：记忆 %{n} 条、会话段 %{s} 条，失败 %{m} 条'
+  en: 'embed backfill done: %{n} memories, %{s} transcript segments, %{m} failed'
+embed.force_done:
+  zh: '强制重嵌完成：记忆 %{n} 条、会话段 %{s} 条，失败 %{m} 条（共 %{k} 步）'
+  en: 'forced re-embed done: %{n} memories, %{s} transcript segments, %{m} failed (%{k} steps)'
 
 # ---- ingest ----
 ingest.follow.hint:

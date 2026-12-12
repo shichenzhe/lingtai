@@ -1,0 +1,226 @@
+//! 嵌入向量回填：缺行补齐（[`SearchEngine::backfill_embeddings`]，
+//! 体自 engine.rs 平移并扩到会话段）与强制重嵌
+//! （[`SearchEngine::reembed_step`]）；共享引擎模块私有面。
+
+use super::*;
+use lingtai_types::model::CoreError;
+
+/// 强制重嵌游标的阶段前缀：记忆 / 会话段。
+const REEMBED_CURSOR_MEMORIES: &str = "m:";
+const REEMBED_CURSOR_SEGMENTS: &str = "t:";
+
+impl SearchEngine {
+    /// 会话段的嵌入向量：嵌入 `content`（文档侧口径，无 query 前缀）；
+    /// embedder 缺席 `Ok(None)`（向量路空转）。采集时的写入口
+    /// （lingtai-memory 的 `LedgerHooks::embed_transcript`）与回填共用本口
+    /// ——两处的嵌入文本形态不会漂移。
+    pub async fn embed_transcript_text(&self, t: &TranscriptRecord) -> Result<Option<Vec<f32>>> {
+        let Some(embedder) = self.embedder() else {
+            return Ok(None);
+        };
+        let vec = embedder
+            .0
+            .embed(&[t.content.as_str()])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("embeddings response empty for transcript {}", t.id))?;
+        Ok(Some(vec))
+    }
+
+    /// 会话段入向量：[`Self::embed_transcript_text`] → 段向量行（同段 id
+    /// 整行覆盖）；embedder 缺席空转。**只写向量不写段文档**——文档在采集
+    /// 时已入索引，而 `TranscriptIndexer::add` 是纯追加，再写一遍出重复文档。
+    pub async fn embed_transcript_vec(&self, t: &TranscriptRecord) -> Result<()> {
+        if let Some(vec) = self.embed_transcript_text(t).await? {
+            self.store
+                .transcripts()
+                .transcript_upsert_vec(&t.id, &vec)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 补齐缺失向量：一次扫描全部无向量行（id 升序），按 `batch` 条一批
+    /// （缺省建议 32）逐条 [`Self::embed_memory`]。幂等（已有向量行不动）；
+    /// 单条失败计数后继续——失败行保持缺失，下次调用重扫重试
+    /// （一次性扫描 + 游标推进，失败行不会占住批窗口卡死循环）。
+    /// embedder 为 `None` 时 0/0 空转（能力关闭不报错）。
+    pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
+        let mut report = BackfillReport::default();
+        if self.embedder.read().unwrap().is_none() {
+            tracing::warn!("embed backfill: embedder not configured; nothing to do");
+            return Ok(report);
+        }
+        let batch = batch.max(1);
+        // 全量 id 扫描（与 get_all_vectors 同规模量级，README 注明上限）；
+        // 逐批嵌入，避免失败行反复占住 SQL LIMIT 窗口
+        let missing = self
+            .store
+            .memories()
+            .memories_without_vector(i64::MAX as usize)
+            .await?;
+        for chunk in missing.chunks(batch) {
+            for id in chunk {
+                match self.embed_memory(id).await {
+                    Ok(()) => report.embedded += 1,
+                    Err(e) => {
+                        report.errors += 1;
+                        tracing::warn!(memory_id = %id, error = %e,
+                            "embed backfill: memory failed; stays missing until next backfill");
+                    }
+                }
+            }
+        }
+        // 会话段同口径：只补可入索引且无向量的活段（守卫在扫描查询内单点
+        // ——与 BM25 段通道同一语义），只写向量不写段文档
+        let missing = self
+            .store
+            .transcripts()
+            .transcripts_without_vector(i64::MAX as usize)
+            .await?;
+        for chunk in missing.chunks(batch) {
+            for t in chunk {
+                match self.embed_transcript_vec(t).await {
+                    Ok(()) => report.segments_embedded += 1,
+                    Err(e) => {
+                        report.segment_errors += 1;
+                        tracing::warn!(transcript_id = %t.id, error = %e,
+                            "embed backfill: segment failed; stays missing until next backfill");
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// 强制重嵌一步：自 `cursor` 起用现行 embedder 重算并覆盖至多 `batch`
+    /// 条向量（先记忆后会话段，各按 id 升序）——换嵌入模型后库里已有向量
+    /// 仍是旧模型算的，缺行回填管不到它们。一步有界，调用方拿返回的游标
+    /// 续跑到 `None`：连接中断后从上次游标接着跑，不必从头。游标形态
+    /// `m:<id>` / `t:<id>`（在该 id 之后继续），`None` 从头；畸形游标报
+    /// Invalid（静默从头会把已处理的前缀再嵌一遍）。embedder 为 `None`
+    /// 时 0/0 且游标 `None`（能力关闭不报错）。
+    pub async fn reembed_step(&self, batch: usize, cursor: Option<&str>) -> Result<ReembedStep> {
+        let mut report = BackfillReport::default();
+        if self.embedder.read().unwrap().is_none() {
+            tracing::warn!("embed reembed: embedder not configured; nothing to do");
+            return Ok(ReembedStep {
+                report,
+                cursor: None,
+            });
+        }
+        let batch = batch.max(1);
+        let (phase, after) = parse_reembed_cursor(cursor)?;
+        let segments_after: Option<&str>;
+        if phase == ReembedPhase::Memories {
+            let ids = self.store.memories().memory_ids_after(after, batch).await?;
+            if !ids.is_empty() {
+                for id in &ids {
+                    match self.embed_memory(id).await {
+                        Ok(()) => report.embedded += 1,
+                        Err(e) => {
+                            report.errors += 1;
+                            tracing::warn!(memory_id = %id, error = %e,
+                                "embed reembed: memory failed (old vector stays)");
+                        }
+                    }
+                }
+                return Ok(ReembedStep {
+                    report,
+                    cursor: Some(format!("{REEMBED_CURSOR_MEMORIES}{}", ids[ids.len() - 1])),
+                });
+            }
+            // 记忆取尽 → 进入会话段（从头）
+            segments_after = None;
+        } else {
+            segments_after = after;
+        }
+        let rows = self
+            .store
+            .transcripts()
+            .unprocessed_transcripts(segments_after, batch as u32, true)
+            .await?;
+        for t in rows.iter().filter(|t| TranscriptIndexer::indexable(t)) {
+            match self.embed_transcript_vec(t).await {
+                Ok(()) => report.segments_embedded += 1,
+                Err(e) => {
+                    report.segment_errors += 1;
+                    tracing::warn!(transcript_id = %t.id, error = %e,
+                        "embed reembed: segment failed (old vector stays)");
+                }
+            }
+        }
+        // 满页 → 游标落在页尾行（守卫跳过的行也可作游标——它只要求是活行
+        // id）；不满页 → 已到尾
+        let cursor = (rows.len() == batch)
+            .then(|| format!("{REEMBED_CURSOR_SEGMENTS}{}", rows[rows.len() - 1].id));
+        Ok(ReembedStep { report, cursor })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReembedPhase {
+    Memories,
+    Segments,
+}
+
+/// 强制重嵌游标解析：`m:<id>` / `t:<id>`（id 非空）；`None` 与空串 = 从头。
+fn parse_reembed_cursor(cursor: Option<&str>) -> Result<(ReembedPhase, Option<&str>)> {
+    let invalid = |raw: &str| {
+        CoreError::Invalid(format!(
+            "invalid embed-backfill cursor {raw:?} (expected m:<id> or t:<id>)"
+        ))
+    };
+    let Some(raw) = cursor.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok((ReembedPhase::Memories, None));
+    };
+    let (phase, prefix) = if raw.starts_with(REEMBED_CURSOR_MEMORIES) {
+        (ReembedPhase::Memories, REEMBED_CURSOR_MEMORIES)
+    } else if raw.starts_with(REEMBED_CURSOR_SEGMENTS) {
+        (ReembedPhase::Segments, REEMBED_CURSOR_SEGMENTS)
+    } else {
+        return Err(invalid(raw).into());
+    };
+    let id = &raw[prefix.len()..];
+    if id.is_empty() {
+        return Err(invalid(raw).into());
+    }
+    Ok((phase, Some(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 游标解析：`m:` / `t:` + 非空 id；None / 空串 / 纯空白 = 从头；
+    /// 未知前缀、缺 id → Invalid（静默从头会让已处理的前缀被再嵌一遍）。
+    #[test]
+    fn reembed_cursor_parse_table() {
+        assert_eq!(
+            parse_reembed_cursor(None).unwrap(),
+            (ReembedPhase::Memories, None)
+        );
+        for empty in ["", "  "] {
+            assert_eq!(
+                parse_reembed_cursor(Some(empty)).unwrap(),
+                (ReembedPhase::Memories, None)
+            );
+        }
+        assert_eq!(
+            parse_reembed_cursor(Some("m:01A")).unwrap(),
+            (ReembedPhase::Memories, Some("01A"))
+        );
+        assert_eq!(
+            parse_reembed_cursor(Some(" t:01B ")).unwrap(),
+            (ReembedPhase::Segments, Some("01B"))
+        );
+        for bad in ["x:1", "m:", "t:", "01A", "m01A"] {
+            let err = parse_reembed_cursor(Some(bad)).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+                "{bad:?} 应是 Invalid：{err}"
+            );
+        }
+    }
+}

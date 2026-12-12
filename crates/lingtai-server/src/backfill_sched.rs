@@ -1,7 +1,10 @@
 //! 嵌入回填调度器（批 15b C2）：周期驱动门面
 //! [`Lingtai::backfill_embeddings`] 收敛缺向量行——dims 漂移窗口 /
 //! embed 服务宕机窗口落下的缺行，此前只有手动触发点（REST admin +
-//! CLI `lingtai embed`），serve 运行态无自愈路径。
+//! CLI `lingtai embed`），serve 运行态无自愈路径。记忆与会话段两面的
+//! 缺行都收敛（会话段的向量只在采集时写入，采集时没有 embedder 的段
+//! 靠这里补上）。只补缺行：换嵌入模型后的存量向量须手动强制重嵌
+//! （`lingtai embed --force`），调度器不碰已有向量。
 //!
 //! **缺省 300 开**（`[search] backfill_secs` 段缺失 = 缺省生效——收敛
 //! 性任务「写入即生效」直觉，due 调度器缺省开先例）；`backfill_secs = 0`
@@ -63,10 +66,16 @@ async fn tick(state: &Arc<AppState>) -> anyhow::Result<()> {
         return Ok(());
     }
     let report = state.lt.backfill_embeddings(BACKFILL_BATCH).await?;
-    if report.embedded > 0 || report.errors > 0 {
+    if report.embedded > 0
+        || report.errors > 0
+        || report.segments_embedded > 0
+        || report.segment_errors > 0
+    {
         tracing::info!(
             embedded = report.embedded,
             errors = report.errors,
+            segments_embedded = report.segments_embedded,
+            segment_errors = report.segment_errors,
             "embed backfill: 本轮回填（缺行收敛）"
         );
     }

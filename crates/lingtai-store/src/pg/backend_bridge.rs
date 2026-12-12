@@ -586,6 +586,21 @@ impl StoreBackend for PgStore {
         self.memories_without_vector(limit).await
     }
 
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        self.memory_ids_after(after_id, limit).await
+    }
+
+    async fn transcripts_without_vector(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        self.transcripts_without_vector(limit).await
+    }
+
     async fn knn(
         &self,
         query_vec: &[f32],

@@ -896,6 +896,24 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.memories_without_vector(limit)).await
     }
 
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        let after_id = after_id.map(str::to_string);
+        on_blocking_pool(move || store.memory_ids_after(after_id.as_deref(), limit)).await
+    }
+
+    async fn transcripts_without_vector(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        on_blocking_pool(move || store.transcripts_without_vector(limit)).await
+    }
+
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         let prefix = prefix.to_string();

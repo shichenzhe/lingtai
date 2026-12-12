@@ -296,6 +296,137 @@ async fn vectors_roundtrip_upsert_and_missing_scan() {
     }
 }
 
+/// 段向量缺行扫描（回填入口）：只返回「可入索引 + 活行 + 无向量」的段并
+/// 按 id 升序——不可信段、PDF 分块键段、墓碑段即使缺向量也不返回（回填
+/// 写的是向量，写进去等于进向量召回）；返回完整行（回填要嵌入 content）；
+/// limit 生效；补上向量后退出缺行集。
+#[tokio::test]
+async fn transcripts_without_vector_returns_indexable_live_rows_only() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let untrusted = NewTranscript {
+            untrusted: true,
+            ..nt("s-untrusted", "不可信段正文")
+        };
+        let live = b
+            .upsert_transcript_tristate_timed(&nt("s-live", "活段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        b.upsert_transcript_tristate_timed(&untrusted, None)
+            .await
+            .unwrap();
+        b.upsert_transcript_tristate_timed(&nt("doc-a-p001-w001", "PDF 分块键段正文"), None)
+            .await
+            .unwrap();
+        let plain = b
+            .upsert_transcript_tristate_timed(
+                &nt("my-plugin-w001", "键里带横线加 p 的普通会话段"),
+                None,
+            )
+            .await
+            .unwrap()
+            .record;
+        let _purged = b
+            .upsert_transcript_tristate_timed(&nt("s-purge", "将被清理的段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        let vectored = b
+            .upsert_transcript_tristate_timed(&nt("s-vec", "已有向量的段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        b.transcript_upsert_vec(&vectored.id, &[0.1, 0.9])
+            .await
+            .unwrap();
+        assert_eq!(
+            b.tombstone_transcript_sessions(
+                "default",
+                "mac1",
+                &["s-purge".to_string()],
+                "2026-12-12T00:00:00.000000000Z"
+            )
+            .await
+            .unwrap(),
+            1,
+            "[{name}] 夹具：一条行被墓碑化"
+        );
+
+        let missing = b.transcripts_without_vector(100).await.unwrap();
+        let mut expect = vec![live.id.clone(), plain.id.clone()];
+        expect.sort();
+        assert_eq!(
+            missing.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            expect,
+            "[{name}] 只有可入索引且缺向量的活段，按 id 升序"
+        );
+        for t in &missing {
+            let want = if t.id == live.id { &live } else { &plain };
+            assert_eq!(t.content, want.content, "[{name}] 返回完整行");
+            assert_eq!(t.session_id, want.session_id, "[{name}]");
+        }
+
+        assert_eq!(
+            b.transcripts_without_vector(1).await.unwrap().len(),
+            1,
+            "[{name}] limit 生效"
+        );
+        assert!(
+            b.transcripts_without_vector(0).await.unwrap().is_empty(),
+            "[{name}] limit=0 → 空"
+        );
+
+        b.transcript_upsert_vec(&live.id, &[0.9, 0.1])
+            .await
+            .unwrap();
+        assert_eq!(
+            b.transcripts_without_vector(100)
+                .await
+                .unwrap()
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![plain.id.as_str()],
+            "[{name}] 补上向量后退出缺行集"
+        );
+    }
+}
+
+/// 记忆 id 的游标枚举（强制重嵌的扫描入口）：按 id 升序、游标之后的至多
+/// `limit` 条；从头取两页恰好不重不漏；尾后 → 空；limit=0 → 空。
+#[tokio::test]
+async fn memory_ids_after_pages_in_id_order() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..3 {
+            ids.push(
+                b.add_memory(&nm(&format!("游标枚举记忆 {i}")))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        ids.sort();
+        let page1 = b.memory_ids_after(None, 2).await.unwrap();
+        assert_eq!(page1, ids[..2], "[{name}] 第一页");
+        let page2 = b.memory_ids_after(Some(&ids[1]), 2).await.unwrap();
+        assert_eq!(page2, ids[2..], "[{name}] 第二页（游标之后）");
+        assert!(
+            b.memory_ids_after(Some(&ids[2]), 2)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 尾后 → 空"
+        );
+        assert!(
+            b.memory_ids_after(None, 0).await.unwrap().is_empty(),
+            "[{name}] limit=0 → 空"
+        );
+    }
+}
+
 // ---- KNN 双后端参数化（同一断言集，sqlite-vec / pgvector 都绿） ----
 
 /// 零查询向量（余弦无定义）：pgvector 返回 NaN 距离、sqlite-vec 返回

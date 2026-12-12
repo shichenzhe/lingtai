@@ -83,6 +83,55 @@ impl PgStore {
             .collect()
     }
 
+    /// 记忆 id 的游标枚举（强制重嵌的扫描入口）：`after_id` 之后按 id
+    /// 升序至多 `limit` 条；`None` 从头。
+    pub(crate) async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT id FROM memories
+             WHERE ($1::text IS NULL OR id > $1)
+             ORDER BY id ASC LIMIT $2",
+        )
+        .bind(after_id.map(str::to_string))
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("memory ids after cursor")?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).context("decode id"))
+            .collect()
+    }
+
+    /// 无向量行的会话段完整行（段向量回填的扫描入口）：只取可入索引的
+    /// 活行——不可信段、PDF 分块键段（守卫与 `transcript_bm25_native`
+    /// 同一正则）、墓碑段不在结果里。
+    pub(crate) async fn transcripts_without_vector(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
+             t.purged_at, t.untrusted
+             FROM transcripts t
+             LEFT JOIN transcript_vectors tv ON tv.transcript_id = t.id
+             WHERE tv.transcript_id IS NULL
+               AND NOT t.untrusted
+               AND t.purged_at IS NULL
+               AND t.session_id !~ '-p[0-9]{3}(-|$)'
+             ORDER BY t.id ASC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("transcripts without vector")?;
+        rows.iter()
+            .map(super::transcripts::row_to_transcript)
+            .collect()
+    }
+
     /// KNN 余弦近邻（扩 filter）：`ORDER BY embedding <=> $1
     /// LIMIT k` 下推（HNSW 索引吃序；`<=>` = 余弦距离，score =
     /// 1 - distance）。零向量距离为 NaN（pgvector 口径）→ score 记 0.0

@@ -2484,6 +2484,85 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
     assert!(resp.status().is_client_error());
 }
 
+/// 强制重嵌的接口面：`force=true` 一步至多 `batch` 条并返回 `cursor`
+/// （原样回传即续跑，到尾为 null），`segments_embedded` / `segment_errors`
+/// 两键随响应新增；`cursor` 不与 `force` 搭配、或游标畸形 → 400。
+#[tokio::test]
+async fn embed_backfill_force_steps_with_cursor() {
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    for i in 0..3 {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(format!("强制重嵌端点标题{i}")),
+            body: format!("强制重嵌端点正文编号 {i}，各不相同"),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    // 记忆向量只来自回填——先补缺
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v["segments_embedded"], 0, "补缺响应带会话段两键");
+    assert_eq!(v["segment_errors"], 0);
+
+    // force + batch=2：第一步 2 条，游标落在第二条
+    let resp = post_json(&app, "/api/admin/embed-backfill?force=true&batch=2", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 2);
+    assert_eq!(v["segments_embedded"], 0);
+    let cursor = v["cursor"].as_str().unwrap().to_string();
+    assert!(cursor.starts_with("m:"), "{cursor}");
+
+    // 续跑一：1 条，游标仍推进
+    let resp = post_json(
+        &app,
+        &format!("/api/admin/embed-backfill?force=true&batch=2&cursor={cursor}"),
+        "",
+    )
+    .await;
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 1);
+    let next = v["cursor"].as_str().unwrap().to_string();
+    assert!(next.starts_with("m:") && next != cursor, "{next}");
+
+    // 续跑二：记忆取尽、会话段为空 → 0 条、cursor = null（全库完成）
+    let resp = post_json(
+        &app,
+        &format!("/api/admin/embed-backfill?force=true&batch=2&cursor={next}"),
+        "",
+    )
+    .await;
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 0);
+    assert_eq!(v["cursor"], serde_json::Value::Null);
+    // 每行恰好两次：补缺 3 + 重嵌 3
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
+
+    // cursor 不与 force 搭配 → 400；畸形游标 → 400
+    let resp = post_json(&app, "/api/admin/embed-backfill?cursor=m:1", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = post_json(&app, "/api/admin/embed-backfill?force=true&cursor=x:1", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
 // ---- M2-10：POST /api/memories/upsert-by-source（watch 跨机同步的哑 upsert）----
 
 /// 当前 epoch + 余量（保证新于测试运行时刻新建条目的 modified_at）。

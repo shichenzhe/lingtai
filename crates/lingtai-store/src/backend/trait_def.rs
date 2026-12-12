@@ -713,6 +713,23 @@ pub trait StoreBackend: Send + Sync {
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
 
+    /// 记忆 id 的游标枚举（强制重嵌的扫描入口）：`after_id` 之后按 id
+    /// 升序至多 `limit` 条；`None` 从头。不分 status——每行都有向量位。
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>>;
+
+    /// 无向量行的会话段**完整行**（按 id 升序、至多 `limit` 条）——段向量
+    /// 回填的扫描入口。只含可入索引的活行：`untrusted` 段、PDF 分块键段
+    /// （守卫与 [`Self::transcript_bm25_native`] 同义）与墓碑段不在结果里
+    /// ——回填写的是向量，写进去等于进向量召回。
+    async fn transcripts_without_vector(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>>;
+
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
 
