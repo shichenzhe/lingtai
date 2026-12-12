@@ -4,6 +4,7 @@ pub mod due;
 pub mod embed;
 pub mod eval;
 pub mod generate;
+pub mod handoff;
 pub mod install;
 pub mod list_active;
 pub mod local;

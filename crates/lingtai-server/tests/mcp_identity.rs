@@ -6,7 +6,7 @@
 //! 臂；装配形态复制 tests/oauth_flow.rs 的 build_app——测试文件独立
 //! 惯例，不 import 其它测试文件）。
 //!
-//! 五臂矩阵：
+//! 七臂矩阵：
 //! 1. 普通用户 JWT → memory_search 缺省钳制本人库（身份贯穿主证据——
 //!    无身份则自由全量，双命中对照见臂内断言）；
 //! 2. 旧通道非超管静态 token → 同钳制（M9-T4 门退役后的新行为——
@@ -16,7 +16,10 @@
 //! 5. 普通用户 session_capture → transcripts owner 强制会话 sub（配置
 //!    owner 被覆盖；超管对照臂走配置 owner）；
 //! 6. （M78）普通用户 memory_edit 本人库目标行提案成功——M51 配置 owner
-//!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）。
+//!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）；
+//! 7. 交接单三件 wire 级身份贯穿（静态 token 经塔层取身份：无关人不可
+//!    见、受赠人幂等接手、超管接他人单被拒）+ 信任态「我」恒 DEFAULT_OWNER
+//!    （与 REST 无鉴权分支同值，与配置 owner 无关）。
 
 mod common;
 
@@ -34,6 +37,7 @@ use lingtai_server::auth::AuthIdentities;
 use lingtai_server::ldap::MockVerifier;
 use lingtai_server::oauth::{OAuthCfg, OAuthState};
 use lingtai_server::{AppState, LdapCfg, build_router, build_router_with_identities};
+use lingtai_types::model::NewHandoff;
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（cookie/bearer 呈递即超管 "default"）。
@@ -740,5 +744,179 @@ async fn normal_user_memory_edit_own_row_proposes() {
         prop["sources"],
         serde_json::json!([format!("lt:edit:{target_id}")]),
         "提案经 lt:edit: 指针锚定目标行"
+    );
+}
+
+// ---- 7. 交接单三件：wire 级身份贯穿 + 信任态「我」锁 ----
+
+/// 交接单三件 wire 级身份贯穿 + 信任态「我」锁：有身份臂（超管建单发给
+/// bob）——无关人不可见 / 超管不可接 / 受赠人幂等接手；信任态臂（配置
+/// owner = alice）——无 Authorization 头接手，me 恒 default 而非配置 owner。
+#[tokio::test]
+async fn handoff_tools_wire_identity_and_trust_mode_me() {
+    /// 一次 tools/call → JSON-RPC 响应（`error` 面由调用方自取）。
+    async fn rpc(
+        app: &axum::Router,
+        auth: Option<&str>,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        sse_rpc_json(&mcp_tools_call(app, auth, name, arguments).await)
+    }
+
+    fn error_message(msg: &serde_json::Value) -> &str {
+        msg["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("应为 JSON-RPC error：{msg}"))
+    }
+
+    /// 成功响应 → 工具产物 JSON（落了 error 面带语义上下文 panic）。
+    fn payload_of(msg: &serde_json::Value, ctx: &str) -> serde_json::Value {
+        assert!(msg.get("error").is_none(), "{ctx}：{msg}");
+        tool_payload(msg)
+    }
+
+    // ---- 有身份臂 ----
+    let fxt = authed_fixture("default");
+    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
+    let carol_token = create_user(&fxt.app, ADMIN_TOKEN, "carol").await;
+    let resp = req(
+        &fxt.app,
+        "POST",
+        "/api/handoffs",
+        &[
+            ("authorization".to_string(), format!("Bearer {ADMIN_TOKEN}")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        &serde_json::json!({
+            "to_user": "bob", "from_machine": "mac-a", "from_agent": "claude-code",
+            "note": {"state": ["现状一。", "现状二。"], "decisions": "决策。",
+                     "next_steps": "下一步。", "pitfalls": "坑。"},
+            "docs": [{"name": "runbook.md", "content": "正文。"}],
+            "memory_snapshots": [],
+            "session_refs": [{"machine": "mac-a", "session_id": "s-1"}],
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "超管建单应 201");
+    let note_id = json_body(resp).await["id"]
+        .as_str()
+        .expect("建单响应应含 id")
+        .to_string();
+    let id_args = || serde_json::json!({ "id": note_id });
+
+    // 无关人 carol：列表空、详情 null、接手 not found（不可见 = 不在场）
+    let carol = format!("Bearer {carol_token}");
+    let msg = rpc(
+        &fxt.app,
+        Some(&carol),
+        "handoff_list",
+        serde_json::json!({ "direction": "in" }),
+    )
+    .await;
+    assert_eq!(
+        payload_of(&msg, "无关人列表调用应成功")["handoffs"],
+        serde_json::json!([]),
+        "无关人收件箱空：{msg}"
+    );
+    let msg = rpc(&fxt.app, Some(&carol), "handoff_get", id_args()).await;
+    assert!(
+        payload_of(&msg, "无关人详情调用应成功").is_null(),
+        "无关人详情 = null：{msg}"
+    );
+    let msg = rpc(&fxt.app, Some(&carol), "handoff_accept", id_args()).await;
+    assert!(
+        error_message(&msg).contains("not found"),
+        "无关人接手 not found：{msg}"
+    );
+
+    // 超管：可见 ≠ 可接（接手仍仅受赠人）
+    let msg = rpc(
+        &fxt.app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "handoff_accept",
+        id_args(),
+    )
+    .await;
+    assert!(
+        error_message(&msg).contains("recipient-only"),
+        "超管接他人单须拒：{msg}"
+    );
+
+    // 受赠人 bob：收件箱恰一条；接手成功，幂等重放 already=true
+    let bob = format!("Bearer {bob_token}");
+    let msg = rpc(
+        &fxt.app,
+        Some(&bob),
+        "handoff_list",
+        serde_json::json!({ "direction": "in" }),
+    )
+    .await;
+    let inbox = payload_of(&msg, "受赠人列表调用应成功")["handoffs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("handoffs 应为数组：{msg}"))
+        .clone();
+    assert_eq!(inbox.len(), 1, "受赠人收件箱恰一条：{msg}");
+    assert_eq!(inbox[0]["id"], serde_json::json!(note_id));
+    let msg = rpc(&fxt.app, Some(&bob), "handoff_accept", id_args()).await;
+    assert_eq!(
+        payload_of(&msg, "受赠人首次接手应成功"),
+        serde_json::json!({ "status": "accepted", "already": false }),
+        "受赠人首次接手：{msg}"
+    );
+    let msg = rpc(&fxt.app, Some(&bob), "handoff_accept", id_args()).await;
+    assert_eq!(
+        payload_of(&msg, "受赠人重复接手应成功"),
+        serde_json::json!({ "status": "accepted", "already": true }),
+        "重复接手幂等：{msg}"
+    );
+
+    // ---- 信任态臂：配置 owner = alice，与信任态「我」（default）不同 ----
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, "alice", false, false);
+    let fxt = Fixture { app, _dir: dir };
+    let seed = |to_user: &str| NewHandoff {
+        from_user: "erin".into(),
+        from_machine: Some("mac-a".into()),
+        from_agent: None,
+        to_user: to_user.into(),
+        to_machine: Some("mac-b".into()),
+        to_agent: None,
+        note: serde_json::json!({
+            "state": "现状。", "decisions": "决策。",
+            "next_steps": "下一步。", "pitfalls": "坑。"
+        }),
+        docs: serde_json::json!([]),
+        memory_snapshots: serde_json::json!([]),
+        session_refs: serde_json::json!([]),
+        parent_handoff_id: None,
+    };
+    let to_default = lt.store.create_handoff(&seed("default")).await.unwrap().id;
+    let to_alice = lt.store.create_handoff(&seed("alice")).await.unwrap().id;
+
+    let msg = rpc(
+        &fxt.app,
+        None,
+        "handoff_accept",
+        serde_json::json!({ "id": to_default }),
+    )
+    .await;
+    assert_eq!(
+        payload_of(&msg, "信任态接手发给 default 的单应成功"),
+        serde_json::json!({ "status": "accepted", "already": false }),
+        "信任态「我」= default：发给 default 的单可接：{msg}"
+    );
+    let msg = rpc(
+        &fxt.app,
+        None,
+        "handoff_accept",
+        serde_json::json!({ "id": to_alice }),
+    )
+    .await;
+    assert!(
+        error_message(&msg).contains("recipient-only"),
+        "信任态「我」不是配置 owner：发给 alice 的单须拒：{msg}"
     );
 }

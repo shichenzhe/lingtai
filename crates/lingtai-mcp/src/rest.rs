@@ -26,12 +26,13 @@
 use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 
-use lingtai_types::model::ProposalPatch;
+use lingtai_types::model::{HandoffStatus, ProposalPatch};
 
 use crate::{
-    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
-    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry,
-    SourceViewResponse, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
+    GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemoryAddRequest,
+    MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse, NOTE_ENDPOINT_404,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
+    TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 use lingtai_store::backend::Event;
@@ -972,6 +973,124 @@ impl MemoryBackend for RestBackend {
             .await
             .with_context(|| format!("decode {path} response"))
             .map(|v| v.acked)
+    }
+
+    /// 交接单目录中继：GET `/api/handoffs?direction=&status=pending,accepted`
+    /// （鉴权与收窄在服务端——serve 按 token 解析身份，[`Self::ack`] 同款分工）。
+    async fn handoff_list(
+        &self,
+        direction: &str,
+        _me: Option<&str>,
+        _is_super: bool,
+    ) -> Result<Vec<HandoffBrief>> {
+        let mut url = self
+            .base
+            .join("/api/handoffs")
+            .context("join /api/handoffs")?;
+        url.query_pairs_mut()
+            .append_pair("direction", direction)
+            .append_pair("status", "pending,accepted");
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/handoffs（handoff_list）")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/handoffs failed: {status}: {body}");
+        }
+        let body = resp.text().await.context("read /api/handoffs body")?;
+        serde_json::from_str(&body).context("decode /api/handoffs response (handoff_list)")
+    }
+
+    /// 详情中继：GET `/api/handoffs/{id}`；404（无行 / 越权同义）→ None。
+    async fn handoff_get(
+        &self,
+        id: &str,
+        _me: Option<&str>,
+        _is_super: bool,
+    ) -> Result<Option<HandoffDetail>> {
+        let path = format!("/api/handoffs/{}", encode_path_segment(id));
+        let url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("GET {path} failed: {status}: {body}");
+        }
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("read {path} body"))?;
+        serde_json::from_str(&body).with_context(|| format!("decode {path} response (handoff_get)"))
+    }
+
+    /// 接手中继：POST `/api/handoffs/{id}/accept`（200 体取 status）。幂等面：
+    /// 409 回查详情——已是 accepted 折 `already=true` 成功，其余（done /
+    /// cancelled / 回查 None）透传上游冲突；回查报错则两侧信息一并上抛。
+    async fn handoff_accept(
+        &self,
+        id: &str,
+        _me: Option<&str>,
+        _is_super: bool,
+    ) -> Result<HandoffAcceptOutcome> {
+        let path = format!("/api/handoffs/{}/accept", encode_path_segment(id));
+        let url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        let resp = self
+            .http()
+            .post(url)
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        // 幂等面：REST 对重复 accept 回 409——回查详情判别「已是 accepted」
+        if status == StatusCode::CONFLICT {
+            let (status, body) = read_err(resp).await;
+            let conflict = format!("POST {path} failed: {status}: {body}");
+            return match self.handoff_get(id, None, true).await {
+                Ok(Some(d)) if d.base.status == HandoffStatus::Accepted.as_str() => {
+                    Ok(HandoffAcceptOutcome {
+                        status: d.base.status,
+                        already: true,
+                    })
+                }
+                Ok(_) => bail!("{conflict}"),
+                // 回查报错不得吞掉上游冲突：两侧信息一并上抛
+                Err(e) => bail!("{conflict} (conflict probe failed: {e:#})"),
+            };
+        }
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("POST {path} failed: {status}: {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct ActionDto {
+            status: String,
+        }
+        let dto = resp
+            .json::<ActionDto>()
+            .await
+            .with_context(|| format!("decode {path} response"))?;
+        Ok(HandoffAcceptOutcome {
+            status: dto.status,
+            already: false,
+        })
     }
 
     /// 事件游标增量读中继：GET `/api/events?after=…&limit=…`

@@ -329,7 +329,7 @@ pub(super) async fn handoff_detail(
 /// 标识不含快照内容（note/docs/memory_snapshots 不进事件）；declined 的
 /// kind 常量沿用详情回查处的 [`HANDOFF_DECLINED_EVENT`]（同一字面量）。
 const HANDOFF_EVENT_CREATED: &str = "handoff.created";
-pub(crate) const HANDOFF_EVENT_ACCEPTED: &str = "handoff.accepted";
+pub(crate) const HANDOFF_EVENT_ACCEPTED: &str = lingtai_memory::events::EVENT_HANDOFF_ACCEPTED;
 pub(crate) const HANDOFF_EVENT_DONE: &str = "handoff.done";
 pub(crate) const HANDOFF_EVENT_CANCELLED: &str = "handoff.cancelled";
 pub(crate) const HANDOFF_EVENT_REDIRECTED: &str = "handoff.redirected";
@@ -416,11 +416,7 @@ pub(crate) async fn audit_handoff_event(
 /// handoff 动作公共 payload 键：标识三件套（id/from_user/to_user）——
 /// redirected 另附 old_to/new_to、declined 另附 reason，均不含快照内容。
 pub(crate) fn handoff_event_payload(rec: &HandoffRecord) -> serde_json::Value {
-    serde_json::json!({
-        "id": rec.id,
-        "from_user": rec.from_user,
-        "to_user": rec.to_user,
-    })
+    rec.event_payload()
 }
 
 /// `POST /api/handoffs/{id}/accept`：受赠人接手。**仅 to**（from/超管

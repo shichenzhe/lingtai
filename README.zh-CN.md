@@ -30,7 +30,7 @@
 ### 图谱与协作
 
 - **实体图谱**：自动抽取实体关系，检索附加图谱上下文（不干扰排序）
-- **会话交接**：跨用户、跨机、跨 Agent 的交接单
+- **会话交接**：跨用户、跨机、跨 Agent 的交接单；Agent 经 MCP 列单读单（`handoff_list` / `handoff_get`），只在用户明确同意后代为接手（`handoff_accept`）；Claude Code 会话启动即注入活跃交接单目录
 - **知识晋升**：个人 → 项目 → 团队两级共享
 
 ### 接入
@@ -133,7 +133,7 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
 | docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十一 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
-| docs/api.zh-CN.md | 接口全景：REST 82 路由条目 / MCP 11 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 15 顶层子命令 + 溯源指针族 |
+| docs/api.zh-CN.md | 接口全景：REST 82 路由条目 / MCP 14 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 16 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
 | docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
 | docs/integrations.zh-CN.md | 客户端接入 + 采集矩阵（13 个注册名：10 个 Agent 会话适配器 + docs 通道 + 2 个 stub）+ 他牌导入 + Claude Code 深度集成 + 离线缓存 |

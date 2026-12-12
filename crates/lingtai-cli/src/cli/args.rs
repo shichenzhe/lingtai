@@ -58,6 +58,11 @@ pub enum Command {
     /// `lingtai-<id>：<body 首行>（due <trigger_at>）` 行目录（hooks
     /// 会话注入用；空结果零输出——hook 契约零噪音）。
     Due(DueArgs),
+    /// 交接单域命令组：inbox（发给我的活跃交接单目录——hooks 会话注入用）
+    Handoff {
+        #[command(subcommand)]
+        command: HandoffCommand,
+    },
     /// 共享记忆 OKF 文件树拉取（离线检索兜底；--out 缺省 [client]
     ///   shared_cache_dir，再缺省 ~/.lingtai/shared-cache）
     Pull(PullArgs),
@@ -412,6 +417,30 @@ pub struct DueArgs {
     /// 到期窗口秒数（缺省 86400 = 24h——窗口外已触发行出局）
     #[arg(long, default_value_t = 86_400)]
     pub due_window_secs: u64,
+    /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+/// 交接单域子命令。
+#[derive(Debug, Subcommand)]
+pub enum HandoffCommand {
+    /// 发给我的活跃交接单目录（至多 --limit 张；空结果零输出——hook 契约零噪音）
+    Inbox(InboxArgs),
+}
+
+/// handoff inbox 子命令 payload。
+#[derive(Debug, Args)]
+pub struct InboxArgs {
+    /// 路由键 machine（只列 to_machine 为空或等于本值的单；缺省不限定）
+    #[arg(long)]
+    pub machine: Option<String>,
+    /// 路由键 agent（同 --machine，作用于 to_agent）
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// 至多列出几张（缺省 5，钳制 1..20）
+    #[arg(long, default_value_t = 5)]
+    pub limit: usize,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -1087,6 +1116,53 @@ mod tests {
                 assert_eq!(scope, None);
             }
             other => panic!("应解析为 Due，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handoff_inbox_parses_flags_and_defaults() {
+        let cli = Cli::try_parse_from([
+            "lingtai",
+            "handoff",
+            "inbox",
+            "--machine",
+            "mac-b",
+            "--agent",
+            "claude-code",
+            "--limit",
+            "3",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Handoff {
+                command:
+                    HandoffCommand::Inbox(InboxArgs {
+                        machine,
+                        agent,
+                        limit,
+                        config,
+                    }),
+            } => {
+                assert_eq!(machine.as_deref(), Some("mac-b"));
+                assert_eq!(agent.as_deref(), Some("claude-code"));
+                assert_eq!(limit, 3);
+                assert_eq!(config, None);
+            }
+            other => panic!("应解析为 handoff inbox，实际 {other:?}"),
+        }
+        // 缺省：不限定路由、limit 5
+        let cli = Cli::try_parse_from(["lingtai", "handoff", "inbox"]).unwrap();
+        match cli.command {
+            Command::Handoff {
+                command:
+                    HandoffCommand::Inbox(InboxArgs {
+                        machine,
+                        agent,
+                        limit,
+                        ..
+                    }),
+            } => assert_eq!((machine, agent, limit), (None, None, 5)),
+            other => panic!("应解析为 handoff inbox，实际 {other:?}"),
         }
     }
 

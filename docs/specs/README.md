@@ -9,6 +9,7 @@
 | `2026-12-11-legacy-baggage-fixes.md` | 历史包袱修复批 + 其后各收口批的记档位（裁定落地、模型设置热加载与跨进程传播等） | 仍在追加收口记档 |
 | `2026-12-11-webui-management-console.md` | WebUI 管理控制台整批与 round10 欠账（含未清条目） | 仍有欠账条目 |
 | `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档（第一批已合入 main；第二批 hook 路径、第三批镜像与反代待开） | 仍有欠账条目 |
+| `2026-12-12-handoff-agent-consumption.md` | 交接单 Agent 消费面（note 数组形态修复 + `lingtai handoff inbox` + session-start 注入 + MCP `handoff_list` / `handoff_get` / `handoff_accept`） | 已收口 |
 
 ## 约定
 

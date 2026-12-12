@@ -243,3 +243,8 @@ eval.note_no_vectors:
 eval.note_skipped:
   zh: '# 注意：%{n} 条查询被跳过（HTTP 400 查询语法类，不进指标分母；见 stderr 汇总行与 dataset.skipped_queries）'
   en: '# note: %{n} queries skipped (HTTP 400 query-syntax class; excluded from metric denominators; see the stderr summary line and dataset.skipped_queries)'
+
+# ---- handoff（交接单域命令组）----
+handoff.inbox_more:
+  zh: '共 %{n} 张活跃交接单未列出，完整清单用 MCP 工具 handoff_list 查看。'
+  en: '%{n} more active handoff notes are not listed — call the handoff_list tool for the full list.'

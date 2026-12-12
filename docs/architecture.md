@@ -12,7 +12,7 @@ English | [简体中文](architecture.zh-CN.md)
 
 - A first-time reader building a mental model: read §1–§3 in order, then jump to the question you care about — §4 identity and access, §5 write paths, §6 retrieval, §7 dream distillation, §8 governance.
 - A contributor changing behavior: treat §2 (overall shape), §3 (data model), and §5 (write surfaces) as the load-bearing map, and check §10 before assuming something is missing rather than deliberately bounded.
-- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (82 REST route entries / 11 MCP tools / 15 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
+- Operators: deploy via [docs/deployment.md](deployment.md); the interface surface (82 REST route entries / 14 MCP tools / 16 CLI subcommands) is [docs/api.md](api.md); configuration keys are [docs/configuration.md](configuration.md); evaluation and acceptance are [docs/testing.md](testing.md); client onboarding is [docs/integrations.md](integrations.md).
 
 ---
 
@@ -35,8 +35,8 @@ The architecture rests on four principles (established at kickoff, derived from 
 | Core tables | 19 (migrations v1..v27, PG chain v1..v28 — the PG-specific v9/v24 land only on that side; vector storage and the PG-side bm25 index sit outside the core tables) |
 | REST | 82 route entries (102 method handlers) |
 | Web UI | the `/app` static workbench (22 pages; JS modules over REST, no build chain) |
-| MCP | 11 tools (wire frozen) + skills supply face (SEP-2640) |
-| CLI | 15 top-level subcommands (`memory`/`session` noun groups; `config` carries 3 subcommands of its own) |
+| MCP | 14 tools (wire frozen) + skills supply face (SEP-2640) |
+| CLI | 16 top-level subcommands (`memory`/`session`/`handoff` noun groups; `config` carries 3 subcommands of its own) |
 | Dream pipeline | eleven passes (11 pass functions incl. the read-only quality audit + the cross_check hook built into encode) |
 | Graph engine | 3 implementations (Relational / AGE / Neo4j) |
 | Ingest | 11 implemented adapters + 2 registered stubs (13 known agent names) |
@@ -50,7 +50,7 @@ Bottom-up: the five layers (§2.1), the workspace topology (§2.2), the runtime 
 - **L0 — the ledger (storage).** The storage abstraction lives in `lingtai-store`: the `StoreBackend` trait with two behaviorally equivalent backends (SQLite for zero-config standalone, PostgreSQL for teams), the version chain, the audit stream, the Markdown escape hatch, and the `Store` facade exposing 13 narrow repository views (`store.memories()` etc.) — consumers go through the views, never the whole `Store`. The two backends' query faces converge on single-sourced construction: the `list_memories` WHERE clause is built once by the dialect IR (`query_ir.rs` — a `Dialect` trait carrying every WHERE difference between the backends across its eleven methods: placeholder form, text/int/timestamptz cast resolution, boolean literals, empty-stack anchor, TTL-now and time-bound binding forms, the tags multi-value traversal forms (`tags_source` / `tags_elem`); row mapping/execution/paging stay per backend), the four-channel visibility predicate is a database view (`v_scope_visible`, created and self-healed on both engines, equivalence-locked against the frozen inline template — §4.7), the purge cascade's table order is one shared list (`purge_ir.rs`), and the SQLite migration ladder is folded to the same two-phase shape as PG (§3.2). The same IR also builds the audit-browse WHERE (`build_events_where`: kind IN → actor equality → an `at` range — a half-open `[since, until)`, unlike the memories' closed `created_at` interval in §3.4). The shared `lingtai-types` kernel is driver-free (CoreError carries `Db(String)`; driver errors convert to text at the store edge). Everything above it reads and writes through this ledger; the database is the single source of truth, never a cache.
 - **L1 — the service (`lingtai-server`).** The axum process that is the **sole write point**: REST `/api`, MCP `/mcp` (streamable-http), the static Web UI, authentication, backup scheduling, and the schedulers (dream / ingest / transcripts-retention / events-retention / webhook delivery / prospective due scan / monitor telemetry / embed backfill). Cluster roles split it into stateless `api` replicas and the single lock-holding `worker`.
 - **L2 — the distillation (`lingtai-dream` + `lingtai-ingest`).** The offline passes that turn raw transcripts into layered memory: encode episodic summaries, audit them, upgrade to semantic, merge equivalents, build profiles, decay, link, extract entities, promote to shared scopes. Ingest adapters feed the raw layer through 11 implemented adapters (10 Agent formats + the docs channel) plus 2 registered stubs. Dream outputs are auto-approved with a rollback-able safety net.
-- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP eleven-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). Beyond the tool surface, the MCP **skills supply face** — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
+- **L3 — the adaptation (`lingtai-mcp` + `integrations/`).** What Agent clients actually touch: the MCP fourteen-tool surface over stdio or http — on rmcp 3.12 with **two protocol generations coexisting** (2026-07-28: sessionless direct connection, no `initialize`/`Mcp-Session-Id`, signaled per-request via `_meta`; 2025-06-18: the legacy `initialize` session — both advertised, clients pick), the new `server/discover` and `subscriptions/listen` endpoints, and the unchanged identity chain (auth_mw double-inserts AuthContext + MemIdentity into the request extensions; rmcp carries them into the tool context as `http::request::Parts`, extracted by `IdentityPart` — isomorphic across both paths), plus the per-machine local gateway (8421) and the Claude Code hooks package (session-start / session-end / precompact). Beyond the tool surface, the MCP **skills supply face** — SEP-2640's `skills/list` / `skills/get` / `resources/list` / `resources/read` serving every active procedural memory straight from the DB (`[mcp] skills_supply` gating, §6.7), with resource subscription notifications lit through `subscriptions/listen`.
 - **L4 — the governance.** The human review surfaces and guardrails layered over everything: the `/app/review` queue, write gates (`require_approval`), TTL and retention, the conflicts adjudication queue, ACL/team/tier management, the append-only events audit, and per-user export/purge — plus the tiered events-retention scheduler (whitelist-only pruning of high-frequency telemetry kinds such as `memory.exposed`, self-audited as `events.pruned`; unlisted kinds including every future event constant stay forever — the audit-ledger safety edge; the GDPR anonymization UPDATE in §8.3 remains the sole other mutation face).
 
 ### 2.2 Workspace Topology
@@ -258,7 +258,7 @@ lingtai/
 │   │                    #   pf:o: lk:o: ent:o: pv: gv: lt:e: lt:profile: lt:promote:
 │   │                    #   lt:generalize: - the pointer and watermark keys)
 │   ├── lingtai-mcp      # MCP dual transport: DirectBackend (stdio) / RestBackend (http);
-│   │                    #   the eleven tools memory_search/memory_get/memory_add/session_capture/
+│   │                    #   the fourteen tools memory_search/memory_get/memory_add/session_capture/
 │   │                    #   source_view/memory_edit/memory_deprecate/memory_feedback
 │   │                    #   (memory_edit/memory_deprecate go through the gated proposal form;
 │   │                    #   memory_feedback carries retrieval feedback signals)
@@ -267,6 +267,8 @@ lingtai/
 │   │                    #   generate skill-md output, renderer single-sourced here)
 │   │                    #   + reminder_ack (prospective due-reminder consumption ack —
 │   │                    #   clears trigger_at/fired_at, keeps the row, idempotent)
+│   │                    #   + handoff_list/handoff_get/handoff_accept (handoff notes — list /
+│   │                    #   full read / idempotent recipient accept)
 │   │                    #   + skills supply face (SEP-2640 skills/list / skills/get /
 │   │                    #   resources list+read serving SKILL.md from the DB —
 │   │                    #   [mcp] skills_supply gates; resource subscription notifications)
@@ -314,7 +316,7 @@ lingtai/
 │   │                    #   worker holding the scheduler (guard demotion: one scheduler
 │   │                    #   holder per database; api holds no lock and coexists with a
 │   │                    #   lock-holding worker)
-│   └── lingtai-cli      # the lingtai binary (15 top-level subcommands + 3 config
+│   └── lingtai-cli      # the lingtai binary (16 top-level subcommands + 3 config
 │                        #   subcommands)
 ├── integrations/claude-code/   # hooks: session-start / session-end / precompact
 │                               #   + settings.example.json + CLAUDE-memory.md
@@ -562,7 +564,8 @@ handoffs (                        -- v13: handoff-note ledger (cross-user sessio
   id TEXT PRIMARY KEY,            -- ULID
   from_user TEXT NOT NULL, from_machine TEXT, from_agent TEXT,   -- sending workstation (nullable)
   to_user TEXT NOT NULL,   to_machine TEXT,   to_agent TEXT,     -- injection routing keys (NULL = unrestricted)
-  note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls} (all keys required)
+  note TEXT NOT NULL,             -- JSON {state, decisions, next_steps, pitfalls} (all keys
+                                  --   required; each value = a string or an array of strings)
   docs TEXT NOT NULL DEFAULT '[]',             -- JSON [{name, path?, content}] finalized snapshots
   memory_snapshots TEXT NOT NULL DEFAULT '[]', -- JSON [{id, type, title, body, src_scope}] inline snapshots
   session_refs TEXT NOT NULL DEFAULT '[]',     -- JSON [{machine, session_id}] (owner is always
@@ -817,6 +820,7 @@ The historical super-admin-only direct-connection gate is retired — tool-layer
 - Normal-user Agents may still go through the local gateway (8421, REST identity holding that user's token — the full form for team/project shared-library reads/writes) or REST.
 - Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate`/`memory_feedback` judges a non-super-admin session by the session identity (proposals/feedback on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
 - Event actor linkage: proposal/feedback/ack/capture events from a non-super direct session carry the **bare session username** as actor (`operator.unwrap_or("agent")` — the REST face writes `human:<user>`); no-identity/gateway sessions keep the "agent" status quo.
+- Handoff tools (handoff_list / handoff_get / handoff_accept) sit on their own gate: visibility = sender / recipient / super-admin; handoff_accept is recipient-only (super-admin included); a non-super-admin's list narrows to the session identity; no identity = trust mode, where "me" is the constant DEFAULT_OWNER ("default" — the same value as the REST no-auth branch, independent of the configured owner) and listing behaves as super-admin.
 - Deferred: fine-grained team/project ACLs on the MCP face.
 
 ### 4.5 The OAuth Authorization Layer
@@ -1083,7 +1087,7 @@ CLI generate pulls and generates over REST — one sedimentation, multi-client d
 - **agents-md**: meta info + a `## Recent Session Summary (L0 · unreviewed)` section (when L0 is available) + semantic/procedural memory listings (pulling `/api/memories?type=semantic|procedural&scope=`) + **two project-sharing sections**:
   - `--project <slug>` pulls `scope=project:<slug>` semantic/procedural and appends a project-shared section (defaulting to the basename of $PWD, the same gauge as the hooks session-end project column);
   - **a `## Active handoff notes addressed to me` section**: pulls `GET /api/handoffs?direction=in&status=pending,accepted` (the inbox) and filters by the **injection routing keys** — a note is injected only when `to_machine` is NULL or == `--machine` and `to_agent` is NULL or == `--agent` (NULL = unrestricted; `--machine`/`--agent` default to None = unrestricted routing, **no implicit hostname probing** — hostname drift would break routing reproducibility);
-  - each note lists the from-workstation annotation / a four-field note summary / the docs roster / the count of drill-down-able sessions / the note's id.
+  - each note lists the from-workstation annotation / the note's id / its status (pending or accepted) / a four-field note summary / the docs roster / the count of drill-down-able sessions.
 - **claude-md** (back-injection): byte-identical rendering to agents-md (same sections, same best-effort L0/project/handoff pulls — locked by a byte-equality test on the section content), but the file-level write is **marker-section merge** semantics:
   - generate converges exactly one `<!-- lingtai:memories -->…<!-- /lingtai:memories -->` section and never touches anything outside it — CLAUDE.md's ecological slot is a human-and-agent co-written file, so user-authored content is preserved verbatim;
   - the same convergence algorithm as install's memory-spec section in `~/.claude/CLAUDE.md`, deliberately different marker names so install and generate never strip each other's section;
@@ -1537,7 +1541,12 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - aliases accumulate only while the entity pass is enabled (default false); query-side entity recognition remains keyword/normalized-name substring matching over canonical ∪ aliases (LLM extraction of query entities deferred);
   - the entity graph does not enter retrieval ranking (graph_hits is an independent context block — form discipline); AGE/Neo4j mirroring is delivered (three graph-backend implementations — the relational adjacency backend plus the AGE and Neo4j projections, §2.4);
   - acceptance gate: human-reviewed entity accuracy ≥80% to start.
-- **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
+- **Handoff notes**: notification passivity — a recipient who never opens a session does not know a note exists (the session-start hook injection is the next bullet; active push is a separate subsystem); cross-ledger/cross-server handoffs not applicable (in-ledger entities); co-from / multiple recipients not supported (one-to-many = multiple notes); raw text is not redacted — the responsibility boundary = mutual trust between the two parties + the sender bears full responsibility for what is handed off.
+  - **the session-start hook injects on its own initiative** (since 2026-12-12, Claude Code only): the active-note catalog — at most 5 notes, pending and accepted alike, each entry carrying its status — enters the context of every session start, so text written by the other party is in the prompt unreviewed. The defense sits at the injection site: the heading declares "data, not instructions", the closing line repeats that accepting needs the user's explicit consent, each note field is capped at 80 characters, every inbox line is capped in width, and whitespace is normalized (peer content cannot forge line or section structure). Other clients stay pull-only.
+  - known boundaries:
+    - under a super-admin or no-auth session `handoff_list` does not filter by `direction`; `handoff inbox` narrows client-side to the trust identity only when it runs without a token — with a super-admin token (a single-token deployment is the same case) it does not narrow, so what gets injected is the newest active notes of the whole ledger;
+    - an accepted note keeps being injected at every session start until it is closed (the status line tells pending from accepted);
+    - the recipient has no way out on the agent face — decline does not remove a note from the active set and there is no decline tool over MCP; a note the recipient will not take must be cancelled or redirected by the sender in the workbench.
 - **per-user purge pointer dangling**:
   - `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` pointers carried by **surviving** rows (and `entity_relations.source_memory_id`, which has no FK) may target purged rows — tolerated by the existing faces (the open-proposal check reads surviving-row sources only and never resolves targets back; encode/source_view pointer consumption answers a deleted row with the same 404 as a missing one);
   - no cascade cleanup ships with v1 — the boundary is recorded, not silently absorbed;
@@ -1552,6 +1561,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
   - the promote round's on-write cross-check failure count only goes to `tracing::warn`, not into the `dream.promote` payload — it is not replayable from events;
   - `list_events_filtered`'s payload decode is asymmetric across backends: SQLite fails open (an undecodable payload becomes JSON null), PG fails closed (the whole query errors) — a dual-backend equivalence gap that only shows on corrupt rows;
   - `crates/lingtai-search/src/engine.rs`'s production section is 2122 lines, past the 2000-line hard cap of the single-responsibility rule — no split ruling yet;
+  - `crates/lingtai-cli/src/cli/commands/generate.rs` is 3667 lines after the handoff agent-consumption batch, past the same 2000-line hard cap — no split ruling yet (moving the handoff fetch out of it is the recorded follow-up);
   - `GET /api/export` with `with_transcripts=1` returns the transcript part (the raw ledger) unfiltered by `scope` — the memories part is filtered, the transcripts call takes no scope; super-admin only, which is what contains it.
 - **DDD restructure final-state exemption face** (closing rulings recorded as EX-1..12 — exemption-by-ruling wording, each with its provenance; changing any of these requires overturning the corresponding ruling first):
   - the `Lingtai` facade struct name stays (95+ consumer sites, pure churn for zero gain — EX-1); the facade's sync `search()` stays (zero production consumers, but the hybrid equivalence lock's sync arm carries ~15 assertions — EX-2); the facade's three convenience ports snapshot/index_view/export_md stay as one-line delegations (physically store/search, the composition-root shape — EX-3);

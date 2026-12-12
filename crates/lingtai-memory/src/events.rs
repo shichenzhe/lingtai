@@ -58,3 +58,6 @@ pub const INVALIDATE_ACTOR: &str = "capture";
 /// 审计事件 payload 中 memory_ids 的截断上限（防大失效面撑爆 payload；
 /// 溢出条数以 `overflow` 计数字段补全信息量）。
 pub const INVALIDATE_EVENT_IDS_MAX: usize = 100;
+
+/// 交接单接手（serve REST 动作面与 MCP direct 面共用的 kind 单点）。
+pub const EVENT_HANDOFF_ACCEPTED: &str = "handoff.accepted";

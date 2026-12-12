@@ -30,7 +30,7 @@ English | [简体中文](README.zh-CN.md)
 ### Graph & collaboration
 
 - **Entity graph**: entity relations extracted automatically; retrieval attaches graph context (outside ranking)
-- **Session handoff**: cross-user, cross-machine, cross-agent handoff notes
+- **Session handoff**: cross-user, cross-machine, cross-agent handoff notes; agents list and read them over MCP (`handoff_list` / `handoff_get`) and take one over only on the user's explicit say-so (`handoff_accept`); Claude Code sessions start with the active-note inbox injected
 - **Knowledge promotion**: personal → project → team, two-tier sharing
 
 ### Access
@@ -133,7 +133,7 @@ Authority order: the docs/ section (code prevails) > this README; `docs/archive/
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 82 route entries / MCP 11 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 15 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 82 route entries / MCP 14 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 16 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
 | docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
 | docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration + offline cache |

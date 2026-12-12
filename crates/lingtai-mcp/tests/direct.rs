@@ -8,7 +8,7 @@ use lingtai_mcp::{
     capture_event,
 };
 use lingtai_memory::Lingtai;
-use lingtai_types::model::{MemoryStatus, MemoryType, ProposalPatch};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewHandoff, ProposalPatch};
 use rmcp::ServiceExt;
 
 #[tokio::test]
@@ -3994,9 +3994,9 @@ async fn list_due_window_scope_ack_semantics() {
 
 // ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——direct 形态全矩阵 ----
 
-/// 11 工具 × direct 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 14 工具 × direct 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
 /// 无『未实现』bail」的 direct 半边；rest 半边 = tests/rest.rs
-/// `tools_coverage_rest`）。断言两层：tools/list 注册面 11 工具零缺
+/// `tools_coverage_rest`）。断言两层：tools/list 注册面 14 工具零缺
 /// （经 DirectBackend 面）+ 逐工具**最小入参**真调用全部非 bail——
 /// 「未实现」bail 在调用面炸为协议 Err 或 is_error（wire_text 两径归一），
 /// 任一工具未实现或不可分发即红。与上方逐工具行为断言互补（本测试 =
@@ -4056,6 +4056,29 @@ async fn tools_coverage_direct() {
         format!("lingtai-{}", skill_row.id),
     );
 
+    // handoff_accept 最小入参可成功：收件人 = 信任态身份（恒 DEFAULT_OWNER）
+    let handoff_id = lt
+        .store
+        .create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: Some("mac-a".into()),
+            from_agent: None,
+            to_user: "default".into(),
+            to_machine: Some("mac-b".into()),
+            to_agent: None,
+            note: serde_json::json!({
+                "state": "现状。", "decisions": "决策。",
+                "next_steps": "下一步。", "pitfalls": "坑。"
+            }),
+            docs: serde_json::json!([]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+
     let ms = MemServer::new(
         Arc::new(DirectBackend::with_defaults(lt)),
         "personal:default",
@@ -4067,15 +4090,18 @@ async fn tools_coverage_direct() {
     });
     let client = ().serve(cli_tx).await.unwrap();
 
-    // 1) 注册面：tools/list 全量（11 名 ASCII 升序硬锁——smoke_stdio 同款
+    // 1) 注册面：tools/list 全量（14 名 ASCII 升序硬锁——smoke_stdio 同款
     //    断言形态，经 DirectBackend 面锁「router 注册零缺」）
     let tools = client.list_tools(Default::default()).await.unwrap();
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 11, "十一件套注册面零缺：{names:?}");
+    assert_eq!(tools.tools.len(), 14, "十四件套注册面零缺：{names:?}");
     assert_eq!(
         names,
         vec![
+            "handoff_accept",
+            "handoff_get",
+            "handoff_list",
             "memory_add",
             "memory_deprecate",
             "memory_edit",
@@ -4094,6 +4120,15 @@ async fn tools_coverage_direct() {
     // type+body / get·edit·deprecate·feedback·ack 的目标行 id 等）——
     // 全部非 bail。工具清单与注册面同基数（新工具两处同步扩）。
     let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("handoff_list", serde_json::json!({})),
+        (
+            "handoff_get",
+            serde_json::json!({"id": handoff_id.as_str()}),
+        ),
+        (
+            "handoff_accept",
+            serde_json::json!({"id": handoff_id.as_str()}),
+        ),
         ("memory_search", serde_json::json!({"query": "覆盖矩阵"})),
         ("memory_get", serde_json::json!({"id": edit_id})),
         (
@@ -4121,7 +4156,7 @@ async fn tools_coverage_direct() {
         ("skill_read", serde_json::json!({"name": skill_name})),
         ("reminder_ack", serde_json::json!({"id": edit_id})),
     ];
-    assert_eq!(cases.len(), 11, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 14, "矩阵与注册面同基数：{cases:?}");
     for (tool, args) in &cases {
         let (is_err, text) = wire_text(&client, tool, args.clone()).await;
         assert!(

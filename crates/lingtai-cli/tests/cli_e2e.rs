@@ -7,6 +7,7 @@ use std::sync::Arc;
 use lingtai_mcp::{DirectBackend, MemServer, MemoryAddRequest, MemoryBackend, RestBackend};
 use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
+use lingtai_types::model::{HandoffStatus, NewHandoff};
 
 #[track_caller]
 fn test_state(dir: &std::path::Path) -> AppState {
@@ -101,4 +102,113 @@ async fn save_then_search_hits_via_real_serve() {
         .await
         .unwrap();
     assert!(view.contains(&dto.id), "index 视图应含新记忆: {view}");
+}
+
+/// 交接单三件工具对真 serve 的往返（lingtai-mcp 不得依赖 lingtai-server，
+/// 故放本 crate）：无鉴权信任态 serve 的「我」是 default；重复 accept 走
+/// 真 409——中继层回查详情折成幂等成功（wiremock 之外的真链路口径）。
+#[tokio::test]
+async fn handoff_tools_roundtrip_via_real_serve() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = test_state(dir.path());
+    let lt = Arc::clone(&st.lt);
+    let seeded = lt
+        .store
+        .create_handoff(&NewHandoff {
+            from_user: "alice".into(),
+            from_machine: Some("mac-a".into()),
+            from_agent: Some("claude-code".into()),
+            to_user: "default".into(),
+            to_machine: Some("mac-b".into()),
+            to_agent: None,
+            note: serde_json::json!({
+                "state": ["现状一。", "现状二。"], "decisions": "决策。",
+                "next_steps": "下一步。", "pitfalls": "坑。"
+            }),
+            docs: serde_json::json!([{ "name": "runbook.md", "content": "正文。" }]),
+            memory_snapshots: serde_json::json!([]),
+            session_refs: serde_json::json!([]),
+            parent_handoff_id: None,
+        })
+        .await
+        .unwrap();
+
+    let app = build_router(st);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = RestBackend {
+        base: reqwest::Url::parse(&format!("http://{addr}")).unwrap(),
+        auth_token: None,
+        timeout: None,
+    };
+
+    // list：恰一张播下的 pending 单；note.state 保持数组形态原样搬运
+    let inbox = client.handoff_list("in", None, false).await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].base.id, seeded.id);
+    assert_eq!((inbox[0].docs_count, inbox[0].memory_count), (1, 0));
+    assert_eq!(inbox[0].base.status, "pending");
+    assert!(
+        inbox[0].base.note["state"].is_array(),
+        "workbench 形态原样搬运（数组不改写）"
+    );
+
+    // get：docs 全文对得上；declined 是 REST 回查键，不进 MCP 面
+    let detail = client
+        .handoff_get(&seeded.id, None, false)
+        .await
+        .unwrap()
+        .expect("详情应命中");
+    assert_eq!(detail.docs[0]["name"], "runbook.md");
+    assert_eq!(detail.docs[0]["content"], "正文。");
+    assert!(detail.memory_snapshots.is_array());
+    let dv = serde_json::to_value(&detail).unwrap();
+    assert!(dv.get("declined").is_none(), "declined 不进 MCP 面：{dv}");
+
+    // 404：真 serve 的无行 → None
+    assert!(
+        client
+            .handoff_get("no-such-id", None, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // accept：首次真转移；重复 accept = 真 409 → 回查折成幂等成功
+    let out = client
+        .handoff_accept(&seeded.id, None, false)
+        .await
+        .unwrap();
+    assert_eq!((out.status.as_str(), out.already), ("accepted", false));
+    let again = client
+        .handoff_accept(&seeded.id, None, false)
+        .await
+        .unwrap();
+    assert_eq!((again.status.as_str(), again.already), ("accepted", true));
+
+    // 底账：状态翻 accepted；重复 accept 不落第二条事件
+    assert_eq!(
+        lt.store
+            .get_handoff(&seeded.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HandoffStatus::Accepted
+    );
+    let events = lt
+        .store
+        .list_events_by_kind("handoff.accepted", 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+
+    // accepted 属活跃态——list 仍列出这张单
+    assert_eq!(
+        client.handoff_list("in", None, false).await.unwrap().len(),
+        1
+    );
 }

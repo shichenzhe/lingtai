@@ -1,7 +1,7 @@
 //! crate 共享层——owner↔scope 映射与 LLM 输出提取工具。
 
 /// 未鉴权 / 单 token 部署的恒定 owner。
-pub const DEFAULT_OWNER: &str = "default";
+pub const DEFAULT_OWNER: &str = lingtai_types::DEFAULT_OWNER;
 
 /// owner → episodic 落库 scope：`"default"`（未鉴权 / 单 token 部署）→
 /// `personal:<default_user>`（default_user 是公开可配键，配置过非
