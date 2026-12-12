@@ -1,0 +1,116 @@
+# docs 审计后的代码侧问题复核与速修（2026-12-12）
+
+**性质**：2026-12-12 的 docs 同步审计（分支 `docs-sync-audit`）在收尾时报了约 30 条代码侧待办。用户令「认真看一下这些代码问题是否真的值得改，或者说真的是问题」——逐条回码复核、分三类裁定；看完裁定后用户令「继续」「合并」。**分支** `fix-audit-batch1`（自 `main`@`9ec247e`）。本账本记裁定、实测依据与欠账；本批合入 main 之前这些结论只在对话里。
+
+## 一、复核裁定
+
+口径：每条先读码核实，再分三类——坐实且值得改（标批次）/ 真限制但暂不改 / 撤回。行号会漂，证据以符号名为准。
+
+### 坐实、值得改
+
+| # | 问题 | 证据 | 处置 |
+|---|---|---|---|
+| 1 | session-end hook 上送超 2MB 的会话恒 413、outbox 永久重放 | `api/memories.rs` 的 `capture` 用 `Json` 提取器，axum 0.8 缺省 2MB；全仓无 `DefaultBodyLimit`。审计时未发现，复核时实测坐实 | **第一批已修**（上限 64 MiB，见 §四） |
+| 2 | hook 行未脱敏，且与 ingest 段对同一会话重复入库 | `hooks/session-end.sh` 以 `--rawfile` 上送整文件；`lingtai-mcp` 的 `capture_event` 原样落库；`Redactor` 只在 ingest 路径调用；ingest 段 id 是 `<key>-wNNN`（`lingtai-ingest` 的 `extract.rs`），hook 是裸会话 id | 第二批。根治 = hook 改走适配器路径（切段），连带解决 #1 的残留 |
+| 3 | `[dream.decay_type_days.<type>]` 不拒未知键 | `lingtai-dream` 的 `TypeDecayDays` 缺 `deny_unknown_fields`；守卫测试 `unknown_keys_are_rejected_in_every_section` 的段清单也漏了这段。违反 2026-12-11「全部配置结构体拒未知键」的裁定 | **第一批已修** |
+| 4 | LDAP 单配（无 `auth_token`）时 `/api/auth/login` 仍可建号发 token | `run.rs` 的 `effective_auth_identities` 对 OAuth 单配启动报错，对 LDAP 走 `Ok(None)`；验证器照样装配；`login_core` 会 JIT 建号。测试 `effective_auth_identities_validates_ldap_section_at_startup` 把现状钉成「现状兼容」（写于登录管道接线之前） | 第二批。改成与 OAuth 同款启动报错，测试随之改 |
+| 5 | `/api/dream/runs` 看不到 feedback pass | 十一个 pass 里只有 `lingtai-dream` 的 `feedback.rs` 直写 `lt.store.append_event`，绕过了门面的 `run_id` 注入；聚合丢弃无 `run_id` 的行，与 api.md 写明的口径不符 | **第一批已修** |
+| 6 | `[mcp] skills_supply = false` 只撤广告不拦请求 | `lingtai-mcp` 的 `list_resources` / `read_resource` 不读该开关，直接请求照常供给 | 第二批 |
+| 7 | `DELETE /api/entities/{id}/aliases/{alias}` 不校验别名归属 | `api/entities.rs` 的 `entity_alias_delete` 只查 `{id}` 在 scope 内存在，随后按 `(alias, scope)` 删 | 第二批 |
+| 8 | docs 键域 `-p` 守卫过宽 | `lingtai-search` 的 `TranscriptIndexer::indexable` 用 `contains("-p")`，PG 侧 `NOT LIKE '%-p%'`；本意只排 PDF 多块的 `-pNNN`，路径里带「横线加 p」的 md 文档被误排 | 第二批（两后端同改，修后需重建索引） |
+| 9 | 换嵌入模型后没有强制重嵌 | `lingtai-search` 的 `backfill_embeddings` 只补缺向量行；设置页热保存没有任何提示，旧向量静默混排 | 第三批（发布前）：`lingtai embed --force` + 界面提示 |
+| 10 | 官方镜像缺 `pg_dump` | `Dockerfile` 运行层只有 CA 证书；compose 样例的 PG 形态拿不到快照，每轮一条 error | 第三批（发布前） |
+| 11 | 反代后匿名限流共用一个窗 | `rate_limit.rs` 的 `peer_ip` 只取连接地址，全仓不读 `X-Forwarded-For`；TLS 反代部署下一个客户端即可把所有人的登录 / OAuth 打到 429 | 第三批：受信代理开关 |
+| 12 | 小修一批 | 见下表 | 多数归第二批；两条已随第一批修 |
+
+小修明细：
+
+| 问题 | 证据 | 处置 |
+|---|---|---|
+| `devlog-bootstrap.sh` 收敛超时分支崩溃 | 脚本开 `set -u`，提示语引用未定义的 `$DATASET`（应为 `$JSONL_DIR`） | **第一批已修** |
+| session-start hook 取索引失败时留空标题 | 先打两行标题再调 CLI | **第一批已修** |
+| 个人数据导出漏 `expires_at` / `trigger_at` / `fired_at` | `api/users.rs` 的 `memory_jsonl`，注释却写「全字段」 | 第二批 |
+| `/api/export` 带 transcripts 不受 scope 过滤，界面无提示 | `api/export.rs` 的 `unprocessed_transcripts(None, ..)`。超管本就能读，不是越权；问题是导出文件可能被转手 | 第二批：至少加界面提示 |
+| 清空显示名存 `""` 而非 null | `api/me.rs` 的 `me_profile_patch` 直传；前端有回退，界面无感 | 第二批 |
+| 事件 payload 解码失败两后端不对称 | `sqlite/events.rs` 置 null，`pg/events.rs` 整查报错。几乎不可达，但违反双后端等价铁则 | 第二批 |
+| 守卫锁注释写成「实例级」 | `pg/mod.rs`、`dual_tests/pg_connect.rs`。PG17 实测 advisory lock 按库隔离 | 第二批（注释） |
+| `lingtai config set auth_token` 明文回显 | `cli/commands/config.rs` | 第二批 |
+| scope 含逗号不拒 | `lingtai-types` 的 `NewMemory::validate` 只查前缀，`scope=` 过滤永远选不中 | 第二批 |
+| `engine.rs` 生产段 2121 行 | 全仓唯一超 2000 行硬上限的文件 | 第二批（拆分） |
+| 无鉴权时启动日志仍打 rate limit enabled | `run.rs` 的日志只看配置键，`lib.rs` 的 `None` 分支不挂层 | 第二批 |
+| 过期注释与 CLI help 文案 | 审计清单 | 第二批 |
+
+### 真限制、暂不改（设计取舍）
+
+- 备份没有关闭开关，未知 strategy 只 warn（`backup.rs`、`run.rs` 的 `prepare`）。要加的话是 `interval_secs = 0` 表示关。
+- AGE / Neo4j 每次启动全量重建，api 角色也做（`storage.rs`）。文档已把它当 purge 后的补偿口，只在图很大时才有成本。
+- OAuth issuer 固定 `http`。HTTPS 公网部署下严格的远程 MCP 客户端会拒，要补才值得做成配置键。
+- JWT 缺省 60 分钟内不回查账号态。无状态换来的，TTL 短。
+
+### 撤回
+
+- 「保存 chat 设置后 dream 调度器不重生」是审计时的误判：循环恒启动，每个 tick 读热槽（`dream_sched.rs`、`llm_settings.rs`），保存后下一拍生效。
+- 「embed-backfill 对所有 writer 开放」是既定裁定（`admin.rs` 的 embed=writer），幂等且文档已记。
+
+### 未复核（按低优先处理）
+
+`/login` 表单无 CSRF token、`?token=` 可在任意 GET 换登录态、refresh 轮换非原子。
+
+## 二、第一批速修的内容
+
+| 改动 | 落点 | 行为测试 |
+|---|---|---|
+| `/api/capture` 请求体上限 64 MiB，仅本路由放宽 | `api/mod.rs` 的 `CAPTURE_MAX_BODY_BYTES` 与路由层 | `capture_accepts_transcript_larger_than_default_body_limit`（超 2MB 入库；其余 JSON 端点超限仍 413） |
+| `TypeDecayDays` 加 `deny_unknown_fields` | `lingtai-dream` 的 `decay.rs` | 守卫测试段清单补 `[dream.decay_type_days.episodic]` |
+| feedback pass 两处事件改走门面 | `lingtai-dream` 的 `feedback.rs` | `feedback_pass_events_carry_run_id_within_round`（轮内带 `run_id`，轮外不带） |
+| `devlog-bootstrap.sh` `$DATASET` → `$JSONL_DIR` | `scripts/` | 脚本，无自动化测试 |
+| session-start hook 先取索引再出标题 | `integrations/claude-code/hooks/session-start.sh` | `session_start_hook_index_header_follows_view_result`（三态：取到 / 取失败 / 取到为空） |
+
+session-start hook 的取舍：索引为空时仍出标题与工具指引两行——零记忆部署靠它引导 agent 用 `memory_add`；只有「取失败」不再留空标题。已装 hook 的用户须重跑 `lingtai install claude-code` 才拿到新脚本。
+
+可见面变化：`dream.feedback` 报告事件从此带 `run_id`，会出现在 `/api/dream/runs` 的 run 明细里（前端经 kind 目录取标题，无需改动）。
+
+## 三、验证证据
+
+- 定向测试全绿后做变异核验：撤回四处修复、保留测试，四个新测试全红（失败原因逐条对上），恢复后全绿。
+- 三个受影响 crate 整套（裸 `cargo test`，PG / LDAP 真库用例未跑）：lingtai-dream 322、lingtai-server 663、lingtai-cli 374，共 1359 过 0 失败；clippy（`--all-targets -D warnings`）与 fmt 干净。
+- 全量门：见 §六。
+
+运行时读数（发布版二进制，临时实例，SQLite）：
+
+| 场景 | 读数 |
+|---|---|
+| 修前 | 1.9MB → 204；2.1MB / 5MB → 413 `length limit exceeded` |
+| 本机分布 | 1765 份 Claude Code 会话文件，175 份（9.9%）超 2MB，占字节量 47.3% |
+| 修后边界 | 63.9 MiB → 204（3.5s）；64.1 MiB → 413 |
+| 最大的一份真实会话 | 原始 68.6MB，经 jq 转义后请求体 72.4MB（一小时内从 60MB 长上来，仍在增长） |
+
+## 四、裁定：capture 上限定 64 MiB
+
+起初想开到 128 MiB，量了内存后改了主意。hook 行是把整份 JSONL 当**一条**底账行、**一个** tantivy 文档处理的（jieba 分词带词位置 + 原文入索引），内存峰值随正文放大：
+
+| 内容形态 | 请求体 → 进程内存峰值 | 耗时 |
+|---|---|---|
+| 中英混排 | 10MiB → 168MB；20MiB → 215MB；41MiB → 311MB；61MiB → 408MB | 61MiB：0.29s |
+| 英文为主（最坏） | 69MiB → 2392MB（约为请求体的 33 倍） | 3.0s |
+
+64 MiB 对应最坏约 2.2GB 峰值，本机回环下约 3.5s，落在 hook 的 5 秒超时以内。128 MiB 最坏约 4GB，在内存 ≤4GB 的机器上会被一份大会话打成 OOM，且 outbox 会反复重放——故不取。
+
+这不是泄漏：连续 30 次 1MiB 采集后常驻 773MB，再 30 次 0.1MiB 采集仍是 775MB；`vmmap` 显示是分配器留着的已释放大块（MALLOC_LARGE empty）。峰值是瞬时的，但确实要占。
+
+## 五、已知欠账
+
+#1 的残留与 #2 同根，都是「hook 整文件上送」，第二批一并设计：
+
+- 超过 64 MiB 的会话仍归档不了（本机那一份 72.4MB 的就是）。
+- hook 的 `curl -m 5` 没动：慢链路或慢机器上大文件传不完，落 outbox 后每次会话结束重放、每次失败；服务端处理超过 5 秒的请求会被客户端提前放弃（服务端仍会落库，但 outbox 文件删不掉）。
+- 整文件单文档索引的内存放大（§四）本身。
+- 超限的 413 属永久失败，却和「serve 宕机」一样进 outbox，最多积 50 份。
+
+根治方向：hook 改走适配器路径（切段 ≤24k 字符、过 Redactor），四条一并消失，届时 64 MiB 这个上限也不再要紧。改之前须重新核对 hook 的 outbox 语义与投递时限。
+
+## 六、全量门
+
+合入 main 前在分支上跑 `scripts/test-all.sh`：**ALL PASS**，99 目标 2197 过 0 失败（上一批基线 2194 + 本批新增 3），四段用时 workspace 736s / examples 18s / clippy 21s / fmt 0s，总计 775s。
+
+与验收容器 `lingtai-ui-verify`（同一 PG 实例上的 `lingtai_ui` 库）并行跑，未出现假红。跳过项均为环境性的：Neo4j 未注入（缺省不进矩阵）、宿主未装 pg_dump（快照恢复断言）、真 rerank 端点未配；PG 与 LDAP 真库用例实际执行。
