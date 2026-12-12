@@ -496,6 +496,119 @@ module.exports = async (ctx) => {
     await page.context().close();
   }
 
+  // ---- F2. 时间显示：绝对时间按浏览器时区换算 ----
+  // 服务端时间戳恒 UTC（RFC3339 …Z）；界面上的绝对时间要换算到浏览器时区——
+  // 「截 ISO 串」显示的是 UTC 墙钟，比本地慢一个时差。本段把浏览器时区钉在
+  // UTC+8、用固定的接口载荷验渲染，读数不依赖本机时区。
+  {
+    const AT = "2026-06-15T23:30:00.000000000Z"; // UTC 23:30 = 次日 07:30（UTC+8）
+    const LOCAL = "2026-06-16 07:30:00";
+    const page = await newPage(browser, "time-local", { timezoneId: "Asia/Shanghai" });
+    await page.goto(base + `/?token=${rootTok}`);
+    await page.waitForSelector(".lt-sider nav");
+    const pinned = await page.evaluate((at) => new Date(at).getHours(), AT);
+    check("时间显示：夹具前提——浏览器时区钉在 UTC+8", pinned === 7, String(pinned));
+    // ① 共享的格式化函数对各种输入形态的输出
+    const fn = await page.evaluate(async (at) => {
+      const m = await import("/static/js/common.js");
+      const out = {};
+      try {
+        out.z = m.fmtAt(at);
+        out.offset = m.fmtAt("2026-06-16T07:30:00+08:00");
+        out.naiveT = m.fmtAt("2026-06-15T23:30:00");
+        out.naiveSpace = m.fmtAt("2026-06-15 23:30:00");
+        out.dateOnly = m.fmtAt("2026-06-15");
+        out.empty = m.fmtAt(null);
+        out.emptyDash = m.fmtAt("", "—");
+        out.junk = m.fmtAt("not-a-time");
+        out.old = m.relTime(at);
+        out.oldAt = m.relAt(at);
+      } catch (e) {
+        out.err = String(e);
+      }
+      return out;
+    }, AT);
+    check(
+      "时间显示：UTC 时间戳换算到浏览器时区（UTC 23:30 → 次日 07:30）",
+      fn.z === LOCAL,
+      JSON.stringify(fn),
+    );
+    check("时间显示：带偏移量的时间戳同样换算", fn.offset === LOCAL, String(fn.offset));
+    check(
+      "时间显示：无时区标记的裸串按 UTC 读（服务端全系统 UTC）",
+      fn.naiveT === LOCAL && fn.naiveSpace === LOCAL,
+      `${fn.naiveT} | ${fn.naiveSpace}`,
+    );
+    check("时间显示：只有日期的值不换算", fn.dateOnly === "2026-06-15", String(fn.dateOnly));
+    check(
+      "时间显示：空值回落（缺省空串，可指定占位）",
+      fn.empty === "" && fn.emptyDash === "—",
+      `${JSON.stringify(fn.empty)} | ${fn.emptyDash}`,
+    );
+    check("时间显示：认不出的串原样显示", fn.junk === "not-a-time", String(fn.junk));
+    check(
+      "相对时间：超过 30 天只剩日期，日期与悬停的绝对时间都按浏览器时区",
+      fn.old === "2026-06-16" && fn.oldAt === `<span title="${LOCAL}">2026-06-16</span>`,
+      `${fn.old} | ${fn.oldAt}`,
+    );
+    // ② 真页面对固定载荷的渲染：三种既有写法（直出绝对值 / 空值占位 / 相对形态）各验一处
+    const json = (body) => (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    const cells = () => page.$$eval("#page-body tbody td", (tds) => tds.map((x) => x.textContent.trim()));
+    await page.route(/\/api\/users$/, json([{ username: "u1", is_admin: false, created_at: AT }]));
+    await page.goto(base + "/app/users");
+    await page.waitForSelector("#page-body table");
+    const userCells = await cells();
+    check("用户清单：创建时间是浏览器时区", userCells.includes(LOCAL), JSON.stringify(userCells));
+    await page.route(
+      /\/api\/handoffs\?/,
+      json([
+        {
+          id: "h-0000000000000001",
+          from_user: "default",
+          to_user: "default",
+          status: "open",
+          created_at: AT,
+          closed_at: null,
+        },
+      ]),
+    );
+    await page.goto(base + "/app/handoffs");
+    await page.waitForSelector("#page-body table");
+    const handoffCells = await cells();
+    check(
+      "交接单清单：创建时间换算，未关闭回落占位「—」",
+      handoffCells.includes(LOCAL) && handoffCells.includes("—"),
+      JSON.stringify(handoffCells),
+    );
+    await page.route(
+      /\/api\/transcripts\?/,
+      json([
+        {
+          id: "t-0001",
+          at: AT,
+          owner: "default",
+          machine: "mac-1",
+          session_id: "sess-1",
+          agent: "claude-code",
+          excerpt: "一段摘要",
+        },
+      ]),
+    );
+    await page.goto(base + "/app/transcripts");
+    await page.waitForSelector("#page-body table");
+    const atCell = await page.$eval("#page-body tbody tr td", (td) => ({
+      text: td.textContent.trim(),
+      title: td.querySelector("span")?.title ?? "",
+    }));
+    check(
+      "会话底账：相对时间的日期与悬停的绝对时间都按浏览器时区",
+      atCell.text === "2026-06-16" && atCell.title === LOCAL,
+      JSON.stringify(atCell),
+    );
+    await page.context().close();
+  }
+
   // ---- G. 鉴权关闭形态（没配 auth_token）：无登录身份，也就没有自助面 ----
   // /api/me/* 恒 401 是既有契约（本段只对它放行 4xx）；页面须显示说明而不是
   // 被 401 分流踢去 /login——该形态下 /login 是 404，用户会落到空白页。

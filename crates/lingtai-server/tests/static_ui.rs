@@ -1812,6 +1812,78 @@ fn teams_page_structural_markers() {
     }
 }
 
+/// 工作台的绝对时间按浏览器时区显示：服务端时间戳恒 UTC（RFC3339），界面上一律
+/// 经 common.js 的 fmtAt 换算。「截 ISO 串」显示的是 UTC 墙钟（比本地慢一个时差），
+/// 任何模块都不得自带这种格式化——relAt 的悬停标题与 relTime 的远期日期同理。
+#[test]
+fn workbench_times_render_in_browser_timezone() {
+    let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
+    assert!(
+        common.contains("export function fmtAt("),
+        "common.js 须导出按浏览器时区换算的 fmtAt"
+    );
+    assert!(
+        common.contains(r#"title="${esc(fmtAt(s))}""#),
+        "relAt 的悬停绝对时间须经 fmtAt 换算"
+    );
+    assert!(
+        !common.contains("raw.slice(0, 10)"),
+        "relTime 的远期日期须按浏览器时区取，不得截原始串"
+    );
+    // 渲染绝对时间的页面模块（消费面普查——新增消费点须登记在此）
+    let expected = [
+        "entities.js",
+        "handoff-detail.js",
+        "handoffs.js",
+        "memory-detail.js",
+        "profile.js",
+        "review.js",
+        "search.js",
+        "stats.js",
+        "transcript-detail.js",
+        "user-detail.js",
+        "users.js",
+        "webhooks.js",
+    ];
+    let mut offenders = Vec::new();
+    let mut consumers = Vec::new();
+    for entry in std::fs::read_dir("static/js")
+        .expect("static/js readable")
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("js") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(&path).expect("js readable");
+        if src.contains("slice(0, 19)") || src.contains("replace(\"T\", \" \")") {
+            offenders.push(name.clone());
+        }
+        if name == "common.js" || !src.contains("fmtAt(") {
+            continue;
+        }
+        consumers.push(name.clone());
+        let imported = src.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("import {") && l.ends_with("from \"./common.js\";") && l.contains("fmtAt")
+        });
+        assert!(
+            imported && !src.contains("const fmtAt"),
+            "{name} 的 fmtAt 须取自 common.js，不得自带"
+        );
+    }
+    consumers.sort();
+    assert_eq!(
+        consumers, expected,
+        "渲染绝对时间的模块清单变了——更新普查，并确认新模块同样走共享 fmtAt"
+    );
+    assert!(
+        offenders.is_empty(),
+        "这些模块仍在截 ISO 串当时间显示：{offenders:?}"
+    );
+}
+
 /// 中英混排清账：zh 字典值去掉 `{占位符}` 后不得含拉丁字母——界面按语言
 /// 只显示一种；没有通用译名的专有名词、配置键、命令与请求头字面量按键
 /// 登记例外（每条附理由，死例外即红）。en 字典值不得含汉字。

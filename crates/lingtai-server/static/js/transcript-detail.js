@@ -1,6 +1,6 @@
 // 会话详情页（独立路由 /app/transcripts/detail?id=）：全文/分段对话 + 元信息 + 提炼产出
 // 数据面：GET /api/transcripts/{id}；GET /api/memories?source=lt:t:<machine>:<session>:
-import { $, api, esc, init, relAt, userHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, relAt, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const id = new URLSearchParams(location.search).get("id") ?? "";
@@ -12,7 +12,6 @@ const app = init({
   sub: id ? "" : t("tr.missing.id"),
 });
 const { guard } = app;
-const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
 /* R7-K transcript 分段对话：ingest 前缀形态 = 每行首 [U]（用户）/
    [A]（Agent），行分组切段；角色段前的零前缀行归前置段（role null
@@ -131,7 +130,7 @@ function render() {
       <div class="kv"><span class="k">${t("tr.k.machineagent")}</span><span class="v">${esc(d.machine ?? "—")} · ${esc(d.agent ?? "—")}</span></div>
       <div class="kv"><span class="k">${t("tr.k.session")}</span><span class="v"><code>${esc(d.session_id ?? "—")}</code></span></div>
       ${d.project ? `<div class="kv"><span class="k">${t("tr.k.project")}</span><span class="v"><code>${esc(d.project)}</code></span></div>` : ""}
-      <div class="kv"><span class="k">${t("tr.k.at")}</span><span class="v">${relAt(d.at)}${d.purged_at ? ` · ${t("tr.purgedat", { at: esc(fmtAt(d.purged_at)) })}` : ""}</span></div>
+      <div class="kv"><span class="k">${t("tr.k.at")}</span><span class="v">${relAt(d.at)}${d.purged_at ? ` · ${t("tr.purgedat", { at: esc(fmtAt(d.purged_at, "—")) })}` : ""}</span></div>
       <div class="kv"><span class="k">${t("tr.k.meta")}</span><span class="v">${t("tr.chars", { n: content.length })}${d.truncated ? ` · ${t("tr.truncated")}` : ""}</span></div>
       ${contentKv}
     </div>

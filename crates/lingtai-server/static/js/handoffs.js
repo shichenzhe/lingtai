@@ -1,7 +1,7 @@
 // 交接单（AntD 风格静态前端）：筛选 + 分页；行点击进独立详情页（流转操作在详情页）
 // 数据面：GET /api/handoffs?direction&status；POST /api/handoffs（建单模态）
 // 详情/流转 → /app/handoffs/detail?id=（独立路由页）
-import { $, api, esc, init, message, modalForm, userHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, modalForm, userHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false };
@@ -19,7 +19,6 @@ const STATUS_TAG = {
   done: `<span class="lt-tag green">${t("hdo.status.done")}</span>`,
   cancelled: `<span class="lt-tag default">${t("hdo.status.cancelled")}</span>`,
 };
-const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
 async function reload() {
   state.loading = true;
@@ -70,8 +69,8 @@ function render() {
           <td>${STATUS_TAG[h.status] ?? esc(h.status)}</td>
           <td style="max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">
             ${esc(firstLine(h.note?.state)) || t("hdo.emptycell")}</td>
-          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(h.created_at))}</td>
-          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(h.closed_at))}</td>
+          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(h.created_at, "—"))}</td>
+          <td class="text-body-3" style="white-space:nowrap">${esc(fmtAt(h.closed_at, "—"))}</td>
         </tr>`).join("")}
       </tbody></table></div>`
     : `<div class="lt-empty"><svg viewBox="0 0 64 48"><ellipse cx="32" cy="24" rx="28" ry="17"/>

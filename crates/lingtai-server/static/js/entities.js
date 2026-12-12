@@ -1,7 +1,7 @@
 // 实体管理面（M100）：scope/q 清单 + 行展开详情（别名 provenance/关系）
 // + 人工补链 / 拆链（误合并纠错）。数据面：/api/entities 四端点
 //（Reader 读 / Writer 补链 / Admin 拆链——门在服务端，UI 按响应呈现）。
-import { $, api, esc, init, message, confirmAction, busy, loadScopeNames, scopeDatalistHtml } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, loadScopeNames, scopeDatalistHtml } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], total: 0, loading: false };
@@ -14,7 +14,6 @@ const app = init({
 });
 const { guard } = app;
 
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 const srcTag = (s) => String(s ?? "").startsWith("human")
   ? `<span class="lt-tag green">${t("ent.tag.human")}</span>`
   : `<span class="lt-tag gold">${esc(s ?? "")}</span>`;

@@ -5,7 +5,7 @@
 // 无档案身份（has_profile=false：配置里的 bootstrap 超管，没有 users 行）
 // 只出说明不出表单；鉴权关闭形态（没有登录身份，/api/me/* 恒 401）同样只出
 // 说明——不走 api() 取数，免得被它的 401 分流踢去 /login（该形态下是 404）。
-import { $, api, esc, init, message, busy } from "./common.js";
+import { $, api, esc, fmtAt, init, message, busy } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { profile: null, tokens: [], loading: false, authOff: false };
@@ -16,7 +16,6 @@ const app = init({
 });
 const { guard, selfFace } = app;
 
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 async function reload() {
   state.loading = true;

@@ -1,7 +1,7 @@
 // 用户详情页（独立路由 /app/users/detail?username=）：账号信息 + 令牌族 + 操作 + 危险区
 // 数据面：GET /api/users + /api/users/{u}/tokens；POST reset-token|disable|enable；
 //        PATCH+DELETE /api/users/{u}；DELETE tokens/{id}；GET export；POST purge
-import { $, api, esc, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
+import { $, api, esc, fmtAt, init, message, confirmAction, busy, showSecret, modalForm } from "./common.js";
 import { t } from "./i18n.js";
 
 const username = new URLSearchParams(location.search).get("username") ?? "";
@@ -13,7 +13,6 @@ const app = init({
   sub: username ? "" : t("usr.missing.username"),
 });
 const { guard } = app;
-const fmtAt = (s) => (s ? String(s).slice(0, 19).replace("T", " ") : "—");
 
 async function reload() {
   if (!username) return;
@@ -56,8 +55,8 @@ function render() {
       <div class="kv"><span class="k">${t("usr.k.displayname")}</span><span class="v">${esc(u.display_name || u.username)}</span></div>
       <div class="kv"><span class="k">${t("usr.k.email")}</span><span class="v">${esc(u.email || "—")}</span></div>
       <div class="kv"><span class="k">${t("usr.k.role")}</span><span class="v">${u.is_admin ? t("usr.admin.label") : t("usr.role.user")}</span></div>
-      <div class="kv"><span class="k">${t("usr.k.status")}</span><span class="v">${disabled ? t("usr.status.disabled", { at: esc(fmtAt(u.disabled_at)) }) : t("usr.status.enabled")}</span></div>
-      <div class="kv"><span class="k">${t("usr.k.created")}</span><span class="v">${esc(fmtAt(u.created_at))}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.status")}</span><span class="v">${disabled ? t("usr.status.disabled", { at: esc(fmtAt(u.disabled_at, "—")) }) : t("usr.status.enabled")}</span></div>
+      <div class="kv"><span class="k">${t("usr.k.created")}</span><span class="v">${esc(fmtAt(u.created_at, "—"))}</span></div>
       <div class="kv"><span class="k">${t("usr.k.tokens")}</span><span class="v">${t("usr.tokens.count", { n: esc(state.tokens.length) })}</span></div>
       <div class="actions-row">
         <button class="lt-btn primary sm" id="btn-edit">✎ ${t("usr.btn.edit")}</button>
@@ -83,8 +82,8 @@ function render() {
         <tr>
           <td><code>#${tk.id}</code></td>
           <td>${esc(tk.label)}</td>
-          <td class="text-body-3">${esc(fmtAt(tk.created_at))}</td>
-          <td class="text-body-3">${tk.expires_at ? esc(fmtAt(tk.expires_at)) : t("usr.tokens.forever")}</td>
+          <td class="text-body-3">${esc(fmtAt(tk.created_at, "—"))}</td>
+          <td class="text-body-3">${tk.expires_at ? esc(fmtAt(tk.expires_at, "—")) : t("usr.tokens.forever")}</td>
           <td style="text-align:right"><button class="lt-btn sm danger-ghost" data-tk="${tk.id}">${t("usr.tokens.revoke")}</button></td>
         </tr>`).join("")}
       </tbody></table></div>`

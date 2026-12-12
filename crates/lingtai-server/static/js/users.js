@@ -1,7 +1,7 @@
 // 用户管理（AntD 风格静态前端）：工具栏搜索 + 清单；行点击进独立详情页
 // 数据面：GET+POST /api/users（建号模态 → secret 一次可见）
 // 详情/令牌族/操作 → /app/users/detail?username=（独立路由页）
-import { $, api, esc, init, modalForm, fieldTaken, showSecret } from "./common.js";
+import { $, api, esc, fmtAt, init, modalForm, fieldTaken, showSecret } from "./common.js";
 import { t } from "./i18n.js";
 
 const state = { rows: [], loading: false };
@@ -13,7 +13,6 @@ const app = init({
   });
 const { guard } = app;
 
-const fmtAt = (s) => String(s ?? "").slice(0, 19).replace("T", " ");
 
 async function reload() {
   state.loading = true;

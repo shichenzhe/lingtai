@@ -546,25 +546,44 @@ export { loadScopeNames, scopeChoices, scopeDatalistHtml, scopeHtml, scopeLabel,
 export { loadKindCatalog, kindTitle, kindHtml, kindPicker, kindGroups, domainLabel, actorTitle } from "./kinds.js";
 export { multiFieldHtml, multiValue, wireMulti } from "./pick.js";
 
-/* ---------- 相对时间（M113/R7-I④）：列表与详情统一形态 ---------- */
+/* ---------- 时间显示：服务端时间戳恒 UTC，界面按浏览器时区 ---------- */
+/* 只认「完整日期 + 时刻」的串；无时区标记的裸串按 UTC 读（服务端全系统
+   UTC）。只有日期的值与认不出的串不换算——返回 null，由调用方原样显示。 */
+function parseAt(raw) {
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(raw)) return null;
+  const naive = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(raw);
+  const at = new Date(naive ? `${raw.replace(" ", "T")}Z` : raw);
+  return Number.isNaN(at.getTime()) ? null : at;
+}
+
+/** 绝对时间 YYYY-MM-DD HH:mm:ss（浏览器时区）；空值回落 empty（缺省空串）。 */
+export function fmtAt(s, empty = "") {
+  const raw = String(s ?? "").trim();
+  if (!raw) return empty;
+  const at = parseAt(raw);
+  if (!at) return raw;
+  const p = (n) => String(n).padStart(2, "0");
+  return `${at.getFullYear()}-${p(at.getMonth() + 1)}-${p(at.getDate())} ${p(at.getHours())}:${p(at.getMinutes())}:${p(at.getSeconds())}`;
+}
+
+/* ---------- 相对时间：列表与详情统一形态 ---------- */
 /* <60s 刚刚 / <1h N 分钟前 / <24h N 小时前 / <30d N 天前 / 其余日期；
    未来时刻（trigger_at 等）直接日期。relAt 包一层 hover title =
    绝对值（相对形态可读性 + 精确时刻可溯两全）。 */
 export function relTime(s) {
   if (!s) return "—";
   const raw = String(s);
-  const at = new Date(raw);
-  if (Number.isNaN(at.getTime())) return raw;
+  const at = parseAt(raw);
+  if (!at) return raw;
   const diff = Date.now() - at.getTime();
-  if (diff < 0) return raw.slice(0, 10);
+  if (diff < 0) return fmtAt(raw).slice(0, 10);
   if (diff < 60_000) return t("common.rel.now");
   if (diff < 3_600_000) return t("common.rel.min", { n: Math.floor(diff / 60_000) });
   if (diff < 86_400_000) return t("common.rel.hour", { n: Math.floor(diff / 3_600_000) });
   if (diff < 30 * 86_400_000) return t("common.rel.day", { n: Math.floor(diff / 86_400_000) });
-  return raw.slice(0, 10);
+  return fmtAt(raw).slice(0, 10);
 }
 
 export function relAt(s) {
-  const abs = s ? String(s).slice(0, 19).replace("T", " ") : "";
-  return `<span title="${esc(abs)}">${esc(relTime(s))}</span>`;
+  return `<span title="${esc(fmtAt(s))}">${esc(relTime(s))}</span>`;
 }
