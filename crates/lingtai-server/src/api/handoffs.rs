@@ -329,7 +329,7 @@ pub(super) async fn handoff_detail(
 /// 标识不含快照内容（note/docs/memory_snapshots 不进事件）；declined 的
 /// kind 常量沿用详情回查处的 [`HANDOFF_DECLINED_EVENT`]（同一字面量）。
 const HANDOFF_EVENT_CREATED: &str = "handoff.created";
-pub(crate) const HANDOFF_EVENT_ACCEPTED: &str = "handoff.accepted";
+pub(crate) const HANDOFF_EVENT_ACCEPTED: &str = lingtai_memory::events::EVENT_HANDOFF_ACCEPTED;
 pub(crate) const HANDOFF_EVENT_DONE: &str = "handoff.done";
 pub(crate) const HANDOFF_EVENT_CANCELLED: &str = "handoff.cancelled";
 pub(crate) const HANDOFF_EVENT_REDIRECTED: &str = "handoff.redirected";

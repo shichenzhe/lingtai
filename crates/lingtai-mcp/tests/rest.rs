@@ -2375,7 +2375,7 @@ async fn rest_backend_list_due_relay() {
 
 // ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——rest 形态全矩阵 ----
 
-/// 11 工具 × rest 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 14 工具 × rest 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
 /// 无『未实现』bail」的 rest 半边；direct 半边 = tests/direct.rs
 /// `tools_coverage_direct`）。基础设施沿本文件 wiremock 中继形态：
 /// rest 形态是全端点真实现（11 工具各中继既定 `/api` 端点），最强断言
@@ -2473,6 +2473,38 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
         .expect(1)
         .mount(&server)
         .await;
+    // handoff_list → GET /api/handoffs?direction=in&status=pending,accepted
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs"))
+        .and(query_param("direction", "in"))
+        .and(query_param("status", "pending,accepted"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // handoff_get → GET /api/handoffs/{id}
+    Mock::given(method("GET"))
+        .and(path("/api/handoffs/01covhnd"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "01covhnd", "from_user": "alice", "from_machine": null, "from_agent": null,
+            "to_user": "default", "to_machine": null, "to_agent": null,
+            "note": {"state": "现状。", "decisions": "决策。", "next_steps": "下一步。", "pitfalls": "坑。"},
+            "session_refs": [], "parent_handoff_id": null, "status": "pending",
+            "created_at": "2026-12-12T00:00:00Z", "accepted_at": null, "closed_at": null,
+            "docs": [], "memory_snapshots": [], "declined": null,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // handoff_accept → POST /api/handoffs/{id}/accept
+    Mock::given(method("POST"))
+        .and(path("/api/handoffs/01covhnd/accept"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "01covhnd", "status": "accepted"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let backend = Arc::new(RestBackend {
         base: reqwest::Url::parse(&server.uri())?,
@@ -2493,10 +2525,13 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 11, "十一件套注册面零缺：{names:?}");
+    assert_eq!(tools.tools.len(), 14, "十四件套注册面零缺：{names:?}");
     assert_eq!(
         names,
         vec![
+            "handoff_accept",
+            "handoff_get",
+            "handoff_list",
             "memory_add",
             "memory_deprecate",
             "memory_edit",
@@ -2515,6 +2550,9 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     // verify 锁每个端点真实现了而非「缺」）。工具清单与注册面同基数
     // （新工具两处同步扩）。
     let cases: Vec<(&str, serde_json::Value)> = vec![
+        ("handoff_list", serde_json::json!({})),
+        ("handoff_get", serde_json::json!({"id": "01covhnd"})),
+        ("handoff_accept", serde_json::json!({"id": "01covhnd"})),
         ("memory_search", serde_json::json!({"query": "qt"})),
         ("memory_get", serde_json::json!({"id": "01covmem"})),
         (
@@ -2545,7 +2583,7 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
         ),
         ("reminder_ack", serde_json::json!({"id": "01covmem"})),
     ];
-    assert_eq!(cases.len(), 11, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 14, "矩阵与注册面同基数：{cases:?}");
     for (tool, args_v) in &cases {
         let got = client
             .call_tool(

@@ -29,9 +29,10 @@ use reqwest::StatusCode;
 use lingtai_types::model::ProposalPatch;
 
 use crate::{
-    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
-    NOTE_ENDPOINT_404, NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry,
-    SourceViewResponse, TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
+    GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemoryAddRequest,
+    MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse, NOTE_ENDPOINT_404,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
+    TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 use lingtai_store::backend::Event;
@@ -972,6 +973,106 @@ impl MemoryBackend for RestBackend {
             .await
             .with_context(|| format!("decode {path} response"))
             .map(|v| v.acked)
+    }
+
+    /// 交接单目录中继：GET `/api/handoffs?direction=&status=pending,accepted`
+    /// （鉴权与收窄在服务端——serve 按 token 解析身份，[`Self::ack`] 同款分工）。
+    async fn handoff_list(
+        &self,
+        direction: &str,
+        _me: Option<&str>,
+        _is_super: bool,
+    ) -> Result<Vec<HandoffBrief>> {
+        let mut url = self
+            .base
+            .join("/api/handoffs")
+            .context("join /api/handoffs")?;
+        url.query_pairs_mut()
+            .append_pair("direction", direction)
+            .append_pair("status", "pending,accepted");
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .context("GET /api/handoffs（handoff_list）")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("GET /api/handoffs failed: {status}: {body}");
+        }
+        let body = resp.text().await.context("read /api/handoffs body")?;
+        serde_json::from_str(&body).context("decode /api/handoffs response (handoff_list)")
+    }
+
+    /// 详情中继：GET `/api/handoffs/{id}`；404（无行 / 越权同义）→ None。
+    async fn handoff_get(
+        &self,
+        id: &str,
+        _me: Option<&str>,
+        _is_super: bool,
+    ) -> Result<Option<HandoffDetail>> {
+        let path = format!("/api/handoffs/{}", encode_path_segment(id));
+        let url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        let resp = self
+            .http()
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("GET {path}"))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let (_, body) = read_err(resp).await;
+            bail!("GET {path} failed: {status}: {body}");
+        }
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("read {path} body"))?;
+        serde_json::from_str(&body).with_context(|| format!("decode {path} response (handoff_get)"))
+    }
+
+    /// 接手中继：POST `/api/handoffs/{id}/accept`（200 体取 status）。
+    async fn handoff_accept(
+        &self,
+        id: &str,
+        _me: Option<&str>,
+        _is_super: bool,
+    ) -> Result<HandoffAcceptOutcome> {
+        let path = format!("/api/handoffs/{}/accept", encode_path_segment(id));
+        let url = self
+            .base
+            .join(&path)
+            .with_context(|| format!("join {path}"))?;
+        let resp = self
+            .http()
+            .post(url)
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let (status, body) = read_err(resp).await;
+            bail!("POST {path} failed: {status}: {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct ActionDto {
+            status: String,
+        }
+        let dto = resp
+            .json::<ActionDto>()
+            .await
+            .with_context(|| format!("decode {path} response"))?;
+        Ok(HandoffAcceptOutcome {
+            status: dto.status,
+            already: false,
+        })
     }
 
     /// 事件游标增量读中继：GET `/api/events?after=…&limit=…`

@@ -26,15 +26,17 @@ use lingtai_search::index::MemFilter;
 use lingtai_store::backend::{Event, MemoryOrder};
 use lingtai_store::tpointer_store::resolve_pointer;
 use lingtai_types::model::{
-    CoreError, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript, ProposalPatch,
+    CoreError, HandoffStatus, Memory, MemoryStatus, MemoryType, NewEvent, NewMemory, NewTranscript,
+    ProposalPatch,
 };
 use lingtai_types::pointer::PointerResolution;
 use lingtai_types::query::TimeRange;
 
 use crate::{
-    GraphHitDto, MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
+    GraphHitDto, HANDOFF_ACTIVE, HandoffAcceptOutcome, HandoffBrief, HandoffDetail,
+    MemoryAddRequest, MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse,
     NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
-    memory_pointer_id, non_personal_note, owner_of_scope,
+    handoff_visible, memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 /// 直连 core 的后端。
@@ -821,6 +823,102 @@ impl MemoryBackend for DirectBackend {
             .store
             .ack_trigger(id, operator.unwrap_or("agent"))
             .await
+    }
+
+    /// 交接单目录：超管 / 信任态全量，非超管按会话身份收窄（存储层单点）。
+    async fn handoff_list(
+        &self,
+        direction: &str,
+        me: Option<&str>,
+        is_super: bool,
+    ) -> Result<Vec<HandoffBrief>> {
+        let user = me.unwrap_or(self.owner.as_str());
+        let rows = if is_super {
+            self.lt.store.list_handoffs_all(&HANDOFF_ACTIVE).await?
+        } else {
+            self.lt
+                .store
+                .list_handoffs(user, direction, &HANDOFF_ACTIVE)
+                .await?
+        };
+        Ok(rows.iter().map(HandoffBrief::of_record).collect())
+    }
+
+    async fn handoff_get(
+        &self,
+        id: &str,
+        me: Option<&str>,
+        is_super: bool,
+    ) -> Result<Option<HandoffDetail>> {
+        let user = me.unwrap_or(self.owner.as_str());
+        Ok(self
+            .lt
+            .store
+            .get_handoff(id)
+            .await?
+            .filter(|rec| handoff_visible(rec, user, is_super))
+            .as_ref()
+            .map(HandoffDetail::of_record))
+    }
+
+    /// 接手：可见性门 → 受赠人门 → 幂等短路（已是 accepted）→ store 状态机
+    /// → `handoff.accepted` 审计旁路（REST 同规则：失败仅 warn，主写已提交）。
+    async fn handoff_accept(
+        &self,
+        id: &str,
+        me: Option<&str>,
+        is_super: bool,
+    ) -> Result<HandoffAcceptOutcome> {
+        let user = me.unwrap_or(self.owner.as_str());
+        let rec = self
+            .lt
+            .store
+            .get_handoff(id)
+            .await?
+            .filter(|rec| handoff_visible(rec, user, is_super))
+            .ok_or_else(|| CoreError::Invalid(format!("handoff {id} not found")))?;
+        if rec.to_user != user {
+            return Err(CoreError::Invalid(format!(
+                "handoff {id}: accept 仅受赠人（to_user）可操作"
+            ))
+            .into());
+        }
+        if rec.status == HandoffStatus::Accepted {
+            return Ok(HandoffAcceptOutcome {
+                status: rec.status.as_str().to_string(),
+                already: true,
+            });
+        }
+        let actor = me
+            .map(|u| format!("human:{u}"))
+            .unwrap_or_else(|| "human:anonymous".to_string());
+        let updated = self
+            .lt
+            .store
+            .set_handoff_status(id, HandoffStatus::Accepted, &actor)
+            .await?;
+        let e = NewEvent {
+            kind: lingtai_memory::events::EVENT_HANDOFF_ACCEPTED.to_string(),
+            actor: actor.clone(),
+            payload: serde_json::json!({
+                "id": updated.id,
+                "from_user": updated.from_user,
+                "to_user": updated.to_user,
+            }),
+        };
+        if let Err(err) =
+            lingtai_store::backend::StoreBackend::append_event(&*self.lt.store, &e).await
+        {
+            tracing::warn!(
+                kind = e.kind.as_str(),
+                error = %err,
+                "handoff 审计事件落库失败（主操作已提交）"
+            );
+        }
+        Ok(HandoffAcceptOutcome {
+            status: updated.status.as_str().to_string(),
+            already: false,
+        })
     }
 
     /// 事件游标增量读：core `list_events_since` 直通（webhook

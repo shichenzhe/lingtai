@@ -1,5 +1,5 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 11 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。
+//! list_tools 14 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
 //! M31 起：memory_get 附 sources_readable 键（§A4-3）+ source_view 五件套在列（§A4-2）。
 //! M51 起：memory_edit / memory_deprecate 提案两件在列。
 //! M52 起：memory_feedback 检索反馈信号在列；M92 起：skill_list/skill_read
@@ -56,10 +56,13 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 11, "十一件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 14, "十四件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
+            "handoff_accept",
+            "handoff_get",
+            "handoff_list",
             "memory_add",
             "memory_deprecate",
             "memory_edit",
