@@ -1664,7 +1664,8 @@ fn console_pages_use_shared_catalog_and_pickers() {
 
 /// 系统设置页（模型接入在界面配置）：管理菜单有入口且随角色裁剪（管理组
 /// 前缀单源含该路径），壳页引页面脚本；读写只经设置端点，密钥输入恒空
-/// （已存密钥不回填，读接口只回尾号），待重启提示与行内校验在场。
+/// （已存密钥不回填，读接口只回尾号）；槽位按页签切换且当前页签记进网址
+/// （可直达、刷新不丢）；重排槽有接口形态下拉；行内校验在场。
 #[test]
 fn settings_page_is_wired_as_admin_page() {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
@@ -1687,16 +1688,28 @@ fn settings_page_is_wired_as_admin_page() {
         "data-source",
         "set.err.url",
         r#"type="password" name="api_key" value="""#,
+        // 页签：五个槽位各一页，当前页签记进网址
+        "data-tab",
+        "set-tabs",
+        "history.replaceState",
+        "hashchange",
+        // 重排槽的接口形态下拉
+        r#"name="format""#,
+        "set.opt.format.tei",
+        "set.opt.format.cohere",
+        // 配置文件里的密钥同样「留空则保持不变」
+        "set.key.baseline",
     ] {
         assert!(js.contains(marker), "settings.js 缺标记 {marker:?}");
     }
     // 热加载 + 跨进程传播后无「待重启生效」语义：重启提示条 / 待生效
-    // 标签及其数据位不得回潮
+    // 标签及其数据位不得回潮；五卡并铺的栅格已被页签取代
     for retired in [
         "data-restart",
         "restart_required",
         "data-pending",
         "set.pending",
+        "set-grid",
     ] {
         assert!(
             !js.contains(retired),
@@ -1704,16 +1717,29 @@ fn settings_page_is_wired_as_admin_page() {
         );
     }
     let i18n = read("static/js/i18n.js");
-    for key in ["nav.settings", "set.key.file", "set.key.clearing"] {
+    for key in [
+        "nav.settings",
+        "set.key.file",
+        "set.key.clearing",
+        "set.key.baseline",
+        "set.f.format",
+        "set.opt.format.tei",
+        "set.opt.format.cohere",
+        "set.hint.format",
+    ] {
         assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
     }
     for retired in ["\"set.restart\"", "\"set.pending\""] {
         assert!(!i18n.contains(retired), "i18n 不应再含已退役键 {retired:?}");
     }
     let css = read("static/css/app.css");
-    for marker in [".set-grid", ".lt-note.warn", ".lt-note.error"] {
+    for marker in [".set-tabs", ".set-panel", ".lt-note.warn", ".lt-note.error"] {
         assert!(css.contains(marker), "app.css 缺样式 {marker:?}");
     }
+    assert!(
+        !css.contains(".set-grid"),
+        "app.css 不应再留已被页签取代的 .set-grid"
+    );
 }
 
 /// 中英混排清账：zh 字典值去掉 `{占位符}` 后不得含拉丁字母——界面按语言
@@ -1740,6 +1766,8 @@ fn dict_does_not_mix_languages() {
         ("set.err.url", "协议名"),
         ("set.nokey", "配置键"),
         ("set.key.config", "配置键"),
+        ("set.opt.format.tei", "重排接口形态专有名词"),
+        ("set.opt.format.cohere", "重排接口形态专有名词"),
         ("rev.queue.kbd", "键盘键名"),
         ("exp.intro", "Markdown 专有名词"),
     ];

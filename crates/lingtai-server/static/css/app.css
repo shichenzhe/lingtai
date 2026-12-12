@@ -692,10 +692,16 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
 }
 .lt-note.warn { color: var(--ant-warning); background: var(--ant-warning-bg); border-color: var(--ant-warning); }
 .lt-note.error { color: var(--ant-error); background: var(--ant-error-bg); border-color: var(--ant-error); }
-.set-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+/* 槽位页签：沿用 .lt-tabs 的下条式，窄屏横向可滑（不换行、不显滚动条）；
+   一次只显示当前页签的那张卡片（单列，限宽便于扫读） */
+.set-tabs { overflow-x: auto; scrollbar-width: none; }
+.set-tabs::-webkit-scrollbar { display: none; }
+.set-tabs button { white-space: nowrap; }
+.set-panel[hidden] { display: none; }
+.set-card { max-width: 640px; }
+.set-form [hidden] { display: none; }
 .set-card .set-note { color: var(--ant-text-3); font-size: 12.5px; line-height: 1.6; margin-bottom: 14px; }
 .set-form { display: grid; gap: 12px; }
 .set-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .set-result { font-size: 13px; line-height: 1.5; color: var(--ant-error); word-break: break-all; }
 .set-result.ok { color: var(--ant-success); }
-@media (max-width: 960px) { .set-grid { grid-template-columns: 1fr; } }

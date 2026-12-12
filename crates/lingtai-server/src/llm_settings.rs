@@ -23,7 +23,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lingtai_llm::{ChatCfg, EmbedCfg, RerankerCfg};
+use lingtai_llm::{ChatCfg, EmbedCfg, RerankFormat, RerankerCfg};
 use lingtai_store::backend::StoreBackend;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -480,6 +480,12 @@ pub fn init_with_ephemeral_key() {
     });
 }
 
+/// 测试用：登记文件基线 `[llm.*]`（生产由 [`init_and_apply`] 在启动时
+/// 落定；须先于 [`HotAttach::attach`] 调用——热刷新面按登记时的基线重建）。
+pub fn set_file_base_for_test(base: LlmCfg) {
+    update(|r| r.base = base);
+}
+
 fn slot_is_set(doc: &SavedLlm, slot: &str) -> bool {
     match slot {
         "chat" => doc.chat.is_some(),
@@ -667,6 +673,12 @@ fn saved_view(doc: &SavedLlm) -> serde_json::Value {
     })
 }
 
+/// 当前运行态的 `[llm.*]` 生效值（已装配热刷新面时随保存 / 传播更新）；
+/// 未装配 = None（调用方回落启动快照）。
+pub(crate) fn effective_llm() -> Option<LlmCfg> {
+    snapshot().hot.map(|h| h.effective())
+}
+
 /// 当前运行态的脱敏槽位视图（[`crate::api::system::SystemConfigView::from_cfg`]
 /// 装填——启动套用库内设置**之后**的 `[llm.*]` 生效值）。
 pub(crate) fn running_view(llm: &LlmCfg) -> serde_json::Value {
@@ -695,6 +707,21 @@ fn merge_key(incoming: Option<String>, prev: Option<String>) -> Option<String> {
         None => prev.filter(|k| !k.is_empty()),
         Some(k) if k.is_empty() => None,
         Some(k) => Some(k),
+    }
+}
+
+/// 重排槽对象补全（保存与探测共用）：键不在的形态 / 模型名沿用 `from`，
+/// 密钥三态合并同其它槽；空白模型名 = 未配。
+fn complete_reranker(r: RerankerPut, from: Option<RerankerCfg>) -> RerankerCfg {
+    let from = from.unwrap_or_default();
+    RerankerCfg {
+        base_url: r.base_url,
+        api_key: merge_key(r.api_key, from.api_key),
+        format: r.format.unwrap_or(from.format),
+        model: r
+            .model
+            .unwrap_or(from.model)
+            .filter(|m| !m.trim().is_empty()),
     }
 }
 
@@ -808,8 +835,8 @@ async fn get_settings(
 }
 
 /// PUT 入参：每槽三态——键不在 = 不动；`null` = 清除覆盖（回文件
-/// 基线）；对象 = 覆盖（`api_key` 缺省 / 空白沿用已存密钥，显式空串
-/// 清空）。
+/// 基线）；对象 = 覆盖。对象里的 `api_key` 缺省沿用、空串清空；重排槽的
+/// `format` / `model` 键不在同样沿用（见 [`RerankerPut`]）。
 #[derive(Deserialize, Default)]
 struct PutRequest {
     #[serde(default, deserialize_with = "double_option")]
@@ -819,9 +846,31 @@ struct PutRequest {
     #[serde(default, deserialize_with = "double_option")]
     embedding: Option<Option<EmbedCfg>>,
     #[serde(default, deserialize_with = "double_option")]
-    reranker: Option<Option<RerankerCfg>>,
+    reranker: Option<Option<RerankerPut>>,
     #[serde(default, deserialize_with = "double_option")]
     vision: Option<Option<ChatCfg>>,
+}
+
+/// PUT 里重排槽的对象形态：`format` / `model` 键不在 = 沿用（上一份库内
+/// 覆盖 → 文件基线）。直接按 [`RerankerCfg`] 收会让缺省形态 TEI 顶掉
+/// 已存的 Cohere 形态——设置页表单只改地址也会把重排弄坏。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RerankerPut {
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    format: Option<RerankFormat>,
+    #[serde(default, deserialize_with = "double_option")]
+    model: Option<Option<String>>,
+}
+
+/// 沿用源：写前库内覆盖的该槽 → 没有则文件基线 `[llm.*]` 的该槽。「留空
+/// 则保持不变」对配置文件里的值同样成立（首次覆盖配置文件里带密钥的
+/// 槽位，密钥不该悄悄丢掉）。
+fn inherit<'a, T: Clone>(saved: Option<&'a T>, base: Option<&'a T>) -> Option<T> {
+    saved.or(base).cloned()
 }
 
 fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
@@ -841,11 +890,12 @@ struct Edit {
 
 /// chat 形态三槽（chat / chat_small / vision）的合并：`incoming` 为 None
 /// = 键不在（不动）；校验失败回 [`FieldErr`]（端点层落 400）；`api_key` 缺省
-/// / 空白沿用已存密钥（`prev` = 写前文档）。
+/// 沿用（沿用源 = 写前库内覆盖 → 文件基线 `base`，见 [`inherit`]）。
 fn merge_chat(
     slot: &'static str,
     incoming: Option<Option<ChatCfg>>,
     prev: &SavedLlm,
+    base: &LlmCfg,
     next: &mut SavedLlm,
     edit: &mut Edit,
 ) -> Result<(), FieldErr> {
@@ -857,6 +907,11 @@ fn merge_chat(
         "vision" => &mut next.vision,
         _ => &mut next.chat,
     };
+    let base_slot = match slot {
+        "chat_small" => base.chat_small.as_ref(),
+        "vision" => base.vision.as_ref(),
+        _ => base.chat.as_ref(),
+    };
     match incoming {
         None => {
             if cur.take().is_some() {
@@ -867,7 +922,7 @@ fn merge_chat(
             validate_chat(slot, &c)?;
             c.api_key = merge_key(
                 c.api_key,
-                prev.chat_slot(slot).and_then(|p| p.api_key.clone()),
+                inherit(prev.chat_slot(slot), base_slot).and_then(|p| p.api_key.clone()),
             );
             *cur = Some(c);
             edit.slots.push(slot);
@@ -905,6 +960,7 @@ async fn put_settings(
         }
     };
     let dims = st.system_config.vector_dims;
+    let base = snapshot().base;
     let mut next = prev.clone();
     let mut edit = Edit::default();
     for (slot, incoming) in [
@@ -912,7 +968,7 @@ async fn put_settings(
         ("chat_small", req.chat_small),
         ("vision", req.vision),
     ] {
-        if let Err((f, m)) = merge_chat(slot, incoming, &prev, &mut next, &mut edit) {
+        if let Err((f, m)) = merge_chat(slot, incoming, &prev, &base, &mut next, &mut edit) {
             return invalid(f, m);
         }
     }
@@ -941,7 +997,8 @@ async fn put_settings(
                 }
                 e.api_key = merge_key(
                     e.api_key,
-                    prev.embedding.as_ref().and_then(|p| p.api_key.clone()),
+                    inherit(prev.embedding.as_ref(), base.embedding.as_ref())
+                        .and_then(|p| p.api_key.clone()),
                 );
                 e.dims = Some(dims);
                 next.embedding = Some(e);
@@ -956,15 +1013,14 @@ async fn put_settings(
                     edit.cleared.push("reranker");
                 }
             }
-            Some(mut r) => {
+            Some(r) => {
                 if !is_http_url(&r.base_url) {
                     return invalid("reranker.base_url", "地址须为 http(s) URL");
                 }
-                r.api_key = merge_key(
-                    r.api_key,
-                    prev.reranker.as_ref().and_then(|p| p.api_key.clone()),
-                );
-                next.reranker = Some(r);
+                next.reranker = Some(complete_reranker(
+                    r,
+                    inherit(prev.reranker.as_ref(), base.reranker.as_ref()),
+                ));
                 edit.slots.push("reranker");
             }
         }
@@ -1079,6 +1135,9 @@ async fn test_settings(
     let saved = load(&*st.lt.store, rt.secrets.as_deref())
         .await
         .unwrap_or_default();
+    // 探测未带的密钥 / 形态沿用已存配置：库内覆盖 → 文件基线（与保存后
+    // 的真实请求同一形状）
+    let base = rt.base.clone();
     let dims = st.system_config.vector_dims;
     // 嵌入探测拿到的模型实际维度（维度不符时也回报，便于对账）
     let mut probed_dims: Option<usize> = None;
@@ -1092,10 +1151,14 @@ async fn test_settings(
             if !is_http_url(&c.base_url) {
                 return invalid("chat.base_url", "地址须为 http(s) URL");
             }
-            if c.api_key.is_none()
-                && let Some(k) = saved.chat_slot(&req.slot).and_then(|p| p.api_key.clone())
-            {
-                c.api_key = Some(k);
+            if c.api_key.is_none() {
+                let base_slot = match req.slot.as_str() {
+                    "chat_small" => base.chat_small.as_ref(),
+                    "vision" => base.vision.as_ref(),
+                    _ => base.chat.as_ref(),
+                };
+                c.api_key =
+                    inherit(saved.chat_slot(&req.slot), base_slot).and_then(|p| p.api_key.clone());
             }
             probe_chat(&c).await.map(|_| None)
         }
@@ -1107,10 +1170,9 @@ async fn test_settings(
             if !is_http_url(&e.base_url) {
                 return invalid("embedding.base_url", "地址须为 http(s) URL");
             }
-            if e.api_key.is_none()
-                && let Some(k) = saved.embedding.as_ref().and_then(|p| p.api_key.clone())
-            {
-                e.api_key = Some(k);
+            if e.api_key.is_none() {
+                e.api_key = inherit(saved.embedding.as_ref(), base.embedding.as_ref())
+                    .and_then(|p| p.api_key.clone());
             }
             match probe_embedding(&e).await {
                 Err(msg) => Err(msg),
@@ -1127,19 +1189,16 @@ async fn test_settings(
             }
         }
         "reranker" => {
-            let mut r: RerankerCfg = match serde_json::from_value(req.config) {
+            let r: RerankerPut = match serde_json::from_value(req.config) {
                 Ok(r) => r,
                 Err(e) => return invalid("reranker", format!("配置字段不合法：{e}")),
             };
             if !is_http_url(&r.base_url) {
                 return invalid("reranker.base_url", "地址须为 http(s) URL");
             }
-            if r.api_key.is_none()
-                && let Some(k) = saved.reranker.as_ref().and_then(|p| p.api_key.clone())
-            {
-                r.api_key = Some(k);
-            }
-            probe_reranker(&r).await.map(|_| None)
+            let full =
+                complete_reranker(r, inherit(saved.reranker.as_ref(), base.reranker.as_ref()));
+            probe_reranker(&full).await.map(|_| None)
         }
         other => {
             return invalid(
