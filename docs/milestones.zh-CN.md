@@ -209,6 +209,7 @@
 | fix-teams-page | 团队·项目页改为分区重绘（壳、清单、右栏与面板各自重画；面板容器只写一次）——修掉骨架卡一直转、未归属视图里「新建项目」按钮点了没反应、项目表操作列被裁切、≤ 900 px 下的横向溢出、天花板报错露出英文原文、非超管与加载失败时骨架不停、勾选框 / 搜索框丢焦点；另补首用空态、网址记团队 + 页签、紧凑筛选，以及点名阻塞项目的本地化 409 详情 | 19c1c42 |
 | fix-time-local | 工作台绝对时间按浏览器时区显示——服务端的 UTC 戳原先被十二个页面模块各自的 `fmtAt` 与 relAt 悬停标题截断后当作 UTC 墙钟显示（UTC+8 用户看到的时间慢 8 小时）；common.js 里一份共享 `fmtAt` 统一换算（无时区的戳按 UTC 读、纯日期值不动），全部消费方已迁移 | 682867c |
 | 速修第一批（fix-audit-batch1） | docs 审计后代码侧复核的第一批速修：`POST /api/capture` 请求体上限 2MB → 64 MiB（仅本路由——session-end hook 整文件上送，超 2MB 的会话原先恒 413、outbox 永久重放；上限按「整文件当单文档建索引」的实测内存放大定）；`[dream.decay_type_days.<type>]` 拒未知键；dream feedback pass 的事件改走门面、带 `run_id` 进 `/api/dream/runs`；`devlog-bootstrap.sh` 超时分支不再崩溃；session-start hook 取索引失败不留空标题 | d5021dd |
+| docs-sync-audit | 板块与代码同步审计——八对板块文档 + recipes + README / CLAUDE.md 约 330 处修订，三条被文档与注释写错的事实以实测纠正（PG advisory lock 按库隔离、无鉴权部署缺省自动审 min=0.5、经 test-all.sh 跑时容器未起是响亮红）；85 份已收口 spec 与 8 份实施 plan 归档到 `docs/archive/` 并写明生命周期；代码类改动只有注释 | d4d7ada |
 
 ---
 
