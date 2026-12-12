@@ -954,8 +954,15 @@ impl EntitiesRef<'_> {
         self.inner.list_entity_aliases(scope, names).await
     }
 
-    pub async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        self.inner.unlink_entity_alias(alias, scope).await
+    pub async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .unlink_entity_alias(alias, scope, canonical_id)
+            .await
     }
 
     pub async fn list_alias_rows(

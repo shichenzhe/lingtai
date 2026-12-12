@@ -557,8 +557,13 @@ impl StoreBackend for PgStore {
         self.list_entity_aliases(scope, names).await
     }
 
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        self.unlink_entity_alias(alias, scope).await
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        self.unlink_entity_alias(alias, scope, canonical_id).await
     }
 
     async fn list_alias_rows(

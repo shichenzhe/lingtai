@@ -454,14 +454,19 @@ impl SqliteStore {
 
     /// 别名拆链（M100）：归一后删 `(scope, alias)` 行——只动旁表，
     /// entities 本体与 relations 不动。返回是否删除了行（false = 不存在）。
-    pub(crate) fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+    pub(crate) fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
         let alias = normalize_entity_name(alias);
         ensure_alias_name(&alias).map_err(anyhow::Error::new)?;
         ensure_scope_input(scope).map_err(anyhow::Error::new)?;
         let conn = self.inner.conn.lock().unwrap();
         let n = conn.execute(
-            "DELETE FROM entity_aliases WHERE scope = ?1 AND alias = ?2",
-            params![scope, alias],
+            "DELETE FROM entity_aliases WHERE scope = ?1 AND alias = ?2 AND canonical_id = ?3",
+            params![scope, alias, canonical_id],
         )?;
         Ok(n > 0)
     }

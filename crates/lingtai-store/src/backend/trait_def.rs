@@ -1253,15 +1253,22 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Vec<(String, String)>>;
 
     /// 别名拆链（M100 人工纠错面）：`alias` 归一后删
-    /// `(scope, alias)` 别名行——拆误合并只动旁表，entities 本体与
+    /// `(scope, alias, canonical_id)` 别名行——**带归属条件**：别名现挂
+    /// 的实体不是 `canonical_id` 时零删除，「解析归属」与「删除」之间的
+    /// 并发改挂不会拆掉别人的别名。拆误合并只动旁表，entities 本体与
     /// entity_relations 不动（删边不动节点）。返回是否删除了行
-    ///（false = 别名不存在，REST 层映射 404；bool 而非错误形态，避免
-    /// 双后端错误语义分歧）。归一口径与写入同源
+    ///（false = 别名不存在或不链到该实体，REST 层映射 404；bool 而非
+    /// 错误形态，避免双后端错误语义分歧）。归一口径与写入同源
     ///（[`normalize_entity_name`]）；他 scope 别名不可删。空白入参
     /// Invalid（[`ensure_alias_name`] / [`ensure_scope_input`]）。
     /// 拆出后该 alias 文本再现时由 dream 下一轮判同重新评估（正常管线
     /// 输入，非残留）。
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool>;
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool>;
 
     /// 别名全列清单（M100 管理面 provenance 读）：`canonical_id = None`
     /// → scope 全量；`Some(id)` → 单实体别名。按 `(alias, canonical_id)`

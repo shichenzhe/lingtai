@@ -1635,9 +1635,19 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        lingtai_store::backend::StoreBackend::unlink_entity_alias(self.inner.as_ref(), alias, scope)
-            .await
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::unlink_entity_alias(
+            self.inner.as_ref(),
+            alias,
+            scope,
+            canonical_id,
+        )
+        .await
     }
     async fn list_alias_rows(
         &self,

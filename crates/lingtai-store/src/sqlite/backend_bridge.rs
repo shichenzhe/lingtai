@@ -1343,11 +1343,17 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_entity_aliases(&scope, names.as_deref())).await
     }
 
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
         let store = self.clone();
         let alias = alias.to_string();
         let scope = scope.to_string();
-        on_blocking_pool(move || store.unlink_entity_alias(&alias, &scope)).await
+        let canonical_id = canonical_id.to_string();
+        on_blocking_pool(move || store.unlink_entity_alias(&alias, &scope, &canonical_id)).await
     }
 
     async fn list_alias_rows(
