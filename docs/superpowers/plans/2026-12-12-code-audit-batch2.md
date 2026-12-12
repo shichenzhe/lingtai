@@ -12,7 +12,7 @@
 
 ## 全局约束
 
-- 工作目录：工作树 `/private/tmp/lt-fix1-wt`（分支 `fix-audit-batch2`，基线 `14f196c`）。**不要动主检出 `/Users/hjx/workspace/lingtai`**，也不要动别的会话的未跟踪文件（`docs/specs/2026-12-12-handoff-agent-consumption.md`、`docs/superpowers/plans/2026-12-12-handoff-agent-consumption.md`）。
+- 工作目录：工作树 `/private/tmp/lt-fix1-wt`（分支 `fix-audit-batch2`，基线 `14f196c`）。**不要动主检出 `/Users/hjx/workspace/lingtai`**，也不要动主检出里别的会话留下的未跟踪文件（`git status` 里 `??` 的那些都不是本批的）。
 - 每条命令前缀（本机 shell 的 PATH 很短，且缓存目录只能配本工作树路径——换目录会复用到嵌错 `CARGO_MANIFEST_DIR` 的旧二进制）：
 
   ```bash
@@ -40,7 +40,7 @@
 **Interfaces:**
 - Produces: 账本 §七（后续每个任务提交的 `Refs:` 指向它；收口时追加 §八）。
 
-- [ ] **Step 1: 在账本文末追加 §七**
+- [x] **Step 1: 在账本文末追加 §七**
 
 ```markdown
 
@@ -68,7 +68,7 @@
 
 ```
 
-- [ ] **Step 2: 提交**
+- [x] **Step 2: 提交**
 
 ```bash
 cd /private/tmp/lt-fix1-wt
@@ -95,7 +95,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 - Consumes: 既有 `effective_auth_identities(&ServeConfig, &Arc<Lingtai>) -> anyhow::Result<Option<AuthIdentities>>`。
 - Produces: 签名不变；新增一条启动失败形态——`[auth.ldap]` 在场且 `server.auth_token` 缺席 → `Err`，文案含 `[auth.ldap] 需要鉴权开启` 与 `[server] auth_token`。
 
-- [ ] **Step 1: 改测试，先让它红**
+- [x] **Step 1: 改测试，先让它红**
 
 把 `effective_auth_identities_validates_ldap_section_at_startup` 的 rustdoc 与后半段换成下面这样（从 `    // 合法 → 放行（无 auth_token → 鉴权关，现状兼容）` 到函数末尾整段替换）：
 
@@ -144,12 +144,12 @@ async fn effective_auth_identities_validates_ldap_section_at_startup() {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-server --lib effective_auth_identities_validates_ldap_section_at_startup`
 Expected: FAIL——`called Result::unwrap_err() on an Ok value`（现状单配 LDAP 返回 `Ok(None)`）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 在 `run.rs` 的 `effective_auth_identities` 里，OAuth 报错块的 `}` 之后、`return Ok(None);` 之前插入：
 
@@ -191,7 +191,7 @@ Expected: FAIL——`called Result::unwrap_err() on an Ok value`（现状单配 
     // effective_auth_token 拒，到达此处 Some 即有效。
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --lib effective_auth_identities_validates_ldap_section_at_startup`
 Expected: PASS（1 passed）。
@@ -200,7 +200,7 @@ Expected: PASS（1 passed）。
 Run: `cargo test -p lingtai-server --lib`
 Expected: 全绿。
 
-- [ ] **Step 5: 文档与配置样例随动**
+- [x] **Step 5: 文档与配置样例随动**
 
 `docs/configuration.md`，把：
 
@@ -284,7 +284,7 @@ so an `[auth.ldap]` block alone does not count (§3.6);
 Run: `/usr/bin/grep -rn "auth.ldap" docs/*.md README.md config.example.toml config.server.example.toml | /usr/bin/grep -i "off\|关闭\|silently\|静默\|alone\|单配"`
 Expected: 剩余命中都是「段缺席 = 关闭」一类，没有「段在场而静默跑无鉴权」的说法。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-server/src/run.rs crates/lingtai-server/src/config/tests.rs docs/configuration.md docs/configuration.zh-CN.md docs/deployment.md docs/deployment.zh-CN.md config.example.toml
@@ -308,7 +308,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Produces: `pub(crate) fn rate_limit_log_plan(per_min: u64, anon_per_min: u64, auth_on: bool) -> (bool, bool, bool)`——三个布尔依次是「打 per-token enabled」「打 anon enabled」「打鉴权关闭 warn」。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `config/tests.rs` 顶部导入块改成：
 
@@ -339,12 +339,12 @@ fn rate_limit_log_plan_truth_table() {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-server --lib rate_limit_log_plan_truth_table`
 Expected: 编译失败——`unresolved import rate_limit_log_plan`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `run.rs` 在 `effective_auth_identities` 函数之后新增纯函数：
 
@@ -415,12 +415,12 @@ pub(crate) fn rate_limit_log_plan(
     }
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --lib rate_limit_log_plan_truth_table`
 Expected: PASS。
 
-- [ ] **Step 5: 行为证据——真进程看日志**
+- [x] **Step 5: 行为证据——真进程看日志**
 
 这是接线类改动，单测只证分流表；挂载面要拿真 serve 的启动日志核一次：
 
@@ -440,7 +440,7 @@ Expected:
 
 把两段输出摘录进账本 §八（Task 14）。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-server/src/run.rs crates/lingtai-server/src/config/tests.rs
@@ -464,7 +464,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Produces: `MemServer` 私有关联函数 `fn require_supply(on: bool, method: &'static str) -> Result<(), ErrorData>`——`on` 为 false 时返回 `ErrorData::new(ErrorCode::METHOD_NOT_FOUND, method, None)`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `skills_supply_false_hides_capabilities` 测试之后追加：
 
@@ -582,12 +582,12 @@ async fn skills_supply_false_answers_method_not_found_on_all_four_methods() {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-server --test mcp_stateless skills_supply_false_answers_method_not_found_on_all_four_methods`
 Expected: FAIL——前两个（`skills/*`）已 404，卡在 `resources/list`：`left: 200, right: 404`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `lingtai-mcp/src/lib.rs` 的 `rmcp::model::{…}` 导入块里加上 `ErrorCode`：
 
@@ -629,7 +629,7 @@ use rmcp::model::{
     // ——rmcp 的 capability 门只拦 skills/*。
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --test mcp_stateless skills_supply`
 Expected: PASS（`skills_supply_false_answers_method_not_found_on_all_four_methods`、`skills_supply_false_hides_capabilities`、`skills_supply_clamps_to_100_newest`、`skills_supply_skips_oversized_skill_md`、`skills_supply_empty_face` 全过）。
@@ -640,7 +640,7 @@ Expected: PASS（`skills_supply_false_answers_method_not_found_on_all_four_metho
 Run: `cargo test -p lingtai-mcp && cargo test -p lingtai-server --test mcp_stateless --test mcp_identity`
 Expected: 全绿。
 
-- [ ] **Step 5: 文档随动**
+- [x] **Step 5: 文档随动**
 
 `docs/api.md` 第 554 行里把：
 
@@ -666,7 +666,7 @@ Expected: 全绿。
 `false` 撤下 capability 广告——skills / resources / list_changed / subscribe——此后四方法（`skills/list` / `skills/get` / `resources/list` / `resources/read`）一律答 `method_not_found`（-32601；2026-07-28 代际映射 HTTP 404），不论调用方是否见过广告、是否直接请求。
 ```
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-mcp/src/lib.rs crates/lingtai-server/tests/mcp_stateless.rs docs/api.md docs/api.zh-CN.md
@@ -691,7 +691,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Consumes: 既有 `StoreBackend::resolve_entity_alias(&alias, &scope) -> anyhow::Result<Option<String>>`（入参自动归一，与 `unlink_entity_alias` 同口径）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 在 `entities_admin_alias_add_delete_and_events` 里，「拆链 404 双向」那段之后、「往返重链」注释之前插入：
 
@@ -725,12 +725,12 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-server --test entities_admin entities_admin_alias_add_delete_and_events`
 Expected: FAIL——`越归属拆链不得动别名`（现状 204 且别名被删，`left: None`）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `entity_alias_delete` 里，在「实体不在 scope → 404」那个 `if !found { … }` 块之后、`let removed = …` 之前插入：
 
@@ -765,12 +765,12 @@ Expected: FAIL——`越归属拆链不得动别名`（现状 204 且别名被�
 /// DELETE 同款先例）。
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --test entities_admin`
 Expected: PASS（全文件）。
 
-- [ ] **Step 5: 文档随动**
+- [x] **Step 5: 文档随动**
 
 `docs/api.md` 第 313 行里把：
 
@@ -796,7 +796,7 @@ unlink, `204`; ownership is checked first — the alias must be linked to the pa
 拆链，`204`；先校验归属——别名须在 scope 内链到路径 `{id}`，挂在别的 canonical id 上的别名原样保留；实体不在 scope / 别名不在 scope / 别名归属别的实体三种情形同答 404，零删除、零事件；
 ```
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-server/src/api/entities.rs crates/lingtai-server/tests/entities_admin.rs docs/api.md docs/api.zh-CN.md
@@ -823,7 +823,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 - Consumes: `Lingtai::get(&id) -> Result<Option<Memory>>`（门面按 id 直取，测试基准用）。
 - Produces: 个人导出 jsonl 的 `kind=memory` 行新增三键（additive）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `export_jsonl_kinds_fields_and_headers` 里 `Some("memory") => {` 分支，在 `assert!(v["last_accessed_at"].is_null());` 之后加：
 
@@ -901,12 +901,12 @@ async fn export_jsonl_memory_rows_carry_time_fields() {
 ```
 
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-server --test user_export_purge export_jsonl`
 Expected: FAIL——`memory 行应含 expires_at 键（普通行为 null）`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `memory_jsonl` 在 `"sources": m.sources,` 之后加三行，并改 rustdoc：
 
@@ -935,12 +935,12 @@ fn memory_jsonl(m: &Memory) -> serde_json::Value {
 }
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-server --test user_export_purge`
 Expected: PASS（全文件）。
 
-- [ ] **Step 5: 文档随动**
+- [x] **Step 5: 文档随动**
 
 `docs/api.md` 第 411 行里把：
 
@@ -966,7 +966,7 @@ Expected: PASS（全文件）。
 `{"kind":"memory", …}`（16 键——`kind` + `Memory` 全字段，含 `expires_at` / `trigger_at` / `fired_at`）
 ```
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-server/src/api/users.rs crates/lingtai-server/tests/user_export_purge.rs docs/api.md docs/api.zh-CN.md
@@ -992,7 +992,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Produces: i18n 键 `exp.t0.hint`（export.js 唯一消费点）；文件头 transcripts 行在附带底账时后缀 `（全部 owner，不受 scope 过滤）`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `export_with_transcripts_truncation` 末尾追加：
 
@@ -1017,12 +1017,12 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
     );
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-server --test export export_with_transcripts_truncation`
 Expected: FAIL——`附带底账时文档头明示跨 owner`。
 
-- [ ] **Step 3: 实现文件头标注**
+- [x] **Step 3: 实现文件头标注**
 
 `api/export.rs` 里把：
 
@@ -1045,7 +1045,7 @@ Expected: FAIL——`附带底账时文档头明示跨 owner`。
 Run: `cargo test -p lingtai-server --test export`
 Expected: PASS（全文件）。
 
-- [ ] **Step 4: 实现页面提示与 i18n 键**
+- [x] **Step 4: 实现页面提示与 i18n 键**
 
 `static/js/export.js` 里把：
 
@@ -1076,12 +1076,12 @@ Expected: PASS（全文件）。
     "exp.t0.hint": "Raw transcripts ignore the scope filter above — ticking this appends every owner's transcripts (other people's included). Export files can be passed around; share with care.",
 ```
 
-- [ ] **Step 5: 跑前端源码守卫**
+- [x] **Step 5: 跑前端源码守卫**
 
 Run: `cargo test -p lingtai-server --test static_ui`
 Expected: PASS（键集对等、唯一、双向引用三道守卫都过）。
 
-- [ ] **Step 6: 浏览器级验证（改了 `static/` 必跑）**
+- [x] **Step 6: 浏览器级验证（改了 `static/` 必跑）**
 
 ```bash
 cd /private/tmp/lt-fix1-wt
@@ -1091,7 +1091,7 @@ scripts/ui-verify.sh --build > /tmp/docaudit4/ui-verify-batch2.log 2>&1; echo "u
 
 放后台跑（构建可能被系统的二进制校验卡几分钟）。Expected: 日志尾行 `ui-verify EXIT=0`，导出页用例全过。退出码 3 = 工具链缺失（跳过），要如实记进账本。
 
-- [ ] **Step 7: 文档随动**
+- [x] **Step 7: 文档随动**
 
 `docs/api.md` 第 346 行（`/api/export` 行）里把：
 
@@ -1117,7 +1117,7 @@ so a scope-scoped export still carries every owner's raw transcripts (the export
 故带 scope 的导出仍带每个 owner 的原始会话原文；导出页在勾选框旁明示这一点，附带底账时文件头同步标注）、
 ```
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-server/src/api/export.rs crates/lingtai-server/static/js/export.js crates/lingtai-server/static/js/i18n.js crates/lingtai-server/tests/export.rs docs/api.md docs/api.zh-CN.md
@@ -1144,7 +1144,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 - Consumes: `StoreBackend::create_user(username, token_hash, is_admin, display_name: Option<&str>) -> Result<String>`、`update_user_profile(&str, Option<&str>, Option<&str>) -> Result<bool>`、`get_user(&str) -> Result<Option<UserRecord>>`（`UserRecord` 有 `display_name` / `email` 两个 `Option<String>` 字段）。
 - Produces: `update_user_profile` 语义变化——`Some("")` 落 NULL（两后端同口径）；签名不变。
 
-- [ ] **Step 1: 写失败测试（双后端）**
+- [x] **Step 1: 写失败测试（双后端）**
 
 `dual_tests/users_auth.rs` 末尾追加：
 
@@ -1191,7 +1191,7 @@ async fn update_user_profile_clear_stores_null_equivalently() {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 ```bash
 export LINGTAI_TEST_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_tantivy'
@@ -1202,7 +1202,7 @@ cargo test -p lingtai-store --lib dual_tests::users_auth::update_user_profile_cl
 
 Expected: FAIL——两后端都在 `[name] 清空落 NULL，不存空串`（`left: Some("")`）。PG 臂若因 DSN 没设而跳过，日志里是 `skip-warn`，要补上环境再跑。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `sqlite/users_auth.rs` 的 `update_user_profile` 改成：
 
@@ -1267,7 +1267,7 @@ Expected: FAIL——两后端都在 `[name] 清空落 NULL，不存空串`（`le
     /// get_user 收口）。档案是人读元数据：认证/授权/审计语义均不参与。
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: 同 Step 2 的命令。
 Expected: PASS（sqlite 与 PG 两臂都走完——`--nocapture` 输出里没有 `skip-warn`）。
@@ -1276,7 +1276,7 @@ Expected: PASS（sqlite 与 PG 两臂都走完——`--nocapture` 输出里没�
 Run: `cargo test -p lingtai-store --lib users`
 Expected: 全绿。
 
-- [ ] **Step 5: 文档随动**
+- [x] **Step 5: 文档随动**
 
 `docs/api.md` 第 405 行里把：
 
@@ -1302,7 +1302,7 @@ Expected: 全绿。
 （空串清列——落 NULL，读回 `null`）
 ```
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-store/src/sqlite/users_auth.rs crates/lingtai-store/src/pg/users_auth.rs crates/lingtai-store/src/backend/trait_def.rs crates/lingtai-store/src/dual_tests/users_auth.rs docs/api.md docs/api.zh-CN.md
@@ -1329,7 +1329,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 - Consumes: `SqliteStore::append_event(&NewEvent) -> Result<String>`、`list_events_since(&str, u32) -> Result<Vec<Event>>`；`tmp_store()` 夹具；裸 SQL 经 `s.inner.conn.lock()`。
 - Produces: `list_events_since` 在 SQLite 上遇坏 payload 由「折成 Null」改为 `Err`（PG 侧现状已是 `Err`，签名不变）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```rust
 /// 游标读事件的 payload 解码失败上抛（fail-closed，与 PG 侧同口径）：
@@ -1369,12 +1369,12 @@ fn list_events_since_propagates_malformed_payload() {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-store --lib webhooks_scans::list_events_since_propagates_malformed_payload`
 Expected: FAIL——`called Result::unwrap_err() on an Ok value`（现状坏行折成 `payload: null` 返回）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `sqlite/events.rs` 的 `list_events_since` 里把：
 
@@ -1414,12 +1414,12 @@ Expected: FAIL——`called Result::unwrap_err() on an Ok value`（现状坏行�
 
 如果编译报 `with_context` 找不到，在函数体开头加一行 `use anyhow::Context as _;`。
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-store --lib events`
 Expected: PASS（新测试 + 既有 events / webhooks 用例）。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-store/src/sqlite/events.rs crates/lingtai-store/src/backend/trait_def.rs crates/lingtai-store/src/sqlite/tests/webhooks_scans.rs
@@ -1445,7 +1445,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Produces: `TranscriptIndexer::indexable` 的键域判定收窄为「`-p` + 恰三位 ASCII 数字 + 结尾或 `-`」；PG 谓词同步为 `session_id !~ '-p[0-9]{3}(-|$)'`。签名不变。
 
-- [ ] **Step 1: 写失败测试（Rust 侧）**
+- [x] **Step 1: 写失败测试（Rust 侧）**
 
 `index.rs` 的 `transcript_indexer_rebuild_guards_and_delete_removes_target` 之后追加：
 
@@ -1489,12 +1489,12 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
     }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-search --lib transcript_index_guard_matches_pdf_block_key_only`
 Expected: FAIL——`my-plugin-w001 是普通会话键，照常进索引`。
 
-- [ ] **Step 3: 实现守卫**
+- [x] **Step 3: 实现守卫**
 
 `index.rs` 的 `indexable` 及其 rustdoc 换成：
 
@@ -1556,7 +1556,7 @@ fn is_pdf_block_key(session_id: &str) -> bool {
 Run: `cargo test -p lingtai-search --lib transcript_index`
 Expected: PASS（新测试 + 既有守卫测试）。
 
-- [ ] **Step 4: 写失败测试（PG 侧）**
+- [x] **Step 4: 写失败测试（PG 侧）**
 
 `dual_tests/retrieval.rs` 的 `transcript_bm25_native_equivalent_across_backends` 里，`assert!(!ids.contains(&other.id.as_str()), "owner 过滤排除他人段");` 之后插入：
 
@@ -1580,7 +1580,7 @@ Expected: PASS（新测试 + 既有守卫测试）。
         );
 ```
 
-- [ ] **Step 5: 跑测试确认失败**
+- [x] **Step 5: 跑测试确认失败**
 
 ```bash
 export LINGTAI_TEST_PG_DSN='postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_tantivy'
@@ -1591,7 +1591,7 @@ cargo test -p lingtai-store --lib transcript_bm25_native_equivalent_across_backe
 
 Expected: FAIL——`left: []`（现状 `NOT LIKE '%-p%'` 把这条也排除了）。输出里不能有 `skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置`。
 
-- [ ] **Step 6: 实现 PG 谓词**
+- [x] **Step 6: 实现 PG 谓词**
 
 `pg/retrieval.rs` 的 SQL 里把：
 
@@ -1642,7 +1642,7 @@ Expected: FAIL——`left: []`（现状 `NOT LIKE '%-p%'` 把这条也排除了�
     /// 段可索引守卫：untrusted / docs 键域（PDF 分块键 `…-pNNN`）
 ```
 
-- [ ] **Step 7: 跑测试确认通过**
+- [x] **Step 7: 跑测试确认通过**
 
 Run: 同 Step 5 的命令。
 Expected: PASS。
@@ -1650,7 +1650,7 @@ Expected: PASS。
 Run: `cargo test -p lingtai-search`
 Expected: 全绿。
 
-- [ ] **Step 8: 提交**
+- [x] **Step 8: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-search/src/index.rs crates/lingtai-store/src/pg/retrieval.rs crates/lingtai-store/src/backend/trait_def.rs crates/lingtai-memory/src/hooks.rs crates/lingtai-store/src/dual_tests/retrieval.rs
@@ -1676,7 +1676,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Produces: `NewMemory::validate` 新增一条失败形态——scope 含 `,` → `CoreError::Invalid("scope must not contain ',' (the scope= filter splits on commas), got {:?}")`。既有「前缀不对」的文案不变。
 
-- [ ] **Step 1: 写失败测试（类型层 + REST 层）**
+- [x] **Step 1: 写失败测试（类型层 + REST 层）**
 
 `model.rs` 的 `new_memory_accepts_project_scope` 之后追加：
 
@@ -1740,12 +1740,12 @@ async fn memory_scope_with_comma_rejected() {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-types new_memory_rejects_scope_with_comma && cargo test -p lingtai-server --test serve memory_scope_with_comma_rejected`
 Expected: 两条都 FAIL——`called Result::unwrap_err() on an Ok value` 与 `left: 201, right: 400`。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `NewMemory::validate` 里，前缀校验的 `if !Self::is_valid_scope(&self.scope) { … }` 块之后插入：
 
@@ -1760,12 +1760,12 @@ Expected: 两条都 FAIL——`called Result::unwrap_err() on an Ok value` 与 `
         }
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-types && cargo test -p lingtai-server --test serve`
 Expected: 全绿。
 
-- [ ] **Step 5: 文档随动**
+- [x] **Step 5: 文档随动**
 
 `docs/api.md` 第 67 行里把：
 
@@ -1791,7 +1791,7 @@ Validation 400s: a blank `body`, a scope outside the `personal:` / `team:` / `pr
 校验 400：`body` 空白、scope 不在 `personal:` / `team:` / `project:` 三前缀内、scope 含逗号（`scope=` 过滤按逗号切分，带逗号的行无法被单值过滤命中；受管团队 / 项目码本身也不含逗号）、`semantic` / `procedural` 正文不足 10 字符、未知 `type`：
 ```
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-types/src/model.rs crates/lingtai-server/tests/serve.rs docs/api.md docs/api.zh-CN.md
@@ -1815,7 +1815,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Consumes: `crate::config::settings::mask_secret(&str) -> String`（既有，`config show` 与 login 确认行同源）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `config.rs` 末尾追加：
 
@@ -1838,12 +1838,12 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 跑测试确认失败**
+- [x] **Step 2: 跑测试确认失败**
 
 Run: `cargo test -p lingtai-cli --bin lingtai echo_value_masks_auth_token_only`
 Expected: 编译失败——`use super::echo_value` 找不到。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `config.rs` 顶部导入改成：
 
@@ -1883,12 +1883,12 @@ fn echo_value(key: &str, value: &str) -> String {
 }
 ```
 
-- [ ] **Step 4: 跑测试确认通过**
+- [x] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p lingtai-cli --bin lingtai echo_value_masks_auth_token_only && cargo test -p lingtai-cli --test cli_lang_e2e`
 Expected: PASS（既有 e2e 断言的是 `server_url` 的非敏感回显行，不受影响）。
 
-- [ ] **Step 5: 真命令核一眼**
+- [x] **Step 5: 真命令核一眼**
 
 ```bash
 C=$(mktemp /tmp/lt-cfg-XXXXXX.toml)
@@ -1898,7 +1898,7 @@ C=$(mktemp /tmp/lt-cfg-XXXXXX.toml)
 
 Expected: 第一行输出 `已设置 client.auth_token = ****1234`；第二行 `1`（文件里仍是明文全值——脱敏只在回显，不影响落盘）。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-cli/src/cli/commands/config.rs
@@ -1921,7 +1921,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Interfaces:**
 - Consumes: 无。只改注释与 help 字符串，不改任何代码路径。
 
-- [ ] **Step 1: CLI help 五处**
+- [x] **Step 1: CLI help 五处**
 
 `args.rs` 逐处替换（左旧右新）：
 
@@ -1986,12 +1986,12 @@ eval `--pg-dsn` 的说明：
     /// 评测期间该 PG 实例宜独占。
 ```
 
-- [ ] **Step 2: 核对 help 输出**
+- [x] **Step 2: 核对 help 输出**
 
 Run: `cargo build -p lingtai-cli && "$CARGO_TARGET_DIR/debug/lingtai" local --help && "$CARGO_TARGET_DIR/debug/lingtai" config set --help && "$CARGO_TARGET_DIR/debug/lingtai" skills --help && "$CARGO_TARGET_DIR/debug/lingtai" memory --help`
 Expected: 四条 help 的新文案都出现；`lingtai memory view --help` 仍是「缺省 personal:default」。
 
-- [ ] **Step 3: 「advisory lock 实例级」七处**
+- [x] **Step 3: 「advisory lock 实例级」七处**
 
 逐处替换（左旧右新）。
 
@@ -2074,7 +2074,7 @@ Expected: 四条 help 的新文案都出现；`lingtai memory view --help` 仍�
 Run: `/usr/bin/grep -rn "实例级" crates --include='*.rs'`
 Expected: 没有把 advisory lock 说成实例级的命中（别的语义的「实例级」如有，逐条看过再定）。
 
-- [ ] **Step 4: engine.rs 两处状态可见集注释**
+- [x] **Step 4: engine.rs 两处状态可见集注释**
 
 向量路注释：
 
@@ -2104,12 +2104,12 @@ Expected: 没有把 advisory lock 说成实例级的命中（别的语义的「�
     /// 宽，候选是元数据面，最终可见集由下游过滤收口）。type/scope 列表原样
 ```
 
-- [ ] **Step 5: 编译与 lint**
+- [x] **Step 5: 编译与 lint**
 
 Run: `cargo build --workspace --all-targets && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check`
 Expected: 全过（只改注释与字符串，不该有任何告警）。
 
-- [ ] **Step 6: 提交**
+- [x] **Step 6: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-cli/src/cli/args.rs crates/lingtai-store/src/pg/mod.rs crates/lingtai-store/src/dual_tests/pg_connect.rs crates/lingtai-store/src/test_support.rs crates/lingtai-memory/tests/pg_facade.rs crates/lingtai-cli/tests/bin_e2e.rs crates/lingtai-search/src/engine.rs
@@ -2135,7 +2135,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 - Consumes: 既有 `engine_stages.rs`（`use super::*; impl SearchEngine { pub(super) fn stage_assemble_and_touch … }`）。
 - Produces: `stage_rewrite` / `stage_time_bounds` / `stage_channel_dispatch` / `stage_dual_recall` / `stage_fuse` / `stage_rerank` 六个方法改为 `pub(super)`，落在 `engine_stages.rs`；调用点不变（都在 `impl SearchEngine` 内，`Self::…` 解析不受子模块影响）。
 
-- [ ] **Step 1: 定边界**
+- [x] **Step 1: 定边界**
 
 ```bash
 cd /private/tmp/lt-fix1-wt
@@ -2144,7 +2144,7 @@ cd /private/tmp/lt-fix1-wt
 
 记下：`START` = `/// 阶段 1（改写）` 那行；`pure_bm25_weighted` 的 rustdoc 首行 = 往上数到第一个非 `    ///` 行的下一行，记作 `DOC_NEXT`；`END` = `DOC_NEXT - 2`（中间隔一个空行）。六段应连续覆盖 START..END。
 
-- [ ] **Step 2: 平移**
+- [x] **Step 2: 平移**
 
 用一段 Python 做机械搬运（500 行不手抄）：
 
@@ -2187,7 +2187,7 @@ print("moved", len(block), "lines")
 PYMOVE
 ```
 
-- [ ] **Step 3: 平移等价核验（逐字节）**
+- [x] **Step 3: 平移等价核验（逐字节）**
 
 ```bash
 cd /private/tmp/lt-fix1-wt
@@ -2215,7 +2215,7 @@ PYCHECK
 
 Expected: `MOVE-EQUIV ok: 485 lines`（实测值；`cargo fmt` 会把 `stage_time_bounds` 的签名折成四行，是平移后唯一的格式差异）。
 
-- [ ] **Step 4: 格式化、编译、测试**
+- [x] **Step 4: 格式化、编译、测试**
 
 Run: `cargo fmt --all && cargo build -p lingtai-search --all-targets && cargo test -p lingtai-search && cargo clippy -p lingtai-search --all-targets -- -D warnings`
 Expected: 全过。
@@ -2223,7 +2223,7 @@ Expected: 全过。
 Run: `wc -l crates/lingtai-search/src/engine.rs crates/lingtai-search/src/engine/engine_stages.rs`
 Expected: `engine.rs` 约 1800 行（其中测试约 185 行，生产代码约 1615 行）；`engine_stages.rs` 约 575 行。都在 2000 行上限内。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 /usr/bin/git add crates/lingtai-search/src/engine.rs crates/lingtai-search/src/engine/engine_stages.rs
@@ -2242,7 +2242,7 @@ Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 **Files:**
 - Modify: `docs/specs/2026-12-12-code-audit-fixes.md`（追加 §八）
 
-- [ ] **Step 1: 全量门**
+- [x] **Step 1: 全量门**
 
 先确认容器活着：`/opt/homebrew/bin/docker --context colima-dev ps --format '{{.Names}} {{.Status}}'`（要有 `lingtai-pg17-all`；LDAP 容器 `lingtai-openldap-test` 按 CLAUDE.md「跑前起、跑完 down」）。
 
@@ -2256,11 +2256,11 @@ LINGTAI_TEST_ALL_LOG=/tmp/docaudit4/test-all-batch2.log scripts/test-all.sh > /t
 
 跑的过程中不要在同一 PG 实例上并行跑别的全量或评测。
 
-- [ ] **Step 2: 浏览器级验证结果**
+- [x] **Step 2: 浏览器级验证结果**
 
 Task 6 Step 6 的日志：`/usr/bin/grep -n "EXIT=\|passed\|failed\|FAIL" /tmp/docaudit4/ui-verify-batch2.log | tail -20`。Expected: `ui-verify EXIT=0`，失败项 0。
 
-- [ ] **Step 3: 账本追加 §八**
+- [x] **Step 3: 账本追加 §八**
 
 把下面这段的占位读数换成实测值后追加到账本文末：
 
@@ -2291,11 +2291,11 @@ Task 6 Step 6 的日志：`/usr/bin/grep -n "EXIT=\|passed\|failed\|FAIL" /tmp/d
 - 会话结束 hook 整文件上送的根治（§五）仍待设计。
 ```
 
-- [ ] **Step 4: 独立审查**
+- [x] **Step 4: 独立审查**
 
 派一个不带走本会话结论的审查者（`superpowers:requesting-code-review` 的做法）：给它分支 diff 的范围（`14f196c..HEAD`）、账本路径与本计划路径，让它逐条核「测试是否真能拦住回归、文档是否与行为一致、有没有计划外的改动」，回报问题清单。按清单逐条处置，真问题修掉并补测试，误报在 §八记一笔。
 
-- [ ] **Step 5: 收口提交**
+- [x] **Step 5: 收口提交**
 
 ```bash
 /usr/bin/git add docs/specs/2026-12-12-code-audit-fixes.md
@@ -2304,6 +2304,6 @@ Task 6 Step 6 的日志：`/usr/bin/grep -n "EXIT=\|passed\|failed\|FAIL" /tmp/d
 Refs: docs/specs/2026-12-12-code-audit-fixes.md"
 ```
 
-- [ ] **Step 6: 向用户报告并停下**
+- [x] **Step 6: 向用户报告并停下**
 
 报告：十三条落地情况、全量门与浏览器级验证读数、独立审查结论、遗留给后续批次的事项；分支 `fix-audit-batch2` 就绪**未合并、未推送**，等用户发话再合并。合并后的 `docs: …收口记档`（里程碑索引两语补行，落点 = 合并提交）留到那时做。
