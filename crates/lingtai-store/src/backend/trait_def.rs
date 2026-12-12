@@ -700,7 +700,7 @@ pub trait StoreBackend: Send + Sync {
     /// tantivy 逃生舱——两实现显式 `None` 覆盖；PG pg_search 模式为段表
     /// 全文检索）。批 11 起 trait 方法零缺省实现（spec §5.2——编译期
     /// 强制逐实现覆盖，不留「忘覆盖而静默回落」窗口）。
-    /// 守卫（`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）
+    /// 守卫（`untrusted = FALSE AND session_id !~ '-p[0-9]{3}(-|$)'`）
     /// 与 [`crate::index::TranscriptIndexer::indexable`] 同一语义；空查询
     /// token / 零窗 → `Some(空)`（0 命中，与 memories 通道同口径）。
     async fn transcript_bm25_native(

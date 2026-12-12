@@ -206,6 +206,27 @@ async fn transcript_bm25_native_equivalent_across_backends() {
         assert!(!ids.contains(&docs.id.as_str()), "docs 键域排除");
         assert!(!ids.contains(&untrusted_rec.id.as_str()), "untrusted 排除");
         assert!(!ids.contains(&other.id.as_str()), "owner 过滤排除他人段");
+        // 守卫精确化：键名里「横线后接 p」但不是三位数字块序的普通
+        // 会话键，不得被 `%-p%` 粗匹配误排除
+        let dashed = pgs
+            .upsert_transcript_tristate_timed(
+                &nt_owner(
+                    "o1",
+                    "guide-my-plugin-w001",
+                    "dashkw 会话键名含横线 p 的普通段",
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .record;
+        let r = pgs.transcript_bm25_native("dashkw", "o1", 5).await;
+        let hits = r.unwrap().unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![dashed.id.as_str()],
+            "-p + 非三位数字的键名不在 docs 键域，照常可检"
+        );
         // 多词 OR：预分词数组任一词命中（蓝绿 / 发布 各自可检）
         let r = pgs.transcript_bm25_native("蓝绿 发布", "o1", 5).await;
         let hits = r.unwrap().unwrap();
