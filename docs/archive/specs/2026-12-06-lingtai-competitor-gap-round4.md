@@ -90,7 +90,7 @@
 | b22（M103）✅ 已落地 | 部署交付物与生态 | R4-E1..E4 | 零 lingtai 代码风险（唯一代码面 = E4 import 两格式薄增）；docker 冒烟经 release dry-run 验 |
 | b23 | **裁定关闭（2026-12-06）** | A5 余步 = 0（裁定 2 已随 b20/M101 四步全落地）；E3 前端 JS ES5 化裁定**不做**（2026 年 IE11 已 EOL 多年，老浏览器现实需求弱；日后真有需求再立项——三路线与目标矩阵问题记档于 round3 §八 E3 原文）；届时新差距 = 无 | 用户裁定「先盘点再定」→ 盘点后关闭 |
 
-**推进规约**（沿仓库现行门槛）：每批独立分支 → spec（`docs/specs/2026-12-XX-lingtai-mNN-<主题>-design.md`）→ SDD 账本（`.superpowers/sdd/2026-12-XX-lingtai-mNN-<主题>/progress.md`）→ 实现（快审→修复回合→整分支终审）→ test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿 → 合并 main → docs/ 板块滚动（含 milestones.md 记档一行）→ 本 backlog 对应行回标勾销。
+**推进规约**（沿仓库现行门槛）：每批独立分支 → spec（`docs/archive/specs/2026-12-XX-lingtai-mNN-<主题>-design.md`）→ SDD 账本（`.superpowers/sdd/2026-12-XX-lingtai-mNN-<主题>/progress.md`）→ 实现（快审→修复回合→整分支终审）→ test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿 → 合并 main → docs/ 板块滚动（含 milestones.md 记档一行）→ 本 backlog 对应行回标勾销。
 
 **M 编号**：从 M98 起，开线前先查本文件与 milestones.md 防撞号（沿 M58→M59 改号先例：先合并者保号）。
 

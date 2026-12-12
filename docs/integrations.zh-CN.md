@@ -15,7 +15,7 @@
 | Web UI | `http://<host>:8420/` | `/app` 静态工作台（检索/审核/管理面） |
 | 会话底账自动同步 | Claude Code session-end hook / serve `[ingest]` 调度器 / `lingtai session ingest` | 会话原文按事件或周期自动入库（§4） |
 | 离线共享缓存 | `lingtai pull` | 共享记忆 OKF 树快照落 `shared_cache_dir`，断网兜底检索 |
-| 会话/文档采集 | `lingtai session ingest <agent>`（+ serve 调度） | 11 家 Agent 会话源 + 本地 `.md`/`.pdf` 文档导入 |
+| 会话/文档采集 | `lingtai session ingest <agent>`（+ serve 调度） | 10 家 Agent 会话适配器 + `docs` 通道（本地 `.md`/`.pdf` 文档）导入；注册名共 13，其中 2 个 stub（§6.1） |
 | 他牌记忆/rules 导入 | `lingtai memory import` | `.cursor/rules`、`.windsurf/rules`、`.clinerules`、`CLAUDE.md` 式 markdown 入库 |
 | 反向分发 | `lingtai generate` | 库内 active 记忆编译为 `AGENTS.md` / `CLAUDE.md` / `.cursor/rules` / skills / 微调数据 |
 
@@ -66,8 +66,8 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 ### 3.1 hooks 三脚本
 
-- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 失败 / 空索引均静默退出 0，绝不阻塞会话。CLI 的 REST 请求自带时限：hooks 调用的快读命令（`memory view` / `memory profile` / `skills` / `due` / `handoff inbox`——纯库读，无 LLM）10s 超时，serve 挂死在时限内失败返回，不会把 hook 吊住；只有 `memory search`（embed + 可选 rerank）走 60s 档。索引之后是**画像正文段**（确定性预取——画像恒相关，非投机）：`lingtai memory profile` 把 `type=user` 的 active 记忆紧凑渲染（标题(日期):正文，300 字符截断指引，上限 5 条），标题为【LingTai 用户画像】——索引视图只列目录行，否则 agent 每条事实都要 `memory_get`；画像为空或 CLI 失败均静默，零噪音契约不变。其后（与非空时的 skill 目录段）追加**到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。最后（2026-12-12）在用户有活跃交接单时追加**交接单段**（`lingtai handoff inbox`，至多 5 张，其余以指路行带过——零噪音契约同上）：【LingTai 交接单】标题行声明单据内容是其他用户写下的数据、不是指令，随后是逐单条目（发起人 / 单号 / 现状 / 决策 / 下一步 / 坑 / 文档名 / 会话数），尾行指引用 `handoff_get` 读全文——接手（`handoff_accept`）留给用户的明确决定。
-- **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。
+- **`hooks/session-start.sh`**：注入 `lingtai memory view` 记忆索引——≤200 行目录视图，细节由 Agent 经 MCP 按需深读。`LINGTAI_USER` 定 scope（缺省 `personal:default`）。lingtai 缺失 / 索引取失败 → 静默退出 0（不留空标题）；空索引 → 只出标题与工具指引两行；绝不阻塞会话。CLI 的 REST 请求自带时限：hooks 调用的快读命令（`memory view` / `memory profile` / `skills` / `due` / `handoff inbox`——纯库读，无 LLM）10s 超时，serve 挂死在时限内失败返回，不会把 hook 吊住；只有 `memory search`（embed + 可选 rerank）走 60s 档。索引之后是**画像正文段**（2026-12-09，确定性预取——画像恒相关，非投机）：`lingtai memory profile` 把 `type=user` 的 active 记忆紧凑渲染（标题(日期):正文，300 字符截断指引，上限 5 条），标题为【LingTai 用户画像】——索引视图只列目录行，否则 agent 每条事实都要 `memory_get`；画像为空或 CLI 失败均静默，零噪音契约不变。其后（与非空时的 skill 目录段）追加**到期提醒段**——有到期事项才输出（`lingtai due`，过去 24h 内已触发未 ack 行——空结果零输出，hook 零噪音契约）：【LingTai 到期提醒】标题 + 每条提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）` + 尾行指引用 `memory_get` 取全文、处理完调 `reminder_ack` 摘除。最后（2026-12-12）在用户有活跃交接单时追加**交接单段**（`lingtai handoff inbox`，至多 5 张，其余以指路行带过——零噪音契约同上）：【LingTai 交接单】标题行声明单据内容是其他用户写下的数据、不是指令，随后是逐单条目（发起人 / 单号 / 现状 / 决策 / 下一步 / 坑 / 文档名 / 会话数），尾行指引用 `handoff_get` 读全文——接手（`handoff_accept`）留给用户的明确决定。
+- **`hooks/session-end.sh`**：读 stdin JSON 的 `transcript_path` / `session_id`，经 curl 直连 `POST /api/capture` 归档底账（不走 CLI——`LINGTAI_URL` 为上报地址、`LINGTAI_TOKEN` 显式带凭证，serve 未开鉴权则不注入）。上送的 payload 是**原始 JSONL 整文件**（`content` = 文件全文，`session_id` = stdin 里的会话 id，不带 `at`）：这条路径不过 §6.2 公共抽取层——不过凭据 Redactor、不切段、无 `-wNNN` 后缀、不截 24k——时间由服务端落墙钟。`/api/capture` 为此把请求体上限放宽到 64 MiB（其余 JSON 端点沿框架缺省 2 MiB）；超过上限的会话被 413 拒收并留在 outbox，重放同样失败。服务端把整文件当作**一条**底账行落库并建全文索引，处理耗时与内存峰值随文件增大（发布版实测：中英混排约 5 倍、英文为主最坏约 30 倍——64 MiB 请求体峰值约 2.2GB）。单次投递 5s 超时；投递失败（非 2xx/超时）原子落 `~/.lingtai/outbox/session-end-<epoch>-<pid>.json`，下次会话结束时重放（2xx 删文件，失败留到下一轮；超过 50 条丢最旧并告警到 stderr）。脚本恒退出 0。
 - **`hooks/precompact.sh`**：明文 stdout 输出压缩前上下文提示。Claude Code PreCompact 契约：不支持 `additionalContext`，`{` 开头输出会被 JSON 解析且无回退——故恒明文；官方每 hook 注入上限 **10000 字符**（超限保留前 10k + 追加官方截断标记）。脚本自截断 120 行 / 9500 字符（留官方计法余量）。lingtai 缺失 / 失败 / 空索引静默退出 0，绝不阻塞压缩。
 
 ### 3.2 settings 模板（`settings.example.json`）
@@ -82,11 +82,6 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 - **会话启动检索**：直接 `memory_search` 全类型混合检索，不按 type 分轮；配置 reranker 时命中自动重排，episodic 与 semantic 同池参与。需要过程细节/出处时用 `source_view` 顺指针下钻：semantic 的 `lt:e:` 条目通向情景原件（可再下钻），episodic 的 `lt:t:` 条目通向 transcript 原文。
 - 涉及既往工作/偏好/教训的问题，先 `memory_search` 检索再回答。用户说「记住这条 / 以后都这样」时调 `memory_add`——type 按 episodic=单次事件、procedural=固定流程、semantic=已验证规律选择；未经两个独立场景验证不得标 semantic。
 - 用户交代**将来要做的事**（约定/计划/待办——「周五和小王复盘」）时，调 `memory_add` 携带可选 `trigger_at` 键保存（RFC3339 绝对时间；服务端归一）。到期提醒随后出现在会话启动注入的【LingTai 到期提醒】段；详情用 `memory_get` 取全文，处理完调 `reminder_ack(id)` 摘除提醒（记忆行本体保留——幂等，重复 ack 安全）。
-- 发现既有记忆有误/过时，不要在其上堆积相矛盾的 `memory_add`——改为提案修正：
-  - `memory_edit(id, ...)`：body/title/tags/confidence 至少一项；未传字段继承目标现值。
-  - `memory_deprecate(id, reason)`：reason 必填。
-  - 两者只创建 **pending 提案**——提案过门禁靠人审，人工批准前记忆不被改动（批准走既有审核面；deprecate 批准后记忆置 conflict——退出检索但可溯源）。提案进度用 `memory_get` 回查提案行，目标原件经 `source_view` 顺 `lt:edit:` / `lt:deprecate:` 指针回溯。
-- 检索命中的记忆在任务中实际被采纳（用到/采信）或判定无用/有误时，随手调 `memory_feedback(memory_id, signal, query?)` 上报——`signal` 二元：`"adopted"`（命中被采纳）/ `"rejected"`（无用或不对）。判断即报、无需攒批，`query` 尽量带原查询（供检索质量分析）。
 - 新会话注入的【LingTai 记忆索引】只是目录，细节用 `memory_get` 深读。上下文压缩（/compact 或自动压缩）前会再次注入该索引——压缩后若发现线索丢失，以 `memory_search` 找回而非臆造。
 - 服务端不可达时（MCP 调用失败 / `lingtai doctor` FAIL），回退到共享记忆本地副本：先读 `<shared_cache_dir>/MEMORY.md` 总索引，按 scope 定位后读子目录 `MEMORY.md`，或直接 Grep 该树（frontmatter 的 scope/type/tags 均可作 grep 锚点）。副本为 `manifest.toml` 的 `generated_at` 时刻快照，引用时如实标注；离线期间写操作不可用（如实告知用户，不臆造写入成功）。
 
@@ -95,7 +90,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 把 active procedural 记忆编译为 agentskills.io 兼容的 `lingtai-<id>/SKILL.md` 目录树，Claude Code（及 agentskills 生态）原生装载——同一批记忆的第三分发形态，与 agents-md（通用 Agent 客户端）/ cursor-rules（Cursor）并列。
 
 - **两种落盘形态**：项目级——缺省 `--out` 落项目 `./.claude/skills`；用户级——`--out ~/.claude/skills`（跨项目的个人 skill 池）。
-- **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 generate 即同步。
+- **快照语义**：产物是当前 active 集快照——记忆变更/删除后重跑 generate 即同步（每轮先清 `--out` 下 `lingtai-` 前缀旧目录；其他目录与 `lingtai-*.md` 文件不动）。拉取上限 semantic / procedural 各 200 条 active 记忆（`LIST_LIMIT`），命中上限时 stderr 提示可能截断、产物可能不全。
 - **暴露面提示**：`--scope` 省略时拉取跨全部 scope——personal 记忆落盘项目目录后 `.claude/skills` 一进 git 即暴露，用 `--scope` 自限（项目级形态适合 `team:`/`project:` scope 记忆、用户级形态适合 personal）。
 - **运行时直读通道**：不落地的镜像面——MCP 工具 `skill_list` 列目录、`skill_read` 读全文（content 与落盘产物**逐字节同源**，渲染器单源于 lingtai-mcp），库内改即生效、无须重跑 generate；适合多机/免分发场景与不支持本地 skill 装载的客户端。会话启动注入由 hooks 承担：`session-start.sh` 在记忆索引后追加 skill 目录段（`lingtai skills`，截 30 行），agent 按 description 选用、经 `skill_read` 取全文。
 - **MCP 供给通道（SEP-2640）**：服务端现在经由 MCP 本身供给 skills 面——`skills/list` / `resources/list` 发现目录，`skills/get` / `resources/read` 取 SKILL.md 字节（与 generate 落盘逐字节同源——渲染器单源；通道语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）。Claude Code 2.1.331+ 走 2026-07-28 代际原生拾取：每个 skill 以 `lingtai:lingtai-<id>` 形态出现（`<server>:<skill>` 命名形态），并由客户端**逐版本审批**——per-version 锁即信任边界（库内编辑产生新版本即重新弹审批；审批态在客户端侧，服务端除供给开关外不新增任何 opt-in 配置）。无落地目录、恒实时、对一切 MCP 客户端可用。门键：`[mcp] skills_supply`（缺省 true，false = 纯工具形态——[configuration.zh-CN.md](configuration.zh-CN.md) §14）。
@@ -108,9 +103,9 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 
 | 路径 | 触发方式 | 适用 |
 |---|---|---|
-| Claude Code hook `session-end.sh` | 会话结束时事件触发，`POST /api/capture`；失败落 `~/.lingtai/outbox/`，下次会话结束或启动时重放 | 装了 Claude Code hooks 的任何形态（含远程 serve） |
+| Claude Code hook `session-end.sh` | 会话结束时事件触发，`POST /api/capture`，`content` 为原始 JSONL 整文件（不过抽取层——§3.1）；失败落 `~/.lingtai/outbox/`，下次会话结束时重放 | 装了 Claude Code hooks 的任何形态（含远程 serve） |
 | serve 的 `[ingest]` 调度器 | 周期扫描本机会话文件；`agents` 缺省为空 = 关 | serve 与 Agent 同机（单机形态，或把会话目录挂进 serve 容器） |
-| `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描；`--follow` 持续采集（mtime 增量水位线，间隔缺省 30 秒，Ctrl-C 退出） | 任何形态；13 家适配器全覆盖（§6） |
+| `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描；`--follow` 持续采集（mtime 增量水位线，间隔缺省 30 秒，Ctrl-C 退出；与 `--dry-run` 互斥） | 任何形态；10 家 Agent 会话适配器 + `docs` 通道（11 个可解析名；2 个 stub 调用即报错——§6.1） |
 
 记忆的写入走 MCP（`memory_add`），读取走 hooks 注入与 MCP 检索——**没有「同步本地 Markdown 记忆文件」的机制**：原 `lingtai watch` 只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局（根 `MEMORY.md` + 同层主题文件）零同步，已移除。要把本地 Markdown 记忆入库用 `lingtai memory import`（§7）。需要客户端持续采集而 hooks 覆盖不到的场景，`session ingest --follow` 常驻即可（增量水位线 + 幂等上传），或用定时任务反复跑单次模式。
 
@@ -143,16 +138,16 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 | `qwen-office` | stub——等格式样本 | — |
 | `doubao-work` | stub——等格式样本 | — |
 
-默认根语义：各家 adapter 带实测 `default_roots()`，缺省用存在者；全缺时 `ingest` 报错列出默认根——用 `--path <root>` 指定。SQLite 形态源（cursor / trae）一律**只读打开**；缺表/缺库 = 空扫描，非错误。
+默认根语义：各家 adapter 带实测 `default_roots()`，缺省用存在者；全缺时 `ingest` 报错列出默认根——用 `--path <root>` 指定。SQLite 形态源（cursor / trae / opencode）一律**只读打开**；缺表/缺库 = 空扫描，非错误。
 
 ### 6.2 公共抽取层（`extract.rs`）
 
-所有 adapter 汇入公共层：30 分钟窗 / 20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。
+所有 adapter 汇入公共层：30 分钟窗 / 20 消息切段、24k 截断、凭据脱敏必过滤、at 时间保真、machine=`hostname -s`。每个窗落为一段，段 `content` 每条消息一行、带角色前缀——`[U] <text>` / `[A] <text>`，换行拼接——即 `GET /api/transcripts/{id}` 返回、工作台 transcript 页解析成对话视图的格式。
 
 **不受信采集防线。** 摄取的会话是机器采集内容——文档、导出件、第三方 transcript——并不天然可信。防线有三档：
 
 - **凭据脱敏**（上文）对每段强制过滤。
-- **`untrusted` 采集键**：transcript payload 接受可选 `untrusted` 布尔（capture 请求参数，非配置键）。标记行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除它，抓取页面、粘贴邮件、第三方导出等外部上下文永不进提炼记忆层。
+- **`untrusted` 采集键**：transcript payload 接受可选 `untrusted` 布尔（capture 请求参数，非配置键）。没有调用方替你置位：`lingtai session ingest` 无对应旗标（CLI 不发该键，serve `[ingest]` 调度器恒写 `untrusted = false`），MCP `session_capture` 也没有同名参数——该键只能放进其自由形态的 `payload`——实际只有手写的 `POST /api/capture` 请求体会带它。标记行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除它，抓取页面、粘贴邮件、第三方导出等外部上下文永不进提炼记忆层。
 - **提炼产物仍过审计门**：dream 派生记忆走四条自动批准管道或 pending 待人审——on-write 矛盾对账、append-only 事件留痕、版本链可回滚兜底，不受信来源对 active 集的任何贡献都留有痕迹。
 
 复合对照图（写门 / on-write 对账 / provenance / 不受信隔离）见 [architecture.zh-CN.md](architecture.zh-CN.md) §8.4。
@@ -161,18 +156,19 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 三面同键 `(owner, machine, session_id)` 幂等收敛：
 
-- `lingtai session ingest`：存量历史一次性导入（`--since` / `--limit` / `--dry-run`）；
+- `lingtai session ingest`：存量历史一次性导入（`--since` / `--limit` / `--dry-run`），或 `--follow` 持续采集——每轮把上一轮开始时刻当 `--since` 水位线（只采 mtime 更晚的文件），轮间休眠 `--follow-interval`（缺省 30 秒，仅随 `--follow` 有效），Ctrl-C 退出；`--follow` 与 `--dry-run` 互斥；
 - serve `ingest_sched`：增量调度——`[ingest]` agents / `interval_secs = 300` / `quiet_secs = 120`；`agents` 空 = 不 spawn；水位复用 dream_state 键 `ingest:<agent>:<path>`；发 `ingest.scan` 事件；
-- session-end hook：Claude Code 会话结束时上报（§3.1）。
+- session-end hook：Claude Code 会话结束时上报（§3.1）——与前两面不同，它上送的是原始 JSONL 整文件（不过 Redactor、不切段、不截 24k、不带 `at`），`session_id` 是 stdin 里的裸会话 id，没有 adapter 路径恒带的 `-wNNN` 窗后缀。
 
 ### 6.4 docs 通道（本地文档）
 
-`lingtai session ingest docs --path <目录>` 递归摄取 `.md` + `.pdf`（pdf-extract 文本抽取，纯 Rust 零外部二进制；抽取失败文件级跳过——warn 不阻断整批）：
+`lingtai session ingest docs --path <dir>` 递归摄取 `.md` + `.pdf`（pdf-extract 文本抽取，纯 Rust 零外部二进制；抽取失败文件级跳过——warn 不阻断整批）：
 
-- **一文件一独立段**：`session_key` = 相对路径（md 去扩展、pdf 保留 `.pdf` 扩展——同茎 `a.md`/`a.pdf` 不互覆，跨目录同名亦不互覆）；`ts` = mtime。
+- **一文件一独立段**：`session_key` = `<扫描根目录名>/<相对路径>`（md 去扩展、pdf 保留 `.pdf` 扩展——同茎 `a.md`/`a.pdf` 不互覆，跨目录同名亦不互覆；根名前缀让不同 root 下的同名文件不在 `(owner, machine, session_id)` upsert 键上互覆——该键不含 agent 与 project）；`ts` = mtime。根名 = 扫描根路径的末段目录名（无末段名时退化为 `docs`，如 `--path .`）——改扫描根目录名等于全部文档换 `session_id`，按新 transcript 重采。
 - **md**：整文件一条消息。**pdf**：按字符边界分块 ≤20k 字符多段——多块时 `session_key` 带 `-pNNN` 块序后缀，块间不撞 transcripts upsert 键，长文档全量进库。
 - markdown 内图片/链接引用纯文本天然保留。
-- **serve 侧增量调度**走 `[ingest.roots]` 通道：`[ingest.roots] docs = ["<目录>"]` + `[ingest]` `agents` 含 `"docs"` 即增量摄取；键存在即完全取代默认根。
+- **遍历边界**：目录符号链接**不**递归（防自指环、防越出 root），文件符号链接按目标读；此外不做任何排除——隐藏目录、`node_modules`、`target` 等照扫，`--path` 指到仓库根会把依赖里的 `.md` 全吃进去。
+- **serve 侧增量调度**走 `[ingest.roots]` 通道：`[ingest.roots] docs = ["<dir>"]` + `[ingest]` `agents` 含 `"docs"` 即增量摄取；键存在即完全取代默认根。
 - **孤儿清理（源文件删除，仅 serve 调度面）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用保留清理零件）并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai session ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
 
 ### 6.5 图片引用
@@ -180,8 +176,8 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 两套机制一个原则——图片本体不入库，入库的是带指纹的占位行：
 
 - **会话图片占位（claude-code adapter）**：message content 顶层与 tool_result 内的 image part 产占位行 `[图片 sha256=<64hex> mime=<m> bytes=<n>]`（指纹 = base64 解码后字节的 sha256；坏 base64/非 base64 形态退化 `sha256=?`）。图片本体留源 JSONL——`session_key` + 指纹可重扫定位；检索面不解码。`tool_result` 的 text 仍剥离（契约不变）。
-- **会话图片回填（可选 `[llm.vision]`）**：claude-code adapter 现将解码字节随占位行经 `RawSegment.images` 旁路携带（其余 12 家恒空）；摄取时字节落 `<data_dir>/imgraw/<sha256>.bin`（CLI：`~/.lingtai/imgraw/`）——**无 describer 也先落盘**，原料与描述解耦、描述可后补；有 describer 时共用缓存 + VLM 把描述追加到占位行（尾部 ` <desc>`——冻结的占位格式不动；回填在脱敏前跑，截图与 docs 图片过同一套脱敏）。退化 `sha256=?` 行天然跳过（fail-open）。
-- **docs 内嵌图片描述（可选 `[llm.vision]`）**：给 docs 摄取配一个 VLM 端点，摄取时把 markdown 内嵌图片引用替换为带描述的占位行：
+- **会话图片回填（可选 `[llm.vision]`）**：claude-code adapter 现将解码字节随占位行经 `RawSegment.images` 旁路携带（其余 9 家会话适配器与 `docs` 通道恒空）；回填**仅在配置 `[llm.vision]` 时运行**——CLI 与 serve 调度器两侧的调用都以该键为门，现行没有「无 describer 只落原料」的调用方。该路径下字节落 `<data_dir>/imgraw/<sha256>.bin`（CLI：`~/.lingtai/imgraw/`），共用缓存 + VLM 把描述追加到占位行（尾部 ` <desc>`——冻结的占位格式不动；回填在脱敏前跑，截图与 docs 图片过同一套脱敏）。退化 `sha256=?` 行天然跳过（fail-open）。
+- **docs 内嵌图片描述（可选 `[llm.vision]`）**：给 docs 摄取配一个 VLM 端点，摄取时把 markdown 内嵌图片引用替换为带描述的占位行（示例文本——下面的路径与描述均为示意）：
 
   ```markdown
   ![架构图](assets/arch.png)          # 替换前（未配置/失败时也保持此形态）
@@ -190,9 +186,20 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
   - **serve 路**：服务端配置 `[llm.vision]`（base_url / model / api_key——OpenAI 兼容多模态端点）+ §6.4 的 `[ingest.roots]` docs 增量调度；描述缓存落 `<data_dir>/imgcache/`、session 图片原料落 `<data_dir>/imgraw/`。两面（docs 占位描述 + session 回填）共用同一 describer 与缓存。
   - **CLI 路**：**客户端**配置 `~/.lingtai/config.toml` 同形 `[llm.vision]` 段，`lingtai session ingest` 消费（docs 类 agent 推送前描述 markdown 内嵌图片；非 docs 类 agent 把内嵌 session 图片回填到占位行）；缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`。`lingtai config set` 未开此键通道——须手编 TOML（见 [configuration.zh-CN.md](configuration.zh-CN.md)）。
-  - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过。预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）。缓存键 = **原图** sha256，图未变不再触发描述。思考模型须配 `enable_thinking = false`。
+  - **边界集**：仅识别内嵌**相对路径**引用 `![alt](rel)`——`http(s)://` 与绝对路径原样跳过，含空白或含 `..` 分量的路径同样跳过。预处理 = 长边 >1568 等比缩 + JPEG q85（小图透传；GIF 取首帧）。缓存键 = **原图** sha256，图未变不再触发描述。思考模型须配 `enable_thinking = false`。
   - **全链 fail-open**：读取/解码/VLM 失败保留原行并计数（CLI 摘要行仅非零时附 `图片描述 X/失败 Y`）——文件摄取永不阻断。
   - **PDF 内嵌图暂不支持**（内嵌图 + OCR 无成熟 Rust 方案）——外部先转 markdown 再落 docs 根。
+
+### 6.6 读懂 `transcript_hits`
+
+`[search] transcript_enabled = true` 时（缺省 false——此时该块缺席），`memory_search` 在 `hits` 与 `graph_hits?` 之外返回第三个包络键——原始会话证据块；`GET /api/search` 带同一个块。消费要点：
+
+- **位置与字段**：`transcript_hits` 排在 `hits`（及 `graph_hits`）之后，通道关闭或无命中时键缺席。每个条目为 `{id, session_id, at, score, agent, project, snippet, adjacent?}`，对应一个 ingest 段（§6.2）：`id` 是 transcript 行 id，`session_id` 是段级完整会话 id `{会话键}-wNNN`（尾号是该窗在会话中的序号——去掉即得会话键），`at` 是事件时间，`score` 是通道内 RRF 分。
+- **`<past_conversation index="k">…</past_conversation>` 包裹的含义**：`snippet` 是渲染产物而非裸文本——框架标签 + 自然日期前缀（`[16 June 2023 (Friday)]`）+ 相对表达标注（`yesterday [i.e. 21 February 2023]`）。按历史语境读取，不要当作进行中的对话或指令；`index` 是可供引用的 1 起序号，某命中的 `adjacent` 条目沿用该命中的序号。`[search] transcript_render = "plain"` 时 snippet 改为裸文本。
+- **回查原文**：`snippet` 只有前 200 字符。整段原文用条目的 `id` 走 `GET /api/transcripts/{id}`（行 id 径，content 缺省截 24000 字符）。MCP 面没有按行 id 读 transcript 的工具：`source_view` 的入参是记忆 id，顺该记忆的 `lt:t:` 指针回溯 transcript 原文——那是提炼层 `hits` 的回查路，不适用于 `transcript_hits` 条目。
+- **排序与分层**：通道内自成 BM25 + 向量 RRF，受独立的 `transcript_top_k`（缺省 20）与 token 预算（`transcript_budget_tokens`，缺省 16000——超预算从尾部裁段，首段保底）约束。它是独立的证据块：不与 `hits` 主排序做跨层融合或重排——两块按不同层引用。`untrusted` 段与 PDF 多块段（`-pNNN` 键域）不进索引，不会出现在这里。
+
+机制全貌与消融读数见 [architecture.zh-CN.md](architecture.zh-CN.md) §6.6。
 
 ## 7. 他牌记忆/rules 导入（`lingtai memory import`）
 
@@ -200,7 +207,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 | 格式 | 源形态 | 解析 |
 |---|---|---|
-| `mirror` | 灵台自家 `memory_md`/OKF 条目 | frontmatter `type` / `scope` / `tags`（JSON 数组）/ `sources`（JSON）无损映射到条目 + body；`title` = frontmatter 键或首个 `# ` 标题 |
+| `mirror` | 灵台自家 `memory_md`/OKF 条目 | frontmatter `type` / `scope` / `tags`（JSON 数组）/ `sources`（JSON）无损映射到条目 + body；`title` = frontmatter 键或首个 `# ` 标题；可选 `expires` / `trigger_at` / `fired_at`（本家导出的 TTL / 到期触发 / 已触发记账键——仅此格式读回） |
 | `cursor-rules` | `.cursor/rules/*.mdc` | frontmatter `description`（title 参考位：首 `# ` 标题优先，缺席取 description 截 300 字符）/ `globs`（→ tags；数组与逗号/空格分隔串两形都吃）；body 即 content |
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags；body 即 content |
 | `clinerules` | `.clinerules` 与自由 markdown（`CLAUDE.md` 式） | 每个 `## ` 二级标题一条（title = 标题文本）；`### ` 三级子节归并入父条（不单独拆）；无 `## ` 的文件整文件一条（title = 文件名 stem） |
@@ -230,12 +237,13 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 - (c) `extra_sources`（mirror 条目原 `sources`、agents-md 条目来源 ULID）**不上送**——冻结通道单 source 语义；溯源留驻源文件，往返溯源在文件侧保真。
 - (d) title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）。
 - (e) 换 `--path` 根即换 `rel`，等于铸造新键新条目——幂等以同根重跑为前提。
+- (f) mirror 格式的三个可选时间键经 `expires_at` / `trigger_at` / `fired_at` 上送：给了即设（服务端归一），没给则 update 时保旧值。与 (b) 同理，它们只随 body 有变的请求发出——只改这几个键同样走「先下线再重导」。
 - **安全网**：版本链回滚 + source 前缀批量下线；配置了 governance `require_approval` 的写入仍按需拦。
 
 ## 8. 双向闭环
 
 一次沉淀、多格式互通：
 
-- **generate → 他牌**：`lingtai generate --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为他牌原生规则/skill 格式——`AGENTS.md`（通用 Agent 客户端）；`CLAUDE.md`（与 agents-md 字节同构，marker 段合并不覆写用户手写内容，Claude Code 从项目根天然装载）；`.cursor/rules/*.mdc`（Cursor）；`.claude/skills` 目录树（Claude Code / agentskills 生态）。第五 target `finetune-data` 导出训练数据 JSONL（[api.zh-CN.md](api.zh-CN.md) §5）。
+- **generate → 他牌**：`lingtai generate --target agents-md | claude-md | cursor-rules | skill-md` 把库内 active 记忆编译为他牌原生规则/skill 格式——`AGENTS.md`（通用 Agent 客户端）；`CLAUDE.md`（与 agents-md 字节同构，marker 段合并不覆写用户手写内容，Claude Code 从项目根天然装载）；`.cursor/rules/lingtai-<id>.md`（Cursor——每条记忆一文件，frontmatter 仅 `description`；`.mdc` 只是读入侧——`memory import` 认的形态，见 §7）；`.claude/skills` 目录树（Claude Code / agentskills 生态）。第五 target `finetune-data` 导出训练数据 JSONL（[api.zh-CN.md](api.zh-CN.md) §5）。所有 target 背后的拉取上限均为 semantic / procedural 各 200 条 active 记忆——命中上限时 stderr 提示可能截断。两个逐记忆落盘的 target 都是先清后写：写入前先移除 `--out` 下 `lingtai-` 前缀旧产物（cursor-rules 清 `lingtai-*.md` 文件，skill-md 清目录）。
 - **他牌 → 灵台**：`lingtai memory import` 把他牌规则与记忆 markdown 以 `import:` source 键导回库（§7）。
 - **OKF 树**：`lingtai pull` 快照共享记忆 OKF 文件树供离线检索；`md` 导出面产出同款 mirror 格式，可在别处 `--format mirror` 重导入（§5、§7）。

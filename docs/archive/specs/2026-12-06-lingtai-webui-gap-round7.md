@@ -163,4 +163,4 @@
 
 - 2026-12-06 会话「灵台 Web UI 对比业界成熟产品优化点」分析：`static/` 13 页逐页通读（common.js 装配 / memories / search / review / memory-detail / transcript-detail / stats / entities / handoffs / teams / users / webhooks / acl + app.css + api.js）
 - 业界参照面：Langfuse（自托管可观测 UI 范式）/ Linear（键盘流与命令面板）/ Mem0·OpenMemory / Zep·Graphiti（图谱）/ GitHub·Notion（diff 与历史）/ CRM merge UI（冲突裁决）
-- round6 账本（编号占用与回标格式先例）：docs/specs/2026-12-06-lingtai-internal-backlog-round6.md
+- round6 账本（编号占用与回标格式先例）：docs/archive/specs/2026-12-06-lingtai-internal-backlog-round6.md

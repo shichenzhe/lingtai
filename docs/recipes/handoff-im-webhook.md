@@ -6,13 +6,18 @@
 ## 1. 协议事实（现行，本配方只消费）
 
 - 订阅：`POST /api/webhooks`（super admin）——`url` + `secret`（HMAC 共享
-  密钥，经创建流程送达接收方）+ kinds 过滤；投递指针可 `/replay` 回卷；
+  密钥；显式给出时至少 16 字符否则 400，省略则服务端生成——201 响应里
+  全量返回且仅此一次可见，之后的列表/更新只回尾 4 位）+ kinds 过滤
+  （省略/空数组 = 订阅全部事件）；投递指针可 `/replay` 回卷；
 - 投递：POST JSON envelope `{id, kind, actor, payload, at}` + 三头
   `x-lingtai-event` / `x-lingtai-delivery` / `x-lingtai-signature: sha256=<hex>`
-  （HMAC-SHA256(secret, raw body)，手写 ipad/opad 标准实现）；
+  （HMAC-SHA256(secret, raw body)，手写 ipad/opad 标准实现）；单次投递
+  10s 超时，HTTP 2xx = 成功；非 2xx / 超时 = 失败，按指数退避重试，单事件
+  累计至多 `max_attempts` 次（缺省 5，耗尽落 `webhook.skipped` 并跳过该
+  条），重试期间该订阅的后续事件排队不投（保序）；
 - 语义：at-least-once + 指针推进（filtered kinds 亦推进）——接收端按
-  envelope `id`（`x-lingtai-delivery` 头区分重投）幂等去重；事件 kind
-  白名单六 kinds + `entities.*` 通配。
+  envelope `id`（`x-lingtai-delivery` 头区分重投）幂等去重；kinds 每条
+  精确匹配，`<prefix>.*` 形为前缀通配（吃任意后缀，含多层点）。
 
 ## 2. 接收器（stdlib-only 单文件 Python）
 
@@ -73,7 +78,8 @@ HTTPServer(("127.0.0.1", 9091), H).serve_forever()
 LINGTAI_WEBHOOK_SECRET=<订阅时下发的 secret> \
 LINGTAI_IM=feishu LINGTAI_IM_URL=https://open.feishu.cn/open-apis/bot/v2/hook/<token> \
 python3 lingtai-im-relay.py   # 监听 127.0.0.1:9091
-# 订阅（super admin token）：
+# 订阅（super admin token；secret 显式给出须 ≥16 字符，省略则由服务端
+# 生成并在 201 响应里返回这一次）：
 curl -X POST http://<host>:8420/api/webhooks -H "Authorization: Bearer <token>" \
   -d '{"url":"http://127.0.0.1:9091/hook","secret":"<secret>","kinds":["memories.approved","memories.invalidated"]}'
 ```

@@ -1,15 +1,15 @@
-# 里程碑索引（M1→M118 + DDD 重构批 0-16 + 截至 2026-12-11 的未编号批次）
+# 里程碑索引（M1→M118 + DDD 重构批 0-16 + 截至 2026-12-12 的未编号批次）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
-> 过程细节以 `docs/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
+> 过程细节以 `docs/archive/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
 > 冲突时以代码与 docs/ 现行板块为权威。英文对位版本：[milestones.md](milestones.md)。
 
-## 一、产品里程碑（M1→M118）
+## 1. 产品里程碑（M1→M118）
 
 | 里程碑 | 主题 | 落点 |
 |---|---|---|
 | M1 | 个人闭环：core/serve/CLI/本地网关 + Claude Code 全套接入（两机共享记忆验收） | spec §10（agent-memory-hub-design） |
-| M2 | dream 提炼管道 + 全工具接入 + UI 编辑/审核/回滚 + watch 双向同步 + 向量与 Reranker | spec §10 |
+| M2 | dream 提炼管道 + 全工具接入 + UI 编辑/审核/回滚 + watch 双向同步（后移除——`lingtai watch` 于 2026-12-11 退役）+ 向量与 Reranker | spec §10 |
 | M3 | 团队化起步 + 存储后端抽象（SQLite/PG 双后端契约成型） | spec §12.1 |
 | M4 | KNN 预过滤双轨（pgvector SQL 下推 / sqlite-vec 扩窗）+ doctor 后端探测头 | sdd 2026-11-16-m4-followup |
 | M5 | 提炼第三级 + 归并提议 + 检索加权 | spec §12.2 |
@@ -51,17 +51,17 @@
 | M41 | MCP 面 robustness 三件：毒指针隔离/default_user 传播/direct 身份 | spec §12.37 |
 | M42 | 小件池四件：run() 锚/构造减面/archived 钉死/验证固化 | spec §12.38 |
 | M43 | on-write 横向对账：矛盾发现写入即查 | spec §12.39 |
-| M44 | 并行双线：项目晋升管道（personal→project→team）+ MMR 多样性重排 | spec §12.40/§12.41 |
+| M44 | 并行双线：项目晋升管道（personal→project→team）+ MMR 多样性重排（MMR 段后移除，2026-12-02——真实语料判负） | spec §12.40/§12.41 |
 | M45 | 递延池三件：vectors_for 批口/BM25 token 安全化/run() 锚 | spec §12.42 |
 | M46 | 记忆交接 handoff（跨会话/跨人知识移交底账） | spec 2026-11-24-m46 |
 | M47 | 实体图谱——Mem0 消费形态的灵台实现（图 2.0 判据 A 用户翻案） | spec 2026-11-24-m47 |
 | M48 | 团队档位（substr 字节序/天花板四收口） | merge 8e5d6a2 |
-| M49 | 集群角色 cluster-roles | merge（含 watch 根因修复 51bd9dd） |
+| M49 | 集群角色 cluster-roles | merge（含 watch 根因修复 51bd7dd） |
 | M50 | LDAP 登录（四形态/多 token v16/login 三面） | merge d566cb7 |
 | M51 | agent 自编辑提案（过门禁提案→人批单事务 apply） | merge 3bc1e37 |
 | M52 | 反馈信号（signal 二元落 events + 两遍法聚合） | merge a6e77e3 |
 | M53 | 会话检索（transcripts 检索面 + 摘要投影） | merge 44a2d58 |
-| M54 | 安全加固（TTL v17/启动警告/cookie Secure/nginx $uri） | merge bf7f4ce |
+| M54 | 安全加固（TTL v17/启动警告/cookie Secure/nginx $uri） | merge bf7f4dc |
 | M55 | Skill 产物化（gen skill-md 第三 target） | merge 15ef8cb |
 | M56 | 用户导出/分层抹除（GDPR 双格式） | merge da26a8e |
 | M57 | 实体别名 + as-of 快照读（别名表 v18/三级判同） | merge e9a023c |
@@ -70,7 +70,7 @@
 | M60 | NL 时间解析（改写器双产物/TIME: 行 fail-open） | merge 6acbd81 |
 | M61 | 守卫重试（M20 半开残留假红根治） | merge f7178eb |
 | M62 | 复合过滤（/api/search type/scope 多值 + MemFilter Vec 化） | merge 8703c90 系 |
-| M63 | install 扩展（目标 3→5：gemini-cli + opencode） | merge 3a5b367 |
+| M63 | install 扩展（目标 3→5：gemini-cli + opencode） | merge 5a3b367 |
 | M64 | webhook 外发（v19 表 + 拉取游标投递 + HMAC） | merge 5f27f57 |
 | M65 | pgsearch drop 序收口（字段按声明序 drop） | merge（M62 IMP-1） |
 | M66 | Harness 字段序修正（M65 同向 3 行） | merge |
@@ -91,7 +91,7 @@
 | M81 | refresh_token（OAuth 授权码流完备 + 用即旋转防重放） | merge a697993 |
 | M82 | LLM 配置面扩展（chat_small 判别路由 + vision VLM） | merge 30e8082 |
 | M83 | transcripts 保留（tombstone/硬默认 30 天/两档豁免） | merge 4b1b399 |
-| M84 | 业界集评测读数收口（LoCoMo/lme 六类分层 + r@20 三语料交叉印证） | docs/testing.md §1.1 |
+| M84 | 业界集评测读数收口（LoCoMo/lme 六类分层 + r@20 三语料交叉印证） | docs/testing.md §2.1 |
 | M85 | 记忆 TTL（expires_at 读面动态隐身 + 部分索引门） | merge f0b9101 |
 | M86 | A 组治理包（A2/A3/A4/A6/A7 七任务） | merge ee63ea0 |
 | M87 | PDF 摄取（pdf-extract 分块多段） | merge 7b0ef50 |
@@ -103,15 +103,15 @@
 | M93 | 债务打包（五线 Minor 全清 + M85 真缺陷修复） | merge 6f9dd49 |
 | M94 | rmcp 升级（0.6.4→3.12 四处零漂移修复） | merge e325361 |
 | M95 | skills 供给面（skills/resources 四方法直供 + 订阅通知） | merge ab79fcc |
-| M96 | prospective memory（trigger_at/fired_at + REST ack/due + mem_ack） | merge 8feca11 |
-| M97 | 中英双语 i18n（Web UI + CLI 双语 + core 原语 + rust-i18n） | merge 78a1ba5 |
-| M98 | 可观测性基座（`/metrics` Prometheus 面 + LLM token 计量 + eval 延迟键 + 宽松 judge 臂） | branch m98-observability |
-| M99 | 检索过滤扩展（MCP `memory_search` since/until additive 时间键 + REST `tags=` 多值过滤——list SQL 下推 / search 候选后滤） | branch m99-retrieval-filters |
-| M100 | 实体管理面（R4-A3——REST entities-admin 四端点：清单/详情 + 人工别名补链/拆链含溯源；Role 三级门 + `entities.alias_*` 事件 + Web UI 实体页） | branch m100-entity-management |
-| M101 | 治理 UX 包（round3 §八 A5 四步：dream 全自动选单 `auto_invalidate` + audit contradictory 置信门槛 + 否决回路含 stats `invalidation` 段——外加 C 批：review 批量裁决 + `/api/me` 自助面 + 认证失败审计 `user.login_failed` + 匿名限流 `rate_limit_anon_per_min`） | branch m101-governance-ux |
-| M102 | 写入面原子化抽取（R4-D1：`extract_on_add` 经 LLM 把长正文拆为 N 条自包含事实、逐条走 pending 门、原文行不落库、additive `extracted_ids`；失败 fail-open 回退原文）+ R4-D2 session 图片回填（claude-code JSONL 内嵌图片经 `RawSegment.images` 旁路、原料落 `<data_dir>/imgraw`、共用 describer+缓存追加到 M70 冻结占位行——多模态三步走收官） | branch m102-atomic-extract |
-| M103 | 部署生态（R4-E1..E4：ghcr.io 多 arch 镜像挂发布管线 + 团队 ParadeDB compose 样例 + systemd 单元与 fail-closed 拉起 runbook + S3 异地备份与 IM webhook 两 recipe + `memory import` mem0/openmemory 两格式） | branch m103-deploy-ecosystem |
-| M104 | 记忆安全叙事 + 公开口径对照（round5 b24，零代码：architecture §8.4 投毒防御矩阵——业界四防御方向 × 灵台机制对照 + 灵台独有不受信来源隔离行，signing 按威胁模型裁定不立项；testing §2.1 业界公开读数对照表附 cognee-eval 存在性勘误——业界公开 LoCoMo 数字全部是自报；README/integrations 投毒叙事行） | branch m104-memory-security-narrative |
+| M96 | prospective memory（trigger_at/fired_at + REST ack/due + reminder_ack） | merge 8feca11 |
+| M97 | 中英双语 i18n（Web UI + CLI 双语 + `lingtai-types::i18n` 原语 + rust-i18n） | c9daa71（M97 系列在 main 上的末提交——原 merge 提交已随历史改写不可达） |
+| M98 | 可观测性基座（`/metrics` Prometheus 面 + LLM token 计量 + eval 延迟键 + 宽松 judge 臂） | merge 8155512 |
+| M99 | 检索过滤扩展（MCP `memory_search` since/until additive 时间键 + REST `tags=` 多值过滤——list SQL 下推 / search 候选后滤） | merge 68bc5fb |
+| M100 | 实体管理面（R4-A3——REST entities-admin 四端点：清单/详情 + 人工别名补链/拆链含溯源；Role 三级门 + `entities.alias_*` 事件 + Web UI 实体页） | merge d782391 |
+| M101 | 治理 UX 包（round3 §八 A5 四步：dream 全自动选单 `auto_invalidate` + audit contradictory 置信门槛 + 否决回路含 stats `invalidation` 段——外加 C 批：review 批量裁决 + `/api/me` 自助面 + 认证失败审计 `user.login_failed` + 匿名限流 `rate_limit_anon_per_min`） | merge 6e720a7 |
+| M102 | 写入面原子化抽取（R4-D1：`extract_on_add` 经 LLM 把长正文拆为 N 条自包含事实、逐条走 pending 门、原文行不落库、additive `extracted_ids`；失败 fail-open 回退原文）+ R4-D2 session 图片回填（claude-code JSONL 内嵌图片经 `RawSegment.images` 旁路、原料落 `<data_dir>/imgraw`、共用 describer+缓存追加到 M70 冻结占位行——多模态三步走收官） | merge a7db140 |
+| M103 | 部署生态（R4-E1..E4：ghcr.io 多 arch 镜像挂发布管线 + 团队 ParadeDB compose 样例 + systemd 单元与 fail-closed 拉起 runbook + S3 异地备份与 IM webhook 两 recipe + `memory import` mem0/openmemory 两格式） | merge ad653b8 |
+| M104 | 记忆安全叙事 + 公开口径对照（round5 b24，零代码：architecture §8.4 投毒防御矩阵——业界四防御方向 × 灵台机制对照 + 灵台独有不受信来源隔离行，signing 按威胁模型裁定不立项；testing §2.1 业界公开读数对照表附 cognee-eval 存在性勘误——业界公开 LoCoMo 数字全部是自报；README/integrations 投毒叙事行） | merge 494700a |
 | M105 | on-write cross_check 取代裁决面强化：第六裁决补同槽教义 + 时间倒挂守卫（StaleBench 两条保守判据产品化；prompt v2——同主体同槽位 + event_date 时间先后，JSON 契约逐字节不动） | merge fa0b859 |
 | M106 | encode redact 认知增补段——sensitive 零产出根修（修的是模型认知面；终形态 M106c：标记自解释 + system 增补段 + user note 前缀，3/3 救活） | merge 6507be1（+ a6a5966） |
 | M107 | 审核闭环包——裁决去盲盒（round7 R7-A/C：conflicts 行内联双侧快照 + review 双栏对比卡与键盘流 + 积压 badge） | merge 2fe979b |
@@ -127,33 +127,36 @@
 | M117 | 导航角色裁剪与可发现性——profile `is_super` + MENU 按角色裁剪 + 三个保留页入导航（round8 R8-E） | merge 7c14d55 |
 | M118 | 系统观测包——system config/backup 两端点 + `/app/system` 页 + stats 五段（round8 R8-F） | merge 7c5ec94 |
 
-## 二、DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
+## 2. DDD 重构与后续批次（批 0-16，2026-12-02 → 2026-12-06）
 
-权威 spec：[2026-12-02-lingtai-ddd-restructure-design.md](specs/2026-12-02-lingtai-ddd-restructure-design.md)
+权威 spec：[2026-12-02-lingtai-ddd-restructure-design.md](archive/specs/2026-12-02-lingtai-ddd-restructure-design.md)
 （裁定 D1-D5：平衡清洗注释/全面解冻契约/真冗余+参数化测试/业界粒度 crate 重划/方案甲逐域搬家）。
 
 | 批 | 主题 | 落点（merge） |
 |---|---|---|
-| 批 0 | 契约解冻起步：archive 12 脚本退役 + frozen-contracts 重写为重构期口径 + CLAUDE.md 三节植入 | 46720d9 |
-| 批 1 | lingtai-types crate（model/query/pointer 迁入） | 5b3eff1 |
-| 批 2 | lingtai-store crate（backend/sqlite/pg + 13 窄视图 + 契约清退） | f1c8be1 |
-| 批 3 | store 方言 IR（query_ir/purge_ir）+ sqlite 迁移两段式折叠 | 04b6f0c |
-| 批 4 | lingtai-llm crate（chat/embed/rerank/config 四端口，零 workspace 依赖） | 8775572 |
-| 批 5 | lingtai-memory crate（events 12 常量 + MemoryService/LedgerService + hooks 端口） | 506b8b4 |
-| 批 6 | lingtai-search crate（SearchEngine 七阶段 + SearchTuning 13 槽位收敛） | f208686 |
+| 批 0 | 契约解冻起步：archive 12 脚本退役 + frozen-contracts 重写为重构期口径 + CLAUDE.md 三节植入 | 6a128e0 |
+| 批 1 | lingtai-types crate（model/query/pointer 迁入） | a7100ee |
+| 批 2 | lingtai-store crate（backend/sqlite/pg + 13 窄视图 + 契约清退） | a53a825 |
+| 批 3 | store 方言 IR（query_ir/purge_ir）+ sqlite 迁移两段式折叠 | e72137a |
+| 批 4 | lingtai-llm crate（chat/embed/rerank/config 四端口，零 workspace 依赖） | 7e2df3d |
+| 批 5 | lingtai-memory crate（events 12 常量 + MemoryService/LedgerService + hooks 端口） | 95846d3 |
+| 批 6 | lingtai-search crate（SearchEngine 七阶段 + SearchTuning 13 槽位收敛） | 44cede6 |
 | 批 7 | dream 整理（common 七项单点 + PASS_ORDER 总表 + 四改名） | 021111a |
 | 批 8 | lingtai-graph crate（GraphBackend 三实现 + GraphService + hits） | bfad1b0 |
 | 批 9 | lingtai-identity crate（AuthStep 链 + login_core + OAuth AS + LDAP） | e8d9f48 |
 | 批 10 | lingtai-ingest D1 注释清洗（66 处全清） | be77410 |
 | 批 11 | MCP 工具重命名（九件套新名落 wire + 双形态覆盖测试） | 124cf2d |
-| 批 12 | server 分域（src/api 十域）+ 调度器骨架化（spawn_tick_loop） | — |
+| 批 12 | server 分域（src/api 十域）+ 调度器骨架化（spawn_tick_loop） | a18615f |
 | 批 13 | CLI 名词-动词树（16 顶点 + args struct 化 + eval 拆轴） | 3750c59 |
 | 批 13b | core 退役——12-crate 终态达成（门面迁 memory + shim 清退） | 73db354 |
 | 批 12b | store 大文件拆分（sqlite/ 17 + pg/ 16 双层化 + dual_tests 140 上提） | 6bb4798 |
-| 批 14 | 收尾清洗批（见下节收官叙事） | 本批 |
+| 批 14 | 收尾清洗批（见下节收官叙事） | a290491 |
 | 批 15 | 语义正确性批——三裁决 R-B15-1/2/3：默认可见集仅 Active / 无鉴权自动批下限 0.5 / L2 team 泛化人审（另含批量审批、outbox、local 网关 60s） | fa560a6 |
 | 批 15b | 递延三项收口——A4b review 分页+提案标注+409 existing_proposal_id / B2 encode 行级 fail 水位（3 次封顶）/ C2 dims 漂移启动 warn + 嵌入回填周期调度 | c65dfa7 |
 | 批 16 | encode 产出质量评测臂——`lingtai eval --encode-quality`：金标对照 LLM-judge 四态判分 → 三读数（gold_recall/precision/empty_case_pass），19 条七类金标（R-Q2 人工 PR 维护）+ `--draft-gold` 建库模式，读数不进 CI（R-Q3）；首跑 0.889/0.667/3/3 | aa207ce |
+
+批 0-6 指向各批在 main 上的提交：原 merge 提交已随历史改写（线性化）不可达，
+所指提交的树与原 merge 相同。
 
 ### 批 14 收官叙事（2026-12-05）
 
@@ -177,13 +180,16 @@
 重构全程行为零漂移（结构批 1-13）+ 受控收尾（批 14）；每批独立合并 main、全量门槛
 （test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿）。
 
-## 三、未编号批次（2026-12-07 → 2026-12-10）
+## 3. 未编号批次（2026-12-07 → 2026-12-12）
 
-里程碑编号在 round6/7/8 内延续（见一）；下列批次在同一窗口落地，未占 M 编号。
+里程碑编号在 round6/7/8 内延续（见 §1）；下列批次在同一窗口落地，未占 M 编号。
 
 | 批次 | 主题 | 落点（merge） |
 |---|---|---|
+| b29 工程效能包 | 30 天 PR 慢度分析落产（零产品代码）：pre-commit hook 对暂存 .rs 过 rustfmt（`.githooks/pre-commit`，每台机器经 `core.hooksPath` 激活）+ test-all 四段计时行与 total 行、启动时宿主 load1>4 打 WARN（IO 饥饿假死形态——只告警不失败）+ 三条运维知识双语入档 testing.md §5.3 | 6408b9c |
+| b28 LME 宽窗读数 | 读数补全（零产品代码）：LongMemEval ×2 预算宽窗臂按对齐配方补全——QA 0.3857 → 0.4714（较 16k 窗 T 基线 +8.6pp，宽上下文正增益在第二语料复现）+ LME top-N 曲线 top-200 档落表（Mem0 基准窗口形态，QA 0.5095）；回填 testing.md §2.1 | 215485b, a478340 |
 | 跨域借鉴首批 | 30 天复盘（防返工规约五条）+ 裁决回放臂（`eval --adjudicate-replay`，prompt 改版判例遵循率行为门）+ monitor 产出遥测门 | e0401dc |
+| exposure signals | 曝光底账 + 反馈溯源键——每次用户面检索（REST `/api/search`、MCP `memory_search`）落一条带逐命中 rank 的 `memory.exposed` 事件（位置去偏所需的曝光分母），反馈事件 additive 加 `rank` / `source` 两键（分子溯源）；消费半边等信号存量；`[search] exposure_log = false` 是运维逃生舱 | e0401dc（与跨域借鉴首批同一次 merge） |
 | confidence hint | 检索低置信元信号——thin + rerank 分数门 + REST/MCP direct 的 additive `retrieval` 键（缺省门关） | 123b788 |
 | events 分级保留 | 白名单窗口清理 + 双后端 `(kind, at)` 索引（schema v26 / PG v27）+ `events.pruned` 自审计；缺省 `memory.exposed` 30d | 107aca6 |
 | quality audit | 分层抽样质量审计——dream 第十一 pass（五层 × 三布尔，纯读数）+ `dream.quality` 聚合事件 + stats 第六键（缺省关） | f2fd65f |
@@ -196,6 +202,14 @@
 | fix-me-profile | 个人设置页在无档案与鉴权关闭身份下显示说明而不跳走 | b98ff9e |
 | 历史包袱 + round9 WebUI | 历史包袱修复（OAuth refresh 回查账号态、hooks 四命令超时、集群参考栈可起、MSRV 抬到 1.91、`.env.example` 入库；未知配置键与 watch 两项本批未动，由下一行收口）+ 管理控制台整批——置信度由系统判定、不采信客户端自报（`[governance] judge_confidence`），各处范围标签友好显示，全部表单弹框走标准壳，团队与项目实体（前缀定死、名称必填且唯一、成员批量操作、项目一对一归属），订阅的事件类型可搜索多选，审计标题中文化，导出范围勾选，模型接入设置存库并经 `/app/settings` 配置，界面文案不中英混排 | c88fa97 |
 | 裁定落地（fix-followup-decisions） | 七条裁定收口：全部配置结构体拒未知键（残留键启动报错指名）；超管可读、写他人底账（读门三态 + 写面 owner 裁定单点）；集群首启竞态根治（库级引导锁 + AGE 建图同锁，生产样例换 lingtai-pg17-all）；移除 `lingtai watch`（16 → 15 子命令）；浏览器套件开跑前加脚本语法门 | 2a09ea3 |
+| 推荐批次（同分支二次合并） | 推荐批次：`/api/me/peers` 同事姓名表、`session ingest --follow` 持续采集（mtime 全精度水位线）、模型接入设置保存后热加载（五个设置槽位 chat / chat_small / embedding / reranker / vision 免重启生效，serve 进程内各 LLM 客户端槽位原地重建；本批保留的 `restart_required` 标志由下面的 fix-llm-propagation 批退役）、错误文案 l10n 裁定（协议层英文保留为面向 Agent 的契约） | 236b95f |
+| fix-peers-noauth | 同事姓名表回归修复——`/api/me/peers` 按契约在无身份时答 401（鉴权关闭形态恒如此），而工作台经 `api()` 直接取它，导致会话页与交接单页（列表与详情）被弹去 `/login`（该形态下是 404 空白页）；现改为先问身份、已登录才取，页面套件的鉴权关闭段覆盖这四个消费页，ui-verify 的沙箱规则改用真实路径（软链下的 checkout 也能跑） | 9f2a296 |
+| fix-llm-propagation | 模型接入设置跨进程传播——热加载此前只重建处理保存请求的那个进程里的槽位，其余 api 副本与 worker 要等重启才换新；现在每个 serve 进程每 30 秒从库里重读密封文档（没变不解密、不重建，设置 GET 应答前先同步），并退役 `restart_required`（GET/PUT/DELETE 不再带该字段，DELETE 答 `{}`，重启横幅与待生效角标移除） | 06e25e9 |
+| round10 webui | 系统设置页按槽位分页签（页签带来源标签、只显示当前卡片、当前页签记在网址里、切页签不丢未保存输入），重排槽加接口形态下拉（TEI / Cohere，TEI 下无模型名）；保存不再重置已存的 `format` 或弄丢配置文件里的密钥（缺席键沿用库内覆盖、没有则取配置文件基线——探测端点同规则），系统可观测位读实时状态 | 474583c |
+| fix-teams-page | 团队·项目页改为分区重绘（壳、清单、右栏与面板各自重画；面板容器只写一次）——修掉骨架卡一直转、未归属视图里「新建项目」按钮点了没反应、项目表操作列被裁切、≤ 900 px 下的横向溢出、天花板报错露出英文原文、非超管与加载失败时骨架不停、勾选框 / 搜索框丢焦点；另补首用空态、网址记团队 + 页签、紧凑筛选，以及点名阻塞项目的本地化 409 详情 | 19c1c42 |
+| fix-time-local | 工作台绝对时间按浏览器时区显示——服务端的 UTC 戳原先被十二个页面模块各自的 `fmtAt` 与 relAt 悬停标题截断后当作 UTC 墙钟显示（UTC+8 用户看到的时间慢 8 小时）；common.js 里一份共享 `fmtAt` 统一换算（无时区的戳按 UTC 读、纯日期值不动），全部消费方已迁移 | 682867c |
+| 速修第一批（fix-audit-batch1） | docs 审计后代码侧复核的第一批速修：`POST /api/capture` 请求体上限 2MB → 64 MiB（仅本路由——session-end hook 整文件上送，超 2MB 的会话原先恒 413、outbox 永久重放；上限按「整文件当单文档建索引」的实测内存放大定）；`[dream.decay_type_days.<type>]` 拒未知键；dream feedback pass 的事件改走门面、带 `run_id` 进 `/api/dream/runs`；`devlog-bootstrap.sh` 超时分支不再崩溃；session-start hook 取索引失败不留空标题 | d5021dd |
+| docs-sync-audit | 板块与代码同步审计——八对板块文档 + recipes + README / CLAUDE.md 约 330 处修订，三条被文档与注释写错的事实以实测纠正（PG advisory lock 按库隔离、无鉴权部署缺省自动审 min=0.5、经 test-all.sh 跑时容器未起是响亮红）；85 份已收口 spec 与 8 份实施 plan 归档到 `docs/archive/` 并写明生命周期；代码类改动只有注释 | d4d7ada |
 
 ---
 

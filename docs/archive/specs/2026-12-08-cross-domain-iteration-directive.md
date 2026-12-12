@@ -13,7 +13,7 @@
 
 - 范围（backlog A 桶已预答）：**砍预测器**，只做 calibrated abstention 正面路线——
   低置信检索返回元信号给 agent（建议换问法 / 走 `/api/graph`）。
-- 流程沿 2/3 项同款：spec 先行（`docs/specs/2026-12-08-*.md`）+ 断言先核（防返工
+- 流程沿 2/3 项同款：spec 先行（`docs/archive/specs/2026-12-08-*.md`）+ 断言先核（防返工
   规约第一条）+ SDD 账本（`.superpowers/sdd/`）。
 - **行为门**：本项属检索可见性改动，merge 前附行为证据（真模型多采样或调用方核实），
   四门全绿不豁免此门。

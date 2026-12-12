@@ -1404,6 +1404,76 @@ mod tests {
         }
     }
 
+    /// session-start 首段（记忆索引）的输出门：索引取得到 → 标题 + 指引 +
+    /// 目录（与直出同序）；取失败 → 不留空标题；取到但为空 → 标题与指引
+    /// 照出（零记忆部署仍引导 agent 用 memory_add）。
+    #[cfg(unix)]
+    #[test]
+    fn session_start_hook_index_header_follows_view_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // PATH 桩：`memory view` 按 STUB_VIEW 三态应答；其余子命令静默成功
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("lingtai");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+if [ "$1" = memory ] && [ "$2" = view ]; then
+  case "$STUB_VIEW" in ok) echo stub-index;; fail) exit 3;; esac
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.path().join("session-start.sh");
+        fs::write(&script, HOOK_SESSION_START).unwrap();
+
+        let run = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(&script)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("LINGTAI_USER", "u7")
+                .env("STUB_VIEW", mode)
+                .output();
+            let Ok(out) = out else {
+                return None; // bash 缺席：跳过（非 unix 形态）
+            };
+            assert!(out.status.success(), "hook 恒退出 0");
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        const HEADER: &str =
+            "【LingTai 记忆索引】以下为此前沉淀的记忆目录（episodic/semantic/procedural）。";
+        const HINT: &str = "需要详情时调用 MCP 工具 memory_search / memory_get；用户要求记住某条时调用 memory_add。";
+
+        let Some(ok) = run("ok") else {
+            return;
+        };
+        assert_eq!(
+            ok,
+            format!("{HEADER}\n{HINT}\nstub-index\n"),
+            "取到索引：标题、指引、目录依次三行"
+        );
+
+        let Some(fail) = run("fail") else {
+            return;
+        };
+        assert!(
+            fail.is_empty(),
+            "取失败：不得留空标题（静默退出）：{fail:?}"
+        );
+
+        let Some(empty) = run("empty") else {
+            return;
+        };
+        assert_eq!(
+            empty,
+            format!("{HEADER}\n{HINT}\n"),
+            "索引为空：只出标题与指引两行"
+        );
+    }
+
     #[test]
     fn claude_code_install_merges_into_existing_user_config() {
         let (_d, home) = td();

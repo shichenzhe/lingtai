@@ -2472,6 +2472,7 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[dream.link]",
         "[dream.entity_graph]",
         "[dream.feedback]",
+        "[dream.decay_type_days.episodic]",
         "[search]",
         "[search.type_weights]",
         "[governance]",

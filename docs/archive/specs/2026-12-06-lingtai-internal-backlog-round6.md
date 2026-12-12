@@ -14,7 +14,7 @@
 | 差距实质 | 生产写入路径（Rewrite 触发软失效已有）缺「新事实与既有同槽事实」的自动检测——同槽矛盾现在只靠 dream on-write cross_check（矛盾向）覆盖，「同槽换值」（同主体同槽位的新值）不是矛盾但需要取代语义 |
 | 形态（裁定点 R6-A-1） | 候选挂点：① dream 新 pass（supersession）；② on-write cross_check 的第六裁决（`supersede` 已有裁决值——扩 its 判定面）；③ serve 写入门前置钩子。成本面：每条写入一次 LLM 判定（须 `[llm.chat]` 在场 + 配置键可选 + 缺省关零漂移——extract_on_add 先例） |
 | 风险 | 中（代码批 + LLM 成本门槛设计 + false-positive 面——StaleBench 实测 live ~10% FP，生产面需更保守判据如年份/时间约束） |
-| **裁定（2026-12-06）** | **挂点 = ② on-write cross_check 第六裁决**（用户裁定；`supersede` 裁决值已存在，扩其判定面）——**落地（b26/M105，2026-12-07）** ✅：prompt v2 同槽教义（同主体同槽位+event_date 时间先后，JSON 契约不动）+ `event_date_of` 底账回溯（resolve_pointer，无指针/反解不出→null 不回落行时间）+ 时间倒挂硬守卫（双在场且旧晚于新→降级 new_suspect 人审；单方向硬拦）；骑 audit_on_write 零增量 LLM 成本；test-all rc=0 + accept-m3 全臂绿（PG 段真跑）。spec: docs/specs/2026-12-06-lingtai-m105-supersede-crosscheck-design.md |
+| **裁定（2026-12-06）** | **挂点 = ② on-write cross_check 第六裁决**（用户裁定；`supersede` 裁决值已存在，扩其判定面）——**落地（b26/M105，2026-12-07）** ✅：prompt v2 同槽教义（同主体同槽位+event_date 时间先后，JSON 契约不动）+ `event_date_of` 底账回溯（resolve_pointer，无指针/反解不出→null 不回落行时间）+ 时间倒挂硬守卫（双在场且旧晚于新→降级 new_suspect 人审；单方向硬拦）；骑 audit_on_write 零增量 LLM 成本；test-all rc=0 + accept-m3 全臂绿（PG 段真跑）。spec: docs/archive/specs/2026-12-06-lingtai-m105-supersede-crosscheck-design.md |
 
 ### R6-B：b16 sensitive 零产出根修（redact 粒度）
 
@@ -81,6 +81,6 @@
 - testing.md §2.1（supersession 臂 honest limits / LongMemEval 宽窗臂缺口 / 218 行 productizing 记档）
 - .superpowers/sdd/2026-12-06-lingtai-encode-quality-eval/progress.md（b16 观察项原文）
 - round3 spec §七回标（HEAMS 押后裁定原文）
-- 本轮盘点 grep 面：docs/testing.md + docs/specs/*（follow-up/后续批/wave 2/观察项/递延 全词扫描）
+- 本轮盘点 grep 面：docs/testing.md + docs/archive/specs/*（follow-up/后续批/wave 2/观察项/递延 全词扫描）
 - 30 天 PR 慢度分析（2026-12-06：50 merge 时长/提交节奏统计 + merge 正文冲突标记统计 + SDD 账本 fmt 回合频次 + hook 基建核查）→ R6-D
 - 记忆 accept-m3-psql-shim-and-io-starvation（IO 饥饿挂死实证 + psql 垫片命令全文）→ R6-D-③

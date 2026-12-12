@@ -129,7 +129,7 @@ schema 单源（`#[tool]` + schemars）自动扩两 optional 属性——旧客�
 - docs/architecture.md：检索管线段补 tags 候选过滤一行（复用 NOT 收口模式）；query_ir 段补 tags 谓词。
 - docs/testing.md：无需专节（等价矩阵既有格式覆盖）；如有矩阵表则加行。
 - README：无（参数级变更不进 README）。
-- backlog 回标：docs/specs/2026-12-06-lingtai-competitor-gap-round4.md R4-B1/B2 勾「已落地」。
+- backlog 回标：docs/archive/specs/2026-12-06-lingtai-competitor-gap-round4.md R4-B1/B2 勾「已落地」。
 
 ## 7. 实施序
 

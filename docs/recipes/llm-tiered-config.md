@@ -52,7 +52,7 @@ dims = 1024                                    # 必须与实际输出一致，�
 # ════════ dream 离线提炼 ════════
 
 [dream]
-schedule_secs = 3600                           # 每小时一轮十 pass
+schedule_secs = 3600                           # 每小时一轮十一 pass
 default_user = "default"                       # 缺省即 "default"，不写也行；
                                                 # 写了须与 CLI 侧同值
 audit_on_write = true                          # 写入时矛盾对账（走小模型）
@@ -70,8 +70,11 @@ interval_secs = 300
 quiet_secs = 120                               # mtime 静默窗：正在写的文件下轮再看
 
 [ingest.roots]
-docs = ["~/notes", "~/workspace/project-docs"] # key = agent 名，值 = 路径数组；
-                                                # 键存在即取代默认根（.md 与 .pdf）
+docs = ["/home/<user>/notes", "/home/<user>/workspace/project-docs"]
+                                                # key = agent 名，值 = 路径数组；须写绝对路径——
+                                                # `~` 不展开，写 "~/notes" 会被当成不存在的目录
+                                                # 跳过（启动时一条 warn）；键存在即取代默认根
+                                                # （.md 与 .pdf）
 ```
 
 ## 2. 客户端 ~/.lingtai/config.toml

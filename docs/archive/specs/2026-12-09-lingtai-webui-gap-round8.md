@@ -135,4 +135,4 @@
 
 - 2026-12-09 会话「Web 端功能齐全度对照」分析：16 页 + 3 Rust 保留页逐面盘点（探索报告）+ round1/2/7 三份账本考古 + `governance.rs`/`backup.rs`/`metrics.rs`/api.md 逐项契约核实
 - 业界参照面：Langfuse（audit log/settings/ingestion runs）/ Supabase（backups 页/角色裁剪导航）/ Mem0·OpenMemory·Basic Memory（Add memory/feedback）/ Grafana（admin settings 白名单脱敏）/ GitHub（audit log/导航裁剪）
-- round7 账本（编号占用与回标格式先例）：docs/specs/2026-12-06-lingtai-webui-gap-round7.md
+- round7 账本（编号占用与回标格式先例）：docs/archive/specs/2026-12-06-lingtai-webui-gap-round7.md

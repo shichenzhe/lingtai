@@ -8,7 +8,7 @@
 
 **Tech Stack:** GitHub Actions（matrix + container ubuntu:22.04 锁 glibc 2.35）、POSIX sh、PowerShell 5+、python3 http.server（本地测试模拟）。
 
-**Spec:** `docs/specs/2026-11-29-lingtai-m90-install-releases-design.md`（裁定 R-M90-1..8；实施时与计划同读）
+**Spec:** `docs/archive/specs/2026-11-29-lingtai-m90-install-releases-design.md`（裁定 R-M90-1..8；实施时与计划同读）
 
 ## Global Constraints
 
@@ -323,7 +323,7 @@ git commit -m "feat(m90): install.ps1 Windows 安装器——irm|iex 形态/Get-
 ```yaml
 # M90 发布管线：tag push v* → 5 target 构建 + 冒烟 → Release（6 资产）。
 # workflow_dispatch = dry-run（构建+冒烟，不上传）——首次发布与矩阵变更前先手动跑。
-# 设计: docs/specs/2026-11-29-lingtai-m90-install-releases-design.md（R-M90-3/4/5/7/8）
+# 设计: docs/archive/specs/2026-11-29-lingtai-m90-install-releases-design.md（R-M90-3/4/5/7/8）
 name: release
 
 on:

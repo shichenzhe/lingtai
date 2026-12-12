@@ -77,7 +77,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -124,6 +124,11 @@ use users::{
 /// `/api/*` 响应头名：`x-lingtai-storage: sqlite|postgres`。
 pub(crate) const STORAGE_HEADER: &str = "x-lingtai-storage";
 
+/// `POST /api/capture` 独享的请求体上限（64 MiB）：session-end hook 上送原始
+/// JSONL 整文件（不切段），axum 缺省 2MB 会把长会话恒拒 413；其余端点仍沿
+/// 缺省上限。整文件按单条底账行建索引，内存峰值随文件增大（最坏约 30 倍）。
+pub(crate) const CAPTURE_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// `/api/*` 路由树。`rate_stack`：
 /// `Some` → 尾层挂限流中间件（一层覆盖本树全部路由；per-token 与
 /// anon-IP 分流在中间件内做，token 提取不依赖 handler 的 guard）；
@@ -152,7 +157,12 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         )
         .route("/api/memories/{id}/versions", get(versions))
         .route("/api/memories/{id}/rollback/{version_no}", post(rollback))
-        .route("/api/capture", post(capture))
+        // 请求体上限只在本路由放宽（[`CAPTURE_MAX_BODY_BYTES`]——上限
+        // 须先于 Json 提取器进入请求扩展，故挂路由内层）
+        .route(
+            "/api/capture",
+            post(capture).layer(DefaultBodyLimit::max(CAPTURE_MAX_BODY_BYTES)),
+        )
         .route("/api/index", get(index_view))
         // （spec §六）到期目录——已触发未 ack 行列表（CLI
         // `lingtai due` 经 RestBackend 中继的数据源，hooks 第三段注入）。

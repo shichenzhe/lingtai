@@ -8,7 +8,7 @@
 
 **Tech Stack:** axum 现有栈 + sha2（既有）+ ulid（既有）；**零新依赖**（不引 jsonwebtoken，沿 R-M8-2 手写精神）。
 
-**Spec:** `docs/specs/2026-11-28-lingtai-m73-mcp-oauth-design.md`（R-M73-1..8 裁定表是唯一权威；本 plan 是其论证展开）
+**Spec:** `docs/archive/specs/2026-11-28-lingtai-m73-mcp-oauth-design.md`（R-M73-1..8 裁定表是唯一权威；本 plan 是其论证展开）
 
 ## Global Constraints
 

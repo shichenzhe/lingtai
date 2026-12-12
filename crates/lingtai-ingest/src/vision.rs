@@ -1,5 +1,5 @@
 //! docs 摄取内嵌图片 VLM 描述（spec
-//! docs/specs/2026-11-28-lingtai-m82-llm-model-split-design.md §3.2）。
+//! docs/archive/specs/2026-11-28-lingtai-m82-llm-model-split-design.md §3.2）。
 //!
 //! 纯文本后处理：解析 markdown `![alt](rel)` 引用 → 读图 →（缓存查）
 //! → 预处理（长边 1568 缩放 + JPEG q85）→ describer →

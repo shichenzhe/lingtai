@@ -1,6 +1,6 @@
 # 裁决回放臂设计（`lingtai eval --adjudicate-replay`）
 
-> 2026-12-08 批次 spec。来源：跨域借鉴待办第 2 项（docs/specs/2026-12-07-cross-domain-borrowing-backlog.md §三；B 桶约束「滚动补充 + 留出集纪律」）。
+> 2026-12-08 批次 spec。来源：跨域借鉴待办第 2 项（docs/archive/specs/2026-12-07-cross-domain-borrowing-backlog.md §三；B 桶约束「滚动补充 + 留出集纪律」）。
 > 裁决链与实现进度见 `.superpowers/sdd/2026-12-08-adjudication-replay/`。
 
 ## 一、背景与目标
