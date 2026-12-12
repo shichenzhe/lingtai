@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::auth;
 use crate::governance;
 use crate::run::{
-    effective_auth_identities, effective_auth_token, reject_removed_auth_section, warn_open_bind,
+    effective_auth_identities, effective_auth_token, rate_limit_log_plan,
+    reject_removed_auth_section, warn_open_bind,
 };
 use crate::session_summary;
 use crate::storage::{
@@ -2324,6 +2325,22 @@ async fn effective_auth_identities_validates_ldap_section_at_startup() {
             .is_some(),
         "合法 [auth.ldap] + auth_token 装配出身份表"
     );
+}
+
+/// 限流启动日志的分流表（纯函数）：返回 (打 per-token enabled /
+/// 打 anon enabled / 打「鉴权关闭」warn)。鉴权关闭时 anon 窗根本不
+/// 挂载、per-token 窗只对带凭证的请求计数——不得再按配置键打
+/// 「enabled」。
+#[test]
+fn rate_limit_log_plan_truth_table() {
+    use rate_limit_log_plan as plan;
+    assert_eq!(plan(300, 0, true), (true, false, false));
+    assert_eq!(plan(0, 60, true), (false, true, false));
+    assert_eq!(plan(300, 60, true), (true, true, false));
+    assert_eq!(plan(300, 60, false), (false, false, true));
+    assert_eq!(plan(0, 60, false), (false, false, true));
+    assert_eq!(plan(300, 0, false), (false, false, true));
+    assert_eq!(plan(0, 0, false), (false, false, false));
 }
 
 /// DB 双源身份装配（R-M15-2）：无 auth_token → None（无鉴权零漂移）；

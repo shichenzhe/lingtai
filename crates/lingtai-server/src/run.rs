@@ -236,6 +236,23 @@ pub(crate) async fn effective_auth_identities(
     )))
 }
 
+/// 限流启动日志的分流表：返回 (打 per-token enabled, 打 anon enabled,
+/// 打「鉴权关闭」warn)。anon 窗包在鉴权中间件外层、只在鉴权开启时
+/// 挂载；per-token 窗对无凭证请求直通——鉴权关闭时按配置键打
+/// 「enabled」与实际挂载面不符。
+pub(crate) fn rate_limit_log_plan(
+    per_min: u64,
+    anon_per_min: u64,
+    auth_on: bool,
+) -> (bool, bool, bool) {
+    let any = per_min > 0 || anon_per_min > 0;
+    (
+        any && auth_on && per_min > 0,
+        any && auth_on && anon_per_min > 0,
+        any && !auth_on,
+    )
+}
+
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// ）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
 /// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、衰减级
@@ -515,6 +532,12 @@ fn wire(
     // ldap 已配置 → 身份表开 login 免鉴权放行位（中间件
     // 据此放行 POST /api/auth/login 与 POST /login；未配置恒关——
     // /api/auth/login 中间件面 404，零漂移）。管道本体在 login.rs。
+    // 限流启动日志按实际挂载面分流（identities 在下面被 move，先取）
+    let (log_per_token, log_anon, warn_auth_off) = rate_limit_log_plan(
+        cfg.server.rate_limit_per_min,
+        cfg.server.rate_limit_anon_per_min,
+        identities.is_some(),
+    );
     let identities = match (identities, ldap_cfg.is_some()) {
         (Some(ids), true) => Some(ids.with_ldap_login()),
         (ids, _) => ids,
@@ -531,23 +554,35 @@ fn wire(
     let rate_limiter =
         (cfg.server.rate_limit_per_min > 0 || cfg.server.rate_limit_anon_per_min > 0).then(|| {
             let per_token = (cfg.server.rate_limit_per_min > 0).then(|| {
-                tracing::info!(
-                    per_min = cfg.server.rate_limit_per_min,
-                    "rate limit enabled (per-token fixed window)"
-                );
+                if log_per_token {
+                    tracing::info!(
+                        per_min = cfg.server.rate_limit_per_min,
+                        "rate limit enabled (per-token fixed window)"
+                    );
+                }
                 Arc::new(rate_limit::RateLimiter::new(cfg.server.rate_limit_per_min))
             });
             let anon = (cfg.server.rate_limit_anon_per_min > 0).then(|| {
-                tracing::info!(
-                    per_min = cfg.server.rate_limit_anon_per_min,
-                    "rate limit enabled (anon per-IP fixed window)"
-                );
+                if log_anon {
+                    tracing::info!(
+                        per_min = cfg.server.rate_limit_anon_per_min,
+                        "rate limit enabled (anon per-IP fixed window)"
+                    );
+                }
                 Arc::new(rate_limit::RateLimiter::new(
                     cfg.server.rate_limit_anon_per_min,
                 ))
             });
             Arc::new(rate_limit::RateLimitStack::new(per_token, anon))
         });
+    if warn_auth_off {
+        tracing::warn!(
+            "rate limit keys set but auth is off: the anon per-IP window is not mounted \
+             (it wraps the auth middleware) and the per-token window only counts requests \
+             that present a credential; set [server] auth_token to enforce, or remove \
+             rate_limit_per_min / rate_limit_anon_per_min"
+        );
+    }
     // 认证失败节流器（M101 C5）：恒有实例（审计中间件挂载与否由
     // identities 决定，stats auth 段恒直读）
     let auth_fail = Arc::new(rate_limit::AuthFailThrottle::new());
