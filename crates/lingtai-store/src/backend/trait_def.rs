@@ -1076,10 +1076,10 @@ pub trait StoreBackend: Send + Sync {
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool>;
 
     /// 用户档案更新（v24）：`display_name` / `email` 逐字段独立——
-    /// `None` = 不改；`Some("")` = 清空；`Some(v)` = 设值。行不存在 →
-    /// `Ok(false)`（[`Self::set_user_admin`] 同款 bool；REST 404 由调用
-    /// 方前置 get_user 收口）。档案是人读元数据：认证/授权/审计语义均
-    /// 不参与。
+    /// `None` = 不改；`Some("")` = 清空（落 NULL，读回 `None`，不存
+    /// 空串——两后端同口径）；`Some(v)` = 设值。行不存在 → `Ok(false)`
+    /// （[`Self::set_user_admin`] 同款 bool；REST 404 由调用方前置
+    /// get_user 收口）。档案是人读元数据：认证/授权/审计语义均不参与。
     async fn update_user_profile(
         &self,
         username: &str,
