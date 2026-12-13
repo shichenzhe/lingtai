@@ -1,29 +1,32 @@
 //! LDAP login REST 壳（传输面驻留件）：管道核心 [`login_core`] 六步
-//! （label clamp → 未配置 404 → 白名单 → LDAP 验证 → users 三分支 →
-//! 发 token + 审计）已迁 lingtai-identity（`login` 模块），三面
+//! （label clamp → 未配置 404 → 白名单 → 失败限流 + LDAP 验证 → users
+//! 三分支 → 发 token + 审计）已迁 lingtai-identity（`login` 模块），三面
 //! （REST 本壳 / Web UI 表单壳 [`crate::auth::login_submit`] / CLI 经
 //! REST）共用单点。本模块驻留 REST 传输壳：serde body 提取（拒收收
 //! 成值——「未配置 → 404」优先于「缺字段 → 422」）、状态码映射与
 //! [`LoginDenied`]/[`LoginCtx`]/[`login_core`] 转发（UI 表单壳与挂载
-//! 面消费同路径）。
+//! 面消费同路径），以及两个传输面共用的限流上下文装配（[`login_guard`]）。
 //!
 //! 管道序与安全铁则（密码三不进——不进日志/审计 payload/错误消息）
 //! 见 lingtai-identity `login` 模块。
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::http::{HeaderMap, request::Parts};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-use crate::AppState;
+use lingtai_identity::login_throttle::LoginGuard;
 
-pub use lingtai_identity::login::{LoginCtx, LoginDenied, LoginGuard, login_core};
+use crate::AppState;
+use crate::rate_limit::peer_ip;
+
+pub use lingtai_identity::login::{LoginCtx, LoginDenied, login_core};
 
 /// `POST /api/auth/login` 入参（`label` 可缺省——空白/缺省 → "login"；
 /// CLI 传 hostname 标签；`expires_in_secs`（u64 可选——0/缺省 = 永久；
@@ -45,15 +48,6 @@ struct LoginGranted {
     username: String,
     token: String,
     created: bool,
-}
-
-/// 连接对端地址（`ConnectInfo` extension）；请求没带这个 extension
-/// （oneshot 等测试形态）就是 `None`。
-pub(crate) fn peer_ip(parts: &Parts) -> Option<IpAddr> {
-    parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip())
 }
 
 /// 这次登录请求的限流上下文：对端地址 + 受信代理带来的 `X-Forwarded-For`
@@ -113,7 +107,7 @@ pub(crate) async fn login_rest(
     // 与管道同口径 trim（core 内建号/审计用的是 trim 后值——响应回显
     // 不带边界空白）
     let username = username.trim().to_string();
-    let guard = login_guard(&st, peer_ip(&parts), &parts.headers, "rest");
+    let guard = login_guard(&st, peer_ip(&parts.extensions), &parts.headers, "rest");
     let ctx = LoginCtx::new(st.ldap_verifier.clone(), Arc::clone(&st.lt.store), guard);
     match login_core(&ctx, &username, &password, &label, ttl_secs).await {
         Ok((token, created)) => (

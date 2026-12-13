@@ -342,7 +342,7 @@ pub(crate) fn login_route(
               form: Result<Form<LoginForm>, FormRejection>| {
             login_submit(
                 st,
-                crate::login::peer_ip(&parts),
+                crate::rate_limit::peer_ip(&parts.extensions),
                 parts.headers,
                 form,
                 cookie_secure,
