@@ -217,6 +217,7 @@
 | 奥卡姆退役批 A（occam-a-retire-inert） | dream 的 decay / quality 两个 pass 退役（纯删除）：十一 pass 收为九个，配置删 `decay_soft_days` / `decay_hard_days` / `quality_sample` 与 `decay_type_days` 子表（存量配置带这些键时启动报错指名），存储契约删 `stale_memories` / `adjust_confidence` / `random_active_by_type`；stats 的 dream 段六键保留、退役两键恒 null 不再回放；调度器无 chat 时不设门——循环存活是模型接入热加载的消费者（执行中改判，spec §3.4）；as-of 经审阅改裁保留。连带落档批 J（`occurred_at`）的 spec 与实施计划。合并点全量门 2244 / 0、浏览器级 627 / 627 | 55e99968 |
 | 会话结束 hook 根治（feat/session-end-hook-flush） | 审计第三批设计稿的方案 C 落地：SessionEnd hook 只把会话文件路径登记进 `~/.lingtai/spool/`（垫片恒退出 0、不读会话文件），脱离会话的后台进程 `lingtai session flush --drain` 走与 `session ingest` 同一段代码投递，同键幂等收敛；失败分三类（瞬时：退避八轮后放弃、跨触发计满五次进 `failed/`；鉴权：整轮收手、留队；永久：直接隔离并附原因）；认领制保证一次投递只动自己那一份；旧版 `outbox/` 的整文件载荷自动转送；`session-start.sh` 开头补送上次放弃的；`lingtai doctor` 接脚本漂移提示与队列积压；三轮独立审查（20 + 13 + 12 条）全部处置。合并点全量门 2339 / 0；真模型实验 E-A / E-C 没跑 | 0f9027db |
 | occurred_at（奥卡姆批 J 一级） | 业务发生时间——`memories.occurred_at`（SQLite v28 / PG v29）；encode 取会话事件时间、upgrade 取簇最早、promote 与 audit 继承；`MemoryDto.occurred_at`；`since` / `until` 换轴到发生时间（`COALESCE(occurred_at, created_at)`）；镜像导出往返；eval `--qa-context-date` 改读列（指针回溯退役）；行为门 A / B / C 读数见 testing.md §2.6。合并点全量门 2362 / 0、验收 ALL PASS | 68146600 |
+| 速修第五批（fix-audit-batch5） | 登录失败限流与审计：按账号（10 次）与客户端地址（30 次）两个独立维度的滑动窗（15 分钟），配了 `[auth.ldap]` 即生效；到阈值答 429 且不外呼 LDAP；判定即占位，并发突发时真去验凭证的次数不超过阈值；每次真做了凭证校验的失败落一条 `user.login_failed`（`blocked_by` 标出落定时已到阈值的维度，不含口令）；认证失败审计中间件跳过登录端点（登录端点的 401 恒为口令错）；CLI 分辨两种 429。两路独立审查的处置、对标业界与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十三。合并点全量门 2407 / 0 | dc1ee92f |
 
 ---
 
