@@ -145,6 +145,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 - **SQLite** 经 `PRAGMA user_version` 记版本；**PG** 经 `schema_migrations` 表（单行，记当前版本）。当前 schema 版本 = **SQLite 28 / PG 29**。
 - 迁移内建于 connect/启动，且**历史链已截断**（项目从未发过版本）：新库一步建到当前全形；停在中间版本的库被**拒绝——须重建**（不再提供升级路径）；处于当前版本的库走结构自愈。**升级 lingtai = 换二进制 + 重启**——没有手工迁移步骤（迁移账见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.2）。
+- **升级须知——2026-12-13 起删除的配置键**（检索反馈线退役，奥卡姆批 B）：配置里仍带 `[dream.feedback]` 段、`search.exposure_log` 或 `governance.auto_invalidate` 的，**启动失败**——TOML 解析被拒、错误指名键名（残留段报 ``unknown field `feedback` ``）。升级前先删掉这些行；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。同批另摘除两个 MCP 工具——缓存了旧工具清单的 MCP 客户端须重连才刷新（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
 - **降级守卫**：由更新版本 LingTai 创建的库（记账版本高于本二进制）在 connect 即拒绝、明确报错，版本号绝不向下回写——勿把旧二进制指向新库。
 - **客户端 / serve 版本偏差**：wire 上的加键是单向的——旧 serve 会静默丢弃新客户端发来的 `occurred_at` 键，新客户端读旧 serve 则拿到空的 `occurred_at`（而非承诺的 RFC3339 UTC 值）。schema 守卫已禁止同库混版本，这里说的只是客户端对远端 serve 的偏差。先升 serve，再升客户端（`lingtai local`、MCP direct）。
 - **首连引导锁（PG）**：全新库或待引导库上多个实例同时启动时，建扩展 + 迁移在库级 advisory lock 内串行执行（键按库 OID 派生，同实例上它库的首启互不阻塞，与单写者守卫锁是两把锁）。已到当前版本且扩展齐的库不取锁，启动路径不变。等锁窗口缺省 120 秒，耗尽即明确报错并点名持锁会话（`首启引导锁等待超时`）——另一实例正在初始化时稍后重启即可，持锁连接滞留时清掉该会话再重启。`graph_backend = "age"` 的建图取同一把锁。残余边界：已到当前版本的库上，DBA 手动 DROP 对象后多实例同时重启触发的自愈重建仍可能撞唯一约束——失败方 fail-closed 退出，重启即收敛。
@@ -207,7 +208,7 @@ rmcp 3.12 升级起，streamable-http MCP 入口缺省校验请求 **Host** 头�
 per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POST /api/users/{u}/purge`（仅超管；body `{"scope":"memories"|"full"}`，缺省 memories）；CLI `lingtai memory export --owner <u>` 是导出的 sqlite 本地直读对齐面。建议顺序：
 
 1. **先 export**（Art.20 可携带权——删除前先归档导出件）：`?format=jsonl` 机器可读全字段形态、`md` 人类可读形态；bundle 覆盖全 status——pending/conflict/archived 含。
-2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流只做匿名化（把 `actor` 与白名单 payload 的 `username` 键改写为 `human:purged:<sha8>`）、purge 不删任何事件行——唯一会删 events 的是独立的 `[events_retention]` 白名单（§8，缺省对 `memory.exposed` 开 30 天）。幂等——重跑答全 0 计数 + 再落一条 tombstone。
+2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流只做匿名化（把 `actor` 与白名单 payload 的 `username` 键改写为 `human:purged:<sha8>`）、purge 不删任何事件行——唯一会删 events 的是独立的 `[events_retention]` 白名单（§8，缺省对已退役的 `memory.exposed` 开 30 天——检索不再写该事件，缺省项只为排空存量）。幂等——重跑答全 0 计数 + 再落一条 tombstone。
 3. **离职终态** = purge **再** 既有 `DELETE /api/users/{u}`（DELETE 级联 user_tokens/scope_acl；只 purge 不删号 = 账号行保留的「重置」语义）。
 4. **tombstone 查证**：每次 purge 在同事务落一条 `user.purged` 事件行（actor = 操作超管；payload = scope + 十一键 counts + `username_purged` = `human:purged:<sha8>`）——合规用的处理记录；双后端查 events 表即得，如 `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"`（PG：events 表同谓词）。
 5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即收敛。
@@ -279,7 +280,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 5. 清理可观测面 = `transcripts.purged` 事件（payload：purged/retention_days/batch）。
 6. per-user `full` 档抹除（§6.3）仍物理删 transcripts（含 tombstone 行）——两机制正交。
 
-**events 分级保留**是与之并列的另一条循环（`[events_retention]`）：缺省开启，每 86400 秒一轮（钳 ≥600），白名单制——缺省仅 `"memory.exposed" = 30`（每次面向用户的检索落一行，是写入大头）；未列入白名单的 kind（含 `user.purged`、`transcripts.purged` 等审计类）永久保留，列入但天数为 0 的 kind 也不清。本轮实际删了行的每个 kind 各落一条 `events.pruned` 事件（actor `retention`；payload 为 kind / deleted / before / retire_days）。对象、节奏与开关都独立于 transcripts 保留（`enabled = false` 即停）；键表见 [configuration.md](configuration.zh-CN.md)。
+**events 分级保留**是与之并列的另一条循环（`[events_retention]`）：缺省开启，每 86400 秒一轮（钳 ≥600），白名单制——缺省仅 `"memory.exposed" = 30`（已退役的检索曝光种类——检索不再写入，缺省项只为把库里存量排空：升级后 30 天内清完；自定义过 `retire_days` 的部署整表替换了缺省表，存量不会被自动清）；未列入白名单的 kind（含 `user.purged`、`transcripts.purged` 等审计类）永久保留，列入但天数为 0 的 kind 也不清。本轮实际删了行的每个 kind 各落一条 `events.pruned` 事件（actor `retention`；payload 为 kind / deleted / before / retire_days）。对象、节奏与开关都独立于 transcripts 保留（`enabled = false` 即停）；键表见 [configuration.md](configuration.zh-CN.md)。
 
 ## 9. 边界与待人工验收
 

@@ -528,7 +528,7 @@ B-3——查询改写出时间窗的 253 题（`none 1733 / abs 246 / rel 7`；�
 
 带日期命中的占比：探针 top-5 命中的去重记忆行 940 条，其中发生时间 ≠ 创建时间的 940 条。
 
-**行为门 C——工具描述驱动的 Agent 行为**。无头 `claude -p`，只挂 `lingtai` 这一个 MCP 服务（`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`，`--max-budget-usd 0.5`），每个场景五份采样。每份采样的 `system/init` 事件都核过：只挂 `lingtai`、十四件工具、没有 skills 与 slash commands。工具描述里不带示例值，所以 C1 只有在 Agent 自己带上发生时间时才会过。
+**行为门 C——工具描述驱动的 Agent 行为**。无头 `claude -p`，只挂 `lingtai` 这一个 MCP 服务（`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`，`--max-budget-usd 0.5`），每个场景五份采样。每份采样的 `system/init` 事件都核过：只挂 `lingtai`、十四件工具（测量时的件数——其中两件已于 2026-12-13 随反馈线退役，现行件数见 [api.zh-CN.md](api.zh-CN.md) §3）、没有 skills 与 slash commands。工具描述里不带示例值，所以 C1 只有在 Agent 自己带上发生时间时才会过。
 
 | 场景 | 通过线 | 读数 | 判定 |
 |---|---|---|---|
@@ -579,18 +579,17 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 ### 3.3 特性族清单
 
-**代表性摘录，非穷尽**——完整覆盖面以 `test-all` 输出为准；每里程碑新增的测试族记入 SDD 账本（§6）。早期五族保留原貌：
+**代表性摘录，非穷尽**——完整覆盖面以 `test-all` 输出为准；每里程碑新增的测试族记入 SDD 账本（§6）。早期五族保留原貌（反馈族已于 2026-12-13 退役，替换为其防复活锁）：
 
 - **提案族**——PG 真库参数化双后端矩阵同载：
   - propose 校验链：缺目标 / 目标非 active / 提案嵌套提案 / 单开提案互斥 / 成功形态逐字段；
   - apply 单事务——edit：版本链快照+全量改写+提案归档；deprecate：目标置 conflict；
   - 驳回零副作用；
   - 目标 archived 双拒（propose 与 apply 均拒）。
-- **反馈族**：
-  - core 门面——枚举校验 / 缺目标 NotFound / 事件行形态：kind、payload 键含缺省 null 的 `query`、actor；
-  - serve 路由族——采集门与错误码矩阵、reader 门 403、无鉴权 actor 回落 `x-lingtai-actor`、summary 聚合正确性：计票 / 净负排序 / 时间窗 / scope 前缀 / limit 截断 / 可见性过滤；
-  - MCP wire——tools/list 第八件在列（总数现锁十四件，含 `reminder_ack` 与 `handoff_*` 三件）、direct 面 owner 门三态带事件回读、rest 中继 wiremock 契约锁定；
-  - 事件写入本身走既有双后端 `append_event` 公共路径——无新 SQL 面。
+- **反馈面退役锁（原「反馈族」——反馈线已于 2026-12-13 退役，采集 / 聚合 / 隔离的用例随之删除；留下的是防复活锁）**：
+  - serve `tests/retired_feedback.rs`——检索不落 `memory.exposed` 事件；两条退役 REST 路由带凭证答路由层 404（空响应体），凭响应体与应用层「目标不存在」的 404 区分；`/api/stats` 无 `feedback` 段、无 `auto_review.feedback_rejected`，`invalidation.by_feedback` 作为历史读数保留；
+  - MCP wire——`tools/list` 在三个 wire 文件（direct / rest / smoke_stdio）里都锁十二个名字；未知工具名答错误而非 panic（smoke_stdio）；
+  - 配置——`crates/lingtai-server/src/config/tests.rs` 的 `retired_feedback_keys_are_rejected`：三个退役键各令 TOML 解析失败并指名键。
 - **transcripts 检索族**：
   - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数语义含中文；空集。
   - serve 路由族 `tests/transcripts_list.rs` 十例——超管全量列表+过滤栈；无鉴权全量+owner 入参可用；q 大小写不敏感+% 字面；普通用户 owner 硬门入参无视；空串参数与非法 RFC3339 → 400；limit 钳 1/100+offset 窗口；裸数组摘要投影不出 content；既有行 id 下钻零回归；`X-Total-Count` 头按整条过滤栈计数、不随 limit 变。
@@ -654,8 +653,8 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 
 当初支撑归档的 cargo 覆盖：
 
-- dream 专测 10 文件（九个 pass；文件为各 pass 套件加 cross_check / redact）；
-- MCP 测试 4 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge`）；
+- dream 专测 10 文件（八个 pass；文件为各 pass 套件加 cross_check / redact）；
+- MCP 测试 5 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge` + 交接单工具双形态 wire 件 `handoffs`）；
 - `tests/{handoffs,project_team}.rs`；
 - cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。会话结束 hook 的待发队列另有 `session_flush_e2e.rs`（真二进制：登记即唤起脱离的后台投递、待发封顶、空队列不起投递进程、hook 脚本行为、真 hook 脚本 + 真 serve 的端到端、`--drain --config` 读到 `[llm.vision]` 时的图片描述接线（最小 HTTP 应答器当视觉端点与 serve）；同文件用例串行——新构建二进制的首次执行检查会拖慢进程创建）。
 

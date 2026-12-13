@@ -223,9 +223,6 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.audit_sample` | 20 | 每轮随机抽查的 active episodic 条数；0 = 纠错级关 |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
-| `dream.feedback.rejected_floor` | 0 = 关 | 反馈隔离级：`window_days` 窗口内同一记忆的 `memory.feedback` rejected 信号按 **distinct actors** 去重达此阈 → Active 行置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复；游标滞回防拉锯）。0 = 整级关（缺省零漂移——负反馈维持纯观测现状） |
-| `dream.feedback.actors_floor` | 2 | 同判据的 distinct actor 下限（防围剿：单 actor 再多 rejected 也不隔离） |
-| `dream.feedback.window_days` | 7 | 信号新鲜度窗——窗外 rejected 不计（陈年信号不能翻案） |
 | `dream.redact` | true | LLM 管道双重过滤（输入侧：transcript 文本先脱敏再送出；产出侧：产出的记忆 title/body 入库前再脱敏）；false = 直通——此时送 LLM 的与落库的都是未脱敏全文 |
 | `dream.audit_on_write` | true | on-write audit 矛盾钩子（encode 每条新记忆的同 scope 横向对账）；false = 钩子整体短路 |
 | `dream.profile` | true | 画像级开关（逐 owner 的 user/feedback 聚合） |
@@ -251,12 +248,11 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值。消费点只有一处：`POST /api/memories/upsert-by-source` 的**新 source 分支**（`lingtai memory import` 的服务端落点）——命中落 pending、未命中落 active；该路由的 update 分支、REST save 与 MCP `memory_add` 都不受本列表影响 |
 | `governance.judge_confidence` | `true` = 开 | 写入面置信度判定。REST save / MCP memory_add **不采信客户端自报的 `confidence`**：开关开且配了 `[llm.chat]` 时，写入当次由模型给分并落库（该分再参与 `auto_approve_min_confidence` 自动审）；开关关或没有主模型时取缺省 0.5。判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。Web UI 不提供置信度输入 |
 | `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（投影为 SKILL.md 直达 agent 执行面）。未设时：鉴权开启（`server.auth_token` 在场）= 关，行恒 pending；鉴权关闭则缺省注入 `min = 0.5` 的策略——系统判定置信度 ≥ 0.5 的非 procedural 行自动批 active（无判定器时缺省分 0.5 即达阈；判定失败留 pending；不注入矛盾预检 floor）；显式配置优先 |
-| `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-5（排除自命中、仅 active 行），任一命中分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量三键回流（`auto_approved` / `conflict_opened_after` / `feedback_rejected`） |
+| `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-5（排除自命中、仅 active 行），任一命中分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量两键回流（`auto_approved` / `conflict_opened_after`） |
 | `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。抽取真的触发时，请求里的 `trigger_at` / `expires_at` 不下传给拆分行——长正文提醒的触发时间会被丢掉。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
 | `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数，钳 ≥1）；低于此值原文直通，不调 LLM |
 | `governance.extract_max_items` | `8` | 单次抽取条目上限；LLM 产出超限截断前 N 条（钳制 [1,32]，话痨防御——不报错） |
-| `governance.auto_invalidate` | false = 关 | dream 全自动失效：`true` 时 feedback 隔离翻转**直通 Archived**（缺省 `false` = 落 **Conflict** 进 `/app/review` 冲突段人审）。两种取值下版本链落款前缀（`decay candidate: ` / `feedback quarantine: `）不变——否决抑制（人工恢复带 `veto:` reason 即不再重复提案）与 stats `invalidation` 分列都按前缀判定、与终态无关；feedback 全自动轮额外不开 conflicts 行、不发 `conflicts.opened`（`memories.invalidated` 单点事件保 stats `quarantined` 计数口径不变）。启用前经 `/api/stats` `invalidation.by_*` + `vetoed` 校准 |
-| `governance.audit_auto_confidence` | 未设 = 关 | audit pass 的 contradictory 置信门槛（仅在 audit pass 运行时生效——需 `[llm.*]`）：LLM 裁决 `contradictory` 但 `confidence` 缺失或 `< θ` 时**降级走 `unverifiable` 路径**进人审，不自动 apply 纠正——安全阀优先于自动归档，反馈隔离阈值模式镜像。未设 = 裁决按面值采信，逐字节零漂移 |
+| `governance.audit_auto_confidence` | 未设 = 关 | audit pass 的 contradictory 置信门槛（仅在 audit pass 运行时生效——需 `[llm.*]`）：LLM 裁决 `contradictory` 但 `confidence` 缺失或 `< θ` 时**降级走 `unverifiable` 路径**进人审，不自动 apply 纠正——安全阀优先于自动归档。未设 = 裁决按面值采信，逐字节零漂移 |
 
 ## 8. 生成物（[gen]）
 
@@ -338,7 +334,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `search.exposure_log` | true | 检索曝光底账（spec 2026-12-08-exposure-signals）：每次用户面检索（REST `/api/search`、MCP `memory_search`）落一条 `memory.exposed` 事件 `{query, hits: [{memory_id, rank}] 前 20 + overflow, total}`——去偏/FSRS 所需的带 rank 曝光分母；**false = no-op**（events 表增速的运维逃生舱） |
+| ~~`search.exposure_log`~~ | — | **已移除**（2026-12-13，随检索反馈线一并退役）：每次检索落一条曝光事件，却全仓没有消费方——没有聚合、没有去偏、没有学习器，写了只为 30 天后被清掉。仍配此键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。存量 `memory.exposed` 事件由 `[events_retention]` 排空（§18） |
 | `search.confidence_hint` | true | 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：thin（返回 < 3 且查询非空）时响应附 additive `retrieval` 键 `{hint:"low", reasons, suggestion:"rephrase-or-graph"}`；**false = 恒缺席** |
 | `search.rerank_score_min` | 0.0 | rerank 分数门阈值：精排跑过且 top 分 < 此值 → reasons 加 `rerank_score`。**0 = 门关**——tei/cohere 分数域不同，按自配格式校准后开（未校准的门不如没有） |
 | `search.recency_weight` | 0.1 | w_r——融合分中的 recency 加成（`1 + w_r·exp(-days_ago/τ) + w_c·confidence`）；recency 信号 = `last_accessed_at`（命中异步回写 + get 单条刷新同源）。0 = 该因子关；负值钳 0 |
@@ -414,7 +410,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 未配置 | 行为 |
 |---|---|
-| `[llm.chat]` | dream 的 LLM 级每轮跳过（启动单次 warn），调度循环照常运行——纯规则的反馈级照跑，link 需要嵌入器（无 chat 时降级为规则边）；检索不受影响 |
+| `[llm.chat]` | dream 的 LLM 级每轮跳过（启动单次 warn），调度循环照常运行——link 需要嵌入器（无 chat 时降级为规则边）；检索不受影响 |
 | `[llm.chat_small]` | 判别 pass 走主 `[llm.chat]` 客户端（同一 Arc 实例） |
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |
@@ -426,7 +422,6 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
 | `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
 | `server.trusted_proxies = []` | 不读转发头；客户端 IP = TCP 对端（该键出现之前的既有行为） |
-| `governance.auto_invalidate` 未设/false | 反馈隔离提议落 Conflict 交人审（既有行为） |
 | `governance.audit_auto_confidence` 未设 | audit 裁决按面值采信（既有行为） |
 | `governance.extract_on_add` false/未设 | 每次 add 落原文单条，零 LLM 调用（既有行为） |
 | `ingest.agents = []` | 不起采集调度 |
@@ -439,6 +434,14 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），定时采集任务这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
 **已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）；`dream.decay_soft_days` / `dream.decay_hard_days` / `dream.decay_type_days` / `dream.quality_sample`（随 dream decay / quality pass 一并退役）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。四个退役的 `dream.*` 键同样。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
+
+自 2026-12-13（批 B）起随检索反馈线退役的三键——**自该日起存量配置残留即启动失败**：TOML 解析被拒并报 ``unknown field `<键名>` ``。升级前先删掉这些行：
+
+- `[dream.feedback]`——整段（`rejected_floor` / `actors_floor` / `window_days`），随 dream 反馈隔离级退役；报错指名 `feedback`。
+- `search.exposure_log`——随检索曝光日志退役（§13）；报错指名 `exposure_log`。
+- `governance.auto_invalidate`——唯一消费者是反馈隔离级，随其退役；报错指名 `auto_invalidate`。
+
+由 `crates/lingtai-server/src/config/tests.rs` 的 `retired_feedback_keys_are_rejected` 锁定。
 
 **未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[llm.chat]` 这类子表同样拒收未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 
@@ -463,10 +466,10 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ## 18. events 分级保留（[events_retention]）
 
-events 底账设计上只插不删——没有任何面删过行：自托管 SQLite 文件无界增长，高频主力是 `memory.exposed`（每次用户面检索一条，payload 内嵌至多 20 条 hits）。本调度器是 Kafka log compaction / S3 lifecycle 的同构物：事件 kind 的**白名单**，各配保留窗口。未列入的 kind——包括未来新增的一切事件常量——默认永久保留（审计底账安全边）。零删除的轮不落任何事件（`events.pruned` 仅在该 kind 真丢了行时才写——稳态安静，due/retention 同口径；actor `retention`，与 transcripts 保留调度器共用保留治理域身份）。与 `[transcripts]` 保留正交：对象、节奏、开关各自独立。两后端 schema 均随批补了 `(kind, at)` 索引，DELETE 永不全表扫。
+events 底账设计上只插不删——没有任何面删过行：自托管 SQLite 文件无界增长，长期的高频主力是 `memory.exposed`（每次用户面检索一条，payload 内嵌至多 20 条 hits）。该种类已退役——检索不再写入——所以缺省白名单只留这一项（`memory.exposed` 30 天），用来把库里存量排空（升级后 30 天内清完）。本调度器是 Kafka log compaction / S3 lifecycle 的同构物：事件 kind 的**白名单**，各配保留窗口。未列入的 kind——包括未来新增的一切事件常量——默认永久保留（审计底账安全边）。零删除的轮不落任何事件（`events.pruned` 仅在该 kind 真丢了行时才写——稳态安静，due/retention 同口径；actor `retention`，与 transcripts 保留调度器共用保留治理域身份）。与 `[transcripts]` 保留正交：对象、节奏、开关各自独立。两后端 schema 均随批补了 `(kind, at)` 索引，DELETE 永不全表扫。
 
 | 键 | 缺省 | 含义 |
 |---|---|---|
 | `events_retention.enabled` | true | 总开关（false = 不 spawn 保留循环） |
 | `events_retention.interval_secs` | 86400 | 清理循环间隔（钳 ≥600——治理日批非紧急面） |
-| `events_retention.retire_days.<kind>` | `"memory.exposed" = 30` | 白名单：事件 kind → 保留天数（`at` 距今超窗即删）；**0 = 该 kind 不清**。加行即扩白名单（如 `"memory.due" = 90`——到期触发历史，审计价值低） |
+| `events_retention.retire_days.<kind>` | `"memory.exposed" = 30`（已退役的曝光种类——只为排空存量，见上） | 白名单：事件 kind → 保留天数（`at` 距今超窗即删）；**0 = 该 kind 不清**。加行即扩白名单（如 `"memory.due" = 90`——到期触发历史，审计价值低）。自行设置 `retire_days` 的部署整表替换缺省，库里的存量 `memory.exposed` 不会被自动清（现状即如此） |

@@ -55,7 +55,7 @@
 ## 已记录的 MCP wire 破例
 
 MCP wire 铁则是「工具签名与参数形状不变；新能力走 additive 键」。以下是
-对它的已记录偏离——仅此两处受认可：
+对它的已记录偏离——仅此三处受认可：
 
 - **`memory_search` 返回包络**：结构化输出原为裸 `Vec<MemoryDto>` 数组。数组
   顶层无法 additive 挂键，故包络对象化为 `{hits, graph_hits?,
@@ -63,3 +63,4 @@ MCP wire 铁则是「工具签名与参数形状不变；新能力走 additive �
   hits 条目形状不动；旧索引式消费者按 `.hits` 适配。
 - **`memory_search` 参数 `since` / `until`**（可选，M99 加入；RFC3339 带时区，
   业务发生时间 `occurred_at` 闭区间——缺值行回落 `created_at`，2026-12-13 前为 `created_at`，与 REST `/api/search` 同语义）。
+- **MCP 工具十四件收到十二件、REST 路由减两条**（2026-12-13，奥卡姆批 B）：`memory_feedback`、`session_capture` 两个工具与 `POST /api/feedback`、`GET /api/feedback/summary` 两条路由一次摘除，不设弃用期。上方铁则——「工具签名与参数形状不变；新能力走 additive 键」——规定的是既有工具如何演进，并没有「摘除工具或路由」这一种变动，故在此记为受认可的破例。替代路径：发现记忆有误或过时走 `memory_edit` / `memory_deprecate`（门禁提案，人工审批）；会话原文采集走 REST `POST /api/capture`（`lingtai session ingest` 与会话结束 hook 都经此投递）。同批 `/api/stats` 去掉 additive 的 `feedback` 段与 `auto_review.feedback_rejected`（`invalidation.by_feedback` 保留为历史读数——它回溯的是历史事件）；三个配置键 `[dream.feedback]`、`search.exposure_log`、`governance.auto_invalidate` 删除——存量配置残留即启动失败并报出键名。记档：`docs/specs/2026-12-13-occam-b-feedback-retire.md`。

@@ -78,3 +78,21 @@ deviations from it — the only ones sanctioned:
 - **`memory_search` parameters `since` / `until`** (optional, added with M99;
   RFC3339 with timezone, closed interval on the business event time `occurred_at` — rows without one fall back to `created_at`; until 2026-12-13 it was `created_at` — same semantics as
   REST `/api/search`).
+- **MCP tools 14 → 12 and two REST routes removed** (2026-12-13, Occam
+  batch B): the tools `memory_feedback` and `session_capture` and the
+  routes `POST /api/feedback` and `GET /api/feedback/summary` were
+  withdrawn in one step, with no deprecation window. The invariant above —
+  "tool signatures and parameter shapes do not change; new capabilities
+  arrive as additive keys" — governs how existing tools evolve; it has no
+  move for taking a tool or a route away, so the withdrawal is recorded
+  here as a sanctioned deviation. Replacement paths: a wrong or stale
+  memory goes through `memory_edit` / `memory_deprecate` (gated proposals,
+  human approval); session-text capture goes through REST
+  `POST /api/capture` (`lingtai session ingest` and the session-end hook
+  both post there). In the same batch `/api/stats` dropped the additive
+  `feedback` segment and `auto_review.feedback_rejected`
+  (`invalidation.by_feedback` stays as a historical reading — it replays
+  past events), and the three config keys `[dream.feedback]`,
+  `search.exposure_log`, and `governance.auto_invalidate` were deleted — a
+  stock config that still carries one fails at startup naming the key.
+  Record: `docs/specs/2026-12-13-occam-b-feedback-retire.md`.

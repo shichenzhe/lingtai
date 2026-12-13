@@ -28,7 +28,7 @@
 两种形态覆盖一切 MCP 客户端——按客户端配置形态任选：
 
 - **stdio 网关形态**：JSON 形客户端注册 `mcpServers.lingtai` 条目 / TOML 形客户端注册 `[mcp_servers.lingtai]` 段，启动命令为 `lingtai local`——每台机器的 stdio MCP 网关（缺省 `127.0.0.1:8421`），统一转发 serve。凭证由 `~/.lingtai/config.toml` / 环境变量读取，客户端配置里不含任何凭证。
-- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、capture owner 强制、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §4.4）。
+- **http 形态**：指向 serve 端点 `http://<host>:8420/mcp`（streamable-http MCP）。多用户模式普通用户直连 `/mcp` 在工具层身份钳制下可用——scope 锁 `personal:<sub>`、行级门；team/project 共享库作业的完整形态仍是持本人 token 的 local 网关（[architecture.zh-CN.md](architecture.zh-CN.md) §4.4）。
 
   可信边界外的 MCP 客户端，服务端可加开 OAuth 授权层（见 [deployment.zh-CN.md](deployment.zh-CN.md) 远程托管 MCP 形态；bootstrap-token-only 部署在授权 URL 追加 `&token=<bootstrap>` 即可完成换发）。
 
@@ -108,6 +108,8 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 | serve 的 `[ingest]` 调度器 | 周期扫描本机会话文件；`agents` 缺省为空 = 关 | serve 与 Agent 同机（单机形态，或把会话目录挂进 serve 容器） |
 | `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描；`--follow` 持续采集（mtime 增量水位线，间隔缺省 30 秒，Ctrl-C 退出；与 `--dry-run` 互斥） | 任何形态；10 家 Agent 会话适配器 + `docs` 通道（11 个可解析名；2 个 stub 调用即报错——§6.1） |
 
+会话原文只经这三条路径入库——都落在 REST `POST /api/capture` 背后的采集单点（两条客户端侧路径逐段 POST；serve 的 `[ingest]` 调度器在进程内直调同一门面方法）。MCP 面没有采集工具：原有的那件已于 2026-12-13 随检索反馈线退役——仍调用它的调用方会得到工具错误；依赖它的集成改走 `lingtai session ingest` 或直接 `POST /api/capture`（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
+
 记忆的写入走 MCP（`memory_add`），读取走 hooks 注入与 MCP 检索——**没有「同步本地 Markdown 记忆文件」的机制**：原 `lingtai watch` 只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局（根 `MEMORY.md` + 同层主题文件）零同步，已移除。要把本地 Markdown 记忆入库用 `lingtai memory import`（§7）。需要客户端持续采集而 hooks 覆盖不到的场景，`session ingest --follow` 常驻即可（增量水位线 + 幂等上传），或用定时任务反复跑单次模式。
 
 ## 5. 离线共享缓存（`lingtai pull`）
@@ -148,7 +150,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 **不受信采集防线。** 摄取的会话是机器采集内容——文档、导出件、第三方 transcript——并不天然可信。防线有三档：
 
 - **凭据脱敏**（上文）对每段强制过滤。
-- **`untrusted` 采集键**：transcript payload 接受可选 `untrusted` 布尔（capture 请求参数，非配置键）。没有调用方替你置位：`lingtai session ingest` 无对应旗标（CLI 不发该键，serve `[ingest]` 调度器恒写 `untrusted = false`），MCP `session_capture` 也没有同名参数——该键只能放进其自由形态的 `payload`——实际只有手写的 `POST /api/capture` 请求体会带它。标记行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除它，抓取页面、粘贴邮件、第三方导出等外部上下文永不进提炼记忆层。
+- **`untrusted` 采集键**：transcript payload 接受可选 `untrusted` 布尔（capture 请求参数，非配置键）。没有调用方替你置位：`lingtai session ingest` 无对应旗标（CLI 不发该键，serve `[ingest]` 调度器恒写 `untrusted = false`），实际只有手写的 `POST /api/capture` 请求体会带它。标记行照常落库、照常可读、`lt:t:` 溯源不受影响——但 dream encode 门在 SQL 下推中排除它，抓取页面、粘贴邮件、第三方导出等外部上下文永不进提炼记忆层。
 - **提炼产物仍过审计门**：dream 派生记忆走四条自动批准管道或 pending 待人审——on-write 矛盾对账、append-only 事件留痕、版本链可回滚兜底，不受信来源对 active 集的任何贡献都留有痕迹。
 
 复合对照图（写门 / on-write 对账 / provenance / 不受信隔离）见 [architecture.zh-CN.md](architecture.zh-CN.md) §8.4。

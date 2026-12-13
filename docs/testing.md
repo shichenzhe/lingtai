@@ -525,7 +525,7 @@ Sanity lines:
 
 Share of hits carrying a date: of the distinct memories returned in the top-5 by the probe, 940 of 940 have an event time different from the creation time.
 
-**Gate C — tool-description-driven agent behavior.** Headless `claude -p` with the `lingtai` MCP server as the only tool source (`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`, `--max-budget-usd 0.5`), five samples per scenario. Every sample's `system/init` event was checked: only `lingtai` mounted, its fourteen tools, no skills or slash commands. The descriptions carry no example values, so C1 passes only if the agent supplies the event time on its own.
+**Gate C — tool-description-driven agent behavior.** Headless `claude -p` with the `lingtai` MCP server as the only tool source (`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`, `--max-budget-usd 0.5`), five samples per scenario. Every sample's `system/init` event was checked: only `lingtai` mounted, its fourteen tools (the count at measurement time — two tools were retired with the feedback line on 2026-12-13; the current count is in [api.md](api.md) §3), no skills or slash commands. The descriptions carry no example values, so C1 passes only if the agent supplies the event time on its own.
 
 | Scenario | Pass line | Reading | Verdict |
 |---|---|---|---|
@@ -576,18 +576,17 @@ The full gate is a **local, pre-merge manual gate**: the repository's only GitHu
 
 ### 3.3 Feature-family inventory
 
-**A representative excerpt, not exhaustive** — the full coverage face is whatever `test-all` reports; each milestone's new test families are recorded in the SDD ledgers (§6). The five early families are preserved as written:
+**A representative excerpt, not exhaustive** — the full coverage face is whatever `test-all` reports; each milestone's new test families are recorded in the SDD ledgers (§6). The five early families are preserved as written (the feedback family, retired on 2026-12-13, is replaced by its anti-revival lock):
 
 - **Proposal family** — the PG-parameterized dual-backend matrix carries:
   - the propose validation chain: unknown target / target not active / proposal-on-proposal / single-open-proposal mutex / success shape field by field;
   - apply as one transaction — edit: version-chain snapshot + full rewrite + proposal archived; deprecate: target to conflict;
   - rejection with zero side effects;
   - the target-archived double-reject (both propose and apply refuse).
-- **Feedback family**:
-  - core facade — enum validation / missing-target NotFound / event-row shape: kind, payload keys incl. the null `query`, actor;
-  - serve router family — collection gate/error matrix, reader-gate 403, no-auth actor falling back to `x-lingtai-actor`, and summary aggregation correctness: tallying, net-negative ordering, time window, scope prefix, limit truncation, visibility filtering;
-  - MCP wire — tools/list carries the eighth tool (the total is now locked at fourteen, incl. `reminder_ack` and the three `handoff_*` tools), the direct-face owner gate's three states with event readback, the rest relay locked by wiremock;
-  - the event write itself rides the existing dual-backend `append_event` path — no new SQL face.
+- **Retired feedback surfaces (the former feedback family — the feedback line was retired on 2026-12-13 and its collection / aggregation / quarantine tests left with it; what remains is the anti-revival lock)**:
+  - serve `tests/retired_feedback.rs` — a search appends no `memory.exposed` event; the two retired REST routes answer a route-layer 404 (empty body) with a credential presented, told apart from the application's "target missing" 404 by the body; `/api/stats` carries no `feedback` segment and no `auto_review.feedback_rejected`, while `invalidation.by_feedback` stays as the historical reading;
+  - MCP wire — `tools/list` is locked at twelve names in the three wire files (direct / rest / smoke_stdio); an unknown tool name answers an error, never a panic (smoke_stdio);
+  - config — `retired_feedback_keys_are_rejected` in `crates/lingtai-server/src/config/tests.rs`: each of the three retired keys fails the TOML parse naming the key.
 - **Transcript-search family**:
   - store layer, dual-backend equivalence matrix — sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + the PG-parameterized same-assertion pair:
     - the eq×4 filter matrix alone and combined; q substring hits/misses incl. `%`/`_`/`\` literal escaping and ASCII case-insensitivity;
@@ -657,8 +656,8 @@ Milestone acceptance locks end-to-end behavior; the contract clauses themselves 
 
 Cargo coverage that had backed the archived surface:
 
-- 10 dedicated dream test files (nine passes; the files are the pass suites plus cross_check / redact);
-- the four MCP test files (the three wire pieces direct/rest/smoke_stdio + the confidence-judge integration `judge`);
+- 10 dedicated dream test files (eight passes; the files are the pass suites plus cross_check / redact);
+- the five MCP test files (the three wire pieces direct/rest/smoke_stdio + the confidence-judge integration `judge` + the handoff tools' dual-form wire piece `handoffs`);
 - `tests/{handoffs,project_team}.rs`;
 - cli real-serve e2e — auth_tests/doctor/embed/pull/local/list-active series; the cluster-role split adds the two-process cluster case `cluster_roles_two_process_e2e` in `bin_e2e.rs`: api+worker on one PG database — coexistence, api writes landing, second-worker fail-fast, api surviving the worker's death; skips with a skip-warn only when `LINGTAI_TEST_PGSEARCH_DSN` is unset — with it set (always under `test-all.sh`) a down container is a loud red. The session-end hook's pending queue has its own `session_flush_e2e.rs` (real binary: registering wakes a detached drainer, the pending cap, an empty queue starts no drainer, the hook scripts' behavior, a real-hook-script + real-serve end-to-end run, and the `[llm.vision]` image-description wiring of `--drain --config` (a minimal HTTP responder standing in for the vision endpoint and serve); the cases in that file run serially — the first-execution check on a freshly built binary slows process creation down).
 
