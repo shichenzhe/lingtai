@@ -664,7 +664,7 @@ impl SearchEngine {
     /// - 无 `lt:t:` 指针 → `Ok(None)`；
     /// - scope 反解不出 owner（team 等非个人 scope，[`owner_of_scope`]）
     ///   → `Ok(None)` 不回表（回溯递延口径在检索面的等价物
-    ///   ——与 eval qa-context-date / source_view 同款）；
+    ///   ——与 source_view 同款）；
     /// - Exact / Changed 都取**在场行的 `at`**（changed = 重捕获后的最新
     ///   行，事件时间随在场行走；pointer_hash 只对照原文不对照时间）；
     /// - Missing（含残形指针）→ `Ok(None)`；

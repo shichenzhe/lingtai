@@ -24,7 +24,7 @@ mod warmup;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -45,10 +45,10 @@ use pipeline::{
 };
 use qa::{
     JUDGE_MAX_TOKENS, JUDGE_SYSTEM_PROMPT, QA_CONTEXT_TOP, QA_PROGRESS_EVERY,
-    QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers,
-    hit_event_dates, judge_user, merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg,
-    qa_context, qa_context_date_skip_line, qa_context_narrowed_note, qa_context_transcripts,
-    qa_gen_empty_skip_line, qa_generate, qa_progress_line, qa_skip_line,
+    QA_TRANSCRIPT_CTX_BUDGET_TOKENS, QaChat, bootstrap_context_hits, ensure_qa_answers, judge_user,
+    merge_bootstrap_hits, parse_judge_form, qa_answer_of, qa_chat_cfg, qa_context,
+    qa_context_narrowed_note, qa_context_transcripts, qa_gen_empty_skip_line, qa_generate,
+    qa_progress_line, qa_skip_line,
 };
 use report::{
     DatasetInfo, EvalReport, LatencyMetrics, PerQueryScore, PipelineInfo, QaJudgeMetrics, SubsetQa,
@@ -611,10 +611,6 @@ async fn eval_body_sow(
     // 逐查询 QA 分数收集（与 by_subset 聚合同点——QA
     // 循环内逐查询 push；qa=None 时零 push，不进报告）
     let mut qa_per_query: Vec<PerQueryScore> = Vec::new();
-    // qa-context-date 的回溯缓存（(owner, 指针) → at 日期面）
-    // 与无事件日期命中计数（旗标关恒 0 = 零回溯零输出，零漂移）
-    let mut qa_date_cache: HashMap<(String, String), Option<String>> = HashMap::new();
-    let mut qa_date_missing = 0usize;
     // transcript 通道命中累计（pipeline 臂的通道可观测信号——
     // 冒烟/消融跑数「通道非空」读数面，循环后 stderr 汇总行；memory 臂
     // 恒 0 不出，零漂移）
@@ -685,7 +681,7 @@ async fn eval_body_sow(
             if let Some(gold) = qa_answer_of(c) {
                 // --qa-bootstrap-context（A3-1 消费层分层模拟）：开时
                 // 主检索后追加两路 type 过滤检索（user/semantic 各 top-3），
-                // 按 id 去重后前置于主路命中——QA 上下文与日期回溯窗都吃
+                // 按 id 去重后前置于主路命中——QA 上下文与日期窗都吃
                 // 合并后窗口（内部 take(QA_CONTEXT_TOP) 取前 5：前置路
                 // 挤占主路 top-5 是分层调用的真实效果，语义本意；日期窗
                 // 对合并窗口前 5 计算保持与上下文窗一致）；检索打分
@@ -709,16 +705,8 @@ async fn eval_body_sow(
                     .unwrap_or_else(|| vec![chat.context_top]);
                 for &k in &sweep_vals {
                     let is_base = k == sweep_vals[0];
-                    // 日期源事件时间化——context_date 开时逐命中
-                    // 回溯 lt:t: 指针的 transcript at（无日期各态计数汇总行在
-                    // 循环后；旗标关零回溯调用零漂移）
-                    let dates = if chat.context_date {
-                        let ds = hit_event_dates(backend, window, &mut qa_date_cache, k).await?;
-                        qa_date_missing += ds.iter().filter(|d| d.is_none()).count();
-                        ds
-                    } else {
-                        Vec::new()
-                    };
+                    // 日期前缀直接读命中 DTO 的 occurred_at（旗标关 =
+                    // qa_context 不取日期面，零额外调用）
                     // QA 上下文在 hits 窗后并入 transcript 块（原文
                     // 证据层与提炼层并列）。**段全文渲染模式下
                     // pipeline 臂正文换段全文**：按 hit 的
@@ -727,7 +715,7 @@ async fn eval_body_sow(
                     // 构造（render 与 serve 同 EXTRA_TOML 同 mode，逐字一致）
                     // + 预算尾裁；memory 臂 pipe 恒 None → snippet 原样
                     // 中继（transcript_hits 恒空，路径不可达，零漂移）。
-                    let mem_ctx = qa_context(window, chat.context_date, &dates, k);
+                    let mem_ctx = qa_context(window, chat.context_date, k);
                     let tr_ctx = qa_context_transcripts(
                         &transcript_hits,
                         k,
@@ -905,12 +893,6 @@ async fn eval_body_sow(
     // 不静默缩分母（qa_gen_empty_skip_line）
     if qa.is_some() && qa_gen_empty > 0 {
         eprintln!("{}", qa_gen_empty_skip_line(qa_gen_empty));
-    }
-    // 无事件日期命中的汇总：--qa-context-date 开时无指针 /
-    // 回溯 missing / owner 反解失败的命中计数——不猜日期也不静默（旗标
-    // 关恒 0 不出，零漂移）
-    if qa_date_missing > 0 {
-        eprintln!("{}", qa_context_date_skip_line(qa_date_missing));
     }
     // transcript 通道命中汇总：pipeline 臂的「通道非空」可观测
     // 信号（recall 数字之外的冒烟/消融读数面）；memory 臂恒 0 不出

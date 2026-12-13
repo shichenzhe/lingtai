@@ -151,13 +151,9 @@ pub(crate) struct PipelineSeed {
     /// [`segment_with_indices`] 窗内成员的事实体）。
     pub covers: HashMap<String, Vec<usize>>,
     /// 段 session_id → 事件时间（POST 的 `at`，归一 RFC3339）。
-    /// **消费面核查记档（顺带项——「只写不读」疑虑）**：
-    /// 指针回溯打分（[`pipeline_pointer_ranked`]）只消费段 session_id
-    /// （covers 键域），时刻不参与；QA 日期面（`--qa-context-date`）沿
-    /// serve 回溯单源不改道——本地 at_of 捷径会让该旗标语义随
-    /// sow 臂分叉（memory 臂走 REST、pipeline 臂走本地映射），消融账本
-    /// 的可比性受损；报告溯源块取计数不取时刻。保留为管线播种的事实
-    /// 数据（段级时序分层读数等未来消费面就绪即用，不删）。
+    /// **消费面核查记档**：指针回溯打分（[`pipeline_pointer_ranked`]）只消费段
+    /// session_id，时刻不参与；QA 日期面读命中 DTO 的 `occurred_at`（encode 产物
+    /// 取的就是这里的 `at`），不经本表；保留为播种事实数据（未来消费面就绪即用）。
     pub at_of: HashMap<String, String>,
     /// 段 session_id → 段全文（QA 上下文段全文 join
     /// 的单一事实源——eval 切段时已持有全部段 content，按 hit 的

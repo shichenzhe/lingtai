@@ -1,12 +1,12 @@
 //! QA-judge 链：上下文拼装（主路+bootstrap 双路+日期前缀）、
 //! 生成、0/1 判分、pipeline 臂段全文渲染 join。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 use lingtai_mcp::{MemoryDto, RestBackend, TranscriptHitDto};
 use lingtai_search::timeannot::TranscriptRender;
-use lingtai_types::pointer::{owner_of_scope, rfc3339_date_face};
+use lingtai_types::pointer::rfc3339_date_face;
 
 use super::{CaseSeed, Dataset, PipelineSeed};
 
@@ -58,9 +58,8 @@ pub(super) struct QaChat {
     /// lenient = 数值 ≥0.5 计对——Mem0 公开基准口径对照臂）。
     pub(super) judge_form: crate::cli::args::JudgeForm,
     /// `--qa-context-date`：开 = 生成上下文每条命中前缀
-    /// `[YYYY-MM-DD] `（日期源 = 事件时间——[`hit_event_dates`]
-    /// 回溯 transcript `at`；by_subset 分层不挂此旗标——随
-    /// --qa-judge 恒出）；关 = 前缀零漂移（零回溯调用）。
+    /// `[YYYY-MM-DD] `（日期源 = 命中的业务发生时间 `occurred_at`——
+    /// eval 检索走 serve，DTO 直带该键，零回溯调用）；关 = 前缀零漂移。
     pub(super) context_date: bool,
     /// `--qa-context-sweep`：k-sweep 臂（spec 2026-12-08-context-sweep）
     /// ——Some = 逐 k 值重跑 gen+judge（主链读数只反映首值基线，全曲线
@@ -78,8 +77,8 @@ pub(super) struct QaChat {
     /// `--qa-context-top N`（口径对照臂）：QA 生成上下文窗口条数。
     /// 缺省 [`QA_CONTEXT_TOP`]（=5）——本仓库有测量依据的裁定；Mem0
     /// 官方 benchmark 的 search 缺省 top_k=200（mem0_client.py 源码），
-    /// 对照臂经 `--qa-context-top 200` 覆盖。只动 QA 上下文与日期回溯
-    /// 窗，检索打分（r@k/MRR）不受影响。
+    /// 对照臂经 `--qa-context-top 200` 覆盖。只动 QA 上下文与日期窗，
+    /// 检索打分（r@k/MRR）不受影响。
     pub(super) context_top: usize,
     /// QA 上下文 transcript 段全文渲染模式：
     /// EXTRA_TOML `[search] transcript_render` 的 eval 侧视图
@@ -193,28 +192,18 @@ pub(super) fn parse_judge_form(out: &str, lenient: bool) -> (f64, bool) {
 
 /// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body
 /// 拼接（title 缺省仅 body；条间 `---` 分隔——LLM 可读的证据块）。
-/// `with_date`（`--qa-context-date`；日期源事件时间化）：开时
-/// 每条证据块前缀 `[YYYY-MM-DD] `——`dates` 与命中窗口平行（由
-/// [`hit_event_dates`] 顺 `lt:t:` 指针回溯 transcript `at` 产出；None =
-/// 该条无前缀，不猜日期）；关 = 前缀零漂移（`dates` 不参与）。
-pub(super) fn qa_context(
-    hits: &[MemoryDto],
-    with_date: bool,
-    dates: &[Option<String>],
-    top: usize,
-) -> String {
+/// `with_date`（`--qa-context-date`）：开时每条证据块
+/// 前缀 `[YYYY-MM-DD] `——日期 = 命中 `occurred_at` 的日期面（[`rfc3339_date_face`] 形状门：键缺席 / 畸形串 → 无前缀）；关 = 前缀零漂移。
+pub(super) fn qa_context(hits: &[MemoryDto], with_date: bool, top: usize) -> String {
     hits.iter()
         .take(top)
-        .enumerate()
-        .map(|(i, h)| {
+        .map(|h| {
             let text = match h.title.as_deref() {
                 Some(t) if !t.trim().is_empty() => format!("{t}\n{}", h.body),
                 _ => h.body.clone(),
             };
-            // 旗标关 = dates 整体不参与（调用方传空切片，零漂移）；开时按
-            // 位取（短于窗口的尾部按 None = 无前缀）
             let date = if with_date {
-                dates.get(i).and_then(Option::as_deref)
+                rfc3339_date_face(&h.occurred_at)
             } else {
                 None
             };
@@ -225,59 +214,6 @@ pub(super) fn qa_context(
         })
         .collect::<Vec<_>>()
         .join("\n---\n")
-}
-
-/// `--qa-context-date` 日期源事件时间化：QA 上下文窗口
-/// （[`QA_CONTEXT_TOP`]）内逐命中顺 sources 首个 `lt:t:` 指针回溯
-/// transcript 的事件时间（`at` 日期面，[`rfc3339_date_face`] 形状门）。
-/// 回溯通道选型：eval 检索走 serve（[`RestBackend`]）——回溯同走 serve
-/// 的 REST 端点（[`RestBackend::transcript_at`]）最同源（同 base 同
-/// 鉴权同 wire 契约）；性能预算 QA_CONTEXT_TOP=5 × ~1300 查询 ≈ 6500 次
-/// ms 级 REST 调用可接受，`cache` 以 (owner, 指针) 为键跨查询去重（同一
-/// 会话指针在多查询命中集重复出现是常态；eval 打分期只读，回溯幂等）。
-/// 三态 → 该条 None（不猜日期）：无 `lt:t:` 指针 / owner 反解失败
-/// （team 等非个人 scope，[`owner_of_scope`]）/ 回溯 missing（含端点
-/// 404——owner 门与他人行同义）。传输错 / 5xx / 解码漂移 → `Err` 硬
-/// 失败（与检索 400 降级面的其余失败同口径：eval 自起 serve，静默吞掉
-/// 反而掩盖回归）。
-pub(super) async fn hit_event_dates(
-    backend: &RestBackend,
-    hits: &[MemoryDto],
-    cache: &mut HashMap<(String, String), Option<String>>,
-    top: usize,
-) -> Result<Vec<Option<String>>> {
-    let mut out = Vec::with_capacity(hits.len().min(top));
-    for h in hits.iter().take(top) {
-        let date = match h.sources.iter().find(|s| s.starts_with("lt:t:")) {
-            None => None,
-            Some(ptr) => match owner_of_scope(&h.scope) {
-                None => None,
-                Some(owner) => match cache.get(&(owner.to_string(), ptr.clone())) {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let at = backend.transcript_at(ptr, owner).await.with_context(|| {
-                            format!("qa-context-date 回溯失败（memory {}）", h.id)
-                        })?;
-                        let d = at
-                            .as_deref()
-                            .and_then(rfc3339_date_face)
-                            .map(str::to_string);
-                        cache.insert((owner.to_string(), ptr.clone()), d.clone());
-                        d
-                    }
-                },
-            },
-        };
-        out.push(date);
-    }
-    Ok(out)
-}
-
-/// 无事件日期命中的 stderr 汇总行：无指针 / 回溯 missing /
-/// owner 反解失败的命中计数——不猜日期也不静默（stdout 是数据通道；
-/// 纯函数化供测试锁，[`qa_skip_line`] 同款先例）。
-pub(super) fn qa_context_date_skip_line(n: usize) -> String {
-    format!("qa-context-date: {n} hits without event date")
 }
 
 /// `--qa-bootstrap-context` 的两路前置检索（A3-1 消费层分层模拟）：
@@ -306,8 +242,8 @@ pub(super) async fn bootstrap_context_hits(
 /// 合并语义（纯函数供测试锁）：前置路命中（user 路 + semantic 路，
 /// [`bootstrap_context_hits`] 的串联序）按 id 去重后**前置于**主路命中
 /// ——重叠 id 保先到（user 位次 > semantic 位次 > 主路位次，主路里的
-/// 重叠项删除）。合并窗口进 [`qa_context`] / [`hit_event_dates`]，两者
-/// 内部 take([`QA_CONTEXT_TOP`]) 取前 5：前置路挤占主路 top-5 是 A3-1
+/// 重叠项删除）。合并窗口进 [`qa_context`]（内部 take([`QA_CONTEXT_TOP`])
+/// 取前 5：前置路挤占主路 top-5 是 A3-1
 /// 分层调用的真实效果（高层挤占情景），语义本意；检索打分（ranked）
 /// 不经此函数——主路 hits 原样进 ScoredCase（生成侧实验面与打分面
 /// 解耦）。
