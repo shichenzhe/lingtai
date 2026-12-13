@@ -110,10 +110,10 @@ lingtai/
 │   │                    #   HTTP 客户端构造器（恒 no_proxy；外部 [llm.*] 端点不走）
 │   ├── lingtai-memory   # 记忆写入域（search/graph/llm 三依赖——
 │   │                    #   核心域最上层 crate）——
-│   │   ├── events.rs    #   events 表审计常量单源（15 个事件 kind——13 个在
-│   │   │                #   此定义 + 自 lingtai-store 再导出的 memory.ack /
-│   │   │                #   memory.due——加 3 个辅助常量 RETENTION_ACTOR /
-│   │   │                #   INVALIDATE_ACTOR / INVALIDATE_EVENT_IDS_MAX；值
+│   │   ├── events.rs    #   events 表审计常量单源（事件 kind 在此定义，另加自
+│   │   │                #   lingtai-store 再导出的 memory.ack / memory.due——
+│   │   │                #   加 3 个辅助常量 RETENTION_ACTOR / INVALIDATE_ACTOR /
+│   │   │                #   INVALIDATE_EVENT_IDS_MAX；值逐字节不变，旧式
 │   │   │                #   逐字节不变，旧式 *_EVENT_KIND 统一 EVENT_* 前缀；
 │   │   │                #   memory.feedback / memory.exposed 是已退役反馈线的
 │   │   │                #   kind，留给读取存量）
@@ -778,7 +778,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 非超管 scope 恒 `personal:<sub>`（显式越界工具错 invalid_params「身份钳制」——不静默改写）、按 id 直取类工具行级门封跨库直取。
 - 普通用户凭证（JWT/静态 token/cookie）直连**被钳制可用**——旧「以超管身份绕过 ACL」的洞改由工具层封堵；超管直连自由；无鉴权全开（零漂移）。
 - 普通用户 Agent 仍可走 local 网关（8421，持该用户 token 的 REST 身份——team/project 共享库读写的完整形态）或 REST。
-- 身份感知的自查门：`memory_edit`/`memory_deprecate` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。
+- 身份感知的自查门：`memory_edit`/`memory_deprecate` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。配置 owner（`DirectBackend.owner`）现存两处用途：这道自查门，以及 `search_as` 交给 transcripts 段通道的 owner 锚。
 - 事件 actor 联动：非超管直连会话的提案/确认（ack）事件 actor = **裸会话用户名**（`operator.unwrap_or("agent")`——REST 面才写 `human:<user>`）；无身份/网关会话保持 "agent" 现状。
 - 交接单三件工具（handoff_list / handoff_get / handoff_accept）走自己的门：可见性 = 发起人 / 受赠人 / 超管；handoff_accept 仅受赠人（超管也不例外）；非超管的列表按会话身份收窄；无身份 = 信任态，「我」取常量 DEFAULT_OWNER（"default"——与 REST 无鉴权分支同值，与配置 owner 无关），列表同超管全量。
 - 递延：MCP 面 team/project 精细 ACL。

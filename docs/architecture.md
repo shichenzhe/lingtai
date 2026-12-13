@@ -118,10 +118,10 @@ lingtai/
 │   │                    #   no_proxy; the external [llm.*] endpoints stay out)
 │   ├── lingtai-memory   # memory-write domain (the search/graph/llm deps —
 │   │                    #   the topmost core-domain crate) —
-│   │   ├── events.rs    #   events-table audit constants single-sourced (15
-│   │   │                #   event kinds — 13 defined here + memory.ack /
-│   │   │                #   memory.due re-exported from lingtai-store — + 3
-│   │   │                #   auxiliaries RETENTION_ACTOR / INVALIDATE_ACTOR /
+│   │   ├── events.rs    #   events-table audit constants single-sourced (event
+│   │   │                #   kinds defined here, plus memory.ack / memory.due
+│   │   │                #   re-exported from lingtai-store — + 3 auxiliaries
+│   │   │                #   RETENTION_ACTOR / INVALIDATE_ACTOR /
 │   │   │                #   INVALIDATE_EVENT_IDS_MAX; values byte-identical,
 │   │   │                #   legacy *_EVENT_KIND unified under the EVENT_* prefix;
 │   │   │                #   memory.feedback / memory.exposed are the retired feedback
@@ -857,7 +857,7 @@ The historical super-admin-only direct-connection gate is retired — tool-layer
 - For a non-super-admin, scope is always `personal:<sub>` (an explicitly out-of-bounds scope → tool error invalid_params, the "identity clamp" message — never silently rewritten), and the by-id direct-fetch tools sit behind a row-level gate sealing cross-library fetches.
 - A normal user's credentials (JWT/static token/cookie) connecting directly are **usable under clamping** — the old super-admin-bypass hole is closed at the tool layer; super-admin direct connection stays free; no-auth stays fully open (zero drift).
 - Normal-user Agents may still go through the local gateway (8421, REST identity holding that user's token — the full form for team/project shared-library reads/writes) or REST.
-- Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate` judges a non-super-admin session by the session identity (proposals on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner.
+- Identity-aware self-check gates: the configured-owner self-check behind `memory_edit`/`memory_deprecate` judges a non-super-admin session by the session identity (proposals on one's own rows are usable; a `[dream] default_user` ("default") not aligned to the account no longer blocks with "outside operator scope"); super-admin/no identity still judges by the configured owner. The configured owner (`DirectBackend.owner`) has exactly two uses left: this self-check, and the owner anchor `search_as` hands to the transcripts segment channel.
 - Event actor linkage: proposal/ack events from a non-super direct session carry the **bare session username** as actor (`operator.unwrap_or("agent")` — the REST face writes `human:<user>`); no-identity/gateway sessions keep the "agent" status quo.
 - Handoff tools (handoff_list / handoff_get / handoff_accept) sit on their own gate: visibility = sender / recipient / super-admin; handoff_accept is recipient-only (super-admin included); a non-super-admin's list narrows to the session identity; no identity = trust mode, where "me" is the constant DEFAULT_OWNER ("default" — the same value as the REST no-auth branch, independent of the configured owner) and listing behaves as super-admin.
 - Deferred: fine-grained team/project ACLs on the MCP face.
