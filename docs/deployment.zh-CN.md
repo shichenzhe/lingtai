@@ -113,7 +113,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ### 3.6 鉴权——token 账号，或 LDAP 自助
 
 - **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/app/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §2.1。
-- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §2.1；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员；须同时配 `[server] auth_token`——LDAP 登录以登录态为前提，鉴权关闭 + 本段在场**启动报错**并在报错里给指引，与 `[auth.oauth]` 同一条规则）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。仓内 `environments/ldap/`（osixia/openldap，127.0.0.1:1389 明文，不常驻）是测试夹具，不是生产参考——矩阵见 [testing.md](testing.zh-CN.md) §5。
+- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验七条见 [configuration.md](configuration.zh-CN.md) §2.1；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员；须同时配 `[server] auth_token`——LDAP 登录以登录态为前提，鉴权关闭 + 本段在场**启动报错**并在报错里给指引，与 `[auth.oauth]` 同一条规则）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。仓内 `environments/ldap/`（osixia/openldap，127.0.0.1:1389 明文，不常驻）是测试夹具，不是生产参考——矩阵见 [testing.md](testing.zh-CN.md) §5。
 
 ### 3.7 多团队 runbook（按序）
 
@@ -245,6 +245,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
 - **限流按进程计**：`rate_limit_per_min` / `rate_limit_anon_per_min`（§7.2）背后的固定窗计数是进程内状态——每个 api 副本各计各的窗，有效配额约为配置值的 N 倍；分布式限流为递延项（全局上限交给反向代理）。
 - **匿名限流在反代之后**：per-IP 窗的键取连接到达的地址——经 nginx 时所有客户端看到的都是 nginx 容器那一个地址。随栈的 `environments/cluster/nginx.conf` 追加 `X-Forwarded-For`；把 nginx 连到 api 副本的那个网段写进 `[server] trusted_proxies`，各客户端才有各自的窗（`docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Subnet}}'`；compose 项目名缺省取目录名 `cluster`）。只写这一个网段——放宽成全部内网段时，内网客户端会落进受信集合，它自填的转发条目就会被采信。nginx 前面还有别的代理层时，每层的地址也要列入：漏列的那一层会成为键，经它来的客户端共用一个窗。键参考见 [configuration.md](configuration.zh-CN.md) §1。
+- **登录限流在反代之后**：失败登录限流的地址维度（[configuration.md](configuration.zh-CN.md) §2.1）取同一条客户端地址规则——不配 `trusted_proxies` 时所有客户端共用反代那一个窗（缺省的 15 分钟 30 次错口令就成了一个 nginx 后面整个办公室的额度），其计数同样适用上面的按进程计。
 - **webhook 投递只在 worker 上跑**：订阅（`POST /api/webhooks`，超管）存在数据库里，但投递循环是后台调度器——接收端须对 worker 可达，而不是对 api 副本可达。配方：[recipes/handoff-im-webhook.md](recipes/handoff-im-webhook.md)（webhook 事件 → 飞书/Slack IM 卡片转发）。
 - **成员接入零变化**：`server_url` 指 nginx 地址，`lingtai local` 网关照旧（见 [integrations.md](integrations.zh-CN.md)）。
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 access log 配方（query string 不落日志——见 §5.1）。

@@ -38,7 +38,7 @@
 - **多源采集**：10 家 agent 产品会话 + 本地文档（md/pdf）摄取
 - **他牌迁入**：Cursor、Windsurf、`CLAUDE.md` 等规则与记忆导入，与五类分发 target 构成双向闭环
 - **一行接入**：`lingtai install` 直连五大客户端；任意 MCP 客户端均可接入
-- **企业认证**：LDAP/AD 登录、一机一枚 token；远程 MCP 走 OAuth
+- **企业认证**：LDAP/AD 登录（带失败登录限流与审计）、一机一枚 token；远程 MCP 走 OAuth
 
 ### 进阶
 

@@ -27,6 +27,7 @@
 - **404 即存在性不泄露（owner 门面）**：owner 门面上（transcript 详情、handoffs、per-user 导出），未知 id 与越权 id 同答 404。scope-ACL 门面相反——行在场但超出调用者角色答 **403**、行不存在答 404，这一面的区分会泄露存在性（`GET` / `PATCH /api/memories/{id}`、status、rollback、versions、两条提案路由、`POST /api/feedback`、`POST /api/conflicts/{id}/resolve`）。
 - **`x-lingtai-storage` 响应头**：全部 `/api/*` 响应（含错误响应）携带 `sqlite|postgres`（后端探测）；UI 与 `/mcp` 不带。不带的例外：被外层中间件截断的响应（鉴权中间件的 401、匿名限流器的 429），以及 OAuth 组的 `/api/oauth/consent`（挂在该层之外）。
 - **限流**：`[server] rate_limit_per_min > 0` 时（缺省 0，即不挂载、零漂移），`/api`、`/mcp` 与 OAuth 组启用 per-user 固定窗限流；超限返回 **429**，携带 `X-RateLimit-Limit` / `X-RateLimit-Remaining`（+ `Retry-After`）。认证判定（401）先于限流。另设第二重**匿名窗**：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）只限流三通道均无凭据的请求，且只罩程序化前缀（`/api`、`/mcp`、`/oauth`、`/.well-known`——UI 静态面透传，浏览器加载 css/js 永不被限流），超限同款 429 响应头；命中计数在 stats `auth.anon_throttled` 浮现。依赖 peer 地址扩展（真实 serve 恒挂载）；无扩展时 fail-open 放行。
+- **失败登录限流**：配置了 `[auth.ldap]` 时，`POST /api/auth/login` 与 `POST /login` 表单（共用一份计数；CLI 走 REST）上的错口令登录按账号与客户端地址两个维度在滑动窗内计数（缺省 15 分钟内 10 / 30 次）。到阈值后不再外呼 LDAP，直到最早一次失败出窗——REST 答 **429** + `Retry-After`，表单答 303 带错误横幅；每次真做了校验的失败落一条 `user.login_failed` 审计事件（不含口令）。键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §2.1。
 
 ### 1.1 memories：写入、审核、版本
 
@@ -469,6 +470,7 @@ HTTP/1.1 409 Conflict
 | 404 | 未配置 `[auth.ldap]`（能力不暴露，畸形 body 也返回 404） |
 | 422 | 缺 username/password 或 body 不合法 |
 | 400 | username 未过白名单/保留名检查（先于 LDAP 外呼） |
+| 429 | 失败登录限流：账号或客户端地址在窗内已达阈值（白名单之后、LDAP 外呼之前判定——不做任何校验；`Retry-After` 头 + 响应体 `retry_after_secs`；键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §2.1） |
 | 401 | 凭据错误 |
 | 503 | LDAP 上游不可达/超时（通用文案，细节只进服务端日志） |
 | 403 | 账号禁用（LDAP 验证通过后才检查；不会自动恢复） |
@@ -727,7 +729,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 
 - `--label` 缺省 `hostname -s`；`--ttl-secs <N>` 透传 additive body 键 `expires_in_secs`，适合给不可信机器/CI 签短寿命 token——服务端钳制 60..31_536_000，不传 = 永久；
 - stdout 确认行只打 username/label/token 尾 4 位（绝不打完整 token）；
-- 任一失败（401/403/404/503/网络错）退出码 1，既有 token 不动。
+- 任一失败（401/403/404/429/503/网络错）退出码 1，既有 token 不动——429 报错说明是哪一层限流（登录失败到了阈值，或匿名请求限流），服务端给了等待秒数就带上。
 
 **`lingtai install <TARGET>`**——stdio `lingtai local`、写入二进制绝对路径，凭证收敛于 `~/.lingtai/config.toml`；不读客户端配置（纯接线动作）。target：
 

@@ -32,6 +32,8 @@ English | [简体中文](frozen-contracts.zh-CN.md)
 
 5. **Announced additive keys and one semantic change** (2026-12-13, the `occurred_at` batch): additive keys — `MemoryDto.occurred_at` (always present), `occurred_at` on `memory_add` / REST save / PATCH / upsert-by-source, the 13th version-snapshot key, `occurred_at:` in the mirror export. Semantic change with an unchanged shape — `since` / `until` filter on the business event time (`occurred_at`; rows without one fall back to `created_at`) instead of `created_at`; the `memory_search` / `memory_add` descriptions changed accordingly (text only).
 
+6. **Announced additive answers on the login face** (2026-12-13, the failed-login throttle batch): `POST /api/auth/login` answers 429 + `Retry-After` + `{error, retry_after_secs}` once the per-account or per-client-address window threshold is reached (defaults 10 / 30 in 900 s, on whenever `[auth.ldap]` is configured; `0` switches a dimension off) — a new status on an existing endpoint, so a client that handled only 401/403/404/503 must now treat 429 as retry-later; the form face keeps answering 303. Additive audit shape: `user.login_failed` gains the `reason:"invalid_credentials"` payload (`username`, `ip`, `face`, `blocked_by`).
+
 ## Design rulings that survive on merit (do not undo casually)
 
 1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:

@@ -27,6 +27,7 @@ Conventions that hold across the whole `/api` surface:
 - **404 means no existence leak (owner-gated faces)**: on the owner-gated faces (transcript detail, handoffs, per-user export) an unknown id and an out-of-scope id answer the same 404. The scope-ACL faces read the other way — a row that exists but is outside the caller's role answers **403**, an absent row 404, so there the split does reveal existence (`GET` / `PATCH /api/memories/{id}`, status, rollback, versions, the two proposal routes, `POST /api/feedback`, `POST /api/conflicts/{id}/resolve`).
 - **`x-lingtai-storage` response header**: every `/api/*` response (errors included) carries `sqlite|postgres` (backend probe). The UI and `/mcp` do not. Exceptions that carry none: responses cut short by the outer middleware (the auth middleware's 401, the anonymous limiter's 429) and the OAuth group's `/api/oauth/consent` (mounted outside the header layer).
 - **Rate limiting**: when `[server] rate_limit_per_min > 0` (default 0 = off, zero drift), `/api`, `/mcp`, and the OAuth group run a per-user fixed-window limiter answering **429** with `X-RateLimit-Limit` / `X-RateLimit-Remaining` (+ `Retry-After`); authentication (401) is judged before the limiter. A second, **anonymous** window: `[server] rate_limit_anon_per_min > 0` (default 0 = off) throttles only credential-less requests on the programmatic prefixes (`/api`, `/mcp`, `/oauth`, `/.well-known` — the static UI face stays passthrough so a browser loading css/js is never throttled), answering 429 with the same headers; the hit count surfaces in stats as `auth.anon_throttled`. Requires the peer-address extension (the real serve always mounts it); without it the limiter fails open.
+- **Failed-login throttling**: with `[auth.ldap]` configured, wrong-password logins on `POST /api/auth/login` and the `POST /login` form (one counter; the CLI rides REST) are counted per account and per client address over a sliding window (defaults 10 / 30 in 15 minutes). Over a threshold the login is not checked against LDAP until the oldest failure leaves the window — REST answers **429** + `Retry-After`, the form answers 303 with an error banner; every checked failure lands a `user.login_failed` audit event (no password). Keys in [docs/configuration.md](configuration.md) §2.1.
 
 ### 1.1 memories: write, review, versions
 
@@ -468,6 +469,7 @@ The invariant: a mapped project's tier must not be more open than its team's (in
 | 404 | `[auth.ldap]` unconfigured (capability not exposed — even a malformed body gets 404) |
 | 422 | missing username/password or a bad body |
 | 400 | username failing the whitelist/reserved-name check (before the LDAP call) |
+| 429 | failed-login throttle: the account or the client address has reached its window threshold (judged after the whitelist and before the LDAP call — nothing is verified; `Retry-After` header + body `retry_after_secs`; keys in [docs/configuration.md](configuration.md) §2.1) |
 | 401 | wrong credentials |
 | 503 | LDAP upstream unreachable/timeout (generic body, details only in server logs) |
 | 403 | account disabled (no auto-reenable — checked after LDAP verification succeeds) |
@@ -726,7 +728,7 @@ Landing semantics — every entry lands **active** (machine-source semantics, co
 
 - `--label` defaults to `hostname -s`; `--ttl-secs <N>` passes the additive `expires_in_secs` body key through — a short-lived token for untrusted machines/CI, clamped server-side to 60..31_536_000, default absent = permanent;
 - the stdout confirmation prints username/label/token last-4 only (never the full token);
-- any failure (401/403/404/503/network) exits 1 with the existing token untouched.
+- any failure (401/403/404/429/503/network) exits 1 with the existing token untouched — a 429 names which limiter answered (too many failed logins, or the anonymous request limiter) and prints the wait in seconds when the server sends one.
 
 **`lingtai install <TARGET>`** — stdio `lingtai local` with the binary's absolute path; credentials stay in `~/.lingtai/config.toml`; does not read client config (pure wiring). Targets:
 

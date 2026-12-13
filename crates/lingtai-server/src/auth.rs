@@ -229,6 +229,7 @@ pub(crate) struct LoginForm {
 /// ——表单 handler 的状态面是 `AppState`，取不到身份表）。
 pub(crate) async fn login_submit(
     st: Arc<crate::AppState>,
+    peer: Option<std::net::IpAddr>,
     headers: HeaderMap,
     form: Result<Form<LoginForm>, FormRejection>,
     cookie_secure: bool,
@@ -265,7 +266,9 @@ pub(crate) async fn login_submit(
     // 与 REST 壳同口径 trim（管道内建号/审计用 trim 后值）
     let username = f.username.trim().to_string();
     // 表单无 TTL 输入位 → 恒 0 = 永久（TTL 只做 REST/CLI 按次可选）
-    let ctx = crate::login::LoginCtx::new(st.ldap_verifier.clone(), Arc::clone(&st.lt.store));
+    let guard = crate::login::login_guard(&st, peer, &headers, "form");
+    let ctx =
+        crate::login::LoginCtx::new(st.ldap_verifier.clone(), Arc::clone(&st.lt.store), guard);
     match crate::login::login_core(&ctx, &username, &f.password, "web", 0).await {
         Ok((token, _created)) => {
             // 表单携带 next 且过白名单 → 登录后回跳该值（OAuth authorize
@@ -288,6 +291,14 @@ pub(crate) async fn login_submit(
         Err(crate::login::LoginDenied::Disabled) => login_denied_page(
             StatusCode::FORBIDDEN,
             &crate::i18n::ui_t(lang, "login.err.disabled"),
+        ),
+        Err(crate::login::LoginDenied::Throttled { retry_after_secs }) => login_denied_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            &crate::i18n::ui_tf(
+                lang,
+                "login.err.throttled",
+                &[("secs", &retry_after_secs.to_string())],
+            ),
         ),
     }
 }
@@ -327,9 +338,15 @@ pub(crate) fn login_route(
 ) -> axum::routing::MethodRouter<Arc<crate::AppState>> {
     axum::routing::get(login_page).post(
         move |State(st): State<Arc<crate::AppState>>,
-              headers: HeaderMap,
+              parts: axum::http::request::Parts,
               form: Result<Form<LoginForm>, FormRejection>| {
-            login_submit(st, headers, form, cookie_secure)
+            login_submit(
+                st,
+                crate::rate_limit::peer_ip(&parts.extensions),
+                parts.headers,
+                form,
+                cookie_secure,
+            )
         },
     )
 }

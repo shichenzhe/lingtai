@@ -43,9 +43,10 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     // monitor / events-retention 自审计域（lingtai-memory::events）
     lingtai_memory::events::EVENT_MONITOR_ALERT,
     lingtai_memory::events::EVENT_EVENTS_PRUNED,
-    // user 账号域：users 面 pub(crate) 常量 + identity::login /
-    // rate_limit 模块私有常量三项字面量直书（ldap_login / token_issued /
-    // login_failed——M101 C5 认证失败审计）+ store 的 purged
+    // user 账号域：users 面 pub(crate) 常量 + identity::login 的
+    // `USER_EVENT_LOGIN_FAILED`（口令错与无效 token 两面共用一个 kind）
+    // + identity::login 模块私有常量两项字面量直书（ldap_login /
+    // token_issued）+ store 的 purged
     super::users::USER_EVENT_CREATED,
     super::users::USER_EVENT_TOKEN_RESET,
     super::users::USER_EVENT_DISABLED,
@@ -67,7 +68,7 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     crate::llm_settings::SETTINGS_EVENT_UPDATED,
     "user.ldap_login",
     "user.token_issued",
-    "user.login_failed",
+    lingtai_identity::login::USER_EVENT_LOGIN_FAILED,
     lingtai_store::backend::EVENT_USER_PURGED,
     // dream 域（lingtai-dream 常量：在役九 pass，外加已退役两类的存量事件）
     lingtai_dream::EVENT_DREAM_ENCODE,

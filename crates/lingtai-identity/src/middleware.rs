@@ -64,7 +64,7 @@ impl PublicPath {
 
 /// POST 登录端点组内 REST 管道端点：ldap 未配置时中间件面 404 兜底
 /// （能力不暴露），与 `/login` UI 表单（落回 401）分流。
-const API_LOGIN_PATH: &str = "/api/auth/login";
+pub const API_LOGIN_PATH: &str = "/api/auth/login";
 
 /// 段④⑤⑥⑦放行路径全量（**单一权威**——放行判定（各 Step 分组消费）
 /// 与 serve 路由挂载（oauth 端点组 / login）两处同源；改路径只改这里）。

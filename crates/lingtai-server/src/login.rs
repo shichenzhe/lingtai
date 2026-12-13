@@ -1,25 +1,30 @@
 //! LDAP login REST 壳（传输面驻留件）：管道核心 [`login_core`] 六步
-//! （label clamp → 未配置 404 → 白名单 → LDAP 验证 → users 三分支 →
-//! 发 token + 审计）已迁 lingtai-identity（`login` 模块），三面
+//! （label clamp → 未配置 404 → 白名单 → 失败限流 + LDAP 验证 → users
+//! 三分支 → 发 token + 审计）已迁 lingtai-identity（`login` 模块），三面
 //! （REST 本壳 / Web UI 表单壳 [`crate::auth::login_submit`] / CLI 经
 //! REST）共用单点。本模块驻留 REST 传输壳：serde body 提取（拒收收
 //! 成值——「未配置 → 404」优先于「缺字段 → 422」）、状态码映射与
 //! [`LoginDenied`]/[`LoginCtx`]/[`login_core`] 转发（UI 表单壳与挂载
-//! 面消费同路径）。
+//! 面消费同路径），以及两个传输面共用的限流上下文装配（[`login_guard`]）。
 //!
 //! 管道序与安全铁则（密码三不进——不进日志/审计 payload/错误消息）
 //! 见 lingtai-identity `login` 模块。
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
+use axum::http::{HeaderMap, request::Parts};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use lingtai_identity::login_throttle::LoginGuard;
+
 use crate::AppState;
+use crate::rate_limit::peer_ip;
 
 pub use lingtai_identity::login::{LoginCtx, LoginDenied, login_core};
 
@@ -45,6 +50,18 @@ struct LoginGranted {
     created: bool,
 }
 
+/// 这次登录请求的限流上下文：对端地址 + 受信代理带来的 `X-Forwarded-For`
+/// + 入口面标签（审计 payload 的 `face`）——两个传输面共用。
+pub(crate) fn login_guard(
+    st: &AppState,
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    face: &'static str,
+) -> LoginGuard {
+    let forwarded_for = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+    st.auth_fail.login.context(peer, forwarded_for, face)
+}
+
 /// REST 壳（薄）：`Result<Json, JsonRejection>` 把 serde 拒收收成值而非
 /// 提取器先行短路——「未配置 → 404」得以优先于「缺字段 → 422」
 ///（管道序：未配置态对畸形 body 也恒 404）；管道本体在
@@ -52,6 +69,7 @@ struct LoginGranted {
 /// `AppState` 装配）。
 pub(crate) async fn login_rest(
     State(st): State<Arc<AppState>>,
+    parts: Parts,
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
     // 1. 未配置 → 404（中间件已兜无凭证请求；此处覆盖带凭证穿透
@@ -89,7 +107,8 @@ pub(crate) async fn login_rest(
     // 与管道同口径 trim（core 内建号/审计用的是 trim 后值——响应回显
     // 不带边界空白）
     let username = username.trim().to_string();
-    let ctx = LoginCtx::new(st.ldap_verifier.clone(), Arc::clone(&st.lt.store));
+    let guard = login_guard(&st, peer_ip(&parts.extensions), &parts.headers, "rest");
+    let ctx = LoginCtx::new(st.ldap_verifier.clone(), Arc::clone(&st.lt.store), guard);
     match login_core(&ctx, &username, &password, &label, ttl_secs).await {
         Ok((token, created)) => (
             StatusCode::OK,
@@ -121,6 +140,18 @@ pub(crate) async fn login_rest(
         Err(LoginDenied::Disabled) => (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "account is disabled" })),
+        )
+            .into_response(),
+        Err(LoginDenied::Throttled { retry_after_secs }) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                axum::http::header::RETRY_AFTER,
+                retry_after_secs.to_string(),
+            )],
+            Json(serde_json::json!({
+                "error": "too many failed login attempts",
+                "retry_after_secs": retry_after_secs,
+            })),
         )
             .into_response(),
     }

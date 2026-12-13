@@ -25,6 +25,8 @@
 
 5. **预告性 additive 键与一处语义变更**（2026-12-13，`occurred_at` 批）：additive 键——`MemoryDto.occurred_at`（恒在）、`memory_add` / REST save / PATCH / upsert-by-source 的 `occurred_at`、版本快照第 13 键、镜像导出的 `occurred_at:`。形状不变的语义变更——`since` / `until` 改按业务发生时间（`occurred_at`，缺值行回落 `created_at`）过滤，此前是 `created_at`；`memory_search` / `memory_add` 的描述随改（仅文本）。
 
+6. **预告性的登录面 additive 应答**（2026-12-13，失败登录限流批）：账号或客户端地址维度在窗内到阈值后，`POST /api/auth/login` 答 429 + `Retry-After` + `{error, retry_after_secs}`（缺省 15 分钟内 10 / 30 次，配了 `[auth.ldap]` 即生效；`0` = 该维度关）——既有端点上的新状态码，此前只处理 401/403/404/503 的客户端须把 429 当作稍后重试；表单面仍答 303。additive 审计形态：`user.login_failed` 新增 `reason:"invalid_credentials"` 的 payload（`username`、`ip`、`face`、`blocked_by`）。
+
 ## 凭价值存续的设计裁定（勿轻易推翻）
 
 1. **不设第三路检索**（真实语料 A/B，v4 devlog 冻结库：1342 记忆、8565 link
