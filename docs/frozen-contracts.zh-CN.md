@@ -23,6 +23,8 @@
    `skill_list` / `skill_read` 描述指向真实 CLI 命令 `lingtai generate --target
    skill-md`，替换豁免项 EX-4 保留的已退役词位 `lingtai gen`（architecture.zh-CN.md §10）。
 
+5. **预告性 additive 键与一处语义变更**（2026-12-13，`occurred_at` 批）：additive 键——`MemoryDto.occurred_at`（恒在）、`memory_add` / REST save / PATCH / upsert-by-source 的 `occurred_at`、版本快照第 13 键、镜像导出的 `occurred_at:`。形状不变的语义变更——`since` / `until` 改按业务发生时间（`occurred_at`，缺值行回落 `created_at`）过滤，此前是 `created_at`；`memory_search` / `memory_add` 的描述随改（仅文本）。
+
 ## 凭价值存续的设计裁定（勿轻易推翻）
 
 1. **不设第三路检索**（真实语料 A/B，v4 devlog 冻结库：1342 记忆、8565 link
@@ -60,4 +62,4 @@ MCP wire 铁则是「工具签名与参数形状不变；新能力走 additive �
   transcript_hits?, retrieval?}`（空值时键缺席而非给空值）。工具名、参数名、
   hits 条目形状不动；旧索引式消费者按 `.hits` 适配。
 - **`memory_search` 参数 `since` / `until`**（可选，M99 加入；RFC3339 带时区，
-  `created_at` 闭区间，与 REST `/api/search` 同语义）。
+  业务发生时间 `occurred_at` 闭区间——缺值行回落 `created_at`，2026-12-13 前为 `created_at`，与 REST `/api/search` 同语义）。

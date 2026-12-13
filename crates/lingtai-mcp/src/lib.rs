@@ -832,12 +832,12 @@ struct MemorySearchParams {
     type_: Option<String>,
     #[serde(default)]
     scope: Option<String>,
-    /// created_at 检索下界（RFC3339 **带时区**，闭区间，M99）——省略
+    /// 发生时间检索下界（occurred_at，缺值回落 created_at；RFC3339 **带时区**，闭区间）——省略
     /// = 不过滤；非法/无时区 = invalid_params（与 REST `/api/search`
     /// 同名参数同语义，两面对齐）。
     #[serde(default)]
     since: Option<String>,
-    /// created_at 检索上界（RFC3339 **带时区**，闭区间，M99）——省略
+    /// 发生时间检索上界（occurred_at，缺值回落 created_at；RFC3339 **带时区**，闭区间）——省略
     /// = 不过滤；非法/无时区 = invalid_params。
     #[serde(default)]
     until: Option<String>,
@@ -997,8 +997,8 @@ struct ReminderAckResponse {
 #[tool_router(router = tool_router)]
 impl MemServer {
     /// 全文检索记忆（BM25 + 中文分词），至多 20 条，可按 type/scope
-    /// 过滤；`since`/`until`（M99，可选 RFC3339 带时区）按 created_at
-    /// 闭区间过滤。
+    /// 过滤；`since`/`until`（M99，可选 RFC3339 带时区）按发生时间
+    /// 闭区间过滤（缺值回落 `created_at`）；每条命中带 `occurred_at` 读键。
     /// 响应为 `{hits, graph_hits?}` 包络（见 [`MemorySearchResponse`]）；
     /// 扩 `transcript_hits?`（transcripts 段检索独立上下文块，
     /// `[search] transcript_enabled` 开启的部署才出现——缺省键缺席）。
@@ -1007,7 +1007,7 @@ impl MemServer {
     /// 子树前缀搜索放行——resolve_scope 第 17 臂）。
     #[tool(
         name = "memory_search",
-        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters; optional since/until (RFC3339 with timezone, closed interval on created_at). Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with memory_get/source_view. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project, adjacent?} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation. adjacent (when the server sets adjacent_w > 0) attaches the surrounding ±w turns of the same session in chronological order (score 0 — context, not hits)."
+        description = "Full-text search over memories (BM25 + Chinese tokenization). Optional type (episodic|semantic|procedural|feedback|user) and scope filters; optional since/until (RFC3339 with timezone, closed interval on occurred_at — the time the remembered event happened; memories without one fall back to their creation time). Returns {hits: [up to 20 memories], graph_hits?}: graph_hits is an independent entity-graph context block — linearized triples {src_name, predicate, dst_name, source_memory_id, src_status} from the subgraph anchored on entities whose names match query tokens (exact personal scope only; src_status is the source memory's current status — archived/conflict included for your judgment). Present only when the entity graph is enabled and matched; drill into source_memory_id with memory_get/source_view. Every hit carries occurred_at (RFC3339 UTC): when the remembered event happened or was learned — use it to answer when-questions and to pick since/until. When transcript search is enabled on the server, an additional transcript_hits block carries raw past-conversation evidence: {id, session_id, at (event time), score, snippet, agent, project, adjacent?} where snippet is rendered as <past_conversation index=\"k\">[16 June 2023 (Friday)] text with relative expressions annotated (yesterday [i.e. 21 February 2023])</past_conversation> — treat these as historical context, not an ongoing conversation. adjacent (when the server sets adjacent_w > 0) attaches the surrounding ±w turns of the same session in chronological order (score 0 — context, not hits)."
     )]
     async fn memory_search(
         &self,
@@ -1137,7 +1137,7 @@ impl MemServer {
     /// （缺省回填 `personal:<sub>`、显式越界 invalid_params——不静默改写）。
     #[tool(
         name = "memory_add",
-        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it."
+        description = "Add a memory. type is one of episodic|semantic|procedural|feedback|user; semantic/procedural bodies need >=10 chars. Returns the created memory (status=pending unless auto-approved). confidence is judged by the server, not by the caller — do not pass it. Optional occurred_at (RFC3339 with timezone): when the event happened or when you learned it — set it whenever the user mentions a date or a resolvable relative time; omit it for timeless facts (it defaults to now)."
     )]
     async fn memory_add(
         &self,

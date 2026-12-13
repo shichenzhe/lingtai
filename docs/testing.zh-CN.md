@@ -87,7 +87,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 细化旗标（均仅 `--qa-judge` 开时生效，缺省关 = 零漂移）：
 
 - `--judge-form strict|lenient`（缺省 `strict` = 零漂移）——**可比口径臂**：`strict` 保持二元 0/1 judge（自家回归护栏，刻意比公开数字苛刻）；`lenient` 把 judge 输出中数值 ≥ 0.5 判对（抽首个数值 token、去尾标点）——Mem0/Zep 公开 leaderboard 口径，宽松臂读数可直接对照其公开数字，严格臂读数不可比（README「not directly comparable」声明）。判分失败语义不变：无数值 → 0 + `judge_parse_fail`。报告 `qa_judge.judge_form` 键标明臂形态（`"strict_0_1"` / `"lenient_num_0_5"`）——跨形态不可比。
-- `--qa-context-date`——生成上下文日期前缀。日期源 = 命中 sources 首个 `lt:t:` 指针回溯 transcript 时间戳；无指针不猜日期。
+- `--qa-context-date`——生成上下文日期前缀。日期源 = 命中 `occurred_at`（业务发生时间——encode 取会话段事件时间；缺值行带创建时间）；畸形值不加前缀。不再经 REST 回溯。
 - `--qa-bootstrap-context`——QA 上下文分层前置：主检索后取 type=user/semantic 两路 top-3，按 id 去重后前置于主路 top-5，模拟会话启动分层读取；检索打分不受影响。
 - `--qa-per-query`——报告加 per_query 数组（需与 --qa-judge 同给）。
 - `--qa-context-top N`——覆盖 QA 上下文窗口条数（缺省 5；Mem0 基准窗口形态即 `--qa-context-top 200`）。真宽窗臂有两个前置：检索 limit 取 max(k)（`--k` 须含对应大值，如 `--k 5,20,100,200`）；融合窗钳候选池（`LINGTAI_EVAL_EXTRA_TOML` 注入 `[search]` `hybrid_recall` ≥ 窗口值）。窗口曲线读数见 §2.1。
@@ -160,7 +160,7 @@ lingtai eval --adjudicate-replay [--replay-floor 0.8] [--replay-min 20]
 2026-12-08/09 新增的两条确定性采集臂（sweep 臂需经 `LINGTAI_EVAL_EXTRA_TOML` 带真 chat 端点；bisect 是纯检索重跑、不需要；均不进 CI）：
 
 - **`--qa-context-sweep 1,3,5,10`**（须配 `--qa-judge`；与 `--qa-context-top` 互斥）——干扰/收益度量：检索命中集不变，只变进入答题器上下文的条数（逐查询内嵌 k 循环，零重检索；主线得分只反映首个/基线 k）。报告的 `qa_judge.context_sweep` 段是增益曲线 `{k, accuracy, n, delta_vs_first}`——曲线非单调即干扰在场的直接证据（B 桶：宽召回收益 vs 精准损失依任务而定；lost-in-the-middle）。该读数是 MMR 打包池项的决策输入（没有读数不拟合门）。**行为门读数（2026-12-09）**：LoCoMo cat2 时序题 60 题子集（n=54；gold 会话邻域 688 条记忆作检索干扰面），纯 BM25，Qwen3.6-35B-A3B-4bit——k=1 0.1296 → k=3 0.1296 → k=5 0.1667（**+3.7pp**，恰越 3.2pp 噪声带）→ k=10 0.1667。形态 = **宽上下文有益后饱和**；本数据面无干扰回撤，故 MMR 去重门不装（单跑读数——多 seed 可确证）。
-- **`--bisect ts1,ts2`**——记忆 bisect（as-of 归因）：逐 RFC3339 时间点以 `until=<ts>` 重跑检索（`created_at` 闭区间——该时刻已存在的记忆集；仅 memory 臂，pipeline 播种无 as-of 语义）。报告的 `bisect` 段为 `{until, mrr, recall_at_max_k, n, delta_prev_mrr, noise}`，`noise: true` 标注 |Δ| < 3.2pp——本仓自有读数 +3.2pp ≈ 0.94σ：带内差异不构成归因证据；首点无前驱恒 `noise`，绝对值不会被误读为差值。确认一处归因需多 `--seed` 跑次（B 桶纪律，编码在段语义里）。
+- **`--bisect ts1,ts2`**——记忆 bisect（as-of 归因）：逐 RFC3339 时间点以 `until=<ts>` 重跑检索（`until` 按发生时间过滤、缺值回落 `created_at`——memory 臂播种不带发生时间，读数仍是「该时刻已存在的记忆集」；仅 memory 臂，pipeline 播种无 as-of 语义）。报告的 `bisect` 段为 `{until, mrr, recall_at_max_k, n, delta_prev_mrr, noise}`，`noise: true` 标注 |Δ| < 3.2pp——本仓自有读数 +3.2pp ≈ 0.94σ：带内差异不构成归因证据；首点无前驱恒 `noise`，绝对值不会被误读为差值。确认一处归因需多 `--seed` 跑次（B 桶纪律，编码在段语义里）。
 
 设计：[context-sweep](archive/specs/2026-12-08-context-sweep-design.md)、[memory-bisect](archive/specs/2026-12-09-memory-bisect-design.md)。
 
