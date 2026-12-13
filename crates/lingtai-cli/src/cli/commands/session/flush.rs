@@ -102,8 +102,8 @@ fn restrict(path: &Path, mode: u32) {
 }
 
 /// 目录里以 `prefix` 开头、`.json` 结尾的普通文件数（不读内容；同名目录
-/// 不算）。目录不存在算 0；别的
-/// 读不出来（权限坏了之类）报错——调用方决定怎么办，不能当成空。
+/// 不算）。目录不存在算 0；别的读不出来（权限坏了之类）报错——调用方
+/// 决定怎么办，不能当成空。
 fn json_file_count(dir: &Path, prefix: &str) -> Result<usize> {
     let entries = match fs::read_dir(dir) {
         Ok(it) => it,
@@ -474,9 +474,9 @@ pub(crate) fn record_from_hook_input(
     })
 }
 
-/// 一次投递的失败，三档：瞬时（留在队首退避重试）；鉴权（401 / 403——
-/// 整轮立即收手、记录留队，令牌修好后下次触发就送）；永久（挪进 failed/）。
-/// 字符串是给人看的原因。
+/// 一次投递的失败，三档：瞬时（退避重试，放弃过的记录每回只试一次）；
+/// 鉴权（401 / 403——整轮立即收手、记录留队，令牌修好后下次触发就送）；
+/// 永久（挪进 failed/）。字符串是给人看的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
     Transient(String),

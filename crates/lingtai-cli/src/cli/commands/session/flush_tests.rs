@@ -989,7 +989,7 @@ async fn a_record_enqueued_during_the_legacy_relay_is_delivered_by_the_same_drai
     let (srv, base) = mock().await;
     Mock::given(method("POST"))
         .and(path("/api/capture"))
-        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
         .mount(srv)
         .await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1715,7 +1715,7 @@ async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_
     .unwrap();
     assert_eq!((rep.delivered, rep.failed), (1, 0), "到点照常上送");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(3),
         "没有等图片模型回来（桩要 4 秒才回）：{:?}",
         started.elapsed()
     );
@@ -2279,7 +2279,7 @@ async fn the_fifth_confirmed_give_up_leaves_the_fresh_registration_alone() {
         .and(body_partial_json(serde_json::json!({
             "payload": {"session_id": "poison-w001"}
         })))
-        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(1)))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(2)))
         .up_to_n_times(1)
         .mount(srv)
         .await;
@@ -2392,6 +2392,77 @@ fn a_lock_that_frees_up_moments_later_is_still_taken() {
     );
 }
 
+/// 一条记录放弃之后，后面的记录撞上鉴权失败（整轮收手）：手里那份放弃的
+/// 认领件要放回待发，不能留在 claim/ 里等下一回。
+#[tokio::test]
+async fn a_record_that_gave_up_is_put_back_when_a_later_record_fails_auth() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str, code: u16| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .mount(srv)
+    };
+    hit("p-w001", 503).await;
+    hit("q-w001", 401).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let mut files = Vec::new();
+    for (i, name) in ["p", "q"].iter().enumerate() {
+        let t = transcript(tmp.path(), &format!("{name}.jsonl"), msg);
+        spool
+            .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
+            .unwrap();
+        files.push(t);
+    }
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 0, 2));
+    assert_eq!(waits.len(), 8);
+    assert_eq!(
+        std::fs::read_dir(spool.claim_dir())
+            .map(|it| it.count())
+            .unwrap_or(0),
+        0,
+        "放弃的那份放回了待发"
+    );
+    let p = stored(&spool, &files[0]).unwrap();
+    assert!(p.given_up && p.confirmed_giveups == 0, "{p:?}");
+}
+
+/// 上一回崩溃留下的认领件放回待发时，待发里已经有同一个会话文件的新
+/// 登记：留新的，认领件删掉。
+#[test]
+fn a_swept_claim_yields_to_a_fresher_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = tmp.path().join("twice.jsonl");
+    std::fs::write(&t, "x").unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    let mut pending = spool.pending().unwrap();
+    let (path, _) = pending.remove(0);
+    let claimed = spool.claim(&path).unwrap().unwrap();
+    assert!(claimed.exists(), "崩溃留下的认领件");
+    spool.enqueue(&rec(&t, "2026-12-13T01:20:00Z")).unwrap();
+    spool.sweep_claims().unwrap();
+    assert!(!claimed.exists(), "认领件删掉");
+    assert_eq!(spool.pending().unwrap().len(), 1);
+    assert_eq!(
+        stored(&spool, &t).unwrap().enqueued_at,
+        "2026-12-13T01:20:00Z",
+        "留的是新登记"
+    );
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
@@ -2404,7 +2475,7 @@ async fn a_record_enqueued_during_the_round_is_delivered_by_the_same_drain() {
         .and(body_partial_json(serde_json::json!({
             "payload": {"session_id": "slow-w001"}
         })))
-        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
         .mount(srv)
         .await;
     Mock::given(method("POST"))
@@ -2457,7 +2528,7 @@ async fn a_record_registered_again_during_delivery_is_not_lost() {
     // 第一条慢：请求收到后 1 秒才回，期间把会话补上一行并重新登记
     Mock::given(method("POST"))
         .and(path("/api/capture"))
-        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
         .mount(srv)
         .await;
     let tmp = tempfile::tempdir().unwrap();
@@ -2509,7 +2580,7 @@ async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined(
     let (srv, base) = mock().await;
     Mock::given(method("POST"))
         .and(path("/api/capture"))
-        .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(1)))
+        .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(2)))
         .up_to_n_times(1)
         .mount(srv)
         .await;
@@ -2955,6 +3026,7 @@ fn drain_waits_for_a_session_file_that_is_still_being_written() {
             .as_str()
             .unwrap()
             .to_string();
+    rt.block_on(srv.verify());
     assert_eq!(rep.delivered, 1);
     assert!(
         content.contains("late line"),

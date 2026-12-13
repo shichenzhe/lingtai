@@ -263,8 +263,8 @@ handoff.inbox_more:
 
 # ---- session flush（会话结束 hook 的待发队列）----
 flush.summary:
-  zh: '会话待发队列：已投递 %{delivered} 份会话（%{segments} 段），永久失败 %{failed} 条，转送旧版待发文件 %{legacy} 条，仍在待发 %{pending} 条。'
-  en: 'session spool: delivered %{delivered} session(s) (%{segments} segment(s)), %{failed} permanently failed, %{legacy} legacy outbox file(s) relayed, %{pending} still pending.'
+  zh: '会话待发队列：已投递 %{delivered} 份会话（%{segments} 段），挪进 failed/ %{failed} 条，转送旧版待发文件 %{legacy} 条，仍在待发 %{pending} 条。'
+  en: 'session spool: delivered %{delivered} session(s) (%{segments} segment(s)), %{failed} moved to failed/, %{legacy} legacy outbox file(s) relayed, %{pending} still pending.'
 flush.status:
   zh: '会话待发队列：待发 %{pending} 条，失败 %{failed} 条，最旧一条登记于 %{oldest}。'
   en: 'session spool: %{pending} pending, %{failed} failed, the oldest enqueued at %{oldest}.'
