@@ -1982,21 +1982,6 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn edges_for(
-        &self,
-        ids: &[String],
-        hops: u32,
-    ) -> anyhow::Result<Vec<lingtai_store::backend::Edge>> {
-        lingtai_store::backend::StoreBackend::edges_for(self.inner.as_ref(), ids, hops).await
-    }
-    async fn replace_edges(
-        &self,
-        src_id: &str,
-        edges: &[lingtai_store::backend::NewEdge],
-    ) -> anyhow::Result<()> {
-        lingtai_store::backend::StoreBackend::replace_edges(self.inner.as_ref(), src_id, edges)
-            .await
-    }
     // M46：trait 扩口（编译期强制补齐）——转发即可
     async fn upsert_entity(
         &self,

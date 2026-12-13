@@ -577,15 +577,10 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         b.upsert_vector(&m1.id, 2, &[0.1, 0.9]).await.unwrap();
         b.upsert_vector(&m3.id, 2, &[0.2, 0.8]).await.unwrap();
         b.upsert_vector(&t1.id, 2, &[0.3, 0.7]).await.unwrap();
-        b.replace_edges(&m1.id, &[new_edge(&m2.id, 0.5)])
-            .await
-            .unwrap();
-        b.replace_edges(&m4.id, &[new_edge(&m5.id, 0.6)])
-            .await
-            .unwrap();
-        b.replace_edges(&t1.id, &[new_edge(&t2.id, 0.7)])
-            .await
-            .unwrap();
+        // 边：u1 内 1 条（随删）+ u2 间 1 条（保留）+ team 1 条（保留）
+        seed_edge(b, h._dir.path(), &m1.id, &m2.id).await;
+        seed_edge(b, h._dir.path(), &m4.id, &m5.id).await;
+        seed_edge(b, h._dir.path(), &t1.id, &t2.id).await;
         let e1 = b.upsert_entity("张三", "personal:u1", None).await.unwrap();
         let e2 = b.upsert_entity("李四", "personal:u1", None).await.unwrap();
         b.insert_relation(&e1, &e2, "协作", &m1.id, "personal:u1")
@@ -717,26 +712,20 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             "[{name}] u1 向量零残留"
         );
         assert!(vids.contains(&t1.id), "[{name}] team 向量保留");
-        assert!(
-            b.edges_for(&[m1.id.clone(), m2.id.clone()], 1)
-                .await
-                .unwrap()
-                .is_empty(),
-            "[{name}] 触达 u1 记忆的边零残留"
-        );
+        for id in [&m1.id, &m2.id] {
+            assert_eq!(
+                edges_touching(b, h._dir.path(), id).await,
+                0,
+                "[{name}] 触达 u1 记忆的边零残留"
+            );
+        }
         assert_eq!(
-            b.edges_for(&[m4.id.clone(), m5.id.clone()], 1)
-                .await
-                .unwrap()
-                .len(),
+            edges_touching(b, h._dir.path(), &m4.id).await,
             1,
             "[{name}] 他人间边保留"
         );
         assert_eq!(
-            b.edges_for(&[t1.id.clone(), t2.id.clone()], 1)
-                .await
-                .unwrap()
-                .len(),
+            edges_touching(b, h._dir.path(), &t1.id).await,
             1,
             "[{name}] team 边保留"
         );

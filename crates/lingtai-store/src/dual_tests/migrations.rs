@@ -1,14 +1,14 @@
 //! PG 迁移自愈与版本门用例（重连探针重放）。
 
 use super::harness::*;
-use crate::backend::{KnnFilter, MemoryOrder, Role, Visibility, canonical_edge};
+use crate::backend::{KnnFilter, MemoryOrder, Role, Visibility};
 use crate::pg::{Bm25Backend, PG_GUARD, PG_SCHEMA_VERSION, PgStore};
 use lingtai_types::model::{HandoffStatus, NewHandoff};
 use sqlx::Row;
 
 /// ⑦（PG 面镜像，sqlite 侧见 sqlite.rs `v11_self_heal_recreates_
 /// dropped_edges_table`）：`schema_migrations` 已记 v11 但表被 DROP →
-/// 重连单事务自愈补建（表 + 索引）；版本账不重记；补建后 DAO 可写。
+/// 重连单事务自愈补建（表 + 索引）；版本账不重记；补建后表可写。
 #[tokio::test]
 async fn pg_v11_self_heal_recreates_dropped_edges_table() {
     let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
@@ -55,19 +55,26 @@ async fn pg_v11_self_heal_recreates_dropped_edges_table() {
         .try_get(0)
         .unwrap();
     assert_eq!(recorded, 1, "自愈不得重记版本账（基线单行）");
-    // 补建后 DAO 可写（空表形态）
+    // 补建后表可写可读（空表形态；边 DAO 已退役，走直 SQL）
     let x = s2.add_memory(&nm("pg 自愈甲")).await.unwrap();
     let y = s2.add_memory(&nm("pg 自愈乙")).await.unwrap();
-    s2.replace_edges(&x.id, &[new_edge(&y.id, 0.5)])
+    sqlx::query(
+        "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
+         VALUES ($1, $2, 0.5, 'rule:knn', now())",
+    )
+    .bind(&x.id)
+    .bind(&y.id)
+    .execute(&s2.pool)
+    .await
+    .unwrap();
+    let n: i64 = sqlx::query("SELECT COUNT(*) FROM memory_edges WHERE src_id = $1 OR dst_id = $1")
+        .bind(&x.id)
+        .fetch_one(&s2.pool)
         .await
+        .unwrap()
+        .try_get(0)
         .unwrap();
-    let got = s2.edges_for(std::slice::from_ref(&x.id), 1).await.unwrap();
-    assert_eq!(got.len(), 1);
-    let (cs, cd) = canonical_edge(&x.id, &y.id);
-    assert_eq!(
-        (got[0].src_id.as_str(), got[0].dst_id.as_str()),
-        (cs.as_str(), cd.as_str())
-    );
+    assert_eq!(n, 1);
 }
 
 /// ⑨（sqlite 侧见 sqlite.rs `handoff_v13_selfheal_rebuilds_empty_

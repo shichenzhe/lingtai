@@ -816,7 +816,7 @@ impl SqliteStore {
     }
 
     /// by ids 批量取记忆行（图谱查询面节点元数据装配）：动态 IN
-    /// 占位（[`SqliteStore::edges_for`] 同构），按 id 升序确定性返回；
+    /// 占位，按 id 升序确定性返回；
     /// 不在场的 id 静默缺席（fail-closed 由调用方处理）；空集不触库。
     pub(crate) fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         if ids.is_empty() {
@@ -830,10 +830,6 @@ impl SqliteStore {
         let rows = stmt.query_map(rusqlite::params_from_iter(ids), row_to_memory)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
-
-    // ---- memory_edges DAO（trait 面 docs 见
-    // [`StoreBackend::edges_for`] 等三法；与 pg.rs 语义等价，dual_tests
-    // 参数化锁定） ----
 }
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`

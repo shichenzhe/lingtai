@@ -1235,20 +1235,6 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.memories_by_ids(&ids)).await
     }
 
-    // ---- memory_edges 三法桥接 ----
-
-    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        let store = self.clone();
-        let ids = ids.to_vec();
-        on_blocking_pool(move || store.edges_for(&ids, hops)).await
-    }
-    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        let store = self.clone();
-        let src_id = src_id.to_string();
-        let edges = edges.to_vec();
-        on_blocking_pool(move || store.replace_edges(&src_id, &edges)).await
-    }
-
     // ---- 实体图谱四法桥接 ----
 
     async fn upsert_entity(

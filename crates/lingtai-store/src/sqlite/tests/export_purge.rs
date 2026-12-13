@@ -1,5 +1,5 @@
 //! export_user_data 导出投影 + purge 分层抹除/保留清理
-use super::transcripts::{new_edge, nt, nt_owner};
+use super::transcripts::{edges_touching, nt, nt_owner, seed_edge};
 use super::*;
 
 // ---- export_user_data——per-user 导出投影 ----
@@ -187,9 +187,9 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
     s.upsert_vector(&m3.id, 2, &[0.2, 0.8]).unwrap();
     s.upsert_vector(&t1.id, 2, &[0.3, 0.7]).unwrap();
     // 边：u1 内 1 条（随删）+ u2 间 1 条（保留）+ team 1 条（保留）
-    s.replace_edges(&m1.id, &[new_edge(&m2.id, 0.5)]).unwrap();
-    s.replace_edges(&m4.id, &[new_edge(&m5.id, 0.6)]).unwrap();
-    s.replace_edges(&t1.id, &[new_edge(&t2.id, 0.7)]).unwrap();
+    seed_edge(&s, &m1.id, &m2.id);
+    seed_edge(&s, &m4.id, &m5.id);
+    seed_edge(&s, &t1.id, &t2.id);
     // 图谱：personal:u1 两实体一关系（随删）+ team:t 两实体一关系（保留）
     let e1 = s.upsert_entity("张三", "personal:u1", None).unwrap();
     let e2 = s.upsert_entity("李四", "personal:u1", None).unwrap();
@@ -299,26 +299,11 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
     );
     assert!(vids.contains(&t1.id), "team 向量保留");
     // 边：触达 u1 记忆零残留；他人/team 边保留
-    assert!(
-        s.edges_for(&[m1.id.clone(), m2.id.clone()], 1)
-            .unwrap()
-            .is_empty(),
-        "触达 u1 记忆的边零残留"
-    );
-    assert_eq!(
-        s.edges_for(&[m4.id.clone(), m5.id.clone()], 1)
-            .unwrap()
-            .len(),
-        1,
-        "他人间边保留"
-    );
-    assert_eq!(
-        s.edges_for(&[t1.id.clone(), t2.id.clone()], 1)
-            .unwrap()
-            .len(),
-        1,
-        "team 边保留"
-    );
+    for id in [&m1.id, &m2.id] {
+        assert_eq!(edges_touching(&s, id), 0, "触达 u1 记忆的边零残留");
+    }
+    assert_eq!(edges_touching(&s, &m4.id), 1, "他人间边保留");
+    assert_eq!(edges_touching(&s, &t1.id), 1, "team 边保留");
     // 图谱：personal 清、team 不动（正面锁）
     assert!(s.entities_for("personal:u1", None).unwrap().is_empty());
     assert!(

@@ -1,4 +1,4 @@
-//! backend 契约本体：StoreBackend trait（120 法签名，方法族分档注释随体）。
+//! backend 契约本体：StoreBackend trait（方法签名按方法族分档，注释随体）。
 
 use super::*;
 
@@ -228,7 +228,7 @@ pub trait StoreBackend: Send + Sync {
     /// by ids 批量取记忆行（图谱查询面用——[`crate::graph`] 的节点
     /// 元数据装配：单查询防 N+1；按 id 升序确定性返回；不在场的 id 静默
     /// 缺席——调用方按 fail-closed 口径处理缺席端点）。空集不触库返回
-    /// 空（零漂移口径与 [`Self::edges_for`] 一致）。
+    /// 空（零漂移口径）。
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>>;
 
     /// by ids 批量取实体行（[`crate::Lingtai::
@@ -1124,30 +1124,6 @@ pub trait StoreBackend: Send + Sync {
     /// 已消失）。
     async fn delete_user_cascade_guard_last_admin(&self, username: &str) -> anyhow::Result<bool>;
 
-    // ---- memory_edges DAO ----
-
-    /// 邻居边查询：以 `ids` 为种子集，取图距离 ≤ `hops` 的
-    /// **去重边集**（含种子直接触达的种子边），按 `(src_id, dst_id)`
-    /// 升序确定性返回（ULID ASCII 字典序，两后端同形）。递归 CTE 下推
-    /// ——`WITH RECURSIVE` 语法交集内实现（SQLite 动态 IN 占位 / PG
-    /// `= ANY($1)` 文本数组），双后端语义等价（UNION 行级去重消环 +
-    /// `depth < hops` 钳制终止）。`hops ∈ 1..=2`，越界（0 或 >2）明确
-    /// 报错——2 跳钳制是深链爆炸防线；空种子集 → 空集
-    /// （不触库，零漂移）。边是底账事实：两端记忆的逻辑状态
-    /// （conflict/archived/pending）不过滤——浮现与否由检索侧谓词把门。
-    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>>;
-
-    /// 同 src 边集全换（link pass 的批量写口）：单事务内
-    /// 先删**触达 `src_id` 的全部既有边**（`src_id = ? OR dst_id = ?`——
-    /// canonical 存储序下 src 端点可能落在 dst 列，按端点删才是"全换
-    /// 不留旧"的唯一一致语义），再按 [`canonical_edge`] 归一插入新集。
-    /// 幂等：同参重跑结果一致（link pass 重扫安全）。写入校验单事务内
-    /// fail-fast（任一不过整体回滚、零写入）：① [`ensure_edge_input`]
-    /// （weight ∈ (0,1]、无自环、无重复 dst）；② 两端记忆在场且
-    /// **scope 一致**（[`ensure_edge_scopes`]，租户口径——
-    /// 错误文案含两端 scope）。空 `edges` = 清空触达边（全换的空集形态）。
-    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()>;
-
     // ---- entities / entity_relations DAO
     //（v14 两表；三法形态——查询/写入/邻接遍历） ----
 
@@ -1195,11 +1171,9 @@ pub trait StoreBackend: Send + Sync {
 
     /// 实体邻接关系查询：以 `ids` 为种子集，取图距离
     /// ≤ `hops` 的关系子图。**邻接发现按无向**（匹配实体可能居于关系
-    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边；发现面与
-    /// [`Self::edges_for`] 同构），**返回行保持有向三元组**（方向语义
+    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边），**返回行保持有向三元组**（方向语义
     /// 不折叠）。scope 过滤逐步下推（walk 的每一跳都在 scope 内——跨
-    /// scope 实体不可作中介）；递归 CTE 形态与 [`Self::edges_for`]
-    /// 同构（UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈
+    /// scope 实体不可作中介）；递归 CTE 形态（UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈
     /// 1..=2` 越界明确报错（[`ensure_edge_hops`] 复用——2 跳钳制是深链
     /// 爆炸防线）；空种子集 → 空集（不触库，零漂移）。关系是抽取面
     /// 底账事实：source_memory 的逻辑状态不过滤（消费面按溯源自行标注

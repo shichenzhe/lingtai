@@ -447,20 +447,8 @@ impl StoreBackend for PgStore {
         self.delete_user_cascade_guard_last_admin(username).await
     }
 
-    // ---- memory_edges DAO（trait 面
-    // docs 见 [`StoreBackend::edges_for`] 等三法；与 sqlite.rs 语义等价，
-    // dual_tests 参数化锁定） ----
-
-    async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        self.edges_for(ids, hops).await
-    }
-
     async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         self.memories_by_ids(ids).await
-    }
-
-    async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        self.replace_edges(src_id, edges).await
     }
 
     // ---- 实体图谱：entities / entity_relations

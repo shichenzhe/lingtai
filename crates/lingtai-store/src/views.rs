@@ -10,11 +10,10 @@ use lingtai_types::model::{
 };
 
 use crate::backend::{
-    AclRow, AliasRow, Edge, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter,
-    MemoryOrder, NewEdge, ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow,
-    ScopeView, SearchHit, StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord,
-    TranscriptFilter, TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility,
-    WebhookRecord,
+    AclRow, AliasRow, Entity, Event, ExportBundle, GenCacheRow, KnnFilter, MemFilter, MemoryOrder,
+    ProjectTeamRow, PurgeCounts, PurgeScope, Relation, Role, ScopeMetaRow, ScopeView, SearchHit,
+    StatsCounts, StoreBackend, TeamMemberRow, TimeRange, TokenRecord, TranscriptFilter,
+    TranscriptSummary, TranscriptUpsert, UserRecord, VersionRow, Visibility, WebhookRecord,
 };
 
 /// Clone = 共享同一后端 Arc 的廉价句柄（检索域 fire-and-forget 任务
@@ -922,14 +921,6 @@ impl EntitiesRef<'_> {
         hops: u32,
     ) -> anyhow::Result<Vec<Relation>> {
         self.inner.relations_from_entities(scope, ids, hops).await
-    }
-
-    pub async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        self.inner.replace_edges(src_id, edges).await
-    }
-
-    pub async fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        self.inner.edges_for(ids, hops).await
     }
 
     pub async fn link_entity_alias(

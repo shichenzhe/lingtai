@@ -18,74 +18,9 @@ fn retention_cutoff_huge_days_no_panic() {
     assert_eq!(normal, "2026-10-29T00:00:00.000000000Z", "30 天减法正确");
 }
 
-// ---- 无向边 canonical 存储序 ----
-
-/// 字典序小者恒 src（与参数序无关——写入侧与查询侧共用防双向重复）；
-/// 相等如实返回（自环由 [`ensure_edge_input`] 在写入面拒绝）；比较
-/// 为 UTF-8 字节序（ULID 恒 ASCII，`01A` < `01z`）。存储层双后端
-/// 等价由 pg.rs dual_tests 的 edges 用例锁定。
-#[test]
-fn canonical_edge_orders_lexicographically() {
-    let (s, d) = canonical_edge("01b", "01a");
-    assert_eq!((s.as_str(), d.as_str()), ("01a", "01b"), "字典序小者为 src");
-    let (s, d) = canonical_edge("01a", "01b");
-    assert_eq!(
-        (s.as_str(), d.as_str()),
-        ("01a", "01b"),
-        "参数序不影响 canonical 序（无向语义）"
-    );
-    // 相等：纯函数如实返回（幂等）；自环拒绝在 replace_edges 写入面
-    let (s, d) = canonical_edge("01a", "01a");
-    assert_eq!((s.as_str(), d.as_str()), ("01a", "01a"));
-    // 字节序：大写 ASCII < 小写（非 locale 宽容比较）
-    let (s, _) = canonical_edge("01z", "01A");
-    assert_eq!(s, "01A", "比较须逐字节（大写 < 小写）");
-    // 多字节按 UTF-8 字节序（与两后端 TEXT/BINARY 列序同口径）
-    let (s, _) = canonical_edge("记忆乙", "记忆甲");
-    assert_eq!(s, "记忆乙", "UTF-8 字节序（乙 < 甲）");
-    // 返回 owned（防调用方误持借用跨 await）
-    let pair = canonical_edge("01a", "01b");
-    assert_eq!(pair, ("01a".to_string(), "01b".to_string()));
-}
-
-/// 写入入参域校验：weight 越界（0 / 负 / >1）拒绝且文案含两端 id
-/// 与 (0,1] 口径；边界值 1.0 与极小正数放行；自环拒绝；批内重复
-/// dst 拒绝（双后端 DAO 开头的共用守卫，行为由 dual_tests 间接锁定）。
-#[test]
-fn ensure_edge_input_validates_weight_selfloop_dup() {
-    let ne = |dst: &str, w: f64| NewEdge {
-        dst_id: dst.into(),
-        weight: w,
-        reason: "rule:knn".into(),
-    };
-    // 合法批：边界 1.0 与极小正数
-    assert!(ensure_edge_input("01a", &[ne("01b", 1.0), ne("01c", 0.000_1)]).is_ok());
-    assert!(
-        ensure_edge_input("01a", &[]).is_ok(),
-        "空批合法（全换空集）"
-    );
-    // weight 越界：0 / 负 / >1，文案含「(0,1]」与两端 id
-    for bad in [0.0, -0.5, 1.5, f64::NAN] {
-        let err = ensure_edge_input("01a", &[ne("01b", bad)]).unwrap_err();
-        assert!(
-            matches!(err, CoreError::Invalid(_)),
-            "{bad:?} 应 Invalid：{err:?}"
-        );
-        let msg = err.to_string();
-        assert!(msg.contains("(0,1]"), "文案含统一口径：{msg}");
-        assert!(msg.contains("01b"), "文案含 dst 端点：{msg}");
-    }
-    // 自环拒绝
-    let err = ensure_edge_input("01a", &[ne("01a", 0.5)]).unwrap_err();
-    assert!(err.to_string().contains("self-loop"), "{err}");
-    // 批内重复 dst 拒绝
-    let err = ensure_edge_input("01a", &[ne("01b", 0.5), ne("01b", 0.6)]).unwrap_err();
-    assert!(err.to_string().contains("重复"), "{err}");
-}
-
 /// hops 域校验：1/2 放行，0/3/99 明确报错（文案含须为 1..=2 与
-/// 钳制依据——dual_tests 的 edges_for 用例经 DAO 间接锁定
-/// 本守卫在两后端同触发）。
+/// 钳制依据——dual_tests 的实体邻接用例经 DAO 间接锁定本守卫在两后端
+/// 同触发）。
 #[test]
 fn ensure_edge_hops_bounds() {
     assert!(ensure_edge_hops(1).is_ok());
@@ -100,36 +35,6 @@ fn ensure_edge_hops_bounds() {
         assert!(msg.contains("1..=2"), "文案含 hops 域：{msg}");
         assert!(msg.contains(&bad.to_string()), "文案含实际值 {bad}：{msg}");
     }
-}
-
-/// scope 一致性校验（租户口径）：两端同 scope 放行；不一致拒绝且
-/// 文案含**两端 scope 值**；任一端点缺失（悬空边）拒绝。
-#[test]
-fn ensure_edge_scopes_rejects_cross_scope_and_dangling() {
-    let mut scopes = std::collections::HashMap::new();
-    scopes.insert("01a".to_string(), "personal:hjx".to_string());
-    scopes.insert("01b".to_string(), "personal:hjx".to_string());
-    scopes.insert("01t".to_string(), "team:eng".to_string());
-    let lookup = |id: &str| scopes.get(id).cloned();
-    let ne = |dst: &str| NewEdge {
-        dst_id: dst.into(),
-        weight: 0.5,
-        reason: String::new(),
-    };
-    assert!(ensure_edge_scopes("01a", &[ne("01b")], lookup).is_ok());
-    // 跨 scope：文案含两端 scope（租户口径）
-    let err = ensure_edge_scopes("01a", &[ne("01t")], lookup).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("personal:hjx") && msg.contains("team:eng"),
-        "{msg}"
-    );
-    assert!(msg.contains("跨 scope"), "{msg}");
-    // 悬空端点：src 缺失 / dst 缺失均拒绝
-    let err = ensure_edge_scopes("01nope", &[ne("01b")], lookup).unwrap_err();
-    assert!(err.to_string().contains("不存在"), "{err}");
-    let err = ensure_edge_scopes("01a", &[ne("01nope")], lookup).unwrap_err();
-    assert!(err.to_string().contains("不存在"), "{err}");
 }
 
 // ---- 实体图谱：规范化与校验纯函数 ----

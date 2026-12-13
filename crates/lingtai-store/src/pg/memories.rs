@@ -804,7 +804,7 @@ impl PgStore {
     }
 
     /// by ids 批量取记忆行（图谱查询面节点元数据装配）：`= ANY($1)`
-    /// 文本数组（[`PgStore::edges_for`] 种子集同构），按 id 升序确定性
+    /// 文本数组，按 id 升序确定性
     /// 返回；不在场的 id 静默缺席；空集不触库（零漂移口径）。
     pub(crate) async fn memories_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<Memory>> {
         if ids.is_empty() {

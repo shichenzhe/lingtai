@@ -247,7 +247,7 @@ fn v10_indexes_missing(conn: &Connection) -> anyhow::Result<bool> {
 
 /// v11 迁移（与 PG `MIGRATE_V11` 语义等价）：
 /// memory↔memory 无向边表——`(src_id, dst_id)` 主键（**canonical 存储
-/// 序：字典序小者为 src**，`canonical_edge` 归一后写入，防 A→B/B→A
+/// 序：字典序小者为 src**，存量行为归一写入，防 A→B/B→A
 /// 双向重复）、weight CHECK（`> 0 AND <= 1`，库级兜住 DAO 之外的
 /// 直写）、`idx_edges_dst` dst 侧索引（seed 双向命中走索引，PK 吃
 /// src 侧）。纯增量表：缺省世界无边数据，既有路径零查询变化（零漂移）。
@@ -864,7 +864,7 @@ impl SqliteStore {
             if !table_exists(&conn, "memory_edges")? {
                 tracing::info!(
                     "memory_edges 表缺失（user_version=11 已记账）：自愈补建空边表，\
-                     既有边不恢复、link pass 重扫可重建"
+                     既有边不恢复（记忆边图谱已退役，不再有新写入）"
                 );
                 conn.execute_batch("BEGIN")?;
                 let heal = || -> anyhow::Result<()> {

@@ -176,10 +176,10 @@ const MIGRATE_V10_INDEXES: &[&str] = &[
 
 /// v11（与 SQLite `MIGRATE_V11` 语义等价）：
 /// memory↔memory 无向边表——`(src_id, dst_id)` 主键（**canonical 存储
-/// 序：字典序小者为 src**，`canonical_edge` 归一后写入，防双向重复）、
+/// 序：字典序小者为 src**，存量行为归一写入，防双向重复）、
 /// weight CHECK（`> 0 AND <= 1`，库级兜住 DAO 之外的直写）、
 /// `idx_edges_dst` dst 侧索引（seed 双向命中走索引，PK 吃 src 侧）。
-/// `created_at` TIMESTAMPTZ（读回经 [`Edge`] 归一 `DateTime<Utc>`，
+/// `created_at` TIMESTAMPTZ（读回归一 `DateTime<Utc>`，
 /// 两后端语义等价）。纯增量表：缺省世界无边数据零查询变化（零漂移）。
 /// `IF NOT EXISTS` 幂等（迁移链步与自愈重放共用，见 [`migrate`]）。
 const MIGRATE_V11: &[&str] = &[
@@ -1027,8 +1027,8 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
     // `schema_migrations` 已记 v11 但 `memory_edges` 缺失（DROP 后重启）
     // → info 日志 + **单事务**重放 v11（表 + 索引同事务提交——
     // 分条 autocommit 中断会让下次 connect 的表探针见在场即跳过、
-    // 索引永不补建）。边数据不恢复：link pass 幂等全换可重扫重建（表是
-    // 结构，边是可再生产物）。
+    // 索引永不补建）。边数据不恢复（表是结构，记忆边图谱已退役、
+    // 不再有新写入）。
     if current >= 11 {
         let present: Option<String> = sqlx::query("SELECT to_regclass('memory_edges')::text")
             .fetch_one(pool)
@@ -1039,7 +1039,7 @@ pub(super) async fn migrate(pool: &PgPool, dims: usize, bm25: Bm25Backend) -> an
         if present.is_none() {
             tracing::info!(
                 "memory_edges 表缺失（schema_migrations 已记 v11）：单事务自愈补建\
-                 空边表，既有边不恢复、link pass 重扫可重建"
+                 空边表，既有边不恢复（记忆边图谱已退役，不再有新写入）"
             );
             let mut tx = pool
                 .begin()

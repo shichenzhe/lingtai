@@ -5,7 +5,7 @@
 //! tests/pg_facade 等）两形态共用；可见性经 `test-util` feature 门控
 //! （release 构建恒关），与 pg::truncate_for_test/tests_pg_guard 同门。
 
-use crate::backend::{NewEdge, StoreBackend};
+use crate::backend::StoreBackend;
 use crate::pg::{Bm25Backend, PG_GUARD, PgStore};
 use crate::sqlite::SqliteStore;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, NewTranscript, ProposalPatch};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 ///
 /// 本容器的既有 PG 夹具全部显式 `bm25_backend = "tantivy"`
 ///（逃生舱——该容器无 pg_search，既有断言不动应全绿）；
-/// pg_search 主路径用例走 [`pgsearch_only`]（单容器三库矩阵下 =
+/// pg_search 主路径用例走 [`pgsearch_only`]（单容器两库矩阵下 =
 /// `lingtai-pg17-all` @15436 的 lingtai_test 库，
 /// `LINGTAI_TEST_PGSEARCH_DSN` skip-if-missing 门）。
 pub struct Harness {
@@ -174,11 +174,60 @@ pub fn nm_scope(body: &str, scope: &str) -> NewMemory {
     }
 }
 
-/// 测试夹具：单条新边（reason 缺省规则降级口径 `rule:knn`）。
-pub fn new_edge(dst: &str, weight: f64) -> NewEdge {
-    NewEdge {
-        dst_id: dst.to_string(),
-        weight,
-        reason: "rule:knn".to_string(),
+/// 测试夹具：绕过写入面直插一条存量 `memory_edges` 行（边 DAO 已随记忆边
+/// 图谱退役——清除类路径的用例改用直插；canonical 存储序由本函数保证）。
+pub async fn seed_edge(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, a: &str, z: &str) {
+    let (src, dst) = if a <= z { (a, z) } else { (z, a) };
+    match b.backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.execute(
+                "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
+                 VALUES (?1, ?2, 0.5, 'rule:knn', '2026-01-01T00:00:00Z')",
+                rusqlite::params![src, dst],
+            )
+            .unwrap();
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query(
+                "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
+                 VALUES ($1, $2, 0.5, 'rule:knn', now())",
+            )
+            .bind(src)
+            .bind(dst)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        other => panic!("unknown backend {other}"),
+    }
+}
+
+/// 测试夹具：直数 `memory_edges` 里触达 `id` 的存量行（任一端命中）。
+pub async fn edges_touching(b: &Arc<dyn StoreBackend>, dir: &std::path::Path, id: &str) -> i64 {
+    match b.backend_name() {
+        "sqlite" => {
+            let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory_edges WHERE src_id = ?1 OR dst_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        }
+        "postgres" => {
+            let dsn = std::env::var("LINGTAI_TEST_PG_DSN").unwrap();
+            let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM memory_edges WHERE src_id = $1 OR dst_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+        other => panic!("unknown backend {other}"),
     }
 }

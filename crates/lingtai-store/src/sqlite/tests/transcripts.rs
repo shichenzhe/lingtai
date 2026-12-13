@@ -148,11 +148,10 @@ fn v10_self_heal_recreates_dropped_owner_indexes() {
     assert_eq!(got.content, "自愈前的存量");
 }
 
-// ---- memory_edges（DAO 行为双后端等价由 pg.rs
-// dual_tests 参数化锁定；此处覆盖 sqlite 专属面：级联零残留 + 自愈） ----
+// ---- memory_edges（存量边表的自愈；边 DAO 已随记忆边图谱退役） ----
 
 /// ⑦ 迁移自愈：`user_version=11` 已记账但 memory_edges 被 DROP →
-/// 重开补建（表 + idx_edges_dst 同批）；版本不重拨；补建后 DAO 可写
+/// 重开补建（表 + idx_edges_dst 同批）；版本不重拨；补建后表可写
 /// （空表重建，既有边不恢复——教义同 scope_acl/gen_cache 先例）。
 #[test]
 fn v11_self_heal_recreates_dropped_edges_table() {
@@ -185,17 +184,11 @@ fn v11_self_heal_recreates_dropped_edges_table() {
             .unwrap();
         assert_eq!(v, SQLITE_SCHEMA_VERSION, "自愈不得重拨版本");
     }
-    // 补建后 DAO 可写可读（空表形态，canonical 序锚定）
+    // 补建后表可写可读（空表形态；边 DAO 已退役，走直 SQL）
     let x = s2.add_memory(&nm("自愈后锚甲")).unwrap();
     let y = s2.add_memory(&nm("自愈后锚乙")).unwrap();
-    s2.replace_edges(&x.id, &[new_edge(&y.id, 0.5)]).unwrap();
-    let got = s2.edges_for(std::slice::from_ref(&x.id), 1).unwrap();
-    assert_eq!(got.len(), 1);
-    let (cs, cd) = canonical_edge(&x.id, &y.id);
-    assert_eq!(
-        (got[0].src_id.as_str(), got[0].dst_id.as_str()),
-        (cs.as_str(), cd.as_str())
-    );
+    seed_edge(&s2, &x.id, &y.id);
+    assert_eq!(edges_touching(&s2, &x.id), 1);
 }
 
 /// 迁移自愈：`user_version=14` 已记账但实体两表被 DROP →
@@ -250,20 +243,28 @@ fn v14_self_heal_recreates_dropped_entity_tables() {
     );
 }
 
-/// 测试夹具：单条新边（reason 缺省规则降级口径）。
-pub(super) fn new_edge(dst: &str, weight: f64) -> NewEdge {
-    NewEdge {
-        dst_id: dst.to_string(),
-        weight,
-        reason: "rule:knn".to_string(),
-    }
+/// 测试夹具：直插一条存量 memory_edges 行（边 DAO 已随记忆边图谱退役；
+/// 清除类路径的用例改用直插，canonical 存储序由本函数保证）。
+pub(super) fn seed_edge(s: &SqliteStore, a: &str, z: &str) {
+    let (src, dst) = if a <= z { (a, z) } else { (z, a) };
+    let c = s.inner.conn.lock().unwrap();
+    c.execute(
+        "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
+         VALUES (?1, ?2, 0.5, 'rule:knn', '2026-01-01T00:00:00Z')",
+        rusqlite::params![src, dst],
+    )
+    .unwrap();
 }
 
-/// 测试夹具：memory_edges 行数直查。
-fn _edges_count(s: &SqliteStore) -> i64 {
+/// 测试夹具：memory_edges 里触达 `id` 的行数直查（任一端命中）。
+pub(super) fn edges_touching(s: &SqliteStore, id: &str) -> i64 {
     let c = s.inner.conn.lock().unwrap();
-    c.query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0))
-        .unwrap()
+    c.query_row(
+        "SELECT COUNT(*) FROM memory_edges WHERE src_id = ?1 OR dst_id = ?1",
+        rusqlite::params![id],
+        |r| r.get(0),
+    )
+    .unwrap()
 }
 
 /// latest_transcript_for 的 owner 范围：两 owner 同 machine+session 各

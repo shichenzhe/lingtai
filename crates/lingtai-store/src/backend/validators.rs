@@ -250,90 +250,16 @@ pub(crate) fn parse_segment_session_id(session_id: &str) -> Option<(&str, u64)> 
     suffix.parse::<u64>().ok().map(|w| (key, w))
 }
 
-/// 无向边的 canonical 存储序：两端 id 字典序小者为
-/// src——写入路径统一经此归一，库内每条无向边至多一行（`(src_id,
-/// dst_id)` 主键防双向重复）。纯函数：link pass 候选产边与
-/// 存储写入共用同一判定源，防两侧序判定漂移。
-pub fn canonical_edge(a: &str, b: &str) -> (String, String) {
-    if a <= b {
-        (a.to_string(), b.to_string())
-    } else {
-        (b.to_string(), a.to_string())
-    }
-}
-
-/// `replace_edges` 写入入参校验（两后端共用等价口径）：weight ∈ (0,1]（与表级 CHECK 同式，
-/// 错误文案双后端统一「weight 须 ∈ (0,1]」）、无自环、批内无重复 dst
-/// （canonical 主键下重复即约束冲突，提前明确报错不静默）。
-pub(crate) fn ensure_edge_input(src_id: &str, edges: &[NewEdge]) -> Result<(), CoreError> {
-    for e in edges {
-        if e.dst_id == src_id {
-            return Err(CoreError::Invalid(format!(
-                "edge self-loop on memory {src_id} 拒绝（无向边两端须为不同记忆）"
-            )));
-        }
-        if !(e.weight > 0.0 && e.weight <= 1.0) {
-            return Err(CoreError::Invalid(format!(
-                "edge weight {} 须 ∈ (0,1]（memory {src_id} → {}）",
-                e.weight, e.dst_id
-            )));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    for e in edges {
-        if !seen.insert(e.dst_id.as_str()) {
-            return Err(CoreError::Invalid(format!(
-                "同批重复边端点 {}（src {src_id}，批内至多一条——canonical 主键）",
-                e.dst_id
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// `edges_for` 的 hops 域校验（两后端共用）：1..=2 之外明确报错
+/// 实体邻接遍历的 hops 域校验（两后端共用）：1..=2 之外明确报错
 /// ——递归 CTE 的 2 跳钳制（深链爆炸防线），0 同为非法。
 pub(crate) fn ensure_edge_hops(hops: u32) -> Result<(), CoreError> {
     if (1..=2).contains(&hops) {
         Ok(())
     } else {
         Err(CoreError::Invalid(format!(
-            "edges_for hops = {hops} 越界（须 1..=2——递归 CTE 2 跳钳制）"
+            "hops = {hops} 越界（须 1..=2——邻接遍历 2 跳钳制）"
         )))
     }
-}
-
-/// 边两端 scope 一致性校验（租户口径，两后端共用）：
-/// `scope_of` 为调用方在**同一事务/连接**上预取的 id → scope 查询闭包；
-/// 任一端点不在场（无 scope）→ 明确报错（边端点须为在场记忆，防悬空
-/// 边绕过 scope 纪律）；两端 scope 不一致 → 拒绝，**错误文案含两端
-/// scope**（租户口径）。
-pub(crate) fn ensure_edge_scopes(
-    src_id: &str,
-    edges: &[NewEdge],
-    scope_of: impl Fn(&str) -> Option<String>,
-) -> Result<(), CoreError> {
-    let src_scope = scope_of(src_id).ok_or_else(|| {
-        CoreError::Invalid(format!(
-            "edge 端点记忆 {src_id} 不存在（边两端须为在场记忆，拒绝悬空边）"
-        ))
-    })?;
-    for e in edges {
-        let dst_scope = scope_of(&e.dst_id).ok_or_else(|| {
-            CoreError::Invalid(format!(
-                "edge 端点记忆 {} 不存在（边两端须为在场记忆，拒绝悬空边）",
-                e.dst_id
-            ))
-        })?;
-        if dst_scope != src_scope {
-            return Err(CoreError::Invalid(format!(
-                "edge ({src_id} → {}) 跨 scope 拒绝：两端 scope 不一致\
-                 （{src_scope} vs {dst_scope}，租户口径）",
-                e.dst_id
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// 实体名规范化：**大小写折叠**（Unicode
@@ -420,8 +346,7 @@ pub(crate) fn ensure_alias_input(
     Ok(())
 }
 
-/// `insert_relation` 写入入参校验（两后端共用——[`ensure_edge_input`]
-/// 先例）：无自环（src == dst 的自指三元组是抽取伪影，拒绝）、predicate
+/// `insert_relation` 写入入参校验（两后端共用）：无自环（src == dst 的自指三元组是抽取伪影，拒绝）、predicate
 /// 非空白（空谓词的三元组无语义）。
 pub(crate) fn ensure_relation_input(
     src_id: &str,
@@ -441,8 +366,7 @@ pub(crate) fn ensure_relation_input(
     Ok(())
 }
 
-/// 关系三方 scope 一致性校验（租户口径——[`ensure_edge_scopes`]
-/// 的两端实体 + 溯源记忆扩展）：`entity_scope_of` / `memory_scope_of`
+/// 关系三方 scope 一致性校验（租户口径：两端实体 + 溯源记忆）：`entity_scope_of` / `memory_scope_of`
 /// 为调用方在**同一事务/连接**上预取的 id → scope 查询闭包；任一方不在
 /// 场 → 明确报错（悬空关系/悬空溯源拒绝——防绕过 scope 纪律写暗数据）；
 /// 任一方 scope 与关系声明的 `scope` 不一致 → 拒绝，**错误文案含两侧

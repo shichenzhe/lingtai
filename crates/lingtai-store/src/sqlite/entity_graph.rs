@@ -2,83 +2,6 @@
 use super::*;
 
 impl SqliteStore {
-    /// 邻居边查询：递归 CTE 下推（SQLite 3.8.3+ `WITH RECURSIVE`，与 PG
-    /// 同语法交集——双后端等价）。seed = 触达种子集的边
-    /// （depth 1，两侧 `IN` 动态占位）；walk 递归项从走行边的**两侧端点**
-    /// （`IN (w.a, w.b)`）接续扩展——canonical 存储序不保证种子端落 a
-    /// 列，只从单侧展开会在「种子=字典序大端」时漏掉真正 1 跳邻居的挂边
-    /// （T1 评审 Important-1；大端种子用例锁定）；`depth < hops` 钳制
-    /// 终止（UNION 行级去重消环的重入行，环不死循环由深度上界保证）；
-    /// 末端 JOIN 回 memory_edges 取边负载、DISTINCT 去重边集，
-    /// `(src_id, dst_id)` 升序确定性返回。hops 已归一 1..=2（u32 字面
-    /// 内插，无注入面）；空种子集不触库（零漂移）。
-    pub(crate) fn edges_for(&self, ids: &[String], hops: u32) -> anyhow::Result<Vec<Edge>> {
-        ensure_edge_hops(hops)?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = vec!["?"; ids.len()].join(",");
-        let sql = format!(
-            "WITH RECURSIVE seed(a, b) AS (
-               SELECT src_id, dst_id FROM memory_edges
-               WHERE src_id IN ({placeholders}) OR dst_id IN ({placeholders})
-             ), walk(a, b, depth) AS (
-               SELECT a, b, 1 FROM seed
-               UNION
-               SELECT e.src_id, e.dst_id, w.depth + 1
-               FROM memory_edges e JOIN walk w
-                 ON e.src_id IN (w.a, w.b) OR e.dst_id IN (w.a, w.b)
-               WHERE w.depth < {hops}
-             )
-             SELECT DISTINCT me.src_id, me.dst_id, me.weight, me.reason, me.created_at
-             FROM walk JOIN memory_edges me ON me.src_id = walk.a AND me.dst_id = walk.b
-             ORDER BY me.src_id, me.dst_id"
-        );
-        // 绑定序：src 侧 IN 全量 + dst 侧 IN 全量（占位出现序）
-        let mut bind: Vec<&str> = Vec::with_capacity(ids.len() * 2);
-        bind.extend(ids.iter().map(String::as_str));
-        bind.extend(ids.iter().map(String::as_str));
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_edge)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// 同 src 边集全换：单事务内 scope 校验（[`ensure_edge_scopes`]，
-    /// 租户口径）→ 按端点删旧（canonical 序下 src 可能落在 dst 列）→
-    /// canonical 归一插入新集（幂等：同参重跑同结果）。
-    pub(crate) fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> anyhow::Result<()> {
-        ensure_edge_input(src_id, edges)?;
-        let mut conn = self.inner.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        // 端点 scope 预取（单条 IN 查询防 N+1；与写入同事务提交，校验
-        // 失败整批回滚。本连接 Mutex 串行化进程内并发；跨进程的写竞态
-        // 由 SQLite 库级写锁兜底——与 PG 侧注记同口径的诚实边界）
-        let mut endpoints: Vec<&str> = Vec::with_capacity(edges.len() + 1);
-        endpoints.push(src_id);
-        endpoints.extend(edges.iter().map(|e| e.dst_id.as_str()));
-        let scopes = fetch_scope_map(&tx, &endpoints)?;
-        ensure_edge_scopes(src_id, edges, |id| scopes.get(id).cloned())
-            .map_err(anyhow::Error::new)?;
-        tx.execute(
-            "DELETE FROM memory_edges WHERE src_id = ?1 OR dst_id = ?1",
-            params![src_id],
-        )
-        .context("delete touching edges (replace_edges)")?;
-        let now = now_rfc3339();
-        for e in edges {
-            let (s, d) = canonical_edge(src_id, &e.dst_id);
-            tx.execute(
-                "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![s, d, e.weight, e.reason, now],
-            )
-            .context("insert edge (replace_edges)")?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     // ---- 实体图谱 DAO（trait 面 docs 见
     // [`StoreBackend::upsert_entity`] 等四法；与 pg.rs 语义等价，dual_tests
     // 参数化锁定） ----
@@ -182,7 +105,7 @@ impl SqliteStore {
 
     /// 关系写入：单事务内三方 scope 校验（实体两端 + 溯源记忆——与写入
     /// 同事务，校验失败整体回滚；本连接 Mutex 串行进程内并发，跨进程由
-    /// SQLite 库级写锁兜底，[`Self::replace_edges`] 同口径的诚实边界）→
+    /// SQLite 库级写锁兜底的诚实边界）→
     /// INSERT OR IGNORE（四元主键幂等——重复抽取不重复建边）。
     pub(crate) fn insert_relation(
         &self,
@@ -232,7 +155,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// 实体邻接关系查询：递归 CTE 下推（[`Self::edges_for`] 同构——seed
+    /// 实体邻接关系查询：递归 CTE 下推（seed
     /// 双侧 IN 动态占位、walk 从走行边两侧端点扩展、`depth < hops` 钳制
     /// 终止、末端 JOIN 回表 DISTINCT 去重）。差异面：① scope 过滤**逐步
     /// 下推**（seed / walk / 末端三处 `scope = ?`——跨 scope 实体不可作
@@ -474,7 +397,7 @@ impl SqliteStore {
     /// 别名全列清单（M100）：`canonical_id = None` → scope 全量；
     /// `Some` → 单实体别名。`(alias, canonical_id)` 升序（BINARY，
     /// 与 PG `COLLATE "C"` 对齐）；created_at TEXT RFC3339 →
-    /// `DateTime<Utc>`（fail-closed，[`row_to_edge`] 同口径）。
+    /// `DateTime<Utc>`（fail-closed）。
     pub(crate) fn list_alias_rows(
         &self,
         scope: &str,
@@ -525,29 +448,9 @@ impl SqliteStore {
     }
 }
 
-/// memory_edges 行 → [`Edge`]（列序与 [`SqliteStore::edges_for`] 的
-/// SELECT 对应）。created_at TEXT RFC3339 → `DateTime<Utc>`：自产物解析
-/// 必成，坏行按转换错误上抛不静默（fail-closed——边表被外部工具写脏时
-/// 炸在读取处，明确报错铁则）。
-fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<Edge> {
-    let created: String = r.get(4)?;
-    let created_at = chrono::DateTime::parse_from_rfc3339(&created)
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
-        })?
-        .with_timezone(&chrono::Utc);
-    Ok(Edge {
-        src_id: r.get(0)?,
-        dst_id: r.get(1)?,
-        weight: r.get(2)?,
-        reason: r.get(3)?,
-        created_at,
-    })
-}
-
 /// entities 行 → [`Entity`]（列序与 [`SqliteStore::entities_for`] 的
 /// SELECT 对应）。created_at TEXT RFC3339 → `DateTime<Utc>`：自产物解析
-/// 必成，坏行按转换错误上抛不静默（fail-closed，[`row_to_edge`] 同口径）。
+/// 必成，坏行按转换错误上抛不静默（fail-closed）。
 fn row_to_entity(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
     let created: String = r.get(4)?;
     let created_at = chrono::DateTime::parse_from_rfc3339(&created)
@@ -566,7 +469,7 @@ fn row_to_entity(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entity> {
 
 /// entity_relations 行 → [`Relation`]（列序与
 /// [`SqliteStore::relations_from_entities`] 的 SELECT 对应；created_at
-/// 解析口径同 [`row_to_edge`]）。
+/// 解析口径同 [`row_to_entity`]）。
 fn row_to_relation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
     let created: String = r.get(5)?;
     let created_at = chrono::DateTime::parse_from_rfc3339(&created)
@@ -585,8 +488,7 @@ fn row_to_relation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Relation> {
 }
 
 /// 批量预取实体 id → scope 映射（[`SqliteStore::insert_relation`]
-/// 的三方 scope 校验输入；[`fetch_scope_map`] 的 entities 版——单条 IN
-/// 查询防 N+1）。空集空 map。
+/// 的三方 scope 校验输入——单条 IN 查询防 N+1）。空集空 map。
 fn fetch_entity_scope_map(
     conn: &Connection,
     ids: &[&str],
@@ -604,29 +506,6 @@ fn fetch_entity_scope_map(
     for row in rows {
         let (id, scope): (String, String) = row?;
         map.insert(id, scope);
-    }
-    Ok(map)
-}
-
-/// 批量预取 id → scope 映射（[`SqliteStore::replace_edges`] 的端点
-/// scope 校验输入；单条 `IN` 查询防 N+1）。空集空 map。
-fn fetch_scope_map(
-    conn: &Connection,
-    ids: &[&str],
-) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    if ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-    let placeholders = vec!["?"; ids.len()].join(",");
-    let sql = format!("SELECT id, scope FROM memories WHERE id IN ({placeholders})");
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    let mut map = std::collections::HashMap::with_capacity(ids.len());
-    for row in rows {
-        let (k, v) = row?;
-        map.insert(k, v);
     }
     Ok(map)
 }
