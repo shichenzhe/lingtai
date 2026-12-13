@@ -663,6 +663,29 @@ mod tests {
         assert_eq!(got.matches("[图片 sha256=").count(), 2, "两个占位都还在");
     }
 
+    /// 一条消息里两张图：各接各的描述，位置不串。
+    #[tokio::test]
+    async fn two_images_in_one_message_each_get_their_description() {
+        let a = png_img(&png_bytes(4, 4));
+        let b = png_img(&png_bytes(5, 5));
+        let text = format!("看图\n{}\n{}", placeholder_for(&a), placeholder_for(&b));
+        let mut segs = vec![seg_with(vec![("user", &text)], vec![a.clone(), b.clone()])];
+        let raw_dir = tempdir();
+        let d = CountingDescriber {
+            hits: Default::default(),
+        };
+        let (_t, ok, fail) = backfill_session_images(&mut segs, &raw_dir, Some(&d), None).await;
+        assert_eq!((ok, fail), (2, 0));
+        assert_eq!(
+            segs[0].messages[0].1,
+            format!(
+                "看图\n{} 一张测试图\n{} 一张测试图",
+                placeholder_for(&a),
+                placeholder_for(&b)
+            )
+        );
+    }
+
     /// 主臂：内存原料 → 落盘 + 描述行内追加；占位锚不变；
     /// describer 恰调一次；缓存二轮命中零调用。
     #[tokio::test]
