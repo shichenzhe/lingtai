@@ -309,6 +309,123 @@ fn an_empty_queue_starts_no_drainer() {
 // lingtai 记参数）。LINGTAI_URL 一律指死端口：脚本若还自己发请求，也送不到
 // 任何真服务端。----
 
+/// 最小 HTTP 应答器：收一个请求、记下请求体、回一段固定 JSON、关连接。
+/// 请求体进共享的 Vec（按到达顺序）。线程随测试进程结束。
+fn tiny_server(reply: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut head_end = None;
+            let mut len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if head_end.is_none()
+                    && let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    head_end = Some(i + 4);
+                    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                    len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                }
+                if head_end.is_some_and(|h| buf.len() >= h + len) {
+                    break;
+                }
+            }
+            if let Some(h) = head_end {
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[h..]).into_owned());
+            }
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (url, bodies)
+}
+
+/// 接线证据：`--drain --config` 读到 `[llm.vision]` 时真去调视觉端点——
+/// 配置 → 描述栈 → 投递这一段在 execute 里，单测覆盖不到。
+#[test]
+fn drain_describes_images_when_the_config_has_vision() {
+    let _serial = serial_blocking();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let (vision_url, vision_bodies) =
+        tiny_server(r#"{"choices":[{"message":{"role":"assistant","content":"一个红色方块"}}]}"#);
+    let (serve_url, capture_bodies) = tiny_server("{}");
+    let cfg = tmp.path().join("lt.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[client]\nserver_url = \"{serve_url}\"\n\n[llm.vision]\nbase_url = \"{vision_url}\"\nmodel = \"test-vlm\"\n"
+        ),
+    )
+    .unwrap();
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let t = tmp.path().join("img.jsonl");
+    std::fs::write(
+        &t,
+        r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"__PNG__"}}]}}"#
+            .replace("__PNG__", PNG_B64),
+    )
+    .unwrap();
+    let pending = home.join(".lingtai/spool/pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(
+        record_file(&pending, &t),
+        serde_json::json!({
+            "transcript_path": t,
+            "session_id": "img",
+            "project": "p",
+            "enqueued_at": "2026-12-13T01:05:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin())
+        .args(["session", "flush", "--drain", "--config"])
+        .arg(&cfg)
+        .env_clear()
+        .envs(env_for(&home, &serve_url))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("已投递 1 份会话"),
+        "{:?} {stdout}",
+        out.stderr
+    );
+    assert_eq!(vision_bodies.lock().unwrap().len(), 1, "调了一次视觉端点");
+    let captured = capture_bodies.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert!(
+        captured[0].contains("一个红色方块"),
+        "描述接在占位行后面：{}",
+        captured[0]
+    );
+    assert!(!record_file(&pending, &t).exists(), "送达后记录移出待发");
+}
+
 fn hooks_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/claude-code/hooks")
 }

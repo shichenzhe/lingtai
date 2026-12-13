@@ -1573,6 +1573,13 @@ mod tests {
         let t2 = transcript(tmp.path(), "b.jsonl", &[("2026-12-13T01:00:00.000Z", "hi")]);
         spool.enqueue(&rec(&t1, "2026-12-13T01:05:00Z")).unwrap();
         spool.enqueue(&rec(&t2, "2026-12-13T01:06:00Z")).unwrap();
+        // 旧版待发目录里也有东西：不认令牌时不必去试（上面 expect(1)）
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        std::fs::write(
+            spool.legacy_outbox().join("session-end-1700000000-1.json"),
+            "{}",
+        )
+        .unwrap();
         let rep = drain(&spool, &base, Some("stale"), None, &mut |_| {
             panic!("鉴权失败不退避")
         })
@@ -1588,6 +1595,106 @@ mod tests {
             spool.counts().unwrap(),
             (2, 0, Some("2026-12-13T01:05:00Z".to_string()))
         );
+        assert!(
+            spool
+                .legacy_outbox()
+                .join("session-end-1700000000-1.json")
+                .exists(),
+            "旧版待发文件也不动"
+        );
+    }
+
+    /// 旧版待发文件的退避也是各算各的：前一个文件退避几轮后才判永久，下一个
+    /// 文件仍从 2 秒起。
+    #[tokio::test]
+    async fn legacy_backoff_rounds_do_not_leak_between_files() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        let hit = |id: &'static str| {
+            Mock::given(method("POST"))
+                .and(path("/api/capture"))
+                .and(body_partial_json(serde_json::json!({
+                    "payload": {"session_id": id}
+                })))
+        };
+        hit("sick-w001")
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(srv)
+            .await;
+        hit("sick-w001")
+            .respond_with(ResponseTemplate::new(404))
+            .mount(srv)
+            .await;
+        hit("well-w001")
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        for (name, id) in [
+            ("session-end-1700000000-1.json", "sick"),
+            ("session-end-1700000000-2.json", "well"),
+        ] {
+            let content = r#"{"type":"user","timestamp":"2026-12-12T01:00:00.000Z","message":{"content":"row"}}
+"#;
+            let payload = serde_json::json!({"kind":"transcript","payload":{"machine":"m","project":"p",
+                "session_id":id,"agent":"claude-code","content":content}});
+            std::fs::write(spool.legacy_outbox().join(name), payload.to_string()).unwrap();
+        }
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (rep.legacy, rep.failed),
+            (0, 1),
+            "sick 判永久挪进 failed，well 留着"
+        );
+        let want: Vec<Duration> = [2, 4, 2, 4, 8, 16, 32, 60, 60, 60]
+            .iter()
+            .map(|s| Duration::from_secs(*s))
+            .collect();
+        assert_eq!(waits, want, "sick 退避两轮后判永久；well 从 2 秒重新起");
+    }
+
+    /// 待发队列这一轮已被瞬时失败截断：旧版待发目录不再对着同一个不可用的
+    /// 服务端空等八轮。
+    #[tokio::test]
+    async fn legacy_relay_does_not_back_off_after_the_queue_was_cut_short() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        let legacy = "session-end-1700000000-1.json";
+        let payload = serde_json::json!({"kind":"transcript","payload":{"machine":"m","project":"p",
+            "session_id":"legacy1","agent":"claude-code",
+            "content":"{\"type\":\"user\",\"timestamp\":\"2026-12-12T01:00:00.000Z\",\"message\":{\"content\":\"old hook row\"}}\n"}});
+        std::fs::write(spool.legacy_outbox().join(legacy), payload.to_string()).unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waits.len(), 8, "只有待发记录那一条退避");
+        assert!(spool.legacy_outbox().join(legacy).exists(), "文件留着");
+        assert_eq!((rep.delivered, rep.failed, rep.legacy), (0, 0, 0));
     }
 
     /// 请求已发出、响应前连接被对端关掉（serve 正在重启）：不是连接失败，
