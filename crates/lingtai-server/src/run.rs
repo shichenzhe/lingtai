@@ -236,6 +236,25 @@ pub(crate) async fn effective_auth_identities(
     )))
 }
 
+/// `[server] trusted_proxies` 生效值（`run()` 启动消费）：逐项解析成
+/// 网段，任一项写错即启动报错并指名原值——受信网段写错等于把限流键
+/// 交给任何人伪造，不得静默忽略。
+pub(crate) fn effective_trusted_proxies(
+    cfg: &ServeConfig,
+) -> anyhow::Result<Vec<rate_limit::Cidr>> {
+    cfg.server
+        .trusted_proxies
+        .iter()
+        .map(|raw| {
+            rate_limit::Cidr::parse(raw).map_err(|e| {
+                anyhow::anyhow!(
+                    "server.trusted_proxies 项 {raw:?} 非法：{e}（写法：CIDR 如 10.0.0.0/8，或单个地址如 127.0.0.1）"
+                )
+            })
+        })
+        .collect()
+}
+
 /// 限流启动日志的分流表：返回 (打 per-token enabled, 打 anon enabled,
 /// 打「鉴权关闭」warn)。anon 窗包在鉴权中间件外层、只在鉴权开启时
 /// 挂载；per-token 窗对无凭证请求直通——鉴权关闭时按配置键打
@@ -254,11 +273,13 @@ pub(crate) fn rate_limit_log_plan(
 }
 
 /// 限流器装配 + 启动日志（`run` 消费）：任一窗 > 0 即构造双限流栈
-/// ——挂载面不随鉴权形态变；日志按 [`rate_limit_log_plan`] 分流。
+/// ——挂载面不随鉴权形态变；日志按 [`rate_limit_log_plan`] 分流；
+/// `trusted_proxies` 随栈走（anon 窗取客户端地址的消费面）。
 pub(crate) fn build_rate_limiter(
     per_min: u64,
     anon_per_min: u64,
     auth_on: bool,
+    trusted_proxies: Vec<rate_limit::Cidr>,
 ) -> Option<Arc<rate_limit::RateLimitStack>> {
     let (log_per_token, log_anon, warn_auth_off) =
         rate_limit_log_plan(per_min, anon_per_min, auth_on);
@@ -288,7 +309,9 @@ pub(crate) fn build_rate_limiter(
              rate_limit_per_min / rate_limit_anon_per_min"
         );
     }
-    Some(Arc::new(rate_limit::RateLimitStack::new(per_token, anon)))
+    Some(Arc::new(
+        rate_limit::RateLimitStack::new(per_token, anon).with_trusted_proxies(trusted_proxies),
+    ))
 }
 
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
@@ -591,6 +614,7 @@ fn wire(
         cfg.server.rate_limit_per_min,
         cfg.server.rate_limit_anon_per_min,
         auth_on,
+        effective_trusted_proxies(&cfg)?,
     );
     // 认证失败节流器（M101 C5）：恒有实例（审计中间件挂载与否由
     // identities 决定，stats auth 段恒直读）

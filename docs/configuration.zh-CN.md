@@ -28,7 +28,7 @@
 
 | 节 | 管什么 | 缺省姿态 |
 |---|---|---|
-| `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 限流 | 零配置单机 |
+| `[server]` | 监听地址、bootstrap token、集群角色、cookie Secure、per-user 与匿名限流、受信反代网段 | 零配置单机 |
 | `[auth]` → `[auth.ldap]` / `[auth.oauth]` | 身份源：LDAP 登录、OAuth 授权服务器 | 两子段皆缺 = 两者皆关 |
 | `[security]` | 存库机密（模型接入设置）的主密钥 | 未设 = 启动时在数据目录自动生成密钥文件 |
 | `[storage]` / `[storage.postgres]` / `[storage.graph]` | 存储后端、BM25 通道、图引擎、守卫探活 | sqlite + 本地 `./data` |
@@ -58,7 +58,8 @@
 | `server.role` | `all` | 集群角色：`all`（缺省）/ `api`（无状态读扩容副本——不持守卫锁、不 spawn 调度器）/ `worker`（调度器持有者，行为同 `all`）。`LINGTAI_ROLE` env 覆盖（env > toml；未设/空串不覆盖；未知值启动报错）。集群角色仅 PG 形态可用；`api` 拒绝 `bm25_backend="tantivy"`。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §7 形态 C |
 | `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
-| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为连接的 peer IP（不读 `X-Forwarded-For`）。仅在鉴权开启（`server.auth_token` 在场）时挂载——该层包在鉴权中间件外层，无鉴权部署没有这层中间件。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
+| `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为**客户端 IP**——缺省取连接的对端地址；反代网段列入 `server.trusted_proxies` 后取反代在 `X-Forwarded-For` 里转发的客户端地址（见下一行）。仅在鉴权开启（`server.auth_token` 在场）时挂载——该层包在鉴权中间件外层，无鉴权部署没有这层中间件。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
+| `server.trusted_proxies` | `[]`（关） | 受信反代网段——CIDR（如 `10.0.0.0/8`），或单个地址（仅该主机）。空（缺省）= 不读转发头，直连客户端无法自选限流键。对端地址落在列出的网段内时，匿名限流改按 `X-Forwarded-For` 取键：自右向左取第一个不在受信网段内的地址为客户端（多级代理 CDN → nginx → 灵台的链路同样成立，前提是每一级代理的地址都列入名单；客户端自填在左侧的条目不采信）。头缺失、含无法解析的条目或整条链皆受信时回落到对端地址。仅匿名限流消费该键（per-user 窗按 token 计）。反代须追加该头（nginx：`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`）。**名单里只写链路上各个代理的地址——落在名单内的地址可以任选限流键，切勿图省事写成全部内网段**（内网客户端会落进受信集合，它自填的条目会被采信）。多级代理漏列某一级时，那一级的地址就成了键：经它来的客户端共用一个窗。IPv4 映射写法（`::ffff:10.0.0.0/104`）同样认：归一成 IPv4、前缀减 96；前缀小于 96 的映射网段盖不住 IPv4 部分，启动即报错。写错的项启动即报错，指名键与原值 |
 | `server.metrics_enabled` | true | Prometheus `/metrics` 端点：`true` 安装全局 metrics recorder 并挂载 `GET /metrics`（Prometheus 文本格式；鉴权开时无凭据 401，与 `/api/*` 同款）；`false` 不安装、路由不挂载（404 形态）。指标族与基数守卫见 [docs/api.md](api.zh-CN.md) §1.7。计数器进程生命周期——重启 reset 由抓取端 `rate()` 处理 |
 
 最小定制示例（完整注释键字典见 `config.example.toml`）：
@@ -80,7 +81,7 @@ bind = "0.0.0.0:8420"
 
 ### 1.2 匿名限流（`server.rate_limit_anon_per_min`）
 
-- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。peer 地址取的是 TCP 对端——不读 `X-Forwarded-For`，反向代理之后全部匿名请求共用代理地址的那一个窗。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
+- 同一 `RateLimitStack` 上的第二重窗，键为 **peer IP**（取 axum `ConnectInfo` 扩展；缺席 → 透传，fail open）。缺省取 TCP 对端——不读 `X-Forwarded-For`，反向代理之后全部匿名请求共用代理地址的那一个窗；把反代所在网段列入 `server.trusted_proxies`（§1 表）后，键切换为转发的客户端地址。携带任一凭据（Bearer / `X-Lingtai-Token` / cookie）的请求豁免——本窗只计纯匿名流量。
 - 覆盖面：挂在 auth 中间件**更外层**（内层看不到无凭据请求——外层 401 已先行淘汰），只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`；UI 静态面原样透传（浏览器取 css/js 不带凭据）。
 - 响应形态与响应头与 per-user 限流一致；每次 429 递增 stats `auth.anon_throttled` 计数。
 - **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。鉴权关闭（`server.auth_token` 缺席）时无论取值都不挂载——该层包在鉴权中间件外层。
@@ -185,7 +186,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `backup.interval_secs` | 300 | 快照滚动间隔（秒；钳 ≥1——0 不是关闭而是 1 秒一轮的热循环） |
 | `backup.keep` | 24 | 保留份数（钳 ≥1——至少保留最新一份） |
 
-没有关闭开关：持调度角色的实例（`all` / `worker`）启动即写第一份快照，之后每个间隔一份；`api` 角色不跑备份。PG 形态的快照是 `pg_dump -Fc` 产物——二进制在 `PATH` 上找，可用 `PG_DUMP_BIN` 环境变量指路；缺失时启动 warn 一次、每轮跳过（读写不受影响）。
+没有关闭开关：持调度角色的实例（`all` / `worker`）启动即写第一份快照，之后每个间隔一份；`api` 角色不跑备份。PG 形态的快照是 `pg_dump -Fc` 产物——二进制在 `PATH` 上找（随仓两个 Docker 镜像都带 17 版），可用 `PG_DUMP_BIN` 环境变量指路；缺失时启动 warn 一次、每轮跳过（读写不受影响）。
 
 ## 5. LLM 能力（[llm.chat] / [llm.chat_small] / [llm.embedding] / [llm.reranker] / [llm.vision]）
 
@@ -196,7 +197,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `llm.chat.base_url/model/api_key` | 无 = 能力关 | 主 chat 模型；eval `--qa-judge` 同源消费。`api_key` 可缺省（无鉴权服务） |
 | `llm.chat.enable_thinking` | 不发送 | 思考模式开关，以 `chat_template_kwargs.enable_thinking` 透传；关思考实测大幅提速（Qwen3 系思考模型须配 `false`——否则正文留在 `reasoning_content`、该次调用按失败计）。缺键 = 请求体逐字节不变（零漂移） |
 | `llm.chat_small.*`（`base_url/model/api_key/enable_thinking`） | 无 = 判别 pass 全走主模型（零漂移） | 判别/抽取**小模型**（主/辅分级）——独立完整的 ChatCfg 形状。未配置或配置无效（base_url 不可解析等）时，启动单次 warn 后回退到主 `[llm.chat]` 客户端（同一 Arc 实例，行为逐字节一致）。路由明细见下 |
-| `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库） |
+| `llm.embedding.base_url/model/api_key/dims` | 无 = 检索退化纯 BM25 | `dims` 缺省 1024，须与模型实际输出一致——否则嵌入写入被维度守卫拒绝。已有库以库内向量维度为事实源：配置不符仅启动 warn 一次（此后新写入缺向量、检索报维度错——须人工对齐 `dims` 或重建库）。换成 `dims` 相同的另一个嵌入模型时，库内已有向量仍是旧模型算的：保存后跑一次 `lingtai embed --force`，让全库按新模型重算（可续跑：中断时报错里给出游标，用 `--cursor` 回传接着跑） |
 | `llm.embedding.query_prefix` | 缺省不配 = 两面裸文本（零漂移） | instruction-aware 嵌入模型（如 Qwen3-Embedding `"Instruct: …\nQuery: "`）的 query 侧指令前缀——只作用于检索/查询嵌入（`embed_queries`）；文档面（播种/backfill）按官方 passage 侧约定恒为裸文本 |
 | `llm.reranker.base_url/api_key/format/model` | 无 = 无精排段 | 双形态：`format` 缺省 `"tei"` / `"cohere"`；`model` 仅 cohere 形态透传（未配则请求省略该字段——TEI 无 model 概念）；未知 format 启动明确报错；设置页有对应的「接口形态」下拉 |
 | `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 无 = 图片引用原样保留（零漂移） | docs 摄取 + session 图片回填的 VLM 图片描述——详见下文 |
@@ -360,7 +361,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `search.transcript_budget_tokens` | 16000 | `transcript_hits` token 预算——snippet chars/4 逐段累计，超预算尾裁（首段保底；裁剪先丢邻段） |
 | `search.adjacent_w` | 0 | 邻段扩展窗：入选每段随附同会话 ±w 邻段（`adjacent` 键——不占 top_k 名额）；0 = 关（键恒缺席） |
 | `search.transcript_render` | `full` | transcript snippet 渲染模式：`full`（缺省）= 现行三件套渲染（`<past_conversation index>` 框架 + 自然日期前缀 + 相对时间标注——零漂移）；`plain` = 裸 snippet 三剥（无包裹/无日期前缀/无 ` [i.e. …]` 标注；content 前 200 字符截断口径不变）——消融跑数借此分离渲染增益；未知值解析即拒。**消融读数：full 对 QA 为 −0.92pp 判负——QA 最优位形配 `plain`（full 的保留立场是渲染零漂移，非检索增益）** |
-| `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点，`lingtai embed`）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
+| `search.backfill_secs` | 300 | 嵌入回填调度间隔秒（钳 ≥60）：周期驱动 `Lingtai::backfill_embeddings` 收敛缺向量行（dims 漂移 / embed 服务宕机窗口落下的缺行——此前只有手动触发点，`lingtai embed`）。记忆与会话段两面都收敛（采集时没有 embedder 的段在这里补上向量）。只补缺行，已有向量不重算：换嵌入模型后须手动 `lingtai embed --force`（中断后可用 `--cursor` 续跑）。embedder 未配置时空转 no-op；无缺行零嵌入调用；0 = 关闭 |
 | `search.type_weights.<type>` | 无子表 = 全 1 | type 路由权重：五 type 显式键（`episodic`/`semantic`/`procedural`/`feedback`/`user`；非法 type 名解析即拒），混合排序段逐行乘 w_type；未给键槽位 = 1（identity）；值须为正有限浮点且不超过 `f32::MAX`——≤0/NaN/inf/超过 `f32::MAX` 解析即拒（0 在此不是合法「关闭」；关闭态 = 不给键） |
 | ~~`search.mmr_lambda`~~ / ~~`search.session_weight`~~ | — | **已移除**：MMR 选择段与 transcript 通道会话级两级重排经真实语料消融判负移除（C1 四臂全负、multi-hop 单调恶化；session 重排 −0.38pp——业界 7 家成熟记忆产品零采纳）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。读数存档：testing.zh-CN.md §2.1（M91 与 C1 块） |
 | ~~`search.graph_weight`~~ / ~~`search.edge_weight_floor`~~ | — | **已移除**：检索图路经真实语料 A/B 判负废弃（MRR −19.4%，与权重无关）。仍配此两键的部署**启动即报错**：`[search]` 拒未知键，错误指名该键——按提示删掉残留行即可。边层本身未动，`graph_hits` 上下文块仍在排序外消费图——受 `dream.entity_graph.enabled` 门控（缺省关，§6），且只在精确 `personal:` scope 上锚定 |
@@ -429,6 +430,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
 | `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
 | `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
+| `server.trusted_proxies = []` | 不读转发头；客户端 IP = TCP 对端（该键出现之前的既有行为） |
 | `governance.auto_invalidate` 未设/false | decay/feedback 提议落 Conflict 交人审（既有行为） |
 | `governance.audit_auto_confidence` 未设 | audit 裁决按面值采信（既有行为） |
 | `governance.extract_on_add` false/未设 | 每次 add 落原文单条，零 LLM 调用（既有行为） |

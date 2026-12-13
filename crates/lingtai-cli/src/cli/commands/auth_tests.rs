@@ -158,6 +158,8 @@ fn all_client_commands_pass_with_token_config() {
     // embed：未配 embedder → 200 embedded=0（鉴权面只看不再 401）
     embed::execute(EmbedArgs {
         batch: 4,
+        force: false,
+        cursor: None,
         config: Some(with_tok.clone()),
     })
     .unwrap();
@@ -236,6 +238,8 @@ fn all_client_commands_rejected_401_without_token() {
 
     let e = embed::execute(EmbedArgs {
         batch: 4,
+        force: false,
+        cursor: None,
         config: Some(no_tok.clone()),
     })
     .unwrap_err();

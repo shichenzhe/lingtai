@@ -557,8 +557,13 @@ impl StoreBackend for PgStore {
         self.list_entity_aliases(scope, names).await
     }
 
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        self.unlink_entity_alias(alias, scope).await
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        self.unlink_entity_alias(alias, scope, canonical_id).await
     }
 
     async fn list_alias_rows(
@@ -579,6 +584,22 @@ impl StoreBackend for PgStore {
 
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         self.memories_without_vector(limit).await
+    }
+
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        self.memory_ids_after(after_id, limit).await
+    }
+
+    async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        self.transcripts_without_vector(after_id, limit).await
     }
 
     async fn knn(
@@ -609,6 +630,15 @@ impl StoreBackend for PgStore {
         embedding: &[f32],
     ) -> anyhow::Result<()> {
         self.transcript_upsert_vec(transcript_id, embedding).await
+    }
+
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        self.transcript_upsert_vec_live(transcript_id, embedding)
+            .await
     }
 
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
@@ -808,6 +838,11 @@ impl StoreBackend for PgStore {
 
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
         self.delete_dream_state(key).await
+    }
+
+    /// trait [`StoreBackend::take_dream_state`] 桥接。
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.take_dream_state(key).await
     }
 
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {

@@ -237,7 +237,10 @@ lingtai/
 │   │                    #   resolve_scope/行级门）；extract.rs（写入面原子
 │   │                    #   抽取）、judge.rs（写入面置信判定器）、source_view.rs
 │   │                    #   （source_view 指针族——解析/截断/聚合响应，direct
-│   │                    #   与 rest 共用单源）
+│   │                    #   与 rest 共用单源）、skill_render.rs（skill 投影
+│   │                    #   渲染——gen 落盘 / skill_read 工具 / skills 供给面 /
+│   │                    #   hook 注入四通道同源）、subscription.rs
+│   │                    #   （subscriptions/listen 轮询循环，读失败退避）
 │   ├── lingtai-server    # axum：REST + /mcp streamable-http + 静态工作台 UI + auth（auth
 │   │                    #   域实现体归 lingtai-identity；serve 留组合根
 │   │                    #   装配面 + REST/UI 登录传输壳）+
@@ -441,7 +444,7 @@ dream_state (                     -- v3：KV 水位/memo 表（sqlite TEXT kv / 
   --   ingest:<agent>:<path> 增量采集水位（ingest_sched 复用）、
   --   ingest:docs:<abs> docs 通道水位、
   --   oauth:client:{id} OAuth 动态注册记录、
-  --   oauth:refresh:{token} refresh token 记录（30 天 TTL）、
+  --   oauth:refresh:<sha256> refresh token 记录（键为 token 的 sha256，30 天 TTL）、
   --   webhook:att:/next:/dead: 投递重试/退避/死信状态、
   --   settings:llm Web UI 模型接入覆盖文档（§9.3）；
   --   遗留键 encode_watermark 为只读迁移残留。
@@ -585,7 +588,7 @@ conflicts (                       -- v22：矛盾裁决队列
 
 - SQLite 侧：`mem_vec` vec0 虚表（v5 迁移建，维度 = open 时锁定的 DEFAULT_DIMS=1024，即 bge-m3 的维度）。
 - PG 侧：`memory_vectors`（v4）+ HNSW 索引。
-- 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。
+- 段向量（transcript 检索通道，§6.6）：SQLite `transcript_vec` vec0（v23）；PG `transcript_vectors` + HNSW（其 v23）。向量行只对在场且未清理的段行写——采集联动与回填共用同一个「只写活行」的写入口：手里的旧记录若按旧 id 写回会凭空造出占位行，SQLite 形态下整批底账解码随之失败。缺行回填按 id 游标分页、从不覆盖已有向量；覆盖是 `lingtai embed --force` 的事。
 - PG 全文（v9，pg_search 专属）：`idx_memories_bm25 ON memories USING bm25 ((id::pdb.literal), (title::pdb.jieba), (body::pdb.jieba), type, scope, status, created_at)`——`id::pdb.literal` 为 tiebreaker，过滤列一次配齐（paradedb 每表仅一个 bm25 索引）。tantivy 逃生舱模式跳过 DDL 但版本账照记 9，中途切 pg_search 由 connect 自愈补建。段索引的对应物是 **PG 专属 v24** `idx_transcripts_bm25 ON transcripts USING bm25 ((id::pdb.literal), (content::pdb.jieba), owner, untrusted, session_id)`——同款仅 pg_search 规则；sqlite 段 BM25 形态恒走门面 tantivy `TranscriptIndexer`。
 
 ### 3.2 迁移账 v1..v27（PG 链 v1..v28——PG 专属的 v9/v24 只落该侧；v10 起重新对齐，v25 起 PG 链再领先一步）
@@ -722,7 +725,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 鉴权中间件对这几个登录端点**免鉴权放行**，放行位以 `[auth.ldap]` 已配置为前提——登录前本无 token 可呈递。未配置时 `POST /api/auth/login` 直接 404，`POST /login` 的分岔见下面 UI 面一条；无鉴权态 `/login` 整个不挂载。
 - 错误阶梯：未配置 `[auth.ldap]` → 404（能力不暴露——零漂移）；body 缺字段 422；username 白名单/保留名 400（先于 LDAP 外呼）；凭据错 401；上游不可达/超时 503（上游错如实）；禁用号 403（拒登不自动恢复）。
 - 通过 → JIT 建号（审计 `user.created`）或继续；token 32 字节 hex、sha256 入 user_tokens，审计 `user.ldap_login` + `user.token_issued`。
-- GET `/login` 恒 303 到静态登录页 `/app/login`：配置了 `[auth.ldap]` 时为用户名+密码表单（零 JS 表单 POST 回 `/login`——无 CSRF token，靠 `SameSite=Lax` auth cookie 缓解；成功 Set-Cookie + 302 `/`）；未配置时为 token 提示模式（`?notice=token`）。POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变。
+- GET `/login` 恒 303 到静态登录页 `/app/login`：配置了 `[auth.ldap]` 时为用户名+密码表单（零 JS 表单 POST 回 `/login`——无 CSRF token；**登录 CSRF** 以拒绝跨站提交闭合：请求带 `Sec-Fetch-Site: cross-site`（现行浏览器对由其他站点发起的请求都会带）即在解析表单、验证凭证之前拒绝——303 回登录页带错误横幅，不下发 cookie；不带该头的客户端不受影响；成功 Set-Cookie + 302 `/`）；未配置时为 token 提示模式（`?notice=token`）。POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变。
 - CLI `lingtai login [--label]` 隐藏读密码（或 `LINGTAI_PASSWORD` env），token 写 `[client] auth_token`，stdout 只打尾 4 位。
 - 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）。每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。**失败登录审计姿态**：REST 面对携带 token 的请求答 401 现在落 `user.login_failed` 事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`——sha256 前缀，绝不含 token 本体；重复计入 `count`）；密码表单流的错凭据应答维持不落事件（其可观测性仍在 LDAP 服务器日志——记录边界收窄至程序化面）。
 
@@ -750,7 +753,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 OAuth **不是第五登录形态**——是叠在既有形态之上的授权层（浏览器流骑在登录会话上；签发的 JWT 是第五凭证通道）。
 
 - `[auth.oauth]` 在场启用内置轻量 AS：授权码 + **PKCE S256**（plain 拒）、public client 动态注册（dream_state kv `oauth:client:{id}` 持久——无新表）、同意页在静态工作台（`/app/oauth/consent`：已登录时 `GET /oauth/authorize` 303 过去、查询串原样带过去，页面从须登录的 `GET /api/oauth/consent` 取展示信息——重跑校验链，再以表单回传同意/拒绝；identity crate 只出 JSON 与重定向，不出 HTML）。LDAP 表单形态是浏览器流的完整支持面；bootstrap-token-only 形态无表单，OAuth 浏览器流断链为已知递延边界。
-- `POST /oauth/token` 签发 **JWT HS256、缺省 60min**（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别。`Bearer <JWT>` 是**第五凭证通道**，注入 AuthContext（is_super 来自 super claim，REST 完整 ACL）。refresh token 是 token 端点的第二 grant 分支（见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)）。刷新是这一层的**撤销点**：先回查授权者账号现态——账号已禁用或已删除 → 400 `invalid_grant` 并焚毁该 refresh token（重新启用也不复活），续签 access token 的 `super` claim 跟随账号**当前** `is_admin` 而非授权时的级别；bootstrap 超管 `default`（配置身份，无 users 行）照旧可刷新。已知边界：已签发的 access JWT 自包含，到自身过期为止仍有效（至多 `token_ttl_secs`——JWT 通道只按 claims 解析，不逐请求回查；`verify_jwt` 只验签名、`alg` 白名单（HS256）与 `exp`，`iss` / `aud` 写入但不校验）；`reset-token` 只轮换 users 表 token，不触碰 OAuth refresh 记录——要切断 OAuth 客户端请禁用账号。
+- `POST /oauth/token` 签发 **JWT HS256、缺省 60min**（`token_ttl_secs`；<60 启动报错），`super` claim 跟随授权者身份级别。`Bearer <JWT>` 是**第五凭证通道**，注入 AuthContext（is_super 来自 super claim，REST 完整 ACL）。refresh token 是 token 端点的第二 grant 分支（见 [docs/deployment.zh-CN.md](deployment.zh-CN.md)）。refresh 记录以 token 的 SHA-256 为键落库——库转储或备份里没有可用的长期凭证——轮换是**原子**的：取走旧记录是一条「返回即删除」的语句，同一枚 refresh 被并发呈递时恰有一个请求换发成功，其余落 `invalid_grant`。刷新是这一层的**撤销点**：先回查授权者账号现态——账号已禁用或已删除 → 400 `invalid_grant` 并焚毁该 refresh token（重新启用也不复活），续签 access token 的 `super` claim 跟随账号**当前** `is_admin` 而非授权时的级别；bootstrap 超管 `default`（配置身份，无 users 行）照旧可刷新。已知边界：已签发的 access JWT 自包含，到自身过期为止仍有效（至多 `token_ttl_secs`——JWT 通道只按 claims 解析，不逐请求回查；`verify_jwt` 只验签名、`alg` 白名单（HS256）与 `exp`，`iss` / `aud` 写入但不校验）；`reset-token` 只轮换 users 表 token，不触碰 OAuth refresh 记录——要切断 OAuth 客户端请禁用账号。
 - 直连语义：普通用户 JWT 直连被钳制可用（见 §4.4），超管 JWT 直连自由（「消除 MCP 客户端长期 token 分发面」的收益保持）。
 - 启用前提：`[server] auth_token` 在场（鉴权关闭 + 该段在场启动报错）；整段缺席 = 全部 OAuth 面 404 / JWT 通道不激活（零漂移）；`issuer` 从 Host 头推导（反代须透传 Host）。
 - 无凭证 /mcp 401 带 `WWW-Authenticate` resource_metadata 发现锚。scope 细粒度钳制仍递延。
@@ -1035,7 +1038,7 @@ CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供
 procedural 记忆的 skill 分发获得第三消费通道：**经 MCP Skills 扩展（SEP-2640）的 DB 直供**——全部 active procedural 记忆实时投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 供给，不落任何目录（方法语义见 [docs/api.zh-CN.md](api.zh-CN.md) §3.1；门键 `[mcp] skills_supply`，缺省 true）。同一 `render_skill_md` 单源的三个消费通道：generate `skill-md` 落盘（文件）/ `skill_read` 工具 / **MCP skills 供给面**——三者逐字节同源（hooks 的 `lingtai skills` 注入亦乘同一渲染器）。供给语义：身份钳制走 `supply_scope` 单点（`skill_list` 语义），钳最新 100 条、超 100KB 的 SKILL.md 跳过——皆为固定常量，api.md §3.1。
 
 - **为什么 DB 直供而非 rmcp 的 SkillCatalog**（spec `2026-11-30-lingtai-mcp-2026-07-28-skills.md` §3.1，三条理由）：目录树形态做不到 per-owner 过滤（MemIdentity——所有客户端将共享一份全局快照）；落盘即第二事实源（违背 serve 唯一写入点的架构声明）；目录快照 + 显式 reload 存在 staleness 窗口——DB 直供恒实时（编辑在下一次列表即生效，无 reload 步骤）。
-- **事件订阅通道**（建于 `subscriptions/listen` 基建之上）：listen 循环游标轮询 `list_events_since`（1s 一跳——webhook 外发面与 `GET /api/events` 消费的同一原语），把四类 supply-relevant 事件 kind——`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`（dream 管道、rewrite 联动与提案 apply）——映射为通知：列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），对某 skill URI 订阅的客户端（`resourceSubscriptions` opt-in）推 per-URI `notifications/resources/updated`（事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射回 `skill://lingtai-<id>/SKILL.md`）。通知加订阅者自身供给面可见性门（listen 起手走 supply-scope 身份链、提取面限四 kind、事件提取 id 须与订阅者 `supply_skills` 面相交才出帧；accepted 既无承诺位又无 per-URI 订阅时短路只等取消）。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 面的重试机件有意分径）。游标轮询实现即 O-4 裁定的记档。
+- **事件订阅通道**（建于 `subscriptions/listen` 基建之上）：listen 循环（`subscription.rs`）游标轮询 `list_events_since`（1s 一跳——webhook 外发面与 `GET /api/events` 消费的同一原语；游标读或供给面读失败的那一跳按 1→2→4…→60 秒退避，读成功一跳即回到 1 秒），把四类 supply-relevant 事件 kind——`memories.approved` / `memories.invalidated` / `memory.edit_applied` / `memory.deprecate_applied`（dream 管道、rewrite 联动与提案 apply）——映射为通知：列表形态变化推 `notifications/resources/list_changed`（按批去重、边沿触发），对某 skill URI 订阅的客户端（`resourceSubscriptions` opt-in）推 per-URI `notifications/resources/updated`（事件 payload 的记忆 id——`memory_id` ∪ `target_id` ∪ `memory_ids[]`——映射回 `skill://lingtai-<id>/SKILL.md`）。通知加订阅者自身供给面可见性门（listen 起手走 supply-scope 身份链、提取面限四 kind、事件提取 id 须与订阅者 `supply_skills` 面相交才出帧；accepted 既无承诺位又无 per-URI 订阅时短路只等取消）。advisory 语义——无投递保证；漏推以重列 / 重订阅自愈（与 webhook 面的重试机件有意分径）。游标轮询实现即 O-4 裁定的记档。
 
 ## 7. 提炼与演化（怎么长）
 
@@ -1405,7 +1408,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - per-user 限流：`[server] rate_limit_per_min > 0` 时挂 60s 固定窗计数器，键 = **token 指纹**（sha256(token) 前 16 hex；提取与鉴权三通道同源，不查身份表；不豁免超管），一层中间件覆盖 `/api/*` + `/mcp`。
   - 超限答 HTTP 429 + `Retry-After` + `X-RateLimit-Limit`/`X-RateLimit-Remaining`（传输层防护，MCP wire 零变化）；缺省 0 = 不挂（零漂移）；无 token 请求不计数透传。
   - 键说明见 [docs/configuration.zh-CN.md](configuration.zh-CN.md) §1。
-- 匿名限流：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）再挂一个 60s 固定窗计数器，键 = **客户端 IP**，叠在鉴权中间件外层，只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`——无凭据请求在认证之前即被拦（per-token 计数器看不到的暴力破解面）；带凭据的请求透传给 per-token 计数器，UI 静态资源 / `/login` / `/metrics` 不受罩，取不到对端地址时 fail-open。此处的 429 累计进 stats `auth.anon_throttled`。
+- 匿名限流：`[server] rate_limit_anon_per_min > 0`（缺省 0 = 关）再挂一个 60s 固定窗计数器，键 = **客户端 IP**，叠在鉴权中间件外层，只罩程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known`——无凭据请求在认证之前即被拦（per-token 计数器看不到的暴力破解面）；带凭据的请求透传给 per-token 计数器，UI 静态资源 / `/login` / `/metrics` 不受罩，取不到对端地址时 fail-open。此处的 429 累计进 stats `auth.anon_throttled`。客户端 IP 缺省取 TCP 对端；`[server] trusted_proxies` 列入反代网段后改取 `X-Forwarded-For` 自右向左第一个非受信地址（名单缺省为空，直连客户端永远无法自选限流键）。
 - L0/dream 的 LLM 输入侧 redact 是底账链路的唯一防线（L0 元数据 machine/session_id/agent 不滤——与 dream 相同处理，非凭据类）。
 - rmcp 3.12 的 streamable-http 入口自带 **Host 头 DNS rebinding 防护**（缺省允许列表仅 loopback，非 loopback Host → 403）；serve 装配面**显式关闭**（`disable_allowed_hosts()`，零漂移裁定——serve 绑 0.0.0.0 且反代/容器网流量 Host 非 loopback，此前行为与 Host 无关）；需收紧的部署在代码面改 `allowed_hosts`（不设 config 键）。差异与收紧路径记档于 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5.7。
 - UI 动态文本在静态工作台的每处插值客户端转义。服务端不渲染 HTML；OAuth 同意页的 client 名任何人都能经开放注册面写入，只以 DOM 文本落页，且只在服务端重新校验通过后才建提交表单。SQL 全程参数化绑定（含时间过滤边界归一串）。
@@ -1473,7 +1476,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - promote 轮的 on-write cross-check 失败数只走 `tracing::warn`，不进 `dream.promote` payload——无法从 events 回放；
   - `crates/lingtai-cli/src/cli/commands/generate.rs` 在交接单 Agent 消费面批次后 3667 行，同样超 2000 行硬上限——尚无拆分裁定（把交接单拉取迁出是已记档的后续候选）；
   - `GET /api/export` 带 `with_transcripts=1` 时 transcript 部分（原始底账）不受 `scope` 过滤——记忆部分有过滤，transcripts 调用不带 scope；仅超管可用，这是其收敛面；导出页在勾选框旁明示、文件头在附带底账时标注（2026-12-12）；
-  - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；webhook 轮次在受影响的订阅处中止（本轮排在后面的订阅不投递）；打开中的 MCP `subscriptions/listen` 流每秒 warn 一次、游标不前；dream 反馈 pass（开启时）每轮失败、游标不进。按订阅隔离与读退避未做（2026-12-12）；
+  - `events` payload 行损坏（只可能来自服务端之外改库——写入方一律经 serde_json 序列化）不再被静默跳过：两个后端上事件读面一律 fail-closed，报错带行 id。修复该行之前，窗口覆盖到它的读方都会卡住：`GET /api/events` 与 `GET /api/audit` 答 500；受影响的 webhook 订阅自己这一轮失败（别的订阅照常投递，它的游标停在该行之前，行修好即恢复）；打开中的 MCP `subscriptions/listen` 流游标不前，按指数退避重试（1 秒起逐跳翻倍到 60 秒——至多每分钟一条 warn）；dream 反馈 pass（开启时）每轮失败、游标不进。webhook 按订阅隔离与 listen 读退避已做（2026-12-12）；卡住的读方仍要等该行修好才恢复；
   - 段索引守卫是写入时生效：旧 `-p` 子串规则误排除的会话（如插件名 `my-plugin-w001`）重启后回到 BM25 召回（tantivy 段索引每次打开都按底账重建；pg_search 在 SQL 里过滤），但它们的段向量当初没有写入，而段向量没有回填通道（`backfill_embeddings` 只覆盖记忆）——这些会话的向量召回仍是空的（2026-12-12）。
 - **DDD 重构终态豁免面**（收官裁定记档 EX-1~12——裁定豁免口径，逐条有出处，改动需先翻对应裁定）：
   - `Lingtai` 门面 struct 名保留不改（95+ 消费面纯 churn 零收益，EX-1）；门面 sync `search()` 保留（生产 0 消费，但 hybrid 等价锁 sync 臂 ~15 断言依赖，EX-2）；门面三便捷口 snapshot/index_view/export_md 维持一行委托归属（物理已 store/search，组合根合理形态，EX-3）；

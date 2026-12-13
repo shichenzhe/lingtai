@@ -153,13 +153,13 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 复合对照图（写门 / on-write 对账 / provenance / 不受信隔离）见 [architecture.zh-CN.md](architecture.zh-CN.md) §8.4。
 
-### 6.3 三个消费面，同一幂等键
+### 6.3 三个消费面，同一 upsert 键
 
-三面同键 `(owner, machine, session_id)` 幂等收敛：
+三个消费面的 upsert 键都是 `(owner, machine, session_id)`：
 
 - `lingtai session ingest`：存量历史一次性导入（`--since` / `--limit` / `--dry-run`），或 `--follow` 持续采集——每轮把上一轮开始时刻当 `--since` 水位线（只采 mtime 更晚的文件），轮间休眠 `--follow-interval`（缺省 30 秒，仅随 `--follow` 有效），Ctrl-C 退出；`--follow` 与 `--dry-run` 互斥；
 - serve `ingest_sched`：增量调度——`[ingest]` agents / `interval_secs = 300` / `quiet_secs = 120`；`agents` 空 = 不 spawn；水位复用 dream_state 键 `ingest:<agent>:<path>`；发 `ingest.scan` 事件；
-- session-end hook：Claude Code 会话结束时上报（§3.1）——与前两面不同，它上送的是原始 JSONL 整文件（不过 Redactor、不切段、不截 24k、不带 `at`），`session_id` 是 stdin 里的裸会话 id，没有 adapter 路径恒带的 `-wNNN` 窗后缀。
+- session-end hook：Claude Code 会话结束时上报（§3.1）——与前两面不同，它上送的是原始 JSONL 整文件（不过 Redactor、不切段、不截 24k、不带 `at`），`session_id` 是 stdin 里的裸会话 id，没有 adapter 路径恒带的 `-wNNN` 窗后缀——所以它那一行与 adapter 路径为同一会话写出的各行**并存**，不是同一行。前两个消费面在同一所有者下对同一文件写出相同的行，幂等收敛。
 
 ### 6.4 docs 通道（本地文档）
 

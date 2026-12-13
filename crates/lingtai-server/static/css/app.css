@@ -747,6 +747,8 @@ tr.kbd-selected td { background: var(--ant-primary-bg); }
 .set-card { max-width: 640px; }
 .set-form [hidden] { display: none; }
 .set-card .set-note { color: var(--ant-text-3); font-size: 12.5px; line-height: 1.6; margin-bottom: 14px; }
+.set-card .set-reembed { margin-bottom: 14px; } /* 换向量模型后的重嵌提示：与表单留一档间距 */
+.set-reembed code { word-break: normal; } /* 命令不被逐字折断 */
 .set-form { display: grid; gap: 12px; }
 .set-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .set-result { font-size: 13px; line-height: 1.5; color: var(--ant-error); word-break: break-all; }

@@ -1859,3 +1859,169 @@ async fn listen_supplies_visible_events_only() {
         "bob 订阅流应收到本人库行（personal:bob）的 list_changed"
     );
 }
+
+// ---- 订阅轮询的读失败退避（游标读 / 供给面读两臂）----
+
+/// 失败臂读数窗口：退避跳落在订阅后第 1/3/7 秒，下一跳第 15 秒在窗外
+/// （不退避则每秒一跳，约 11 次）。
+const BACKOFF_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(11);
+/// 恢复臂读数窗口：读恢复后最迟第 4 秒跳一次，此后每秒一跳（约 8 次）。
+const BACKOFF_RECOVER_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// 任意 backend 的装配（退避臂用 [`lingtai_mcp::RestBackend`] 指向
+/// wiremock——上游读失败唯一可控的注入口；身份面与 [`build_app`] 同源，
+/// 差异只有 oauth 缺席——超管静态 token 足以过 /mcp 鉴权）。
+fn build_app_on(lt: &Arc<Lingtai>, backend: Arc<dyn MemoryBackend>) -> axum::Router {
+    let ids = AuthIdentities::db_backed(Some(ADMIN_TOKEN.into()), Arc::clone(lt)).with_ldap_login();
+    let state = AppState {
+        system_config: Default::default(),
+        lt: Arc::clone(lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    build_router_with_identities(state, Some(ids))
+}
+
+/// 指向 wiremock 上游的 REST backend（请求限时——上游若不应答，用例在
+/// 时限内失败而不是挂死）。
+fn rest_backend_on(upstream: &wiremock::MockServer) -> Arc<dyn MemoryBackend> {
+    Arc::new(lingtai_mcp::RestBackend {
+        base: reqwest::Url::parse(&upstream.uri()).expect("wiremock 地址应为合法 URL"),
+        auth_token: None,
+        timeout: Some(std::time::Duration::from_secs(5)),
+    })
+}
+
+/// 建立订阅并读到 ack，返回可续读的 body——流长开即 listen 循环存活。
+async fn listen_until_ack(app: &axum::Router) -> Body {
+    let resp = stateless_rpc(
+        app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "subscriptions/listen",
+        serde_json::json!({ "notifications": { "resourcesListChanged": true } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (body, acc) = read_body_for(
+        resp.into_body(),
+        |s| s.contains("notifications/subscriptions/acknowledged"),
+        ACK_WAIT,
+    )
+    .await;
+    assert!(
+        acc.contains("notifications/subscriptions/acknowledged"),
+        "SSE 体应含 ack 通知：{acc}"
+    );
+    body
+}
+
+/// wiremock 上游收到的某路径请求数。
+async fn upstream_hits(upstream: &wiremock::MockServer, path: &str) -> usize {
+    upstream
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == path)
+        .count()
+}
+
+/// 游标读（`GET /api/events`）持续失败时的轮询退避：间隔逐跳翻倍而不是
+/// 每秒重试，上游恢复后回到每秒一跳。锁的是读数——失败窗口内的请求
+/// 次数有上界、恢复窗口内有下界。
+#[tokio::test]
+async fn subscription_poll_backs_off_while_event_reads_fail() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, ResponseTemplate};
+
+    let upstream = wiremock::MockServer::start().await;
+    Mock::given(path("/api/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&upstream)
+        .await;
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let app = build_app_on(&lt, rest_backend_on(&upstream));
+    let body = listen_until_ack(&app).await;
+
+    let before = upstream_hits(&upstream, "/api/events").await;
+    let (body, _) = read_body_for(body, |_| false, BACKOFF_FAIL_WINDOW).await;
+    let failing = upstream_hits(&upstream, "/api/events").await - before;
+    assert!(
+        failing <= 5,
+        "游标读持续失败应退避：{:?} 内只应读 4 次左右（第 1/3/7 秒各一跳），实读 {failing} 次",
+        BACKOFF_FAIL_WINDOW
+    );
+
+    // 上游恢复 → 间隔归位：最迟第 4 秒跳一次，此后每秒一跳
+    upstream.reset().await;
+    Mock::given(path("/api/events"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "events": [], "next": null })),
+        )
+        .mount(&upstream)
+        .await;
+    let (body, _) = read_body_for(body, |_| false, BACKOFF_RECOVER_WINDOW).await;
+    let recovered = upstream_hits(&upstream, "/api/events").await;
+    assert!(
+        recovered >= 4,
+        "读恢复后应回到每秒一跳：{:?} 内应读 7 次左右，实读 {recovered} 次",
+        BACKOFF_RECOVER_WINDOW
+    );
+    drop(body);
+}
+
+/// 供给面读（`GET /api/memories`）持续失败时的轮询退避：事件里带
+/// supply-relevant 记忆 id 的每一跳都会去读供给面，读失败同样逐跳翻倍。
+#[tokio::test]
+async fn subscription_poll_backs_off_while_supply_reads_fail() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, ResponseTemplate};
+
+    let upstream = wiremock::MockServer::start().await;
+    // 事件面恒答一条 memories.approved（payload 形状对齐 core 落库的
+    // {memory_id, pipeline, reason}）→ 每跳都去读供给面
+    Mock::given(path("/api/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [{
+                "id": "01kqzzzzzzzzzzzzzzzzzzzzzz0",
+                "kind": lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+                "actor": "dream",
+                "payload": { "memory_id": "01kqzzzzzzzzzzzzzzzzzzzzzz1" },
+                "at": "2026-12-12T00:00:00.000000000Z",
+            }],
+            "next": "01kqzzzzzzzzzzzzzzzzzzzzzz0",
+        })))
+        .mount(&upstream)
+        .await;
+    Mock::given(path("/api/memories"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&upstream)
+        .await;
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let app = build_app_on(&lt, rest_backend_on(&upstream));
+    let body = listen_until_ack(&app).await;
+
+    let before = upstream_hits(&upstream, "/api/memories").await;
+    let (body, _) = read_body_for(body, |_| false, BACKOFF_FAIL_WINDOW).await;
+    let failing = upstream_hits(&upstream, "/api/memories").await - before;
+    assert!(
+        failing <= 4,
+        "供给面读持续失败应退避：{:?} 内只应读 3 次（第 1/3/7 秒各一跳），实读 {failing} 次",
+        BACKOFF_FAIL_WINDOW
+    );
+    drop(body);
+}

@@ -5,14 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 
 use crate::{AutoReviewPolicy, LedgerHooks, LedgerService, MemoryService, WriteHooks};
 use lingtai_graph as graph;
 use lingtai_graph::{EntitySubGraph, GraphHit, GraphService};
 use lingtai_llm::ChatClient;
 use lingtai_search::engine::{
-    BackfillReport, ExplainOutcome, RewriteProduct, SearchEngine, SearchTuning, TranscriptHit,
+    BackfillReport, ExplainOutcome, ReembedStep, RewriteProduct, SearchEngine, SearchTuning,
+    TranscriptHit,
 };
 use lingtai_search::index::{MemFilter, SearchHit, TranscriptIndexer};
 use lingtai_search::timeannot;
@@ -88,21 +89,11 @@ impl LedgerHooks for Lingtai {
         TranscriptIndexer::indexable(t)
     }
 
-    /// embedder 快照读（不跨 await 持锁）；缺席 None = 向量路空转。
+    /// 段的嵌入向量（文本形态单点在
+    /// [`SearchEngine::embed_transcript_text`]——采集写入与向量回填共用）；
+    /// embedder 缺席 None = 向量路空转。
     async fn embed_transcript(&self, t: &TranscriptRecord) -> anyhow::Result<Option<Vec<f32>>> {
-        let embedder = self.search.embedder();
-        if let Some(embedder) = embedder {
-            let vec = embedder
-                .0
-                .embed(&[t.content.as_str()])
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("embeddings response empty for transcript {}", t.id))?;
-            Ok(Some(vec))
-        } else {
-            Ok(None)
-        }
+        self.search.embed_transcript_text(t).await
     }
 
     fn transcript_index_add(&self, t: &TranscriptRecord) -> anyhow::Result<()> {
@@ -717,10 +708,17 @@ impl Lingtai {
             .await
     }
 
-    /// 补齐缺失向量（行为见 [`SearchEngine::backfill_embeddings`]——
-    /// embedder 缺席 0/0 空转，能力关闭不报错）：一行委托检索引擎。
+    /// 补齐缺失向量（记忆与会话段；行为见
+    /// [`SearchEngine::backfill_embeddings`]——embedder 缺席 0/0 空转，
+    /// 能力关闭不报错）：一行委托检索引擎。
     pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
         self.search.backfill_embeddings(batch).await
+    }
+
+    /// 强制重嵌一步（换嵌入模型后重算已有向量；行为见
+    /// [`SearchEngine::reembed_step`]）：一行委托检索引擎。
+    pub async fn reembed_step(&self, batch: usize, cursor: Option<&str>) -> Result<ReembedStep> {
+        self.search.reembed_step(batch, cursor).await
     }
 
     /// 导出 Markdown 文件树（逃生舱），返回导出根目录。

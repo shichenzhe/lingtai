@@ -1,5 +1,7 @@
 //! stats 与 gen_cache/dream_state 双后端等价用例。
 
+use std::sync::Arc;
+
 use super::harness::*;
 use lingtai_types::model::{MemoryStatus, MemoryType};
 
@@ -194,3 +196,47 @@ async fn gen_cache_roundtrip_equivalent_across_backends() {
 }
 
 // ---- 行级可见列表（SQL 谓词，双后端等价） ----
+
+/// `take_dream_state`（取走即删，单语句原子）双后端等价：缺键 → None
+/// 且不报错；在场 → 返回值且行已删；再取 → None；8 路并发取同一键恰有
+/// 一个拿到值（rotate-on-use 的原子性靠它——读与删之间的窗口不存在）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn take_dream_state_atomic_equivalent_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        assert!(
+            b.take_dream_state("take:none").await.unwrap().is_none(),
+            "[{name}] 缺键应 None"
+        );
+        b.set_dream_state("take:k", "v1").await.unwrap();
+        assert_eq!(
+            b.take_dream_state("take:k").await.unwrap().as_deref(),
+            Some("v1"),
+            "[{name}] 取走应返回值"
+        );
+        assert!(
+            b.get_dream_state("take:k").await.unwrap().is_none(),
+            "[{name}] 取走后行已删"
+        );
+        assert!(
+            b.take_dream_state("take:k").await.unwrap().is_none(),
+            "[{name}] 再取应 None"
+        );
+
+        b.set_dream_state("take:race", "v2").await.unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(b);
+            handles.push(tokio::spawn(async move {
+                b.take_dream_state("take:race").await.unwrap()
+            }));
+        }
+        let mut got = 0;
+        for handle in handles {
+            if handle.await.unwrap().is_some() {
+                got += 1;
+            }
+        }
+        assert_eq!(got, 1, "[{name}] 并发取同一键恰有一个拿到值");
+    }
+}

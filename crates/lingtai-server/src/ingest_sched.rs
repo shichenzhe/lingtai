@@ -1,9 +1,10 @@
 //! 增量采集调度器（spec 2026-11-23 §7）：定时扫描启用的各 Agent session
 //! 存储，会话文件**静默后**（mtime 距今 > `quiet_secs` 且 (mtime,size) 与
 //! 水位不同）采集入库——`Lingtai::capture_transcript_timed`（`at` 时间
-//! 保真）进程内直连，与 CLI `lingtai session ingest` / Claude Code session-end
-//! hook 同键幂等收敛（(owner, machine, session_id) upsert，exact 替换无
-//! 版本污染）。
+//! 保真）进程内直连，与 CLI `lingtai session ingest` 同键幂等收敛
+//! （(owner, machine, session_id) upsert，exact 替换无版本污染）。
+//! Claude Code session-end hook 不在此列：它写裸会话 id 的单行，与
+//! 本路径的 `-wNNN` 段行是不同的键，同一会话两行并存。
 //!
 //! 水位（实现裁定，spec §7 机制不变、载体复用）：`dream_state` kv——该表
 //! 本就是通用键值水位表，键前缀 `ingest:` 命名空间隔离（`ingest:<agent>:

@@ -21,13 +21,19 @@ use super::{error_response, guard_of, system_write_denied, user_mgmt_actor};
 /// backfill 缺省批量（与 CLI `lingtai embed --batch` 缺省一致）。
 const BACKFILL_DEFAULT_BATCH: usize = 32;
 
-/// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量（幂等），
-/// 响应 `{"embedded": n, "errors": m}`。未配置 `[llm.embedding]` 时 0/0。
+/// POST /api/admin/embed-backfill[?batch=N]：补齐缺失向量（记忆与会话段，
+/// 幂等），响应 `{"embedded": n, "errors": m, "segments_embedded": a,
+/// "segment_errors": b}`。未配置 `[llm.embedding]` 时全 0。
+/// `force=true` 为强制重嵌一步（换嵌入模型后重算已有向量）：每步至多
+/// `batch` 条，响应另带 `cursor`——原样回传即从本步之后续跑，`null` = 全库
+/// 完成；`cursor` 只与 `force` 搭配（单独出现 400）。
 /// （embed=writer 裁定）：无 scope 的全库回填以本人
 /// `personal:<user>` 判 writer（[`system_write_denied`]）。
 #[derive(Deserialize)]
 pub(super) struct BackfillQuery {
     batch: Option<usize>,
+    force: Option<bool>,
+    cursor: Option<String>,
 }
 
 pub(super) async fn embed_backfill(
@@ -43,17 +49,33 @@ pub(super) async fn embed_backfill(
         return d.rest();
     }
     let batch = p.batch.unwrap_or(BACKFILL_DEFAULT_BATCH).max(1);
-    match st.lt.backfill_embeddings(batch).await {
-        Ok(rep) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
+    let cursor = p.cursor.filter(|c| !c.trim().is_empty());
+    let body = if p.force.unwrap_or(false) {
+        match st.lt.reembed_step(batch, cursor.as_deref()).await {
+            Ok(step) => serde_json::json!({
+                "embedded": step.report.embedded,
+                "errors": step.report.errors,
+                "segments_embedded": step.report.segments_embedded,
+                "segment_errors": step.report.segment_errors,
+                "cursor": step.cursor,
+            }),
+            Err(e) => return error_response(e),
+        }
+    } else {
+        if cursor.is_some() {
+            return invalid_request("cursor requires force=true".into());
+        }
+        match st.lt.backfill_embeddings(batch).await {
+            Ok(rep) => serde_json::json!({
                 "embedded": rep.embedded,
                 "errors": rep.errors,
-            })),
-        )
-            .into_response(),
-        Err(e) => error_response(e),
-    }
+                "segments_embedded": rep.segments_embedded,
+                "segment_errors": rep.segment_errors,
+            }),
+            Err(e) => return error_response(e),
+        }
+    };
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 // ---- scope ACL 管理端点（仅超管） ----

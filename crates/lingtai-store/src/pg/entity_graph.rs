@@ -521,16 +521,20 @@ impl PgStore {
         &self,
         alias: &str,
         scope: &str,
+        canonical_id: &str,
     ) -> anyhow::Result<bool> {
         let alias = normalize_entity_name(alias);
         ensure_alias_name(&alias).map_err(anyhow::Error::new)?;
         ensure_scope_input(scope).map_err(anyhow::Error::new)?;
-        let result = sqlx::query("DELETE FROM entity_aliases WHERE scope = $1 AND alias = $2")
-            .bind(scope)
-            .bind(&alias)
-            .execute(&self.pool)
-            .await
-            .context("unlink entity alias")?;
+        let result = sqlx::query(
+            "DELETE FROM entity_aliases WHERE scope = $1 AND alias = $2 AND canonical_id = $3",
+        )
+        .bind(scope)
+        .bind(&alias)
+        .bind(canonical_id)
+        .execute(&self.pool)
+        .await
+        .context("unlink entity alias")?;
         Ok(result.rows_affected() > 0)
     }
 

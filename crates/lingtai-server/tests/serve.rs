@@ -2484,6 +2484,85 @@ async fn embed_backfill_endpoint_reports_and_idempotent() {
     assert!(resp.status().is_client_error());
 }
 
+/// 强制重嵌的接口面：`force=true` 一步至多 `batch` 条并返回 `cursor`
+/// （原样回传即续跑，到尾为 null），`segments_embedded` / `segment_errors`
+/// 两键随响应新增；`cursor` 不与 `force` 搭配、或游标畸形 → 400。
+#[tokio::test]
+async fn embed_backfill_force_steps_with_cursor() {
+    let dir = DataDir::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.1, 0.2]}]
+        })))
+        .mount(&server)
+        .await;
+    let (lt, app) = state_with_embedder(dir.path(), Some(embedder_for(&server.uri())));
+    for i in 0..3 {
+        lt.add(NewMemory {
+            type_: MemoryType::Episodic,
+            scope: "personal:hjx".into(),
+            title: Some(format!("强制重嵌端点标题{i}")),
+            body: format!("强制重嵌端点正文编号 {i}，各不相同"),
+            confidence: 0.8,
+            status: MemoryStatus::Active,
+            tags: vec![],
+            sources: vec![],
+            expires_at: None,
+            trigger_at: None,
+            fired_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    // 记忆向量只来自回填——先补缺
+    let resp = post_json(&app, "/api/admin/embed-backfill", "").await;
+    let v = json_body(resp).await;
+    assert_eq!(v["segments_embedded"], 0, "补缺响应带会话段两键");
+    assert_eq!(v["segment_errors"], 0);
+
+    // force + batch=2：第一步 2 条，游标落在第二条
+    let resp = post_json(&app, "/api/admin/embed-backfill?force=true&batch=2", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 2);
+    assert_eq!(v["segments_embedded"], 0);
+    let cursor = v["cursor"].as_str().unwrap().to_string();
+    assert!(cursor.starts_with("m:"), "{cursor}");
+
+    // 续跑一：1 条，游标仍推进
+    let resp = post_json(
+        &app,
+        &format!("/api/admin/embed-backfill?force=true&batch=2&cursor={cursor}"),
+        "",
+    )
+    .await;
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 1);
+    let next = v["cursor"].as_str().unwrap().to_string();
+    assert!(next.starts_with("m:") && next != cursor, "{next}");
+
+    // 续跑二：记忆取尽、会话段为空 → 0 条、cursor = null（全库完成）
+    let resp = post_json(
+        &app,
+        &format!("/api/admin/embed-backfill?force=true&batch=2&cursor={next}"),
+        "",
+    )
+    .await;
+    let v = json_body(resp).await;
+    assert_eq!(v["embedded"], 0);
+    assert_eq!(v["cursor"], serde_json::Value::Null);
+    // 每行恰好两次：补缺 3 + 重嵌 3
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
+
+    // cursor 不与 force 搭配 → 400；畸形游标 → 400
+    let resp = post_json(&app, "/api/admin/embed-backfill?cursor=m:1", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = post_json(&app, "/api/admin/embed-backfill?force=true&cursor=x:1", "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
 // ---- M2-10：POST /api/memories/upsert-by-source（watch 跨机同步的哑 upsert）----
 
 /// 当前 epoch + 余量（保证新于测试运行时刻新建条目的 modified_at）。
@@ -5905,15 +5984,33 @@ fn anon_limited_app(
     anon_per_min: u64,
     bootstrap: &str,
 ) -> (axum::Router, Arc<Lingtai>) {
+    anon_limited_app_with(dir, anon_per_min, bootstrap, &[])
+}
+
+/// [`anon_limited_app`] 的受信代理形态：`trusted` = `[server]
+/// trusted_proxies` 的取值（空 = 缺省形态，不读转发头）。
+fn anon_limited_app_with(
+    dir: &Path,
+    anon_per_min: u64,
+    bootstrap: &str,
+    trusted: &[&str],
+) -> (axum::Router, Arc<Lingtai>) {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(Arc::clone(&lt)));
     let stack = (anon_per_min > 0).then(|| {
-        Arc::new(lingtai_server::rate_limit::RateLimitStack::new(
-            None,
-            Some(Arc::new(lingtai_server::rate_limit::RateLimiter::new(
-                anon_per_min,
-            ))),
-        ))
+        let proxies = trusted
+            .iter()
+            .map(|raw| lingtai_server::rate_limit::Cidr::parse(raw).unwrap())
+            .collect();
+        Arc::new(
+            lingtai_server::rate_limit::RateLimitStack::new(
+                None,
+                Some(Arc::new(lingtai_server::rate_limit::RateLimiter::new(
+                    anon_per_min,
+                ))),
+            )
+            .with_trusted_proxies(proxies),
+        )
     });
     let state = AppState {
         system_config: Default::default(),
@@ -6032,6 +6129,91 @@ async fn anon_ip_rate_limit_429_token_exempt_and_ui_passthrough() {
     let resp = get_bearer(&app, "/api/stats", "m101-bootstrap").await;
     let v = json_body(resp).await;
     assert_eq!(v["auth"]["anon_throttled"], 1);
+}
+
+/// [`get_anon_ip`] 的带转发头形态：`xff = Some(..)` 时附
+/// `X-Forwarded-For`（反代转发的请求形状）。
+async fn get_anon_fwd(
+    app: &axum::Router,
+    uri: &str,
+    ip: [u8; 4],
+    xff: Option<&str>,
+) -> axum::http::Response<Body> {
+    let mut b = Request::builder()
+        .uri(uri)
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            ip, 40000,
+        ))));
+    if let Some(v) = xff {
+        b = b.header("x-forwarded-for", v);
+    }
+    app.clone()
+        .oneshot(b.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// 反代后按真实客户端计（`[server] trusted_proxies`）：对端在受信网段内
+/// → 按 `X-Forwarded-For` 里的客户端各算配额——不再全挤在代理的那一个
+/// 窗里（此前一个客户端就能把所有人的登录 / OAuth 打到 429）；对端不在
+/// 受信网段 → 转发头一律不读（直连伪造无效）；受信代理没带转发头 →
+/// 退回按代理计。
+#[tokio::test]
+async fn anon_ip_rate_limit_uses_forwarded_for_behind_trusted_proxy() {
+    let dir = DataDir::new();
+    let (app, _lt) = anon_limited_app_with(
+        dir.path(),
+        1,
+        "m101-bootstrap",
+        &["127.0.0.1", "10.0.0.0/8"],
+    );
+    // 代理（127.0.0.1，受信）转发的客户端 A：第 2 次 429
+    let a = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], Some("198.51.100.1")).await;
+    assert_eq!(a.status(), StatusCode::UNAUTHORIZED);
+    let a2 = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], Some("198.51.100.1")).await;
+    assert_eq!(a2.status(), StatusCode::TOO_MANY_REQUESTS, "同一客户端打满");
+    // 另一客户端经同一代理：新配额
+    let b = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 1], Some("198.51.100.2")).await;
+    assert_eq!(
+        b.status(),
+        StatusCode::UNAUTHORIZED,
+        "另一客户端不被 A 拖累"
+    );
+    // 多级代理：最右是受信内层代理；客户端自填的左侧条目不采信
+    let c = get_anon_fwd(
+        &app,
+        "/api/stats",
+        [10, 0, 0, 9],
+        Some("1.2.3.4, 198.51.100.2, 10.0.0.5"),
+    )
+    .await;
+    assert_eq!(
+        c.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "落在真实客户端 198.51.100.2（配额已用完），不是自填的 1.2.3.4"
+    );
+    // 直连伪造：对端不在受信网段，头不读——换头也换不出新配额
+    let d1 = get_anon_fwd(
+        &app,
+        "/api/stats",
+        [203, 0, 113, 50],
+        Some("198.51.100.200"),
+    )
+    .await;
+    assert_eq!(d1.status(), StatusCode::UNAUTHORIZED);
+    let d2 = get_anon_fwd(
+        &app,
+        "/api/stats",
+        [203, 0, 113, 50],
+        Some("198.51.100.201"),
+    )
+    .await;
+    assert_eq!(d2.status(), StatusCode::TOO_MANY_REQUESTS, "直连换头无效");
+    // 受信代理没带转发头：退回按代理计
+    let e = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 2], None).await;
+    assert_eq!(e.status(), StatusCode::UNAUTHORIZED);
+    let e2 = get_anon_fwd(&app, "/api/stats", [127, 0, 0, 2], None).await;
+    assert_eq!(e2.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 /// anon 限流缺省关零漂移（M101 C5）：anon_per_min = 0 → 无凭据连打全

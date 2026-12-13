@@ -22,6 +22,7 @@ use crate::vector::{Embedder, Reranker, recency_boost, rrf_fuse};
 // （`lingtai_search::engine::SearchTuning` 单点可达）。
 pub use crate::tuning::SearchTuning;
 
+mod engine_backfill;
 mod engine_stages;
 
 /// 纯 BM25 加权路径的候选窗上限：窗口取
@@ -67,12 +68,26 @@ fn parse_rewrite_time(line: &str) -> Option<TimeRange> {
     TimeRange::from_rewrite_pair(since, until)
 }
 
-/// backfill 报告（[`SearchEngine::backfill_embeddings`] 的产物，
-/// REST `POST /api/admin/embed-backfill` 原样透出）。
+/// backfill 报告（[`SearchEngine::backfill_embeddings`] /
+/// [`SearchEngine::reembed_step`] 的产物，REST
+/// `POST /api/admin/embed-backfill` 原样透出）：记忆与会话段分列。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BackfillReport {
     pub embedded: usize,
     pub errors: usize,
+    /// 补上 / 重嵌成功的会话段向量条数。
+    pub segments_embedded: usize,
+    pub segment_errors: usize,
+}
+
+/// 强制重嵌一步的产物（[`SearchEngine::reembed_step`]）：本步的报告 +
+/// 续跑游标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReembedStep {
+    pub report: BackfillReport,
+    /// 原样回传给下一次 [`SearchEngine::reembed_step`] 即从本步之后继续；
+    /// `None` = 全库已重嵌完。
+    pub cursor: Option<String>,
 }
 
 /// explain 检索结果：命中 + 带外信息（`rewritten_query` 仅在
@@ -1579,40 +1594,6 @@ impl SearchEngine {
                 None => true,
             })
             .collect())
-    }
-
-    /// 补齐缺失向量：一次扫描全部无向量行（id 升序），按 `batch` 条一批
-    /// （缺省建议 32）逐条 [`Self::embed_memory`]。幂等（已有向量行不动）；
-    /// 单条失败计数后继续——失败行保持缺失，下次调用重扫重试
-    /// （一次性扫描 + 游标推进，失败行不会占住批窗口卡死循环）。
-    /// embedder 为 `None` 时 0/0 空转（能力关闭不报错）。
-    pub async fn backfill_embeddings(&self, batch: usize) -> Result<BackfillReport> {
-        let mut report = BackfillReport::default();
-        if self.embedder.read().unwrap().is_none() {
-            tracing::warn!("embed backfill: embedder not configured; nothing to do");
-            return Ok(report);
-        }
-        let batch = batch.max(1);
-        // 全量 id 扫描（与 get_all_vectors 同规模量级，README 注明上限）；
-        // 逐批嵌入，避免失败行反复占住 SQL LIMIT 窗口
-        let missing = self
-            .store
-            .memories()
-            .memories_without_vector(i64::MAX as usize)
-            .await?;
-        for chunk in missing.chunks(batch) {
-            for id in chunk {
-                match self.embed_memory(id).await {
-                    Ok(()) => report.embedded += 1,
-                    Err(e) => {
-                        report.errors += 1;
-                        tracing::warn!(memory_id = %id, error = %e,
-                            "embed backfill: memory failed; stays missing until next backfill");
-                    }
-                }
-            }
-        }
-        Ok(report)
     }
 
     /// 建目录索引并按底账全量重建；供 `new` 的两次尝试复用。

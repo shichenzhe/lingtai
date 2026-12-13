@@ -119,13 +119,23 @@ pub async fn tick(
         return Ok(());
     }
     for sub in subs {
-        deliver_one_sub(lt, client, &sub, cfg, now_secs).await?;
+        // 单订阅的存储层失败不拖累同轮其它订阅：某个订阅的游标窗口里
+        // 有读不出的行（读面 fail-closed）时，排在后面的订阅照常投递；
+        // 出错的订阅游标不动，下轮重试。
+        if let Err(e) = deliver_one_sub(lt, client, &sub, cfg, now_secs).await {
+            tracing::error!(
+                webhook = %sub.id,
+                error = %e,
+                "webhook 单订阅本轮失败（游标不动，下轮重试；同轮其它订阅照常投递）"
+            );
+        }
     }
     Ok(())
 }
 
-/// 单订阅投递（存储层 Err 上抛停本轮后续订阅——下轮自愈，语义同
-/// ingest「失败不推水位」；投递失败本身在内部消化为日志 + kv 计数）。
+/// 单订阅投递（存储层 Err 上抛给 [`tick`]——记日志后继续下一个订阅；
+/// 语义同 ingest「失败不推水位」；投递失败本身在内部消化为日志 + kv
+/// 计数）。
 async fn deliver_one_sub(
     lt: &Arc<lingtai_memory::Lingtai>,
     client: &reqwest::Client,

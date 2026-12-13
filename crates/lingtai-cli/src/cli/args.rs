@@ -451,9 +451,15 @@ pub struct InboxArgs {
 /// embed 子命令 payload。
 #[derive(Debug, Args)]
 pub struct EmbedArgs {
-    /// 每批嵌入的记忆条数
+    /// 每批嵌入的条数（--force 时是每步重嵌的条数）
     #[arg(long, default_value_t = 32)]
     pub batch: usize,
+    /// 强制重嵌全库向量（换嵌入模型后用；缺省只补缺向量的行）
+    #[arg(long)]
+    pub force: bool,
+    /// --force 从指定游标续跑（上次中断时提示的游标，如 m:01… / t:01…）
+    #[arg(long, requires = "force")]
+    pub cursor: Option<String>,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -1297,6 +1303,30 @@ mod tests {
         }
         // 缺 batch 值 → 解析失败
         assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
+        // --force 缺省关；显式给出即开
+        let cli = Cli::try_parse_from(["lingtai", "embed"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { force, .. }) => assert!(!force),
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        // --cursor 只随 --force：单独给出 → 解析失败
+        assert!(Cli::try_parse_from(["lingtai", "embed", "--cursor", "m:01"]).is_err());
+        let cli =
+            Cli::try_parse_from(["lingtai", "embed", "--force", "--cursor", "m:01ABC"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { cursor, .. }) => {
+                assert_eq!(cursor.as_deref(), Some("m:01ABC"));
+            }
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["lingtai", "embed", "--force", "--batch", "4"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { force, batch, .. }) => {
+                assert!(force);
+                assert_eq!(batch, 4);
+            }
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
     }
 
     /// 已移除的 `watch` 子命令不可解析（更名/移除不保留别名——旧脚本

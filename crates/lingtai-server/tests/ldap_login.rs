@@ -1253,3 +1253,58 @@ async fn login_form_flow_denied_arms_badrequest_unreachable_disabled() {
     );
     assert!(!loc.contains("pw-arm3-hush"), "所呈密码不得出现在 Location");
 }
+
+// ---- 登录表单的跨站提交拒绝（登录 CSRF 防线）----
+
+/// 浏览器在跨站发起的请求上带 `Sec-Fetch-Site: cross-site`——攻击页
+/// 自动提交的表单会让受害者登进攻击者的账号（登录 CSRF）。带该头的
+/// POST /login 一律拒绝：不下发登录 cookie、不去验证凭证、只回登录页
+/// 的错误横幅；同源（`same-origin`）与同站（`same-site`）提交照常登录。
+#[tokio::test]
+async fn login_form_cross_site_post_is_rejected() {
+    let dir = DataDir::new();
+    let (app, _lt, mock) = configured_app(dir.path());
+    let _made = create_user_token(&app, BOOTSTRAP, "zoe").await;
+    let form = "username=zoe&password=pw-right-7";
+
+    let mut headers = form_headers();
+    headers.push(("sec-fetch-site".to_string(), "cross-site".to_string()));
+    let resp = req(&app, "POST", "/login", &headers, form).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SEE_OTHER,
+        "跨站提交：303 落静态页"
+    );
+    let loc = location_of(&resp);
+    assert!(
+        loc.starts_with("/app/login?err="),
+        "跨站提交应回登录页错误横幅：{loc}"
+    );
+    assert_eq!(
+        err_of_location(&loc),
+        "登录请求来自其他站点，已拒绝——请在本站的登录页重新登录",
+        "拒绝文案编码在位"
+    );
+    assert!(
+        resp.headers().get(axum::http::header::SET_COOKIE).is_none(),
+        "跨站提交不得下发登录 cookie"
+    );
+    assert!(
+        mock.recorded().is_empty(),
+        "跨站提交不去验证凭证：{:?}",
+        mock.recorded()
+    );
+
+    for site in ["same-origin", "same-site"] {
+        let mut headers = form_headers();
+        headers.push(("sec-fetch-site".to_string(), site.to_string()));
+        let resp = req(&app, "POST", "/login", &headers, form).await;
+        assert_eq!(resp.status(), StatusCode::FOUND, "{site} 提交应照常登录");
+        assert_eq!(location_of(&resp), "/");
+        assert!(
+            resp.headers().get(axum::http::header::SET_COOKIE).is_some(),
+            "{site} 提交应下发登录 cookie"
+        );
+    }
+    assert_eq!(mock.recorded().len(), 2, "两次合法提交各验证一次凭证");
+}

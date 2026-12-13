@@ -309,6 +309,14 @@ impl MemoriesRef<'_> {
         self.inner.memories_without_vector(limit).await
     }
 
+    pub async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        self.inner.memory_ids_after(after_id, limit).await
+    }
+
     pub async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>> {
         self.inner.random_active_episodic(n).await
     }
@@ -481,6 +489,28 @@ impl TranscriptsRef<'_> {
         self.inner
             .transcript_upsert_vec(transcript_id, embedding)
             .await
+    }
+
+    /// 段向量写入的生产形态（活行条件写、不建占位行；语义见
+    /// [`StoreBackend::transcript_upsert_vec_live`]）。
+    pub async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .transcript_upsert_vec_live(transcript_id, embedding)
+            .await
+    }
+
+    /// 无向量行的会话段完整行（段向量回填的扫描入口；语义见
+    /// [`StoreBackend::transcripts_without_vector`]）。
+    pub async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        self.inner.transcripts_without_vector(after_id, limit).await
     }
 
     pub async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
@@ -954,8 +984,15 @@ impl EntitiesRef<'_> {
         self.inner.list_entity_aliases(scope, names).await
     }
 
-    pub async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        self.inner.unlink_entity_alias(alias, scope).await
+    pub async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .unlink_entity_alias(alias, scope, canonical_id)
+            .await
     }
 
     pub async fn list_alias_rows(
@@ -1018,6 +1055,10 @@ impl DreamStateRef<'_> {
 
     pub async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
         self.inner.delete_dream_state(key).await
+    }
+
+    pub async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.inner.take_dream_state(key).await
     }
 
     pub async fn list_dream_state_prefix(
