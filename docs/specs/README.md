@@ -13,6 +13,7 @@
 | `2026-12-12-occam-program.md` | 奥卡姆退役程序总账（功能冗余逐项判定、拆批 A–J、跨批裁定、业界对标闸口结论、各批状态） | 在飞 |
 | `2026-12-12-occam-a-retire-inert.md` | 批 A：decay / quality 退役（纯删除；dream 十一 pass 收到九个，stats 六键保留两键恒 null；as-of 经审阅改裁保留） | 已合入（55e99968） |
 | `2026-12-13-occam-j-occurred-at.md` | 批 J 一级：业务发生时间 `occurred_at`（列 + 派生规则 + DTO + `since` / `until` 换轴；评测日期源改列） | 已收口（已合入本地 main 68146600，未推送；读数见 docs/testing.md §2.6，收口记档见 spec §八） |
+| `2026-12-13-occam-b-feedback-retire.md` | 批 B：反馈线退役 + `session_capture` 摘除（检索反馈采集、曝光日志、dream 反馈隔离级一并退；MCP 工具 14 → 12、dream 九 pass 收到八个；三个事件种类留作历史只读） | SDD 执行中 |
 | `2026-12-13-session-end-hook-design.md` | 会话结束 hook 整文件上送的根治：现行脚本的实测、方案取舍、业界对标、八处裁定点与开工前须实测的行为门 | 方案 C 已落地并合入本地 main（0f9027db；没跑真模型，落地记档在审计账本 §十二） |
 
 ## 约定

@@ -68,10 +68,13 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 
 批 A 的结论：decay、quality 不是误删。两处修正（decay 硬档会把长期未用的记忆置为 conflict；quality 的业界对应物是按需体检而非 eval）与新发现的差距（TTL 自动推断）记在批 A spec §一、§七。as-of 在 spec 审阅时改裁保留。
 
+批 B 的结论：反馈线与 `session_capture` 不是误删。三处修正记在批 B spec §一：总账原判「只做了采集」不准，读码后是采集 + 曝光日志 + 缺省关闭的隔离级 + 统计回流，整条线一起退；README 的「反馈信号回流排序」与代码不符，随批删除；`[governance] auto_invalidate` 的唯一消费者是反馈级，随之删除。用户 2026-12-13 令「本任务做完后，持续把所有待办做完。如有疑问，参照业界主流产品方案进行」——此后各批的对标复核由执行方按本节做法完成并记档，不再逐批呈报。
+
 ## 六、各批状态
 
 | 批 | spec | plan | 状态 |
 |---|---|---|---|
 | A | `2026-12-12-occam-a-retire-inert.md` | `docs/superpowers/plans/2026-12-12-occam-a-retire-inert.md` | 已合入本地 main（55e99968，未推送）；收口记档见批 A spec §八 |
 | J | `2026-12-13-occam-j-occurred-at.md` | `docs/superpowers/plans/2026-12-13-occam-j-occurred-at.md` | 一级已合入本地 main（68146600，未推送）；读数见 docs/testing.md §2.6，收口记档见批 J spec §八。二级（有效期与失效边）未开工，触发条件见批 J spec §七 |
-| B–I | 待写 | 待写 | 未开工 |
+| B | `2026-12-13-occam-b-feedback-retire.md` | `docs/superpowers/plans/2026-12-13-occam-b-feedback-retire.md` | SDD 执行中 |
+| C–I | 待写 | 待写 | 未开工 |
