@@ -36,9 +36,6 @@ pub struct GovernanceCfg {
     /// 同 scope top-1 分数 ≥ x → 留人审；None = 预检关。BM25 分数未归一，
     /// 经验校准靠 stats 自动批质量三键回流。
     pub auto_approve_conflict_floor: Option<f64>,
-    /// 软失效全自动（M101 A5-1，缺省 false 零漂移）：true 时 feedback
-    /// 隔离直通 Archived（落款前缀不变，否决抑制照常）。
-    pub auto_invalidate: bool,
     /// audit contradictory 自动失效置信门槛（M101 A5-2，缺省 None =
     /// 现行为零漂移：contradictory 全自动 Archived 如旧）。Some(θ) 时
     /// LLM 裁决 confidence < θ 的 contradictory 降级 unverifiable 进人审

@@ -1,4 +1,4 @@
-//! lingtai-dream：L2 离线提炼九 pass。周期调度在 lingtai-server 的
+//! lingtai-dream：L2 离线提炼八 pass。周期调度在 lingtai-server 的
 //! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 为
 //! encode 内挂的 on-write 对账钩子，不占独立序位）。
 //!
@@ -9,7 +9,6 @@
 //! | upgrade | [`upgrade_pass`] | episodic → semantic 升格提炼 | `lt:e:` 指针 + `ug:` memo | main |
 //! | merge | [`merge_pass`] | 语义等价对自动归并（早入者归档、后入者保留） | `nm:`/`mj:` memo（含代际水位） | small |
 //! | profile | [`profile_pass`] | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 | main |
-//! | feedback | [`feedback::feedback_pass`] | 检索负反馈达阈 → conflict 隔离入人审队列 | `feedback_cursor` 游标 + status 过滤 | 无 LLM（纯规则） |
 //! | link | [`link_pass`] | memory↔memory 无向边生产（规则候选 + LLM 确认） | `lk:o:` 水位（无 embedder 整体 skip） | small（chat 缺席降规则边） |
 //! | entity | [`entity_pass`] | 三元组抽取 + 三级判同落实体图 | `ent:o:` 水位 + `ea:` memo | small |
 //! | promote | [`promote_pass`] | L1 personal→project 晋升 + L2 project→team 泛化 | `pv:`/`gv:` memo + 三路防重 | small |
@@ -18,12 +17,13 @@
 
 /// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；cross_check 为 encode 内挂不在序）
 pub const PASS_ORDER: &[&str] = &[
-    "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity", "promote",
+    "encode", "audit", "upgrade", "merge", "profile", "link", "entity", "promote",
 ];
 
 /// dream pass 的落库事件 kind（值 = events 表 wire 契约，落库与消费面一律
-/// 引常量勿手抄字面量；常量序 = 定义序非执行序）。`EVENT_DREAM_DECAY` 与
-/// `EVENT_DREAM_QUALITY` 的 pass 已退役，常量留给存量事件与只读目录。
+/// 引常量勿手抄字面量；常量序 = 定义序非执行序）。`EVENT_DREAM_DECAY`、
+/// `EVENT_DREAM_FEEDBACK` 与 `EVENT_DREAM_QUALITY` 的 pass 已退役，常量
+/// 留给存量事件与只读目录。
 pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
@@ -33,6 +33,7 @@ pub const EVENT_DREAM_DECAY: &str = "dream.decay";
 pub const EVENT_DREAM_PROFILE: &str = "dream.profile";
 pub const EVENT_DREAM_LINK: &str = "dream.link";
 pub const EVENT_DREAM_ENTITY: &str = "dream.entity";
+// pass 已退役：常量留给存量事件与只读目录
 pub const EVENT_DREAM_FEEDBACK: &str = "dream.feedback";
 pub const EVENT_DREAM_PROMOTE: &str = "dream.promote";
 // pass 已退役：常量留给存量事件与只读目录
@@ -75,7 +76,6 @@ pub mod common;
 pub mod cross_check;
 pub mod encode;
 pub mod entity;
-pub mod feedback;
 pub mod link;
 pub mod merge;
 pub mod profile;
@@ -103,8 +103,7 @@ mod pass_order_tests {
         assert_eq!(
             crate::PASS_ORDER,
             &[
-                "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity",
-                "promote",
+                "encode", "audit", "upgrade", "merge", "profile", "link", "entity", "promote",
             ]
         );
     }

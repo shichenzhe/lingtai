@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn memo_key_format_owner_namespaced() {
-        // M18 逐 owner 模式：lk:o:<owner>；与既有键族（enc:o:/pf:o:/feedback_cursor）不撞
+        // M18 逐 owner 模式：lk:o:<owner>；与既有键族（enc:o:/pf:o:/历史遗留的 feedback_cursor）不撞
         assert_eq!(link_memo_key("default"), "lk:o:default");
         assert_eq!(link_memo_key("alice"), "lk:o:alice");
         assert_ne!(link_memo_key("alice"), link_memo_key("bob"));

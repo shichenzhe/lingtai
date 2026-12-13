@@ -1273,14 +1273,11 @@ fn reference_config_effective_keys() -> Vec<String> {
         "dream.promote_confidence_floor",
         "dream.generalize_confidence_floor",
         "dream.promote_dedup_sim",
-        // [dream.link] / [dream.entity_graph] / [dream.feedback]
+        // [dream.link] / [dream.entity_graph]
         "dream.link.top_n",
         "dream.link.sim_floor",
         "dream.entity_graph.enabled",
         "dream.entity_graph.hops",
-        "dream.feedback.rejected_floor",
-        "dream.feedback.actors_floor",
-        "dream.feedback.window_days",
         // [gen]
         "gen.l0",
         "gen.l0_sessions",
@@ -2586,27 +2583,6 @@ async fn effective_auth_identities_db_backed_two_sources() {
     );
 }
 
-// ---- 反馈隔离级（[dream.feedback]）配置面 ----
-
-/// 段缺失/键缺失 = 缺省（floor 0 = 整级关零漂移；actors 2；window 7d）；
-/// 显式配置完整解析。
-#[test]
-fn dream_feedback_cfg_defaults_and_parses() {
-    assert_eq!(
-        parse_cfg("").dream.feedback,
-        DreamFeedbackCfg {
-            rejected_floor: 0,
-            actors_floor: 2,
-            window_days: 7,
-        }
-    );
-    let cfg =
-        parse_cfg("[dream.feedback]\nrejected_floor = 3\nactors_floor = 4\nwindow_days = 14\n");
-    assert_eq!(cfg.dream.feedback.rejected_floor, 3);
-    assert_eq!(cfg.dream.feedback.actors_floor, 4);
-    assert_eq!(cfg.dream.feedback.window_days, 14);
-}
-
 // ---- 批 15b C2：[search] backfill_secs 嵌入回填调度配置面 ----
 
 /// 缺省 300 开（停机/失败窗口的缺行由周期回填收敛）；0=显式关闭；
@@ -2652,7 +2628,6 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[dream]",
         "[dream.link]",
         "[dream.entity_graph]",
-        "[dream.feedback]",
         "[search]",
         "[search.type_weights]",
         "[governance]",
@@ -2705,6 +2680,19 @@ fn unknown_keys_are_rejected_in_every_section() {
             err.contains(&format!("unknown field `{key}`")),
             "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
         );
+    }
+}
+
+/// 已退役的反馈隔离级与软失效全自动两键：配置里残留即解析失败并指名
+/// 键（不设兼容期）。
+#[test]
+fn retired_feedback_keys_are_rejected() {
+    for (src, key) in [
+        ("[dream.feedback]\nrejected_floor = 3\n", "feedback"),
+        ("[governance]\nauto_invalidate = true\n", "auto_invalidate"),
+    ] {
+        let err = toml::from_str::<ServeConfig>(src).expect_err("退役键应被拒");
+        assert!(err.to_string().contains(key), "{src:?} 报错应含键名 {key}");
     }
 }
 

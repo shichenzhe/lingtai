@@ -69,7 +69,7 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     "user.token_issued",
     "user.login_failed",
     lingtai_store::backend::EVENT_USER_PURGED,
-    // dream 域（lingtai-dream 常量：在役九 pass，外加已退役两类的存量事件）
+    // dream 域（lingtai-dream 常量：在役八 pass，外加已退役三类的存量事件）
     lingtai_dream::EVENT_DREAM_ENCODE,
     lingtai_dream::EVENT_DREAM_AUDIT,
     lingtai_dream::EVENT_DREAM_UPGRADE,
@@ -79,6 +79,7 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     lingtai_dream::EVENT_DREAM_PROFILE,
     lingtai_dream::EVENT_DREAM_LINK,
     lingtai_dream::EVENT_DREAM_ENTITY,
+    // pass 已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_dream::EVENT_DREAM_FEEDBACK,
     lingtai_dream::EVENT_DREAM_PROMOTE,
     // pass 已退役：白名单项保留，旧事件仍可按种类筛选

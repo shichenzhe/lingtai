@@ -489,35 +489,6 @@ pub struct DreamCfg {
     /// 成本闸门须显式开启（对照：promote 缺省开靠 ACL 门零漂移——
     /// 本 pass 无等价资格门，缺省开即对全部水位后新 active 记忆收费）。
     pub entity_graph: EntityGraphCfg,
-    /// 反馈隔离级（`[dream.feedback]` 子段）：消费端检索负反馈达阈 →
-    /// conflict 隔离入人审队列。缺省 `rejected_floor=0` 整级关
-    /// （零漂移——负反馈止于观测的现状即缺省态）。
-    pub feedback: DreamFeedbackCfg,
-}
-
-/// `[dream.feedback]`（反馈隔离级）：`rejected_floor` 是主开关——
-/// 0 = 整级关闭；distinct actors 去重计数防单点围剿；新鲜窗防陈年
-/// 信号翻案。语义详见 `lingtai_dream::feedback`。
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DreamFeedbackCfg {
-    /// 窗口内 rejected 的 distinct actors 达阈计数（去重后）。
-    /// **0 = 整级关闭**（缺省）。
-    pub rejected_floor: u32,
-    /// distinct actors 下限（防单点围剿）。缺省 2。
-    pub actors_floor: u32,
-    /// 信号新鲜度窗（天）。缺省 7。
-    pub window_days: u64,
-}
-
-impl Default for DreamFeedbackCfg {
-    fn default() -> Self {
-        Self {
-            rejected_floor: 0,
-            actors_floor: 2,
-            window_days: 7,
-        }
-    }
 }
 
 /// `[dream.link]`（spec §12.17）：dream 第七位链接级的
@@ -1167,9 +1138,6 @@ impl Default for DreamCfg {
             // 实体图谱缺省关（enabled=false，
             // 成本闸门显式开启）+ hops=1
             entity_graph: EntityGraphCfg::default(),
-            // 反馈隔离级缺省关（rejected_floor=0 整级零漂移——负反馈
-            // 信号止于观测的现状即缺省态）
-            feedback: DreamFeedbackCfg::default(),
         }
     }
 }

@@ -165,13 +165,6 @@ enabled = false             # 实体图谱总开关（缺省关 = 成本闸门�
 hops = 1                    # 实体邻接遍历跳数上限（消费时钳 1..=2——深链
                             # 爆炸防线）
 
-[dream.feedback]
-rejected_floor = 0          # 反馈隔离级主开关（窗口内 rejected 的
-                            # distinct actors 达阈 → conflict 入人审；
-                            # 0 = 整级关闭）
-actors_floor = 2            # distinct actors 下限（防单点围剿）
-window_days = 7             # 信号新鲜度窗（天，窗外不计）
-
 [governance]
 require_approval = []       # 要求审批的 scope 模式列表（前缀匹配：team:*
                             # 命中 team:eng；空列表 = 现状直通；超管同受门）
@@ -185,10 +178,6 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-5 任一分数
 #                          # ≥ 此值 → 留人审；分数未归一，校准走 stats
 #                          # auto_review 质量三键回流）
-# dream 全自动失效（M101，缺省 false = 落 conflict 进人审）：true 时 feedback
-# 隔离直通 Archived（落款前缀不变，否决抑制照常；校准走 /api/stats
-# invalidation 段 by_* + vetoed）
-# auto_invalidate = false
 # audit pass contradictory 置信门槛（M101，缺省不写 = 面值采信）：
 # contradictory 但 confidence 缺失或 < θ → 降级 unverifiable 进人审
 # audit_auto_confidence = 0.6
@@ -314,6 +303,6 @@ enabled = true              # events 分级保留（白名单制）：仅清 ret
 interval_secs = 86400       # 清理循环间隔（秒；钳 ≥600——治理日批非紧急面）
 
 [events_retention.retire_days]
-"memory.exposed" = 30       # 高频遥测类：检索曝光明细（分母聚合后价值衰减）
-                            # → 30 天窗口；0 = 该 kind 不清。扩白名单加行即得
+"memory.exposed" = 30       # 检索曝光已退役，无新写入；缺省项只为排空存量
+                            #（30 天窗口；0 = 该 kind 不清）。扩白名单加行即得
                             # （如 "memory.due" = 90——到期触发历史，审计价值低）

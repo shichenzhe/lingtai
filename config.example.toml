@@ -285,15 +285,6 @@ hops = 1                    # 实体邻接遍历跳数上限（以命中实体�
                             # ≤ hops 的关系子图）；消费时钳 1..=2（深链爆炸
                             # 防线：0 → 1、>2 → 2）
 
-[dream.feedback]
-rejected_floor = 0          # 反馈隔离级主开关：窗口内 rejected 的 distinct
-                            # actors 达阈计数 → Active 行置 conflict 入人审
-                            # 队列（检索即隐、resolve dismiss 即恢复；去重
-                            # 计数防单点围剿）；0 = 整级关闭（缺省——负反馈
-                            # 止于观测的现状）
-actors_floor = 2            # distinct actors 下限（防单点围剿：单 actor 不隔离）
-window_days = 7             # 信号新鲜度窗（天，窗外不计——防陈年信号翻案）
-
 [governance]
 require_approval = []       # 要求审批的 scope 模式列表（前缀匹配语义与检索
                             # scope 尾星一致：team:* 命中 team:eng，无尾星
@@ -319,10 +310,6 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
 #                          # top-5 任一分数 ≥ 此值 → 留人审（分数未归一，校准走
 #                          # /api/stats auto_review 质量三键回流）
-# dream 全自动失效（M101，缺省 false = feedback 隔离落 conflict 进人审——
-# 现状零漂移）：true 时直通 Archived（落款前缀不变，否决抑制照常生效），
-# 校准走 /api/stats invalidation 段（by_* + vetoed）
-# auto_invalidate = false
 # audit pass contradictory 置信门槛（M101，缺省不写 = 裁决按面值采信）：
 # LLM 裁决 contradictory 但 confidence 缺失或 < θ → 降级 unverifiable
 # 进人审（安全阀优先于自动归档；需 [llm.*] 在场）
@@ -504,6 +491,6 @@ enabled = true              # events 分级保留（白名单制）：仅清 ret
 interval_secs = 86400       # 清理循环间隔（秒；钳 ≥600——治理日批非紧急面）
 
 [events_retention.retire_days]
-"memory.exposed" = 30       # 高频遥测类：检索曝光明细（分母聚合后价值衰减）
-                            # → 30 天窗口；0 = 该 kind 不清。扩白名单加行即得
+"memory.exposed" = 30       # 检索曝光已退役，无新写入；缺省项只为排空存量
+                            #（30 天窗口；0 = 该 kind 不清）。扩白名单加行即得
                             # （如 "memory.due" = 90——到期触发历史，审计价值低）
