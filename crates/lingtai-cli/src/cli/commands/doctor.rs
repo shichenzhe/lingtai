@@ -46,6 +46,12 @@ pub fn execute(server_url: &str, auth_token: Option<&str>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let (table, failed) = run(server_url, auth_token, &rt);
     println!("{table}");
+    // 已装 hook 脚本与内嵌版本不一致的提示（不是检查项，不参与 FAIL 判定）
+    if let Some(home) = dirs::home_dir() {
+        for line in crate::cli::commands::install::claude_hook_drift_lines(&home) {
+            println!("{line}");
+        }
+    }
     if failed {
         anyhow::bail!("连通性检测存在失败项（server_url={server_url}）");
     }

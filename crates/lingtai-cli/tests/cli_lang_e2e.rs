@@ -174,3 +174,42 @@ fn config_set_auth_token_echo_is_masked() {
         );
     }
 }
+
+/// 已装的 hook 脚本与内嵌版本不一致时，doctor 在表格后追加一行提示（两语；
+/// 不参与 FAIL 判定——连通性失败照旧退出码 1）。
+#[test]
+fn doctor_reports_installed_hook_scripts_that_differ() {
+    let home = tempfile::tempdir().unwrap();
+    let hooks = home.path().join(".lingtai/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        hooks.join("session-end.sh"),
+        "#!/usr/bin/env bash\necho old\n",
+    )
+    .unwrap();
+    let run = |lang: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["--lang", lang, "doctor"])
+            .env("HOME", home.path())
+            .env("LINGTAI_URL", dead_port_url())
+            .env_remove("LT_LANG")
+            .output()
+            .expect("spawn lingtai doctor");
+        assert!(!out.status.success(), "死端口照旧 FAIL 退出");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let zh = run("zh");
+    assert!(
+        zh.contains("session-end.sh")
+            && zh.contains("与当前版本不一致")
+            && zh.contains("lingtai install claude-code"),
+        "{zh}"
+    );
+    let en = run("en");
+    assert!(
+        en.contains("session-end.sh")
+            && en.contains("differs from this version")
+            && en.contains("lingtai install claude-code"),
+        "{en}"
+    );
+}

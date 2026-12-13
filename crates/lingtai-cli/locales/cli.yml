@@ -271,3 +271,6 @@ flush.status:
 flush.busy:
   zh: '另一个投递进程正在跑，本次不重复投递。'
   en: 'another drainer is running; this run does nothing.'
+doctor.hook_drift:
+  zh: '提示：已装的 hook 脚本 %{path} 与当前版本不一致——重跑 lingtai install claude-code 更新。'
+  en: 'note: the installed hook script %{path} differs from this version — run lingtai install claude-code again to update.'
