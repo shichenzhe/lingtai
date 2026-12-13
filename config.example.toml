@@ -117,30 +117,11 @@ bm25_backend = "pg_search"  # BM25 通道："pg_search"（缺省：BM25 内置 P
                             # 'pg_search'）| "tantivy"（逃生舱：无法安装
                             # pg_search 的环境沿用本地 tantivy，不探测扩展
                             # 不建索引）；未知值启动报错
-graph_backend = "relational"  # 图谱查询面图引擎（回落键——权威键是
-                            # [storage.graph] graph_backend，未设回落本键）：
-                            # "relational"（缺省：递归 CTE 封装）| "age"
-                            #（Apache AGE openCypher 镜像，仅 postgres 存储
-                            # ——扩展缺席启动报错不静默回落）| "neo4j"（跨
-                            # 服务镜像，参数在 [storage.graph.neo4j]）；未知
-                            # 值启动报错
 guard_probe_secs = 30       # 守卫连接 split-brain 探活周期秒：周期经守卫
                             # 连接自检 advisory lock 持有，失联/失锁 →
                             # error + exit(1) fail-closed（宁可停服不可双写；
                             # 成功静默零日志）；api 角色不持守卫连接、本键
                             # 不生效；0 = 关闭逃生舱（风险由部署侧自查承担）
-
-# 图谱面权威段（能力段——缺省不写 = 回落 [storage.postgres]
-# graph_backend；与存储后端正交：sqlite 库 + neo4j 图合法组合，sqlite +
-# age 启动拒绝〔AGE 依赖同库 PG〕）。取值语义同上回落键。
-# [storage.graph]
-# graph_backend = "neo4j"
-# [storage.graph.neo4j]     # graph_backend = "neo4j" 时三键必填——缺任一
-#                           # 启动指名报错；连不上明确报错不静默回落
-# uri = "neo4j://127.0.0.1:7687"   # bolt 端口缺省 7687（uri userinfo 凭据
-#                                 # 不解析——认证走 user/password 两键）
-# user = "neo4j"
-# password = "change-me"
 
 [backup]
 strategy = "snapshot"       # 备份策略（当前仅 "snapshot"：sqlite 拷贝 .db /
@@ -170,7 +151,7 @@ keep = 24                   # 快照保留数（滚动清理只留最新 N）
 #                          # 关思考模式提速）；缺省不发送该键，未配键的
 #                          # 既有部署请求形状不变
 
-# [llm.chat_small]         # 判别/抽取小模型：audit/entity/link/merge/promote
+# [llm.chat_small]         # 判别/抽取小模型：audit/entity/merge/promote
 # base_url = "http://127.0.0.1:11434/v1"  # 等判别类 pass 走此端点；encode
 # model = "qwen2.5:7b"     # 总结/upgrade/profile 仍走主 [llm.chat]；缺省
 # api_key = "sk-..."      # 不写 = 全部走主模型（现状零漂移）
@@ -240,7 +221,7 @@ audit_on_write = true      # on-write 横向对账：encode 每条新记忆入�
                             # 钩子整体短路。开启成本 caveat：每条新记忆
                             # +1 次检索、门过后 +1 次 LLM 调用
 promote = true              # 晋升级总开关（L1 personal→project 晋升 + L2
-                            # project→team 泛化，link 之后同轮）；false =
+                            # project→team 泛化，entity 之后同轮）；false =
                             # 整体短路；缺省开的零动作由 ACL 资格门保证
                             #（无 project ACL 行的部署晋升级全程零动作）
 promote_scan = 500          # 晋升级每轮候选上限（无水位、取最近 active 记忆
@@ -266,17 +247,9 @@ promote_dedup_sim = 0.6    # 目标库前置查重相似度下限（L1/L2 共用
 #                          # 跑数（LINGTAI_EVAL_EXTRA_TOML），生产部署不建议
 #                          # 配置
 
-[dream.link]
-top_n = 8                  # 链接级每条水位后新记忆取的 knn 候选邻居数（自身
-                            # 命中占一槽后取前 N；0 = 关闭链接级）；无
-                            # [llm.chat] 候选降级规则边、无 [llm.embedding]
-                            # 链接级整体 skip（单次 warn 零写入）
-sim_floor = 0.35            # 候选余弦下限：低于此分的近邻不成候选（纯规则
-                            # 分阈，无 LLM 参与候选生成）
-
 [dream.entity_graph]
 enabled = false             # 实体图谱总开关（三元组抽取 + 规范化合并落
-                            # entities/entity_relations 两表，link 之后同轮）。
+                            # entities/entity_relations 两表，profile 之后同轮）。
                             # 缺省关 = 成本闸门（逐记忆一次 LLM 调用）须显式
                             # 开启；关闭态不消费水位（重新启用从上次水位
                             # 续扫不丢存量）；无 [llm.chat] 时 pass 内部自

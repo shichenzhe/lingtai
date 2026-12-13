@@ -92,26 +92,10 @@ max_pool = 8               # 连接池上限（钳 ≥2；单写者守卫连接�
                            # 业务可用 = max_pool − 1）
 bm25_backend = "pg_search"  # BM25 通道："pg_search"（缺省）| "tantivy"
                             #（逃生舱）；未知值启动报错
-graph_backend = "relational"  # 图谱查询面图引擎（回落键——权威键是
-                            # [storage.graph] graph_backend）："relational"
-                            #（缺省）| "age"（Apache AGE openCypher 镜像，
-                            # 扩展缺席启动报错）| "neo4j"（参数在
-                            # [storage.graph.neo4j]）；未知值启动报错
 guard_probe_secs = 30      # 守卫连接 split-brain 探活周期秒（周期自检
                             # advisory lock 持有，失联/失锁 fail-closed
                             # exit(1)；api 角色不持守卫不受本键影响；
                             # 0 = 关闭逃生舱）
-
-# 图谱面权威段（缺省不写 = 回落 [storage.postgres] graph_backend；与
-# 存储后端正交：sqlite 库 + neo4j 图合法、sqlite + age 启动拒绝）：
-# [storage.graph]
-# graph_backend = "neo4j"
-# [storage.graph.neo4j]    # graph_backend = "neo4j" 时三键必填——缺任一
-#                          # 启动指名报错；连不上明确报错不静默回落
-# uri = "neo4j://127.0.0.1:7687"   # bolt 端口缺省 7687（uri userinfo 凭据
-#                                 # 不解析——认证走 user/password 两键）
-# user = "neo4j"
-# password = "change-me"
 
 [backup]
 strategy = "snapshot"      # PG 侧快照 = pg_dump -Fc 产物
@@ -153,11 +137,6 @@ promote_dedup_sim = 0.6    # 目标库前置查重下限（L1/L2 共用；钳 [0
 # encode_prompt = ""       # encode 级 system prompt 覆盖（缺省不写 = 生产
 #                          # 常量逐字不变；域适配值仅用于消融跑数，生产
 #                          # 不建议配置——见 config.example.toml）
-
-[dream.link]
-top_n = 8                  # knn 候选邻居数（0 = 关闭链接级；无 [llm.chat]
-                            # 候选降级规则边、无 [llm.embedding] 整体 skip）
-sim_floor = 0.35            # 候选余弦下限（纯规则分阈，无 LLM 参与候选生成）
 
 [dream.entity_graph]
 enabled = false             # 实体图谱总开关（缺省关 = 成本闸门须显式开启；

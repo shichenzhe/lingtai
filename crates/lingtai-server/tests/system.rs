@@ -121,7 +121,6 @@ async fn config_gate_envelope_and_redaction() {
         "llm_vision_api_key",
         "ldap_service_password",
         "postgres_dsn",
-        "neo4j_password",
         "oauth_signing_key",
         "auth_token",
     ] {

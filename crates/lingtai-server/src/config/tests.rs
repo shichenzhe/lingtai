@@ -359,226 +359,6 @@ fn config_reranker_format_default_tei_cohere_overridable_unknown_rejected() {
     );
 }
 
-// ---- M23（spec §12.19）：[storage.postgres] graph_backend 配置面 ----
-
-/// 缺省 relational（零漂移——未配置时行为 = M23 前现状逐字节）；
-/// 显式两合法值可配。
-#[test]
-fn config_graph_backend_defaults_to_relational() {
-    let cfg = parse_cfg("[storage]\nbackend = \"postgres\"\n");
-    assert_eq!(cfg.storage.postgres.graph_backend, "relational");
-    let cfg = parse_cfg(
-        "[storage]\nbackend = \"postgres\"\n[storage.postgres]\ngraph_backend = \"age\"\n",
-    );
-    assert_eq!(cfg.storage.postgres.graph_backend, "age");
-    let cfg = parse_cfg(
-        "[storage]\nbackend = \"postgres\"\n[storage.postgres]\ngraph_backend = \"relational\"\n",
-    );
-    assert_eq!(cfg.storage.postgres.graph_backend, "relational");
-}
-
-/// M24：`[storage.graph]` 段解析（graph_backend 权威键 +
-/// `[storage.graph.neo4j]` 连接参数）；缺省无段 → graph_backend
-/// None（回落 postgres 键，零漂移）+ neo4j 全空。
-#[test]
-fn config_storage_graph_section_parses() {
-    let cfg = parse_cfg(
-        "[storage]\nbackend = \"sqlite\"\n\
-             [storage.graph]\ngraph_backend = \"neo4j\"\n\
-             [storage.graph.neo4j]\nuri = \"neo4j://127.0.0.1:17687\"\n\
-             user = \"neo4j\"\npassword = \"p\"\n",
-    );
-    assert_eq!(cfg.storage.graph.graph_backend.as_deref(), Some("neo4j"));
-    assert_eq!(
-        cfg.storage.graph.neo4j.uri.as_deref(),
-        Some("neo4j://127.0.0.1:17687")
-    );
-    assert_eq!(cfg.storage.graph.neo4j.user.as_deref(), Some("neo4j"));
-    assert_eq!(cfg.storage.graph.neo4j.password.as_deref(), Some("p"));
-    // 缺省：无段 → None / 全空（回落 [storage.postgres] graph_backend）
-    let cfg = parse_cfg("[storage]\nbackend = \"postgres\"\n");
-    assert_eq!(cfg.storage.graph.graph_backend, None);
-    assert_eq!(cfg.storage.graph.neo4j, Neo4jCfg::default());
-}
-
-/// 未知取值启动明确报错（open 链同源收口——不静默回退缺省，R-M23-5
-/// 口径；M24 起 "neo4j" 为合法值，未知例改用 "falkordb"）；错误文案
-/// 指明键/原值/合法域（含 M24 扩域值）。不可达 DSN：parse 先于连接。
-#[tokio::test]
-async fn factory_postgres_unknown_graph_backend_errors_clearly() {
-    let mut cfg = ServeConfig::default();
-    cfg.storage.backend = "postgres".into();
-    cfg.storage.postgres.dsn = Some("postgresql://u:p@127.0.0.1:1/lingtai".into());
-    cfg.storage.postgres.graph_backend = "falkordb".into();
-    let err = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("未知 graph_backend 必须报错，不得回退缺省"),
-        Err(e) => e,
-    };
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("graph_backend") && msg.contains("falkordb"),
-        "错误应指明键与原值：{msg}"
-    );
-    assert!(
-        msg.contains("relational") && msg.contains("age") && msg.contains("neo4j"),
-        "错误应列出全部合法值（M24 扩域）：{msg}"
-    );
-}
-
-/// AGE 主路径 open 链冒烟（M23）：AGE DSN 真容器（15436 三库矩阵）（`LINGTAI_TEST_AGE_DSN`
-/// skip-if-missing 门）——graph_backend="age" 时 open 成功 = 扩展预检
-/// + 专用池 + 图就位 + 钩子注入 + 启动 rebuild 全链过；门面邻域查询
-/// 可用（空库空集）。**注意**：该容器测试库由 lingtai-graph 的
-/// graph_hits 测试串行锁管理——本用例只读（无写入无 truncate），
-/// 并发只读安全；AGE 容器业务表清理由其夹具自理。
-#[tokio::test]
-async fn factory_postgres_age_backend_opens_end_to_end() {
-    let Ok(dsn) = std::env::var("LINGTAI_TEST_AGE_DSN") else {
-        eprintln!("skip-warn: LINGTAI_TEST_AGE_DSN 未设置，AGE open 链冒烟跳过");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = ServeConfig::default();
-    cfg.storage.backend = "postgres".into();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.postgres.dsn = Some(dsn);
-    // 15436 AGE 库无 pg_search——tantivy 逃生舱（graph 面与 BM25 通道正交）
-    cfg.storage.postgres.bm25_backend = "tantivy".into();
-    cfg.storage.postgres.graph_backend = "age".into();
-    // M25 真用例探活注记（模板，两处同款）：真 PG 用例若尾部
-    // DROP FORCE / 掐断守卫连接——不置 guard_probe_secs = 0 则
-    // 下一拍探活生产闭包 exit(1) 杀掉整个测试进程（闭包不可注入），
-    // 症状是测试进程消失而非断言失败；置 0 = 逃生舱用法，探活
-    // 判定逻辑由 lingtai-memory pg_facade 用例的注入回调回归。本用例尾部虽
-    // 无 DROP，保守同款（探活任务钉守卫连接至进程存续）。
-    cfg.storage.postgres.guard_probe_secs = 0;
-    let (lt, _kind) = open_lingtai(&cfg).await.expect("AGE open 链全通");
-    let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
-    assert!(sub.nodes.is_empty(), "空种子空集（门面委托 AGE 后端）");
-}
-
-// ---- M24（spec §12.20）：[storage.graph] 配置面 + neo4j open 分派 ----
-
-/// `LINGTAI_TEST_NEO4J_URI`（neo4j://user:pass@host:port）→ 工厂
-/// 配置形态（uri/user/password 三键拆出）。
-fn neo4j_env_cfg() -> Option<Neo4jCfg> {
-    let uri = std::env::var("LINGTAI_TEST_NEO4J_URI").ok()?;
-    let (scheme, rest) = uri.split_once("://")?;
-    let (userinfo, host) = rest.split_once('@')?;
-    let (user, pass) = userinfo.split_once(':')?;
-    Some(Neo4jCfg {
-        uri: Some(format!("{scheme}://{host}")),
-        user: Some(user.to_string()),
-        password: Some(pass.to_string()),
-    })
-}
-
-/// sqlite + age → 明确报错（AGE 图与业务表同库同事务前提，R-M23-2；
-/// 文案指路 neo4j/relational——配置语义明确铁则）。
-#[tokio::test]
-async fn factory_sqlite_age_rejected_clearly() {
-    let mut cfg = ServeConfig::default();
-    let dir = tempfile::tempdir().unwrap();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("age".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("sqlite + age 必须报错，不得静默组合"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("age") && msg.contains("仅 postgres 存储可用"),
-        "文案指明 age 的存储前提：{msg}"
-    );
-    assert!(
-        msg.contains("neo4j") && msg.contains("relational"),
-        "文案指路合法替代：{msg}"
-    );
-}
-
-/// neo4j 参数缺失：uri/user/password 缺任一 → 启动指名报错（R-M24-2
-/// 三键必填——不静默回落 relational）。
-#[tokio::test]
-async fn factory_neo4j_missing_params_error_names_key() {
-    let dir = tempfile::tempdir().unwrap();
-    // 全缺 → 点名 uri
-    let mut cfg = ServeConfig::default();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("neo4j".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("缺参必须报错，不得静默回落"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("graph_backend") && msg.contains("uri 未配置"),
-        "全缺点名 uri：{msg}"
-    );
-    // 有 uri 缺 user → 点名 user
-    cfg.storage.graph.neo4j.uri = Some("neo4j://127.0.0.1:1".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("缺参必须报错，不得静默回落"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(msg.contains("user 未配置"), "缺 user 点名 user：{msg}");
-    // 有 uri/user 缺 password → 点名 password
-    cfg.storage.graph.neo4j.user = Some("neo4j".into());
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("缺参必须报错，不得静默回落"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("password 未配置"),
-        "缺 password 点名 password：{msg}"
-    );
-}
-
-/// neo4j 连不上（死端口）→ 启动明确报错（R-M24-2：不静默回落
-/// relational）；密码不随错误链泄漏（userinfo 脱敏）。
-#[tokio::test]
-async fn factory_neo4j_unreachable_errors_clearly() {
-    let mut cfg = ServeConfig::default();
-    let dir = tempfile::tempdir().unwrap();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("neo4j".into());
-    cfg.storage.graph.neo4j = Neo4jCfg {
-        uri: Some("neo4j://neo4j:S3cret-pass@127.0.0.1:1".into()),
-        user: Some("neo4j".into()),
-        password: Some("x".into()),
-    };
-    let msg = match open_lingtai(&cfg).await {
-        Ok(_) => panic!("死端口必须报错，不得静默回落 relational"),
-        Err(e) => format!("{e:#}"),
-    };
-    assert!(
-        msg.contains("graph_backend") && msg.contains("neo4j"),
-        "文案点名配置键与后端：{msg}"
-    );
-    assert!(!msg.contains("S3cret-pass"), "密码不随错误链泄漏：{msg}");
-    assert!(msg.contains("***@127.0.0.1:1"), "脱敏 uri 保留定位：{msg}");
-}
-
-/// **解耦首例端到端**（R-M24-2：sqlite 库 + Neo4j 图合法组合）：
-/// `LINGTAI_TEST_NEO4J_URI` skip-if-missing——open 全链（参数校验 →
-/// attach 探测 → sqlite store → 启动 rebuild → 门面挂载）成功，
-/// 门面邻域查询委托 Neo4j 后端（空库空集）。
-#[tokio::test]
-async fn factory_sqlite_neo4j_opens_end_to_end() {
-    let Some(n4cfg) = neo4j_env_cfg() else {
-        eprintln!("skip-warn: LINGTAI_TEST_NEO4J_URI 未设置，sqlite+neo4j open 链冒烟跳过");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = ServeConfig::default();
-    cfg.storage.data_dir = dir.path().display().to_string();
-    cfg.storage.graph.graph_backend = Some("neo4j".into());
-    cfg.storage.graph.neo4j = n4cfg;
-    let (lt, kind) = open_lingtai(&cfg)
-        .await
-        .expect("sqlite + neo4j open 链全通");
-    assert_eq!(kind, StorageKind::Sqlite, "存储面 sqlite 不因图后端改变");
-    let sub = lt.graph_neighborhood(&[], 1, None).await.unwrap();
-    assert!(sub.nodes.is_empty(), "空种子空集（门面委托 Neo4j 后端）");
-}
-
 // ---- M8-T1：[server] auth_token 配置面 + 生效值校验 ----
 
 /// auth_token 可选：缺省/段缺失 = None（鉴权关闭，现状兼容）；显式给值生效。
@@ -1227,13 +1007,12 @@ fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
-/// 参考配置件全键清单：结构体族中**有具体缺省值**的键（67 具名——
+/// 参考配置件全键清单：结构体族中**有具体缺省值**的键（
 /// `ingest.agents`/`governance.require_approval`/`server.trusted_proxies`
 /// 缺省空数组，不产
 /// dotted path，值层由缺省全等断言覆盖）。缺省 = 不写的能力段
-/// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]`/
-/// `[storage.graph]` 族与可选键如 `server.auth_token`/
-/// `dream.encode_prompt`）以注释示例文档化，不在生效集。结构体族新增
+/// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]` 与可选键如
+/// `server.auth_token`/`dream.encode_prompt`）以注释示例文档化，不在生效集。结构体族新增
 /// 键须同步本清单与两件参考配置——本测试族即守卫（键拼错会被 serde
 /// 静默吞掉〔结构体族不 deny 未知键〕，生效集比对才是「可解析」的
 /// 真守卫；缺省值漂移由缺省全等断言拦截）。
@@ -1251,7 +1030,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         "storage.data_dir",
         "storage.postgres.max_pool",
         "storage.postgres.bm25_backend",
-        "storage.postgres.graph_backend",
         "storage.postgres.guard_probe_secs",
         // [backup]
         "backup.strategy",
@@ -1272,9 +1050,7 @@ fn reference_config_effective_keys() -> Vec<String> {
         "dream.promote_confidence_floor",
         "dream.generalize_confidence_floor",
         "dream.promote_dedup_sim",
-        // [dream.link] / [dream.entity_graph]
-        "dream.link.top_n",
-        "dream.link.sim_floor",
+        // [dream.entity_graph]
         "dream.entity_graph.enabled",
         "dream.entity_graph.hops",
         // [gen]
@@ -1346,8 +1122,6 @@ fn assert_capability_sections_documented(raw: &str) {
         "[llm.reranker]",
         "[llm.vision]",
         "[search.type_weights]",
-        "[storage.graph]",
-        "[storage.graph.neo4j]",
         "[ingest.roots]",
     ] {
         let documented = format!("# {section}");
@@ -1359,7 +1133,7 @@ fn assert_capability_sections_documented(raw: &str) {
 }
 
 /// 参考配置件锁（本地件）：「全部文档化键可解析 + 缺省值与代码缺省
-/// 一致」——生效键集 = 全键清单（80 具名键），整件解析值与
+/// 一致」——生效键集 = 全键清单，整件解析值与
 /// [`ServeConfig::default`] **全等**（复制本件为 config.toml 即得缺省
 /// 行为）。
 #[test]
@@ -1413,7 +1187,7 @@ model = "vlm"
 }
 
 /// 参考配置件锁（PG 模板件）：生效键集 = 全键清单 + `storage.postgres.dsn`
-/// 占位（81 具名键——与本地件同清单，部署差异仅 `storage.backend` 值
+/// 占位（与本地件同清单，部署差异仅 `storage.backend` 值
 ///（"postgres"）与 dsn 两处），其余键生效值与代码缺省全等。
 #[test]
 fn server_example_template_parses() {
@@ -2613,8 +2387,6 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[auth.oauth]",
         "[storage]",
         "[storage.postgres]",
-        "[storage.graph]",
-        "[storage.graph.neo4j]",
         "[backup]",
         "[llm]",
         "[llm.chat]",
@@ -2624,7 +2396,6 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[llm.vision]",
         "[gen]",
         "[dream]",
-        "[dream.link]",
         "[dream.entity_graph]",
         "[search]",
         "[search.type_weights]",
@@ -2689,6 +2460,30 @@ fn retired_feedback_keys_are_rejected() {
         ("[search]\nexposure_log = false\n", "exposure_log"),
         ("[dream.feedback]\nrejected_floor = 3\n", "feedback"),
         ("[governance]\nauto_invalidate = true\n", "auto_invalidate"),
+    ] {
+        let err = toml::from_str::<ServeConfig>(src).expect_err("退役键应被拒");
+        assert!(
+            err.to_string().contains(&format!("unknown field `{key}`")),
+            "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
+        );
+    }
+}
+
+/// 已退役的记忆图谱配置（图后端回落键、图谱权威段、Neo4j 连接参数、
+/// 链接级参数段）：配置里残留即解析失败并指名键（不设兼容期）。
+#[test]
+fn retired_memory_graph_keys_are_rejected() {
+    for (src, key) in [
+        (
+            "[storage.postgres]\ngraph_backend = \"relational\"\n",
+            "graph_backend",
+        ),
+        ("[storage.graph]\ngraph_backend = \"neo4j\"\n", "graph"),
+        (
+            "[storage.graph.neo4j]\nuri = \"neo4j://127.0.0.1:7687\"\n",
+            "graph",
+        ),
+        ("[dream.link]\ntop_n = 4\n", "link"),
     ] {
         let err = toml::from_str::<ServeConfig>(src).expect_err("退役键应被拒");
         assert!(

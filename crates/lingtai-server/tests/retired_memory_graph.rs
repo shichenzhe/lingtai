@@ -1,6 +1,6 @@
-//! 记忆边图谱退役锁：REST `GET /api/graph` 摘线后带凭证断言 404（防复活）；
-//! 实体图谱的 `GET /api/graph/entities` 路径不改名，行为由 tests/entities_graph.rs
-//! 承载。`neo4j_password` 密钥位的锁随后并入本文件。
+//! 记忆边图谱退役锁：`GET /api/graph` 与 `/app/graph` 带凭证断言 404、
+//! `/api/system/config` 无 `neo4j_password` 键（防复活）；实体图谱的
+//! `GET /api/graph/entities` 不改名，行为由 tests/entities_graph.rs 承载。
 
 mod common;
 
@@ -59,4 +59,24 @@ async fn app_graph_page_is_404() {
     let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
     let resp = req(&app, "GET", "/app/graph").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "/app/graph 应已摘线");
+}
+
+/// `/api/system/config` 的密钥位随 Neo4j 连接参数退役：`auth.secrets`
+/// 不再有 `neo4j_password` 键（删键而非恒 false——读图能区分「未配」与
+/// 「已退役」）。
+#[tokio::test]
+async fn system_config_drops_neo4j_password_flag() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let resp = req(&app, "GET", "/api/system/config").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        v["auth"]["secrets"].get("neo4j_password").is_none(),
+        "secrets 不应有 neo4j_password：{}",
+        v["auth"]["secrets"]
+    );
 }

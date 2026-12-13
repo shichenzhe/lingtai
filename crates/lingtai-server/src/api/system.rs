@@ -47,7 +47,7 @@ pub struct SystemConfigView {
     pub llm_running: serde_json::Value,
 }
 
-/// 九类 secrets 的「已配置」布尔投影（值永不出视图）。
+/// 八类 secrets 的「已配置」布尔投影（值永不出视图）。
 #[derive(Debug, Clone)]
 pub struct SecretsConfigured {
     pub llm_chat_api_key: bool,
@@ -56,7 +56,6 @@ pub struct SecretsConfigured {
     pub llm_vision_api_key: bool,
     pub ldap_service_password: bool,
     pub postgres_dsn: bool,
-    pub neo4j_password: bool,
     pub oauth_signing_key: bool,
     pub auth_token: bool,
 }
@@ -125,7 +124,6 @@ impl SystemConfigView {
                     .and_then(|l| l.service_password.as_ref())
                     .is_some(),
                 postgres_dsn: cfg.storage.postgres.dsn.is_some(),
-                neo4j_password: cfg.storage.graph.neo4j.password.is_some(),
                 oauth_signing_key: cfg
                     .auth
                     .as_ref()
@@ -220,7 +218,6 @@ pub(super) async fn system_config_get(
                     "llm_vision_api_key": key[3],
                     "ldap_service_password": s.ldap_service_password,
                     "postgres_dsn": s.postgres_dsn,
-                    "neo4j_password": s.neo4j_password,
                     "oauth_signing_key": s.oauth_signing_key,
                     "auth_token": s.auth_token,
                 },

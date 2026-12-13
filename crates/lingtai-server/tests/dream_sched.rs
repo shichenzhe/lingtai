@@ -98,19 +98,6 @@ fn dream_config_defaults_and_parse() {
     let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
     assert!(!cfg.dream.profile);
 
-    // 链接级参数（M21，第七位）：整段缺省 = 照跑缺省参数 8/0.35；
-    // [dream.link] 两键可独立覆盖
-    let cfg: ServeConfig = toml::from_str("[dream]\nprofile = false\n").unwrap();
-    assert_eq!((cfg.dream.link.top_n, cfg.dream.link.sim_floor), (8, 0.35));
-    let cfg: ServeConfig = toml::from_str("[dream.link]\ntop_n = 5\nsim_floor = 0.6\n").unwrap();
-    assert_eq!((cfg.dream.link.top_n, cfg.dream.link.sim_floor), (5, 0.6));
-    let cfg: ServeConfig = toml::from_str("[dream.link]\ntop_n = 0\n").unwrap();
-    assert_eq!(
-        cfg.dream.link.top_n, 0,
-        "0 = 关闭链接级（缺省 sim_floor 不变）"
-    );
-    assert_eq!(cfg.dream.link.sim_floor, 0.35);
-
     // M35 终审 F-1：schedule_secs = 0 = 关闭调度——配置层原样解析
     //（不在此钳制，由调度器识别）
     let cfg: ServeConfig = toml::from_str("[dream]\nschedule_secs = 0\n").unwrap();

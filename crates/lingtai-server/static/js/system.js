@@ -48,7 +48,7 @@ const group = (title, rows, note) => `
   <table class="lt-table"><tbody>${rows}</tbody></table>
   ${note ? `<div class="text-body-3" style="margin-top:6px">${note}</div>` : ""}</div>`;
 
-// 能力开关键序（capability 组 + metrics 位）与密钥九位键序（值永不下发，
+// 能力开关键序（capability 组 + metrics 位）与密钥八位键序（值永不下发，
 // 仅「已配置」位）——名称走字典静态键
 const CAP_KEYS = [
   ["llm_chat", () => t("system.cap.llm_chat")],
@@ -65,7 +65,6 @@ const SECRET_KEYS = [
   ["llm_vision_api_key", () => t("system.sec.llm_vision_api_key")],
   ["ldap_service_password", () => t("system.sec.ldap_service_password")],
   ["postgres_dsn", () => t("system.sec.postgres_dsn")],
-  ["neo4j_password", () => t("system.sec.neo4j_password")],
   ["oauth_signing_key", () => t("system.sec.oauth_signing_key")],
   ["auth_token", () => t("system.sec.auth_token")],
 ];
