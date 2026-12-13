@@ -1007,7 +1007,7 @@ query ──┬─> BM25 分路（单一接线点 Lingtai::bm25_channel）──
 CLI generate 经 REST 拉取生成——一次沉淀多端分发：agents-md 供通用 Agent 客户端、claude-md 供 Claude Code 天然装载的项目指令、cursor-rules 供 Cursor、skill-md 供 Claude Code 及 agentskills.io 兼容生态、finetune-data 供嵌入模型训练。输出缺省：agents-md `./AGENTS.md`；claude-md `./CLAUDE.md`；cursor-rules `./.cursor/rules/`；skill-md `./.claude/skills`；finetune-data `./finetune-data.jsonl`。
 
 - **agents-md**：元信息 + `## 最近会话摘要（L0·未经审核）` 段（L0 可用时）+ 语义/流程记忆清单（拉 `/api/memories?type=semantic|procedural&scope=`）+ **项目共享两节**：
-  - `--project <slug>` 拉 `scope=project:<slug>` 的 semantic/procedural 追加项目共享段（缺省 basename $PWD，与 hooks session-end 的 project 列一致）；
+  - `--project <slug>` 拉 `scope=project:<slug>` 的 semantic/procedural 追加项目共享段（缺省 basename $PWD；会话底账的 `project` 列取会话首条消息 `cwd` 的目录名——会话在项目根目录启动时两者相同）；
   - **`## 发给我的活跃交接单` 段**：拉 `GET /api/handoffs?direction=in&status=pending,accepted` 收件箱，按**注入路由键**过滤——`to_machine` 为 NULL 或 == `--machine` 且 `to_agent` 为 NULL 或 == `--agent` 才注入（NULL = 不限定；`--machine`/`--agent` 缺省 None = 不限定路由，**不做隐式 hostname 探测**——hostname 漂移会破坏路由可复现性）；
   - 每单列 from 工作位标注 / 单据 id / 状态（待接手 / 已接手）/ note 四字段摘要 / docs 名单 / 可下钻会话数。
 - **claude-md**（回注）：渲染与 agents-md 逐字节同构（同段结构、同 L0/项目/交接单 best-effort 拉取——段内容字节级相等测试锁定），但文件级写盘为 **marker 段合并**语义：
@@ -1414,6 +1414,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - rmcp 3.12 的 streamable-http 入口自带 **Host 头 DNS rebinding 防护**（缺省允许列表仅 loopback，非 loopback Host → 403）；serve 装配面**显式关闭**（`disable_allowed_hosts()`，零漂移裁定——serve 绑 0.0.0.0 且反代/容器网流量 Host 非 loopback，此前行为与 Host 无关）；需收紧的部署在代码面改 `allowed_hosts`（不设 config 键）。差异与收紧路径记档于 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5.7。
 - UI 动态文本在静态工作台的每处插值客户端转义。服务端不渲染 HTML；OAuth 同意页的 client 名任何人都能经开放注册面写入，只以 DOM 文本落页，且只在服务端重新校验通过后才建提交表单。SQL 全程参数化绑定（含时间过滤边界归一串）。
 - transcripts 原文未脱敏，租户隔离（owner 门 + 交接单窄放行不变式 owner==from_user）是其安全边界。**手工写入面同样不脱敏**：redact 只作用于 dream 的 LLM 管道、L0 与 ingest 切段——REST save / `memory_add` / PATCH / upsert-by-source 的原文照常入库。
+- **会话结束 hook 的投递路径**（2026-12-13 起，[docs/integrations.zh-CN.md](integrations.zh-CN.md) §3.1）：hook 只登记——待发记录是会话文件路径的指针，不含会话正文、身份与凭证；投递由脱离 hook 的后台进程经 ingest 切段完成，**过凭据 Redactor、切段、带 `at`**（此前它直送原始 JSONL 整文件，是唯一绕过 Redactor 的采集面）。待发队列 `~/.lingtai/spool/` 在用户家目录、随用户权限；投递进程经 REST `POST /api/capture` 连 serve（`LINGTAI_URL` / `LINGTAI_TOKEN` / 客户端配置），不直连存储；旧版待发文件挪进 `failed/` 时把载荷里的会话原文换成占位。存量：2026-12-13 之前整文件上送写下的裸会话 id 行仍在库里（原文未脱敏），清理办法待裁定（[审计账本](specs/2026-12-12-code-audit-fixes.md) §十二）。
 
 ### 9.4 可观测性（`/metrics`）
 

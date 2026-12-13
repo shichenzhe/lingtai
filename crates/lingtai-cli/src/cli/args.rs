@@ -386,8 +386,8 @@ pub struct GenerateArgs {
     pub scope: Option<String>,
     /// 项目共享段 slug（仅 agents-md / claude-md
     /// 生效——拉 `scope=project:<slug>` 的 semantic/procedural 追加
-    /// 项目共享两节；缺省 basename $PWD，与 hooks session-end 的
-    /// project 列同口径）
+    /// 项目共享两节；缺省 basename $PWD——会话底账的 project 列取会话
+    /// 首条消息 cwd 的目录名，会话在项目根启动时两者相同）
     #[arg(long)]
     pub project: Option<String>,
     /// 交接单注入路由键 machine（仅 agents-md / claude-md

@@ -45,7 +45,7 @@
 | `/api/memories/{id}/rollback/{version_no}` | POST | admin+ | 回滚到第 N 号快照 |
 | `/api/memories/{id}/edit-proposal` | POST | 目标 scope 的 writer | 门禁编辑提案——批准前目标不动 |
 | `/api/memories/{id}/deprecate-proposal` | POST | 目标 scope 的 writer | 门禁弃用提案 |
-| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽——session-end hook 上送原始 JSONL 整文件；其余 JSON 端点沿框架缺省 2 MiB） |
+| `/api/capture` | POST | writer+ | 归档会话 transcript/事件，落请求者名下 owner；请求体上限 64 MiB（仅本路由放宽，留给单次大体量的导入；其余 JSON 端点沿框架缺省 2 MiB。session-end hook 自 2026-12-13 起经适配器路径逐段上送，不再整文件上送） |
 | `/api/index` | GET | reader | scope 索引视图（MEMORY.md 式列表） |
 | `/api/due` | GET | 带 `scope=` 逐段 reader + 行级视图 | 到期目录——已触发未 ack 行（缺省 24h 窗），hooks 会话启动注入的数据面 |
 | `/api/scope-facets` | GET | 已认证（可见性同列表面） | 去重 scope 清单 `{scopes, meta}`——`meta` 给每个 scope 带显示名（用户姓名 / 团队 / 项目名称），Web UI 各处据此显示友好的范围标签（零手输） |
@@ -681,6 +681,7 @@ Web UI 是 `/app/*` 下的静态多页工作台：JS 模块（无构建链、无
 | `memory export` | Markdown 逃生舱：直连数据目录导出、不走 REST（sqlite 专属，PG 逃生舱是 pg_dump；`--out` 缺省 `./export`、`--data-dir` 缺省 `./data`、`--transcript-max-chars` 缺省 24000、0 = 不截断，`--with-transcripts`、`--owner <u>`——见下 export 段） |
 | `session` | 底账域名词组——单叶命令 `ingest` 见下行 |
 | `session ingest <AGENT>` | Agent session 历史导入（`--path` / `--since` / `--limit` / `--dry-run`；幂等可重放，走 `POST /api/capture`；支持矩阵见 [docs/integrations.md](integrations.zh-CN.md) §6.1）。`--follow` 持续采集：每轮完成把本轮开始时刻作为下一轮增量水位线（mtime 全精度比较），`--follow-interval` 轮询间隔缺省 30 秒，Ctrl-C 退出。更名史且不保留别名：`import` → `ingest` → `session ingest`——旧顶层拼法已不可解析，既有脚本/hooks 须相应更新 |
+| `session flush [--enqueue \| --spawn \| --drain \| --status]` | 会话结束 hook 的待发队列（`~/.lingtai/spool/`）。`--enqueue`（hook 路径）：读 stdin 的 hook JSON，把 `transcript_path` 登记进 `pending/`、起一个脱离的后台投递进程后毫秒级返回；`--drain`：前台投递（最旧优先；瞬时失败按 2→60 秒退避八轮，永久失败挪进 `failed/`）并打一行摘要；`--status`（不带开关时的缺省）：待发数、失败数、最旧登记时刻；`--spawn`：只唤起后台投递（session-start hook 用）。`--config` 指客户端配置文件。见 [docs/integrations.md](integrations.zh-CN.md) §3.1 |
 | `embed` | 向量回填（REST 调 `POST /api/admin/embed-backfill`，服务端持有 embedder；幂等；`--batch` 缺省 32）；`--force` 按游标分步强制重嵌全库——换嵌入模型后用（否则已有向量的行仍是旧模型算的）；每步结束把下一游标打到 stderr，某步失败时带续跑游标退出，`--cursor <游标>`（随 `--force`）从那里接着跑——失败那一步会重算一遍，幂等；服务端是不支持强制重嵌的旧版（响应里没有 `cursor` 键）时 `--force` 报错退出，不报成功 |
 | `skills` | skill 目录面（自己退役 `index` 拆出独立命令）：每条 active procedural 记忆一行 `lingtai-<id>：description`（`--scope` / `--max-lines` 缺省 200、钳 1..200；hooks 会话注入源，与 `skill_list` 工具同源） |
 | `due` | 到期目录面（自己退役 `index` 拆出独立命令）：每条已触发未 ack 提醒一行 `lingtai-<id>：<body 首行>（due <trigger_at>）`（`--scope` / `--due-window-secs` 缺省 86400；至多 200 行——与 `GET /api/due` 共用的 `DUE_CATALOG_LIMIT`；原文直出、空结果零输出——hook 零噪音契约） |

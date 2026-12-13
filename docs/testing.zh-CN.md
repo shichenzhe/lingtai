@@ -524,7 +524,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - dream 专测 12 文件（十一个 pass；文件为各 pass 套件加 cross_check / redact）；
 - MCP 测试 4 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge`）；
 - `tests/{handoffs,project_team}.rs`；
-- cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。
+- cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。会话结束 hook 的待发队列另有 `session_flush_e2e.rs`（真二进制：登记即唤起脱离的后台投递、待发封顶、hook 脚本行为、真 hook 脚本 + 真 serve 的端到端；同文件用例串行——新构建二进制的首次执行检查会拖慢进程创建）。
 
 **已知缺口** = 全链串联视角（真 serve+调度器+stub LLM 的 bash 端到端，如 /review 观测 e2e）退出日常验证面——归档脚本已删（解冻裁定），复跑考古靠 git 历史。管理面 UI 已不在缺口内：管理控制台套件对真 serve 做浏览器级验证（§4.3）。
 

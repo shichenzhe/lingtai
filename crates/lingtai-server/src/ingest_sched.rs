@@ -3,8 +3,9 @@
 //! 水位不同）采集入库——`Lingtai::capture_transcript_timed`（`at` 时间
 //! 保真）进程内直连，与 CLI `lingtai session ingest` 同键幂等收敛
 //! （(owner, machine, session_id) upsert，exact 替换无版本污染）。
-//! Claude Code session-end hook 不在此列：它写裸会话 id 的单行，与
-//! 本路径的 `-wNNN` 段行是不同的键，同一会话两行并存。
+//! Claude Code session-end hook 也不在此列：它只登记，由脱离 hook 的后台
+//! 进程（`lingtai session flush --drain`）经同一条适配器路径投递——与本
+//! 路径同键（`<文件名去扩展名>-wNNN`），幂等收敛。
 //!
 //! 水位（实现裁定，spec §7 机制不变、载体复用）：`dream_state` kv——该表
 //! 本就是通用键值水位表，键前缀 `ingest:` 命名空间隔离（`ingest:<agent>:
