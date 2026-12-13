@@ -228,8 +228,9 @@ impl Spool {
     }
 
     /// 列举时读不出成记录的文件：failed/ 里还没有同名文件才写一份占位
-    /// （只留文件名与原因，不抄内容；已有的不覆盖——比如用户从 failed/ 挪
-    /// 回来的旧版待发文件），然后把它从待发里拿掉。
+    /// （只留文件名与原因，不抄内容），然后把它从待发里拿掉。failed/ 里已
+    /// 有同名的不覆盖——用户要留原记录得用 cp 从 failed/ 复制回来，mv 的话
+    /// 原件已经不在，这里会补一份占位。
     pub(crate) fn quarantine_unreadable(&self, src: &Path, reason: &str, now: &str) -> Result<()> {
         let name = src
             .file_name()
@@ -247,11 +248,7 @@ impl Spool {
                 .with_context(|| format!("创建目录 {} 失败", self.failed_dir().display()))?;
             write_atomic(&dst, &body)?;
         }
-        match fs::remove_file(src) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("删 {} 失败", src.display())),
-        }
+        remove_if_there(src)
     }
 
     /// 认领一条待发记录：改名挪进 claim/（原子）。认领之后 hook 再登记同一
@@ -633,10 +630,8 @@ enum Relay {
 }
 
 /// 转送旧版 hook 留在 `~/.lingtai/outbox/` 的整文件载荷（走同一条管线）：
-/// 按文件名逐个，每个文件这一回只试一次、不退避——旧脚本就是对 outbox
-/// 逐个 curl 一遍。送达即删；永久失败挪进 failed/（载荷里补上原因）；
-/// 瞬时失败的文件留在原处等下次触发，不挡后面的文件。
-/// 返回（走到哪一步, 送达数, 挪进 failed 数）。
+/// 按文件名逐个，每个文件这一回只试一次、不退避（旧脚本就是对 outbox 逐
+/// 个 curl 一遍）；永久失败挪进 failed/，瞬时失败留原处，互不阻挡。
 async fn relay_legacy(ctx: &Ctx<'_>) -> Result<(Relay, usize, usize)> {
     let Ctx {
         spool, http, base, ..
@@ -654,14 +649,17 @@ async fn relay_legacy(ctx: &Ctx<'_>) -> Result<(Relay, usize, usize)> {
             p.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("session-end-"))
                 && p.extension().is_some_and(|x| x == "json")
+                && p.is_file()
         })
         .collect();
     files.sort();
     let (mut ok, mut failed) = (0usize, 0usize);
     for path in files {
         match deliver_legacy(http, base, &path).await {
-            Ok(()) => {
-                fs::remove_file(&path).with_context(|| format!("删 {} 失败", path.display()))?;
+            // 列举之后文件已经不在（迁移重叠期的旧脚本、或用户刚处理掉）
+            Ok(None) => {}
+            Ok(Some(())) => {
+                remove_if_there(&path)?;
                 ok += 1;
             }
             Err(Failure::Auth(reason)) => {
@@ -681,12 +679,17 @@ async fn relay_legacy(ctx: &Ctx<'_>) -> Result<(Relay, usize, usize)> {
     Ok((Relay::Done, ok, failed))
 }
 
+/// Ok(None) = 文件已经不在，跳过。
 async fn deliver_legacy(
     http: &reqwest::Client,
     base: &reqwest::Url,
     path: &Path,
-) -> std::result::Result<(), Failure> {
-    let body = fs::read(path).map_err(|e| Failure::Permanent(format!("read: {e}")))?;
+) -> std::result::Result<Option<()>, Failure> {
+    let body = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Failure::Permanent(format!("read: {e}"))),
+    };
     let mut v: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| Failure::Permanent(format!("json: {e}")))?;
     let p = v
@@ -727,7 +730,16 @@ async fn deliver_legacy(
     if segs.is_empty() {
         return Err(Failure::Permanent("no_segments".into()));
     }
-    post_segments(http, base, &segs).await.map(|_| ())
+    post_segments(http, base, &segs).await.map(|_| Some(()))
+}
+
+/// 删文件；已经不在不算错（列举之后被别的进程或用户删了）。
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("删 {} 失败", path.display())),
+    }
 }
 
 /// 旧版待发文件挪进 failed/：载荷保留、`content`（会话原文）换成占位，补上
@@ -760,8 +772,7 @@ fn quarantine_legacy(spool: &Spool, src: &Path, reason: &str) -> Result<()> {
     private_dir(&spool.failed_dir())
         .with_context(|| format!("创建目录 {} 失败", spool.failed_dir().display()))?;
     write_atomic(&spool.failed_dir().join(&name), &body)?;
-    fs::remove_file(src).with_context(|| format!("删 {} 失败", src.display()))?;
-    Ok(())
+    remove_if_there(src)
 }
 
 /// 一条记录处理完之后的着落。
@@ -900,8 +911,15 @@ async fn drain_with(
         vision_budget,
     };
     // 旧版待发目录先转送（同旧脚本次序：旧快照先落库）；令牌不对时待发
-    // 队列也不必试
-    let (relay, relayed, relay_failed) = relay_legacy(&ctx).await?;
+    // 队列也不必试。它是过渡路径：转送本身出任何错（目录读不出来之类）
+    // 只告警，不挡待发记录
+    let (relay, relayed, relay_failed) = match relay_legacy(&ctx).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "session flush：旧版待发目录转送出错，接着处理待发队列");
+            (Relay::Done, 0, 0)
+        }
+    };
     let mut rep = DrainReport {
         legacy: relayed,
         failed: relay_failed,

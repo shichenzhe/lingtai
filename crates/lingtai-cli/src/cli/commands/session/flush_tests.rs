@@ -1743,6 +1743,177 @@ async fn a_legacy_file_relayed_in_the_same_drain_counts_as_evidence() {
     );
 }
 
+/// 旧版 outbox 是过渡路径：它读不出来（权限坏了之类）不该挡住待发记录
+/// ——转送本身出错只告警，照常处理待发队列。
+#[cfg(unix)]
+#[tokio::test]
+async fn a_broken_legacy_outbox_does_not_stop_pending_records() {
+    use std::os::unix::fs::PermissionsExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "abc.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+    std::fs::set_permissions(
+        spool.legacy_outbox(),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(spool.legacy_outbox());
+    // root 无视权限位：读得出来就测不了
+    if std::fs::read_dir(spool.legacy_outbox()).is_ok() {
+        return;
+    }
+    let rep = drain(&spool, &base, None, None, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.legacy, rep.pending),
+        (1, 0, 0, 0),
+        "旧版目录读不出来，待发记录照送"
+    );
+}
+
+/// 列举之后文件已经不在（迁移重叠期的旧脚本、或用户刚处理掉）：跳过，
+/// 不算失败。
+#[tokio::test]
+async fn a_legacy_file_that_is_already_gone_is_skipped() {
+    let (_srv, base) = mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let gone = tmp.path().join("outbox/session-end-1700000000-1.json");
+    let http = capture_client(None).unwrap();
+    assert_eq!(
+        deliver_legacy(&http, &base, &gone).await,
+        Ok(None),
+        "文件已经不在：跳过"
+    );
+}
+
+/// 隔离旧版文件时源文件已经不在：占位照留、不算错——不然整轮投递在这一
+/// 步报错退出，待发队列这一回根本没开始。
+#[test]
+fn quarantining_a_legacy_file_that_is_already_gone_is_not_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let gone = spool.legacy_outbox().join("session-end-1700000000-1.json");
+    quarantine_legacy(&spool, &gone, "http 404").unwrap();
+    let v: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(spool.failed_dir().join("session-end-1700000000-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["failed_file"], "session-end-1700000000-1.json");
+    assert_eq!(v["failed_reason"], "http 404");
+}
+
+/// 转送途中文件被别的进程处理掉（这里：前一个文件还在路上时删掉了后一
+/// 个）：跳过它——不算转送成功、不往 failed/ 写占位，整轮照常结束。
+#[tokio::test]
+async fn a_legacy_file_removed_during_the_relay_is_skipped() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    // 第一个文件 2 秒后才回：桩先记下请求再延迟，期间删掉第二个文件
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+        .up_to_n_times(1)
+        .mount(srv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    write_legacy(
+        &spool,
+        "session-end-1700000000-1.json",
+        "a1",
+        "first legacy",
+    );
+    write_legacy(
+        &spool,
+        "session-end-1700000000-2.json",
+        "a2",
+        "second legacy",
+    );
+    let victim = spool.legacy_outbox().join("session-end-1700000000-2.json");
+    let during = async move {
+        wait_until_requested(srv).await;
+        std::fs::remove_file(&victim).unwrap();
+    };
+    let mut pause = |_d: Duration| {};
+    let (rep, ()) = tokio::join!(drain(&spool, &base, None, None, &mut pause), during);
+    let rep = rep.unwrap().unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.legacy, rep.pending),
+        (0, 0, 1, 0),
+        "只算真正送出去的那一个"
+    );
+    assert_eq!(
+        std::fs::read_dir(spool.failed_dir())
+            .map(|it| it.count())
+            .unwrap_or(0),
+        0,
+        "不往 failed/ 写占位"
+    );
+}
+
+/// 旧版待发目录里混进一个名字像旧版文件的目录项（不是普通文件）：不碰
+/// 它，其后的文件照常转送。
+#[tokio::test]
+async fn a_directory_in_the_legacy_outbox_is_left_alone() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    std::fs::create_dir_all(spool.legacy_outbox().join("session-end-0.json")).unwrap();
+    write_legacy(
+        &spool,
+        "session-end-1700000000-1.json",
+        "a1",
+        "old hook row",
+    );
+    let mut pause = |_d: Duration| {};
+    let rep = drain(&spool, &base, None, None, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.legacy, rep.failed, rep.pending), (1, 0, 0));
+    assert!(
+        spool.legacy_outbox().join("session-end-0.json").is_dir(),
+        "目录项原样留着"
+    );
+    srv.verify().await;
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
