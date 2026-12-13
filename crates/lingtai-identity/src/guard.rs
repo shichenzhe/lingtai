@@ -311,8 +311,7 @@ impl ScopeGuard {
     /// None**（谓词=全可见，与 [`role_for`] 的超管旁路同口径）；
     /// **无鉴权态 → None**（现状零漂移）。消费方：跨库列表的 SQL 谓词
     /// 版（`list_memories_ranged` 传 view）与跨库检索的融合后内存谓词版
-    /// （`hybrid_search_visible`）与图/UI 面的内存谓词
-    /// （`apply_graph_row_visibility`）——语义一致。
+    /// （`hybrid_search_visible`）——语义一致。
     pub fn scope_view(&self) -> Option<lingtai_store::backend::ScopeView> {
         let ctx = self.auth.as_ref()?;
         if ctx.is_super {

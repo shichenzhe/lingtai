@@ -31,7 +31,7 @@ use lingtai_server::auth::AuthIdentities;
 use lingtai_server::{
     AppState, build_router, build_router_with_auth, build_router_with_identities,
 };
-use lingtai_store::backend::{NewEdge, Role, Visibility};
+use lingtai_store::backend::{Role, Visibility};
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
@@ -725,15 +725,9 @@ async fn matrix_m48_member_subtree_inheritance() {
     }
 }
 
-/// M48 private 收紧 × 显式行开缝 × 超管旁路 × 无鉴权零漂移 × graph 面档位
-/// （spec §2.1 第 5 层 + R-M9-6 行 > 档位）。造数：project:x 记忆两条
-/// （px 主体 + px2 邻居）+ 档位 project:x=private + 显式行
-/// (project:x, carol, reader)；team:open 锚点 + 可见邻居各一条（internal
-/// 对照）；漂移边 锚点–px 直插（绕过写入校验——graph 行级 fail-closed 面）。
-/// 断言：非成员 dave 列表/检索均不见（空集非 403）；carol 显式行开缝可见
-/// 且 role 恰 Reader（写 403 as writer）；超管恒可见恒 Admin；无鉴权态全
-/// 可见（零漂移）；graph 面 /api/graph 邻域不含 private 后节点
-/// （graph_api_acl_denied_and_row_level_fail_closed 同款口径加档位断言）。
+/// private 收紧 × 显式行开缝 × 超管旁路 × 无鉴权零漂移：project:x 两条
+/// （px 主体 + px2 邻居）配 private 档位与显式行 (carol, reader)，team:open
+/// 锚点作 internal 对照；非成员不见、开缝者恰 Reader、超管恒见。
 #[tokio::test]
 async fn matrix_m48_private_tightening_and_row_override() {
     let dir = DataDir::new();
@@ -769,53 +763,6 @@ async fn matrix_m48_private_tightening_and_row_override() {
         MemoryStatus::Active,
     )
     .await;
-    let a = seed_mem(
-        &lt,
-        "team:open",
-        "戊锚开放邻居正文，内容互异以稳定词法",
-        MemoryStatus::Active,
-    )
-    .await;
-    // 同 scope 合法边 px–px2（px 邻域含 px2——carol/超管 graph 对照）
-    lt.store
-        .replace_edges(
-            &px,
-            &[NewEdge {
-                dst_id: px2.clone(),
-                weight: 0.6,
-                reason: "rule:knn".into(),
-            }],
-        )
-        .await
-        .unwrap();
-    // 合法边 s–a（先换边集后插漂移边——replace_edges 清触达 src 全部边）
-    lt.store
-        .replace_edges(
-            &s,
-            &[NewEdge {
-                dst_id: a.clone(),
-                weight: 0.8,
-                reason: "rule:knn".into(),
-            }],
-        )
-        .await
-        .unwrap();
-    // 漂移边 s–px 直插（graph_api_acl_denied_and_row_level_fail_closed 同款：
-    // 绕过 ensure_edge_scopes——行级 fail-closed 面的真实威胁形态）
-    {
-        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
-        let (x, y) = if s < px {
-            (s.clone(), px.clone())
-        } else {
-            (px.clone(), s.clone())
-        };
-        conn.execute(
-            "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
-             VALUES (?1, ?2, 0.9, 'drift:cross-scope', '2026-01-01T00:00:00Z')",
-            rusqlite::params![x, y],
-        )
-        .unwrap();
-    }
 
     let carol = create_user_via_api(&app, BOOTSTRAP, "carol", false).await;
     let dave = create_user_via_api(&app, BOOTSTRAP, "dave", false).await;
@@ -950,100 +897,6 @@ async fn matrix_m48_private_tightening_and_row_override() {
     assert!(
         body.contains(&px) && body.contains(&px2) && body.contains(&s),
         "无鉴权态全可见（现状零漂移）"
-    );
-
-    // graph 面（apply_graph_row_visibility 吃同一视图）：private 后
-    // /api/graph 邻域不含 project:x 节点——scope 门 + 行级第二道加档位断言
-    // dave：scope 级 private 403（档位门先行）
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={px}&scope=project:x"),
-        &auth(&dave),
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(
-        body_string(resp)
-            .await
-            .contains("forbidden for scope project:x as reader"),
-        "graph scope 门同口径 403"
-    );
-    // dave：team:open 邻域——漂移边在库，px 节点与其边不得外泄（逐边核）
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={s}&scope=team:open"),
-        &auth(&dave),
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let node_ids: Vec<String> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        node_ids.contains(&s) && node_ids.contains(&a),
-        "锚点邻域照常（种子 + 可见邻居）：{node_ids:?}"
-    );
-    assert!(!node_ids.contains(&px), "private 节点不外泄（行级第二道）");
-    for e in v["edges"].as_array().unwrap() {
-        let (src, dst) = (
-            e["src"].as_str().unwrap().to_string(),
-            e["dst"].as_str().unwrap().to_string(),
-        );
-        assert!(src != px && dst != px, "不可见节点的边不外泄：{src}–{dst}");
-    }
-    // carol：显式行开缝——project:x 邻域 200 含 px/px2
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={px}&scope=project:x"),
-        &auth(&carol),
-        "",
-    )
-    .await;
-    assert_eq!(
-        resp.status(),
-        StatusCode::OK,
-        "显式行开缝：graph reader 门通"
-    );
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let node_ids: Vec<String> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        node_ids.contains(&px) && node_ids.contains(&px2),
-        "开缝后邻域含主体与邻居：{node_ids:?}"
-    );
-    // 超管：旁路恒通
-    let resp = req(
-        &app,
-        "GET",
-        &format!("/api/graph?seed={px}&scope=project:x"),
-        &auth(BOOTSTRAP),
-        "",
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let node_ids: Vec<String> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        node_ids.contains(&px) && node_ids.contains(&px2),
-        "超管邻域全见"
     );
 }
 

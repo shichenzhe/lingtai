@@ -74,7 +74,6 @@ mod team_project;
 mod transcripts;
 mod users;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Extension;
@@ -84,10 +83,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use lingtai_graph::SubGraph;
 use lingtai_mcp::MemoryDto;
 use lingtai_memory::Lingtai;
-use lingtai_store::backend::{Role, ScopeView};
+use lingtai_store::backend::Role;
 use lingtai_types::model::{CoreError, Memory};
 
 use crate::AppState;
@@ -104,7 +102,7 @@ use dream::{dream_run_detail, dream_runs_list, stats};
 use entities::{entity_alias_add, entity_alias_delete, entity_detail, entity_list};
 use events::events_list;
 use export::export_download;
-use graph::{entity_graph_view, graph_view};
+use graph::entity_graph_view;
 use handoffs::{
     handoff_accept, handoff_cancel, handoff_create, handoff_decline, handoff_detail, handoff_done,
     handoff_list, handoff_redirect,
@@ -171,9 +169,6 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
         // 无 scope 行级视图），渲染在 mcp render_due_catalog 客户端单源。
         .route("/api/due", get(due_list))
         .route("/api/admin/embed-backfill", post(embed_backfill))
-        // （spec §12.19）图谱邻域查询面（additive——既有路由
-        // 与 MCP wire 零触碰；消费方 /app/graph 静态页）
-        .route("/api/graph", get(graph_view))
         // 实体图谱邻域查询面（REST-only——MCP wire 冻结不变；
         // seed=实体名 + degree 装配，spec 2026-11-28-lingtai-m89-entity-graph）
         .route("/api/graph/entities", get(entity_graph_view))
@@ -469,28 +464,15 @@ pub(crate) fn actor_of(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "human:anonymous".into())
 }
 
-/// /api/graph 与 /graph 共用的 hops 参数解析：缺省 1；`0`/越界（>2）
-/// → `Err(文案)`（调用方出 400——与 core `ensure_graph_hops` 同域的
-/// handler 侧预检，报错文案走各自面的错误形态）。
+/// 实体图谱邻域查询的 hops 参数解析：缺省 1；`0`/越界（>2）→
+/// `Err(文案)`（调用方出 400——与存储契约 `relations_from_entities`
+/// 的 hops 域同口径的 handler 侧预检）。
 pub(crate) fn resolve_graph_hops(raw: Option<u32>) -> Result<u32, String> {
     match raw {
         None => Ok(1),
         Some(h) if (1..=2).contains(&h) => Ok(h),
         Some(h) => Err(format!("parameter `hops` must be 1 or 2; got {h}")),
     }
-}
-
-/// 行级可见第二道（防御纵深）：图后端已在 `only_scope`
-/// 上收口（scope 不符节点剔除、其边不外泄——core `apply_only_scope`），
-/// handler 层再过一遍 [`ScopeView`] 行级视图——与图路融合后的
-/// fail-closed 谓词同构：不可见节点剔除，其边随之不外泄。当前参数面下
-/// （scope 级 Reader 门先行通过）两道语义重叠，本道防的是**面间漂移**
-/// （scope 形态扩展/后端替换时查询面不裸奔）。UI 的 /graph 页共用。
-pub(crate) fn apply_graph_row_visibility(sub: &mut SubGraph, view: &ScopeView) {
-    sub.nodes.retain(|n| view.is_visible(&n.scope));
-    let visible: HashSet<&str> = sub.nodes.iter().map(|n| n.id.as_str()).collect();
-    sub.edges
-        .retain(|e| visible.contains(e.src_id.as_str()) && visible.contains(e.dst_id.as_str()));
 }
 
 /// `events_tail` 条数（计划 JSON 定 20）。

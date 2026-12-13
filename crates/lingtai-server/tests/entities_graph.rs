@@ -1,12 +1,12 @@
 //! M89（D3，spec 2026-11-28-lingtai-m89-entity-graph）集成测试：
 //! `GET /api/graph/entities` 实体图谱邻域查询面（TDD——实现与测试同步，
-//! 夹具沿 tests/graph.rs M23 先例精简）。
+//! 夹具文件内私有）。
 //!
 //! 计划五项：①正常邻域 + degree 无向计数（nodes/edges 形态、有向边
 //! 不折叠、hops 缺省 1）②seed 双 miss（canonical + 别名）→ 404
 //! （R-M89-3：判定源在 core `Option` 返回）③别名 seed 解析到 canonical
 //! ④hops 越界 400（resolve_graph_hops 复用）⑤ACL——多用户 scope
-//! denied 403（graph_view guard 同款）。命中无关系 → 200 单节点
+//! denied 403（scope 级 Reader 门）。命中无关系 → 200 单节点
 //! degree=0 空态并入①。
 
 mod common;
@@ -22,14 +22,13 @@ use axum::http::StatusCode;
 use lingtai_mcp::{DirectBackend, MemServer};
 use lingtai_memory::Lingtai;
 use lingtai_server::{AppState, build_router};
-use lingtai_store::backend::NewEdge;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
 use tower::ServiceExt;
 
 /// 测试⑤多用户 router 的 bootstrap 超管 token（common 夹具入参）。
 const BOOTSTRAP: &str = "tok-t9-entities-bootstrap";
 
-/// 无鉴权起服（scope 归一回退 `personal:default`——graph_view 同款缺省）。
+/// 无鉴权起服（scope 归一回退 `personal:default`——scope 级 Reader 门的缺省）。
 fn entity_state(dir: &Path) -> AppState {
     let lt = Arc::new(Lingtai::open(dir).unwrap());
     let backend = Arc::new(DirectBackend::with_defaults(lt.clone()));
@@ -83,19 +82,6 @@ async fn add_mem_opt_ttl(
     .await
     .unwrap()
     .id
-}
-
-/// 同 src 边集全换（M23 记忆面夹具——tests/graph.rs 同款手法）。
-async fn set_edges(lt: &Lingtai, src: &str, dsts: &[(&str, f64, &str)]) {
-    let edges: Vec<NewEdge> = dsts
-        .iter()
-        .map(|(d, w, r)| NewEdge {
-            dst_id: d.to_string(),
-            weight: *w,
-            reason: r.to_string(),
-        })
-        .collect();
-    lt.store.replace_edges(src, &edges).await.unwrap();
 }
 
 /// 建实体（归一名返回 id 由调用方经 entities_for 查——upsert_entity 返回
@@ -298,8 +284,8 @@ async fn entity_graph_api_acl_denied_and_positive_explicit_scope() {
     let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
     let alice = create_user(&app, BOOTSTRAP, "t9-alice").await;
 
-    // alice 的 token 查 bob 的 personal scope → denied 403（graph_view
-    // guard 同款；无鉴权面回退 personal:default 不受影响——①已覆盖）
+    // alice 的 token 查 bob 的 personal scope → denied 403（scope 级
+    // Reader 门；无鉴权面回退 personal:default 不受影响——①已覆盖）
     let resp = get_bearer(
         &app,
         "/api/graph/entities?seed=lingtai&scope=personal:bob",
@@ -365,12 +351,11 @@ async fn entity_graph_api_alias_fk_blocks_canonical_delete() {
     assert_eq!(v["nodes"].as_array().unwrap().len(), 1, "单节点 seed：{v}");
 }
 
-// ---- ⑦TTL 过期源记忆的边从两邻域面隐身（M93 T5，R-M93-2/M85-a）----
+// ---- ⑦TTL 过期源记忆的边从实体邻域面隐身 ----
 //
-// graph_hits 已滤（M85 快审 F2），本测锁两个装配面：`entity_neighborhood`
-// （按 source_memory_id）与 `/api/graph` M23 记忆面（边两端即记忆——
-// DAO 返回面适配）。口径：expires_at 非空且 ≤ now 即隐身；解析失败
-// fail-open 不滤；滤边不滤 seed 孤点。
+// graph_hits 已滤，本测锁 `entity_neighborhood` 装配面（按 source_memory_id）。
+// 口径：expires_at 非空且 ≤ now 即隐身；解析失败 fail-open 不滤；滤边不滤
+// seed 孤点。
 
 #[tokio::test]
 async fn neighborhood_hides_edges_from_expired_memories() {
@@ -407,22 +392,6 @@ async fn neighborhood_hides_edges_from_expired_memories() {
         .insert_relation(&e_seed, &e_pg, "uses", &m_live, "personal:default")
         .await
         .unwrap();
-
-    // ---- 夹具：记忆面（M23）----
-    // m_live 为种子挂三条边：过期端点 m_old、在期 m_peer、在期 m_dirty
-    //（后者稍后直写脏 expires_at 验 fail-open）
-    let m_peer = add_mem(&lt, "personal:default", "在期对端").await;
-    let m_dirty = add_mem(&lt, "personal:default", "脏 TTL 对端").await;
-    set_edges(
-        &lt,
-        &m_live,
-        &[
-            (&m_old, 0.8, "dream:link"),
-            (&m_peer, 0.7, "rule:knn"),
-            (&m_dirty, 0.6, "dream:merge"),
-        ],
-    )
-    .await;
 
     // ---- 实体面断言：过期源边与对端隐身，在期源照常 ----
     let resp = get(&app, "/api/graph/entities?seed=lingtai").await;
@@ -462,86 +431,32 @@ async fn neighborhood_hides_edges_from_expired_memories() {
     assert_eq!(nodes[0]["degree"].as_u64(), Some(0), "{v}");
     assert_eq!(v["edges"].as_array().unwrap().len(), 0, "{v}");
 
-    // ---- 记忆面断言（/api/graph，按其 DTO：nodes[{id}]/edges[{src,dst}]）----
-    let resp = get(&app, &format!("/api/graph?seed={m_live}")).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = json_body(resp).await;
-    let node_ids: Vec<&str> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap())
-        .collect();
-    assert!(!node_ids.contains(&m_old.as_str()), "过期端点不成节点：{v}");
-    assert!(
-        node_ids.contains(&m_live.as_str()) && node_ids.contains(&m_peer.as_str()),
-        "种子与在期对端照常：{v}"
-    );
-    let graph_edges = v["edges"].as_array().unwrap();
-    assert_eq!(graph_edges.len(), 2, "m_old 边被剔、m_peer/m_dirty 在：{v}");
-    for e in graph_edges {
-        for side in ["src", "dst"] {
-            assert_ne!(
-                e[side].as_str(),
-                Some(m_old.as_str()),
-                "过期端点的边不外泄：{v}"
-            );
-        }
-    }
-
-    // 过期记忆为种子：触达边全剔 → 空态 200（非 404——handler 存在性
-    // 判定走 get 直取，M85「TTL = 检索不可见而非不存在」口径；本面
-    // 无边即无节点是 M23 既有语义）
-    let resp = get(&app, &format!("/api/graph?seed={m_old}")).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = json_body(resp).await;
-    assert_eq!(
-        (
-            v["nodes"].as_array().unwrap().len(),
-            v["edges"].as_array().unwrap().len()
-        ),
-        (0, 0),
-        "过期种子回到无边空态：{v}"
-    );
-
     // ---- fail-open：脏 expires_at（绕过写入面直写）解析失败不滤 ----
     {
+        let m_dirty = add_mem(&lt, "personal:default", "脏 TTL 源").await;
         let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
         conn.execute(
             "UPDATE memories SET expires_at = 'not-a-time' WHERE id = ?1",
             rusqlite::params![m_dirty],
         )
         .unwrap();
+        // 实体面：脏 TTL 源的边照常
+        lt.store
+            .insert_relation(&e_seed, &e_legacy, "mentions", &m_dirty, "personal:default")
+            .await
+            .unwrap();
+        let resp = get(&app, "/api/graph/entities?seed=lingtai").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        let preds: Vec<&str> = v["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["predicate"].as_str().unwrap())
+            .collect();
+        assert!(
+            preds.contains(&"mentions"),
+            "脏 TTL 解析失败 fail-open 不滤（实体面）：{v}"
+        );
     }
-    let resp = get(&app, &format!("/api/graph?seed={m_live}")).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = json_body(resp).await;
-    let node_ids: Vec<&str> = v["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n["id"].as_str().unwrap())
-        .collect();
-    assert!(
-        node_ids.contains(&m_dirty.as_str()),
-        "脏 TTL 解析失败 fail-open 不滤（记忆面）：{v}"
-    );
-    // 实体面同口径：脏 TTL 源的边照常
-    lt.store
-        .insert_relation(&e_seed, &e_legacy, "mentions", &m_dirty, "personal:default")
-        .await
-        .unwrap();
-    let resp = get(&app, "/api/graph/entities?seed=lingtai").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = json_body(resp).await;
-    let preds: Vec<&str> = v["edges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["predicate"].as_str().unwrap())
-        .collect();
-    assert!(
-        preds.contains(&"mentions"),
-        "脏 TTL 解析失败 fail-open 不滤（实体面）：{v}"
-    );
 }

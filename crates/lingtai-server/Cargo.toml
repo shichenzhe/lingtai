@@ -26,7 +26,7 @@ lingtai-types.workspace = true
 lingtai-llm.workspace = true
 # 批 13b T6：shim 清退切 canonical——vector/timeannot/index/SearchTuning 面
 lingtai-search.workspace = true
-# 批 13b T6：shim 清退切 canonical——GraphBackend/graph_hits_anchor 面
+# 批 13b T6：shim 清退切 canonical——graph_hits_anchor 面
 lingtai-graph.workspace = true
 serde.workspace = true
 serde_json.workspace = true
