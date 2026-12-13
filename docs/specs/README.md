@@ -8,9 +8,9 @@
 |---|---|---|
 | `2026-12-11-legacy-baggage-fixes.md` | 历史包袱修复批 + 其后各收口批的记档位（裁定落地、模型设置热加载与跨进程传播等） | 仍在追加收口记档 |
 | `2026-12-11-webui-management-console.md` | WebUI 管理控制台整批与 round10 欠账（含未清条目） | 仍有欠账条目 |
-| `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档（第一批、第二批已合入本地 main，未推送；第三批、第四批已收口，合并在即） | 仍有欠账条目 |
+| `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档（第一至三批已合入本地 main，未推送；第四批已收口，合并在即；安全三项的复核结论在 §九，第三批的审查处置、读数与遗留裁定在 §十） | 仍有欠账条目 |
 | `2026-12-12-handoff-agent-consumption.md` | 交接单 Agent 消费面（note 数组形态修复 + `lingtai handoff inbox` + session-start 注入 + MCP `handoff_list` / `handoff_get` / `handoff_accept`） | 已收口 |
-| `2026-12-13-session-end-hook-design.md` | 会话结束 hook 整文件上送的根治：现行脚本的实测、方案取舍、业界对标、八处裁定点与开工前须实测的行为门 | 设计稿待裁定，未动实现 |
+| `2026-12-13-session-end-hook-design.md` | 会话结束 hook 整文件上送的根治：现行脚本的实测、方案取舍、业界对标、八处裁定点与开工前须实测的行为门 | 方案 C 已裁定开工（先不跑真模型）；实现在后续批次 |
 
 ## 约定
 
