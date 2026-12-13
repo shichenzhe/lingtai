@@ -8,7 +8,6 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 
 use crate::{AutoReviewPolicy, LedgerHooks, LedgerService, MemoryService, WriteHooks};
-use lingtai_graph as graph;
 use lingtai_graph::{EntitySubGraph, GraphHit, GraphService};
 use lingtai_llm::ChatClient;
 use lingtai_search::engine::{
@@ -18,9 +17,7 @@ use lingtai_search::engine::{
 use lingtai_search::index::{MemFilter, SearchHit, TranscriptIndexer};
 use lingtai_search::timeannot;
 use lingtai_search::vector::{Embedder, Reranker};
-use lingtai_store::backend::{
-    MemoryOrder, NewEdge, ScopeView, StoreBackend, TranscriptUpsert, VersionRow,
-};
+use lingtai_store::backend::{MemoryOrder, ScopeView, StoreBackend, TranscriptUpsert, VersionRow};
 use lingtai_store::export;
 use lingtai_store::sqlite::SqliteStore;
 use lingtai_types::model::{
@@ -42,7 +39,7 @@ pub struct Lingtai {
     /// （REST `/api/capture`）同经 [`Lingtai::capture_transcript`] 消费
     /// ——false = Rewrite 只判定不联动。
     invalidate_on_rewrite: std::sync::atomic::AtomicBool,
-    /// 图谱域服务（查询后端/边镜像/实体图谱参数三槽 + 消费面方法族
+    /// 图谱域服务（实体图谱查询面参数 + 消费面方法族
     /// ——领域实现在 lingtai-graph；门面方法一行委托，setter 转发服务
     /// RwLock 槽）。
     pub graph: GraphService,
@@ -177,8 +174,7 @@ impl Lingtai {
             search,
             data_dir: data_dir.to_path_buf(),
             invalidate_on_rewrite: std::sync::atomic::AtomicBool::new(true),
-            // 图谱域服务缺省装配（RelationalGraph 挂本 store / 边镜像
-            // None / 实体图谱查询面关——三槽缺省态见 GraphService::new）
+            // 图谱域服务缺省装配（实体图谱查询面关——缺省态见 GraphService::new）
             graph: GraphService::new(store.clone()),
             // dream run 上下文缺省 None（无 run 语义——scheduler
             // 轮首 set / 轮尾 clear；CLI 直跑路径恒走缺省态）
@@ -468,7 +464,7 @@ impl Lingtai {
         self.search.set_embedder(e)
     }
 
-    /// 嵌入器是否在场（link pass 的候选源门控）。presence-only 探查。
+    /// 嵌入器是否在场（无 embedder 的消费面据此整级 skip）。presence-only 探查。
     pub fn has_embedder(&self) -> bool {
         self.search.has_embedder()
     }
@@ -512,39 +508,6 @@ impl Lingtai {
     /// [`Self::transcript_top_k`] 同款只读 getter）。
     pub fn transcript_render(&self) -> timeannot::TranscriptRender {
         self.search.transcript_render()
-    }
-
-    /// 替换图谱查询面后端（serve open 链 age 配置分支注入 AgeGraph
-    /// ——领域实现：lingtai-graph `GraphService::set_graph_backend`）。
-    pub fn set_graph_backend(&self, backend: Arc<dyn graph::GraphBackend>) {
-        self.graph.set_graph_backend(backend)
-    }
-
-    /// 注入跨服务边镜像钩子（serve open 链 neo4j 配置分支注入
-    /// Neo4jGraph，与 set_graph_backend 同链成对——领域实现：
-    /// lingtai-graph `GraphService::set_edge_mirror`）。
-    pub fn set_edge_mirror(&self, mirror: Arc<dyn graph::EdgeMirrorHook>) {
-        self.graph.set_edge_mirror(mirror)
-    }
-
-    /// 同 src 边集全换（dream link pass 等写边的生产路径收口：表写
-    /// 恒为源，提交后分派边镜像，失败 warn 不回滚——领域实现：
-    /// lingtai-graph `GraphService::replace_edges`）。
-    pub async fn replace_edges(&self, src_id: &str, edges: &[NewEdge]) -> Result<()> {
-        self.graph.replace_edges(src_id, edges).await
-    }
-
-    /// 图谱邻域查询（`GET /api/graph` 的核心面：委托挂载的图后端，
-    /// 缺省 RelationalGraph；TTL 过期记忆隐身与 only_scope fail-closed
-    /// 口径在服务单点收口——领域实现：lingtai-graph
-    /// `GraphService::graph_neighborhood`）。
-    pub async fn graph_neighborhood(
-        &self,
-        seed: &[String],
-        hops: u32,
-        only_scope: Option<&str>,
-    ) -> Result<graph::SubGraph> {
-        self.graph.graph_neighborhood(seed, hops, only_scope).await
     }
 
     /// 实体图谱查询面参数注入（`[dream.entity_graph]`，serve 启动单点
