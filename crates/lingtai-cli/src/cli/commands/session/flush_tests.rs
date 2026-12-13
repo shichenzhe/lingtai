@@ -1955,6 +1955,113 @@ async fn an_empty_session_is_not_evidence_that_the_server_is_up() {
     );
 }
 
+/// 列举之后、轮到它之前，同一个会话文件又被登记（队列前面有记录在退避
+/// 时这个窗口是分钟级）：认领到的是新登记的那一份，按它算——新登记不欠
+/// 旧记录的账，不继承旧的放弃计数。
+#[tokio::test]
+async fn a_record_registered_again_before_its_turn_is_judged_as_the_new_registration() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let first = transcript(tmp.path(), "first.jsonl", msg);
+    let late = transcript(tmp.path(), "late.jsonl", msg);
+    spool.enqueue(&rec(&first, "2026-12-13T01:05:00Z")).unwrap();
+    // 旧登记：已经放弃了四回
+    let mut old = rec(&late, "2026-12-13T01:06:00Z");
+    old.given_up = true;
+    old.confirmed_giveups = 4;
+    spool.enqueue(&old).unwrap();
+    let (spool2, late2) = (spool.clone(), late.clone());
+    let mut waits = Vec::new();
+    let mut pause = |d: Duration| {
+        waits.push(d);
+        if waits.len() == 1 {
+            // first 还在退避：列举早已结束，late 还没轮到
+            spool2
+                .enqueue(&rec(&late2, "2026-12-13T01:20:00Z"))
+                .unwrap();
+        }
+    };
+    let rep = drain(&spool, &base, None, None, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 0, 2));
+    let s = stored(&spool, &late).unwrap();
+    assert_eq!(s.enqueued_at, "2026-12-13T01:20:00Z", "留的是新登记");
+    assert!(
+        s.confirmed_giveups == 0 && s.failed_reason.is_none(),
+        "新登记不继承旧登记的计数：{s:?}"
+    );
+}
+
+/// 用户照 doctor 的提示把 failed/ 里的记录挪回 pending/：重送从头计账
+/// （退避、计次都重来），不是带着旧的五次放弃只试一次、再失败一回就又
+/// 进 failed/。
+#[tokio::test]
+async fn a_record_moved_back_from_failed_starts_with_a_clean_sheet() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str, code: u16| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .mount(srv)
+    };
+    hit("sick-w001", 503).await;
+    hit("fresh-w001", 200).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let sick = transcript(tmp.path(), "sick.jsonl", msg);
+    let mut back = rec(&sick, "2026-12-13T01:05:00Z");
+    back.given_up = true;
+    back.confirmed_giveups = 5;
+    back.failed_reason = Some("transient_exhausted".into());
+    back.failed_at = Some("2026-12-13T01:30:00Z".into());
+    spool.enqueue(&back).unwrap();
+    let fresh = transcript(tmp.path(), "fresh.jsonl", msg);
+    spool.enqueue(&rec(&fresh, "2026-12-13T01:06:00Z")).unwrap();
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 1));
+    assert_eq!(waits.len(), 8, "挪回来的记录退避从头烧");
+    let s = stored(&spool, &sick).unwrap();
+    assert!(
+        s.confirmed_giveups == 1 && s.failed_reason.is_none() && s.failed_at.is_none(),
+        "从头的账算起：{s:?}"
+    );
+    assert_eq!(spool.counts().unwrap().1, 0, "没有再进 failed/");
+}
+
+/// 认领件读不出来是错误，不能当成一条空记录往下走。
+#[test]
+fn a_claim_that_cannot_be_read_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    std::fs::create_dir_all(spool.claim_dir()).unwrap();
+    let p = spool.claim_dir().join("x.json");
+    std::fs::write(&p, "not json").unwrap();
+    assert!(spool.read_claimed(&p).is_err());
+    std::fs::remove_file(&p).unwrap();
+    assert!(spool.read_claimed(&p).is_err());
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]

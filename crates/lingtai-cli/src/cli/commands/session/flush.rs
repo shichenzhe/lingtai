@@ -38,7 +38,8 @@ pub(crate) struct PendingRecord {
     /// 的那些回不计。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub confirmed_giveups: u32,
-    /// 挪进 failed/ 时附上的原因与时刻（pending 里恒 None）。
+    /// 挪进 failed/ 时附上的原因与时刻（从 failed/ 挪回待发的记录读出来时
+    /// 连账一起清掉，见 [`Self::revived`]——处理中的记录上恒 None）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +48,19 @@ pub(crate) struct PendingRecord {
 
 fn is_zero(n: &u32) -> bool {
     *n == 0
+}
+
+impl PendingRecord {
+    /// 从 failed/ 挪回待发的记录带着上一轮的放弃计数、原因与时刻：重送从
+    /// 头的账算起——不然只试一次、再失败一回就又进 failed/。
+    fn revived(mut self) -> Self {
+        if self.failed_reason.take().is_some() {
+            self.failed_at = None;
+            self.given_up = false;
+            self.confirmed_giveups = 0;
+        }
+        self
+    }
 }
 
 /// 记录文件名 = 路径的 SHA-256 前 32 位：同一路径重复登记覆盖同一条。
@@ -208,7 +222,10 @@ impl Spool {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
             {
-                Some(rec) => out.push((rec.given_up, rec.enqueued_at.clone(), name, path, rec)),
+                Some(rec) => {
+                    let key = (rec.given_up, rec.enqueued_at.clone());
+                    out.push((key.0, key.1, name, path, rec.revived()))
+                }
                 // 列举与读之间被删了（另一进程刚处理完）
                 None if !path.exists() => continue,
                 None => {
@@ -264,6 +281,15 @@ impl Spool {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("认领 {} 失败", path.display())),
         }
+    }
+
+    /// 读认领件（认领之后只有投递进程能动它）；从 failed/ 挪回来的记录
+    /// 读出来时清掉上一轮的账。
+    fn read_claimed(&self, claimed: &Path) -> Result<PendingRecord> {
+        let body = fs::read(claimed).with_context(|| format!("读 {} 失败", claimed.display()))?;
+        serde_json::from_slice(&body)
+            .map(PendingRecord::revived)
+            .with_context(|| format!("解析 {} 失败", claimed.display()))
     }
 
     /// 放回待发，内容换成 `rec`；盘上已有同一个会话文件的新登记时留新的
@@ -939,9 +965,21 @@ async fn drain_with(
         let (queue, quarantined) = spool.list_pending()?;
         rep.failed += quarantined;
         let mut round_cut = false;
-        for (path, rec) in queue {
+        for (path, _) in queue {
             let Some(claimed) = spool.claim(&path)? else {
                 continue;
+            };
+            // 认领到的可能是列举之后 hook 重新登记的那一份（队列前面有记录
+            // 在退避时，这个窗口是分钟级）：以认领到的为准——新登记的不欠
+            // 旧记录的账
+            let rec = match spool.read_claimed(&claimed) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    tracing::warn!(path = %claimed.display(), error = %e, "session flush：认领的记录读不出，挪进 failed");
+                    spool.quarantine_unreadable(&claimed, "unreadable_record", &now_rfc3339())?;
+                    rep.failed += 1;
+                    continue;
+                }
             };
             match handle(&ctx, &claimed, &rec, &mut backoff, round_cut, pause).await? {
                 Disposition::Delivered(n) => {
