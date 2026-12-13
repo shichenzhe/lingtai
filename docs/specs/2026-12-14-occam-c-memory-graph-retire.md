@@ -45,7 +45,7 @@
 
 删 `crates/lingtai-dream/src/link.rs`（804 行）与其测试 `crates/lingtai-dream/tests/link.rs`；`PASS_ORDER` 去掉 `link`，成为 `encode`、`audit`、`upgrade`、`merge`、`profile`、`entity`、`promote` 七项；调度器的 `"link"` 分派臂、`DreamLoop` 的 `link_top_n` / `link_sim_floor` 两字段与捕获、启动日志里的两个字段随删；`LinkCfg` 与 `[dream.link]` 段删除。`EVENT_DREAM_LINK` 常量保留（§3.9）。**循环存活**（批 A 的 R-A-10）：调度器的启动判据不动。
 
-启动告警文案（`crates/lingtai-server/src/run.rs`）「dream LLM 五级将跳过：未配置 llm.chat（链接级降级纯规则边、需嵌入器）」改成「dream LLM 四级将跳过：未配置 llm.chat」——用模型的级由五级（encode / upgrade / merge / link / promote）变四级。
+启动告警文案（`crates/lingtai-server/src/run.rs`）只删括注：`dream LLM 五级将跳过：未配置 llm.chat`。「五级」数的是没有 `llm.chat` 就整级跳过的 LLM 级（encode / audit / upgrade / merge / profile，与 `dream_sched.rs` 的降级说明同口径）；链接级没有 chat 时降级跑纯规则边，从来不在这个计数里，级数不随本批变。
 
 ### 3.2 写入链
 
