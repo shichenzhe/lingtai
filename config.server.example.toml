@@ -63,7 +63,9 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不挂载 404�
 # LDAP 身份源 / MCP OAuth / [llm.*] 各能力段与 config.example.toml 的
 # 注释示例一致（放开即启用；完整键说明见该文件）：
 # [auth.ldap]  url / starttls / timeout_secs / dn_template / service_dn /
-#              service_password / user_base / user_filter
+#              service_password / user_base / user_filter /
+#              login_max_failures_per_account / login_max_failures_per_ip /
+#              login_window_secs（失败登录限流，缺省即开）
 # [auth.oauth] signing_key（≥32 字节）/ token_ttl_secs（缺省 3600，<60 拒）
 # [llm.chat]     base_url / model / api_key / enable_thinking
 # [llm.chat_small] base_url / model / api_key / enable_thinking（判别/抽取小模型）

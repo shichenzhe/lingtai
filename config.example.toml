@@ -64,10 +64,11 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不�
 # LDAP 身份源（能力段——缺省不写 = 关闭）：两种绑定形态二选一——直绑
 #（dn_template，{login} 占位，匿名免服务账号）或服务账号搜索
 #（user_base/user_filter 必备 + service_dn/service_password 可选服务账号，
-# 匿名 bind/search 形态有意允许）。启动校验六条（配置错误不静默）：url
+# 匿名 bind/search 形态有意允许）。启动校验七条（配置错误不静默）：url
 # 空 / 两形态同配 / 搜索形态缺 base 或 filter / ldaps:// 且 starttls 同开
 #（双重 TLS 封装）/ 绑定形态必选一（只配 url 拒）/ 孤儿
-# service_password 拒。本段以 [server] auth_token 在场为前提：鉴权
+# service_password 拒 / 任一登录限流阈值非 0 而 login_window_secs 不在
+# 1..86400 拒。本段以 [server] auth_token 在场为前提：鉴权
 # 关闭 + 本段在场 → 启动报错（不静默跑无鉴权形态）。
 # [auth.ldap]
 # url = "ldap://ldap.example.com:389"       # ldap://host:389 或
@@ -76,6 +77,12 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不�
 # starttls = false                         # 明文端口上协商 STARTTLS（缺省
 #                                          # false；ldaps:// 下配 true 拒）
 # timeout_secs = 5                        # 连接/搜索超时秒（缺省 5）
+# login_max_failures_per_account = 10    # 失败登录限流（缺省开）：同一账号在滑动窗内
+#                                          # 被接受的错口令次数，超过后登录答 429 且
+#                                          # 不再外呼 LDAP；0 = 该维度关
+# login_max_failures_per_ip = 30         # 同一客户端地址（跨账号）的上限；0 = 关
+# login_window_secs = 900                # 滑动窗秒数（缺省 900 = 15 分钟；任一阈值
+#                                          # 非 0 时须在 1..86400）
 # dn_template = "uid={login},ou=people,dc=example,dc=com"
 #                                          # 直绑形态：{login} 替换登录名后
 #                                          # 直接作为绑定 DN

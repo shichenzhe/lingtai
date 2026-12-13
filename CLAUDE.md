@@ -52,7 +52,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 | `lingtai-memory` | 记忆域核心：事件常量单点 + MemoryService/LedgerService + 跨域 hooks 端口 + `Lingtai` 组合门面（装配与 57 pub 方法族转发）。 |
 | `lingtai-search` | 检索域：SearchEngine BM25/向量双路融合 + 条件 rerank + transcripts 段通道 + tantivy/jieba 索引与余弦/RRF/时间加权纯函数。 |
 | `lingtai-graph` | 图谱域：GraphBackend 三实现（关系 CTE / AGE / Neo4j 镜像）+ GraphService + graph_hits 管线。 |
-| `lingtai-identity` | 身份域：AuthStep 有序链 + login_core 六步管道（三面共用）+ 内置 OAuth AS + JWT/LDAP 原语（手写不引 SDK）。 |
+| `lingtai-identity` | 身份域：AuthStep 有序链 + login_core 六步管道（三面共用，内含失败登录滑动窗限流）+ 内置 OAuth AS + JWT/LDAP 原语（手写不引 SDK）。 |
 | `lingtai-dream` | L2 离线提炼九 pass（encode→entity→promote 等；PASS_ORDER 执行序单点），transcripts 沉淀为记忆并挂矛盾审计。 |
 | `lingtai-mcp` | MCP 工具十四件套（memory_*/session_*/source_*/skill_*/reminder_*/handoff_* 前缀）；direct（进程内直调门面）与 rest（网关转发）双形态同 schema。 |
 | `lingtai-server` | axum 组合根：REST `/api` + MCP `/mcp` + Web UI + 五形态鉴权装配 + dream/备份/ingest 调度 + 治理审计。 |

@@ -86,7 +86,7 @@ bind = "0.0.0.0:8420"
 - Response shape and headers identical to the per-user limiter; every 429 increments the stats `auth.anon_throttled` counter.
 - **0 = off** (default) — the anon limiter is not even constructed, zero drift. With auth off (`server.auth_token` absent) it is not mounted either, whatever the value — the layer wraps the auth middleware.
 
-Auth-failure observability rides the same stack (no config key): with auth on, a 401 answer to a request that **did** carry a token lands a throttled `user.login_failed` audit event — at most one per token fingerprint per 5-min window (payload `{reason:"invalid_token", count, token_fingerprint}`, repeats counted in `count`, never the token itself); the live window total surfaces in stats `auth.invalid_token_5m`.
+Auth-failure observability rides the same stack (no config key): with auth on, a 401 answer to a request that **did** carry a token lands a throttled `user.login_failed` audit event — at most one per token fingerprint per 5-min window (payload `{reason:"invalid_token", count, token_fingerprint}`, repeats counted in `count`, never the token itself); the live window total surfaces in stats `auth.invalid_token_5m`. Wrong-password logins are counted and audited separately — see §2.1 (`auth.ldap.login_*` keys).
 
 ## 2. Authentication ([auth] / [auth.ldap] / [auth.oauth])
 
@@ -106,7 +106,7 @@ Removed legacy surface:
 
 ### 2.1 LDAP identity source ([auth.ldap])
 
-The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The section presupposes `server.auth_token` being present: without it the six rules below are still validated first, and startup then **fails** with a named error pointing at `[server] auth_token` — the same rule as `[auth.oauth]` (LDAP form login needs a login state, and the login state rests on the identity table the bootstrap token creates; a configuration error must not pass silently). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The section presupposes `server.auth_token` being present: without it the seven rules below are still validated first, and startup then **fails** with a named error pointing at `[server] auth_token` — the same rule as `[auth.oauth]` (LDAP form login needs a login state, and the login state rests on the identity table the bootstrap token creates; a configuration error must not pass silently). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -118,8 +118,11 @@ The whole section is optional — absent = the LDAP login capability is off (`/a
 | `auth.ldap.service_password` | none | Service account password; present without `service_dn` fails startup (rule 6 — an orphan key is a config leftover) |
 | `auth.ldap.user_base` | none | Search base DN (mandatory in the search form, rule 3) |
 | `auth.ldap.user_filter` | none | Search filter with the `{login}` placeholder, e.g. `(&(objectClass=person)(uid={login}))` (mandatory in the search form, rule 3) |
+| `auth.ldap.login_max_failures_per_account` | 10 | Failed-login throttle, account dimension: wrong passwords accepted for one account over `login_window_secs` (faces and addresses pooled); beyond it logins answer 429 without an LDAP call until the oldest failure leaves the window; `0` = dimension off |
+| `auth.ldap.login_max_failures_per_ip` | 30 | Failed-login throttle, address dimension: wrong passwords accepted for one client address over `login_window_secs` (accounts pooled — the password-spraying face); `0` = dimension off; inert without a peer address |
+| `auth.ldap.login_window_secs` | 900 | Sliding window of both dimensions in seconds; must be 1..86400 while any threshold is above 0 (rule 7) |
 
-**Startup validation, six rules (fail-fast — config errors must not be silent)**:
+**Startup validation, seven rules (fail-fast — config errors must not be silent)**:
 
 1. Section present but `url` empty → error (must not be silently treated as off);
 2. `dn_template` together with any service-form key (`service_dn`/`service_password`/`user_base`/`user_filter`) → error (direct bind and search are mutually exclusive);
@@ -127,6 +130,15 @@ The whole section is optional — absent = the LDAP login capability is off (`/a
 4. `ldaps://` (case-insensitive) + `starttls = true` → error (double TLS wrapping; most servers reject it);
 5. No binding form at all (only `url`) → error (every login would be Unreachable);
 6. Orphan `service_password` without `service_dn` → error (the password only pairs with a service account DN).
+7. A login-throttle threshold above 0 with `login_window_secs` outside 1..86400 → error (the window is the one knob that silently changes what every threshold means; 0 would let a blocked caller straight back in).
+
+**Login failure throttling** — the three `auth.ldap.login_*` rows above, on by default once the section is configured:
+
+- Wrong-password logins are counted over a sliding window in two independent dimensions: **per account** across addresses and **per client address** across accounts. Once either reaches its threshold, further logins answer 429 on `POST /api/auth/login` (`Retry-After` carries the wait) or the error banner on the `POST /login` form, and are **not checked against LDAP** until the oldest counted failure leaves the window. Both faces share the counters; the CLI rides REST.
+- Only the LDAP wrong-credential answer counts (an empty password included). An unreachable upstream, a username failing the whitelist and a disabled account do not — an LDAP outage must not lock everybody out at recovery. A successful login clears that account's failures, not the address's.
+- Every checked failure lands a `user.login_failed` audit event — payload `{reason:"invalid_credentials", username, ip, face, blocked}`, actor `anonymous`, never the password; the failure that crosses a threshold is flagged `blocked: true`. Refused attempts are neither counted nor audited. The events land even with both thresholds at 0.
+- The client address follows the anonymous limiter's rule: the TCP peer, or the first non-trusted `X-Forwarded-For` entry when `[server] trusted_proxies` (§1.2) lists the proxy. Without a peer address only the account dimension runs.
+- The counters live in process memory — a restart clears them and each api replica keeps its own window. The account dimension can be provoked by anyone who knows a username; where availability outweighs that, set `login_max_failures_per_account = 0` and keep the address dimension.
 
 LDAP login behavior (pipeline, JIT provisioning, multi-token) is in [docs/architecture.md](architecture.md) §4.1 / §4.2; the login surfaces are in [docs/api.md](api.md).
 
@@ -422,6 +434,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 | `server.auth_token` | auth off — and with `governance.auto_approve_min_confidence` unset the write-face auto-review then defaults to min = 0.5 (REST save / MCP memory_add rows with system-judged confidence ≥ 0.5 land active, §7) |
 | `[auth.ldap]` | LDAP login off (`/api/auth/login` 404; `GET /login` → static notice page) |
 | `[auth.oauth]` | OAuth endpoints unmounted (404); JWT channel inert |
+| `auth.ldap.login_*` at their defaults | once `[auth.ldap]` is configured the failed-login throttle is on — 10 wrong passwords per account / 30 per client address in 15 minutes, then 429 without an LDAP call (§2.1) |
 | `dream.entity_graph.enabled = false` | pass skipped without consuming the watermark |
 | `server.rate_limit_per_min = 0` | no rate-limit middleware, zero headers |
 | `server.rate_limit_anon_per_min = 0` | no anonymous limiter (not even constructed) |

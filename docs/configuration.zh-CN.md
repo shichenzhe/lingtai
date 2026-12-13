@@ -86,7 +86,7 @@ bind = "0.0.0.0:8420"
 - 响应形态与响应头与 per-user 限流一致；每次 429 递增 stats `auth.anon_throttled` 计数。
 - **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。鉴权关闭（`server.auth_token` 缺席）时无论取值都不挂载——该层包在鉴权中间件外层。
 
-认证失败可观测性同栈搭载（无配置键）：鉴权开启时，对**确实携带** token 的请求答 401 会落一条节流的 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`，重复计入 `count`，token 本体永不出现）；活窗总数在 stats `auth.invalid_token_5m` 浮现。
+认证失败可观测性同栈搭载（无配置键）：鉴权开启时，对**确实携带** token 的请求答 401 会落一条节流的 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`，重复计入 `count`，token 本体永不出现）；活窗总数在 stats `auth.invalid_token_5m` 浮现。错口令登录另行计数与审计——见 §2.1 的 `auth.ldap.login_*` 键。
 
 ## 2. 认证（[auth] / [auth.ldap] / [auth.oauth]）
 
@@ -106,7 +106,7 @@ bind = "0.0.0.0:8420"
 
 ### 2.1 LDAP 身份源（[auth.ldap]）
 
-整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`GET /login` 303 到静态提示页——POST 无凭证落 401、带有效凭证 404）。本段以 `server.auth_token` 在场为前提：缺席时下面六条校验照常先执行，随后**启动报错**并指名 `[server] auth_token`——与 `[auth.oauth]` 同一条规则（LDAP 表单登录以登录态为前提，登录态依赖 bootstrap token 建立的身份表；配置错误不得静默放过）。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`GET /login` 303 到静态提示页——POST 无凭证落 401、带有效凭证 404）。本段以 `server.auth_token` 在场为前提：缺席时下面七条校验照常先执行，随后**启动报错**并指名 `[server] auth_token`——与 `[auth.oauth]` 同一条规则（LDAP 表单登录以登录态为前提，登录态依赖 bootstrap token 建立的身份表；配置错误不得静默放过）。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -118,8 +118,11 @@ bind = "0.0.0.0:8420"
 | `auth.ldap.service_password` | 无 | 服务账号密码；已配置而无 `service_dn` 启动报错（规则 6——孤儿键属配置残留） |
 | `auth.ldap.user_base` | 无 | 用户搜索基 DN（搜索形态必备，规则 3） |
 | `auth.ldap.user_filter` | 无 | 用户搜索过滤器，`{login}` 占位，如 `(&(objectClass=person)(uid={login}))`（搜索形态必备，规则 3） |
+| `auth.ldap.login_max_failures_per_account` | 10 | 失败登录限流·账号维度：同一账号在 `login_window_secs` 内被接受的错口令次数（登录面与来源地址合并计）；超过后登录答 429、不再外呼 LDAP，直到最早一次失败出窗；`0` = 该维度关 |
+| `auth.ldap.login_max_failures_per_ip` | 30 | 失败登录限流·地址维度：同一客户端地址在 `login_window_secs` 内被接受的错口令次数（账号合并计——针对撞库喷洒）；`0` = 该维度关；取不到对端地址时不起作用 |
+| `auth.ldap.login_window_secs` | 900 | 两个维度的滑动窗秒数；任一阈值大于 0 时须在 1..86400（规则 7） |
 
-**启动校验六条（fail-fast——配置错误不得静默放行）**：
+**启动校验七条（fail-fast——配置错误不得静默放行）**：
 
 1. 段已配置但 `url` 为空 → 报错（不得静默当作关闭）；
 2. `dn_template` 与任一 service 形态键（`service_dn`/`service_password`/`user_base`/`user_filter`）同配 → 报错（直绑与搜索二选一）；
@@ -127,6 +130,15 @@ bind = "0.0.0.0:8420"
 4. `ldaps://`（大小写不敏感）+ `starttls = true` → 报错（双重 TLS 封装，多数服务器将拒绝）；
 5. 绑定形态一个都没配（只配 `url`）→ 报错（每次登录恒 Unreachable）；
 6. 孤儿 `service_password`（无 `service_dn`）→ 报错（密码只与服务账号 DN 成对使用）。
+7. 任一登录限流阈值大于 0 而 `login_window_secs` 不在 1..86400 → 报错（窗长是会悄悄改写每个阈值含义的那一个旋钮；0 等于被挡的人立刻又能试）。
+
+**失败登录限流**——上面三行 `auth.ldap.login_*` 键，本段配置后缺省即开：
+
+- 错口令登录在滑动窗内按两个独立维度计数：**按账号**（跨来源地址）与**按客户端地址**（跨账号）。任一维度到阈值后，`POST /api/auth/login` 答 429（`Retry-After` 带等待秒数）、`POST /login` 表单答错误横幅，并且**不再外呼 LDAP**，直到最早一次被计的失败出窗。两个面共用计数；CLI 走 REST。
+- 只有 LDAP 的错凭据应答计数（空口令也算）。上游不可达、用户名不过白名单、账号被禁用都不计——LDAP 故障不能让恢复时所有人都进不来。登录成功清掉该账号的失败，不清地址上的。
+- 每次真做了校验的失败落一条 `user.login_failed` 审计事件——payload `{reason:"invalid_credentials", username, ip, face, blocked}`，actor `anonymous`，绝不含口令；跨过阈值的那一次标 `blocked: true`。被拒的尝试既不计数也不落事件。两个阈值都配 0 时事件照落。
+- 客户端地址沿用匿名限流的规则：取 TCP 对端；`[server] trusted_proxies`（§1.2）列入反代网段后取第一个非受信的 `X-Forwarded-For` 条目。取不到对端地址时只有账号维度生效。
+- 计数在进程内存里——重启即清，每个 api 副本各计各的窗。账号维度谁都能触发（知道用户名就行）；可用性更要紧的部署把 `login_max_failures_per_account = 0` 配上，只留地址维度。
 
 LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §4.1 / §4.2；登录三面见 [docs/api.zh-CN.md](api.zh-CN.md)。
 
@@ -422,6 +434,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `server.auth_token` | 鉴权关——且此时若未设 `governance.auto_approve_min_confidence`，写入面自动审缺省落到 min = 0.5（REST save / MCP memory_add 中系统判定置信度 ≥ 0.5 的行落 active，见 §7） |
 | `[auth.ldap]` | LDAP 登录关（`/api/auth/login` 404；`GET /login` → 静态提示页） |
 | `[auth.oauth]` | OAuth 端点不挂载（404）；JWT 通道不激活 |
+| `auth.ldap.login_*` 取缺省 | 配了 `[auth.ldap]` 即开启失败登录限流——同一账号 10 次 / 同一客户端地址 30 次错口令（15 分钟内），之后答 429 且不外呼 LDAP（§2.1） |
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
 | `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
 | `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
