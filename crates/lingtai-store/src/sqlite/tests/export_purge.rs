@@ -241,7 +241,7 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
             "username": "u1",
             "ip": "10.0.0.1",
             "face": "rest",
-            "blocked": false,
+            "blocked_by": [],
         }),
     })
     .unwrap();
@@ -399,7 +399,16 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
         "user.login_failed 错口令行的 username 随抹除改写"
     );
     assert_eq!(cred.actor, "anonymous", "actor 不是该用户——不动");
-    assert_eq!(cred.payload["ip"], "10.0.0.1", "其余键原样");
+    assert!(
+        cred.payload.get("ip").is_none(),
+        "user.login_failed 错口令行的 ip 键随抹除删除（客户端地址是个人数据）"
+    );
+    assert_eq!(cred.payload["face"], "rest", "除 username 与 ip 外的键原样");
+    assert_eq!(
+        cred.payload["blocked_by"],
+        serde_json::json!([]),
+        "数组键原样"
+    );
     let token = failed
         .iter()
         .find(|e| e.payload["reason"] == "invalid_token")

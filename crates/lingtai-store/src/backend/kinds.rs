@@ -56,9 +56,10 @@ pub fn purged_actor(username: &str) -> String {
 
 /// events payload.username 白名单 kind 集：`user.*` 族
 /// 审计事件（payload = `{"username": <目标用户>, ...}`——目标用户名须随
-/// 抹除同改为 [`purged_actor`] 形态；没有该键的事件跳过，所以
-/// `user.login_failed` 的无效 token 形态不受影响）；其余 kind（`memory.*` /
-/// `memories.*`）payload **不动**（memory_id/signal 等已是不可关联 ID）。
+/// 抹除同改为 [`purged_actor`] 形态，payload 的 `ip` 键一并删除；没有
+/// username 键的事件跳过，所以 `user.login_failed` 的无效 token 形态不受
+/// 影响）；其余 kind（`memory.*` / `memories.*`）payload **不动**
+/// （memory_id/signal 等已是不可关联 ID）。
 pub const PURGE_PAYLOAD_KINDS: [&str; 10] = [
     "user.created",
     "user.token_reset",
