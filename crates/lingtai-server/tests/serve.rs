@@ -3084,7 +3084,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         .unwrap();
     lt.store.upsert_vector(&a.id, 2, &[0.3, 0.4]).await.unwrap();
 
-    // dream 事件回放语料：encode 两条（最新生效）、decay 一条、其余三级无
+    // dream 事件回放语料：encode 两条（最新生效）、decay 一条（退役后的
+    // 存量事件，证明退役键不回放）、其余四级无
     let dream_ev = |kind: &str, payload: serde_json::Value| NewEvent {
         kind: kind.into(),
         actor: "dream".into(),
@@ -3320,10 +3321,13 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         v["dream"]["encode"],
         serde_json::json!({"memories_created": 2, "transcripts_scanned": 1})
     );
-    assert_eq!(
-        v["dream"]["decay"],
-        serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2}),
+    // decay 已退役：存量事件仍在表里，但不再回放——恒 null
+    assert!(
+        v["dream"]["decay"].is_null(),
+        "退役键不得回放存量事件：{}",
+        v["dream"]["decay"]
     );
+    assert!(v["dream"]["quality"].is_null());
     assert!(v["dream"]["audit"].is_null());
     assert!(v["dream"]["upgrade"].is_null());
     assert!(v["dream"]["merge"].is_null());
@@ -3382,8 +3386,9 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
 }
 /// （M21 冻结面）`dream.link` 事件进事件流但不进 stats 聚合：/api/stats
 /// 的 dream 段恒六键（encode/audit/upgrade/merge/decay/quality——quality
-/// 为 2026-12-08 分层质量审计 additive 键）——link 报告经
-/// events_tail/事件查询面可见，stats 面零触碰（R-M21-4 冻结铁则）。
+/// 为 2026-12-08 分层质量审计 additive 键；decay / quality 已退役、恒
+/// null）——link 报告经 events_tail/事件查询面可见，stats 面零触碰
+/// （R-M21-4 冻结铁则）。
 #[tokio::test]
 async fn stats_dream_section_stays_six_keys_with_link_events() {
     let dir = DataDir::new();

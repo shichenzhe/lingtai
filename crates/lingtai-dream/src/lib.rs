@@ -21,10 +21,9 @@ pub const PASS_ORDER: &[&str] = &[
     "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity", "promote",
 ];
 
-/// dream 十 pass 的落库事件 kind（与 [`PASS_ORDER`] 十项按名一一对应，
-/// 常量序=定义序非执行序）。值 = events 表 wire 契约，落库与消费面一律
-/// 引常量勿手抄字面量；encode→decay 五件另被 serve `DREAM_EVENT_KINDS`
-/// 回放白名单同源消费。
+/// dream pass 的落库事件 kind（值 = events 表 wire 契约，落库与消费面一律
+/// 引常量勿手抄字面量；常量序 = 定义序非执行序）。`EVENT_DREAM_DECAY` 与
+/// `EVENT_DREAM_QUALITY` 的 pass 已退役，常量留给存量事件与只读目录。
 pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
