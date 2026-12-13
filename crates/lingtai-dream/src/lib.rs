@@ -1,4 +1,4 @@
-//! lingtai-dream：L2 离线提炼十 pass。周期调度在 lingtai-server 的
+//! lingtai-dream：L2 离线提炼九 pass。周期调度在 lingtai-server 的
 //! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 为
 //! encode 内挂的 on-write 对账钩子，不占独立序位）。
 //!
@@ -19,7 +19,6 @@
 /// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；cross_check 为 encode 内挂不在序）
 pub const PASS_ORDER: &[&str] = &[
     "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity", "promote",
-    "quality",
 ];
 
 /// dream 十 pass 的落库事件 kind（与 [`PASS_ORDER`] 十项按名一一对应，
@@ -80,7 +79,6 @@ pub mod link;
 pub mod merge;
 pub mod profile;
 pub mod promote;
-pub mod quality;
 pub mod redact;
 pub mod upgrade;
 
@@ -94,9 +92,6 @@ pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
 pub use promote::{
     GENERALIZE_SYSTEM_PROMPT, L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass,
 };
-pub use quality::{
-    QUALITY_STRATA, QUALITY_SYSTEM_PROMPT, QualityReport, StratumCounters, quality_pass,
-};
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};
 
 #[cfg(test)]
@@ -108,7 +103,7 @@ mod pass_order_tests {
             crate::PASS_ORDER,
             &[
                 "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity",
-                "promote", "quality",
+                "promote",
             ]
         );
     }

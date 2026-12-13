@@ -1260,7 +1260,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         "dream.schedule_secs",
         "dream.default_user",
         "dream.audit_sample",
-        "dream.quality_sample",
         "dream.upgrade_scan",
         "dream.merge_scan",
         "dream.redact",
@@ -2475,18 +2474,22 @@ fn unknown_keys_are_rejected_in_every_section() {
         .unwrap_or_default();
     assert!(err.contains("unknown field `graph_weight`"), "{err}");
     // 已退役的键：报错指名，存量配置照报错手删
-    for src in [
-        "[dream]\ndecay_soft_days = 90\n",
-        "[dream]\ndecay_hard_days = 180\n",
-        "[dream.decay_type_days.episodic]\nsoft_days = 30\n",
+    for (src, key) in [
+        ("[dream]\ndecay_soft_days = 90\n", "decay_soft_days"),
+        ("[dream]\ndecay_hard_days = 180\n", "decay_hard_days"),
+        (
+            "[dream.decay_type_days.episodic]\nsoft_days = 30\n",
+            "decay_type_days",
+        ),
+        ("[dream]\nquality_sample = 5\n", "quality_sample"),
     ] {
         let err = toml::from_str::<ServeConfig>(src)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(
-            err.contains("unknown field"),
-            "已退役键应被拒：{src:?} → {err}"
+            err.contains(&format!("unknown field `{key}`")),
+            "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
         );
     }
 }
