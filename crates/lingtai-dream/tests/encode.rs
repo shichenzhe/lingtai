@@ -238,6 +238,66 @@ async fn encode_creates_episodic_memories_and_advances_watermark() {
     assert_eq!(rep2.memories_created, 0);
 }
 
+/// encode 产物带业务发生时间 = 会话段的事件时间，不是写入时刻：事件时间
+/// 落在过去时 occurred_at 早于 created_at；摘要行的 source 仍是会话指针。
+#[tokio::test]
+async fn encode_products_carry_session_event_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let at = "2024-03-12T01:00:00.000000000Z";
+    lt.store
+        .upsert_transcript_tristate_timed(
+            &NewTranscript {
+                owner: "default".into(),
+                machine: "mac-1".into(),
+                project: "lingtai".into(),
+                session_id: "s-occurred".into(),
+                agent: "claude-code".into(),
+                content: r#"[{"role":"user","content":"去年三月我们上线了网关限流"}]"#.into(),
+                untrusted: false,
+            },
+            Some(at),
+        )
+        .await
+        .unwrap();
+
+    let (_server, chat) = chat_returning(
+        r#"[{"title":"网关限流上线","body":"上线了网关限流，突发上限是常规的两倍。","tags":["运维"],"type":"episodic"}]"#,
+    )
+    .await;
+    let rep = encode_pass(
+        Arc::clone(&lt),
+        &chat,
+        &chat,
+        "default",
+        20,
+        false,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.memories_created, 1);
+
+    let mems = lt
+        .store
+        .list_memories(None, None, None, None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(mems.len(), 1);
+    assert_eq!(mems[0].occurred_at, at, "发生时间 = 会话段事件时间");
+    assert!(
+        mems[0].occurred_at < mems[0].created_at,
+        "事件时间（{at}）早于写入时刻（{}）",
+        mems[0].created_at
+    );
+    assert!(
+        mems[0].sources[0].starts_with("lt:t:mac-1:s-occurred:"),
+        "source 仍是会话指针：{:?}",
+        mems[0].sources
+    );
+}
+
 /// M91（R-M91-13 配套）：encode_prompt 覆盖生效面——配置值（trim 后）
 /// 逐字到达 LLM 的 system 位**基础段**；**空白串按缺省处理**（回落生产
 /// 常量 [`ENCODE_SYSTEM_PROMPT`]，缺省铁则的防呆边）。M96（T6）起覆盖的

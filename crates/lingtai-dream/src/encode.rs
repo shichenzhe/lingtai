@@ -633,8 +633,13 @@ async fn encode_owner(
         // 水位照推）；重试仍 Err → 行级 fail 计数 +1 不推水位（批 15b
         // B2 改语义），封顶放弃。不动面：llm_error（complete Err）不
         // 重试（两分类语义不动）；空数组是合法成功不触发重试。
-        let (items, parse_bad) = match parse_items(&raw, &scope, &source, valid_project(&t.project))
-        {
+        let (items, parse_bad) = match parse_items(
+            &raw,
+            &scope,
+            &source,
+            valid_project(&t.project),
+            &t.at,
+        ) {
             Ok(v) => v,
             Err(first) => {
                 report.parse_retried += 1;
@@ -668,7 +673,7 @@ async fn encode_owner(
                         continue;
                     }
                 };
-                match parse_items(&raw, &scope, &source, valid_project(&t.project)) {
+                match parse_items(&raw, &scope, &source, valid_project(&t.project), &t.at) {
                     Ok(v) => v,
                     Err(e) => {
                         // raw_head 是脱敏链下游的观测——
@@ -964,13 +969,15 @@ fn transcript_source(t: &TranscriptRecord) -> String {
 /// （合法成功）与全坏（bad>0 且零好条）都走 Ok 返回——有损与否由
 /// 调用方按 bad 数裁决水位。
 ///
-/// 返回 `(好条目, 坏条数)`。
+/// 返回 `(好条目, 坏条数)`。每条的发生时间取会话段的 `at`（事件时间，
+/// 调用点传 transcript 行的原值；归一在写入门面——不经 LLM）。
 #[allow(clippy::type_complexity)]
 fn parse_items(
     raw: &str,
     scope: &str,
     source: &str,
     dir_project: Option<&str>,
+    at: &str,
 ) -> anyhow::Result<(Vec<NewMemory>, usize)> {
     let v: serde_json::Value = serde_json::from_str(strip_code_fence(raw))
         .context("LLM output is not a JSON array of memory items")?;
@@ -1047,7 +1054,7 @@ fn parse_items(
             // fail-open 在 encode_owner 消费面，见 [`normalize_or_drop_trigger_at`]）
             trigger_at: it.trigger_at,
             fired_at: None,
-            occurred_at: None,
+            occurred_at: Some(at.to_string()),
         };
         if let Err(e) = m.validate() {
             // 逐条容错：validate 失败按坏条跳过计（不再拖垮整批）
@@ -1064,6 +1071,9 @@ fn parse_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用会话事件时间（库内规范形态：UTC Z 纳秒定宽串）。
+    const AT: &str = "2024-03-12T01:00:00.000000000Z";
 
     #[test]
     fn system_prompt_constant_locked() {
@@ -1199,10 +1209,11 @@ mod tests {
     fn parse_items_accepts_optional_fields_and_empty_array() {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
-        let (none, bad) = parse_items("[]", scope, source, None).unwrap();
+        let (none, bad) = parse_items("[]", scope, source, None, AT).unwrap();
         assert!(none.is_empty());
         assert_eq!(bad, 0);
-        let (one, bad) = parse_items(r#"[{"body":"统一用 pnpm。"}]"#, scope, source, None).unwrap();
+        let (one, bad) =
+            parse_items(r#"[{"body":"统一用 pnpm。"}]"#, scope, source, None, AT).unwrap();
         assert_eq!(bad, 0);
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].title, None);
@@ -1213,6 +1224,22 @@ mod tests {
         assert_eq!(one[0].sources, vec![source]);
     }
 
+    /// 发生时间取会话段的事件时间（`at` 原样进 `occurred_at`——归一在
+    /// 写入门面；不经 LLM）。
+    #[test]
+    fn parse_items_takes_occurred_at_from_session_at() {
+        let (items, bad) = parse_items(
+            r#"[{"body":"统一用 pnpm。"},{"body":"tantivy 锁冲突先停旧实例。"}]"#,
+            "personal:hjx",
+            "lt:t:mac-1:2026-11-15:01jd",
+            None,
+            AT,
+        )
+        .unwrap();
+        assert_eq!(bad, 0);
+        assert!(items.iter().all(|m| m.occurred_at.as_deref() == Some(AT)));
+    }
+
     #[test]
     fn parse_items_tolerates_code_fenced_json() {
         let scope = "personal:hjx";
@@ -1220,27 +1247,27 @@ mod tests {
         // ```json 围栏 + 尾随 ```：正常解析入库
         let fenced =
             "```json\n[{\"title\":\"选型\",\"body\":\"统一用 pnpm。\",\"tags\":[\"工程\"]}]\n```";
-        let (items, bad) = parse_items(fenced, scope, source, None).unwrap();
+        let (items, bad) = parse_items(fenced, scope, source, None, AT).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(bad, 0);
         assert_eq!(items[0].title.as_deref(), Some("选型"));
         // 无语言标注的围栏 + 前后空白
         assert!(
-            parse_items("  ```\n[]\n```  ", scope, source, None)
+            parse_items("  ```\n[]\n```  ", scope, source, None, AT)
                 .unwrap()
                 .0
                 .is_empty()
         );
         // 缺尾栏（截断输出）：剥前导行后照常解析
         assert_eq!(
-            parse_items("```json\n[{\"body\":\"内容。\"}]", scope, source, None)
+            parse_items("```json\n[{\"body\":\"内容。\"}]", scope, source, None, AT)
                 .unwrap()
                 .0
                 .len(),
             1
         );
         // 只有围栏头无内容 → 仍是解析失败（坏输出分类不变）
-        assert!(parse_items("```json", scope, source, None).is_err());
+        assert!(parse_items("```json", scope, source, None, AT).is_err());
     }
 
     #[test]
@@ -1250,7 +1277,7 @@ mod tests {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
         let chatty = "好的，以下是提炼出的记忆：\n```json\n[{\"title\":\"闲聊\",\"body\":\"围栏前后有闲聊文本也要能入库。\"}]\n```\n希望对你有帮助。";
-        let (items, bad) = parse_items(chatty, scope, source, None).unwrap();
+        let (items, bad) = parse_items(chatty, scope, source, None, AT).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(bad, 0);
         assert_eq!(items[0].title.as_deref(), Some("闲聊"));
@@ -1258,21 +1285,25 @@ mod tests {
         // 无围栏、纯前后闲聊同样提取
         let chatty2 = "提炼结果如下：[{\"body\":\"裸 JSON 前后带闲聊文本。\"}] 以上。";
         assert_eq!(
-            parse_items(chatty2, scope, source, None).unwrap().0.len(),
+            parse_items(chatty2, scope, source, None, AT)
+                .unwrap()
+                .0
+                .len(),
             1
         );
 
         // 纯闲聊无任何 JSON 定界符 → 仍是解析失败（坏输出分类不变）
-        assert!(parse_items("这段输出里没有任何 JSON 载荷", scope, source, None).is_err());
+        assert!(parse_items("这段输出里没有任何 JSON 载荷", scope, source, None, AT).is_err());
     }
 
     #[test]
     fn parse_items_rejects_bad_json_and_counts_bad_items() {
-        let e = parse_items("not json", "personal:hjx", "s", None).unwrap_err();
+        let e = parse_items("not json", "personal:hjx", "s", None, AT).unwrap_err();
         assert!(e.to_string().contains("not a JSON array"), "{e:#}");
         // 逐条容错（批 15b B2）：空 body 校验失败按坏条跳过计——不再
         // 拖垮整批
-        let (items, bad) = parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s", None).unwrap();
+        let (items, bad) =
+            parse_items(r#"[{"body":"   "}]"#, "personal:hjx", "s", None, AT).unwrap();
         assert!(items.is_empty());
         assert_eq!(bad, 1, "validate 失败计坏条");
         // 坏条不丢好条：缺 body 坏条 + 好条共存
@@ -1281,6 +1312,7 @@ mod tests {
             "personal:hjx",
             "s",
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(items.len(), 1, "好条照常构造");
@@ -1299,7 +1331,7 @@ mod tests {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
         let raw = r#"{"project": "lingtai", "data": [{"title": "选型", "body": "统一用 pnpm。"}]}"#;
-        let (items, bad) = parse_items(raw, scope, source, None).unwrap();
+        let (items, bad) = parse_items(raw, scope, source, None, AT).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(bad, 0);
         assert_eq!(
@@ -1308,17 +1340,23 @@ mod tests {
         );
         // 顶层非法 project（含冒号 → 伪造第四段）→ 忽略，元素落 base
         let raw_bad = r#"{"project": "a:b", "data": [{"body": "内容。"}]}"#;
-        let (items, _) = parse_items(raw_bad, scope, source, None).unwrap();
+        let (items, _) = parse_items(raw_bad, scope, source, None, AT).unwrap();
         assert_eq!(
             items[0].scope, "personal:hjx",
             "顶层非法 project 忽略不落段"
         );
         // 空包裹数组 = 合法的"没有值得记"
         assert!(
-            parse_items(r#"{"project": "lingtai", "data": []}"#, scope, source, None)
-                .unwrap()
-                .0
-                .is_empty()
+            parse_items(
+                r#"{"project": "lingtai", "data": []}"#,
+                scope,
+                source,
+                None,
+                AT
+            )
+            .unwrap()
+            .0
+            .is_empty()
         );
     }
 
@@ -1332,7 +1370,7 @@ mod tests {
             {"body": "无元素级，吃顶层缺省。"},
             {"body": "元素级非法（含冒号），退顶层缺省。", "project": "x:y"}
         ]}"#;
-        let (items, _) = parse_items(raw, scope, source, None).unwrap();
+        let (items, _) = parse_items(raw, scope, source, None, AT).unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].scope, "personal:hjx:mcp-gateway", "元素级优先");
         assert_eq!(items[1].scope, "personal:hjx:lingtai", "无元素级吃顶层缺省");
@@ -1350,22 +1388,25 @@ mod tests {
         let scope = "personal:hjx";
         let source = "lt:t:mac-1:2026-11-15:01jd";
         assert!(
-            parse_items(r#"{"project": "lingtai"}"#, scope, source, None).is_err(),
+            parse_items(r#"{"project": "lingtai"}"#, scope, source, None, AT).is_err(),
             "无 data 键"
         );
         assert!(
-            parse_items(r#"{"items": [{"body": "x"}]}"#, scope, source, None).is_err(),
+            parse_items(r#"{"items": [{"body": "x"}]}"#, scope, source, None, AT).is_err(),
             "别的键名不认"
         );
         assert!(
-            parse_items(r#"{"data": "not-an-array"}"#, scope, source, None).is_err(),
+            parse_items(r#"{"data": "not-an-array"}"#, scope, source, None, AT).is_err(),
             "data 非数组"
         );
         assert!(
-            parse_items(r#""bare string""#, scope, source, None).is_err(),
+            parse_items(r#""bare string""#, scope, source, None, AT).is_err(),
             "裸字符串"
         );
-        assert!(parse_items("42", scope, source, None).is_err(), "裸数字");
+        assert!(
+            parse_items("42", scope, source, None, AT).is_err(),
+            "裸数字"
+        );
     }
 
     /// （M32，spec §A1-2）project 产出 → 三段子 scope
@@ -1381,6 +1422,7 @@ mod tests {
             base,
             source,
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(items.len(), 1);
@@ -1394,6 +1436,7 @@ mod tests {
             base,
             source,
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(items[0].scope, "personal:hjx:lingtai");
@@ -1409,7 +1452,7 @@ mod tests {
             r#"[{"body":"统一用 pnpm。"}]"#,
             r#"[{"body":"统一用 pnpm。","project":""}]"#,
         ] {
-            let (items, _) = parse_items(raw, base, source, None).unwrap();
+            let (items, _) = parse_items(raw, base, source, None, AT).unwrap();
             // M32: 项目打标（spec §A1-2）
             assert_eq!(items[0].scope, base, "无/空 project → 两段 base 不漂移");
         }
@@ -1431,14 +1474,14 @@ mod tests {
             (overlong_raw.as_str(), "超长 >64 chars"),
             (r#"[{"body":"统一用 pnpm。","project":"   "}]"#, "纯空白"),
         ] {
-            let (items, _) = parse_items(raw, base, source, None).unwrap();
+            let (items, _) = parse_items(raw, base, source, None, AT).unwrap();
             // M32: 项目打标（spec §A1-2）
             assert_eq!(items[0].scope, base, "非法 project（{why}）按空处理");
         }
         // 64 chars 边界恰好放行（≤64 含边界）
         let edge = "p".repeat(64);
         let edge_raw = format!(r#"[{{"body":"统一用 pnpm。","project":"{edge}"}}]"#);
-        let (items, _) = parse_items(&edge_raw, base, source, None).unwrap();
+        let (items, _) = parse_items(&edge_raw, base, source, None, AT).unwrap();
         assert_eq!(items[0].scope, format!("{base}:{edge}"));
     }
 
@@ -1454,6 +1497,7 @@ mod tests {
             base,
             source,
             None,
+            AT,
         )
         .unwrap();
         // M32: null project 容忍（Option 化）——不丢条、不落子 scope
@@ -1465,6 +1509,7 @@ mod tests {
             base,
             source,
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(items.len(), 2);
@@ -1516,6 +1561,7 @@ mod tests {
             scope,
             source,
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(items.len(), 3);
@@ -1540,7 +1586,7 @@ mod tests {
             r#"[{"body":"统一用 pnpm。"}]"#,
             r#"[{"body":"统一用 pnpm。","type":null}]"#,
         ] {
-            let (items, _) = parse_items(raw, scope, source, None).unwrap();
+            let (items, _) = parse_items(raw, scope, source, None, AT).unwrap();
             assert_eq!(
                 items[0].type_,
                 MemoryType::Episodic,
@@ -1562,6 +1608,7 @@ mod tests {
             "personal:alice",
             "s",
             Some("lingtai"),
+            AT,
         )
         .unwrap();
         assert_eq!(items[0].scope, "personal:alice:lingtai");
@@ -1574,6 +1621,7 @@ mod tests {
             "personal:alice",
             "s",
             Some("lingtai"),
+            AT,
         )
         .unwrap();
         assert_eq!(items[0].scope, "personal:alice:mcp-gateway"); // 元素级优先
@@ -1582,14 +1630,20 @@ mod tests {
     #[test]
     fn parse_items_dir_project_invalid_falls_to_base() {
         assert_eq!(
-            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", Some("bad:slug"))
-                .unwrap()
-                .0[0]
+            parse_items(
+                r#"[{"body":"x"}]"#,
+                "personal:alice",
+                "s",
+                Some("bad:slug"),
+                AT
+            )
+            .unwrap()
+            .0[0]
                 .scope,
             "personal:alice"
         );
         assert_eq!(
-            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None)
+            parse_items(r#"[{"body":"x"}]"#, "personal:alice", "s", None, AT)
                 .unwrap()
                 .0[0]
                 .scope,
@@ -1612,6 +1666,7 @@ mod tests {
             scope,
             source,
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(
@@ -1624,10 +1679,12 @@ mod tests {
             scope,
             source,
             None,
+            AT,
         )
         .unwrap();
         assert_eq!(items[0].trigger_at, None, "显式 null 容忍为缺省");
-        let (items, _) = parse_items(r#"[{"body":"普通记忆。"}]"#, scope, source, None).unwrap();
+        let (items, _) =
+            parse_items(r#"[{"body":"普通记忆。"}]"#, scope, source, None, AT).unwrap();
         assert_eq!(items[0].trigger_at, None, "缺失零漂移");
     }
 

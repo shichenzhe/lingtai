@@ -274,7 +274,8 @@ pub async fn audit_pass(
                                     expires_at: None,
                                     trigger_at: None,
                                     fired_at: None,
-                                    occurred_at: None,
+                                    // 讲的是同一件事：发生时间沿旧条
+                                    occurred_at: Some(m.occurred_at.clone()),
                                 })
                                 .await?;
                             // （spec §B1）：自动批准审计事件——新条逐条

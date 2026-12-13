@@ -254,6 +254,7 @@ async fn high_conf_promotes_active_pointer_and_events() {
     assert_eq!(p.title, orig.title, "title 逐字复制");
     assert_eq!(p.body, orig.body, "body 逐字复制");
     assert_eq!(p.tags, orig.tags, "tags 逐字复制");
+    assert_eq!(p.occurred_at, orig.occurred_at, "发生时间继承原件");
     assert!((p.confidence - 0.5).abs() < 1e-9, "confidence 固定 0.5");
     assert_eq!(
         p.sources,
@@ -891,7 +892,7 @@ async fn chat_absent_skips_whole_round_zero_writes() {
 /// sources 含候选与等价件两条 `lt:generalize:` 指针；请求形状
 /// {team, memory, equivalents}；等价件零触达（原位 active + 零版本快照
 /// ——R-M44-6 簇仅信号）；approved 事件 pipeline=generalize；二轮全
-/// skip（双指针防重）。
+/// skip（双指针防重）。发生时间继承判定候选。
 #[tokio::test]
 async fn l2_generalizes_equivalent_project_memories_to_team() {
     let dir = tempfile::tempdir().unwrap();
@@ -969,6 +970,13 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
     got.sort();
     assert_eq!(got, want, "候选 + 等价簇成员各一条指针");
     assert!((g.confidence - 0.5).abs() < 1e-9, "confidence 固定 0.5");
+    assert!(
+        g.occurred_at == a.occurred_at || g.occurred_at == b.occurred_at,
+        "发生时间继承被泛化的那条候选：{} / {} / {}",
+        g.occurred_at,
+        a.occurred_at,
+        b.occurred_at
+    );
 
     // 请求形状：一次判定调用；system prompt 逐字；user JSON 三键
     let reqs = server.received_requests().await.expect("captured requests");
