@@ -239,19 +239,31 @@ pub(crate) fn record_from_hook_input(
     })
 }
 
-/// 一次投递的失败：瞬时（连接失败、超时、5xx、429——留在队首退避重试）
-/// 或永久（4xx 与解析错误——挪进 failed/）。字符串是给人看的原因。
+/// 一次投递的失败，三档：瞬时（留在队首退避重试）；鉴权（401 / 403——
+/// 整轮立即收手、记录留队，令牌修好后下次触发就送）；永久（挪进 failed/）。
+/// 字符串是给人看的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
     Transient(String),
+    Auth(String),
     Permanent(String),
 }
 
 pub(crate) fn classify_status(status: reqwest::StatusCode) -> Failure {
-    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Failure::Transient(status.to_string())
-    } else {
-        Failure::Permanent(format!("http {}", status.as_u16()))
+    use reqwest::StatusCode;
+    match status {
+        s if s.is_server_error()
+            || matches!(
+                s,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+            ) =>
+        {
+            Failure::Transient(s.to_string())
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            Failure::Auth(format!("http {}", status.as_u16()))
+        }
+        s => Failure::Permanent(format!("http {}", s.as_u16())),
     }
 }
 
@@ -307,13 +319,14 @@ pub(crate) fn read_settled(path: &Path) -> io::Result<String> {
     read_stable(path, &mut |_| std::thread::sleep(SETTLE_WAIT))
 }
 
-/// 传输层错误的归类：连不上、超时、请求体没发完是瞬时；其余（重定向环、
-/// 构造失败）按永久。
+/// 传输层错误的归类：连不上、超时、请求发出后响应前连接被对端关闭（serve
+/// 重启）都是重一次就好的——瞬时。只有重试也不会变的（构造失败、重定向
+/// 环、响应解不开）才按永久。
 pub(crate) fn classify_error(e: &reqwest::Error) -> Failure {
-    if e.is_connect() || e.is_timeout() || e.is_body() {
-        Failure::Transient(e.to_string())
-    } else {
+    if e.is_builder() || e.is_redirect() || e.is_decode() {
         Failure::Permanent(e.to_string())
+    } else {
+        Failure::Transient(e.to_string())
     }
 }
 
@@ -428,6 +441,10 @@ async fn relay_legacy(
                     backoff.reset();
                     break;
                 }
+                Err(Failure::Auth(reason)) => {
+                    tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件鉴权失败，整轮收手，文件留着");
+                    break 'files;
+                }
                 Err(Failure::Permanent(reason)) => {
                     tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件永久失败，挪进 failed");
                     quarantine_legacy(spool, &path, &reason)?;
@@ -535,9 +552,14 @@ pub(crate) async fn drain(
                     rep.segments += segments;
                     break;
                 }
+                Err(Failure::Auth(reason)) => {
+                    tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：鉴权失败，整轮收手，记录留队（令牌修好后下次触发再送）");
+                    break 'round;
+                }
                 Err(Failure::Permanent(reason)) => {
                     tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
                     spool.fail(&path, &reason, &now_rfc3339())?;
+                    backoff.reset();
                     rep.failed += 1;
                     break;
                 }
@@ -872,9 +894,18 @@ mod tests {
             classify_status(StatusCode::BAD_GATEWAY),
             Failure::Transient("502 Bad Gateway".into())
         );
+        assert_eq!(
+            classify_status(StatusCode::REQUEST_TIMEOUT),
+            Failure::Transient("408 Request Timeout".into())
+        );
+        for s in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert_eq!(
+                classify_status(s),
+                Failure::Auth(format!("http {}", s.as_u16())),
+                "{s}"
+            );
+        }
         for s in [
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
             StatusCode::NOT_FOUND,
             StatusCode::PAYLOAD_TOO_LARGE,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1083,7 +1114,7 @@ mod tests {
         let (srv, base) = mock().await;
         Mock::given(method("POST"))
             .and(path("/api/capture"))
-            .respond_with(ResponseTemplate::new(401))
+            .respond_with(ResponseTemplate::new(404))
             .mount(srv)
             .await;
         let tmp = tempfile::tempdir().unwrap();
@@ -1113,7 +1144,146 @@ mod tests {
             })
             .collect();
         reasons.sort();
-        assert_eq!(reasons, vec!["http 401", "source_missing"]);
+        assert_eq!(reasons, vec!["http 404", "source_missing"]);
+    }
+
+    /// 令牌过期或写错（401 / 403）：重试没有意义，但记录也不能判死——
+    /// 整轮立即收手、一条不动、不退避，令牌修好后下次触发就送出去。
+    #[tokio::test]
+    async fn auth_failure_stops_the_round_and_keeps_everything_pending() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t1 = transcript(tmp.path(), "a.jsonl", &[("2026-12-13T01:00:00.000Z", "hi")]);
+        let t2 = transcript(tmp.path(), "b.jsonl", &[("2026-12-13T01:00:00.000Z", "hi")]);
+        spool.enqueue(&rec(&t1, "2026-12-13T01:05:00Z")).unwrap();
+        spool.enqueue(&rec(&t2, "2026-12-13T01:06:00Z")).unwrap();
+        let rep = drain(&spool, &base, Some("stale"), &mut |_| {
+            panic!("鉴权失败不退避")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (0, 0, 2),
+            "一条不动：不挪进 failed，也不接着试下一条"
+        );
+        assert_eq!(
+            spool.counts().unwrap(),
+            (2, 0, Some("2026-12-13T01:05:00Z".to_string()))
+        );
+    }
+
+    /// 请求已发出、响应前连接被对端关掉（serve 正在重启）：不是连接失败，
+    /// 但重一次就好——按瞬时，记录留队、走退避。
+    #[tokio::test]
+    async fn connection_closed_before_the_response_is_transient() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base =
+            reqwest::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        // 收一个连接立刻关掉，一个字节都不回
+        let closer = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        closer.join().unwrap();
+        assert_eq!(waits.len(), 8, "按瞬时退避重试");
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (0, 0, 1),
+            "不挪进 failed"
+        );
+    }
+
+    /// 退避的轮数是每条记录自己的：前一条试了几轮才判永久，后一条的退避
+    /// 仍从 2 秒起。
+    #[tokio::test]
+    async fn backoff_rounds_do_not_leak_between_records() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        let hit = |id: &'static str| {
+            Mock::given(method("POST"))
+                .and(path("/api/capture"))
+                .and(body_partial_json(serde_json::json!({
+                    "payload": {"session_id": id}
+                })))
+        };
+        hit("sick-w001")
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(srv)
+            .await;
+        hit("sick-w001")
+            .respond_with(ResponseTemplate::new(404))
+            .mount(srv)
+            .await;
+        hit("well-w001")
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let sick = transcript(
+            tmp.path(),
+            "sick.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        let well = transcript(
+            tmp.path(),
+            "well.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&sick, "2026-12-13T01:05:00Z")).unwrap();
+        spool.enqueue(&rec(&well, "2026-12-13T01:06:00Z")).unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (0, 1, 1),
+            "sick 判永久挪走，well 留队"
+        );
+        let want: Vec<Duration> = [2, 4, 2, 4, 8, 16, 32, 60, 60, 60]
+            .iter()
+            .map(|s| Duration::from_secs(*s))
+            .collect();
+        assert_eq!(waits, want, "sick 退避两轮后判永久；well 从 2 秒重新起");
     }
 
     #[tokio::test]
@@ -1260,7 +1430,7 @@ mod tests {
         srv.reset().await;
         Mock::given(method("POST"))
             .and(path("/api/capture"))
-            .respond_with(ResponseTemplate::new(401))
+            .respond_with(ResponseTemplate::new(404))
             .mount(srv)
             .await;
         let rep = drain(&spool, &base, None, &mut |_| panic!("永久失败不退避"))
@@ -1276,7 +1446,7 @@ mod tests {
             moved["payload"]["content"], "<omitted>",
             "会话原文不进 failed/"
         );
-        assert_eq!(moved["failed_reason"], "http 401");
+        assert_eq!(moved["failed_reason"], "http 404");
         assert!(moved["failed_at"].as_str().is_some_and(|s| !s.is_empty()));
     }
 
@@ -1349,15 +1519,13 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "子进程没起来");
             std::thread::sleep(Duration::from_millis(20));
         };
-        let pgid = std::process::Command::new("ps")
-            .args(["-o", "pgid=", "-p", &pid])
-            .output()
+        // 进程组号 = 组长的 pid：对「-pid」这一组发 0 号信号，只有它自成
+        // 一组时才找得到（不依赖 ps 的列输出）
+        let own_group = std::process::Command::new("kill")
+            .args(["-0", &format!("-{pid}")])
+            .status()
             .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&pgid.stdout).trim(),
-            pid,
-            "自成进程组，不挂在唤起方那一组"
-        );
+        assert!(own_group.success(), "自成进程组，不挂在唤起方那一组");
         std::process::Command::new("kill")
             .args(["-9", &pid])
             .status()

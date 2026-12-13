@@ -237,7 +237,6 @@ fn enqueue_keeps_the_queue_within_the_cap() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    drop(lock);
     assert!(!oldest.exists(), "超过封顶时丢最旧的一条");
     assert!(record_file(&pending, &newest).exists(), "新登记的在队列里");
     let st = std::process::Command::new(bin())
@@ -251,6 +250,9 @@ fn enqueue_keeps_the_queue_within_the_cap() {
         line.contains("待发 1000 条") && line.contains("失败 0 条"),
         "{line}"
     );
+    // 锁一直持到断言做完：后台投递进程拿不到锁就走，不会在断言与 status
+    // 之间把队列清掉
+    drop(lock);
 }
 
 // ---- hook 脚本行为（真 bash 跑仓库 integrations/ 里的脚本；PATH 上放一个假的
@@ -571,15 +573,32 @@ async fn session_end_hook_lands_redacted_segments_in_a_real_serve() {
         "hook 契约零输出"
     );
 
-    // 后台投递是异步的：轮询底账列表直到两段都在
-    let list_url = format!("{url}/api/transcripts?session_id=real-w001");
+    // 后台投递是异步的、逐段上送：轮询两段的底账列表直到都在（只查一次
+    // 第二段的话，第一段刚落库时它可能还没到）
     let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut second: Vec<serde_json::Value> = Vec::new();
+    async fn rows_of(
+        http: &reqwest::Client,
+        base: &str,
+        id: &str,
+    ) -> Option<Vec<serde_json::Value>> {
+        http.get(format!("{base}/api/transcripts?session_id={id}"))
+            .send()
+            .await
+            .ok()?
+            .json::<Vec<serde_json::Value>>()
+            .await
+            .ok()
+    }
     for _ in 0..200 {
-        if let Ok(r) = http.get(&list_url).send().await
-            && let Ok(v) = r.json::<Vec<serde_json::Value>>().await
-            && !v.is_empty()
+        if let (Some(a), Some(b)) = (
+            rows_of(&http, &url, "real-w001").await,
+            rows_of(&http, &url, "real-w002").await,
+        ) && !a.is_empty()
+            && !b.is_empty()
         {
-            rows = v;
+            rows = a;
+            second = b;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -603,14 +622,6 @@ async fn session_end_hook_lands_redacted_segments_in_a_real_serve() {
         "project 取自首条消息的 cwd，不是登记时的工作目录"
     );
     assert_eq!(rows[0]["agent"], "claude-code");
-    let second: Vec<serde_json::Value> = http
-        .get(format!("{url}/api/transcripts?session_id=real-w002"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
     assert_eq!(second.len(), 1, "第二段也在");
     // 全文：凭据脱敏、正文保留
     let id = rows[0]["id"].as_str().unwrap();
