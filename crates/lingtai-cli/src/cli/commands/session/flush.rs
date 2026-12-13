@@ -315,6 +315,15 @@ impl Spool {
         Ok(())
     }
 
+    /// 记录送达后清掉它在 failed/ 里的副本（上一次登记失败留下的）。
+    fn forget_failure(&self, claimed: &Path) -> Result<()> {
+        remove_if_there(
+            &self
+                .failed_dir()
+                .join(claimed.file_name().unwrap_or_default()),
+        )
+    }
+
     /// 投递开始时把上一回崩溃留下的认领放回待发（同键幂等，重送无害）。
     pub(crate) fn sweep_claims(&self) -> Result<()> {
         let dir = self.claim_dir();
@@ -836,6 +845,11 @@ async fn handle(
             Ok(segments) => {
                 fs::remove_file(claimed)
                     .with_context(|| format!("删 {} 失败", claimed.display()))?;
+                // 这条记录上一次登记失败时留在 failed/ 的副本一并清掉：同
+                // 一个会话文件已经送出去了，失败提示不该再报
+                if let Err(e) = ctx.spool.forget_failure(claimed) {
+                    tracing::warn!(error = %e, "session flush：清 failed/ 里的旧副本失败");
+                }
                 backoff.reset();
                 return Ok(Disposition::Delivered(segments));
             }

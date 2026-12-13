@@ -2117,6 +2117,140 @@ async fn a_record_cut_off_right_after_another_gave_up_is_not_counted() {
     );
 }
 
+/// 同一个会话文件上一次登记失败时留在 failed/ 的副本，随这次登记的送达
+/// 一并清掉：不然 doctor 一直报失败，照提示挪回去还会重送一遍。
+#[tokio::test]
+async fn a_delivered_record_takes_its_earlier_failure_out_of_failed() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "twice.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    let mut old = rec(&t, "2026-12-13T01:05:00Z");
+    old.failed_reason = Some("http 404".into());
+    old.failed_at = Some("2026-12-13T01:06:00Z".into());
+    std::fs::create_dir_all(spool.failed_dir()).unwrap();
+    std::fs::write(
+        spool.failed_dir().join(record_name(&t)),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:20:00Z")).unwrap();
+    let mut pause = |_d: Duration| {};
+    let rep = drain(&spool, &base, None, None, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 0));
+    assert_eq!(
+        spool.counts().unwrap(),
+        (0, 0, None),
+        "会话文件已经送出去了，失败副本不该再留着"
+    );
+}
+
+/// 第五次被证实的放弃遇上投递期间的新登记：进 failed/ 的是手里认领的旧
+/// 登记新登记留在待发，紧接着那一回送达——送达后旧登记的失败副本清掉。
+#[tokio::test]
+async fn the_fifth_confirmed_give_up_leaves_the_fresh_registration_alone() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str, code: u16| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .mount(srv)
+    };
+    // 毒丸的第一个请求 1 秒后才回：桩先记下请求再延迟，期间重新登记
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .and(body_partial_json(serde_json::json!({
+            "payload": {"session_id": "poison-w001"}
+        })))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(1)))
+        .up_to_n_times(1)
+        .mount(srv)
+        .await;
+    hit("poison-w001", 200).await;
+    hit("fresh-w001", 200).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let poison = transcript(tmp.path(), "poison.jsonl", msg);
+    let mut old = rec(&poison, "2026-12-13T01:05:00Z");
+    old.given_up = true;
+    old.confirmed_giveups = 4;
+    spool.enqueue(&old).unwrap();
+    let fresh = transcript(tmp.path(), "fresh.jsonl", msg);
+    spool.enqueue(&rec(&fresh, "2026-12-13T01:06:00Z")).unwrap();
+    let (spool2, poison2) = (spool.clone(), poison.clone());
+    let during = async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let seen = srv
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| String::from_utf8_lossy(&r.body).contains("poison-w001"));
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "30 秒内没等到毒丸的请求"
+            );
+            if seen {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        spool2
+            .enqueue(&rec(&poison2, "2026-12-13T01:30:00Z"))
+            .unwrap();
+    };
+    let mut pause = |_d: Duration| {};
+    let (rep, ()) = tokio::join!(drain(&spool, &base, None, None, &mut pause), during);
+    let rep = rep.unwrap().unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 1, 1));
+    let in_failed = std::fs::read(spool.failed_dir().join(record_name(&poison)))
+        .map(|b| serde_json::from_slice::<PendingRecord>(&b).unwrap());
+    assert_eq!(
+        in_failed.as_ref().unwrap().confirmed_giveups,
+        5,
+        "进 failed/ 的是手里那份旧登记"
+    );
+    let in_pending = stored(&spool, &poison).unwrap();
+    assert!(
+        !in_pending.given_up
+            && in_pending.confirmed_giveups == 0
+            && in_pending.enqueued_at == "2026-12-13T01:30:00Z",
+        "新登记留在待发：{in_pending:?}"
+    );
+    let mut pause = |_d: Duration| {};
+    let rep = drain(&spool, &base, None, None, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 0));
+    assert_eq!(
+        spool.counts().unwrap(),
+        (0, 0, None),
+        "新登记送达后，旧登记的失败副本不该再留着"
+    );
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
@@ -2226,7 +2360,7 @@ async fn a_record_registered_again_during_delivery_is_not_lost() {
 }
 
 /// 同上，但旧内容那次是永久失败：进 failed/ 的是认领的那份（旧登记），
-/// 新登记的那一份不跟着进去，紧接着送达。
+/// 新登记的那一份不跟着进去，紧接着送达（送达后旧登记的失败副本清掉）。
 #[tokio::test]
 async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined() {
     use wiremock::matchers::{method, path};
@@ -2265,16 +2399,14 @@ async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined(
         "旧登记进了 failed/；新登记紧接着送达"
     );
     assert_eq!(srv.received_requests().await.unwrap().len(), 2);
-    let failed = std::fs::read_dir(spool.failed_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect::<Vec<_>>();
-    assert_eq!(failed.len(), 1);
-    let body: PendingRecord = serde_json::from_slice(&std::fs::read(&failed[0]).unwrap()).unwrap();
     assert_eq!(
-        body.enqueued_at, "2026-12-13T01:05:00Z",
-        "failed/ 里是旧登记，不是新登记"
+        std::fs::read_dir(spool.failed_dir())
+            .map(|it| it.count())
+            .unwrap_or(0),
+        0,
+        "旧登记进过 failed/（计了一次失败），新登记紧接着送达——失败副本随之清掉"
     );
+    assert!(stored(&spool, &t).is_none(), "两份都有了结");
 }
 
 /// 旧版待发目录里有一个空文件（旧脚本没装 jq 时写出来的就是空的）：
