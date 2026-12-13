@@ -112,7 +112,7 @@ fn write_atomic(dst: &Path, body: &[u8]) -> Result<PathBuf> {
     Ok(dst.to_path_buf())
 }
 
-/// 待发队列目录：`<root>/pending/`、`<root>/failed/`、`<root>/.lock`。
+/// 待发队列目录：`<root>/pending/`、`<root>/failed/`、`<root>/claim/`、`<root>/.lock`。
 #[derive(Debug, Clone)]
 pub(crate) struct Spool {
     pub root: PathBuf,
@@ -129,6 +129,11 @@ impl Spool {
 
     pub(crate) fn failed_dir(&self) -> PathBuf {
         self.root.join("failed")
+    }
+
+    /// 投递进程认领的记录：处理期间记录从 pending/ 挪到这里。
+    pub(crate) fn claim_dir(&self) -> PathBuf {
+        self.root.join("claim")
     }
 
     /// 旧版 hook 的待发目录（整文件载荷，与 spool 同级）；投递时转送。
@@ -172,11 +177,11 @@ impl Spool {
                 .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
             {
                 Some(rec) => out.push((rec.enqueued_at.clone(), name, path, rec)),
-                // 列举与读之间被删了（另一进程刚送完）
+                // 列举与读之间被删了（另一进程刚处理完）
                 None if !path.exists() => continue,
                 None => {
                     tracing::warn!(path = %path.display(), "session flush：待发记录读不出，挪进 failed");
-                    self.fail(&path, "unreadable_record", &now_rfc3339())?;
+                    self.quarantine_unreadable(&path, "unreadable_record", &now_rfc3339())?;
                 }
             }
         }
@@ -187,68 +192,102 @@ impl Spool {
             .collect())
     }
 
-    /// 永久失败：给记录附上原因与时刻，挪进 failed/（文件名不变）。读不出
-    /// 成记录的只留文件名与原因——不知道内容是什么的东西不抄进 failed/。
-    pub(crate) fn fail(&self, src: &Path, reason: &str, now: &str) -> Result<PathBuf> {
+    /// 列举时读不出成记录的文件：failed/ 里还没有同名文件才写一份占位
+    /// （只留文件名与原因，不抄内容；已有的不覆盖——比如用户从 failed/ 挪
+    /// 回来的旧版待发文件），然后把它从待发里拿掉。
+    pub(crate) fn quarantine_unreadable(&self, src: &Path, reason: &str, now: &str) -> Result<()> {
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let body = match fs::read(src)
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<PendingRecord>(&raw).ok())
-        {
-            Some(mut rec) => {
-                rec.failed_reason = Some(reason.to_string());
-                rec.failed_at = Some(now.to_string());
-                serde_json::to_vec_pretty(&rec).context("序列化待发记录失败")?
-            }
-            None if !src.exists() => return Ok(self.failed_dir().join(&name)),
-            None => serde_json::to_vec_pretty(&serde_json::json!({
+        let dst = self.failed_dir().join(&name);
+        if !dst.exists() {
+            let body = serde_json::to_vec_pretty(&serde_json::json!({
                 "failed_file": name,
                 "failed_reason": reason,
                 "failed_at": now,
             }))
-            .context("序列化失败记录失败")?,
-        };
-        private_dir(&self.failed_dir())
-            .with_context(|| format!("创建目录 {} 失败", self.failed_dir().display()))?;
-        let dst = write_atomic(&self.failed_dir().join(name), &body)?;
-        fs::remove_file(src).with_context(|| format!("删 {} 失败", src.display()))?;
-        Ok(dst)
-    }
-
-    /// 投递结束时删记录：盘上的还是快照这一份才删。投递期间被重新登记
-    /// （同一路径、新的登记时刻）就留着——新内容不是这一轮送的，交给下一轮。
-    pub(crate) fn remove_if_unchanged(&self, path: &Path, rec: &PendingRecord) -> Result<bool> {
-        if !self.is_unchanged(path, rec) {
-            return Ok(false);
+            .context("序列化失败记录失败")?;
+            private_dir(&self.failed_dir())
+                .with_context(|| format!("创建目录 {} 失败", self.failed_dir().display()))?;
+            write_atomic(&dst, &body)?;
         }
-        fs::remove_file(path).with_context(|| format!("删 {} 失败", path.display()))?;
-        Ok(true)
+        match fs::remove_file(src) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("删 {} 失败", src.display())),
+        }
     }
 
-    /// 同 [`Self::remove_if_unchanged`]，只是没变的那一份挪进 failed/。
-    pub(crate) fn fail_if_unchanged(
+    /// 认领一条待发记录：改名挪进 claim/（原子）。认领之后 hook 再登记同一
+    /// 个会话文件，写出的是一条新的待发记录，与本条互不相干——投递结束只
+    /// 动自己认领的这份。记录已经不在了（比如封顶时被丢掉）返回 None。
+    pub(crate) fn claim(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let dir = self.claim_dir();
+        private_dir(&dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
+        // 投递结束只动自己认领的这份
+        let dst = dir.join(path.file_name().unwrap_or_default());
+        match fs::rename(path, &dst) {
+            Ok(()) => Ok(Some(dst)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("认领 {} 失败", path.display())),
+        }
+    }
+
+    /// 放回待发。`rec` 给了就先把内容换成它；盘上已有同一个会话文件的新
+    /// 登记时留新的——两者只是指针，新登记的不欠退避。
+    pub(crate) fn unclaim(&self, claimed: &Path, rec: Option<&PendingRecord>) -> Result<()> {
+        if let Some(rec) = rec {
+            let body = serde_json::to_vec_pretty(rec).context("序列化待发记录失败")?;
+            write_atomic(claimed, &body)?;
+        }
+        let dst = self
+            .pending_dir()
+            .join(claimed.file_name().unwrap_or_default());
+        if dst.exists() {
+            fs::remove_file(claimed).with_context(|| format!("删 {} 失败", claimed.display()))?;
+        } else {
+            fs::rename(claimed, &dst).with_context(|| format!("放回 {} 失败", dst.display()))?;
+        }
+        Ok(())
+    }
+
+    /// 投递开始时把上一回崩溃留下的认领放回待发（同键幂等，重送无害）。
+    pub(crate) fn sweep_claims(&self) -> Result<()> {
+        let dir = self.claim_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(it) => it,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("读目录 {} 失败", dir.display())),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_file() {
+                self.unclaim(&path, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 永久失败：以快照为准给记录附上原因与时刻，挪进 failed/（文件名
+    /// 不变），删掉认领件。
+    pub(crate) fn quarantine(
         &self,
-        path: &Path,
+        claimed: &Path,
         rec: &PendingRecord,
         reason: &str,
         now: &str,
-    ) -> Result<bool> {
-        if !self.is_unchanged(path, rec) {
-            return Ok(false);
-        }
-        self.fail(path, reason, now)?;
-        Ok(true)
-    }
-
-    /// 盘上的记录与快照逐字段一致（文件已经不在了算不一致）。
-    fn is_unchanged(&self, path: &Path, rec: &PendingRecord) -> bool {
-        fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
-            .is_some_and(|now| &now == rec)
+    ) -> Result<PathBuf> {
+        let mut rec = rec.clone();
+        rec.failed_reason = Some(reason.to_string());
+        rec.failed_at = Some(now.to_string());
+        let body = serde_json::to_vec_pretty(&rec).context("序列化待发记录失败")?;
+        private_dir(&self.failed_dir())
+            .with_context(|| format!("创建目录 {} 失败", self.failed_dir().display()))?;
+        let name = claimed.file_name().unwrap_or_default();
+        let dst = write_atomic(&self.failed_dir().join(name), &body)?;
+        fs::remove_file(claimed).with_context(|| format!("删 {} 失败", claimed.display()))?;
+        Ok(dst)
     }
 
     /// 超过封顶条数时丢最旧的，返回丢弃条数。
@@ -266,28 +305,29 @@ impl Spool {
     }
 
     /// （待发数, failed/ 里的记录数, 最旧一条的登记时刻）。只读：读不出的
-    /// 记录照样算在待发里、不挪动——挪是投递进程的事，看状态与 doctor 不动状态。
+    /// 记录照样算在待发里、不挪动——挪是投递进程的事，看状态与 doctor
+    /// 不动状态。claim/ 里的认领件还没送出去，也算在待发里。
     pub(crate) fn counts(&self) -> Result<(usize, usize, Option<String>)> {
-        let oldest = fs::read_dir(self.pending_dir())
+        let oldest = [&self.pending_dir(), &self.claim_dir()]
             .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .flat_map(|dir| fs::read_dir(dir).into_iter().flatten().flatten())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json") && e.path().is_file())
             .filter_map(|e| fs::read(e.path()).ok())
             .filter_map(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
             .map(|r| r.enqueued_at)
             .min();
         Ok((
-            json_file_count(&self.pending_dir(), ""),
+            json_file_count(&self.pending_dir(), "") + json_file_count(&self.claim_dir(), ""),
             json_file_count(&self.failed_dir(), ""),
             oldest,
         ))
     }
 
-    /// 队列里没有待发记录、旧版待发目录也没有待转送的文件。只数文件名、
-    /// 不读内容——它跑在 hook 路径上。
+    /// 队列里没有待发记录、没有在途的认领、旧版待发目录也没有待转送的
+    /// 文件。只数文件名、不读内容——它跑在 hook 路径上。
     pub(crate) fn is_idle(&self) -> bool {
         json_file_count(&self.pending_dir(), "") == 0
+            && json_file_count(&self.claim_dir(), "") == 0
             && json_file_count(&self.legacy_outbox(), "session-end-") == 0
     }
 
@@ -672,73 +712,65 @@ fn quarantine_legacy(spool: &Spool, src: &Path, reason: &str) -> Result<()> {
 enum Step {
     /// 这一条有了着落（送达或挪进 failed），照常继续下一条。
     Settled,
-    /// 瞬时失败退避八轮后放弃：记录留队，其后的记录各只试一次。
+    /// 瞬时失败退避八轮后放弃：记录放回待发，其后的记录各只试一次。
     Poisoned,
     /// 整轮收手：鉴权失败，或其后的记录也瞬时失败（服务端整体不可用）。
     Stop,
 }
 
-/// 一条记录这一轮的着落。
+/// 一条记录的着落；None = 还没有（记录放回了待发）。
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// 送达（段数），记录已删。
+    /// 送达（段数），认领件已删。
     Delivered(usize),
     /// 挪进了 failed/。
     Failed,
-    /// 没轮到：投递期间被重新登记，这一份没动，留给下一轮。
-    Untouched,
 }
 
-/// 处理一条记录：送达或永久失败之前在同一条上按退避重试；`single_shot` =
-/// 这一轮前面已有记录瞬时放弃，这条不再退避。返回这一轮怎么走与着落。
+/// 处理一条已认领的记录（`claimed` = claim/ 里的路径，结束时只动它）：
+/// 送达或永久失败之前在同一条上按退避重试；`round_cut` = 这一轮前面已有
+/// 记录放弃，这条不再退避。
 async fn handle(
     ctx: &Ctx<'_>,
-    path: &Path,
+    claimed: &Path,
     rec: &PendingRecord,
     backoff: &mut Backoff,
-    single_shot: bool,
+    round_cut: bool,
     pause: &mut dyn FnMut(Duration),
-) -> Result<(Step, Outcome)> {
+) -> Result<(Step, Option<Outcome>)> {
     loop {
         match deliver(ctx, rec).await {
             Ok(segments) => {
+                fs::remove_file(claimed)
+                    .with_context(|| format!("删 {} 失败", claimed.display()))?;
                 backoff.reset();
-                let removed = ctx.spool.remove_if_unchanged(path, rec)?;
-                let outcome = if removed {
-                    Outcome::Delivered(segments)
-                } else {
-                    Outcome::Untouched
-                };
-                return Ok((Step::Settled, outcome));
+                return Ok((Step::Settled, Some(Outcome::Delivered(segments))));
             }
             Err(Failure::Auth(reason)) => {
                 tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：鉴权失败，整轮收手，记录留队（令牌修好后下次触发再送）");
-                return Ok((Step::Stop, Outcome::Untouched));
+                ctx.spool.unclaim(claimed, None)?;
+                return Ok((Step::Stop, None));
             }
             Err(Failure::Permanent(reason)) => {
                 tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
-                let quarantined =
-                    ctx.spool
-                        .fail_if_unchanged(path, rec, &reason, &now_rfc3339())?;
+                ctx.spool
+                    .quarantine(claimed, rec, &reason, &now_rfc3339())?;
                 backoff.reset();
-                let outcome = if quarantined {
-                    Outcome::Failed
-                } else {
-                    Outcome::Untouched
-                };
-                return Ok((Step::Settled, outcome));
+                return Ok((Step::Settled, Some(Outcome::Failed)));
             }
             Err(Failure::Transient(reason)) => {
-                if single_shot {
+                if round_cut {
                     tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：前一条已瞬时放弃，这一条也瞬时失败，服务端整体不可用，本轮收手");
-                    return Ok((Step::Stop, Outcome::Untouched));
+                    ctx.spool.unclaim(claimed, None)?;
+                    return Ok((Step::Stop, None));
                 }
                 match backoff.next_wait() {
                     Some(d) => pause(d),
                     None => {
                         tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：瞬时失败，退避八轮后放弃，记录留队，后面的各只试一次");
                         backoff.reset();
-                        return Ok((Step::Poisoned, Outcome::Untouched));
+                        ctx.spool.unclaim(claimed, None)?;
+                        return Ok((Step::Poisoned, None));
                     }
                 }
             }
@@ -762,6 +794,8 @@ pub(crate) async fn drain(
     let Some(_guard) = spool.lock()? else {
         return Ok(None);
     };
+    // 上一回崩溃留下的认领放回待发
+    spool.sweep_claims()?;
     let http = capture_client(auth)?;
     let ctx = Ctx {
         spool,
@@ -779,24 +813,27 @@ pub(crate) async fn drain(
         // 每轮按开轮时的快照最旧优先逐条（同一条记录不会在一轮里打转）；
         // 跑完一轮队列里还有（投递期间新登记的）且没被截断，就再来一轮
         let queue = spool.pending()?;
-        let mut single_shot = false;
+        let mut round_cut = false;
         for (path, rec) in queue {
-            match handle(&ctx, &path, &rec, &mut backoff, single_shot, pause).await? {
-                (Step::Settled, Outcome::Delivered(n)) => {
+            let Some(claimed) = spool.claim(&path)? else {
+                continue;
+            };
+            match handle(&ctx, &claimed, &rec, &mut backoff, round_cut, pause).await? {
+                (Step::Settled, Some(Outcome::Delivered(n))) => {
                     rep.delivered += 1;
                     rep.segments += n;
                 }
-                (Step::Settled, Outcome::Failed) => rep.failed += 1,
-                (Step::Settled, Outcome::Untouched) => {}
-                (Step::Poisoned, _) => single_shot = true,
+                (Step::Settled, Some(Outcome::Failed)) => rep.failed += 1,
+                (Step::Poisoned, _) => round_cut = true,
                 (Step::Stop, _) => {
-                    transient_stopped = single_shot;
-                    auth_stopped = !single_shot;
+                    transient_stopped = round_cut;
+                    auth_stopped = !round_cut;
                     break 'run;
                 }
+                _ => {}
             }
         }
-        if single_shot {
+        if round_cut {
             transient_stopped = true;
             break 'run;
         }

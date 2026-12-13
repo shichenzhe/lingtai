@@ -113,11 +113,15 @@ async fn enqueue_returns_at_once_and_the_detached_drainer_delivers() {
         out.stdout.is_empty() && out.stderr.is_empty(),
         "hook 路径零输出"
     );
+    // 队列里剩下的：待发的 + 投递进程认领在手里的（处理期间记录在 claim/）
     let pending = home.join(".lingtai/spool/pending");
+    let claim = home.join(".lingtai/spool/claim");
     let left_now = || {
-        std::fs::read_dir(&pending)
+        [&pending, &claim]
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
             .map(|it| it.count())
-            .unwrap_or(0)
+            .sum::<usize>()
     };
     // 登记进程已经退出，而投递还没完成：后台进程既没有跟着它一起死，也没有
     // 继承它的 stdio（继承了的话上面那句要等投递结束才返回）

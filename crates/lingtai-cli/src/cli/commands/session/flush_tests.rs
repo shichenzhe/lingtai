@@ -111,8 +111,6 @@ fn pending_ignores_entries_that_are_not_files() {
     );
 }
 
-/// 队列目录与文件仅本人可读：记录里有会话文件路径，failed/ 里还有旧
-/// 载荷的元信息。
 /// 看状态与 doctor 只读：队列里有读不出的记录时照样算在待发里、不挪动
 /// 它——挪是投递进程的事，诊断命令不该动状态。
 #[test]
@@ -136,6 +134,8 @@ fn counts_does_not_touch_the_queue() {
     assert!(!spool.failed_dir().exists(), "更不该建 failed/");
 }
 
+/// 队列目录与文件仅本人可读：记录里有会话文件路径，failed/ 里还有旧
+/// 载荷的元信息。
 #[cfg(unix)]
 #[test]
 fn spool_dirs_and_files_are_private_to_the_owner() {
@@ -144,35 +144,169 @@ fn spool_dirs_and_files_are_private_to_the_owner() {
     let spool = Spool::new(tmp.path().join("spool"));
     let t = tmp.path().join("a.jsonl");
     std::fs::write(&t, "x").unwrap();
-    let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+    let (path, snap) = spool.pending().unwrap().remove(0);
+    let claimed = spool.claim(&path).unwrap().unwrap();
     let f = spool
-        .fail(&p, "source_missing", "2026-12-13T01:05:00Z")
+        .quarantine(&claimed, &snap, "source_missing", "2026-12-13T01:05:00Z")
         .unwrap();
     drop(spool.lock().unwrap().unwrap());
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    for dir in [spool.root.clone(), spool.pending_dir(), spool.failed_dir()] {
+    for dir in [
+        spool.root.clone(),
+        spool.pending_dir(),
+        spool.claim_dir(),
+        spool.failed_dir(),
+    ] {
         assert_eq!(mode(&dir), 0o700, "{}", dir.display());
     }
     assert_eq!(mode(&f), 0o600, "failed/ 里的记录");
     assert_eq!(mode(&spool.root.join(".lock")), 0o600, "锁文件");
 }
 
+/// 永久失败：以快照为准附上原因与时刻，挪进 failed/，认领件删掉。
 #[test]
-fn fail_attaches_reason_and_removes_pending() {
+fn quarantine_attaches_reason_and_removes_the_record() {
     let tmp = tempfile::tempdir().unwrap();
     let spool = Spool::new(tmp.path().join("spool"));
     let t = tmp.path().join("a.jsonl");
     std::fs::write(&t, "x").unwrap();
-    let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+    let (path, snap) = spool.pending().unwrap().remove(0);
+    let claimed = spool.claim(&path).unwrap().unwrap();
+    assert!(
+        !path.exists() && claimed.exists(),
+        "认领 = 从待发挪进 claim/"
+    );
+    assert!(spool.claim(&path).unwrap().is_none(), "已经不在待发里了");
     let f = spool
-        .fail(&p, "source_missing", "2026-12-13T01:05:00Z")
+        .quarantine(&claimed, &snap, "source_missing", "2026-12-13T01:05:00Z")
         .unwrap();
     assert!(f.starts_with(tmp.path().join("spool/failed")));
-    assert!(!p.exists());
+    assert!(!claimed.exists());
     let body: PendingRecord = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
     assert_eq!(body.failed_reason.as_deref(), Some("source_missing"));
     assert_eq!(body.failed_at.as_deref(), Some("2026-12-13T01:05:00Z"));
     assert_eq!(spool.counts().unwrap(), (0, 1, None));
+}
+
+/// 认领件还没送出去：看状态与 doctor 把它算在待发里——投递进程半路崩溃
+/// 之后，记录只在 claim/ 里，不能两边都不计、像凭空消失了一样。
+#[test]
+fn a_claimed_record_still_counts_as_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = tmp.path().join("a.jsonl");
+    std::fs::write(&t, "x").unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+    let (path, _) = spool.pending().unwrap().remove(0);
+    spool.claim(&path).unwrap().unwrap();
+    assert_eq!(
+        spool.counts().unwrap(),
+        (1, 0, Some("2026-12-13T01:00:00Z".into())),
+        "认领件算在待发里"
+    );
+}
+
+/// 从 failed/ 挪回 pending/ 的旧版待发文件（整文件载荷，不是待发记录的
+/// 形状）：挪进 failed/ 时不覆盖 failed/ 里已有的同名文件。
+#[test]
+fn an_unreadable_record_does_not_overwrite_its_failed_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    std::fs::create_dir_all(spool.failed_dir()).unwrap();
+    std::fs::create_dir_all(spool.pending_dir()).unwrap();
+    std::fs::write(
+        spool.failed_dir().join("session-end-1.json"),
+        r#"{"transcript_path":"/keep/me.jsonl"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        spool.pending_dir().join("session-end-1.json"),
+        r#"{"transcript_path":"/keep/me.jsonl"}"#,
+    )
+    .unwrap();
+    assert!(spool.pending().unwrap().is_empty());
+    assert!(
+        !spool.pending_dir().join("session-end-1.json").exists(),
+        "待发里的那份拿掉"
+    );
+    assert_eq!(
+        std::fs::read_to_string(spool.failed_dir().join("session-end-1.json")).unwrap(),
+        r#"{"transcript_path":"/keep/me.jsonl"}"#,
+        "failed/ 里的原样留着"
+    );
+}
+
+/// 投递进程处理一条记录前先把它从 pending/ 挪进 claim/（认领）；半路崩溃
+/// 的话认领件留在那里——下一次投递一开始就放回待发重送（同键幂等）。
+#[tokio::test]
+async fn a_claim_left_by_a_crashed_drainer_is_delivered_next_time() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "abc.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    let name = record_name(&t);
+    std::fs::create_dir_all(spool.root.join("claim")).unwrap();
+    std::fs::rename(
+        spool.pending_dir().join(&name),
+        spool.root.join("claim").join(&name),
+    )
+    .unwrap();
+    assert!(!spool.is_idle(), "有认领件就不算空闲");
+    let rep = drain(&spool, &base, None, None, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 0));
+    assert_eq!(
+        std::fs::read_dir(spool.root.join("claim")).unwrap().count(),
+        0,
+        "处理完 claim/ 是空的"
+    );
+    srv.verify().await;
+}
+
+/// 整轮收手（鉴权失败）时，正在处理的那一条放回待发，不丢。
+#[tokio::test]
+async fn the_record_in_hand_goes_back_when_the_round_stops() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "abc.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    drain(&spool, &base, None, None, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spool.counts().unwrap(),
+        (1, 0, Some("2026-12-13T01:05:00Z".into()))
+    );
 }
 
 #[test]
@@ -271,14 +405,16 @@ fn spool_note_reports_backlog_and_failures() {
     let spool = Spool::new(spool_dir(tmp.path()));
     let t = tmp.path().join("a.jsonl");
     std::fs::write(&t, "x").unwrap();
-    let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
     let note = spool_note(tmp.path()).unwrap();
     assert!(
         note.contains("1 条待发") && note.contains("0 条投递失败"),
         "{note}"
     );
+    let (path, snap) = spool.pending().unwrap().remove(0);
+    let claimed = spool.claim(&path).unwrap().unwrap();
     spool
-        .fail(&p, "source_missing", "2026-12-13T01:05:00Z")
+        .quarantine(&claimed, &snap, "source_missing", "2026-12-13T01:05:00Z")
         .unwrap();
     let note = spool_note(tmp.path()).unwrap();
     assert!(
@@ -990,8 +1126,8 @@ async fn a_record_enqueued_during_the_round_is_delivered_by_the_same_drain() {
 }
 
 /// 投递期间同一个会话文件又被登记（会话结束后马上接着聊、再结束一次）：
-/// 盘上的记录已经是新的一份——旧内容那次投递不能把它删掉，新内容由
-/// 紧接着的一轮送出去。
+/// 新登记写出的是一条新的待发记录，与投递进程手里认领的那份互不相干——
+/// 旧内容那次照常了结，新内容由紧接着的一轮送出去。
 #[tokio::test]
 async fn a_record_registered_again_during_delivery_is_not_lost() {
     use wiremock::matchers::{method, path};
@@ -1027,9 +1163,13 @@ async fn a_record_registered_again_during_delivery_is_not_lost() {
     let mut pause = |_d: Duration| {};
     let (rep, ()) = tokio::join!(drain(&spool, &base, None, None, &mut pause), during);
     let rep = rep.unwrap().unwrap();
-    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 0));
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (2, 0, 0),
+        "旧内容一次、新内容一次"
+    );
     let reqs = srv.received_requests().await.unwrap();
-    assert_eq!(reqs.len(), 2, "旧内容一次、新内容一次");
+    assert_eq!(reqs.len(), 2);
     let last = serde_json::from_slice::<serde_json::Value>(&reqs[reqs.len() - 1].body).unwrap();
     assert!(
         last["payload"]["content"]
@@ -1041,7 +1181,8 @@ async fn a_record_registered_again_during_delivery_is_not_lost() {
     );
 }
 
-/// 同上，但旧内容那次是永久失败：新登记的那一份不能跟着进 failed/。
+/// 同上，但旧内容那次是永久失败：进 failed/ 的是认领的那份（旧登记），
+/// 新登记的那一份不跟着进去，紧接着送达。
 #[tokio::test]
 async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined() {
     use wiremock::matchers::{method, path};
@@ -1078,10 +1219,20 @@ async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined(
     let rep = rep.unwrap().unwrap();
     assert_eq!(
         (rep.delivered, rep.failed, rep.pending),
-        (1, 0, 0),
-        "旧内容那次失败不动新记录；新记录紧接着送达"
+        (1, 1, 0),
+        "旧登记进了 failed/；新登记紧接着送达"
     );
-    assert_eq!(spool.counts().unwrap().1, 0, "failed/ 里不该有它");
+    assert_eq!(srv.received_requests().await.unwrap().len(), 2);
+    let failed = std::fs::read_dir(spool.failed_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1);
+    let body: PendingRecord = serde_json::from_slice(&std::fs::read(&failed[0]).unwrap()).unwrap();
+    assert_eq!(
+        body.enqueued_at, "2026-12-13T01:05:00Z",
+        "failed/ 里是旧登记，不是新登记"
+    );
 }
 
 /// 旧版待发目录里有一个空文件（旧脚本没装 jq 时写出来的就是空的）：
