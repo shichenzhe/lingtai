@@ -124,7 +124,7 @@ lingtai eval --encode-quality --encode-gold-file ./my-gold.json   # 覆盖语料
 - **不进 CI**：与 QA judge 同规——真 LLM 读数人工记录于此、不设门禁。
 - **首跑读数**（2026-12-06，本地 Qwen3.6-35B-A3B-4bit 兼作 encode 与 judge，`enable_thinking = false`）：`gold_recall=0.889 precision=0.667 empty_case_pass=3/3 judge_errors=0`（19/19 判分）。发现：两个 sensitive 类 case **零产出**——encode 对含明文凭据的 transcript 整段丢弃，非密钥事实（限流、备份策略）连带损失（观察项，留待后续 encode 批）；闲聊噪声抑制 3/3；spurious（6/24）多为多主题/决策类的复述型拆分。
 - **脱敏认知编码（2026-12-07 修订）**：根因复核反转了先前的机制表述——管线**早已全链替换式**（ingest scrub / 输入侧先脱敏后截断 / 产出侧替换），真因是 encode **模型见到 `[REDACTED:*]` 标记放弃整段**。修复经控制实验矩阵收敛为**三件套**（同 case 同模型各 3 采样）：仅 system 增补段 0、仅 user 说明前缀 0/3、双路说明 2/3、user 说明 + 标记内联自解释 2/3、**三件齐 3/3**。终形态：(1) 标记自解释——`[REDACTED:<类>（此处原为敏感信息，已由系统脱敏移除）]`（`redacted_marker` 单点模板）；(2) system 面脱敏增补段（随 redact 旗标门）；(3) user 消息条件说明前缀（仅段内实际含标记时）。终验（四发）：`gold_recall=0.944`（+5.5pp——sensitive 首次出活，`secret-api-key-noise` PROD=2/COV=1/MISS=0）、`precision=0.607`、`empty_case_pass=3/3`；另一 sensitive case（`secret-db-password-redact`）仍 PROD=0（概率残留——模型对密码类段更易放弃；已知边界记档）。安全面双核：产出记忆零凭据回显、零标记复述。
-- **quality audit 行为门读数（2026-12-09；记在本臂旁）**：dream `quality` pass 的判定 prompt 上真模型（Qwen3.6-35B-A3B-4bit；sqlite 临时库，`quality_sample = 5`；五型各 2 条种子，含设计好的 stale/trivial 面）——10/10 采样且可解析（`errors=0`、`skipped_parse_fail=0`），trivial 检出 2/2 零误报，stale 检出 0/2（保守方向漏报——已知边界：没有底账可对照时 stale 本就是弱判据）。
+- **quality audit 行为门读数（2026-12-09；记在本臂旁）**——**历史读数（该 pass 已于奥卡姆批 A 退役）**：dream `quality` pass 的判定 prompt 上真模型（Qwen3.6-35B-A3B-4bit；sqlite 临时库，`quality_sample = 5`；五型各 2 条种子，含设计好的 stale/trivial 面）——10/10 采样且可解析（`errors=0`、`skipped_parse_fail=0`），trivial 检出 2/2 零误报，stale 检出 0/2（保守方向漏报——已知边界：没有底账可对照时 stale 本就是弱判据）。
 
 ### 1.7 跑次运维守则（本机实证）
 
@@ -519,7 +519,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 
 当初支撑归档的 cargo 覆盖：
 
-- dream 专测 12 文件（十一个 pass；文件为各 pass 套件加 cross_check / redact）；
+- dream 专测 10 文件（九个 pass；文件为各 pass 套件加 cross_check / redact）；
 - MCP 测试 4 文件（wire 三件 direct/rest/smoke_stdio + 置信度判定集成 `judge`）；
 - `tests/{handoffs,project_team}.rs`；
 - cli real-serve e2e——auth_tests/doctor/embed/pull/local/list-active 系列；集群角色拆分带 `bin_e2e.rs` 集群双进程用例 `cluster_roles_two_process_e2e`：同库 api+worker——并存、api 写入落库、第二 worker fail-fast、worker 停后 api 独立存活；仅在 `LINGTAI_TEST_PGSEARCH_DSN` 未设时 skip-warn 跳过——已设时（经 `test-all.sh` 恒如此）容器未起是响亮红。

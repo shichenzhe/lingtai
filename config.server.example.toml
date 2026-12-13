@@ -176,9 +176,9 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-5 任一分数
 #                          # ≥ 此值 → 留人审；分数未归一，校准走 stats
 #                          # auto_review 质量三键回流）
-# dream 全自动失效（M101，缺省 false = 落 conflict 进人审）：true 时
-# decay 硬提议/feedback 隔离直通 Archived（落款前缀不变，否决抑制照常；
-# 校准走 /api/stats invalidation 段 by_* + vetoed）
+# dream 全自动失效（M101，缺省 false = 落 conflict 进人审）：true 时 feedback
+# 隔离直通 Archived（落款前缀不变，否决抑制照常；校准走 /api/stats
+# invalidation 段 by_* + vetoed）
 # auto_invalidate = false
 # audit pass contradictory 置信门槛（M101，缺省不写 = 面值采信）：
 # contradictory 但 confidence 缺失或 < θ → 降级 unverifiable 进人审

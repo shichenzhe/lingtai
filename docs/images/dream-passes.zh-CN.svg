@@ -8,7 +8,7 @@
   <rect x="0" y="0" width="1136" height="490" fill="#FFFFFF"/>
 
   <!-- 图题 -->
-  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream 离线提炼：十一级 pass</text>
+  <text x="568" y="38" font-size="16" font-weight="bold" fill="#202124" text-anchor="middle">dream 离线提炼：九级 pass</text>
 
   <!-- 入口：transcripts -->
   <g>
@@ -68,47 +68,37 @@
     <text x="1029" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">用户画像沉淀</text>
   </g>
 
-  <line x1="961" y1="262" x2="943" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
-
-  <!-- decay -->
-  <g>
-    <rect x="807" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="873" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">decay</text>
-    <text x="873" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→weights</text>
-    <text x="873" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">热度随时间衰减</text>
-  </g>
-
-  <line x1="805" y1="262" x2="787" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="961" y1="262" x2="904" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- feedback -->
   <g>
-    <rect x="651" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="717" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">feedback</text>
-    <text x="717" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">signals→quarantine</text>
-    <text x="717" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">负反馈达阈隔离待审</text>
+    <rect x="768" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="834" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">feedback</text>
+    <text x="834" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">signals→quarantine</text>
+    <text x="834" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">负反馈达阈隔离待审</text>
   </g>
 
-  <line x1="649" y1="262" x2="631" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="766" y1="262" x2="709" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- link -->
   <g>
-    <rect x="495" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="561" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">link</text>
-    <text x="561" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→edges</text>
-    <text x="561" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">记忆关联边</text>
+    <rect x="573" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="639" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">link</text>
+    <text x="639" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→edges</text>
+    <text x="639" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">记忆关联边</text>
   </g>
 
-  <line x1="493" y1="262" x2="475" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="571" y1="262" x2="514" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- entity -->
   <g>
-    <rect x="339" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
-    <text x="405" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">entity</text>
-    <text x="405" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→triples</text>
-    <text x="405" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">实体三元组·三级判同</text>
+    <rect x="378" y="220" width="132" height="84" rx="10" fill="#FEF7E0" stroke="#F9AB00" stroke-width="1.5"/>
+    <text x="444" y="248" font-size="13" font-weight="bold" fill="#202124" text-anchor="middle">entity</text>
+    <text x="444" y="271" font-size="10.5" fill="#5F6368" text-anchor="middle">memories→triples</text>
+    <text x="444" y="291" font-size="10.5" fill="#5F6368" text-anchor="middle">实体三元组·三级判同</text>
   </g>
 
-  <line x1="337" y1="262" x2="319" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="376" y1="262" x2="319" y2="262" stroke="#5F6368" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <!-- promote -->
   <g>

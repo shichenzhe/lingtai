@@ -220,13 +220,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.schedule_secs` | 3600 | 调度间隔（钳 ≥1）；**0 = dream 调度器关** |
 | `dream.default_user` | `default` | owner=="default" 的 dream 落库映射到的用户（同源映射三处消费：encode 落点 / audit 反解 / profile 聚合；具名 owner 恒落 `personal:<owner>`，不受此键影响） |
 | `dream.audit_sample` | 20 | 每轮随机抽查的 active episodic 条数；0 = 纠错级关 |
-| `dream.quality_sample` | 0 | 分层质量审计每层配额（第十一位 pass，2026-12-08）：五型记忆各随机抽这么多条 active 行，LLM 评三布尔（stale 过时 / misleading 误导 / trivial 琐碎），每轮聚合一条 `dream.quality` 事件 + `/api/stats` dream 段 `quality` 键。**纯读数零动作**——估计面校准前不产动作。0 = 整级关（缺省；纯 LLM 成本闸门，按需开——entity_graph 同款） |
 | `dream.upgrade_scan` | 2000 | 每轮扫描的最近 active episodic 窗口条数；0 = 升级级关（含批准对账） |
 | `dream.merge_scan` | 1000 | 每轮扫描的最近 active 记忆窗口条数；0 = 归并级关 |
-| `dream.decay_soft_days` | 90 | 未访问超此天数 → confidence ×0.9（地板 0.1；user/feedback 永不衰减）；0 = 软级关 |
-| `dream.decay_hard_days` | 180 | 超此天数**且** conf<0.2 → conflict 提议人工裁决（永不自动归档）；两参全 0 = 整级关（衰减级纯规则——无 `[llm.chat]` 也照常运行） |
-| `dream.decay_type_days.<type>.{soft_days,hard_days}` | （缺席） | type 分层衰减覆盖表（2026-12-09）：衰减域三型（episodic / semantic / procedural）各配自己的 soft/hard 窗；type 子表内两键都必填。生效语义：逐行按其 type 的阈值对判定，表内无该 type 则走全局两键；候选窗取全部生效阈值（全局 + 表内）的最小值；某 type 两键全 0 即该 type 永不衰减；全部为 0 = 整级关。**缺省不配此表 = 纯全局语义零漂移**（未校准的隐式分层难审计——按读数配，业界共识如 episodic 短窗 / semantic 长窗）。白名单外的 type 键启动拒（`validate_decay_type_days`）——`user`/`feedback` 恒不衰减是 store 契约铁则 |
-| `dream.feedback.rejected_floor` | 0 = 关 | 反馈隔离级（第 11 pass）：`window_days` 窗口内同一记忆的 `memory.feedback` rejected 信号按 **distinct actors** 去重达此阈 → Active 行置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复；游标滞回防拉锯）。0 = 整级关（缺省零漂移——负反馈维持纯观测现状） |
+| `dream.feedback.rejected_floor` | 0 = 关 | 反馈隔离级：`window_days` 窗口内同一记忆的 `memory.feedback` rejected 信号按 **distinct actors** 去重达此阈 → Active 行置 conflict 入人审队列（检索即隐；resolve dismiss 即恢复；游标滞回防拉锯）。0 = 整级关（缺省零漂移——负反馈维持纯观测现状） |
 | `dream.feedback.actors_floor` | 2 | 同判据的 distinct actor 下限（防围剿：单 actor 再多 rejected 也不隔离） |
 | `dream.feedback.window_days` | 7 | 信号新鲜度窗——窗外 rejected 不计（陈年信号不能翻案） |
 | `dream.redact` | true | LLM 管道双重过滤（输入侧：transcript 文本先脱敏再送出；产出侧：产出的记忆 title/body 入库前再脱敏）；false = 直通——此时送 LLM 的与落库的都是未脱敏全文 |
@@ -258,7 +254,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。抽取真的触发时，请求里的 `trigger_at` / `expires_at` 不下传给拆分行——长正文提醒的触发时间会被丢掉。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
 | `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数，钳 ≥1）；低于此值原文直通，不调 LLM |
 | `governance.extract_max_items` | `8` | 单次抽取条目上限；LLM 产出超限截断前 N 条（钳制 [1,32]，话痨防御——不报错） |
-| `governance.auto_invalidate` | false = 关 | dream 全自动失效：`true` 时 decay 硬级提议与 feedback 隔离翻转**直通 Archived**（缺省 `false` = 落 **Conflict** 进 `/app/review` 冲突段人审）。两种取值下版本链落款前缀（`decay candidate: ` / `feedback quarantine: `）不变——否决抑制（人工恢复带 `veto:` reason 即不再重复提案）与 stats `invalidation` 分列都按前缀判定、与终态无关；feedback 全自动轮额外不开 conflicts 行、不发 `conflicts.opened`（`memories.invalidated` 单点事件保 stats `quarantined` 计数口径不变）。启用前经 `/api/stats` `invalidation.by_*` + `vetoed` 校准 |
+| `governance.auto_invalidate` | false = 关 | dream 全自动失效：`true` 时 feedback 隔离翻转**直通 Archived**（缺省 `false` = 落 **Conflict** 进 `/app/review` 冲突段人审）。两种取值下版本链落款前缀（`decay candidate: ` / `feedback quarantine: `）不变——否决抑制（人工恢复带 `veto:` reason 即不再重复提案）与 stats `invalidation` 分列都按前缀判定、与终态无关；feedback 全自动轮额外不开 conflicts 行、不发 `conflicts.opened`（`memories.invalidated` 单点事件保 stats `quarantined` 计数口径不变）。启用前经 `/api/stats` `invalidation.by_*` + `vetoed` 校准 |
 | `governance.audit_auto_confidence` | 未设 = 关 | audit pass 的 contradictory 置信门槛（仅在 audit pass 运行时生效——需 `[llm.*]`）：LLM 裁决 `contradictory` 但 `confidence` 缺失或 `< θ` 时**降级走 `unverifiable` 路径**进人审，不自动 apply 纠正——安全阀优先于自动归档，反馈隔离阈值模式镜像。未设 = 裁决按面值采信，逐字节零漂移 |
 
 ## 8. 生成物（[gen]）
@@ -418,7 +414,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 未配置 | 行为 |
 |---|---|
 | `[llm.chat]` | encode/upgrade/profile 跳过 LLM 段；检索不受影响 |
-| `[llm.chat]` 缺席且 `dream.decay_soft_days` / `dream.decay_hard_days` 全为 0 | dream 调度器整体不启动（一条 warn、不进循环）——该判定只看全局两键 |
+| `[llm.chat]` 缺席且无嵌入器 | dream 调度器整体不启动（一条 warn、不进循环；纯规则的反馈级也随之停跑）——有嵌入器时循环照常，link 降级为规则边 |
 | `[llm.chat_small]` | 判别 pass 走主 `[llm.chat]` 客户端（同一 Arc 实例） |
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |
@@ -429,7 +425,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `dream.entity_graph.enabled = false` | pass 跳过且不消费水位 |
 | `server.rate_limit_per_min = 0` | 无限流中间件、零响应头 |
 | `server.rate_limit_anon_per_min = 0` | 无匿名限流器（根本不构造） |
-| `governance.auto_invalidate` 未设/false | decay/feedback 提议落 Conflict 交人审（既有行为） |
+| `governance.auto_invalidate` 未设/false | 反馈隔离提议落 Conflict 交人审（既有行为） |
 | `governance.audit_auto_confidence` 未设 | audit 裁决按面值采信（既有行为） |
 | `governance.extract_on_add` false/未设 | 每次 add 落原文单条，零 LLM 调用（既有行为） |
 | `ingest.agents = []` | 不起采集调度 |
@@ -441,9 +437,9 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 **刻意不设的键**（设计注记而非遗漏）：**没有全局 token TTL 缺省**——到期按次登录指定（`expires_in_secs` / `--ttl-secs`），定时采集任务这类长寿命凭证除非显式签发，否则恒永久；vision 预处理常量（1568/q85）与 imgcache 目录固定、不可配。
 
-**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
+**已移除键**：`[auth]` 旧键（tokens/admins）与 `[auth]` 空段（§2）；`search.graph_weight` / `search.edge_weight_floor`（§13）；`search.mmr_lambda` / `search.session_weight`（§13）；`dream.decay_soft_days` / `dream.decay_hard_days` / `dream.decay_type_days` / `dream.quality_sample`（随 dream decay / quality pass 一并退役）。`[auth]` 两类快速失败——TOML 解析报错或启动报错，绝不静默接受。四个 `search.*` 键同样：残留行使 TOML 解析失败并指名该键。四个退役的 `dream.*` 键同样。客户端侧（§15）：`client.memory_dir` / `client.watch_scope`——随 `lingtai watch` 一并移除，残留行使 TOML 解析失败并指名该键，`config set` 也不再接受。
 
-**未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[dream.decay_type_days.<type>]` 子表同样拒未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
+**未知键**：服务端与客户端的全部配置结构体都拒收未识别键（`deny_unknown_fields`）——任何段里拼错键或残留已废弃的键，TOML 解析即失败，错误指名该键；不存在「静默接受、缺省值照常生效」的段或子表（`[llm.chat]` 这类子表同样拒收未知键）。模型接入设置面（Web UI 与 `PUT /api/system/settings/llm`）的槽配置同样只认既定字段。
 
 ---
 

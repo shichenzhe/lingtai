@@ -71,6 +71,6 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 
 | 批 | spec | plan | 状态 |
 |---|---|---|---|
-| A | `2026-12-12-occam-a-retire-inert.md` | `docs/superpowers/plans/2026-12-12-occam-a-retire-inert.md` | 设计已认可；spec 按通过处理，规划时补了六处涟漪漏项；plan 已写，待用户发话开工 |
-| J | `2026-12-13-occam-j-occurred-at.md` | 待写 | 一级已定：`occurred_at` + 时间过滤换轴（甲）；设计已认可，spec 待用户审阅 |
+| A | `2026-12-12-occam-a-retire-inert.md` | `docs/superpowers/plans/2026-12-12-occam-a-retire-inert.md` | 设计已认可；spec 按通过处理；实施中（SDD，分支 `occam-a-retire-inert`；执行中的补记见批 A spec） |
+| J | `2026-12-13-occam-j-occurred-at.md` | 已起草，待审 | 一级已定：`occurred_at` + 时间过滤换轴（甲）；spec 已通过（2026-12-13）；实施计划已起草待审；等批 A 合入后开工 |
 | B–I | 待写 | 待写 | 未开工 |

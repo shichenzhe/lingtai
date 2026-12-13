@@ -6,6 +6,8 @@
 
 > **规划时补记（2026-12-13，逐符号读码核实）**：涟漪清单补了六处初稿遗漏——`random_active_by_type`（只有 quality pass 调用的存储契约方法，随之一并退役）；`README.md` / `README.zh-CN.md` 的 pass 数措辞；`docs/testing.md` 的 dream 专测文件数；`redact.rs`、`cross_check.rs` 两处注释；`serve.rs` 统计回放用例的断言方向；配置测试里 `[dream.decay_type_days.episodic]` 的段清单项。
 
+> **执行时补记（2026-12-13，SDD 执行中读码所得）**：涟漪清单之外又落地了这些——`crates/lingtai-server/src/run.rs` 的启动告警文案（原写「衰减级无 LLM 依赖，照常运行」）与 `tests/serve.rs` 的对应断言；`tests/serve.rs` 为 `dream.quality` 补一条存量事件造数（否则「恒 null」断言平凡为真）；`api/audit.rs`、`pg/triggers.rs`、`lingtai-dream/tests/{audit_pass,encode}.rs`、`lingtai-dream/Cargo.toml` 的注释口径；两个示例配置的实键随删除任务先行删掉；`docs/images/dream-passes*.svg` 两张流程图去掉 decay 节点；`docs/configuration*.md` 的两处（反馈级条目的序数、未知键段里举例的子表）。§3.4 的一处边界补记在 §七。
+
 ## 一、判定依据
 
 | 项 | 判定 | 读码与读数依据 | 业界对标 |
@@ -65,6 +67,8 @@
 - `chat_present` 为假且 `lt.has_embedder()` 为真：继续本轮——link 的规则边仍需要产出，其余 pass 各自跳过。
 
 批 C 退役 link 之后收敛为「无 chat 即跳过」。`has_embedder` 是门面既有方法（link、promote、backfill 已在用），不新增判别接口。
+
+既无 chat 也无嵌入器时，反馈级（纯规则）也随之停跑——批 A 之前这类部署在 decay 两个天数非 0（即缺省）时无 chat 也会进循环、反馈级照跑。反馈线由批 B 退役，不为它单设判据。
 
 ### 3.5 事件种类目录与审计白名单：保留两项作历史只读
 
@@ -133,7 +137,7 @@
 - 全量门 `scripts/test-all.sh`（串行；跑前确认容器活着）。
 - 改了 `static/`：另跑 `scripts/ui-verify.sh --build`，人工看统计页 dream 卡与运行明细。
 - 行为门不适用：本批不改任何 prompt、不改检索可见性；唯一的接线变更是 §3.4 的调度判据，由两例调度测试锁定。
-- 终扫 grep 面（生产代码与现行文档应为零命中，历史记档与事件常量除外）：`decay|Decay|衰减`、`quality_sample|quality_pass|QUALITY_`、`random_active_by_type`、`十一 pass|eleven pass|11 pass`。
+- 终扫 grep 面（生产代码与现行文档应为零命中，历史记档与事件常量除外）：`decay|Decay|衰减`、`quality_sample|quality_pass|QUALITY_`、`random_active_by_type`、`stale_memories|adjust_confidence`、`十一 pass|十一级|eleven pass|eleven-pass|11 pass`（含 `docs/images/`）。
 
 ## 六、裁定
 
@@ -156,6 +160,7 @@
 - 带三个已删键（`decay_soft_days`、`decay_hard_days`、`quality_sample`）或 `decay_type_days` 子表的存量配置升级时启动失败，错误报出键名。
 - 已被 decay 置为 conflict 的存量行留在审查队列，按现状裁决；已被软档压低 `confidence` 的存量行不回升（缺省权重下不影响排序，按 `confidence` 排序列表时会偏低）。
 - 历史 `dream.quality` 事件仍出现在 stats 的 tail 里，但其分层载荷的错误计数不再被前端扫描。
+- 既不配 `llm.chat` 也不配嵌入器的部署，dream 调度器整体不进循环，纯规则的反馈级也随之不跑；批 A 之前缺省配置下它会跑。反馈线由批 B 退役，届时不再有这个差别。
 
 **欠账候选（不并入本批，各记触发条件）**
 
