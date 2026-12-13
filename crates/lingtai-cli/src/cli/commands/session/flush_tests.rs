@@ -8,9 +8,20 @@ fn rec(path: &Path, at: &str) -> PendingRecord {
         session_id: "s".into(),
         project: "p".into(),
         enqueued_at: at.into(),
+        given_up: false,
+        confirmed_giveups: 0,
         failed_reason: None,
         failed_at: None,
     }
+}
+
+/// 盘上（pending/ 或 failed/）某个会话文件的那条记录；两边都没有返回 None。
+fn stored(spool: &Spool, t: &Path) -> Option<PendingRecord> {
+    let name = record_name(t);
+    [&spool.pending_dir(), &spool.failed_dir()]
+        .into_iter()
+        .filter_map(|dir| std::fs::read(dir.join(&name)).ok())
+        .find_map(|b| serde_json::from_slice(&b).ok())
 }
 
 #[test]
@@ -698,6 +709,11 @@ async fn transient_failure_keeps_the_record_at_the_head_then_gives_up() {
         (0, 0, 1),
         "不挪进 failed，留给下次触发"
     );
+    let stored = stored(&spool, &t).unwrap();
+    assert!(
+        stored.given_up && stored.confirmed_giveups == 0,
+        "标上「放弃过」；没有别的记录送达，不计次：{stored:?}"
+    );
 }
 
 #[tokio::test]
@@ -1070,6 +1086,341 @@ async fn a_second_transient_failure_in_the_same_round_stops_it() {
     assert_eq!(waits.len(), 8, "只有队首那条退避，第二条试一次就收手");
     let reqs = srv.received_requests().await.unwrap();
     assert_eq!(reqs.len(), 10, "队首 1 + 8 次重试，第二条 1 次，第三条没试");
+}
+
+/// 跨触发计次：瞬时失败的记录放弃后标上「放弃过」，之后每次触发只试
+/// 一次——不再每回都退避八轮。放弃的同一回投递里有别的记录送达（服务端
+/// 是好的、就它送不出去）才记一次；记满五次挪进 failed/。
+#[tokio::test]
+async fn a_record_that_keeps_failing_while_others_succeed_is_quarantined_after_five() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+    };
+    hit("poison-w001")
+        .respond_with(ResponseTemplate::new(503))
+        .mount(srv)
+        .await;
+    hit("fresh-w001")
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let poison = transcript(tmp.path(), "poison.jsonl", msg);
+    spool
+        .enqueue(&rec(&poison, "2026-12-13T01:05:00Z"))
+        .unwrap();
+    for round in 1..=5u32 {
+        // 同一个路径每回重新登记：上一回的记录送达后已删；文件名里的会话 id
+        // 保持 fresh-w001，好让桩认出来
+        let fresh = transcript(tmp.path(), "fresh.jsonl", msg);
+        spool
+            .enqueue(&rec(&fresh, &format!("2026-12-13T02:0{round}:00Z")))
+            .unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            waits.len(),
+            if round == 1 { 8 } else { 0 },
+            "退避只烧第一回（第 {round} 回）"
+        );
+        assert_eq!(
+            rep.delivered, 1,
+            "每回都有一条正常记录先送达（第 {round} 回）"
+        );
+        if round < 5 {
+            assert_eq!((rep.failed, rep.pending), (0, 1), "第 {round} 回");
+            assert_eq!(
+                stored(&spool, &poison).unwrap().confirmed_giveups,
+                round,
+                "第 {round} 回之后"
+            );
+        }
+    }
+    assert_eq!(
+        spool.counts().unwrap(),
+        (0, 1, None),
+        "第五次被证实的放弃：挪进 failed/"
+    );
+    let failed = stored(&spool, &poison).unwrap();
+    assert_eq!(failed.failed_reason.as_deref(), Some("transient_exhausted"));
+    let reqs = srv.received_requests().await.unwrap();
+    let poison_reqs = reqs
+        .iter()
+        .filter(|r| String::from_utf8_lossy(&r.body).contains("poison-w001"))
+        .count();
+    assert_eq!(poison_reqs, 9 + 4, "第一回 1 + 8 次重试，之后每回 1 次");
+}
+
+/// 服务端没起来的那几回不能把记录记成死信：整回投递没有一条送达时，
+/// 放弃的记录只标上「放弃过」、原样留队；服务端回来就照送。
+#[tokio::test]
+async fn an_outage_leaves_every_record_pending_until_the_server_is_back() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, Request, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let up = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = up.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(move |_: &Request| {
+            ResponseTemplate::new(if flag.load(Ordering::SeqCst) {
+                200
+            } else {
+                503
+            })
+        })
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    for (i, name) in ["a", "b", "c"].iter().enumerate() {
+        let t = transcript(tmp.path(), &format!("{name}.jsonl"), msg);
+        spool
+            .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
+            .unwrap();
+    }
+    let mut waits_total = 0;
+    for _ in 0..10 {
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        waits_total += waits.len();
+        assert_eq!((rep.delivered, rep.failed), (0, 0));
+    }
+    assert_eq!(
+        spool.counts().unwrap(),
+        (3, 0, Some("2026-12-13T01:05:00Z".into())),
+        "十回触发之后都还在待发里，没有一条进 failed/"
+    );
+    assert_eq!(waits_total, 16, "每条记录的退避只烧一回");
+    up.store(true, Ordering::SeqCst);
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (3, 0, 0));
+    assert!(waits.is_empty(), "服务端回来了不用退避");
+}
+
+/// 放弃过的记录排在没试过的后面：毒丸不能一直占着队首。
+#[test]
+fn a_record_that_gave_up_waits_behind_records_never_tried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let poison = tmp.path().join("poison.jsonl");
+    std::fs::write(&poison, "x").unwrap();
+    let fresh = tmp.path().join("fresh.jsonl");
+    std::fs::write(&fresh, "x").unwrap();
+    spool
+        .enqueue(&rec(&poison, "2026-12-13T01:05:00Z"))
+        .unwrap();
+    spool.enqueue(&rec(&fresh, "2026-12-13T01:06:00Z")).unwrap();
+    let (path, mut snap) = spool.pending().unwrap().remove(0);
+    let claimed = spool.claim(&path).unwrap().unwrap();
+    snap.given_up = true;
+    spool.unclaim(&claimed, &snap).unwrap();
+    let order: Vec<String> = spool
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        order,
+        [record_name(&fresh), record_name(&poison)],
+        "没试过的在前"
+    );
+}
+
+/// 两条毒丸占着队首：第一回后面的记录没轮到（第二条也瞬时失败就收手）；
+/// 第二回没试过的记录排在它们前面先送——不被毒丸一直挡着。
+#[tokio::test]
+async fn two_poison_records_do_not_starve_the_records_behind_them() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str, code: u16| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .mount(srv)
+    };
+    hit("p1-w001", 503).await;
+    hit("p2-w001", 503).await;
+    hit("h-w001", 200).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let mut files = Vec::new();
+    for (i, name) in ["p1", "p2", "h"].iter().enumerate() {
+        let t = transcript(tmp.path(), &format!("{name}.jsonl"), msg);
+        spool
+            .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
+            .unwrap();
+        files.push(t);
+    }
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (0, 0, 3),
+        "第一回"
+    );
+    assert_eq!(waits.len(), 8, "只有 p1 退避；p2 试一次就收手");
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (1, 0, 2),
+        "第二回：没试过的 h 先送达"
+    );
+    assert!(waits.is_empty(), "放弃过的记录每回只试一次");
+    for t in &files[..2] {
+        let s = stored(&spool, t).unwrap();
+        assert!(s.given_up && s.confirmed_giveups == 1, "{s:?}");
+    }
+    let reqs = srv.received_requests().await.unwrap();
+    let hits = |id: &str| {
+        reqs.iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains(id))
+            .count()
+    };
+    assert_eq!(
+        (hits("p1-w001"), hits("p2-w001"), hits("h-w001")),
+        (10, 2, 1)
+    );
+}
+
+/// 退避期间同一个会话文件又被登记：新登记是一条新的待发记录——旧记录
+/// 放回时不能盖掉它，新登记也不继承旧记录的「放弃过」。
+#[tokio::test]
+async fn a_record_registered_again_during_the_backoff_keeps_the_fresh_registration() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "twice.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "first")],
+    );
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    let (spool2, t2) = (spool.clone(), t.clone());
+    let mut waits = Vec::new();
+    let mut pause = |d: Duration| {
+        waits.push(d);
+        if waits.len() == 1 {
+            let mut s = std::fs::read_to_string(&t2).unwrap();
+            s.push_str(
+                r#"{"type":"user","cwd":"/w/lingtai","timestamp":"2026-12-13T01:00:20.000Z","message":{"content":"tail line"}}
+"#,
+            );
+            std::fs::write(&t2, s).unwrap();
+            spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
+        }
+    };
+    let rep = drain(&spool, &base, None, None, &mut pause)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waits.len(), 8);
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 0, 1));
+    let s = stored(&spool, &t).unwrap();
+    assert_eq!(s.enqueued_at, "2026-12-13T01:09:00Z", "留的是新登记");
+    assert!(
+        !s.given_up && s.confirmed_giveups == 0,
+        "新登记不欠旧记录的账：{s:?}"
+    );
+    let claims = std::fs::read_dir(spool.claim_dir())
+        .map(|it| it.count())
+        .unwrap_or(0);
+    assert_eq!(claims, 0, "认领件不留在手里");
+}
+
+/// 计次字段是后加的：升级前写下的记录没有这两个键，照样读得出来（当作
+/// 没放弃过）。
+#[test]
+fn records_written_before_the_counter_fields_still_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = tmp.path().join("a.jsonl");
+    std::fs::write(&t, "x").unwrap();
+    let body = serde_json::json!({
+        "transcript_path": t,
+        "session_id": "a-w001",
+        "project": "p",
+        "enqueued_at": "2026-12-13T01:05:00Z"
+    });
+    std::fs::create_dir_all(spool.pending_dir()).unwrap();
+    std::fs::write(
+        spool.pending_dir().join(record_name(&t)),
+        serde_json::to_vec_pretty(&body).unwrap(),
+    )
+    .unwrap();
+    let all = spool.pending().unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(!all[0].1.given_up && all[0].1.confirmed_giveups == 0);
+    // 新写的记录不带这两个键
+    let fresh = tmp.path().join("b.jsonl");
+    std::fs::write(&fresh, "x").unwrap();
+    let p = spool.enqueue(&rec(&fresh, "2026-12-13T01:06:00Z")).unwrap();
+    let text = std::fs::read_to_string(p).unwrap();
+    assert!(
+        !text.contains("given_up") && !text.contains("confirmed_giveups"),
+        "{text}"
+    );
+}
+
+/// 崩溃留下的认领件读不出成记录：放回待发之后按读不出的记录处置——
+/// 占位挪进 failed/，不堵队首。
+#[tokio::test]
+async fn an_unreadable_claim_left_behind_is_quarantined_on_the_next_drain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    std::fs::create_dir_all(spool.claim_dir()).unwrap();
+    std::fs::write(spool.claim_dir().join("dead.json"), b"{not a record").unwrap();
+    let base = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
+    let rep = drain(&spool, &base, None, None, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.pending), (0, 0));
+    assert_eq!(spool.counts().unwrap(), (0, 1, None));
+    assert!(!spool.claim_dir().join("dead.json").exists());
+    let text = std::fs::read_to_string(spool.failed_dir().join("dead.json")).unwrap();
+    assert!(text.contains("unreadable_record"), "{text}");
 }
 
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
