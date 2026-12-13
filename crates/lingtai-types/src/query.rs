@@ -50,10 +50,9 @@ impl ScopeSel {
     }
 }
 
-/// 时间闭区间：`since`/`until` 查询参数的归一形态——**记忆面**作用在业务
-/// 发生时间（`occurred_at`，缺值行回落 created_at）而非 modified_at（后者
-/// 受审核/touch 干扰）；`events.at` 等同形态的串亦可判。归一/比较/
-/// 亚 µs ceil 深语义见 docs/architecture.md §3.4「时间区间比较语义」。
+/// 时间闭区间：`since`/`until` 查询参数的归一形态——**记忆面**作用在业务发生
+/// 时间（`occurred_at`，缺值行回落 created_at）而非 modified_at（受审核/touch
+/// 干扰）；`events.at` 等同形态的串亦可判。深语义见 docs/architecture.md §3.4。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimeRange {
     /// 下界（含）：归一 UTC 定宽形态；None = 不设下限。

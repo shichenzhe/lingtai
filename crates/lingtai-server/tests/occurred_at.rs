@@ -1,6 +1,6 @@
 //! REST 面业务发生时间端到端：save 可选键（归一 201 / 非法 400 / 缺省 = 创建时刻）、
 //! PATCH（设值 / 不传保留 / 非法 400）、upsert-by-source（create 设值 / update 保旧与设值
-//! / 非法 400）、`since` / `until` 按发生时间过滤（列表与检索两面）。
+//! / 非法 400）、`since` / `until` 按发生时间过滤（列表与检索两面）；空串算畸形、null 等于缺省。
 
 mod common;
 
@@ -98,17 +98,34 @@ async fn seed(lt: &Lingtai, body: &str, occurred_at: Option<&str>) -> lingtai_ty
 /// 2100-01-01 的 epoch 秒：upsert 的 mtime 仲裁恒不触发 skipped_stale。
 const FRESH_MTIME: u64 = 4_102_444_800;
 
-/// upsert-by-source 的请求外壳（source 固定，mtime 取 FRESH_MTIME）。
-async fn post_upsert(app: &axum::Router, body: &str) -> (StatusCode, serde_json::Value) {
+/// `memories` 行数（直读 SQLite 文件——REST save 落 pending，列表面上未必可见）。
+fn row_count(dir: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(dir.join("lingtai.db")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// upsert-by-source 的请求外壳（mtime 取 FRESH_MTIME；source 由调用方给）。
+async fn post_upsert_src(
+    app: &axum::Router,
+    source: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
     req(
         app,
         "POST",
         "/api/memories/upsert-by-source",
         Some(format!(
-            r#"{{"source":"lt:file:occurred/seed.md","mtime":{FRESH_MTIME},{body}}}"#
+            r#"{{"source":{},"mtime":{FRESH_MTIME},{body}}}"#,
+            serde_json::json!(source)
         )),
     )
     .await
+}
+
+/// upsert-by-source 的请求外壳（source 固定，mtime 取 FRESH_MTIME）。
+async fn post_upsert(app: &axum::Router, body: &str) -> (StatusCode, serde_json::Value) {
+    post_upsert_src(app, "lt:file:occurred/seed.md", body).await
 }
 
 #[tokio::test]
@@ -151,6 +168,35 @@ async fn rest_save_occurred_at_normalized_invalid_400_and_default() {
         row.created_at.as_str(),
         "缺省带键 = 创建时刻"
     );
+
+    // 空串 / 空白算畸形（400），不是「没给」；null 才等于没给
+    let before = row_count(dir.path());
+    for raw in ["", "   "] {
+        let (s, v) = req(
+            &app,
+            "POST",
+            "/api/memories",
+            Some(format!(
+                r#"{{"type":"episodic","body":"发生时间传空串的记忆","occurred_at":{}}}"#,
+                serde_json::json!(raw)
+            )),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "occurred_at = {raw:?}：{v}");
+        assert!(v["error"].as_str().unwrap().contains("occurred_at"), "{v}");
+    }
+    assert_eq!(row_count(dir.path()), before, "空串 / 空白不落行");
+
+    let (s, v) = req(
+        &app,
+        "POST",
+        "/api/memories",
+        Some(r#"{"type":"episodic","body":"发生时间显式 null 的记忆","occurred_at":null}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(v["occurred_at"], row.created_at, "null = 缺省（创建时刻）");
 
     let (s, v) = req(
         &app,
@@ -215,12 +261,59 @@ async fn rest_patch_occurred_at_set_keep_and_invalid() {
     let row = lt.get(&m.id).await.unwrap().unwrap();
     assert_eq!(row.body, "补丁只改正文的更新内容", "非法补丁整体不落库");
     assert_eq!(row.occurred_at, "2024-03-12T01:00:00.000000000Z");
+
+    // 空串 / 空白：400 且行不动；null：等于不传（保留）
+    for raw in ["", "   "] {
+        let (s, v) = req(
+            &app,
+            "PATCH",
+            &uri,
+            Some(format!(
+                r#"{{"body":"不应落库的空串补丁正文","occurred_at":{}}}"#,
+                serde_json::json!(raw)
+            )),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "occurred_at = {raw:?}：{v}");
+    }
+    let row = lt.get(&m.id).await.unwrap().unwrap();
+    assert_eq!(row.body, "补丁只改正文的更新内容", "空串补丁整体不落库");
+    assert_eq!(row.occurred_at, "2024-03-12T01:00:00.000000000Z");
+
+    let (s, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"body":"显式 null 发生时间的补丁正文","occurred_at":null}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["occurred_at"], "2024-03-12T01:00:00.000000000Z",
+        "null = 保留"
+    );
 }
 
 #[tokio::test]
 async fn rest_upsert_occurred_at_create_update_and_invalid() {
     let dir = DataDir::new();
     let (lt, app) = state_with(dir.path());
+
+    // create 分支：空串 / 空白算畸形（门面归一）→ 400 且不落行
+    let before = row_count(dir.path());
+    for raw in ["", "  "] {
+        let (s, v) = post_upsert(
+            &app,
+            &format!(
+                r#""body":"不应落库的 upsert 首版正文","occurred_at":{}"#,
+                serde_json::json!(raw)
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "occurred_at = {raw:?}：{v}");
+        assert!(v["error"].as_str().unwrap().contains("occurred_at"), "{v}");
+    }
+    assert_eq!(row_count(dir.path()), before, "空串 / 空白不落行");
 
     // create 分支：带键 → 门面归一落库
     let (s, v) = post_upsert(
@@ -248,6 +341,36 @@ async fn rest_upsert_occurred_at_create_update_and_invalid() {
         "update 分支不传保旧"
     );
 
+    // no-op 早退在归一之前：同 body + 非法值 → 200、行不动（键被忽略）
+    let (s, v) = post_upsert(
+        &app,
+        r##""body":"upsert 第二版正文不带发生时间键","occurred_at":"""##,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["created"], false, "{v}");
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(row.body, "upsert 第二版正文不带发生时间键");
+    assert_eq!(
+        row.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "no-op 不动行"
+    );
+
+    // update 分支：显式 null 等于不传（保留）
+    let (s, v) = post_upsert(
+        &app,
+        r#""body":"upsert 第二版半正文显式 null 发生时间","occurred_at":null"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["created"], false, "{v}");
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(row.body, "upsert 第二版半正文显式 null 发生时间");
+    assert_eq!(
+        row.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "null = 保留"
+    );
+
     // update 分支：传键设值
     let (s, v) = post_upsert(
         &app,
@@ -271,6 +394,21 @@ async fn rest_upsert_occurred_at_create_update_and_invalid() {
     assert!(v["error"].as_str().unwrap().contains("occurred_at"), "{v}");
     let row = lt.get(&id).await.unwrap().unwrap();
     assert_eq!(row.body, "upsert 第三版正文改发生时间", "非法更新不落库");
+
+    // create 分支：显式 null 等于缺省（创建时刻）
+    let (s, v) = post_upsert_src(
+        &app,
+        "lt:file:occurred/null.md",
+        r#""body":"upsert create 分支显式 null 发生时间","occurred_at":null"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["created"], true, "{v}");
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        row.occurred_at, row.created_at,
+        "create 分支 null = 创建时刻"
+    );
 }
 
 /// 响应里的命中 id 序（列表端点是裸数组，检索端点是带 `hits` 键的对象）。

@@ -87,7 +87,7 @@ QA 面复用同一批旗标与注入（§1.3）。
 细化旗标（均仅 `--qa-judge` 开时生效，缺省关 = 零漂移）：
 
 - `--judge-form strict|lenient`（缺省 `strict` = 零漂移）——**可比口径臂**：`strict` 保持二元 0/1 judge（自家回归护栏，刻意比公开数字苛刻）；`lenient` 把 judge 输出中数值 ≥ 0.5 判对（抽首个数值 token、去尾标点）——Mem0/Zep 公开 leaderboard 口径，宽松臂读数可直接对照其公开数字，严格臂读数不可比（README「not directly comparable」声明）。判分失败语义不变：无数值 → 0 + `judge_parse_fail`。报告 `qa_judge.judge_form` 键标明臂形态（`"strict_0_1"` / `"lenient_num_0_5"`）——跨形态不可比。
-- `--qa-context-date`——生成上下文日期前缀。日期源 = 命中 `occurred_at`（业务发生时间——encode 取会话段事件时间；缺值行带创建时间）；畸形值不加前缀。不再经 REST 回溯。
+- `--qa-context-date`——生成上下文日期前缀。日期源 = 命中 `occurred_at`（业务发生时间——encode 取会话段事件时间；缺值行带创建时间）；畸形值不加前缀。不再经 REST 回溯。memory 臂的播种不带发生时间，该臂每条命中拿到的是同一个播种日——读数与 `occurred_at` 之前的臂不可比（那时前缀取决于 `lt:t:` 指针回溯能否取到日期）。
 - `--qa-bootstrap-context`——QA 上下文分层前置：主检索后取 type=user/semantic 两路 top-3，按 id 去重后前置于主路 top-5，模拟会话启动分层读取；检索打分不受影响。
 - `--qa-per-query`——报告加 per_query 数组（需与 --qa-judge 同给）。
 - `--qa-context-top N`——覆盖 QA 上下文窗口条数（缺省 5；Mem0 基准窗口形态即 `--qa-context-top 200`）。真宽窗臂有两个前置：检索 limit 取 max(k)（`--k` 须含对应大值，如 `--k 5,20,100,200`）；融合窗钳候选池（`LINGTAI_EVAL_EXTRA_TOML` 注入 `[search]` `hybrid_recall` ≥ 窗口值）。窗口曲线读数见 §2.1。

@@ -458,10 +458,9 @@ impl SqliteStore {
         .map(|m| m.map(|mem| (mem, None)))
     }
 
-    /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
-    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status、
-    /// created_at 与 occurred_at（快照缺键则保留现值）；modified_at 刷新为
-    /// 当前时间）。版本不存在 → NotFound。
+    /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增、
+    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status、created_at、
+    /// occurred_at——快照缺键则保留现值；modified_at 刷新）。版本不存在 → NotFound。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,

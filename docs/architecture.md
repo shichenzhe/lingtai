@@ -415,7 +415,7 @@ Inventory first, DDL after. Vector storage and the PG full-text index are delibe
 
 | # | Table | Role |
 |---|---|---|
-| 1 | `memories` | The memory ledger itself (type/scope/status/confidence/sources + TTL column + prospective-trigger columns) |
+| 1 | `memories` | The memory ledger itself (type/scope/status/confidence/sources + TTL column + prospective-trigger columns + business event-time column) |
 | 2 | `memory_versions` | The version chain — full snapshots on every edit/status flip/rollback |
 | 3 | `transcripts` | Raw Agent sessions (dream encode's raw material; tenant `owner` column) |
 | 4 | `events` | The append-only audit stream |
@@ -751,6 +751,36 @@ The machine in one sentence: new writes land **pending** and reach active only t
 ### 3.4 Time Range Comparison Semantics (`TimeRange`)
 
 The `since`/`until` query parameters (memory list and search) normalize into a **closed interval on the business event time `occurred_at`** (rows stored without one fall back to `created_at` — the predicate is `COALESCE(occurred_at, created_at)`; not `modified_at` — the latter is disturbed by review/touch). Each bound must be RFC3339 **with a timezone**; parsing normalizes it into the fixed-width UTC form `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ` (chrono `SecondsFormat::Nanos` — the very shape both backends write `created_at` in), so inputs expressing the same instant at different offsets collapse to one string and **lexicographic order equals chronological order**: SQLite pushes the bound strings down as TEXT comparisons directly; PG binds `DateTime<Utc>` natively against TIMESTAMPTZ (`since_dt`/`until_dt`). The one asymmetry is sub-µs handling: PG TIMESTAMPTZ has only microsecond resolution (sqlx encodes by truncating down), so the **lower** bound's sub-µs fraction is **ceiled up to the next µs** — flooring would relax the lower bound (rows inside the sub-µs slip window below the bound would be wrongly included by the PG SQL path while SQLite's lexicographic path excludes them, diverging the two backends), while ceiling keeps µs-aligned rows (PG `created_at` is always µs-aligned) judged identically case-by-case with ns-exact comparison, and ceil is idempotent on µs-aligned inputs. The upper bound keeps full ns precision — flooring an upper bound only tightens it, the same direction as lexicographic comparison, so both backends already agree there. The dialect IR's other time face is the audit browse (`build_events_where`, §2.1 L0): its `at` range is **half-open `[since, until)`**, not the memories' closed interval.
+
+### 3.5 Business Event Time (`occurred_at`): Derivation Rules and Known Boundaries
+
+`memories.occurred_at` is when the remembered event happened (or was learned); `created_at` stays when the row entered the ledger. The column is nullable and purely additive (no backfill): a row stored without one reads back its `created_at`, and the `since`/`until` predicate of §3.4 judges it on `COALESCE(occurred_at, created_at)`.
+
+**Write face — two states, one normalization point.** `NewMemory.occurred_at` is `Some` = set (normalized in `MemoryService::add` — the same block as `expires_at` / `trigger_at`, covering REST save, MCP `memory_add`, the create branch of upsert-by-source and dream) or `None` = absent (insert takes the creation time; update keeps the stored value — `COALESCE(?new, occurred_at)` in both backends). The edit faces (PATCH and the update branch of upsert-by-source) normalize in the handler, per the existing rule that the update path does not re-normalize in the store. A malformed value is a 400 — **an empty string counts as malformed, not as absent** (unlike `trigger_at` / `fired_at`, where an empty string means "not given"); `null` means absent. Rollback restores the key together with the other snapshotted ones (a 12-key snapshot written before the column landed keeps the row's current value).
+
+**How each write surface derives it**
+
+| Surface | `occurred_at` of the new row |
+|---|---|
+| REST `POST /api/memories`, MCP `memory_add` | the optional request key (RFC3339 with timezone); rows split out by `memory_add` extraction each inherit the request value; absent = creation time |
+| PATCH | given = set; absent / `null` = kept |
+| upsert-by-source (house mirror import) | update branch: absent = kept; create branch: absent = creation time |
+| dream encode | the session row's `at` |
+| dream upgrade | the earliest member of the cluster |
+| dream promote (copy / generalize), audit correction rows, `memory_edit` / `memory_deprecate` proposal rows | inherited from the source memory (they describe the same event) |
+| dream profile | not set |
+| export / mirror import | frontmatter `occurred_at:` written only when the event time differs from `created_at` |
+
+**Known boundaries**
+
+- Rows that entered via data-only copy, an old backup restore, or an import whose source carries no event time (pre-column exports, third-party formats) have no event time: they fall back to the creation time, so their date is the ingest date.
+- Rows captured by whole-session hooks carry `at` = the session-end time (server wall clock), so the event time of a long session runs late.
+- The value records **when the user said it**. An explicit date in the body that differs from the time of telling is not covered (recorded as a follow-up: event-time extraction from the body).
+- The `COALESCE` predicate does not use a single-column index; on the pg_search path the time condition most likely stops pushing down into the segment scan and filters after fetching (inferred, not measured) — function is unaffected.
+- A relative time window ("last month") is rewritten against the server's current time, so on backfilled corpora (sessions months old) it filters to empty — a direct consequence of the re-axis; the further the corpus's event times are from today, the larger the effect.
+- Proposal rows (`memory_edit` / `memory_deprecate`) take the target's value; when the target itself is a fallback row they take the fallback.
+- The rerank date segment, `cross_check` and StaleBench still take the event date by backtracking `lt:t:` pointers; they are no longer the same date source as `--qa-context-date` (which reads the column).
+- Client/server version skew: an older serve silently drops an unknown `occurred_at` key sent by a newer client, and a newer client reading an older serve sees `""` — upgrade serve first ([deployment.md](deployment.md) §4.3).
 
 ## 4. Identity and Access (How You Get In: the Gate)
 
@@ -1566,7 +1596,7 @@ The structured (dimensionless) totals for `/api/stats` come from `LlmMeter`, an 
 - Handoff-note **active push over IM** (the webhook half landed — events-table fan-out to subscribed HTTP endpoints, pull-cursor + HMAC-signed at-least-once; see [docs/api.md](api.md) /api/webhooks).
 - Typed `kind` memory edges. (Two former candidates here have landed and moved into the body: graph-engine mirroring — three backends, §2.4 — and the entity REST management face for alias add/remove and mis-merge correction, in the entity-graph boundary above.)
 - Per-tool identity at the MCP session layer; stats UI drill-down; `generate --all-scopes`.
-- Business-time valid_at inside the memory body.
+- Business-time validity: the `valid_at` interval and the `invalid_at` edge (the single-sided business time `occurred_at` has landed — §3.5).
 - Shelved / cut long-term lines (recorded so they are not re-proposed as new): the transactive-memory / KM face (a "who knows what" meta-memory portrait) — shelved until the IM-push attention face exists (a sedimentation face without an attention face is a ghost town); IRT-weighted evaluation — waits on a large item bank (a data precondition); a QPP retriever-quality predictor — cut (no production deployment record; the half that was kept, the low-confidence hint, has shipped in §6.1).
 - Competitor-gap backlog still open (round 2, 2026-11-28 — 14 unclaimed): the write-side poisoning-defense product face (A5, carried into round 3's A4), DolphinBench integration (B1), git-ized memory artifacts (C1), the AMR standard + import protocol (C2), MCP Registry listing (C3), connector channels (C4), a reasoning-style query API (D2), a User Profiles API (D4), audio/video ingestion (D5), SaaS connectors (D6), a code graph (D7), group-chat multi-agent memory (D8), ontology engineering (D9), 2FA / named API keys (D12). Round 3, 2026-11-30 — 9 open: the rejected marker (A3), the trust-tier product face (A4 — only the single `untrusted` flag exists today), a DolphinBench third-party rerun (B2), AML Cycle 3 validity tracking (B3), same-score newest-first (C2), Chinese-capability visibility (D2), the topology declaration (D3), the Coding-track adaptation (E2), and HEAMS (re-claim trigger: a third-party rerun ecosystem or community citations appear). The same round's front-end ES5 item was closed on 2026-12-06 as not-to-do.
 

@@ -357,7 +357,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 | # | 表 | 角色 |
 |---|---|---|
-| 1 | `memories` | 记忆底账本体（type/scope/status/confidence/sources + TTL 列 + 到期触发两列） |
+| 1 | `memories` | 记忆底账本体（type/scope/status/confidence/sources + TTL 列 + 到期触发两列 + 业务发生时间列） |
 | 2 | `memory_versions` | 版本链——每次编辑/状态翻转/回滚都留全量快照 |
 | 3 | `transcripts` | Agent 会话原文（dream encode 的原料；租户 `owner` 列） |
 | 4 | `events` | append-only 审计流 |
@@ -673,6 +673,36 @@ SQLite 用 `PRAGMA user_version`，PG 用 `schema_migrations` 表（无宏，手
 ### 3.4 时间区间比较语义（`TimeRange`）
 
 `since`/`until` 查询参数（记忆列表与检索）归一为 **业务发生时间 `occurred_at` 上的闭区间**（缺值行回落 `created_at`——谓词写作 `COALESCE(occurred_at, created_at)`；非 `modified_at`——后者受审核/touch 干扰）。每界必须 RFC3339 **带时区**；解析归一成 UTC 定宽形态 `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`（chrono `SecondsFormat::Nanos`——与两后端写 created_at 的形态同款），跨时区偏移表达同一时刻的入参折叠为同一字符串，且**字典序 = 时间序**：SQLite 把界串按 TEXT 直比下推；PG 经 `since_dt`/`until_dt` 绑定 `DateTime<Utc>` 对 TIMESTAMPTZ 原生比较。唯一的不对称在亚 µs：PG TIMESTAMPTZ 只有微秒分辨率（sqlx 编码向下截整），故**下界**的亚 µs 分量**向上取整到下一 µs**——floor 会放松下界（界下 sub-µs 滑窗内的行被 PG SQL 路误含、而 SQLite 字典序路正确排除，两后端分歧），ceil 则对 µs 对齐行（PG 侧 created_at 恒 µs 对齐）与 ns 精确比较逐 case 同判，且对 µs 对齐入参幂等。上界保留 ns 全精度——floor 对上界只是收紧、与字典序同向，两后端本就一致。方言 IR 的另一处时间面是审计浏览（`build_events_where`，§2.1 L0）：其 `at` 区间为**左闭右开 `[since, until)`**，不同于记忆面的闭区间。
+
+### 3.5 业务发生时间（`occurred_at`）：派生规则与已知边界
+
+`memories.occurred_at` 是这条记忆所述的事发生（或被得知）的时刻；`created_at` 仍是行入库的时刻。列可空、纯加列（零回填）：缺值的行读回 `created_at`，§3.4 的 `since`/`until` 谓词按 `COALESCE(occurred_at, created_at)` 判它。
+
+**写入面——两态、一个归一点。** `NewMemory.occurred_at` 为 `Some` = 设值（在 `MemoryService::add` 归一——与 `expires_at` / `trigger_at` 同一个归一块，覆盖 REST save、MCP `memory_add`、upsert-by-source 的 create 分支与 dream），`None` = 缺省（插入取创建时刻；更新保留库内值——两后端都是 `COALESCE(?新值, occurred_at)`）。编辑面（PATCH 与 upsert-by-source 的 update 分支）在 handler 归一，沿「update 路径 store 不再归一」的既有口径。畸形值答 400——**空串算畸形、不算缺省**（不同于 `trigger_at` / `fired_at` 的「空串 = 没给」）；`null` 等于缺省。回滚把它与其余入快照的键一并还原（列落地前写入的 12 键快照保留该行现值）。
+
+**各写入面怎么取**
+
+| 面 | 新行的 `occurred_at` |
+|---|---|
+| REST `POST /api/memories`、MCP `memory_add` | 请求里的可选键（RFC3339 带时区）；`memory_add` 拆分抽取出的每一条继承请求值；缺省 = 创建时刻 |
+| PATCH | 传 = 设值；不传 / `null` = 保留 |
+| upsert-by-source（本家 mirror 导入） | update 分支：不传 = 保留；create 分支：缺省 = 创建时刻 |
+| dream encode | 会话行的 `at` |
+| dream upgrade | 簇成员里最早的一个 |
+| dream promote（复制、泛化）、audit 更正条、`memory_edit` / `memory_deprecate` 提案行 | 继承原件（讲的是同一件事） |
+| dream profile | 不设 |
+| 导出 / mirror 导入 | frontmatter 的 `occurred_at:` 仅在发生时间 ≠ `created_at` 时写 |
+
+**已知边界**
+
+- 经 data-only 拷贝、旧备份还原、或源里不带发生时间的导入（列落地前的导出、他牌格式）进来的行没有发生时间，回落创建时间——日期 = 入库日。
+- 整会话 hook 采集的行，`at` 是会话结束时刻（服务端墙钟），长会话的发生时间偏晚。
+- 记的是**被告知的时刻**。正文里的显式日期与告知时刻不同的不在范围（记为欠账：正文事件时间抽取）。
+- `COALESCE` 谓词不走单列索引；pg_search 路上的时间条件大概率不再下推进段扫描、改为取出后过滤（推断，未实测）——功能不变。
+- 相对时间窗（「上个月」）按服务端当前时刻换算，对回填语料（会话在几个月前）会筛空——换轴的直接后果；语料的事件时间离今天越远，效应越大。
+- 提案行（`memory_edit` / `memory_deprecate`）取目标的值；目标本身是回落行时取回落值。
+- 精排的日期段、`cross_check` 与 StaleBench 仍按 `lt:t:` 指针回溯取事件日期，与改读列的 `--qa-context-date` 不再同源。
+- 客户端 / serve 版本偏差：旧 serve 会静默丢弃新客户端发来的 `occurred_at` 键，新客户端读旧 serve 得到 `""`——先升 serve（见 [deployment.zh-CN.md](deployment.zh-CN.md) §4.3）。
 
 ## 4. 身份与访问（怎么进·门）
 
@@ -1477,7 +1507,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
 - 交接单**主动推送 IM**（webhook 半边已实现——events 表外发订阅 HTTP 端点，拉取游标 + HMAC 签名 at-least-once，见 [docs/api.zh-CN.md](api.zh-CN.md) /api/webhooks）。
 - typed `kind` 记忆边。（此处原有两项候选已落地、并入正文：图引擎镜像——三实现，见 §2.4；实体 REST 管理面——别名增删与误合纠错，见上文实体图谱边界。）
 - MCP 会话层每工具身份；stats UI 下钻；`generate --all-scopes`。
-- business-time valid_at 进记忆体。
+- business-time 有效期：`valid_at` 区间与 `invalid_at` 失效边（单边的业务时间 `occurred_at` 已落地——见 §3.5）。
 - 已搁置 / 已砍的远期线（记档以免被当作新项重提）：transactive memory / KM 面（「谁知道什么」的元记忆画像）——搁置至 IM push 注意力面落地（只有沉淀面没有注意力面 = ghost town）；IRT 加权评测——等大题库（数据前置）；QPP 检索质量预测器——砍除（生产检索系统几乎无部署记录；保留下来的后半「低置信元信号」已在 §6.1 落地）。
 - 竞品差距 backlog 未收口项（第二轮，2026-11-28——未领取 14 项）：写入侧投毒防线产品面（A5，已并入第三轮 A4）、DolphinBench 接入（B1）、git 化记忆工件（C1）、AMR 标准 + 导入协议（C2）、MCP Registry 收录（C3）、连接器通道（C4）、推理型查询 API（D2）、User Profiles API（D4）、音视频摄取（D5）、SaaS 连接器（D6）、代码图谱（D7）、群聊多主体记忆（D8）、本体工程（D9）、2FA 与命名域 API key（D12）。第三轮，2026-11-30——未收口 9 项：rejected 标记（A3）、信任分级产品面（A4——当前只有单一的 `untrusted` 标记位）、DolphinBench 第三方复跑（B2）、AML Cycle 3 效度跟踪（B3）、同分 newest-first（C2）、中文能力显性化（D2）、拓扑声明（D3）、Coding 赛道适配（E2）与 HEAMS（重领触发条件：出现第三方复跑生态或社区引用）。同轮的前端 ES5 化一项已于 2026-12-06 裁定关闭、不做。
 

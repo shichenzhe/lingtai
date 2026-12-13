@@ -1026,7 +1026,8 @@ pub(super) struct UpsertBySourceRequest {
     #[serde(default)]
     fired_at: Option<String>,
     /// 业务发生时间（可选）——import（本家 mirror 格式）读回透传，语义同
-    /// PATCH：传入即归一设值、不传保旧。
+    /// PATCH：传入即归一设值（空串 → 400）、不传保旧；只随 body 有变的请求
+    /// 生效（同 body 的 no-op 早退在归一之前）。
     #[serde(default)]
     occurred_at: Option<String>,
 }

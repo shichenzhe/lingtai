@@ -103,7 +103,7 @@ Conventions that hold across the whole `/api` surface:
 - gate follows `GET /api/memories`: with `scope=` the reader role is judged per star-stripped segment base; the **row-level visibility view stacks unconditionally whenever present** (the ACL exact-row grant never widens subtree visibility via a prefix query — same orthogonal-layer form as the list/search faces); `now` is the server wall clock;
 - catalog cap = 200 rows oldest-first (the `DUE_CATALOG_LIMIT` single source shared with the MCP face); the LIMIT truncates before the row filter (a pathological pile of invisible rows can starve visible ones — recorded boundary); the per-row rendering (`lingtai-<id>：<body first line>（due <trigger_at>）`) is single-sourced in the MCP crate's `render_due_catalog`, consumed by `lingtai due`.
 
-**Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`). Each row carries `version_no`/`actor`/`reason`/`at` plus a structured `snapshot` object (additive): the pre-change memory state as a 13-key JSON object (id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at — the TTL and prospective keys `expires_at` / `trigger_at` / `fired_at` are not snapshotted) for content diffing (Web UI "diff vs adjacent version" and rollback summary consume it); row parsed server-side — a corrupt snapshot degrades to `null` rather than failing the listing. An unknown id answers 200 `[]` here, not 404. Rollback overwrites type / scope / title / body / confidence / status / tags / sources / created_at only — it never restores the three unsnapshotted keys (the row keeps its current TTL / trigger state) — and an unknown version number → 404.
+**Versions and rollback** — `GET /api/memories/{id}/versions` lists the chain; `POST .../rollback/{version_no}` restores a snapshot (itself a new chained change). The versions face is a quiet read (does not feed `last_accessed_at`). Each row carries `version_no`/`actor`/`reason`/`at` plus a structured `snapshot` object (additive): the pre-change memory state as a 13-key JSON object (id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at — the TTL and prospective keys `expires_at` / `trigger_at` / `fired_at` are not snapshotted) for content diffing (Web UI "diff vs adjacent version" and rollback summary consume it); row parsed server-side — a corrupt snapshot degrades to `null` rather than failing the listing. An unknown id answers 200 `[]` here, not 404. Rollback overwrites type / scope / title / body / confidence / status / tags / sources / created_at / occurred_at (a snapshot written before the column landed has 12 keys and keeps the row's current `occurred_at`) — it never restores the three unsnapshotted keys (the row keeps its current TTL / trigger state) — and an unknown version number → 404.
 
 **Gated proposals** — create an independent **pending proposal row** instead of touching the target:
 
@@ -525,7 +525,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `session_capture` | `(kind, payload?)` | archive a session stream (core-facade single entry) |
 | `source_view` | `(id)` | aggregated traceback: T0 raw transcript + memory pointer family |
 | `memory_edit` | `(id, body?, title?, tags?, confidence?)` | gated edit proposal (target untouched until approved; the proposal row inherits the target's `occurred_at`) |
-| `memory_deprecate` | `(id, reason)` | gated deprecation proposal |
+| `memory_deprecate` | `(id, reason)` | gated deprecation proposal (the proposal row inherits the target's `occurred_at`) |
 | `memory_feedback` | `(memory_id, signal, query?, rank?, source?)` | retrieval-feedback signal |
 | `skill_list` | `(limit?, scope?)` | skill catalog projected from active procedural memories |
 | `skill_read` | `(name)` | read a skill's SKILL.md — byte-identical to `generate --target skill-md` output |
@@ -619,7 +619,7 @@ The current inventory (names are the wire literals):
 | `session_capture` | archive a session stream | `kind, payload?` |
 | `source_view` | aggregated traceback — T0 raw transcript + pointer family | `id` |
 | `memory_edit` | gated edit proposal (target untouched until approved; the proposal row inherits the target's `occurred_at`) | `id, body?, title?, tags?, confidence?` |
-| `memory_deprecate` | gated deprecation proposal | `id, reason` |
+| `memory_deprecate` | gated deprecation proposal (the proposal row inherits the target's `occurred_at`) | `id, reason` |
 | `memory_feedback` | retrieval-feedback signal | `memory_id, signal, query?, rank?, source?` |
 | `skill_list` | skill catalog projected from active procedural memories | `limit?, scope?` |
 | `skill_read` | read a skill's SKILL.md (byte-identical to generate output) | `name` |

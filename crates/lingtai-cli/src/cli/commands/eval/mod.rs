@@ -848,7 +848,8 @@ async fn eval_body_sow(
             ranked,
         });
         // bisect 追检（spec 2026-12-09-memory-bisect）：memory 臂专用——
-        // 逐 as-of 点重跑检索（until=ts 过滤 created_at），ranked/gold 同
+        // 逐 as-of 点重跑检索（until=ts 按发生时间过滤、缺值回落 created_at；
+        // 播种不带发生时间，读数口径仍是「该时刻已存在」），ranked/gold 同
         // 主跑口径；400 skip 同款降级（bisect 点 ts 非法时该点该问跳过）
         if sow == SowMode::Memory && !bisect.is_empty() {
             for (bi, ts) in bisect.iter().enumerate() {

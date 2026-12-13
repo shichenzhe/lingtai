@@ -103,7 +103,7 @@
 - 门沿 `GET /api/memories`：带 `scope=` 时逐段判去星基名 reader；**行级可见视图在场即无条件叠加**（ACL 精确行授根不因前缀段查询放宽子树可见性——与列表/检索面同款两层正交形态）；`now` 取服务端墙钟；
 - 目录上限 200 行、保最老（`DUE_CATALOG_LIMIT` 单源，与 MCP 面共用）；LIMIT 截断发生在行过滤前（不可见行病态堆积可挤占可见行——已记档边界）；逐行渲染（`lingtai-<id>：<body 首行>（due <trigger_at>）`）单源于 MCP 侧 `render_due_catalog`，`lingtai due` 消费。
 
-**版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（additive）：改动前记忆形态的 13 键 JSON 对象（id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at——TTL 与 prospective 三键 `expires_at` / `trigger_at` / `fired_at` 不入快照），供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。未知 id 在此答 200 `[]` 而非 404。回滚只覆盖 type / scope / title / body / confidence / status / tags / sources / created_at——不还原这三个未入快照的键（行保留当前 TTL / 触发状态）——未知版本号 → 404。
+**版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（additive）：改动前记忆形态的 13 键 JSON 对象（id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at——TTL 与 prospective 三键 `expires_at` / `trigger_at` / `fired_at` 不入快照），供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。未知 id 在此答 200 `[]` 而非 404。回滚只覆盖 type / scope / title / body / confidence / status / tags / sources / created_at / occurred_at（列落地前写入的 12 键快照保留该行现值）——不还原这三个未入快照的键（行保留当前 TTL / 触发状态）——未知版本号 → 404。
 
 **门禁提案**——创建独立的 **pending 提案行**，不直接改动目标：
 
@@ -526,7 +526,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `session_capture` | `(kind, payload?)` | 会话流水归档（core 门面单点） |
 | `source_view` | `(id)` | 聚合回溯：T0 原文 + 记忆指针族 |
 | `memory_edit` | `(id, body?, title?, tags?, confidence?)` | 门禁编辑提案（批准前目标不动；提案行继承目标的 `occurred_at`） |
-| `memory_deprecate` | `(id, reason)` | 门禁弃用提案 |
+| `memory_deprecate` | `(id, reason)` | 门禁弃用提案（提案行继承目标的 `occurred_at`） |
 | `memory_feedback` | `(memory_id, signal, query?, rank?, source?)` | 检索反馈信号 |
 | `skill_list` | `(limit?, scope?)` | active procedural 记忆投影的 skill 目录 |
 | `skill_read` | `(name)` | 读 skill 的 SKILL.md 全文——与 `generate --target skill-md` 产物逐字节同源 |
@@ -620,7 +620,7 @@ EXISTS (SELECT 1 FROM handoffs h
 | `session_capture` | 会话流水归档 | `kind, payload?` |
 | `source_view` | 聚合回溯——T0 原文 + 指针族 | `id` |
 | `memory_edit` | 门禁编辑提案（批准前目标不动；提案行继承目标的 `occurred_at`） | `id, body?, title?, tags?, confidence?` |
-| `memory_deprecate` | 门禁弃用提案 | `id, reason` |
+| `memory_deprecate` | 门禁弃用提案（提案行继承目标的 `occurred_at`） | `id, reason` |
 | `memory_feedback` | 检索反馈信号 | `memory_id, signal, query?, rank?, source?` |
 | `skill_list` | active procedural 记忆投影的 skill 目录 | `limit?, scope?` |
 | `skill_read` | 读 skill 的 SKILL.md（与 generate 产物逐字节同源） | `name` |

@@ -96,7 +96,8 @@ fn body_of(req: &MockRequest) -> String {
 }
 
 /// MemoryDto 的旧版 wire mock 形状（缺 `occurred_at` 键——`#[serde(default)]`
-/// 回空串，等价旧版本 serve；日期臂用例显式置键）。
+/// 回空串，等价旧版本 serve；日期臂用例显式置键）。scope 取 team 槽——
+/// scope-prefix 探针不误报 FAIL。
 fn dto_json(id: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id,

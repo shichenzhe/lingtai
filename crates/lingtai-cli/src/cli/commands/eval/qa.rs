@@ -190,10 +190,9 @@ pub(super) fn parse_judge_form(out: &str, lenient: bool) -> (f64, bool) {
     (0.0, false)
 }
 
-/// QA 生成的上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body
-/// 拼接（title 缺省仅 body；条间 `---` 分隔——LLM 可读的证据块）。
-/// `with_date`（`--qa-context-date`）：开时每条证据块
-/// 前缀 `[YYYY-MM-DD] `——日期 = 命中 `occurred_at` 的日期面（[`rfc3339_date_face`] 形状门：键缺席 / 畸形串 → 无前缀）；关 = 前缀零漂移。
+/// QA 上下文：检索 hits 前 [`QA_CONTEXT_TOP`] 条的 title+body 拼接（title 缺省仅
+/// body；条间 `---` 分隔——LLM 可读的证据块）。`with_date`（`--qa-context-date`）
+/// 开时每条证据块前缀 `[YYYY-MM-DD] `——日期 = 命中 `occurred_at` 的日期面，缺键 / 畸形串不加前缀。
 pub(super) fn qa_context(hits: &[MemoryDto], with_date: bool, top: usize) -> String {
     hits.iter()
         .take(top)

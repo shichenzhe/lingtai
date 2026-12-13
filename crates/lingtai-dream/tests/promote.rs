@@ -93,9 +93,14 @@ async fn attach_embedder(lt: &Lingtai) -> MockServer {
     server
 }
 
-/// 一条 active semantic 记忆（scope/title/body 参数化；body ≥10 字符过
-/// semantic 校验）。
-async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
+/// [`add_semantic`] 的带发生时间版（`occurred_at` 给 `None` 即原语义）。
+async fn add_semantic_at(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+    occurred_at: Option<&str>,
+) -> Memory {
     lt.add(NewMemory {
         type_: MemoryType::Semantic,
         scope: scope.into(),
@@ -108,10 +113,16 @@ async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Mem
         expires_at: None,
         trigger_at: None,
         fired_at: None,
-        occurred_at: None,
+        occurred_at: occurred_at.map(str::to_string),
     })
     .await
     .unwrap()
+}
+
+/// 一条 active semantic 记忆（scope/title/body 参数化；body ≥10 字符过
+/// semantic 校验）。
+async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
+    add_semantic_at(lt, scope, title, body, None).await
 }
 
 /// 与 [`lingtai_dream::promote`] 的 content_hash16_of 同式（title+body 的
@@ -908,19 +919,21 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
         .set_project_team("mcp-gateway", "team:eng")
         .await
         .unwrap();
-    let a = add_semantic(
+    let a = add_semantic_at(
         &lt,
         "project:lingtai",
         "限流治理",
         "对外接口统一按令牌桶限流，突发上限两倍且秒级收敛。",
+        Some("2024-03-01T00:00:00Z"),
     )
     .await;
     lt.store.upsert_vector(&a.id, 2, &[1.0, 0.0]).await.unwrap();
-    let b = add_semantic(
+    let b = add_semantic_at(
         &lt,
         "project:mcp-gateway",
         "限流治理等价",
         "网关对外接口统一按令牌桶限流，突发上限两倍并秒级收敛。",
+        Some("2025-04-02T00:00:00Z"),
     )
     .await;
     lt.store
@@ -970,12 +983,20 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
     got.sort();
     assert_eq!(got, want, "候选 + 等价簇成员各一条指针");
     assert!((g.confidence - 0.5).abs() < 1e-9, "confidence 固定 0.5");
-    assert!(
-        g.occurred_at == a.occurred_at || g.occurred_at == b.occurred_at,
-        "发生时间继承被泛化的那条候选：{} / {} / {}",
-        g.occurred_at,
-        a.occurred_at,
-        b.occurred_at
+    // 产物 sources 首位是被泛化的那条候选自身的指针（其后才是等价簇成员）
+    let cand = if g.sources[0] == format!("lt:generalize:{}", a.id) {
+        &a
+    } else {
+        assert_eq!(
+            g.sources[0],
+            format!("lt:generalize:{}", b.id),
+            "sources 首位是候选自身指针"
+        );
+        &b
+    };
+    assert_eq!(
+        g.occurred_at, cand.occurred_at,
+        "发生时间继承被泛化的那条候选"
     );
 
     // 请求形状：一次判定调用；system prompt 逐字；user JSON 三键
