@@ -173,9 +173,7 @@ git commit -m "refactor(dream): 退役反馈隔离级——删 feedback pass 与
 新建 `<WT>/crates/lingtai-server/tests/retired_feedback.rs`：
 
 ```rust
-//! 反馈线退役锁：检索不再落曝光事件；REST 反馈采集面摘线后带凭证逐一
-//! 断言 404（防复活，MCP 工具面的清单锁在 lingtai-mcp）；`/api/stats`
-//! 不再有反馈观测段，失效摘要的 `by_feedback`（历史读数）仍在。
+//! 反馈线退役锁：检索不再落曝光事件。
 
 mod common;
 
@@ -468,7 +466,15 @@ Expected: FAIL，实际十三件（含 `memory_feedback`）。
 
 - [ ] **Step 4: 追加两条退役锁**
 
-`<WT>/crates/lingtai-server/tests/retired_feedback.rs` 末尾追加：
+先把 `<WT>/crates/lingtai-server/tests/retired_feedback.rs` 的模块注释换成下面三行，再在文件末尾追加两例：
+
+```rust
+//! 反馈线退役锁：检索不再落曝光事件；REST 反馈采集面摘线后带凭证逐一
+//! 断言 404（防复活，MCP 工具面的清单锁在 lingtai-mcp）；`/api/stats`
+//! 不再有反馈观测段，失效摘要的 `by_feedback`（历史读数）仍在。
+```
+
+
 
 ```rust
 /// 反馈采集面摘线：带凭证断言 404（排除 401 干扰，锁死「路由不存在」）。
