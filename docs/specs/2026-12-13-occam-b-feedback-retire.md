@@ -63,7 +63,7 @@
 
 - 删工具与参数结构 `SessionCaptureParams`；`MemoryBackend` 删 `capture` / `capture_with_owner`（两形态的实现随删）。
 - **`SessionCaptureEvent` 与自由函数 `capture_event` 保留**：前者是 REST `POST /api/capture` 的载荷类型，后者是入库单点（REST 与 `lingtai session ingest` 同经）。类型留在 lingtai-mcp 不搬——搬动只是涟漪，不带行为收益；只改 rustdoc 里对已删工具的提及。
-- **`DirectBackend.owner` 保留**：身份门 `ensure_operator_scope`（`propose_edit_as` / `propose_deprecate_as` 的属主判定）与 `search_as` 仍在用；`run.rs` 与 `storage.rs` 里「session_capture 的 transcript owner 位」的装配注释改写成剩余用途。
+- **`DirectBackend.owner` 保留**：身份门 `ensure_operator_scope`（`propose_edit_as` / `propose_deprecate_as` 与 `reminder_ack` 的 `ack` 三处调用方的属主判定）与 `search_as` 仍在用；`run.rs` 与 `storage.rs` 里「session_capture 的 transcript owner 位」的装配注释改写成剩余用途。
 
 ### 3.5 事件种类目录与审计白名单：保留三项作历史只读
 
@@ -141,7 +141,7 @@
 | `docs/milestones.md` ×2 | 历史条目不改写；本批条目在合并后的收口记档里加（那时才有落点提交号） |
 | `docs/specs/README.md`、`docs/specs/2026-12-12-occam-program.md` | 登记本 spec 与状态 |
 
-**不在清单内**：`integrations/`（已核零引用）、`scripts/`（`accept-m3.sh` 与 `ui-verify/` 命中的是记忆类型或不涉及）、`docs/archive/` 与 `docs/specs/` 的历史记档。
+**不在清单内**：`integrations/`（已核零引用）、`scripts/`（`accept-m3.sh` 与 `ui-verify/` 命中的是记忆类型或不涉及）、`docs/archive/` 与 `docs/specs/` 的历史记档、`docs/superpowers/plans/` 的实施计划（过程记录）。
 
 ## 五、验证
 
@@ -152,7 +152,8 @@
   - **G1 工具面与路由面**（无需模型）：stdio 与 streamable-http 两形态的 `tools/list` 恰为十二件；`tools/call memory_feedback` 与 `session_capture` 报未知工具；`POST /api/feedback`、`GET /api/feedback/summary` 返回 404；`/api/stats` 无 `feedback` 段与 `auto_review.feedback_rejected`、`invalidation.by_feedback` 在场；检索后 events 不新增 `memory.exposed`。
   - **G2 调用方核实**：`integrations/`、`scripts/`、`docs/integrations.md`、`docs/api.md` 对两个工具、两个路由零引用。
   - **G3 纠错通道**（真模型）：无头 `claude -p` 接十二件套，场景为「用户指出一条记忆已过时」，看 Agent 是否经 `memory_edit` 或 `memory_deprecate` 落提案。5 次采样，通过线：≥ 4 次落提案，且没有一次是因为找不到反馈工具而卡住。
-- 终扫 grep 面（生产代码与现行文档应为零命中；历史记档、三个事件常量与目录项、`by_feedback`、记忆类型 `feedback` 的标签除外）：`memory_feedback`、`session_capture`、`SessionCaptureParams`、`MemoryFeedbackParams`、`capture_with_owner`、`record_exposure`、`set_exposure_log`、`exposure_log`、`FEEDBACK_CURSOR_KEY`、`FEEDBACK_REASON_PREFIX`、`DreamFeedbackCfg`、`auto_invalidate`、`rejected_floor`、`actors_floor`、`feedback_pass`、`feedback_segment`、`/api/feedback`、`search\.fb\.`、`postFeedback`、`九 pass|nine pass|9 pass`。
+- 终扫 grep 面（生产代码与现行文档应为零命中）：`memory_feedback`、`session_capture`、`SessionCaptureParams`、`MemoryFeedbackParams`、`capture_with_owner`、`record_exposure`、`set_exposure_log`、`exposure_log`、`FEEDBACK_CURSOR_KEY`、`FEEDBACK_REASON_PREFIX`、`DreamFeedbackCfg`、`auto_invalidate`、`rejected_floor`、`actors_floor`、`feedback_pass`、`feedback_segment`、`/api/feedback`、`search\.fb\.`、`postFeedback`、`九 pass|nine pass|9 pass`、`十四件|fourteen tools|14 个工具|14 tools`、`82 路由|82 route|102 个|102 method`。
+  豁免位置（收口时补全，R-B-15）：历史记档（`docs/archive/`、`docs/specs/`、`docs/superpowers/plans/`、`docs/milestones*.md` 的历史行）；三个事件常量与目录项、`AUDIT_KINDS` 三项的历史只读说明；`/api/stats` 的 `invalidation.by_feedback` 与测试里作断言语料的 `"feedback quarantine: "` 前缀；记忆类型 `feedback` 的标签与权重；两个防复活锁测试（`crates/lingtai-server/tests/retired_feedback.rs`、`crates/lingtai-server/src/config/tests.rs` 的退役键用例）；配置文档的删除线行与已移除键清单、部署文档的升级须知、冻结契约的例外条目、testing 的记档句；被 `auto_invalidated` 子串误命中的现役汇总键。
 
 ## 六、裁定
 
@@ -184,7 +185,64 @@
 
 - **种类目录的 `retired` 标记**：与批 A 的同一条合并，触发条件不变。
 - **检索相关性评测**：若日后出现「排序不合用户预期」的实际反馈，形态是给 `lingtai eval` 加标注集与排序指标，不是恢复在线反馈采集。
+- **`[events_retention]` 缺省白名单的下一站**（终审提出）：唯一的缺省项 `memory.exposed: 30` 对应的种类已无写入，存量排空后它就是一个永久惰性项；现役高频事件（dream 的八个报告、`memories.approved` 等）缺省全部永久保留，「零配置单机库无界增长」的原始动因现在没有任何缺省项在管。触发条件：存量排空期（约一个发布周期）之后——删掉缺省项，或换成现行高频种类（先量各类事件的日写入量）。
+- **已移除键的迁移提示**（终审提出）：三键残留即启动失败，报的是 serde 原文 ``unknown field `feedback` ``（带行号）；照旧样例复制配置的部署升级必撞。形态：`lingtai doctor` 或启动日志给一句指向配置文档「已移除键」清单的提示。
+- **失效摘要两行的「历史」标注**：统计页的 `Feedback quarantine`（与批 A 的 `Decay`）计数不再变化，页面上没有「历史」字样。
+- **`cargo doc` 存量 rustdoc 警告**（终审数得 115 条：memory 2 / mcp 23 / dream 36 / server 54）。
+- **随归档会失效的路径**：本批在现行文档里新增四处指向 `docs/specs/2026-12-13-occam-b-feedback-retire.md` 的路径（architecture ×2、frozen-contracts ×2），批 J 有两处（testing ×2）；下次文档巡检把在飞账本挪进 `docs/archive/specs/` 时一并改。
+- **存量失实两处**：`docs/integrations*.md` 引用的 `assets/arch.png` 不存在；`crates/lingtai-server/src/api/mod.rs` 仍写会话结束 hook「整文件不切段」（hook 批次后已是逐段）。
 
 ## 八、收口记档
 
-（执行后填：提交序列、执行中改判、评审轨迹、读数表。）
+## 八、收口记档（2026-12-14）
+
+**执行形态**：SDD（实现者 → 任务级评审 → 整分支终审），分支 `occam-b-feedback-retire`，分支点 main `971c1052`（执行期间 main 未移动）。Task 0（工作树、私有测试库、基线）与 Task 8（全量门、验收、浏览器级验证、三道行为门、终扫、收口）由控制者执行；Task 1–5（代码）由 sonnet 实现者完成，Task 6–7（文档）由 opus 实现者完成，任务级评审者为 sonnet；整分支终审由两位 opus 并行（代码面、文档面）。
+
+**提交序列**（相对分支点）：`5cdd2aa5` spec 与登记 → `c9e37ca4` 计划 → `8e845ac7` 计划预检修正 → `ff1a2f4a` 反馈隔离级 → `db85c638` 曝光日志 → `4ab6658e` rustdoc 收成三行 → `a1499b0d` 摘除 `session_capture` → `1bd44684` `run()` 级接线锚 → `5d500098` 反馈信号线 → `b5d715dc` 评审收尾 → `eb6a53fc` WebUI → `76a6671d` 文档上半 → `cc2a57a9` 评审收尾 → `c01fabab` 文档下半 → `db616306` 评审收尾 → `cded1574` 评审收尾 → `618837f7` 整分支终审收尾 → 收口记档（本节所在提交）。
+
+**执行中的改判**（编号接 §六）：
+
+1. **Task 3 的属主观察面撤回原裁**（R-B-13）。先裁「手工装配 `DirectBackend` 的用例足够」，任务级评审指出 `run.rs` 里 `owner: dream_owner(&cfg)` 那行实参因此失去唯一的真 `run()` 级行为锚（被删的两例 serve 级用例是「删行必红」的 e2e 锚，替代例是同形复刻）。撤回，补两例真起服用例（`run_wiring_direct_owner_follows_dream_default_user` / `run_wiring_direct_owner_defaults_to_default`），并做变异核验。代价：多一轮修复与定向复审。
+2. **文档里的路由数与处理器数按接口文档口径做减法**（R-B-14）。计划让实现者「数路由表」，行模式计数得 0；`docs/api.md` §1 自带口径（82 / 102，来由含 `feedback.rs` 2 / 2），做减法得 **80 / 100**。终审的文档面评审者另写括号配对脚本独立复算成立。
+3. **终扫豁免清单扩位**（R-B-15）：`config/tests.rs` 的退役键拒绝用例两行（测试体必然出现键名）；`tests/serve.rs` 里作 `invalidation.by_feedback` 断言语料的 `"feedback quarantine: "` 字面量；`docs/deployment*.md` 的升级须知（不点名键名对运维无用）；`docs/milestones*.md` 的历史行；被 `auto_invalidated` 子串误命中的现役汇总键。§五 的终扫面已同步。
+4. **批前存量漂移不在本批修**（R-B-16）：`config/tests.rs` 三处键数注释、`docs/architecture*.md` 目录树里 `events.rs` 的事件 kind 计数，都是批前已有的失实——前者记入下面的顺带发现，后者因本批评审查及而去数字（见下一条）。
+5. **会漂的计数去数字而不重写**（R-B-17）：`CLAUDE.md` 的「57 pub 方法族」与目录树的 kind 计数都已漂过（后者因交接单批次加了 `handoff.accepted` 没同步），改成不带数字的表述。
+6. **接口文档 §1.3 保留节号、正文改写为退役记档**（R-B-18）：删节重编号会断掉 architecture / configuration / deployment / recipes 与 `api/audit.rs` 注释里的一批跨文件引用。
+7. **一两行级的评审小项由控制者落笔、交终审复核**（R-B-19）：Task 4 / 5 / 6 / 7 的 Minor 与 Task 7 的一条 Important（过时的「第十一件工具」序数）都是文案级，不另派修复与定向复审。
+8. **存量曝光事件的排空时长改「约 30 天」**（R-B-20）：留存调度首个 tick 立即、之后每 86400 秒一轮，删除判据是严格早于 30 天——紧贴升级时刻写入的行要到第 31 天那一轮才删。规格书两处与六处文档同步。
+9. **计划笔误五处**：Task 1 / 2 的终扫「零命中」预期把新加的退役锁用例也算进去；Task 3 的测试过滤器名（实际 `tools_list_and_roundtrip_over_duplex`）与 `cargo test -p lingtai-cli --lib`（该 crate 只有 bin，用 `--bin lingtai`）；Task 7 的路由计数法。均在派单时由控制者纠正，未造成返工。
+
+**评审轨迹**：Task 1–7 的任务级评审全部过审——Task 1 Minor 3、Task 2 Minor 2、Task 3 **Needs fixes**（Important 1，见改判 1）→ 修复第 1 轮后定向复审三条全部解决、Task 4 Minor 4、Task 5 Minor 1、Task 6 Minor 3、Task 7 Important 1 + Minor 2（皆文案级）。整分支终审（`971c1052..cded1574`，两位 opus 并行）：代码面「可合并」，Critical 0 / Important 0 / Minor 10；文档面「修复后可合并」，Critical 0 / Important 2 / Minor 11。一次修复派单落地 24 条注释与文案级小项（含补一条 MCP 侧的退役锁：`tools/call` 两个已摘工具名报未知工具），定向复审结论「全部解决」——24 条逐条落对、无越界、无返工项。不做：既有注释里原有的里程碑编号（不属新写）、`dream-passes*.svg` 第二行连线的 252px 空档（几何正确，纯观感）。
+
+**读数**：
+
+| 验证 | 结果 |
+|---|---|
+| 全量门 `scripts/test-all.sh`（代码尖端 `cc2a57a9`） | ALL PASS，2337 过 / 0 失败 / 0 忽略（100 个测试目标），609 秒；PG 三路零 skip |
+| 全量门（终审修复后的尖端 `618837f7`） | ALL PASS，2337 过 / 0 失败 / 0 忽略（100 个测试目标），641 秒；PG 三路零 skip |
+| 与分支点的对账 | main `971c1052` 是 2362 / 101：测试函数净减 25（删 33、增 8）= 2362 − 2337；目标 101 − 3（删三个测试文件）+ 2（增两个）= 100 |
+| 验收 `scripts/accept-m3.sh`（`c01fabab` 与终审修复后的 `618837f7` 各一遍） | ALL PASS，PG 段启用、含灾备冒烟、无 SKIP |
+| 浏览器级 `scripts/ui-verify.sh --build`（`c01fabab` 与终审修复后的 `618837f7` 各一遍） | 627 / 627（源码树形态与发布形态替身各一遍）；套件脚本本批未改 |
+| 人工看页面（临时 sqlite 实例 + 无头浏览器截图） | 检索页命中行无「有用 / 无用」按钮、行导航与分页正常；统计页「自动失效质量」保留「Feedback quarantine」行（插一条历史失效事件后显示 1），观测区四卡无反馈观测表，自动审卡无「反馈否决」行；管道表四行与 main 相同 |
+| 终扫（§五 检索面） | 代码面仅 `tests/retired_feedback.rs` 与 `config/tests.rs` 的退役锁两处有意命中；`scripts/`、`integrations/`、配置样例、README、CLAUDE.md 零命中；现行文档的命中全在豁免位置 |
+| 行为门 G1（工具面与路由面，无模型） | 改前二进制作阳性对照 17 / 17，改后 17 / 17：两形态 `tools/list` 恰十二件、两件已摘工具报未知工具、两条退役路由 404 且空响应体、`/api/stats` 键形、三种检索入口后 events 不新增 `memory.exposed` |
+| 行为门 G2（调用方核实） | `integrations/`、`scripts/`、两份接入与接口文档对两个工具、两条路由零引用 |
+| 行为门 G3（纠错通道，真模型，各 5 次采样） | 改前臂（十四件套）5 / 5 落提案，其中 2 次先用过 `memory_feedback`；改后臂（十二件套）**5 / 5** 经 `memory_edit` 或 `memory_deprecate` 落提案、无一次因找不到反馈工具而卡住；名义费用 $0.99 / $0.62 |
+
+G1 的仪器先用改前二进制过阳性对照再读改后读数：第一版把「`POST /api/feedback` 返回 404」当退役证据，而该路由对不存在的记忆本来就答 404——改成「建一条真记忆、要求 404 且响应体为空」，并把检索入口从 REST 一路补到 `/mcp` 与本地网关的 `memory_search`。
+
+**环境备注**：第一次全量门红在 `ldap_login_container_e2e`（401）。工作树在 `/private/tmp` 下，colima 虚拟机看不到这个路径，LDAP 测试容器的引导文件被挂成空目录，服务账号不存在；改从主检出的编排文件起容器（起前核过与工作树逐字节相同）后同一二进制单跑通过。与本批改动无关，`environments/ldap/README.md`「在工作树里起」早有记载。
+
+**顺带发现（批前已有，不在本批）**：
+
+- `crates/lingtai-server/src/config/tests.rs` 三处键数注释漂移。
+- MCP `memory_add` 的直连路径绕过 operator 门，显式 scope 可落他人域（存量行为；批 G「MCP 面团队权限」处理）。
+- `kind_catalog.rs` 的 `memory` 域标签仍是「提案与反馈 / Proposals & feedback」（该域还装着两个已退役种类的存量事件）。
+- 统计页「Memories added · last 30 days」不计 REST 写入的记忆（改动前后二进制的 `daily.added` 都是全零）。
+- G3 的采样里 Agent 抱怨「弃用是人工审批制，批准前仍 active」——批 E「edit / deprecate 个人域自动审」的佐证。
+- `crates/lingtai-server/src/config/tests.rs` 的「80 / 81 具名键」注释（终审实测两份样例各 79 个生效键）。
+- 复核终审时纠正评审的一处数字：`cli.yml` 顶层键守卫断言的是 83（评审写 82），`ui.yml` 守卫是 31（文档原写 32）——字典分布句里的三个键数因此一并去数字（R-B-17 的同类裁定）。
+
+**停在合并确认点**（R-B-12）：分支尖端是 `618837f7` 之上的收口记档提交（只动文档），未合入 main、未推送。
+
+**最终尖端复跑**：待补——收口记档提交之后的复跑读数，见随后一笔。
