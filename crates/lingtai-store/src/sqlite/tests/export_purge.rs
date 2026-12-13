@@ -143,9 +143,8 @@ fn purge_handoff(from: &str, to: &str) -> NewHandoff {
 #[test]
 fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
     let s = tmp_store();
-    // u1：active 两条（边端点）+ 子树 conflict（三段归首段
-    // owner）——共 3 行；边两端 scope 须一致，子树行不
-    // 作边端点
+    // u1：active 两条（存量边端点）+ 子树 conflict（三段归首段
+    // owner）——共 3 行；子树行不作边端点
     let m1 = s
         .add_memory(&purge_mem("u1 主行", MemoryStatus::Active, "personal:u1"))
         .unwrap();

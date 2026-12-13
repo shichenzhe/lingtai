@@ -165,8 +165,8 @@ pub fn patch_of(body: &str) -> ProposalPatch {
     }
 }
 
-/// 测试夹具：scope 参数化的记忆夹具（nm 的 scope 变体——边两端
-/// scope 校验用例需要跨 scope 对照）。
+/// 测试夹具：scope 参数化的记忆夹具（nm 的 scope 变体——跨 scope
+/// 对照的用例在用）。
 pub fn nm_scope(body: &str, scope: &str) -> NewMemory {
     NewMemory {
         scope: scope.into(),

@@ -1171,15 +1171,15 @@ pub trait StoreBackend: Send + Sync {
 
     /// 实体邻接关系查询：以 `ids` 为种子集，取图距离
     /// ≤ `hops` 的关系子图。**邻接发现按无向**（匹配实体可能居于关系
-    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边），**返回行保持有向三元组**（方向语义
-    /// 不折叠）。scope 过滤逐步下推（walk 的每一跳都在 scope 内——跨
-    /// scope 实体不可作中介）；递归 CTE 形态（UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈
-    /// 1..=2` 越界明确报错（[`ensure_edge_hops`] 复用——2 跳钳制是深链
+    /// 宾语位——只顺方向展开会漏「谁迁到了它」的入边），**返回行保持
+    /// 有向三元组**（方向语义不折叠）。scope 过滤逐步下推（walk 的每
+    /// 一跳都在 scope 内——跨 scope 实体不可作中介）；递归 CTE 形态
+    /// （UNION 行级去重消环 + `depth < hops` 钳制终止）；`hops ∈ 1..=2`
+    /// 越界明确报错（[`ensure_edge_hops`] 复用——2 跳钳制是深链
     /// 爆炸防线）；空种子集 → 空集（不触库，零漂移）。关系是抽取面
-    /// 底账事实：source_memory 的逻辑状态不过滤（消费面按溯源自行标注
-    /// ——与 memory_edges「边是底账事实」同口径）。按
-    /// `(src_id, dst_id, predicate, source_memory_id)` 升序确定性返回
-    /// （主键全列，两后端同形）。
+    /// 底账事实：source_memory 的逻辑状态不过滤（消费面按溯源自行
+    /// 标注）。按 `(src_id, dst_id, predicate, source_memory_id)` 升序
+    /// 确定性返回（主键全列，两后端同形）。
     async fn relations_from_entities(
         &self,
         scope: &str,

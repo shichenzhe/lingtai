@@ -68,8 +68,8 @@ async fn pg_serve_guard_advisory_lock_single_writer() {
 
     // 前置实证：connect 成功 = 守卫 session 真持锁（pg_locks 可见，
     // i64 单参形态 classid:objid = key 高 32 位:低 32 位、objsubid = 1）。
-    // 库过滤：pg_locks 为实例级视图——单容器两库矩阵（2026-11-24 起）
-    // 下它库（pgsearch 夹具，各自独立互斥锁）同键守卫行同样可见，
+    // 库过滤：pg_locks 为实例级视图——单容器两库矩阵（AGE 库退出矩阵后）
+    // 下它库（pgsearch 夹具，独立互斥锁）同键守卫行同样可见，
     // 不过滤则并行跑用例时计数虚高（held=2 假红）；advisory 行的
     // database 列 = 取锁会话所在库 OID，按当前库收口。
     let held: i64 = sqlx::query_scalar(

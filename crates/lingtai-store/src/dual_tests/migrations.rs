@@ -58,12 +58,17 @@ async fn pg_v11_self_heal_recreates_dropped_edges_table() {
     // 补建后表可写可读（空表形态；边 DAO 已退役，走直 SQL）
     let x = s2.add_memory(&nm("pg 自愈甲")).await.unwrap();
     let y = s2.add_memory(&nm("pg 自愈乙")).await.unwrap();
+    let (a, z) = if x.id <= y.id {
+        (&x.id, &y.id)
+    } else {
+        (&y.id, &x.id)
+    };
     sqlx::query(
         "INSERT INTO memory_edges (src_id, dst_id, weight, reason, created_at) \
          VALUES ($1, $2, 0.5, 'rule:knn', now())",
     )
-    .bind(&x.id)
-    .bind(&y.id)
+    .bind(a)
+    .bind(z)
     .execute(&s2.pool)
     .await
     .unwrap();
