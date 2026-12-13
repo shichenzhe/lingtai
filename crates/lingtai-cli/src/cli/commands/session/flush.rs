@@ -53,14 +53,42 @@ fn dir_name(p: &Path) -> String {
         .unwrap_or_else(|| "claude-code".to_string())
 }
 
-/// 写文件：先写同目录的临时名再 rename（要么完整要么不存在）。
+/// 建目录并收紧成仅本人可进（unix）：队列里的东西不给同机其他账号看。
+fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// 写文件：先写同目录的临时名再 rename（要么完整要么不存在）；unix 下
+/// 文件仅本人可读写。
 fn write_atomic(dst: &Path, body: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
     let tmp = dst.with_file_name(format!(
         ".tmp-{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     ));
-    fs::write(&tmp, body).with_context(|| format!("写 {} 失败", tmp.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("写 {} 失败", tmp.display()))?;
+    let written = f.write_all(body);
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("写 {} 失败", tmp.display()));
+    }
     fs::rename(&tmp, dst).with_context(|| format!("改名为 {} 失败", dst.display()))?;
     Ok(dst.to_path_buf())
 }
@@ -93,7 +121,9 @@ impl Spool {
     /// 重复登记覆盖同一条。
     pub(crate) fn enqueue(&self, rec: &PendingRecord) -> Result<PathBuf> {
         let dir = self.pending_dir();
-        fs::create_dir_all(&dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
+        private_dir(&self.root)
+            .with_context(|| format!("创建目录 {} 失败", self.root.display()))?;
+        private_dir(&dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
         let body = serde_json::to_vec_pretty(rec).context("序列化待发记录失败")?;
         write_atomic(&dir.join(record_name(&rec.transcript_path)), &body)
     }
@@ -115,7 +145,7 @@ impl Spool {
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if !name.ends_with(".json") {
+            if !name.ends_with(".json") || !path.is_file() {
                 continue; // 写了一半的临时文件与别的东西不碰
             }
             match fs::read(&path)
@@ -123,6 +153,8 @@ impl Spool {
                 .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
             {
                 Some(rec) => out.push((rec.enqueued_at.clone(), name, path, rec)),
+                // 列举与读之间被删了（另一进程刚送完）
+                None if !path.exists() => continue,
                 None => {
                     tracing::warn!(path = %path.display(), "session flush：待发记录读不出，挪进 failed");
                     self.fail(&path, "unreadable_record", &now_rfc3339())?;
@@ -136,20 +168,32 @@ impl Spool {
             .collect())
     }
 
-    /// 永久失败：给记录附上原因与时刻，挪进 failed/（文件名不变）。
+    /// 永久失败：给记录附上原因与时刻，挪进 failed/（文件名不变）。读不出
+    /// 成记录的只留文件名与原因——不知道内容是什么的东西不抄进 failed/。
     pub(crate) fn fail(&self, src: &Path, reason: &str, now: &str) -> Result<PathBuf> {
-        let raw = fs::read(src).with_context(|| format!("读 {} 失败", src.display()))?;
-        let body = match serde_json::from_slice::<PendingRecord>(&raw) {
-            Ok(mut rec) => {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let body = match fs::read(src)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<PendingRecord>(&raw).ok())
+        {
+            Some(mut rec) => {
                 rec.failed_reason = Some(reason.to_string());
                 rec.failed_at = Some(now.to_string());
                 serde_json::to_vec_pretty(&rec).context("序列化待发记录失败")?
             }
-            Err(_) => raw, // 本来就读不出：原样挪走
+            None if !src.exists() => return Ok(self.failed_dir().join(&name)),
+            None => serde_json::to_vec_pretty(&serde_json::json!({
+                "failed_file": name,
+                "failed_reason": reason,
+                "failed_at": now,
+            }))
+            .context("序列化失败记录失败")?,
         };
-        fs::create_dir_all(self.failed_dir())
+        private_dir(&self.failed_dir())
             .with_context(|| format!("创建目录 {} 失败", self.failed_dir().display()))?;
-        let name = src.file_name().unwrap_or_default();
         let dst = write_atomic(&self.failed_dir().join(name), &body)?;
         fs::remove_file(src).with_context(|| format!("删 {} 失败", src.display()))?;
         Ok(dst)
@@ -220,13 +264,16 @@ impl Spool {
     /// 时由操作系统释放，不需要陈旧锁判定。
     pub(crate) fn lock(&self) -> Result<Option<fs::File>> {
         use fs4::FileExt;
-        fs::create_dir_all(&self.root)
+        private_dir(&self.root)
             .with_context(|| format!("创建目录 {} 失败", self.root.display()))?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts
             .open(self.root.join(".lock"))
             .context("打开 spool/.lock 失败")?;
         match f.try_lock_exclusive() {
@@ -525,26 +572,48 @@ async fn deliver_legacy(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| Failure::Permanent("no_content".into()))?
         .to_string();
-    let field = |k: &str| {
-        p.get(k)
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown")
-            .to_string()
+    let project = p
+        .get("project")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    // 旧脚本取不到会话 id 时写的是 "unknown"：各文件共用一个键会互相覆盖，
+    // 转送时改用文件名当键
+    let session_id = match p
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+    {
+        Some(s) => s.to_string(),
+        None => format!(
+            "legacy-{}",
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+                .trim_start_matches("session-end-")
+        ),
     };
-    let (project, session_id) = (field("project"), field("session_id"));
     let ad = ClaudeCodeAdapter;
     let (segs, _) = segments_of(&ad, vec![ad.parse_text(&content, &session_id, &project)]);
     post_segments(http, base, &segs).await.map(|_| ())
 }
 
-/// 旧版待发文件挪进 failed/：载荷保留、`content`（会话原文）换成占位，
-/// 补上原因与时刻。
+/// 旧版待发文件挪进 failed/：载荷保留、`content`（会话原文）换成占位，补上
+/// 原因与时刻。读不出或不是对象的（旧脚本没装 jq 时写出的空文件之类）只留
+/// 文件名与原因——一个坏文件不能让整轮转送报错退出。
 fn quarantine_legacy(spool: &Spool, src: &Path, reason: &str) -> Result<()> {
-    let mut v: serde_json::Value = serde_json::from_slice(
-        &fs::read(src).with_context(|| format!("读 {} 失败", src.display()))?,
-    )
-    .context("旧版待发文件不是 JSON")?;
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut v = match fs::read(src)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        Some(v @ serde_json::Value::Object(_)) => v,
+        _ => serde_json::json!({ "failed_file": name }),
+    };
     if let Some(p) = v
         .get_mut("payload")
         .and_then(serde_json::Value::as_object_mut)
@@ -557,10 +626,9 @@ fn quarantine_legacy(spool: &Spool, src: &Path, reason: &str) -> Result<()> {
     v["failed_reason"] = serde_json::Value::String(reason.to_string());
     v["failed_at"] = serde_json::Value::String(now_rfc3339());
     let body = serde_json::to_vec_pretty(&v).context("序列化失败记录失败")?;
-    fs::create_dir_all(spool.failed_dir())
+    private_dir(&spool.failed_dir())
         .with_context(|| format!("创建目录 {} 失败", spool.failed_dir().display()))?;
-    let name = src.file_name().unwrap_or_default();
-    write_atomic(&spool.failed_dir().join(name), &body)?;
+    write_atomic(&spool.failed_dir().join(&name), &body)?;
     fs::remove_file(src).with_context(|| format!("删 {} 失败", src.display()))?;
     Ok(())
 }
@@ -897,6 +965,74 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(failed, 1, "读不出的记录挪进 failed");
+    }
+
+    /// 读不出的记录挪进 failed/ 时只留文件名与原因，不抄内容——不知道里面
+    /// 是什么的东西原样搬家等于换个目录继续放着。
+    #[test]
+    fn unreadable_record_is_quarantined_without_its_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        std::fs::create_dir_all(spool.pending_dir()).unwrap();
+        std::fs::write(
+            spool.pending_dir().join("broken.json"),
+            b"{not json, SECRET sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        )
+        .unwrap();
+        assert!(spool.pending().unwrap().is_empty());
+        let moved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(spool.failed_dir().join("broken.json")).unwrap())
+                .unwrap();
+        assert_eq!(moved["failed_file"], "broken.json");
+        assert_eq!(moved["failed_reason"], "unreadable_record");
+        assert!(moved.get("transcript_path").is_none(), "{moved}");
+        let failed = std::fs::read_to_string(spool.failed_dir().join("broken.json")).unwrap();
+        assert!(!failed.contains("SECRET"), "{failed}");
+    }
+
+    /// pending/ 里混进一个不是文件的东西（比如同名目录）：跳过，不让它
+    /// 每次都把列举弄失败、堵住整条队列。
+    #[test]
+    fn pending_ignores_entries_that_are_not_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = tmp.path().join("a.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+        std::fs::create_dir_all(spool.pending_dir().join("dir.json")).unwrap();
+        let all = spool.pending().unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(
+            spool.pending_dir().join("dir.json").is_dir(),
+            "别人的东西不动"
+        );
+        assert_eq!(
+            spool.counts().unwrap(),
+            (1, 0, Some("2026-12-13T01:00:00Z".into()))
+        );
+    }
+
+    /// 队列目录与文件仅本人可读：记录里有会话文件路径，failed/ 里还有旧
+    /// 载荷的元信息。
+    #[cfg(unix)]
+    #[test]
+    fn spool_dirs_and_files_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = tmp.path().join("a.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+        let f = spool
+            .fail(&p, "source_missing", "2026-12-13T01:05:00Z")
+            .unwrap();
+        drop(spool.lock().unwrap().unwrap());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for dir in [spool.root.clone(), spool.pending_dir(), spool.failed_dir()] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+        assert_eq!(mode(&f), 0o600, "failed/ 里的记录");
+        assert_eq!(mode(&spool.root.join(".lock")), 0o600, "锁文件");
     }
 
     #[test]
@@ -1648,6 +1784,119 @@ mod tests {
             "旧内容那次失败不动新记录；新记录紧接着送达"
         );
         assert_eq!(spool.counts().unwrap().1, 0, "failed/ 里不该有它");
+    }
+
+    /// 旧版待发目录里有一个空文件（旧脚本没装 jq 时写出来的就是空的）：
+    /// 它挪进 failed/，其后的文件照常转送——不是整个转送报错退出、后面的
+    /// 永远卡住。
+    #[tokio::test]
+    async fn legacy_file_that_is_not_json_is_quarantined_and_does_not_block_the_rest() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        std::fs::write(
+            spool.legacy_outbox().join("session-end-1700000000-1.json"),
+            "",
+        )
+        .unwrap();
+        std::fs::write(
+            spool.legacy_outbox().join("session-end-1700000000-2.json"),
+            serde_json::json!({"kind":"transcript","payload":{"machine":"m","project":"p",
+                "session_id":"legacy2","agent":"claude-code",
+                "content":"{\"type\":\"user\",\"timestamp\":\"2026-12-12T01:00:00.000Z\",\"message\":{\"content\":\"old hook row\"}}\n"}})
+            .to_string(),
+        )
+        .unwrap();
+        let rep = drain(&spool, &base, None, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.legacy, rep.failed), (1, 1));
+        assert_eq!(
+            std::fs::read_dir(spool.legacy_outbox()).unwrap().count(),
+            0,
+            "空文件挪走、好文件送达"
+        );
+        let moved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(spool.failed_dir().join("session-end-1700000000-1.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            moved["failed_reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("json:"),
+            "{moved}"
+        );
+        assert_eq!(moved["failed_file"], "session-end-1700000000-1.json");
+    }
+
+    /// 旧版待发文件是合法 JSON 但不是对象（`[]`）：同样挪进 failed/，不 panic。
+    #[tokio::test]
+    async fn legacy_file_whose_json_is_not_an_object_is_quarantined() {
+        let (srv, base) = mock().await;
+        let _ = srv;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        std::fs::write(
+            spool.legacy_outbox().join("session-end-1700000000-3.json"),
+            "[]",
+        )
+        .unwrap();
+        let rep = drain(&spool, &base, None, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.legacy, rep.failed), (0, 1));
+        let moved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(spool.failed_dir().join("session-end-1700000000-3.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(moved["failed_reason"], "no_payload", "{moved}");
+    }
+
+    /// 旧脚本取不到会话 id 时写的是 "unknown"：各文件共用一个键会互相覆盖，
+    /// 转送时改用文件名当键。
+    #[tokio::test]
+    async fn legacy_payload_without_a_session_id_gets_a_key_from_its_file_name() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let content = r#"{"type":"user","timestamp":"2026-12-12T01:00:00.000Z","message":{"content":"old hook row"}}
+"#;
+        let payload = serde_json::json!({"kind":"transcript","payload":{"machine":"m","project":"p",
+            "session_id":"unknown","agent":"claude-code","content":content}});
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        std::fs::write(
+            spool.legacy_outbox().join("session-end-1700000000-7.json"),
+            payload.to_string(),
+        )
+        .unwrap();
+        drain(&spool, &base, None, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        let reqs = srv.received_requests().await.unwrap();
+        let body = serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap();
+        assert_eq!(body["payload"]["session_id"], "legacy-1700000000-7-w001");
     }
 
     #[tokio::test]
