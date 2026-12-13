@@ -6,6 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -227,6 +228,66 @@ pub(crate) fn record_from_hook_input(
     })
 }
 
+/// 一次投递的失败：瞬时（连接失败、超时、5xx、429——留在队首退避重试）
+/// 或永久（4xx 与解析错误——挪进 failed/）。字符串是给人看的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Transient(String),
+    Permanent(String),
+}
+
+pub(crate) fn classify_status(status: reqwest::StatusCode) -> Failure {
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        Failure::Transient(status.to_string())
+    } else {
+        Failure::Permanent(format!("http {}", status.as_u16()))
+    }
+}
+
+/// 瞬时失败的退避：2 秒起逐轮翻倍、封顶 60 秒，八轮后放弃（下次触发再来）。
+#[derive(Debug, Default)]
+pub(crate) struct Backoff {
+    round: u32,
+}
+
+impl Backoff {
+    /// 下一轮要等多久；放弃返回 None。
+    pub(crate) fn next_wait(&mut self) -> Option<Duration> {
+        if self.round >= 8 {
+            return None;
+        }
+        self.round += 1;
+        Some(Duration::from_secs(2u64.pow(self.round)).min(Duration::from_secs(60)))
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.round = 0;
+    }
+}
+
+/// 文件还在变时最多试这么多次（两次尝试之间的等待见投递循环的 `read_settled`）。
+pub(crate) const SETTLE_ATTEMPTS: usize = 5;
+
+/// 会话记录是异步写的，hook 触发时最后几行可能还没落盘：读前读后各取一次
+/// `(大小, mtime)`，不一致就调一次 `between`（第几次尝试）再重读；试满仍
+/// 不稳定就按最后一次读到的内容返回。`between` 生产里等一拍，测试里改文件。
+pub(crate) fn read_stable(path: &Path, between: &mut dyn FnMut(usize)) -> io::Result<String> {
+    for attempt in 1..=SETTLE_ATTEMPTS {
+        let before = stamp(path)?;
+        let text = fs::read_to_string(path)?;
+        between(attempt);
+        if attempt == SETTLE_ATTEMPTS || stamp(path)? == before {
+            return Ok(text);
+        }
+    }
+    unreachable!()
+}
+
+fn stamp(path: &Path) -> io::Result<(u64, Option<std::time::SystemTime>)> {
+    let md = fs::metadata(path)?;
+    Ok((md.len(), md.modified().ok()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +467,82 @@ mod tests {
                 "{stdin}"
             );
         }
+    }
+
+    #[test]
+    fn failures_split_into_transient_and_permanent() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            classify_status(StatusCode::TOO_MANY_REQUESTS),
+            Failure::Transient("429 Too Many Requests".into())
+        );
+        assert_eq!(
+            classify_status(StatusCode::BAD_GATEWAY),
+            Failure::Transient("502 Bad Gateway".into())
+        );
+        for s in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert_eq!(
+                classify_status(s),
+                Failure::Permanent(format!("http {}", s.as_u16())),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_from_two_seconds_caps_at_sixty_then_gives_up() {
+        let mut b = Backoff::default();
+        let waits: Vec<_> = std::iter::from_fn(|| b.next_wait()).collect();
+        let want: Vec<Duration> = [2, 4, 8, 16, 32, 60, 60, 60]
+            .iter()
+            .map(|s| Duration::from_secs(*s))
+            .collect();
+        assert_eq!(waits, want);
+        b.reset();
+        assert_eq!(b.next_wait(), Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn unstable_read_waits_and_rereads_until_the_file_settles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        std::fs::write(&p, "a\n").unwrap();
+        // 会话记录是异步写的，hook 触发时最后几行可能还没落盘：第一次读完
+        // 文件变了 → 等一拍重读 → 第二次读到的内容稳定 → 返回它，不再等
+        let mut attempts = Vec::new();
+        let text = read_stable(&p, &mut |attempt| {
+            attempts.push(attempt);
+            if attempt == 1 {
+                std::fs::write(&p, "a\nb\n").unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(text, "a\nb\n");
+        assert_eq!(attempts, vec![1, 2], "稳定下来就不再等");
+    }
+
+    #[test]
+    fn file_that_never_settles_is_read_best_effort_and_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        std::fs::write(&p, "line 0\n").unwrap();
+        // 每次读完都在变：试满 SETTLE_ATTEMPTS 次后按最后一次读到的内容返回
+        let mut attempts = Vec::new();
+        let text = read_stable(&p, &mut |attempt| {
+            attempts.push(attempt);
+            std::fs::write(&p, format!("line {attempt}\n")).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            text, "line 4\n",
+            "最后一次读到的是第 5 次尝试之前写入的内容"
+        );
+        assert_eq!(attempts, (1..=5).collect::<Vec<_>>(), "封顶 5 次，不多等");
     }
 }
