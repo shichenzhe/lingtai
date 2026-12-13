@@ -346,3 +346,46 @@ session-start hook 的取舍：索引为空时仍出标题与工具指引两行�
 - `/api/capture` 的 64 MiB 上限：等老脚本换代后收回。
 - claude-code 适配器的 `project` 取值（设计稿 P10 / R3）。
 - 上面五条观察项。
+
+## 十一、第四批速修：docs 孤儿清理的索引联动与段检索的读侧兜底（2026-12-13）
+
+**起因**：§十观察项 1。用户令「继续」之后开工。**分支** `fix-audit-batch4`（叠在第三批的 `397b84b3` 之上，同一个工作树），代码头 `cce4bcf4`。**未合入 main、未推送**。
+
+### 根因
+
+- docs 摄取的孤儿清理（`ingest_sched.rs`）在源文件被删后把段行 tombstone（正文清空），然后抹水位键，**没有摘索引**。保留期清理（`retention_sched.rs`）做的是同一件事，但带了联动：先拿到被清理的行 id，再逐行 `deindex_transcript`（删段向量行 + 删段索引文档）。普查下来，其余几条路径——采集轮换旧行、GDPR 清除——也都带了联动，漏的只有这一条。
+- 读侧没有兜底：`transcript_knn` 自向量表出发 JOIN 段行，不带 `purged_at IS NULL`；通道回读段行用的 `get_transcripts_by_ids` 也不过滤。
+- 后果（复现用例 `docs_orphan_cleanup_deindexes_tombstoned_segments`，修复前红）：已删文档的段继续占段检索两路的名额，并且作为命中返回——片段为空，因为正文已清空。段索引文档在重启后随重建消失，**段向量行不会**：存量库里过去清理过的文档，向量行至今还占着名额。
+
+### 修法
+
+| 层 | 改动 | 用例 |
+|---|---|---|
+| 写侧 | store 契约 `tombstone_transcript_sessions` 改为返回被 tombstone 的行 id（与保留期清理的 `purge_expired_transcripts_ids` 同形）。索引联动收进记忆域：门面 `Lingtai::tombstone_transcript_sessions`（标记 + 批量摘索引），孤儿清理改走门面；摘索引失败只告警不回滚，同保留期清理的口径 | `docs_orphan_cleanup_deindexes_tombstoned_segments`；双后端 `tombstone_transcript_sessions_equivalent_across_backends` 改为断言返回的 id |
+| 读侧 | `transcript_knn` 两后端都加 `purged_at IS NULL`（占位行不受影响）；段检索通道回读到已清理的行直接丢弃 | 双后端 `transcript_knn_skips_purged_segments_across_backends`；`transcript_search_never_returns_purged_segments` |
+
+读侧兜底管的是存量：升级前清理过的文档，向量行留在库里，新版本不再让它们出命中、不再占名额。向量行本身不回收（没有自愈面），无害。
+
+变异核验（`/tmp/docaudit4/rev-mut5.log`）七个全被杀：清理绕过门面、门面不摘索引 → 复现用例红；两后端各去掉未清理门 → 幂等断言红；两后端各去掉近邻过滤 → 各自那一臂红；通道不丢弃已清理段 → 门面用例红。
+
+### 读数
+
+- **全量门**（代码头 `cce4bcf4`，日志 `/tmp/docaudit4/test-all-batch4-final.log`）：`== test-all ALL PASS ==`——100 个测试目标、2248 过 / 0 失败（比第三批多 3 条用例），workspace 773 秒 / examples 27 秒 / clippy 1 秒 / fmt 1 秒，合计 802 秒。唯一的 `panicked` 行来自 `env_restore_guard_survives_panic`，是用例故意触发的。本批没有改 `static/`，不涉及浏览器级验证。
+- **文档检查**：中英对齐 96 个差异节、锚点失配 1 处、链接失配 8 处，都与基线一致。
+- 全量门跑完之后只动了文档（本节、实施记录、在飞账本索引）。
+
+### 顺带核实的一条：登录失败既不限流也不留痕（§十观察项 4 的后半句）
+
+原先只写了「账号维度的失败节流是否罩到表单登录没有核实」。核实下来没有，而且比原先写的更空：
+
+- `/login` 表单 POST 不在匿名限流的覆盖前缀内（那一层只罩 `/api`、`/mcp`、`/oauth`、`/.well-known`）；匿名限流本身缺省也是关的。
+- 登录失败不落审计事件——`login_core` 里写明「失败登录不记审计」，是有意为之。`auth_fail_audit_mw` 记的 `user.login_failed` 只针对带 token 的 401；`AuthFailThrottle` 是防事件洪水的，不是防爆破的。
+- 仓库里没有锁定，也没有尝试次数限制。
+
+也就是说，配了 `[auth.ldap]` 且暴露在本机之外的部署，口令爆破这一面既不限流也不留痕。业界通行做法是按「IP + 账号」双维度记失败次数、超限短暂拒绝，失败落审计（不含口令）——这一段是通识，没有逐一核对各家产品文档。要补的话是一个独立的小批次，**等裁定**。
+
+### 遗留
+
+- 第三批的各裁定项不变（§十）。
+- 存量孤儿向量行不回收（无害）。
+- 登录失败的限流与审计（上）。
