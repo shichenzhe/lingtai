@@ -149,13 +149,10 @@ impl Default for MonitorCfg {
     }
 }
 
-/// events 分级保留配置（`[events_retention]`，spec
-/// 2026-12-08-events-retention；Kafka log compaction / S3 lifecycle
-/// 同构）：**白名单制**——仅清 `retire_days` 显式列入的 kind（未列入
-/// 含未来新增事件常量默认永久，审计底账安全边）；`retire_days` 值 0 =
-/// 该 kind 不清。**缺省开**：零配置单机 SQLite 文件无界增长是缺省痛点，
-/// 缺省白名单 `{"memory.exposed": 30}`（exposed 明细在分母聚合后价值
-/// 衰减）；`enabled = false` = 显式关闭（不进循环）。
+/// events 分级保留配置（`[events_retention]`）：**白名单制**——仅清
+/// `retire_days` 显式列入的 kind（未列入的默认永久，审计底账安全边）；
+/// 值 0 = 该 kind 不清。缺省白名单 `{"memory.exposed": 30}`：检索曝光
+/// 已退役、无新写入，缺省项只为把存量排空（`enabled = false` 不进循环）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventsRetentionCfg {
@@ -800,11 +797,6 @@ pub struct TypeWeightsCfg {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchCfg {
-    /// 检索曝光记档开关（spec 2026-12-08-exposure-signals）：true =
-    /// 用户面检索（REST /api/search 与 MCP memory_search）每次落一条
-    /// `memory.exposed` 事件（带 rank 的曝光分母——去偏/FSRS 燃料）；
-    /// **缺省 true**，false = no-op（events 增速的运维逃生舱）。
-    pub exposure_log: bool,
     /// 检索低置信元信号总开关（spec 2026-12-08-confidence-hint）：
     /// true = thin（返回 < 3）时响应附 `retrieval` additive 键；false =
     /// 恒缺席。缺省 true。
@@ -912,7 +904,6 @@ pub struct SearchCfg {
 impl Default for SearchCfg {
     fn default() -> Self {
         Self {
-            exposure_log: true,
             confidence_hint: true,
             rerank_score_min: 0.0,
             recency_weight: 0.1,

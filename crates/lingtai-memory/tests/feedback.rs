@@ -82,54 +82,6 @@ async fn feedback_validates_and_records_event() {
     );
 }
 
-/// 曝光落库（spec 2026-12-08-exposure-signals）：rank 序位 / 截 20 +
-/// overflow / 开关关 no-op / actor 透传。
-#[tokio::test]
-async fn exposure_records_rank_truncates_and_respects_switch() {
-    let dir = tempfile::tempdir().unwrap();
-    let lt = lt(&dir);
-
-    // 3 命中 → 一条事件，rank 1..=3、total、无 overflow 键
-    lt.record_exposure("怎么部署", &["a".into(), "b".into(), "c".into()], "search")
-        .await;
-    let ev = lt
-        .store
-        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_EXPOSED, 10)
-        .await
-        .unwrap();
-    assert_eq!(ev.len(), 1);
-    assert_eq!(ev[0].kind, "memory.exposed");
-    assert_eq!(ev[0].actor, "search");
-    assert_eq!(ev[0].payload["query"], "怎么部署");
-    assert_eq!(ev[0].payload["total"], 3);
-    assert_eq!(ev[0].payload["hits"][1]["rank"], 2);
-    assert_eq!(ev[0].payload["hits"][1]["memory_id"], "b");
-    assert!(ev[0].payload.get("overflow").is_none());
-
-    // 25 命中 → 截 20 + overflow=5（at DESC：最新事件在前）
-    let ids: Vec<String> = (0..25).map(|i| format!("m{i}")).collect();
-    lt.record_exposure("q2", &ids, "mcp").await;
-    let ev = lt
-        .store
-        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_EXPOSED, 10)
-        .await
-        .unwrap();
-    assert_eq!(ev.len(), 2);
-    assert_eq!(ev[0].payload["hits"].as_array().unwrap().len(), 20);
-    assert_eq!(ev[0].payload["overflow"], 5);
-    assert_eq!(ev[0].payload["total"], 25);
-
-    // 开关关 → no-op（曝光面静默零事件）
-    lt.set_exposure_log(false);
-    lt.record_exposure("q3", &ids, "mcp").await;
-    let ev = lt
-        .store
-        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_EXPOSED, 10)
-        .await
-        .unwrap();
-    assert_eq!(ev.len(), 2);
-}
-
 /// feedback 溯源键（spec 2026-12-08-exposure-signals）：rank/source 入
 /// payload（缺省 null/manual——键常驻沿 query 先例）；rank=0 与 source
 /// 白名单外 → CoreError::Invalid。

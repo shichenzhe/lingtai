@@ -17,8 +17,7 @@ use lingtai_types::reasons;
 use crate::events::{
     EVENT_CONFLICT_RESOLVED, EVENT_MEMORIES_ADDED, EVENT_MEMORIES_APPROVED,
     EVENT_MEMORIES_INVALIDATED, EVENT_MEMORY_DEPRECATE_APPLIED, EVENT_MEMORY_DEPRECATE_PROPOSED,
-    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED, EVENT_MEMORY_EXPOSED,
-    EVENT_MEMORY_FEEDBACK,
+    EVENT_MEMORY_EDIT_APPLIED, EVENT_MEMORY_EDIT_PROPOSED, EVENT_MEMORY_FEEDBACK,
 };
 use crate::hooks::WriteHooks;
 
@@ -392,45 +391,6 @@ impl<'a> MemoryService<'a> {
             .events()
             .append_event(&NewEvent {
                 kind: EVENT_MEMORY_FEEDBACK.to_string(),
-                actor: actor.to_string(),
-                payload,
-            })
-            .await?;
-        Ok(())
-    }
-
-    /// 检索曝光落库（spec 2026-12-08-exposure-signals）：用户面检索每次
-    /// 一条 `memory.exposed`（带 rank 的曝光分母——去偏/FSRS 燃料）。
-    /// hit_ids 顺序即序位（1 起）；截 20 + overflow 计数（沿
-    /// INVALIDATE_EVENT_IDS_MAX 形态）。曝光面不做权限复查——采集点在
-    /// 可见性过滤后的终点（所见即曝光）。
-    pub async fn record_exposure(
-        &self,
-        query: &str,
-        hit_ids: &[String],
-        actor: &str,
-    ) -> Result<()> {
-        const EXPOSED_HITS_MAX: usize = 20;
-        let total = hit_ids.len();
-        let hits: Vec<serde_json::Value> = hit_ids
-            .iter()
-            .take(EXPOSED_HITS_MAX)
-            .enumerate()
-            .map(|(i, id)| serde_json::json!({"memory_id": id, "rank": i + 1}))
-            .collect();
-        let overflow = total.saturating_sub(EXPOSED_HITS_MAX);
-        let mut payload = serde_json::json!({
-            "query": query,
-            "hits": hits,
-            "total": total,
-        });
-        if overflow > 0 {
-            payload["overflow"] = serde_json::json!(overflow);
-        }
-        self.store
-            .events()
-            .append_event(&NewEvent {
-                kind: EVENT_MEMORY_EXPOSED.to_string(),
                 actor: actor.to_string(),
                 payload,
             })

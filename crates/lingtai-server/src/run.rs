@@ -513,10 +513,6 @@ fn wire(
     // 两面（REST /api/capture 与 MCP session_capture 直连）同经
     // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
     lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
-    // 检索曝光记档开关注入（spec 2026-12-08-exposure-signals）：两
-    // 采集点（REST /api/search 与 MCP memory_search）经门面单点消费；
-    // 缺省 true（零注入即缺省开）
-    lt.set_exposure_log(cfg.search.exposure_log);
     if !cfg.dream.invalidate_on_rewrite {
         tracing::info!(
             "M14 rewrite soft-invalidation disabled ([dream] invalidate_on_rewrite = false): \

@@ -743,7 +743,6 @@ fn config_search_defaults_mild_and_overridable() {
     assert_eq!(
         ServeConfig::default().search,
         SearchCfg {
-            exposure_log: true,
             confidence_hint: true,
             rerank_score_min: 0.0,
             recency_weight: 0.1,
@@ -1283,7 +1282,6 @@ fn reference_config_effective_keys() -> Vec<String> {
         "gen.l0_sessions",
         "gen.l0_lines",
         // [search]
-        "search.exposure_log",
         "search.confidence_hint",
         "search.rerank_score_min",
         "search.recency_weight",
@@ -2683,16 +2681,20 @@ fn unknown_keys_are_rejected_in_every_section() {
     }
 }
 
-/// 已退役的反馈隔离级与软失效全自动两键：配置里残留即解析失败并指名
-/// 键（不设兼容期）。
+/// 已退役的曝光日志与反馈隔离级、软失效全自动三键：配置里残留即解析
+/// 失败并指名键（不设兼容期）。
 #[test]
 fn retired_feedback_keys_are_rejected() {
     for (src, key) in [
+        ("[search]\nexposure_log = false\n", "exposure_log"),
         ("[dream.feedback]\nrejected_floor = 3\n", "feedback"),
         ("[governance]\nauto_invalidate = true\n", "auto_invalidate"),
     ] {
         let err = toml::from_str::<ServeConfig>(src).expect_err("退役键应被拒");
-        assert!(err.to_string().contains(key), "{src:?} 报错应含键名 {key}");
+        assert!(
+            err.to_string().contains(&format!("unknown field `{key}`")),
+            "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
+        );
     }
 }
 

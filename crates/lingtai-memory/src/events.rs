@@ -31,9 +31,8 @@ pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
 /// 检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
 pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
-/// 检索曝光事件 kind（spec 2026-12-08-exposure-signals：用户面检索
-/// 每次一条，带 rank 的曝光分母——去偏/FSRS 的燃料）：payload 带
-/// query 与 hits [{memory_id, rank}]（截 20 + overflow）。
+/// 检索曝光事件 kind——已退役，仅供读取存量（目录项与留存白名单在用）；
+/// payload 带 query 与 hits [{memory_id, rank}]（截 20 + overflow）。
 pub const EVENT_MEMORY_EXPOSED: &str = "memory.exposed";
 /// 矛盾记录落表（conflicts 行追加）时照落的事件 kind：payload 带
 /// conflict_id/left/right/kind（right 单侧形态显式 null）。

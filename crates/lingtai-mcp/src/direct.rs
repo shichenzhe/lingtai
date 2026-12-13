@@ -477,13 +477,6 @@ impl MemoryBackend for DirectBackend {
             .hybrid_search_outcome(query, &filter, None, 20)
             .await?;
         let hits = outcome.hits;
-        // 曝光记档（spec 2026-12-08-exposure-signals）：所见即曝光
-        // （rank = 序位；失败 warn 与 `[search] exposure_log=false` 的
-        // no-op 均在 record_exposure 内收口；actor = 会话身份或面标记）。
-        let exposed: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-        self.lt
-            .record_exposure(query, &exposed, owner.unwrap_or("mcp"))
-            .await;
         // 命中后逐 id 经 get 回填 Dto（顺带刷新 last_accessed_at）
         let mut out = Vec::with_capacity(hits.len());
         for hit in hits {

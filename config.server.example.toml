@@ -194,10 +194,6 @@ l0_sessions = 8             # 输入窗口：最近会话数 N（钳 ≥1）
 l0_lines = 15               # 产出行数上限
 
 [search]
-exposure_log = true           # 检索曝光记档（spec 2026-12-08-exposure-signals）：
-                             # 用户面检索每次落一条 memory.exposed 事件（带
-                             # rank 的曝光分母——去偏/FSRS 燃料）；false =
-                             # no-op（events 增速的运维逃生舱）
 confidence_hint = true       # 检索低置信元信号（spec 2026-12-08-confidence-hint）：
                              # thin（返回 < 3）时响应附 retrieval 键；false = 恒缺席
 rerank_score_min = 0.0        # rerank 分数门阈值：精排 top 分 < 此值 → hint 加
