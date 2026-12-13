@@ -72,28 +72,40 @@ fn dir_name(p: &Path) -> String {
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
+    restrict(dir, 0o700);
     Ok(())
 }
 
-/// 目录里指定前缀的 `.json` 文件数（目录不存在算 0；不读内容；同名目录不算）。
-fn json_file_count(dir: &Path, prefix: &str) -> usize {
-    fs::read_dir(dir)
-        .map(|it| {
-            it.flatten()
-                .filter(|e| {
-                    let n = e.file_name();
-                    let n = n.to_string_lossy();
-                    e.file_type().is_ok_and(|t| t.is_file())
-                        && n.starts_with(prefix)
-                        && n.ends_with(".json")
-                })
-                .count()
+/// 权限收紧尽力而为：不支持权限位的文件系统（FAT、部分网络挂载）上
+/// chmod 会失败——记录只是路径指针，少收紧一次也比登记失败、会话静默
+/// 丢掉强；告警后照常。
+#[cfg(unix)]
+fn restrict(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        tracing::warn!(path = %path.display(), error = %e, "session flush：收紧权限失败，照常继续");
+    }
+}
+
+/// 目录里以 `prefix` 开头、`.json` 结尾的普通文件数（不读内容；同名目录
+/// 不算）。目录不存在算 0；别的
+/// 读不出来（权限坏了之类）报错——调用方决定怎么办，不能当成空。
+fn json_file_count(dir: &Path, prefix: &str) -> Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("读目录 {} 失败", dir.display())),
+    };
+    Ok(entries
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            e.file_type().is_ok_and(|t| t.is_file())
+                && n.starts_with(prefix)
+                && n.ends_with(".json")
         })
-        .unwrap_or(0)
+        .count())
 }
 
 /// 写文件：先写同目录的临时名再 rename（要么完整要么不存在）；unix 下
@@ -168,12 +180,19 @@ impl Spool {
     /// 待发记录：没试过的在前、放弃过的在后，各组内按（登记时刻, 文件名）
     /// 从旧到新；读不出或不合法的挪进 failed/，不堵队首。
     pub(crate) fn pending(&self) -> Result<Vec<(PathBuf, PendingRecord)>> {
+        Ok(self.list_pending()?.0)
+    }
+
+    /// [`Self::pending`]，另带回列举时挪进 failed/ 的条数（投递摘要要把它
+    /// 算进失败数）。
+    pub(crate) fn list_pending(&self) -> Result<(Vec<(PathBuf, PendingRecord)>, usize)> {
         let dir = self.pending_dir();
         let mut out: Vec<(bool, String, String, PathBuf, PendingRecord)> = Vec::new();
+        let mut quarantined = 0usize;
         let entries = match fs::read_dir(&dir) {
             Ok(it) => it,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(out.into_iter().map(|(_, _, _, p, r)| (p, r)).collect());
+                return Ok((out.into_iter().map(|(_, _, _, p, r)| (p, r)).collect(), 0));
             }
             Err(e) => return Err(e).with_context(|| format!("读目录 {} 失败", dir.display())),
         };
@@ -195,14 +214,17 @@ impl Spool {
                 None => {
                     tracing::warn!(path = %path.display(), "session flush：待发记录读不出，挪进 failed");
                     self.quarantine_unreadable(&path, "unreadable_record", &now_rfc3339())?;
+                    quarantined += 1;
                 }
             }
         }
         out.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-        Ok(out
-            .into_iter()
-            .map(|(_, _, _, path, rec)| (path, rec))
-            .collect())
+        Ok((
+            out.into_iter()
+                .map(|(_, _, _, path, rec)| (path, rec))
+                .collect(),
+            quarantined,
+        ))
     }
 
     /// 列举时读不出成记录的文件：failed/ 里还没有同名文件才写一份占位
@@ -335,18 +357,23 @@ impl Spool {
             .map(|r| r.enqueued_at)
             .min();
         Ok((
-            json_file_count(&self.pending_dir(), "") + json_file_count(&self.claim_dir(), ""),
-            json_file_count(&self.failed_dir(), ""),
+            json_file_count(&self.pending_dir(), "")? + json_file_count(&self.claim_dir(), "")?,
+            json_file_count(&self.failed_dir(), "")?,
             oldest,
         ))
     }
 
     /// 队列里没有待发记录、没有在途的认领、旧版待发目录也没有待转送的
-    /// 文件。只数文件名、不读内容——它跑在 hook 路径上。
-    pub(crate) fn is_idle(&self) -> bool {
-        json_file_count(&self.pending_dir(), "") == 0
-            && json_file_count(&self.claim_dir(), "") == 0
-            && json_file_count(&self.legacy_outbox(), "session-end-") == 0
+    /// 文件。只数文件名、不读内容——它跑在 hook 路径上；读不出来报错。
+    pub(crate) fn is_idle(&self) -> Result<bool> {
+        Ok(json_file_count(&self.pending_dir(), "")? == 0
+            && json_file_count(&self.claim_dir(), "")? == 0
+            && json_file_count(&self.legacy_outbox(), "session-end-")? == 0)
+    }
+
+    /// 待发目录里的记录数（只数文件名；读不出来算 0——给摘要收尾用）。
+    fn pending_len(&self) -> usize {
+        json_file_count(&self.pending_dir(), "").unwrap_or(0)
     }
 
     /// 投递进程的排他锁：拿不到（另一实例在跑）返回 None；进程退出或崩溃
@@ -682,6 +709,11 @@ async fn deliver_legacy(
     };
     let ad = ClaudeCodeAdapter;
     let (segs, _) = segments_of(&ad, vec![ad.parse_text(&content, &session_id, &project)]);
+    // 没有可送的段（载荷里没有能解析的行——比如从 failed/ 挪回 outbox/ 的，
+    // 原文已经换成占位）：什么都没送出去，不能算转送成功把文件删掉
+    if segs.is_empty() {
+        return Err(Failure::Permanent("no_segments".into()));
+    }
     post_segments(http, base, &segs).await.map(|_| ())
 }
 
@@ -846,7 +878,7 @@ pub(crate) async fn drain(
         ..DrainReport::default()
     };
     if relay == Relay::AuthStop {
-        rep.pending = spool.pending()?.len();
+        rep.pending = spool.pending_len();
         return Ok(Some(rep));
     }
     let mut backoff = Backoff::default();
@@ -856,7 +888,8 @@ pub(crate) async fn drain(
     'run: for _ in 0..MAX_ROUNDS {
         // 每轮按开轮时的快照逐条（放弃过的记录这一回不再排队）；跑完一轮
         // 队列里还有（投递期间新登记的）且没被截断，就再来一轮
-        let queue = spool.pending()?;
+        let (queue, quarantined) = spool.list_pending()?;
+        rep.failed += quarantined;
         let mut round_cut = false;
         for (path, rec) in queue {
             let Some(claimed) = spool.claim(&path)? else {
@@ -881,7 +914,9 @@ pub(crate) async fn drain(
         if round_cut {
             break 'run;
         }
-        if spool.pending()?.is_empty() {
+        let (left, quarantined) = spool.list_pending()?;
+        rep.failed += quarantined;
+        if left.is_empty() {
             break 'run;
         }
     }
@@ -895,7 +930,7 @@ pub(crate) async fn drain(
             ctx.spool.unclaim(&claimed, &rec)?;
         }
     }
-    rep.pending = spool.pending()?.len();
+    rep.pending = spool.pending_len();
     Ok(Some(rep))
 }
 
@@ -933,10 +968,16 @@ pub fn execute(a: FlushArgs) -> Result<()> {
             Some(rec) => {
                 spool.enqueue(&rec)?;
                 // 只有真超限了才读记录排序（hook 路径上不多读 1000 个文件）
-                if json_file_count(&spool.pending_dir(), "") > MAX_PENDING
-                    && let Err(e) = spool.trim_oldest(MAX_PENDING)
-                {
-                    tracing::warn!(error = %e, "session flush：待发队列封顶检查失败");
+                match json_file_count(&spool.pending_dir(), "") {
+                    Ok(n) if n > MAX_PENDING => {
+                        if let Err(e) = spool.trim_oldest(MAX_PENDING) {
+                            tracing::warn!(error = %e, "session flush：待发队列封顶检查失败");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "session flush：数待发记录失败，封顶检查跳过")
+                    }
                 }
                 true
             }
@@ -944,7 +985,7 @@ pub fn execute(a: FlushArgs) -> Result<()> {
         };
         // 唤起失败不影响登记：记录已在盘上，下次会话开始或结束再来。没登记
         // 到记录、队列也空（会话结束的大多数时候）就不起进程。
-        if (registered || !spool.is_idle())
+        if (registered || !looks_idle(&spool))
             && let Err(e) = exe().and_then(|exe| spawn_drainer(&exe, None))
         {
             tracing::warn!(error = %e, "session flush：唤起后台投递失败");
@@ -952,7 +993,7 @@ pub fn execute(a: FlushArgs) -> Result<()> {
         return Ok(());
     }
     if a.spawn {
-        if spool.is_idle() {
+        if looks_idle(&spool) {
             return Ok(());
         }
         return spawn_drainer(&exe()?, a.config.as_deref());
@@ -1054,19 +1095,34 @@ pub(crate) fn spawn_drainer(exe: &Path, config: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// 会话待发队列有积压或失败记录时给 doctor 的一行提示（没有则 None）——
-/// 后台投递进程的输出不进任何日志，失败记录只在这里露面。
+/// 读不出队列算不空闲：多起一回投递进程无害，它自己会把原因报出来；当成
+/// 空队列才是真丢——没有人再来投递。
+fn looks_idle(spool: &Spool) -> bool {
+    match spool.is_idle() {
+        Ok(idle) => idle,
+        Err(e) => {
+            tracing::warn!(error = %e, "session flush：读待发队列失败，按不空闲处理");
+            false
+        }
+    }
+}
+
+/// 会话待发队列有积压、失败记录或读不出来时给 doctor 的一行提示（没有
+/// 则 None）——后台投递进程的输出不进任何日志，失败记录只在这里露面。
 pub(crate) fn spool_note(home: &Path) -> Option<String> {
-    let (pending, failed, _) = Spool::new(spool_dir(home)).counts().ok()?;
-    (pending > 0 || failed > 0).then(|| {
-        ctf(
+    let spool = Spool::new(spool_dir(home));
+    match spool.counts() {
+        Ok((0, 0, _)) => None,
+        Ok((pending, failed, _)) => Some(ctf(
             "doctor.spool",
             &[
                 ("pending", &pending.to_string()),
                 ("failed", &failed.to_string()),
             ],
-        )
-    })
+        )),
+        // 队列在、却读不出来（多半是权限）：也得说一声，不能装作没有积压
+        Err(e) => Some(ctf("doctor.spool_unreadable", &[("error", &e.to_string())])),
+    }
 }
 
 #[cfg(test)]

@@ -169,6 +169,7 @@ async fn enqueue_returns_at_once_and_the_detached_drainer_delivers() {
         st.status.success() && line.contains("待发 0 条") && line.contains("失败 0 条"),
         "{line}"
     );
+    srv.verify().await;
 }
 
 fn record_file(pending: &Path, transcript: &Path) -> PathBuf {

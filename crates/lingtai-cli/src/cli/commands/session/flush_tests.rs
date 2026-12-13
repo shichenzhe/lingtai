@@ -28,6 +28,18 @@ fn write_legacy(spool: &Spool, name: &str, session_id: &str, text: &str) {
     std::fs::write(spool.legacy_outbox().join(name), payload.to_string()).unwrap();
 }
 
+/// 等到桩收到第一个请求（上限 30 秒——投递一直不发请求时别无限等）。
+async fn wait_until_requested(srv: &wiremock::MockServer) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while srv.received_requests().await.unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "30 秒内没等到任何请求"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// 盘上（pending/ 或 failed/）某个会话文件的那条记录；两边都没有返回 None。
 fn stored(spool: &Spool, t: &Path) -> Option<PendingRecord> {
     let name = record_name(t);
@@ -290,7 +302,7 @@ async fn a_claim_left_by_a_crashed_drainer_is_delivered_next_time() {
         spool.root.join("claim").join(&name),
     )
     .unwrap();
-    assert!(!spool.is_idle(), "有认领件就不算空闲");
+    assert!(!spool.is_idle().unwrap(), "有认领件就不算空闲");
     let rep = drain(&spool, &base, None, None, &mut |_| {})
         .await
         .unwrap()
@@ -407,18 +419,18 @@ fn drainer_command_carries_the_config_path() {
 fn idle_spool_has_nothing_to_do() {
     let tmp = tempfile::tempdir().unwrap();
     let spool = Spool::new(tmp.path().join("spool"));
-    assert!(spool.is_idle(), "还没建目录就是空的");
+    assert!(spool.is_idle().unwrap(), "还没建目录就是空的");
     let t = tmp.path().join("a.jsonl");
     std::fs::write(&t, "x").unwrap();
     let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
-    assert!(!spool.is_idle(), "有待发记录");
+    assert!(!spool.is_idle().unwrap(), "有待发记录");
     std::fs::remove_file(&p).unwrap();
-    assert!(spool.is_idle());
+    assert!(spool.is_idle().unwrap());
     std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
     std::fs::write(spool.legacy_outbox().join("notes.txt"), "x").unwrap();
-    assert!(spool.is_idle(), "旧版待发目录里只有别的文件");
+    assert!(spool.is_idle().unwrap(), "旧版待发目录里只有别的文件");
     std::fs::write(spool.legacy_outbox().join("session-end-1.json"), "{}").unwrap();
-    assert!(!spool.is_idle(), "有旧版待发文件");
+    assert!(!spool.is_idle().unwrap(), "有旧版待发文件");
 }
 
 /// doctor 的提示行：队列里有积压或失败记录才有。
@@ -687,6 +699,7 @@ async fn drain_delivers_redacted_segments_with_event_time() {
         "tok"
     );
     assert!(!spool.pending_dir().join(record_name(&t)).exists());
+    srv.verify().await;
 }
 
 #[tokio::test]
@@ -818,6 +831,7 @@ async fn auth_failure_stops_the_round_and_keeps_everything_pending() {
             .exists(),
         "旧版待发文件也不动"
     );
+    srv.verify().await;
 }
 
 /// 旧版待发目录先于待发队列转送：同一个会话的旧快照（旧版 hook 留下的整
@@ -959,9 +973,7 @@ async fn a_record_enqueued_during_the_legacy_relay_is_delivered_by_the_same_drai
     );
     let (spool2, t2) = (spool.clone(), t.clone());
     let during = async move {
-        while srv.received_requests().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_requested(srv).await;
         spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
     };
     let mut pause = |_d: Duration| {};
@@ -1126,6 +1138,7 @@ async fn transient_give_up_does_not_block_the_rest_of_the_queue() {
     );
     assert_eq!(waits.len(), 8, "退避只给毒丸；后面那条不重试");
     assert!(!spool.pending_dir().join(record_name(&well)).exists());
+    srv.verify().await;
 }
 
 /// 毒丸之后的那条也瞬时失败：说明服务端整体不可用，本轮就此收手——
@@ -1498,6 +1511,109 @@ async fn an_unreadable_claim_left_behind_is_quarantined_on_the_next_drain() {
     assert!(text.contains("unreadable_record"), "{text}");
 }
 
+/// 列举待发时挪进 failed/ 的（读不出的记录）也算进 `--drain` 摘要的失败数
+/// ——摘要说「失败 0」而 failed/ 里躺着东西，是漏报。
+#[tokio::test]
+async fn records_quarantined_while_listing_count_as_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "abc.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    std::fs::write(spool.pending_dir().join("broken.json"), b"{not json").unwrap();
+    let base = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
+    let rep = drain(&spool, &base, None, None, &mut |_| {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 1, 1));
+    assert_eq!(
+        spool.counts().unwrap(),
+        (1, 1, Some("2026-12-13T01:05:00Z".into()))
+    );
+}
+
+/// 队列目录读不出来（权限坏了之类）不能当成空队列：登记时照样起投递
+/// 进程，doctor 把读不出来的原因报出来——不是静默。
+#[cfg(unix)]
+#[test]
+fn an_unreadable_queue_is_not_mistaken_for_an_idle_one() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let spool = Spool::new(spool_dir(home));
+    std::fs::create_dir_all(spool.pending_dir()).unwrap();
+    std::fs::set_permissions(spool.pending_dir(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = Restore(spool.pending_dir());
+    // root 无视权限位：读得出来就测不了
+    if std::fs::read_dir(spool.pending_dir()).is_ok() {
+        return;
+    }
+    assert!(spool.is_idle().is_err());
+    assert!(!looks_idle(&spool), "读不出队列算不空闲");
+    assert!(spool.counts().is_err());
+    let note = spool_note(home).unwrap();
+    assert!(note.contains("读不出来"), "{note}");
+}
+
+/// 载荷里没有能解析的行（比如从 failed/ 挪回 outbox/ 的——原文已经换成
+/// 占位）：没有东西送出去，不能算「转送成功」把文件删掉；按永久失败挪进
+/// failed/。
+#[tokio::test]
+async fn a_legacy_file_with_nothing_to_send_is_not_counted_as_relayed() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let name = "session-end-1700000000-1.json";
+    let payload = serde_json::json!({"kind":"transcript","payload":{"machine":"m","project":"oldproj",
+        "session_id":"legacy1","agent":"claude-code","content":"<omitted>"}});
+    std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+    std::fs::write(spool.legacy_outbox().join(name), payload.to_string()).unwrap();
+    let rep = drain(&spool, &base, None, None, &mut |_| {
+        panic!("不发请求就不退避")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (rep.legacy, rep.failed),
+        (0, 1),
+        "没有可送的内容不算转送成功"
+    );
+    assert!(srv.received_requests().await.unwrap().is_empty());
+    assert!(!spool.legacy_outbox().join(name).exists());
+    let moved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(spool.failed_dir().join(name)).unwrap()).unwrap();
+    assert_eq!(moved["failed_reason"], "no_segments");
+}
+
+/// 权限收紧是尽力而为：chmod 失败（不支持权限位的文件系统）不让登记
+/// 失败——记录只是路径指针，少收紧一次也比会话静默丢掉强。
+#[cfg(unix)]
+#[test]
+fn restricting_permissions_is_best_effort() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 不存在的路径上 chmod 必然失败
+    restrict(&tmp.path().join("nope"), 0o700);
+    assert!(private_dir(&tmp.path().join("spool/pending")).is_ok());
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
@@ -1549,6 +1665,7 @@ async fn a_record_enqueued_during_the_round_is_delivered_by_the_same_drain() {
         "投递期间登记的那条这一轮就送"
     );
     assert!(!spool.pending_dir().join(record_name(&late)).exists());
+    srv.verify().await;
 }
 
 /// 投递期间同一个会话文件又被登记（会话结束后马上接着聊、再结束一次）：
@@ -1575,9 +1692,7 @@ async fn a_record_registered_again_during_delivery_is_not_lost() {
     spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
     let (spool2, t2) = (spool.clone(), t.clone());
     let during = async move {
-        while srv.received_requests().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_requested(srv).await;
         let mut s = std::fs::read_to_string(&t2).unwrap();
         s.push_str(
             r#"{"type":"user","cwd":"/w/lingtai","timestamp":"2026-12-13T01:00:20.000Z","message":{"content":"tail line"}}
@@ -1635,9 +1750,7 @@ async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined(
     spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
     let (spool2, t2) = (spool.clone(), t.clone());
     let during = async move {
-        while srv.received_requests().await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_requested(srv).await;
         spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
     };
     let mut pause = |_d: Duration| {};
@@ -1713,6 +1826,7 @@ async fn legacy_file_that_is_not_json_is_quarantined_and_does_not_block_the_rest
         "{moved}"
     );
     assert_eq!(moved["failed_file"], "session-end-1700000000-1.json");
+    srv.verify().await;
 }
 
 /// 旧版待发文件是合法 JSON 但不是对象（`[]`）：同样挪进 failed/，不 panic。
@@ -1772,6 +1886,7 @@ async fn legacy_payload_without_a_session_id_gets_a_key_from_its_file_name() {
     let reqs = srv.received_requests().await.unwrap();
     let body = serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap();
     assert_eq!(body["payload"]["session_id"], "legacy-1700000000-7-w001");
+    srv.verify().await;
 }
 
 /// 配了 `[llm.vision]`：投递与 `session ingest` 同一步——图片占位行
@@ -1856,6 +1971,7 @@ async fn drain_describes_images_when_vision_is_configured() {
         raw.join(format!("{PNG_SHA}.bin")).is_file(),
         "原料与 session ingest 落同一个目录"
     );
+    srv.verify().await;
 }
 
 #[tokio::test]
@@ -1901,6 +2017,7 @@ async fn legacy_outbox_payloads_are_delivered_through_the_pipeline() {
         "行里没有 cwd：回落到载荷里的 project"
     );
     assert_eq!(body["payload"]["at"], "2026-12-12T01:00:00.000Z");
+    srv.verify().await;
 }
 
 #[tokio::test]

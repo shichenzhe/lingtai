@@ -317,7 +317,6 @@ pub(crate) fn to_segments(
     out
 }
 
-/// [`to_segments`] 的自带计数形态（没有图片描述这一步；session flush 用）。
 /// 两个采集面（`session ingest`、会话结束 hook 的投递）共用的上送客户端：
 /// 共享 http 构造器 + 同一超时 + 鉴权头。
 pub(crate) fn capture_client(auth: Option<&str>) -> Result<reqwest::Client> {
@@ -328,6 +327,7 @@ pub(crate) fn capture_client(auth: Option<&str>) -> Result<reqwest::Client> {
         .context("构造 HTTP 客户端失败")
 }
 
+/// [`to_segments`] 的自带计数形态（没有图片描述这一步；session flush 用）。
 pub(crate) fn segments_of(
     ad: &dyn AgentAdapter,
     raws: Vec<lingtai_ingest::adapter::RawSegment>,

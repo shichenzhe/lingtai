@@ -275,5 +275,8 @@ doctor.hook_drift:
   zh: '提示：已装的 hook 脚本 %{path} 与当前版本不一致——重跑 lingtai install claude-code 更新。'
   en: 'note: the installed hook script %{path} differs from this version — run lingtai install claude-code again to update.'
 doctor.spool:
-  zh: '提示：会话待发队列里有 %{pending} 条待发、%{failed} 条投递失败——看 lingtai session flush；failed/ 里的文件挪回 pending/ 即可重送。'
-  en: 'note: the session outbox has %{pending} pending and %{failed} failed deliveries — see lingtai session flush; move a file from failed/ back to pending/ to resend it.'
+  zh: '提示：会话待发队列里有 %{pending} 条待发、%{failed} 条投递失败——看 lingtai session flush。failed/ 里的待发记录挪回 pending/ 即可重送；旧版待发文件（session-end-*.json）没留会话原文，重送不了，要补这份会话用 lingtai session ingest。'
+  en: 'note: the session outbox has %{pending} pending and %{failed} failed deliveries — see lingtai session flush. Move a failed record from failed/ back to pending/ to resend it; legacy outbox files (session-end-*.json) keep no session text and cannot be resent — backfill those with lingtai session ingest.'
+doctor.spool_unreadable:
+  zh: '提示：会话待发队列读不出来（%{error}）——看 ~/.lingtai/spool/ 的属主与权限。'
+  en: 'note: the session outbox cannot be read (%{error}) — check the owner and permissions of ~/.lingtai/spool/.'
