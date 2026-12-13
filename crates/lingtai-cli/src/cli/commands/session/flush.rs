@@ -155,6 +155,39 @@ impl Spool {
         Ok(dst)
     }
 
+    /// 投递结束时删记录：盘上的还是快照这一份才删。投递期间被重新登记
+    /// （同一路径、新的登记时刻）就留着——新内容不是这一轮送的，交给下一轮。
+    pub(crate) fn remove_if_unchanged(&self, path: &Path, rec: &PendingRecord) -> Result<bool> {
+        if !self.is_unchanged(path, rec) {
+            return Ok(false);
+        }
+        fs::remove_file(path).with_context(|| format!("删 {} 失败", path.display()))?;
+        Ok(true)
+    }
+
+    /// 同 [`Self::remove_if_unchanged`]，只是没变的那一份挪进 failed/。
+    pub(crate) fn fail_if_unchanged(
+        &self,
+        path: &Path,
+        rec: &PendingRecord,
+        reason: &str,
+        now: &str,
+    ) -> Result<bool> {
+        if !self.is_unchanged(path, rec) {
+            return Ok(false);
+        }
+        self.fail(path, reason, now)?;
+        Ok(true)
+    }
+
+    /// 盘上的记录与快照逐字段一致（文件已经不在了算不一致）。
+    fn is_unchanged(&self, path: &Path, rec: &PendingRecord) -> bool {
+        fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
+            .is_some_and(|now| &now == rec)
+    }
+
     /// 超过封顶条数时丢最旧的，返回丢弃条数。
     pub(crate) fn trim_oldest(&self, max: usize) -> Result<usize> {
         let all = self.pending()?;
@@ -376,13 +409,17 @@ async fn post_segments(
     Ok(segs.len())
 }
 
+/// 一次 `--drain` 里不变的东西：队列、HTTP 客户端、服务端地址。
+struct Ctx<'a> {
+    spool: &'a Spool,
+    http: &'a reqwest::Client,
+    base: &'a reqwest::Url,
+}
+
 /// 一条待发记录 → 段 → 上送。会话键取文件名去扩展名，与 `session ingest`
 /// 同键（两条路径写同一批行）；源文件不在是永久失败（没东西可送）。
-async fn deliver(
-    http: &reqwest::Client,
-    base: &reqwest::Url,
-    rec: &PendingRecord,
-) -> std::result::Result<usize, Failure> {
+async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usize, Failure> {
+    let Ctx { http, base, .. } = ctx;
     if !rec.transcript_path.is_file() {
         return Err(Failure::Permanent("source_missing".into()));
     }
@@ -406,14 +443,18 @@ async fn deliver(
 
 /// 旧版 hook 留在 `~/.lingtai/outbox/` 的整文件载荷走同一条管线：送达即删；
 /// 永久失败挪进 failed/（载荷里补上原因）；瞬时失败按同一套退避重试、八轮
-/// 后本轮收手、文件留着。返回（转送成功数, 挪进 failed 数）。
+/// 后本轮收手、文件留着；鉴权失败整轮收手。`retry` = 瞬时失败还退避不退避
+/// （待发队列这一轮已被瞬时失败截断时不再空等）。返回（转送成功数, 挪进
+/// failed 数）。
 async fn relay_legacy(
-    spool: &Spool,
-    http: &reqwest::Client,
-    base: &reqwest::Url,
-    backoff: &mut Backoff,
+    ctx: &Ctx<'_>,
+    retry: bool,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<(usize, usize)> {
+    let Ctx {
+        spool, http, base, ..
+    } = ctx;
+    let mut backoff = Backoff::default();
     let dir = spool.legacy_outbox();
     let entries = match fs::read_dir(&dir) {
         Ok(it) => it,
@@ -432,13 +473,13 @@ async fn relay_legacy(
     files.sort();
     let (mut ok, mut failed) = (0usize, 0usize);
     'files: for path in files {
+        backoff.reset();
         loop {
             match deliver_legacy(http, base, &path).await {
                 Ok(()) => {
                     fs::remove_file(&path)
                         .with_context(|| format!("删 {} 失败", path.display()))?;
                     ok += 1;
-                    backoff.reset();
                     break;
                 }
                 Err(Failure::Auth(reason)) => {
@@ -449,16 +490,18 @@ async fn relay_legacy(
                     tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件永久失败，挪进 failed");
                     quarantine_legacy(spool, &path, &reason)?;
                     failed += 1;
-                    backoff.reset();
                     break;
                 }
-                Err(Failure::Transient(reason)) => match backoff.next_wait() {
-                    Some(d) => pause(d),
-                    None => {
-                        tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件瞬时失败，退避八轮后本轮收手");
-                        break 'files;
+                Err(Failure::Transient(reason)) => {
+                    let next = if retry { backoff.next_wait() } else { None };
+                    match next {
+                        Some(d) => pause(d),
+                        None => {
+                            tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件瞬时失败，本轮收手");
+                            break 'files;
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -522,10 +565,91 @@ fn quarantine_legacy(spool: &Spool, src: &Path, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// 前台投递：取锁 → 按开轮时的快照最旧优先逐条（每条一轮至多处理一次）→
-/// 转送旧版待发目录。瞬时失败留队首、按 [`Backoff`] 等（`pause` 生产传
-/// sleep，测试传记录器）、八轮后本轮收手；永久失败挪进 failed/ 继续。返回
-/// None = 另一实例在跑。
+/// 一条记录处理完之后这一轮怎么走。
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// 这一条有了着落（送达或挪进 failed），照常继续下一条。
+    Settled,
+    /// 瞬时失败退避八轮后放弃：记录留队，其后的记录各只试一次。
+    Poisoned,
+    /// 整轮收手：鉴权失败，或其后的记录也瞬时失败（服务端整体不可用）。
+    Stop,
+}
+
+/// 一条记录这一轮的着落。
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// 送达（段数），记录已删。
+    Delivered(usize),
+    /// 挪进了 failed/。
+    Failed,
+    /// 没轮到：投递期间被重新登记，这一份没动，留给下一轮。
+    Untouched,
+}
+
+/// 处理一条记录：送达或永久失败之前在同一条上按退避重试；`single_shot` =
+/// 这一轮前面已有记录瞬时放弃，这条不再退避。返回这一轮怎么走与着落。
+async fn handle(
+    ctx: &Ctx<'_>,
+    path: &Path,
+    rec: &PendingRecord,
+    backoff: &mut Backoff,
+    single_shot: bool,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<(Step, Outcome)> {
+    loop {
+        match deliver(ctx, rec).await {
+            Ok(segments) => {
+                backoff.reset();
+                let removed = ctx.spool.remove_if_unchanged(path, rec)?;
+                let outcome = if removed {
+                    Outcome::Delivered(segments)
+                } else {
+                    Outcome::Untouched
+                };
+                return Ok((Step::Settled, outcome));
+            }
+            Err(Failure::Auth(reason)) => {
+                tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：鉴权失败，整轮收手，记录留队（令牌修好后下次触发再送）");
+                return Ok((Step::Stop, Outcome::Untouched));
+            }
+            Err(Failure::Permanent(reason)) => {
+                tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
+                let quarantined =
+                    ctx.spool
+                        .fail_if_unchanged(path, rec, &reason, &now_rfc3339())?;
+                backoff.reset();
+                let outcome = if quarantined {
+                    Outcome::Failed
+                } else {
+                    Outcome::Untouched
+                };
+                return Ok((Step::Settled, outcome));
+            }
+            Err(Failure::Transient(reason)) => {
+                if single_shot {
+                    tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：前一条已瞬时放弃，这一条也瞬时失败，服务端整体不可用，本轮收手");
+                    return Ok((Step::Stop, Outcome::Untouched));
+                }
+                match backoff.next_wait() {
+                    Some(d) => pause(d),
+                    None => {
+                        tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：瞬时失败，退避八轮后放弃，记录留队，后面的各只试一次");
+                        backoff.reset();
+                        return Ok((Step::Poisoned, Outcome::Untouched));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 一次 `--drain` 最多续这么多轮（每轮处理开轮时的快照）——防御性上限，
+/// 正常情况两三轮内队列就空了。
+const MAX_ROUNDS: usize = 64;
+
+/// 前台投递：取锁 → 一轮一轮处理待发记录 → 转送旧版待发目录。返回
+/// None = 另一实例在跑。`pause` 生产传 sleep，测试传记录器。
 pub(crate) async fn drain(
     spool: &Spool,
     base: &reqwest::Url,
@@ -536,46 +660,51 @@ pub(crate) async fn drain(
         return Ok(None);
     };
     let http = http_client(auth)?;
+    let ctx = Ctx {
+        spool,
+        http: &http,
+        base,
+    };
     let mut backoff = Backoff::default();
     let mut rep = DrainReport::default();
-    // 外层按开轮时的快照逐条（每条一轮至多处理一次——不会在同一份记录上打转）；
-    // 内层对同一条记录按退避重试，八轮仍瞬时失败就整轮收手（其后各条与本轮新
-    // 登记的留给下次触发）。
-    'round: for (path, rec) in spool.pending()? {
-        loop {
-            match deliver(&http, base, &rec).await {
-                Ok(segments) => {
-                    fs::remove_file(&path)
-                        .with_context(|| format!("删 {} 失败", path.display()))?;
-                    backoff.reset();
+    // 被鉴权失败截断：服务端在、只是不认令牌，旧版待发目录也不必试
+    let mut auth_stopped = false;
+    // 待发队列这一轮被瞬时失败截断：旧版待发目录不再空等
+    let mut transient_stopped = false;
+    'run: for _ in 0..MAX_ROUNDS {
+        // 每轮按开轮时的快照最旧优先逐条（同一条记录不会在一轮里打转）；
+        // 跑完一轮队列里还有（投递期间新登记的）且没被截断，就再来一轮
+        let queue = spool.pending()?;
+        let mut single_shot = false;
+        for (path, rec) in queue {
+            match handle(&ctx, &path, &rec, &mut backoff, single_shot, pause).await? {
+                (Step::Settled, Outcome::Delivered(n)) => {
                     rep.delivered += 1;
-                    rep.segments += segments;
-                    break;
+                    rep.segments += n;
                 }
-                Err(Failure::Auth(reason)) => {
-                    tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：鉴权失败，整轮收手，记录留队（令牌修好后下次触发再送）");
-                    break 'round;
+                (Step::Settled, Outcome::Failed) => rep.failed += 1,
+                (Step::Settled, Outcome::Untouched) => {}
+                (Step::Poisoned, _) => single_shot = true,
+                (Step::Stop, _) => {
+                    transient_stopped = single_shot;
+                    auth_stopped = !single_shot;
+                    break 'run;
                 }
-                Err(Failure::Permanent(reason)) => {
-                    tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
-                    spool.fail(&path, &reason, &now_rfc3339())?;
-                    backoff.reset();
-                    rep.failed += 1;
-                    break;
-                }
-                Err(Failure::Transient(reason)) => match backoff.next_wait() {
-                    Some(d) => pause(d),
-                    None => {
-                        tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：瞬时失败，退避八轮后本轮收手，留给下次触发");
-                        break 'round;
-                    }
-                },
             }
         }
+        if single_shot {
+            transient_stopped = true;
+            break 'run;
+        }
+        if spool.pending()?.is_empty() {
+            break 'run;
+        }
     }
-    let (legacy, legacy_failed) = relay_legacy(spool, &http, base, &mut backoff, pause).await?;
-    rep.legacy = legacy;
-    rep.failed += legacy_failed;
+    if !auth_stopped {
+        let (legacy, legacy_failed) = relay_legacy(&ctx, !transient_stopped, pause).await?;
+        rep.legacy = legacy;
+        rep.failed += legacy_failed;
+    }
     rep.pending = spool.pending()?.len();
     Ok(Some(rep))
 }
@@ -1284,6 +1413,241 @@ mod tests {
             .map(|s| Duration::from_secs(*s))
             .collect();
         assert_eq!(waits, want, "sick 退避两轮后判永久；well 从 2 秒重新起");
+    }
+
+    /// 队首毒丸：一条一直瞬时失败的记录（比如服务端对这份内容恒 500）退避
+    /// 八轮放弃后，后面的记录这一轮就跟着送——不是整轮收手、每次触发都卡
+    /// 在它身上。
+    #[tokio::test]
+    async fn transient_give_up_does_not_block_the_rest_of_the_queue() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        let hit = |id: &'static str| {
+            Mock::given(method("POST"))
+                .and(path("/api/capture"))
+                .and(body_partial_json(serde_json::json!({
+                    "payload": {"session_id": id}
+                })))
+        };
+        hit("sick-w001")
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        hit("well-w001")
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let sick = transcript(
+            tmp.path(),
+            "sick.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        let well = transcript(
+            tmp.path(),
+            "well.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&sick, "2026-12-13T01:05:00Z")).unwrap();
+        spool.enqueue(&rec(&well, "2026-12-13T01:06:00Z")).unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (1, 0, 1),
+            "毒丸留队，后面的照送"
+        );
+        assert_eq!(waits.len(), 8, "退避只给毒丸；后面那条不重试");
+        assert!(!spool.pending_dir().join(record_name(&well)).exists());
+    }
+
+    /// 毒丸之后的那条也瞬时失败：说明服务端整体不可用，本轮就此收手——
+    /// 再后面的记录各留队等下次触发，不逐条空等。
+    #[tokio::test]
+    async fn a_second_transient_failure_in_the_same_round_stops_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            let t = transcript(
+                tmp.path(),
+                &format!("{name}.jsonl"),
+                &[("2026-12-13T01:00:00.000Z", "hi")],
+            );
+            spool
+                .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
+                .unwrap();
+        }
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 0, 3));
+        assert_eq!(waits.len(), 8, "只有队首那条退避，第二条试一次就收手");
+        let reqs = srv.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 10, "队首 1 + 8 次重试，第二条 1 次，第三条没试");
+    }
+
+    /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
+    /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
+    #[tokio::test]
+    async fn a_record_enqueued_during_the_round_is_delivered_by_the_same_drain() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": "slow-w001"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let slow = transcript(
+            tmp.path(),
+            "slow.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        let late = transcript(
+            tmp.path(),
+            "late.jsonl",
+            &[("2026-12-13T02:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&slow, "2026-12-13T02:05:00Z")).unwrap();
+        // 第一条还在路上（服务端 1 秒后才回）时登记第二条
+        let (spool2, late2) = (spool.clone(), late.clone());
+        let during = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            spool2
+                .enqueue(&rec(&late2, "2026-12-13T02:06:00Z"))
+                .unwrap();
+        };
+        let mut pause = |_d: Duration| {};
+        let (rep, ()) = tokio::join!(drain(&spool, &base, None, &mut pause), during);
+        let rep = rep.unwrap().unwrap();
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (2, 0, 0),
+            "投递期间登记的那条这一轮就送"
+        );
+        assert!(!spool.pending_dir().join(record_name(&late)).exists());
+    }
+
+    /// 投递期间同一个会话文件又被登记（会话结束后马上接着聊、再结束一次）：
+    /// 盘上的记录已经是新的一份——旧内容那次投递不能把它删掉，新内容由
+    /// 紧接着的一轮送出去。
+    #[tokio::test]
+    async fn a_record_registered_again_during_delivery_is_not_lost() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        // 第一条慢：请求收到后 1 秒才回，期间把会话补上一行并重新登记
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(1)))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "twice.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "first")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let (spool2, t2) = (spool.clone(), t.clone());
+        let during = async move {
+            while srv.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut s = std::fs::read_to_string(&t2).unwrap();
+            s.push_str(
+                r#"{"type":"user","cwd":"/w/lingtai","timestamp":"2026-12-13T01:00:20.000Z","message":{"content":"tail line"}}
+"#,
+            );
+            std::fs::write(&t2, s).unwrap();
+            spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
+        };
+        let mut pause = |_d: Duration| {};
+        let (rep, ()) = tokio::join!(drain(&spool, &base, None, &mut pause), during);
+        let rep = rep.unwrap().unwrap();
+        assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 0));
+        let reqs = srv.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2, "旧内容一次、新内容一次");
+        let last = serde_json::from_slice::<serde_json::Value>(&reqs[reqs.len() - 1].body).unwrap();
+        assert!(
+            last["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("tail line"),
+            "重新登记后的内容要送出去：{}",
+            last["payload"]["content"]
+        );
+    }
+
+    /// 同上，但旧内容那次是永久失败：新登记的那一份不能跟着进 failed/。
+    #[tokio::test]
+    async fn a_record_registered_again_during_a_failing_delivery_is_not_quarantined() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(1)))
+            .up_to_n_times(1)
+            .mount(srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "twice.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "x")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let (spool2, t2) = (spool.clone(), t.clone());
+        let during = async move {
+            while srv.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
+        };
+        let mut pause = |_d: Duration| {};
+        let (rep, ()) = tokio::join!(drain(&spool, &base, None, &mut pause), during);
+        let rep = rep.unwrap().unwrap();
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (1, 0, 0),
+            "旧内容那次失败不动新记录；新记录紧接着送达"
+        );
+        assert_eq!(spool.counts().unwrap().1, 0, "failed/ 里不该有它");
     }
 
     #[tokio::test]
