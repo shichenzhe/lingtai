@@ -149,10 +149,9 @@ impl Default for MonitorCfg {
     }
 }
 
-/// events 分级保留配置（`[events_retention]`）：**白名单制**——仅清
-/// `retire_days` 显式列入的 kind（未列入的默认永久，审计底账安全边）；
-/// 值 0 = 该 kind 不清。缺省白名单 `{"memory.exposed": 30}`：检索曝光
-/// 已退役、无新写入，缺省项只为把存量排空（`enabled = false` 不进循环）。
+/// events 分级保留配置（`[events_retention]`）：白名单制——仅清 `retire_days` 显式列入的
+/// kind（未列入默认永久，审计底账安全边；值 0 = 不清）。缺省白名单只有 `memory.exposed`
+/// 30 天一项：该事件已退役、无新写入，缺省项只为把存量排空（`enabled = false` 不进循环）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EventsRetentionCfg {
