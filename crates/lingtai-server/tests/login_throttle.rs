@@ -443,6 +443,28 @@ async fn every_checked_failure_is_audited_without_the_password() {
     );
 }
 
+/// 空口令是「不可能对的凭证」：不外呼 LDAP，但照样计失败、落审计。
+#[tokio::test]
+async fn an_empty_password_counts_as_a_failed_login() {
+    let dir = DataDir::new();
+    let (app, lt, mock) = throttled_app(dir.path(), policy(2, 100, 900), &[]);
+    for _ in 0..2 {
+        assert_eq!(
+            rest(&app, Some(A), None, "alice", "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(mock.recorded().is_empty(), "空口令不外呼 LDAP");
+    assert_eq!(failed_login_events(&lt).await.len(), 2);
+    assert_eq!(
+        rest(&app, Some(A), None, "alice", "whatever")
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "两次空口令之后，带口令的第三次也被拒"
+    );
+}
+
 /// 两个阈值都配 0 = 限流关：失败照常 401，审计照落。
 #[tokio::test]
 async fn the_throttle_can_be_switched_off_while_failures_are_still_audited() {

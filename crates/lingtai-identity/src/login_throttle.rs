@@ -479,25 +479,27 @@ mod tests {
         );
     }
 
+    /// 条数封顶在阈值：到阈值之后还在路上的失败（并发超调）不再追加
+    /// ——不封顶的话被拦期间每次超调都把拦截往后推，窗走不完。
     #[test]
     fn a_key_never_holds_more_failures_than_its_threshold() {
         let (t, t0) = (FailureTracker::new(), Instant::now());
         let p = policy(3, 100);
         let ip = Some(v4(10, 0, 0, 1));
-        // 同一时刻涌入 100 次（并发超调的形态）：只留得下前三次
-        for _ in 0..100 {
-            fail(&t, &p, ip, "alice", t0);
+        // 每 10 秒来一次、连来六次（阈值 3）：只有最先的三次留得下
+        for i in 0..6u64 {
+            fail(&t, &p, ip, "alice", t0 + secs(i * 10));
         }
         assert_eq!(
-            denied(&t, &p, ip, "alice", t0 + secs(1)),
+            denied(&t, &p, ip, "alice", t0 + secs(59)),
             Verdict::Deny {
-                retry_after: secs(59)
+                retry_after: secs(1)
             }
         );
         assert_eq!(
             denied(&t, &p, ip, "alice", t0 + secs(60)),
             Verdict::Allow,
-            "整窗出清后不再拦"
+            "留得下的只有最先三次——最早一次出窗后窗内只剩两次，不再拦"
         );
     }
 
