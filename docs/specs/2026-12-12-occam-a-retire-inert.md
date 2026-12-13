@@ -6,7 +6,7 @@
 
 > **规划时补记（2026-12-13，逐符号读码核实）**：涟漪清单补了六处初稿遗漏——`random_active_by_type`（只有 quality pass 调用的存储契约方法，随之一并退役）；`README.md` / `README.zh-CN.md` 的 pass 数措辞；`docs/testing.md` 的 dream 专测文件数；`redact.rs`、`cross_check.rs` 两处注释；`serve.rs` 统计回放用例的断言方向；配置测试里 `[dream.decay_type_days.episodic]` 的段清单项。
 
-> **执行时补记（2026-12-13，SDD 执行中读码所得）**：涟漪清单之外又落地了这些——`crates/lingtai-server/src/run.rs` 的启动告警文案（原写「衰减级无 LLM 依赖，照常运行」）与 `tests/serve.rs` 的对应断言；`tests/serve.rs` 为 `dream.quality` 补一条存量事件造数（否则「恒 null」断言平凡为真）；`api/audit.rs`、`pg/triggers.rs`、`lingtai-dream/tests/{audit_pass,encode}.rs`、`lingtai-dream/Cargo.toml` 的注释口径；两个示例配置的实键随删除任务先行删掉；`docs/images/dream-passes*.svg` 两张流程图去掉 decay 节点；`docs/configuration*.md` 的两处（反馈级条目的序数、未知键段里举例的子表）。§3.4 的一处边界补记在 §七。
+> **执行时补记（2026-12-13，SDD 执行中读码所得）**：涟漪清单之外又落地了这些——`crates/lingtai-server/src/run.rs` 的启动告警文案（原写「衰减级无 LLM 依赖，照常运行」）与 `tests/serve.rs` 的对应断言；`tests/serve.rs` 为 `dream.quality` 补一条存量事件造数（否则「恒 null」断言平凡为真）；`api/audit.rs`、`pg/triggers.rs`、`lingtai-dream/tests/{audit_pass,encode}.rs`、`lingtai-dream/Cargo.toml` 的注释口径；两个示例配置的实键随删除任务先行删掉；`docs/images/dream-passes*.svg` 两张流程图去掉 decay 节点、`docs/images/architecture-layers*.svg` 两张的 L2 标签改九 pass；`docs/configuration*.md` 的两处（反馈级条目的序数、未知键段里举例的子表）。§3.4 的一处边界补记在 §七。
 
 ## 一、判定依据
 

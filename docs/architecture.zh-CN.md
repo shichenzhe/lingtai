@@ -1305,7 +1305,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 检索质量闭环落在 events 流上——采集面 = `POST /api/feedback` / MCP `memory_feedback`，**additive** 落 `memory.feedback` 事件行（payload `{memory_id, signal: adopted|rejected, query?}`——零迁移，`/api/stats` 五键冻结不动）。
 - 下钻面 = `GET /api/feedback/summary`（per-memory 净负优先聚合）。
 - 加权消费侧刻意递延二期：decay/merge 暂不读反馈权重——采集零数据时联动无意义（先攒数）；二期草图是在 `last_accessed_at`/`confidence` 旁加 `feedback_net = adopted − rejected` 衰减因子输入。消费侧已落地的是只读拒绝信号的那一半：feedback pass 的隔离（§7.4）与 stats 的 `feedback` 段（§7.7）。
-- **对这半边搁置面的约束**（`feedback_net` 加权衰减 / FSRS）：`adopted` 不得直接乘权——原始采纳计数自带富者愈富的流行度偏差、位置偏差，以及显式反馈的稀疏；须先去偏（按位置的曝光分母——`memory.exposed` 带排名正是为此），配合探索，并以小权重起步。`feedback_net = adopted − rejected` 是安全的低配置形态。（decay / quality pass 已退役，本条留作历史。）
+- **对这半边搁置面的约束**（`feedback_net` 加权衰减 / FSRS）：`adopted` 不得直接乘权——原始采纳计数自带富者愈富的流行度偏差、位置偏差，以及显式反馈的稀疏；须先去偏（按位置的曝光分母——`memory.exposed` 带排名正是为此），配合探索，并以小权重起步。`feedback_net = adopted − rejected` 是安全的低配置形态。（decay / quality pass 已退役，本条与上一条留作历史。）
 - **曝光底账 + 溯源键（spec 2026-12-08-exposure-signals）**：每次用户面检索（REST `/api/search`、MCP `memory_search`；dream 的 knn 路径不动）落一条 `memory.exposed` 事件 `{query, hits: [{memory_id, rank}] 前 20 + overflow, total}`——位置去偏所需的带 rank 曝光**分母**（`last_accessed_at` 只有量没有位置）。反馈事件 additive 加 `rank`/`source`（"manual"|"agent"|"hook"）两键——分子溯源，为后续按源分权预留。自动化边界是刻意裁决（引用忠实性）：自动面只记曝光，采纳恒走显式。`[search] exposure_log = false` 是运维逃生舱。留意窗口：曝光事件缺省 30 天即被清理（§7.8 的分级保留）——分母须趁明细还在时聚合。
 
 ### 8.2 矛盾裁决与提案流
