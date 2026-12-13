@@ -225,8 +225,8 @@ function render() {
   ].map(([k, n]) => `<tr><td class="strong">${t(`stat.inval.${k}`)}</td>
     <td class="text-body-3">${n ?? 0}</td></tr>`).join("");
 
-  // M118/R8-F：运行面观测五段（/api/stats additive——旧服务端键缺席
-  // 整节隐去；五节全 absent 外卡不渲染；照 dailyCards 外卡+内 grid 形态）
+  // M118/R8-F：运行面观测四段（/api/stats additive——旧服务端键缺席
+  // 整节隐去；四节全 absent 外卡不渲染；照 dailyCards 外卡+内 grid 形态）
   const obsRow = (label, v) => `<tr><td class="strong">${label}</td><td class="text-body-3">${v}</td></tr>`;
   const obsTable = (title, rows) => `
 <div class="lt-card"><div class="lt-card-head"><span>${title}</span></div>
