@@ -122,7 +122,7 @@ fn confirm_line(username: &str, label: &str, token: &str) -> String {
 }
 
 /// POST `/api/auth/login`（HTTP 薄壳；execute 与测试共用）。已知失败面
-/// （401/403/404/503——服务端 login 管道拒绝映射的镜像）出可行动的中文
+/// （401/403/404/429/503——服务端 login 管道拒绝映射的镜像）出可行动的中文
 /// 文案；其余非 2xx 透传状态码与响应体（截断防刷屏）。`ttl_secs`
 /// **>0 才带 body 键**（`expires_in_secs`）——None/0 不带键，
 /// wire 与三键形态逐字节同形（零漂移）。
@@ -168,6 +168,28 @@ pub(crate) async fn login(
             403 => anyhow::bail!("登录失败：账号已被禁用（403）"),
             404 => anyhow::bail!("登录失败：服务端未配置 LDAP（404）"),
             503 => anyhow::bail!("登录失败：服务端暂时不可用，LDAP 上游不可达（503，可稍后重试）"),
+            // 登录失败次数到了服务端的限流阈值：等待秒数取 Retry-After，
+            // 头被中间设备吃掉时退回响应体的 retry_after_secs
+            429 => {
+                let header_secs = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let body_secs = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["retry_after_secs"].as_u64());
+                match header_secs.or(body_secs) {
+                    Some(secs) => anyhow::bail!(
+                        "登录失败：失败次数过多，服务端暂缓接受登录（429，约 {secs} 秒后可重试）"
+                    ),
+                    None => anyhow::bail!(
+                        "登录失败：失败次数过多，服务端暂缓接受登录（429，请稍后重试）"
+                    ),
+                }
+            }
             _ => {
                 let body = resp.text().await.unwrap_or_default();
                 anyhow::bail!(
@@ -388,6 +410,11 @@ mod tests {
                 "LDAP 上游不可达",
             ),
             (403, json!({"error": "account is disabled"}), "账号已被禁用"),
+            (
+                429,
+                json!({"error": "too many failed login attempts", "retry_after_secs": 42}),
+                "失败次数过多",
+            ),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -407,6 +434,34 @@ mod tests {
             assert!(msg.contains(needle), "{status} 应含「{needle}」：{msg}");
             assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
         }
+    }
+
+    /// 429：等待秒数取 `Retry-After` 头（头在就以头为准），文案带秒数、
+    /// 不带密码。
+    #[tokio::test]
+    async fn login_429_reports_the_wait_from_the_retry_after_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "17")
+                    .set_body_json(
+                        json!({"error": "too many failed login attempts", "retry_after_secs": 99}),
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let e = login(&base, "alice", "pw", "mac-x", None)
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("429"), "{msg}");
+        assert!(msg.contains("失败次数过多"), "{msg}");
+        assert!(msg.contains("约 17 秒"), "以 Retry-After 头为准：{msg}");
+        assert!(!msg.contains("99"), "{msg}");
+        assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
     }
 
     /// catch-all 臂（500 等无专属映射的状态）：透传状态码与响应体——body
