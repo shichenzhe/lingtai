@@ -26,7 +26,7 @@ use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::{resolve_client, resolve_vision};
 
 /// 单请求整体超时（transcript 单段 ≤24k chars，够用）。
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 导入报告（stdout 一行摘要的数据面；`requests` = 实际 POST 数）。
 #[derive(Debug, Default, PartialEq)]
@@ -181,6 +181,67 @@ fn summary_line(rep: &ImportReport, agent: &str, dry_run: bool) -> String {
         ));
     }
     summary
+}
+
+/// 段 → capture 请求体（ingest 与 session flush 共用；owner 不发送——
+/// 服务端身份面）。
+pub(crate) fn segment_body(machine: &str, seg: &IngestSegment) -> serde_json::Value {
+    json!({
+        "kind": "transcript",
+        "payload": {
+            "machine": machine,
+            "project": seg.project,
+            "session_id": seg.session_id,
+            "agent": seg.agent,
+            "content": seg.content,
+            "at": seg.at,
+        }
+    })
+}
+
+/// 解析结果 → 段列表：时间过滤（时间戳非法或缺失的消息跳过——时间保真
+/// 链断，不猜）→ 逐条脱敏 → 切段。图片描述由调用方在此之前做。
+pub(crate) fn to_segments(
+    ad: &dyn AgentAdapter,
+    raws: Vec<lingtai_ingest::adapter::RawSegment>,
+    redactor: &mut Redactor,
+    st: &mut IngestStats,
+) -> Vec<IngestSegment> {
+    let mut out = Vec::new();
+    for raw in raws {
+        // (role, text, ts_raw) → (user, ts_raw, ts, text)；ts 非法/缺失的消息跳过
+        // （时间保真链断——不猜，与 claude-code adapter 的 timestamp 必需口径一致）
+        let msgs: Vec<_> = raw
+            .messages
+            .into_iter()
+            .filter_map(|(role, text, ts_raw)| {
+                let user = matches!(role, Role::User);
+                let ts = chrono::DateTime::parse_from_rfc3339(&ts_raw)
+                    .ok()?
+                    .with_timezone(&chrono::Utc);
+                Some((user, ts_raw, ts, text))
+            })
+            .collect();
+        // 逐条脱敏 → RawMsg → 切段
+        let msgs = msgs
+            .into_iter()
+            .map(|(user, ts_raw, ts, text)| lingtai_ingest::extract::RawMsg {
+                user,
+                ts_raw,
+                ts,
+                text: redactor.scrub(&text),
+            })
+            .collect::<Vec<_>>();
+        st.messages += msgs.len();
+        out.extend(segment_session(
+            ad.agent(),
+            &raw.project,
+            &raw.session_key,
+            msgs,
+            st,
+        ));
+    }
+    out
 }
 
 /// `--follow` 的持续采集循环：每轮 [`run_import_with`] 后把**本轮开始
@@ -381,35 +442,10 @@ pub(crate) async fn run_import_with(
                         }
                         raw.messages = msgs;
                     }
-                    // (role, text, ts_raw) → (user, ts_raw, ts, text)；ts 非法/缺失的消息跳过
-                    // （时间保真链断——不猜，与 claude-code adapter 的 timestamp 必需口径一致）
-                    let msgs: Vec<_> = raw
-                        .messages
-                        .into_iter()
-                        .filter_map(|(role, text, ts_raw)| {
-                            let user = matches!(role, Role::User);
-                            let ts = chrono::DateTime::parse_from_rfc3339(&ts_raw)
-                                .ok()?
-                                .with_timezone(&chrono::Utc);
-                            Some((user, ts_raw, ts, text))
-                        })
-                        .collect();
-                    // 逐条脱敏 → RawMsg → 切段
-                    let msgs = msgs
-                        .into_iter()
-                        .map(|(user, ts_raw, ts, text)| lingtai_ingest::extract::RawMsg {
-                            user,
-                            ts_raw,
-                            ts,
-                            text: redactor.scrub(&text),
-                        })
-                        .collect::<Vec<_>>();
-                    st.messages += msgs.len();
-                    all_segments.extend(segment_session(
-                        ad.agent(),
-                        &raw.project,
-                        &raw.session_key,
-                        msgs,
+                    all_segments.extend(to_segments(
+                        ad.as_ref(),
+                        vec![raw],
+                        &mut redactor,
                         &mut st,
                     ));
                 }
@@ -453,17 +489,7 @@ pub(crate) async fn run_import_with(
     let machine = machine_name();
     let url = base.join("/api/capture").context("join /api/capture")?;
     for seg in &all_segments {
-        let body = json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": machine,
-                "project": seg.project,
-                "session_id": seg.session_id,
-                "agent": seg.agent,
-                "content": seg.content,
-                "at": seg.at,
-            }
-        });
+        let body = segment_body(&machine, seg);
         let resp = http
             .post(url.clone())
             .json(&body)
