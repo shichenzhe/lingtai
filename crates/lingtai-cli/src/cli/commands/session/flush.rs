@@ -615,17 +615,23 @@ struct Ctx<'a> {
     vision_budget: Duration,
 }
 
-/// 一条待发记录 → 段 → 上送。会话键取文件名去扩展名，与 `session ingest`
-/// 同键（两条路径写同一批行）；源文件不在是永久失败（没东西可送）。
-async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usize, Failure> {
+/// 一条待发记录 → 段：读会话文件、解析、图片描述。会话键取文件名去扩展
+/// 名，与 `session ingest` 同键（两条路径写同一批行）；出错只会是永久的
+/// （源文件不在、读不出来），Err 是原因。
+async fn prepare(
+    ctx: &Ctx<'_>,
+    rec: &PendingRecord,
+) -> std::result::Result<Vec<IngestSegment>, String> {
     let Ctx {
-        http, base, vision, ..
+        vision,
+        vision_budget,
+        ..
     } = ctx;
     if !rec.transcript_path.is_file() {
-        return Err(Failure::Permanent("source_missing".into()));
+        return Err("source_missing".into());
     }
     let path = &rec.transcript_path;
-    let text = read_settled(path).map_err(|e| Failure::Permanent(format!("read: {e}")))?;
+    let text = read_settled(path).map_err(|e| format!("read: {e}"))?;
     let session_key = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -638,7 +644,7 @@ async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usiz
         // 投递进程攥着排他锁：图片模型卡住不能让它无限期等下去。到点就
         // 带着还没描述的占位行照常上送（描述过的保留，缓存也留着）
         let (ok, fail) = match tokio::time::timeout(
-            ctx.vision_budget,
+            *vision_budget,
             v.describe_session_images(std::slice::from_mut(&mut raw)),
         )
         .await
@@ -658,7 +664,7 @@ async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usiz
         redacted = %st.redacted.len(),
         "session flush：解析完成"
     );
-    post_segments(http, base, &segs).await
+    Ok(segs)
 }
 
 /// 旧版待发目录这一回转送到哪一步。
@@ -846,8 +852,20 @@ async fn handle(
     round_cut: bool,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<Disposition> {
+    // 解析这一回只做一次：退避重试的是上送，不是解析（图片描述有总时限，
+    // 每次重试都重做的话一条记录最长等九个时限）。解析出错只会是永久的
+    let segs = match prepare(ctx, rec).await {
+        Ok(segs) => segs,
+        Err(reason) => {
+            tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
+            ctx.spool
+                .quarantine(claimed, rec, &reason, &now_rfc3339())?;
+            backoff.reset();
+            return Ok(Disposition::Failed);
+        }
+    };
     loop {
-        match deliver(ctx, rec).await {
+        match post_segments(ctx.http, ctx.base, &segs).await {
             Ok(segments) => {
                 fs::remove_file(claimed)
                     .with_context(|| format!("删 {} 失败", claimed.display()))?;

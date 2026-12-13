@@ -1736,6 +1736,70 @@ async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_
     assert!(vision.received_requests().await.unwrap().len() <= 1);
 }
 
+/// 退避重试的是上送，不是解析：同一条记录这一回只解析一次（含图片描述
+/// ——它有总时限，每次重试都重做的话一条记录最长等九个时限）。
+#[tokio::test]
+async fn retries_resend_the_same_segments_without_parsing_again() {
+    use crate::cli::commands::session::ingest::VisionCtx;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let (vision, _) = mock().await;
+    // 描述一直失败（失败的不进缓存）：解析做几次，图片模型就被调几次
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    // 前两次上送瞬时失败，第三次成功
+    let hit = |code: u16, times: u64| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": "img-w001"}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .up_to_n_times(times)
+            .mount(srv)
+    };
+    hit(503, 2).await;
+    hit(200, u64::MAX).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = tmp.path().join("img.jsonl");
+    let line = r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}]}}"#
+        .replace("{PNG_B64}", PNG_B64);
+    std::fs::write(&t, line).unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    let cache = tmp.path().join("imgcache");
+    let raw = tmp.path().join("imgraw");
+    let vcfg = lingtai_llm::ChatCfg {
+        base_url: vision.uri(),
+        model: "test-vlm".to_string(),
+        ..Default::default()
+    };
+    let stack = VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap();
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, Some(&stack), &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed), (1, 0));
+    assert_eq!(waits.len(), 2, "瞬时失败两次之后送达");
+    assert_eq!(
+        vision.received_requests().await.unwrap().len(),
+        1,
+        "解析（含图片描述）这一回只做一次"
+    );
+    assert_eq!(srv.received_requests().await.unwrap().len(), 3);
+}
+
 /// 「同一回有别的记录送达」也包括旧版 outbox 的文件：服务端明明收下了
 /// 旧载荷，待发记录却送不出去——这一回的放弃照样计一次。
 #[tokio::test]
