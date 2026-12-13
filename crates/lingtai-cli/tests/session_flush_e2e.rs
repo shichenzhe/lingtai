@@ -9,6 +9,14 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lingtai"))
 }
 
+/// 本文件的用例串行跑：执行真二进制的用例会触发系统对新构建二进制的首次
+/// 执行检查（实测约 2.5 秒，期间进程创建整体变慢），与「hook 路径在 1.5 秒
+/// 预算内」的计时断言撞在一起会假红。
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// HOME 指临时目录；LINGTAI_URL 指假服务端；界面语言走缺省（中文）；
 /// PATH 里不放 lingtai——投递进程只能经 `current_exe()` 起。
 fn env_for(home: &Path, url: &str) -> Vec<(String, String)> {
@@ -38,6 +46,7 @@ fn transcript(dir: &Path, name: &str, msgs: &[(&str, &str)]) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn enqueue_returns_at_once_and_the_detached_drainer_delivers() {
+    let _serial = serial();
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
     let srv = wiremock::MockServer::start().await;
@@ -165,6 +174,7 @@ fn record_file(pending: &Path, transcript: &Path) -> PathBuf {
 /// 动，断言不与它赛跑。
 #[test]
 fn enqueue_keeps_the_queue_within_the_cap() {
+    let _serial = serial();
     use fs4::FileExt;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -234,4 +244,376 @@ fn enqueue_keeps_the_queue_within_the_cap() {
         line.contains("待发 1000 条") && line.contains("失败 0 条"),
         "{line}"
     );
+}
+
+// ---- hook 脚本行为（真 bash 跑仓库 integrations/ 里的脚本；PATH 上放一个假的
+// lingtai 记参数）。LINGTAI_URL 一律指死端口：脚本若还自己发请求，也送不到
+// 任何真服务端。----
+
+fn hooks_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/claude-code/hooks")
+}
+
+/// PATH 上放一个假的 lingtai：把参数记进 `$STUB_LOG`、把 stdin 原样追加进
+/// `$STUB_STDIN`；`session flush` 的调用故意往 stdout / stderr 各吐一行（hook
+/// 必须把它们丢掉）。
+fn stub_lingtai(tmp: &Path) -> PathBuf {
+    let bin = tmp.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("lingtai");
+    std::fs::write(
+        &stub,
+        concat!(
+            "#!/bin/sh\n",
+            // session flush 的调用故意出声：钉住 hook 侧把它的输出丢弃
+            "case \"$1 $2\" in \"session flush\") echo 'stub stdout'; echo 'stub stderr' >&2;; esac\n",
+            "printf '%s\\n' \"$*\" >> \"$STUB_LOG\"\n",
+            "cat >> \"$STUB_STDIN\"\n",
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+fn read_lines(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 会话结束时 hook 只做登记：不读会话文件（60 MB，远超命令行参数上限——
+/// 旧脚本在这一点上必丢）、不碰网络、零输出，在 1.5 秒缺省预算内返回。
+#[test]
+fn session_end_hook_registers_within_the_hook_budget_without_reading_the_session() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let bin = stub_lingtai(tmp.path());
+    let log = tmp.path().join("calls.log");
+    let stdin_copy = tmp.path().join("stdin.json");
+    let t = tmp.path().join("big.jsonl");
+    let line = format!(
+        "{}\n",
+        r#"{"type":"user","cwd":"/w/lingtai","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}"#
+    );
+    let f = std::fs::File::create(&t).unwrap();
+    let mut w = std::io::BufWriter::new(&f);
+    for _ in 0..(60 * 1024 * 1024 / line.len()) {
+        w.write_all(line.as_bytes()).unwrap();
+    }
+    w.flush().unwrap();
+
+    let start = Instant::now();
+    let mut st = std::process::Command::new("/bin/bash")
+        .arg(hooks_dir().join("session-end.sh"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", &home)
+        .env("LINGTAI_URL", "http://127.0.0.1:1")
+        .env("STUB_LOG", &log)
+        .env("STUB_STDIN", &stdin_copy)
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    st.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                r#"{{"session_id":"big","transcript_path":{},"cwd":{},"hook_event_name":"SessionEnd","reason":"other"}}"#,
+                serde_json::json!(t),
+                serde_json::json!("/w/lingtai")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let out = st.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "hook 路径必须在 1.5 秒缺省预算内：{:?}",
+        start.elapsed()
+    );
+    assert!(
+        out.stdout.is_empty() && out.stderr.is_empty(),
+        "hook 契约零输出：{:?} / {:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        read_lines(&log),
+        vec!["session flush --enqueue".to_string()]
+    );
+    let got: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stdin_copy).unwrap()).unwrap();
+    assert_eq!(
+        got["transcript_path"],
+        serde_json::json!(t),
+        "hook JSON 原样转交"
+    );
+    assert_eq!(got["session_id"], "big");
+    assert!(
+        !home.join(".lingtai").join("outbox").exists(),
+        "不再写旧版待发目录"
+    );
+}
+
+#[test]
+fn session_end_hook_is_silent_without_lingtai() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let t = tmp.path().join("s.jsonl");
+    std::fs::write(&t, "{}\n").unwrap();
+    let mut out = std::process::Command::new("/bin/bash")
+        .arg(hooks_dir().join("session-end.sh"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env("LINGTAI_URL", "http://127.0.0.1:1")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    out.stdin
+        .take()
+        .unwrap()
+        .write_all(format!(r#"{{"transcript_path":{}}}"#, serde_json::json!(t)).as_bytes())
+        .unwrap();
+    let out = out.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(!home.join(".lingtai").exists(), "没装 lingtai 就什么都不落");
+}
+
+/// 会话开始 hook 唤起后台投递（上次会话结束时瞬时失败放弃的，这次补上），
+/// 且它的输出不混进注入文本。
+#[test]
+fn session_start_hook_wakes_the_drainer() {
+    let _serial = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let bin = stub_lingtai(tmp.path());
+    let log = tmp.path().join("calls.log");
+    let out = std::process::Command::new("/bin/bash")
+        .arg(hooks_dir().join("session-start.sh"))
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", &home)
+        .env("STUB_LOG", &log)
+        .env("STUB_STDIN", tmp.path().join("stdin.json"))
+        .current_dir(tmp.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    let calls = read_lines(&log);
+    assert!(
+        calls.iter().any(|c| c == "session flush --spawn"),
+        "会话开始要唤起后台投递：{calls:?}"
+    );
+    assert_eq!(
+        calls[0], "session flush --spawn",
+        "先唤起再取索引（取索引失败会提前退出）"
+    );
+    // 空索引 → 只有标题与工具指引两行（既有契约），投递的唤起不混进注入文本
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let injected: Vec<&str> = stdout.lines().collect();
+    assert_eq!(injected.len(), 2, "{injected:?}");
+    assert!(
+        injected[0].starts_with("【LingTai 记忆索引】"),
+        "{injected:?}"
+    );
+    assert!(
+        injected
+            .iter()
+            .all(|l| !l.contains("stub") && !l.contains("flush")),
+        "{injected:?}"
+    );
+}
+
+/// 行为证据（不依赖假件）：真 hook 脚本 + 真 lingtai + 真 serve（sqlite 临时
+/// 库）。会话结束 → 脱离的后台投递把两段送进 serve → 底账里出现带发生
+/// 时间的段、凭据已脱敏、project 取自消息里的 cwd、全文可经 REST 读回。
+#[tokio::test(flavor = "multi_thread")]
+async fn session_end_hook_lands_redacted_segments_in_a_real_serve() {
+    let _serial = serial();
+    let port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let data_dir = tmp.path().join("data");
+    let cfg = tmp.path().join("serve.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{port}\"\n\n[storage]\ndata_dir = \"{}\"\n\n\
+             [backup]\nstrategy = \"snapshot\"\ninterval_secs = 3600\nkeep = 2\n",
+            data_dir.display()
+        ),
+    )
+    .unwrap();
+    let serve_log = tmp.path().join("serve.log");
+    let mut serve = tokio::process::Command::new(bin())
+        .args(["-l", "info", "serve", "--config"])
+        .arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&serve_log).unwrap())
+        .spawn()
+        .expect("spawn lingtai serve");
+    let url = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..150 {
+        if let Ok(Ok(r)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            http.get(format!("{url}/api/index")).send(),
+        )
+        .await
+            && r.status().as_u16() == 200
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        ready,
+        "serve 30s 内未就绪；日志：{}",
+        std::fs::read_to_string(&serve_log).unwrap_or_default()
+    );
+
+    // hook 按 PATH 上的名字 `lingtai` 调 CLI：临时目录里放一个指向被测二进制的链接
+    #[cfg(unix)]
+    {
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink(bin(), bin_dir.join("lingtai")).unwrap();
+    }
+    let t = transcript(
+        tmp.path(),
+        "real.jsonl",
+        &[
+            (
+                "2026-12-13T01:00:00.000Z",
+                "my key is sk-abcdefghijklmnopqrstuvwxyz0123456789 keep this sentence",
+            ),
+            (
+                "2026-12-13T03:00:00.000Z",
+                "second window of the same session",
+            ),
+        ],
+    );
+    let mut st = std::process::Command::new("/bin/bash")
+        .arg(hooks_dir().join("session-end.sh"))
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", tmp.path().join("bin").display()),
+        )
+        .env("HOME", &home)
+        .env("LINGTAI_URL", &url)
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    st.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                r#"{{"session_id":"real","transcript_path":{},"cwd":{},"hook_event_name":"SessionEnd","reason":"other"}}"#,
+                serde_json::json!(t),
+                serde_json::json!("/somewhere/else")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let out = st.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    assert!(
+        out.stdout.is_empty() && out.stderr.is_empty(),
+        "hook 契约零输出"
+    );
+
+    // 后台投递是异步的：轮询底账列表直到两段都在
+    let list_url = format!("{url}/api/transcripts?session_id=real-w001");
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for _ in 0..200 {
+        if let Ok(r) = http.get(&list_url).send().await
+            && let Ok(v) = r.json::<Vec<serde_json::Value>>().await
+            && !v.is_empty()
+        {
+            rows = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        rows.len(),
+        1,
+        "第一段 20s 内没有落库；serve 日志：{}",
+        std::fs::read_to_string(&serve_log).unwrap_or_default()
+    );
+    // 列表把时间归一成九位小数的 RFC3339：按时刻比
+    let at =
+        |v: &serde_json::Value| chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
+    assert_eq!(
+        at(&rows[0]["at"]),
+        chrono::DateTime::parse_from_rfc3339("2026-12-13T01:00:00.000Z").unwrap(),
+        "at 是发生时间，不是投递时刻"
+    );
+    assert_eq!(
+        rows[0]["project"], "lingtai",
+        "project 取自首条消息的 cwd，不是登记时的工作目录"
+    );
+    assert_eq!(rows[0]["agent"], "claude-code");
+    let second: Vec<serde_json::Value> = http
+        .get(format!("{url}/api/transcripts?session_id=real-w002"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1, "第二段也在");
+    // 全文：凭据脱敏、正文保留
+    let id = rows[0]["id"].as_str().unwrap();
+    let detail: serde_json::Value = http
+        .get(format!("{url}/api/transcripts/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let full = detail.to_string();
+    assert!(!full.contains("sk-abcdefghij"), "凭据不得入库：{full}");
+    assert!(full.contains("sk-***"), "脱敏占位在：{full}");
+    assert!(full.contains("keep this sentence"), "{full}");
+
+    let _ = serve.start_kill();
+    let _ = serve.wait().await;
 }
