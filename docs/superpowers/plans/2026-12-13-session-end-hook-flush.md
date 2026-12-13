@@ -76,8 +76,8 @@
   - 「hook 输入的 `cwd` 跟着 Claude 当前目录走，`CLAUDE_PROJECT_DIR` 停在会话开始的目录」→ 待发记录的 `project` 取 stdin 里的 `cwd`（Task 3），缺失才回落到进程工作目录。
   - SessionEnd 的 `reason`（`clear` / `resume` / `logout` / `prompt_input_exit` / `other`）全部投递、不过滤；SessionEnd 没有决策控制，脚本恒 `exit 0`。
 
-- [ ] **Step 2: E-B 的本机证据（不依赖模型，不调 `claude`）**——两条用例：Task 6 Step 5 的单测钉住「`detach` 起的子进程自成进程组」；Task 6 Step 2 的端到端用例钉住「登记进程已退出、它的 stdout / stderr 管道已关闭之后，后台投递进程仍把两段送完并把记录移出队列」。
-- [ ] **Step 3: E-A（Claude Code 到时取消杀的是什么）不取动态证据**——不跑 `claude -p`，桩模型也不跑（用户裁定「先别跑真模型」；本机 Claude Code 2.1.337 是 412 MB 的原生二进制，JS 文本不出连续上下文，想从程序文本静态核对「超时杀进程还是杀进程组」也不可得，2026-12-13 试过）。按构造保证：投递进程自成进程组、不持有 hook 的任何管道，按 pid 或按进程组杀 hook 都碰不到它。留给用户手动跑的命令写进账本 §十二 与收口报告。
+- [x] **Step 2: E-B 的本机证据（不依赖模型，不调 `claude`）**——两条用例：Task 6 Step 5 的单测钉住「`detach` 起的子进程自成进程组」；Task 6 Step 2 的端到端用例钉住「登记进程已退出、它的 stdout / stderr 管道已关闭之后，后台投递进程仍把两段送完并把记录移出队列」。
+- [x] **Step 3: E-A（Claude Code 到时取消杀的是什么）不取动态证据**——不跑 `claude -p`，桩模型也不跑（用户裁定「先别跑真模型」；本机 Claude Code 2.1.337 是 412 MB 的原生二进制，JS 文本不出连续上下文，想从程序文本静态核对「超时杀进程还是杀进程组」也不可得，2026-12-13 试过）。按构造保证：投递进程自成进程组、不持有 hook 的任何管道，按 pid 或按进程组杀 hook 都碰不到它。留给用户手动跑的命令写进账本 §十二 与收口报告。
 
 ---
 
@@ -86,12 +86,12 @@
 **Files:**
 - Modify: `crates/lingtai-cli/src/cli/commands/session/ingest.rs`
 
-- [ ] **Step 1: 先跑一遍现有用例作基线**
+- [x] **Step 1: 先跑一遍现有用例作基线**
 
 Run: `cargo test -p lingtai-cli --bin lingtai session::ingest`
 Expected: 全绿（记下条数）。
 
-- [ ] **Step 2: 抽函数**
+- [x] **Step 2: 抽函数**
 
 在 `summary_line` 之后加：
 
@@ -175,12 +175,12 @@ pub(crate) fn segments_of(
 
 落库循环里的 `let body = json!({…})` 换成 `let body = segment_body(&machine, seg);`。`const HTTP_TIMEOUT` 改 `pub(crate)`。
 
-- [ ] **Step 3: 跑基线用例 + 全 crate**
+- [x] **Step 3: 跑基线用例 + 全 crate**
 
 Run: `cargo test -p lingtai-cli --bin lingtai`
 Expected: 条数与 Step 1 相同、全绿；`cargo clippy -p lingtai-cli --all-targets -- -D warnings` 无告警。
 
-- [ ] **Step 4: Commit** — `refactor: session ingest 抽出「解析结果 → 段列表」与 capture 请求体两个共用函数（供 session flush 复用）`
+- [x] **Step 4: Commit** — `refactor: session ingest 抽出「解析结果 → 段列表」与 capture 请求体两个共用函数（供 session flush 复用）`
 
 ---
 
@@ -190,7 +190,7 @@ Expected: 条数与 Step 1 相同、全绿；`cargo clippy -p lingtai-cli --all-
 - Modify: `crates/lingtai-ingest/src/adapters/claude_code.rs`
 - Test: 同文件 `tests` 模块
 
-- [ ] **Step 1: 写失败的测试**
+- [x] **Step 1: 写失败的测试**
 
 ```rust
     /// `parse_text` 与 `parse`（读文件）对同一份内容给出同一个原始段——
@@ -223,9 +223,9 @@ Expected: 条数与 Step 1 相同、全绿；`cargo clippy -p lingtai-cli --all-
     }
 ```
 
-- [ ] **Step 2: 看它红**——Run: `cargo test -p lingtai-ingest parse_text_matches`；Expected: 编译错误（`parse_text` 不存在）。
+- [x] **Step 2: 看它红**——Run: `cargo test -p lingtai-ingest parse_text_matches`；Expected: 编译错误（`parse_text` 不存在）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 ```rust
 impl ClaudeCodeAdapter {
@@ -248,8 +248,8 @@ impl ClaudeCodeAdapter {
 
 `parse` 的后半段换成 `let raw = std::fs::read_to_string(&file.path)?; Ok(vec![self.parse_text(&raw, &session_key, &project)])`。
 
-- [ ] **Step 4: Run:** `cargo test -p lingtai-ingest`；Expected: 全绿。
-- [ ] **Step 5: Commit** — `feat: lingtai-ingest 的 claude-code 适配器补「从文本解析」入口`
+- [x] **Step 4: Run:** `cargo test -p lingtai-ingest`；Expected: 全绿。
+- [x] **Step 5: Commit** — `feat: lingtai-ingest 的 claude-code 适配器补「从文本解析」入口`
 
 ---
 
@@ -263,8 +263,8 @@ impl ClaudeCodeAdapter {
 - Modify: `crates/lingtai-ingest/src/adapters/claude_code.rs`（`parse_text`；模块头注释里「project = 文件父目录名」一句）
 - Test: 同文件 `tests` 模块
 
-- [ ] **Step 1: 查涟漪**（2026-12-13 已做，结论：无需随动）——`grep -rn "\.project\b" crates/lingtai-cli/src/cli/commands/eval crates/lingtai-server/src/ingest_sched.rs`：评测管线自己拼 capture 请求体（`project` 是夹具给的 `synth` / `encode-quality`），不经适配器的目录名规则；`ingest_sched.rs:424` 只是透传 `raw.project`；既有适配器用例 `parses_text_only_and_strips_tool_thinking_parts` 用的 `MINI` 没有 `cwd`，走回落分支，照常绿。
-- [ ] **Step 2: 测试（先红）**
+- [x] **Step 1: 查涟漪**（2026-12-13 已做，结论：无需随动）——`grep -rn "\.project\b" crates/lingtai-cli/src/cli/commands/eval crates/lingtai-server/src/ingest_sched.rs`：评测管线自己拼 capture 请求体（`project` 是夹具给的 `synth` / `encode-quality`），不经适配器的目录名规则；`ingest_sched.rs:424` 只是透传 `raw.project`；既有适配器用例 `parses_text_only_and_strips_tool_thinking_parts` 用的 `MINI` 没有 `cwd`，走回落分支，照常绿。
+- [x] **Step 2: 测试（先红）**
 
 ```rust
     /// R3：project 取首条带 cwd 的消息的目录名（取不到再回落到调用方给的
@@ -284,10 +284,10 @@ impl ClaudeCodeAdapter {
     }
 ```
 
-- [ ] **Step 3: 看它红**——Run: `cargo test -p lingtai-ingest project_comes_from`；Expected: 断言失败在第一条（实际是 `sub`，期待 `-Users-w-java-h6`）。
-- [ ] **Step 4: 实现**——`parse_text` 的循环里，遇到第一条带字符串 `cwd` 的 user / assistant 行就记下它的目录名（`Path::new(cwd).file_name()`；根目录或取不到目录名的不记）；返回时 `project` = 记下的目录名，没记下就用调用方传入的回落值。模块头注释改成「project = 首条消息 `cwd` 的目录名（取不到回落到文件父目录名）」。
-- [ ] **Step 5: Run** — `cargo test -p lingtai-ingest`、`cargo test -p lingtai-cli --bin lingtai session::`、`cargo test -p lingtai-server --lib ingest` 全绿。
-- [ ] **Step 6: Commit** — `refactor: claude-code 适配器的 project 改取首条消息 cwd 的目录名（hook、命令行导入、调度器三面同口径）`
+- [x] **Step 3: 看它红**——Run: `cargo test -p lingtai-ingest project_comes_from`；Expected: 断言失败在第一条（实际是 `sub`，期待 `-Users-w-java-h6`）。
+- [x] **Step 4: 实现**——`parse_text` 的循环里，遇到第一条带字符串 `cwd` 的 user / assistant 行就记下它的目录名（`Path::new(cwd).file_name()`；根目录或取不到目录名的不记）；返回时 `project` = 记下的目录名，没记下就用调用方传入的回落值。模块头注释改成「project = 首条消息 `cwd` 的目录名（取不到回落到文件父目录名）」。
+- [x] **Step 5: Run** — `cargo test -p lingtai-ingest`、`cargo test -p lingtai-cli --bin lingtai session::`、`cargo test -p lingtai-server --lib ingest` 全绿。
+- [x] **Step 6: Commit** — `refactor: claude-code 适配器的 project 改取首条消息 cwd 的目录名（hook、命令行导入、调度器三面同口径）`
 
 ---
 
@@ -300,7 +300,7 @@ impl ClaudeCodeAdapter {
 **Interfaces:**
 - Produces: `Spool::new(root)`、`enqueue(&PendingRecord) -> Result<PathBuf>`、`pending() -> Result<Vec<(PathBuf, PendingRecord)>>`（按 `(enqueued_at, 文件名)` 从旧到新）、`fail(&Path, &str, &str) -> Result<PathBuf>`、`trim_oldest(max) -> Result<usize>`、`counts() -> Result<(usize, usize, Option<String>)>`、`lock() -> Result<Option<std::fs::File>>`、`legacy_outbox() -> PathBuf`、`failed_dir() -> PathBuf`、`now_rfc3339() -> String`、`record_from_hook_input(&str, &Path, &str) -> Option<PendingRecord>`、`record_name(&Path) -> String`。
 
-- [ ] **Step 1: 写失败的测试**（flush.rs 的 `tests` 模块）
+- [x] **Step 1: 写失败的测试**（flush.rs 的 `tests` 模块）
 
 ```rust
     fn rec(path: &Path, at: &str) -> PendingRecord {
@@ -440,9 +440,9 @@ impl ClaudeCodeAdapter {
     }
 ```
 
-- [ ] **Step 2: 看它红**——Run: `cargo test -p lingtai-cli --bin lingtai session::flush`；Expected: 编译错误（模块不存在）。
+- [x] **Step 2: 看它红**——Run: `cargo test -p lingtai-cli --bin lingtai session::flush`；Expected: 编译错误（模块不存在）。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 ```rust
 //! session flush：会话结束 hook 的待发队列与后台投递（设计稿
@@ -502,7 +502,7 @@ pub(crate) struct Spool {
     /// 投递进程的排他锁：拿不到（另一实例在跑）返回 None；进程退出或崩溃
     /// 时由操作系统释放，不需要陈旧锁判定。
     pub(crate) fn lock(&self) -> Result<Option<fs::File>> {
-        use fs4::fs_std::FileExt;
+        use fs4::FileExt;
         fs::create_dir_all(&self.root)
             .with_context(|| format!("创建目录 {} 失败", self.root.display()))?;
         let f = OpenOptions::new()
@@ -519,8 +519,8 @@ pub(crate) struct Spool {
     }
 ```
 
-- [ ] **Step 4: Run:** `cargo test -p lingtai-cli --bin lingtai session::flush`；Expected: 全绿。
-- [ ] **Step 5: Commit** — `feat: session flush 的待发队列——登记、最旧优先、挪失败、封顶、排他锁、hook stdin 解析`
+- [x] **Step 4: Run:** `cargo test -p lingtai-cli --bin lingtai session::flush`；Expected: 全绿。
+- [x] **Step 5: Commit** — `feat: session flush 的待发队列——登记、最旧优先、挪失败、封顶、排他锁、hook stdin 解析`
 
 ---
 
@@ -532,7 +532,7 @@ pub(crate) struct Spool {
 **Interfaces:**
 - Produces: `Failure::{Transient, Permanent}(String)`、`classify_status(reqwest::StatusCode) -> Failure`、`classify_error(&reqwest::Error) -> Failure`、`Backoff`（`Default`；`next_wait(&mut self) -> Option<Duration>`、`reset(&mut self)`）、`SETTLE_ATTEMPTS: usize`、`SETTLE_WAIT: Duration`、`read_stable(&Path, &mut dyn FnMut(usize)) -> io::Result<String>`、`read_settled(&Path) -> io::Result<String>`。
 
-- [ ] **Step 1: 测试**
+- [x] **Step 1: 测试**
 
 ```rust
     #[test]
@@ -591,8 +591,8 @@ pub(crate) struct Spool {
     }
 ```
 
-- [ ] **Step 2: 看它红**（编译错误：`Failure` 等未定义）。
-- [ ] **Step 3: 实现**
+- [x] **Step 2: 看它红**（编译错误：`Failure` 等未定义）。
+- [x] **Step 3: 实现**
 
 ```rust
 /// 一次投递的失败：瞬时（连接失败、超时、5xx、429——留在队首退避重试）
@@ -671,8 +671,8 @@ pub(crate) fn read_settled(path: &Path) -> io::Result<String> {
 }
 ```
 
-- [ ] **Step 4: Run + 变异**——`cargo test -p lingtai-cli --bin lingtai session::flush` 全绿；然后逐个变异看对应用例变红、改回：`SETTLE_ATTEMPTS` 改 3（`file_that_never_settles…`）；去掉 `|| stamp(path)? == before` 这个提前返回（`unstable_read…`）；`classify_status` 把 429 归永久（`failures_split…`）。
-- [ ] **Step 5: Commit** — `feat: session flush 的失败分类、退避与稳定读`
+- [x] **Step 4: Run + 变异**——`cargo test -p lingtai-cli --bin lingtai session::flush` 全绿；然后逐个变异看对应用例变红、改回：`SETTLE_ATTEMPTS` 改 3（`file_that_never_settles…`）；去掉 `|| stamp(path)? == before` 这个提前返回（`unstable_read…`）；`classify_status` 把 429 归永久（`failures_split…`）。
+- [x] **Step 5: Commit** — `feat: session flush 的失败分类、退避与稳定读`
 
 ---
 
@@ -683,7 +683,7 @@ pub(crate) fn read_settled(path: &Path) -> io::Result<String> {
 **Interfaces:**
 - Produces: `http_client(Option<&str>) -> Result<reqwest::Client>`、`post_segments(&Client, &Url, &str, &[IngestSegment]) -> async Result<usize, Failure>`、`DrainReport { delivered, segments, failed, legacy, pending }`、`drain(&Spool, &Url, Option<&str>, &mut dyn FnMut(Duration)) -> Result<Option<DrainReport>>`（`None` = 另一实例在跑）。
 
-- [ ] **Step 1: 测试**（wiremock 起假服务端；`pause` 用记录器代替真睡）
+- [x] **Step 1: 测试**（wiremock 起假服务端；`pause` 用记录器代替真睡）
 
 ```rust
     async fn mock() -> (&'static wiremock::MockServer, reqwest::Url) { /* MockServer::start().await；Box::leak 保活；返回 base */ }
@@ -818,8 +818,8 @@ pub(crate) fn read_settled(path: &Path) -> io::Result<String> {
     }
 ```
 
-- [ ] **Step 2: 看它红**（编译错误）。
-- [ ] **Step 3: 实现**（要点）
+- [x] **Step 2: 看它红**（编译错误）。
+- [x] **Step 3: 实现**（要点）
 
 ```rust
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -867,8 +867,8 @@ pub(crate) async fn drain(
 
 存量 outbox（`~/.lingtai/outbox/session-end-*.json`，按文件名序）：载荷 `payload.{project, session_id, content}` → `parse_text(&content, &session_id, &project)` → `segments_of` → `post_segments`；成功删文件；永久失败把原文件挪进 `failed/`（JSON 里补 `failed_reason` / `failed_at`）；瞬时失败整轮停下，文件留着。
 
-- [ ] **Step 4: Run + 变异** — 全绿；然后逐个变异、看红、改回：`classify_error` 去掉 `e.is_connect()`（`connect_failure_is_transient…` 红）；瞬时分支改成永久（`transient_failure_keeps…` 红）；稳定读不在这里变异（效力在 Task 4 已单独钉住）。
-- [ ] **Step 5: Commit** — `feat: session flush 的投递循环——最旧优先、瞬时退避、永久挪失败、存量 outbox 转送`
+- [x] **Step 4: Run + 变异** — 全绿；然后逐个变异、看红、改回：`classify_error` 去掉 `e.is_connect()`（`connect_failure_is_transient…` 红）；瞬时分支改成永久（`transient_failure_keeps…` 红）；稳定读不在这里变异（效力在 Task 4 已单独钉住）。
+- [x] **Step 5: Commit** — `feat: session flush 的投递循环——最旧优先、瞬时退避、永久挪失败、存量 outbox 转送`
 
 ---
 
@@ -882,7 +882,7 @@ pub(crate) async fn drain(
 - Consumes: Task 3 的 `Spool` / `record_from_hook_input` / `MAX_PENDING`，Task 5 的 `drain`，`ingest.rs` 的 `segments_of` 与 `HTTP_TIMEOUT`。
 - Produces: `FlushArgs { enqueue, spawn, drain, status, config }`、`execute(FlushArgs) -> Result<()>`、`spool_dir(home: &Path) -> PathBuf`、`detach(&mut std::process::Command)`、`spawn_drainer(exe: &Path) -> Result<()>`；文案键 `flush.summary` / `flush.status` / `flush.busy`。
 
-- [ ] **Step 1: args**（`SessionCommand` 加一个变体）
+- [x] **Step 1: args**（`SessionCommand` 加一个变体）
 
 ```rust
     /// 会话结束 hook 的待发队列（登记 / 唤起后台投递 / 前台投递 / 看状态）
@@ -905,7 +905,7 @@ pub(crate) async fn drain(
     },
 ```
 
-- [ ] **Step 2: 端到端测试（先红）**——新建 `tests/session_flush_e2e.rs`（整文件；Task 7 往里加 hook 脚本的行为用例）：
+- [x] **Step 2: 端到端测试（先红）**——新建 `tests/session_flush_e2e.rs`（整文件；Task 7 往里加 hook 脚本的行为用例）：
 
 ```rust
 //! session flush 真二进制端到端：hook 登记 → 脱离的后台投递 → capture 收到清洗过的段。
@@ -1030,8 +1030,8 @@ async fn enqueue_returns_at_once_and_the_detached_drainer_delivers() {
 }
 ```
 
-- [ ] **Step 3: 看它红**——Run: `cargo test -p lingtai-cli --test session_flush_e2e`；Expected: `--enqueue` 不被识别（rc=2）。
-- [ ] **Step 4: 实现**
+- [x] **Step 3: 看它红**——Run: `cargo test -p lingtai-cli --test session_flush_e2e`；Expected: `--enqueue` 不被识别（rc=2）。
+- [x] **Step 4: 实现**
 
 `main.rs` 的 `Command::Session` 臂：
 
@@ -1165,7 +1165,7 @@ flush.busy:
 
 `i18n.rs` 的键数守卫 77 → 80（Task 8 再加一枚）。
 
-- [ ] **Step 5: 单测钉住 `detach` 的进程组**（flush.rs 的 `tests` 模块；先红——此时 `detach` 还没有 `process_group(0)` 一行，把 Step 4 实现里的那一行先留空再补，或者先写用例看它红）
+- [x] **Step 5: 单测钉住 `detach` 的进程组**（flush.rs 的 `tests` 模块；先红——此时 `detach` 还没有 `process_group(0)` 一行，把 Step 4 实现里的那一行先留空再补，或者先写用例看它红）
 
 ```rust
     #[cfg(unix)]
@@ -1197,8 +1197,8 @@ flush.busy:
     }
 ```
 
-- [ ] **Step 6: Run + 变异**——`cargo test -p lingtai-cli --bin lingtai session::flush`、`--test session_flush_e2e`、`--bin lingtai cli_yml_keys` 全绿；`cargo test -p lingtai-cli --test cli_lang_e2e` 不因新子命令变红。然后逐个变异、看红、改回：`detach` 去掉 `process_group(0)`（单测红）；`detach` 的 stdio 改 `inherit()`（端到端红在「登记进程 … 才退出」）；`--enqueue` 分支去掉 `spawn_drainer`（端到端红在「没有把段送完」）。
-- [ ] **Step 7: Commit** — `feat: lingtai session flush 命令面——登记即唤起脱离的后台投递，--drain / --status 供排障`
+- [x] **Step 6: Run + 变异**——`cargo test -p lingtai-cli --bin lingtai session::flush`、`--test session_flush_e2e`、`--bin lingtai cli_yml_keys` 全绿；`cargo test -p lingtai-cli --test cli_lang_e2e` 不因新子命令变红。然后逐个变异、看红、改回：`detach` 去掉 `process_group(0)`（单测红）；`detach` 的 stdio 改 `inherit()`（端到端红在「登记进程 … 才退出」）；`--enqueue` 分支去掉 `spawn_drainer`（端到端红在「没有把段送完」）。
+- [x] **Step 7: Commit** — `feat: lingtai session flush 命令面——登记即唤起脱离的后台投递，--drain / --status 供排障`
 
 ---
 
@@ -1208,7 +1208,7 @@ flush.busy:
 - Modify: `integrations/claude-code/hooks/session-end.sh`（整文件替换）、`integrations/claude-code/hooks/session-start.sh`
 - Test: `crates/lingtai-cli/tests/session_flush_e2e.rs`
 
-- [ ] **Step 1: 测试（先红——旧脚本会去读 60 MB 的会话并撞参数上限）**
+- [x] **Step 1: 测试（先红——旧脚本会去读 60 MB 的会话并撞参数上限）**
 
 ```rust
 fn hooks_dir() -> std::path::PathBuf {
@@ -1258,8 +1258,8 @@ fn session_end_hook_registers_within_the_hook_budget_without_reading_the_session
 
 再加：`session_end_hook_is_silent_without_lingtai`（PATH 里没有 lingtai → rc 0、零输出、`home/.lingtai` 不存在）；`session_start_hook_wakes_the_drainer`（假 lingtai 记到 `session flush --spawn`，且 stdout 里没有它的输出——其余 `lingtai` 调用让桩对 `memory view` 等返回空）。
 
-- [ ] **Step 2: 看它红**——Run: `cargo test -p lingtai-cli --test session_flush_e2e session_end_hook`；Expected: 旧脚本不调 `session flush --enqueue`（且 `calls.log` 不存在）。
-- [ ] **Step 3: 改脚本**
+- [x] **Step 2: 看它红**——Run: `cargo test -p lingtai-cli --test session_flush_e2e session_end_hook`；Expected: 旧脚本不调 `session flush --enqueue`（且 `calls.log` 不存在）。
+- [x] **Step 3: 改脚本**
 
 `session-end.sh` 整文件替换：
 
@@ -1286,8 +1286,8 @@ exit 0
 lingtai session flush --spawn >/dev/null 2>&1 || true
 ```
 
-- [ ] **Step 4: Run** — `cargo test -p lingtai-cli --test session_flush_e2e` 全绿；`install.rs` 的既有用例（脚本逐字节落盘）照常绿。
-- [ ] **Step 5: Commit** — `feat: 会话结束 hook 缩成登记垫片，会话开始 hook 唤起后台投递`
+- [x] **Step 4: Run** — `cargo test -p lingtai-cli --test session_flush_e2e` 全绿；`install.rs` 的既有用例（脚本逐字节落盘）照常绿。
+- [x] **Step 5: Commit** — `feat: 会话结束 hook 缩成登记垫片，会话开始 hook 唤起后台投递`
 
 ---
 
@@ -1296,7 +1296,7 @@ lingtai session flush --spawn >/dev/null 2>&1 || true
 **Files:**
 - Modify: `crates/lingtai-cli/src/cli/commands/install.rs`、`src/cli/commands/doctor.rs`、`locales/cli.yml`、`src/cli/i18n.rs`
 
-- [ ] **Step 1: 测试（先红）**
+- [x] **Step 1: 测试（先红）**
 
 install.rs 的 tests：
 
@@ -1318,8 +1318,8 @@ install.rs 的 tests：
     }
 ```
 
-- [ ] **Step 2: 看它红**（编译错误）。
-- [ ] **Step 3: 实现**
+- [x] **Step 2: 看它红**（编译错误）。
+- [x] **Step 3: 实现**
 
 ```rust
 /// 已装 hook 脚本与内嵌版本逐字节比对，不一致的各给一行提示（没装的不
@@ -1351,8 +1351,8 @@ pub(crate) fn claude_hook_drift_lines(home: &Path) -> Vec<String> {
 
 `cli.yml` 加 `doctor.hook_drift`；守卫 → 81。
 
-- [ ] **Step 4: Run** — `cargo test -p lingtai-cli --bin lingtai hook_drift`、`cli_yml_keys` 全绿。
-- [ ] **Step 5: Commit** — `feat: lingtai doctor 提示已装 hook 脚本与内嵌版本不一致`
+- [x] **Step 4: Run** — `cargo test -p lingtai-cli --bin lingtai hook_drift`、`cli_yml_keys` 全绿。
+- [x] **Step 5: Commit** — `feat: lingtai doctor 提示已装 hook 脚本与内嵌版本不一致`
 
 ---
 
@@ -1362,15 +1362,30 @@ pub(crate) fn claude_hook_drift_lines(home: &Path) -> Vec<String> {
 - Modify: `docs/integrations.md`、`docs/integrations.zh-CN.md`（§3.1 SessionEnd 一段、§6.3 对照表、outbox 的说法）、`docs/api.md` / `api.zh-CN.md`（CLI 速查补 `lingtai session flush`）、`docs/architecture.md` / zh（安全或已知边界一节：待发记录不带身份、投递进程读客户端配置；hook 路径不再写裸会话 id 行）、`docs/testing.md` / zh（用例数与新增测试文件）、`docs/specs/2026-12-12-code-audit-fixes.md`（新增「十二、会话结束 hook 根治落地」一节：落地差异、读数、E-A/E-B/E-C 的证据状态、遗留）、`docs/specs/README.md`（设计稿行改「已落地」）、`docs/milestones*.md`（两语补行，落点 = 合并提交）
 - 可能需要同步：`crates/lingtai-server/src/ingest_sched.rs` 模块头（如果它还写着「hook 那一行是并存的另一行」）、`README.md`
 
-- [ ] **Step 1: 逐处改**，事实句回码核（防返工规约第一条）。
-- [ ] **Step 2: 文档三项检查**（两语对齐 / 锚点 / 链接）读数与基线一致或更好。
-- [ ] **Step 3: Commit** — `docs: 会话结束 hook 根治的文档随动与账本记档`
+- [x] **Step 1: 逐处改**，事实句回码核（防返工规约第一条）。
+- [x] **Step 2: 文档三项检查**（两语对齐 / 锚点 / 链接）读数与基线一致或更好。
+- [x] **Step 3: Commit** — `docs: 会话结束 hook 根治的文档随动与账本记档`
 
 ---
 
 ### Task 11: 收口
 
-- [ ] **Step 1:** `scripts/test-all.sh`（后台，`LINGTAI_TEST_ALL_LOG=/tmp/…`；先确认机器上没有别的全量在跑）→ ALL PASS。
-- [ ] **Step 2:** 文档三项检查；`/tmp/docaudit` 的链接检查无新失配。
-- [ ] **Step 3:** 独立审查（子代理，给它 diff 与设计稿，不给我的结论），逐条回码核实后处置。
-- [ ] **Step 4:** 账本 §十二 终态 + 里程碑两语行；向用户报告：读数、按建议取的裁定点（R3–R7）、没做的 R2、留给用户手动跑的 E-A/E-B 命令、残留路径的清理命令。
+- [x] **Step 1:** `scripts/test-all.sh`（后台，`LINGTAI_TEST_ALL_LOG=/tmp/…`；先确认机器上没有别的全量在跑）→ ALL PASS。
+- [x] **Step 2:** 文档三项检查；`/tmp/docaudit` 的链接检查无新失配。
+- [x] **Step 3:** 独立审查（子代理，给它 diff 与设计稿，不给我的结论），逐条回码核实后处置。
+- [x] **Step 4:** 账本 §十二 终态 + 里程碑两语行；向用户报告：读数、按建议取的裁定点（R3–R7）、没做的 R2、留给用户手动跑的 E-A/E-B 命令、残留路径的清理命令。
+
+## 执行偏差（2026-12-13 收口时补记；裁定全账在 `docs/specs/2026-12-12-code-audit-fixes.md` §十二）
+
+- **fs4 的路径写错了**：同步 `FileExt` 在 crate 根导出（`use fs4::FileExt;`），不是 `fs4::fs_std`；取锁失败是 `io::ErrorKind::WouldBlock`。
+- **投递循环的结构**：计划里是「`while let` 取下一条」。变异核验时「送达后不删记录」这个变异让循环在同一份记录上无限重投，改成外层按开轮快照、内层对同一条按退避重试；独立审查后又改成外层续轮（投递期间新登记的由同一轮接着送）+ 毒丸不堵队。
+- **端到端用例不写绝对时间断言**：macOS 对新构建的大二进制有首次执行检查，拖慢进程创建，写死的「N 秒内」会假红；改为断言先后次序，hook 预算那条取三次里最快的一次。
+- **旧版待发目录的转送自带退避**，不与待发队列共用轮数。
+- **独立审查之后补的**（五组修复，逐条的核实与处置见账本 §十二）：失败从两类改三类（鉴权失败留队收手）；传输层错误除构造 / 重定向 / 解码外一律瞬时；毒丸不堵队；续轮接住投递期间登记的记录；删与挪之前核对记录没变；旧版目录里的坏文件不堵转送、读不出的记录不抄内容；`--config` 传给后台进程；空队列不起进程；doctor 报队列积压；队列目录与文件仅本人可读写；配了 `[llm.vision]` 时投递也做图片描述。
+- **Task 3 重写 `session/mod.rs` 时把模块头注释删掉了**，审查发现后补回。
+- **看状态与 doctor 只读**：`counts()` 原先顺手把读不出的记录挪进 `failed/`，改成只计数（挪是投递进程的事）。
+- **排他锁用例改条件等待**：macOS 上 flock 在 close 之后要过几微秒才释放（约 1/90 的概率），同一进程里「放锁再取锁」的用例写成条件等待（上限 2 秒）。→ 第三次审查之后测准了，改成投递里取锁短暂重试，见下面「取锁重试」。
+- **第二次独立审查之后补的**（第三轮五笔，逐条的核实与处置见账本 §十二）：「删前核对」换成认领制（处理前原子改名挪进 `claim/`，结束只动自己认领的那份，崩溃留下的认领下次投递一开始放回）；瞬时失败的记录跨触发计次（放弃过的每回只试一次、排在没试过的后面；放弃时同一回投递里有别的记录或旧版文件送达才记一次，记满五次挪进 `failed/`；服务端没起来的那几回不记）；旧版 outbox 先于待发队列转送、每个文件每回只试一次、不退避，没有可送内容的不算转送成功；`--drain` 摘要计入列举时挪进 `failed/` 的条数；队列读不出来不算空闲、doctor 报原因；权限收紧尽力而为；图片描述加 120 秒总时限、原图目录仅本人可读写。
+- **计次规则的改判**：原方案是「每放弃一次记一次、满五次挪进 `failed/`」，推演时发现服务端没起来的那几回也会计——五回触发就把会话记成死信；改成只在同一回投递里有别的记录送达时才记。
+- **取锁重试取代「只在用例里条件等待」**：上面那条只罩住了那一条用例。单线程小实验实测（本机 Darwin 25.6）：关掉握着排他锁的句柄后立刻再取，约一成次数报「已被占用」（握 0 微秒 0.8%，握 50 微秒以上 6%–12%），同一个句柄上解锁再上锁也一样（10%）；关到再开之间隔 100 微秒降到 0.06%、隔 500 微秒为 0。连续投递的用例（「停机十回」那条）在并行跑时约一半概率红，取锁加 5/10/20/40/40/40 毫秒重试（共约 155 毫秒）之后连跑六遍全绿；真有另一实例在跑时照样按「在跑」退出。
+- **第三次独立审查之后补的**（十笔，逐条的核实与处置见账本 §十二）：旧版 outbox 是过渡路径——转送出错不挡待发队列，转送途中被删的文件与目录项跳过，隔离时源文件不在不算错；空会话（零段）不算「服务端是好的」证据；认领之后回读认领件（以盘上那一份为准）；从 `failed/` 挪回的记录清账、按没试过的排；被截断的那条不计次；死信原因带上最后一次失败的原因；送达时清掉 `failed/` 里同一会话的失败副本；封顶按登记时刻丢最旧；退避重试只重送上送、解析（含图片描述，120 秒时限按记录算）每回只做一次；`vision.rs` 原图目录收紧权限改尽力而为（macOS 上用不可改标志造出真实的 chmod 失败钉住）、图片描述完一张写回一张（取消时已描述的留着）。

@@ -392,7 +392,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `client.auth_token` | 空 = 不发送 | serve 鉴权 token（生效优先级 `LINGTAI_TOKEN` env > 本键；空白 = 未配置） |
 | `client.default_user` | `default` | MCP 缺省落点的用户段：`lingtai local` 网关 memory_add 无 scope 时落 `personal:<default_user>`——与上游 serve `[dream] default_user` 保持同值 |
 | `client.shared_cache_dir` | 空 = 缺省路径 | `lingtai pull` 的共享缓存根目录（空 = `~/.lingtai/shared-cache`） |
-| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——`lingtai session ingest` 消费（docs 类 agent 推送前做本地 markdown 图片描述；非 docs 类 agent 把内嵌 session 图片回填到占位行——预处理规则同 serve 面，见 §5）。缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`，键 = 原图 sha256（目录不可配） |
+| `llm.vision.*`（`base_url/model/api_key/enable_thinking`） | 段缺席 = 不做图片识别 | **客户端面** `[llm.vision]`——`lingtai session ingest` 与会话结束 hook 的投递进程（`lingtai session flush --drain`）消费（docs 类 agent 推送前做本地 markdown 图片描述；非 docs 类 agent 与投递进程把内嵌 session 图片回填到占位行——预处理规则同 serve 面，见 §5；投递进程里每条记录的这一步有 120 秒总时限）。缓存落 `~/.lingtai/imgcache/`、原料落 `~/.lingtai/imgraw/`，键 = 原图 sha256（目录不可配、仅本人可读写、不自动清理） |
 
 客户端 vision 编辑注记：**`lingtai config set` 没有此键的通道——须手编 TOML**（set 只覆盖上表五个 `[client]` 键；`config init` 的骨架输出逐字节不变，该段仅在配置时才序列化落盘）。本段无 env 覆盖通道。
 
