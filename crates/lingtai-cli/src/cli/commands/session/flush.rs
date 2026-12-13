@@ -66,7 +66,7 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 目录里指定前缀的 `.json` 文件数（目录不存在算 0；不读内容）。
+/// 目录里指定前缀的 `.json` 文件数（目录不存在算 0；不读内容；同名目录不算）。
 fn json_file_count(dir: &Path, prefix: &str) -> usize {
     fs::read_dir(dir)
         .map(|it| {
@@ -74,7 +74,9 @@ fn json_file_count(dir: &Path, prefix: &str) -> usize {
                 .filter(|e| {
                     let n = e.file_name();
                     let n = n.to_string_lossy();
-                    n.starts_with(prefix) && n.ends_with(".json")
+                    e.file_type().is_ok_and(|t| t.is_file())
+                        && n.starts_with(prefix)
+                        && n.ends_with(".json")
                 })
                 .count()
         })
@@ -263,18 +265,23 @@ impl Spool {
         Ok(drop_n)
     }
 
-    /// （待发数, failed/ 里的记录数, 最旧一条的登记时刻）。
+    /// （待发数, failed/ 里的记录数, 最旧一条的登记时刻）。只读：读不出的
+    /// 记录照样算在待发里、不挪动——挪是投递进程的事，看状态与 doctor 不动状态。
     pub(crate) fn counts(&self) -> Result<(usize, usize, Option<String>)> {
-        let pending = self.pending()?;
-        let oldest = pending.first().map(|(_, r)| r.enqueued_at.clone());
-        let failed = fs::read_dir(self.failed_dir())
-            .map(|it| {
-                it.filter_map(Result::ok)
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-                    .count()
-            })
-            .unwrap_or(0);
-        Ok((pending.len(), failed, oldest))
+        let oldest = fs::read_dir(self.pending_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .filter_map(|e| fs::read(e.path()).ok())
+            .filter_map(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
+            .map(|r| r.enqueued_at)
+            .min();
+        Ok((
+            json_file_count(&self.pending_dir(), ""),
+            json_file_count(&self.failed_dir(), ""),
+            oldest,
+        ))
     }
 
     /// 队列里没有待发记录、旧版待发目录也没有待转送的文件。只数文件名、
@@ -824,8 +831,8 @@ pub(crate) fn spool_dir(home: &Path) -> PathBuf {
 }
 
 /// 命令入口。`--enqueue` 是 hook 路径：只做「读 stdin + 写一个小文件 + 起
-/// 后台进程」，不读会话文件、不碰网络；其余三个形态都在前台。`--drain` 与
-/// `session ingest` 读同一份配置（`[llm.vision]` 决定做不做图片描述）。
+/// 后台进程」，不读会话文件、不碰网络；其余三个形态都在前台。`--drain` 读
+/// 客户端配置（`[llm.vision]` 决定做不做图片描述，与 `session ingest` 同一份）。
 pub fn execute(a: FlushArgs) -> Result<()> {
     let home = dirs::home_dir().context("无法确定家目录（HOME）")?;
     let spool = Spool::new(spool_dir(&home));
@@ -1091,6 +1098,29 @@ mod tests {
 
     /// 队列目录与文件仅本人可读：记录里有会话文件路径，failed/ 里还有旧
     /// 载荷的元信息。
+    /// 看状态与 doctor 只读：队列里有读不出的记录时照样算在待发里、不挪动
+    /// 它——挪是投递进程的事，诊断命令不该动状态。
+    #[test]
+    fn counts_does_not_touch_the_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = tmp.path().join("a.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        spool.enqueue(&rec(&t, "2026-12-13T02:00:00Z")).unwrap();
+        let b = tmp.path().join("b.jsonl");
+        std::fs::write(&b, "x").unwrap();
+        spool.enqueue(&rec(&b, "2026-12-13T01:00:00Z")).unwrap();
+        std::fs::write(spool.pending_dir().join("broken.json"), b"{not json").unwrap();
+        let (pending, failed, oldest) = spool.counts().unwrap();
+        assert_eq!((pending, failed), (3, 0), "读不出的也算在待发里");
+        assert_eq!(oldest.as_deref(), Some("2026-12-13T01:00:00Z"));
+        assert!(
+            spool.pending_dir().join("broken.json").exists(),
+            "看状态不挪记录"
+        );
+        assert!(!spool.failed_dir().exists(), "更不该建 failed/");
+    }
+
     #[cfg(unix)]
     #[test]
     fn spool_dirs_and_files_are_private_to_the_owner() {
