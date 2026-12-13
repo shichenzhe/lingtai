@@ -745,31 +745,6 @@ fn m114_compose_ui_markers() {
 }
 
 #[test]
-fn m114_feedback_ui_markers() {
-    // M114/R8-B 冒烟：检索反馈面在磁盘源码在场（内容面不锁细节）
-    let search = std::fs::read_to_string("static/js/search.js").expect("search.js readable");
-    for marker in [
-        "postFeedback",    // 打分函数
-        "/api/feedback",   // 端点消费
-        "adopted",         // signal 字面量一
-        "rejected",        // signal 字面量二
-        "data-fb",         // 行内按钮标记
-        "stopPropagation", // 行导航短路
-    ] {
-        assert!(search.contains(marker), "search.js 缺 M114 标记 {marker:?}");
-    }
-    let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
-    for key in [
-        "search.fb.useful",
-        "search.fb.useless",
-        "search.fb.done",
-        "search.fb.err",
-    ] {
-        assert!(i18n.contains(key), "i18n 缺 M114 键 {key:?}");
-    }
-}
-
-#[test]
 fn m115_audit_ui_markers() {
     // M115/R8-C 冒烟：审计浏览页在磁盘源码在场（内容面不锁细节）
     let html = std::fs::read_to_string("static/html/audit.html").expect("audit.html readable");

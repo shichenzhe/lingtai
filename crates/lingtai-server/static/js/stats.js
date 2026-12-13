@@ -2,8 +2,8 @@
 // M116/R8-D：dream 卡扩「近期 runs」段——GET /api/dream/runs 列表（与
 // /api/stats 并行 allSettled，失败整段隐去不拖垮主面）+ 行点展开
 // GET /api/dream/runs/{id} 明细（kind 分布 + 错误事件原文）。
-// M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」五段
-// （auto_review/feedback/auth/prospective/llm_usage——additive 逐节隐去）。
+// M118/R8-F：invalidation 卡与 events 卡之间插「运行面观测」四段
+// （auto_review/auth/prospective/llm_usage——additive 逐节隐去）。
 import { $, api, esc, fmtAt, init, relAt, actorTitle, kindTitle, loadKindCatalog, loadScopeNames, scopeLabel } from "./common.js";
 import { t } from "./i18n.js";
 
@@ -234,13 +234,7 @@ function render() {
   const obsParts = [];
   if (d.auto_review != null) obsParts.push(obsTable(t("stat.obs.auto_review"),
     obsRow(t("stat.obs.auto_approved"), d.auto_review.auto_approved ?? 0)
-    + obsRow(t("stat.obs.conflict_opened_after"), d.auto_review.conflict_opened_after ?? 0)
-    + obsRow(t("stat.obs.feedback_rejected"), d.auto_review.feedback_rejected ?? 0)));
-  if (d.feedback != null) obsParts.push(obsTable(t("stat.obs.feedback"),
-    obsRow(t("stat.obs.quarantined"), d.feedback.quarantined ?? 0)
-    + obsRow(t("stat.obs.resolved_confirm"), d.feedback.resolved_confirm ?? 0)
-    + obsRow(t("stat.obs.resolved_dismiss"), d.feedback.resolved_dismiss ?? 0)
-    + obsRow(t("stat.obs.rejected_queries"), d.feedback.rejected_queries ?? 0)));
+    + obsRow(t("stat.obs.conflict_opened_after"), d.auto_review.conflict_opened_after ?? 0)));
   if (d.auth != null) obsParts.push(obsTable(t("stat.obs.auth"),
     obsRow(t("stat.obs.invalid_token_5m"), d.auth.invalid_token_5m ?? 0)
     + obsRow(t("stat.obs.anon_throttled"), d.auth.anon_throttled ?? 0)));
