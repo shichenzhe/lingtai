@@ -556,15 +556,9 @@ mod tests {
         );
     }
 
-    /// 上游 serve 直连面（DirectBackend 所在）的真 HTTP 接线冒烟：按
-    /// `run()` 内 `dream_default_scope`/`dream_owner` 同键同源的部署形态
-    /// 组装（default_scope=personal:accept + owner=accept），经三步会话
-    /// 调只读工具 `skill_list`——active procedural 播种行投影为目录条目
-    /// `lingtai-<id>`（smoke_stdio 的 skill_list 断言形态：skills 数组、
-    /// name = lingtai-<id>）。
-    /// 注：本用例打上游直连面（DirectBackend 所在）；local 网关自身两面是
-    /// `RestBackend`（走上游 REST，owner 由 token 身份解析——客户端不得
-    /// 声明租户 R-M18-1），无 direct 接线点。
+    /// 上游 serve 直连面（DirectBackend 所在）的接线冒烟：按 `run()` 的
+    /// `dream_default_scope`/`dream_owner` 同键同源形态组装（accept 部署），
+    /// 三步会话调只读 `skill_list`——播种行投影为 `lingtai-<id>` 目录条目。
     #[tokio::test]
     async fn upstream_mcp_skill_list_reads_direct_face() {
         let dir = tempfile::tempdir().unwrap();

@@ -582,11 +582,9 @@ async fn seed_active_row(lt: &Lingtai, scope: &str) -> lingtai_types::model::Mem
     .unwrap()
 }
 
-/// serve 按 `[dream] default_user = "alice"` 装配（run() 把 `dream_owner`
-/// 注入 `DirectBackend.owner`——本夹具经 `build_app` 的 `backend_owner`
-/// 参数同源复刻）+ 无身份 `/mcp` 会话调 `memory_edit`：operator 门回落
-/// 配置 owner——`personal:alice` 目标行提案放行，`personal:bob` 目标行
-/// 拒 "outside operator scope"（写面属主随配置 owner 的观察面）。
+/// 同形复刻例（真起服接线锚在 tests/serve.rs 的 run_wiring 组）：配置
+/// owner=alice 的 `DirectBackend` 装配 + 无身份 `/mcp` 会话调 `memory_edit`
+/// ——`personal:alice` 放行、`personal:bob` 拒（身份门回落语义本身）。
 #[tokio::test]
 async fn no_identity_memory_edit_falls_back_to_configured_owner() {
     let dir = DataDir::new();

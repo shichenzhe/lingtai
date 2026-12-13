@@ -4843,12 +4843,14 @@ async fn api_search_explain_rewritten_time_top_level_and_skip_none() {
 
 // ---- M42（Task 1，R-M42-1）：serve run() 接线行为级锚 ----
 //
-// M41 终审 F-2 补漏：run() 内 `default_scope = dream_default_scope(&cfg)`
-// 接线行此前无行为级防线（既有防线是 lib.rs helper 单测 + local.rs 集成测
-// **手工复刻**接线——删接线行无任何测试红）。本组用真 `run(cfg)` 起服
-// （tokio::spawn + 轮询 /api/index 就绪，bin_e2e 就绪探测同款）→ /mcp
-// 三步会话直连工具，锚住接线行的端到端行为；`owner: dream_owner(&cfg)`
-// 接线行的行为锚在 tests/mcp_identity.rs（无身份 memory_edit 属主回落）。
+// M41 终审 F-2 补漏：run() 内 `default_scope = dream_default_scope(&cfg)` 与
+// `owner: dream_owner(&cfg)` 两行接线此前无行为级防线（既有防线是 lib.rs
+// helper 单测 + local.rs 集成测**手工复刻**接线——删接线行无任何测试红）。
+// 本组用真 `run(cfg)` 起服（tokio::spawn + 轮询 /api/index 就绪，bin_e2e
+// 就绪探测同款）→ /mcp 三步会话直连工具，锚住两行接线的端到端行为
+// （default_scope 行：memory_add 缺省落点；owner 行：无身份 memory_edit
+// 属主回落）；tests/mcp_identity.rs 另有同形复刻例（手工装配属主）锁
+// 身份门回落语义本身。
 
 /// 真 `run(cfg)` 起服：随机端口（bind :0 取号后释放，racy 窗口对测试
 /// 可接受——bin_e2e 先例）+ sqlite 临时目录 + 可选 `[dream]
@@ -4962,6 +4964,60 @@ async fn mcp_tools_call(base: &str, name: &str, arguments: serde_json::Value) ->
         .unwrap()
 }
 
+/// SSE 体 → tools/call 的 JSON-RPC 响应 JSON（`data:` 行逐行解析，取含
+/// `result` 或 `error` 键的首行；形态同 tests/mcp_identity.rs 的同名助手）。
+fn sse_rpc_json(body: &str) -> serde_json::Value {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("data 行应为合法 JSON"))
+        .find(|v| v.get("result").is_some() || v.get("error").is_some())
+        .unwrap_or_else(|| panic!("SSE 体应含 JSON-RPC 响应：{body}"))
+}
+
+/// tools/call 成功结果 → 工具产物 JSON（structuredContent 在场取之，否则
+/// `content[0].text` 再解析——rmcp `Json<T>` 包装两落点同源）。
+fn tool_payload(msg: &serde_json::Value) -> serde_json::Value {
+    let result = msg
+        .get("result")
+        .unwrap_or_else(|| panic!("成功响应应有 result：{msg}"));
+    if let Some(sc) = result.get("structuredContent") {
+        return sc.clone();
+    }
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("应有 text content");
+    serde_json::from_str(text).expect("text content 应为工具产物 JSON")
+}
+
+/// 经真起服面播种一条 active episodic（/mcp memory_add 显式 scope → REST
+/// status 翻 active——提案校验链要求目标 active），返回行 id。
+async fn seed_active_via_run_serve(base: &str, scope: &str) -> String {
+    let body = mcp_tools_call(
+        base,
+        "memory_add",
+        serde_json::json!({
+            "type": "episodic", "scope": scope,
+            "body": format!("owner 接线锚目标行：{scope}")
+        }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(msg.get("error").is_none(), "播种应成功：{msg}");
+    let id = tool_payload(&msg)["id"]
+        .as_str()
+        .expect("播种响应含 id")
+        .to_string();
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/memories/{id}/status"))
+        .header("content-type", "application/json")
+        .body(r#"{"status":"active","reason":"seed"}"#.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "播种行翻 active：{id}");
+    id
+}
+
 /// 锚形态（R-M42-1）：`[dream] default_user = "accept"` 部署 → 真
 /// `run()` 组装的 /mcp 直连面下 `memory_add` 无 scope 落
 /// `personal:accept`（`dream_default_scope` 接线行）。删 run() 该接线行
@@ -5011,6 +5067,84 @@ async fn run_wiring_memory_add_default_scope_defaults_to_default() {
     assert!(
         !body.contains("personal:accept"),
         "缺省部署不得漂到 personal:accept：{body}"
+    );
+}
+
+/// 锚形态：`[dream] default_user = "accept"` 部署的真 `run()` 起服下，
+/// 无身份 /mcp 会话调 `memory_edit`——`personal:accept` 目标行提案放行、
+/// `personal:bob` 目标行拒 "outside operator scope"（`dream_owner` 接线行）。
+#[tokio::test]
+async fn run_wiring_direct_owner_follows_dream_default_user() {
+    let (base, _dir) = spawn_run_serve(Some("accept")).await;
+    let accept_id = seed_active_via_run_serve(&base, "personal:accept").await;
+    let bob_id = seed_active_via_run_serve(&base, "personal:bob").await;
+
+    // 正臂：配置属主本人库目标行 → 提案落库（pending + lt:edit: 指针）
+    let body = mcp_tools_call(
+        &base,
+        "memory_edit",
+        serde_json::json!({ "id": accept_id, "body": "owner 接线锚正臂修正正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(
+        msg.get("error").is_none(),
+        "本人库目标行应放行（属主 = dream_owner 接线）：{msg}"
+    );
+    let prop = tool_payload(&msg);
+    assert_eq!(prop["status"], serde_json::json!("pending"));
+    assert_eq!(
+        prop["sources"],
+        serde_json::json!([format!("lt:edit:{accept_id}")]),
+        "提案经 lt:edit: 指针锚定目标行"
+    );
+
+    // 负臂：他人库目标行 → invalid_params「outside operator scope」
+    let body = mcp_tools_call(
+        &base,
+        "memory_edit",
+        serde_json::json!({ "id": bob_id, "body": "owner 接线锚负臂修正正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert_eq!(
+        msg["error"]["code"],
+        serde_json::json!(-32602),
+        "他人库目标行须 invalid_params：{msg}"
+    );
+    assert!(
+        msg["error"]["message"]
+            .as_str()
+            .expect("error 应有 message")
+            .contains("outside operator scope"),
+        "配置 owner 门文案锚：{msg}"
+    );
+}
+
+/// 现状锁形态：`default_user` 缺省（"default"）→ 无身份 memory_edit 在
+/// `personal:default` 域内放行（缺省部署属主回落零漂移）。
+#[tokio::test]
+async fn run_wiring_direct_owner_defaults_to_default() {
+    let (base, _dir) = spawn_run_serve(None).await;
+    let mine = seed_active_via_run_serve(&base, "personal:default").await;
+
+    let body = mcp_tools_call(
+        &base,
+        "memory_edit",
+        serde_json::json!({ "id": mine, "body": "owner 缺省形态锁修正正文。" }),
+    )
+    .await;
+    let msg = sse_rpc_json(&body);
+    assert!(
+        msg.get("error").is_none(),
+        "缺省属主域内应放行（owner=default 现状）：{msg}"
+    );
+    let prop = tool_payload(&msg);
+    assert_eq!(prop["status"], serde_json::json!("pending"));
+    assert_eq!(
+        prop["sources"],
+        serde_json::json!([format!("lt:edit:{mine}")]),
+        "提案经 lt:edit: 指针锚定目标行"
     );
 }
 
