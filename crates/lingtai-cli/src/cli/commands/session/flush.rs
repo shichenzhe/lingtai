@@ -583,23 +583,28 @@ async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usiz
     post_segments(http, base, &segs).await
 }
 
-/// 旧版 hook 留在 `~/.lingtai/outbox/` 的整文件载荷走同一条管线：送达即删；
-/// 永久失败挪进 failed/（载荷里补上原因）；瞬时失败与鉴权失败停下、文件留着。
-/// 返回（转送成功数, 挪进 failed 数）。
-async fn relay_legacy(
-    ctx: &Ctx<'_>,
-    retry: bool,
-    pause: &mut dyn FnMut(Duration),
-) -> Result<(usize, usize)> {
+/// 旧版待发目录这一回转送到哪一步。
+#[derive(Debug, PartialEq, Eq)]
+enum Relay {
+    /// 逐个走完了。
+    Done,
+    /// 鉴权失败：令牌不对，后面的待发队列也不必试。
+    AuthStop,
+}
+
+/// 转送旧版 hook 留在 `~/.lingtai/outbox/` 的整文件载荷（走同一条管线）：
+/// 按文件名逐个，每个文件这一回只试一次、不退避——旧脚本就是对 outbox
+/// 逐个 curl 一遍。送达即删；永久失败挪进 failed/（载荷里补上原因）；
+/// 瞬时失败的文件留在原处等下次触发，不挡后面的文件。
+/// 返回（走到哪一步, 送达数, 挪进 failed 数）。
+async fn relay_legacy(ctx: &Ctx<'_>) -> Result<(Relay, usize, usize)> {
     let Ctx {
         spool, http, base, ..
     } = ctx;
-    // retry = 瞬时失败还退避不退避：待发队列这一轮已被瞬时失败截断时不再空等
-    let mut backoff = Backoff::default();
     let dir = spool.legacy_outbox();
     let entries = match fs::read_dir(&dir) {
         Ok(it) => it,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Relay::Done, 0, 0)),
         Err(e) => return Err(e).with_context(|| format!("读目录 {} 失败", dir.display())),
     };
     let mut files: Vec<PathBuf> = entries
@@ -613,40 +618,27 @@ async fn relay_legacy(
         .collect();
     files.sort();
     let (mut ok, mut failed) = (0usize, 0usize);
-    'files: for path in files {
-        backoff.reset();
-        loop {
-            match deliver_legacy(http, base, &path).await {
-                Ok(()) => {
-                    fs::remove_file(&path)
-                        .with_context(|| format!("删 {} 失败", path.display()))?;
-                    ok += 1;
-                    break;
-                }
-                Err(Failure::Auth(reason)) => {
-                    tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件鉴权失败，整轮收手，文件留着");
-                    break 'files;
-                }
-                Err(Failure::Permanent(reason)) => {
-                    tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件永久失败，挪进 failed");
-                    quarantine_legacy(spool, &path, &reason)?;
-                    failed += 1;
-                    break;
-                }
-                Err(Failure::Transient(reason)) => {
-                    let next = if retry { backoff.next_wait() } else { None };
-                    match next {
-                        Some(d) => pause(d),
-                        None => {
-                            tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件瞬时失败，本轮收手");
-                            break 'files;
-                        }
-                    }
-                }
+    for path in files {
+        match deliver_legacy(http, base, &path).await {
+            Ok(()) => {
+                fs::remove_file(&path).with_context(|| format!("删 {} 失败", path.display()))?;
+                ok += 1;
+            }
+            Err(Failure::Auth(reason)) => {
+                tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件鉴权失败，整回收手，文件留着");
+                return Ok((Relay::AuthStop, ok, failed));
+            }
+            Err(Failure::Permanent(reason)) => {
+                tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件永久失败，挪进 failed");
+                quarantine_legacy(spool, &path, &reason)?;
+                failed += 1;
+            }
+            Err(Failure::Transient(reason)) => {
+                tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件瞬时失败，留着等下次触发");
             }
         }
     }
-    Ok((ok, failed))
+    Ok((Relay::Done, ok, failed))
 }
 
 async fn deliver_legacy(
@@ -823,8 +815,9 @@ fn confirm_given_up(
     Ok(false)
 }
 
-/// 前台投递：取锁 → 一轮一轮处理待发记录 → 转送旧版待发目录。返回
-/// None = 另一实例在跑。`pause` 生产传 sleep，测试传记录器。
+/// 前台投递：取锁 → 转送旧版待发目录 → 一轮一轮处理待发记录（旧的先
+/// 落库、新的后落库）。返回 None = 另一实例在跑。`pause` 生产传 sleep，
+/// 测试传记录器。
 pub(crate) async fn drain(
     spool: &Spool,
     base: &reqwest::Url,
@@ -844,15 +837,22 @@ pub(crate) async fn drain(
         base,
         vision,
     };
+    // 旧版待发目录先转送（同旧脚本次序：旧快照先落库）；令牌不对时待发
+    // 队列也不必试
+    let (relay, relayed, relay_failed) = relay_legacy(&ctx).await?;
+    let mut rep = DrainReport {
+        legacy: relayed,
+        failed: relay_failed,
+        ..DrainReport::default()
+    };
+    if relay == Relay::AuthStop {
+        rep.pending = spool.pending()?.len();
+        return Ok(Some(rep));
+    }
     let mut backoff = Backoff::default();
-    let mut rep = DrainReport::default();
     // 这一回放弃的记录（认领件先留在手里）：整回结束时有记录送达过才算
     // 「被证实的放弃」——送达可能发生在放弃之前，也可能在之后
     let mut given_up: Vec<(PathBuf, PendingRecord)> = Vec::new();
-    // 被鉴权失败截断：服务端在、只是不认令牌，旧版待发目录也不必试
-    let mut auth_stopped = false;
-    // 待发队列这一轮被瞬时失败截断：旧版待发目录不再空等
-    let mut transient_stopped = false;
     'run: for _ in 0..MAX_ROUNDS {
         // 每轮按开轮时的快照逐条（放弃过的记录这一回不再排队）；跑完一轮
         // 队列里还有（投递期间新登记的）且没被截断，就再来一轮
@@ -872,18 +872,13 @@ pub(crate) async fn drain(
                     given_up.push((claimed, rec));
                     round_cut = true;
                     if cut {
-                        transient_stopped = true;
                         break 'run;
                     }
                 }
-                Disposition::AuthStop => {
-                    auth_stopped = true;
-                    break 'run;
-                }
+                Disposition::AuthStop => break 'run,
             }
         }
         if round_cut {
-            transient_stopped = true;
             break 'run;
         }
         if spool.pending()?.is_empty() {
@@ -899,11 +894,6 @@ pub(crate) async fn drain(
             rec.given_up = true;
             ctx.spool.unclaim(&claimed, &rec)?;
         }
-    }
-    if !auth_stopped {
-        let (legacy, legacy_failed) = relay_legacy(&ctx, !transient_stopped, pause).await?;
-        rep.legacy = legacy;
-        rep.failed += legacy_failed;
     }
     rep.pending = spool.pending()?.len();
     Ok(Some(rep))
