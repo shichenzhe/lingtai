@@ -283,7 +283,7 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
         m.sources = vec![format!("lt:t:mac1:20261130:{}", r1.id)];
         b.add_memory(&m).await.unwrap();
 
-        assert_eq!(
+        assert!(
             b.tombstone_transcript_sessions(
                 "default",
                 "mac1",
@@ -291,11 +291,11 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
                 "2026-11-30T00:00:00.000000000Z"
             )
             .await
-            .unwrap(),
-            0,
-            "[{name}] 空清单 = 0"
+            .unwrap()
+            .is_empty(),
+            "[{name}] 空清单 = 空"
         );
-        let n = b
+        let ids = b
             .tombstone_transcript_sessions(
                 "default",
                 "mac1",
@@ -304,7 +304,11 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
             )
             .await
             .unwrap();
-        assert_eq!(n, 1, "[{name}] 精确命中一行");
+        assert_eq!(
+            ids,
+            vec![r1.id.clone()],
+            "[{name}] 精确命中一行，返回被 tombstone 的行 id（调用方据此摘索引）"
+        );
 
         let t1 = b.get_transcript(&r1.id).await.unwrap().unwrap();
         assert_eq!(t1.content, "", "[{name}] content 清空");
@@ -339,8 +343,8 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
             "[{name}]他会话不误伤"
         );
 
-        // 幂等：IS NULL 门——重跑 0 且 purged_at 值稳定
-        let n2 = b
+        // 幂等：IS NULL 门——重跑不产出 id 且 purged_at 值稳定
+        let ids2 = b
             .tombstone_transcript_sessions(
                 "default",
                 "mac1",
@@ -349,7 +353,7 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
             )
             .await
             .unwrap();
-        assert_eq!(n2, 0, "[{name}] 已 tombstone 行不再触达");
+        assert!(ids2.is_empty(), "[{name}] 已 tombstone 行不再触达");
         assert_eq!(
             b.get_transcript(&r1.id)
                 .await
@@ -360,8 +364,8 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
             Some("2026-11-30T00:00:00.000000000Z"),
             "[{name}] purged_at 值稳定（不重写）"
         );
-        // 不存在的会话键 = 0 非错误
-        assert_eq!(
+        // 不存在的会话键 = 空，非错误
+        assert!(
             b.tombstone_transcript_sessions(
                 "default",
                 "mac1",
@@ -369,9 +373,9 @@ async fn tombstone_transcript_sessions_equivalent_across_backends() {
                 "2026-11-30T00:00:00.000000000Z"
             )
             .await
-            .unwrap(),
-            0,
-            "[{name}] 缺行 = 0"
+            .unwrap()
+            .is_empty(),
+            "[{name}] 缺行 = 空"
         );
     }
 }

@@ -353,7 +353,7 @@ async fn transcripts_without_vector_returns_indexable_live_rows_only() {
             )
             .await
             .unwrap(),
-            1,
+            vec![_purged.id.clone()],
             "[{name}] 夹具：一条行被墓碑化"
         );
 
@@ -442,7 +442,7 @@ async fn transcript_upsert_vec_live_writes_only_for_live_rows() {
             )
             .await
             .unwrap(),
-            1,
+            vec![purged.id.clone()],
             "[{name}] 夹具：一条行被清理"
         );
 
@@ -570,6 +570,70 @@ async fn knn_zero_query_vector_maps_to_zero_scores() {
                 "[{name}] {id} 零查询应记 0.0 分，得 {score}"
             );
         }
+    }
+}
+
+/// 已清理（tombstone）的段不进段近邻：它的向量行若还在库里（摘索引
+/// 失败、升级前孤儿清理留下的存量），不得占近邻名额。占位行
+/// （machine / session_id 为 NULL）不受这道过滤影响。
+#[tokio::test]
+async fn transcript_knn_skips_purged_segments_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let live = b
+            .upsert_transcript_tristate_timed(&nt("s-knn-live", "近邻活段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        let gone = b
+            .upsert_transcript_tristate_timed(&nt("s-knn-gone", "将被清理的近邻段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        for r in [&live, &gone] {
+            b.transcript_upsert_vec(&r.id, &[0.9, 0.1]).await.unwrap();
+        }
+        // 占位行：向量先于段行入库时的形态，近邻照常返回
+        b.transcript_upsert_vec("ph-knn-purge-0001", &[0.9, 0.1])
+            .await
+            .unwrap();
+        b.tombstone_transcript_sessions(
+            "default",
+            "mac1",
+            &["s-knn-gone".to_string()],
+            "2026-12-13T00:00:00.000000000Z",
+        )
+        .await
+        .unwrap();
+
+        let mut hits: Vec<String> = b
+            .transcript_knn(&[0.9, 0.1], 10, "default", None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        hits.sort();
+        let mut want = vec![live.id.clone(), "ph-knn-purge-0001".to_string()];
+        want.sort();
+        assert_eq!(hits, want, "[{name}] 已清理的段不占近邻名额，占位行照常");
+        // 时间区间形态走同一道过滤
+        let ranged = b
+            .transcript_knn(
+                &[0.9, 0.1],
+                10,
+                "default",
+                Some(&crate::backend::TimeRange {
+                    since: Some("2000-01-01T00:00:00Z".into()),
+                    until: Some("2100-01-01T00:00:00Z".into()),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ranged.iter().all(|(id, _)| *id != gone.id),
+            "[{name}] 带时间区间同样不返回已清理的段"
+        );
     }
 }
 

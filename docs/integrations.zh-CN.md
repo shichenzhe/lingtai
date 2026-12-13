@@ -170,7 +170,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 - markdown 内图片/链接引用纯文本天然保留。
 - **遍历边界**：目录符号链接**不**递归（防自指环、防越出 root），文件符号链接按目标读；此外不做任何排除——隐藏目录、`node_modules`、`target` 等照扫，`--path` 指到仓库根会把依赖里的 `.md` 全吃进去。
 - **serve 侧增量调度**走 `[ingest.roots]` 通道：`[ingest.roots] docs = ["<dir>"]` + `[ingest]` `agents` 含 `"docs"` 即增量摄取；键存在即完全取代默认根。
-- **孤儿清理（源文件删除，仅 serve 调度面）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用保留清理零件）并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai session ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
+- **孤儿清理（源文件删除，仅 serve 调度面）**：每轮调度做「`ingest:docs:` 水位键集 vs 本轮扫描集」diff——成功扫描过的 root 域内消失的文件，其 transcripts 行 tombstone 化（content 清空、`purged_at` 落时刻、行与元数据留驻——复用保留清理零件），被 tombstone 的段同步出索引（段向量行 + 段索引文档），并抹水位键；**派生记忆不动**（源文件可放回——重摄取同键 upsert 恢复且清除 `purged_at`；恢复判定为 Growth 非 Rewrite，不触发软失效联动）。三类不清：域外键（root 移出配置/本轮扫描失败 = 观测缺失非文件消失——兼防「关掉 docs 扫描 = 抹全部 transcripts」）；root 目录本身本轮不在场（挂载抖动/网络盘/整体删除不可分辨——该域本轮跳过清理，恢复可达后续清，每轮一条 warn）；升级前旧水位（无会话清单，该文件重摄取一次后纳入清理）。**tombstone 只发生在 root 在场可扫而文件消失时**。CLI 一次性 `lingtai session ingest docs` 无增量语义不做清理。清理明细逐文件 warn 日志（owner/会话/路径）。
 
 ### 6.5 图片引用
 

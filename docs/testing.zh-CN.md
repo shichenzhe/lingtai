@@ -461,6 +461,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **transcripts 检索族**：
   - store 层双后端等价矩阵——sqlite inline `list_transcripts_filter_query_range_order_paging` / `list_transcripts_summary_projection` + PG 参数化同名断言组：等值×4 过滤矩阵单独与组合；q 子串命中/不命中含 `%`/`_`/`\` 字面转义与 ASCII 大小写不敏感；时间窗闭区间两界；`at DESC, id ASC` 并列确定性；limit/offset 翻页窗口完整性；摘要投影 excerpt 200 截断/字符数语义含中文；空集。
   - serve 路由族 `tests/transcripts_list.rs` 十例——超管全量列表+过滤栈；无鉴权全量+owner 入参可用；q 大小写不敏感+% 字面；普通用户 owner 硬门入参无视；空串参数与非法 RFC3339 → 400；limit 钳 1/100+offset 窗口；裸数组摘要投影不出 content；既有行 id 下钻零回归；`X-Total-Count` 头按整条过滤栈计数、不随 limit 变。
+  - 已清理的段不进通道——双后端 `transcript_knn_skips_purged_segments_across_backends`（两后端的近邻过滤，占位行不受影响）与门面级 `transcript_search_never_returns_purged_segments`（索引里残留的文档被丢弃，不出片段为空的命中）；docs 孤儿清理标记删除时同步摘索引（`ingest_sched.rs` 的 `docs_orphan_cleanup_deindexes_tombstoned_segments`），契约返回行 id 由 `tombstone_transcript_sessions_equivalent_across_backends` 锁住。
 - **as-of 族**：
   - store 层双后端等价矩阵——sqlite inline `get_memory_as_of_intervals_and_boundaries` + PG 参数化 `get_memory_as_of_equivalent_across_backends`，定界矩阵：`T < at(v1)` → v1 初态 / 区间内 → 对应快照 / `at ≥` 末条快照 → 当前行 / `T == at(vK)` 严格大于边界 → vK 之后形态 / 跨回滚链（回滚本身也是变更——as-of 跨回滚正确）/ 未知 id → None / 空 at → Invalid；
   - `tests/serve.rs` serve 路由族——三区间 + T 等于末条快照边界且 `as_of_version` 为 JSON null；`as_of` 回显归一 UTC 串含 `+08:00` 偏移形态；无 at 与未知查询参 → 双键不出现（零漂移）；空串/坏格式/缺时区 → 400；未知 id → 404；reader 门按命中形态 scope 判；quiet 断言——`last_accessed_at` 不动而缺省 GET 仍喂 recency。
