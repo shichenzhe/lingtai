@@ -91,7 +91,9 @@ async fn search_appends_no_exposure_event() {
     );
 }
 
-/// 反馈采集面摘线：带凭证断言 404（排除 401 干扰，锁死「路由不存在」）。
+/// 反馈采集面摘线：带凭证断言路由层的 404（排除 401 干扰）。应用层的
+/// 「目标不存在」404 带 JSON `error` 体，路由层的 404 响应体为空——由此
+/// 区分，原样复活路由不会假绿。
 #[tokio::test]
 async fn feedback_routes_are_404_with_credential() {
     let dir = DataDir::new();
@@ -105,10 +107,15 @@ async fn feedback_routes_are_404_with_credential() {
         ("GET", "/api/feedback/summary", ""),
     ] {
         let resp = req(&app, method, uri, body).await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "{method} {uri} 应已摘线"
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} 应已摘线");
+        assert!(
+            bytes.is_empty(),
+            "{method} {uri} 应是路由层的 404（空响应体），实际：{}",
+            String::from_utf8_lossy(&bytes)
         );
     }
 }

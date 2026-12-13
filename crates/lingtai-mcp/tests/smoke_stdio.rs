@@ -48,11 +48,10 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 工具名固定（跨任务契约；M31 第五件 source_view——spec §A4-2；
-    // M51 第六/七件 memory_edit/memory_deprecate 提案面；M92 第九/十件
-    // skill_list/skill_read 库内直读 skill
-    // 投影面——R-M92-2 授权扩展面记档 frozen-contracts 第 3 条；M96
-    // 第十一件 reminder_ack 到期提醒消费确认）
+    // 工具名固定（跨任务契约）：source_view 追溯指针；memory_edit /
+    // memory_deprecate 提案面；skill_list / skill_read 库内直读 skill
+    // 投影面（授权扩展面记档 frozen-contracts 第 3 条）；reminder_ack
+    // 到期提醒消费确认
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();

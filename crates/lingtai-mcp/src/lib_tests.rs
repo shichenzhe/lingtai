@@ -892,14 +892,14 @@ mod m76_direct_clamp_tests {
             .0;
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", mine.id)]);
-        // M80：actor 身份联动——非超管会话的提案事件 actor = 会话
+        // actor 身份联动——非超管会话的提案事件 actor = 会话
         // 用户名 bob（审计可追。四元组 (id, kind, actor, at)——actor 是 .2）
         let events = lt.store.list_recent_events(10).await.unwrap();
         let prop_ev = events
             .iter()
             .find(|e| e.1 == "memory.edit_proposed")
             .expect("提案事件在场");
-        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
+        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（身份联动）");
     }
 }
 
@@ -1032,14 +1032,14 @@ mod m78_operator_gate_tests {
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", edit_row.id)]);
         let row = lt.get(&prop.id).await.unwrap().expect("提案行落库");
         assert_eq!(row.body, "m78 身份感知修正正文。");
-        // M80：actor 身份联动——非超管会话的提案事件 actor = 会话用户名
+        // actor 身份联动——非超管会话的提案事件 actor = 会话用户名
         //（审计可追；四元组 (id, kind, actor, at)——actor 是 .2）
         let events = lt.store.list_recent_events(10).await.unwrap();
         let prop_ev = events
             .iter()
             .find(|e| e.1 == "memory.edit_proposed")
             .expect("提案事件在场");
-        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
+        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（身份联动）");
 
         // deprecate：本人库提案落行（lt:deprecate: 指针）
         let prop = srv
