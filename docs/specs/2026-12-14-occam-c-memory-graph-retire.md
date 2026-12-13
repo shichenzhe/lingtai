@@ -63,6 +63,7 @@
 - 删 `LinkCfg`（`[dream.link]`）、`GraphCfg` 与 `Neo4jCfg`（`[storage.graph]` 段）、`StorageCfg.graph`、`PostgresCfg.graph_backend` 五处结构体或字段；`crates/lingtai-server/src/storage.rs` 的 `open_lingtai` 里六个分支（SQLite 的 relational / age 拒绝 / neo4j，PG 的 relational / age / neo4j）收成一个不分形态的打开路径，「sqlite + age 拒绝」的校验随删。
 - **升级影响比前几批大**：`graph_backend = "relational"` 在**两份样例配置**（`config.example.toml` 与 `config.server.example.toml`）的 `[storage.postgres]` 段里都有；配置整体严格解析，与 `backend` 取值无关——照旧样例配出来的部署升级时都会因 `unknown field \`graph_backend\`` 起不来，须先删这一行。沿「退役即删」的既定口径不设兼容期、不加「已移除键照收」的分支；冻结契约的例外档案与部署文档的升级须知（置顶）写明。业界对照（知识面，未逐条核实）：主流产品移除配置键的两条路是「拒绝并指名」（Kubernetes 服务端严格校验对未知字段报错、Elasticsearch 对未知设置报错）与「接受并告警一个版本」（PostgreSQL 对无法识别的参数只告警）；本仓属前者，报错带行号与键名，属通行形态。更友好的「已移除键迁移提示」是跨批欠账（批 B 终审已记），不在本批。
 - `crates/lingtai-graph/Cargo.toml` 去掉 `neo4rs`，workspace 根 `Cargo.toml` 的 `[workspace.dependencies]` 同步；`Cargo.lock` 由构建自动收敛。
+- **`/api/system/config` 的 `auth.secrets.neo4j_password` 密钥位一并删**（后端 `api/system.rs`、前端 `system.js` 与 `i18n.js`、`tests/system.rs` 的用例）：它是 Neo4j 配置的附属读数，留着就是指向已删配置的恒 `false`。
 
 ### 3.5 接口与前端
 
@@ -74,13 +75,13 @@
 
 ### 3.6 评测预热
 
-`crates/lingtai-cli/src/cli/commands/eval/warmup.rs` 删 `graph_edge_total`、`warmup_converge`、`warmup_summary_line` 与它们的常量；`eval_body` 的记忆臂不再有预热等待；`--warmup-secs` 选项保留给管线臂（`warmup_encode_converge`），帮助文案由「边集收敛」改成「管线臂 encode 累计扫描数收敛」。评测测试里的 `/api/graph` 有状态替身随删。
+`crates/lingtai-cli/src/cli/commands/eval/warmup.rs` 删 `graph_edge_total`、`warmup_converge`、`warmup_summary_line` 与它们的常量；`eval_body` 的记忆臂不再有预热等待；`--warmup-secs` 选项保留给管线臂（`warmup_encode_converge`），帮助文案由「边集收敛」改成「管线臂 encode 累计扫描数收敛」；记忆臂带 `--warmup-secs` 时在 stderr 打一行提示（该选项只对管线臂生效），沿用同文件 `adopt_pipeline_note` 的「显式提示而非静默忽略」惯例。评测测试里的 `/api/graph` 有状态替身随删。
 
 ### 3.7 测试环境与容器定义
 
 - `scripts/test-all.sh`：不再注入 `LINGTAI_TEST_AGE_DSN`，Neo4j 的注释与示例行删除；导出列表随动。
 - `CLAUDE.md` 的测试矩阵由「单容器三库」改成两库（`lingtai_tantivy`、`lingtai_test`）。
-- `environments/pg17-all/Dockerfile`：去掉 AGE 的源码编译与它的构建依赖（`build-essential`、`postgresql-server-dev-17`、`flex`、`bison`），镜像由「三合一」变「二合一」；改动的验证是对新定义跑一次 `docker build`（打新标签，不替换在跑的容器）。构建不了（网络或本机产物缺失）时 Dockerfile 不动，改记欠账。
+- `environments/pg17-all/Dockerfile`：**本批不动**（R-C-8 的兜底分支）。去 AGE 的改动本身很小（删源码编译与 `build-essential` 等构建依赖），但验证要对新定义跑一次 `docker build`，构建要读 `build/` 下的 deb 产物——本轮执行环境的权限规则拒绝读 `build` 目录，验证不了就不改；整目录连同同目录 compose 里一句过时的 AGE 注释，记入 §七 欠账。镜像里多一个用不到的扩展无害。
 - `environments/cluster/docker-compose.yml`：删 `neo4j` 服务与 `graph` profile，头注释随动。
 
 ### 3.8 `memory_edges` 存量
@@ -123,16 +124,16 @@
 |---|---|
 | `crates/lingtai-dream/tests/link.rs` | 删 |
 | `crates/lingtai-memory/tests/graph_default.rs` | 删（缺省 `RelationalGraph` 与 `graph_neighborhood` 的用例） |
-| `crates/lingtai-memory/tests/hybrid.rs`、`crates/lingtai-mcp/tests/direct.rs` | 测试替身删 `edges_for` / `replace_edges` 转发；hybrid 里已废图路的遗留用例删 |
+| `crates/lingtai-memory/tests/hybrid.rs`、`crates/lingtai-graph/tests/graph_hits.rs`、`crates/lingtai-mcp/tests/direct.rs` | 测试替身（`TouchFail` / `TraceFail`）删 `edges_for` / `replace_edges` 两条转发；替身转发之外 `graph_hits` 测试族一行不改 |
 | `crates/lingtai-server/tests/graph.rs` | 记忆边端点的用例删；文件里若有实体图共用夹具则并到 `entities_graph.rs` |
-| `crates/lingtai-server/tests/entities_graph.rs` | 三例「TTL 隐身」走的是记忆边端点——实体图的 TTL 语义若另有覆盖则删，否则改走 `/api/graph/entities`（实现时核对） |
+| `crates/lingtai-server/tests/entities_graph.rs` | `neighborhood_hides_edges_from_expired_memories` 是一个用例的上下两半：上半走 `/api/graph/entities` 保留，下半走 `/api/graph` 删 |
 | `crates/lingtai-server/tests/acl_matrix.rs` | `/api/graph` 的 ACL 断言行删；`/api/graph/entities` 的保留 |
 | `crates/lingtai-server/tests/{serve,dream_sched}.rs` | `[dream.link]` 配置用例删；`stats_dream_section_stays_six_keys_with_link_events` 保留（存量事件不进六键） |
 | `crates/lingtai-server/tests/static_ui.rs` | 删 `graph_and_export_pages_wired` 里的图谱半边、`graph_layout_keeps_hop_rings`、`graph_labels_truncated_and_old_canvas_freed`、`graph_stale_responses_do_not_land`；导航守卫去 `/app/graph`；cytoscape 守卫只留实体页 |
 | `crates/lingtai-server/tests/retired_ui.rs` | 模块文档里的 `/graph` 旧路由说明随动；可加 `GET /api/graph` 带凭证 404 的退役锁 |
 | `crates/lingtai-server/src/config/tests.rs` | 键清单去 `dream.link.*`、`storage.postgres.graph_backend`；段清单去 `[dream.link]`、`[storage.graph]`、`[storage.graph.neo4j]`；AGE / Neo4j 的 open 链真库冒烟删；新增退役键拒绝断言 |
 | `crates/lingtai-cli/src/cli/commands/eval/tests/{mod,seeding}.rs`、`cli/args.rs` 的测试 | `/api/graph` 替身与 `warmup_converge` 的用例删；`--warmup-secs` 的解析用例保留 |
-| `crates/lingtai-store/src/sqlite/tests/{transcripts,schema_status,handoffs_proposals}.rs`、`src/dual_tests/{migrations,events,compliance}.rs`、`src/sqlite/tests/export_purge.rs` | 迁移自愈与表清单断言保留（表还在）；边 DAO 的用例删；`lk:o:` 水位键的 purge 断言保留（存量键） |
+| `crates/lingtai-store/src/sqlite/tests/{transcripts,schema_status,handoffs_proposals}.rs`、`src/dual_tests/{migrations,events,compliance}.rs`、`src/sqlite/tests/export_purge.rs` | 迁移自愈与表清单断言保留（表还在）；边 DAO 的用例删；`lk:o:` 水位键的 purge 断言保留（存量键）；purge / 合规清除里的 `memory_edges` 删行与 v11 自愈迁移原本靠边 DAO 的用例覆盖，DAO 删后用直 SQL 夹具补位、断言原样保留 |
 
 **脚本、环境与文档**
 
@@ -153,10 +154,10 @@
 - 全量门 `scripts/test-all.sh`（串行；两路 PG 私有库；跑前确认容器活着）。
 - `scripts/accept-m3.sh`；`scripts/ui-verify.sh --build`（`static/` 改了），人工看导航无「记忆图谱」、记忆详情页无「图谱邻域」、`/app/entities` 图区仍能渲染。
 - **行为门**（接线类变更）：
-  - **C1 路由与配置面**（无需模型）：`GET /api/graph` 带凭证 404 且空响应体；`/api/graph/entities` 仍 200；`/app/graph` 不在导航里且直接访问落到工作台的未知路径处理；MCP `tools/list` 仍为十二件；带 `graph_backend`、`[storage.graph]`、`[dream.link]` 的配置启动失败并报键名（`[dream.link]` 段报的是 `link`）；两份样例配置删掉相关行后严格解析通过；SQLite 与 PG（私有库）零图谱配置都能起；dream 的 `PASS_ORDER` 恰七项。
-  - **C2 调用方核实**：`integrations/`、`scripts/`、现行文档对 `GET /api/graph`（不含 `/api/graph/entities`）与 `/app/graph` 零引用；`graph_hits` 的测试族一行未改且全绿（实体面不受影响的证据）。
+  - **C1 路由与配置面**（无需模型）：`GET /api/graph` 带凭证 404 且空响应体；`/api/graph/entities` 仍 200；`/app/graph` 不在导航里且直接访问答服务端 404；MCP `tools/list` 仍为十二件；带 `graph_backend`、`[storage.graph]`、`[dream.link]` 的配置启动失败并报键名（`[dream.link]` 段报的是 `link`）；两份样例配置删掉相关行后严格解析通过；SQLite 与 PG（私有库）零图谱配置都能起；dream 的 `PASS_ORDER` 恰七项。
+  - **C2 调用方核实**：`integrations/`、`scripts/`、现行文档对 `GET /api/graph`（不含 `/api/graph/entities`）与 `/app/graph` 零引用；`graph_hits` 的测试族除测试替身里两条转发的删除外一行未改且全绿（实体面不受影响的证据）。
   - 本批不改任何 prompt（`link` pass 的 prompt 随模块删除，其余 pass 的 prompt 不动）、不改检索可见性，真模型行为门不适用。
-- 终扫 grep 面（生产代码与现行文档零命中；历史记档、`dream.link` 常量与目录项、迁移与清除路径、`/api/graph/entities` 除外）：`link_pass|LinkReport|LINK_SYSTEM_PROMPT|LinkCfg|dream\.link\.|link_top_n|link_sim_floor`、`GraphBackend|GraphBackendKind|RelationalGraph|AgeGraph|Neo4jGraph|EdgeMirrorHook|EdgeSyncHook|graph_neighborhood|set_graph_backend|set_edge_mirror`、`replace_edges|edges_for|NewEdge|canonical_edge|ensure_edge_`、`Neo4jCfg|GraphCfg|graph_backend|neo4rs|LINGTAI_TEST_AGE_DSN|LINGTAI_TEST_NEO4J_URI`、`/api/graph(\?|"| |$)`（排除 `/api/graph/entities`）、`/app/graph|graph\.html|graph\.js|gph\.|nav\.graph|mem\.graph\.link|shell\.title\.graph`、`warmup_converge|graph_edge_total`、`八 pass|eight pass|8 pass`。
+- 终扫 grep 面（生产代码与现行文档零命中；历史记档、`dream.link` 常量与目录项、迁移与清除路径、`/api/graph/entities` 除外）：`link_pass|LinkReport|LINK_SYSTEM_PROMPT|LinkCfg|dream\.link\.|link_top_n|link_sim_floor`、`GraphBackend|GraphBackendKind|RelationalGraph|AgeGraph|Neo4jGraph|EdgeMirrorHook|EdgeSyncHook|graph_neighborhood|set_graph_backend|set_edge_mirror`、`replace_edges|edges_for|NewEdge|canonical_edge|ensure_edge_input|ensure_edge_scopes`（`ensure_edge_hops` 留给实体关系查询，不在检索面）`、`Neo4jCfg|GraphCfg|graph_backend|neo4rs|LINGTAI_TEST_AGE_DSN|LINGTAI_TEST_NEO4J_URI`、`/api/graph(\?|"| |$)`（排除 `/api/graph/entities`）、`/app/graph|graph\.html|graph\.js|gph\.|nav\.graph|mem\.graph\.link|shell\.title\.graph`、`warmup_converge|graph_edge_total`、`八 pass|eight pass|8 pass`。
 
 ## 六、裁定
 
@@ -182,10 +183,11 @@
 - 已建的 AGE 图（`lingtai` 图）与 Neo4j 镜像不再被读写；扩展与数据留在实例上，不在本批清理。
 - webhook 订阅的种类选择器仍列着已退役的 `dream.link`（目录项为旧事件的标题而保留，处理方式同批 A / B 的 `retired` 标记欠账）。
 - 实体图仍在关系表上（递归 CTE），没有图数据库承载；与 Graphiti 一类产品的差距在此，不在本批。
-- 在跑的测试实例 `lingtai-pg17-all` 仍是带 AGE 的旧镜像；镜像定义改了不重建实例。
+- 在跑的测试实例 `lingtai-pg17-all` 与仓库里的镜像定义都仍带 AGE；测试矩阵不再使用 AGE 库（镜像定义去 AGE 待一次构建验证，见欠账）。
 
 **欠账候选（不并入本批）**
 
+- **`environments/pg17-all/` 的镜像定义去 AGE**：改动本身很小（删 AGE 源码编译与 `build-essential` 等构建依赖，同目录 compose 里一句过时的 AGE 注释一并改），但验证要对新定义跑一次 `docker build`，构建要读 `build/` 下的 deb 产物——本轮执行环境的权限规则拒绝读 `build` 目录。触发条件：用户侧对改后的定义跑通一次构建。
 - **`memory_edges` 整表 DROP**：给存量一个版本的缓冲后，在下一版 schema 里连同 purge / 合规清除的删行一并移除。触发条件：本批合入后的下一个 schema 版本号变更。
 - **实体图的图数据库承载**：触发条件是实体邻域查询在真实数据量上成为瓶颈（先量 `entity_neighborhood` 的 P95）。
 - **种类目录的 `retired` 标记**：与批 A / B 的同一条合并。
