@@ -59,7 +59,7 @@
 | `server.cookie_secure` | false | 登录 cookie Secure 标记：`true` 时登录 cookie（`?token=` 换发与 `/login` 表单两流）追加 `Secure`，供 HTTPS（TLS 终结/反代）部署用；纯 HTTP 勿开（浏览器拒收 Secure cookie，登录失效）。见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5 |
 | `server.rate_limit_per_min` | 0（关） | per-user 限流——机制见 §1.1 |
 | `server.rate_limit_anon_per_min` | 0（关） | 匿名限流：只限流三通道均无凭据的请求，且只罩程序化前缀 `/api` `/mcp` `/oauth` `/.well-known`（UI 静态面透传——浏览器加载 css/js 永不被限流）；机制与 per-user 限流同款（60s 固定窗 / 429 + 响应头），键为**客户端 IP**——缺省取连接的对端地址；反代网段列入 `server.trusted_proxies` 后取反代在 `X-Forwarded-For` 里转发的客户端地址（见下一行）。仅在鉴权开启（`server.auth_token` 在场）时挂载——该层包在鉴权中间件外层，无鉴权部署没有这层中间件。依赖 peer 地址扩展——真实 serve 恒挂载；无扩展的进程内测试 fail-open 放行。429 命中数在 stats `auth.anon_throttled` 浮现 |
-| `server.trusted_proxies` | `[]`（关） | 受信反代网段——CIDR（如 `10.0.0.0/8`），或单个地址（仅该主机）。空（缺省）= 不读转发头，直连客户端无法自选限流键。对端地址落在列出的网段内时，匿名限流改按 `X-Forwarded-For` 取键：自右向左取第一个不在受信网段内的地址为客户端（多级代理 CDN → nginx → 灵台的链路同样成立，前提是每一级代理的地址都列入名单；客户端自填在左侧的条目不采信）。头缺失、含无法解析的条目或整条链皆受信时回落到对端地址。仅匿名限流消费该键（per-user 窗按 token 计）。反代须追加该头（nginx：`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`）。**名单里只写链路上各个代理的地址——落在名单内的地址可以任选限流键，切勿图省事写成全部内网段**（内网客户端会落进受信集合，它自填的条目会被采信）。多级代理漏列某一级时，那一级的地址就成了键：经它来的客户端共用一个窗。IPv4 映射写法（`::ffff:10.0.0.0/104`）同样认：归一成 IPv4、前缀减 96；前缀小于 96 的映射网段盖不住 IPv4 部分，启动即报错。写错的项启动即报错，指名键与原值 |
+| `server.trusted_proxies` | `[]`（关） | 受信反代网段——CIDR（如 `10.0.0.0/8`），或单个地址（仅该主机）。空（缺省）= 不读转发头，直连客户端无法自选限流键。对端地址落在列出的网段内时，匿名限流改按 `X-Forwarded-For` 取键：自右向左取第一个不在受信网段内的地址为客户端（多级代理 CDN → nginx → 灵台的链路同样成立，前提是每一级代理的地址都列入名单；客户端自填在左侧的条目不采信）。头缺失、含无法解析的条目或整条链皆受信时回落到对端地址。匿名限流与失败登录限流的地址维度（§2.1）消费该键（per-user 窗按 token 计）。反代须追加该头（nginx：`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`）。**名单里只写链路上各个代理的地址——落在名单内的地址可以任选限流键（放到登录面上就是：换键绕过地址维度，或者把失败登录记到别人的地址上、把那个地址挡在登录页外），切勿图省事写成全部内网段**（内网客户端会落进受信集合，它自填的条目会被采信）。多级代理漏列某一级时，那一级的地址就成了键：经它来的客户端共用一个窗。IPv4 映射写法（`::ffff:10.0.0.0/104`）同样认：归一成 IPv4、前缀减 96；前缀小于 96 的映射网段盖不住 IPv4 部分，启动即报错。写错的项启动即报错，指名键与原值 |
 | `server.metrics_enabled` | true | Prometheus `/metrics` 端点：`true` 安装全局 metrics recorder 并挂载 `GET /metrics`（Prometheus 文本格式；鉴权开时无凭据 401，与 `/api/*` 同款）；`false` 不安装、路由不挂载（404 形态）。指标族与基数守卫见 [docs/api.md](api.zh-CN.md) §1.7。计数器进程生命周期——重启 reset 由抓取端 `rate()` 处理 |
 
 最小定制示例（完整注释键字典见 `config.example.toml`）：
@@ -86,7 +86,7 @@ bind = "0.0.0.0:8420"
 - 响应形态与响应头与 per-user 限流一致；每次 429 递增 stats `auth.anon_throttled` 计数。
 - **0 = 关**（缺省）——匿名限流器根本不构造，零漂移。鉴权关闭（`server.auth_token` 缺席）时无论取值都不挂载——该层包在鉴权中间件外层。
 
-认证失败可观测性同栈搭载（无配置键）：鉴权开启时，对**确实携带** token 的请求答 401 会落一条节流的 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`，重复计入 `count`，token 本体永不出现）；活窗总数在 stats `auth.invalid_token_5m` 浮现。错口令登录另行计数与审计——见 §2.1 的 `auth.ldap.login_*` 键。
+认证失败可观测性同栈搭载（无配置键）：鉴权开启时，对**确实携带** token 的请求答 401 会落一条节流的 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`，重复计入 `count`，token 本体永不出现）；活窗总数在 stats `auth.invalid_token_5m` 浮现。错口令登录另行计数与审计——见 §2.1 的 `auth.ldap.login_*` 键；`POST /api/auth/login` 自己答的 401 就是口令错，不会记成无效 token，也不进这个计数。
 
 ## 2. 认证（[auth] / [auth.ldap] / [auth.oauth]）
 
@@ -119,7 +119,7 @@ bind = "0.0.0.0:8420"
 | `auth.ldap.user_base` | 无 | 用户搜索基 DN（搜索形态必备，规则 3） |
 | `auth.ldap.user_filter` | 无 | 用户搜索过滤器，`{login}` 占位，如 `(&(objectClass=person)(uid={login}))`（搜索形态必备，规则 3） |
 | `auth.ldap.login_max_failures_per_account` | 10 | 失败登录限流·账号维度：同一账号在 `login_window_secs` 内被接受的错口令次数（登录面与来源地址合并计）；超过后登录答 429、不再外呼 LDAP，直到最早一次失败出窗；`0` = 该维度关 |
-| `auth.ldap.login_max_failures_per_ip` | 30 | 失败登录限流·地址维度：同一客户端地址在 `login_window_secs` 内被接受的错口令次数（账号合并计——针对撞库喷洒）；`0` = 该维度关；取不到对端地址时不起作用 |
+| `auth.ldap.login_max_failures_per_ip` | 30 | 失败登录限流·地址维度：同一客户端地址在 `login_window_secs` 内被接受的错口令次数（账号合并计——针对口令喷洒）；`0` = 该维度关；取不到对端地址时不起作用 |
 | `auth.ldap.login_window_secs` | 900 | 两个维度的滑动窗秒数；任一阈值大于 0 时须在 1..86400（规则 7） |
 
 **启动校验七条（fail-fast——配置错误不得静默放行）**：
@@ -134,11 +134,11 @@ bind = "0.0.0.0:8420"
 
 **失败登录限流**——上面三行 `auth.ldap.login_*` 键，本段配置后缺省即开：
 
-- 错口令登录在滑动窗内按两个独立维度计数：**按账号**（跨来源地址）与**按客户端地址**（跨账号）。任一维度到阈值后，`POST /api/auth/login` 答 429（`Retry-After` 带等待秒数）、`POST /login` 表单答错误横幅，并且**不再外呼 LDAP**，直到最早一次被计的失败出窗。两个面共用计数；CLI 走 REST。
-- 只有 LDAP 的错凭据应答计数（空口令也算）。上游不可达、用户名不过白名单、账号被禁用都不计——LDAP 故障不能让恢复时所有人都进不来。登录成功清掉该账号的失败，不清地址上的。
-- 每次真做了校验的失败落一条 `user.login_failed` 审计事件——payload `{reason:"invalid_credentials", username, ip, face, blocked}`，actor `anonymous`，绝不含口令；跨过阈值的那一次标 `blocked: true`。被拒的尝试既不计数也不落事件。两个阈值都配 0 时事件照落。
-- 客户端地址沿用匿名限流的规则：取 TCP 对端；`[server] trusted_proxies`（§1.2）列入反代网段后取第一个非受信的 `X-Forwarded-For` 条目。取不到对端地址时只有账号维度生效。
-- 计数在进程内存里——重启即清，每个 api 副本各计各的窗。账号维度谁都能触发（知道用户名就行）；可用性更要紧的部署把 `login_max_failures_per_account = 0` 配上，只留地址维度。
+- 错口令登录在滑动窗内按两个独立维度计数：**按账号**（跨来源地址）与**按客户端地址**（跨账号）。任一维度到阈值后，`POST /api/auth/login` 答 429（`Retry-After` 带等待秒数）、`POST /login` 表单答错误横幅，并且**不再外呼 LDAP**，直到最早一次被计的失败出窗。判定与占位是同一步——并发突发时真去验凭证的次数也不会超过阈值。两个面共用计数；CLI 走 REST。
+- 只有 LDAP 的错凭据应答计数（空口令也算）。上游不可达、用户名不过白名单、账号被禁用都不计——LDAP 故障不能让恢复时所有人都进不来。凭证验证通过即清掉该账号的失败（包括随后因账号被禁用而答 403 的情形），不清地址上的。
+- 每次真做了校验的失败落一条 `user.login_failed` 审计事件——payload `{reason:"invalid_credentials", username, ip, face, blocked_by}`——取不到对端地址时 `ip` 为 `null`，`face` 取 `rest` 或 `form`，`blocked_by` 列出这次失败正好推到阈值的维度（`account` / `ip`，多数时候为空）——actor `anonymous`，绝不含口令。被拒的尝试既不计数也不落事件。两个阈值都配 0 时事件照落。
+- 客户端地址沿用匿名限流的规则：取 TCP 对端；`[server] trusted_proxies`（§1 表）列入反代网段后，自右向左取第一个非受信的 `X-Forwarded-For` 条目。取不到对端地址时只有账号维度生效。
+- 计数在进程内存里——重启即清，每个 api 副本各计各的窗。账号维度谁都能触发（知道用户名就行）；可用性更要紧的部署把 `login_max_failures_per_account = 0` 配上，只留地址维度。目录自身有锁定策略时，账号阈值宜配在它的锁定阈值之下（问目录管理员——常见产品的缺省值这里没有核实）：相等或更高时 429 来得比目录锁定晚，限流就保护不了账号不被目录锁。
 
 LDAP 登录行为（管道/JIT 建号/多 token）见 [docs/architecture.zh-CN.md](architecture.zh-CN.md) §4.1 / §4.2；登录三面见 [docs/api.zh-CN.md](api.zh-CN.md)。
 

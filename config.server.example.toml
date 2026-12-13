@@ -51,7 +51,7 @@ rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101；�
                             # 封顶仍请配在反代上。
 # trusted_proxies = ["127.0.0.1"]  # 受信反代网段（CIDR 或单个地址）：非
                             # 空时来自这些网段的连接按 X-Forwarded-For
-                            # 取客户端地址（匿名限流的键）；缺省空 = 不
+                            # 取客户端地址（匿名限流与登录限流的键）；缺省空 = 不
                             # 读转发头。反代须追加该头（nginx：
                             # proxy_set_header X-Forwarded-For
                             # $proxy_add_x_forwarded_for;）。名单里只写链

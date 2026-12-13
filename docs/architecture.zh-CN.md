@@ -196,12 +196,12 @@ lingtai/
 │   │   │                #   validate_ldap（ldap3 rustls 栈；一次
 │   │   │                #   验证一条新连接，整体期限罩）
 │   │   ├── login.rs        #   login_core——六步登录管道
-│   │   │                #   （404→422→400→401→503→403 错序即
+│   │   │                #   （404→422→400→429→401→503→403 错序即
 │   │   │                #   漏洞；三面共用；LoginCtx 状态面由
 │   │   │                #   组合根装配）
 │   │   ├── login_throttle.rs #  失败登录限流计数件：按账号 / 按客户端
-│   │   │                #   地址两个维度的滑动窗（策略 + 判定 +
-│   │   │                #   失败计数；login_core 消费）
+│   │   │                #   地址两个维度的滑动窗（策略 + 占位与
+│   │   │                #   落定 + 失败计数；login_core 消费）
 │   │   ├── middleware.rs   #   auth_mw 九段→AuthStep 显式有序链
 │   │   │                #   （default_chain 装配序单点、auth_mw 薄
 │   │   │                #   编排）+ PUBLIC_PATHS（挂载/放行同源）
@@ -745,7 +745,7 @@ MCP OAuth   = JWT 第五通道（AS 判登录态依赖前三）
 - bootstrap token 比较为常量时间 XOR fold；users 表路径是对 user_tokens 的 sha256 等值查（空呈递早退，省一次探测）。同 token 同时命中两个来源时，启动只打 **warn 不中断**（bootstrap 优先，2^256 理论上不可达）；空串 auth_token 启动报错（配置错误不得静默）。
 - username 白名单 `^[a-z0-9][a-z0-9_-]{0,31}$`（禁冒号——scope 定界符）；保留名 `default` 不可建；bootstrap token 白名单 `[A-Za-z0-9-._~+/=]`（用户 token 服务端生成恒 hex，天然合规）。
 - **401（未认证）/ 403（已认证无权）** 语义严格区分。
-- **已认证但无档案**：bootstrap 身份恒无 `users` 行（保留名），自助面把它当有效凭据对待——`GET /api/me/profile` → 200 + `has_profile: false`，`PATCH` → 404（零写入、零审计）；`/app/profile` 显示说明而不是编辑表单。于是有效 token 永远不会被记成 `user.login_failed`——那条审计只留给真正无效的 token。
+- **已认证但无档案**：bootstrap 身份恒无 `users` 行（保留名），自助面把它当有效凭据对待——`GET /api/me/profile` → 200 + `has_profile: false`，`PATCH` → 404（零写入、零审计）；`/app/profile` 显示说明而不是编辑表单。于是有效 token 永远不会被记成 `user.login_failed` 的无效 token 形态——该形态只留给真正无效的 token（错口令形态见 §4.2）。
 - **根本没有身份（鉴权关闭，缺省形态）**：`/api/me/*` 照旧答 401（身份绑定面，无身份即无「本人」）。工作台每页判一次形态（`/api/me/profile` 401 而 `/api/stats` 匿名可读），从侧栏摘掉「个人设置」入口；直开 `/app/profile` 显示说明而不是跳 `/login`——该形态下没有这条路由，通用的 401 分流以前会把人落到空白 404。
 - **同事姓名**：`GET /api/me/peers` → `{peers: [{username, display_name}]}`——本人加本人所在团队的成员（按用户名排序；`display_name` 未填为 null，界面回落用户名）。成员关系对成员本就可见（团队页即成员清单），故这不是全量用户目录——他队成员与陌生用户不出面；身份绑定（鉴权关闭时 401）。
 - 凭据生效时机：bootstrap 改配置后重启生效；用户 token 的建/签发/吊销/禁用/启用**即时生效**（无重启）。`reset-token` = 吊销该用户**全部** token 并发一枚新（多 token 下「重置 = 吊销全部」的语义保持成立）。
@@ -762,8 +762,8 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 通过 → JIT 建号（审计 `user.created`）或继续；token 32 字节 hex、sha256 入 user_tokens，审计 `user.ldap_login` + `user.token_issued`。
 - GET `/login` 恒 303 到静态登录页 `/app/login`：配置了 `[auth.ldap]` 时为用户名+密码表单（零 JS 表单 POST 回 `/login`——无 CSRF token；**登录 CSRF** 以拒绝跨站提交闭合：请求带 `Sec-Fetch-Site: cross-site`（现行浏览器对由其他站点发起的请求都会带）即在解析表单、验证凭证之前拒绝——303 回登录页带错误横幅，不下发 cookie；不带该头的客户端不受影响；成功 Set-Cookie + 302 `/`）；未配置时为 token 提示模式（`?notice=token`）。POST 按呈递分岔——无凭证落既有 401、带有效凭证穿到 handler 404；既有 `?token=` 换 cookie 流不变。
 - CLI `lingtai login [--label]` 隐藏读密码（或 `LINGTAI_PASSWORD` env），token 写 `[client] auth_token`，stdout 只打尾 4 位。
-- 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）。每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。**失败登录审计姿态**：对确实携带 token 的请求答 401 落 `user.login_failed` 事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`——sha256 前缀，绝不含 token 本体；重复计入 `count`）；口令错的登录在每个面（REST、表单、经 REST 的 CLI）每做一次校验落一条 `user.login_failed`（payload `{reason:"invalid_credentials", username, ip, face, blocked}`，actor `anonymous`，绝不含口令）；被失败登录限流拒绝的尝试不落事件（没有做凭证校验——刷请求刷不爆审计）。
-- **失败登录限流**（`[auth.ldap]` 的 `login_*` 键，缺省即开）：错口令失败在滑动窗内按两个独立维度计数——按客户端地址（跨账号）、按账号（跨地址）。任一维度到阈值后，登录答 429（REST）或表单错误横幅（303），并且**不再外呼 LDAP**，直到最早一次失败出窗（没有永久锁定——拦截自行衰减，此后每窗放行次数 = 窗长 ÷ 阈值）。只有 LDAP 的错凭据应答计数：上游不可达、用户名不合法、账号被禁用都不计；登录成功清掉该账号的失败，不清地址上的；被拒的尝试既不计数也不落事件。客户端地址沿用匿名限流的规则（`[server] trusted_proxies`）；取不到对端地址时只有账号维度生效。状态在进程内（重启即清）——边界记在 §10。
+- 密码处理（LDAP 面）：不进日志、不进 argv、不进审计 payload 与错误体（503 通用文案）。每登录新建一条 LDAP 连接用后即弃（无池化），超时缺省 5s。**失败登录审计姿态**：对确实携带 token 的请求答 401 落 `user.login_failed` 事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`——sha256 前缀，绝不含 token 本体；重复计入 `count`）；口令错的登录在每个面（REST、表单、经 REST 的 CLI）每做一次校验落一条 `user.login_failed`（payload `{reason:"invalid_credentials", username, ip, face, blocked_by}`，actor `anonymous`，绝不含口令）；被失败登录限流拒绝的尝试不落事件（没有做凭证校验——刷请求刷不爆审计）。
+- **失败登录限流**（`[auth.ldap]` 的 `login_*` 键，缺省即开）：错口令失败在滑动窗内按两个独立维度计数——按客户端地址（跨账号）、按账号（跨地址）。任一维度到阈值后，登录答 429（REST）或表单错误横幅（303），并且**不再外呼 LDAP**，直到最早一次失败出窗（没有永久锁定——拦截自行衰减，每出窗一次旧失败才腾出一个名额；任一窗长内至多放行阈值次）。判定与占位是同一步——并发突发时真去验凭证的次数也不会超过阈值。。只有 LDAP 的错凭据应答计数：上游不可达、用户名不合法、账号被禁用都不计；凭证验证通过即清掉该账号的失败（包括随后因账号被禁用而答 403 的情形），不清地址上的；被拒的尝试既不计数也不落事件。客户端地址沿用匿名限流的规则（`[server] trusted_proxies`）；取不到对端地址时只有账号维度生效。状态在进程内（重启即清）——边界记在 §10。
 
 ### 4.3 用户管理面
 
@@ -1337,7 +1337,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 
 events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UPDATE 与 §7.8 的分级保留白名单 DELETE：dream 各 pass、审核动作、ACL 变更、门禁拦截、用户生命周期与登录事件等全量记录（kind/actor/payload/at）；`/api/stats` 与 UI `/app/stats`、`/app/review` 消费。
 
-- 用户面十二类 `user.*`（枚举与 payload 键见 §4.3；token 本身任何 payload 不出现）。**失败登录审计姿态**：对确实携带 token 的请求答 401 落 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`；指纹为 sha256 前缀，绝不含 token 本体；重复计入 `count` 字段，活窗总数经 stats `auth.invalid_token_5m` 读出）——暴力破解**可见性**而不产生事件洪水。自失败登录限流起，同一 kind 另承载**真做了校验的错口令登录**各一条（`reason:"invalid_credentials"`，payload `{username, ip, face, blocked}`——§4.2），任何登录面的错凭据应答都不再是无事件的；被限流拒绝的尝试（429）不落行。深度稽查仍归 LDAP 服务器（§4.2）。
+- 用户面十二类 `user.*`（枚举与 payload 键见 §4.3；token 本身任何 payload 不出现）。**失败登录审计姿态**：对确实携带 token 的请求答 401 落 `user.login_failed` 审计事件——每 token 指纹每 5 分钟窗至多一条（payload `{reason:"invalid_token", count, token_fingerprint}`；指纹为 sha256 前缀，绝不含 token 本体；重复计入 `count` 字段，活窗总数经 stats `auth.invalid_token_5m` 读出）——暴力破解**可见性**而不产生事件洪水。自失败登录限流起，同一 kind 另承载**真做了校验的错口令登录**各一条（`reason:"invalid_credentials"`，payload `{username, ip, face, blocked_by}`——§4.2），任何登录面的错凭据应答都不再是无事件的；被限流拒绝的尝试（429）不落行。深度稽查仍归 LDAP 服务器（§4.2）。
 - 两处记档的例外：purge 匿名化改写（§8.3——一条 UPDATE；幂等、其余 kind 的 payload 不动）与分级保留白名单 DELETE（§7.8——只删 `[events_retention] retire_days` 列入的 kind，逐有清理的 kind 落 `events.pruned` 自审计）；其余 kind 与其余路径的 append-only 契约逐字保持。
 - 第十类 kind `user.purged` 即 purge 的 tombstone（§8.3）；第十一/十二类为 `user.profile_updated` / `user.login_failed`（§4.3）。
 - **状态事件**：`memories.approved` / `memories.invalidated` 由 `Lingtai::set_status` 落——无论调用方（REST status 面、UI 按钮、dream 的矛盾/仲裁翻转），审计行都经该咽喉落定，payload `{memory_id, reason, confidence}`——但并非仅此一处：dream 各 pass 的产物直接 active 时自行追加 `memories.approved`（encode / upgrade / profile / promote L1 与 L2 / audit / cross_check），`ledger.rs` 的 capture Rewrite 联动另追加一条 `memories.invalidated`（`{machine, session, memory_ids, overflow}`，§5.1）。stats invalidation 分列按 `actor`（"dream" vs 人工）与 reason 落款前缀推导，不靠另立事件 kind。
@@ -1375,7 +1375,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 抹除是**分层**的（GDPR 通行形态）：
   - 个人数据本体**物理删**（`personal:<u>` 子树：记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱；full 档加 transcripts + handoffs；显式级联表序单源在 `purge_ir.rs`——FK 依赖序一份清单两后端循环，方言占位差异经与 §2.1 同一 `Dialect` 消解）；
   - **共享资产不删**（project/team scope 保持——即使源自该用户，晋升后是团队资产）；
-  - events 审计流**purge 恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键（含错口令 `user.login_failed` 行的 `username`；该 kind 不带此键的行跳过）改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）。
+  - events 审计流**purge 恒不删、只匿名化**——`actor` 与白名单 `user.*` 族 payload 的 username 键（含错口令 `user.login_failed` 行的 `username`；该 kind 不带此键的行跳过；这些行上的 `ip` 原样保留——第一个带客户端地址的 `user.*` payload）改写为 `human:purged:<sha256(username)[..8]>`（同人同标识、不可逆、可区分）。
 - 该匿名化 UPDATE 是 **append-only events 表上唯一的 UPDATE 面**（唯一的另一处受控变更是 §7.8 的分级保留 DELETE），§3.1/§8.1 如实记档（GDPR Art.30 处理记录是义务——删审计反而违约）。幸存共享 scope 版本链的 actor 同款匿名化。
 - 两档都会顺带清掉该用户的 **owner 键缓存族**，不计入 tombstone：`gen_cache` 中 `l0:o=<u>:` 前缀族的 L0 摘要，以及逐 owner 的 `dream_state` 键（`enc:o:<u>` ∪ 其 `:t:<machine>:<session>` 会话子键、`pf:o:<u>` / `lk:o:<u>` / `ent:o:<u>`）。全局键（`feedback_cursor`、遗留的 `decay_cursor`、迁移前遗留键）与记忆 id 族 memo（`ug:`/`nm:`/`mj:`/`pv:`/`gv:`）不动。
 - 事务末落 `user.purged` **tombstone** 事件（actor = 操作超管；payload = scope + 十一键 counts + username_purged）——「抹除发生过」的自证。
@@ -1470,9 +1470,11 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - 计数在进程内存里——重启即清，每个 api 副本各计各的窗（全局上限交给反向代理 / 网关）；
   - 账号维度谁都能触发（知道用户名就行，即锁定式 DoS）——要可用性就配 `login_max_failures_per_account = 0`；
   - 反代之后地址维度依赖 `[server] trusted_proxies`，否则所有客户端共用反代那一个窗；
-  - 计数发生在 LDAP 应答之后，并发突发时外呼次数可超出阈值至多一个突发的量；
-  - 被拒的尝试不逐条审计——只有跨过阈值的那一次落事件，标 `blocked`；
-  - 每次真校验的失败落一行审计，行数随来源地址数增长（缺省阈值下每个地址每小时至多 120 行）——长期暴露的部署可以把 `"user.login_failed"` 列进 `[events_retention] retire_days`（§7.8）。
+  - 滑动窗限的是速率不是累计——账号可以一直按「每窗阈值次」的节奏被猜，没有累计上限（NIST SP 800-63B-4 要求同一账号连续失败不超过 100 次即停用认证器；永久锁定需要找回流程，灵台没有）；
+  - IPv6 不按 /64 归并——客户端在自己的网段里轮换地址，每次都是一个新地址窗，只剩账号维度管它（与匿名限流相同）；
+  - 转发头只读单条 `X-Forwarded-For`，任一条目无法解析即整头作废（回落对端地址）——继承自匿名限流，现在同时决定限流的地址键与审计行的 `ip`；
+  - 被拒的尝试不落审计行——拦截生效的唯一痕迹是把那个维度推到阈值的失败上的 `blocked_by`；此后被拒了多少次没有任何记录（OWASP 要求锁定事件留痕并复核——递延）；
+  - 每次真校验的失败落一行审计，行数随来源地址数增长（缺省阈值下每个地址每小时至多 120 行）——长期暴露的部署可以把 `"user.login_failed"` 列进 `[events_retention] retire_days`（§7.8）。行上的 `ip` 在按人抹除后保留（§8.3）。
 - **实体图谱**：
   - 实体合并即 §7 三级判同（canonical 精确 → 别名精确 → 保守批量 LLM 判同；别名存于 entity_aliases，canonical 名永不改）；
   - 判同误合有**人工纠错面**：REST 实体管理四件（`/api/entities` 清单/详情 + 别名 link/unlink，Reader 读 / Writer link / Admin unlink，审计 `entities.alias_linked`/`entities.alias_unlinked`）只修别名表——实体本体删除与跨实体合并不在范围内（底账事实原则；误合当时的 `dream.entity` 事件与计数痕迹是历史、不改写）；判同质量仍依赖 LLM 的保守判定规则（`ea:` memo 防抖动）；
