@@ -945,7 +945,11 @@ async fn drain_with(
             };
             match handle(&ctx, &claimed, &rec, &mut backoff, round_cut, pause).await? {
                 Disposition::Delivered(n) => {
-                    rep.delivered += 1;
+                    // 没有可送的段 = 没东西可送（空会话）：移出待发，但不算
+                    // 送达——它没发过一个请求，证明不了服务端是好的
+                    if n > 0 {
+                        rep.delivered += 1;
+                    }
                     rep.segments += n;
                 }
                 Disposition::Failed => rep.failed += 1,

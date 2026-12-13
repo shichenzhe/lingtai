@@ -1914,6 +1914,47 @@ async fn a_directory_in_the_legacy_outbox_is_left_alone() {
     srv.verify().await;
 }
 
+/// 没有可送的段的记录（空会话文件）：没东西可送，移出待发——但它没发
+/// 过一个请求，证明不了服务端是好的，同一回里放弃的记录不能因为它被计次。
+#[tokio::test]
+async fn an_empty_session_is_not_evidence_that_the_server_is_up() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let empty = tmp.path().join("empty.jsonl");
+    std::fs::write(&empty, "").unwrap();
+    spool.enqueue(&rec(&empty, "2026-12-13T01:05:00Z")).unwrap();
+    let sick = transcript(
+        tmp.path(),
+        "sick.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    spool.enqueue(&rec(&sick, "2026-12-13T01:06:00Z")).unwrap();
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (rep.delivered, rep.failed, rep.pending),
+        (0, 0, 1),
+        "空会话移出待发，不算送达"
+    );
+    assert!(stored(&spool, &empty).is_none());
+    let s = stored(&spool, &sick).unwrap();
+    assert!(
+        s.given_up && s.confirmed_giveups == 0,
+        "空会话不是证据：{s:?}"
+    );
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
