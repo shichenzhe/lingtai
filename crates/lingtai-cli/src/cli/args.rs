@@ -102,6 +102,24 @@ pub enum MemoryCommand {
 pub enum SessionCommand {
     /// Agent session 历史导入（多 Agent 采集；--dry-run 只打印摘要）
     Ingest(IngestArgs),
+    /// 会话结束 hook 的待发队列（登记 / 唤起后台投递 / 前台投递 / 看状态）
+    Flush {
+        /// 供 hook 调用：读 stdin 的 hook JSON、登记、起后台投递，随即退出
+        #[arg(long, conflicts_with_all = ["spawn", "drain", "status"])]
+        enqueue: bool,
+        /// 起后台投递后立即返回（供 session-start hook 与手工触发）
+        #[arg(long, conflicts_with_all = ["drain", "status"])]
+        spawn: bool,
+        /// 前台投递直到队列空或瞬时失败放弃，打一行摘要（排障与定时任务）
+        #[arg(long, conflicts_with = "status")]
+        drain: bool,
+        /// 打印待发数、失败数、最旧一条的登记时间（不带任何开关时也是它）
+        #[arg(long)]
+        status: bool,
+        /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）

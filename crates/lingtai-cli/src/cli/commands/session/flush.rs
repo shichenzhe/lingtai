@@ -4,7 +4,7 @@
 //! 脱敏、切段、逐段带 `at` 上送，与 `session ingest` 同一段代码。
 
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,6 +12,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::commands::session::ingest::{HTTP_TIMEOUT, segment_body, segments_of};
+use crate::cli::i18n::{ct, ctf};
+use crate::config::settings::resolve_client;
 use lingtai_ingest::adapters::claude_code::ClaudeCodeAdapter;
 use lingtai_ingest::extract::{IngestSegment, machine_name};
 
@@ -554,6 +556,128 @@ pub(crate) async fn drain(
     rep.failed += legacy_failed;
     rep.pending = spool.pending()?.len();
     Ok(Some(rep))
+}
+
+/// 待发记录封顶条数（超限丢最旧并告警；记录只是指针，通常到不了）。
+pub(crate) const MAX_PENDING: usize = 1000;
+
+/// `lingtai session flush` 的旗标。
+pub(crate) struct FlushArgs {
+    pub enqueue: bool,
+    pub spawn: bool,
+    pub drain: bool,
+    pub status: bool,
+    pub config: Option<PathBuf>,
+}
+
+/// 待发队列目录：`~/.lingtai/spool/`。
+pub(crate) fn spool_dir(home: &Path) -> PathBuf {
+    home.join(".lingtai").join("spool")
+}
+
+/// 命令入口。`--enqueue` 是 hook 路径：只做「读 stdin + 写一个小文件 + 起
+/// 后台进程」，不读会话文件、不碰网络；其余三个形态都在前台。
+pub fn execute(a: FlushArgs) -> Result<()> {
+    let home = dirs::home_dir().context("无法确定家目录（HOME）")?;
+    let spool = Spool::new(spool_dir(&home));
+    let exe = || std::env::current_exe().context("取当前可执行文件路径失败");
+    if a.enqueue {
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .context("读取 hook 输入失败")?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        if let Some(rec) = record_from_hook_input(&input, &cwd, &now_rfc3339()) {
+            spool.enqueue(&rec)?;
+            if let Err(e) = spool.trim_oldest(MAX_PENDING) {
+                tracing::warn!(error = %e, "session flush：待发队列封顶检查失败");
+            }
+        }
+        // 唤起失败不影响登记：记录已在盘上，下次会话开始或结束再来
+        if let Err(e) = exe().and_then(|exe| spawn_drainer(&exe)) {
+            tracing::warn!(error = %e, "session flush：唤起后台投递失败");
+        }
+        return Ok(());
+    }
+    if a.spawn {
+        return spawn_drainer(&exe()?);
+    }
+    if a.status {
+        return print_status(&spool);
+    }
+    if a.drain {
+        let client = resolve_client(a.config.as_deref())?;
+        let base = reqwest::Url::parse(&client.server_url)
+            .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
+        let auth = client.effective_auth_token().map(str::to_string);
+        let rt = tokio::runtime::Runtime::new()?;
+        let Some(rep) = rt.block_on(drain(
+            &spool,
+            &base,
+            auth.as_deref(),
+            &mut std::thread::sleep,
+        ))?
+        else {
+            println!("{}", ct("flush.busy"));
+            return Ok(());
+        };
+        println!(
+            "{}",
+            ctf(
+                "flush.summary",
+                &[
+                    ("delivered", &rep.delivered.to_string()),
+                    ("segments", &rep.segments.to_string()),
+                    ("failed", &rep.failed.to_string()),
+                    ("legacy", &rep.legacy.to_string()),
+                    ("pending", &rep.pending.to_string()),
+                ],
+            )
+        );
+        return Ok(());
+    }
+    print_status(&spool)
+}
+
+/// 看状态：待发数、失败数、最旧一条的登记时刻（不带开关时也是它）。
+fn print_status(spool: &Spool) -> Result<()> {
+    let (pending, failed, oldest) = spool.counts()?;
+    println!(
+        "{}",
+        ctf(
+            "flush.status",
+            &[
+                ("pending", &pending.to_string()),
+                ("failed", &failed.to_string()),
+                ("oldest", oldest.as_deref().unwrap_or("-")),
+            ],
+        )
+    );
+    Ok(())
+}
+
+/// 把命令设成「脱离」形态：自成进程组、stdio 全接空、不等待。hook 进程
+/// 退出、被取消或被按进程组杀，都碰不到它；它也不持有 hook 的任何管道
+/// （官方参考：后台程序不重定向 stdout / stderr 的话，hook 要等它结束）。
+pub(crate) fn detach(cmd: &mut std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+}
+
+/// 唤起后台投递进程（同一个可执行文件的 `session flush --drain`）；它拿不到
+/// 锁（已有实例）就立即退出。
+pub(crate) fn spawn_drainer(exe: &Path) -> Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["session", "flush", "--drain"]);
+    detach(&mut cmd);
+    cmd.spawn().context("起后台投递进程失败")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1202,5 +1326,42 @@ mod tests {
             content.contains("late line"),
             "等一拍之后才送，最后一行没丢：{content:?}"
         );
+    }
+
+    /// `detach` 起的子进程自成进程组：hook 进程被按进程组杀也碰不到它。
+    #[cfg(unix)]
+    #[test]
+    fn detached_child_gets_its_own_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", r#"echo $$ > "$1"; exec sleep 30"#, "sh"])
+            .arg(&pid_file);
+        detach(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(s) = fs::read_to_string(&pid_file)
+                && !s.trim().is_empty()
+            {
+                break s.trim().to_string();
+            }
+            assert!(std::time::Instant::now() < deadline, "子进程没起来");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let pgid = std::process::Command::new("ps")
+            .args(["-o", "pgid=", "-p", &pid])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&pgid.stdout).trim(),
+            pid,
+            "自成进程组，不挂在唤起方那一组"
+        );
+        std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .unwrap();
+        let _ = child.wait();
     }
 }
