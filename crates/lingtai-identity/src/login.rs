@@ -11,8 +11,12 @@
 //! 2. body 缺 username/password → 422（serde 拒收，壳面收值）；
 //! 3. username 白名单（`user_create_validate`——与建号面同口径，先于
 //!    LDAP 外呼）→ 400；
-//! 4. LDAP 验证（[`crate::ldap::LdapVerifier`]，装配注入）：凭据错
-//!    → 401；上游不可达/超时 → 503（对称 L0「上游错如实 503」——通用
+//! 4. 登录失败限流（[`crate::login_throttle`]，白名单之后、外呼之前）与
+//!    LDAP 验证（[`crate::ldap::LdapVerifier`]，装配注入）：地址与账号
+//!    两个维度在窗内的失败数任一到阈值 → 429——这次不验凭证、不记账
+//!    （被拒的尝试若记账，刷请求就能把封期无限续下去）；没到阈值才外呼，
+//!    凭据错 → 401（计入限流、落审计 `user.login_failed`；登录成功清该
+//!    账号的失败）；上游不可达/超时 → 503（对称 L0「上游错如实 503」——通用
 //!    文案，细节只进服务端日志）；
 //! 5. users 表：disabled → 403（拒登不自动恢复）；不存在 → JIT 建号
 //!    （恒非超管，首枚令牌即登录令牌——create_user 单事务原子）+ 审计
@@ -31,10 +35,14 @@
 //!
 //! 安全铁则：密码三不进——不进日志、不进审计事件
 //! payload（payload 只含 username + label [+ 生效时的 expires_in_secs]）、
-//! 不进错误消息（503 通用文案）；失败登录不记审计事件（暴力破解审计归
-//! LDAP 服务器日志。边界如实记录，不做虚假承诺）。
+//! 不进错误消息（503 通用文案）。凭据错的失败落审计 `user.login_failed`
+//! （payload 只含被尝试的用户名、客户端地址、入口面与是否已到阈值；
+//! actor = anonymous——身份没被证实）；上游不可达、用户名不合法、账号
+//! 被禁用都不算「猜口令失败」，不计数、不落这条事件。
 
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use lingtai_store::Store;
 use lingtai_store::backend::StoreBackend;
@@ -44,11 +52,15 @@ use lingtai_types::text::truncate_chars;
 use crate::credentials::{generate_user_token, sha256_hex};
 use crate::identities::{SUPER_USER, valid_username};
 use crate::ldap::LdapVerifier;
+use crate::login_throttle::{FailureTracker, LoginThrottlePolicy, Verdict};
 
 /// 建号审计事件 kind：JIT 建号与建号管理面同 kind（serve 转发消费）。
 pub const USER_EVENT_CREATED: &str = "user.created";
 const USER_EVENT_LDAP_LOGIN: &str = "user.ldap_login";
 const USER_EVENT_TOKEN_ISSUED: &str = "user.token_issued";
+/// 凭据错的登录失败事件 kind：与无效 token 的 401 共用一个 kind，payload
+/// 的 `reason` 分辨（`invalid_credentials` / `invalid_token`）。
+pub const USER_EVENT_LOGIN_FAILED: &str = "user.login_failed";
 
 /// label 字符上限：超长截断（128 字符，char 边界安全）——审计事件与
 /// user_tokens 行都吃 clamp 后的值；CLI hostname / 表单自由文本远短于
@@ -83,7 +95,8 @@ fn expires_at_rfc3339(ttl_secs: u64) -> String {
 }
 
 /// login 管道拒绝原因（REST 映射：NotConfigured→404 / BadRequest→400 /
-/// InvalidCredentials→401 / Unreachable→503 / Disabled→403）。
+/// InvalidCredentials→401 / Unreachable→503 / Disabled→403 /
+/// Throttled→429）。
 pub enum LoginDenied {
     /// `[auth.ldap]` 未配置（能力不暴露——零漂移铁则）。
     NotConfigured,
@@ -98,24 +111,60 @@ pub enum LoginDenied {
     Unreachable,
     /// 用户被禁用（`disabled_at` 非空——拒登不自动恢复）。
     Disabled,
+    /// 失败次数到了限流阈值（429 + `Retry-After`）——这次没有外呼；
+    /// 秒数向上取整、至少 1，最老的一次失败出窗即恢复。
+    Throttled { retry_after_secs: u64 },
 }
 
 /// login 管道状态面：LDAP 验证器（`None` = 未配置 `[auth.ldap]`——
-/// 管道恒 404，能力不暴露）+ Store 窄视图（users 表三法与事件落库）。
-/// serve 组合根经 [`LoginCtx::new`] 装配（验证器自 `AppState.ldap_verifier`，
-/// 后端自门面 `lt.store` 槽位派生）。
+/// 管道恒 404，能力不暴露）+ Store 窄视图（users 表三法与事件落库）+
+/// 登录失败限流上下文。serve 组合根经 [`LoginCtx::new`] 装配（验证器自
+/// `AppState.ldap_verifier`，后端自门面 `lt.store` 槽位派生）。
 pub struct LoginCtx {
     pub verifier: Option<Arc<dyn LdapVerifier>>,
     pub store: Store,
+    /// 失败限流的调用上下文——失败审计事件里的客户端地址与入口面也取自这里。
+    pub throttle: LoginGuard,
+}
+
+/// 一次登录调用上的限流上下文：计数件、策略、这次的客户端地址（取不到
+/// = `None`，地址维度不参与——不能把「没有地址」当成同一个地址）与
+/// 入口面（审计 payload 的 `face`）。
+pub struct LoginGuard {
+    tracker: Arc<FailureTracker>,
+    policy: LoginThrottlePolicy,
+    ip: Option<IpAddr>,
+    face: &'static str,
+}
+
+impl LoginGuard {
+    pub fn new(
+        tracker: Arc<FailureTracker>,
+        policy: LoginThrottlePolicy,
+        ip: Option<IpAddr>,
+        face: &'static str,
+    ) -> Self {
+        Self {
+            tracker,
+            policy,
+            ip,
+            face,
+        }
+    }
 }
 
 impl LoginCtx {
-    /// 从验证器与存储后端装配（serve 组合根消费；`lt.store` 槽位
-    /// 派生先例——auth.rs 适配壳同法）。
-    pub fn new(verifier: Option<Arc<dyn LdapVerifier>>, backend: Arc<dyn StoreBackend>) -> Self {
+    /// 从验证器、存储后端与限流上下文装配（serve 组合根消费；`lt.store`
+    /// 槽位派生先例——auth.rs 适配壳同法）。
+    pub fn new(
+        verifier: Option<Arc<dyn LdapVerifier>>,
+        backend: Arc<dyn StoreBackend>,
+        throttle: LoginGuard,
+    ) -> Self {
         Self {
             verifier,
             store: Store::from_arc(backend),
+            throttle,
         }
     }
 }
@@ -170,6 +219,45 @@ async fn login_audit(
     }
 }
 
+/// 等待秒数（`Retry-After` 与响应体用）：向上取整——宁让客户端晚半秒
+/// 重试，不让它撞在窗尾上再吃一次拒绝；至少 1。
+fn ceil_secs(d: Duration) -> u64 {
+    d.as_secs().max(1) + u64::from(d.subsec_nanos() > 0)
+}
+
+/// 凭据错的一次：计入限流并落审计 `user.login_failed`（actor =
+/// anonymous——身份没被证实；不含口令）。到了阈值只告警一次（被拒的
+/// 尝试不走到这里）；事件落库失败只 warn。
+async fn login_failed(ctx: &LoginCtx, username: &str, now: Instant) {
+    let guard = &ctx.throttle;
+    let reached = guard
+        .tracker
+        .record_failure(&guard.policy, guard.ip, username, now);
+    if reached.account || reached.ip {
+        tracing::warn!(
+            account = %username,
+            ip = ?guard.ip,
+            account_threshold = reached.account,
+            ip_threshold = reached.ip,
+            "login: 失败次数达到上限，暂缓接受登录"
+        );
+    }
+    let e = NewEvent {
+        kind: USER_EVENT_LOGIN_FAILED.to_string(),
+        actor: "anonymous".to_string(),
+        payload: serde_json::json!({
+            "reason": "invalid_credentials",
+            "username": username,
+            "ip": guard.ip,
+            "face": guard.face,
+            "blocked": reached.account || reached.ip,
+        }),
+    };
+    if let Err(err) = ctx.store.events().append_event(&e).await {
+        tracing::warn!(kind = USER_EVENT_LOGIN_FAILED, error = %err, "login 审计事件落库失败");
+    }
+}
+
 /// login 核心管道(REST 壳（serve `login_rest`）/ UI 表单壳
 /// （serve `login_submit`）共用——三面单一实现）：成功返回
 /// `(token 明文, 是否 JIT 建号)`。`ttl_secs`：0 = 永久
@@ -197,15 +285,30 @@ pub async fn login_core(
     // 3. 白名单先于 LDAP 外呼（组织外输入不触上游；与建号面同口径——
     //    trim、valid_username、default 保留名）
     let username = user_create_validate(username).map_err(LoginDenied::BadRequest)?;
+    // 4. 失败限流（白名单之后、外呼之前）：到阈值的键这次不验凭证、
+    //    不记账
+    let now = Instant::now();
+    if let Verdict::Deny { retry_after } =
+        ctx.throttle
+            .tracker
+            .check(&ctx.throttle.policy, ctx.throttle.ip, &username, now)
+    {
+        tracing::debug!(account = %username, "login: 失败次数已达上限，这次不验凭证");
+        return Err(LoginDenied::Throttled {
+            retry_after_secs: ceil_secs(retry_after),
+        });
+    }
     // 空密码早拒（InvalidCredentials 语义：空密码永不可能是有效凭证；
     // 也不给服务器端误配的 unauthenticated bind 留面）
     if password.is_empty() {
+        login_failed(ctx, &username, now).await;
         return Err(LoginDenied::InvalidCredentials);
     }
-    // 4. LDAP 验证（失败登录不记审计）
+    // 4. LDAP 验证（限流没拦下的才走到这里；凭据错计入限流并落审计）
     match verifier.verify(&username, password).await {
         Ok(()) => {}
         Err(crate::ldap::LdapError::InvalidCredentials) => {
+            login_failed(ctx, &username, Instant::now()).await;
             return Err(LoginDenied::InvalidCredentials);
         }
         Err(crate::ldap::LdapError::Unreachable(detail)) => {
@@ -213,6 +316,8 @@ pub async fn login_core(
             return Err(LoginDenied::Unreachable);
         }
     }
+    // 凭证已证实：清掉该账号的失败（手滑几次后登进来的人不再背着旧账）
+    ctx.throttle.tracker.clear_account(&username);
     // 5. users 表三分支：disabled / JIT 建号 / 继续发 token
     // TTL 生效值与到期串在分支前算好（两分支同吃）：JIT 首枚经
     // create_user（JIT 同样尊重 TTL）、既有用户经

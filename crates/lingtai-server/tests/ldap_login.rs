@@ -339,7 +339,8 @@ async fn missing_fields_422() {
     }
 }
 
-/// 凭据错：401；不建号、不发 token、不记审计。
+/// 凭据错：401；不建号、不发 token，只落一条 `user.login_failed`（别的
+/// 什么都没有——形状与「被拒的尝试不落」在 tests/login_throttle.rs）。
 #[tokio::test]
 async fn invalid_credentials_401_no_side_effects() {
     let dir = DataDir::new();
@@ -358,10 +359,9 @@ async fn invalid_credentials_401_no_side_effects() {
     let events = lingtai_store::backend::StoreBackend::list_recent_events(&*lt.store, 10)
         .await
         .unwrap();
-    assert!(
-        events.is_empty(),
-        "失败登录不记审计事件（spec §6）：{events:?}"
-    );
+    assert_eq!(events.len(), 1, "凭据错只落一条失败事件：{events:?}");
+    assert_eq!(events[0].1, "user.login_failed");
+    assert_eq!(events[0].2, "anonymous", "身份没被证实，actor 不是登录者");
 }
 
 /// 上游不可达：503；响应体通用文案（细节只进日志，不外泄内文）。

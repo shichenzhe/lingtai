@@ -111,3 +111,6 @@ login.err.disabled:
 login.err.cross_site:
   zh: '登录请求来自其他站点，已拒绝——请在本站的登录页重新登录'
   en: 'The login request came from another site and was rejected — sign in again from this site''s login page'
+login.err.throttled:
+  zh: '登录失败次数过多，请 %{secs} 秒后再试'
+  en: 'Too many failed sign-in attempts; try again in %{secs} seconds'

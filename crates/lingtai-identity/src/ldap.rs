@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 
+use crate::login_throttle::LoginThrottlePolicy;
+
 /// LDAP 认证配置（`[auth.ldap]`）：两种绑定形态二选一——
 /// 直绑（`dn_template` 带 `{login}` 占位，匿名免服务账号）或搜索
 /// （`user_base` + `user_filter`（`{login}` 占位）定位用户 DN；
@@ -29,7 +31,7 @@ use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
 /// 单缺 `service_dn` 属孤儿键（校验⑥拒）；匿名 bind/search 形态有意
 /// 允许（校验③注记），由 [`validate_ldap`] 启动校验守）。全部键可缺省
 /// （`url` 缺省空串，由校验①拦——配了段却没给服务器地址属配置错误，
-/// 不得静默）。
+/// 不得静默）。`login_*` 三键是登录失败限流（[`LdapCfg::login_throttle_policy`]）。
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LdapCfg {
@@ -53,6 +55,14 @@ pub struct LdapCfg {
     pub user_base: Option<String>,
     /// 用户搜索过滤器，`{login}` 占位（如 `(uid={login})`）。
     pub user_filter: Option<String>,
+    /// 登录失败限流·账号维度的阈值（窗内该账号的失败次数，跨地址）；
+    /// 0 = 该维度关。缺省 10。
+    pub login_max_failures_per_account: u32,
+    /// 登录失败限流·地址维度的阈值（窗内该客户端地址的失败次数，跨
+    /// 账号）；0 = 该维度关。缺省 30。
+    pub login_max_failures_per_ip: u32,
+    /// 登录失败限流的滑动窗长（秒）；阈值开着时须在 1..=86400。缺省 900。
+    pub login_window_secs: u64,
 }
 
 impl Default for LdapCfg {
@@ -66,11 +76,26 @@ impl Default for LdapCfg {
             service_password: None,
             user_base: None,
             user_filter: None,
+            login_max_failures_per_account: 10,
+            login_max_failures_per_ip: 30,
+            login_window_secs: 900,
         }
     }
 }
 
-/// LDAP 配置启动校验六条（配置错误不得静默——文案含键名与修复指引
+impl LdapCfg {
+    /// 登录失败限流的策略（`run()` 装配消费；校验⑦保证阈值开着时窗口
+    /// 合法）。
+    pub fn login_throttle_policy(&self) -> LoginThrottlePolicy {
+        LoginThrottlePolicy {
+            max_per_account: self.login_max_failures_per_account as usize,
+            max_per_ip: self.login_max_failures_per_ip as usize,
+            window: Duration::from_secs(self.login_window_secs),
+        }
+    }
+}
+
+/// LDAP 配置启动校验七条（配置错误不得静默——文案含键名与修复指引
 /// 自助；serve 启动装配消费）：
 /// 1. `url` 空（缺键取缺省空串——配了 `[auth.ldap]` 段却没给服务器
 ///    地址是最糟状态，不得静默当关闭处理）；
@@ -87,7 +112,11 @@ impl Default for LdapCfg {
 ///    DN），不得静默放行到运行期；
 /// 6. 孤儿 `service_password`：有 password 无
 ///    `service_dn` → 拒——服务账号密码只与服务账号 DN 成对使用；匿名
-///    形态（`service_dn` 无 password）仍合法（对称方向不放开）。
+///    形态（`service_dn` 无 password）仍合法（对称方向不放开）；
+/// 7. 登录失败限流的窗口：阈值开着（任一 `login_max_failures_*` > 0）
+///    时 `login_window_secs` 须在 1..=86400——0 等于出了窗立刻又能试
+///    （限流形同虚设），超过一天等于事实上的永久锁定（自动到期是这条
+///    限流的边界）；两个阈值都关时窗口不参与。
 pub fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
     if cfg.url.is_empty() {
         return Err("[auth.ldap] url 为空：配了 [auth.ldap] 段却未给服务器地址\
@@ -162,6 +191,17 @@ pub fn validate_ldap(cfg: &LdapCfg) -> Result<(), String> {
              账号密码只与服务账号 DN 成对使用——匿名搜索形态请删除\
              service_password，配服务账号则补 service_dn；请修正后重启"
             .into());
+    }
+    // 规则⑦：限流窗口（两个阈值都关时不参与——窗口多少都无所谓）
+    let throttle_on = cfg.login_max_failures_per_account > 0 || cfg.login_max_failures_per_ip > 0;
+    if throttle_on && !(1..=86_400).contains(&cfg.login_window_secs) {
+        return Err(format!(
+            "[auth.ldap] login_window_secs = {} 非法：登录失败限流的阈值开着\
+             （login_max_failures_per_account / login_max_failures_per_ip 任一大于 0）\
+             时窗口须在 1..=86400 秒——0 等于不限流，超过一天等于永久锁定；\
+             要关限流请把两个阈值都配 0。请修正后重启",
+            cfg.login_window_secs
+        ));
     }
     Ok(())
 }
@@ -447,6 +487,61 @@ mod tests {
     async fn mock_verifier_usable_as_trait_object() {
         let v: Arc<dyn LdapVerifier> = Arc::new(MockVerifier::new());
         assert!(v.verify("u", "p").await.is_ok());
+    }
+
+    /// 登录失败限流三键的缺省值与策略映射（两个阈值都配 0 = 关）。
+    #[test]
+    fn login_throttle_keys_default_and_map_to_the_policy() {
+        let cfg = direct_cfg();
+        let policy = cfg.login_throttle_policy();
+        assert_eq!(policy.max_per_account, 10, "账号维度缺省 10 次");
+        assert_eq!(policy.max_per_ip, 30, "地址维度缺省 30 次");
+        assert_eq!(policy.window, Duration::from_secs(900), "窗缺省 15 分钟");
+        let off = LdapCfg {
+            login_max_failures_per_account: 0,
+            login_max_failures_per_ip: 0,
+            login_window_secs: 60,
+            ..direct_cfg()
+        };
+        let policy = off.login_throttle_policy();
+        assert_eq!((policy.max_per_account, policy.max_per_ip), (0, 0));
+        assert_eq!(policy.window, Duration::from_secs(60));
+    }
+
+    /// 规则⑦：阈值开着时窗口须在 1..=86400，报错指名键；两个阈值都关
+    /// 时窗口不参与；只关一个维度不算关。
+    #[test]
+    fn login_window_is_bounded_while_a_threshold_is_on() {
+        for window in [0, 86_401] {
+            let cfg = LdapCfg {
+                login_window_secs: window,
+                ..direct_cfg()
+            };
+            let err = validate_ldap(&cfg).unwrap_err();
+            assert!(err.contains("login_window_secs"), "{window}：{err}");
+            let only_ip = LdapCfg {
+                login_max_failures_per_account: 0,
+                ..cfg.clone()
+            };
+            assert!(validate_ldap(&only_ip).is_err(), "只关账号维度时窗口仍参与");
+        }
+        for window in [1, 900, 86_400] {
+            assert!(
+                validate_ldap(&LdapCfg {
+                    login_window_secs: window,
+                    ..direct_cfg()
+                })
+                .is_ok(),
+                "{window} 是合法窗口"
+            );
+        }
+        let off = LdapCfg {
+            login_max_failures_per_account: 0,
+            login_max_failures_per_ip: 0,
+            login_window_secs: 0,
+            ..direct_cfg()
+        };
+        assert!(validate_ldap(&off).is_ok(), "两个阈值都关时窗口不参与");
     }
 
     /// `Ldap3Verifier::new` 构造期校验：①至④未过各一例返回 Err（⑤⑥见 serve 启动校验测试用例）（与

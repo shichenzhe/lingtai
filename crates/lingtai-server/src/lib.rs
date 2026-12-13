@@ -61,6 +61,7 @@ pub use config::{
     validate_monitor_floats,
 };
 pub use lingtai_identity::ldap::{self, LdapCfg};
+pub use lingtai_identity::login_throttle;
 pub use run::{log_llm_capabilities, run};
 pub use storage::{StorageKind, log_storage_capabilities, open_lingtai};
 

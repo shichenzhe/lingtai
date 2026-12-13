@@ -609,15 +609,33 @@ fn wire(
     // 消费，per-token 与 anon-IP 分流在中间件内做）；双 0 = None——
     // 两面都不挂层，零头零行为（零漂移铁则）。启动日志在装配函数里
     // 按 [`rate_limit_log_plan`] 分流。
+    // 受信代理网段：匿名限流与登录失败限流的取址共用同一份
+    let trusted_proxies = effective_trusted_proxies(&cfg)?;
     let rate_limiter = build_rate_limiter(
         cfg.server.rate_limit_per_min,
         cfg.server.rate_limit_anon_per_min,
         auth_on,
-        effective_trusted_proxies(&cfg)?,
+        trusted_proxies.clone(),
     );
     // 认证失败节流器（M101 C5）：恒有实例（审计中间件挂载与否由
-    // identities 决定，stats auth 段恒直读）
-    let auth_fail = Arc::new(rate_limit::AuthFailThrottle::new());
+    // identities 决定，stats auth 段恒直读）。登录失败限流挂在它上面：
+    // 策略取 `[auth.ldap]` 的三个 `login_*` 键（没配 LDAP 就没有登录面，
+    // 策略不参与）；启动日志如实报两个阈值，0 即该维度关。
+    let login_policy = ldap_cfg
+        .as_ref()
+        .map(|ldap| ldap.login_throttle_policy())
+        .unwrap_or_default();
+    if ldap_cfg.is_some() {
+        tracing::info!(
+            per_account = login_policy.max_per_account,
+            per_address = login_policy.max_per_ip,
+            window_secs = login_policy.window.as_secs(),
+            "login failure throttle (0 = that dimension off; failed logins are audited either way)"
+        );
+    }
+    let auth_fail = Arc::new(
+        rate_limit::AuthFailThrottle::new().with_login_throttle(login_policy, trusted_proxies),
+    );
     // [auth.oauth] 在场 → OAuthState 运行态挂 AppState（端点
     // 组装在 build_router_with_identities 按 oauth 在场性并入）。身份表
     // 经 clone 后 Arc 化共享：AuthIdentities 是浅 Clone（store/Lingtai
