@@ -111,7 +111,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 - 注释：rustdoc ≤3 行（是什么+非显然为什么）；禁止里程碑编号考古注释；深语义进
   docs/architecture.md，代码留一行指针。
-- 命名：CLI 名词-动词；MCP 域前缀（memory_*/session_*/source_*/reminder_*/skill_*/handoff_*）；
+- 命名：CLI 名词-动词；MCP 域前缀（memory_*/source_*/reminder_*/skill_*/handoff_*）；
   事件常量单一前缀；两后端 schema 版本常量显式异名。
 - lingtai-store 契约新增方法一律不写缺省实现（编译期强制两形态覆盖）。
 - 测试测行为不测私有细节；用户可见文案双语 + locales 键集守卫测试随动。

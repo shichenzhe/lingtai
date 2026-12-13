@@ -51,12 +51,9 @@ pub struct DirectBackend {
     /// `memory_add` 未传 scope 时的回填缺省（serve 侧经 `dream_default_scope`
     /// 同源注入）。
     default_scope: String,
-    /// direct 面缺省属主：身份门 [`Self::ensure_operator_scope`] 在
-    /// 无会话身份（operator = None）时的回落属主——`propose_edit_as` /
-    /// `propose_deprecate_as` 等写面在用；transcript 检索通道的 owner
-    /// 锚（`search_as` owner = None 时）同源取它。缺省 `"default"` 现状
-    /// 零漂移；serve 侧接线 `[dream] default_user`（与 `default_scope`
-    /// 同键同源）。**actor 位不动**（恒 `"agent"`，owner 与 actor 正交）。
+    /// direct 面缺省属主：身份门 [`Self::ensure_operator_scope`] 在无会话
+    /// 身份时的回落属主，`search_as` 的 owner 锚同源取它；serve 侧按
+    /// `[dream] default_user` 注入（与 `default_scope` 同键同源）。
     owner: String,
     /// 用户写入面自动审策略（governance auto_approve，serve 从
     /// `[governance]` 配置注入；None = 关——恒 pending 零漂移）。
@@ -343,8 +340,8 @@ struct TranscriptPayload {
 }
 
 /// capture 本体（actor 参数化）：REST `/api/capture`（有身份模式
-/// 记 `human:<user>`，无鉴权态沿用 "agent"）与其它直连调用方共用
-/// 同一分流与校验——行为零漂移。
+/// 记 `human:<user>`，无鉴权态沿用 "agent"）的采集落点——现存的唯一
+/// 采集路径（MCP 面无采集工具）。
 ///
 /// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
 ///   content，按 (owner, machine, session_id) upsert（服务端去重，
@@ -357,10 +354,10 @@ struct TranscriptPayload {
 ///   透传（自举回填时间保真；缺省墙钟零漂移——见 [`TranscriptPayload`]
 ///   与 [`Lingtai::capture_transcript_timed`]）；
 ///   `owner`（spec §12.14）是**显式入参**（不反解 actor
-///   字符串——两概念正交）：REST 面传呈递 token 解析出的用户名（未鉴权
-///   `"default"`）；
-///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
-///   天然忽略（客户端不可声明租户）；
+///   字符串——两概念正交）：REST 面的裁定在调用方——特权请求（超管 /
+///   无鉴权信任态）显式声明的 `owner` 才被采信，其余恒落请求身份
+///   （未鉴权 `"default"`）；本函数不认 payload 的 owner 字段
+///   （[`TranscriptPayload`] 反序列化丢弃）；
 /// - 其余 kind → 落 events，actor 取入参。
 pub async fn capture_event(
     lt: &Lingtai,
@@ -386,7 +383,7 @@ pub async fn capture_event(
             // 外部上下文标记透传（缺省 false 零漂移）
             untrusted: t.untrusted,
         };
-        // 服务端去重+软失效联动（Rewrite 时，capture 两面同径）
+        // 服务端去重 + Rewrite 时旧 source 记忆软失效联动
         lt.capture_transcript_timed(&nt, at.as_deref()).await?;
     } else {
         let ne = NewEvent {

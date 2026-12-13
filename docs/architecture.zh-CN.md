@@ -113,7 +113,7 @@ lingtai/
 │   │   ├── events.rs    #   events 表审计常量单源（事件 kind 在此定义，另加自
 │   │   │                #   lingtai-store 再导出的 memory.ack / memory.due——
 │   │   │                #   加 3 个辅助常量 RETENTION_ACTOR / INVALIDATE_ACTOR /
-│   │   │                #   INVALIDATE_EVENT_IDS_MAX；值逐字节不变，旧式
+│   │   │                #   INVALIDATE_EVENT_IDS_MAX；值
 │   │   │                #   逐字节不变，旧式 *_EVENT_KIND 统一 EVENT_* 前缀；
 │   │   │                #   memory.feedback / memory.exposed 是已退役反馈线的
 │   │   │                #   kind，留给读取存量）
@@ -346,7 +346,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
 
 - 两缺省都等于既有现状——缺省路径零漂移（Web UI 原为中文；CLI prose 以中文为主）。`RUST_LOG` 诊断日志两面保持英文。
 - 线上形态统一小写字符串 `zh` / `en`；输入先归一再匹配（`ZH`、`zh-CN` → zh），未知值静默回落各面缺省、绝不报错。`Accept-Language` 解析含 q 值（RFC 7231：裸条目权重 1.0、同权重先出现者胜）。纯 JS 页的自动检测源是 `navigator.language`（浏览器侧），服务端渲染入口读 `Accept-Language`——优先级同构、检测源不同。
-- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（每语言 1013 键，零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`（32 键）；CLI 输出在 `lingtai-cli/locales/cli.yml`（72 键）。三张字典均有键集守卫锁 zh/en 对齐。
+- 字典分布：Web UI**页面内容**在 `static/js/i18n.js`——手写 JS 字典（零新 JS 依赖），`t()` + `{name}` 插值；**服务端换译段**（壳页 `<title>`/`<html lang>`、登录表单与错误文案）在 `lingtai-server/locales/ui.yml`；CLI 输出在 `lingtai-cli/locales/cli.yml`。三张字典均有键集守卫锁 zh/en 对齐与键数。
 - **rust-i18n 4** 承载两张 Rust 侧 YAML 字典——`_version: 2` 单文件双语对照、编译期嵌入，miss → zh 回落 → 键本身；插值占位符 `%{name}`（JS 侧自研 `{name}` 并存，各自在调用点注明）。两个消费方形态不同、各配其并发模型：serve 逐请求多语言，每次查译显式传 locale（`t!(key, locale = …)`——不用全局 `set_locale`，并发请求会互踩）；CLI 进程级单语言，入口一次解析（`--lang` / `LT_LANG` / 缺省）后 `rust_i18n::set_locale` 全局生效。`Lang` 枚举与协商原语（归一化、Accept-Language q 解析）单源在 `lingtai-types::i18n`——rust-i18n 自身不做协商。
 
 ## 3. 数据模型（存什么）
@@ -778,7 +778,7 @@ REST `POST /api/auth/login` / Web UI `/login` 表单 / CLI `lingtai login` 经 R
 - 非超管 scope 恒 `personal:<sub>`（显式越界工具错 invalid_params「身份钳制」——不静默改写）、按 id 直取类工具行级门封跨库直取。
 - 普通用户凭证（JWT/静态 token/cookie）直连**被钳制可用**——旧「以超管身份绕过 ACL」的洞改由工具层封堵；超管直连自由；无鉴权全开（零漂移）。
 - 普通用户 Agent 仍可走 local 网关（8421，持该用户 token 的 REST 身份——team/project 共享库读写的完整形态）或 REST。
-- 身份感知的自查门：`memory_edit`/`memory_deprecate` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。配置 owner（`DirectBackend.owner`）现存两处用途：这道自查门，以及 `search_as` 交给 transcripts 段通道的 owner 锚。
+- 身份感知的自查门：`memory_edit`/`memory_deprecate`/`reminder_ack` 身后的配置 owner 自查门，对非超管按会话身份判定——本人库的提案可用，`[dream] default_user`（缺省 "default"）与账号不一致时不再阻断；超管/无身份会话仍按配置 owner（现状）。配置 owner（`DirectBackend.owner`）现存两处读取点：`memory_edit` / `memory_deprecate` / `reminder_ack` 共用的身份自查门，以及 `search_as` 交给 transcripts 段通道的 owner 锚。
 - 事件 actor 联动：非超管直连会话的提案/确认（ack）事件 actor = **裸会话用户名**（`operator.unwrap_or("agent")`——REST 面才写 `human:<user>`）；无身份/网关会话保持 "agent" 现状。
 - 交接单三件工具（handoff_list / handoff_get / handoff_accept）走自己的门：可见性 = 发起人 / 受赠人 / 超管；handoff_accept 仅受赠人（超管也不例外）；非超管的列表按会话身份收窄；无身份 = 信任态，「我」取常量 DEFAULT_OWNER（"default"——与 REST 无鉴权分支同值，与配置 owner 无关），列表同超管全量。
 - 递延：MCP 面 team/project 精细 ACL。
@@ -1328,7 +1328,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 - 第十类 kind `user.purged` 即 purge 的 tombstone（§8.3）；第十一/十二类为 `user.profile_updated` / `user.login_failed`（§4.3）。
 - **状态事件**：`memories.approved` / `memories.invalidated` 由 `Lingtai::set_status` 落——无论调用方（REST status 面、UI 按钮、dream 的矛盾/仲裁翻转），审计行都经该咽喉落定，payload `{memory_id, reason, confidence}`——但并非仅此一处：dream 各 pass 的产物直接 active 时自行追加 `memories.approved`（encode / upgrade / profile / promote L1 与 L2 / audit / cross_check），`ledger.rs` 的 capture Rewrite 联动另追加一条 `memories.invalidated`（`{machine, session, memory_ids, overflow}`，§5.1）。stats invalidation 分列按 `actor`（"dream" vs 人工）与 reason 落款前缀推导，不靠另立事件 kind。
 
-**已退役的检索反馈线。** 检索反馈线（信号采集、曝光日志、dream 反馈隔离级）已于 2026-12 退役，三个事件种类（`memory.feedback` / `memory.exposed` / `dream.feedback`）留作历史只读（常量、种类目录项与审计白名单项保留），见 `docs/specs/2026-12-13-occam-b-feedback-retire.md`。
+**已退役的检索反馈线。** 检索反馈线（信号采集、曝光日志、dream 反馈隔离级）已于 2026-12-13 退役，三个事件种类（`memory.feedback` / `memory.exposed` / `dream.feedback`）留作历史只读（常量、种类目录项与审计白名单项保留），见 `docs/specs/2026-12-13-occam-b-feedback-retire.md`。
 
 ### 8.2 矛盾裁决与提案流
 
@@ -1464,7 +1464,7 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - **幸存**行携带的 `lt:t:` / `lt:e:` / `lt:promote:` / `lt:generalize:` / `lt:edit:` / `lt:deprecate:` 指针（及无 FK 的 `entity_relations.source_memory_id`）可能指向已抹除行——既有消费面容忍（open 提案检查只读幸存行 sources 不回查目标存在性；encode/source_view 指针消费对已删行与无行同答 404）；
   - v1 不做联动清理——边界如实记档，不静默吸收；
   - 唯一由 purge 主动改写而非容忍的面：幸存交接单指向被抹除父单的 `parent_handoff_id` 在 DELETE 前置空（parent 是审计元数据，置空同属悬空容忍家族；他人交接单不因别人的 purge 被 FK 卡死）；
-  - 另一接受边界：匿名化白名单外的 events payload 键（已退役种类 `memory.feedback` 存量行的 `query`、登录对的 `machine` 标签）原样保留——actor 链路已被 `human:purged:<sha8>` 改写切断，且这些 payload 无 DB 之外的读面。
+  - 另一接受边界：匿名化白名单外的 events payload 键（`memory.feedback` 的 `query`、登录对的 `machine` 标签）原样保留：actor 链路已被 `human:purged:<sha8>` 改写切断，但 payload 文本在超管审计浏览（`/api/audit`，全量 payload——api.zh-CN.md §1.8）里仍可读；`memory.feedback` 是已退役种类，只剩存量行，且不在留存白名单内。
 - **写入面 / 导出的微边界**：
   - PATCH 的 `expires_at` 只能设值或保旧值——没有显式清空（改回永续）的通道；
   - CLI `lingtai memory export` 的目录树只映射 `personal:` / `team:` 两类 scope（`personal/<u>/…`、`team/<name>/…`）；`project:*` 等其余 scope 形态仅 warn 跳过、不导出；

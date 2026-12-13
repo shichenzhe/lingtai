@@ -556,15 +556,13 @@ mod tests {
         );
     }
 
-    /// 上游 serve 直连面（DirectBackend 所在）的接线冒烟：按 `run()` 的
-    /// `dream_default_scope`/`dream_owner` 同键同源形态组装（accept 部署），
-    /// 三步会话调只读 `skill_list`——播种行投影为 `lingtai-<id>` 目录条目。
+    /// 上游 serve 直连面（DirectBackend 所在）的只读冒烟：三步会话调
+    /// 只读 `skill_list`——播种行投影为 `lingtai-<id>` 目录条目
+    /// （无身份无参调用与 default_scope / owner 均无关）。
     #[tokio::test]
     async fn upstream_mcp_skill_list_reads_direct_face() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        // accept 部署的 run() 同款两键（dream_default_scope / dream_owner
-        // 同键同源）
         let skill = lt
             .add(NewMemory {
                 type_: MemoryType::Procedural,
@@ -583,6 +581,7 @@ mod tests {
             .await
             .unwrap();
         std::mem::forget(dir); // 测试进程内保活数据目录
+        // accept 部署的 run() 同款两键（dream_default_scope / dream_owner 同键同源）
         let backend = Arc::new(DirectBackend::new(
             Arc::clone(&lt),
             "personal:accept",

@@ -108,7 +108,7 @@ Claude Code 是集成最深的客户端，**完整集成物**在 `integrations/c
 | serve 的 `[ingest]` 调度器 | 周期扫描本机会话文件；`agents` 缺省为空 = 关 | serve 与 Agent 同机（单机形态，或把会话目录挂进 serve 容器） |
 | `lingtai session ingest <agent>` | 手动 / 脚本 / 定时任务，一次性扫描；`--follow` 持续采集（mtime 增量水位线，间隔缺省 30 秒，Ctrl-C 退出；与 `--dry-run` 互斥） | 任何形态；10 家 Agent 会话适配器 + `docs` 通道（11 个可解析名；2 个 stub 调用即报错——§6.1） |
 
-会话原文只经这三条路径入库——都落在 REST `POST /api/capture` 背后的采集单点（两条客户端侧路径逐段 POST；serve 的 `[ingest]` 调度器在进程内直调同一门面方法）。MCP 面没有采集工具：原有的那件已于 2026-12-13 随检索反馈线退役——仍调用它的调用方会得到工具错误；依赖它的集成改走 `lingtai session ingest` 或直接 `POST /api/capture`（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
+会话原文的自动采集只经这三条路径入库，都落在 transcript 采集单点（两条客户端侧路径逐段 POST 到 REST `POST /api/capture`；serve 的 `[ingest]` 调度器在进程内直调同一门面方法——手工请求仍可直投 `POST /api/capture` / `POST /api/transcripts`）。MCP 面没有采集工具：原有的那件已于 2026-12-13 随检索反馈线退役——仍调用它的调用方会得到工具错误；依赖它的集成改走 `lingtai session ingest` 或直接 `POST /api/capture`（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
 
 记忆的写入走 MCP（`memory_add`），读取走 hooks 注入与 MCP 检索——**没有「同步本地 Markdown 记忆文件」的机制**：原 `lingtai watch` 只认 `memories/**.md` 子目录，对现行 Claude Code 记忆布局（根 `MEMORY.md` + 同层主题文件）零同步，已移除。要把本地 Markdown 记忆入库用 `lingtai memory import`（§7）。需要客户端持续采集而 hooks 覆盖不到的场景，`session ingest --follow` 常驻即可（增量水位线 + 幂等上传），或用定时任务反复跑单次模式。
 

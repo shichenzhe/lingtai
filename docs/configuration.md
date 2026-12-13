@@ -435,7 +435,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 
 **Removed keys**: `[auth]` legacy keys (tokens/admins) and the empty `[auth]` section (§2); `search.graph_weight` / `search.edge_weight_floor` (§13); `search.mmr_lambda` / `search.session_weight` (§13); `dream.decay_soft_days` / `dream.decay_hard_days` / `dream.decay_type_days` / `dream.quality_sample` (retired with the dream decay / quality passes). The `[auth]` cases fail fast — a TOML parse error or a startup error, never silent acceptance. The four `search.*` keys fail the same way: a leftover line fails the TOML parse and the error names the key. The four retired `dream.*` keys fail the same way too. Client side (§15): `client.memory_dir` / `client.watch_scope`, removed together with `lingtai watch` — a leftover line fails the TOML parse with the key named, and `config set` no longer accepts them.
 
-Retired with the retrieval feedback line since 2026-12-13 (batch B) — **from that date a leftover line (or section) in a stock config fails startup**: the TOML parse is rejected with ``unknown field `<key>` ``, the key named. Delete these lines before upgrading:
+Retired with the retrieval feedback line on 2026-12-13 — **a config that still carries one of them (a leftover line or section) fails at startup**: the TOML parse is rejected with ``unknown field `<key>` ``, the key named. Delete these lines before upgrading:
 
 - `[dream.feedback]` — the whole section (`rejected_floor` / `actors_floor` / `window_days`), retired with the dream feedback-quarantine pass; the error names `feedback`.
 - `search.exposure_log` — retired with the search exposure log (§13); the error names `exposure_log`.

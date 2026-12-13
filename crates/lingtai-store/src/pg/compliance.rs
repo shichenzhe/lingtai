@@ -424,8 +424,8 @@ impl PgStore {
                 // （profile/link/entity 三族现行形态均单键，精确等值——
                 // 不加冒号臂：防名为 "team" 的用户前缀误收
                 // pf:o:team:<name> 等团队命名空间键）。非 per-owner 族
-                // 不清：全局游标键如 feedback_cursor、历史遗留的
-                // decay_cursor、owner 迁移前遗留键
+                // 不清：历史遗留的 feedback_cursor / decay_cursor
+                // 全局键、owner 迁移前遗留键
                 // （encode_watermark / enc:t:<m>:<s> / pf:<u>——全局键
                 // 迁移「留痕不动」）及 ug:/nm:/mj:/pv:/gv: 记忆 id 键族
                 "dream_state" => {

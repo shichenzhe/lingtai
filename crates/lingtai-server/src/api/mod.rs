@@ -7,7 +7,8 @@
 //! 失败仅 warn 不阻断）；
 //! capture 的 kind="transcript" 分流按 (owner, machine, session_id) upsert
 //! （upsert 键含 owner——owner = 呈递 token 解析出的用户名，未鉴权/
-//! 单 token 恒 "default"，请求体 owner 字段忽略）——同 owner 同
+//! 单 token 恒 "default"；请求体 owner 字段只在特权请求显式声明时
+//! 采信，其余忽略）——同 owner 同
 //! 会话重传全量只留最新一行（服务端去重），其余 kind 落 events 不变
 //! （actor 参数化：有身份记 `human:<user>`，无鉴权沿用 "agent"）；
 //! search 走 `Lingtai::hybrid_search`（向量召回 + RRF + 条件 rerank；

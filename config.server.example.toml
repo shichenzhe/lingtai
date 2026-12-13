@@ -177,7 +177,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 #                          # 模型在写入当次给分；关掉或无主模型 = 缺省 0.5。
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（同 scope BM25 top-5 任一分数
 #                          # ≥ 此值 → 留人审；分数未归一，校准走 stats
-#                          # auto_review 质量三键回流）
+#                          # auto_review 质量两键回流）
 # audit pass contradictory 置信门槛（M101，缺省不写 = 面值采信）：
 # contradictory 但 confidence 缺失或 < θ → 降级 unverifiable 进人审
 # audit_auto_confidence = 0.6

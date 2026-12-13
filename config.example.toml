@@ -309,7 +309,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 #                          # 判定失败不自动批准（留在待审）
 # auto_approve_conflict_floor = 1.5    # 矛盾预检（配套旋钮）：同 scope BM25
 #                          # top-5 任一分数 ≥ 此值 → 留人审（分数未归一，校准走
-#                          # /api/stats auto_review 质量三键回流）
+#                          # /api/stats auto_review 质量两键回流）
 # audit pass contradictory 置信门槛（M101，缺省不写 = 裁决按面值采信）：
 # LLM 裁决 contradictory 但 confidence 缺失或 < θ → 降级 unverifiable
 # 进人审（安全阀优先于自动归档；需 [llm.*] 在场）

@@ -34,7 +34,7 @@ pub struct GovernanceCfg {
     pub auto_approve_min_confidence: Option<f64>,
     /// 矛盾预检 BM25 floor（配套旋钮，仅随 min_confidence 联动生效）：
     /// 同 scope top-1 分数 ≥ x → 留人审；None = 预检关。BM25 分数未归一，
-    /// 经验校准靠 stats 自动批质量三键回流。
+    /// 经验校准靠 stats 自动批质量两键回流。
     pub auto_approve_conflict_floor: Option<f64>,
     /// audit contradictory 自动失效置信门槛（M101 A5-2，缺省 None =
     /// 现行为零漂移：contradictory 全自动 Archived 如旧）。Some(θ) 时

@@ -116,7 +116,7 @@ function render() {
     results = `
 <div class="lt-card"><div class="lt-card-head"><span>${t("search.hit.count", { n: esc(state.hits.length) })}</span></div>
   <div class="lt-card-body" style="display:flex;flex-direction:column;gap:2px">
-    ${state.hits.map((m, i) => `
+    ${state.hits.map((m) => `
     <div class="lt-hit rowclick" data-x="${esc(m.id)}" title="${t("search.rowdetail")}">
       <div class="hit-head">
         <span class="title">${highlight(m.title?.trim() || (m.body ?? "").replace(/\s+/g, " ").slice(0, 40), state.q) || t("search.untitled")}</span>

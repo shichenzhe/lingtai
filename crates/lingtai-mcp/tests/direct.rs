@@ -3583,7 +3583,7 @@ async fn direct_search_single_rewrite_call_shared_by_both_channels() {
     // wiremock drop 时校验 expect(1)：任何第二次改写调用都会在此败
 }
 
-// ---- M96 T5（spec §三/§六）：memory_add trigger_at + reminder_ack 十一件套 ----
+// ---- M96 T5（spec §三/§六）：memory_add trigger_at + reminder_ack ----
 
 /// 服务端当前时刻（RFC3339 Z 纳秒定长——fire 入参/归一断言共用形态）。
 fn m96_now() -> String {

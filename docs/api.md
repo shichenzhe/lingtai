@@ -567,7 +567,7 @@ Two protocol-face endpoints, both additive (the pre-existing tools' signatures /
 - team/project shared scopes are rejected wholesale for non-super-admins — shared-library reads/writes go through the REST face (the reader/writer gates); the MCP-face team ACL is deferred;
 - super admin / no-auth sessions stay free — zero drift — and the **tool wire (names/parameter shapes) is unchanged**.
 
-The configured-owner self-check gate behind `memory_edit`/`memory_deprecate` is identity-aware: a non-super-admin session is judged by the session identity (proposals on one's own rows work even when the configured `[dream] default_user` is not aligned to the account); super-admin/no-identity sessions still judge by the configured owner.
+The configured-owner self-check gate behind `memory_edit`/`memory_deprecate`/`reminder_ack` is identity-aware: a non-super-admin session is judged by the session identity (proposals on one's own rows work even when the configured `[dream] default_user` is not aligned to the account); super-admin/no-identity sessions still judge by the configured owner.
 
 **Entity-graph query posture**: keyword/normalized-name substring matching (LLM extraction of query entities deferred); it does **not** do graph-road weighted re-ranking, result-set injection, or fallback triggering — `graph_hits` is an independent context block and how to use it is the consumer's decision (avoiding the retired retrieval graph road's failure mode: graph signals competing redundantly with vector signals inside one ranking).
 

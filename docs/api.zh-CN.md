@@ -568,7 +568,7 @@ EXISTS (SELECT 1 FROM handoffs h
 - team/project 共享 scope 对非超管一并拒绝——共享库读写走 REST 面（reader/writer 门）；MCP 面的 team ACL 已递延；
 - 超管/无鉴权会话保持自由、零漂移，且**工具 wire（名称/参数形状）零改动**。
 
-`memory_edit`/`memory_deprecate` 背后的配置 owner 自查门具备身份感知：非超管会话按会话身份判定（即使 `[dream] default_user` 未与账号对齐，本人库上的提案也可用）；超管/无身份会话仍按配置 owner 判定。
+`memory_edit`/`memory_deprecate`/`reminder_ack` 背后的配置 owner 自查门具备身份感知：非超管会话按会话身份判定（即使 `[dream] default_user` 未与账号对齐，本人库上的提案也可用）；超管/无身份会话仍按配置 owner 判定。
 
 **实体图谱查询姿态**：关键词/规范化名子串匹配（LLM 抽取查询实体已递延）；**不做**图路加权重排、结果集注入、兜底触发——`graph_hits` 是独立上下文块，怎么用由消费方决定（已废止的检索图路当年即败于此：图信号与向量信号在同一排序中冗余竞争）。
 

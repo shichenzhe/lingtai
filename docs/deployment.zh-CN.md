@@ -145,7 +145,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 - **SQLite** 经 `PRAGMA user_version` 记版本；**PG** 经 `schema_migrations` 表（单行，记当前版本）。当前 schema 版本 = **SQLite 28 / PG 29**。
 - 迁移内建于 connect/启动，且**历史链已截断**（项目从未发过版本）：新库一步建到当前全形；停在中间版本的库被**拒绝——须重建**（不再提供升级路径）；处于当前版本的库走结构自愈。**升级 lingtai = 换二进制 + 重启**——没有手工迁移步骤（迁移账见 [architecture.zh-CN.md](architecture.zh-CN.md) §3.2）。
-- **升级须知——2026-12-13 起删除的配置键**（检索反馈线退役，奥卡姆批 B）：配置里仍带 `[dream.feedback]` 段、`search.exposure_log` 或 `governance.auto_invalidate` 的，**启动失败**——TOML 解析被拒、错误指名键名（残留段报 ``unknown field `feedback` ``）。升级前先删掉这些行；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。同批另摘除两个 MCP 工具——缓存了旧工具清单的 MCP 客户端须重连才刷新（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
+- **升级须知——2026-12-13 起删除的配置键**（检索反馈线退役，奥卡姆批 B）：配置里仍带 `[dream.feedback]` 段、`search.exposure_log` 或 `governance.auto_invalidate` 的，**启动失败**——TOML 解析被拒、错误指名键名（残留段报 ``unknown field `feedback` ``）。升级前先删掉这些行；完整的已移除键清单见 [configuration.zh-CN.md](configuration.zh-CN.md) §16。同批另摘除两个 MCP 工具（`session_capture` 与 `memory_feedback`）——缓存了旧工具清单的 MCP 客户端须重连才刷新（已记录的破例见 [frozen-contracts.zh-CN.md](frozen-contracts.zh-CN.md)）。
 - **降级守卫**：由更新版本 LingTai 创建的库（记账版本高于本二进制）在 connect 即拒绝、明确报错，版本号绝不向下回写——勿把旧二进制指向新库。
 - **客户端 / serve 版本偏差**：wire 上的加键是单向的——旧 serve 会静默丢弃新客户端发来的 `occurred_at` 键，新客户端读旧 serve 则拿到空的 `occurred_at`（而非承诺的 RFC3339 UTC 值）。schema 守卫已禁止同库混版本，这里说的只是客户端对远端 serve 的偏差。先升 serve，再升客户端（`lingtai local`、MCP direct）。
 - **首连引导锁（PG）**：全新库或待引导库上多个实例同时启动时，建扩展 + 迁移在库级 advisory lock 内串行执行（键按库 OID 派生，同实例上它库的首启互不阻塞，与单写者守卫锁是两把锁）。已到当前版本且扩展齐的库不取锁，启动路径不变。等锁窗口缺省 120 秒，耗尽即明确报错并点名持锁会话（`首启引导锁等待超时`）——另一实例正在初始化时稍后重启即可，持锁连接滞留时清掉该会话再重启。`graph_backend = "age"` 的建图取同一把锁。残余边界：已到当前版本的库上，DBA 手动 DROP 对象后多实例同时重启触发的自愈重建仍可能撞唯一约束——失败方 fail-closed 退出，重启即收敛。

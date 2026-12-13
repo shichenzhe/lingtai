@@ -22,8 +22,7 @@ pub const PASS_ORDER: &[&str] = &[
 
 /// dream pass 的落库事件 kind（值 = events 表 wire 契约，落库与消费面一律
 /// 引常量勿手抄字面量；常量序 = 定义序非执行序）。`EVENT_DREAM_DECAY`、
-/// `EVENT_DREAM_FEEDBACK` 与 `EVENT_DREAM_QUALITY` 的 pass 已退役，常量
-/// 留给存量事件与只读目录。
+/// `EVENT_DREAM_FEEDBACK`、`EVENT_DREAM_QUALITY` 的 pass 已退役，常量留给存量事件与只读目录。
 pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";

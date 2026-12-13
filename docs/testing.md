@@ -576,7 +576,7 @@ The full gate is a **local, pre-merge manual gate**: the repository's only GitHu
 
 ### 3.3 Feature-family inventory
 
-**A representative excerpt, not exhaustive** — the full coverage face is whatever `test-all` reports; each milestone's new test families are recorded in the SDD ledgers (§6). The five early families are preserved as written (the feedback family, retired on 2026-12-13, is replaced by its anti-revival lock):
+**A representative excerpt, not exhaustive** — the full coverage face is whatever `test-all` reports; each milestone's new test families are recorded in the SDD ledgers (§6). Four of the five early families are preserved as written; the feedback family was retired on 2026-12-13 and is replaced by its anti-revival lock:
 
 - **Proposal family** — the PG-parameterized dual-backend matrix carries:
   - the propose validation chain: unknown target / target not active / proposal-on-proposal / single-open-proposal mutex / success shape field by field;

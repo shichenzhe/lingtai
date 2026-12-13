@@ -792,7 +792,7 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
     // 退役——直写底账播种；actor = human:u1 供匿名化改写断言）
     lt.store
         .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
+            kind: lingtai_memory::events::EVENT_MEMORY_FEEDBACK.into(),
             actor: "human:u1".into(),
             payload: serde_json::json!({
                 "memory_id": team_id, "signal": "adopted"
@@ -892,7 +892,7 @@ async fn purge_memories_tier_counts_index_probe_and_feedback_invariant() {
     //（事件幸存在共享记忆上——回读底账断言，聚合面已随反馈线退役）
     let fb_after = lt
         .store
-        .list_events_by_kind("memory.feedback", 10)
+        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_FEEDBACK, 10)
         .await
         .unwrap();
     assert_eq!(fb_after.len(), 1, "feedback 事件幸存：{fb_after:?}");

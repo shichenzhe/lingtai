@@ -84,7 +84,7 @@ deviations from it — the only ones sanctioned:
   withdrawn in one step, with no deprecation window. The invariant above —
   "tool signatures and parameter shapes do not change; new capabilities
   arrive as additive keys" — governs how existing tools evolve; it has no
-  move for taking a tool or a route away, so the withdrawal is recorded
+  provision for withdrawing a tool or a route, so the withdrawal is recorded
   here as a sanctioned deviation. Replacement paths: a wrong or stale
   memory goes through `memory_edit` / `memory_deprecate` (gated proposals,
   human approval); session-text capture goes through REST

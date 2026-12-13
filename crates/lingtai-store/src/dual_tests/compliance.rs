@@ -1021,8 +1021,8 @@ async fn purge_user_data_full_scope_equivalent_across_backends() {
 /// dream_state per-owner 水位键（两档均清——L0 摘要与水位都随 owner
 /// 走，不分档）：u1 键族零残留（enc:o:<u> 精确 + `:t:` 会话子键 +
 /// pf/lk/ent:o:<u>）；他人（u2 / 前缀边界 u11）与团队命名空间
-/// （pf:o:team:eng 等）及非 per-owner 族（feedback_cursor 全局游标）
-/// 保留；幂等重跑零残留照旧。与 sqlite inline 同族用例逐断言等价。
+/// （pf:o:team:eng 等）及非 per-owner 族（历史遗留的 feedback_cursor
+/// 全局键）保留；幂等重跑零残留照旧。与 sqlite inline 同族用例逐断言等价。
 #[tokio::test]
 async fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys_equivalent_across_backends() {
     let h = harness().await;

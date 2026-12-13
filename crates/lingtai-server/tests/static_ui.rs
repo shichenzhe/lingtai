@@ -1159,7 +1159,7 @@ fn sider_group_label_uses_sider_palette() {
 
 #[test]
 fn m118_system_ui_markers() {
-    // M118/R8-F 冒烟：系统观测页 + stats 五段在磁盘源码在场（内容面不锁细节）
+    // M118/R8-F 冒烟：系统观测页 + stats 四段在磁盘源码在场（内容面不锁细节）
     let html = std::fs::read_to_string("static/html/system.html").expect("system.html readable");
     assert!(
         html.contains("/static/js/system.js"),
@@ -1186,8 +1186,8 @@ fn m118_system_ui_markers() {
     );
     let stats = std::fs::read_to_string("static/js/stats.js").expect("stats.js readable");
     for marker in [
-        "auto_review", // 运行面观测五段键一
-        "llm_usage",   // 运行面观测五段键五
+        "auto_review", // 运行面观测四段键一
+        "llm_usage",   // 运行面观测四段键四
     ] {
         assert!(stats.contains(marker), "stats.js 缺 M118 标记 {marker:?}");
     }

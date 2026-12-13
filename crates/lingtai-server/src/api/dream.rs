@@ -175,20 +175,16 @@ async fn auto_review_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> 
     }))
 }
 
-/// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
-/// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
-/// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
-/// 跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
-/// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
 /// 失效摘要段扫描窗（同口径独立常量）。
 const INVALIDATION_SCAN: u32 = 2000;
 
 /// 失效摘要段（`/api/stats` additive `invalidation` 段，M101 A5-4/C4
 /// 「审 100 条没人干，看一条异常率摘要有人干」）：扫 dream 自动失效的
 /// 质量观测面——分列计数 = `memories.invalidated` 且 actor=="dream" 按
-/// reason 落款前缀归类（前缀与版本链抑制判定同源单点）；`vetoed` =
-/// `memories.approved` reason `veto:` 前缀（人工否决恢复可观测——
-/// 异常率的分母校正项）。
+/// reason 落款前缀归类（audit 前缀与版本链抑制判定同源单点；decay /
+/// feedback 前缀已无生产者，分列只计历史事件——字面量按规格保留）；
+/// `vetoed` = `memories.approved` reason `veto:` 前缀（人工否决恢复可
+/// 观测——异常率的分母校正项）。
 async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value> {
     let (mut by_decay, mut by_feedback, mut by_audit) = (0u64, 0u64, 0u64);
     for ev in lt
@@ -205,6 +201,8 @@ async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value>
         let Some(r) = ev.payload.get("reason").and_then(|v| v.as_str()) else {
             continue;
         };
+        // decay / feedback 前缀已无生产者（pass 先后退役），分列只计
+        // 历史事件，字面量按规格保留；audit 前缀是现役生产路径
         if r.starts_with("decay candidate: ") {
             by_decay += 1;
         } else if r.starts_with("feedback quarantine: ") {
@@ -238,6 +236,11 @@ async fn invalidation_segment(lt: &Lingtai) -> anyhow::Result<serde_json::Value>
     }))
 }
 
+/// GET /api/stats：只读统计——memories 总数与 by_type/by_status 分布、
+/// transcripts / vectors 计数、dream 五级最新报告（events 回放，该级从未
+/// 落事件 → null）、events_tail 最近 20 条 `{kind, actor, at}`（最新在前）。
+/// 跨库只读聚合走**已认证全局门**（无逐 scope 判定——内网口径，
+/// reader 可见，README 治理节注明；中间件 401 已拒未认证）。
 pub(super) async fn stats(State(st): State<Arc<AppState>>) -> Response {
     let combined = async {
         let v = stats_view(&st.lt).await?;

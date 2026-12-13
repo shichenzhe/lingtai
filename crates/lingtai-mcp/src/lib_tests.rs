@@ -403,7 +403,7 @@ mod m76_identity_tests {
     }
 }
 
-// ---- 七工具身份接线 direct 集成钳制矩阵 ----
+// ---- 六工具身份接线 direct 集成钳制矩阵 ----
 
 /// direct 集成钳制矩阵（brief 法 2）：MemServer + DirectBackend（真实
 /// sqlite 底账）**直调工具方法消费面**（`Parameters` + `IdentityPart`
@@ -1503,7 +1503,7 @@ mod m96_due_catalog_tests {
 }
 
 /// reminder_ack 身份钳制 + 事件 actor 联动（行级门 +
-/// operator 门 / actor 联动在第十一件工具上的接线锁——直调
+/// operator 门 / actor 联动在 `reminder_ack` 工具上的接线锁——直调
 /// 工具方法消费面，形态同 [`m76_direct_clamp_tests`]：wire 真分发无
 /// HTTP 塔层恒无身份，在场臂经 IdentityPart 手工构造）。
 #[cfg(test)]
