@@ -1,5 +1,5 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 14 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
+//! list_tools 13 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
 //! M31 起：memory_get 附 sources_readable 键（§A4-3）+ source_view 五件套在列（§A4-2）。
 //! M51 起：memory_edit / memory_deprecate 提案两件在列。
 //! M52 起：memory_feedback 检索反馈信号在列；M92 起：skill_list/skill_read
@@ -56,7 +56,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 14, "十四件套总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 13, "工具总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -70,7 +70,6 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
             "memory_get",
             "memory_search",
             "reminder_ack",
-            "session_capture",
             "skill_list",
             "skill_read",
             "source_view"
@@ -282,35 +281,7 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
         "disabled（缺省）graph_hits 键缺席: {found_v}"
     );
 
-    // session_capture：kind=hook → "ok"；缺字段 transcript → Err 而非 panic；未知工具 → Err
-    let cap = client
-        .call_tool(
-            CallToolRequestParams::new("session_capture").with_arguments(args(
-                serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
-            )),
-        )
-        .await?;
-    assert!(!cap.is_error.unwrap_or(false));
-    assert_eq!(
-        cap.content
-            .first()
-            .and_then(|c| c.as_text())
-            .map(|t| t.text.as_str()),
-        Some("ok")
-    );
-
-    let bad_transcript = client
-        .call_tool(
-            CallToolRequestParams::new("session_capture").with_arguments(args(
-                serde_json::json!({"kind": "transcript", "payload": {"machine": "m"}}),
-            )),
-        )
-        .await;
-    assert!(
-        bad_transcript.is_err(),
-        "缺字段 transcript 必须返回错误: {bad_transcript:?}"
-    );
-
+    // 错误路径不 panic：未知记忆类型 / 未知工具 → Err 而非 panic
     let bad_type = client
         .call_tool(
             CallToolRequestParams::new("memory_add").with_arguments(args(
@@ -698,7 +669,7 @@ async fn memory_edit_memory_deprecate_wire_roundtrip() -> anyhow::Result<()> {
 
 /// MCP wire 端到端（M52）：memory_add（scope 显式 personal:default——owner 门
 /// 对齐，沿 M51 用例形态）→ memory_feedback adopted（带 query）→ 正文 "ok"
-/// （String 返回形态，沿 session_capture 的 content text 断言）；非法 signal →
+/// （String 返回形态，content text 断言）；非法 signal →
 /// invalid_params（core 枚举校验经 err_data 映射）；缺 memory_id → rmcp
 /// 反序列化 invalid_params。落库回读面在 tests/direct.rs（本面只锁 wire）。
 #[tokio::test]

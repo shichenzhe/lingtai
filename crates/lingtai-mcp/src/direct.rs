@@ -15,8 +15,6 @@
 //! 个人库原件 / L2 泛化件→项目库原件），按 id 回表同径。
 //! 单指针底账读失败折 kind=error entry 按指针隔离（一条坏
 //! 指针不炸整聚合；direct 面无 HTTP 越权信号，Err 恒基础设施类）。
-//! capture 的 transcript owner 取构造 `owner` 字段
-//! （配置声明的操作者身份，缺省 "default" 现状零漂移；actor 位不动）。
 
 use std::sync::Arc;
 
@@ -53,13 +51,12 @@ pub struct DirectBackend {
     /// `memory_add` 未传 scope 时的回填缺省（serve 侧经 `dream_default_scope`
     /// 同源注入）。
     default_scope: String,
-    /// direct 面操作者身份：`session_capture` 的
-    /// transcript **owner 位**——配置声明的 trusted-operator（部署声明的
-    /// 操作者，非 HTTP 身份传播；该面工具调用不携带 AuthContext 的现状
-    /// 不变）。缺省 `"default"` 现状零漂移（恒 `"default"`）；serve
-    /// 侧接线 `[dream] default_user`（与 `default_scope` 同键同源——owner
-    /// 语义与 rest 面 token 解析对齐，跨租户对称性恢复）。**actor 位不动**
-    /// （恒 `"agent"`，owner 与 actor 正交）。
+    /// direct 面缺省属主：身份门 [`Self::ensure_operator_scope`] 在
+    /// 无会话身份（operator = None）时的回落属主——`propose_edit_as` /
+    /// `propose_deprecate_as` 等写面在用；transcript 检索通道的 owner
+    /// 锚（`search_as` owner = None 时）同源取它。缺省 `"default"` 现状
+    /// 零漂移；serve 侧接线 `[dream] default_user`（与 `default_scope`
+    /// 同键同源）。**actor 位不动**（恒 `"agent"`，owner 与 actor 正交）。
     owner: String,
     /// 用户写入面自动审策略（governance auto_approve，serve 从
     /// `[governance]` 配置注入；None = 关——恒 pending 零漂移）。
@@ -314,7 +311,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
     }
 }
 
-/// `session_capture` kind="transcript" 时的 payload 形状；缺字段在反序列化处报 Invalid。
+/// REST `POST /api/capture` 的 kind="transcript" payload 形状；缺字段在反序列化处报 Invalid。
 #[derive(Debug, serde::Deserialize)]
 struct TranscriptPayload {
     machine: String,
@@ -340,15 +337,14 @@ struct TranscriptPayload {
     /// 不可信会话（粘贴的网文/他源材料）——行照常落库（`lt:t:` 溯源与
     /// 读面不受影响），encode 门下推排除（不进提炼——污染隔离在源头）。
     /// 缺键 = false（既有调用面 wire 形状与行为零漂移）。REST `/api/capture`
-    /// 与 MCP session_capture 共经本 payload 形状（payload 本就是自由 JSON，
-    /// 可选键 additive——MCP 工具签名零触碰）。
+    /// 共经本 payload 形状（payload 本就是自由 JSON，可选键 additive）。
     #[serde(default)]
     untrusted: bool,
 }
 
 /// capture 本体（actor 参数化）：REST `/api/capture`（有身份模式
-/// 记 `human:<user>`，无鉴权态沿用 "agent"）与 [`DirectBackend::capture`]
-/// （MCP session_capture，actor 固定 "agent"）共用同一分流与校验——行为零漂移。
+/// 记 `human:<user>`，无鉴权态沿用 "agent"）与其它直连调用方共用
+/// 同一分流与校验——行为零漂移。
 ///
 /// - `kind="transcript"` → payload 须含 machine/project/session_id/agent/
 ///   content，按 (owner, machine, session_id) upsert（服务端去重，
@@ -362,8 +358,7 @@ struct TranscriptPayload {
 ///   与 [`Lingtai::capture_transcript_timed`]）；
 ///   `owner`（spec §12.14）是**显式入参**（不反解 actor
 ///   字符串——两概念正交）：REST 面传呈递 token 解析出的用户名（未鉴权
-///   `"default"`），MCP direct 面取 `DirectBackend::owner`（可配的
-///   操作者身份，缺省 `"default"` 现状零漂移——配置声明而非会话传播）；
+///   `"default"`）；
 ///   payload 携带的外来 owner 字段被 [`TranscriptPayload`] 反序列化
 ///   天然忽略（客户端不可声明租户）；
 /// - 其余 kind → 落 events，actor 取入参。
@@ -664,30 +659,6 @@ impl MemoryBackend for DirectBackend {
         // （缺向量行由 `lingtai embed` backfill 补齐）。
         self.embed_memory_quiet(&m).await;
         Ok(to_dto(&m))
-    }
-
-    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
-        // MCP session_capture 面（/mcp 直连）：actor 沿 "agent"（现状，
-        // owner 与 actor 正交）；owner 取构造身份（缺省
-        // "default" 零漂移——serve 侧接 [dream] default_user，配置声明式
-        // trusted-operator，跨租户对称性恢复；鉴权门在 HTTP 层、身份不进
-        // MCP 会话的现状不变，操作者身份来自部署配置而非会话传播）。
-        capture_event(&self.lt, ev, "agent", &self.owner).await
-    }
-
-    /// direct 面覆写：非超管会话身份强制
-    /// transcript **owner 位**（`Some(sub)` 覆盖配置声明的
-    /// trusted-operator——配置身份是部署级单值，会话身份更细粒度
-    /// 且不可由客户端声明〔铁则：payload 携带的外来 owner 字段仍被
-    /// `TranscriptPayload` 天然忽略〕；审计记原值递延，本线只
-    /// 钳制不审计）；`None`/超管 → 配置 owner 现状零漂移。actor 位不动
-    /// （恒 "agent"，owner 与 actor 正交）。
-    async fn capture_with_owner(&self, ev: SessionCaptureEvent, owner: Option<&str>) -> Result<()> {
-        let effective = owner.unwrap_or(&self.owner);
-        // actor 身份联动——operator 在场（非超管直连会话）记会话
-        // 用户名（审计可追，与 REST 面 human:<user> 口径对齐）；缺省
-        // "agent"（无身份/网关现状，语义不变）
-        capture_event(&self.lt, ev, owner.unwrap_or("agent"), effective).await
     }
 
     /// edit 提案：先取目标行（缺失 → Invalid not found——

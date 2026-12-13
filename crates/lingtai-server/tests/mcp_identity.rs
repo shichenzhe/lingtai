@@ -13,8 +13,8 @@
 //!    从 403 变可用被钳制）；
 //! 3. 超管 token → 跨 scope 搜索自由（现状对照）；
 //! 4. 无鉴权 router → 全工具自由（零漂移锚）；
-//! 5. 普通用户 session_capture → transcripts owner 强制会话 sub（配置
-//!    owner 被覆盖；超管对照臂走配置 owner）；
+//! 5. 无身份 /mcp 会话的写面属主回落配置 owner（`[dream] default_user`
+//!    装配的 `DirectBackend.owner`——memory_edit 配置域内放行、域外拒）；
 //! 6. （M78）普通用户 memory_edit 本人库目标行提案成功——M51 配置 owner
 //!    自查门身份感知（F-1 缺口闭合：default_user 未对齐不再阻断）；
 //! 7. 交接单三件 wire 级身份贯穿（静态 token 经塔层取身份：无关人不可
@@ -25,7 +25,6 @@ mod common;
 
 use common::{DataDir, create_user};
 
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -37,7 +36,7 @@ use lingtai_server::auth::AuthIdentities;
 use lingtai_server::ldap::MockVerifier;
 use lingtai_server::oauth::{OAuthCfg, OAuthState};
 use lingtai_server::{AppState, LdapCfg, build_router, build_router_with_identities};
-use lingtai_types::model::NewHandoff;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewHandoff, NewMemory};
 use tower::ServiceExt;
 
 /// bootstrap 超管 token（cookie/bearer 呈递即超管 "default"）。
@@ -62,8 +61,8 @@ struct Fixture {
 
 /// 装配（生产形态 AppState + db_backed 身份表开 ldap login 放行位 +
 /// Mock 验证器——复制 tests/oauth_flow.rs 的 build_app，差异两处：
-/// `backend_owner` 参数化 DirectBackend 配置 owner（臂 5 钳制覆盖的
-/// 对照面）；`authed = false` 走无鉴权 router（臂 4 零漂移锚）。
+/// `backend_owner` 参数化 DirectBackend 配置 owner（臂 5 属主回落的
+/// 观察面）；`authed = false` 走无鉴权 router（臂 4 零漂移锚）。
 fn build_app(
     lt: &Arc<Lingtai>,
     backend_owner: &str,
@@ -419,25 +418,6 @@ async fn search_hits(
         .expect("memory_search 应有 hits")
 }
 
-/// 只读直查 transcripts 行的 owner 位（machine+session 定位；缺行 →
-/// None）——形态复制 tests/serve.rs 的 transcript_owner。
-fn transcript_owner(data_dir: &Path, machine: &str, session_id: &str) -> Option<String> {
-    let conn = rusqlite::Connection::open_with_flags(
-        data_dir.join("lingtai.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
-    match conn.query_row(
-        "SELECT owner FROM transcripts WHERE machine = ?1 AND session_id = ?2",
-        [machine, session_id],
-        |r| r.get(0),
-    ) {
-        Ok(o) => Some(o),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => panic!("transcripts owner 查询失败：{e}"),
-    }
-}
-
 // ---- 1. 普通用户 JWT：身份贯穿主证据 ----
 
 /// 普通用户 JWT 直连 /mcp：initialize 200（M9-T4 门退役）+ memory_search
@@ -529,8 +509,7 @@ async fn super_token_free() {
 
 /// 无鉴权 router：extensions 恒无身份 → 工具层缺席=自由（R-M76-2 的
 /// None 臂）——memory_add 跨 scope 直落（无身份门）；memory_search 缺省无
-/// 过滤全量；session_capture transcript owner = 配置 owner（"default"——
-/// 现状零漂移）。
+/// 过滤全量。
 #[tokio::test]
 async fn no_auth_router_free() {
     let fxt = plain_fixture();
@@ -579,97 +558,85 @@ async fn no_auth_router_free() {
     // memory_search 缺省 → 无过滤全量
     let hits = search_hits(&fxt.app, None, None).await;
     assert_eq!(hits.len(), 2, "无鉴权缺省无过滤全量（零漂移锚）");
-
-    // session_capture → owner = 配置 owner（default）——身份缺席不强制
-    let body = mcp_tools_call(
-        &fxt.app,
-        None,
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "m76-noauth", "project": "lingtai",
-                "session_id": "s-noauth", "agent": "claude-code",
-                "content": "无鉴权臂 capture 样本"
-            }
-        }),
-    )
-    .await;
-    let msg = sse_rpc_json(&body);
-    assert!(
-        msg.get("error").is_none(),
-        "无鉴权 session_capture 应自由：{msg}"
-    );
-    assert_eq!(
-        transcript_owner(fxt._dir.path(), "m76-noauth", "s-noauth").as_deref(),
-        Some("default"),
-        "无身份 → owner = 配置 default（现状零漂移）"
-    );
 }
 
-// ---- 5. session_capture owner 强制（D 分面 e2e）----
+// ---- 5. 无身份写面属主回落配置 owner（DirectBackend.owner 装配）----
 
-/// 普通用户 session_capture（payload 夹带外来 owner 字段——客户端不可声明
-/// 租户，M18 铁则）→ transcripts owner 强制会话 sub（bob），配置 owner
-/// （alice——部署声明的 trusted-operator）被覆盖；超管对照臂 → 配置
-/// owner 原样（R-M76-5 现状零漂移）。
+/// 底账直造 active episodic 目标行（种子不经被测工具面）。
+async fn seed_active_row(lt: &Lingtai, scope: &str) -> lingtai_types::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Episodic,
+        scope: scope.to_string(),
+        title: None,
+        body: format!("{SEED_KW} {scope} owner 回落目标行"),
+        confidence: 0.8,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+    })
+    .await
+    .unwrap()
+}
+
+/// serve 按 `[dream] default_user = "alice"` 装配（run() 把 `dream_owner`
+/// 注入 `DirectBackend.owner`——本夹具经 `build_app` 的 `backend_owner`
+/// 参数同源复刻）+ 无身份 `/mcp` 会话调 `memory_edit`：operator 门回落
+/// 配置 owner——`personal:alice` 目标行提案放行，`personal:bob` 目标行
+/// 拒 "outside operator scope"（写面属主随配置 owner 的观察面）。
 #[tokio::test]
-async fn capture_owner_forced_e2e() {
-    let fxt = authed_fixture("alice");
-    let bob_token = create_user(&fxt.app, ADMIN_TOKEN, "bob").await;
+async fn no_identity_memory_edit_falls_back_to_configured_owner() {
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let (app, _) = build_app(&lt, "alice", false, false);
 
-    // bob（非超管）：owner 强制 bob（配置 alice + payload 外来 owner 双双
-    // 被覆盖/忽略）
+    let alice_row = seed_active_row(&lt, "personal:alice").await;
+    let bob_row = seed_active_row(&lt, "personal:bob").await;
+
+    // 配置域内（personal:alice）：无身份提案放行（pending + lt:edit: 指针）
     let body = mcp_tools_call(
-        &fxt.app,
-        Some(&format!("Bearer {bob_token}")),
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "m76-capture", "project": "lingtai",
-                "session_id": "s-bob", "agent": "claude-code",
-                "content": "bob 会话流水样本",
-                "owner": "alice"
-            }
-        }),
+        &app,
+        None,
+        "memory_edit",
+        serde_json::json!({ "id": alice_row.id, "body": "配置域内修正正文。" }),
     )
     .await;
     let msg = sse_rpc_json(&body);
     assert!(
         msg.get("error").is_none(),
-        "非超管 session_capture 应可用：{msg}"
+        "配置域内目标行应放行（属主回落配置 owner=alice）：{msg}"
     );
+    let prop = tool_payload(&msg);
+    assert_eq!(prop["status"], serde_json::json!("pending"));
     assert_eq!(
-        transcript_owner(fxt._dir.path(), "m76-capture", "s-bob").as_deref(),
-        Some("bob"),
-        "非超管 capture owner 强制会话 sub（配置 alice 被覆盖）"
+        prop["sources"],
+        serde_json::json!([format!("lt:edit:{}", alice_row.id)]),
+        "提案经 lt:edit: 指针锚定目标行"
     );
 
-    // 超管对照：owner = 配置 alice 原样（不强制）
+    // 配置域外（personal:bob）：无身份提案拒 "outside operator scope"
     let body = mcp_tools_call(
-        &fxt.app,
-        Some(&format!("Bearer {ADMIN_TOKEN}")),
-        "session_capture",
-        serde_json::json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": "m76-capture", "project": "lingtai",
-                "session_id": "s-super", "agent": "claude-code",
-                "content": "超管会话流水样本"
-            }
-        }),
+        &app,
+        None,
+        "memory_edit",
+        serde_json::json!({ "id": bob_row.id, "body": "配置域外修正正文。" }),
     )
     .await;
     let msg = sse_rpc_json(&body);
-    assert!(
-        msg.get("error").is_none(),
-        "超管 session_capture 应自由：{msg}"
-    );
     assert_eq!(
-        transcript_owner(fxt._dir.path(), "m76-capture", "s-super").as_deref(),
-        Some("alice"),
-        "超管 capture owner = 配置 alice（现状零漂移）"
+        msg["error"]["code"],
+        serde_json::json!(-32602),
+        "配置域外目标行须 invalid_params：{msg}"
+    );
+    assert!(
+        msg["error"]["message"]
+            .as_str()
+            .expect("error 应有 message")
+            .contains("outside operator scope"),
+        "配置 owner 门文案锚：{msg}"
     );
 }
 

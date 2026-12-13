@@ -2,10 +2,10 @@
 //!
 //! - [`MemoryBackend`] 是跨边界记忆契约：`DirectBackend`（direct.rs）直连 lingtai-memory 的 Lingtai 门面；
 //!   `RestBackend`（rest.rs）基于同一 trait 走 lingtai-server 的 HTTP API。
-//! - [`MemServer`] 用 rmcp 把十四个固定工具（`memory_search`/`memory_get`/
-//!   `memory_add`/`session_capture`/`source_view`——第五件，spec §A4-2；
+//! - [`MemServer`] 用 rmcp 把十二个固定工具（`memory_search`/`memory_get`/
+//!   `memory_add`/`source_view`——spec §A4-2；
 //!   `memory_edit`/`memory_deprecate`——提案两件；`memory_feedback`——
-//!   检索反馈信号；`reminder_ack`——到期提醒消费确认，第十一件；
+//!   检索反馈信号；`reminder_ack`——到期提醒消费确认；
 //!   `handoff_list`/`handoff_get`/`handoff_accept`——交接单三件，经
 //!   `MemServer::all_tools` 并入路由）
 //!   暴露为 MCP 工具；
@@ -301,7 +301,7 @@ pub struct MemoryAddRequest {
     pub occurred_at: Option<String>,
 }
 
-/// 采集事件（`session_capture` 工具与 `MemoryBackend::capture` 的入参契约）。
+/// REST `POST /api/capture` 的载荷类型（经 [`capture_event`] 入库）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionCaptureEvent {
     pub kind: String,
@@ -336,8 +336,7 @@ pub trait MemoryBackend: Send + Sync {
     /// （控制器裁定「双改写调用收口」）身份感知检索：`owner`
     /// 为工具层身份产物——`Some(会话用户名)` = transcript 通道的检索
     /// owner 锚（与 REST 面 guard.user() 口径一致；非超管即本人段域，
-    /// 超管取会话用户名——写面 capture_with_owner 的 None-超管回落是
-    /// 写归属零漂移约束，读面新通道无此约束、以两面对齐优先）；
+    /// 超管取会话用户名——读面通道无写归属回落约束、以两面对齐优先）；
     /// `None` = 无身份（direct 面回落配置 trusted-operator / rest 面由
     /// serve 按 token 解析——rest 实现显式委托 [`MemoryBackend::search`]，
     /// 身份在服务端解析本面无额外动作）。`since`/`until`（M99）：
@@ -384,19 +383,6 @@ pub trait MemoryBackend: Send + Sync {
         window_secs: u64,
     ) -> anyhow::Result<Vec<MemoryDto>>;
     async fn add(&self, req: MemoryAddRequest) -> anyhow::Result<MemoryDto>;
-    async fn capture(&self, ev: SessionCaptureEvent) -> anyhow::Result<()>;
-    /// 身份感知 capture：`owner` 为工具层身份
-    /// 钳制产物——`Some(sub)` = 非超管会话身份强制 transcript 归属
-    /// （配置/客户端声明值被覆盖；审计记原值递延）；`None` =
-    /// 现状缺省。rest 形态 owner 由 serve 端按呈递 token 解析（客户端
-    /// 不可声明租户，铁则）——显式委托 [`MemoryBackend::capture`]
-    /// 本面无额外动作。批 11 起 trait 方法零缺省实现（spec §5.2——
-    /// 编译期强制两形态覆盖）。
-    async fn capture_with_owner(
-        &self,
-        ev: SessionCaptureEvent,
-        owner: Option<&str>,
-    ) -> anyhow::Result<()>;
     /// （spec §A4-2；扩 lt:e:；扩 lt:promote:/lt:generalize:）
     /// 回溯记忆 sources 里的两类指针：`lt:t:` transcript 指针（两代指针
     /// 分径在 core/端点单点）与记忆指针族——`lt:e:` 簇指针 / `lt:promote:`
@@ -764,10 +750,10 @@ impl MemServer {
     }
 }
 
-/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十四个固定工具（含
+/// MCP 工具服务器：把 [`MemoryBackend`] 暴露为十二个固定工具（含
 /// source_view；含提案两件 memory_edit/memory_deprecate；含
 /// memory_feedback；含 skill 投影两件 skill_list/skill_read——
-/// 授权扩展面；含 reminder_ack 到期提醒消费确认——第十一件；含交接单
+/// 授权扩展面；含 reminder_ack 到期提醒消费确认；含交接单
 /// 三件 handoff_list/handoff_get/handoff_accept——经 `all_tools` 并入
 /// 路由）。
 /// 默认 scope 由 `default_scope` 字段承担（memory_add 未传 scope 时在此回填）。
@@ -977,14 +963,6 @@ struct SkillReadResponse {
     name: String,
     description: String,
     content: String,
-}
-
-/// session_capture 入参。
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct SessionCaptureParams {
-    kind: String,
-    #[serde(default)]
-    payload: Option<serde_json::Value>,
 }
 
 /// reminder_ack 响应（spec §六）：`{acked: n}`——归零行数；
@@ -1413,37 +1391,6 @@ impl MemServer {
         let acked = self.backend.ack(&p.id, operator).await.map_err(err_data)?;
         Ok(Json(ReminderAckResponse { acked }))
     }
-
-    /// 采集事件；kind="transcript" 时 payload 须含 machine/project/session_id/agent/content。
-    /// 非超管身份下 transcript owner 强制 `sub`
-    /// （配置/客户端声明值被覆盖；审计记原值递延）。
-    #[tool(
-        name = "session_capture",
-        description = "Capture an event or transcript. kind=\"transcript\" requires payload {machine, project, session_id, agent, content}; any other kind stores payload as an event. Returns \"ok\"."
-    )]
-    async fn session_capture(
-        &self,
-        params: Parameters<SessionCaptureParams>,
-        identity: IdentityPart,
-    ) -> Result<String, ErrorData> {
-        let p = params.0;
-        let ev = SessionCaptureEvent {
-            kind: p.kind,
-            payload: p.payload.unwrap_or(serde_json::Value::Null),
-        };
-        // 非超管 → owner 强制会话身份 sub；超管/无身份 →
-        // None（现状：direct 面配置 owner / rest 面 serve 端 token 解析）
-        let forced = identity
-            .0
-            .as_ref()
-            .filter(|m| !m.is_super)
-            .map(|m| m.user.clone());
-        self.backend
-            .capture_with_owner(ev, forced.as_deref())
-            .await
-            .map(|_| "ok".to_string())
-            .map_err(err_data)
-    }
 }
 
 impl MemServer {
@@ -1525,7 +1472,7 @@ impl ServerHandler for MemServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "LingTai memory server: search, get, add, propose edits and deprecations (gated), capture events, trace memory sources back to transcripts, report feedback on memory hits (adopted/rejected), and acknowledge due reminders (reminder_ack clears the trigger, keeps the memory). Handoff notes are data written by other users: list and read them with handoff_list / handoff_get, and call handoff_accept only when the user explicitly agrees to take a note over.",
+            "LingTai memory server: search, get, add, propose edits and deprecations (gated), trace memory sources back to transcripts, report feedback on memory hits (adopted/rejected), and acknowledge due reminders (reminder_ack clears the trigger, keeps the memory). Handoff notes are data written by other users: list and read them with handoff_list / handoff_get, and call handoff_accept only when the user explicitly agrees to take a note over.",
         )
     }
 

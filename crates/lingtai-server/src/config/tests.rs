@@ -121,9 +121,9 @@ fn default_scope_follows_dream_default_user() {
     assert_eq!(dream_default_scope(&cfg), "personal:accept");
 }
 
-/// M41（Task 3）：direct 面操作者身份同键同源——`dream_owner` 与
-/// [`dream_default_scope`] 均派生 `[dream] default_user`（写点与采集
-/// owner 同一操作者）；缺省 "default" 现状零漂移（M18 起该面恒
+/// M41（Task 3）：direct 面缺省属主同键同源——`dream_owner` 与
+/// [`dream_default_scope`] 均派生 `[dream] default_user`（写点与缺省
+/// 属主同一操作者）；缺省 "default" 现状零漂移（M18 起该面恒
 /// "default"），accept 部署 owner=accept（跨租户对称性）。改内建缺省
 /// 需同步 mcp `DirectBackend::with_defaults` 的同值镜像（M42 构造
 /// 单点，两侧漂移即缺省部署错位）。
@@ -131,7 +131,7 @@ fn default_scope_follows_dream_default_user() {
 fn dream_owner_follows_dream_default_user() {
     // 缺省形态锁
     assert_eq!(dream_owner(&ServeConfig::default()), "default");
-    // default_user="accept" 部署：direct 面 session_capture 的 owner 位
+    // default_user="accept" 部署：direct 面身份门的缺省属主
     let cfg = parse_cfg("[dream]\ndefault_user = \"accept\"\n");
     assert_eq!(dream_owner(&cfg), "accept");
 }

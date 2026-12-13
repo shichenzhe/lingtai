@@ -449,11 +449,9 @@ mod tests {
             .unwrap()
     }
 
-    /// 经 `/mcp` 跑一次 `tools/call session_capture`（M41 Task 3 接线验收用；
-    /// 三步会话与 [`memory_search_via`] 同源），返回 tools/call 的（SSE）
-    /// 响应体。kind/payload 透传——transcript payload 的 machine/session
-    /// 由调用方固定便于底账断言。
-    async fn session_capture_via(gw: &str, kind: &str, payload: serde_json::Value) -> String {
+    /// 经 `/mcp` 跑一次 `tools/call skill_list`（只读工具；三步会话与
+    /// [`memory_search_via`] 同源），返回 tools/call 的（SSE）响应体。
+    async fn skill_list_via(gw: &str) -> String {
         let client = lingtai_llm::http::lingtai_client().build().unwrap();
         let init = client
             .post(format!("{gw}/mcp"))
@@ -489,9 +487,7 @@ mod tests {
             .body(
                 serde_json::json!({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": { "name": "session_capture", "arguments": {
-                        "kind": kind, "payload": payload
-                    } }
+                    "params": { "name": "skill_list", "arguments": {} }
                 })
                 .to_string(),
             )
@@ -560,23 +556,39 @@ mod tests {
         );
     }
 
-    /// M41（Task 3）：direct 面操作者身份接线验收——上游 serve 以
-    /// `[dream] default_user = "accept"` 部署形态组装（`run()` 内
-    /// `dream_default_scope`/`dream_owner` 同键同源的生产接线在此复刻：
-    /// default_scope=personal:accept + owner=accept），直连 `/mcp` 的
-    /// `session_capture` 经真 HTTP 三步会话 → transcript **owner 位** = 配置
-    /// 操作者 accept（default 名下无行——跨租户对称性）；**actor 位不动**
-    /// （非 transcript kind 的 events actor 恒 "agent"）。
+    /// 上游 serve 直连面（DirectBackend 所在）的真 HTTP 接线冒烟：按
+    /// `run()` 内 `dream_default_scope`/`dream_owner` 同键同源的部署形态
+    /// 组装（default_scope=personal:accept + owner=accept），经三步会话
+    /// 调只读工具 `skill_list`——active procedural 播种行投影为目录条目
+    /// `lingtai-<id>`（smoke_stdio 的 skill_list 断言形态：skills 数组、
+    /// name = lingtai-<id>）。
     /// 注：本用例打上游直连面（DirectBackend 所在）；local 网关自身两面是
-    /// `RestBackend`（capture 走上游 REST，owner 由 token 身份解析——
-    /// 客户端不得声明租户 R-M18-1），无 direct 接线点。
+    /// `RestBackend`（走上游 REST，owner 由 token 身份解析——客户端不得
+    /// 声明租户 R-M18-1），无 direct 接线点。
     #[tokio::test]
-    async fn upstream_mcp_session_capture_owner_follows_dream_default_user() {
+    async fn upstream_mcp_skill_list_reads_direct_face() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        std::mem::forget(dir); // 测试进程内保活数据目录
         // accept 部署的 run() 同款两键（dream_default_scope / dream_owner
-        // 同键同源——写点与采集 owner 同一操作者）
+        // 同键同源）
+        let skill = lt
+            .add(NewMemory {
+                type_: MemoryType::Procedural,
+                scope: "personal:accept".into(),
+                title: Some("直连面 skill 目录条目".into()),
+                body: "发布前跑 lingtai memory export 校验".into(),
+                confidence: 0.8,
+                status: MemoryStatus::Active,
+                tags: vec![],
+                sources: vec![],
+                expires_at: None,
+                trigger_at: None,
+                fired_at: None,
+                occurred_at: None,
+            })
+            .await
+            .unwrap();
+        std::mem::forget(dir); // 测试进程内保活数据目录
         let backend = Arc::new(DirectBackend::new(
             Arc::clone(&lt),
             "personal:accept",
@@ -607,44 +619,14 @@ mod tests {
         });
         let gw = format!("http://{addr}");
 
-        // transcript：owner 位 = 配置操作者（配置声明式 trusted-operator）
-        let body = session_capture_via(
-            &gw,
-            "transcript",
-            serde_json::json!({
-                "machine": "cli-m41t3", "project": "lingtai",
-                "session_id": "s-t3", "agent": "claude-code",
-                "content": "accept 部署操作者的会话流水（M41 T3 接线）"
-            }),
-        )
-        .await;
-        assert!(body.contains("ok"), "session_capture 应成功：{body}");
-        let got = lt
-            .store
-            .latest_transcript_for("accept", "cli-m41t3", "s-t3")
-            .await
-            .unwrap()
-            .expect("owner 位 = 配置操作者 accept");
-        assert_eq!(got.content, "accept 部署操作者的会话流水（M41 T3 接线）");
+        let body = skill_list_via(&gw).await;
         assert!(
-            lt.store
-                .latest_transcript_for("default", "cli-m41t3", "s-t3")
-                .await
-                .unwrap()
-                .is_none(),
-            "不得落缺省 default 名下（跨租户对称性）"
+            body.contains("\"skills\""),
+            "skill_list 应成功返回 skills 目录：{body}"
         );
-
-        // 非 transcript kind：events 的 actor 位不动（恒 "agent"）
-        let body =
-            session_capture_via(&gw, "hook", serde_json::json!({"tool": "session_capture"})).await;
-        assert!(body.contains("ok"), "事件捕获应成功：{body}");
-        let events = lt.store.list_recent_events(10).await.unwrap();
         assert!(
-            events
-                .iter()
-                .any(|(_, kind, actor, _)| kind == "hook" && actor == "agent"),
-            "actor 位不动（owner 与 actor 正交）：{events:?}"
+            body.contains(&format!("lingtai-{}", skill.id)),
+            "目录条目 = 播种的 active procedural 行（lingtai-<id>）：{body}"
         );
     }
 

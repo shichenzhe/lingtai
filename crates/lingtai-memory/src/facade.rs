@@ -38,9 +38,9 @@ pub struct Lingtai {
     data_dir: PathBuf,
     /// Rewrite 重捕获的软失效联动开关（spec §12.10-4），缺省 **true**
     /// （serve `[dream] invalidate_on_rewrite` 缺省一致；缺省行为变化经
-    /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 两面
-    /// （REST `/api/capture` 与 MCP `session_capture` 直连）同经
-    /// [`Lingtai::capture_transcript`] 消费——false = Rewrite 只判定不联动。
+    /// 用户显式批准，spec §12.10-4）。serve 启动按配置注入；capture 面
+    /// （REST `/api/capture`）同经 [`Lingtai::capture_transcript`] 消费
+    /// ——false = Rewrite 只判定不联动。
     invalidate_on_rewrite: std::sync::atomic::AtomicBool,
     /// 图谱域服务（查询后端/边镜像/实体图谱参数三槽 + 消费面方法族
     /// ——领域实现在 lingtai-graph；门面方法一行委托，setter 转发服务
@@ -362,8 +362,8 @@ impl Lingtai {
     ///
     /// **不含 Rewrite 判定与开关**：三态由
     /// [`lingtai_store::backend::StoreBackend::upsert_transcript_tristate_timed`] 返回，
-    /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture /
-    /// MCP session_capture 接线面）持 Rewrite 判定不联动——本方法不被触达。
+    /// `[dream] invalidate_on_rewrite = false` 时调用方（REST capture
+    /// 接线面）持 Rewrite 判定不联动——本方法不被触达。
     ///
     /// **失效目标按 owner 归属过滤（spec §12.14）**——具名 owner
     /// （如 alice/bob）只失效本人 `personal:<owner>` 库**及其项目子树**
@@ -387,9 +387,8 @@ impl Lingtai {
     /// **capture 写入面的 transcript（spec §12.10-1/2）
     /// 落库单点**——三态 upsert（[`StoreBackend::upsert_transcript_tristate_timed`]）
     /// 加 Rewrite 软失效联动（开关开时
-    /// [`Self::invalidate_transcript_memories`]）。REST `/api/capture` 与
-    /// MCP `session_capture`（DirectBackend 直连）同经此方法，两面行为一致
-    /// （RestBackend 走 REST 自然继承）。
+    /// [`Self::invalidate_transcript_memories`]）。REST `/api/capture`
+    /// 等采集调用方同经此方法，行为一致。
     ///
     /// - Unchanged / Growth：如实判定但**无副作用**（增长语义交给 merge
     ///   兜底；同内容全链路 NOOP）；

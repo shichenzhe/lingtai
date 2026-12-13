@@ -403,7 +403,7 @@ mod m76_identity_tests {
     }
 }
 
-// ---- 八工具身份接线 direct 集成钳制矩阵 ----
+// ---- 七工具身份接线 direct 集成钳制矩阵 ----
 
 /// direct 集成钳制矩阵（brief 法 2）：MemServer + DirectBackend（真实
 /// sqlite 底账）**直调工具方法消费面**（`Parameters` + `IdentityPart`
@@ -643,76 +643,6 @@ mod m76_direct_clamp_tests {
             .expect("非法时间值须 invalid_params 拒绝");
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "invalid_params 语义");
         assert!(err.message.contains("since/until"), "文案：{}", err.message);
-    }
-
-    /// 矩阵 2（D 分面，R-M76-5）：session_capture 非超管身份 → transcripts
-    /// owner 强制 sub（配置 owner 被覆盖）；无身份 → 配置 owner（现状零
-    /// 漂移锚）；超管 → 配置 owner 原样。
-    #[tokio::test]
-    async fn session_capture_owner_forced_to_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        // 配置 owner=alice（M41 trusted-operator）——非超管会话身份覆盖之
-        let srv = MemServer::new(
-            Arc::new(DirectBackend::new(
-                lt.clone(),
-                "personal:default",
-                "alice",
-                None,
-            )),
-            "personal:default",
-        );
-        let tr = |sid: &str| {
-            Parameters(SessionCaptureParams {
-                kind: "transcript".into(),
-                payload: Some(serde_json::json!({
-                    "machine": "mac-1", "project": "p", "session_id": sid,
-                    "agent": "claude", "content": "钳制矩阵采集正文"
-                })),
-            })
-        };
-        // 非超管 bob → 行 owner=bob（不落配置 owner alice 名下）
-        srv.session_capture(tr("s-1"), id("bob", false))
-            .await
-            .unwrap();
-        assert!(
-            lt.store
-                .latest_transcript_for("bob", "mac-1", "s-1")
-                .await
-                .unwrap()
-                .is_some(),
-            "owner 强制为会话身份 bob"
-        );
-        assert!(
-            lt.store
-                .latest_transcript_for("alice", "mac-1", "s-1")
-                .await
-                .unwrap()
-                .is_none(),
-            "不落配置 owner alice 名下"
-        );
-        // 无身份 → 配置 owner alice（现状零漂移锚）
-        srv.session_capture(tr("s-2"), IdentityPart(None))
-            .await
-            .unwrap();
-        assert!(
-            lt.store
-                .latest_transcript_for("alice", "mac-1", "s-2")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        // 超管 → 配置 owner 原样（自由）
-        srv.session_capture(tr("s-3"), id("root", true))
-            .await
-            .unwrap();
-        assert!(
-            lt.store
-                .latest_transcript_for("alice", "mac-1", "s-3")
-                .await
-                .unwrap()
-                .is_some()
-        );
     }
 
     /// 矩阵 3+4（B/C 分面）：memory_get/source_view 非超管取他人记忆 → 拒

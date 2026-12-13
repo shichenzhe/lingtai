@@ -3,10 +3,7 @@
 
 use std::sync::Arc;
 
-use lingtai_mcp::{
-    DirectBackend, MemoryAddRequest, MemoryBackend, RestBackend, SessionCaptureEvent,
-    render_skill_md,
-};
+use lingtai_mcp::{DirectBackend, MemoryAddRequest, MemoryBackend, RestBackend, render_skill_md};
 use lingtai_memory::Lingtai;
 use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory, ProposalPatch};
 use wiremock::matchers::{self, body_json, method, path, query_param};
@@ -146,15 +143,8 @@ async fn rest_backend_get_percent_encodes_id() {
 }
 
 #[tokio::test]
-async fn rest_backend_capture_and_index() {
+async fn rest_backend_index_view() {
     let server = MockServer::start().await;
-    // POST /api/capture → 204 → Ok(())
-    Mock::given(method("POST"))
-        .and(path("/api/capture"))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&server)
-        .await;
     // GET /api/index?scope=&max_lines= → 200 markdown 文本
     Mock::given(method("GET"))
         .and(path("/api/index"))
@@ -173,12 +163,6 @@ async fn rest_backend_capture_and_index() {
 
         timeout: None,
     };
-    b.capture(SessionCaptureEvent {
-        kind: "hook".into(),
-        payload: serde_json::json!({"tool": "memory_add"}),
-    })
-    .await
-    .unwrap();
     let view = b.index_view(Some("personal:default"), 200).await.unwrap();
     assert!(
         view.contains("memories/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
@@ -2442,13 +2426,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
         .expect(1)
         .mount(&server)
         .await;
-    // session_capture → POST /api/capture（同上：200 体不消费）
-    Mock::given(method("POST"))
-        .and(path("/api/capture"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
-        .expect(1)
-        .mount(&server)
-        .await;
     // skill_list → GET /api/memories?type=procedural&status=active&limit=50
     // （工具面 limit 缺省 50——钳制在工具层）
     Mock::given(method("GET"))
@@ -2524,12 +2501,12 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 注册面：tools/list 全量（14 名 ASCII 升序硬锁——与 direct 形态同款
+    // 注册面：tools/list 全量（13 名 ASCII 升序硬锁——与 direct 形态同款
     // 断言，矩阵两半边同构）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 14, "十四件套注册面零缺：{names:?}");
+    assert_eq!(tools.tools.len(), 13, "十三件套注册面零缺：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -2543,7 +2520,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
             "memory_get",
             "memory_search",
             "reminder_ack",
-            "session_capture",
             "skill_list",
             "skill_read",
             "source_view"
@@ -2575,10 +2551,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
             "memory_feedback",
             serde_json::json!({"memory_id": "01covmem", "signal": "adopted"}),
         ),
-        (
-            "session_capture",
-            serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
-        ),
         ("source_view", serde_json::json!({"id": "01covmem"})),
         ("skill_list", serde_json::json!({})),
         (
@@ -2587,7 +2559,7 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
         ),
         ("reminder_ack", serde_json::json!({"id": "01covmem"})),
     ];
-    assert_eq!(cases.len(), 14, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 13, "矩阵与注册面同基数：{cases:?}");
     for (tool, args_v) in &cases {
         let got = client
             .call_tool(

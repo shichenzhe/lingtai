@@ -9,7 +9,7 @@
 //! 按指针隔离（一条坏指针不炸整聚合，聚合整体成功；分类见
 //! [`PointerFailure`]）；403 越权等其余非 2xx 仍硬 Err（doctrine：
 //! 显式呈错优于静默折叠，不吞越权信号）、404 仍 missing entry。聚合外
-//! 通道（get/search/add/capture 与 source_view 的持有记忆行本体获取）
+//! 通道（get/search/add 与 source_view 的持有记忆行本体获取）
 //! 错误约定不变。
 //!
 //! `auth_token` 配置时经 [`auth_headers`]（本 crate 客户端鉴权头
@@ -31,8 +31,8 @@ use lingtai_types::model::{HandoffStatus, ProposalPatch};
 use crate::{
     GraphHitDto, HandoffAcceptOutcome, HandoffBrief, HandoffDetail, MemoryAddRequest,
     MemoryBackend, MemoryBrief, MemoryDto, MemorySearchResponse, NOTE_ENDPOINT_404,
-    NOTE_MEMORY_MISSING, NOTE_MISSING, SessionCaptureEvent, SourceEntry, SourceViewResponse,
-    TranscriptHitDto, memory_pointer_id, non_personal_note, owner_of_scope,
+    NOTE_MEMORY_MISSING, NOTE_MISSING, SourceEntry, SourceViewResponse, TranscriptHitDto,
+    memory_pointer_id, non_personal_note, owner_of_scope,
 };
 
 use lingtai_store::backend::Event;
@@ -1079,38 +1079,6 @@ impl MemoryBackend for RestBackend {
             .context("decode /api/events response")?;
         let scan = decoded.next;
         Ok((decoded.events.into_iter().map(Event::from).collect(), scan))
-    }
-
-    async fn capture(&self, ev: SessionCaptureEvent) -> Result<()> {
-        let url = self
-            .base
-            .join("/api/capture")
-            .context("join /api/capture")?;
-        let resp = self
-            .http()
-            .post(url)
-            .json(&ev)
-            .send()
-            .await
-            .context("POST /api/capture")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let (_, body) = read_err(resp).await;
-            bail!("POST /api/capture failed: {status}: {body}");
-        }
-        Ok(())
-    }
-
-    /// 身份感知 capture 覆写：rest 形态 owner 由 serve 端
-    /// 按呈递 token 解析（客户端不可声明租户，铁则）——显式委托
-    /// [`Self::capture`]。批 11 起 trait 零缺省实现（spec §5.2——语义
-    /// 与原缺省体逐字节同）。
-    async fn capture_with_owner(
-        &self,
-        ev: SessionCaptureEvent,
-        _owner: Option<&str>,
-    ) -> Result<()> {
-        self.capture(ev).await
     }
 
     async fn source(&self, id: &str) -> Result<Option<SourceViewResponse>> {

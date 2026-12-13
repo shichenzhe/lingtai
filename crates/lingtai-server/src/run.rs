@@ -510,8 +510,8 @@ fn wire(
     // 在场才注入；chat 缺失单次 warn（配置意图未满足，能力关闭不报错）。
     wire_query_rewriter(&lt, &cfg);
     // （spec §12.10-4）Rewrite 软失效联动开关注入 core 门面——capture
-    // 两面（REST /api/capture 与 MCP session_capture 直连）同经
-    // Lingtai::capture_transcript 消费；缺省 true（零注入即缺省开）
+    // 面（REST /api/capture）同经 Lingtai::capture_transcript 消费；
+    // 缺省 true（零注入即缺省开）
     lt.set_invalidate_on_rewrite(cfg.dream.invalidate_on_rewrite);
     if !cfg.dream.invalidate_on_rewrite {
         tracing::info!(
@@ -542,11 +542,12 @@ fn wire(
     // ——直连 /mcp 与 REST /api/memories 回填同源，与 encode 落点对齐；
     // 缺省 "default" → personal:default 现状零漂移）
     let default_scope = dream_default_scope(&cfg);
-    // direct 面操作者身份——session_capture 的 transcript
-    // owner 接同键 [dream] default_user（与 default_scope 同源单真相：
-    // 写点 personal:<default_user> 与采集 owner=<default_user> 必属
-    // 同一操作者）；actor 位不动（恒 "agent"）。缺省 "default" 现状
-    // 零漂移（该面恒 "default"）。构造走
+    // direct 面缺省属主——身份门的回落属主（`propose_edit_as` /
+    // `propose_deprecate_as` 在无会话身份时回落到它；transcript 检索
+    // 通道的 owner 锚同源），接同键 [dream] default_user（与
+    // default_scope 同源单真相：写点 personal:<default_user> 与缺省
+    // 属主 <default_user> 必属同一操作者）；缺省 "default" 现状
+    // 零漂移。构造走
     // DirectBackend::new 显式全参（终审 F-3 构造收口）；auto_review 按
     // [governance] auto_approve 构建，无鉴权形态缺省注入 min=0.5
     // （R-B15-2，显式配置优先）。

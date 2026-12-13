@@ -416,11 +416,12 @@ pub(crate) fn dream_default_scope(cfg: &ServeConfig) -> String {
     format!("personal:{}", cfg.dream.default_user)
 }
 
-/// serve 侧 direct 面操作者身份（Task 3）：`[dream] default_user`——
+/// serve 侧 direct 面缺省属主（Task 3）：`[dream] default_user`——
 /// `run()` 组装 `AppState` 时注入 `DirectBackend.owner`（直连 `/mcp` 的
-/// session_capture transcript owner 位；actor 位不动恒 "agent"）。与
+/// 身份门缺省属主——`propose_edit_as` / `propose_deprecate_as` 在无会话
+/// 身份时回落到它）。与
 /// [`dream_default_scope`] **同键同源**（单真相：缺省写点
-/// `personal:<default_user>` 与 transcript 采集 owner `<default_user>` 必属
+/// `personal:<default_user>` 与缺省属主 `<default_user>` 必属
 /// 同一操作者——配置声明式 trusted-operator，单用户便利不破）；缺省
 /// "default" 现状零漂移（该面无身份传播恒 "default"，跨租户对称性
 /// 递延到本任务收口）。

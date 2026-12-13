@@ -44,20 +44,24 @@ async fn direct_backend_crud() {
 async fn capture_transcript_vs_event() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
 
     // kind="transcript" + 合法 payload → transcripts 表 +1（直查底账库验证），events 表不变
     let (t0, e0) = (
         count(dir.path(), "transcripts"),
         count(dir.path(), "events"),
     );
-    b.capture(SessionCaptureEvent {
-        kind: "transcript".into(),
-        payload: serde_json::json!({
-            "machine": "mac-1", "project": "lingtai", "session_id": "s-1",
-            "agent": "claude", "content": "用户要求先写测试再实现"
-        }),
-    })
+    capture_event(
+        &lt,
+        SessionCaptureEvent {
+            kind: "transcript".into(),
+            payload: serde_json::json!({
+                "machine": "mac-1", "project": "lingtai", "session_id": "s-1",
+                "agent": "claude", "content": "用户要求先写测试再实现"
+            }),
+        },
+        "agent",
+        "default",
+    )
     .await
     .unwrap();
     assert_eq!(count(dir.path(), "transcripts"), t0 + 1);
@@ -66,10 +70,15 @@ async fn capture_transcript_vs_event() {
     assert!(lt.store.list_recent_events(10).await.unwrap().is_empty());
 
     // kind="hook" → events 表 +1（actor=agent），transcripts 不变
-    b.capture(SessionCaptureEvent {
-        kind: "hook".into(),
-        payload: serde_json::json!({"tool": "memory_add"}),
-    })
+    capture_event(
+        &lt,
+        SessionCaptureEvent {
+            kind: "hook".into(),
+            payload: serde_json::json!({"tool": "memory_add"}),
+        },
+        "agent",
+        "default",
+    )
     .await
     .unwrap();
     let events = lt.store.list_recent_events(10).await.unwrap();
@@ -79,12 +88,16 @@ async fn capture_transcript_vs_event() {
     assert_eq!(count(dir.path(), "transcripts"), t0 + 1);
 
     // transcript payload 缺字段 → Err 且不落库
-    let bad = b
-        .capture(SessionCaptureEvent {
+    let bad = capture_event(
+        &lt,
+        SessionCaptureEvent {
             kind: "transcript".into(),
             payload: serde_json::json!({"machine": "mac-1"}),
-        })
-        .await;
+        },
+        "agent",
+        "default",
+    )
+    .await;
     assert!(bad.is_err());
     assert_eq!(count(dir.path(), "transcripts"), t0 + 1);
 }
@@ -339,13 +352,17 @@ async fn session_memory(
 async fn capture_rewrite_soft_invalidates_session_memories() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
     let m = session_memory(&lt, "mac-9", "s-9").await;
 
     // 首次归档（无旧行）：不联动
-    b.capture(transcript_event("mac-9", "s-9", "分支甲的会话流水"))
-        .await
-        .unwrap();
+    capture_event(
+        &lt,
+        transcript_event("mac-9", "s-9", "分支甲的会话流水"),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
         MemoryStatus::Active,
@@ -353,9 +370,14 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
     );
 
     // Growth（旧内容是新内容的前缀）：如实判定但不联动
-    b.capture(transcript_event("mac-9", "s-9", "分支甲的会话流水+续写"))
-        .await
-        .unwrap();
+    capture_event(
+        &lt,
+        transcript_event("mac-9", "s-9", "分支甲的会话流水+续写"),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
         MemoryStatus::Active,
@@ -363,18 +385,28 @@ async fn capture_rewrite_soft_invalidates_session_memories() {
     );
 
     // Unchanged（逐字节相同）：全链路 NOOP
-    b.capture(transcript_event("mac-9", "s-9", "分支甲的会话流水+续写"))
-        .await
-        .unwrap();
+    capture_event(
+        &lt,
+        transcript_event("mac-9", "s-9", "分支甲的会话流水+续写"),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
         MemoryStatus::Active
     );
 
     // Rewrite（回退/分叉）：软失效联动
-    b.capture(transcript_event("mac-9", "s-9", "回退后的另一分支流水"))
-        .await
-        .unwrap();
+    capture_event(
+        &lt,
+        transcript_event("mac-9", "s-9", "回退后的另一分支流水"),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
     let got = lt.store.get_memory(&m.id).await.unwrap().unwrap();
     assert_eq!(
         got.status,
@@ -417,15 +449,24 @@ async fn capture_rewrite_respects_invalidate_on_rewrite_switch() {
     let dir = tempfile::tempdir().unwrap();
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     lt.set_invalidate_on_rewrite(false);
-    let b = DirectBackend::new(lt.clone(), "personal:hjx", "default", None);
     let m = session_memory(&lt, "mac-9", "s-off").await;
 
-    b.capture(transcript_event("mac-9", "s-off", "分支甲流水"))
-        .await
-        .unwrap();
-    b.capture(transcript_event("mac-9", "s-off", "另一分支流水"))
-        .await
-        .unwrap();
+    capture_event(
+        &lt,
+        transcript_event("mac-9", "s-off", "分支甲流水"),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
+    capture_event(
+        &lt,
+        transcript_event("mac-9", "s-off", "另一分支流水"),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lt.store.get_memory(&m.id).await.unwrap().unwrap().status,
         MemoryStatus::Active,
@@ -453,9 +494,14 @@ async fn row_of(
     session: &str,
     content: &str,
 ) -> lingtai_types::model::TranscriptRecord {
-    b.capture(transcript_event(machine, session, content))
-        .await
-        .unwrap();
+    capture_event(
+        &b.lt,
+        transcript_event(machine, session, content),
+        "agent",
+        "default",
+    )
+    .await
+    .unwrap();
     b.lt.store
         .latest_transcript_for("default", machine, session)
         .await
@@ -712,7 +758,7 @@ fn set_transcript_at(data_dir: &Path, id: &str, at: &str) {
     .unwrap();
 }
 
-/// M83（R-M83-6）tombstone 占位：session_capture 落 transcript（at 设远过去，
+/// M83（R-M83-6）tombstone 占位：capture_event 落 transcript（at 设远过去，
 /// 手法照 M83 core 用例）→ `purge_expired_transcripts_ids` 触发清理 →
 /// source_view 两代指针双分支（旧格式行 id 回表 Exact 分支 + 新格式哈希
 /// 不等 Changed 分支——清后内容空、哈希必不等）均回 status=purged 占位：
@@ -2510,9 +2556,9 @@ async fn direct_source_view_generalize_pointer_resolves_original_and_missing() {
 // ---- M18（spec §12.14，Task 2）：owner 身份注入（显式参数，与 actor 正交） ----
 
 /// `capture_event` 的 owner 是显式入参（不反解 actor 字符串——REST 面传
-/// token 解析出的用户名，与 `human:<user>` 审计串正交）；MCP direct 面
-/// （session_capture）取构造 owner（M41 起可配，缺省 `"default"`——本用例即
-/// 缺省现状锁）；payload 携带的外来 owner 字段被服务端忽略（R-M18-1）。
+/// token 解析出的用户名，与 `human:<user>` 审计串正交）；owner=default
+/// 直调入库（未配 `[dream] default_user` 部署的缺省现状）；payload 携带
+/// 的外来 owner 字段被服务端忽略（R-M18-1）。
 #[tokio::test]
 async fn capture_event_owner_parameter_scopes_transcript() {
     let dir = tempfile::tempdir().unwrap();
@@ -2535,16 +2581,14 @@ async fn capture_event_owner_parameter_scopes_transcript() {
         .expect("owner=alice 行在场");
     assert_eq!(got.content, "alice 的会话流水");
 
-    // MCP direct 面：缺省 owner=default（M41 T3 现状锁——未配身份的部署
-    // 行为逐字节不变）；payload 外来 owner 字段不得成为租户
+    // 缺省 owner=default 直调入库；payload 外来 owner 字段不得成为租户
     // （R-M18-1——TranscriptPayload 无该字段）
-    let b = DirectBackend::with_defaults(lt.clone());
     let mut ev = transcript_event("mac-m18", "s-a", "bob 侧的会话流水");
     ev.payload
         .as_object_mut()
         .unwrap()
         .insert("owner".into(), serde_json::json!("mallory"));
-    b.capture(ev).await.unwrap();
+    capture_event(&lt, ev, "agent", "default").await.unwrap();
     assert!(
         lt.store
             .latest_transcript_for("mallory", "mac-m18", "s-a")
@@ -2559,7 +2603,7 @@ async fn capture_event_owner_parameter_scopes_transcript() {
             .await
             .unwrap()
             .is_some(),
-        "MCP direct 面缺省 owner=default（M41 T3 现状锁）"
+        "缺省 owner=default 直调落 default 名下（现状锁）"
     );
     // 与 alice 行共存（owner 范围 upsert 键，T1 语义在 capture 面生效）
     assert!(
@@ -2568,58 +2612,6 @@ async fn capture_event_owner_parameter_scopes_transcript() {
             .await
             .unwrap()
             .is_some()
-    );
-}
-
-// ---- M41（Task 3，R-M41-3）：direct 面操作者身份（配置声明 trusted-operator） ----
-
-/// owner="alice" 构造：session_capture 的 transcript **owner 位**按构造身份落
-/// alice 名下（缺省 default 名下无行——跨租户对称性恢复）；**actor 位
-/// 不动**（非 transcript kind 的 events actor 恒 "agent"，M1 起现状——
-/// owner 与 actor 正交，R-M18-1）。
-#[tokio::test]
-async fn direct_capture_owner_field_scopes_transcript() {
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b = DirectBackend::new(lt.clone(), "personal:alice", "alice", None);
-
-    // transcript：owner 位 = 构造身份（部署配置声明的操作者，非会话传播）
-    b.capture(transcript_event(
-        "mac-t3",
-        "s-t3",
-        "alice 部署操作者的会话流水",
-    ))
-    .await
-    .unwrap();
-    let got = lt
-        .store
-        .latest_transcript_for("alice", "mac-t3", "s-t3")
-        .await
-        .unwrap()
-        .expect("owner=alice 构造 → transcript 落 alice 名下");
-    assert_eq!(got.content, "alice 部署操作者的会话流水");
-    assert!(
-        lt.store
-            .latest_transcript_for("default", "mac-t3", "s-t3")
-            .await
-            .unwrap()
-            .is_none(),
-        "不得再落缺省 default 名下（owner 按配置身份）"
-    );
-
-    // 非 transcript kind：events 的 actor 位不动（恒 "agent"）
-    b.capture(SessionCaptureEvent {
-        kind: "hook".into(),
-        payload: serde_json::json!({"tool": "session_capture"}),
-    })
-    .await
-    .unwrap();
-    let events = lt.store.list_recent_events(10).await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|(_, kind, actor, _)| kind == "hook" && actor == "agent"),
-        "actor 位不动（owner 与 actor 正交，现状锁）：{events:?}"
     );
 }
 
@@ -4201,12 +4193,12 @@ async fn tools_coverage_direct() {
     });
     let client = ().serve(cli_tx).await.unwrap();
 
-    // 1) 注册面：tools/list 全量（14 名 ASCII 升序硬锁——smoke_stdio 同款
+    // 1) 注册面：tools/list 全量（13 名 ASCII 升序硬锁——smoke_stdio 同款
     //    断言形态，经 DirectBackend 面锁「router 注册零缺」）
     let tools = client.list_tools(Default::default()).await.unwrap();
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 14, "十四件套注册面零缺：{names:?}");
+    assert_eq!(tools.tools.len(), 13, "十三件套注册面零缺：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -4220,7 +4212,6 @@ async fn tools_coverage_direct() {
             "memory_get",
             "memory_search",
             "reminder_ack",
-            "session_capture",
             "skill_list",
             "skill_read",
             "source_view"
@@ -4258,16 +4249,12 @@ async fn tools_coverage_direct() {
             "memory_feedback",
             serde_json::json!({"memory_id": edit_id, "signal": "adopted"}),
         ),
-        (
-            "session_capture",
-            serde_json::json!({"kind": "hook", "payload": {"tool": "memory_add"}}),
-        ),
         ("source_view", serde_json::json!({"id": edit_id})),
         ("skill_list", serde_json::json!({})),
         ("skill_read", serde_json::json!({"name": skill_name})),
         ("reminder_ack", serde_json::json!({"id": edit_id})),
     ];
-    assert_eq!(cases.len(), 14, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 13, "矩阵与注册面同基数：{cases:?}");
     for (tool, args) in &cases {
         let (is_err, text) = wire_text(&client, tool, args.clone()).await;
         assert!(
