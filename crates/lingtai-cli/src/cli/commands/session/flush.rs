@@ -179,6 +179,7 @@ impl Spool {
             .with_context(|| format!("创建目录 {} 失败", self.root.display()))?;
         let f = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(self.root.join(".lock"))
