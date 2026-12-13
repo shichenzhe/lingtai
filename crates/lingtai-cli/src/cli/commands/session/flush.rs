@@ -191,8 +191,9 @@ impl Spool {
         write_atomic(&dir.join(record_name(&rec.transcript_path)), &body)
     }
 
-    /// 待发记录：没试过的在前、放弃过的在后，各组内按（登记时刻, 文件名）
-    /// 从旧到新；读不出或不合法的挪进 failed/，不堵队首。
+    /// 待发记录：没试过的在前、放弃过的在后（从 failed/ 挪回来的算没试过
+    /// 的），各组内按（登记时刻, 文件名）从旧到新；读不出或不合法的挪进
+    /// failed/，不堵队首。
     pub(crate) fn pending(&self) -> Result<Vec<(PathBuf, PendingRecord)>> {
         Ok(self.list_pending()?.0)
     }
@@ -223,8 +224,8 @@ impl Spool {
                 .and_then(|b| serde_json::from_slice::<PendingRecord>(&b).ok())
             {
                 Some(rec) => {
-                    let key = (rec.given_up, rec.enqueued_at.clone());
-                    out.push((key.0, key.1, name, path, rec.revived()))
+                    let rec = rec.revived();
+                    out.push((rec.given_up, rec.enqueued_at.clone(), name, path, rec));
                 }
                 // 列举与读之间被删了（另一进程刚处理完）
                 None if !path.exists() => continue,

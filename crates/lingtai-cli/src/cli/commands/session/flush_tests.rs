@@ -2107,24 +2107,18 @@ async fn a_record_registered_again_before_its_turn_is_judged_as_the_new_registra
 }
 
 /// 用户照 doctor 的提示把 failed/ 里的记录挪回 pending/：重送从头计账
-/// （退避、计次都重来），不是带着旧的五次放弃只试一次、再失败一回就又
-/// 进 failed/。
+/// ——按没试过的排（所以排在更晚登记的记录前面）、退避重烧，不是带着旧
+/// 的五次放弃只试一次、再失败一回就又进 failed/。
 #[tokio::test]
 async fn a_record_moved_back_from_failed_starts_with_a_clean_sheet() {
-    use wiremock::matchers::{body_partial_json, method, path};
-    use wiremock::{Mock, ResponseTemplate};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, Request, ResponseTemplate};
     let (srv, base) = mock().await;
-    let hit = |id: &'static str, code: u16| {
-        Mock::given(method("POST"))
-            .and(path("/api/capture"))
-            .and(body_partial_json(serde_json::json!({
-                "payload": {"session_id": id}
-            })))
-            .respond_with(ResponseTemplate::new(code))
-            .mount(srv)
-    };
-    hit("sick-w001", 503).await;
-    hit("fresh-w001", 200).await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(move |_: &Request| ResponseTemplate::new(503))
+        .mount(srv)
+        .await;
     let tmp = tempfile::tempdir().unwrap();
     let spool = Spool::new(tmp.path().join("spool"));
     let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
@@ -2142,11 +2136,22 @@ async fn a_record_moved_back_from_failed_starts_with_a_clean_sheet() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 1));
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 0, 2));
     assert_eq!(waits.len(), 8, "挪回来的记录退避从头烧");
+    let reqs = srv.received_requests().await.unwrap();
+    let hits = |id: &str| {
+        reqs.iter()
+            .filter(|r| String::from_utf8_lossy(&r.body).contains(id))
+            .count()
+    };
+    assert_eq!(
+        (hits("sick-w001"), hits("fresh-w001")),
+        (9, 1),
+        "挪回来的按没试过的排：它烧满退避，后面那条只试一次"
+    );
     let s = stored(&spool, &sick).unwrap();
     assert!(
-        s.confirmed_giveups == 1 && s.failed_reason.is_none() && s.failed_at.is_none(),
+        s.confirmed_giveups == 0 && s.failed_reason.is_none() && s.failed_at.is_none(),
         "从头的账算起：{s:?}"
     );
     assert_eq!(spool.counts().unwrap().1, 0, "没有再进 failed/");
