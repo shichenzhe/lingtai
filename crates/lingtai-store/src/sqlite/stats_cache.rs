@@ -26,6 +26,22 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 取走 kv 行（DELETE … RETURNING 单语句，连接锁内原子；缺键
+    /// None；值为 NULL 的行同样取走并答 None——与 PG 同口径）。
+    pub(crate) fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        // 列可空：行在场但值为 NULL → None（外层 Option = 行是否取到）
+        Ok(conn
+            .query_row(
+                "DELETE FROM dream_state WHERE key = ?1 RETURNING value",
+                params![key],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(anyhow::Error::from)?
+            .flatten())
+    }
+
     // ---- L0 输入窗口 + gen_cache DAO（v7 表；与 PG 实现等价） ----
 
     /// 读 `gen_cache` 行（缺行 None）。

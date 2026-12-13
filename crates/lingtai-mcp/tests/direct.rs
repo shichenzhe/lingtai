@@ -1065,6 +1065,9 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
     }
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        lingtai_store::backend::StoreBackend::take_dream_state(self.inner.as_ref(), key).await
+    }
     // M93 T10（trait 义务——纯转发，毒针面只覆盖 transcript/memory 读）
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         lingtai_store::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix)
@@ -1077,7 +1080,7 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::tombstone_transcript_sessions(
             self.inner.as_ref(),
             owner,
@@ -1551,6 +1554,19 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         )
         .await
     }
+
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::transcript_upsert_vec_live(
+            self.inner.as_ref(),
+            transcript_id,
+            embedding,
+        )
+        .await
+    }
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
     }
@@ -1573,6 +1589,26 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit)
             .await
+    }
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::memory_ids_after(self.inner.as_ref(), after_id, limit)
+            .await
+    }
+    async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::transcripts_without_vector(
+            self.inner.as_ref(),
+            after_id,
+            limit,
+        )
+        .await
     }
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await
@@ -1991,9 +2027,19 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
         )
         .await
     }
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        lingtai_store::backend::StoreBackend::unlink_entity_alias(self.inner.as_ref(), alias, scope)
-            .await
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::unlink_entity_alias(
+            self.inner.as_ref(),
+            alias,
+            scope,
+            canonical_id,
+        )
+        .await
     }
     async fn list_alias_rows(
         &self,

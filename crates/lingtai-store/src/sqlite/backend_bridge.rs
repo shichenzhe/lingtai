@@ -383,7 +383,7 @@ impl StoreBackend for SqliteStore {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         let (owner, machine) = (owner.to_string(), machine.to_string());
         let (sids, now) = (session_ids.to_vec(), now_rfc3339.to_string());
@@ -819,6 +819,17 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.transcript_upsert_vec(&transcript_id, &embedding)).await
     }
 
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        let store = self.clone();
+        let transcript_id = transcript_id.to_string();
+        let embedding = embedding.to_vec();
+        on_blocking_pool(move || store.transcript_upsert_vec_live(&transcript_id, &embedding)).await
+    }
+
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
         let store = self.clone();
         let ids = ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -870,6 +881,26 @@ impl StoreBackend for SqliteStore {
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         let store = self.clone();
         on_blocking_pool(move || store.memories_without_vector(limit)).await
+    }
+
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let store = self.clone();
+        let after_id = after_id.map(str::to_string);
+        on_blocking_pool(move || store.memory_ids_after(after_id.as_deref(), limit)).await
+    }
+
+    async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let store = self.clone();
+        let after_id = after_id.map(str::to_string);
+        on_blocking_pool(move || store.transcripts_without_vector(after_id.as_deref(), limit)).await
     }
 
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
@@ -1168,6 +1199,13 @@ impl StoreBackend for SqliteStore {
         .await
     }
 
+    /// trait [`StoreBackend::take_dream_state`] 桥接。
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let store = self.clone();
+        let key = key.to_string();
+        on_blocking_pool(move || store.take_dream_state(&key)).await
+    }
+
     /// trait [`StoreBackend::list_dream_state_prefix`] 桥接。
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         let store = self.clone();
@@ -1319,11 +1357,17 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.list_entity_aliases(&scope, names.as_deref())).await
     }
 
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
         let store = self.clone();
         let alias = alias.to_string();
         let scope = scope.to_string();
-        on_blocking_pool(move || store.unlink_entity_alias(&alias, &scope)).await
+        let canonical_id = canonical_id.to_string();
+        on_blocking_pool(move || store.unlink_entity_alias(&alias, &scope, &canonical_id)).await
     }
 
     async fn list_alias_rows(

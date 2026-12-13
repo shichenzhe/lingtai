@@ -87,8 +87,13 @@ pub(super) async fn export_download(
         now.to_rfc3339(),
         scope_label.as_deref().unwrap_or("(all)"),
         mems.len(),
+        // 附带底账时明示跨 owner：底账部分不受 scope 过滤
         transcripts.len(),
-        if with_t0 { "" } else { "（未含）" }
+        if with_t0 {
+            "（全部所有者，不受 scope 过滤）"
+        } else {
+            "（未含）"
+        }
     );
     for m in &mems {
         // 标题行防换行破坏结构（Content-Type 是 text/markdown，无 XSS 面）

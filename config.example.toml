@@ -35,8 +35,20 @@ rate_limit_per_min = 0     # per-user 固定窗限流：60s 内每 token 指纹�
                             # 0 = 关（缺省不挂限流层）；无鉴权部署无 token
                             # 可分恒放行。hooks 轮询形态建议 ≥300
 rate_limit_anon_per_min = 0  # 无凭据请求 per-IP 固定窗限流（M101）：60s 内
-                            # 每 peer IP 最大请求数（仅计三通道均无凭据的
-                            # 请求；0 = 关）；生效依赖 serve 注入 peer addr
+                            # 每客户端 IP 最大请求数（仅计三通道均无凭据的
+                            # 请求；0 = 关）；生效依赖 serve 注入 peer addr。
+                            # 客户端 IP 缺省 = TCP 对端；经反代部署时按下
+                            # 面 trusted_proxies 取转发头里的客户端地址
+trusted_proxies = []       # 受信反代网段（CIDR 如 "10.0.0.0/8"，或单个地址）：
+                            # 非空时来自这些网段的连接按 X-Forwarded-For 取
+                            # 客户端地址（匿名限流的键）；缺省空 = 不读转发
+                            # 头。反代须追加该头（nginx：proxy_set_header
+                            # X-Forwarded-For $proxy_add_x_forwarded_for;）。
+                            # 名单里只写链路上各代理的地址（多级代理每一跳
+                            # 都列）——名单内的地址可以自选限流键，不要写成
+                            # 全部内网段；写错的项启动即报错。例：同机反代
+                            # ["127.0.0.1"]；反代在容器里则写它所在的
+                            # docker 网段
 metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不挂载，
                             # 404 形态；指标族见 docs/api.md §1.7）
 
@@ -55,7 +67,8 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不�
 # 匿名 bind/search 形态有意允许）。启动校验六条（配置错误不静默）：url
 # 空 / 两形态同配 / 搜索形态缺 base 或 filter / ldaps:// 且 starttls 同开
 #（双重 TLS 封装）/ 绑定形态必选一（只配 url 拒）/ 孤儿
-# service_password 拒。
+# service_password 拒。本段以 [server] auth_token 在场为前提：鉴权
+# 关闭 + 本段在场 → 启动报错（不静默跑无鉴权形态）。
 # [auth.ldap]
 # url = "ldap://ldap.example.com:389"       # ldap://host:389 或
 #                                          # ldaps://host:636（连接即 TLS，
@@ -462,8 +475,9 @@ interval_secs = 3600        # 清理循环间隔（秒；钳 ≥60——清理�
 [mcp]
 skills_supply = true        # skills 供给开关：active procedural 记忆投影为
                             # skills/resources 面供客户端发现加载；false =
-                            # 关闭 skills/resources capability 广告（企业
-                            # 自审场景的来源管控——客户端只见工具面）
+                            # 关闭 skills/resources capability 广告，四个供给
+                            # 方法直接请求也答 method_not_found（企业自审场景
+                            # 的来源管控——客户端只见工具面）
 
 [prospective]
 scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：trigger_at 到期

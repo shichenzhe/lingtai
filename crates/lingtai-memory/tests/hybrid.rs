@@ -561,17 +561,23 @@ fn transcript_vec_rows(dir: &std::path::Path, id: &str) -> i64 {
 /// [`query_embedding_server`] 只应答特定查询，本测试家族需要任意
 /// content 可嵌才能让 capture 联动落向量行）。
 async fn any_embedding_server() -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    any_embedding_mount(&server).await;
+    server
+}
+
+/// 「任意文本都回同一向量」的假 embeddings 服务——挂到调用方给的服务上
+/// （需要与别的应答规则排在同一台服务上时用）。
+async fn any_embedding_mount(server: &wiremock::MockServer) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, ResponseTemplate};
-    let server = wiremock::MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/embeddings"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "data": [{"index": 0, "embedding": [0.9, 0.1]}]
         })))
-        .mount(&server)
+        .mount(server)
         .await;
-    server
 }
 
 /// 轮换旧行清理（控制器裁定扩展 1）：capture 路径索引联动——首写
@@ -1902,7 +1908,8 @@ async fn backfill_embeds_missing_in_batches_and_idempotent() {
         rep,
         BackfillReport {
             embedded: 0,
-            errors: 0
+            errors: 0,
+            ..Default::default()
         }
     );
 
@@ -2067,6 +2074,486 @@ async fn backfill_counts_errors_without_looping() {
     assert_eq!(rep.embedded, 0);
     assert_eq!(rep.errors, 3);
     assert!(lt.store.get_all_vectors().await.unwrap().is_empty());
+}
+
+// ---- 段向量回填 + 强制重嵌（embedding 回填的两个缺口） ----
+
+/// 段向量回填：采集时没有 embedder 的段只有 BM25 文档、没有向量——此前
+/// `backfill_embeddings` 只覆盖记忆，这类段永远进不了向量召回。补上
+/// embedder 后一次回填：可入索引的活段有向量行；不可信段与 PDF 分块键段
+/// 不补（补了等于进向量召回）；只写向量不写段文档（文档采集时已入索引，
+/// 再写一遍出重复文档——原始命中列表前后逐项相同）。
+#[tokio::test]
+async fn backfill_embeds_missing_transcript_vectors_without_duplicating_docs() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let nt = |session_id: &str, content: &str, untrusted: bool| NewTranscript {
+        owner: "o1".into(),
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: session_id.into(),
+        agent: "claude-code".into(),
+        content: content.into(),
+        untrusted,
+    };
+    let live = lt
+        .capture_transcript(&nt("s-live", "回填前的活段正文，关键词松果", false))
+        .await
+        .unwrap()
+        .record;
+    let untrusted = lt
+        .capture_transcript(&nt("s-untrusted", "不可信段正文，关键词松果", true))
+        .await
+        .unwrap()
+        .record;
+    let pdf = lt
+        .capture_transcript(&nt(
+            "doc-a-p001-w001",
+            "PDF 分块键段正文，关键词松果",
+            false,
+        ))
+        .await
+        .unwrap()
+        .record;
+
+    let before = lt.search.transcript_index_search("松果", "o1", 10).unwrap();
+    assert_eq!(
+        before.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        vec![live.id.as_str()],
+        "采集时无 embedder：BM25 文档已在"
+    );
+
+    let server = any_embedding_server().await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+    let rep = lt.backfill_embeddings(32).await.unwrap();
+    assert_eq!(
+        (
+            rep.embedded,
+            rep.errors,
+            rep.segments_embedded,
+            rep.segment_errors
+        ),
+        (0, 0, 1, 0)
+    );
+    assert_eq!(transcript_vec_rows(dir.path(), &live.id), 1, "活段补上向量");
+    assert_eq!(
+        transcript_vec_rows(dir.path(), &untrusted.id),
+        0,
+        "不可信段不补"
+    );
+    assert_eq!(
+        transcript_vec_rows(dir.path(), &pdf.id),
+        0,
+        "PDF 分块键段不补"
+    );
+
+    let after = lt.search.transcript_index_search("松果", "o1", 10).unwrap();
+    assert_eq!(before, after, "只写向量不写段文档——原始命中列表逐项不变");
+
+    // 幂等：再跑零嵌入
+    let again = lt.backfill_embeddings(32).await.unwrap();
+    assert_eq!((again.embedded, again.segments_embedded), (0, 0));
+}
+
+/// 段行已清理（正文清空）而索引里还留着它的文档或向量时——摘索引失败、
+/// 升级前孤儿清理留下的存量——段检索通道不出命中：出了就是片段为空的
+/// 命中，还占名额。在场段照常命中。
+#[tokio::test]
+async fn transcript_search_never_returns_purged_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let server = any_embedding_server().await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+    let nt = |session_id: &str, content: &str| NewTranscript {
+        owner: "o1".into(),
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: session_id.into(),
+        agent: "claude-code".into(),
+        content: content.into(),
+        untrusted: false,
+    };
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: true,
+        ..SearchTuning::default()
+    });
+    let gone = lt
+        .capture_transcript(&nt("s-gone", "已清理段正文，关键词松果"))
+        .await
+        .unwrap()
+        .record;
+    let live = lt
+        .capture_transcript(&nt("s-live", "在场段正文，关键词松果"))
+        .await
+        .unwrap()
+        .record;
+    // 只 tombstone、不摘索引（直调存储——模拟摘索引失败 / 升级前的存量）
+    lt.store
+        .tombstone_transcript_sessions(
+            "o1",
+            "mac1",
+            &["s-gone".to_string()],
+            "2026-12-13T00:00:00.000000000Z",
+        )
+        .await
+        .unwrap();
+    assert!(
+        lt.search
+            .transcript_index_search("松果", "o1", 10)
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == gone.id),
+        "前提：段索引文档还在"
+    );
+
+    let hits = lt.transcript_search("松果", "o1", 10, None).await.unwrap();
+    let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert!(ids.contains(&live.id.as_str()), "在场段照常命中：{ids:?}");
+    assert!(
+        !ids.contains(&gone.id.as_str()),
+        "已清理段不出命中：{ids:?}"
+    );
+}
+
+/// 段行在嵌入期间被重采删除（DELETE+INSERT 换 id）后，回填手里还攥着扫描
+/// 时读到的旧记录：按旧 id 写向量不得凭空造出占位行（machine/session_id
+/// NULL）——占位行会让底账整批解码失败，SQLite 形态重新开门面直接起不来。
+/// 段行不在场就不写；在场的活段照常写入。
+#[tokio::test]
+async fn stale_segment_record_never_creates_placeholder_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let nt = |content: &str| NewTranscript {
+        owner: "o1".into(),
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: "s-stale".into(),
+        agent: "claude-code".into(),
+        content: content.into(),
+        untrusted: false,
+    };
+    let first = lt
+        .capture_transcript(&nt("旧段正文，关键词松果"))
+        .await
+        .unwrap()
+        .record;
+    // 同键重采：旧行物理删除，换新 id
+    let second = lt
+        .capture_transcript(&nt("新段正文，关键词松果"))
+        .await
+        .unwrap()
+        .record;
+    assert_ne!(first.id, second.id);
+
+    let server = any_embedding_server().await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+
+    // 旧记录：扫描时读到、写入前段行已不在场
+    let written = lt.search.embed_transcript_vec(&first).await.unwrap();
+    assert!(!written, "段行已不在场：不写");
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM transcripts WHERE id = ?1",
+            [first.id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "段行已不在场：不得造出占位行");
+    assert_eq!(
+        transcript_vec_rows(dir.path(), &first.id),
+        0,
+        "不得留下孤儿向量"
+    );
+
+    // 在场的活段照常写入
+    let written = lt.search.embed_transcript_vec(&second).await.unwrap();
+    assert!(written, "活段：写入");
+    assert_eq!(
+        transcript_vec_rows(dir.path(), &second.id),
+        1,
+        "活段写入向量"
+    );
+
+    // 底账仍可整批解码——重新开门面不报错（先放手里的实例：段索引目录锁
+    // 独占，不放手是因为锁而不是因为底账）
+    drop(lt);
+    drop(conn);
+    Lingtai::open_with_dims(dir.path(), 2).unwrap();
+}
+
+/// 段回填按页取、按 id 游标推进：一页至多 `batch` 行完整行（不整批进内存）；
+/// 失败的段保持缺失，靠游标越过它而不是靠「退出缺行集」——所以不会卡在
+/// 失败行上打转。两个缺向量的段、每页一行、第一页的嵌入失败：恰一次失败、
+/// 一次成功，调用有界返回。
+#[tokio::test]
+async fn segment_backfill_pages_past_failed_rows_without_looping() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let mut ids = Vec::new();
+    for s in ["s-page-b", "s-page-a"] {
+        ids.push(
+            lt.capture_transcript(&NewTranscript {
+                owner: "o1".into(),
+                machine: "mac1".into(),
+                project: "p".into(),
+                session_id: s.into(),
+                agent: "claude-code".into(),
+                content: format!("分页回填段正文 {s}"),
+                untrusted: false,
+            })
+            .await
+            .unwrap()
+            .record
+            .id,
+        );
+    }
+    ids.sort();
+
+    // 第一次嵌入调用失败（id 最小的那一页），其后成功
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    any_embedding_mount(&server).await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+
+    let rep = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        lt.backfill_embeddings(1),
+    )
+    .await
+    .expect("回填卡在失败行上——游标没有越过它")
+    .unwrap();
+    assert_eq!(
+        (
+            rep.embedded,
+            rep.errors,
+            rep.segments_embedded,
+            rep.segment_errors
+        ),
+        (0, 0, 1, 1)
+    );
+    assert_eq!(
+        transcript_vec_rows(dir.path(), &ids[0]),
+        0,
+        "失败的一页保持缺失"
+    );
+    assert_eq!(
+        transcript_vec_rows(dir.path(), &ids[1]),
+        1,
+        "后一页照常补上"
+    );
+
+    // 再跑一次：只剩失败的那一页，这次成功
+    let rep = lt.backfill_embeddings(1).await.unwrap();
+    assert_eq!((rep.segments_embedded, rep.segment_errors), (1, 0));
+    assert_eq!(transcript_vec_rows(dir.path(), &ids[0]), 1);
+}
+
+/// 强制重嵌：换嵌入模型后库里已有向量仍是旧模型算的——缺行回填只补无向量
+/// 的行，管不到它们。`reembed_step` 一步至多 `batch` 条、先记忆后会话段、
+/// 各按 id 升序，拿返回的游标续跑到 `None` 恰好全库不重不漏（每个可入索引
+/// 的行恰好嵌一次），向量被现行 embedder 的结果覆盖；坏游标报错；无
+/// embedder 空转且游标为 `None`。
+#[tokio::test]
+async fn reembed_step_walks_all_rows_with_cursor_and_overwrites() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 计数型假 embeddings 服务：第 n 次调用返回 `[n / 100, 0.5]`——库内
+    /// 向量值即「新模型的第几次调用」，可据此断言覆盖与调用次数。
+    #[derive(Clone, Debug)]
+    struct CountingEmbeddings(Arc<AtomicUsize>);
+    impl wiremock::Respond for CountingEmbeddings {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"index": 0, "embedding": [n as f32 / 100.0, 0.5]}]
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    // 旧模型：恒 [0.9, 0.1]
+    let old = any_embedding_server().await;
+    lt.set_embedder(Some(embedder_for(&old.uri())));
+
+    let mut mem_ids: Vec<String> = Vec::new();
+    for i in 0..3 {
+        mem_ids.push(
+            lt.add(sem(
+                Some(&format!("重嵌标题{i}")),
+                &format!("重嵌正文编号 {i}，各不相同"),
+                "personal:hjx",
+            ))
+            .await
+            .unwrap()
+            .id,
+        );
+    }
+    mem_ids.sort();
+    let nt = |session_id: &str, untrusted: bool| NewTranscript {
+        owner: "o1".into(),
+        machine: "mac1".into(),
+        project: "p".into(),
+        session_id: session_id.into(),
+        agent: "claude-code".into(),
+        content: format!("重嵌段正文 {session_id}"),
+        untrusted,
+    };
+    let mut all_seg_ids: Vec<String> = Vec::new();
+    for s in ["s-b", "s-a", "s-c"] {
+        all_seg_ids.push(
+            lt.capture_transcript(&nt(s, false))
+                .await
+                .unwrap()
+                .record
+                .id,
+        );
+    }
+    let skipped = [
+        lt.capture_transcript(&nt("s-untrusted", true))
+            .await
+            .unwrap()
+            .record
+            .id,
+        lt.capture_transcript(&nt("doc-a-p001-w001", false))
+            .await
+            .unwrap()
+            .record
+            .id,
+    ];
+    all_seg_ids.extend(skipped.iter().cloned());
+    all_seg_ids.sort();
+    let live_seg_ids: Vec<String> = all_seg_ids
+        .iter()
+        .filter(|id| !skipped.contains(id))
+        .cloned()
+        .collect();
+    assert_eq!(live_seg_ids.len(), 3);
+    // 记忆向量不由写路径产生（add 只入 BM25 索引），一律来自回填——先用旧
+    // 模型回填，让全库都带旧向量；会话段在采集时已带旧向量
+    let rep = lt.backfill_embeddings(32).await.unwrap();
+    assert_eq!((rep.embedded, rep.segments_embedded), (3, 0));
+    for (_, _, v) in lt.store.get_all_vectors().await.unwrap() {
+        assert_eq!(v, vec![0.9, 0.1], "记忆的旧向量");
+    }
+
+    // 新模型
+    let server = wiremock::MockServer::start().await;
+    let calls = CountingEmbeddings(Arc::new(AtomicUsize::new(0)));
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(calls.clone())
+        .mount(&server)
+        .await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+
+    // 前提：缺行回填对已有向量的行无能为力
+    let rep = lt.backfill_embeddings(32).await.unwrap();
+    assert_eq!((rep.embedded, rep.segments_embedded), (0, 0));
+    assert_eq!(calls.0.load(Ordering::SeqCst), 0, "缺行回填不重嵌已有向量");
+
+    // 游标续跑（batch=2）：记忆两页（2 + 1），会话段三页（2 + 2 + 1）
+    let mut cursor: Option<String> = None;
+    let mut steps: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        assert!(guard <= 20, "游标不前进——续跑死循环");
+        let step = lt.reembed_step(2, cursor.as_deref()).await.unwrap();
+        let next = step.cursor.clone();
+        steps.push((
+            step.report.embedded,
+            step.report.segments_embedded,
+            next.clone(),
+        ));
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    // 期望值从排序后的 id 推出（不依赖 ULID 同毫秒内的字典序）
+    let mut expect: Vec<(usize, usize, Option<String>)> = Vec::new();
+    expect.push((2, 0, Some(format!("m:{}", mem_ids[1]))));
+    expect.push((1, 0, Some(format!("m:{}", mem_ids[2]))));
+    for page in all_seg_ids.chunks(2) {
+        let embedded = page.iter().filter(|id| live_seg_ids.contains(id)).count();
+        let cur = (page.len() == 2).then(|| format!("t:{}", page[1]));
+        expect.push((0, embedded, cur));
+    }
+    assert_eq!(steps, expect, "每页的计数与游标");
+    assert_eq!(
+        calls.0.load(Ordering::SeqCst),
+        6,
+        "3 条记忆 + 3 个可入索引的段各嵌一次，不重不漏"
+    );
+
+    // 覆盖：记忆向量与新模型一致
+    let mem_vecs = lt.store.get_all_vectors().await.unwrap();
+    assert_eq!(mem_vecs.len(), 3);
+    for (_, _, v) in &mem_vecs {
+        assert_eq!(v[1], 0.5, "记忆向量已被新模型覆盖：{v:?}");
+    }
+    // 覆盖：段向量与新模型一致，且仅可入索引的活段有
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.path().join("lingtai.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT transcript_id, embedding FROM transcript_vec")
+        .unwrap();
+    let mut rows: Vec<(String, Vec<f32>)> = stmt
+        .query_map([], |r| {
+            let blob: Vec<u8> = r.get(1)?;
+            Ok((
+                r.get(0)?,
+                blob.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        live_seg_ids,
+        "仅可入索引的活段有向量"
+    );
+    for (id, v) in &rows {
+        assert_eq!(v[1], 0.5, "段 {id} 的向量已被新模型覆盖：{v:?}");
+    }
+
+    // 坏游标报错
+    let err = lt
+        .reembed_step(2, Some("x:1"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cursor"), "{err}");
+    // 无 embedder：空转且游标 None
+    lt.set_embedder(None);
+    let idle = lt.reembed_step(2, None).await.unwrap();
+    assert_eq!(
+        (
+            idle.report.embedded,
+            idle.report.segments_embedded,
+            idle.cursor.is_none()
+        ),
+        (0, 0, true)
+    );
 }
 
 // ---- M5-T1：检索 recency/confidence 加权 + 命中回写 ----
@@ -4779,6 +5266,9 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::delete_dream_state(self.inner.as_ref(), key).await
     }
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        lingtai_store::backend::StoreBackend::take_dream_state(self.inner.as_ref(), key).await
+    }
     // M93 T10（trait 义务——纯转发，毒针面只覆盖 touch/list）
     async fn list_dream_state_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
         lingtai_store::backend::StoreBackend::list_dream_state_prefix(self.inner.as_ref(), prefix)
@@ -4791,7 +5281,7 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::tombstone_transcript_sessions(
             self.inner.as_ref(),
             owner,
@@ -5225,9 +5715,19 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool> {
-        lingtai_store::backend::StoreBackend::unlink_entity_alias(self.inner.as_ref(), alias, scope)
-            .await
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::unlink_entity_alias(
+            self.inner.as_ref(),
+            alias,
+            scope,
+            canonical_id,
+        )
+        .await
     }
     async fn list_alias_rows(
         &self,
@@ -5306,6 +5806,19 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
         )
         .await
     }
+
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        lingtai_store::backend::StoreBackend::transcript_upsert_vec_live(
+            self.inner.as_ref(),
+            transcript_id,
+            embedding,
+        )
+        .await
+    }
     async fn transcript_delete_vec(&self, ids: &[&str]) -> anyhow::Result<()> {
         lingtai_store::backend::StoreBackend::transcript_delete_vec(self.inner.as_ref(), ids).await
     }
@@ -5328,6 +5841,26 @@ impl lingtai_store::backend::StoreBackend for TouchFail {
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::memories_without_vector(self.inner.as_ref(), limit)
             .await
+    }
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        lingtai_store::backend::StoreBackend::memory_ids_after(self.inner.as_ref(), after_id, limit)
+            .await
+    }
+    async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<lingtai_types::model::TranscriptRecord>> {
+        lingtai_store::backend::StoreBackend::transcripts_without_vector(
+            self.inner.as_ref(),
+            after_id,
+            limit,
+        )
+        .await
     }
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         lingtai_store::backend::StoreBackend::memories_by_source(self.inner.as_ref(), prefix).await

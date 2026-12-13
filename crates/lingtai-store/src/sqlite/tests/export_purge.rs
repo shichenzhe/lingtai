@@ -869,3 +869,28 @@ fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
     assert_residue("幂等重跑");
     assert_others();
 }
+
+/// 取走 kv 行：值为 NULL 的行与 PG 同口径——取走（行被删）并返回 None，
+/// 不报错。现有写入口不写 NULL，直接用 SQL 造一行。
+#[test]
+fn take_dream_state_treats_null_value_as_none() {
+    let s = tmp_store();
+    {
+        let c = s.inner.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO dream_state (key, value) VALUES ('take:null-value', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        s.take_dream_state("take:null-value").unwrap(),
+        None,
+        "NULL 值 → None（与 PG 的 Ok(None) 同口径）"
+    );
+    assert_eq!(
+        s.get_dream_state("take:null-value").unwrap(),
+        None,
+        "行已删"
+    );
+}

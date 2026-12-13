@@ -125,3 +125,52 @@ fn config_set_confirms_in_both_langs() {
         "Set client.server_url = http://127.0.0.1:8420\n"
     );
 }
+
+/// `config set auth_token`：回显脱敏（尾 4 位可见，与 config show 同源）、
+/// 终端不见明文；落盘仍是全值（否则凭据失效）。中英两臂。
+#[test]
+fn config_set_auth_token_echo_is_masked() {
+    let run = |lang_env: Option<&str>| -> (String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("c.toml");
+        let init = Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["config", "--config"])
+            .arg(&cfg)
+            .args(["init"])
+            .output()
+            .expect("spawn lingtai config init");
+        assert!(init.status.success());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lingtai"));
+        match lang_env {
+            Some(v) => cmd.env("LT_LANG", v),
+            None => cmd.env_remove("LT_LANG"),
+        };
+        let out = cmd
+            .args(["config", "--config"])
+            .arg(cfg.to_str().unwrap())
+            .args(["set", "auth_token", "tok-e2e-secret-9876"])
+            .output()
+            .expect("spawn lingtai config set auth_token");
+        assert!(out.status.success());
+        // stdout + stderr 合并：凭据不得经任何一条输出流回终端
+        let mut shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        shown.push_str(&String::from_utf8_lossy(&out.stderr));
+        let file = std::fs::read_to_string(&cfg).expect("配置文件已落盘");
+        (shown, file)
+    };
+    for (lang, want) in [
+        (None, "已设置 client.auth_token = ****9876\n"),
+        (Some("en"), "Set client.auth_token = ****9876\n"),
+    ] {
+        let (shown, file) = run(lang);
+        assert_eq!(shown, want, "回显脱敏：{lang:?}");
+        assert!(
+            !shown.contains("tok-e2e-secret-9876"),
+            "终端不得出现明文凭据"
+        );
+        assert!(
+            file.contains("auth_token = \"tok-e2e-secret-9876\""),
+            "落盘仍是全值：{file}"
+        );
+    }
+}

@@ -434,16 +434,35 @@ pub fn is_query_syntax_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<QueryParserError>())
 }
 
+/// PDF 分块键域判定：`-p` + 恰三位 ASCII 数字 + 结尾或 `-`（块序入键
+/// 的形态是 `{键}-pNNN`，窗段是 `{键}-pNNN-wNNN`）。只认这一形态——
+/// 键名里别处出现「横线后接 p」（如 `my-plugin-w001`）是普通会话键。
+fn is_pdf_block_key(session_id: &str) -> bool {
+    let mut rest = session_id;
+    while let Some((_, tail)) = rest.split_once("-p") {
+        let digits: String = tail.chars().take(3).collect();
+        let after = &tail[digits.len()..];
+        if digits.len() == 3
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && (after.is_empty() || after.starts_with('-'))
+        {
+            return true;
+        }
+        rest = tail;
+    }
+    false
+}
+
 /// transcripts 段全文索引器（BM25 + jieba——[`Indexer`] 的段面
 /// 同构裁剪）：检索单位是段（`-wNNN`），schema 只取 id/owner/content 三
 /// 字段（段无 type/scope/status 面）；检索带 `owner` term 过滤（行级
 /// 租户隔离在索引内收口，与 PG 侧 `owner = $` 谓词同语义）。
 ///
 /// **索引守卫**（语义单点 = [`Self::indexable`]）：`untrusted`
-/// 段与 docs 键域段（`session_id` 含 `-p` 分量，如 PDF 分块 `-pNNN`）
-/// 默认不进索引——隔离的是检索召回不是删除（读面/溯源照常）。写入双口
+/// 段与 docs 键域段（PDF 分块键 `…-pNNN` / `…-pNNN-wNNN`）默认不进
+/// 索引——隔离的是检索召回不是删除（读面/溯源照常）。写入双口
 /// （[`Self::add`]/[`Self::rebuild`]）同一守卫；PG 侧 WHERE 守卫
-/// （`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）与本纯函数
+/// （`untrusted = FALSE AND session_id !~ '-p[0-9]{3}(-|$)'`）与本纯函数
 /// 共用同一语义（`lingtai_store::pg::PgStore::transcript_bm25_native`）。
 pub struct TranscriptIndexer {
     index: Index,
@@ -513,13 +532,12 @@ impl TranscriptIndexer {
 
     /// 索引守卫纯函数（双形态与 PG WHERE 共用同一语义）：
     /// `untrusted` 段不进索引（不可信会话不进**检索召回**，
-    /// 隔离面与 encode 门同位但语义独立）；docs 键域段（`session_id` 含
-    /// `-p` 分量——PDF 分块 `-pNNN` 键域）不进索引（docs 检索
-    /// 走文档摄取自身的记忆化通道，不占会话段召回）。`contains("-p")`
-    /// 与 PG 谓词 `session_id NOT LIKE '%-p%'` 逐字节同义（ASCII 模式，
-    /// 子串语义无 collation 差）。
+    /// 隔离面与 encode 门同位但语义独立）；docs 键域段（PDF 分块键
+    /// `is_pdf_block_key`）不进索引（docs 检索走文档摄取自身的
+    /// 记忆化通道，不占会话段召回）。与 PG 谓词
+    /// `session_id !~ '-p[0-9]{3}(-|$)'` 同义。
     pub fn indexable(t: &TranscriptRecord) -> bool {
-        !t.untrusted && !t.session_id.contains("-p")
+        !t.untrusted && !is_pdf_block_key(&t.session_id)
     }
 
     /// 全量重建：清空索引后逐条写入（守卫过滤——非 [`Self::indexable`]
@@ -1291,5 +1309,43 @@ mod tests {
         );
         // 空 id 集幂等空转
         ix.delete(&[]);
+    }
+
+    /// `-p` 守卫只认 PDF 分块键域：`-p` + 恰三位 ASCII 数字 + 结尾或
+    /// `-`。键名里「横线后接 p」的普通会话（插件名、版本号等）不得被
+    /// 误排除。
+    #[test]
+    fn transcript_index_guard_matches_pdf_block_key_only() {
+        let base = |sid: &str| TranscriptRecord {
+            id: format!("id-{sid}"),
+            at: "2026-01-01T00:00:00Z".into(),
+            owner: "o".into(),
+            machine: "m".into(),
+            project: "p".into(),
+            session_id: sid.into(),
+            agent: "a".into(),
+            content: "段正文包含蓝绿发布关键词".into(),
+            purged_at: None,
+            untrusted: false,
+        };
+        for sid in ["docs-p001", "docs-readme-p001-w001", "a-b-p123-w002"] {
+            assert!(
+                !TranscriptIndexer::indexable(&base(sid)),
+                "{sid} 属 docs 键域，不进索引"
+            );
+        }
+        for sid in [
+            "s-w001",
+            "my-plugin-w001",
+            "guide-p1-w001",
+            "guide-p12-w001",
+            "setup-p1234-w001",
+            "release-v2-p100notes-w001",
+        ] {
+            assert!(
+                TranscriptIndexer::indexable(&base(sid)),
+                "{sid} 是普通会话键，照常进索引"
+            );
+        }
     }
 }

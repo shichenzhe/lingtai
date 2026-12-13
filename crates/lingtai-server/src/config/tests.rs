@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::auth;
 use crate::governance;
 use crate::run::{
-    effective_auth_identities, effective_auth_token, reject_removed_auth_section, warn_open_bind,
+    effective_auth_identities, effective_auth_token, rate_limit_log_plan,
+    reject_removed_auth_section, warn_open_bind,
 };
 use crate::session_summary;
 use crate::storage::{
@@ -1228,7 +1229,8 @@ fn effective_keys(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
 }
 
 /// 参考配置件全键清单：结构体族中**有具体缺省值**的键（67 具名——
-/// `ingest.agents`/`governance.require_approval` 缺省空数组，不产
+/// `ingest.agents`/`governance.require_approval`/`server.trusted_proxies`
+/// 缺省空数组，不产
 /// dotted path，值层由缺省全等断言覆盖）。缺省 = 不写的能力段
 /// （`[llm.*]`/`[auth.ldap]`/`[auth.oauth]`/`[search.type_weights]`/
 /// `[storage.graph]` 族与可选键如 `server.auth_token`/
@@ -1517,6 +1519,23 @@ fn cluster_nginx_connect_timeout_is_bounded() {
     );
 }
 
+/// 匿名限流经反代后按客户端分窗的前提：nginx 追加客户端地址（api 侧
+/// 配了 `[server] trusted_proxies` 才采信）。nginx 缺省不传该头——api
+/// 看到的只有 nginx 那一个对端地址，全部客户端共用一个窗。
+#[test]
+fn cluster_nginx_forwards_client_address() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/nginx.conf"
+    );
+    let raw = std::fs::read_to_string(path).unwrap();
+    assert!(
+        raw.lines()
+            .any(|l| l.trim() == "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"),
+        "environments/cluster/nginx.conf 须追加 X-Forwarded-For（匿名限流经反代后按客户端分窗）"
+    );
+}
+
 /// nginx 启动时解析 upstream 主机名：任一 api 容器不在（未起 / 正在重启）
 /// 即 `[emerg] host not found in upstream` 起不来（实机冒烟复现：停掉
 /// api-1 后重启 nginx 进重启循环）。故 api 须带 healthcheck，nginx 须等
@@ -1641,6 +1660,70 @@ fn cluster_image_builds_without_buildkit() {
             !code.contains("--mount=") && !code.contains("# syntax="),
             "第 {} 行用了 BuildKit 专用语法（classic builder 构建失败）：{line}",
             i + 1
+        );
+    }
+}
+
+/// 两个官方镜像须自带 PG17 的 pg_dump：PG 形态快照是 pg_dump -Fc 子进程，
+/// 镜像缺它则容器内快照逐轮失败（bookworm 自带的 Debian 客户端是 15，拒转储
+/// PG17 服务端）。断言面 = 取件的 postgres 阶段、二进制与 libpq 的拷贝行。
+#[test]
+fn shipped_images_bundle_pg_dump_17() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Dockerfile");
+    let cluster = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../environments/cluster/Dockerfile"
+    );
+    for (path, stage) in [
+        (root, "FROM postgres:17-bookworm AS pgclient"),
+        (cluster, "FROM postgres:17-trixie AS pgclient"),
+    ] {
+        let raw = std::fs::read_to_string(path).unwrap();
+        // 续行拼成逻辑指令后剔注释——注释里提到 pg_dump 不算数
+        let code: Vec<String> = raw
+            .replace("\\\n", " ")
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(
+            code.iter().any(|l| l == stage),
+            "{path} 须有取 pg_dump 17 的阶段：{stage}"
+        );
+        assert!(
+            code.iter()
+                .any(|l| l.contains("/usr/lib/postgresql/17/bin/pg_dump")
+                    && l.contains("/usr/lib/postgresql/17/bin/pg_restore")),
+            "{path} 须从 postgres 阶段拷出 pg_dump 与 pg_restore"
+        );
+        assert!(
+            code.iter()
+                .any(|l| l.contains("cp -L") && l.contains("libpq.so.5")),
+            "{path} 须解引用符号链接拷出 libpq"
+        );
+        // 拷进指定目录的逻辑指令（去掉 COPY --from=pgclient 前缀后的正文）
+        let copied_to = |dir: &str| -> Vec<&str> {
+            code.iter()
+                .filter(|l| l.starts_with("COPY --from=pgclient ") && l.ends_with(dir))
+                .map(String::as_str)
+                .collect()
+        };
+        let into_path = copied_to("/usr/local/bin/").join("\n");
+        for tool in ["/opt/pgbin/pg_dump", "/opt/pgbin/pg_restore"] {
+            assert!(
+                into_path.contains(tool),
+                "{path} 须把 {tool} 落到 PATH（/usr/local/bin）"
+            );
+        }
+        assert!(
+            copied_to("/usr/local/lib/")
+                .iter()
+                .any(|l| l.contains("/opt/pglib/libpq.so.5")),
+            "{path} 须把 libpq 落进运行层"
+        );
+        assert!(
+            code.iter().any(|l| l == "RUN ldconfig"),
+            "{path} 须 ldconfig 登记 /usr/local/lib 的 libpq"
         );
     }
 }
@@ -2282,8 +2365,8 @@ fn config_auth_ldap_unknown_key_rejected() {
 
 /// 启动装配面接线（[`effective_auth_identities`]，挂
 /// `effective_auth_token` 先例旁）：`[auth.ldap]` 非法 → 启动明确报错
-/// （六条文案透传）；合法 `[auth.ldap]` → M15 检查放行、无 auth_token
-/// 时鉴权仍关（配置面与 token 身份装配正交——认证逻辑后续 task 接线）。
+/// （六条文案透传）；合法但鉴权关闭 → 同样报错（登录态以身份表为
+/// 前提，无 bootstrap token 即无身份表）；合法 + `auth_token` → 装配放行。
 #[tokio::test]
 async fn effective_auth_identities_validates_ldap_section_at_startup() {
     let dir = tempfile::tempdir().unwrap();
@@ -2293,17 +2376,147 @@ async fn effective_auth_identities_validates_ldap_section_at_startup() {
     let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("url"), "校验文案须透传到启动报错：{msg}");
-    // 合法 → 放行（无 auth_token → 鉴权关，现状兼容）
+    // 合法但鉴权关闭（无 auth_token）→ 启动明确报错，不静默
     let cfg = parse_cfg(
         "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
              dn_template = \"uid={login},dc=example,dc=com\"\n",
     );
+    let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("[auth.ldap] 需要鉴权开启"),
+        "单配 [auth.ldap] 启动须报错并指名本段：{msg}"
+    );
+    assert!(
+        msg.contains("[server] auth_token"),
+        "报错须指路 auth_token：{msg}"
+    );
+    // 配上 bootstrap token → 装配放行（身份表在场，LDAP 登录可工作）
+    let mut cfg = parse_cfg(
+        "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+    );
+    cfg.server.auth_token = Some("tok-boot".into());
     assert!(
         effective_auth_identities(&cfg, &lt)
             .await
             .unwrap()
-            .is_none(),
-        "合法 [auth.ldap] 不触发 M15 报错；鉴权开关仍由 auth_token 决定"
+            .is_some(),
+        "合法 [auth.ldap] + auth_token 装配出身份表"
+    );
+}
+
+/// 限流启动日志的分流表（纯函数）：返回 (打 per-token enabled /
+/// 打 anon enabled / 打「鉴权关闭」warn)。鉴权关闭时 anon 窗根本不
+/// 挂载、per-token 窗只对带凭证的请求计数——不得再按配置键打
+/// 「enabled」。
+#[test]
+fn rate_limit_log_plan_truth_table() {
+    use rate_limit_log_plan as plan;
+    assert_eq!(plan(300, 0, true), (true, false, false));
+    assert_eq!(plan(0, 60, true), (false, true, false));
+    assert_eq!(plan(300, 60, true), (true, true, false));
+    assert_eq!(plan(300, 60, false), (false, false, true));
+    assert_eq!(plan(0, 60, false), (false, false, true));
+    assert_eq!(plan(300, 0, false), (false, false, true));
+    assert_eq!(plan(0, 0, false), (false, false, false));
+}
+
+/// `[server] trusted_proxies` 启动即验：逐项解析成网段；任一项写错即
+/// 报错并指名键与原值——受信网段写错等于把限流键交给任何人伪造，不得
+/// 静默。缺省空 = 不读转发头。
+#[test]
+fn effective_trusted_proxies_parses_or_rejects_at_startup() {
+    use crate::run::effective_trusted_proxies;
+    let empty = parse_cfg("");
+    assert!(
+        effective_trusted_proxies(&empty).unwrap().is_empty(),
+        "缺省空 = 不读转发头"
+    );
+    let cfg =
+        parse_cfg("[server]\ntrusted_proxies = [\"127.0.0.1\", \"10.0.0.0/8\", \"fd00::/8\"]\n");
+    let parsed = effective_trusted_proxies(&cfg).unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed[1].contains("10.1.2.3".parse().unwrap()));
+    for bad in ["10.0.0.0/33", "not-an-ip", "10.0.0.0/"] {
+        let cfg = parse_cfg(&format!("[server]\ntrusted_proxies = [\"{bad}\"]\n"));
+        let err = effective_trusted_proxies(&cfg).unwrap_err().to_string();
+        assert!(
+            err.contains("trusted_proxies") && err.contains(bad),
+            "报错指名键与原值：{err}"
+        );
+    }
+}
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）。本测用 thread-local
+/// `with_default` 形态——被测函数在同一线程同步执行，不跨任务。
+#[derive(Clone)]
+struct CaptureBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureBuf {
+    type Writer = CaptureBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 限流器装配的启动日志按实际挂载面输出（接线测试，锁的是
+/// [`crate::run::build_rate_limiter`] 而不只是分流表）：鉴权关闭时不打
+/// 「rate limit enabled」、打一行 warn；鉴权开启时两条 enabled、无 warn；
+/// 装配本身两臂一致（日志分流不改挂载）。
+#[test]
+fn build_rate_limiter_logs_match_mount_surface() {
+    use crate::run::build_rate_limiter;
+    let capture = |auth_on: bool| -> (String, bool, bool) {
+        let buf = CaptureBuf(Default::default());
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let stack = tracing::subscriber::with_default(sub, || {
+            build_rate_limiter(31, 67, auth_on, Vec::new())
+        })
+        .expect("任一窗 > 0 → 栈在场");
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (text, stack.per_token.is_some(), stack.anon.is_some())
+    };
+
+    let (off, per_token, anon) = capture(false);
+    assert!(per_token && anon, "鉴权关闭不改装配：两窗都挂");
+    assert!(
+        off.contains("rate limit keys set but auth is off"),
+        "鉴权关闭打一行 warn：{off}"
+    );
+    assert!(
+        !off.contains("rate limit enabled"),
+        "鉴权关闭不得打 enabled：{off}"
+    );
+
+    let (on, per_token, anon) = capture(true);
+    assert!(per_token && anon);
+    assert!(
+        on.contains("rate limit enabled (per-token fixed window)"),
+        "{on}"
+    );
+    assert!(
+        on.contains("rate limit enabled (anon per-IP fixed window)"),
+        "{on}"
+    );
+    assert!(!on.contains("auth is off"), "{on}");
+
+    assert!(
+        build_rate_limiter(0, 0, false, Vec::new()).is_none(),
+        "双 0 → 不挂栈、不打日志"
     );
 }
 

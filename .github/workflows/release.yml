@@ -181,6 +181,9 @@ jobs:
         run: |
           docker buildx build --platform linux/amd64 -t lt-smoke:ci --load .
           docker run --rm lt-smoke:ci --version | grep -q "^lingtai "
+          # PG 形态快照依赖镜像自带的 pg_dump 17——缺失只在其后运行时逐轮报错，
+          # 这里对真实构建产物跑一次
+          docker run --rm --entrypoint pg_dump lt-smoke:ci --version | grep -q "pg_dump (PostgreSQL) 17"
           docker run -d --name lt-smoke-run -p 8420:8420 lt-smoke:ci
           sleep 8
           docker run --rm --network host lt-smoke:ci doctor

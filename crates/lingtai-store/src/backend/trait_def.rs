@@ -427,14 +427,16 @@ pub trait StoreBackend: Send + Sync {
     /// 未提炼）不适用**——docs 摄取孤儿清理的触发是事实源消失（源文件已删，原文
     /// 客观不存在，tombstone 是诚实记录；派生记忆不动由调用方语义保证）。
     /// 仅触达 `purged_at IS NULL` 行（幂等：已 tombstone 行不重写、值稳定，
-    /// 口径同保留期候选谓词）；返回新 tombstone 行数（0 = 无命中或均已清）。
+    /// 口径同保留期候选谓词）；返回新 tombstone 的行 id（按 `session_ids`
+    /// 的给出顺序；空 = 无命中或均已清）。调用方须对返回的 id 做索引
+    /// 联动——走门面 `Lingtai::tombstone_transcript_sessions`，联动收在那里。
     async fn tombstone_transcript_sessions(
         &self,
         owner: &str,
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64>;
+    ) -> anyhow::Result<Vec<String>>;
 
     /// per-user 导出投影（GDPR Art.20 可携带权的数据面
     /// 底座，见 [`ExportBundle`]）：memories = `personal:<username>` 的
@@ -509,6 +511,10 @@ pub trait StoreBackend: Send + Sync {
     /// 删 kv 行（webhook attempts 计数清退——UPSERT 空串
     /// 哨兵会无界累积行，删除才是真清理）。键不存在 = 幂等无操作。
     async fn delete_dream_state(&self, key: &str) -> anyhow::Result<()>;
+
+    /// 取走 kv 行（单语句原子：返回值的同时删除——并发取同一键恰有
+    /// 一个拿到值；缺键 None）。用于「用了即作废」的凭证轮换。
+    async fn take_dream_state(&self, key: &str) -> anyhow::Result<Option<String>>;
 
     /// 前缀枚举 dream_state 键值对（`key ASC` 确定性序）——
     /// serve docs 孤儿清理的水位键集来源（`ingest:docs:` 前缀）。前缀匹配
@@ -624,14 +630,24 @@ pub trait StoreBackend: Send + Sync {
     /// **占位段行**：transcripts 行缺席时补最小占位行（machine/session_id
     /// NULL、content 空、owner 走列缺省）——PG 侧 FK
     ///（`REFERENCES transcripts(id)`）强制行在场，SQLite 同构补齐保双
-    /// 后端等价。生产写入路径（索引联动）恒先落真实段行，占位分支只在
-    /// 直连 DAO 面出现；占位行随 [`Self::transcript_delete_vec`] 清理，
-    /// 生命周期封闭在 upsert/delete 对内。
+    /// 后端等价。生产写入路径一律走 [`Self::transcript_upsert_vec_live`]
+    /// （不建占位行），本口只剩直连 DAO 面在用；占位行随
+    /// [`Self::transcript_delete_vec`] 清理，生命周期封闭在 upsert/delete 对内。
     async fn transcript_upsert_vec(
         &self,
         transcript_id: &str,
         embedding: &[f32],
     ) -> anyhow::Result<()>;
+
+    /// 段向量写入的生产形态（采集联动 / 缺行回填 / 强制重嵌）：只对在场
+    /// 且未清理的段行写向量，**不建占位行**——段行缺席或已清理时返回
+    /// `Ok(false)` 且不落任何行。嵌入调用期间段行可能已被重采删除
+    /// （DELETE+INSERT 换 id），按旧 id 写会凭空造出占位行。
+    async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool>;
 
     /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位
     /// 形态的段行（machine/session_id NULL——真实段行不动，purge/untrusted
@@ -672,7 +688,7 @@ pub trait StoreBackend: Send + Sync {
     /// tantivy 逃生舱——两实现显式 `None` 覆盖；PG pg_search 模式为段表
     /// 全文检索）。批 11 起 trait 方法零缺省实现（spec §5.2——编译期
     /// 强制逐实现覆盖，不留「忘覆盖而静默回落」窗口）。
-    /// 守卫（`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）
+    /// 守卫（`untrusted = FALSE AND session_id !~ '-p[0-9]{3}(-|$)'`）
     /// 与 [`crate::index::TranscriptIndexer::indexable`] 同一语义；空查询
     /// token / 零窗 → `Some(空)`（0 命中，与 memories 通道同口径）。
     async fn transcript_bm25_native(
@@ -684,6 +700,26 @@ pub trait StoreBackend: Send + Sync {
 
     /// 无向量行的记忆 id（按 id 升序、至多 `limit` 条）——backfill 的扫描入口。
     async fn memories_without_vector(&self, limit: usize) -> anyhow::Result<Vec<String>>;
+
+    /// 记忆 id 的游标枚举（强制重嵌的扫描入口）：`after_id` 之后按 id
+    /// 升序至多 `limit` 条；`None` 从头。不分 status——每行都有向量位。
+    async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>>;
+
+    /// 无向量行的会话段**完整行**（`after_id` 之后按 id 升序、至多 `limit`
+    /// 条；`None` 从头）——段向量回填的扫描入口，调用方按页取、顺着
+    /// 游标推进（完整行含正文，不整批进内存）。只含可入索引的活行：
+    /// `untrusted` 段、PDF 分块键段（键里带 `-p` 加三位数字、其后是结尾
+    /// 或 `-`——守卫与 [`Self::transcript_bm25_native`] 同义）与墓碑段不在
+    /// 结果里——回填写的是向量，写进去等于进向量召回。
+    async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>>;
 
     /// sources 数组中存在以 `prefix` 开头元素的记忆 id 列表（按 id 升序）。
     async fn memories_by_source(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
@@ -775,7 +811,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 审计浏览窗口（R8-C/M115）：过滤谓词单源 query_ir::build_events_where，
     /// 行查询与 COUNT 同 WHERE 栈一次返回；排序 `at DESC, id ASC`（审计
-    /// 时序，list_recent_events 同款 tie-break）。
+    /// 时序，list_recent_events 同款 tie-break）。payload 解码失败按错误
+    /// 上抛（fail-closed，同 [`Self::list_events_since`]）。
     async fn list_events_filtered(
         &self,
         q: &crate::query_ir::EventQuery<'_>,
@@ -1031,7 +1068,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 游标增量读事件（投递面）：`id > after_id ORDER BY id ASC LIMIT n`
     /// ——ULID 时间有序走 PK 索引免新索引；`after_id` 空串 = 从头（游标
-    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。
+    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。payload 解码
+    /// 失败按错误上抛（fail-closed，同 [`Self::list_events_by_kind`]）。
     async fn list_events_since(&self, after_id: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
     /// 重置 token（替代已移除的 v15 单列 set_user_token_hash）：
@@ -1048,10 +1086,10 @@ pub trait StoreBackend: Send + Sync {
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool>;
 
     /// 用户档案更新（v24）：`display_name` / `email` 逐字段独立——
-    /// `None` = 不改；`Some("")` = 清空；`Some(v)` = 设值。行不存在 →
-    /// `Ok(false)`（[`Self::set_user_admin`] 同款 bool；REST 404 由调用
-    /// 方前置 get_user 收口）。档案是人读元数据：认证/授权/审计语义均
-    /// 不参与。
+    /// `None` = 不改；`Some("")` = 清空（落 NULL，读回 `None`，不存
+    /// 空串——两后端同口径）；`Some(v)` = 设值。行不存在 → `Ok(false)`
+    /// （[`Self::set_user_admin`] 同款 bool；REST 404 由调用方前置
+    /// get_user 收口）。档案是人读元数据：认证/授权/审计语义均不参与。
     async fn update_user_profile(
         &self,
         username: &str,
@@ -1223,15 +1261,22 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Vec<(String, String)>>;
 
     /// 别名拆链（M100 人工纠错面）：`alias` 归一后删
-    /// `(scope, alias)` 别名行——拆误合并只动旁表，entities 本体与
+    /// `(scope, alias, canonical_id)` 别名行——**带归属条件**：别名现挂
+    /// 的实体不是 `canonical_id` 时零删除，「解析归属」与「删除」之间的
+    /// 并发改挂不会拆掉别人的别名。拆误合并只动旁表，entities 本体与
     /// entity_relations 不动（删边不动节点）。返回是否删除了行
-    ///（false = 别名不存在，REST 层映射 404；bool 而非错误形态，避免
-    /// 双后端错误语义分歧）。归一口径与写入同源
+    ///（false = 别名不存在或不链到该实体，REST 层映射 404；bool 而非
+    /// 错误形态，避免双后端错误语义分歧）。归一口径与写入同源
     ///（[`normalize_entity_name`]）；他 scope 别名不可删。空白入参
     /// Invalid（[`ensure_alias_name`] / [`ensure_scope_input`]）。
     /// 拆出后该 alias 文本再现时由 dream 下一轮判同重新评估（正常管线
     /// 输入，非残留）。
-    async fn unlink_entity_alias(&self, alias: &str, scope: &str) -> anyhow::Result<bool>;
+    async fn unlink_entity_alias(
+        &self,
+        alias: &str,
+        scope: &str,
+        canonical_id: &str,
+    ) -> anyhow::Result<bool>;
 
     /// 别名全列清单（M100 管理面 provenance 读）：`canonical_id = None`
     /// → scope 全量；`Some(id)` → 单实体别名。按 `(alias, canonical_id)`

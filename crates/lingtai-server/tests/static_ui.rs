@@ -1910,6 +1910,7 @@ fn dict_does_not_mix_languages() {
         ("set.key.config", "配置键"),
         ("set.opt.format.tei", "重排接口形态专有名词"),
         ("set.opt.format.cohere", "重排接口形态专有名词"),
+        ("set.reembed.cmd", "命令示例"),
         ("rev.queue.kbd", "键盘键名"),
         ("exp.intro", "Markdown 专有名词"),
     ];

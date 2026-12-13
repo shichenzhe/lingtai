@@ -81,30 +81,34 @@ impl PgStore {
         machine: &str,
         session_ids: &[String],
         now_rfc3339: &str,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<Vec<String>> {
         if session_ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let now_dt = chrono::DateTime::parse_from_rfc3339(now_rfc3339)
             .context("parse now")?
             .with_timezone(&Utc);
-        let mut n = 0u64;
+        let mut ids = Vec::new();
         for sid in session_ids {
-            n += sqlx::query(
+            let rows = sqlx::query(
                 "UPDATE transcripts SET content = '', purged_at = $4
                  WHERE owner = $1 AND machine = $2 AND session_id = $3
-                   AND purged_at IS NULL",
+                   AND purged_at IS NULL
+                 RETURNING id",
             )
             .bind(owner)
             .bind(machine)
             .bind(sid)
             .bind(now_dt)
-            .execute(&self.pool)
+            .fetch_all(&self.pool)
             .await
-            .context("tombstone transcript sessions")?
-            .rows_affected();
+            .context("tombstone transcript sessions")?;
+            ids.extend(
+                rows.iter()
+                    .map(|r| r.try_get::<String, _>("id").context("decode tombstoned id")),
+            );
         }
-        Ok(n)
+        ids.into_iter().collect()
     }
 
     /// per-user 导出投影（trait 文档同语义）：memories =

@@ -202,7 +202,7 @@ impl<'a> LedgerService<'a> {
     }
 
     /// 段入索引：embed content → 段向量行 + tantivy 段文档（可索引守卫
-    /// 内置——untrusted / docs `-p` 键域段向量与文档**双跳过**：段向量
+    /// 内置——untrusted / PDF 分块键（`…-pNNN`）段向量与文档**双跳过**：段向量
     /// 行同样会被召回，不能只挡文档；embedder 缺席 = 向量路空转）。
     /// 嵌入/向量写失败上抛（调用方 warn 降级）；段文档写失败仅 warn
     /// （可重建缓存；pg_search 形态整段跳过）。
@@ -211,9 +211,10 @@ impl<'a> LedgerService<'a> {
             return Ok(());
         }
         if let Some(vec) = self.hooks.embed_transcript(t).await? {
+            // 活行条件写：嵌入调用期间段行被并发重采删除时不建占位行
             self.store
                 .transcripts()
-                .transcript_upsert_vec(&t.id, &vec)
+                .transcript_upsert_vec_live(&t.id, &vec)
                 .await?;
         }
         if !self.store.vectors().bm25_native()
@@ -233,11 +234,39 @@ impl<'a> LedgerService<'a> {
     /// 下删除为空集 no-op——显式调用保持两后端同序同义）。向量删除
     /// 失败上抛（调用方 warn 降级）；段文档删除 best-effort。
     pub async fn deindex_transcript(&self, id: &str) -> anyhow::Result<()> {
-        self.store
-            .transcripts()
-            .transcript_delete_vec(&[id])
-            .await?;
-        self.hooks.transcript_index_delete(&[id]);
+        self.deindex_transcripts(&[id]).await
+    }
+
+    /// 批量形态（多段同批出索引）；语义同 [`Self::deindex_transcript`]。
+    pub async fn deindex_transcripts(&self, ids: &[&str]) -> anyhow::Result<()> {
+        self.store.transcripts().transcript_delete_vec(ids).await?;
+        self.hooks.transcript_index_delete(ids);
         Ok(())
+    }
+
+    /// 按会话键 tombstone 段行，并同步摘掉它们的段向量行与段索引文档。
+    /// 索引联动在这里收口：只 tombstone 不摘索引，已清空的段会继续占段
+    /// 检索两路的名额。摘索引失败只告警不回滚（底账 tombstone 是事实源）。
+    pub async fn tombstone_sessions(
+        &self,
+        owner: &str,
+        machine: &str,
+        session_ids: &[String],
+        now_rfc3339: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let ids = self
+            .store
+            .transcripts()
+            .tombstone_transcript_sessions(owner, machine, session_ids, now_rfc3339)
+            .await?;
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        if let Err(e) = self.deindex_transcripts(&refs).await {
+            tracing::warn!(
+                error = %e,
+                tombstoned = ids.len(),
+                "tombstone 段的索引联动失败（段向量行无自愈面）"
+            );
+        }
+        Ok(ids)
     }
 }

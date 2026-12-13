@@ -99,11 +99,11 @@ pub async fn pgsearch_only() -> Option<PgCase> {
 /// 调用方经 [`harness`] 已持 [`PG_GUARD`]（`Harness::_pg_guard` 在场）
 /// 时使用——本函数**不再取进程内锁**（同任务对 tokio Mutex 重入 =
 /// 自死锁，T1 遗留形态），改走 [`PgStore::connect_with_pool_unguarded`]
-/// （api 副本形态：不取实例级 advisory lock，可与 harness 持锁
+/// （api 副本形态：不取 advisory 守卫锁，可与 harness 持锁
 /// store 同实例并存）。
 ///
 /// 根因背景：session advisory lock 键固定
-/// 且**实例级**（跨库互斥，「换库隔离」不成立）；且 `drop(PgStore)` 后
+/// 且**按 database 互斥**（harness 与 pgsearch 段连同一个库，仍互斥）；且 `drop(PgStore)` 后
 /// 守卫会话经 sqlx 池**异步**关闭——锁释放滞后于 store 生命周期。T1 的
 /// 「pgsearch 先行段（自带锁）→ 释放 → harness 再取锁连接」结构每测
 /// 两次持锁生命周期，第二段连接常撞上第一段（或他测）滞后释放的守卫

@@ -1794,3 +1794,48 @@ mod m96_reminder_ack_tests {
         assert!(row.trigger_at.is_some(), "域外行不动");
     }
 }
+
+// ---- 订阅轮询的失败退避（纯状态机）----
+
+use crate::subscription::PollBackoff;
+
+/// 连续失败逐跳翻倍，60 秒封顶后不再增长。
+#[test]
+fn poll_backoff_doubles_per_failure_and_caps_at_60s() {
+    let mut b = PollBackoff::new();
+    assert_eq!(
+        b.delay(),
+        std::time::Duration::from_secs(1),
+        "起始间隔 1 秒"
+    );
+    for want in [2u64, 4, 8, 16, 32, 60, 60, 60] {
+        b.fail();
+        assert_eq!(
+            b.delay(),
+            std::time::Duration::from_secs(want),
+            "失败后间隔 {want} 秒"
+        );
+    }
+}
+
+/// 成功一跳即归位 1 秒，之后的失败重新从 2 秒翻起。
+#[test]
+fn poll_backoff_resets_to_base_after_success() {
+    let mut b = PollBackoff::new();
+    for _ in 0..4 {
+        b.fail();
+    }
+    assert_eq!(b.delay(), std::time::Duration::from_secs(16));
+    b.reset();
+    assert_eq!(
+        b.delay(),
+        std::time::Duration::from_secs(1),
+        "成功后归位 1 秒"
+    );
+    b.fail();
+    assert_eq!(
+        b.delay(),
+        std::time::Duration::from_secs(2),
+        "归位后重新从 2 秒翻起"
+    );
+}

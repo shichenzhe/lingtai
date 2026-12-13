@@ -351,6 +351,33 @@ async fn entities_admin_alias_add_delete_and_events() {
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
+    // 拆链校验归属：别名挂在同 scope 的别的 canonical id 上（zed-editor
+    // → zed）→ 以 postgresql 的名义拆答 404，别名原样保留、不落事件
+    let resp = send(
+        &app,
+        "DELETE",
+        &format!("/api/entities/{e_pg}/aliases/zed-editor?scope=personal:default"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        lt.store
+            .resolve_entity_alias("zed-editor", "personal:default")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(e_zed.as_str()),
+        "越归属拆链不得动别名"
+    );
+    let evs = lt
+        .store
+        .list_events_by_kind("entities.alias_unlinked", 10)
+        .await
+        .unwrap();
+    assert_eq!(evs.len(), 1, "越归属拆链不落事件：{evs:?}");
+
     // 往返重链（误合并纠错闭环）+ 详情别名终态
     let resp = send(
         &app,

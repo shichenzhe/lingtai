@@ -24,7 +24,8 @@ pub struct Cli {
 pub enum Command {
     /// 启动 REST/UI/MCP 服务（lingtai-server）
     Serve(ServeArgs),
-    /// 本地网关：stdio MCP server + /mcp http 反代
+    /// 本地 MCP 网关：单进程双监听——stdio 与本地 streamable-http（缺省
+    ///   127.0.0.1:8421），两面都经 REST 调 serve
     Local(LocalArgs),
     /// LDAP 登录换发 token 并落盘客户端配置（交互读用户名
     ///   （可见）与密码（隐藏）；密码优先 LINGTAI_PASSWORD env 非交互注入）
@@ -38,7 +39,7 @@ pub enum Command {
     Install(InstallArgs),
     /// 移除 install 写入的接入物（对称卸载；不动用户其他配置）
     Uninstall(UninstallArgs),
-    /// 记忆域命令组：add / search / get / view / import / export
+    /// 记忆域命令组：add / search / get / view / profile / import / export
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
@@ -110,7 +111,8 @@ pub enum ConfigCommands {
     Init,
     /// 查看当前配置
     Show,
-    /// 设置配置项（server_url | gateway_bind）
+    /// 设置配置项（server_url | gateway_bind | default_user | auth_token |
+    ///   shared_cache_dir）
     Set { key: String, value: String },
 }
 
@@ -260,7 +262,7 @@ pub struct ViewArgs {
 /// memory profile 子命令 payload。
 #[derive(Debug, Clone, Args)]
 pub struct ProfileArgs {
-    /// scope（缺省 personal:default）
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
     /// 至多条数（画像面小，缺省 5）
@@ -397,7 +399,7 @@ pub struct GenerateArgs {
 /// skills 子命令 payload。
 #[derive(Debug, Args)]
 pub struct SkillsArgs {
-    /// scope（缺省 personal:default）
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
     /// 至多行数（缺省 200，钳制 1..200）
@@ -411,7 +413,7 @@ pub struct SkillsArgs {
 /// due 子命令 payload。
 #[derive(Debug, Args)]
 pub struct DueArgs {
-    /// scope（缺省 personal:default）
+    /// scope（缺省不传 = 不按 scope 过滤，出行级可见范围内的全部）
     #[arg(long)]
     pub scope: Option<String>,
     /// 到期窗口秒数（缺省 86400 = 24h——窗口外已触发行出局）
@@ -449,9 +451,15 @@ pub struct InboxArgs {
 /// embed 子命令 payload。
 #[derive(Debug, Args)]
 pub struct EmbedArgs {
-    /// 每批嵌入的记忆条数
+    /// 每批嵌入的条数（--force 时是每步重嵌的条数）
     #[arg(long, default_value_t = 32)]
     pub batch: usize,
+    /// 强制重嵌全库向量（换嵌入模型后用；缺省只补缺向量的行）
+    #[arg(long)]
+    pub force: bool,
+    /// --force 从指定游标续跑（上次中断时提示的游标，如 m:01… / t:01…）
+    #[arg(long, requires = "force")]
+    pub cursor: Option<String>,
     /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml）
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -554,8 +562,9 @@ pub struct EvalArgs {
     /// max_pool=2）。**与 --data-dir 互斥**（sqlite 目录语义不并存）。
     /// 每次评测要求**空库**（非空即报错——多臂对比每臂独立 database，
     /// 如 lingtai_eval_arm1/arm2）；播种/打分全走 REST 后端无关。
-    /// 注意 advisory lock 是实例级：评测期间该 PG 实例上不得有
-    /// 其他 lingtai serve（跨 database 也互斥 fail-fast）。
+    /// 守卫 advisory lock 按 database 互斥（同库再起一个 serve 即
+    /// fail-fast）；但同实例上并行跑其他全量测试/评测实证会相撞，
+    /// 评测期间该 PG 实例宜独占。
     #[arg(long, conflicts_with = "data_dir")]
     pub pg_dsn: Option<String>,
     /// LLM-as-judge QA 评测层（检索 top-5 上下文 → chat 生成 →
@@ -1294,6 +1303,30 @@ mod tests {
         }
         // 缺 batch 值 → 解析失败
         assert!(Cli::try_parse_from(["lingtai", "embed", "--batch"]).is_err());
+        // --force 缺省关；显式给出即开
+        let cli = Cli::try_parse_from(["lingtai", "embed"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { force, .. }) => assert!(!force),
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        // --cursor 只随 --force：单独给出 → 解析失败
+        assert!(Cli::try_parse_from(["lingtai", "embed", "--cursor", "m:01"]).is_err());
+        let cli =
+            Cli::try_parse_from(["lingtai", "embed", "--force", "--cursor", "m:01ABC"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { cursor, .. }) => {
+                assert_eq!(cursor.as_deref(), Some("m:01ABC"));
+            }
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["lingtai", "embed", "--force", "--batch", "4"]).unwrap();
+        match cli.command {
+            Command::Embed(EmbedArgs { force, batch, .. }) => {
+                assert!(force);
+                assert_eq!(batch, 4);
+            }
+            other => panic!("应解析为 Embed，实际 {other:?}"),
+        }
     }
 
     /// 已移除的 `watch` 子命令不可解析（更名/移除不保留别名——旧脚本

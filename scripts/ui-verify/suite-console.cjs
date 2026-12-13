@@ -1778,6 +1778,93 @@ module.exports = async (ctx) => {
     await page.waitForFunction(() => document.querySelector('#settings [data-tab="reranker"] .lt-tag')?.textContent.includes("未配置"), null, { timeout: 10000 });
     const rrCleared = (await api("/api/system/settings/llm")).json.saved.reranker;
     check("系统设置：清除重排覆盖（确认框）→ 页签标签回「未配置」", puts.at(-1)?.reranker === null && rrCleared === null, JSON.stringify([puts.at(-1), rrCleared]));
+
+    // 向量槽：更换模型并保存 → 卡片里提示强制重嵌并给出命令（库里已有向量
+    // 仍是旧模型算的，缺行回填管不到）；首次配置不出提示；没换模型再保存
+    // 不堆叠；清除覆盖后提示消失
+    const putLlm = () => page.waitForResponse((r) => r.request().method() === "PUT" && new URL(r.url()).pathname === "/api/system/settings/llm", { timeout: 15000 });
+    await page.click('#settings [data-tab="embedding"]');
+    const emb = '#settings [data-slot="embedding"]';
+    await page.fill(`${emb} [name="base_url"]`, "http://127.0.0.1:9/v1");
+    await page.fill(`${emb} [name="model"]`, "embed-old");
+    let saved = putLlm();
+    await page.click(`${emb} button[type="submit"]`);
+    await saved;
+    await page.waitForFunction((sel) => document.querySelector(sel)?.querySelector("[data-source]")?.textContent.includes("系统设置"), emb, { timeout: 10000 });
+    const hintAfterFirst = await page.$$(`${emb} [data-reembed-hint]`);
+    await page.fill(`${emb} [name="model"]`, "embed-new");
+    saved = putLlm();
+    await page.click(`${emb} button[type="submit"]`);
+    await saved;
+    await page.waitForFunction((sel) => {
+      const c = document.querySelector(sel);
+      return c?.querySelector('[name="model"]')?.value === "embed-new" && !c?.querySelector('button[type="submit"]')?.disabled;
+    }, emb, { timeout: 10000 });
+    const hint = await page.$eval(`${emb} [data-reembed-hint]`, (el) => ({
+      text: el.textContent.trim(),
+      code: el.querySelector("code")?.textContent.trim() ?? "",
+      shown: el.getBoundingClientRect().height > 0,
+    }));
+    saved = putLlm();
+    await page.click(`${emb} button[type="submit"]`);
+    await saved;
+    await page.waitForFunction((sel) => !document.querySelector(sel)?.querySelector('button[type="submit"]')?.disabled, emb, { timeout: 10000 });
+    const hintCount = await page.$$eval(`${emb} [data-reembed-hint]`, (els) => els.length);
+    await page.click(`${emb} [data-op="clear"]`);
+    await page.waitForSelector("#lt-confirm[open]");
+    await page.click("#lt-confirm .lt-modal-foot button.primary");
+    await page.waitForFunction((sel) => document.querySelector(sel)?.querySelector("[data-source]")?.textContent.includes("未配置"), emb, { timeout: 10000 });
+    const hintAfterClear = await page.$$(`${emb} [data-reembed-hint]`);
+    check(
+      "系统设置：更换向量模型并保存 → 提示强制重嵌并给出命令；首次配置不出提示、没换模型再保存不堆叠、清除后消失",
+      hintAfterFirst.length === 0 && hint.shown && /旧模型/.test(hint.text) && hint.code === "lingtai embed --force"
+        && hintCount === 1 && hintAfterClear.length === 0 && puts.at(-1)?.embedding === null,
+      JSON.stringify({ hint, hintCount, afterFirst: hintAfterFirst.length, afterClear: hintAfterClear.length }),
+    );
+    // 清除覆盖后回落到配置文件里的另一个向量模型：同样是「换了向量模型」
+    // （库里的向量仍是覆盖那个模型算的）→ 提示照出。这一段要配置文件里有
+    // 向量模型基线：重启 serve 带上 [llm.embedding]
+    const hintShown = () => page.$eval(`${emb} [data-reembed-hint]`, (el) => el.getBoundingClientRect().height > 0).catch(() => false);
+    await ctx.serve.stop();
+    ctx.serve.extraToml = ["[llm.embedding]", 'base_url = "http://127.0.0.1:9/v1"', 'model = "baseline-embed"'];
+    await ctx.serve.start();
+    await page.reload();
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel)?.querySelector("[data-source]")?.textContent.includes("配置文件"),
+      emb, { timeout: 15000 },
+    );
+    const hintOnBaseline = await hintShown();
+    await page.fill(`${emb} [name="base_url"]`, "http://127.0.0.1:9/v1");
+    await page.fill(`${emb} [name="model"]`, "embed-override");
+    saved = putLlm();
+    await page.click(`${emb} button[type="submit"]`);
+    await saved;
+    await page.waitForFunction((sel) => {
+      const c = document.querySelector(sel);
+      return c?.querySelector('[name="model"]')?.value === "embed-override" && !c?.querySelector('button[type="submit"]')?.disabled;
+    }, emb, { timeout: 10000 });
+    const hintOnOverride = await hintShown();
+    await page.click(`${emb} [data-op="clear"]`);
+    await page.waitForSelector("#lt-confirm[open]");
+    const clearedToBaseline = putLlm();
+    await page.click("#lt-confirm .lt-modal-foot button.primary");
+    await clearedToBaseline;
+    await page.waitForFunction(
+      (sel) => document.querySelector(sel)?.querySelector("[data-source]")?.textContent.includes("配置文件"),
+      emb, { timeout: 10000 },
+    );
+    await sleep(400);
+    const hintAfterClearToBaseline = await hintShown();
+    check(
+      "系统设置：清除向量模型覆盖、回落到配置文件里的另一个模型 → 同样提示强制重嵌",
+      hintOnBaseline === false && hintOnOverride && hintAfterClearToBaseline
+        && puts.at(-1)?.embedding === null,
+      JSON.stringify({ hintOnBaseline, hintOnOverride, hintAfterClearToBaseline, lastPut: puts.at(-1) }),
+    );
+    // 收尾：撤掉基线，后续段落回到没有模型基线的 serve
+    await ctx.serve.stop();
+    ctx.serve.extraToml = [];
+    await ctx.serve.start();
     await new Promise((r) => rerankFake.close(r));
     await page.screenshot({ path: path.join(shots, "console-settings.png"), fullPage: true });
     await page.context().close();

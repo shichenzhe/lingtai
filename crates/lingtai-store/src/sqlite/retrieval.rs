@@ -83,6 +83,53 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 记忆 id 的游标枚举（强制重嵌的扫描入口）：`after_id` 之后按 id
+    /// 升序至多 `limit` 条；`None` 从头。
+    pub(crate) fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memories
+             WHERE (?1 IS NULL OR id > ?1)
+             ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after_id, limit], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 无向量行的会话段完整行（段向量回填的扫描入口）：只取可入索引的
+    /// 活行——不可信段、PDF 分块键段、墓碑段不在结果里。分块键的 GLOB
+    /// 形态与 [`crate::index::TranscriptIndexer::indexable`] 同义
+    /// （`-p` + 恰三位 ASCII 数字 + 结尾或 `-`；PG 侧 `!~` 同一语义）。
+    pub(crate) fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let conn = self.inner.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
+             t.purged_at, t.untrusted
+             FROM transcripts t
+             LEFT JOIN transcript_vec tv ON tv.transcript_id = t.id
+             WHERE (?1 IS NULL OR t.id > ?1)
+               AND tv.transcript_id IS NULL
+               AND t.untrusted = 0
+               AND t.purged_at IS NULL
+               AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]'
+               AND t.session_id NOT GLOB '*-p[0-9][0-9][0-9]-*'
+             ORDER BY t.id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![after_id, limit],
+            super::transcripts::row_to_transcript,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// KNN 余弦近邻（扩 filter）：vec0 `WHERE embedding
     /// MATCH ? AND k = ?` 下推（KNN 查询原生按距离升序返回）。查询向量以
     /// f32 小端 BLOB 绑定（与存储同编码，无文本精度环节）；
@@ -336,6 +383,55 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 段向量写入的生产形态（[`SqliteStore::transcript_upsert_vec`] 的
+    /// 活行条件版）：段行缺席或已清理（`purged_at` 非空）返回 `false`
+    /// 且不落任何行——不补占位行。判定与写入同在连接锁内，对其它使用方
+    /// 原子（回填手里可能是重采前的旧记录）。
+    pub(crate) fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            embedding.len() == self.inner.dims,
+            "embedding dim {} != store dims {} (dims fixed at open) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.inner.dims
+        );
+        let mut blob = Vec::with_capacity(embedding.len() * 4);
+        for f in embedding {
+            blob.extend_from_slice(&f.to_le_bytes());
+        }
+        let conn = self.inner.conn.lock().unwrap();
+        let live = conn
+            .query_row(
+                "SELECT purged_at IS NULL FROM transcripts WHERE id = ?1",
+                params![transcript_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .context("check transcript row liveness")?
+            .unwrap_or(false);
+        if !live {
+            return Ok(false);
+        }
+        let updated = conn
+            .execute(
+                "UPDATE transcript_vec SET embedding = ?2 WHERE transcript_id = ?1",
+                params![transcript_id, blob],
+            )
+            .context("update transcript vector row")?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO transcript_vec (transcript_id, embedding) VALUES (?1, ?2)",
+                params![transcript_id, blob],
+            )
+            .context("insert transcript vector row")?;
+        }
+        Ok(true)
+    }
+
     /// 批量删段向量行（`ids` 空集不触库）；顺带清理仍为占位形态的段行
     /// （machine/session_id NULL——真实段行不动：purge/untrusted 联动只
     /// 出向量不出底账，占位行的生命周期封闭在 upsert/delete 对内）。
@@ -392,8 +488,9 @@ impl SqliteStore {
         }
         let conn = self.inner.conn.lock().unwrap();
         // 过滤判定：段行按 id 命中后——占位（machine/session NULL）直过，
-        // 真实行按 owner 等值 + at 闭区间（界在场才有子句，None = 无谓词；
-        // at 为 TEXT RFC3339 串比较，与时间区间谓词同口径）。
+        // 真实行按 owner 等值 + 未清理 + at 闭区间（界在场才有子句，None =
+        // 无谓词；at 为 TEXT RFC3339 串比较，与时间区间谓词同口径）。已清理
+        // 的段行向量行可能还在（摘索引失败 / 升级前存量），不得占名额。
         // prepare_cached 按最终 SQL 串缓存（四形态：无界/仅下/仅上/双界）。
         let (since_v, until_v) = match range {
             Some(r) => (r.since.clone(), r.until.clone()),
@@ -401,7 +498,8 @@ impl SqliteStore {
         };
         let mut check_sql = String::from(
             "SELECT 1 FROM transcripts WHERE id = ?1 \
-             AND ((machine IS NULL AND session_id IS NULL) OR (owner = ?2",
+             AND ((machine IS NULL AND session_id IS NULL) \
+                 OR (owner = ?2 AND purged_at IS NULL",
         );
         let mut n = 2usize;
         if since_v.is_some() {

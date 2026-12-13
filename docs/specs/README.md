@@ -8,11 +8,12 @@
 |---|---|---|
 | `2026-12-11-legacy-baggage-fixes.md` | 历史包袱修复批 + 其后各收口批的记档位（裁定落地、模型设置热加载与跨进程传播等） | 仍在追加收口记档 |
 | `2026-12-11-webui-management-console.md` | WebUI 管理控制台整批与 round10 欠账（含未清条目） | 仍有欠账条目 |
-| `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档（第一批已合入 main；第二批 hook 路径、第三批镜像与反代待开） | 仍有欠账条目 |
+| `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档（四批都已合入本地 main，未推送；安全三项的复核结论在 §九，各批的审查处置、读数与遗留裁定在 §十、§十一） | 仍有欠账条目 |
 | `2026-12-12-handoff-agent-consumption.md` | 交接单 Agent 消费面（note 数组形态修复 + `lingtai handoff inbox` + session-start 注入 + MCP `handoff_list` / `handoff_get` / `handoff_accept`） | 已收口 |
 | `2026-12-12-occam-program.md` | 奥卡姆退役程序总账（功能冗余逐项判定、拆批 A–I、跨批裁定、业界对标闸口结论、各批状态） | 在飞 |
 | `2026-12-12-occam-a-retire-inert.md` | 批 A：decay / quality 退役（纯删除；dream 十一 pass 收到九个，stats 六键保留两键恒 null；as-of 经审阅改裁保留） | 实施中（SDD） |
 | `2026-12-13-occam-j-occurred-at.md` | 批 J 一级：业务发生时间 `occurred_at`（列 + 派生规则 + DTO + `since` / `until` 换轴；评测日期源改列） | spec 已通过；实施计划已起草待审；等批 A 合入后开工 |
+| `2026-12-13-session-end-hook-design.md` | 会话结束 hook 整文件上送的根治：现行脚本的实测、方案取舍、业界对标、八处裁定点与开工前须实测的行为门 | 方案 C 已裁定开工（先不跑真模型）；实现在后续批次 |
 
 ## 约定
 

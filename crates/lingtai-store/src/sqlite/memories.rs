@@ -71,9 +71,13 @@ impl SqliteStore {
         actor: &str,
         reason: &str,
     ) -> anyhow::Result<Memory> {
-        m.validate()?;
-        let now = now_rfc3339();
+        // scope 原样带过（存量带逗号的行）不触逗号禁令：先取行现值再
+        // 校验，校验与查行的先后次序不变（行不存在仍由下方快照报
+        // NotFound）
         let mut conn = self.inner.conn.lock().unwrap();
+        let current_scope = fetch_memory(&conn, id)?.map(|m| m.scope);
+        m.validate_on_update(current_scope.as_deref())?;
+        let now = now_rfc3339();
         let tx = conn.transaction()?;
         snapshot_old_version(&tx, id, actor, reason, &now)?;
         let n = tx.execute(
@@ -562,7 +566,7 @@ impl SqliteStore {
             trigger_at: None,
             fired_at: None,
         };
-        proposal.validate()?;
+        proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_row(&tx, &proposal)?;
         tx.commit()?;
         Ok(row)
@@ -621,7 +625,7 @@ impl SqliteStore {
             trigger_at: None,
             fired_at: None,
         };
-        proposal.validate()?;
+        proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_row(&tx, &proposal)?;
         tx.commit()?;
         Ok(row)

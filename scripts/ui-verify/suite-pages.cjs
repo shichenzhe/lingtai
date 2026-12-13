@@ -353,6 +353,23 @@ module.exports = async (ctx) => {
     // ---- C. 导出页（超管）----
     await page.goto(base + "/app/export");
     await page.waitForSelector("#export-form");
+    // 附带底账的提示挂在勾选框所在字段下：明示底账不受范围过滤、含他人的
+    {
+      const hint = await page.evaluate(() => {
+        const cb = document.querySelector('#export-form input[name="with_transcripts"]');
+        const box = cb ? cb.closest(".lt-field") : null;
+        const el = box ? box.querySelector(".lt-field-hint") : null;
+        return el ? { text: el.textContent, shown: el.offsetParent !== null } : null;
+      });
+      check(
+        "导出页：附带底账勾选框下有提示（不受范围过滤、含他人的）",
+        !!hint &&
+          hint.shown &&
+          hint.text.includes("不受上方范围过滤") &&
+          hint.text.includes("包括其他人的"),
+        JSON.stringify(hint),
+      );
+    }
     const [dl] = await Promise.all([
       page.waitForEvent("download", { timeout: 20000 }),
       page.click('#export-form button[type="submit"]'),
@@ -460,6 +477,19 @@ module.exports = async (ctx) => {
     await page.goto(base + "/app/export");
     await page.waitForSelector("#export-form");
     check("en：导出页 title 换译", (await page.title()) === "Export · LingTai", await page.title());
+    {
+      const enHint = await page.evaluate(() => {
+        const cb = document.querySelector('#export-form input[name="with_transcripts"]');
+        const box = cb ? cb.closest(".lt-field") : null;
+        const el = box ? box.querySelector(".lt-field-hint") : null;
+        return el ? el.textContent : "";
+      });
+      check(
+        "en：导出页附带底账提示换译",
+        enHint.includes("ignore the scope filter above") && enHint.includes("other people"),
+        enHint,
+      );
+    }
     await page.context().close();
   }
 

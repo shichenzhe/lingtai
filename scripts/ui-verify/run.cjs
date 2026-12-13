@@ -107,6 +107,8 @@ class Serve {
   constructor({ bin, work, port, sandbox, oauth }) {
     Object.assign(this, { bin, work, port, sandbox, oauth });
     this.authOff = false;
+    // 额外配置段（如向量模型基线）：stop() 后设、下一次 start() 写进配置
+    this.extraToml = [];
     this.base = `http://127.0.0.1:${port}`;
     this.dataDir = path.join(work, "data");
     this.proc = null;
@@ -133,6 +135,7 @@ class Serve {
               "token_ttl_secs = 3600",
             ]
           : []),
+        ...this.extraToml,
         "[backup]",
         "interval_secs = 3600",
         "[dream]",

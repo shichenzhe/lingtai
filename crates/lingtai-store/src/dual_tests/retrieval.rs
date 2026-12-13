@@ -206,6 +206,27 @@ async fn transcript_bm25_native_equivalent_across_backends() {
         assert!(!ids.contains(&docs.id.as_str()), "docs 键域排除");
         assert!(!ids.contains(&untrusted_rec.id.as_str()), "untrusted 排除");
         assert!(!ids.contains(&other.id.as_str()), "owner 过滤排除他人段");
+        // 守卫精确化：键名里「横线后接 p」但不是三位数字块序的普通
+        // 会话键，不得被 `%-p%` 粗匹配误排除
+        let dashed = pgs
+            .upsert_transcript_tristate_timed(
+                &nt_owner(
+                    "o1",
+                    "guide-my-plugin-w001",
+                    "dashkw 会话键名含横线 p 的普通段",
+                ),
+                None,
+            )
+            .await
+            .unwrap()
+            .record;
+        let r = pgs.transcript_bm25_native("dashkw", "o1", 5).await;
+        let hits = r.unwrap().unwrap();
+        assert_eq!(
+            hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            vec![dashed.id.as_str()],
+            "-p + 非三位数字的键名不在 docs 键域，照常可检"
+        );
         // 多词 OR：预分词数组任一词命中（蓝绿 / 发布 各自可检）
         let r = pgs.transcript_bm25_native("蓝绿 发布", "o1", 5).await;
         let hits = r.unwrap().unwrap();
@@ -275,6 +296,256 @@ async fn vectors_roundtrip_upsert_and_missing_scan() {
     }
 }
 
+/// 段向量缺行扫描（回填入口）：只返回「可入索引 + 活行 + 无向量」的段并
+/// 按 id 升序——不可信段、PDF 分块键段、墓碑段即使缺向量也不返回（回填
+/// 写的是向量，写进去等于进向量召回）；返回完整行（回填要嵌入 content）；
+/// limit 生效；补上向量后退出缺行集。
+#[tokio::test]
+async fn transcripts_without_vector_returns_indexable_live_rows_only() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let untrusted = NewTranscript {
+            untrusted: true,
+            ..nt("s-untrusted", "不可信段正文")
+        };
+        let live = b
+            .upsert_transcript_tristate_timed(&nt("s-live", "活段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        b.upsert_transcript_tristate_timed(&untrusted, None)
+            .await
+            .unwrap();
+        b.upsert_transcript_tristate_timed(&nt("doc-a-p001-w001", "PDF 分块键段正文"), None)
+            .await
+            .unwrap();
+        // 键以 -pNNN 结尾（后面没有窗后缀）的形态同样排除
+        b.upsert_transcript_tristate_timed(&nt("doc-b-p002", "PDF 分块键段正文（无窗后缀）"), None)
+            .await
+            .unwrap();
+        let plain = b
+            .upsert_transcript_tristate_timed(
+                &nt("my-plugin-w001", "键里带横线加 p 的普通会话段"),
+                None,
+            )
+            .await
+            .unwrap()
+            .record;
+        let _purged = b
+            .upsert_transcript_tristate_timed(&nt("s-purge", "将被清理的段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        let vectored = b
+            .upsert_transcript_tristate_timed(&nt("s-vec", "已有向量的段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        b.transcript_upsert_vec(&vectored.id, &[0.1, 0.9])
+            .await
+            .unwrap();
+        assert_eq!(
+            b.tombstone_transcript_sessions(
+                "default",
+                "mac1",
+                &["s-purge".to_string()],
+                "2026-12-12T00:00:00.000000000Z"
+            )
+            .await
+            .unwrap(),
+            vec![_purged.id.clone()],
+            "[{name}] 夹具：一条行被墓碑化"
+        );
+
+        let missing = b.transcripts_without_vector(None, 100).await.unwrap();
+        let mut expect = vec![live.id.clone(), plain.id.clone()];
+        expect.sort();
+        assert_eq!(
+            missing.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            expect,
+            "[{name}] 只有可入索引且缺向量的活段，按 id 升序"
+        );
+        // 游标分页：一页一行顺着游标取下去恰好不重不漏（游标失效会反复
+        // 取回第一行）；尾后 → 空
+        let mut walked: Vec<String> = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..=expect.len() {
+            let page = b
+                .transcripts_without_vector(after.as_deref(), 1)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            walked.push(last.id.clone());
+            after = Some(last.id.clone());
+        }
+        assert_eq!(walked, expect, "[{name}] 游标分页不重不漏");
+        for t in &missing {
+            let want = if t.id == live.id { &live } else { &plain };
+            assert_eq!(t.content, want.content, "[{name}] 返回完整行");
+            assert_eq!(t.session_id, want.session_id, "[{name}]");
+        }
+
+        assert_eq!(
+            b.transcripts_without_vector(None, 1).await.unwrap().len(),
+            1,
+            "[{name}] limit 生效"
+        );
+        assert!(
+            b.transcripts_without_vector(None, 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] limit=0 → 空"
+        );
+
+        b.transcript_upsert_vec(&live.id, &[0.9, 0.1])
+            .await
+            .unwrap();
+        assert_eq!(
+            b.transcripts_without_vector(None, 100)
+                .await
+                .unwrap()
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![plain.id.as_str()],
+            "[{name}] 补上向量后退出缺行集"
+        );
+    }
+}
+
+/// 段向量写入的生产形态（采集联动 / 回填 / 强制重嵌）：只对在场且未清理
+/// 的段行写——段行缺席（重采后旧 id 已删）或已清理时返回 false 且不落任何
+/// 行（不建占位行、不留向量）；在场的活段写入并返回 true，重写覆盖。
+#[tokio::test]
+async fn transcript_upsert_vec_live_writes_only_for_live_rows() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let live = b
+            .upsert_transcript_tristate_timed(&nt("s-live2", "活段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        let purged = b
+            .upsert_transcript_tristate_timed(&nt("s-purge2", "将被清理的段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        assert_eq!(
+            b.tombstone_transcript_sessions(
+                "default",
+                "mac1",
+                &["s-purge2".to_string()],
+                "2026-12-12T00:00:00.000000000Z"
+            )
+            .await
+            .unwrap(),
+            vec![purged.id.clone()],
+            "[{name}] 夹具：一条行被清理"
+        );
+
+        assert!(
+            !b.transcript_upsert_vec_live("ghost-after-recapture", &[0.1, 0.9])
+                .await
+                .unwrap(),
+            "[{name}] 段行缺席：不写"
+        );
+        assert!(
+            !b.transcript_upsert_vec_live(&purged.id, &[0.1, 0.9])
+                .await
+                .unwrap(),
+            "[{name}] 已清理的段：不写"
+        );
+
+        let all = b.unprocessed_transcripts(None, 100, true).await.unwrap();
+        assert!(
+            all.iter().all(|t| t.id != "ghost-after-recapture"),
+            "[{name}] 不得造出占位行"
+        );
+        let hits = b
+            .transcript_knn(&[0.1f32, 0.9], 10, "default", None)
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|(id, _)| *id != purged.id),
+            "[{name}] 已清理的段没有向量"
+        );
+
+        assert!(
+            b.transcript_upsert_vec_live(&live.id, &[0.1, 0.9])
+                .await
+                .unwrap(),
+            "[{name}] 活段：写入"
+        );
+        assert!(
+            b.transcript_knn(&[0.1f32, 0.9], 10, "default", None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == live.id),
+            "[{name}] 活段的向量可检"
+        );
+        assert!(
+            b.transcripts_without_vector(None, 100)
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| t.id != live.id),
+            "[{name}] 已退出缺行集"
+        );
+        assert!(
+            b.transcript_upsert_vec_live(&live.id, &[0.9, 0.1])
+                .await
+                .unwrap(),
+            "[{name}] 重写覆盖"
+        );
+        assert!(
+            b.transcript_knn(&[0.9f32, 0.1], 10, "default", None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _)| *id == live.id),
+            "[{name}] 覆盖后的向量可检"
+        );
+    }
+}
+
+/// 记忆 id 的游标枚举（强制重嵌的扫描入口）：按 id 升序、游标之后的至多
+/// `limit` 条；从头取两页恰好不重不漏；尾后 → 空；limit=0 → 空。
+#[tokio::test]
+async fn memory_ids_after_pages_in_id_order() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..3 {
+            ids.push(
+                b.add_memory(&nm(&format!("游标枚举记忆 {i}")))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        ids.sort();
+        let page1 = b.memory_ids_after(None, 2).await.unwrap();
+        assert_eq!(page1, ids[..2], "[{name}] 第一页");
+        let page2 = b.memory_ids_after(Some(&ids[1]), 2).await.unwrap();
+        assert_eq!(page2, ids[2..], "[{name}] 第二页（游标之后）");
+        assert!(
+            b.memory_ids_after(Some(&ids[2]), 2)
+                .await
+                .unwrap()
+                .is_empty(),
+            "[{name}] 尾后 → 空"
+        );
+        assert!(
+            b.memory_ids_after(None, 0).await.unwrap().is_empty(),
+            "[{name}] limit=0 → 空"
+        );
+    }
+}
+
 // ---- KNN 双后端参数化（同一断言集，sqlite-vec / pgvector 都绿） ----
 
 /// 零查询向量（余弦无定义）：pgvector 返回 NaN 距离、sqlite-vec 返回
@@ -299,6 +570,70 @@ async fn knn_zero_query_vector_maps_to_zero_scores() {
                 "[{name}] {id} 零查询应记 0.0 分，得 {score}"
             );
         }
+    }
+}
+
+/// 已清理（tombstone）的段不进段近邻：它的向量行若还在库里（摘索引
+/// 失败、升级前孤儿清理留下的存量），不得占近邻名额。占位行
+/// （machine / session_id 为 NULL）不受这道过滤影响。
+#[tokio::test]
+async fn transcript_knn_skips_purged_segments_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let live = b
+            .upsert_transcript_tristate_timed(&nt("s-knn-live", "近邻活段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        let gone = b
+            .upsert_transcript_tristate_timed(&nt("s-knn-gone", "将被清理的近邻段正文"), None)
+            .await
+            .unwrap()
+            .record;
+        for r in [&live, &gone] {
+            b.transcript_upsert_vec(&r.id, &[0.9, 0.1]).await.unwrap();
+        }
+        // 占位行：向量先于段行入库时的形态，近邻照常返回
+        b.transcript_upsert_vec("ph-knn-purge-0001", &[0.9, 0.1])
+            .await
+            .unwrap();
+        b.tombstone_transcript_sessions(
+            "default",
+            "mac1",
+            &["s-knn-gone".to_string()],
+            "2026-12-13T00:00:00.000000000Z",
+        )
+        .await
+        .unwrap();
+
+        let mut hits: Vec<String> = b
+            .transcript_knn(&[0.9, 0.1], 10, "default", None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        hits.sort();
+        let mut want = vec![live.id.clone(), "ph-knn-purge-0001".to_string()];
+        want.sort();
+        assert_eq!(hits, want, "[{name}] 已清理的段不占近邻名额，占位行照常");
+        // 时间区间形态走同一道过滤
+        let ranged = b
+            .transcript_knn(
+                &[0.9, 0.1],
+                10,
+                "default",
+                Some(&crate::backend::TimeRange {
+                    since: Some("2000-01-01T00:00:00Z".into()),
+                    until: Some("2100-01-01T00:00:00Z".into()),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ranged.iter().all(|(id, _)| *id != gone.id),
+            "[{name}] 带时间区间同样不返回已清理的段"
+        );
     }
 }
 

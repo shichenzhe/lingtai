@@ -290,7 +290,8 @@ impl Default for WebhookCfg {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpCfg {
-    /// skills 供给开关：false 关闭 capabilities 广告（企业自审场景）。
+    /// skills 供给开关：false 关闭 capabilities 广告、四个供给方法答
+    /// method_not_found（企业自审场景）。
     pub skills_supply: bool,
 }
 
@@ -628,6 +629,11 @@ pub struct ServerCfg {
     /// false = 路由不挂载(404 形态,`[gen] l0=false` 先例)。计数采集
     /// 不受此键控制(进程内原子量,零写放大)。
     pub metrics_enabled: bool,
+    /// 受信代理网段（`[server] trusted_proxies`，CIDR 或单个地址）：非空
+    /// 时来自这些网段的连接按 `X-Forwarded-For` 取客户端地址（anon 限流
+    /// 键）。缺省空 = 不读转发头（直连形态）。经 TLS 反代部署时必配——
+    /// 否则全部客户端共用代理那一个限流窗。
+    pub trusted_proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -1089,6 +1095,8 @@ impl Default for ServerCfg {
             rate_limit_anon_per_min: 0,
             // /metrics 缺省开(M98;kill switch = metrics_enabled)
             metrics_enabled: true,
+            // 空集 = 不读转发头（直连形态，零漂移缺省）
+            trusted_proxies: Vec::new(),
         }
     }
 }

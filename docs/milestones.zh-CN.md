@@ -1,4 +1,4 @@
-# 里程碑索引（M1→M119 + DDD 重构批 0-16 + 截至 2026-12-12 的未编号批次）
+# 里程碑索引（M1→M119 + DDD 重构批 0-16 + 截至 2026-12-13 的未编号批次）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/archive/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
@@ -181,7 +181,7 @@
 重构全程行为零漂移（结构批 1-13）+ 受控收尾（批 14）；每批独立合并 main、全量门槛
 （test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿）。
 
-## 3. 未编号批次（2026-12-07 → 2026-12-12）
+## 3. 未编号批次（2026-12-07 → 2026-12-13）
 
 里程碑编号在 round6/7/8 内延续（见 §1）；下列批次在同一窗口落地，未占 M 编号。
 
@@ -211,6 +211,9 @@
 | fix-time-local | 工作台绝对时间按浏览器时区显示——服务端的 UTC 戳原先被十二个页面模块各自的 `fmtAt` 与 relAt 悬停标题截断后当作 UTC 墙钟显示（UTC+8 用户看到的时间慢 8 小时）；common.js 里一份共享 `fmtAt` 统一换算（无时区的戳按 UTC 读、纯日期值不动），全部消费方已迁移 | 682867c |
 | 速修第一批（fix-audit-batch1） | docs 审计后代码侧复核的第一批速修：`POST /api/capture` 请求体上限 2MB → 64 MiB（仅本路由——session-end hook 整文件上送，超 2MB 的会话原先恒 413、outbox 永久重放；上限按「整文件当单文档建索引」的实测内存放大定）；`[dream.decay_type_days.<type>]` 拒未知键；dream feedback pass 的事件改走门面、带 `run_id` 进 `/api/dream/runs`；`devlog-bootstrap.sh` 超时分支不再崩溃；session-start hook 取索引失败不留空标题 | d5021dd |
 | docs-sync-audit | 板块与代码同步审计——八对板块文档 + recipes + README / CLAUDE.md 约 330 处修订，三条被文档与注释写错的事实以实测纠正（PG advisory lock 按库隔离、无鉴权部署缺省自动审 min=0.5、经 test-all.sh 跑时容器未起是响亮红）；85 份已收口 spec 与 8 份实施 plan 归档到 `docs/archive/` 并写明生命周期；代码类改动只有注释 | d4d7ada |
+| 速修第二批（fix-audit-batch2） | docs 审计后代码侧复核的第二批速修，十三条：LDAP 与关闭鉴权同配改为启动报错（与 OAuth 同一规则）；限流启动日志如实反映实际挂载；`skills_supply = false` 撤下 skills / resources 四方法（此前只有 `skills/*` 被 rmcp 的 capability 门拦下）；别名拆链校验归属，答 404 而不是删掉别的 scope 的别名；个人导出 jsonl 补 `expires_at` / `trigger_at` / `fired_at`；导出页与文件头明示 transcript 部分不受 scope 过滤；档案清空两后端落 NULL 而不是 `""`；SQLite 事件 payload 解码失败与 PG 同口径上抛（脏行卡住哪些消费面已记档）；段索引 `-p` 守卫不再误伤 `my-plugin-w001` 这类普通会话；scope 含逗号拒收（存量行仍可改）；`config set auth_token` 回显脱敏；`engine.rs` 的阶段方法平移到 `engine/engine_stages.rs`；CLI help 与七处「advisory lock 实例级」注释按实测（按库隔离）更正 | 0d3f9942 |
+| 速修第三批（fix-audit-batch3） | docs 审计后代码侧复核的第三批速修 + 三条安全项复核：别名拆链改为带归属条件的单条 DELETE（去掉先解析再删的窗口）；webhook 轮次按订阅隔离（读事件失败的订阅不拖累同轮其它订阅）；`[server] trusted_proxies` 把门 `X-Forwarded-For`，反代后的匿名限流按真实客户端计（真 nginx + 客户端容器实测）；官方镜像补 `pg_dump` / `pg_restore`；段向量回填（`transcripts_without_vector`）与强制重嵌（`reembed_step`、`/api/admin/embed-backfill` 的 `force` / `cursor`、`lingtai embed --force`）；设置页换嵌入模型时提示重嵌；`lingtai-mcp` 的 `lib.rs` 拆分（skill 渲染与订阅循环迁出）；`subscriptions/listen` 读失败退避；登录表单拒跨站提交；OAuth refresh 轮换改取走即删、记录按哈希存储并兼容旧键；会话结束 hook 的根治设计稿（方案 C：hook 只登记、脱离的后台进程走适配器路径投递——行为门实验未跑） | 31790205 |
+| 速修第四批（fix-audit-batch4） | docs 孤儿清理补上索引联动：store 契约 `tombstone_transcript_sessions` 返回被标记的行 id，索引联动收进门面 `Lingtai::tombstone_transcript_sessions`（与保留期清理同形）；读侧对存量兜底——两后端 `transcript_knn` 跳过已清理的段、段检索通道丢弃已清理的行；此前已删文档的段继续占段检索名额，并以片段为空的命中返回 | 6b80c390 |
 
 ---
 

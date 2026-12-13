@@ -154,8 +154,9 @@ pub struct KnnFilter {
 }
 
 impl KnnFilter {
-    /// 检索缺省可见性（active|pending，type/scope 不过滤）——与
-    /// `MemFilter::default()` 的可见语义一致；直调 knn 的测试/工具路径用。
+    /// 检索缺省可见性（仅 active，type/scope 不过滤）——与
+    /// `MemFilter::default()` 的可见语义一致（pending 默认不可见）；直调
+    /// knn 的测试/工具路径用。
     pub fn visible() -> Self {
         Self {
             type_: None,

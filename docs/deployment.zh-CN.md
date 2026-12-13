@@ -30,7 +30,7 @@ install.sh 本地测试法：`python3 -m http.server` 起目录服务模拟 rele
 
 已知边界：musl 静态产物未做（后备路径）；Windows 兼容性靠 CI 冒烟兜底（SQLite 本地形态为支持面）；GitHub API 匿名限流影响 latest 解析时报错指路 `--version` 绕行；**首个 `v*` tag 尚未推送**（2026-12-12 核对：仓库无 Release），一键安装脚本当前无产物可下、`ghcr.io/shichenzhe/lingtai:<tag>` / `:latest` 在首个版本发布前拉不到——这段时间请从源码构建（`cargo build --release`，或按仓库根 `Dockerfile` `docker build`）。
 
-Docker / compose：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = `lingtai-pg17-all` 镜像（PostgreSQL 17 + pg_search + pgvector + Apache AGE 同库，与开发机测试容器、集群参考栈是同一个库；它是本地构建的镜像，`build/` 产物不入库——部署前先按 `environments/cluster/README.md` 的「前置 1」构建，或在已构建的机器上 `docker save` / `docker load` 搬运；数据卷挂 `/var/lib/postgresql/data`），图引擎缺省走关系 CTE，需要 AGE 时设 `[storage.postgres] graph_backend = "age"` 即可用库内自带的 AGE（或独立 Neo4j，见 §3.4）。把样例拉起共四步：(1) 两个镜像先备在本机——`db` 用 `docker compose -f environments/pg17-all/docker-compose.yml build` 构建；应用镜像在仓库根按 `lingtai` 服务引用的名字构建，`docker build -t ghcr.io/shichenzhe/lingtai:latest .`（该镜像尚未发布，见上文已知边界）；(2) 在 `deploy/compose/` 里 `cp .env.example .env` 并填 `LINGTAI_PG_PASSWORD`——必填，缺了 compose 拒绝启动；(3) 按仓库根 `config.server.example.toml` 写本目录 `config.toml`（已 git-ignore，只读挂载到 `/etc/lingtai/config.toml`），`[storage.postgres] dsn` 指向 `db` 服务——`postgres://lingtai:<密码>@db:5432/lingtai`；(4) `docker compose up -d`。随仓镜像的已知缺口：运行层没有 `pg_dump`，该 PG 形态下快照循环逐轮打 error（§4.1），直到镜像带上 PostgreSQL 客户端或 `PG_DUMP_BIN` 指到一份。样例原先用 ParadeDB 官方镜像：2026-12-10 用当日的 `latest`（PostgreSQL 19 + pg_search 0.28）实机拉起过整份样例，迁移、写入、置 active、BM25 检索全部通过；但 `latest` 是浮动 tag，PG 大版本随上游换代、数据目录位置也跟着变，故 2026-12-11 起换成本仓自己钉版本的 `lingtai-pg17-all`（换镜像后的首启冒烟见 §7.1）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
+Docker / compose：仓库根 `Dockerfile` 构建单二进制镜像（多阶段；debian-slim 运行时含 CA 证书与自带的 PG17 `pg_dump`、非 root uid 1000——单二进制哲学保留，docker 是补充交付物）；团队 PostgreSQL 一键样例在 [deploy/compose/](../deploy/compose/)——`db` 服务 = `lingtai-pg17-all` 镜像（PostgreSQL 17 + pg_search + pgvector + Apache AGE 同库，与开发机测试容器、集群参考栈是同一个库；它是本地构建的镜像，`build/` 产物不入库——部署前先按 `environments/cluster/README.md` 的「前置 1」构建，或在已构建的机器上 `docker save` / `docker load` 搬运；数据卷挂 `/var/lib/postgresql/data`），图引擎缺省走关系 CTE，需要 AGE 时设 `[storage.postgres] graph_backend = "age"` 即可用库内自带的 AGE（或独立 Neo4j，见 §3.4）。把样例拉起共四步：(1) 两个镜像先备在本机——`db` 用 `docker compose -f environments/pg17-all/docker-compose.yml build` 构建；应用镜像在仓库根按 `lingtai` 服务引用的名字构建，`docker build -t ghcr.io/shichenzhe/lingtai:latest .`（该镜像尚未发布，见上文已知边界）；(2) 在 `deploy/compose/` 里 `cp .env.example .env` 并填 `LINGTAI_PG_PASSWORD`——必填，缺了 compose 拒绝启动；(3) 按仓库根 `config.server.example.toml` 写本目录 `config.toml`（已 git-ignore，只读挂载到 `/etc/lingtai/config.toml`），`[storage.postgres] dsn` 指向 `db` 服务——`postgres://lingtai:<密码>@db:5432/lingtai`；(4) `docker compose up -d`。随仓镜像自带 `pg_dump` / `pg_restore` 17（构建时从官方 `postgres:17-bookworm` 镜像拷入——运行层只多几 MB，arm64 实测 7 MB），PG 形态开箱即有快照；pg_dump 拒转储比它新的服务端，服务端高于 17 时把 `PG_DUMP_BIN` 指到不低于服务端大版本的二进制。样例原先用 ParadeDB 官方镜像：2026-12-10 用当日的 `latest`（PostgreSQL 19 + pg_search 0.28）实机拉起过整份样例，迁移、写入、置 active、BM25 检索全部通过；但 `latest` 是浮动 tag，PG 大版本随上游换代、数据目录位置也跟着变，故 2026-12-11 起换成本仓自己钉版本的 `lingtai-pg17-all`（换镜像后的首启冒烟见 §7.1）。本地验证：`docker build -t lingtai . && docker run --rm lingtai --version`。
 
 ## 1. 形态速览
 
@@ -113,7 +113,7 @@ max_pool = 8                   # bm25_backend 缺省 pg_search；"tantivy" = 显
 ### 3.6 鉴权——token 账号，或 LDAP 自助
 
 - **token 账号**（bootstrap 形态）：管理员建号发 token。token 多枚并存——一机一枚，`/app/users` 页可单枚吊销。login 可选 TTL——REST body 键 `expires_in_secs` / CLI `lingtai login --ttl-secs`——签短寿命 token（服务端钳 60 秒..365 天；缺省 = 永久，零漂移）。见 [configuration.md](configuration.zh-CN.md) §2.1。
-- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §2.1；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员；须同时配 `[server] auth_token`——LDAP 段只在它之上生效，单独配置时启动校验照过、但鉴权仍是关闭态且不打任何日志，§5.2 的警告照警）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。仓内 `environments/ldap/`（osixia/openldap，127.0.0.1:1389 明文，不常驻）是测试夹具，不是生产参考——矩阵见 [testing.md](testing.zh-CN.md) §5。
+- **企业 LDAP/AD**：服务端配置加 `[auth.ldap]` 段（键表与启动校验六条见 [configuration.md](configuration.zh-CN.md) §2.1；直绑 `dn_template` 或服务账号搜索——目录允许哪种形态问目录管理员；须同时配 `[server] auth_token`——LDAP 登录以登录态为前提，鉴权关闭 + 本段在场**启动报错**并在报错里给指引，与 `[auth.oauth]` 同一条规则）。配置后账号流倒转，成员**自助接入**：每台机器运行 `lingtai login`（用户名+密码 → JIT 建号，恒非超管，token 落本机 `[client] auth_token`），替代管理员「建号 → 发 token」的逐人循环。超管只能由既有超管在 `/app/users` 页授予（PATCH is_admin）——LDAP 登录路径本身不提供任何提权。禁用账号（登录 403）与吊销即时生效。仓内 `environments/ldap/`（osixia/openldap，127.0.0.1:1389 明文，不常驻）是测试夹具，不是生产参考——矩阵见 [testing.md](testing.zh-CN.md) §5。
 
 ### 3.7 多团队 runbook（按序）
 
@@ -130,7 +130,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 `[backup] strategy="snapshot" interval_secs=300 keep=24`：
 
 - **SQLite**：文件快照滚动保留。
-- **PG**：`pg_dump -Fc`——密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 `PG_DUMP_BIN` 覆盖；缺失时启动 warn，此后备份循环逐轮打 error、始终产不出快照。官方 Docker 镜像内没有 `pg_dump`（运行层只有 debian-slim + CA 证书），该镜像的 PG 形态在补上 PostgreSQL 客户端或 `PG_DUMP_BIN` 指路之前拿不到任何快照。
+- **PG**：`pg_dump -Fc`——密码经 **PGPASSWORD env** 不进 argv；pg_dump 路径可经 `PG_DUMP_BIN` 覆盖；缺失时启动 warn，此后备份循环逐轮打 error、始终产不出快照。随仓两个镜像（仓库根 `Dockerfile` 与 `environments/cluster/Dockerfile`）都在二进制旁自带 `pg_dump` / `pg_restore` 17，PG 形态开箱即有快照。pg_dump 拒转储比它新的服务端：服务端高于 17 时把 `PG_DUMP_BIN` 指到不低于服务端大版本的二进制。
 - 快照两后端同走**临时名 + rename 原子写**——强退/断电至多留 `.tmp` 残留（下次启动清扫）；正式名要么完整要么不在。
 - **快照集**：文件落为 `<data_dir>/backups/lingtai-<yyyyMMddTHHmmss><.db|.dump>`（UTC 时间戳；两后端同一命名空间），启动即写第一份，`keep` 钳 ≥1（0 会把最新恢复点也轮转掉）。
 - **异地推送**有现成配方、零 lingtai 代码：用 rclone 把快照目录同步到 S3 / MinIO / R2 / OSS——见 [recipes/s3-offsite-backup.md](recipes/s3-offsite-backup.md)。
@@ -163,7 +163,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 ### 5.2 无鉴权启动警告
 
-未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时启动打一行 warn 指路 `[server] auth_token`——无鉴权亮全网卡就该有提示。配 `[server] auth_token` 或改回环监听即静默——判定只看这一个键与 bind 地址，单配 `[auth.ldap]` 块不算（§3.6）；已鉴权形态恒不警。
+未配置 `auth_token` **且** bind 非回环（缺省 `0.0.0.0:8420` 即命中）时启动打一行 warn 指路 `[server] auth_token`——无鉴权亮全网卡就该有提示。配 `[server] auth_token` 或改回环监听即静默——判定只看这一个键与 bind 地址（单配 `[auth.ldap]` 块走不到这里——启动已先行报错，§3.6）；已鉴权形态恒不警。
 
 ### 5.3 cookie Secure 标记
 
@@ -243,6 +243,7 @@ db（lingtai-pg17-all——与测试矩阵同镜像：PG17 + pg_search + AGE + v
 - **PG 连接预算**：N × api `max_pool` + worker `max_pool` ≤ PG `max_connections`——守卫连接是 worker `max_pool` 里的一条，不额外占；`graph_backend = "age"` 时每进程另加至多 2 条 AGE 专用连接（§3.4）；按副本数在 server.toml 调整。
 - **滚动升级顺序**：先 api 逐个，worker 最后（dream 轮中断可接受——水位键下次续跑）。
 - **限流按进程计**：`rate_limit_per_min` / `rate_limit_anon_per_min`（§7.2）背后的固定窗计数是进程内状态——每个 api 副本各计各的窗，有效配额约为配置值的 N 倍；分布式限流为递延项（全局上限交给反向代理）。
+- **匿名限流在反代之后**：per-IP 窗的键取连接到达的地址——经 nginx 时所有客户端看到的都是 nginx 容器那一个地址。随栈的 `environments/cluster/nginx.conf` 追加 `X-Forwarded-For`；把 nginx 连到 api 副本的那个网段写进 `[server] trusted_proxies`，各客户端才有各自的窗（`docker network inspect <project>_default -f '{{(index .IPAM.Config 0).Subnet}}'`；compose 项目名缺省取目录名 `cluster`）。只写这一个网段——放宽成全部内网段时，内网客户端会落进受信集合，它自填的转发条目就会被采信。nginx 前面还有别的代理层时，每层的地址也要列入：漏列的那一层会成为键，经它来的客户端共用一个窗。键参考见 [configuration.md](configuration.zh-CN.md) §1。
 - **webhook 投递只在 worker 上跑**：订阅（`POST /api/webhooks`，超管）存在数据库里，但投递循环是后台调度器——接收端须对 worker 可达，而不是对 api 副本可达。配方：[recipes/handoff-im-webhook.md](recipes/handoff-im-webhook.md)（webhook 事件 → 飞书/Slack IM 卡片转发）。
 - **成员接入零变化**：`server_url` 指 nginx 地址，`lingtai local` 网关照旧（见 [integrations.md](integrations.zh-CN.md)）。
 - nginx 加固注记：MCP streamable-http 长连接（SSE）如遇 60s 空闲断（nginx 缺省 `proxy_read_timeout` 60s），按需设 `proxy_read_timeout`；随仓 `environments/cluster/nginx.conf` 另带 access log 配方（query string 不落日志——见 §5.1）。
@@ -262,7 +263,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 
 **超管授权 = 超管权限 client**（同意页对管理员身份带警示横幅）——最小权限实践：为 MCP 用途建专用普通账号则 client 权限受限，且其 /mcp 直连在工具层身份钳制下可用（scope 锁 `personal:<账号>`、capture owner 强制、行级门；[architecture.md](architecture.zh-CN.md) §4.4）——team/project 共享库作业仍走 local 网关 / REST（JWT 过 REST 完整 ACL 不受影响）。
 
-**refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）。授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL）；刷新 rotate-on-use——旧删新发，防重放——并做 client 绑定校验。60 分钟 access token 到期后，MCP client 可用 refresh token 续期，不必重走浏览器授权流。账号撤销也在刷新处落到 OAuth 客户端：账号被禁用或删除后刷新被拒（400 `invalid_grant`，token 焚毁），续签 token 的 `super` 跟随账号当前角色；已签发的 access token 到自身过期为止仍有效，`reset-token` 不触碰 OAuth refresh 记录（要切断客户端请禁用账号）。
+**refresh token**：token 端点第二 grant 分支 `refresh_token`（RFC 6749 §6；AS 元数据 `grant_types` 同时宣告 `authorization_code` 与 `refresh_token`）。授权码响应附带 `refresh_token`（服务端持久化，固定 30 天 TTL）；刷新 rotate-on-use——发新时原子取走旧记录，防重放，同一枚 refresh 被并发使用时恰有一个成功；记录以 token 的 SHA-256 为键，库转储里没有可用凭证。改键之前签发的记录照常可用：首次刷新时按旧版明文键找到并取走，新记录落在哈希键下，不需要重新授权——并做 client 绑定校验。60 分钟 access token 到期后，MCP client 可用 refresh token 续期，不必重走浏览器授权流。账号撤销也在刷新处落到 OAuth 客户端：账号被禁用或删除后刷新被拒（400 `invalid_grant`，token 焚毁），续签 token 的 `super` 跟随账号当前角色；已签发的 access token 到自身过期为止仍有效，`reset-token` 不触碰 OAuth refresh 记录（要切断客户端请禁用账号）。
 
 反代注意：`issuer` 从请求 **Host** 头推导——反代须透传 Host（不支持 `X-Forwarded-Host`，现行版本按真实 Host 配置反代）。scheme 是固定的 `http` 字面量：`issuer` 与元数据里宣告的各端点 URL 都是 `http://<Host>`，不读 `X-Forwarded-Proto`，也没有配置键可覆盖（`[auth.oauth]` 只有 `signing_key` / `token_ttl_secs`）——TLS 在反代终结的部署，AS 元数据里拿到的仍是 `http://` URL。**匿名注册限流边界**：`POST /oauth/register` 开放无认证（RFC 7591）。匿名限流已有但缺省关闭、且仅在鉴权开启时挂载：设 `[server] rate_limit_anon_per_min > 0` 后按 peer IP 对程序化前缀 `/api` / `/mcp` / `/oauth` / `/.well-known` 上的无凭据请求计数（机制见 [configuration.md](configuration.zh-CN.md) §1.2）；缺省 `0` 时无凭据请求完全不计数，per-token 限流 `rate_limit_per_min` 也看不到它们。peer IP 取的是 TCP 对端地址——不读 `X-Forwarded-For` / `X-Real-IP`——反代之后全部匿名客户端共用代理那一个窗。公网暴露形态仍应在反代配 `limit_req` 限制注册面（灵台定位内网信任期）。
 

@@ -429,10 +429,13 @@ pub(crate) async fn entity_alias_add(
         .into_response()
 }
 
-/// `DELETE /api/entities/{id}/aliases/{alias}?scope=`：拆链
-///（Admin 门——拆误合并是破坏性纠错）。别名不存在 → 404（DAO bool
-/// false）；拆链只动旁表行，entities 本体与 relations 不动；事件
-/// `entities.alias_unlinked`。响应 204（users DELETE 同款先例）。
+/// `DELETE /api/entities/{id}/aliases/{alias}?scope=`：拆链（Admin
+/// 门——拆误合并是破坏性纠错）。带归属条件的单条 DELETE：别名须在
+/// scope 内链到路径 `{id}`——实体不在 scope / 别名不在 scope / 别名归属
+/// 别的实体三种情形同答 404，零删除零事件（归属校验与删除是同一条
+/// 语句，两步之间没有并发窗口）。拆链只动旁表行，entities 本体与
+/// relations 不动；事件 `entities.alias_unlinked`。响应 204（users
+/// DELETE 同款先例）。
 pub(crate) async fn entity_alias_delete(
     State(st): State<Arc<AppState>>,
     auth: Option<Extension<AuthContext>>,
@@ -463,14 +466,21 @@ pub(crate) async fn entity_alias_delete(
         )
             .into_response();
     }
-    let removed = match st.lt.store.unlink_entity_alias(&alias, &scope).await {
+    // 归属校验与删除是同一条带条件的 DELETE：别名不在场、链到别的
+    // canonical id、或在校验与删除之间被并发改挂，一律零删除 → 404
+    //——同 scope 内挂在别的实体上的别名不得被顺手拆掉
+    let removed = match st.lt.store.unlink_entity_alias(&alias, &scope, &id).await {
         Ok(v) => v,
         Err(e) => return error_response(e),
     };
     if !removed {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("alias {alias:?} not found in scope {scope}") })),
+            Json(serde_json::json!({
+                "error": format!(
+                    "alias {alias:?} not linked to entity {id:?} in scope {scope}"
+                )
+            })),
         )
             .into_response();
     }

@@ -83,6 +83,58 @@ impl PgStore {
             .collect()
     }
 
+    /// 记忆 id 的游标枚举（强制重嵌的扫描入口）：`after_id` 之后按 id
+    /// 升序至多 `limit` 条；`None` 从头。
+    pub(crate) async fn memory_ids_after(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT id FROM memories
+             WHERE ($1::text IS NULL OR id > $1)
+             ORDER BY id ASC LIMIT $2",
+        )
+        .bind(after_id.map(str::to_string))
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("memory ids after cursor")?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).context("decode id"))
+            .collect()
+    }
+
+    /// 无向量行的会话段完整行（段向量回填的扫描入口）：只取可入索引的
+    /// 活行——不可信段、PDF 分块键段（守卫与 `transcript_bm25_native`
+    /// 同一正则）、墓碑段不在结果里。
+    pub(crate) async fn transcripts_without_vector(
+        &self,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<TranscriptRecord>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.machine, t.project, t.session_id, t.agent, t.content, t.at, t.owner, \
+             t.purged_at, t.untrusted
+             FROM transcripts t
+             LEFT JOIN transcript_vectors tv ON tv.transcript_id = t.id
+             WHERE ($1::text IS NULL OR t.id > $1)
+               AND tv.transcript_id IS NULL
+               AND NOT t.untrusted
+               AND t.purged_at IS NULL
+               AND t.session_id !~ '-p[0-9]{3}(-|$)'
+             ORDER BY t.id ASC LIMIT $2",
+        )
+        .bind(after_id)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .context("transcripts without vector")?;
+        rows.iter()
+            .map(super::transcripts::row_to_transcript)
+            .collect()
+    }
+
     /// KNN 余弦近邻（扩 filter）：`ORDER BY embedding <=> $1
     /// LIMIT k` 下推（HNSW 索引吃序；`<=>` = 余弦距离，score =
     /// 1 - distance）。零向量距离为 NaN（pgvector 口径）→ score 记 0.0
@@ -327,6 +379,38 @@ impl PgStore {
         Ok(())
     }
 
+    /// 段向量写入的生产形态（[`PgStore::transcript_upsert_vec`] 的活行
+    /// 条件版）：单语句「段行在场且未清理才写」，不落占位行；不满足时
+    /// 零行受影响 → `false`。
+    pub(crate) async fn transcript_upsert_vec_live(
+        &self,
+        transcript_id: &str,
+        embedding: &[f32],
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            embedding.len() == self.dims,
+            "embedding dim {} != configured dims {} (dims fixed at connect) \
+             for transcript {transcript_id}",
+            embedding.len(),
+            self.dims
+        );
+        let n = sqlx::query(
+            "INSERT INTO transcript_vectors (transcript_id, embedding)
+             SELECT $1, $2::text::vector
+             WHERE EXISTS (
+                 SELECT 1 FROM transcripts t WHERE t.id = $1 AND t.purged_at IS NULL
+             )
+             ON CONFLICT (transcript_id) DO UPDATE
+             SET embedding = excluded.embedding",
+        )
+        .bind(transcript_id)
+        .bind(vec_to_pg_text(embedding))
+        .execute(&self.pool)
+        .await
+        .context("upsert transcript vector (live rows only)")?;
+        Ok(n.rows_affected() > 0)
+    }
+
     /// 批量删段向量行（`ids` 空集不触库，`= ANY($1)` 文本数组）；顺带
     /// 清理仍为占位形态的段行（machine/session_id NULL——真实段行不动，
     /// 占位行的生命周期封闭在 upsert/delete 对内；FK CASCADE 只在段行
@@ -385,7 +469,7 @@ impl PgStore {
              FROM transcript_vectors v
              JOIN transcripts t ON t.id = v.transcript_id
              WHERE (t.machine IS NULL AND t.session_id IS NULL)
-                OR (t.owner = $2",
+                OR (t.owner = $2 AND t.purged_at IS NULL",
         );
         let (since_v, until_v) = match range {
             Some(r) => (r.since_dt(), r.until_dt()),
@@ -457,7 +541,8 @@ impl PgStore {
     ///
     /// **守卫**（与 [`crate::index::TranscriptIndexer::indexable`]
     /// 同一语义的 SQL 形态）：`untrusted = FALSE`（不可信段不进召回）+
-    /// `session_id NOT LIKE '%-p%'`（docs 键域排除；占位段行 session_id
+    /// `session_id !~ '-p[0-9]{3}(-|$)'`（docs 键域排除——PDF 分块键
+    /// `-p` + 恰三位数字，与 Rust 侧同义；占位段行 session_id
     /// NULL → 谓词 NULL 即排除，且 content 为空本就无命中；tombstone 行
     /// content 已置空同构不命中）。空 token / 零窗 → `Some(空)`（0 命中
     /// 短路，与 memories 通道同口径）。写路径零改动（v24 索引随
@@ -480,7 +565,7 @@ impl PgStore {
              WHERE content ||| $1::text[]
                AND owner = $2
                AND untrusted = FALSE
-               AND session_id NOT LIKE '%-p%'
+               AND session_id !~ '-p[0-9]{3}(-|$)'
              ORDER BY pdb.score(id) DESC
              LIMIT $3",
         )

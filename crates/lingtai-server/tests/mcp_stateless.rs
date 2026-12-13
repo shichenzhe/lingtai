@@ -1134,6 +1134,119 @@ async fn skills_supply_false_hides_capabilities() {
     );
 }
 
+/// skills_supply=false：供给面四方法一律不回答。capability 已不广告，
+/// 直接请求也答 method_not_found（-32601；2026-07-28 代际映射 HTTP
+/// 404）——rmcp 的 capability 门只拦 skills/*，resources/* 须由
+/// handler 自读开关。老代际会话路径同口径（带内 error）。
+#[tokio::test]
+async fn skills_supply_false_answers_method_not_found_on_all_four_methods() {
+    let fx = authed_fixture_supply("default", false);
+    let id = seed_row(
+        &fx.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "供给开关关闭臂样本：直接请求也不得回答（m95offkw）",
+        None,
+    )
+    .await;
+    let uri = format!("skill://lingtai-{id}/SKILL.md");
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let calls = [
+        ("skills/list", serde_json::json!({})),
+        ("skills/get", serde_json::json!({ "uri": uri.clone() })),
+        ("resources/list", serde_json::json!({})),
+        ("resources/read", serde_json::json!({ "uri": uri })),
+    ];
+    // 无状态路径（2026-07-28 代际）
+    for (method, params) in &calls {
+        let resp = stateless_rpc(&fx.app, Some(&auth), method, params.clone()).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{method}：method_not_found 映射 404"
+        );
+        let msg = rpc_message(resp).await;
+        assert_eq!(
+            msg["error"]["code"],
+            serde_json::json!(-32601),
+            "{method} 应答 method_not_found：{msg}"
+        );
+        assert_eq!(msg["error"]["message"], *method, "error 须指名方法：{msg}");
+        assert!(msg.get("result").is_none(), "{method} 不得带 result：{msg}");
+    }
+    // 老代际会话路径：initialize → initialized → 逐方法
+    let init = mcp_initialize(&fx.app, Some(&auth)).await;
+    let sid = init
+        .headers()
+        .get("mcp-session-id")
+        .expect("initialize 应下发会话 id")
+        .to_str()
+        .expect("会话 id 应为 ASCII")
+        .to_string();
+    let _ = text_body(init).await;
+    let headers: Vec<(String, String)> = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        (
+            "accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+        ("mcp-session-id".to_string(), sid),
+        ("authorization".to_string(), auth.clone()),
+    ];
+    let resp = req(
+        &fx.app,
+        "POST",
+        "/mcp",
+        &headers,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    let _ = text_body(resp).await;
+    for (method, params) in &calls {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": method, "params": params
+        })
+        .to_string();
+        let resp = req(&fx.app, "POST", "/mcp", &headers, &body).await;
+        let msg = rpc_message(resp).await;
+        assert_eq!(
+            msg["error"]["code"],
+            serde_json::json!(-32601),
+            "会话路径 {method} 应答 method_not_found：{msg}"
+        );
+        assert!(
+            msg.get("result").is_none(),
+            "会话路径 {method} 不得带 result：{msg}"
+        );
+    }
+    // 对照：开关打开时 resources/read 正常供给——拦截来自开关而非夹具
+    let fx_on = authed_fixture_supply("default", true);
+    let id_on = seed_row(
+        &fx_on.lt,
+        MemoryType::Procedural,
+        "personal:default",
+        "供给开关打开对照样本（m95onkw）",
+        None,
+    )
+    .await;
+    let resp = stateless_rpc(
+        &fx_on.app,
+        Some(&auth),
+        "resources/read",
+        serde_json::json!({ "uri": format!("skill://lingtai-{id_on}/SKILL.md") }),
+    )
+    .await;
+    let msg = rpc_message(resp).await;
+    assert!(
+        msg.get("error").is_none(),
+        "对照臂 resources/read 应成功：{msg}"
+    );
+    assert_eq!(
+        msg["result"]["contents"][0]["uri"],
+        format!("skill://lingtai-{id_on}/SKILL.md")
+    );
+}
+
 // ---- 6. 终审必带两臂（R-M94-final）：wire 闸负路径 / stateless 超管直通 ----
 
 /// 终审必带（R-M94-final）：wire 闸负路径——缺 SEP-2243 `Mcp-Method` 头的
@@ -1745,4 +1858,170 @@ async fn listen_supplies_visible_events_only() {
         notified.contains("notifications/resources/list_changed"),
         "bob 订阅流应收到本人库行（personal:bob）的 list_changed"
     );
+}
+
+// ---- 订阅轮询的读失败退避（游标读 / 供给面读两臂）----
+
+/// 失败臂读数窗口：退避跳落在订阅后第 1/3/7 秒，下一跳第 15 秒在窗外
+/// （不退避则每秒一跳，约 11 次）。
+const BACKOFF_FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(11);
+/// 恢复臂读数窗口：读恢复后最迟第 4 秒跳一次，此后每秒一跳（约 8 次）。
+const BACKOFF_RECOVER_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// 任意 backend 的装配（退避臂用 [`lingtai_mcp::RestBackend`] 指向
+/// wiremock——上游读失败唯一可控的注入口；身份面与 [`build_app`] 同源，
+/// 差异只有 oauth 缺席——超管静态 token 足以过 /mcp 鉴权）。
+fn build_app_on(lt: &Arc<Lingtai>, backend: Arc<dyn MemoryBackend>) -> axum::Router {
+    let ids = AuthIdentities::db_backed(Some(ADMIN_TOKEN.into()), Arc::clone(lt)).with_ldap_login();
+    let state = AppState {
+        system_config: Default::default(),
+        lt: Arc::clone(lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:default".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    build_router_with_identities(state, Some(ids))
+}
+
+/// 指向 wiremock 上游的 REST backend（请求限时——上游若不应答，用例在
+/// 时限内失败而不是挂死）。
+fn rest_backend_on(upstream: &wiremock::MockServer) -> Arc<dyn MemoryBackend> {
+    Arc::new(lingtai_mcp::RestBackend {
+        base: reqwest::Url::parse(&upstream.uri()).expect("wiremock 地址应为合法 URL"),
+        auth_token: None,
+        timeout: Some(std::time::Duration::from_secs(5)),
+    })
+}
+
+/// 建立订阅并读到 ack，返回可续读的 body——流长开即 listen 循环存活。
+async fn listen_until_ack(app: &axum::Router) -> Body {
+    let resp = stateless_rpc(
+        app,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        "subscriptions/listen",
+        serde_json::json!({ "notifications": { "resourcesListChanged": true } }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (body, acc) = read_body_for(
+        resp.into_body(),
+        |s| s.contains("notifications/subscriptions/acknowledged"),
+        ACK_WAIT,
+    )
+    .await;
+    assert!(
+        acc.contains("notifications/subscriptions/acknowledged"),
+        "SSE 体应含 ack 通知：{acc}"
+    );
+    body
+}
+
+/// wiremock 上游收到的某路径请求数。
+async fn upstream_hits(upstream: &wiremock::MockServer, path: &str) -> usize {
+    upstream
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == path)
+        .count()
+}
+
+/// 游标读（`GET /api/events`）持续失败时的轮询退避：间隔逐跳翻倍而不是
+/// 每秒重试，上游恢复后回到每秒一跳。锁的是读数——失败窗口内的请求
+/// 次数有上界、恢复窗口内有下界。
+#[tokio::test]
+async fn subscription_poll_backs_off_while_event_reads_fail() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, ResponseTemplate};
+
+    let upstream = wiremock::MockServer::start().await;
+    Mock::given(path("/api/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&upstream)
+        .await;
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let app = build_app_on(&lt, rest_backend_on(&upstream));
+    let body = listen_until_ack(&app).await;
+
+    let before = upstream_hits(&upstream, "/api/events").await;
+    let (body, _) = read_body_for(body, |_| false, BACKOFF_FAIL_WINDOW).await;
+    let failing = upstream_hits(&upstream, "/api/events").await - before;
+    assert!(
+        failing <= 5,
+        "游标读持续失败应退避：{:?} 内只应读 4 次左右（第 1/3/7 秒各一跳），实读 {failing} 次",
+        BACKOFF_FAIL_WINDOW
+    );
+
+    // 上游恢复 → 间隔归位：最迟第 4 秒跳一次，此后每秒一跳
+    upstream.reset().await;
+    Mock::given(path("/api/events"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "events": [], "next": null })),
+        )
+        .mount(&upstream)
+        .await;
+    let (body, _) = read_body_for(body, |_| false, BACKOFF_RECOVER_WINDOW).await;
+    let recovered = upstream_hits(&upstream, "/api/events").await;
+    assert!(
+        recovered >= 4,
+        "读恢复后应回到每秒一跳：{:?} 内应读 7 次左右，实读 {recovered} 次",
+        BACKOFF_RECOVER_WINDOW
+    );
+    drop(body);
+}
+
+/// 供给面读（`GET /api/memories`）持续失败时的轮询退避：事件里带
+/// supply-relevant 记忆 id 的每一跳都会去读供给面，读失败同样逐跳翻倍。
+#[tokio::test]
+async fn subscription_poll_backs_off_while_supply_reads_fail() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, ResponseTemplate};
+
+    let upstream = wiremock::MockServer::start().await;
+    // 事件面恒答一条 memories.approved（payload 形状对齐 core 落库的
+    // {memory_id, pipeline, reason}）→ 每跳都去读供给面
+    Mock::given(path("/api/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [{
+                "id": "01kqzzzzzzzzzzzzzzzzzzzzzz0",
+                "kind": lingtai_memory::events::EVENT_MEMORIES_APPROVED,
+                "actor": "dream",
+                "payload": { "memory_id": "01kqzzzzzzzzzzzzzzzzzzzzzz1" },
+                "at": "2026-12-12T00:00:00.000000000Z",
+            }],
+            "next": "01kqzzzzzzzzzzzzzzzzzzzzzz0",
+        })))
+        .mount(&upstream)
+        .await;
+    Mock::given(path("/api/memories"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&upstream)
+        .await;
+    let dir = DataDir::new();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let app = build_app_on(&lt, rest_backend_on(&upstream));
+    let body = listen_until_ack(&app).await;
+
+    let before = upstream_hits(&upstream, "/api/memories").await;
+    let (body, _) = read_body_for(body, |_| false, BACKOFF_FAIL_WINDOW).await;
+    let failing = upstream_hits(&upstream, "/api/memories").await - before;
+    assert!(
+        failing <= 4,
+        "供给面读持续失败应退避：{:?} 内只应读 3 次（第 1/3/7 秒各一跳），实读 {failing} 次",
+        BACKOFF_FAIL_WINDOW
+    );
+    drop(body);
 }

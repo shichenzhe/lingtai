@@ -1065,6 +1065,54 @@ async fn entity_aliases_link_resolve_list_equivalent_across_backends() {
     }
 }
 
+/// 拆链带归属条件（并发窗口收口）：`canonical_id` 与别名现挂的实体
+/// 不符 → false 且别名行原样保留——「解析归属」与「删除」之间被并发
+/// 改挂时，不得把别的实体的别名拆掉；归属相符才删。
+#[tokio::test]
+async fn entity_alias_unlink_requires_matching_canonical() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let alpha = b
+            .upsert_entity("Alpha", "personal:hjx", None)
+            .await
+            .unwrap();
+        let beta = b.upsert_entity("Beta", "personal:hjx", None).await.unwrap();
+        b.link_entity_alias(&beta, "shared", "personal:hjx", "dream.entity")
+            .await
+            .unwrap();
+
+        // 归属不符（别名挂在 Beta 上，却按 Alpha 的 id 来拆）→ false，行不动
+        assert!(
+            !b.unlink_entity_alias("shared", "personal:hjx", &alpha)
+                .await
+                .unwrap(),
+            "[{name}] 归属不符 false"
+        );
+        assert_eq!(
+            b.resolve_entity_alias("shared", "personal:hjx")
+                .await
+                .unwrap(),
+            Some(beta.clone()),
+            "[{name}] 别名行原样保留"
+        );
+
+        // 归属相符 → true + 失效
+        assert!(
+            b.unlink_entity_alias("shared", "personal:hjx", &beta)
+                .await
+                .unwrap(),
+            "[{name}] 归属相符 true"
+        );
+        assert_eq!(
+            b.resolve_entity_alias("shared", "personal:hjx")
+                .await
+                .unwrap(),
+            None,
+            "[{name}] 拆后不可解析"
+        );
+    }
+}
+
 /// ⑤ 别名拆链（M100 人工纠错面）双后端等价：命中 true / 重复删
 /// false（幂等）/ resolve 失效 / list 少一行 / link-unlink-link 往返
 ///（拆出可重链——误合并纠错闭环）/ 他 scope 别名不可删（本 scope 行
@@ -1084,7 +1132,7 @@ async fn entity_alias_unlink_equivalent_across_backends() {
 
         // 命中：true + resolve 失效 + list 少一行
         assert!(
-            b.unlink_entity_alias("Postgres", "personal:hjx")
+            b.unlink_entity_alias("Postgres", "personal:hjx", &pg)
                 .await
                 .unwrap(),
             "[{name}] 命中拆链 true（大小写入参归一）"
@@ -1106,13 +1154,15 @@ async fn entity_alias_unlink_equivalent_across_backends() {
 
         // 重复删 / 未存在删 → false（幂等无错误）
         assert!(
-            !b.unlink_entity_alias("postgres", "personal:hjx")
+            !b.unlink_entity_alias("postgres", "personal:hjx", &pg)
                 .await
                 .unwrap(),
             "[{name}] 重复拆链 false"
         );
         assert!(
-            !b.unlink_entity_alias("nope", "personal:hjx").await.unwrap(),
+            !b.unlink_entity_alias("nope", "personal:hjx", &pg)
+                .await
+                .unwrap(),
             "[{name}] 未存在别名 false"
         );
 
@@ -1121,7 +1171,9 @@ async fn entity_alias_unlink_equivalent_across_backends() {
             .await
             .unwrap();
         assert!(
-            !b.unlink_entity_alias("pg-alias", "team:eng").await.unwrap(),
+            !b.unlink_entity_alias("pg-alias", "team:eng", &pg)
+                .await
+                .unwrap(),
             "[{name}] 他 scope 不可删"
         );
         assert_eq!(
@@ -1135,7 +1187,7 @@ async fn entity_alias_unlink_equivalent_across_backends() {
         // link-unlink-link 往返（拆出可重链——误合并纠错闭环；
         // source 换人工标记不影响解析）
         assert!(
-            b.unlink_entity_alias("pg-alias", "personal:hjx")
+            b.unlink_entity_alias("pg-alias", "personal:hjx", &pg)
                 .await
                 .unwrap()
         );
@@ -1185,14 +1237,14 @@ async fn entity_alias_unlink_equivalent_across_backends() {
 
         // 空白入参 Invalid
         let err = b
-            .unlink_entity_alias("  ", "personal:hjx")
+            .unlink_entity_alias("  ", "personal:hjx", &pg)
             .await
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("alias"),
             "[{name}] 空 alias 拒绝：{err:#}"
         );
-        let err = b.unlink_entity_alias("x", "  ").await.unwrap_err();
+        let err = b.unlink_entity_alias("x", "  ", &pg).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("scope"),
             "[{name}] 空 scope 拒绝：{err:#}"

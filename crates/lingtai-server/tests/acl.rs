@@ -240,6 +240,35 @@ async fn rest_acl_crud_super_and_rejects_non_super() {
 
 /// 兼容态两型：单 token 模式（default 恒超管）可管 ACL；无鉴权模式
 /// （信任态，与既有端点同口径开放）可管 ACL。
+/// ACL scope 含逗号 → 400 且不落行：`scope=` 过滤按逗号切分，带逗号的
+/// scope 永远命中不了——写入面拒收，与记忆写入的 scope 校验同一条规则。
+#[tokio::test]
+async fn rest_acl_put_rejects_scope_with_comma() {
+    let dir = DataDir::new();
+    let (app, _tok_alice, tok_root) = multi_app(dir.path()).await;
+    // 路径里 %2C = 逗号（%3A = 冒号）
+    let resp = req(
+        &app,
+        "PUT",
+        "/api/acl/team%3Aa%2Cb",
+        &root_with_json_ct(&tok_root),
+        r#"{"user":"alice","role":"reader"}"#,
+    )
+    .await;
+    let status = resp.status();
+    let body = body_string(resp).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "带逗号的 scope 应 400：{body}"
+    );
+    assert!(body.contains("逗号"), "400 体应说明原因：{body}");
+    let resp = req(&app, "GET", "/api/acl", &root_headers(&tok_root), "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(!body.contains("a,b"), "被拒的行不得落库：{body}");
+}
+
 #[tokio::test]
 async fn rest_acl_open_for_single_token_and_no_auth_modes() {
     // 单 token（M8 快捷方式 → 超管 default）
@@ -433,12 +462,14 @@ async fn rest_project_team_crud_roundtrip_and_validation() {
         .unwrap();
     assert_eq!(alpha["team"], "team:core", "upsert 覆盖 team");
 
-    // 校验 400 六负例（project 三 + team 三），均带 {error} 体且不落行
-    let bad: [(String, &str); 6] = [
+    // 校验 400 八负例（project 四 + team 四），均带 {error} 体且不落行
+    let bad: [(String, &str); 8] = [
         // project：空白 slug（URL 编码空格 → trim 后空）
         ("/api/project-team/%20".into(), r#"{"team":"team:eng"}"#),
         // project：含冒号（URL 编码）
         ("/api/project-team/a%3Ab".into(), r#"{"team":"team:eng"}"#),
+        // project：含逗号（URL 编码）——scope= 过滤按逗号切分
+        ("/api/project-team/a%2Cb".into(), r#"{"team":"team:eng"}"#),
         // project：>64 chars
         (
             format!("/api/project-team/{}", "a".repeat(65)),
@@ -450,6 +481,8 @@ async fn rest_project_team_crud_roundtrip_and_validation() {
         ("/api/project-team/alpha".into(), r#"{"team":"team:eng:x"}"#),
         // team：空名
         ("/api/project-team/alpha".into(), r#"{"team":"team:"}"#),
+        // team：name 含逗号——同上
+        ("/api/project-team/alpha".into(), r#"{"team":"team:a,b"}"#),
     ];
     for (uri, body) in &bad {
         let resp = req(&app, "PUT", uri, &root_json, body).await;
