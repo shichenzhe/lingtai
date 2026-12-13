@@ -254,11 +254,45 @@ pub fn store_raw_image(raw_dir: &Path, sha256_hex: &str, data_b64: &str) -> bool
     if final_p.exists() {
         return true;
     }
-    if std::fs::create_dir_all(raw_dir).is_err() {
+    if !private_dir(raw_dir) {
         return false;
     }
     let tmp_p = raw_dir.join(format!("{sha256_hex}.bin.tmp"));
-    std::fs::write(&tmp_p, &bytes).is_ok() && std::fs::rename(&tmp_p, &final_p).is_ok()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&tmp_p)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_p);
+        return false;
+    }
+    std::fs::rename(&tmp_p, &final_p).is_ok()
+}
+
+/// 原图目录尽量收紧成仅本人可读写（目录 0700）：会话里粘贴的截图可能
+/// 是任何内容。收紧是尽力而为——不支持权限位的文件系统上 chmod 会失败，
+/// 告警后照常：少收紧一次也比图片描述整体失效强。
+fn private_dir(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    restrict(dir);
+    true
+}
+
+#[cfg(unix)]
+fn restrict(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(path = %path.display(), error = %e, "vision: 原图目录收紧权限失败，照常继续");
+    }
 }
 
 /// session 占位行回填主入口（serve ingest_sched 与 CLI session ingest
@@ -294,11 +328,11 @@ pub async fn backfill_session_images(
             if refs.is_empty() {
                 continue;
             }
-            let mut out = String::with_capacity(text.len());
-            let mut cursor = 0usize;
-            for (start, end, hex) in refs {
-                out.push_str(&text[cursor..start]);
-                cursor = end;
+            // 描述完一张就写回一张：投递进程给这一步设了总时限，取消时已经
+            // 描述完的留在消息里（按消息攒着写的话，超时落在消息中途，这条
+            // 消息里已描述的也没了）。shift = 已写回的描述把后面顶出去的距离
+            let mut shift = 0usize;
+            for (_, end, hex) in refs {
                 let attempt = async {
                     if let Some(desc) = cache.and_then(|c| c.get(&hex)) {
                         return Ok::<_, anyhow::Error>(desc);
@@ -327,21 +361,20 @@ pub async fn backfill_session_images(
                 match attempt.await {
                     Ok(desc) => {
                         let desc = desc.replace('\n', " ");
-                        out.push_str(&text[start..end]);
-                        out.push(' ');
-                        out.push_str(&desc);
+                        let mut add = String::with_capacity(desc.len() + 1);
+                        add.push(' ');
+                        add.push_str(&desc);
+                        text.insert_str(end + shift, &add);
+                        shift += add.len();
                         ok += 1;
                     }
                     Err(e) => {
                         tracing::warn!(sha256 = %hex, error = %e,
                             "vision: session 图片描述失败保留原占位行");
-                        out.push_str(&text[start..end]);
                         fail += 1;
                     }
                 }
             }
-            out.push_str(&text[cursor..]);
-            *text = out;
         }
     }
     (t0.elapsed(), ok, fail)
@@ -546,6 +579,111 @@ mod tests {
 
     fn placeholder_for(img: &RawImage) -> String {
         format!("[图片 sha256={} mime=image/png bytes=70]", img.sha256_hex)
+    }
+
+    /// 原图（会话里粘贴的截图，可能是任何内容）落盘后仅本人可读写。
+    #[cfg(unix)]
+    #[test]
+    fn raw_images_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let sha = "a".repeat(64);
+        assert!(store_raw_image(&dir, &sha, "aGVsbG8="));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "目录");
+        assert_eq!(mode(&dir.join(format!("{sha}.bin"))), 0o600, "文件");
+    }
+
+    /// 收紧不了权限（这里的目录被加了不可改标志；不支持权限位的文件系统
+    /// 也一样）也照常用它：少收紧一次，也比图片描述整体失效强。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_raw_dir_whose_permissions_cannot_be_changed_is_still_used() {
+        struct Unflag(std::path::PathBuf);
+        impl Drop for Unflag {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/chflags")
+                    .arg("nouchg")
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let dir = tempdir();
+        let raw = dir.join("raw");
+        std::fs::create_dir_all(&raw).unwrap();
+        let flagged = std::process::Command::new("/usr/bin/chflags")
+            .arg("uchg")
+            .arg(&raw)
+            .status()
+            .unwrap()
+            .success();
+        let _unflag = Unflag(raw.clone());
+        // 加不上标志（系统限制）就测不了
+        if !flagged {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            std::fs::set_permissions(&raw, std::fs::Permissions::from_mode(0o700)).is_err(),
+            "前提：这个目录上 chmod 会失败"
+        );
+        assert!(private_dir(&raw), "收紧不了权限也照常用它");
+    }
+
+    /// 描述到一半被取消（投递进程给这一步设了总时限）：已经描述完的图片
+    /// 留在消息里——按消息攒着写回的话，超时落在消息中途，这条消息里已经
+    /// 描述完的那几张也跟着丢。
+    #[tokio::test]
+    async fn described_images_stay_when_the_message_is_cancelled_halfway() {
+        struct FirstThenHang(AtomicUsize);
+        #[async_trait::async_trait]
+        impl ImageDescriber for FirstThenHang {
+            async fn describe(&self, _b64: &str, _mime: &str) -> anyhow::Result<String> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok("第一张的描述".into())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }
+        let a = png_img(&png_bytes(4, 4));
+        let b = png_img(&png_bytes(5, 5));
+        let text = format!("看图\n{}\n{}", placeholder_for(&a), placeholder_for(&b));
+        let mut segs = vec![seg_with(vec![("user", &text)], vec![a, b])];
+        let raw_dir = tempdir();
+        let d = FirstThenHang(AtomicUsize::new(0));
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            backfill_session_images(&mut segs, &raw_dir, Some(&d), None),
+        )
+        .await;
+        assert!(done.is_err(), "第二张一直不回：到点被取消");
+        let got = &segs[0].messages[0].1;
+        assert!(got.contains("第一张的描述"), "已经描述完的留着：{got}");
+        assert_eq!(got.matches("[图片 sha256=").count(), 2, "两个占位都还在");
+    }
+
+    /// 一条消息里两张图：各接各的描述，位置不串。
+    #[tokio::test]
+    async fn two_images_in_one_message_each_get_their_description() {
+        let a = png_img(&png_bytes(4, 4));
+        let b = png_img(&png_bytes(5, 5));
+        let text = format!("看图\n{}\n{}", placeholder_for(&a), placeholder_for(&b));
+        let mut segs = vec![seg_with(vec![("user", &text)], vec![a.clone(), b.clone()])];
+        let raw_dir = tempdir();
+        let d = CountingDescriber {
+            hits: Default::default(),
+        };
+        let (_t, ok, fail) = backfill_session_images(&mut segs, &raw_dir, Some(&d), None).await;
+        assert_eq!((ok, fail), (2, 0));
+        assert_eq!(
+            segs[0].messages[0].1,
+            format!(
+                "看图\n{} 一张测试图\n{} 一张测试图",
+                placeholder_for(&a),
+                placeholder_for(&b)
+            )
+        );
     }
 
     /// 主臂：内存原料 → 落盘 + 描述行内追加；占位锚不变；

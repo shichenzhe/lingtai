@@ -421,7 +421,7 @@ Statistical honesty: n=218, a positive point estimate is not strong significance
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **1944 tests pass / 82 suites** (calibrated 2026-12-05 at the test-slimming closeout — §3.6 — plus the truncate_chars value locks; the previous calibration read 1913 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **2371 tests pass / 102 test targets** (calibrated 2026-12-13 at the session-end hook batch closeout; the previous calibration, 2026-12-05, read 1944 / 82 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 
@@ -527,7 +527,7 @@ Cargo coverage that had backed the archived surface:
 - 10 dedicated dream test files (nine passes; the files are the pass suites plus cross_check / redact);
 - the four MCP test files (the three wire pieces direct/rest/smoke_stdio + the confidence-judge integration `judge`);
 - `tests/{handoffs,project_team}.rs`;
-- cli real-serve e2e — auth_tests/doctor/embed/pull/local/list-active series; the cluster-role split adds the two-process cluster case `cluster_roles_two_process_e2e` in `bin_e2e.rs`: api+worker on one PG database — coexistence, api writes landing, second-worker fail-fast, api surviving the worker's death; skips with a skip-warn only when `LINGTAI_TEST_PGSEARCH_DSN` is unset — with it set (always under `test-all.sh`) a down container is a loud red.
+- cli real-serve e2e — auth_tests/doctor/embed/pull/local/list-active series; the cluster-role split adds the two-process cluster case `cluster_roles_two_process_e2e` in `bin_e2e.rs`: api+worker on one PG database — coexistence, api writes landing, second-worker fail-fast, api surviving the worker's death; skips with a skip-warn only when `LINGTAI_TEST_PGSEARCH_DSN` is unset — with it set (always under `test-all.sh`) a down container is a loud red. The session-end hook's pending queue has its own `session_flush_e2e.rs` (real binary: registering wakes a detached drainer, the pending cap, an empty queue starts no drainer, the hook scripts' behavior, a real-hook-script + real-serve end-to-end run, and the `[llm.vision]` image-description wiring of `--drain --config` (a minimal HTTP responder standing in for the vision endpoint and serve); the cases in that file run serially — the first-execution check on a freshly built binary slows process creation down).
 
 **Known gap**: the full-chain orchestration view (true serve + scheduler + stub LLM bash end-to-end, e.g. /review observation e2e) has left the daily verification surface — the archived scripts are deleted under the unfreeze ruling; re-run archaeology lives in git history. The admin UI is no longer part of this gap: the console suite covers it against a real serve (§4.3).
 

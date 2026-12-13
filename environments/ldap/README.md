@@ -32,6 +32,21 @@ docker --context colima-dev exec lingtai-openldap-test \
 docker --context colima-dev compose -f environments/ldap/docker-compose.yml down
 ```
 
+## 在工作树里起（2026-12-13 实测的两个坑）
+
+- **`bootstrap.ldif` 是从 compose 文件所在目录挂的单文件**。工作树放在 colima
+  不共享的路径下（本机是 `/private/tmp`）时，VM 里看不到这个文件，Docker 把挂载源
+  建成一个空目录——容器能起、日志里也写着「Load … custom LDIFs」，但目录里只有
+  根条目，健康检查一直 `unhealthy`。核法：`docker exec <容器> ls -la
+  /container/services/openldap-bootstrap/assets/ldif/data/custom/`，`lingtai.ldif`
+  是目录就是这个问题。绕法：加一份 override 文件，把挂载源改成 `$HOME` 下同一份
+  ldif 的路径（主检出的 `environments/ldap/bootstrap.ldif`，先比 md5）。
+- **已有同名容器时 `up -d` 报 `Conflict. The container name "/lingtai-openldap-test"
+  is already in use`**：那个容器属于别的 compose 项目（`docker inspect` 看
+  `com.docker.compose.project`）。要么带同一个 `-p`，要么 override 里换一个
+  `container_name`、用自己的 `-p` 起，跑完 `down` 掉自己那个。不要顺手 `rm` 不是
+  自己建的容器。
+
 ## 端口与账号
 
 | 项 | 值 |

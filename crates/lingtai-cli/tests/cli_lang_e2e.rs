@@ -174,3 +174,94 @@ fn config_set_auth_token_echo_is_masked() {
         );
     }
 }
+
+/// 会话待发队列里有积压或失败记录时，doctor 在表格后追加一行提示（两语）
+/// ——投递进程的输出不进任何日志，这是失败记录唯一露面的地方。
+#[test]
+fn doctor_reports_the_session_outbox_backlog() {
+    let home = tempfile::tempdir().unwrap();
+    let spool = home.path().join(".lingtai/spool");
+    std::fs::create_dir_all(spool.join("pending")).unwrap();
+    std::fs::create_dir_all(spool.join("failed")).unwrap();
+    let gone = home.path().join("gone.jsonl");
+    let pending = serde_json::json!({
+        "transcript_path": gone,
+        "session_id": "s1",
+        "project": "p",
+        "enqueued_at": "2026-12-13T01:00:00Z",
+    });
+    let failed = serde_json::json!({
+        "transcript_path": home.path().join("gone2.jsonl"),
+        "session_id": "s2",
+        "project": "p",
+        "enqueued_at": "2026-12-13T02:00:00Z",
+        "failed_reason": "source_missing",
+        "failed_at": "2026-12-13T02:05:00Z",
+    });
+    std::fs::write(spool.join("pending/a.json"), pending.to_string()).unwrap();
+    std::fs::write(spool.join("failed/b.json"), failed.to_string()).unwrap();
+    let run = |lang: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["--lang", lang, "doctor"])
+            .env("HOME", home.path())
+            .env("LINGTAI_URL", dead_port_url())
+            .env_remove("LT_LANG")
+            .output()
+            .expect("spawn lingtai doctor");
+        assert!(!out.status.success(), "死端口照旧 FAIL 退出");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let zh = run("zh");
+    assert!(
+        zh.contains("1 条待发") && zh.contains("1 条投递失败") && zh.contains("session flush"),
+        "{zh}"
+    );
+    let en = run("en");
+    assert!(
+        en.contains("1 pending") && en.contains("1 failed deliveries"),
+        "{en}"
+    );
+    // 队列清空之后不再提示
+    std::fs::remove_file(spool.join("pending/a.json")).unwrap();
+    std::fs::remove_file(spool.join("failed/b.json")).unwrap();
+    assert!(!run("zh").contains("条待发"));
+}
+
+/// 已装的 hook 脚本与内嵌版本不一致时，doctor 在表格后追加一行提示（两语；
+/// 不参与 FAIL 判定——连通性失败照旧退出码 1）。
+#[test]
+fn doctor_reports_installed_hook_scripts_that_differ() {
+    let home = tempfile::tempdir().unwrap();
+    let hooks = home.path().join(".lingtai/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        hooks.join("session-end.sh"),
+        "#!/usr/bin/env bash\necho old\n",
+    )
+    .unwrap();
+    let run = |lang: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_lingtai"))
+            .args(["--lang", lang, "doctor"])
+            .env("HOME", home.path())
+            .env("LINGTAI_URL", dead_port_url())
+            .env_remove("LT_LANG")
+            .output()
+            .expect("spawn lingtai doctor");
+        assert!(!out.status.success(), "死端口照旧 FAIL 退出");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let zh = run("zh");
+    assert!(
+        zh.contains("session-end.sh")
+            && zh.contains("与当前版本不一致")
+            && zh.contains("lingtai install claude-code"),
+        "{zh}"
+    );
+    let en = run("en");
+    assert!(
+        en.contains("session-end.sh")
+            && en.contains("differs from this version")
+            && en.contains("lingtai install claude-code"),
+        "{en}"
+    );
+}

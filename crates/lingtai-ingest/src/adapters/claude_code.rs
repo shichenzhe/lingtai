@@ -6,7 +6,8 @@
 //! 与 tool_result 内的 image 均产 `[图片 sha256=… mime=…]` 占位，本体留源文件；
 //! thinking/tool_use/mcp_* 及 tool_result 的 text 仍剥离）；`timestamp` 必需
 //! （RFC3339 原串保真透传）；空文本跳过。
-//! project = 文件父目录名（Claude Code 的项目目录即编码后的 cwd）。
+//! project = 首条消息 `cwd` 的目录名（取不到回落到文件父目录名——Claude Code
+//! 的项目目录名是编码后的 cwd）。
 
 use std::path::Path;
 
@@ -51,8 +52,16 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "session".to_string());
         let raw = std::fs::read_to_string(&file.path)?;
+        Ok(vec![self.parse_text(&raw, &session_key, &project)])
+    }
+}
+
+impl ClaudeCodeAdapter {
+    /// 从 JSONL 文本解析（没有源文件的场合——session flush 转送存量待发文件）。
+    pub fn parse_text(&self, raw: &str, session_key: &str, project: &str) -> RawSegment {
         let mut messages = Vec::new();
         let mut images = Vec::new();
+        let mut first_cwd: Option<String> = None;
         for line in raw.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -70,6 +79,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
             let Some(ts) = v.get("timestamp").and_then(serde_json::Value::as_str) else {
                 continue; // 缺 timestamp：时间保真链断，跳过不猜
             };
+            // project：首条带 cwd 的消息行的目录名（项目目录名是编码后的 cwd，
+            // 还原不回路径；消息里的 cwd 能）
+            if first_cwd.is_none()
+                && let Some(dir) = v.get("cwd").and_then(serde_json::Value::as_str)
+                && let Some(name) = Path::new(dir).file_name()
+            {
+                first_cwd = Some(name.to_string_lossy().into_owned());
+            }
             // 引用直传（快审 Minor-3）：免整行 content Value 克隆——图片重的
             // 会话里 base64 串可达 MB 级，克隆按行翻倍纯浪费。images 旁路
             // 收集（M102 R4-D2：解码字节随 RawSegment 回流编排层——占位行
@@ -86,12 +103,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
             }
             messages.push((role, text, ts.to_string()));
         }
-        Ok(vec![RawSegment {
-            session_key,
-            project,
+        RawSegment {
+            session_key: session_key.to_string(),
+            project: first_cwd.unwrap_or_else(|| project.to_string()),
             messages,
             images,
-        }])
+        }
     }
 }
 
@@ -466,5 +483,58 @@ not-json-at-all
     fn registry_serves_claude_code() {
         let ad = registry("claude-code").unwrap();
         assert_eq!(ad.agent(), "claude-code");
+    }
+
+    /// `parse_text` 与 `parse`（读文件）对同一份内容给出同一个原始段——
+    /// session flush 转送存量待发文件时没有源文件，靠它走同一条解析。
+    #[test]
+    fn parse_text_matches_parse_on_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s1.jsonl");
+        let raw = concat!(
+            r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","cwd":"/w/lingtai","message":{"content":"hi"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-13T01:00:05.000Z","message":{"content":"hello"}}"#,
+            "\n",
+            "not json\n",
+        );
+        std::fs::write(&p, raw).unwrap();
+        let ad = ClaudeCodeAdapter;
+        let file = SessionFile {
+            path: p.clone(),
+            project: Some("proj".into()),
+            rel_path: None,
+            mtime_secs: 0,
+            size: 0,
+        };
+        let via_file = ad.parse(&file).unwrap();
+        assert_eq!(via_file, vec![ad.parse_text(raw, "s1", "proj")]);
+    }
+
+    /// project 取首条带 cwd 的 user / assistant 行的目录名（取不到再回落
+    /// 到调用方给的值）；hook、命令行导入、serve 调度器三面从此同一个口径。
+    #[test]
+    fn project_comes_from_the_first_message_cwd() {
+        let ad = ClaudeCodeAdapter;
+        let raw = concat!(
+            r#"{"type":"summary","summary":"t","cwd":"/w/other"}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/w/java_h6/sub","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":"hi"}}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/elsewhere","timestamp":"2026-12-13T01:00:01.000Z","message":{"content":"again"}}"#,
+            "\n",
+        );
+        let seg = ad.parse_text(raw, "s", "-Users-w-java-h6");
+        assert_eq!(
+            seg.project, "sub",
+            "取首条带 cwd 的 user/assistant 行的目录名，不是编码后的目录名"
+        );
+        let no_cwd =
+            r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":"hi"}}"#;
+        assert_eq!(
+            ad.parse_text(no_cwd, "s", "fallback-dir").project,
+            "fallback-dir",
+            "没有 cwd 就回落"
+        );
     }
 }

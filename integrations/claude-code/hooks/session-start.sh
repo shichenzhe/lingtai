@@ -3,6 +3,10 @@
 # 鉴权：走 CLI（lingtai memory view 等），导出 LINGTAI_TOKEN 即由 CLI 自动注入
 # （env 优先于 ~/.lingtai/config.toml 的 [client] auth_token；缺省不发送）
 command -v lingtai >/dev/null 2>&1 || exit 0
+# 待发队列的后台投递（会话结束 hook 登记的会话由脱离的后台进程投递，见
+# session-end.sh）：只唤起、不等——上次会话结束时瞬时失败放弃的，这次
+# 开会话就补上。输出丢弃，零噪音契约不变。
+lingtai session flush --spawn >/dev/null 2>&1 || true
 # 先取索引再出标题：取失败不留空标题（原先先打两行标题再取，CLI 失败时
 # 会话里只剩一段没有内容的提示）；取到时输出与直出逐字相同。
 index_view="$(lingtai memory view --scope "personal:${LINGTAI_USER:-default}" --max-lines 200 2>/dev/null)" || exit 0
