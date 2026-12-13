@@ -11,6 +11,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::cli::commands::session::ingest::{HTTP_TIMEOUT, segment_body, segments_of};
+use lingtai_ingest::adapters::claude_code::ClaudeCodeAdapter;
+use lingtai_ingest::extract::{IngestSegment, machine_name};
+
 /// 一条待发记录（`spool/pending/<哈希>.json`；永久失败后带原因挪进 `failed/`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingRecord {
@@ -76,6 +80,11 @@ impl Spool {
 
     pub(crate) fn failed_dir(&self) -> PathBuf {
         self.root.join("failed")
+    }
+
+    /// 旧版 hook 的待发目录（整文件载荷，与 spool 同级）；投递时转送。
+    pub(crate) fn legacy_outbox(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join("outbox")
     }
 
     /// 登记一条待发记录：临时文件写完后 rename 成正式名；同一会话文件
@@ -286,6 +295,265 @@ pub(crate) fn read_stable(path: &Path, between: &mut dyn FnMut(usize)) -> io::Re
 fn stamp(path: &Path) -> io::Result<(u64, Option<std::time::SystemTime>)> {
     let md = fs::metadata(path)?;
     Ok((md.len(), md.modified().ok()))
+}
+
+/// 文件还在变时，两次尝试之间等这么久（合计约 2 秒）。
+pub(crate) const SETTLE_WAIT: Duration = Duration::from_millis(500);
+
+/// [`read_stable`] 的生产形态：两次尝试之间等 [`SETTLE_WAIT`]。
+pub(crate) fn read_settled(path: &Path) -> io::Result<String> {
+    read_stable(path, &mut |_| std::thread::sleep(SETTLE_WAIT))
+}
+
+/// 传输层错误的归类：连不上、超时、请求体没发完是瞬时；其余（重定向环、
+/// 构造失败）按永久。
+pub(crate) fn classify_error(e: &reqwest::Error) -> Failure {
+    if e.is_connect() || e.is_timeout() || e.is_body() {
+        Failure::Transient(e.to_string())
+    } else {
+        Failure::Permanent(e.to_string())
+    }
+}
+
+/// 一轮投递的读数（`--drain` 摘要行的数据面）。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainReport {
+    /// 送达并移出待发的会话数。
+    pub delivered: usize,
+    pub segments: usize,
+    /// 挪进 failed/ 的条数（待发记录与旧版待发文件都算）。
+    pub failed: usize,
+    /// 转送成功的旧版待发文件数。
+    pub legacy: usize,
+    /// 本轮结束时仍在待发的记录数。
+    pub pending: usize,
+}
+
+/// 与 `session ingest` 同一个客户端口径（共享 http 构造器 + 同一超时）。
+fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
+    lingtai_llm::http::lingtai_client()
+        .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(auth))
+        .build()
+        .context("构造 HTTP 客户端失败")
+}
+
+/// 逐段 POST /api/capture；任一段失败即返回那一段的归类（已送出的段幂等，
+/// 重送无害）。
+async fn post_segments(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    segs: &[IngestSegment],
+) -> std::result::Result<usize, Failure> {
+    let machine = machine_name();
+    let url = base
+        .join("/api/capture")
+        .map_err(|e| Failure::Permanent(e.to_string()))?;
+    for seg in segs {
+        let body = segment_body(&machine, seg);
+        let sent = http.post(url.clone()).json(&body).send().await;
+        match sent {
+            Ok(resp) if !resp.status().is_success() => return Err(classify_status(resp.status())),
+            Ok(_) => {}
+            Err(e) => return Err(classify_error(&e)),
+        }
+    }
+    Ok(segs.len())
+}
+
+/// 一条待发记录 → 段 → 上送。会话键取文件名去扩展名，与 `session ingest`
+/// 同键（两条路径写同一批行）；源文件不在是永久失败（没东西可送）。
+async fn deliver(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    rec: &PendingRecord,
+) -> std::result::Result<usize, Failure> {
+    if !rec.transcript_path.is_file() {
+        return Err(Failure::Permanent("source_missing".into()));
+    }
+    let path = &rec.transcript_path;
+    let text = read_settled(path).map_err(|e| Failure::Permanent(format!("read: {e}")))?;
+    let session_key = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rec.session_id.clone());
+    let ad = ClaudeCodeAdapter;
+    let raw = ad.parse_text(&text, &session_key, &rec.project);
+    let (segs, st) = segments_of(&ad, vec![raw]);
+    tracing::debug!(
+        session = %session_key,
+        segments = st.segments,
+        redacted = %st.redacted.len(),
+        "session flush：解析完成"
+    );
+    post_segments(http, base, &segs).await
+}
+
+/// 旧版 hook 留在 `~/.lingtai/outbox/` 的整文件载荷走同一条管线：送达即删；
+/// 永久失败挪进 failed/（载荷里补上原因）；瞬时失败按同一套退避重试、八轮
+/// 后本轮收手、文件留着。返回（转送成功数, 挪进 failed 数）。
+async fn relay_legacy(
+    spool: &Spool,
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    backoff: &mut Backoff,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<(usize, usize)> {
+    let dir = spool.legacy_outbox();
+    let entries = match fs::read_dir(&dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(e).with_context(|| format!("读目录 {} 失败", dir.display())),
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("session-end-"))
+                && p.extension().is_some_and(|x| x == "json")
+        })
+        .collect();
+    files.sort();
+    let (mut ok, mut failed) = (0usize, 0usize);
+    'files: for path in files {
+        loop {
+            match deliver_legacy(http, base, &path).await {
+                Ok(()) => {
+                    fs::remove_file(&path)
+                        .with_context(|| format!("删 {} 失败", path.display()))?;
+                    ok += 1;
+                    backoff.reset();
+                    break;
+                }
+                Err(Failure::Permanent(reason)) => {
+                    tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件永久失败，挪进 failed");
+                    quarantine_legacy(spool, &path, &reason)?;
+                    failed += 1;
+                    backoff.reset();
+                    break;
+                }
+                Err(Failure::Transient(reason)) => match backoff.next_wait() {
+                    Some(d) => pause(d),
+                    None => {
+                        tracing::warn!(file = %path.display(), reason = %reason, "session flush：旧版待发文件瞬时失败，退避八轮后本轮收手");
+                        break 'files;
+                    }
+                },
+            }
+        }
+    }
+    Ok((ok, failed))
+}
+
+async fn deliver_legacy(
+    http: &reqwest::Client,
+    base: &reqwest::Url,
+    path: &Path,
+) -> std::result::Result<(), Failure> {
+    let body = fs::read(path).map_err(|e| Failure::Permanent(format!("read: {e}")))?;
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| Failure::Permanent(format!("json: {e}")))?;
+    let p = v
+        .get_mut("payload")
+        .ok_or_else(|| Failure::Permanent("no_payload".into()))?;
+    // content 被解析成段后不再需要——它就是会话原文，failed/ 里不留原文
+    let content = p
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| Failure::Permanent("no_content".into()))?
+        .to_string();
+    let field = |k: &str| {
+        p.get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    let (project, session_id) = (field("project"), field("session_id"));
+    let ad = ClaudeCodeAdapter;
+    let (segs, _) = segments_of(&ad, vec![ad.parse_text(&content, &session_id, &project)]);
+    post_segments(http, base, &segs).await.map(|_| ())
+}
+
+/// 旧版待发文件挪进 failed/：载荷保留、`content`（会话原文）换成占位，
+/// 补上原因与时刻。
+fn quarantine_legacy(spool: &Spool, src: &Path, reason: &str) -> Result<()> {
+    let mut v: serde_json::Value = serde_json::from_slice(
+        &fs::read(src).with_context(|| format!("读 {} 失败", src.display()))?,
+    )
+    .context("旧版待发文件不是 JSON")?;
+    if let Some(p) = v
+        .get_mut("payload")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        p.insert(
+            "content".into(),
+            serde_json::Value::String("<omitted>".into()),
+        );
+    }
+    v["failed_reason"] = serde_json::Value::String(reason.to_string());
+    v["failed_at"] = serde_json::Value::String(now_rfc3339());
+    let body = serde_json::to_vec_pretty(&v).context("序列化失败记录失败")?;
+    fs::create_dir_all(spool.failed_dir())
+        .with_context(|| format!("创建目录 {} 失败", spool.failed_dir().display()))?;
+    let name = src.file_name().unwrap_or_default();
+    write_atomic(&spool.failed_dir().join(name), &body)?;
+    fs::remove_file(src).with_context(|| format!("删 {} 失败", src.display()))?;
+    Ok(())
+}
+
+/// 前台投递：取锁 → 按开轮时的快照最旧优先逐条（每条一轮至多处理一次）→
+/// 转送旧版待发目录。瞬时失败留队首、按 [`Backoff`] 等（`pause` 生产传
+/// sleep，测试传记录器）、八轮后本轮收手；永久失败挪进 failed/ 继续。返回
+/// None = 另一实例在跑。
+pub(crate) async fn drain(
+    spool: &Spool,
+    base: &reqwest::Url,
+    auth: Option<&str>,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<Option<DrainReport>> {
+    let Some(_guard) = spool.lock()? else {
+        return Ok(None);
+    };
+    let http = http_client(auth)?;
+    let mut backoff = Backoff::default();
+    let mut rep = DrainReport::default();
+    // 外层按开轮时的快照逐条（每条一轮至多处理一次——不会在同一份记录上打转）；
+    // 内层对同一条记录按退避重试，八轮仍瞬时失败就整轮收手（其后各条与本轮新
+    // 登记的留给下次触发）。
+    'round: for (path, rec) in spool.pending()? {
+        loop {
+            match deliver(&http, base, &rec).await {
+                Ok(segments) => {
+                    fs::remove_file(&path)
+                        .with_context(|| format!("删 {} 失败", path.display()))?;
+                    backoff.reset();
+                    rep.delivered += 1;
+                    rep.segments += segments;
+                    break;
+                }
+                Err(Failure::Permanent(reason)) => {
+                    tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：永久失败，挪进 failed");
+                    spool.fail(&path, &reason, &now_rfc3339())?;
+                    rep.failed += 1;
+                    break;
+                }
+                Err(Failure::Transient(reason)) => match backoff.next_wait() {
+                    Some(d) => pause(d),
+                    None => {
+                        tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：瞬时失败，退避八轮后本轮收手，留给下次触发");
+                        break 'round;
+                    }
+                },
+            }
+        }
+    }
+    let (legacy, legacy_failed) = relay_legacy(spool, &http, base, &mut backoff, pause).await?;
+    rep.legacy = legacy;
+    rep.failed += legacy_failed;
+    rep.pending = spool.pending()?.len();
+    Ok(Some(rep))
 }
 
 #[cfg(test)]
@@ -544,5 +812,395 @@ mod tests {
             "最后一次读到的是第 5 次尝试之前写入的内容"
         );
         assert_eq!(attempts, (1..=5).collect::<Vec<_>>(), "封顶 5 次，不多等");
+    }
+
+    /// 假服务端（Box::leak 保活到进程结束——测试里按 `&'static` 传引用）。
+    async fn mock() -> (&'static wiremock::MockServer, reqwest::Url) {
+        let srv = Box::leak(Box::new(wiremock::MockServer::start().await));
+        (srv, reqwest::Url::parse(&srv.uri()).unwrap())
+    }
+
+    /// Claude Code 形态的会话文件：每条消息一行（间隔 ≥30 分钟即各成一窗）。
+    fn transcript(dir: &Path, name: &str, msgs: &[(&str, &str)]) -> PathBuf {
+        let mut s = String::new();
+        for (ts, text) in msgs {
+            s.push_str(&format!(
+                r#"{{"type":"user","cwd":"/w/lingtai","timestamp":"{ts}","message":{{"content":{}}}}}"#,
+                serde_json::json!(text)
+            ));
+            s.push('\n');
+        }
+        let p = dir.join(name);
+        std::fs::write(&p, s).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn drain_delivers_redacted_segments_with_event_time() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[
+                (
+                    "2026-12-13T01:00:00.000Z",
+                    "my key is sk-abcdefghijklmnopqrstuvwxyz0123456789",
+                ),
+                ("2026-12-13T03:00:00.000Z", "later window"),
+            ],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T03:05:00Z")).unwrap();
+        let rep = drain(&spool, &base, Some("tok"), &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (rep.delivered, rep.segments, rep.failed, rep.pending),
+            (1, 2, 0, 0),
+            "一份会话两段送达，记录移出待发"
+        );
+        let reqs = srv.received_requests().await.unwrap();
+        let ids: Vec<_> = reqs
+            .iter()
+            .map(|r| {
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["payload"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["abc-w001", "abc-w002"],
+            "段 id 与 session ingest 同键"
+        );
+        let first = serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap();
+        assert_eq!(
+            first["payload"]["at"], "2026-12-13T01:00:00.000Z",
+            "at 取窗首消息时间，不是投递时刻"
+        );
+        assert!(
+            !first["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("sk-abcdefghij"),
+            "凭据已脱敏"
+        );
+        assert_eq!(
+            first["payload"]["project"], "lingtai",
+            "R3：首条消息 cwd 的目录名"
+        );
+        assert_eq!(first["payload"]["agent"], "claude-code");
+        assert!(
+            first["payload"].get("owner").is_none(),
+            "owner 不发送（服务端身份面）"
+        );
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("x-lingtai-token")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "tok"
+        );
+        assert!(!spool.pending_dir().join(record_name(&t)).exists());
+    }
+
+    #[tokio::test]
+    async fn transient_failure_keeps_the_record_at_the_head_then_gives_up() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        let want: Vec<Duration> = [2, 4, 8, 16, 32, 60, 60, 60]
+            .iter()
+            .map(|s| Duration::from_secs(*s))
+            .collect();
+        assert_eq!(waits, want, "留在队首按退避重试，八轮后放弃");
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (0, 0, 1),
+            "不挪进 failed，留给下次触发"
+        );
+    }
+
+    #[tokio::test]
+    async fn permanent_failure_moves_on_to_the_next_record() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let gone = tmp.path().join("gone.jsonl"); // 源文件已不存在
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&gone, "2026-12-13T01:00:00Z")).unwrap();
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let rep = drain(&spool, &base, None, &mut |_| panic!("永久失败不退避"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.delivered, rep.failed, rep.pending), (0, 2, 0));
+        let failed = spool.failed_dir();
+        let mut reasons: Vec<_> = std::fs::read_dir(&failed)
+            .unwrap()
+            .map(|e| {
+                let b = std::fs::read(e.unwrap().path()).unwrap();
+                serde_json::from_slice::<PendingRecord>(&b)
+                    .unwrap()
+                    .failed_reason
+                    .unwrap()
+            })
+            .collect();
+        reasons.sort();
+        assert_eq!(reasons, vec!["http 401", "source_missing"]);
+    }
+
+    #[tokio::test]
+    async fn legacy_outbox_payloads_are_delivered_through_the_pipeline() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let content = format!(
+            "{}\n",
+            r#"{"type":"user","sessionId":"legacy1","timestamp":"2026-12-12T01:00:00.000Z","message":{"content":"old hook row"}}"#
+        );
+        let payload = serde_json::json!({"kind":"transcript","payload":{
+            "machine":"m","project":"oldproj","session_id":"legacy1","agent":"claude-code","content":content}});
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        std::fs::write(
+            spool.legacy_outbox().join("session-end-1700000000-1.json"),
+            payload.to_string(),
+        )
+        .unwrap();
+        let rep = drain(&spool, &base, None, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.legacy, rep.failed, rep.delivered), (1, 0, 0));
+        assert_eq!(
+            std::fs::read_dir(spool.legacy_outbox()).unwrap().count(),
+            0,
+            "送达即删"
+        );
+        let reqs = srv.received_requests().await.unwrap();
+        let body = serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap();
+        assert_eq!(body["payload"]["session_id"], "legacy1-w001");
+        assert_eq!(
+            body["payload"]["project"], "oldproj",
+            "行里没有 cwd：回落到载荷里的 project"
+        );
+        assert_eq!(body["payload"]["at"], "2026-12-12T01:00:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn second_drainer_exits_without_touching_the_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let held = spool.lock().unwrap();
+        let (_, base) = mock().await;
+        assert!(
+            drain(&spool, &base, None, &mut |_| {})
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn connect_failure_is_transient_and_exhausts_the_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "hi")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        // 没人监听的端口：连接被拒 → 瞬时（serve 没起是最常见的一种）
+        let base = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waits.len(), 8, "退避八轮后放弃");
+        assert_eq!(
+            (rep.delivered, rep.failed, rep.pending),
+            (0, 0, 1),
+            "留在待发，不挪进 failed"
+        );
+        assert_eq!(spool.counts().unwrap().1, 0);
+    }
+
+    #[test]
+    fn read_settled_waits_a_beat_between_attempts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("t.jsonl");
+        std::fs::write(&p, "a\n").unwrap();
+        // 投递线程之外有一个「写手」：第一次读之后 100 毫秒才把最后一行落盘。
+        // 立刻重读读到的是旧内容；等一拍（500 毫秒）再读就完整了。
+        let p2 = p.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(&p2, "a\nb\n").unwrap();
+        });
+        let text = read_settled(&p).unwrap();
+        writer.join().unwrap();
+        assert_eq!(text, "a\nb\n", "等一拍之后读到了写手补上的最后一行");
+    }
+
+    /// 旧版待发文件的两种失败：永久（4xx）挪进 failed/ 并补上原因；瞬时
+    /// （5xx）整轮停下、文件留在原处等下次。
+    #[tokio::test]
+    async fn legacy_failures_are_split_like_pending_records() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let content = r#"{"type":"user","timestamp":"2026-12-12T01:00:00.000Z","message":{"content":"old hook row"}}
+"#;
+        let payload = |session_id: &str| {
+            serde_json::json!({"kind":"transcript","payload":{"machine":"m","project":"oldproj",
+                "session_id":session_id,"agent":"claude-code","content":content}})
+            .to_string()
+        };
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        let name = "session-end-1700000000-1.json";
+        std::fs::write(spool.legacy_outbox().join(name), payload("legacy1")).unwrap();
+
+        // 瞬时：退避八轮后收手，文件不动
+        let mut waits = Vec::new();
+        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((waits.len(), rep.legacy, rep.failed), (8, 0, 0));
+        assert!(
+            spool.legacy_outbox().join(name).exists(),
+            "瞬时失败：文件留着"
+        );
+
+        // 永久：挪进 failed/，原因写在文件里
+        srv.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(srv)
+            .await;
+        let rep = drain(&spool, &base, None, &mut |_| panic!("永久失败不退避"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.legacy, rep.failed), (0, 1));
+        assert!(!spool.legacy_outbox().join(name).exists());
+        let moved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(spool.failed_dir().join(name)).unwrap()).unwrap();
+        assert_eq!(moved["payload"]["session_id"], "legacy1", "原载荷保留");
+        assert_eq!(
+            moved["payload"]["content"], "<omitted>",
+            "会话原文不进 failed/"
+        );
+        assert_eq!(moved["failed_reason"], "http 401");
+        assert!(moved["failed_at"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    /// 钉住接线：投递用的是「等一拍再重读」的稳定读，不是一次普通读——
+    /// 会话记录在投递开始后 100 毫秒才补上最后一行，送出去的段里得有它。
+    #[test]
+    fn drain_waits_for_a_session_file_that_is_still_being_written() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (srv, base) = rt.block_on(mock());
+        rt.block_on(
+            Mock::given(method("POST"))
+                .and(path("/api/capture"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(srv),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = transcript(
+            tmp.path(),
+            "abc.jsonl",
+            &[("2026-12-13T01:00:00.000Z", "first line")],
+        );
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let p2 = t.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let line = r#"{"type":"user","cwd":"/w/lingtai","timestamp":"2026-12-13T01:00:30.000Z","message":{"content":"late line"}}
+"#;
+            std::fs::write(&p2, std::fs::read_to_string(&p2).unwrap() + line).unwrap();
+        });
+        let rep = rt
+            .block_on(drain(&spool, &base, None, &mut |_| {}))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+        let reqs = rt.block_on(srv.received_requests()).unwrap();
+        let content = serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap()["payload"]
+            ["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(rep.delivered, 1);
+        assert!(
+            content.contains("late line"),
+            "等一拍之后才送，最后一行没丢：{content:?}"
+        );
     }
 }

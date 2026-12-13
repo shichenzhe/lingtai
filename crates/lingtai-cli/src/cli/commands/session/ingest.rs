@@ -244,6 +244,19 @@ pub(crate) fn to_segments(
     out
 }
 
+/// [`to_segments`] 的自带计数形态（没有图片描述这一步；session flush 用）。
+pub(crate) fn segments_of(
+    ad: &dyn AgentAdapter,
+    raws: Vec<lingtai_ingest::adapter::RawSegment>,
+) -> (Vec<IngestSegment>, IngestStats) {
+    let mut redactor = Redactor::new();
+    let mut st = IngestStats::default();
+    let segs = to_segments(ad, raws, &mut redactor, &mut st);
+    st.segments = segs.len();
+    st.redacted = redactor.hits.clone();
+    (segs, st)
+}
+
 /// `--follow` 的持续采集循环：每轮 [`run_import_with`] 后把**本轮开始
 /// 时刻**（RFC3339）作为下一轮的 `--since` 水位线——增量 = mtime 晚于
 /// 上一轮开始时刻的文件；轮间休眠 `interval`，Ctrl-C 即退（休眠期打断，
