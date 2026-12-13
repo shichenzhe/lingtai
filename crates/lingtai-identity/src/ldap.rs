@@ -274,7 +274,7 @@ impl std::fmt::Debug for Ldap3Verifier {
 
 impl Ldap3Verifier {
     /// 由 [`LdapCfg`] 构造（`run()` 装配面在启动校验后调用）：
-    /// 构造期复跑 [`validate_ldap`] 六条——未过校验的配置
+    /// 构造期复跑 [`validate_ldap`] 七条——未过校验的配置
     /// 返回 `Err`（与启动报错同源同文案；防绕过启动装配直接构造的
     /// 编程错误）。`timeout_secs` 钳 ≥1（0 秒 = 恒超时的坏配置，
     /// `[ingest] interval_secs` 先例——消费点钳制不报错）。

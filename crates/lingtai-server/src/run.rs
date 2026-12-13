@@ -134,7 +134,7 @@ pub(crate) fn warn_open_bind(auth_token: Option<&str>, bind: &str) -> bool {
 /// [`AuthSection`]）即拒——文案附迁移指引不弱化（显式破坏经用户批准
 /// 在案，同类先例；不做自动导入：账号由 bootstrap 超管显式
 /// 重建）。`[auth.ldap]` 在场 = 合法新形态，本检查放行（合法性归
-/// [`validate_ldap`] 六条）；`[auth.oauth]` 单配（ldap 缺席）同为
+/// [`validate_ldap`] 七条）；`[auth.oauth]` 单配（ldap 缺席）同为
 /// 合法形态（T1 接线点 1——合法性归 [`oauth::validate_oauth`]）——仅
 /// 两子段皆缺（真空段）保持报错路径不动。
 pub(crate) fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<()> {
@@ -160,7 +160,7 @@ pub(crate) fn reject_removed_auth_section(cfg: &ServeConfig) -> anyhow::Result<(
 ///   报错**（[`reject_removed_auth_section`]；含迁移指引，
 ///   不做自动导入）；旧 tokens/admins 等键 TOML 解析层即拒（
 ///   旧键即拒）；单配 `[auth.oauth]` 是合法形态，放行；
-/// - `[auth.ldap]` 在场 → [`validate_ldap`] 六条启动校验 + **鉴权须
+/// - `[auth.ldap]` 在场 → [`validate_ldap`] 七条启动校验 + **鉴权须
 ///   开启**（登录态以身份表为前提，鉴权关闭即报错——与 oauth 同一条
 ///   配置错误不得静默的规则）；
 /// - `[auth.oauth]` 在场 → [`oauth::validate_oauth`] 启动校验（
@@ -176,7 +176,7 @@ pub(crate) async fn effective_auth_identities(
     lt: &Arc<Lingtai>,
 ) -> anyhow::Result<Option<auth::AuthIdentities>> {
     reject_removed_auth_section(cfg)?;
-    // [auth.ldap] 配置面校验六条（配置错误不得静默铁则）
+    // [auth.ldap] 配置面校验七条（配置错误不得静默铁则）
     if let Some(ldap) = cfg.auth.as_ref().and_then(|a| a.ldap.as_ref()) {
         validate_ldap(ldap).map_err(anyhow::Error::msg)?;
     }
@@ -578,7 +578,7 @@ fn wire(
     let write_slots: crate::llm_settings::WriteSlots =
         (direct.extractor_slot(), direct.judge_slot());
     let backend = Arc::new(direct);
-    // [auth.ldap] 验证器装配——配置已过 validate_ldap 六条
+    // [auth.ldap] 验证器装配——配置已过 validate_ldap 七条
     //（effective_auth_identities 于上方先行，未过即启动报错），这里
     // 构造生产 ldap3 验证器挂 AppState（Task 4 认证管道消费；测试经
     // ldap_verifier 字段注入 Mock）。未配段 = 双 None，现状零漂移。
@@ -617,7 +617,7 @@ fn wire(
         auth_on,
         trusted_proxies.clone(),
     );
-    // 认证失败节流器（M101 C5）：恒有实例（审计中间件挂载与否由
+    // 认证失败节流器：恒有实例（审计中间件挂载与否由
     // identities 决定，stats auth 段恒直读）。登录失败限流挂在它上面：
     // 策略取 `[auth.ldap]` 的三个 `login_*` 键（没配 LDAP 就没有登录面，
     // 策略不参与）；启动日志如实报两个阈值，0 即该维度关。
