@@ -222,7 +222,7 @@ async fn login_audit(
 /// 等待秒数（`Retry-After` 与响应体用）：向上取整——宁让客户端晚半秒
 /// 重试，不让它撞在窗尾上再吃一次拒绝；至少 1。
 fn ceil_secs(d: Duration) -> u64 {
-    d.as_secs().max(1) + u64::from(d.subsec_nanos() > 0)
+    (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
 }
 
 /// 凭据错的一次：计入限流并落审计 `user.login_failed`（actor =
@@ -384,4 +384,20 @@ pub async fn login_core(
     // token 都真带到期，不为永久令牌（None）记虚值
     login_audit(ctx, USER_EVENT_TOKEN_ISSUED, &username, label, ttl).await;
     Ok((token, created))
+}
+
+#[cfg(test)]
+mod ceil_secs_tests {
+    use super::ceil_secs;
+    use std::time::Duration;
+
+    /// 等待秒数向上取整且至少读作 1——不让客户端在窗尾前半秒重试再吃
+    /// 一次拒绝，也不给 `Retry-After: 0`。
+    #[test]
+    fn wait_seconds_round_up_and_never_read_zero() {
+        assert_eq!(ceil_secs(Duration::ZERO), 1);
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::from_millis(1500)), 2);
+        assert_eq!(ceil_secs(Duration::from_secs(7)), 7);
+    }
 }
