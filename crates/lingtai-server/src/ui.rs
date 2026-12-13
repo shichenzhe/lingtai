@@ -169,7 +169,6 @@ const SHELL_TITLE_KEYS: &[(&str, &str)] = &[
     ("授权 · 灵台", "shell.title.oauth_consent"),
     ("登录 · 灵台", "shell.title.login"),
     ("实体 · 灵台", "shell.title.entities"),
-    ("记忆图谱 · 灵台", "shell.title.graph"),
     ("记忆详情 · 灵台", "shell.title.memories_detail"),
     ("会话详情 · 灵台", "shell.title.transcripts_detail"),
     ("交接单详情 · 灵台", "shell.title.handoffs_detail"),

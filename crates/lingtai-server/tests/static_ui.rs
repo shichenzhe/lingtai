@@ -92,7 +92,6 @@ async fn static_assets_routes_content_type_and_traversal_guard() {
             "text/javascript; charset=utf-8",
         ),
         ("/static/html/teams.html", "text/html; charset=utf-8"),
-        ("/app/graph", "text/html; charset=utf-8"),
         ("/app/export", "text/html; charset=utf-8"),
         ("/app/oauth/consent", "text/html; charset=utf-8"),
         (
@@ -830,51 +829,46 @@ fn m116_dream_runs_ui_markers() {
 
 #[test]
 fn nav_menu_entries_and_role_trim_markers() {
-    // 侧栏：记忆图谱 / 导出两入口指向静态页（Rust 版 /graph、
-    // /graph/entities、/ui/export 已退役——不得残留死链）；管理组按
-    // is_super 裁剪；实体图谱入口并入 /app/entities（键随之清理）
+    // 侧栏：导出入口指向静态页（Rust 版 /graph、/graph/entities、
+    // /ui/export 已退役——不得残留死链；记忆图谱页连同入口一并退役）；
+    // 管理组按 is_super 裁剪
     let common = std::fs::read_to_string("static/js/common.js").expect("common.js readable");
     for marker in [
-        "/app/graph",      // 记忆图谱入口（工作台组）
         "/app/export",     // 导出入口（管理组，超管裁剪面）
         "trimMenuForRole", // 角色裁剪函数
         "is_super",        // profile 键消费
-        "graph:",          // ICONS 图标键（防漏加静默降级）
         "export:",         // ICONS 图标键（防漏加静默降级）
     ] {
         assert!(common.contains(marker), "common.js 缺侧栏标记 {marker:?}");
     }
-    for legacy in ["/graph/entities", "/ui/export", "[\"/graph\""] {
+    for legacy in [
+        "/graph/entities",
+        "/ui/export",
+        "[\"/graph\"",
+        "/app/graph", // 记忆图谱页已退役
+        "graph:",     // 其图标键随入口删除
+    ] {
         assert!(
             !common.contains(legacy),
-            "common.js 残留已退役 Rust 页入口 {legacy:?}"
+            "common.js 残留已退役入口 {legacy:?}"
         );
     }
     let i18n = std::fs::read_to_string("static/js/i18n.js").expect("i18n.js readable");
-    for key in ["nav.graph", "nav.export"] {
-        // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
-        assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
+    // 双侧存在：zh/en 字典各至少一次（成对性另由键集守卫锁定）
+    assert!(
+        i18n.matches("nav.export").count() >= 2,
+        "i18n 缺双语键 nav.export"
+    );
+    for retired in ["nav.graph", "mem.graph.link", "\"gph."] {
+        assert!(!i18n.contains(retired), "i18n 残留已退役键 {retired:?}");
     }
 }
 
-/// 记忆图谱 / 导出两页的静态移植面：壳页各引自己的模块（图谱页另引
-/// vendored cytoscape），模块消费对应数据面端点，文案键双语在场。
+/// 导出页的静态移植面：壳页引自己的模块，模块消费导出数据面端点，文案键
+/// 双语在场。
 #[test]
-fn graph_and_export_pages_wired() {
+fn export_page_wired() {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p} readable: {e}"));
-    let graph_html = read("static/html/graph.html");
-    assert!(
-        graph_html.contains("/static/js/graph.js"),
-        "graph.html 应引 graph.js"
-    );
-    assert!(
-        graph_html.contains("vendor/cytoscape.min.js"),
-        "graph.html 应引 vendored cytoscape"
-    );
-    let graph = read("static/js/graph.js");
-    for marker in ["/api/graph?", "/api/memories/", "window.cytoscape"] {
-        assert!(graph.contains(marker), "graph.js 缺标记 {marker:?}");
-    }
     let export_html = read("static/html/export.html");
     assert!(
         export_html.contains("/static/js/export.js"),
@@ -885,9 +879,26 @@ fn graph_and_export_pages_wired() {
         assert!(export_js.contains(marker), "export.js 缺标记 {marker:?}");
     }
     let i18n = read("static/js/i18n.js");
-    for key in ["gph.nbr.h1", "gph.empty", "exp.title", "exp.t0"] {
+    for key in ["exp.title", "exp.t0"] {
         assert!(i18n.matches(key).count() >= 2, "i18n 缺双语键 {key:?}");
     }
+}
+
+/// cytoscape 前端库的唯一消费方是实体页：壳页引 vendored 文件、模块在
+/// 关系非空时渲染图区。
+#[test]
+fn entity_page_owns_vendored_cytoscape() {
+    let html =
+        std::fs::read_to_string("static/html/entities.html").expect("entities.html readable");
+    assert!(
+        html.contains("vendor/cytoscape.min.js"),
+        "entities.html 应引 vendored cytoscape"
+    );
+    let js = std::fs::read_to_string("static/js/entities.js").expect("entities.js readable");
+    assert!(
+        js.contains("ent-graph"),
+        "entities.js 应有图区容器 ent-graph"
+    );
 }
 
 /// 个人设置页的无档案形态：bootstrap 超管（配置身份，无 users 行）打开
@@ -924,67 +935,6 @@ fn profile_page_handles_auth_off_state() {
     assert!(
         i18n.matches("prof.authoff").count() >= 2,
         "i18n 缺双语键 prof.authoff"
-    );
-}
-
-/// 图谱页同心环的分层参数须显式钉死：cytoscape concentric 只在「与本层
-/// 首节点的值差 ≥ levelWidth」时开新层，levelWidth 缺省 = 最大度数/4——
-/// 不覆写则 1/2 跳塌进同一环，高度数枢纽下 1 跳还会塌进种子层。
-#[test]
-fn graph_layout_keeps_hop_rings() {
-    let graph = std::fs::read_to_string("static/js/graph.js").expect("graph.js readable");
-    let layout = graph
-        .split("layout: {")
-        .nth(1)
-        .and_then(|s| s.split("},").next())
-        .unwrap_or_else(|| panic!("graph.js 应有 layout 配置块"));
-    assert!(
-        layout.contains("name: \"concentric\""),
-        "图谱页应走 concentric 布局：{layout}"
-    );
-    let concentric = layout
-        .split("concentric: (n) =>")
-        .nth(1)
-        .and_then(|s| s.split(',').next())
-        .unwrap_or_default();
-    assert!(
-        concentric.contains("data(\"hop\")") && concentric.contains("100 -"),
-        "concentric 值应随跳数递减（100 − hop），不能只区分种子/非种子：{concentric:?}"
-    );
-    assert!(
-        layout.contains("levelWidth: () => 1"),
-        "levelWidth 须显式钉为 1（缺省随最大度数浮动会让跳数环塌层）：{layout}"
-    );
-}
-
-/// 图谱页两处渲染卫生：节点标签按上限截断（长标题不撑破节点框——原版
-/// 规格 12 字加省略号，完整标题在悬停浮层）；重渲染前销毁旧 cytoscape
-/// 实例（渲染循环与监听随实例释放——反复换种子不累积）。
-#[test]
-fn graph_labels_truncated_and_old_canvas_freed() {
-    let graph = std::fs::read_to_string("static/js/graph.js").expect("graph.js readable");
-    assert!(
-        graph.contains("const LABEL_MAX = 12;") && graph.contains("slice(0, LABEL_MAX - 1)"),
-        "graph.js 节点标签应按 LABEL_MAX 截断加省略号"
-    );
-    assert!(
-        graph.contains("queueMicrotask(() => oldCy.destroy())"),
-        "graph.js 重渲染前应销毁旧 cytoscape 实例，且延迟到事件分发栈之外（换种子由 tap 回调触发）"
-    );
-}
-
-/// 图谱页查询带请求序号：连续换种子/改条件时，晚到的旧响应（含其错误）
-/// 不得落地——否则页面会呈现「新种子标题 + 旧邻域图」或旧错误盖新结果。
-#[test]
-fn graph_stale_responses_do_not_land() {
-    let graph = std::fs::read_to_string("static/js/graph.js").expect("graph.js readable");
-    assert!(
-        graph.contains("const my = ++seq;") && graph.contains("const stale = () => my !== seq;"),
-        "graph.js load() 应领取请求序号并以此判定过期"
-    );
-    assert!(
-        graph.matches("stale()").count() >= 3,
-        "graph.js 每次响应落地前与失败收尾处都应判定序号已过期（至少 3 处）"
     );
 }
 
@@ -1417,10 +1367,6 @@ fn scope_values_render_through_scope_module() {
         ),
         ("static/js/memory-detail.js", &["scopeHtml"][..]),
         ("static/js/review.js", &["scopeHtml"][..]),
-        (
-            "static/js/graph.js",
-            &["scopeHtml", "list=\"scope-options\""][..],
-        ),
         ("static/js/entities.js", &["list=\"scope-options\""][..]),
         ("static/js/acl.js", &["scopeHtml"][..]),
         ("static/js/stats.js", &["scopeLabel"][..]),

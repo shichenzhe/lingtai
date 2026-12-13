@@ -1,6 +1,6 @@
 //! 记忆边图谱退役锁：REST `GET /api/graph` 摘线后带凭证断言 404（防复活）；
 //! 实体图谱的 `GET /api/graph/entities` 路径不改名，行为由 tests/entities_graph.rs
-//! 承载。`/app/graph` 页与 `neo4j_password` 密钥位的锁随后并入本文件。
+//! 承载。`neo4j_password` 密钥位的锁随后并入本文件。
 
 mod common;
 
@@ -49,4 +49,14 @@ async fn api_graph_route_is_404_with_credential() {
             String::from_utf8_lossy(&bytes)
         );
     }
+}
+
+/// `/app/graph` 页退役：壳页删除后由 `/app/{*path}` 的缺文件分支答 404
+/// （服务端 not_found，不是前端的未知路径处理）。
+#[tokio::test]
+async fn app_graph_page_is_404() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let resp = req(&app, "GET", "/app/graph").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "/app/graph 应已摘线");
 }
