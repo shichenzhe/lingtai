@@ -52,7 +52,7 @@ dims = 1024                                    # 必须与实际输出一致，�
 # ════════ dream 离线提炼 ════════
 
 [dream]
-schedule_secs = 3600                           # 每小时一轮九 pass
+schedule_secs = 3600                           # 每小时一轮八 pass
 default_user = "default"                       # 缺省即 "default"，不写也行；
                                                 # 写了须与 CLI 侧同值
 audit_on_write = true                          # 写入时矛盾对账（走小模型）

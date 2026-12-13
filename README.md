@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 ### Memory core
 
-- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — nine passes, rollback-able, fully audited
+- **Tiered memories**: an offline pipeline distills raw sessions into structured memories — eight passes, rollback-able, fully audited
 - **Hybrid retrieval**: keyword and semantic roads fused, with optional rerank and query rewrite (results below)
 - **Memory TTL**: every memory may carry an expiry; expired rows vanish, data stays reversible
 - **Prospective memory**: commitments may carry a due trigger — a background scan fires reminders that surface in the session-start injection (TTL's mirror: due-point surfacing vs expiry-point vanishing)
@@ -25,7 +25,6 @@ English | [简体中文](README.zh-CN.md)
 - **Conflict adjudication**: detected memory conflicts queue up for human resolution
 - **Poisoning defense**: four independent layers — unapproved writes stay invisible to retrieval, on-write contradiction checks flag suspect rows for human review, provenance pointers trace every memory to its source, and untrusted capture skips distillation entirely ([defense matrix](docs/architecture.md#84-the-memory-poisoning-defense-matrix))
 - **Data rights (GDPR)**: dual-format export, layered erasure
-- **Retrieval feedback**: per-hit adopted/rejected signals feed back into ranking
 
 ### Graph & collaboration
 
@@ -133,7 +132,7 @@ Authority order: the docs/ section (code prevails) > this README; `docs/archive/
 |---|---|
 | README.md (this file) | Entry point: feature overview + eval results + install / run / connect in three steps |
 | docs/architecture.md | Architecture panorama (with three diagrams: layers / retrieval pipeline / dream passes): five layers / data model (19 tables) / retrieval / distillation / graph / handoff / promotion / security / known boundaries |
-| docs/api.md | Interface panorama: REST 82 route entries / MCP 14 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 16 top-level subcommands + provenance pointers |
+| docs/api.md | Interface panorama: REST 80 route entries / MCP 12 tools + skills supply face / Web UI: the `/app` workbench (22 pages) / CLI 16 top-level subcommands + provenance pointers |
 | docs/configuration.md | Configuration reference: server / client / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]`, key by key |
 | docs/deployment.md | Deployment topologies (with a topology diagram): SQLite / PG trio / single-writer guard / snapshot disaster recovery / schema migration / graph engine |
 | docs/integrations.md | Client access + ingestion matrix (13 registered names: 10 Agent session adapters + the docs channel + 2 stubs) + third-party import + Claude Code deep integration + offline cache |

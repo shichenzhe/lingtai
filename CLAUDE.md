@@ -49,12 +49,12 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 |---|---|
 | `lingtai-store` | 存储基础设施：StoreBackend 异步契约 + sqlite/pg 双形态实现 + 13 窄 Repository 视图（禁止传整 Store）与双方言共享 IR。 |
 | `lingtai-llm` | OpenAI 兼容 LLM 客户端：chat/embed/rerank 三端口 + 共享 http 构造器；手写 reqwest 不引 SDK，缺省 60s 总超时。 |
-| `lingtai-memory` | 记忆域核心：事件常量单点 + MemoryService/LedgerService + 跨域 hooks 端口 + `Lingtai` 组合门面（装配与 57 pub 方法族转发）。 |
+| `lingtai-memory` | 记忆域核心：事件常量单点 + MemoryService/LedgerService + 跨域 hooks 端口 + `Lingtai` 组合门面（装配与 pub 方法族转发）。 |
 | `lingtai-search` | 检索域：SearchEngine BM25/向量双路融合 + 条件 rerank + transcripts 段通道 + tantivy/jieba 索引与余弦/RRF/时间加权纯函数。 |
 | `lingtai-graph` | 图谱域：GraphBackend 三实现（关系 CTE / AGE / Neo4j 镜像）+ GraphService + graph_hits 管线。 |
 | `lingtai-identity` | 身份域：AuthStep 有序链 + login_core 六步管道（三面共用）+ 内置 OAuth AS + JWT/LDAP 原语（手写不引 SDK）。 |
-| `lingtai-dream` | L2 离线提炼九 pass（encode→entity→promote 等；PASS_ORDER 执行序单点），transcripts 沉淀为记忆并挂矛盾审计。 |
-| `lingtai-mcp` | MCP 工具十四件套（memory_*/session_*/source_*/skill_*/reminder_*/handoff_* 前缀）；direct（进程内直调门面）与 rest（网关转发）双形态同 schema。 |
+| `lingtai-dream` | L2 离线提炼八 pass（encode→entity→promote 等；PASS_ORDER 执行序单点），transcripts 沉淀为记忆并挂矛盾审计。 |
+| `lingtai-mcp` | MCP 工具十二件套（memory_*/source_*/skill_*/reminder_*/handoff_* 前缀）；direct（进程内直调门面）与 rest（网关转发）双形态同 schema。 |
 | `lingtai-server` | axum 组合根：REST `/api` + MCP `/mcp` + Web UI + 五形态鉴权装配 + dream/备份/ingest 调度 + 治理审计。 |
 | `lingtai-cli` | 唯一二进制 `lingtai`：名词-动词树 16 顶层子命令（serve/local/memory/session/eval 等）。 |
 | `lingtai-ingest` | 多 Agent 会话采集适配层：13 个注册名（10 个 Agent 会话适配器 + `docs` 通道 + 2 个 stub：qwen-office / doubao-work）+ 切段/脱敏/时间保真公共层；零 lingtai 依赖独立叶。 |
@@ -77,7 +77,7 @@ scripts/ui-verify.sh                          # Web UI 浏览器级行为验证�
 
 ## 文档权威序（冲突时从左到右优先）
 
-1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/九 pass/安全/已知边界）/ api.md（82 路由条目 + MCP 十四件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
+1. **docs/ 板块**（事实权威，以代码为准）：architecture.md（架构全景/数据模型/八 pass/安全/已知边界）/ api.md（80 路由条目 + MCP 十二件套 + skills 供给面）/ configuration.md（配置全参考）/ testing.md（评测/验收/容器矩阵/测试精简记档）/ deployment.md（存储运维/部署形态）/ integrations.md（同步/采集/Claude Code 接入）/ frozen-contracts.md（历史冻结契约档案）/ milestones.md（里程碑索引）——**每个里程碑完成时须滚动更新对应板块**
 2. **README.md**：入口（定位 / 特性速览 / Quickstart 三步 / 文档地图——CLI 速查与配置示例已移 docs/api.md、docs/configuration.md）
 3. `docs/archive/`（已收口的 specs 与实施 plans，2026-12-12 归档）、`docs/specs/`（仍在修订的在飞账本）与 `.superpowers/sdd/` 账本为**过程产出记录**（历史档案，不作现行事实源；冲突时以 docs/ 板块与代码为准）
 
