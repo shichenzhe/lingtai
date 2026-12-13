@@ -421,7 +421,7 @@ Statistical honesty: n=218, a positive point estimate is not strong significance
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **2371 tests pass / 102 test targets** (calibrated 2026-12-13 at the session-end hook batch closeout; the previous calibration, 2026-12-05, read 1944 / 82 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **2339 tests pass / 100 test targets** (calibrated 2026-12-13 at the session-end hook batch merge point; the same batch's closeout read 2371 / 102 and the calibration before it, 2026-12-05, read 1944 / 82 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 
