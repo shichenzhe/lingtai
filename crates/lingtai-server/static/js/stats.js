@@ -22,7 +22,7 @@ const STATUS_TAG = {
   conflict: ["red", t("stat.status.conflict")], archived: ["default", t("stat.status.archived")],
 };
 const PASS_NAME = { encode: t("stat.pass.encode"), audit: t("stat.pass.audit"),
-  upgrade: t("stat.pass.upgrade"), merge: t("stat.pass.merge"), decay: t("stat.pass.decay") };
+  upgrade: t("stat.pass.upgrade"), merge: t("stat.pass.merge") };
 
 // M113/R7-J 三组时序柱图（纯 SVG 零依赖）：30 天日粒度柱、hover
 // title = 精确值；fill 走 CSS 变量（dark/light 两主题自适应——
@@ -71,21 +71,20 @@ async function reload() {
 // 无 error 字段——错误以计数键散布在 dream.* 报告事件 payload（encode 六键
 // encode.rs:858-877、audit errors audit_pass.rs:451、entity skipped_invalid
 // entity.rs:460、merge/upgrade/profile 族 skipped_llm_error 等）：错误计数键
-// 顶层 + promote l1/l2 / quality strata 嵌套子对象。任一键值 > 0 即计为
+// 顶层 + promote l1/l2 嵌套子对象。任一键值 > 0 即计为
 // 错误事件；errorCount = 该 filter 的 length。
 const ERR_PAYLOAD_KEYS = [
   "errors", "skipped_llm_error", "skipped_parse_fail", "on_write_errors",
   "skipped_bad_item", "add_failed", "fail_capped", "skipped_invalid",
 ];
 // 错误事件判定：顶层计数键（encode/audit/entity 族）+ 嵌套子对象
-// （promote l1/l2 / quality strata——嵌套键同清单扫描）
+// （promote l1/l2——嵌套键同清单扫描）
 const payloadErrCount = (p) => {
   if (!p || typeof p !== "object") return 0;
   let n = 0;
   const scan = (o) => { for (const k of ERR_PAYLOAD_KEYS) { const v = o?.[k]; if (typeof v === "number") n += v; } };
   scan(p);
   for (const sub of [p.l1, p.l2]) scan(sub);
-  if (p.strata && typeof p.strata === "object") for (const s of Object.values(p.strata)) scan(s);
   return n;
 };
 const errPasses = (r) => (r?.passes ?? []).filter((p) => payloadErrCount(p?.payload) > 0);
@@ -273,7 +272,7 @@ function render() {
   ${statCard(t("stat.card.memories"), m.total ?? 0, statusRow)}
   ${statCard(t("stat.card.transcripts"), d.transcripts ?? 0, t("stat.sub.transcripts"))}
   ${statCard(t("stat.card.vectors"), d.vectors ?? 0, t("stat.sub.vectors"))}
-  ${statCard(t("stat.card.dream"), Object.values(d.dream ?? {}).filter((v) => v != null).length + " / 5", t("stat.sub.dream"))}
+  ${statCard(t("stat.card.dream"), Object.values(d.dream ?? {}).filter((v) => v != null).length + " / 4", t("stat.sub.dream"))}
 </div>
 <div class="lt-card" style="margin-bottom:16px">
   <div class="lt-card-head"><span>${t("stat.dist.title")}</span></div>
@@ -336,7 +335,6 @@ function dreamSummary(pass, p) {
     audit: ["checked", "flagged"],
     upgrade: ["promoted"],
     merge: ["merged"],
-    decay: ["expired"],
   }[pass] ?? [];
   const parts = keys.filter((k) => p[k] != null).map((k) => `${k} ${p[k]}`);
   return parts.length ? parts.join(" · ") : JSON.stringify(p).slice(0, 120);

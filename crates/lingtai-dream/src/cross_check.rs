@@ -43,9 +43,9 @@
 //!    - **new_suspect**（新疑）：新条照常在场但置 conflict 进 `/review`
 //!      （安全阀保持人工可见；落款指向矛盾旧条——/review 的矛盾原因行）；
 //!    - **consistent / coexist / unverifiable**：不动作（unverifiable 是
-//!      横向对账的诚实不裁，conflict 状态保留给 new_suspect 与 decay
-//!      硬提议——与 audit 的 unverifiable→conflict 分工不同：纵向对账
-//!      查无原文属证据链断裂，横向两造俱在只是裁不动，不动更安全）。
+//!      横向对账的诚实不裁，conflict 状态保留给 new_suspect 与 audit 的
+//!      unverifiable 兜底——与 audit 的 unverifiable→conflict 分工不同：
+//!      纵向对账查无原文属证据链断裂，横向两造俱在只是裁不动，不动更安全）。
 //!
 //! 失败语义（与 audit 整轮 `Err` 的**有意差异**）：钩子挂在
 //! encode 主路内（每条 add 成功后），整轮 `Err` 会丢 encode 产出——
@@ -165,7 +165,7 @@ fn warn_no_embedder_once() {
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             "dream audit_write 空转：未配置 llm.embedding（无对账近邻检索源，\
-             逐条 Gated；单次提示，配置后重启生效）"
+             逐条 Gated；单次提示，配置后下一轮自动生效）"
         );
     }
 }

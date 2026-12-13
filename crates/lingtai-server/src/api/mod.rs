@@ -499,15 +499,21 @@ pub(crate) fn apply_graph_row_visibility(sub: &mut SubGraph, view: &ScopeView) {
 /// `events_tail` 条数（计划 JSON 定 20）。
 const EVENTS_TAIL: u32 = 20;
 
-/// dream 观测面的 events kind（dream 段从 events 表回放——单一
-/// 事实源，不另存状态）。响应键取 kind 去 `dream.` 前缀
-/// （encode / audit / upgrade / merge / decay / quality）；常量单源
+/// dream 观测面的 events kind（dream 段从 events 表回放——单一事实源，
+/// 不另存状态）。响应键取 kind 去 `dream.` 前缀；常量单源
 /// `lingtai_dream`，勿手抄字面量。
 const DREAM_EVENT_KINDS: [&str; 6] = [
     lingtai_dream::EVENT_DREAM_ENCODE,
     lingtai_dream::EVENT_DREAM_AUDIT,
     lingtai_dream::EVENT_DREAM_UPGRADE,
     lingtai_dream::EVENT_DREAM_MERGE,
+    lingtai_dream::EVENT_DREAM_DECAY,
+    lingtai_dream::EVENT_DREAM_QUALITY,
+];
+
+/// 六键里 pass 已退役的两类：键保留、恒 null，**不回放**——回放会让存量
+/// 部署永远显示退役前的最后一份报告。
+const DREAM_RETIRED_KINDS: [&str; 2] = [
     lingtai_dream::EVENT_DREAM_DECAY,
     lingtai_dream::EVENT_DREAM_QUALITY,
 ];
@@ -536,16 +542,27 @@ pub(crate) struct DailyCounts {
 /// daily 窗宽（R7-J）：30 天零日补齐，days 轴 = 今日往前含今日。
 const DAILY_DAYS: u32 = 30;
 
-/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 五级最新 payload
-/// 回放 + 最近 20 条事件 + 三组按日计数（30 天零日补齐）。
+/// 一次组装统计视图：`stats_counts` 单查询聚合 + dream 段在役四类最新
+/// payload 回放（退役两类恒 null）+ 最近 20 条事件 + 三组按日计数
+/// （30 天零日补齐）。
 pub(crate) async fn stats_view(lt: &Lingtai) -> anyhow::Result<StatsView> {
     let counts = lt.store.stats_counts().await?;
-    let kinds: Vec<String> = DREAM_EVENT_KINDS.iter().map(|s| s.to_string()).collect();
+    // 只回放在役的四类；退役两类不进查询，落段时取不到即 null
+    let replayed: Vec<&str> = DREAM_EVENT_KINDS
+        .iter()
+        .copied()
+        .filter(|k| !DREAM_RETIRED_KINDS.contains(k))
+        .collect();
+    let kinds: Vec<String> = replayed.iter().map(|s| s.to_string()).collect();
     let payloads = lt.store.latest_event_payloads(&kinds).await?;
+    let mut by_kind: std::collections::HashMap<&str, Option<serde_json::Value>> = replayed
+        .iter()
+        .copied()
+        .zip(payloads.into_iter().map(|(_, p)| p))
+        .collect();
     let dream = DREAM_EVENT_KINDS
         .iter()
-        .zip(payloads)
-        .map(|(kind, (_, payload))| (&kind["dream.".len()..], payload))
+        .map(|kind| (&kind["dream.".len()..], by_kind.remove(*kind).flatten()))
         .collect();
     let tail = lt.store.list_recent_events(EVENTS_TAIL).await?;
     // R7-J 三组：kind 清单单次下推（event_daily_counts 一次 IN 查询

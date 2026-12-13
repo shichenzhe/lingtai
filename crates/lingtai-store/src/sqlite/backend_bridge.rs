@@ -418,33 +418,9 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.random_active_episodic(n)).await
     }
 
-    async fn random_active_by_type(&self, mem_type: &str, n: u32) -> anyhow::Result<Vec<Memory>> {
-        let store = self.clone();
-        let mem_type = mem_type.to_string();
-        on_blocking_pool(move || store.random_active_by_type(&mem_type, n)).await
-    }
-
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
         let store = self.clone();
         on_blocking_pool(move || store.recent_active_episodic(limit)).await
-    }
-
-    async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        let store = self.clone();
-        let after = after.map(str::to_string);
-        on_blocking_pool(move || store.stale_memories(older_than_days, after.as_deref(), limit))
-            .await
-    }
-
-    async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
-        let store = self.clone();
-        let id = id.to_string();
-        on_blocking_pool(move || store.adjust_confidence(&id, new_v)).await
     }
 
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {

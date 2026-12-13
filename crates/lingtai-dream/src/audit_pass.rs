@@ -5,8 +5,7 @@
 //! 每轮独立抽查，同一条可重复命中）→ 逐条从 sources 解析首个 `lt:t:` 指针
 //! 取 transcript 原文（缺失 → skipped_no_transcript）→ LLM 裁决 →
 //! **三分支仲裁**（spec §B2，推翻「contradictory → conflict 进
-//! 人工终审」——conflict 状态保留给本级的 unverifiable 兜底与 decay 硬
-//! 提议）：
+//! 人工终审」——conflict 状态保留给本级的 unverifiable 兜底）：
 //!
 //! - **contradictory + correction**（新代旧，UPDATE 语义，mem0 形态）：
 //!   correction 落新条 active（type/scope/tags/sources/confidence 沿旧条，
@@ -240,7 +239,7 @@ pub async fn audit_pass(
                 // 政策——audit 三分支仲裁（spec §B2，推翻
                 // 「contradictory → conflict 人工终审」）：contradictory
                 // 新代旧 / coexist 并存不裁 / unverifiable 兜底进人审；
-                // conflict 状态保留给 unverifiable 与 decay 硬提议
+                // conflict 状态保留给 unverifiable
                 match v.kind {
                     VerdictKind::Contradictory => {
                         // 产出侧脱敏（沿袭 B 批②）：correction 落新条
@@ -349,12 +348,10 @@ pub async fn audit_pass(
                     }
                     VerdictKind::Unverifiable => {
                         // 分支④（兜底人审，B2-3）：证据链断裂不硬裁——
-                        // conflict 进 /review（conflict 状态保留给本分支与
-                        // decay 硬提议）。
+                        // conflict 进 /review。
                         // 否决抑制（M101 A5-3）：版本链已有 unverifiable
                         // 落款 = 曾入人审且被人工恢复——audit 无水位每轮
-                        // 独立重抽，无抑制则恢复过的行会反复再入队（decay
-                        // already_proposed 同款）。
+                        // 独立重抽，无抑制则恢复过的行会反复再入队。
                         let reason = format!("{REASON_PREFIX}unverifiable, needs human review");
                         let vetoed = lt.versions_of(&m.id).await?.iter().any(|(_, _, vr, _, _)| {
                             vr.as_deref()

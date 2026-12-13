@@ -290,7 +290,7 @@ fn warn_no_chat_once() {
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             "dream entity 空转：未配置 llm.chat（三元组抽取器缺席，整体 skip；\
-             单次提示，配置后重启生效）"
+             单次提示，配置后下一轮自动生效）"
         );
     }
 }
@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn memo_key_format_owner_namespaced() {
         // M18 逐 owner 模式：ent:o:<owner>；与既有键族
-        //（enc:o:/pf:o:/lk:o:/decay_cursor/ug:/nm:/mj:/pv:/gv:）不撞
+        //（enc:o:/pf:o:/lk:o:/feedback_cursor/ug:/nm:/mj:/pv:/gv:）不撞
         assert_eq!(entity_memo_key("default"), "ent:o:default");
         assert_eq!(entity_memo_key("alice"), "ent:o:alice");
         assert_ne!(entity_memo_key("alice"), entity_memo_key("bob"));

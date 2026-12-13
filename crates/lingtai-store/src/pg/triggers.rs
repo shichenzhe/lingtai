@@ -5,8 +5,8 @@ use super::*;
 impl PgStore {
     /// 到期候选批：trait 契约见 sqlite 侧同名注记
     /// （TIMESTAMPTZ 原生时刻比较——now 经 [`crate::backend::parse_due_now`]
-    /// 解析绑定；`status = 'active'` 字面量沿 stale_memories 形态；谓词
-    /// 走 v25 部分索引 `idx_memories_due`）。
+    /// 解析绑定；`status = 'active'` 字面量内联；谓词走 v25 部分索引
+    /// `idx_memories_due`）。
     pub(crate) async fn list_due_triggers(
         &self,
         now: &str,

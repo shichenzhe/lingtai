@@ -764,27 +764,6 @@ impl PgStore {
         rows.iter().map(row_to_memory).collect()
     }
 
-    /// 随机抽取 `n` 条指定 type 的 active 记忆（`random_active_episodic`
-    /// 的分层泛化——质量分层审计四层抽样入口；无水位独立抽样）。
-    pub(crate) async fn random_active_by_type(
-        &self,
-        mem_type: &str,
-        n: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        let rows = sqlx::query(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE type = $1 AND status = $2
-             ORDER BY RANDOM() LIMIT $3"
-        ))
-        .bind(mem_type)
-        .bind(MemoryStatus::Active.as_str())
-        .bind(n as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("random active by type")?;
-        rows.iter().map(row_to_memory).collect()
-    }
-
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 SQLite 版同口径）。升级级扫描窗口。
     pub(crate) async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>> {
@@ -800,57 +779,6 @@ impl PgStore {
         .await
         .context("recent active episodic")?;
         rows.iter().map(row_to_memory).collect()
-    }
-
-    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
-    /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
-    /// created_at；timestamptz 原生比较）+ id > after（None 从头扫）。
-    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。排序 id ASC
-    /// （ULID 字典序 = 时间序——游标分页键，跨轮分页稳定）。
-    pub(crate) async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        let cutoff = Utc::now() - chrono::TimeDelta::days(older_than_days as i64);
-        let rows = sqlx::query(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE type = ANY($1)
-               AND status = 'active'
-               AND ((last_accessed_at IS NOT NULL AND last_accessed_at < $2)
-                    OR (last_accessed_at IS NULL AND created_at < $2))
-               AND ($3::text IS NULL OR id > $3::text)
-             ORDER BY id ASC LIMIT $4"
-        ))
-        .bind(vec!["episodic", "semantic", "procedural"])
-        .bind(cutoff)
-        .bind(after.map(str::to_string))
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await
-        .context("stale memories")?;
-        rows.iter().map(row_to_memory).collect()
-    }
-
-    /// confidence 直写：不落版本链快照、不刷 modified_at——
-    /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
-    pub(crate) async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
-        anyhow::ensure!(
-            (0.0..=1.0).contains(&new_v),
-            "confidence must be within [0.0, 1.0], got {new_v}"
-        );
-        let row = sqlx::query(&format!(
-            "UPDATE memories SET confidence = $1 WHERE id = $2 RETURNING {MEMORY_COLS}"
-        ))
-        .bind(new_v)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .context("adjust confidence")?;
-        row.map(|r| row_to_memory(&r))
-            .transpose()?
-            .ok_or_else(|| CoreError::NotFound(format!("memory {id}")).into())
     }
 
     /// by ids 批量取记忆行（图谱查询面节点元数据装配）：`= ANY($1)`

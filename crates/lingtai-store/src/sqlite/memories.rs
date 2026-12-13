@@ -751,26 +751,6 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 随机抽取 `n` 条指定 type 的 active 记忆（`random_active_episodic`
-    /// 的分层泛化——质量分层审计四层抽样入口；无水位独立抽样）。
-    pub(crate) fn random_active_by_type(
-        &self,
-        mem_type: &str,
-        n: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE type = ?1 AND status = ?2
-             ORDER BY RANDOM() LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(
-            params![mem_type, MemoryStatus::Active.as_str(), n],
-            row_to_memory,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 list_memories 同确定性排序）。升级级
     /// （dream upgrade）的扫描窗口：无水位、每轮取最近窗口。
@@ -790,57 +770,6 @@ impl SqliteStore {
             row_to_memory,
         )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
-    /// 三衰减型 + active + 距上次访问超龄（NULL last_accessed 回落
-    /// created_at——COALESCE 同语义）+ id > after（None 从头扫）。cutoff
-    /// 与库内时间戳同形（RFC3339 定长纳秒串），字典序 = 时间序。
-    /// user/feedback 在 SQL 层即排除（铁则：永不衰减）。排序 id ASC
-    /// （ULID 字典序 = 时间序——游标分页键，跨轮分页稳定）。
-    pub(crate) fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>> {
-        let cutoff = (chrono::Utc::now() - chrono::TimeDelta::days(older_than_days as i64))
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-        let conn = self.inner.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MEMORY_COLS} FROM memories
-             WHERE type IN ('episodic', 'semantic', 'procedural')
-               AND status = 'active'
-               AND ((last_accessed_at IS NOT NULL AND last_accessed_at < ?1)
-                    OR (last_accessed_at IS NULL AND created_at < ?1))
-               AND (?2 IS NULL OR id > ?2)
-             ORDER BY id ASC LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![cutoff, after, limit], row_to_memory)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// confidence 直写：不落版本链快照、不刷 modified_at——
-    /// 衰减级专用，值域 [0.0, 1.0]，未知 id → NotFound。
-    pub(crate) fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory> {
-        anyhow::ensure!(
-            (0.0..=1.0).contains(&new_v),
-            "confidence must be within [0.0, 1.0], got {new_v}"
-        );
-        let conn = self.inner.conn.lock().unwrap();
-        let n = conn.execute(
-            "UPDATE memories SET confidence = ?1 WHERE id = ?2",
-            params![new_v, id],
-        )?;
-        if n == 0 {
-            return Err(CoreError::NotFound(format!("memory {id}")).into());
-        }
-        conn.query_row(
-            &format!("SELECT {MEMORY_COLS} FROM memories WHERE id = ?1"),
-            params![id],
-            row_to_memory,
-        )
-        .map_err(Into::into)
     }
 
     // ---- prospective memory 四原语（与 PG 逐语义

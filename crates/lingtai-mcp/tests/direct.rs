@@ -1445,45 +1445,11 @@ impl lingtai_store::backend::StoreBackend for TraceFail {
     ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
         lingtai_store::backend::StoreBackend::random_active_episodic(self.inner.as_ref(), n).await
     }
-    async fn random_active_by_type(
-        &self,
-        mem_type: &str,
-        n: u32,
-    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
-        lingtai_store::backend::StoreBackend::random_active_by_type(
-            self.inner.as_ref(),
-            mem_type,
-            n,
-        )
-        .await
-    }
     async fn recent_active_episodic(
         &self,
         limit: u32,
     ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
         lingtai_store::backend::StoreBackend::recent_active_episodic(self.inner.as_ref(), limit)
-            .await
-    }
-    async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<lingtai_types::model::Memory>> {
-        lingtai_store::backend::StoreBackend::stale_memories(
-            self.inner.as_ref(),
-            older_than_days,
-            after,
-            limit,
-        )
-        .await
-    }
-    async fn adjust_confidence(
-        &self,
-        id: &str,
-        new_v: f64,
-    ) -> anyhow::Result<lingtai_types::model::Memory> {
-        lingtai_store::backend::StoreBackend::adjust_confidence(self.inner.as_ref(), id, new_v)
             .await
     }
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>> {

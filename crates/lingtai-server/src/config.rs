@@ -177,23 +177,6 @@ impl Default for EventsRetentionCfg {
     }
 }
 
-/// `[dream.decay_type_days]` 白名单启动校验（spec 2026-12-09）：键
-/// 限衰减域三型（episodic/semantic/procedural）——user/feedback 恒不
-/// 衰减是 store 契约铁则（stale_memories type IN 硬编码），越域配键
-/// 即拒（fail-closed，拼错/越域立即暴露）。
-pub fn validate_decay_type_days(cfg: &ServeConfig) -> anyhow::Result<()> {
-    for k in cfg.dream.decay_type_days.keys() {
-        if !matches!(k.as_str(), "episodic" | "semantic" | "procedural") {
-            anyhow::bail!(
-                "[dream.decay_type_days] 键 `{k}` 越域：白名单 = episodic / \
-                 semantic / procedural（user/feedback 恒不衰减是契约铁则，\
-                 不可经分层表开启）"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// `[monitor]` 浮点键启动校验（`validate_dream_promote_floats` 同形态）：
 /// `ewma_alpha` ∈ (0,1]、`error_ratio_max` ∈ [0,1]；NaN/±inf 一并拒
 /// （is_finite 前置判——NaN 比较语义不可靠，不能只写区间包含）。
@@ -393,11 +376,8 @@ impl Default for GenCfg {
 /// 升级级接 `upgrade_scan`（每轮同轮扫描的最近 active
 /// episodic 窗口条数，0 = 关闭升级级含批准对账）；归并级接
 /// `merge_scan`（每轮同轮扫描的最近 active 记忆窗口条数，0 = 关闭
-/// 归并级）；衰减级接 `decay_soft_days`/`decay_hard_days`（软降/
-/// 硬提议的未访问天数阈值，单键 0 = 关该级，两参全 0 = 整级关闭——
-/// 衰减级纯规则无 LLM，未配置 `llm.chat` 时也照常运行）。
-/// 接 `redact`（LLM 管道敏感信息双重过滤，输入侧
-/// +产出 body；decay 无 LLM 不接；false = 直通）。接 `profile`
+/// 归并级）；接 `redact`（LLM 管道敏感信息双重过滤，输入侧
+/// +产出 body；纯规则级不接；false = 直通）。接 `profile`
 /// （画像级开关，缺省开——逐 owner：各 owner 聚合
 /// `scope_of_owner(owner)` 库的 user/feedback 型 active 记忆归纳画像，
 /// 见 lingtai-dream profile 模块）。接
@@ -408,7 +388,7 @@ impl Default for GenCfg {
 /// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream cross_check）。
 /// 接晋升级五键（spec §2.2：`promote`/`promote_scan`/
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
-/// `promote_dedup_sim`——第八位 pass 的总开关/扫描窗/L1、L2 人审阈与
+/// `promote_dedup_sim`——晋升级的总开关/扫描窗/L1、L2 人审阈与
 /// 前置查重下限，见字段注；缺省开的零漂移由 ACL 资格门保证——无
 /// project ACL 行的部署晋升级全程零动作，spec §2.1）。接
 /// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——link 之后同轮的
@@ -429,29 +409,11 @@ pub struct DreamCfg {
     pub default_user: String,
     /// 纠错级每轮随机抽查条数（无水位，每轮独立抽样；0 = 关闭纠错级）。
     pub audit_sample: usize,
-    /// 质量分层审计每层配额（第十一位 pass，spec
-    /// 2026-12-08-quality-audit：type 五层随机抽样 × LLM 三布尔评估，
-    /// 纯读数落 `dream.quality` 聚合事件；0 = 整级关——纯 LLM 成本
-    /// 闸门须显式开启，entity_graph 同款）。
-    pub quality_sample: usize,
     /// 升级级每轮扫描的最近 active episodic 窗口条数（无水位；0 = 关闭
     /// 升级级，含批准对账）。
     pub upgrade_scan: usize,
     /// 归并级每轮扫描的最近 active 记忆窗口条数（无水位；0 = 关闭归并级）。
     pub merge_scan: usize,
-    /// 衰减级软降阈值（天）：unaccessed 超此天数 → confidence ×0.9
-    /// （地板 0.1；user/feedback 永不衰减）。0 = 关闭软级。
-    pub decay_soft_days: u64,
-    /// 衰减级硬提议阈值（天）：unaccessed 超此天数且 confidence <0.2 →
-    /// 置 conflict 提议人工裁决（永不自动归档）。0 = 关闭硬级。
-    pub decay_hard_days: u64,
-    /// type 分层衰减覆盖表（spec 2026-12-09-decay-type-days）：
-    /// 衰减域三型（episodic/semantic/procedural）→ {soft_days,
-    /// hard_days}（域外型 user/feedback 恒不衰减是 store 契约铁则，
-    /// 配键启动拒）；缺省空表 = 全局两键语义零漂移——分层缺省不装
-    /// （未校准的隐式分层 = 难审计），部署按读数配。
-    #[serde(default)]
-    pub decay_type_days: std::collections::BTreeMap<String, lingtai_dream::TypeDecayDays>,
     /// LLM 五级管道敏感信息脱敏：true = 送 LLM 的
     /// transcript/记忆文本与产出的 memory body 双重过滤（命中计报告
     /// `redacted`）；false = 直通。**缺省 true**（安全默认）。
@@ -479,7 +441,7 @@ pub struct DreamCfg {
     pub audit_on_write: bool,
     /// 晋升级总开关（spec §2.2）：true = link 之后同轮跑
     /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2
-    /// project→team 泛化，dream 第八位 pass）；false = 整体短路零漂移。
+    /// project→team 泛化，收尾 pass）；false = 整体短路零漂移。
     /// **缺省 true**——缺省零漂移由 ACL 资格门保证：无 project ACL 行的
     /// 单用户/无鉴权部署 promote 全程零动作（spec §2.1 论证）。
     pub promote: bool,
@@ -1186,12 +1148,8 @@ impl Default for DreamCfg {
             schedule_secs: 3600,
             default_user: "default".into(),
             audit_sample: 20,
-            quality_sample: 0,
             upgrade_scan: 2000,
             merge_scan: 1000,
-            decay_soft_days: 90,
-            decay_hard_days: 180,
-            decay_type_days: Default::default(),
             redact: true,
             profile: true,
             invalidate_on_rewrite: true,

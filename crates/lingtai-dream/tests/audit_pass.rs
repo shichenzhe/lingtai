@@ -390,7 +390,7 @@ async fn coexist_leaves_both_active_no_action() {
 }
 
 /// （spec §B2）分支 ④：unverifiable——证据链断裂不硬裁，conflict
-/// 兜底进 /review（conflict 状态保留给 unverifiable 与 decay 硬提议）。
+/// 兜底进 /review（conflict 状态保留给 unverifiable）。
 /// 追加：落 conflicts 行（kind=
 /// audit_unverifiable、left=记忆 id、right=NULL 单侧、status=open、
 /// owner=记忆 scope 反解、evidence=LLM 依据脱敏摘要）+ `conflicts.opened`

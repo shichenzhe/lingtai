@@ -1262,11 +1262,8 @@ fn reference_config_effective_keys() -> Vec<String> {
         "dream.schedule_secs",
         "dream.default_user",
         "dream.audit_sample",
-        "dream.quality_sample",
         "dream.upgrade_scan",
         "dream.merge_scan",
-        "dream.decay_soft_days",
-        "dream.decay_hard_days",
         "dream.redact",
         "dream.profile",
         "dream.invalidate_on_rewrite",
@@ -2628,36 +2625,6 @@ fn config_search_backfill_secs_default_and_override() {
     assert_eq!(cfg.search.backfill_secs, 120);
 }
 
-/// decay_type_days 白名单校验（spec 2026-12-09）：域内三型放行；
-/// user/feedback（store 契约恒不衰减）与拼错键启动拒。
-#[test]
-fn decay_type_days_whitelist() {
-    let mut cfg = ServeConfig::default();
-    assert!(
-        super::validate_decay_type_days(&cfg).is_ok(),
-        "缺省空表放行"
-    );
-    for ok in ["episodic", "semantic", "procedural"] {
-        cfg.dream
-            .decay_type_days
-            .insert(ok.to_string(), lingtai_dream::TypeDecayDays::default());
-        assert!(
-            super::validate_decay_type_days(&cfg).is_ok(),
-            "{ok} 域内放行"
-        );
-    }
-    for bad in ["user", "feedback", "skill", "semantc"] {
-        cfg.dream
-            .decay_type_days
-            .insert(bad.to_string(), lingtai_dream::TypeDecayDays::default());
-        assert!(
-            super::validate_decay_type_days(&cfg).is_err(),
-            "{bad} 越域/拼错拒"
-        );
-        cfg.dream.decay_type_days.remove(bad);
-    }
-}
-
 /// 配置语义明确铁则：任何一段里的未知键都在解析层被拒并指名键——逐段
 /// 验到（漏掉的结构体会静默吞下拼写错误与已删除的键，如 [search] 的
 /// graph_weight / edge_weight_floor）。
@@ -2685,7 +2652,6 @@ fn unknown_keys_are_rejected_in_every_section() {
         "[dream.link]",
         "[dream.entity_graph]",
         "[dream.feedback]",
-        "[dream.decay_type_days.episodic]",
         "[search]",
         "[search.type_weights]",
         "[governance]",
@@ -2720,6 +2686,25 @@ fn unknown_keys_are_rejected_in_every_section() {
         .map(|e| e.to_string())
         .unwrap_or_default();
     assert!(err.contains("unknown field `graph_weight`"), "{err}");
+    // 已退役的键：报错指名，存量配置照报错手删
+    for (src, key) in [
+        ("[dream]\ndecay_soft_days = 90\n", "decay_soft_days"),
+        ("[dream]\ndecay_hard_days = 180\n", "decay_hard_days"),
+        (
+            "[dream.decay_type_days.episodic]\nsoft_days = 30\n",
+            "decay_type_days",
+        ),
+        ("[dream]\nquality_sample = 5\n", "quality_sample"),
+    ] {
+        let err = toml::from_str::<ServeConfig>(src)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains(&format!("unknown field `{key}`")),
+            "已退役键应被拒且指名：{src:?}（{key}）→ {err}"
+        );
+    }
 }
 
 /// 仓库里的配置样例必须被严格结构体接受（样例键名与代码对得上）。

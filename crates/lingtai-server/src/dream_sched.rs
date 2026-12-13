@@ -2,52 +2,41 @@
 //! [`lingtai_dream::encode_pass`]、纠错级 [`fn@lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
-//! 衰减级 [`lingtai_dream::decay_pass`]、反馈级
-//! [`lingtai_dream::feedback::feedback_pass`]、链接级
+//! 反馈级 [`lingtai_dream::feedback::feedback_pass`]、链接级
 //! [`lingtai_dream::link_pass`]、实体级 [`lingtai_dream::entity_pass`]
-//!（spec 2026-11-24 实体图谱——水位后新 active 记忆的 LLM 三元组
-//! 抽取 + 规范化合并落 entities/entity_relations；enabled 缺省关）与
-//! 晋升级 [`lingtai_dream::promote_pass`]
-//!（第八位——L1 personal→project 晋升 + L2 project→team 泛化；
-//! encode → audit → upgrade → merge → profile → decay → feedback →
-//! link → entity → promote 同轮先后执行，序单点权威 =
-//! [`lingtai_dream::PASS_ORDER`]（R-B7-F1 批 12 T5：分派面表驱动
-//! 消费该表——零硬编码调用序，dream 改序 serve 自动跟随）；另
-//! encode 每条新记忆入库后
-//! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内逐条
-//! 调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
+//!（水位后新 active 记忆的 LLM 三元组抽取 + 规范化合并落
+//! entities/entity_relations；enabled 缺省关）与晋升级
+//! [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 +
+//! L2 project→team 泛化；encode → audit → upgrade → merge → profile →
+//! feedback → link → entity → promote 同轮先后执行，序单点权威 =
+//! [`lingtai_dream::PASS_ORDER`]（分派面表驱动消费该表——零硬编码
+//! 调用序，dream 改序 serve 自动跟随）；另 encode 每条新记忆入库后
+//! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内
+//! 逐条调用，计数并入 encode 轮日志/事件；audit 无水位、每轮独立抽查
 //! `audit_sample` 条；upgrade 无水位、每轮取最近 `upgrade_scan` 条
 //! active episodic 窗口；merge 无水位、每轮取最近 `merge_scan` 条
 //! active 记忆窗口；profile 逐 owner、以 dream_state
-//! `pf:o:<owner>` 输入水位稳态跳过（输入未动零重送）；decay 纯规则无 LLM、按 dream_state
-//! `decay_cursor` 水位每轮钳 500 条扫超龄窗口（批满推进、扫尽回卷，
-//!））。
+//! `pf:o:<owner>` 输入水位稳态跳过（输入未动零重送）。
 //!
 //! 稳态安静：merge 的 near_miss 对（`nm:`）与被否决对（`mj:`）、
 //! upgrade 的 false 簇（`ug:`）均记忆化进 dream_state——成员未变的轮次
-//! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。衰减级
-//! 与画像级同口径：地板短路纯计数与被否决硬提议跳过的稳态轮不落事件；
-//! 画像输入水位未动的轮次整级安静跳过。晋升级同口径：全零轮（无候选/
+//! 整对/整簇剔除，全零报告不落事件、不出 info 日志，零重送 LLM。
+//! 画像输入水位未动的轮次整级安静跳过。晋升级全零轮（无候选/
 //! `promote_scan = 0`）与 skip 态不出 info 日志。
 //!
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
-//! upgrade/merge/profile）跳过；**衰减级无 LLM 依赖、照常运行**——
-//! 仅当无 chat 且衰减级两参全 0 时调度器才起一次 warn 后直接返回（进程生命
-//! 周期内配置不变，不进入循环，绝不刷屏）。链接级（第七位）与衰减
-//! 级同为无 chat 也照跑的 pass：chat 缺席降级纯规则边（weight 0.5），
-//! embedder 缺席整体 skip（pass 内单次 warn，稳态安静）。实体级
-//! 与晋升级同口径：`enabled = false`（缺省）或 chat 缺席均 pass 内部
-//! 自 skip（`skipped_reason = "disabled"` / `"no chat"`，skip 态不出
-//! info 日志，稳态安静）；接线在 `if let Some(chat)` 门外（link 之后），
-//! 开关自持。晋升级
-//! （第八位）在 chat 缺席时 pass 内部自 skip（`skipped_reason =
-//! "no chat"`，单次 warn——不出 info 日志，稳态安静）；promote 接线在
-//! `if let Some(chat)` 门外（entity 之后），开关自持。轮失败
-//! （ChatClient 整轮不可达）→ warn，encode 水位不动，下一 tick 重试同一批；
-//! audit/upgrade/merge 无状态，下轮重新独立抽样/重扫窗口；profile 输入
-//! 水位只在归纳落定后推进（失败轮下轮重试同输入）；decay 游标
-//! （decay_cursor）同 encode 口径不动，重试同批；promote 无状态
-//! （防重走指针 + memo），失败轮下轮重扫同一窗口。
+//! upgrade/merge/profile）跳过；**循环照常启动、不设门**——规则级各
+//! 走各的降级，且模型接入设置的热加载以循环为消费者（设置页保存后
+//! 下一轮自动生效）。链接级无 chat 也照跑：chat 缺席降级纯规则边
+//! （weight 0.5），embedder 缺席整体 skip（pass 内单次 warn，稳态安
+//! 静）。实体级与晋升级在 `enabled = false`（缺省）或 chat 缺席时
+//! pass 内部自 skip（`skipped_reason = "disabled"` / `"no chat"`，
+//! 不出 info 日志），接线在 `if let Some(chat)` 门外，开关自持。
+//! 轮失败（ChatClient 整轮不可达）→ warn，encode 水位不动，下一
+//! tick 重试同一批；audit/upgrade/merge 无状态，下轮重新独立抽样/
+//! 重扫窗口；profile 输入水位只在归纳落定后推进（失败轮下轮重试同
+//! 输入）；promote 无状态（防重走指针 + memo），失败轮下轮重扫同一
+//! 窗口。
 
 use std::sync::Arc;
 
@@ -59,18 +48,20 @@ use crate::{AppState, DreamFeedbackCfg, ServeConfig};
 /// 每 tick 的编码批量（水位扫描 limit）。
 pub const ENCODE_BATCH: usize = 20;
 
+// pub 面向集成测试装配（tests/hot_reload.rs 以它构造槽的初值）。
 /// dream 双客户端。路由表（对齐 Graphiti 口径）：
 /// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
 #[derive(Clone)]
-pub(crate) struct DreamChats {
+pub struct DreamChats {
     pub(crate) main: Option<Arc<ChatClient>>,
     pub(crate) small: Option<Arc<ChatClient>>,
 }
 
+// pub 面向集成测试装配（tests/hot_reload.rs 注入与热刷新共用的槽）。
 /// dream 双客户端共享槽（spawn 建槽；模型接入设置保存后热刷新按新
 /// 配置重建——tick 轮首读瞬像，飞行中的轮持旧值跑完）。
-pub(crate) type DreamChatsSlot = std::sync::Arc<std::sync::RwLock<DreamChats>>;
+pub type DreamChatsSlot = std::sync::Arc<std::sync::RwLock<DreamChats>>;
 
 /// 槽瞬像（读锁内 clone，不跨 await 持锁）。
 fn chats_now(slot: &DreamChatsSlot) -> DreamChats {
@@ -78,15 +69,16 @@ fn chats_now(slot: &DreamChatsSlot) -> DreamChats {
 }
 
 impl DreamChats {
+    // pub 面向集成测试装配（同上）。
     /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
-    /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = 无
-    /// dream）。
-    pub(crate) fn build(llm: &crate::LlmCfg) -> Self {
+    /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = LLM
+    /// 级关闭，规则级照常）。
+    pub fn build(llm: &crate::LlmCfg) -> Self {
         let main: Option<Arc<ChatClient>> = llm.chat.as_ref().and_then(|c| {
             match ChatClient::new(c) {
                 Ok(client) => Some(Arc::new(client)),
                 Err(e) => {
-                    tracing::warn!(error = %e, "dream 关闭：llm.chat 配置无效（单次提示，不进入循环）");
+                    tracing::warn!(error = %e, "dream LLM 五级关闭：llm.chat 配置无效（单次提示；规则级照常）");
                     None
                 }
             }
@@ -130,9 +122,6 @@ struct DreamLoop {
     audit_on_write: bool,
     upgrade_scan: usize,
     merge_scan: usize,
-    decay_soft_days: u64,
-    decay_hard_days: u64,
-    decay_type_days: std::collections::BTreeMap<String, lingtai_dream::TypeDecayDays>,
     auto_invalidate: bool,
     feedback_cfg: DreamFeedbackCfg,
     redact: bool,
@@ -147,7 +136,6 @@ struct DreamLoop {
     generalize_confidence_floor: f64,
     generalize_require_approval: bool,
     promote_dedup_sim: f64,
-    quality_sample: usize,
 }
 
 /// 启动 dream 调度循环（`tokio::spawn`，返回句柄便于测试 abort）。
@@ -155,9 +143,10 @@ struct DreamLoop {
 /// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
 /// 控制意图静默失败；评测冻结库用 0 即真冻结）；非 0 值钳 ≥1；首个
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
-/// （encode → audit → upgrade → merge → profile → decay → feedback →
+/// （encode → audit → upgrade → merge → profile → feedback →
 /// link → entity → promote 同轮）。
-/// 无 `llm.chat` 时只跑衰减级（两级全 0 则整体不 spawn——单次 warn）。
+/// 无 `llm.chat` 时 LLM 五级单次 warn 后跳过、循环照常运行（规则级各
+/// 走各的降级；热加载需要循环在场）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     let slot: DreamChatsSlot =
         std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
@@ -166,14 +155,13 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
 
 /// [`spawn_dream_scheduler`] 的槽注入形态（serve 组合根用：槽句柄同时
 /// 收集进模型接入热刷新面；其余调用面走旧签名——行为零漂移）。
-pub(crate) fn spawn_dream_scheduler_with_chat_slot(
+pub fn spawn_dream_scheduler_with_chat_slot(
     state: AppState,
     cfg: &ServeConfig,
     chats: DreamChatsSlot,
 ) -> tokio::task::JoinHandle<()> {
-    // 0 = off：返回 trivial 任务保 JoinHandle 签名（同
-    // 下文「两级全 0」分支的返回值手法——单次日志后即完成，测试 abort
-    // 已完成任务是 no-op）。置于 ChatClient 构建之前：调度整体关闭时
+    // 0 = off：返回 trivial 任务保 JoinHandle 签名（单次日志后即完成，
+    // 测试 abort 无害）。置于 ChatClient 构建之前：调度整体关闭时
     // 不再评估/告警 chat 配置。
     if cfg.dream.schedule_secs == 0 {
         return tokio::spawn(async {
@@ -188,14 +176,10 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
     let audit_on_write = cfg.dream.audit_on_write;
     let upgrade_scan = cfg.dream.upgrade_scan;
     let merge_scan = cfg.dream.merge_scan;
-    let decay_soft_days = cfg.dream.decay_soft_days;
-    let decay_hard_days = cfg.dream.decay_hard_days;
-    // type 分层衰减覆盖表（spec 2026-12-09：缺省空 = 全局两键零漂移）
-    let decay_type_days = cfg.dream.decay_type_days.clone();
     // 软失效全自动（M101 A5-1，governance 段——spawn 外捕获同款纪律）
     let auto_invalidate = cfg.governance.auto_invalidate;
-    // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——decay
-    // 同款纪律）
+    // 反馈隔离级三键 spawn 外捕获（cfg 是借用，块内直引即逃逸——
+    // `auto_invalidate` 同款纪律）
     let feedback_cfg = cfg.dream.feedback.clone();
     let redact = cfg.dream.redact;
     let profile = cfg.dream.profile;
@@ -218,9 +202,6 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
     let (promote_confidence_floor, generalize_confidence_floor, promote_dedup_sim) =
         cfg.dream.promote_floors();
     let generalize_require_approval = cfg.dream.generalize_require_approval;
-    // 质量分层审计配额（第十一位 pass；0 = 整级关——纯 LLM 成本闸门，
-    // entity_graph 缺省关同款）
-    let quality_sample = cfg.dream.quality_sample;
     // 0 已在函数首分流为 off；此钳制对非 0 值仅防御性保留（u64 无分数
     // 值，实际恒原样——零漂移）
     let schedule_secs = cfg.dream.schedule_secs.max(1);
@@ -235,20 +216,16 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
         "dream scheduler: tick 外层失败（不可达——pass 级错误已在轮内逐臂消化，不外抛）",
         move || {
             // 槽瞬像判主模型在场（build 恒等式：small 与 main 同 Some 同
-            // None，无主模型 = 双 None）——warn 分支与原逻辑逐字同形
+            // None，无主模型 = 双 None）——启动单次 warn 后循环照常
             let chat_present = chats_now(&chats).main.is_some();
             if !chat_present {
-                if decay_soft_days == 0 && decay_hard_days == 0 {
-                    tracing::warn!(
-                        schedule_secs,
-                        "dream 跳过：未配置 llm.chat 且衰减级关闭（单次提示；配置后保存模型接入设置即生效）"
-                    );
-                    return None;
-                }
+                // 不设门：循环存活是模型接入热加载的前提（槽位原地重建后
+                // 下一轮即生效）；各级各走各的降级——LLM 五级静默跳过，
+                // 反馈级纯规则照跑，链接级无嵌入器整级 skip
                 tracing::warn!(
                     schedule_secs,
-                    "dream LLM 五级跳过：未配置 llm.chat；衰减级无 LLM 依赖、照常运行\
-                     （单次提示；配置后保存模型接入设置即生效）"
+                    "dream LLM 五级跳过：未配置 llm.chat；规则级照常\
+                     （单次提示；在设置页配置模型接入后下一轮自动生效）"
                 );
             }
             tracing::info!(
@@ -259,8 +236,6 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
                     audit_on_write,
                     upgrade_scan,
                     merge_scan,
-                    decay_soft_days,
-                    decay_hard_days,
                     redact,
                     profile,
                     link_top_n,
@@ -272,7 +247,6 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
                     promote_confidence_floor,
                     generalize_confidence_floor,
                     promote_dedup_sim,
-                    quality_sample,
                     // 判别小模型是否显式配置（additive；在场即六 pass
                     // 走 chat_small，缺省 fallback 主模型）
                     chat_small = chat_small_configured,
@@ -290,9 +264,6 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
                 audit_on_write,
                 upgrade_scan,
                 merge_scan,
-                decay_soft_days,
-                decay_hard_days,
-                decay_type_days,
                 auto_invalidate,
                 feedback_cfg,
                 redact,
@@ -307,17 +278,16 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
                 generalize_confidence_floor,
                 generalize_require_approval,
                 promote_dedup_sim,
-                quality_sample,
             })
         },
         |st: &mut DreamLoop, _first: bool| sched::boxed(dream_tick(st.clone())),
     )
 }
 
-/// dream 单轮 tick：轮首生成 run_id 并 set run 上下文、十 pass 同轮
+/// dream 单轮 tick：轮首生成 run_id 并 set run 上下文、九 pass 同轮
 /// 序执行（R-B7-F1 批 12 T5：分派序表驱动——`lingtai_dream::PASS_ORDER`
 /// 为 serve 真消费单点、chat 双 Some 门门内化五臂各自判定）、轮尾
-/// clear（run_id 与十 pass 语义注释随臂原文平移）；pass 级错误逐臂
+/// clear（run_id 与九 pass 语义注释随臂原文平移）；pass 级错误逐臂
 /// warn 消化在轮内——恒 Ok，不外抛到循环层。
 async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // 轮首槽瞬像：本轮整轮持有（热刷新换槽不打断进行中的轮——下一轮
@@ -335,9 +305,6 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         audit_on_write,
         upgrade_scan,
         merge_scan,
-        decay_soft_days,
-        decay_hard_days,
-        decay_type_days,
         auto_invalidate,
         feedback_cfg,
         redact,
@@ -352,7 +319,6 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         generalize_confidence_floor,
         generalize_require_approval,
         promote_dedup_sim,
-        quality_sample,
     } = st;
     // 轮首生成 run_id（小写 ULID）并 set run 上下文——
     // 整轮 encode→…→promote 经 Lingtai::append_event 门面写入的
@@ -361,7 +327,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // 键聚合成 run 行；轮尾 clear（见循环尾）。
     let run_id = ulid::Ulid::new().to_string().to_lowercase();
     lt.set_dream_run_context(&run_id);
-    // R-B7-F1（批 12 T5）：十 pass 调用序表驱动——分派序单点权威 =
+    // R-B7-F1（批 12 T5）：九 pass 调用序表驱动——分派序单点权威 =
     // lingtai_dream::PASS_ORDER（本循环即其 serve 真消费单点，dream 改
     // 序 serve 自动跟随；互锁 = dream 侧镜像锁 + dispatch_lock 记录
     // 钩子测试断言分派序恒等 + 面外名不可达哨（末臂））。chat 双
@@ -369,7 +335,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // upgrade/merge/profile），现降为五臂各自同式判定——chat_main/
     // chat_small 为轮内 owned 局部、不随 pass 变化，五次判定与原
     // 一次判定行为等价（chat 缺席 = LLM 五级安静跳过，原门语义保
-    // 形）；门外套跑五级（decay/feedback/link/entity/promote）无门，
+    // 形）；门外套跑四级（feedback/link/entity/promote）无门，
     // 各自内部 skip 语义原样；安静分支与 Err 文案逐臂保形。
     // 门恒等式：DreamChats 恒 small 与 main 同 Some 同 None
     //（缺省/无效已 fallback 主模型 clone）——双参门与原单参门行为
@@ -550,41 +516,9 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                     }
                 }
             }
-            "decay" => {
-                // 衰减级：merge 后同轮（纯规则无 LLM——未配置 chat 也照跑，
-                // 与 LLM 五级的跳过逻辑区分；两参全 0 时 decay_pass 直接全零返回）
-                #[cfg(test)]
-                dispatch_lock::note_dispatched(pass);
-                match lingtai_dream::decay_pass_typed(
-                    Arc::clone(&lt),
-                    lingtai_dream::DecayThresholds {
-                        global: lingtai_dream::TypeDecayDays {
-                            soft_days: decay_soft_days,
-                            hard_days: decay_hard_days,
-                        },
-                        per_type: decay_type_days.clone(),
-                    },
-                    auto_invalidate,
-                )
-                .await
-                {
-                    Ok(rep) if decay_touched(rep) => tracing::info!(
-                        soft_decayed = rep.soft_decayed,
-                        hard_proposed = rep.hard_proposed,
-                        skipped_floor = rep.skipped_floor,
-                        "dream decay pass done"
-                    ),
-                    Ok(_) => {} // 无超龄记忆 / 地板短路稳态 / 两参全 0：安静
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        "dream decay pass failed; cursor unchanged; retry same batch next tick"
-                    ),
-                }
-            }
             "feedback" => {
-                // 反馈隔离级（第 11 pass）：decay 后同轮（纯规则无 LLM——与
-                // decay 同类；rejected_floor=0 缺省关时 feedback_pass 直接全零
-                // 返回，零成本）。消费端负反馈达阈 → conflict 隔离入
+                // 反馈隔离级：profile 后同轮（纯规则无 LLM；rejected_floor=0 缺省关时
+                // feedback_pass 直接全零返回，零成本）。消费端负反馈达阈 → conflict 隔离入
                 // 人审队列（详见 lingtai_dream::feedback 模块注）。
                 #[cfg(test)]
                 dispatch_lock::note_dispatched(pass);
@@ -611,7 +545,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 }
             }
             "link" => {
-                // 链接级（第七位）：decay 之后收尾（产边消费的是已编码稳定
+                // 链接级：feedback 之后收尾（产边消费的是已编码稳定
                 // 记忆集，不与 encode 竞争同轮新行；spec §12.17）。无 chat 也照跑
                 //（降级纯规则边）；无 embedder 整体 skip（pass 内单次 warn）；
                 // 稳态轮（水位后无新记忆）/ skip 态安静（skipped_reason 不出日志）
@@ -681,7 +615,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 }
             }
             "promote" => {
-                // 晋升级（第八位，spec §2.1）：link/entity 之后收尾（晋升/泛化消费
+                // 晋升级（spec §2.1）：link/entity 之后收尾（晋升/泛化消费
                 // 的是已编码稳定记忆集；原件双活不动）。置于
                 // `if let Some(chat)` 门外——chat 缺席 pass 内部自 skip
                 //（skipped_reason="no chat"，零写入零报错不出 info 日志——
@@ -716,39 +650,6 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                         Err(e) => tracing::warn!(
                             error = %e,
                             "dream promote pass failed; stateless — rescan next tick"
-                        ),
-                    }
-                }
-            }
-            "quality" => {
-                // 质量分层审计（第十一位，spec 2026-12-08-quality-audit）：
-                // promote 收尾后同轮（纯读数不消费其他 pass 产物，尾位 =
-                // 对读数面延迟最小）；五层抽样三布尔评估 → dream.quality
-                // 聚合事件（有样本才落）。判别面走 chat_small；
-                // quality_sample=0 时 quality_pass 直接空转返回。
-                #[cfg(test)]
-                dispatch_lock::note_dispatched(pass);
-                if let (Some(_chat), Some(small)) = (chat_main.as_ref(), chat_small.as_ref()) {
-                    match lingtai_dream::quality_pass(
-                        Arc::clone(&lt),
-                        small,
-                        quality_sample,
-                        redact,
-                    )
-                    .await
-                    {
-                        Ok(rep) if rep.total_sampled() > 0 => tracing::info!(
-                            sampled = rep.total_sampled(),
-                            stale = rep.strata.iter().map(|(_, c)| c.stale).sum::<usize>(),
-                            misleading =
-                                rep.strata.iter().map(|(_, c)| c.misleading).sum::<usize>(),
-                            trivial = rep.strata.iter().map(|(_, c)| c.trivial).sum::<usize>(),
-                            "dream quality pass done"
-                        ),
-                        Ok(_) => {} // 无样本（或 quality_sample=0）：安静
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            "dream quality pass failed; stateless — resample next tick"
                         ),
                     }
                 }
@@ -803,12 +704,6 @@ fn merge_touched(rep: lingtai_dream::MergeReport) -> bool {
         || rep.near_misses > 0
         || rep.skipped_llm_error > 0
         || rep.skipped_parse_fail > 0
-}
-
-/// 衰减级本轮是否实际做过事：有软降或硬提议才算（skipped_floor 纯计数
-/// 不算——常驻窗口的地板条不得让每 tick 出 info 日志/落事件，稳态安静）。
-fn decay_touched(rep: lingtai_dream::DecayReport) -> bool {
-    rep.soft_decayed > 0 || rep.hard_proposed > 0
 }
 
 /// 链接级本轮是否实际做过事：有候选对才算（candidates > 0 ⟺
@@ -1000,7 +895,7 @@ mod m82_tests {
         assert!(Arc::ptr_eq(&dc.main.unwrap(), &dc.small.unwrap()));
     }
 
-    /// 无主模型 → 双 None（无 dream 语义不变）。
+    /// 无主模型 → 双 None（LLM 级关闭的语义不变）。
     #[test]
     fn dream_chats_none_when_no_main() {
         let dc = DreamChats::build(&cfg(None).llm);
@@ -1012,7 +907,7 @@ mod m82_tests {
 mod dispatch_lock {
     use std::cell::RefCell;
 
-    // dream_tick 十臂实际分派名序（note_dispatched 逐臂写入）——
+    // dream_tick 九臂实际分派名序（note_dispatched 逐臂写入）——
     // dispatch_lock_tests 断言与 PASS_ORDER 恒等（R-B7-F1 互锁面）
     thread_local! {
         pub(super) static DISPATCH_SEQ: RefCell<Vec<&'static str>> =
@@ -1032,8 +927,8 @@ mod dispatch_lock_tests {
     use std::sync::Arc;
 
     /// R-B7-F1 互锁：serve 分派面序 == `lingtai_dream::PASS_ORDER`——
-    /// dream_tick 表驱动循环十臂记录序逐位恒等（空库 + 无 chat 的
-    /// 安静轮：LLM 五级臂门内静默跳过、纯规则级零素材安静，十臂全
+    /// dream_tick 表驱动循环九臂记录序逐位恒等（空库 + 无 chat 的
+    /// 安静轮：LLM 五级臂门内静默跳过、纯规则级零素材安静，九臂全
     /// 入臂即记录完整）。回退硬编码序（无记录）/ 臂缺失（名缺席）
     /// 即红；dream 侧改序本测试随 PASS_ORDER 动态跟随。
     #[tokio::test]
@@ -1047,9 +942,9 @@ mod dispatch_lock_tests {
             .unwrap(),
         );
         // 安静轮参数面：chat 双 None（LLM 五级门静默跳过）+ 扫描/
-        // 开关全零（decay 两参 0 整级关、feedback floor 0 关、link
+        // 开关全零（feedback floor 0 关、link
         // top_n 0 关、entity disabled、promote=false、profile=
-        // false）——十臂逐名入臂即返回，零事件零写入零 LLM。
+        // false）——九臂逐名入臂即返回，零事件零写入零 LLM。
         let st = DreamLoop {
             lt: Arc::clone(&lt),
             chats: std::sync::Arc::new(std::sync::RwLock::new(super::DreamChats {
@@ -1061,9 +956,6 @@ mod dispatch_lock_tests {
             audit_on_write: true,
             upgrade_scan: 0,
             merge_scan: 0,
-            decay_soft_days: 0,
-            decay_hard_days: 0,
-            decay_type_days: Default::default(),
             feedback_cfg: crate::DreamFeedbackCfg::default(),
             redact: true,
             profile: false,
@@ -1077,7 +969,6 @@ mod dispatch_lock_tests {
             generalize_confidence_floor: 0.0,
             generalize_require_approval: false,
             promote_dedup_sim: 0.0,
-            quality_sample: 0,
             auto_invalidate: false,
             audit_auto_confidence: None,
         };

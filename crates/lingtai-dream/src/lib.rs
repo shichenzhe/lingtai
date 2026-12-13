@@ -1,4 +1,4 @@
-//! lingtai-dream：L2 离线提炼十 pass。周期调度在 lingtai-server 的
+//! lingtai-dream：L2 离线提炼九 pass。周期调度在 lingtai-server 的
 //! dream_sched，同轮执行序的单点权威 = [`PASS_ORDER`]（cross_check 为
 //! encode 内挂的 on-write 对账钩子，不占独立序位）。
 //!
@@ -9,7 +9,6 @@
 //! | upgrade | [`upgrade_pass`] | episodic → semantic 升格提炼 | `lt:e:` 指针 + `ug:` memo | main |
 //! | merge | [`merge_pass`] | 语义等价对自动归并（早入者归档、后入者保留） | `nm:`/`mj:` memo（含代际水位） | small |
 //! | profile | [`profile_pass`] | 逐 owner（∪ team）画像归纳 | `pf:o:` 水位 | main |
-//! | decay | [`decay_pass`] | 置信度软衰减 + 硬提议入人审 | `decay_cursor` 游标 | 无 LLM（纯规则） |
 //! | feedback | [`feedback::feedback_pass`] | 检索负反馈达阈 → conflict 隔离入人审队列 | `feedback_cursor` 游标 + status 过滤 | 无 LLM（纯规则） |
 //! | link | [`link_pass`] | memory↔memory 无向边生产（规则候选 + LLM 确认） | `lk:o:` 水位（无 embedder 整体 skip） | small（chat 缺席降规则边） |
 //! | entity | [`entity_pass`] | 三元组抽取 + 三级判同落实体图 | `ent:o:` 水位 + `ea:` memo | small |
@@ -19,24 +18,24 @@
 
 /// 提炼 pass 执行序（serve dream_sched 顺序 await 的单点权威；cross_check 为 encode 内挂不在序）
 pub const PASS_ORDER: &[&str] = &[
-    "encode", "audit", "upgrade", "merge", "profile", "decay", "feedback", "link", "entity",
-    "promote", "quality",
+    "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity", "promote",
 ];
 
-/// dream 十 pass 的落库事件 kind（与 [`PASS_ORDER`] 十项按名一一对应，
-/// 常量序=定义序非执行序）。值 = events 表 wire 契约，落库与消费面一律
-/// 引常量勿手抄字面量；encode→decay 五件另被 serve `DREAM_EVENT_KINDS`
-/// 回放白名单同源消费。
+/// dream pass 的落库事件 kind（值 = events 表 wire 契约，落库与消费面一律
+/// 引常量勿手抄字面量；常量序 = 定义序非执行序）。`EVENT_DREAM_DECAY` 与
+/// `EVENT_DREAM_QUALITY` 的 pass 已退役，常量留给存量事件与只读目录。
 pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
 pub const EVENT_DREAM_MERGE: &str = "dream.merge";
+// pass 已退役：常量留给存量事件与只读目录
 pub const EVENT_DREAM_DECAY: &str = "dream.decay";
 pub const EVENT_DREAM_PROFILE: &str = "dream.profile";
 pub const EVENT_DREAM_LINK: &str = "dream.link";
 pub const EVENT_DREAM_ENTITY: &str = "dream.entity";
 pub const EVENT_DREAM_FEEDBACK: &str = "dream.feedback";
 pub const EVENT_DREAM_PROMOTE: &str = "dream.promote";
+// pass 已退役：常量留给存量事件与只读目录
 pub const EVENT_DREAM_QUALITY: &str = "dream.quality";
 
 #[cfg(test)]
@@ -74,7 +73,6 @@ mod event_kind_locks {
 pub mod audit_pass;
 pub mod common;
 pub mod cross_check;
-pub mod decay;
 pub mod encode;
 pub mod entity;
 pub mod feedback;
@@ -82,15 +80,11 @@ pub mod link;
 pub mod merge;
 pub mod profile;
 pub mod promote;
-pub mod quality;
 pub mod redact;
 pub mod upgrade;
 
 pub use audit_pass::{AUDIT_SYSTEM_PROMPT, AuditReport, audit_pass};
 pub use cross_check::{CROSS_CHECK_SYSTEM_PROMPT, Outcome, Verdict, cross_check};
-pub use decay::{
-    DECAY_CURSOR_KEY, DecayReport, DecayThresholds, TypeDecayDays, decay_pass, decay_pass_typed,
-};
 pub use encode::{ENCODE_PROSPECTIVE_ADDENDUM, ENCODE_SYSTEM_PROMPT, EncodeReport, encode_pass};
 pub use entity::{ENTITY_SYSTEM_PROMPT, EntityReport, entity_pass};
 pub use link::{LINK_SYSTEM_PROMPT, LinkReport, link_pass};
@@ -98,9 +92,6 @@ pub use merge::{MERGE_SYSTEM_PROMPT, MergeReport, merge_pass};
 pub use profile::{PROFILE_SYSTEM_PROMPT, ProfileReport, profile_pass};
 pub use promote::{
     GENERALIZE_SYSTEM_PROMPT, L1Rep, L2Rep, PROMOTE_SYSTEM_PROMPT, PromoteReport, promote_pass,
-};
-pub use quality::{
-    QUALITY_STRATA, QUALITY_SYSTEM_PROMPT, QualityReport, StratumCounters, quality_pass,
 };
 pub use upgrade::{UPGRADE_SYSTEM_PROMPT, UpgradeReport, upgrade_pass};
 
@@ -112,8 +103,8 @@ mod pass_order_tests {
         assert_eq!(
             crate::PASS_ORDER,
             &[
-                "encode", "audit", "upgrade", "merge", "profile", "decay", "feedback", "link",
-                "entity", "promote", "quality",
+                "encode", "audit", "upgrade", "merge", "profile", "feedback", "link", "entity",
+                "promote",
             ]
         );
     }

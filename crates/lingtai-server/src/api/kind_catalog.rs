@@ -292,6 +292,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "记忆归并",
         en: "Memory merge",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_DECAY,
         zh: "记忆衰减",
@@ -322,6 +323,7 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "记忆晋升",
         en: "Memory promotion",
     },
+    // pass 已退役：目录项保留，旧事件靠它取标题
     EventKindInfo {
         kind: lingtai_dream::EVENT_DREAM_QUALITY,
         zh: "质量评估",

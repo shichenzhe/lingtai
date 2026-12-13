@@ -29,9 +29,8 @@ pub trait StoreBackend: Send + Sync {
     /// T == at(vK) → v_{K+1} 形态；T < at(v1) → v1 初态），以快照 at 为
     /// 权威序。返回二元组：快照命中 → `Some((Memory, Some(version_no)))`
     /// （version_no 供 REST 面 as_of_version 键）；当前行 →
-    /// `Some((Memory, None))`；未知 id → `None`。盲区：confidence 的
-    /// decay 软级直写不进链；last_accessed_at 排除出语义
-    /// （快照偶然值如实带回）。
+    /// `Some((Memory, None))`；未知 id → `None`。盲区：last_accessed_at
+    /// 排除出语义（快照偶然值如实带回）。
     async fn get_memory_as_of(
         &self,
         id: &str,
@@ -484,8 +483,9 @@ pub trait StoreBackend: Send + Sync {
     ///   计入 counts——tombstone 十一键保持冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
-    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（decay_cursor
-    ///   等全局键、记忆 id 键族）与 owner 迁移前遗留键不清。
+    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（全局游标键如
+    ///   feedback_cursor、历史遗留的 decay_cursor、记忆 id 键族）与
+    ///   owner 迁移前遗留键不清。
     async fn purge_user_data(
         &self,
         username: &str,
@@ -496,39 +496,11 @@ pub trait StoreBackend: Send + Sync {
     /// 随机抽取 `n` 条 active 的 episodic 记忆（`ORDER BY RANDOM() LIMIT n`）。
     async fn random_active_episodic(&self, n: u32) -> anyhow::Result<Vec<Memory>>;
 
-    /// 随机抽取 `n` 条指定 type 的 active 记忆（`random_active_episodic`
-    /// 的分层泛化，spec 2026-12-08-quality-audit：质量分层审计四层
-    /// 抽样入口；无水位每轮独立抽样）。
-    async fn random_active_by_type(&self, mem_type: &str, n: u32) -> anyhow::Result<Vec<Memory>>;
-
     /// 最近修改的 `limit` 条 active episodic 记忆（`ORDER BY modified_at
     /// DESC, id ASC`，与 `list_memories` 同确定性排序）——升级级（dream
     /// upgrade）的扫描窗口：无水位、每轮取最近窗口，无指针/已被
     /// semantic 引用的成员由调用方滤除。
     async fn recent_active_episodic(&self, limit: u32) -> anyhow::Result<Vec<Memory>>;
-
-    /// 衰减级（dream decay）扫描窗口（带 ULID 游标）：
-    /// type ∈ {episodic, semantic, procedural} 且 status = active 且"距上次
-    /// 访问"超 `older_than_days` 天（`last_accessed_at < cutoff`；NULL 回落
-    /// `created_at` 同式）且 id > `after`，至多 `limit` 条。**user/feedback
-    /// 型永不衰减**（铁则）——窗口在 SQL 层即排除；conflict/pending/
-    /// archived 非 active 天然不参与。排序 `id ASC`（ULID 字典序 = 时间序
-    /// ——游标分页键，保证跨轮分页稳定；`after` 为 None 时从头扫）。
-    async fn stale_memories(
-        &self,
-        older_than_days: u64,
-        after: Option<&str>,
-        limit: u32,
-    ) -> anyhow::Result<Vec<Memory>>;
-
-    /// confidence 直写：衰减级高频数值微调的专用写点——
-    /// **不走版本链快照、不刷 modified_at**（进版本链会淹没人工编辑史；
-    /// 刷 modified_at 会把记忆浮回归并/升级窗口并解锁 `nm:`/`mj:` 记忆化
-    /// 水位，制造无谓 LLM 重判。审计由 `dream.decay` 事件聚合承担）。
-    /// confidence 不在 tantivy 索引 schema（索引只收 id/type/scope/status/
-    /// title/body 文本字段），无需索引同步。new_v 须 ∈ [0.0, 1.0]；id 不
-    /// 存在 → NotFound。
-    async fn adjust_confidence(&self, id: &str, new_v: f64) -> anyhow::Result<Memory>;
 
     /// 读取 dream 水位/状态键。
     async fn get_dream_state(&self, key: &str) -> anyhow::Result<Option<String>>;

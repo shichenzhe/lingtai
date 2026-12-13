@@ -2811,7 +2811,7 @@ async fn encode_skips_untrusted_transcripts_watermark_frozen() {
 
 /// A4（M86 T5，spec 2026-11-28）：run 上下文贯穿——set 后 encode 一轮
 /// 的 dream.encode 与 memories.approved（自动批准）事件同带 run_id；
-/// 未 set（CLI 直跑路径语义）与 clear 后无键。十 pass 事件经
+/// 未 set（CLI 直跑路径语义）与 clear 后无键。九 pass 事件经
 /// [`Lingtai::append_event`] 门面单点收编（本测试即锁该接线）。
 #[tokio::test]
 async fn encode_events_carry_run_context() {

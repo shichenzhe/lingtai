@@ -12,7 +12,7 @@
 
 ### 记忆核心
 
-- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——十一 pass 提炼，产出可回滚、全程审计
+- **分层记忆**：离线管线自动把会话蒸馏成结构化记忆——九 pass 提炼，产出可回滚、全程审计
 - **混合检索**：关键词与语义双路融合，可选精排与查询改写（效果见下方评测结果）
 - **记忆 TTL**：每条可设过期时刻，过期自动隐去、数据可逆
 - **到期触发**：约定/待办可挂到期时刻，后台扫描到期提醒、会话启动注入（TTL 的镜像——到点浮现 vs 到点消失）
@@ -132,7 +132,7 @@ lingtai memory get <ULID>          # ULID 取自 memory add 末行 / search 表�
 | 文档 | 内容 |
 |---|---|
 | README.zh-CN.md（本文） | 入口：特性一览 + 评测结果 + 装 / 起 / 接三步 |
-| docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 十一 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
+| docs/architecture.zh-CN.md | 架构全景（含五层架构、检索管线、dream 九 pass 三张图）：五层 / 数据模型（19 表）/ 检索 / 提炼 / 图谱 / 交接 / 晋升 / 安全 / 已知边界 |
 | docs/api.zh-CN.md | 接口全景：REST 82 路由条目 / MCP 14 工具 + skills 供给面 / Web UI：`/app` 工作台（22 页）/ CLI 16 顶层子命令 + 溯源指针族 |
 | docs/configuration.zh-CN.md | 配置全参考：服务端 / 客户端 / `[llm.*]` / `[dream]` / `[search]` / `[ingest]` / `[governance]` 逐键说明 |
 | docs/deployment.zh-CN.md | 部署形态（含拓扑图）：SQLite / PG 三件套 / 单写者守卫 / 快照灾备 / schema 迁移 / 图引擎 |
