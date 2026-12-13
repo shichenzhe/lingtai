@@ -33,6 +33,7 @@ fn sem(title: Option<&str>, body: &str, scope: &str) -> NewMemory {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }
 }
 
@@ -863,6 +864,7 @@ fn rerank_text_plain_is_embed_text() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: "2026-11-21T08:00:00Z".into(),
     };
     for m in [mem(Some("构建约定")), mem(None)] {
         assert_eq!(
@@ -897,6 +899,7 @@ fn rerank_text_meta_appends_event_date_and_tags() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: created_at.into(),
     };
     assert_eq!(
         SearchEngine::rerank_text(

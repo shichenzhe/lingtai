@@ -1047,6 +1047,7 @@ fn parse_items(
             // fail-open 在 encode_owner 消费面，见 [`normalize_or_drop_trigger_at`]）
             trigger_at: it.trigger_at,
             fired_at: None,
+            occurred_at: None,
         };
         if let Err(e) = m.validate() {
             // 逐条容错：validate 失败按坏条跳过计（不再拖垮整批）
@@ -1648,6 +1649,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         // 合法 Z 形态 → 纳秒定长串
         let mut m = item();

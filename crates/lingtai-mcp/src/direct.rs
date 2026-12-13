@@ -223,6 +223,7 @@ impl DirectBackend {
                 trigger_at: None,
                 expires_at: None,
                 fired_at: None,
+                occurred_at: None,
             };
             let m = self
                 .lt
@@ -651,6 +652,7 @@ impl MemoryBackend for DirectBackend {
             expires_at: req.expires_at,
             // 写入面恒 None（wire 不暴露——fire 由存储层扫描循环独占落账）
             fired_at: None,
+            occurred_at: None,
         };
         // 用户写入面自动审（governance auto_approve）：policy 注入时走
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending

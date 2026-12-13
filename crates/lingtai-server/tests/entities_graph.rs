@@ -78,6 +78,7 @@ async fn add_mem_opt_ttl(
         expires_at: expires_at.map(str::to_string),
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()

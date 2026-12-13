@@ -2368,6 +2368,7 @@ async fn preset_old(lt: &Lingtai, body: &str) -> lingtai_types::model::Memory {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()

@@ -1984,6 +1984,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap();

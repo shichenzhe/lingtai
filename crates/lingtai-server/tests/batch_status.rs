@@ -56,6 +56,7 @@ async fn add_pending(lt: &Arc<Lingtai>, n: usize, scope: &str) -> Vec<String> {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();

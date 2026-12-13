@@ -100,6 +100,7 @@ async fn active_memory(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -290,6 +291,7 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     };
     let m = lt.add(old.clone()).await.unwrap();
     old.sources = m.sources.clone(); // 落库侧指针形态以实际为准
@@ -602,6 +604,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -854,6 +857,7 @@ async fn new_format_memory(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -1015,6 +1019,7 @@ async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1085,6 +1090,7 @@ async fn new_format_memory_in_scope(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()

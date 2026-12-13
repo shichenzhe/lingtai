@@ -274,6 +274,7 @@ pub async fn audit_pass(
                                     expires_at: None,
                                     trigger_at: None,
                                     fired_at: None,
+                                    occurred_at: None,
                                 })
                                 .await?;
                             // （spec §B1）：自动批准审计事件——新条逐条
@@ -616,6 +617,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
         }
     }
 

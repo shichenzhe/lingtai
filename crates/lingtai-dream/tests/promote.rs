@@ -108,6 +108,7 @@ async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Mem
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -1480,6 +1481,7 @@ async fn editing_original_rejudges_after_decline_memo() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             },
             "alice",
             "编辑救回：从个人偏好改写为团队流程",

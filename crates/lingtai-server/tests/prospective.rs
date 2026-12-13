@@ -111,6 +111,7 @@ async fn seed_trigger_row(
         expires_at: None,
         trigger_at: Some(trigger_at.into()),
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -444,6 +445,7 @@ async fn rest_stats_prospective_segment_and_dream_five_keys() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap();
@@ -575,6 +577,7 @@ async fn upsert_prospective_two_keys_three_state_semantics() {
             expires_at: None,
             trigger_at: Some("2030-01-01T00:00:00Z".into()),
             fired_at: Some("2026-11-01T00:00:00Z".into()),
+            occurred_at: None,
         })
         .await
         .unwrap();

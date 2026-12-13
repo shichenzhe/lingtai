@@ -453,12 +453,13 @@ echo "== C) 两后端等价抽检（同输入序列 → REST 响应逐字段一�
 if [ -z "$PG_DSN" ]; then
   echo "SKIP(C 等价抽检): LINGTAI_ACCEPT_PG_DSN 未设（需两后端同时在线），段 C 跳过"
 else
-  # 逐字段 diff：剔除 id/modified_at（两库各自生成 ULID 与写入时刻，且 PG 微秒/
-  # SQLite 纳秒精度差——T3 已记录；其余字段须完全一致）
+  # 逐字段 diff：剔除 id/modified_at/occurred_at（两库各自生成 ULID 与写入时刻，且 PG 微秒/
+  #  SQLite 纳秒精度差——T3 已记录；occurred_at 缺省 = 各自的写入时刻，显式设值的
+  #  跨后端等价由 store 双后端矩阵用例锁；其余字段须完全一致）
   cat > "$WORK/eqdiff.py" <<'PY'
 import json, sys
 
-DROP = ("id", "modified_at")
+DROP = ("id", "modified_at", "occurred_at")
 
 def norm(path):
     with open(path, encoding="utf-8") as f:
@@ -478,7 +479,7 @@ PY
   cat > "$WORK/eqdiff-list.py" <<'PY'
 import json, sys
 
-DROP = ("id", "modified_at")
+DROP = ("id", "modified_at", "occurred_at")
 
 def norm_set(path):
     with open(path, encoding="utf-8") as f:

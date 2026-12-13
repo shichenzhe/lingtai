@@ -64,6 +64,7 @@ impl SqliteStore {
     /// 不被复活（复活的唯一正门是 [`SqliteStore::rollback_memory`]）。携带的
     /// status 与行一致（archived→archived）则照常放行，watch upsert 对已
     /// 归档文件条目的更新依赖此语义。
+    /// occurred_at：None = 保留库内现值（COALESCE），Some = 设值。
     pub(crate) fn update_memory(
         &self,
         id: &str,
@@ -83,7 +84,7 @@ impl SqliteStore {
         let n = tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
              status = ?6, tags = ?7, sources = ?8, modified_at = ?9, expires_at = ?10, \
-             trigger_at = ?11, fired_at = ?12 \
+             trigger_at = ?11, fired_at = ?12, occurred_at = COALESCE(?14, occurred_at) \
              WHERE id = ?13 AND NOT (status = 'archived' AND ?6 != 'archived')",
             params![
                 m.type_.as_str(),
@@ -98,7 +99,8 @@ impl SqliteStore {
                 m.expires_at,
                 m.trigger_at,
                 m.fired_at,
-                id
+                id,
+                m.occurred_at
             ],
         )?;
         if n == 0 {
@@ -457,8 +459,9 @@ impl SqliteStore {
     }
 
     /// 回滚到指定版本：同一事务内先把当前行快照入版本链（version_no 续增，
-    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status 与
-    /// created_at；modified_at 刷新为当前时间）。版本不存在 → NotFound。
+    /// reason 注明回滚目标），再用该版本快照整体覆盖内容字段（含 status、
+    /// created_at 与 occurred_at（快照缺键则保留现值）；modified_at 刷新为
+    /// 当前时间）。版本不存在 → NotFound。
     pub(crate) fn rollback_memory(
         &self,
         id: &str,
@@ -487,7 +490,8 @@ impl SqliteStore {
             .with_context(|| format!("parse version snapshot of memory {id} v{version_no}"))?;
         tx.execute(
             "UPDATE memories SET type = ?1, scope = ?2, title = ?3, body = ?4, confidence = ?5, \
-             status = ?6, tags = ?7, sources = ?8, created_at = ?9, modified_at = ?10 WHERE id = ?11",
+             status = ?6, tags = ?7, sources = ?8, created_at = ?9, modified_at = ?10, \
+             occurred_at = COALESCE(?12, occurred_at) WHERE id = ?11",
             params![
                 MemoryType::from_str(&s.r#type)?.as_str(),
                 s.scope,
@@ -499,7 +503,8 @@ impl SqliteStore {
                 serde_json::to_string(&s.sources)?,
                 s.created_at,
                 now,
-                id
+                id,
+                s.occurred_at
             ],
         )?;
         let updated =
@@ -565,6 +570,7 @@ impl SqliteStore {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -624,6 +630,7 @@ impl SqliteStore {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_row(&tx, &proposal)?;
@@ -829,12 +836,12 @@ impl SqliteStore {
 }
 
 /// memories 表查询列（顺序与 [`row_to_memory`] 的索引对应；`expires_at`
-/// （v21）与 `trigger_at`/`fired_at`（v25）列尾——所有
+/// （v21）与 `trigger_at`/`fired_at`（v25）与 `occurred_at`（v28）列尾——所有
 /// memories SELECT 统一经 [`MEMORY_COLS`] 单点附带，与 transcripts 的
 /// owner/purged_at 列尾惯例同族）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
-                           trigger_at, fired_at";
+                           trigger_at, fired_at, occurred_at";
 
 /// 列表/计数/facet 共用的 MemQuery 装配 + WHERE 构造（单源
 /// [`query_ir::build_memories_where`]——谓词栈三消费面完全同栈）。
@@ -898,14 +905,18 @@ pub(super) fn sv_binds(ir_binds: &[crate::query_ir::BoundArg]) -> Vec<rusqlite::
 /// INSERT 一行记忆并返回带 id/时间戳的 Memory（自 add_memory 抽出
 /// 供提案行复用；调用方持锁形态自由——`&Connection` 对 `&Transaction`
 /// 皆可，Transaction Deref 到 Connection）。写入列与返回值同 add_memory
-/// 旧实现逐字节一致（零漂移）。
+/// 一致（含 occurred_at 缺省 = 创建时刻）。
 pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Result<Memory> {
     let id = new_ulid();
     let now = now_rfc3339();
+    // 缺省（None）= 创建时刻：与 created_at 同一个 now，导出面据此
+    // 判「发生时间 ≠ 创建时间才写键」不误判
+    let occurred_at = m.occurred_at.clone().unwrap_or_else(|| now.clone());
     conn.execute(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14)",
+         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \
+         fired_at, occurred_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13, ?14, ?15)",
         params![
             id,
             m.type_.as_str(),
@@ -921,6 +932,7 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
             m.expires_at,
             m.trigger_at,
             m.fired_at,
+            occurred_at
         ],
     )?;
     Ok(Memory {
@@ -939,6 +951,7 @@ pub(crate) fn insert_memory_row(conn: &Connection, m: &NewMemory) -> anyhow::Res
         expires_at: m.expires_at.clone(),
         trigger_at: m.trigger_at.clone(),
         fired_at: m.fired_at.clone(),
+        occurred_at,
     })
 }
 
@@ -1007,6 +1020,7 @@ pub(crate) fn memory_snapshot_json(m: &Memory) -> anyhow::Result<String> {
         "created_at": m.created_at,
         "modified_at": m.modified_at,
         "last_accessed_at": m.last_accessed_at,
+        "occurred_at": m.occurred_at,
     })
     .to_string())
 }
@@ -1024,11 +1038,14 @@ pub(crate) struct SnapshotRow {
     pub(crate) tags: Vec<String>,
     pub(crate) sources: Vec<String>,
     pub(crate) created_at: String,
+    /// 业务发生时间：缺键（列落地前的旧 12 键快照）→ None = 回滚保留现值。
+    #[serde(default)]
+    pub(crate) occurred_at: Option<String>,
 }
 
 /// [`memory_snapshot_json`] 产物的全量读取（as-of 读用）：rollback 的
-/// [`SnapshotRow`] 只取 9 字段（id/modified_at/last_accessed_at 不参与
-/// 覆盖），as-of 需 12 键全行——独立全解析。必填键缺失或类型不符 →
+/// [`SnapshotRow`] 只取 10 字段（id/modified_at/last_accessed_at 不参与
+/// 覆盖），as-of 需 13 键全行——独立全解析。必填键缺失或类型不符 →
 /// `Invalid`（防脏数据静默成空行）；title / last_accessed_at 为可空键
 /// （null 容忍 → None）；tags / sources 缺席容忍为空 Vec。type/status 走
 /// `from_str`（坏枚举串 → Invalid）。pub(crate)：pg.rs 复用——跨后端
@@ -1040,6 +1057,7 @@ pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
             anyhow::Error::new(CoreError::Invalid(format!("快照缺必填键或非字符串：`{k}`")))
         })
     };
+    let created_at = req("created_at")?.to_string();
     Ok(Memory {
         id: req("id")?.to_string(),
         type_: MemoryType::from_str(req("type")?)?,
@@ -1064,14 +1082,20 @@ pub(crate) fn parse_snapshot_full(s: &str) -> anyhow::Result<Memory> {
             v.get("sources").cloned().unwrap_or(serde_json::Value::Null),
         )
         .unwrap_or_default(),
-        created_at: req("created_at")?.to_string(),
+        created_at: created_at.clone(),
+        // 缺键（列落地前的旧 12 键快照）回落快照 created_at——与行读出面同口径
+        occurred_at: v
+            .get("occurred_at")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(created_at.as_str())
+            .to_string(),
         modified_at: req("modified_at")?.to_string(),
         last_accessed_at: v
             .get("last_accessed_at")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         expires_at: None,
-        // 快照 JSON 只携 12 键（expires_at/trigger_at 同款不随快照
+        // 快照 JSON 携 13 键（expires_at/trigger_at/fired_at 不随快照
         // 走）——trigger/fired 是「活」状态非版本化内容，rollback 不还原
         // （触发周期随回滚归零，与 TTL 位随回滚归永续同口径）。
         trigger_at: None,
@@ -1085,6 +1109,7 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
     let status_s: String = r.get(6)?;
     let tags_s: String = r.get(7)?;
     let sources_s: String = r.get(8)?;
+    let created_at: String = r.get(9)?;
     Ok(Memory {
         id: r.get(0)?,
         type_: MemoryType::from_str(&type_s).map_err(|e| from_sql_conv(1, e))?,
@@ -1097,11 +1122,13 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
             .map_err(|e| from_sql_conv(7, CoreError::Invalid(format!("bad tags json: {e}"))))?,
         sources: serde_json::from_str(&sources_s)
             .map_err(|e| from_sql_conv(8, CoreError::Invalid(format!("bad sources json: {e}"))))?,
-        created_at: r.get(9)?,
+        created_at: created_at.clone(),
         modified_at: r.get(10)?,
         last_accessed_at: r.get(11)?,
         expires_at: r.get(12)?,
         trigger_at: r.get(13)?,
         fired_at: r.get(14)?,
+        // NULL（缺值行）回落 created_at——读出面恒有值
+        occurred_at: r.get::<_, Option<String>>(15)?.unwrap_or(created_at),
     })
 }

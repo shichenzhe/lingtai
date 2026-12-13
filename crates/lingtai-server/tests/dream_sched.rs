@@ -233,6 +233,7 @@ async fn dream_scheduler_runs_audit_after_encode_same_tick() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -372,6 +373,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();
@@ -392,6 +394,7 @@ async fn dream_scheduler_runs_upgrade_and_reconciles_after_audit() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -546,6 +549,7 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();
@@ -660,6 +664,7 @@ async fn dream_scheduler_runs_profile_after_merge() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -760,6 +765,7 @@ async fn dream_scheduler_profile_off_skips() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap();

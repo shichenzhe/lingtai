@@ -1946,6 +1946,7 @@ async fn factory_pg_backend_integration_env_gated() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();

@@ -26,6 +26,7 @@ async fn active(lt: &Lingtai, scope: &str) -> Memory {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -53,6 +54,7 @@ fn default_episodic(scope: &str) -> NewMemory {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }
 }
 

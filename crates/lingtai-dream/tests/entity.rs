@@ -32,6 +32,7 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -589,6 +590,7 @@ async fn pending_memory_not_scanned_until_active() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -639,6 +641,7 @@ async fn pending_memory_not_scanned_until_active() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     };
     lt.update(&p.id, &activated, "human", "test approve")
         .await
