@@ -571,9 +571,9 @@ pub struct EvalArgs {
     /// 检索命中的 touch_accessed 回写互相污染 recency 底账）
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
-    /// 播种/复用完成后、首查询前的边集收敛等待上限秒数（GET
-    /// /api/graph?seed=&hops=1 轮询，5s 间隔，读数连续两个间隔不变即
-    /// 收敛；0=不等待）
+    /// 播种/复用完成后、首查询前的 encode 收敛等待上限秒数（只对
+    /// --sow pipeline 生效：轮询 dream.encode 累计扫描数至播种段数，5s 间隔；
+    /// 0=不等待）
     #[arg(long, default_value_t = 0)]
     pub warmup_secs: u64,
     /// PG 评测库 DSN：eval 临时 serve 起在

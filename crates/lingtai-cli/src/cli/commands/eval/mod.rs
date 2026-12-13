@@ -56,10 +56,10 @@ use report::{
 };
 use seeding::{
     adopt_pipeline_note, adopt_skip_note, fetch_vectors, heterogenize_corpus, load_seed_map,
-    memory_count, save_seed_map, seed_store, transcript_count,
+    memory_count, save_seed_map, seed_store, transcript_count, warmup_memory_note,
 };
 use serve_infra::{free_port, log_tail, serve_toml, shallow_backend, shutdown_child, wait_ready};
-use warmup::{warmup_converge, warmup_encode_converge};
+use warmup::warmup_encode_converge;
 
 /// eval 子命令入口：数据集来源二选一（--dataset-file 外部文件 / 缺省
 /// synth 套件；clap 已保证互斥与缺省零漂移）→ 校验参数 → 自建 tokio
@@ -325,8 +325,8 @@ fn skip_summary_line(count: usize, first_example: &str) -> String {
 /// `--data-dir`：给出且含可解析 seed-map 时复用预热库——**跳过播种
 /// /adopt/异质化三段**（时间戳与 confidence 是 recency/confidence A/B 的
 /// 旋钮面，复用库上重放会漂移；ids 读自 seed-map）；首跑播种后写
-/// seed-map。`--warmup-secs > 0`：播种/复用完成后、首查询前轮询
-/// /api/graph 边集至收敛或上限（见 [`warmup_converge`]）。
+/// seed-map。`--warmup-secs > 0`：管线臂在播种/复用完成后、首查询前
+/// 等 dream encode 累计扫描数到目标（见 [`warmup_encode_converge`]）；记忆臂不等。
 ///
 /// `qa`（`--qa-judge`）：QA-judge 链的 chat 上下文；Some 时先过
 /// [`ensure_qa_answers`] 前置守卫（**有效 answer 为 0** 不跑评测——
@@ -550,15 +550,14 @@ async fn eval_body_sow(
     };
 
     // warmup 收敛等待（--warmup-secs）：复用/播种两路径之后、首查询前。
-    // pipeline 臂换 encode 收敛（dream.encode 段扫描数两间隔持平
-    //——D/H 臂 encode 蒸馏的等待面；memory 臂沿边集收敛零改动）
+    // 只有管线臂等（dream.encode 累计扫描数到目标）；记忆臂没有可等的
+    // 对象——给了预算就明说一句，不静默忽略
     if warmup_secs > 0 {
-        match sow {
-            SowMode::Pipeline => {
-                let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
-                warmup_encode_converge(backend, warmup_secs, target).await?
-            }
-            SowMode::Memory => warmup_converge(backend, &ids, warmup_secs).await?,
+        if let SowMode::Pipeline = sow {
+            let target = pipe.as_ref().map(|p| p.segments.len()).unwrap_or(0);
+            warmup_encode_converge(backend, warmup_secs, target).await?
+        } else {
+            eprintln!("{}", warmup_memory_note(warmup_secs));
         }
     }
 
@@ -1099,7 +1098,7 @@ async fn eval_body_sow(
 /// 见 [`ReportOrigin`]）。serve 子进程 = 自身二进制（生产路径零漂移）；
 /// 测试注入见 [`run_eval_with_bin`]。`data_dir`（--data-dir）给出时
 /// 作为 serve 数据目录（跨臂复用预热库，跑完不删）；`warmup_secs` 见
-/// [`warmup_converge`]；`qa`（--qa-judge）见 [`eval_body`]。
+/// [`warmup_encode_converge`]；`qa`（--qa-judge）见 [`eval_body`]。
 #[allow(clippy::too_many_arguments)]
 async fn run_eval(
     dataset: &Dataset,

@@ -327,8 +327,7 @@ pub(super) async fn qa_generate(
 }
 
 /// QA-judge 进度行（每 [`QA_PROGRESS_EVERY`] 查询 eprintln；stdout 是
-/// 数据通道，进度走 stderr——纯函数化供测试锁，warmup_summary_line
-/// 同款先例）。
+/// 数据通道，进度走 stderr——纯函数化供测试锁）。
 pub(super) fn qa_progress_line(done: usize, total: usize) -> String {
     format!("qa-judge: {done}/{total} done")
 }
