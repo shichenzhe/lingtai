@@ -214,10 +214,16 @@ fn lock_is_exclusive_and_released_with_the_handle() {
     assert!(first.is_some());
     assert!(spool.lock().unwrap().is_none(), "第二个投递进程拿不到锁");
     drop(first);
-    assert!(
-        spool.lock().unwrap().is_some(),
-        "句柄释放即解锁（进程崩溃同理）"
-    );
+    // macOS 上关掉持锁的句柄后，紧接着重开取锁偶尔仍被拒（整套跑 90 次见过
+    // 1 次，内核的解锁晚几微秒）——等到解开为止，上限 2 秒
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while spool.lock().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "句柄释放即解锁（进程崩溃同理）"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// 后台投递进程的命令行带上 `--config`——否则 `--spawn --config` 静默无效。
