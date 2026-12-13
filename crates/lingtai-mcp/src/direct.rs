@@ -729,52 +729,7 @@ impl MemoryBackend for DirectBackend {
         Ok(to_dto(&m))
     }
 
-    /// 检索反馈信号：门序同提案两件（取目标 → not found → owner
-    /// 门——复用 [`Self::ensure_operator_scope`]，feedback 是信号非内容写
-    /// 但同照 owner 门防跨库探测）→ 门面 [`Lingtai::feedback`] 单点落
-    /// events（actor="agent"——MCP 面 actor 恒 agent；枚举校验/在场兜底
-    /// 在门面）。DRY 委托 [`Self::feedback_as`] 的 `None` 形态
-    /// （同 edit 收口）。
-    async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-    ) -> Result<()> {
-        self.feedback_as(memory_id, signal, query, rank, source, None)
-            .await
-    }
-
-    /// 身份感知检索反馈覆写：operator 语义同
-    /// [`Self::propose_edit_as`]（effective_owner 门——非超管本人库反馈
-    /// 可用，F-1 缺口闭合含 memory_feedback；actor 恒 "agent"）。
-    async fn feedback_as(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-        operator: Option<&str>,
-    ) -> Result<()> {
-        let m = self.lt.get(memory_id).await?;
-        let m = m.ok_or_else(|| CoreError::Invalid(format!("memory {memory_id} not found")))?;
-        self.ensure_operator_scope(memory_id, &m.scope, operator)?;
-        self.lt
-            .feedback(
-                memory_id,
-                signal,
-                query,
-                rank,
-                source,
-                operator.unwrap_or("agent"),
-            )
-            .await
-    }
-
-    /// （spec §六）ack 消费确认：门序同提案/反馈族（取目标 →
+    /// （spec §六）ack 消费确认：门序同提案族（取目标 →
     /// not found → owner 门 [`Self::ensure_operator_scope`]）→ store
     /// [`StoreBackend::ack_trigger`] 单事务（双字段归零 + `memory.ack`
     /// 事件，actor = `operator.unwrap_or("agent")`——联动同款，

@@ -824,14 +824,14 @@ mod m76_direct_clamp_tests {
         );
     }
 
-    /// 矩阵 7（A 分面目标行钳制）：memory_edit/memory_deprecate/memory_feedback
-    /// 三工具非超管 + 他人目标行 → invalid_params「身份钳制」；本人目标
-    /// 行 → 提案落行/反馈落 events 正常（配置 owner 对齐会话身份的部署
+    /// 矩阵 7（A 分面目标行钳制）：memory_edit/memory_deprecate
+    /// 两工具非超管 + 他人目标行 → invalid_params「身份钳制」；本人目标
+    /// 行 → 提案落行正常（配置 owner 对齐会话身份的部署
     /// 形态——direct 面 ensure_operator_scope 是配置 owner 自查，与身份
     /// 门正交；超管/None 对配置 owner 域行为不变，既有 tests/direct.rs
     /// M51 组照绿承担）。
     #[tokio::test]
-    async fn propose_and_feedback_target_clamps() {
+    async fn propose_target_clamps() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
         // 配置 owner=bob（对齐会话身份——本人目标行的正臂走通两道门）
@@ -848,7 +848,7 @@ mod m76_direct_clamp_tests {
         let mine = seed(&lt, "personal:bob", "bob 目标行。", vec![]).await;
         let bob = id("bob", false);
 
-        // 三工具各一臂：他人目标 → 拒
+        // 两工具各一臂：他人目标 → 拒
         assert_clamped(
             srv.memory_edit(
                 Parameters(MemoryEditParams {
@@ -874,22 +874,8 @@ mod m76_direct_clamp_tests {
             .await,
             "memory_deprecate 他人目标",
         );
-        assert_clamped(
-            srv.memory_feedback(
-                Parameters(MemoryFeedbackParams {
-                    memory_id: alice_mem.id.clone(),
-                    signal: "adopted".into(),
-                    query: None,
-                    rank: None,
-                    source: None,
-                }),
-                bob.clone(),
-            )
-            .await,
-            "memory_feedback 他人目标",
-        );
 
-        // 正臂：本人目标 → 提案 pending + lt:edit: 指针；反馈落 events
+        // 正臂：本人目标 → 提案 pending + lt:edit: 指针
         let prop = srv
             .memory_edit(
                 Parameters(MemoryEditParams {
@@ -899,38 +885,21 @@ mod m76_direct_clamp_tests {
                     tags: None,
                     confidence: None,
                 }),
-                bob.clone(),
+                bob,
             )
             .await
             .unwrap()
             .0;
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", mine.id)]);
-        srv.memory_feedback(
-            Parameters(MemoryFeedbackParams {
-                memory_id: mine.id.clone(),
-                signal: "adopted".into(),
-                query: Some("钳制矩阵查询".into()),
-                rank: None,
-                source: None,
-            }),
-            bob,
-        )
-        .await
-        .unwrap();
+        // M80：actor 身份联动——非超管会话的提案事件 actor = 会话
+        // 用户名 bob（审计可追。四元组 (id, kind, actor, at)——actor 是 .2）
         let events = lt.store.list_recent_events(10).await.unwrap();
-        assert!(
-            events.iter().any(|e| e.1 == "memory.feedback"),
-            "反馈信号落 events：{events:?}"
-        );
-        // M80：actor 身份联动——非超管会话的 feedback 事件 actor = 会话
-        // 用户名 bob（不再是恒 "agent"；审计可追。四元组 (id, kind,
-        // actor, at)——actor 是 .2）
-        let fb_ev = events
+        let prop_ev = events
             .iter()
-            .find(|e| e.1 == "memory.feedback")
-            .expect("feedback 事件在场");
-        assert_eq!(fb_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
+            .find(|e| e.1 == "memory.edit_proposed")
+            .expect("提案事件在场");
+        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
     }
 }
 
@@ -939,9 +908,9 @@ mod m76_direct_clamp_tests {
 /// direct 集成矩阵（形态同 [`m76_direct_clamp_tests`]：直调工具方法
 /// 消费面）：F-1 部署形态（配置 owner="default"——`[dream] default_user`
 /// 缺省未与账号对齐）下，非超管会话身份对**本人库**目标行的
-/// memory_edit/memory_deprecate/memory_feedback 三工具可用（此前被
-/// 配置 owner 自查门拒 "outside operator scope"，「被钳制可用」对
-/// 3/8 工具不成立）；他人库仍拒（行级门不变）。现状锚：无
+/// memory_edit/memory_deprecate 两工具可用（此前被
+/// 配置 owner 自查门拒 "outside operator scope"，「被钳制可用」一度
+/// 不成立）；他人库仍拒（行级门不变）。现状锚：无
 /// 身份/超管仍按配置 owner 域判（配置门原样零漂移——超管只免身份钳制
 /// 面，operator 门语义不变）。
 #[cfg(test)]
@@ -1031,18 +1000,16 @@ mod m78_operator_gate_tests {
     }
 
     /// F-1 缺口闭合锚（R-M78-2/3）：配置 owner="default" 未对齐部署下，
-    /// 非超管 bob 会话身份对本人库 personal:bob 目标行三工具全 ✓
+    /// 非超管 bob 会话身份对本人库 personal:bob 目标行两工具全 ✓
     /// （operator 门身份感知——effective_owner=会话 bob，不再被配置
-    /// owner 自查门拒）；他人库 personal:alice 三工具全拒（工具层行级
+    /// owner 自查门拒）；他人库 personal:alice 两工具全拒（工具层行级
     /// 门先于 backend，M76 A 分面不变）。
     #[tokio::test]
     async fn operator_gate_identity_aware() {
         let (srv, lt, _dir) = server().await;
-        // 三条本人行：edit/deprecate 各一（提案单开互斥，一目标一行）；
-        // feedback 不产提案，独立行保持清晰
+        // 两条本人行：edit/deprecate 各一（提案单开互斥，一目标一行）
         let edit_row = seed(&lt, "personal:bob", "m78 本人 edit 目标行。").await;
         let dep_row = seed(&lt, "personal:bob", "m78 本人 deprecate 目标行。").await;
-        let fb_row = seed(&lt, "personal:bob", "m78 本人 feedback 目标行。").await;
         let alice_row = seed(&lt, "personal:alice", "m78 他人目标行。").await;
         let bob = id("bob", false);
 
@@ -1063,12 +1030,16 @@ mod m78_operator_gate_tests {
             .0;
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:edit:{}", edit_row.id)]);
-        // M80：actor 身份联动——非超管会话的提案 actor = 会话用户名
-        //（审计可追；库行回查取真实落值非 DTO 投影）
         let row = lt.get(&prop.id).await.unwrap().expect("提案行落库");
         assert_eq!(row.body, "m78 身份感知修正正文。");
-        // actor 不在 MemoryDto 面——经 events 流断言（提案落 user 无事件，
-        // 以 feedback 事件 actor 断言联动；此处先锁提案行为面）
+        // M80：actor 身份联动——非超管会话的提案事件 actor = 会话用户名
+        //（审计可追；四元组 (id, kind, actor, at)——actor 是 .2）
+        let events = lt.store.list_recent_events(10).await.unwrap();
+        let prop_ev = events
+            .iter()
+            .find(|e| e.1 == "memory.edit_proposed")
+            .expect("提案事件在场");
+        assert_eq!(prop_ev.2, "bob", "事件 actor = 会话用户名（M80 联动）");
 
         // deprecate：本人库提案落行（lt:deprecate: 指针）
         let prop = srv
@@ -1085,26 +1056,7 @@ mod m78_operator_gate_tests {
         assert_eq!(prop.status, "pending");
         assert_eq!(prop.sources, vec![format!("lt:deprecate:{}", dep_row.id)]);
 
-        // feedback：本人库反馈落 events
-        srv.memory_feedback(
-            Parameters(MemoryFeedbackParams {
-                memory_id: fb_row.id.clone(),
-                signal: "adopted".into(),
-                query: Some("m78 身份感知查询".into()),
-                rank: None,
-                source: None,
-            }),
-            bob.clone(),
-        )
-        .await
-        .unwrap();
-        let events = lt.store.list_recent_events(10).await.unwrap();
-        assert!(
-            events.iter().any(|e| e.1 == "memory.feedback"),
-            "反馈信号落 events：{events:?}"
-        );
-
-        // 他人库三工具全拒（M76 A 分面行级门——身份钳制文案不变）
+        // 他人库两工具全拒（M76 A 分面行级门——身份钳制文案不变）
         assert_clamped(
             srv.memory_edit(
                 Parameters(MemoryEditParams {
@@ -1125,24 +1077,10 @@ mod m78_operator_gate_tests {
                     id: alice_row.id.clone(),
                     reason: "越权废弃。".into(),
                 }),
-                bob.clone(),
-            )
-            .await,
-            "memory_deprecate 他人目标",
-        );
-        assert_clamped(
-            srv.memory_feedback(
-                Parameters(MemoryFeedbackParams {
-                    memory_id: alice_row.id.clone(),
-                    signal: "adopted".into(),
-                    query: None,
-                    rank: None,
-                    source: None,
-                }),
                 bob,
             )
             .await,
-            "memory_feedback 他人目标",
+            "memory_deprecate 他人目标",
         );
     }
 

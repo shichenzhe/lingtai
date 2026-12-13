@@ -168,11 +168,13 @@ pub(crate) const KIND_CATALOG: &[EventKindInfo] = &[
         zh: "弃用提案已应用",
         en: "Deprecation applied",
     },
+    // 种类已退役：目录项保留，旧事件仍可按种类筛选
     EventKindInfo {
         kind: lingtai_memory::events::EVENT_MEMORY_FEEDBACK,
         zh: "检索反馈",
         en: "Search feedback",
     },
+    // 种类已退役：目录项保留，旧事件仍可按种类筛选
     EventKindInfo {
         kind: lingtai_memory::events::EVENT_MEMORY_EXPOSED,
         zh: "检索曝光",

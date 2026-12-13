@@ -28,12 +28,14 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     lingtai_memory::events::EVENT_MEMORIES_ADDED,
     lingtai_memory::events::EVENT_MEMORIES_APPROVED,
     lingtai_memory::events::EVENT_MEMORIES_INVALIDATED,
-    // memory 提案/反馈/曝光/到期域（due/ack 经 events 模块 pub use）
+    // memory 提案/曝光/到期域（due/ack 经 events 模块 pub use）
     lingtai_memory::events::EVENT_MEMORY_EDIT_PROPOSED,
     lingtai_memory::events::EVENT_MEMORY_EDIT_APPLIED,
     lingtai_memory::events::EVENT_MEMORY_DEPRECATE_PROPOSED,
     lingtai_memory::events::EVENT_MEMORY_DEPRECATE_APPLIED,
+    // 种类已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_memory::events::EVENT_MEMORY_FEEDBACK,
+    // 种类已退役：白名单项保留，旧事件仍可按种类筛选
     lingtai_memory::events::EVENT_MEMORY_EXPOSED,
     lingtai_memory::events::EVENT_MEMORY_DUE,
     lingtai_memory::events::EVENT_MEMORY_ACK,

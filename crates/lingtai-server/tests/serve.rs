@@ -3237,9 +3237,9 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         .await
         .unwrap();
 
-    // 自动批质量三键语料（additive auto_review 段）：reason 前缀
+    // 自动批质量两键语料（additive auto_review 段）：reason 前缀
     // `auto:confidence` 才计入（dream 管道的 `auto: encode` 等不混入）；
-    // 01AUTO 被矛盾打开 + 被负反馈，01AUTO2 无任何后续信号（早于 probes
+    // 01AUTO 被矛盾打开，01AUTO2 无任何后续信号（早于 probes
     // ——不抢 events_tail 头部）
     lt.store
         .append_event(&NewEvent {
@@ -3275,84 +3275,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         })
         .await
         .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:hjx".into(),
-            payload: serde_json::json!({"memory_id": "01AUTO", "signal": "rejected"}),
-        })
-        .await
-        .unwrap();
-    // 反馈隔离回流语料（additive feedback 段）：一条 trigger=feedback 的
-    // opened（left=01FB）+ 一条无 trigger 的 opened（audit 面，不计）+
-    // 一条 resolved（confirm 01FB）+ rejected 带 query（两条同 query 去重
-    // 一条 + 一条 null query 不计）
-    lt.store
-        .append_event(&NewEvent {
-            kind: "conflicts.opened".into(),
-            actor: "dream".into(),
-            payload: serde_json::json!({
-                "conflict_id": "cf01", "left": "01FB", "right": null,
-                "kind": "audit_unverifiable", "trigger": "feedback"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "conflicts.opened".into(),
-            actor: "dream".into(),
-            payload: serde_json::json!({
-                "conflict_id": "cf02", "left": "01AUDIT", "right": null,
-                "kind": "audit_unverifiable"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "conflicts.resolved".into(),
-            actor: "human:hjx".into(),
-            payload: serde_json::json!({
-                "conflict_id": "cf01", "action": "confirm", "keep": null
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:alice".into(),
-            payload: serde_json::json!({
-                "memory_id": "01FB", "signal": "rejected", "query": "部署流程怎么走"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:bob".into(),
-            payload: serde_json::json!({
-                "memory_id": "01FB", "signal": "rejected", "query": "部署流程怎么走"
-            }),
-        })
-        .await
-        .unwrap();
-    lt.store
-        .append_event(&NewEvent {
-            kind: "memory.feedback".into(),
-            actor: "human:carol".into(),
-            payload: serde_json::json!({
-                "memory_id": "01OTHER", "signal": "rejected", "query": null
-            }),
-        })
-        .await
-        .unwrap();
     // 失效摘要语料（additive invalidation 段，M101 A5-4/C4）：dream 三落款
-    // 前缀各一 + 非 dream actor 同前缀不混入 + veto 否决恢复一；
-    // 01FB2 同时是 feedback 段 quarantined 扩口径（invalidated 两源合计）的
-    // 第二源语料
+    // 前缀各一 + 非 dream actor 同前缀不混入 + veto 否决恢复一
     lt.store
         .append_event(&NewEvent {
             kind: "memories.invalidated".into(),
@@ -3467,29 +3391,14 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
             "events_tail 每项只 kind/actor/at 三键"
         );
     }
-    // auto_review 三键（additive 段）：扫描窗内用户面自动批 2（reason
+    // auto_review 两键（additive 段）：扫描窗内用户面自动批 2（reason
     // auto:confidence 前缀；dream 的 auto: encode 不混入）；01AUTO 被矛盾
-    // 打开 + 被负反馈，01AUTO2 无后续信号
+    // 打开，01AUTO2 无后续信号
     assert_eq!(
         v["auto_review"],
         serde_json::json!({
             "auto_approved": 2,
             "conflict_opened_after": 1,
-            "feedback_rejected": 1,
-        })
-    );
-    // feedback 段（additive）：反馈隔离回流四键——quarantined 两源合计
-    // （trigger=feedback 的 opened 01FB ∪ invalidated actor=dream 落款
-    // 前缀的 01FB2；audit 面 opened 与人工 actor 均不计）；
-    // resolved_confirm/dismiss 按 conflict_id 关联；rejected_queries 为
-    // rejected 信号的 distinct query 数（null 不计，同 query 去重）
-    assert_eq!(
-        v["feedback"],
-        serde_json::json!({
-            "quarantined": 2,
-            "resolved_confirm": 1,
-            "resolved_dismiss": 0,
-            "rejected_queries": 1,
         })
     );
     // invalidation 段（additive，M101 A5-4/C4）：dream 三落款分列各 1

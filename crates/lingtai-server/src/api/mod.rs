@@ -331,9 +331,6 @@ pub fn router(rate_stack: Option<Arc<crate::rate_limit::RateLimitStack>>) -> Rou
             crate::auth::public_path("/api/auth/login"),
             post(crate::login::login_rest),
         )
-        // （spec §2）反馈面子路由（/api/feedback + summary）——进 api
-        // 子路由树，storage 头中间件与既有 /api/* 同覆盖
-        .merge(crate::feedback::routes())
         // （spec §3）webhook 订阅管理面四路由（users 族管理门）——
         // 同覆盖 storage 头；第五路由 replay（游标回拨补历史）
         .merge(crate::webhooks::routes())
@@ -418,7 +415,7 @@ fn rusqlite_conv_core_error(e: &anyhow::Error) -> Option<&CoreError> {
 }
 
 /// 构造请求授权门：无鉴权态信任放行；有身份取一次 ACL 快照
-/// （快照读失败按既有 500 面出）。feedback.rs 同消费（pub(crate)）。
+/// （快照读失败按既有 500 面出）。
 pub(crate) async fn guard_of(
     st: &Arc<AppState>,
     auth: Option<Extension<AuthContext>>,
@@ -463,7 +460,6 @@ fn system_write_denied(guard: &ScopeGuard) -> Option<crate::auth::Denial> {
 /// `x-lingtai-actor` 头 → actor；缺省 "human:anonymous"。仅
 /// **无鉴权模式**消费本函数（显示名）；有身份模式 actor 以 token 解析
 /// 为准（[`ScopeGuard::actor`] → `human:<user>`），头被忽略——防伪造。
-/// feedback.rs 同消费（pub(crate)）。
 pub(crate) fn actor_of(headers: &HeaderMap) -> String {
     headers
         .get("x-lingtai-actor")

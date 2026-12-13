@@ -3026,97 +3026,6 @@ async fn direct_propose_deprecate_owner_gate_and_apply() {
     assert_eq!(target.status, "conflict", "批准后目标软失效置 conflict");
 }
 
-// ---- M52：检索反馈信号（feedback 直连面） ----
-
-/// direct 面 feedback 全链：owner 门三态（personal 异主拒 / team 放行 /
-/// 本主放行）+ 落库回读（list_events_by_kind 断言 kind=memory.feedback、
-/// actor="agent"——MCP 面 actor 恒 agent、payload 三键）+ 目标缺失 →
-/// Err 消息含 "not found"。
-#[tokio::test]
-async fn direct_feedback_owner_gate_and_event() {
-    let dir = tempfile::tempdir().unwrap();
-    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-    let b: Arc<dyn MemoryBackend> =
-        Arc::new(DirectBackend::new(lt.clone(), "personal:op", "op", None));
-
-    let mk_target = |scope: &str| NewMemory {
-        type_: MemoryType::Episodic,
-        scope: scope.to_string(),
-        title: None,
-        body: "反馈目标记忆正文。".into(),
-        confidence: 0.8,
-        status: MemoryStatus::Active,
-        tags: vec![],
-        sources: vec![],
-        expires_at: None,
-        trigger_at: None,
-        fired_at: None,
-        occurred_at: None,
-    };
-    let other = lt.add(mk_target("personal:other")).await.unwrap();
-    let team = lt.add(mk_target("team:eng")).await.unwrap();
-    let mine = lt.add(mk_target("personal:op")).await.unwrap();
-
-    // 1) personal:other 目标 → Err（owner 门拒绝——异主反馈不受理）
-    let refused = b
-        .feedback(&other.id, "adopted", None, None, None)
-        .await
-        .unwrap_err();
-    assert!(
-        refused.to_string().contains("outside operator scope"),
-        "personal 异主目标须被 owner 门拒绝: {refused}"
-    );
-
-    // 2) team:eng 目标 → Ok（trusted-operator 放行）
-    b.feedback(&team.id, "rejected", None, None, None)
-        .await
-        .unwrap();
-
-    // 3) personal:op 目标 → Ok（本主放行，带 query）
-    b.feedback(&mine.id, "adopted", Some("怎么部署 lingtai"), None, None)
-        .await
-        .unwrap();
-
-    // 落库回读：kind/actor/payload 三键（次序无关断言——at 同秒时 id 序
-    // 不保证调用序）
-    let evs = lt
-        .store
-        .list_events_by_kind(lingtai_memory::events::EVENT_MEMORY_FEEDBACK, 10)
-        .await
-        .unwrap();
-    assert_eq!(evs.len(), 2, "owner 门拒的一条不落库");
-    for e in &evs {
-        assert_eq!(e.kind, lingtai_memory::events::EVENT_MEMORY_FEEDBACK);
-        assert_eq!(e.actor, "agent", "MCP 面 actor 恒 agent: {e:?}");
-    }
-    let mine_ev = evs
-        .iter()
-        .find(|e| e.payload["memory_id"] == mine.id)
-        .expect("本主目标事件在场");
-    assert_eq!(mine_ev.payload["signal"], "adopted");
-    assert_eq!(mine_ev.payload["query"], "怎么部署 lingtai");
-    let team_ev = evs
-        .iter()
-        .find(|e| e.payload["memory_id"] == team.id)
-        .expect("team 目标事件在场");
-    assert_eq!(team_ev.payload["signal"], "rejected");
-    assert_eq!(
-        team_ev.payload["query"],
-        serde_json::Value::Null,
-        "缺省 query → null 键在场"
-    );
-
-    // 4) 目标缺失 → Err（not found——invalid_params，对 agent 是入参问题）
-    let missing = b
-        .feedback("01NOPE", "adopted", None, None, None)
-        .await
-        .unwrap_err();
-    assert!(
-        missing.to_string().contains("not found"),
-        "目标缺失须报 not found: {missing}"
-    );
-}
-
 // ---- M92：skill 投影——list_skills（active procedural 专属目录面）----
 
 /// M92 契约：目录面 = active procedural 记忆专属；semantic / pending /
@@ -4096,9 +4005,9 @@ async fn list_due_window_scope_ack_semantics() {
 
 // ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——direct 形态全矩阵 ----
 
-/// 14 工具 × direct 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 工具全矩阵 × direct 形态（spec §5.2「遍历工具 × {Direct,Rest} 断言
 /// 无『未实现』bail」的 direct 半边；rest 半边 = tests/rest.rs
-/// `tools_coverage_rest`）。断言两层：tools/list 注册面 14 工具零缺
+/// `tools_coverage_rest`）。断言两层：tools/list 注册面全部工具零缺
 /// （经 DirectBackend 面）+ 逐工具**最小入参**真调用全部非 bail——
 /// 「未实现」bail 在调用面炸为协议 Err 或 is_error（wire_text 两径归一），
 /// 任一工具未实现或不可分发即红。与上方逐工具行为断言互补（本测试 =
@@ -4113,8 +4022,8 @@ async fn tools_coverage_direct() {
     let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
     // 播种（各工具最小入参可成功的行面）：edit 与 deprecate 各占一目标
     // 行（M51 单开互斥——同目标已有 pending 提案即 Invalid，两工具须
-    // 不同目标）；skill_read 需一条 active procedural；feedback/
-    // reminder_ack 用 edit 目标行（无 trigger 行 → 幂等 acked 0）。
+    // 不同目标）；skill_read 需一条 active procedural；reminder_ack 用
+    // edit 目标行（无 trigger 行 → 幂等 acked 0）。
     let seed = |type_: MemoryType, title: &str, body: &str| NewMemory {
         type_,
         scope: "personal:default".into(),
@@ -4193,12 +4102,12 @@ async fn tools_coverage_direct() {
     });
     let client = ().serve(cli_tx).await.unwrap();
 
-    // 1) 注册面：tools/list 全量（13 名 ASCII 升序硬锁——smoke_stdio 同款
-    //    断言形态，经 DirectBackend 面锁「router 注册零缺」）
+    // 1) 注册面：tools/list 全量（12 名 ASCII 升序硬锁——smoke_stdio 同款
+    //    断言形态，经 DirectBackend 面
     let tools = client.list_tools(Default::default()).await.unwrap();
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 13, "十三件套注册面零缺：{names:?}");
+    assert_eq!(tools.tools.len(), 12, "十二件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -4208,7 +4117,6 @@ async fn tools_coverage_direct() {
             "memory_add",
             "memory_deprecate",
             "memory_edit",
-            "memory_feedback",
             "memory_get",
             "memory_search",
             "reminder_ack",
@@ -4219,7 +4127,7 @@ async fn tools_coverage_direct() {
     );
 
     // 2) 分发面：逐工具最小入参真调用（search 的 query / add 的
-    // type+body / get·edit·deprecate·feedback·ack 的目标行 id 等）——
+    // type+body / get·edit·deprecate·ack 的目标行 id 等）——
     // 全部非 bail。工具清单与注册面同基数（新工具两处同步扩）。
     let cases: Vec<(&str, serde_json::Value)> = vec![
         ("handoff_list", serde_json::json!({})),
@@ -4245,16 +4153,12 @@ async fn tools_coverage_direct() {
             "memory_deprecate",
             serde_json::json!({"id": dep_id, "reason": "覆盖矩阵废弃理由"}),
         ),
-        (
-            "memory_feedback",
-            serde_json::json!({"memory_id": edit_id, "signal": "adopted"}),
-        ),
         ("source_view", serde_json::json!({"id": edit_id})),
         ("skill_list", serde_json::json!({})),
         ("skill_read", serde_json::json!({"name": skill_name})),
         ("reminder_ack", serde_json::json!({"id": edit_id})),
     ];
-    assert_eq!(cases.len(), 13, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 12, "矩阵与注册面同基数：{cases:?}");
     for (tool, args) in &cases {
         let (is_err, text) = wire_text(&client, tool, args.clone()).await;
         assert!(

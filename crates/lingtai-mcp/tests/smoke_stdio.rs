@@ -1,9 +1,9 @@
 //! rmcp 协议层冒烟（in-process，duplex 字节流与 stdio 同构）：
-//! list_tools 13 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
+//! list_tools 12 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
 //! M31 起：memory_get 附 sources_readable 键（§A4-3）+ source_view 五件套在列（§A4-2）。
 //! M51 起：memory_edit / memory_deprecate 提案两件在列。
-//! M52 起：memory_feedback 检索反馈信号在列；M92 起：skill_list/skill_read
-//! 在列；M96 起：reminder_ack 到期提醒消费确认在列（十一件套）。M95 起：
+//! M92 起：skill_list/skill_read 在列；M96 起：reminder_ack 到期提醒消费确认
+//! 在列。M95 起：
 //! skills 供给面 stdio 网关往返（RestBackend 中继
 //! 既有 /api/memories——`lingtai local` 形态）。
 
@@ -49,14 +49,14 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
     let client = ().serve(client_transport).await?;
 
     // 工具名固定（跨任务契约；M31 第五件 source_view——spec §A4-2；
-    // M51 第六/七件 memory_edit/memory_deprecate 提案面；M52 第八件 memory_feedback
-    // 检索反馈信号；M92 第九/十件 skill_list/skill_read 库内直读 skill
+    // M51 第六/七件 memory_edit/memory_deprecate 提案面；M92 第九/十件
+    // skill_list/skill_read 库内直读 skill
     // 投影面——R-M92-2 授权扩展面记档 frozen-contracts 第 3 条；M96
     // 第十一件 reminder_ack 到期提醒消费确认）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 13, "工具总数锁死：{names:?}");
+    assert_eq!(tools.tools.len(), 12, "十二件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -66,7 +66,6 @@ async fn tools_list_and_roundtrip_over_duplex() -> anyhow::Result<()> {
             "memory_add",
             "memory_deprecate",
             "memory_edit",
-            "memory_feedback",
             "memory_get",
             "memory_search",
             "reminder_ack",
@@ -658,98 +657,6 @@ async fn memory_edit_memory_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     assert!(
         no_reason.is_err(),
         "缺 reason 必须返回错误而非 panic: {no_reason:?}"
-    );
-
-    client.cancel().await?;
-    server_handle.await??;
-    Ok(())
-}
-
-// ---- M52：memory_feedback 检索反馈信号 wire 往返（八件套） ----
-
-/// MCP wire 端到端（M52）：memory_add（scope 显式 personal:default——owner 门
-/// 对齐，沿 M51 用例形态）→ memory_feedback adopted（带 query）→ 正文 "ok"
-/// （String 返回形态，content text 断言）；非法 signal →
-/// invalid_params（core 枚举校验经 err_data 映射）；缺 memory_id → rmcp
-/// 反序列化 invalid_params。落库回读面在 tests/direct.rs（本面只锁 wire）。
-#[tokio::test]
-async fn memory_feedback_wire_roundtrip() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let lt = Arc::new(Lingtai::open(dir.path())?);
-    let backend = Arc::new(DirectBackend::new(
-        Arc::clone(&lt),
-        "personal:hjx",
-        "default",
-        None,
-    ));
-    let server = MemServer::new(backend, "personal:hjx");
-
-    let (server_transport, client_transport) = tokio::io::duplex(4096);
-    let server_handle = tokio::spawn(async move {
-        server.serve(server_transport).await?.waiting().await?;
-        anyhow::Ok(())
-    });
-    let client = ().serve(client_transport).await?;
-
-    let added = client
-        .call_tool(
-            CallToolRequestParams::new("memory_add").with_arguments(args(serde_json::json!({
-                "type": "episodic",
-                "body": "反馈目标记忆正文",
-                "scope": "personal:default",
-            }))),
-        )
-        .await?;
-    assert_ne!(added.is_error, Some(true));
-    let target_id = added.structured_content.expect("memory_add 结构化输出")["id"]
-        .as_str()
-        .expect("id")
-        .to_string();
-
-    // 1) memory_feedback 往返：adopted + query → "ok"（content text）
-    let fb = client
-        .call_tool(
-            CallToolRequestParams::new("memory_feedback").with_arguments(args(serde_json::json!({
-                "memory_id": target_id,
-                "signal": "adopted",
-                "query": "怎么部署 lingtai",
-            }))),
-        )
-        .await?;
-    assert_ne!(fb.is_error, Some(true));
-    assert_eq!(
-        fb.content
-            .first()
-            .and_then(|c| c.as_text())
-            .map(|t| t.text.as_str()),
-        Some("ok"),
-        "memory_feedback 返回 \"ok\"（String 正文形态）"
-    );
-
-    // 2) 非法 signal → 工具错误（core 枚举校验 → invalid_params，非 panic）
-    let bad_signal = client
-        .call_tool(
-            CallToolRequestParams::new("memory_feedback").with_arguments(args(serde_json::json!({
-                "memory_id": target_id,
-                "signal": "meh",
-            }))),
-        )
-        .await;
-    assert!(
-        bad_signal.is_err(),
-        "非法 signal 必须返回错误而非 panic: {bad_signal:?}"
-    );
-
-    // 3) 缺 memory_id（serde 必填缺键）→ rmcp 层 invalid_params
-    let no_id = client
-        .call_tool(
-            CallToolRequestParams::new("memory_feedback")
-                .with_arguments(args(serde_json::json!({"signal": "adopted"}))),
-        )
-        .await;
-    assert!(
-        no_id.is_err(),
-        "缺 memory_id 必须返回错误而非 panic: {no_id:?}"
     );
 
     client.cancel().await?;

@@ -1,5 +1,5 @@
 //! M64 webhook 订阅管理面 REST（spec §3）：CRUD 全链 + 校验/门/脱敏/
-//! audit。夹具沿 tests/feedback.rs（authed_test_app 生产形态 + oneshot；
+//! audit。夹具沿 tests/users.rs 生产形态（authed_test_app + oneshot；
 //! bootstrap 超管经 POST /api/users 建普通用户验管理门）。audit 核对走
 //! `lt.store.list_events_by_kind`（payload **永不含 secret**——事件会经
 //! webhook 外发，泄漏面倍增）。

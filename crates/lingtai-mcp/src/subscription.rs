@@ -31,7 +31,7 @@ use std::time::Duration;
 ///   kind 通知，跨租户可见性泄露面）；
 /// - 无承诺位且无 per-URI 订阅 → 短路只等取消（终审 Minor-2：轮询
 ///   纯空转形态收口）；
-/// - 提取面限四 kind（终审 Minor-4：feedback 等非内容事件的
+/// - 提取面限四 kind（终审 Minor-4：非内容事件的
 ///   memory_id 不再触发通知——游标推进按批末 scan 位覆盖全事件，
 ///   不漏位，见下方 F-2b 块）；
 /// - 每批惰性取订阅者供给面（[`Self::supply_skills`]）作可见性门：
@@ -129,7 +129,7 @@ pub(crate) async fn listen(srv: &MemServer, context: SubscriptionContext) -> Res
                     }
                 };
                 // 批内提取：提取面限四 kind（Minor-4
-                // ——feedback 等非内容事件的 memory_id 不再触发通知）
+                // ——非内容事件的 memory_id 不再触发通知）
                 // ；游标推进见批末 scan 位赋值（覆盖全事件，不漏位）。
                 let mut extracted: Vec<String> = Vec::new();
                 for ev in &evs {

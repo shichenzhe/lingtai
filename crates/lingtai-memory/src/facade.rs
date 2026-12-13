@@ -281,22 +281,6 @@ impl Lingtai {
             .await
     }
 
-    /// 检索反馈信号：signal 枚举校验 → 目标在场兜底 → events 落库
-    /// （kind=memory.feedback）；失败如实 Err（反馈是本操作主目的）。
-    pub async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-        actor: &str,
-    ) -> Result<()> {
-        self.mem_svc()
-            .feedback(memory_id, signal, query, rank, source, actor)
-            .await
-    }
-
     /// 设置 dream run 上下文（scheduler 轮首）：此后经 [`Self::append_event`]
     /// 写入的事件 payload 自动附 `run_id` additive 键（已含显式键不覆盖）。
     pub fn set_dream_run_context(&self, run_id: &str) {
@@ -316,7 +300,7 @@ impl Lingtai {
 
     /// 事件门面（`run_id` 注入单点）：run 上下文在位时向对象 payload 注
     /// `run_id` additive 键（已含显式键不覆盖）；非对象 payload 直通。
-    /// 用户触发面（login/ingest/retention/webhook/memory_feedback）不经本方法。
+    /// 用户触发面（login/ingest/retention/webhook）不经本方法。
     pub async fn append_event(&self, ev: NewEvent) -> Result<String> {
         self.mem_svc().append_event(ev).await
     }

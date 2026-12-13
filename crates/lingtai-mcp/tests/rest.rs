@@ -1808,65 +1808,6 @@ async fn rest_backend_propose_forwards_two_endpoints() {
     server.verify().await;
 }
 
-// ---- M52：feedback 中继（wiremock 契约锁定） ----
-
-/// RestBackend feedback 中继：POST `/api/feedback` ← body_json 精确三键
-/// `{"memory_id","signal","query"}`（Option→null，与 add 的精确匹配先例
-/// 一致——缺省 query 序列化为 null 键在场）；200 → Ok(())；404 → Err
-/// 消息含上游状态码。
-#[tokio::test]
-async fn rest_backend_feedback_forwards_endpoint() {
-    let server = MockServer::start().await;
-    // 200（体不消费——中继只看状态码，serve 端实际回 {"recorded":true}）
-    Mock::given(method("POST"))
-        .and(path("/api/feedback"))
-        .and(body_json(serde_json::json!({
-            "memory_id": "01TARGETX", "signal": "adopted", "query": null, "rank": null, "source": null
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "recorded": true
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    // 404（目标缺失）→ Err 含状态码（不静默吞）
-    Mock::given(method("POST"))
-        .and(path("/api/feedback"))
-        .and(body_json(serde_json::json!({
-            "memory_id": "01NOPE", "signal": "adopted", "query": null, "rank": null, "source": null
-        })))
-        .respond_with(
-            ResponseTemplate::new(404)
-                .set_body_json(serde_json::json!({"error": "memory 01NOPE not found"})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let b = RestBackend {
-        base: reqwest::Url::parse(&server.uri()).unwrap(),
-        auth_token: None,
-
-        timeout: None,
-    };
-    // 成功中继：缺省 query → null 键在场（精确体匹配已锁）
-    b.feedback("01TARGETX", "adopted", None, None, None)
-        .await
-        .unwrap();
-
-    // 404 → Err 携带上游状态码
-    let err = b
-        .feedback("01NOPE", "adopted", None, None, None)
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("404"),
-        "错误应携带上游状态码: {err}"
-    );
-
-    server.verify().await;
-}
-
 // ---- M92：list_skills 转发既有列表端点（零新 REST 面）----
 
 fn skill_dto_json(id: &str) -> serde_json::Value {
@@ -2010,7 +1951,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
 
 /// （M95-T3）事件游标增量读中继：GET `/api/events`——after 在场带段/
 /// None 不带段两形态 + 行镜像解码回组 `Event` 五字段 + 非 2xx Err 携
-/// 上游状态码（feedback 同口径）。serve 端 `{events, next}` 契约见
+/// 上游状态码（提案中继同口径）。serve 端 `{events, next}` 契约见
 /// lingtai-server webhooks.rs `events_cursor_read` 臂。
 #[tokio::test]
 async fn rest_backend_list_events_since_relays_cursor_read() {
@@ -2363,11 +2304,11 @@ async fn rest_backend_list_due_relay() {
 
 // ---- 批 11（spec §5.2 附加件②）：双形态覆盖测试——rest 形态全矩阵 ----
 
-/// 14 工具 × rest 形态全矩阵（spec §5.2「遍历工具 × {Direct,Rest} 断言
+/// 工具全矩阵 × rest 形态（spec §5.2「遍历工具 × {Direct,Rest} 断言
 /// 无『未实现』bail」的 rest 半边；direct 半边 = tests/direct.rs
 /// `tools_coverage_direct`）。基础设施沿本文件 wiremock 中继形态：
-/// rest 形态是全端点真实现（14 工具各中继既定 `/api` 端点），最强断言
-/// ——tools/list 注册面 14 工具零缺 + 逐工具**最小入参**真调用全部成功
+/// rest 形态是全端点真实现（各工具中继既定 `/api` 端点），最强断言
+/// ——tools/list 注册面全部工具零缺 + 逐工具**最小入参**真调用全部成功
 /// （每个端点 mock `.expect` 精确计数 + `server.verify` 锁「真实现了
 /// 而非缺」）。新增工具时矩阵与 mocks 两处同步扩展（docs/api.md §3.2
 /// 检查单第 2 步）。
@@ -2416,13 +2357,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     Mock::given(method("POST"))
         .and(path("/api/memories/01covdep/deprecate-proposal"))
         .respond_with(ResponseTemplate::new(200).set_body_json(dto_json("01covdone")))
-        .expect(1)
-        .mount(&server)
-        .await;
-    // memory_feedback → POST /api/feedback（200 体不消费——中继只看状态码）
-    Mock::given(method("POST"))
-        .and(path("/api/feedback"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
         .expect(1)
         .mount(&server)
         .await;
@@ -2501,12 +2435,12 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
     });
     let client = ().serve(client_transport).await?;
 
-    // 注册面：tools/list 全量（13 名 ASCII 升序硬锁——与 direct 形态同款
+    // 注册面：tools/list 全量（12 名 ASCII 升序硬锁——与 direct 形态同款
     // 断言，矩阵两半边同构）
     let tools = client.list_tools(Default::default()).await?;
     let mut names: Vec<String> = tools.tools.iter().map(|t| t.name.to_string()).collect();
     names.sort();
-    assert_eq!(tools.tools.len(), 13, "十三件套注册面零缺：{names:?}");
+    assert_eq!(tools.tools.len(), 12, "十二件套总数锁死：{names:?}");
     assert_eq!(
         names,
         vec![
@@ -2516,7 +2450,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
             "memory_add",
             "memory_deprecate",
             "memory_edit",
-            "memory_feedback",
             "memory_get",
             "memory_search",
             "reminder_ack",
@@ -2547,10 +2480,6 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
             "memory_deprecate",
             serde_json::json!({"id": "01covdep", "reason": "rest 覆盖矩阵废弃理由"}),
         ),
-        (
-            "memory_feedback",
-            serde_json::json!({"memory_id": "01covmem", "signal": "adopted"}),
-        ),
         ("source_view", serde_json::json!({"id": "01covmem"})),
         ("skill_list", serde_json::json!({})),
         (
@@ -2559,7 +2488,7 @@ async fn tools_coverage_rest() -> anyhow::Result<()> {
         ),
         ("reminder_ack", serde_json::json!({"id": "01covmem"})),
     ];
-    assert_eq!(cases.len(), 13, "矩阵与注册面同基数：{cases:?}");
+    assert_eq!(cases.len(), 12, "矩阵与注册面同基数：{cases:?}");
     for (tool, args_v) in &cases {
         let got = client
             .call_tool(

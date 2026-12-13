@@ -18,7 +18,6 @@ pub mod backup;
 pub mod dream_sched;
 pub mod due_sched;
 pub mod events_retention_sched;
-pub mod feedback;
 pub mod governance;
 pub mod i18n;
 pub mod ingest_sched;

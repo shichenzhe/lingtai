@@ -1,4 +1,6 @@
-//! 反馈线退役锁：检索不再落曝光事件。
+//! 反馈线退役锁：检索不再落曝光事件；REST 反馈采集面摘线后带凭证逐一
+//! 断言 404（防复活，MCP 工具面的清单锁在 lingtai-mcp）；`/api/stats`
+//! 不再有反馈观测段，失效摘要的 `by_feedback`（历史读数）仍在。
 
 mod common;
 
@@ -87,4 +89,52 @@ async fn search_appends_no_exposure_event() {
         exposed.is_empty(),
         "检索后不应有 memory.exposed 事件：{exposed:?}"
     );
+}
+
+/// 反馈采集面摘线：带凭证断言 404（排除 401 干扰，锁死「路由不存在」）。
+#[tokio::test]
+async fn feedback_routes_are_404_with_credential() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/feedback",
+            r#"{"memory_id":"01AAAAAAAAAAAAAAAAAAAAAAAA","signal":"adopted"}"#,
+        ),
+        ("GET", "/api/feedback/summary", ""),
+    ] {
+        let resp = req(&app, method, uri, body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{method} {uri} 应已摘线"
+        );
+    }
+}
+
+/// `/api/stats` 的反馈观测段随反馈线退役；失效摘要的 `by_feedback` 是对
+/// 历史事件的回溯读数，与其余四键一起保留。
+#[tokio::test]
+async fn stats_drops_feedback_segment_but_keeps_by_feedback() {
+    let dir = DataDir::new();
+    let (app, _lt) = authed_test_app(dir.path(), BOOTSTRAP);
+    let resp = req(&app, "GET", "/api/stats", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = json_body(resp).await;
+    assert!(v.get("feedback").is_none(), "stats 不应有 feedback 段");
+    assert!(
+        v["auto_review"].get("feedback_rejected").is_none(),
+        "auto_review 不应有 feedback_rejected"
+    );
+    let inval = v["invalidation"].as_object().expect("invalidation 段在场");
+    for key in [
+        "auto_invalidated",
+        "by_decay",
+        "by_feedback",
+        "by_audit",
+        "vetoed",
+    ] {
+        assert!(inval.contains_key(key), "invalidation 段应含 {key}");
+    }
 }

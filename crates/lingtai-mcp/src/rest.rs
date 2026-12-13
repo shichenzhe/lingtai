@@ -837,66 +837,13 @@ impl MemoryBackend for RestBackend {
         self.propose_deprecate(target_id, reason).await
     }
 
-    /// 反馈信号中继：POST `/api/feedback`，体 = `{"memory_id",
-    /// "signal", "query", "rank", "source"}` 五键（Option→null 键在场
-    /// ——serve 端同 schema；rank/source 为去偏溯源加性键，spec
-    /// 2026-12-08-exposure-signals）。非 2xx 处置同 add（Err 消息携带
-    /// 上游状态码与响应体）；200 体不消费（中继只看状态码）。
-    async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-    ) -> Result<()> {
-        let url = self
-            .base
-            .join("/api/feedback")
-            .context("join /api/feedback")?;
-        let resp = self
-            .http()
-            .post(url)
-            .json(&serde_json::json!({
-                "memory_id": memory_id,
-                "signal": signal,
-                "query": query,
-                "rank": rank,
-                "source": source,
-            }))
-            .send()
-            .await
-            .context("POST /api/feedback")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let (_, body) = read_err(resp).await;
-            bail!("POST /api/feedback failed: {status}: {body}");
-        }
-        Ok(())
-    }
-
-    /// 身份感知检索反馈覆写：rest 形态治理与事件 actor
-    /// 都在服务端（按呈递 token 解析）——显式委托 [`Self::feedback`]。
-    /// 批 11 起 trait 零缺省实现（spec §5.2——语义与原缺省体逐字节同）。
-    async fn feedback_as(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        query: Option<&str>,
-        rank: Option<u32>,
-        source: Option<&str>,
-        _operator: Option<&str>,
-    ) -> Result<()> {
-        self.feedback(memory_id, signal, query, rank, source).await
-    }
-
     /// ack 中继：POST `/api/memories/{id}/ack`（无请求体——
     /// fire 的 `fired_at` 落账由存储层扫描循环独占）。200 体 `{acked: n}`
     /// 逐值回传（幂等 0 直通——两形态同 schema）；非 2xx → Err 消息
     /// 携带上游状态码与响应体（沿 [`Self::propose_deprecate`] 既有口径
     /// ——未知 id 的 404 原样透传，不静默吞为 0）。`operator` 忽略：
     /// serve 端按呈递 token 解析身份（治理门与事件 actor 都在服务端——
-    /// [`Self::feedback`] 中继同款分工）。
+    /// [`Self::propose_edit_as`] 同款分工）。
     async fn ack(&self, id: &str, _operator: Option<&str>) -> Result<u64> {
         let path = format!("/api/memories/{}/ack", encode_path_segment(id));
         let url = self
@@ -1050,7 +997,7 @@ impl MemoryBackend for RestBackend {
     /// ——scan 位 = 路由 `next`（**原始扫描位**：路由按 kind 过滤后 rows
     /// 是幸存行、next 恒原始批尾，listen 游标据其越过白名单外区；缺键
     /// /null 回退 None，listen 侧 or_else 批尾兜底）。非 2xx → Err 携
-    /// 上游状态码与响应体（沿 feedback 同口径）。
+    /// 上游状态码与响应体（提案中继同口径）。
     async fn list_events_since(
         &self,
         after: Option<&str>,

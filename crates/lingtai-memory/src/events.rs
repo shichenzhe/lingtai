@@ -29,7 +29,8 @@ pub const EVENT_MEMORY_EDIT_APPLIED: &str = "memory.edit_applied";
 pub const EVENT_MEMORY_DEPRECATE_PROPOSED: &str = "memory.deprecate_proposed";
 /// 记忆弃用提案经人批 apply（单事务置状态）的审计事件 kind。
 pub const EVENT_MEMORY_DEPRECATE_APPLIED: &str = "memory.deprecate_applied";
-/// 检索反馈信号事件 kind（采集面唯一写入门面 `Lingtai::feedback`）。
+/// 检索反馈信号事件 kind——已退役，仅供读取存量（目录项与审计白名单
+/// 在用）；payload 带 memory_id / signal / query / rank / source。
 pub const EVENT_MEMORY_FEEDBACK: &str = "memory.feedback";
 /// 检索曝光事件 kind——已退役，仅供读取存量（目录项与留存白名单在用）；
 /// payload 带 query 与 hits [{memory_id, rank}]（截 20 + overflow）。
