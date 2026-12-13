@@ -2,13 +2,13 @@
 //! [`lingtai_dream::encode_pass`]、纠错级 [`fn@lingtai_dream::audit_pass`]、
 //! 升级级 [`lingtai_dream::upgrade_pass`]、归并级
 //! [`lingtai_dream::merge_pass`]、画像级 [`lingtai_dream::profile_pass`]、
-//! 链接级 [`lingtai_dream::link_pass`]、实体级
+//! 实体级
 //! [`lingtai_dream::entity_pass`]
 //!（水位后新 active 记忆的 LLM 三元组抽取 + 规范化合并落
 //! entities/entity_relations；enabled 缺省关）与晋升级
 //! [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 +
 //! L2 project→team 泛化；encode → audit → upgrade → merge → profile →
-//! link → entity → promote 同轮先后执行，序单点权威 =
+//! entity → promote 同轮先后执行，序单点权威 =
 //! [`lingtai_dream::PASS_ORDER`]（分派面表驱动消费该表——零硬编码
 //! 调用序，dream 改序 serve 自动跟随）；另 encode 每条新记忆入库后
 //! 挂 on-write 横向对账钩子——`audit_on_write` 缺省开，encode_pass 内
@@ -27,9 +27,7 @@
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
 //! upgrade/merge/profile）跳过；**循环照常启动、不设门**——规则级各
 //! 走各的降级，且模型接入设置的热加载以循环为消费者（设置页保存后
-//! 下一轮自动生效）。链接级无 chat 也照跑：chat 缺席降级纯规则边
-//! （weight 0.5），embedder 缺席整体 skip（pass 内单次 warn，稳态安
-//! 静）。实体级与晋升级在 `enabled = false`（缺省）或 chat 缺席时
+//! 下一轮自动生效）。实体级与晋升级在 `enabled = false`（缺省）或 chat 缺席时
 //! pass 内部自 skip（`skipped_reason = "disabled"` / `"no chat"`，
 //! 不出 info 日志），接线在 `if let Some(chat)` 门外，开关自持。
 //! 轮失败（ChatClient 整轮不可达）→ warn，encode 水位不动，下一
@@ -50,7 +48,7 @@ pub const ENCODE_BATCH: usize = 20;
 
 // pub 面向集成测试装配（tests/hot_reload.rs 以它构造槽的初值）。
 /// dream 双客户端。路由表（对齐 Graphiti 口径）：
-/// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
+/// small = audit/cross_check/entity/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
 #[derive(Clone)]
 pub struct DreamChats {
@@ -125,8 +123,6 @@ struct DreamLoop {
     redact: bool,
     profile: bool,
     encode_prompt: Option<String>,
-    link_top_n: usize,
-    link_sim_floor: f64,
     entity_graph_enabled: bool,
     promote: bool,
     promote_scan: usize,
@@ -141,7 +137,7 @@ struct DreamLoop {
 /// spawn 循环——此前 `.max(1)` 把 0 钳成 1 秒一 tick，「关 dream」的
 /// 控制意图静默失败；评测冻结库用 0 即真冻结）；非 0 值钳 ≥1；首个
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
-/// （encode → audit → upgrade → merge → profile → link →
+/// （encode → audit → upgrade → merge → profile →
 /// entity → promote 同轮）。
 /// 无 `llm.chat` 时 LLM 五级单次 warn 后跳过、循环照常运行（规则级各
 /// 走各的降级；热加载需要循环在场）。
@@ -181,8 +177,6 @@ pub fn spawn_dream_scheduler_with_chat_slot(
     // 不落日志——跑数臂溯源锚）
     let encode_prompt = cfg.dream.encode_prompt.clone();
     let encode_prompt_configured = encode_prompt.is_some();
-    let link_top_n = cfg.dream.link.top_n;
-    let link_sim_floor = cfg.dream.link.sim_floor;
     // 实体图谱两键——enabled 缺省关（逐记忆
     // LLM 成本闸门）；hops 为 T3 查询面参数（此处接线 + 启动日志可见，
     // 钳 1..=2）
@@ -213,8 +207,7 @@ pub fn spawn_dream_scheduler_with_chat_slot(
             let chat_present = chats_now(&chats).main.is_some();
             if !chat_present {
                 // 不设门：循环存活是模型接入热加载的前提（槽位原地重建后
-                // 下一轮即生效）；各级各走各的降级——LLM 五级静默跳过，
-                // 链接级无嵌入器整级 skip
+                // 下一轮即生效）；各级各走各的降级——LLM 五级静默跳过
                 tracing::warn!(
                     schedule_secs,
                     "dream LLM 五级跳过：未配置 llm.chat；规则级照常\
@@ -231,8 +224,6 @@ pub fn spawn_dream_scheduler_with_chat_slot(
                     merge_scan,
                     redact,
                     profile,
-                    link_top_n,
-                    link_sim_floor,
                     entity_graph_enabled,
                     entity_graph_hops,
                     promote,
@@ -260,8 +251,6 @@ pub fn spawn_dream_scheduler_with_chat_slot(
                 redact,
                 profile,
                 encode_prompt,
-                link_top_n,
-                link_sim_floor,
                 entity_graph_enabled,
                 promote,
                 promote_scan,
@@ -275,10 +264,10 @@ pub fn spawn_dream_scheduler_with_chat_slot(
     )
 }
 
-/// dream 单轮 tick：轮首生成 run_id 并 set run 上下文、八 pass 同轮
+/// dream 单轮 tick：轮首生成 run_id 并 set run 上下文、七 pass 同轮
 /// 序执行（R-B7-F1 批 12 T5：分派序表驱动——`lingtai_dream::PASS_ORDER`
 /// 为 serve 真消费单点、chat 双 Some 门门内化五臂各自判定）、轮尾
-/// clear（run_id 与八 pass 语义注释随臂原文平移）；pass 级错误逐臂
+/// clear（run_id 与七 pass 语义注释随臂原文平移）；pass 级错误逐臂
 /// warn 消化在轮内——恒 Ok，不外抛到循环层。
 async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // 轮首槽瞬像：本轮整轮持有（热刷新换槽不打断进行中的轮——下一轮
@@ -299,8 +288,6 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
         redact,
         profile,
         encode_prompt,
-        link_top_n,
-        link_sim_floor,
         entity_graph_enabled,
         promote,
         promote_scan,
@@ -316,7 +303,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // 键聚合成 run 行；轮尾 clear（见循环尾）。
     let run_id = ulid::Ulid::new().to_string().to_lowercase();
     lt.set_dream_run_context(&run_id);
-    // R-B7-F1（批 12 T5）：八 pass 调用序表驱动——分派序单点权威 =
+    // R-B7-F1（批 12 T5）：七 pass 调用序表驱动——分派序单点权威 =
     // lingtai_dream::PASS_ORDER（本循环即其 serve 真消费单点，dream 改
     // 序 serve 自动跟随；互锁 = dream 侧镜像锁 + dispatch_lock 记录
     // 钩子测试断言分派序恒等 + 面外名不可达哨（末臂））。chat 双
@@ -324,7 +311,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
     // upgrade/merge/profile），现降为五臂各自同式判定——chat_main/
     // chat_small 为轮内 owned 局部、不随 pass 变化，五次判定与原
     // 一次判定行为等价（chat 缺席 = LLM 五级安静跳过，原门语义保
-    // 形）；门外套跑三级（link/entity/promote）无门，
+    // 形）；门外套跑两级（entity/promote）无门，
     // 各自内部 skip 语义原样；安静分支与 Err 文案逐臂保形。
     // 门恒等式：DreamChats 恒 small 与 main 同 Some 同 None
     //（缺省/无效已 fallback 主模型 clone）——双参门与原单参门行为
@@ -505,40 +492,8 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                     }
                 }
             }
-            "link" => {
-                // 链接级：profile 之后收尾（产边消费的是已编码稳定
-                // 记忆集，不与 encode 竞争同轮新行；spec §12.17）。无 chat 也照跑
-                //（降级纯规则边）；无 embedder 整体 skip（pass 内单次 warn）；
-                // 稳态轮（水位后无新记忆）/ skip 态安静（skipped_reason 不出日志）
-                // LLM 判别走 chat_small（缺省 = 主模型同一
-                // Arc，行为零漂移）
-                #[cfg(test)]
-                dispatch_lock::note_dispatched(pass);
-                match lingtai_dream::link_pass(
-                    Arc::clone(&lt),
-                    chat_small.as_ref().map(|c| (**c).clone()),
-                    link_top_n,
-                    link_sim_floor,
-                )
-                .await
-                {
-                    Ok(rep) if link_touched(&rep) => tracing::info!(
-                        owners = rep.owners,
-                        candidates = rep.candidates,
-                        confirmed = rep.confirmed,
-                        rejected = rep.rejected,
-                        rule_fallback = rep.rule_fallback,
-                        "dream link pass done"
-                    ),
-                    Ok(_) => {} // 稳态（无新记忆）/ skip（no embedder）/ top_n=0：安静
-                    Err(e) => tracing::warn!(
-                        error = %e,
-                        "dream link pass failed; watermark unchanged; retry same window next tick"
-                    ),
-                }
-            }
             "entity" => {
-                // 实体级（spec 2026-11-24 实体图谱）：link 之后同轮——
+                // 实体级（spec 2026-11-24 实体图谱）：profile 之后同轮——
                 // 水位后新 active 记忆的 LLM 三元组抽取 + 规范化合并落
                 // entities/entity_relations（消费 T1 四法）。置于
                 // `if let Some(chat)` 门外——enabled=false / chat 缺席均 pass
@@ -576,7 +531,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 }
             }
             "promote" => {
-                // 晋升级（spec §2.1）：link/entity 之后收尾（晋升/泛化消费
+                // 晋升级（spec §2.1）：entity 之后收尾（晋升/泛化消费
                 // 的是已编码稳定记忆集；原件双活不动）。置于
                 // `if let Some(chat)` 门外——chat 缺席 pass 内部自 skip
                 //（skipped_reason="no chat"，零写入零报错不出 info 日志——
@@ -665,14 +620,6 @@ fn merge_touched(rep: lingtai_dream::MergeReport) -> bool {
         || rep.near_misses > 0
         || rep.skipped_llm_error > 0
         || rep.skipped_parse_fail > 0
-}
-
-/// 链接级本轮是否实际做过事：有候选对才算（candidates > 0 ⟺
-/// confirmed/rejected/rule_fallback 任一 > 0——三分候选全集）；skip 态
-/// （no embedder）与稳态轮（水位后无新记忆）不出 info 日志（稳态安静，
-/// 事件侧同判定——pass 内部非全零轮才落 dream.link）。
-fn link_touched(rep: &lingtai_dream::LinkReport) -> bool {
-    rep.candidates > 0
 }
 
 /// 实体级本轮是否实际做过事：扫到过记忆才算（memories_scanned
@@ -868,7 +815,7 @@ mod m82_tests {
 mod dispatch_lock {
     use std::cell::RefCell;
 
-    // dream_tick 八臂实际分派名序（note_dispatched 逐臂写入）——
+    // dream_tick 七臂实际分派名序（note_dispatched 逐臂写入）——
     // dispatch_lock_tests 断言与 PASS_ORDER 恒等（R-B7-F1 互锁面）
     thread_local! {
         pub(super) static DISPATCH_SEQ: RefCell<Vec<&'static str>> =
@@ -888,8 +835,8 @@ mod dispatch_lock_tests {
     use std::sync::Arc;
 
     /// R-B7-F1 互锁：serve 分派面序 == `lingtai_dream::PASS_ORDER`——
-    /// dream_tick 表驱动循环八臂记录序逐位恒等（空库 + 无 chat 的
-    /// 安静轮：LLM 五级臂门内静默跳过、纯规则级零素材安静，八臂全
+    /// dream_tick 表驱动循环七臂记录序逐位恒等（空库 + 无 chat 的
+    /// 安静轮：LLM 五级臂门内静默跳过、纯规则级零素材安静，七臂全
     /// 入臂即记录完整）。回退硬编码序（无记录）/ 臂缺失（名缺席）
     /// 即红；dream 侧改序本测试随 PASS_ORDER 动态跟随。
     #[tokio::test]
@@ -903,9 +850,8 @@ mod dispatch_lock_tests {
             .unwrap(),
         );
         // 安静轮参数面：chat 双 None（LLM 五级门静默跳过）+ 扫描/
-        // 开关全零（link
-        // top_n 0 关、entity disabled、promote=false、profile=
-        // false）——八臂逐名入臂即返回，零事件零写入零 LLM。
+        // 开关全零（entity disabled、promote=false、profile=
+        // false）——七臂逐名入臂即返回，零事件零写入零 LLM。
         let st = DreamLoop {
             lt: Arc::clone(&lt),
             chats: std::sync::Arc::new(std::sync::RwLock::new(super::DreamChats {
@@ -920,8 +866,6 @@ mod dispatch_lock_tests {
             redact: true,
             profile: false,
             encode_prompt: None,
-            link_top_n: 0,
-            link_sim_floor: 0.35,
             entity_graph_enabled: false,
             promote: false,
             promote_scan: 0,

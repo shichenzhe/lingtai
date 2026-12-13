@@ -1127,7 +1127,7 @@ fn config_dream_promote_five_keys_defaults_override_clamp_and_nan() {
     let cfg = parse_cfg("[server]\nbind = \"127.0.0.1:0\"\n");
     assert_eq!(cfg.dream.promote_floors(), (0.7, 0.8, 0.6));
     assert!(validate_dream_promote_floats(&cfg).is_ok());
-    // 显式覆盖：promote=false（第八 pass 整体短路）+ 非缺省 scan/floors
+    // 显式覆盖：promote=false（第七 pass 整体短路）+ 非缺省 scan/floors
     let cfg = parse_cfg(
         "[dream]\npromote = false\npromote_scan = 100\n\
              promote_confidence_floor = 0.55\ngeneralize_confidence_floor = 0.95\n\

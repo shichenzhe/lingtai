@@ -833,7 +833,7 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
 }
 
 /// ④ 智能门——无 embedder 部署（无 `[llm.embedding]`）→ `Outcome::Gated`
-/// 返回（与 link 级「无 embedder 整级 skip」同语义）：近邻向量在场也不
+/// 返回（无查询向量源即 Gated）：近邻向量在场也不
 /// 检索（无查询向量源），零 LLM 调用零写入。
 #[tokio::test]
 async fn no_embedder_gates_without_llm_call() {
@@ -849,7 +849,7 @@ async fn no_embedder_gates_without_llm_call() {
     assert_eq!(
         outcome,
         Outcome::Gated,
-        "无 embedder → Gated（检索前提缺席，与 link 级整级 skip 同语义）"
+        "无 embedder → Gated（检索前提缺席）"
     );
     assert!(
         server.received_requests().await.unwrap().is_empty(),

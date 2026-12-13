@@ -21,8 +21,7 @@
 //!    （encode 的后台嵌入与对账并发，自身向量可能已落库——余弦恒 1.0
 //!    必居榜首），余下截断到 [`CROSS_CHECK_NEIGHBORS`]；命中行回表取
 //!    全文（knn 只给 id/余弦分）；无 embedder 部署（无 `[llm.embedding]`）
-//!    → 无查询向量源，[`Outcome::Gated`] 返回（与 link 级「无 embedder
-//!    整级 skip」同语义，单次 warn 可 grep）；嵌入调用失败 →
+//!    → 无查询向量源，[`Outcome::Gated`] 返回（单次 warn 可 grep）；嵌入调用失败 →
 //!    [`Outcome::RetrievalError`]（检索前提失败，归既有分类）；
 //! 2. **智能门**：top-1 余弦低于 [`SCORE_GATE`]（含无近邻）
 //!    → 零 LLM 调用直接返回 [`Outcome::Gated`]（成本门 + 精度门，稳态
@@ -100,8 +99,7 @@ pub const CROSS_CHECK_NEIGHBORS: usize = 5;
 /// 近邻）→ 零 LLM 调用。
 ///
 /// 分数域论证（缺省值报告论证的常量锚）：knn 检索路（T1 fix1 起）的
-/// top-1 分是**余弦相似度**（[-1,1] 域）——与 link 级 `sim_floor`
-/// （「语义相关成边」门槛，serve 缺省 0.35）**同值同域**：
+/// top-1 分是**余弦相似度**（[-1,1] 域的语义相关门槛，serve 缺省 0.35）：
 /// 对账门语义 =「语义相关才值得 LLM 看矛盾」，与成边门槛同一判据。
 /// 门松方向安全：门放行多花的是一次 LLM 调用，是否矛盾由 LLM 终裁
 /// 兜底（误放行不产动作）；门紧方向的代价才是漏检（矛盾对零覆盖）
@@ -158,8 +156,7 @@ pub enum Outcome {
     RetrievalError,
 }
 
-/// 无 embedder 的单次 warn（进程生命周期只提示一次，与 link 级
-/// `warn_no_embedder_once` 同风格——稳态不刷屏，可 grep）。
+/// 无 embedder 的单次 warn（进程生命周期只提示一次——稳态不刷屏，可 grep）。
 fn warn_no_embedder_once() {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -254,8 +251,7 @@ pub async fn cross_check(
     let qvec = match lt.embed_query(&Lingtai::embed_text(new)).await {
         Ok(Some(v)) => v,
         Ok(None) => {
-            // 无 embedder 部署 = 无查询向量源：Gated（与 link 级「无
-            // embedder 整级 skip」同语义；单次 warn 可 grep）
+            // 无 embedder 部署 = 无查询向量源：Gated（单次 warn 可 grep）
             warn_no_embedder_once();
             return Outcome::Gated;
         }
@@ -725,15 +721,11 @@ mod tests {
 
     /// 智能门缺省值的分数域锚（「缺省值报告论证」的可执行面；
     /// T1 fix1 换域后）：knn 检索路的 top-1 分是**余弦相似度**——0.35
-    /// 与 link 级 `sim_floor`（「语义相关成边」门槛，serve
-    /// 缺省 0.35）同值同域；域内锚：语义相关对（近平行向量）远在门上、
+    /// 即语义相关门槛（serve 缺省值）；域内锚：语义相关对（近平行向量）远在门上、
     /// 无关对（近正交向量）远在门下。N=5 起步（plan 指定）。
     #[test]
-    fn score_gate_is_cosine_domain_link_sim_floor_value() {
-        assert_eq!(
-            SCORE_GATE, 0.35,
-            "与 link 级 sim_floor 同值同域（校准的语义相关门槛）"
-        );
+    fn score_gate_is_cosine_domain_semantic_relevance_gate() {
+        assert_eq!(SCORE_GATE, 0.35, "0.35 = 校准的语义相关门槛（余弦域）");
         let related = lingtai_search::vector::cosine(&[0.95, 0.15], &[0.99, 0.1]);
         let unrelated = lingtai_search::vector::cosine(&[0.95, 0.15], &[0.1, 0.99]);
         assert!(related > SCORE_GATE, "语义相关对（cos={related:.4}）须过门");

@@ -71,7 +71,7 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
     "user.token_issued",
     "user.login_failed",
     lingtai_store::backend::EVENT_USER_PURGED,
-    // dream 域（lingtai-dream 常量：在役八 pass，外加已退役三类的存量事件）
+    // dream 域（lingtai-dream 常量：在役七 pass，外加已退役四类的存量事件）
     lingtai_dream::EVENT_DREAM_ENCODE,
     lingtai_dream::EVENT_DREAM_AUDIT,
     lingtai_dream::EVENT_DREAM_UPGRADE,

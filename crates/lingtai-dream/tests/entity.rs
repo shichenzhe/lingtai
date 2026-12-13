@@ -73,7 +73,7 @@ fn dead_chat() -> ChatClient {
 }
 
 /// 直查 events 表全部 dream.entity payload（list_recent_events 不回 payload，
-/// 同 link/merge 测试先例以独立连接只读直查；at 升序）。
+/// 同 merge 测试先例以独立连接只读直查；at 升序）。
 fn dream_entity_payloads(data_dir: &Path) -> Vec<serde_json::Value> {
     let conn = rusqlite::Connection::open(data_dir.join("lingtai.db")).unwrap();
     let mut stmt = conn

@@ -64,7 +64,7 @@
 //!    → `deduped`（候选无向量或未配 embedder 时跳过本路）。
 //! 4. **等价簇（豁免）**：其它 `project:` scope 记忆中与候选
 //!    余弦 ≥ `dedup_sim` 者（内存全量比对 recent + get_all_vectors，
-//!    link 先例；缺向量无从比对即空簇）——**只作判定器输入信号，
+//!    缺向量无从比对即空簇）——**只作判定器输入信号，
 //!    零写入**：等价件不动、不标、不归并（豁免正来自「晋升是复制不
 //!    是搬运」的双活铁则——等价关系不产生对原件的任何触达）。
 //! 5. **判定**（[`GENERALIZE_SYSTEM_PROMPT`] 单条送判）：user payload
@@ -79,7 +79,7 @@
 //!    水位 → **pending** 提议（无事件）；!org_level → `gv:` memo。
 //!
 //! 失败语义（沿编码级）：chat 缺席 → 整轮 skip（`skipped_reason =
-//! "no chat"`，零写入零报错——link 无 embedder 同款降级铁则）；
+//! "no chat"`，零写入零报错）；
 //! ChatClient 不可达（连接错误含 DNS）→ 整轮 `Err`（下轮重扫同窗——
 //! 三路防重保证幂等，无水位不丢不重）；HTTP 4xx/5xx → `skipped_llm_error`
 //! 跳过继续；解析失败 → `skipped_parse_fail` 跳过继续（**不写 memo**——
@@ -426,8 +426,7 @@ async fn judge_l2(
     }
 }
 
-/// 无 chat 的单次 warn（进程生命周期只提示一次——link 无 embedder 同款，
-/// 稳态不刷屏）。
+/// 无 chat 的单次 warn（进程生命周期只提示一次，稳态不刷屏）。
 fn warn_no_chat_once() {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -505,7 +504,7 @@ pub async fn promote_pass(
         return Ok(report);
     };
 
-    // ACL 全量 + 成员份全量 + L2 归属映射（个人规模全表拉取，link/profile
+    // ACL 全量 + 成员份全量 + L2 归属映射（个人规模全表拉取，profile
     // 先例）：映射 v12 project_team（Task 1 DAO），slug → `team:<name>` 全形
     // scope，内存索引——行量 = 项目数；成员份 v15 team_members（
     // DAO）——资格门成员默认通道的轮级快照，逐条判定共用（非逐条取值）。
@@ -785,8 +784,8 @@ pub async fn promote_pass(
             continue;
         }
         // 等价簇（豁免）：其它 project scope 的近余弦记忆——仅作
-        // 判定器输入信号，零写入（不动不标不归并；内存全量比对，link
-        // 先例；缺向量无从比对即空簇）
+        // 判定器输入信号，零写入（不动不标不归并；内存全量比对；
+        // 缺向量无从比对即空簇）
         let equivalents: Vec<&Memory> = recent
             .iter()
             .filter(|o| o.scope.starts_with("project:") && o.scope != m.scope)
@@ -924,7 +923,7 @@ pub async fn promote_pass(
         );
     }
 
-    // 事件：非全零轮落单条 dream.promote（全零轮安静——profile/link 同款）
+    // 事件：非全零轮落单条 dream.promote（全零轮安静——profile 同款）
     if report.l1 != L1Rep::default() || report.l2 != L2Rep::default() {
         let payload = serde_json::json!({
             "owners": owners.into_iter().collect::<Vec<_>>(),

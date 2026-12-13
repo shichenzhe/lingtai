@@ -1038,13 +1038,11 @@ fn llm_log_path_chat_only() {
 #[test]
 fn llm_log_path_none_configured() {
     let out = capture_llm_log(&llm_cfg(false, false));
-    // 无 chat 只关 LLM 五级；链接级降级纯规则边（需嵌入器）
+    // 无 chat 只关 LLM 四级
     assert!(
-        out.contains("dream LLM 五级将跳过：未配置 llm.chat"),
+        out.contains("dream LLM 四级将跳过：未配置 llm.chat"),
         "{out}"
     );
-    assert!(out.contains("链接级降级纯规则边"), "{out}");
-    assert!(out.contains("需嵌入器"), "{out}");
     assert!(out.contains("向量召回关闭：未配置 llm.embedding"), "{out}");
     assert!(!out.contains("ready"), "{out}");
 }
