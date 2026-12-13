@@ -810,7 +810,12 @@ enum Disposition {
     Failed,
     /// 瞬时失败放弃：认领件先留在投递进程手里，等这一回投递里有没有别的
     /// 记录送达再定计不计次。`cut` = 服务端整体不可用，这一轮到此收手。
-    GivenUp { claimed: PathBuf, cut: bool },
+    GivenUp {
+        claimed: PathBuf,
+        /// 最后一次瞬时失败的原因（挪进 failed/ 时写进原因里）。
+        reason: String,
+        cut: bool,
+    },
     /// 鉴权失败：记录已放回待发，整轮收手。
     AuthStop,
 }
@@ -851,6 +856,7 @@ async fn handle(
                     tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：前一条已瞬时放弃，这一条也瞬时失败，服务端整体不可用，本轮收手");
                     return Ok(Disposition::GivenUp {
                         claimed: claimed.to_path_buf(),
+                        reason,
                         cut: true,
                     });
                 }
@@ -861,6 +867,7 @@ async fn handle(
                         backoff.reset();
                         return Ok(Disposition::GivenUp {
                             claimed: claimed.to_path_buf(),
+                            reason,
                             cut: false,
                         });
                     }
@@ -878,19 +885,21 @@ const MAX_ROUNDS: usize = 64;
 const MAX_GIVEUPS: u32 = 5;
 
 /// 被证实的放弃（同一回投递里有别的记录送达）记一次；记满 MAX_GIVEUPS
-/// 挪进 failed/，否则标上「放弃过」放回待发。返回是否挪进了 failed/。
+/// 挪进 failed/（原因带上最后一次失败的原因——后台进程的日志不进任何
+/// 地方），否则标上「放弃过」放回待发。返回是否挪进了 failed/。
 fn confirm_given_up(
     ctx: &Ctx<'_>,
     claimed: PathBuf,
     mut rec: PendingRecord,
+    last: &str,
     now: &str,
 ) -> Result<bool> {
     rec.given_up = true;
     rec.confirmed_giveups += 1;
     if rec.confirmed_giveups >= MAX_GIVEUPS {
-        tracing::warn!(session = %rec.session_id, "session flush：别的记录送得出去、就它连续五次送不出去，挪进 failed");
-        ctx.spool
-            .quarantine(&claimed, &rec, "transient_exhausted", now)?;
+        let reason = format!("transient_exhausted: {last}");
+        tracing::warn!(session = %rec.session_id, reason = %reason, "session flush：别的记录送得出去、就它连续五次送不出去，挪进 failed");
+        ctx.spool.quarantine(&claimed, &rec, &reason, now)?;
         return Ok(true);
     }
     ctx.spool.unclaim(&claimed, &rec)?;
@@ -958,7 +967,10 @@ async fn drain_with(
     let mut backoff = Backoff::default();
     // 这一回放弃的记录（认领件先留在手里）：整回结束时有记录送达过才算
     // 「被证实的放弃」——送达可能发生在放弃之前，也可能在之后
-    let mut given_up: Vec<(PathBuf, PendingRecord)> = Vec::new();
+    let mut given_up: Vec<(PathBuf, PendingRecord, String)> = Vec::new();
+    // 被截断的那一条（前一条已放弃、它紧接着也失败 = 服务端整体不可用）：
+    // 只标「放弃过」，不计次——它失败说明不了它自己有问题
+    let mut cut_off: Option<(PathBuf, PendingRecord)> = None;
     'run: for _ in 0..MAX_ROUNDS {
         // 每轮按开轮时的快照逐条（放弃过的记录这一回不再排队）；跑完一轮
         // 队列里还有（投递期间新登记的）且没被截断，就再来一轮
@@ -991,12 +1003,17 @@ async fn drain_with(
                     rep.segments += n;
                 }
                 Disposition::Failed => rep.failed += 1,
-                Disposition::GivenUp { claimed, cut } => {
-                    given_up.push((claimed, rec));
+                Disposition::GivenUp {
+                    claimed,
+                    cut,
+                    reason,
+                } => {
                     round_cut = true;
                     if cut {
+                        cut_off = Some((claimed, rec));
                         break 'run;
                     }
+                    given_up.push((claimed, rec, reason));
                 }
                 Disposition::AuthStop => break 'run,
             }
@@ -1013,13 +1030,17 @@ async fn drain_with(
     // 有记录送达（待发记录或旧版 outbox 的文件）= 服务端是好的，放弃的各
     // 记一次；一条都没送达（服务端没起来）就不计，只标上「放弃过」放回——
     // 服务端没起来不该把会话记成死信
-    for (claimed, mut rec) in given_up {
+    for (claimed, mut rec, last) in given_up {
         if rep.delivered > 0 || rep.legacy > 0 {
-            rep.failed += confirm_given_up(&ctx, claimed, rec, &now_rfc3339())? as usize;
+            rep.failed += confirm_given_up(&ctx, claimed, rec, &last, &now_rfc3339())? as usize;
         } else {
             rec.given_up = true;
             ctx.spool.unclaim(&claimed, &rec)?;
         }
+    }
+    if let Some((claimed, mut rec)) = cut_off {
+        rec.given_up = true;
+        ctx.spool.unclaim(&claimed, &rec)?;
     }
     rep.pending = spool.pending_len();
     Ok(Some(rep))

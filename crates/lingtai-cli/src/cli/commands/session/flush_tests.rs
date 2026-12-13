@@ -1242,7 +1242,11 @@ async fn a_record_that_keeps_failing_while_others_succeed_is_quarantined_after_f
         "第五次被证实的放弃：挪进 failed/"
     );
     let failed = stored(&spool, &poison).unwrap();
-    assert_eq!(failed.failed_reason.as_deref(), Some("transient_exhausted"));
+    let reason = failed.failed_reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with("transient_exhausted: ") && reason.contains("503"),
+        "死信原因带上最后一次失败的原因（后台进程的日志不进任何地方，事后只能看它）：{reason}"
+    );
     let reqs = srv.received_requests().await.unwrap();
     let poison_reqs = reqs
         .iter()
@@ -1389,9 +1393,10 @@ async fn two_poison_records_do_not_starve_the_records_behind_them() {
         "第二回：没试过的 h 先送达"
     );
     assert!(waits.is_empty(), "放弃过的记录每回只试一次");
-    for t in &files[..2] {
-        let s = stored(&spool, t).unwrap();
-        assert!(s.given_up && s.confirmed_giveups == 1, "{s:?}");
+    // p1 的放弃有 h 的送达对照，计一次；p2 是紧接着被截断的，只标放弃过
+    for (t, confirmed) in [(files[0].clone(), 1), (files[1].clone(), 0)] {
+        let s = stored(&spool, &t).unwrap();
+        assert!(s.given_up && s.confirmed_giveups == confirmed, "{s:?}");
     }
     let reqs = srv.received_requests().await.unwrap();
     let hits = |id: &str| {
@@ -2060,6 +2065,56 @@ fn a_claim_that_cannot_be_read_is_an_error() {
     assert!(spool.read_claimed(&p).is_err());
     std::fs::remove_file(&p).unwrap();
     assert!(spool.read_claimed(&p).is_err());
+}
+
+/// 一条记录送达之后服务端整体不可用：P 连败放弃，C 紧接着也失败（整轮
+/// 收手）。日志说的是「服务端整体不可用」——C 只标「放弃过」，不记被证实
+/// 的放弃：P 是会把服务端打崩的毒丸时，C 回回跟着撞上重启窗口，照记的话
+/// 五回之后无辜的 C 也进 failed/。
+#[tokio::test]
+async fn a_record_cut_off_right_after_another_gave_up_is_not_counted() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let (srv, base) = mock().await;
+    let hit = |id: &'static str, code: u16| {
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .and(body_partial_json(serde_json::json!({
+                "payload": {"session_id": id}
+            })))
+            .respond_with(ResponseTemplate::new(code))
+            .mount(srv)
+    };
+    hit("a-w001", 200).await;
+    hit("p-w001", 503).await;
+    hit("c-w001", 503).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let msg: &[(&str, &str)] = &[("2026-12-13T01:00:00.000Z", "hi")];
+    let mut files = Vec::new();
+    for (i, name) in ["a", "p", "c"].iter().enumerate() {
+        let t = transcript(tmp.path(), &format!("{name}.jsonl"), msg);
+        spool
+            .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 5 + i)))
+            .unwrap();
+        files.push(t);
+    }
+    let mut waits = Vec::new();
+    let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 2));
+    let p = stored(&spool, &files[1]).unwrap();
+    let c = stored(&spool, &files[2]).unwrap();
+    assert!(
+        p.given_up && p.confirmed_giveups == 1,
+        "P 的放弃有送达对照，计一次：{p:?}"
+    );
+    assert!(
+        c.given_up && c.confirmed_giveups == 0,
+        "C 是被截断的，只标放弃过：{c:?}"
+    );
 }
 
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
