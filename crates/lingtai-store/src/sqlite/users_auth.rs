@@ -76,8 +76,10 @@ impl SqliteStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// 用户档案更新（v24）：逐字段独立（None = 不改；Some("") = 清空）；
-    /// 返回是否有行（行不存在 Ok(false)，set_user_admin 同款）。
+    /// 用户档案更新（v24）：逐字段独立（None = 不改；Some("") = 清空
+    /// 落 NULL；Some(v) = 设值）；返回是否有行（行不存在 Ok(false)，
+    /// set_user_admin 同款）。空串落 NULL 与 PG 同口径——不存空串，
+    /// 读回即「未设置」。
     pub(crate) fn update_user_profile(
         &self,
         username: &str,
@@ -87,8 +89,8 @@ impl SqliteStore {
         let conn = self.inner.conn.lock().unwrap();
         let n = conn.execute(
             "UPDATE users SET
-               display_name = COALESCE(?2, display_name),
-               email = COALESCE(?3, email)
+               display_name = CASE WHEN ?2 = '' THEN NULL ELSE COALESCE(?2, display_name) END,
+               email = CASE WHEN ?3 = '' THEN NULL ELSE COALESCE(?3, email) END
              WHERE username = ?1",
             params![username, display_name, email],
         )?;

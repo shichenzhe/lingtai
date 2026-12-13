@@ -24,7 +24,7 @@ pub trait WriteHooks: Send + Sync {
 /// 的记忆索引同步复用超trait [`WriteHooks::sync_index`]。
 #[async_trait]
 pub trait LedgerHooks: WriteHooks {
-    /// 段可索引守卫：untrusted / docs 键域（`session_id` 含 `-p` 分量）
+    /// 段可索引守卫：untrusted / docs 键域（PDF 分块键 `…-pNNN`）
     /// 段不进检索召回（隔离面与 encode 门同位但语义独立）。
     fn transcript_indexable(&self, t: &TranscriptRecord) -> bool;
     /// 段正文嵌入（embedder 快照读；缺席 → None = 向量路空转，空响应

@@ -740,7 +740,7 @@ async fn wait_login_page_ready(port: u16) -> bool {
 }
 
 /// M50（Task 9）LDAP 真库全链：tempdir 起 `lingtai serve`（**sqlite** 数据
-/// 目录——M20 实例级互斥铁则：e2e 不碰 PG 矩阵；`[auth.ldap]` 直绑指真
+/// 目录——M20「e2e 不碰 PG 矩阵」铁则（避开守卫锁与共享测试库的互扰）；`[auth.ldap]` 直绑指真
 /// openldap 容器）→ 子进程 `lingtai login`（`LINGTAI_PASSWORD` 非交互 +
 /// stdin 喂用户名 + `--config` 指 tempdir 客户端配置——**绝不动
 /// ~/.lingtai**）→ 断言链：

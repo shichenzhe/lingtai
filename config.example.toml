@@ -55,7 +55,8 @@ metrics_enabled = true     # Prometheus /metrics 端点（false = 不安装不�
 # 匿名 bind/search 形态有意允许）。启动校验六条（配置错误不静默）：url
 # 空 / 两形态同配 / 搜索形态缺 base 或 filter / ldaps:// 且 starttls 同开
 #（双重 TLS 封装）/ 绑定形态必选一（只配 url 拒）/ 孤儿
-# service_password 拒。
+# service_password 拒。本段以 [server] auth_token 在场为前提：鉴权
+# 关闭 + 本段在场 → 启动报错（不静默跑无鉴权形态）。
 # [auth.ldap]
 # url = "ldap://ldap.example.com:389"       # ldap://host:389 或
 #                                          # ldaps://host:636（连接即 TLS，
@@ -473,8 +474,9 @@ interval_secs = 3600        # 清理循环间隔（秒；钳 ≥60——清理�
 [mcp]
 skills_supply = true        # skills 供给开关：active procedural 记忆投影为
                             # skills/resources 面供客户端发现加载；false =
-                            # 关闭 skills/resources capability 广告（企业
-                            # 自审场景的来源管控——客户端只见工具面）
+                            # 关闭 skills/resources capability 广告，四个供给
+                            # 方法直接请求也答 method_not_found（企业自审场景
+                            # 的来源管控——客户端只见工具面）
 
 [prospective]
 scan_secs = 60              # 到期触发扫描间隔（秒；钳 ≥30）：trigger_at 到期

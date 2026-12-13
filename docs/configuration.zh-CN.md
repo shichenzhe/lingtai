@@ -105,7 +105,7 @@ bind = "0.0.0.0:8420"
 
 ### 2.1 LDAP 身份源（[auth.ldap]）
 
-整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`GET /login` 303 到静态提示页——POST 无凭证落 401、带有效凭证 404）。本段以 `server.auth_token` 在场为前提：缺席时下面六条校验照常执行，但服务端仍按无鉴权形态运行——鉴权链不挂载、系统配置视图的鉴权形态读数为 `off`，且没有任何针对本段的告警。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
+整段可选——段缺失 = LDAP 登录能力关闭（`/api/auth/login` 恒 404；`GET /login` 303 到静态提示页——POST 无凭证落 401、带有效凭证 404）。本段以 `server.auth_token` 在场为前提：缺席时下面六条校验照常先执行，随后**启动报错**并指名 `[server] auth_token`——与 `[auth.oauth]` 同一条规则（LDAP 表单登录以登录态为前提，登录态依赖 bootstrap token 建立的身份表；配置错误不得静默放过）。示例文件整段保持注释形态（能力段形态——解除注释即启用）。绑定形态二选一：**直绑**（只配 `dn_template`）或**搜索**（`user_base` + `user_filter` 必备，服务账号可选）。
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
@@ -371,7 +371,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
-| `mcp.skills_supply` | true | MCP skills 供给面（SEP-2640）：全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe——客户端只见纯工具面形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变 |
+| `mcp.skills_supply` | true | MCP skills 供给面（SEP-2640）：全部 active procedural 记忆（排除 TTL 过期）投影为 MCP skill，经 `skills/list` / `skills/get` / `resources/list` / `resources/read` 四方法供给（面语义见 [api.zh-CN.md](api.zh-CN.md) §3.1）；供给面变化点亮 `notifications/resources/list_changed` / `notifications/resources/updated` 订阅通知。`false` = capability 广告整体撤下 skills / resources / list_changed / subscribe，四个供给方法直接请求也答 `method_not_found`（-32601）——客户端只见纯工具面形态（企业自审场景：供给侧内容管控）。两种取值下工具 wire 均不变 |
 
 姿态注记：
 

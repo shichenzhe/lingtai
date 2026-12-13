@@ -457,7 +457,8 @@ impl PgStore {
     ///
     /// **守卫**（与 [`crate::index::TranscriptIndexer::indexable`]
     /// 同一语义的 SQL 形态）：`untrusted = FALSE`（不可信段不进召回）+
-    /// `session_id NOT LIKE '%-p%'`（docs 键域排除；占位段行 session_id
+    /// `session_id !~ '-p[0-9]{3}(-|$)'`（docs 键域排除——PDF 分块键
+    /// `-p` + 恰三位数字，与 Rust 侧同义；占位段行 session_id
     /// NULL → 谓词 NULL 即排除，且 content 为空本就无命中；tombstone 行
     /// content 已置空同构不命中）。空 token / 零窗 → `Some(空)`（0 命中
     /// 短路，与 memories 通道同口径）。写路径零改动（v24 索引随
@@ -480,7 +481,7 @@ impl PgStore {
              WHERE content ||| $1::text[]
                AND owner = $2
                AND untrusted = FALSE
-               AND session_id NOT LIKE '%-p%'
+               AND session_id !~ '-p[0-9]{3}(-|$)'
              ORDER BY pdb.score(id) DESC
              LIMIT $3",
         )

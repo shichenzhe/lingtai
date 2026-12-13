@@ -105,7 +105,7 @@ Removed legacy surface:
 
 ### 2.1 LDAP identity source ([auth.ldap])
 
-The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The section presupposes `server.auth_token` being present: without it the six rules below are still validated, but the server keeps running in no-auth mode — the auth chain is not mounted and the system config view reports auth mode `off`, with no warning about the section. The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
+The whole section is optional — absent = the LDAP login capability is off (`/api/auth/login` stays 404; `GET /login` 303s to the static notice page — POST gets 401 without credentials, 404 with valid credentials). The section presupposes `server.auth_token` being present: without it the six rules below are still validated first, and startup then **fails** with a named error pointing at `[server] auth_token` — the same rule as `[auth.oauth]` (LDAP form login needs a login state, and the login state rests on the identity table the bootstrap token creates; a configuration error must not pass silently). The example file keeps this entire block commented (the capability-section form — uncomment to enable). Two binding forms, exactly one: **direct bind** (`dn_template` only) or **search** (`user_base` + `user_filter` mandatory, service account optional).
 
 | Section.key | Default | Description |
 |---|---|---|
@@ -371,7 +371,7 @@ One key. The whole section is optional — absent = the default posture (zero dr
 
 | Section.key | Default | Description |
 |---|---|---|
-| `mcp.skills_supply` | true | The MCP skills supply face (SEP-2640): every active procedural memory (TTL-expired excluded) is projected as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read` (face semantics in [api.md](api.md) §3.1); supply-face changes light the `notifications/resources/list_changed` / `notifications/resources/updated` subscription notifications. `false` = the capability advertisement drops skills / resources / list_changed / subscribe wholesale — clients see the tools-only posture (the enterprise self-review scenario: supply-side content governance). The tool wire is unchanged either way |
+| `mcp.skills_supply` | true | The MCP skills supply face (SEP-2640): every active procedural memory (TTL-expired excluded) is projected as an MCP skill served through `skills/list` / `skills/get` / `resources/list` / `resources/read` (face semantics in [api.md](api.md) §3.1); supply-face changes light the `notifications/resources/list_changed` / `notifications/resources/updated` subscription notifications. `false` = the capability advertisement drops skills / resources / list_changed / subscribe wholesale, and all four supply methods answer `method_not_found` (-32601) even when asked directly — clients see the tools-only posture (the enterprise self-review scenario: supply-side content governance). The tool wire is unchanged either way |
 
 Posture notes:
 

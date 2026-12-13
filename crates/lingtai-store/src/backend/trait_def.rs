@@ -700,7 +700,7 @@ pub trait StoreBackend: Send + Sync {
     /// tantivy 逃生舱——两实现显式 `None` 覆盖；PG pg_search 模式为段表
     /// 全文检索）。批 11 起 trait 方法零缺省实现（spec §5.2——编译期
     /// 强制逐实现覆盖，不留「忘覆盖而静默回落」窗口）。
-    /// 守卫（`untrusted = FALSE AND session_id NOT LIKE '%-p%'`）
+    /// 守卫（`untrusted = FALSE AND session_id !~ '-p[0-9]{3}(-|$)'`）
     /// 与 [`crate::index::TranscriptIndexer::indexable`] 同一语义；空查询
     /// token / 零窗 → `Some(空)`（0 命中，与 memories 通道同口径）。
     async fn transcript_bm25_native(
@@ -803,7 +803,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 审计浏览窗口（R8-C/M115）：过滤谓词单源 query_ir::build_events_where，
     /// 行查询与 COUNT 同 WHERE 栈一次返回；排序 `at DESC, id ASC`（审计
-    /// 时序，list_recent_events 同款 tie-break）。
+    /// 时序，list_recent_events 同款 tie-break）。payload 解码失败按错误
+    /// 上抛（fail-closed，同 [`Self::list_events_since`]）。
     async fn list_events_filtered(
         &self,
         q: &crate::query_ir::EventQuery<'_>,
@@ -1059,7 +1060,8 @@ pub trait StoreBackend: Send + Sync {
 
     /// 游标增量读事件（投递面）：`id > after_id ORDER BY id ASC LIMIT n`
     /// ——ULID 时间有序走 PK 索引免新索引；`after_id` 空串 = 从头（游标
-    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。
+    /// 初值非空的常态订阅不会走到；空库新建即空串起步）。payload 解码
+    /// 失败按错误上抛（fail-closed，同 [`Self::list_events_by_kind`]）。
     async fn list_events_since(&self, after_id: &str, limit: u32) -> anyhow::Result<Vec<Event>>;
 
     /// 重置 token（替代已移除的 v15 单列 set_user_token_hash）：
@@ -1076,10 +1078,10 @@ pub trait StoreBackend: Send + Sync {
     async fn set_user_admin(&self, username: &str, is_admin: bool) -> anyhow::Result<bool>;
 
     /// 用户档案更新（v24）：`display_name` / `email` 逐字段独立——
-    /// `None` = 不改；`Some("")` = 清空；`Some(v)` = 设值。行不存在 →
-    /// `Ok(false)`（[`Self::set_user_admin`] 同款 bool；REST 404 由调用
-    /// 方前置 get_user 收口）。档案是人读元数据：认证/授权/审计语义均
-    /// 不参与。
+    /// `None` = 不改；`Some("")` = 清空（落 NULL，读回 `None`，不存
+    /// 空串——两后端同口径）；`Some(v)` = 设值。行不存在 → `Ok(false)`
+    /// （[`Self::set_user_admin`] 同款 bool；REST 404 由调用方前置
+    /// get_user 收口）。档案是人读元数据：认证/授权/审计语义均不参与。
     async fn update_user_profile(
         &self,
         username: &str,

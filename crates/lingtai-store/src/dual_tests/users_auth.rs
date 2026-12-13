@@ -568,5 +568,51 @@ async fn user_tokens_ttl_equivalent_across_backends() {
     }
 }
 
-// ---- memory_edges 三法双后端等价（迁移 v11 +
-// 递归 CTE；canonical 纯函数表测在 backend.rs） ----
+// ---- users 档案列（display_name / email）双后端等价 ----
+
+/// 档案清空语义双后端等价：`Some("")` = 清空落 NULL（读回 `None`，
+/// 不存空串）；`None` = 不改；`Some(v)` = 设值。
+#[tokio::test]
+async fn update_user_profile_clear_stores_null_equivalently() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        b.create_user("prof", "hash-prof", false, None)
+            .await
+            .unwrap();
+        b.update_user_profile("prof", Some("显示名"), Some("a@b.c"))
+            .await
+            .unwrap();
+        let row = b
+            .get_user("prof")
+            .await
+            .unwrap()
+            .expect("[{name}] 档案行在场");
+        assert_eq!(row.display_name.as_deref(), Some("显示名"), "[{name}]");
+        assert_eq!(row.email.as_deref(), Some("a@b.c"), "[{name}]");
+
+        // 清空：落 NULL，未传字段不动
+        assert!(
+            b.update_user_profile("prof", Some(""), None).await.unwrap(),
+            "[{name}]"
+        );
+        let row = b.get_user("prof").await.unwrap().unwrap();
+        assert_eq!(row.display_name, None, "[{name}] 清空落 NULL，不存空串");
+        assert_eq!(row.email.as_deref(), Some("a@b.c"), "[{name}] 未传字段不动");
+
+        // 已清空后再省略该字段：保持 NULL；另一字段清空
+        assert!(
+            b.update_user_profile("prof", None, Some("")).await.unwrap(),
+            "[{name}]"
+        );
+        let row = b.get_user("prof").await.unwrap().unwrap();
+        assert_eq!(row.display_name, None, "[{name}] 省略 = 不改（保持 NULL）");
+        assert_eq!(row.email, None, "[{name}] 清空落 NULL");
+
+        // 设值往返
+        b.update_user_profile("prof", Some("新名字"), None)
+            .await
+            .unwrap();
+        let row = b.get_user("prof").await.unwrap().unwrap();
+        assert_eq!(row.display_name.as_deref(), Some("新名字"), "[{name}]");
+    }
+}

@@ -138,7 +138,8 @@ async fn export_download_gate() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN, "普通账号 403");
 }
 
-/// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节、scope 过滤生效；
+/// 缺省下载：记忆层单文件 markdown 附件、无 transcripts 节（文件头标
+/// 「未含」）、scope 过滤生效；
 /// 端点在 `/api` 树内（响应带 `x-lingtai-storage` 只读头）。
 #[tokio::test]
 async fn export_defaults_and_scope_filter() {
@@ -173,6 +174,10 @@ async fn export_defaults_and_scope_filter() {
     assert!(md.contains("alice 的导出内容样例足够长"));
     assert!(md.contains("eng 团队的导出内容样例足够长"));
     assert!(!md.contains("## transcripts"), "缺省无 T0 节");
+    assert!(
+        md.contains("- transcripts: 0 rows（未含）"),
+        "缺省不带底账——文件头如实标注「未含」：{md}"
+    );
     assert!(md.contains("type: semantic"), "frontmatter 口径与 CLI 同款");
 
     // scope 前缀过滤：只 alice
@@ -277,4 +282,23 @@ async fn export_with_transcripts_truncation() {
     assert!(md.contains("session_id: s1"));
     assert!(md.contains("truncated: true"), "截断如实标注");
     assert!(md.contains("chars_total: 120"), "原始长度标注");
+
+    // 带范围过滤 + 附带底账：文件头明示底账跨全部 owner、不受范围过滤
+    let resp = req(
+        &app,
+        "GET",
+        "/api/export?scope=personal%3Aalice&with_transcripts=1",
+        &ui_root(),
+        "",
+    )
+    .await;
+    let md = body_string(resp).await;
+    assert!(
+        md.contains("scope filter: personal:alice"),
+        "文档头列出范围：{md}"
+    );
+    assert!(
+        md.contains("transcripts: 1 rows（全部所有者，不受 scope 过滤）"),
+        "附带底账时文档头明示跨 owner：{md}"
+    );
 }

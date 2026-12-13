@@ -24,7 +24,8 @@ $("page-body").innerHTML = `
       <input class="lt-input" name="max_chars" type="number" min="0" step="1" value="${DEFAULT_MAX_CHARS}"></div>
     <div class="lt-field grow-2"><label>&nbsp;</label>
       <label style="display:flex;gap:8px;align-items:center;height:32px">
-        <input type="checkbox" name="with_transcripts" value="1"> ${t("exp.t0")}</label></div>
+        <input type="checkbox" name="with_transcripts" value="1"> ${t("exp.t0")}</label>
+      <div class="lt-field-hint">${t("exp.t0.hint")}</div></div>
     <div class="lt-field"><button class="lt-btn primary" type="submit">${t("exp.submit")}</button></div>
   </form>
 </div>`;

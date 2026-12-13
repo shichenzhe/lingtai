@@ -10,7 +10,8 @@ use std::sync::Arc;
 use crate::auth;
 use crate::governance;
 use crate::run::{
-    effective_auth_identities, effective_auth_token, reject_removed_auth_section, warn_open_bind,
+    effective_auth_identities, effective_auth_token, rate_limit_log_plan,
+    reject_removed_auth_section, warn_open_bind,
 };
 use crate::session_summary;
 use crate::storage::{
@@ -2285,8 +2286,8 @@ fn config_auth_ldap_unknown_key_rejected() {
 
 /// 启动装配面接线（[`effective_auth_identities`]，挂
 /// `effective_auth_token` 先例旁）：`[auth.ldap]` 非法 → 启动明确报错
-/// （六条文案透传）；合法 `[auth.ldap]` → M15 检查放行、无 auth_token
-/// 时鉴权仍关（配置面与 token 身份装配正交——认证逻辑后续 task 接线）。
+/// （六条文案透传）；合法但鉴权关闭 → 同样报错（登录态以身份表为
+/// 前提，无 bootstrap token 即无身份表）；合法 + `auth_token` → 装配放行。
 #[tokio::test]
 async fn effective_auth_identities_validates_ldap_section_at_startup() {
     let dir = tempfile::tempdir().unwrap();
@@ -2296,17 +2297,119 @@ async fn effective_auth_identities_validates_ldap_section_at_startup() {
     let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("url"), "校验文案须透传到启动报错：{msg}");
-    // 合法 → 放行（无 auth_token → 鉴权关，现状兼容）
+    // 合法但鉴权关闭（无 auth_token）→ 启动明确报错，不静默
     let cfg = parse_cfg(
         "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
              dn_template = \"uid={login},dc=example,dc=com\"\n",
     );
+    let err = effective_auth_identities(&cfg, &lt).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("[auth.ldap] 需要鉴权开启"),
+        "单配 [auth.ldap] 启动须报错并指名本段：{msg}"
+    );
+    assert!(
+        msg.contains("[server] auth_token"),
+        "报错须指路 auth_token：{msg}"
+    );
+    // 配上 bootstrap token → 装配放行（身份表在场，LDAP 登录可工作）
+    let mut cfg = parse_cfg(
+        "[auth.ldap]\nurl = \"ldap://ldap.example.com\"\n\
+             dn_template = \"uid={login},dc=example,dc=com\"\n",
+    );
+    cfg.server.auth_token = Some("tok-boot".into());
     assert!(
         effective_auth_identities(&cfg, &lt)
             .await
             .unwrap()
-            .is_none(),
-        "合法 [auth.ldap] 不触发 M15 报错；鉴权开关仍由 auth_token 决定"
+            .is_some(),
+        "合法 [auth.ldap] + auth_token 装配出身份表"
+    );
+}
+
+/// 限流启动日志的分流表（纯函数）：返回 (打 per-token enabled /
+/// 打 anon enabled / 打「鉴权关闭」warn)。鉴权关闭时 anon 窗根本不
+/// 挂载、per-token 窗只对带凭证的请求计数——不得再按配置键打
+/// 「enabled」。
+#[test]
+fn rate_limit_log_plan_truth_table() {
+    use rate_limit_log_plan as plan;
+    assert_eq!(plan(300, 0, true), (true, false, false));
+    assert_eq!(plan(0, 60, true), (false, true, false));
+    assert_eq!(plan(300, 60, true), (true, true, false));
+    assert_eq!(plan(300, 60, false), (false, false, true));
+    assert_eq!(plan(0, 60, false), (false, false, true));
+    assert_eq!(plan(300, 0, false), (false, false, true));
+    assert_eq!(plan(0, 0, false), (false, false, false));
+}
+
+/// 捕获 tracing 输出的共享缓冲（MakeWriter）。本测用 thread-local
+/// `with_default` 形态——被测函数在同一线程同步执行，不跨任务。
+#[derive(Clone)]
+struct CaptureBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CaptureBuf {
+    type Writer = CaptureBuf;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 限流器装配的启动日志按实际挂载面输出（接线测试，锁的是
+/// [`crate::run::build_rate_limiter`] 而不只是分流表）：鉴权关闭时不打
+/// 「rate limit enabled」、打一行 warn；鉴权开启时两条 enabled、无 warn；
+/// 装配本身两臂一致（日志分流不改挂载）。
+#[test]
+fn build_rate_limiter_logs_match_mount_surface() {
+    use crate::run::build_rate_limiter;
+    let capture = |auth_on: bool| -> (String, bool, bool) {
+        let buf = CaptureBuf(Default::default());
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let stack = tracing::subscriber::with_default(sub, || build_rate_limiter(31, 67, auth_on))
+            .expect("任一窗 > 0 → 栈在场");
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (text, stack.per_token.is_some(), stack.anon.is_some())
+    };
+
+    let (off, per_token, anon) = capture(false);
+    assert!(per_token && anon, "鉴权关闭不改装配：两窗都挂");
+    assert!(
+        off.contains("rate limit keys set but auth is off"),
+        "鉴权关闭打一行 warn：{off}"
+    );
+    assert!(
+        !off.contains("rate limit enabled"),
+        "鉴权关闭不得打 enabled：{off}"
+    );
+
+    let (on, per_token, anon) = capture(true);
+    assert!(per_token && anon);
+    assert!(
+        on.contains("rate limit enabled (per-token fixed window)"),
+        "{on}"
+    );
+    assert!(
+        on.contains("rate limit enabled (anon per-IP fixed window)"),
+        "{on}"
+    );
+    assert!(!on.contains("auth is off"), "{on}");
+
+    assert!(
+        build_rate_limiter(0, 0, false).is_none(),
+        "双 0 → 不挂栈、不打日志"
     );
 }
 

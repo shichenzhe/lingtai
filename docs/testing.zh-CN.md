@@ -475,7 +475,7 @@ MRR 跌 -19.4%、与权重无关——第三路 RRF 本身污染排序。解读�
 - **webhook 族**——外发投递可靠性矩阵：HMAC 签名、拉取游标、指数退避、死信禁用、事件回放；后续增补 `GET /api/events` REST 面（游标翻页 + `next`、[1,500] 上限钳制以 505 行播种真锁、已认证门臂）与 lingtai-mcp 对同一游标原语的 rest 中继。
 - **MCP OAuth 族**（`tests/oauth_flow.rs`，18 例）——内置 AS 授权码 + PKCE 链、refresh token 用即旋转防重放，以及刷新时的账号现态回查（禁用 / 删除账号被拒且 token 焚毁、续签 `super` 跟随当前角色、users 表读失败 fail-closed 且凭证保留）。
 - **记忆 TTL 族**——`expires_at` 读面动态隐身（列表/检索缺省滤、`include_expired` 可见、get 直取）。
-- **stateless MCP 族**（`tests/mcp_stateless.rs`，18 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack。后续扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管钳 `personal:<sub>`、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
+- **stateless MCP 族**（`tests/mcp_stateless.rs`，19 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack。后续扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管钳 `personal:<sub>`、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
 
 ### 3.4 rmcp 升级验收记录（0.6.4 → 3.12.0）
 

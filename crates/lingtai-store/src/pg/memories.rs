@@ -142,7 +142,11 @@ impl PgStore {
         actor: &str,
         reason: &str,
     ) -> anyhow::Result<Memory> {
-        m.validate()?;
+        // scope 原样带过（存量带逗号的行）不触逗号禁令：先取行现值再
+        // 校验，校验与查行的先后次序不变（行不存在仍由下方快照报
+        // NotFound）
+        let current_scope = self.get_memory_quiet(id).await?.map(|m| m.scope);
+        m.validate_on_update(current_scope.as_deref())?;
         let now = Utc::now();
         let mut tx = self
             .pool
@@ -544,7 +548,7 @@ impl PgStore {
             trigger_at: None,
             fired_at: None,
         };
-        proposal.validate()?;
+        proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
         tx.commit().await.context("commit propose_memory_edit")?;
         Ok(row)
@@ -612,7 +616,7 @@ impl PgStore {
             trigger_at: None,
             fired_at: None,
         };
-        proposal.validate()?;
+        proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
         tx.commit()
             .await

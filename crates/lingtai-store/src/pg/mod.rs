@@ -190,8 +190,8 @@ pub struct PgStore {
 }
 
 /// 首启引导锁的键高位（`"LING"` ASCII，advisory lock 64 位键的高 32 位）；
-/// 低 32 位取库 OID——advisory lock 的键空间是实例级的，按库派生键
-/// 才能让同实例上它库的首启引导互不阻塞、锁滞留的波及面止于本库。
+/// 低 32 位取库 OID——advisory lock 的键空间按 database 隔离（PG17
+/// 实测同实例跨库不互斥），按库派生键只是把同一隔离面写显式；键值不变。
 /// 与 serve 守卫锁（[`SERVE_GUARD_ADVISORY_KEY`]）同族不同键，互不干涉。
 const BOOT_ADVISORY_CLASS: i64 = 0x4C49_4E47;
 
