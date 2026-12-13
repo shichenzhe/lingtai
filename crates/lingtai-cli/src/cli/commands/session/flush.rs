@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::commands::session::ingest::{HTTP_TIMEOUT, segment_body, segments_of};
+use crate::cli::commands::session::ingest::{capture_client, segment_body, segments_of};
 use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::resolve_client;
 use lingtai_ingest::adapters::claude_code::ClaudeCodeAdapter;
@@ -62,6 +62,21 @@ fn private_dir(dir: &Path) -> io::Result<()> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// 目录里指定前缀的 `.json` 文件数（目录不存在算 0；不读内容）。
+fn json_file_count(dir: &Path, prefix: &str) -> usize {
+    fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| {
+                    let n = e.file_name();
+                    let n = n.to_string_lossy();
+                    n.starts_with(prefix) && n.ends_with(".json")
+                })
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// 写文件：先写同目录的临时名再 rename（要么完整要么不存在）；unix 下
@@ -260,6 +275,13 @@ impl Spool {
         Ok((pending.len(), failed, oldest))
     }
 
+    /// 队列里没有待发记录、旧版待发目录也没有待转送的文件。只数文件名、
+    /// 不读内容——它跑在 hook 路径上。
+    pub(crate) fn is_idle(&self) -> bool {
+        json_file_count(&self.pending_dir(), "") == 0
+            && json_file_count(&self.legacy_outbox(), "session-end-") == 0
+    }
+
     /// 投递进程的排他锁：拿不到（另一实例在跑）返回 None；进程退出或崩溃
     /// 时由操作系统释放，不需要陈旧锁判定。
     pub(crate) fn lock(&self) -> Result<Option<fs::File>> {
@@ -284,10 +306,9 @@ impl Spool {
     }
 }
 
-/// hook 的 stdin → 待发记录。记录文件不存在、stdin 不是 JSON 或没带
+/// hook 的 stdin → 待发记录；记录文件不存在、stdin 不是 JSON 或没带
 /// `transcript_path` 时返回 None（没东西可送，不登记也不报错）。`project`
-/// 取 stdin 里的 `cwd` 的目录名（它跟着 Claude 当前目录走），缺失才用
-/// `fallback_cwd`；`session_id` 缺失时取记录文件名去扩展名。
+/// 取 stdin 里 `cwd` 的目录名（跟着 Claude 当前目录走），`session_id` 缺失取文件名。
 pub(crate) fn record_from_hook_input(
     input: &str,
     fallback_cwd: &Path,
@@ -368,7 +389,7 @@ impl Backoff {
     }
 }
 
-/// 文件还在变时最多试这么多次（两次尝试之间的等待见投递循环的 `read_settled`）。
+/// 文件还在变时最多读这么多次（每次读完等一拍再看文件变没变）。
 pub(crate) const SETTLE_ATTEMPTS: usize = 5;
 
 /// 会话记录是异步写的，hook 触发时最后几行可能还没落盘：读前读后各取一次
@@ -378,8 +399,11 @@ pub(crate) fn read_stable(path: &Path, between: &mut dyn FnMut(usize)) -> io::Re
     for attempt in 1..=SETTLE_ATTEMPTS {
         let before = stamp(path)?;
         let text = fs::read_to_string(path)?;
+        if attempt == SETTLE_ATTEMPTS {
+            return Ok(text); // 最后一次读完就返回，不再等
+        }
         between(attempt);
-        if attempt == SETTLE_ATTEMPTS || stamp(path)? == before {
+        if stamp(path)? == before {
             return Ok(text);
         }
     }
@@ -422,15 +446,6 @@ pub(crate) struct DrainReport {
     pub legacy: usize,
     /// 本轮结束时仍在待发的记录数。
     pub pending: usize,
-}
-
-/// 与 `session ingest` 同一个客户端口径（共享 http 构造器 + 同一超时）。
-fn http_client(auth: Option<&str>) -> Result<reqwest::Client> {
-    lingtai_llm::http::lingtai_client()
-        .timeout(HTTP_TIMEOUT)
-        .default_headers(lingtai_mcp::auth_headers(auth))
-        .build()
-        .context("构造 HTTP 客户端失败")
 }
 
 /// 逐段 POST /api/capture；任一段失败即返回那一段的归类（已送出的段幂等，
@@ -489,10 +504,8 @@ async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usiz
 }
 
 /// 旧版 hook 留在 `~/.lingtai/outbox/` 的整文件载荷走同一条管线：送达即删；
-/// 永久失败挪进 failed/（载荷里补上原因）；瞬时失败按同一套退避重试、八轮
-/// 后本轮收手、文件留着；鉴权失败整轮收手。`retry` = 瞬时失败还退避不退避
-/// （待发队列这一轮已被瞬时失败截断时不再空等）。返回（转送成功数, 挪进
-/// failed 数）。
+/// 永久失败挪进 failed/（载荷里补上原因）；瞬时失败与鉴权失败停下、文件留着。
+/// 返回（转送成功数, 挪进 failed 数）。
 async fn relay_legacy(
     ctx: &Ctx<'_>,
     retry: bool,
@@ -501,6 +514,7 @@ async fn relay_legacy(
     let Ctx {
         spool, http, base, ..
     } = ctx;
+    // retry = 瞬时失败还退避不退避：待发队列这一轮已被瞬时失败截断时不再空等
     let mut backoff = Backoff::default();
     let dir = spool.legacy_outbox();
     let entries = match fs::read_dir(&dir) {
@@ -727,7 +741,7 @@ pub(crate) async fn drain(
     let Some(_guard) = spool.lock()? else {
         return Ok(None);
     };
-    let http = http_client(auth)?;
+    let http = capture_client(auth)?;
     let ctx = Ctx {
         spool,
         http: &http,
@@ -806,20 +820,33 @@ pub fn execute(a: FlushArgs) -> Result<()> {
             .read_to_string(&mut input)
             .context("读取 hook 输入失败")?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        if let Some(rec) = record_from_hook_input(&input, &cwd, &now_rfc3339()) {
-            spool.enqueue(&rec)?;
-            if let Err(e) = spool.trim_oldest(MAX_PENDING) {
-                tracing::warn!(error = %e, "session flush：待发队列封顶检查失败");
+        let registered = match record_from_hook_input(&input, &cwd, &now_rfc3339()) {
+            Some(rec) => {
+                spool.enqueue(&rec)?;
+                // 只有真超限了才读记录排序（hook 路径上不多读 1000 个文件）
+                if json_file_count(&spool.pending_dir(), "") > MAX_PENDING
+                    && let Err(e) = spool.trim_oldest(MAX_PENDING)
+                {
+                    tracing::warn!(error = %e, "session flush：待发队列封顶检查失败");
+                }
+                true
             }
-        }
-        // 唤起失败不影响登记：记录已在盘上，下次会话开始或结束再来
-        if let Err(e) = exe().and_then(|exe| spawn_drainer(&exe)) {
+            None => false,
+        };
+        // 唤起失败不影响登记：记录已在盘上，下次会话开始或结束再来。没登记
+        // 到记录、队列也空（会话结束的大多数时候）就不起进程。
+        if (registered || !spool.is_idle())
+            && let Err(e) = exe().and_then(|exe| spawn_drainer(&exe, None))
+        {
             tracing::warn!(error = %e, "session flush：唤起后台投递失败");
         }
         return Ok(());
     }
     if a.spawn {
-        return spawn_drainer(&exe()?);
+        if spool.is_idle() {
+            return Ok(());
+        }
+        return spawn_drainer(&exe()?, a.config.as_deref());
     }
     if a.status {
         return print_status(&spool);
@@ -875,9 +902,9 @@ fn print_status(spool: &Spool) -> Result<()> {
     Ok(())
 }
 
-/// 把命令设成「脱离」形态：自成进程组、stdio 全接空、不等待。hook 进程
-/// 退出、被取消或被按进程组杀，都碰不到它；它也不持有 hook 的任何管道
-/// （官方参考：后台程序不重定向 stdout / stderr 的话，hook 要等它结束）。
+/// 把命令设成「脱离」形态：自成进程组、stdio 全接空、不等待——hook 进程
+/// 退出、被取消或被按进程组杀都碰不到它，它也不持有 hook 的管道（不重定向
+/// stdio 的话 hook 要等后台程序结束）。
 pub(crate) fn detach(cmd: &mut std::process::Command) {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -889,14 +916,39 @@ pub(crate) fn detach(cmd: &mut std::process::Command) {
     }
 }
 
-/// 唤起后台投递进程（同一个可执行文件的 `session flush --drain`）；它拿不到
-/// 锁（已有实例）就立即退出。
-pub(crate) fn spawn_drainer(exe: &Path) -> Result<()> {
+/// 后台投递进程的命令行（同一个可执行文件的 `session flush --drain`，脱离
+/// 形态）；`config` 原样带给它，不带的话 `--spawn --config` 就是静默无效。
+pub(crate) fn drainer_command(exe: &Path, config: Option<&Path>) -> std::process::Command {
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["session", "flush", "--drain"]);
+    if let Some(c) = config {
+        cmd.arg("--config").arg(c);
+    }
     detach(&mut cmd);
-    cmd.spawn().context("起后台投递进程失败")?;
+    cmd
+}
+
+/// 唤起后台投递进程；它拿不到锁（已有实例）就立即退出。
+pub(crate) fn spawn_drainer(exe: &Path, config: Option<&Path>) -> Result<()> {
+    drainer_command(exe, config)
+        .spawn()
+        .context("起后台投递进程失败")?;
     Ok(())
+}
+
+/// 会话待发队列有积压或失败记录时给 doctor 的一行提示（没有则 None）——
+/// 后台投递进程的输出不进任何日志，失败记录只在这里露面。
+pub(crate) fn spool_note(home: &Path) -> Option<String> {
+    let (pending, failed, _) = Spool::new(spool_dir(home)).counts().ok()?;
+    (pending > 0 || failed > 0).then(|| {
+        ctf(
+            "doctor.spool",
+            &[
+                ("pending", &pending.to_string()),
+                ("failed", &failed.to_string()),
+            ],
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1098,6 +1150,67 @@ mod tests {
         );
     }
 
+    /// 后台投递进程的命令行带上 `--config`——否则 `--spawn --config` 静默无效。
+    #[test]
+    fn drainer_command_carries_the_config_path() {
+        let args = |cmd: &std::process::Command| {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let plain = drainer_command(Path::new("/bin/lingtai"), None);
+        assert_eq!(args(&plain), ["session", "flush", "--drain"]);
+        let with = drainer_command(Path::new("/bin/lingtai"), Some(Path::new("/x/lt.toml")));
+        assert_eq!(
+            args(&with),
+            ["session", "flush", "--drain", "--config", "/x/lt.toml"]
+        );
+    }
+
+    /// 队列里没有待发记录、旧版待发目录也空：不用起投递进程（会话开始与
+    /// 结束各触发一次，绝大多数时候队列都是空的）。
+    #[test]
+    fn idle_spool_has_nothing_to_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        assert!(spool.is_idle(), "还没建目录就是空的");
+        let t = tmp.path().join("a.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+        assert!(!spool.is_idle(), "有待发记录");
+        std::fs::remove_file(&p).unwrap();
+        assert!(spool.is_idle());
+        std::fs::create_dir_all(spool.legacy_outbox()).unwrap();
+        std::fs::write(spool.legacy_outbox().join("notes.txt"), "x").unwrap();
+        assert!(spool.is_idle(), "旧版待发目录里只有别的文件");
+        std::fs::write(spool.legacy_outbox().join("session-end-1.json"), "{}").unwrap();
+        assert!(!spool.is_idle(), "有旧版待发文件");
+    }
+
+    /// doctor 的提示行：队列里有积压或失败记录才有。
+    #[test]
+    fn spool_note_reports_backlog_and_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(spool_note(tmp.path()), None, "空队列不提示");
+        let spool = Spool::new(spool_dir(tmp.path()));
+        let t = tmp.path().join("a.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        let p = spool.enqueue(&rec(&t, "2026-12-13T01:00:00Z")).unwrap();
+        let note = spool_note(tmp.path()).unwrap();
+        assert!(
+            note.contains("1 条待发") && note.contains("0 条投递失败"),
+            "{note}"
+        );
+        spool
+            .fail(&p, "source_missing", "2026-12-13T01:05:00Z")
+            .unwrap();
+        let note = spool_note(tmp.path()).unwrap();
+        assert!(
+            note.contains("0 条待发") && note.contains("1 条投递失败"),
+            "{note}"
+        );
+    }
+
     #[test]
     fn hook_input_becomes_a_record_or_nothing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1231,7 +1344,11 @@ mod tests {
             text, "line 4\n",
             "最后一次读到的是第 5 次尝试之前写入的内容"
         );
-        assert_eq!(attempts, (1..=5).collect::<Vec<_>>(), "封顶 5 次，不多等");
+        assert_eq!(
+            attempts,
+            (1..=4).collect::<Vec<_>>(),
+            "封顶 5 次读；最后一次读完就返回，不多等一拍"
+        );
     }
 
     /// 假服务端（Box::leak 保活到进程结束——测试里按 `&'static` 传引用）。
@@ -1318,7 +1435,7 @@ mod tests {
         );
         assert_eq!(
             first["payload"]["project"], "lingtai",
-            "R3：首条消息 cwd 的目录名"
+            "project 取首条消息的 cwd 目录名，不是登记时的工作目录"
         );
         assert_eq!(first["payload"]["agent"], "claude-code");
         assert!(

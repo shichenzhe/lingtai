@@ -274,3 +274,6 @@ flush.busy:
 doctor.hook_drift:
   zh: '提示：已装的 hook 脚本 %{path} 与当前版本不一致——重跑 lingtai install claude-code 更新。'
   en: 'note: the installed hook script %{path} differs from this version — run lingtai install claude-code again to update.'
+doctor.spool:
+  zh: '提示：会话待发队列里有 %{pending} 条待发、%{failed} 条投递失败——看 lingtai session flush；failed/ 里的文件挪回 pending/ 即可重送。'
+  en: 'note: the session outbox has %{pending} pending and %{failed} failed deliveries — see lingtai session flush; move a file from failed/ back to pending/ to resend it.'

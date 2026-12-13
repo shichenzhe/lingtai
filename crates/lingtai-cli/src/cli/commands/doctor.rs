@@ -51,6 +51,10 @@ pub fn execute(server_url: &str, auth_token: Option<&str>) -> Result<()> {
         for line in crate::cli::commands::install::claude_hook_drift_lines(&home) {
             println!("{line}");
         }
+        // 会话待发队列有积压或失败记录（同样不是检查项）
+        if let Some(line) = crate::cli::commands::session::flush::spool_note(&home) {
+            println!("{line}");
+        }
     }
     if failed {
         anyhow::bail!("连通性检测存在失败项（server_url={server_url}）");

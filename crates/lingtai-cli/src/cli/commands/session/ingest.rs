@@ -245,6 +245,16 @@ pub(crate) fn to_segments(
 }
 
 /// [`to_segments`] 的自带计数形态（没有图片描述这一步；session flush 用）。
+/// 两个采集面（`session ingest`、会话结束 hook 的投递）共用的上送客户端：
+/// 共享 http 构造器 + 同一超时 + 鉴权头。
+pub(crate) fn capture_client(auth: Option<&str>) -> Result<reqwest::Client> {
+    lingtai_llm::http::lingtai_client()
+        .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(auth))
+        .build()
+        .context("构造 HTTP 客户端失败")
+}
+
 pub(crate) fn segments_of(
     ad: &dyn AgentAdapter,
     raws: Vec<lingtai_ingest::adapter::RawSegment>,
@@ -494,11 +504,7 @@ pub(crate) async fn run_import_with(
 
     // 落库：逐段 POST /api/capture（kind=transcript，payload 带 at；
     // owner 不发送——服务端身份面）
-    let http = lingtai_llm::http::lingtai_client()
-        .timeout(HTTP_TIMEOUT)
-        .default_headers(lingtai_mcp::auth_headers(auth))
-        .build()
-        .context("构造 HTTP 客户端失败")?;
+    let http = capture_client(auth)?;
     let machine = machine_name();
     let url = base.join("/api/capture").context("join /api/capture")?;
     for seg in &all_segments {

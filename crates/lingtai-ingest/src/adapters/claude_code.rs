@@ -511,7 +511,7 @@ not-json-at-all
         assert_eq!(via_file, vec![ad.parse_text(raw, "s1", "proj")]);
     }
 
-    /// R3：project 取首条带 cwd 的 user / assistant 行的目录名（取不到再回落
+    /// project 取首条带 cwd 的 user / assistant 行的目录名（取不到再回落
     /// 到调用方给的值）；hook、命令行导入、serve 调度器三面从此同一个口径。
     #[test]
     fn project_comes_from_the_first_message_cwd() {

@@ -255,6 +255,56 @@ fn enqueue_keeps_the_queue_within_the_cap() {
     drop(lock);
 }
 
+/// 队列空的时候 `--spawn`、没登记到记录的 `--enqueue` 都不起投递进程：
+/// 会话开始、结束各触发一次，绝大多数时候队列都是空的。投递进程一起来
+/// 就取锁建 `.lock`——它不在就是没起。
+#[test]
+fn an_empty_queue_starts_no_drainer() {
+    let _serial = serial_blocking();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let url = "http://127.0.0.1:1";
+    let out = std::process::Command::new(bin())
+        .args(["session", "flush", "--spawn"])
+        .env_clear()
+        .envs(env_for(&home, url))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let missing = tmp.path().join("gone.jsonl");
+    let mut st = std::process::Command::new(bin())
+        .args(["session", "flush", "--enqueue"])
+        .env_clear()
+        .envs(env_for(&home, url))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    st.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                r#"{{"session_id":"x","transcript_path":{}}}"#,
+                serde_json::json!(missing)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let out = st.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        !home.join(".lingtai/spool/.lock").exists(),
+        "队列空却起了投递进程"
+    );
+}
+
 // ---- hook 脚本行为（真 bash 跑仓库 integrations/ 里的脚本；PATH 上放一个假的
 // lingtai 记参数）。LINGTAI_URL 一律指死端口：脚本若还自己发请求，也送不到
 // 任何真服务端。----
