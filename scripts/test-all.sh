@@ -27,38 +27,32 @@
 # 的显式提醒段 + 双保险（即使有人日后把段 1 改回 plain，example 单测
 # 仍进门）。
 #
-# DSN 缺省值（2026-11-24 起**单容器三库矩阵**：lingtai-pg17-all @15436
-# ——PG17 三合一 age+pg_search+vector 同实例，三矩阵以 database 隔离，
+# DSN 缺省值（2026-11-24 起**单容器两库矩阵**：lingtai-pg17-all @15436
+# ——PG17 三合一 age+pg_search+vector 同实例，矩阵以 database 隔离，
 # 替代此前 15432/15433/15434 三容器布局）可 env 覆盖——沿既有环境变量名，
 # 已 export 的值优先：
 #   LINGTAI_TEST_PG_DSN        缺省 @15436/lingtai_tantivy（tantivy 逃生舱路径）
 #   LINGTAI_TEST_PGSEARCH_DSN  缺省 @15436/lingtai_test（pg_search 主路径）
-#   LINGTAI_TEST_AGE_DSN       缺省 @15436/lingtai_age（AGE 图引擎）
-#   LINGTAI_TEST_NEO4J_URI     缺省**不再注入**（R-PERF-1，2026-12-02 用户裁定
-#                              「Neo4j 暂不需要，保留适配代码即可」）——未设置时
-#                              Neo4j 用例 skip-warn 立即跳过（graph.rs neo4j_env
-#                              守卫）；要跑真库矩阵时显式注入
-#                              `LINGTAI_TEST_NEO4J_URI=neo4j://…` 即可，适配代码零改动。
 #   LINGTAI_TEST_LDAP_URL      缺省 openldap @1389（M50 LDAP 真库矩阵）
 # 注意：
-#   1. 本脚本恒注入并 export 三路 PG DSN 与 LDAP URL（下方 `:=` 段），用例的
+#   1. 本脚本恒注入并 export 两路 PG DSN 与 LDAP URL（下方 `:=` 段），用例的
 #      「env 未设即跳过」门恒不触发——**容器未起 = 响亮红**（PG 用例 panic
 #      于「已设但连接失败」，LDAP 真库用例对着死端口断言失败），不是降级。
 #      静默跳过（skip-warn、测试数不变）只发生在裸 `cargo test` 且环境
-#      变量未设时；Neo4j 不在缺省矩阵（未设 URI 即 skip-warn）。判读口径：
+#      变量未设时。判读口径：
 #      本脚本全绿 = 双后端 + LDAP 真跑了；裸 cargo test 全绿 ≠ 真跑了。
 #      跑前确认容器活着
 #      （docker --context colima-dev ps——PG 面 = lingtai-pg17-all @15436
-#      一容器（Neo4j @17687 已随 R-PERF-1 退出常驻矩阵，显式注入 URI 才跑）；
+#      一容器）；
 #      LDAP 面 = lingtai-openldap-test @1389，**非常驻**
 #      ——测试矩阵惯例跑前起跑完 down，起停见 environments/ldap/README.md；
 #      实例级引导〔lingtai_ro 角色 / lingtai_noext /
-#      lingtai_test_restore 库 / lingtai_age 建 age 扩展与图〕容器重建后
+#      lingtai_test_restore 库〕容器重建后
 #      须重做，机器级步骤见项目记忆 lingtai-pg-test-env）。
 #   2. LINGTAI_TEST_PG_RESTORE_DSN 勿配只读用户（lingtai_ro 会在快照
 #      restore 用例 42501 红，T2 评审 Info-2）——不配即从主 DSN 派生
 #      owner 用户，缺省即可，无需设置。
-#   3. 三库严格分立勿混指：tantivy 库（lingtai_tantivy）上不容 PgSearch
+#   3. 两库严格分立勿混指：tantivy 库（lingtai_tantivy）上不容 PgSearch
 #      模式 connect（会建 idx_memories_bm25 污染「逃生舱不建索引」对照
 #      断言——pg_connect_fails_without_pg_search 已前置守卫跳过，但任何
 #      手动 PgSearch 模式连接仍会污染，污染后 drop+create 重置该库即可）。
@@ -95,12 +89,8 @@ trap 'mark "TERMINATED (SIGTERM)"; exit 143' TERM
 # DSN 缺省（:= 未设或为空才落缺省——env 已 export 的覆盖值优先）
 : "${LINGTAI_TEST_PG_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_tantivy}"
 : "${LINGTAI_TEST_PGSEARCH_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_test}"
-: "${LINGTAI_TEST_AGE_DSN:=postgres://lingtai:lingtai@127.0.0.1:15436/lingtai_age}"
-# R-PERF-1（2026-12-02）：LINGTAI_TEST_NEO4J_URI 缺省注入移除——用户裁定
-# 「Neo4j 暂不需要，保留适配代码即可」。外部已 export 时环境继承自然生效
-# （要跑真库矩阵：LINGTAI_TEST_NEO4J_URI=neo4j://neo4j:…@127.0.0.1:17687）。
 : "${LINGTAI_TEST_LDAP_URL:=ldap://127.0.0.1:1389}"
-export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTAI_TEST_LDAP_URL
+export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_LDAP_URL
 
 # 启动守卫（R6-D-②）：宿主 load1>4 时慢用例（tantivy 串行写等）会 IO 饥饿
 # 假死、表象同代码挂死（批 15b 实证）——WARN 建议错峰，非硬失败
@@ -138,7 +128,7 @@ pg_activity_check() {
 }
 pg_activity_check
 
-echo "== 1) workspace 测试（单容器三库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / AGE 15436/lingtai_age / LDAP 1389（非常驻，未起即红）；NEO4J 按 R-PERF-1 缺省不注入（显式设 URI 才跑）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
+echo "== 1) workspace 测试（单容器两库：PG-逃生舱 15436/lingtai_tantivy / PGSEARCH 15436/lingtai_test / LDAP 1389（非常驻，未起即红）；--all-targets 口径；--show-output 使 skip-warn 进日志——libtest 默认捕获会吞掉通过用例的 stderr，grep 降级信号才有效〔M42-T4 评审 Med-1〕）==" | tee -a "$LOG"
 seg "1 workspace" cargo test --workspace --all-targets -- --show-output
 
 echo "== 2) example 单测（--examples 独立段——plain workspace 不跑 example 单测，M19 教训）==" | tee -a "$LOG"

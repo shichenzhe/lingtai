@@ -16,7 +16,7 @@ api / worker 的唯一分叉（env > toml，见 docs/deployment.md §7 形态 C�
 | `Dockerfile` | lingtai 应用镜像（builder + PG 客户端级 + 运行层三段；自带 PG17 的 `pg_dump` / `pg_restore`，PG 形态的快照用）；`CMD` 缺省即 `serve --config /app/config.toml` |
 | `server-config.toml` | 集群共享配置模板（role 不写死，由各服务 env 注入；`trusted_proxies` 的注释示例与网段查法在内） |
 | `nginx.conf` | 轮询 upstream，无粘性（token 无会话状态）；access log 记 `$uri` 不记 `$request`（`?token=` 明文凭证不落日志，见 docs/deployment.md §5）；`proxy_connect_timeout 2s`（api 挂掉后及时换台）；追加 `X-Forwarded-For`（匿名限流按客户端分窗的前提，api 侧配 `trusted_proxies` 才采信） |
-| `docker-compose.yml` | 集群栈编排（worker 恒 1 副本；api 带健康检查，nginx 等两台 api 就绪再启动；Neo4j 走 `--profile graph`） |
+| `docker-compose.yml` | 集群栈编排（worker 恒 1 副本；api 带健康检查，nginx 等两台 api 就绪再启动） |
 
 ## 起停 / doctor / 冒烟
 
@@ -96,10 +96,3 @@ docker compose -f environments/cluster/docker-compose.yml up -d --no-deps --buil
 
 worker 持单写者守卫锁，先动 api 保持读扩容面在线，worker 收尾换版。
 （每条命令各触发一次镜像构建；跨版本的滚动升级尚未在真栈上演练。）
-
-## 可选组件
-
-```bash
-# Neo4j 图引擎(可选 profile)
-docker compose -f environments/cluster/docker-compose.yml --profile graph up -d
-```

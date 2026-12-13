@@ -7,10 +7,6 @@
 #     （[storage.postgres] dsn 指向 db 服务：postgres://lingtai:<密码>@db:5432/lingtai）
 #   3. docker compose up -d
 #
-# 图引擎：缺省走关系 CTE（纯 SQL 零扩展，GraphBackend 缺省实现）；db 镜像
-# 自带 Apache AGE，需要图引擎时设 [storage.postgres] graph_backend = "age"；
-# 跨服务 Neo4j 另起容器（sqlite + Neo4j 组合同样合法）。
-#
 # db 镜像：与测试矩阵、集群参考栈（environments/cluster/）同一个
 # lingtai-pg17-all——PostgreSQL 17 + pg_search（BM25 主路径）+ pgvector +
 # Apache AGE，AGE 与 pg_search 的版本钉在 environments/pg17-all/Dockerfile
@@ -28,7 +24,7 @@ services:
       POSTGRES_USER: lingtai
       POSTGRES_PASSWORD: ${LINGTAI_PG_PASSWORD:?LINGTAI_PG_PASSWORD required in .env}
       POSTGRES_DB: lingtai
-    # pg_search 需预载；AGE 由会话 LOAD
+    # pg_search 需预载
     command: ["postgres", "-c", "shared_preload_libraries=pg_search"]
     volumes:
       - pgdata:/var/lib/postgresql/data

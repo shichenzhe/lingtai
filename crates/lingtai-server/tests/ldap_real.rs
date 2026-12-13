@@ -2,7 +2,7 @@
 //! `LINGTAI_TEST_LDAP_URL`（缺省 `ldap://127.0.0.1:1389`，
 //! `scripts/test-all.sh` export 段）指向 environments/ldap/ 的
 //! osixia/openldap 容器——**未设/空白 → eprintln skip-warn + return**
-//! （静默降级沿 PG/Neo4J 先例，测试数不变；全绿 ≠ LDAP 真跑了）。
+//! （静默降级沿 PG 先例，测试数不变；全绿 ≠ LDAP 真跑了）。
 //! 账号契约见 environments/ldap/bootstrap.ldif：alice/bob（终端用户）+
 //! lingtai-svc（服务账号）。
 //!
