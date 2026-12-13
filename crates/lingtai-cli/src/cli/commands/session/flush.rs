@@ -950,10 +950,11 @@ async fn drain_with(
             break 'run;
         }
     }
-    // 有记录送达 = 服务端是好的，放弃的各记一次；一条都没送达（服务端没
-    // 起来）就不计，只标上「放弃过」放回——服务端没起来不该把会话记成死信
+    // 有记录送达（待发记录或旧版 outbox 的文件）= 服务端是好的，放弃的各
+    // 记一次；一条都没送达（服务端没起来）就不计，只标上「放弃过」放回——
+    // 服务端没起来不该把会话记成死信
     for (claimed, mut rec) in given_up {
-        if rep.delivered > 0 {
+        if rep.delivered > 0 || rep.legacy > 0 {
             rep.failed += confirm_given_up(&ctx, claimed, rec, &now_rfc3339())? as usize;
         } else {
             rec.given_up = true;
