@@ -1004,7 +1004,7 @@ impl SearchEngine {
     /// "过滤在飞"触发同款倍率/上限，tantivy 组合下推 deferred 的过渡方案——view
     /// 在场即覆盖，恒等承载；召回槽位可配，缺省 30；CAP
     /// 钳制防全表）→ **融合前过滤**
-    /// （行级可见谓词的内存版 + created_at 时间区间（tantivy 无该
+    /// （行级可见谓词的内存版 + 发生时间区间（tantivy 索引无此
     /// 字段——候选元数据逐条判）；两者都需候选元数据，加载失败 → `Err`
     /// fail-closed）→ [`Self::reweight_hits`] 加权、截断回 `limit`。此前
     /// 直接对"已按 limit 截断的页"加权：加权后本应上位的窗外候选永不可见
@@ -1111,7 +1111,7 @@ impl SearchEngine {
                     by_id
                         .get(h.id.as_str())
                         .copied()
-                        .is_some_and(|m| range.contains_created(&m.created_at))
+                        .is_some_and(|m| range.contains(&m.occurred_at))
                 });
             }
             // TTL 过期行隐身（缺项保活——by_id 空 = 全保活，等效不滤）

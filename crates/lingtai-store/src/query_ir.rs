@@ -18,6 +18,13 @@ pub enum BoundArg {
     DateTime(chrono::DateTime<chrono::Utc>),
 }
 
+/// 时间谓词的作用轴：业务发生时间，缺值回落创建时间（since / until 与查询改写的
+/// TIME 窗共用）。列表下推与 pg_search 下推无表别名，用本常量；PG KNN 下推
+/// （`FROM memories m`）用 [`OCCURRED_TIME_EXPR_M`]。双方言同式，不新增方言分支。
+pub(crate) const OCCURRED_TIME_EXPR: &str = "COALESCE(occurred_at, created_at)";
+/// [`OCCURRED_TIME_EXPR`] 的带别名形态。
+pub(crate) const OCCURRED_TIME_EXPR_M: &str = "COALESCE(m.occurred_at, m.created_at)";
+
 /// SQL 方言差异面：两后端 WHERE 构造的全部差异点（占位符形态/文本·
 /// 数值消解/布尔字面量/时间绑定/空栈承接锚/TTL-now 形态）。时间区间
 /// 亚 µs ceil 深语义单源 [`TimeRange`]（docs/architecture.md §3.4）。
@@ -37,10 +44,12 @@ pub trait Dialect {
     fn where_anchor(&self) -> &'static str;
     /// TTL now 绑定形态（SQLite 库内规范 TEXT 直绑 / PG `DateTime<Utc>`）。
     fn ttl_now(&self) -> BoundArg;
-    /// created_at 下界绑定形态（PG 下界亚 µs 向上取整——语义单源
-    /// [`TimeRange::since_dt`]，两后端分歧的根因记录在其文档）。
+    /// 时间下界绑定形态（PG 下界亚 µs 向上取整——语义单源
+    /// [`TimeRange::since_dt`]，两后端分歧的根因记录在其文档；作用轴见
+    /// [`OCCURRED_TIME_EXPR`]）。
     fn since_arg(&self, r: &TimeRange) -> Option<BoundArg>;
-    /// created_at 上界绑定形态（不取整：floor 对上界是收紧，两后端同向）。
+    /// 时间上界绑定形态（不取整：floor 对上界是收紧，两后端同向；作用轴
+    /// 见 [`OCCURRED_TIME_EXPR`]）。
     fn until_arg(&self, r: &TimeRange) -> Option<BoundArg>;
     /// tags 数组遍历的 FROM 形态（sqlite `json_each` + json_valid CASE
     /// 防御 / PG `jsonb_array_elements_text` + 别名）——M99 tags 谓词
@@ -171,7 +180,8 @@ pub(crate) fn parse_scope_sels(segs: &[String]) -> anyhow::Result<Vec<ScopeSel>>
 
 /// WHERE 片段构造（子句序冻结，快照锁测试把关）：type IN → not_type
 /// NOT IN → status → scope 段 OR（substr 前缀）→ TTL → not_scope 否定
-/// 外裹 → 四通道可见性（视图 `v_scope_visible`）→ created_at 区间。
+/// 外裹 → 四通道可见性（视图 `v_scope_visible`）→ 发生时间闭区间（缺值
+/// 回落 created_at）。
 /// 返回 where 子句与绑定参数（绑定序 = 占位编号序，可见性/时间参数按
 /// 编号多处复用；不含 limit/offset）。
 pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<BoundArg>) {
@@ -286,16 +296,16 @@ pub fn build_memories_where(q: &MemQuery, d: &dyn Dialect) -> (String, Vec<Bound
         ));
         binds.push(BoundArg::Text(v.user.clone()));
     }
-    // —— created_at 闭区间（界在场才有子句；µs ceil 语义单源 TimeRange）——
+    // —— 发生时间闭区间（界在场才有子句；µs ceil 语义单源 TimeRange）——
     if let Some(r) = q.range {
         if let Some(a) = d.since_arg(r) {
             let p = ph!();
-            tail.push_str(&format!(" AND created_at >= {}", d.ts_cast(&p)));
+            tail.push_str(&format!(" AND {OCCURRED_TIME_EXPR} >= {}", d.ts_cast(&p)));
             binds.push(a);
         }
         if let Some(a) = d.until_arg(r) {
             let p = ph!();
-            tail.push_str(&format!(" AND created_at <= {}", d.ts_cast(&p)));
+            tail.push_str(&format!(" AND {OCCURRED_TIME_EXPR} <= {}", d.ts_cast(&p)));
             binds.push(a);
         }
     }
@@ -458,7 +468,7 @@ AND (scope = ?5 OR substr(scope, 1, ?6) = ?7) \
 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) \
 WHERE json_each.value IN (?8, ?9)) \
 AND (expires_at IS NULL OR expires_at > ?10) \
-AND NOT (substr(scope, 1, ?11) = ?12){vis} AND created_at >= ?14 AND created_at <= ?15"
+AND NOT (substr(scope, 1, ?11) = ?12){vis} AND COALESCE(occurred_at, created_at) >= ?14 AND COALESCE(occurred_at, created_at) <= ?15"
             )
         );
         assert_eq!(
@@ -511,7 +521,7 @@ AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag) \
 WHERE t.tag IN ($8::text, $9::text)) \
 AND (expires_at IS NULL OR expires_at > $10::timestamptz) \
 AND NOT (substr(scope, 1, $11::int) = $12::text){vis} \
-AND created_at >= $14::timestamptz AND created_at <= $15::timestamptz"
+AND COALESCE(occurred_at, created_at) >= $14::timestamptz AND COALESCE(occurred_at, created_at) <= $15::timestamptz"
             )
         );
         assert_eq!(
@@ -628,7 +638,9 @@ WHERE v.owner = {u} OR v.owner IS NULL)";
         let vis = vis_tail.replace("{u}", "?1");
         assert_eq!(
             frag,
-            format!(" WHERE 1=1{vis} AND created_at >= ?2 AND created_at <= ?3")
+            format!(
+                " WHERE 1=1{vis} AND COALESCE(occurred_at, created_at) >= ?2 AND COALESCE(occurred_at, created_at) <= ?3"
+            )
         );
         assert_eq!(
             binds,
@@ -643,7 +655,7 @@ WHERE v.owner = {u} OR v.owner IS NULL)";
         assert_eq!(
             frag,
             format!(
-                " WHERE true{vis} AND created_at >= $2::timestamptz AND created_at <= $3::timestamptz"
+                " WHERE true{vis} AND COALESCE(occurred_at, created_at) >= $2::timestamptz AND COALESCE(occurred_at, created_at) <= $3::timestamptz"
             )
         );
         assert_eq!(kinds(&binds), ["text", "dt", "dt"]);

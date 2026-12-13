@@ -101,7 +101,7 @@ impl StoreBackend for SqliteStore {
         .await
     }
 
-    /// 时间区间列表（trait 面）：既有过滤栈与 created_at 闭区间的
+    /// 时间区间列表（trait 面）：既有过滤栈与发生时间闭区间的
     /// AND 组合下推进 WHERE（同步实现 [`SqliteStore::list_memories_ranged`]
     /// 的语义契约）；view/range 为 None 时对应谓词不参与；exclude_expired
     /// true = 滤 TTL 过期行（缺省调用面传 false 零漂移）。
@@ -789,7 +789,7 @@ impl StoreBackend for SqliteStore {
         on_blocking_pool(move || store.knn(&query_vec, k, &filter)).await
     }
 
-    /// 带时间区间的 KNN（trait 面）：created_at 闭区间并入逐候选
+    /// 带时间区间的 KNN（trait 面）：发生时间闭区间并入逐候选
     /// 行判定（同步实现 [`SqliteStore::knn_ranged`] 的语义契约）；
     /// range = None 时与 [`StoreBackend::knn`] 同语义。
     async fn knn_ranged(

@@ -272,3 +272,102 @@ async fn rest_upsert_occurred_at_create_update_and_invalid() {
     let row = lt.get(&id).await.unwrap().unwrap();
     assert_eq!(row.body, "upsert 第三版正文改发生时间", "非法更新不落库");
 }
+
+/// 响应里的命中 id 序（列表端点是裸数组，检索端点是带 `hits` 键的对象）。
+fn ids_of(v: &serde_json::Value) -> Vec<String> {
+    let rows = v["hits"].as_array().or_else(|| v.as_array()).unwrap();
+    rows.iter()
+        .map(|h| h["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `since` / `until` 按发生时间过滤（列表与检索两面）：创建在今日、发生在
+/// 2024-03 的行被 2024-03 窗命中、被今日窗剔除；库内缺值行按 created_at
+/// 命中；检索命中 DTO 带 `occurred_at` 读键。
+#[tokio::test]
+async fn rest_since_until_filter_on_occurred_at_list_and_search() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+    let early = seed(
+        &lt,
+        "时间轴早发生：去年三月上线了网关限流",
+        Some("2024-03-01T00:00:00Z"),
+    )
+    .await;
+    let fresh = seed(&lt, "时间轴今日发生：刚确认的网关限流结论", None).await;
+    let legacy = seed(&lt, "时间轴缺值行：没有发生时间的网关限流旧条目", None).await;
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("lingtai.db")).unwrap();
+        conn.execute(
+            "UPDATE memories SET occurred_at = NULL, \
+             created_at = '2025-06-15T00:00:00.000000000Z' WHERE id = ?1",
+            rusqlite::params![legacy.id],
+        )
+        .unwrap();
+    }
+    let now = chrono::Utc::now();
+    let (today_since, today_until) = (
+        (now - chrono::TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        (now + chrono::TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+    );
+
+    let (_, v) = req(
+        &app,
+        "GET",
+        "/api/memories?since=2024-03-01T00:00:00Z&until=2024-03-01T23:59:59Z",
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids_of(&v),
+        vec![early.id.clone()],
+        "列表：发生时间在 2024-03 的行被该窗命中（创建在今日）"
+    );
+    let (_, v) = req(
+        &app,
+        "GET",
+        "/api/memories?since=2025-06-15T00:00:00Z&until=2025-06-15T23:59:59Z",
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids_of(&v),
+        vec![legacy.id.clone()],
+        "列表：缺值行按 created_at 命中"
+    );
+    let (_, v) = req(
+        &app,
+        "GET",
+        &format!("/api/memories?since={today_since}&until={today_until}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        ids_of(&v),
+        vec![fresh.id.clone()],
+        "列表：今日窗剔除创建在今日但发生在 2024-03 的行"
+    );
+
+    let (s, v) = req(
+        &app,
+        "GET",
+        "/api/search?q=网关限流&since=2024-03-01T00:00:00Z&until=2024-03-01T23:59:59Z",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids_of(&v), vec![early.id.clone()], "检索：按发生时间过滤");
+    assert_eq!(
+        v["hits"][0]["occurred_at"],
+        "2024-03-01T00:00:00.000000000Z"
+    );
+    let (s, v) = req(
+        &app,
+        "GET",
+        &format!("/api/search?q=网关限流&since={today_since}&until={today_until}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids_of(&v), vec![fresh.id.clone()], "检索：今日窗只剩缺省行");
+}

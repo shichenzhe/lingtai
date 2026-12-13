@@ -680,7 +680,7 @@ pub(super) async fn rollback(
 /// conflict 也要能列出），按 modified_at DESC, id ASC（确定性）；limit
 /// 默认 100、钳制 ≥1；offset 可选（缺省 0，T-B1 分页窗口——与 limit 组合
 /// 翻页）。（spec §12.9-1）可选 `since`/`until`
-/// （RFC3339 **带时区**、闭区间、作用 created_at）与既有过滤栈 AND——
+/// （RFC3339 **带时区**、发生时间闭区间（缺值回落 `created_at`））与既有过滤栈 AND——
 /// SQL 下推、分页窗口在全部谓词过滤后的行集上取；`source=` 形态
 /// 按 id ASC（窄路径契约序）。
 ///
@@ -817,7 +817,7 @@ pub(super) async fn list_memories(
         Ok(s) => s,
         Err(e) => return error_response(anyhow::Error::new(e)),
     };
-    // since/until 时间区间（闭区间、created_at）——非法/无时区 →
+    // since/until 时间区间（发生时间闭区间（缺值回落 `created_at`））——非法/无时区 →
     // Invalid → 400；None/None 折叠为 None（无谓词零漂移）
     let range = match TimeRange::parse_opt(p.since.as_deref(), p.until.as_deref()) {
         Ok(r) => r,
@@ -832,7 +832,7 @@ pub(super) async fn list_memories(
     let offset = u32::try_from(p.offset.unwrap_or(0)).unwrap_or(u32::MAX);
     let lt = Arc::clone(&st.lt);
     // （spec §12.9-1）跨库列表的行级可见谓词与
-    // created_at 时间区间同走 [`StoreBackend::list_memories_ranged`]（全部
+    // 发生时间区间同走 [`StoreBackend::list_memories_ranged`]（全部
     // 谓词 AND 下推进 SQL——LIMIT/OFFSET 分页窗口在过滤后的行集上取，
     // 分页精确）；超管/无鉴权 `scope_view()` → None 走全可见（谓词=全可见，
     // 行为零漂移）。显式 ACL 行覆盖 personal 默认私有（行>默认

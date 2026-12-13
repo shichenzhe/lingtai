@@ -342,7 +342,7 @@ pub trait MemoryBackend: Send + Sync {
     /// serve 按 token 解析——rest 实现显式委托 [`MemoryBackend::search`]，
     /// 身份在服务端解析本面无额外动作）。`since`/`until`（M99）：
     /// raw RFC3339 串透传（与 REST `/api/search` 同名参数同语义——
-    /// `created_at` 闭区间；均 None = 不过滤零漂移）——direct 面
+    /// 发生时间闭区间（缺值回落 `created_at`）；均 None = 不过滤零漂移）——direct 面
     /// [`lingtai_types::query::TimeRange::parse_opt`] 归一（非法 → invalid_params），rest 面
     /// append 到 query 串由 serve 端校验（错误语义两形态同源）。
     /// 批 11 起 trait 方法零缺省实现

@@ -944,7 +944,7 @@ async fn time_range_strict_same_data_same_params() {
             for (tag, ts) in pins.iter() {
                 let id = &ids.iter().find(|(t, _)| t == tag).unwrap().1;
                 conn.execute(
-                    "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+                    "UPDATE memories SET created_at = ?1, modified_at = ?1, occurred_at = ?1 WHERE id = ?2",
                     rusqlite::params![ts, id],
                 )
                 .unwrap();
@@ -999,7 +999,7 @@ async fn time_range_strict_same_data_same_params() {
         for (tag, ts) in pins.iter() {
             let id = &ids.iter().find(|(t, _)| t == tag).unwrap().1;
             sqlx::query(
-                "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz WHERE id = $2",
+                "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz, occurred_at = $1::timestamptz WHERE id = $2",
             )
                 .bind(ts)
                 .bind(id)
@@ -1211,7 +1211,7 @@ async fn time_range_sub_microsecond_since_consistent_across_backends() {
         let row = s.add_memory(&m).unwrap();
         let conn = rusqlite::Connection::open(dir.path().join("l.db")).unwrap();
         conn.execute(
-            "UPDATE memories SET created_at = ?1, modified_at = ?1 WHERE id = ?2",
+            "UPDATE memories SET created_at = ?1, modified_at = ?1, occurred_at = ?1 WHERE id = ?2",
             rusqlite::params!["2026-11-18T00:00:00.000000000Z", row.id],
         )
         .unwrap();
@@ -1231,7 +1231,7 @@ async fn time_range_sub_microsecond_since_consistent_across_backends() {
         m.status = MemoryStatus::Active;
         let row = pg.add_memory(&m).await.unwrap();
         sqlx::query(
-            "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz WHERE id = $2",
+            "UPDATE memories SET created_at = $1::timestamptz, modified_at = $1::timestamptz, occurred_at = $1::timestamptz WHERE id = $2",
         )
         .bind("2026-11-18T00:00:00.000000000Z")
         .bind(&row.id)

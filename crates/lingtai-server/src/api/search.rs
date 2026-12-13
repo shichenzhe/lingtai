@@ -46,7 +46,7 @@ pub(super) struct SearchQuery {
     /// （REST-only 可选参——MCP wire 零变化；无参数响应形状零变化）。
     explain: Option<String>,
     /// （spec §12.9-1）`since`/`until` 可选时间区间
-    /// （RFC3339 **带时区**，闭区间，作用 created_at）——REST-only（MCP
+    /// （RFC3339 **带时区**，发生时间闭区间（缺值回落 `created_at`））——REST-only（MCP
     /// wire 冻结，沿 explain 先例）；非法/无时区 → 400（[`TimeRange`]）。
     since: Option<String>,
     until: Option<String>,

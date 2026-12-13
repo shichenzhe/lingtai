@@ -1,4 +1,4 @@
-//! 查询选择器：scope 尾星前缀匹配与 created_at 时间区间的纯解析/归一/
+//! 查询选择器：scope 尾星前缀匹配与时间区间的纯解析/归一/
 //! 判定面（零 IO）。深语义见 docs/architecture.md §3.4「时间区间比较语义」。
 
 use crate::model::CoreError;
@@ -50,8 +50,9 @@ impl ScopeSel {
     }
 }
 
-/// created_at 闭区间：`since`/`until` 查询参数的归一形态（作用
-/// created_at 而非 modified_at——后者受审核/touch 干扰）。归一/比较/
+/// 时间闭区间：`since`/`until` 查询参数的归一形态——**记忆面**作用在业务
+/// 发生时间（`occurred_at`，缺值行回落 created_at）而非 modified_at（后者
+/// 受审核/touch 干扰）；`events.at` 等同形态的串亦可判。归一/比较/
 /// 亚 µs ceil 深语义见 docs/architecture.md §3.4「时间区间比较语义」。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimeRange {
@@ -102,17 +103,17 @@ impl TimeRange {
         self.since.is_none() && self.until.is_none()
     }
 
-    /// 内存闭区间判定（与两后端 SQL 下推同语义）：定宽字典序比较；候选
-    /// 缺项/非规范形态按字符串序如实比较（fail-closed 由调用方缺项剔除
-    /// 承担，本口只判值）。
-    pub fn contains_created(&self, created_at: &str) -> bool {
+    /// 内存闭区间判定（与两后端 SQL 下推同语义）：定宽字典序比较；候选缺项 /
+    /// 非规范形态按字符串序如实比较（fail-closed 由调用方的缺项剔除承担）。记忆面
+    /// 传业务发生时间 `occurred_at`；同形态的串（如 events.at）亦可判。
+    pub fn contains(&self, ts: &str) -> bool {
         if let Some(s) = &self.since
-            && created_at < s.as_str()
+            && ts < s.as_str()
         {
             return false;
         }
         if let Some(u) = &self.until
-            && created_at > u.as_str()
+            && ts > u.as_str()
         {
             return false;
         }
@@ -135,7 +136,7 @@ impl TimeRange {
     }
 }
 
-/// 单界归一：RFC3339（带时区）→ UTC 定宽 ns 形态（与库内 created_at
+/// 单界归一：RFC3339（带时区）→ UTC 定宽 ns 形态（与库内时间列
 /// 同款）；否则 `Invalid`。亚 µs 处置不在本层（见 [`TimeRange::since_dt`]）。
 /// `pub` 因 REST `?at=` 归一复用本口（`field` 定向错误文案，单点收口）。
 pub fn normalize_bound(field: &str, raw: &str) -> Result<String, CoreError> {

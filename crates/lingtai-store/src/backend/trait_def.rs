@@ -83,7 +83,7 @@ pub trait StoreBackend: Send + Sync {
     ) -> anyhow::Result<Vec<Memory>>;
 
     /// 时间区间列表：既有过滤栈（type/
-    /// status/scope 前缀/view 行级 ACL）与 `created_at` **闭区间**
+    /// status/scope 前缀/view 行级 ACL）与 `COALESCE(occurred_at, created_at)` **闭区间**
     /// （[`TimeRange`]，归一 UTC 定宽形态）的 AND 组合——时间谓词同下推
     /// 进 SQL WHERE（SQLite TEXT 字典序 = 时间序；PG TIMESTAMPTZ 绑
     /// `DateTime<Utc>` 原生时刻比较），分页窗口在全部谓词过滤后的行集上
@@ -607,10 +607,10 @@ pub trait StoreBackend: Send + Sync {
         filter: &KnnFilter,
     ) -> anyhow::Result<Vec<(String, f32)>>;
 
-    /// 带时间区间的 KNN：`created_at` 闭区间
+    /// 带时间区间的 KNN：发生时间闭区间（缺值回落 created_at）
     /// （[`TimeRange`]）并入 pre-filter——返回**过滤后**的 top-k（界外
-    /// 近邻不占槽位）。PG 轨把区间下推进 KNN SQL（`m.created_at
-    /// BETWEEN`/`>=`/`<=`，timestamptz 原生比较，迭代扫描语义不变）；
+    /// 近邻不占槽位）。PG 轨把区间下推进 KNN SQL（`COALESCE(m.occurred_at, m.created_at)`
+    /// 上的 `BETWEEN`/`>=`/`<=`，timestamptz 原生比较，迭代扫描语义不变）；
     /// sqlite-vec 轨并入逐候选行判定（over-fetch 扩窗形状与上口同
     /// 教义）。`range = None` 时与 [`Self::knn`] 同语义（零漂移）；
     /// [`KnnFilter`] 本体不动（既有签名兼容）。

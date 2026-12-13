@@ -173,6 +173,88 @@ async fn search_hit_sources_hybrid_fusion_path() {
     );
 }
 
+/// 时间过滤换轴走引擎：since / until 按业务发生时间过滤（缺值行回落
+/// created_at）——创建在今日、发生在 2024-03 的行被 2024-03 窗命中、被今日窗
+/// 剔除；纯 BM25 降级路（无 embedder）与融合路（embedder 在场）两形态同判。
+#[tokio::test]
+async fn hybrid_time_filter_uses_occurred_at() {
+    use lingtai_store::backend::TimeRange;
+
+    fn range(since: &str, until: &str) -> TimeRange {
+        TimeRange::parse_opt(Some(since), Some(until))
+            .unwrap()
+            .unwrap()
+    }
+    async fn ids(lt: &Lingtai, r: &TimeRange) -> Vec<String> {
+        let mut v: Vec<String> = lt
+            .hybrid_search(
+                "网关限流",
+                &MemFilter {
+                    time: Some(r.clone()),
+                    ..MemFilter::default()
+                },
+                10,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        v.sort();
+        v
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open_with_dims(dir.path(), 2).unwrap();
+    let mut early = sem(None, "时间轴甲：网关限流上线记录", "personal:hjx");
+    early.occurred_at = Some("2024-03-01T00:00:00.000000000Z".into());
+    let early = lt.add(early).await.unwrap();
+    let fresh = lt
+        .add(sem(None, "时间轴乙：网关限流复核结论", "personal:hjx"))
+        .await
+        .unwrap();
+    let march = range("2024-03-01T00:00:00Z", "2024-03-01T23:59:59Z");
+    let now = chrono::Utc::now();
+    let today = range(
+        &(now - chrono::TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        &(now + chrono::TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+    );
+
+    // 纯 BM25 降级路（embedder 缺席）
+    assert_eq!(
+        ids(&lt, &march).await,
+        vec![early.id.clone()],
+        "2024-03 窗只命中早发生的行"
+    );
+    assert_eq!(
+        ids(&lt, &today).await,
+        vec![fresh.id.clone()],
+        "今日窗剔除发生在 2024-03 的行"
+    );
+
+    // 融合路（embedder 在场）：查询嵌入走假服务，BM25 分路的内存后过滤同判
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": [{"index": 0, "embedding": [0.95, 0.15]}]})),
+        )
+        .mount(&server)
+        .await;
+    lt.set_embedder(Some(embedder_for(&server.uri())));
+    assert_eq!(
+        ids(&lt, &march).await,
+        vec![early.id.clone()],
+        "融合路：2024-03 窗"
+    );
+    assert_eq!(
+        ids(&lt, &today).await,
+        vec![fresh.id.clone()],
+        "融合路：今日窗"
+    );
+}
+
 // ---- M91 T3：transcript_search 通道（开关门 / owner 隔离 / 预算尾裁） ----
 
 /// M91 T3 测试 helper：落一段 transcripts 行并进段索引（生产写入联动

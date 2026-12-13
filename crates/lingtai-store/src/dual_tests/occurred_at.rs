@@ -2,7 +2,8 @@
 //! 库内缺值行的读出回落、版本快照第 13 键与回滚。
 
 use super::harness::*;
-use crate::backend::StoreBackend;
+use crate::backend::{KnnFilter, MemoryOrder, StoreBackend, TimeRange};
+use lingtai_types::model::MemoryStatus;
 
 const EARLY: &str = "2024-03-12T01:00:00.000000000Z";
 const LATER: &str = "2025-05-06T07:08:09.000000000Z";
@@ -310,5 +311,113 @@ async fn proposal_rows_inherit_target_occurred_at() {
             .await
             .unwrap();
         assert_eq!(d.occurred_at, EARLY, "[{name}] deprecate 提案继承目标");
+    }
+}
+
+/// 时间过滤换轴：since / until 作用在发生时间上（缺值行回落 created_at）
+/// ——列表下推与 knn_ranged 两条路同判。三行：显式早发生（创建在今日）、
+/// 缺省（发生 = 创建 = 今日）、库内缺值行（created_at 钉在 2025-06-15）。
+#[tokio::test]
+async fn occurred_at_time_filter_axis_list_and_knn() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut early = nm("时间轴早发生条目的正文内容");
+        early.status = MemoryStatus::Active;
+        early.occurred_at = Some("2024-03-01T00:00:00.000000000Z".into());
+        let early = b.add_memory(&early).await.unwrap();
+        b.upsert_vector(&early.id, 2, &[0.9, 0.2]).await.unwrap();
+
+        let mut fresh = nm("时间轴今日发生条目的正文内容");
+        fresh.status = MemoryStatus::Active;
+        let fresh = b.add_memory(&fresh).await.unwrap();
+        b.upsert_vector(&fresh.id, 2, &[0.8, 0.3]).await.unwrap();
+
+        let mut legacy = nm("时间轴缺值条目的正文内容");
+        legacy.status = MemoryStatus::Active;
+        let legacy = b.add_memory(&legacy).await.unwrap();
+        b.upsert_vector(&legacy.id, 2, &[0.7, 0.4]).await.unwrap();
+        pin_times(
+            b,
+            h._dir.path(),
+            &legacy.id,
+            "2025-06-15T00:00:00.000000000Z",
+            None,
+        )
+        .await;
+
+        let now = chrono::Utc::now();
+        let fmt = |t: chrono::DateTime<chrono::Utc>| {
+            t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        let window = |since: String, until: String| {
+            TimeRange::parse_opt(Some(since.as_str()), Some(until.as_str()))
+                .unwrap()
+                .unwrap()
+        };
+        let cases: [(&str, Option<TimeRange>, Vec<&str>); 4] = [
+            (
+                "① 发生时间在 2024-03（创建在今日）",
+                Some(window(
+                    "2024-03-01T00:00:00Z".into(),
+                    "2024-03-01T23:59:59Z".into(),
+                )),
+                vec![early.id.as_str()],
+            ),
+            (
+                "② 缺值行按 created_at 命中",
+                Some(window(
+                    "2025-06-15T00:00:00Z".into(),
+                    "2025-06-15T23:59:59Z".into(),
+                )),
+                vec![legacy.id.as_str()],
+            ),
+            (
+                "③ 今日窗只剩缺省行",
+                Some(window(
+                    fmt(now - chrono::TimeDelta::hours(1)),
+                    fmt(now + chrono::TimeDelta::hours(1)),
+                )),
+                vec![fresh.id.as_str()],
+            ),
+            (
+                "④ 无区间零漂移",
+                None,
+                vec![early.id.as_str(), fresh.id.as_str(), legacy.id.as_str()],
+            ),
+        ];
+        for (label, range, want) in &cases {
+            let mut got: Vec<String> = b
+                .list_memories_ranged(
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    range.as_ref(),
+                    false,
+                    MemoryOrder::ModifiedAtDesc,
+                    10,
+                    0,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            got.sort();
+            let mut want_sorted = want.clone();
+            want_sorted.sort();
+            assert_eq!(got, want_sorted, "[{name}] 列表下推：{label}");
+
+            let hits = b
+                .knn_ranged(&[0.9f32, 0.2], 3, &KnnFilter::visible(), range.as_ref())
+                .await
+                .unwrap();
+            let mut got: Vec<String> = hits.into_iter().map(|(id, _)| id).collect();
+            got.sort();
+            assert_eq!(got, want_sorted, "[{name}] knn 时间谓词：{label}");
+        }
     }
 }

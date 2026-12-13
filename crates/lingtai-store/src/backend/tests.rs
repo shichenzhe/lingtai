@@ -527,7 +527,7 @@ fn time_range_from_rewrite_pair_matrix() {
     );
 }
 
-/// contains_created：闭区间（两端 = 界值恰好命中）、界外剔除；
+/// contains：闭区间（两端 = 界值恰好命中）、界外剔除；
 /// DateTime 绑定形态（PG 用）与字符串界同一时刻。
 #[test]
 fn time_range_contains_closed_interval() {
@@ -539,13 +539,13 @@ fn time_range_contains_closed_interval() {
     .unwrap()
     .unwrap();
     // 闭区间：两端恰好命中
-    assert!(r.contains_created("2026-11-18T00:00:00.000000000Z"));
-    assert!(r.contains_created("2026-11-18T04:00:00.000000000Z"));
-    assert!(r.contains_created("2026-11-18T02:30:00.123456789Z"));
-    assert!(!r.contains_created("2026-11-17T23:59:59.999999999Z"));
-    assert!(!r.contains_created("2026-11-18T04:00:00.000000001Z"));
+    assert!(r.contains("2026-11-18T00:00:00.000000000Z"));
+    assert!(r.contains("2026-11-18T04:00:00.000000000Z"));
+    assert!(r.contains("2026-11-18T02:30:00.123456789Z"));
+    assert!(!r.contains("2026-11-17T23:59:59.999999999Z"));
+    assert!(!r.contains("2026-11-18T04:00:00.000000001Z"));
     // 空区间恒真（防御形态；parse_opt 折叠后 Some 自带至少一界）
-    assert!(TimeRange::default().contains_created("1970-01-01T00:00:00.000000000Z"));
+    assert!(TimeRange::default().contains("1970-01-01T00:00:00.000000000Z"));
     // PG 绑定形态：归一串 ↔ DateTime 同一时刻
     assert_eq!(
         r.since_dt()
@@ -563,7 +563,7 @@ fn time_range_contains_closed_interval() {
     let only_since = TimeRange::parse_opt(Some("2026-11-18T00:00:00Z"), None)
         .unwrap()
         .unwrap();
-    assert!(only_since.contains_created("2999-01-01T00:00:00.000000000Z"));
+    assert!(only_since.contains("2999-01-01T00:00:00.000000000Z"));
     assert!(only_since.until_dt().is_none());
 }
 
@@ -630,11 +630,11 @@ fn time_range_since_dt_ceil_to_microsecond() {
     let r = TimeRange::parse_opt(Some("2026-11-18T00:00:00.000000789Z"), None)
         .unwrap()
         .unwrap();
-    assert!(!r.contains_created("2026-11-18T00:00:00.000000000Z"));
-    assert!(r.contains_created("2026-11-18T00:00:00.000001000Z"));
+    assert!(!r.contains("2026-11-18T00:00:00.000000000Z"));
+    assert!(r.contains("2026-11-18T00:00:00.000001000Z"));
     // 亚 µs 行本体仍被 since=自身原串含入（闭区间惯例保留——sqlite 专属
     // 精度面；PG 侧此类行不存在〔TIMESTAMPTZ 恒 µs 对齐〕）
-    assert!(r.contains_created("2026-11-18T00:00:00.000000789Z"));
+    assert!(r.contains("2026-11-18T00:00:00.000000789Z"));
 }
 
 /// occurred_at 归一：带偏移入参 → UTC Z 纳秒定长串；非法 / 缺时区形态

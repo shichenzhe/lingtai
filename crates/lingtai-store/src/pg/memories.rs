@@ -291,7 +291,7 @@ impl PgStore {
         .await
     }
 
-    /// 时间区间列表（trait 面）：既有过滤栈与 created_at 闭区间的
+    /// 时间区间列表（trait 面）：既有过滤栈与发生时间闭区间的
     /// AND 组合下推进 WHERE（TIMESTAMPTZ 绑 `DateTime<Utc>` 原生时刻
     /// 比较——+08:00 与 Z 同一时刻同谓词，归一见 [`TimeRange`]）。
     /// not_type/not_scope NOT 排除同栈下推。

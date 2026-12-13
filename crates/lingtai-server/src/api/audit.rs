@@ -114,7 +114,7 @@ pub(super) const AUDIT_KINDS: [&str; 66] = [
 /// 入参：`kind` 逗号分段多值（`?kind=a,b`——search/tags 同款
 /// [`super::search::split_multi_param`] 形态；白名单外 → 400）；`actor`
 /// 精确等值；`since`/`until` RFC3339（**半开区间 [since, until)**——at
-/// 列语义，与 memories 面的 created_at 闭区间不同界）；`limit` 缺省 50
+/// 列语义，与 memories 面的发生时间闭区间不同界）；`limit` 缺省 50
 /// 钳 [1,200]、`offset` 窗口位移（u32 形参负数/溢出由 Query 提取器 400
 /// 拒收）。
 #[derive(Deserialize)]

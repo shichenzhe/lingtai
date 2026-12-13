@@ -589,7 +589,7 @@ mod m76_direct_clamp_tests {
     }
 
     /// M99（R4-B1）：memory_search additive 时间键——since/until 作用
-    /// created_at 闭区间（与 REST `/api/search` 同名参数同语义）；
+    /// 发生时间闭区间（缺值回落 created_at；与 REST `/api/search` 同名参数同语义）；
     /// 非法值 → invalid_params（err_data 对 CoreError::Invalid 的
     /// 映射）；不传零漂移（既有行为不回归）。
     #[tokio::test]

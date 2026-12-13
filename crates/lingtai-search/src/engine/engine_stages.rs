@@ -224,17 +224,17 @@ impl SearchEngine {
         // 引擎——PG 侧 SQL JOIN memories 过滤（pgvector 0.8 迭代扫描），
         // sqlite-vec 侧 over-fetch 扩窗后窗内过滤；knn 返回的已是**过滤后**
         // 的 top-k，被过滤项不再占用槽位（修复"过滤项占满 top-30 窗口时
-        // 窗口外合格项丢失"）。created_at 闭区间（spec §12.9-1）随
+        // 窗口外合格项丢失"）。发生时间闭区间（缺值回落 created_at）随
         // [`StoreBackend::knn_ranged`] 同下推（PG BETWEEN 下推 / sqlite
         // 逐候选判定）。by_id 交集保留作防御网（向量行悬空/索引与底账瞬时
         // 不一致时不浮现）；查询向量维度与库内不符 → 明确报错（
         // 不静默降级）
         let candidates = self.load_candidates(f).await?;
         let by_id: HashMap<&str, &Memory> = candidates.iter().map(|m| (m.id.as_str(), m)).collect();
-        // BM25 路时间过滤（**融合前**）——tantivy schema 无 created_at
-        // 字段，按候选元数据逐条判（候选过滤模式：over-fetch 窗口内
+        // BM25 路时间过滤（**融合前**）——tantivy schema 无时间字段，
+        // 按候选元数据逐条判（候选过滤模式：over-fetch 窗口内
         // 过滤，窗口外合格项由 3× 扩窗承载）；候选缺项按不合格处理
-        // （fail-closed，与行级 ACL 同口径——created_at 无法判定的行不得
+        // （fail-closed，与行级 ACL 同口径——发生时间无法判定的行不得
         // 外泄）。bm25_rank 快照在过滤前取（explain 的 BM25 路真排名语义
         // 不变，被滤条目不出现）。
         if let Some(range) = plan.time {
@@ -242,7 +242,7 @@ impl SearchEngine {
                 by_id
                     .get(h.id.as_str())
                     .copied()
-                    .is_some_and(|m| range.contains_created(&m.created_at))
+                    .is_some_and(|m| range.contains(&m.occurred_at))
             });
         }
         // NOT 排除（BM25 路，融合前——时间过滤同点位同
