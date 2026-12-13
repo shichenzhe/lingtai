@@ -274,6 +274,23 @@ fn an_unreadable_record_does_not_overwrite_its_failed_copy() {
     );
 }
 
+/// 隔离一条读不出的待发记录时，它在「看出读不出」与「动手隔离」之间又没
+/// 了（微秒级窗口，这里直接调函数造）：占位照留、不算错。
+#[test]
+fn quarantining_an_unreadable_record_that_is_already_gone_is_not_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let gone = spool.pending_dir().join("deadbeef.json");
+    spool
+        .quarantine_unreadable(&gone, "unreadable_record", "2026-12-13T01:00:00Z")
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(spool.failed_dir().join("deadbeef.json")).unwrap())
+            .unwrap();
+    assert_eq!(v["failed_file"], "deadbeef.json");
+    assert_eq!(v["failed_reason"], "unreadable_record");
+}
+
 /// 投递进程处理一条记录前先把它从 pending/ 挪进 claim/（认领）；半路崩溃
 /// 的话认领件留在那里——下一次投递一开始就放回待发重送（同键幂等）。
 #[tokio::test]
