@@ -656,6 +656,7 @@ async fn dream_scheduler_skips_without_chat_and_embedder() {
             .is_none(),
         "未进循环：不写编码水位"
     );
+    task.await.expect("跳过路径应以 Ok 收场，不得 panic");
 }
 
 /// 无 chat 但嵌入器在场：循环照常启动（链接级的规则边需要产出），LLM
