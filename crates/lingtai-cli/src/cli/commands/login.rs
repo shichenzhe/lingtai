@@ -168,26 +168,30 @@ pub(crate) async fn login(
             403 => anyhow::bail!("登录失败：账号已被禁用（403）"),
             404 => anyhow::bail!("登录失败：服务端未配置 LDAP（404）"),
             503 => anyhow::bail!("登录失败：服务端暂时不可用，LDAP 上游不可达（503，可稍后重试）"),
-            // 登录失败次数到了服务端的限流阈值：等待秒数取 Retry-After，
-            // 头被中间设备吃掉时退回响应体的 retry_after_secs
+            // 两种 429 以响应体的 error 分辨：登录失败到了限流阈值，或匿名
+            // 请求限流（中间件按请求数节流，与失败次数无关）。等待秒数取
+            // Retry-After，头被中间设备吃掉时退回响应体的 retry_after_secs
             429 => {
                 let header_secs = resp
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok());
-                let body_secs = resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| v["retry_after_secs"].as_u64());
+                let body = resp.json::<serde_json::Value>().await.ok();
+                let failed_logins = body
+                    .as_ref()
+                    .is_some_and(|v| v["error"] == "too many failed login attempts");
+                let body_secs = body.as_ref().and_then(|v| v["retry_after_secs"].as_u64());
+                let reason = if failed_logins {
+                    "失败次数过多，服务端暂缓接受登录"
+                } else {
+                    "请求过于频繁，服务端限流中"
+                };
                 match header_secs.or(body_secs) {
-                    Some(secs) => anyhow::bail!(
-                        "登录失败：失败次数过多，服务端暂缓接受登录（429，约 {secs} 秒后可重试）"
-                    ),
-                    None => anyhow::bail!(
-                        "登录失败：失败次数过多，服务端暂缓接受登录（429，请稍后重试）"
-                    ),
+                    Some(secs) => {
+                        anyhow::bail!("登录失败：{reason}（429，约 {secs} 秒后可重试）")
+                    }
+                    None => anyhow::bail!("登录失败：{reason}（429，请稍后重试）"),
                 }
             }
             _ => {
@@ -391,10 +395,12 @@ mod tests {
         server0.verify().await;
     }
 
-    /// 已知失败面的专属中文映射（服务端 login 管道拒绝映射的镜像——四臂
-    /// 均有专属文案）：401 凭据错 / 403 账号禁用 / 404 未配置 LDAP / 503
-    /// 上游不可达。needle 锁专属语义文案（删对应 arm 落 catch-all 即红）；
-    /// catch-all 臂另见 [`login_catchall_passes_status_and_truncated_body`]。
+    /// 已知失败面的专属中文映射（服务端 login 管道拒绝映射的镜像——五臂
+    /// 均有专属文案）：401 凭据错 / 403 账号禁用 / 404 未配置 LDAP / 429
+    /// 失败次数到阈值 / 503 上游不可达。needle 锁专属语义文案（删对应
+    /// arm 落 catch-all 即红；429 行钉的是「响应体兜底秒数」——头缺失时
+    /// 仍带秒数）；catch-all 臂另见
+    /// [`login_catchall_passes_status_and_truncated_body`]。
     #[tokio::test]
     async fn login_maps_known_failures_to_actionable_errors() {
         for (status, body, needle) in [
@@ -413,7 +419,7 @@ mod tests {
             (
                 429,
                 json!({"error": "too many failed login attempts", "retry_after_secs": 42}),
-                "失败次数过多",
+                "约 42 秒",
             ),
         ] {
             let server = MockServer::start().await;
@@ -461,6 +467,56 @@ mod tests {
         assert!(msg.contains("失败次数过多"), "{msg}");
         assert!(msg.contains("约 17 秒"), "以 Retry-After 头为准：{msg}");
         assert!(!msg.contains("99"), "{msg}");
+        assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
+    }
+
+    /// 429 的另一种来源：匿名请求限流（中间件按请求数节流，与失败次数
+    /// 无关，响应体 `{"error":"rate limit exceeded"}`）不得报成「失败次数
+    /// 过多」——等待秒数照取。
+    #[tokio::test]
+    async fn login_429_from_the_anonymous_limiter_is_not_blamed_on_failed_logins() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "7")
+                    .set_body_json(json!({"error": "rate limit exceeded"})),
+            )
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let e = login(&base, "alice", "pw", "mac-x", None)
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("429"), "{msg}");
+        assert!(msg.contains("请求过于频繁"), "{msg}");
+        assert!(!msg.contains("失败次数过多"), "{msg}");
+        assert!(msg.contains("约 7 秒"), "{msg}");
+        assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
+    }
+
+    /// 429 且头与体都没有秒数：不说「约 N 秒」，改说稍后重试。
+    #[tokio::test]
+    async fn login_429_without_any_wait_says_retry_later() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/login"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_json(json!({"error": "too many failed login attempts"})),
+            )
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        let e = login(&base, "alice", "pw", "mac-x", None)
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("失败次数过多"), "{msg}");
+        assert!(msg.contains("请稍后重试"), "{msg}");
+        assert!(!msg.contains("约 "), "{msg}");
         assert!(!msg.contains("pw"), "错误消息不得携带密码：{msg}");
     }
 
