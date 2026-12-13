@@ -154,6 +154,7 @@ async fn active_memory_with_sources(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -801,6 +802,7 @@ async fn pending_crowd_does_not_push_active_out_of_recall_window() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();
@@ -1010,6 +1012,7 @@ async fn human_active_memory(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()

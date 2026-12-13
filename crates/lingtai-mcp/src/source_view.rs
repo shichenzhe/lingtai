@@ -52,7 +52,7 @@ pub(crate) fn memory_excerpt(body: &str) -> String {
 /// 取**首段** owner（与 dream 侧同款语义——取整段会令 source_view 回溯
 /// 查错 owner 恒 404 退化）；两段输入首段即整段，行为零漂移。
 /// 实现改委托 core `tpointer::owner_of_scope`（单点防漂移
-/// ——core 面 rerank 精排日期回溯与 eval qa-context-date 与本品同语义）。
+/// ——core 面 rerank 精排日期回溯与本品同语义）。
 pub(crate) fn owner_of_scope(scope: &str) -> Option<&str> {
     lingtai_types::pointer::owner_of_scope(scope)
 }

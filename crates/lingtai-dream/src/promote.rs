@@ -664,6 +664,8 @@ pub async fn promote_pass(
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            // 发生时间继承原件（晋升 / 泛化是同一件事的共享副本）
+            occurred_at: Some(m.occurred_at.clone()),
         };
         let mem = lt.add(new).await?;
         // 后台嵌入（fire-and-forget 同款：embedder 未配置时空转）
@@ -853,6 +855,8 @@ pub async fn promote_pass(
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            // 发生时间继承原件（晋升 / 泛化是同一件事的共享副本）
+            occurred_at: Some(m.occurred_at.clone()),
         };
         let mem = lt.add(new).await?;
         // 后台嵌入（fire-and-forget，同 L1：embedder 未配置时空转）
@@ -959,6 +963,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: "2026-11-23T00:00:00.000000000Z".into(),
         }
     }
 

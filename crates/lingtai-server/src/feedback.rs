@@ -185,13 +185,13 @@ async fn summary(
         Err(e) => return error_response(e),
     };
     // 第一遍：窗过滤 + per-memory (adopted, rejected, last_at) 计票。
-    // 区间判定 = TimeRange::contains_created（core 唯一闭区间口，名带
-    // created 但实现是规范 RFC3339 定宽串的通用字典序比较——events.at
-    // 与 created_at 同为 now_rfc3339/ts_str 归一形态，直接适用）
+    // 区间判定 = TimeRange::contains（core 唯一闭区间口——规范 RFC3339
+    // 定宽串的通用字典序比较；events.at 与 created_at 同为
+    // now_rfc3339/ts_str 归一形态，直接适用）
     let mut agg: HashMap<String, (u64, u64, String)> = HashMap::new();
     for ev in &events {
         if let Some(r) = &range
-            && !r.contains_created(&ev.at)
+            && !r.contains(&ev.at)
         {
             continue;
         }

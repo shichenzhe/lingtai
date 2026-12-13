@@ -1,4 +1,6 @@
 //! 管线化播种面（--sow pipeline：段↔轮 gold / 段直写 / transcript 通道）。
+use std::collections::HashMap;
+
 use super::qa::{dataset_with_answers, mount_chat_qa, qa_chat};
 use super::*;
 
@@ -705,6 +707,7 @@ fn distilled_hit(id: &str, sources: &[&str]) -> MemoryDto {
         tags: vec![],
         sources: sources.iter().map(|s| s.to_string()).collect(),
         modified_at: "2026-01-01T00:00:00Z".to_string(),
+        occurred_at: "2026-01-01T00:00:00Z".to_string(),
         expires_at: None,
         trigger_at: None,
         fired_at: None,

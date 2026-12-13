@@ -75,6 +75,7 @@ async fn rest_backend_search_and_add() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1558,6 +1559,7 @@ async fn rest_backend_injects_bearer_and_x_lingtai_token_headers() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1984,6 +1986,7 @@ async fn rest_backend_skill_render_matches_direct_face() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap();
@@ -2277,6 +2280,7 @@ async fn rest_backend_add_trigger_at_key_and_ack_relay() {
             confidence: None,
             trigger_at: Some("2030-06-01T08:00:00+08:00".into()),
             expires_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();

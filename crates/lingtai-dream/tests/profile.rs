@@ -66,6 +66,7 @@ fn new_mem(type_: MemoryType, scope: &str, body: &str, status: MemoryStatus) -> 
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }
 }
 
@@ -384,6 +385,7 @@ async fn profile_updates_existing_via_version_chain() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -923,6 +925,7 @@ async fn profile_team_input_excludes_derived_and_personal_libraries() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();

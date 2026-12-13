@@ -601,6 +601,12 @@ fn build_proposal(cluster: &[Memory], raw: &str) -> anyhow::Result<Option<NewMem
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        // 发生时间 = 簇成员最早的一个（读出面恒有值，定宽串字典序 = 时间序）
+        occurred_at: cluster
+            .iter()
+            .map(|m| m.occurred_at.as_str())
+            .min()
+            .map(str::to_string),
     };
     m.validate()
         .context("LLM upgrade proposal failed validation")?;
@@ -716,6 +722,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: "2026-11-15T00:00:00.000000000Z".into(),
         }
     }
 
@@ -781,6 +788,31 @@ mod tests {
         assert!(e.to_string().contains("validation"), "{e:#}");
         // 缺 upgrade 键（畸形输出）→ 解析失败
         assert!(build_proposal(&cluster, r#"{"title":"x"}"#).is_err());
+    }
+
+    /// 发生时间取簇成员最早的一个（升格产物 = 多条场景记忆的去场景
+    /// 结论，讲的是最早那次起就成立的事）。
+    #[test]
+    fn build_proposal_occurred_at_takes_earliest_member() {
+        let mut cluster = vec![
+            mem("personal:hjx", "01a"),
+            mem("personal:hjx", "01b"),
+            mem("personal:hjx", "01c"),
+        ];
+        cluster[0].occurred_at = "2026-05-02T00:00:00.000000000Z".into();
+        cluster[1].occurred_at = "2026-05-01T00:00:00.000000000Z".into();
+        cluster[2].occurred_at = "2026-05-03T00:00:00.000000000Z".into();
+        let m = build_proposal(
+            &cluster,
+            r#"{"upgrade":true,"body":"数据库连接耗尽时部署 pgbouncer 缓解。"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            m.occurred_at.as_deref(),
+            Some("2026-05-01T00:00:00.000000000Z"),
+            "取簇内最早"
+        );
     }
 
     #[test]

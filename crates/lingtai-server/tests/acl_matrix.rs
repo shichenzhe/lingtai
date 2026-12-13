@@ -90,6 +90,7 @@ async fn seed_mem(lt: &Lingtai, scope: &str, body: &str, status: MemoryStatus) -
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1207,6 +1208,7 @@ async fn upsert_cannot_cross_move_foreign_scope_memory() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1335,6 +1337,7 @@ async fn actor_header_still_effective_in_no_auth_mode() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1646,6 +1649,7 @@ async fn seed_visibility(state: &AppState) -> Vec<(String, String)> {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();
@@ -1787,6 +1791,7 @@ async fn m10_cross_library_list_row_filtered() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap()
@@ -1923,6 +1928,7 @@ async fn m11_prefix_search_gate_personal_star_403_without_base_row() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();
@@ -2054,6 +2060,7 @@ async fn m13_time_filter_ands_with_row_level_acl() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();
@@ -2186,6 +2193,7 @@ async fn m96_due_prefix_scope_row_view_filters_subtree_rows() {
         expires_at: None,
         trigger_at: Some("2020-01-01T00:00:00Z".into()),
         fired_at: None,
+        occurred_at: None,
     };
     let base = state
         .lt

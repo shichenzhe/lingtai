@@ -288,6 +288,7 @@ fn nm(body: &str) -> NewMemory {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }
 }
 
@@ -367,6 +368,29 @@ async fn export_includes_prospective_fields() {
         f2.contains("trigger_at: 2026-12-05T00:00:00.000000000Z"),
         "fire 后 trigger_at 保留（未 ack；归一形态）"
     );
+}
+
+/// 发生时间进导出：与创建时间不同才写 `occurred_at:` 键；缺省行（发生 =
+/// 创建）不出键（既有导出形态零漂移）。
+#[tokio::test]
+async fn export_occurred_at_line_only_when_differs_from_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Lingtai::open(dir.path()).unwrap();
+    let mut dated = nm("去年三月上线了网关限流");
+    dated.occurred_at = Some("2024-03-12T01:00:00Z".into());
+    let dated = lt.add(dated).await.unwrap();
+    let plain = lt.add(nm("普通记忆没有单独的发生时间")).await.unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let root = lt.export_md(out.path()).await.unwrap();
+    let path_of = |id: &str| root.join("personal/hjx/memories").join(format!("{id}.md"));
+    let f = std::fs::read_to_string(path_of(&dated.id)).unwrap();
+    assert!(
+        f.contains("occurred_at: 2024-03-12T01:00:00.000000000Z"),
+        "导出含发生时间键：\n{f}"
+    );
+    let pf = std::fs::read_to_string(path_of(&plain.id)).unwrap();
+    assert!(!pf.contains("occurred_at"), "缺省行不出键：\n{pf}");
 }
 
 #[tokio::test]

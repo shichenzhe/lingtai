@@ -266,6 +266,48 @@ fn migrate_v24_adds_prospective_columns() {
     assert_eq!(idx, 1, "部分索引 idx_memories_due 必须在场");
 }
 
+/// v28 结构自愈——`occurred_at` 列被 DROP（DBA 残态，版本账不动）→ 重开
+/// 补列；既有行保留且新列恒 NULL（行数据不动）；补列后读写照常。
+#[test]
+fn occurred_at_self_heal_readds_dropped_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lingtai.db");
+    let id = {
+        let s = SqliteStore::open_with_dims(&path, 2).unwrap();
+        let m = s.add_memory(&nm("自愈前写入的记忆正文")).unwrap();
+        let conn = s.inner.conn.lock().unwrap();
+        conn.execute("ALTER TABLE memories DROP COLUMN occurred_at", [])
+            .unwrap();
+        m.id
+    };
+    let s2 = SqliteStore::open_with_dims(&path, 2).unwrap();
+    {
+        let conn = s2.inner.conn.lock().unwrap();
+        let has: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('memories') WHERE name = 'occurred_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has, 1, "自愈补回 occurred_at 列");
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SQLITE_SCHEMA_VERSION, "自愈不拨版本账");
+        let occ: Option<String> = conn
+            .query_row(
+                "SELECT occurred_at FROM memories WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(occ, None, "补列恒 NULL：旧行不被回填");
+    }
+    let m = s2.add_memory(&nm("自愈后新写入的记忆正文")).unwrap();
+    assert_eq!(s2.get_memory(&m.id).unwrap().unwrap().body, m.body);
+}
+
 /// v22 结构自愈——`user_version=22` 已记账但 untrusted 列被
 /// DROP / conflicts 表被 DROP（DBA 残态）→ 重开自愈重放 v22 补齐
 /// （版本账不动，行数据不动）。

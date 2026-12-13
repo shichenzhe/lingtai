@@ -208,7 +208,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 
 | 格式 | 源形态 | 解析 |
 |---|---|---|
-| `mirror` | 灵台自家 `memory_md`/OKF 条目 | frontmatter `type` / `scope` / `tags`（JSON 数组）/ `sources`（JSON）无损映射到条目 + body；`title` = frontmatter 键或首个 `# ` 标题；可选 `expires` / `trigger_at` / `fired_at`（本家导出的 TTL / 到期触发 / 已触发记账键——仅此格式读回） |
+| `mirror` | 灵台自家 `memory_md`/OKF 条目 | frontmatter `type` / `scope` / `tags`（JSON 数组）/ `sources`（JSON）无损映射到条目 + body；`title` = frontmatter 键或首个 `# ` 标题；可选 `expires` / `trigger_at` / `fired_at` / `occurred_at`（本家导出的 TTL / 到期触发 / 已触发记账 / 业务发生时间键——`occurred_at` 仅在发生时间 ≠ 创建时间时导出——仅此格式读回） |
 | `cursor-rules` | `.cursor/rules/*.mdc` | frontmatter `description`（title 参考位：首 `# ` 标题优先，缺席取 description 截 300 字符）/ `globs`（→ tags；数组与逗号/空格分隔串两形都吃）；body 即 content |
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags；body 即 content |
 | `clinerules` | `.clinerules` 与自由 markdown（`CLAUDE.md` 式） | 每个 `## ` 二级标题一条（title = 标题文本）；`### ` 三级子节归并入父条（不单独拆）；无 `## ` 的文件整文件一条（title = 文件名 stem） |
@@ -238,7 +238,7 @@ registry 认知 13 家 agent 名——11 家可解析 adapter + 2 个等格式�
 - (c) `extra_sources`（mirror 条目原 `sources`、agents-md 条目来源 ULID）**不上送**——冻结通道单 source 语义；溯源留驻源文件，往返溯源在文件侧保真。
 - (d) title/body/tags 过十条凭据 Redactor（他牌文件可能夹带 secret）。
 - (e) 换 `--path` 根即换 `rel`，等于铸造新键新条目——幂等以同根重跑为前提。
-- (f) mirror 格式的三个可选时间键经 `expires_at` / `trigger_at` / `fired_at` 上送：给了即设（服务端归一），没给则 update 时保旧值。与 (b) 同理，它们只随 body 有变的请求发出——只改这几个键同样走「先下线再重导」。
+- (f) mirror 格式的四个可选时间键经 `expires_at` / `trigger_at` / `fired_at` / `occurred_at` 上送：给了即设（服务端归一），没给则 update 时保旧值。组内一处不对称：空的 `trigger_at` / `fired_at` 视同没给，而空的或畸形的 `occurred_at` 答 400（调用方明说了的值不会被静默丢弃）。与 (b) 同理，它们只随 body 有变的请求发出——只改这几个键同样走「先下线再重导」。
 - **安全网**：版本链回滚 + source 前缀批量下线；配置了 governance `require_approval` 的写入仍按需拦。
 
 ## 8. 双向闭环

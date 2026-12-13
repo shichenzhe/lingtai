@@ -100,6 +100,7 @@ async fn active_memory(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -290,6 +291,7 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: Some("2024-03-12T01:00:00Z".into()),
     };
     let m = lt.add(old.clone()).await.unwrap();
     old.sources = m.sources.clone(); // 落库侧指针形态以实际为准
@@ -334,6 +336,10 @@ async fn contradictory_with_correction_supersedes_old_with_new_active() {
     assert_eq!(new.sources, m.sources);
     assert_eq!(new.confidence, m.confidence);
     assert_eq!(new.title, None, "title 不沿旧条（旧题可能同错）");
+    assert_eq!(
+        new.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "更正条继承旧条的发生时间（讲的是同一件事）"
+    );
 
     // memories.approved：pipeline="audit"、reason="auto: audit"、
     // memory_id=<新条>，actor="dream"（additive 区分人工批准）
@@ -602,6 +608,7 @@ async fn missing_transcript_counts_skipped_no_transcript() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -854,6 +861,7 @@ async fn new_format_memory(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -1015,6 +1023,7 @@ async fn two_segment_residual_pointer_skips_gracefully_in_audit() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1085,6 +1094,7 @@ async fn new_format_memory_in_scope(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()

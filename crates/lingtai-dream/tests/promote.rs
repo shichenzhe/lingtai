@@ -93,9 +93,14 @@ async fn attach_embedder(lt: &Lingtai) -> MockServer {
     server
 }
 
-/// 一条 active semantic 记忆（scope/title/body 参数化；body ≥10 字符过
-/// semantic 校验）。
-async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
+/// [`add_semantic`] 的带发生时间版（`occurred_at` 给 `None` 即原语义）。
+async fn add_semantic_at(
+    lt: &Lingtai,
+    scope: &str,
+    title: &str,
+    body: &str,
+    occurred_at: Option<&str>,
+) -> Memory {
     lt.add(NewMemory {
         type_: MemoryType::Semantic,
         scope: scope.into(),
@@ -108,9 +113,16 @@ async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Mem
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: occurred_at.map(str::to_string),
     })
     .await
     .unwrap()
+}
+
+/// 一条 active semantic 记忆（scope/title/body 参数化；body ≥10 字符过
+/// semantic 校验）。
+async fn add_semantic(lt: &Lingtai, scope: &str, title: &str, body: &str) -> Memory {
+    add_semantic_at(lt, scope, title, body, None).await
 }
 
 /// 与 [`lingtai_dream::promote`] 的 content_hash16_of 同式（title+body 的
@@ -253,6 +265,7 @@ async fn high_conf_promotes_active_pointer_and_events() {
     assert_eq!(p.title, orig.title, "title 逐字复制");
     assert_eq!(p.body, orig.body, "body 逐字复制");
     assert_eq!(p.tags, orig.tags, "tags 逐字复制");
+    assert_eq!(p.occurred_at, orig.occurred_at, "发生时间继承原件");
     assert!((p.confidence - 0.5).abs() < 1e-9, "confidence 固定 0.5");
     assert_eq!(
         p.sources,
@@ -890,7 +903,7 @@ async fn chat_absent_skips_whole_round_zero_writes() {
 /// sources 含候选与等价件两条 `lt:generalize:` 指针；请求形状
 /// {team, memory, equivalents}；等价件零触达（原位 active + 零版本快照
 /// ——R-M44-6 簇仅信号）；approved 事件 pipeline=generalize；二轮全
-/// skip（双指针防重）。
+/// skip（双指针防重）。发生时间继承判定候选。
 #[tokio::test]
 async fn l2_generalizes_equivalent_project_memories_to_team() {
     let dir = tempfile::tempdir().unwrap();
@@ -906,19 +919,21 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
         .set_project_team("mcp-gateway", "team:eng")
         .await
         .unwrap();
-    let a = add_semantic(
+    let a = add_semantic_at(
         &lt,
         "project:lingtai",
         "限流治理",
         "对外接口统一按令牌桶限流，突发上限两倍且秒级收敛。",
+        Some("2024-03-01T00:00:00Z"),
     )
     .await;
     lt.store.upsert_vector(&a.id, 2, &[1.0, 0.0]).await.unwrap();
-    let b = add_semantic(
+    let b = add_semantic_at(
         &lt,
         "project:mcp-gateway",
         "限流治理等价",
         "网关对外接口统一按令牌桶限流，突发上限两倍并秒级收敛。",
+        Some("2025-04-02T00:00:00Z"),
     )
     .await;
     lt.store
@@ -968,6 +983,21 @@ async fn l2_generalizes_equivalent_project_memories_to_team() {
     got.sort();
     assert_eq!(got, want, "候选 + 等价簇成员各一条指针");
     assert!((g.confidence - 0.5).abs() < 1e-9, "confidence 固定 0.5");
+    // 产物 sources 首位是被泛化的那条候选自身的指针（其后才是等价簇成员）
+    let cand = if g.sources[0] == format!("lt:generalize:{}", a.id) {
+        &a
+    } else {
+        assert_eq!(
+            g.sources[0],
+            format!("lt:generalize:{}", b.id),
+            "sources 首位是候选自身指针"
+        );
+        &b
+    };
+    assert_eq!(
+        g.occurred_at, cand.occurred_at,
+        "发生时间继承被泛化的那条候选"
+    );
 
     // 请求形状：一次判定调用；system prompt 逐字；user JSON 三键
     let reqs = server.received_requests().await.expect("captured requests");
@@ -1480,6 +1510,7 @@ async fn editing_original_rejudges_after_decline_memo() {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             },
             "alice",
             "编辑救回：从个人偏好改写为团队流程",

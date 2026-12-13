@@ -600,20 +600,16 @@ pub struct EvalArgs {
     /// lenient_num_0_5
     #[arg(long, default_value = "strict")]
     pub judge_form: JudgeForm,
-    /// QA 上下文日期前缀（日期源 = 事件时间）：--
-    /// qa-judge 的生成上下文每条检索命中前缀 [YYYY-MM-DD]——顺命中
-    /// sources 首个 lt:t: 指针经被测 serve 回溯 transcript at 的日期面；
-    /// 无指针/回溯 missing/owner 反解失败 → 该条无前缀（不猜日期）+
-    /// stderr 计数行；仅控制日期前缀，by_subset 分层随 --qa-judge 恒出
-    /// 不受本旗标影响；仅 --qa-judge 开时生效，缺省关 =
-    /// 零漂移（零回溯调用）
+    /// QA 上下文日期前缀：--qa-judge 的生成上下文每条检索命中前缀
+    /// [YYYY-MM-DD]——取命中 occurred_at 的日期面（encode 产物 = 会话段事件
+    /// 时间；缺值行回落创建时间）；键缺席 / 畸形 → 无前缀。缺省关 = 零漂移
     #[arg(long)]
     pub qa_context_date: bool,
     /// QA 上下文分层前置（A3-1 消费层分层模拟）：--qa-judge 的
     /// 生成上下文在主检索后追加两路 type 过滤检索（type=user top-3 +
     /// type=semantic top-3，同一查询文本——会话启动先读高层），按 id
     /// 去重后前置于主路 top-5 命中（总窗上限 11）；仅动 QA 生成上下文
-    /// 与日期回溯窗（合并后前 5），检索打分（r@k/MRR）不受影响；报告
+    /// 与日期窗（合并后前 5），检索打分（r@k/MRR）不受影响；报告
     /// qa_judge 块加 bootstrap_context: true 键；仅 --qa-judge 开时
     /// 生效，缺省关 = 零漂移（零新增检索调用、报告零新键）
     #[arg(long)]
@@ -630,7 +626,7 @@ pub struct EvalArgs {
     /// 的裁定（检索融合窗加宽实测负收益、弱共识挤强命中）；Mem0 官方
     /// benchmark 的 search 缺省 top_k=200（mem0_client.py 源码），本旗标
     /// 供同口径对照臂使用（如 --qa-context-top 200）；仅 --qa-judge 开
-    /// 时生效，缺省 = 既有行为零漂移；只动 QA 上下文与日期回溯窗，
+    /// 时生效，缺省 = 既有行为零漂移；只动 QA 上下文与日期窗，
     /// 检索打分（r@k/MRR）不受影响
     #[arg(long)]
     pub qa_context_top: Option<usize>,
@@ -649,7 +645,8 @@ pub struct EvalArgs {
     pub qa_context_sweep: Option<Vec<usize>>,
     /// 记忆 bisect（as-of 逐点归因）：
     /// RFC3339 逗号列表（如 --bisect 2026-11-01T00:00:00Z,2026-12-01T00:00:00Z）
-    /// ——逐点以 until=ts 过滤 created_at 重跑检索打分，报告 bisect 段
+    /// ——逐点以 until=ts 按发生时间（缺值回落 created_at——memory 臂播种
+    /// 不带发生时间，口径不变）重跑检索打分，报告 bisect 段
     /// （per-ts MRR/recall + 相邻 delta + 噪声带标注——|Δ| < 3.2pp 记
     /// noise：本仓自有读数 +3.2pp ≈ 0.94σ，带内差异不构成归因证据）。
     /// memory 臂专用（pipeline 段播种无 as-of 语义）；缺省关零漂移

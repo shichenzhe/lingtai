@@ -1342,6 +1342,60 @@ async fn pg_scope_meta_name_v28_self_heal() {
     drop(s2);
 }
 
+/// v29 结构自愈（PG 臂）——版本账已记 29 但 `memories.occurred_at` 被 DROP
+/// （DBA 残态）→ 重连探针重放 MIGRATE_V29 补列；版本账不动、行数据不动
+/// （补列恒 NULL）。
+#[tokio::test]
+async fn pg_occurred_at_v29_self_heal() {
+    let Some(dsn) = std::env::var("LINGTAI_TEST_PG_DSN").ok() else {
+        eprintln!("skip-warn: LINGTAI_TEST_PG_DSN 未设置，v29 自愈 PG 用例跳过");
+        return;
+    };
+    let _g = PG_GUARD.lock().await;
+    let id = {
+        let s = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+            .await
+            .unwrap();
+        s.truncate_for_test().await.expect("truncate PG 测试表");
+        let m = s.add_memory(&nm("v29 自愈前写入的记忆正文")).await.unwrap();
+        sqlx::query("ALTER TABLE memories DROP COLUMN occurred_at")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        m.id
+    };
+    let s2 = PgStore::connect(&dsn, 2, Bm25Backend::Tantivy)
+        .await
+        .expect("v29 残态库重连应走探针自愈而非报错");
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('memories') AND attname = 'occurred_at')",
+    )
+    .fetch_one(&s2.pool)
+    .await
+    .unwrap();
+    assert!(has, "自愈补回 memories.occurred_at 列");
+    let occ = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        "SELECT occurred_at FROM memories WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&s2.pool)
+    .await
+    .unwrap();
+    assert!(occ.is_none(), "补列恒 NULL：旧行不被回填");
+    let ver_row = sqlx::query("SELECT COALESCE(MAX(version), 0), count(*) FROM schema_migrations")
+        .fetch_one(&s2.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ver_row.try_get::<i64, _>(0).unwrap(),
+        PG_SCHEMA_VERSION,
+        "自愈不动版本账（max）"
+    );
+    assert_eq!(ver_row.try_get::<i64, _>(1).unwrap(), 1, "自愈不重复记账");
+    drop(s2);
+}
+
 /// gen_cache 自愈——`schema_migrations` 已记
 /// v7 但表被 DROP → 重连补建**空表**（缓存行不恢复——下一请求指纹
 /// 未命中即重算补齐）；DAO 随即可用；版本账不动。

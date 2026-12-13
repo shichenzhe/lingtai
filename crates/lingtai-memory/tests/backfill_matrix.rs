@@ -76,6 +76,7 @@ async fn backfill_and_reembed_matrix_across_backends() {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         for i in 0..3 {
             lt.add(mem(i)).await.unwrap();

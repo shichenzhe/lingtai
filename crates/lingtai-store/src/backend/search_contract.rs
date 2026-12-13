@@ -63,8 +63,8 @@ pub struct HitExplain {
 /// `scope` 可携带尾星前缀语法（`team:eng*`）——BM25 路
 /// 经 [`ScopeSel`] 归一为前缀匹配（RegexQuery），与列表 SQL/knn 同语义；
 /// 纯星（空前缀）→ [`Indexer::search`] 返回 `CoreError::Invalid`（→400）。
-/// `time` 为 created_at 闭区间（[`TimeRange`] 归一
-/// 形态）——tantivy schema 无 created_at 字段，**本索引不消费**（消费在
+/// `time` 为记忆发生时间闭区间（[`TimeRange`] 归一
+/// 形态）——tantivy schema 无时间字段，**本索引不消费**（消费在
 /// 门面 hybrid 两路融合前的候选过滤与 knn 下推，[`crate::Lingtai`]）；
 /// 同步 [`crate::Lingtai::search`] 同样不消费（时间过滤只在
 /// hybrid 面，REST-only 参数语义）。None = 无时间谓词。
@@ -99,7 +99,7 @@ pub struct MemFilter {
     /// 口径——过滤项占召回槽位不补拉，3× over-fetch + CAP 钳制扩窗）。
     /// REST-only 入参，MCP wire 不加。
     pub tags: Option<Vec<String>>,
-    /// created_at 闭区间：Some 自带至少一界（空区间由
+    /// 发生时间闭区间（缺值回落 created_at）：Some 自带至少一界（空区间由
     /// [`TimeRange::parse_opt`] 折叠为 None）。
     pub time: Option<crate::backend::TimeRange>,
     /// 过期行可见开关（记忆级 TTL）——缺省 false =

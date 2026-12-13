@@ -112,6 +112,9 @@ pub struct Memory {
     /// 去重键：fire 落账后不再进扫描面；ack 双置 NULL 归零（行普通
     /// 记忆化，保留可检索）。
     pub fired_at: Option<String>,
+    /// 业务发生时间（RFC3339 UTC Z 定宽串）：这条记忆所述的事发生
+    /// （或被得知）的时刻。库里缺值的行读出面回落 `created_at`。
+    pub occurred_at: String,
 }
 
 /// 待写入的记忆（id 与时间戳由存储层补充）。
@@ -136,6 +139,9 @@ pub struct NewMemory {
     /// 触发记账（一次性去重键）。写入面恒 None（wire 不暴露——fire 由
     /// 存储层扫描循环独占落账）；读面/导出面携带。
     pub fired_at: Option<String>,
+    /// 业务发生时间（RFC3339 串，写入前归一）。`Some` = 设值；`None` =
+    /// 缺省——插入取创建时刻、更新保留旧值。
+    pub occurred_at: Option<String>,
 }
 
 impl Default for NewMemory {
@@ -152,6 +158,7 @@ impl Default for NewMemory {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         }
     }
 }
@@ -676,6 +683,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_))));
     }
@@ -694,6 +702,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(matches!(m.validate(), Err(CoreError::Invalid(_)))); // scope 必须是 personal:<u> / team:<t> / project:<p>，非空
     }
@@ -714,6 +723,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(base("project:lingtai").validate().is_ok());
         assert!(
@@ -741,6 +751,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         let err = m.validate().unwrap_err();
         assert!(
@@ -772,6 +783,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(
             base("team:eng,ops")
@@ -806,6 +818,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(m.validate().is_err()); // 仅接受 0.0..=1.0
     }
@@ -850,6 +863,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(m.validate().is_ok());
     }
@@ -868,6 +882,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(matches!(short.validate(), Err(CoreError::Invalid(_))));
 
@@ -883,6 +898,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         };
         assert!(ten.validate().is_ok());
     }

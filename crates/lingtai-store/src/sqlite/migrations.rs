@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS memories (
   last_accessed_at TEXT,
   expires_at TEXT,
   trigger_at TEXT,
-  fired_at TEXT
+  fired_at TEXT,
+  occurred_at TEXT
 );
 CREATE TABLE IF NOT EXISTS memory_versions (
   id INTEGER PRIMARY KEY,
@@ -654,6 +655,17 @@ fn migrate_v27(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// v28 迁移（与 PG `MIGRATE_V29` 语义等价）：memories 加 `occurred_at TEXT`
+/// ——业务发生时间（NULL = 缺值，读出面回落 created_at）。`column_exists` 守卫
+/// 幂等（v27 同款）：新库建表已含该列，空转；纯加列零回填，单语句原子。
+fn migrate_v28(conn: &Connection) -> anyhow::Result<()> {
+    if !column_exists(conn, "memories", "occurred_at")? {
+        conn.execute("ALTER TABLE memories ADD COLUMN occurred_at TEXT", [])
+            .context("add memories.occurred_at (v28)")?;
+    }
+    Ok(())
+}
+
 /// v5（迁移截断后瘦身）：建 sqlite-vec vec0 虚拟表
 /// `mem_vec`（`memory_id TEXT PRIMARY KEY, embedding float[dims]
 /// distance_metric=cosine`，dims 取 [`resolve_vec_dims`] 事实源优先级）。
@@ -796,6 +808,7 @@ impl SqliteStore {
             migrate_v25(&conn).context("migrate to v25 (memories.trigger_at/fired_at)")?;
             migrate_v26(&conn).context("migrate to v26 (idx_events_kind_at)")?;
             migrate_v27(&conn).context("migrate to v27 (scope_meta.name)")?;
+            migrate_v28(&conn).context("migrate to v28 (memories.occurred_at)")?;
         } else {
             // 现役库（version==SQLITE_SCHEMA_VERSION）结构自愈：结构探针
             // 序贯幂等修复（缺表补表/缺列补列/缺索引补索引，探针序 = 原版本
@@ -1014,6 +1027,13 @@ impl SqliteStore {
                      自愈补列,行数据不动"
                 );
                 migrate_v27(&conn).context("self-heal v27 (scope_meta.name)")?;
+            }
+            if !column_exists(&conn, "memories", "occurred_at")? {
+                tracing::info!(
+                    "memories.occurred_at 列缺失(user_version=28 已记账):\
+                     自愈补列,行数据不动"
+                );
+                migrate_v28(&conn).context("self-heal v28 (memories.occurred_at)")?;
             }
         }
         // M-6 修复波：跨重启播种单调 ULID（DB max id 抬升静态——时钟回拨

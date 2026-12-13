@@ -79,7 +79,7 @@ pub fn owner_of_scope(scope: &str) -> Option<&str> {
 
 /// RFC3339 时间键的日期面前缀：前 10 字符 = `YYYY-MM-DD`（4、7 位是
 /// `-`、其余 ASCII 数字）；过短/形状不符 → None = 不猜日期（消费点
-/// rerank 精排与 eval qa-context-date——畸形 `at` 不产伪日期）。
+/// rerank 精排与 eval qa-context-date——畸形时间串不产伪日期）。
 pub fn rfc3339_date_face(s: &str) -> Option<&str> {
     let d = s.get(..10)?;
     let shape = d.bytes().enumerate().all(|(i, b)| match i {
@@ -190,8 +190,7 @@ mod tests {
     }
 
     /// owner 反解：personal 前缀切首段；三段子 scope 取首段 owner；
-    /// team:/无前缀/空段 → None（rerank 精排日期回溯与 eval
-    /// qa-context-date 共用本原语）。
+    /// team:/无前缀/空段 → None（rerank 精排日期回溯用本原语）。
     #[test]
     fn owner_of_scope_strips_personal_prefix() {
         assert_eq!(owner_of_scope("personal:default"), Some("default"));

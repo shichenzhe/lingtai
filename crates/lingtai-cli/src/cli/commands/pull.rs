@@ -392,6 +392,7 @@ mod tests {
             tags: vec!["rust".into()],
             sources: vec![],
             modified_at: "2026-11-24T00:00:00+08:00".into(),
+            occurred_at: "2026-11-24T00:00:00+08:00".into(),
             expires_at: None,
             trigger_at: None,
             fired_at: None,
@@ -709,6 +710,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -731,6 +733,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap()

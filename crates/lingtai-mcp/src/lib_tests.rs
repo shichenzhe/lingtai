@@ -173,6 +173,7 @@ mod tests {
             tags: vec![],
             sources: srcs(&["lt:t:mac:s:0123456789abcdef"]),
             modified_at: "2026-11-22T08:00:00Z".into(),
+            occurred_at: "2026-11-22T08:00:00Z".into(),
             expires_at: None,
             trigger_at: None,
             fired_at: None,
@@ -201,6 +202,17 @@ mod tests {
         assert_eq!(v["status"], "missing");
         assert!(v.get("content").is_none());
         assert_eq!(v["truncated"], false);
+    }
+
+    /// 读键恒在：缺 `occurred_at` 的旧版 wire 可反序列化（回空串——eval 的 mock
+    /// 形态），序列化恒带该键。
+    #[test]
+    fn memory_dto_occurred_at_key_always_serialized() {
+        let raw = r#"{"id":"01","type":"semantic","scope":"personal:hjx","title":null,"body":"b","confidence":0.5,"status":"active","tags":[],"sources":[],"modified_at":"2026-11-21T00:00:00Z"}"#;
+        let dto: MemoryDto = serde_json::from_str(raw).unwrap();
+        assert_eq!(dto.occurred_at, "", "旧版 wire（无该键）回空串");
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["occurred_at"], "", "序列化恒带键");
     }
 }
 
@@ -447,6 +459,7 @@ mod m76_direct_clamp_tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap()
@@ -463,6 +476,7 @@ mod m76_direct_clamp_tests {
             confidence: None,
             expires_at: None,
             trigger_at: None,
+            occurred_at: None,
         })
     }
 
@@ -575,7 +589,7 @@ mod m76_direct_clamp_tests {
     }
 
     /// M99（R4-B1）：memory_search additive 时间键——since/until 作用
-    /// created_at 闭区间（与 REST `/api/search` 同名参数同语义）；
+    /// 发生时间闭区间（缺值回落 created_at；与 REST `/api/search` 同名参数同语义）；
     /// 非法值 → invalid_params（err_data 对 CoreError::Invalid 的
     /// 映射）；不传零漂移（既有行为不回归）。
     #[tokio::test]
@@ -1044,6 +1058,7 @@ mod m78_operator_gate_tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap()
@@ -1322,6 +1337,7 @@ mod m92_skill_clamp_tests {
             expires_at: expires_at.map(String::from),
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap()
@@ -1460,6 +1476,7 @@ mod m92_skill_clamp_tests {
             confidence: Some(0.9),
             expires_at: None,
             trigger_at: None,
+            occurred_at: None,
         };
         let m = backend.add(req).await.unwrap();
         assert_eq!(m.status, "active", "注入策略后过阈值自动批");
@@ -1484,6 +1501,7 @@ mod m92_skill_clamp_tests {
             confidence: Some(0.99),
             expires_at: None,
             trigger_at: None,
+            occurred_at: None,
         };
         let m2 = backend2.add(req2).await.unwrap();
         assert_eq!(m2.status, "pending", "无策略零漂移");
@@ -1514,6 +1532,7 @@ mod m92_skill_catalog_tests {
             tags: vec![],
             sources: vec![],
             modified_at: "2026-11-29T00:00:00Z".into(),
+            occurred_at: "2026-11-29T00:00:00Z".into(),
             expires_at: None,
             trigger_at: None,
             fired_at: None,
@@ -1566,6 +1585,7 @@ mod m96_due_catalog_tests {
             tags: vec![],
             sources: vec![],
             modified_at: "2026-12-01T00:00:00Z".into(),
+            occurred_at: "2026-12-01T00:00:00Z".into(),
             expires_at: None,
             proposal_kind: None,
             proposal_target: None,
@@ -1662,6 +1682,7 @@ mod m96_reminder_ack_tests {
                 expires_at: None,
                 trigger_at: Some("2020-01-01T00:00:00Z".into()),
                 fired_at: None,
+                occurred_at: None,
             })
             .await
             .unwrap();

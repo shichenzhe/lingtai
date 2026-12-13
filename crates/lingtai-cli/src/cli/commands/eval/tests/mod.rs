@@ -95,8 +95,9 @@ fn body_of(req: &MockRequest) -> String {
         .unwrap_or_default()
 }
 
-/// MemoryDto 全字段 mock 形状（RestBackend::add/get/search 反序列化所需；
-/// scope 取 team 槽——scope-prefix 探针不误报 FAIL）。
+/// MemoryDto 的旧版 wire mock 形状（缺 `occurred_at` 键——`#[serde(default)]`
+/// 回空串，等价旧版本 serve；日期臂用例显式置键）。scope 取 team 槽——
+/// scope-prefix 探针不误报 FAIL。
 fn dto_json(id: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id,
@@ -110,32 +111,6 @@ fn dto_json(id: &str) -> serde_json::Value {
         "sources": [],
         "modified_at": "2026-11-21T00:00:00Z"
     })
-}
-
-/// M35 --qa-context-date 的回溯通道 mock：GET /api/transcripts/{指针}
-/// 回 exact + 给定 `at`（路径按 RestBackend 的段编码形态挂——`:` 等
-/// 非保留字符必须百分号编码，编码即请求形状锁）。
-async fn mount_transcript_at_for(server: &MockServer, pointer: &str, at: &str) {
-    let mut enc = String::with_capacity(pointer.len());
-    for b in pointer.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') {
-            enc.push(b as char);
-        } else {
-            enc.push_str(&format!("%{b:02X}"));
-        }
-    }
-    Mock::given(method("GET"))
-        .and(path(format!("/api/transcripts/{enc}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status": "exact",
-            "id": "01JDR",
-            "owner": "default",
-            "at": at,
-            "content": "会话原文",
-            "truncated": false
-        })))
-        .mount(server)
-        .await;
 }
 
 /// 生成调用的 user prompt（chat_calls 的第偶数项——串行链每查询

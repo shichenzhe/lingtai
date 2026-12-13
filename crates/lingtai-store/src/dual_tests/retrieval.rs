@@ -768,6 +768,7 @@ fn matrix_mem(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }
 }
 
@@ -849,7 +850,7 @@ fn bm25_backend_parse_and_extversion_matrix() {
 
 /// 过滤下推矩阵（trait 面直调 `bm25_search`）：status 归一（默认
 /// active|pending / 显式单态 / conflict 空集 0 命中）、scope 精确与
-/// 尾星前缀（substr 等值，非 LIKE）、type 等值、created_at 闭区间
+/// 尾星前缀（substr 等值，非 LIKE）、type 等值、发生时间闭区间（缺值回落 created_at）
 /// 两端恰好命中、纯星 Invalid。
 #[tokio::test]
 async fn pgsearch_bm25_filter_pushdown_matrix() {
@@ -990,7 +991,7 @@ async fn pgsearch_bm25_filter_pushdown_matrix() {
         ..MemFilter::default()
     };
     assert_eq!(ids_of(pgs, &tokens, &f).await, expect(&[&s3]), "type 等值");
-    // created_at 闭区间：两端恰好命中。默认面（active 集）：since=s2 →
+    // 发生时间闭区间：两端恰好命中。默认面（active 集）：since=s2 →
     // {s3}、until=s2 → {s1}；s2（pending）的闭边界证据经显式 status 通道
     let r = crate::backend::TimeRange::parse_opt(Some(s2.created_at.as_str()), None)
         .unwrap()
@@ -1045,6 +1046,79 @@ async fn pgsearch_bm25_filter_pushdown_matrix() {
     assert!(
         err.downcast_ref::<CoreError>().is_some(),
         "纯星应 CoreError：{err:#}"
+    );
+}
+
+/// pg_search 下推的时间谓词换轴：since / until 作用在发生时间上
+/// （`COALESCE(occurred_at, created_at)`）——创建在今日、发生在 2024-03 的行
+/// 被 2024-03 窗命中、被今日窗剔除；缺省行（发生 = 创建 = 今日）反之。
+#[tokio::test]
+async fn pgsearch_time_filter_uses_occurred_at() {
+    let Some(case) = pgsearch_only().await else {
+        eprintln!("skip-warn: LINGTAI_TEST_PGSEARCH_DSN 未设置，时间换轴用例跳过");
+        return;
+    };
+    let pgs = &case.store;
+
+    async fn ids_between(
+        pgs: &PgStore,
+        tokens: &[String],
+        since: &str,
+        until: &str,
+    ) -> Vec<String> {
+        let r = crate::backend::TimeRange::parse_opt(Some(since), Some(until))
+            .unwrap()
+            .unwrap();
+        let f = MemFilter {
+            time: Some(r),
+            ..MemFilter::default()
+        };
+        let mut ids: Vec<String> = pgs
+            .bm25_search(tokens, &f, 20)
+            .await
+            .unwrap()
+            .expect("pg_search Some")
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    let mut early = matrix_mem(
+        "时间换轴正文连接耗尽甲",
+        MemoryType::Semantic,
+        MemoryStatus::Active,
+        "team:eng",
+        None,
+    );
+    early.occurred_at = Some("2024-03-01T00:00:00.000000000Z".into());
+    let early = pgs.add_memory(&early).await.unwrap();
+    let fresh = pgs
+        .add_memory(&matrix_mem(
+            "时间换轴正文连接耗尽乙",
+            MemoryType::Semantic,
+            MemoryStatus::Active,
+            "team:eng",
+            None,
+        ))
+        .await
+        .unwrap();
+    let tokens = vec!["连接".to_string(), "耗尽".to_string()];
+    let now = chrono::Utc::now();
+    let (today_since, today_until) = (
+        (now - chrono::TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        (now + chrono::TimeDelta::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+    );
+    assert_eq!(
+        ids_between(pgs, &tokens, "2024-03-01T00:00:00Z", "2024-03-01T23:59:59Z").await,
+        vec![early.id.clone()],
+        "发生时间窗命中创建在今日的行"
+    );
+    assert_eq!(
+        ids_between(pgs, &tokens, &today_since, &today_until).await,
+        vec![fresh.id.clone()],
+        "今日窗剔除发生在 2024-03 的行"
     );
 }
 

@@ -73,6 +73,7 @@ async fn add_mem(lt: &Lingtai, scope: &str, title: &str, status: MemoryStatus) -
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .await
     .unwrap()

@@ -622,6 +622,7 @@ fn memory_jsonl(m: &Memory) -> serde_json::Value {
         "trigger_at": m.trigger_at,
         "fired_at": m.fired_at,
         "created_at": m.created_at,
+        "occurred_at": m.occurred_at,
         "modified_at": m.modified_at,
         "last_accessed_at": m.last_accessed_at,
     })

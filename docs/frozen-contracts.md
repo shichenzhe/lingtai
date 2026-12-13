@@ -30,6 +30,8 @@ English | [简体中文](frozen-contracts.zh-CN.md)
    real CLI command `lingtai generate --target skill-md`, replacing the retired
    `lingtai gen` wording that exemption EX-4 had kept (architecture.md §10).
 
+5. **Announced additive keys and one semantic change** (2026-12-13, the `occurred_at` batch): additive keys — `MemoryDto.occurred_at` (always present), `occurred_at` on `memory_add` / REST save / PATCH / upsert-by-source, the 13th version-snapshot key, `occurred_at:` in the mirror export. Semantic change with an unchanged shape — `since` / `until` filter on the business event time (`occurred_at`; rows without one fall back to `created_at`) instead of `created_at`; the `memory_search` / `memory_add` descriptions changed accordingly (text only).
+
 ## Design rulings that survive on merit (do not undo casually)
 
 1. **No third retrieval road** (real-corpus A/B, frozen v4 devlog library:
@@ -74,5 +76,5 @@ deviations from it — the only ones sanctioned:
   hits-entry shape are untouched; legacy index-style consumers adapt via
   `.hits`.
 - **`memory_search` parameters `since` / `until`** (optional, added with M99;
-  RFC3339 with timezone, closed interval on `created_at`, same semantics as
+  RFC3339 with timezone, closed interval on the business event time `occurred_at` — rows without one fall back to `created_at`; until 2026-12-13 it was `created_at` — same semantics as
   REST `/api/search`).

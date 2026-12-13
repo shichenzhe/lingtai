@@ -179,7 +179,8 @@ impl DirectBackend {
     /// 每条 sources 追加同批锚 `extract-on-add:<8hex>`（同次反查键）；
     /// type 缺省回原 req.type_、tags 原值∪fact.tags 去重保序、
     /// confidence 逐条判定（判定器缺席取缺省 0.5；客户端自报值不采信）；trigger_at/expires_at 不继承
-    /// （显式时间键绑定原文整体——逐条共享会误触发，裁决 R-M102-3）。
+    /// （显式时间键绑定原文整体——逐条共享会误触发，裁决 R-M102-3）；
+    /// occurred_at 继承请求值（讲的是同一件事的同一个时刻）。
     /// 返回首条 DTO + extracted_ids = 全部行 id。
     async fn add_extracted(
         &self,
@@ -223,6 +224,8 @@ impl DirectBackend {
                 trigger_at: None,
                 expires_at: None,
                 fired_at: None,
+                // 拆分出的每条继承请求值（讲的是同一件事的同一个时刻）
+                occurred_at: req.occurred_at.clone(),
             };
             let m = self
                 .lt
@@ -298,6 +301,7 @@ fn to_dto(m: &Memory) -> MemoryDto {
         tags: m.tags.clone(),
         sources: m.sources.clone(),
         modified_at: m.modified_at.clone(),
+        occurred_at: m.occurred_at.clone(),
         expires_at: m.expires_at.clone(),
         // prospective 两读键投影（skip None——
         // 普通记忆 wire 形状零漂移；挂账行「何时到期」读回呈现）
@@ -651,6 +655,7 @@ impl MemoryBackend for DirectBackend {
             expires_at: req.expires_at,
             // 写入面恒 None（wire 不暴露——fire 由存储层扫描循环独占落账）
             fired_at: None,
+            occurred_at: req.occurred_at,
         };
         // 用户写入面自动审（governance auto_approve）：policy 注入时走
         // add_reviewed 单点（过阈值自动批+approved 审计；否则留 pending

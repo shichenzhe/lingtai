@@ -413,6 +413,7 @@ async fn profile_owner(
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     };
     new.validate()
         .context("LLM profile proposal failed validation")?;

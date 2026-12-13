@@ -9,8 +9,9 @@ impl PgStore {
         let now = Utc::now();
         let row = sqlx::query(&format!(
             "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-             sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14)
+             sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \
+             fired_at, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14, $15)
              RETURNING {MEMORY_COLS}"
         ))
         .bind(new_ulid())
@@ -47,6 +48,7 @@ impl PgStore {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
         )
+        .bind(occurred_dt(m, now))
         .fetch_one(&self.pool)
         .await
         .context("insert memory")?;
@@ -157,7 +159,8 @@ impl PgStore {
         let row = sqlx::query(&format!(
             "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
              confidence = $5, status = $6, tags = $7, sources = $8, modified_at = $9, \
-             expires_at = $10, trigger_at = $11, fired_at = $12 \
+             expires_at = $10, trigger_at = $11, fired_at = $12, \
+             occurred_at = COALESCE($14::timestamptz, occurred_at) \
              WHERE id = $13 AND NOT (status = 'archived' AND $6::text != 'archived') \
              RETURNING {MEMORY_COLS}"
         ))
@@ -193,6 +196,13 @@ impl PgStore {
                 .map(|dt| dt.with_timezone(&Utc)),
         )
         .bind(id)
+        // occurred_at：None（NULL）= 保留现值，Some = 设值（编辑面已归一）
+        .bind(
+            m.occurred_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
         .fetch_optional(&mut *tx)
         .await
         .context("guarded update memory")?;
@@ -281,7 +291,7 @@ impl PgStore {
         .await
     }
 
-    /// 时间区间列表（trait 面）：既有过滤栈与 created_at 闭区间的
+    /// 时间区间列表（trait 面）：既有过滤栈与发生时间闭区间的
     /// AND 组合下推进 WHERE（TIMESTAMPTZ 绑 `DateTime<Utc>` 原生时刻
     /// 比较——+08:00 与 Z 同一时刻同谓词，归一见 [`TimeRange`]）。
     /// not_type/not_scope NOT 排除同栈下推。
@@ -422,7 +432,8 @@ impl PgStore {
     }
 
     /// 回滚到指定版本：先读目标快照（缺失 → NotFound），再快照当前行，
-    /// 最后用快照整体覆盖（含 status 与 created_at，时间戳解析回写）。
+    /// 最后用快照整体覆盖（含 status、created_at 与 occurred_at（快照缺键
+    /// 则保留现值），时间戳解析回写）。
     pub(crate) async fn rollback_memory(
         &self,
         id: &str,
@@ -460,7 +471,8 @@ impl PgStore {
         let row = sqlx::query(&format!(
             "UPDATE memories SET type = $1, scope = $2, title = $3, body = $4, \
              confidence = $5, status = $6, tags = $7, sources = $8, created_at = $9, \
-             modified_at = $10 WHERE id = $11 RETURNING {MEMORY_COLS}"
+             modified_at = $10, occurred_at = COALESCE($12::timestamptz, occurred_at) \
+             WHERE id = $11 RETURNING {MEMORY_COLS}"
         ))
         .bind(MemoryType::from_str(&s.r#type)?.as_str())
         .bind(&s.scope)
@@ -473,6 +485,12 @@ impl PgStore {
         .bind(created_at)
         .bind(now)
         .bind(id)
+        .bind(
+            s.occurred_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+        )
         .fetch_one(&mut *tx)
         .await
         .context("rollback overwrite memory")?;
@@ -547,6 +565,8 @@ impl PgStore {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            // 发生时间继承目标（提案讲的是同一件事——R-J-13）
+            occurred_at: Some(target.occurred_at.clone()),
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -615,6 +635,8 @@ impl PgStore {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            // 发生时间继承目标（提案讲的是同一件事——R-J-13）
+            occurred_at: Some(target.occurred_at.clone()),
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -977,11 +999,11 @@ impl PgStore {
 }
 
 /// memories 表查询列（与 [`row_to_memory`] 的列名对应；v25 起
-/// `trigger_at`/`fired_at` 列尾——所有 memories SELECT 统一经
-/// [`MEMORY_COLS`] 单点附带）。
+/// `trigger_at`/`fired_at`、v29 起 `occurred_at` 列尾——所有 memories
+/// SELECT 统一经 [`MEMORY_COLS`] 单点附带）。
 pub(super) const MEMORY_COLS: &str = "id, type, scope, title, body, confidence, status, tags, sources, \
                            created_at, modified_at, last_accessed_at, expires_at, \
-                           trigger_at, fired_at";
+                           trigger_at, fired_at, occurred_at";
 
 /// 事务内按 id 读取记忆行；不存在返回 None（提案族复用）。
 pub(super) async fn fetch_memory_tx(
@@ -1020,18 +1042,20 @@ async fn fetch_memory_tx_for_update(
 /// 事务内 INSERT 一行记忆并返回带 id/时间戳的 Memory（自 add_memory
 /// 抽出供提案行复用；id 经 new_ulid 生成，时间戳经 RETURNING 以库内归一
 /// 值返回——列与绑定同 add_memory 既有形态）。
-/// 列清单含 trigger_at/fired_at——与
+/// 列清单含 trigger_at/fired_at/occurred_at——与
 /// `add_memory` / sqlite `insert_memory_row` 对齐（expires_at 一直在列，
-/// 独缺两新列是不对称面）。当前提案调用方恒传 None（行为零漂移），
+/// 独缺新列是不对称面）。当前提案调用方恒传 None（行为零漂移），
 /// 补列消除未来调用方静默丢弃陷阱。
 async fn insert_memory_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     m: &NewMemory,
 ) -> anyhow::Result<Memory> {
+    let now = Utc::now();
     let row = sqlx::query(&format!(
         "INSERT INTO memories (id, type, scope, title, body, confidence, status, tags, \
-         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, fired_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14)
+         sources, created_at, modified_at, last_accessed_at, expires_at, trigger_at, \
+         fired_at, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, $14, $15)
          RETURNING {MEMORY_COLS}"
     ))
     .bind(new_ulid())
@@ -1043,8 +1067,8 @@ async fn insert_memory_tx(
     .bind(m.status.as_str())
     .bind(Json(m.tags.clone()))
     .bind(Json(m.sources.clone()))
-    .bind(Utc::now())
-    .bind(Utc::now())
+    .bind(now)
+    .bind(now)
     // 入参经 Lingtai::add 单点归一（自产物解析必成）
     // ——防御性 ok() 仅在绕过门面的残态下落 NULL（永续），与 sqlite
     // 落库串同形（双后端铁则）。
@@ -1068,6 +1092,7 @@ async fn insert_memory_tx(
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc)),
     )
+    .bind(occurred_dt(m, now))
     .fetch_one(&mut **tx)
     .await
     .context("insert memory in tx")?;
@@ -1180,6 +1205,17 @@ pub(super) fn pg_bind_args<'q>(
     q
 }
 
+/// `NewMemory.occurred_at` → TIMESTAMPTZ 绑定值（INSERT 两口共用）：`Some`
+/// 取解析时刻（入参经 `Lingtai::add` 归一；解析失败按缺省，防御性口径同
+/// expires_at）；`None` = 创建时刻（与 created_at 同值）。
+fn occurred_dt(m: &NewMemory, now: DateTime<Utc>) -> DateTime<Utc> {
+    m.occurred_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or(now)
+}
+
 /// 行 → Memory（tags/sources 为 JSONB；type/status 坏值 → CoreError::Invalid，
 /// 时间列 timestamptz → RFC3339 9 位定长字符串）。
 pub(super) fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory> {
@@ -1193,6 +1229,10 @@ pub(super) fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory>
         .try_get::<Json<Vec<String>>, _>("sources")
         .map_err(|e| CoreError::Invalid(format!("bad sources json: {e}")))?
         .0;
+    let created_at = ts_str(
+        &r.try_get::<DateTime<Utc>, _>("created_at")
+            .context("decode memories.created_at")?,
+    );
     Ok(Memory {
         id: r.try_get("id").context("decode memories.id")?,
         type_: MemoryType::from_str(&type_s)?,
@@ -1207,10 +1247,7 @@ pub(super) fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory>
         status: MemoryStatus::from_str(&status_s)?,
         tags,
         sources,
-        created_at: ts_str(
-            &r.try_get::<DateTime<Utc>, _>("created_at")
-                .context("decode memories.created_at")?,
-        ),
+        created_at: created_at.clone(),
         modified_at: ts_str(
             &r.try_get::<DateTime<Utc>, _>("modified_at")
                 .context("decode memories.modified_at")?,
@@ -1231,5 +1268,10 @@ pub(super) fn row_to_memory(r: &sqlx::postgres::PgRow) -> anyhow::Result<Memory>
             .try_get::<Option<DateTime<Utc>>, _>("fired_at")
             .context("decode memories.fired_at")?
             .map(|dt| ts_str(&dt)),
+        occurred_at: r
+            .try_get::<Option<DateTime<Utc>>, _>("occurred_at")
+            .context("decode memories.occurred_at")?
+            .map(|dt| ts_str(&dt))
+            .unwrap_or(created_at),
     })
 }

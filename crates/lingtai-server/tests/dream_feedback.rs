@@ -31,6 +31,7 @@ async fn active_mem(lt: &Lingtai, body: &str, status: MemoryStatus) -> String {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();

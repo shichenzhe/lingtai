@@ -847,6 +847,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         }
     }
 
@@ -870,6 +871,86 @@ mod tests {
         // limit=0 在入口被钳为 1：断言不 panic（命中 0 或 1 均可）
         let clamped = lt.search("pnpm", &MemFilter::default(), 0).unwrap();
         assert!(clamped.len() <= 1);
+    }
+
+    /// 写入门面的 occurred_at 归一单点：带偏移入参落库为 UTC Z 纳秒定长
+    /// 串；缺省取创建时刻；非法形态 Invalid 上抛（不静默落缺省）。
+    #[tokio::test]
+    async fn add_normalizes_occurred_at_and_defaults_to_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let dated = lt
+            .add(NewMemory {
+                occurred_at: Some("2024-03-12T09:00:00+08:00".into()),
+                ..nm("去年三月上线了网关限流")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            dated.occurred_at, "2024-03-12T01:00:00.000000000Z",
+            "归一落库"
+        );
+        let plain = lt.add(nm("不带发生时间的普通记忆正文")).await.unwrap();
+        assert_eq!(plain.occurred_at, plain.created_at, "缺省 = 创建时刻");
+        let err = lt
+            .add(NewMemory {
+                occurred_at: Some("not-a-date".into()),
+                ..nm("发生时间格式错误的记忆正文")
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<lingtai_types::model::CoreError>(),
+                Some(lingtai_types::model::CoreError::Invalid(_))
+            ),
+            "非法形态应 Invalid：{err:#}"
+        );
+        let rows = lt
+            .store
+            .list_memories(None, None, None, None, None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "非法写入不留行");
+    }
+
+    /// 更新路径不经门面归一（编辑面 handler 归一的既有口径）：`None` =
+    /// 保留旧值，`Some` = 按给定串**原样**设值（入参是已归一的定宽串）。
+    #[tokio::test]
+    async fn update_keeps_occurred_at_unless_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let lt = Lingtai::open(dir.path()).unwrap();
+        let m = lt
+            .add(NewMemory {
+                occurred_at: Some("2024-03-12T01:00:00Z".into()),
+                ..nm("带发生时间的原始正文内容")
+            })
+            .await
+            .unwrap();
+        let kept = lt
+            .update(&m.id, &nm("只改正文的更新内容足够长"), "human:hjx", "edit")
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.occurred_at, "2024-03-12T01:00:00.000000000Z",
+            "None 保留"
+        );
+        let set = lt
+            .update(
+                &m.id,
+                &NewMemory {
+                    occurred_at: Some("2025-01-02T03:04:05.000000000Z".into()),
+                    ..nm("同时改发生时间的更新正文")
+                },
+                "human:hjx",
+                "edit",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            set.occurred_at, "2025-01-02T03:04:05.000000000Z",
+            "Some 设值"
+        );
     }
 
     /// bm25_search（dream merge/upgrade 的相似检索口）
@@ -1522,6 +1603,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -1561,6 +1643,7 @@ mod tests {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .await
         .unwrap();

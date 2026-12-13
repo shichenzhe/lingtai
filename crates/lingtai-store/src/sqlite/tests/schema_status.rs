@@ -106,6 +106,7 @@ fn open_v25_stamped_empty_db_heals_to_working_shape() {
             "SELECT display_name, email FROM users LIMIT 0",
             "SELECT trigger_at, fired_at FROM memories LIMIT 0",
             "SELECT name FROM scope_meta LIMIT 0",
+            "SELECT occurred_at FROM memories LIMIT 0",
         ] {
             conn.execute_batch(probe)
                 .expect("自愈后列应齐（探针序未破坏序贯收敛）");
@@ -454,11 +455,11 @@ fn get_memory_as_of_intervals_and_boundaries() {
     assert_eq!(got.status, MemoryStatus::Pending, "回滚还原 v1 状态");
 }
 
-/// `parse_snapshot_full`：`memory_snapshot_json` 产出的 12 键
+/// `parse_snapshot_full`：`memory_snapshot_json` 产出的 13 键
 /// JSON → [`Memory`] 全字段往返（type/status 串 → enum；tags/sources
 /// Vec；可空键 null 容忍）；必填键缺失 / 坏枚举串 → Invalid。
 #[test]
-fn parse_snapshot_full_roundtrips_twelve_keys() {
+fn parse_snapshot_full_roundtrips_thirteen_keys() {
     let m = Memory {
         id: "01jtest00000000000000000000".into(),
         type_: MemoryType::Semantic,
@@ -475,9 +476,10 @@ fn parse_snapshot_full_roundtrips_twelve_keys() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: "2024-03-12T01:00:00.000000000Z".into(),
     };
     let got = parse_snapshot_full(&memory_snapshot_json(&m).unwrap()).unwrap();
-    assert_eq!(got, m, "12 键全行往返");
+    assert_eq!(got, m, "13 键全行往返");
 
     // 可空键 null 容忍（title / last_accessed_at → None）
     let mut bare = m.clone();
@@ -489,6 +491,17 @@ fn parse_snapshot_full_roundtrips_twelve_keys() {
     // 必填键缺失 → Invalid（防脏数据静默成空行）
     let raw = memory_snapshot_json(&m).unwrap();
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    // 旧 12 键快照（列落地前的版本链行）：缺键回落快照 created_at；
+    // rollback 解析形状对缺键给 None（= 保留库内现值）
+    let mut legacy = v.as_object().unwrap().clone();
+    legacy.remove("occurred_at");
+    let legacy_raw = serde_json::to_string(&legacy).unwrap();
+    let got = parse_snapshot_full(&legacy_raw).unwrap();
+    assert_eq!(got.occurred_at, m.created_at, "缺键回落快照 created_at");
+    let row: SnapshotRow = serde_json::from_str(&legacy_raw).unwrap();
+    assert!(row.occurred_at.is_none(), "缺键 → None");
+
     let mut missing = v.as_object().unwrap().clone();
     missing.remove("body");
     let err = parse_snapshot_full(&serde_json::to_string(&missing).unwrap()).unwrap_err();
@@ -528,6 +541,7 @@ fn list_memories_filters_and_limits() {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     })
     .unwrap();
     s.add_memory(&nm("episodic one")).unwrap();

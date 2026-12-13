@@ -12,6 +12,7 @@ mod harness;
 mod memories;
 mod memories_query;
 mod migrations;
+mod occurred_at;
 mod pg_connect;
 mod retrieval;
 mod stats_cache;

@@ -152,7 +152,7 @@ impl SqliteStore {
         self.knn_ranged(query_vec, k, filter, None)
     }
 
-    /// 带时间区间的 KNN：`created_at` 闭区间并入
+    /// 带时间区间的 KNN：发生时间闭区间（缺值回落 `created_at`）并入
     /// 逐候选行判定（与 type/scope/status 同一 `stmt_check`，AND 语义）——
     /// 界外近邻不占 top-k 槽位，扩窗形状（k→3k→9k）同
     /// 教义。range = None 时与 [`SqliteStore::knn`] 逐字节同语义（零漂移）。
@@ -264,10 +264,18 @@ impl SqliteStore {
             None => (None, None),
         };
         if since_v.is_some() {
-            parts.push(format!("created_at >= {}", ph!()));
+            parts.push(format!(
+                "{} >= {}",
+                crate::query_ir::OCCURRED_TIME_EXPR,
+                ph!()
+            ));
         }
         if until_v.is_some() {
-            parts.push(format!("created_at <= {}", ph!()));
+            parts.push(format!(
+                "{} <= {}",
+                crate::query_ir::OCCURRED_TIME_EXPR,
+                ph!()
+            ));
         }
         let check_sql = format!("SELECT 1 FROM memories WHERE {}", parts.join(" AND "));
         let mut stmt_check = conn

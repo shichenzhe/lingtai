@@ -245,7 +245,7 @@ impl PgStore {
             }
             None => {}
         }
-        // created_at 闭区间下推（timestamptz 原生时刻
+        // 发生时间闭区间（缺值回落 `created_at`）下推（timestamptz 原生时刻
         // 比较；双界在场收成单句 BETWEEN——闭区间语义 = >= 下界 AND <= 上界，
         // 迭代扫描补给语义不变：被时间谓词滤掉的行不占 k 槽位）
         let (since_v, until_v) = match range {
@@ -255,18 +255,25 @@ impl PgStore {
         match (&since_v, &until_v) {
             (Some(_), Some(_)) => {
                 sql.push_str(&format!(
-                    " AND m.created_at BETWEEN ${} AND ${}",
+                    " AND {} BETWEEN ${} AND ${}",
+                    crate::query_ir::OCCURRED_TIME_EXPR_M,
                     idx,
                     idx + 1
                 ));
                 idx += 2;
             }
             (Some(_), None) => {
-                sql.push_str(&format!(" AND m.created_at >= ${idx}"));
+                sql.push_str(&format!(
+                    " AND {} >= ${idx}",
+                    crate::query_ir::OCCURRED_TIME_EXPR_M
+                ));
                 idx += 1;
             }
             (None, Some(_)) => {
-                sql.push_str(&format!(" AND m.created_at <= ${idx}"));
+                sql.push_str(&format!(
+                    " AND {} <= ${idx}",
+                    crate::query_ir::OCCURRED_TIME_EXPR_M
+                ));
                 idx += 1;
             }
             (None, None) => {}
@@ -620,7 +627,7 @@ impl PgStore {
     /// MemFilter 谓词与既有列表/knn 下推同款：status `= ANY`（复用
     /// [`MemFilter::knn_filter`] 可见状态集归一——conflict/archived 空
     /// 集 → 0 命中）、scope 精确等值 / 尾星前缀 `substr(scope,1,n)=p`
-    /// （不用 LIKE）、type 等值、created_at 闭区间
+    /// （不用 LIKE）、type 等值、发生时间闭区间（缺值回落 `created_at`）
     /// （timestamptz 原生时刻比较，since_dt 的 µs ceil 口径照旧）。
     /// 行级 ACL 与 knn 路径同款拼法——**不下推进本 SQL**（knn 亦无）：
     /// 融合后由门面内存可见谓词收口。tantivy 逃生舱返回
@@ -714,7 +721,7 @@ impl PgStore {
             }
             None => {}
         }
-        // created_at 闭区间（TimeRange 归一形态 → timestamptz 原生时刻
+        // 发生时间闭区间（缺值回落 `created_at`；TimeRange 归一形态 → timestamptz 原生时刻
         // 比较；双界在场收成单句 BETWEEN——语义 = >= 下界 AND <= 上界）
         let (since_v, until_v) = match filter.time.as_ref().filter(|t| !t.is_empty()) {
             Some(r) => (r.since_dt(), r.until_dt()),
@@ -723,18 +730,25 @@ impl PgStore {
         match (&since_v, &until_v) {
             (Some(_), Some(_)) => {
                 sql.push_str(&format!(
-                    " AND created_at BETWEEN ${} AND ${}",
+                    " AND {} BETWEEN ${} AND ${}",
+                    crate::query_ir::OCCURRED_TIME_EXPR,
                     idx,
                     idx + 1
                 ));
                 idx += 2;
             }
             (Some(_), None) => {
-                sql.push_str(&format!(" AND created_at >= ${idx}"));
+                sql.push_str(&format!(
+                    " AND {} >= ${idx}",
+                    crate::query_ir::OCCURRED_TIME_EXPR
+                ));
                 idx += 1;
             }
             (None, Some(_)) => {
-                sql.push_str(&format!(" AND created_at <= ${idx}"));
+                sql.push_str(&format!(
+                    " AND {} <= ${idx}",
+                    crate::query_ir::OCCURRED_TIME_EXPR
+                ));
                 idx += 1;
             }
             (None, None) => {}

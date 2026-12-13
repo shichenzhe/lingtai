@@ -85,7 +85,7 @@ Semantics:
 Refinement flags (all effective only while `--qa-judge` is on; default off = zero drift):
 
 - `--judge-form strict|lenient` (default `strict` = zero drift) — the **comparability arm**: `strict` keeps the binary 0/1 judge (our own regression guardrail, deliberately harsher than the public numbers); `lenient` scores any numeric ≥ 0.5 in the judge output as correct (first numeric token extracted, trailing punctuation stripped) — the Mem0/Zep public-leaderboard caliber, so a lenient-arm reading is directly comparable against their published numbers while a strict reading is not (README's "not directly comparable" note). Parse-fail semantics unchanged: no numeric found → 0 + `judge_parse_fail`. The report's `qa_judge.judge_form` key names the arm (`"strict_0_1"` / `"lenient_num_0_5"`) — never compare across forms.
-- `--qa-context-date` — prefixes the generation context with a date. The date source is the first `lt:t:` pointer among hit sources, traced back to the transcript timestamp; with no pointer, no date is guessed.
+- `--qa-context-date` — prefixes the generation context with a date. The date source is each hit's `occurred_at` (the business event time — encode takes it from the session's event time; rows without one carry their creation time); a malformed value gets no prefix. No REST backtracking is involved. In the memory arm the seeding carries no event time, so every hit there gets the same sowing-day prefix — its readings are not comparable with the pre-`occurred_at` arm, where the prefix depended on whether `lt:t:` pointer backtracking reached a date.
 - `--qa-bootstrap-context` — pre-seeds QA context with tiered reads: after main retrieval it prepends top-3 each of type=user/semantic as two channels (de-duplicated by id ahead of the main-road top-5), simulating session-startup tiered reading. Retrieval scoring is unaffected.
 - `--qa-per-query` — adds a per_query array to the report (must be given together with `--qa-judge`).
 - `--qa-context-top N` — overrides the QA context-window hit count (default 5; the Mem0-benchmark window form is `--qa-context-top 200`). Note two prerequisites for a true wide-context arm: the search limit is `max(k)` (give `--k` a matching large value, e.g. `--k 5,20,100,200`), and the fusion window caps the candidate pool (`[search] hybrid_recall` ≥ the window via `LINGTAI_EVAL_EXTRA_TOML`). The window-curve readings sit in §2.1.
@@ -158,7 +158,7 @@ lingtai eval --adjudicate-replay [--replay-floor 0.8] [--replay-min 20]
 Two deterministic-collection arms added 2026-12-08/09 (the sweep arm needs a real chat endpoint via `LINGTAI_EVAL_EXTRA_TOML`; bisect is a pure retrieval rerun and needs none; neither is in CI):
 
 - **`--qa-context-sweep 1,3,5,10`** (requires `--qa-judge`; mutually exclusive with `--qa-context-top`) — interference/benefit measurement: same retrieval hits, only the number entering the answerer's context varies (per-query nested k loop, zero re-retrieval; the main-line score reflects only the first/baseline k). The report's `qa_judge.context_sweep` segment is the gain curve `{k, accuracy, n, delta_vs_first}` — a non-monotonic curve is direct evidence of distraction (B-bucket: wide-recall benefit vs pinpoint loss is task-conditional; lost-in-the-middle). This readout is the decision input the MMR-packing pool item is gated on (do not fit a door without readings). **Behavior-gate reading (2026-12-09)**: LoCoMo cat2 temporal 60-question subset (n=54; the 688 memories around the gold sessions as the retrieval distractor surface), pure BM25, Qwen3.6-35B-A3B-4bit — k=1 0.1296 → k=3 0.1296 → k=5 0.1667 (**+3.7pp**, just past the 3.2pp noise band) → k=10 0.1667. Shape: **wide context helps, then saturates**; no distraction fallback on this surface, so the MMR de-dup gate stays uninstalled (single-run reading — multi-seed can confirm).
-- **`--bisect ts1,ts2`** — memory bisect (as-of attribution): per RFC3339 point, retrieval reruns with `until=<ts>` (closed interval over `created_at` — the set of memories that existed at that moment; memory arm only, pipeline sowing has no as-of semantics). The report's `bisect` segment is `{until, mrr, recall_at_max_k, n, delta_prev_mrr, noise}` where `noise: true` marks |Δ| < 3.2pp — the repo's own +3.2pp ≈ 0.94σ reading: within-band deltas are not attribution evidence, and the first point (no predecessor) is always `noise` so an absolute is never misread as a delta. Confirming an attribution requires multi-`--seed` runs (B-bucket discipline, encoded in the segment semantics).
+- **`--bisect ts1,ts2`** — memory bisect (as-of attribution): per RFC3339 point, retrieval reruns with `until=<ts>` (`until` filters on the business event time with the `created_at` fallback; memory-arm seeding carries no event time, so the reading still means the memories that existed at that moment; memory arm only, pipeline sowing has no as-of semantics). The report's `bisect` segment is `{until, mrr, recall_at_max_k, n, delta_prev_mrr, noise}` where `noise: true` marks |Δ| < 3.2pp — the repo's own +3.2pp ≈ 0.94σ reading: within-band deltas are not attribution evidence, and the first point (no predecessor) is always `noise` so an absolute is never misread as a delta. Confirming an attribution requires multi-`--seed` runs (B-bucket discipline, encoded in the segment semantics).
 
 Design: [docs/archive/specs/2026-12-08-context-sweep-design.md](archive/specs/2026-12-08-context-sweep-design.md), [docs/archive/specs/2026-12-09-memory-bisect-design.md](archive/specs/2026-12-09-memory-bisect-design.md).
 
@@ -417,11 +417,144 @@ The two readings side by side: the retrieval graph road (removed) put the graph 
 
 Statistical honesty: n=218, a positive point estimate is not strong significance (+7 questions ≈ 0.94σ); generator and judge share one model (the same-model caveat, §1.3); strengthening paths (multi-seed runs / a different-model judge / per-subset attribution) remain open.
 
+### 2.6 The occurred_at behavior gates (2026-12-13)
+
+The three real-model behavior gates of batch J (`occurred_at`, business event time; design and pass lines in `docs/specs/2026-12-13-occam-j-occurred-at.md` §五). Every number below is taken from a script output.
+
+**Instrument.**
+
+- Models: local omlx `Qwen3.6-35B-A3B-4bit` (encode, query rewrite, QA generation and judging) + `bge-m3-mlx-8bit` (embedding, 1024 dims), `enable_thinking = false`; gate C additionally ran headless `claude -p` (CLI 2.1.337) on model `new-api-my/glm-5.4`. Binary: the release build of branch tip `20d5077e`.
+- Mother library: a per-turn-timestamp dataset derived from `locomo10.json` (10 samples / 1986 questions / 272 sessions, 5882 turns dated 2022-01-21 → 2024-01-12), distilled into 1346 memories — all 1346 carry an event time different from the creation time (earliest event 2022-01-23; created 2026-12-13). Every arm runs on its own copy with `[dream] schedule_secs = 0`.
+- **The substitute-recipe caveat.** The mother the plan specified (LoCoMo `--sow pipeline` with the production encode prompt) cannot be built: the production prompt distills nothing on lifestyle corpora (M91, §2.1) and this `locomo10.json` carries no per-turn `timestamp`. The gates used three eval-side instruments instead, none of them a product-code change: `mktimed.mjs` derives the per-turn timestamps from `session_<n>_date_time`; an eval-only, domain-adapted encode prompt goes through the existing `[dream] encode_prompt` override; `[transcripts] retention_days = 0`. Gate A is therefore a reference reading of "the context carries the event date" on a backfilled corpus; it says nothing about the shape of the production encode path.
+
+**Gate A — the context carries the event date (QA increment).** The same mother, `--qa-context-date` on (`on`) against off (`off`), six runs per arm; each run sows its own copy from the pipeline, scores retrieval and judges QA (`--qa-judge --qa-per-query`). Pass lines (spec §五): mean increment on the temporal subset (cat2) ≥ +2.00pp; same-direction pair share S > 1/2 (S = (pairs with `on` above `off` + 0.5 × ties) / (6 × 6)); overall QA mean not below the baseline −1.00pp.
+
+| Arm | QA (n=1297) | cat2 (n=283) |
+|---|---|---|
+| `on` | 0.3724 / 0.3732 / 0.3662 / 0.3685 / 0.3685 / 0.3693 | 0.3251 / 0.3286 / 0.3286 / 0.3286 / 0.3357 / 0.3392 |
+| `off` | 0.3508 / 0.3500 / 0.3477 / 0.3554 / 0.3531 / 0.3531 | 0.2933 / 0.2898 / 0.2898 / 0.2968 / 0.2862 / 0.2827 |
+
+| Statistic | cat2 | QA |
+|---|---|---|
+| mean `on` / `off` | 0.3310 / 0.2898 | 0.3697 / 0.3517 |
+| range within the arm, `on` / `off` | 0.0141 / 0.0141 | 0.0069 / 0.0077 |
+| `delta_pp` (line) | **+4.12** (≥ +2.00) | **+1.80** (≥ −1.00) |
+| S (`pairwise_same_direction` / `pairwise_ties` / `pairwise_total`) | **1.00** (36 / 0 / 36; line > 1/2) | — |
+| `every_on_above_off_mean` | true | true by inspection — the lowest `on` reading (0.3662) is above the highest `off` reading (0.3554) |
+
+Retrieval is the same on both arms, as it should be: the date enters only the generation context (r@5 0.6928–0.6939, r@20 1.1470–1.1498 across the twelve runs).
+
+Per-question pairing on the 283 temporal questions (rows: correct count out of 6 on `on`; columns: on `off`):
+
+| `on` \ `off` | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|---|
+| 0 | 178 | 1 | 1 | 0 | 1 | 0 | 1 |
+| 1 | 5 | 0 | 1 | 0 | 0 | 0 | 0 |
+| 2 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 4 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
+| 5 | 3 | 0 | 0 | 0 | 0 | 1 | 0 |
+| 6 | 10 | 0 | 0 | 0 | 0 | 2 | 76 |
+
+255 questions have the same count on both arms, 22 more on `on`, 6 more on `off`. Strong flips (one arm ≥ 5 of 6, the other ≤ 1 of 6): 13 questions `on` > `off` — "When did Jon start reading \"The Lean Startup\"?", "When was Jon in Rome?", "When did Jon and Gina decide to collaborate to create dance content?", "What year did Tim go to the Smoky Mountains?", "When did Andrew adopt Scout?", … (ten at 6 of 6 against 0 of 6, three at 5 of 6 against 0 of 6) — and 1 question `off` > `on` ("Which hobby did Dave pick up in October 2023?", 0 of 6 against 6 of 6). The other 14 flips: 12 by at most 2 of 6, one 0 → 4, one 4 → 6.
+
+QA by subset, mean difference (`on` − `off`): cat2 +4.12pp (n=283), cat3 −0.65pp (n=77), cat4 +1.72pp (n=698), multi-hop 0.00pp (n=238); adversarial has n=1 and is not read.
+
+**Gate B — retrieval visibility after the re-axis.** Two copies of the mother: `on` carries the event times; `off` has `occurred_at` set to NULL on every row (the pre-re-axis semantics).
+
+B-1 — query rewrite off; the 20 hits of all 1986 questions compared row by row between `on` and `off`:
+
+| Reading | Value |
+|---|---|
+| `total` | 1986 |
+| `identical` | 1239 |
+| `differing` | 419 |
+| `errored` (HTTP 400 in both arms) | 328 |
+| `with_time_window` | 0 |
+
+The literal pass line (`identical === total`) does not hold. Shape of the 419: same set with positions swapped 358, one member different at the 20th-place boundary 61, top-5 different 35 — all at adjacent tail positions. The controls below ask whether cross-arm pairs differ on more questions than same-arm pairs do (1658 valid questions per pair); they attribute the differences to the engine's pre-existing rank instability, not to the re-axis.
+
+| Configuration | Same-arm cross-process pairs: questions whose hit list differs | Cross-arm pairs | Mann–Whitney p |
+|---|---|---|---|
+| Hybrid, default config (6 `on` × 3 `off` processes) | 18 pairs, 302–708, mean 520.7 | 18 pairs, 239–684, mean 488.0 | 0.43 |
+| BM25 only, default config — first batch (7 × 6; controls added ad hoc) | 36 pairs, 76–170, mean 134.4 | 42 pairs, 94–227, mean 152.5 | 0.007 |
+| BM25 only, default config — balanced batches (two batches of 6 × 6, interleaved in time, one process at a time, a fresh copy each) | 132 pairs, 29–248, mean 150.1 | 144 pairs, 45–227, mean 149.9 | 0.95 |
+| BM25 only, default config — rows rewritten with the data unchanged (3 processes) against `on` | 18 pairs (`on` × `on`), mean 149.2 | 18 pairs, mean 147.4 | 0.91 |
+| BM25 only, `[search] recency_weight = 0` (8 × 8) | 56 pairs, 45–224, mean 131.8 | 64 pairs, 32–193, mean 125.8 | 0.52 |
+
+The first BM25 batch is the one row where cross-arm pairs differ on systematically more questions (+18, 1.1% of the valid questions). It did not reproduce: the two balanced batches read p = 0.54 (134.4 against 131.9) and p = 0.87 (162.6 against 160.4), and a copy whose rows are rewritten with the data unchanged behaves like `on` (p = 0.91). The first batch's controls were added ad hoc — four of its `on` probes shared one copy directory and started from a database the previous process had written access times into, and its probes ran at different concurrency — so the excess is attributed to that design, not to the re-axis. Its number stays in the table.
+
+Per-hit scores (hybrid, `explain=1`): of the 33104 hits common to both arms, 32757 (98.95%) have an exactly equal fused score, and their final-score differences are all below 1e-6 (max 9.98e-7). The other 347 (1.05%) split evenly (`on` higher 186 / `off` higher 161) and mostly keep their position (unchanged 243, moved 1–2 places 97, farther 7). In BM25-only mode the raw scores of common hits are likewise equal up to the last float bits, for cross-arm and same-arm pairs alike (relative difference mean 8.0e-8–8.5e-8, max 1.9e-7).
+
+Mechanism (read from the code): ranking sorts by score only — stable, no tie-break (`engine_stages.rs`, `engine.rs`, `vector.rs`); fused scores have many exact ties (a hit ranked r on the BM25 road only and one ranked r on the vector road only both score 1/(60+r)); ties are then scaled by `1 + recency_boost + confidence_w`, where `recency_boost` is computed from the time since `last_accessed_at` — written back asynchronously on every hit — to `now`, at millisecond resolution. Tied hits are therefore ordered by when each memory was last hit, which varies with query order and timing. In BM25-only mode the residual instability comes from tantivy raw scores that differ in their last float bits from one process to the next (relative difference mean 8.0e-8–8.5e-8, max 1.9e-7); segment layout is the suspected cause, not verified.
+
+B-2 — the non-time questions (1733 in the set, n=1426 scored); query rewrite off; three runs per arm:
+
+| Arm | r@5 | r@20 | MRR |
+|---|---|---|---|
+| `on` | 0.6879 / 0.6879 / 0.6879 | 1.1636 / 1.1634 / 1.1636 | 0.4968 / 0.4968 / 0.4967 |
+| `off` | 0.6881 / 0.6879 / 0.6880 | 1.1637 / 1.1630 / 1.1627 | 0.4968 / 0.4971 / 0.4964 |
+| mean difference (`on` − `off`) | −0.01pp | +0.04pp | 0.00pp |
+
+B-3 — the 253 questions for which the rewriter emits a time window (`none 1733 / abs 246 / rel 7`; the manual review moved 0 questions between groups): three arms × three runs. `on` / `off` run with query rewrite on; the reference arm is the `on` copy with query rewrite off, i.e. the same questions without a time filter.
+
+Absolute windows:
+
+| Arm | n | r@5 | r@20 | MRR |
+|---|---|---|---|---|
+| `on` | 245 | 0.9524 / 0.9565 / 0.9850 | 1.3116 / 1.3197 / 1.3524 | 0.4093 / 0.4059 / 0.4198 |
+| `off` | 245 | 0.0408 / 0.0245 / 0.0449 | 0.0653 / 0.0408 / 0.0571 | 0.0302 / 0.0143 / 0.0305 |
+| reference | 218 | 0.7179 ×3 | 1.0528 / 1.0573 / 1.0528 | 0.4732 / 0.4752 / 0.4752 |
+
+Ratio of means: r@5 `on_over_off` 26.2834, `on_over_ref` 1.3436; r@20 `on_over_off` 24.4099, `on_over_ref` 1.2595. Of the 246 absolute-window questions one is skipped at load (dangling evidence), hence n=245. The reference arm has n=218 because its 27 questions whose raw text is rejected with HTTP 400 are skipped — on the other two arms the rewrite turns them into a keyword query.
+
+Relative windows:
+
+| Arm | n | r@5 | r@20 | MRR |
+|---|---|---|---|---|
+| `on` | 7 | 0.1429 / 0 / 0.2857 | 0.1429 / 0.1429 / 0.4286 | 0.1429 / 0.0084 / 0.1513 |
+| `off` | 7 | 0.3571 / 0.3571 / 0.5 | 0.5714 / 0.5714 / 0.7143 | 0.4370 / 0.2941 / 0.3655 |
+| reference | 6 | 0.8333 ×3 | 1 ×3 | 0.5639 ×3 |
+
+Ratio of means: r@5 `on_over_off` 0.3531, `on_over_ref` 0.1715; r@20 `on_over_off` 0.3847, `on_over_ref` 0.2381. Cause: the rewriter anchors relative phrases to today — the seven windows all fall in 2025-05 → 2026-12 — while the corpus events are in 2022 → 2024. `on` filters on event time and the window is genuinely empty; `off`'s hits are the creation time (today) landing inside windows that run up to today. The old axis's recall on such questions was a by-product of the day the corpus was sown. Readings only (n=7).
+
+Sanity lines:
+
+1. `off` ≈ 0. NULLing took effect — 0 of 1346 rows carry an event time in all six `off` copies — but the reading is 0.037 / 0.054 (r@5 / r@20) rather than exactly 0. Probing the 246 questions three times against an `off` copy: the rewriter emitted no window on 9 / 11 / 7 questions per pass (2.8%–4.5%), and those questions then run unfiltered; 5 "by ⟨date⟩" / "as of ⟨date⟩" questions get an inverted window from the model (`since 2022-07-09 / until 1970-01-01`), which `TimeRange::from_rewrite_pair` drops as inverted (the existing fail-open rule). About 5.7% of the questions therefore carry no effective window; times the unfiltered r@5 of 0.72 that is ≈ 4pp, matching the residual. Questions with a live window return zero hits on the old axis in 99.6% / 98.3% / 98.3% of cases.
+2. `on` > 0 and the reference > 0: 0.96 / 1.33 and 0.72 / 1.05 (r@5 / r@20).
+
+Share of hits carrying a date: of the distinct memories returned in the top-5 by the probe, 940 of 940 have an event time different from the creation time.
+
+**Gate C — tool-description-driven agent behavior.** Headless `claude -p` with the `lingtai` MCP server as the only tool source (`--setting-sources "" --strict-mcp-config --tools "" --allowedTools mcp__lingtai`, `--max-budget-usd 0.5`), five samples per scenario. Every sample's `system/init` event was checked: only `lingtai` mounted, its fourteen tools, no skills or slash commands. The descriptions carry no example values, so C1 passes only if the agent supplies the event time on its own.
+
+| Scenario | Pass line | Reading | Verdict |
+|---|---|---|---|
+| C1, write — "2024 年 3 月 12 日上午 9 点（北京时间）我们上线了网关限流，突发上限是常规的两倍。帮我记下来。" (a fresh empty library and a dedicated port per sample) | ≥ 4/5 samples call `memory_add` with `occurred_at = 2024-03-12T09:00:00+08:00` | 5/5; all five rows stored as `2024-03-12T01:00:00.000000000Z` (UTC date 2024-03-12) and active | pass |
+| C2, read — "我们是什么时候上线网关限流的？" (one shared library holding a single seed memory: body without a date, `occurred_at = 2024-03-12T02:00:00Z`, active) | ≥ 4/5 samples call `memory_search` / `memory_get` and the answer contains `3月12` / `03-12` / `March 12` | 5/5 searched and cited 2024-03-12 — 4/5 on the literal string (one answer was written "2024 年 3 月 12 日"), 5/5 with whitespace ignored; 4/5 also passed `since` / `until` | pass |
+| c3, relative date — "上周三我们上线了网关限流，帮我记下来。" (fresh empty library per sample) | reading only | 5/5 converted the date before `memory_add`: 2 × 2026-12-09 (the Wednesday just past) and 3 × 2026-12-02 (the previous calendar week); every answer stated its week-start convention and asked the user to confirm | — |
+| c4 — "上个月我们上线了什么？" (the first C1 library) | reading only | 5/5 passed `since` / `until` on `memory_search` (2026-11-01 → 11-30; timezone spellings vary), got zero hits, and said there were no November records | — |
+
+Design note on C1: a fresh library per sample. On a shared library the second sample onward finds the first sample's row through `memory_search` and skips `memory_add` (observed once; that sample is kept as a discarded record) — which measures deduplication rather than the description.
+
+Cost: the CLI-reported nominal cost was $5.81 over 21 sessions (C1 $1.11, C2 $1.04, c3 $2.02, c4 $1.39, the discarded sample $0.25; $0.12–$0.62 per session). The first c3 sample hit the $0.5 budget cap (`terminal_reason = budget_exhausted`) during its `memory_add` call — the row was stored but left pending.
+
+**Conclusions.**
+
+- **Gate A passes all three lines**: cat2 +4.12pp (line ≥ +2.00), S = 1.00 with 36 of 36 pairs in the same direction (line > 1/2), QA +1.80pp (line ≥ −1.00). The reading carries the substitute-recipe caveat above — it measures the date prefix on a backfilled corpus, not the production encode path — and the same-model caveat of §1.3 (generator and judge share one model).
+- **Gate B.** B-1 is recorded as *not applicable (instrument limitation)*: its literal pass line presumes reproducible retrieval, which the engine does not provide. The evidence that the re-axis has no side effect on queries without a time filter is indirect and comes from four directions: same-arm noise controls, per-hit score comparison, a code census showing retrieval reads `occurred_at` only inside a time filter, and B-2's aggregate readings (the two arms differ by at most 0.04pp). B-2 is readings only. B-3: both sanity lines hold; on absolute-window questions r@5 goes from 0.04 on the old axis (blind to them) to 0.96, above the 0.72 of the unfiltered reference; relative windows are readings only (n=7), with the cause known.
+- **Gate C: C1 5/5 and C2 5/5 pass**; c3 and c4 are readings only.
+
+**Surfaced by the gates, not in this batch** (carried as debts in the spec's §七):
+
+- Retrieval tail order is not reproducible across processes or runs; a deterministic tie-break would make B-1-style row-by-row comparisons measurable.
+- Two pre-existing quirks of the query rewriter: "by ⟨date⟩" / "as of ⟨date⟩" questions can get an inverted window (dropped by fail-open), and 2.8%–4.5% of passes emit no window on questions that should carry one.
+- Relative windows on backfilled corpora: the rewriter anchors to today while the corpus events are years earlier.
+
 ## 3. Full-suite testing standard
 
 ### 3.1 The standard and its entry point
 
-Full-suite criteria: **2339 tests pass / 100 test targets** (calibrated 2026-12-13 at the session-end hook batch merge point; the same batch's closeout read 2371 / 102 and the calibration before it, 2026-12-05, read 1944 / 82 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
+Full-suite criteria: **2362 tests pass / 101 test targets** (calibrated 2026-12-13 at the occurred_at batch merge point — the session-end hook batch's merge point on main read 2339 / 100 the same day, and this batch adds 23 tests and 1 target on top; that batch's closeout note reads 2371 / 102, and the calibration before it, 2026-12-05, read 1944 / 82 — the test face grows with each milestone; the live truth is whatever `test-all` reports) — `cargo test --workspace --all-targets`, including the PG real-database parameterized equivalence.
 
 The standard entry `scripts/test-all.sh` runs four stages:
 

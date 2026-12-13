@@ -219,7 +219,7 @@ Mechanics and ablation verdicts: [architecture.md](architecture.md) §6.6.
 
 | Format | Source shape | Parsing |
 |---|---|---|
-| `mirror` | lingtai's own `memory_md`/OKF entry | frontmatter `type` / `scope` / `tags` (JSON array) / `sources` (JSON) mapped losslessly onto the entry + body; `title` = frontmatter key or the first `# ` heading; optional `expires` / `trigger_at` / `fired_at` (the house export's TTL / due-trigger / fired-bookkeeping keys — read back by this format only) |
+| `mirror` | lingtai's own `memory_md`/OKF entry | frontmatter `type` / `scope` / `tags` (JSON array) / `sources` (JSON) mapped losslessly onto the entry + body; `title` = frontmatter key or the first `# ` heading; optional `expires` / `trigger_at` / `fired_at` / `occurred_at` (the house export's TTL / due-trigger / fired-bookkeeping / business event-time keys — `occurred_at` is exported only when the event time differs from the creation time — read back by this format only) |
 | `cursor-rules` | `.cursor/rules/*.mdc` | frontmatter `description` (title fallback: the first `# ` heading wins, else the description capped at 300 chars) / `globs` (→ tags; array and comma/space-separated string both accepted); body = content |
 | `windsurf` | `.windsurf/rules/*.md` | frontmatter `trigger` / `description` → tags; body = content |
 | `clinerules` | `.clinerules` and free markdown (`CLAUDE.md` style) | one entry per `## ` second-level heading (title = the heading text); `### ` third-level subsections merge into the parent entry (not split separately); a file without any `## ` = one whole-file entry (title = the file-name stem) |
@@ -249,7 +249,7 @@ Every entry lands through `POST /api/memories/upsert-by-source` **directly activ
 - (c) `extra_sources` (a mirror entry's original `sources`, an agents-md entry's source ULIDs) are **not** sent — the frozen channel takes a single source; provenance stays resident in the source file, so round-trip traceability is preserved on the file side.
 - (d) title/body/tags pass the ten-rule credential Redactor on import (third-party files may carry secrets).
 - (e) Changing the `--path` root changes `rel` and therefore mints new keys/new entries — idempotence is premised on re-running from the same root.
-- (f) The mirror format's optional time keys travel as `expires_at` / `trigger_at` / `fired_at`: present → set (normalized server-side); absent → the existing values are kept on update. Like (b), they only ride on a request whose body changed — editing just these keys on an already-imported entry takes the retire-and-reimport route too.
+- (f) The mirror format's optional time keys travel as `expires_at` / `trigger_at` / `fired_at` / `occurred_at`: present → set (normalized server-side); absent → the existing values are kept on update. One asymmetry inside the group: an empty `trigger_at` / `fired_at` counts as absent, while an empty or malformed `occurred_at` is a 400 (a value the caller did state is never silently dropped). Like (b), they only ride on a request whose body changed — editing just these keys on an already-imported entry takes the retire-and-reimport route too.
 - **Safety net**: version-chain rollback + source-prefix bulk deprecation; governance `require_approval` still gates the write where configured.
 
 ## 8. The bidirectional loop

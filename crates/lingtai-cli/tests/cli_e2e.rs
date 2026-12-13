@@ -71,6 +71,7 @@ async fn save_then_search_hits_via_real_serve() {
         expires_at: None,
         trigger_at: None,
         confidence: None,
+        occurred_at: None,
     };
     let req_v = serde_json::to_value(&request).unwrap();
     assert_eq!(req_v["type"], "episodic");
