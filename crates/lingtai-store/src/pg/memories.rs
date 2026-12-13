@@ -565,7 +565,8 @@ impl PgStore {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
-            occurred_at: None,
+            // 发生时间继承目标（提案讲的是同一件事——R-J-13）
+            occurred_at: Some(target.occurred_at.clone()),
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;
@@ -634,7 +635,8 @@ impl PgStore {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
-            occurred_at: None,
+            // 发生时间继承目标（提案讲的是同一件事——R-J-13）
+            occurred_at: Some(target.occurred_at.clone()),
         };
         proposal.validate_on_update(Some(target.scope.as_str()))?;
         let row = insert_memory_tx(&mut tx, &proposal).await?;

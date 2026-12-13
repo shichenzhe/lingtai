@@ -191,6 +191,10 @@ pub(super) struct PatchMemoryRequest {
     /// 的正门）。
     #[serde(default)]
     trigger_at: Option<String>,
+    /// 业务发生时间——传合法 RFC3339 = 归一设值；不传 = 保留库内现值
+    /// （显式清空不做双态，同 expires_at）。非法形态 400。
+    #[serde(default)]
+    occurred_at: Option<String>,
 }
 
 pub(super) async fn patch_memory(
@@ -241,6 +245,12 @@ pub(super) async fn patch_memory(
             ),
             None => (old.trigger_at.clone(), old.fired_at.clone()),
         };
+        // occurred_at 传入即归一（fail-fast 400）；不传传 None——store 层
+        // COALESCE 保留库内现值（缺值行保持 NULL，不钉回落值）
+        let occurred_at = match &req.occurred_at {
+            Some(raw) => Some(lingtai_store::backend::normalize_occurred_at(raw)?),
+            None => None,
+        };
         let merged = NewMemory {
             type_: type_.unwrap_or_else(|| old.type_.clone()),
             scope: old.scope.clone(),
@@ -253,7 +263,7 @@ pub(super) async fn patch_memory(
             expires_at,
             trigger_at,
             fired_at,
-            occurred_at: None,
+            occurred_at,
         };
         // 嵌入文本 = title+\n\n+body：两者任一变化都需要重嵌（覆盖向量行）
         let reembed = merged.body != old.body || merged.title != old.title;
@@ -1015,6 +1025,10 @@ pub(super) struct UpsertBySourceRequest {
     /// 暴露）。空串视同缺席（防裸 "" 落库后字典序恒 due 的伪触发）。
     #[serde(default)]
     fired_at: Option<String>,
+    /// 业务发生时间（可选）——import（本家 mirror 格式）读回透传，语义同
+    /// PATCH：传入即归一设值、不传保旧。
+    #[serde(default)]
+    occurred_at: Option<String>,
 }
 
 /// upsert 的分支结果（created/skipped 两个响应字段 + 是否需要重嵌的单点真源）。
@@ -1149,7 +1163,12 @@ pub(super) async fn upsert_by_source(
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| old.fired_at.clone()),
-                    occurred_at: None,
+                    // 发生时间：传入即归一设值；不传传 None——store 层
+                    // COALESCE 保旧（PATCH 同款，缺值行保持 NULL）
+                    occurred_at: match &req.occurred_at {
+                        Some(raw) => Some(lingtai_store::backend::normalize_occurred_at(raw)?),
+                        None => None,
+                    },
                 };
                 let updated = lt
                     .update(
@@ -1192,7 +1211,7 @@ pub(super) async fn upsert_by_source(
                         // 分支归本 handler，create 分支归门面，两口同形）
                         trigger_at: req.trigger_at.clone().filter(|s| !s.trim().is_empty()),
                         fired_at: req.fired_at.clone().filter(|s| !s.trim().is_empty()),
-                        occurred_at: None,
+                        occurred_at: req.occurred_at.clone(),
                     })
                     .await?;
                 Ok(UpsertAction::Created(m))

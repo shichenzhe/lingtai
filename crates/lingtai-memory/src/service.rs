@@ -62,8 +62,8 @@ impl<'a> MemoryService<'a> {
     }
 
     /// 新增记忆：先落底账（事实源）再进索引，索引失败仅 warn 不阻断
-    /// （bm25_native 形态跳过 tantivy 写入）。expires_at/trigger_at 归一
-    /// 单点在此：非法值 Invalid fail-fast，不静默落永续/普通记忆。
+    /// （bm25_native 形态跳过 tantivy 写入）。expires_at/trigger_at/occurred_at
+    /// 归一单点在此：非法值 Invalid fail-fast，不静默落永续/普通记忆。
     pub async fn add(&self, m: NewMemory) -> Result<Memory> {
         let m = match m.expires_at {
             None => m,
@@ -81,6 +81,16 @@ impl<'a> MemoryService<'a> {
                 let normalized = lingtai_store::backend::normalize_trigger_at(&raw)?;
                 NewMemory {
                     trigger_at: Some(normalized),
+                    ..m
+                }
+            }
+        };
+        let m = match m.occurred_at {
+            None => m,
+            Some(raw) => {
+                let normalized = lingtai_store::backend::normalize_occurred_at(&raw)?;
+                NewMemory {
+                    occurred_at: Some(normalized),
                     ..m
                 }
             }

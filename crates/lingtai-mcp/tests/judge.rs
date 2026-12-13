@@ -69,6 +69,7 @@ fn add_req(confidence: Option<f64>) -> MemoryAddRequest {
         confidence,
         expires_at: None,
         trigger_at: None,
+        occurred_at: None,
     }
 }
 

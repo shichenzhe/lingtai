@@ -27,6 +27,7 @@ async fn direct_backend_crud() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -102,6 +103,7 @@ fn dto_serde_roundtrip() {
         tags: vec!["fe".into()],
         sources: vec!["chat:42".into()],
         modified_at: "2026-11-15T08:00:00Z".into(),
+        occurred_at: "2026-11-15T08:00:00Z".into(),
         expires_at: None,
         trigger_at: None,
         fired_at: None,
@@ -197,6 +199,7 @@ async fn direct_add_embeds_after_add() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -472,6 +475,7 @@ async fn memory_with_sources(b: &DirectBackend, scope: &str, sources: Vec<String
         expires_at: None,
         trigger_at: None,
         confidence: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -805,6 +809,7 @@ async fn upgraded_semantic(b: &DirectBackend, sources: Vec<String>) -> MemoryDto
         expires_at: None,
         trigger_at: None,
         confidence: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -2393,6 +2398,7 @@ async fn shared_semantic(b: &DirectBackend, scope: &str, sources: Vec<String>) -
         expires_at: None,
         trigger_at: None,
         confidence: None,
+        occurred_at: None,
     })
     .await
     .unwrap()
@@ -2642,6 +2648,7 @@ async fn direct_search_graph_hits_three_states() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -2748,6 +2755,7 @@ async fn direct_search_graph_hits_storage_error_fails_open() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -3789,6 +3797,81 @@ async fn m96_memory_add_trigger_at_wire_normalized_and_zero_drift() {
     srv.await.unwrap().unwrap();
 }
 
+/// memory_add 的 occurred_at wire：带键 → 响应与落库都是归一串；缺省 →
+/// 响应仍带 `occurred_at` 键（读出面恒有值 = 创建时刻）；非法形态 → 工具错
+/// （文案含键名与 RFC3339 指引）。
+#[tokio::test]
+async fn memory_add_occurred_at_wire_normalized_and_default() {
+    use rmcp::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
+    let b = DirectBackend::with_defaults(lt.clone());
+    let ms = MemServer::new(Arc::new(b), "personal:default");
+    let (srv_tx, cli_tx) = tokio::io::duplex(8192);
+    let srv = tokio::spawn(async move {
+        ms.serve(srv_tx).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(cli_tx).await.unwrap();
+
+    let (is_err, text) = wire_text(
+        &client,
+        "memory_add",
+        serde_json::json!({
+            "type": "episodic",
+            "body": "2024 年 3 月 12 日上午上线了网关限流",
+            "occurred_at": "2024-03-12T09:00:00+08:00",
+        }),
+    )
+    .await;
+    assert!(!is_err, "合法 occurred_at 不应报错: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v["occurred_at"], "2024-03-12T01:00:00.000000000Z",
+        "响应 wire 呈现归一串: {v}"
+    );
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        row.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "落库归一"
+    );
+
+    let (is_err, text) = wire_text(
+        &client,
+        "memory_add",
+        serde_json::json!({"type": "episodic", "body": "不带发生时间的普通记忆正文"}),
+    )
+    .await;
+    assert!(!is_err, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        v["occurred_at"],
+        row.created_at.as_str(),
+        "缺省带键 = 创建时刻: {v}"
+    );
+
+    let (is_err, text) = wire_text(
+        &client,
+        "memory_add",
+        serde_json::json!({
+            "type": "episodic",
+            "body": "发生时间格式错误的记忆正文",
+            "occurred_at": "not-a-date",
+        }),
+    )
+    .await;
+    assert!(is_err, "非法 occurred_at 须报错: {text}");
+    assert!(
+        text.contains("occurred_at") && text.contains("RFC3339"),
+        "文案含键名与格式指引: {text}"
+    );
+
+    client.cancel().await.unwrap();
+    srv.await.unwrap().unwrap();
+}
+
 /// ②④ reminder_ack 归零/幂等/未知 id 口径 + DTO 两读键呈现：挂账已 fire 行
 /// memory_get wire 呈现 trigger_at/fired_at 两键；reminder_ack → {acked:1} 双字段
 /// 归零（行保留可检索、memory_get 两键同时缺席）；重复 ack / 无 trigger 行 →
@@ -4257,6 +4340,7 @@ async fn add_extracted_splits_into_pending_rows() {
             expires_at: None,
             trigger_at: None,
             confidence: Some(0.9),
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -4339,6 +4423,7 @@ async fn add_extract_fallbacks_keep_raw_single_entry() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -4361,6 +4446,7 @@ async fn add_extract_fallbacks_keep_raw_single_entry() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -4382,6 +4468,7 @@ async fn add_extract_fallbacks_keep_raw_single_entry() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -4420,6 +4507,7 @@ async fn add_extract_gate_skips_short_body() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -4444,6 +4532,7 @@ async fn add_without_extractor_untouched() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();
@@ -4465,6 +4554,7 @@ fn dto_wire_extracted_ids_additive() {
         tags: vec![],
         sources: vec![],
         modified_at: "2026-12-06T00:00:00Z".into(),
+        occurred_at: "2026-12-06T00:00:00Z".into(),
         expires_at: None,
         trigger_at: None,
         fired_at: None,

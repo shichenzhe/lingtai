@@ -199,6 +199,16 @@ pub fn normalize_trigger_at(raw: &str) -> anyhow::Result<String> {
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
 }
 
+/// 写入面 occurred_at（业务发生时间）归一：RFC3339 解析 → UTC Z 纳秒
+/// 定长串（[`normalize_trigger_at`] 同族同形）。非法形态 `Invalid`
+/// （REST 400 / MCP 工具错）；**不校验方向**——过去时间是一级的主用例。
+pub fn normalize_occurred_at(raw: &str) -> anyhow::Result<String> {
+    let t = chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|e| CoreError::Invalid(format!("occurred_at must be RFC3339: {e}")))?;
+    Ok(t.with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
 /// due 面时刻入参解析：RFC3339 → `DateTime<Utc>`
 /// （两后端共用单点，防口径漂移——[`retention_cutoff`] /
 /// [`normalize_expires_at`] 同族）。调用方是 serve 扫描循环与 stats 面

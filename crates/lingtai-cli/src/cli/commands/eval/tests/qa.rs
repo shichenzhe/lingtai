@@ -567,6 +567,7 @@ fn qa_pure_helpers_locks() {
         tags: vec![],
         sources: vec![],
         modified_at: "2026-11-21T00:00:00Z".to_string(),
+        occurred_at: "2026-11-21T00:00:00Z".to_string(),
         expires_at: None,
         trigger_at: None,
         fired_at: None,

@@ -70,6 +70,11 @@ pub struct MemoryDto {
     pub tags: Vec<String>,
     pub sources: Vec<String>,
     pub modified_at: String,
+    /// 业务发生时间（RFC3339 UTC 归一串）——这条记忆所述的事发生或被得知的
+    /// 时刻；库里缺值的行回落创建时刻。**恒在**（不 skip）：Agent 靠它回答「这件事
+    /// 什么时候发生」；旧版 wire 缺键时反序列化回空串。
+    #[serde(default)]
+    pub occurred_at: String,
     /// 记忆级 TTL 过期时刻（RFC3339 UTC 归一串）——
     /// **仅带 TTL 的行序列化该键**（skip None：既有 wire 形状零漂移，
     /// 永续行不带 `expires_at: null`）。读面动态隐身：过期
@@ -289,6 +294,11 @@ pub struct MemoryAddRequest {
     /// 既有 wire 形态逐字节一致（rest 网关精确 mock 匹配回归锁定）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
+    /// 业务发生时间（RFC3339）——这条记忆所述的事发生或被得知的时刻。
+    /// additive 键（不传 = 缺省：取创建时刻）。落库前归一（`Lingtai::add`
+    /// 单点，非法形态 400/Invalid）。**skip None**：请求 wire 不带 null 键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
 }
 
 /// 采集事件（`session_capture` 工具与 `MemoryBackend::capture` 的入参契约）。
@@ -875,6 +885,11 @@ struct MemoryAddParams {
     /// 纯透传键（serve 端归一）。
     #[serde(default)]
     trigger_at: Option<String>,
+    /// When the remembered event happened, or when you learned it
+    /// (RFC3339 with timezone). Set it whenever the user mentions a
+    /// date or a relative time; omit for timeless facts (defaults to now).
+    #[serde(default)]
+    occurred_at: Option<String>,
 }
 
 /// memory_edit 入参：PATCH 式四字段全 Option，至少一项（工具层校验
@@ -1166,6 +1181,7 @@ impl MemServer {
             // serve 端归一，本面纯透传键）。
             trigger_at: p.trigger_at,
             expires_at: p.expires_at,
+            occurred_at: p.occurred_at,
         };
         self.backend.add(req).await.map(Json).map_err(err_data)
     }

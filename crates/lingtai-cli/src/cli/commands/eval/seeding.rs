@@ -43,6 +43,7 @@ pub(super) async fn seed_store(backend: &RestBackend, dataset: &Dataset) -> Resu
                 expires_at: None,
                 trigger_at: None,
                 confidence: None,
+                occurred_at: None,
             };
             let idx = spawned;
             set.spawn(async move {

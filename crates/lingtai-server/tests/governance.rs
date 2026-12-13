@@ -251,6 +251,7 @@ async fn rest_save_and_mcp_add_land_pending_under_gate() {
             expires_at: None,
             trigger_at: None,
             confidence: None,
+            occurred_at: None,
         })
         .await
         .unwrap();

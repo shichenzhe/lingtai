@@ -1,0 +1,274 @@
+//! REST 面业务发生时间端到端：save 可选键（归一 201 / 非法 400 / 缺省 = 创建时刻）、
+//! PATCH（设值 / 不传保留 / 非法 400）、upsert-by-source（create 设值 / update 保旧与设值
+//! / 非法 400）、`since` / `until` 按发生时间过滤（列表与检索两面）。
+
+mod common;
+
+use common::DataDir;
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use lingtai_mcp::{DirectBackend, MemServer};
+use lingtai_memory::Lingtai;
+use lingtai_server::{AppState, build_router};
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+use tower::ServiceExt;
+
+/// 无鉴权态 AppState（prospective.rs 同款）。
+fn state_with(dir: &Path) -> (Arc<Lingtai>, axum::Router) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend = Arc::new(DirectBackend::new(
+        lt.clone(),
+        "personal:hjx",
+        "default",
+        None,
+    ));
+    let st = AppState {
+        system_config: Default::default(),
+        lt: lt.clone(),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend,
+            default_scope: "personal:hjx".into(),
+            skills_supply: true,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    (lt, build_router(st))
+}
+
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<String>,
+) -> (StatusCode, serde_json::Value) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        b = b.header("content-type", "application/json");
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.unwrap_or_default())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::String(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    };
+    (status, v)
+}
+
+/// 直落一条 active 行（检索面可见——REST save 落 pending，不进缺省命中集）。
+async fn seed(lt: &Lingtai, body: &str, occurred_at: Option<&str>) -> lingtai_types::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: "personal:hjx".into(),
+        title: Some("发生时间种子行".into()),
+        body: body.into(),
+        confidence: 0.6,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: occurred_at.map(str::to_string),
+    })
+    .await
+    .unwrap()
+}
+
+/// 2100-01-01 的 epoch 秒：upsert 的 mtime 仲裁恒不触发 skipped_stale。
+const FRESH_MTIME: u64 = 4_102_444_800;
+
+/// upsert-by-source 的请求外壳（source 固定，mtime 取 FRESH_MTIME）。
+async fn post_upsert(app: &axum::Router, body: &str) -> (StatusCode, serde_json::Value) {
+    req(
+        app,
+        "POST",
+        "/api/memories/upsert-by-source",
+        Some(format!(
+            r#"{{"source":"lt:file:occurred/seed.md","mtime":{FRESH_MTIME},{body}}}"#
+        )),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rest_save_occurred_at_normalized_invalid_400_and_default() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+
+    let (s, v) = req(
+        &app,
+        "POST",
+        "/api/memories",
+        Some(
+            r#"{"type":"episodic","body":"去年三月上线了网关限流","occurred_at":"2024-03-12T09:00:00+08:00"}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(
+        v["occurred_at"], "2024-03-12T01:00:00.000000000Z",
+        "响应带归一串"
+    );
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        row.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "落库归一"
+    );
+
+    let (s, v) = req(
+        &app,
+        "POST",
+        "/api/memories",
+        Some(r#"{"type":"episodic","body":"不带发生时间的普通记忆"}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let row = lt.get(v["id"].as_str().unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        v["occurred_at"],
+        row.created_at.as_str(),
+        "缺省带键 = 创建时刻"
+    );
+
+    let (s, v) = req(
+        &app,
+        "POST",
+        "/api/memories",
+        Some(
+            r#"{"type":"episodic","body":"发生时间格式错误的记忆","occurred_at":"not-a-date"}"#
+                .into(),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let msg = v["error"].as_str().unwrap();
+    assert!(
+        msg.contains("occurred_at") && msg.contains("RFC3339"),
+        "文案含键名与格式指引：{msg}"
+    );
+}
+
+#[tokio::test]
+async fn rest_patch_occurred_at_set_keep_and_invalid() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+    let m = seed(&lt, "补丁语义种子行的正文内容", None).await;
+    let uri = format!("/api/memories/{}", m.id);
+
+    let (s, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"occurred_at":"2024-03-12T01:00:00Z"}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["occurred_at"], "2024-03-12T01:00:00.000000000Z",
+        "传 = 归一设值"
+    );
+
+    let (s, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"body":"补丁只改正文的更新内容"}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["occurred_at"], "2024-03-12T01:00:00.000000000Z",
+        "不传保留"
+    );
+
+    let (s, v) = req(
+        &app,
+        "PATCH",
+        &uri,
+        Some(r#"{"body":"不应落库的补丁正文内容","occurred_at":"2024-03-12"}"#.into()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("occurred_at"), "{v}");
+    let row = lt.get(&m.id).await.unwrap().unwrap();
+    assert_eq!(row.body, "补丁只改正文的更新内容", "非法补丁整体不落库");
+    assert_eq!(row.occurred_at, "2024-03-12T01:00:00.000000000Z");
+}
+
+#[tokio::test]
+async fn rest_upsert_occurred_at_create_update_and_invalid() {
+    let dir = DataDir::new();
+    let (lt, app) = state_with(dir.path());
+
+    // create 分支：带键 → 门面归一落库
+    let (s, v) = post_upsert(
+        &app,
+        r#""body":"upsert 首版正文","occurred_at":"2024-03-12T09:00:00+08:00""#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["created"], true, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        row.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "create 分支设值"
+    );
+
+    // update 分支：不传保旧
+    let (s, v) = post_upsert(&app, r#""body":"upsert 第二版正文不带发生时间键""#).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["created"], false, "{v}");
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(row.body, "upsert 第二版正文不带发生时间键");
+    assert_eq!(
+        row.occurred_at, "2024-03-12T01:00:00.000000000Z",
+        "update 分支不传保旧"
+    );
+
+    // update 分支：传键设值
+    let (s, v) = post_upsert(
+        &app,
+        r#""body":"upsert 第三版正文改发生时间","occurred_at":"2025-05-06T07:08:09Z""#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        row.occurred_at, "2025-05-06T07:08:09.000000000Z",
+        "update 分支设值"
+    );
+
+    // update 分支非法 → 400，行不动（归一在 handler）
+    let (s, v) = post_upsert(
+        &app,
+        r#""body":"不应落库的 upsert 正文内容","occurred_at":"bad""#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("occurred_at"), "{v}");
+    let row = lt.get(&id).await.unwrap().unwrap();
+    assert_eq!(row.body, "upsert 第三版正文改发生时间", "非法更新不落库");
+}

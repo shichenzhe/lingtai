@@ -636,3 +636,25 @@ fn time_range_since_dt_ceil_to_microsecond() {
     // 精度面；PG 侧此类行不存在〔TIMESTAMPTZ 恒 µs 对齐〕）
     assert!(r.contains_created("2026-11-18T00:00:00.000000789Z"));
 }
+
+/// occurred_at 归一：带偏移入参 → UTC Z 纳秒定长串；非法 / 缺时区形态
+/// `Invalid`（文案含键名与 RFC3339 指引——REST 400 / MCP 工具错的语义源）。
+#[test]
+fn normalize_occurred_at_normalizes_offset_and_rejects_bad() {
+    assert_eq!(
+        normalize_occurred_at("2024-03-12T09:00:00+08:00").unwrap(),
+        "2024-03-12T01:00:00.000000000Z"
+    );
+    for bad in ["not-a-date", "2024-03-12T09:00:00", "2024-03-12"] {
+        let err = normalize_occurred_at(bad).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<CoreError>(), Some(CoreError::Invalid(_))),
+            "{bad:?} 应 Invalid：{err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("occurred_at") && msg.contains("RFC3339"),
+            "文案含键名与格式指引：{msg}"
+        );
+    }
+}

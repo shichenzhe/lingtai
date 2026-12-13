@@ -28,6 +28,8 @@ pub fn execute(args: AddArgs) -> Result<()> {
         expires_at: None,
         trigger_at: None,
         confidence: None,
+        // CLI 命令面未接发生时间键（REST / MCP 面可传；此处保持零漂移）
+        occurred_at: None,
     }))?;
     // 末行只打印 ULID
     println!("{}", dto.id);

@@ -282,3 +282,33 @@ async fn occurred_at_snapshot_rollback_and_as_of() {
         );
     }
 }
+
+/// 提案行继承目标的发生时间（R-J-13）：edit 与 deprecate 两类提案讲的是
+/// 目标那件事——目标是显式设值行时，提案读回同一个值而不是提案的创建时刻。
+#[tokio::test]
+async fn proposal_rows_inherit_target_occurred_at() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        let mut target = nm("提案目标的原始正文，讲的是去年三月那件事");
+        target.status = lingtai_types::model::MemoryStatus::Active;
+        target.occurred_at = Some(EARLY.into());
+        let t = b.add_memory(&target).await.unwrap();
+        let e = b
+            .propose_memory_edit(&t.id, &patch_of("编辑提案的替换正文，至少十个字符"))
+            .await
+            .unwrap();
+        assert_eq!(e.occurred_at, EARLY, "[{name}] edit 提案继承目标");
+        assert_ne!(
+            e.occurred_at, e.created_at,
+            "[{name}] 不是提案自己的创建时刻"
+        );
+
+        // 单开提案互斥：deprecate 换一个目标
+        let t2 = b.add_memory(&target).await.unwrap();
+        let d = b
+            .propose_memory_deprecation(&t2.id, "弃用理由：这件事已经不成立了")
+            .await
+            .unwrap();
+        assert_eq!(d.occurred_at, EARLY, "[{name}] deprecate 提案继承目标");
+    }
+}
