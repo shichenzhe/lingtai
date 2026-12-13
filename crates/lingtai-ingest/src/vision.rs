@@ -254,11 +254,40 @@ pub fn store_raw_image(raw_dir: &Path, sha256_hex: &str, data_b64: &str) -> bool
     if final_p.exists() {
         return true;
     }
-    if std::fs::create_dir_all(raw_dir).is_err() {
+    if !private_dir(raw_dir) {
         return false;
     }
     let tmp_p = raw_dir.join(format!("{sha256_hex}.bin.tmp"));
-    std::fs::write(&tmp_p, &bytes).is_ok() && std::fs::rename(&tmp_p, &final_p).is_ok()
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&tmp_p)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_p);
+        return false;
+    }
+    std::fs::rename(&tmp_p, &final_p).is_ok()
+}
+
+/// 原图目录仅本人可读写（目录 0700）：会话里粘贴的截图可能是任何内容。
+fn private_dir(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// session 占位行回填主入口（serve ingest_sched 与 CLI session ingest
@@ -550,6 +579,19 @@ mod tests {
 
     /// 主臂：内存原料 → 落盘 + 描述行内追加；占位锚不变；
     /// describer 恰调一次；缓存二轮命中零调用。
+    /// 原图（会话里粘贴的截图，可能是任何内容）落盘后仅本人可读。
+    #[cfg(unix)]
+    #[test]
+    fn raw_images_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let sha = "a".repeat(64);
+        assert!(store_raw_image(&dir, &sha, "aGVsbG8="));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700, "目录");
+        assert_eq!(mode(&dir.join(format!("{sha}.bin"))), 0o600, "文件");
+    }
+
     #[tokio::test]
     async fn backfill_session_describes_and_appends() {
         let png = png_bytes(4, 4);

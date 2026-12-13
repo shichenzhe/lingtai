@@ -573,6 +573,8 @@ struct Ctx<'a> {
     http: &'a reqwest::Client,
     base: &'a reqwest::Url,
     vision: Option<&'a VisionStack>,
+    /// 图片描述这一步的总时限。
+    vision_budget: Duration,
 }
 
 /// 一条待发记录 → 段 → 上送。会话键取文件名去扩展名，与 `session ingest`
@@ -595,9 +597,20 @@ async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usiz
     // 图片描述与 session ingest 同一步（配了 [llm.vision] 才做）：三个采集面
     // 写同一批行，内容不一致会被判成改写、连带软失效派生出来的记忆
     if let Some(v) = vision {
-        let (ok, fail) = v
-            .describe_session_images(std::slice::from_mut(&mut raw))
-            .await;
+        // 投递进程攥着排他锁：图片模型卡住不能让它无限期等下去。到点就
+        // 带着还没描述的占位行照常上送（描述过的保留，缓存也留着）
+        let (ok, fail) = match tokio::time::timeout(
+            ctx.vision_budget,
+            v.describe_session_images(std::slice::from_mut(&mut raw)),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!(session = %session_key, "session flush：图片描述超过时限，没描述的图片留着占位");
+                (0, 0)
+            }
+        };
         tracing::debug!(ok, fail, "session flush：图片描述");
     }
     let (segs, st) = segments_of(&ad, vec![raw]);
@@ -857,6 +870,22 @@ pub(crate) async fn drain(
     vision: Option<&VisionStack>,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<Option<DrainReport>> {
+    drain_with(spool, base, auth, vision, VISION_BUDGET, pause).await
+}
+
+/// 投递里图片描述这一步的总时限（每张图另受 LLM 客户端 60 秒超时约束）。
+const VISION_BUDGET: Duration = Duration::from_secs(120);
+
+/// [`drain`] 的本体，`vision_budget` 是图片描述那一步的总时限（生产取
+/// [`VISION_BUDGET`]，测试取短的）。
+async fn drain_with(
+    spool: &Spool,
+    base: &reqwest::Url,
+    auth: Option<&str>,
+    vision: Option<&VisionStack>,
+    vision_budget: Duration,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<Option<DrainReport>> {
     let Some(_guard) = spool.lock()? else {
         return Ok(None);
     };
@@ -868,6 +897,7 @@ pub(crate) async fn drain(
         http: &http,
         base,
         vision,
+        vision_budget,
     };
     // 旧版待发目录先转送（同旧脚本次序：旧快照先落库）；令牌不对时待发
     // 队列也不必试

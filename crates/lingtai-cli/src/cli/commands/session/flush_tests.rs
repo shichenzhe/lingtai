@@ -1614,6 +1614,87 @@ fn restricting_permissions_is_best_effort() {
     assert!(private_dir(&tmp.path().join("spool/pending")).is_ok());
 }
 
+/// 配了 vision 时图片描述有总时限：图片模型卡住（每张都要等到请求超时）
+/// 不能让攥着排他锁的投递进程无限期等下去——到点带着还没描述的占位行
+/// 照常上送。
+#[tokio::test]
+async fn image_description_is_capped_so_a_stuck_vision_endpoint_cannot_hold_the_drain() {
+    use crate::cli::commands::session::ingest::VisionCtx;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let (vision, _) = mock().await;
+    // 比时限长、比 LLM 客户端自己的 60 秒超时短：没有总时限的话要等它回
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(4))
+                .set_body_json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "一个红色方块"}}]
+                })),
+        )
+        .mount(vision)
+        .await;
+    let (srv, base) = mock().await;
+    Mock::given(method("POST"))
+        .and(path("/api/capture"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(srv)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = tmp.path().join("img.jsonl");
+    let line = r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}]}}"#
+        .replace("{PNG_B64}", PNG_B64);
+    std::fs::write(&t, line).unwrap();
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    let cache = tmp.path().join("imgcache");
+    let raw = tmp.path().join("imgraw");
+    let vcfg = lingtai_llm::ChatCfg {
+        base_url: vision.uri(),
+        model: "test-vlm".to_string(),
+        ..Default::default()
+    };
+    let stack = VisionStack::new(&VisionCtx {
+        cfg: &vcfg,
+        cache_dir: Some(&cache),
+        raw_dir: Some(&raw),
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let rep = drain_with(
+        &spool,
+        &base,
+        None,
+        Some(&stack),
+        Duration::from_millis(300),
+        &mut |_| {},
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!((rep.delivered, rep.failed), (1, 0), "到点照常上送");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "没有等图片模型回来：{:?}",
+        started.elapsed()
+    );
+    let reqs = srv.received_requests().await.unwrap();
+    let content = |i: usize| {
+        serde_json::from_slice::<serde_json::Value>(&reqs[i].body).unwrap()["payload"]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        content(0).contains("[图片 sha256=") && !content(0).contains("一个红色方块"),
+        "没描述完的留着占位：{}",
+        content(0)
+    );
+    assert_eq!(vision.received_requests().await.unwrap().len(), 1);
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
