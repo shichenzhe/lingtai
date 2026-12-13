@@ -1,9 +1,9 @@
 //! 模型接入设置热加载行为测试：`PUT /api/system/settings/llm` 保存后
 //! 运行中的 LLM 槽位即时换新——不再要求重启。
 //!
-//! 全链单函数：热刷新槽挂 `llm_settings` 进程级全局态，同进程并行用例
-//! 互相覆盖会假红——503 起点 → 保存 chat 即时生效 → 换端点 → 清空回
-//! 基线的全链放在一个测试函数内串行完成。
+//! 全链串行：热刷新槽挂 `llm_settings` 进程级全局态，同进程并行用例
+//! 互相覆盖会假红（后 attach 者持刷新权）——本文件用例全程持
+//! `HOT_ATTACH_SERIAL` 锁串行完成。
 //!
 //! 消费面取证用 `GET /api/l0`（GenState.chat 槽——无 chat 且有
 //! transcripts 时 503、有 chat 时打真端点）；换端点与清空步骤前先播种
@@ -25,7 +25,7 @@ use lingtai_memory::Lingtai;
 use lingtai_server::auth::AuthIdentities;
 use lingtai_server::llm_settings;
 use lingtai_server::session_summary::GenState;
-use lingtai_server::{AppState, build_router_with_identities};
+use lingtai_server::{AppState, ServeConfig, build_router_with_identities};
 use lingtai_types::model::NewTranscript;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -33,6 +33,11 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const BOOTSTRAP: &str = "tok-hot-reload-bootstrap";
+
+/// 热刷新面挂进程级全局态（后 attach 者持刷新权）：本文件用例全程
+/// 持此锁串行，避免并行互相覆盖假红。tokio Mutex——守卫跨 await 持有。
+static HOT_ATTACH_SERIAL: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// 起组装态：文件基线无 [llm.*]（GenState 无 chat——生产「未配置
 /// chat」形态），governance 缺省关（写入面 extractor/judge 不注入）。
@@ -131,6 +136,7 @@ async fn call(
 /// 设置面 running 反映热态（响应不带 restart_required）、清空回基线。
 #[tokio::test]
 async fn settings_llm_hot_reload_updates_running_slots() {
+    let _serial = HOT_ATTACH_SERIAL.lock().await;
     llm_settings::init_with_ephemeral_key();
     let data = DataDir::new();
     let st = state_with(data.path());
@@ -228,4 +234,104 @@ async fn settings_llm_hot_reload_updates_running_slots() {
         StatusCode::SERVICE_UNAVAILABLE,
         "清空后回文件基线（无 chat）→ 能力缺失 503：{body}"
     );
+}
+
+/// 零配置启动（无 chat、无嵌入器）→ dream 循环存活、LLM 五级静默跳过；
+/// 设置页保存 chat 后槽位原地重建，下一轮即开始编码——不需要重启。
+#[tokio::test]
+async fn settings_llm_hot_reload_revives_dream_started_without_chat() {
+    use lingtai_server::dream_sched::{
+        DreamChats, DreamChatsSlot, spawn_dream_scheduler_with_chat_slot,
+    };
+
+    let _serial = HOT_ATTACH_SERIAL.lock().await;
+    llm_settings::init_with_ephemeral_key();
+    let data = DataDir::new();
+    let st = state_with(data.path());
+    let lt = st.lt.clone();
+    let app = build_router_with_identities(
+        st.clone(),
+        Some(AuthIdentities::db_backed(
+            Some(BOOTSTRAP.into()),
+            lt.clone(),
+        )),
+    );
+
+    // 一条待编码会话（水位未动 → 编码级有活干）
+    upsert(&lt, "mac-1", "s-1", "迁移方案敲定：统一用 pnpm。").await;
+    let t_id = lt
+        .store
+        .unprocessed_transcripts(None, 1, false)
+        .await
+        .unwrap()[0]
+        .id
+        .clone();
+
+    // dream 槽：起点无 chat；与热刷新面共用同一条
+    let dream: DreamChatsSlot = std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(
+        &lingtai_server::LlmCfg::default(),
+    )));
+    llm_settings::attach_hot_for_test_with_dream(&st, dream.clone());
+
+    let mut cfg = ServeConfig::default();
+    cfg.dream.schedule_secs = 1;
+    let task = spawn_dream_scheduler_with_chat_slot(st.clone(), &cfg, dream);
+
+    // 起步阶段：无 chat，循环存活但不得写编码水位
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert!(
+        !task.is_finished(),
+        "无 chat 时 dream 循环应保持存活（热加载的消费者）"
+    );
+    assert!(
+        lt.store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .is_none(),
+        "无 chat 时 LLM 五级必须静默跳过"
+    );
+
+    // 设置页保存 chat → 下一轮开始编码（假 chat 回空数组：0 条记忆但水位推进）
+    let a = chat_server("[]").await;
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/api/system/settings/llm",
+        Some(
+            &json!({"chat": {"base_url": a.uri(), "model": "gpt-x",
+            "api_key": "sk-hot-3333333333"}})
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if lt
+            .store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "保存 chat 后 10s 内应开始编码（tick=1s）"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        lt.store
+            .get_dream_state("enc:o:default")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(t_id.as_str()),
+        "水位应推进到唯一 transcript 的 id"
+    );
+    task.abort();
 }

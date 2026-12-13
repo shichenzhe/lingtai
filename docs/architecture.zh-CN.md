@@ -1044,7 +1044,7 @@ dream（`lingtai-dream`）把原始会话离线加工成分层记忆：九 pass 
 ### 7.1 调度与轮身份
 
 - 调度（`dream_sched`，`[dream] schedule_secs = 3600` 缺省）同轮顺序：encode → audit → upgrade → merge → profile → feedback → link → entity → promote（9 个 pass 函数 + **cross_check**：encode 内挂 on-write 钩子，非独立 pass 位）。serve 侧调度器迭代 `lingtai_dream::PASS_ORDER` 分派（表驱动——执行序恰一个真消费单点）。
-- 无 `[llm.chat]` 时 LLM 级自动跳过（启动单次 warn 不刷屏）；连嵌入器也没有则调度器整体不启动（一条 warn、不进循环）——纯规则的反馈级也随之停跑；有嵌入器时 link 无 chat 降级为规则边继续运行。
+- 无 `[llm.chat]` 时 LLM 级每轮自动跳过（启动单次 warn 不刷屏），调度循环照常运行：纯规则的反馈级照跑，link 无 chat 时有嵌入器则降级为规则边（没有嵌入器则整级跳过）。循环保持存活，设置页后来配置的模型才能不重启就生效。
 - **redact 默认开**（`[dream] redact = true`）：LLM 输入侧 + 产出 body 双重过滤；false = 直通——link 对 LLM 输入恒脱敏不受此开关（保守偏差）；promote 判定输入过本开关（脱敏、**不截断**——判定器看脱敏全文；120/480 截断只用于 link / entity 的输入）。替换标记**自解释化**（`[REDACTED:<类>（此处原为敏感信息，已由系统脱敏移除）]`，`redacted_marker` 单点模板），encode 侧配套 system 面增补段 + user 消息条件说明——三件套防 encode 模型对脱敏段整段放弃（实验矩阵与读数见 testing.md §1.6）。
 - **轮身份（`run_id`）**：scheduler 轮首生成小写 ULID 并 set 为门面 run 上下文——
   - 整轮各 pass 经 `Lingtai::append_event` 写入的事件（dream.* 报告 + pass 内 conflicts.opened / memories.approved）自动附同一 additive `run_id` payload 键——一轮 = 一 run，轮与轮天然隔离；

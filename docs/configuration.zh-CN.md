@@ -414,7 +414,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 未配置 | 行为 |
 |---|---|
 | `[llm.chat]` | encode/upgrade/profile 跳过 LLM 段；检索不受影响 |
-| `[llm.chat]` 缺席且无嵌入器 | dream 调度器整体不启动（一条 warn、不进循环；纯规则的反馈级也随之停跑）——有嵌入器时循环照常，link 降级为规则边 |
+| `[llm.chat]` 缺席 | dream 的 LLM 级每轮跳过（启动单次 warn）；循环照常运行——纯规则的反馈级照跑，link 需要嵌入器（无 chat 时降级为规则边） |
 | `[llm.chat_small]` | 判别 pass 走主 `[llm.chat]` 客户端（同一 Arc 实例） |
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |

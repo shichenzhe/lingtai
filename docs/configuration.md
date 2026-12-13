@@ -414,7 +414,7 @@ Not config-file keys — the output language of the two human faces is a runtime
 | Unconfigured | Behavior |
 |---|---|
 | `[llm.chat]` | encode/upgrade/profile passes skip their LLM steps; retrieval unaffected |
-| `[llm.chat]` absent and no embedder | the dream scheduler is not started at all (one warn, no loop; the rule-only feedback pass stops with it) — with an embedder present the loop runs and link falls back to rule edges |
+| `[llm.chat]` absent | the LLM-level dream stages skip every tick (one startup warn); the loop keeps running — the rule-only feedback pass runs as usual, link needs an embedder (rule edges without chat) |
 | `[llm.chat_small]` | discriminative passes ride the main `[llm.chat]` client (same Arc instance) |
 | `[llm.embedding]` | retrieval degrades to pure BM25 (no vector road) |
 | `[llm.reranker]` | no re-ranking stage |

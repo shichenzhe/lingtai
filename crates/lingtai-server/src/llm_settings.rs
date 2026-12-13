@@ -362,6 +362,19 @@ impl HotSlots {
 ///（governance 关闭时写入面刷新恒 None，哑槽等价）；文件基线取存量
 ///（`init_with_ephemeral_key` 后 = 空基线）。
 pub fn attach_hot_for_test(st: &AppState) {
+    attach_hot_for_test_with_dream(
+        st,
+        Arc::new(std::sync::RwLock::new(crate::dream_sched::DreamChats {
+            main: None,
+            small: None,
+        })),
+    );
+}
+
+/// 测试装配：同 [`attach_hot_for_test`]，但 dream 槽由调用方传入（与
+/// `spawn_dream_scheduler_with_chat_slot` 共用同一条，才能验证保存设置
+/// 对运行中的 dream 调度器生效）。
+pub fn attach_hot_for_test_with_dream(st: &AppState, dream: crate::dream_sched::DreamChatsSlot) {
     HotAttach {
         gov: crate::governance::GovernanceCfg::default(),
         query_rewrite: false,
@@ -370,10 +383,7 @@ pub fn attach_hot_for_test(st: &AppState) {
             Arc::new(std::sync::RwLock::new(None)),
             Arc::new(std::sync::RwLock::new(None)),
         ),
-        dream: Arc::new(std::sync::RwLock::new(crate::dream_sched::DreamChats {
-            main: None,
-            small: None,
-        })),
+        dream,
         vision: Arc::new(std::sync::RwLock::new(None)),
         lt: Arc::clone(&st.lt),
         effective0: snapshot().base.clone(),

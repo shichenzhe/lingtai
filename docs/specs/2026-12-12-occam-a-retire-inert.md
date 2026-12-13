@@ -6,7 +6,7 @@
 
 > **规划时补记（2026-12-13，逐符号读码核实）**：涟漪清单补了六处初稿遗漏——`random_active_by_type`（只有 quality pass 调用的存储契约方法，随之一并退役）；`README.md` / `README.zh-CN.md` 的 pass 数措辞；`docs/testing.md` 的 dream 专测文件数；`redact.rs`、`cross_check.rs` 两处注释；`serve.rs` 统计回放用例的断言方向；配置测试里 `[dream.decay_type_days.episodic]` 的段清单项。
 
-> **执行时补记（2026-12-13，SDD 执行中读码所得）**：涟漪清单之外又落地了这些——`crates/lingtai-server/src/run.rs` 的启动告警文案（原写「衰减级无 LLM 依赖，照常运行」）与 `tests/serve.rs` 的对应断言；`tests/serve.rs` 为 `dream.quality` 补一条存量事件造数（否则「恒 null」断言平凡为真）；`api/audit.rs`、`pg/triggers.rs`、`lingtai-dream/tests/{audit_pass,encode}.rs`、`lingtai-dream/Cargo.toml` 的注释口径；两个示例配置的实键随删除任务先行删掉；`docs/images/dream-passes*.svg` 两张流程图去掉 decay 节点、`docs/images/architecture-layers*.svg` 两张的 L2 标签改九 pass；`docs/configuration*.md` 的两处（反馈级条目的序数、未知键段里举例的子表）。§3.4 的一处边界补记在 §七。
+> **执行时补记（2026-12-13，SDD 执行中读码所得）**：涟漪清单之外又落地了这些——`crates/lingtai-server/src/run.rs` 的启动告警文案（原写「衰减级无 LLM 依赖，照常运行」）与 `tests/serve.rs` 的对应断言；`tests/serve.rs` 为 `dream.quality` 补一条存量事件造数（否则「恒 null」断言平凡为真）；`api/audit.rs`、`pg/triggers.rs`、`lingtai-dream/tests/{audit_pass,encode}.rs`、`lingtai-dream/Cargo.toml` 的注释口径；两个示例配置的实键随删除任务先行删掉；`docs/images/dream-passes*.svg` 两张流程图去掉 decay 节点、`docs/images/architecture-layers*.svg` 两张的 L2 标签改九 pass；`docs/configuration*.md` 的两处（反馈级条目的序数、未知键段里举例的子表）。调度器无 chat 时不设门（§3.4 的改判说明），`tests/dream_sched.rs` 的两个判据用例随之删除、`tests/hot_reload.rs` 新增一例走设置页保存路径的用例，dream 槽的类型、构造函数与 `spawn_dream_scheduler_with_chat_slot` 改为 pub、`llm_settings::attach_hot_for_test_with_dream` 新增；§3.4 的一处边界补记在 §七。
 
 ## 一、判定依据
 
@@ -59,16 +59,18 @@
 
 六键与固定顺序不变：encode / audit / upgrade / merge / decay / quality。`DREAM_EVENT_KINDS`（六项回放白名单）拆成两组：四项仍从 events 回放取最新一条；`decay` 与 `quality` 不再回放，恒输出 null。不这样做的话，存量部署会把退役前最后一条历史报告永远显示在统计页上。
 
-### 3.4 dream 调度器在无 `[llm.chat]` 时的判据
+### 3.4 dream 调度器在无 `[llm.chat]` 时的行为
 
-现状：tick 内 `chat_present` 为假时，看 decay 两个天数键——都为 0 跳过本轮，否则继续（decay 照跑）。两个键删除后判据改为：
+现状：tick 内 `chat_present` 为假时，看 decay 两个天数键——都为 0 不进循环，否则继续（decay 照跑）。两个键删除后**不设任何门**：循环照常启动，各级各走各的降级——
 
-- `chat_present` 为假且 `lt.has_embedder()` 为假：跳过本轮（无事可做）。
-- `chat_present` 为假且 `lt.has_embedder()` 为真：继续本轮——link 的规则边仍需要产出，其余 pass 各自跳过。
+- LLM 五级（encode / audit / upgrade / merge / profile）因 chat 缺席静默跳过（启动单次 warn）。
+- 反馈级是纯规则，照常运行。
+- 链接级有嵌入器则降级产出规则边；没有则整级跳过（pass 内单次 warn）。
+- 实体级与晋升级自 skip。
 
-批 C 退役 link 之后收敛为「无 chat 即跳过」。`has_embedder` 是门面既有方法（link、promote、backfill 已在用），不新增判别接口。
+不设门的理由：模型接入设置的热加载以循环为消费者——设置页保存后槽位原地重建，下一轮即生效；不进循环会让零配置启动的部署在配好模型之后仍然不跑 dream。批 A 之前的缺省配置（decay 两个天数非 0）下，无 chat 部署的循环本就在跑。
 
-既无 chat 也无嵌入器时，反馈级（纯规则）也随之停跑——批 A 之前这类部署在 decay 两个天数非 0（即缺省）时无 chat 也会进循环、反馈级照跑。反馈线由批 B 退役，不为它单设判据。
+> 规划时这一节写的是「无 chat 且无嵌入器则跳过本轮、不进循环」。执行复核发现两点不成立（反馈级并非无事可做；不进循环会让热加载失效），改判如上，由一例走设置页保存路径的测试锁定（`crates/lingtai-server/tests/hot_reload.rs`）。
 
 ### 3.5 事件种类目录与审计白名单：保留两项作历史只读
 
@@ -148,7 +150,7 @@
 | R-A-3 | `dream.decay`、`dream.quality` 的常量、目录项、审计白名单保留作历史只读 |
 | R-A-4 | quality 不移植到 eval 或 doctor；`lingtai doctor` 按需体检列为欠账候选 |
 | R-A-5 | 存量数据不迁移 |
-| R-A-6 | 无 chat 时调度判据改为看 `has_embedder`（§3.4） |
+| R-A-6 | 无 chat 时调度器不设门：循环照常启动，各级各走各的降级（§3.4；规划时的「看 has_embedder」已于执行中改判） |
 | R-A-7 | as-of 读取保留，移出本批；业务时间读取另立批 J，`?at=` 的去留在批 J 一并设计 |
 | R-A-8 | `invalidation` 段与 `auto_invalidate` 留给批 B |
 | R-A-9 | 历史读数与历史账本不改写，只加「已退役」标注 |
@@ -160,7 +162,7 @@
 - 带三个已删键（`decay_soft_days`、`decay_hard_days`、`quality_sample`）或 `decay_type_days` 子表的存量配置升级时启动失败，错误报出键名。
 - 已被 decay 置为 conflict 的存量行留在审查队列，按现状裁决；已被软档压低 `confidence` 的存量行不回升（缺省权重下不影响排序，按 `confidence` 排序列表时会偏低）。
 - 历史 `dream.quality` 事件仍出现在 stats 的 tail 里，但其分层载荷的错误计数不再被前端扫描。
-- 既不配 `llm.chat` 也不配嵌入器的部署，dream 调度器整体不进循环，纯规则的反馈级也随之不跑；批 A 之前缺省配置下它会跑。反馈线由批 B 退役，届时不再有这个差别。
+- 无 chat 的部署每 `schedule_secs` 仍有一个空转 tick（LLM 五级静默跳过，反馈级与链接级各走各的降级），开销可忽略；换来的是设置页配好模型后不用重启。
 
 **欠账候选（不并入本批，各记触发条件）**
 

@@ -25,18 +25,18 @@
 //! `promote_scan = 0`）与 skip 态不出 info 日志。
 //!
 //! 降级铁则：未配置 `llm.chat`（或配置非法）→ LLM 五级（encode/audit/
-//! upgrade/merge/profile）跳过；此时只有链接级的规则边还需要产出，而它
-//! 离不开嵌入器——**无 chat 且无 embedder 则调度器单次 warn 后直接
-//! 返回**（进程生命周期内配置不变，不进入循环，绝不刷屏）。链接级无
-//! chat 也照跑：chat 缺席降级纯规则边（weight 0.5），embedder 缺席整体
-//! skip（pass 内单次 warn，稳态安静）。实体级与晋升级在 `enabled =
-//! false`（缺省）或 chat 缺席时 pass 内部自 skip（`skipped_reason =
-//! "disabled"` / `"no chat"`，不出 info 日志），接线在 `if let
-//! Some(chat)` 门外，开关自持。轮失败（ChatClient 整轮不可达）→ warn，
-//! encode 水位不动，下一 tick 重试同一批；audit/upgrade/merge 无状态，
-//! 下轮重新独立抽样/重扫窗口；profile 输入水位只在归纳落定后推进
-//! （失败轮下轮重试同输入）；promote 无状态（防重走指针 + memo），
-//! 失败轮下轮重扫同一窗口。
+//! upgrade/merge/profile）跳过；**循环照常启动、不设门**——规则级各
+//! 走各的降级，且模型接入设置的热加载以循环为消费者（设置页保存后
+//! 下一轮自动生效）。链接级无 chat 也照跑：chat 缺席降级纯规则边
+//! （weight 0.5），embedder 缺席整体 skip（pass 内单次 warn，稳态安
+//! 静）。实体级与晋升级在 `enabled = false`（缺省）或 chat 缺席时
+//! pass 内部自 skip（`skipped_reason = "disabled"` / `"no chat"`，
+//! 不出 info 日志），接线在 `if let Some(chat)` 门外，开关自持。
+//! 轮失败（ChatClient 整轮不可达）→ warn，encode 水位不动，下一
+//! tick 重试同一批；audit/upgrade/merge 无状态，下轮重新独立抽样/
+//! 重扫窗口；profile 输入水位只在归纳落定后推进（失败轮下轮重试同
+//! 输入）；promote 无状态（防重走指针 + memo），失败轮下轮重扫同一
+//! 窗口。
 
 use std::sync::Arc;
 
@@ -52,14 +52,14 @@ pub const ENCODE_BATCH: usize = 20;
 /// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
 #[derive(Clone)]
-pub(crate) struct DreamChats {
+pub struct DreamChats {
     pub(crate) main: Option<Arc<ChatClient>>,
     pub(crate) small: Option<Arc<ChatClient>>,
 }
 
 /// dream 双客户端共享槽（spawn 建槽；模型接入设置保存后热刷新按新
 /// 配置重建——tick 轮首读瞬像，飞行中的轮持旧值跑完）。
-pub(crate) type DreamChatsSlot = std::sync::Arc<std::sync::RwLock<DreamChats>>;
+pub type DreamChatsSlot = std::sync::Arc<std::sync::RwLock<DreamChats>>;
 
 /// 槽瞬像（读锁内 clone，不跨 await 持锁）。
 fn chats_now(slot: &DreamChatsSlot) -> DreamChats {
@@ -70,12 +70,12 @@ impl DreamChats {
     /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
     /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = 无
     /// dream）。
-    pub(crate) fn build(llm: &crate::LlmCfg) -> Self {
+    pub fn build(llm: &crate::LlmCfg) -> Self {
         let main: Option<Arc<ChatClient>> = llm.chat.as_ref().and_then(|c| {
             match ChatClient::new(c) {
                 Ok(client) => Some(Arc::new(client)),
                 Err(e) => {
-                    tracing::warn!(error = %e, "dream 关闭：llm.chat 配置无效（单次提示，不进入循环）");
+                    tracing::warn!(error = %e, "dream LLM 五级关闭：llm.chat 配置无效（单次提示；规则级照常）");
                     None
                 }
             }
@@ -142,8 +142,8 @@ struct DreamLoop {
 /// tick 立即触发（interval 语义），之后每 `schedule_secs` 一轮
 /// （encode → audit → upgrade → merge → profile → feedback →
 /// link → entity → promote 同轮）。
-/// 无 `llm.chat` 时须有 embedder 才进循环（只剩链接级的规则边可跑）；两者皆无
-/// 则不 spawn——单次 warn。
+/// 无 `llm.chat` 时 LLM 五级单次 warn 后跳过、循环照常运行（规则级各
+/// 走各的降级；热加载需要循环在场）。
 pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task::JoinHandle<()> {
     let slot: DreamChatsSlot =
         std::sync::Arc::new(std::sync::RwLock::new(DreamChats::build(&cfg.llm)));
@@ -152,14 +152,13 @@ pub fn spawn_dream_scheduler(state: AppState, cfg: &ServeConfig) -> tokio::task:
 
 /// [`spawn_dream_scheduler`] 的槽注入形态（serve 组合根用：槽句柄同时
 /// 收集进模型接入热刷新面；其余调用面走旧签名——行为零漂移）。
-pub(crate) fn spawn_dream_scheduler_with_chat_slot(
+pub fn spawn_dream_scheduler_with_chat_slot(
     state: AppState,
     cfg: &ServeConfig,
     chats: DreamChatsSlot,
 ) -> tokio::task::JoinHandle<()> {
-    // 0 = off：返回 trivial 任务保 JoinHandle 签名（同
-    // 下文「两级全 0」分支的返回值手法——单次日志后即完成，测试 abort
-    // 已完成任务是 no-op）。置于 ChatClient 构建之前：调度整体关闭时
+    // 0 = off：返回 trivial 任务保 JoinHandle 签名（单次日志后即完成，
+    // 测试 abort 无害）。置于 ChatClient 构建之前：调度整体关闭时
     // 不再评估/告警 chat 配置。
     if cfg.dream.schedule_secs == 0 {
         return tokio::spawn(async {
@@ -214,22 +213,16 @@ pub(crate) fn spawn_dream_scheduler_with_chat_slot(
         "dream scheduler: tick 外层失败（不可达——pass 级错误已在轮内逐臂消化，不外抛）",
         move || {
             // 槽瞬像判主模型在场（build 恒等式：small 与 main 同 Some 同
-            // None，无主模型 = 双 None）——warn 分支与原逻辑逐字同形
+            // None，无主模型 = 双 None）——启动单次 warn 后循环照常
             let chat_present = chats_now(&chats).main.is_some();
             if !chat_present {
-                // 无 chat 时只有链接级的规则边还需要产出，而它离不开嵌入器
-                // ——两者都不在场即无事可做，单次提示后不进循环
-                if !lt.has_embedder() {
-                    tracing::warn!(
-                        schedule_secs,
-                        "dream 跳过：未配置 llm.chat 且无嵌入器（单次提示；配置后保存模型接入设置即生效）"
-                    );
-                    return None;
-                }
+                // 不设门：循环存活是模型接入热加载的前提（槽位原地重建后
+                // 下一轮即生效）；各级各走各的降级——LLM 五级静默跳过，
+                // 反馈级纯规则照跑，链接级无嵌入器整级 skip
                 tracing::warn!(
                     schedule_secs,
-                    "dream LLM 五级跳过：未配置 llm.chat；链接级降级纯规则边、照常运行\
-                     （单次提示；配置后保存模型接入设置即生效）"
+                    "dream LLM 五级跳过：未配置 llm.chat；规则级照常\
+                     （单次提示；在设置页配置模型接入后下一轮自动生效）"
                 );
             }
             tracing::info!(

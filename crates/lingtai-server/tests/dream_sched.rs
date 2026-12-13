@@ -1,5 +1,6 @@
 //! dream 调度器与 `[dream]` 配置测试（M2-4）：schedule_secs=1 + 假 chat
-//! → tick 后 dream_state 水位落库；无 llm.chat 且无嵌入器 → 单次跳过、不写水位。
+//! → tick 后 dream_state 水位落库；无 llm.chat 且无嵌入器 → 循环照常、
+//! 每轮静默跳过、不写水位。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -194,7 +195,7 @@ async fn dream_scheduler_without_chat_skips_and_writes_nothing() {
     let _ = upsert_transcript(&state.lt).await; // 有待编码内容，但无 chat → 必须安静跳过
 
     let mut cfg = ServeConfig::default();
-    cfg.dream.schedule_secs = 1; // 无 chat：调度器单次 warn 后不再进入循环（不刷屏）
+    cfg.dream.schedule_secs = 1; // 无 chat：LLM 五级静默跳过，循环存活（规则级照常、不刷屏）
     let task = spawn_dream_scheduler(state.clone(), &cfg);
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -627,77 +628,6 @@ async fn dream_scheduler_runs_merge_after_upgrade() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    task.abort();
-}
-
-/// 无 chat 且无嵌入器：调度器无事可做——开场单次提示后任务即完成，不进
-/// 循环（LLM 五级跳过，链接级离不开嵌入器）。
-#[tokio::test]
-async fn dream_scheduler_skips_without_chat_and_embedder() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_state(dir.path());
-    let lt = &state.lt;
-    let _ = upsert_transcript(lt).await; // 有待编码内容：循环若启动，水位必动
-
-    let mut cfg = ServeConfig::default();
-    cfg.dream.schedule_secs = 1;
-    let task = spawn_dream_scheduler(state.clone(), &cfg);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !task.is_finished() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(task.is_finished(), "10s 内调度任务应已完成（未进循环）");
-    assert!(
-        lt.store
-            .get_dream_state("enc:o:default")
-            .await
-            .unwrap()
-            .is_none(),
-        "未进循环：不写编码水位"
-    );
-    task.await.expect("跳过路径应以 Ok 收场，不得 panic");
-}
-
-/// 无 chat 但嵌入器在场：循环照常启动（链接级的规则边需要产出），LLM
-/// 五级仍跳过（不写水位）。
-#[tokio::test]
-async fn dream_scheduler_runs_without_chat_when_embedder_present() {
-    use lingtai_llm::EmbedCfg;
-    use lingtai_search::vector::Embedder;
-
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_state(dir.path());
-    let lt = &state.lt;
-    let _ = upsert_transcript(lt).await;
-    // presence-only：构造只解析 URL、不联网；本轮无候选，不会真的调用
-    lt.set_embedder(Some(
-        Embedder::new(&EmbedCfg {
-            base_url: "http://127.0.0.1:9".into(),
-            model: "test-embed-model".into(),
-            api_key: None,
-            dims: None,
-            query_prefix: None,
-        })
-        .unwrap(),
-    ));
-    assert!(lt.has_embedder());
-
-    let mut cfg = ServeConfig::default();
-    cfg.dream.schedule_secs = 1;
-    let task = spawn_dream_scheduler(state.clone(), &cfg);
-
-    // 首个 tick 立即触发：1.2s 内循环至少跑过一轮而任务未完成
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!task.is_finished(), "嵌入器在场：循环应持续运行");
-    assert!(
-        lt.store
-            .get_dream_state("enc:o:default")
-            .await
-            .unwrap()
-            .is_none(),
-        "无 llm.chat 时 LLM 五级必须保持跳过"
-    );
     task.abort();
 }
 
