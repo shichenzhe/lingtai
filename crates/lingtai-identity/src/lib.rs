@@ -25,6 +25,7 @@ pub mod identities;
 pub mod jwt;
 pub mod ldap;
 pub mod login;
+pub mod login_throttle;
 pub mod middleware;
 pub mod oauth;
 
