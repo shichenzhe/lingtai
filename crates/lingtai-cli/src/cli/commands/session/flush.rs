@@ -926,6 +926,29 @@ fn confirm_given_up(
     Ok(false)
 }
 
+/// 取锁失败后每次重试前等的时间（共约 155 毫秒）。
+const LOCK_RETRY_WAITS: [Duration; 6] = [
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(40),
+    Duration::from_millis(40),
+];
+
+/// 取锁失败先按 [`LOCK_RETRY_WAITS`] 短暂重试，再认定「另一实例在跑」：
+/// 刚释放的排他锁在系统里未必立刻清干净——macOS 上关掉上一个句柄后马上
+/// 再取，约一成次数报「已被占用」，百微秒内恢复。
+fn lock_with_retry(spool: &Spool) -> Result<Option<fs::File>> {
+    for wait in std::iter::once(Duration::ZERO).chain(LOCK_RETRY_WAITS) {
+        std::thread::sleep(wait);
+        if let held @ Some(_) = spool.lock()? {
+            return Ok(held);
+        }
+    }
+    Ok(None)
+}
+
 /// 前台投递：取锁 → 转送旧版待发目录 → 一轮一轮处理待发记录（旧的先
 /// 落库、新的后落库）。返回 None = 另一实例在跑。`pause` 生产传 sleep，
 /// 测试传记录器。
@@ -952,7 +975,7 @@ async fn drain_with(
     vision_budget: Duration,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<Option<DrainReport>> {
-    let Some(_guard) = spool.lock()? else {
+    let Some(_guard) = lock_with_retry(spool)? else {
         return Ok(None);
     };
     // 上一回崩溃留下的认领放回待发

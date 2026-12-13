@@ -2285,6 +2285,49 @@ async fn the_fifth_confirmed_give_up_leaves_the_fresh_registration_alone() {
     );
 }
 
+/// 上一个投递进程刚退出、锁在系统里还没清干净（macOS 上实测：关掉锁句柄
+/// 后立刻再取，约一成次数报「已被占用」，百微秒内恢复）：取锁失败先短暂
+/// 重试，不把它当成「另一个实例在跑」直接退出——不然这一回的记录要等
+/// 下次触发。
+#[test]
+fn a_lock_that_frees_up_moments_later_is_still_taken() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (srv, base) = rt.block_on(mock());
+    rt.block_on(
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(srv),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let t = transcript(
+        tmp.path(),
+        "abc.jsonl",
+        &[("2026-12-13T01:00:00.000Z", "hi")],
+    );
+    spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+    // 另一个实例握着锁，30 毫秒后放手（它刚退出）
+    let held = spool.lock().unwrap().unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(held);
+    });
+    let mut pause = |_d: Duration| {};
+    let rep = rt
+        .block_on(drain(&spool, &base, None, None, &mut pause))
+        .unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        rep.unwrap().delivered,
+        1,
+        "锁 30 毫秒后就空出来了，这一回照常投递"
+    );
+}
+
 /// 丢失唤醒：投递期间（比如另一个会话刚结束）新登记的记录，由正在跑
 /// 的这一轮接着送，不等下次触发（后起的投递进程拿不到锁即退）。
 #[tokio::test]
