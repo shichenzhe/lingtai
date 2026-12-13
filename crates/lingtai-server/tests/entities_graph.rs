@@ -280,7 +280,7 @@ async fn entity_graph_api_hops_validation() {
 #[tokio::test]
 async fn entity_graph_api_acl_denied_and_positive_explicit_scope() {
     let dir = DataDir::new();
-    // common 夹具的多用户 router（bootstrap 超管；graph.rs ④同款）
+    // common 夹具的多用户 router（bootstrap 超管）
     let (app, lt) = common::authed_test_app(dir.path(), BOOTSTRAP);
     let alice = create_user(&app, BOOTSTRAP, "t9-alice").await;
 

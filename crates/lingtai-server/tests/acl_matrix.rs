@@ -13,8 +13,7 @@
 //! `POST /api/users` 建号（token 服务端生成一次性取回），旧
 //! `AuthIdentities::multi` 静态表退役——断言面不变。
 
-// M48 两个矩阵用例复用公共夹具（tests/common/mod.rs `authed_test_app`——
-// graph.rs 同款消费）。
+// 两个矩阵用例复用公共夹具（tests/common/mod.rs `authed_test_app`）。
 mod common;
 
 use common::{DataDir, create_user_via_api};

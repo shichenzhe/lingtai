@@ -121,8 +121,8 @@ module.exports = async (ctx) => {
   await serve.stop();
   const db = path.join(serve.dataDir, "lingtai.db");
   const sq = (v) => String(v).replace(/'/g, "''"); // SQL 字面量转义
-  const E1 = "01J9AAAAAAAAAAAAAAAAAAAAAA0";
-  const E2 = "01J9BBBBBBBBBBBBBBBBBBBBBB0";
+  const E1 = "01J9AAAAAAAAAAAAAAAAAAAAA0";
+  const E2 = "01J9BBBBBBBBBBBBBBBBBBBBB0";
   const run = (sql) => execFileSync("sqlite3", [db, sql]);
   run(`INSERT INTO entities (id, name, scope, type, created_at) VALUES ('${E1}','lingtai','team:demo','project','2026-01-01T00:00:00Z');`);
   run(`INSERT INTO entities (id, name, scope, type, created_at) VALUES ('${E2}','postgresql','team:demo',NULL,'2026-01-01T00:00:00Z');`);
