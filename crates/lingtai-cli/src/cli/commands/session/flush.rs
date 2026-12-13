@@ -362,9 +362,15 @@ impl Spool {
         Ok(dst)
     }
 
-    /// 超过封顶条数时丢最旧的，返回丢弃条数。
+    /// 超过封顶条数时丢登记时刻最旧的（不管放弃过没有——投递次序把放弃
+    /// 过的排在后面，封顶不按那个次序丢），返回丢弃条数。
     pub(crate) fn trim_oldest(&self, max: usize) -> Result<usize> {
-        let all = self.pending()?;
+        let mut all = self.pending()?;
+        all.sort_by(|a, b| {
+            a.1.enqueued_at
+                .cmp(&b.1.enqueued_at)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         let drop_n = all.len().saturating_sub(max);
         for (path, rec) in &all[..drop_n] {
             fs::remove_file(path).with_context(|| format!("删 {} 失败", path.display()))?;

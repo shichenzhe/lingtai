@@ -376,6 +376,40 @@ fn trim_oldest_drops_beyond_the_cap() {
     );
 }
 
+/// 封顶丢的是登记时刻最旧的那条——放弃过的记录排在没试过的后面（那是
+/// 投递次序），不能因此把更老的留下、丢掉更新的。
+#[test]
+fn trim_oldest_drops_the_oldest_even_if_it_was_tried_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::new(tmp.path().join("spool"));
+    let mut old = rec(&tmp.path().join("a.jsonl"), "2026-12-13T01:05:00Z");
+    old.given_up = true;
+    std::fs::write(&old.transcript_path, "x").unwrap();
+    spool.enqueue(&old).unwrap();
+    for (i, name) in ["b", "c"].iter().enumerate() {
+        let t = tmp.path().join(format!("{name}.jsonl"));
+        std::fs::write(&t, "x").unwrap();
+        spool
+            .enqueue(&rec(&t, &format!("2026-12-13T01:0{}:00Z", 6 + i)))
+            .unwrap();
+    }
+    assert_eq!(spool.trim_oldest(2).unwrap(), 1);
+    let left: Vec<_> = spool
+        .pending()
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        left,
+        vec![
+            record_name(&tmp.path().join("b.jsonl")),
+            record_name(&tmp.path().join("c.jsonl")),
+        ],
+        "丢的是最旧的 a（放弃过的那一条）"
+    );
+}
+
 #[test]
 fn lock_is_exclusive_and_released_with_the_handle() {
     let tmp = tempfile::tempdir().unwrap();
