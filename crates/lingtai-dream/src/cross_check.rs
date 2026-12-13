@@ -165,7 +165,7 @@ fn warn_no_embedder_once() {
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             "dream audit_write 空转：未配置 llm.embedding（无对账近邻检索源，\
-             逐条 Gated；单次提示，配置后重启生效）"
+             逐条 Gated；单次提示，配置后下一轮自动生效）"
         );
     }
 }

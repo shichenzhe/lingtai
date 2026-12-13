@@ -48,6 +48,7 @@ use crate::{AppState, DreamFeedbackCfg, ServeConfig};
 /// 每 tick 的编码批量（水位扫描 limit）。
 pub const ENCODE_BATCH: usize = 20;
 
+// pub 面向集成测试装配（tests/hot_reload.rs 以它构造槽的初值）。
 /// dream 双客户端。路由表（对齐 Graphiti 口径）：
 /// small = audit/cross_check/entity/link/merge/promote（判别/抽取）；
 /// main = encode 总结/upgrade 纠错/profile 画像（生成记忆正文）。
@@ -57,6 +58,7 @@ pub struct DreamChats {
     pub(crate) small: Option<Arc<ChatClient>>,
 }
 
+// pub 面向集成测试装配（tests/hot_reload.rs 注入与热刷新共用的槽）。
 /// dream 双客户端共享槽（spawn 建槽；模型接入设置保存后热刷新按新
 /// 配置重建——tick 轮首读瞬像，飞行中的轮持旧值跑完）。
 pub type DreamChatsSlot = std::sync::Arc<std::sync::RwLock<DreamChats>>;
@@ -67,9 +69,10 @@ fn chats_now(slot: &DreamChatsSlot) -> DreamChats {
 }
 
 impl DreamChats {
+    // pub 面向集成测试装配（同上）。
     /// small 缺省/无效 → `main.clone()`（零漂移：不配时判别 pass 打主
-    /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = 无
-    /// dream）。
+    /// 端点，与既有行为一致）；两字段同 Some 同 None（无主模型 = LLM
+    /// 级关闭，规则级照常）。
     pub fn build(llm: &crate::LlmCfg) -> Self {
         let main: Option<Arc<ChatClient>> = llm.chat.as_ref().and_then(|c| {
             match ChatClient::new(c) {
@@ -612,7 +615,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 }
             }
             "promote" => {
-                // 晋升级（第八位，spec §2.1）：link/entity 之后收尾（晋升/泛化消费
+                // 晋升级（spec §2.1）：link/entity 之后收尾（晋升/泛化消费
                 // 的是已编码稳定记忆集；原件双活不动）。置于
                 // `if let Some(chat)` 门外——chat 缺席 pass 内部自 skip
                 //（skipped_reason="no chat"，零写入零报错不出 info 日志——
@@ -892,7 +895,7 @@ mod m82_tests {
         assert!(Arc::ptr_eq(&dc.main.unwrap(), &dc.small.unwrap()));
     }
 
-    /// 无主模型 → 双 None（无 dream 语义不变）。
+    /// 无主模型 → 双 None（LLM 级关闭的语义不变）。
     #[test]
     fn dream_chats_none_when_no_main() {
         let dc = DreamChats::build(&cfg(None).llm);

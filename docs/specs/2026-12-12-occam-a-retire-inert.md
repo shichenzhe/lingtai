@@ -72,6 +72,8 @@
 
 > 规划时这一节写的是「无 chat 且无嵌入器则跳过本轮、不进循环」。执行复核发现两点不成立（反馈级并非无事可做；不进循环会让热加载失效），改判如上，由一例走设置页保存路径的测试锁定（`crates/lingtai-server/tests/hot_reload.rs`）。
 
+给后续批次的约束：批 B 退役反馈线、批 C 退役链接级之后，无 chat 部署的 dream 循环会成为纯空转——届时也不得把调度器改回「无 chat 即不进循环」。循环存活是模型接入热加载的消费者；要省掉这个空转 tick，只能改成「首个 chat 配置到位后再起循环」并保住热加载路径。
+
 ### 3.5 事件种类目录与审计白名单：保留两项作历史只读
 
 `EVENT_DREAM_DECAY` 与 `EVENT_DREAM_QUALITY` 常量、`kind_catalog.rs` 的两条目录项、`audit.rs` 的 `AUDIT_KINDS` 两项全部保留，只删生产者。理由：统计页的运行明细与审计页靠种类目录取标题，`kindTitle` 对目录外种类回退成原始键名；删掉目录项，存量部署的旧 dream 运行记录会显示成 `dream.decay`。审计白名单同理，删掉则旧事件失去按种类筛选的能力。
@@ -111,7 +113,7 @@
 |---|---|
 | `crates/lingtai-dream/tests/decay.rs`、`quality.rs` | 删 |
 | `crates/lingtai-store/src/sqlite/tests/queries.rs`、`src/dual_tests/memories.rs` | 删 `stale_memories_filters_types_statuses_age_and_orders`、`adjust_confidence_direct_writes_without_snapshot` 两例的两后端各一份；`src/dual_tests/memories.rs` 另删 `random_active_by_type_filters_type_status_and_limit` |
-| `crates/lingtai-server/tests/dream_sched.rs` | 删 decay 例（含 `dream_scheduler_runs_decay_without_chat`），新增 §3.4 两个判据例；quality 引用随动 |
+| `crates/lingtai-server/tests/dream_sched.rs` | 删 decay 例（含 `dream_scheduler_runs_decay_without_chat`），新增一例走设置页保存路径的热加载用例（§3.4；规划时的两个判据例已随调度器门删除）；quality 引用随动 |
 | `crates/lingtai-server/src/config/tests.rs` | 键守卫段清单与缺省值断言；删 `decay_type_days_whitelist`；`unknown_keys_are_rejected_in_every_section` 的段清单去掉 `[dream.decay_type_days.episodic]`，改为断言四个退役键报 `unknown field` |
 | `crates/lingtai-server/tests/dream_runs.rs`、`prospective.rs`、`serve.rs`、`crates/lingtai-cli/tests/bin_e2e.rs` | 引用随动；`serve.rs` 的 `stats_endpoint_counts_dream_replay_and_tail` 保留造数里的 `dream.decay` 事件，断言改成「退役键不回放、恒 null」 |
 | `crates/lingtai-store/src/sqlite/tests/export_purge.rs`、`src/dual_tests/compliance.rs`、`src/dual_tests/events.rs` | 引用随动；前两处夹具里的全局游标键名由 `decay_cursor` 改 `feedback_cursor`（`events.rs` 用事件种类字符串作通用夹具，不动） |
@@ -138,7 +140,7 @@
 
 - 全量门 `scripts/test-all.sh`（串行；跑前确认容器活着）。
 - 改了 `static/`：另跑 `scripts/ui-verify.sh --build`，人工看统计页 dream 卡与运行明细。
-- 行为门不适用：本批不改任何 prompt、不改检索可见性；唯一的接线变更是 §3.4 的调度判据，由两例调度测试锁定。
+- 行为门不适用：本批不改任何 prompt、不改检索可见性；唯一的接线变更是 §3.4 的调度判据，由一例走设置页保存路径的热加载用例锁定。
 - 终扫 grep 面（生产代码与现行文档应为零命中，历史记档与事件常量除外）：`decay|Decay|衰减`、`quality_sample|quality_pass|QUALITY_`、`random_active_by_type`、`stale_memories|adjust_confidence`、`十一 pass|十一级|eleven pass|eleven-pass|11 pass`（含 `docs/images/`）。
 
 ## 六、裁定
@@ -163,6 +165,8 @@
 - 已被 decay 置为 conflict 的存量行留在审查队列，按现状裁决；已被软档压低 `confidence` 的存量行不回升（缺省权重下不影响排序，按 `confidence` 排序列表时会偏低）。
 - 历史 `dream.quality` 事件仍出现在 stats 的 tail 里，但其分层载荷的错误计数不再被前端扫描。
 - 无 chat 的部署每 `schedule_secs` 仍有一个空转 tick（LLM 五级静默跳过，反馈级与链接级各走各的降级），开销可忽略；换来的是设置页配好模型后不用重启。
+- webhook 订阅的种类选择器仍列着 `dream.decay`、`dream.quality` 两个已退役种类（目录项为旧事件的标题而保留，R-A-3）——订阅它们不会报错，但永不再触发；处理方式是给目录项加 `retired` 标记让选择器置灰（additive，不在本批）。
+- `[governance] auto_invalidate = true` 的分支（反馈级 Archived 直通）没有测试覆盖：批 A 删掉了仓内唯一置 true 的用例（测的是 decay），现存唯一消费者是反馈级——留给批 B（随反馈线退役；若批 B 改裁保留，先补这一例）。
 
 **欠账候选（不并入本批，各记触发条件）**
 

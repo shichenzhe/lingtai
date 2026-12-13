@@ -388,7 +388,7 @@ impl Default for GenCfg {
 /// 每条新记忆入库后的同 scope 矛盾裁决，见 lingtai-dream cross_check）。
 /// 接晋升级五键（spec §2.2：`promote`/`promote_scan`/
 /// `promote_confidence_floor`/`generalize_confidence_floor`/
-/// `promote_dedup_sim`——第八位 pass 的总开关/扫描窗/L1、L2 人审阈与
+/// `promote_dedup_sim`——晋升级的总开关/扫描窗/L1、L2 人审阈与
 /// 前置查重下限，见字段注；缺省开的零漂移由 ACL 资格门保证——无
 /// project ACL 行的部署晋升级全程零动作，spec §2.1）。接
 /// `entity_graph`（实体图谱段 [`EntityGraphCfg`]——link 之后同轮的
@@ -441,7 +441,7 @@ pub struct DreamCfg {
     pub audit_on_write: bool,
     /// 晋升级总开关（spec §2.2）：true = link 之后同轮跑
     /// [`lingtai_dream::promote_pass`]（L1 personal→project 晋升 + L2
-    /// project→team 泛化，dream 第八位 pass）；false = 整体短路零漂移。
+    /// project→team 泛化，收尾 pass）；false = 整体短路零漂移。
     /// **缺省 true**——缺省零漂移由 ACL 资格门保证：无 project ACL 行的
     /// 单用户/无鉴权部署 promote 全程零动作（spec §2.1 论证）。
     pub promote: bool,

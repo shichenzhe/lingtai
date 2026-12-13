@@ -1143,7 +1143,7 @@ dream (`lingtai-dream`) turns raw sessions into layered memory offline: nine pas
 
 `dream_sched` builds a two-client `DreamChats` (discriminative/extraction vs generative tiering, the Graphiti convention — discriminative passes are short-verdict calls that a cheap model serves; the passes that author memory bodies keep the main model's quality).
 
-- Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical); both None without `[llm.chat]` = no dream.
+- Invariant: **small is Some iff main is Some** — unconfigured, or configured but invalid (single warn), small falls back to the main client's same Arc instance (zero drift: not configuring it is byte-identical); both None without `[llm.chat]` — the LLM-level dream stages stay off while the rule-only stages keep running.
 
 | pass | client |
 |---|---|

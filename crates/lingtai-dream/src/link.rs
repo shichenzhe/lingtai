@@ -219,7 +219,7 @@ fn warn_no_embedder_once() {
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             "dream link 空转：未配置 llm.embedding（无候选源，整体 skip；\
-             单次提示，配置后重启生效）"
+             单次提示，配置后下一轮自动生效）"
         );
     }
 }

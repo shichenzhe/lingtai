@@ -290,7 +290,7 @@ fn warn_no_chat_once() {
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!(
             "dream entity 空转：未配置 llm.chat（三元组抽取器缺席，整体 skip；\
-             单次提示，配置后重启生效）"
+             单次提示，配置后下一轮自动生效）"
         );
     }
 }

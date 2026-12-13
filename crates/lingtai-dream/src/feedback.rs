@@ -22,7 +22,7 @@
 //!   隔离动作的轮次不落 `dream.feedback` 报告事件。
 //!
 //! 报告事件 `dream.feedback`（payload quarantined/scanned）**不进**
-//! `DREAM_EVENT_KINDS` 五键数组（accept-m7 冻结面不动）；webhook 与
+//! `DREAM_EVENT_KINDS` 六键数组（accept-m7 冻结面不动）；webhook 与
 //! events 面仍可按 kind 订阅/读取。
 
 use std::sync::Arc;
