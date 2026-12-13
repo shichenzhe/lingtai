@@ -11,10 +11,13 @@
 
 use clap::Parser;
 
+use commands::session::flush::FlushArgs;
+
 use cli::args::{
     Cli, Command, DoctorArgs, HandoffCommand, InstallArgs, MemoryCommand, SessionCommand,
     UninstallArgs,
 };
+use cli::commands;
 
 mod cli;
 mod config;
@@ -83,6 +86,22 @@ fn main() -> anyhow::Result<()> {
         Command::Session {
             command: SessionCommand::Ingest(args),
         } => cli::commands::session::ingest::execute(args)?,
+        Command::Session {
+            command:
+                SessionCommand::Flush {
+                    enqueue,
+                    spawn,
+                    drain,
+                    status,
+                    config,
+                },
+        } => cli::commands::session::flush::execute(FlushArgs {
+            enqueue,
+            spawn,
+            drain,
+            status,
+            config,
+        })?,
         Command::Embed(args) => cli::commands::embed::execute(args)?,
         Command::Skills(args) => cli::commands::skills::execute(args)?,
         Command::Due(args) => cli::commands::due::execute(args)?,

@@ -44,7 +44,7 @@ pub enum Command {
         #[command(subcommand)]
         command: MemoryCommand,
     },
-    /// 底账域命令组：ingest（transcripts 会话采集导入）
+    /// 底账域命令组：ingest（transcripts 会话采集导入）、flush（会话结束 hook 的待发队列）
     Session {
         #[command(subcommand)]
         command: SessionCommand,
@@ -97,11 +97,30 @@ pub enum MemoryCommand {
     Export(ExportArgs),
 }
 
-/// 底账域子命令（transcripts 会话采集导入）。
+/// 底账域子命令（transcripts 会话采集导入、会话结束 hook 的待发队列）。
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
     /// Agent session 历史导入（多 Agent 采集；--dry-run 只打印摘要）
     Ingest(IngestArgs),
+    /// 会话结束 hook 的待发队列（登记 / 唤起后台投递 / 前台投递 / 看状态）
+    Flush {
+        /// 供 hook 调用：读 stdin 的 hook JSON、登记、起后台投递，随即退出
+        #[arg(long, conflicts_with_all = ["spawn", "drain", "status"])]
+        enqueue: bool,
+        /// 起后台投递后立即返回（供 session-start hook 与手工触发）
+        #[arg(long, conflicts_with_all = ["drain", "status"])]
+        spawn: bool,
+        /// 前台投递到队列空或被鉴权 / 瞬时失败截断，打一行摘要（排障与定时任务）
+        #[arg(long, conflicts_with = "status")]
+        drain: bool,
+        /// 打印待发数、失败数、最旧一条的登记时间（不带任何开关时也是它）
+        #[arg(long)]
+        status: bool,
+        /// 客户端配置文件路径（缺省 ~/.lingtai/config.toml；--spawn 原样带给后台
+        /// 投递进程，--enqueue 是 hook 路径、不读客户端配置）
+        #[arg(long, conflicts_with_all = ["enqueue", "status"])]
+        config: Option<PathBuf>,
+    },
 }
 
 /// config 子命令（key 不带 section 前缀，固定写 [client] section）
@@ -368,8 +387,8 @@ pub struct GenerateArgs {
     pub scope: Option<String>,
     /// 项目共享段 slug（仅 agents-md / claude-md
     /// 生效——拉 `scope=project:<slug>` 的 semantic/procedural 追加
-    /// 项目共享两节；缺省 basename $PWD，与 hooks session-end 的
-    /// project 列同口径）
+    /// 项目共享两节；缺省 basename $PWD——会话底账的 project 列取会话
+    /// 首条消息 cwd 的目录名，会话在项目根启动时两者相同）
     #[arg(long)]
     pub project: Option<String>,
     /// 交接单注入路由键 machine（仅 agents-md / claude-md
@@ -1885,5 +1904,46 @@ mod tests {
         }
         // 非法格式值拒绝（ValueEnum 列举合法值）
         assert!(Cli::try_parse_from(["lingtai", "memory", "import", "--format", "yaml"]).is_err());
+    }
+
+    /// `session flush` 的旗标互斥与 `--config` 的作用面：`--enqueue` 是 hook
+    /// 路径、不读客户端配置，与 `--config` 互斥；`--spawn` 带 `--config`
+    /// 合法（原样传给后台投递进程）。
+    #[test]
+    fn session_flush_flags_and_config_scope() {
+        use SessionCommand::Flush;
+        let parse =
+            |args: &[&str]| Cli::try_parse_from(["lingtai", "session", "flush"].iter().chain(args));
+        let flags = |cli: Cli| match cli.command {
+            Command::Session {
+                command:
+                    Flush {
+                        enqueue,
+                        spawn,
+                        drain,
+                        status,
+                        config,
+                    },
+            } => (enqueue, spawn, drain, status, config),
+            other => panic!("应解析为 Session(Flush)，实际 {other:?}"),
+        };
+        assert_eq!(
+            flags(parse(&[]).unwrap()),
+            (false, false, false, false, None),
+            "不带开关 = 看状态"
+        );
+        assert_eq!(
+            flags(parse(&["--spawn", "--config", "/x/lt.toml"]).unwrap()),
+            (false, true, false, false, Some("/x/lt.toml".into()))
+        );
+        for bad in [
+            &["--enqueue", "--drain"][..],
+            &["--spawn", "--drain"][..],
+            &["--enqueue", "--status"][..],
+            &["--status", "--config", "/x/lt.toml"][..],
+            &["--enqueue", "--config", "/x/lt.toml"][..],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?} 应当互斥");
+        }
     }
 }

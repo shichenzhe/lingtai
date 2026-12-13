@@ -26,7 +26,7 @@ use crate::cli::i18n::{ct, ctf};
 use crate::config::settings::{resolve_client, resolve_vision};
 
 /// 单请求整体超时（transcript 单段 ≤24k chars，够用）。
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 导入报告（stdout 一行摘要的数据面；`requests` = 实际 POST 数）。
 #[derive(Debug, Default, PartialEq)]
@@ -76,6 +76,79 @@ pub(crate) struct VisionCtx<'a> {
     pub cache_dir: Option<&'a Path>,
     /// session 图像原料落盘目录（M102；缺省 `~/.lingtai/imgraw`）。
     pub raw_dir: Option<&'a Path>,
+}
+
+/// 图片描述栈：配了 `[llm.vision]` 才在场（配置无效 warn 后跳过不阻断）。
+/// docs 内嵌 md 图与 session JSONL 占位行两面共用——会话结束 hook 的投递
+/// 与 `session ingest` 写同一批行，这一步必须一致。
+pub(crate) struct VisionStack {
+    chat: VisionChatClient,
+    cache: lingtai_ingest::vision::ImgDescCache,
+    /// session 图像原料落盘目录。
+    raw_dir: PathBuf,
+}
+
+fn home_subdir(name: &str) -> PathBuf {
+    dirs::home_dir()
+        .map(|h| h.join(".lingtai").join(name))
+        .unwrap_or_else(|| PathBuf::from(".lingtai").join(name))
+}
+
+impl VisionStack {
+    pub(crate) fn new(v: &VisionCtx<'_>) -> Option<Self> {
+        let chat = match lingtai_llm::ChatClient::new(v.cfg) {
+            Ok(c) => VisionChatClient(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
+                return None;
+            }
+        };
+        let cache = lingtai_ingest::vision::ImgDescCache::new(
+            v.cache_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home_subdir("imgcache")),
+        );
+        let raw_dir = v
+            .raw_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home_subdir("imgraw"));
+        Some(Self {
+            chat,
+            cache,
+            raw_dir,
+        })
+    }
+
+    /// session JSONL 的占位行回填（原料经 RawSegment.images 回流），返回
+    /// （描述成功数, 失败数）；全链 fail-open。
+    pub(crate) async fn describe_session_images(
+        &self,
+        raws: &mut [lingtai_ingest::adapter::RawSegment],
+    ) -> (usize, usize) {
+        let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
+            raws,
+            &self.raw_dir,
+            Some(&self.chat),
+            Some(&self.cache),
+        )
+        .await;
+        (ok, fail)
+    }
+
+    /// docs 消息的占位行替换，返回（新文本, 成功数, 失败数）。
+    pub(crate) async fn describe_md_images(
+        &self,
+        text: String,
+        md_dir: &Path,
+    ) -> (String, usize, usize) {
+        lingtai_ingest::vision::describe_md_images(
+            &text,
+            md_dir,
+            Some(&self.chat),
+            Some(&self.cache),
+        )
+        .await
+    }
 }
 
 /// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
@@ -181,6 +254,90 @@ fn summary_line(rep: &ImportReport, agent: &str, dry_run: bool) -> String {
         ));
     }
     summary
+}
+
+/// 段 → capture 请求体（ingest 与 session flush 共用；owner 不发送——
+/// 服务端身份面）。
+pub(crate) fn segment_body(machine: &str, seg: &IngestSegment) -> serde_json::Value {
+    json!({
+        "kind": "transcript",
+        "payload": {
+            "machine": machine,
+            "project": seg.project,
+            "session_id": seg.session_id,
+            "agent": seg.agent,
+            "content": seg.content,
+            "at": seg.at,
+        }
+    })
+}
+
+/// 解析结果 → 段列表：时间过滤（时间戳非法或缺失的消息跳过——时间保真
+/// 链断，不猜）→ 逐条脱敏 → 切段。图片描述由调用方在此之前做。
+pub(crate) fn to_segments(
+    ad: &dyn AgentAdapter,
+    raws: Vec<lingtai_ingest::adapter::RawSegment>,
+    redactor: &mut Redactor,
+    st: &mut IngestStats,
+) -> Vec<IngestSegment> {
+    let mut out = Vec::new();
+    for raw in raws {
+        // (role, text, ts_raw) → (user, ts_raw, ts, text)；ts 非法/缺失的消息跳过
+        // （时间保真链断——不猜，与 claude-code adapter 的 timestamp 必需口径一致）
+        let msgs: Vec<_> = raw
+            .messages
+            .into_iter()
+            .filter_map(|(role, text, ts_raw)| {
+                let user = matches!(role, Role::User);
+                let ts = chrono::DateTime::parse_from_rfc3339(&ts_raw)
+                    .ok()?
+                    .with_timezone(&chrono::Utc);
+                Some((user, ts_raw, ts, text))
+            })
+            .collect();
+        // 逐条脱敏 → RawMsg → 切段
+        let msgs = msgs
+            .into_iter()
+            .map(|(user, ts_raw, ts, text)| lingtai_ingest::extract::RawMsg {
+                user,
+                ts_raw,
+                ts,
+                text: redactor.scrub(&text),
+            })
+            .collect::<Vec<_>>();
+        st.messages += msgs.len();
+        out.extend(segment_session(
+            ad.agent(),
+            &raw.project,
+            &raw.session_key,
+            msgs,
+            st,
+        ));
+    }
+    out
+}
+
+/// 两个采集面（`session ingest`、会话结束 hook 的投递）共用的上送客户端：
+/// 共享 http 构造器 + 同一超时 + 鉴权头。
+pub(crate) fn capture_client(auth: Option<&str>) -> Result<reqwest::Client> {
+    lingtai_llm::http::lingtai_client()
+        .timeout(HTTP_TIMEOUT)
+        .default_headers(lingtai_mcp::auth_headers(auth))
+        .build()
+        .context("构造 HTTP 客户端失败")
+}
+
+/// [`to_segments`] 的自带计数形态（没有图片描述这一步；session flush 用）。
+pub(crate) fn segments_of(
+    ad: &dyn AgentAdapter,
+    raws: Vec<lingtai_ingest::adapter::RawSegment>,
+) -> (Vec<IngestSegment>, IngestStats) {
+    let mut redactor = Redactor::new();
+    let mut st = IngestStats::default();
+    let segs = to_segments(ad, raws, &mut redactor, &mut st);
+    st.segments = segs.len();
+    st.redacted = redactor.hits.clone();
+    (segs, st)
 }
 
 /// `--follow` 的持续采集循环：每轮 [`run_import_with`] 后把**本轮开始
@@ -298,38 +455,9 @@ pub(crate) async fn run_import_with(
     // --follow 的水位线是纳秒级时刻
     let since_sys = since_ts.map(std::time::SystemTime::from);
 
-    // 本地图片描述器（docs 内嵌 md 图 M93 + session JSONL 占位行 M102
-    // 两面共用）——仅配置 `llm.vision` 时在场（未配置 → None，行为
-    // 零漂移）；配置无效（base_url 不可解析等）warn 后跳过不阻断。
-    // 描述缓存缺省 ~/.lingtai/imgcache（原图 sha256 键）；session 原料
-    // 缺省 ~/.lingtai/imgraw。
-    let imgraw_dir: PathBuf = vision
-        .as_ref()
-        .and_then(|v| v.raw_dir)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .map(|h| h.join(".lingtai").join("imgraw"))
-                .unwrap_or_else(|| PathBuf::from(".lingtai/imgraw"))
-        });
-    let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> = vision
-        .and_then(|v| match lingtai_llm::ChatClient::new(v.cfg) {
-            Ok(c) => {
-                let dir = v.cache_dir.map(Path::to_path_buf).unwrap_or_else(|| {
-                    dirs::home_dir()
-                        .map(|h| h.join(".lingtai").join("imgcache"))
-                        .unwrap_or_else(|| PathBuf::from(".lingtai/imgcache"))
-                });
-                Some((
-                    VisionChatClient(c),
-                    lingtai_ingest::vision::ImgDescCache::new(dir),
-                ))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
-                None
-            }
-        });
+    // 本地图片描述器（docs 内嵌 md 图与 session JSONL 占位行两面共用）——
+    // 仅配置 `llm.vision` 时在场（未配置 → None，行为零漂移）
+    let docs_vision = vision.as_ref().and_then(VisionStack::new);
 
     // 发现 + 解析 + 切段（文件级失败计 skipped 不阻断整轮）
     let mut files: Vec<SessionFile> = Vec::new();
@@ -346,70 +474,35 @@ pub(crate) async fn run_import_with(
         match ad.parse(f) {
             Ok(mut raws) => {
                 st.files += 1;
-                // session JSONL 占位行回填（M102 R4-D2，非 docs agent：
-                // 原料经 RawSegment.images 回流）——与 docs 同位（脱敏
-                // 切段前），全链 fail-open
+                // session JSONL 占位行回填（非 docs agent：原料经
+                // RawSegment.images 回流）——与 docs 同位（脱敏切段前），
+                // 全链 fail-open
                 if ad.agent() != "docs"
-                    && let Some((vc, cache)) = &docs_vision
+                    && let Some(v) = &docs_vision
                 {
-                    let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
-                        &mut raws,
-                        &imgraw_dir,
-                        Some(vc),
-                        Some(cache),
-                    )
-                    .await;
+                    let (ok, fail) = v.describe_session_images(&mut raws).await;
                     st.images_described += ok;
                     st.images_failed += fail;
                 }
                 for mut raw in raws {
                     // docs 消息先过图片描述（占位行替换，fail-open 计数），
                     // 再进时间过滤/脱敏/切段——描述文本与原文走同一条后续链
-                    if let Some((vc, cache)) = &docs_vision {
+                    if let Some(v) = &docs_vision {
                         let mut msgs = Vec::with_capacity(raw.messages.len());
                         for (role, text, ts) in raw.messages.drain(..) {
-                            let (t2, ok, fail) = lingtai_ingest::vision::describe_md_images(
-                                &text,
-                                f.path.parent().unwrap_or(Path::new("")),
-                                Some(vc),
-                                Some(cache),
-                            )
-                            .await;
+                            let (t2, ok, fail) = v
+                                .describe_md_images(text, f.path.parent().unwrap_or(Path::new("")))
+                                .await;
                             st.images_described += ok;
                             st.images_failed += fail;
                             msgs.push((role, t2, ts));
                         }
                         raw.messages = msgs;
                     }
-                    // (role, text, ts_raw) → (user, ts_raw, ts, text)；ts 非法/缺失的消息跳过
-                    // （时间保真链断——不猜，与 claude-code adapter 的 timestamp 必需口径一致）
-                    let msgs: Vec<_> = raw
-                        .messages
-                        .into_iter()
-                        .filter_map(|(role, text, ts_raw)| {
-                            let user = matches!(role, Role::User);
-                            let ts = chrono::DateTime::parse_from_rfc3339(&ts_raw)
-                                .ok()?
-                                .with_timezone(&chrono::Utc);
-                            Some((user, ts_raw, ts, text))
-                        })
-                        .collect();
-                    // 逐条脱敏 → RawMsg → 切段
-                    let msgs = msgs
-                        .into_iter()
-                        .map(|(user, ts_raw, ts, text)| lingtai_ingest::extract::RawMsg {
-                            user,
-                            ts_raw,
-                            ts,
-                            text: redactor.scrub(&text),
-                        })
-                        .collect::<Vec<_>>();
-                    st.messages += msgs.len();
-                    all_segments.extend(segment_session(
-                        ad.agent(),
-                        &raw.project,
-                        &raw.session_key,
-                        msgs,
+                    all_segments.extend(to_segments(
+                        ad.as_ref(),
+                        vec![raw],
+                        &mut redactor,
                         &mut st,
                     ));
                 }
@@ -445,25 +538,11 @@ pub(crate) async fn run_import_with(
 
     // 落库：逐段 POST /api/capture（kind=transcript，payload 带 at；
     // owner 不发送——服务端身份面）
-    let http = lingtai_llm::http::lingtai_client()
-        .timeout(HTTP_TIMEOUT)
-        .default_headers(lingtai_mcp::auth_headers(auth))
-        .build()
-        .context("构造 HTTP 客户端失败")?;
+    let http = capture_client(auth)?;
     let machine = machine_name();
     let url = base.join("/api/capture").context("join /api/capture")?;
     for seg in &all_segments {
-        let body = json!({
-            "kind": "transcript",
-            "payload": {
-                "machine": machine,
-                "project": seg.project,
-                "session_id": seg.session_id,
-                "agent": seg.agent,
-                "content": seg.content,
-                "at": seg.at,
-            }
-        });
+        let body = segment_body(&machine, seg);
         let resp = http
             .post(url.clone())
             .json(&body)

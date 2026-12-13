@@ -454,6 +454,23 @@ fn claude_hooks_prefix(home: &Path) -> String {
     format!("{}/", claude_hooks_dir(home).display())
 }
 
+/// 已装 hook 脚本与内嵌版本逐字节比对，不一致的各给一行提示（没装的、
+/// 一致的都不提）。手工拷了新脚本而二进制没换时，新脚本调不到
+/// `session flush`，采集会静默停掉——由 doctor 指出来。
+pub(crate) fn claude_hook_drift_lines(home: &Path) -> Vec<String> {
+    let dir = claude_hooks_dir(home);
+    CLAUDE_HOOK_SCRIPTS
+        .iter()
+        .filter(|(name, src)| {
+            fs::read(dir.join(name)).is_ok_and(|installed| installed != src.as_bytes())
+        })
+        .map(|(name, _)| {
+            let path = dir.join(name).display().to_string();
+            ctf("doctor.hook_drift", &[("path", &path)])
+        })
+        .collect()
+}
+
 /// 单条内层 hook 是否为我们的条目：取 command，剥掉可选的 `bash ` 前缀后
 /// 比对路径部分是否以 `<hooks_dir>/` 开头（前缀含尾随分隔符，见
 /// claude_hooks_prefix）。我们写入的 command 形如 `bash <hooks_dir>/<脚本>.sh`，
@@ -1872,5 +1889,25 @@ exit 0
         assert!(!home.join(".lingtai").exists());
         assert!(!home.join(".gemini").exists());
         assert!(!home.join(".config").exists());
+    }
+
+    /// 手工拷了新脚本而二进制没换（或反过来）：新脚本调不到 `session flush`，
+    /// 采集会静默停掉——doctor 要能指出来。没装的、与内嵌一致的都不提。
+    #[test]
+    fn hook_drift_names_only_installed_scripts_that_differ() {
+        let (_d, home) = td();
+        assert!(claude_hook_drift_lines(&home).is_empty(), "没装 → 不提");
+        let dir = claude_hooks_dir(&home);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("session-end.sh"),
+            "#!/usr/bin/env bash\necho old\n",
+        )
+        .unwrap();
+        fs::write(dir.join("session-start.sh"), HOOK_SESSION_START).unwrap();
+        let lines = claude_hook_drift_lines(&home);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let path = dir.join("session-end.sh").display().to_string();
+        assert!(lines[0].contains(&path), "{lines:?}");
     }
 }

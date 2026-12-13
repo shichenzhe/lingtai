@@ -46,6 +46,10 @@ rpassword = "7"
 # 缺省 zh=现状零漂移，薄封装见 src/cli/i18n.rs——进程级单语言走
 # set_locale + ct 显式 locale 双保险）
 rust-i18n = "4"
+# session flush：投递进程的排他文件锁（单实例保证；版本已在 Cargo.lock）
+fs4 = "0.8"
+# session flush：待发记录的文件名（会话文件路径的摘要）
+sha2.workspace = true
 
 [dev-dependencies]
 # 批 13b T4（D-1 甲）：测试夹具 `Lingtai::open*` 构造面（bin_e2e/cli_e2e/

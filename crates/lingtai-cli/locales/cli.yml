@@ -260,3 +260,23 @@ eval.note_skipped:
 handoff.inbox_more:
   zh: '共 %{n} 张活跃交接单未列出，完整清单用 MCP 工具 handoff_list 查看。'
   en: '%{n} more active handoff notes are not listed — call the handoff_list tool for the full list.'
+
+# ---- session flush（会话结束 hook 的待发队列）----
+flush.summary:
+  zh: '会话待发队列：已投递 %{delivered} 份会话（%{segments} 段），挪进 failed/ %{failed} 条，转送旧版待发文件 %{legacy} 条，仍在待发 %{pending} 条。'
+  en: 'session spool: delivered %{delivered} session(s) (%{segments} segment(s)), %{failed} moved to failed/, %{legacy} legacy outbox file(s) relayed, %{pending} still pending.'
+flush.status:
+  zh: '会话待发队列：待发 %{pending} 条，失败 %{failed} 条，最旧一条登记于 %{oldest}。'
+  en: 'session spool: %{pending} pending, %{failed} failed, the oldest enqueued at %{oldest}.'
+flush.busy:
+  zh: '另一个投递进程正在跑，本次不重复投递。'
+  en: 'another drainer is running; this run does nothing.'
+doctor.hook_drift:
+  zh: '提示：已装的 hook 脚本 %{path} 与当前版本不一致——重跑 lingtai install claude-code 更新。'
+  en: 'note: the installed hook script %{path} differs from this version — run lingtai install claude-code again to update.'
+doctor.spool:
+  zh: '提示：会话待发队列里有 %{pending} 条待发、%{failed} 条投递失败——看 lingtai session flush。failed/ 里的待发记录挪回 pending/ 即可重送；旧版待发文件（session-end-*.json）没留会话原文，重送不了，要补这份会话用 lingtai session ingest。'
+  en: 'note: the session outbox has %{pending} pending and %{failed} failed deliveries — see lingtai session flush. Move a failed record from failed/ back to pending/ to resend it; legacy outbox files (session-end-*.json) keep no session text and cannot be resent — backfill those with lingtai session ingest.'
+doctor.spool_unreadable:
+  zh: '提示：会话待发队列读不出来（%{error}）——看 ~/.lingtai/spool/ 的属主与权限。'
+  en: 'note: the session outbox cannot be read (%{error}) — check the owner and permissions of ~/.lingtai/spool/.'
