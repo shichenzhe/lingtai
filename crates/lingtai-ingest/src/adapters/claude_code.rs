@@ -51,6 +51,13 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "session".to_string());
         let raw = std::fs::read_to_string(&file.path)?;
+        Ok(vec![self.parse_text(&raw, &session_key, &project)])
+    }
+}
+
+impl ClaudeCodeAdapter {
+    /// 从 JSONL 文本解析（没有源文件的场合——session flush 转送存量待发文件）。
+    pub fn parse_text(&self, raw: &str, session_key: &str, project: &str) -> RawSegment {
         let mut messages = Vec::new();
         let mut images = Vec::new();
         for line in raw.lines() {
@@ -86,12 +93,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
             }
             messages.push((role, text, ts.to_string()));
         }
-        Ok(vec![RawSegment {
-            session_key,
-            project,
+        RawSegment {
+            session_key: session_key.to_string(),
+            project: project.to_string(),
             messages,
             images,
-        }])
+        }
     }
 }
 
@@ -466,5 +473,31 @@ not-json-at-all
     fn registry_serves_claude_code() {
         let ad = registry("claude-code").unwrap();
         assert_eq!(ad.agent(), "claude-code");
+    }
+
+    /// `parse_text` 与 `parse`（读文件）对同一份内容给出同一个原始段——
+    /// session flush 转送存量待发文件时没有源文件，靠它走同一条解析。
+    #[test]
+    fn parse_text_matches_parse_on_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s1.jsonl");
+        let raw = concat!(
+            r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","cwd":"/w/lingtai","message":{"content":"hi"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-13T01:00:05.000Z","message":{"content":"hello"}}"#,
+            "\n",
+            "not json\n",
+        );
+        std::fs::write(&p, raw).unwrap();
+        let ad = ClaudeCodeAdapter;
+        let file = SessionFile {
+            path: p.clone(),
+            project: Some("proj".into()),
+            rel_path: None,
+            mtime_secs: 0,
+            size: 0,
+        };
+        let via_file = ad.parse(&file).unwrap();
+        assert_eq!(via_file, vec![ad.parse_text(raw, "s1", "proj")]);
     }
 }
