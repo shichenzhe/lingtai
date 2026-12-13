@@ -773,7 +773,7 @@ fn purge_user_data_full_scope_transcripts_handoffs_and_idempotent() {
 /// dream_state per-owner 水位键（两档均清——L0 摘要与水位都随 owner
 /// 走，不分档）：u1 键族零残留（enc:o:<u> 精确 + `:t:` 会话子键 +
 /// pf/lk/ent:o:<u>）；他人（u2 / 前缀边界 u11）与团队命名空间
-/// （pf:o:team:eng 等）及非 per-owner 族（decay_cursor 全局游标）
+/// （pf:o:team:eng 等）及非 per-owner 族（feedback_cursor 全局游标）
 /// 保留；幂等重跑零残留照旧。与 pg.rs harness 同族用例逐断言等价。
 #[test]
 fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
@@ -806,7 +806,7 @@ fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
     s.set_dream_state("pf:o:team:eng", "wm-team").unwrap();
     s.set_dream_state("lk:o:team:eng", "wm-team").unwrap();
     s.set_dream_state("ent:o:team:eng", "wm-team").unwrap();
-    s.set_dream_state("decay_cursor", "01ABC").unwrap();
+    s.set_dream_state("feedback_cursor", "01ABC").unwrap();
 
     let assert_residue = |stage: &str| {
         assert!(
@@ -842,7 +842,7 @@ fn purge_user_data_clears_gen_cache_and_dream_state_owner_keys() {
             ("pf:o:team:eng", "wm-team"),
             ("lk:o:team:eng", "wm-team"),
             ("ent:o:team:eng", "wm-team"),
-            ("decay_cursor", "01ABC"),
+            ("feedback_cursor", "01ABC"),
         ] {
             assert_eq!(
                 s.get_dream_state(k).unwrap().as_deref(),

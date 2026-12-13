@@ -28,12 +28,14 @@ pub const EVENT_DREAM_ENCODE: &str = "dream.encode";
 pub const EVENT_DREAM_AUDIT: &str = "dream.audit";
 pub const EVENT_DREAM_UPGRADE: &str = "dream.upgrade";
 pub const EVENT_DREAM_MERGE: &str = "dream.merge";
+// pass 已退役：常量留给存量事件与只读目录
 pub const EVENT_DREAM_DECAY: &str = "dream.decay";
 pub const EVENT_DREAM_PROFILE: &str = "dream.profile";
 pub const EVENT_DREAM_LINK: &str = "dream.link";
 pub const EVENT_DREAM_ENTITY: &str = "dream.entity";
 pub const EVENT_DREAM_FEEDBACK: &str = "dream.feedback";
 pub const EVENT_DREAM_PROMOTE: &str = "dream.promote";
+// pass 已退役：常量留给存量事件与只读目录
 pub const EVENT_DREAM_QUALITY: &str = "dream.quality";
 
 #[cfg(test)]

@@ -29,9 +29,8 @@ pub trait StoreBackend: Send + Sync {
     /// T == at(vK) → v_{K+1} 形态；T < at(v1) → v1 初态），以快照 at 为
     /// 权威序。返回二元组：快照命中 → `Some((Memory, Some(version_no)))`
     /// （version_no 供 REST 面 as_of_version 键）；当前行 →
-    /// `Some((Memory, None))`；未知 id → `None`。盲区：confidence 的
-    /// decay 软级直写不进链；last_accessed_at 排除出语义
-    /// （快照偶然值如实带回）。
+    /// `Some((Memory, None))`；未知 id → `None`。盲区：last_accessed_at
+    /// 排除出语义（快照偶然值如实带回）。
     async fn get_memory_as_of(
         &self,
         id: &str,
@@ -482,8 +481,9 @@ pub trait StoreBackend: Send + Sync {
     ///   计入 counts——tombstone 十一键保持冻结形态）：gen_cache 的
     ///   `l0:o=<u>:` 前缀族（L0 摘要 = LLM 派生个人内容）+ dream_state
     ///   per-owner 键（`enc:o:<u>` 精确 ∪ `:t:` 会话子键前缀 / `pf:o:<u>`
-    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（decay_cursor
-    ///   等全局键、记忆 id 键族）与 owner 迁移前遗留键不清。
+    ///   / `lk:o:<u>` / `ent:o:<u>` 精确）；非 per-owner 族（全局游标键如
+    ///   feedback_cursor、历史遗留的 decay_cursor、记忆 id 键族）与
+    ///   owner 迁移前遗留键不清。
     async fn purge_user_data(
         &self,
         username: &str,

@@ -42,7 +42,7 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
         }
         None => {
-            tracing::warn!("dream LLM 五级将跳过：未配置 llm.chat（衰减级无 LLM 依赖，照常运行）")
+            tracing::warn!("dream LLM 五级将跳过：未配置 llm.chat（链接级降级纯规则边、需嵌入器）")
         }
     }
     match &cfg.llm.embedding {
@@ -228,8 +228,8 @@ pub(crate) async fn effective_auth_identities(
 
 /// 启动服务：按 `[storage]` 工厂开门面（缺省 sqlite / postgres 显式，
 /// ）→ 组装 router → `axum::serve`；后台 `tokio::spawn` 备份循环与
-/// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、衰减级
-/// 照常运行）。
+/// dream 调度器（未配置 llm.chat 时 LLM 五级单次 warn 后跳过、链接级降级
+/// 纯规则边；连嵌入器也没有则整体不进循环）。
 /// 优雅退出：SIGINT/SIGTERM → 停止接入新请求、在途请求排空
 /// （`SHUTDOWN_DRAIN_SECS` 超时后放弃等待强退——runtime 收尾切断连接）；
 /// 排空完成或超时后 `run` 返回，进程以退出码 0 结束。排空期内第二个

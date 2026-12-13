@@ -1013,12 +1013,13 @@ fn llm_log_path_chat_only() {
 #[test]
 fn llm_log_path_none_configured() {
     let out = capture_llm_log(&llm_cfg(false, false));
-    // M7 起：无 chat 只关 LLM 五级（M12 画像级加入），衰减级（纯规则）照常运行
+    // 无 chat 只关 LLM 五级；链接级降级纯规则边（需嵌入器）
     assert!(
         out.contains("dream LLM 五级将跳过：未配置 llm.chat"),
         "{out}"
     );
-    assert!(out.contains("衰减级无 LLM 依赖"), "{out}");
+    assert!(out.contains("链接级降级纯规则边"), "{out}");
+    assert!(out.contains("需嵌入器"), "{out}");
     assert!(out.contains("向量召回关闭：未配置 llm.embedding"), "{out}");
     assert!(!out.contains("ready"), "{out}");
 }
@@ -3084,8 +3085,8 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         .unwrap();
     lt.store.upsert_vector(&a.id, 2, &[0.3, 0.4]).await.unwrap();
 
-    // dream 事件回放语料：encode 两条（最新生效）、decay 一条（退役后的
-    // 存量事件，证明退役键不回放）、其余四级无
+    // dream 事件回放语料：encode 两条（最新生效）、decay 与 quality 各
+    // 一条（退役后的存量事件，证明退役键不回放）、其余三级无
     let dream_ev = |kind: &str, payload: serde_json::Value| NewEvent {
         kind: kind.into(),
         actor: "dream".into(),
@@ -3110,6 +3111,13 @@ async fn stats_endpoint_counts_dream_replay_and_tail() {
         .append_event(&dream_ev(
             lingtai_dream::EVENT_DREAM_DECAY,
             serde_json::json!({"soft_decayed": 1, "hard_proposed": 0, "skipped_floor": 2}),
+        ))
+        .await
+        .unwrap();
+    lt.store
+        .append_event(&dream_ev(
+            lingtai_dream::EVENT_DREAM_QUALITY,
+            serde_json::json!({"sampled": 1}),
         ))
         .await
         .unwrap();

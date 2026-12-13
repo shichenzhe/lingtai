@@ -10,13 +10,13 @@
 //!   **distinct actors** 去重计数（防单点围剿——反馈本身是不可信输入），
 //!   计数 ≥ `rejected_floor` 且 actors ≥ `actors_floor` 才隔离；
 //! - **动作**：仅 Active 行（pending 本就待审、conflict/archived 已处理
-//!   ——状态过滤天然幂等，与 decay 硬提议同款）；置 conflict（reason
+//!   ——状态过滤天然幂等）；置 conflict（reason
 //!   `feedback quarantine: ` 前缀）+ conflicts 行（kind 复用
 //!   `AuditUnverifiable`——避免 kind CHECK 枚举的双后端迁移线；来源
 //!   判别走 `conflicts.opened` payload additive 键 `trigger:"feedback"`，
 //!   audit 分支不带该键）；
-//! - **滞回**：游标增量消费（`feedback_cursor` 水位，失败游标不动——
-//!   decay 同口径）；resolve 恢复后旧信号已消费，须新窗口重新达阈才
+//! - **滞回**：游标增量消费（`feedback_cursor` 水位，失败游标不动）；
+//!   resolve 恢复后旧信号已消费，须新窗口重新达阈才
 //!   再隔离（防拉锯）；
 //! - **稳态安静**：`rejected_floor = 0` 整级关闭（零漂移缺省）；无
 //!   隔离动作的轮次不落 `dream.feedback` 报告事件。
@@ -30,10 +30,10 @@ use std::sync::Arc;
 use lingtai_memory::Lingtai;
 use lingtai_types::model::{ConflictKind, NewConflict, NewEvent};
 
-/// dream_state 表中的反馈级游标键（decay_cursor 同模式）：值为已消费至
+/// dream_state 表中的反馈级游标键：值为已消费至
 /// 的 event id（ULID）；空串 = 从头消费（初始态）。
 pub const FEEDBACK_CURSOR_KEY: &str = "feedback_cursor";
-/// 隔离落款前缀（decay candidate 同模式）：`feedback quarantine: `——
+/// 隔离落款前缀：`feedback quarantine: `——
 /// 人工可 grep 的幂等落款。
 const FEEDBACK_REASON_PREFIX: &str = "feedback quarantine: ";
 /// 每轮消费钳制（分批推进同款）：事件再多每轮也只消化一批。
@@ -155,7 +155,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
         }
         // 否决抑制（M101 A5-3）：版本链已有 `feedback quarantine: ` 落款 =
         // 曾隔离且被人工否决恢复（恢复后信号计数不变，无抑制则下轮立即
-        // 再隔离、否决无效）——整条跳过（decay already_proposed 同款）。
+        // 再隔离、否决无效）——整条跳过。
         if lt
             .versions_of(&m.id)
             .await?
@@ -237,7 +237,7 @@ pub async fn feedback_pass(lt: Arc<Lingtai>, cfg: &FeedbackCfg) -> anyhow::Resul
             }
         }
     }
-    // 报告事件：有实际动作才落（稳态安静，decay 同教义）
+    // 报告事件：有实际动作才落（稳态安静）
     if report.quarantined > 0 {
         let ev = NewEvent {
             kind: crate::EVENT_DREAM_FEEDBACK.to_string(),

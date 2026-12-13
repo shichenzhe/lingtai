@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn memo_key_format_owner_namespaced() {
         // M18 逐 owner 模式：ent:o:<owner>；与既有键族
-        //（enc:o:/pf:o:/lk:o:/decay_cursor/ug:/nm:/mj:/pv:/gv:）不撞
+        //（enc:o:/pf:o:/lk:o:/feedback_cursor/ug:/nm:/mj:/pv:/gv:）不撞
         assert_eq!(entity_memo_key("default"), "ent:o:default");
         assert_eq!(entity_memo_key("alice"), "ent:o:alice");
         assert_ne!(entity_memo_key("alice"), entity_memo_key("bob"));
