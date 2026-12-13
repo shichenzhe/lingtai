@@ -90,6 +90,9 @@ pub struct ParsedEntry {
     /// 触发记账（仅本家 mirror 读 `fired_at:`——导入还原
     /// 已触发状态，导入后不重复触发；他牌恒 None）。
     pub fired_at: Option<String>,
+    /// 业务发生时间（仅本家 mirror 读 `occurred_at:`——导出侧只在发生
+    /// 时间 ≠ 创建时间时写键；经 upsert 请求体透传，归一在写入面）。
+    pub occurred_at: Option<String>,
 }
 
 // ---- 嗅探 + 分派（spec §1） ----
@@ -265,6 +268,7 @@ fn parse_mem0(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         });
     }
     Ok(out)
@@ -446,6 +450,7 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
     // 闭环——fired 状态一并还原）
     let trigger_at = ts_field("trigger_at");
     let fired_at = ts_field("fired_at");
+    let occurred_at = ts_field("occurred_at");
     Ok(vec![ParsedEntry {
         title,
         body: body.trim().to_string(),
@@ -456,6 +461,7 @@ fn parse_mirror(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         expires_at,
         trigger_at,
         fired_at,
+        occurred_at,
     }])
 }
 
@@ -490,6 +496,7 @@ fn parse_cursor_rules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }])
 }
 
@@ -517,6 +524,7 @@ fn parse_windsurf(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
         expires_at: None,
         trigger_at: None,
         fired_at: None,
+        occurred_at: None,
     }])
 }
 
@@ -542,6 +550,7 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         }]);
     }
     Ok(sections
@@ -556,6 +565,7 @@ fn parse_clinerules(path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
             expires_at: None,
             trigger_at: None,
             fired_at: None,
+            occurred_at: None,
         })
         .collect())
 }
@@ -598,6 +608,7 @@ fn parse_agents_md(_path: &Path, content: &str) -> Result<Vec<ParsedEntry>> {
                 expires_at: None,
                 trigger_at: None,
                 fired_at: None,
+                occurred_at: None,
             });
         }
     }
@@ -859,6 +870,22 @@ created: 2026-11-27T00:00:00Z\nmodified: 2026-11-27T01:00:00Z\n---\n\n\
         let es = parse_mirror(Path::new("x.md"), legacy).unwrap();
         assert_eq!(es[0].trigger_at, None);
         assert_eq!(es[0].fired_at, None);
+    }
+
+    /// mirror 读回发生时间（export 逃生舱闭环——仅与创建时间不同时导出的
+    /// 可选键）；缺席 → None（他牌格式 / 旧导出零漂移）。
+    #[test]
+    fn mirror_reads_occurred_at() {
+        let md = "---\ntype: semantic\nscope: personal:hjx\n\
+                      occurred_at: 2024-03-12T01:00:00.000000000Z\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), md).unwrap();
+        assert_eq!(
+            es[0].occurred_at.as_deref(),
+            Some("2024-03-12T01:00:00.000000000Z")
+        );
+        let legacy = "---\ntype: episodic\n---\n\n正文\n";
+        let es = parse_mirror(Path::new("x.md"), legacy).unwrap();
+        assert_eq!(es[0].occurred_at, None, "旧导出不带该键");
     }
 
     // ---- cursor-rules ----

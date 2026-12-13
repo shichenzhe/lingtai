@@ -213,6 +213,7 @@ fn scope_dir(scope: &str) -> Option<String> {
 /// prospective 两键同族追加——`trigger_at`/
 /// `fired_at`（无 trigger 不出键——零漂移）；fired 状态一并导出，
 /// 导入还原后不重复触发（逃生舱闭环语义）。
+/// `occurred_at` 仅在发生时间 ≠ 创建时间时出键（mirror 读回透传）。
 pub fn memory_md(m: &Memory) -> String {
     let tags = serde_json::to_string(&m.tags).unwrap_or_else(|_| "[]".to_string());
     let sources = serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".to_string());
@@ -233,6 +234,13 @@ pub fn memory_md(m: &Memory) -> String {
         .as_deref()
         .map(|f| format!("fired_at: {f}\n"))
         .unwrap_or_default();
+    // 发生时间仅在 ≠ 创建时间时写键（相等 = 缺省语义，写键徒增噪声；
+    // 读回经 upsert 透传，往返保形）
+    let occurred_line = if m.occurred_at != m.created_at {
+        format!("occurred_at: {}\n", m.occurred_at)
+    } else {
+        String::new()
+    };
     format!(
         "---\n\
          type: {}\n\
@@ -243,7 +251,7 @@ pub fn memory_md(m: &Memory) -> String {
          sources: {}\n\
          created: {}\n\
          modified: {}\n\
-         {}{}{}\
+         {}{}{}{}\
          ---\n\n{}\n",
         m.type_.as_str(),
         m.scope,
@@ -256,6 +264,7 @@ pub fn memory_md(m: &Memory) -> String {
         expires_line,
         trigger_line,
         fired_line,
+        occurred_line,
         m.body
     )
 }
