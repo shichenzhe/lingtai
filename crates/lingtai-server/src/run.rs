@@ -42,7 +42,7 @@ pub fn log_llm_capabilities(cfg: &ServeConfig) {
             tracing::info!(model = %c.model, base_url = %c.base_url, "llm.chat ready");
         }
         None => {
-            tracing::warn!("dream LLM 四级将跳过：未配置 llm.chat")
+            tracing::warn!("dream LLM 五级将跳过：未配置 llm.chat")
         }
     }
     match &cfg.llm.embedding {

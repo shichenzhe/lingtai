@@ -88,7 +88,7 @@ impl DreamChats {
                 Ok(s) => {
                     tracing::info!(
                         model = %c.model, base_url = %c.base_url,
-                        "dream chat_small ready（判别/抽取六 pass 走小模型）"
+                        "dream chat_small ready（判别/抽取走小模型）"
                     );
                     Some(Arc::new(s))
                 }
@@ -231,7 +231,7 @@ pub fn spawn_dream_scheduler_with_chat_slot(
                     promote_confidence_floor,
                     generalize_confidence_floor,
                     promote_dedup_sim,
-                    // 判别小模型是否显式配置（additive；在场即六 pass
+                    // 判别小模型是否显式配置（additive；在场即判别/抽取
                     // 走 chat_small，缺省 fallback 主模型）
                     chat_small = chat_small_configured,
                     // encode prompt 覆盖是否配置（additive）
@@ -461,7 +461,7 @@ async fn dream_tick(st: DreamLoop) -> anyhow::Result<()> {
                 }
             }
             "profile" => {
-                // 画像级（第六级；逐 owner）：归并后
+                // 画像级（逐 owner）：归并后
                 // 同轮——owners 集各自聚合 `scope_of_owner(owner)` 库的
                 // user/feedback active 记忆归纳画像（profile=false 跳过；
                 // 输入水位未动的稳态轮 pass 内部安静返回全零报告）
