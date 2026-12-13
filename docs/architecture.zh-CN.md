@@ -1288,7 +1288,7 @@ devqa 数据集（218 条查询；实体库 2978 实体 / 2695 关系）两臂 Q
 **events 分级保留（v26 `idx_events_kind_at` 索引；PG v27）。**
 
 - events 表 append-only，仅两类受控变更（§3.1 / §8.1）：purge 匿名化 UPDATE 与这里的白名单 DELETE。`[events_retention]` 是**白名单制**：只有 `retire_days` 列入的 kind（kind → 天数；值为 0 = 该 kind 不清）会被删——表外的 kind（含未来新增的事件常量）永久保留。
-- 缺省：`enabled = true`、`interval_secs = 86400`（钳 ≥600）、`retire_days = {"memory.exposed": 30}`——缺省白名单只有 `memory.exposed` 30 天一项：该事件已退役、不再写入，缺省项只为把存量排空（升级后 30 天内清完；自定义过 `retire_days` 的部署整表替换、存量不自动清——现状即如此）。逐 kind 删 `at` 早于窗口的行（`WHERE kind = ? AND at < ?`，即复合索引的谓词）；`events.pruned` 事件（`{kind, deleted, before, retire_days}`，actor `retention`）**只在实际有删除的 kind 上**落——稳态安静。`enabled = false` = 不 spawn 循环；首个 tick 立即执行，启动即清掉已过窗口的存量。
+- 缺省：`enabled = true`、`interval_secs = 86400`（钳 ≥600）、`retire_days = {"memory.exposed": 30}`——缺省白名单只有 `memory.exposed` 30 天一项：该事件已退役、不再写入，缺省项只为把存量排空（升级后约 30 天内清完；自定义过 `retire_days` 的部署整表替换、存量不自动清——现状即如此）。逐 kind 删 `at` 早于窗口的行（`WHERE kind = ? AND at < ?`，即复合索引的谓词）；`events.pruned` 事件（`{kind, deleted, before, retire_days}`，actor `retention`）**只在实际有删除的 kind 上**落——稳态安静。`enabled = false` = 不 spawn 循环；首个 tick 立即执行，启动即清掉已过窗口的存量。
 
 **记忆 TTL（v21）。**
 

@@ -466,7 +466,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 
 ## 18. events 分级保留（[events_retention]）
 
-events 底账设计上只插不删——没有任何面删过行：自托管 SQLite 文件无界增长，长期的高频主力是 `memory.exposed`（每次用户面检索一条，payload 内嵌至多 20 条 hits）。该种类已退役——检索不再写入——所以缺省白名单只留这一项（`memory.exposed` 30 天），用来把库里存量排空（升级后 30 天内清完）。本调度器是 Kafka log compaction / S3 lifecycle 的同构物：事件 kind 的**白名单**，各配保留窗口。未列入的 kind——包括未来新增的一切事件常量——默认永久保留（审计底账安全边）。零删除的轮不落任何事件（`events.pruned` 仅在该 kind 真丢了行时才写——稳态安静，due/retention 同口径；actor `retention`，与 transcripts 保留调度器共用保留治理域身份）。与 `[transcripts]` 保留正交：对象、节奏、开关各自独立。两后端 schema 均随批补了 `(kind, at)` 索引，DELETE 永不全表扫。
+events 底账设计上只插不删——没有任何面删过行：自托管 SQLite 文件无界增长，长期的高频主力是 `memory.exposed`（每次用户面检索一条，payload 内嵌至多 20 条 hits）。该种类已退役——检索不再写入——所以缺省白名单只留这一项（`memory.exposed` 30 天），用来把库里存量排空（升级后约 30 天内清完）。本调度器是 Kafka log compaction / S3 lifecycle 的同构物：事件 kind 的**白名单**，各配保留窗口。未列入的 kind——包括未来新增的一切事件常量——默认永久保留（审计底账安全边）。零删除的轮不落任何事件（`events.pruned` 仅在该 kind 真丢了行时才写——稳态安静，due/retention 同口径；actor `retention`，与 transcripts 保留调度器共用保留治理域身份）。与 `[transcripts]` 保留正交：对象、节奏、开关各自独立。两后端 schema 均随批补了 `(kind, at)` 索引，DELETE 永不全表扫。
 
 | 键 | 缺省 | 含义 |
 |---|---|---|

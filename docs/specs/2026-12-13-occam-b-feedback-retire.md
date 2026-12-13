@@ -50,7 +50,7 @@
 
 - 删 `MemoryService::record_exposure`、`Lingtai::record_exposure`、`Lingtai::set_exposure_log` 与字段 `exposure_log`；采集点两处（REST `/api/search`、MCP `memory_search` 直连面）随删；`run.rs` 里读 `[search] exposure_log` 的那一行随删。
 - 检索结果与排序不变：曝光是检索完成之后的事件写（失败只 warn），不参与打分。
-- **`[events_retention]` 缺省白名单 `{"memory.exposed": 30}` 保留**：本批之后没有新写入，缺省项的唯一作用是把存量排空（升级后 30 天内清完），排空后无害。结构体 rustdoc 改写为这一口径。
+- **`[events_retention]` 缺省白名单 `{"memory.exposed": 30}` 保留**：本批之后没有新写入，缺省项的唯一作用是把存量排空（升级后约 30 天内清完），排空后无害。结构体 rustdoc 改写为这一口径。
 
 ### 3.3 dream 反馈隔离级
 
@@ -176,7 +176,7 @@
 **已知边界**
 
 - 带三个已删键的存量配置升级时启动失败，错误报出键名。
-- 存量事件与 `feedback_cursor` 留在库里；`memory.exposed` 存量由留存调度在 30 天内清掉。自定义过 `[events_retention] retire_days` 的部署，缺省项被整表替换，存量不会被自动清（现状即如此）。
+- 存量事件与 `feedback_cursor` 留在库里；`memory.exposed` 存量由留存调度在约 30 天内清掉。自定义过 `[events_retention] retire_days` 的部署，缺省项被整表替换，存量不会被自动清（现状即如此）。
 - webhook 订阅的种类选择器仍列着 `memory.feedback`、`memory.exposed`、`dream.feedback` 三个已退役种类（目录项为旧事件的标题而保留，R-B-4）——订阅它们不会报错，但永不再触发；处理方式仍是批 A 记下的 `retired` 标记（不在本批）。
 - 缓存了旧工具清单的 MCP 客户端要重连才刷新。
 

@@ -280,7 +280,7 @@ MCP client 接入（Claude Code 直连形态）走 [architecture.md](architectur
 5. 清理可观测面 = `transcripts.purged` 事件（payload：purged/retention_days/batch）。
 6. per-user `full` 档抹除（§6.3）仍物理删 transcripts（含 tombstone 行）——两机制正交。
 
-**events 分级保留**是与之并列的另一条循环（`[events_retention]`）：缺省开启，每 86400 秒一轮（钳 ≥600），白名单制——缺省仅 `"memory.exposed" = 30`（已退役的检索曝光种类——检索不再写入，缺省项只为把库里存量排空：升级后 30 天内清完；自定义过 `retire_days` 的部署整表替换了缺省表，存量不会被自动清）；未列入白名单的 kind（含 `user.purged`、`transcripts.purged` 等审计类）永久保留，列入但天数为 0 的 kind 也不清。本轮实际删了行的每个 kind 各落一条 `events.pruned` 事件（actor `retention`；payload 为 kind / deleted / before / retire_days）。对象、节奏与开关都独立于 transcripts 保留（`enabled = false` 即停）；键表见 [configuration.md](configuration.zh-CN.md)。
+**events 分级保留**是与之并列的另一条循环（`[events_retention]`）：缺省开启，每 86400 秒一轮（钳 ≥600），白名单制——缺省仅 `"memory.exposed" = 30`（已退役的检索曝光种类——检索不再写入，缺省项只为把库里存量排空：升级后约 30 天内清完；自定义过 `retire_days` 的部署整表替换了缺省表，存量不会被自动清）；未列入白名单的 kind（含 `user.purged`、`transcripts.purged` 等审计类）永久保留，列入但天数为 0 的 kind 也不清。本轮实际删了行的每个 kind 各落一条 `events.pruned` 事件（actor `retention`；payload 为 kind / deleted / before / retire_days）。对象、节奏与开关都独立于 transcripts 保留（`enabled = false` 即停）；键表见 [configuration.md](configuration.zh-CN.md)。
 
 ## 9. 边界与待人工验收
 
