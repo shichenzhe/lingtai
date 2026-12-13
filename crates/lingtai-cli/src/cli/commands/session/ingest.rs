@@ -78,6 +78,79 @@ pub(crate) struct VisionCtx<'a> {
     pub raw_dir: Option<&'a Path>,
 }
 
+/// 图片描述栈：配了 `[llm.vision]` 才在场（配置无效 warn 后跳过不阻断）。
+/// docs 内嵌 md 图与 session JSONL 占位行两面共用——会话结束 hook 的投递
+/// 与 `session ingest` 写同一批行，这一步必须一致。
+pub(crate) struct VisionStack {
+    chat: VisionChatClient,
+    cache: lingtai_ingest::vision::ImgDescCache,
+    /// session 图像原料落盘目录。
+    raw_dir: PathBuf,
+}
+
+fn home_subdir(name: &str) -> PathBuf {
+    dirs::home_dir()
+        .map(|h| h.join(".lingtai").join(name))
+        .unwrap_or_else(|| PathBuf::from(".lingtai").join(name))
+}
+
+impl VisionStack {
+    pub(crate) fn new(v: &VisionCtx<'_>) -> Option<Self> {
+        let chat = match lingtai_llm::ChatClient::new(v.cfg) {
+            Ok(c) => VisionChatClient(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
+                return None;
+            }
+        };
+        let cache = lingtai_ingest::vision::ImgDescCache::new(
+            v.cache_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home_subdir("imgcache")),
+        );
+        let raw_dir = v
+            .raw_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home_subdir("imgraw"));
+        Some(Self {
+            chat,
+            cache,
+            raw_dir,
+        })
+    }
+
+    /// session JSONL 的占位行回填（原料经 RawSegment.images 回流），返回
+    /// （描述成功数, 失败数）；全链 fail-open。
+    pub(crate) async fn describe_session_images(
+        &self,
+        raws: &mut [lingtai_ingest::adapter::RawSegment],
+    ) -> (usize, usize) {
+        let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
+            raws,
+            &self.raw_dir,
+            Some(&self.chat),
+            Some(&self.cache),
+        )
+        .await;
+        (ok, fail)
+    }
+
+    /// docs 消息的占位行替换，返回（新文本, 成功数, 失败数）。
+    pub(crate) async fn describe_md_images(
+        &self,
+        text: String,
+        md_dir: &Path,
+    ) -> (String, usize, usize) {
+        lingtai_ingest::vision::describe_md_images(
+            &text,
+            md_dir,
+            Some(&self.chat),
+            Some(&self.cache),
+        )
+        .await
+    }
+}
+
 /// ingest 子命令入口：解析服务端地址后走 [`run_import`]，stdout 打一行摘要。
 pub fn execute(args: IngestArgs) -> Result<()> {
     let IngestArgs {
@@ -382,38 +455,9 @@ pub(crate) async fn run_import_with(
     // --follow 的水位线是纳秒级时刻
     let since_sys = since_ts.map(std::time::SystemTime::from);
 
-    // 本地图片描述器（docs 内嵌 md 图 M93 + session JSONL 占位行 M102
-    // 两面共用）——仅配置 `llm.vision` 时在场（未配置 → None，行为
-    // 零漂移）；配置无效（base_url 不可解析等）warn 后跳过不阻断。
-    // 描述缓存缺省 ~/.lingtai/imgcache（原图 sha256 键）；session 原料
-    // 缺省 ~/.lingtai/imgraw。
-    let imgraw_dir: PathBuf = vision
-        .as_ref()
-        .and_then(|v| v.raw_dir)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .map(|h| h.join(".lingtai").join("imgraw"))
-                .unwrap_or_else(|| PathBuf::from(".lingtai/imgraw"))
-        });
-    let docs_vision: Option<(VisionChatClient, lingtai_ingest::vision::ImgDescCache)> = vision
-        .and_then(|v| match lingtai_llm::ChatClient::new(v.cfg) {
-            Ok(c) => {
-                let dir = v.cache_dir.map(Path::to_path_buf).unwrap_or_else(|| {
-                    dirs::home_dir()
-                        .map(|h| h.join(".lingtai").join("imgcache"))
-                        .unwrap_or_else(|| PathBuf::from(".lingtai/imgcache"))
-                });
-                Some((
-                    VisionChatClient(c),
-                    lingtai_ingest::vision::ImgDescCache::new(dir),
-                ))
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "llm.vision 配置无效，图片识别跳过");
-                None
-            }
-        });
+    // 本地图片描述器（docs 内嵌 md 图与 session JSONL 占位行两面共用）——
+    // 仅配置 `llm.vision` 时在场（未配置 → None，行为零漂移）
+    let docs_vision = vision.as_ref().and_then(VisionStack::new);
 
     // 发现 + 解析 + 切段（文件级失败计 skipped 不阻断整轮）
     let mut files: Vec<SessionFile> = Vec::new();
@@ -430,35 +474,25 @@ pub(crate) async fn run_import_with(
         match ad.parse(f) {
             Ok(mut raws) => {
                 st.files += 1;
-                // session JSONL 占位行回填（M102 R4-D2，非 docs agent：
-                // 原料经 RawSegment.images 回流）——与 docs 同位（脱敏
-                // 切段前），全链 fail-open
+                // session JSONL 占位行回填（非 docs agent：原料经
+                // RawSegment.images 回流）——与 docs 同位（脱敏切段前），
+                // 全链 fail-open
                 if ad.agent() != "docs"
-                    && let Some((vc, cache)) = &docs_vision
+                    && let Some(v) = &docs_vision
                 {
-                    let (_dt, ok, fail) = lingtai_ingest::vision::backfill_session_images(
-                        &mut raws,
-                        &imgraw_dir,
-                        Some(vc),
-                        Some(cache),
-                    )
-                    .await;
+                    let (ok, fail) = v.describe_session_images(&mut raws).await;
                     st.images_described += ok;
                     st.images_failed += fail;
                 }
                 for mut raw in raws {
                     // docs 消息先过图片描述（占位行替换，fail-open 计数），
                     // 再进时间过滤/脱敏/切段——描述文本与原文走同一条后续链
-                    if let Some((vc, cache)) = &docs_vision {
+                    if let Some(v) = &docs_vision {
                         let mut msgs = Vec::with_capacity(raw.messages.len());
                         for (role, text, ts) in raw.messages.drain(..) {
-                            let (t2, ok, fail) = lingtai_ingest::vision::describe_md_images(
-                                &text,
-                                f.path.parent().unwrap_or(Path::new("")),
-                                Some(vc),
-                                Some(cache),
-                            )
-                            .await;
+                            let (t2, ok, fail) = v
+                                .describe_md_images(text, f.path.parent().unwrap_or(Path::new("")))
+                                .await;
                             st.images_described += ok;
                             st.images_failed += fail;
                             msgs.push((role, t2, ts));

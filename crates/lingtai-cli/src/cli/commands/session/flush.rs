@@ -11,9 +11,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cli::commands::session::ingest::{capture_client, segment_body, segments_of};
+use crate::cli::commands::session::ingest::{
+    VisionCtx, VisionStack, capture_client, segment_body, segments_of,
+};
 use crate::cli::i18n::{ct, ctf};
-use crate::config::settings::resolve_client;
+use crate::config::settings::{resolve_client, resolve_vision};
 use lingtai_ingest::adapters::claude_code::ClaudeCodeAdapter;
 use lingtai_ingest::extract::{IngestSegment, machine_name};
 
@@ -471,17 +473,20 @@ async fn post_segments(
     Ok(segs.len())
 }
 
-/// 一次 `--drain` 里不变的东西：队列、HTTP 客户端、服务端地址。
+/// 一次 `--drain` 里不变的东西：队列、HTTP 客户端、服务端地址、图片描述栈。
 struct Ctx<'a> {
     spool: &'a Spool,
     http: &'a reqwest::Client,
     base: &'a reqwest::Url,
+    vision: Option<&'a VisionStack>,
 }
 
 /// 一条待发记录 → 段 → 上送。会话键取文件名去扩展名，与 `session ingest`
 /// 同键（两条路径写同一批行）；源文件不在是永久失败（没东西可送）。
 async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usize, Failure> {
-    let Ctx { http, base, .. } = ctx;
+    let Ctx {
+        http, base, vision, ..
+    } = ctx;
     if !rec.transcript_path.is_file() {
         return Err(Failure::Permanent("source_missing".into()));
     }
@@ -492,7 +497,15 @@ async fn deliver(ctx: &Ctx<'_>, rec: &PendingRecord) -> std::result::Result<usiz
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| rec.session_id.clone());
     let ad = ClaudeCodeAdapter;
-    let raw = ad.parse_text(&text, &session_key, &rec.project);
+    let mut raw = ad.parse_text(&text, &session_key, &rec.project);
+    // 图片描述与 session ingest 同一步（配了 [llm.vision] 才做）：三个采集面
+    // 写同一批行，内容不一致会被判成改写、连带软失效派生出来的记忆
+    if let Some(v) = vision {
+        let (ok, fail) = v
+            .describe_session_images(std::slice::from_mut(&mut raw))
+            .await;
+        tracing::debug!(ok, fail, "session flush：图片描述");
+    }
     let (segs, st) = segments_of(&ad, vec![raw]);
     tracing::debug!(
         session = %session_key,
@@ -736,6 +749,7 @@ pub(crate) async fn drain(
     spool: &Spool,
     base: &reqwest::Url,
     auth: Option<&str>,
+    vision: Option<&VisionStack>,
     pause: &mut dyn FnMut(Duration),
 ) -> Result<Option<DrainReport>> {
     let Some(_guard) = spool.lock()? else {
@@ -746,6 +760,7 @@ pub(crate) async fn drain(
         spool,
         http: &http,
         base,
+        vision,
     };
     let mut backoff = Backoff::default();
     let mut rep = DrainReport::default();
@@ -809,7 +824,8 @@ pub(crate) fn spool_dir(home: &Path) -> PathBuf {
 }
 
 /// 命令入口。`--enqueue` 是 hook 路径：只做「读 stdin + 写一个小文件 + 起
-/// 后台进程」，不读会话文件、不碰网络；其余三个形态都在前台。
+/// 后台进程」，不读会话文件、不碰网络；其余三个形态都在前台。`--drain` 与
+/// `session ingest` 读同一份配置（`[llm.vision]` 决定做不做图片描述）。
 pub fn execute(a: FlushArgs) -> Result<()> {
     let home = dirs::home_dir().context("无法确定家目录（HOME）")?;
     let spool = Spool::new(spool_dir(&home));
@@ -856,11 +872,20 @@ pub fn execute(a: FlushArgs) -> Result<()> {
         let base = reqwest::Url::parse(&client.server_url)
             .map_err(|e| anyhow::anyhow!("invalid server_url {:?}: {e}", client.server_url))?;
         let auth = client.effective_auth_token().map(str::to_string);
+        let vision = resolve_vision(a.config.as_deref())?;
+        let stack = vision.as_ref().and_then(|cfg| {
+            VisionStack::new(&VisionCtx {
+                cfg,
+                cache_dir: None,
+                raw_dir: None,
+            })
+        });
         let rt = tokio::runtime::Runtime::new()?;
         let Some(rep) = rt.block_on(drain(
             &spool,
             &base,
             auth.as_deref(),
+            stack.as_ref(),
             &mut std::thread::sleep,
         ))?
         else {
@@ -1397,7 +1422,7 @@ mod tests {
             ],
         );
         spool.enqueue(&rec(&t, "2026-12-13T03:05:00Z")).unwrap();
-        let rep = drain(&spool, &base, Some("tok"), &mut |_| {})
+        let rep = drain(&spool, &base, Some("tok"), None, &mut |_| {})
             .await
             .unwrap()
             .unwrap();
@@ -1473,7 +1498,7 @@ mod tests {
         );
         spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -1509,7 +1534,7 @@ mod tests {
         );
         spool.enqueue(&rec(&gone, "2026-12-13T01:00:00Z")).unwrap();
         spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
-        let rep = drain(&spool, &base, None, &mut |_| panic!("永久失败不退避"))
+        let rep = drain(&spool, &base, None, None, &mut |_| panic!("永久失败不退避"))
             .await
             .unwrap()
             .unwrap();
@@ -1548,7 +1573,7 @@ mod tests {
         let t2 = transcript(tmp.path(), "b.jsonl", &[("2026-12-13T01:00:00.000Z", "hi")]);
         spool.enqueue(&rec(&t1, "2026-12-13T01:05:00Z")).unwrap();
         spool.enqueue(&rec(&t2, "2026-12-13T01:06:00Z")).unwrap();
-        let rep = drain(&spool, &base, Some("stale"), &mut |_| {
+        let rep = drain(&spool, &base, Some("stale"), None, &mut |_| {
             panic!("鉴权失败不退避")
         })
         .await
@@ -1596,7 +1621,7 @@ mod tests {
         );
         spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -1652,7 +1677,7 @@ mod tests {
         spool.enqueue(&rec(&sick, "2026-12-13T01:05:00Z")).unwrap();
         spool.enqueue(&rec(&well, "2026-12-13T01:06:00Z")).unwrap();
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -1707,7 +1732,7 @@ mod tests {
         spool.enqueue(&rec(&sick, "2026-12-13T01:05:00Z")).unwrap();
         spool.enqueue(&rec(&well, "2026-12-13T01:06:00Z")).unwrap();
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -1745,7 +1770,7 @@ mod tests {
                 .unwrap();
         }
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -1798,7 +1823,7 @@ mod tests {
                 .unwrap();
         };
         let mut pause = |_d: Duration| {};
-        let (rep, ()) = tokio::join!(drain(&spool, &base, None, &mut pause), during);
+        let (rep, ()) = tokio::join!(drain(&spool, &base, None, None, &mut pause), during);
         let rep = rep.unwrap().unwrap();
         assert_eq!(
             (rep.delivered, rep.failed, rep.pending),
@@ -1844,7 +1869,7 @@ mod tests {
             spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
         };
         let mut pause = |_d: Duration| {};
-        let (rep, ()) = tokio::join!(drain(&spool, &base, None, &mut pause), during);
+        let (rep, ()) = tokio::join!(drain(&spool, &base, None, None, &mut pause), during);
         let rep = rep.unwrap().unwrap();
         assert_eq!((rep.delivered, rep.failed, rep.pending), (1, 0, 0));
         let reqs = srv.received_requests().await.unwrap();
@@ -1893,7 +1918,7 @@ mod tests {
             spool2.enqueue(&rec(&t2, "2026-12-13T01:09:00Z")).unwrap();
         };
         let mut pause = |_d: Duration| {};
-        let (rep, ()) = tokio::join!(drain(&spool, &base, None, &mut pause), during);
+        let (rep, ()) = tokio::join!(drain(&spool, &base, None, None, &mut pause), during);
         let rep = rep.unwrap().unwrap();
         assert_eq!(
             (rep.delivered, rep.failed, rep.pending),
@@ -1933,7 +1958,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let rep = drain(&spool, &base, None, &mut |_| {})
+        let rep = drain(&spool, &base, None, None, &mut |_| {})
             .await
             .unwrap()
             .unwrap();
@@ -1970,7 +1995,7 @@ mod tests {
             "[]",
         )
         .unwrap();
-        let rep = drain(&spool, &base, None, &mut |_| {})
+        let rep = drain(&spool, &base, None, None, &mut |_| {})
             .await
             .unwrap()
             .unwrap();
@@ -2007,13 +2032,97 @@ mod tests {
             payload.to_string(),
         )
         .unwrap();
-        drain(&spool, &base, None, &mut |_| {})
+        drain(&spool, &base, None, None, &mut |_| {})
             .await
             .unwrap()
             .unwrap();
         let reqs = srv.received_requests().await.unwrap();
         let body = serde_json::from_slice::<serde_json::Value>(&reqs[0].body).unwrap();
         assert_eq!(body["payload"]["session_id"], "legacy-1700000000-7-w001");
+    }
+
+    /// 配了 `[llm.vision]`：投递与 `session ingest` 同一步——图片占位行
+    /// 后面跟上描述。否则三个采集面写同一批行却内容不同，来回改写。没配时
+    /// 占位行原样上送。
+    #[tokio::test]
+    async fn drain_describes_images_when_vision_is_configured() {
+        use crate::cli::commands::session::ingest::VisionCtx;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const PNG_SHA: &str = "c414cd0e204de974f73753c7e28d7638e7b3691bb8b1a2bab6b25bb7fed7ce77";
+        let (vision, _) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "一个红色方块"}}]
+            })))
+            .expect(1)
+            .mount(vision)
+            .await;
+        let (srv, base) = mock().await;
+        Mock::given(method("POST"))
+            .and(path("/api/capture"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(srv)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = Spool::new(tmp.path().join("spool"));
+        let t = tmp.path().join("img.jsonl");
+        let line = r#"{"type":"user","timestamp":"2026-12-13T01:00:00.000Z","message":{"content":[{"type":"text","text":"看这张图"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"{PNG_B64}"}}]}}"#
+            .replace("{PNG_B64}", PNG_B64);
+        std::fs::write(&t, line).unwrap();
+        let content = |req: &wiremock::Request| {
+            serde_json::from_slice::<serde_json::Value>(&req.body).unwrap()["payload"]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // 没配 vision：占位行原样上送
+        spool.enqueue(&rec(&t, "2026-12-13T01:05:00Z")).unwrap();
+        let rep = drain(&spool, &base, None, None, &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.delivered, rep.failed), (1, 0));
+        let reqs = srv.received_requests().await.unwrap();
+        let plain = content(&reqs[0]);
+        assert!(
+            plain.contains("[图片 sha256=") && !plain.contains("一个红色方块"),
+            "{plain}"
+        );
+
+        // 配了 vision：占位行后面跟上描述，原料落进同一个 imgraw 目录
+        spool.enqueue(&rec(&t, "2026-12-13T01:06:00Z")).unwrap();
+        let cache = tmp.path().join("imgcache");
+        let raw = tmp.path().join("imgraw");
+        let vcfg = lingtai_llm::ChatCfg {
+            base_url: vision.uri(),
+            model: "test-vlm".to_string(),
+            ..Default::default()
+        };
+        let stack = VisionStack::new(&VisionCtx {
+            cfg: &vcfg,
+            cache_dir: Some(&cache),
+            raw_dir: Some(&raw),
+        })
+        .unwrap();
+        let rep = drain(&spool, &base, None, Some(&stack), &mut |_| {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((rep.delivered, rep.failed), (1, 0));
+        let reqs = srv.received_requests().await.unwrap();
+        let described = content(&reqs[1]);
+        assert!(
+            described.contains("] 一个红色方块"),
+            "描述接在占位行后面：{described}"
+        );
+        assert!(
+            raw.join(format!("{PNG_SHA}.bin")).is_file(),
+            "原料与 session ingest 落同一个目录"
+        );
     }
 
     #[tokio::test]
@@ -2041,7 +2150,7 @@ mod tests {
             payload.to_string(),
         )
         .unwrap();
-        let rep = drain(&spool, &base, None, &mut |_| {})
+        let rep = drain(&spool, &base, None, None, &mut |_| {})
             .await
             .unwrap()
             .unwrap();
@@ -2068,7 +2177,7 @@ mod tests {
         let held = spool.lock().unwrap();
         let (_, base) = mock().await;
         assert!(
-            drain(&spool, &base, None, &mut |_| {})
+            drain(&spool, &base, None, None, &mut |_| {})
                 .await
                 .unwrap()
                 .is_none()
@@ -2089,7 +2198,7 @@ mod tests {
         // 没人监听的端口：连接被拒 → 瞬时（serve 没起是最常见的一种）
         let base = reqwest::Url::parse("http://127.0.0.1:1").unwrap();
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -2146,7 +2255,7 @@ mod tests {
 
         // 瞬时：退避八轮后收手，文件不动
         let mut waits = Vec::new();
-        let rep = drain(&spool, &base, None, &mut |d| waits.push(d))
+        let rep = drain(&spool, &base, None, None, &mut |d| waits.push(d))
             .await
             .unwrap()
             .unwrap();
@@ -2163,7 +2272,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(srv)
             .await;
-        let rep = drain(&spool, &base, None, &mut |_| panic!("永久失败不退避"))
+        let rep = drain(&spool, &base, None, None, &mut |_| panic!("永久失败不退避"))
             .await
             .unwrap()
             .unwrap();
@@ -2211,7 +2320,7 @@ mod tests {
             std::fs::write(&p2, std::fs::read_to_string(&p2).unwrap() + line).unwrap();
         });
         let rep = rt
-            .block_on(drain(&spool, &base, None, &mut |_| {}))
+            .block_on(drain(&spool, &base, None, None, &mut |_| {}))
             .unwrap()
             .unwrap();
         writer.join().unwrap();
