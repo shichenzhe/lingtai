@@ -23,8 +23,9 @@
 //! 防护面）：
 //! - [`RateLimitStack`]：per-token 与 anon-IP 双限流器的挂载单元
 //!   （任一启用即挂层，双关不挂——零漂移铁则不变）；
-//! - 无凭据请求走 per-IP 键（`rate_limit_anon_per_min`，peer addr 取
-//!   ConnectInfo extension——无 extension fail-open）；
+//! - 无凭据请求走按客户端地址的键（`rate_limit_anon_per_min`；地址 =
+//!   连接对端，对端在受信代理网段内才读 `X-Forwarded-For`——[`client_ip`]，
+//!   IPv6 按 /64 计；没有 ConnectInfo extension 时 fail-open）；
 //! - [`AuthFailThrottle`] + [`auth_fail_audit_mw`]：带凭据 401 的
 //!   `user.login_failed` 节流事件（同指纹 5 分钟窗最多 1 条——防爆破
 //!   事件洪水，Auth0 聚合审计口径）；
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lingtai_identity::login_throttle::{
@@ -326,19 +327,26 @@ fn v6_halves(a: Ipv6Addr) -> (u64, u64) {
 }
 
 /// 客户端地址：对端不受信 → 对端（不读转发头）；受信 → `X-Forwarded-For`
-/// 自右向左第一个非受信地址，读到即停（其左侧是客户端自填的）。头缺失、
-/// 读不到或整链皆受信 → 对端。规则全文见 configuration.md `trusted_proxies`。
-pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[Cidr]) -> IpAddr {
+/// 全部头行当一行，自右向左读到第一个非受信地址即停。规则全文见
+/// configuration.md `trusted_proxies`。
+pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Cidr]) -> IpAddr {
     let peer = peer.to_canonical();
     if !trusted.iter().any(|c| c.contains(peer)) {
         return peer;
     }
-    if let Some(raw) = forwarded_for {
-        for entry in raw.rsplit(',') {
-            // 真实客户端的右侧（代理追加的一侧）出现读不出的条目：再往左
-            // 都不可信，整个头作废
-            let Ok(ip) = entry.trim().parse::<IpAddr>() else {
-                break;
+    // 多条头行当一行读（RFC 9110 §5.3：代理另起一行追加地址时只读第一行
+    // 等于采信客户端自填的那行）。依赖头行按到达顺序——http crate 现行
+    // 实现的 `get_all` 按插入序迭代、hyper 按线上顺序追加，不是成文契约，
+    // 由单测钉住
+    for line in headers.get_all("x-forwarded-for").iter().rev() {
+        for entry in line.as_bytes().rsplit(|&b| b == b',') {
+            // 真实客户端的右侧（代理追加的一侧）出现读不出的条目（文本垃圾
+            // 或非 UTF-8 字节）：再往左都不可信，整个头作废
+            let Some(ip) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|text| text.trim().parse::<IpAddr>().ok())
+            else {
+                return peer;
             };
             let ip = ip.to_canonical();
             if !trusted.iter().any(|c| c.contains(ip)) {
@@ -347,19 +355,6 @@ pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[Cidr]) ->
         }
     }
     peer
-}
-
-/// `X-Forwarded-For` 全部头行并成一行（RFC 9110 §5.3：同名字段多行等价
-/// 于逗号并起的一行；代理另起一行追加地址时，只读第一行 = 采信客户端自
-/// 填的那行）。坏字节的行替换后并入，与文本垃圾在 [`client_ip`] 同一条规则。
-pub(crate) fn forwarded_for(headers: &axum::http::HeaderMap) -> Option<String> {
-    let mut lines = headers.get_all("x-forwarded-for").iter();
-    let mut joined = String::from_utf8_lossy(lines.next()?.as_bytes()).into_owned();
-    for line in lines {
-        joined.push_str(", ");
-        joined.push_str(&String::from_utf8_lossy(line.as_bytes()));
-    }
-    Some(joined)
 }
 
 /// 对端 IP 提取（匿名限流的键与登录限流的取址共用）：ConnectInfo extension
@@ -445,7 +440,7 @@ pub(crate) async fn anon_limit_mw(
     // 反代后按真实客户端计：对端在受信代理网段内才读 X-Forwarded-For；
     // IPv6 按 /64 计（与登录限流的地址维度同一把尺子）
     let trusted = &stack.as_ref().expect("anon 在场则栈在场").trusted_proxies;
-    let client = client_ip(peer, forwarded_for(req.headers()).as_deref(), trusted);
+    let client = client_ip(peer, req.headers(), trusted);
     let ip = limiter_address(client).to_string();
     match anon.check(&ip) {
         Decision::Denied { retry_after_secs } => {
@@ -556,15 +551,15 @@ pub(crate) struct LoginThrottle {
 
 impl LoginThrottle {
     /// 一次登录调用的上下文：`peer` = 连接对端（没有 ConnectInfo 时
-    /// `None`——地址维度不参与），`forwarded_for` = `X-Forwarded-For`，
-    /// `face` = 入口面标签（审计 payload 的 `face`）。
+    /// `None`——地址维度不参与），`headers` = 请求头（受信代理带来的
+    /// `X-Forwarded-For` 从这里取），`face` = 入口面标签（审计 payload 的 `face`）。
     pub(crate) fn context(
         &self,
         peer: Option<IpAddr>,
-        forwarded_for: Option<&str>,
+        headers: &HeaderMap,
         face: &'static str,
     ) -> LoginGuard {
-        let ip = peer.map(|peer| client_ip(peer, forwarded_for, &self.trusted_proxies));
+        let ip = peer.map(|peer| client_ip(peer, headers, &self.trusted_proxies));
         self.state.guard(ip, face)
     }
 }
@@ -813,6 +808,18 @@ mod tests {
         );
     }
 
+    /// `X-Forwarded-For` 请求头：`lines` 每项一条头行。
+    fn xff(lines: &[&str]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for line in lines {
+            headers.append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_str(line).unwrap(),
+            );
+        }
+        headers
+    }
+
     /// 客户端地址判定：对端不受信 → 头一律不读；对端受信 → 自右向左
     /// 第一个非受信地址（读到即停——左侧客户端自填的条目不读；多级代理
     /// 同样成立）；头缺失 / 真实客户端右侧出现坏条目 / 整链皆受信 →
@@ -824,156 +831,144 @@ mod tests {
         let client = v4(198, 51, 100, 7);
 
         // 受信代理 + 单跳：取 XFF 里的客户端
-        assert_eq!(client_ip(proxy, Some("198.51.100.7"), &trusted), client);
-        // IPv4 映射的 IPv6 写法（双栈监听形态）：条目与对端都先归一为 IPv4
+        assert_eq!(client_ip(proxy, &xff(&["198.51.100.7"]), &trusted), client);
         assert_eq!(
-            client_ip(proxy, Some("::ffff:198.51.100.7"), &trusted),
-            client
-        );
-        assert_eq!(
-            client_ip(
-                IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
-                Some("198.51.100.7"),
-                &trusted
-            ),
-            client,
-            "映射写法的受信对端同样读转发头"
-        );
-        assert_eq!(
-            client_ip(proxy, Some("  198.51.100.7 , 198.51.100.8 "), &trusted),
+            client_ip(proxy, &xff(&["  198.51.100.7 , 198.51.100.8 "]), &trusted),
             v4(198, 51, 100, 8),
             "多值取最右侧的非受信地址"
         );
         // 多级代理：客户端自填的左侧条目不采信
         assert_eq!(
-            client_ip(proxy, Some("1.2.3.4, 198.51.100.7, 10.0.0.5"), &trusted),
+            client_ip(proxy, &xff(&["1.2.3.4, 198.51.100.7, 10.0.0.5"]), &trusted),
             client,
             "跳过受信的内层代理，落在真实客户端"
         );
         // 头缺失 / 整链皆受信 → 对端
-        assert_eq!(client_ip(proxy, None, &trusted), proxy);
-        assert_eq!(client_ip(proxy, Some(""), &trusted), proxy);
+        assert_eq!(client_ip(proxy, &xff(&[]), &trusted), proxy);
+        assert_eq!(client_ip(proxy, &xff(&[""]), &trusted), proxy);
         assert_eq!(
-            client_ip(proxy, Some("10.0.0.5, 10.0.0.6"), &trusted),
+            client_ip(proxy, &xff(&["10.0.0.5, 10.0.0.6"]), &trusted),
             proxy
         );
         // 真实客户端的右侧（代理追加的一侧）出现无法解析的条目 → 再往左
         // 都不可信，整个头不采信
         assert_eq!(
-            client_ip(proxy, Some("198.51.100.7, unknown"), &trusted),
+            client_ip(proxy, &xff(&["198.51.100.7, unknown"]), &trusted),
             proxy
         );
         assert_eq!(
-            client_ip(proxy, Some("198.51.100.7, unknown, 10.0.0.5"), &trusted),
+            client_ip(proxy, &xff(&["198.51.100.7, unknown, 10.0.0.5"]), &trusted),
             proxy
         );
-        assert_eq!(client_ip(proxy, Some("garbage"), &trusted), proxy);
+        assert_eq!(client_ip(proxy, &xff(&["garbage"]), &trusted), proxy);
         // 读到真实客户端即停：它左侧的条目是客户端自填的，既不采信也不
-        // 作废整个头（作废的话，带垃圾头的客户端就落到代理的地址上计，
-        // 同一代理后的其他人被拖累）
+        // 作废整个头（作废的话这次失败就记在代理的地址上——溯源查不到真实
+        // 来源，限流上也多出一份配额）
         assert_eq!(
-            client_ip(proxy, Some("garbage, 198.51.100.7"), &trusted),
+            client_ip(proxy, &xff(&["garbage, 198.51.100.7"]), &trusted),
             client
         );
         assert_eq!(
             client_ip(
                 proxy,
-                Some("unknown, 1.2.3.4, 198.51.100.7, 10.0.0.5"),
+                &xff(&["unknown, 1.2.3.4, 198.51.100.7, 10.0.0.5"]),
                 &trusted
             ),
             client
         );
         assert_eq!(
-            client_ip(proxy, Some(", 198.51.100.7"), &trusted),
+            client_ip(proxy, &xff(&[", 198.51.100.7"]), &trusted),
             client,
             "空的左侧条目同样不读"
         );
 
+        // IPv4 映射的 IPv6 写法（双栈监听形态）：条目与对端都先归一为 IPv4
+        assert_eq!(
+            client_ip(proxy, &xff(&["::ffff:198.51.100.7"]), &trusted),
+            client
+        );
+        assert_eq!(
+            client_ip(
+                IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+                &xff(&["198.51.100.7"]),
+                &trusted
+            ),
+            client,
+            "映射写法的受信对端同样读转发头"
+        );
+
         // 对端不受信：伪造的头一律不读
         let direct = v4(203, 0, 113, 50);
-        assert_eq!(client_ip(direct, Some("198.51.100.7"), &trusted), direct);
-        assert_eq!(client_ip(direct, None, &trusted), direct);
+        assert_eq!(client_ip(direct, &xff(&["198.51.100.7"]), &trusted), direct);
+        assert_eq!(client_ip(direct, &xff(&[]), &trusted), direct);
         // 未配受信网段 = 缺省形态：任何对端的头都不读
-        assert_eq!(client_ip(proxy, Some("198.51.100.7"), &[]), proxy);
+        assert_eq!(client_ip(proxy, &xff(&["198.51.100.7"]), &[]), proxy);
     }
 
-    /// 多条 `X-Forwarded-For` 头行等价于逗号并起的一行（RFC 9110 §5.3）：
-    /// 代理把追加的地址写成另一条头行时，只读第一行等于采信客户端自填的
-    /// 那行。头缺失 → `None`（调用侧退回对端地址）。
+    /// 多条 `X-Forwarded-For` 头行当一行读（RFC 9110 §5.3）：代理把追加的
+    /// 地址写成另一条头行时，只读第一行等于采信客户端自填的那行。读不成
+    /// 文字的头行与文本垃圾走同一条左右规则：在真实客户端左侧不读，在
+    /// 右侧整个头作废。
     #[test]
-    fn forwarded_for_joins_every_header_line() {
+    fn client_ip_reads_every_forwarded_for_line_as_one_list() {
+        use axum::http::{HeaderMap, HeaderValue};
         let trusted = [cidr("127.0.0.1")];
         let proxy = v4(127, 0, 0, 1);
-        let mut headers = axum::http::HeaderMap::new();
-        headers.append(
-            "x-forwarded-for",
-            axum::http::HeaderValue::from_static("1.2.3.4"),
-        );
-        headers.append(
-            "x-forwarded-for",
-            axum::http::HeaderValue::from_static("198.51.100.7"),
-        );
-        let joined = forwarded_for(&headers).unwrap();
-        assert_eq!(joined, "1.2.3.4, 198.51.100.7");
+        let client = v4(198, 51, 100, 7);
         assert_eq!(
-            client_ip(proxy, Some(&joined), &trusted),
-            v4(198, 51, 100, 7),
+            client_ip(proxy, &xff(&["1.2.3.4", "198.51.100.7"]), &trusted),
+            client,
             "落在代理追加的那行，不是客户端自填的第一行"
         );
-
-        let mut single = axum::http::HeaderMap::new();
-        single.append(
-            "x-forwarded-for",
-            axum::http::HeaderValue::from_static(" 198.51.100.7 "),
+        assert_eq!(
+            client_ip(
+                proxy,
+                &xff(&["1.2.3.4, ", "10.0.0.5, 198.51.100.7"]),
+                &trusted
+            ),
+            client,
+            "跨头行自右向左：受信的内层代理照常跳过"
         );
         assert_eq!(
-            forwarded_for(&single).as_deref(),
-            Some(" 198.51.100.7 "),
-            "单行原样交给 client_ip 裁空白"
+            client_ip(proxy, &xff(&["198.51.100.7", ""]), &trusted),
+            proxy,
+            "真实客户端右侧的空行同样是读不出的条目"
         );
-        assert_eq!(forwarded_for(&axum::http::HeaderMap::new()), None);
 
-        // 读不成文本的行（坏字节换成替换字符并进来）与文本垃圾走同一条
-        // 左右规则：在真实客户端左侧不读，在右侧则整个头作废。整行不读的
-        // 话，带坏字节的客户端又落回代理的地址上计
-        let mut binary_left = axum::http::HeaderMap::new();
-        binary_left.append(
+        // 带坏字节的头行（HeaderValue 可以持有 0x80–0xFF）
+        let mut bytes_left = HeaderMap::new();
+        bytes_left.append(
             "x-forwarded-for",
-            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
         );
-        binary_left.append(
-            "x-forwarded-for",
-            axum::http::HeaderValue::from_static("198.51.100.7"),
-        );
+        bytes_left.append("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
         assert_eq!(
-            client_ip(proxy, forwarded_for(&binary_left).as_deref(), &trusted),
-            v4(198, 51, 100, 7),
+            client_ip(proxy, &bytes_left, &trusted),
+            client,
             "坏字节在左侧：落在代理追加的那行"
         );
-        let mut binary_right = axum::http::HeaderMap::new();
-        binary_right.append(
+        let mut bytes_right = HeaderMap::new();
+        bytes_right.append("x-forwarded-for", HeaderValue::from_static("198.51.100.7"));
+        bytes_right.append(
             "x-forwarded-for",
-            axum::http::HeaderValue::from_static("198.51.100.7"),
-        );
-        binary_right.append(
-            "x-forwarded-for",
-            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
         );
         assert_eq!(
-            client_ip(proxy, forwarded_for(&binary_right).as_deref(), &trusted),
+            client_ip(proxy, &bytes_right, &trusted),
             proxy,
             "坏字节在右侧：再往左都不可信，整个头不采信"
         );
-        let merged = axum::http::HeaderValue::from_bytes(&[
-            0xff, b',', b'1', b'9', b'8', b'.', b'5', b'1', b'.', b'1', b'0', b'0', b'.', b'7',
-        ])
-        .unwrap();
-        let mut merged_headers = axum::http::HeaderMap::new();
-        merged_headers.append("x-forwarded-for", merged);
+        // 代理把客户端的坏头并入同一行再追加地址（nginx
+        // `$proxy_add_x_forwarded_for` 的形态）
+        let mut merged = HeaderMap::new();
+        merged.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 198.51.100.7").unwrap(),
+        );
         assert_eq!(
-            client_ip(proxy, forwarded_for(&merged_headers).as_deref(), &trusted),
-            v4(198, 51, 100, 7),
-            "代理把坏头并入同一行再追加地址（nginx 的形态）：追加的地址仍是客户端"
+            client_ip(proxy, &merged, &trusted),
+            client,
+            "追加的地址仍是客户端"
         );
     }
 

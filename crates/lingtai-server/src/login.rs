@@ -50,18 +50,16 @@ struct LoginGranted {
     created: bool,
 }
 
-/// 这次登录请求的限流上下文：对端地址 + 受信代理带来的 `X-Forwarded-For`
-/// + 入口面标签（审计 payload 的 `face`）——两个传输面共用。
+/// 这次登录请求的限流上下文：对端地址 + 请求头（受信代理带来的
+/// `X-Forwarded-For` 从这里取）+ 入口面标签（审计 payload 的 `face`）
+/// ——两个传输面共用。
 pub(crate) fn login_guard(
     st: &AppState,
     peer: Option<IpAddr>,
     headers: &HeaderMap,
     face: &'static str,
 ) -> LoginGuard {
-    let forwarded_for = crate::rate_limit::forwarded_for(headers);
-    st.auth_fail
-        .login
-        .context(peer, forwarded_for.as_deref(), face)
+    st.auth_fail.login.context(peer, headers, face)
 }
 
 /// REST 壳（薄）：`Result<Json, JsonRejection>` 把 serde 拒收收成值而非
