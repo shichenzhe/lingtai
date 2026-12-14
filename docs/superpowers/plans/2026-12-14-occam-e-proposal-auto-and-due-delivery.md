@@ -1636,13 +1636,23 @@ pub fn execute(args: DueArgs) -> Result<()> {
 /// 窗口，如 86400 = 24h。CLI `--due-window-secs` 缺省同义）。
 ```
 
-`due_list` 文档首段的「已触发未 ack 行」后面补「（缺省不限时间窗）」；`:1359` 改为：
+`due_list` 文档首段的「已触发未 ack 行」后面补「（缺省不限时间窗）」；函数体里 `p.window_secs.unwrap_or(86_400)` 那一行（开工时在 `:1361`）改为：
 
 ```rust
     let window = p
         .window_secs
         .unwrap_or(lingtai_store::backend::DUE_WINDOW_UNBOUNDED);
 ```
+
+- [ ] **Step 7b: 两处写着「缺省 86400」的过期注释**（涟漪普查带出，不改会误导后人）：
+
+　(a) `crates/lingtai-store/src/backend/trait_def.rs` 的 `list_fired_triggers` rustdoc（开工时在 `:210`）——`缺省语义——mcp `list_due`/CLI `--due-window-secs` 缺省 86400）。` 一行改为：
+
+```rust
+    /// 缺省语义——调用面缺省传 DUE_WINDOW_UNBOUNDED，即不限）。
+```
+
+　(b) `crates/lingtai-mcp/src/rest.rs` 的 `list_due` rustdoc（开工时在 `:712`）——`窗口缺省 86400 在` 改为 `窗口缺省不限在`（该行其余文字与下一行「两端同值——本面恒传显式值……」都不动）。
 
 - [ ] **Step 8: `crates/lingtai-mcp/src/lib.rs`**——`list_due` 契约文档里的「缺省窗口语义由调用方承担——CLI `--due-window-secs` 缺省 86400」改为「缺省窗口语义由调用方承担——CLI `--due-window-secs` 与 `GET /api/due` 的 `window_secs` 缺省不限（未 ack 不出局）」。
 
@@ -1672,7 +1682,7 @@ Run: `cargo fmt --all` 然后 `cargo clippy -p lingtai-cli -p lingtai-server -p 
 - [ ] **Step 12: 提交（按路径两笔）**
 
 ```bash
-rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺省不限时间窗（未 ack 不出局），lingtai due 增 --max-lines；hook 到期段截 30 行并说明未 ack 会一直保留" -- crates/lingtai-store crates/lingtai-cli crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/prospective.rs crates/lingtai-mcp/src/lib.rs integrations/claude-code/hooks/session-start.sh
+rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺省不限时间窗（未 ack 不出局），lingtai due 增 --max-lines；hook 到期段截 30 行并说明未 ack 会一直保留" -- crates/lingtai-store crates/lingtai-cli crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/prospective.rs crates/lingtai-mcp/src/lib.rs crates/lingtai-mcp/src/rest.rs integrations/claude-code/hooks/session-start.sh
 ```
 
 ---
@@ -2235,7 +2245,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(integrations): 到期
 - `README.md:24`、`README.zh-CN.md:24`
 - `docs/api.md` / `docs/api.zh-CN.md`（行号已对码，英文 / 中文）：`/api/due` 行 `:51` / `:51`；到期目录段 `:100-105` / `:100-105`；纠正记忆 `:167` / `:167`；配方指针句（句尾是 `handoff-im-webhook.md` 的那条）`:422` / `:423`；工具表 `memory_edit` / `memory_deprecate` 两行 `:511-512` / `:512-513` 与 `:596-597` / `:597-598`；工具说明两条 `:527-528` / `:528-529`；CLI `due` 行 `:658` / `:659`
 - `docs/configuration.md` / `.zh-CN.md`：`:254-255`（`judge_confidence` / `auto_approve_min_confidence` 两行）、`:423`（`server.auth_token` 行）
-- `docs/architecture.md` / `.zh-CN.md`：英文 `:981`（入口表的提案行）、`:1373` / 中文 `:1294`（消费面的 24h 窗）；提案行的中文对应行按「`memory_edit` / `memory_deprecate` + REST」在入口路径表里找
+- `docs/architecture.md` / `.zh-CN.md`：英文 `:981`（入口表的提案行）、`:1375` / 中文 `:1296`（消费面的 24h 窗——行首是 **Consumption / 消费面 的那条）；提案行的中文对应行按「`memory_edit` / `memory_deprecate` + REST」在入口路径表里找
 - `docs/integrations.md:74` / `docs/integrations.zh-CN.md:70`（hook 段的到期提醒部分）
 - `docs/deployment.md` / `.zh-CN.md`：webhook 小节（英文 `:243`、中文 `:242`）加配方指针；升级小节追加一条本批须知
 - `docs/frozen-contracts.md:97` / `.zh-CN.md:72`：括注前向指引
@@ -2290,7 +2300,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(integrations): 到期
 
 中文同义（「个人库且自动审策略在场时，提案经门面的 reviewed 单点同调用内应用（edit 须编辑后内容判定达阈值，deprecate 不设阈值；actor 记 `auto`）并返回目标行；其余提案留 pending」）。
 
-消费面的 24h 窗：英文 `:1373` 的 `(\`lingtai due\` over \`GET /api/due\`, 24h window — fired-not-yet-acked rows, oldest first)` 改为 `(\`lingtai due\` over \`GET /api/due\`, no time-window limit — fired rows stay listed until acked, oldest first; the hook injects at most 30 of them, and a webhook recipe can wake a headless agent — docs/recipes/due-reminder-webhook.md)`；中文 `:1294` 同义（「不限时间窗——已触发未 ack 行一直列出，最老先呈现；hook 至多注入 30 条；webhook 配方可拉起无头 Agent 处理，见 docs/recipes/due-reminder-webhook.md」）。
+消费面的 24h 窗：英文 `:1375`（行首 **Consumption 的那条）的 `(\`lingtai due\` over \`GET /api/due\`, 24h window — fired-not-yet-acked rows, oldest first)` 改为 `(\`lingtai due\` over \`GET /api/due\`, no time-window limit — fired rows stay listed until acked, oldest first; the hook injects at most 30 of them, and a webhook recipe can wake a headless agent — docs/recipes/due-reminder-webhook.md)`；中文 `:1296`（行首 **消费面）同义（「不限时间窗——已触发未 ack 行一直列出，最老先呈现；hook 至多注入 30 条；webhook 配方可拉起无头 Agent 处理，见 docs/recipes/due-reminder-webhook.md」）。
 
 - [ ] **Step 6: `docs/integrations*.md`**——hook 段里的到期提醒部分：
 
