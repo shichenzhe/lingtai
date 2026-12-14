@@ -5063,6 +5063,43 @@ async fn run_wiring_session_capture_owner_defaults_to_default() {
     );
 }
 
+/// 登录限流接线锚的起服配置：`[auth.ldap]`（地址指向不存在的端口——用例
+/// 只用空口令，计失败且不外呼，不依赖目录）+ bootstrap token（就绪探测用）
+/// + 按用例给的两个阈值与受信代理名单。
+fn ldap_throttle_cfg(probe: &str, per_account: u32, per_ip: u32, trusted: &[&str]) -> ServeConfig {
+    ServeConfig {
+        auth: Some(lingtai_server::AuthSection {
+            ldap: Some(lingtai_server::LdapCfg {
+                url: "ldap://127.0.0.1:1".into(),
+                dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
+                login_max_failures_per_account: per_account,
+                login_max_failures_per_ip: per_ip,
+                ..lingtai_server::LdapCfg::default()
+            }),
+            oauth: None,
+        }),
+        server: lingtai_server::ServerCfg {
+            auth_token: Some(probe.into()),
+            trusted_proxies: trusted.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// alice 的空口令登录；`forged` = 自填的 `X-Forwarded-For`。返回状态码。
+async fn forged_login(base: &str, forged: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("{base}/api/auth/login"))
+        .header("x-forwarded-for", forged)
+        .json(&serde_json::json!({ "username": "alice", "password": "" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
 /// 接线锚：run() 把 `[auth.ldap]` 的三个 `login_*` 键装进登录失败限流
 ///（删掉接线行、恒用缺省策略的话此前只有真进程冒烟看得出来）。真起服，
 /// 账号阈值配 2，空口令连打三次——前两次 401（早拒，各计一次失败），
@@ -5070,23 +5107,12 @@ async fn run_wiring_session_capture_owner_defaults_to_default() {
 #[tokio::test]
 async fn run_wiring_login_throttle_takes_its_thresholds_from_ldap_config() {
     let probe = "tok-run-wiring-login-throttle";
-    let cfg = ServeConfig {
-        auth: Some(lingtai_server::AuthSection {
-            ldap: Some(lingtai_server::LdapCfg {
-                url: "ldap://127.0.0.1:1".into(),
-                dn_template: Some("uid={login},ou=people,dc=example,dc=com".into()),
-                login_max_failures_per_account: 2,
-                ..lingtai_server::LdapCfg::default()
-            }),
-            oauth: None,
-        }),
-        server: lingtai_server::ServerCfg {
-            auth_token: Some(probe.into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (base, _dir) = spawn_run_serve_cfg(cfg, DataDir::new(), Some(probe)).await;
+    let (base, _dir) = spawn_run_serve_cfg(
+        ldap_throttle_cfg(probe, 2, 30, &[]),
+        DataDir::new(),
+        Some(probe),
+    )
+    .await;
     let client = reqwest::Client::new();
     let mut statuses = Vec::new();
     let mut retry_after = Vec::new();
@@ -5109,6 +5135,38 @@ async fn run_wiring_login_throttle_takes_its_thresholds_from_ldap_config() {
     assert!(
         retry_after[2].is_some() && retry_after[..2] == [None, None],
         "只有被拒的那次带 Retry-After：{retry_after:?}"
+    );
+}
+
+/// 接线锚：run() 把 `[server] trusted_proxies` 交给登录失败限流的地址维度
+///（漏了这一步，反代之后的全部客户端共用代理那一个地址窗）。真起服，受信
+/// 代理 = 127.0.0.1，地址阈值配 2、账号阈值放到够不着：同一自填地址第三次
+/// 429，换一个自填地址又是新窗——名单没接过去的话键恒为对端，第四次起
+/// 全是 429。
+#[tokio::test]
+async fn run_wiring_login_throttle_gets_the_trusted_proxy_list() {
+    let probe = "tok-run-wiring-trusted-proxies";
+    let (base, _dir) = spawn_run_serve_cfg(
+        ldap_throttle_cfg(probe, 100, 2, &["127.0.0.1"]),
+        DataDir::new(),
+        Some(probe),
+    )
+    .await;
+    let mut statuses = Vec::new();
+    for forged in [
+        "198.51.100.1",
+        "198.51.100.1",
+        "198.51.100.1",
+        "198.51.100.2",
+        "198.51.100.2",
+        "198.51.100.2",
+    ] {
+        statuses.push(forged_login(&base, forged).await);
+    }
+    assert_eq!(
+        statuses,
+        [401, 401, 429, 401, 401, 429],
+        "转发头里的地址是地址维度的键"
     );
 }
 

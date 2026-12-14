@@ -825,6 +825,20 @@ mod tests {
 
         // 受信代理 + 单跳：取 XFF 里的客户端
         assert_eq!(client_ip(proxy, Some("198.51.100.7"), &trusted), client);
+        // IPv4 映射的 IPv6 写法（双栈监听形态）：条目与对端都先归一为 IPv4
+        assert_eq!(
+            client_ip(proxy, Some("::ffff:198.51.100.7"), &trusted),
+            client
+        );
+        assert_eq!(
+            client_ip(
+                IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+                Some("198.51.100.7"),
+                &trusted
+            ),
+            client,
+            "映射写法的受信对端同样读转发头"
+        );
         assert_eq!(
             client_ip(proxy, Some("  198.51.100.7 , 198.51.100.8 "), &trusted),
             v4(198, 51, 100, 8),
