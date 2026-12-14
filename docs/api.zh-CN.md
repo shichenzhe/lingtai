@@ -106,9 +106,9 @@
 
 **版本与回滚**——`GET /api/memories/{id}/versions` 列出版本链；`POST .../rollback/{version_no}` 恢复某快照（本身是一次新的链上变更）。versions 面是 quiet 读，不影响 `last_accessed_at`。每行除 `version_no`/`actor`/`reason`/`at` 外带结构化 `snapshot` 对象（additive）：改动前记忆形态的 13 键 JSON 对象（id / type / scope / title / body / confidence / status / tags / sources / created_at / modified_at / last_accessed_at / occurred_at——TTL 与 prospective 三键 `expires_at` / `trigger_at` / `fired_at` 不入快照），供内容 diff（Web UI「对比相邻版本」与回滚摘要消费）；服务端解析，损坏快照降级为 `null` 不炸列表。未知 id 在此答 200 `[]` 而非 404。回滚只覆盖 type / scope / title / body / confidence / status / tags / sources / created_at / occurred_at（列落地前写入的 12 键快照保留该行现值）——不还原这三个未入快照的键（行保留当前 TTL / 触发状态）——未知版本号 → 404。
 
-**门禁提案**——创建独立的 **pending 提案行**，不直接改动目标：
+**门禁提案**——创建独立的 **pending 提案行**；个人库且自动审开启时提案同调用内应用（见上面两条路由行）、目标随即改动，其余情况提案待审期间目标不动：
 
-- edit：`POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}`（至少一项内容字段）；deprecate：`POST /api/memories/{id}/deprecate-proposal` body `{reason}`（必填）。两者都返回 200 与提案行 DTO。
+- edit：`POST /api/memories/{id}/edit-proposal` body `{body?, title?, tags?, confidence?}`（至少一项内容字段）；deprecate：`POST /api/memories/{id}/deprecate-proposal` body `{reason}`（必填）。两者都返回 200——个人库自动审形态返回应用后的目标行，其余返回提案行 DTO。
 - 提案的 `sources` 携带 `lt:edit:<目标id>` / `lt:deprecate:<目标id>` 溯源指针，评审期间目标行照常提供检索服务；
 - 门 = 目标 scope 的 writer（get→denied 顺序同 PATCH）；actor = guard 身份，缺失时回退到 `x-lingtai-actor` 头；
 - 错误映射：400 请求不合法（patch 全空 / reason 缺失 / 提案嵌套提案）、**409** 单开提案互斥（body 带 `existing_proposal_id`，即目标上已在席的 pending 提案行 id，前端可跳转该提案）、403 越权、404 目标不存在、422 非法状态（目标非 active / 提案非 pending）；
