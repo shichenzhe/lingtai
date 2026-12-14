@@ -245,6 +245,19 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
         }),
     })
     .unwrap();
+    // 别人的错口令行：整行原样（ip 只删被抹除者的）
+    s.append_event(&NewEvent {
+        kind: "user.login_failed".into(),
+        actor: "anonymous".into(),
+        payload: serde_json::json!({
+            "reason": "invalid_credentials",
+            "username": "u2",
+            "ip": "10.0.0.2",
+            "face": "form",
+            "blocked_by": [],
+        }),
+    })
+    .unwrap();
     s.append_event(&NewEvent {
         kind: "user.login_failed".into(),
         actor: "anonymous".into(),
@@ -392,8 +405,8 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
     let failed = s.list_events_by_kind("user.login_failed", 10).unwrap();
     let cred = failed
         .iter()
-        .find(|e| e.payload["reason"] == "invalid_credentials")
-        .expect("错口令登录失败行在场");
+        .find(|e| e.payload["username"] == "human:purged:bb82030d")
+        .expect("被抹除者的错口令登录失败行在场");
     assert_eq!(
         cred.payload["username"], "human:purged:bb82030d",
         "user.login_failed 错口令行的 username 随抹除改写"
@@ -409,11 +422,30 @@ fn purge_user_data_memories_scope_fk_order_and_shared_intact() {
         serde_json::json!([]),
         "数组键原样"
     );
+    let other = failed
+        .iter()
+        .find(|e| e.payload["username"] == "u2")
+        .expect("别人的错口令登录失败行在场");
+    assert_eq!(
+        other.payload,
+        serde_json::json!({
+            "reason": "invalid_credentials",
+            "username": "u2",
+            "ip": "10.0.0.2",
+            "face": "form",
+            "blocked_by": [],
+        }),
+        "别人的错口令行整行原样：username 与 ip 都不是被抹除者的"
+    );
     let token = failed
         .iter()
         .find(|e| e.payload["reason"] == "invalid_token")
         .expect("无效 token 登录失败行在场");
     assert_eq!(token.payload["count"], 3, "不带 username 键的行不被改写");
+    assert!(
+        token.payload.get("username").is_none(),
+        "不带 username 键的行没有被补上 username"
+    );
     let fb = s.list_events_by_kind("memory.feedback", 10).unwrap();
     assert_eq!(fb.len(), 1);
     assert_eq!(fb[0].actor, "human:purged:bb82030d");

@@ -654,6 +654,20 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         })
         .await
         .unwrap();
+        // 别人的错口令行：整行原样（ip 只删被抹除者的）
+        b.append_event(&NewEvent {
+            kind: "user.login_failed".into(),
+            actor: "anonymous".into(),
+            payload: serde_json::json!({
+                "reason": "invalid_credentials",
+                "username": "u2",
+                "ip": "10.0.0.2",
+                "face": "form",
+                "blocked_by": [],
+            }),
+        })
+        .await
+        .unwrap();
         b.append_event(&NewEvent {
             kind: "user.login_failed".into(),
             actor: "anonymous".into(),
@@ -835,8 +849,8 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             .unwrap();
         let cred = failed
             .iter()
-            .find(|e| e.payload["reason"] == "invalid_credentials")
-            .expect("[{name}] 错口令登录失败行在场");
+            .find(|e| e.payload["username"] == "human:purged:bb82030d")
+            .expect("[{name}] 被抹除者的错口令登录失败行在场");
         assert_eq!(
             cred.payload["username"], "human:purged:bb82030d",
             "[{name}] user.login_failed 错口令行的 username 随抹除改写"
@@ -855,6 +869,21 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
             serde_json::json!([]),
             "[{name}] 数组键原样"
         );
+        let other = failed
+            .iter()
+            .find(|e| e.payload["username"] == "u2")
+            .expect("[{name}] 别人的错口令登录失败行在场");
+        assert_eq!(
+            other.payload,
+            serde_json::json!({
+                "reason": "invalid_credentials",
+                "username": "u2",
+                "ip": "10.0.0.2",
+                "face": "form",
+                "blocked_by": [],
+            }),
+            "[{name}] 别人的错口令行整行原样：username 与 ip 都不是被抹除者的"
+        );
         let token = failed
             .iter()
             .find(|e| e.payload["reason"] == "invalid_token")
@@ -862,6 +891,10 @@ async fn purge_user_data_memories_scope_equivalent_across_backends() {
         assert_eq!(
             token.payload["count"], 3,
             "[{name}] 不带 username 键的行不被改写"
+        );
+        assert!(
+            token.payload.get("username").is_none(),
+            "[{name}] 不带 username 键的行没有被补上 username"
         );
         let fb = b.list_events_by_kind("memory.feedback", 10).await.unwrap();
         assert_eq!(fb.len(), 1);
