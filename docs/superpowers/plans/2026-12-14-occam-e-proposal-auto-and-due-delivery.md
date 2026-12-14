@@ -1684,7 +1684,7 @@ Expected: 全绿。
 
 Run: `cargo fmt --all` 然后 `cargo clippy -p lingtai-cli -p lingtai-server -p lingtai-mcp -p lingtai-store --all-targets -- -D warnings`
 
-- [ ] **Step 12: 提交（按路径两笔）**
+- [ ] **Step 12: 提交（一笔，按路径）**
 
 ```bash
 rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺省不限时间窗（未 ack 不出局），lingtai due 增 --max-lines；hook 到期段截 30 行并说明未 ack 会一直保留" -- crates/lingtai-store crates/lingtai-cli crates/lingtai-server/src/api/memories.rs crates/lingtai-server/tests/prospective.rs crates/lingtai-mcp/src/lib.rs crates/lingtai-mcp/src/rest.rs integrations/claude-code/hooks/session-start.sh
