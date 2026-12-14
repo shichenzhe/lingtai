@@ -4963,15 +4963,16 @@ async fn run_wiring_memory_add_default_scope_defaults_to_default() {
 }
 
 /// 锚形态：`[dream] default_user = "accept"` 部署的真 `run()` 起服下，
-/// 无身份 /mcp 会话调 `memory_edit`——`personal:accept` 目标行提案放行、
-/// `personal:bob` 目标行拒 "outside operator scope"（`dream_owner` 接线行）。
+/// 无身份 /mcp 会话调 `memory_edit`——`personal:accept` 目标行放行并同
+/// 调用自动应用（无鉴权缺省自动审）、`personal:bob` 目标行拒 "outside
+/// operator scope"（`dream_owner` 接线行）。
 #[tokio::test]
 async fn run_wiring_direct_owner_follows_dream_default_user() {
     let (base, _dir) = spawn_run_serve(Some("accept")).await;
     let accept_id = seed_active_via_run_serve(&base, "personal:accept").await;
     let bob_id = seed_active_via_run_serve(&base, "personal:bob").await;
 
-    // 正臂：配置属主本人库目标行 → 提案落库（pending + lt:edit: 指针）
+    // 正臂：配置属主本人库目标行 → 同调用自动应用（返回目标行）
     let body = mcp_tools_call(
         &base,
         "memory_edit",
@@ -4983,12 +4984,16 @@ async fn run_wiring_direct_owner_follows_dream_default_user() {
         msg.get("error").is_none(),
         "本人库目标行应放行（属主 = dream_owner 接线）：{msg}"
     );
-    let prop = tool_payload(&msg);
-    assert_eq!(prop["status"], serde_json::json!("pending"));
+    let applied = tool_payload(&msg);
     assert_eq!(
-        prop["sources"],
-        serde_json::json!([format!("lt:edit:{accept_id}")]),
-        "提案经 lt:edit: 指针锚定目标行"
+        applied["id"],
+        serde_json::json!(accept_id),
+        "本人库提案同调用内自动应用，返回目标行：{applied}"
+    );
+    assert_eq!(applied["status"], serde_json::json!("active"));
+    assert_eq!(
+        applied["body"],
+        serde_json::json!("owner 接线锚正臂修正正文。")
     );
 
     // 负臂：他人库目标行 → invalid_params「outside operator scope」
@@ -5014,7 +5019,7 @@ async fn run_wiring_direct_owner_follows_dream_default_user() {
 }
 
 /// 现状锁形态：`default_user` 缺省（"default"）→ 无身份 memory_edit 在
-/// `personal:default` 域内放行（缺省部署属主回落零漂移）。
+/// `personal:default` 域内放行并自动应用（缺省部署属主回落）。
 #[tokio::test]
 async fn run_wiring_direct_owner_defaults_to_default() {
     let (base, _dir) = spawn_run_serve(None).await;
@@ -5031,13 +5036,13 @@ async fn run_wiring_direct_owner_defaults_to_default() {
         msg.get("error").is_none(),
         "缺省属主域内应放行（owner=default 现状）：{msg}"
     );
-    let prop = tool_payload(&msg);
-    assert_eq!(prop["status"], serde_json::json!("pending"));
+    let applied = tool_payload(&msg);
     assert_eq!(
-        prop["sources"],
-        serde_json::json!([format!("lt:edit:{mine}")]),
-        "提案经 lt:edit: 指针锚定目标行"
+        applied["id"],
+        serde_json::json!(mine),
+        "缺省部署的个人库提案同调用内自动应用：{applied}"
     );
+    assert_eq!(applied["status"], serde_json::json!("active"));
 }
 
 /// 登录限流接线锚的起服配置：`[auth.ldap]`（地址指向不存在的端口——用例

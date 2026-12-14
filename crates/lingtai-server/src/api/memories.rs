@@ -287,7 +287,8 @@ pub(super) async fn patch_memory(
 }
 
 /// POST /api/memories/{id}/edit-proposal（spec §5）：{body?, title?,
-/// tags?, confidence?} 至少一项 → 门面 propose_edit → 200 提案 Dto。
+/// tags?, confidence?} 至少一项 → 门面 propose_edit_reviewed → 200
+/// 提案 Dto（个人域 + 自动审开启时同调用内应用并返回目标行）。
 /// 门 = Writer-on-目标scope（沿 PATCH get→denied 顺序）；actor =
 /// guard.actor()，缺失回落 x-lingtai-actor 头（rest 面=传输身份）。
 #[derive(Deserialize)]
@@ -334,7 +335,7 @@ pub(super) async fn edit_proposal(
         confidence: req.confidence,
     };
     match lt
-        .propose_edit(&id, &patch, &actor, "edit proposal via REST")
+        .propose_edit_reviewed(&id, &patch, &actor, "edit proposal via REST")
         .await
     {
         Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
@@ -369,7 +370,8 @@ async fn proposal_conflict_response(
     (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
-/// POST /api/memories/{id}/deprecate-proposal：{reason} 必填。
+/// POST /api/memories/{id}/deprecate-proposal：{reason} 必填；个人域 +
+/// 自动审开启时同调用内应用（目标置 conflict）并返回目标行。
 #[derive(Deserialize)]
 pub(super) struct DeprecateProposalRequest {
     #[serde(default)]
@@ -409,7 +411,7 @@ pub(super) async fn deprecate_proposal(
         return d.rest();
     }
     let actor = guard.actor().unwrap_or_else(|| actor_of(&headers));
-    match lt.propose_deprecate(&id, &reason, &actor).await {
+    match lt.propose_deprecate_reviewed(&id, &reason, &actor).await {
         Ok(p) => (StatusCode::OK, Json(to_dto(&p))).into_response(),
         Err(e) => proposal_conflict_response(&st, &id, e).await,
     }

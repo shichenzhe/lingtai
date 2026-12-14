@@ -583,3 +583,248 @@ async fn no_auth_actor_falls_back_to_header() {
     );
     assert_eq!(versions[1]["reason"], "edit proposal apply");
 }
+
+// ---- 提案自动审（个人域 × 自动审策略）：REST 面接线 + 与直连面一致 ----
+
+use lingtai_mcp::{ConfidenceJudge, JudgeInput, MemoryBackend};
+use lingtai_memory::AutoReviewPolicy;
+use lingtai_types::model::{MemoryStatus, MemoryType, NewMemory};
+
+struct FixedJudge(f64);
+
+#[async_trait::async_trait]
+impl ConfidenceJudge for FixedJudge {
+    async fn judge(&self, _input: &JudgeInput<'_>) -> anyhow::Result<f64> {
+        Ok(self.0)
+    }
+}
+
+struct FailingJudge;
+
+#[async_trait::async_trait]
+impl ConfidenceJudge for FailingJudge {
+    async fn judge(&self, _input: &JudgeInput<'_>) -> anyhow::Result<f64> {
+        anyhow::bail!("judge unavailable")
+    }
+}
+
+/// 带自动审策略 + 判定器的无鉴权 router（提案自动审接线面）。返回
+/// 门面、router 与后端句柄（直连面对照用）。
+fn reviewed_app(
+    dir: &std::path::Path,
+    min: f64,
+    judge: Option<Arc<dyn ConfidenceJudge>>,
+) -> (Arc<Lingtai>, axum::Router, Arc<dyn MemoryBackend>) {
+    let lt = Arc::new(Lingtai::open(dir).unwrap());
+    let backend: Arc<dyn MemoryBackend> = Arc::new(
+        DirectBackend::new(
+            Arc::clone(&lt),
+            "personal:default",
+            "default",
+            Some(AutoReviewPolicy {
+                min_confidence: min,
+                conflict_floor: None,
+            }),
+        )
+        .with_judge(judge),
+    );
+    let state = AppState {
+        system_config: Default::default(),
+        lt: Arc::clone(&lt),
+        governance: lingtai_server::governance::GovernanceGate::default(),
+        session_summary: lingtai_server::session_summary::GenState::default(),
+        mcp: MemServer {
+            backend: Arc::clone(&backend),
+            default_scope: "personal:default".into(),
+            skills_supply: false,
+        },
+        ldap: None,
+        ldap_verifier: None,
+        rate_limiter: None,
+        auth_fail: std::sync::Arc::new(lingtai_server::rate_limit::AuthFailThrottle::new()),
+        oauth: None,
+        metrics: None,
+    };
+    (lt, build_router(state), backend)
+}
+
+async fn seed_active(lt: &Lingtai, scope: &str) -> lingtai_types::model::Memory {
+    lt.add(NewMemory {
+        type_: MemoryType::Semantic,
+        scope: scope.into(),
+        title: None,
+        body: "REST 面提案自动审的目标行正文，长度足够通过校验".into(),
+        confidence: 0.5,
+        status: MemoryStatus::Active,
+        tags: vec![],
+        sources: vec![],
+        expires_at: None,
+        trigger_at: None,
+        fired_at: None,
+        occurred_at: None,
+    })
+    .await
+    .unwrap()
+}
+
+async fn post_json(app: &axum::Router, uri: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    let resp = req(
+        app,
+        "POST",
+        uri,
+        &[("content-type".to_string(), "application/json".to_string())],
+        body,
+    )
+    .await;
+    let status = resp.status();
+    (status, json_body(resp).await)
+}
+
+fn edit_uri(id: &str) -> String {
+    format!("/api/memories/{id}/edit-proposal")
+}
+
+fn deprecate_uri(id: &str) -> String {
+    format!("/api/memories/{id}/deprecate-proposal")
+}
+
+const NEW_BODY: &str = "REST 面修正后的记忆正文，长度足够通过校验";
+
+#[tokio::test]
+async fn rest_edit_auto_applies_above_threshold_and_pending_below() {
+    let dir = DataDir::new();
+    let (lt, app, _backend) = reviewed_app(dir.path(), 0.8, Some(Arc::new(FixedJudge(0.9))));
+    let t = seed_active(&lt, "personal:hjx").await;
+    let (s, v) = post_json(
+        &app,
+        &edit_uri(&t.id),
+        &format!(r#"{{"body":"{NEW_BODY}"}}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], t.id, "自动应用返回目标行");
+    assert_eq!(v["status"], "active");
+    assert_eq!(v["body"], NEW_BODY);
+
+    let (lt, app, _backend) = reviewed_app(
+        &dir.path().join("low"),
+        0.8,
+        Some(Arc::new(FixedJudge(0.3))),
+    );
+    let t = seed_active(&lt, "personal:hjx").await;
+    let (s, v) = post_json(
+        &app,
+        &edit_uri(&t.id),
+        &format!(r#"{{"body":"{NEW_BODY}"}}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_ne!(v["id"], t.id, "低置信返回提案行");
+    assert_eq!(v["status"], "pending");
+    assert_eq!(
+        v["sources"],
+        serde_json::json!([format!("lt:edit:{}", t.id)])
+    );
+}
+
+#[tokio::test]
+async fn rest_judge_failure_and_team_scope_stay_pending() {
+    let dir = DataDir::new();
+    let (lt, app, _backend) = reviewed_app(dir.path(), 0.5, Some(Arc::new(FailingJudge)));
+    let t = seed_active(&lt, "personal:hjx").await;
+    let (s, v) = post_json(
+        &app,
+        &edit_uri(&t.id),
+        &format!(r#"{{"body":"{NEW_BODY}"}}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "pending", "判定失败留 pending");
+
+    let team = seed_active(&lt, "team:eng").await;
+    let (s, v) = post_json(
+        &app,
+        &edit_uri(&team.id),
+        &format!(r#"{{"body":"{NEW_BODY}"}}"#),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "pending", "team 域留人审");
+    assert_eq!(
+        v["sources"],
+        serde_json::json!([format!("lt:edit:{}", team.id)])
+    );
+}
+
+#[tokio::test]
+async fn rest_deprecate_auto_applies_in_personal_scope_only() {
+    let dir = DataDir::new();
+    let (lt, app, _backend) = reviewed_app(dir.path(), 0.8, None);
+    let mine = seed_active(&lt, "personal:hjx").await;
+    let (s, v) = post_json(
+        &app,
+        &deprecate_uri(&mine.id),
+        r#"{"reason":"REST 面弃用理由，长度足够通过校验"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["id"], mine.id, "自动应用返回目标行");
+    assert_eq!(v["status"], "conflict");
+
+    let team = seed_active(&lt, "team:eng").await;
+    let (s, v) = post_json(
+        &app,
+        &deprecate_uri(&team.id),
+        r#"{"reason":"团队库弃用理由，长度足够通过校验"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "pending", "team 域留人审");
+
+    let applied = lt
+        .store
+        .list_events_by_kind("memory.deprecate_applied", 10)
+        .await
+        .unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].actor, "auto");
+}
+
+/// 同一门面上 REST 与直连两面的结论一致：同样的策略、判定分与输入，
+/// 两面返回的行逐字段相同。
+#[tokio::test]
+async fn rest_and_direct_faces_agree() {
+    let dir = DataDir::new();
+    let (lt, app, backend) = reviewed_app(dir.path(), 0.8, Some(Arc::new(FixedJudge(0.9))));
+    let via_rest = seed_active(&lt, "personal:hjx").await;
+    let via_direct = seed_active(&lt, "personal:hjx").await;
+
+    let (s, rest) = post_json(
+        &app,
+        &edit_uri(&via_rest.id),
+        &format!(r#"{{"body":"{NEW_BODY}"}}"#),
+    )
+    .await;
+    let direct = backend
+        .propose_edit_as(
+            &via_direct.id,
+            lingtai_types::model::ProposalPatch {
+                title: None,
+                body: Some(NEW_BODY.into()),
+                tags: None,
+                confidence: None,
+            },
+            // 直连面的 owner 自查门按会话身份判：目标是 personal:hjx
+            Some("hjx"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(s, StatusCode::OK, "{rest}");
+    assert_eq!(rest["status"], "active");
+    assert_eq!(direct.status, "active");
+    assert_eq!(rest["id"], via_rest.id.as_str(), "REST 返回目标行");
+    assert_eq!(direct.id, via_direct.id, "直连返回目标行");
+    assert_eq!(rest["body"], NEW_BODY);
+    assert_eq!(direct.body, NEW_BODY);
+}
