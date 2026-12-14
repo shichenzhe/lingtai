@@ -2532,6 +2532,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "docs: 批 E 文档联动�
 - `78bb1c94`：`facade.rs` 与 `install.rs` 的行内测试模块拆到 `facade_tests.rs` / `install_tests.rs`（两文件整文件越过「生产文件 < 2000 行」的上限，内容原样搬运）——本计划里写在 `install.rs` 的 `tests` 模块中的用例现在都在 `install_tests.rs`。
 - 统一修复三笔：`cf872235`（任务 3 的 `due.rs` 截断时段尾出尾注，文案键 `due.more_unlisted` / `due.more_unlisted_capped`，`i18n.rs` 键数守卫 82 → 84）；`b9fad283`（任务 4 的接收器四项加固、`install_tests.rs` 守卫收紧、两份配方的 curl 补内容类型）；`ceb1ec39`（投递号不是去重键的三处注释与两处文档、架构文档三处总述句与 §7.3、提案的阈值限定、配置与升级须知的边界说明）。
 - 控制者两笔：`2f1a2e09`（自检的等待 0.3 → 1 秒）、`e021c2d2`（升级须知第 (2) 点与记忆规范到期段补截断尾注，`cli.yml` 的 due 键补段头）。
+- `f5552d67`（规格书与计划回写）与其后的收口记档提交（只动文档）；全量门、验收、行为门与变异核验的读数在规格书 §八。
 
 ---
 

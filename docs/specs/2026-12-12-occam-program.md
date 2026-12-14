@@ -81,5 +81,5 @@ Agent 的记忆问题只有一个：生成那一刻，上下文里有没有对�
 | B | `2026-12-13-occam-b-feedback-retire.md` | `docs/superpowers/plans/2026-12-13-occam-b-feedback-retire.md` | 已收口，停在合并确认点（分支 `occam-b-feedback-retire`，未合入 main；全量门 2337 / 100，行为门 G1 17 / 17、G3 5 / 5；收口记档见批 B spec §八） |
 | C | `2026-12-14-occam-c-memory-graph-retire.md` | `docs/superpowers/plans/2026-12-14-occam-c-memory-graph-retire.md` | 已收口，停在合并确认点（分支 `occam-c-memory-graph-retire` 自批 B 尖端 `2f093343` 线性叠放，未合入 main；全量门 2275 / 98，行为门 C1 24 / 24、C2 通过；收口记档见批 C spec §八） |
 | D | `2026-12-14-occam-d-skill-channels.md` | `docs/superpowers/plans/2026-12-14-occam-d-skill-channels.md` | 已收口，停在合并确认点（分支 `occam-d-skill-local` 自批 C 尖端 `2947fb14` 线性叠放、开工前并入 main `c95e3d94`，未合入 main；全量门 2305 / 99，行为门 D1 28 / 28、D2 6 / 6；收口记档见批 D spec §八） |
-| E | `2026-12-14-occam-e-proposal-auto-and-due-delivery.md` | 待写 | 进行中（2026-12-14 开工：规格书已落，分支 `occam-e-proposal-auto-and-due-delivery` 自批 D 尖端 `69bba22a` 叠放、开工前并入 main `6aef3cf2`；要行为门 E1 / E2） |
+| E | `2026-12-14-occam-e-proposal-auto-and-due-delivery.md` | `docs/superpowers/plans/2026-12-14-occam-e-proposal-auto-and-due-delivery.md` | 已收口，停在合并确认点（分支 `occam-e-proposal-auto-and-due-delivery` 自批 D 尖端叠放、开工前并入 main `6aef3cf2`，未合入 main；全量门 2342 / 100，验收 ALL PASS，行为门 E1 四项全过、E2-A 通过、E2-B 协议面全过（「可办」场景的写库子线四次里一次未过，记观察）；收口记档见 spec §八） |
 | F–I | 待写 | 待写 | 未开工 |
