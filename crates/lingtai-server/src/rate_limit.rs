@@ -350,14 +350,14 @@ pub fn client_ip(peer: IpAddr, forwarded_for: Option<&str>, trusted: &[Cidr]) ->
 }
 
 /// `X-Forwarded-For` 全部头行并成一行（RFC 9110 §5.3：同名字段多行等价
-/// 于逗号并起的一行；代理另起一行追加地址时，只读第一行 = 采信客户端
-/// 自填的那行）。头缺失或有行读不成文本 → `None`。
+/// 于逗号并起的一行；代理另起一行追加地址时，只读第一行 = 采信客户端自
+/// 填的那行）。坏字节的行替换后并入，与文本垃圾在 [`client_ip`] 同一条规则。
 pub(crate) fn forwarded_for(headers: &axum::http::HeaderMap) -> Option<String> {
     let mut lines = headers.get_all("x-forwarded-for").iter();
-    let mut joined = String::from(lines.next()?.to_str().ok()?);
+    let mut joined = String::from_utf8_lossy(lines.next()?.as_bytes()).into_owned();
     for line in lines {
         joined.push_str(", ");
-        joined.push_str(line.to_str().ok()?);
+        joined.push_str(&String::from_utf8_lossy(line.as_bytes()));
     }
     Some(joined)
 }
@@ -899,7 +899,7 @@ mod tests {
 
     /// 多条 `X-Forwarded-For` 头行等价于逗号并起的一行（RFC 9110 §5.3）：
     /// 代理把追加的地址写成另一条头行时，只读第一行等于采信客户端自填的
-    /// 那行。头缺失或有行不是可见 ASCII → `None`（调用侧退回对端地址）。
+    /// 那行。头缺失 → `None`（调用侧退回对端地址）。
     #[test]
     fn forwarded_for_joins_every_header_line() {
         let trusted = [cidr("127.0.0.1")];
@@ -932,19 +932,48 @@ mod tests {
             "单行原样交给 client_ip 裁空白"
         );
         assert_eq!(forwarded_for(&axum::http::HeaderMap::new()), None);
-        let mut binary = axum::http::HeaderMap::new();
-        binary.append(
+
+        // 读不成文本的行（坏字节换成替换字符并进来）与文本垃圾走同一条
+        // 左右规则：在真实客户端左侧不读，在右侧则整个头作废。整行不读的
+        // 话，带坏字节的客户端又落回代理的地址上计
+        let mut binary_left = axum::http::HeaderMap::new();
+        binary_left.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        binary_left.append(
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("198.51.100.7"),
         );
-        binary.append(
+        assert_eq!(
+            client_ip(proxy, forwarded_for(&binary_left).as_deref(), &trusted),
+            v4(198, 51, 100, 7),
+            "坏字节在左侧：落在代理追加的那行"
+        );
+        let mut binary_right = axum::http::HeaderMap::new();
+        binary_right.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("198.51.100.7"),
+        );
+        binary_right.append(
             "x-forwarded-for",
             axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
         );
         assert_eq!(
-            forwarded_for(&binary),
-            None,
-            "有一行读不成文本 → 整个头不读"
+            client_ip(proxy, forwarded_for(&binary_right).as_deref(), &trusted),
+            proxy,
+            "坏字节在右侧：再往左都不可信，整个头不采信"
+        );
+        let merged = axum::http::HeaderValue::from_bytes(&[
+            0xff, b',', b'1', b'9', b'8', b'.', b'5', b'1', b'.', b'1', b'0', b'0', b'.', b'7',
+        ])
+        .unwrap();
+        let mut merged_headers = axum::http::HeaderMap::new();
+        merged_headers.append("x-forwarded-for", merged);
+        assert_eq!(
+            client_ip(proxy, forwarded_for(&merged_headers).as_deref(), &trusted),
+            v4(198, 51, 100, 7),
+            "代理把坏头并入同一行再追加地址（nginx 的形态）：追加的地址仍是客户端"
         );
     }
 
