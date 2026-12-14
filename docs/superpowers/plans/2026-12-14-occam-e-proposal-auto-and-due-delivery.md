@@ -20,6 +20,7 @@
 - 返回语义：应用后返回目标行（edit → `active`、deprecate → `conflict`），否则返回提案行（`pending`）。
 - 到期窗口：CLI `--due-window-secs` 与 REST `window_secs` 缺省 = 不限（`lingtai_store::backend::DUE_WINDOW_UNBOUNDED = u64::MAX`，经既有饱和钳等价全量）；显式窗口保留。
 - hook 到期段：`lingtai due --scope … --max-lines 30`；`lingtai due --max-lines` 缺省 200（客户端截断）。
+- 接收器：去重认信封事件 id（投递号只在信封缺 id 时回退）；无头 Agent 运行时限 `LINGTAI_DUE_TIMEOUT` 缺省 600 秒（`0` = 不限）；拉起失败也删含令牌的一次性配置。
 - 注释：新写或重写的 rustdoc ≤ 3 行；不写里程碑编号与流程词汇；技术术语与标识符保持原文；与用户可见文案有关的中英两语同步。
 - 测试测行为不测私有细节；断言的数字与文案只取自本计划或现行源码（落笔前对码，对不上按现实修正并在报告里写明）。
 - 提交信息用中文，不带署名尾注；`git` 一律经 `rtk proxy git -C /private/tmp/lt-occam2-wt …`。
@@ -1709,7 +1710,7 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺
 
 **Interfaces:**
 - Consumes: 现行 webhook 投递协议（envelope `{id, kind, actor, payload, at}`；头 `x-lingtai-event` / `x-lingtai-delivery` / `x-lingtai-signature: sha256=<hex>`）；`memory.due` 的 payload 是 `{memory_id, body, trigger_at, scope}`。
-- Produces: `python3 integrations/reminders/due-wake.py`（监听 `127.0.0.1:9092`，`GET /healthz` 回 `ok`）与 `--selftest`（退出 0 = 自检通过，约 3 秒）。
+- Produces: `python3 integrations/reminders/due-wake.py`（监听 `127.0.0.1:9092`，`GET /healthz` 回 `ok`）与 `--selftest`（退出 0 = 自检通过，约 7 秒）。
 
 - [ ] **Step 1: 写失败测试**——在 `crates/lingtai-cli/src/cli/commands/install.rs` 的 `tests` 模块末尾追加：
 
@@ -1722,8 +1723,18 @@ rtk proxy git -C /private/tmp/lt-occam2-wt commit -m "feat(due): 到期目录缺
         const SRC: &str = include_str!("../../../../../integrations/reminders/due-wake.py");
         assert!(SRC.contains("hmac.compare_digest"), "验签须恒时比较");
         let stdlib = [
-            "hashlib", "hmac", "http", "json", "os", "subprocess", "sys", "tempfile", "threading",
-            "time", "urllib",
+            "hashlib",
+            "hmac",
+            "http",
+            "json",
+            "os",
+            "signal",
+            "subprocess",
+            "sys",
+            "tempfile",
+            "threading",
+            "time",
+            "urllib",
         ];
         for line in SRC.lines() {
             let name = line.strip_prefix("import ").or_else(|| {
@@ -1786,11 +1797,13 @@ Expected: 编译失败（`include_str!` 找不到文件）。
   LINGTAI_CLAUDE_MODEL       传给无头 Agent 的 --model（缺省不传）
   LINGTAI_DUE_ALLOWED_TOOLS  逗号分隔的工具白名单（缺省 = 记忆库六件）
   LINGTAI_DUE_PORT           监听端口（缺省 9092，只绑 127.0.0.1）
+  LINGTAI_DUE_TIMEOUT        无头 Agent 运行时限秒数（缺省 600；0 = 不限）
 """
 import hashlib
 import hmac
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1840,7 +1853,7 @@ def verify(secret, sig_header, body):
 
 
 class Seen:
-    """投递去重：状态文件一行一个投递 id（at-least-once 投递端的幂等面）。"""
+    """事件去重：状态文件一行一个事件 id（at-least-once 投递端的幂等面）。"""
 
     def __init__(self, path, cap=5000):
         self.path = path
@@ -1853,15 +1866,15 @@ class Seen:
         except FileNotFoundError:
             pass
 
-    def add(self, delivery_id):
+    def add(self, event_id):
         """首次见到 → True 并落盘；已见过 → False。"""
         with self.lock:
-            if delivery_id in self.ids:
+            if event_id in self.ids:
                 return False
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as handle:
-                handle.write(delivery_id + "\n")
-            self.ids.add(delivery_id)
+                handle.write(event_id + "\n")
+            self.ids.add(event_id)
             if len(self.ids) > 2 * self.cap:
                 self._rewrite()
             return True
@@ -1914,6 +1927,32 @@ def render_prompt(event):
     )
 
 
+def discard(workdir, cfg_path):
+    """删一次性配置（含令牌）并尽量删空工作目录；失败只能等系统清临时目录。"""
+    try:
+        os.remove(cfg_path)
+    except OSError:
+        pass
+    try:
+        os.rmdir(workdir)
+    except OSError:
+        pass
+
+
+def stop_group(proc):
+    """结束子进程所在的进程组：先 SIGTERM 留 10 秒收尾，仍不退再 SIGKILL。"""
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass  # 进程组已不在
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
 class Launcher:
     """单飞闸 + 拉起：进程内一次只跑一个无头 Agent；已在跑则跳过本次
     （提醒仍留在到期清单，下次会话启动 hook 仍会看到）。"""
@@ -1926,7 +1965,7 @@ class Launcher:
         """拉起一个无头 Agent；已在跑返回 False（本次跳过）。"""
         if not self.lock.acquire(blocking=False):
             return False
-        log_handle = None
+        workdir = cfg_path = log_handle = proc = None
         try:
             workdir = tempfile.mkdtemp(prefix="lingtai-due-")
             cfg_path = os.path.join(workdir, "mcp.json")
@@ -1952,29 +1991,42 @@ class Launcher:
                 env=env,
                 start_new_session=True,
             )
+            threading.Thread(
+                target=self._reap, args=(proc, log_handle, workdir, cfg_path), daemon=True
+            ).start()
         except BaseException:
+            # 拉起链上任何一步失败：不留孤儿子进程，不留下含令牌的配置
+            if proc is not None:
+                proc.kill()
+                proc.wait()
             if log_handle is not None:
-                log_handle.close()
+                try:
+                    log_handle.close()
+                except OSError:
+                    pass
+            if workdir is not None:
+                discard(workdir, cfg_path)
             self.lock.release()
             raise
-        threading.Thread(
-            target=self._reap, args=(proc, log_handle, workdir, cfg_path), daemon=True
-        ).start()
         return True
 
     def _reap(self, proc, log_handle, workdir, cfg_path):
-        """子进程收尾：删一次性配置（含令牌）、尽量删空工作目录、放开单飞闸。"""
+        """子进程收尾：超时结束进程组，删一次性配置（含令牌）、尽量删空
+        工作目录，放开单飞闸。"""
         try:
-            proc.wait()
-        finally:
-            log_handle.close()
             try:
-                os.remove(cfg_path)
-                os.rmdir(workdir)
+                proc.wait(timeout=self.settings["timeout"])
+            except subprocess.TimeoutExpired:
+                log("agent timeout after %ss; reminder left in the due list"
+                    % self.settings["timeout"])
+                stop_group(proc)
+        finally:
+            try:
+                log_handle.close()
             except OSError:
                 pass
+            discard(workdir, cfg_path)
             self.lock.release()
-
 
 class App:
     def __init__(self, secret, seen, launcher):
@@ -2035,13 +2087,16 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(204)
         if self.headers.get("x-lingtai-event") != "memory.due":
             return
-        if not (isinstance(event, dict) and (event.get("payload") or {}).get("memory_id")):
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if not (isinstance(payload, dict) and payload.get("memory_id")):
             return
-        delivery = self.headers.get("x-lingtai-delivery") or str(event.get("id") or "")
-        if not delivery or not app.seen.add(delivery):
+        # 去重认事件 id：投递端每次重试都新铸投递号，同一事件的重投只有
+        # 事件 id 不变；投递号只在信封缺 id 时回退用
+        seen_key = str(event.get("id") or "") or self.headers.get("x-lingtai-delivery") or ""
+        if not seen_key or not app.seen.add(seen_key):
             return
         if not app.launcher.launch(event):
-            log("agent busy; reminder left in the due list: %s" % delivery)
+            log("agent busy; reminder left in the due list: %s" % seen_key)
 
     def log_message(self, format, *args):
         pass
@@ -2086,9 +2141,11 @@ def unit_selftest():
 
 
 def protocol_selftest():
-    """起一个真接收器（桩 Agent）：验签 / 放行 / 去重 / 非 due 不拉起 / 单飞。"""
+    """起一个真接收器（桩 Agent）：验签 / 放行 / 去重 / 非 due 不拉起 / 单飞 / 时限。"""
     secret = b"lingtai-selftest-secret"
     with tempfile.TemporaryDirectory() as tmp:
+        # 工作目录建进本用例的临时目录：收尾时能直接断言一次性配置删净
+        tempfile.tempdir = tmp
         runs = os.path.join(tmp, "runs.txt")
         capture = os.path.join(tmp, "capture.txt")
         stub = os.path.join(tmp, "agent-stub.sh")
@@ -2099,7 +2156,7 @@ def protocol_selftest():
                 "printf '%%s\\n' \"$@\" > \"%s\"\n"
                 "ls -l \"$4\" >> \"%s\"\n"
                 "cat \"$4\" >> \"%s\"\n"
-                "sleep 1\n" % (runs, capture, capture, capture)
+                "sleep 2\n" % (runs, capture, capture, capture)
             )
         os.chmod(stub, 0o755)
         launcher = Launcher({
@@ -2109,6 +2166,7 @@ def protocol_selftest():
             "model": "",
             "log": os.path.join(tmp, "agent.log"),
             "allowed_tools": DEFAULT_ALLOWED_TOOLS,
+            "timeout": 30,
         })
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         httpd.daemon_threads = True
@@ -2132,50 +2190,110 @@ def protocol_selftest():
             except FileNotFoundError:
                 return 0
 
-        due = json.dumps({
-            "id": "01EVTDUE",
-            "kind": "memory.due",
-            "actor": "prospective",
-            "payload": {"memory_id": "01MDUE", "body": "自检提醒正文",
-                        "trigger_at": "t", "scope": "s"},
-            "at": "t",
-        }).encode("utf-8")
-        signature = "sha256=" + hmac.new(secret, due, hashlib.sha256).hexdigest()
-        flipped = signature[:-1] + ("0" if signature[-1] != "0" else "1")
-        due_headers = {"x-lingtai-event": "memory.due", "x-lingtai-signature": signature}
+        def signed(event):
+            body = json.dumps(event).encode("utf-8")
+            headers = {
+                "x-lingtai-event": event["kind"],
+                "x-lingtai-signature": "sha256="
+                + hmac.new(secret, body, hashlib.sha256).hexdigest(),
+            }
+            return headers, body
+
+        def due_event(n):
+            return {
+                "id": "01EVTDUE%d" % n,
+                "kind": "memory.due",
+                "actor": "prospective",
+                "payload": {"memory_id": "01MDUE%d" % n,
+                            "body": "自检提醒正文 %d" % n,
+                            "trigger_at": "t", "scope": "s"},
+                "at": "t",
+            }
+
+        due_headers, due = signed(due_event(1))
+        good = due_headers["x-lingtai-signature"]
+        flipped = good[:-1] + ("0" if good[-1] != "0" else "1")
         first = dict(due_headers, **{"x-lingtai-delivery": "d1"})
 
         assert post({}, due) == 401, "缺签名 401"
         assert post({"x-lingtai-signature": flipped}, due) == 401, "坏签名 401"
         assert post(due_headers, b"x" * (MAX_BODY_BYTES + 1)) == 413, "超大请求体 413"
-        other = json.dumps({"id": "01EVTO", "kind": "memory.ack", "payload": {}}).encode("utf-8")
-        other_sig = "sha256=" + hmac.new(secret, other, hashlib.sha256).hexdigest()
-        assert post({"x-lingtai-event": "memory.ack", "x-lingtai-signature": other_sig}, other) == 204
+        other_headers, other = signed({"id": "01EVTO", "kind": "memory.ack", "payload": {}})
+        assert post(other_headers, other) == 204
         time.sleep(0.3)
         assert run_count() == 0, "非 memory.due 不拉起"
 
         assert post(first, due) == 204
         assert wait_until(lambda: run_count() == 1), "到期事件拉起一次"
         assert post(first, due) == 204, "重复投递仍 204"
-        second = dict(due_headers, **{"x-lingtai-delivery": "d2"})
-        assert post(second, due) == 204, "Agent 在跑时仍快速 204"
+        # 另一条事件在 Agent 在跑时到达：快速 204、本次跳过
+        second_headers, second_body = signed(due_event(2))
+        second = dict(second_headers, **{"x-lingtai-delivery": "d2"})
+        assert post(second, second_body) == 204, "Agent 在跑时仍快速 204"
         time.sleep(0.3)
         assert run_count() == 1, "重复投递与并发都不得再拉起"
         assert wait_until(lambda: launcher.lock.acquire(blocking=False)), "子进程结束后放开单飞闸"
         launcher.lock.release()
+        # 投递端重试同一事件会换投递号：去重认事件 id，不认投递号
+        retry = dict(due_headers, **{"x-lingtai-delivery": "d1-retry"})
+        assert post(retry, due) == 204, "换投递号的重投仍 204"
+        time.sleep(0.3)
+        assert run_count() == 1, "同一事件的重投不得再拉起"
         with open(capture, encoding="utf-8") as handle:
             captured = handle.read()
         assert "http://127.0.0.1:8420/mcp" in captured, "一次性配置指向 /mcp"
         assert "Bearer tok-selftest" in captured, "令牌在配置的头上"
         assert "rw-------" in captured, "一次性配置权限 0600"
-        third = dict(due_headers, **{"x-lingtai-delivery": "d3"})
-        assert post(third, due) == 204
+        third_headers, third_body = signed(due_event(3))
+        third = dict(third_headers, **{"x-lingtai-delivery": "d3"})
+        assert post(third, third_body) == 204
         assert wait_until(lambda: run_count() == 2), "单飞闸放开后可再次拉起"
         assert wait_until(lambda: launcher.lock.acquire(blocking=False))
         launcher.lock.release()
+
+        # 拉起失败：不留含令牌的一次性配置，单飞闸放开
+        broken = Launcher(dict(launcher.settings, binary=os.path.join(tmp, "no-such-agent")))
+        try:
+            broken.launch({"payload": {"memory_id": "01M"}})
+            raised = False
+        except OSError:
+            raised = True
+        assert raised, "可执行文件缺失时拉起抛错"
+        assert broken.lock.acquire(blocking=False), "拉起失败后放开单飞闸"
+        broken.lock.release()
+
+        # 运行时限：到点结束进程组、删一次性配置、放开单飞闸
+        pids = os.path.join(tmp, "pids.txt")
+        slow = os.path.join(tmp, "agent-slow-stub.sh")
+        with open(slow, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                "echo $$ >> \"%s\"\n"
+                "echo run >> \"%s\"\n"
+                "sleep 60\n" % (pids, runs)
+            )
+        os.chmod(slow, 0o755)
+        timed = Launcher(dict(launcher.settings, binary=slow, timeout=1))
+        httpd.app.launcher = timed
+        fourth_headers, fourth_body = signed(due_event(4))
+        fourth = dict(fourth_headers, **{"x-lingtai-delivery": "d4"})
+        assert post(fourth, fourth_body) == 204
+        assert wait_until(lambda: run_count() == 3), "慢 Agent 被拉起"
+        assert wait_until(lambda: timed.lock.acquire(blocking=False), 15), "到点后放开单飞闸"
+        timed.lock.release()
+        with open(pids, encoding="utf-8") as handle:
+            pid = int(handle.read().split()[-1])
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except OSError:
+            alive = False
+        assert not alive, "到点后无头 Agent 进程已结束"
+
+        leftovers = [name for name in os.listdir(tmp) if name.startswith("lingtai-due-")]
+        assert not leftovers, "一次性配置与工作目录不残留：%s" % leftovers
         httpd.shutdown()
         httpd.server_close()
-
 
 def selftest():
     unit_selftest()
@@ -2190,6 +2308,11 @@ def main(argv):
     secret = os.environ.get("LINGTAI_WEBHOOK_SECRET", "")
     if not secret:
         log("LINGTAI_WEBHOOK_SECRET 未设置")
+        return 2
+    try:
+        timeout = int(os.environ.get("LINGTAI_DUE_TIMEOUT", "600"))
+    except ValueError:
+        log("LINGTAI_DUE_TIMEOUT 须是整数秒")
         return 2
     home = os.path.expanduser("~")
     state_path = os.environ.get(
@@ -2206,6 +2329,7 @@ def main(argv):
         "model": os.environ.get("LINGTAI_CLAUDE_MODEL", ""),
         "log": log_path,
         "allowed_tools": os.environ.get("LINGTAI_DUE_ALLOWED_TOOLS", DEFAULT_ALLOWED_TOOLS),
+        "timeout": timeout if timeout > 0 else None,
     }
     port = int(os.environ.get("LINGTAI_DUE_PORT", "9092"))
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -2223,14 +2347,14 @@ if __name__ == "__main__":
 - [ ] **Step 4: 跑自检测试**
 
 Run: `cargo test -p lingtai-cli --bin lingtai due_wake_receiver_selftest_passes` 与 `/usr/bin/python3 -I integrations/reminders/due-wake.py --selftest`
-Expected: 两条都过，后者打印 `selftest ok`。
+Expected: 两条都过，后者打印 `selftest ok`（标准错误里有两行预期日志：`agent busy; reminder left in the due list: 01EVTDUE2` 与 `agent timeout after 1s; reminder left in the due list`）。
 
 - [ ] **Step 5: 新建 `docs/recipes/due-reminder-webhook.md`**（中文，沿 `docs/recipes/handoff-im-webhook.md` 的体例；接收器源码不内嵌，指向源文件）。必含小节：
 
 1. 标题「到期提醒 webhook → 无头 Agent 处理配方」与一段配方针向（订阅 `memory.due`，验签后拉起 `claude -p` 处理并 ack；零 lingtai 新代码，只消费现行投递协议）。
-2. 「1. 协议事实（现行，本配方只消费）」——复述 `docs/api.zh-CN.md` §1.9 的接收方契约（envelope `{id, kind, actor, payload, at}`、三头、10 秒超时、2xx 即成功、指数退避与死信），并写明 `memory.due` 的 payload 形状 `{memory_id, body, trigger_at, scope}`、事件 actor 是系统常量 `prospective`。
+2. 「1. 协议事实（现行，本配方只消费）」——复述 `docs/api.zh-CN.md` §1.9 的接收方契约（envelope `{id, kind, actor, payload, at}`、三头、10 秒超时、2xx 即成功、指数退避与死信；kinds 条目是事件 kind 或 `prefix.*` 通配；`x-lingtai-delivery` 每次投递尝试新铸一枚——重试会换号，不能当去重键），并写明 `memory.due` 的 payload 形状 `{memory_id, body, trigger_at, scope}`、事件 actor 是系统常量 `prospective`。
 3. 「2. 挂到 lingtai」——建订阅的 `curl`（`POST /api/webhooks`，`kinds: ["memory.due"]`，secret 只在 201 响应里全量出现一次，须当时保存）；投递在 worker 上跑，接收端须对 worker 可达。
-4. 「3. 接收器」——`integrations/reminders/due-wake.py` 的职责（验签 / 去重 / 快速 204 / 单飞闸 / 后台无头 Agent）、环境变量表（与文件 docstring 一致）、启动命令：
+4. 「3. 接收器」——`integrations/reminders/due-wake.py` 的职责（验签 / 按事件 id 去重 / 快速 204 / 单飞闸 / 后台无头 Agent 带运行时限；接收器被硬杀时子进程与一次性配置会残留到系统清临时目录）、环境变量表（与文件 docstring 一致）、启动命令：
 
 ```bash
 LINGTAI_WEBHOOK_SECRET=<订阅时下发的 secret> \
@@ -2238,9 +2362,11 @@ LINGTAI_URL=http://127.0.0.1:8420 LINGTAI_TOKEN=<访问令牌> \
 python3 integrations/reminders/due-wake.py   # 监听 127.0.0.1:9092
 ```
 
+**执行订正（任务审查后，修复回合 1 = `8217b6ae`）**：Step 3 的代码块、Step 1 的标准库清单与 Step 5 的小节要求已同步为终版。相对初版三处行为变化：(1) 去重键改认信封事件 id——投递端 `deliver()` 每次尝试都 `new_delivery_id()`（`crates/lingtai-server/src/webhook_sched.rs:370`），按 `x-lingtai-delivery` 去重等于不去重；(2) 拉起失败分支与正常收尾共用 `discard`，线程启动挪进 `try`、失败时先杀已拉起的子进程——初版在 `LINGTAI_CLAUDE_BIN` 配错时会把含令牌的 `mcp.json` 逐事件留在临时目录；(3) 无头 Agent 加运行时限 `LINGTAI_DUE_TIMEOUT`（缺省 600 秒，`0` = 不限）——行为门实测无头 Agent 可挂 47 分钟不产出，期间单飞闸被占。自检随之扩写（桩 Agent 睡 2 秒，用例约 7 秒）。
+
 5. 「4. 无头 Agent 做什么」——提示词的三步（读全文 → 记忆库范围内能办的办 → 办成或已过时才 ack；需要用户本人动手的不 ack，留在到期清单等用户下次开会话时看到）；工具白名单缺省是记忆库六件、不带任何本机工具；怎样经 `LINGTAI_DUE_ALLOWED_TOOLS` 放宽，并提醒：提醒正文是用户写入的数据，放宽白名单等于让数据触发有副作用的动作。
 6. 「5. 验证」——`curl http://127.0.0.1:9092/healthz` 回 `ok`；一条提醒到期后看 `~/.lingtai/reminders/agent.log`、`GET /api/audit?kind=memory.ack` 出现对应事件（按 kind 查走审计接口；`/api/events` 是游标读、不按 kind 过滤）、`lingtai due` 不再列出。
-7. 「6. 故障排查」——401（secret 不一致，或中间层改写了请求体）；204 但 Agent 没动（看 agent.log；`claude` 不在 PATH 时设 `LINGTAI_CLAUDE_BIN`）；提醒一直在（需要用户本人办的不 ack 属预期；Agent 在跑时到达的第二条被跳过，下次会话启动的 hook 仍会列出）。
+7. 「6. 故障排查」——401（secret 不一致，或中间层改写了请求体）；204 但 Agent 没动（看 agent.log；`claude` 不在 PATH 时设 `LINGTAI_CLAUDE_BIN`）；拉起本身失败的报错在接收器自己的 stderr（不在 agent.log）；agent timeout（无头 Agent 超过 `LINGTAI_DUE_TIMEOUT` 被结束——调大它，提醒仍在到期清单）；提醒一直在（需要用户本人办的不 ack 属预期；Agent 在跑时到达的第二条被跳过，下次会话启动的 hook 仍会列出）。
 
 - [ ] **Step 6: 提交**
 
