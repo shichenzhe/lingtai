@@ -1,4 +1,4 @@
-# 里程碑索引（M1→M119 + DDD 重构批 0-16 + 截至 2026-12-13 的未编号批次）
+# 里程碑索引（M1→M119 + DDD 重构批 0-16 + 截至 2026-12-14 的未编号批次）
 
 > 性质：**一行一条的索引**（主题 + 落点），非叙事档案——每条背后的事实、裁决链与
 > 过程细节以 `docs/archive/specs/`（设计定案）、`.superpowers/sdd/`（实施账本）与 git 历史为准，
@@ -181,7 +181,7 @@
 重构全程行为零漂移（结构批 1-13）+ 受控收尾（批 14）；每批独立合并 main、全量门槛
 （test-all rc=0 + clippy -D warnings + fmt --check + accept-m3 绿）。
 
-## 3. 未编号批次（2026-12-07 → 2026-12-13）
+## 3. 未编号批次（2026-12-07 → 2026-12-14）
 
 里程碑编号在 round6/7/8 内延续（见 §1）；下列批次在同一窗口落地，未占 M 编号。
 
@@ -219,6 +219,8 @@
 | occurred_at（奥卡姆批 J 一级） | 业务发生时间——`memories.occurred_at`（SQLite v28 / PG v29）；encode 取会话事件时间、upgrade 取簇最早、promote 与 audit 继承；`MemoryDto.occurred_at`；`since` / `until` 换轴到发生时间（`COALESCE(occurred_at, created_at)`）；镜像导出往返；eval `--qa-context-date` 改读列（指针回溯退役）；行为门 A / B / C 读数见 testing.md §2.6。合并点全量门 2362 / 0、验收 ALL PASS | 68146600 |
 | 速修第五批（fix-audit-batch5） | 登录失败限流与审计：按账号（10 次）与客户端地址（30 次）两个独立维度的滑动窗（15 分钟），配了 `[auth.ldap]` 即生效；到阈值答 429 且不外呼 LDAP；判定即占位，并发突发时真去验凭证的次数不超过阈值；每次真做了凭证校验的失败落一条 `user.login_failed`（`blocked_by` 标出落定时已到阈值的维度，不含口令）；认证失败审计中间件跳过登录端点（登录端点的 401 恒为口令错）；CLI 分辨两种 429。两路独立审查的处置、对标业界与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十三。合并点全量门 2407 / 0 | dc1ee92f |
 | 速修第六批（fix-audit-batch6） | 登录限流的遗留项与客户端地址取值：按人抹除时删掉错口令 `user.login_failed` 行的 `ip` 键（按被尝试的用户名匹配）；`X-Forwarded-For` 的全部头行当同一个列表、在字节上自右向左读到第一个非受信地址即停（读不出的条目只在真实客户端右侧才让整个头作废）；限流地址键 IPv6 按 /64 计（审计行仍记精确地址）；被拒的尝试进日志留痕（每轮拦截第 1 次与之后每个数量级各一行告警）；补 `run()` 接线锚与「验证通过后答 503 也清账」的用例。NIST 的累计上限经核实后裁定不做。两路独立审查的处置与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十四。合并点全量门 2421 / 0 | 9ecc9627 |
+| 速修第七批（fix-bm25-case-fold） | BM25 大小写两后端对齐：SQLite 形态的索引侧 jieba 分词与查询预分词走同一个折叠函数（`jieba_folded_tokens`，与 pg_search 的 `LowerCaser` 一样逐字符折），语料里只以大写形态出现的专名用哪种写法都查得到——改前 SQLite 查 `Caroline` / `caroline` 各 20 / 0 命中、PG 各 0 / 20，改后两边都是 20 / 20。1650 道公共题配对（纯 BM25、LoCoMo、两后端）：PG R@5 +5.75pp、SQLite +1.25pp；标准仪器 0.3576 → 0.3685。不是 docs 审计带出的条目——来自 2026-12-12 Web UI 验收时的行为发现。两路独立审查的处置与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十五与 testing §2.7。合并点全量门 2440 / 0 | bc87d52d |
+| 速修第八批（fix-sqlite-index-commit） | SQLite 形态的磁盘索引提交不再逐文件 fsync：两个落盘 tantivy 索引（`index/`、`transcripts-index/`）只是底账的缓存、每次启动全量重建，上游 `MmapDirectory` 却每次提交都刷盘（一次单文档提交是八个文件上的十三次同步，macOS 上每次是 `F_FULLFSYNC`）；lingtai-search 新增 `CacheDirectory`，读、删、锁、监听委托 `MmapDirectory`、写保持它的语义（WORM、临时文件 + rename、属主读写权限），只是不做磁盘同步；每条加写 p50 从 125 毫秒降到 12 毫秒（机器被占时）/ 6 毫秒（较闲时），检索读数不变。同样不是 docs 审计带出的条目——它是调大小写折叠批的仪器时量到的「SQLite 写路径约 6 adds/s」的归因。两路独立审查的处置与读数见 `docs/specs/2026-12-12-code-audit-fixes.md` §十六与 testing §2.8。合并点全量门 2440 / 0 | 088153ef |
 
 ---
 

@@ -8,7 +8,7 @@
 |---|---|---|
 | `2026-12-11-legacy-baggage-fixes.md` | 历史包袱修复批 + 其后各收口批的记档位（裁定落地、模型设置热加载与跨进程传播等） | 仍在追加收口记档 |
 | `2026-12-11-webui-management-console.md` | WebUI 管理控制台整批与 round10 欠账（含未清条目） | 仍有欠账条目 |
-| `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档 + 会话结束 hook 根治的落地记档 + 第五批登录失败限流与审计的记档 + 第六批登录限流遗留项与客户端地址取值的记档 + 第七批 BM25 大小写两后端对齐的记档（§十五）+ 第八批 SQLite 形态磁盘索引提交不再逐文件 fsync 的记档（§十六）（速修六批与 hook 根治都已合入本地 main，未推送；第七批在分支 `fix-bm25-case-fold` 上完成、待合并，第八批在叠于其上的 `fix-sqlite-index-commit` 上完成、待合并，合并顺序第七批 → 第八批；安全三项的复核结论在 §九，各批的审查处置、读数与遗留裁定在 §十 ～ §十六） | 仍有欠账条目 |
+| `2026-12-12-code-audit-fixes.md` | docs 审计后代码侧问题的逐条复核裁定 + 速修批次记档 + 会话结束 hook 根治的落地记档 + 第五批登录失败限流与审计的记档 + 第六批登录限流遗留项与客户端地址取值的记档 + 第七批 BM25 大小写两后端对齐的记档（§十五）+ 第八批 SQLite 形态磁盘索引提交不再逐文件 fsync 的记档（§十六）（速修八批与 hook 根治都已合入本地 main，未推送；第七批在分支 `fix-bm25-case-fold` 上、第八批在叠于其上的 `fix-sqlite-index-commit` 上完成，按先七后八的顺序合入；安全三项的复核结论在 §九，各批的审查处置、读数与遗留裁定在 §十 ～ §十六） | 仍有欠账条目 |
 | `2026-12-12-handoff-agent-consumption.md` | 交接单 Agent 消费面（note 数组形态修复 + `lingtai handoff inbox` + session-start 注入 + MCP `handoff_list` / `handoff_get` / `handoff_accept`） | 已收口 |
 | `2026-12-12-occam-program.md` | 奥卡姆退役程序总账（功能冗余逐项判定、拆批 A–J、跨批裁定、业界对标闸口结论、各批状态） | 在飞 |
 | `2026-12-12-occam-a-retire-inert.md` | 批 A：decay / quality 退役（纯删除；dream 十一 pass 收到九个，stats 六键保留两键恒 null；as-of 经审阅改裁保留） | 已合入（55e99968） |
