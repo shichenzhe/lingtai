@@ -14,8 +14,8 @@
 //! 4. 登录失败限流（[`crate::login_throttle`]，白名单之后、外呼之前）与
 //!    LDAP 验证（[`crate::ldap::LdapVerifier`]，装配注入）：地址与账号
 //!    两个维度在窗内的次数任一到阈值 → 429——这次不验凭证（被拒的
-//!    尝试若记账，刷请求就能把封期无限续下去；留痕只进日志，拦着的键
-//!    累计被拒第 1 次与之后每个数量级各告警一行）；放行即占位，凭据错 →
+//!    尝试若记账，刷请求就能把封期无限续下去；留痕只进日志，告警节律见
+//!    `refusal_worth_a_warning`）；放行即占位，凭据错 →
 //!    401（占位留作一次失败、落审计 `user.login_failed`；凭证验证通过
 //!    清该账号的失败）；上游不可达/超时 → 503（占位撤回、不算失败；
 //!    对称 L0「上游错如实 503」——通用文案，细节只进服务端日志）；
@@ -193,7 +193,8 @@ async fn login_audit(
     }
 }
 
-/// 在阈值上的维度名（审计 payload 与日志的 `blocked_by`）。
+/// 审计 payload `blocked_by` 的值：在阈值上的维度名（日志行把同一份
+/// `Reached` 展成两个布尔字段，不走这里）。
 fn dimensions(reached: Reached) -> Vec<&'static str> {
     [("account", reached.account), ("ip", reached.ip)]
         .into_iter()
@@ -282,7 +283,7 @@ pub async fn login_core(
         Ok(attempt) => attempt,
         Err(denied) => {
             // 被拒的不记账、不落审计（刷请求就不能把封期续下去、把审计刷爆），
-            // 留痕只进日志：拦着的键累计被拒第 1 次与之后每个数量级各告警一行
+            // 留痕只进日志（告警节律见 `refusal_worth_a_warning`）
             if refusal_worth_a_warning(denied.refused) {
                 tracing::warn!(
                     account = %username,
@@ -320,9 +321,9 @@ pub async fn login_core(
             return Err(LoginDenied::Unreachable);
         }
     }
-    // 凭证已证实（含随后因账号禁用而 403 的情形）：清掉该账号的失败
-    // （手滑几次后登进来的人不再背着旧账）；这次尝试在地址上的占位
-    // 随 `attempt` 析构撤回
+    // 凭证已证实（含随后因账号禁用而答 403、存储层故障而答 503 的情形）：
+    // 清掉该账号的失败（手滑几次后登进来的人不再背着旧账）；这次尝试在
+    // 地址上的占位随 `attempt` 析构撤回
     ctx.throttle.verified(&username);
     // 5. users 表三分支：disabled / JIT 建号 / 继续发 token
     // TTL 生效值与到期串在分支前算好（两分支同吃）：JIT 首枚经
