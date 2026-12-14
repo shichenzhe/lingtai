@@ -330,6 +330,40 @@ async fn transcript_search_off_by_default_and_on_when_enabled() {
     assert!(clamped.len() <= 1);
 }
 
+/// 段索引目录同样是底账的缓存、不做磁盘同步（architecture §2.4）：段文件被
+/// 截断后启动须按底账重建，检索恢复。
+#[tokio::test]
+async fn open_rebuilds_transcript_index_left_incomplete_by_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let lt = Lingtai::open(dir.path()).unwrap();
+        ingest_one_segment(&lt, "o1", "s-w001", "段索引目录残缺时启动仍须恢复这段会话").await;
+    }
+    let index_dir = dir.path().join("transcripts-index");
+    let mut truncated = 0;
+    for entry in std::fs::read_dir(&index_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let keep = path.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n == "meta.json" || n == ".managed_files" || n.starts_with(".tantivy-")
+        });
+        if !keep {
+            std::fs::write(&path, b"").unwrap();
+            truncated += 1;
+        }
+    }
+    assert!(truncated > 0, "用例前提：段索引目录里有段文件");
+
+    let lt = Lingtai::open(dir.path()).unwrap();
+    lt.apply_search_tuning(SearchTuning {
+        transcript_enabled: true,
+        ..lt.search_tuning()
+    });
+    let hits = lt.transcript_search("残缺", "o1", 5, None).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, "s-w001");
+}
+
 /// M91 T3：token 预算尾裁——snippet chars/4 近似逐段累计，超预算从
 /// 尾部裁段（AML textual-v1 尾裁语义）；首段保底（预算过小不至于
 /// 空手而归）；缺省 16k 对短段不裁。

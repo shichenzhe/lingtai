@@ -1193,6 +1193,55 @@ mod tests {
         assert!(hits.is_empty());
     }
 
+    /// 把索引目录里的段文件截成零长，并留下一个改名前的临时文件——模拟
+    /// 断电后「改名已落盘、数据没落盘」的残缺形态；返回被截断的文件数。
+    fn damage_segment_files(index_dir: &std::path::Path) -> usize {
+        let mut truncated = 0;
+        for entry in std::fs::read_dir(index_dir).unwrap() {
+            let path = entry.unwrap().path();
+            let keep = path.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n == "meta.json" || n == ".managed_files" || n.starts_with(".tantivy-")
+            });
+            if !keep {
+                std::fs::write(&path, b"").unwrap();
+                truncated += 1;
+            }
+        }
+        std::fs::write(index_dir.join(".meta.json.7.tmp"), b"half-written").unwrap();
+        truncated
+    }
+
+    /// 索引目录不做磁盘同步、只是底账的缓存（architecture §2.4），断电后
+    /// 可能残缺：meta.json 是空文件，或段文件被截断。启动须按底账重建并恢复
+    /// 检索，而不是把坏段读进来或硬失败。
+    #[tokio::test]
+    async fn open_rebuilds_index_left_incomplete_by_a_crash() {
+        for damage in ["empty meta.json", "truncated segment files"] {
+            let dir = tempfile::tempdir().unwrap();
+            let m = {
+                let lt = Lingtai::open(dir.path()).unwrap();
+                lt.add(nm("断电后索引目录残缺时启动仍须恢复这条记忆"))
+                    .await
+                    .unwrap()
+            };
+            let index_dir = dir.path().join("index");
+            if damage == "empty meta.json" {
+                std::fs::write(index_dir.join("meta.json"), b"").unwrap();
+            } else {
+                assert!(
+                    damage_segment_files(&index_dir) > 0,
+                    "用例前提：索引目录里有段文件"
+                );
+            }
+
+            let lt = Lingtai::open(dir.path()).unwrap();
+            assert!(lt.get(&m.id).await.unwrap().is_some(), "{damage}");
+            let hits = lt.search("残缺", &MemFilter::default(), 10).unwrap();
+            assert_eq!(hits.len(), 1, "{damage}");
+        }
+    }
+
     // ---- M2-6：门面状态变更同步索引（Ruling R-M2-4）+ 版本链 ----
 
     #[tokio::test]
