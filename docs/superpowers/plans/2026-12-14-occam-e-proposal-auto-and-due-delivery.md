@@ -2216,7 +2216,7 @@ python3 integrations/reminders/due-wake.py   # 监听 127.0.0.1:9092
 ```
 
 5. 「4. 无头 Agent 做什么」——提示词的三步（读全文 → 记忆库范围内能办的办 → 办成或已过时才 ack；需要用户本人动手的不 ack，留在到期清单等用户下次开会话时看到）；工具白名单缺省是记忆库六件、不带任何本机工具；怎样经 `LINGTAI_DUE_ALLOWED_TOOLS` 放宽，并提醒：提醒正文是用户写入的数据，放宽白名单等于让数据触发有副作用的动作。
-6. 「5. 验证」——`curl http://127.0.0.1:9092/healthz` 回 `ok`；一条提醒到期后看 `~/.lingtai/reminders/agent.log`、`GET /api/events?kind=memory.ack` 出现对应事件、`lingtai due` 不再列出。
+6. 「5. 验证」——`curl http://127.0.0.1:9092/healthz` 回 `ok`；一条提醒到期后看 `~/.lingtai/reminders/agent.log`、`GET /api/audit?kind=memory.ack` 出现对应事件（按 kind 查走审计接口；`/api/events` 是游标读、不按 kind 过滤）、`lingtai due` 不再列出。
 7. 「6. 故障排查」——401（secret 不一致，或中间层改写了请求体）；204 但 Agent 没动（看 agent.log；`claude` 不在 PATH 时设 `LINGTAI_CLAUDE_BIN`）；提醒一直在（需要用户本人办的不 ack 属预期；Agent 在跑时到达的第二条被跳过，下次会话启动的 hook 仍会列出）。
 
 - [ ] **Step 6: 提交**
