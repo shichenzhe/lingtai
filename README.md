@@ -21,7 +21,7 @@ English | [简体中文](README.zh-CN.md)
 
 ### Governance
 
-- **Human gatekeeping**: agent edits and deprecations always await human review; pipeline output auto-lands but rolls back via version chains
+- **Human gatekeeping**: agent edits and deprecations follow the same auto-review policy as new writes in personal libraries (applied in the call, rollback via version chains); team/project libraries still await human review; pipeline output auto-lands but rolls back via version chains
 - **Conflict adjudication**: detected memory conflicts queue up for human resolution
 - **Poisoning defense**: four independent layers — unapproved writes stay invisible to retrieval, on-write contradiction checks flag suspect rows for human review, provenance pointers trace every memory to its source, and untrusted capture skips distillation entirely ([defense matrix](docs/architecture.md#84-the-memory-poisoning-defense-matrix))
 - **Data rights (GDPR)**: dual-format export, layered erasure

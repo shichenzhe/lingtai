@@ -251,8 +251,8 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | 节.键 | 缺省 | 说明 |
 |---|---|---|
 | `governance.require_approval` | `[]` = 直通 | scope 门禁列表——命中该 scope 的写入须审批。前缀匹配语义：尾星条目（`team:*`）命中全部子域（`team:eng`）；无尾星条目按精确等值。消费点只有一处：`POST /api/memories/upsert-by-source` 的**新 source 分支**（`lingtai memory import` 的服务端落点）——命中落 pending、未命中落 active；该路由的 update 分支、REST save 与 MCP `memory_add` 都不受本列表影响 |
-| `governance.judge_confidence` | `true` = 开 | 写入面置信度判定。REST save / MCP memory_add **不采信客户端自报的 `confidence`**：开关开且配了 `[llm.chat]` 时，写入当次由模型给分并落库（该分再参与 `auto_approve_min_confidence` 自动审）；开关关或没有主模型时取缺省 0.5。判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。Web UI 不提供置信度输入 |
-| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（直达 agent 执行面——经会话启动的 Skill 目录与规则文件的流程节；投影为 SKILL.md 是显式开启的原生 skills 通道，见 §14）。未设时：鉴权开启（`server.auth_token` 在场）= 关，行恒 pending；鉴权关闭则缺省注入 `min = 0.5` 的策略——系统判定置信度 ≥ 0.5 的非 procedural 行自动批 active（无判定器时缺省分 0.5 即达阈；判定失败留 pending；不注入矛盾预检 floor）；显式配置优先 |
+| `governance.judge_confidence` | `true` = 开 | 写入面置信度判定。REST save / MCP memory_add **不采信客户端自报的 `confidence`**：开关开且配了 `[llm.chat]` 时，写入当次由模型给分并落库（该分再参与 `auto_approve_min_confidence` 自动审）；开关关或没有主模型时取缺省 0.5。判定调用失败时取缺省分**并**不对该行自动批准（fail-closed——留在待审）。同一判定器也用于个人库 edit 提案的自动审（判定对象是编辑后内容）。Web UI 不提供置信度输入。单次判定允许 4096 个输出 token：正文只是一个小 JSON 对象，余量留给思考模型的推理 token（它计入输出上限）。思考模型会让每次写入多出数秒与几百个输出 token；求快可换非思考模型，或在端点支持的前提下配 llm.chat.enable_thinking = false |
+| `governance.auto_approve_min_confidence` | 未设 = 关 | 用户写入面自动审的置信度阈值。设置后，REST save / MCP memory_add 落 pending 的行若**系统判定**的置信度 `>= x` 在同次调用内自动批为 active（actor `auto`、审计事件 `memories.approved` reason=`auto:confidence>=x`、版本链快照可回滚）。procedural 类恒豁免（直达 agent 执行面——经会话启动的 Skill 目录与规则文件的流程节；投影为 SKILL.md 是显式开启的原生 skills 通道，见 §14）。未设时：鉴权开启（`server.auth_token` 在场）= 关，行恒 pending；鉴权关闭则缺省注入 `min = 0.5` 的策略——系统判定置信度 ≥ 0.5 的非 procedural 行自动批 active（无判定器时缺省分 0.5 即达阈；判定失败留 pending；不注入矛盾预检 floor）；显式配置优先。同一策略也审个人库上的 edit / deprecate 提案：编辑后内容判定达阈值的 edit 提案同调用内应用，deprecate 提案不看阈值直接应用，两者都返回目标行；团队 / 项目库与 procedural 记忆的提案恒留 pending 交人工审批（矛盾预检 floor 不作用于提案） |
 | `governance.auto_approve_conflict_floor` | 未设 = 关 | 矛盾预检 BM25 floor（仅在 min_confidence 在场时联动生效）：自动批前对照同 scope BM25 top-5（排除自命中、仅 active 行），任一命中分数 `>= x` → 留 pending 交人工裁决。BM25 分数未归一——经验校准走 `/api/stats` `auto_review` 质量两键回流（`auto_approved` / `conflict_opened_after`） |
 | `governance.extract_on_add` | `false` = 关 | 写入面原子化抽取。`true` 时 REST save / MCP memory_add 的 body 达 `extract_min_chars` 字符即经一次 LLM chat 调用拆为 N 条自包含原子事实，逐条走同一 pending 门（原文行**不**落库）；响应返回首条拆分行 + additive `extracted_ids`（全部 N 条 id，批量锚 `extract-on-add:<8hex>` 落每行 `sources`）。LLM 失败或 <2 条回退原文单条（fail-open，`trigger_dropped` 先例）。抽取真的触发时，请求里的 `trigger_at` / `expires_at` 不下传给拆分行——长正文提醒的触发时间会被丢掉。需 `[llm.chat]`——chat 缺席 = 能力关，仅启动单次 warn |
 | `governance.extract_min_chars` | `200` | 抽取触发下限（body 字符数，钳 ≥1）；低于此值原文直通，不调 LLM |
@@ -420,7 +420,7 @@ token_ttl_secs = 3600                   # 可选（本即缺省值）
 | `[llm.embedding]` | 检索退化纯 BM25（无向量路） |
 | `[llm.reranker]` | 无精排段 |
 | `[llm.vision]` | 图片引用原样保留 |
-| `server.auth_token` | 鉴权关——且此时若未设 `governance.auto_approve_min_confidence`，写入面自动审缺省落到 min = 0.5（REST save / MCP memory_add 中系统判定置信度 ≥ 0.5 的行落 active，见 §7） |
+| `server.auth_token` | 鉴权关——且此时若未设 `governance.auto_approve_min_confidence`，写入面自动审缺省落到 min = 0.5（REST save / MCP memory_add 中系统判定置信度 ≥ 0.5 的行落 active，见 §7；个人库提案的自动审也随之缺省开） |
 | `[auth.ldap]` | LDAP 登录关（`/api/auth/login` 404；`GET /login` → 静态提示页） |
 | `[auth.oauth]` | OAuth 端点不挂载（404）；JWT 通道不激活 |
 | `auth.ldap.login_*` 取缺省 | 配了 `[auth.ldap]` 即开启失败登录限流——同一账号 10 次 / 同一客户端地址 30 次错口令（15 分钟内），之后答 429 且不外呼 LDAP（§2.1） |

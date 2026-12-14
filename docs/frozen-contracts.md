@@ -94,8 +94,9 @@ tools, 2026-12-14):
   arrive as additive keys" — governs how existing tools evolve; it has no
   provision for withdrawing a tool or a route, so the withdrawal is recorded
   here as a sanctioned deviation. Replacement paths: a wrong or stale
-  memory goes through `memory_edit` / `memory_deprecate` (gated proposals,
-  human approval); session-text capture goes through REST
+  memory goes through `memory_edit` / `memory_deprecate` (gated proposals —
+  human approval; since batch E personal-library proposals go through the
+  same auto-review as new writes); session-text capture goes through REST
   `POST /api/capture` (`lingtai session ingest` and the session-end hook
   both post there). In the same batch `/api/stats` dropped the additive
   `feedback` segment and `auto_review.feedback_rejected`
