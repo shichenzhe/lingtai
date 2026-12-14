@@ -523,3 +523,167 @@ async fn reviewed_deprecate_stays_pending_outside_personal_scope_and_for_procedu
         .unwrap();
     assert_pending(&lt, &out, &proc, "lt:deprecate:").await;
 }
+
+// ---- 双后端矩阵：同一组场景在 sqlite 与 PG 上逐后端等价 ----
+
+use lingtai_store::test_support::harness;
+
+/// 提案自动审决策矩阵按后端参数化（`LINGTAI_TEST_PG_DSN` 未设时只跑
+/// sqlite）。留 pending 的场景先跑——`assert_pending` 断言的是全库无
+/// applied 事件；应用的场景后跑。
+#[tokio::test]
+async fn reviewed_proposals_matrix_across_backends() {
+    let h = harness().await;
+    for (name, b) in &h.cases {
+        eprintln!("reviewed proposals matrix on backend {name}");
+        let dir = tempdir();
+        let lt = Lingtai::open_with_backend(dir.path(), std::sync::Arc::clone(b))
+            .await
+            .unwrap();
+        let failing_gate = |min: f64| {
+            Some(ProposalGate {
+                policy: review_policy(min),
+                judge: Some(std::sync::Arc::new(FailingJudge)),
+            })
+        };
+
+        // —— 留 pending 的场景（先跑）——
+        lt.set_proposal_gate(None);
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：未装自动审的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(Some(ProposalGate {
+            policy: review_policy(0.8),
+            judge: None,
+        }));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：无判定器取缺省分的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(review_gate(0.8, 0.3));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：低于阈值的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        lt.set_proposal_gate(failing_gate(0.5));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：判定失败的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+
+        // 域外：team / project / procedural——判定分再高也留 pending，deprecate 同
+        lt.set_proposal_gate(review_gate(0.5, 0.99));
+        for scope in ["team:eng", "project:demo"] {
+            let t = active_of(&lt, MemoryType::Semantic, scope).await;
+            let out = lt
+                .propose_edit_reviewed(&t.id, &patch("矩阵：域外库的修正正文，长度足够"), "a", "t")
+                .await
+                .unwrap();
+            assert_pending(&lt, &out, &t, "lt:edit:").await;
+            let t = active_of(&lt, MemoryType::Semantic, scope).await;
+            let out = lt
+                .propose_deprecate_reviewed(&t.id, "矩阵：域外库的弃用理由，长度足够", "a")
+                .await
+                .unwrap();
+            assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+        }
+        let t = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：流程记忆的修正正文，长度足够"),
+                "a",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:edit:").await;
+        let t = active_of(&lt, MemoryType::Procedural, "personal:hjx").await;
+        let out = lt
+            .propose_deprecate_reviewed(&t.id, "矩阵：流程记忆的弃用理由，长度足够", "a")
+            .await
+            .unwrap();
+        assert_pending(&lt, &out, &t, "lt:deprecate:").await;
+
+        // —— 应用的场景（后跑）——
+        lt.set_proposal_gate(review_gate(0.8, 0.9));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_edit_reviewed(
+                &t.id,
+                &patch("矩阵：达标应用的修正正文，长度足够"),
+                "human:hjx",
+                "t",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.id, t.id, "{name}：edit 自动应用返回目标行");
+        assert_eq!(out.status, MemoryStatus::Active, "{name}");
+        assert_eq!(out.body, "矩阵：达标应用的修正正文，长度足够", "{name}");
+        let applied = events(&lt, "memory.edit_applied").await;
+        assert_eq!(applied.len(), 1, "{name}");
+        assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
+        assert_eq!(applied[0].1["target_id"], t.id, "{name}");
+        assert!(
+            events(&lt, "memory.edit_proposed")
+                .await
+                .iter()
+                .any(|(actor, payload)| actor == "human:hjx" && payload["target_id"] == t.id),
+            "{name}：提案事件记提出者"
+        );
+        assert_eq!(
+            lt.versions_of(&t.id).await.unwrap().last().unwrap().1,
+            "auto",
+            "{name}：版本链 actor=auto"
+        );
+
+        // deprecate 不看判定分：判定器恒失败也照常应用
+        lt.set_proposal_gate(failing_gate(0.8));
+        let t = active_of(&lt, MemoryType::Semantic, "personal:hjx").await;
+        let out = lt
+            .propose_deprecate_reviewed(
+                &t.id,
+                "矩阵：被新结论取代的弃用理由，长度足够",
+                "human:hjx",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.id, t.id, "{name}：deprecate 自动应用返回目标行");
+        assert_eq!(out.status, MemoryStatus::Conflict, "{name}");
+        let applied = events(&lt, "memory.deprecate_applied").await;
+        assert_eq!(applied.len(), 1, "{name}");
+        assert_eq!(applied[0].0, "auto", "{name}：应用事件 actor=auto");
+    }
+}
