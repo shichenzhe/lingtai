@@ -457,7 +457,8 @@ def protocol_selftest():
         )
         # 头写成 memory.due 也不算：种类只认信封里签过名的 kind
         assert post(dict(other_headers, **{"x-lingtai-event": "memory.due"}), other) == 204
-        time.sleep(0.3)
+        # 等够一次冷启动的 exec：桩脚本首次拉起要几百毫秒，等短了这条直接锁点不着火
+        time.sleep(1.0)
         assert run_count() == 0, "非 memory.due 不拉起"
 
         assert post(first, due) == 204
