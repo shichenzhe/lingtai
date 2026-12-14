@@ -1338,8 +1338,7 @@ mod m96_due_catalog_tests {
         assert!(!cat.ends_with('\n'), "末行不带换行（index 原文契约同款）");
         // 多行 body 截首行：第二行不得泄入
         assert!(!cat.contains("第二行"), "多行 body 截首行：{cat:?}");
-        // title 不进到期目录（spec §六：body 首行——与 skill 目录 title
-        // 优先的口径差异）
+        // title 不进到期目录（取 body 首行——与 skill 目录的 title 优先不同）
         assert!(!cat.contains("标题不进到期目录"), "title 不参与：{cat:?}");
     }
 
