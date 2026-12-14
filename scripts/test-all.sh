@@ -12,7 +12,8 @@
 #
 # 计时与启动守卫（R6-D-②）：每段结束打用时行、EXIT 标记行前打 total 行
 # （EXIT 行格式不变，仍是完成标记）；启动时宿主 load1>4 打 WARN——IO 饥饿
-# 会令慢用例假死、表象同代码挂死（批 15b 实证），错峰重跑优于排查代码；
+# 会令慢用例假死、表象同代码挂死（批 15b 实证），错峰重跑优于排查代码
+# （2026-12-14 起落盘索引提交不再逐文件 fsync，该前提减弱；守卫保留）；
 # 启动时另自检 PG 测试实例 lingtai% 库的残留外部连接（psql 缺席走容器垫
 # 片）——在跑的另一轮共存会互 truncate、中断残留半开连接会卡死单写者守
 # 卫，均为环境假象非代码回归。
@@ -104,6 +105,7 @@ export LINGTAI_TEST_PG_DSN LINGTAI_TEST_PGSEARCH_DSN LINGTAI_TEST_AGE_DSN LINGTA
 
 # 启动守卫（R6-D-②）：宿主 load1>4 时慢用例（tantivy 串行写等）会 IO 饥饿
 # 假死、表象同代码挂死（批 15b 实证）——WARN 建议错峰，非硬失败
+# （2026-12-14 起落盘索引提交不再逐文件 fsync，该前提减弱；守卫保留）
 LOAD1=$(uptime | sed -E 's/.*load averages?: //' | awk '{print $1}' | tr -d ',')
 case "${LOAD1:-}" in
   '' | *[!0-9.]*) ;; # 解析失败（异形平台）静默放过
