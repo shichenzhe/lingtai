@@ -280,7 +280,7 @@ require_approval = []       # 要求审批的 scope 模式列表（前缀匹配�
 # 非 procedural 写入自动批 active，显式配置优先）：
 # auto_approve_min_confidence = 0.8    # 主开关：落 pending 后
 #                          # confidence ≥ 阈值自动批 active（procedural 恒
-#                          # 豁免——SKILL.md 投影直达执行面；版本链可回滚 +
+#                          # 豁免——经 hook 目录直达 Agent 执行面；版本链可回滚 +
 #                          # memories.approved 审计）。阈值比较的是系统判定
 #                          # 的置信度——请求里自报的 confidence 不采信；
 #                          # 无判定器时置信度取缺省 0.5，判定失败留 pending

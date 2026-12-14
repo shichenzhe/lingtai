@@ -2,8 +2,8 @@
 //! list_tools 10 个固定工具名 + memory_add → memory_search 往返 + 错误路径不 panic。交接单三件在列。
 //! memory_get 附 sources_readable 读键 + source_view 指针回溯在列；
 //! memory_edit / memory_deprecate 提案两件与 reminder_ack 到期提醒
-//! 消费确认在列。skills 供给面 stdio 网关往返（RestBackend 中继
-//! 既有 /api/memories——`lingtai local` 形态）。
+//! 消费确认在列。skills 供给面 stdio 往返（RestBackend 中继
+//! 既有 /api/memories；夹具显式开供给面——`lingtai local` 网关随缺省关）。
 
 use std::sync::Arc;
 
@@ -672,11 +672,12 @@ async fn memory_edit_memory_deprecate_wire_roundtrip() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---- M95：skills 供给面 stdio 网关往返（RestBackend 中继既有 /api/memories）----
+// ---- skills 供给面 stdio 往返（RestBackend 中继既有 /api/memories）----
 
-/// stdio 网关形态（`lingtai local` 同构）：MemServer 挂 RestBackend（真
-/// HTTP 中继既有 /api/memories——网关零新协议转发面）经 duplex 字节流（与
-/// stdio 同构）真分发：rmcp 3.12 client 侧 `list_skills`（server capability
+/// stdio 形态（与 `lingtai local` 网关同构；原生 skills 在夹具里显式开——
+/// 生产网关随缺省关）：MemServer 挂 RestBackend（真 HTTP 中继既有
+/// /api/memories——网关零新协议转发面）经 duplex 字节流（与 stdio 同构）
+/// 真分发：rmcp 3.12 client 侧 `list_skills`（server capability
 /// 广告 skills 才发——`peer_info.capabilities.supports_skills()` 门）+
 /// `resources/read`（stdio 无 HTTP 头面，SEP-2243 不涉）。同源锚：wire 上的
 /// SKILL.md 字节与 wire 面 DTO（mock 体）经单源 `render_skill_md` 渲染逐字节

@@ -166,6 +166,21 @@ async fn local_stdio_handshake_survives_busy_gateway_port() {
         line.contains("lingtai"),
         "initialize 响应应含 serverInfo: {line}"
     );
+    // 网关 stdio 面的能力位随缺省：只有 tools——原生 skills / resources 不广告
+    let init: serde_json::Value =
+        serde_json::from_str(line.trim()).expect("initialize 响应是单行 JSON");
+    let caps = &init["result"]["capabilities"];
+    assert!(caps.get("tools").is_some(), "tools 能力位须在场：{line}");
+    assert!(
+        caps.get("resources").is_none(),
+        "网关 stdio 面不得广告 resources（原生 skills 随缺省关）：{line}"
+    );
+    assert!(
+        caps.get("extensions")
+            .and_then(|e| e.get("io.modelcontextprotocol/skills"))
+            .is_none(),
+        "网关 stdio 面不得广告 skills 扩展位：{line}"
+    );
 
     // 补发 notifications/initialized 完成握手（缺它时 stdin EOF 会被 rmcp
     // 判为会话中断，exit 1——见 README 人工清单第 1 项）

@@ -1303,8 +1303,7 @@ mod tests {
 
     /// session-start 第二段（skill 目录注入）的行为：桩 `lingtai` 对
     /// `skills` 回目录文本时，脚本须输出【LingTai Skill 目录】段并把 scope
-    /// 透传给 CLI。赋值语句一旦被并进上一行注释，变量恒空、整段静默缺失
-    /// ——内容断言抓不到这种形态，只有真跑脚本才行。
+    /// 透传给 CLI；从标题行到输出结尾整段逐字相等（提示句不许被同名的上一段兜住）。
     #[cfg(unix)]
     #[test]
     fn session_start_hook_emits_skill_catalog_block() {
@@ -1346,22 +1345,69 @@ mod tests {
             stdout.contains("01a：桩技能（裸 id 目录行）"),
             "桩目录行（裸 id 形态）原样进段：{stdout}"
         );
-        assert!(stdout.contains("memory_get"), "读全文指引须在场：{stdout}");
-        assert!(
-            stdout.contains("最近修改的 30 条"),
-            "截断说明须在场：{stdout}"
+        // 索引段的指引句（上一段）本就含 memory_search / memory_get——逐词
+        // contains 对这一段没有区分力，须整段比对。
+        const SKILL_HEADER: &str = "【LingTai Skill 目录】以下为可复用技能（active procedural 记忆，执行任务前可对照选用）：";
+        const SKILL_HINT: &str = "读全文调用 MCP 工具 memory_get（id 即每行冒号前的标识）；这里最多列最近修改的 30 条，找更多用 memory_search（type=procedural）。";
+        let block = stdout
+            .split_once(SKILL_HEADER)
+            .map(|(_, tail)| format!("{SKILL_HEADER}{tail}"))
+            .unwrap_or_else(|| panic!("skill 目录段须输出：{stdout}"));
+        assert_eq!(
+            block,
+            format!(
+                "{SKILL_HEADER}\nstub-skills:skills --scope personal:u7 --max-lines 30\n\
+                 01a：桩技能（裸 id 目录行）\n{SKILL_HINT}\n"
+            ),
+            "目录段定形：标题、目录文本、读全文指引依次四行，且已退役工具不再被指引"
         );
-        assert!(
-            stdout.contains("memory_search"),
-            "找更多指引须在场：{stdout}"
-        );
-        assert!(
-            !stdout.contains("skill_read"),
-            "已退役工具不得再被指引：{stdout}"
-        );
-        assert!(
-            !stdout.contains("skill_list"),
-            "已退役工具不得再被指引：{stdout}"
+    }
+
+    /// session-start 第三段（到期提醒）的行为：桩 `lingtai` 对 `due` 回目录
+    /// 文本时，脚本须输出【LingTai 到期提醒】段并把 scope 透传给 CLI；
+    /// 从标题行到输出结尾整段逐字相等（尾行提示句点名 memory_get 与 reminder_ack）。
+    #[cfg(unix)]
+    #[test]
+    fn session_start_hook_emits_due_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // PATH 桩：`due` 回显收到的参数（验 scope 透传）并回一行裸 id 目录行；
+        // 其余子命令一律静默成功（零噪音）
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("lingtai");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = due ]; then echo \"stub-due:$*\"; echo \"01b：桩提醒（裸 id 目录行）（due 2026-12-14T00:00:00Z）\"; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.path().join("session-start.sh");
+        fs::write(&script, HOOK_SESSION_START).unwrap();
+
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LINGTAI_USER", "u7")
+            .output();
+        let Ok(out) = out else {
+            return; // bash 缺席：跳过（非 unix 形态）
+        };
+        assert!(out.status.success(), "hook 恒退出 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        const DUE_HEADER: &str = "【LingTai 到期提醒】以下是已触发待处理的事项（过去 24h）：";
+        const DUE_HINT: &str = "读详情调用 MCP 工具 memory_get（id 即每行冒号前的标识）；处理完成后调用 reminder_ack 摘除提醒。";
+        let block = stdout
+            .split_once(DUE_HEADER)
+            .map(|(_, tail)| format!("{DUE_HEADER}{tail}"))
+            .unwrap_or_else(|| panic!("到期提醒段须输出：{stdout}"));
+        assert_eq!(
+            block,
+            format!(
+                "{DUE_HEADER}\nstub-due:due --scope personal:u7\n\
+                 01b：桩提醒（裸 id 目录行）（due 2026-12-14T00:00:00Z）\n{DUE_HINT}\n"
+            ),
+            "到期段定形：标题、目录文本、尾行提示依次四行"
         );
     }
 

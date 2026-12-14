@@ -1,4 +1,4 @@
-//! skill 投影渲染——原生 skills 供给面（`[mcp] skills_supply` 开关）与
+//! skill 投影渲染——原生 skills 供给面（`[mcp] skills_supply` 开关，缺省关）与
 //! hook 目录（Skill 目录、到期目录）的渲染单点。
 
 use rmcp::model::ErrorData;

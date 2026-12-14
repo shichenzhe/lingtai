@@ -6267,7 +6267,7 @@ async fn add_reviewed_added_event_team_scope_falls_back_to_system() {
     assert_eq!(added[0].payload["scope"], "team:eng");
 }
 
-/// procedural 豁免臂：procedural 类经 M92 SKILL.md 投影直达 agent
+/// procedural 豁免臂：procedural 类经 hook 目录 + memory_get 直达 agent
 /// 执行面（事故半径最大）——置信再高也恒留人审，不参与自动批。
 #[tokio::test]
 async fn add_reviewed_procedural_type_exempt_from_auto_approve() {

@@ -78,6 +78,7 @@ pub async fn run_gateway(client: ClientSettings) -> Result<()> {
             let server = MemServer {
                 backend,
                 default_scope,
+                // 网关读不到服务端 [mcp]，原生 skills 随缺省关——要这一面走直连 /mcp。
                 skills_supply: false,
             };
             let (stdin, stdout) = rmcp::transport::io::stdio();
@@ -139,6 +140,7 @@ fn mcp_router(backend: Arc<RestBackend>, default_scope: String) -> Router {
             Ok(MemServer {
                 backend,
                 default_scope: default_scope.clone(),
+                // 网关读不到服务端 [mcp]，原生 skills 随缺省关——要这一面走直连 /mcp。
                 skills_supply: false,
             })
         },
@@ -462,6 +464,56 @@ mod tests {
         );
     }
 
+    /// 取 initialize 响应里的 capabilities 对象（响应体是 JSON 或 SSE 都行：
+    /// 从 `"capabilities":` 之后起做流式解析）。
+    fn capabilities_in(body: &str) -> serde_json::Value {
+        let key = "\"capabilities\":";
+        let start = body.find(key).expect("initialize 响应须带 capabilities");
+        let mut rest = &body[start + key.len()..];
+        while matches!(rest.as_bytes().first(), Some(b' ' | b'\n' | b'\r')) {
+            rest = &rest[1..];
+        }
+        serde_json::Deserializer::from_str(rest)
+            .into_iter::<serde_json::Value>()
+            .next()
+            .expect("capabilities 是 JSON")
+            .expect("capabilities 可解析")
+    }
+
+    /// 网关本地挂载面的能力位随缺省：只有 tools——原生 skills / resources
+    /// 不广告（与 stdio 面同一缺省）。
+    #[tokio::test]
+    async fn local_mount_advertises_tools_only() {
+        let (upstream, _id) = spawn_noauth_upstream().await;
+        let gw = spawn_gateway(upstream, None, "default").await;
+        let client = lingtai_llm::http::lingtai_client().build().unwrap();
+        let body = client
+            .post(format!("{gw}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            )
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let caps = capabilities_in(&body);
+        assert!(caps.get("tools").is_some(), "tools 能力位须在场：{body}");
+        assert!(
+            caps.get("resources").is_none(),
+            "网关挂载面不得广告 resources（原生 skills 随缺省关）：{body}"
+        );
+        assert!(
+            caps.get("extensions")
+                .and_then(|e| e.get("io.modelcontextprotocol/skills"))
+                .is_none(),
+            "网关挂载面不得广告 skills 扩展位：{body}"
+        );
+    }
+
     /// M41（Task 2）：default_user 配置传播——网关 memory_add 无 scope 落
     /// `personal:<default_user>`。default_user="accept"（上游 serve
     /// `[dream] default_user = "accept"` 部署的同值声明）→ personal:accept，
@@ -507,16 +559,16 @@ mod tests {
     }
 
     /// 上游 serve 直连面（DirectBackend 所在）的只读冒烟：三步会话调
-    /// `memory_search`，播种行按词命中（无身份调用与 default_scope / owner 无关）。
+    /// `memory_search`，不传 scope 的无身份调用按缺省回填、按词命中播种行。
     #[tokio::test]
     async fn upstream_mcp_memory_search_reads_direct_face() {
         let dir = tempfile::tempdir().unwrap();
         let lt = Arc::new(Lingtai::open(dir.path()).unwrap());
-        let skill = lt
+        let seeded = lt
             .add(NewMemory {
                 type_: MemoryType::Procedural,
                 scope: "personal:accept".into(),
-                title: Some("直连面 skill 目录条目".into()),
+                title: Some("直连面检索目标".into()),
                 body: "发布前跑 lingtai memory export 校验".into(),
                 confidence: 0.8,
                 status: MemoryStatus::Active,
@@ -561,13 +613,13 @@ mod tests {
         });
         let gw = format!("http://{addr}");
 
-        let body = memory_search_via(&gw, "export 校验", Some("personal:accept")).await;
+        let body = memory_search_via(&gw, "export 校验", None).await;
         assert!(
             !body.contains("\"error\""),
             "memory_search 应成功返回命中包络：{body}"
         );
         assert!(
-            body.contains(&skill.id),
+            body.contains(&seeded.id),
             "检索命中 = 播种的 active procedural 行：{body}"
         );
     }

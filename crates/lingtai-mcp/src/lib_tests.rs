@@ -1279,7 +1279,7 @@ mod m92_skill_catalog_tests {
     }
 
     #[test]
-    fn skill_catalog_lines_are_name_description_pairs() {
+    fn skill_catalog_lines_are_id_description_pairs() {
         let cat = render_skill_catalog(&[
             dto("01a", Some("发布流程"), "发布前跑 export 校验"),
             dto("01b", None, "部署前先备份再迁移数据"),

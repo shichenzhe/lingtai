@@ -115,9 +115,17 @@ pub(super) fn log_tail(path: &std::path::Path) -> String {
     lines[start..].join("\n")
 }
 
+/// 端口被占的日志信号：strerror 文案 + 两种系统错误码形态（macOS 48 /
+/// Linux 98）——与 locale 无关。
+fn port_taken(tail: &str) -> bool {
+    tail.contains("Address already in use")
+        || tail.contains("os error 48")
+        || tail.contains("os error 98")
+}
+
 /// 起临时 serve 并等就绪：取号 → 落配置 → 拉起子进程 → 探测就绪。子进程
-/// 提前退出即判（不等满探测上限）；日志显示端口被占就换号重试，最多三次。
-/// 其它失败带日志尾上抛。`write_cfg` 按端口写 serve 配置文件。
+/// 提前退出即判（不等满探测上限）；端口被占换号重试（最多三次，各次日志尾
+/// 保留进最终报错），其它失败带日志尾上抛。`write_cfg` 按端口写配置。
 pub(super) async fn spawn_serve(
     bin: &std::path::Path,
     cfg_path: &std::path::Path,
@@ -126,6 +134,7 @@ pub(super) async fn spawn_serve(
 ) -> Result<(tokio::process::Child, RestBackend)> {
     const ATTEMPTS: u8 = 3;
     let mut attempt = 0;
+    let mut tails: Vec<String> = Vec::new();
     loop {
         attempt += 1;
         let port = free_port()?;
@@ -146,10 +155,20 @@ pub(super) async fn spawn_serve(
         if let Err(e) = wait_ready(&mut child, &backend).await {
             shutdown_child(&mut child).await;
             let tail = log_tail(log_path);
-            if tail.contains("Address already in use") && attempt < ATTEMPTS {
+            if port_taken(&tail) && attempt < ATTEMPTS {
+                tails.push(format!(
+                    "--- 第 {attempt} 次（端口 {port} 被占，换号重试）---\n{tail}"
+                ));
                 continue;
             }
-            bail!("临时 serve 未就绪：{e:#}\nserve.log 尾部：\n{tail}");
+            let history = if tails.is_empty() {
+                String::new()
+            } else {
+                format!("\n此前各次的日志尾部：\n{}", tails.join("\n"))
+            };
+            bail!(
+                "临时 serve 未就绪（已试 {attempt} 次）：{e:#}\nserve.log 尾部：\n{tail}{history}"
+            );
         }
         return Ok((child, backend));
     }
@@ -165,7 +184,11 @@ pub(super) async fn wait_ready(
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            bail!("临时 serve 提前退出（{status}）");
+            let how = match status.code() {
+                Some(c) => format!("exit {c}"),
+                None => format!("{status:?}"),
+            };
+            bail!("临时 serve 提前退出（{how}）");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -181,5 +204,38 @@ pub(super) fn shallow_backend(b: &RestBackend) -> RestBackend {
         auth_token: b.auth_token.clone(),
 
         timeout: None,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// 子进程立即退出时不盲等就绪上限：很快带退出码返回「提前退出」。
+    #[tokio::test]
+    async fn spawn_serve_reports_early_exit_without_waiting_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-serve");
+        std::fs::write(&bin, "#!/bin/sh\nexit 3\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let err = spawn_serve(
+            &bin,
+            &dir.path().join("serve.toml"),
+            &dir.path().join("serve.log"),
+            |_| Ok(()),
+        )
+        .await
+        .err()
+        .expect("子进程立即退出须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("提前退出（exit 3）"), "{msg}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "不得盲等就绪上限：{msg}"
+        );
     }
 }

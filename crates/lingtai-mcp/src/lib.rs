@@ -1222,7 +1222,7 @@ impl ServerHandler for MemServer {
     // （supported_by 对 resourcesListChanged 的放行门）+ subscribe（
     // supported_by 对 resourceSubscriptions 的放行门——model.rs:2387 实证
     // subscribe 未广告时 per-URI 订阅被整体削掉）；false 恒 tools 单面
-    // （企业自审零漂移形态）。
+    // （缺省形态）。
     // 关闭时四方法另在 handler 入口答 method_not_found（require_supply）
     // ——rmcp 的 capability 门只拦 skills/*。
     fn get_info(&self) -> ServerConfig {
