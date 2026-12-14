@@ -119,7 +119,7 @@ git commit -m "refactor(mcp): 退役 skill_list 与 skill_read 两个工具—�
 
 - [ ] **Step 1: 先改三个目录渲染用例，确认红**
 
-`src/lib_tests.rs` 的 `skill_catalog_lines_are_name_description_pairs`：期望行从 `lingtai-<id>：<description>` 改为 `<id>：<description>`；`due_catalog_lines_are_body_head_with_due_stamp`：两行期望去掉 `lingtai-` 前缀；`skill_catalog_empty_is_empty_string` 不变。
+`src/lib_tests.rs` 的 `skill_catalog_lines_are_id_description_pairs`：期望行从 `lingtai-<id>：<description>` 改为 `<id>：<description>`；`due_catalog_lines_are_body_head_with_due_stamp`：两行期望去掉 `lingtai-` 前缀；`skill_catalog_empty_is_empty_string` 不变。
 
 Run: `cargo test -p lingtai-mcp --lib catalog`
 Expected: 上述两个用例 FAIL。

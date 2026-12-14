@@ -15,7 +15,7 @@
 | `2026-12-13-occam-j-occurred-at.md` | 批 J 一级：业务发生时间 `occurred_at`（列 + 派生规则 + DTO + `since` / `until` 换轴；评测日期源改列） | 已收口（已合入本地 main 68146600，未推送；读数见 docs/testing.md §2.6，收口记档见 spec §八） |
 | `2026-12-13-occam-b-feedback-retire.md` | 批 B：反馈线退役 + `session_capture` 摘除（检索反馈采集、曝光日志、dream 反馈隔离级一并退；MCP 工具 14 → 12、dream 九 pass 收到八个；三个事件种类留作历史只读） | 已收口，停在合并确认点（分支 `occam-b-feedback-retire` 尖端见 spec §八，未合入 main；读数与收口记档见 spec §八） |
 | `2026-12-14-occam-c-memory-graph-retire.md` | 批 C：记忆边图谱退役（dream `link` pass、`memory_edges` 读写面、`GraphBackend` 三实现与 AGE / Neo4j 镜像、`/app/graph` 页；dream 八 pass 收到七个、REST 路由 80 → 79；实体图不动；`memory_edges` 表停写不删） | 已收口，停在合并确认点（分支 `occam-c-memory-graph-retire` 自批 B 尖端 `2f093343` 线性叠放，未合入 main；全量门 2275 / 98 目标，验收 ALL PASS，浏览器级 595 / 595，行为门 C1 改前改后各 24 / 24；读数与收口记档见 spec §八） |
-| `2026-12-14-occam-d-skill-channels.md` | 批 D：Skill 通道取一（删 `generate skill-md` 与 `skill_list` / `skill_read`、MCP Skills 扩展缺省关、hook 目录改指 `memory_get`；`lingtai local` 降可选挪到批 G 之后） | 实施中 |
+| `2026-12-14-occam-d-skill-channels.md` | 批 D：Skill 通道取一（删 `generate skill-md` 与 `skill_list` / `skill_read`、MCP Skills 扩展缺省关、hook 目录改指 `memory_get`；`lingtai local` 降可选挪到批 G 之后） | 已收口，停在合并确认点（分支 `occam-d-skill-local` 自批 C 尖端叠放，未合入 main；全量门 2305 / 99，行为门 D1 28 / 28、D2 6 / 6；收口记档见 spec §八） |
 | `2026-12-13-session-end-hook-design.md` | 会话结束 hook 整文件上送的根治：现行脚本的实测、方案取舍、业界对标、八处裁定点与开工前须实测的行为门 | 方案 C 已落地并合入本地 main（0f9027db；没跑真模型，落地记档在审计账本 §十二） |
 
 ## 约定
