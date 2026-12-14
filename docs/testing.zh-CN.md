@@ -625,11 +625,55 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 - PG：非自身 top-1 命中的分数均值从 31.5 升到 37.7（中位数 30.1 → 36.3；P25 25.5 → 30.9；P75 36.2 → 42.7）——491 条正文里 482 条升、9 条降。全部 491 条正文改前改后五个近邻都在 0.5 以上（2455 个近邻槽），所以 dream 粗筛两侧放行同样的候选。用户自设的冲突阈值则会移动：top-1 分数达到阈值的正文占比，阈值 25 时 78.8% → 98.6%，30 时 50.7% → 79.8%，35 时 27.3% → 55.4%，40 时 14.5% → 32.2%——更多行被留人审，是安全方向。configuration 的该行因此写着分词类改动后要复核 `x`。
 - SQLite：分布几乎不动——非自身 top-1 命中的均值改前 21.751、改后 21.619（中位 20.805 → 20.607；P25 16.741 → 16.840；P75 25.387 → 25.738；491 条正文里升 175、降 313、平 3）。索引侧折叠把同一词的各大小写变体并成一项、抬高了该项的文档频率，抵掉了折叠新匹配上的近邻。没有任何正文跨过 0.5 线（双向 0 次穿越）；达到阈值的占比在 25 时 26.1% → 26.5%、30 时 12.6% → 12.8%、35 时 4.7% → 4.5%——对这两个阈值做出的决定而言都在噪声内。
 
+### 2.8 SQLite 写路径——落盘索引提交不再逐文件 fsync（2026-12-14）
+
+这是「两个落盘 tantivy 索引每次提交不再逐文件刷盘」那一批的写路径证据（账本：`docs/specs/2026-12-12-code-audit-fixes.md` §十六）。改动按构造对检索不可见——提交节律相同、段内容相同、只是省掉了磁盘同步——所以证据分四部分：写延迟、时间花在哪、标准仪器上的检索对平、断电恢复。下面每个数字都是脚本输出；没有跑模型。
+
+**仪器。** 第七批分支尖端的 release 二进制（改前）与本批二进制（改后），各用自己的全新 SQLite 数据目录起 serve；顺序 `POST /api/memories`，每轮 200 条；改前 / 改后交错；同一台机器。第 1–3 轮取自首笔代码提交的树，当时另一个会话在机器上构建（负载约 11）；最后两轮取自终版代码、机器较闲的时段（负载约 5）：
+
+| | 每条 p50 | p95 | max | 均值 | 200 条 |
+|---|---|---|---|---|---|
+| 改前——第 1 / 2 / 3 轮 | 124.9 / 124.5 / 123.9 ms | 194.7 / 199.0 / 193.8 ms | 223.8 / 219.3 / 244.9 ms | 138.8 / 137.3 / 137.2 ms | 27.8 / 27.5 / 27.4 s |
+| 改后，首笔代码——第 1 / 2 / 3 轮 | 11.7 / 10.8 / 12.0 ms | 16.2 / 15.6 / 16.4 ms | 37.7 / 18.6 / 39.0 ms | 12.4 / 11.0 / 12.3 ms | 2.5 / 2.2 / 2.5 s |
+| 改前——终测第 1 / 2 轮 | 128.6 / 126.0 ms | 201.8 / 200.2 ms | 206.2 / 233.3 ms | 142.5 / 141.2 ms | 28.5 / 28.2 s |
+| 改后，终版代码——终测第 1 / 2 轮 | 6.2 / 5.9 ms | 8.6 / 8.1 ms | 15.6 / 16.6 ms | 6.6 / 6.3 ms | 1.3 / 1.3 s |
+
+另一会话的负载下每条约快 11 倍（顺序加写约 7 → 80–90 条/秒），较闲的时段约 21 倍；改前二进制在两种时段都停在 124–129 毫秒。
+
+**进程内微基准**（debug 构建，每轮 200 条、四轮，每条用时）：记忆索引开在 `CacheDirectory` 上 11.9 / 10.8 / 11.4 / 14.8 ms；同一索引接回 `MmapDirectory` 71.6 / 63.8 / 63.8 / 75.4 ms；段索引开在 `CacheDirectory` 上 9.7 / 9.4 / 11.4 / 10.5 ms。
+
+**时间花在哪**（`sample`，1 毫秒取样，取自 200 条加写期间）。改前：`__fcntl`（`F_FULLFSYNC`）≈ 17,000 个样本，其中 tantivy 的 `atomic_write` 路径（替换 `meta.json` 与 `.managed.json`）≈ 7,300、段文件收尾路径 ≈ 6,200、`sync_directory` ≈ 700；SQLite 自己的 `fsync` ≈ 14 个。改后（原型二进制）：`__fcntl` 4 个。按源码，一次单文档提交是八个文件上的十三次文件同步：六个段文件，每个登记时重写一次 `.managed.json`、收尾再同步一次，外加一次 `meta.json` 替换。本机上单发一次 `F_FULLFSYNC` 要 3–4 毫秒，而 `fsync` 是 0.03 毫秒（200 次探针，同一目录）。
+
+**检索对平**（标准仪器——SQLite、纯 BM25、`--dataset-file locomo10.json --dataset-format locomo --k 5,20`）：R@5 / R@20 / MRR@20 0.3685 / 0.5023 / 0.3103 → 0.3685 / 0.5023 / 0.3101（两次都是 1650 道计分、323 道跳过）。R@5 与 R@20 全精度相同；MRR 差 0.0002，在 §2.6 记过的跨进程尾部位次噪声之内。整跑 1457 秒 → 116 秒：评测播种 5882 条记忆后逐条改写置信度，合计 11,764 次索引提交——改前每次约 124 毫秒（这一跑同样取自负载高的时段）。
+
+**断电恢复。**
+
+- *真进程*：加写 60 条 → `kill -9` → 重启 → 命中 60 / 60；段文件截断而 `meta.json` 与 `.managed.json` 完好、另留一个改名前的临时文件 → 重启 → 命中 60 / 60、段命中 5 / 5，目录没被清，旧段文件被回收，临时文件原样没动；`.managed.json` 清空 → 重启 → 命中 60 / 60、5 / 5（清目录重建）；`meta.json` 清空 → 重启 → 命中 60 / 60、5 / 5、1 / 1（清目录重建）。改前二进制结果相同，区别只在 60 条加写的用时（8.33 秒对 0.42 秒）。这个脚本的首版把 `.managed.json` 连同段文件一起截断了，第 3 步走的是清目录路径；上面的读数取自修正版脚本。
+- *十种残缺形态*，逐个经门面重新打开，目录里放一个不受管的哨兵文件，用来判断走的是哪条自愈路径（十种都是：打开成功、三条种子记忆重新查得到、无关查询返回 0 命中）：
+
+| 断电后留下的形态 | 下次打开 | 旧段文件 |
+|---|---|---|
+| `meta.json` 空文件，或截成非法 JSON | 打开失败 → 清目录重试 | 没了（目录被清） |
+| `meta.json` 丢失、段文件完好 | 没有索引 → 新建 | 经受管清单回收 |
+| `meta.json` 与段文件都丢、只剩 `.managed.json` | 没有索引 → 新建 | 经受管清单回收 |
+| `.managed.json` 空文件 | 打开失败 → 清目录重试 | 没了（目录被清） |
+| `.managed.json` 丢失、`meta.json` 完好 | 打开成功；重建让旧段让位 | **留在磁盘上**——不被引用，也不被回收 |
+| 段文件零长（元数据完好） | 打开成功；重建让旧段让位 | 回收 |
+| 一个段文件截掉一半（元数据完好） | 打开成功；重建让旧段让位 | 回收 |
+| 删掉一个段文件 | 打开成功；重建让旧段让位 | 回收 |
+| 只有一个残留的临时文件 | 不理会（点开头的文件不受管） | 不变 |
+
+- *回归锁*：`open_rebuilds_both_indexes_left_incomplete_by_a_crash`（hybrid）在两个索引上各跑四种形态——`meta.json` 空文件与 `.managed.json` 空文件走清目录重试（哨兵事后不在了），段文件截断而元数据完好走「打开成功、重建让位」（哨兵还在，旧段文件被回收），只有残留临时文件则原样不动。它在改动前的代码上同样通过：锁的是让不刷盘的缓存站得住的那个前提，不是本批新引入的行为。去掉任一 `rebuild` 开头的 `delete_all_documents` + 提交，「段文件截断」臂会以 `File corrupted. The file is smaller than 4 bytes` 失败；去掉任一处的 `remove_dir_all`，清目录那两臂会查不到命中。首稿把 `.managed.json` 连同段文件一起截断了（文件名写成了 `.managed_files`），「段文件截断」臂于是悄悄走了清目录路径、对它声称覆盖的路径毫无覆盖——哨兵断言就是为了让它不能再这样退化。
+
+**变异核验**（终版代码上 22 个变异；逐变异日志在本机临时目录，不入库）。17 个被用例杀掉：`CacheDirectory` 的契约（WORM 与其错误变体、其它 IO 错误、改名换成拷贝、失败不清临时文件、已有也覆盖新建、没有也只打开、撞名直接报错、不设属主读写权限、撞名时删掉别人的残件）、接线（任一索引接回 `MmapDirectory`）、重建开头的 `delete_all_documents` + 提交（任一索引）、打开失败后的清目录（任一索引），以及把首稿的错原样做回去（截段文件时连 `.managed.json` 一起截——哨兵断言报「走错自愈路径」）。一个靠失败加挂起暴露：不走临时文件直接写目标会让 17 条用例失败、一条空转（靠执行器的超时兜住）。四个按设计存活：收尾不 flush（预期等价）、空操作对照、把那个错做回去并去掉哨兵断言（双重变异，证明抓它的正是这条断言）、`sync_directory` 加回去（本机每次提交多 3–5 毫秒，落在负载噪声里——唯一不是对照的存活者）。
+
+**注意。** 只在 macOS 上实测，那里逐文件 `F_FULLFSYNC` 是主要成本；Linux 与 Windows 未实测。检索延迟没有超出机器噪声的变化（标准仪器上 p50 16.2 → 18.6 ms）。首笔代码提交的说明把刷写次数说少了（「七八个文件」），给 `open_or_create` 写的理由也是错的；两处都在账本的「落地差异与改判」里更正。
+
 ## 3. 全量测试标准
 
 ### 3.1 标准与入口
 
-全量标准：**2428 个测试通过 / 103 个测试目标**（校准于 2026-12-14，BM25 大小写折叠批的分支尖端——在上一个校准点 2421 / 103（登录限流遗留项批的合并点）之上多 7 个用例，而那一点又在 2407 / 102（登录失败限流批合并点）之上多 14 个用例与 1 个目标；再往前是 2026-12-13 的 2362 / 101（occurred_at 批合并点）与 2339 / 100（会话结束 hook 批在 main 上的合并点——该批收口记档写 2371 / 102，是量在它自己的分支上、早于批 A 退役两个 dream 测试文件），再往前是 2026-12-05 的 1944 / 82——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
+全量标准：**2440 个测试通过 / 103 个测试目标**（校准于 2026-12-14，SQLite 索引提交批的分支尖端——在 2428 / 103（BM25 大小写折叠批的分支尖端）之上多 12 个用例，而那一点又在 2421 / 103（登录限流遗留项批的合并点）之上多 7 个用例，再往前是 2407 / 102（登录失败限流批合并点）之上多 14 个用例与 1 个目标；再往前是 2026-12-13 的 2362 / 101（occurred_at 批合并点）与 2339 / 100（会话结束 hook 批在 main 上的合并点——该批收口记档写 2371 / 102，是量在它自己的分支上、早于批 A 退役两个 dream 测试文件），再往前是 2026-12-05 的 1944 / 82——测试面随里程碑增长，现时真值以 `test-all` 输出为准）——`cargo test --workspace --all-targets`，含 PG 真库参数化等价。
 
 标准入口 `scripts/test-all.sh` 四段：
 
@@ -687,6 +731,7 @@ C1 的设计说明：每份采样用全新的库。共库时第二份起 Agent �
 - **stateless MCP 族**（`tests/mcp_stateless.rs`，21 例）——2026-07-28 无会话身份链带工具层钳制；`server/discover` 双代际广告；无 `_meta` 裸 POST 保持 legacy 会话语义；`subscriptions/listen` 建立流 + 诚实 filter ack，以及读失败时的轮询退避（逐跳翻倍到 60 秒、读成功归位——事件读与供给面读两臂）。后续扩族 skills 供给面：`skills/list` 投影（仅 active procedural、TTL 过期排除）、非超管钳 `personal:<sub>`、`resources/read` 与 `render_skill_md` 逐字节同源、`skills_supply = false` 隐身 capability、`skills/get` 三臂（条目 + digest 交叉验证 / 不在供给面 -32602 / 隐藏 capability -32601）、SEP-2243 wire 闸负路径（缺 `mcp-method` 头 → 400 -32020）、stateless 超管自由 scope 臂；订阅三臂点亮通知——记忆变化收 `resourcesListChanged`、per-URI `resourceUpdated`（含 invalidated 批量数组形态与无虚诺副断言）。另有 OAuth `iss` 授权响应断言在 `oauth_flow`。
 - **向量回填族**——缺行回填按 id 游标分页取段行，只取可入索引的活行（不可信段与 PDF 分块键段不补；已有向量不覆盖）；采集联动与回填共用同一个「只写活段行」的段向量写入口（`transcript_upsert_vec_live`，双后端——手里的旧记录不会造出占位行）；强制重嵌先记忆后会话段、各按 id 升序、带游标续跑到尾恰好不重不漏（lingtai-memory 的 `tests/backfill_matrix.rs` 同一断言集跑 SQLite 与 PG 两臂，编排细节用例留在 `hybrid.rs`）；REST 分步面与命令行驱动（旧服务端识别、`--cursor` 续跑）各有用例。
 - **BM25 大小写折叠族**——对齐的 SQLite 半边，分词器层：`jieba_tokens_fold_case_on_both_sides` 在混合语料上锁折叠后的词项、指向原文的字节偏移与位置序列；`fold_case_is_per_char_like_lower_caser` 把折叠算法钉在 pg_search 的 `LowerCaser`（`ΟΛΟΣ` → `ολοσ`，不施词尾 sigma 规则；`İstanbul STRASSE ẞ` → `i̇stanbul strasse ß`）。tantivy 面的行为：`search_is_case_insensitive_and_highlights_original_text` 在只有大写形态的语料上跑 `macOS` / `Macos` / `MACOS` / `macos` 与 `K8S` / `k8s`，断言 snippet 仍高亮原文（`<b>GitHub</b> <b>Actions</b>`），DSL 叶词与短语面同样折叠（`title:MACOS`、`"GITHUB actions"`），外加 `title:前端` 空臂；`transcript_search_is_case_insensitive` 覆盖段通道。跨后端面在真 PG 矩阵上：`pgsearch_bm25_case_insensitive_matches_sqlite_tantivy`（只有大写形态的语料，含 `Café` / `École` / `Straße`，`STRASSE` 在逐字符折叠下保持冷门）与 `transcript_search_case_insensitive_across_backends`（段通道，带具名阴性对照——`GitLab`、另一 owner 的会话）。
+- **落盘索引缓存族**——`CacheDirectory` 的契约层（lingtai-search 的 `cache_directory` 用例）：WORM 与其 `FileAlreadyExists` 变体（`open_write_refuses_to_overwrite_an_existing_file`）、其它 IO 错误按 IO 错误报（`open_write_wraps_other_io_errors_without_calling_them_already_exists`）、经临时文件原子替换且不留残件、失败即清（`atomic_write_replaces_content_and_leaves_no_temp_file`、`atomic_write_failure_removes_its_temp_file`）、撞上上一轮崩溃留下的残件就跳过且不删（`atomic_write_steps_over_stale_temp_files_and_leaves_them_alone`）、与上游一致的属主读写权限（`atomic_write_keeps_the_owner_only_file_mode`）、逐字节读回、删与存在性、写者锁跨两个句柄互斥；`open_or_create_reopens_the_existing_index_and_a_rebuild_retires_the_old_segments` 钉住「已有则打开、没有才新建」与「重建后旧段被回收」。接线：`on_disk_indexes_are_opened_on_the_cache_directory`——两个落盘索引都开在 `CacheDirectory` 上；接回 `MmapDirectory` 时功能用例全过、只表现为变慢，所以按目录类型钉。断电恢复（lingtai-memory 的 `tests/hybrid.rs`）：`open_rebuilds_both_indexes_left_incomplete_by_a_crash` 在两个索引上各跑四种残缺形态，哨兵文件钉住各形态实际走的自愈路径（§2.8）。
 
 ### 3.4 rmcp 升级验收记录（0.6.4 → 3.12.0）
 
@@ -804,7 +849,7 @@ colima dev profile 上：
 - `LINGTAI_TEST_PG_RESTORE_DSN` 勿配只读用户（快照 restore 用例会 42501 红）。
 - 两个仅测试用的环境键，正常跑不必设：`LINGTAI_TEST_GUARD_RETRY_WINDOW_MS` 缩短 serve 守卫取锁的重试窗（缺省 2000 ms、至多 4 次尝试），让超窗用例跑得快——store 有一例在 `PG_GUARD` 临界区内设它再清掉；`LINGTAI_TEST_ENV_RESTORE_PROBE` 根本不是门控，只是 eval `EnvRestore` panic 安全用例写入并还原的独立探针键（libtest 缺省并行下同键双写会竞态，故不复用 `LINGTAI_EVAL_EXTRA_TOML`）。
 - serve 多用户夹具全部走 DB 建号（生产同链路）。
-- 宿主 load>4 时全量「挂死」实为慢用例（tantivy 串行写）IO 饥饿，非代码回归——先 `uptime` 看负载、低峰窗错峰重跑（实证）；test-all 启动时 load1>4 会打 WARN。启动时还会自检 `lingtai%` 库的残留外部连接（按数 WARN——在跑的另一轮全量会互 truncate，被杀进程的残留会卡死单写者守卫），psql 缺席时自动走容器。
+- 宿主 load>4 时全量「挂死」实为慢用例（tantivy 串行写）IO 饥饿，非代码回归——先 `uptime` 看负载、低峰窗错峰重跑（实证；2026-12-14 起落盘索引提交不再逐文件 fsync，该前提减弱——见 §2.8——守卫与这条建议保留）；test-all 启动时 load1>4 会打 WARN。启动时还会自检 `lingtai%` 库的残留外部连接（按数 WARN——在跑的另一轮全量会互 truncate，被杀进程的残留会卡死单写者守卫），psql 缺席时自动走容器。
 - pre-commit hook（`.githooks/pre-commit`）对暂存 .rs 过 rustfmt——落码即归一，终审 fmt 门禁零回合；每台机器激活一次：`git config core.hooksPath .githooks`（逃生口 `--no-verify`；暂存/工作树不一致的文件跳过并告警，不会卷入提交）。
 - 宿主无 psql/pg_dump：accept-m3 在 `LINGTAI_ACCEPT_PG_DSN` 指向缺省 `127.0.0.1:15436` 容器布局时**自动落 psql 容器垫片**——DSN 重写在垫片内（`127.0.0.1:15436` → `localhost:5432`，serve 侧仍用宿主 DSN），psql 经 `docker --context colima-dev exec -i lingtai-pg17-all psql` 执行；context/容器名可用 `LINGTAI_ACCEPT_DOCKER_CTX` / `LINGTAI_ACCEPT_PG_CONTAINER` 覆盖。pg_dump/pg_restore 不垫（两断言按设计 SKIP）。
 - `scripts/ui-verify.sh` 放后台跑：曾有一次前台跑失败路径，脚本打印完全部结果却没按期退出（被 harness 时限杀掉才返回，退出码 1）；之后忠实复跑三次都正常退出，原因未查明。

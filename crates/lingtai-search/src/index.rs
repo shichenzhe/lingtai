@@ -17,6 +17,7 @@ use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term, doc};
 
+use crate::cache_directory::CacheDirectory;
 use lingtai_store::backend::{jieba_folded_tokens, jieba_query_tokens};
 #[cfg(test)]
 use lingtai_types::model::MemoryType;
@@ -99,16 +100,11 @@ pub struct Indexer {
 }
 
 impl Indexer {
-    /// 在 `dir`（不存在则创建）建立索引目录并打开 writer。
+    /// 在 `dir`（不存在则创建）打开记忆索引。目录经 [`CacheDirectory`]：不做磁盘
+    /// 同步——索引只是底账的缓存，每次启动全量重建（docs/architecture.md §2.4）。
     pub fn create(dir: &Path) -> Result<Indexer> {
         std::fs::create_dir_all(dir).with_context(|| format!("create index dir {:?}", dir))?;
-
-        let index = match Index::create_in_dir(dir, Self::schema()) {
-            Ok(index) => index,
-            Err(tantivy::TantivyError::IndexAlreadyExists) => Index::open_in_dir(dir)?,
-            Err(e) => return Err(e.into()),
-        };
-        Self::from_index(index)
+        Self::from_index(CacheDirectory::open_or_create(dir, Self::schema())?)
     }
 
     /// 空的内存索引（门面 `open` 的降级模式）：检索永不报错、无命中，写入仅进内存。
@@ -459,19 +455,14 @@ pub struct TranscriptIndexer {
 }
 
 impl TranscriptIndexer {
-    /// 在 `dir`（不存在则创建）建立段索引目录并打开 writer
+    /// 在 `dir`（不存在则创建）打开段索引（同走 [`CacheDirectory`]，不做磁盘同步）
     /// （`data_dir/transcripts-index`，与 memories 的 `index/` 平级独立目录
     /// ——独立 tantivy 文件锁，互不占用）。
     pub fn create(dir: &Path) -> Result<TranscriptIndexer> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create transcript index dir {:?}", dir))?;
 
-        let index = match Index::create_in_dir(dir, Self::schema()) {
-            Ok(index) => index,
-            Err(tantivy::TantivyError::IndexAlreadyExists) => Index::open_in_dir(dir)?,
-            Err(e) => return Err(e.into()),
-        };
-        Self::from_index(index)
+        Self::from_index(CacheDirectory::open_or_create(dir, Self::schema())?)
     }
 
     /// 空的内存段索引（pg_search 形态占位——门面 `assemble` 的降级模式，
@@ -649,6 +640,25 @@ fn scope_prefix_pattern(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 接线锁：两个落盘索引都开在 [`crate::cache_directory::CacheDirectory`] 上
+    /// （不做磁盘同步）。功能用例分辨不出接回 `MmapDirectory`——那只会变慢，
+    /// 不会出错——所以按目录类型钉。
+    #[test]
+    fn on_disk_indexes_are_opened_on_the_cache_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = Indexer::create(&tmp.path().join("index")).unwrap();
+        let seg = TranscriptIndexer::create(&tmp.path().join("transcripts-index")).unwrap();
+        for (what, dir) in [
+            ("记忆索引", format!("{:?}", mem.index.directory())),
+            ("段索引", format!("{:?}", seg.index.directory())),
+        ] {
+            assert!(
+                dir.contains("CacheDirectory"),
+                "{what}的目录类型不对：{dir}"
+            );
+        }
+    }
 
     fn m(id: &str, body: &str, type_: MemoryType, status: MemoryStatus) -> Memory {
         Memory {

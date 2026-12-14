@@ -140,6 +140,7 @@ PG 单写者守卫在守卫锁失联/守卫连接失活时**主动杀掉 serve**
 
 - **pg_search 形态灾备**：dump 产物内嵌 bm25 索引 DDL 与扩展项——恢复目标库必须具备 pg_search ≥ 0.25 + `shared_preload_libraries='pg_search'`（否则 restore 建索引处硬失败，正确拦下「恢复到跑不了 BM25 的库」）。在 ParadeDB 官方镜像的全新库上 restore 可能打 `schema "paradedb" already exists`——已知良性 ignore（`lingtai-pg17-all` 上的同场景未另测）。
 - 恢复链路由活跃验收脚本 `scripts/accept-m3.sh` 端到端演练（段 B：dump → 全新库 restore → connect → bm25 命中；脚本体系见 [testing.md](testing.zh-CN.md)）。
+- **落盘的检索索引不在任何备份之内**：`<data_dir>/index/` 与 `<data_dir>/transcripts-index/` 是不刷盘的可重建缓存（architecture §2.4）。恢复只需要数据库——下次打开时按库重建两者；从崩溃主机原样带过来的数据目录也不必修（残缺的索引目录启动时自愈）。
 
 ### 4.3 schema 迁移（每次启动自动）
 
@@ -210,7 +211,7 @@ per-user 面 = `GET /api/users/{u}/export`（超管或本人；jsonl|md）+ `POS
 2. **后 purge**：`memories` 档 = `personal:<u>` 子树（记忆 + 版本链 + 向量 + 触碰边 + personal 实体图谱）；`full` 档加 transcripts（owner=u）+ handoffs（from/to）。共享 project/team 资产按设计不删；events 审计流只做匿名化（把 `actor` 与白名单 payload 的 `username` 键改写为 `human:purged:<sha8>`）、purge 不删任何事件行——唯一会删 events 的是独立的 `[events_retention]` 白名单（§8，缺省对 `memory.exposed` 开 30 天）。幂等——重跑答全 0 计数 + 再落一条 tombstone。
 3. **离职终态** = purge **再** 既有 `DELETE /api/users/{u}`（DELETE 级联 user_tokens/scope_acl；只 purge 不删号 = 账号行保留的「重置」语义）。
 4. **tombstone 查证**：每次 purge 在同事务落一条 `user.purged` 事件行（actor = 操作超管；payload = scope + 十一键 counts + `username_purged` = `human:purged:<sha8>`）——合规用的处理记录；双后端查 events 表即得，如 `sqlite3 data/lingtai.db "select at, actor, payload from events where kind='user.purged'"`（PG：events 表同谓词）。
-5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即收敛。
+5. **索引补偿指引**：DB 提交是事实源。serve 日志出现 purge 索引清理 warn（tantivy）时，用原命中关键词做 search 探针——残留文档由下次 serve 重启清除（启动时按 memories 表全量重建 tantivy 索引——落盘索引是不刷盘的可重建缓存，见 architecture §2.4）；pg_search 部署无须动作（BM25 行内联表行、随 DELETE 同死）。AGE/Neo4j 图引擎形态下另有一条：purge 对 `memory_edges`/entities 的原生 DELETE 不经过边镜像写钩子，镜像侧行可能残留。REST 面自愈（节点元数据从 memories/entities 表实时装配，端点剔除源行已缺席的行）；DB 级镜像残留须重建——现成补偿口是 `rebuild_graph`，AGE 与 Neo4j 均在 serve 启动时全量执行，重启即收敛。
 
 ## 7. 扩容与外露形态
 

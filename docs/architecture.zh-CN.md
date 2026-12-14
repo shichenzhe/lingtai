@@ -151,6 +151,8 @@ lingtai/
 │   │   │                #   赋值；钳制语义在 normalized() 单点收编
 │   │   ├── index.rs     #   Indexer + TranscriptIndexer（jieba + tantivy BM25；
 │   │   │                #   兼任 pg_search 查询侧预分词器）
+│   │   ├── cache_directory.rs  # CacheDirectory——不做磁盘同步的 tantivy Directory，
+│   │   │                #   两个落盘索引（可重建的缓存）都开在它上面
 │   │   ├── vector.rs    #   Embedder/Reranker 薄包装 + 余弦/RRF/时间加权
 │   │   │                #   纯函数
 │   │   └── timeannot.rs #   TranscriptRender + 确定性时间标注原语（无 LLM、
@@ -326,6 +328,7 @@ serve 缺省端口 **8420**；local 网关 **8421**。
   - **两后端同一大小写折叠**：pdb.jieba 缺省小写化（过滤器链里的 tantivy `LowerCaser`）；tantivy 索引分词器与预分词查询数组经同一函数体 `jieba_folded_tokens` 对齐（jieba 切分 → 剔空白 token → 逐 token 小写），BM25 对拉丁字母在两后端都不分大小写（2026-12-14 之前 `macOS` 这类带大写的查询在 SQLite 命中、在 PG 零命中）。前提：bm25 索引是缺省配置的 `pdb.jieba`——小写化在索引侧，手工以 `lowercase=false` 建的索引对带大写的词永远不命中；
   - 查询走 Rust 预分词 token 数组 + `|||`（OR）规避空格 token 陷阱，TopK 下推 + Rust 侧 (score, id) tiebreak；
   - tantivy 保留于 **sqlite 全链路**（引入 pg_search 形态时行为零变化）与 **PG tantivy 逃生舱**（`bm25_backend="tantivy"`，无法 preload 的托管 PG）；"BM25 恒 tantivy"于 PG 形态退役（SQLite 形态保留）；
+  - **落盘的 tantivy 索引是缓存、不是数据**：`<data_dir>/index/` 与 `<data_dir>/transcripts-index/` 每次打开都按底账（memories / transcripts 表）全量重建，所以经 `CacheDirectory`（`crates/lingtai-search/src/cache_directory.rs`）打开——一个把读、删、锁与变更监听原样交给 `MmapDirectory`、只省掉磁盘同步的 tantivy `Directory`（上游在段文件收尾时同步、替换 `meta.json` / `.managed.json` 时经同步过的临时文件——一次单文档提交十三次文件同步：六个段文件各收尾同步一次、六次 `.managed.json` 重写、一次 `meta.json` 替换；垃圾回收删了文件另有一次目录同步；macOS 上每次是 `F_FULLFSYNC`）。底账照旧逐次写入持久化（SQLite WAL 加缺省 `synchronous`）；提交节律不变——每写必提交、返回后立即可检索。断电后两个目录可能残缺，启动时自愈：`meta.json` / `.managed.json` 坏了则打开失败，走既有的「清目录重试一次」重建；段文件坏了则由重建开头的 `delete_all_documents` 在任何检索读到之前整体让位（[testing.zh-CN.md](testing.zh-CN.md) §2.8）。它们不进任何备份集，迁移不必带。2026-12-14 在 macOS、SQLite 形态、顺序 `POST /api/memories` 上实测：与另一个会话的构建共用机器时每条加写 125 毫秒 → 12 毫秒，较闲的时段 126–129 毫秒 → 6 毫秒（Linux / Windows 未实测；读数见 [testing.zh-CN.md](testing.zh-CN.md) §2.8）。2026-12-14 之前每次索引提交都刷盘；
   - 查询侧 tantivy 的**空格分块**语义照旧（规避 QueryParser 短语语义——整句自然语言会零命中）。
 - **axum + 静态工作台**：Web UI 是走 REST 的原生 JS 模块，无前端构建链（唯一 vendored 库 cytoscape）；Rust 不渲染工作台页面——动态文本在客户端逐处转义，权限门在 REST 面。绝对时间统一经共享的 `fmtAt` 按浏览器时区显示（服务端时间戳恒 UTC；无时区标记的裸串按 UTC 读）。
 - **图引擎适配层**：`GraphBackend` trait 三实现——
@@ -1411,6 +1414,7 @@ events 表 append-only——仅两类受控变更：§8.3 的 purge 匿名化 UP
 
 - serve 跑快照循环：周期性 `Lingtai::snapshot()` 落 `<data_dir>/backups/`，随后按时间戳文件名序（字典序 = 时间序）清超出 `keep` 的旧快照；失败轮记 error 日志后循环继续。该循环是自有的 plain sleep 循环（唯一不走共享 tick 循环骨架的调度器），仅持调度角色才 spawn；每轮先快照再等待，故首份快照落在启动时；缺省 `strategy = "snapshot"`、`interval_secs = 300`（钳 ≥1）、`keep = 24`（钳 ≥1）；SQLite 的 `.db` 与 PG 的 `.dump` 产物在同目录一并轮转。
 - PG 团队形态经 pg_dump 备份；密钥不进日志/argv（DSN、pg_dump 见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §5）。
+- 落盘的检索索引（`<data_dir>/index/`、`<data_dir>/transcripts-index/`）不进任何备份集：它们是可重建的缓存，经不做磁盘同步的 `CacheDirectory` 打开（§2.4）——恢复出的库在下次打开时重建它们；恢复数据目录时带上或丢掉都可以。
 - 恢复、灾备与每次启动的自动迁移见 [docs/deployment.zh-CN.md](deployment.zh-CN.md) §4。
 
 ### 9.3 安全面
@@ -1467,6 +1471,10 @@ serve 进程经 Prometheus 文本端点暴露运行指标——`GET /metrics`，
   - paradedb 每表单 bm25 索引（加列须 DROP+CREATE）；extversion ≥ 0.25 代际门；
   - 首连引导（全新库上的 `CREATE EXTENSION` + 迁移）自 2026-12-11 起由库级 advisory lock 串行化——集群首启三个容器同时连全新库不再有输家退出，AGE 建图同锁（[deployment.zh-CN.md](deployment.zh-CN.md) §4.3 首连引导锁）；残余的是已到当前版本的库上自愈重建的并发窗口（DBA 手动 DROP 对象后多实例同时重启），fail-closed 可重试；
   - 跨后端 BM25 分数/排序不逐位可比（集合级语义——tantivy title×2 boost / pdb.jieba 子词召回面（search_mode 留子词）/ snippet 无高亮三项差异）。大小写不在差异之列：两侧同一折叠（§2.4；2026-12-14 改前/改后读数见 [testing.zh-CN.md](testing.zh-CN.md) §2.7）。
+- **落盘的检索索引（tantivy 形态——SQLite 全链路与 PG tantivy 逃生舱）**：
+  - 不做磁盘同步（§2.4），硬断电后目录可能残缺；探过的形态启动都能恢复（十种形态的表见 [testing.zh-CN.md](testing.zh-CN.md) §2.8）。一处残留：tantivy 不再追踪的文件不会被清扫——受管清单 `.managed.json` 丢失时留下的段文件（`meta.json` 与它们本身还在），以及崩溃在替换中途可能留下的点开头临时文件。它们不被引用、只占磁盘；前者在下一次清目录重试时一并删除，后者按名跳过（撞上就换下一个名字）；日志型文件系统上基本不会出现丢清单这种形态（推断）；
+  - 目录里已有索引时沿用磁盘上的 schema：字段名会校验（缺字段则打开失败、触发清目录重试），字段选项不校验——日后若只改字段选项不改字段名，旧 schema 会一直沿用到目录被清为止；
+  - 写路径的收益只在 macOS 上实测（那里 `F_FULLFSYNC` 是主要成本）；Linux 与 Windows 未实测。
 - **记忆边图谱**（memory_edges 表 + 图引擎适配层面）：边 `weight` 缩放贡献当前无消费面（§6.1 不设图排序路——真实语料 A/B 实测为负）；类型化边（`kind` 列）递延；link pass 无向量屏障期已处理行每轮重扫（运维：先 embed backfill）；检索融合路不做结果注入的边界保持（显式图查询走 `/api/graph` 独立面）。
 - **as-of 读**：last_accessed_at 排除出 as-of 语义（不入链——快照值是偶然值，如实返回）；时钟回拨可致链上 `at` 与 version_no 不同序（库内无守卫——as-of 以 `at` 为权威序）；system-time 单轴、非 business-time（Graphiti 语义对齐段见 §3.3）。
 - **失败登录限流**（§4.2）：

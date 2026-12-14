@@ -330,6 +330,137 @@ async fn transcript_search_off_by_default_and_on_when_enabled() {
     assert!(clamped.len() <= 1);
 }
 
+/// 断电残缺探针：弄残缺之前在目录里放一个不受管的哨兵文件，并记下段文件名。
+struct DamagedIndex {
+    sentinel: std::path::PathBuf,
+    index_dir: std::path::PathBuf,
+    segments: Vec<String>,
+}
+
+/// 按 `shape` 把索引目录弄残缺。
+fn damage_index_dir(index_dir: &std::path::Path, shape: &str) -> DamagedIndex {
+    let sentinel = index_dir.join("sentinel.not-managed");
+    std::fs::write(&sentinel, b"x").unwrap();
+    let mut segments: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(index_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        // 段文件 = 元数据（meta.json、受管清单 .managed.json）、点开头的文件与
+        // 哨兵之外的文件
+        let is_segment =
+            !name.starts_with('.') && name != "meta.json" && name != "sentinel.not-managed";
+        if is_segment {
+            segments.push(name.clone());
+        }
+        let truncate = match shape {
+            "empty meta.json" => name == "meta.json",
+            "empty .managed.json" => name == ".managed.json",
+            // 只截段文件：元数据原样保留
+            "truncated segment files" => is_segment,
+            _ => false,
+        };
+        if truncate {
+            std::fs::write(&path, b"").unwrap();
+        }
+    }
+    assert!(!segments.is_empty(), "{shape}：用例前提，目录里有段文件");
+    if matches!(shape, "truncated segment files" | "a stray temp file only") {
+        std::fs::write(index_dir.join(".meta.json.7.tmp"), b"half-written").unwrap();
+    }
+    DamagedIndex {
+        sentinel,
+        index_dir: index_dir.to_path_buf(),
+        segments,
+    }
+}
+
+impl DamagedIndex {
+    /// 重开之后核对实际走的自愈路径：清目录的形态哨兵不在了；不清目录的形态
+    /// 哨兵还在——其中段文件截断的形态旧段文件应已被回收，只有残件的形态残件
+    /// 原样不动。
+    fn assert_self_heal_path(&self, what: &str, shape: &str, wipes_dir: bool) {
+        assert_eq!(
+            self.sentinel.exists(),
+            !wipes_dir,
+            "{what} / {shape}：走错自愈路径"
+        );
+        if shape == "truncated segment files" {
+            let now: Vec<String> = std::fs::read_dir(&self.index_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                self.segments.iter().all(|n| !now.contains(n)),
+                "{what} / {shape}：旧段文件应已被回收，现存 {now:?}"
+            );
+        }
+        if shape == "a stray temp file only" {
+            assert_eq!(
+                std::fs::read(self.index_dir.join(".meta.json.7.tmp")).unwrap(),
+                b"half-written",
+                "{what} / {shape}：残件不该被动"
+            );
+        }
+    }
+}
+
+/// 记忆索引（`index/`）与段索引（`transcripts-index/`）不做磁盘同步、只是底账
+/// 的缓存（docs/architecture.md §2.4），断电后可能残缺。四种形态与各自的自愈
+/// 路径，启动都须按底账重建并恢复检索——不读坏段、不硬失败：
+///
+/// - `meta.json` 空文件、`.managed.json` 空文件：打开即失败 → 清目录重建；
+/// - 段文件截断而元数据完好：打开成功，旧段在重建时整体让位并被回收；
+/// - 只有改名前残留的临时文件：点开头、不受管，启动不碰它。
+///
+/// 哨兵文件钉住各形态实际走的路径——否则「段文件截断」这条一旦连元数据也
+/// 坏了（首稿就把受管清单的文件名写成了 `.managed_files`），会悄悄退化成清
+/// 目录那条，覆盖不到「打开成功、靠重建让位」。
+#[tokio::test]
+async fn open_rebuilds_both_indexes_left_incomplete_by_a_crash() {
+    for (shape, wipes_dir) in [
+        ("empty meta.json", true),
+        ("empty .managed.json", true),
+        ("truncated segment files", false),
+        ("a stray temp file only", false),
+    ] {
+        // 记忆索引
+        let dir = tempfile::tempdir().unwrap();
+        let m = {
+            let lt = Lingtai::open(dir.path()).unwrap();
+            lt.add(sem(
+                None,
+                "断电后索引目录残缺时启动仍须恢复这条记忆",
+                "personal:hjx",
+            ))
+            .await
+            .unwrap()
+        };
+        let probe = damage_index_dir(&dir.path().join("index"), shape);
+        let lt = Lingtai::open(dir.path()).unwrap();
+        assert!(lt.get(&m.id).await.unwrap().is_some(), "记忆索引 / {shape}");
+        let hits = lt.search("残缺", &MemFilter::default(), 10).unwrap();
+        assert_eq!(hits.len(), 1, "记忆索引 / {shape}");
+        probe.assert_self_heal_path("记忆索引", shape, wipes_dir);
+
+        // 段索引
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let lt = Lingtai::open(dir.path()).unwrap();
+            ingest_one_segment(&lt, "o1", "s-w001", "段索引目录残缺时启动仍须恢复这段会话").await;
+        }
+        let probe = damage_index_dir(&dir.path().join("transcripts-index"), shape);
+        let lt = Lingtai::open(dir.path()).unwrap();
+        lt.apply_search_tuning(SearchTuning {
+            transcript_enabled: true,
+            ..lt.search_tuning()
+        });
+        let hits = lt.transcript_search("残缺", "o1", 5, None).await.unwrap();
+        assert_eq!(hits.len(), 1, "段索引 / {shape}");
+        assert_eq!(hits[0].session_id, "s-w001", "段索引 / {shape}");
+        probe.assert_self_heal_path("段索引", shape, wipes_dir);
+    }
+}
+
 /// M91 T3：token 预算尾裁——snippet chars/4 近似逐段累计，超预算从
 /// 尾部裁段（AML textual-v1 尾裁语义）；首段保底（预算过小不至于
 /// 空手而归）；缺省 16k 对短段不裁。
